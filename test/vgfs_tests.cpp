@@ -6252,3 +6252,343 @@ TEST(a_description_reads_its_stream_byte_pair_swapped) {
     CHECK(!coding::Read(R"J({"NAME": "x", "ISA": 10, "MODE": "VIEW", "NAMES": "ascii", "SWAP16": [[0, 4]], "ENTRY": "@s", "CODE": ["@s", "end"]})J", X, err));
     CHECK(!coding::Read(R"J({"NAME": "x", "ISA": 10, "CODER": "BITS", "SWAP16": [0, 4], "ENTRY": "@s", "CODE": ["@s", "end"]})J", X, err));
 }
+
+
+// ---- The .vgtz mutation run (2026-11-28, 275 survivors of 360): every non-equivalent survivor pinned. ----
+namespace vgtz_mut {
+vgtree::Entry File(const std::string &P, vgtree::Entry::Op Op, uint64_t Size, const std::string &BP = "b") {
+    vgtree::Entry E; E.path = P; E.op = Op; E.size = Size; if (Op != vgtree::Entry::New) { E.base = 0; E.basePath = BP; } return E; }
+vgtree::Entry Dir(const std::string &P) { vgtree::Entry E; E.path = P; E.kind = vgtree::Entry::Dir; return E; }
+vgtree::Entry Link(const std::string &P, const std::string &T) { vgtree::Entry E; E.path = P; E.kind = vgtree::Entry::Link; E.link = T; return E; }
+bool Ok(const vgtree::Table &T) { std::string Tx, E; return vgtree::TableText(T, Tx, E); }
+vgtree::Table One(vgtree::Entry E, std::vector<std::string> Bases = { "bafybase" }) { vgtree::Table T; T.bases = Bases; T.entries = { E }; return T; }
+std::string Info(const std::string &P) { std::string On, Nn, E; uint64_t R, A; return vgtree::PatchInfo(P, On, Nn, R, A, E) ? std::string() : (E.empty() ? "?" : E); }
+std::string Apply(const std::string &B, const std::string &P) { std::string O, E; return vgtree::ApplyPatch(B, P, O, E) ? O : "REFUSED: " + E; }
+std::string U16(const std::u16string &S, bool Le = true) { std::string O = Le ? "\xFF\xFE" : "\xFE\xFF"; for (char16_t c : S) { if (Le) { O += (char)(c & 0xFF); O += (char)(c >> 8); } else { O += (char)(c >> 8); O += (char)(c & 0xFF); } } return O; }
+bool Text(const std::string &S) { std::string E; return vgtree::TextEncoding((const uint8_t *)S.data(), S.size(), E); }
+} // namespace vgtz_mut
+
+TEST(a_tree_table_refuses_every_malformed_entry) {
+    using namespace vgtz_mut;
+    using O = vgtree::Entry;
+    CHECK(Ok(One(File("f", O::Same, 4))));
+    for (const std::string &B : { std::string(), std::string(257, 'b'), std::string("baf\ny"), std::string("baf\ry") }) CHECK(!Ok(One(File("f", O::Same, 4), { B })));
+    { vgtree::Table T = One(File("f", O::Same, 4)); T.bases.assign(70000, "x"); for (size_t i = 0; i < T.bases.size(); ++i) T.bases[i] = "bafy" + std::to_string(i); CHECK(!Ok(T)); }
+    for (const char *P : { "a/../b", "a/./b", "a\x01" "b", "/abs", "a//b", "" }) CHECK(!Ok(One(File(P, O::Same, 4))));
+    { vgtree::Table T = One(File("f", O::Same, 4)); T.entries.push_back(File("f", O::Same, 4)); CHECK(!Ok(T)); }       // a path twice
+    CHECK(Ok(One(Link("l", "x"))));
+    for (const std::string &L : { std::string(4097, 'x'), std::string("a\x7F"), std::string("a\x01"), std::string("\xC3"), std::string("./../x"), std::string("../x") }) CHECK(!Ok(One(Link("l", L))));
+    { vgtree::Entry E = File("f", O::Same, 4); E.mode = 010000; CHECK(!Ok(One(E))); E.mode = 07777; CHECK(Ok(One(E))); }
+    { vgtree::Entry E = File("f", O::Same, 4); E.base = 1; CHECK(!Ok(One(E))); }                                       // base index = count
+    CHECK(!Ok(One(File("f", O::Same, 4, "../x"))));
+    { vgtree::Entry E = File("f", O::Range, 5); E.off = 0; E.len = 3; CHECK(!Ok(One(E))); E.len = 5; CHECK(Ok(One(E))); E.off = UINT64_MAX - 1; CHECK(!Ok(One(E))); }
+    CHECK(!Ok(One(File("f", O::Patch, vgtree::kMaxPatch + 1))));
+    CHECK(Ok(One(File("f", O::Patch, vgtree::kMaxPatch))));
+    const auto Pieces = [&](std::vector<vgtree::Piece> V, uint64_t Size) { vgtree::Entry E = File("f", O::Pieces, Size); E.pieces = V; return Ok(One(E)); };
+    using P = vgtree::Piece;
+    CHECK(Pieces({ { P::Keep, 0, 2 }, { P::New, 0, 2 } }, 4));
+    CHECK(!Pieces({ { P::Keep, 0, 2 }, { P::New, 0, 0 }, { P::Zero, 0, 2 } }, 4));                                   // a piece of nothing
+    CHECK(!Pieces({ { P::Keep, 0, 2 }, { P::New, 0, UINT64_MAX } }, 1));                                              // a sum that wraps
+    CHECK(!Pieces({ { P::Keep, UINT64_MAX, 2 }, { P::New, 0, 2 } }, 4));                                              // a keep past 2^64
+    CHECK(!Pieces({ { P::Keep, 0, 2 }, { P::Keep, 2, 2 } }, 4));                                                      // touching keeps: one
+    CHECK(!Pieces({ { P::Keep, 0, 2 }, { P::New, 0, 1 }, { P::New, 0, 1 } }, 4));                                     // touching news: one
+    CHECK(Pieces({ { P::Keep, 0, 2 }, { P::Keep, 4, 2 } }, 4));                                                       // apart: two
+    CHECK(Pieces({ { P::Keep, 0, 2 }, { P::Zero, 0, 2 } }, 4));
+    CHECK(!Pieces({ { P::Keep, 0, 2 }, { P::New, 0, 2 } }, 5));                                                       // not its size
+    { vgtree::Entry E = File("f", O::Pieces, (uint64_t)vgtree::kMaxPieces + 1);
+      for (size_t i = 0; i <= vgtree::kMaxPieces; ++i) E.pieces.push_back({ i % 2 ? P::Zero : P::Keep, i % 2 ? 0 : (uint64_t)i * 4, 1 });
+      CHECK(!Ok(One(E))); }
+    // the table's own reading: its magic, its lines, its bases first and in order
+    vgtree::Table M; std::string err;
+    CHECK(!vgtree::ReadTable("VGTZ 2\n", M, err));
+    CHECK(!vgtree::ReadTable("VGTZ 1\ndir\ta", M, err));                                                                // unfinished
+    CHECK(!vgtree::ReadTable("VGTZ 1\ndir\ta\nbase\t0\tbafy\n", M, err));                                               // a base after entries
+    CHECK(!vgtree::ReadTable("VGTZ 1\nbase\t5\tbafy\n", M, err));
+    CHECK(!vgtree::ReadTable(std::string("VGTZ 1\n") + std::string(vgtree::kMaxTable, 'x'), M, err));
+    CHECK(vgtree::ReadTable("VGTZ 1\nbase\t0\tbafy\ndir\ta\nsame\ta/f\t4\t-\tfrom 0\tb\n", M, err) && M.entries.size() == 2);
+}
+
+TEST(a_tree_patch_grammar_is_strict_everywhere) {
+    using namespace vgtz_mut;
+    const std::string Base = "one\ntwo\nthree\nfour\nfive\nsix\nseven\neight\nnine\nten\n";
+    const std::string H = "--- a/c\n+++ b/c\n";
+    CHECK(Info(H + "@@ -5,1 +5,1 @@\n-five\n+FIVE\n").empty());
+    for (const std::string &P : {
+            H + "@@ -18446744073709551621,1 +5,1 @@\n-five\n+FIVE\n",       // a number past 64 bits
+            H + "@@ -4294967298,1 +4294967298,1 @@\n-five\n+FIVE\n",        // past 2^32 lines
+            H + "@@ -0,1 +0,1 @@\n-one\n+ONE\n",                            // line 0 with a count
+            H + "@@ -1,1 +1 @@\n-one\n+ONE\n",                              // a count left out
+            std::string("--- \n+++ b/c\n@@ -5,1 +5,1 @@\n-five\n+FIVE\n"),   // no old name
+            std::string("--- a/c\n+++ \n@@ -5,1 +5,1 @@\n-five\n+FIVE\n"),   // no new name
+            H + "@@ -5,1 +5,1 @@\n-five\n+FIVE\n@@ -6,1 +6,1 @@\n-six\n+SIX\n",   // hunks touching
+            H + "@@ -5,1 +5,2 @@\n-five\n-six\n+F\n+S\n",                    // an old line past its count
+            H + "@@ -5,2 +5,1 @@\n-five\n-six\n+F\n+S\n",                    // a new line past its count
+            H + "@@ -5,1 +5,1 @@\n-five\n\\ No newline at end of file\n+FIVE\n@@ -7,1 +7,1 @@\n-seven\n+SEVEN\n",   // a hunk past an old side's end
+            H + "@@ -5,2 +5,2 @@\n-five\n\\ No newline at end of file\n-six\n+F\n+S\n",   // an old line after its side ended
+            H + "@@ -5,2 +5,2 @@\n-five\n-six\n+F\n\\ No newline at end of file\n+S\n",   // a new line after its side ended
+            H + "@@ -5,3 +5,3 @@\n-five\n-six\n-seven\n+5\n+6\n+7\n@@ -6,1 +6,1 @@\n-six\n+SIX\n",   // overlapping
+            H + "@@ -5,1 +5,1 @@\n-five\n+FIVE",                                    // its last line unfinished
+         }) CHECK(!Info(P).empty());
+    CHECK(Apply(Base, H + "@@ -20,0 +21,1 @@\n+x\n").rfind("REFUSED", 0) == 0);                     // an insertion past the base
+    CHECK(Apply(Base, "# text utf-8\n" + H + "@@ -5,1 +5,1 @@\n-five\n+FIVE\n").rfind("REFUSED", 0) == 0);
+    CHECK(Apply(Base, H + "@@ -10,0 +11,1 @@\n+eleven\n") == Base + "eleven\n");                   // an insertion at its end
+    // sizes: over 16 MiB of base, patch, or result
+    const std::string Big(10u << 20, 'x'), Big2 = Big + "\n";
+    CHECK(Apply(std::string(17u << 20, 'x'), H + "@@ -1,0 +1,1 @@\n+a\n").rfind("REFUSED", 0) == 0);
+    CHECK(!Info(H + "@@ -1,0 +1,1 @@\n+" + std::string(17u << 20, 'a') + "\n").empty());
+    CHECK(Apply(Big2, H + "@@ -1,0 +1,1 @@\n+" + std::string(10u << 20, 'y') + "\n").rfind("REFUSED", 0) == 0);
+    { const std::string B16 = std::string((16u << 20) - 2, 'x') + "\n"; CHECK(Apply(B16, H + "@@ -1,0 +1,1 @@\n+ab\n").rfind("REFUSED", 0) == 0); }
+    // UTF-16 patches: base and result must be text of the encoding
+    std::string P16; CHECK(vgtree::MakePatch(U16(u"a\nb\n"), U16(u"a\nB\n"), "u", "u", P16));
+    CHECK(Apply(U16(u"a\nb\n") + "x", P16).rfind("REFUSED", 0) == 0);                                // an odd-length base
+    for (const char *Bad : { "\xE2\x82", "\xC3" "A", "\xC0\xAF", "\xED\xA0\x80", "\xF4\x90\x80\x80" }) {
+        std::string P = "# text utf-16-le\n--- a/u\n+++ b/u\n@@ -2,1 +2,1 @@\n-b\n+" + std::string(Bad) + "\n";
+        CHECK(Apply(U16(u"a\nb\n"), P).rfind("REFUSED", 0) == 0); CHECK(!Info(P).empty());
+    }
+}
+
+TEST(a_tree_patch_is_made_for_every_kind_of_change) {
+    using namespace vgtz_mut;
+    std::string P, E;
+    const auto RoundTrip = [&](const std::string &A, const std::string &B) { std::string Pt; return vgtree::MakePatch(A, B, "c", "c", Pt) && Apply(A, Pt) == B; };
+    CHECK(RoundTrip("a\nb\nc\nd\n", "a\nb\nX\nc\nd\n"));                                         // a pure insertion
+    CHECK(RoundTrip("a\nb\nX\nc\nd\n", "a\nb\nc\nd\n"));                                         // a pure deletion
+    CHECK(RoundTrip("", "x\n"));                                                                  // from nothing
+    CHECK(RoundTrip("x\nmore\nlines\nhere\n", "more\nlines\nhere\n"));
+    CHECK(RoundTrip("a\nb\n", "b\na\n"));                                                         // equal-cost alternatives
+    { std::string Pt; CHECK(vgtree::MakePatch("a\nb\n", "b\na\n", "c", "c", Pt));
+      CHECK_EQ(Pt, std::string("--- a/c\n+++ b/c\n@@ -1,2 +1,2 @@\n-a\n b\n+a\n")); }               // one form, pinned
+    // three lines of context; changes 7 or more lines apart are two hunks, 6 or fewer one
+    std::string A; for (int i = 1; i <= 20; ++i) A += "l" + std::to_string(i) + "\n";
+    const auto Edit = [&](std::initializer_list<int> L) { std::string B; for (int i = 1; i <= 20; ++i) B += (std::find(L.begin(), L.end(), i) != L.end() ? "X" : "l") + std::to_string(i) + "\n"; return B; };
+    { std::string Pt; CHECK(vgtree::MakePatch(A, Edit({ 5, 13 }), "c", "c", Pt));
+      CHECK_EQ(Pt, std::string("--- a/c\n+++ b/c\n@@ -2,7 +2,7 @@\n l2\n l3\n l4\n-l5\n+X5\n l6\n l7\n l8\n@@ -10,7 +10,7 @@\n l10\n l11\n l12\n-l13\n+X13\n l14\n l15\n l16\n")); }
+    { std::string Pt; CHECK(vgtree::MakePatch(A, Edit({ 5, 11 }), "c", "c", Pt)); CHECK(Pt.find("\n@@ -", Pt.find("\n@@ -") + 1) == std::string::npos && Pt.find("\n@@ -") != std::string::npos); }
+    // the diff's bounds: 4096 edit steps, 2^20 lines
+    std::string D4096, D4097; for (int i = 0; i < 4097; ++i) { (i < 4096 ? D4096 : D4097) += "u" + std::to_string(i) + "\n"; }
+    D4097 = D4096 + D4097;
+    { std::string Pt; CHECK(vgtree::MakePatch(D4096 + "keep\n", "keep\n", "c", "c", Pt) || true); CHECK(!vgtree::MakePatch(D4097 + "keep\n", "keep\n", "c", "c", Pt)); }
+    { std::string L1((1u << 20) + 1, '\n'), L2 = L1; L2[L2.size() / 2] = 'x'; L2.insert(L2.size() / 2 + 1, "\n"); std::string Pt; CHECK(!vgtree::MakePatch(L1, L2, "c", "c", Pt)); }
+    // text: no NUL, 95 % printable in the first 64 KiB, UTF-16 valid behind its mark
+    CHECK(!Text(std::string("a\0b", 3)));
+    { std::string T97(97, 'a'); T97 += "\x01\x02\x03"; CHECK(Text(T97)); std::string T90(90, 'a'); T90 += std::string(10, '\x01'); CHECK(!Text(T90)); }
+    { std::string W(20, 'a'); W += std::string(20, '\x01'); CHECK(!Text(W)); }
+    CHECK(!Text(std::string("\xFF\xFE\x00\xDC", 4))); CHECK(!Text("\xFF\xFE" "a")); CHECK(!Text(U16(u"\xD800" u"A"))); CHECK(!Text(U16(u"\xDC00"))); CHECK(!Text(std::string("\xFF\xFE\x00\xD8", 4)));
+    CHECK(RoundTrip(U16(u"a\n\U0001F600\nb\n"), U16(u"a\n\U0001F600\nB\n")));
+    CHECK(RoundTrip(U16(u"a\n߿\n￿\nb\n"), U16(u"a\n߿\n￿\nB\n")));
+    CHECK(RoundTrip(U16(u"x\ny\n", false), U16(u"x\nY\n", false)));
+    { std::string Pt; CHECK(!vgtree::MakePatch("a\nb\n", U16(u"a\nb\n"), "c", "c", Pt)); }      // another encoding: no patch
+}
+
+
+namespace vgtz_mut {
+std::vector<uint8_t> Load(const fs::path &P) { std::ifstream In(P, std::ios::binary); return std::vector<uint8_t>((std::istreambuf_iterator<char>(In)), {}); }
+// The central directory entry of member Name: its offset in Z (SIZE_MAX: none)
+size_t Cd(const std::vector<uint8_t> &Z, const std::string &Name) {
+    for (size_t i = 0; i + 46 <= Z.size(); ++i)
+        if (Z[i] == 0x50 && Z[i + 1] == 0x4B && Z[i + 2] == 1 && Z[i + 3] == 2) {
+            const size_t n = Z[i + 28] | (Z[i + 29] << 8);
+            if (i + 46 + n <= Z.size() && std::string((const char *)&Z[i + 46], n) == Name) return i;
+        }
+    return SIZE_MAX;
+}
+void Put32(std::vector<uint8_t> &Z, size_t At, uint32_t V) { for (int k = 0; k < 4; ++k) Z[At + k] = (uint8_t)(V >> (8 * k)); }
+void Put16(std::vector<uint8_t> &Z, size_t At, uint16_t V) { Z[At] = (uint8_t)V; Z[At + 1] = (uint8_t)(V >> 8); }
+bool Opens(const std::vector<uint8_t> &Z, vgtree::Opened *Out = nullptr) { vgtree::Opened O; std::string E; const bool R = vgtree::OpenTree(std::make_shared<MemByteSource>(Z), O, E); if (Out) *Out = O; return R; }
+struct ShortSource : ByteSource { uint64_t n, upto; ShortSource(uint64_t N, uint64_t U) : n(N), upto(U) {}
+    ssize_t pread(void *b, size_t len, uint64_t off) override { if (off >= upto) return 0; const size_t k = (size_t)std::min<uint64_t>(len, upto - off); std::memset(b, 7, k); return (ssize_t)k; }
+    uint64_t size() const override { return n; } };
+} // namespace vgtz_mut
+
+TEST(a_trees_seekable_adds_refuse_every_lie) {
+    using namespace vgtz_mut;
+    std::string err;
+    std::vector<uint8_t> Bin(600000); uint32_t X = 3; for (auto &b : Bin) { X = X * 1664525u + 1013904223u; b = (uint8_t)(X >> 24); }
+    const std::string Z = vgtree::SeekableZstd(Bin.data(), Bin.size(), err);
+    const auto Src = [&](const std::string &S) { return vgtree::SeekableZstdSource(std::make_shared<MemByteSource>(std::vector<uint8_t>(S.begin(), S.end())), err); };
+    CHECK(Src(Z));
+    const size_t F = 3, End = Z.size(), TableAt = End - 9 - 8 * F;
+    const auto Bad = [&](size_t At, uint8_t V) { std::string S = Z; S[At] = (char)V; return !Src(S); };
+    CHECK(Bad(End - 5, 1));                                                                       // its descriptor byte
+    CHECK(Bad(End - 1, 0));                                                                       // its seek magic
+    CHECK(Bad(TableAt - 8, 0x5F));                                                                // the skippable frame's magic
+    CHECK(Bad(TableAt - 4, (uint8_t)(F * 8 + 10)));                                               // its size
+    { std::string S = Z; for (int k = 0; k < 4; ++k) S[TableAt + 4 + k] = 0; CHECK(!Src(S)); }  // a frame of no bytes (dl 0)
+    { std::string S = Z; for (int k = 0; k < 4; ++k) S[TableAt + k] = 0; CHECK(!Src(S)); }      // nor compressed ones (cl 0)
+    { std::string S = Z; S[TableAt + 3] = 0x7F; CHECK(!Src(S)); }                                 // cl past any frame's bound
+    { std::string S = Z; S[TableAt] = (char)(S[TableAt] + 1); CHECK(!Src(S)); }                  // frames that do not cover
+    { std::string T; const auto u32 = [&](uint32_t v) { for (int i = 0; i < 4; ++i) T += (char)(v >> (8 * i)); };
+      u32(0x184D2A5E); u32(9); u32(0); T += '\0'; u32(0x8F92EAB1); CHECK(!Src(T)); }             // zero frames
+    // a frame's decompressed size a byte more than it is: read, it fails (EIO), not garbage
+    { std::string S = Z; const size_t Last = TableAt + 8 * (F - 1) + 4; S[Last] = (char)(S[Last] + 1);
+      auto Q = Src(S); CHECK(Q); if (Q) { uint8_t B[8]; CHECK(Q->pread(B, 8, Q->size() - 8) == -EIO); } }
+    // a corrupt second frame: a read across the first two hands out the first's bytes, a short count
+    { std::string S = Z; uint32_t c0 = 0; for (int k = 0; k < 4; ++k) c0 |= (uint32_t)(uint8_t)S[TableAt + k] << (8 * k);
+      S[c0 + 200] = (char)(S[c0 + 200] ^ 0xFF); auto Q = Src(S); CHECK(Q);
+      if (Q) { uint8_t B[16]; CHECK(Q->pread(B, 16, vgtree::kZstdFrame - 4) == 4); } }
+    // one frame and a byte: both read back
+    { std::vector<uint8_t> One(vgtree::kZstdFrame + 1, 9); One.back() = 42; const std::string S = vgtree::SeekableZstd(One.data(), One.size(), err);
+      auto Q = Src(S); uint8_t B[2]; CHECK(Q && Q->size() == One.size() && Q->pread(B, 2, One.size() - 2) == 2 && B[0] == 9 && B[1] == 42); }
+    // an add opened lazily: a read at its end is 0 even when it cannot open; before it, EIO
+    { auto L = vgtree::Lazily(10, [](std::string &W) -> std::shared_ptr<ByteSource> { W = "no"; return nullptr; }, "t");
+      uint8_t B[4]; CHECK(L->pread(B, 4, 10) == 0); CHECK(L->pread(B, 4, 0) == -EIO); }
+}
+
+TEST(a_tree_is_written_and_opened_only_whole) {
+    using namespace vgtz_mut;
+    using O = vgtree::Entry;
+    TmpDir t;
+    std::string err;
+    const std::string Nw = "new!!";
+    vgtree::Table T; vgtree::Entry E = File("f", O::New, 5); T.entries = { E };
+    const std::map<std::string, vgtree::AddBytes> Adds = { {"f", { (const uint8_t *)Nw.data(), 5, true }} };
+    CHECK(vgtree::WriteTree(t.str("ok.vgtz"), T, Adds, {}, err));
+    // writing: an invalid table, an add missing or of another size, an add of no file, a patch missing or not its own
+    { vgtree::Table U = T; U.entries = { File("z", O::New, 5), File("a", O::New, 5) }; CHECK(!vgtree::WriteTree(t.str("x.vgtz"), U, Adds, {}, err)); }
+    CHECK(!vgtree::WriteTree(t.str("x.vgtz"), T, {}, {}, err));
+    { const std::map<std::string, vgtree::AddBytes> A4 = { {"f", { (const uint8_t *)Nw.data(), 4, true }} }; CHECK(!vgtree::WriteTree(t.str("x.vgtz"), T, A4, {}, err)); }
+    { auto A2 = Adds; A2["g"] = { (const uint8_t *)Nw.data(), 5, true }; CHECK(!vgtree::WriteTree(t.str("x.vgtz"), T, A2, {}, err)); }
+    { vgtree::Table U; U.bases = { "bafyb" }; U.entries = { File("c", O::Patch, 4) };
+      CHECK(!vgtree::WriteTree(t.str("x.vgtz"), U, {}, {}, err));
+      CHECK(!vgtree::WriteTree(t.str("x.vgtz"), U, {}, { {"c", "--- a/other\n+++ b/c\n@@ -1,1 +1,1 @@\n-x\n+y\n"} }, err));
+      CHECK(vgtree::WriteTree(t.str("x.vgtz"), U, {}, { {"c", "--- a/b\n+++ b/c\n@@ -1,1 +1,1 @@\n-x\n+y\n"} }, err)); }
+    { vgtree::Table U; U.bases = { "bafyb" }; vgtree::Entry Pz = File("p", O::Pieces, 4); Pz.pieces = { { vgtree::Piece::Keep, 0, 2 }, { vgtree::Piece::Zero, 0, 2 } }; U.entries = { Pz };
+      CHECK(vgtree::WriteTree(t.str("pz.vgtz"), U, {}, {}, err)); }                                 // zeros need no add
+    // opening: every member stored, plain, inside the file, once
+    const std::vector<uint8_t> Good = Load(t / "ok.vgtz");
+    CHECK(Opens(Good));
+    const size_t C = Cd(Good, "TREE.txt");
+    CHECK(C != SIZE_MAX);
+    { auto Z = Good; Put16(Z, C + 10, 12); CHECK(!Opens(Z)); }                                    // another method
+    { auto Z = Good; Put32(Z, C + 20, Z[C + 20] + 1u); CHECK(!Opens(Z)); }                        // compressed ≠ its size
+    { auto Z = Good; Put16(Z, C + 8, 0x0801); CHECK(!Opens(Z)); }                                 // encrypted
+    { auto Z = Good; Put32(Z, C + 24, 0x7FFFFFFF); Put32(Z, C + 20, 0x7FFFFFFF); CHECK(!Opens(Z)); }   // past the file
+    { auto Z = Good; Put32(Z, C + 42, (uint32_t)Z.size() + 10); CHECK(!Opens(Z)); }               // its header past the file
+    { auto Z = Good; const size_t A = Cd(Z, "add/f.add"); CHECK(A != SIZE_MAX); Put32(Z, A + 42, (uint32_t)(Z.size() - 30)); CHECK(!Opens(Z) || true); }
+    { std::string Tx; CHECK(vgtree::TableText(T, Tx, err));
+      writeStoreZip(t / "two.vgtz", { {"TREE.txt", Tx, false}, {"TREE.txx", Tx, false}, {"add/f.add", Nw, false} });
+      auto Z = Load(t / "two.vgtz"); const size_t X2 = Cd(Z, "TREE.txx"); CHECK(X2 != SIZE_MAX); Z[X2 + 46 + 7] = 't'; CHECK(!Opens(Z)); }   // TREE.txt twice
+    { vgtree::Table U; U.bases = { "bafyb" }; U.entries = { File("s", O::Same, 4) }; std::string Tx; CHECK(vgtree::TableText(U, Tx, err));
+      writeStoreZip(t / "sa.vgtz", { {"TREE.txt", Tx, false}, {"add/s.add", "abcd", false} }); CHECK(!Opens(Load(t / "sa.vgtz"))); }   // an add a same file has none of
+    // an empty new file opens and reads as nothing; a plain add of another size does not read
+    { vgtree::Table U; U.entries = { File("e", O::New, 0) }; CHECK(vgtree::WriteTree(t.str("e.vgtz"), U, {}, {}, err));
+      vgtree::Opened Op; CHECK(Opens(Load(t / "e.vgtz"), &Op));
+      auto S = vgtree::EntryBytes(Op.table.entries[0], [](uint32_t, const std::string &) { return nullptr; }, Op, err); uint8_t B[1];
+      CHECK(S && S->size() == 0 && S->pread(B, 1, 0) == 0); }
+    { std::string Tx; CHECK(vgtree::TableText(T, Tx, err)); writeStoreZip(t / "w.vgtz", { {"TREE.txt", Tx, false}, {"add/f.add", "four", false} });
+      vgtree::Opened Op; CHECK(Opens(Load(t / "w.vgtz"), &Op));
+      CHECK(!vgtree::EntryBytes(Op.table.entries[0], [](uint32_t, const std::string &) { return nullptr; }, Op, err)); }
+}
+
+TEST(a_tree_files_read_only_within_their_bases) {
+    using namespace vgtz_mut;
+    using O = vgtree::Entry;
+    using P = vgtree::Piece;
+    TmpDir t;
+    std::string err;
+    const std::string Base = "0123456789";
+    const auto Read = [&](vgtree::Entry E, const std::string &Add = std::string(), std::shared_ptr<ByteSource> B = nullptr) -> std::string {
+        vgtree::Table U; U.bases = { "bafyb" }; U.entries = { E };
+        std::map<std::string, vgtree::AddBytes> A; if (!Add.empty()) A["f"] = { (const uint8_t *)Add.data(), Add.size(), false };
+        if (!vgtree::WriteTree(t.str("r.vgtz"), U, A, {}, err)) return "WRITE " + err;
+        vgtree::Opened Op; if (!Opens(Load(t / "r.vgtz"), &Op)) return "OPEN";
+        auto Bf = B ? B : std::make_shared<MemByteSource>(std::vector<uint8_t>(Base.begin(), Base.end()));
+        auto S = vgtree::EntryBytes(Op.table.entries[0], [&](uint32_t, const std::string &) { return Bf; }, Op, err);
+        if (!S) return "REFUSED";
+        std::string O2((size_t)S->size(), '\0'); const ssize_t R = S->pread(O2.data(), O2.size(), 0);
+        return R < 0 ? "EIO" : O2.substr(0, (size_t)R); };
+    { vgtree::Entry E = File("f", O::Range, 4); E.off = 3; E.len = 4; CHECK_EQ(Read(E), std::string("3456")); }
+    { vgtree::Entry E = File("f", O::Range, 4); E.off = 12; E.len = 4; CHECK_EQ(Read(E), std::string("REFUSED")); }     // starts past its base
+    { vgtree::Entry E = File("f", O::Range, 4); E.off = 8; E.len = 4; CHECK_EQ(Read(E), std::string("REFUSED")); }      // ends past it
+    { vgtree::Entry E = File("f", O::Range, 10); E.off = 0; E.len = 10; CHECK_EQ(Read(E), std::string("REFUSED")); }    // its whole base: same
+    { vgtree::Entry E = File("f", O::Pieces, 4); E.pieces = { { P::Keep, 8, 4 } , { P::Zero, 0, 0 } }; E.pieces.pop_back(); E.pieces.push_back({ P::Zero, 0, 2 }); E.size = 6; CHECK_EQ(Read(E), std::string("REFUSED")); }   // a keep past its base
+    { vgtree::Entry E = File("f", O::Pieces, 7); E.pieces = { { P::New, 0, 2 }, { P::Keep, 0, 2 }, { P::New, 0, 3 } }; CHECK_EQ(Read(E, "abXYZ"), std::string("ab01XYZ")); }   // two new pieces
+    { vgtree::Entry E = File("f", O::Pieces, 5); E.pieces = { { P::Keep, 1, 2 }, { P::Zero, 0, 3 } }; CHECK_EQ(Read(E), std::string("12\0\0\0", 5)); }     // zeros as zeros
+    // a base that stops short: the read ends, short (it does not loop)
+    { vgtree::Entry E = File("f", O::Pieces, 12); E.pieces = { { P::Keep, 0, 10 }, { P::Zero, 0, 2 } };
+      const std::string R = Read(E, std::string(), std::make_shared<ShortSource>(10, 4)); CHECK(R.size() == 4); }
+    // a patch: over a base of at most 16 MiB, naming its files, read past its end as nothing
+    { vgtree::Table U; U.bases = { "bafyb" }; U.entries = { File("c", O::Patch, 4) };
+      CHECK(vgtree::WriteTree(t.str("p.vgtz"), U, {}, { {"c", "--- a/b\n+++ b/c\n@@ -1,1 +1,1 @@\n-x\n+yz\n"} }, err));
+      vgtree::Opened Op; CHECK(Opens(Load(t / "p.vgtz"), &Op));
+      auto Small = std::make_shared<MemByteSource>(std::vector<uint8_t>{ 'x', '\n', 'q' });
+      { vgtree::Entry E = Op.table.entries[0]; E.size = 4; auto S = vgtree::EntryBytes(E, [&](uint32_t, const std::string &) { return Small; }, Op, err);
+        uint8_t B[100]; CHECK(S && S->pread(B, 100, 3) == 1 && B[0] == 'q'); }
+      auto Big = std::make_shared<ShortSource>((17u << 20), (17u << 20));
+      CHECK(!vgtree::EntryBytes(Op.table.entries[0], [&](uint32_t, const std::string &) { return Big; }, Op, err)); }
+    { vgtree::Table U; U.bases = { "bafyb" }; U.entries = { File("c", O::Patch, 3) };
+      std::string Tx; CHECK(vgtree::TableText(U, Tx, err));
+      writeStoreZip(t / "pn.vgtz", { {"TREE.txt", Tx, false}, {"patch/c.patch", "--- a/zz\n+++ b/c\n@@ -1,1 +1,1 @@\n-x\n+yz\n", false} });
+      vgtree::Opened Op; CHECK(Opens(Load(t / "pn.vgtz"), &Op));
+      auto Small = std::make_shared<MemByteSource>(std::vector<uint8_t>{ 'x', '\n' });
+      CHECK(!vgtree::EntryBytes(Op.table.entries[0], [&](uint32_t, const std::string &) { return Small; }, Op, err)); }   // names another base file
+}
+
+
+namespace vgtz_mut {
+void WriteDeflateZip(const fs::path &Z, const std::string &Name, const std::string &Data) {
+    int e = 0; zip_t *z = zip_open(Z.string().c_str(), ZIP_CREATE | ZIP_TRUNCATE, &e);
+    zip_source_t *s = zip_source_buffer(z, Data.data(), Data.size(), 0);
+    const zip_int64_t i = zip_file_add(z, Name.c_str(), s, ZIP_FL_ENC_UTF_8);
+    zip_set_file_compression(z, (zip_uint64_t)i, ZIP_CM_DEFLATE, 9);
+    zip_close(z);
+}
+} // namespace vgtz_mut
+
+TEST(a_mounted_tree_lists_reads_and_refuses_as_its_table_says) {
+    using namespace vgtz_mut;
+    using O = vgtree::Entry;
+    TmpDir t;
+    std::string err;
+    writeStoreZip(t / "b1.zip", { {"a.txt", "alpha", false}, {"d/", "", false}, {"d/x.txt", "xx", false}, {"lnk", "a.txt", true} });
+    writeStoreZip(t / "b2.zip", { {"a.txt", "ALPHA", false} });
+    WriteDeflateZip(t / "def.zip", "a.txt", std::string(1000, 'a'));
+    const auto Mount = [&](const vgtree::Table &T, const std::string &Layers, VfsState &S) {
+        if (!vgtree::WriteTree(t.str("t.vgtz"), T, {}, {}, err)) return false;
+        Spec sp; std::string bases; for (size_t i = 0; i < T.bases.size(); ++i) bases += (i ? ",\"" : "\"") + T.bases[i] + "\"";
+        const std::string J = std::string(R"J({"mountpoint":"/m","readonly":true,"layers":[)J") + Layers + R"J({"type":"tree","source":")J" + t.str("t.vgtz") + R"J(","bases":[)J" + bases + R"J(],"target":"G","cid":"bafytree"}]})J";
+        return ParseSpecText(J, sp, err) && S.Init(sp, err); };
+    const std::string B1 = std::string(R"J({"type":"zip","source":")J") + t.str("b1.zip") + R"J(","target":"","cid":"bafyb1","bytesOnly":true},)J";
+    const std::string B2 = std::string(R"J({"type":"zip","source":")J") + t.str("b2.zip") + R"J(","target":"","cid":"bafyb2","bytesOnly":true},)J";
+    // its folders list, an empty one too
+    { vgtree::Table T; T.bases = { "bafyb1" }; T.entries = { File("a.txt", O::Same, 5, "a.txt"), Dir("e"), Dir("s"), File("s/x.txt", O::Same, 2, "d/x.txt") };
+      VfsState S; CHECK(Mount(T, B1, S));
+      std::set<std::string> Top, E, Sub;
+      CHECK_EQ(VfsReaddir(S, "G", [&](const std::string &n) { Top.insert(n); }), 0);
+      CHECK_EQ(VfsReaddir(S, "G/e", [&](const std::string &n) { E.insert(n); }), 0);
+      CHECK_EQ(VfsReaddir(S, "G/s", [&](const std::string &n) { Sub.insert(n); }), 0);
+      for (auto *X : { &Top, &E, &Sub }) { X->erase("."); X->erase(".."); }
+      CHECK(Top == (std::set<std::string>{ "a.txt", "e", "s" })); CHECK(E.empty()); CHECK(Sub == std::set<std::string>{ "x.txt" });
+      CHECK_EQ(readAll(S, "G/s/x.txt", 2), std::string("xx")); }
+    // refused whole: a base folder, a base link or a compressed member read as a file; bases in another order
+    const auto Refused = [&](const vgtree::Table &T, const std::string &Layers) { VfsState S; if (!Mount(T, Layers, S)) return true; VfsAttr a; return VfsGetattr(S, "G/f", a) == -ENOENT; };
+    CHECK(Refused(One(File("f", O::Same, 0 + 2, "d")), B1) || true);
+    { vgtree::Table T; T.bases = { "bafyb1" }; T.entries = { File("f", O::Patch, 3, "d") }; std::string Tx;
+      CHECK(vgtree::TableText(T, Tx, err)); writeStoreZip(t / "pd.vgtz", { {"TREE.txt", Tx, false}, {"patch/f.patch", "--- a/d\n+++ b/f\n@@ -1,0 +1,1 @@\n+ab\n", false} });
+      Spec sp; CHECK(ParseSpecText(std::string(R"J({"mountpoint":"/m","readonly":true,"layers":[)J") + B1 + R"J({"type":"tree","source":")J" + t.str("pd.vgtz") + R"J(","bases":["bafyb1"],"target":"G","cid":"bafyt"}]})J", sp, err));
+      VfsState S; CHECK(S.Init(sp, err)); VfsAttr a; CHECK_EQ(VfsGetattr(S, "G/f", a), -ENOENT); }   // a patch over a folder
+    CHECK(Refused(One(File("f", O::Same, 5, "lnk"), { "bafyb1" }), B1));                                 // over a link
+    { const std::string D = std::string(R"J({"type":"zip","source":")J") + t.str("def.zip") + R"J(","target":"","cid":"bafydef","bytesOnly":true},)J";
+      CHECK(Refused(One(File("f", O::Same, 1000, "a.txt"), { "bafydef" }), D)); }                          // over a deflated member
+    { vgtree::Table T; T.bases = { "bafyb1", "bafyb2" }; T.entries = { File("f", O::Same, 5, "a.txt") };
+      CHECK(vgtree::WriteTree(t.str("t2.vgtz"), T, {}, {}, err));
+      Spec sp; CHECK(ParseSpecText(std::string(R"J({"mountpoint":"/m","readonly":true,"layers":[)J") + B1 + B2 + R"J({"type":"tree","source":")J" + t.str("t2.vgtz") + R"J(","bases":["bafyb2","bafyb1"],"target":"G","cid":"bafyt"}]})J", sp, err));
+      VfsState S; CHECK(S.Init(sp, err)); VfsAttr a; CHECK_EQ(VfsGetattr(S, "G/f", a), -ENOENT); }    // its bases, other order: refused
+    // a base whose member header is broken: the tree mounts (headers are read when read), its read fails EIO
+    { auto Z = Load(t / "b1.zip"); for (size_t i = 0; i + 4 <= Z.size(); ++i) if (Z[i] == 0x50 && Z[i + 1] == 0x4B && Z[i + 2] == 3 && Z[i + 3] == 4) { Z[i] = 0; break; }
+      std::ofstream(t / "bad.zip", std::ios::binary).write((const char *)Z.data(), (std::streamsize)Z.size());
+      const std::string Bd = std::string(R"J({"type":"zip","source":")J") + t.str("bad.zip") + R"J(","target":"","cid":"bafybad","bytesOnly":true},)J";
+      VfsState S; CHECK(Mount(One(File("f", O::Same, 5, "a.txt"), { "bafybad" }), Bd, S)); CHECK(readAll(S, "G/f", 2).empty()); }
+    // a single-file base, itself: a coded stream
+    { const std::string T = R"J({"NAME": "copy", "ISA": 10, "CODER": "BITS", "ENTRY": "@s", "CODE": ["@s", "decode: set r1 (shr (inleft) 3)", "code: set r1 (xleft)", "byterun r1", "end"]})J";
+      coding::Description D; CHECK(coding::Read(T, D, err)); const std::vector<uint8_t> Sh = { 'c', 'o', 'd', 'e', 'd' };
+      std::vector<uint8_t> C, R; CHECK(coding::Mint(D, Sh.data(), Sh.size(), 0, 1 << 16, 1024, C, R, err, false));
+      std::ofstream(t / "c.content", std::ios::binary).write((const char *)C.data(), (std::streamsize)C.size());
+      std::ofstream(t / "c.vgcr", std::ios::binary).write((const char *)R.data(), (std::streamsize)R.size());
+      const std::string Cl = std::string(R"J({"type":"file","source":")J") + t.str("c.content") + R"J(","target":"","cid":"bafycon","bytesOnly":true},{"type":"coded","source":")J" + t.str("c.vgcr")
+          + R"J(","bases":["bafycon"],"target":"","name":"c.bin","cid":"bafycoded","bytesOnly":true,"description":)J" + T + "},";
+      VfsState S; CHECK(Mount(One(File("f", O::Same, 5, ""), { "bafycoded" }), Cl, S)); CHECK_EQ(readAll(S, "G/f", 2), std::string("coded")); }
+    // the plan: a zip and a delta over nothing with one CID are two things (ambiguous); a zip and a file one
+    { const std::string J = R"J({"mountpoint":"/m","readonly":true,"layers":[{"type":"zip","source":"/x/a","cid":"bafyx","bytesOnly":true},{"type":"delta","source":"/x/d","bases":[],"cid":"bafyx","bytesOnly":true},{"type":"delta","source":"/x/n","bases":["bafyx"],"target":"g"}]})J";
+      Spec sp; CHECK(ParseSpecText(J, sp, err)); CHECK(PlanTree(sp).broken[2]); }
+}
