@@ -158,6 +158,10 @@ struct Description {
     bool view = false;                                  // ISA 10: MODE "VIEW" (viewmode.h), else a codec
     uint8_t names = kNamesUtf8;                         // VIEW: how its names are written
     uint8_t sides = 0;                                  // ISA 10: side inputs it reads ("SIDES": n, the stream as side 0 among them)
+    //ISA 10: stream regions [at, at+n) the coder reads BYTE-PAIR SWAPPED (pairs from at; a last odd byte as it is; n
+    //0xFFFFFFFF: to the stream's end), sorted, apart: a format of big-endian 16-bit words read LSB-first (Installer
+    //VISE, bzip2 through BITS16M). The machine sees the swapped bytes; the shipped file is what it serves.
+    std::vector<std::pair<uint32_t, uint32_t>> swap16;
     uint8_t coder = kRange;
     std::vector<Op> ops;
     std::vector<Ex> ex;
@@ -208,6 +212,9 @@ uint64_t SuggestedSpacing(const Description &D, uint64_t Shipped = 0, bool Plain
 // families' predictions, so it is small, and a run of it runs the families); `Predict` false mints a PLAIN one ("VGCR":
 // every decision as the stream has it; fast to run, larger).
 bool UsesPrediction(const Description &D);
+// ISA 10 SWAP16: swap the byte pairs of D's regions within P, the stream's bytes [From, From+N) of Total (pairs wholly
+// inside only: a caller reads pair-aligned).
+void SwapPairs(const Description &D, uint8_t *P, uint64_t From, size_t N, uint64_t Total);
 // Sides: the side inputs 1.. (the layer's SIDES, in order; the shipped stream is side 0), at least D.sides - 1 of them.
 bool Mint(const Description &D, const uint8_t *Shipped, size_t N, size_t ContentSize, size_t ContentCap, uint64_t Spacing,
           std::vector<uint8_t> &Content, std::vector<uint8_t> &Record, std::string &Err, bool Predict = true,
@@ -229,7 +236,7 @@ public:
     static std::shared_ptr<CodedByteSource> Create(std::shared_ptr<ByteSource> Desc, std::shared_ptr<ByteSource> Record,
                                                    std::shared_ptr<ByteSource> Content, uint64_t ShippedSize, std::string &Err,
                                                    const std::vector<std::shared_ptr<ByteSource>> &Sides = {});
-    ssize_t  pread(void *Buf, size_t N, uint64_t Off) override;
+    ssize_t  pread(void *Buf, size_t N, uint64_t Off) override;     // (the shipped bytes: SWAP16 regions swapped back)
     // [Off, Off+N) will be read soon: its segments are asked of the pool now, so a layer above that reads this one front
     // to back finds them decoded (layers PIPELINE: every layer decodes ahead of the one reading it)
     void     prefetch(uint64_t Off, uint64_t N) override;
@@ -249,6 +256,7 @@ public:
     struct Ck { uint64_t out = 0, rec = 0, recLen = 0, dec = 0, hash = 0; };   // hash: a predicted record's, of the segment's shipped bytes
     struct Impl;
 private:
+    ssize_t  preadCoder(void *Buf, size_t N, uint64_t Off);         // the bytes as the machine makes them
     static void remember(Impl &M, uint64_t Off, size_t N);   // where a read ended (read-ahead for readers going front to back)
     std::shared_ptr<Impl> I;
     std::shared_ptr<ByteSource> Rec, Content;

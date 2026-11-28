@@ -120,6 +120,15 @@ bool Validate(const Description &D, std::string &Err) {
         for (const Ex &e : D.ex)
             if (e.op == EX_BITPOS || e.op == EX_DLEFT || e.op == EX_INLEFT || e.op == EX_STREAMPOS) { Err = "a view has no stream: bitpos dleft inleft streampos mean nothing in it"; return false; }
     }
+    if (!D.swap16.empty()) {
+        if (D.isa < 10 || D.view) { Err = D.view ? "a view has no stream to swap (SWAP16)" : "SWAP16 is ISA 10"; return false; }
+        if (D.swap16.size() > 16) { Err = "SWAP16 names at most 16 regions"; return false; }
+        for (size_t k = 0; k < D.swap16.size(); ++k) {
+            const auto [a, n] = D.swap16[k];
+            if (n == 0) { Err = "a SWAP16 region of no bytes"; return false; }
+            if (k + 1 < D.swap16.size() && (n == 0xFFFFFFFFu || (uint64_t)a + n > D.swap16[k + 1].first)) { Err = "SWAP16 regions in order and apart"; return false; }
+        }
+    }
     if (D.sides > kMaxSides || (D.sides && D.isa < 10)) { Err = D.sides > kMaxSides ? "a description reads at most 16 side inputs" : "SIDES is ISA 10"; return false; }
     for (const Ex &e : D.ex) {
         if ((e.op == EX_TABLE && e.imm >= nt) || (e.op == EX_ARR && e.imm >= na)) { Err = "an expression naming something the description lacks"; return false; }
@@ -560,6 +569,7 @@ struct Machine {
     // bytes in (DECODE) / out (CODE)
     const uint8_t *in = nullptr; size_t inn = 0, ip = 0;
     const std::vector<Side> *sides = nullptr;     // ISA 10: the side inputs 1.. (side 0 is `in`, DECODE only)
+    const uint8_t *side0 = nullptr;                // ...as shipped, when `in` is the stream SWAP16 swapped
     std::vector<uint8_t> *out = nullptr;
     std::vector<CopyRun> *runs = nullptr; uint64_t copied = 0;   // CODE on the read side: copy runs kept as ranges
     uint64_t outBase = 0;                                         // CODE: where this run's output starts in the stream (a segment's checkpoint)
@@ -812,7 +822,7 @@ struct Machine {
                 const uint32_t a = m->c == M_SLEN ? 0 : x[m->a];          // (read before o is written: a constant offset sits in o's own register)
                 o = 0;
                 Side Sd;
-                if (m->imm == 0) { if (M != kDecode) { fail("side 0 (the stream) is read only when decoding"); break; } Sd.p = in; Sd.n = inn; }
+                if (m->imm == 0) { if (M != kDecode) { fail("side 0 (the stream) is read only when decoding"); break; } Sd.p = side0 ? side0 : in; Sd.n = inn; }
                 else if (!sides || m->imm - 1 >= sides->size()) { fail("a side input the layer does not give"); break; }
                 else Sd = (*sides)[m->imm - 1];
                 if (m->c == M_SLEN) { o = (uint32_t)std::min<uint64_t>(0xFFFFFFFFu, Sd.n); break; }
@@ -1374,6 +1384,10 @@ bool MintInto(const Description &D, const uint8_t *Shipped, size_t N, size_t Con
               size_t &ContentLen, std::vector<uint8_t> &Record, std::string &Err, bool Predict, const std::vector<Side> &Sides) {
     if (D.view) { Err = "a VIEW lists files; it codes no stream"; return false; }
     if (D.sides > 1 && Sides.size() < (size_t)D.sides - 1u) { Err = "the description reads " + std::to_string(D.sides - 1) + " side input(s) the mint was not given"; return false; }
+    //SWAP16: the machine works on the stream as its coder reads it; side 0 stays the shipped bytes
+    const uint8_t *const Original = Shipped;
+    std::vector<uint8_t> Swapped;
+    if (!D.swap16.empty()) { Swapped.assign(Shipped, Shipped + N); SwapPairs(D, Swapped.data(), 0, N, N); Shipped = Swapped.data(); }
     if (ContentCap > 0xFFFFFFFFu || ContentSize > ContentCap) { Err = "content over 4 GiB is not supported"; return false; }
     Spec S(D);
     if (!S.ok) { Err = "a description too complex to run"; return false; }
@@ -1385,7 +1399,7 @@ bool MintInto(const Description &D, const uint8_t *Shipped, size_t N, size_t Con
     // (predicted: DECODE again over the whole content, every token checked against the family's)
     for (int pass = 0; pass < (predicted ? 2 : 1); ++pass) {
         dec.clear();
-        Machine m(D, S, kDecode); m.in = Shipped; m.inn = N; m.X.w = Buf; m.decOut = &dec; m.e8prev = pass ? &e8first : nullptr; m.sides = &Sides;
+        Machine m(D, S, kDecode); m.in = Shipped; m.inn = N; m.X.w = Buf; m.decOut = &dec; m.e8prev = pass ? &e8first : nullptr; m.sides = &Sides; m.side0 = Original;
         m.X.cap = pass ? ContentLen : ContentSize ? ContentSize : ContentCap; m.noPredict = !pass; m.wholeContent = pass == 1;
         if (pass) { m.pcache = std::make_shared<PredictCache>(); m.pcache->streamBudget = MaxWorkPerByte(D) * ((uint64_t)N + ContentLen + 2 * kLz4hcMaxBlock); }
         if (D.coder == kRange) { m.ip = 1; for (int i = 0; i < 4; ++i) m.code = (m.code << 8) | m.inByte(); }
@@ -1762,7 +1776,40 @@ void CodedByteSource::prefetch(uint64_t Off, uint64_t N) {
     I->ahead(From, std::min<size_t>(I->segOf(std::min<uint64_t>(Size - 1, Off + N - 1)) + 1, From + Cap));
 }
 
+void SwapPairs(const Description &D, uint8_t *P, uint64_t From, size_t N, uint64_t Total) {
+    for (const auto &[a, n] : D.swap16) {
+        const uint64_t e = n == 0xFFFFFFFFu ? Total : std::min<uint64_t>(Total, (uint64_t)a + n);
+        if (e <= a) continue;
+        const uint64_t pe = a + ((e - a) & ~1ull);                  // the pairs' end (a last odd byte stays)
+        uint64_t q = std::max<uint64_t>(a, From);
+        if ((q - a) & 1) ++q;
+        for (; q + 2 <= pe && q + 2 <= From + N; q += 2) std::swap(P[q - From], P[q + 1 - From]);
+    }
+}
+
 ssize_t CodedByteSource::pread(void *Buf, size_t N, uint64_t Off) {
+    if (I->D.swap16.empty()) return preadCoder(Buf, N, Off);
+    if (Off >= Size || !N) return 0;
+    if (N > Size - Off) N = (size_t)(Size - Off);
+    //SWAP16: read pair-aligned, swap back, hand out what was asked
+    uint64_t A = Off, B = Off + N;
+    for (const auto &[a, n] : I->D.swap16) {
+        const uint64_t e = n == 0xFFFFFFFFu ? Size : std::min<uint64_t>(Size, (uint64_t)a + n), pe = e > a ? a + ((e - a) & ~1ull) : a;
+        if (A > a && A < pe && ((A - a) & 1)) --A;
+        if (B > a && B < pe && ((B - a) & 1)) ++B;
+    }
+    std::vector<uint8_t> T((size_t)(B - A));
+    for (size_t Got = 0; Got < T.size();) {
+        const ssize_t R = preadCoder(T.data() + Got, T.size() - Got, A + Got);
+        if (R <= 0) return R < 0 ? R : -EIO;
+        Got += (size_t)R;
+    }
+    SwapPairs(I->D, T.data(), A, T.size(), Size);
+    std::memcpy(Buf, T.data() + (Off - A), N);
+    return (ssize_t)N;
+}
+
+ssize_t CodedByteSource::preadCoder(void *Buf, size_t N, uint64_t Off) {
     if (Off >= Size || !N) return 0;
     if (N > Size - Off) N = (size_t)(Size - Off);
     Impl &M = *I; uint8_t *dst = static_cast<uint8_t *>(Buf);

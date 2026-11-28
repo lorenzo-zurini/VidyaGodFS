@@ -185,6 +185,11 @@ bool Print(const Description &D, std::string &Out, std::string &Err, const TextN
     }
     else field("CODER", D.coder == kBits ? "\"BITS\"" : D.coder == kBits16M ? "\"BITS16M\"" : "\"RANGE\"");
     if (D.sides) field("SIDES", std::to_string(D.sides));
+    if (!D.swap16.empty()) {
+        std::string v = "[";
+        for (size_t k = 0; k < D.swap16.size(); ++k) v += (k ? ", [" : "[") + std::to_string(D.swap16[k].first) + ", " + std::to_string(D.swap16[k].second) + "]";
+        field("SWAP16", v + "]");
+    }
     if (D.shift != 5) field("SHIFT", std::to_string(D.shift));
     if (D.nslots) field("SLOTS", std::to_string(D.nslots));
     if (D.window) field("WINDOW", std::to_string(D.window));
@@ -459,7 +464,7 @@ bool Read(const std::string &Text, Description &Out, std::string &Err, TextNames
     Reader R{D};
     auto bad = [&](const std::string &m) { Err = m; return false; };
     static const std::vector<std::string> known = {"NAME", "ISA", "MODE", "NAMES", "CODER", "SHIFT", "SLOTS", "WINDOW", "MAXLEN", "LEN1SLOT", "HISTORY",
-                                                   "TOKEN", "REGISTERS", "TABLES", "ARRAYS", "HUFFS", "ENTRY", "TOKEN_ENTRY", "CODE", "SIDES"};
+                                                   "TOKEN", "REGISTERS", "TABLES", "ARRAYS", "HUFFS", "ENTRY", "TOKEN_ENTRY", "CODE", "SIDES", "SWAP16"};
     for (auto it = J.begin(); it != J.end(); ++it)
         if (std::find(known.begin(), known.end(), it.key()) == known.end()) return bad("an unknown description field: " + it.key());
     uint32_t v = 0;
@@ -486,6 +491,14 @@ bool Read(const std::string &Text, Description &Out, std::string &Err, TextNames
         return true;
     };
     { uint32_t n = 0; if (!num("SIDES", n, kMaxSides)) return false; D.sides = (uint8_t)n; }
+    if (J.contains("SWAP16")) {                        // ISA 10: [[at, n], …] stream regions the coder reads byte-pair swapped
+        if (!J["SWAP16"].is_array() || J["SWAP16"].empty() || J["SWAP16"].size() > 16) return bad("SWAP16 is a list of [at, n] regions (1 to 16)");
+        for (const auto &R : J["SWAP16"]) {
+            uint32_t a = 0, n = 0;
+            if (!R.is_array() || R.size() != 2 || !U32(R[0], a) || !U32(R[1], n)) return bad("a SWAP16 region is [at, n]");
+            D.swap16.push_back({ a, n });
+        }
+    }
     uint32_t shift = 5, len1 = 0;
     if (!num("SHIFT", shift, 15) || !num("SLOTS", D.nslots, 0xFFFFFFFFu) || !num("WINDOW", D.window, 0xFFFFFFFFu) ||
         !num("MAXLEN", D.maxlen, 0xFFFFFFFFu) || !num("LEN1SLOT", len1, 127)) return false;

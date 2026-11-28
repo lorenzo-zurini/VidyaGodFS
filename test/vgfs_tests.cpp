@@ -6217,3 +6217,38 @@ TEST(side_inputs_are_bounded_and_bound_to_their_record) {
     { Spec sp; std::string e; CHECK(ParseSpecText(ViewSide, sp, e)); const TreePlan P = PlanTree(sp); CHECK(P.broken[3]);
       bool Said = false; for (const auto &W : P.problems) Said |= W.find("files, not bytes") != std::string::npos; CHECK(Said); }
 }
+
+
+// ISA 10 SWAP16 (Installer VISE, bzip2, RE PAK: big-endian words read LSB-first): the coder sees its regions byte-pair
+// swapped; the coded stream serves the shipped bytes; side 0 reads them as shipped.
+TEST(a_description_reads_its_stream_byte_pair_swapped) {
+    std::string err;
+    const auto Run = [&](const std::string &Swap, const std::string &Shipped, const std::string &Coder, const char *Extra = "") {
+        const std::string T = std::string(R"J({"NAME": "sw", "ISA": 10, "CODER": "BITS", "SIDES": 1, "SWAP16": )J") + Swap + R"J(, "ENTRY": "@s", "CODE": ["@s", )J" + Extra
+                            + R"J("decode: set r1 (shr (inleft) 3)", "code: set r1 (xleft)", "byterun r1", "end"]})J";
+        coding::Description D; if (!coding::Read(T, D, err)) return std::string("READ ") + err;
+        std::string Text; if (!coding::Print(D, Text, err) || Text.find("\"SWAP16\"") == std::string::npos) return std::string("PRINT");
+        std::vector<uint8_t> content, rec;
+        const std::vector<uint8_t> S(Shipped.begin(), Shipped.end());
+        if (!coding::Mint(D, S.data(), S.size(), 0, 1 << 16, 1024, content, rec, err, false)) return std::string("MINT ") + err;
+        if (std::string(content.begin(), content.end()) != Coder) return "CONTENT " + std::string(content.begin(), content.end());
+        auto Src = coding::CodedByteSource::Create(std::make_shared<MemByteSource>(coding::Serialize(D)), std::make_shared<MemByteSource>(rec), std::make_shared<MemByteSource>(content), 0, err);
+        if (!Src) return "CREATE " + err;
+        for (uint64_t a = 0; a < S.size(); ++a) for (uint64_t n = 1; a + n <= S.size(); ++n) {   // every range, odd starts and ends too
+            std::vector<uint8_t> B(n);
+            if (Src->pread(B.data(), n, a) != (ssize_t)n || std::memcmp(B.data(), S.data() + a, n) != 0) return "READ AT " + std::to_string(a) + "+" + std::to_string(n);
+        }
+        return std::string();
+    };
+    CHECK_EQ(Run("[[0, 4294967295]]", "ABCDEFG", "BADCFEG"), std::string());                    // to the end; the last odd byte as it is
+    CHECK_EQ(Run("[[2, 4]]", "ABCDEFGH", "ABDCFEGH"), std::string());                           // one region
+    CHECK_EQ(Run("[[1, 2], [4, 3]]", "ABCDEFGH", "ACBDFEGH"), std::string());                   // two; the second's odd byte stays
+    CHECK_EQ(Run("[[0, 4294967295]]", "ABCD", "BADC", "\"decode: assert (eq (sbyte 0 0) 65)\", "), std::string());   // side 0: as shipped
+    coding::Description X;
+    CHECK(!coding::Read(R"J({"NAME": "x", "ISA": 10, "CODER": "BITS", "SWAP16": [[0, 4], [2, 4]], "ENTRY": "@s", "CODE": ["@s", "end"]})J", X, err));   // overlapping
+    CHECK(!coding::Read(R"J({"NAME": "x", "ISA": 10, "CODER": "BITS", "SWAP16": [[0, 4294967295], [8, 2]], "ENTRY": "@s", "CODE": ["@s", "end"]})J", X, err));   // after "to the end"
+    CHECK(!coding::Read(R"J({"NAME": "x", "ISA": 10, "CODER": "BITS", "SWAP16": [[0, 0]], "ENTRY": "@s", "CODE": ["@s", "end"]})J", X, err));
+    CHECK(!coding::Read(R"J({"NAME": "x", "ISA": 9, "CODER": "BITS", "SWAP16": [[0, 4]], "ENTRY": "@s", "CODE": ["@s", "end"]})J", X, err));
+    CHECK(!coding::Read(R"J({"NAME": "x", "ISA": 10, "MODE": "VIEW", "NAMES": "ascii", "SWAP16": [[0, 4]], "ENTRY": "@s", "CODE": ["@s", "end"]})J", X, err));
+    CHECK(!coding::Read(R"J({"NAME": "x", "ISA": 10, "CODER": "BITS", "SWAP16": [0, 4], "ENTRY": "@s", "CODE": ["@s", "end"]})J", X, err));
+}
