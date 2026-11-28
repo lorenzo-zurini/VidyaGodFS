@@ -33,7 +33,7 @@ TreePlan PlanTree(const Spec &S, const std::vector<bool> &Failed)
 {
     const size_t N = S.layers.size();
     TreePlan P;
-    P.mounts.resize(N); P.bases.resize(N); P.maskedUnder.resize(N); P.whole.assign(N, false); P.broken.assign(N, false);
+    P.mounts.resize(N); P.bases.resize(N); P.sides.resize(N); P.maskedUnder.resize(N); P.whole.assign(N, false); P.broken.assign(N, false);
     std::unordered_map<std::string, size_t> Carrier;   // CID -> the first layer carrying it (one CID, one file)
     //A CID two layers carry with different bytes (the same record or delta over different bases: a per-file chain's
     //unchanged record): which file it names is not one thing, so anything built over it is refused, never given the
@@ -54,7 +54,7 @@ TreePlan PlanTree(const Spec &S, const std::vector<bool> &Failed)
             //bytes as stored (a file, a zip) are one CID's bytes whichever type carries them; rebuilt ones (a delta, a
             //coded stream, a view, a tree) are their type's over their bases
             const auto Kind = [](const LayerSpec &X) { return X.type == LayerType::Zip ? LayerType::File : X.type; };
-            if (!New && (S.layers[It->second].bases != L.bases || Kind(S.layers[It->second]) != Kind(L))) Ambiguous.insert(L.cid);
+            if (!New && (S.layers[It->second].bases != L.bases || S.layers[It->second].sides != L.sides || Kind(S.layers[It->second]) != Kind(L))) Ambiguous.insert(L.cid);
         }
     }
     //Which deltas can rebuild: every CID on a zip, a file, or a delta that can; no ring.
@@ -82,6 +82,19 @@ TreePlan PlanTree(const Spec &S, const std::vector<bool> &Failed)
                 else if (!Rebuilds(It->second) && Why.empty()) Why = "it names " + C + ", the delta " + Name(S.layers[It->second]) + " that cannot rebuild";
             }
         }
+        for (const std::string &C : S.layers[D].sides)       // a coded stream's side inputs: bytes, as its content
+        {
+            const auto It = Carrier.find(C);
+            if (It == Carrier.end()) { if (Why.empty()) Why = "its side input " + C + " is on no zip, delta or file here"; continue; }
+            if (Ambiguous.count(C)) { if (Why.empty()) Why = "its side input " + C + " is carried by two layers here with different bytes"; continue; }
+            if (CarriesFiles(S.layers[It->second])) { if (Why.empty()) Why = "its side input " + C + " is a view or tree: files, not bytes"; continue; }
+            P.sides[D].push_back(It->second);
+            if (Rebuilt(S.layers[It->second]))
+            {
+                if (Seen[It->second] == Visiting) { if (Why.empty()) Why = "its bases name each other in a ring"; }
+                else if (!Rebuilds(It->second) && Why.empty()) Why = "its side input " + C + " cannot rebuild";
+            }
+        }
         P.broken[D] = !Why.empty();
         if (P.broken[D]) P.problems.push_back(std::string(S.layers[D].type == LayerType::Coded ? "coded stream " : S.layers[D].type == LayerType::View ? "view " : S.layers[D].type == LayerType::Tree ? "tree " : "delta ") + Name(S.layers[D]) + " (at '" + S.layers[D].target + "') cannot rebuild: " + Why);
         Seen[D] = Done;
@@ -94,9 +107,7 @@ TreePlan PlanTree(const Spec &S, const std::vector<bool> &Failed)
     //steps, not a million. Per CID: place -> the highest layer whose placements beneath it are hidden there.
     std::unordered_map<std::string, std::vector<size_t>> NamedBy;   // CID -> the rebuilding deltas naming it
     for (size_t D = 0; D < N; ++D)
-        //a tree hides its bases too, and a view its content: what a tree reads through a view (a disc) is hidden at the tree's
-        //place with the view, and shows only where a layer of its own places it elsewhere (an emulator's image)
-        if ((S.layers[D].type == LayerType::Delta || S.layers[D].type == LayerType::Tree || S.layers[D].type == LayerType::View) && !P.broken[D])
+        if ((S.layers[D].type == LayerType::Delta || S.layers[D].type == LayerType::Tree) && !P.broken[D])   // a tree hides its bases too
             for (const std::string &C : S.layers[D].bases) NamedBy[C].push_back(D);
     std::unordered_map<std::string, std::map<std::string, size_t>> Down;
     std::unordered_set<std::string> Passed;
@@ -119,6 +130,38 @@ TreePlan PlanTree(const Spec &S, const std::vector<bool> &Failed)
         if (!(CarriesBytes(S.layers[L]) || CarriesFiles(S.layers[L])) || S.layers[L].cid.empty()) continue;
         for (const auto &[Place, Upto] : DownOf(S.layers[L].cid))
             if (L < Upto) P.maskedUnder[L].push_back(Place);
+    }
+    //A view's content (a disc) is hidden where it lies directly in the view's own folder, or in the folder of whatever
+    //hides the view (the tree that reads it): there it is what the view and the tree show, not a file of its own. A
+    //placement deeper down or elsewhere (a recompilation reading its disc from assets/, an emulator's image) is the
+    //package's own and shows.
+    std::unordered_map<std::string, std::vector<size_t>> ViewsOf;   // content CID -> the views reading it
+    for (size_t D = 0; D < N; ++D)
+        if (S.layers[D].type == LayerType::View && !P.broken[D]) for (const std::string &C : S.layers[D].bases) ViewsOf[C].push_back(D);
+    for (size_t L = 0; L < N; ++L)
+    {
+        const LayerSpec &CL = S.layers[L];
+        if (!CarriesBytes(CL) || CL.cid.empty()) continue;
+        const auto V = ViewsOf.find(CL.cid);
+        if (V == ViewsOf.end()) continue;
+        std::map<std::string, size_t> Places;                  // folder -> the highest layer hiding there
+        for (size_t D : V->second)
+        {
+            for (const auto &M : P.mounts[D]) { auto &U = Places[M.second]; U = std::max(U, D); }
+            if (!S.layers[D].cid.empty()) for (const auto &[Place, Upto] : std::map<std::string, size_t>(DownOf(S.layers[D].cid))) { auto &U = Places[Place]; U = std::max(U, Upto); }
+        }
+        for (const auto &M : P.mounts[L])
+        {
+            //where it lies: a file in its target folder by its own name, or at its submount's path; anything else at its place
+            std::string Folder = M.second, Path = M.second;
+            if (CL.type == LayerType::File)
+            {
+                if (M.first.empty()) Path = (M.second.empty() ? std::string() : M.second + "/") + Name(CL);
+                else { const size_t S2 = M.second.find_last_of('/'); Folder = S2 == std::string::npos ? std::string() : M.second.substr(0, S2); }
+            }
+            const auto It = Places.find(Folder);
+            if (It != Places.end() && L < It->second) P.maskedUnder[L].push_back(Path);
+        }
     }
     //What a layer hides of itself (a re-provided copy: the paths later layers rewrite stay below it).
     for (size_t L = 0; L < N; ++L)
@@ -164,7 +207,14 @@ std::shared_ptr<ByteSource> LayerBytes::Get(size_t I, std::string *Err)
         auto Content = Get(P.bases[I][0], &Why);
         if (!Content) return Fail("its content " + L.bases[0] + " has no bytes (" + Why + ")");
         auto Desc = std::make_shared<MemByteSource>(std::vector<uint8_t>(L.description.begin(), L.description.end()));
-        Src = coding::CodedByteSource::Create(Desc, Src, Content, 0, Why);
+        std::vector<std::shared_ptr<ByteSource>> Sides;
+        for (size_t K : P.sides[I])
+        {
+            auto V = Get(K, &Why);
+            if (!V) return Fail("its side input " + S.layers[K].cid + " has no bytes (" + Why + ")");
+            Sides.push_back(std::move(V));
+        }
+        Src = coding::CodedByteSource::Create(Desc, Src, Content, 0, Why, Sides);
         if (!Src) return Fail("bad coded stream " + L.source + ": " + Why);
         for (size_t B : P.bases[I])                          // the stream reads its content through its own reference
         {

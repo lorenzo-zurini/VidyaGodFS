@@ -6106,4 +6106,114 @@ TEST(a_disc_a_tree_reads_through_its_view_is_hidden_at_the_trees_place) {
     { Spec sp; CHECK(ParseSpecText(Spec_("media"), sp, err)); VfsState S; CHECK(S.Init(sp, err));
       VfsAttr a; CHECK_EQ(VfsGetattr(S, "media/disc.iso", a), 0);                               // placed elsewhere: shown there
       CHECK_EQ(readAll(S, "G/game.xbe", 2), std::string("hello")); }
+    { Spec sp; CHECK(ParseSpecText(Spec_("G/assets"), sp, err)); VfsState S; CHECK(S.Init(sp, err));   // deeper inside the tree's
+      VfsAttr a; CHECK_EQ(VfsGetattr(S, "G/assets/disc.iso", a), 0);                            // folder (a recompilation reads it there):
+      CHECK_EQ(readAll(S, "G/game.xbe", 2), std::string("hello")); }                            // the package's own placement, shown
+}
+
+
+// ISA 10 SIDE INPUTS (the Packagizer's InstallShield 6+: a cab's file table lives in data1.hdr, beside it): a description
+// reads named files beside its stream, side 0 being the stream itself when decoding.
+TEST(a_description_reads_its_side_inputs) {
+    std::string err;
+    const std::vector<uint8_t> shipped = { 'h', 'e', 'l', 'l', 'o', ' ', 's', 'i', 'd', 'e', 's', '!' };
+    const std::vector<uint8_t> hdr = { 12, 0, 0, 0, 0x7A };
+    const std::string T = R"J({"NAME": "sided", "ISA": 10, "CODER": "BITS", "SIDES": 2, "ENTRY": "@s", "CODE": ["@s",
+        "byterun (su32 1 0)", "assert (eq (sbyte 1 4) 0x7A)", "assert (eq (slen 1) 5)", "assert (eq (su16 1 0) 12)",
+        "decode: assert (eq (slen 0) 12)", "decode: assert (eq (sbyte 0 11) 33)", "end"]})J";
+    coding::Description D; CHECK(coding::Read(T, D, err) && D.sides == 2);
+    std::string Text; CHECK(coding::Print(D, Text, err) && Text.find("\"SIDES\": 2") != std::string::npos && Text.find("(su32 1 0)") != std::string::npos && Text.find("(slen 0)") != std::string::npos);
+    coding::Description Back; CHECK(coding::Read(Text, Back, err) && coding::Serialize(Back) == coding::Serialize(D));
+    std::vector<uint8_t> content, rec;
+    const std::vector<coding::Side> Sides = { { hdr.data(), hdr.size() } };
+    CHECK(coding::Mint(D, shipped.data(), shipped.size(), 0, 1 << 16, 1024, content, rec, err, false, Sides));
+    CHECK(content == shipped);
+    // read back through the record, its side given as bytes
+    auto Src = coding::CodedByteSource::Create(std::make_shared<MemByteSource>(coding::Serialize(D)), std::make_shared<MemByteSource>(rec),
+                                               std::make_shared<MemByteSource>(content), 0, err, { std::make_shared<MemByteSource>(hdr) });
+    CHECK(Src && Src->size() == shipped.size());
+    if (Src) { std::vector<uint8_t> B(shipped.size()); CHECK(Src->pread(B.data(), B.size(), 0) == (ssize_t)B.size() && B == shipped); }
+    // refused: no side given (mint, read); a side too short; a side the description does not declare; side 0 when coding
+    { std::vector<uint8_t> c, r; CHECK(!coding::Mint(D, shipped.data(), shipped.size(), 0, 1 << 16, 1024, c, r, err, false) && err.find("side input") != std::string::npos); }
+    CHECK(!coding::CodedByteSource::Create(std::make_shared<MemByteSource>(coding::Serialize(D)), std::make_shared<MemByteSource>(rec), std::make_shared<MemByteSource>(content), 0, err));
+    { const std::vector<uint8_t> shortHdr = { 12, 0, 0, 0 }; const std::vector<coding::Side> S2 = { { shortHdr.data(), shortHdr.size() } };
+      std::vector<uint8_t> c, r; CHECK(!coding::Mint(D, shipped.data(), shipped.size(), 0, 1 << 16, 1024, c, r, err, false, S2) && err.find("past its end") != std::string::npos); }
+    coding::Description X;
+    CHECK(!coding::Read(R"J({"NAME": "x", "ISA": 10, "CODER": "BITS", "SIDES": 2, "ENTRY": "@s", "CODE": ["@s", "byterun (sbyte 2 0)", "end"]})J", X, err));
+    CHECK(!coding::Read(R"J({"NAME": "x", "ISA": 10, "CODER": "BITS", "SIDES": 17, "ENTRY": "@s", "CODE": ["@s", "end"]})J", X, err));
+    CHECK(!coding::Read(R"J({"NAME": "x", "ISA": 9, "CODER": "BITS", "SIDES": 1, "ENTRY": "@s", "CODE": ["@s", "end"]})J", X, err));
+    CHECK(!coding::Read(R"J({"NAME": "x", "ISA": 10, "CODER": "BITS", "SIDES": 1, "ENTRY": "@s", "CODE": ["@s", "byterun (sbyte r1 0)", "end"]})J", X, err));   // by number only
+    { coding::Description Z; CHECK(coding::Read(R"J({"NAME": "z", "ISA": 10, "CODER": "BITS", "SIDES": 1, "ENTRY": "@s", "CODE": ["@s",
+        "byterun (slen 0)", "end"]})J", Z, err));
+      std::vector<uint8_t> c, r; CHECK(!coding::Mint(Z, shipped.data(), shipped.size(), 0, 1 << 16, 1024, c, r, err, false) && err.find("only when decoding") != std::string::npos); }
+    // a view reads them too: side 0 its content, 1.. the layer's
+    coding::Description V; CHECK(coding::Read(R"J({"NAME": "v", "ISA": 10, "MODE": "VIEW", "NAMES": "ascii", "SIDES": 2, "ENTRY": "@v", "CODE": ["@v",
+        "echar 97", "efinish (sbyte 0 0) (sbyte 1 4)", "end"]})J", V, err));
+    MemByteSource Content(std::vector<uint8_t>(400, 1));
+    std::vector<coding::ViewEntry> L;
+    CHECK(coding::RunView(V, Content, L, err, 1ull << 32, { std::make_shared<MemByteSource>(std::vector<uint8_t>{ 0, 0, 0, 0, 200 }) }));
+    CHECK(L.size() == 1 && L[0].size() == 200 && L[0].extents[0].first == 1);
+    CHECK(!coding::RunView(V, Content, L, err));                                                  // its side not given
+    CHECK(!coding::RunView(V, Content, L, err, 1ull << 32, { std::make_shared<MemByteSource>(std::vector<uint8_t>{ 0, 0 }) }) && err.find("past its end") != std::string::npos);
+}
+
+TEST(a_coded_layer_mounts_with_its_side_inputs) {
+    TmpDir t;
+    std::string err;
+    const std::vector<uint8_t> shipped = { 'd', 'a', 't', 'a', '1' };
+    const std::vector<uint8_t> hdr = { 5, 0, 0, 0 };
+    const std::string T = R"J({"NAME": "sided", "ISA": 10, "CODER": "BITS", "SIDES": 2, "ENTRY": "@s", "CODE": ["@s", "byterun (su32 1 0)", "end"]})J";
+    coding::Description D; CHECK(coding::Read(T, D, err));
+    std::vector<uint8_t> content, rec; const std::vector<coding::Side> Sides = { { hdr.data(), hdr.size() } };
+    CHECK(coding::Mint(D, shipped.data(), shipped.size(), 0, 1 << 16, 1024, content, rec, err, false, Sides));
+    const auto W = [&](const char *N, const std::vector<uint8_t> &B) { std::ofstream(t / N, std::ios::binary).write((const char *)B.data(), (std::streamsize)B.size()); };
+    W("c.content", content); W("c.vgcr", rec); W("data1.hdr", hdr);
+    const auto Spec_ = [&](bool WithSide) {
+        return std::string(R"J({"mountpoint":"/m","readonly":true,"layers":[{"type":"file","source":")J") + t.str("c.content") + R"J(","target":"","cid":"bafycontent","bytesOnly":true},)J"
+             + R"J({"type":"file","source":")J" + t.str("data1.hdr") + R"J(","target":"G","cid":"bafyhdr"},{"type":"coded","source":")J" + t.str("c.vgcr")
+             + R"J(","bases":["bafycontent"],"target":"G","name":"data1.cab","description":)J" + T + (WithSide ? R"J(,"sides":["bafyhdr"])J" : "") + "}]}"; };
+    { Spec sp; CHECK(ParseSpecText(Spec_(true), sp, err)); VfsState S; CHECK(S.Init(sp, err));
+      CHECK_EQ(readAll(S, "G/data1.cab", 2), std::string("data1"));
+      VfsAttr a; CHECK_EQ(VfsGetattr(S, "G/data1.hdr", a), 0); }                                   // the side input is a file of its own too
+    { Spec sp; CHECK(ParseSpecText(Spec_(false), sp, err)); VfsState S; CHECK(S.Init(sp, err));   // no side named: it does not open
+      VfsAttr a; CHECK(VfsGetattr(S, "G/data1.cab", a) != 0 || readAll(S, "G/data1.cab", 2).empty()); }
+    // a side the plan cannot find refuses the stream (a problem, nothing served)
+    { std::string Sx = Spec_(true); Sx.replace(Sx.find("\"sides\":[\"bafyhdr\"]"), 19, "\"sides\":[\"bafynone\"]");
+      Spec sp; CHECK(ParseSpecText(Sx, sp, err)); const TreePlan P = PlanTree(sp); CHECK(P.broken[2]); }
+    Spec Bad; CHECK(!ParseSpecText(R"J({"mountpoint":"/m","layers":[{"type":"zip","source":"/x","sides":["a"]}]})J", Bad, err));   // a zip has no sides
+}
+
+
+// The adversary review of SIDES (2026-11-28): the cap, the record bound to its sides, the twin path, the plan.
+namespace { struct ClaimsHuge : ByteSource { ssize_t pread(void *, size_t, uint64_t) override { return -1; } uint64_t size() const override { return UINT64_MAX - 1; } }; }
+TEST(side_inputs_are_bounded_and_bound_to_their_record) {
+    std::string err;
+    const std::vector<uint8_t> shipped = { 'd', 'a', 't', 'a', '1' };
+    const std::vector<uint8_t> hdr = { 5, 0, 0, 0 }, other = { 5, 0, 0, 1 };
+    const std::string T = R"J({"NAME": "sided", "ISA": 10, "CODER": "BITS", "SIDES": 2, "ENTRY": "@s", "CODE": ["@s", "byterun (su32 1 0)", "end"]})J";
+    coding::Description D; CHECK(coding::Read(T, D, err));
+    std::vector<uint8_t> content, rec; const std::vector<coding::Side> Sides = { { hdr.data(), hdr.size() } };
+    CHECK(coding::Mint(D, shipped.data(), shipped.size(), 0, 1 << 16, 1024, content, rec, err, false, Sides));
+    const auto Desc = std::make_shared<MemByteSource>(coding::Serialize(D));
+    const auto Rec = std::make_shared<MemByteSource>(rec), Con = std::make_shared<MemByteSource>(content);
+    // the same length, other bytes (its first four still say 5): refused, never other bytes served
+    CHECK(!coding::CodedByteSource::Create(Desc, Rec, Con, 0, err, { std::make_shared<MemByteSource>(other) }) && err.find("other side inputs") != std::string::npos);
+    CHECK(coding::CodedByteSource::Create(Desc, Rec, Con, 0, err, { std::make_shared<MemByteSource>(hdr) }));
+    // a side claiming 2^64 - 2 bytes (a peer's coded layer can) beside a small one: refused, not wrapped past the cap
+    CHECK(!coding::CodedByteSource::Create(Desc, Rec, Con, 0, err, { std::make_shared<MemByteSource>(hdr), std::make_shared<ClaimsHuge>() }) && err.find("256 MiB") != std::string::npos);
+    // expanding (a predicted record's plain twin path) reads the sides too
+    std::vector<uint8_t> Sb(shipped.size()), Cb(content.size()), Plain;
+    CHECK(coding::ExpandInto(Desc, Rec, Con, Sb.data(), Sb.size(), Cb.data(), Cb.size(), 1024, Plain, err, { std::make_shared<MemByteSource>(hdr) }));
+    CHECK(Sb == shipped && !Plain.empty());
+    CHECK(!coding::ExpandInto(Desc, Rec, Con, Sb.data(), Sb.size(), Cb.data(), Cb.size(), 1024, Plain, err));
+    // the plan: one CID over other sides is two values (ambiguous); a side that is a view is files, not bytes
+    const std::string Two = R"J({"mountpoint":"/m","readonly":true,"layers":[{"type":"file","source":"/x/c","cid":"bafyc"},{"type":"file","source":"/x/h1","cid":"bafyh1"},{"type":"file","source":"/x/h2","cid":"bafyh2"},)J"
+        R"J({"type":"coded","source":"/x/r","bases":["bafyc"],"name":"a.cab","description":)J" + T + R"J(,"sides":["bafyh1"],"cid":"bafyrec"},)J"
+        R"J({"type":"coded","source":"/x/r","bases":["bafyc"],"name":"a.cab","description":)J" + T + R"J(,"sides":["bafyh2"],"cid":"bafyrec"},)J"
+        R"J({"type":"delta","source":"/x/next","bases":["bafyrec"],"target":"g"}]})J";
+    { Spec sp; std::string e; CHECK(ParseSpecText(Two, sp, e)); const TreePlan P = PlanTree(sp); CHECK(P.broken[5]); }
+    const std::string ViewSide = R"J({"mountpoint":"/m","readonly":true,"layers":[{"type":"file","source":"/x/c","cid":"bafyc"},{"type":"file","source":"/x/i","cid":"bafyimg"},)J"
+        R"J({"type":"view","source":"/x/l","bases":["bafyimg"],"cid":"bafylist"},{"type":"coded","source":"/x/r","bases":["bafyc"],"name":"a.cab","description":)J" + T + R"J(,"sides":["bafylist"]}]})J";
+    { Spec sp; std::string e; CHECK(ParseSpecText(ViewSide, sp, e)); const TreePlan P = PlanTree(sp); CHECK(P.broken[3]);
+      bool Said = false; for (const auto &W : P.problems) Said |= W.find("files, not bytes") != std::string::npos; CHECK(Said); }
 }

@@ -48,7 +48,7 @@ bool DivEx(uint8_t op) { return op == EX_DIV || op == EX_MOD; }
 bool UsesE8(const Description &D) { for (const Op &o : D.ops) if (o.op == OP_E8FRAME) return true; return false; }
 bool UsesLzx(const Description &D) { for (const Op &o : D.ops) if (o.op == OP_LZXFOLDER) return true; return false; }
 bool LzxKnob(uint32_t k) { const uint32_t w = k & 0xFF, sp = (k >> 8) & 0xFF; return w >= 15 && w <= 21 && sp >= 1 && sp <= 32 && (k >> 16) == 0; }
-bool UnaryEx(uint8_t op) { return op == EX_BYTE || op == EX_TABLE || op == EX_ARR || op == EX_LOG2SLOT || (op >= EX_U16 && op <= EX_U32BE); }
+bool UnaryEx(uint8_t op) { return op == EX_BYTE || op == EX_TABLE || op == EX_ARR || op == EX_LOG2SLOT || (op >= EX_U16 && op <= EX_U32BE) || (op >= EX_SBYTE && op <= EX_SU32); }
 bool CodingOp(uint8_t op) { return op <= OP_HUFF || op == OP_RAWBYTES; }
 
 } // namespace
@@ -120,8 +120,10 @@ bool Validate(const Description &D, std::string &Err) {
         for (const Ex &e : D.ex)
             if (e.op == EX_BITPOS || e.op == EX_DLEFT || e.op == EX_INLEFT || e.op == EX_STREAMPOS) { Err = "a view has no stream: bitpos dleft inleft streampos mean nothing in it"; return false; }
     }
+    if (D.sides > kMaxSides || (D.sides && D.isa < 10)) { Err = D.sides > kMaxSides ? "a description reads at most 16 side inputs" : "SIDES is ISA 10"; return false; }
     for (const Ex &e : D.ex) {
         if ((e.op == EX_TABLE && e.imm >= nt) || (e.op == EX_ARR && e.imm >= na)) { Err = "an expression naming something the description lacks"; return false; }
+        if (e.op >= EX_SBYTE && e.op <= EX_SLEN && (D.isa < 10 || e.imm >= D.sides)) { Err = D.isa < 10 ? "an expression newer than the instruction set it names" : "a side read of a side the description does not declare (SIDES)"; return false; }
         if ((e.op == EX_STREAMPOS && D.isa < 4) || (e.op >= EX_U16 && e.op <= EX_U32BE && D.isa < 6) || (DivEx(e.op) && D.isa < 7)) { Err = "an expression newer than the instruction set it names"; return false; }
     }
     return true;
@@ -140,7 +142,7 @@ struct PriceInit { PriceInit() { for (uint32_t i = 8; i < 2048; i += 16) { uint3
 enum : uint8_t { M_ADD, M_ADDI, M_SUB, M_SUBI, M_RSUBI, M_MUL, M_MULI, M_SHL, M_SHLI, M_SHR, M_SHRI, M_AND, M_ANDI, M_OR, M_ORI, M_XOR, M_XORI,
                  M_LT, M_LTI, M_EQ, M_EQI, M_NE, M_NEI, M_GE, M_GEI, M_LDI, M_COPY,
                  M_BYTE, M_TABLE, M_ARR, M_LOG2, M_BITPOS, M_DLEFT, M_XLEFT, M_INLEFT, M_SPOS, M_U16, M_U32, M_U16BE, M_U32BE,
-                 M_DIV, M_DIVI, M_MOD, M_MODI };
+                 M_DIV, M_DIVI, M_MOD, M_MODI, M_SBYTE, M_SU16, M_SU32, M_SLEN };
 struct Mu { uint8_t c; uint16_t d, a, b; uint32_t imm; };
 // An operand resolved once: a constant, a register, an AFFINE form (a constant plus up to four terms, each
 // ((src >> rs) & mask) << ls times mul, src a register or the content byte at a register + offset: what nearly every
@@ -196,12 +198,13 @@ struct Spec {
             for (const uint16_t i : nodes) {
                 if (isConst[i] || D.ex[i].op == EX_REG) continue;
                 const Ex &e = D.ex[i]; const uint16_t d = (uint16_t)(kRegs + i);
-                if (UnaryEx(e.op) || e.op == EX_BITPOS || e.op == EX_DLEFT || e.op == EX_XLEFT || e.op == EX_INLEFT || e.op == EX_STREAMPOS) {
+                if (UnaryEx(e.op) || e.op == EX_BITPOS || e.op == EX_DLEFT || e.op == EX_XLEFT || e.op == EX_INLEFT || e.op == EX_STREAMPOS || e.op == EX_SLEN) {
                     uint16_t a = 0;
                     if (UnaryEx(e.op)) { if (isConst[e.a]) { mu.push_back({M_LDI, d, 0, 0, cval[e.a]}); a = d; } else a = loc(e.a); }
                     const uint8_t c = e.op == EX_BYTE ? M_BYTE : e.op == EX_TABLE ? M_TABLE : e.op == EX_ARR ? M_ARR : e.op == EX_LOG2SLOT ? M_LOG2 :
                                       e.op == EX_BITPOS ? M_BITPOS : e.op == EX_DLEFT ? M_DLEFT : e.op == EX_XLEFT ? M_XLEFT : e.op == EX_INLEFT ? M_INLEFT :
-                                      e.op == EX_U16 ? M_U16 : e.op == EX_U32 ? M_U32 : e.op == EX_U16BE ? M_U16BE : e.op == EX_U32BE ? M_U32BE : M_SPOS;
+                                      e.op == EX_U16 ? M_U16 : e.op == EX_U32 ? M_U32 : e.op == EX_U16BE ? M_U16BE : e.op == EX_U32BE ? M_U32BE :
+                                      e.op == EX_SBYTE ? M_SBYTE : e.op == EX_SU16 ? M_SU16 : e.op == EX_SU32 ? M_SU32 : e.op == EX_SLEN ? M_SLEN : M_SPOS;
                     mu.push_back({c, d, a, 0, e.imm}); continue;
                 }
                 static const uint8_t RR0[] = {0, 0, M_ADD, M_SUB, M_MUL, M_SHL, M_SHR, M_AND, M_OR, M_XOR, M_LT, M_EQ, M_NE, M_GE};
@@ -556,6 +559,7 @@ struct Machine {
     uint64_t wb = 0; bool bytesMode = true;
     // bytes in (DECODE) / out (CODE)
     const uint8_t *in = nullptr; size_t inn = 0, ip = 0;
+    const std::vector<Side> *sides = nullptr;     // ISA 10: the side inputs 1.. (side 0 is `in`, DECODE only)
     std::vector<uint8_t> *out = nullptr;
     std::vector<CopyRun> *runs = nullptr; uint64_t copied = 0;   // CODE on the read side: copy runs kept as ranges
     uint64_t outBase = 0;                                         // CODE: where this run's output starts in the stream (a segment's checkpoint)
@@ -804,6 +808,18 @@ struct Machine {
             case M_XLEFT: { const uint64_t sz = M == kDecode ? X.cap : X.size; o = sz > place() ? (uint32_t)std::min<uint64_t>(0xFFFFFFFFu, sz - place()) : 0; break; }
             case M_INLEFT: o = M == kDecode ? (uint32_t)std::min<uint64_t>(0xFFFFFFFFu, inn * 8 > bipos ? inn * 8 - bipos : 0) : 0; break;
             case M_SPOS: o = (uint32_t)std::min<uint64_t>(0xFFFFFFFFu, M == kDecode ? (D.coder != kRange ? bipos >> 3 : ip) : M == kCode && out ? outBase + out->size() + copied + (uint64_t)(bn >> 3) : 0); break;
+            case M_SBYTE: case M_SU16: case M_SU32: case M_SLEN: {      // ISA 10: a side input
+                const uint32_t a = m->c == M_SLEN ? 0 : x[m->a];          // (read before o is written: a constant offset sits in o's own register)
+                o = 0;
+                Side Sd;
+                if (m->imm == 0) { if (M != kDecode) { fail("side 0 (the stream) is read only when decoding"); break; } Sd.p = in; Sd.n = inn; }
+                else if (!sides || m->imm - 1 >= sides->size()) { fail("a side input the layer does not give"); break; }
+                else Sd = (*sides)[m->imm - 1];
+                if (m->c == M_SLEN) { o = (uint32_t)std::min<uint64_t>(0xFFFFFFFFu, Sd.n); break; }
+                const unsigned w = m->c == M_SBYTE ? 1 : m->c == M_SU16 ? 2 : 4;
+                if ((uint64_t)a + w > Sd.n) { fail("a side read past its end"); break; }
+                for (unsigned k = 0; k < w; ++k) o |= (uint32_t)Sd.p[a + k] << (8 * k);
+                break; }
             }
         }
         return x[res];
@@ -1328,7 +1344,8 @@ uint64_t SuggestedSpacing(const Description &D, uint64_t Shipped, bool Plain) {
 }
 
 // Record: "VGCR" (plain) or "VGCQ" (it takes predictions: a run needs the description's families) | varint shipped size |
-// varint total decisions | varint checkpoints | per checkpoint: varint shipped offset, varint decisions before it, varint
+// varint total decisions | varint checkpoints | (ISA 10, a description reading side inputs: varint SIDES - 1, then per
+// side input its varint length and varint FNV-1a 64: read against other sides, the record is refused) | per checkpoint: varint shipped offset, varint decisions before it, varint
 // payload length (VGCQ: then a varint, the FNV-1a 64 of the segment's shipped bytes: a family that predicts otherwise
 // than at the mint, another reader's or a hostile record's, is refused per segment, never served) | payloads. A payload
 // is one zstd frame: varint snapshot length, snapshot, varint decision count, the segment's decisions as varints.
@@ -1341,11 +1358,22 @@ uint64_t WorkPerByte(uint8_t Family, uint32_t Knob) {
     return 128;
 }
 uint64_t MaxWorkPerByte(const Description &D) { uint64_t w = 128; for (const Op &o : D.ops) if (o.op == OP_PREDICT) w = std::max(w, WorkPerByte(o.nb, o.imm)); return w; }
+namespace {
+// Side inputs held by every coded stream of the process, together: at most 1 GiB (Need: charge it; Release: give it back).
+bool SideBudget(uint64_t Need, uint64_t Release = 0) {
+    static std::atomic<uint64_t> Held{ 0 };
+    if (Release) { Held -= Release; return true; }
+    uint64_t H = Held.load();
+    do { if (Need > (1ull << 30) - std::min<uint64_t>(H, 1ull << 30)) return false; } while (!Held.compare_exchange_weak(H, H + Need));
+    return true;
+}
+}
 namespace { uint64_t SegmentHash(const uint8_t *p, size_t n, uint64_t h = 1469598103934665603ull) { for (size_t i = 0; i < n; ++i) { h ^= p[i]; h *= 1099511628211ull; } return h; } }
 
 bool MintInto(const Description &D, const uint8_t *Shipped, size_t N, size_t ContentSize, uint8_t *Buf, size_t ContentCap, uint64_t Spacing,
-              size_t &ContentLen, std::vector<uint8_t> &Record, std::string &Err, bool Predict) {
+              size_t &ContentLen, std::vector<uint8_t> &Record, std::string &Err, bool Predict, const std::vector<Side> &Sides) {
     if (D.view) { Err = "a VIEW lists files; it codes no stream"; return false; }
+    if (D.sides > 1 && Sides.size() < (size_t)D.sides - 1u) { Err = "the description reads " + std::to_string(D.sides - 1) + " side input(s) the mint was not given"; return false; }
     if (ContentCap > 0xFFFFFFFFu || ContentSize > ContentCap) { Err = "content over 4 GiB is not supported"; return false; }
     Spec S(D);
     if (!S.ok) { Err = "a description too complex to run"; return false; }
@@ -1357,7 +1385,7 @@ bool MintInto(const Description &D, const uint8_t *Shipped, size_t N, size_t Con
     // (predicted: DECODE again over the whole content, every token checked against the family's)
     for (int pass = 0; pass < (predicted ? 2 : 1); ++pass) {
         dec.clear();
-        Machine m(D, S, kDecode); m.in = Shipped; m.inn = N; m.X.w = Buf; m.decOut = &dec; m.e8prev = pass ? &e8first : nullptr;
+        Machine m(D, S, kDecode); m.in = Shipped; m.inn = N; m.X.w = Buf; m.decOut = &dec; m.e8prev = pass ? &e8first : nullptr; m.sides = &Sides;
         m.X.cap = pass ? ContentLen : ContentSize ? ContentSize : ContentCap; m.noPredict = !pass; m.wholeContent = pass == 1;
         if (pass) { m.pcache = std::make_shared<PredictCache>(); m.pcache->streamBudget = MaxWorkPerByte(D) * ((uint64_t)N + ContentLen + 2 * kLz4hcMaxBlock); }
         if (D.coder == kRange) { m.ip = 1; for (int i = 0; i < 4; ++i) m.code = (m.code << 8) | m.inByte(); }
@@ -1384,7 +1412,7 @@ bool MintInto(const Description &D, const uint8_t *Shipped, size_t N, size_t Con
     std::vector<uint8_t> out; out.reserve((size_t)std::min<uint64_t>(N + 64, Spacing * 2 + (1u << 20)));
     struct C { uint64_t out, dec; std::vector<uint8_t> snap; };
     std::vector<C> cks;
-    Machine m(D, S, kCode); m.out = &out; m.X.mem = Buf; m.X.size = ContentLen; m.Dc.setMem(dec.data(), dec.size()); m.Dc.total = dec.size();
+    Machine m(D, S, kCode); m.out = &out; m.X.mem = Buf; m.X.size = ContentLen; m.Dc.setMem(dec.data(), dec.size()); m.Dc.total = dec.size(); m.sides = &Sides;
     m.noPredict = !predicted; m.pc = D.entryStream;
     const uint64_t streamBudget = MaxWorkPerByte(D) * ((uint64_t)N + ContentLen + 2 * kLz4hcMaxBlock);   // what a reader will allow the stream
     m.pcache = std::make_shared<PredictCache>(); m.pcache->streamBudget = streamBudget;
@@ -1419,6 +1447,10 @@ bool MintInto(const Description &D, const uint8_t *Shipped, size_t N, size_t Con
         pay.push_back(Zstd(p));
     }
     Record = {'V', 'G', 'C', (uint8_t)(predicted ? 'Q' : 'R')}; PutVar(Record, N); PutVar(Record, dec.size()); PutVar(Record, cks.size());
+    if (D.sides > 1) {                                    // the side inputs it was minted with: a record reads against those only
+        PutVar(Record, (uint64_t)D.sides - 1u);
+        for (size_t k = 0; k + 1 < D.sides; ++k) { PutVar(Record, Sides[k].n); PutVar(Record, SegmentHash(Sides[k].p, (size_t)Sides[k].n)); }
+    }
     for (size_t k = 0; k < cks.size(); ++k) {
         PutVar(Record, cks[k].out); PutVar(Record, cks[k].dec); PutVar(Record, pay[k].size());
         if (predicted) { const uint64_t e = k + 1 < cks.size() ? cks[k + 1].out : N; PutVar(Record, SegmentHash(Shipped + cks[k].out, (size_t)(e - cks[k].out))); }
@@ -1428,10 +1460,10 @@ bool MintInto(const Description &D, const uint8_t *Shipped, size_t N, size_t Con
 }
 
 bool Mint(const Description &D, const uint8_t *Shipped, size_t N, size_t ContentSize, size_t ContentCap, uint64_t Spacing,
-          std::vector<uint8_t> &Content, std::vector<uint8_t> &Record, std::string &Err, bool Predict) {
+          std::vector<uint8_t> &Content, std::vector<uint8_t> &Record, std::string &Err, bool Predict, const std::vector<Side> &Sides) {
     if (ContentCap > 0xFFFFFFFFu || ContentSize > ContentCap) { Err = "content over 4 GiB is not supported"; return false; }
     Content.assign(ContentCap, 0); size_t len = 0;
-    if (!MintInto(D, Shipped, N, ContentSize, Content.data(), ContentCap, Spacing, len, Record, Err, Predict)) return false;
+    if (!MintInto(D, Shipped, N, ContentSize, Content.data(), ContentCap, Spacing, len, Record, Err, Predict, Sides)) return false;
     Content.resize(len); return true;
 }
 
@@ -1472,6 +1504,9 @@ private:
 
 struct CodedByteSource::Impl : std::enable_shared_from_this<CodedByteSource::Impl> {
     Description D; std::unique_ptr<Spec> S; uint64_t total = 0, payloadAt = 0, size = 0;
+    std::vector<std::vector<uint8_t>> sideBytes; std::vector<Side> sides;   // ISA 10: the side inputs 1.., held whole
+    uint64_t sideHeld = 0;                                                  // their bytes, charged to the process's budget
+    ~Impl() { if (sideHeld) SideBudget(0, sideHeld); }
     std::vector<Ck> cks; std::shared_ptr<ByteSource> rec, content;
     std::mutex mu;
     struct Waiters { std::condition_variable cv; int n = 0; };
@@ -1503,7 +1538,7 @@ struct CodedByteSource::Impl : std::enable_shared_from_this<CodedByteSource::Imp
         std::vector<uint8_t> p; if (!payload(k, p)) return nullptr;
         Rd r{p.data(), p.size()}; const uint64_t sn = r.var(); if (r.bad || r.at + sn > p.size()) return nullptr;
         auto c = std::make_unique<Cursor>(); c->base = cks[k].out; c->seg = k;
-        c->m = std::make_unique<Machine>(D, *S, kCode); Machine &m = *c->m; m.out = &c->out; m.maxCache = size + 1; m.outBase = cks[k].out;
+        c->m = std::make_unique<Machine>(D, *S, kCode); Machine &m = *c->m; m.sides = &sides; m.out = &c->out; m.maxCache = size + 1; m.outBase = cks[k].out;
         if (!m.restore(p.data() + r.at, (size_t)sn)) return nullptr;
         m.X.src = content.get(); m.X.size = content->size(); m.X.window = D.window;
         m.noPredict = !predicted; m.pcache = pcache; m.prog0 = m.progress();
@@ -1604,7 +1639,8 @@ struct CodedByteSource::Impl : std::enable_shared_from_this<CodedByteSource::Imp
 };
 
 std::shared_ptr<CodedByteSource> CodedByteSource::Create(std::shared_ptr<ByteSource> Desc, std::shared_ptr<ByteSource> Record,
-                                                         std::shared_ptr<ByteSource> Content, uint64_t ShippedSize, std::string &Err) {
+                                                         std::shared_ptr<ByteSource> Content, uint64_t ShippedSize, std::string &Err,
+                                                         const std::vector<std::shared_ptr<ByteSource>> &Sides) {
     if (!Desc || !Record || !Content) { Err = "no description, record or content"; return nullptr; }
     auto S = std::shared_ptr<CodedByteSource>(new CodedByteSource());
     S->I = std::make_shared<Impl>();
@@ -1615,6 +1651,25 @@ std::shared_ptr<CodedByteSource> CodedByteSource::Create(std::shared_ptr<ByteSou
     S->I->S = std::make_unique<Spec>(S->I->D);
     if (!S->I->S->ok) { Err = "a description too complex to run"; return nullptr; }
     if (Content->size() > 0xFFFFFFFFu) { Err = "content over 4 GiB is not supported"; return nullptr; }
+    //ISA 10: its side inputs, read whole (a header, a table: kMaxSideBytes together)
+    {
+        const Description &D = S->I->D;
+        if (D.sides > 1 && Sides.size() < (size_t)D.sides - 1u) { Err = "the description reads " + std::to_string(D.sides - 1) + " side input(s) the layer does not give"; return nullptr; }
+        uint64_t Total = 0;
+        for (const auto &Sd : Sides) {
+            if (!Sd) { Err = "a side input that is not there"; return nullptr; }
+            if (Sd->size() > kMaxSideBytes - Total) { Err = "side inputs over 256 MiB together"; return nullptr; }
+            Total += Sd->size();
+        }
+        //and every coded layer's together in this process (a peer's mount naming one big side a thousand times)
+        if (!SideBudget(Total)) { Err = "side inputs over 1 GiB held in this process"; return nullptr; }
+        S->I->sideHeld = Total;
+        for (const auto &Sd : Sides) {
+            S->I->sideBytes.emplace_back((size_t)Sd->size());
+            if (!Sd->preadAll(S->I->sideBytes.back().data(), S->I->sideBytes.back().size(), 0)) { Err = "a side input that does not read"; return nullptr; }
+        }
+        for (const auto &B : S->I->sideBytes) S->I->sides.push_back({ B.data(), B.size() });
+    }
     // the record's index
     const uint64_t rn = Record->size(); std::vector<uint8_t> h((size_t)std::min<uint64_t>(rn, 1u << 16));
     if (h.size() < 4 || !Record->preadAll(h.data(), h.size(), 0) || memcmp(h.data(), "VGC", 3) != 0 || (h[3] != 'R' && h[3] != 'Q')) { Err = "not a coding record"; return nullptr; }
@@ -1622,6 +1677,14 @@ std::shared_ptr<CodedByteSource> CodedByteSource::Create(std::shared_ptr<ByteSou
     for (;;) {
         Rd r{h.data(), h.size()}; r.at = 4; S->Cks.clear();
         const uint64_t shipped = r.var(); S->I->total = r.var(); const uint64_t nck = r.var();
+        if (!r.bad && S->I->D.sides > 1) {                  // the side inputs it was minted with
+            bool Same = r.var() == (uint64_t)S->I->D.sides - 1u;
+            for (size_t k = 0; Same && !r.bad && k + 1 < S->I->D.sides; ++k) {
+                const uint64_t SideLen = r.var(), SideHash = r.var();
+                Same = k < S->I->sides.size() && SideLen == S->I->sides[k].n && SideHash == SegmentHash(S->I->sides[k].p, (size_t)S->I->sides[k].n);
+            }
+            if (!r.bad && !Same) { Err = "the record was minted with other side inputs than the layer gives"; return nullptr; }
+        }
         if (!r.bad && ShippedSize && shipped != ShippedSize) { Err = "the record is for a stream of another size"; return nullptr; }
         if (!r.bad) ShippedSize = shipped;
         uint64_t off = 0, lastOut = 0, lastDec = 0;
@@ -1653,8 +1716,8 @@ bool CodedByteSource::predicted() const { return I->predicted; }
 
 bool ExpandInto(std::shared_ptr<ByteSource> Desc, std::shared_ptr<ByteSource> Record, std::shared_ptr<ByteSource> Content,
                 uint8_t *ShippedBuf, size_t ShippedCap, uint8_t *ContentBuf, size_t ContentCap, uint64_t Spacing,
-                std::vector<uint8_t> &Plain, std::string &Err) {
-    auto C = CodedByteSource::Create(Desc, Record, Content, 0, Err);
+                std::vector<uint8_t> &Plain, std::string &Err, const std::vector<std::shared_ptr<ByteSource>> &Sides) {
+    auto C = CodedByteSource::Create(Desc, Record, Content, 0, Err, Sides);
     if (!C) return false;
     const uint64_t n = C->size(), cn = Content->size();
     //what a record says the stream's size is, the content must account for (a stream is its content coded, plus framing)
@@ -1669,7 +1732,7 @@ bool ExpandInto(std::shared_ptr<ByteSource> Desc, std::shared_ptr<ByteSource> Re
     }
     const Description &D = C->I->D;
     size_t len = 0;
-    if (!MintInto(D, ShippedBuf, (size_t)n, (size_t)cn, ContentBuf, ContentCap, Spacing, len, Plain, Err, false)) return false;
+    if (!MintInto(D, ShippedBuf, (size_t)n, (size_t)cn, ContentBuf, ContentCap, Spacing, len, Plain, Err, false, C->I->sides)) return false;
     // the plain mint's content is the stream's own: it must be the content the record was minted over
     std::vector<uint8_t> b(1u << 20);
     for (uint64_t at = 0; at < cn;) {

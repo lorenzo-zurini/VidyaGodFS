@@ -61,6 +61,8 @@ static void CollectChildren(VfsState &S, const std::string &v, std::set<std::str
     {
         if (L.priority < opaquePrio) continue;   // masked by a higher opaque layer over this subtree
         if (LayerMasked(L, v)) continue;          // a base hidden here by the delta built over it
+        //a single file it hides here (a view's disc beside the tree that reads it, a re-provided copy's `hide`): not listed
+        const auto Hidden = [&](const std::string &N) { return !L.maskedUnder.empty() && LayerMasked(L, v.empty() ? N : v + "/" + N); };
 
         if (!opaque && LayerCovers(L, v))
         {
@@ -75,7 +77,7 @@ static void CollectChildren(VfsState &S, const std::string &v, std::set<std::str
                         return;
                     }
                     if (L.rw) keptOwn.insert(n);
-                    out.insert(n);
+                    if (!Hidden(n)) out.insert(n);
                 });
             }
             else if (L.type == LayerType::Zip)
@@ -90,7 +92,7 @@ static void CollectChildren(VfsState &S, const std::string &v, std::set<std::str
                         if (S.flattenSymlinks && eit != L.zip->byName.end() && eit->second.symlink
                             && (eit->second.size > 4096 || !eit->second.stored) && ResolveZipSymlink(*L.zip, eit->second) == nullptr)
                             continue;
-                        out.insert(c);   // a link listed as a file or as a link
+                        if (!Hidden(c)) out.insert(c);   // a link listed as a file or as a link
                     }
             }
         }
@@ -100,11 +102,11 @@ static void CollectChildren(VfsState &S, const std::string &v, std::set<std::str
         if (!opaque)
         {
             // File layer: its basename is a child of its containing dir.
-            if (L.type == LayerType::File && SegmentAfter(v, L.fileVPath) == L.fileBase)
+            if (L.type == LayerType::File && SegmentAfter(v, L.fileVPath) == L.fileBase && !Hidden(L.fileBase))
                 out.insert(L.fileBase);
             // Structural child dir from a deeper layer presence (target / fileVPath).
             const std::string &pp = (L.type == LayerType::File) ? L.fileVPath : L.target;
-            if (std::string seg = SegmentAfter(v, pp); !seg.empty()) out.insert(seg);
+            if (std::string seg = SegmentAfter(v, pp); !seg.empty() && !Hidden(seg)) out.insert(seg);
         }
     }
 

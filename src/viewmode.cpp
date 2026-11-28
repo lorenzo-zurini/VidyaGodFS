@@ -187,7 +187,8 @@ bool DecodeViewName(uint8_t Names, const std::string &Raw, std::string &O, std::
     return true;
 }
 
-bool RunView(const Description &D, ByteSource &Content, std::vector<ViewEntry> &Out, std::string &Err, uint64_t Fuel) {
+bool RunView(const Description &D, ByteSource &Content, std::vector<ViewEntry> &Out, std::string &Err, uint64_t Fuel,
+             const std::vector<std::shared_ptr<ByteSource>> &Sides) {
     Out.clear();
     if (!Validate(D, Err)) return false;
     if (!D.view) { Err = "not a VIEW (a codec lists no files)"; return false; }
@@ -197,7 +198,7 @@ bool RunView(const Description &D, ByteSource &Content, std::vector<ViewEntry> &
     for (size_t i = 0; i < nex; ++i) {
         const Ex &e = D.ex[i];
         const bool bin = (e.op >= EX_ADD && e.op <= EX_GE) || e.op == EX_DIV || e.op == EX_MOD;
-        const bool un = e.op == EX_BYTE || e.op == EX_TABLE || e.op == EX_ARR || e.op == EX_LOG2SLOT || (e.op >= EX_U16 && e.op <= EX_U32BE);
+        const bool un = e.op == EX_BYTE || e.op == EX_TABLE || e.op == EX_ARR || e.op == EX_LOG2SLOT || (e.op >= EX_U16 && e.op <= EX_U32BE) || (e.op >= EX_SBYTE && e.op <= EX_SU32);
         uint32_t d = 1;
         if (bin) d = 1 + std::max(depth[e.a], depth[e.b]);
         else if (un) d = 1 + depth[e.a];
@@ -205,6 +206,9 @@ bool RunView(const Description &D, ByteSource &Content, std::vector<ViewEntry> &
         depth[i] = (uint16_t)d;
     }
     Reader C(Content);
+    if (D.sides > 1 && Sides.size() < (size_t)D.sides - 1u) { Err = "the view reads " + std::to_string(D.sides - 1) + " side input(s) the layer does not give"; return false; }
+    std::vector<std::unique_ptr<Reader>> SideR;                        // ISA 10: side 0 the content, then the layer's SIDES
+    for (const auto &Sd : Sides) { if (!Sd) { Err = "a side input that is not there"; return false; } SideR.push_back(std::make_unique<Reader>(*Sd)); }
     uint64_t R[kRegs] = {0};
     std::vector<std::vector<uint64_t>> A(D.arrays.size());
     for (size_t i = 0; i < D.arrays.size(); ++i) A[i].assign(D.arrays[i].begin(), D.arrays[i].end());
@@ -252,6 +256,13 @@ bool RunView(const Description &D, ByteSource &Content, std::vector<ViewEntry> &
             case EX_ARR: { const uint64_t k = ev(e.a); const auto &T = A[e.imm]; return k < T.size() ? T[(size_t)k] : refuse("an array read past its end"); }
             case EX_LOG2SLOT: { const uint64_t a = ev(e.a); if (a < 4) return a; const int n = 63 - __builtin_clzll(a); return 2 * (uint64_t)n + ((a >> (n - 1)) & 1); }
             case EX_XLEFT: return C.size > R[kRegPlace] ? C.size - R[kRegPlace] : 0;
+            case EX_SBYTE: case EX_SU16: case EX_SU32: case EX_SLEN: {
+                Reader &S = e.imm == 0 ? C : *SideR[e.imm - 1];         // (Validate: imm < SIDES; given: checked above)
+                if (e.op == EX_SLEN) return S.size;
+                const uint64_t a = ev(e.a), w = e.op == EX_SBYTE ? 1 : e.op == EX_SU16 ? 2 : 4;
+                if (a > S.size || w > S.size - a) return refuse("a side read past its end");
+                const uint64_t v = S.le(a, (int)w);
+                return S.failed ? refuse("a side input that does not read") : v; }
             default: return refuse("an expression a view cannot evaluate");
         }
     };

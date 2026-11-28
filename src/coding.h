@@ -62,6 +62,13 @@ enum ExOp : uint8_t {
     // ---- ISA 7
     EX_DIV,       // a / b (b 0: the run is refused)
     EX_MOD,       // a % b (b 0: the run is refused)
+    // ---- ISA 10: SIDE INPUTS (read-only files beside the stream: an InstallShield cab's data1.hdr, a disc's other tracks).
+    // Side imm: 0 the stream itself (DECODE: the shipped bytes; a VIEW: its content; CODE has none: refused), 1.. the files
+    // the layer names in SIDES, in order. A read past a side's end refuses the run.
+    EX_SBYTE,     // side imm's byte at a
+    EX_SU16,      // side imm's little-endian 16-bit integer at a
+    EX_SU32,      // side imm's little-endian 32-bit integer at a
+    EX_SLEN,      // side imm's length (0xFFFFFFFF if longer)
     EX_COUNT
 };
 enum OpCode : uint8_t {
@@ -140,11 +147,17 @@ struct Op { uint8_t op = 0, modes = 0, flags = 0, nb = 0, tgt = 0; uint16_t x = 
 enum Names : uint8_t { kNamesUtf8 = 0, kNamesAscii = 1, kNamesLatin1 = 2, kNamesUtf16be = 3, kNamesCp932 = 4, kNamesCp437 = 5, kNamesLast = 5 };
 // (cp932: Windows-31J, the Shift JIS table Windows tools show — 0x8160 is U+FF5E; cp437: the IBM PC's OEM code page)
 
+constexpr uint32_t kMaxSides = 16;    // side inputs a description may read, the stream (side 0) among them
+// A side input's bytes (held in memory: a side is a header or a table, not a payload).
+struct Side { const uint8_t *p = nullptr; uint64_t n = 0; };
+constexpr uint64_t kMaxSideBytes = 256ull << 20;   // every side input of a layer together (the stream not counted)
+
 struct Description {
     std::string name;
     uint32_t isa = 4;                                   // the instruction set it needs (a builder using newer ops says so)
     bool view = false;                                  // ISA 10: MODE "VIEW" (viewmode.h), else a codec
     uint8_t names = kNamesUtf8;                         // VIEW: how its names are written
+    uint8_t sides = 0;                                  // ISA 10: side inputs it reads ("SIDES": n, the stream as side 0 among them)
     uint8_t coder = kRange;
     std::vector<Op> ops;
     std::vector<Ex> ex;
@@ -195,12 +208,15 @@ uint64_t SuggestedSpacing(const Description &D, uint64_t Shipped = 0, bool Plain
 // families' predictions, so it is small, and a run of it runs the families); `Predict` false mints a PLAIN one ("VGCR":
 // every decision as the stream has it; fast to run, larger).
 bool UsesPrediction(const Description &D);
+// Sides: the side inputs 1.. (the layer's SIDES, in order; the shipped stream is side 0), at least D.sides - 1 of them.
 bool Mint(const Description &D, const uint8_t *Shipped, size_t N, size_t ContentSize, size_t ContentCap, uint64_t Spacing,
-          std::vector<uint8_t> &Content, std::vector<uint8_t> &Record, std::string &Err, bool Predict = true);
+          std::vector<uint8_t> &Content, std::vector<uint8_t> &Record, std::string &Err, bool Predict = true,
+          const std::vector<Side> &Sides = {});
 // The same into a caller's buffer of ContentCap bytes (a tool maps a big one lazily, so a stream of gigabytes costs only the
 // pages its content fills); the content's length is returned in ContentLen.
 bool MintInto(const Description &D, const uint8_t *Shipped, size_t N, size_t ContentSize, uint8_t *Buf, size_t ContentCap, uint64_t Spacing,
-              size_t &ContentLen, std::vector<uint8_t> &Record, std::string &Err, bool Predict = true);
+              size_t &ContentLen, std::vector<uint8_t> &Record, std::string &Err, bool Predict = true,
+              const std::vector<Side> &Sides = {});
 
 // A shipped stream served from a description, its content and its record: random access through the record's
 // checkpoints, safe for concurrent reads. A reader going front to back (a game loading a bundle) is served by
@@ -209,8 +225,10 @@ bool MintInto(const Description &D, const uint8_t *Shipped, size_t N, size_t Con
 class CodedByteSource : public ByteSource {
 public:
     // ShippedSize: the size the caller expects (0: the record's own, which is always checked against it).
+    // Sides: the side inputs 1.. (read whole into memory, kMaxSideBytes together).
     static std::shared_ptr<CodedByteSource> Create(std::shared_ptr<ByteSource> Desc, std::shared_ptr<ByteSource> Record,
-                                                   std::shared_ptr<ByteSource> Content, uint64_t ShippedSize, std::string &Err);
+                                                   std::shared_ptr<ByteSource> Content, uint64_t ShippedSize, std::string &Err,
+                                                   const std::vector<std::shared_ptr<ByteSource>> &Sides = {});
     ssize_t  pread(void *Buf, size_t N, uint64_t Off) override;
     // [Off, Off+N) will be read soon: its segments are asked of the pool now, so a layer above that reads this one front
     // to back finds them decoded (layers PIPELINE: every layer decodes ahead of the one reading it)
@@ -237,7 +255,7 @@ private:
     std::vector<Ck> Cks;
     uint64_t Size = 0;
     friend bool ExpandInto(std::shared_ptr<ByteSource>, std::shared_ptr<ByteSource>, std::shared_ptr<ByteSource>, uint8_t *, size_t,
-                           uint8_t *, size_t, uint64_t, std::vector<uint8_t> &, std::string &);
+                           uint8_t *, size_t, uint64_t, std::vector<uint8_t> &, std::string &, const std::vector<std::shared_ptr<ByteSource>> &);
 };
 
 // EXPAND a predicted record into the plain one (the same stream, the same description, every decision stored: a machine
@@ -246,7 +264,7 @@ private:
 // Refused unless the plain mint reproduces the stream and its content is the content given.
 bool ExpandInto(std::shared_ptr<ByteSource> Desc, std::shared_ptr<ByteSource> Record, std::shared_ptr<ByteSource> Content,
                 uint8_t *ShippedBuf, size_t ShippedCap, uint8_t *ContentBuf, size_t ContentCap, uint64_t Spacing,
-                std::vector<uint8_t> &Plain, std::string &Err);
+                std::vector<uint8_t> &Plain, std::string &Err, const std::vector<std::shared_ptr<ByteSource>> &Sides = {});
 
 } // namespace coding
 

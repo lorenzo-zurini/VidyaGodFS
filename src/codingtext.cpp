@@ -80,7 +80,7 @@ const std::vector<Sig> &Sigs() {
 }
 static_assert(OP_COUNT == 42, "an op without a text form: add its signature");
 
-struct ExName { const char *name; uint8_t op; int arity; };   // arity -1: (table|arr NAME value)
+struct ExName { const char *name; uint8_t op; int arity; };   // arity -1: (table|arr NAME value); -2: (sbyte K value); -3: (slen K)
 const std::vector<ExName> &ExNames() {
     static const std::vector<ExName> s = {
         {"add", EX_ADD, 2}, {"sub", EX_SUB, 2}, {"mul", EX_MUL, 2}, {"shl", EX_SHL, 2}, {"shr", EX_SHR, 2},
@@ -89,10 +89,11 @@ const std::vector<ExName> &ExNames() {
         {"log2slot", EX_LOG2SLOT, 1}, {"bitpos", EX_BITPOS, 0}, {"dleft", EX_DLEFT, 0}, {"xleft", EX_XLEFT, 0},
         {"inleft", EX_INLEFT, 0}, {"streampos", EX_STREAMPOS, 0},
         {"u16", EX_U16, 1}, {"u32", EX_U32, 1}, {"u16be", EX_U16BE, 1}, {"u32be", EX_U32BE, 1}, {"div", EX_DIV, 2}, {"mod", EX_MOD, 2},
+        {"sbyte", EX_SBYTE, -2}, {"su16", EX_SU16, -2}, {"su32", EX_SU32, -2}, {"slen", EX_SLEN, -3},
     };
     return s;
 }
-static_assert(EX_COUNT == 29, "an expression without a text form: add its name");
+static_assert(EX_COUNT == 33, "an expression without a text form: add its name");
 
 const char *FamilyName(uint8_t f) { return f == kFamilyLz4hc ? "lz4hc" : f == kFamilyZlib ? "zlib" : nullptr; }
 
@@ -136,10 +137,11 @@ struct Printer {
             if (e.op == EX_CONST) { Out += Num(e.imm); st.pop_back(); continue; }
             if (e.op == EX_REG) { Out += reg(e.imm); st.pop_back(); continue; }
             const ExName *n = nullptr; for (const ExName &x : ExNames()) if (x.op == e.op) n = &x;
-            const int arity = n->arity < 0 ? 1 : n->arity;
+            const int arity = n->arity == -3 ? 0 : n->arity < 0 ? 1 : n->arity;
             if (f.step == 0) {
                 Out += '('; Out += n->name;
-                if (n->arity < 0) { Out += ' '; Out += e.op == EX_TABLE ? table(e.imm) : array(e.imm); }
+                if (n->arity == -1) { Out += ' '; Out += e.op == EX_TABLE ? table(e.imm) : array(e.imm); }
+                else if (n->arity < 0) { Out += ' '; Out += Num(e.imm); }          // a side input, by number
             }
             if (f.step < arity) {
                 const uint16_t c = f.step == 0 ? e.a : e.b;
@@ -182,6 +184,7 @@ bool Print(const Description &D, std::string &Out, std::string &Err, const TextN
         field("NAMES", Quote(kNames[D.names]));
     }
     else field("CODER", D.coder == kBits ? "\"BITS\"" : D.coder == kBits16M ? "\"BITS16M\"" : "\"RANGE\"");
+    if (D.sides) field("SIDES", std::to_string(D.sides));
     if (D.shift != 5) field("SHIFT", std::to_string(D.shift));
     if (D.nslots) field("SLOTS", std::to_string(D.nslots));
     if (D.window) field("WINDOW", std::to_string(D.window));
@@ -356,9 +359,14 @@ struct Reader {
         if (!n) return fail("no such operation: " + op);
         uint16_t a = 0, b = 0; uint32_t imm = 0;
         if (n->arity == -1) { if (!nameOf(n->op == EX_TABLE ? tables : arrays, n->op == EX_TABLE ? "table" : "array", imm) || !value(a, depth + 1)) return false; }
+        if (n->arity == -2 || n->arity == -3) {                                // a side input, by number
+            if (!more() || !number(tok[at], imm)) return fail("(" + op + " …) names its side input by number");
+            ++at;
+            if (n->arity == -2 && !value(a, depth + 1)) return false;
+        }
         if (n->arity >= 1 && !value(a, depth + 1)) return false;
         if (n->arity == 2 && !value(b, depth + 1)) return false;
-        if (!more() || tok[at] != ")") return fail("(" + op + " …) takes " + std::to_string(n->arity < 0 ? 2 : n->arity) + " values");
+        if (!more() || tok[at] != ")") return fail("(" + op + " …) takes " + std::to_string(n->arity == -3 ? 1 : n->arity < 0 ? 2 : n->arity) + " values");
         ++at;
         out = ex(n->op, a, b, imm); return err.empty();
     }
@@ -451,7 +459,7 @@ bool Read(const std::string &Text, Description &Out, std::string &Err, TextNames
     Reader R{D};
     auto bad = [&](const std::string &m) { Err = m; return false; };
     static const std::vector<std::string> known = {"NAME", "ISA", "MODE", "NAMES", "CODER", "SHIFT", "SLOTS", "WINDOW", "MAXLEN", "LEN1SLOT", "HISTORY",
-                                                   "TOKEN", "REGISTERS", "TABLES", "ARRAYS", "HUFFS", "ENTRY", "TOKEN_ENTRY", "CODE"};
+                                                   "TOKEN", "REGISTERS", "TABLES", "ARRAYS", "HUFFS", "ENTRY", "TOKEN_ENTRY", "CODE", "SIDES"};
     for (auto it = J.begin(); it != J.end(); ++it)
         if (std::find(known.begin(), known.end(), it.key()) == known.end()) return bad("an unknown description field: " + it.key());
     uint32_t v = 0;
@@ -477,6 +485,7 @@ bool Read(const std::string &Text, Description &Out, std::string &Err, TextNames
         if (!U32(J[k], dst) || dst > max) { Err = std::string("a bad ") + k; return false; }
         return true;
     };
+    { uint32_t n = 0; if (!num("SIDES", n, kMaxSides)) return false; D.sides = (uint8_t)n; }
     uint32_t shift = 5, len1 = 0;
     if (!num("SHIFT", shift, 15) || !num("SLOTS", D.nslots, 0xFFFFFFFFu) || !num("WINDOW", D.window, 0xFFFFFFFFu) ||
         !num("MAXLEN", D.maxlen, 0xFFFFFFFFu) || !num("LEN1SLOT", len1, 127)) return false;

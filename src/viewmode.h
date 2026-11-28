@@ -40,7 +40,9 @@ struct ViewEntry {
 // Run a VIEW description over Content. Out: every folder and file, sorted by path (bytewise), a folder for every
 // path's ancestors too. False (Err says why) for a run that is refused: an assert that fails, a name that is not text in
 // the description's NAMES, a path listed twice, an extent outside the content, a limit passed.
-bool RunView(const Description &D, ByteSource &Content, std::vector<ViewEntry> &Out, std::string &Err, uint64_t Fuel = 1ull << 32);
+// Sides: its side inputs 1.. (the layer's SIDES, in order; side 0 is the content): read-only, read where asked.
+bool RunView(const Description &D, ByteSource &Content, std::vector<ViewEntry> &Out, std::string &Err, uint64_t Fuel = 1ull << 32,
+             const std::vector<std::shared_ptr<ByteSource>> &Sides = {});
 
 // A path a VIEW (or a TREE) may list: parts between '/', none empty, "." or ".."; no NUL, '\\', tab, CR or newline.
 bool GoodViewPath(const std::string &Path);

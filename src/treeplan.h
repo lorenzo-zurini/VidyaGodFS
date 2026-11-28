@@ -30,6 +30,7 @@ struct TreePlan
     std::vector<std::vector<std::pair<std::string, std::string>>> mounts;
     //Per delta: for each CID it names, in order, the layer whose file that is.
     std::vector<std::vector<size_t>> bases;
+    std::vector<std::vector<size_t>> sides;   // per coded stream: the layers carrying its side inputs, in order
     //Per layer: the subtrees where a delta hides it; and whether that is every place it appears (or it is bytes-only),
     //so it never surfaces.
     std::vector<std::vector<std::string>> maskedUnder;
