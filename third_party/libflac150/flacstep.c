@@ -56,7 +56,8 @@ static int flacstep_machine_(void) {
     int k = __atomic_load_n(&known, __ATOMIC_ACQUIRE);
     if (k < 0) {
         __builtin_cpu_init();
-        k = __builtin_cpu_supports("fma") && flacstep_selftest_() ? 1 : 0;
+        //(AVX2 and FMA: the paths libFLAC chose where the reference frames were made; another machine's choice can differ)
+        k = __builtin_cpu_supports("fma") && __builtin_cpu_supports("avx2") && flacstep_selftest_() ? 1 : 0;
         __atomic_store_n(&known, k, __ATOMIC_RELEASE);
     }
     return k;

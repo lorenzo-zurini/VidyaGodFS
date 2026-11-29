@@ -23,7 +23,7 @@
 #define FLAC__HAS_OGG 0
 
 /* Set to 1 if <x86intrin.h> is available. */
-#define FLAC__HAS_X86INTRIN 0
+#define FLAC__HAS_X86INTRIN 1
 
 /* Set to 1 if <arm_neon.h> is available. */
 #define FLAC__HAS_NEONINTRIN 0

@@ -72,9 +72,9 @@ target_compile_definitions(vgfs_lzma920 PRIVATE _7ZIP_ST)
 target_include_directories(vgfs_lzma920 PUBLIC third_party/lzma920)
 target_compile_options(vgfs_lzma920 PRIVATE -O2 -w)
 target_link_libraries(vgfs_core PUBLIC vgfs_lzma920)
-# The FLAC family (ISA 10): libFLAC 1.5.0's encoder, vendored (BSD, COPYING.Xiph), plain C (no x86 intrinsics), built with
-# libFLAC's own flags and its own libm (flacmath.h): its frames are the reference build's, checked by a pinned self-test
-# stream per process (flacstep.c includes stream_encoder.c: one frame at a time)
+# The FLAC family (ISA 10): libFLAC 1.5.0's encoder, vendored (BSD, COPYING.Xiph), built as the reference build is (below)
+# with its own libm (flacmath.h): its frames are the reference build's, on a machine with AVX2 and FMA (the paths it then
+# takes), checked by a pinned self-test stream per process (flacstep.c includes stream_encoder.c: one frame at a time)
 file(GLOB VGFS_LIBFLAC_SRC third_party/libflac150/src/*.c)
 list(FILTER VGFS_LIBFLAC_SRC EXCLUDE REGEX "stream_encoder\\.c$")
 # its libm (flacmath.h): optimized-routines' cosf/log/exp built as glibc's FMA variants, the bits the library's FLACs carry
@@ -92,9 +92,11 @@ set_target_properties(vgfs_libflac150 PROPERTIES C_STANDARD 99 POSITION_INDEPEND
 target_compile_definitions(vgfs_libflac150 PRIVATE HAVE_CONFIG_H FLAC__NO_DLL)
 target_include_directories(vgfs_libflac150 PRIVATE third_party/libflac150 third_party/libflac150/include third_party/libflac150/src/include third_party/libflac150/src)
 target_include_directories(vgfs_libflac150 PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/third_party/libflac150/public>)
-# (libFLAC's own build flags, src/libFLAC/CMakeLists.txt: -O3 and associative math. The library's FLACs carry the sums in
-#  the order they give; -ffp-contract=off -fno-fast-math made other frames: NetMech Track04, frame 63)
-target_compile_options(vgfs_libflac150 PRIVATE -O3 -w -fassociative-math -fno-signed-zeros -fno-trapping-math -freciprocal-math -include ${CMAKE_CURRENT_SOURCE_DIR}/third_party/libflac150/flacmath.h)
+# (built as the reference libFLAC is, Arch's flac 1.5.0: -O2 -march=x86-64 -mtune=generic, libFLAC's own associative math
+#  (src/libFLAC/CMakeLists.txt), its x86 intrinsics chosen at run time: the library's FLACs carry the float sums in the
+#  order these give. Measured: plain C at -ffp-contract=off differed in NetMech Track04 frame 63, plain C at -O3 in
+#  Mercenaries Track17 frame 85; this build makes both, and every other, identical)
+target_compile_options(vgfs_libflac150 PRIVATE -O2 -march=x86-64 -mtune=generic -w -fassociative-math -fno-signed-zeros -fno-trapping-math -freciprocal-math -include ${CMAKE_CURRENT_SOURCE_DIR}/third_party/libflac150/flacmath.h)
 target_link_libraries(vgfs_libflac150 PRIVATE vgfs_flacmath m)
 target_link_libraries(vgfs_core PUBLIC vgfs_libflac150)
 set_target_properties(vgfs_core PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF POSITION_INDEPENDENT_CODE ON)
