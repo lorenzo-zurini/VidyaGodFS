@@ -42,7 +42,7 @@ constexpr uint64_t kMaxPatches = 256ull << 20;   // every patch of a tree togeth
 constexpr size_t kMaxPatchLines = 1u << 20;      // a file a patch is made of (and its base): at most these lines
 constexpr size_t kMaxDiffSteps = 4096;           // the line diff's edit steps (its memory: their square, in words)
 constexpr uint32_t kZstdFrame = 256u << 10;      // a binary add's seekable frames (decompressed)
-constexpr int kZstdLevel = 3;                    // speed first (USER 2026-11-26: speed > ratio)
+constexpr int kZstdLevel = 19;                   // reading is as fast at any level; 19 halves the size cost (USER 2026-11-29)
 
 struct Piece { enum Kind : uint8_t { Keep, New, Zero }; Kind kind = Keep; uint64_t off = 0, len = 0; };   // Keep: [off, off+len)
 struct Entry {
