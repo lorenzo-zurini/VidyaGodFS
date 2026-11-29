@@ -1,0 +1,77 @@
+// cidstore.h - GEN 10 (MetaPackageFormat drafts 26, 27): files by the CID of their plain bytes, each produced by a
+// RECIPE: a plain file, a member of a zip, or a line of a tree (new bytes, a range, pieces, a text patch, a container
+// coded back by a plugin). The application's CID cache chooses one recipe per CID and hands the set to the mount; the
+// store builds each file's bytes lazily, the first time it is read, from the recipes of the CIDs it is made of.
+#ifndef VIDYAGODFS_CIDSTORE_H
+#define VIDYAGODFS_CIDSTORE_H
+
+#include "bytesource.h"
+#include <nlohmann/json.hpp>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <set>
+#include <string>
+#include <vector>
+
+struct ZipIndex;
+
+namespace cidstore {
+
+struct Piece { enum Kind : uint8_t { Src, New, Zero }; Kind kind = Src; std::string cid; uint64_t a = 0, b = 0, n = 0; };
+
+struct Recipe {
+    enum Kind : uint8_t { Plain, ZipMember, New, Range, Pieces, Patch, Coded };
+    Kind kind = Plain;
+    uint64_t size = 0;
+    std::string file;             // Plain: the file. New/Pieces/Patch/Coded: the .vgtz holding the line's members
+    std::string member;           // ZipMember: the member's path. New: its add member. Patch: the patch. Coded: the record
+    std::string src;              // ZipMember: the container's CID. Range: the source. Patch: the base. Coded: the content
+    uint64_t a = 0, b = 0;        // Range: bytes [a, b) of src
+    std::string add;              // Pieces: the add member its "new" pieces read in order ("" none)
+    std::vector<Piece> pieces;    // Pieces
+    std::string plugin;           // Coded: "vmdesc" (a gen 9 description, wrapped)
+    uint32_t version = 0;
+    std::string description;      // Coded/vmdesc: the description's JSON text, or (descMember) the tree member holding it
+    std::string descMember;
+    std::vector<std::string> sides;   // Coded: its side inputs, by CID
+};
+
+// One recipe from its JSON form (as the application writes it into a mount's listing):
+// {"kind":"plain","size":N,"file":P} {"kind":"zipmember","size":N,"src":CID,"member":M}
+// {"kind":"new","size":N,"file":T,"member":"add/…"} {"kind":"range","size":N,"src":CID,"a":A,"b":B}
+// {"kind":"pieces","size":N,"file":T,"add":"add/…","pieces":[[CID,A,B]|["new",n]|["zero",n],…]}
+// {"kind":"patch","size":N,"file":T,"src":CID,"member":"patch/…"}
+// {"kind":"coded","size":N,"file":T,"member":"rec/…","src":CID,"plugin":"vmdesc","version":1,"description":{…} | "desc":"desc/…",
+//  "sides":[CID,…]}  (desc: the tree member holding its description, read once per tree)
+bool ParseRecipe(const nlohmann::json &J, Recipe &Out, std::string &Err);
+
+class Store {
+public:
+    explicit Store(std::map<std::string, Recipe> Recipes) : R(std::move(Recipes)) {}
+    // The bytes of a CID, made (lazily) from its recipe and those of what it is made of. nullptr (Err): no recipe, a
+    // ring of recipes, a chain deeper than kMaxDepth, or a recipe whose inputs do not read. Shared: one ByteSource per CID
+    // for the store's life. (Bytes are not checked against the CID here: the application's cache checks every recipe it
+    // hands a mount, once, when it first chooses it.)
+    static constexpr int kMaxDepth = 1024;   // (a long build history's chain; each level a few hundred bytes of stack)
+    std::shared_ptr<ByteSource> get(const std::string &Cid, std::string &Err);
+    size_t recipes() const { return R.size(); }
+    // (the application's cache, checking recipes one by one) a recipe given, or taken back with what was made of it
+    void put(const std::string &Cid, Recipe X) { std::lock_guard<std::recursive_mutex> G(mu); R[Cid] = std::move(X); made.erase(Cid); }
+    void drop(const std::string &Cid) { std::lock_guard<std::recursive_mutex> G(mu); R.erase(Cid); made.erase(Cid); }
+    void forget() { std::lock_guard<std::recursive_mutex> G(mu); made.clear(); zips.clear(); descs.clear(); }   // (its files closed; made again when asked)
+private:
+    std::shared_ptr<ByteSource> make(const std::string &Cid, std::string &Err);
+    std::shared_ptr<ZipIndex> zip(const std::string &Path, std::shared_ptr<ByteSource> Src, std::string &Err);
+    std::shared_ptr<ByteSource> member(const std::string &Tree, const std::string &Member, std::string &Err);
+    std::map<std::string, Recipe> R;
+    std::recursive_mutex mu;
+    std::map<std::string, std::shared_ptr<ByteSource>> made;
+    std::set<std::string> making;                       // the CIDs being made now (a ring of recipes is refused)
+    std::map<std::string, std::string> descs;           // descriptions read from trees, by "tree\0member"
+    std::map<std::string, std::shared_ptr<ZipIndex>> zips;   // trees and zips opened, by path (or CID for a zip by CID)
+};
+
+} // namespace cidstore
+
+#endif

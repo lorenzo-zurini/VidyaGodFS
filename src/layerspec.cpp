@@ -79,8 +79,16 @@ bool ParseSpecText(const std::string &Text, Spec &Out, std::string &Err)
             else if (Type == "decoded") { LS.type = LayerType::Coded; LS.decoded = true; }   // (ISA 10) the bytes its description decodes from its stored stream (`bases`)
             else if (Type == "view")  LS.type = LayerType::View;    // the files a listing finds in a content (`bases`)
             else if (Type == "tree")  LS.type = LayerType::Tree;    // files over the bytes of its `bases` (a .vgtz)
+            else if (Type == "cids")  LS.type = LayerType::Cids;    // GEN 10: files by CID; `source` the listing (cidstore.h)
             else { Err = "unknown layer type: " + Type; return false; }
             LS.source  = L.at("source").get<std::string>();
+            if (LS.type == LayerType::Cids)
+            {
+                nlohmann::json Li = nlohmann::json::object();
+                for (const char *K : { "files", "dirs", "links" }) if (L.contains(K)) Li[K] = L[K];
+                if (!Li.contains("files") || !Li["files"].is_array()) { Err = "layer " + std::to_string(Out.layers.size()) + ": a listing of files by CID needs its files"; return false; }
+                LS.listing = std::make_shared<const std::string>(Li.dump());
+            }
             LS.target  = NormalizeVPath(L.value("target", std::string()));
             //A zip's or delta's own CID: what a delta names it by. A delta's bases: the CIDs of the files whose bytes,
             //joined in this order, it was built over — REQUIRED, none twice. A malformed shape is REFUSED rather than

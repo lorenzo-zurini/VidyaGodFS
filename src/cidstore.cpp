@@ -1,0 +1,206 @@
+// cidstore.cpp - GEN 10: files by CID, made from their recipes (see cidstore.h).
+#include "cidstore.h"
+#include "coding.h"
+#include "hostio.h"
+#include "treelayer.h"
+#include "ziplayer.h"
+
+#include <cstring>
+#include <fcntl.h>
+
+namespace cidstore {
+namespace {
+using nlohmann::json;
+
+//n zero bytes
+struct ZeroByteSource : ByteSource {
+    explicit ZeroByteSource(uint64_t N) : n(N) {}
+    ssize_t pread(void *Buf, size_t N, uint64_t Off) override {
+        if (Off >= n) return 0;
+        const size_t K = static_cast<size_t>(std::min<uint64_t>(N, n - Off));
+        std::memset(Buf, 0, K); return static_cast<ssize_t>(K);
+    }
+    uint64_t size() const override { return n; }
+    uint64_t n;
+};
+
+std::shared_ptr<ByteSource> OpenFile(const std::string &Path, std::string &Err)
+{
+    HostIO::Fd Fd = HostIO::Open(Path, O_RDONLY);
+    if (Fd < 0) { Err = "cannot open " + Path; return nullptr; }
+    HostIO::Stat St;
+    if (HostIO::Fstat(Fd, St) != 0) { HostIO::Close(Fd); Err = "cannot stat " + Path; return nullptr; }
+    return std::make_shared<FdByteSource>(Fd, St.size, true);
+}
+
+bool U64(const json &J, const char *K, uint64_t &V) { if (!J.contains(K) || !J[K].is_number_unsigned()) return false; V = J[K].get<uint64_t>(); return true; }
+std::string Str(const json &J, const char *K) { return J.contains(K) && J[K].is_string() ? J[K].get<std::string>() : std::string(); }
+}
+
+bool ParseRecipe(const json &J, Recipe &O, std::string &Err)
+{
+    if (!J.is_object()) { Err = "a recipe is an object"; return false; }
+    const std::string K = Str(J, "kind");
+    if (!U64(J, "size", O.size)) { Err = "a recipe without its size"; return false; }
+    O.file = Str(J, "file"); O.member = Str(J, "member"); O.src = Str(J, "src");
+    if (K == "plain") { O.kind = Recipe::Plain; if (O.file.empty()) { Err = "a plain file without its path"; return false; } return true; }
+    if (K == "zipmember") { O.kind = Recipe::ZipMember; if (O.src.empty() || O.member.empty()) { Err = "a zip member without its zip or its path"; return false; } return true; }
+    if (K == "new") { O.kind = Recipe::New; if (O.size && (O.file.empty() || O.member.empty())) { Err = "new bytes without their tree or member"; return false; } return true; }
+    if (K == "range") {
+        O.kind = Recipe::Range;
+        if (O.src.empty() || !U64(J, "a", O.a) || !U64(J, "b", O.b) || O.b < O.a || O.b - O.a != O.size) { Err = "a range that does not add up"; return false; }
+        return true;
+    }
+    if (K == "patch") { O.kind = Recipe::Patch; if (O.src.empty() || O.file.empty() || O.member.empty()) { Err = "a patch without its base, tree or member"; return false; } return true; }
+    if (K == "pieces") {
+        O.kind = Recipe::Pieces; O.add = Str(J, "add");
+        if (!J.contains("pieces") || !J["pieces"].is_array()) { Err = "pieces without their list"; return false; }
+        uint64_t Sum = 0;
+        for (const auto &P : J["pieces"]) {
+            Piece X;
+            if (!P.is_array() || P.empty() || !P[0].is_string()) { Err = "a malformed piece"; return false; }
+            const std::string H = P[0].get<std::string>();
+            if ((H == "new" || H == "zero") && P.size() == 2 && P[1].is_number_unsigned()) { X.kind = H == "new" ? Piece::New : Piece::Zero; X.n = P[1].get<uint64_t>(); }
+            else if (P.size() == 3 && P[1].is_number_unsigned() && P[2].is_number_unsigned()) { X.kind = Piece::Src; X.cid = H; X.a = P[1].get<uint64_t>(); X.b = P[2].get<uint64_t>(); if (X.b < X.a) { Err = "a piece backwards"; return false; } X.n = X.b - X.a; }
+            else { Err = "a malformed piece"; return false; }
+            if (X.n == 0) { Err = "an empty piece"; return false; }
+            if (X.kind == Piece::New && O.add.empty()) { Err = "a new piece with no add member"; return false; }
+            Sum += X.n; O.pieces.push_back(std::move(X));
+        }
+        if (Sum != O.size) { Err = "pieces that do not add up to the size"; return false; }
+        if (O.file.empty() && !O.add.empty()) { Err = "pieces with an add member but no tree"; return false; }
+        return true;
+    }
+    if (K == "coded") {
+        O.kind = Recipe::Coded; O.plugin = Str(J, "plugin");
+        uint64_t V = 0; U64(J, "version", V); O.version = static_cast<uint32_t>(V);
+        if (O.plugin != "vmdesc" || O.version != 1) { Err = "a coded file by plugin " + O.plugin + " " + std::to_string(V) + ", which this build does not have"; return false; }
+        if (J.contains("description")) O.description = J["description"].is_string() ? J["description"].get<std::string>() : J["description"].dump();
+        else if (J.contains("desc") && J["desc"].is_string() && !J["desc"].get<std::string>().empty()) O.descMember = J["desc"].get<std::string>();
+        else { Err = "a vmdesc coded file without its description"; return false; }
+        if (O.src.empty() || O.file.empty() || O.member.empty()) { Err = "a coded file without its content, tree or record"; return false; }
+        if (J.contains("sides") && J["sides"].is_array()) for (const auto &S : J["sides"]) if (S.is_string()) O.sides.push_back(S.get<std::string>());
+        return true;
+    }
+    Err = "a recipe of unknown kind '" + K + "'"; return false;
+}
+
+std::shared_ptr<ZipIndex> Store::zip(const std::string &Key, std::shared_ptr<ByteSource> Src, std::string &Err)
+{
+    if (auto It = zips.find(Key); It != zips.end()) return It->second;
+    auto Z = BuildZipIndex(std::move(Src), Key);
+    if (!Z) { Err = Key + " is not a zip"; return nullptr; }
+    zips[Key] = Z;
+    return Z;
+}
+
+std::shared_ptr<ByteSource> Store::member(const std::string &Tree, const std::string &M, std::string &Err)
+{
+    auto Z = zips.count(Tree) ? zips[Tree] : nullptr;
+    if (!Z) { auto F = OpenFile(Tree, Err); if (!F) return nullptr; Z = zip(Tree, F, Err); if (!Z) return nullptr; }
+    const auto It = Z->byName.find(M);
+    if (It == Z->byName.end() || It->second.isDir) { Err = Tree + " has no member " + M; return nullptr; }
+    if (!It->second.stored) { Err = Tree + "'s " + M + " is compressed (a tree is a STORE zip)"; return nullptr; }
+    const uint64_t D = ZipDataOffset(*Z, It->second);
+    if (D == UINT64_MAX) { Err = Tree + "'s " + M + ": its local header does not read"; return nullptr; }
+    return std::make_shared<SliceByteSource>(Z->src, D, It->second.size);
+}
+
+std::shared_ptr<ByteSource> Store::get(const std::string &Cid, std::string &Err)
+{
+    std::lock_guard<std::recursive_mutex> G(mu);
+    if (auto It = made.find(Cid); It != made.end()) return It->second;
+    if (making.count(Cid)) { Err = "the recipes of " + Cid + " go round in a ring"; return nullptr; }
+    if (making.size() >= static_cast<size_t>(kMaxDepth)) { Err = Cid + " is made through more than " + std::to_string(kMaxDepth) + " recipes"; return nullptr; }
+    making.insert(Cid);
+    auto S = make(Cid, Err);
+    making.erase(Cid);
+    if (S && S->size() != R.at(Cid).size) { Err = Cid + " is made " + std::to_string(S->size()) + " bytes, its recipe says " + std::to_string(R.at(Cid).size); S = nullptr; }
+    if (S) made[Cid] = S;
+    return S;
+}
+
+std::shared_ptr<ByteSource> Store::make(const std::string &Cid, std::string &Err)
+{
+    const auto It = R.find(Cid);
+    if (It == R.end()) { Err = "no recipe makes " + Cid; return nullptr; }
+    const Recipe &X = It->second;
+    switch (X.kind) {
+    case Recipe::Plain: return OpenFile(X.file, Err);
+    case Recipe::ZipMember: {
+        auto C = get(X.src, Err); if (!C) return nullptr;
+        auto Z = zip("cid:" + X.src, C, Err); if (!Z) return nullptr;
+        const auto E = Z->byName.find(X.member);
+        if (E == Z->byName.end() || E->second.isDir) { Err = "the zip " + X.src + " has no member " + X.member; return nullptr; }
+        if (!E->second.stored) { Err = "the zip " + X.src + "'s " + X.member + " is deflated: make its zip a tree first"; return nullptr; }
+        const uint64_t D = ZipDataOffset(*Z, E->second);
+        if (D == UINT64_MAX) { Err = "the zip " + X.src + "'s " + X.member + ": its local header does not read"; return nullptr; }
+        return std::make_shared<SliceByteSource>(Z->src, D, E->second.size);
+    }
+    case Recipe::New: {
+        if (X.size == 0) return std::make_shared<MemByteSource>(std::vector<uint8_t>());
+        auto M = member(X.file, X.member, Err); if (!M) return nullptr;
+        return vgtree::SeekableZstdSource(M, Err);
+    }
+    case Recipe::Range: {
+        auto S = get(X.src, Err); if (!S) return nullptr;
+        if (X.b > S->size()) { Err = "a range past the end of " + X.src; return nullptr; }
+        return std::make_shared<SliceByteSource>(S, X.a, X.b - X.a);
+    }
+    case Recipe::Pieces: {
+        std::shared_ptr<ByteSource> Add;
+        if (!X.add.empty()) { auto M = member(X.file, X.add, Err); if (!M) return nullptr; Add = vgtree::SeekableZstdSource(M, Err); if (!Add) return nullptr; }
+        std::vector<std::shared_ptr<ByteSource>> Parts; uint64_t AddAt = 0;
+        for (const Piece &P : X.pieces) {
+            if (P.kind == Piece::Zero) Parts.push_back(std::make_shared<ZeroByteSource>(P.n));
+            else if (P.kind == Piece::New) {
+                if (AddAt + P.n > Add->size()) { Err = "pieces read past their add member"; return nullptr; }
+                Parts.push_back(std::make_shared<SliceByteSource>(Add, AddAt, P.n)); AddAt += P.n;
+            } else {
+                auto S = get(P.cid, Err); if (!S) return nullptr;
+                if (P.b > S->size()) { Err = "a piece past the end of " + P.cid; return nullptr; }
+                Parts.push_back(std::make_shared<SliceByteSource>(S, P.a, P.n));
+            }
+        }
+        if (Add && AddAt != Add->size()) { Err = "pieces that leave bytes of their add member unread"; return nullptr; }
+        return Parts.size() == 1 ? Parts[0] : std::make_shared<ConcatByteSource>(Parts);
+    }
+    case Recipe::Patch: {
+        auto B = get(X.src, Err); if (!B) return nullptr;
+        auto M = member(X.file, X.member, Err); if (!M) return nullptr;
+        if (B->size() > (16u << 20) || M->size() > (16u << 20)) { Err = "a patch or its base over 16 MiB"; return nullptr; }
+        std::string Old(static_cast<size_t>(B->size()), '\0'), P(static_cast<size_t>(M->size()), '\0'), New;
+        if ((!Old.empty() && !B->preadAll(Old.data(), Old.size(), 0)) || (!P.empty() && !M->preadAll(P.data(), P.size(), 0))) { Err = "a patch or its base does not read"; return nullptr; }
+        if (!vgtree::ApplyPatch(Old, P, New, Err)) return nullptr;
+        return std::make_shared<MemByteSource>(std::vector<uint8_t>(New.begin(), New.end()));
+    }
+    case Recipe::Coded: {
+        auto C = get(X.src, Err); if (!C) return nullptr;
+        auto Rec = member(X.file, X.member, Err); if (!Rec) return nullptr;
+        std::vector<std::shared_ptr<ByteSource>> Sides;
+        for (const std::string &S : X.sides) { auto V = get(S, Err); if (!V) return nullptr; Sides.push_back(std::move(V)); }
+        std::string Text = X.description;
+        if (Text.empty() && !X.descMember.empty())
+        {
+            const std::string K = X.file + std::string(1, '\0') + X.descMember;
+            if (auto It2 = descs.find(K); It2 != descs.end()) Text = It2->second;
+            else
+            {
+                auto Dm = member(X.file, X.descMember, Err); if (!Dm) return nullptr;
+                if (Dm->size() > (64u << 20)) { Err = "a description over 64 MiB"; return nullptr; }
+                Text.assign(static_cast<size_t>(Dm->size()), '\0');
+                if (!Text.empty() && !Dm->preadAll(Text.data(), Text.size(), 0)) { Err = "its description does not read"; return nullptr; }
+                descs[K] = Text;
+            }
+        }
+        coding::Description D;
+        if (!coding::Read(Text, D, Err)) { Err = "its description does not read: " + Err; return nullptr; }
+        const auto Bytes = coding::Serialize(D);
+        auto Desc = std::make_shared<MemByteSource>(Bytes);
+        return coding::CodedByteSource::Create(Desc, Rec, C, X.size, Err, Sides);
+    }
+    }
+    Err = "an unknown recipe"; return nullptr;
+}
+
+} // namespace cidstore

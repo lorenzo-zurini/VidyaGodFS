@@ -7399,6 +7399,80 @@ TEST(a_decoded_layer_reads_cold_and_deep_without_recursing) {
     if (secs >= 120) std::cerr << "  cold reads took " << secs << " s\n";
 }
 
+// GEN 10 (MetaPackageFormat drafts 26, 27): a layer of files by CID, each made from the recipe the application chose:
+// a plain file, a zip's stored member, a range of another file, new bytes (seekable zstd in a tree), pieces of all of
+// those with zeros between. Teeth: serve a range off by one; read new bytes as the compressed member; join pieces out
+// of order or skip the zeros; let a ring of recipes recurse; serve a file whose recipe makes another size; mount a
+// listing with a recipe that does not add up.
+TEST(a_listing_of_files_by_cid_is_made_from_its_recipes) {
+    TmpDir t;
+    std::string err;
+    const std::string Plain = "0123456789abcdefghij";
+    writeFile(t / "plain.bin", Plain);
+    writeStoreZip(t / "in.zip", { {"in.txt", "inside-zip", false} });
+    const std::string ZX = vgtree::SeekableZstd(reinterpret_cast<const uint8_t *>("NEWBYTES"), 8, err), ZP = vgtree::SeekableZstd(reinterpret_cast<const uint8_t *>("XYZ"), 3, err);
+    CHECK(!ZX.empty() && !ZP.empty());
+    writeStoreZip(t / "tree.vgtz", { {"TREE.txt", "VGTREE 2\n", false}, {"add/x.zst", ZX, false}, {"add/p.zst", ZP, false} });
+    const auto Size = [&](const char *F) { return (uint64_t)fs::file_size(t / F); };
+    nlohmann::json R = {
+        {"Cplain", {{"kind", "plain"}, {"size", 20}, {"file", t.str("plain.bin")}}},
+        {"Czip", {{"kind", "plain"}, {"size", Size("in.zip")}, {"file", t.str("in.zip")}}},
+        {"Cmem", {{"kind", "zipmember"}, {"size", 10}, {"src", "Czip"}, {"member", "in.txt"}}},
+        {"Crng", {{"kind", "range"}, {"size", 6}, {"src", "Cplain"}, {"a", 10}, {"b", 16}}},
+        {"Cnew", {{"kind", "new"}, {"size", 8}, {"file", t.str("tree.vgtz")}, {"member", "add/x.zst"}}},
+        {"Cpcs", {{"kind", "pieces"}, {"size", 14}, {"file", t.str("tree.vgtz")}, {"add", "add/p.zst"},
+                  {"pieces", nlohmann::json::array({ {"zero", 2}, {"Cmem", 0, 6}, {"new", 3}, {"Crng", 3, 6} })}}},
+        {"CringA", {{"kind", "range"}, {"size", 2}, {"src", "CringB"}, {"a", 0}, {"b", 2}}},
+        {"CringB", {{"kind", "range"}, {"size", 2}, {"src", "CringA"}, {"a", 0}, {"b", 2}}},
+        {"Cbad", {{"kind", "plain"}, {"size", 21}, {"file", t.str("plain.bin")}}},
+        {"Cempty", {{"kind", "new"}, {"size", 0}}},
+    };
+    nlohmann::json Listing = { {"type", "cids"}, {"target", "G"}, {"files", nlohmann::json::array({ {"p.bin", 20, "Cplain"}, {"sub/m.txt", 10, "Cmem"}, {"r", 6, "Crng"},
+        {"n", 8, "Cnew"}, {"pc", 14, "Cpcs"}, {"ring", 2, "CringA"}, {"bad", 21, "Cbad"}, {"none", 3, "Cnowhere"}, {"e", 0, "Cempty"} })},
+        {"dirs", nlohmann::json::array({ "hollow" })}, {"links", nlohmann::json::array({ {"l", "p.bin"} })} };
+    writeFile(t / "recipes.json", R.dump());
+    //the listing inline in the spec; its source the launch's recipes (one store, however many listings name it)
+    const auto spec = [&](const nlohmann::json &L, const std::string &Recipes) {
+        nlohmann::json X = L; X["source"] = t.str(Recipes);
+        return nlohmann::json({ {"mountpoint", "/m"}, {"readonly", true}, {"layers", nlohmann::json::array({ X })} }).dump(); };
+    { Spec sp; CHECK(ParseSpecText(spec(Listing, "recipes.json"), sp, err)); VfsState S; CHECK(S.Init(sp, err));
+      CHECK_EQ(readAll(S, "G/p.bin", 7), Plain);
+      CHECK_EQ(readAll(S, "G/sub/m.txt", 3), std::string("inside-zip"));        // a stored member, by its zip's CID
+      CHECK_EQ(readAll(S, "G/r", 4), std::string("abcdef"));                    // bytes [10, 16)
+      CHECK_EQ(readAll(S, "G/n", 3), std::string("NEWBYTES"));                  // the add member decoded
+      CHECK_EQ(readAll(S, "G/pc", 5), std::string("\0\0inside", 8) + "XYZdef");   // zeros, a member's piece, new, a range's piece
+      CHECK_EQ(readAll(S, "G/e", 4), std::string());
+      CHECK_EQ(readAll(S, "G/ring", 2), std::string());                         // a ring of recipes reads nothing
+      CHECK_EQ(readAll(S, "G/bad", 8), std::string());                          // made 20 bytes, listed 21: refused
+      CHECK_EQ(readAll(S, "G/none", 8), std::string());                         // no recipe
+      VfsAttr a; CHECK_EQ(VfsGetattr(S, "G/pc", a), 0); CHECK_EQ(a.size, (uint64_t)14);
+      CHECK_EQ(VfsGetattr(S, "G/hollow", a), 0); CHECK(a.isDir);
+      const auto Kids = [&](const std::string &D) { std::set<std::string> O; VfsReaddir(S, D, [&](const std::string &n) { O.insert(n); }); return O; };
+      CHECK(Kids("G") == (std::set<std::string>{ "p.bin", "sub", "r", "n", "pc", "ring", "bad", "none", "e", "hollow", "l" }));
+      CHECK(Kids("G/sub") == (std::set<std::string>{ "m.txt" })); }
+    //two listings naming one recipes file, the later over the earlier: the later's file wins, the earlier's shows beneath
+    { nlohmann::json Top = { {"type", "cids"}, {"target", "G"}, {"files", nlohmann::json::array({ {"p.bin", 6, "Crng"} })} };
+      nlohmann::json Sp = { {"mountpoint", "/m"}, {"readonly", true}, {"layers", nlohmann::json::array({ Listing, Top })} };
+      Sp["layers"][0]["source"] = t.str("recipes.json"); Sp["layers"][1]["source"] = t.str("recipes.json");
+      Spec sp; CHECK(ParseSpecText(Sp.dump(), sp, err)); VfsState S; CHECK(S.Init(sp, err));
+      CHECK_EQ(readAll(S, "G/p.bin", 4), std::string("abcdef"));
+      CHECK_EQ(readAll(S, "G/r", 4), std::string("abcdef")); }
+    //a listing without its files is refused at parse
+    { Spec sp; CHECK(!ParseSpecText(spec({ {"type", "cids"}, {"target", "G"} }, "recipes.json"), sp, err)); }
+    //a recipe that does not add up refuses the whole listing: nothing of it is served
+    R["Cpcs"]["size"] = 15; writeFile(t / "recipes2.json", R.dump());
+    { Spec sp; CHECK(ParseSpecText(spec(Listing, "recipes2.json"), sp, err)); VfsState S; CHECK(S.Init(sp, err));
+      VfsAttr a; CHECK(VfsGetattr(S, "G/p.bin", a) != 0); }
+    //a deflated member is never inflated at read time (a tree is made first)
+    { zip_t *z = zip_open((t / "defl.zip").string().c_str(), ZIP_CREATE | ZIP_TRUNCATE, nullptr);
+      const std::string Body(4000, 'q'); zip_source_t *zs = zip_source_buffer(z, Body.data(), Body.size(), 0);
+      const zip_int64_t Ix = zip_file_add(z, "d.txt", zs, ZIP_FL_OVERWRITE); zip_set_file_compression(z, (zip_uint64_t)Ix, ZIP_CM_DEFLATE, 9); zip_close(z);
+      nlohmann::json R3 = { {"Cz", {{"kind", "plain"}, {"size", Size("defl.zip")}, {"file", t.str("defl.zip")}}}, {"Cd", {{"kind", "zipmember"}, {"size", 4000}, {"src", "Cz"}, {"member", "d.txt"}}} };
+      writeFile(t / "recipes3.json", R3.dump());
+      Spec sp; CHECK(ParseSpecText(spec({ {"type", "cids"}, {"target", "G"}, {"files", nlohmann::json::array({ {"d.txt", 4000, "Cd"} })} }, "recipes3.json"), sp, err)); VfsState S; CHECK(S.Init(sp, err));
+      CHECK_EQ(readAll(S, "G/d.txt", 512), std::string()); }
+}
+
 // fuse's daemonize FORKS after the mount's tree was built, and building it reads coded layers: segments the pool was
 // decoding at the fork were left marked "underway" in a process with no thread to finish them, and a read of one waited
 // forever (BG2's catalogue, 2026-11-29: a mount hung 33 minutes holding the library's job lock). Read ahead, quiesce,

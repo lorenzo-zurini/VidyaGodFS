@@ -50,6 +50,7 @@ set(VGFS_CORE_SRC
     src/lz4family.cpp
     src/zfamily.cpp
     src/zipscan.cpp
+    src/cidstore.cpp
 )
 if(WIN32)
     list(APPEND VGFS_CORE_SRC src/hostio_win.cpp)

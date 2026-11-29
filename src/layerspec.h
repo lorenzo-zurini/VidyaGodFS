@@ -5,12 +5,13 @@
 #include <vector>
 #include <utility>
 #include <cstdint>
+#include <memory>
 
 //The JSON layer-spec is the only contract between the VidyaGod app and this helper. The app writes
 //one per launch (TempPath/vidyagodfs.spec.json) describing an ordered, target-rooted layer stack;
 //the helper serves the merged tree from it. See the plan / README for the format.
 
-enum class LayerType { Dir, Zip, File, Delta, Coded, View, Tree };
+enum class LayerType { Dir, Zip, File, Delta, Coded, View, Tree, Cids };   // Cids: GEN 10, files by CID (cidstore.h)
 
 struct LayerSpec {
     LayerType   type = LayerType::Dir;
@@ -45,6 +46,9 @@ struct LayerSpec {
     //CODED (ISA 10): the side inputs its description reads beside the stream (an InstallShield cab's data1.hdr), by CID,
     //in order: any layer carrying bytes; read whole when the stream opens.
     std::vector<std::string> sides;
+    //Cids (GEN 10): the files by CID, inline in the spec ({"files":[[path, size, cid],…], "dirs", "links"} as JSON text);
+    //`source` is then the launch's recipes file ({cid: recipe}, cidstore.h), shared by every listing naming it.
+    std::shared_ptr<const std::string> listing;
     bool decoded = false;          // a coded layer that is DECODED (ISA 10): its bytes are what its description decodes from its base
     //VIEW only (ISA 10): the files in a content (its CIDs in `bases`, joined in order: a disc image, a disc's tracks, an
     //archive), listed by `source`, the VIEW's canonical listing (.vgview, MetaPackageFormat 22.17). It appears as a folder

@@ -4,6 +4,7 @@
 #include "treeplan.h"
 #include "viewmode.h"
 #include "treelayer.h"
+#include "cidstore.h"
 #include "vgdelta.h"
 #include "hostio.h"     // all host filesystem I/O goes through the backend-neutral shim
 
@@ -201,6 +202,7 @@ bool VfsState::Init(const Spec &S, std::string &Err)
         HostIO::Close(Fd);
     }
     std::vector<std::shared_ptr<ZipIndex>> Index(S.layers.size());
+    std::map<std::string, std::shared_ptr<cidstore::Store>> Stores;   // GEN 10: by recipes file
     std::vector<bool> Failed(S.layers.size(), false);
     //Each round surfaces what the failures so far stopped hiding, and may find a failure beneath them (a delta whose own
     //file is gone is found to fail before anything beneath it is tried): re-planned until a round finds none. At most
@@ -299,9 +301,82 @@ bool VfsState::Init(const Spec &S, std::string &Err)
             if (!Z) NoFiles[B] = 1;                          // asked once: every tree naming it is told, nothing reopened
             return Z;
         };
+        //GEN 10: a listing of files by CID (inline in the spec), each made from its recipe when first read (cidstore.h).
+        //`source` is the launch's recipes file: one store per recipes file, shared by every listing naming it.
+        const auto CidsIndex = [&](size_t I, std::string &Why) -> std::shared_ptr<ZipIndex> {
+            const LayerSpec &LS = S.layers[I];
+            nlohmann::json J = LS.listing ? nlohmann::json::parse(*LS.listing, nullptr, false) : nlohmann::json();
+            if (!J.is_object() || !J.contains("files") || !J["files"].is_array()) { Why = "not a listing of files by CID"; return nullptr; }
+            std::shared_ptr<cidstore::Store> &St = Stores[LS.source];
+            if (!St)
+            {
+                std::ifstream In(LS.source, std::ios::binary);
+                if (!In) { Why = "cannot open its recipes " + LS.source; return nullptr; }
+                nlohmann::json RJ = nlohmann::json::parse(In, nullptr, false);
+                if (!RJ.is_object()) { Why = "its recipes " + LS.source + " are not an object of recipes by CID"; return nullptr; }
+                std::map<std::string, cidstore::Recipe> Rs;
+                for (const auto &[C, X0] : RJ.items()) { cidstore::Recipe X; if (!cidstore::ParseRecipe(X0, X, Why)) { Why = "the recipe of " + C + ": " + Why; return nullptr; } Rs.emplace(C, std::move(X)); }
+                St = std::make_shared<cidstore::Store>(std::move(Rs));
+            }
+            auto Z = std::make_shared<ZipIndex>(); Z->archivePath = LS.source;
+            //a path's parent learns its name, and every folder above it is made (an explicit folder, as a zip's)
+            std::string Clash;                                            // a file the listing also lists entries under
+            const auto Child = [&](const std::string &Vp) {
+                const size_t Sl = Vp.find_last_of('/');
+                Z->dirChildren[Sl == std::string::npos ? std::string() : Vp.substr(0, Sl)].insert(Sl == std::string::npos ? Vp : Vp.substr(Sl + 1));
+            };
+            const auto Parent = [&](const std::string &Vp) {
+                Child(Vp);
+                for (std::string Q = Vp;;)
+                {
+                    const size_t K = Q.find_last_of('/');
+                    if (K == std::string::npos) break;
+                    Q = Q.substr(0, K);
+                    if (auto Up = Z->byName.find(Q); Up != Z->byName.end()) { if (!Up->second.isDir) Clash = Q; break; }
+                    ZipEntry D; D.name = Q; D.isDir = true;
+                    Z->byName.emplace(Q, D);
+                    Z->dirChildren.try_emplace(Q);
+                    Child(Q);
+                }
+            };
+            for (const auto &F : J["files"])
+            {
+                if (!F.is_array() || F.size() < 3 || !F[0].is_string() || !F[1].is_number_unsigned() || !F[2].is_string()) { Why = "a malformed file in the listing"; return nullptr; }
+                const std::string Vp = NormalizeVPath(F[0].get<std::string>()), C = F[2].get<std::string>();
+                const uint64_t N = F[1].get<uint64_t>();
+                if (Vp.empty() || Z->byName.count(Vp)) { Why = "the listing names '" + coding::PrintablePath(Vp) + "' twice, or an empty path"; return nullptr; }
+                ZipEntry E; E.name = Vp; E.stored = true; E.size = N; E.dataOffset = 0;
+                E.own = vgtree::Lazily(N, [St, C](std::string &W) { return St->get(C, W); }, LS.source + ": " + coding::PrintablePath(Vp) + " (" + C + ")");
+                Z->byName.emplace(Vp, std::move(E)); Parent(Vp);
+            }
+            if (J.contains("dirs") && J["dirs"].is_array())
+                for (const auto &D : J["dirs"])
+                {
+                    if (!D.is_string()) continue;
+                    const std::string Vp = NormalizeVPath(D.get<std::string>());
+                    if (Vp.empty() || Z->byName.count(Vp)) continue;
+                    ZipEntry E; E.name = Vp; E.isDir = true; Z->byName.emplace(Vp, E); Z->dirChildren.try_emplace(Vp); Parent(Vp);
+                }
+            if (J.contains("links") && J["links"].is_array())
+                for (const auto &L : J["links"]) if (L.is_array() && L.size() == 2 && L[0].is_string() && L[1].is_string()) {
+                    const std::string Vp = NormalizeVPath(L[0].get<std::string>()), T = L[1].get<std::string>();
+                    if (Vp.empty() || Z->byName.count(Vp)) continue;
+                    ZipEntry E; E.name = Vp; E.symlink = true; E.stored = true; E.size = T.size(); E.own = std::make_shared<MemByteSource>(std::vector<uint8_t>(T.begin(), T.end()));
+                    Z->byName.emplace(Vp, std::move(E)); Parent(Vp); }
+            if (!Clash.empty()) { Why = "the listing lists '" + coding::PrintablePath(Clash) + "' as a file and entries under it"; return nullptr; }
+            return Z;
+        };
         for (size_t I = 0; I < S.layers.size(); ++I)
         {
             const LayerSpec &LS = S.layers[I];
+            if (LS.type == LayerType::Cids)
+            {
+                if (Index[I] || Failed[I]) continue;
+                std::string Why;
+                Index[I] = CidsIndex(I, Why);
+                if (!Index[I]) { std::cerr << "[vidyagodfs] skipping listing " << I << " (" << LS.target << "): " << Why << "\n"; Failed[I] = true; }
+                continue;
+            }
             const bool Coded = LS.type == LayerType::Coded, View = LS.type == LayerType::View, Tree = LS.type == LayerType::Tree;
             if ((LS.type != LayerType::Zip && LS.type != LayerType::Delta && !Coded && !View && !Tree) || P.whole[I] || Index[I] || Failed[I]) continue;
             if ((LS.type == LayerType::Delta || Coded || View || Tree) && P.broken[I]) continue;
@@ -336,7 +411,7 @@ bool VfsState::Init(const Spec &S, std::string &Err)
     for (size_t gi = 0; gi < S.layers.size(); ++gi)
     {
         const LayerSpec &LS = S.layers[gi];
-        const bool Archive = LS.type == LayerType::Zip || LS.type == LayerType::Delta || LS.type == LayerType::Coded || LS.type == LayerType::View || LS.type == LayerType::Tree;
+        const bool Archive = LS.type == LayerType::Zip || LS.type == LayerType::Delta || LS.type == LayerType::Coded || LS.type == LayerType::View || LS.type == LayerType::Tree || LS.type == LayerType::Cids;
         if (Archive && (P.whole[gi] || !Index[gi])) continue;   // a byte input only, or nothing to serve
         for (const auto &[sub, tgt] : P.mounts[gi])
         {
