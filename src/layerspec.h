@@ -45,7 +45,7 @@ struct LayerSpec {
     //CODED (ISA 10): the side inputs its description reads beside the stream (an InstallShield cab's data1.hdr), by CID,
     //in order: any layer carrying bytes; read whole when the stream opens.
     std::vector<std::string> sides;
-    //VIEW only (ISA 10): the files in a content (its one CID in `bases`, any layer carrying bytes: a disc image, an
+    //VIEW only (ISA 10): the files in a content (its CIDs in `bases`, joined in order: a disc image, a disc's tracks, an
     //archive), listed by `source`, the VIEW's canonical listing (.vgview, MetaPackageFormat 22.17). It appears as a folder
     //of those files at its target; their bytes are the content's. `cid`: the listing's CID (what a TREE names it by).
     //TREE (treelayer.h): `source` the .vgtz, `bases` what its files are read from (archives, views, trees, files, by

@@ -75,10 +75,18 @@ const std::vector<Sig> &Sigs() {
         {"estride", {{kE, 'x'}, {kE, 'v'}, {kK, 'i'}, {kE, 'm'}}, false},
         {"epart", {{kE, 'x'}, {kE, 'v'}}, false},
         {"efin", {}, false},
+        // ISA 10: range-coder segments; the LZMA family
+        {"rcstart", {}, false},
+        {"rcend", {}, false},
+        {"slotreset", {{kE, 'x'}, {kE, 'v'}}, false},
+        {"lzmaopen", {{kE, 'x'}, {kE, 'v'}, {kK, 'i'}, {kR, 't'}}, false},
+        {"lzmaend", {{kE, 'v'}}, false},
+        {"lzmasize", {{kE, 'x'}, {kR, 't'}}, false},
+        {"lzmaemit", {{kE, 'x'}, {kR, 't'}}, false},
     };
     return s;
 }
-static_assert(OP_COUNT == 42, "an op without a text form: add its signature");
+static_assert(OP_COUNT == 49, "an op without a text form: add its signature");
 
 struct ExName { const char *name; uint8_t op; int arity; };   // arity -1: (table|arr NAME value); -2: (sbyte K value); -3: (slen K)
 const std::vector<ExName> &ExNames() {

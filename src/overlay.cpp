@@ -287,7 +287,12 @@ bool VfsState::Init(const Spec &S, std::string &Err)
             if (Visiting[B]) { Why = "trees name each other in a ring"; return nullptr; }
             Visiting[B] = 1;
             std::shared_ptr<ZipIndex> Z;
-            if (BL.type == LayerType::View) { auto C = Bytes.Get(P.bases[B][0], &Why); if (C) Z = ViewIndex(C, BL, Why); }
+            if (BL.type == LayerType::View)
+            {   //its content: its bases' bytes, joined in order (one: itself)
+                std::vector<std::shared_ptr<ByteSource>> Parts;
+                for (size_t K : P.bases[B]) { auto C = Bytes.Get(K, &Why); if (!C) { Parts.clear(); break; } Parts.push_back(std::move(C)); }
+                if (!Parts.empty()) Z = ViewIndex(Parts.size() == 1 ? Parts[0] : std::make_shared<ConcatByteSource>(Parts), BL, Why);
+            }
             else if (BL.type == LayerType::Tree) Z = TreeIndex(B, Why);
             else if (BL.type == LayerType::Zip || BL.type == LayerType::Delta || BL.type == LayerType::File)   // (a file: as the zip it is)
             {

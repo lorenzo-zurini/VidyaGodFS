@@ -135,8 +135,27 @@ enum OpCode : uint8_t {
                  // 2352-byte CD image: 2048 of every 2352); runs that touch merge; the name starts again
     OP_EPART,    // the file being built gets content bytes [x, x+v) as its next extent (a file in several extents: UDF)
     OP_EFIN,     // the name built is a file: the extents EPART gave it, in order; the name and extents start again
+    // ---- ISA 10: RANGE-CODER SEGMENTS, in any coder (a stream whose parts are range coded beside bits and bytes: LZMA2's
+    // chunks, an installer's mixed zlib and LZMA2 chunks). In a description using them, range ops run only inside a
+    // segment, the bit coder's ops and bytes only outside one (a RANGE description starts inside one)
+    OP_RCSTART,  // a segment at a byte boundary: DECODE reads the coder's 5 start bytes (the first ignored), CODE starts fresh
+    OP_RCEND,    // the segment ends: CODE flushes the coder (5 bytes); the stream goes on from where it stops
+    OP_SLOTRESET,// adaptive slots [x, x+v) back to their start (LZMA2's state reset)
+    // ---- ISA 10: the LZMA ENCODER FAMILY (lzma2step.h: the LZMA SDK's LZMA2 encoder, one thread): an LZMA2 stream
+    // made from its content, chunk by chunk, as LZXFOLDER .. LZXEMIT make a CAB folder
+    OP_LZMAOPEN, // the stream of content [x, x+v), knob imm (LzmaKnob): one decision; register tgt = 1 when the family is at
+                 // hand (CODE: the decision says so; DECODE: a mint's second pass), else 0xFFFFFFFF
+    OP_LZMAEND,  // the stream opened is the family's if v AND the family made every chunk asked for: DECODE drops the
+                 // decisions recorded since LZMAOPEN (CODE makes the stream from the family's chunks instead); closes it
+    OP_LZMASIZE, // register tgt = the byte size of chunk x of the open stream (its header and data; the end byte the last),
+                 // or 0xFFFFFFFF (past its last, or the family not at hand)
+    OP_LZMAEMIT, // chunk x at the stream's byte position: CODE writes it; DECODE compares (register tgt = 1 if it is there)
     OP_COUNT
 };
+// An LZMA family knob (OP_LZMAOPEN imm): bits 0-5 the LZMA2 dictionary property (0..40), 6-9 lc, 10-12 lp, 13-15 pb,
+// 16-24 fast bytes (5..273), 25 the algorithm (1 normal), 26 binary-tree match finder, 27-28 hash bytes - 2, 29-31 the SDK
+// (0: 9.20, Inno Setup 5.5)
+bool LzmaKnob(uint32_t Knob);
 constexpr uint8_t kFree = 1;          // op flag: its value is a decision
 constexpr uint8_t kBounded = 2;       // op flag (HUFFRUN, ISA 7): v bounds the run (0 too: a run of no literals)
 
@@ -252,6 +271,7 @@ public:
     bool     debugCached(uint64_t Off) const;
     void     debugStreamBudget(uint64_t Steps);                // (tests) what the families may spend, the whole stream's
     void     debugLzxKept(uint64_t Bytes);                     // (tests) the LZX family's frames kept (64 MiB)
+    void     debugLzmaKept(uint64_t Bytes);                    // (tests) the LZMA family's chunks kept (64 MiB); all made again
     void     debugDropOnNextWake();
     struct Ck { uint64_t out = 0, rec = 0, recLen = 0, dec = 0, hash = 0; };   // hash: a predicted record's, of the segment's shipped bytes
     struct Impl;

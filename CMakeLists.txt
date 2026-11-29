@@ -64,6 +64,14 @@ target_compile_options(vgfs_lzxmakecab PRIVATE -O2 -Wall -Wextra $<$<BOOL:${VGFS
 
 add_library(vgfs_core STATIC ${VGFS_CORE_SRC})
 target_link_libraries(vgfs_core PUBLIC vgfs_lzxmakecab)
+# The LZMA encoder family (third_party/lzma920: the LZMA SDK 9.20's encoder, public domain, unchanged; lzma2step.c drives
+# its LZMA2 encoder one sub-block at a time), C, single-threaded, linked into vgfs_core
+add_library(vgfs_lzma920 STATIC third_party/lzma920/lzma2step.c third_party/lzma920/LzmaEnc.c third_party/lzma920/LzFind.c)
+set_target_properties(vgfs_lzma920 PROPERTIES C_STANDARD 99 POSITION_INDEPENDENT_CODE ON)
+target_compile_definitions(vgfs_lzma920 PRIVATE _7ZIP_ST)
+target_include_directories(vgfs_lzma920 PUBLIC third_party/lzma920)
+target_compile_options(vgfs_lzma920 PRIVATE -O2 -w)
+target_link_libraries(vgfs_core PUBLIC vgfs_lzma920)
 set_target_properties(vgfs_core PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF POSITION_INDEPENDENT_CODE ON)
 target_include_directories(vgfs_core PUBLIC src)
 target_link_libraries(vgfs_core PUBLIC nlohmann_json::nlohmann_json)

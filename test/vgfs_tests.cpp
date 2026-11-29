@@ -30,6 +30,7 @@
 #include <lz4hc.h>
 #include <lz4frame.h>
 #include <zstd.h>
+#include "lzma2step.h"
 #include <chrono>
 #include <zlib.h>
 
@@ -5534,8 +5535,8 @@ TEST(a_view_mounts_its_contents_files) {
     VfsState B; CHECK(B.Init(bad, err)); CHECK_EQ(VfsGetattr(B, "disc/raw.dat", a), -ENOENT);
     Spec none; CHECK(ParseSpecText(spec.substr(0, spec.rfind("bafydisc")) + "bafynothing" + spec.substr(spec.rfind("bafydisc") + 8), none, err));
     CHECK(!PlanTree(none).problems.empty());
-    // a view names one content
-    Spec x; CHECK(!ParseSpecText(R"J({"mountpoint":"/m","layers":[{"type":"view","source":"/l","bases":["a","b"]}]})J", x, err));
+    // a view names its content: one base, or several joined in order; never none
+    Spec x; CHECK(ParseSpecText(R"J({"mountpoint":"/m","layers":[{"type":"view","source":"/l","bases":["a","b"]}]})J", x, err));
     CHECK(!ParseSpecText(R"J({"mountpoint":"/m","layers":[{"type":"view","source":"/l"}]})J", x, err));
 }
 
@@ -6591,4 +6592,224 @@ TEST(a_mounted_tree_lists_reads_and_refuses_as_its_table_says) {
     // the plan: a zip and a delta over nothing with one CID are two things (ambiguous); a zip and a file one
     { const std::string J = R"J({"mountpoint":"/m","readonly":true,"layers":[{"type":"zip","source":"/x/a","cid":"bafyx","bytesOnly":true},{"type":"delta","source":"/x/d","bases":[],"cid":"bafyx","bytesOnly":true},{"type":"delta","source":"/x/n","bases":["bafyx"],"target":"g"}]})J";
       Spec sp; CHECK(ParseSpecText(J, sp, err)); CHECK(PlanTree(sp).broken[2]); }
+}
+
+
+// ISA 10: range-coder segments and the LZMA family (LZMA SDK 9.20's LZMA2 encoder, as Inno Setup 5.5 links it). A stream the
+// family makes mints to a record of its settings; another encoder's (xz) still mints bit-exact, every decision kept.
+static const char *kLzma2Desc = R"J({"NAME":"LZMA2 v1 (lc 3 lp 0 pb 2, the LZMA SDK 9.20 family)","ISA":10,"CODER":"BITS","SLOTS":7990,"WINDOW":67108864,"MAXLEN":273,"LEN1SLOT":0,"HISTORY":{"FROM":"h0","COUNT":4},"TOKEN":{"KIND":"k","LENGTH":"l","SLOT":"sl","DISTANCE":"d"},"TABLES":{"lentoposstate":[0,0,0,1,2,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3],"litnext":[0,0,0,0,1,2,3,4,5,6,4,5],"matchnext":[7,7,7,7,7,7,7,10,10,10,10,10],"repnext":[8,8,8,8,8,8,8,11,11,11,11,11],"shortnext":[9,9,9,9,9,9,9,11,11,11,11,11]},"ENTRY":"@stream","TOKEN_ENTRY":"@tok","REGISTERS":{"place":0,"k":1,"l":2,"d":3,"sl":4,"s":5,"h0":6,"b":10,"v":11,"t0":12,"t1":13,"t2":14,"cur":15,"fb":17,"base":18,"h1":7,"h2":8,"h3":9,"kc":20,"ok":21,"fam":22,"c":23,"u1":24,"u2":25,"p1":26,"p2":27,"pr":28,"unp":29,"pk":30,"endp":31,"cs":32,"cn":33,"e":34,"t":35},"CODE":["@stream","set kc 0","set ok 1","lzmaopen 0 (xleft) 373309660 fam","code: jz (eq fam 1) @chunk","code: jmp @famcode","@chunk","mark","decode: lzmaemit kc e","decode: set ok (and ok e)","rawbytes free 1 c","set kc (add kc 1)","jz c @end","jz (ge c 128) @copy","rawbytes free 1 u1","rawbytes free 1 u2","rawbytes free 1 p1","rawbytes free 1 p2","set unp (add (or (shl (and c 31) 16) (or (shl u1 8) u2)) 1)","set pk (add (or (shl p1 8) p2) 1)","jz (ge c 192) @noprop","rawbytes free 1 pr","assert (eq pr 93)","@noprop","jz (ge c 160) @nostate","slotreset 0 7990","set s 0","set h0 0","set h1 0","set h2 0","set h3 0","@nostate","set endp (add place unp)","decode: set cs (streampos)","rcstart","@sym","code: dec k","call @tok","jz (lt place endp) @symd","jmp @sym","@symd","rcend","decode: assert (eq (streampos) (add cs pk))","jmp @chunk","@copy","assert (lt c 3)","rawbytes free 1 u1","rawbytes free 1 u2","set cn (add (or (shl u1 8) u2) 1)","byterun cn","jmp @chunk","@end","lzmaend ok","end","@famcode","set kc 0","@fc","lzmasize kc t","jz (ne t 0xFFFFFFFF) @fcd","lzmaemit kc e","set kc (add kc 1)","jmp @fc","@fcd","set place (add place (xleft))","lzmaend 1","end","@tok","bit (add 0 (add (shl s 4) (and place 3))) k k","decode: dec k","jz k @lit","code: dec l","code: dec sl","code: dec d","code+price: set b (ne sl 255)","bit (add 192 s) b b","jz b @match","code+price: set b (ne sl 0)","bit (add 204 s) b b","jz b @rep0","code+price: set b (ne sl 1)","bit (add 216 s) b b","jz b @slot1","code+price: set b (sub sl 2)","bit (add 228 s) b b","decode: set sl (add b 2)","jmp @mtf","@slot1","decode: set sl 1","jmp @mtf","@rep0","decode: set sl 0","code+price: set b (ne l 1)","bit (add 240 (add (shl s 4) (and place 3))) b b","jz b @short","jmp @replen","@mtf","hmtf h0 4 sl","@replen","code+price: set v (sub l 2)","code+price: set b (ge v 8)","bit 1332 b b","jz b @len0","code+price: set b (ge v 16)","bit 1333 b b","jz b @L45","code+price: set t2 (sub v 16)","tree 8 1590 t2 t2","decode: set v (add t2 16)","jmp @L50","@L45","code+price: set t2 (sub v 8)","tree 3 (add 1462 (shl (and place 3) 3)) t2 t2","decode: set v (add t2 8)","jmp @L50","@len0","tree 3 (add 1334 (shl (and place 3) 3)) v v","@L50","decode: set l (add v 2)","decode: set d 0","decode: dec l","decode: dec sl","decode: dec d","set s (table repnext s)","outcopy l (add h0 1)","ret","@short","decode: set l 1","decode: set d 0","decode: dec l","decode: dec sl","decode: dec d","set s (table shortnext s)","outcopy 1 (add h0 1)","ret","@match","decode: set sl 255","set s (table matchnext s)","code+price: set v (sub l 2)","code+price: set b (ge v 8)","bit 818 b b","jz b @L83","code+price: set b (ge v 16)","bit 819 b b","jz b @L79","code+price: set t2 (sub v 16)","tree 8 1076 t2 t2","decode: set v (add t2 16)","jmp @L84","@L79","code+price: set t2 (sub v 8)","tree 3 (add 948 (shl (and place 3) 3)) t2 t2","decode: set v (add t2 8)","jmp @L84","@L83","tree 3 (add 820 (shl (and place 3) 3)) v v","@L84","decode: set l (add v 2)","code+price: set t0 (log2slot d)","tree 6 (add 432 (shl (table lentoposstate l) 6)) t0 t0","jz (ge t0 4) @small","set fb (sub (shr t0 1) 1)","set base (shl (or 2 (and t0 1)) fb)","jz (lt t0 14) @align","rtree 0 (sub (sub (add 688 base) t0) 1) (sub d base) fb t1","decode: set d (add base t1)","jmp @push","@align","direct (sub fb 4) (shr (sub d base) 4) t1","rtree 4 802 (and (sub d base) 15) 0 t2","decode: set d (add base (add (shl t1 4) t2))","jmp @push","@small","decode: set d t0","@push","decode: dec l","decode: dec sl","decode: dec d","jz (ne d 0xFFFFFFFF) @endtok","hpush h0 4 d","outcopy l (add d 1)","ret","@endtok","set k 2","ret","@lit","code+price: set cur (byte place)","jz (ge s 7) @plain","mlit (add 1846 (mul 768 (add (shl (and place 0) 3) (shr (byte (sub place 1)) 5)))) cur (byte (sub (sub place h0) 1)) cur","jmp @le","@plain","tree 8 (add 1846 (mul 768 (add (shl (and place 0) 3) (shr (byte (sub place 1)) 5)))) cur cur","@le","set s (table litnext s)","outlit cur","ret"]})J";
+namespace lzma_t {
+std::vector<uint8_t> Content(size_t N) {                                  // text-like, compressible, not trivial
+    std::vector<uint8_t> C; C.reserve(N); uint32_t X = 12345;
+    static const char *W[] = { "alpha ", "beta ", "gamma ", "delta\n", "epsilon ", "zeta ", "eta\n", "theta ", "iota ", "kappa\n" };
+    while (C.size() < N) { X = X * 1103515245u + 12345u; const char *w = W[(X >> 16) % 10]; C.insert(C.end(), w, w + strlen(w)); if ((X >> 8) % 97 == 0) C.push_back((uint8_t)(X >> 24)); }
+    C.resize(N); return C; }
+std::vector<uint8_t> Family(const std::vector<uint8_t> &C) {               // what the family makes of C (dict 64 MiB, fb 64, ultra)
+    struct R { const std::vector<uint8_t> *c; } r{ &C };
+    Lzma2Step *s = Lzma2StepNew(64u << 20, 3, 0, 2, 64, 1, 1, 4, [](void *a, uint64_t o, uint8_t *b, size_t n) -> size_t {
+        const auto &V = *static_cast<R *>(a)->c; if (o >= V.size()) return 0; n = std::min<size_t>(n, V.size() - (size_t)o); memcpy(b, V.data() + o, n); return n; }, &r, C.size());
+    std::vector<uint8_t> O; int end = 0;
+    while (s && !end) { const uint8_t *p; size_t n; if (Lzma2StepNext(s, &p, &n, &end)) break; O.insert(O.end(), p, p + n); }
+    Lzma2StepFree(s); return O; }
+std::vector<uint8_t> Xz(const std::vector<uint8_t> &C) {                   // another encoder: liblzma's LZMA2, preset 3
+    lzma_options_lzma o; lzma_lzma_preset(&o, 3); o.dict_size = 64u << 20;
+    lzma_filter f[2] = { { LZMA_FILTER_LZMA2, &o }, { LZMA_VLI_UNKNOWN, nullptr } };
+    std::vector<uint8_t> O(C.size() + C.size() / 2 + 4096); size_t pos = 0;
+    if (lzma_raw_buffer_encode(f, nullptr, C.data(), C.size(), O.data(), &pos, O.size()) != LZMA_OK) return {};
+    O.resize(pos); return O; }
+} // namespace lzma_t
+
+TEST(an_lzma2_stream_the_family_makes_mints_to_its_settings) {
+    using namespace lzma_t;
+    std::string err;
+    coding::Description D; CHECK(coding::Read(kLzma2Desc, D, err));
+    if (!err.empty()) std::cerr << "  lzma2 desc: " << err << "\n";
+    const auto C = Content(3u << 20);                                         // several LZMA2 chunks (2 MiB unpacked each, 64 KiB packed)
+    const auto S = Family(C);
+    CHECK(S.size() > 1000 && S.size() < C.size());
+    std::vector<uint8_t> content, rec;
+    CHECK(coding::Mint(D, S.data(), S.size(), 0, C.size() + 4096, 1u << 20, content, rec, err));
+    if (!err.empty()) std::cerr << "  lzma2 mint: " << err << "\n";
+    CHECK(content == C);
+    CHECK(rec.size() < 200 && rec[3] == 'Q');                                 // the family's: a record of its settings
+    auto Src = coding::CodedByteSource::Create(std::make_shared<MemByteSource>(coding::Serialize(D)), std::make_shared<MemByteSource>(rec), std::make_shared<MemByteSource>(content), 0, err);
+    CHECK(Src && Src->size() == S.size());
+    if (Src) { std::vector<uint8_t> B(S.size()); CHECK(Src->preadAll(B.data(), B.size(), 0) && B == S);
+               std::vector<uint8_t> T(1000); CHECK(Src->preadAll(T.data(), T.size(), S.size() - 1000) && std::memcmp(T.data(), S.data() + S.size() - 1000, 1000) == 0); }
+    // its plain twin: every decision, reading the same bytes without the family
+    std::vector<uint8_t> Sb(S.size()), Cb(C.size()), Plain;
+    CHECK(coding::ExpandInto(std::make_shared<MemByteSource>(coding::Serialize(D)), std::make_shared<MemByteSource>(rec), std::make_shared<MemByteSource>(content),
+                             Sb.data(), Sb.size(), Cb.data(), Cb.size(), 1u << 20, Plain, err));
+    CHECK(Sb == S && Plain.size() > S.size() / 2 && Plain[3] == 'R');
+    // another encoder's stream: the family makes other chunks, so every decision is kept, and it still codes back exactly
+    const auto X = Xz(C);
+    CHECK(!X.empty() && X != S);
+    std::vector<uint8_t> c2, r2;
+    CHECK(coding::Mint(D, X.data(), X.size(), 0, C.size() + 4096, 1u << 20, c2, r2, err));
+    CHECK(c2 == C && r2.size() > X.size() / 2);
+    auto Src2 = coding::CodedByteSource::Create(std::make_shared<MemByteSource>(coding::Serialize(D)), std::make_shared<MemByteSource>(r2), std::make_shared<MemByteSource>(c2), 0, err);
+    if (Src2) { std::vector<uint8_t> B(X.size()); CHECK(Src2->preadAll(B.data(), B.size(), 0) && B == X); } else CHECK(false);
+}
+
+TEST(range_coder_segments_and_the_lzma_family_are_refused_what_they_may_not_do) {
+    std::string err;
+    coding::Description X;
+    const auto R = [&](const std::string &Code, const char *Extra = "") {
+        return coding::Read(std::string(R"J({"NAME": "x", "ISA": 10, "CODER": "BITS", "SLOTS": 4)J") + Extra + R"J(, "REGISTERS": {"a": 1}, "ENTRY": "@s", "CODE": ["@s", )J" + Code + R"J(, "end"]})J", X, err); };
+    CHECK(R(R"J("rcstart", "bit 0 0 a", "rcend")J"));
+    CHECK(!coding::Read(R"J({"NAME": "x", "ISA": 9, "CODER": "BITS", "ENTRY": "@s", "CODE": ["@s", "rcstart", "rcend", "end"]})J", X, err));
+    CHECK(!coding::Read(R"J({"NAME": "x", "ISA": 10, "MODE": "VIEW", "NAMES": "ascii", "ENTRY": "@s", "CODE": ["@s", "rcstart", "end"]})J", X, err));
+    const uint32_t Good = 373309660;
+    CHECK(R("\"lzmaopen 0 1 " + std::to_string(Good) + " a\""));
+    CHECK(!R("\"lzmaopen 0 1 " + std::to_string((Good & ~63u) | 31u) + " a\""));    // a dictionary of 1 GiB: past the bound
+    CHECK(!R("\"lzmaopen 0 1 " + std::to_string((Good & ~(15u << 6)) | (4u << 6) | (1u << 10)) + " a\""));   // lc 4 + lp 1 > 4
+    CHECK(!R(R"J("lzmaopen 0 1 1 a")J"));                                         // fast bytes 0
+    CHECK(!R("\"e8frame 0 1 0 a\", \"e8end 0\", \"lzmaopen 0 1 " + std::to_string(Good) + " a\""));   // E8 with the LZMA family
+    // at run time, each refused for its own reason
+    const std::vector<uint8_t> S(64, 0);
+    const auto Why = [&](const std::string &Code) { std::vector<uint8_t> c, r; std::string W; if (!R(Code)) return "READ " + err; coding::Mint(X, S.data(), S.size(), 0, 1024, 1024, c, r, W, false); return W; };
+    const auto Has = [](const std::string &E, const char *T) { return E.find(T) != std::string::npos; };
+    CHECK(Has(Why(R"J("rcstart", "rcend", "bit 0 0 a")J"), "outside a range-coded segment"));
+    CHECK(Has(Why(R"J("rcstart", "raw 1 0 a")J"), "inside a range-coded segment"));
+    CHECK(Has(Why(R"J("rcstart", "rawbytes 1 0 a")J"), "inside a range-coded segment"));
+    CHECK(Has(Why(R"J("rcstart", "rcstart")J"), "opened inside another"));
+    CHECK(Has(Why(R"J("rcend")J"), "not opened"));
+    CHECK(Has(Why(R"J("rcstart", "slotreset 2 3", "rcend")J"), "slot out of range"));
+    CHECK(Has(Why(R"J("raw 3 0 a", "rcstart")J"), "off a byte boundary"));
+    CHECK(Has(Why(R"J("rcstart", "flush")J"), "flush inside"));
+    CHECK(Has(Why("\"lzmaopen 0 1 " + std::to_string(Good) + " a\", \"lzxfolder 0 1 0 533 a\""), "inside an LZMA stream"));
+    CHECK(Has(Why("\"lzmaopen 0 1 " + std::to_string(Good) + " a\", \"lzmaopen 1 1 " + std::to_string(Good) + " a\""), "inside another"));
+    CHECK(Has(Why(R"J("lzmaend 1")J"), "not opened"));
+    // a segment that reads past the stream's end is no progress: refused, not run for ever
+    { const auto T0 = std::chrono::steady_clock::now();
+      CHECK(!Why(R"J("rcstart", "@l", "direct 32 0 a", "jmp @l")J").empty());
+      CHECK(std::chrono::steady_clock::now() - T0 < std::chrono::seconds(30)); }
+}
+
+TEST(the_lzma_family_reads_back_from_any_checkpoint) {
+    using namespace lzma_t;
+    std::string err;
+    std::string Desc = kLzma2Desc;                                                // the family path marks every chunk: many checkpoints
+    const std::string At = R"J("@fc","lzmasize kc t")J";
+    CHECK(Desc.find(At) != std::string::npos);
+    Desc.replace(Desc.find(At), At.size(), R"J("@fc","mark","lzmasize kc t")J");
+    coding::Description D; CHECK(coding::Read(Desc, D, err));
+    auto C = Content(1u << 20);                                                   // text, then noise: LZMA chunks and copy chunks
+    { uint32_t X = 99; for (size_t i = 0; i < (1u << 20); ++i) { X = X * 1664525u + 1013904223u; C.push_back((uint8_t)(X >> 24)); } }
+    const auto S = Family(C);
+    const auto T0 = std::chrono::steady_clock::now();
+    std::vector<uint8_t> content, rec;
+    CHECK(coding::Mint(D, S.data(), S.size(), 0, C.size() + 4096, 64u << 10, content, rec, err));
+    CHECK(std::chrono::steady_clock::now() - T0 < std::chrono::seconds(60));     // (the family carried through the mint: once, not per checkpoint)
+    auto Src = coding::CodedByteSource::Create(std::make_shared<MemByteSource>(coding::Serialize(D)), std::make_shared<MemByteSource>(rec), std::make_shared<MemByteSource>(content), 0, err);
+    CHECK(Src && Src->checkpoints() > 4);
+    if (Src) for (const uint64_t Off : { S.size() - 777, S.size() / 2, (uint64_t)1000, (uint64_t)0 }) {   // backwards: each restores mid-stream
+        std::vector<uint8_t> B((size_t)std::min<uint64_t>(4096, S.size() - Off));
+        CHECK(Src->preadAll(B.data(), B.size(), Off) && std::memcmp(B.data(), S.data() + Off, B.size()) == 0);
+    }
+}
+
+
+// A view over several bases joined in order (a multi-file disc's tracks: disc absorption's bin/cue view reads them all).
+TEST(a_view_lists_and_mounts_a_content_of_several_bases) {
+    TmpDir t;
+    coding::Description D; std::string err;
+    CHECK(coding::Read(kToyView, D, err));
+    const uint32_t At = 512;
+    const auto Bytes = toyContent({ {"head.txt", 0, At, 4}, {"across.bin", 0, At + 2, 6}, {"tail.txt", 0, At + 8, 4} }, "HEADxxyyTAIL", At);
+    MemByteSource Src(Bytes); std::vector<coding::ViewEntry> V; CHECK(coding::RunView(D, Src, V, err));
+    const size_t Cut = At + 5;                                                 // a file across the two tracks
+    std::ofstream(t / "t1.bin", std::ios::binary).write((const char *)Bytes.data(), (std::streamsize)Cut);
+    std::ofstream(t / "t2.bin", std::ios::binary).write((const char *)Bytes.data() + Cut, (std::streamsize)(Bytes.size() - Cut));
+    std::ofstream(t / "disc.vgview", std::ios::binary) << coding::ViewListing(V);
+    const std::string spec = std::string(R"J({"mountpoint":"/m","readonly":true,"layers":[{"type":"file","source":")J") + t.str("t1.bin")
+        + R"J(","target":"","cid":"bafyt1","bytesOnly":true},{"type":"file","source":")J" + t.str("t2.bin") + R"J(","target":"","cid":"bafyt2","bytesOnly":true},)J"
+        + R"J({"type":"view","source":")J" + t.str("disc.vgview") + R"J(","bases":["bafyt1","bafyt2"],"target":"D","cid":"bafyview"}]})J";
+    Spec sp; CHECK(ParseSpecText(spec, sp, err)); VfsState S; CHECK(S.Init(sp, err));
+    CHECK_EQ(readAll(S, "D/head.txt", 2), std::string("HEAD"));
+    CHECK_EQ(readAll(S, "D/across.bin", 2), std::string("ADxxyy"));                 // its bytes from both tracks
+    CHECK_EQ(readAll(S, "D/tail.txt", 2), std::string("TAIL"));
+    Spec none; CHECK(!ParseSpecText(R"J({"mountpoint":"/m","layers":[{"type":"view","source":"/l","bases":[]}]})J", none, err));
+}
+
+
+// The Packagizer's RoN absorb (2026-11-29): a disc image as a DELTA over a container's CODED stream (the cab stored as its
+// content), its view read by the install's tree, all at one place. The tree's files show; the cab, the disc and the
+// content do not (whatever hides a layer hides what it is built from, through coded streams and views too).
+TEST(a_disc_absorbed_over_its_containers_shows_only_its_install) {
+    TmpDir t;
+    std::string err;
+    const std::string CopyDesc = R"J({"NAME": "copy", "ISA": 10, "CODER": "BITS", "ENTRY": "@s", "CODE": ["@s", "decode: set r1 (shr (inleft) 3)", "code: set r1 (xleft)", "byterun r1", "end"]})J";
+    coding::Description CD; CHECK(coding::Read(CopyDesc, CD, err));
+    const std::string Cab = "MSCF this stands for a cabinet's bytes";
+    std::vector<uint8_t> CabC, CabR; CHECK(coding::Mint(CD, (const uint8_t *)Cab.data(), Cab.size(), 0, 1 << 16, 1024, CabC, CabR, err, false));
+    coding::Description VD; CHECK(coding::Read(kToyView, VD, err));
+    const uint32_t At = 512;
+    std::vector<uint8_t> Disc = toyContent({ {"game.exe", 0, At, 5}, {"GAME.CAB", 0, At + 5, (uint32_t)Cab.size()} }, "hello" + Cab, At);
+    MemByteSource DS(Disc); std::vector<coding::ViewEntry> V; CHECK(coding::RunView(VD, DS, V, err));
+    const auto Dl = vgdelta::GenerateDelta((const uint8_t *)Cab.data(), Cab.size(), Disc.data(), Disc.size(), vgdelta::DEFAULT_BLOCK, t.str(""));
+    CHECK(!Dl.empty());
+    const auto W = [&](const char *N, const void *P, size_t Sz) { std::ofstream(t / N, std::ios::binary).write((const char *)P, (std::streamsize)Sz); };
+    W("cab.content", CabC.data(), CabC.size()); W("cab.vgcr", CabR.data(), CabR.size()); W("disc.vgdelta", Dl.data(), Dl.size());
+    const std::string L = coding::ViewListing(V); W("disc.vgview", L.data(), L.size());
+    vgtree::Table T; T.bases = { "bafyview" };
+    vgtree::Entry E; E.path = "game.exe"; E.op = vgtree::Entry::Same; E.base = 0; E.basePath = "game.exe"; E.size = 5; T.entries = { E };
+    CHECK(vgtree::WriteTree(t.str("t.vgtz"), T, {}, {}, err));
+    const std::string spec = std::string(R"J({"mountpoint":"/m","readonly":true,"layers":[)J")
+        + R"J({"type":"file","source":")J" + t.str("cab.content") + R"J(","target":"G","cid":"bafycon"},)J"
+        + R"J({"type":"coded","source":")J" + t.str("cab.vgcr") + R"J(","bases":["bafycon"],"target":"G","name":"GAME.CAB","cid":"bafycab","description":)J" + CopyDesc + "},"
+        + R"J({"type":"delta","source":")J" + t.str("disc.vgdelta") + R"J(","bases":["bafycab"],"target":"G","cid":"bafydisc","bytesOnly":true},)J"
+        + R"J({"type":"view","source":")J" + t.str("disc.vgview") + R"J(","bases":["bafydisc"],"target":"G","cid":"bafyview","bytesOnly":true},)J"
+        + R"J({"type":"tree","source":")J" + t.str("t.vgtz") + R"J(","bases":["bafyview"],"target":"G","cid":"bafytree"}]})J";
+    Spec sp; CHECK(ParseSpecText(spec, sp, err)); VfsState S; CHECK(S.Init(sp, err));
+    std::set<std::string> In; CHECK_EQ(VfsReaddir(S, "G", [&](const std::string &n) { In.insert(n); }), 0);
+    In.erase("."); In.erase("..");
+    CHECK(In == std::set<std::string>{ "game.exe" });
+    CHECK_EQ(readAll(S, "G/game.exe", 2), std::string("hello"));
+    VfsAttr a; CHECK_EQ(VfsGetattr(S, "G/GAME.CAB", a), -ENOENT);
+}
+
+
+// Several LZMA streams in one coded stream, read across all of them (a non-solid installer): the family keeps two encoders
+// live, so reading a third evicts one mid-stream, which then starts again; every byte still the stream's.
+static const char *kLzma2x3Desc = R"J({"NAME":"three LZMA2 streams (test)","ISA":10,"CODER":"BITS","SLOTS":7990,"WINDOW":67108864,"MAXLEN":273,"LEN1SLOT":0,"HISTORY":{"FROM":"h0","COUNT":4},"TOKEN":{"KIND":"k","LENGTH":"l","SLOT":"sl","DISTANCE":"d"},"TABLES":{"lentoposstate":[0,0,0,1,2,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3,3],"litnext":[0,0,0,0,1,2,3,4,5,6,4,5],"matchnext":[7,7,7,7,7,7,7,10,10,10,10,10],"repnext":[8,8,8,8,8,8,8,11,11,11,11,11],"shortnext":[9,9,9,9,9,9,9,11,11,11,11,11]},"ENTRY":"@stream","TOKEN_ENTRY":"@tok","REGISTERS":{"place":0,"k":1,"l":2,"d":3,"sl":4,"s":5,"h0":6,"b":10,"v":11,"t0":12,"t1":13,"t2":14,"cur":15,"fb":17,"base":18,"h1":7,"h2":8,"h3":9,"kc":20,"ok":21,"fam":22,"c":23,"u1":24,"u2":25,"p1":26,"p2":27,"pr":28,"unp":29,"pk":30,"endp":31,"cs":32,"cn":33,"e":34,"t":35,"nn":36,"si":37},"CODE":["@stream","set si 0","@next","jz (lt si 3) @alldone","rawbytes free 4 nn","set kc 0","set ok 1","lzmaopen place nn 373309660 fam","code: jz (eq fam 1) @chunk","code: jmp @famcode","@chunk","mark","decode: lzmaemit kc e","decode: set ok (and ok e)","rawbytes free 1 c","set kc (add kc 1)","jz c @end","jz (ge c 128) @copy","rawbytes free 1 u1","rawbytes free 1 u2","rawbytes free 1 p1","rawbytes free 1 p2","set unp (add (or (shl (and c 31) 16) (or (shl u1 8) u2)) 1)","set pk (add (or (shl p1 8) p2) 1)","jz (ge c 192) @noprop","rawbytes free 1 pr","assert (eq pr 93)","@noprop","jz (ge c 160) @nostate","slotreset 0 7990","set s 0","set h0 0","set h1 0","set h2 0","set h3 0","@nostate","set endp (add place unp)","decode: set cs (streampos)","rcstart","@sym","code: dec k","call @tok","jz (lt place endp) @symd","jmp @sym","@symd","rcend","decode: assert (eq (streampos) (add cs pk))","jmp @chunk","@copy","assert (lt c 3)","rawbytes free 1 u1","rawbytes free 1 u2","set cn (add (or (shl u1 8) u2) 1)","byterun cn","jmp @chunk","@end","lzmaend ok","set si (add si 1)","jmp @next","@famcode","set kc 0","@fc","lzmasize kc t","jz (ne t 0xFFFFFFFF) @fcd","lzmaemit kc e","set kc (add kc 1)","jmp @fc","@fcd","set place (add place nn)","lzmaend 1","set si (add si 1)","jmp @next","@alldone","end","@tok","bit (add 0 (add (shl s 4) (and place 3))) k k","decode: dec k","jz k @lit","code: dec l","code: dec sl","code: dec d","code+price: set b (ne sl 255)","bit (add 192 s) b b","jz b @match","code+price: set b (ne sl 0)","bit (add 204 s) b b","jz b @rep0","code+price: set b (ne sl 1)","bit (add 216 s) b b","jz b @slot1","code+price: set b (sub sl 2)","bit (add 228 s) b b","decode: set sl (add b 2)","jmp @mtf","@slot1","decode: set sl 1","jmp @mtf","@rep0","decode: set sl 0","code+price: set b (ne l 1)","bit (add 240 (add (shl s 4) (and place 3))) b b","jz b @short","jmp @replen","@mtf","hmtf h0 4 sl","@replen","code+price: set v (sub l 2)","code+price: set b (ge v 8)","bit 1332 b b","jz b @len0","code+price: set b (ge v 16)","bit 1333 b b","jz b @L45","code+price: set t2 (sub v 16)","tree 8 1590 t2 t2","decode: set v (add t2 16)","jmp @L50","@L45","code+price: set t2 (sub v 8)","tree 3 (add 1462 (shl (and place 3) 3)) t2 t2","decode: set v (add t2 8)","jmp @L50","@len0","tree 3 (add 1334 (shl (and place 3) 3)) v v","@L50","decode: set l (add v 2)","decode: set d 0","decode: dec l","decode: dec sl","decode: dec d","set s (table repnext s)","outcopy l (add h0 1)","ret","@short","decode: set l 1","decode: set d 0","decode: dec l","decode: dec sl","decode: dec d","set s (table shortnext s)","outcopy 1 (add h0 1)","ret","@match","decode: set sl 255","set s (table matchnext s)","code+price: set v (sub l 2)","code+price: set b (ge v 8)","bit 818 b b","jz b @L83","code+price: set b (ge v 16)","bit 819 b b","jz b @L79","code+price: set t2 (sub v 16)","tree 8 1076 t2 t2","decode: set v (add t2 16)","jmp @L84","@L79","code+price: set t2 (sub v 8)","tree 3 (add 948 (shl (and place 3) 3)) t2 t2","decode: set v (add t2 8)","jmp @L84","@L83","tree 3 (add 820 (shl (and place 3) 3)) v v","@L84","decode: set l (add v 2)","code+price: set t0 (log2slot d)","tree 6 (add 432 (shl (table lentoposstate l) 6)) t0 t0","jz (ge t0 4) @small","set fb (sub (shr t0 1) 1)","set base (shl (or 2 (and t0 1)) fb)","jz (lt t0 14) @align","rtree 0 (sub (sub (add 688 base) t0) 1) (sub d base) fb t1","decode: set d (add base t1)","jmp @push","@align","direct (sub fb 4) (shr (sub d base) 4) t1","rtree 4 802 (and (sub d base) 15) 0 t2","decode: set d (add base (add (shl t1 4) t2))","jmp @push","@small","decode: set d t0","@push","decode: dec l","decode: dec sl","decode: dec d","jz (ne d 0xFFFFFFFF) @endtok","hpush h0 4 d","outcopy l (add d 1)","ret","@endtok","set k 2","ret","@lit","code+price: set cur (byte place)","jz (ge s 7) @plain","mlit (add 1846 (mul 768 (add (shl (and place 0) 3) (shr (byte (sub place 1)) 5)))) cur (byte (sub (sub place h0) 1)) cur","jmp @le","@plain","tree 8 (add 1846 (mul 768 (add (shl (and place 0) 3) (shr (byte (sub place 1)) 5)))) cur cur","@le","set s (table litnext s)","outlit cur","ret"]})J";
+TEST(the_lzma_family_reads_several_streams_back_in_any_order) {
+    using namespace lzma_t;
+    std::string err;
+    std::string Desc = kLzma2x3Desc;                                              // the family path marks every chunk: checkpoints mid-stream
+    const std::string At = R"J("@fc","lzmasize kc t")J";
+    CHECK(Desc.find(At) != std::string::npos);
+    Desc.replace(Desc.find(At), At.size(), R"J("@fc","mark","lzmasize kc t")J");
+    coding::Description D; CHECK(coding::Read(Desc, D, err));
+    if (!err.empty()) std::cerr << "  x3 desc: " << err << "\n";
+    std::vector<uint8_t> S, C;
+    std::vector<uint64_t> Starts, Ends;                                        // each stream's bytes in S
+    for (int k = 0; k < 3; ++k) {
+        auto Part = Content((600u + 200u * k) << 10);
+        { uint32_t X = 7 + k; for (size_t i = 0; i < (300u << 10); ++i) { X = X * 1664525u + 1013904223u; Part.push_back((uint8_t)(X >> 24)); } }
+        Part.back() = 0;                                                       // (this test description counts LZMA's position and
+                                                                               // literal context from the content's start: each part
+                                                                               // a multiple of 4 ending in 0 keeps the next stream's equal)
+        const auto P = Family(Part);
+        const uint32_t n = (uint32_t)Part.size();
+        for (int b = 0; b < 4; ++b) S.push_back((uint8_t)(n >> (8 * b)));
+        Starts.push_back(S.size()); S.insert(S.end(), P.begin(), P.end()); Ends.push_back(S.size()); C.insert(C.end(), Part.begin(), Part.end());
+    }
+    std::vector<uint8_t> content, rec;
+    CHECK(coding::Mint(D, S.data(), S.size(), 0, C.size() + 4096, 64u << 10, content, rec, err));
+    if (!err.empty()) std::cerr << "  x3 mint: " << err << "\n";
+    CHECK(content == C && rec.size() < 4096 && rec[3] == 'Q');
+    auto Src = coding::CodedByteSource::Create(std::make_shared<MemByteSource>(coding::Serialize(D)), std::make_shared<MemByteSource>(rec), std::make_shared<MemByteSource>(content), 0, err);
+    CHECK(Src && Src->size() == S.size());
+    if (Src) {
+        const uint64_t N = S.size();
+        //chunks kept: hardly any, so every read runs its stream's encoder. A's middle, B's, C's (A's encoder evicted
+        //unfinished: two live a family), then A's end: chunks only a fresh encoder from A's start makes; then the rest
+        Src->debugLzmaKept(1024);
+        auto Mid = [&](int i) { return Starts[(size_t)i] + (Ends[(size_t)i] - Starts[(size_t)i]) / 3; };
+        for (const uint64_t Off : { Mid(0), Mid(1), Mid(2), Ends[0] - 5000, Ends[1] - 5000, Ends[2] - 5000, (uint64_t)0, N / 2 }) {
+            std::vector<uint8_t> B((size_t)std::min<uint64_t>(4096, N - Off));
+            CHECK(Src->preadAll(B.data(), B.size(), Off) && std::memcmp(B.data(), S.data() + Off, B.size()) == 0);
+        }
+    }
 }

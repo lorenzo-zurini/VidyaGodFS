@@ -105,10 +105,15 @@ TreePlan PlanTree(const Spec &S, const std::vector<bool> &Failed)
     //its places — and what they were rebuilt from too, so whatever hides a file it names (from beneath that one) also
     //hides that file's own bases. Passed down the names, once per file: a chain of a thousand versions is a thousand
     //steps, not a million. Per CID: place -> the highest layer whose placements beneath it are hidden there.
-    std::unordered_map<std::string, std::vector<size_t>> NamedBy;   // CID -> the rebuilding deltas naming it
+    //Who names each CID as a base: deltas and trees hide what they name at their places; coded streams and views pass
+    //on what hides THEM (a disc's containers, read through the disc image's delta, the CD sectors' coded stream and the
+    //view a tree reads, are hidden under that tree's place: a file the install needs is the tree's own entry)
+    std::unordered_map<std::string, std::vector<size_t>> NamedBy;   // CID -> the layers naming it as a base
     for (size_t D = 0; D < N; ++D)
-        if ((S.layers[D].type == LayerType::Delta || S.layers[D].type == LayerType::Tree) && !P.broken[D])   // a tree hides its bases too
+        if ((S.layers[D].type == LayerType::Delta || S.layers[D].type == LayerType::Tree || S.layers[D].type == LayerType::Coded ||
+             S.layers[D].type == LayerType::View) && !P.broken[D])
             for (const std::string &C : S.layers[D].bases) NamedBy[C].push_back(D);
+    const auto Hides = [&](size_t D) { return S.layers[D].type == LayerType::Delta || S.layers[D].type == LayerType::Tree; };
     std::unordered_map<std::string, std::map<std::string, size_t>> Down;
     std::unordered_set<std::string> Passed;
     std::function<const std::map<std::string, size_t> &(const std::string &)> DownOf = [&](const std::string &C) -> const std::map<std::string, size_t> & {
@@ -119,7 +124,7 @@ TreePlan PlanTree(const Spec &S, const std::vector<bool> &Failed)
         if (It == NamedBy.end()) return Out;
         for (size_t D : It->second)
         {
-            for (const auto &M : P.mounts[D]) Add(M.second, D);
+            if (Hides(D)) for (const auto &M : P.mounts[D]) Add(M.second, D);
             if (!S.layers[D].cid.empty())
                 for (const auto &[Place, Upto] : std::map<std::string, size_t>(DownOf(S.layers[D].cid))) Add(Place, Upto);   // whatever hides D hides D's bases
         }
@@ -128,7 +133,17 @@ TreePlan PlanTree(const Spec &S, const std::vector<bool> &Failed)
     for (size_t L = 0; L < N; ++L)
     {
         if (!(CarriesBytes(S.layers[L]) || CarriesFiles(S.layers[L])) || S.layers[L].cid.empty()) continue;
-        for (const auto &[Place, Upto] : DownOf(S.layers[L].cid))
+        //what names it directly, but a view: a view's own content keeps the narrow rule below (a disc placed deeper shows)
+        std::map<std::string, size_t> Places;
+        const auto Add = [&](const std::string &Place, size_t Upto) { auto &U = Places[Place]; U = std::max(U, Upto); };
+        if (const auto It = NamedBy.find(S.layers[L].cid); It != NamedBy.end())
+            for (size_t D : It->second)
+            {
+                if (S.layers[D].type == LayerType::View) continue;
+                if (Hides(D)) for (const auto &M : P.mounts[D]) Add(M.second, D);
+                if (!S.layers[D].cid.empty()) for (const auto &[Place, Upto] : std::map<std::string, size_t>(DownOf(S.layers[D].cid))) Add(Place, Upto);
+            }
+        for (const auto &[Place, Upto] : Places)
             if (L < Upto) P.maskedUnder[L].push_back(Place);
     }
     //A view's content (a disc) is hidden where it lies directly in the view's own folder, or in the folder of whatever

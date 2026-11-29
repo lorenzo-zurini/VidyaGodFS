@@ -112,7 +112,7 @@ bool ParseSpecText(const std::string &Text, Spec &Out, std::string &Err)
                     LS.bases.push_back(B.get<std::string>());
                 }
             }
-            if (LS.type == LayerType::View && LS.bases.size() != 1) return Bad("a view names exactly one base: its content");
+            if (LS.type == LayerType::View && LS.bases.empty()) return Bad("a view names its content: one base, or several joined in order (a disc's tracks)");
             if (LS.type == LayerType::Coded)
             {
                 if (LS.bases.size() != 1) return Bad("a coded stream names exactly one base: its content");
