@@ -20,6 +20,7 @@
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <map>
+#include <unordered_map>
 #include <mutex>
 #include <queue>
 #include <set>
@@ -82,7 +83,8 @@ bool Validate(const Description &D, std::string &Err) {
         const Ex &e = D.ex[i];
         if (e.op >= EX_COUNT) { Err = "a malformed expression"; return false; }
         // an expression refers only to EARLIER expressions: no cycles, evaluation in index order
-        if ((BinaryEx(e.op) && (e.a >= i || e.b >= i)) || (UnaryEx(e.op) && e.a >= i)) { Err = "an expression that refers forward"; return false; }
+        if (((BinaryEx(e.op) || e.op == EX_CRC) && (e.a >= i || e.b >= i)) || (UnaryEx(e.op) && e.a >= i)) { Err = "an expression that refers forward"; return false; }
+        if (e.op == EX_CRC && (D.isa < 10 || e.imm > 3)) { Err = D.isa < 10 ? "an expression newer than the instruction set it names" : "a CRC of no such kind (0..3)"; return false; }
         if (e.op == EX_REG && e.imm >= (uint32_t)kRegs) { Err = "an expression naming no register"; return false; }
     }
     const size_t nops = D.ops.size(); if (nops == 0 || nops > kMaxOps) { Err = "a description without ops"; return false; }
@@ -175,7 +177,7 @@ struct PriceInit { PriceInit() { for (uint32_t i = 8; i < 2048; i += 16) { uint3
 enum : uint8_t { M_ADD, M_ADDI, M_SUB, M_SUBI, M_RSUBI, M_MUL, M_MULI, M_SHL, M_SHLI, M_SHR, M_SHRI, M_AND, M_ANDI, M_OR, M_ORI, M_XOR, M_XORI,
                  M_LT, M_LTI, M_EQ, M_EQI, M_NE, M_NEI, M_GE, M_GEI, M_LDI, M_COPY,
                  M_BYTE, M_TABLE, M_ARR, M_LOG2, M_BITPOS, M_DLEFT, M_XLEFT, M_INLEFT, M_SPOS, M_U16, M_U32, M_U16BE, M_U32BE,
-                 M_DIV, M_DIVI, M_MOD, M_MODI, M_SBYTE, M_SU16, M_SU32, M_SLEN, M_SAR, M_SARI, M_INBYTES };
+                 M_DIV, M_DIVI, M_MOD, M_MODI, M_SBYTE, M_SU16, M_SU32, M_SLEN, M_SAR, M_SARI, M_INBYTES, M_CRC };
 //A register's or an expression's value: 64 bits, kept within the description's WIDTH (22.15: 32 unless it says 64) by a mask
 //on every result, so a 32-bit description computes exactly as on 32-bit registers (arithmetic mod 2^32)
 using Val = uint64_t;
@@ -235,13 +237,14 @@ struct Spec {
                 if (++work > (4u << 20)) { ok = false; return; }
                 const Ex &e = D.ex[i]; if (isConst[i] || e.op == EX_REG) continue;
                 auto visit = [&](uint16_t c) { if (seen[c] != epoch) { seen[c] = epoch; stack.push_back(c); } };
-                if (BinaryEx(e.op)) { visit(e.a); visit(e.b); } else if (UnaryEx(e.op)) visit(e.a);
+                if (BinaryEx(e.op) || e.op == EX_CRC) { visit(e.a); visit(e.b); } else if (UnaryEx(e.op)) visit(e.a);
             }
             std::sort(nodes.begin(), nodes.end());
             start[r] = (uint32_t)mu.size(); res[r] = loc(r);
             for (const uint16_t i : nodes) {
                 if (isConst[i] || D.ex[i].op == EX_REG) continue;
                 const Ex &e = D.ex[i]; const uint16_t d = (uint16_t)(kRegs + i);
+                if (e.op == EX_CRC) { mu.push_back({M_CRC, d, loc(e.a), loc(e.b), e.imm}); continue; }   // (constants' own slots hold them)
                 if (UnaryEx(e.op) || e.op == EX_BITPOS || e.op == EX_DLEFT || e.op == EX_XLEFT || e.op == EX_INLEFT || e.op == EX_INBYTES || e.op == EX_STREAMPOS || e.op == EX_SLEN) {
                     uint16_t a = 0;
                     if (UnaryEx(e.op)) { if (isConst[e.a]) { mu.push_back({M_LDI, d, 0, 0, cval[e.a]}); a = d; } else a = loc(e.a); }
@@ -1081,8 +1084,15 @@ struct Machine {
         X.wAt = UINT64_MAX; X.wEnd = 0; X.wcur = nullptr; X.wcache.clear(); X.wbytes = 0;
     }
     std::map<std::tuple<uint64_t, uint64_t, uint32_t>, std::unique_ptr<ZlibParser>> zown;   // this machine's zlib parses (2 at most)
-    uint64_t progress() const { return (uint64_t)(out ? out->size() + copied : 0) + std::min<uint64_t>(place(), mode == kDecode ? X.cap : X.size) + std::min<uint64_t>(ip, inn) + std::min<uint64_t>(bipos >> 3, inn); }   // (reads past the stream's end are no progress)
+    //(a side input read further than before is progress too: a CHD's map, read from the stream's end before its hunks;
+    //read again where it was read, it is not)
+    uint64_t sideHigh = 0; uint64_t sideHi[kMaxSides + 1] = {0};
+    uint64_t progress() const { return sideHigh + (uint64_t)(out ? out->size() + copied : 0) + std::min<uint64_t>(place(), mode == kDecode ? X.cap : X.size) + std::min<uint64_t>(ip, inn) + std::min<uint64_t>(bipos >> 3, inn); }   // (reads past the stream's end are no progress)
     uint64_t stopAt = UINT64_MAX;                   // CODE: pause at a MARK once this much output exists
+    uint64_t markPlace = 0;                         // DECODE: the place at the last MARK (opoke and ocut act only past it)
+    uint64_t stopPlace = UINT64_MAX;                // DECODE (a DECODED layer's segment): pause at a MARK once place reaches it
+    uint64_t peakPlace = 0;                         // DECODE: the furthest place written (OCUT takes place back from it)
+    bool decodedLayer = false;                      // a DECODED layer's machine: the only one opoke and ocut run in
     uint64_t maxCache = UINT64_MAX;                 // a restored range coder may hold back at most this many bytes
     // PREDICT (ISA 5): off in a PLAIN run (its record never takes a prediction) and in PRICE; DECODE predicts only once
     // the whole content is there (a mint's second pass: the parse of a block reads all of it)
@@ -1093,6 +1103,7 @@ struct Machine {
     ~Machine() { lzmaUnpin(); }                    // (its places in the LZMA family's streams)
     Machine(const Description &d, const Spec &s, int m) : D(d), S(s), mode(m) {
         v.assign(kRegs + D.ex.size(), 0); slot.assign(D.nslots, 1024);
+        for (size_t i = 0; i < D.ex.size(); ++i) if (S.isConst[i]) v[kRegs + i] = S.cval[i];   // (an operand may name a constant's slot)
         rcGuard = UsesRcSegments(D); rcOpen = D.coder == kRange;
         wm = WidthMask(D);
         arr.resize(D.arrays.size()); for (size_t k = 0; k < D.arrays.size(); ++k) arr[k].assign(D.arrays[k].begin(), D.arrays[k].end());
@@ -1170,6 +1181,22 @@ struct Machine {
             case M_DLEFT: o = std::min<uint64_t>(W, Dc.total > Dc.consumed() ? Dc.total - Dc.consumed() : 0); break;
             case M_XLEFT: { const uint64_t sz = M == kDecode ? X.cap : X.size; o = sz > place() ? std::min<uint64_t>(W, sz - place()) : 0; break; }
             case M_INLEFT: o = M == kDecode ? std::min<uint64_t>(W, inn * 8 > bipos ? inn * 8 - bipos : 0) : 0; break;
+            case M_CRC: { const Val at = x[m->a], n = x[m->b];
+                o = 0;
+                if (n > (16u << 20)) { fail("a CRC over more than 16 MiB"); break; }
+                const uint64_t have = M == kDecode ? std::min<uint64_t>(place(), X.cap) : X.size;
+                if (at > have || n > have - at) { fail("a CRC of bytes past the content"); break; }
+                fuel += n;                                                   // (paid a byte, before: a burst of CRCs in one expression stops at once)
+                if (overBudget()) { fail("a description that works without making progress"); break; }
+                const auto B = [&](uint64_t i) -> uint8_t { return M == kDecode ? X.w[i] : X.at(i); };
+                uint32_t c;
+                switch (m->imm) {
+                case 0: c = 0xFFFFFFFFu; for (uint64_t i = at; i < at + n; ++i) { c ^= B(i); for (int k = 0; k < 8; ++k) c = (c >> 1) ^ (0xEDB88320u & (0u - (c & 1))); } c ^= 0xFFFFFFFFu; break;
+                case 1: c = 0xFFFF; for (uint64_t i = at; i < at + n; ++i) { c ^= (uint32_t)B(i) << 8; for (int k = 0; k < 8; ++k) c = (c & 0x8000) ? ((c << 1) ^ 0x1021) & 0xFFFF : (c << 1) & 0xFFFF; } break;
+                case 2: c = 0; for (uint64_t i = at; i < at + n; ++i) { c ^= B(i); for (int k = 0; k < 8; ++k) c = (c & 0x80) ? ((c << 1) ^ 0x07) & 0xFF : (c << 1) & 0xFF; } break;
+                default: c = 0; for (uint64_t i = at; i < at + n; ++i) { c ^= (uint32_t)B(i) << 8; for (int k = 0; k < 8; ++k) c = (c & 0x8000) ? ((c << 1) ^ 0x8005) & 0xFFFF : (c << 1) & 0xFFFF; } break;
+                }
+                o = c; break; }
             case M_INBYTES: { const uint64_t at = (rcGuard ? !rcOpen : D.coder != kRange) ? (bipos + 7) >> 3 : ip;   // (a byte begun is read)
                 o = M == kDecode ? std::min<uint64_t>(W, inn > at ? inn - at : 0) : 0; break; }
             case M_SPOS: o = std::min<uint64_t>(W, M == kDecode ? (rcGuard ? (rcOpen ? ip : bipos >> 3) : D.coder != kRange ? bipos >> 3 : ip) : M == kCode && out ? outBase + out->size() + copied + (uint64_t)(bn >> 3) : 0); break;
@@ -1183,6 +1210,7 @@ struct Machine {
                 if (m->c == M_SLEN) { o = std::min<uint64_t>(W, Sd.n); break; }
                 const unsigned w = m->c == M_SBYTE ? 1 : m->c == M_SU16 ? 2 : 4;
                 if (a > Sd.n || w > Sd.n - a) { fail("a side read past its end"); break; }
+                if (m->imm <= kMaxSides && a + w > sideHi[m->imm]) { sideHigh += a + w - sideHi[m->imm]; sideHi[m->imm] = a + w; }
                 for (unsigned k = 0; k < w; ++k) o |= (Val)Sd.p[a + k] << (8 * k);
                 break; }
             }
@@ -1374,7 +1402,7 @@ struct Machine {
         uint32_t tick = 0, val = 0; const Ins *op_ = nullptr;
         // DIRECT THREADING: every handler ends with its own jump to the next one (computed goto), so the branch predictor
         // learns per-instruction patterns instead of one shared switch. Table order = OpCode order, then the fused ones.
-        static const void *const J[] = { &&L_OP_BIT, &&L_OP_TREE, &&L_OP_RTREE, &&L_OP_DIRECT, &&L_OP_MLIT, &&L_OP_RAW, &&L_OP_HUFF, &&L_OP_BUILD, &&L_OP_STA, &&L_OP_SET, &&L_OP_DEC, &&L_OP_OUTLIT, &&L_OP_OUTCOPY, &&L_OP_HMTF, &&L_OP_HPUSH, &&L_OP_JZ, &&L_OP_JMP, &&L_OP_CALL, &&L_OP_RET, &&L_OP_ASSERT, &&L_OP_FLUSH, &&L_OP_MARK, &&L_OP_END, &&L_OP_HUFFRUN, &&L_OP_BYTERUN, &&L_OP_PREDICT, &&L_OP_RAWBYTES, &&L_OP_E8FRAME, &&L_OP_E8END, &&L_OP_NEAREST, &&L_OP_LZXFOLDER, &&L_OP_LZXEND, &&L_OP_LZXSIZE, &&L_OP_LZXEMIT, &&L_OP_VIEW, &&L_OP_VIEW, &&L_OP_VIEW, &&L_OP_VIEW, &&L_OP_VIEW, &&L_OP_VIEW, &&L_OP_VIEW, &&L_OP_VIEW, &&L_OP_VIEW, &&L_OP_VIEW, &&L_OP_RCSTART, &&L_OP_RCEND, &&L_OP_SLOTRESET, &&L_OP_LZMAOPEN, &&L_OP_LZMAEND, &&L_OP_LZMASIZE, &&L_OP_LZMAEMIT, &&L_OP_FLACOPEN, &&L_OP_FLACEND, &&L_OP_FLACSIZE, &&L_OP_FLACEMIT, &&L_F_BITJZ, &&L_F_SETBITJZ, &&L_F_DECN, &&L_F_OFFEND };
+        static const void *const J[] = { &&L_OP_BIT, &&L_OP_TREE, &&L_OP_RTREE, &&L_OP_DIRECT, &&L_OP_MLIT, &&L_OP_RAW, &&L_OP_HUFF, &&L_OP_BUILD, &&L_OP_STA, &&L_OP_SET, &&L_OP_DEC, &&L_OP_OUTLIT, &&L_OP_OUTCOPY, &&L_OP_HMTF, &&L_OP_HPUSH, &&L_OP_JZ, &&L_OP_JMP, &&L_OP_CALL, &&L_OP_RET, &&L_OP_ASSERT, &&L_OP_FLUSH, &&L_OP_MARK, &&L_OP_END, &&L_OP_HUFFRUN, &&L_OP_BYTERUN, &&L_OP_PREDICT, &&L_OP_RAWBYTES, &&L_OP_E8FRAME, &&L_OP_E8END, &&L_OP_NEAREST, &&L_OP_LZXFOLDER, &&L_OP_LZXEND, &&L_OP_LZXSIZE, &&L_OP_LZXEMIT, &&L_OP_VIEW, &&L_OP_VIEW, &&L_OP_VIEW, &&L_OP_VIEW, &&L_OP_VIEW, &&L_OP_VIEW, &&L_OP_VIEW, &&L_OP_VIEW, &&L_OP_VIEW, &&L_OP_VIEW, &&L_OP_RCSTART, &&L_OP_RCEND, &&L_OP_SLOTRESET, &&L_OP_LZMAOPEN, &&L_OP_LZMAEND, &&L_OP_LZMASIZE, &&L_OP_LZMAEMIT, &&L_OP_FLACOPEN, &&L_OP_FLACEND, &&L_OP_FLACSIZE, &&L_OP_FLACEMIT, &&L_OP_OPOKE, &&L_OP_OCUT, &&L_F_BITJZ, &&L_F_SETBITJZ, &&L_F_DECN, &&L_F_OFFEND };
         static_assert(sizeof(J) / sizeof(J[0]) == F_OFFEND + 1, "dispatch table out of step with the opcodes");
         #define NEXT() do { if (__builtin_expect(!(++tick & 0xFFFF), 0)) { fuel += 0x10000; \
                 if (overBudget() || X.err || (decOut && decOut->overflowed())) { fail(X.err ? "the content does not read" : decOut && decOut->overflowed() ? "no room for the mint's decisions" : "a description that works without making progress"); return 0; } X.workMark = X.work; } \
@@ -1721,6 +1749,21 @@ struct Machine {
                     if (q == -1) flacBad = true;
                 }
                 v[op_->tgt] = r; CHECK_NEXT(); }
+            L_OP_OPOKE: {                                                // ISA 10, DECODE: a fixup of what was written
+                const Val at = opnd<M>(op_->x), b = opnd<M>(op_->v);
+                if (M != kDecode || !decodedLayer) { fail("opoke outside a DECODED layer's decode"); return 0; }
+                if (at < markPlace || at >= place() || at >= X.cap) { fail("an opoke outside the bytes written since the last mark"); return 0; }
+                X.w[at] = (uint8_t)b;
+                CHECK_NEXT(); }
+            L_OP_OCUT: {                                                 // ISA 10, DECODE: bytes written taken out again
+                const Val at = opnd<M>(op_->x), n = opnd<M>(op_->v), p = place();
+                if (M != kDecode || !decodedLayer) { fail("ocut outside a DECODED layer's decode"); return 0; }
+                if (at < markPlace || at > p || n > p - at || p > X.cap) { fail("an ocut outside the bytes written since the last mark"); return 0; }
+                fuel += p - at - n;                                      // (paid before it is done: a burst of cuts is refused at once)
+                if (overBudget()) { fail("a description that works without making progress"); return 0; }
+                peakPlace = std::max(peakPlace, p);
+                memmove(X.w + at, X.w + at + n, (size_t)(p - at - n)); v[kRegPlace] = (p - n) & wm;
+                CHECK_NEXT(); }
             L_OP_PREDICT: {
                 uint32_t t[3] = {0, kNoPrediction, 0};
                 if (M != kPrice && !noPredict && (M != kDecode || wholeContent)) {
@@ -1763,7 +1806,9 @@ struct Machine {
             L_OP_ASSERT: if (!opnd<M>(op_->v)) { failOp = (int)op_->orig; fail("the stream breaks a rule of its format"); return 0; } CHECK_NEXT();
             L_OP_FLUSH: if (rcGuard && rcOpen && D.coder != kRange) { fail("flush inside a range-coded segment (rcend closes one)"); return 0; }
                 if (M == kCode) { if (D.coder == kRange) for (int i = 0; i < 5; ++i) rcShift(); else if (bn) bput(0, (D.coder == kBits16M ? 16 : 8) - bn); } CHECK_NEXT();
-            L_OP_MARK: if (why) return 0; if (M == kCode && out && out->size() + copied >= stopAt) return leave(2); NEXT();
+            L_OP_MARK: if (why) return 0;
+                if (M == kDecode) { markPlace = place(); if (place() >= stopPlace) return leave(2); }
+                if (M == kCode && out && out->size() + copied >= stopAt) return leave(2); NEXT();
             L_OP_END: if (why) return 0; return leave(1);
         #undef NEXT
         #undef CHECK_NEXT
@@ -1814,6 +1859,25 @@ struct Machine {
             PutVar(o, flacUse);
         }
         return o;
+    }
+    //a DECODE machine's state (a DECODED layer's checkpoint): its snapshot and where its decoder stands in the stream
+    std::vector<uint8_t> decodeSnapshot() const {
+        const auto sn = snapshot();
+        std::vector<uint8_t> o; PutVar(o, sn.size()); o.insert(o.end(), sn.begin(), sn.end());
+        PutVar(o, bipos); PutVar(o, ip); PutVar(o, code); PutVar(o, wb); PutVar(o, bytesMode ? 1 : 0); PutVar(o, markPlace);
+        return o;
+    }
+    bool decodeRestore(const uint8_t *p, size_t n) {
+        Rd r{p, n}; const uint64_t sn = r.var();
+        if (r.bad || sn > n - r.at) return fail("a malformed checkpoint");
+        const size_t at = r.at;
+        if (!restore(p + at, (size_t)sn)) return false;
+        Rd q{p + at + sn, n - at - (size_t)sn};
+        bipos = q.var(); ip = (size_t)q.var(); const uint64_t c = q.var(); wb = q.var(); const uint64_t bm = q.var(); markPlace = q.var();
+        //(a checkpoint is at a MARK: markPlace is place; a range decoder may have read a few bytes past the stream's end)
+        if (q.bad || q.at != q.n || c > 0xFFFFFFFFu || bm > 1 || ip > inn + 16 || bipos > ((uint64_t)inn + 16) * 8 || wb > bipos || markPlace != place()) return fail("a malformed checkpoint");
+        code = (uint32_t)c; bytesMode = bm == 1;
+        return true;
     }
     bool restore(const uint8_t *p, size_t n) {
         Rd r{p, n};
@@ -2468,3 +2532,326 @@ void CodedByteSource::remember(Impl &M, uint64_t Off, size_t N) {
 }
 
 } // namespace coding
+
+// ================================================================================================ DECODED (ISA 10)
+// A layer whose bytes are what its description DECODES from a stored stream (a CHD, an RVZ): its record holds no
+// decisions, only checkpoints, each a DECODE machine's state at a MARK (decodeSnapshot) and where the content stood.
+// Record: "VGDR" | varint stream size | varint FNV-1a 64 of the stream | varint content size | varint checkpoints | per
+// checkpoint (= the segment from it to the next): varint content offset, varint payload length, varint the furthest
+// place the segment wrote (an OCUT takes place back: its writes are bounded by this), varint FNV-1a 64 of its bytes |
+// payloads (each one zstd frame of a decode snapshot).
+//
+// Every segment is decoded the one way (RunSegment): a fresh machine restored from its checkpoint, over a map holding
+// exactly the WINDOW of content before it and zeros everywhere else, its writes bounded by its own peak. The mint
+// decodes the stream once, then decodes every segment that way again and refuses unless each is what the first pass
+// made (a reference past the WINDOW, or state a checkpoint does not keep, is refused at the mint, never served); a
+// reader checks each segment's digest besides (another stream, a damaged record: refused, never wrong bytes).
+namespace coding {
+namespace {
+constexpr uint64_t kDecodedMaxCks = 1u << 22;
+constexpr uint64_t kDecodedMaxSeg = 64u << 20;          // a segment, and what it may write past its end (a MARK at least this often)
+constexpr uint64_t kDecodedMaxWindow = 32u << 20;       // the content a segment may reach back to (kept cached, so reads walk from it)
+std::shared_ptr<DecList> DiscardList() { auto L = std::make_shared<DecList>(); L->setDiscard(true); return L; }
+
+bool DecodedDescription(const Description &D, std::string &Err) {
+    if (D.view) { Err = "a VIEW lists files; it decodes no stream"; return false; }
+    if (UsesE8(D) || UsesLzx(D) || UsesLzma(D) || UsesFlac(D)) { Err = "a DECODED layer's description runs no encoder family (its decoder is the description)"; return false; }
+    if (!D.swap16.empty()) { Err = "a DECODED layer's description swaps no bytes (SWAP16)"; return false; }
+    if (D.window > kDecodedMaxWindow) { Err = "a DECODED layer's WINDOW over 32 MiB"; return false; }
+    return true;
+}
+
+//[lo, hi) of a private anonymous map back to zeros (whole pages given back)
+void Zero(uint8_t *W, uint64_t lo, uint64_t hi) {
+    if (hi <= lo) return;
+    const uint64_t pg = (uint64_t)::sysconf(_SC_PAGESIZE), a = (lo + pg - 1) / pg * pg, b = hi / pg * pg;
+    if (b > a + 16 * pg) {
+        memset(W + lo, 0, (size_t)(a - lo)); memset(W + b, 0, (size_t)(hi - b));
+        if (::madvise(W + a, (size_t)(b - a), MADV_DONTNEED) != 0) memset(W + a, 0, (size_t)(b - a));
+    } else memset(W + lo, 0, (size_t)(hi - lo));
+}
+
+struct DecSeg { uint64_t at = 0, peak = 0, hash = 0; };
+
+//segment [a, b) from its checkpoint into W, as every reader decodes it (see above); false: why says
+bool RunSegment(const Description &D, const Spec &S, const uint8_t *In, size_t InN, const std::vector<Side> *Sides,
+                uint8_t *W, const std::vector<uint8_t> &Snap, uint64_t a, uint64_t b, uint64_t Peak, bool Last, std::string &Why) {
+    auto Dec = DiscardList();
+    auto m = std::make_unique<Machine>(D, S, kDecode);                   // (on the heap: a walk runs many, one at a time)
+    m->in = In; m->inn = InN; m->X.w = W; m->X.cap = Peak; m->decOut = Dec.get(); m->sides = Sides; m->side0 = In;
+    m->noPredict = true; m->decodedLayer = true;
+    if (!m->decodeRestore(Snap.data(), Snap.size())) { Why = m->why ? m->why : "its checkpoint does not restore"; return false; }
+    if (m->place() != a) { Why = "its checkpoint is not where the record says"; return false; }
+    m->prog0 = m->progress(); m->fuelBase = m->fuel + m->X.work;      // (its budget counts what it does from here)
+    m->stopPlace = Last ? UINT64_MAX : b;
+    const int r = m->run(D.entryStream, true);
+    if (r == 0) { Why = std::string(m->why ? m->why : "refused") + (m->failOp >= 0 ? " (op " + std::to_string(m->failOp) + ", content place " + std::to_string(m->place()) + ")" : std::string()); return false; }
+    if (m->place() != b || (r == 1) != Last) { Why = "it does not end where the next checkpoint begins"; return false; }
+    return true;
+}
+
+//segments J..K in order in one map: on entry W holds the window before J ([floor J, at J), zeros elsewhere); each
+//segment's own floor is zeroed below as the walk moves on, and what it wrote past its end after it. Sink(k, bytes, n)
+//sees each segment's bytes; false stops the walk.
+template <class Snap, class Sink>
+bool Walk(const Description &D, const Spec &S, const uint8_t *In, size_t InN, const std::vector<Side> *Sides, uint8_t *W,
+          const std::vector<DecSeg> &Cks, uint64_t ContentSize, size_t J, size_t K, Snap &&SnapOf, Sink &&Out, size_t &FailedAt, std::string &Why) {
+    const uint64_t Win = D.window;
+    uint64_t Floor = Cks[J].at - std::min<uint64_t>(Cks[J].at, Win);
+    for (size_t k = J; k <= K; ++k) {
+        FailedAt = k;
+        const uint64_t a = Cks[k].at, b = k + 1 < Cks.size() ? Cks[k + 1].at : ContentSize, f = a - std::min<uint64_t>(a, Win);
+        if (f > Floor) { Zero(W, Floor, f); Floor = f; }
+        std::vector<uint8_t> Sn;
+        if (!SnapOf(k, Sn, Why)) return false;
+        if (!RunSegment(D, S, In, InN, Sides, W, Sn, a, b, Cks[k].peak, k + 1 == Cks.size(), Why)) return false;
+        if (!Out(k, W + a, (size_t)(b - a))) return false;
+        Zero(W, b, Cks[k].peak);
+    }
+    return true;
+}
+
+struct Map {
+    uint8_t *p = nullptr; size_t n = 0;
+    explicit Map(size_t N) : n(N) { void *M = ::mmap(nullptr, N, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0); if (M != MAP_FAILED) p = static_cast<uint8_t *>(M); }
+    ~Map() { if (p) ::munmap(p, n); }
+    Map(const Map &) = delete; Map &operator=(const Map &) = delete;
+};
+}
+
+bool MintDecoded(const Description &D, const uint8_t *Stream, size_t N, uint8_t *Buf, size_t Cap, uint64_t Spacing,
+                 const uint8_t *Expected, size_t ExpectedN, size_t &ContentLen, std::vector<uint8_t> &Record, std::string &Err,
+                 const std::vector<Side> &Sides) {
+    if (!DecodedDescription(D, Err)) return false;
+    if (Cap > MaxContent(D)) { Err = D.width == 64 ? "content over 1 TiB is not supported" : "content over 4 GiB needs WIDTH 64"; return false; }
+    if (D.sides > 1 && Sides.size() < (size_t)D.sides - 1u) { Err = "the description reads side inputs the mint was not given"; return false; }
+    Spec S(D);
+    if (!S.ok) { Err = "a description too complex to run"; return false; }
+    if (!Spacing) Spacing = 1u << 20;
+    if (Spacing > kDecodedMaxSeg) { Err = "checkpoints more than 64 MiB apart"; return false; }
+    //the first pass: the content, and a checkpoint at the first MARK past every Spacing bytes
+    std::vector<DecSeg> cks; std::vector<std::vector<uint8_t>> pay;     // (each snapshot compressed as it is taken)
+    {   auto Dec = DiscardList();
+        auto mp = std::make_unique<Machine>(D, S, kDecode); Machine &m = *mp;
+        m.in = Stream; m.inn = N; m.X.w = Buf; m.X.cap = Cap; m.decOut = Dec.get(); m.sides = &Sides; m.side0 = Stream;
+        m.noPredict = true; m.decodedLayer = true; m.pc = D.entryStream;
+        if (D.coder == kRange) { m.ip = 1; for (int i = 0; i < 4; ++i) m.code = (m.code << 8) | m.inByte(); }
+        cks.push_back({0, 0, 0}); pay.push_back(Zstd(m.decodeSnapshot()));
+        for (bool first = true;; first = false) {
+            m.stopPlace = cks.back().at + Spacing;
+            const int r = m.run(D.entryStream, !first);
+            if (r == 0) { Err = std::string("decode: ") + (m.why ? m.why : "refused") + (m.failOp >= 0 ? " (op " + std::to_string(m.failOp) + ", content place " + std::to_string(m.place()) + ")" : std::string()); return false; }
+            if (m.place() > Cap) { Err = "decode: content past its buffer"; return false; }
+            if (m.place() - cks.back().at > kDecodedMaxSeg || std::max(m.peakPlace, m.place()) - m.place() > kDecodedMaxSeg) {
+                Err = "decode: more than 64 MiB of content between MARKs (" + std::to_string(cks.back().at) + " to " + std::to_string(m.place()) + ")"; return false; }
+            cks.back().peak = std::max<uint64_t>(cks.back().peak, std::max(m.peakPlace, m.place()));
+            if (r == 1) break;
+            if (m.place() == cks.back().at) continue;                    // (a MARK where nothing more was decoded)
+            if (cks.size() >= kDecodedMaxCks) { Err = "more than 4 M checkpoints"; return false; }
+            cks.push_back({m.place(), m.place(), 0}); pay.push_back(Zstd(m.decodeSnapshot()));
+            if (pay.back().size() > kDecodedMaxSeg) { Err = "a checkpoint over 64 MiB compressed (the description's arrays)"; return false; }
+            m.peakPlace = m.place();
+        }
+        ContentLen = m.place();
+    }
+    if (Expected && (ExpectedN != ContentLen || memcmp(Buf, Expected, ContentLen) != 0)) {
+        size_t i = 0; const size_t lim = std::min(ExpectedN, ContentLen); while (i < lim && Buf[i] == Expected[i]) ++i;
+        Err = "the decoded content is not the expected file (first at byte " + std::to_string(i) + "; decoded " + std::to_string(ContentLen) + " bytes, expected " + std::to_string(ExpectedN) + ")";
+        return false;
+    }
+    //the second: every segment as a reader decodes it, which must be what the first made
+    uint64_t Peak = ContentLen; for (const auto &c : cks) Peak = std::max(Peak, c.peak);
+    Map W((size_t)Peak + 1);
+    if (!W.p) { Err = "no room to map the content again"; return false; }
+    size_t At = 0; std::string Why;
+    const bool Ok = Walk(D, S, Stream, N, &Sides, W.p, cks, ContentLen, 0, cks.size() - 1,
+        [&](size_t k, std::vector<uint8_t> &Sn, std::string &Wy) { if (!Unzstd(pay[k], Sn)) { Wy = "a checkpoint that does not decompress"; return false; } return true; },
+        [&](size_t k, const uint8_t *B, size_t n) {
+            if (memcmp(B, Buf + cks[k].at, n) != 0) { Why = "it decodes otherwise from its checkpoint than in one pass (a reference past the description's WINDOW, or state a checkpoint does not keep)"; return false; }
+            cks[k].hash = SegmentHash(B, n); return true; }, At, Why);
+    if (!Ok) { Err = "decode: segment " + std::to_string(At) + " (from byte " + std::to_string(cks[At].at) + "): " + Why; return false; }
+    Record = {'V', 'G', 'D', 'R'}; PutVar(Record, N); PutVar(Record, SegmentHash(Stream, N)); PutVar(Record, ContentLen); PutVar(Record, cks.size());
+    for (size_t k = 0; k < cks.size(); ++k) { PutVar(Record, cks[k].at); PutVar(Record, pay[k].size()); PutVar(Record, cks[k].peak); PutVar(Record, cks[k].hash); }
+    for (const auto &p : pay) Record.insert(Record.end(), p.begin(), p.end());
+    return true;
+}
+
+struct DecodedByteSource::Impl {
+    Description D; std::unique_ptr<Spec> S;
+    std::shared_ptr<ByteSource> stream; std::shared_ptr<void> held; const uint8_t *in = nullptr; size_t inn = 0;
+    std::vector<std::vector<uint8_t>> sideBytes; std::vector<Side> sides; uint64_t sideHeld = 0;
+    std::shared_ptr<ByteSource> record; uint64_t contentSize = 0, peak = 0, payBase = 0;
+    std::vector<DecSeg> cks; std::vector<uint64_t> off, len;
+    //the segments kept: least recently read first in lru; at least the WINDOW and two of the largest segments, so a
+    //sequential read always finds the window of the next one at hand
+    struct Kept { std::shared_ptr<const std::vector<uint8_t>> seg; std::list<size_t>::iterator at; };
+    std::mutex mu; std::unordered_map<size_t, Kept> segs; std::list<size_t> lru; uint64_t held2 = 0, budget = kDecodedMaxSeg;
+    std::set<size_t> busy; std::condition_variable cv; std::string lastWhy;
+    ~Impl() { if (sideHeld) SideBudget(0, sideHeld); }
+    uint64_t segEnd(size_t k) const { return k + 1 < cks.size() ? cks[k + 1].at : contentSize; }
+    size_t segOf(uint64_t o) const {
+        size_t lo = 0, hi = cks.size();
+        while (hi - lo > 1) { const size_t mid = (lo + hi) / 2; if (cks[mid].at <= o) lo = mid; else hi = mid; }
+        return lo;
+    }
+    uint64_t floorOf(size_t k) const { return cks[k].at - std::min<uint64_t>(cks[k].at, D.window); }
+    //(mu held) the segments holding [floor k, at k), all cached: a walk can start at k
+    //(mu held) the latest J <= k whose window [floor J, at J) is all cached (0: its window is empty). A segment missing
+    //from J's window rules out every J' above it whose window reaches it: the search jumps to it
+    size_t walkStart(size_t k) const {
+        size_t J = k;
+        while (J > 0) {
+            const uint64_t f = floorOf(J); if (f == cks[J].at) return J;
+            size_t Miss = SIZE_MAX;
+            for (size_t j = J; j-- > segOf(f);) if (!segs.count(j)) { Miss = j; break; }
+            if (Miss == SIZE_MAX) return J;
+            J = Miss;
+        }
+        return 0;
+    }
+    void touch(size_t k) { auto &K = segs.at(k); lru.splice(lru.end(), lru, K.at); }   // (mu held)
+    void keep(size_t k, std::shared_ptr<const std::vector<uint8_t>> Seg) {   // (mu held)
+        if (segs.count(k)) { touch(k); return; }
+        lru.push_back(k); segs[k] = {Seg, std::prev(lru.end())}; held2 += Seg->size();
+        while (held2 > budget && segs.size() > 1) {                        // past the budget: the least recently read go
+            const size_t Old = lru.front(); lru.pop_front();
+            held2 -= segs.at(Old).seg->size(); segs.erase(Old);
+        }
+    }
+    std::shared_ptr<const std::vector<uint8_t>> get(size_t k) {
+        std::unique_lock<std::mutex> l(mu);
+        for (;;) {
+            auto It = segs.find(k);
+            if (It != segs.end()) { touch(k); return It->second.seg; }
+            if (!busy.count(k)) break;
+            cv.wait(l);
+        }
+        busy.insert(k);
+        struct Release { Impl &I; size_t k; std::unique_lock<std::mutex> &l;
+                         ~Release() { if (!l.owns_lock()) l.lock(); I.busy.erase(k); I.cv.notify_all(); } } Rel{*this, k, l};
+        //the walk starts at the latest segment whose window is at hand (segment 0's is empty): nothing recurses, and
+        //what the walk decodes on its way is kept too
+        const size_t J = walkStart(k);
+        std::vector<std::shared_ptr<const std::vector<uint8_t>>> Hold;
+        const uint64_t F = floorOf(J);
+        if (F < cks[J].at) for (size_t j = segOf(F); j < J; ++j) Hold.push_back(segs.at(j).seg);
+        l.unlock();
+        std::string Why; size_t At = J; std::shared_ptr<const std::vector<uint8_t>> Mine;
+        try {
+            Map W((size_t)peak + 1);
+            if (!W.p) { Why = "no room to map its content"; }
+            else {
+                for (size_t i = 0; i < Hold.size(); ++i) {                    // the window before J, from the segments cached
+                    const size_t j = segOf(F) + i; const uint64_t a = cks[j].at, b = segEnd(j), lo = std::max(a, F);
+                    memcpy(W.p + lo, Hold[i]->data() + (lo - a), (size_t)(b - lo));
+                }
+                Walk(D, *S, in, inn, &sides, W.p, cks, contentSize, J, k,
+                    [&](size_t j, std::vector<uint8_t> &Sn, std::string &Wy) {
+                        std::vector<uint8_t> p((size_t)len[j]);
+                        if (!record->preadAll(p.data(), p.size(), payBase + off[j])) { Wy = "its record does not read"; return false; }
+                        if (!Unzstd(p, Sn)) { Wy = "its checkpoint does not decompress"; return false; }
+                        return true; },
+                    [&](size_t j, const uint8_t *B, size_t n) {
+                        if (SegmentHash(B, n) != cks[j].hash) { Why = "its bytes are not the mint's (another stream, or a damaged record)"; return false; }
+                        auto Seg = std::make_shared<const std::vector<uint8_t>>(B, B + n);
+                        { std::lock_guard<std::mutex> g(mu); keep(j, Seg); }
+                        if (j == k) Mine = Seg;
+                        return true; }, At, Why);
+            }
+        } catch (const std::bad_alloc &) { Why = "no memory to decode it"; }
+        if (!Mine) {
+            l.lock();
+            lastWhy = "segment " + std::to_string(At) + " (from byte " + std::to_string(cks[At].at) + "): " + (Why.empty() ? "refused" : Why);
+        }
+        return Mine;
+    }
+};
+
+std::shared_ptr<DecodedByteSource> DecodedByteSource::Create(std::shared_ptr<ByteSource> Desc, std::shared_ptr<ByteSource> Record,
+                                                             std::shared_ptr<ByteSource> Stream, std::string &Err,
+                                                             const std::vector<std::shared_ptr<ByteSource>> &Sides) {
+    auto S = std::shared_ptr<DecodedByteSource>(new DecodedByteSource());
+    S->I = std::make_shared<Impl>();
+    Impl &I = *S->I;
+    std::vector<uint8_t> d(Desc->size());
+    if (d.size() > (64u << 20) || (!d.empty() && !Desc->preadAll(d.data(), d.size(), 0))) { Err = "the description does not read"; return nullptr; }
+    if (!Parse(d.data(), d.size(), I.D, Err)) return nullptr;
+    if (!DecodedDescription(I.D, Err)) return nullptr;
+    I.S = std::make_unique<Spec>(I.D);
+    if (!I.S->ok) { Err = "a description too complex to run"; return nullptr; }
+    //the stream, as memory: a file is mapped (page cache), anything else read whole (at most 1 GiB). Not digested here
+    //(a DVD's CHD would be read whole at every mount): each segment's digest refuses another stream's bytes
+    I.stream = Stream; I.inn = (size_t)Stream->size();
+    if (auto *Mm = dynamic_cast<MmapByteSource *>(Stream.get())) I.in = Mm->p;
+    else if (auto *Fd = dynamic_cast<FdByteSource *>(Stream.get()); Fd && I.inn) {
+        void *M = ::mmap(nullptr, I.inn, PROT_READ, MAP_SHARED, Fd->fd, 0);
+        if (M == MAP_FAILED) { Err = "its stream does not map"; return nullptr; }
+        const size_t Len = I.inn; I.held = std::shared_ptr<void>(M, [Len](void *P) { ::munmap(P, Len); }); I.in = static_cast<const uint8_t *>(M);
+    } else {
+        if (I.inn > (1ull << 30)) { Err = "its stream is over 1 GiB and not a file"; return nullptr; }
+        auto B = std::make_shared<std::vector<uint8_t>>(I.inn);
+        if (I.inn && !Stream->preadAll(B->data(), I.inn, 0)) { Err = "its stream does not read"; return nullptr; }
+        I.in = B->data(); I.held = B;
+    }
+    //its side inputs, read whole (as a coded stream's)
+    {   uint64_t Total = 0;
+        if (I.D.sides > 1 && Sides.size() < (size_t)I.D.sides - 1u) { Err = "the description reads side inputs the layer does not give"; return nullptr; }
+        for (const auto &Sd : Sides) { if (!Sd) { Err = "a side input that is not there"; return nullptr; } if (Sd->size() > kMaxSideBytes - Total) { Err = "side inputs over 256 MiB together"; return nullptr; } Total += Sd->size(); }
+        if (!SideBudget(Total)) { Err = "side inputs over 1 GiB held in this process"; return nullptr; }
+        I.sideHeld = Total;
+        for (const auto &Sd : Sides) { I.sideBytes.emplace_back((size_t)Sd->size()); if (!Sd->preadAll(I.sideBytes.back().data(), I.sideBytes.back().size(), 0)) { Err = "a side input that does not read"; return nullptr; } }
+        for (const auto &B : I.sideBytes) I.sides.push_back({ B.data(), B.size() });
+    }
+    //the record's index
+    I.record = Record;
+    //(its header, then exactly its index: at most 40 bytes a checkpoint; the payloads stay where they are)
+    const uint64_t rn = Record->size(); std::vector<uint8_t> h((size_t)std::min<uint64_t>(rn, 64));
+    if (!h.empty() && !Record->preadAll(h.data(), h.size(), 0)) { Err = "the record does not read"; return nullptr; }
+    if (h.size() < 4 || memcmp(h.data(), "VGDR", 4) != 0) { Err = "not a decoded layer's record (VGDR)"; return nullptr; }
+    uint64_t sn, cn, nk;
+    {   Rd r0{h.data(), h.size()}; r0.at = 4; sn = r0.var(); (void)r0.var(); cn = r0.var(); nk = r0.var();
+        if (r0.bad || !nk || nk > kDecodedMaxCks) { Err = "a malformed record"; return nullptr; } }
+    h.resize((size_t)std::min<uint64_t>(rn, 64 + nk * 40));
+    if (!Record->preadAll(h.data(), h.size(), 0)) { Err = "the record does not read"; return nullptr; }
+    Rd r{h.data(), h.size()}; r.at = 4; for (int i = 0; i < 4; ++i) (void)r.var();
+    if (sn != I.inn) { Err = "its stream is not the record's (its size)"; return nullptr; }
+    if (cn > MaxContent(I.D)) { Err = "a content past what its description may make"; return nullptr; }
+    I.contentSize = cn; I.peak = cn;
+    uint64_t o = 0;
+    for (uint64_t k = 0; k < nk; ++k) {
+        const uint64_t at = r.var(), ln = r.var(), pk = r.var(), hs = r.var();
+        if (r.bad || at > cn || (k == 0 && at != 0) || (k && at <= I.cks.back().at) || ln > (64u << 20) || o + ln < o) { Err = "a malformed record"; return nullptr; }
+        I.cks.push_back({at, pk, hs}); I.off.push_back(o); I.len.push_back(ln); o += ln;
+    }
+    for (size_t k = 0; k < I.cks.size(); ++k) {
+        const uint64_t b = I.segEnd(k), pk = I.cks[k].peak;
+        if (b - I.cks[k].at > kDecodedMaxSeg || pk < b || pk - b > kDecodedMaxSeg || pk > MaxContent(I.D)) { Err = "a malformed record (a segment's size or peak)"; return nullptr; }
+        I.peak = std::max(I.peak, pk);
+        I.budget = std::max(I.budget, I.D.window + 2 * (b - I.cks[k].at));   // (WINDOW + twice the largest segment)
+    }
+    I.payBase = r.at;
+    if (I.payBase + o != rn) { Err = "a malformed record (its payloads)"; return nullptr; }
+    return S;
+}
+
+uint64_t DecodedByteSource::size() const { return I->contentSize; }
+size_t DecodedByteSource::checkpoints() const { return I->cks.size(); }
+std::string DecodedByteSource::lastError() const { std::lock_guard<std::mutex> g(I->mu); return I->lastWhy; }
+ssize_t DecodedByteSource::pread(void *Buf, size_t N, uint64_t Off) {
+    if (Off >= I->contentSize) return 0;
+    N = (size_t)std::min<uint64_t>(N, I->contentSize - Off);
+    uint8_t *o = static_cast<uint8_t *>(Buf); size_t done = 0;
+    while (done < N) {
+        const uint64_t at = Off + done; const size_t k = I->segOf(at);
+        auto Seg = I->get(k);
+        if (!Seg) {                                                       // (never a short read: a reader takes one as the end)
+            static std::atomic<int> Said{0};
+            if (Said.fetch_add(1) < 16) std::fprintf(stderr, "vidyagodfs: a DECODED layer's read failed: %s\n", lastError().c_str());
+            return -EIO;
+        }
+        const uint64_t a = I->cks[k].at; const size_t m = (size_t)std::min<uint64_t>(N - done, I->segEnd(k) - at);
+        memcpy(o + done, Seg->data() + (at - a), m); done += m;
+    }
+    return (ssize_t)done;
+}
+}  // namespace coding

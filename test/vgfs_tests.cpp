@@ -7179,3 +7179,199 @@ TEST(inbytes_is_the_streams_bytes_left) {
     if (!err.empty()) std::cerr << "  inbytes: " << err << "\n";
     CHECK(!coding::Read(R"J({"NAME": "x", "ISA": 9, "CODER": "BITS", "REGISTERS": {"a": 1}, "ENTRY": "@s", "CODE": ["@s", "set a (inbytes)", "end"]})J", D, err));
 }
+
+// (crc K at n), ISA 10: the CRC of content bytes, in both directions; the standard check values of "123456789"
+TEST(crc_of_content_bytes_has_the_standard_check_values) {
+    const char *T = R"J({"NAME": "crcs (test)", "ISA": 10, "CODER": "BITS", "REGISTERS": {"place": 0, "left": 1},
+      "ENTRY": "@s", "CODE": ["@s", "decode: set left (inbytes)", "code: set left (xleft)", "byterun left",
+        "assert (eq (crc 0 0 9) 3421780262)", "assert (eq (crc 1 0 9) 10673)", "assert (eq (crc 2 0 9) 244)",
+        "assert (eq (crc 3 0 9) 65256)", "assert (eq (crc 0 2 0) 0)", "end"]})J";
+    coding::Description D; std::string err; CHECK(coding::Read(T, D, err));
+    if (!err.empty()) std::cerr << "  crc: " << err << "\n";
+    const std::string S = "123456789";
+    std::vector<uint8_t> content, rec;
+    CHECK(coding::Mint(D, (const uint8_t *)S.data(), S.size(), 0, 1 << 16, 1024, content, rec, err));
+    if (!err.empty()) std::cerr << "  crc mint: " << err << "\n";
+    for (const char *Bad : { R"J({"NAME": "x", "ISA": 10, "CODER": "BITS", "REGISTERS": {"a": 1}, "ENTRY": "@s", "CODE": ["@s", "set a (crc 4 0 1)", "end"]})J",
+                             R"J({"NAME": "x", "ISA": 9, "CODER": "BITS", "REGISTERS": {"a": 1}, "ENTRY": "@s", "CODE": ["@s", "set a (crc 0 0 1)", "end"]})J" })
+    { coding::Description B; std::string e; CHECK(!coding::Read(Bad, B, e)); }
+    //past the content: refused
+    const char *Past = R"J({"NAME": "x", "ISA": 10, "CODER": "BITS", "REGISTERS": {"place": 0, "left": 1, "a": 2}, "ENTRY": "@s",
+      "CODE": ["@s", "decode: set left (inbytes)", "code: set left (xleft)", "byterun left", "set a (crc 0 5 10)", "end"]})J";
+    { coding::Description B; std::string e; CHECK(coding::Read(Past, B, e)); std::vector<uint8_t> c, r;
+      CHECK(!coding::Mint(B, (const uint8_t *)S.data(), S.size(), 0, 1 << 16, 1024, c, r, e) && Has(e, "past the content")); }
+}
+
+// DECODED (ISA 10): a layer whose bytes are what its description decodes from a stored stream. A toy compressed format
+// (runs, copies back across checkpoints, pokes and cuts of what was written since the last mark) decodes to what a
+// reference decoder makes; the record is checkpoints only; any range reads back; another stream is refused.
+TEST(a_decoded_layer_serves_what_its_description_decodes) {
+    const char *T = R"J({"NAME": "toy codec (test)", "ISA": 10, "CODER": "BITS", "WINDOW": 256,
+      "REGISTERS": {"place": 0, "t": 1, "a": 2, "b": 3, "i": 4, "mk": 5},
+      "ENTRY": "@s", "CODE": ["@s", "mark", "set mk place",
+        "@next", "jz (inbytes) @end", "rawbytes free 1 t",
+        "jz (eq t 3) @n1", "jmp @s",
+        "@n1", "rawbytes free 1 a", "rawbytes free 1 b",
+        "jz (eq t 0) @n2", "set i 0", "@run", "jz (lt i a) @next", "outlit b", "set i (add i 1)", "jmp @run",
+        "@n2", "jz (eq t 1) @n3", "opoke (add mk a) b", "jmp @next",
+        "@n3", "jz (eq t 2) @n4", "ocut (add mk a) b", "jmp @next",
+        "@n4", "jz (eq t 4) @n5", "outcopy b (add a 1)", "jmp @next",
+        "@n5", "opoke (sub mk a) b", "jmp @next",
+        "@end", "end"]})J";
+    coding::Description D; std::string err; CHECK(coding::Read(T, D, err));
+    if (!err.empty()) std::cerr << "  decoded desc: " << err << "\n";
+    //the stream and the reference: records (type, a, b) and marks (3)
+    std::vector<uint8_t> S, Want; size_t mk = 0; uint32_t X = 11;
+    for (int blk = 0; blk < 400; ++blk) {
+        S.push_back(3); mk = Want.size();
+        for (int q = 0; q < 6; ++q) {
+            X = X * 1664525u + 1013904223u; const uint8_t a = (uint8_t)(1 + ((X >> 8) % 40)), b = (uint8_t)(X >> 20);
+            const int ty = (X >> 28) % 4;
+            const size_t written = Want.size() - mk;
+            if (ty == 0 || (ty != 3 && written < 2) || (ty == 3 && Want.size() < 2)) { S.insert(S.end(), {0, a, b}); Want.insert(Want.end(), a, b); }
+            else if (ty == 1) { const uint8_t o = (uint8_t)(a % written); S.insert(S.end(), {1, o, b}); Want[mk + o] = b; }
+            else if (ty == 2) { const uint8_t o = (uint8_t)(a % written), n = (uint8_t)std::min<size_t>(b % 8, written - o); S.insert(S.end(), {2, o, n}); Want.erase(Want.begin() + (long)(mk + o), Want.begin() + (long)(mk + o + n)); }
+            else { const uint8_t d = (uint8_t)(a % std::min<size_t>(Want.size(), 200)), n = (uint8_t)(b % 30); S.insert(S.end(), {4, d, n});
+                   for (int k = 0; k < n; ++k) Want.push_back(Want[Want.size() - d - 1]); }
+        }
+    }
+    std::vector<uint8_t> Buf(1 << 20), Rec; size_t Len = 0;
+    CHECK(coding::MintDecoded(D, S.data(), S.size(), Buf.data(), Buf.size(), 512, Want.data(), Want.size(), Len, Rec, err));
+    if (!err.empty()) std::cerr << "  decoded mint: " << err << "\n";
+    CHECK(Len == Want.size() && Rec.size() > 4 && std::memcmp(Rec.data(), "VGDR", 4) == 0);
+    auto Src = coding::DecodedByteSource::Create(std::make_shared<MemByteSource>(coding::Serialize(D)), std::make_shared<MemByteSource>(Rec), std::make_shared<MemByteSource>(S), err);
+    CHECK(Src && Src->size() == Want.size() && Src->checkpoints() > 10);
+    if (Src) for (const uint64_t Off : { (uint64_t)Want.size() - 7, (uint64_t)Want.size() / 2, (uint64_t)1, (uint64_t)0, (uint64_t)Want.size() / 3, (uint64_t)Want.size() - 600 }) {
+        std::vector<uint8_t> B((size_t)std::min<uint64_t>(700, Want.size() - Off));
+        const bool R = Src->preadAll(B.data(), B.size(), Off);
+        CHECK(R && std::memcmp(B.data(), Want.data() + Off, B.size()) == 0);
+        if (!R || std::memcmp(B.data(), Want.data() + Off, B.size()) != 0) std::cerr << "  decoded read at " << Off << " of " << Want.size() << ": " << (R ? "differs" : Src->lastError()) << "\n";
+    }
+    //a mount: the stream a file read for its bytes, the decoded layer appearing by its name
+    {   TmpDir t;
+        std::ofstream(t / "disc.chd", std::ios::binary).write((const char *)S.data(), (std::streamsize)S.size());
+        std::ofstream(t / "disc.vgdr", std::ios::binary).write((const char *)Rec.data(), (std::streamsize)Rec.size());
+        const std::string spec = std::string(R"J({"mountpoint":"/m","readonly":true,"layers":[{"type":"file","source":")J") + t.str("disc.chd")
+            + R"J(","target":"G","cid":"bafychd","bytesOnly":true},{"type":"decoded","source":")J" + t.str("disc.vgdr") + R"J(","bases":["bafychd"],"target":"G","name":"disc.bin","cid":"bafybin","description":)J" + T + "}]}";
+        Spec sp; CHECK(ParseSpecText(spec, sp, err)); if (!err.empty()) std::cerr << "  decoded spec: " << err << "\n";
+        VfsState V; CHECK(V.Init(sp, err));
+        CHECK_EQ(readAll(V, "G/disc.bin", 333), std::string(Want.begin(), Want.end()));
+        VfsAttr a; CHECK_EQ(VfsGetattr(V, "G/disc.chd", a), -ENOENT);         // (bytes only, as the lowering marks a stream it names)
+    }
+    //refused: a content not the expected; a poke before the last mark; a cut past what was written
+    { auto W2 = Want; W2[W2.size() / 2] ^= 1; std::vector<uint8_t> R2; size_t L2 = 0;
+      CHECK(!coding::MintDecoded(D, S.data(), S.size(), Buf.data(), Buf.size(), 512, W2.data(), W2.size(), L2, R2, err) && Has(err, "not the expected")); }
+    { const std::vector<uint8_t> S3 = { 3, 0, 5, 65, 3, 0, 3, 66, 5, 2, 67 };  // 5 bytes, a mark, 3 more, a poke 2 before the mark
+      std::vector<uint8_t> R3; size_t L3 = 0;
+      CHECK(!coding::MintDecoded(D, S3.data(), S3.size(), Buf.data(), Buf.size(), 512, nullptr, 0, L3, R3, err) && Has(err, "since the last mark")); }
+    { const std::vector<uint8_t> S4 = { 3, 0, 4, 65, 2, 1, 9 };               // 4 bytes, then a cut of 9 from the second
+      std::vector<uint8_t> R4; size_t L4 = 0;
+      CHECK(!coding::MintDecoded(D, S4.data(), S4.size(), Buf.data(), Buf.size(), 512, nullptr, 0, L4, R4, err) && Has(err, "an ocut outside")); }
+    //a reference past the WINDOW (copies reach 200 back, the window says 16): one pass decodes it, a reader from a
+    //checkpoint would not, so the mint refuses it rather than ship a layer that reads wrong
+    { std::string T16 = T; T16.replace(T16.find("\"WINDOW\": 256"), 13, "\"WINDOW\": 16");
+      coding::Description D16; CHECK(coding::Read(T16, D16, err));
+      std::vector<uint8_t> R5; size_t L5 = 0;
+      CHECK(!coding::MintDecoded(D16, S.data(), S.size(), Buf.data(), Buf.size(), 512, Want.data(), Want.size(), L5, R5, err) && Has(err, "otherwise from its checkpoint")); }
+    //another stream of the same size: its segments' digests refuse it at the read (an error, never other bytes)
+    { auto S2 = S; S2[S2.size() / 2] ^= 1;
+      auto B2 = coding::DecodedByteSource::Create(std::make_shared<MemByteSource>(coding::Serialize(D)), std::make_shared<MemByteSource>(Rec), std::make_shared<MemByteSource>(S2), err);
+      CHECK(B2 != nullptr);
+      if (B2) { std::vector<uint8_t> All(Want.size()); bool Any = false;
+                for (uint64_t O = 0; O < Want.size(); O += 4096) { const size_t n = (size_t)std::min<uint64_t>(4096, Want.size() - O);
+                    if (B2->pread(All.data() + O, n, O) < 0) Any = true; else CHECK(std::memcmp(All.data() + O, Want.data() + O, n) == 0); }
+                CHECK(Any && !B2->lastError().empty()); } }          // (the decode refuses it, or the digest does)
+    //a segment's digest not its bytes' (a record and a stream that do not belong together, decoding fine): refused
+    {   auto R7 = Rec; size_t q = 4; const auto Var = [&](size_t &i) { while (R7[i] & 0x80) ++i; ++i; };
+        for (int i = 0; i < 4; ++i) Var(q);
+        Var(q); Var(q); Var(q); R7[q] ^= 1;                               // checkpoint 0's digest, its low byte
+        auto B7 = coding::DecodedByteSource::Create(std::make_shared<MemByteSource>(coding::Serialize(D)), std::make_shared<MemByteSource>(R7), std::make_shared<MemByteSource>(S), err);
+        uint8_t One = 0; CHECK(B7 && B7->pread(&One, 1, 0) < 0 && Has(B7->lastError(), "not the mint's")); }
+    //a record lying about a segment: its peak far past its end; a payload cut short; a payload's byte damaged
+    {   const auto Make = [&](const std::vector<uint8_t> &R) { return coding::DecodedByteSource::Create(std::make_shared<MemByteSource>(coding::Serialize(D)), std::make_shared<MemByteSource>(R), std::make_shared<MemByteSource>(S), err); };
+        //(the index: VGDR, 4 varints, then per checkpoint at, len, peak, hash: rewrite checkpoint 1's peak)
+        size_t q = 4; const auto Var = [&](size_t &i) { uint64_t v = 0; int sh = 0; while (Rec[i] & 0x80) { v |= (uint64_t)(Rec[i++] & 0x7F) << sh; sh += 7; } v |= (uint64_t)Rec[i++] << sh; return v; };
+        for (int i = 0; i < 4; ++i) Var(q);
+        Var(q); Var(q); Var(q); Var(q);                                   // checkpoint 0
+        Var(q); Var(q); const size_t p0 = q; Var(q); const size_t p1 = q;
+        std::vector<uint8_t> Bad(Rec.begin(), Rec.begin() + (long)p0);
+        uint64_t Big = 1ull << 28; while (Big >= 0x80) { Bad.push_back((uint8_t)(Big | 0x80)); Big >>= 7; } Bad.push_back((uint8_t)Big);
+        Bad.insert(Bad.end(), Rec.begin() + (long)p1, Rec.end());
+        CHECK(!Make(Bad) && Has(err, "peak"));
+        std::vector<uint8_t> Cut(Rec.begin(), Rec.end() - 3);
+        CHECK(!Make(Cut) && Has(err, "malformed"));
+        auto Dam = Rec; Dam[Dam.size() - 40] ^= 0x5A;
+        auto B3 = Make(Dam); CHECK(B3 != nullptr);
+        if (B3) { std::vector<uint8_t> X1(Want.size()); const ssize_t got = B3->pread(X1.data(), X1.size(), 0);
+                  CHECK(got < 0 || (got == (ssize_t)Want.size() && std::memcmp(X1.data(), Want.data(), Want.size()) == 0)); }
+    }
+    //a WINDOW a reader could not keep cached (every read would walk from byte 0)
+    { std::string Tw = T; Tw.replace(Tw.find("\"WINDOW\": 256"), 13, "\"WINDOW\": 67108864");
+      coding::Description Dw; CHECK(coding::Read(Tw, Dw, err)); std::vector<uint8_t> Rw; size_t Lw = 0;
+      CHECK(!coding::MintDecoded(Dw, S.data(), S.size(), Buf.data(), Buf.size(), 512, Want.data(), Want.size(), Lw, Rw, err) && Has(err, "over 32 MiB")); }
+    //opoke and ocut belong to a DECODED layer's decode: a CODED mint (whose CODE would not do them) refuses them
+    { std::vector<uint8_t> C, Rc; const std::vector<uint8_t> S6 = { 3, 0, 5, 65, 1, 1, 66 };
+      CHECK(!coding::Mint(D, S6.data(), S6.size(), 0, 1 << 16, 512, C, Rc, err) && Has(err, "outside a DECODED layer")); }
+}
+
+// A DECODED layer read cold deep into it, at random, from several threads: every read walks forward from the latest
+// checkpoint whose window is at hand, never recursing back (a thousand segments of recursion, a fresh machine on the
+// stack each, overflowed a mount's thread: the adversary's CRITICAL, 2026-11-29), and the segments it decodes on its way
+// are kept. Over 64 MiB of content, so the cache lets segments go and reads make them again. Teeth: fill a window by
+// reading the layer itself (overflow); keep no segments of a walk (slow: the time bound); hold a walk's segments past
+// 64 MiB (RSS is not checked; the eviction path at least runs).
+TEST(a_decoded_layer_reads_cold_and_deep_without_recursing) {
+    const char *T = R"J({"NAME": "toy runs (test)", "ISA": 10, "CODER": "BITS", "WINDOW": 4096, "WIDTH": 32,
+      "REGISTERS": {"place": 0, "t": 1, "a": 2, "b": 3, "i": 4},
+      "ENTRY": "@s", "CODE": ["@s", "mark",
+        "@next", "jz (inbytes) @end", "rawbytes free 1 t",
+        "jz (eq t 3) @n1", "jmp @s",
+        "@n1", "rawbytes free 2 a", "rawbytes free 1 b",
+        "jz (eq t 0) @n4", "set i 0", "@run", "jz (lt i a) @next", "outlit (add b i)", "set i (add i 1)", "jmp @run",
+        "@n4", "outcopy b (add a 1)", "jmp @next",
+        "@end", "end"]})J";
+    coding::Description D; std::string err; CHECK(coding::Read(T, D, err));
+    if (!err.empty()) std::cerr << "  runs desc: " << err << "\n";
+    std::vector<uint8_t> S, Want; uint32_t X = 7;
+    while (Want.size() < (70u << 20)) {
+        S.push_back(3);
+        for (int q = 0; q < 3; ++q) {
+            X = X * 1664525u + 1013904223u;
+            if ((X >> 30) == 0 && Want.size() > 5000) { const uint16_t d = (uint16_t)(1 + (X >> 8) % 4000); const uint8_t n = (uint8_t)(20 + (X >> 20) % 200);
+                S.insert(S.end(), {1, (uint8_t)(d - 1), (uint8_t)((d - 1) >> 8), n}); for (int k = 0; k < n; ++k) Want.push_back(Want[Want.size() - d]); }
+            else { const uint16_t a = (uint16_t)(2000 + (X >> 8) % 4000); const uint8_t b = (uint8_t)(X >> 24);
+                S.insert(S.end(), {0, (uint8_t)a, (uint8_t)(a >> 8), b}); for (uint16_t k = 0; k < a; ++k) Want.push_back((uint8_t)(b + k)); }
+        }
+    }
+    std::vector<uint8_t> Rec; size_t Len = 0;
+    {   const size_t Cap = Want.size() + (1u << 20); std::vector<uint8_t> Buf(Cap);
+        CHECK(coding::MintDecoded(D, S.data(), S.size(), Buf.data(), Buf.size(), 4096, Want.data(), Want.size(), Len, Rec, err)); }
+    if (!err.empty()) std::cerr << "  runs mint: " << err << "\n";
+    const auto Fresh = [&] { return coding::DecodedByteSource::Create(std::make_shared<MemByteSource>(coding::Serialize(D)), std::make_shared<MemByteSource>(Rec), std::make_shared<MemByteSource>(S), err); };
+    auto Src = Fresh();
+    CHECK(Src && Src->checkpoints() > 4000);
+    if (!Src) return;
+    const auto t0 = std::chrono::steady_clock::now();
+    {   std::vector<uint8_t> B(4096); const uint64_t Off = Want.size() - 4096;      // cold, at the very end, on a small stack
+        bool Ok = false;
+        std::thread Th([&] { Ok = Src->preadAll(B.data(), B.size(), Off); });   // (std::thread: the platform's 8 MiB)
+        Th.join();
+        CHECK(Ok && std::memcmp(B.data(), Want.data() + Off, B.size()) == 0);
+        if (!Ok) std::cerr << "  cold end: " << Src->lastError() << "\n"; }
+    std::atomic<int> Bad{0};
+    std::vector<std::thread> Ts;
+    for (int t = 0; t < 4; ++t) Ts.emplace_back([&, t] {
+        uint32_t Y = 99 + (uint32_t)t; std::vector<uint8_t> B(9000);
+        for (int i = 0; i < 300; ++i) {
+            Y = Y * 1664525u + 1013904223u; const uint64_t Off = (uint64_t)Y % (Want.size() - B.size());
+            if (!Src->preadAll(B.data(), B.size(), Off) || std::memcmp(B.data(), Want.data() + Off, B.size()) != 0) ++Bad;
+        } });
+    for (auto &Th : Ts) Th.join();
+    CHECK_EQ(Bad.load(), 0);
+    {   auto Src2 = Fresh(); std::vector<uint8_t> B(70u << 20 > Want.size() ? Want.size() : (70u << 20));
+        for (uint64_t O = Want.size(); O > 0;) { const size_t n = (size_t)std::min<uint64_t>(1u << 20, O); O -= n;   // back to front: each a walk of a few
+            CHECK(Src2->preadAll(B.data(), n, O) && std::memcmp(B.data(), Want.data() + O, n) == 0); } }
+    const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    CHECK(secs < 120);
+    if (secs >= 120) std::cerr << "  cold reads took " << secs << " s\n";
+}

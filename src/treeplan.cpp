@@ -235,8 +235,9 @@ std::shared_ptr<ByteSource> LayerBytes::Get(size_t I, std::string *Err)
             if (!V) return Fail("its side input " + S.layers[K].cid + " has no bytes (" + Why + ")");
             Sides.push_back(std::move(V));
         }
-        Src = coding::CodedByteSource::Create(Desc, Src, Content, 0, Why, Sides);
-        if (!Src) return Fail("bad coded stream " + L.source + ": " + Why);
+        if (L.decoded) Src = coding::DecodedByteSource::Create(Desc, Src, Content, Why, Sides);   // (its base: the stored stream)
+        else Src = coding::CodedByteSource::Create(Desc, Src, Content, 0, Why, Sides);
+        if (!Src) return Fail(std::string(L.decoded ? "bad decoded layer " : "bad coded stream ") + L.source + ": " + Why);
         for (size_t B : P.bases[I])                          // the stream reads its content through its own reference
         {
             if (Uses[B] == 0) continue;

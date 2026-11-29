@@ -76,6 +76,7 @@ bool ParseSpecText(const std::string &Text, Spec &Out, std::string &Err)
             else if (Type == "file")  LS.type = LayerType::File;
             else if (Type == "delta") LS.type = LayerType::Delta;   // a .vgdelta over the earlier layers it names (`bases`)
             else if (Type == "coded") LS.type = LayerType::Coded;   // a stream coded back from its content (`bases`) and decisions
+            else if (Type == "decoded") { LS.type = LayerType::Coded; LS.decoded = true; }   // (ISA 10) the bytes its description decodes from its stored stream (`bases`)
             else if (Type == "view")  LS.type = LayerType::View;    // the files a listing finds in a content (`bases`)
             else if (Type == "tree")  LS.type = LayerType::Tree;    // files over the bytes of its `bases` (a .vgtz)
             else { Err = "unknown layer type: " + Type; return false; }
@@ -107,8 +108,8 @@ bool ParseSpecText(const std::string &Text, Spec &Out, std::string &Err)
                 for (const auto &B : L["bases"].is_array() ? L["bases"] : nlohmann::json::array())
                 {
                     if (!B.is_string() || B.get<std::string>().empty()) return Bad("a base must be a CID");
-                    if (std::find(LS.bases.begin(), LS.bases.end(), B.get<std::string>()) != LS.bases.end())
-                        return Bad("base " + B.get<std::string>() + " is named twice");
+                    if (LS.type != LayerType::View && std::find(LS.bases.begin(), LS.bases.end(), B.get<std::string>()) != LS.bases.end())
+                        return Bad("base " + B.get<std::string>() + " is named twice");   // (a view's content may repeat one: a disc's tracks)
                     LS.bases.push_back(B.get<std::string>());
                 }
             }

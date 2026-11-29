@@ -74,6 +74,8 @@ enum ExOp : uint8_t {
     EX_SAR,       // a >> b, arithmetic: a read as a signed number of the description's WIDTH (b at or past the width: all
                   // its sign); FLAC's LPC quantisation shift and mid/side
     EX_INBYTES,   // DECODE: shipped BYTES not yet read (inleft counts bits: past 2^29 bytes left, it saturates at WIDTH 32)
+    EX_CRC,       // (crc K at n): CRC kind imm (0 CRC-32, 1 CRC-16/CCITT-FALSE, 2 FLAC's CRC-8, 3 FLAC's CRC-16) of content
+                  // bytes [at, at+n) (DECODE: written ones; at most 16 MiB; one unit of fuel a byte)
     EX_COUNT
 };
 enum OpCode : uint8_t {
@@ -166,6 +168,10 @@ enum OpCode : uint8_t {
     OP_FLACEND,  // the stream opened is the family's if v AND it made every frame asked for (DECODE drops the decisions since)
     OP_FLACSIZE, // register tgt = frame x's byte size (0xFFFFFFFF: no such frame, or the family does not make it)
     OP_FLACEMIT, // frame x at the stream's byte position: CODE writes it; DECODE compares (register tgt = 1 if it is there)
+    // ---- ISA 10: CONTENT FIXUPS, DECODE only (a DECODED layer's description: what a format's decoder does to what it wrote),
+    // within the bytes written since the last MARK
+    OP_OPOKE,    // the content byte at x becomes v (CHD: a frame's sync and ECC, regenerated after its base is decoded)
+    OP_OCUT,     // content [x, x+v) is removed, what follows moves back, place with it (CHD: a track's padding frames)
     OP_COUNT
 };
 // An LZMA family knob (OP_LZMAOPEN imm): bits 0-5 the LZMA2 dictionary property (0..40), 6-9 lc, 10-12 lp, 13-15 pb,
@@ -318,6 +324,28 @@ private:
     uint64_t Size = 0;
     friend bool ExpandInto(std::shared_ptr<ByteSource>, std::shared_ptr<ByteSource>, std::shared_ptr<ByteSource>, uint8_t *, size_t,
                            uint8_t *, size_t, uint64_t, std::vector<uint8_t> &, std::string &, const std::vector<std::shared_ptr<ByteSource>> &);
+};
+
+// DECODED (ISA 10): a layer whose bytes are what its description DECODES from a stored stream (a CHD, an RVZ: a
+// format kept compressed as it ships, its decoded bytes the layer's). No decisions, no families: its record is
+// checkpoints, a DECODE machine's state at MARKs. MintDecoded decodes Stream into Buf (Cap bytes), a checkpoint at the
+// first MARK past every Spacing content bytes, and refuses unless the content is Expected (when given).
+bool MintDecoded(const Description &D, const uint8_t *Stream, size_t N, uint8_t *Buf, size_t Cap, uint64_t Spacing,
+                 const uint8_t *Expected, size_t ExpectedN, size_t &ContentLen, std::vector<uint8_t> &Record, std::string &Err,
+                 const std::vector<Side> &Sides = {});
+class DecodedByteSource : public ByteSource {
+public:
+    //Stream: the stored stream (another size is refused here; another stream's bytes fail each segment's digest at the read); Sides: its side inputs 1..
+    static std::shared_ptr<DecodedByteSource> Create(std::shared_ptr<ByteSource> Desc, std::shared_ptr<ByteSource> Record,
+                                                     std::shared_ptr<ByteSource> Stream, std::string &Err,
+                                                     const std::vector<std::shared_ptr<ByteSource>> &Sides = {});
+    ssize_t  pread(void *Buf, size_t N, uint64_t Off) override;
+    uint64_t size() const override;
+    size_t   checkpoints() const;                              // (tests)
+    std::string lastError() const;                             // why the last segment that failed did
+private:
+    DecodedByteSource() = default;
+    struct Impl; std::shared_ptr<Impl> I;
 };
 
 // EXPAND a predicted record into the plain one (the same stream, the same description, every decision stored: a machine

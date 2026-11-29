@@ -90,10 +90,13 @@ const std::vector<Sig> &Sigs() {
         {"flacend", {{kE, 'v'}}, false},
         {"flacsize", {{kE, 'x'}, {kR, 't'}}, false},
         {"flacemit", {{kE, 'x'}, {kR, 't'}}, false},
+        // ISA 10: content fixups (DECODE)
+        {"opoke", {{kE, 'x'}, {kE, 'v'}}, false},
+        {"ocut", {{kE, 'x'}, {kE, 'v'}}, false},
     };
     return s;
 }
-static_assert(OP_COUNT == 55, "an op without a text form: add its signature");
+static_assert(OP_COUNT == 57, "an op without a text form: add its signature");
 
 struct ExName { const char *name; uint8_t op; int arity; };   // arity -1: (table|arr NAME value); -2: (sbyte K value); -3: (slen K)
 const std::vector<ExName> &ExNames() {
@@ -104,11 +107,11 @@ const std::vector<ExName> &ExNames() {
         {"log2slot", EX_LOG2SLOT, 1}, {"bitpos", EX_BITPOS, 0}, {"dleft", EX_DLEFT, 0}, {"xleft", EX_XLEFT, 0},
         {"inleft", EX_INLEFT, 0}, {"inbytes", EX_INBYTES, 0}, {"streampos", EX_STREAMPOS, 0},
         {"u16", EX_U16, 1}, {"u32", EX_U32, 1}, {"u16be", EX_U16BE, 1}, {"u32be", EX_U32BE, 1}, {"div", EX_DIV, 2}, {"mod", EX_MOD, 2},
-        {"sbyte", EX_SBYTE, -2}, {"su16", EX_SU16, -2}, {"su32", EX_SU32, -2}, {"slen", EX_SLEN, -3}, {"sar", EX_SAR, 2},
+        {"sbyte", EX_SBYTE, -2}, {"su16", EX_SU16, -2}, {"su32", EX_SU32, -2}, {"slen", EX_SLEN, -3}, {"sar", EX_SAR, 2}, {"crc", EX_CRC, -4},
     };
     return s;
 }
-static_assert(EX_COUNT == 35, "an expression without a text form: add its name");
+static_assert(EX_COUNT == 36, "an expression without a text form: add its name");
 
 const char *FamilyName(uint8_t f) { return f == kFamilyLz4hc ? "lz4hc" : f == kFamilyZlib ? "zlib" : nullptr; }
 
@@ -152,11 +155,11 @@ struct Printer {
             if (e.op == EX_CONST) { Out += Num(e.imm); st.pop_back(); continue; }
             if (e.op == EX_REG) { Out += reg(e.imm); st.pop_back(); continue; }
             const ExName *n = nullptr; for (const ExName &x : ExNames()) if (x.op == e.op) n = &x;
-            const int arity = n->arity == -3 ? 0 : n->arity < 0 ? 1 : n->arity;
+            const int arity = n->arity == -3 ? 0 : n->arity == -4 ? 2 : n->arity < 0 ? 1 : n->arity;
             if (f.step == 0) {
                 Out += '('; Out += n->name;
                 if (n->arity == -1) { Out += ' '; Out += e.op == EX_TABLE ? table(e.imm) : array(e.imm); }
-                else if (n->arity < 0) { Out += ' '; Out += Num(e.imm); }          // a side input, by number
+                else if (n->arity < 0) { Out += ' '; Out += Num(e.imm); }          // a side input or a kind, by number
             }
             if (f.step < arity) {
                 const uint16_t c = f.step == 0 ? e.a : e.b;
@@ -380,14 +383,15 @@ struct Reader {
         if (!n) return fail("no such operation: " + op);
         uint16_t a = 0, b = 0; uint32_t imm = 0;
         if (n->arity == -1) { if (!nameOf(n->op == EX_TABLE ? tables : arrays, n->op == EX_TABLE ? "table" : "array", imm) || !value(a, depth + 1)) return false; }
-        if (n->arity == -2 || n->arity == -3) {                                // a side input, by number
-            if (!more() || !number(tok[at], imm)) return fail("(" + op + " …) names its side input by number");
+        if (n->arity == -2 || n->arity == -3 || n->arity == -4) {              // a side input (a kind), by number
+            if (!more() || !number(tok[at], imm)) return fail("(" + op + " …) names its " + (n->arity == -4 ? "kind" : "side input") + " by number");
             ++at;
-            if (n->arity == -2 && !value(a, depth + 1)) return false;
+            if ((n->arity == -2 || n->arity == -4) && !value(a, depth + 1)) return false;
+            if (n->arity == -4 && !value(b, depth + 1)) return false;
         }
         if (n->arity >= 1 && !value(a, depth + 1)) return false;
         if (n->arity == 2 && !value(b, depth + 1)) return false;
-        if (!more() || tok[at] != ")") return fail("(" + op + " …) takes " + std::to_string(n->arity == -3 ? 1 : n->arity < 0 ? 2 : n->arity) + " values");
+        if (!more() || tok[at] != ")") return fail("(" + op + " …) takes " + std::to_string(n->arity == -3 ? 1 : n->arity == -4 ? 3 : n->arity < 0 ? 2 : n->arity) + " values");
         ++at;
         out = ex(n->op, a, b, imm); return err.empty();
     }
