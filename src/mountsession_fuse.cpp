@@ -10,6 +10,7 @@
 // Ctrl-C, a closed terminal) took the watchdog and left the mount. It also probed the spawner with
 // kill(pid, 0), which reads a zombie as running. A watch inside the server can only end with the
 // mount it guards, and a pidfd fires on exit itself, reaped or not, and can't name a recycled pid.
+#include "coding.h"
 #include "mountsession.h"
 #include "fuseops.h"     // VidyagodfsOps()
 
@@ -95,5 +96,6 @@ int MountSession::Run(VfsState &state, const std::string &mountpoint, long long 
     std::vector<char *> cargv;
     for (std::string &s : fa) cargv.push_back(const_cast<char *>(s.c_str()));
 
+    coding::QuiesceForFork();          // fuse_main forks: no decode may be underway in a thread the fork will not have
     return fuse_main((int)cargv.size(), cargv.data(), &Ops, &state);
 }

@@ -286,6 +286,11 @@ bool MintInto(const Description &D, const uint8_t *Shipped, size_t N, size_t Con
 // checkpoints, safe for concurrent reads. A reader going front to back (a game loading a bundle) is served by
 // READ-AHEAD: every checkpoint segment decodes on its own, so a shared pool of threads decodes the segments after the
 // one being read while it is read; decoded segments are kept in a small RAM ring, a few per stream, never on disk.
+// Before the process forks (fuse's daemonize): the decoding pool's queued read-ahead is dropped and the decodes underway
+// finish, so the fork serves every coded read itself until its own pool starts (no segment left marked as being decoded
+// by a thread the fork does not have: such a read waited forever, BG2's catalogue 2026-11-29).
+void QuiesceForFork();
+
 class CodedByteSource : public ByteSource {
 public:
     // ShippedSize: the size the caller expects (0: the record's own, which is always checked against it).

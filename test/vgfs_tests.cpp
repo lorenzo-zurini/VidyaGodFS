@@ -5,6 +5,7 @@
 
 #include "test_guard.h"
 #include <random>
+#include <sys/wait.h>
 #include <future>
 #include <thread>
 #include <condition_variable>
@@ -5713,7 +5714,6 @@ TEST(a_tree_is_refused_what_it_may_not_mount) {
     TmpDir t;
     std::string err;
     writeStoreZip(t / "base.zip", { {"a.txt", "alpha", false}, {"b.txt", "bravo-bravo", false} });
-    auto Dir = [](const std::string &P) { vgtree::Entry E; E.path = P; E.kind = vgtree::Entry::Dir; return E; };
     auto Base = [](const std::string &P, const std::string &BP, uint64_t N) { vgtree::Entry E; E.path = P; E.op = vgtree::Entry::Same; E.base = 0; E.basePath = BP; E.size = N; return E; };
     vgtree::Table Good; Good.bases = { "bafybase" };
     vgtree::Entry Lnk; Lnk.path = "lnk"; Lnk.kind = vgtree::Entry::Link; Lnk.link = "a.txt";
@@ -7397,4 +7397,35 @@ TEST(a_decoded_layer_reads_cold_and_deep_without_recursing) {
     const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     CHECK(secs < 120);
     if (secs >= 120) std::cerr << "  cold reads took " << secs << " s\n";
+}
+
+// fuse's daemonize FORKS after the mount's tree was built, and building it reads coded layers: segments the pool was
+// decoding at the fork were left marked "underway" in a process with no thread to finish them, and a read of one waited
+// forever (BG2's catalogue, 2026-11-29: a mount hung 33 minutes holding the library's job lock). Read ahead, quiesce,
+// fork: the child reads every byte, its own pool made anew. Teeth: drop QuiesceForFork (the child hangs on a segment
+// underway and the alarm fails it), or keep the parent's pool in the child (it serves every read in the reader only).
+TEST(a_coded_source_reads_whole_in_a_process_forked_after_it_read_ahead) {
+    const auto in = sampleContent(0, 3u << 20, 11);
+    const auto alone = lzmaAlone(in, 6, 3, 0, 2);
+    CHECK(!alone.empty());
+    CHECK(alone.size() > 13);
+    if (alone.size() <= 13) return;
+    const std::vector<uint8_t> shipped(alone.begin() + 13, alone.end());
+    auto src = codedSource(lzmaFor(alone), shipped.data(), shipped.size(), in, 16 << 10);
+    CHECK(src != nullptr);
+    if (!src) return;
+    CHECK(src->checkpoints() >= 16);
+    uint8_t one = 0; CHECK(src->pread(&one, 1, 0) == 1);                  // the first segment, and the read-ahead after it
+    coding::QuiesceForFork();
+    const pid_t P = fork();
+    if (P == 0) {
+        alarm(60);
+        std::vector<uint8_t> got(shipped.size());
+        const bool Ok = src->preadAll(got.data(), got.size(), 0) && got == shipped;
+        _exit(Ok ? 0 : 1);
+    }
+    int St = 0; CHECK(waitpid(P, &St, 0) == P);
+    CHECK(WIFEXITED(St) && WEXITSTATUS(St) == 0);
+    std::vector<uint8_t> again(shipped.size());                           // the parent's pool still serves it
+    CHECK(src->preadAll(again.data(), again.size(), 0) && again == shipped);
 }

@@ -514,9 +514,9 @@ bool Read(const std::string &Text, Description &Out, std::string &Err, TextNames
     { uint32_t n = 32; if (J.contains("WIDTH") && !num("WIDTH", n, 64)) return false; if (n != 32 && n != 64) return bad("WIDTH is 32 or 64"); D.width = (uint8_t)n; }
     if (J.contains("SWAP16")) {                        // ISA 10: [[at, n], …] stream regions the coder reads byte-pair swapped
         if (!J["SWAP16"].is_array() || J["SWAP16"].empty() || J["SWAP16"].size() > 16) return bad("SWAP16 is a list of [at, n] regions (1 to 16)");
-        for (const auto &R : J["SWAP16"]) {
+        for (const auto &Rg : J["SWAP16"]) {
             uint32_t a = 0, n = 0;
-            if (!R.is_array() || R.size() != 2 || !U32(R[0], a) || !U32(R[1], n)) return bad("a SWAP16 region is [at, n]");
+            if (!Rg.is_array() || Rg.size() != 2 || !U32(Rg[0], a) || !U32(Rg[1], n)) return bad("a SWAP16 region is [at, n]");
             D.swap16.push_back({ a, n });
         }
     }

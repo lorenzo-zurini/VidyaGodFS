@@ -1188,13 +1188,13 @@ struct Machine {
                 if (at > have || n > have - at) { fail("a CRC of bytes past the content"); break; }
                 fuel += n;                                                   // (paid a byte, before: a burst of CRCs in one expression stops at once)
                 if (overBudget()) { fail("a description that works without making progress"); break; }
-                const auto B = [&](uint64_t i) -> uint8_t { return M == kDecode ? X.w[i] : X.at(i); };
+                const auto Byte = [&](uint64_t i) -> uint8_t { return M == kDecode ? X.w[i] : X.at(i); };
                 uint32_t c;
                 switch (m->imm) {
-                case 0: c = 0xFFFFFFFFu; for (uint64_t i = at; i < at + n; ++i) { c ^= B(i); for (int k = 0; k < 8; ++k) c = (c >> 1) ^ (0xEDB88320u & (0u - (c & 1))); } c ^= 0xFFFFFFFFu; break;
-                case 1: c = 0xFFFF; for (uint64_t i = at; i < at + n; ++i) { c ^= (uint32_t)B(i) << 8; for (int k = 0; k < 8; ++k) c = (c & 0x8000) ? ((c << 1) ^ 0x1021) & 0xFFFF : (c << 1) & 0xFFFF; } break;
-                case 2: c = 0; for (uint64_t i = at; i < at + n; ++i) { c ^= B(i); for (int k = 0; k < 8; ++k) c = (c & 0x80) ? ((c << 1) ^ 0x07) & 0xFF : (c << 1) & 0xFF; } break;
-                default: c = 0; for (uint64_t i = at; i < at + n; ++i) { c ^= (uint32_t)B(i) << 8; for (int k = 0; k < 8; ++k) c = (c & 0x8000) ? ((c << 1) ^ 0x8005) & 0xFFFF : (c << 1) & 0xFFFF; } break;
+                case 0: c = 0xFFFFFFFFu; for (uint64_t i = at; i < at + n; ++i) { c ^= Byte(i); for (int k = 0; k < 8; ++k) c = (c >> 1) ^ (0xEDB88320u & (0u - (c & 1))); } c ^= 0xFFFFFFFFu; break;
+                case 1: c = 0xFFFF; for (uint64_t i = at; i < at + n; ++i) { c ^= (uint32_t)Byte(i) << 8; for (int k = 0; k < 8; ++k) c = (c & 0x8000) ? ((c << 1) ^ 0x1021) & 0xFFFF : (c << 1) & 0xFFFF; } break;
+                case 2: c = 0; for (uint64_t i = at; i < at + n; ++i) { c ^= Byte(i); for (int k = 0; k < 8; ++k) c = (c & 0x80) ? ((c << 1) ^ 0x07) & 0xFF : (c << 1) & 0xFF; } break;
+                default: c = 0; for (uint64_t i = at; i < at + n; ++i) { c ^= (uint32_t)Byte(i) << 8; for (int k = 0; k < 8; ++k) c = (c & 0x8000) ? ((c << 1) ^ 0x8005) & 0xFFFF : (c << 1) & 0xFFFF; } break;
                 }
                 o = c; break; }
             case M_INBYTES: { const uint64_t at = (rcGuard ? !rcOpen : D.coder != kRange) ? (bipos + 7) >> 3 : ip;   // (a byte begun is read)
@@ -1384,8 +1384,13 @@ struct Machine {
     void record(uint32_t val) { decOut->push_back(val); }
     //a register's value as decisions (DEC): WIDTH 64 takes two, its low 32 bits then its high 32
     void recordVal(Val x) { decOut->push_back((uint32_t)x); if (wm != 0xFFFFFFFFu) decOut->push_back((uint32_t)(x >> 32)); }
-    bool getVal(Val &x) { uint32_t lo = 0, hi = 0; if (!Dc.get(lo)) return false; if (wm == 0xFFFFFFFFu) { x = lo; return true; }
-        if (!Dc.get(hi)) return false; x = (Val)hi << 32 | lo; return true; }
+    bool getVal(Val &x) {
+        uint32_t lo = 0, hi = 0;
+        if (!Dc.get(lo)) return false;
+        if (wm == 0xFFFFFFFFu) { x = lo; return true; }
+        if (!Dc.get(hi)) return false;
+        x = (Val)hi << 32 | lo; return true;
+    }
 
     // ---- run: 1 done (RET at the entry's depth, or END), 2 paused at a MARK (stopAt reached), 0 refused
     template <int M> int runT(int entry, bool resume) {
@@ -1806,9 +1811,11 @@ struct Machine {
             L_OP_ASSERT: if (!opnd<M>(op_->v)) { failOp = (int)op_->orig; fail("the stream breaks a rule of its format"); return 0; } CHECK_NEXT();
             L_OP_FLUSH: if (rcGuard && rcOpen && D.coder != kRange) { fail("flush inside a range-coded segment (rcend closes one)"); return 0; }
                 if (M == kCode) { if (D.coder == kRange) for (int i = 0; i < 5; ++i) rcShift(); else if (bn) bput(0, (D.coder == kBits16M ? 16 : 8) - bn); } CHECK_NEXT();
-            L_OP_MARK: if (why) return 0;
+            L_OP_MARK: {
+                if (why) return 0;
                 if (M == kDecode) { markPlace = place(); if (place() >= stopPlace) return leave(2); }
-                if (M == kCode && out && out->size() + copied >= stopAt) return leave(2); NEXT();
+                if (M == kCode && out && out->size() + copied >= stopAt) return leave(2);
+            } NEXT();
             L_OP_END: if (why) return 0; return leave(1);
         #undef NEXT
         #undef CHECK_NEXT
@@ -2157,8 +2164,26 @@ struct Cursor { std::vector<uint8_t> out; uint64_t base = 0; size_t seg = 0; boo
 // weakly, so a stream that goes away drops its queued segments.
 class Pool {
 public:
-    static Pool &Get() { static Pool *P = new Pool(); return *P; }   // never destroyed: workers outlive static teardown
+    // never destroyed: workers outlive static teardown. Made again in a process forked from the one that made it (fuse's
+    // daemonize forks after the mount's tree was built, which reads coded layers): a fork keeps no thread but its own
+    static Pool &Get() {
+        static std::mutex GM; static Pool *P = nullptr; static pid_t Owner = 0;
+        std::lock_guard<std::mutex> g(GM);
+        if (!P || Owner != getpid()) { P = new Pool(); Owner = getpid(); }
+        return *P;
+    }
     size_t size() const { return W; }
+    // Before a fork: the jobs not started are dropped (their segments stay asked for, so a reader decodes them itself),
+    // and the ones underway are let finish, so the fork inherits no segment marked as being decoded by a thread it will
+    // not have, and no lock a worker holds.
+    // (a job underway may ask for more while it finishes: emptied again until none is underway, checked under Mu, which
+    // is where a worker takes one)
+    void Quiesce() {
+        for (;;) {
+            { std::lock_guard<std::mutex> g(Mu); std::priority_queue<Job>().swap(Q); if (Active.load() == 0) return; }
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+    }
     // LOWER LAYERS FIRST: a segment of a layer waits on segments of the layer below it, so a worker that takes an upper
     // job before the lower ones it needs only blocks; jobs run by depth (0: over plain content), then in the order asked
     void Post(uint32_t Depth, std::function<void()> F) { { std::lock_guard<std::mutex> g(Mu); Q.push(Job{Depth, ++Seq, std::move(F)}); } Cv.notify_one(); }
@@ -2168,14 +2193,17 @@ private:
         return std::max<size_t>(2, std::min<size_t>(8, std::thread::hardware_concurrency() / 2)); }
     Pool() : W(Workers()) {
         for (size_t i = 0; i < W; ++i) std::thread([this] { for (;;) { std::function<void()> F;
-            { std::unique_lock<std::mutex> l(Mu); Cv.wait(l, [this] { return !Q.empty(); }); F = std::move(const_cast<Job &>(Q.top()).F); Q.pop(); }
-            F(); } }).detach();
+            { std::unique_lock<std::mutex> l(Mu); Cv.wait(l, [this] { return !Q.empty(); }); F = std::move(const_cast<Job &>(Q.top()).F); Q.pop(); ++Active; }
+            F(); --Active; } }).detach();
     }
     struct Job { uint32_t depth; uint64_t seq; std::function<void()> F;
         bool operator<(const Job &o) const { return depth != o.depth ? depth > o.depth : seq > o.seq; } };   // top: least depth, first asked
     size_t W; std::mutex Mu; std::condition_variable Cv; std::priority_queue<Job> Q; uint64_t Seq = 0;
+    std::atomic<int> Active{0};                                         // jobs underway
 };
 } // namespace
+
+void QuiesceForFork() { Pool::Get().Quiesce(); }
 
 struct CodedByteSource::Impl : std::enable_shared_from_this<CodedByteSource::Impl> {
     Description D; std::unique_ptr<Spec> S; uint64_t total = 0, payloadAt = 0, size = 0;
