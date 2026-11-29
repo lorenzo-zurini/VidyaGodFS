@@ -6813,3 +6813,22 @@ TEST(the_lzma_family_reads_several_streams_back_in_any_order) {
         }
     }
 }
+
+// A description holds up to 256 named tables (a disc's TOC and a format's constants: the bin/cue view has 31); 257 refused.
+TEST(a_description_holds_up_to_256_tables) {
+    auto Desc = [](int N) {
+        std::string T;
+        for (int i = 0; i < N; ++i) T += (i ? "," : "") + std::string("\"t") + std::to_string(i) + "\":[" + std::to_string(i) + "]";
+        return std::string(R"J({"NAME":"tables (test)","ISA":10,"CODER":"BITS","TABLES":{)J") + T +
+               R"J(},"ENTRY":"@s","REGISTERS":{"a":0},"CODE":["@s","set a (table t)J" + std::to_string(N - 1) + R"J( 0)","end"]})J";
+    };
+    for (const int N : { 31, 256 }) {
+        coding::Description D; std::string err;
+        CHECK(coding::Read(Desc(N), D, err) && D.tables.size() == (size_t)N);
+        if (!err.empty()) std::cerr << "  " << N << " tables: " << err << "\n";
+        const auto Bin = coding::Serialize(D);
+        coding::Description B; std::string e2; CHECK(coding::Read(std::string(Bin.begin(), Bin.end()), B, e2) && B.tables.size() == (size_t)N);
+    }
+    coding::Description D; std::string err;
+    CHECK(!coding::Read(Desc(257), D, err) && err.find("too many TABLES") != std::string::npos);
+}

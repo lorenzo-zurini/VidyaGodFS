@@ -43,7 +43,7 @@ struct Rd {
 };
 
 // ================================================================================================ limits
-constexpr size_t kMaxEx = 65535, kMaxOps = 65535, kMaxTable = 1u << 20, kMaxTables = 16, kMaxArrays = 16, kMaxSlots = 1u << 22,
+constexpr size_t kMaxEx = 65535, kMaxOps = 65535, kMaxTable = 1u << 20, kMaxTables = 256, kMaxArrays = 16, kMaxSlots = 1u << 22,
                  kMaxHuff = 4, kMaxSym = 1024, kMaxStack = 64;   // (LZX's main code: 256 + 8 x position slots, 656 at a 2 MiB window)
 bool BinaryEx(uint8_t op) { return (op >= EX_ADD && op <= EX_GE) || op == EX_DIV || op == EX_MOD; }
 bool DivEx(uint8_t op) { return op == EX_DIV || op == EX_MOD; }

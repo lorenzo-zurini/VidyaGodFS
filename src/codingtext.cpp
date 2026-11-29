@@ -543,7 +543,7 @@ bool Read(const std::string &Text, Description &Out, std::string &Err, TextNames
         }
         return true;
     };
-    if (!namedList("TABLES", R.tables, 16, [&](const ojson &t, const std::string &n) {
+    if (!namedList("TABLES", R.tables, 256, [&](const ojson &t, const std::string &n) {
             if (!t.is_array() || t.size() > (1u << 20)) { Err = "table " + n + " is a list of numbers"; return false; }
             std::vector<uint32_t> T; T.reserve(t.size());
             for (const auto &x : t) { uint32_t y; if (!U32(x, y)) { Err = "table " + n + " is a list of numbers"; return false; } T.push_back(y); }
