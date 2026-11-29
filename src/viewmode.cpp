@@ -197,7 +197,7 @@ bool RunView(const Description &D, ByteSource &Content, std::vector<ViewEntry> &
     std::vector<uint16_t> depth(nex, 1);
     for (size_t i = 0; i < nex; ++i) {
         const Ex &e = D.ex[i];
-        const bool bin = (e.op >= EX_ADD && e.op <= EX_GE) || e.op == EX_DIV || e.op == EX_MOD;
+        const bool bin = (e.op >= EX_ADD && e.op <= EX_GE) || e.op == EX_DIV || e.op == EX_MOD || e.op == EX_SAR;
         const bool un = e.op == EX_BYTE || e.op == EX_TABLE || e.op == EX_ARR || e.op == EX_LOG2SLOT || (e.op >= EX_U16 && e.op <= EX_U32BE) || (e.op >= EX_SBYTE && e.op <= EX_SU32);
         uint32_t d = 1;
         if (bin) d = 1 + std::max(depth[e.a], depth[e.b]);
@@ -247,6 +247,7 @@ bool RunView(const Description &D, ByteSource &Content, std::vector<ViewEntry> &
             case EX_GE: return ev(e.a) >= ev(e.b);
             case EX_DIV: { const uint64_t a = ev(e.a), b = ev(e.b); return b ? a / b : refuse("a division by zero"); }
             case EX_MOD: { const uint64_t a = ev(e.a), b = ev(e.b); return b ? a % b : refuse("a division by zero"); }
+            case EX_SAR: { const int64_t a = (int64_t)ev(e.a); const uint64_t b = ev(e.b); return (uint64_t)(b >= 64 ? (a >> 63) : (a >> b)); }   // (a view: 64 bits)
             case EX_BYTE: return C.byte(ev(e.a));
             case EX_U16: return C.le(ev(e.a), 2);
             case EX_U32: return C.le(ev(e.a), 4);

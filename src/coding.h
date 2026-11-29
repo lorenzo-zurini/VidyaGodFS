@@ -41,7 +41,8 @@ enum Mode : uint8_t { kCode = 1, kDecode = 2, kPrice = 4, kAll = 7, kCodePrice =
 // kBits: bits LSB-first (deflate). kBits16M (ISA 7): bits MSB-first from 16-bit little-endian words (LZX), the words
 // counted from where the bits begin (after bytes, the next bits start a new run of words where they stand: a container's
 // bitstream begins wherever its block does); byte runs and RAWBYTES at word boundaries of the bits before them.
-enum Coder : uint8_t { kRange = 0, kBits = 1, kBits16M = 2 };
+// kBits8M (ISA 10): bits MSB-first within bytes (FLAC, MPEG): codes as kBits16M writes them, byte boundaries as kBits.
+enum Coder : uint8_t { kRange = 0, kBits = 1, kBits16M = 2, kBits8M = 3 };
 
 enum ExOp : uint8_t {
     EX_CONST, EX_REG, EX_ADD, EX_SUB, EX_MUL, EX_SHL, EX_SHR, EX_AND, EX_OR, EX_XOR, EX_LT, EX_EQ, EX_NE, EX_GE,
@@ -69,6 +70,9 @@ enum ExOp : uint8_t {
     EX_SU16,      // side imm's little-endian 16-bit integer at a
     EX_SU32,      // side imm's little-endian 32-bit integer at a
     EX_SLEN,      // side imm's length (0xFFFFFFFF if longer)
+    // ---- ISA 10
+    EX_SAR,       // a >> b, arithmetic: a read as a signed number of the description's WIDTH (b at or past the width: all
+                  // its sign); FLAC's LPC quantisation shift and mid/side
     EX_COUNT
 };
 enum OpCode : uint8_t {
@@ -154,12 +158,26 @@ enum OpCode : uint8_t {
     OP_LZMASIZE, // register tgt = the byte size of chunk x of the open stream (its header and data; the end byte the last),
                  // or 0xFFFFFFFF (past its last, or the family not at hand)
     OP_LZMAEMIT, // chunk x at the stream's byte position: CODE writes it; DECODE compares (register tgt = 1 if it is there)
+    // ---- ISA 10: the FLAC ENCODER FAMILY (flacstep.h: libFLAC 1.5.0's encoder, plain C): a FLAC stream's frames made from its
+    // PCM, any frame from its own block alone (frames are independent at the levels it takes), as the LZMA family's chunks
+    OP_FLACOPEN, // the frames of the PCM content [x, x+v) (interleaved signed little-endian samples), knob imm (FlacKnob),
+                 // format m (FlacFormat): one decision; register tgt = 1 when the family is at hand, else 0xFFFFFFFF
+    OP_FLACEND,  // the stream opened is the family's if v AND it made every frame asked for (DECODE drops the decisions since)
+    OP_FLACSIZE, // register tgt = frame x's byte size (0xFFFFFFFF: no such frame, or the family does not make it)
+    OP_FLACEMIT, // frame x at the stream's byte position: CODE writes it; DECODE compares (register tgt = 1 if it is there)
     OP_COUNT
 };
 // An LZMA family knob (OP_LZMAOPEN imm): bits 0-5 the LZMA2 dictionary property (0..40), 6-9 lc, 10-12 lp, 13-15 pb,
 // 16-24 fast bytes (5..273), 25 the algorithm (1 normal), 26 binary-tree match finder, 27-28 hash bytes - 2, 29-31 the SDK
 // (0: 9.20, Inno Setup 5.5)
 bool LzmaKnob(uint32_t Knob);
+// A FLAC family knob (OP_FLACOPEN imm): bits 0-3 the level (0 2 3 5 6 7 8: `flac -N`), 4-7 the least residual partition
+// order and 8-11 the most (-r min,max) when bit 12 is set (else the level's), 13-28 the block size (16..65535), 29-31 the
+// encoder (0: libFLAC 1.5.0, whose frames are 1.4.3's at these settings). Its format (OP_FLACOPEN m): bits 0-19 the
+// sample rate, 20-22 channels - 1, 23-27 bits per sample - 1 (4..32; each sample ceil(bits/8) bytes in the content)
+bool FlacKnob(uint32_t Knob);
+bool FlacFormat(uint64_t Format);
+bool FlacFamilyHere();                        // this machine and build make the family's frames (FMA + the pinned self-test)
 constexpr uint8_t kFree = 1;          // op flag: its value is a decision
 constexpr uint8_t kBounded = 2;       // op flag (HUFFRUN, ISA 7): v bounds the run (0 too: a run of no literals)
 
@@ -229,6 +247,7 @@ bool Parse(const uint8_t *Data, size_t N, Description &D, std::string &Err);
 // Plain: the spacing for a plain record of a description with families (an expansion's).
 uint64_t SuggestedSpacing(const Description &D, uint64_t Shipped = 0, bool Plain = false);
 uint64_t MaxContent(const Description &D);                           // the content its description may make: 4 GiB (WIDTH 32), 1 TiB (WIDTH 64)
+bool UsesFlacFamily(const Description &D);   // a description opening FLAC streams
 
 // Mint: decode `Shipped` with `D` into its content and a RECORD (the decisions, plus checkpoints every `Spacing`
 // shipped bytes at the description's MARK points), then code it back and refuse unless every byte matches.
@@ -278,6 +297,7 @@ public:
     void     debugStreamBudget(uint64_t Steps);                // (tests) what the families may spend, the whole stream's
     void     debugLzxKept(uint64_t Bytes);                     // (tests) the LZX family's frames kept (64 MiB)
     void     debugLzmaKept(uint64_t Bytes);                    // (tests) the LZMA family's chunks kept (64 MiB); all made again
+    void     debugFlacKept(uint64_t Bytes);                    // (tests) the FLAC family's frames kept (64 MiB); all made again
     void     debugDropOnNextWake();
     struct Ck { uint64_t out = 0, rec = 0, recLen = 0, dec = 0, hash = 0; };   // hash: a predicted record's, of the segment's shipped bytes
     struct Impl;

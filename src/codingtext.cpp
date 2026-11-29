@@ -85,10 +85,15 @@ const std::vector<Sig> &Sigs() {
         {"lzmaend", {{kE, 'v'}}, false},
         {"lzmasize", {{kE, 'x'}, {kR, 't'}}, false},
         {"lzmaemit", {{kE, 'x'}, {kR, 't'}}, false},
+        // ISA 10: the FLAC family
+        {"flacopen", {{kE, 'x'}, {kE, 'v'}, {kE, 'm'}, {kK, 'i'}, {kR, 't'}}, false},
+        {"flacend", {{kE, 'v'}}, false},
+        {"flacsize", {{kE, 'x'}, {kR, 't'}}, false},
+        {"flacemit", {{kE, 'x'}, {kR, 't'}}, false},
     };
     return s;
 }
-static_assert(OP_COUNT == 51, "an op without a text form: add its signature");
+static_assert(OP_COUNT == 55, "an op without a text form: add its signature");
 
 struct ExName { const char *name; uint8_t op; int arity; };   // arity -1: (table|arr NAME value); -2: (sbyte K value); -3: (slen K)
 const std::vector<ExName> &ExNames() {
@@ -99,11 +104,11 @@ const std::vector<ExName> &ExNames() {
         {"log2slot", EX_LOG2SLOT, 1}, {"bitpos", EX_BITPOS, 0}, {"dleft", EX_DLEFT, 0}, {"xleft", EX_XLEFT, 0},
         {"inleft", EX_INLEFT, 0}, {"streampos", EX_STREAMPOS, 0},
         {"u16", EX_U16, 1}, {"u32", EX_U32, 1}, {"u16be", EX_U16BE, 1}, {"u32be", EX_U32BE, 1}, {"div", EX_DIV, 2}, {"mod", EX_MOD, 2},
-        {"sbyte", EX_SBYTE, -2}, {"su16", EX_SU16, -2}, {"su32", EX_SU32, -2}, {"slen", EX_SLEN, -3},
+        {"sbyte", EX_SBYTE, -2}, {"su16", EX_SU16, -2}, {"su32", EX_SU32, -2}, {"slen", EX_SLEN, -3}, {"sar", EX_SAR, 2},
     };
     return s;
 }
-static_assert(EX_COUNT == 33, "an expression without a text form: add its name");
+static_assert(EX_COUNT == 34, "an expression without a text form: add its name");
 
 const char *FamilyName(uint8_t f) { return f == kFamilyLz4hc ? "lz4hc" : f == kFamilyZlib ? "zlib" : nullptr; }
 
@@ -193,7 +198,7 @@ bool Print(const Description &D, std::string &Out, std::string &Err, const TextN
         field("MODE", "\"VIEW\"");
         field("NAMES", Quote(kNames[D.names]));
     }
-    else field("CODER", D.coder == kBits ? "\"BITS\"" : D.coder == kBits16M ? "\"BITS16M\"" : "\"RANGE\"");
+    else field("CODER", D.coder == kBits ? "\"BITS\"" : D.coder == kBits16M ? "\"BITS16M\"" : D.coder == kBits8M ? "\"BITS8M\"" : "\"RANGE\"");
     if (D.sides) field("SIDES", std::to_string(D.sides));
     if (D.width != 32) field("WIDTH", std::to_string(D.width));
     if (!D.swap16.empty()) {
@@ -494,7 +499,7 @@ bool Read(const std::string &Text, Description &Out, std::string &Err, TextNames
     } else {
         if (J.contains("NAMES")) return bad("NAMES belongs to a view (MODE \"VIEW\")");
         if (!J.contains("CODER") || !J["CODER"].is_string()) return bad("a description needs its CODER (BITS or RANGE)");
-        const std::string c = J["CODER"].get<std::string>(); if (c == "BITS") D.coder = kBits; else if (c == "BITS16M") D.coder = kBits16M; else if (c == "RANGE") D.coder = kRange; else return bad("no such coder: " + c);
+        const std::string c = J["CODER"].get<std::string>(); if (c == "BITS") D.coder = kBits; else if (c == "BITS16M") D.coder = kBits16M; else if (c == "BITS8M") D.coder = kBits8M; else if (c == "RANGE") D.coder = kRange; else return bad("no such coder: " + c);
     }
     auto num = [&](const char *k, uint32_t &dst, uint32_t max) {
         if (!J.contains(k)) return true;

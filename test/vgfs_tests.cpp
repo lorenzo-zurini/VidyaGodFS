@@ -31,6 +31,8 @@
 #include <lz4frame.h>
 #include <zstd.h>
 #include "lzma2step.h"
+#include "flacstep.h"
+#include <cmath>
 #include <chrono>
 #include <zlib.h>
 
@@ -6677,7 +6679,7 @@ TEST(range_coder_segments_and_the_lzma_family_are_refused_what_they_may_not_do) 
     CHECK(Has(Why(R"J("rcstart", "slotreset 2 3", "rcend")J"), "slot out of range"));
     CHECK(Has(Why(R"J("raw 3 0 a", "rcstart")J"), "off a byte boundary"));
     CHECK(Has(Why(R"J("rcstart", "flush")J"), "flush inside"));
-    CHECK(Has(Why("\"lzmaopen 0 1 " + std::to_string(Good) + " a\", \"lzxfolder 0 1 0 533 a\""), "inside an LZMA stream"));
+    CHECK(Has(Why("\"lzmaopen 0 1 " + std::to_string(Good) + " a\", \"lzxfolder 0 1 0 533 a\""), "inside an LZMA"));
     CHECK(Has(Why("\"lzmaopen 0 1 " + std::to_string(Good) + " a\", \"lzmaopen 1 1 " + std::to_string(Good) + " a\""), "inside another"));
     CHECK(Has(Why(R"J("lzmaend 1")J"), "not opened"));
     // a segment that reads past the stream's end is no progress: refused, not run for ever
@@ -6998,4 +7000,133 @@ TEST(a_width_64_description_computes_in_64_bits) {
                              R"J({"NAME": "w", "ISA": 9, "CODER": "BITS", "WIDTH": 64, "ENTRY": "@s", "CODE": ["@s", "end"]})J",
                              R"J({"NAME": "w", "ISA": 10, "MODE": "VIEW", "NAMES": "ascii", "WIDTH": 64, "ENTRY": "@s", "CODE": ["@s", "end"]})J" })
     { coding::Description D; std::string e; const bool R = coding::Read(Bad, D, e); CHECK(!R && Has(e, "WIDTH")); if (R || !Has(e, "WIDTH")) std::cerr << "  width: " << R << " " << e << "\n"; }
+}
+
+// ISA 10 for FLAC: CODER BITS8M reads bits MSB-first within bytes (0xA5 = 1010 0101: 4 bits 10, then 5); `sar` shifts a
+// signed number of the description's width (32: 0xFFFFFFF0 is -16; 64: it is 4294967280).
+TEST(bits8m_reads_msb_first_and_sar_keeps_the_sign) {
+    const auto Desc = [](const char *Width, const std::string &Checks) {
+        return std::string(R"J({"NAME": "msb (test)", "ISA": 10, "CODER": "BITS8M",)J") + Width + R"J( "REGISTERS": {"a": 1, "b": 2, "c": 3, "t": 4, "s": 5, "left": 6},
+  "ENTRY": "@s", "CODE": ["@s",)J" + Checks + R"J(
+    "raw free 4 a", "raw free 4 b", "raw free 3 c", "raw free 5 t",
+    "decode: assert (eq a 10)", "decode: assert (eq b 5)", "decode: assert (eq c 1)", "decode: assert (eq t 28)",
+    "decode: set left (shr (inleft) 3)", "code: set left (xleft)", "byterun left", "end"]})J";
+    };
+    const std::vector<uint8_t> shipped = { 0xA5, 0x3C, 'h', 'i' };
+    const auto Mints = [&](const std::string &T) {
+        coding::Description D; std::string err; if (!coding::Read(T, D, err)) return "READ: " + err;
+        std::vector<uint8_t> content, rec;
+        if (!coding::Mint(D, shipped.data(), shipped.size(), 0, 1 << 16, 1024, content, rec, err)) return "MINT: " + err;
+        return content == std::vector<uint8_t>{ 'h', 'i' } ? std::string() : std::string("content");
+    };
+    const std::string S32 = R"J(
+    "set t 4294967280", "set s (sar t 2)", "assert (eq s 4294967292)", "set s (sar (xor t 0) 2)", "assert (eq s 4294967292)",
+    "set a 3", "set s (sar t a)", "assert (eq s 4294967294)",
+    "set s (sar 4294967280 40)", "assert (eq s 4294967295)", "set s (sar 1073741824 1)", "assert (eq s 536870912)",)J";
+    const std::string S64 = R"J(
+    "set t 4294967280", "set s (sar t 2)", "assert (eq s 1073741820)", "set s (sar (sub 0 16) 2)", "assert (eq (add s 4) 0)",
+    "set s (sar (sub 0 1) 70)", "assert (eq (add s 1) 0)",)J";
+    CHECK_EQ(Mints(Desc("", S32)), std::string());
+    CHECK_EQ(Mints(Desc(R"J( "WIDTH": 64,)J", S64)), std::string());
+    coding::Description D; std::string e;
+    CHECK(!coding::Read(R"J({"NAME": "x", "ISA": 9, "CODER": "BITS8M", "ENTRY": "@s", "CODE": ["@s", "end"]})J", D, e));   // ISA 10
+    CHECK(!coding::Read(R"J({"NAME": "x", "ISA": 9, "CODER": "BITS", "REGISTERS": {"a": 1}, "ENTRY": "@s", "CODE": ["@s", "set a (sar a 1)", "end"]})J", D, e));
+}
+
+// The FLAC family (ISA 10): a stream's FLAC frames made by libFLAC 1.5.0 from its PCM, any frame from its own block. A toy
+// container (u32 PCM length, the PCM, then u32-length-prefixed frames, a 0 at the end) carries frames the family makes
+// at level 5: its predicted record keeps none of their bytes; a plain one keeps all; a frame that is not the family's
+// keeps its own; it reads back from checkpoints inside the frames.
+TEST(the_flac_family_makes_a_streams_frames_from_its_pcm) {
+    const uint32_t Knob = 5u | (4096u << 13), Fmt = 44100u | (1u << 20) | (15u << 23);
+    CHECK(coding::FlacKnob(Knob) && coding::FlacFormat(Fmt) && !coding::FlacKnob(4u | (4096u << 13)) && !coding::FlacKnob(5u | (8u << 13)));
+    const std::string Desc = std::string(R"J({"NAME": "PCM + FLAC frames (test)", "ISA": 10, "CODER": "BITS",
+      "REGISTERS": {"place": 0, "n": 1, "k": 2, "t": 3, "e": 4, "ok": 5, "fam": 6, "c": 7, "i": 8},
+      "ENTRY": "@s", "CODE": ["@s", "rawbytes free 4 n", "byterun n", "set k 0", "set ok 1",
+        "flacopen 0 n )J") + std::to_string(Fmt) + " " + std::to_string(Knob) + R"J( fam",
+        "code: jz (eq fam 1) @frames", "code: jmp @fam",
+        "@frames", "mark", "rawbytes free 4 t", "jz t @end", "decode: flacemit k e", "decode: set ok (and ok e)",
+        "set i 0", "@b", "jz (lt i t) @bdone", "rawbytes free 1 c", "set i (add i 1)", "jmp @b", "@bdone", "set k (add k 1)", "jmp @frames",
+        "@end", "flacend ok", "end",
+        "@fam", "set k 0", "@fc", "mark", "flacsize k t", "jz (ne t 0xFFFFFFFF) @fcd", "rawbytes 4 t t", "flacemit k e", "set k (add k 1)", "jmp @fc",
+        "@fcd", "rawbytes 4 0 t", "flacend 1", "end"]})J";
+    coding::Description D; std::string err; CHECK(coding::Read(Desc, D, err));
+    if (!err.empty()) std::cerr << "  flac desc: " << err << "\n";
+    //PCM: 100,000 stereo 16-bit samples (a tone and noise); its frames as libFLAC makes them
+    const unsigned NS = 100000; std::vector<uint8_t> pcm(NS * 4);
+    std::vector<int32_t> all(NS * 2);                                            // (integers only: the same on every machine)
+    { uint32_t X = 7; for (unsigned i = 0; i < NS; ++i) for (int c = 0; c < 2; ++c) { X = X * 1664525u + 1013904223u;
+        const int per = c ? 203 : 370, ph = (int)(i % per), tri = (ph < per / 2 ? ph : per - ph) * 36000 / per - 9000;
+        const int v = tri + (int)((X >> 20) & 255) - 128;
+        all[i * 2 + c] = v; pcm[i * 4 + c * 2] = (uint8_t)v; pcm[i * 4 + c * 2 + 1] = (uint8_t)(v >> 8); } }
+    std::vector<std::vector<uint8_t>> frames;
+    { FlacStepCfg C{5, 4096, -1, -1, 2, 16, 44100}; std::vector<int32_t> blk;
+      for (uint32_t k = 0; k * 4096u < NS; ++k) { const unsigned cnt = std::min(4096u, NS - k * 4096u); blk.assign(cnt * 2, 0);
+        for (unsigned q = 0; q < cnt * 2; ++q) blk[q] = (int16_t)(pcm[(k * 4096u * 2 + q) * 2] | pcm[(k * 4096u * 2 + q) * 2 + 1] << 8);
+        uint8_t *f = nullptr; size_t fn = 0; CHECK(FlacStepFrame(&C, blk.data(), cnt, k, &f, &fn) == 0); frames.emplace_back(f, f + fn); free(f); } }
+    //each frame as FLAC frames are (independently of libFLAC): sync 0xFFF8 (fixed block size), its number (UTF-8, one byte
+    //below 128) at byte 4
+    CHECK(frames.size() == 25);
+    for (size_t k = 0; k < frames.size(); ++k) CHECK(frames[k].size() > 16 && frames[k][0] == 0xFF && frames[k][1] == 0xF8 && frames[k][4] == k);
+    //each frame made alone is the frame one encoder makes of the whole stream (level 5 and 8); level 8's are pinned: the
+    //system's `flac -8 --blocksize=4096` made these bytes from this PCM (a compiler or libm that changes a frame fails here)
+    for (const unsigned Lv : { 5u, 8u }) {
+        FlacStepCfg C{Lv, 4096, -1, -1, 2, 16, 44100};
+        std::vector<uint8_t> Alone;
+        for (uint32_t k = 0; k * 4096u < NS; ++k) { const unsigned cnt = std::min(4096u, NS - k * 4096u);
+            uint8_t *f = nullptr; size_t fn = 0; CHECK(FlacStepFrame(&C, all.data() + (size_t)k * 4096u * 2, cnt, k, &f, &fn) == 0); Alone.insert(Alone.end(), f, f + fn); free(f); }
+        uint8_t *w = nullptr; size_t wn = 0; CHECK(FlacStepStream(&C, all.data(), NS, &w, &wn) == 0);
+        CHECK(wn == Alone.size() && std::memcmp(w, Alone.data(), wn) == 0);
+        if (Lv == 8) { uint64_t h = 1469598103934665603ull; for (size_t i = 0; i < wn; ++i) { h ^= w[i]; h *= 1099511628211ull; }
+            CHECK(wn == 224077 && h == 4537299673526506200ull); }
+        free(w);
+    }
+    const auto Ship = [&](int Corrupt) {
+        std::vector<uint8_t> S; const auto u32 = [&](uint32_t x) { for (int b = 0; b < 4; ++b) S.push_back((uint8_t)(x >> (8 * b))); };
+        u32((uint32_t)pcm.size()); S.insert(S.end(), pcm.begin(), pcm.end());
+        for (size_t k = 0; k < frames.size(); ++k) { u32((uint32_t)frames[k].size()); const size_t at = S.size(); S.insert(S.end(), frames[k].begin(), frames[k].end()); if ((int)k == Corrupt) S[at + frames[k].size() / 2] ^= 0x40; }
+        u32(0); return S; };
+    for (const int Corrupt : { -1, 7 }) for (const bool Predict : { true, false }) {
+        const auto S = Ship(Corrupt);
+        std::vector<uint8_t> content, rec;
+        CHECK(coding::Mint(D, S.data(), S.size(), 0, 1 << 20, 32768, content, rec, err, Predict));
+        if (!err.empty()) { std::cerr << "  flac mint: " << err << "\n"; err.clear(); }
+        CHECK(content == pcm);
+        //the family's frames cost nothing: a predicted record of good frames is a few hundred bytes, a plain one holds them
+        if (Predict && Corrupt < 0) CHECK(rec.size() < 2048);
+        if (!Predict) CHECK(rec.size() > 100000);
+        if (Predict && Corrupt >= 0) CHECK(rec.size() > 100000);                    // a frame not the family's: kept, so all of the stream
+        auto Src = coding::CodedByteSource::Create(std::make_shared<MemByteSource>(coding::Serialize(D)), std::make_shared<MemByteSource>(rec), std::make_shared<MemByteSource>(content), 0, err);
+        CHECK(Src && Src->size() == S.size());
+        if (Src) for (const int Pass : { 0, 1 }) {                                  // then with frames kept to 2 (made again)
+            if (Pass) Src->debugFlacKept(30000);
+            for (const uint64_t Off : { (uint64_t)S.size() - 300, (uint64_t)S.size() / 2, (uint64_t)pcm.size() + 10, (uint64_t)0, (uint64_t)S.size() / 3 }) {
+                std::vector<uint8_t> B((size_t)std::min<uint64_t>(4096, S.size() - Off));
+                CHECK(Src->preadAll(B.data(), B.size(), Off) && std::memcmp(B.data(), S.data() + Off, B.size()) == 0);
+            }
+        }
+    }
+}
+
+// The FLAC family's work is bounded by what it reads and writes: a description that asks for frame after frame (sizes
+// only, writing nothing) is refused once its encoders pass 8 x its content and 64 MiB; asking for one cached frame again
+// and again earns it nothing (the adversary's pump: cache hits used to count as served).
+TEST(the_flac_family_refuses_a_description_that_only_makes_frames) {
+    const uint32_t Knob = 0u | (16u << 13), Fmt = 44100u | (1u << 20) | (15u << 23);      // level 0, 16-sample blocks
+    const auto Desc = [&](int Frames) { return std::string(R"J({"NAME": "frames for nothing (test)", "ISA": 10, "CODER": "BITS",
+      "REGISTERS": {"place": 0, "n": 1, "k": 2, "t": 3, "fam": 6, "i": 8},
+      "ENTRY": "@s", "CODE": ["@s", "rawbytes free 4 n", "byterun n", "flacopen 0 n )J") + std::to_string(Fmt) + " " + std::to_string(Knob) + R"J( fam",
+        "set i 0", "@pump", "jz (lt i 100000) @pumped", "flacsize 0 t", "set i (add i 1)", "jmp @pump", "@pumped",
+        "set k 0", "@q", "jz (lt k )J" + std::to_string(Frames) + R"J() @done", "flacsize k t", "set k (add k 1)", "jmp @q",
+        "@done", "flacend 0", "end"]})J"; };
+    std::vector<uint8_t> S; const uint32_t n = 1100u * 16u * 4u;
+    for (int b = 0; b < 4; ++b) S.push_back((uint8_t)(n >> (8 * b)));
+    { uint32_t X = 3; for (uint32_t i = 0; i < n; ++i) { X = X * 1664525u + 1013904223u; S.push_back((uint8_t)(X >> 24)); } }
+    for (const int Frames : { 100, 1100 }) {
+        coding::Description D; std::string err; CHECK(coding::Read(Desc(Frames), D, err));
+        std::vector<uint8_t> content, rec;
+        const bool Ok = coding::Mint(D, S.data(), S.size(), 0, 1 << 20, 65536, content, rec, err, true);
+        if (Frames == 100) { CHECK(Ok); if (!Ok) std::cerr << "  frames 100: " << err << "\n"; }
+        else CHECK(!Ok && Has(err, "again and again"));
+    }
 }

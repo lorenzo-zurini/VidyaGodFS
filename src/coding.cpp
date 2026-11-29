@@ -3,6 +3,7 @@
 #include "zfamily.h"
 #include "lzxmakecab.h"
 #include "lzma2step.h"
+#include "flacstep.h"
 
 #include <zstd.h>
 
@@ -14,6 +15,7 @@
 #include <deque>
 #include <functional>
 #include <array>
+#include <list>
 #include <map>
 #include <mutex>
 #include <queue>
@@ -45,11 +47,18 @@ struct Rd {
 // ================================================================================================ limits
 constexpr size_t kMaxEx = 65535, kMaxOps = 65535, kMaxTable = 1u << 20, kMaxTables = 256, kMaxArrays = 16, kMaxSlots = 1u << 22,
                  kMaxHuff = 4, kMaxSym = 1024, kMaxStack = 64;   // (LZX's main code: 256 + 8 x position slots, 656 at a 2 MiB window)
-bool BinaryEx(uint8_t op) { return (op >= EX_ADD && op <= EX_GE) || op == EX_DIV || op == EX_MOD; }
+bool BinaryEx(uint8_t op) { return (op >= EX_ADD && op <= EX_GE) || op == EX_DIV || op == EX_MOD || op == EX_SAR; }
 bool DivEx(uint8_t op) { return op == EX_DIV || op == EX_MOD; }
 bool UsesE8(const Description &D) { for (const Op &o : D.ops) if (o.op == OP_E8FRAME) return true; return false; }
 bool UsesRcSegments(const Description &D) { for (const Op &o : D.ops) if (o.op == OP_RCSTART || o.op == OP_RCEND) return true; return false; }
 bool UsesLzma(const Description &D) { for (const Op &o : D.ops) if (o.op == OP_LZMAOPEN) return true; return false; }
+bool UsesFlac(const Description &D) { for (const Op &o : D.ops) if (o.op == OP_FLACOPEN) return true; return false; }
+//a FLAC family's settings from its knob and format (FlacKnob, FlacFormat: coding.h)
+bool FlacCfg(uint32_t K, uint64_t F, FlacStepCfg &C) {
+    C.level = K & 15; C.min_po = (K >> 12) & 1 ? (int)((K >> 4) & 15) : -1; C.max_po = (K >> 12) & 1 ? (int)((K >> 8) & 15) : -1;
+    C.blocksize = (K >> 13) & 0xFFFF; C.rate = (unsigned)(F & 0xFFFFF); C.channels = (unsigned)((F >> 20) & 7) + 1; C.bps = (unsigned)((F >> 23) & 31) + 1;
+    return (K >> 29) == 0 && (F >> 28) == 0 && FlacStepValid(&C);
+}
 
 bool UsesLzx(const Description &D) { for (const Op &o : D.ops) if (o.op == OP_LZXFOLDER) return true; return false; }
 bool LzxKnob(uint32_t k) { const uint32_t w = k & 0xFF, sp = (k >> 8) & 0xFF; return w >= 15 && w <= 21 && sp >= 1 && sp <= 32 && (k >> 16) == 0; }
@@ -61,7 +70,7 @@ bool CodingOp(uint8_t op) { return op <= OP_HUFF || op == OP_RAWBYTES; }
 // ================================================================================================ the description format
 bool Validate(const Description &D, std::string &Err) {
     if (D.isa == 0 || D.isa > kIsa) { Err = "a description for a newer instruction set"; return false; }
-    if (D.coder > kBits16M || D.shift < 1 || D.shift > 15 || (D.coder == kBits16M && D.isa < 7)) { Err = "a description with an unknown coder"; return false; }
+    if (D.coder > kBits8M || D.shift < 1 || D.shift > 15 || (D.coder == kBits16M && D.isa < 7) || (D.coder == kBits8M && D.isa < 10)) { Err = "a description with an unknown coder"; return false; }
     if (D.name.size() > 256) { Err = "a malformed description name"; return false; }
     if (D.nslots > kMaxSlots || D.nhuff > kMaxHuff || D.histbase + D.histlen > kRegs || D.tokK >= kRegs || D.tokL >= kRegs || D.tokSL >= kRegs || D.tokD >= kRegs)
     { Err = "a description whose header is out of range"; return false; }
@@ -111,6 +120,8 @@ bool Validate(const Description &D, std::string &Err) {
     for (const Op &p : D.ops) if (p.op >= OP_ENAME && p.op <= OP_WTAB && (D.isa < 10 || !D.view)) { Err = D.isa < 10 ? "an op newer than the instruction set it names" : "a file-table op in a codec (VIEW mode only)"; return false; }
     for (const Op &p : D.ops) if (p.op > OP_WTAB && (D.isa < 10 || D.view)) { Err = D.isa < 10 ? "an op newer than the instruction set it names" : "a view runs no coder"; return false; }
     if (UsesE8(D) && UsesLzma(D)) { Err = "an LZMA stream through an E8 view (the family encodes the real bytes)"; return false; }
+    if (UsesE8(D) && UsesFlac(D)) { Err = "a FLAC stream through an E8 view"; return false; }
+    for (const Op &p : D.ops) if (p.op == OP_FLACOPEN && !FlacKnob(p.imm)) { Err = "a FLAC stream's knob (level 0 2 3 5 6 7 8, partition orders 0..15 in order, block size 16..65535, encoder 0)"; return false; }
     for (const Op &p : D.ops) if (p.op == OP_LZMAOPEN && !LzmaKnob(p.imm)) { Err = "an LZMA stream's knob (dictionary property 0..30, lc + lp at most 4, pb 0..4, fast bytes 5..273, hash bytes 2..4, SDK 0)"; return false; }
     if (D.view) {
         if (D.isa < 10) { Err = "VIEW mode is ISA 10"; return false; }
@@ -142,7 +153,7 @@ bool Validate(const Description &D, std::string &Err) {
     for (const Ex &e : D.ex) {
         if ((e.op == EX_TABLE && e.imm >= nt) || (e.op == EX_ARR && e.imm >= na)) { Err = "an expression naming something the description lacks"; return false; }
         if (e.op >= EX_SBYTE && e.op <= EX_SLEN && (D.isa < 10 || e.imm >= D.sides)) { Err = D.isa < 10 ? "an expression newer than the instruction set it names" : "a side read of a side the description does not declare (SIDES)"; return false; }
-        if ((e.op == EX_STREAMPOS && D.isa < 4) || (e.op >= EX_U16 && e.op <= EX_U32BE && D.isa < 6) || (DivEx(e.op) && D.isa < 7)) { Err = "an expression newer than the instruction set it names"; return false; }
+        if ((e.op == EX_STREAMPOS && D.isa < 4) || (e.op >= EX_U16 && e.op <= EX_U32BE && D.isa < 6) || (DivEx(e.op) && D.isa < 7) || (e.op == EX_SAR && D.isa < 10)) { Err = "an expression newer than the instruction set it names"; return false; }
     }
     return true;
 }
@@ -161,11 +172,16 @@ struct PriceInit { PriceInit() { for (uint32_t i = 8; i < 2048; i += 16) { uint3
 enum : uint8_t { M_ADD, M_ADDI, M_SUB, M_SUBI, M_RSUBI, M_MUL, M_MULI, M_SHL, M_SHLI, M_SHR, M_SHRI, M_AND, M_ANDI, M_OR, M_ORI, M_XOR, M_XORI,
                  M_LT, M_LTI, M_EQ, M_EQI, M_NE, M_NEI, M_GE, M_GEI, M_LDI, M_COPY,
                  M_BYTE, M_TABLE, M_ARR, M_LOG2, M_BITPOS, M_DLEFT, M_XLEFT, M_INLEFT, M_SPOS, M_U16, M_U32, M_U16BE, M_U32BE,
-                 M_DIV, M_DIVI, M_MOD, M_MODI, M_SBYTE, M_SU16, M_SU32, M_SLEN };
+                 M_DIV, M_DIVI, M_MOD, M_MODI, M_SBYTE, M_SU16, M_SU32, M_SLEN, M_SAR, M_SARI };
 //A register's or an expression's value: 64 bits, kept within the description's WIDTH (22.15: 32 unless it says 64) by a mask
 //on every result, so a 32-bit description computes exactly as on 32-bit registers (arithmetic mod 2^32)
 using Val = uint64_t;
 inline Val WidthMask(const Description &D) { return D.width == 64 ? ~Val(0) : Val(0xFFFFFFFFu); }
+//an arithmetic shift of a WIDTH-bit two's-complement value (the result kept within the width)
+inline Val Sar(Val a, Val b, unsigned bits) {
+    if (bits == 32) { const int32_t s = (int32_t)(uint32_t)a; return (Val)(uint32_t)(b >= 32 ? (s >> 31) : (s >> b)); }
+    const int64_t s = (int64_t)a; return (Val)(b >= 64 ? (s >> 63) : (s >> b));
+}
 inline Val Log2Slot(Val a) { if (a < 4) return a; const unsigned z = 63u - (unsigned)__builtin_clzll(a); return 2 * (Val)z + ((a >> (z - 1)) & 1); }
 struct Mu { uint8_t c; uint16_t d, a, b; Val imm; };
 // An operand resolved once: a constant, a register, an AFFINE form (a constant plus up to four terms, each
@@ -197,7 +213,7 @@ struct Spec {
                 switch (e.op) { case EX_ADD: r = a + b; break; case EX_SUB: r = a - b; break; case EX_MUL: r = a * b; break; case EX_SHL: r = b >= wbits ? 0 : a << b; break;
                 case EX_SHR: r = b >= wbits ? 0 : a >> b; break; case EX_AND: r = a & b; break; case EX_OR: r = a | b; break; case EX_XOR: r = a ^ b; break;
                 case EX_LT: r = a < b; break; case EX_EQ: r = a == b; break; case EX_NE: r = a != b; break; case EX_GE: r = a >= b; break;
-                case EX_DIV: r = a / b; break; case EX_MOD: r = a % b; break; }
+                case EX_DIV: r = a / b; break; case EX_MOD: r = a % b; break; case EX_SAR: r = Sar(a, b, wbits); break; }
                 isConst[i] = 1; cval[i] = r & wm; continue;
             }
             if (e.op == EX_LOG2SLOT && isConst[e.a]) { isConst[i] = 1; cval[i] = Log2Slot(cval[e.a]); continue; }
@@ -234,8 +250,8 @@ struct Spec {
                 }
                 static const uint8_t RR0[] = {0, 0, M_ADD, M_SUB, M_MUL, M_SHL, M_SHR, M_AND, M_OR, M_XOR, M_LT, M_EQ, M_NE, M_GE};
                 static const uint8_t RI0[] = {0, 0, M_ADDI, M_SUBI, M_MULI, M_SHLI, M_SHRI, M_ANDI, M_ORI, M_XORI, M_LTI, M_EQI, M_NEI, M_GEI};
-                const auto RR = [](uint8_t o) -> uint8_t { return o == EX_DIV ? (uint8_t)M_DIV : o == EX_MOD ? (uint8_t)M_MOD : RR0[o]; };
-                const auto RI = [](uint8_t o) -> uint8_t { return o == EX_DIV ? (uint8_t)M_DIVI : o == EX_MOD ? (uint8_t)M_MODI : RI0[o]; };
+                const auto RR = [](uint8_t o) -> uint8_t { return o == EX_DIV ? (uint8_t)M_DIV : o == EX_MOD ? (uint8_t)M_MOD : o == EX_SAR ? (uint8_t)M_SAR : RR0[o]; };
+                const auto RI = [](uint8_t o) -> uint8_t { return o == EX_DIV ? (uint8_t)M_DIVI : o == EX_MOD ? (uint8_t)M_MODI : o == EX_SAR ? (uint8_t)M_SARI : RI0[o]; };
                 const bool ca = isConst[e.a], cb = isConst[e.b];
                 if (!ca && !cb) mu.push_back({RR(e.op), d, loc(e.a), loc(e.b), 0});
                 else if (cb) mu.push_back({RI(e.op), d, loc(e.a), 0, cval[e.b]});
@@ -539,6 +555,19 @@ struct PredictCache {
     struct LzmaFamily { std::mutex m; std::map<std::tuple<uint64_t, uint64_t, uint32_t>, std::shared_ptr<LzmaStream>> streams;
                         std::atomic<uint64_t> encoded{0}, paid{0}, kept{0}, clock{0}, content{0}; };   // content: the stream's content size (credit's bound)
     std::shared_ptr<LzmaFamily> lzma; uint64_t lzmaKept = 64ull << 20;   // (chunk bytes a family's streams keep; tests lower it)
+    //the FLAC family (ISA 10): frames made from their blocks alone (flacstep.h), kept to 64 MiB counting each entry's
+    //own cost, 65,536 frames at most (the least recently used go, in constant time; one asked for again is made again).
+    //Its work: every encoding charged its block (at least) and an encoder's setup; at most 8 x what it has read and served
+    //(the content, and every frame given to a reader) and 64 MiB: a reader that loops over a soundtrack keeps its credit
+    struct FlacFamily {
+        using Key = std::tuple<uint64_t, uint64_t, uint32_t, uint64_t, uint64_t>;
+        struct Entry { std::list<Key>::iterator at; std::vector<uint8_t> bytes; };
+        std::mutex m; std::map<Key, Entry> frames; std::list<Key> order;            // order: least recently used first
+        uint64_t kept = 0, encoded = 0, content = 0, served = 0;
+        static constexpr uint64_t kEntryCost = 192;                                 // a map node, its key, a list node, a vector
+    };
+    std::shared_ptr<FlacFamily> flac; uint64_t flacKept = 64ull << 20;
+    std::shared_ptr<FlacFamily> flacFamily() { std::lock_guard<std::mutex> l(mu); if (!flac) flac = std::make_shared<FlacFamily>(); return flac; }
     std::shared_ptr<LzmaFamily> lzmaFamily() { std::lock_guard<std::mutex> l(mu); if (!lzma) lzma = std::make_shared<LzmaFamily>(); return lzma; }
     std::shared_ptr<LzxFamily> lzx; uint64_t lzxKept = 64ull << 20;   // (frame bytes a family keeps; tests lower it)                                      // (made under mu)
     std::shared_ptr<LzxFamily> lzxFamily() { std::lock_guard<std::mutex> l(mu); if (!lzx) lzx = std::make_shared<LzxFamily>(); return lzx; }
@@ -626,6 +655,9 @@ struct Machine {
     //ISA 10: range-coder segments (a RANGE description starts inside one); the LZMA family's streams, as the LZX folders
     bool rcGuard = false, rcOpen = false;
     struct LzmaRef { uint64_t at = 0, n = 0; uint32_t knob = 0; };
+    struct FlacRef { uint64_t at = 0, n = 0; uint32_t knob = 0; uint64_t fmt = 0; };
+    const char *flacWhy = "the FLAC family no longer makes this stream";
+    std::vector<FlacRef> flacList; int flacCur = -1; size_t flacSlot = 0; bool flacOpen = false, flacAvail = false, flacBad = false; uint32_t flacUse = 0;
     std::vector<LzmaRef> lzmaList; int lzmaCur = -1; size_t lzmaSlot = 0; bool lzmaOpen = false, lzmaAvail = false, lzmaBad = false; uint32_t lzmaUse = 0;
     const std::vector<std::pair<uint64_t, ViewFrame>> *e8prev = nullptr;   // DECODE, a mint's second pass: the first's frames
     //the real bytes [a, b) of folder [fa, fb): CODE reads the content; DECODE has what the encoder saw, made real again
@@ -703,6 +735,64 @@ struct Machine {
     //chunk k of LZMA stream idx (1 made or held, 0 no such chunk: past the stream's end, -1 the family cannot, -2 refused).
     //The family's table under its lock only; each stream's encoder under its own (others' encoders and chunks are let go
     //only when idle: try_lock, so the order family-then-stream never waits)
+    //frame k of FLAC stream idx (1 made or held, 0 no such frame, -1 the family cannot, -2 refused): made from its block of
+    //the content alone; the family's table under its lock, the encoding outside it (two readers may make one frame: the same)
+    template <class U> int flacFrame(int idx, uint64_t k, U &&use, bool Emit = false) {   // Emit: CODE writes it (the reader's credit)
+        if (idx < 0 || idx >= (int)flacList.size()) return -1;
+        if (!pcache) pcache = std::make_shared<PredictCache>();
+        auto fam = pcache->flacFamily();
+        const FlacRef L = flacList[(size_t)idx];
+        FlacStepCfg C; if (!FlacCfg(L.knob, L.fmt, C)) { flacWhy = "the FLAC family does not take this stream's settings"; return -1; }
+        if (!FlacStepMachine()) { flacWhy = "this machine cannot make the FLAC family's frames (it needs FMA)"; return -1; }
+        const uint64_t Have = mode == kDecode ? X.cap : X.size;
+        if (!L.n || L.at > Have || L.n > Have - L.at) return fail("a FLAC stream past the content"), -2;
+        const uint64_t ss = (uint64_t)C.channels * ((C.bps + 7) / 8), total = L.n / ss;
+        if (L.n % ss) return fail("a FLAC stream's content is not whole samples"), -2;
+        if (k > 0x7FFFFFFFu || k * C.blocksize >= total) return 0;
+        const uint64_t first = k * C.blocksize; const unsigned cnt = (unsigned)std::min<uint64_t>(C.blocksize, total - first);
+        const auto Key = std::make_tuple(L.at, L.n, L.knob, L.fmt, k);
+        {   std::lock_guard<std::mutex> g(fam->m);
+            auto It = fam->frames.find(Key);
+            if (It != fam->frames.end()) {
+                fam->order.splice(fam->order.end(), fam->order, It->second.at);
+                if (Emit) fam->served += It->second.bytes.size();
+                use(It->second.bytes); predictedAny = true; return 1; }
+            fam->content = std::max(fam->content, Have);
+            fam->encoded += (uint64_t)C.blocksize * ss + (64u << 10);              // (a block's worth and an encoder, whatever its size)
+            if (fam->encoded > 8 * (fam->content + fam->served) + (64ull << 20)) return fail("a FLAC family asked to make its frames again and again"), -2;
+        }
+        //its block: the content's samples, little-endian, signed
+        const size_t B = (C.bps + 7) / 8, bytes = (size_t)cnt * (size_t)ss;
+        std::vector<uint8_t> raw(bytes);
+        const uint64_t from = L.at + first * ss;
+        if (mode == kDecode) memcpy(raw.data(), X.w + from, bytes);
+        else if (X.mem) memcpy(raw.data(), X.mem + from, bytes);
+        else if (!X.src || !X.src->preadAll(raw.data(), bytes, from)) return fail("the content does not read"), -2;
+        std::vector<int32_t> pcm((size_t)cnt * C.channels);
+        for (size_t i = 0; i < pcm.size(); ++i) {
+            uint32_t u = 0; for (size_t b = 0; b < B; ++b) u |= (uint32_t)raw[i * B + b] << (8 * b);
+            const unsigned sh = 32u - 8u * (unsigned)B; pcm[i] = sh ? (int32_t)(u << sh) >> sh : (int32_t)u;
+        }
+        uint8_t *fr = nullptr; size_t fn = 0;
+        if (FlacStepFrame(&C, pcm.data(), cnt, (uint32_t)k, &fr, &fn) != 0) { flacWhy = "the FLAC family could not make a frame (out of memory)"; return -1; }
+        std::vector<uint8_t> F(fr, fr + fn); free(fr);
+        std::lock_guard<std::mutex> g(fam->m);
+        auto It = fam->frames.find(Key);
+        if (It == fam->frames.end()) {                                            // (another reader may have made it meanwhile)
+            const uint64_t Keep = pcache->flacKept, Cost = F.size() + PredictCache::FlacFamily::kEntryCost;
+            while (!fam->order.empty() && (fam->kept + Cost > Keep || fam->frames.size() >= (1u << 16))) {   // the least recently used go
+                auto Old = fam->frames.find(fam->order.front());
+                fam->kept -= Old->second.bytes.size() + PredictCache::FlacFamily::kEntryCost;
+                fam->frames.erase(Old); fam->order.pop_front();
+            }
+            fam->order.push_back(Key);
+            It = fam->frames.emplace(Key, PredictCache::FlacFamily::Entry{std::prev(fam->order.end()), std::move(F)}).first;
+            fam->kept += Cost;
+        } else fam->order.splice(fam->order.end(), fam->order, It->second.at);
+        if (Emit) fam->served += It->second.bytes.size();               // (only what CODE writes: a size or a compare earns nothing)
+        use(It->second.bytes); predictedAny = true;
+        return 1;
+    }
     template <class U> int lzmaChunk(int idx, uint64_t k, U &&use) {
         if (idx < 0 || idx >= (int)lzmaList.size()) return -1;
         if (!pcache) pcache = std::make_shared<PredictCache>();
@@ -954,6 +1044,7 @@ struct Machine {
             case M_DIV: case M_MOD: { const Val b = x[m->b]; if (!b) { fail("a division by zero"); o = 0; } else o = m->c == M_DIV ? x[m->a] / b : x[m->a] % b; break; }
             case M_DIVI: case M_MODI: if (!m->imm) { fail("a division by zero"); o = 0; } else o = m->c == M_DIVI ? x[m->a] / m->imm : x[m->a] % m->imm; break;
             case M_COPY: o = x[m->a]; break;
+            case M_SAR: o = Sar(x[m->a], x[m->b], (unsigned)B) & W; break;   case M_SARI: o = Sar(x[m->a], m->imm, (unsigned)B) & W; break;
             case M_BYTE: { const Val a = x[m->a]; o = M == kDecode ? (a < place() && a < X.cap ? X.w[a] : 0) : X.at(a); break; }
             case M_U16: case M_U32: case M_U16BE: case M_U32BE: {        // (each byte read as M_BYTE reads one)
                 const Val a = x[m->a]; const int n = m->c == M_U16 || m->c == M_U16BE ? 2 : 4; const bool be = m->c == M_U16BE || m->c == M_U32BE;
@@ -1022,6 +1113,11 @@ struct Machine {
             while (bn >= 16) { const uint32_t w = (uint32_t)(acc >> (bn - 16)) & 0xFFFF; out->push_back((uint8_t)w); out->push_back((uint8_t)(w >> 8)); bn -= 16; }
             acc &= bn ? ((1ull << bn) - 1) : 0; return;
         }
+        if (D.coder == kBits8M) {                                        // MSB-first within bytes
+            acc = (acc << n) | (val & (n >= 32 ? 0xFFFFFFFFu : ((1u << n) - 1))); bn += n;
+            while (bn >= 8) { out->push_back((uint8_t)(acc >> (bn - 8))); bn -= 8; }
+            acc &= bn ? ((1ull << bn) - 1) : 0; return;
+        }
         acc |= (uint64_t)(val & (n >= 32 ? 0xFFFFFFFFu : ((1u << n) - 1))) << bn; bn += n;
         while (bn >= 8) { out->push_back((uint8_t)acc); acc >>= 8; bn -= 8; }
     }
@@ -1034,6 +1130,10 @@ struct Machine {
                 if (q >= inn) { fail("the stream ends early"); return 0; }
                 r = (r << 1) | ((in[q] >> (b < 8 ? 7 - b : 15 - b)) & 1); ++bipos;
             }
+            return r;
+        }
+        if (D.coder == kBits8M) {                                        // MSB-first within bytes
+            for (int i = 0; i < n; ++i) { const uint64_t q = bipos >> 3; if (q >= inn) { fail("the stream ends early"); return 0; } r = (r << 1) | ((in[q] >> (7 - (bipos & 7))) & 1); ++bipos; }
             return r;
         }
         for (int i = 0; i < n; ++i) { const uint64_t q = bipos >> 3; if (q >= inn) { fail("the stream ends early"); return 0; } r |= (uint32_t)((in[q] >> (bipos & 7)) & 1) << i; ++bipos; }
@@ -1064,7 +1164,7 @@ struct Machine {
         }
         if ((int)sym >= h.nsym || !h.len[sym]) { fail("a symbol its code cannot say"); return sym; }
         if (mode == kPrice) { price += (uint32_t)h.len[sym] << 4; return sym; }
-        bput(D.coder == kBits16M ? h.mcode[sym] : h.code[sym], h.len[sym]); return sym;
+        bput(D.coder == kBits16M || D.coder == kBits8M ? h.mcode[sym] : h.code[sym], h.len[sym]); return sym;
     }
     bool slots(uint32_t at, uint32_t n) { if ((uint64_t)at + n > slot.size()) return fail("a slot out of range"); return true; }
     // the family's token anchored at At, from its parse of the block [Lo, Hi): false refuses (a block the content does not
@@ -1165,7 +1265,7 @@ struct Machine {
         uint32_t tick = 0, val = 0; const Ins *op_ = nullptr;
         // DIRECT THREADING: every handler ends with its own jump to the next one (computed goto), so the branch predictor
         // learns per-instruction patterns instead of one shared switch. Table order = OpCode order, then the fused ones.
-        static const void *const J[] = { &&L_OP_BIT, &&L_OP_TREE, &&L_OP_RTREE, &&L_OP_DIRECT, &&L_OP_MLIT, &&L_OP_RAW, &&L_OP_HUFF, &&L_OP_BUILD, &&L_OP_STA, &&L_OP_SET, &&L_OP_DEC, &&L_OP_OUTLIT, &&L_OP_OUTCOPY, &&L_OP_HMTF, &&L_OP_HPUSH, &&L_OP_JZ, &&L_OP_JMP, &&L_OP_CALL, &&L_OP_RET, &&L_OP_ASSERT, &&L_OP_FLUSH, &&L_OP_MARK, &&L_OP_END, &&L_OP_HUFFRUN, &&L_OP_BYTERUN, &&L_OP_PREDICT, &&L_OP_RAWBYTES, &&L_OP_E8FRAME, &&L_OP_E8END, &&L_OP_NEAREST, &&L_OP_LZXFOLDER, &&L_OP_LZXEND, &&L_OP_LZXSIZE, &&L_OP_LZXEMIT, &&L_OP_VIEW, &&L_OP_VIEW, &&L_OP_VIEW, &&L_OP_VIEW, &&L_OP_VIEW, &&L_OP_VIEW, &&L_OP_VIEW, &&L_OP_VIEW, &&L_OP_VIEW, &&L_OP_VIEW, &&L_OP_RCSTART, &&L_OP_RCEND, &&L_OP_SLOTRESET, &&L_OP_LZMAOPEN, &&L_OP_LZMAEND, &&L_OP_LZMASIZE, &&L_OP_LZMAEMIT, &&L_F_BITJZ, &&L_F_SETBITJZ, &&L_F_DECN, &&L_F_OFFEND };
+        static const void *const J[] = { &&L_OP_BIT, &&L_OP_TREE, &&L_OP_RTREE, &&L_OP_DIRECT, &&L_OP_MLIT, &&L_OP_RAW, &&L_OP_HUFF, &&L_OP_BUILD, &&L_OP_STA, &&L_OP_SET, &&L_OP_DEC, &&L_OP_OUTLIT, &&L_OP_OUTCOPY, &&L_OP_HMTF, &&L_OP_HPUSH, &&L_OP_JZ, &&L_OP_JMP, &&L_OP_CALL, &&L_OP_RET, &&L_OP_ASSERT, &&L_OP_FLUSH, &&L_OP_MARK, &&L_OP_END, &&L_OP_HUFFRUN, &&L_OP_BYTERUN, &&L_OP_PREDICT, &&L_OP_RAWBYTES, &&L_OP_E8FRAME, &&L_OP_E8END, &&L_OP_NEAREST, &&L_OP_LZXFOLDER, &&L_OP_LZXEND, &&L_OP_LZXSIZE, &&L_OP_LZXEMIT, &&L_OP_VIEW, &&L_OP_VIEW, &&L_OP_VIEW, &&L_OP_VIEW, &&L_OP_VIEW, &&L_OP_VIEW, &&L_OP_VIEW, &&L_OP_VIEW, &&L_OP_VIEW, &&L_OP_VIEW, &&L_OP_RCSTART, &&L_OP_RCEND, &&L_OP_SLOTRESET, &&L_OP_LZMAOPEN, &&L_OP_LZMAEND, &&L_OP_LZMASIZE, &&L_OP_LZMAEMIT, &&L_OP_FLACOPEN, &&L_OP_FLACEND, &&L_OP_FLACSIZE, &&L_OP_FLACEMIT, &&L_F_BITJZ, &&L_F_SETBITJZ, &&L_F_DECN, &&L_F_OFFEND };
         static_assert(sizeof(J) / sizeof(J[0]) == F_OFFEND + 1, "dispatch table out of step with the opcodes");
         #define NEXT() do { if (__builtin_expect(!(++tick & 0xFFFF), 0)) { fuel += 0x10000; \
                 if (overBudget() || X.err) { fail(X.err ? "the content does not read" : "a description that works without making progress"); return 0; } X.workMark = X.work; } \
@@ -1227,7 +1327,7 @@ struct Machine {
                     n = c32(opnd<M>(op_->x)); if (why) return 0;
                     for (uint32_t i = 0; i < n; ++i) { const uint8_t c = X.at((uint64_t)p + i);
                         if (c >= h.nsym || !h.len[c]) { fail("a symbol its code cannot say"); return 0; }
-                        if (M == kPrice) price += (uint32_t)h.len[c] << 4; else bput(D.coder == kBits16M ? h.mcode[c] : h.code[c], h.len[c]); }
+                        if (M == kPrice) price += (uint32_t)h.len[c] << 4; else bput(D.coder == kBits16M || D.coder == kBits8M ? h.mcode[c] : h.code[c], h.len[c]); }
                     p += n; if (!(bounded && n == most)) huff((int)op_->imm, c32(v[op_->nb])); if (why) return 0;   // (ran out: no end symbol)
                 }
                 v[op_->tgt] = n; v[kRegPlace] = p & wm; CHECK_NEXT(); }
@@ -1274,7 +1374,7 @@ struct Machine {
                 if (at > MaxContent(D) || (uint64_t)cur + n > (1ull << 32) || fs > 0x7FFFFFFFu) { fail("an E8 frame out of range"); return 0; }
                 if (M == kDecode) {
                     if (e8open.open) { fail("an E8 frame opened inside another"); return 0; }
-                    if (lzmaOpen) { fail("an E8 frame opened inside an LZMA stream"); return 0; }
+                    if (lzmaOpen || flacOpen) { fail("an E8 frame opened inside an LZMA or FLAC stream"); return 0; }
                     if (!e8done.empty() && at < e8done.back().first + e8done.back().second.n) { fail("E8 frames out of order"); return 0; }
                     if (at > X.cap || n > X.cap - at) { fail("an E8 frame past the content"); return 0; }
                     e8open.at = at; e8open.f = {n, cur, fs}; e8open.slot = decOut->size(); e8open.open = true; record(0);   // its decision: filled at E8END
@@ -1317,7 +1417,7 @@ struct Machine {
                 if (!n || at > have || n > have - at) { fail("an LZX folder past the content"); return 0; }
                 if (n > 0xFFFFFFFFu) { fail("an LZX folder over 4 GiB (CAB's own bound)"); return 0; }
                 if (!lzxList.empty() && at < lzxList.back().at + lzxList.back().n) { fail("LZX folders out of order"); return 0; }
-                if (lzmaOpen) { fail("an LZX folder opened inside an LZMA stream"); return 0; }
+                if (lzmaOpen || flacOpen) { fail("an LZX folder opened inside an LZMA or FLAC stream"); return 0; }
                 if (lzxList.size() >= 4096) { fail("more than 4096 LZX folders"); return 0; }
                 lzxList.push_back({at, n, e8, op_->imm}); lzxCur = (int)lzxList.size() - 1;
                 uint32_t r = kNoPrediction;
@@ -1401,7 +1501,7 @@ struct Machine {
                 const uint64_t have = M == kDecode ? X.cap : X.size;
                 if (!n || at > have || n > have - at) { fail("an LZMA stream past the content"); return 0; }
                 if (!lzmaList.empty() && at < lzmaList.back().at + lzmaList.back().n) { fail("LZMA streams out of order"); return 0; }
-                if (lzxOpen || e8open.open) { fail("an LZMA stream opened inside an LZX folder or an E8 frame"); return 0; }
+                if (lzxOpen || e8open.open || flacOpen) { fail("an LZMA stream opened inside an LZX folder, an E8 frame or a FLAC stream"); return 0; }
                 if (lzmaList.size() >= (1u << 20)) { fail("more than a million LZMA streams"); return 0; }
                 lzmaList.push_back({at, n, op_->imm}); lzmaCur = (int)lzmaList.size() - 1;
                 uint32_t r = kNoPrediction;
@@ -1450,6 +1550,65 @@ struct Machine {
                         r = q0 <= inn && c.size() <= inn - q0 && memcmp(in + q0, c.data(), c.size()) == 0 ? 1 : 0; });
                     if (q == -2) return 0;
                     if (q == -1) lzmaBad = true;
+                }
+                v[op_->tgt] = r; CHECK_NEXT(); }
+            L_OP_FLACOPEN: {                                             // ISA 10: the FLAC family
+                const Val at = opnd<M>(op_->x), n = opnd<M>(op_->v), fmt = opnd<M>(op_->m);
+                const uint64_t have = M == kDecode ? X.cap : X.size;
+                if (why) return 0;
+                if (!n || at > have || n > have - at) { fail("a FLAC stream past the content"); return 0; }
+                { FlacStepCfg C; if (!FlacCfg(op_->imm, fmt, C)) { fail("a FLAC stream's format (rate, channels, bits) the family does not take"); return 0; } }
+                if (!flacList.empty() && at < flacList.back().at + flacList.back().n) { fail("FLAC streams out of order"); return 0; }
+                if (lzxOpen || e8open.open || lzmaOpen) { fail("a FLAC stream opened inside an LZX folder, an E8 frame or an LZMA stream"); return 0; }
+                if (flacList.size() >= (1u << 20)) { fail("more than a million FLAC streams"); return 0; }
+                flacList.push_back({at, n, op_->imm, fmt}); flacCur = (int)flacList.size() - 1;
+                uint32_t r = kNoPrediction;
+                if (M == kDecode) {
+                    if (flacOpen) { fail("a FLAC stream opened inside another"); return 0; }
+                    flacSlot = decOut->size(); flacOpen = true; record(0);     // its decision: filled at FLACEND
+                    flacAvail = !noPredict && wholeContent; flacBad = false;
+                    if (flacAvail) r = 1;
+                } else if (M == kCode) {
+                    uint32_t t; if (!Dc.get(t)) { fail("out of decisions"); return 0; }
+                    if (t > 1) { fail("a FLAC stream's decision is 0 or 1"); return 0; }
+                    if (t && noPredict) { fail("a plain record takes no family's frames"); return 0; }
+                    flacUse = t; if (t) r = 1;
+                }
+                v[op_->tgt] = r; CHECK_NEXT(); }
+            L_OP_FLACEND: {
+                if (M == kDecode) {
+                    if (!flacOpen) { fail("a FLAC stream ended that was not opened"); return 0; }
+                    const uint32_t t = opnd<M>(op_->v) && flacAvail && !flacBad ? 1 : 0;
+                    (*decOut)[flacSlot] = t; flacOpen = false;
+                    if (t) decOut->resize(flacSlot + 1);                 // the stream is the family's: nothing else of it is kept
+                } else if (M == kCode) flacUse = 0;
+                CHECK_NEXT(); }
+            L_OP_FLACSIZE: {
+                uint32_t r = kNoPrediction; const uint32_t k = c32(opnd<M>(op_->x));
+                if (why) return 0;
+                if ((M == kDecode && flacOpen && flacAvail && !flacBad) || (M == kCode && flacUse)) {
+                    const int q = flacFrame(flacCur, k, [&](const std::vector<uint8_t> &c) { r = (uint32_t)c.size(); });
+                    if (q == -2) return 0;
+                    if (q == -1) { if (M == kDecode) flacBad = true; else { fail(flacWhy); return 0; } }
+                }
+                v[op_->tgt] = r; CHECK_NEXT(); }
+            L_OP_FLACEMIT: {
+                const uint32_t k = c32(opnd<M>(op_->x)); uint32_t r = 0;
+                if (why) return 0;
+                if (M == kCode) {
+                    if (!flacUse) { fail("FLACEMIT in a stream that is not the family's"); return 0; }
+                    if (bn || rcOpen) { fail("FLACEMIT off a byte boundary, or inside a range-coded segment"); return 0; }
+                    const int q = flacFrame(flacCur, k, [&](const std::vector<uint8_t> &c) { out->insert(out->end(), c.begin(), c.end()); }, true);
+                    if (q == -2) return 0;
+                    if (q == 0) { fail("no such FLAC frame"); return 0; }
+                    if (q == -1) { fail(flacWhy); return 0; }
+                    r = 1;
+                } else if (M == kDecode && flacOpen && flacAvail && !flacBad && !(bipos & 7) && !rcOpen) {
+                    const uint64_t q0 = bipos >> 3;
+                    const int q = flacFrame(flacCur, k, [&](const std::vector<uint8_t> &c) {
+                        r = q0 <= inn && c.size() <= inn - q0 && memcmp(in + q0, c.data(), c.size()) == 0 ? 1 : 0; });
+                    if (q == -2) return 0;
+                    if (q == -1) flacBad = true;
                 }
                 v[op_->tgt] = r; CHECK_NEXT(); }
             L_OP_PREDICT: {
@@ -1538,6 +1697,12 @@ struct Machine {
             if (Has) { const LzmaRef &L = lzmaList[(size_t)lzmaCur]; PutVar(o, L.at); PutVar(o, L.n); PutVar(o, L.knob); }
             PutVar(o, lzmaUse);
         }
+        if (UsesFlac(D)) {                                                // the stream at hand only: streams are apart
+            const bool Has = flacCur >= 0;
+            PutVar(o, Has ? 1 : 0);
+            if (Has) { const FlacRef &L = flacList[(size_t)flacCur]; PutVar(o, L.at); PutVar(o, L.n); PutVar(o, L.knob); PutVar(o, L.fmt); }
+            PutVar(o, flacUse);
+        }
         return o;
     }
     bool restore(const uint8_t *p, size_t n) {
@@ -1592,6 +1757,18 @@ struct Machine {
             const uint64_t use = r.var(); if (r.bad || use > 1) return fail("a malformed checkpoint");
             lzmaUse = (uint32_t)use;
         }
+        if (UsesFlac(D)) {
+            flacList.clear(); flacCur = -1;
+            const uint64_t has = r.var(); if (r.bad || has > 1) return fail("a malformed checkpoint");
+            if (has) {
+                const uint64_t at = r.var(), ln = r.var(), kn = r.var(), fm = r.var();
+                FlacStepCfg C;
+                if (r.bad || !ln || at > MaxContent(D) || ln > MaxContent(D) - at || kn > 0xFFFFFFFFu || !FlacCfg((uint32_t)kn, fm, C)) return fail("a malformed checkpoint");
+                flacList.push_back({at, ln, (uint32_t)kn, fm}); flacCur = 0;
+            }
+            const uint64_t use = r.var(); if (r.bad || use > 1) return fail("a malformed checkpoint");
+            flacUse = (uint32_t)use;
+        }
         if (r.bad || r.at != n || bn < 0 || bn > (D.coder == kBits16M ? 15 : 7) || cacheSize > maxCache) return fail("a malformed checkpoint");
         return true;
     }
@@ -1628,7 +1805,11 @@ uint64_t SuggestedSpacing(const Description &D, uint64_t Shipped, bool Plain) {
 // payload length (VGCQ: then a varint, the FNV-1a 64 of the segment's shipped bytes: a family that predicts otherwise
 // than at the mint, another reader's or a hostile record's, is refused per segment, never served) | payloads. A payload
 // is one zstd frame: varint snapshot length, snapshot, varint decision count, the segment's decisions as varints.
-bool UsesPrediction(const Description &D) { for (const Op &o : D.ops) if (o.op == OP_PREDICT || o.op == OP_NEAREST || o.op == OP_LZXFOLDER || o.op == OP_LZMAOPEN) return true; return false; }
+bool UsesPrediction(const Description &D) { for (const Op &o : D.ops) if (o.op == OP_PREDICT || o.op == OP_NEAREST || o.op == OP_LZXFOLDER || o.op == OP_LZMAOPEN || o.op == OP_FLACOPEN) return true; return false; }
+bool FlacKnob(uint32_t K) { FlacStepCfg C; return FlacCfg(K, 44100u | (1ull << 20) | (15ull << 23), C); }        // (its settings, under CD audio's format)
+bool UsesFlacFamily(const Description &D) { return UsesFlac(D); }
+bool FlacFamilyHere() { return FlacStepMachine() != 0; }
+bool FlacFormat(uint64_t F) { FlacStepCfg C; return FlacCfg(5u | (4096u << 13), F, C); }
 bool LzmaKnob(uint32_t K) {
     const uint32_t dp = K & 63, lc = (K >> 6) & 15, lp = (K >> 10) & 7, pb = (K >> 13) & 7, fb = (K >> 16) & 511, hb = ((K >> 27) & 3) + 2, sdk = K >> 29;
     //(dictionary property at most 30: 128 MiB, an encoder of ~1.3 GiB; LZMA2 takes lc + lp <= 4)
@@ -1683,6 +1864,7 @@ bool MintInto(const Description &D, const uint8_t *Shipped, size_t N, size_t Con
     std::vector<std::pair<uint64_t, ViewFrame>> e8first;                 // the first pass's translated frames (LZX family input)
     std::shared_ptr<PredictCache::LzxFamily> lzx2;
     std::shared_ptr<PredictCache::LzmaFamily> lzma2;
+    std::shared_ptr<PredictCache::FlacFamily> flac2;
     // DECODE, plain: the content, and the decisions as the stream has them
     // (predicted: DECODE again over the whole content, every token checked against the family's)
     for (int pass = 0; pass < (predicted ? 2 : 1); ++pass) {
@@ -1701,7 +1883,7 @@ bool MintInto(const Description &D, const uint8_t *Shipped, size_t N, size_t Con
                 const auto &a = e8first[q], &b = m.e8done[q];
                 same = a.first == b.first && a.second.n == b.second.n && a.second.cur == b.second.cur && a.second.fs == b.second.fs; }
             if (same) lzx2 = m.pcache->lzx;
-            lzma2 = m.pcache->lzma;                                       // (the LZMA family encodes the real bytes: no E8 with it)
+            lzma2 = m.pcache->lzma; flac2 = m.pcache->flac;                                       // (the LZMA family encodes the real bytes: no E8 with it)
         }
         if (pass + 1 == (predicted ? 2 : 1)) m.e8finish();               // after the LAST decode only (a second one reads
         else { e8first = std::move(m.e8done); m.e8done.clear(); }        // ahead what the encoder saw): the real bytes
@@ -1722,12 +1904,18 @@ bool MintInto(const Description &D, const uint8_t *Shipped, size_t N, size_t Con
     m.pcache = std::make_shared<PredictCache>(); m.pcache->streamBudget = streamBudget;
     if (predicted && lzx2) { m.pcache->lzx = lzx2; m.pcache->steps = lzx2->paid; }   // (its work paid as the decode paid it)
     if (predicted && lzma2) m.pcache->lzma = lzma2;                       // (its streams made once: the coding reads them)
+    if (predicted && flac2) m.pcache->flac = flac2;                       // (its frames made once)
     cks.push_back({0, 0, m.snapshot()});
     for (bool first = true;; first = false) {
         m.stopAt = cks.back().out + Spacing;                 // from the LAST checkpoint: a long run (one token) does not leave a burst of tiny segments behind it
         const int r = m.run(D.entryStream, !first);
         if (r == 0) { Err = std::string("code: ") + (m.why ? m.why : "refused"); return false; }
-        if (m.copied + out.size() > N || (!out.empty() && memcmp(out.data(), Shipped + m.copied, out.size()) != 0)) { Err = "the stream does not code back to its own bytes"; return false; }
+        if (m.copied + out.size() > N || (!out.empty() && memcmp(out.data(), Shipped + m.copied, out.size()) != 0)) {
+            //where: the first byte that differs (or the stream's end), and what was coded there, for the description's author
+            size_t i = 0; const size_t lim = (size_t)std::min<uint64_t>(out.size(), N - std::min<uint64_t>(N, m.copied));
+            while (i < lim && out[i] == Shipped[m.copied + i]) ++i;
+            Err = "the stream does not code back to its own bytes (first at byte " + std::to_string(m.copied + i) + (i < lim ? ": coded " + std::to_string(out[i]) + ", shipped " + std::to_string(Shipped[m.copied + i]) : std::string(": past the stream's end")) + ")";
+            return false; }
         m.copied += out.size(); out.clear();
         if (r == 1) break;
         m.e8prune();                                                      // (as a reader restored here: what the checkpoint carries)
@@ -1738,7 +1926,7 @@ bool MintInto(const Description &D, const uint8_t *Shipped, size_t N, size_t Con
         m.nidx = Machine::NIdx();                                         // (a reader restored here builds its own NEAREST index)
         {   //a fresh parse cache (a reader there has none at hand), the stream's account carried over
             auto fresh = std::make_shared<PredictCache>(); fresh->steps = m.pcache->steps.load(); fresh->streamBudget = streamBudget;
-            { std::lock_guard<std::mutex> l(m.pcache->mu); fresh->charged = m.pcache->charged; fresh->zfurthest = m.pcache->zfurthest; fresh->lzx = m.pcache->lzx; fresh->lzma = m.pcache->lzma; }
+            { std::lock_guard<std::mutex> l(m.pcache->mu); fresh->charged = m.pcache->charged; fresh->zfurthest = m.pcache->zfurthest; fresh->lzx = m.pcache->lzx; fresh->lzma = m.pcache->lzma; fresh->flac = m.pcache->flac; }
             m.pcache = std::move(fresh); }
     }
     if (m.copied != N) { Err = "the stream does not code back to its own bytes"; return false; }
@@ -2056,6 +2244,12 @@ void CodedByteSource::debugHoldWaiter(uint64_t Off, bool On) {
 bool CodedByteSource::debugCached(uint64_t Off) const { std::lock_guard<std::mutex> g(I->mu); return I->segs.count(I->segOf(Off)) > 0; }
 void CodedByteSource::debugStreamBudget(uint64_t Steps) { I->pcache->streamBudget = Steps; }
 void CodedByteSource::debugLzxKept(uint64_t Bytes) { I->pcache->lzxKept = Bytes; }
+void CodedByteSource::debugFlacKept(uint64_t Bytes) {
+    I->pcache->flacKept = Bytes;
+    auto fam = I->pcache->flacFamily();
+    std::lock_guard<std::mutex> g(fam->m);
+    fam->frames.clear(); fam->order.clear(); fam->kept = 0;
+}
 void CodedByteSource::debugLzmaKept(uint64_t Bytes) {            // (and every stream made again when next asked)
     I->pcache->lzmaKept = Bytes;
     auto fam = I->pcache->lzmaFamily();
