@@ -63,8 +63,18 @@ add_library(vgfs_lzxmakecab STATIC src/lzxmakecab.c)
 set_target_properties(vgfs_lzxmakecab PROPERTIES C_STANDARD 99 POSITION_INDEPENDENT_CODE ON)
 target_compile_options(vgfs_lzxmakecab PRIVATE -O2 -Wall -Wextra $<$<BOOL:${VGFS_WERROR}>:-Werror>)
 
+# The format plugins (src/plugins: MetaPackageFormat 26.4, generation 10): plain C11 behind the C ABI of vgplugin.h, one
+# file (or folder of files) per format, built into the application. Every .c under src/plugins is one.
+file(GLOB_RECURSE VGFS_PLUGIN_SRC CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/src/plugins/*.c)
+add_library(vgfs_plugins STATIC ${VGFS_PLUGIN_SRC})
+set_target_properties(vgfs_plugins PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON POSITION_INDEPENDENT_CODE ON)
+target_include_directories(vgfs_plugins PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src/plugins PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src
+                           ${CMAKE_CURRENT_SOURCE_DIR}/third_party/lzma920)
+target_compile_options(vgfs_plugins PRIVATE -O2 -Wall -Wextra -Wshadow -Wvla $<$<BOOL:${VGFS_WERROR}>:-Werror>)
+target_link_libraries(vgfs_plugins PUBLIC vgfs_lzxmakecab)
+
 add_library(vgfs_core STATIC ${VGFS_CORE_SRC})
-target_link_libraries(vgfs_core PUBLIC vgfs_lzxmakecab)
+target_link_libraries(vgfs_core PUBLIC vgfs_lzxmakecab vgfs_plugins)
 # The LZMA encoder family (third_party/lzma920: the LZMA SDK 9.20's encoder, public domain, unchanged; lzma2step.c drives
 # its LZMA2 encoder one sub-block at a time), C, single-threaded, linked into vgfs_core
 add_library(vgfs_lzma920 STATIC third_party/lzma920/lzma2step.c third_party/lzma920/LzmaEnc.c third_party/lzma920/LzFind.c)
@@ -188,4 +198,20 @@ if(VGFS_BUILD_TESTS AND NOT WIN32)
     add_dependencies(vgfs_mount_tests vidyagodfs)
     add_test(NAME vgfs_mount_tests COMMAND vgfs_mount_tests $<TARGET_FILE:vidyagodfs>)
     set_tests_properties(vgfs_mount_tests PROPERTIES SKIP_RETURN_CODE 77)
+endif()
+
+# Each plugin's own tests (test/plugins/test_<name>.c, C, with test/plugins/ptest.h): one executable each, so plugins are
+# built and tested apart. Run: vgfs_ptest_<name> (exit 0: every check passed).
+if(VGFS_BUILD_TESTS)
+    file(GLOB VGFS_PLUGIN_TESTS CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/test/plugins/test_*.c)
+    foreach(T ${VGFS_PLUGIN_TESTS})
+        get_filename_component(N ${T} NAME_WE)
+        string(REPLACE "test_" "" N ${N})
+        add_executable(vgfs_ptest_${N} ${T})
+        set_target_properties(vgfs_ptest_${N} PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON)
+        target_include_directories(vgfs_ptest_${N} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/test/plugins)
+        target_compile_definitions(vgfs_ptest_${N} PRIVATE VGFS_TEST_DATA="${CMAKE_CURRENT_SOURCE_DIR}/test/data")
+        target_compile_options(vgfs_ptest_${N} PRIVATE -O1 -g -Wall -Wextra)
+        target_link_libraries(vgfs_ptest_${N} PRIVATE vgfs_plugins)
+    endforeach()
 endif()
