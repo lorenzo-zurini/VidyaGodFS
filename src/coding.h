@@ -134,7 +134,11 @@ enum OpCode : uint8_t {
     OP_ESTRIDE,  // the name built is a file of v bytes taken imm at a time, one run every m bytes from x (a file of a raw
                  // 2352-byte CD image: 2048 of every 2352); runs that touch merge; the name starts again
     OP_EPART,    // the file being built gets content bytes [x, x+v) as its next extent (a file in several extents: UDF)
-    OP_EFIN,     // the name built is a file: the extents EPART gave it, in order; the name and extents start again
+    OP_EFIN,     // the name built is a file: its parts (EPART's extents, WBYTE/WTAB's written bytes), in order; the name and
+                 // parts start again
+    OP_WBYTE,    // the file being built gets the byte v (0..255), written: bytes of the view's own, not the content's (a cue
+                 // sheet made from a disc's table of contents, a WAV header before a track's samples)
+    OP_WTAB,     // the file being built gets constant table imm, one written byte per element
     // ---- ISA 10: RANGE-CODER SEGMENTS, in any coder (a stream whose parts are range coded beside bits and bytes: LZMA2's
     // chunks, an installer's mixed zlib and LZMA2 chunks). In a description using them, range ops run only inside a
     // segment, the bit coder's ops and bytes only outside one (a RANGE description starts inside one)

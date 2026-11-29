@@ -266,10 +266,13 @@ bool RunView(const Description &D, ByteSource &Content, std::vector<ViewEntry> &
             default: return refuse("an expression a view cannot evaluate");
         }
     };
-    struct Raw { std::string name; bool dir; std::vector<std::pair<uint64_t, uint64_t>> ext; };
+    struct Raw { std::string name; bool dir; std::vector<std::pair<uint64_t, uint64_t>> ext; std::string data; std::vector<bool> w; };
     std::vector<Raw> Got;
     std::string Name;
-    std::vector<std::pair<uint64_t, uint64_t>> Parts;
+    std::vector<std::pair<uint64_t, uint64_t>> Parts;        // the file being built: content extents and written runs
+    std::vector<bool> PartsW;                                 // (per part: written)
+    std::string Data;                                         // its written bytes
+    uint64_t Written = 0;                                     // every file's written bytes together (kViewMaxWrittenBytes)
     size_t Extents = 0;
     std::vector<uint32_t> Stack;
     const auto inside = [&](uint64_t O, uint64_t N) { return O <= C.size && N <= C.size - O; };
@@ -281,10 +284,29 @@ bool RunView(const Description &D, ByteSource &Content, std::vector<ViewEntry> &
         V.push_back({O, N});
         return true;
     };
-    const auto entry = [&](bool Dir, std::vector<std::pair<uint64_t, uint64_t>> Ext) {
+    const auto entry = [&](bool Dir, std::vector<std::pair<uint64_t, uint64_t>> Ext, std::string Dat = {}, std::vector<bool> W = {}) {
         if (Got.size() >= kViewMaxEntries) { refuse("a view of too many entries"); return; }
-        Got.push_back({Name, Dir, std::move(Ext)});
+        Got.push_back({Name, Dir, std::move(Ext), std::move(Dat), std::move(W)});
         Name.clear();
+    };
+    //a content extent of the file being built: one with the part before when they touch (both of the content)
+    const auto addPart = [&](uint64_t O, uint64_t N) {
+        if (!N) return;
+        if (!inside(O, N)) { refuse("an extent outside the content"); return; }
+        if (!Parts.empty() && !PartsW.back() && Parts.back().first + Parts.back().second == O) { Parts.back().second += N; return; }
+        if (++Extents > kViewMaxExtents) { refuse("a view of too many extents"); return; }
+        Parts.push_back({O, N}); PartsW.push_back(false);
+    };
+    //written bytes of the file being built: one run with the written part before it
+    const auto write = [&](const uint32_t *B, size_t N) {
+        if (!N) return;
+        if (Data.size() + N > kViewMaxWritten) { refuse("a file whose written bytes pass 16 MiB"); return; }
+        if (Written + N > kViewMaxWrittenBytes) { refuse("a view whose written bytes pass 64 MiB"); return; }
+        if (Fuel < N) { refuse("a view that runs too long"); return; }
+        Fuel -= N; Written += N;
+        if (!Parts.empty() && PartsW.back()) Parts.back().second += N;
+        else { if (++Extents > kViewMaxExtents) { refuse("a view of too many extents"); return; } Parts.push_back({Data.size(), N}); PartsW.push_back(true); }
+        for (size_t i = 0; i < N; ++i) Data += (char)B[i];
     };
     uint64_t NameBytes = 0;                                  // every name's together (kViewMaxNameBytes)
     const auto nameAdd = [&](uint64_t N) {
@@ -343,8 +365,15 @@ bool RunView(const Description &D, ByteSource &Content, std::vector<ViewEntry> &
                 if (!bad) entry(false, std::move(E));
                 break;
             }
-            case OP_EPART: { const uint64_t o = ev(p.x), n = ev(p.v); if (!bad) addExt(Parts, o, n); break; }
-            case OP_EFIN: entry(false, std::move(Parts)); Parts.clear(); break;
+            case OP_EPART: { const uint64_t o = ev(p.x), n = ev(p.v); if (!bad) addPart(o, n); break; }
+            case OP_WBYTE: { const uint64_t c = ev(p.v); if (bad) break; if (c > 255) { refuse("a written byte over 255"); break; } const uint32_t b = (uint32_t)c; write(&b, 1); break; }
+            case OP_WTAB: { const auto &T = D.tables[p.imm]; write(T.data(), T.size()); break; }   // (Validate: its values are bytes)
+            case OP_EFIN: {
+                const bool Any = std::find(PartsW.begin(), PartsW.end(), true) != PartsW.end();
+                entry(false, std::move(Parts), std::move(Data), Any ? std::move(PartsW) : std::vector<bool>{});
+                Parts.clear(); PartsW.clear(); Data.clear();
+                break;
+            }
             default: refuse("an op a view cannot run"); break;
         }
     }
@@ -363,7 +392,7 @@ done:
         if (!GoodViewPath(E.path)) { Err = "a path a view may not list: '" + PrintablePath(E.path) + "'"; return false; }
         if (!keep(E.path)) { Err = "a view whose paths pass 256 MiB"; return false; }
         E.dir = G.dir;
-        E.extents = std::move(G.ext);
+        E.extents = std::move(G.ext); E.data = std::move(G.data); E.fromData = std::move(G.w);
         const auto It = At.find(E.path);
         if (It != At.end()) {
             if (E.dir && All[It->second].dir) continue;                         // a folder named twice is one folder
@@ -391,13 +420,28 @@ done:
     return true;
 }
 
+std::shared_ptr<ByteSource> ViewFileBytes(const ViewEntry &E, const std::shared_ptr<ByteSource> &Content) {
+    std::shared_ptr<MemByteSource> Mine;                      // its written bytes, shared by its written parts
+    if (!E.data.empty()) Mine = std::make_shared<MemByteSource>(std::vector<uint8_t>(E.data.begin(), E.data.end()));
+    std::vector<std::shared_ptr<ByteSource>> Parts;
+    for (size_t i = 0; i < E.extents.size(); ++i)
+        Parts.push_back(std::make_shared<SliceByteSource>(E.written(i) ? std::shared_ptr<ByteSource>(Mine) : Content, E.extents[i].first, E.extents[i].second));
+    if (Parts.size() == 1) return Parts[0];
+    return std::make_shared<ConcatByteSource>(Parts);
+}
+
 std::string ViewListing(const std::vector<ViewEntry> &Entries) {
     std::string O = "VGVIEW 1\n";
     for (const ViewEntry &E : Entries) {
         if (E.dir) { O += "d\t" + E.path + "\n"; continue; }
         O += "f\t" + E.path + "\t" + Dec(E.size()) + "\t";
         if (E.extents.empty()) O += '-';
-        for (size_t i = 0; i < E.extents.size(); ++i) O += (i ? "," : "") + Dec(E.extents[i].first) + "+" + Dec(E.extents[i].second);
+        for (size_t i = 0; i < E.extents.size(); ++i) O += (i ? "," : "") + std::string(E.written(i) ? "w" : "") + Dec(E.extents[i].first) + "+" + Dec(E.extents[i].second);
+        if (!E.data.empty()) {
+            static const char *Hx = "0123456789abcdef";
+            O += '\t';
+            for (const unsigned char c : E.data) { O += Hx[c >> 4]; O += Hx[c & 15]; }
+        }
         O += "\n";
     }
     return O;
@@ -414,6 +458,7 @@ bool ReadViewListing(const std::string &T, std::vector<ViewEntry> &Out, std::str
         return true;
     };
     size_t Extents = 0;
+    uint64_t Written = 0;
     std::unordered_set<std::string> Dirs;
     for (size_t B = Head.size(); B < T.size();) {
         const size_t E = T.find('\n', B);
@@ -424,24 +469,51 @@ bool ReadViewListing(const std::string &T, std::vector<ViewEntry> &Out, std::str
         for (size_t s = 0;;) { const size_t t = L.find('\t', s); F.push_back(L.substr(s, t == std::string::npos ? std::string::npos : t - s)); if (t == std::string::npos) break; s = t + 1; }
         ViewEntry V;
         if (F.size() == 2 && F[0] == "d") V.dir = true;
-        else if (F.size() == 4 && F[0] == "f") {
+        else if ((F.size() == 4 || F.size() == 5) && F[0] == "f") {
             uint64_t Size = 0, Sum = 0;
             if (!num(F[2], Size)) { Err = "a view listing's size is not a number"; return false; }
+            //its written bytes (a fifth field: lowercase hex, never empty)
+            if (F.size() == 5) {
+                const std::string &H = F[4];
+                if (H.empty() || H.size() % 2 || H.size() / 2 > kViewMaxWritten) { Err = "a view listing's written bytes are malformed"; return false; }
+                if ((Written += H.size() / 2) > kViewMaxWrittenBytes) { Err = "a view listing whose written bytes pass 64 MiB"; return false; }
+                const auto hv = [](char c) { return c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : -1; };
+                V.data.resize(H.size() / 2);
+                for (size_t i = 0; i < V.data.size(); ++i) {
+                    const int h = hv(H[2 * i]), l = hv(H[2 * i + 1]);
+                    if (h < 0 || l < 0) { Err = "a view listing's written bytes are malformed"; return false; }
+                    V.data[i] = (char)(h << 4 | l);
+                }
+            }
+            uint64_t Next = 0;                                      // the written bytes the parts have used, in order
             if (F[3] != "-")
                 for (size_t s = 0;;) {
                     const size_t t = F[3].find(',', s);
-                    const std::string X = F[3].substr(s, t == std::string::npos ? std::string::npos : t - s);
+                    std::string X = F[3].substr(s, t == std::string::npos ? std::string::npos : t - s);
+                    const bool W = !X.empty() && X[0] == 'w';
+                    if (W) X.erase(0, 1);
                     const size_t Pl = X.find('+');
                     uint64_t O = 0, N = 0;
                     if (Pl == std::string::npos || !num(X.substr(0, Pl), O) || !num(X.substr(Pl + 1), N) || N == 0) { Err = "a view listing's extent is malformed"; return false; }
-                    if (O > ContentSize || N > ContentSize - O) { Err = "a view listing's extent lies outside its content"; return false; }
-                    if (!V.extents.empty() && V.extents.back().first + V.extents.back().second == O) { Err = "a view listing's touching extents are not one"; return false; }
+                    const bool Prev = !V.extents.empty(), PrevW = Prev && V.written(V.extents.size() - 1);
+                    if (W) {
+                        //the next of its written bytes, in order, a run with no written part just before it
+                        if (O != Next || N > V.data.size() - Next) { Err = "a view listing's written part is not its next written bytes"; return false; }
+                        if (PrevW) { Err = "a view listing's touching written parts are not one"; return false; }
+                        Next += N;
+                    } else {
+                        if (O > ContentSize || N > ContentSize - O) { Err = "a view listing's extent lies outside its content"; return false; }
+                        if (Prev && !PrevW && V.extents.back().first + V.extents.back().second == O) { Err = "a view listing's touching extents are not one"; return false; }
+                    }
                     if (++Extents > kViewMaxExtents || N > UINT64_MAX - Sum) { Err = "a view listing of too many extents"; return false; }
                     Sum += N;
+                    if (W || !V.fromData.empty()) V.fromData.resize(V.extents.size(), false);
                     V.extents.push_back({O, N});
+                    if (W || !V.fromData.empty()) V.fromData.push_back(W);
                     if (t == std::string::npos) break;
                     s = t + 1;
                 }
+            if (Next != V.data.size()) { Err = "a view listing's written bytes are not all its parts'"; return false; }
             if (Sum != Size) { Err = "a view listing's size is not its extents'"; return false; }
         }
         else { Err = "a view listing's line is malformed"; return false; }

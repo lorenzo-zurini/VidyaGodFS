@@ -171,14 +171,8 @@ bool VfsState::Init(const Spec &S, std::string &Err)
             if (!E.dir)
             {
                 Z1.stored = true;
-                if (E.extents.size() <= 1) Z1.dataOffset = E.extents.empty() ? 0 : E.extents[0].first;
-                else
-                {
-                    std::vector<std::shared_ptr<ByteSource>> Parts;
-                    for (const auto &[O, N] : E.extents) Parts.push_back(std::make_shared<SliceByteSource>(Content, O, N));
-                    Z1.own = std::make_shared<ConcatByteSource>(Parts);
-                    Z1.dataOffset = 0;
-                }
+                if (E.extents.size() <= 1 && E.data.empty()) Z1.dataOffset = E.extents.empty() ? 0 : E.extents[0].first;
+                else { Z1.own = coding::ViewFileBytes(E, Content); Z1.dataOffset = 0; }   // several parts, or bytes the view wrote
             }
             const size_t Sl = E.path.find_last_of('/');
             Z->dirChildren[Sl == std::string::npos ? std::string() : E.path.substr(0, Sl)].insert(Sl == std::string::npos ? E.path : E.path.substr(Sl + 1));

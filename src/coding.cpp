@@ -108,8 +108,8 @@ bool Validate(const Description &D, std::string &Err) {
         if (bad) { Err = "an op naming something the description lacks"; return false; }
     }
     // ISA 10: VIEW mode lists the files in a content (viewmode.h): control flow, registers, arrays and the entry ops only
-    for (const Op &p : D.ops) if (p.op >= OP_ENAME && p.op <= OP_EFIN && (D.isa < 10 || !D.view)) { Err = D.isa < 10 ? "an op newer than the instruction set it names" : "a file-table op in a codec (VIEW mode only)"; return false; }
-    for (const Op &p : D.ops) if (p.op > OP_EFIN && (D.isa < 10 || D.view)) { Err = D.isa < 10 ? "an op newer than the instruction set it names" : "a view runs no coder"; return false; }
+    for (const Op &p : D.ops) if (p.op >= OP_ENAME && p.op <= OP_WTAB && (D.isa < 10 || !D.view)) { Err = D.isa < 10 ? "an op newer than the instruction set it names" : "a file-table op in a codec (VIEW mode only)"; return false; }
+    for (const Op &p : D.ops) if (p.op > OP_WTAB && (D.isa < 10 || D.view)) { Err = D.isa < 10 ? "an op newer than the instruction set it names" : "a view runs no coder"; return false; }
     if (UsesE8(D) && UsesLzma(D)) { Err = "an LZMA stream through an E8 view (the family encodes the real bytes)"; return false; }
     for (const Op &p : D.ops) if (p.op == OP_LZMAOPEN && !LzmaKnob(p.imm)) { Err = "an LZMA stream's knob (dictionary property 0..30, lc + lp at most 4, pb 0..4, fast bytes 5..273, hash bytes 2..4, SDK 0)"; return false; }
     if (D.view) {
@@ -120,10 +120,10 @@ bool Validate(const Description &D, std::string &Err) {
         { Err = "a view has no coder: SHIFT SLOTS WINDOW MAXLEN LEN1SLOT HISTORY TOKEN HUFFS TOKEN_ENTRY mean nothing in it"; return false; }
         for (const Op &p : D.ops) {
             const bool ok = p.op == OP_SET || p.op == OP_STA || p.op == OP_JZ || p.op == OP_JMP || p.op == OP_CALL || p.op == OP_RET ||
-                            p.op == OP_ASSERT || p.op == OP_END || (p.op >= OP_ENAME && p.op <= OP_EFIN);
+                            p.op == OP_ASSERT || p.op == OP_END || (p.op >= OP_ENAME && p.op <= OP_WTAB);
             if (!ok || p.modes || p.flags) { Err = "a view runs no coder: only set sta jz jmp call ret assert end and the entry ops"; return false; }
-            if ((p.op == OP_STA && p.nb >= na) || (p.op == OP_ETAB && p.imm >= nt)) { Err = "an op naming something the description lacks"; return false; }
-            if (p.op == OP_ETAB) for (const uint32_t c : D.tables[p.imm]) if (c > 255) { Err = "a name table holds bytes (0..255)"; return false; }
+            if ((p.op == OP_STA && p.nb >= na) || ((p.op == OP_ETAB || p.op == OP_WTAB) && p.imm >= nt)) { Err = "an op naming something the description lacks"; return false; }
+            if (p.op == OP_ETAB || p.op == OP_WTAB) for (const uint32_t c : D.tables[p.imm]) if (c > 255) { Err = "a table a view writes from holds bytes (0..255)"; return false; }
         }
         for (const Ex &e : D.ex)
             if (e.op == EX_BITPOS || e.op == EX_DLEFT || e.op == EX_INLEFT || e.op == EX_STREAMPOS) { Err = "a view has no stream: bitpos dleft inleft streampos mean nothing in it"; return false; }
@@ -1146,7 +1146,7 @@ struct Machine {
         uint32_t tick = 0, val = 0; const Ins *op_ = nullptr;
         // DIRECT THREADING: every handler ends with its own jump to the next one (computed goto), so the branch predictor
         // learns per-instruction patterns instead of one shared switch. Table order = OpCode order, then the fused ones.
-        static const void *const J[] = { &&L_OP_BIT, &&L_OP_TREE, &&L_OP_RTREE, &&L_OP_DIRECT, &&L_OP_MLIT, &&L_OP_RAW, &&L_OP_HUFF, &&L_OP_BUILD, &&L_OP_STA, &&L_OP_SET, &&L_OP_DEC, &&L_OP_OUTLIT, &&L_OP_OUTCOPY, &&L_OP_HMTF, &&L_OP_HPUSH, &&L_OP_JZ, &&L_OP_JMP, &&L_OP_CALL, &&L_OP_RET, &&L_OP_ASSERT, &&L_OP_FLUSH, &&L_OP_MARK, &&L_OP_END, &&L_OP_HUFFRUN, &&L_OP_BYTERUN, &&L_OP_PREDICT, &&L_OP_RAWBYTES, &&L_OP_E8FRAME, &&L_OP_E8END, &&L_OP_NEAREST, &&L_OP_LZXFOLDER, &&L_OP_LZXEND, &&L_OP_LZXSIZE, &&L_OP_LZXEMIT, &&L_OP_VIEW, &&L_OP_VIEW, &&L_OP_VIEW, &&L_OP_VIEW, &&L_OP_VIEW, &&L_OP_VIEW, &&L_OP_VIEW, &&L_OP_VIEW, &&L_OP_RCSTART, &&L_OP_RCEND, &&L_OP_SLOTRESET, &&L_OP_LZMAOPEN, &&L_OP_LZMAEND, &&L_OP_LZMASIZE, &&L_OP_LZMAEMIT, &&L_F_BITJZ, &&L_F_SETBITJZ, &&L_F_DECN, &&L_F_OFFEND };
+        static const void *const J[] = { &&L_OP_BIT, &&L_OP_TREE, &&L_OP_RTREE, &&L_OP_DIRECT, &&L_OP_MLIT, &&L_OP_RAW, &&L_OP_HUFF, &&L_OP_BUILD, &&L_OP_STA, &&L_OP_SET, &&L_OP_DEC, &&L_OP_OUTLIT, &&L_OP_OUTCOPY, &&L_OP_HMTF, &&L_OP_HPUSH, &&L_OP_JZ, &&L_OP_JMP, &&L_OP_CALL, &&L_OP_RET, &&L_OP_ASSERT, &&L_OP_FLUSH, &&L_OP_MARK, &&L_OP_END, &&L_OP_HUFFRUN, &&L_OP_BYTERUN, &&L_OP_PREDICT, &&L_OP_RAWBYTES, &&L_OP_E8FRAME, &&L_OP_E8END, &&L_OP_NEAREST, &&L_OP_LZXFOLDER, &&L_OP_LZXEND, &&L_OP_LZXSIZE, &&L_OP_LZXEMIT, &&L_OP_VIEW, &&L_OP_VIEW, &&L_OP_VIEW, &&L_OP_VIEW, &&L_OP_VIEW, &&L_OP_VIEW, &&L_OP_VIEW, &&L_OP_VIEW, &&L_OP_VIEW, &&L_OP_VIEW, &&L_OP_RCSTART, &&L_OP_RCEND, &&L_OP_SLOTRESET, &&L_OP_LZMAOPEN, &&L_OP_LZMAEND, &&L_OP_LZMASIZE, &&L_OP_LZMAEMIT, &&L_F_BITJZ, &&L_F_SETBITJZ, &&L_F_DECN, &&L_F_OFFEND };
         static_assert(sizeof(J) / sizeof(J[0]) == F_OFFEND + 1, "dispatch table out of step with the opcodes");
         #define NEXT() do { if (__builtin_expect(!(++tick & 0xFFFF), 0)) { fuel += 0x10000; \
                 if (overBudget() || X.err) { fail(X.err ? "the content does not read" : "a description that works without making progress"); return 0; } X.workMark = X.work; } \

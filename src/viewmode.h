@@ -5,6 +5,7 @@
 #include "coding.h"
 
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <utility>
 #include <vector>
@@ -29,13 +30,22 @@ constexpr size_t kViewMaxCalls = 1024;
 constexpr size_t kViewMaxNameBytes = 64u << 20;  // every name's bytes together
 constexpr size_t kViewMaxPath = 16384;           // a listed path's bytes (4096 built read as UTF-8)
 constexpr size_t kViewMaxPathBytes = 256u << 20; // every path a run keeps (its folders made for ancestors too), together
+constexpr size_t kViewMaxWritten = 16u << 20;    // a file's written bytes (WBYTE WTAB: a cue sheet, a WAV header)
+constexpr size_t kViewMaxWrittenBytes = 64u << 20; // every file's written bytes together
 
 struct ViewEntry {
     std::string path;                                     // UTF-8, '/' between parts; no empty, "." or ".." part
     bool dir = false;
-    std::vector<std::pair<uint64_t, uint64_t>> extents;   // a file's bytes: (offset, length) ranges of the content, in order
+    std::vector<std::pair<uint64_t, uint64_t>> extents;   // a file's bytes: (offset, length) ranges of the content, in order;
+                                                          // a part marked in `fromData`: a range of `data` instead
+    std::string data;                                     // the bytes the view wrote for it (WBYTE WTAB), its parts' in order
+    std::vector<bool> fromData;                           // per part: written (empty: none is)
+    bool written(size_t i) const { return i < fromData.size() && fromData[i]; }
     uint64_t size() const { uint64_t n = 0; for (const auto &e : extents) n += e.second; return n; }
 };
+
+// A listed file's bytes over its content: its parts in order (content ranges, written bytes).
+std::shared_ptr<ByteSource> ViewFileBytes(const ViewEntry &E, const std::shared_ptr<ByteSource> &Content);
 
 // Run a VIEW description over Content. Out: every folder and file, sorted by path (bytewise), a folder for every
 // path's ancestors too. False (Err says why) for a run that is refused: an assert that fails, a name that is not text in
@@ -56,6 +66,8 @@ bool DecodeViewName(uint8_t Names, const std::string &Raw, std::string &Utf8, st
 
 // The canonical listing of a file table (the .vgview file): "VGVIEW 1\n", then one line per entry in path order:
 //   "d\t<path>\n"  or  "f\t<path>\t<size>\t<off>+<len>,<off>+<len>…\n"   (numbers decimal; a file of no bytes: "-")
+// A file with written bytes: its written parts "w<off>+<len>" (offsets into them, in order, none touching the one
+// before), and a fifth field, its written bytes in lowercase hex: "f\t<path>\t<size>\t<parts>\t<hex>\n"
 // Entries must be as RunView gives them (sorted, ancestors present). Paths hold no tab, newline or NUL.
 std::string ViewListing(const std::vector<ViewEntry> &Entries);
 // Read a listing back, refusing anything ViewListing would not write, and any extent past ContentSize (the default:

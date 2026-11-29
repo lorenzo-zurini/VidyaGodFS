@@ -6832,3 +6832,60 @@ TEST(a_description_holds_up_to_256_tables) {
     coding::Description D; std::string err;
     CHECK(!coding::Read(Desc(257), D, err) && err.find("too many TABLES") != std::string::npos);
 }
+
+// A view WRITES bytes of its own into a file (ISA 10: wbyte, wtab), as parts in order with content extents: a cue sheet
+// made from a disc's TOC, a WAV header before a track's samples. The listing carries them (w parts + hex); a listing
+// without them is as before; a mount serves them.
+TEST(a_view_writes_files_of_its_own_bytes) {
+    std::vector<coding::ViewEntry> V;
+    const std::string Tab = R"J(, "TABLES": {"riff": [82, 73, 70, 70], "eol": [13, 10]})J";
+    //a header written, 8 content bytes, then written again: three parts; written runs merge, content extents merge
+    CHECK(ViewRun({ "echar 97", "wtab riff", "wbyte 33", "epart 512 4", "epart 516 4", "wtab eol", "efin",
+                    "echar 98", "wbyte 0", "wbyte 255", "efin", "echar 99", "epart 8 2", "efin", "end" }, 4096, 1ull << 32, Tab, &V).empty());
+    CHECK(V.size() == 3 && V[0].path == "a" && V[0].extents.size() == 3 && V[0].size() == 5 + 8 + 2 && V[0].data == std::string("RIFF!\r\n"));
+    CHECK(V[0].written(0) && !V[0].written(1) && V[0].written(2) && V[0].extents[2].first == 5);
+    CHECK(V[1].data == std::string("\x00\xff", 2) && V[1].extents.size() == 1 && V[2].fromData.empty() && V[2].data.empty());
+    const std::string L = coding::ViewListing(V);
+    CHECK_EQ(L, std::string("VGVIEW 1\nf\ta\t15\tw0+5,512+8,w5+2\t5249464621" "0d0a\nf\tb\t2\tw0+2\t00ff\nf\tc\t2\t8+2\n"));
+    std::vector<coding::ViewEntry> B; std::string Err;
+    CHECK(coding::ReadViewListing(L, B, Err, 4096) && coding::ViewListing(B) == L);
+    //its bytes: the parts in order
+    std::vector<uint8_t> Content(4096, 0); for (size_t i = 0; i < Content.size(); ++i) Content[i] = (uint8_t)(i * 7);
+    auto Src = std::make_shared<MemByteSource>(Content);
+    auto F = coding::ViewFileBytes(B[0], Src);
+    std::string Got(15, '\0'); CHECK(F->size() == 15 && F->preadAll(Got.data(), 15, 0));
+    std::string Want = "RIFF!"; for (int i = 512; i < 520; ++i) Want += (char)Content[(size_t)i]; Want += "\r\n";
+    CHECK(Got == Want);
+    std::string Mid(4, '\0'); CHECK(F->preadAll(Mid.data(), 4, 3) && Mid == Want.substr(3, 4));    // a read across parts
+    //a mount serves them
+    {   TmpDir t;
+        std::ofstream(t / "c.bin", std::ios::binary).write((const char *)Content.data(), (std::streamsize)Content.size());
+        std::ofstream(t / "c.vgview", std::ios::binary) << L;
+        const std::string spec = std::string(R"J({"mountpoint":"/m","readonly":true,"layers":[{"type":"file","source":")J") + t.str("c.bin")
+            + R"J(","target":"","cid":"bafyc","bytesOnly":true},{"type":"view","source":")J" + t.str("c.vgview") + R"J(","bases":["bafyc"],"target":"V","cid":"bafyv"}]})J";
+        Spec sp; CHECK(ParseSpecText(spec, sp, Err)); VfsState S; CHECK(S.Init(sp, Err));
+        CHECK_EQ(readAll(S, "V/a", 15), Want);
+        CHECK_EQ(readAll(S, "V/b", 2), std::string("\x00\xff", 2));
+        CHECK_EQ(readAll(S, "V/c", 2), std::string((const char *)Content.data() + 8, 2));
+    }
+    //refused: a written byte over 255, a table of non-bytes, too much written
+    CHECK(Has(ViewRun({ "echar 97", "wbyte 256", "efin", "end" }), "a written byte over 255"));
+    CHECK(Has(ViewRun({ "echar 97", "wtab big", "efin", "end" }, 4096, 1ull << 32, R"J(, "TABLES": {"big": [300]})J"), "holds bytes"));
+    CHECK(Has(ViewRun({ "echar 97", "wbyte 1", "end" }), "unfinished"));
+    { const auto E = ViewRun({ "echar 97", "@l", "wbyte 1", "jmp @l" }, 4096, 1ull << 30); CHECK(Has(E, "16 MiB")); if (!Has(E, "16 MiB")) std::cerr << "  " << E << "\n"; }
+    //listings a run never writes are refused
+    for (const char *Bad : { "VGVIEW 1\nf\ta\t2\tw0+2\n",                    // written parts, no bytes
+                             "VGVIEW 1\nf\ta\t2\t0+2\t00ff\n",               // bytes, no written part
+                             "VGVIEW 1\nf\ta\t2\tw0+2\t00FF\n",              // upper case
+                             "VGVIEW 1\nf\ta\t2\tw0+2\t00f\n",               // half a byte
+                             "VGVIEW 1\nf\ta\t2\tw0+1,w1+1\t00ff\n",         // touching written parts
+                             "VGVIEW 1\nf\ta\t2\tw1+1,w0+1\t00ff\n",         // out of order
+                             "VGVIEW 1\nf\ta\t3\tw0+1,8+1,w0+1\t00ff\n",     // a written byte used twice
+                             "VGVIEW 1\nf\ta\t1\tw0+1\t00ff\n",              // a written byte unused
+                             "VGVIEW 1\nf\ta\t2\tw0+2\t\n",                  // an empty fifth field
+                             "VGVIEW 1\nf\ta\t2\tw00+2\t00ff\n" })           // a number not canonical
+    { std::vector<coding::ViewEntry> X; std::string E; CHECK(!coding::ReadViewListing(Bad, X, E, 4096)); }
+    //a content extent between written parts may touch the content extent before only through them
+    { std::vector<coding::ViewEntry> X; std::string E;
+      CHECK(coding::ReadViewListing("VGVIEW 1\nf\ta\t5\t8+2,w0+1,10+2\t61\n", X, E, 4096) && X[0].size() == 5); }
+}
