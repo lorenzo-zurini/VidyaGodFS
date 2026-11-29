@@ -195,6 +195,7 @@ bool Print(const Description &D, std::string &Out, std::string &Err, const TextN
     }
     else field("CODER", D.coder == kBits ? "\"BITS\"" : D.coder == kBits16M ? "\"BITS16M\"" : "\"RANGE\"");
     if (D.sides) field("SIDES", std::to_string(D.sides));
+    if (D.width != 32) field("WIDTH", std::to_string(D.width));
     if (!D.swap16.empty()) {
         std::string v = "[";
         for (size_t k = 0; k < D.swap16.size(); ++k) v += (k ? ", [" : "[") + std::to_string(D.swap16[k].first) + ", " + std::to_string(D.swap16[k].second) + "]";
@@ -474,7 +475,7 @@ bool Read(const std::string &Text, Description &Out, std::string &Err, TextNames
     Reader R{D};
     auto bad = [&](const std::string &m) { Err = m; return false; };
     static const std::vector<std::string> known = {"NAME", "ISA", "MODE", "NAMES", "CODER", "SHIFT", "SLOTS", "WINDOW", "MAXLEN", "LEN1SLOT", "HISTORY",
-                                                   "TOKEN", "REGISTERS", "TABLES", "ARRAYS", "HUFFS", "ENTRY", "TOKEN_ENTRY", "CODE", "SIDES", "SWAP16"};
+                                                   "TOKEN", "REGISTERS", "TABLES", "ARRAYS", "HUFFS", "ENTRY", "TOKEN_ENTRY", "CODE", "SIDES", "SWAP16", "WIDTH"};
     for (auto it = J.begin(); it != J.end(); ++it)
         if (std::find(known.begin(), known.end(), it.key()) == known.end()) return bad("an unknown description field: " + it.key());
     uint32_t v = 0;
@@ -501,6 +502,7 @@ bool Read(const std::string &Text, Description &Out, std::string &Err, TextNames
         return true;
     };
     { uint32_t n = 0; if (!num("SIDES", n, kMaxSides)) return false; D.sides = (uint8_t)n; }
+    { uint32_t n = 32; if (J.contains("WIDTH") && !num("WIDTH", n, 64)) return false; if (n != 32 && n != 64) return bad("WIDTH is 32 or 64"); D.width = (uint8_t)n; }
     if (J.contains("SWAP16")) {                        // ISA 10: [[at, n], …] stream regions the coder reads byte-pair swapped
         if (!J["SWAP16"].is_array() || J["SWAP16"].empty() || J["SWAP16"].size() > 16) return bad("SWAP16 is a list of [at, n] regions (1 to 16)");
         for (const auto &R : J["SWAP16"]) {

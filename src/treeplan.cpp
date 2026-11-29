@@ -82,7 +82,7 @@ TreePlan PlanTree(const Spec &S, const std::vector<bool> &Failed)
                 else if (!Rebuilds(It->second) && Why.empty()) Why = "it names " + C + ", the delta " + Name(S.layers[It->second]) + " that cannot rebuild";
             }
         }
-        for (const std::string &C : S.layers[D].sides)       // a coded stream's side inputs: bytes, as its content
+        if (S.layers[D].type == LayerType::Coded) for (const std::string &C : S.layers[D].sides)   // a coded stream's side inputs: bytes, as its content (a view's are names only)
         {
             const auto It = Carrier.find(C);
             if (It == Carrier.end()) { if (Why.empty()) Why = "its side input " + C + " is on no zip, delta or file here"; continue; }
@@ -106,13 +106,18 @@ TreePlan PlanTree(const Spec &S, const std::vector<bool> &Failed)
     //hides that file's own bases. Passed down the names, once per file: a chain of a thousand versions is a thousand
     //steps, not a million. Per CID: place -> the highest layer whose placements beneath it are hidden there.
     //Who names each CID as a base: deltas and trees hide what they name at their places; coded streams and views pass
-    //on what hides THEM (a disc's containers, read through the disc image's delta, the CD sectors' coded stream and the
+    //on what hides THEM, to their bases and side inputs (a disc's containers, read through the disc image's delta, the CD sectors' coded stream and the
     //view a tree reads, are hidden under that tree's place: a file the install needs is the tree's own entry)
     std::unordered_map<std::string, std::vector<size_t>> NamedBy;   // CID -> the layers naming it as a base
     for (size_t D = 0; D < N; ++D)
         if ((S.layers[D].type == LayerType::Delta || S.layers[D].type == LayerType::Tree || S.layers[D].type == LayerType::Coded ||
              S.layers[D].type == LayerType::View) && !P.broken[D])
+        {
             for (const std::string &C : S.layers[D].bases) NamedBy[C].push_back(D);
+            //its side inputs too (a header, an InstallShield volume): read only to make its bytes or listing, so wherever it
+            //is hidden they are (a view's sides never take its content's narrow rule)
+            for (const std::string &C : S.layers[D].sides) NamedBy[C].push_back(D);
+        }
     const auto Hides = [&](size_t D) { return S.layers[D].type == LayerType::Delta || S.layers[D].type == LayerType::Tree; };
     std::unordered_map<std::string, std::map<std::string, size_t>> Down;
     std::unordered_set<std::string> Passed;
@@ -139,7 +144,8 @@ TreePlan PlanTree(const Spec &S, const std::vector<bool> &Failed)
         if (const auto It = NamedBy.find(S.layers[L].cid); It != NamedBy.end())
             for (size_t D : It->second)
             {
-                if (S.layers[D].type == LayerType::View) continue;
+                if (S.layers[D].type == LayerType::View &&
+                    std::find(S.layers[D].bases.begin(), S.layers[D].bases.end(), S.layers[L].cid) != S.layers[D].bases.end()) continue;   // (its content: below)
                 if (Hides(D)) for (const auto &M : P.mounts[D]) Add(M.second, D);
                 if (!S.layers[D].cid.empty()) for (const auto &[Place, Upto] : std::map<std::string, size_t>(DownOf(S.layers[D].cid))) Add(Place, Upto);
             }

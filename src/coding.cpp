@@ -137,6 +137,7 @@ bool Validate(const Description &D, std::string &Err) {
             if (k + 1 < D.swap16.size() && (n == 0xFFFFFFFFu || (uint64_t)a + n > D.swap16[k + 1].first)) { Err = "SWAP16 regions in order and apart"; return false; }
         }
     }
+    if ((D.width != 32 && D.width != 64) || (D.width == 64 && (D.isa < 10 || D.view))) { Err = D.width != 32 && D.width != 64 ? "WIDTH is 32 or 64" : D.view ? "a view's registers are 64 bits already (WIDTH is a codec's)" : "WIDTH is ISA 10"; return false; }
     if (D.sides > kMaxSides || (D.sides && D.isa < 10)) { Err = D.sides > kMaxSides ? "a description reads at most 16 side inputs" : "SIDES is ISA 10"; return false; }
     for (const Ex &e : D.ex) {
         if ((e.op == EX_TABLE && e.imm >= nt) || (e.op == EX_ARR && e.imm >= na)) { Err = "an expression naming something the description lacks"; return false; }
@@ -148,6 +149,7 @@ bool Validate(const Description &D, std::string &Err) {
 
 // ================================================================================================ the machine
 uint64_t WorkPerByte(uint8_t Family, uint32_t Knob);
+uint64_t MaxContent(const Description &D);
 uint64_t MaxWorkPerByte(const Description &D);
 namespace {
 
@@ -160,13 +162,18 @@ enum : uint8_t { M_ADD, M_ADDI, M_SUB, M_SUBI, M_RSUBI, M_MUL, M_MULI, M_SHL, M_
                  M_LT, M_LTI, M_EQ, M_EQI, M_NE, M_NEI, M_GE, M_GEI, M_LDI, M_COPY,
                  M_BYTE, M_TABLE, M_ARR, M_LOG2, M_BITPOS, M_DLEFT, M_XLEFT, M_INLEFT, M_SPOS, M_U16, M_U32, M_U16BE, M_U32BE,
                  M_DIV, M_DIVI, M_MOD, M_MODI, M_SBYTE, M_SU16, M_SU32, M_SLEN };
-struct Mu { uint8_t c; uint16_t d, a, b; uint32_t imm; };
+//A register's or an expression's value: 64 bits, kept within the description's WIDTH (22.15: 32 unless it says 64) by a mask
+//on every result, so a 32-bit description computes exactly as on 32-bit registers (arithmetic mod 2^32)
+using Val = uint64_t;
+inline Val WidthMask(const Description &D) { return D.width == 64 ? ~Val(0) : Val(0xFFFFFFFFu); }
+inline Val Log2Slot(Val a) { if (a < 4) return a; const unsigned z = 63u - (unsigned)__builtin_clzll(a); return 2 * (Val)z + ((a >> (z - 1)) & 1); }
+struct Mu { uint8_t c; uint16_t d, a, b; Val imm; };
 // An operand resolved once: a constant, a register, an AFFINE form (a constant plus up to four terms, each
 // ((src >> rs) & mask) << ls times mul, src a register or the content byte at a register + offset: what nearly every
 // slot index and length of a description is), or a run of micro-ops whose value ends in v[r].
-struct Term { uint8_t byte = 0, rs = 0, ls = 0; uint16_t reg = 0; uint32_t off = 0, mask = 0xFFFFFFFFu, mul = 1; };   // byte: 0 register, 1 content byte at register + off, 2 table off [register]
-struct Affine { uint32_t c0 = 0; uint8_t n = 0; Term t[4]; };
-struct Opnd { uint8_t k = 0; uint16_t r = 0; uint32_t a = 0, n = 0; };   // k: 0 constant a, 1 register r, 2 micro-ops, 3 affine a,
+struct Term { uint8_t byte = 0, rs = 0, ls = 0; uint16_t reg = 0; Val off = 0, mask = ~Val(0), mul = 1; };   // byte: 0 register, 1 content byte at register + off, 2 table off [register]
+struct Affine { Val c0 = 0; uint8_t n = 0; Term t[4]; };
+struct Opnd { uint8_t k = 0; uint16_t r = 0; Val a = 0; uint32_t n = 0; };   // k: 0 constant a, 1 register r, 2 micro-ops, 3 affine a,
                                                                            // 4 register r compared (n: EX_EQ/NE/LT/GE) with a, 5 table a [register r]
 // Fused instructions (a mode's program only; checkpoints keep original op numbers, so records never see them).
 enum : uint8_t { F_BITJZ = OP_COUNT, F_SETBITJZ, F_DECN, F_OFFEND };
@@ -174,10 +181,11 @@ struct Ins { uint8_t op = 0, flags = 0, nb = 0, tgt = 0; Opnd x, v, m; uint32_t 
 // A mode's program: only the ops that run in it, targets remapped, operands resolved, common patterns fused.
 struct Prog { std::vector<Ins> ins; std::vector<uint32_t> from; };   // from: original op -> the first instruction at or after it
 struct Spec {
-    std::vector<Mu> mu; std::vector<uint32_t> start, len; std::vector<uint16_t> res; std::vector<uint8_t> isConst; std::vector<uint32_t> cval;
+    std::vector<Mu> mu; std::vector<uint32_t> start, len; std::vector<uint16_t> res; std::vector<uint8_t> isConst; std::vector<Val> cval;
+    Val wm; unsigned wbits;                            // the description's WIDTH: its mask, its bits
     std::vector<uint16_t> skip[8];                     // per mode: the first op at or after pc that runs in it
     bool ok = true;                                    // false: the compiled form would be too large (a hostile description)
-    explicit Spec(const Description &D) {
+    explicit Spec(const Description &D) : wm(WidthMask(D)), wbits(D.width == 64 ? 64u : 32u) {
         const size_t n = D.ex.size();
         start.assign(n, 0); len.assign(n, 0); res.assign(n, 0); isConst.assign(n, 0); cval.assign(n, 0);
         // fold: a node is constant when its children are (and it reads nothing but them)
@@ -185,14 +193,14 @@ struct Spec {
             const Ex &e = D.ex[i];
             if (e.op == EX_CONST) { isConst[i] = 1; cval[i] = e.imm; continue; }
             if (BinaryEx(e.op) && isConst[e.a] && isConst[e.b] && !(DivEx(e.op) && cval[e.b] == 0)) {   // (÷0: refused when it runs)
-                const uint32_t a = cval[e.a], b = cval[e.b]; uint32_t r = 0;
-                switch (e.op) { case EX_ADD: r = a + b; break; case EX_SUB: r = a - b; break; case EX_MUL: r = a * b; break; case EX_SHL: r = b >= 32 ? 0 : a << b; break;
-                case EX_SHR: r = b >= 32 ? 0 : a >> b; break; case EX_AND: r = a & b; break; case EX_OR: r = a | b; break; case EX_XOR: r = a ^ b; break;
+                const Val a = cval[e.a], b = cval[e.b]; Val r = 0;
+                switch (e.op) { case EX_ADD: r = a + b; break; case EX_SUB: r = a - b; break; case EX_MUL: r = a * b; break; case EX_SHL: r = b >= wbits ? 0 : a << b; break;
+                case EX_SHR: r = b >= wbits ? 0 : a >> b; break; case EX_AND: r = a & b; break; case EX_OR: r = a | b; break; case EX_XOR: r = a ^ b; break;
                 case EX_LT: r = a < b; break; case EX_EQ: r = a == b; break; case EX_NE: r = a != b; break; case EX_GE: r = a >= b; break;
                 case EX_DIV: r = a / b; break; case EX_MOD: r = a % b; break; }
-                isConst[i] = 1; cval[i] = r; continue;
+                isConst[i] = 1; cval[i] = r & wm; continue;
             }
-            if (e.op == EX_LOG2SLOT && isConst[e.a]) { const uint32_t a = cval[e.a]; isConst[i] = 1; cval[i] = a < 4 ? a : 2 * (31 - (uint32_t)__builtin_clz(a)) + ((a >> (30 - __builtin_clz(a))) & 1); continue; }
+            if (e.op == EX_LOG2SLOT && isConst[e.a]) { isConst[i] = 1; cval[i] = Log2Slot(cval[e.a]); continue; }
         }
         // where a node's value lives: a register (for EX_REG) or its own slot
         auto loc = [&](size_t i) -> uint16_t { return D.ex[i].op == EX_REG ? (uint16_t)D.ex[i].imm : (uint16_t)(kRegs + i); };
@@ -260,20 +268,20 @@ struct Spec {
             f = a; f.c0 += b.c0; for (int k = 0; k < b.n; ++k) f.t[f.n++] = b.t[k]; return true;
         case EX_SUB:
             if (!affine(D, e.a, a, depth + 1) || !affine(D, e.b, b, depth + 1) || a.n + b.n > 4) return false;
-            f = a; f.c0 -= b.c0; for (int k = 0; k < b.n; ++k) { Term t = b.t[k]; t.mul = 0u - t.mul; f.t[f.n++] = t; } return true;
+            f = a; f.c0 -= b.c0; for (int k = 0; k < b.n; ++k) { Term t = b.t[k]; t.mul = Val(0) - t.mul; f.t[f.n++] = t; } return true;
         case EX_MUL: case EX_SHL: {
             uint16_t x = e.a, c = e.b; if (e.op == EX_MUL && isConst[e.a] && !isConst[e.b]) { x = e.b; c = e.a; }
             if (!isConst[c] || !affine(D, x, f, depth + 1)) return false;
-            const uint32_t k = e.op == EX_MUL ? cval[c] : (cval[c] >= 32 ? 0 : 1u << cval[c]);
+            const Val k = e.op == EX_MUL ? cval[c] : (cval[c] >= wbits ? 0 : Val(1) << cval[c]);
             f.c0 *= k; for (int q = 0; q < f.n; ++q) f.t[q].mul *= k; return true; }
         case EX_AND:
             if (!isConst[e.b] || !affine(D, e.a, f, depth + 1) || !single(f) || f.t[0].ls || f.t[0].mul != 1) return false;
             f.t[0].mask &= cval[e.b]; return true;
         case EX_SHR:
-            if (!isConst[e.b] || cval[e.b] >= 32 || !affine(D, e.a, f, depth + 1) || !single(f) || f.t[0].ls || f.t[0].mul != 1 || f.t[0].rs + cval[e.b] >= 32) return false;
+            if (!isConst[e.b] || cval[e.b] >= wbits || !affine(D, e.a, f, depth + 1) || !single(f) || f.t[0].ls || f.t[0].mul != 1 || f.t[0].rs + cval[e.b] >= wbits) return false;
             f.t[0].rs = (uint8_t)(f.t[0].rs + cval[e.b]); f.t[0].mask >>= cval[e.b]; return true;
         case EX_BYTE:
-            if (!affine(D, e.a, a, depth + 1) || a.n != 1 || a.t[0].byte || a.t[0].rs || a.t[0].ls || a.t[0].mask != 0xFFFFFFFFu || a.t[0].mul != 1) return false;
+            if (!affine(D, e.a, a, depth + 1) || a.n != 1 || a.t[0].byte || a.t[0].rs || a.t[0].ls || a.t[0].mask != ~Val(0) || a.t[0].mul != 1) return false;
             f = Affine(); f.n = 1; f.t[0].byte = 1; f.t[0].reg = a.t[0].reg; f.t[0].off = a.c0; return true;
         case EX_TABLE:
             if (D.ex[e.a].op != EX_REG) return false;
@@ -460,7 +468,7 @@ struct Content {
     // n content bytes from i appended to `out` in one go: a copy run passes straight through to the layer below (a delta
     // underneath composes its own chain into one map), never byte by byte
     bool copyTo(std::vector<uint8_t> &out, uint64_t i, uint32_t n) {
-        if (i + n > size) return false;
+        if (i > size || n > size - i) return false;
         if (mem) { out.insert(out.end(), mem + i, mem + i + n); return true; }
         if ((i < lo || i + n > hi) && n <= (32u << 10)) { refill(i, n); if (err) return false; }   // a short run slides the window (one read below, not one per run)
         if (i >= lo && i + n <= hi) { out.insert(out.end(), buf.data() + (i - lo), buf.data() + (i - lo) + n); return true; }
@@ -494,7 +502,7 @@ struct CopyRun { uint64_t at = 0, from = 0, pool = 0; uint32_t n = 0; };
 using Seqs = std::shared_ptr<const std::vector<Lz4Seq>>;
 struct PredictCache {
     struct E { Seqs seqs; bool ready = false; uint64_t used = 0; };
-    std::mutex mu; std::condition_variable cv; std::map<std::tuple<uint32_t, uint32_t, uint32_t>, E> m; uint64_t clock = 0;
+    std::mutex mu; std::condition_variable cv; std::map<std::tuple<uint64_t, uint64_t, uint32_t>, E> m; uint64_t clock = 0;
     //the whole stream's parse work, every segment's together (a record of many tiny segments gets no allowance per
     //segment): 128 steps a byte of the stream and its content, plus two of the largest blocks. Each DISTINCT block is
     //charged once, by its first parse: parsing it again (its parse evicted, a segment decoded again) is reading, which
@@ -540,17 +548,17 @@ struct PredictCache {
         auto it = zfurthest.find({Lo, Hi, K});
         if (it != zfurthest.end()) it->second = std::max(it->second, R); else if (zfurthest.size() < (1u << 20)) zfurthest[{Lo, Hi, K}] = R;
     }
-    std::set<std::tuple<uint32_t, uint32_t, uint32_t>> charged;     // (guarded by mu)
-    bool isCharged(uint32_t Lo, uint32_t Hi, uint32_t Att) { std::lock_guard<std::mutex> l(mu); return charged.count({Lo, Hi, Att}) > 0; }
+    std::set<std::tuple<uint64_t, uint64_t, uint32_t>> charged;     // (guarded by mu)
+    bool isCharged(uint64_t Lo, uint64_t Hi, uint32_t Att) { std::lock_guard<std::mutex> l(mu); return charged.count({Lo, Hi, Att}) > 0; }
     //(a million blocks at most are remembered: a real stream has thousands; past that every parse is charged again)
-    void charge(uint32_t Lo, uint32_t Hi, uint32_t Att, uint64_t S) {
+    void charge(uint64_t Lo, uint64_t Hi, uint32_t Att, uint64_t S) {
         std::lock_guard<std::mutex> l(mu);
         if (charged.count({Lo, Hi, Att})) return;
         steps += S;
         if (charged.size() < (1u << 20)) charged.insert({Lo, Hi, Att});
     }
     // the block [Lo, Hi)'s parse, made by `Make` here if no machine has it or is making it
-    template <class F> Seqs get(uint32_t Lo, uint32_t Hi, uint32_t Att, F &&Make) {
+    template <class F> Seqs get(uint64_t Lo, uint64_t Hi, uint32_t Att, F &&Make) {
         const auto k = std::make_tuple(Lo, Hi, Att);
         std::unique_lock<std::mutex> l(mu);
         for (;;) {
@@ -582,9 +590,10 @@ struct Machine {
     const Description &D; const Spec &S; int mode;
     const char *why = nullptr;
     int failOp = -1;                               // the description's op that refused (an assert), for the message
-    std::vector<uint32_t> v;                       // registers, then one value per expression
+    std::vector<Val> v;                            // registers, then one value per expression (within the WIDTH: wm)
     std::vector<uint16_t> slot;
-    std::vector<std::vector<uint32_t>> arr;
+    std::vector<std::vector<Val>> arr;
+    Val wm = 0xFFFFFFFFu;
     Huff hf[kMaxHuff];
     std::vector<uint8_t> hlens[kMaxHuff];           // the lengths each code was built from (checkpoints keep them)
     // range coder
@@ -831,7 +840,7 @@ struct Machine {
     uint32_t nearest(uint64_t at, uint32_t len, uint64_t lo, uint32_t maxd) {
         if (len < 2 || at <= lo || maxd == 0) return kNoPrediction;
         const uint64_t have = mode == kDecode ? X.cap : X.size;
-        if (at + len > have) return kNoPrediction;
+        if (at > have || len > have - at) return kNoPrediction;
         uint64_t ring64 = 1; while (ring64 < (uint64_t)maxd + 1) ring64 <<= 1;   // (maxd <= WINDOW <= 2^25: Validate)
         if (ring64 > (1u << 26)) return kNoPrediction;
         const uint32_t ring = (uint32_t)ring64;
@@ -876,59 +885,64 @@ struct Machine {
         X.wAt = UINT64_MAX; X.wEnd = 0; X.wcur = nullptr; X.wcache.clear(); X.wbytes = 0;
     }
     std::map<std::tuple<uint64_t, uint64_t, uint32_t>, std::unique_ptr<ZlibParser>> zown;   // this machine's zlib parses (2 at most)
-    uint64_t progress() const { return (uint64_t)(out ? out->size() + copied : 0) + place() + std::min<uint64_t>(ip, inn) + std::min<uint64_t>(bipos >> 3, inn); }   // (reads past the stream's end are no progress)
+    uint64_t progress() const { return (uint64_t)(out ? out->size() + copied : 0) + std::min<uint64_t>(place(), mode == kDecode ? X.cap : X.size) + std::min<uint64_t>(ip, inn) + std::min<uint64_t>(bipos >> 3, inn); }   // (reads past the stream's end are no progress)
     uint64_t stopAt = UINT64_MAX;                   // CODE: pause at a MARK once this much output exists
     uint64_t maxCache = UINT64_MAX;                 // a restored range coder may hold back at most this many bytes
     // PREDICT (ISA 5): off in a PLAIN run (its record never takes a prediction) and in PRICE; DECODE predicts only once
     // the whole content is there (a mint's second pass: the parse of a block reads all of it)
     bool noPredict = false, wholeContent = false;
-    std::shared_ptr<PredictCache> pcache; Seqs pseqs; uint32_t plo = 0, phi = 0, patt = 0; uint64_t psteps = 0;
+    std::shared_ptr<PredictCache> pcache; Seqs pseqs; uint64_t plo = 0, phi = 0; uint32_t patt = 0; uint64_t psteps = 0;
     bool predictedAny = false;                     // a token was predicted (a mint whose family never predicts mints plain)
 
     Machine(const Description &d, const Spec &s, int m) : D(d), S(s), mode(m) {
         v.assign(kRegs + D.ex.size(), 0); slot.assign(D.nslots, 1024);
         rcGuard = UsesRcSegments(D); rcOpen = D.coder == kRange;
-        arr = D.arrays; for (auto &h : hf) h.nsym = 0;
+        wm = WidthMask(D);
+        arr.resize(D.arrays.size()); for (size_t k = 0; k < D.arrays.size(); ++k) arr[k].assign(D.arrays[k].begin(), D.arrays[k].end());
+        for (auto &h : hf) h.nsym = 0;
     }
     bool fail(const char *m) { if (!why) why = m; return false; }
 
-    uint32_t &reg(int i) { return v[(size_t)i]; }
-    uint32_t place() const { return v[kRegPlace]; }
+    //an operand an op takes as 32 bits (a slot, a count, a bit number, a length, a distance): a WIDTH 64 value past 32 bits
+    //REFUSES the run (and reads as 0xFFFFFFFF, which every range check refuses too: never a wrapped value that passes one)
+    uint32_t c32(Val x) { if (__builtin_expect(x > 0xFFFFFFFFu, 0)) { fail("a value over 32 bits where its op takes 32"); return 0xFFFFFFFFu; } return (uint32_t)x; }
+    Val &reg(int i) { return v[(size_t)i]; }
+    Val place() const { return v[kRegPlace]; }
 
     // ---- expressions: the compiled micro-ops
-    template <int M> __attribute__((always_inline)) uint32_t term(const Term &t) {
-        uint32_t x = v[t.reg];
-        if (t.byte == 1) { const uint32_t a = x + t.off; x = M == kDecode ? (a < place() && a < X.cap ? X.w[a] : 0) : X.at(a); }
+    template <int M> __attribute__((always_inline)) Val term(const Term &t) {
+        Val x = v[t.reg];
+        if (t.byte == 1) { const Val a = (x + t.off) & wm; x = M == kDecode ? (a < place() && a < X.cap ? X.w[a] : 0) : X.at(a); }
         else if (t.byte == 2) { const auto &tb = D.tables[t.off]; if (__builtin_expect(x >= tb.size(), 0)) { fail("a table read out of range"); return 0; } x = tb[x]; }
         return (((x >> t.rs) & t.mask) << t.ls) * t.mul;
     }
-    template <int M> __attribute__((always_inline)) uint32_t opnd(const Opnd &q) {
+    template <int M> __attribute__((always_inline)) Val opnd(const Opnd &q) {
         switch (q.k) {
         case 0: return q.a;
         case 1: return v[q.r];
-        case 3: { const Affine &f = S.aff[q.a]; uint32_t r = f.c0 + term<M>(f.t[0]);
+        case 3: { const Affine &f = S.aff[(size_t)q.a]; Val r = f.c0 + term<M>(f.t[0]);
             if (f.n > 1) { r += term<M>(f.t[1]); for (int k = 2; k < f.n; ++k) r += term<M>(f.t[k]); }
-            return r; }
-        case 4: { const uint32_t x = v[q.r]; return q.n == EX_EQ ? x == q.a : q.n == EX_NE ? x != q.a : q.n == EX_LT ? x < q.a : x >= q.a; }
-        case 5: { const auto &t = D.tables[q.a]; const uint32_t i = v[q.r]; if (__builtin_expect(i >= t.size(), 0)) { fail("a table read out of range"); return 0; } return t[i]; }
-        default: return evRange<M>(q.a, q.n, q.r);
+            return r & wm; }
+        case 4: { const Val x = v[q.r]; return q.n == EX_EQ ? x == q.a : q.n == EX_NE ? x != q.a : q.n == EX_LT ? x < q.a : x >= q.a; }
+        case 5: { const auto &t = D.tables[(size_t)q.a]; const Val i = v[q.r]; if (__builtin_expect(i >= t.size(), 0)) { fail("a table read out of range"); return 0; } return t[i]; }
+        default: return evRange<M>((uint32_t)q.a, q.n, q.r);
         }
     }
-    template <int M> __attribute__((always_inline)) uint32_t evT(uint16_t r) {
+    template <int M> __attribute__((always_inline)) Val evT(uint16_t r) {
         if (S.isConst[r]) return S.cval[r];
         return evRange<M>(S.start[r], S.len[r], S.res[r]);
     }
-    template <int M> uint32_t evRange(uint32_t start, uint32_t len, uint16_t res) {
+    template <int M> Val evRange(uint32_t start, uint32_t len, uint16_t res) {
         const Mu *m = S.mu.data() + start, *e = m + len;
-        uint32_t *x = v.data();
+        Val *x = v.data(); const Val W = wm; const Val B = S.wbits;
         for (; m < e; ++m) {
-            uint32_t &o = x[m->d];
+            Val &o = x[m->d];
             switch (m->c) {
-            case M_ADD: o = x[m->a] + x[m->b]; break;    case M_ADDI: o = x[m->a] + m->imm; break;
-            case M_SUB: o = x[m->a] - x[m->b]; break;    case M_SUBI: o = x[m->a] - m->imm; break; case M_RSUBI: o = m->imm - x[m->a]; break;
-            case M_MUL: o = x[m->a] * x[m->b]; break;    case M_MULI: o = x[m->a] * m->imm; break;
-            case M_SHL: { const uint32_t s = x[m->b]; o = s >= 32 ? 0 : x[m->a] << s; break; } case M_SHLI: o = m->imm >= 32 ? 0 : x[m->a] << m->imm; break;
-            case M_SHR: { const uint32_t s = x[m->b]; o = s >= 32 ? 0 : x[m->a] >> s; break; } case M_SHRI: o = m->imm >= 32 ? 0 : x[m->a] >> m->imm; break;
+            case M_ADD: o = (x[m->a] + x[m->b]) & W; break;    case M_ADDI: o = (x[m->a] + m->imm) & W; break;
+            case M_SUB: o = (x[m->a] - x[m->b]) & W; break;    case M_SUBI: o = (x[m->a] - m->imm) & W; break; case M_RSUBI: o = (m->imm - x[m->a]) & W; break;
+            case M_MUL: o = (x[m->a] * x[m->b]) & W; break;    case M_MULI: o = (x[m->a] * m->imm) & W; break;
+            case M_SHL: { const Val s = x[m->b]; o = s >= B ? 0 : (x[m->a] << s) & W; break; } case M_SHLI: o = m->imm >= B ? 0 : (x[m->a] << m->imm) & W; break;
+            case M_SHR: { const Val s = x[m->b]; o = s >= B ? 0 : x[m->a] >> s; break; } case M_SHRI: o = m->imm >= B ? 0 : x[m->a] >> m->imm; break;
             case M_AND: o = x[m->a] & x[m->b]; break;    case M_ANDI: o = x[m->a] & m->imm; break;
             case M_OR: o = x[m->a] | x[m->b]; break;     case M_ORI: o = x[m->a] | m->imm; break;
             case M_XOR: o = x[m->a] ^ x[m->b]; break;    case M_XORI: o = x[m->a] ^ m->imm; break;
@@ -937,45 +951,46 @@ struct Machine {
             case M_NE: o = x[m->a] != x[m->b]; break;    case M_NEI: o = x[m->a] != m->imm; break;
             case M_GE: o = x[m->a] >= x[m->b]; break;    case M_GEI: o = x[m->a] >= m->imm; break;
             case M_LDI: o = m->imm; break;
-            case M_DIV: case M_MOD: { const uint32_t b = x[m->b]; if (!b) { fail("a division by zero"); o = 0; } else o = m->c == M_DIV ? x[m->a] / b : x[m->a] % b; break; }
+            case M_DIV: case M_MOD: { const Val b = x[m->b]; if (!b) { fail("a division by zero"); o = 0; } else o = m->c == M_DIV ? x[m->a] / b : x[m->a] % b; break; }
             case M_DIVI: case M_MODI: if (!m->imm) { fail("a division by zero"); o = 0; } else o = m->c == M_DIVI ? x[m->a] / m->imm : x[m->a] % m->imm; break;
             case M_COPY: o = x[m->a]; break;
-            case M_BYTE: { const uint32_t a = x[m->a]; o = M == kDecode ? (a < place() && a < X.cap ? X.w[a] : 0) : X.at(a); break; }
+            case M_BYTE: { const Val a = x[m->a]; o = M == kDecode ? (a < place() && a < X.cap ? X.w[a] : 0) : X.at(a); break; }
             case M_U16: case M_U32: case M_U16BE: case M_U32BE: {        // (each byte read as M_BYTE reads one)
-                const uint32_t a = x[m->a]; const int n = m->c == M_U16 || m->c == M_U16BE ? 2 : 4; const bool be = m->c == M_U16BE || m->c == M_U32BE;
-                o = 0;
+                const Val a = x[m->a]; const int n = m->c == M_U16 || m->c == M_U16BE ? 2 : 4; const bool be = m->c == M_U16BE || m->c == M_U32BE;
+                Val r = 0;
                 for (int k = 0; k < n; ++k) {
-                    const uint64_t q = (uint64_t)a + (uint64_t)k; uint32_t b = 0;
-                    if (q <= 0xFFFFFFFFu) b = M == kDecode ? (q < place() && q < X.cap ? X.w[q] : 0) : X.at(q);
-                    o |= b << (be ? 8 * (n - 1 - k) : 8 * k);
+                    const Val q = a + (Val)k; Val b = 0;
+                    if (q <= W && q >= a) b = M == kDecode ? (q < place() && q < X.cap ? X.w[q] : 0) : X.at(q);
+                    r |= b << (be ? 8 * (n - 1 - k) : 8 * k);
                 }
+                o = r;
                 break; }
-            case M_TABLE: { const uint32_t a = x[m->a]; const auto &t = D.tables[m->imm]; if (a >= t.size()) { fail("a table read out of range"); o = 0; } else o = t[a]; break; }
-            case M_ARR: { const uint32_t a = x[m->a]; const auto &t = arr[m->imm]; if (a >= t.size()) { fail("an array read out of range"); o = 0; } else o = t[a]; break; }
-            case M_LOG2: { const uint32_t a = x[m->a]; if (a < 4) o = a; else { const uint32_t z = 31 - (uint32_t)__builtin_clz(a); o = 2 * z + ((a >> (z - 1)) & 1); } break; }
+            case M_TABLE: { const Val a = x[m->a]; const auto &t = D.tables[m->imm]; if (a >= t.size()) { fail("a table read out of range"); o = 0; } else o = t[a]; break; }
+            case M_ARR: { const Val a = x[m->a]; const auto &t = arr[m->imm]; if (a >= t.size()) { fail("an array read out of range"); o = 0; } else o = t[a]; break; }
+            case M_LOG2: o = Log2Slot(x[m->a]); break;
             case M_BITPOS: o = D.coder == kBits16M ? (M == kDecode ? (bytesMode ? 0u : (uint32_t)((bipos - wb) & 15)) : (uint32_t)(bn & 15)) : M == kDecode ? (uint32_t)(bipos & 7) : (uint32_t)(bn & 7); break;
-            case M_DLEFT: o = (uint32_t)std::min<uint64_t>(0xFFFFFFFFu, Dc.total > Dc.consumed() ? Dc.total - Dc.consumed() : 0); break;
-            case M_XLEFT: { const uint64_t sz = M == kDecode ? X.cap : X.size; o = sz > place() ? (uint32_t)std::min<uint64_t>(0xFFFFFFFFu, sz - place()) : 0; break; }
-            case M_INLEFT: o = M == kDecode ? (uint32_t)std::min<uint64_t>(0xFFFFFFFFu, inn * 8 > bipos ? inn * 8 - bipos : 0) : 0; break;
-            case M_SPOS: o = (uint32_t)std::min<uint64_t>(0xFFFFFFFFu, M == kDecode ? (rcGuard ? (rcOpen ? ip : bipos >> 3) : D.coder != kRange ? bipos >> 3 : ip) : M == kCode && out ? outBase + out->size() + copied + (uint64_t)(bn >> 3) : 0); break;
+            case M_DLEFT: o = std::min<uint64_t>(W, Dc.total > Dc.consumed() ? Dc.total - Dc.consumed() : 0); break;
+            case M_XLEFT: { const uint64_t sz = M == kDecode ? X.cap : X.size; o = sz > place() ? std::min<uint64_t>(W, sz - place()) : 0; break; }
+            case M_INLEFT: o = M == kDecode ? std::min<uint64_t>(W, inn * 8 > bipos ? inn * 8 - bipos : 0) : 0; break;
+            case M_SPOS: o = std::min<uint64_t>(W, M == kDecode ? (rcGuard ? (rcOpen ? ip : bipos >> 3) : D.coder != kRange ? bipos >> 3 : ip) : M == kCode && out ? outBase + out->size() + copied + (uint64_t)(bn >> 3) : 0); break;
             case M_SBYTE: case M_SU16: case M_SU32: case M_SLEN: {      // ISA 10: a side input
-                const uint32_t a = m->c == M_SLEN ? 0 : x[m->a];          // (read before o is written: a constant offset sits in o's own register)
+                const Val a = m->c == M_SLEN ? 0 : x[m->a];               // (read before o is written: a constant offset sits in o's own register)
                 o = 0;
                 Side Sd;
                 if (m->imm == 0) { if (M != kDecode) { fail("side 0 (the stream) is read only when decoding"); break; } Sd.p = side0 ? side0 : in; Sd.n = inn; }
                 else if (!sides || m->imm - 1 >= sides->size()) { fail("a side input the layer does not give"); break; }
                 else Sd = (*sides)[m->imm - 1];
-                if (m->c == M_SLEN) { o = (uint32_t)std::min<uint64_t>(0xFFFFFFFFu, Sd.n); break; }
+                if (m->c == M_SLEN) { o = std::min<uint64_t>(W, Sd.n); break; }
                 const unsigned w = m->c == M_SBYTE ? 1 : m->c == M_SU16 ? 2 : 4;
-                if ((uint64_t)a + w > Sd.n) { fail("a side read past its end"); break; }
-                for (unsigned k = 0; k < w; ++k) o |= (uint32_t)Sd.p[a + k] << (8 * k);
+                if (a > Sd.n || w > Sd.n - a) { fail("a side read past its end"); break; }
+                for (unsigned k = 0; k < w; ++k) o |= (Val)Sd.p[a + k] << (8 * k);
                 break; }
             }
         }
         return x[res];
     }
 
-    uint32_t ev(uint16_t r) { return mode == kDecode ? evT<kDecode>(r) : mode == kPrice ? evT<kPrice>(r) : evT<kCode>(r); }
+    Val ev(uint16_t r) { return mode == kDecode ? evT<kDecode>(r) : mode == kPrice ? evT<kPrice>(r) : evT<kCode>(r); }
 
     // ---- the range coder
     void rcShift() {
@@ -1024,7 +1039,7 @@ struct Machine {
         for (int i = 0; i < n; ++i) { const uint64_t q = bipos >> 3; if (q >= inn) { fail("the stream ends early"); return 0; } r |= (uint32_t)((in[q] >> (bipos & 7)) & 1) << i; ++bipos; }
         return r;
     }
-    bool build(int t, const uint32_t *len, uint32_t n) {
+    template <class L> bool build(int t, const L *len, uint32_t n) {
         Huff &h = hf[t];
         if (n > kMaxSym || (D.isa < 7 && n > 320)) return fail("a code with too many symbols");
         memset(h.count, 0, sizeof h.count); h.nsym = (int)n; hlens[t].assign(n, 0);
@@ -1054,7 +1069,7 @@ struct Machine {
     bool slots(uint32_t at, uint32_t n) { if ((uint64_t)at + n > slot.size()) return fail("a slot out of range"); return true; }
     // the family's token anchored at At, from its parse of the block [Lo, Hi): false refuses (a block the content does not
     // have, or too big)
-    bool predict(uint32_t At, uint32_t Lo, uint32_t Hi, uint32_t Att, uint32_t *T) {
+    bool predict(uint64_t At, uint64_t Lo, uint64_t Hi, uint32_t Att, uint32_t *T) {
         T[0] = 0; T[1] = kNoPrediction; T[2] = 0;
         if (Hi < Lo || Hi - Lo > kLz4hcMaxBlock) return fail("a predicted block too big");
         const uint64_t have = mode == kDecode ? X.cap : X.size;
@@ -1085,7 +1100,7 @@ struct Machine {
             if (!pseqs) return fail(over ? "a description that parses without making progress" : "the content does not read");
         }
         if (At < Lo || At > Hi) return true;
-        const uint32_t a = At - Lo; const auto &V = *pseqs;
+        const uint32_t a = (uint32_t)(At - Lo); const auto &V = *pseqs;   // (a block at most 4 MiB)
         auto it = std::lower_bound(V.begin(), V.end(), a, [](const Lz4Seq &q, uint32_t x) { return q.anchor < x; });
         if (it != V.end() && it->anchor == a) { T[0] = it->lit; T[1] = it->ml; T[2] = it->off; predictedAny = true; }
         return true;
@@ -1130,6 +1145,10 @@ struct Machine {
         return true;
     }
     void record(uint32_t val) { decOut->push_back(val); }
+    //a register's value as decisions (DEC): WIDTH 64 takes two, its low 32 bits then its high 32
+    void recordVal(Val x) { decOut->push_back((uint32_t)x); if (wm != 0xFFFFFFFFu) decOut->push_back((uint32_t)(x >> 32)); }
+    bool getVal(Val &x) { uint32_t lo = 0, hi = 0; if (!Dc.get(lo)) return false; if (wm == 0xFFFFFFFFu) { x = lo; return true; }
+        if (!Dc.get(hi)) return false; x = (Val)hi << 32 | lo; return true; }
 
     // ---- run: 1 done (RET at the entry's depth, or END), 2 paused at a MARK (stopAt reached), 0 refused
     template <int M> int runT(int entry, bool resume) {
@@ -1153,40 +1172,40 @@ struct Machine {
             op_ = &I0[ip_]; ip_ = op_->fall; val = 0; goto *J[op_->op]; } while (0)
         #define CHECK_NEXT() do { if (why) return 0; NEXT(); } while (0)
         // a coding op's value: the decision (CODE, FREE), else its expression; DECODE learns it from the stream
-        #define VALUE() do { if (M != kDecode) { if ((op_->flags & kFree) && M == kCode) { if (!Dc.get(val)) { fail("out of decisions"); return 0; } } else val = opnd<M>(op_->v); } } while (0)
+        #define VALUE() do { if (M != kDecode) { if ((op_->flags & kFree) && M == kCode) { if (!Dc.get(val)) { fail("out of decisions"); return 0; } } else val = (uint32_t)opnd<M>(op_->v); } } while (0)   /* (a coded value: its low bits) */
         #define GIVE() do { v[op_->tgt] = val; if ((op_->flags & kFree) && M == kDecode) record(val); } while (0)
         NEXT();
-            L_F_SETBITJZ: { if (rcGuard && !rcOpen) { fail("a range op outside a range-coded segment"); return 0; } const uint32_t b0 = opnd<M>(op_->v) & 1, sl = opnd<M>(op_->x); if (why || !slots(sl, 1)) return 0;
+            L_F_SETBITJZ: { if (rcGuard && !rcOpen) { fail("a range op outside a range-coded segment"); return 0; } const uint32_t b0 = (uint32_t)(opnd<M>(op_->v) & 1), sl = c32(opnd<M>(op_->x)); if (why || !slots(sl, 1)) return 0;
                 const uint32_t b = rbitT<M>(slot[sl], b0); v[op_->tgt] = b; if (!b) ip_ = op_->target; NEXT(); }
-            L_F_BITJZ: { if (rcGuard && !rcOpen) { fail("a range op outside a range-coded segment"); return 0; } const uint32_t b0 = M == kDecode ? 0 : opnd<M>(op_->v) & 1, sl = opnd<M>(op_->x); if (why || !slots(sl, 1)) return 0;
+            L_F_BITJZ: { if (rcGuard && !rcOpen) { fail("a range op outside a range-coded segment"); return 0; } const uint32_t b0 = M == kDecode ? 0 : (uint32_t)(opnd<M>(op_->v) & 1), sl = c32(opnd<M>(op_->x)); if (why || !slots(sl, 1)) return 0;
                 const uint32_t b = rbitT<M>(slot[sl], b0); v[op_->tgt] = b; if (!b) ip_ = op_->target; NEXT(); }
             L_F_DECN:
-                if (M == kCode) { for (uint32_t q = 0; q < op_->nb; ++q) { uint32_t x; if (!Dc.get(x)) { fail("out of decisions"); return 0; } v[op_->regs[q]] = x; } }
-                else if (M == kDecode) for (uint32_t q = 0; q < op_->nb; ++q) record(v[op_->regs[q]]);
+                if (M == kCode) { for (uint32_t q = 0; q < op_->nb; ++q) { Val x; if (!getVal(x)) { fail("out of decisions"); return 0; } v[op_->regs[q]] = x; } }
+                else if (M == kDecode) for (uint32_t q = 0; q < op_->nb; ++q) recordVal(v[op_->regs[q]]);
                 NEXT();
             L_F_OFFEND: fail("the program runs off its end"); return 0;
-            L_OP_BIT: { if (rcGuard && !rcOpen) { fail("a range op outside a range-coded segment"); return 0; } VALUE(); const uint32_t s = opnd<M>(op_->x); if (!slots(s, 1)) return 0; val = rbitT<M>(slot[s], val & 1); GIVE(); NEXT(); }
+            L_OP_BIT: { if (rcGuard && !rcOpen) { fail("a range op outside a range-coded segment"); return 0; } VALUE(); const uint32_t s = c32(opnd<M>(op_->x)); if (!slots(s, 1)) return 0; val = rbitT<M>(slot[s], val & 1); GIVE(); NEXT(); }
             L_OP_TREE: L_OP_RTREE: { if (rcGuard && !rcOpen) { fail("a range op outside a range-coded segment"); return 0; } VALUE();
-                const uint32_t s = opnd<M>(op_->x); const int nb = op_->nb ? op_->nb : (int)opnd<M>(op_->m);
+                const uint32_t s = c32(opnd<M>(op_->x)); const int nb = op_->nb ? op_->nb : (int)std::min<Val>(opnd<M>(op_->m), 255);
                 if (nb > 24 || !slots(s, 1u << nb)) { fail("a tree out of range"); return 0; }
                 uint32_t m = 1, r = 0;
                 if (op_->op == OP_TREE) { for (int i = nb - 1; i >= 0; --i) { const uint32_t b = rbitT<M>(slot[s + m], (val >> i) & 1); m = (m << 1) | b; } r = m - (1u << nb); }
                 else { for (int i = 0; i < nb; ++i) { const uint32_t b = rbitT<M>(slot[s + m], (val >> i) & 1); m = (m << 1) | b; r |= b << i; } }
                 val = r; GIVE(); NEXT(); }
             L_OP_DIRECT: { if (rcGuard && !rcOpen) { fail("a range op outside a range-coded segment"); return 0; } VALUE();
-                const uint32_t n = opnd<M>(op_->x); if (n > 32) { fail("too many direct bits"); return 0; }
+                const uint32_t n = c32(opnd<M>(op_->x)); if (n > 32) { fail("too many direct bits"); return 0; }
                 if (M == kPrice) { price += n << 4; GIVE(); NEXT(); }
                 if (M == kDecode) { uint32_t r = 0; for (uint32_t k = 0; k < n; ++k) { range >>= 1; code -= range; const uint32_t t = 0u - (code >> 31); code += range & t;
                         if (range < (1u << 24)) { range <<= 8; code = (code << 8) | inByte(); } r = (r << 1) + t + 1; } val = r; GIVE(); NEXT(); }
                 for (uint32_t k = n; k-- > 0;) { range >>= 1; low += range & (0u - ((val >> k) & 1)); if (range < (1u << 24)) { range <<= 8; rcShift(); } }
                 GIVE(); NEXT(); }
             L_OP_MLIT: { if (rcGuard && !rcOpen) { fail("a range op outside a range-coded segment"); return 0; } VALUE();
-                const uint32_t s = opnd<M>(op_->x); if (!slots(s, 0x300)) return 0;
-                uint32_t mb = opnd<M>(op_->m), offs = 0x100, ds = 1;
+                const uint32_t s = c32(opnd<M>(op_->x)); if (!slots(s, 0x300)) return 0;
+                uint32_t mb = (uint32_t)opnd<M>(op_->m), offs = 0x100, ds = 1;   // (the match byte: its low bits)
                 for (int i = 7; i >= 0; --i) { mb <<= 1; const uint32_t idx = offs + (mb & offs) + ds; const uint32_t b = rbitT<M>(slot[s + (idx & 0x3FF)], (val >> i) & 1); ds = (ds << 1) | b; offs &= ~(mb ^ (ds << 8)); }
                 val = ds & 0xFF; GIVE(); NEXT(); }
             L_OP_RAW: { if (rcGuard && rcOpen) { fail("bits inside a range-coded segment"); return 0; } VALUE();
-                const uint32_t n = opnd<M>(op_->x); if (n > 32) { fail("too many raw bits"); return 0; }
+                const uint32_t n = c32(opnd<M>(op_->x)); if (n > 32) { fail("too many raw bits"); return 0; }
                 if (M == kDecode) val = bget((int)n);
                 else if (M == kPrice) price += n << 4;
                 else bput(val, (int)n);
@@ -1195,30 +1214,32 @@ struct Machine {
             L_OP_HUFF: if (rcGuard && rcOpen) { fail("bits inside a range-coded segment"); return 0; } VALUE(); val = huff((int)op_->imm, val); if (why) return 0; GIVE(); NEXT();
             L_OP_HUFFRUN: { if (rcGuard && rcOpen) { fail("bits inside a range-coded segment"); return 0; } }
             {
-                Huff &h = hf[op_->imm]; uint32_t p = place(), n = 0;
-                const bool bounded = (op_->flags & kBounded) != 0; const uint32_t most = bounded ? opnd<M>(op_->v) : 0;   // ISA 7
+                Huff &h = hf[op_->imm]; Val p = place(); uint32_t n = 0;
+                const bool bounded = (op_->flags & kBounded) != 0; const uint32_t most = bounded ? c32(opnd<M>(op_->v)) : 0;   // ISA 7
                 if (M == kDecode) {
-                    const uint32_t lim = opnd<M>(op_->m);
+                    const uint32_t lim = c32(opnd<M>(op_->m));
                     for (;;) { if (bounded && n >= most) { v[op_->nb] = 0xFFFFFFFFu; break; }
                         const uint32_t sym = huff((int)op_->imm, 0); if (why) return 0;
                         if (sym >= lim || sym > 255) { v[op_->nb] = sym; break; }
                         if (p >= X.cap) { fail("more content than expected"); return 0; }
                         X.w[p++] = (uint8_t)sym; ++n; }
                 } else {
-                    n = opnd<M>(op_->x);
+                    n = c32(opnd<M>(op_->x)); if (why) return 0;
                     for (uint32_t i = 0; i < n; ++i) { const uint8_t c = X.at((uint64_t)p + i);
                         if (c >= h.nsym || !h.len[c]) { fail("a symbol its code cannot say"); return 0; }
                         if (M == kPrice) price += (uint32_t)h.len[c] << 4; else bput(D.coder == kBits16M ? h.mcode[c] : h.code[c], h.len[c]); }
-                    p += n; if (!(bounded && n == most)) huff((int)op_->imm, v[op_->nb]); if (why) return 0;   // (ran out: no end symbol)
+                    p += n; if (!(bounded && n == most)) huff((int)op_->imm, c32(v[op_->nb])); if (why) return 0;   // (ran out: no end symbol)
                 }
-                v[op_->tgt] = n; v[kRegPlace] = p; CHECK_NEXT(); }
+                v[op_->tgt] = n; v[kRegPlace] = p & wm; CHECK_NEXT(); }
             L_OP_BYTERUN: {
                 if (D.coder == kRange && !rcGuard) { fail("a byte run outside the bit coder"); return 0; }
                 if (rcGuard && rcOpen) { fail("bytes inside a range-coded segment"); return 0; }
-                const uint32_t n = opnd<M>(op_->x), p = place();
+                const uint32_t n = c32(opnd<M>(op_->x)); const Val p = place();
+                if (why) return 0;
+                if (M == kCode && (p > X.size || n > X.size - p)) { fail("a copy run past the content"); return 0; }
                 if (D.coder == kBits16M && ((M == kDecode && !bytesMode && ((bipos - wb) & 15)) || (M == kCode && bn))) { fail("a byte run off a word boundary"); return 0; }
                 if (M == kDecode) {
-                    if ((uint64_t)p + n > X.cap) { fail("more content than expected"); return 0; }
+                    if (p > X.cap || n > X.cap - p) { fail("more content than expected"); return 0; }
                     if (!(bipos & 7)) { const uint64_t q = bipos >> 3; if (q + n > inn) { fail("the stream ends early"); return 0; } if (n) memcpy(X.w + p, in + q, n); bipos += 8ull * n; }
                     else for (uint32_t i = 0; i < n; ++i) { X.w[p + i] = (uint8_t)bget(8); if (why) return 0; }
                     if (D.coder == kBits16M) bytesMode = true;
@@ -1228,14 +1249,14 @@ struct Machine {
                 }
                 else if (!bn) {
                     if (runs && n >= kRunMin) {
-                        if ((uint64_t)p + n > X.size) { fail("a copy run past the content"); return 0; }
+                        if (p > X.size || n > X.size - p) { fail("a copy run past the content"); return 0; }
                         runs->push_back({out->size() + copied, p, out->size(), n}); copied += n;
                     } else if (!X.copyTo(*out, p, n)) { fail("a copy run past the content"); return 0; }
                 }
                 else for (uint32_t i = 0; i < n; ++i) bput(X.at((uint64_t)p + i), 8);
-                v[kRegPlace] = p + n; CHECK_NEXT(); }
+                v[kRegPlace] = (p + n) & wm; CHECK_NEXT(); }
             L_OP_RAWBYTES: { VALUE();
-                const uint32_t n = opnd<M>(op_->x);
+                const uint32_t n = c32(opnd<M>(op_->x));
                 if (n < 1 || n > 4) { fail("rawbytes takes 1 to 4 bytes"); return 0; }
                 if (D.coder == kRange && !rcGuard) { fail("bytes outside the bit coder"); return 0; }
                 if (rcGuard && rcOpen) { fail("bytes inside a range-coded segment"); return 0; }
@@ -1248,14 +1269,14 @@ struct Machine {
                 else { if (bn) { fail("bytes off a byte boundary"); return 0; } for (uint32_t k = 0; k < n; ++k) out->push_back((uint8_t)(val >> (8 * k))); }
                 GIVE(); NEXT(); }
             L_OP_E8FRAME: {                                              // ISA 8: frame [x, x+v), first byte at stream position m, filesize in tgt
-                const uint32_t at = opnd<M>(op_->x), n = opnd<M>(op_->v), cur = opnd<M>(op_->m), fs = v[op_->tgt];
+                const Val at = opnd<M>(op_->x); const uint32_t n = c32(opnd<M>(op_->v)), cur = c32(opnd<M>(op_->m)), fs = c32(v[op_->tgt]);
                 if (!n || n > (1u << 20)) { fail("an E8 frame of no size, or over 1 MiB"); return 0; }
-                if ((uint64_t)at + n > (1ull << 32) || (uint64_t)cur + n > (1ull << 32) || fs > 0x7FFFFFFFu) { fail("an E8 frame out of range"); return 0; }
+                if (at > MaxContent(D) || (uint64_t)cur + n > (1ull << 32) || fs > 0x7FFFFFFFu) { fail("an E8 frame out of range"); return 0; }
                 if (M == kDecode) {
                     if (e8open.open) { fail("an E8 frame opened inside another"); return 0; }
                     if (lzmaOpen) { fail("an E8 frame opened inside an LZMA stream"); return 0; }
                     if (!e8done.empty() && at < e8done.back().first + e8done.back().second.n) { fail("E8 frames out of order"); return 0; }
-                    if ((uint64_t)at + n > X.cap) { fail("an E8 frame past the content"); return 0; }
+                    if (at > X.cap || n > X.cap - at) { fail("an E8 frame past the content"); return 0; }
                     e8open.at = at; e8open.f = {n, cur, fs}; e8open.slot = decOut->size(); e8open.open = true; record(0);   // its decision: filled at E8END
                 } else if (M == kCode) {
                     uint32_t t; if (!Dc.get(t)) { fail("out of decisions"); return 0; }
@@ -1284,16 +1305,17 @@ struct Machine {
             L_OP_NEAREST: {                                              // ISA 8
                 uint32_t d = kNoPrediction;
                 if (M != kPrice && !noPredict && (M != kDecode || wholeContent)) {
-                    const uint32_t maxd = opnd<M>(op_->m);
+                    const uint32_t maxd = c32(opnd<M>(op_->m));
                     if (maxd > D.window) { fail("NEAREST reaching past the description's WINDOW"); return 0; }
-                    d = nearest(place(), opnd<M>(op_->x), opnd<M>(op_->v), maxd);
+                    d = nearest(place(), c32(opnd<M>(op_->x)), opnd<M>(op_->v), maxd);
                     if (d != kNoPrediction) predictedAny = true;
                 }
                 v[op_->tgt] = d; CHECK_NEXT(); }
             L_OP_LZXFOLDER: {                                            // ISA 9
-                const uint32_t at = opnd<M>(op_->x), n = opnd<M>(op_->v), e8 = opnd<M>(op_->m);
+                const Val at = opnd<M>(op_->x), n = opnd<M>(op_->v); const uint32_t e8 = c32(opnd<M>(op_->m));
                 const uint64_t have = M == kDecode ? X.cap : X.size;
-                if (!n || (uint64_t)at + n > have) { fail("an LZX folder past the content"); return 0; }
+                if (!n || at > have || n > have - at) { fail("an LZX folder past the content"); return 0; }
+                if (n > 0xFFFFFFFFu) { fail("an LZX folder over 4 GiB (CAB's own bound)"); return 0; }
                 if (!lzxList.empty() && at < lzxList.back().at + lzxList.back().n) { fail("LZX folders out of order"); return 0; }
                 if (lzmaOpen) { fail("an LZX folder opened inside an LZMA stream"); return 0; }
                 if (lzxList.size() >= 4096) { fail("more than 4096 LZX folders"); return 0; }
@@ -1323,7 +1345,7 @@ struct Machine {
                 } else if (M == kCode) lzxUse = 0;
                 CHECK_NEXT(); }
             L_OP_LZXSIZE: {
-                uint32_t r = kNoPrediction; const uint32_t k = opnd<M>(op_->x);
+                uint32_t r = kNoPrediction; const uint32_t k = c32(opnd<M>(op_->x));
                 if ((M == kDecode && lzxOpen && lzxAvail) || (M == kCode && lzxUse)) {
                     const int q = lzxFrame(lzxCur, k, [&](const std::vector<uint8_t> &fr) { r = (uint32_t)fr.size(); });
                     if (q == -2) return 0;
@@ -1333,7 +1355,7 @@ struct Machine {
                 v[op_->tgt] = r; CHECK_NEXT(); }
             L_OP_VIEW: { fail("a file-table op in a codec (VIEW mode only)"); return 0; }   // (ISA 10: Validate refuses them first)
             L_OP_LZXEMIT: {
-                const uint32_t k = opnd<M>(op_->x); uint32_t r = 0;
+                const uint32_t k = c32(opnd<M>(op_->x)); uint32_t r = 0;
                 if (M == kCode) {
                     if (!lzxUse) { fail("LZXEMIT in a folder that is not the family's"); return 0; }
                     if (rcGuard && rcOpen) { fail("LZXEMIT inside a range-coded segment"); return 0; }
@@ -1369,15 +1391,15 @@ struct Machine {
                 else if (M == kDecode) { bipos = (uint64_t)ip * 8; if (D.coder == kBits16M) bytesMode = true; }
                 rcOpen = false; CHECK_NEXT(); }
             L_OP_SLOTRESET: {
-                const uint32_t at = opnd<M>(op_->x), n = opnd<M>(op_->v);
+                const uint32_t at = c32(opnd<M>(op_->x)), n = c32(opnd<M>(op_->v));
                 if (!slots(at, n)) return 0;
                 std::fill(slot.begin() + at, slot.begin() + at + n, (uint16_t)1024);
                 fuel += n;                                                   // (paid per slot)
                 CHECK_NEXT(); }
             L_OP_LZMAOPEN: {                                             // ISA 10: the LZMA family
-                const uint32_t at = opnd<M>(op_->x), n = opnd<M>(op_->v);
+                const Val at = opnd<M>(op_->x), n = opnd<M>(op_->v);
                 const uint64_t have = M == kDecode ? X.cap : X.size;
-                if (!n || (uint64_t)at + n > have) { fail("an LZMA stream past the content"); return 0; }
+                if (!n || at > have || n > have - at) { fail("an LZMA stream past the content"); return 0; }
                 if (!lzmaList.empty() && at < lzmaList.back().at + lzmaList.back().n) { fail("LZMA streams out of order"); return 0; }
                 if (lzxOpen || e8open.open) { fail("an LZMA stream opened inside an LZX folder or an E8 frame"); return 0; }
                 if (lzmaList.size() >= (1u << 20)) { fail("more than a million LZMA streams"); return 0; }
@@ -1405,7 +1427,7 @@ struct Machine {
                 } else if (M == kCode) lzmaUse = 0;
                 CHECK_NEXT(); }
             L_OP_LZMASIZE: {
-                uint32_t r = kNoPrediction; const uint32_t k = opnd<M>(op_->x);
+                uint32_t r = kNoPrediction; const uint32_t k = c32(opnd<M>(op_->x));
                 if ((M == kDecode && lzmaOpen && lzmaAvail) || (M == kCode && lzmaUse)) {
                     const int q = lzmaChunk(lzmaCur, k, [&](const std::vector<uint8_t> &c) { r = (uint32_t)c.size(); });
                     if (q == -2) return 0;
@@ -1413,7 +1435,7 @@ struct Machine {
                 }
                 v[op_->tgt] = r; CHECK_NEXT(); }
             L_OP_LZMAEMIT: {
-                const uint32_t k = opnd<M>(op_->x); uint32_t r = 0;
+                const uint32_t k = c32(opnd<M>(op_->x)); uint32_t r = 0;
                 if (M == kCode) {
                     if (!lzmaUse) { fail("LZMAEMIT in a stream that is not the family's"); return 0; }
                     if (bn || rcOpen) { fail("LZMAEMIT off a byte boundary, or inside a range-coded segment"); return 0; }
@@ -1434,36 +1456,37 @@ struct Machine {
                 uint32_t t[3] = {0, kNoPrediction, 0};
                 if (M != kPrice && !noPredict && (M != kDecode || wholeContent)) {
                     if (op_->nb == kFamilyZlib) { if (!predictZ(opnd<M>(op_->x), opnd<M>(op_->v), opnd<M>(op_->m), op_->imm, t)) return 0; }
-                    else if (!predict(opnd<M>(op_->x), opnd<M>(op_->v), opnd<M>(op_->m), op_->imm, t)) return 0;
+                    else if (!predict(opnd<M>(op_->x), opnd<M>(op_->v), opnd<M>(op_->m), op_->imm, t)) return 0;   // (positions)
                 }
                 v[op_->tgt] = t[0]; v[op_->tgt + 1u] = t[1]; v[op_->tgt + 2u] = t[2]; CHECK_NEXT(); }
             L_OP_BUILD: {
-                const uint32_t a = opnd<M>(op_->x), n = opnd<M>(op_->v); const auto &t = arr[op_->nb];
+                const uint32_t a = c32(opnd<M>(op_->x)), n = c32(opnd<M>(op_->v)); const auto &t = arr[op_->nb];
                 if ((uint64_t)a + n > t.size()) { fail("a code past its array"); return 0; }
                 if (!build((int)op_->imm, t.data() + a, n)) return 0;
                 CHECK_NEXT(); }
-            L_OP_STA: { const uint32_t i = opnd<M>(op_->x); auto &t = arr[op_->nb]; if (i >= t.size()) { fail("an array write out of range"); return 0; } t[i] = opnd<M>(op_->v); CHECK_NEXT(); }
+            L_OP_STA: { const Val i = opnd<M>(op_->x); auto &t = arr[op_->nb]; if (i >= t.size()) { fail("an array write out of range"); return 0; } t[i] = opnd<M>(op_->v); CHECK_NEXT(); }
             L_OP_SET: v[op_->tgt] = opnd<M>(op_->v); NEXT();
             L_OP_DEC:
-                if (M == kCode) { uint32_t x; if (!Dc.get(x)) { fail("out of decisions"); return 0; } v[op_->tgt] = x; }
-                else if (M == kDecode) record(v[op_->tgt]);
+                if (M == kCode) { Val x; if (!getVal(x)) { fail("out of decisions"); return 0; } v[op_->tgt] = x; }
+                else if (M == kDecode) recordVal(v[op_->tgt]);
                 NEXT();
             L_OP_OUTLIT: {
-                const uint32_t p = place();
+                const Val p = place();
                 if (M == kDecode) { if (p >= X.cap) { fail("more content than expected"); return 0; } X.w[p] = (uint8_t)opnd<M>(op_->v); }
-                v[kRegPlace] = p + 1; NEXT(); }
+                v[kRegPlace] = (p + 1) & wm; NEXT(); }
             L_OP_OUTCOPY: {
-                const uint32_t p = place(), len = opnd<M>(op_->x), dist = opnd<M>(op_->v);
+                const Val p = place(); const uint32_t len = c32(opnd<M>(op_->x)), dist = c32(opnd<M>(op_->v));
+                if (why) return 0;
                 if (M == kDecode) {
                     if (!dist || dist > p) { fail("a copy from before the start"); return 0; }
-                    if ((uint64_t)p + len > X.cap) { fail("more content than expected"); return 0; }
+                    if (p > X.cap || len > X.cap - p) { fail("more content than expected"); return 0; }
                     for (uint32_t i = 0; i < len; ++i) X.w[p + i] = X.w[p + i - dist];
                 }
-                v[kRegPlace] = p + len; NEXT(); }
-            L_OP_HMTF: { const uint32_t s = opnd<M>(op_->v); if (s >= op_->nb) { fail("no such history slot"); return 0; } const uint32_t h = v[op_->tgt + s];
-                for (uint32_t j = s; j > 0; --j) v[op_->tgt + j] = v[op_->tgt + j - 1];
+                v[kRegPlace] = (p + len) & wm; NEXT(); }
+            L_OP_HMTF: { const Val s = opnd<M>(op_->v); if (s >= op_->nb) { fail("no such history slot"); return 0; } const Val h = v[op_->tgt + s];
+                for (uint32_t j = (uint32_t)s; j > 0; --j) v[op_->tgt + j] = v[op_->tgt + j - 1];   // (s < its history: 255 at most)
                 v[op_->tgt] = h; NEXT(); }
-            L_OP_HPUSH: { const uint32_t x = opnd<M>(op_->v); for (int j = op_->nb - 1; j > 0; --j) v[(size_t)(op_->tgt + j)] = v[(size_t)(op_->tgt + j - 1)]; v[op_->tgt] = x; NEXT(); }
+            L_OP_HPUSH: { const Val x = opnd<M>(op_->v); for (int j = op_->nb - 1; j > 0; --j) v[(size_t)(op_->tgt + j)] = v[(size_t)(op_->tgt + j - 1)]; v[op_->tgt] = x; NEXT(); }
             L_OP_JZ: if (!opnd<M>(op_->v)) ip_ = op_->target; if (why) return 0; NEXT();
             L_OP_JMP: if (why) return 0; ip_ = op_->target; NEXT();
             L_OP_CALL: if (why) return 0; if (stk.size() >= kMaxStack) { fail("calls too deep"); return 0; } stk.push_back((int)ip_); ip_ = op_->target; NEXT();
@@ -1488,7 +1511,7 @@ struct Machine {
         for (int i = 0; i < kRegs; ++i) PutVar(o, v[(size_t)i]);
         PutVar(o, low); PutVar(o, range); o.push_back(cache); PutVar(o, cacheSize); PutVar(o, acc); PutVar(o, (uint64_t)bn);
         for (uint16_t s : slot) PutVar(o, s);
-        for (const auto &a : arr) for (uint32_t x : a) PutVar(o, x);
+        for (const auto &a : arr) for (const Val x : a) PutVar(o, x);
         for (int t = 0; t < D.nhuff; ++t) { PutVar(o, hlens[t].size()); o.insert(o.end(), hlens[t].begin(), hlens[t].end()); }
         if (UsesE8(D)) {                                                  // (ISA 8 only: other descriptions' records are unchanged)
             //as RUNS: frames back to back, each as long as the first (the last may be shorter), stream positions advancing
@@ -1521,10 +1544,10 @@ struct Machine {
         Rd r{p, n};
         pc = (int)r.var(); const uint64_t ns = r.var(); if (r.bad || ns > kMaxStack || (uint64_t)pc >= D.ops.size()) return fail("a malformed checkpoint");
         stk.resize((size_t)ns); for (auto &s : stk) { s = (int)r.var(); if ((uint64_t)s >= D.ops.size()) return fail("a malformed checkpoint"); }
-        for (int i = 0; i < kRegs; ++i) v[(size_t)i] = (uint32_t)r.var();
+        for (int i = 0; i < kRegs; ++i) { const uint64_t x = r.var(); if (x > wm) return fail("a malformed checkpoint"); v[(size_t)i] = x; }
         low = r.var(); range = (uint32_t)r.var(); cache = r.u8(); cacheSize = r.var(); acc = r.var(); bn = (int)r.var();
         for (auto &s : slot) { const uint64_t x = r.var(); if (!x || x >= 2048) return fail("a malformed checkpoint"); s = (uint16_t)x; }
-        for (auto &a : arr) for (auto &x : a) x = (uint32_t)r.var();
+        for (auto &a : arr) for (auto &x : a) { x = r.var(); if (x > wm) return fail("a malformed checkpoint"); }
         for (int t = 0; t < D.nhuff; ++t) {
             const uint64_t k = r.var(); if (r.bad || k > kMaxSym || r.at + k > n) return fail("a malformed checkpoint");
             std::vector<uint32_t> l(p + r.at, p + r.at + k); r.at += (size_t)k;
@@ -1538,7 +1561,7 @@ struct Machine {
             for (uint64_t k = 0; k < nr; ++k) {
                 const uint64_t at = r.var(), fn = r.var(), cur = r.var(), fs = r.var(), count = r.var(), last = r.var();
                 if (r.bad || !fn || fn > (1u << 20) || !last || last > fn || !count || (frames += count) > 4096 || at < end ||
-                    at + fn * (count - 1) + last > (1ull << 32) || cur + fn * (count - 1) + last > (1ull << 32) || fs > 0x7FFFFFFFu) return fail("a malformed checkpoint");
+                    at > MaxContent(D) || at + fn * (count - 1) + last > MaxContent(D) || cur + fn * (count - 1) + last > (1ull << 32) || fs > 0x7FFFFFFFu) return fail("a malformed checkpoint");
                 for (uint64_t j = 0; j < count; ++j)
                     X.vframes[at + j * fn] = {(uint32_t)(j + 1 == count ? last : fn), (uint32_t)(cur + j * fn), (uint32_t)fs};
                 end = at + fn * (count - 1) + last;
@@ -1550,7 +1573,7 @@ struct Machine {
             uint64_t end = 0;
             for (uint64_t k = 0; k < nl; ++k) {
                 const uint64_t at = r.var(), ln = r.var(), e8 = r.var(), kn = r.var();
-                if (r.bad || !ln || ln > 0xFFFFFFFFu || at > 0xFFFFFFFFu || at < end || at + ln > (1ull << 32) || e8 > 0xFFFFFFFFu || kn > 0xFFFFFFFFu || !LzxKnob((uint32_t)kn)) return fail("a malformed checkpoint");
+                if (r.bad || !ln || ln > 0xFFFFFFFFu || at > MaxContent(D) || at < end || at + ln > MaxContent(D) || e8 > 0xFFFFFFFFu || kn > 0xFFFFFFFFu || !LzxKnob((uint32_t)kn)) return fail("a malformed checkpoint");
                 lzxList.push_back({at, ln, (uint32_t)e8, (uint32_t)kn}); end = at + ln;
             }
             const uint64_t cur = r.var(), use = r.var();
@@ -1563,7 +1586,7 @@ struct Machine {
             const uint64_t has = r.var(); if (r.bad || has > 1) return fail("a malformed checkpoint");
             if (has) {
                 const uint64_t at = r.var(), ln = r.var(), kn = r.var();
-                if (r.bad || !ln || at + ln > (1ull << 32) || kn > 0xFFFFFFFFu || !LzmaKnob((uint32_t)kn)) return fail("a malformed checkpoint");
+                if (r.bad || !ln || at > MaxContent(D) || ln > MaxContent(D) - at || kn > 0xFFFFFFFFu || !LzmaKnob((uint32_t)kn)) return fail("a malformed checkpoint");
                 lzmaList.push_back({at, ln, (uint32_t)kn}); lzmaCur = 0;
             }
             const uint64_t use = r.var(); if (r.bad || use > 1) return fail("a malformed checkpoint");
@@ -1641,6 +1664,9 @@ bool EncoderBudget(uint64_t Need, uint64_t Release) {
 }
 namespace { uint64_t SegmentHash(const uint8_t *p, size_t n, uint64_t h = 1469598103934665603ull) { for (size_t i = 0; i < n; ++i) { h ^= p[i]; h *= 1099511628211ull; } return h; } }
 
+//The content a codec's description may make: 4 GiB at WIDTH 32 (its registers), 1 TiB at WIDTH 64
+uint64_t MaxContent(const Description &D) { return D.width == 64 ? (1ull << 40) : 0xFFFFFFFFull; }
+
 bool MintInto(const Description &D, const uint8_t *Shipped, size_t N, size_t ContentSize, uint8_t *Buf, size_t ContentCap, uint64_t Spacing,
               size_t &ContentLen, std::vector<uint8_t> &Record, std::string &Err, bool Predict, const std::vector<Side> &Sides) {
     if (D.view) { Err = "a VIEW lists files; it codes no stream"; return false; }
@@ -1649,7 +1675,7 @@ bool MintInto(const Description &D, const uint8_t *Shipped, size_t N, size_t Con
     const uint8_t *const Original = Shipped;
     std::vector<uint8_t> Swapped;
     if (!D.swap16.empty()) { Swapped.assign(Shipped, Shipped + N); SwapPairs(D, Swapped.data(), 0, N, N); Shipped = Swapped.data(); }
-    if (ContentCap > 0xFFFFFFFFu || ContentSize > ContentCap) { Err = "content over 4 GiB is not supported"; return false; }
+    if (ContentCap > MaxContent(D) || ContentSize > ContentCap) { Err = D.width == 64 ? "content over 1 TiB is not supported" : "content over 4 GiB needs WIDTH 64"; return false; }
     Spec S(D);
     if (!S.ok) { Err = "a description too complex to run"; return false; }
     bool predicted = Predict && UsesPrediction(D);
@@ -1681,6 +1707,7 @@ bool MintInto(const Description &D, const uint8_t *Shipped, size_t N, size_t Con
         else { e8first = std::move(m.e8done); m.e8done.clear(); }        // ahead what the encoder saw): the real bytes
         if (ContentSize && m.place() != ContentSize) { Err = "decode: the content is not the size expected"; return false; }
         if (pass && m.place() != ContentLen) { Err = "decode: the content is not the size expected"; return false; }
+        if (m.place() > ContentCap) { Err = "decode: content past its buffer"; return false; }
         ContentLen = m.place();
         if (pass && !m.predictedAny) predicted = false;   // nothing the family made (an archive of stored members): a plain record
     }
@@ -1739,7 +1766,7 @@ bool MintInto(const Description &D, const uint8_t *Shipped, size_t N, size_t Con
 
 bool Mint(const Description &D, const uint8_t *Shipped, size_t N, size_t ContentSize, size_t ContentCap, uint64_t Spacing,
           std::vector<uint8_t> &Content, std::vector<uint8_t> &Record, std::string &Err, bool Predict, const std::vector<Side> &Sides) {
-    if (ContentCap > 0xFFFFFFFFu || ContentSize > ContentCap) { Err = "content over 4 GiB is not supported"; return false; }
+    if (ContentCap > MaxContent(D) || ContentSize > ContentCap) { Err = D.width == 64 ? "content over 1 TiB is not supported" : "content over 4 GiB needs WIDTH 64"; return false; }
     Content.assign(ContentCap, 0); size_t len = 0;
     if (!MintInto(D, Shipped, N, ContentSize, Content.data(), ContentCap, Spacing, len, Record, Err, Predict, Sides)) return false;
     Content.resize(len); return true;
@@ -1928,7 +1955,7 @@ std::shared_ptr<CodedByteSource> CodedByteSource::Create(std::shared_ptr<ByteSou
     if (S->I->D.view) { Err = "a VIEW lists files; it codes no stream"; return nullptr; }
     S->I->S = std::make_unique<Spec>(S->I->D);
     if (!S->I->S->ok) { Err = "a description too complex to run"; return nullptr; }
-    if (Content->size() > 0xFFFFFFFFu) { Err = "content over 4 GiB is not supported"; return nullptr; }
+    if (Content->size() > MaxContent(S->I->D)) { Err = S->I->D.width == 64 ? "content over 1 TiB is not supported" : "content over 4 GiB needs WIDTH 64"; return nullptr; }
     //ISA 10: its side inputs, read whole (a header, a table: kMaxSideBytes together)
     {
         const Description &D = S->I->D;

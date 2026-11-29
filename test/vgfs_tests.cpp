@@ -6769,6 +6769,39 @@ TEST(a_disc_absorbed_over_its_containers_shows_only_its_install) {
     VfsAttr a; CHECK_EQ(VfsGetattr(S, "G/GAME.CAB", a), -ENOENT);
 }
 
+// A view's SIDE inputs are hidden wherever the view is (the Packagizer, 2026-11-29: an InstallShield view's data1.hdr and
+// volume showed at the target of the tree reading it); a side placed elsewhere shows.
+TEST(a_views_side_inputs_are_hidden_where_the_view_is) {
+    TmpDir t;
+    std::string err;
+    coding::Description VD; CHECK(coding::Read(kToyView, VD, err));
+    const uint32_t At = 512;
+    std::vector<uint8_t> Disc = toyContent({ {"game.exe", 0, At, 5} }, "hello", At);
+    MemByteSource DS(Disc); std::vector<coding::ViewEntry> V; CHECK(coding::RunView(VD, DS, V, err));
+    const auto W = [&](const char *N, const void *P, size_t Sz) { std::ofstream(t / N, std::ios::binary).write((const char *)P, (std::streamsize)Sz); };
+    W("disc.bin", Disc.data(), Disc.size()); W("data1.hdr", "HDR!", 4); W("other.hdr", "OTHER", 5);
+    const std::string L = coding::ViewListing(V); W("disc.vgview", L.data(), L.size());
+    vgtree::Table T; T.bases = { "bafyview" };
+    vgtree::Entry E; E.path = "game.exe"; E.op = vgtree::Entry::Same; E.base = 0; E.basePath = "game.exe"; E.size = 5; T.entries = { E };
+    CHECK(vgtree::WriteTree(t.str("t.vgtz"), T, {}, {}, err));
+    const auto Spec_ = [&](bool SideElsewhere) {
+        return std::string(R"J({"mountpoint":"/m","readonly":true,"layers":[)J")
+        + R"J({"type":"file","source":")J" + t.str("disc.bin") + R"J(","target":"G","cid":"bafydisc","bytesOnly":true},)J"
+        + R"J({"type":"file","source":")J" + t.str("data1.hdr") + R"J(","target":")J" + (SideElsewhere ? "Setup" : "G") + R"J(","cid":"bafyhdr"},)J"
+        + R"J({"type":"file","source":")J" + t.str("other.hdr") + R"J(","target":"G","cid":"bafyother"},)J"
+        + R"J({"type":"view","source":")J" + t.str("disc.vgview") + R"J(","bases":["bafydisc"],"sides":["bafyhdr"],"target":"G","cid":"bafyview","bytesOnly":true},)J"
+        + R"J({"type":"tree","source":")J" + t.str("t.vgtz") + R"J(","bases":["bafyview"],"target":"G","cid":"bafytree"}]})J"; };
+    {   Spec sp; CHECK(ParseSpecText(Spec_(false), sp, err)); if (!err.empty()) std::cerr << "  side spec: " << err << "\n"; VfsState S; CHECK(S.Init(sp, err));
+        std::set<std::string> In; CHECK_EQ(VfsReaddir(S, "G", [&](const std::string &n) { In.insert(n); }), 0);
+        In.erase("."); In.erase("..");
+        CHECK(In == (std::set<std::string>{ "game.exe", "other.hdr" }));          // its side gone; a file it does not name stays
+        VfsAttr a; CHECK_EQ(VfsGetattr(S, "G/data1.hdr", a), -ENOENT);
+    }
+    {   Spec sp; CHECK(ParseSpecText(Spec_(true), sp, err)); VfsState S; CHECK(S.Init(sp, err));
+        VfsAttr a; CHECK_EQ(VfsGetattr(S, "Setup/data1.hdr", a), 0);                // placed elsewhere: shows
+    }
+}
+
 
 // Several LZMA streams in one coded stream, read across all of them (a non-solid installer): the family keeps two encoders
 // live, so reading a third evicts one mid-stream, which then starts again; every byte still the stream's.
@@ -6888,4 +6921,81 @@ TEST(a_view_writes_files_of_its_own_bytes) {
     //a content extent between written parts may touch the content extent before only through them
     { std::vector<coding::ViewEntry> X; std::string E;
       CHECK(coding::ReadViewListing("VGVIEW 1\nf\ta\t5\t8+2,w0+1,10+2\t61\n", X, E, 4096) && X[0].size() == 5); }
+}
+
+// WIDTH 64 (ISA 10): a codec's registers, expressions and arrays in 64 bits (contents and streams past 4 GiB: FIFA 12's
+// data.zip, NWN2's installer); WIDTH 32 (the default) computes exactly as before (mod 2^32), through every path (folded
+// constants, affine forms, micro-ops). A DEC of a register takes two decisions at 64; checkpoints keep 64-bit registers;
+// an operand an op takes as 32 bits past 32 bits is refused; a place set anywhere (a peer's description) is refused,
+// never read or written outside the content.
+TEST(a_width_64_description_computes_in_64_bits) {
+    const auto Desc = [](const char *Width, const std::string &Checks, const char *Sides = "") {
+        return std::string(R"J({"NAME": "wide (test)", "ISA": 10, "CODER": "BITS",)J") + Width + Sides + R"J( "REGISTERS": {"place": 0, "left": 1, "big": 2, "t": 3, "s": 4, "keep": 5, "n": 6},
+  "ENTRY": "@start", "CODE": ["@start",)J" + Checks + R"J(
+    "set keep (shl 1 40)",
+    "@loop", "mark",
+    "decode: set left (shr (inleft) 3)", "code: set left (xleft)", "jz left @done",
+    "decode: set big (add (shl (inleft) 30) 7)", "dec big",
+    "code: assert (eq big (add (shl (shl (xleft) 3) 30) 7))",
+    "assert (eq keep (shl 1 40))",
+    "set n 64", "jz (lt left 64) @go", "set n left", "@go",
+    "byterun n", "jmp @loop", "@done", "end"]})J";
+    };
+    const std::string Wide = R"J(
+    "set big (shl 1 40)", "assert (ne big 0)",
+    "set t 4294967295", "set s (add t 1)", "assert (eq (shr s 32) 1)", "set s (add (xor t 0) 1)", "assert (eq (shr s 32) 1)",
+    "set t 16777217", "set s (add (shl t 8) 3)", "assert (eq (shr s 32) 1)", "set s (mul (xor t 0) t)", "assert (eq (shr s 48) 1)",)J";
+    const std::string Narrow = R"J(
+    "set big (shl 1 40)", "assert (eq big 0)",
+    "set t 4294967295", "set s (add t 1)", "assert (eq s 0)", "set s (add (xor t 0) 1)", "assert (eq s 0)",
+    "set t 16777217", "set s (add (shl t 8) 3)", "assert (eq s 259)", "set s (mul (xor t 0) t)", "assert (eq s 33554433)",)J";
+    std::vector<uint8_t> shipped(600000); for (size_t i = 0; i < shipped.size(); ++i) shipped[i] = (uint8_t)(i * 31 + (i >> 4));
+    std::string err;
+    //minted with a checkpoint every 64 KiB, read back from many of them (restored 64-bit registers, DEC's halves)
+    const auto RoundTrip = [&](const std::string &T) {
+        coding::Description D; err.clear(); if (!coding::Read(T, D, err)) return std::string("READ: ") + err;
+        std::vector<uint8_t> content, rec;
+        if (!coding::Mint(D, shipped.data(), shipped.size(), 0, 1 << 20, 65536, content, rec, err)) return std::string("MINT: ") + err;
+        if (content != shipped) return std::string("content");
+        auto Src = coding::CodedByteSource::Create(std::make_shared<MemByteSource>(coding::Serialize(D)), std::make_shared<MemByteSource>(rec), std::make_shared<MemByteSource>(content), 0, err);
+        if (!Src || Src->checkpoints() < 5) return std::string("CREATE: ") + err + (Src ? " checkpoints " + std::to_string(Src->checkpoints()) : "");
+        for (const uint64_t Off : { (uint64_t)599800, (uint64_t)310000, (uint64_t)300, (uint64_t)0, (uint64_t)450000, (uint64_t)123456 }) {
+            std::vector<uint8_t> B(100); if (!Src->preadAll(B.data(), B.size(), Off) || std::memcmp(B.data(), shipped.data() + Off, 100) != 0) return std::string("READ BACK at ") + std::to_string(Off);
+        }
+        return std::string();
+    };
+    CHECK_EQ(RoundTrip(Desc(R"J( "WIDTH": 64,)J", Wide)), std::string());
+    {   std::string N = Desc("", Narrow);                                                 // 32: the wrapped values, each
+        N.replace(N.find("\"set keep (shl 1 40)\""), 21, "\"set keep 0\"");
+        N.replace(N.find("\"assert (eq keep (shl 1 40))\""), 29, "\"assert (eq keep 0)\"");
+        CHECK_EQ(RoundTrip(N), std::string()); }
+    {   coding::Description D; err.clear(); CHECK(coding::Read(Desc("", Wide), D, err));             // 32 refuses what 64 computes
+        std::vector<uint8_t> content, rec;
+        CHECK(!coding::Mint(D, shipped.data(), shipped.size(), 0, 1 << 20, 65536, content, rec, err) && Has(err, "rule"));
+        const auto T = coding::Serialize(D); CHECK(std::string(T.begin(), T.end()).find("WIDTH") == std::string::npos);
+    }
+    {   coding::Description D; CHECK(coding::Read(Desc(R"J( "WIDTH": 64,)J", Wide), D, err)); const auto T = coding::Serialize(D);
+        CHECK(std::string(T.begin(), T.end()).find("\"WIDTH\": 64") != std::string::npos); }
+    //a peer's description at 64, refused (never a read or a write outside the content, never a run without end)
+    const auto Refused = [&](const std::string &Checks, const char *Why, const char *Sides = "") {
+        coding::Description D; err.clear(); if (!coding::Read(Desc(R"J( "WIDTH": 64,)J", Checks, Sides), D, err)) return "READ: " + err;
+        std::vector<uint8_t> content, rec;
+        const auto T0 = std::chrono::steady_clock::now();
+        if (coding::Mint(D, shipped.data(), shipped.size(), 0, 1 << 20, 65536, content, rec, err)) return std::string("minted");
+        if (std::chrono::steady_clock::now() - T0 > std::chrono::seconds(30)) return "slow: " + err;
+        return Has(err, Why) ? std::string() : err;
+    };
+    CHECK_EQ(Refused(R"J("set t (add (shl 1 32) 1)", "rawbytes free t s",)J", "over 32 bits"), std::string());
+    CHECK_EQ(Refused(R"J("decode: set place (sub 0 8)", "byterun 8",)J", "more content than expected"), std::string());
+    CHECK_EQ(Refused(R"J("decode: set place (sub 0 8)", "outcopy 16 1",)J", "more content than expected"), std::string());
+    CHECK_EQ(Refused(R"J("decode: set place 100", "outcopy 16 (add (shl 1 32) 5)",)J", "over 32 bits"), std::string());
+    CHECK_EQ(Refused(R"J("code: set place (sub 0 4096)", "code: byterun 8192",)J", "past the content"), std::string());
+    CHECK_EQ(Refused(R"J("set t (sub 0 1)", "decode: set s (su32 0 t)",)J", "side read past its end", R"J( "SIDES": 1,)J"), std::string());
+    CHECK_EQ(Refused(R"J("@spin", "set place (add place 65536)", "jmp @spin",)J", "without making progress"), std::string());
+    CHECK_EQ(Refused(R"J("decode: set place (shl 1 41)", "end",)J", "past its buffer"), std::string());
+    //WIDTH is 32 or 64, ISA 10, a codec's
+    for (const char *Bad : { R"J({"NAME": "w", "ISA": 10, "CODER": "BITS", "WIDTH": 48, "ENTRY": "@s", "CODE": ["@s", "end"]})J",
+                             R"J({"NAME": "w", "ISA": 9, "CODER": "BITS", "WIDTH": 64, "ENTRY": "@s", "CODE": ["@s", "end"]})J",
+                             R"J({"NAME": "w", "ISA": 10, "MODE": "VIEW", "NAMES": "ascii", "WIDTH": 64, "ENTRY": "@s", "CODE": ["@s", "end"]})J" })
+    { coding::Description D; std::string e; const bool R = coding::Read(Bad, D, e); CHECK(!R && Has(e, "WIDTH")); if (R || !Has(e, "WIDTH")) std::cerr << "  width: " << R << " " << e << "\n"; }
 }

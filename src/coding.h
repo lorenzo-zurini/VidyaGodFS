@@ -180,6 +180,7 @@ struct Description {
     uint32_t isa = 4;                                   // the instruction set it needs (a builder using newer ops says so)
     bool view = false;                                  // ISA 10: MODE "VIEW" (viewmode.h), else a codec
     uint8_t names = kNamesUtf8;                         // VIEW: how its names are written
+    uint8_t width = 32;                                 // ISA 10: WIDTH, a codec's register bits (32; 64: contents and streams past 4 GiB)
     uint8_t sides = 0;                                  // ISA 10: side inputs it reads ("SIDES": n, the stream as side 0 among them)
     //ISA 10: stream regions [at, at+n) the coder reads BYTE-PAIR SWAPPED (pairs from at; a last odd byte as it is; n
     //0xFFFFFFFF: to the stream's end), sorted, apart: a format of big-endian 16-bit words read LSB-first (Installer
@@ -227,6 +228,7 @@ bool Parse(const uint8_t *Data, size_t N, Description &D, std::string &Err);
 // `Shipped` (the stream's size, 0 unknown) lets a small stream still split into enough segments to decode in parallel.
 // Plain: the spacing for a plain record of a description with families (an expansion's).
 uint64_t SuggestedSpacing(const Description &D, uint64_t Shipped = 0, bool Plain = false);
+uint64_t MaxContent(const Description &D);                           // the content its description may make: 4 GiB (WIDTH 32), 1 TiB (WIDTH 64)
 
 // Mint: decode `Shipped` with `D` into its content and a RECORD (the decisions, plus checkpoints every `Spacing`
 // shipped bytes at the description's MARK points), then code it back and refuse unless every byte matches.

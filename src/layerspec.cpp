@@ -124,19 +124,21 @@ bool ParseSpecText(const std::string &Text, Spec &Out, std::string &Err)
                 if (!L.contains("name") || !L["name"].is_string() || NormalizeVPath(L["name"].get<std::string>()).empty()) return Bad("a coded stream needs the name it appears by");
                 LS.description = L["description"].dump();
                 LS.name = NormalizeVPath(L["name"].get<std::string>());
-                if (L.contains("sides"))
+            }
+            //side inputs: a coded stream reads them; a view's are only named (its listing was made with them), so whatever
+            //hides the view hides them too
+            if (L.contains("sides"))
+            {
+                if (LS.type != LayerType::Coded && LS.type != LayerType::View) return Bad("only a coded stream or a view has side inputs");
+                if (!L["sides"].is_array()) return Bad("sides must be an array of CIDs");
+                for (const auto &B : L["sides"])
                 {
-                    if (!L["sides"].is_array()) return Bad("sides must be an array of CIDs");
-                    for (const auto &B : L["sides"])
-                    {
-                        if (!B.is_string() || B.get<std::string>().empty()) return Bad("a side input must be a CID");
-                        if (std::find(LS.sides.begin(), LS.sides.end(), B.get<std::string>()) != LS.sides.end()) return Bad("side input " + B.get<std::string>() + " is named twice");
-                        LS.sides.push_back(B.get<std::string>());
-                    }
+                    if (!B.is_string() || B.get<std::string>().empty()) return Bad("a side input must be a CID");
+                    if (std::find(LS.sides.begin(), LS.sides.end(), B.get<std::string>()) != LS.sides.end()) return Bad("side input " + B.get<std::string>() + " is named twice");
+                    LS.sides.push_back(B.get<std::string>());
                 }
             }
-            else if (L.contains("sides")) return Bad("only a coded stream has side inputs");
-            else if (L.contains("description") || L.contains("name")) return Bad("only a coded stream has a description and a name");
+            if (LS.type != LayerType::Coded && (L.contains("description") || L.contains("name"))) return Bad("only a coded stream has a description and a name");
             if (L.contains("hide"))
             {
                 if (!L["hide"].is_array()) return Bad("hide must be an array of paths");
