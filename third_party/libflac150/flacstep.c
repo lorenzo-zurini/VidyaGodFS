@@ -24,22 +24,31 @@ static FLAC__StreamEncoderWriteStatus flacstep_write_(const FLAC__StreamEncoder 
 static int flacstep_frame_(const FlacStepCfg *c, const int32_t *pcm, unsigned n, uint32_t k, uint8_t **out, size_t *outn);
 
 /* Does this build, on this machine, make the reference frames? Its libm (flacmath.h) runs FMA instructions, and what a
- * compiler fuses decides its last bits: so once a process, a pinned block (4096 stereo samples, integers only) is made at
- * level 8 and its frame compared with the one the reference encoder made of it (`flac -8 --blocksize=4096`, libFLAC 1.5.0
- * on glibc 2.44: 10,394 bytes, FNV-1a 64 below). Any other machine or build makes no frame at all, never a different one. */
+ * compiler fuses and reorders decides the last bits of its sums: so once a process, a pinned stream (100,000 stereo
+ * samples of a tone and noise, integers only) is made at level 8, frame by frame, and compared with what the reference
+ * encoder made of it (`flac -8 --blocksize=4096`, libFLAC 1.5.0 on glibc 2.44: 25 frames, 224,077 bytes, FNV-1a 64 below).
+ * Any other machine or build makes no frame at all, never a different one. */
 static int flacstep_selftest_(void) {
-    static int32_t p[4096 * 2]; uint32_t X = 12345;
-    for (int i = 0; i < 4096; ++i) for (int c = 0; c < 2; ++c) {
+    enum { NS = 100000 };
+    int32_t *p = (int32_t *)malloc(sizeof(int32_t) * NS * 2);
+    if (!p) return 0;
+    uint32_t X = 7;
+    for (unsigned i = 0; i < NS; ++i) for (int c = 0; c < 2; ++c) {
         X = X * 1664525u + 1013904223u;
-        const int per = c ? 97 : 251, ph = i % per;
-        p[i * 2 + c] = (ph < per / 2 ? ph : per - ph) * 50000 / per - 12500 + (int)((X >> 22) & 511) - 256;
+        const int per = c ? 203 : 370, ph = (int)(i % per), tri = (ph < per / 2 ? ph : per - ph) * 36000 / per - 9000;
+        p[i * 2 + c] = tri + (int)((X >> 20) & 255) - 128;
     }
     const FlacStepCfg C = { 8, 4096, -1, -1, 2, 16, 44100 };
-    uint8_t *o = NULL; size_t n = 0;
-    if (flacstep_frame_(&C, p, 4096, 0, &o, &n) != 0) return 0;
-    uint64_t h = 1469598103934665603ull; for (size_t i = 0; i < n; ++i) { h ^= o[i]; h *= 1099511628211ull; }
-    free(o);
-    return n == 10394 && h == 10847283011141923909ull;
+    uint64_t h = 1469598103934665603ull, total = 0; int ok = 1;
+    for (uint32_t k = 0; ok && k * 4096u < NS; ++k) {
+        const unsigned cnt = NS - k * 4096u < 4096u ? NS - k * 4096u : 4096u;
+        uint8_t *o = NULL; size_t n = 0;
+        if (flacstep_frame_(&C, p + (size_t)k * 4096u * 2, cnt, k, &o, &n) != 0) { ok = 0; break; }
+        for (size_t i = 0; i < n; ++i) { h ^= o[i]; h *= 1099511628211ull; }
+        total += n; free(o);
+    }
+    free(p);
+    return ok && total == 224077 && h == 4537299673526506200ull;
 }
 static int flacstep_machine_(void) {
 #if defined(__x86_64__) || defined(__i386__)

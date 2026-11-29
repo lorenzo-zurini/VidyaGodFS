@@ -7130,3 +7130,52 @@ TEST(the_flac_family_refuses_a_description_that_only_makes_frames) {
         else CHECK(!Ok && Has(err, "again and again"));
     }
 }
+
+// A mint's decisions in a file (SetMintScratch: a solid stream of a billion decisions fills disk, not memory) are the same
+// decisions: the record is byte for byte the one a mint in memory makes, and the file is gone (unlinked at once).
+TEST(a_mint_keeps_its_decisions_on_disk_and_makes_the_same_record) {
+    using namespace lzma_t;
+    std::string err;
+    coding::Description D; CHECK(coding::Read(kLzma2Desc, D, err));
+    auto C = Content(1u << 20); { uint32_t X = 5; for (size_t i = 0; i < (256u << 10); ++i) { X = X * 1664525u + 1013904223u; C.push_back((uint8_t)(X >> 24)); } }
+    const auto S = Family(C);
+    std::vector<uint8_t> c1, r1, c2, r2, p1, q1, p2, q2;
+    CHECK(coding::Mint(D, S.data(), S.size(), 0, C.size() + 4096, 64u << 10, c1, r1, err));                  // memory
+    CHECK(coding::Mint(D, S.data(), S.size(), 0, C.size() + 4096, 64u << 10, p1, q1, err, false));            // (plain)
+    TmpDir t;
+    coding::SetMintScratch(t.str(""));
+    coding::DebugMintDecisionsFirst(4096);                                    // (a small file first: it grows, moved, many times,
+                                                                              // and the family stream's drop punches its holes)
+    CHECK(coding::Mint(D, S.data(), S.size(), 0, C.size() + 4096, 64u << 10, c2, r2, err));                  // a file
+    CHECK(coding::DebugMintUsedFile());
+    if (!err.empty()) std::cerr << "  scratch mint: " << err << " in " << t.str("") << "\n";
+    CHECK(coding::Mint(D, S.data(), S.size(), 0, C.size() + 4096, 64u << 10, p2, q2, err, false));
+    CHECK(coding::DebugMintUsedFile() && q2.size() > 4096 * 4);              // (the plain record's decisions passed the first size)
+    coding::DebugMintDecisionsFirst(0); coding::SetMintScratch("");
+    CHECK(c1 == C && c2 == C && r1 == r2 && q1 == q2 && r1.size() < q1.size());
+    //a folder that takes no file: the mint keeps its decisions in memory, as without one
+    coding::SetMintScratch(t.str("") + "/no such folder");
+    std::vector<uint8_t> c3, r3; CHECK(coding::Mint(D, S.data(), S.size(), 0, C.size() + 4096, 64u << 10, c3, r3, err) && r3 == r1 && !coding::DebugMintUsedFile());
+    coding::SetMintScratch("");
+    //a read that fails says why (another content than the record's: its segments' bytes are not the mint's)
+    { auto Bad = C; Bad[Bad.size() / 2] ^= 1;
+      auto Src = coding::CodedByteSource::Create(std::make_shared<MemByteSource>(coding::Serialize(D)), std::make_shared<MemByteSource>(r1), std::make_shared<MemByteSource>(Bad), 0, err);
+      CHECK(Src); if (Src) { std::vector<uint8_t> B(S.size()); CHECK(!Src->preadAll(B.data(), B.size(), 0) && Has(Src->lastError(), "segment")); } }
+    size_t Left = 0; for (const auto &E : std::filesystem::directory_iterator(t.str(""))) { (void)E; ++Left; }
+    CHECK_EQ(Left, (size_t)0);
+}
+
+// (inbytes): the stream's bytes left, where (inleft) counts bits (and so saturates past 2^29 bytes at WIDTH 32): equal to
+// inleft / 8 wherever the coder stands, a byte begun counted as read
+TEST(inbytes_is_the_streams_bytes_left) {
+    const char *T = R"J({"NAME": "bytes left (test)", "ISA": 10, "CODER": "BITS", "REGISTERS": {"left": 1, "c": 2},
+      "ENTRY": "@s", "CODE": ["@s", "decode: assert (eq (inbytes) (shr (inleft) 3))", "raw free 3 c",
+        "decode: assert (eq (inbytes) (shr (inleft) 3))", "raw free 5 c", "decode: assert (eq (inbytes) 4)",
+        "decode: set left (inbytes)", "code: set left (xleft)", "byterun left", "decode: assert (eq (inbytes) 0)", "end"]})J";
+    coding::Description D; std::string err; CHECK(coding::Read(T, D, err));
+    const std::vector<uint8_t> S = { 0x15, 'a', 'b', 'c', 'd' };
+    std::vector<uint8_t> content, rec;
+    CHECK(coding::Mint(D, S.data(), S.size(), 0, 1 << 16, 1024, content, rec, err) && content == std::vector<uint8_t>({ 'a', 'b', 'c', 'd' }));
+    if (!err.empty()) std::cerr << "  inbytes: " << err << "\n";
+    CHECK(!coding::Read(R"J({"NAME": "x", "ISA": 9, "CODER": "BITS", "REGISTERS": {"a": 1}, "ENTRY": "@s", "CODE": ["@s", "set a (inbytes)", "end"]})J", D, err));
+}

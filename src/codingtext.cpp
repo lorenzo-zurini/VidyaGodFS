@@ -102,13 +102,13 @@ const std::vector<ExName> &ExNames() {
         {"and", EX_AND, 2}, {"or", EX_OR, 2}, {"xor", EX_XOR, 2}, {"lt", EX_LT, 2}, {"eq", EX_EQ, 2},
         {"ne", EX_NE, 2}, {"ge", EX_GE, 2}, {"byte", EX_BYTE, 1}, {"table", EX_TABLE, -1}, {"arr", EX_ARR, -1},
         {"log2slot", EX_LOG2SLOT, 1}, {"bitpos", EX_BITPOS, 0}, {"dleft", EX_DLEFT, 0}, {"xleft", EX_XLEFT, 0},
-        {"inleft", EX_INLEFT, 0}, {"streampos", EX_STREAMPOS, 0},
+        {"inleft", EX_INLEFT, 0}, {"inbytes", EX_INBYTES, 0}, {"streampos", EX_STREAMPOS, 0},
         {"u16", EX_U16, 1}, {"u32", EX_U32, 1}, {"u16be", EX_U16BE, 1}, {"u32be", EX_U32BE, 1}, {"div", EX_DIV, 2}, {"mod", EX_MOD, 2},
         {"sbyte", EX_SBYTE, -2}, {"su16", EX_SU16, -2}, {"su32", EX_SU32, -2}, {"slen", EX_SLEN, -3}, {"sar", EX_SAR, 2},
     };
     return s;
 }
-static_assert(EX_COUNT == 34, "an expression without a text form: add its name");
+static_assert(EX_COUNT == 35, "an expression without a text form: add its name");
 
 const char *FamilyName(uint8_t f) { return f == kFamilyLz4hc ? "lz4hc" : f == kFamilyZlib ? "zlib" : nullptr; }
 

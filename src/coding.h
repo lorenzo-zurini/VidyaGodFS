@@ -73,6 +73,7 @@ enum ExOp : uint8_t {
     // ---- ISA 10
     EX_SAR,       // a >> b, arithmetic: a read as a signed number of the description's WIDTH (b at or past the width: all
                   // its sign); FLAC's LPC quantisation shift and mid/side
+    EX_INBYTES,   // DECODE: shipped BYTES not yet read (inleft counts bits: past 2^29 bytes left, it saturates at WIDTH 32)
     EX_COUNT
 };
 enum OpCode : uint8_t {
@@ -247,6 +248,12 @@ bool Parse(const uint8_t *Data, size_t N, Description &D, std::string &Err);
 // Plain: the spacing for a plain record of a description with families (an expansion's).
 uint64_t SuggestedSpacing(const Description &D, uint64_t Shipped = 0, bool Plain = false);
 uint64_t MaxContent(const Description &D);                           // the content its description may make: 4 GiB (WIDTH 32), 1 TiB (WIDTH 64)
+// The folder a mint keeps its decisions in (a sparse file, so a stream of a billion decisions fills disk, not memory);
+// "" (the default): memory
+void SetMintScratch(const std::string &Dir);   // (this thread's mints)
+std::string MintScratch();
+void DebugMintDecisionsFirst(size_t N);        // (tests) a decision file's first size, in decisions (0: 2^26)
+bool DebugMintUsedFile();                       // (tests) the last mint on this thread kept its decisions in a file
 bool UsesFlacFamily(const Description &D);   // a description opening FLAC streams
 
 // Mint: decode `Shipped` with `D` into its content and a RECORD (the decisions, plus checkpoints every `Spacing`
@@ -297,6 +304,7 @@ public:
     void     debugStreamBudget(uint64_t Steps);                // (tests) what the families may spend, the whole stream's
     void     debugLzxKept(uint64_t Bytes);                     // (tests) the LZX family's frames kept (64 MiB)
     void     debugLzmaKept(uint64_t Bytes);                    // (tests) the LZMA family's chunks kept (64 MiB); all made again
+    std::string lastError() const;                             // why the last segment that failed to decode did ("": none)
     void     debugFlacKept(uint64_t Bytes);                    // (tests) the FLAC family's frames kept (64 MiB); all made again
     void     debugDropOnNextWake();
     struct Ck { uint64_t out = 0, rec = 0, recLen = 0, dec = 0, hash = 0; };   // hash: a predicted record's, of the segment's shipped bytes

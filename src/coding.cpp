@@ -16,6 +16,9 @@
 #include <functional>
 #include <array>
 #include <list>
+#include <unistd.h>
+#include <fcntl.h>
+#include <sys/mman.h>
 #include <map>
 #include <mutex>
 #include <queue>
@@ -137,7 +140,7 @@ bool Validate(const Description &D, std::string &Err) {
             if (p.op == OP_ETAB || p.op == OP_WTAB) for (const uint32_t c : D.tables[p.imm]) if (c > 255) { Err = "a table a view writes from holds bytes (0..255)"; return false; }
         }
         for (const Ex &e : D.ex)
-            if (e.op == EX_BITPOS || e.op == EX_DLEFT || e.op == EX_INLEFT || e.op == EX_STREAMPOS) { Err = "a view has no stream: bitpos dleft inleft streampos mean nothing in it"; return false; }
+            if (e.op == EX_BITPOS || e.op == EX_DLEFT || e.op == EX_INLEFT || e.op == EX_INBYTES || e.op == EX_STREAMPOS) { Err = "a view has no stream: bitpos dleft inleft streampos mean nothing in it"; return false; }
     }
     if (!D.swap16.empty()) {
         if (D.isa < 10 || D.view) { Err = D.view ? "a view has no stream to swap (SWAP16)" : "SWAP16 is ISA 10"; return false; }
@@ -153,7 +156,7 @@ bool Validate(const Description &D, std::string &Err) {
     for (const Ex &e : D.ex) {
         if ((e.op == EX_TABLE && e.imm >= nt) || (e.op == EX_ARR && e.imm >= na)) { Err = "an expression naming something the description lacks"; return false; }
         if (e.op >= EX_SBYTE && e.op <= EX_SLEN && (D.isa < 10 || e.imm >= D.sides)) { Err = D.isa < 10 ? "an expression newer than the instruction set it names" : "a side read of a side the description does not declare (SIDES)"; return false; }
-        if ((e.op == EX_STREAMPOS && D.isa < 4) || (e.op >= EX_U16 && e.op <= EX_U32BE && D.isa < 6) || (DivEx(e.op) && D.isa < 7) || (e.op == EX_SAR && D.isa < 10)) { Err = "an expression newer than the instruction set it names"; return false; }
+        if ((e.op == EX_STREAMPOS && D.isa < 4) || (e.op >= EX_U16 && e.op <= EX_U32BE && D.isa < 6) || (DivEx(e.op) && D.isa < 7) || ((e.op == EX_SAR || e.op == EX_INBYTES) && D.isa < 10)) { Err = "an expression newer than the instruction set it names"; return false; }
     }
     return true;
 }
@@ -172,7 +175,7 @@ struct PriceInit { PriceInit() { for (uint32_t i = 8; i < 2048; i += 16) { uint3
 enum : uint8_t { M_ADD, M_ADDI, M_SUB, M_SUBI, M_RSUBI, M_MUL, M_MULI, M_SHL, M_SHLI, M_SHR, M_SHRI, M_AND, M_ANDI, M_OR, M_ORI, M_XOR, M_XORI,
                  M_LT, M_LTI, M_EQ, M_EQI, M_NE, M_NEI, M_GE, M_GEI, M_LDI, M_COPY,
                  M_BYTE, M_TABLE, M_ARR, M_LOG2, M_BITPOS, M_DLEFT, M_XLEFT, M_INLEFT, M_SPOS, M_U16, M_U32, M_U16BE, M_U32BE,
-                 M_DIV, M_DIVI, M_MOD, M_MODI, M_SBYTE, M_SU16, M_SU32, M_SLEN, M_SAR, M_SARI };
+                 M_DIV, M_DIVI, M_MOD, M_MODI, M_SBYTE, M_SU16, M_SU32, M_SLEN, M_SAR, M_SARI, M_INBYTES };
 //A register's or an expression's value: 64 bits, kept within the description's WIDTH (22.15: 32 unless it says 64) by a mask
 //on every result, so a 32-bit description computes exactly as on 32-bit registers (arithmetic mod 2^32)
 using Val = uint64_t;
@@ -239,11 +242,11 @@ struct Spec {
             for (const uint16_t i : nodes) {
                 if (isConst[i] || D.ex[i].op == EX_REG) continue;
                 const Ex &e = D.ex[i]; const uint16_t d = (uint16_t)(kRegs + i);
-                if (UnaryEx(e.op) || e.op == EX_BITPOS || e.op == EX_DLEFT || e.op == EX_XLEFT || e.op == EX_INLEFT || e.op == EX_STREAMPOS || e.op == EX_SLEN) {
+                if (UnaryEx(e.op) || e.op == EX_BITPOS || e.op == EX_DLEFT || e.op == EX_XLEFT || e.op == EX_INLEFT || e.op == EX_INBYTES || e.op == EX_STREAMPOS || e.op == EX_SLEN) {
                     uint16_t a = 0;
                     if (UnaryEx(e.op)) { if (isConst[e.a]) { mu.push_back({M_LDI, d, 0, 0, cval[e.a]}); a = d; } else a = loc(e.a); }
                     const uint8_t c = e.op == EX_BYTE ? M_BYTE : e.op == EX_TABLE ? M_TABLE : e.op == EX_ARR ? M_ARR : e.op == EX_LOG2SLOT ? M_LOG2 :
-                                      e.op == EX_BITPOS ? M_BITPOS : e.op == EX_DLEFT ? M_DLEFT : e.op == EX_XLEFT ? M_XLEFT : e.op == EX_INLEFT ? M_INLEFT :
+                                      e.op == EX_BITPOS ? M_BITPOS : e.op == EX_DLEFT ? M_DLEFT : e.op == EX_XLEFT ? M_XLEFT : e.op == EX_INLEFT ? M_INLEFT : e.op == EX_INBYTES ? M_INBYTES :
                                       e.op == EX_U16 ? M_U16 : e.op == EX_U32 ? M_U32 : e.op == EX_U16BE ? M_U16BE : e.op == EX_U32BE ? M_U32BE :
                                       e.op == EX_SBYTE ? M_SBYTE : e.op == EX_SU16 ? M_SU16 : e.op == EX_SU32 ? M_SU32 : e.op == EX_SLEN ? M_SLEN : M_SPOS;
                     mu.push_back({c, d, a, 0, e.imm}); continue;
@@ -543,10 +546,14 @@ struct PredictCache {
     //chunk is asked for; its chunks kept to 64 MiB (the oldest go); one asked for again after it went is made again
     //from the stream's start. Shared by a stream's segments; a mint carries it from its second decode to its coding.
     //Bounds (a peer's description and record): an encoder's memory is charged to the process (EncoderBudget: 3 GiB) and
-    //freed at its stream's end; at most two live per family (the least recently used idle one goes); every stream's
-    //chunks together at most 64 MiB; the bytes encoded, made again included, at most 8 x the streams' first encodings
-    //(and 64 MiB): past that the family refuses (the stream reads through its plain twin or is refused)
+    //freed at its stream's end (or when evicted: the least recently used one with no reader in it, for the two-live rule
+    //and for the budget); every stream's chunks together 64 MiB, up to 256 MiB while readers hold their places in them
+    //(a chunk at or past a reader's place is kept for it); the bytes encoded, made again included, at most 8 x the
+    //streams' first encodings (and 64 MiB): past that the family refuses (the stream reads through its plain twin or is
+    //refused)
     struct LzmaStream { std::mutex sm; uint64_t at = 0, n = 0, base = 0, used = 0, mem = 0; uint32_t knob = 0; Lzma2Step *enc = nullptr;
+                        std::map<const void *, uint64_t> pins;               // its readers (machines) -> the chunk each is at: kept
+                        uint64_t pinned() const { uint64_t m = UINT64_MAX; for (const auto &[R, K] : pins) m = std::min(m, K); return m; }
                         std::deque<std::vector<uint8_t>> chunks; uint64_t kept = 0; bool ended = false, dead = false, paid = false;
                         std::function<size_t(uint64_t, uint8_t *, size_t)> read;
                         std::atomic<uint64_t> *encoded = nullptr;          // its family's work counter (the family owns the stream)
@@ -613,6 +620,80 @@ struct PredictCache {
 constexpr uint32_t kRunMin = 256;                                          // shorter runs are copied into the pool (a hand-down costs more)
 
 bool EncoderBudget(uint64_t Need, uint64_t Release = 0);
+
+// The decisions a mint's decode records. In memory; or, once a scratch folder is set (SetMintScratch: a disk), a sparse
+// file there mapped shared, so a stream of a billion decisions (a solid 3 GB installer) fills disk, not memory, and what a
+// family's stream drops gives its disk back; or DISCARDED, counted only (a first pass a second one makes again).
+thread_local std::string gScratch;                                       // (this thread's mints: SetMintScratch)
+thread_local size_t gDecFirst = (size_t)1 << 26;                          // (tests lower it: the file's first size, in decisions)
+thread_local bool gDecUsedFile = false;                                   // (tests: the last mint's decisions were in a file)
+class DecList {
+public:
+    DecList() = default;
+    DecList(const DecList &) = delete; DecList &operator=(const DecList &) = delete;
+    ~DecList() { unmap(); }
+    //(before anything is pushed) a file in the scratch folder, if one is set and takes it; else memory, as without one
+    void toFile() {
+        gDecUsedFile = false;
+        const std::string Dir = gScratch;
+        if (Dir.empty()) return;
+        std::string T = Dir + "/.vgmint-decisions-XXXXXX";
+        fd = ::mkstemp(T.data());
+        if (fd < 0) return;
+        ::unlink(T.c_str());                                               // (gone with the process, however it ends)
+        file = true;
+        if (!grow()) { unmap(); why.clear(); return; }
+        gDecUsedFile = true;
+    }
+    void setDiscard(bool d) { discard = d; }
+    __attribute__((always_inline)) void push_back(uint32_t v) {
+        if (discard) { ++n; return; }
+        if (__builtin_expect(n == lim, 0) && (full || !grow())) { full = true; return; }
+        p[n++] = v; if (n > high) high = n;
+    }
+    uint32_t &operator[](size_t i) { return discard || i >= n ? dummy : p[i]; }
+    size_t size() const { return n; }
+    const uint32_t *data() const { return p; }
+    bool overflowed() const { return full; }
+    const std::string &fullWhy() const { return why; }
+    void clear() { resize(0); }
+    void resize(size_t k) {
+        if (k >= n) { while (n < k) push_back(0); return; }
+        n = k;
+        if (file && high > n + std::min<size_t>((size_t)16 << 20, gDecFirst * 4)) {   // give dropped decisions' disk back
+            const off_t a = (off_t)(((n * 4) + 4095) & ~(uint64_t)4095), b = (off_t)(high * 4);
+            if (b > a && ::fallocate(fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, a, b - a) == 0)
+                lim = std::max<size_t>(n, (size_t)a / 4);                    // (the holes: reserved again as they fill)
+            high = n;
+        }
+    }
+private:
+    static constexpr uint64_t kFileCap = 1ull << 34;                        // 16 G decisions (64 GiB of file, sparse)
+    //the file twice as big, its blocks RESERVED (posix_fallocate: a full disk fails here, cleanly, never as SIGBUS in a write
+    //through the mapping, which takes the whole process), mapped again (it may move); memory: the vector twice as big
+    bool grow() {
+        if (file && n < cap) {                                               // punched holes refilling: reserve them again
+            const size_t e = std::min(cap, n + std::max<size_t>(gDecFirst, 1024));
+            if (const int E = ::posix_fallocate(fd, (off_t)n * 4, (off_t)(e - n) * 4); E != 0) { why = std::string("no room for the mint's decisions on disk (") + strerror(E) + ")"; return false; }
+            lim = e; return true;
+        }
+        if (file) {                                                          // (doubling to 1 GiB of file, then 1 GiB a step)
+            const size_t c = cap ? cap + std::min<size_t>(cap, (size_t)1 << 28) : std::max<size_t>(gDecFirst, 1024);
+            if (c > kFileCap) { why = "more than 16 G decisions"; return false; }
+            if (const int E = ::posix_fallocate(fd, (off_t)cap * 4, (off_t)(c - cap) * 4); E != 0) { why = std::string("no room for the mint's decisions on disk (") + strerror(E) + ")"; return false; }
+            void *m = p ? ::mremap(p, cap * 4, c * 4, MREMAP_MAYMOVE) : ::mmap(nullptr, c * 4, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+            if (m == MAP_FAILED) { why = std::string("no room to map the mint's decisions (") + strerror(errno) + ")"; return false; }
+            p = static_cast<uint32_t *>(m); cap = c; lim = c; return true;
+        }
+        const size_t c = std::max<size_t>(cap * 2, 1u << 20);
+        try { mem.resize(c); } catch (...) { why = "no room for the mint's decisions in memory"; return false; }
+        p = mem.data(); cap = c; lim = c; return true;
+    }
+    void unmap() { if (file && p) ::munmap(p, cap * 4); if (fd >= 0) ::close(fd); fd = -1; p = nullptr; cap = 0; lim = 0; file = false; }
+    //lim: reserved up to (cap, or a punched hole's start)
+    uint32_t *p = nullptr; size_t n = 0, cap = 0, lim = 0, high = 0; std::vector<uint32_t> mem; int fd = -1;
+    bool file = false, discard = false, full = false; uint32_t dummy = 0; std::string why;
+};
 void PredictCache::LzmaStream::drop() { if (enc) { Lzma2StepFree(enc); enc = nullptr; } if (mem) { EncoderBudget(0, mem); mem = 0; } }
 
 struct Machine {
@@ -639,7 +720,7 @@ struct Machine {
     std::vector<uint8_t> *out = nullptr;
     std::vector<CopyRun> *runs = nullptr; uint64_t copied = 0;   // CODE on the read side: copy runs kept as ranges
     uint64_t outBase = 0;                                         // CODE: where this run's output starts in the stream (a segment's checkpoint)
-    Content X; Decisions Dc; std::vector<uint32_t> *decOut = nullptr;
+    Content X; Decisions Dc; DecList *decOut = nullptr;
     uint32_t price = 0;
     int pc = 0; std::vector<int> stk;
     uint64_t fuel = 0, fuelBase = 0;
@@ -658,6 +739,8 @@ struct Machine {
     struct FlacRef { uint64_t at = 0, n = 0; uint32_t knob = 0; uint64_t fmt = 0; };
     const char *flacWhy = "the FLAC family no longer makes this stream";
     std::vector<FlacRef> flacList; int flacCur = -1; size_t flacSlot = 0; bool flacOpen = false, flacAvail = false, flacBad = false; uint32_t flacUse = 0;
+    std::vector<std::weak_ptr<PredictCache::LzmaStream>> lzmaPinned;   // the family streams this machine holds a place in
+    void lzmaUnpin() { for (auto &W : lzmaPinned) if (auto Sp = W.lock()) { std::lock_guard<std::mutex> g(Sp->sm); Sp->pins.erase(this); } lzmaPinned.clear(); }
     std::vector<LzmaRef> lzmaList; int lzmaCur = -1; size_t lzmaSlot = 0; bool lzmaOpen = false, lzmaAvail = false, lzmaBad = false; uint32_t lzmaUse = 0;
     const std::vector<std::pair<uint64_t, ViewFrame>> *e8prev = nullptr;   // DECODE, a mint's second pass: the first's frames
     //the real bytes [a, b) of folder [fa, fb): CODE reads the content; DECODE has what the encoder saw, made real again
@@ -827,36 +910,55 @@ struct Machine {
             Sp->used = ++fam->clock;
         }
         PredictCache::LzmaStream &T = *Sp;
-        std::lock_guard<std::mutex> sg(T.sm);
+        std::unique_lock<std::mutex> sg(T.sm);
         PredictCache::LzmaFamily &F = *fam;
+        //this reader is at chunk k: the stream keeps what is from k on for it (parallel segments of one stream read it at
+        //several places; trimming below one reader's place for another's made it start again and again)
+        if (T.pins.emplace(this, k).second) lzmaPinned.push_back(Sp); else T.pins[this] = k;
         const uint64_t Keep = pcache->lzmaKept;
-        if (k < T.base) { T.drop(); F.kept -= T.kept; T.chunks.clear(); T.base = 0; T.kept = 0; T.ended = false; T.dead = false; }   // went: made again
         for (;;) {
+            if (k < T.base) { T.drop(); F.kept -= T.kept; T.chunks.clear(); T.base = 0; T.kept = 0; T.ended = false; T.dead = false; }   // went: made again
             if (k < T.base + T.chunks.size()) { use(T.chunks[(size_t)(k - T.base)]); predictedAny = true; return 1; }
             if (T.ended) return 0;
             if (T.dead) return -1;
             if (!T.enc) {
                 const uint32_t K = T.knob, dp = K & 63;
                 const uint32_t dict = (2u | (dp & 1)) << (dp / 2 + 11);
-                //at most two live encoders a family: the least recently used idle one goes (its chunks stay)
-                {   std::lock_guard<std::mutex> g(F.m);
-                    size_t live = 0; for (auto &[Kx, St] : F.streams) live += St.get() != &T && St->enc;
-                    while (live >= 2) {
-                        PredictCache::LzmaStream *Victim = nullptr;
-                        for (auto &[Kx, St] : F.streams) if (St.get() != &T && St->enc && (!Victim || St->used < Victim->used)) Victim = St.get();
-                        if (!Victim) break;
-                        std::unique_lock<std::mutex> v(Victim->sm, std::try_to_lock);
-                        if (!v) break;
-                        //its encoder goes, and with it every chunk it has not made yet: the stream starts again when asked
-                        //(its chunks made so far could not be continued by a fresh encoder)
-                        Victim->drop(); F.kept -= Victim->kept; Victim->chunks.clear(); Victim->kept = 0; Victim->base = 0; Victim->ended = false; Victim->dead = false;
-                        --live;
-                    } }
+                //the least recently used IDLE encoder of the family goes (one no reader is in: try_lock; a busy one is skipped,
+                //never waited on): its encoder, and with it every chunk it has not made yet: that stream starts again when
+                //asked (its chunks made so far could not be continued by a fresh encoder)
+                //(a stream with readers in it, pinned, is not idle however its lock looks between two of their chunks:
+                //evicting it made two read streams evict each other until the rework guard refused both)
+                const auto EvictIdle = [&]() {
+                    std::lock_guard<std::mutex> g(F.m);
+                    std::vector<PredictCache::LzmaStream *> C;
+                    for (auto &[Kx, St] : F.streams) if (St.get() != &T && St->enc) C.push_back(St.get());
+                    std::sort(C.begin(), C.end(), [](const auto *a, const auto *b) { return a->used < b->used; });
+                    for (auto *V : C) {
+                        std::unique_lock<std::mutex> v(V->sm, std::try_to_lock);
+                        if (!v || !V->pins.empty()) continue;
+                        V->drop(); F.kept -= V->kept; V->chunks.clear(); V->kept = 0; V->base = 0; V->ended = false; V->dead = false;
+                        return true;
+                    }
+                    return false;
+                };
+                //at most two live encoders a family (the least recently used idle ones go)
+                for (;;) {
+                    size_t live = 0; { std::lock_guard<std::mutex> g(F.m); for (auto &[Kx, St] : F.streams) live += St.get() != &T && St->enc; }
+                    if (live < 2 || !EvictIdle()) break;
+                }
                 const uint64_t Mem = (uint64_t)dict * 10 + (32u << 20);
-                //room for it in the process: wait a little for other readers' encoders, then refuse this run (never
-                //marked failed: the next run tries again; a mint refused, never minted another way)
-                bool Room = EncoderBudget(Mem);
-                for (int w = 0; !Room && w < 100; ++w) { std::this_thread::sleep_for(std::chrono::milliseconds(100)); Room = EncoderBudget(Mem); }
+                //room for it in the process: other readers' encoders go idle as their segments end (one is evicted then),
+                //so wait for room as long as ten minutes; then refuse this run (never marked failed: the next tries again)
+                //(this stream's lock is let go while it waits: its other readers, and a reader leaving it, are not held up;
+                //what they did meanwhile is looked at again)
+                bool Room = EncoderBudget(Mem), Moved = false;
+                for (int w = 0; !Room && w < 6000; ++w) {
+                    if (!EvictIdle()) { sg.unlock(); std::this_thread::sleep_for(std::chrono::milliseconds(100)); sg.lock(); }
+                    if (T.enc || T.ended || T.dead || k < T.base || k < T.base + T.chunks.size()) { Moved = true; break; }
+                    Room = EncoderBudget(Mem);
+                }
+                if (Moved) continue;                                         // (another reader made it, or the stream changed)
                 if (!Room) return fail("no room for another LZMA encoder in this process now (try again)"), -2;
                 T.mem = Mem;
                 if (!T.paid) { T.paid = true; F.paid += T.n; }
@@ -883,8 +985,11 @@ struct Machine {
                 T.chunks.emplace_back(o + i, o + i + len); T.kept += len; F.kept += len; i += len;
             }
             if (end) { T.ended = true; T.drop(); }                            // its encoder is done: freed
-            //64 MiB of chunks the family's streams keep together: this one's oldest first, then idle others'
-            while (F.kept > Keep && T.chunks.size() > 1 && T.base + 1 <= k) { F.kept -= T.chunks.front().size(); T.kept -= T.chunks.front().size(); T.chunks.pop_front(); ++T.base; }
+            //64 MiB of chunks the family's streams keep together: this one's oldest first, then idle others', each only below
+            //the chunk its readers are at (past 4 x that, below anything: a stalled reader does not hold memory without end)
+            const bool Hard = F.kept > 4 * Keep;
+            const uint64_t Low = Hard ? k : std::min(k, T.pinned());
+            while (F.kept > Keep && T.chunks.size() > 1 && T.base + 1 <= Low) { F.kept -= T.chunks.front().size(); T.kept -= T.chunks.front().size(); T.chunks.pop_front(); ++T.base; }
             if (F.kept > Keep) {
                 std::lock_guard<std::mutex> g(F.m);
                 for (auto &[Kx, St] : F.streams) {
@@ -892,7 +997,8 @@ struct Machine {
                     if (St.get() == &T || St->chunks.empty()) continue;
                     std::unique_lock<std::mutex> v(St->sm, std::try_to_lock);
                     if (!v) continue;
-                    F.kept -= St->kept; St->base += St->chunks.size(); St->chunks.clear(); St->kept = 0;
+                    const uint64_t L2 = F.kept > 4 * Keep ? UINT64_MAX : St->pinned();
+                    while (!St->chunks.empty() && St->base < L2 && F.kept > Keep) { F.kept -= St->chunks.front().size(); St->kept -= St->chunks.front().size(); St->chunks.pop_front(); ++St->base; }
                 }
             }
         }
@@ -984,6 +1090,7 @@ struct Machine {
     std::shared_ptr<PredictCache> pcache; Seqs pseqs; uint64_t plo = 0, phi = 0; uint32_t patt = 0; uint64_t psteps = 0;
     bool predictedAny = false;                     // a token was predicted (a mint whose family never predicts mints plain)
 
+    ~Machine() { lzmaUnpin(); }                    // (its places in the LZMA family's streams)
     Machine(const Description &d, const Spec &s, int m) : D(d), S(s), mode(m) {
         v.assign(kRegs + D.ex.size(), 0); slot.assign(D.nslots, 1024);
         rcGuard = UsesRcSegments(D); rcOpen = D.coder == kRange;
@@ -1063,6 +1170,8 @@ struct Machine {
             case M_DLEFT: o = std::min<uint64_t>(W, Dc.total > Dc.consumed() ? Dc.total - Dc.consumed() : 0); break;
             case M_XLEFT: { const uint64_t sz = M == kDecode ? X.cap : X.size; o = sz > place() ? std::min<uint64_t>(W, sz - place()) : 0; break; }
             case M_INLEFT: o = M == kDecode ? std::min<uint64_t>(W, inn * 8 > bipos ? inn * 8 - bipos : 0) : 0; break;
+            case M_INBYTES: { const uint64_t at = (rcGuard ? !rcOpen : D.coder != kRange) ? (bipos + 7) >> 3 : ip;   // (a byte begun is read)
+                o = M == kDecode ? std::min<uint64_t>(W, inn > at ? inn - at : 0) : 0; break; }
             case M_SPOS: o = std::min<uint64_t>(W, M == kDecode ? (rcGuard ? (rcOpen ? ip : bipos >> 3) : D.coder != kRange ? bipos >> 3 : ip) : M == kCode && out ? outBase + out->size() + copied + (uint64_t)(bn >> 3) : 0); break;
             case M_SBYTE: case M_SU16: case M_SU32: case M_SLEN: {      // ISA 10: a side input
                 const Val a = m->c == M_SLEN ? 0 : x[m->a];               // (read before o is written: a constant offset sits in o's own register)
@@ -1268,7 +1377,7 @@ struct Machine {
         static const void *const J[] = { &&L_OP_BIT, &&L_OP_TREE, &&L_OP_RTREE, &&L_OP_DIRECT, &&L_OP_MLIT, &&L_OP_RAW, &&L_OP_HUFF, &&L_OP_BUILD, &&L_OP_STA, &&L_OP_SET, &&L_OP_DEC, &&L_OP_OUTLIT, &&L_OP_OUTCOPY, &&L_OP_HMTF, &&L_OP_HPUSH, &&L_OP_JZ, &&L_OP_JMP, &&L_OP_CALL, &&L_OP_RET, &&L_OP_ASSERT, &&L_OP_FLUSH, &&L_OP_MARK, &&L_OP_END, &&L_OP_HUFFRUN, &&L_OP_BYTERUN, &&L_OP_PREDICT, &&L_OP_RAWBYTES, &&L_OP_E8FRAME, &&L_OP_E8END, &&L_OP_NEAREST, &&L_OP_LZXFOLDER, &&L_OP_LZXEND, &&L_OP_LZXSIZE, &&L_OP_LZXEMIT, &&L_OP_VIEW, &&L_OP_VIEW, &&L_OP_VIEW, &&L_OP_VIEW, &&L_OP_VIEW, &&L_OP_VIEW, &&L_OP_VIEW, &&L_OP_VIEW, &&L_OP_VIEW, &&L_OP_VIEW, &&L_OP_RCSTART, &&L_OP_RCEND, &&L_OP_SLOTRESET, &&L_OP_LZMAOPEN, &&L_OP_LZMAEND, &&L_OP_LZMASIZE, &&L_OP_LZMAEMIT, &&L_OP_FLACOPEN, &&L_OP_FLACEND, &&L_OP_FLACSIZE, &&L_OP_FLACEMIT, &&L_F_BITJZ, &&L_F_SETBITJZ, &&L_F_DECN, &&L_F_OFFEND };
         static_assert(sizeof(J) / sizeof(J[0]) == F_OFFEND + 1, "dispatch table out of step with the opcodes");
         #define NEXT() do { if (__builtin_expect(!(++tick & 0xFFFF), 0)) { fuel += 0x10000; \
-                if (overBudget() || X.err) { fail(X.err ? "the content does not read" : "a description that works without making progress"); return 0; } X.workMark = X.work; } \
+                if (overBudget() || X.err || (decOut && decOut->overflowed())) { fail(X.err ? "the content does not read" : decOut && decOut->overflowed() ? "no room for the mint's decisions" : "a description that works without making progress"); return 0; } X.workMark = X.work; } \
             op_ = &I0[ip_]; ip_ = op_->fall; val = 0; goto *J[op_->op]; } while (0)
         #define CHECK_NEXT() do { if (why) return 0; NEXT(); } while (0)
         // a coding op's value: the decision (CODE, FREE), else its expression; DECODE learns it from the stream
@@ -1525,6 +1634,7 @@ struct Machine {
                     (*decOut)[lzmaSlot] = t; lzmaOpen = false;
                     if (t) decOut->resize(lzmaSlot + 1);                 // the stream is the family's: nothing else of it is kept
                 } else if (M == kCode) lzmaUse = 0;
+                lzmaUnpin();                                             // (its streams so far need nothing more of this reader)
                 CHECK_NEXT(); }
             L_OP_LZMASIZE: {
                 uint32_t r = kNoPrediction; const uint32_t k = c32(opnd<M>(op_->x));
@@ -1847,6 +1957,10 @@ namespace { uint64_t SegmentHash(const uint8_t *p, size_t n, uint64_t h = 146959
 
 //The content a codec's description may make: 4 GiB at WIDTH 32 (its registers), 1 TiB at WIDTH 64
 uint64_t MaxContent(const Description &D) { return D.width == 64 ? (1ull << 40) : 0xFFFFFFFFull; }
+void SetMintScratch(const std::string &Dir) { gScratch = Dir; }
+void DebugMintDecisionsFirst(size_t N) { gDecFirst = N ? N : (size_t)1 << 26; }
+bool DebugMintUsedFile() { return gDecUsedFile; }
+std::string MintScratch() { return gScratch; }
 
 bool MintInto(const Description &D, const uint8_t *Shipped, size_t N, size_t ContentSize, uint8_t *Buf, size_t ContentCap, uint64_t Spacing,
               size_t &ContentLen, std::vector<uint8_t> &Record, std::string &Err, bool Predict, const std::vector<Side> &Sides) {
@@ -1860,7 +1974,8 @@ bool MintInto(const Description &D, const uint8_t *Shipped, size_t N, size_t Con
     Spec S(D);
     if (!S.ok) { Err = "a description too complex to run"; return false; }
     bool predicted = Predict && UsesPrediction(D);
-    std::vector<uint32_t> dec;
+    DecList dec;
+    dec.toFile();
     std::vector<std::pair<uint64_t, ViewFrame>> e8first;                 // the first pass's translated frames (LZX family input)
     std::shared_ptr<PredictCache::LzxFamily> lzx2;
     std::shared_ptr<PredictCache::LzmaFamily> lzma2;
@@ -1868,12 +1983,14 @@ bool MintInto(const Description &D, const uint8_t *Shipped, size_t N, size_t Con
     // DECODE, plain: the content, and the decisions as the stream has them
     // (predicted: DECODE again over the whole content, every token checked against the family's)
     for (int pass = 0; pass < (predicted ? 2 : 1); ++pass) {
-        dec.clear();
+        dec.clear(); dec.setDiscard(predicted && pass == 0);          // (a first pass a second remakes keeps nothing)
         Machine m(D, S, kDecode); m.in = Shipped; m.inn = N; m.X.w = Buf; m.decOut = &dec; m.e8prev = pass ? &e8first : nullptr; m.sides = &Sides; m.side0 = Original;
         m.X.cap = pass ? ContentLen : ContentSize ? ContentSize : ContentCap; m.noPredict = !pass; m.wholeContent = pass == 1;
         if (pass) { m.pcache = std::make_shared<PredictCache>(); m.pcache->streamBudget = MaxWorkPerByte(D) * ((uint64_t)N + ContentLen + 2 * kLz4hcMaxBlock); }
         if (D.coder == kRange) { m.ip = 1; for (int i = 0; i < 4; ++i) m.code = (m.code << 8) | m.inByte(); }
-        if (m.run(D.entryStream) != 1) { Err = std::string("decode: ") + (m.why ? m.why : "refused") + (m.failOp >= 0 ? " (op " + std::to_string(m.failOp) + ", content place " + std::to_string(m.place()) + ")" : std::string()); return false; }
+        const int Ran = m.run(D.entryStream);
+        if (Ran != 1 && dec.overflowed()) { Err = dec.fullWhy().empty() ? std::string("no room for the mint's decisions") : dec.fullWhy(); return false; }   // (this machine's room: tried again)
+        if (Ran != 1) { Err = std::string("decode: ") + (m.why ? m.why : "refused") + (m.failOp >= 0 ? " (op " + std::to_string(m.failOp) + ", content place " + std::to_string(m.place()) + ")" : std::string()); return false; }
         if (m.e8open.open) { Err = "decode: an E8 frame left open"; return false; }
         //(the LZX family's work so far: the coding goes on from it, when it read what a reader will: the second decode's E8
         //frames are the first's, so the real bytes it compressed are the content's)
@@ -1891,6 +2008,7 @@ bool MintInto(const Description &D, const uint8_t *Shipped, size_t N, size_t Con
         if (pass && m.place() != ContentLen) { Err = "decode: the content is not the size expected"; return false; }
         if (m.place() > ContentCap) { Err = "decode: content past its buffer"; return false; }
         ContentLen = m.place();
+        if (dec.overflowed()) { Err = dec.fullWhy().empty() ? std::string("no room for the mint's decisions") : dec.fullWhy(); return false; }
         if (pass && !m.predictedAny) predicted = false;   // nothing the family made (an archive of stored members): a plain record
     }
     // code it back, taking checkpoints at MARKs every Spacing shipped bytes; what it codes is compared and dropped segment by
@@ -2047,13 +2165,18 @@ struct CodedByteSource::Impl : std::enable_shared_from_this<CodedByteSource::Imp
         return c;
     }
     // decode segment k whole: exactly the bytes between its checkpoint and the next (both taken at the same MARKs)
+    //why the last segment that failed did (a reader's, a log's): under mu
+    std::string lastWhy;
+    void failed(size_t k, const std::string &Why) { std::lock_guard<std::mutex> g(mu); lastWhy = "segment " + std::to_string(k) + " (from byte " + std::to_string(cks[k].out) + "): " + Why; }
     std::shared_ptr<const Seg> decode(size_t k) {
-        auto c = start(k); if (!c) return nullptr;
+        auto c = start(k); if (!c) { failed(k, "its checkpoint does not restore (or its record does not read)"); return nullptr; }
         auto g = std::make_shared<Seg>(); Machine &m = *c->m; m.runs = &g->runs;
         const uint64_t len = segEnd(k) - cks[k].out;
         m.stopAt = k + 1 < cks.size() ? len : UINT64_MAX;
         const int res = m.run(D.entryStream, true);
-        if (res == 0 || m.X.err || c->out.size() + m.copied < len) return nullptr;
+        if (res == 0 || m.X.err || c->out.size() + m.copied < len) {
+            failed(k, res == 0 ? std::string(m.why ? m.why : "refused") : m.X.err ? std::string("the content does not read") : std::string("it ends short of the next checkpoint"));
+            return nullptr; }
         // exactly `len` bytes: a run (or generated bytes) past the segment's end belong to the next one
         uint64_t kept = 0; auto &R = g->runs;
         while (!R.empty() && R.back().at >= len) R.pop_back();
@@ -2064,11 +2187,11 @@ struct CodedByteSource::Impl : std::enable_shared_from_this<CodedByteSource::Imp
             uint64_t h = 1469598103934665603ull, pos = 0, pool = 0; std::vector<uint8_t> b;
             for (const auto &r : g->runs) {
                 h = SegmentHash(g->pool.data() + pool, (size_t)(r.at - pos), h); pool += r.at - pos;
-                b.resize(r.n); if (!content->preadAll(b.data(), b.size(), r.from)) return nullptr;
+                b.resize(r.n); if (!content->preadAll(b.data(), b.size(), r.from)) { failed(k, "the content does not read"); return nullptr; }
                 h = SegmentHash(b.data(), b.size(), h); pos = r.at + r.n;
             }
             h = SegmentHash(g->pool.data() + pool, g->pool.size() - pool, h);
-            if (h != cks[k].hash) return nullptr;
+            if (h != cks[k].hash) { failed(k, "its bytes are not the mint's (a family made other bytes here)"); return nullptr; }
         }
         return g;
     }
@@ -2241,6 +2364,7 @@ void CodedByteSource::debugHoldWaiter(uint64_t Off, bool On) {
     const size_t j = I->segOf(Off);
     if (On) ++I->waits[j].n; else if (I->waits.count(j) && --I->waits[j].n <= 0) I->waits.erase(j);
 }
+std::string CodedByteSource::lastError() const { std::lock_guard<std::mutex> g(I->mu); return I->lastWhy; }
 bool CodedByteSource::debugCached(uint64_t Off) const { std::lock_guard<std::mutex> g(I->mu); return I->segs.count(I->segOf(Off)) > 0; }
 void CodedByteSource::debugStreamBudget(uint64_t Steps) { I->pcache->streamBudget = Steps; }
 void CodedByteSource::debugLzxKept(uint64_t Bytes) { I->pcache->lzxKept = Bytes; }
