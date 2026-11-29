@@ -4237,6 +4237,22 @@ TEST(a_reader_never_loses_the_segment_it_waits_for) {
 // it was (the same text, the same records); the names an author gave survive a round trip; a node whose CODED layers
 // carry one reads as it (two different ones: refused); and text that is not a description is refused, saying where. Teeth: drop a name; misread a mode; accept a table
 // by number; let labels repeat; let values nest without bound.
+// VGFS_DESC_DIR=folder: every *.json in it (a description each: tools/check_descriptions.sh writes the live library's
+// and the drafts' there) still reads on this engine. A new ISA must never make a minted description unreadable (the
+// CD-sector descriptions' register "crc", 2026-11-29). Skipped when unset.
+TEST(every_description_given_still_reads) {
+    const char *Dir = std::getenv("VGFS_DESC_DIR"); if (!Dir) return;
+    size_t n = 0, bad = 0;
+    for (const auto &e : std::filesystem::directory_iterator(Dir)) {
+        if (e.path().extension() != ".json") continue;
+        std::ifstream f(e.path()); std::stringstream ss; ss << f.rdbuf();
+        coding::Description d; std::string err; ++n;
+        if (!coding::Read(ss.str(), d, err)) { ++bad; std::cerr << "  " << e.path().filename().string() << ": " << err << "\n"; }
+    }
+    std::cerr << "  " << n << " descriptions, " << bad << " unreadable\n";
+    CHECK(n > 0 && bad == 0);
+}
+
 TEST(a_description_is_readable_text_in_a_node) {
     std::string err;
     const std::string copy = R"J({
@@ -4306,7 +4322,14 @@ TEST(a_description_is_readable_text_in_a_node) {
     refuses("", "\"end\"", "\"@start\", \"end\"", "label @start twice");
     refuses("", "\"decode: set", "\"decodes: set", "no such mode");
     refuses("", "\"ENTRY\": \"@start\"", "\"ENTRY\": \"@later\"", "no instruction at @later");
-    refuses("", "\"left\": 1", "\"and\": 1", "not a register name");
+    refuses("", "\"left\": 1", "\"r5\": 1", "not a register name");
+    //an operation's name is a register's if a description names one so (the CD-sector descriptions' "crc", minted
+    //before (crc K at n) came): it reads, and prints back to itself. Teeth: refuse a register named as an operation.
+    {   std::string t = std::string(R"J({"NAME": "names (test)", "ISA": 10, "CODER": "BITS", "REGISTERS": {"place": 0, "crc": 12, "and": 3},
+          "ENTRY": "@s", "CODE": ["@s", "set crc (crc 0 0 place)", "set and (and crc 255)", "jz crc @e", "@e", "end"]})J");
+        err.clear(); coding::Description x; CHECK(coding::Read(t, x, err));
+        if (!err.empty()) std::cerr << "  register named crc: " << err << "\n";
+        coding::Description y; const auto B = coding::Serialize(x); CHECK(coding::Parse(B.data(), B.size(), y, err) && coding::Serialize(y) == B); }
     refuses("", "\"left\": 1", "\"left\": 64", "names no register");
     refuses("", "(shr (inleft) 3)", "(shr (inleft))", "an unexpected )");
     refuses("", "(shr (inleft) 3)", "(shr (inleft) 3 4)", "takes 2 values");

@@ -529,8 +529,9 @@ bool Read(const std::string &Text, Description &Out, std::string &Err, TextNames
         if (!J["REGISTERS"].is_object()) return bad("REGISTERS is { name: number }");
         for (auto it = J["REGISTERS"].begin(); it != J["REGISTERS"].end(); ++it) {
             const std::string &n = it.key();
-            bool clash = n.size() >= 2 && n[0] == 'r' && std::isdigit((unsigned char)n[1]);
-            for (const auto &e : ExNames()) clash |= n == e.name;
+            //(an operation's name is free for a register: an operation follows "(", a register never does, so a later ISA's
+            //new operation never makes a description already minted unreadable: "crc", 2026-11-29)
+            const bool clash = n.size() >= 2 && n[0] == 'r' && std::isdigit((unsigned char)n[1]);
             if (!Ident(n) || clash || n == "free") return bad("not a register name: " + n);
             if (!U32(it.value(), v) || v >= (uint32_t)kRegs) return bad("register " + n + " names no register");
             R.regs[n] = v;
