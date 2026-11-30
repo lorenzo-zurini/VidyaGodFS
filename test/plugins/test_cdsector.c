@@ -1,4 +1,5 @@
-/* test_cdsector.c - the CDSECTOR plugin's tests.
+/* test_cdsector.c - the CDSECTOR plugin's tests, versions 1 and 2 (every test runs against both, with each version's
+ * own expectations of the content's layout and of the record).
  *
  * The synthetic tracks are made here with an implementation of the sector layout of our own, written from ECMA-130's
  * description rather than from the plugin's tables: the EDC bit by bit, and the P and Q parity solved in GF(2^8) from
@@ -6,7 +7,8 @@
  * track must decode with no exceptions at all, so the plugin's EDC and ECC have to agree with this one byte for byte;
  * and this one is itself checked against the syndromes (and, when a real track is given, against a real disc).
  *
- * Run: vgfs_ptest_cdsector [real-track.bin ...]  (each real track is decoded and encoded back whole; read-only)
+ * Run: vgfs_ptest_cdsector [real-track.bin ...]  (each real track is decoded and encoded back whole by both versions;
+ *      read-only)
  */
 #include "ptest.h"
 
@@ -15,7 +17,8 @@
 #include <unistd.h>
 
 extern const vg_plugin vg_plugin_cdsector;
-static const vg_plugin *P = &vg_plugin_cdsector;
+extern const vg_plugin vg_plugin_cdsector2;
+static const vg_plugin *P = &vg_plugin_cdsector;   /* the version under test */
 
 #define SEC 2352u
 
@@ -128,15 +131,17 @@ static void t_make(uint8_t *s, int t, unsigned frame, const uint8_t *sub, const 
 
 static unsigned data_size(int t) { return t == T_MODE1 || t == T_FORM1 ? 2048 : t == T_FORMLESS ? 2336 : t == T_NOSYNC ? 2352 : 2324; }
 
-/* A track: its container, and what the content's two regions must be. */
+/* A track: its container, and what the content must be: version 1's two regions, and version 2's every sector's user
+ * data in order. */
 typedef struct track {
     uint8_t *c; size_t n;
     uint8_t *cooked; size_t ncooked;
     uint8_t *form2; size_t nform2;
+    uint8_t *all; size_t nall;
     unsigned sectors;
 } track;
 
-static void track_free(track *T) { free(T->c); free(T->cooked); free(T->form2); memset(T, 0, sizeof *T); }
+static void track_free(track *T) { free(T->c); free(T->cooked); free(T->form2); free(T->all); memset(T, 0, sizeof *T); }
 
 /* kinds[i] and subs[i] (4 bytes each, or NULL for zero) per sector, from frame `start`. */
 static track make_track(const int *kinds, const uint8_t (*subs)[4], unsigned sectors, unsigned start)
@@ -149,6 +154,7 @@ static track make_track(const int *kinds, const uint8_t (*subs)[4], unsigned sec
     T.ncooked = (size_t)sectors * 2048;
     T.cooked = calloc(1, T.ncooked);
     T.form2 = malloc((size_t)sectors * SEC + 1);
+    T.all = malloc((size_t)sectors * SEC + 1);
     uint8_t data[SEC];
     static const uint8_t zero[4] = { 0 };
     for (unsigned i = 0; i < sectors; ++i) {
@@ -158,6 +164,8 @@ static track make_track(const int *kinds, const uint8_t (*subs)[4], unsigned sec
         t_make(T.c + (size_t)i * SEC, t, start + i, subs ? subs[i] : zero, data);
         if (t == T_MODE1 || t == T_FORM1) memcpy(T.cooked + (size_t)i * 2048, data, 2048);
         else { memcpy(T.form2 + T.nform2, data, data_size(t)); T.nform2 += data_size(t); }
+        memcpy(T.all + T.nall, data, data_size(t));
+        T.nall += data_size(t);
     }
     return T;
 }
@@ -182,6 +190,26 @@ static uint32_t rec_u32(const dres *d, unsigned at) { return d->record.n >= at +
 #define REC_NRUNS(d) rec_u32(d, 12)
 #define REC_NSUBS(d) rec_u32(d, 16)
 #define REC_NEXC(d) rec_u32(d, 20)
+
+/* Version 2's record header, read here with a varint reader of our own: field k after the magic (0 sectors, 1 start,
+ * 2 subheaders, 3 runs, 4 exception sectors). */
+static uint64_t rec2_field(const dres *d, int k)
+{
+    size_t pos = 4;
+    uint64_t v = UINT64_MAX;
+    for (int f = 0; f <= k; ++f) {
+        v = 0;
+        for (unsigned shift = 0;; shift += 7) {
+            if (pos >= d->record.n || shift > 63) return UINT64_MAX;
+            uint8_t b = d->record.p[pos++];
+            v |= (uint64_t)(b & 0x7f) << shift;
+            if (!(b & 0x80)) break;
+        }
+    }
+    return v;
+}
+static uint64_t rec_nexc(const dres *d) { return P->version == 1 ? REC_NEXC(d) : rec2_field(d, 4); }
+static uint64_t rec_start(const dres *d) { return P->version == 1 ? get32(d->record.p + 8) : rec2_field(d, 1); }
 
 /* Everything about a decoded track's encoding: its size, the whole track, and random ranges, equal to the original. */
 static int encodes_back(const uint8_t *c, size_t n, const dres *d, unsigned ranges)
@@ -237,16 +265,24 @@ static void check_track(const track *T, uint32_t want_exceptions, dres *d)
     CHECK(recognise(T->c, T->n));
     CHECK(decode(T->c, T->n, d) == VG_OK);
     if (d->rc != VG_OK) { fprintf(stderr, "  decode: %s\n", d->err); return; }
-    CHECK(REC_NEXC(d) == want_exceptions);
-    CHECK(d->content.n == T->ncooked + T->nform2);
-    CHECK(d->content.n >= T->ncooked && memcmp(d->content.p, T->cooked, T->ncooked) == 0);
-    CHECK(d->content.n == T->ncooked + T->nform2 && memcmp(d->content.p + T->ncooked, T->form2, T->nform2) == 0);
+    CHECK(rec_nexc(d) == want_exceptions);
     CHECK(encodes_back(T->c, T->n, d, 300));
     listed L;
     CHECK(list(T->c, T->n, &L) == VG_OK);
-    CHECK(L.count == (T->nform2 ? 2 : 1));
-    CHECK(strcmp(L.path[0], "data") == 0 && L.where[0] == VG_IN_CONTENT && L.at[0] == 0 && L.n[0] == T->ncooked && L.size[0] == T->ncooked);
-    if (T->nform2) CHECK(strcmp(L.path[1], "form2") == 0 && L.where[1] == VG_IN_CONTENT && L.at[1] == T->ncooked && L.n[1] == T->nform2);
+    if (P->version == 1) {
+        CHECK(d->content.n == T->ncooked + T->nform2);
+        CHECK(d->content.n >= T->ncooked && memcmp(d->content.p, T->cooked, T->ncooked) == 0);
+        CHECK(d->content.n == T->ncooked + T->nform2 && memcmp(d->content.p + T->ncooked, T->form2, T->nform2) == 0);
+        CHECK(L.count == (T->nform2 ? 2 : 1));
+        CHECK(strcmp(L.path[0], "data") == 0 && L.where[0] == VG_IN_CONTENT && L.at[0] == 0 && L.n[0] == T->ncooked && L.size[0] == T->ncooked);
+        if (T->nform2) CHECK(strcmp(L.path[1], "form2") == 0 && L.where[1] == VG_IN_CONTENT && L.at[1] == T->ncooked && L.n[1] == T->nform2);
+    } else {
+        /* every sector's user data, in order, nothing else; one member over all of it */
+        CHECK(d->content.n == T->nall && memcmp(d->content.p, T->all, T->nall) == 0);
+        CHECK(d->content.n <= T->n);
+        CHECK(L.count == 1 && strcmp(L.path[0], "data") == 0 && L.where[0] == VG_IN_CONTENT && L.at[0] == 0 &&
+              L.n[0] == T->nall && L.size[0] == T->nall);
+    }
     dres d2;
     decode(T->c, T->n, &d2);
     CHECK(d2.rc == VG_OK && d2.record.n == d->record.n && memcmp(d2.record.p, d->record.p, d->record.n) == 0);
@@ -278,9 +314,15 @@ static void test_mode1(void)
     track T = make_track(kinds, NULL, N, 150);   /* 00:02:00, LBA 0 */
     dres d;
     check_track(&T, 0, &d);
-    CHECK(d.record.n == 45);                      /* a clean Mode 1 track: header and one run */
-    CHECK(REC_NRUNS(&d) == 1 && REC_NSUBS(&d) == 0);
-    CHECK(d.content.n == (size_t)N * 2048);       /* nothing but the cooked image */
+    CHECK(d.content.n == (size_t)N * 2048);       /* nothing but the cooked image, in both versions */
+    if (P->version == 1) {
+        CHECK(d.record.n == 45);                  /* a clean Mode 1 track: header and one run */
+        CHECK(REC_NRUNS(&d) == 1 && REC_NSUBS(&d) == 0);
+    } else {
+        /* "CDS2", 60, 150 (two bytes), no subheaders, one run, no exceptions; the run: 60 sectors of kind 1 */
+        static const uint8_t want[] = { 'C', 'D', 'S', '2', 60, 0x96, 0x01, 0, 1, 0, 60, 1 };
+        CHECK(d.record.n == sizeof want && memcmp(d.record.p, want, sizeof want) == 0);
+    }
     dres_free(&d);
     track_free(&T);
 }
@@ -307,10 +349,22 @@ static void test_mode2_mixed(void)
     /* The runs: Form 1 to sector 20, then 6 alternations of Form 2 / Form 1 for the stream, Form 1 to the postgap,
      * Form 2 without EDC. The subheader runs: data, eof, one for each change of subheader in the stream (12), none for
      * the zero one, data, postgap. */
-    CHECK(REC_NRUNS(&d) == 1 + 12 + 1);
-    CHECK(REC_NSUBS(&d) == 2 + 12 + 1 + 1);
-    CHECK(d.record.n == 32 + 13 * REC_NRUNS(&d) + 16 * REC_NSUBS(&d));
-    CHECK(get32(d.record.p + 8) == 30 * 4500);    /* the start address */
+    if (P->version == 1) {
+        CHECK(REC_NRUNS(&d) == 1 + 12 + 1);
+        CHECK(REC_NSUBS(&d) == 2 + 12 + 1 + 1);
+        CHECK(d.record.n == 32 + 13 * REC_NRUNS(&d) + 16 * REC_NSUBS(&d));
+    } else {
+        /* Version 2's runs are of one kind and one subheader: data, eof, the stream's 12 alternations, the zero
+         * subheader, data, postgap: 17 runs of two bytes each, over a dictionary of 5 subheaders (data, eof, audio,
+         * video, postgap). The header: magic, 64, 135000 (three bytes), 5, 17, 0. */
+        CHECK(rec2_field(&d, 2) == 5 && rec2_field(&d, 3) == 17);
+        CHECK(d.record.n == 4 + 1 + 3 + 1 + 1 + 1 + 5 * 8 + 17 * 2);
+        static const uint8_t dict[5][8] = { { 0, 0, 8, 0, 0, 0, 8, 0 }, { 0, 0, 0x89, 0, 0, 0, 0x89, 0 },
+                                            { 1, 1, 0x64, 1, 1, 1, 0x64, 1 }, { 1, 1, 0x48, 0, 1, 1, 0x48, 0 },
+                                            { 0, 0, 0x20, 0, 0, 0, 0x20, 0 } };
+        CHECK(d.record.n > 11 + 40 && memcmp(d.record.p + 11, dict, 40) == 0);   /* in the order of first use */
+    }
+    CHECK(rec_start(&d) == 30 * 4500);           /* the start address */
     dres_free(&d);
     track_free(&T);
 }
@@ -326,7 +380,17 @@ static void test_damage(void)
     /* A wrong EDC: one exception of one byte (four bytes of span header, one of data). */
     T.c[3 * SEC + 2065] ^= 0x40;
     check_track(&T, 1, &d);
-    CHECK(d.record.n == 45 + 16 + 5);
+    /* version 2: the 12 bytes of a clean record, and the exception: sector 3, one span at 2065 (two bytes), 1 byte */
+    CHECK(d.record.n == (P->version == 1 ? 45 + 16 + 5 : 12u + 1 + 1 + 2 + 1 + 1));
+    dres_free(&d);
+
+    /* Two differences three equal bytes apart (an EDC byte and a reserved byte of sector 4): version 1 keeps them in
+     * one span (its span header costs four bytes), version 2 in two (its spans cost two). */
+    T.c[4 * SEC + 2064] ^= 0x01;
+    T.c[4 * SEC + 2068] = 0x01;
+    check_track(&T, 2, &d);
+    CHECK(d.record.n == (P->version == 1 ? 45 + 16 + 5 + 16 + 4 + 5
+                                         : 12u + 6 + 1 + 1 + (2 + 1 + 1) + (1 + 1 + 1)));
     dres_free(&d);
 
     /* A damaged address in a header (still valid BCD), a damaged mode byte (the sector keeps its place in the
@@ -335,13 +399,13 @@ static void test_damage(void)
     T.c[6 * SEC + 15] = 0x41;
     T.c[7 * SEC + 2070] = 0x01;
     T.c[8 * SEC + 2100] ^= 0xff;
-    check_track(&T, 5, &d);
+    check_track(&T, 6, &d);
     dres_free(&d);
 
     /* A damaged first header: the start is taken from sectors 1 and 2, so it costs one exception, not one a sector. */
     T.c[14] = 0x01;
-    check_track(&T, 6, &d);
-    CHECK(get32(d.record.p + 8) == 150);
+    check_track(&T, 7, &d);
+    CHECK(rec_start(&d) == 150);
     dres_free(&d);
     track_free(&T);
 
@@ -351,7 +415,7 @@ static void test_damage(void)
     for (int i = 0; i < 8; ++i) { subs[i][0] = 0; subs[i][1] = 0; subs[i][2] = k2[i] == T_FORM2 ? 0x20 : 0x08; subs[i][3] = 0; }
     track T2 = make_track(k2, (const uint8_t (*)[4])subs, 8, 150);
     check_track(&T2, 0, &d);
-    CHECK(d.content.n == 8 * 2048 + 2352 + 2336 + 2324);
+    CHECK(d.content.n == (P->version == 1 ? 8 * 2048 : 5 * 2048) + 2352 + 2336 + 2324);
     dres_free(&d);
     track_free(&T2);
 }
@@ -366,6 +430,100 @@ static int firstsector_read(void *ctx, uint64_t at, void *buf, size_t n)
     (void)ctx;
     for (size_t k = 0; k < n; ++k) ((uint8_t *)buf)[k] = firstsector[(at + k) % SEC];
     return VG_OK;
+}
+
+/* Version 2's record, written here from its description with a varint writer of our own. runs: count, kind + 8 * sub
+ * pairs. */
+static size_t vput(uint8_t *p, uint64_t v) { size_t n = 0; while (v >= 0x80) { p[n++] = (uint8_t)(v | 0x80); v >>= 7; } p[n++] = (uint8_t)v; return n; }
+static size_t mk2(uint8_t *out, uint64_t nsectors, uint64_t start, uint64_t ndict, const uint8_t *dict, size_t dictbytes,
+                  uint64_t nruns, const uint64_t *runs, size_t nrunvalues, uint64_t nexc, const uint8_t *exc, size_t excbytes)
+{
+    size_t n = 4;
+    memcpy(out, "CDS2", 4);
+    n += vput(out + n, nsectors); n += vput(out + n, start); n += vput(out + n, ndict); n += vput(out + n, nruns); n += vput(out + n, nexc);
+    if (dictbytes) memcpy(out + n, dict, dictbytes);
+    n += dictbytes;
+    for (size_t k = 0; k < nrunvalues; ++k) n += vput(out + n, runs[k]);
+    if (excbytes) memcpy(out + n, exc, excbytes);
+    n += excbytes;
+    return n;
+}
+
+/* The records of version 2 that lie, over the content of a 4-sector Mode 1 track (or of the same track as Form 1:
+ * the content is the same 4 * 2048 bytes). */
+static void record_lies2(const dres *d, const track *T)
+{
+    char err[256];
+    ptest_mem mc, mr;
+    vg_reader content = ptest_reader(&mc, d->content.p, d->content.n);
+    uint8_t *rec = malloc(64 + 2 * SEC), *x = malloc(16 + 2 * SEC);
+    static const uint8_t sub[8] = { 1, 2, 8, 0, 1, 2, 8, 0 };
+    size_t n;
+#define OPENS(len, yes) do { vg_reader rr = ptest_reader(&mr, rec, (len)); \
+        uint64_t sz_ = P->encoded_size(&content, &rr, err, sizeof err); \
+        void *E_ = P->encoder_open(&content, &rr, err, sizeof err); \
+        CHECK((sz_ != UINT64_MAX) == (yes) && (E_ != NULL) == (yes)); if (E_) P->encoder_close(E_); } while (0)
+
+    /* The record decode made is the one the description says. */
+    uint64_t r1[] = { 4, 1 };
+    n = mk2(rec, 4, 150, 0, NULL, 0, 1, r1, 2, 0, NULL, 0);
+    CHECK(n == d->record.n && memcmp(rec, d->record.p, n) == 0);
+    OPENS(n, 1);
+    OPENS(n - 1, 0);                                            /* cut short */
+    OPENS(0, 0);
+    rec[n] = 0; OPENS(n + 1, 0);                                /* a byte after the end */
+    rec[0] = 'X'; OPENS(n, 0);
+    n = mk2(rec, 5, 150, 0, NULL, 0, 1, r1, 2, 0, NULL, 0); OPENS(n, 0);   /* runs short of the sectors */
+    n = mk2(rec, 0, 150, 0, NULL, 0, 1, r1, 2, 0, NULL, 0); OPENS(n, 0);
+    n = mk2(rec, 450001, 150, 0, NULL, 0, 1, r1, 2, 0, NULL, 0); OPENS(n, 0);
+    n = mk2(rec, 4, 450000, 0, NULL, 0, 1, r1, 2, 0, NULL, 0); OPENS(n, 0); /* an address BCD cannot write */
+    n = mk2(rec, 4, 449999, 0, NULL, 0, 1, r1, 2, 0, NULL, 0); OPENS(n, 1);
+    uint64_t r7[] = { 4, 7 }, r0[] = { 4, 0 }, rc0[] = { 0, 1, 4, 1 }, r3[] = { 3, 1 }, r5[] = { 5, 1 };
+    n = mk2(rec, 4, 150, 0, NULL, 0, 1, r7, 2, 0, NULL, 0); OPENS(n, 0);   /* an unknown kind */
+    n = mk2(rec, 4, 150, 0, NULL, 0, 1, r0, 2, 0, NULL, 0); OPENS(n, 0);
+    n = mk2(rec, 4, 150, 0, NULL, 0, 2, rc0, 4, 0, NULL, 0); OPENS(n, 0);  /* a run of no sectors */
+    n = mk2(rec, 4, 150, 0, NULL, 0, 1, r3, 2, 0, NULL, 0); OPENS(n, 0);   /* runs that do not add up */
+    n = mk2(rec, 4, 150, 0, NULL, 0, 1, r5, 2, 0, NULL, 0); OPENS(n, 0);
+    n = mk2(rec, 4, 150, 0, NULL, 0, 2, r1, 2, 0, NULL, 0); OPENS(n, 0);   /* a run counted but missing */
+    n = mk2(rec, 4, 150, 1000, NULL, 0, 1, r1, 2, 0, NULL, 0); OPENS(n, 0);/* a dictionary longer than the record */
+    uint64_t m1s[] = { 4, 1 + 8 * 1 }, f1s[] = { 4, 2 + 8 * 1 }, f1s2[] = { 4, 2 + 8 * 2 };
+    n = mk2(rec, 4, 150, 1, sub, 8, 1, m1s, 2, 0, NULL, 0); OPENS(n, 0);   /* a subheader on Mode 1 */
+    n = mk2(rec, 4, 150, 1, sub, 8, 1, f1s2, 2, 0, NULL, 0); OPENS(n, 0);  /* a subheader past the dictionary */
+    n = mk2(rec, 4, 150, 1, sub, 8, 1, f1s, 2, 0, NULL, 0); OPENS(n, 1);   /* Form 1 with it: fine, and it is used */
+    {
+        vg_reader rr = ptest_reader(&mr, rec, n);
+        void *E = P->encoder_open(&content, &rr, err, sizeof err);
+        uint8_t out[24];
+        CHECK(E && P->encode(E, 2 * SEC, out, 24, err, sizeof err) == VG_OK && out[15] == 2 && memcmp(out + 16, sub, 8) == 0);
+        if (E) P->encoder_close(E);
+    }
+    /* An over-long varint (eleven bytes) where the sector count goes. */
+    memcpy(rec, "CDS2", 4); memset(rec + 4, 0x80, 10); rec[14] = 0; OPENS(15, 0);
+
+    /* A sector-wide exception in sector 1 (valid: it replaces it whole by sector 2's bytes), then broken ones. */
+    size_t xn;
+#define EXC(gap, nspans, g, len) (xn = 0, xn += vput(x + xn, gap), xn += vput(x + xn, nspans), xn += vput(x + xn, g), \
+                                  xn += vput(x + xn, len), memcpy(x + xn, T->c + 2 * SEC, SEC), xn += (len) <= SEC ? (len) : SEC)
+    EXC(1, 1, 0, SEC); n = mk2(rec, 4, 150, 0, NULL, 0, 1, r1, 2, 1, x, xn); OPENS(n, 1);
+    {
+        vg_reader rr = ptest_reader(&mr, rec, n);
+        void *E = P->encoder_open(&content, &rr, err, sizeof err);
+        uint8_t out[SEC];
+        CHECK(E && P->encode(E, SEC, out, SEC, err, sizeof err) == VG_OK && memcmp(out, T->c + 2 * SEC, SEC) == 0);
+        CHECK(E && P->encode(E, 0, out, SEC, err, sizeof err) == VG_OK && memcmp(out, T->c, SEC) == 0);
+        if (E) P->encoder_close(E);
+    }
+    EXC(1, 1, 0, SEC + 1); n = mk2(rec, 4, 150, 0, NULL, 0, 1, r1, 2, 1, x, xn); OPENS(n, 0);   /* past the sector */
+    EXC(1, 1, 1, SEC); n = mk2(rec, 4, 150, 0, NULL, 0, 1, r1, 2, 1, x, xn); OPENS(n, 0);       /* offset + length past it */
+    EXC(4, 1, 0, SEC); n = mk2(rec, 4, 150, 0, NULL, 0, 1, r1, 2, 1, x, xn); OPENS(n, 0);       /* no such sector */
+    EXC(1, 0, 0, SEC); n = mk2(rec, 4, 150, 0, NULL, 0, 1, r1, 2, 1, x, xn); OPENS(n, 0);       /* no spans */
+    EXC(1, 1, 0, 0); n = mk2(rec, 4, 150, 0, NULL, 0, 1, r1, 2, 1, x, xn); OPENS(n, 0);         /* an empty span */
+    EXC(1, 2, 0, SEC); n = mk2(rec, 4, 150, 0, NULL, 0, 1, r1, 2, 1, x, xn); OPENS(n, 0);       /* a span missing */
+    EXC(1, 1, 0, SEC); n = mk2(rec, 4, 150, 0, NULL, 0, 1, r1, 2, 2, x, xn); OPENS(n, 0);       /* an exception missing */
+    EXC(1, 1, 0, SEC); n = mk2(rec, 4, 150, 0, NULL, 0, 1, r1, 2, 0, x, xn); OPENS(n, 0);       /* one too many */
+#undef EXC
+#undef OPENS
+    free(rec); free(x);
 }
 
 static void test_refusals(void)
@@ -411,6 +569,8 @@ static void test_refusals(void)
     /* Records that lie. Each is refused by both encoded_size and encoder_open. */
     ptest_mem mc, mr;
     vg_reader content = ptest_reader(&mc, d.content.p, d.content.n);
+    if (P->version == 2) record_lies2(&d, &T);
+    else {
     uint8_t *rec = malloc(d.record.n + 16 + 4 + SEC);   /* room for one sector-wide exception */
 #define REFUSED(len) do { vg_reader rr = ptest_reader(&mr, rec, (len)); \
         CHECK(P->encoded_size(&content, &rr, err, sizeof err) == UINT64_MAX); \
@@ -450,6 +610,9 @@ static void test_refusals(void)
     put32(e, 1); e[8] = 1; REFUSED(elen);                                           /* offset not the running sum */
     e[8] = 0; e[18] = 0; e[19] = 0; REFUSED(elen);                                  /* an empty span */
     free(rec);
+#undef REFUSED
+#undef RESET
+    }
 
     /* Content of the wrong size; an encode past the end; a content reader that fails. */
     {
@@ -542,8 +705,10 @@ static void test_fuzz(unsigned rounds)
 
 static void test_registry(void)
 {
-    CHECK(vg_plugin_find("CDSECTOR", 1) == P);
-    CHECK(vg_plugin_find("CDSECTOR", 2) == NULL);
+    CHECK(vg_plugin_find("CDSECTOR", 1) == &vg_plugin_cdsector);
+    CHECK(vg_plugin_find("CDSECTOR", 2) == &vg_plugin_cdsector2);
+    CHECK(vg_plugin_find("CDSECTOR", 3) == NULL);
+    CHECK(P->version == (P == &vg_plugin_cdsector ? 1u : 2u) && strcmp(P->name, "CDSECTOR") == 0 && P->nsides == 0);
     CHECK(P->abi == VG_PLUGIN_ABI && P->decode && P->encode && P->encoder_open && P->encoder_close && P->encoded_size);
 }
 
@@ -603,16 +768,35 @@ static void test_real(const char *path)
     }
     CHECK(same);
 
-    /* The cooked image: a Mode 1 or Form 1 sector's user data at its sector number times 2048. And our own sector
-     * writer, given a real sector's data, writes the real sector. */
+    /* Version 2: the content is every sector's user data in order, each found here by our own reading of the sector. */
     uint8_t s[SEC], mine[SEC];
+    if (P->version == 2) {
+        uint64_t at = 0;
+        int layout_ok = 1;
+        for (uint64_t i = 0; layout_ok && i < (uint64_t)size / SEC; ++i) {
+            file_read(&F, i * SEC, s, SEC);
+            unsigned off, len;
+            if (s[0] != 0 || s[1] != 0xff || s[11] != 0) { off = 0; len = SEC; }
+            else if (s[15] == 1) { off = 16; len = 2048; }
+            else if (memcmp(s + 16, s + 20, 4) != 0) { off = 16; len = 2336; }
+            else if (s[18] & 0x20) { off = 24; len = 2324; }
+            else { off = 24; len = 2048; }
+            layout_ok = at + len <= d.content.n && memcmp(d.content.p + at, s + off, len) == 0;
+            at += len;
+        }
+        CHECK(layout_ok && at == d.content.n);
+        CHECK(d.content.n <= (uint64_t)size);
+    }
+
+    /* Version 1: the cooked image, a Mode 1 or Form 1 sector's user data at its sector number times 2048. And our own
+     * sector writer, given a real sector's data, writes the real sector. */
     int cooked_ok = 1, writer_ok = 1, checked = 0;
     for (unsigned k = 0; k < 64; ++k) {
         uint64_t i = k < 32 ? k : rnd() % ((uint64_t)size / SEC);
         file_read(&F, i * SEC, s, SEC);
         if (s[15] == 1 || (s[15] == 2 && !(s[18] & 0x20) && memcmp(s + 16, s + 20, 4) == 0)) {
             unsigned off = s[15] == 1 ? 16 : 24;
-            if (memcmp(d.content.p + i * 2048, s + off, 2048) != 0) cooked_ok = 0;
+            if (P->version == 1 && memcmp(d.content.p + i * 2048, s + off, 2048) != 0) cooked_ok = 0;
             unsigned frame = (s[12] >> 4) * 45000u + (s[12] & 15) * 4500u + (s[13] >> 4) * 750u + (s[13] & 15) * 75u + (s[14] >> 4) * 10u + (s[14] & 15);
             t_make(mine, s[15] == 1 ? T_MODE1 : T_FORM1, frame, s + 16, s + off);
             if (memcmp(mine, s, SEC) == 0) ++checked; else writer_ok = 0;
@@ -620,9 +804,16 @@ static void test_real(const char *path)
     }
     CHECK(cooked_ok);
     CHECK(writer_ok && checked > 0);
-    fprintf(stderr, "  %s\n    %llu sectors; record %zu bytes (%u runs, %u subheader runs, %u exception sectors); content %zu; "
-            "decode %.2f s, encode %.2f s\n", path, (unsigned long long)size / SEC, d.record.n, REC_NRUNS(&d), REC_NSUBS(&d),
-            REC_NEXC(&d), d.content.n, (t1.tv_sec - t0.tv_sec) + (t1.tv_nsec - t0.tv_nsec) / 1e9,
+    if (P->version == 1)
+        fprintf(stderr, "  v1 %s\n    %llu sectors; record %zu bytes (%u runs, %u subheader runs, %u exception sectors); "
+                "content %zu; ", path, (unsigned long long)size / SEC, d.record.n, REC_NRUNS(&d), REC_NSUBS(&d), REC_NEXC(&d),
+                d.content.n);
+    else
+        fprintf(stderr, "  v2 %s\n    %llu sectors; record %zu bytes (%llu runs, %llu subheaders, %llu exception sectors); "
+                "content %zu (%.3f of the track); ", path, (unsigned long long)size / SEC, d.record.n,
+                (unsigned long long)rec2_field(&d, 3), (unsigned long long)rec2_field(&d, 2),
+                (unsigned long long)rec2_field(&d, 4), d.content.n, (double)d.content.n / (double)size);
+    fprintf(stderr, "decode %.2f s, encode %.2f s\n", (t1.tv_sec - t0.tv_sec) + (t1.tv_nsec - t0.tv_nsec) / 1e9,
             (t2.tv_sec - t1.tv_sec) + (t2.tv_nsec - t1.tv_nsec) / 1e9);
     free(a); free(b);
     if (E) P->encoder_close(E);
@@ -633,13 +824,19 @@ static void test_real(const char *path)
 int main(int argc, char **argv)
 {
     (void)ptest_slurp;   /* (ptest.h's file reader: the real tracks here are read through pread instead) */
-    test_registry();
     test_own_writer();
-    test_mode1();
-    test_mode2_mixed();
-    test_damage();
-    test_refusals();
-    test_fuzz(400);
-    for (int i = 1; i < argc; ++i) test_real(argv[i]);
+    const vg_plugin *versions[2] = { &vg_plugin_cdsector, &vg_plugin_cdsector2 };
+    for (int v = 0; v < 2; ++v) {
+        P = versions[v];
+        int before = ptest_failed;
+        test_registry();
+        test_mode1();
+        test_mode2_mixed();
+        test_damage();
+        test_refusals();
+        test_fuzz(400);
+        for (int i = 1; i < argc; ++i) test_real(argv[i]);
+        fprintf(stderr, "version %u: %d failures\n", P->version, ptest_failed - before);
+    }
     return PTEST_DONE();
 }
