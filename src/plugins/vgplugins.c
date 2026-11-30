@@ -11,6 +11,7 @@ extern const vg_plugin vg_plugin_inno;
 extern const vg_plugin vg_plugin_innoexe;
 extern const vg_plugin vg_plugin_iso9660;
 extern const vg_plugin vg_plugin_iso9660v2;
+extern const vg_plugin vg_plugin_iso9660v3;
 extern const vg_plugin vg_plugin_xdvdfs;
 extern const vg_plugin vg_plugin_zip;
 extern const vg_plugin vg_plugin_zip2;
@@ -24,6 +25,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_innoexe,
     &vg_plugin_iso9660,
     &vg_plugin_iso9660v2,
+    &vg_plugin_iso9660v3,
     &vg_plugin_xdvdfs,
     &vg_plugin_zip,
     &vg_plugin_zip2,
