@@ -1232,8 +1232,9 @@ int main(int argc, char **argv)
     CHECK(vg_plugin_find("XDVDFS", 1) == P);
     CHECK(P->abi == VG_PLUGIN_ABI && P->decode == NULL && P->encoded_size == NULL && P->encoder_open == NULL && P->encode == NULL &&
           P->encoder_close == NULL && P->nsides == 0 && P->list_sides == NULL);
-    /* the registry is in name order */
-    for (const vg_plugin *const *p = vg_plugins; p[0] && p[1]; ++p) CHECK(strcmp(p[0]->name, p[1]->name) < 0);
+    /* the registry is in name order, then version order (one encoding may have several versions) */
+    for (const vg_plugin *const *p = vg_plugins; p[0] && p[1]; ++p)
+        CHECK(strcmp(p[0]->name, p[1]->name) < 0 || (strcmp(p[0]->name, p[1]->name) == 0 && p[0]->version < p[1]->version));
     const char *t = getenv("TMPDIR");
     snprintf(tmpdir, sizeof tmpdir, "%s/vgfs_xdvdfs_XXXXXX", t && t[0] ? t : "/tmp");
     CHECK(mkdtemp(tmpdir) != NULL);
