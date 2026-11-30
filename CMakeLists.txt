@@ -74,9 +74,10 @@ target_include_directories(vgfs_plugins PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src/p
 target_compile_options(vgfs_plugins PRIVATE -O2 -Wall -Wextra -Wshadow -Wvla $<$<BOOL:${VGFS_WERROR}>:-Werror>)
 # zlib backs the zlib family (src/plugins/zfamily.c: deflate streams zlib makes again). It is portable C; the Windows build
 # bundles it. The family was checked with zlib 1.4 (zfamily.h: VGZ_ZLIB_CHECKED), and a record refuses a zlib that does
-# not give its known-answer check.
+# not give its known-answer check. INNO reads LZMA2 chunks with the LZMA SDK 9.20's decoder and makes them again with
+# its encoder (vgfs_lzma920).
 find_package(ZLIB REQUIRED)
-target_link_libraries(vgfs_plugins PUBLIC vgfs_lzxmakecab ZLIB::ZLIB)
+target_link_libraries(vgfs_plugins PUBLIC vgfs_lzxmakecab vgfs_lzma920 ZLIB::ZLIB)
 if(VGFS_SANITIZE)
     target_compile_options(vgfs_plugins PRIVATE -fsanitize=address,undefined -fno-omit-frame-pointer)
     target_link_options(vgfs_plugins PUBLIC -fsanitize=address,undefined)
@@ -84,12 +85,16 @@ endif()
 
 add_library(vgfs_core STATIC ${VGFS_CORE_SRC})
 target_link_libraries(vgfs_core PUBLIC vgfs_lzxmakecab vgfs_plugins)
-# The LZMA encoder family (third_party/lzma920: the LZMA SDK 9.20's encoder, public domain, unchanged; lzma2step.c drives
-# its LZMA2 encoder one sub-block at a time), C, single-threaded, linked into vgfs_core
-add_library(vgfs_lzma920 STATIC third_party/lzma920/lzma2step.c third_party/lzma920/LzmaEnc.c third_party/lzma920/LzFind.c)
+# The LZMA encoder family (third_party/lzma920: the LZMA SDK 9.20's encoder and decoder, public domain, unchanged;
+# lzma2step.c drives its LZMA2 encoder one sub-block at a time), C, single-threaded, linked into vgfs_core
+# (LzmaEnc.c is built without _7ZIP_ST so that it can run the SDK's match finder of two threads, which seqmt/ runs on
+# one thread: that is what 7-Zip and Inno Setup made their LZMA2 with; with one match finder thread it is unchanged)
+add_library(vgfs_lzma920 STATIC third_party/lzma920/lzma2step.c third_party/lzma920/LzmaEnc.c third_party/lzma920/LzFind.c
+            third_party/lzma920/LzmaDec.c third_party/lzma920/Lzma2Dec.c third_party/lzma920/seqmt/lzfindmt_seq.c)
 set_target_properties(vgfs_lzma920 PROPERTIES C_STANDARD 99 POSITION_INDEPENDENT_CODE ON)
-target_compile_definitions(vgfs_lzma920 PRIVATE _7ZIP_ST)
-target_include_directories(vgfs_lzma920 PUBLIC third_party/lzma920)
+set_source_files_properties(third_party/lzma920/lzma2step.c third_party/lzma920/LzFind.c third_party/lzma920/LzmaDec.c
+                            third_party/lzma920/Lzma2Dec.c PROPERTIES COMPILE_DEFINITIONS _7ZIP_ST)
+target_include_directories(vgfs_lzma920 PUBLIC third_party/lzma920 PRIVATE third_party/lzma920/seqmt)
 target_compile_options(vgfs_lzma920 PRIVATE -O2 -w)
 target_link_libraries(vgfs_core PUBLIC vgfs_lzma920)
 # The FLAC family (ISA 10): libFLAC 1.5.0's encoder, vendored (BSD, COPYING.Xiph), built as the reference build is (below)

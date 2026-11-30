@@ -1,6 +1,7 @@
 /* LZMA SDK 9.20's LZMA2 encoder, driven one sub-block at a time (lzma2step.h). Lzma2Enc.c is included, not changed: its
  * sub-block encoder is static, and this file makes exactly its calls, in its order (Lzma2Enc_EncodeMt1 with one thread). */
-/* (built with _7ZIP_ST defined: single-threaded, as Inno links it here) */
+/* (built with _7ZIP_ST defined: one block thread; LzmaEnc.c is built without it, for the match finder of two threads,
+ * which seqmt/lzfindmt_seq.c runs on one) */
 #include "Lzma2Enc.c"
 #include "lzma2step.h"
 #include <stdlib.h>
@@ -27,12 +28,17 @@ static size_t StepOutWrite(void *pp, const void *buf, size_t size) {
 struct Lzma2Step { CLzma2EncInt c; CLzma2EncProps props; Byte *buf; StepIn in; StepOut out; int done, ended; };
 
 Lzma2Step *Lzma2StepNew(uint32_t dict, int lc, int lp, int pb, int fb, int algo, int bt, int hashBytes, Lzma2StepRead read, void *arg, uint64_t size) {
+    return Lzma2StepNew2(dict, lc, lp, pb, fb, algo, bt, hashBytes, 1, read, arg, size);
+}
+
+Lzma2Step *Lzma2StepNew2(uint32_t dict, int lc, int lp, int pb, int fb, int algo, int bt, int hashBytes, int mfThreads, Lzma2StepRead read, void *arg, uint64_t size) {
+    if (mfThreads != 1 && mfThreads != 2) return NULL;
     Lzma2Step *s = (Lzma2Step *)calloc(1, sizeof *s);
     if (!s) return NULL;
     Lzma2EncProps_Init(&s->props);
     s->props.lzmaProps.dictSize = dict; s->props.lzmaProps.lc = lc; s->props.lzmaProps.lp = lp; s->props.lzmaProps.pb = pb;
     s->props.lzmaProps.fb = fb; s->props.lzmaProps.algo = algo; s->props.lzmaProps.btMode = bt; s->props.lzmaProps.numHashBytes = hashBytes;
-    s->props.lzmaProps.numThreads = 1; s->props.numBlockThreads = 1; s->props.numTotalThreads = 1;
+    s->props.lzmaProps.numThreads = mfThreads; s->props.numBlockThreads = 1; s->props.numTotalThreads = mfThreads;
     Lzma2EncProps_Normalize(&s->props);
     s->in.s.Read = StepInRead; s->in.read = read; s->in.arg = arg; s->in.size = size;
     s->out.s.Write = StepOutWrite;
