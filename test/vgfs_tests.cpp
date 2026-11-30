@@ -7413,26 +7413,47 @@ TEST(a_listing_serves_a_views_member_with_the_bytes_it_writes) {
     const std::string Plain = "0123456789";
     writeFile(t / "plain.bin", Plain);
     const std::string Desc = R"J({"NAME": "v", "ISA": 10, "MODE": "VIEW", "NAMES": "utf-8", "TABLES": {"hdr": [72, 73, 33]}, "ENTRY": "@v",
-        "CODE": ["@v", "echar 97", "wtab hdr", "epart 2 3", "efin", "echar 98", "efinish 0 4", "end"]})J";
-    writeStoreZip(t / "tree.vgtz", { {"TREE.txt", "VGTREE 2\n", false}, {"desc/v.json", Desc, false} });
+        "CODE": ["@v", "echar 97", "wtab hdr", "epart 2 3", "efin", "echar 98", "wbyte 35", "epart 0 3", "efin", "echar 99", "efinish 0 4", "end"]})J";
+    //a view reading two side inputs: a byte of each, in order, written before a range of the viewed file
+    const std::string Sided = R"J({"NAME": "s", "ISA": 10, "MODE": "VIEW", "NAMES": "utf-8", "SIDES": 3, "REGISTERS": {"x": 1}, "ENTRY": "@v",
+        "CODE": ["@v", "echar 115", "set x (sbyte 1 0)", "wbyte x", "set x (sbyte 2 0)", "wbyte x", "epart 9 1", "efin", "end"]})J";
+    writeFile(t / "one.bin", "1"); writeFile(t / "two.bin", "2");
+    writeStoreZip(t / "tree.vgtz", { {"TREE.txt", "VGTREE 2\n", false}, {"desc/v.json", Desc, false}, {"desc/s.json", Sided, false} });
     nlohmann::json R = {
         {"Cplain", {{"kind", "plain"}, {"size", 10}, {"file", t.str("plain.bin")}}},
+        {"Cone", {{"kind", "plain"}, {"size", 1}, {"file", t.str("one.bin")}}},
+        {"Ctwo", {{"kind", "plain"}, {"size", 1}, {"file", t.str("two.bin")}}},
         {"Ca", {{"kind", "view"}, {"size", 6}, {"src", "Cplain"}, {"path", "a"}, {"file", t.str("tree.vgtz")}, {"desc", "desc/v.json"}}},
         {"Cb", {{"kind", "view"}, {"size", 4}, {"src", "Cplain"}, {"path", "b"}, {"description", nlohmann::json::parse(Desc)}}},
+        {"Cplainc", {{"kind", "view"}, {"size", 4}, {"src", "Cplain"}, {"path", "c"}, {"description", nlohmann::json::parse(Desc)}}},
+        {"Cs", {{"kind", "view"}, {"size", 3}, {"src", "Cplain"}, {"path", "s"}, {"file", t.str("tree.vgtz")}, {"desc", "desc/s.json"}, {"sides", {"Cone", "Ctwo"}}}},
         {"Cnone", {{"kind", "view"}, {"size", 1}, {"src", "Cplain"}, {"path", "zz"}, {"file", t.str("tree.vgtz")}, {"desc", "desc/v.json"}}},
         {"Cside", {{"kind", "view"}, {"size", 6}, {"src", "Cplain"}, {"path", "a"}, {"file", t.str("tree.vgtz")}, {"desc", "desc/v.json"}, {"sides", {"Cplain"}}}},
         {"Cnosrc", {{"kind", "view"}, {"size", 6}, {"src", "Cnowhere"}, {"path", "a"}, {"file", t.str("tree.vgtz")}, {"desc", "desc/v.json"}}},
     };
     writeFile(t / "recipes.json", R.dump());
     nlohmann::json L = { {"type", "cids"}, {"target", "G"}, {"source", t.str("recipes.json")}, {"files", nlohmann::json::array({ {"a.cue", 6, "Ca"}, {"b", 4, "Cb"},
-        {"none", 1, "Cnone"}, {"side", 6, "Cside"}, {"nosrc", 6, "Cnosrc"} })} };
+        {"c", 4, "Cplainc"}, {"s", 3, "Cs"}, {"none", 1, "Cnone"}, {"side", 6, "Cside"}, {"nosrc", 6, "Cnosrc"} })} };
     Spec sp; CHECK(ParseSpecText(nlohmann::json({ {"mountpoint", "/m"}, {"readonly", true}, {"layers", nlohmann::json::array({ L })} }).dump(), sp, err));
     VfsState S; CHECK(S.Init(sp, err));
     CHECK_EQ(readAll(S, "G/a.cue", 4), std::string("HI!234"));   // written, then bytes [2, 5) of what it views
-    CHECK_EQ(readAll(S, "G/b", 3), std::string("0123"));         // (the description inline)
+    CHECK_EQ(readAll(S, "G/b", 3), std::string("#012"));         // (the description inline)
+    CHECK_EQ(readAll(S, "G/s", 2), std::string("129"));          // its side inputs, in order, then a byte of what it views
+    CHECK_EQ(readAll(S, "G/c", 3), std::string());               // a member it writes nothing into is not the view's to serve
     CHECK_EQ(readAll(S, "G/none", 1), std::string());            // the view lists no such member
     CHECK_EQ(readAll(S, "G/side", 4), std::string());            // a side input the description does not read
     CHECK_EQ(readAll(S, "G/nosrc", 4), std::string());           // nothing makes what it views
+    //the view runs once per source, side inputs and description: a second member of it is served after what it views
+    //is no longer made
+    { std::map<std::string, cidstore::Recipe> Rs;
+      const nlohmann::json RR = nlohmann::json::parse(R.dump());     // (as a mount reads them: sizes unsigned)
+      for (const char *K : { "Cplain", "Ca", "Cb" }) { cidstore::Recipe Y; CHECK(cidstore::ParseRecipe(RR[K], Y, err)); Rs.emplace(K, std::move(Y)); }
+      cidstore::Recipe A2; CHECK(cidstore::ParseRecipe(RR["Ca"], A2, err)); A2.path = "b"; A2.size = 4; Rs.emplace("Ca2", std::move(A2));
+      cidstore::Store St(std::move(Rs));
+      CHECK(St.get("Ca", err) != nullptr);
+      St.drop("Cplain");
+      CHECK(St.get("Ca2", err) != nullptr);                          // (the same view, its listing kept)
+      CHECK(St.get("Cb", err) == nullptr); }                         // another description's view: runs again, and cannot
     //a view member's recipe without its path or its description is refused
     cidstore::Recipe X;
     CHECK(!cidstore::ParseRecipe({ {"kind", "view"}, {"size", 1}, {"src", "C"}, {"file", "t"}, {"desc", "d"} }, X, err));

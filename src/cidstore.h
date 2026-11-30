@@ -46,7 +46,8 @@ struct Recipe {
 // {"kind":"coded","size":N,"file":T,"member":"rec/…","src":CID,"plugin":"vmdesc","version":1,"description":{…} | "desc":"desc/…",
 //  "sides":[CID,…]}  (desc: the tree member holding its description, read once per tree)
 // {"kind":"view","size":N,"src":CID,"path":P,"description":{…} | "file":T,"desc":"desc/…","sides":[CID,…]}  (a member of a VIEW
-//  over src, a gen 9 description: the view is run once per source and description, its members served from its listing)
+//  over src, a gen 9 description, that the view writes bytes into: the view is run once per source, side inputs and
+//  description, and keeps only those members)
 bool ParseRecipe(const nlohmann::json &J, Recipe &Out, std::string &Err);
 
 class Store {

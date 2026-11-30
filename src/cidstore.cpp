@@ -7,6 +7,7 @@
 #include "viewmode.h"
 #include "ziplayer.h"
 
+#include <algorithm>
 #include <cstring>
 #include <fcntl.h>
 
@@ -258,11 +259,13 @@ std::shared_ptr<ByteSource> Store::viewMember(const Recipe &X, std::string &Err)
         if (!coding::RunView(D, *C, Es, Err, 1ull << 32, Sides)) { if (Err.empty()) Err = "its view does not run"; return nullptr; }
         V = std::make_shared<Viewed>();
         V->src = std::move(C);
-        for (auto &E : Es) if (!E.dir) { const std::string P = E.path; V->byPath.emplace(P, std::move(E)); }
+        //only the members it writes bytes into are kept (the others are ranges of the viewed file: the cache makes them so)
+        for (auto &E : Es)
+            if (!E.dir && std::any_of(E.fromData.begin(), E.fromData.end(), [](bool B) { return B; })) { const std::string P = E.path; V->byPath.emplace(P, std::move(E)); }
         views[Key] = V;
     }
     const auto E = V->byPath.find(X.path);
-    if (E == V->byPath.end()) { Err = "its view lists no " + X.path; return nullptr; }
+    if (E == V->byPath.end()) { Err = "its view writes no " + X.path; return nullptr; }
     return coding::ViewFileBytes(E->second, V->src);
 }
 
