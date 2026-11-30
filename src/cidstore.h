@@ -30,7 +30,7 @@ struct Recipe {
     uint64_t a = 0, b = 0;        // Range: bytes [a, b) of src
     std::string add;              // Pieces: the add member its "new" pieces read in order ("" none)
     std::vector<Piece> pieces;    // Pieces
-    std::string plugin;           // Coded: "vmdesc" (a gen 9 description, wrapped)
+    std::string plugin;           // Coded: "vmdesc" (a gen 9 description, wrapped), or a native plugin's encoding (src/plugins)
     uint32_t version = 0;
     std::string description;      // Coded/vmdesc: the description's JSON text, or (descMember) the tree member holding it
     std::string descMember;

@@ -1,6 +1,7 @@
 // cidstore.cpp - GEN 10: files by CID, made from their recipes (see cidstore.h).
 #include "cidstore.h"
 #include "coding.h"
+#include "pluginsource.h"
 #include "hostio.h"
 #include "treelayer.h"
 #include "ziplayer.h"
@@ -74,7 +75,13 @@ bool ParseRecipe(const json &J, Recipe &O, std::string &Err)
     if (K == "coded") {
         O.kind = Recipe::Coded; O.plugin = Str(J, "plugin");
         uint64_t V = 0; U64(J, "version", V); O.version = static_cast<uint32_t>(V);
-        if (O.plugin != "vmdesc" || O.version != 1) { Err = "a coded file by plugin " + O.plugin + " " + std::to_string(V) + ", which this build does not have"; return false; }
+        if (O.plugin != "vmdesc" || O.version != 1)
+        {   //a native plugin (src/plugins): built into this build, or the recipe is not this build's to make
+            if (!plugins::Find(O.plugin, O.version)) { Err = "a coded file by plugin " + O.plugin + " " + std::to_string(V) + ", which this build does not have"; return false; }
+            if (O.src.empty() || O.file.empty() || O.member.empty()) { Err = "a coded file without its content, tree or record"; return false; }
+            if (J.contains("sides") && J["sides"].is_array() && !J["sides"].empty()) { Err = "a native plugin's coded file has no side inputs"; return false; }
+            return true;
+        }
         if (J.contains("description")) O.description = J["description"].is_string() ? J["description"].get<std::string>() : J["description"].dump();
         else if (J.contains("desc") && J["desc"].is_string() && !J["desc"].get<std::string>().empty()) O.descMember = J["desc"].get<std::string>();
         else { Err = "a vmdesc coded file without its description"; return false; }
@@ -177,6 +184,12 @@ std::shared_ptr<ByteSource> Store::make(const std::string &Cid, std::string &Err
     case Recipe::Coded: {
         auto C = get(X.src, Err); if (!C) return nullptr;
         auto Rec = member(X.file, X.member, Err); if (!Rec) return nullptr;
+        if (X.plugin != "vmdesc")                                       // a native plugin rebuilds it from content + record
+        {
+            const vg_plugin *P = plugins::Find(X.plugin, X.version);
+            if (!P) { Err = "no plugin " + X.plugin + " " + std::to_string(X.version) + " in this build"; return nullptr; }
+            return plugins::CodedSource(*P, C, Rec, Err);
+        }
         std::vector<std::shared_ptr<ByteSource>> Sides;
         for (const std::string &S : X.sides) { auto V = get(S, Err); if (!V) return nullptr; Sides.push_back(std::move(V)); }
         std::string Text = X.description;
