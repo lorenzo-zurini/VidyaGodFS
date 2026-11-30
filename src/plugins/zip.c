@@ -1,0 +1,944 @@
+/* zip.c - the ZIP format plugin, version 1: PKZIP archives whose members are STORED or DEFLATED (methods 0 and 8).
+ *
+ * CONTENT is the archive with every deflate stream replaced by its inflated bytes: local headers, extra fields, data
+ * descriptors, stored data, the central directory, zip64 records and comments all stay exactly where and what they
+ * were, so a stored member is a range of the archive (VG_IN_CONTAINER) and a deflated one a range of the content
+ * (VG_IN_CONTENT). A deflated member's range is its compressed size as the central directory gives it: the stream
+ * there becomes its inflated bytes, and any bytes after the stream's end but inside that size go to the record.
+ *
+ * The RECORD is each stream's record (deflate.h: block structure, tokens, padding) one after the other, each followed by
+ * the bytes its member's compressed size holds after it ends (almost always none); then an index (each stream's place
+ * in archive, content and record, and its checkpoints); then a 48-byte trailer that says where the index is.
+ *
+ * Rules a listing follows, so that every archive lists the same way everywhere:
+ *   - Refused: encryption (flag bits 0 or 6), any method but 0 and 8, archives on more than one disk, a stored member
+ *     whose two sizes differ, deflated members whose data ranges overlap (unless they are the very same range), a
+ *     declared size deflate cannot reach (more than 1032 times the compressed size, plus 258), and names longer than
+ *     VG_MAX_PATH bytes once made into paths. A whole archive is refused, never a member: the ABI has no way to list a
+ *     member that cannot be read.
+ *   - Names: with flag bit 11 the name is UTF-8 (a byte that does not fit becomes %XX); without it a name that is
+ *     valid UTF-8 is taken as UTF-8 (what Info-ZIP writes on Unix), any other as code page 437. Then '\' separates like
+ *     '/', empty and "." parts are dropped, a ".." part becomes "%2E%2E", and control bytes become %XX. A file whose
+ *     name is left empty is named "%2E"; a folder whose name is left empty is the root, which is always there.
+ *   - A name ending in '/' (or a Unix S_IFDIR mode) with no bytes is a folder; folders are also implied by every
+ *     path, and a folder named twice is one folder. A Unix symlink (S_IFLNK) is a link to the target its data holds,
+ *     unless that target is empty, absolute, longer than VG_MAX_PATH, or not clean UTF-8: then it is a file.
+ *   - Duplicates: in central directory order, a file or link whose path is already taken (by a folder or an earlier
+ *     member) gets "~2" after it, or "~3", the first one free. None is dropped.
+ */
+#include "deflate.h"
+#include "vgplugin.h"
+
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define POOL_MAX (256u << 20)    /* the most bytes the members' paths may take together */
+#define NONE UINT32_MAX
+
+static void seterr(char *err, size_t errlen, const char *fmt, ...)
+{
+    if (!err || !errlen) return;
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(err, errlen, fmt, ap);
+    va_end(ap);
+}
+
+static uint16_t rd16(const unsigned char *p) { return (uint16_t)(p[0] | p[1] << 8); }
+static uint32_t rd32(const unsigned char *p) { return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24; }
+static uint64_t rd64(const unsigned char *p) { return (uint64_t)rd32(p) | (uint64_t)rd32(p + 4) << 32; }
+static void wr64(unsigned char *p, uint64_t v) { for (int i = 0; i < 8; ++i) p[i] = (unsigned char)(v >> (8 * i)); }
+
+static int rd(const vg_reader *r, uint64_t at, void *buf, size_t n)
+{
+    if (at > r->size || n > r->size - at) return VG_ERR;
+    return n ? r->read(r->ctx, at, buf, n) : VG_OK;
+}
+
+/* ---- the archive's structure -------------------------------------------------------------------------------------- */
+
+typedef struct zent {
+    uint64_t data_at, csize, usize;
+    uint32_t ext, stream;     /* stream: its deflate stream (deflated members), else NONE */
+    uint16_t made_by, method;
+    uint8_t dir;              /* 1: a folder, 2: the root (not listed) */
+    uint8_t unixlink;
+    char *path;               /* its final path, NUL-terminated */
+    uint32_t plen;
+} zent;
+
+typedef struct zstream {
+    uint64_t data_at, csize, content_at, usize;
+    uint64_t used, tail_at, cp_first, cp_count;   /* filled by decode, read back from the index */
+} zstream;
+
+typedef struct achunk { struct achunk *next; size_t n, cap; char data[]; } achunk;
+
+typedef struct zarc {
+    uint64_t size, n, ns, content_size, nfolders;
+    zent *e;
+    zstream *s;
+    achunk *pool;
+    size_t pooled;
+} zarc;
+
+static char *pool_alloc(zarc *z, size_t n)
+{
+    if (!z->pool || z->pool->cap - z->pool->n < n) {
+        size_t cap = n > (1u << 20) ? n : (1u << 20);
+        if (z->pooled + cap > POOL_MAX) return NULL;
+        achunk *c = malloc(sizeof *c + cap);
+        if (!c) return NULL;
+        c->next = z->pool;
+        c->n = 0;
+        c->cap = cap;
+        z->pool = c;
+        z->pooled += cap;
+    }
+    char *p = z->pool->data + z->pool->n;
+    z->pool->n += n;
+    return p;
+}
+
+static void zfree(zarc *z)
+{
+    free(z->e);
+    free(z->s);
+    while (z->pool) { achunk *n = z->pool->next; free(z->pool); z->pool = n; }
+    memset(z, 0, sizeof *z);
+}
+
+/* the end of central directory record, found from the end; 0 when there is none whose comment ends the archive */
+static int find_eocd(const vg_reader *r, uint64_t *at, unsigned char rec[22])
+{
+    if (r->size < 22) return 0;
+    uint64_t tail = r->size < 22 + 65535 ? r->size : 22 + 65535;
+    unsigned char *b = malloc((size_t)tail);
+    if (!b) return 0;
+    int found = 0;
+    if (rd(r, r->size - tail, b, (size_t)tail) == VG_OK)
+        for (uint64_t i = tail - 22 + 1; i-- > 0;)
+            if (b[i] == 'P' && b[i + 1] == 'K' && b[i + 2] == 5 && b[i + 3] == 6 && rd16(b + i + 20) == tail - i - 22) {
+                *at = r->size - tail + i;
+                memcpy(rec, b + i, 22);
+                found = 1;
+                break;
+            }
+    free(b);
+    return found;
+}
+
+/* reads through a window of the archive, for the central directory's many small records */
+typedef struct cache { const vg_reader *r; unsigned char *buf; uint64_t at; size_t n; } cache;
+#define CACHE_N (256u << 10)
+
+static int cache_read(cache *c, uint64_t at, void *dst, size_t n)
+{
+    if (at > c->r->size || n > c->r->size - at) return VG_ERR;
+    if (n > CACHE_N) return rd(c->r, at, dst, n);
+    if (at < c->at || at + n > c->at + c->n) {
+        uint64_t k = c->r->size - at < CACHE_N ? c->r->size - at : CACHE_N;
+        if (rd(c->r, at, c->buf, (size_t)k) != VG_OK) { c->n = 0; return VG_ERR; }
+        c->at = at;
+        c->n = (size_t)k;
+    }
+    memcpy(dst, c->buf + (at - c->at), n);
+    return VG_OK;
+}
+
+/* ---- names -------------------------------------------------------------------------------------------------------- */
+
+static const uint16_t CP437[128] = {
+    0x00C7, 0x00FC, 0x00E9, 0x00E2, 0x00E4, 0x00E0, 0x00E5, 0x00E7, 0x00EA, 0x00EB, 0x00E8, 0x00EF, 0x00EE, 0x00EC, 0x00C4, 0x00C5,
+    0x00C9, 0x00E6, 0x00C6, 0x00F4, 0x00F6, 0x00F2, 0x00FB, 0x00F9, 0x00FF, 0x00D6, 0x00DC, 0x00A2, 0x00A3, 0x00A5, 0x20A7, 0x0192,
+    0x00E1, 0x00ED, 0x00F3, 0x00FA, 0x00F1, 0x00D1, 0x00AA, 0x00BA, 0x00BF, 0x2310, 0x00AC, 0x00BD, 0x00BC, 0x00A1, 0x00AB, 0x00BB,
+    0x2591, 0x2592, 0x2593, 0x2502, 0x2524, 0x2561, 0x2562, 0x2556, 0x2555, 0x2563, 0x2551, 0x2557, 0x255D, 0x255C, 0x255B, 0x2510,
+    0x2514, 0x2534, 0x252C, 0x251C, 0x2500, 0x253C, 0x255E, 0x255F, 0x255A, 0x2554, 0x2569, 0x2566, 0x2560, 0x2550, 0x256C, 0x2567,
+    0x2568, 0x2564, 0x2565, 0x2559, 0x2558, 0x2552, 0x2553, 0x256B, 0x256A, 0x2518, 0x250C, 0x2588, 0x2584, 0x258C, 0x2590, 0x2580,
+    0x03B1, 0x00DF, 0x0393, 0x03C0, 0x03A3, 0x03C3, 0x00B5, 0x03C4, 0x03A6, 0x0398, 0x03A9, 0x03B4, 0x221E, 0x03C6, 0x03B5, 0x2229,
+    0x2261, 0x00B1, 0x2265, 0x2264, 0x2320, 0x2321, 0x00F7, 0x2248, 0x00B0, 0x2219, 0x00B7, 0x221A, 0x207F, 0x00B2, 0x25A0, 0x00A0
+};
+
+/* the length of the valid UTF-8 sequence at s (shortest forms only, no surrogates), or 0 */
+static size_t utf8_seq(const unsigned char *s, size_t n)
+{
+    unsigned c = s[0];
+    if (c < 0x80) return 1;
+    size_t L = c >= 0xC2 && c < 0xE0 ? 2 : c >= 0xE0 && c < 0xF0 ? 3 : c >= 0xF0 && c < 0xF5 ? 4 : 0;
+    if (!L || L > n) return 0;
+    for (size_t i = 1; i < L; ++i) if ((s[i] & 0xC0) != 0x80) return 0;
+    if (c == 0xE0 && s[1] < 0xA0) return 0;
+    if (c == 0xED && s[1] >= 0xA0) return 0;
+    if (c == 0xF0 && s[1] < 0x90) return 0;
+    if (c == 0xF4 && s[1] >= 0x90) return 0;
+    return L;
+}
+
+static int utf8_valid(const unsigned char *s, size_t n)
+{
+    for (size_t i = 0; i < n;) { size_t L = utf8_seq(s + i, n - i); if (!L) return 0; i += L; }
+    return 1;
+}
+
+static size_t put_hex(char *o, unsigned c)
+{
+    static const char H[] = "0123456789ABCDEF";
+    o[0] = '%'; o[1] = H[c >> 4]; o[2] = H[c & 15];
+    return 3;
+}
+
+/* A raw name as a path (the rules at the top of this file). out holds 3 * n + 16 bytes; returns the path's length. */
+static size_t clean_name(const unsigned char *raw, size_t n, int flag_utf8, char *out, char *tmp)
+{
+    size_t t = 0;
+    int valid = utf8_valid(raw, n);
+    for (size_t i = 0; i < n;) {
+        if (valid) { tmp[t++] = (char)raw[i++]; continue; }
+        if (flag_utf8) {
+            size_t L = utf8_seq(raw + i, n - i);
+            if (L) { memcpy(tmp + t, raw + i, L); t += L; i += L; }
+            else t += put_hex(tmp + t, raw[i++]);
+            continue;
+        }
+        unsigned c = raw[i++];
+        if (c < 0x80) { tmp[t++] = (char)c; continue; }
+        unsigned u = CP437[c - 0x80];
+        if (u < 0x800) { tmp[t++] = (char)(0xC0 | u >> 6); tmp[t++] = (char)(0x80 | (u & 63)); }
+        else { tmp[t++] = (char)(0xE0 | u >> 12); tmp[t++] = (char)(0x80 | ((u >> 6) & 63)); tmp[t++] = (char)(0x80 | (u & 63)); }
+    }
+    size_t o = 0;
+    for (size_t i = 0; i < t;) {
+        size_t j = i;
+        while (j < t && tmp[j] != '/' && tmp[j] != '\\') ++j;
+        size_t len = j - i;
+        if (len == 0 || (len == 1 && tmp[i] == '.')) { i = j + 1; continue; }
+        if (o) out[o++] = '/';
+        if (len == 2 && tmp[i] == '.' && tmp[i + 1] == '.') { memcpy(out + o, "%2E%2E", 6); o += 6; }
+        else
+            for (size_t k = i; k < j; ++k) {
+                unsigned c = (unsigned char)tmp[k];
+                if (c < 0x20 || c == 0x7F) o += put_hex(out + o, c);
+                else out[o++] = (char)c;
+            }
+        i = j + 1;
+    }
+    return o;
+}
+
+/* a set of strings (open addressing; slots point at strings that outlive it) */
+typedef struct hslot { const char *p; uint32_t n, v; uint64_t h; } hslot;
+typedef struct htab { hslot *t; size_t cap, count; } htab;
+
+static uint64_t fnv_step(uint64_t h, unsigned char c) { return (h ^ c) * 0x100000001b3ull; }
+static uint64_t fnv(const char *p, size_t n)
+{
+    uint64_t h = 0xcbf29ce484222325ull;
+    for (size_t i = 0; i < n; ++i) h = fnv_step(h, (unsigned char)p[i]);
+    return h;
+}
+static uint64_t mix(uint64_t h) { h ^= h >> 31; h *= 0x9e3779b97f4a7c15ull; h ^= h >> 29; return h; }
+
+static hslot *ht_find(htab *ht, const char *p, uint32_t n, uint64_t h)
+{
+    size_t i = (size_t)mix(h) & (ht->cap - 1);
+    while (ht->t[i].p && !(ht->t[i].h == h && ht->t[i].n == n && memcmp(ht->t[i].p, p, n) == 0)) i = (i + 1) & (ht->cap - 1);
+    return &ht->t[i];
+}
+
+static int ht_init(htab *ht)
+{
+    ht->cap = 1024;
+    ht->count = 0;
+    ht->t = calloc(ht->cap, sizeof *ht->t);
+    return ht->t ? 0 : -1;
+}
+
+/* the slot for (p, n), added with value v when it was not there; NULL when out of memory */
+static hslot *ht_add(htab *ht, const char *p, uint32_t n, uint64_t h, uint32_t v, int *added)
+{
+    if ((ht->count + 1) * 2 > ht->cap) {
+        htab g = { calloc(ht->cap * 2, sizeof *ht->t), ht->cap * 2, ht->count };
+        if (!g.t) return NULL;
+        for (size_t i = 0; i < ht->cap; ++i)
+            if (ht->t[i].p) *ht_find(&g, ht->t[i].p, ht->t[i].n, ht->t[i].h) = ht->t[i];
+        free(ht->t);
+        *ht = g;
+    }
+    hslot *s = ht_find(ht, p, n, h);
+    *added = !s->p;
+    if (!s->p) { s->p = p; s->n = n; s->v = v; s->h = h; ht->count++; }
+    return s;
+}
+
+/* Every member's final path, and the folders. On VG_OK, folders holds every folder (value 1) and every file or link
+ * (value 2). */
+static int name_all(zarc *z, const unsigned char *const *raw, const uint16_t *rawn, const uint16_t *flags, htab *taken,
+                    char *err, size_t errlen)
+{
+    char *tmp = malloc(3u * 65536u + 16), *out = malloc(3u * 65536u + 16);
+    htab dups = { 0 };
+    int rc = VG_ERR;
+    uint64_t prefix_h[VG_MAX_PATH / 2 + 2];
+    uint32_t prefix_n[VG_MAX_PATH / 2 + 2];
+    if (!tmp || !out || ht_init(taken) || ht_init(&dups)) { seterr(err, errlen, "zip: out of memory"); goto done; }
+    for (uint64_t i = 0; i < z->n; ++i) {
+        zent *e = &z->e[i];
+        size_t n = clean_name(raw[i], rawn[i], flags[i] & 0x800, out, tmp);
+        if (n > VG_MAX_PATH) { seterr(err, errlen, "zip: member %llu's path is longer than %u bytes", (unsigned long long)i, VG_MAX_PATH); goto done; }
+        if (n == 0) {
+            if (e->dir) { e->dir = 2; continue; }
+            memcpy(out, "%2E", 3);
+            n = 3;
+        }
+        e->path = pool_alloc(z, n + 1);
+        if (!e->path) { seterr(err, errlen, "zip: the members' paths take too much memory"); goto done; }
+        memcpy(e->path, out, n);
+        e->path[n] = 0;
+        e->plen = (uint32_t)n;
+    }
+    /* the folders: every path's parents, and the folders named; each path's longest parent first, since once one is
+     * there all of its own parents are too */
+    for (uint64_t i = 0; i < z->n; ++i) {
+        zent *e = &z->e[i];
+        if (e->dir == 2) continue;
+        int np = 0;
+        uint64_t h = 0xcbf29ce484222325ull;
+        for (uint32_t k = 0; k < e->plen; ++k) {
+            if (e->path[k] == '/') { prefix_h[np] = h; prefix_n[np++] = k; }
+            h = fnv_step(h, (unsigned char)e->path[k]);
+        }
+        if (e->dir) { prefix_h[np] = h; prefix_n[np++] = e->plen; }
+        while (np-- > 0) {
+            int added;
+            if (!ht_add(taken, e->path, prefix_n[np], prefix_h[np], 1, &added)) { seterr(err, errlen, "zip: out of memory"); goto done; }
+            if (!added) break;
+            if (++z->nfolders > VG_MAX_MEMBERS) { seterr(err, errlen, "zip: more than %u folders", VG_MAX_MEMBERS); goto done; }
+        }
+    }
+    /* the files and links, in central directory order: a taken path gets ~2, ~3, … (the next number to try for each
+     * path is kept, so a thousand copies of one name cost a thousand tries, not half a million) */
+    for (uint64_t i = 0; i < z->n; ++i) {
+        zent *e = &z->e[i];
+        if (e->dir) continue;
+        int added;
+        uint64_t h = fnv(e->path, e->plen);
+        if (!ht_add(taken, e->path, e->plen, h, 2, &added)) { seterr(err, errlen, "zip: out of memory"); goto done; }
+        if (added) continue;
+        hslot *d = ht_add(&dups, e->path, e->plen, h, 2, &added);
+        if (!d) { seterr(err, errlen, "zip: out of memory"); goto done; }
+        for (;;) {
+            char suffix[16];
+            int sl = snprintf(suffix, sizeof suffix, "~%u", d->v++);
+            if (e->plen + (size_t)sl > VG_MAX_PATH) { seterr(err, errlen, "zip: a renamed duplicate's path is too long"); goto done; }
+            char *p = pool_alloc(z, e->plen + (size_t)sl + 1);
+            if (!p) { seterr(err, errlen, "zip: the members' paths take too much memory"); goto done; }
+            memcpy(p, e->path, e->plen);
+            memcpy(p + e->plen, suffix, (size_t)sl + 1);
+            uint32_t pn = e->plen + (uint32_t)sl;
+            if (!ht_add(taken, p, pn, fnv(p, pn), 2, &added)) { seterr(err, errlen, "zip: out of memory"); goto done; }
+            if (added) { e->path = p; e->plen = pn; break; }
+        }
+    }
+    if (z->nfolders + z->n > VG_MAX_MEMBERS) { seterr(err, errlen, "zip: more than %u members", VG_MAX_MEMBERS); goto done; }
+    rc = VG_OK;
+done:
+    free(tmp);
+    free(out);
+    free(dups.t);
+    if (rc != VG_OK) { free(taken->t); taken->t = NULL; }
+    return rc;
+}
+
+static int cmp_stream(const void *a, const void *b)
+{
+    const zstream *x = a, *y = b;
+    if (x->data_at != y->data_at) return x->data_at < y->data_at ? -1 : 1;
+    if (x->csize != y->csize) return x->csize < y->csize ? -1 : 1;
+    if (x->usize != y->usize) return x->usize < y->usize ? -1 : 1;
+    return 0;
+}
+
+static int find_stream(const zarc *z, uint64_t data_at, uint64_t csize)
+{
+    uint64_t lo = 0, hi = z->ns;
+    while (lo < hi) {
+        uint64_t m = (lo + hi) / 2;
+        if (z->s[m].data_at < data_at || (z->s[m].data_at == data_at && z->s[m].csize < csize)) lo = m + 1; else hi = m;
+    }
+    return lo < z->ns && z->s[lo].data_at == data_at && z->s[lo].csize == csize ? (int)lo : -1;
+}
+
+/* Reads the central directory and every local header, and names every member. With taken set the names' table is
+ * kept for list; decode passes NULL and drops it, but runs the names all the same, so that it refuses whatever list
+ * refuses. */
+static int zparse(zarc *z, const vg_reader *r, htab *taken, char *err, size_t errlen)
+{
+    unsigned char e22[22], b[64];
+    uint64_t eocd;
+    memset(z, 0, sizeof *z);
+    z->size = r->size;
+    if (!find_eocd(r, &eocd, e22)) { seterr(err, errlen, "zip: no end of central directory record ends the archive"); return VG_ERR; }
+    uint64_t disk = rd16(e22 + 4), cddisk = rd16(e22 + 6), ndisk = rd16(e22 + 8), count = rd16(e22 + 10);
+    uint64_t cd_size = rd32(e22 + 12), cd_at = rd32(e22 + 16), cd_end = eocd;
+    if (eocd >= 20 && rd(r, eocd - 20, b, 20) == VG_OK && rd32(b) == 0x07064b50) {
+        /* zip64: the locator names its end record; an archive with bytes before it (self-extracting) may have it
+         * moved, so the record just before the locator counts too */
+        if (rd32(b + 4) != 0 || rd32(b + 16) > 1) { seterr(err, errlen, "zip: archives on more than one disk are refused"); return VG_ERR; }
+        uint64_t z64 = rd64(b + 8), loc = eocd - 20;
+        int ok = z64 <= loc && loc - z64 >= 56 && rd(r, z64, b, 56) == VG_OK && rd32(b) == 0x06064b50;
+        if (!ok && loc >= 56) { z64 = loc - 56; ok = rd(r, z64, b, 56) == VG_OK && rd32(b) == 0x06064b50; }
+        if (!ok) { seterr(err, errlen, "zip: the zip64 end record is not where its locator says"); return VG_ERR; }
+        disk = rd32(b + 16); cddisk = rd32(b + 20); ndisk = rd64(b + 24); count = rd64(b + 32);
+        cd_size = rd64(b + 40); cd_at = rd64(b + 48); cd_end = z64;
+    }
+    if (disk != 0 || cddisk != 0 || ndisk != count) { seterr(err, errlen, "zip: archives on more than one disk are refused"); return VG_ERR; }
+    if (cd_at > cd_end || cd_size > cd_end - cd_at) { seterr(err, errlen, "zip: the central directory does not fit before its end record"); return VG_ERR; }
+    /* bytes before the archive (a self-extractor's) shift every offset; they are found as the gap after the
+     * directory, unless the directory is already where it says */
+    uint64_t shift = 0, gap = cd_end - (cd_at + cd_size);
+    if (count && gap && !(rd(r, cd_at, b, 4) == VG_OK && rd32(b) == 0x02014b50)) {
+        if (!(rd(r, cd_at + gap, b, 4) == VG_OK && rd32(b) == 0x02014b50)) { seterr(err, errlen, "zip: no central directory where the end record says"); return VG_ERR; }
+        shift = gap;
+    }
+    if (count > VG_MAX_MEMBERS || count > cd_size / 46) { seterr(err, errlen, "zip: the end record counts more members than its directory can hold"); return VG_ERR; }
+
+    int rc = VG_ERR;
+    cache cc = { r, malloc(CACHE_N), 0, 0 };
+    unsigned char *extra = malloc(65536);
+    const unsigned char **raw = calloc(count ? count : 1, sizeof *raw);
+    uint16_t *rawn = calloc(count ? count : 1, sizeof *rawn), *flg = calloc(count ? count : 1, sizeof *flg);
+    z->e = calloc(count ? count : 1, sizeof *z->e);
+    z->s = calloc(count ? count : 1, sizeof *z->s);
+    if (!cc.buf || !extra || !raw || !rawn || !flg || !z->e || !z->s) { seterr(err, errlen, "zip: out of memory"); goto done; }
+    z->n = count;
+    uint64_t pos = cd_at + shift, end = cd_at + shift + cd_size;
+    for (uint64_t i = 0; i < count; ++i) {
+        zent *e = &z->e[i];
+        if (end - pos < 46 || cache_read(&cc, pos, b, 46) != VG_OK || rd32(b) != 0x02014b50) {
+            seterr(err, errlen, "zip: central directory entry %llu is not one", (unsigned long long)i); goto done;
+        }
+        uint16_t flags = rd16(b + 8), nl = rd16(b + 28), xl = rd16(b + 30), cl = rd16(b + 32);
+        if ((uint64_t)46 + nl + xl + cl > end - pos) { seterr(err, errlen, "zip: central directory entry %llu runs past the directory", (unsigned long long)i); goto done; }
+        e->made_by = rd16(b + 4);
+        e->method = rd16(b + 10);
+        e->csize = rd32(b + 20);
+        e->usize = rd32(b + 24);
+        e->ext = rd32(b + 38);
+        e->stream = NONE;
+        uint64_t local = rd32(b + 42);
+        uint32_t edisk = rd16(b + 34);
+        if (flags & 0x41) { seterr(err, errlen, "zip: encrypted members are refused"); goto done; }
+        if (e->method != 0 && e->method != 8) { seterr(err, errlen, "zip: method %u is refused (only stored and deflated are read)", e->method); goto done; }
+        unsigned char *nm = (unsigned char *)pool_alloc(z, nl ? nl : 1);
+        if (!nm || cache_read(&cc, pos + 46, nm, nl) != VG_OK || cache_read(&cc, pos + 46 + nl, extra, xl) != VG_OK) {
+            seterr(err, errlen, "zip: the central directory does not read, or its names take too much memory"); goto done;
+        }
+        raw[i] = nm; rawn[i] = nl; flg[i] = flags;
+        /* the zip64 extra field holds, in this order, each field that is all ones in the entry */
+        int need = (e->usize == 0xFFFFFFFFu) + (e->csize == 0xFFFFFFFFu) + (local == 0xFFFFFFFFu);
+        if (need || edisk == 0xFFFF) {
+            const unsigned char *x = NULL;
+            for (uint32_t k = 0; k + 4 <= xl;) {
+                uint16_t id = rd16(extra + k), sz = rd16(extra + k + 2);
+                if (k + 4 + sz > xl) break;
+                if (id == 1) { x = extra + k + 4; if (sz < 8 * need) x = NULL; break; }
+                k += 4u + sz;
+            }
+            if (need && !x) { seterr(err, errlen, "zip: member %llu has no zip64 field for its sizes", (unsigned long long)i); goto done; }
+            if (e->usize == 0xFFFFFFFFu) { e->usize = rd64(x); x += 8; }
+            if (e->csize == 0xFFFFFFFFu) { e->csize = rd64(x); x += 8; }
+            if (local == 0xFFFFFFFFu) { local = rd64(x); x += 8; }
+            edisk = 0;
+        }
+        if (edisk != 0) { seterr(err, errlen, "zip: archives on more than one disk are refused"); goto done; }
+        if (local > r->size - shift || cache_read(&cc, local + shift, b, 30) != VG_OK || rd32(b) != 0x04034b50) {
+            seterr(err, errlen, "zip: member %llu has no local header where the directory says", (unsigned long long)i); goto done;
+        }
+        e->data_at = local + shift + 30 + rd16(b + 26) + rd16(b + 28);
+        if (e->data_at > r->size || e->csize > r->size - e->data_at) {
+            seterr(err, errlen, "zip: member %llu's data runs past the archive", (unsigned long long)i); goto done;
+        }
+        if (e->method == 0 && e->csize != e->usize) { seterr(err, errlen, "zip: stored member %llu has two different sizes", (unsigned long long)i); goto done; }
+        if (e->method == 8 && e->usize > e->csize * 1032 + 258) {
+            seterr(err, errlen, "zip: member %llu declares more bytes than deflate can make from its data", (unsigned long long)i); goto done;
+        }
+        unsigned host = e->made_by >> 8, mode = (e->ext >> 16) & 0170000;
+        int slash = nl && (nm[nl - 1] == '/' || nm[nl - 1] == '\\');
+        e->dir = e->usize == 0 && (slash || (host == 3 && mode == 0040000));
+        e->unixlink = !e->dir && host == 3 && mode == 0120000;
+        if (e->method == 8) {
+            zstream *s = &z->s[z->ns++];
+            s->data_at = e->data_at; s->csize = e->csize; s->usize = e->usize;
+        }
+        pos += 46u + nl + xl + cl;
+    }
+    /* the deflate streams in archive order: one range named twice is one stream, ranges that overlap are refused */
+    qsort(z->s, z->ns, sizeof *z->s, cmp_stream);
+    uint64_t k = 0;
+    for (uint64_t i = 0; i < z->ns; ++i) {
+        if (k && z->s[i].data_at == z->s[k - 1].data_at && z->s[i].csize == z->s[k - 1].csize) {
+            if (z->s[i].usize != z->s[k - 1].usize) { seterr(err, errlen, "zip: two members share a stream but not its size"); goto done; }
+            continue;
+        }
+        if (k && z->s[i].data_at < z->s[k - 1].data_at + z->s[k - 1].csize) { seterr(err, errlen, "zip: deflated members overlap"); goto done; }
+        z->s[k++] = z->s[i];
+    }
+    z->ns = k;
+    uint64_t csz = z->size;
+    for (uint64_t i = 0; i < z->ns; ++i) {
+        zstream *s = &z->s[i];
+        s->content_at = s->data_at - z->size + csz;   /* (csz - size) is how much longer the content is by now */
+        csz = csz - s->csize;
+        if (s->usize > UINT64_MAX / 2 - csz) { seterr(err, errlen, "zip: the content would be too large"); goto done; }
+        csz += s->usize;
+    }
+    z->content_size = csz;
+    for (uint64_t i = 0; i < z->n; ++i)
+        if (z->e[i].method == 8) z->e[i].stream = (uint32_t)find_stream(z, z->e[i].data_at, z->e[i].csize);
+    {
+        htab own = { 0 }, *t = taken ? taken : &own;
+        if (name_all(z, raw, rawn, flg, t, err, errlen) != VG_OK) goto done;
+        if (!taken) free(own.t);
+    }
+    rc = VG_OK;
+done:
+    free(cc.buf);
+    free(extra);
+    free(raw);
+    free(rawn);
+    free(flg);
+    if (rc != VG_OK) zfree(z);
+    return rc;
+}
+
+/* ---- recognise and list ------------------------------------------------------------------------------------------- */
+
+static int zip_recognise(const vg_reader *c)
+{
+    uint64_t at;
+    unsigned char e22[22];
+    return find_eocd(c, &at, e22);
+}
+
+typedef struct item { const char *p; uint32_t n, ent; } item;   /* ent: NONE for a folder */
+
+static int cmp_item(const void *a, const void *b)
+{
+    const item *x = a, *y = b;
+    uint32_t n = x->n < y->n ? x->n : y->n;
+    int c = memcmp(x->p, y->p, n);
+    if (c) return c;
+    return x->n < y->n ? -1 : x->n > y->n;
+}
+
+typedef struct membuf { unsigned char *p; size_t n, cap; } membuf;
+static int membuf_write(void *ctx, const void *b, size_t n)
+{
+    membuf *m = ctx;
+    if (n > m->cap - m->n) return VG_ERR;
+    memcpy(m->p + m->n, b, n);
+    m->n += n;
+    return VG_OK;
+}
+
+/* a link's target, or 0 when the link is to be listed as a file */
+static int link_target(const vg_reader *r, const zent *e, char *t, char *err, size_t errlen, int *bad)
+{
+    *bad = 0;
+    if (e->usize == 0 || e->usize > VG_MAX_PATH) return 0;
+    membuf m = { (unsigned char *)t, 0, (size_t)e->usize };
+    if (e->method == 0) {
+        if (rd(r, e->data_at, t, (size_t)e->usize) != VG_OK) { *bad = 1; seterr(err, errlen, "zip: a link's target does not read"); return 0; }
+        m.n = (size_t)e->usize;
+    } else {
+        vg_writer w = { &m, membuf_write };
+        vgd_decode_args a = { r, e->data_at, e->csize, e->usize, NULL, 0, &w, NULL, 0, NULL, NULL };
+        vgd_decode_result res;
+        if (vgd_decode(&a, &res, err, errlen) != VG_OK) { *bad = 1; return 0; }
+        if (res.produced != e->usize) { *bad = 1; seterr(err, errlen, "zip: a link's data is not its declared size"); return 0; }
+    }
+    t[m.n] = 0;
+    if (t[0] == '/' || !utf8_valid((unsigned char *)t, m.n)) return 0;
+    for (size_t i = 0; i < m.n; ++i) if ((unsigned char)t[i] < 0x20 || t[i] == 0x7F || t[i] == '\\') return 0;
+    return 1;
+}
+
+static int zip_list(const vg_reader *c, vg_member_fn fn, void *user, char *err, size_t errlen)
+{
+    zarc z;
+    htab taken = { 0 };
+    if (zparse(&z, c, &taken, err, errlen) != VG_OK) return VG_ERR;
+    int rc = VG_ERR;
+    char *pbuf = malloc(VG_MAX_PATH + 1), *tbuf = malloc(VG_MAX_PATH + 1);
+    uint64_t ni = 0, cap = z.nfolders + z.n;
+    item *it = calloc(cap ? cap : 1, sizeof *it);
+    if (!pbuf || !tbuf || !it) { seterr(err, errlen, "zip: out of memory"); goto done; }
+    for (size_t i = 0; i < taken.cap; ++i)
+        if (taken.t[i].p && taken.t[i].v == 1) { it[ni].p = taken.t[i].p; it[ni].n = taken.t[i].n; it[ni++].ent = NONE; }
+    for (uint64_t i = 0; i < z.n; ++i)
+        if (!z.e[i].dir) { it[ni].p = z.e[i].path; it[ni].n = z.e[i].plen; it[ni++].ent = (uint32_t)i; }
+    qsort(it, ni, sizeof *it, cmp_item);
+    for (uint64_t i = 0; i < ni; ++i) {
+        vg_member m;
+        vg_extent x;
+        memset(&m, 0, sizeof m);
+        memcpy(pbuf, it[i].p, it[i].n);
+        pbuf[it[i].n] = 0;
+        m.path = pbuf;
+        if (it[i].ent == NONE) {
+            m.kind = VG_DIR;
+        } else {
+            const zent *e = &z.e[it[i].ent];
+            int bad = 0;
+            if (e->unixlink && link_target(c, e, tbuf, err, errlen, &bad)) {
+                m.kind = VG_LINK;
+                m.link = tbuf;
+            } else if (bad) {
+                goto done;
+            } else {
+                m.kind = VG_FILE;
+                m.size = e->usize;
+                if (e->method == 8) { m.where = VG_IN_CONTENT; x.at = z.s[e->stream].content_at; }
+                else { m.where = VG_IN_CONTAINER; x.at = e->data_at; }
+                x.n = e->usize;
+                if (x.n) { m.nextents = 1; m.extents = &x; }
+            }
+        }
+        int r = fn(user, &m);
+        if (r == VG_STOP) break;
+        if (r != VG_OK) { seterr(err, errlen, "zip: listing stopped by its caller"); goto done; }
+    }
+    rc = VG_OK;
+done:
+    free(pbuf);
+    free(tbuf);
+    free(it);
+    free(taken.t);
+    zfree(&z);
+    return rc;
+}
+
+/* ---- the index ---------------------------------------------------------------------------------------------------- */
+
+#define TRAILER 48
+#define STREAM_REC 64
+#define CP_REC 40
+static const unsigned char MAGIC[8] = { 'V', 'G', 'Z', 'I', 'P', 'R', 'C', '1' };
+
+typedef struct zindex {
+    uint64_t container_size, content_size, ns, ncp, index_at;
+    zstream *s;
+    vgd_checkpoint *cp;
+} zindex;
+
+static size_t put_index(unsigned char *o, const zstream *s, uint64_t ns, const vgd_checkpoint *cp, uint64_t ncp,
+                        uint64_t container_size, uint64_t content_size, uint64_t index_at)
+{
+    unsigned char *p = o;
+    for (uint64_t i = 0; i < ns; ++i, p += STREAM_REC) {
+        wr64(p, s[i].data_at); wr64(p + 8, s[i].csize); wr64(p + 16, s[i].content_at); wr64(p + 24, s[i].usize);
+        wr64(p + 32, s[i].used); wr64(p + 40, s[i].tail_at); wr64(p + 48, s[i].cp_first); wr64(p + 56, s[i].cp_count);
+    }
+    for (uint64_t i = 0; i < ncp; ++i, p += CP_REC) {
+        wr64(p, cp[i].obit); wr64(p + 8, cp[i].cpos); wr64(p + 16, cp[i].rbit); wr64(p + 24, cp[i].hbit);
+        memset(p + 32, 0, 8);
+        p[32] = cp[i].mode; p[33] = cp[i].final; p[34] = cp[i].partial;
+    }
+    memcpy(p, MAGIC, 8);
+    wr64(p + 8, container_size); wr64(p + 16, content_size); wr64(p + 24, ns); wr64(p + 32, ncp); wr64(p + 40, index_at);
+    return (size_t)(p + TRAILER - o);
+}
+
+static int read_trailer(const vg_reader *record, zindex *x, char *err, size_t errlen)
+{
+    unsigned char t[TRAILER];
+    memset(x, 0, sizeof *x);
+    if (record->size < TRAILER || rd(record, record->size - TRAILER, t, TRAILER) != VG_OK || memcmp(t, MAGIC, 8) != 0) {
+        seterr(err, errlen, "zip: the record is not a ZIP 1 record"); return VG_ERR;
+    }
+    x->container_size = rd64(t + 8); x->content_size = rd64(t + 16); x->ns = rd64(t + 24); x->ncp = rd64(t + 32); x->index_at = rd64(t + 40);
+    uint64_t room = record->size - TRAILER;
+    if (x->index_at > room || x->ns > (room - x->index_at) / STREAM_REC ||
+        x->ncp > (room - x->index_at - x->ns * STREAM_REC) / CP_REC ||
+        x->index_at + x->ns * STREAM_REC + x->ncp * CP_REC != room) {
+        seterr(err, errlen, "zip: the record's index does not fit it"); return VG_ERR;
+    }
+    /* decode makes a checkpoint at most every 1016 bytes of compressed data (1 MiB of content at deflate's 1032:1),
+     * plus one per stream, so a record claiming more is not one; this also bounds what loading it allocates */
+    if (x->ns > x->container_size / 2 + 1 || x->ncp > x->container_size / 512 + x->ns) {
+        seterr(err, errlen, "zip: the record's index has more entries than its archive can"); return VG_ERR;
+    }
+    return VG_OK;
+}
+
+/* the index, every number in it checked against the others and against the sizes, so that an encoder over it reads
+ * only inside the content and the record */
+static int load_index(const vg_reader *record, uint64_t content_size, zindex *x, char *err, size_t errlen)
+{
+    if (read_trailer(record, x, err, errlen) != VG_OK) return VG_ERR;
+    if (x->content_size != content_size) { seterr(err, errlen, "zip: the content is not the size its record says"); return VG_ERR; }
+    size_t bytes = (size_t)(x->ns * STREAM_REC + x->ncp * CP_REC);
+    unsigned char *b = malloc(bytes ? bytes : 1);
+    x->s = calloc(x->ns ? x->ns : 1, sizeof *x->s);
+    x->cp = calloc(x->ncp ? x->ncp : 1, sizeof *x->cp);
+    if (!b || !x->s || !x->cp) { free(b); seterr(err, errlen, "zip: out of memory"); return VG_ERR; }
+    if (rd(record, x->index_at, b, bytes) != VG_OK) { free(b); seterr(err, errlen, "zip: the record does not read"); return VG_ERR; }
+    const unsigned char *p = b;
+    for (uint64_t i = 0; i < x->ns; ++i, p += STREAM_REC) {
+        zstream *s = &x->s[i];
+        s->data_at = rd64(p); s->csize = rd64(p + 8); s->content_at = rd64(p + 16); s->usize = rd64(p + 24);
+        s->used = rd64(p + 32); s->tail_at = rd64(p + 40); s->cp_first = rd64(p + 48); s->cp_count = rd64(p + 56);
+    }
+    for (uint64_t i = 0; i < x->ncp; ++i, p += CP_REC) {
+        vgd_checkpoint *c = &x->cp[i];
+        c->obit = rd64(p); c->cpos = rd64(p + 8); c->rbit = rd64(p + 16); c->hbit = rd64(p + 24);
+        c->mode = p[32]; c->final = p[33]; c->partial = p[34];
+    }
+    free(b);
+    uint64_t data_end = 0, content_end = 0, cps = 0;
+    for (uint64_t i = 0; i < x->ns; ++i) {
+        const zstream *s = &x->s[i];
+        if (s->data_at < data_end || s->data_at > x->container_size || s->csize > x->container_size - s->data_at ||
+            s->data_at - data_end > x->content_size - content_end || s->content_at != content_end + (s->data_at - data_end) ||
+            s->usize > x->content_size - s->content_at || s->used == 0 || s->used > s->csize ||
+            s->tail_at > x->index_at || s->csize - s->used > x->index_at - s->tail_at ||
+            s->cp_first != cps || s->cp_count == 0 || s->cp_count > x->ncp - cps)
+            goto bad;
+        for (uint64_t j = 0; j < s->cp_count; ++j) {
+            const vgd_checkpoint *c = &x->cp[cps + j], *prev = j ? c - 1 : NULL;
+            if (c->mode > VGD_IN_DYNAMIC || c->final > 1 || (c->partial >> (c->obit & 7)) != 0 || c->obit / 8 >= s->used ||
+                c->cpos > s->usize || c->rbit / 8 >= x->index_at || (c->mode == VGD_IN_DYNAMIC && c->hbit >= c->rbit) ||
+                (!prev && (c->obit || c->cpos || c->mode != VGD_AT_BLOCK)) ||
+                (prev && (c->obit <= prev->obit || c->cpos < prev->cpos || c->rbit <= prev->rbit)))
+                goto bad;
+        }
+        cps += s->cp_count;
+        data_end = s->data_at + s->csize;
+        content_end = s->content_at + s->usize;
+    }
+    if (cps != x->ncp || x->container_size - data_end != x->content_size - content_end) goto bad;
+    return VG_OK;
+bad:
+    seterr(err, errlen, "zip: the record's index is not consistent");
+    return VG_ERR;
+}
+
+static void free_index(zindex *x) { free(x->s); free(x->cp); x->s = NULL; x->cp = NULL; }
+
+/* ---- decode ------------------------------------------------------------------------------------------------------- */
+
+/* the bytes [at, at + n) of a record held in memory (decode's index); bytes before them read as zero */
+typedef struct memspan { const unsigned char *p; uint64_t at; size_t n; } memspan;
+static int memspan_read(void *ctx, uint64_t at, void *buf, size_t n)
+{
+    const memspan *m = ctx;
+    memset(buf, 0, n);
+    if (at + n <= m->at || at >= m->at + m->n) return VG_OK;
+    uint64_t lo = at > m->at ? at : m->at, hi = at + n < m->at + m->n ? at + n : m->at + m->n;
+    memcpy((unsigned char *)buf + (lo - at), m->p + (lo - m->at), (size_t)(hi - lo));
+    return VG_OK;
+}
+
+typedef struct cplist { vgd_checkpoint *p; uint64_t n, cap; } cplist;
+static int cp_push(void *user, const vgd_checkpoint *cp)
+{
+    cplist *l = user;
+    if (l->n == l->cap) {
+        uint64_t cap = l->cap ? l->cap * 2 : 256;
+        vgd_checkpoint *q = realloc(l->p, (size_t)cap * sizeof *q);
+        if (!q) return VG_ERR;
+        l->p = q;
+        l->cap = cap;
+    }
+    l->p[l->n++] = *cp;
+    return VG_OK;
+}
+
+static int copy_range(const vg_reader *r, uint64_t at, uint64_t n, vg_writer *w, unsigned char *buf, size_t bufn)
+{
+    while (n) {
+        size_t k = n < bufn ? (size_t)n : bufn;
+        if (rd(r, at, buf, k) != VG_OK || w->write(w->ctx, buf, k) != VG_OK) return VG_ERR;
+        at += k;
+        n -= k;
+    }
+    return VG_OK;
+}
+
+/* a writer that counts what passes through it, so decode can check it wrote exactly what its index says */
+typedef struct counted { vg_writer *w; uint64_t n; } counted;
+static int counted_write(void *ctx, const void *b, size_t n)
+{
+    counted *c = ctx;
+    if (c->w->write(c->w->ctx, b, n) != VG_OK) return VG_ERR;
+    c->n += n;
+    return VG_OK;
+}
+
+static int zip_decode(const vg_reader *c, vg_writer *content_out, vg_writer *record_out, char *err, size_t errlen)
+{
+    zarc z;
+    if (zparse(&z, c, NULL, err, errlen) != VG_OK) return VG_ERR;
+    counted cc = { content_out, 0 }, rc_ = { record_out, 0 };
+    vg_writer content_w = { &cc, counted_write }, record_w = { &rc_, counted_write };
+    vg_writer *content = &content_w, *record = &record_w;
+    int rc = VG_ERR;
+    cplist cps = { 0 };
+    size_t bufn = 1u << 20;
+    unsigned char *buf = malloc(bufn), *ix = NULL;
+    zindex back = { 0 };
+    if (!buf) { seterr(err, errlen, "zip: out of memory"); goto done; }
+    uint64_t pos = 0, rec_at = 0;
+    for (uint64_t i = 0; i < z.ns; ++i) {
+        zstream *s = &z.s[i];
+        if (copy_range(c, pos, s->data_at - pos, content, buf, bufn) != VG_OK) { seterr(err, errlen, "zip: the content cannot be written"); goto done; }
+        s->cp_first = cps.n;
+        vgd_decode_args a = { c, s->data_at, s->csize, s->usize, NULL, 0, content, record, rec_at, cp_push, &cps };
+        vgd_decode_result res;
+        char why[256];
+        if (vgd_decode(&a, &res, why, sizeof why) != VG_OK) {
+            seterr(err, errlen, "zip: the stream at byte %llu: %s", (unsigned long long)s->data_at, why); goto done;
+        }
+        if (res.produced != s->usize) {
+            seterr(err, errlen, "zip: the stream at byte %llu inflates to %llu bytes, its header says %llu",
+                   (unsigned long long)s->data_at, (unsigned long long)res.produced, (unsigned long long)s->usize);
+            goto done;
+        }
+        s->used = res.used;
+        s->cp_count = cps.n - s->cp_first;
+        s->tail_at = res.record_end;
+        if (copy_range(c, s->data_at + s->used, s->csize - s->used, record, buf, bufn) != VG_OK) {
+            seterr(err, errlen, "zip: the record cannot be written"); goto done;
+        }
+        rec_at = res.record_end + (s->csize - s->used);
+        pos = s->data_at + s->csize;
+    }
+    if (copy_range(c, pos, z.size - pos, content, buf, bufn) != VG_OK) { seterr(err, errlen, "zip: the content cannot be written"); goto done; }
+    size_t ixn = (size_t)(z.ns * STREAM_REC + cps.n * CP_REC + TRAILER);
+    ix = malloc(ixn);
+    if (!ix) { seterr(err, errlen, "zip: out of memory"); goto done; }
+    put_index(ix, z.s, z.ns, cps.p, cps.n, z.size, z.content_size, rec_at);
+    if (record->write(record->ctx, ix, ixn) != VG_OK) { seterr(err, errlen, "zip: the record cannot be written"); goto done; }
+    /* The streams were each checked as they were made; what is left is the index an encoder will read: it is read back
+     * here the way encoder_open reads it, and must say exactly what was written. */
+    {
+        memspan ms = { ix, rec_at, ixn };
+        vg_reader back_r = { &ms, rec_at + ixn, memspan_read };
+        if (load_index(&back_r, z.content_size, &back, err, errlen) != VG_OK) goto done;
+        unsigned char *again = malloc(ixn);
+        int same = again && put_index(again, back.s, back.ns, back.cp, back.ncp, back.container_size, back.content_size,
+                                      back.index_at) == ixn && memcmp(again, ix, ixn) == 0;
+        free(again);
+        if (!same) { seterr(err, errlen, "zip: the record's index does not read back as written"); goto done; }
+    }
+    if (cc.n != z.content_size || rc_.n != rec_at + ixn) { seterr(err, errlen, "zip: decode wrote other sizes than its index says"); goto done; }
+    rc = VG_OK;
+done:
+    free(buf);
+    free(ix);
+    free(cps.p);
+    free_index(&back);
+    zfree(&z);
+    return rc;
+}
+
+/* ---- encode ------------------------------------------------------------------------------------------------------- */
+
+static uint64_t zip_encoded_size(const vg_reader *content, const vg_reader *record, char *err, size_t errlen)
+{
+    zindex x;
+    if (read_trailer(record, &x, err, errlen) != VG_OK) return UINT64_MAX;
+    if (x.content_size != content->size) { seterr(err, errlen, "zip: the content is not the size its record says"); return UINT64_MAX; }
+    return x.container_size;
+}
+
+typedef struct zenc {
+    zindex x;
+    const vg_reader *content, *record;
+    vgd_cursor *cur;
+    uint64_t cur_stream;       /* the stream the cursor is in, or UINT64_MAX */
+} zenc;
+
+static void zip_encoder_close(void *h)
+{
+    zenc *e = h;
+    if (!e) return;
+    free_index(&e->x);
+    vgd_cursor_free(e->cur);
+    free(e);
+}
+
+static void *zip_encoder_open(const vg_reader *content, const vg_reader *record, char *err, size_t errlen)
+{
+    zenc *e = calloc(1, sizeof *e);
+    if (!e) { seterr(err, errlen, "zip: out of memory"); return NULL; }
+    e->content = content;
+    e->record = record;
+    e->cur_stream = UINT64_MAX;
+    if (load_index(record, content->size, &e->x, err, errlen) != VG_OK) { zip_encoder_close(e); return NULL; }
+    e->cur = vgd_cursor_new();
+    if (!e->cur) { zip_encoder_close(e); seterr(err, errlen, "zip: out of memory"); return NULL; }
+    return e;
+}
+
+static int zip_encode(void *h, uint64_t at, void *buf, size_t n, char *err, size_t errlen)
+{
+    zenc *e = h;
+    const zindex *x = &e->x;
+    unsigned char *o = buf;
+    if (at > x->container_size || n > x->container_size - at) { seterr(err, errlen, "zip: read past the archive's end"); return VG_ERR; }
+    while (n) {
+        /* the first stream that ends after `at` */
+        uint64_t lo = 0, hi = x->ns;
+        while (lo < hi) {
+            uint64_t m = (lo + hi) / 2;
+            if (x->s[m].data_at + x->s[m].csize <= at) lo = m + 1; else hi = m;
+        }
+        const zstream *s = lo < x->ns ? &x->s[lo] : NULL;
+        size_t k;
+        if (!s || at < s->data_at) {
+            /* bytes kept as they are: the content has them, moved by what the streams before them changed */
+            uint64_t end = s ? s->data_at : x->container_size, cat = at;
+            if (lo) cat = at - (x->s[lo - 1].data_at + x->s[lo - 1].csize) + (x->s[lo - 1].content_at + x->s[lo - 1].usize);
+            k = end - at < n ? (size_t)(end - at) : n;
+            if (rd(e->content, cat, o, k) != VG_OK) { seterr(err, errlen, "zip: the content does not read"); return VG_ERR; }
+        } else {
+            uint64_t off = at - s->data_at;
+            if (off >= s->used) {
+                /* the bytes a member's compressed size holds after its stream: kept in the record */
+                k = s->csize - off < n ? (size_t)(s->csize - off) : n;
+                if (rd(e->record, s->tail_at + (off - s->used), o, k) != VG_OK) { seterr(err, errlen, "zip: the record does not read"); return VG_ERR; }
+            } else {
+                /* the last checkpoint whose first byte is at or before off */
+                const vgd_checkpoint *cp = x->cp + s->cp_first;
+                uint64_t a = 0, b = s->cp_count;
+                while (b - a > 1) {
+                    uint64_t m = (a + b) / 2;
+                    if (cp[m].obit / 8 <= off) a = m; else b = m;
+                }
+                uint64_t from = vgd_cursor_from(e->cur);
+                if (e->cur_stream != lo || from > off || from < cp[a].obit / 8) {
+                    e->cur_stream = UINT64_MAX;
+                    if (vgd_cursor_seek(e->cur, e->content, s->content_at, s->usize, e->record, x->index_at, s->used, &cp[a],
+                                        err, errlen) != VG_OK)
+                        return VG_ERR;
+                    e->cur_stream = lo;
+                }
+                k = s->used - off < n ? (size_t)(s->used - off) : n;
+                if (vgd_cursor_read(e->cur, off, o, k, err, errlen) != VG_OK) { e->cur_stream = UINT64_MAX; return VG_ERR; }
+            }
+        }
+        o += k;
+        at += k;
+        n -= k;
+    }
+    return VG_OK;
+}
+
+const vg_plugin vg_plugin_zip = {
+    VG_PLUGIN_ABI, "ZIP", 1,
+    "PKZIP archive, stored and deflated members; deflate kept as its tokens, rebuilt bit for bit",
+    zip_recognise, zip_list, zip_decode, zip_encoded_size, zip_encoder_open, zip_encode, zip_encoder_close
+};
