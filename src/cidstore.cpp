@@ -139,9 +139,12 @@ std::shared_ptr<ByteSource> Store::member(const std::string &Tree, const std::st
 
 //The decoded zpatch files of a store, up to kZCache bytes: the least recently read dropped first. Kept by RECIPE (its
 //tree, member, base and size), never by the CID it claims: two recipes of one CID (a tree's wrong line among them)
-//never serve each other's bytes. One decode at a time per store (a decode holds its base, patch and file at once).
+//never serve each other's bytes. One decode at a time per store (a decode holds its base, patch and file at once);
+//recursive, since a zpatch's base may be a zpatch file itself (a release chain: mono 8.1.0 over 7.4.0, 9.0 over 8.1.0):
+//reading the base decodes it, on the same thread, inside the outer decode.
 struct Store::ZCache {
-    std::mutex mu, decoding;
+    std::mutex mu;
+    std::recursive_mutex decoding;
     std::list<std::pair<std::string, std::shared_ptr<const std::vector<uint8_t>>>> order;   // most recently read first
     std::map<std::string, decltype(order)::iterator> at;
     uint64_t bytes = 0;
@@ -173,7 +176,7 @@ struct ZPatchSource : ByteSource {
     std::shared_ptr<const std::vector<uint8_t>> bytes() {
         if (failed) return nullptr;
         if (auto V = cache->find(key)) return V->size() == sz ? V : nullptr;
-        std::lock_guard<std::mutex> G(cache->decoding);
+        std::lock_guard<std::recursive_mutex> G(cache->decoding);
         if (auto V = cache->find(key)) return V->size() == sz ? V : nullptr;
         std::vector<uint8_t> B(static_cast<size_t>(base->size())), P(static_cast<size_t>(patch->size()));
         if ((!B.empty() && !base->preadAll(B.data(), B.size(), 0)) || (!P.empty() && !patch->preadAll(P.data(), P.size(), 0))) return nullptr;

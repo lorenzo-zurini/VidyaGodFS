@@ -7449,6 +7449,16 @@ TEST(a_listing_serves_a_zpatch_file_decoded_over_its_base) {
     CHECK_EQ(readAll(S, "G/long", 4096), std::string());
     CHECK_EQ(readAll(S, "G/two", 4096), std::string());               // a second frame after the first
     CHECK_EQ(readAll(S, "G/nobase", 4096), std::string());            // nothing makes its base
+    //a release chain: a zpatch over a zpatch file (mono 9.0 over 8.1.0 over 7.4.0), read through both decodes
+    { std::string Third = Target; Third.replace(3000, 4, "MORE"); Third += "a third release\n";
+      writeStoreZip(t / "tree3.vgtz", { {"TREE.txt", "VGTREE 2\n", false}, {"patch/3.zst", zpatchOf(Target, Third), false} });
+      nlohmann::json R3 = nlohmann::json::parse(R.dump());
+      R3["C3"] = { {"kind", "zpatch"}, {"size", (uint64_t)Third.size()}, {"file", t.str("tree3.vgtz")}, {"src", "Cz"}, {"member", "patch/3.zst"} };
+      writeFile(t / "recipes3.json", R3.dump());
+      nlohmann::json L3 = { {"type", "cids"}, {"target", "G"}, {"source", t.str("recipes3.json")}, {"files", nlohmann::json::array({ {"third", (uint64_t)Third.size(), "C3"} })} };
+      Spec sp3; CHECK(ParseSpecText(nlohmann::json({ {"mountpoint", "/m"}, {"readonly", true}, {"layers", nlohmann::json::array({ L3 })} }).dump(), sp3, err));
+      VfsState S3; CHECK(S3.Init(sp3, err));
+      CHECK(readAll(S3, "G/third", 4096) == Third); }
     //two recipes claiming one CID never serve each other's bytes (a tree's wrong line, checked first, then the right one):
     //the wrong one, a frame without a checksum over another base, decodes to bytes of the right size that are not it
     { std::string Other = Base; Other[10] = 'X'; Other[2000] = 'Y';
