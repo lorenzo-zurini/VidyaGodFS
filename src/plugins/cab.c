@@ -12,17 +12,20 @@
  *
  * The RECORD holds what the content does not: for every CFDATA block its compressed size, its uncompressed size when it
  * is not the usual 32 KiB, its checksum when the stored one is neither the one computed nor zero, and its reserve bytes
- * when they are not zero; and per folder what its encoder decided. Stored folders need nothing more. An MSZIP block is
- * recorded as its deflate token decisions (block types, code-length sequences as sent, tokens, padding bits). An LZX
+ * when they are not zero; and per folder what its encoder decided. Stored folders need nothing more. An MSZIP block (its
+ * 'CK', then a deflate stream, then perhaps bytes after it) is a UNIT of deflate.h, the same coder the ZIP plugin uses: the
+ * zlib family's setting when zlib makes the stream again (zfamily.h; the folder's bytes before the block as its preset
+ * dictionary, or none), its deflate tokens as bits otherwise (a literal costs one bit), then the bytes after the stream. An LZX
  * folder is first given to the MAKECAB 1.00 compressor (lzxmakecab.h): when it gives back every CFDATA payload bit for
  * bit, the record says only that (with the window and the second partition); otherwise it is recorded as LZX token
  * decisions (block types, trees as sent, tokens with their position footers, padding bits). The record is laid out as
  * a magic, the folders' token data, an INDEX (every block's sizes and where its tokens are), and a footer pointing at
  * the index (so decode can write the record as a stream and the encoder can still find any block's data at once).
  *
- * Random access: every CFDATA block is encoded on its own. A stored or MSZIP block needs only its own content bytes
- * and tokens (MSZIP's window carries over between blocks, but a token record does not need it: a match is recorded as
- * its distance). An LZX token block needs its trees, which are deltas over the previous block's: the encoder replays
+ * Random access: every CFDATA block is encoded on its own. A stored block needs only its own content bytes, an MSZIP
+ * token unit its content bytes and tokens (MSZIP's window carries over between blocks, but a token record does not need
+ * it: a match is recorded as its distance), an MSZIP family unit its content bytes and the 32 KiB of the folder before
+ * them (its dictionary). An LZX token block needs its trees, which are deltas over the previous block's: the encoder replays
  * the trees section from the folder's start up to the block it needs (cheap: a few hundred bytes a block, and kept
  * from one call to the next). A REPRODUCED LZX folder cannot be resumed in the middle: the MAKECAB compressor's state
  * (its match trees, its statistics, and the statistics it carries from one folder to the next) is not exposed by its
@@ -40,7 +43,9 @@
  * byte plus a million a folder (LzxMakecabLimit). Every loop consumes input bits or produces output bytes.
  */
 #include "vgplugin.h"
+#include "deflate.h"
 #include "lzxmakecab.h"
+#include "zfamily.h"
 
 #include <stdarg.h>
 #include <stdint.h>
@@ -62,8 +67,9 @@ enum { M_STORED = 0, M_MSZIP = 1, M_LZX_SAME = 2, M_LZX_TOKENS = 3 };
 enum { CS_COMPUTED = 0, CS_ZERO = 1, CS_STORED = 2, CS_WITH_RESERVE = 3 };
 enum { FF_STD_SIZES = 1, FF_ZERO_RESERVE = 2, FF_DATA_IS_UNCOMP = 4, FF_ALL_COMPUTED = 8, FF_ALL_ZERO = 16 };
 
-static const char REC_MAGIC[8] = { 'V', 'G', 'C', 'A', 'B', 'R', 'C', '1' };
-static const char IDX_MAGIC[8] = { 'V', 'G', 'C', 'A', 'B', 'I', 'X', '1' };
+/* (the record's layout: 2 since MSZIP blocks are deflate.h's units; the plugin is still version 1, which had not shipped) */
+static const char REC_MAGIC[8] = { 'V', 'G', 'C', 'A', 'B', 'R', 'C', '2' };
+static const char IDX_MAGIC[8] = { 'V', 'G', 'C', 'A', 'B', 'I', 'X', '2' };
 
 /* ------------------------------------------------------------------------------------------------------------------ */
 /* small helpers                                                                                                        */
@@ -538,29 +544,7 @@ static inline uint32_t lbr_get(lbr *b, int n)
     return v;
 }
 
-/* deflate: bits least significant first, in bytes; past the data, zeros (checked with dbr_ok) */
-typedef struct dbr { const uint8_t *p; size_t n, pos; uint64_t buf; int bits; } dbr;
-static inline void dbr_fill(dbr *b)
-{
-    while (b->bits <= 56) {
-        uint64_t c = b->pos < b->n ? b->p[b->pos] : 0;
-        b->pos++;
-        b->buf |= c << b->bits;
-        b->bits += 8;
-    }
-}
-static inline uint64_t dbr_used(const dbr *b) { return (uint64_t)b->pos * 8 - (uint64_t)b->bits; }
-static inline int dbr_ok(const dbr *b) { return dbr_used(b) <= (uint64_t)b->n * 8; }
-static inline uint32_t dbr_get(dbr *b, int n)
-{
-    if (!n) return 0;
-    dbr_fill(b);
-    uint32_t v = (uint32_t)(b->buf & ((1ull << n) - 1));
-    b->buf >>= n; b->bits -= n;
-    return v;
-}
-
-/* writers: the same two bit orders */
+/* the LZX writer: the same bit order */
 typedef struct lbw { buf *o; uint64_t acc; int n; } lbw;
 static void lbw_put(lbw *w, int nb, uint32_t v)
 {
@@ -575,15 +559,6 @@ static void lbw_put(lbw *w, int nb, uint32_t v)
     }
     w->acc &= (1ull << w->n) - 1;
 }
-typedef struct dbw { buf *o; uint64_t acc; int n; } dbw;
-static void dbw_put(dbw *w, int nb, uint32_t v)
-{
-    if (!nb) return;
-    w->acc |= ((uint64_t)v & ((1ull << nb) - 1)) << w->n;
-    w->n += nb;
-    while (w->n >= 8) { buf_u8(w->o, (unsigned)(w->acc & 255)); w->acc >>= 8; w->n -= 8; }
-}
-
 #define LZX_MAX_SLOTS 50
 #define LZX_MAX_MAIN (256 + 8 * LZX_MAX_SLOTS)
 #define LZX_NLEN 249
@@ -644,18 +619,7 @@ static int huff_lzx(const huff *h, lbr *b)
     if (s >= 0) { b->buf <<= used; b->bits -= used; }
     return s;
 }
-static int huff_dfl(const huff *h, dbr *b)
-{
-    dbr_fill(b);
-    uint16_t e = h->tab[b->buf & ((1u << HB) - 1)];
-    int used;
-    if (e) { b->buf >>= (e & 31); b->bits -= (e & 31); return e >> 5; }
-    int s = huff_walk(h, b->buf, 0, &used);
-    if (s >= 0) { b->buf >>= used; b->bits -= used; }
-    return s;
-}
-
-/* the canonical codes of a set of lengths, for encoding (deflate writes them reversed) */
+/* the canonical codes of a set of lengths, for encoding */
 static void huff_codes(const uint8_t *len, int n, uint16_t *code)
 {
     uint16_t cnt[17] = { 0 }, next[17];
@@ -696,202 +660,6 @@ static void e8_forward(uint8_t *b, uint32_t n, uint64_t at, uint32_t fs)
     }
 }
 static int e8_applies(int flag, uint32_t size, uint64_t k, uint32_t fsize) { return flag && size && k < 32768 && fsize > 10; }
-
-/* ------------------------------------------------------------------------------------------------------------------ */
-/* MSZIP: 'CK', then a deflate stream per CFDATA block (its last block BFINAL), the window carried from block to block   */
-
-static const uint16_t dl_base[29] = { 3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258 };
-static const uint8_t dl_extra[29] = { 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0 };
-static const uint16_t dd_base[30] = { 1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577 };
-static const uint8_t dd_extra[30] = { 0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13 };
-static const uint8_t cl_order[19] = { 16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15 };
-#define DFL_EOB 29
-
-static void fixed_lengths(uint8_t *lit, uint8_t *dist)
-{
-    for (int i = 0; i < 288; i++) lit[i] = i < 144 ? 8 : i < 256 ? 9 : i < 280 ? 7 : 8;
-    for (int i = 0; i < 30; i++) dist[i] = 5;
-}
-
-/* The token record of one CFDATA block (a "segment"), per deflate block:
- *   u8 BFINAL | BTYPE << 1
- *   stored:  u8 the padding bits to the byte, varint LEN (its bytes are the content's)
- *   dynamic: u8 HLIT-257, u8 HDIST-1, u8 HCLEN-4, HCLEN+4 bytes of code-length-code lengths as sent, then the code-length
- *            symbols as sent (u8, and u8 extra bits for 16/17/18) up to HLIT+HDIST lengths
- *   fixed and dynamic: groups of varint L (literals, the content's bytes), then u8 0..28 (a length symbol 257+, then u8
- *            its extra bits when it has some, u8 the distance symbol, varint its extra bits) or 29 (end of block)
- * then u8 the padding bits after the last block, varint and bytes: what the payload holds after the deflate stream. */
-typedef struct mszipd { uint8_t hist[2 * CAB_FRAME]; uint64_t done; huff lit, dist, cl; } mszipd;
-
-/* inflate one block's payload into z->hist + 32768 (want bytes exactly), recording its tokens into seg */
-static const char *mszip_inflate(mszipd *z, const uint8_t *pl, size_t pn, uint32_t want, buf *seg)
-{
-    uint8_t *out = z->hist + CAB_FRAME, lens[288 + 32];
-    const uint64_t avail = min64(CAB_FRAME, z->done);
-    uint32_t op = 0;
-    if (pn < 2 || pl[0] != 'C' || pl[1] != 'K') return "an MSZIP block without its 'CK' signature";
-    dbr b = { pl + 2, pn - 2, 0, 0, 0 };
-    int last = 0;
-    while (!last) {
-        last = (int)dbr_get(&b, 1);
-        int type = (int)dbr_get(&b, 2);
-        if (!dbr_ok(&b)) return "a deflate block header past the payload's end";
-        buf_u8(seg, (unsigned)(last | type << 1));
-        if (type == 0) {
-            int pad = (int)((8 - dbr_used(&b) % 8) % 8);
-            uint32_t pv = dbr_get(&b, pad), len = dbr_get(&b, 16), nlen = dbr_get(&b, 16);
-            if (!dbr_ok(&b)) return "a stored deflate block past the payload's end";
-            if ((len ^ 0xFFFF) != nlen) return "a stored deflate block whose NLEN is not ~LEN";
-            if (len > want - op) return "a stored deflate block past the block's size";
-            buf_u8(seg, pv); buf_v(seg, len);
-            for (uint32_t i = 0; i < len; i++) out[op++] = (uint8_t)dbr_get(&b, 8);
-            if (!dbr_ok(&b)) return "a stored deflate block past the payload's end";
-            continue;
-        }
-        if (type == 3) return "a deflate block of the reserved type 3";
-        int nlit = 288, ndist = 30;
-        if (type == 1) {
-            fixed_lengths(lens, lens + 288);
-            huff_build(&z->lit, lens, 288, 0); huff_build(&z->dist, lens + 288, 30, 0);
-        } else {
-            uint8_t cll[19] = { 0 };
-            nlit = (int)dbr_get(&b, 5) + 257; ndist = (int)dbr_get(&b, 5) + 1;
-            int ncl = (int)dbr_get(&b, 4) + 4;
-            if (nlit > 286 || ndist > 30) return "a dynamic deflate block with too many codes";
-            buf_u8(seg, (unsigned)(nlit - 257)); buf_u8(seg, (unsigned)(ndist - 1)); buf_u8(seg, (unsigned)(ncl - 4));
-            for (int i = 0; i < ncl; i++) { cll[cl_order[i]] = (uint8_t)dbr_get(&b, 3); buf_u8(seg, cll[cl_order[i]]); }
-            if (!dbr_ok(&b)) return "a deflate block header past the payload's end";
-            if (huff_build(&z->cl, cll, 19, 0)) return "an over-subscribed code-length code";
-            for (int x = 0; x < nlit + ndist;) {
-                int s = huff_dfl(&z->cl, &b), run, v;
-                if (s < 0) return "a code-length code no symbol has";
-                buf_u8(seg, (unsigned)s);
-                if (s < 16) { lens[x++] = (uint8_t)s; continue; }
-                if (s == 16) { if (!x) return "a repeated code length with none before it"; v = lens[x - 1]; int e = (int)dbr_get(&b, 2); buf_u8(seg, (unsigned)e); run = 3 + e; }
-                else if (s == 17) { v = 0; int e = (int)dbr_get(&b, 3); buf_u8(seg, (unsigned)e); run = 3 + e; }
-                else { v = 0; int e = (int)dbr_get(&b, 7); buf_u8(seg, (unsigned)e); run = 11 + e; }
-                if (run > nlit + ndist - x) return "code lengths past HLIT+HDIST";
-                memset(lens + x, v, (size_t)run); x += run;
-                if (!dbr_ok(&b)) return "code lengths past the payload's end";
-            }
-            if (!dbr_ok(&b)) return "code lengths past the payload's end";
-            if (huff_build(&z->lit, lens, nlit, 0) || huff_build(&z->dist, lens + nlit, ndist, 0)) return "an over-subscribed deflate code";
-        }
-        uint64_t L = 0;
-        for (;;) {
-            int s = huff_dfl(&z->lit, &b);
-            if (s < 0 || !dbr_ok(&b)) return "a literal/length code no symbol has, or past the payload's end";
-            if (s < 256) { if (op >= want) return "deflate data past the block's size"; out[op++] = (uint8_t)s; L++; continue; }
-            buf_v(seg, L); L = 0;
-            if (s == 256) { buf_u8(seg, DFL_EOB); break; }
-            if (s > 285) return "a length symbol 286 or 287";
-            int c = s - 257;
-            uint32_t le = dbr_get(&b, dl_extra[c]), len = dl_base[c] + le;
-            int ds = huff_dfl(&z->dist, &b);
-            if (ds < 0 || ds >= 30) return "a distance code no symbol has, or 30/31";
-            uint32_t de = dbr_get(&b, dd_extra[ds]), dist = dd_base[ds] + de;
-            if (!dbr_ok(&b)) return "a match past the payload's end";
-            if (dist > op + avail) return "a deflate match before the folder's start or past the window";
-            if (len > want - op) return "deflate data past the block's size";
-            buf_u8(seg, (unsigned)c);
-            if (dl_extra[c]) buf_u8(seg, le);
-            buf_u8(seg, (unsigned)ds); buf_v(seg, de);
-            for (uint32_t i = 0; i < len; i++, op++) out[op] = out[(int64_t)op - dist];
-        }
-    }
-    if (op != want) return "an MSZIP block gives other than its cbUncomp bytes";
-    int pad = (int)((8 - dbr_used(&b) % 8) % 8);
-    uint32_t pv = dbr_get(&b, pad);
-    if (!dbr_ok(&b)) return "deflate data past the payload's end";
-    size_t usedb = (size_t)(dbr_used(&b) / 8);
-    buf_u8(seg, pv);
-    buf_v(seg, (b.n - usedb));
-    buf_put(seg, b.p + usedb, b.n - usedb);
-    return NULL;
-}
-
-/* one block's payload again, from its segment and its uncompressed bytes */
-static int mszip_encode(const uint8_t *seg, size_t segn, const uint8_t *data, uint32_t n, buf *out)
-{
-    cur c = { seg, segn, 0, 0 };
-    dbw w = { out, 0, 0 };
-    uint8_t lens[288 + 32];
-    uint16_t lc[288], dc[32], cc[19];
-    uint32_t pos = 0;
-    int last = 0;
-    buf_u8(out, 'C'); buf_u8(out, 'K');
-    while (!last) {
-        unsigned hdr = cur_u8(&c);
-        if (c.bad || hdr > 7) return -1;
-        last = hdr & 1;
-        int type = (int)(hdr >> 1);
-        dbw_put(&w, 1, (uint32_t)last); dbw_put(&w, 2, (uint32_t)type);
-        if (type == 0) {
-            unsigned pv = cur_u8(&c);
-            uint64_t len = cur_v(&c);
-            int pad = (8 - w.n) % 8;
-            if (c.bad || (pv >> pad) || len > n - pos) return -1;
-            dbw_put(&w, pad, pv); dbw_put(&w, 16, (uint32_t)len); dbw_put(&w, 16, (uint32_t)len ^ 0xFFFF);
-            buf_put(out, data + pos, (size_t)len); pos += (uint32_t)len;
-            continue;
-        }
-        if (type == 3) return -1;
-        int nlit = 288, ndist = 30;
-        if (type == 1) fixed_lengths(lens, lens + 288);
-        else {
-            uint8_t cll[19] = { 0 };
-            nlit = (int)cur_u8(&c) + 257; ndist = (int)cur_u8(&c) + 1;
-            int ncl = (int)cur_u8(&c) + 4;
-            if (c.bad || nlit > 286 || ndist > 30 || ncl > 19) return -1;
-            dbw_put(&w, 5, (uint32_t)(nlit - 257)); dbw_put(&w, 5, (uint32_t)(ndist - 1)); dbw_put(&w, 4, (uint32_t)(ncl - 4));
-            for (int i = 0; i < ncl; i++) { unsigned v = cur_u8(&c); if (v > 7) return -1; cll[cl_order[i]] = (uint8_t)v; dbw_put(&w, 3, v); }
-            huff_codes(cll, 19, cc);
-            for (int x = 0; x < nlit + ndist;) {
-                unsigned s = cur_u8(&c);
-                if (c.bad || s > 18 || !cll[s]) return -1;
-                dbw_put(&w, cll[s], rev(cc[s], cll[s]));
-                if (s < 16) { lens[x++] = (uint8_t)s; continue; }
-                unsigned e = cur_u8(&c);
-                int run, v;
-                if (s == 16) { if (!x || e > 3) return -1; v = lens[x - 1]; run = 3 + (int)e; dbw_put(&w, 2, e); }
-                else if (s == 17) { if (e > 7) return -1; v = 0; run = 3 + (int)e; dbw_put(&w, 3, e); }
-                else { if (e > 127) return -1; v = 0; run = 11 + (int)e; dbw_put(&w, 7, e); }
-                if (c.bad || run > nlit + ndist - x) return -1;
-                memset(lens + x, v, (size_t)run); x += run;
-            }
-        }
-        uint8_t *ll = lens, *dl = lens + (type == 1 ? 288 : nlit);
-        huff_codes(ll, nlit, lc); huff_codes(dl, ndist, dc);
-        for (;;) {
-            uint64_t L = cur_v(&c);
-            if (c.bad || L > n - pos) return -1;
-            for (uint64_t i = 0; i < L; i++) { uint8_t ch = data[pos++]; if (!ll[ch]) return -1; dbw_put(&w, ll[ch], rev(lc[ch], ll[ch])); }
-            unsigned code = cur_u8(&c);
-            if (c.bad) return -1;
-            if (code == DFL_EOB) { if (!ll[256]) return -1; dbw_put(&w, ll[256], rev(lc[256], ll[256])); break; }
-            if (code > 28 || !ll[257 + code]) return -1;
-            dbw_put(&w, ll[257 + code], rev(lc[257 + code], ll[257 + code]));
-            unsigned le = dl_extra[code] ? cur_u8(&c) : 0;
-            if (le >> dl_extra[code]) return -1;
-            dbw_put(&w, dl_extra[code], le);
-            unsigned ds = cur_u8(&c);
-            uint64_t de = cur_v(&c);
-            if (c.bad || ds >= 30 || (de >> dd_extra[ds]) || !dl[ds]) return -1;
-            dbw_put(&w, dl[ds], rev(dc[ds], dl[ds])); dbw_put(&w, dd_extra[ds], (uint32_t)de);
-            uint32_t len = dl_base[code] + le;
-            if (len > n - pos) return -1;
-            pos += len;
-        }
-    }
-    unsigned pv = cur_u8(&c);
-    int pad = (8 - w.n) % 8;
-    uint64_t tn = cur_v(&c);
-    const uint8_t *tail = cur_take(&c, tn);
-    if (c.bad || (pv >> pad) || pos != n || c.i != c.n) return -1;
-    dbw_put(&w, pad, pv);
-    buf_put(out, tail, (size_t)tn);
-    return out->oom ? -1 : 0;
-}
 
 /* ------------------------------------------------------------------------------------------------------------------ */
 /* LZX                                                                                                                  */
@@ -1337,7 +1105,7 @@ static int chain_start(chain *ch, uint32_t wbits, uint32_t second, uint64_t usiz
 /* ------------------------------------------------------------------------------------------------------------------ */
 /* the record's index                                                                                                   */
 
-typedef struct eblk { uint64_t at, uoff, seg_at; uint32_t seg_n, cbData, cbUncomp, csum, res; uint8_t mode; } eblk;   /* res: offset in the index, UINT32_MAX: zeros */
+typedef struct eblk { uint64_t at, uoff, seg_at; uint32_t seg_n, cbData, cbUncomp, csum, res, tail; uint8_t mode; } eblk;   /* res: offset in the index, UINT32_MAX: zeros; tail: an MSZIP payload's bytes after its stream */
 typedef struct efold {
     uint8_t method, wbits, e8flag, flags;
     uint32_t e8size, second;
@@ -1420,6 +1188,12 @@ static int eidx_parse(eidx *X, uint8_t *ix, size_t ixn, uint64_t recsize, uint64
                 uint64_t n = cur_v(&c);
                 if (n > CAB_MAX_INDEX || at < 8 || at > payend || n > payend - at) c.bad = 1;
                 B[k].seg_at = at; B[k].seg_n = (uint32_t)n; at += n;
+                if (F->method == M_MSZIP) {
+                    /* a unit (deflate.h): its kind byte, then at least its tail; the payload holds 'CK' before the stream */
+                    uint64_t t = cur_v(&c);
+                    if (B[k].cbData < 3 || t > B[k].cbData - 3 || n < 1 + t) c.bad = 1;
+                    B[k].tail = (uint32_t)t;
+                }
             }
         }
         if (F->method == M_LZX_SAME || F->method == M_LZX_TOKENS) {
@@ -1505,6 +1279,7 @@ typedef struct enc {
     /* the reproduced folders: the chain, where it is, and the frames it made */
     chain ch; int64_t ch_f; uint64_t ch_fed, ch_made; int ch_flushed;
     uint8_t **fr; uint32_t *frn; uint64_t kept, lo;
+    vgu_cursor *uc;                                /* MSZIP blocks: their units */
 } enc;
 
 static void enc_close(void *p)
@@ -1515,6 +1290,7 @@ static void enc_close(void *p)
     free(E->fr); free(E->frn); chain_free(&E->ch);
     lzxe_free(&E->lz); free(E->trees);
     buf_free(&E->tmp); buf_free(&E->seg); free(E->blk);
+    vgu_cursor_free(E->uc);
     eidx_free(&E->X);
     free(E);
 }
@@ -1595,14 +1371,16 @@ static int enc_block(enc *E, uint64_t g, char *err, size_t errlen)
     case M_STORED:
         if (rread(E->content, F->ustart + B->uoff, pl, B->cbUncomp)) return fail(err, errlen, "the CAB content does not read");
         break;
-    case M_MSZIP:
-        E->seg.n = 0;
-        if (!buf_room(&E->seg, B->seg_n) || rread(E->record, B->seg_at, E->seg.p, B->seg_n)) return fail(err, errlen, "the CAB record does not read");
-        if (rread(E->content, F->ustart + B->uoff, E->frame, B->cbUncomp)) return fail(err, errlen, "the CAB content does not read");
-        if (mszip_encode(E->seg.p, B->seg_n, E->frame, B->cbUncomp, &E->tmp) || E->tmp.n != B->cbData)
-            return fail(err, errlen, "folder %u block %llu's MSZIP record does not encode", f, (unsigned long long)k);
-        memcpy(pl, E->tmp.p, B->cbData);
+    case M_MSZIP: {
+        /* 'CK', then the block's unit: its stream may reach back into the folder's bytes before it */
+        vgu_unit u = { B->seg_at, B->seg_at + B->seg_n, F->ustart + B->uoff, B->cbUncomp, B->uoff < CAB_FRAME ? B->uoff : CAB_FRAME,
+                       B->cbData - 2, B->cbData - 2 - B->tail, NULL, 0 };
+        char why[512];
+        pl[0] = 'C'; pl[1] = 'K';
+        if (vgu_cursor_open(E->uc, E->content, E->record, &u, why, sizeof why) || vgu_cursor_read(E->uc, 0, pl + 2, B->cbData - 2, why, sizeof why))
+            return fail(err, errlen, "folder %u block %llu's MSZIP record does not encode: %s", f, (unsigned long long)k, why);
         break;
+    }
     case M_LZX_SAME:
         if (enc_frame(E, f, g, err, errlen)) return VG_ERR;
         if (E->frn[g] != B->cbData) return fail(err, errlen, "folder %u block %llu: the MAKECAB frame is %u bytes, the record says %u", f, (unsigned long long)k, E->frn[g], B->cbData);
@@ -1637,7 +1415,22 @@ static void *cab_encoder_open(const vg_reader *content, const vg_reader *record,
     E->content = content; E->record = record; E->blk_g = UINT64_MAX; E->ch_f = -1;
     if (eidx_read(&E->X, record, content->size, err, errlen)) { enc_close(E); return NULL; }
     E->blk = malloc(CAB_MAX_CFDATA);
-    if (!E->blk) { enc_close(E); fail(err, errlen, "out of memory"); return NULL; }
+    E->uc = vgu_cursor_new();
+    if (!E->blk || !E->uc) { enc_close(E); fail(err, errlen, "out of memory"); return NULL; }
+    /* every MSZIP unit's checks now (a family unit's zlib among them): a record this build cannot make is refused here */
+    for (uint32_t i = 0; i < E->X.nfolders; i++) {
+        const efold *F = &E->X.f[i];
+        if (F->method != M_MSZIP) continue;
+        for (uint64_t k = 0; k < F->nblocks; k++) {
+            const eblk *B = &E->X.b[F->first + k];
+            char why[512];
+            if (vgu_check(E->uc, record, B->seg_at, B->seg_at + B->seg_n, why, sizeof why)) {
+                fail(err, errlen, "folder %u block %llu: %s", i, (unsigned long long)k, why);
+                enc_close(E);
+                return NULL;
+            }
+        }
+    }
     return E;
 }
 
@@ -1687,9 +1480,11 @@ typedef struct dec {
     char *err; size_t errlen;
     uint8_t *orig, *blk;               /* one CFDATA as found, and as built again */
     buf tmp, seg, trees;
-    dfold *fi; uint8_t *mode; uint32_t *seglen;
+    dfold *fi; uint8_t *mode; uint32_t *seglen, *tail;
+    vgz_search *zs;                    /* the zlib family's search over the cabinet's MSZIP blocks */
     uint8_t frame[CAB_FRAME], frame2[CAB_FRAME];
     chain ch; int chain_ok;            /* the MAKECAB chain: every LZX folder so far was made again */
+    uint64_t nfamily;                  /* MSZIP blocks the zlib family made again */
 } dec;
 
 static int dec_content(dec *D, const void *p, size_t n)
@@ -1708,6 +1503,13 @@ static int dec_record(dec *D, const void *p, size_t n)
     if (D->tee) { if (D->tc.n + D->tr.n + n > CAB_TEE) { D->tee = 0; buf_free(&D->tc); buf_free(&D->tr); } else buf_put(&D->tr, p, n); }
     return VG_OK;
 }
+/* the same two as writers, for deflate.h's units */
+static int dw_content(void *ctx, const void *p, size_t n) { return dec_content(ctx, p, n); }
+static int dw_record(void *ctx, const void *p, size_t n) { return dec_record(ctx, p, n); }
+
+/* a reader over bytes in memory (a CFDATA payload, or decode's copies for the whole-cabinet check) */
+typedef struct memr { const uint8_t *p; } memr;
+static int memr_read(void *ctx, uint64_t at, void *b, size_t n) { memcpy(b, ((memr *)ctx)->p + at, n); return VG_OK; }
 
 /* block g as found: D->orig, its payload at orig + 8 + resD */
 static int dec_read_block(dec *D, uint64_t g)
@@ -1833,30 +1635,39 @@ static int dec_folder(dec *D, uint32_t f)
         return VG_OK;
     }
     if (F->method == 1) {
-        mszipd *z = calloc(1, sizeof *z);
-        if (!z) return fail(D->err, D->errlen, "out of memory");
+        /* each block 'CK' and a unit (deflate.h): the zlib family when zlib makes its stream again, its tokens otherwise;
+         * the folder's last 32 KiB carried from one block to the next as the stream's history */
+        unsigned char *hist = malloc(CAB_FRAME), *next = malloc(CAB_FRAME);
+        size_t nhist = 0, nnext = 0;
+        if (!hist || !next) { free(hist); free(next); return fail(D->err, D->errlen, "out of memory"); }
+        vg_writer cw = { D, dw_content }, rw = { D, dw_record };
+        int rc = VG_OK;
         I->pay_at = D->recn;
-        for (uint64_t k = 0; k < F->nblocks; k++) {
+        for (uint64_t k = 0; k < F->nblocks && rc == VG_OK; k++) {
             const uint64_t g = F->first + k;
             const cblock *B = &D->C.b[g];
-            if (dec_read_block(D, g)) { free(z); return VG_ERR; }
-            D->seg.n = 0;
-            const char *why = mszip_inflate(z, D->orig + 8 + resD, B->cbData, B->cbUncomp, &D->seg);
-            if (!why && D->seg.oom) why = "out of memory";
-            if (why) { free(z); return fail(D->err, D->errlen, "folder %u block %llu: %s", f, (unsigned long long)k, why); }
-            D->tmp.n = 0;
-            if (mszip_encode(D->seg.p, D->seg.n, z->hist + CAB_FRAME, B->cbUncomp, &D->tmp) || D->tmp.n != B->cbData
-                || memcmp(D->tmp.p, D->orig + 8 + resD, B->cbData) != 0) {
-                free(z); return fail(D->err, D->errlen, "folder %u block %llu: its MSZIP tokens do not encode back to it", f, (unsigned long long)k);
-            }
-            memcpy(D->blk + 8 + resD, D->tmp.p, B->cbData);
-            if (dec_check_block(D, f, g) || dec_content(D, z->hist + CAB_FRAME, B->cbUncomp) || dec_record(D, D->seg.p, D->seg.n)) { free(z); return VG_ERR; }
-            D->seglen[g] = (uint32_t)D->seg.n;
-            memmove(z->hist, z->hist + B->cbUncomp, CAB_FRAME);
-            z->done += B->cbUncomp;
+            if (dec_read_block(D, g)) { rc = VG_ERR; break; }
+            const uint8_t *pl = D->orig + 8 + resD;
+            if (B->cbData < 3 || pl[0] != 'C' || pl[1] != 'K') { rc = fail(D->err, D->errlen, "folder %u block %llu: an MSZIP block without its 'CK' signature and a stream", f, (unsigned long long)k); break; }
+            memr m = { pl + 2 };
+            vg_reader pr = { &m, B->cbData - 2, memr_read };
+            vgu_decode_args a = { &pr, 0, B->cbData - 2, B->cbUncomp, nhist ? hist : NULL, nhist, &cw, &rw, D->recn, NULL, NULL, D->zs, next, &nnext };
+            vgu_decode_result res;
+            uint64_t rec0 = D->recn;
+            char why[512];
+            if (vgu_decode(&a, &res, why, sizeof why) != VG_OK) { rc = fail(D->err, D->errlen, "folder %u block %llu: %s", f, (unsigned long long)k, why); break; }
+            if (res.produced != B->cbUncomp) { rc = fail(D->err, D->errlen, "folder %u block %llu: an MSZIP block gives other than its cbUncomp bytes", f, (unsigned long long)k); break; }
+            if (res.record_end != D->recn || res.record_end - rec0 > CAB_MAX_INDEX) { rc = fail(D->err, D->errlen, "folder %u block %llu: its unit is not where it was written", f, (unsigned long long)k); break; }
+            D->seglen[g] = (uint32_t)(res.record_end - rec0);
+            D->tail[g] = (uint32_t)(B->cbData - 2 - res.used);
+            if (res.kind == VGU_FAMILY) D->nfamily++;
+            memcpy(D->blk + 8 + resD, pl, B->cbData);
+            if (dec_check_block(D, f, g)) { rc = VG_ERR; break; }
+            unsigned char *t = hist; hist = next; next = t;
+            nhist = nnext;
         }
-        free(z);
-        return VG_OK;
+        free(hist); free(next);
+        return rc;
     }
     /* LZX: MAKECAB 1.00 first (while every LZX folder before this one was made again by it), the tokens otherwise */
     uint64_t written = 0;
@@ -1921,7 +1732,10 @@ static void dec_index(dec *D, buf *ix)
             }
         if (I->method == M_MSZIP || I->method == M_LZX_TOKENS) {
             buf_v(ix, I->pay_at);
-            for (uint32_t k = 0; k < F->nblocks; k++) buf_v(ix, D->seglen[F->first + k]);
+            for (uint32_t k = 0; k < F->nblocks; k++) {
+                buf_v(ix, D->seglen[F->first + k]);
+                if (I->method == M_MSZIP) buf_v(ix, D->tail[F->first + k]);
+            }
         }
         if (I->method == M_LZX_SAME || I->method == M_LZX_TOKENS) buf_u8(ix, I->wbits);
         if (I->method == M_LZX_SAME) { buf_v(ix, I->e8flag ? I->e8size : 0); buf_v(ix, I->second); }
@@ -1951,14 +1765,13 @@ static int dec_check_index(dec *D, const buf *ix, uint64_t recsize)
             const eblk *B = &X.b[g]; const cblock *Q = &C->b[g];
             ok = B->at == Q->at && B->cbData == Q->cbData && B->cbUncomp == Q->cbUncomp && B->mode == D->mode[g] && (B->mode != CS_STORED || B->csum == Q->csum);
             if (ok && (D->fi[f].method == M_MSZIP || D->fi[f].method == M_LZX_TOKENS)) ok = B->seg_n == D->seglen[g];
+            if (ok && D->fi[f].method == M_MSZIP) ok = B->tail == D->tail[g];
         }
     eidx_free(&X);
     return ok ? VG_OK : fail(D->err, D->errlen, "the index reads back other than it was written");
 }
 
 /* the whole cabinet encoded from the content and record decode kept, against the cabinet */
-typedef struct memr { const uint8_t *p; } memr;
-static int memr_read(void *ctx, uint64_t at, void *b, size_t n) { memcpy(b, ((memr *)ctx)->p + at, n); return VG_OK; }
 static int dec_check_whole(dec *D)
 {
     if (D->tc.oom || D->tr.oom) return VG_OK;   /* (its copies did not fit in memory: each block was checked on its own) */
@@ -1997,7 +1810,9 @@ static int cab_decode(const vg_reader *container, vg_writer *content, vg_writer 
     D->orig = malloc(CAB_MAX_CFDATA); D->blk = malloc(CAB_MAX_CFDATA);
     D->fi = calloc(C->nfolders ? C->nfolders : 1, sizeof *D->fi);
     D->mode = calloc(C->nb ? (size_t)C->nb : 1, 1); D->seglen = calloc(C->nb ? (size_t)C->nb : 1, sizeof *D->seglen);
-    if (!D->orig || !D->blk || !D->fi || !D->mode || !D->seglen) { fail(err, errlen, "out of memory"); goto out; }
+    D->tail = calloc(C->nb ? (size_t)C->nb : 1, sizeof *D->tail);
+    D->zs = vgz_search_new();
+    if (!D->orig || !D->blk || !D->fi || !D->mode || !D->seglen || !D->tail || !D->zs) { fail(err, errlen, "out of memory"); goto out; }
     if (dec_record(D, REC_MAGIC, 8)) goto out;
     /* the head: every byte outside the runs, in the cabinet's order */
     uint64_t at = 0;
@@ -2031,7 +1846,8 @@ out:
     if (D) {
         chain_free(&D->ch);
         buf_free(&D->tc); buf_free(&D->tr); buf_free(&D->tmp); buf_free(&D->seg); buf_free(&D->trees);
-        free(D->orig); free(D->blk); free(D->fi); free(D->mode); free(D->seglen);
+        free(D->orig); free(D->blk); free(D->fi); free(D->mode); free(D->seglen); free(D->tail);
+        vgz_search_free(D->zs);
         cab_free(&D->C);
         free(D);
     }
@@ -2051,7 +1867,7 @@ static int cab_recognise(const vg_reader *r)
 
 const vg_plugin vg_plugin_cab = {
     VG_PLUGIN_ABI, "CAB", 1,
-    "Microsoft Cabinet (MSCF): stored, MSZIP and LZX folders; LZX made again by MAKECAB 1.00 where it can be",
+    "Microsoft Cabinet (MSCF): stored, MSZIP and LZX folders; LZX made again by MAKECAB 1.00, MSZIP by zlib, where they can be",
     cab_recognise, cab_list, cab_decode, cab_encoded_size, cab_encoder_open, cab_encode, enc_close,
     0, NULL, NULL, NULL, NULL   /* no side inputs */
 };

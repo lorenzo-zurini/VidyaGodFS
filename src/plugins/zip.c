@@ -28,6 +28,7 @@
  */
 #include "deflate.h"
 #include "vgplugin.h"
+#include "zfamily.h"
 
 #include <stdarg.h>
 #include <stdio.h>
@@ -554,7 +555,7 @@ static int link_target(const vg_reader *r, const zent *e, char *t, char *err, si
         m.n = (size_t)e->usize;
     } else {
         vg_writer w = { &m, membuf_write };
-        vgd_decode_args a = { r, e->data_at, e->csize, e->usize, NULL, 0, &w, NULL, 0, NULL, NULL };
+        vgd_decode_args a = { r, e->data_at, e->csize, e->usize, NULL, 0, &w, NULL, 0, NULL, NULL, NULL, NULL, NULL };
         vgd_decode_result res;
         if (vgd_decode(&a, &res, err, errlen) != VG_OK) { *bad = 1; return 0; }
         if (res.produced != e->usize) { *bad = 1; seterr(err, errlen, "zip: a link's data is not its declared size"); return 0; }
@@ -795,7 +796,7 @@ static int zip_decode(const vg_reader *c, vg_writer *content_out, vg_writer *rec
         zstream *s = &z.s[i];
         if (copy_range(c, pos, s->data_at - pos, content, buf, bufn) != VG_OK) { seterr(err, errlen, "zip: the content cannot be written"); goto done; }
         s->cp_first = cps.n;
-        vgd_decode_args a = { c, s->data_at, s->csize, s->usize, NULL, 0, content, record, rec_at, cp_push, &cps };
+        vgd_decode_args a = { c, s->data_at, s->csize, s->usize, NULL, 0, content, record, rec_at, cp_push, &cps, NULL, NULL, NULL };
         vgd_decode_result res;
         char why[256];
         if (vgd_decode(&a, &res, why, sizeof why) != VG_OK) {
@@ -941,5 +942,332 @@ const vg_plugin vg_plugin_zip = {
     VG_PLUGIN_ABI, "ZIP", 1,
     "PKZIP archive, stored and deflated members; deflate kept as its tokens, rebuilt bit for bit",
     zip_recognise, zip_list, zip_decode, zip_encoded_size, zip_encoder_open, zip_encode, zip_encoder_close,
+    0, NULL, NULL, NULL, NULL   /* no side inputs */
+};
+
+/* ==== version 2 ===================================================================================================== *
+ *
+ * ZIP 2 lists archives exactly as version 1 does (the same code), and keeps every deflate stream as a UNIT (deflate.h):
+ * the zlib family's setting when zlib's deflate makes the stream again from its content (zfamily.h), its tokens
+ * otherwise, each followed by its tail (the bytes its member's compressed size holds after the stream). Version 1 stays
+ * as it is beside it, so every record it made keeps reading.
+ *
+ * The RECORD is the units one after the other, in archive order; then the INDEX, all varints: the number of streams;
+ * then per stream the gap before it (from the previous stream's end, or the archive's start), its compressed size, its
+ * inflated size, its tail's size, its unit's size in the record and how many checkpoints it has (a token unit's, from
+ * deflate.h; a family unit has none), each checkpoint as the difference from the one before it in its stream (the
+ * first from the stream's start, so all zero): output bits, content bytes, record bits, how far back its dynamic
+ * block's header begins (0 outside one), then a byte of its mode and final flag and a byte of its partial bits; then a
+ * 40-byte trailer: "VGZIPRC2", the archive's size, the content's size, where the index begins and how long it is. */
+
+#define TRAILER2 40
+static const unsigned char MAGIC2[8] = { 'V', 'G', 'Z', 'I', 'P', 'R', 'C', '2' };
+
+typedef struct z2s { uint64_t data_at, csize, content_at, usize, tail, rec_at, rec_n, cp_first, cp_count; } z2s;
+typedef struct z2index {
+    uint64_t container_size, content_size, ns, ncp, index_at, index_n;
+    z2s *s;
+    vgd_checkpoint *cp;
+} z2index;
+
+typedef struct vbuf { unsigned char *p; size_t n, cap; int oom; } vbuf;
+static void vb_put(vbuf *b, const void *d, size_t n)
+{
+    if (b->oom) return;
+    if (b->n + n > b->cap) {
+        size_t c = b->cap ? b->cap : 4096;
+        while (c < b->n + n) c *= 2;
+        unsigned char *q = realloc(b->p, c);
+        if (!q) { b->oom = 1; return; }
+        b->p = q;
+        b->cap = c;
+    }
+    memcpy(b->p + b->n, d, n);
+    b->n += n;
+}
+static void vb_u8(vbuf *b, unsigned v) { unsigned char c = (unsigned char)v; vb_put(b, &c, 1); }
+static void vb_v(vbuf *b, uint64_t v)
+{
+    unsigned char t[10];
+    size_t n = 0;
+    do { t[n] = (unsigned char)(v & 0x7f); v >>= 7; if (v) t[n] |= 0x80; n++; } while (v);
+    vb_put(b, t, n);
+}
+
+static void put_index2(vbuf *b, const z2s *s, uint64_t ns, const vgd_checkpoint *cp, uint64_t container_size,
+                       uint64_t content_size, uint64_t index_at)
+{
+    size_t start = b->n;
+    vb_v(b, ns);
+    uint64_t data_end = 0;
+    for (uint64_t i = 0; i < ns; ++i) {
+        vb_v(b, s[i].data_at - data_end); vb_v(b, s[i].csize); vb_v(b, s[i].usize); vb_v(b, s[i].tail);
+        vb_v(b, s[i].rec_n); vb_v(b, s[i].cp_count);
+        vgd_checkpoint prev = { 0, 0, (s[i].rec_at + 1) * 8, 0, 0, 0, 0 };
+        for (uint64_t k = 0; k < s[i].cp_count; ++k) {
+            const vgd_checkpoint *c = &cp[s[i].cp_first + k];
+            vb_v(b, c->obit - prev.obit); vb_v(b, c->cpos - prev.cpos); vb_v(b, c->rbit - prev.rbit);
+            vb_v(b, c->mode == VGD_IN_DYNAMIC ? c->rbit - c->hbit : 0);
+            vb_u8(b, (unsigned)(c->mode | c->final << 2)); vb_u8(b, c->partial);
+            prev = *c;
+        }
+        data_end = s[i].data_at + s[i].csize;
+    }
+    unsigned char t[TRAILER2];
+    memcpy(t, MAGIC2, 8);
+    wr64(t + 8, container_size); wr64(t + 16, content_size); wr64(t + 24, index_at); wr64(t + 32, b->n - start);
+    vb_put(b, t, TRAILER2);
+}
+
+static int read_trailer2(const vg_reader *record, z2index *x, char *err, size_t errlen)
+{
+    unsigned char t[TRAILER2];
+    memset(x, 0, sizeof *x);
+    if (record->size < TRAILER2 || rd(record, record->size - TRAILER2, t, TRAILER2) != VG_OK || memcmp(t, MAGIC2, 8) != 0) {
+        seterr(err, errlen, "zip: the record is not a ZIP 2 record"); return VG_ERR;
+    }
+    x->container_size = rd64(t + 8); x->content_size = rd64(t + 16); x->index_at = rd64(t + 24); x->index_n = rd64(t + 32);
+    if (x->index_at > record->size - TRAILER2 || x->index_n != record->size - TRAILER2 - x->index_at) {
+        seterr(err, errlen, "zip: the record's index does not fit it"); return VG_ERR;
+    }
+    return VG_OK;
+}
+
+static int iv(const unsigned char *p, size_t n, size_t *i, uint64_t *v)
+{
+    *v = 0;
+    for (int s = 0; s < 64; s += 7) {
+        if (*i >= n) return -1;
+        unsigned b = p[(*i)++];
+        if (s == 63 && (b & 0x7e)) return -1;
+        *v |= (uint64_t)(b & 0x7f) << s;
+        if (!(b & 0x80)) return 0;
+    }
+    return -1;
+}
+
+/* v + d, when it stays at or below lim */
+static int addto(uint64_t *v, uint64_t d, uint64_t lim) { if (*v > lim || d > lim - *v) return -1; *v += d; return 0; }
+
+static void free_index2(z2index *x) { free(x->s); free(x->cp); x->s = NULL; x->cp = NULL; }
+
+/* the index, every number checked against the others and the sizes before an encoder uses it */
+static int load_index2(const vg_reader *record, uint64_t content_size, z2index *x, char *err, size_t errlen)
+{
+    if (read_trailer2(record, x, err, errlen) != VG_OK) return VG_ERR;
+    if (x->content_size != content_size) { seterr(err, errlen, "zip: the content is not the size its record says"); return VG_ERR; }
+    unsigned char *b = malloc(x->index_n ? (size_t)x->index_n : 1);
+    if (!b || rd(record, x->index_at, b, (size_t)x->index_n) != VG_OK) { free(b); seterr(err, errlen, "zip: the record's index does not read"); return VG_ERR; }
+    size_t i = 0, n = (size_t)x->index_n;
+    uint64_t ns;
+    int bad = iv(b, n, &i, &ns) || ns > x->container_size / 2 + 1;
+    /* a checkpoint takes at least 6 index bytes, a stream 6 */
+    if (!bad) {
+        x->s = calloc(ns ? (size_t)ns : 1, sizeof *x->s);
+        x->cp = calloc(n / 6 + 1, sizeof *x->cp);
+        if (!x->s || !x->cp) { free(b); seterr(err, errlen, "zip: out of memory"); return VG_ERR; }
+        x->ns = ns;
+    }
+    uint64_t data_end = 0, content_end = 0, rec_at = 0, cps = 0;
+    for (uint64_t k = 0; !bad && k < ns; ++k) {
+        z2s *s = &x->s[k];
+        uint64_t gap, ncp;
+        if (iv(b, n, &i, &gap) || iv(b, n, &i, &s->csize) || iv(b, n, &i, &s->usize) || iv(b, n, &i, &s->tail) ||
+            iv(b, n, &i, &s->rec_n) || iv(b, n, &i, &ncp)) { bad = 1; break; }
+        s->data_at = data_end;
+        s->content_at = content_end;
+        s->rec_at = rec_at;
+        if (addto(&s->data_at, gap, x->container_size) || addto(&s->content_at, gap, x->content_size) ||
+            s->csize > x->container_size - s->data_at || s->usize > x->content_size - s->content_at || s->tail >= s->csize ||
+            s->rec_n < 1 + s->tail || s->rec_n > x->index_at - rec_at || ncp > n / 6 + 1 - cps) { bad = 1; break; }
+        uint64_t used = s->csize - s->tail, body_end = rec_at + s->rec_n - s->tail;
+        s->cp_first = cps;
+        s->cp_count = ncp;
+        vgd_checkpoint prev = { 0, 0, (rec_at + 1) * 8, 0, 0, 0, 0 };
+        for (uint64_t j = 0; j < ncp; ++j) {
+            vgd_checkpoint *c = &x->cp[cps + j];
+            uint64_t dob, dcp, drb, hback;
+            if (iv(b, n, &i, &dob) || iv(b, n, &i, &dcp) || iv(b, n, &i, &drb) || iv(b, n, &i, &hback) || i + 2 > n) { bad = 1; break; }
+            c->obit = prev.obit; c->cpos = prev.cpos; c->rbit = prev.rbit;
+            if (addto(&c->obit, dob, used * 8) || addto(&c->cpos, dcp, s->usize) || addto(&c->rbit, drb, body_end * 8)) { bad = 1; break; }
+            c->mode = b[i] & 3; c->final = (b[i] >> 2) & 1; c->partial = b[i + 1];
+            int extra = b[i] >> 3;
+            i += 2;
+            c->hbit = c->mode == VGD_IN_DYNAMIC ? c->rbit - hback : 0;
+            if (extra || c->mode > VGD_IN_DYNAMIC || (c->partial >> (c->obit & 7)) != 0 || c->obit / 8 >= used || c->rbit / 8 >= body_end ||
+                (c->mode == VGD_IN_DYNAMIC && (hback == 0 || hback > c->rbit - (rec_at + 1) * 8)) || (c->mode != VGD_IN_DYNAMIC && hback) ||
+                (j == 0 && (dob || dcp || drb || c->mode != VGD_AT_BLOCK)) || (j > 0 && (dob == 0 || drb == 0))) { bad = 1; break; }
+            prev = *c;
+        }
+        cps += ncp;
+        data_end = s->data_at + s->csize;
+        content_end = s->content_at + s->usize;
+        rec_at += s->rec_n;
+    }
+    free(b);
+    x->ncp = cps;
+    if (bad || i != n || rec_at != x->index_at || x->container_size - data_end != x->content_size - content_end) {
+        seterr(err, errlen, "zip: the record's index is not consistent"); return VG_ERR;
+    }
+    return VG_OK;
+}
+
+static int zip2_decode(const vg_reader *c, vg_writer *content_out, vg_writer *record_out, char *err, size_t errlen)
+{
+    zarc z;
+    if (zparse(&z, c, NULL, err, errlen) != VG_OK) return VG_ERR;
+    counted cc = { content_out, 0 }, rc_ = { record_out, 0 };
+    vg_writer content_w = { &cc, counted_write }, record_w = { &rc_, counted_write };
+    vg_writer *content = &content_w, *record = &record_w;
+    int rc = VG_ERR;
+    cplist cps = { 0 };
+    size_t bufn = 1u << 20;
+    unsigned char *buf = malloc(bufn);
+    z2s *S = calloc(z.ns ? z.ns : 1, sizeof *S);
+    vgz_search *zs = vgz_search_new();
+    vbuf ix = { 0 };
+    z2index back = { 0 };
+    if (!buf || !S || !zs) { seterr(err, errlen, "zip: out of memory"); goto done; }
+    uint64_t pos = 0, rec_at = 0;
+    for (uint64_t i = 0; i < z.ns; ++i) {
+        const zstream *s = &z.s[i];
+        if (copy_range(c, pos, s->data_at - pos, content, buf, bufn) != VG_OK) { seterr(err, errlen, "zip: the content cannot be written"); goto done; }
+        S[i].data_at = s->data_at; S[i].csize = s->csize; S[i].content_at = s->content_at; S[i].usize = s->usize;
+        S[i].rec_at = rec_at;
+        S[i].cp_first = cps.n;
+        vgu_decode_args a = { c, s->data_at, s->csize, s->usize, NULL, 0, content, record, rec_at, cp_push, &cps, zs, NULL, NULL };
+        vgu_decode_result res;
+        char why[512];
+        if (vgu_decode(&a, &res, why, sizeof why) != VG_OK) {
+            seterr(err, errlen, "zip: the stream at byte %llu: %s", (unsigned long long)s->data_at, why); goto done;
+        }
+        if (res.produced != s->usize) {
+            seterr(err, errlen, "zip: the stream at byte %llu inflates to %llu bytes, its header says %llu",
+                   (unsigned long long)s->data_at, (unsigned long long)res.produced, (unsigned long long)s->usize);
+            goto done;
+        }
+        S[i].tail = s->csize - res.used;
+        S[i].rec_n = res.record_end - rec_at;
+        S[i].cp_count = cps.n - S[i].cp_first;
+        rec_at = res.record_end;
+        pos = s->data_at + s->csize;
+    }
+    if (copy_range(c, pos, z.size - pos, content, buf, bufn) != VG_OK) { seterr(err, errlen, "zip: the content cannot be written"); goto done; }
+    put_index2(&ix, S, z.ns, cps.p, z.size, z.content_size, rec_at);
+    if (ix.oom) { seterr(err, errlen, "zip: out of memory"); goto done; }
+    if (record->write(record->ctx, ix.p, ix.n) != VG_OK) { seterr(err, errlen, "zip: the record cannot be written"); goto done; }
+    /* the index read back as an encoder reads it must say exactly what was written */
+    {
+        memspan ms = { ix.p, rec_at, ix.n };
+        vg_reader back_r = { &ms, rec_at + ix.n, memspan_read };
+        if (load_index2(&back_r, z.content_size, &back, err, errlen) != VG_OK) goto done;
+        vbuf again = { 0 };
+        put_index2(&again, back.s, back.ns, back.cp, back.container_size, back.content_size, back.index_at);
+        int same = !again.oom && again.n == ix.n && memcmp(again.p, ix.p, ix.n) == 0 && back.ncp == cps.n;
+        free(again.p);
+        if (!same) { seterr(err, errlen, "zip: the record's index does not read back as written"); goto done; }
+    }
+    if (cc.n != z.content_size || rc_.n != rec_at + ix.n) { seterr(err, errlen, "zip: decode wrote other sizes than its index says"); goto done; }
+    rc = VG_OK;
+done:
+    free(buf);
+    free(S);
+    free(ix.p);
+    free(cps.p);
+    free_index2(&back);
+    vgz_search_free(zs);
+    zfree(&z);
+    return rc;
+}
+
+static uint64_t zip2_encoded_size(const vg_reader *content, const vg_reader *record, char *err, size_t errlen)
+{
+    z2index x;
+    if (read_trailer2(record, &x, err, errlen) != VG_OK) return UINT64_MAX;
+    if (x.content_size != content->size) { seterr(err, errlen, "zip: the content is not the size its record says"); return UINT64_MAX; }
+    return x.container_size;
+}
+
+typedef struct zenc2 {
+    z2index x;
+    const vg_reader *content, *record;
+    vgu_cursor *cur;
+    uint64_t cur_stream;       /* the stream the cursor is open on, or UINT64_MAX */
+} zenc2;
+
+static void zip2_encoder_close(void *h)
+{
+    zenc2 *e = h;
+    if (!e) return;
+    free_index2(&e->x);
+    vgu_cursor_free(e->cur);
+    free(e);
+}
+
+static void *zip2_encoder_open(const vg_reader *content, const vg_reader *record, char *err, size_t errlen)
+{
+    zenc2 *e = calloc(1, sizeof *e);
+    if (!e) { seterr(err, errlen, "zip: out of memory"); return NULL; }
+    e->content = content;
+    e->record = record;
+    e->cur_stream = UINT64_MAX;
+    if (load_index2(record, content->size, &e->x, err, errlen) != VG_OK) { zip2_encoder_close(e); return NULL; }
+    e->cur = vgu_cursor_new();
+    if (!e->cur) { zip2_encoder_close(e); seterr(err, errlen, "zip: out of memory"); return NULL; }
+    /* every unit's checks now (a family unit's zlib among them), so that a record this build cannot make is refused here */
+    for (uint64_t i = 0; i < e->x.ns; ++i) {
+        char why[512];
+        if (vgu_check(e->cur, record, e->x.s[i].rec_at, e->x.s[i].rec_at + e->x.s[i].rec_n, why, sizeof why) != VG_OK) {
+            seterr(err, errlen, "zip: the stream at byte %llu: %s", (unsigned long long)e->x.s[i].data_at, why);
+            zip2_encoder_close(e);
+            return NULL;
+        }
+    }
+    return e;
+}
+
+static int zip2_encode(void *h, uint64_t at, void *buf, size_t n, char *err, size_t errlen)
+{
+    zenc2 *e = h;
+    const z2index *x = &e->x;
+    unsigned char *o = buf;
+    if (at > x->container_size || n > x->container_size - at) { seterr(err, errlen, "zip: read past the archive's end"); return VG_ERR; }
+    while (n) {
+        /* the first stream that ends after `at` */
+        uint64_t lo = 0, hi = x->ns;
+        while (lo < hi) {
+            uint64_t m = (lo + hi) / 2;
+            if (x->s[m].data_at + x->s[m].csize <= at) lo = m + 1; else hi = m;
+        }
+        const z2s *s = lo < x->ns ? &x->s[lo] : NULL;
+        size_t k;
+        if (!s || at < s->data_at) {
+            uint64_t end = s ? s->data_at : x->container_size, cat = at;
+            if (lo) cat = at - (x->s[lo - 1].data_at + x->s[lo - 1].csize) + (x->s[lo - 1].content_at + x->s[lo - 1].usize);
+            k = end - at < n ? (size_t)(end - at) : n;
+            if (rd(e->content, cat, o, k) != VG_OK) { seterr(err, errlen, "zip: the content does not read"); return VG_ERR; }
+        } else {
+            uint64_t off = at - s->data_at;
+            if (e->cur_stream != lo) {
+                vgu_unit u = { s->rec_at, s->rec_at + s->rec_n, s->content_at, s->usize, 0, s->csize, s->csize - s->tail,
+                               x->cp + s->cp_first, (size_t)s->cp_count };
+                e->cur_stream = UINT64_MAX;
+                if (vgu_cursor_open(e->cur, e->content, e->record, &u, err, errlen) != VG_OK) return VG_ERR;
+                e->cur_stream = lo;
+            }
+            k = s->csize - off < n ? (size_t)(s->csize - off) : n;
+            if (vgu_cursor_read(e->cur, off, o, k, err, errlen) != VG_OK) { e->cur_stream = UINT64_MAX; return VG_ERR; }
+        }
+        o += k;
+        at += k;
+        n -= k;
+    }
+    return VG_OK;
+}
+
+const vg_plugin vg_plugin_zip2 = {
+    VG_PLUGIN_ABI, "ZIP", 2,
+    "PKZIP archive, stored and deflated members; deflate made again by zlib where it can be (the zlib family), else kept as its tokens",
+    zip_recognise, zip_list, zip2_decode, zip2_encoded_size, zip2_encoder_open, zip2_encode, zip2_encoder_close,
     0, NULL, NULL, NULL, NULL   /* no side inputs */
 };

@@ -72,7 +72,11 @@ set_target_properties(vgfs_plugins PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED 
 target_include_directories(vgfs_plugins PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src/plugins PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src
                            ${CMAKE_CURRENT_SOURCE_DIR}/third_party/lzma920)
 target_compile_options(vgfs_plugins PRIVATE -O2 -Wall -Wextra -Wshadow -Wvla $<$<BOOL:${VGFS_WERROR}>:-Werror>)
-target_link_libraries(vgfs_plugins PUBLIC vgfs_lzxmakecab)
+# zlib backs the zlib family (src/plugins/zfamily.c: deflate streams zlib makes again). It is portable C; the Windows build
+# bundles it. The family was checked with zlib 1.4 (zfamily.h: VGZ_ZLIB_CHECKED), and a record refuses a zlib that does
+# not give its known-answer check.
+find_package(ZLIB REQUIRED)
+target_link_libraries(vgfs_plugins PUBLIC vgfs_lzxmakecab ZLIB::ZLIB)
 if(VGFS_SANITIZE)
     target_compile_options(vgfs_plugins PRIVATE -fsanitize=address,undefined -fno-omit-frame-pointer)
     target_link_options(vgfs_plugins PUBLIC -fsanitize=address,undefined)
@@ -184,7 +188,7 @@ if(VGFS_BUILD_TESTS AND NOT WIN32)
     target_link_libraries(vgfs_tests PRIVATE vgfs_descbuilders)
     target_compile_definitions(vgfs_tests PRIVATE VGFS_TEST_DATA="${CMAKE_CURRENT_SOURCE_DIR}/test/data")
     set_target_properties(vgfs_tests PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
-    find_package(ZLIB REQUIRED)   # the tests make real deflate streams to rebuild (the core needs no zlib)
+    find_package(ZLIB REQUIRED)   # the tests make real deflate streams to rebuild (the plugins link it too: the zlib family)
     # liblzma and liblz4 are the tests' reference encoders for the coding algebra (the core needs neither)
     pkg_check_modules(TEST_LZMA REQUIRED IMPORTED_TARGET liblzma)
     pkg_check_modules(TEST_LZ4 REQUIRED IMPORTED_TARGET liblz4)

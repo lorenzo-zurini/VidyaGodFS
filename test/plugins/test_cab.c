@@ -7,6 +7,10 @@
  * make again and record in a few bytes), and from a hand-made LZX encoder here (literal-only verbatim blocks and
  * odd-sized uncompressed blocks across frame ends: valid LZX no MAKECAB made, which must fall back to tokens).
  *
+ * MSZIP folders made by zlib (each block deflateInit2 and Z_FINISH, with the folder's previous 32 KiB as its preset
+ * dictionary as Microsoft's coder does, or without one as Wine's does) must become zlib family units of a few bytes,
+ * the hand-made ones token units, and a family unit whose setting does not hold must be refused.
+ *
  * Real cabinets: every MSCF file in the folders named by VGFS_CAB_DIRS (colon-separated; read only), each decoded,
  * encoded back whole and in random ranges, and every file's bytes compared with what cabextract extracts.
  *
@@ -16,6 +20,9 @@
  * Scratch files (cabextract's) go under $TMPDIR. */
 #include "ptest.h"
 #include "../../src/lzxmakecab.h"   /* (the test makes MAKECAB cabinets with it; not on the test target's include path) */
+#include "zfamily.h"
+
+#include <zlib.h>
 
 #include <dirent.h>
 #include <stdint.h>
@@ -174,10 +181,11 @@ static int lzx_hand(const uint8_t *d, uint32_t n, uint32_t wbits, const int *typ
 /* ---------------------------------------------------------------------------------------------------------------- */
 /* a small MSCF writer                                                                                                */
 
-enum { T_STORED, T_MSZIP, T_LZX, T_LZX_HAND };
+enum { T_STORED, T_MSZIP, T_LZX, T_LZX_HAND, T_MSZIP_ZLIB };
 typedef struct tfolder {
-    int type; uint32_t wbits; uint8_t *data; uint32_t n;
-    int mszip_flags;            /* per block: flags of mszip_block, cycled */
+    int type; uint32_t wbits; uint8_t *data; uint32_t n;   /* (T_MSZIP_ZLIB: wbits is zlib's level) */
+    int mszip_flags;            /* per block: flags of mszip_block, cycled (T_MSZIP_ZLIB: 1 = the previous 32 KiB as the
+                                   dictionary, 2 = block 2 made by the hand encoder instead) */
     const int *htypes; const uint32_t *hsizes; int hn;
 } tfolder;
 typedef struct tfile { const char *name; int folder; uint32_t off, n; uint16_t attribs; } tfile;
@@ -204,7 +212,30 @@ static uint8_t *make_cab(const tfolder *fo, int nf, const tfile *fi, int nfi, co
     /* the payloads first */
     for (int f = 0; f < nf; f++) {
         const tfolder *F = &fo[f];
-        if (F->type == T_STORED || F->type == T_MSZIP) {
+        if (F->type == T_MSZIP_ZLIB) {
+            int32_t *head = malloc(sizeof(int32_t) << 15);
+            for (int i = 0; i < (1 << 15); i++) head[i] = -1;
+            for (uint32_t s = 0; s < F->n; s += 32768) {
+                uint32_t e = s + 32768 < F->n ? s + 32768 : F->n;
+                uint8_t *pl = malloc(70000);
+                size_t pn;
+                if ((F->mszip_flags & 2) && H[f].count == 2) pn = mszip_block(F->data, s, e, pl, 0, head);
+                else {
+                    z_stream z;
+                    memset(&z, 0, sizeof z);
+                    deflateInit2(&z, (int)F->wbits, Z_DEFLATED, -15, 8, Z_DEFAULT_STRATEGY);
+                    uint32_t nd = s < 32768 ? s : 32768;
+                    if ((F->mszip_flags & 1) && nd) deflateSetDictionary(&z, F->data + s - nd, nd);
+                    pl[0] = 'C'; pl[1] = 'K';
+                    z.next_in = F->data + s; z.avail_in = e - s; z.next_out = pl + 2; z.avail_out = 70000 - 2;
+                    deflate(&z, Z_FINISH);
+                    pn = 2 + z.total_out;
+                    deflateEnd(&z);
+                }
+                H[f].pay[H[f].count] = pl; H[f].n[H[f].count] = (uint32_t)pn; H[f].un[H[f].count] = e - s; H[f].count++;
+            }
+            free(head);
+        } else if (F->type == T_STORED || F->type == T_MSZIP) {
             int32_t *head = malloc(sizeof(int32_t) << 15);
             for (int i = 0; i < (1 << 15); i++) head[i] = -1;
             for (uint32_t s = 0; s < F->n; s += 32768) {
@@ -251,7 +282,7 @@ static uint8_t *make_cab(const tfolder *fo, int nf, const tfile *fi, int nfi, co
     size_t at = dat;
     for (int f = 0; f < nf; f++) {
         const tfolder *F = &fo[f];
-        unsigned type = F->type == T_STORED ? 0 : F->type == T_MSZIP ? 1 : 3 | F->wbits << 8;
+        unsigned type = F->type == T_STORED ? 0 : F->type == T_MSZIP || F->type == T_MSZIP_ZLIB ? 1 : 3 | F->wbits << 8;
         bu32(&h, (uint32_t)at); bu16(&h, (unsigned)H[f].count); bu16(&h, type);
         for (uint32_t i = 0; i < o->resF; i++) bu8(&h, 0x10 + (unsigned)f + i);
         for (int k = 0; k < H[f].count; k++) at += 8 + o->resD + H[f].n[k];
@@ -287,9 +318,12 @@ static uint8_t *make_cab(const tfolder *fo, int nf, const tfile *fi, int nfi, co
 
 static uint64_t gv(const uint8_t *p, size_t n, size_t *i) { uint64_t v = 0; for (int s = 0; *i < n && s < 64; s += 7) { uint8_t b = p[(*i)++]; v |= (uint64_t)(b & 127) << s; if (!(b & 128)) break; } return v; }
 static int explicit_csums;   /* blocks whose checksum the last record keeps (neither computed nor zero) */
+static int msz_blocks, msz_family;   /* the last record's MSZIP blocks, and those of them that are zlib family units */
+static size_t msz_family_at;         /* (where the last family unit is, for the refusal test) */
 static void rec_methods(const uint8_t *r, size_t rn, int cnt[4])
 {
     explicit_csums = 0;
+    msz_blocks = msz_family = 0;
     if (rn < 32) return;
     const uint8_t *ft = r + rn - 24;
     size_t at = (size_t)((uint64_t)r32(ft) | (uint64_t)r32(ft + 4) << 32), n = r32(ft + 8);
@@ -306,7 +340,18 @@ static void rec_methods(const uint8_t *r, size_t rn, int cnt[4])
         if (!(fl & 4)) for (uint64_t k = 0; k < nb; k++) gv(p, n, &i);
         if (!(fl & 24)) for (uint64_t k = 0; k < nb; k++) { if (p[i++] == 2) { i += 4; explicit_csums++; } }
         if (!(fl & 2)) i += (size_t)(nb * resD);
-        if (m == 1 || m == 3) { gv(p, n, &i); for (uint64_t k = 0; k < nb; k++) gv(p, n, &i); }
+        if (m == 3) { gv(p, n, &i); for (uint64_t k = 0; k < nb; k++) gv(p, n, &i); }
+        if (m == 1) {
+            /* the units: their kind byte first */
+            uint64_t u = gv(p, n, &i);
+            for (uint64_t k = 0; k < nb; k++) {
+                uint64_t sn = gv(p, n, &i);
+                gv(p, n, &i);
+                msz_blocks++;
+                if (u < rn && r[u] == 2) { msz_family++; msz_family_at = (size_t)u; }
+                u += sn;
+            }
+        }
         if (m == 2 || m == 3) i++;
         if (m == 2) { gv(p, n, &i); gv(p, n, &i); }
         if (m == 3) { i++; gv(p, n, &i); gv(p, n, &i); gv(p, n, &i); }
@@ -334,7 +379,7 @@ static const mem *lst_find(const lst *L, const char *p) { for (size_t i = 0; i <
 static char tmpdir[4096];
 static int have_cabextract;
 
-typedef struct rt { size_t record, content; int methods[4], explicit; int ok; lst L; ptest_buf c, r; } rt;
+typedef struct rt { size_t record, content; int methods[4], explicit, mblocks, mfamily; int ok; lst L; ptest_buf c, r; } rt;
 
 static int encode_all(const ptest_buf *c, const ptest_buf *r, const uint8_t *cab, size_t n, int backwards)
 {
@@ -418,6 +463,8 @@ static int roundtrip(const uint8_t *cab, size_t n, const char *label, int cabx, 
     R->record = R->r.n; R->content = R->c.n;
     rec_methods(R->r.p, R->r.n, R->methods);
     R->explicit = explicit_csums;
+    R->mblocks = msz_blocks;
+    R->mfamily = msz_family;
     ptest_mem mc, mr;
     vg_reader rc = ptest_reader(&mc, R->c.p, R->c.n), rr = ptest_reader(&mr, R->r.p, R->r.n);
     if (P->encoded_size(&rc, &rr, err, sizeof err) != n) { fprintf(stderr, "  %s: encoded_size: %s\n", label, err); ok = 0; }
@@ -511,8 +558,8 @@ static void real_cabinets(int fuzz_small)
     const char *dirs = getenv("VGFS_CAB_DIRS");
     if (!dirs || !*dirs) { fprintf(stderr, "real cabinets: VGFS_CAB_DIRS not set, skipped\n"); return; }
     char *ds = strdup(dirs), *save = NULL;
-    int count = 0, same = 0, tokens = 0, mszip = 0, stored = 0, fuzzed[4] = { 0 };
-    size_t tot_cab = 0, tot_rec = 0;
+    int count = 0, same = 0, tokens = 0, mszip = 0, stored = 0, fuzzed[4] = { 0 }, mblocks = 0, mfamily = 0, msz_cabs = 0;
+    size_t tot_cab = 0, tot_rec = 0, msz_cab = 0, msz_rec = 0;
     for (char *d = strtok_r(ds, ":", &save); d; d = strtok_r(NULL, ":", &save)) {
         DIR *D = opendir(d);
         if (!D) { fprintf(stderr, "  no folder %s\n", d); continue; }
@@ -536,8 +583,10 @@ static void real_cabinets(int fuzz_small)
             count++;
             same += R.methods[2]; tokens += R.methods[3]; mszip += R.methods[1]; stored += R.methods[0];
             tot_cab += n; tot_rec += R.record;
-            fprintf(stderr, "  %-44s %10zu bytes -> content %10zu, record %9zu (%.2f%%)  folders: %d stored, %d MSZIP, %d LZX made again, %d LZX tokens  %s\n",
-                    names[q], n, R.content, R.record, 100.0 * (double)R.record / (double)n, R.methods[0], R.methods[1], R.methods[2], R.methods[3], ok ? "ok" : "FAILED");
+            mblocks += R.mblocks; mfamily += R.mfamily;
+            if (R.methods[1] && !R.methods[2] && !R.methods[3]) { msz_cabs++; msz_cab += n; msz_rec += R.record; }
+            fprintf(stderr, "  %-44s %10zu bytes -> content %10zu, record %9zu (%.2f%%)  folders: %d stored, %d MSZIP (%d of %d blocks zlib family), %d LZX made again, %d LZX tokens  %s\n",
+                    names[q], n, R.content, R.record, 100.0 * (double)R.record / (double)n, R.methods[0], R.methods[1], R.mfamily, R.mblocks, R.methods[2], R.methods[3], ok ? "ok" : "FAILED");
             const char *dump = getenv("CAB_DUMP");   /* (a folder to write each record to, to measure them) */
             if (dump && *dump) { char o[8400]; snprintf(o, sizeof o, "%s/%s.rec", dump, names[q]); FILE *fo = fopen(o, "wb"); if (fo) { fwrite(R.r.p, 1, R.r.n, fo); fclose(fo); } }
             /* fuzz two small real ones of each kind: MSZIP, LZX tokens, LZX made again */
@@ -551,6 +600,8 @@ static void real_cabinets(int fuzz_small)
     free(ds);
     fprintf(stderr, "real cabinets: %d, %zu bytes, records %zu bytes (%.2f%%); folders: %d stored, %d MSZIP, %d LZX made again, %d LZX tokens\n",
             count, tot_cab, tot_rec, tot_cab ? 100.0 * (double)tot_rec / (double)tot_cab : 0.0, stored, mszip, same, tokens);
+    fprintf(stderr, "real cabinets, MSZIP: %d of %d blocks the zlib family's; the %d cabinets of MSZIP folders only: %zu bytes, records %zu bytes (%.2f%%)\n",
+            mfamily, mblocks, msz_cabs, msz_cab, msz_rec, msz_cab ? 100.0 * (double)msz_rec / (double)msz_cab : 0.0);
 }
 
 /* ---------------------------------------------------------------------------------------------------------------- */
@@ -626,6 +677,40 @@ int main(void)
         fprintf(stderr, "MSZIP: %zu bytes, record %zu\n", n, R.record);
         rt_free(&R);
         if (fuzz) fuzz_cab(cab, n, fuzz, "MSZIP");
+        free(cab);
+    }
+
+    /* 2b. MSZIP made by zlib: the folder's previous 32 KiB as each block's dictionary (levels 6 and 9), no dictionary
+     *     (level 6, as Wine's cabinet.dll makes it), and a folder whose third block is hand-made among zlib's (it stays
+     *     tokens; the block after it is zlib's again, its dictionary the real bytes before it) */
+    {
+        tfolder fo[4] = { { T_MSZIP_ZLIB, 6, text, N2, 1, 0, 0, 0 }, { T_MSZIP_ZLIB, 9, code, N2, 1, 0, 0, 0 },
+                          { T_MSZIP_ZLIB, 6, mix, N4, 0, 0, 0, 0 }, { T_MSZIP_ZLIB, 6, text, N2, 3, 0, 0, 0 } };
+        tfile fi[4] = { { "text.txt", 0, 0, N2, 0 }, { "code.exe", 1, 0, N2, 0 }, { "mix.bin", 2, 0, N4, 0 }, { "again.txt", 3, 0, N2, 0 } };
+        topts o = { 0 };
+        size_t n;
+        uint8_t *cab = make_cab(fo, 4, fi, 4, &o, &n);
+        rt R;
+        CHECK(roundtrip(cab, n, "MSZIP by zlib", have_cabextract, 64, &R));
+        CHECK(member_is(&R, "text.txt", text, N2) && member_is(&R, "code.exe", code, N2) && member_is(&R, "mix.bin", mix, N4) &&
+              member_is(&R, "again.txt", text, N2));
+        CHECK(R.methods[1] == 4 && R.mblocks == 18 && R.mfamily == 17);
+        fprintf(stderr, "MSZIP by zlib: %zu bytes, record %zu (%d of %d blocks the zlib family's)\n", n, R.record, R.mfamily, R.mblocks);
+        /* a family unit's level changed, its known-answer check left: refused when the encoder opens */
+        {
+            uint8_t *y = malloc(R.r.n);
+            memcpy(y, R.r.p, R.r.n);
+            y[msz_family_at + 1] = (uint8_t)(y[msz_family_at + 1] == 6 ? 5 : 6);
+            ptest_mem mc, mr;
+            vg_reader rc = ptest_reader(&mc, R.c.p, R.c.n), rr = ptest_reader(&mr, y, R.r.n);
+            char err[512] = "";
+            void *E = P->encoder_open(&rc, &rr, err, sizeof err);
+            CHECK(!E && strstr(err, "known-answer") && strstr(err, zlibVersion()));
+            if (E) P->encoder_close(E);
+            free(y);
+        }
+        rt_free(&R);
+        if (fuzz) fuzz_cab(cab, n, fuzz / 3, "MSZIP by zlib");
         free(cab);
     }
 

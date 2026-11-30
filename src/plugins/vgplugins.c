@@ -1,4 +1,4 @@
-/* vgplugins.c - the format plugins built into this build (vgplugin.h). A plugin is added here, in name order. */
+/* vgplugins.c - the format plugins built into this build (vgplugin.h). A plugin is added here, in name order (a name's versions in order). */
 #include "vgplugin.h"
 
 #include <string.h>
@@ -10,6 +10,7 @@ extern const vg_plugin vg_plugin_iso9660;
 extern const vg_plugin vg_plugin_iso9660v2;
 extern const vg_plugin vg_plugin_xdvdfs;
 extern const vg_plugin vg_plugin_zip;
+extern const vg_plugin vg_plugin_zip2;
 
 const vg_plugin *const vg_plugins[] = {
     &vg_plugin_cab,
@@ -19,6 +20,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_iso9660v2,
     &vg_plugin_xdvdfs,
     &vg_plugin_zip,
+    &vg_plugin_zip2,
     NULL
 };
 
