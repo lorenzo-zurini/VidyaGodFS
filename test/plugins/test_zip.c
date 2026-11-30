@@ -1,11 +1,17 @@
-/* test_zip.c - the ZIP plugin, version 1: real archives made by Info-ZIP and 7-Zip round-trip bit for bit, members
- * read back as their files, names follow the stated rules, and hostile archives and records are refused without a
- * crash. Extra arguments are real zips to round-trip too (read only), with their record size reported.
+/* test_zip.c - the ZIP plugin, versions 1 and 2: real archives made by Info-ZIP and 7-Zip round-trip bit for bit,
+ * members read back as their files, names follow the stated rules, and hostile archives and records are refused without
+ * a crash; all of it for each version. Version 2's zlib family besides: streams zlib made (Python's zipfile at every
+ * level, and streams made here with every level, windowBits, memLevel, strategy and flush pattern it supports) become
+ * family units of a few bytes, 7-Zip's stay tokens, and a record whose setting or check does not hold is refused.
+ * Extra arguments are real zips to round-trip too (read only), with both versions' record sizes reported.
  *
- * Needs `zip` and `7z` on PATH. Run it under ASan (VGFS_SANITIZE=ON) for the fuzz loops to mean something.
+ * Needs `zip`, `7z` and python3 on PATH. Run it under ASan (VGFS_SANITIZE=ON) for the fuzz loops to mean something.
  */
 #define _GNU_SOURCE
 #include "ptest.h"
+#include "zfamily.h"
+
+#include <zlib.h>
 
 #include <stdarg.h>
 #include <stdint.h>
@@ -13,6 +19,7 @@
 #include <unistd.h>
 
 static const vg_plugin *P;
+static uint32_t V;               /* P's version */
 static char dir[1024];
 
 static uint64_t rs = 0x9E3779B97F4A7C15ull;
@@ -117,24 +124,75 @@ static int enc_range(void *e, uint64_t at, unsigned char *out, size_t n)
     return r;
 }
 
-/* the compressed bytes of the archive's deflate streams, from the record's index (STREAM_REC entries of 64 bytes) */
+/* What a record's index says about its streams (either version's layout), read here only to report and to aim reads. */
 static uint64_t rd64t(const unsigned char *p) { uint64_t v = 0; for (int i = 7; i >= 0; --i) v = v << 8 | p[i]; return v; }
+typedef struct sinfo { uint64_t data_at, csize, rec_at, rec_n, cp_first, ncp; int kind; } sinfo;
+typedef struct rinfo { sinfo *s; uint64_t ns, ncp, deflated, family, family_csize, family_rec; uint64_t *obit; uint8_t *mode; } rinfo;
 static uint64_t cp_modes[3];
-static uint64_t deflated_bytes(const ptest_buf *record, uint64_t *nstreams, uint64_t *ncp)
+
+static int gv(const unsigned char *p, size_t n, size_t *i, uint64_t *v)
 {
+    *v = 0;
+    for (int s = 0; s < 64; s += 7) { if (*i >= n) return -1; unsigned b = p[(*i)++]; *v |= (uint64_t)(b & 127) << s; if (!(b & 128)) return 0; }
+    return -1;
+}
+
+static void rinfo_free(rinfo *ri) { free(ri->s); free(ri->obit); free(ri->mode); memset(ri, 0, sizeof *ri); }
+
+static int read_rinfo(const ptest_buf *record, rinfo *ri)
+{
+    memset(ri, 0, sizeof *ri);
     memset(cp_modes, 0, sizeof cp_modes);
-    *nstreams = *ncp = 0;
-    /* (a decode that failed leaves no index: a check has already said so) */
-    if (record->n < 48 || memcmp(record->p + record->n - 48, "VGZIPRC1", 8) != 0) return 0;
-    const unsigned char *t = record->p + record->n - 48;
-    uint64_t ns = rd64t(t + 24), at = rd64t(t + 40), sum = 0;
-    if (at + ns * 64 + rd64t(t + 32) * 40 + 48 != record->n) return 0;
-    for (uint64_t i = 0; i < ns; ++i) sum += rd64t(record->p + at + i * 64 + 8);
-    *nstreams = ns;
-    *ncp = rd64t(t + 32);
-    memset(cp_modes, 0, sizeof cp_modes);
-    for (uint64_t i = 0; i < *ncp; ++i) cp_modes[record->p[at + ns * 64 + i * 40 + 32] % 3]++;
-    return sum;
+    if (record->n >= 48 && memcmp(record->p + record->n - 48, "VGZIPRC1", 8) == 0) {
+        const unsigned char *t = record->p + record->n - 48;
+        uint64_t ns = rd64t(t + 24), at = rd64t(t + 40), ncp = rd64t(t + 32);
+        if (at + ns * 64 + ncp * 40 + 48 != record->n) return 0;
+        ri->s = calloc(ns + 1, sizeof *ri->s); ri->obit = calloc(ncp + 1, 8); ri->mode = calloc(ncp + 1, 1);
+        for (uint64_t i = 0; i < ns; ++i) {
+            const unsigned char *S = record->p + at + i * 64;
+            ri->s[i].data_at = rd64t(S); ri->s[i].csize = rd64t(S + 8); ri->s[i].cp_first = rd64t(S + 48); ri->s[i].ncp = rd64t(S + 56);
+            ri->s[i].kind = 1;
+            ri->deflated += ri->s[i].csize;
+        }
+        for (uint64_t k = 0; k < ncp; ++k) {
+            ri->obit[k] = rd64t(record->p + at + ns * 64 + k * 40);
+            ri->mode[k] = record->p[at + ns * 64 + k * 40 + 32];
+            cp_modes[ri->mode[k] % 3]++;
+        }
+        ri->ns = ns; ri->ncp = ncp;
+        return 1;
+    }
+    if (record->n >= 40 && memcmp(record->p + record->n - 40, "VGZIPRC2", 8) == 0) {
+        const unsigned char *t = record->p + record->n - 40;
+        uint64_t at = rd64t(t + 24), n = rd64t(t + 32), ns, data_end = 0, rec_at = 0;
+        if (at + n + 40 != record->n) return 0;
+        const unsigned char *p = record->p + at;
+        size_t i = 0;
+        if (gv(p, n, &i, &ns)) return 0;
+        ri->s = calloc(ns + 1, sizeof *ri->s); ri->obit = calloc(n / 6 + 1, 8); ri->mode = calloc(n / 6 + 1, 1);
+        for (uint64_t k = 0; k < ns; ++k) {
+            sinfo *S = &ri->s[k];
+            uint64_t gap, usize, tail, ncp;
+            if (gv(p, n, &i, &gap) || gv(p, n, &i, &S->csize) || gv(p, n, &i, &usize) || gv(p, n, &i, &tail) || gv(p, n, &i, &S->rec_n) || gv(p, n, &i, &ncp)) return 0;
+            S->data_at = data_end + gap; S->rec_at = rec_at; S->cp_first = ri->ncp; S->ncp = ncp;
+            S->kind = S->rec_at < record->n ? record->p[S->rec_at] : 0;
+            uint64_t ob = 0, d;
+            for (uint64_t j = 0; j < ncp; ++j) {
+                if (gv(p, n, &i, &d)) return 0;
+                ob += d; ri->obit[ri->ncp] = ob;
+                for (int q = 0; q < 3; ++q) if (gv(p, n, &i, &d)) return 0;
+                ri->mode[ri->ncp] = p[i] & 3; i += 2;
+                cp_modes[ri->mode[ri->ncp] % 3]++;
+                ri->ncp++;
+            }
+            ri->deflated += S->csize;
+            if (S->kind == 2) { ri->family++; ri->family_csize += S->csize; ri->family_rec += S->rec_n; }
+            data_end = S->data_at + S->csize; rec_at += S->rec_n;
+        }
+        ri->ns = ns;
+        return 1;
+    }
+    return 0;
 }
 
 /* the whole round trip on one archive: decode, sizes, full encode, sequential and random reads */
@@ -174,16 +232,15 @@ static int round_trip(const char *label, const unsigned char *a, size_t n, ptest
         rnd_ok = enc_range(e, at, piece, k) == VG_OK && memcmp(piece, a + at, k) == 0;
     }
     CHECK(rnd_ok);
-    /* reads that start on a checkpoint's first byte and just before it, each from a fresh encoder and from one that
-     * has just read elsewhere */
+    /* reads that start on a checkpoint's first byte and just before it (and, for a family unit, on its segments' first
+     * bytes), each from a fresh encoder and from one that has just read elsewhere */
     {
-        const unsigned char *t = record->p + record->n - 48;
-        uint64_t ns = rd64t(t + 24), ix = rd64t(t + 40), edge_ok = 1;
-        for (uint64_t si = 0; si < ns && edge_ok; ++si) {
-            const unsigned char *S = record->p + ix + si * 64;
-            uint64_t data_at = rd64t(S), cf = rd64t(S + 48), cc = rd64t(S + 56);
-            for (uint64_t k = cf; k < cf + cc && edge_ok; ++k) {
-                uint64_t at = data_at + rd64t(record->p + ix + ns * 64 + k * 40) / 8;
+        rinfo ri;
+        int edge_ok = read_rinfo(record, &ri);
+        for (uint64_t si = 0; si < ri.ns && edge_ok; ++si) {
+            uint64_t npos = ri.s[si].kind == 2 ? (ri.s[si].csize + VGZ_SEG - 1) / VGZ_SEG : ri.s[si].ncp;
+            for (uint64_t k = 0; k < npos && edge_ok; ++k) {
+                uint64_t at = ri.s[si].data_at + (ri.s[si].kind == 2 ? k * VGZ_SEG : ri.obit[ri.s[si].cp_first + k] / 8);
                 for (int fresh = 0; fresh < 2 && edge_ok; ++fresh) {
                     void *f = fresh ? P->encoder_open(&cr, &rr, err, sizeof err) : e;
                     uint64_t lo = at ? at - 1 : at;
@@ -193,6 +250,7 @@ static int round_trip(const char *label, const unsigned char *a, size_t n, ptest
                 }
             }
         }
+        rinfo_free(&ri);
         CHECK(edge_ok);
         rnd_ok = rnd_ok && edge_ok;
     }
@@ -296,10 +354,22 @@ static void tool_archive(const char *label, const char *cmd, int links, const ch
     if (strcmp(label, "stream") == 0) CHECK(a.n > 8 && (a.p[6] & 8));
     if (strcmp(label, "zip64") == 0) CHECK(memmem(a.p, a.n, "PK\6\6", 4) && memmem(a.p, a.n, "PK\6\7", 4));
     if (round_trip(label, a.p, a.n, &content, &record, 300)) {
-        uint64_t ns, ncp, d = deflated_bytes(&record, &ns, &ncp);
-        fprintf(stderr, "  %-6s %9zu bytes, %llu streams, deflated %llu, record %zu (%.1f%%), checkpoints %llu (%llu/%llu/%llu at block/fixed/dynamic)\n",
-                label, a.n, (unsigned long long)ns, (unsigned long long)d, record.n, d ? 100.0 * record.n / d : 0.0,
-                (unsigned long long)ncp, (unsigned long long)cp_modes[0], (unsigned long long)cp_modes[1], (unsigned long long)cp_modes[2]);
+        rinfo ri;
+        CHECK(read_rinfo(&record, &ri));
+        fprintf(stderr, "  %-6s %9zu bytes, %llu streams (%llu zlib family), deflated %llu, record %zu (%.1f%%), checkpoints %llu (%llu/%llu/%llu at block/fixed/dynamic)\n",
+                label, a.n, (unsigned long long)ri.ns, (unsigned long long)ri.family, (unsigned long long)ri.deflated, record.n,
+                ri.deflated ? 100.0 * record.n / ri.deflated : 0.0, (unsigned long long)ri.ncp, (unsigned long long)cp_modes[0],
+                (unsigned long long)cp_modes[1], (unsigned long long)cp_modes[2]);
+        /* 7-Zip's deflate is its own: no zlib setting makes it, so its streams stay tokens */
+        if (strcmp(label, "7z") == 0) CHECK(ri.family == 0);
+        /* Info-ZIP's zip has its own deflate. At -9 it decides as zlib does at memLevel 9 (its 32 KiB symbol buffer) until
+         * its early block flush (a block every 4096 symbols that look incompressible: zlib's TRUNCATE_BLOCK, not built
+         * into zlib) fires, as it does on mixed.bin; at -1 it parses otherwise than zlib's level 1 but on the zeros. Every
+         * stream here was compared with each zlib setting by brute force (Python's zlib): these are exactly the ones zlib
+         * makes again, and the search finds all of them. */
+        if (V == 2 && strcmp(label, "zip1") == 0) CHECK(ri.family == 1);
+        if (V == 2 && (strcmp(label, "zip9") == 0 || strcmp(label, "zip64") == 0)) CHECK(ri.family == 3);
+        rinfo_free(&ri);
         check_members(label, a.p, a.n, &content, links, prefix);
     }
     free(a.p); free(content.p); free(record.p);
@@ -421,7 +491,7 @@ static void crafted(void)
         free_listing(&l);
         ptest_buf c, r;
         CHECK(round_trip("names", a.p, a.n, &c, &r, 50));
-        CHECK(r.n == 48 && c.n == a.n && memcmp(c.p, a.p, a.n) == 0);   /* stored only: the content is the archive */
+        CHECK(r.n == (V == 1 ? 48u : 41u) && c.n == a.n && memcmp(c.p, a.p, a.n) == 0);   /* stored only: the content is the archive */
         free(a.p); free(c.p); free(r.p);
     }
     /* zip64 fields in the directory, every one of them used, read in their order */
@@ -518,8 +588,9 @@ static void crafted(void)
         zspec e[] = { { "z", 0, 8, 0, 0, 0, w.p, w.n, 1 + 20000u * 258u, -1, 0, 0 } };
         ptest_buf a = mkzip(e, 1, 0, 0), c, r;
         CHECK(round_trip("long fixed block", a.p, a.n, &c, &r, 100));
-        uint64_t ns, ncp;
-        deflated_bytes(&r, &ns, &ncp);
+        rinfo ri;
+        CHECK(read_rinfo(&r, &ri));
+        rinfo_free(&ri);
         CHECK(cp_modes[1] >= 1);
         int zeros = c.n > 5160001;
         for (size_t i = 0; zeros && i < 5160001; ++i) zeros = c.p[30 + 1 + i] == 0;
@@ -680,28 +751,260 @@ static void real_zip(const char *path)
     size_t nm = l.n;
     free_listing(&l);
     if (round_trip(path, a.p, a.n, &content, &record, 200)) {
-        uint64_t ns, ncp, d = deflated_bytes(&record, &ns, &ncp);
+        rinfo ri;
+        CHECK(read_rinfo(&record, &ri));
         const char *base = strrchr(path, '/');
-        fprintf(stderr, "  real: %s\n        %zu bytes, %zu members, %llu streams, deflated %llu, record %zu (%.1f%% of deflated), checkpoints %llu (%llu/%llu/%llu)\n",
-                base ? base + 1 : path, a.n, nm, (unsigned long long)ns, (unsigned long long)d, record.n,
-                d ? 100.0 * record.n / d : 0.0, (unsigned long long)ncp, (unsigned long long)cp_modes[0],
+        fprintf(stderr, "  real (ZIP %u): %s\n        %zu bytes, %zu members, %llu streams (%llu zlib family: %llu deflated bytes in %llu record bytes), "
+                "deflated %llu, record %zu (%.2f%% of deflated), checkpoints %llu (%llu/%llu/%llu)\n",
+                V, base ? base + 1 : path, a.n, nm, (unsigned long long)ri.ns, (unsigned long long)ri.family,
+                (unsigned long long)ri.family_csize, (unsigned long long)ri.family_rec, (unsigned long long)ri.deflated, record.n,
+                ri.deflated ? 100.0 * record.n / ri.deflated : 0.0, (unsigned long long)ri.ncp, (unsigned long long)cp_modes[0],
                 (unsigned long long)cp_modes[1], (unsigned long long)cp_modes[2]);
+        rinfo_free(&ri);
     }
     free(a.p); free(content.p); free(record.p);
 }
 
-int main(int argc, char **argv)
-{
-    P = vg_plugin_find("ZIP", 1);
-    CHECK(P != NULL);
-    if (!P) return PTEST_DONE();
-    const char *tmp = getenv("TMPDIR");
-    snprintf(dir, sizeof dir, "%s/vgfs_ptest_zip.XXXXXX", tmp && *tmp ? tmp : "/tmp");
-    if (!mkdtemp(dir)) { perror(dir); return 2; }
-    make_sources();
+/* ---- the zlib family (version 2) ---------------------------------------------------------------------------------- */
 
+/* A stream made with zlib here the way a program would make it: input in chunks of `chunk` bytes (never the plugin's
+ * 64 KiB pieces), a flush after every `every` bytes when flush is not Z_NO_FLUSH (and at the end too with flush_end),
+ * then Z_FINISH. */
+static size_t zmake(const unsigned char *in, size_t n, int level, int wbits, int mem, int strat, int flush, size_t every,
+                    int flush_end, const unsigned char *dict, size_t ndict, size_t chunk, unsigned char *out, size_t cap)
+{
+    z_stream z;
+    memset(&z, 0, sizeof z);
+    if (deflateInit2(&z, level, Z_DEFLATED, -wbits, mem, strat) != Z_OK) return 0;
+    if (dict && deflateSetDictionary(&z, dict, (uInt)ndict) != Z_OK) return 0;
+    z.next_out = out;
+    z.avail_out = (uInt)cap;
+    size_t at = 0;
+    while (at < n) {
+        size_t k = chunk;
+        if (flush != Z_NO_FLUSH) { size_t nf = (at / every + 1) * every - at; if (nf < k) k = nf; }
+        if (k > n - at) k = n - at;
+        z.next_in = (Bytef *)(in + at);
+        z.avail_in = (uInt)k;
+        at += k;
+        int f = flush != Z_NO_FLUSH && at % every == 0 && (at < n || flush_end) ? flush : Z_NO_FLUSH;
+        if (deflate(&z, f) == Z_STREAM_ERROR || z.avail_in) { deflateEnd(&z); return 0; }
+    }
+    z.next_in = NULL;
+    z.avail_in = 0;
+    int rc;
+    while ((rc = deflate(&z, Z_FINISH)) == Z_OK) {}
+    size_t o = rc == Z_STREAM_END ? z.total_out : 0;
+    deflateEnd(&z);
+    return o;
+}
+
+/* data with a little of everything: words, noise, runs, copies from far back */
+static void gen_mix(unsigned char *p, size_t n, uint64_t seed)
+{
+    static const char *const w[] = { "zlib ", "family ", "the ", "record ", "of ", "a ", "stream ", "\n", "level ", "window " };
+    uint64_t x = seed;
+    for (size_t i = 0; i < n;) {
+        x ^= x << 13; x ^= x >> 7; x ^= x << 17;
+        unsigned r = (unsigned)(x % 100);
+        if (r < 4 && i > 40000) { size_t b = 1000 + (size_t)(x >> 20) % 30000, L = 10 + (size_t)(x >> 40) % 200; for (size_t k = 0; k < L && i < n; k++, i++) p[i] = p[i - b]; }
+        else if (r < 9) { size_t L = 1 + (size_t)(x >> 30) % 90; for (size_t k = 0; k < L && i < n; k++, i++) { x ^= x << 13; x ^= x >> 7; x ^= x << 17; p[i] = (unsigned char)(x >> 24); } }
+        else if (r < 11) { size_t L = 3 + (size_t)(x >> 30) % 300; for (size_t k = 0; k < L && i < n; k++, i++) p[i] = (unsigned char)(x >> 50); }
+        else for (const char *s = w[(x >> 33) % 10]; *s && i < n; s++) p[i++] = (unsigned char)*s;
+    }
+}
+
+typedef struct zcase { const char *what; int level, wbits, mem, strat, flush; size_t every; int flush_end, data; } zcase;
+
+static void family_cases(void)
+{
+    /* data 0: 220 KB of everything (several blocks); 1: 3000 bytes; 2: 40 bytes; 3: 15000 bytes; 4: nothing; 5: 200000
+     * bytes; 6: 60000 bytes that begin with 3000 of noise holding a few short repeats (zlib keeps a try of its first 2 KiB
+     * as a stored block, while the stream's first block, mostly text, is dynamic: the tries must not read the stored
+     * block as having no matches) */
+    static const size_t DN[7] = { 220000, 3000, 40, 15000, 0, 200000, 60000 };
+    unsigned char *data[7];
+    for (int i = 0; i < 7; i++) { data[i] = malloc(DN[i] + 1); gen_mix(data[i], DN[i], 0x1234567ull * (uint64_t)(i + 1)); }
+    {
+        uint64_t x = 0xABCDEF12345ull;
+        for (size_t i = 0; i < 3000; i++) { x ^= x << 13; x ^= x >> 7; x ^= x << 17; data[6][i] = (unsigned char)(x >> 24); }
+        for (size_t i = 300; i + 6 < 3000; i += 150) memcpy(data[6] + i, data[6] + i - 290, 6);
+    }
+    static const zcase C[] = {
+        { "level 1", 1, 15, 8, 0, 0, 0, 0, 0 }, { "level 2", 2, 15, 8, 0, 0, 0, 0, 0 }, { "level 3", 3, 15, 8, 0, 0, 0, 0, 0 },
+        { "level 4", 4, 15, 8, 0, 0, 0, 0, 0 }, { "level 5", 5, 15, 8, 0, 0, 0, 0, 0 }, { "level 6", 6, 15, 8, 0, 0, 0, 0, 0 },
+        { "level 7", 7, 15, 8, 0, 0, 0, 0, 0 }, { "level 8", 8, 15, 8, 0, 0, 0, 0, 0 }, { "level 9", 9, 15, 8, 0, 0, 0, 0, 0 },
+        { "windowBits 9", 6, 9, 8, 0, 0, 0, 0, 0 }, { "windowBits 10", 6, 10, 8, 0, 0, 0, 0, 0 }, { "windowBits 11", 6, 11, 8, 0, 0, 0, 0, 0 },
+        { "windowBits 12", 6, 12, 8, 0, 0, 0, 0, 0 }, { "windowBits 13", 6, 13, 8, 0, 0, 0, 0, 0 }, { "windowBits 14", 9, 14, 8, 0, 0, 0, 0, 0 },
+        { "memLevel 1", 6, 15, 1, 0, 0, 0, 0, 0 }, { "memLevel 2", 6, 15, 2, 0, 0, 0, 0, 0 }, { "memLevel 3", 6, 15, 3, 0, 0, 0, 0, 0 },
+        { "memLevel 4", 6, 15, 4, 0, 0, 0, 0, 0 }, { "memLevel 5", 6, 15, 5, 0, 0, 0, 0, 0 }, { "memLevel 6", 6, 15, 6, 0, 0, 0, 0, 0 },
+        { "memLevel 7", 6, 15, 7, 0, 0, 0, 0, 0 }, { "memLevel 9", 6, 15, 9, 0, 0, 0, 0, 0 },
+        { "level 9 memLevel 9", 9, 15, 9, 0, 0, 0, 0, 0 }, { "level 1 memLevel 9", 1, 15, 9, 0, 0, 0, 0, 0 },
+        { "filtered", 6, 15, 8, Z_FILTERED, 0, 0, 0, 0 }, { "Huffman only", 6, 15, 8, Z_HUFFMAN_ONLY, 0, 0, 0, 0 },
+        { "RLE", 6, 15, 8, Z_RLE, 0, 0, 0, 0 }, { "fixed", 6, 15, 8, Z_FIXED, 0, 0, 0, 0 }, { "filtered level 9 windowBits 12", 9, 12, 7, Z_FILTERED, 0, 0, 0, 0 },
+        { "sync every 20000", 6, 15, 8, 0, Z_SYNC_FLUSH, 20000, 0, 0 }, { "full every 30000", 6, 15, 8, 0, Z_FULL_FLUSH, 30000, 0, 0 },
+        { "sync every 65536", 9, 15, 8, 0, Z_SYNC_FLUSH, 65536, 0, 0 }, { "full every 131072", 1, 15, 8, 0, Z_FULL_FLUSH, 131072, 0, 0 },
+        { "sync every 25000, the end too", 6, 15, 8, 0, Z_SYNC_FLUSH, 25000, 1, 5 },
+        { "small", 6, 15, 8, 0, 0, 0, 0, 1 }, { "small windowBits 10", 6, 10, 8, 0, 0, 0, 0, 1 }, { "tiny", 6, 15, 8, 0, 0, 0, 0, 2 },
+        { "15000 bytes level 9", 9, 15, 8, 0, 0, 0, 0, 3 }, { "empty", 6, 15, 8, 0, 0, 0, 0, 4 }, { "200000 bytes memLevel 3", 3, 15, 3, 0, 0, 0, 0, 5 },
+        { "noise first", 6, 15, 8, 0, 0, 0, 0, 6 }, { "noise first, level 9", 9, 15, 9, 0, 0, 0, 0, 6 },
+    };
+    const int NC = (int)(sizeof C / sizeof *C);
+    zspec e[64];
+    unsigned char *streams[64];
+    char names[64][16];
+    for (int i = 0; i < NC; i++) {
+        size_t n = DN[C[i].data], cap = n + n / 8 + 4096;
+        streams[i] = malloc(cap);
+        size_t sn = zmake(data[C[i].data], n, C[i].level, C[i].wbits, C[i].mem, C[i].strat, C[i].flush, C[i].every, C[i].flush_end,
+                          NULL, 0, 7919, streams[i], cap);
+        CHECK(sn > 0);
+        snprintf(names[i], sizeof names[i], "s%02d", i);
+        zspec z = { names[i], 0, 8, 0, 0, 0, streams[i], sn, n, -1, 0, 0 };
+        e[i] = z;
+    }
+    ptest_buf a = mkzip(e, NC, 0, 0), c, r;
+    CHECK(round_trip("zlib settings", a.p, a.n, &c, &r, 400));
+    rinfo ri;
+    CHECK(read_rinfo(&r, &ri));
+    for (uint64_t i = 0; i < ri.ns; i++) {
+        /* streams are in archive order, which is the cases' order */
+        int fam = ri.s[i].kind == 2;
+        CHECK(fam);
+        if (!fam) fprintf(stderr, "  zlib settings: \"%s\" was not found\n", C[i].what);
+    }
+    fprintf(stderr, "  zlib settings: %d streams (%llu found by the family), deflated %llu, record %zu\n", NC,
+            (unsigned long long)ri.family, (unsigned long long)ri.deflated, r.n);
+    rinfo_free(&ri);
+    free(a.p); free(c.p); free(r.p);
+    for (int i = 0; i < NC; i++) free(streams[i]);
+    for (int i = 0; i < 7; i++) free(data[i]);
+}
+
+/* a family unit's record bytes, found from the index; changes to them are refused at open or at encode, never wrong bytes */
+static void family_refusals(void)
+{
+    size_t n = 1500000, cap = n + 65536;   /* (several segments) */
+    unsigned char *d = malloc(n), *s = malloc(cap);
+    gen_mix(d, n, 77);
+    size_t sn = zmake(d, n, 6, 15, 8, 0, Z_NO_FLUSH, 0, 0, NULL, 0, 4096, s, cap);
+    zspec e[] = { { "f", 0, 8, 0, 0, 0, s, sn, n, -1, 0, 0 } };
+    ptest_buf a = mkzip(e, 1, 0, 0), c, r;
+    char err[512] = "";
+    CHECK(do_decode(a.p, a.n, &c, &r, err) == VG_OK);
+    rinfo ri;
+    CHECK(read_rinfo(&r, &ri) && ri.ns == 1 && ri.s[0].kind == 2);
+    size_t u = (size_t)(ri.ns ? ri.s[0].rec_at : 0);   /* [2][level][wbits][memLevel][strategy][flags][KAT][sizes][CRCs] */
+    unsigned char *y = malloc(r.n), *out = malloc(a.n);
+    ptest_mem cm, rm;
+    vg_reader cr = ptest_reader(&cm, c.p, c.n), rr = ptest_reader(&rm, y, r.n);
+    /* the record as made opens and encodes */
+    memcpy(y, r.p, r.n);
+    void *E = P->encoder_open(&cr, &rr, err, sizeof err);
+    CHECK(E && P->encode(E, 0, out, a.n, err, sizeof err) == VG_OK && memcmp(out, a.p, a.n) == 0);
+    if (E) P->encoder_close(E);
+    /* another level, the check left as it was: the known-answer check refuses it at open */
+    memcpy(y, r.p, r.n);
+    y[u + 1] = 5;
+    E = P->encoder_open(&cr, &rr, err, sizeof err);
+    CHECK(!E && strstr(err, "known-answer") && strstr(err, zlibVersion()));
+    if (E) P->encoder_close(E);
+    /* another level with its own right check: it opens, but its stream's segment CRCs refuse it at encode */
+    vgz_setting st = { 5, 15, 8, 0, 0, 0, 0, 0 };
+    uint32_t kat = 0;
+    CHECK(vgz_kat(&st, &kat) == VG_OK);
+    y[u + 6] = (unsigned char)kat; y[u + 7] = (unsigned char)(kat >> 8); y[u + 8] = (unsigned char)(kat >> 16); y[u + 9] = (unsigned char)(kat >> 24);
+    E = P->encoder_open(&cr, &rr, err, sizeof err);
+    CHECK(E != NULL);
+    if (E) {
+        err[0] = 0;
+        int rc = P->encode(E, 0, out, a.n, err, sizeof err);
+        CHECK(rc == VG_ERR && strstr(err, "other bytes"));
+        P->encoder_close(E);
+    }
+    /* a known-answer check another zlib gave (one bit off): refused at open, both checks and this zlib named */
+    memcpy(y, r.p, r.n);
+    y[u + 6] ^= 1;
+    E = P->encoder_open(&cr, &rr, err, sizeof err);
+    CHECK(!E && strstr(err, "known-answer") && strstr(err, VGZ_ZLIB_CHECKED));
+    if (E) P->encoder_close(E);
+    /* a segment's CRC one bit off: the bytes of that segment are refused, the others still read */
+    memcpy(y, r.p, r.n);
+    {
+        size_t i = u + 10;
+        while (y[i] & 0x80) i++;
+        i++;
+        while (y[i] & 0x80) i++;
+        i++;                                   /* past the content and stream sizes: the first CRC */
+        y[i + 4] ^= 0x10;                      /* the second segment's */
+    }
+    E = P->encoder_open(&cr, &rr, err, sizeof err);
+    CHECK(E != NULL);
+    if (E) {
+        uint64_t s0 = ri.s[0].data_at;
+        CHECK(P->encode(E, s0 + 10, out, 100, err, sizeof err) == VG_OK && memcmp(out, a.p + s0 + 10, 100) == 0);
+        CHECK(P->encode(E, s0 + VGZ_SEG + 10, out, 100, err, sizeof err) == VG_ERR && strstr(err, "other bytes"));
+        CHECK(P->encode(E, s0 + 10, out, 100, err, sizeof err) == VG_OK && memcmp(out, a.p + s0 + 10, 100) == 0);
+        P->encoder_close(E);
+    }
+    /* a unit of a kind this build does not know */
+    memcpy(y, r.p, r.n);
+    y[u] = 7;
+    E = P->encoder_open(&cr, &rr, err, sizeof err);
+    CHECK(!E && strstr(err, "kind 7"));
+    if (E) P->encoder_close(E);
+    rinfo_free(&ri);
+    free(y); free(out); free(a.p); free(c.p); free(r.p); free(d); free(s);
+}
+
+/* one stream far longer than a segment and the checkpoint spacing: random reads everywhere, forwards and backwards */
+static void family_big(void)
+{
+    size_t n = 26u << 20, cap = n + (1u << 20);
+    unsigned char *d = malloc(n), *s = malloc(cap);
+    gen_mix(d, n, 99);
+    size_t sn = zmake(d, n, 6, 15, 8, 0, Z_NO_FLUSH, 0, 0, NULL, 0, 65000, s, cap);
+    zspec e[] = { { "big", 0, 8, 0, 0, 0, s, sn, n, -1, 0, 0 } };
+    ptest_buf a = mkzip(e, 1, 0, 0), c, r;
+    CHECK(round_trip("big family stream", a.p, a.n, &c, &r, 120));
+    rinfo ri;
+    CHECK(read_rinfo(&r, &ri) && ri.ns == 1 && ri.family == 1);
+    fprintf(stderr, "  big family stream: %zu content bytes, deflated %zu, record %zu\n", n, sn, r.n);
+    rinfo_free(&ri);
+    free(a.p); free(c.p); free(r.p); free(d); free(s);
+}
+
+/* Python's zipfile (zlib, memLevel 8) at every level: every stream is the family's */
+static void family_python(void)
+{
+    for (int lv = 1; lv <= 9; lv++) {
+        char label[32], cmd[1024];
+        snprintf(label, sizeof label, "python%d", lv);
+        snprintf(cmd, sizeof cmd, "python3 -I -c 'import os,sys,zipfile; z=zipfile.ZipFile(sys.argv[1],\"w\",zipfile.ZIP_DEFLATED,compresslevel=%d); "
+                 "[z.write(os.path.join(d,f)) for d,_,fs in sorted(os.walk(sys.argv[2])) for f in sorted(fs)]; z.close()'", lv);
+        char zpath[2048];
+        snprintf(zpath, sizeof zpath, "%s/%s.zip", dir, label);
+        unlink(zpath);
+        if (sh("cd '%s/src' && %s '%s' . >/dev/null", dir, cmd, zpath)) { CHECK(0); continue; }
+        ptest_buf a = readall(zpath), c, r;
+        if (!a.p) { CHECK(0); continue; }
+        CHECK(round_trip(label, a.p, a.n, &c, &r, 60));
+        rinfo ri;
+        CHECK(read_rinfo(&r, &ri));
+        CHECK(ri.family == ri.ns);
+        fprintf(stderr, "  %-8s %zu bytes, %llu streams (%llu zlib family), deflated %llu, record %zu (%.3f%%)\n", label, a.n,
+                (unsigned long long)ri.ns, (unsigned long long)ri.family, (unsigned long long)ri.deflated, r.n,
+                ri.deflated ? 100.0 * r.n / ri.deflated : 0.0);
+        rinfo_free(&ri);
+        free(a.p); free(c.p); free(r.p);
+    }
+}
+
+static void suite(void)
+{
     tool_archive("zip0", "zip -q -0 -r -y", 1, "");
     tool_archive("zip1", "zip -q -1 -r -y", 1, "");
+    tool_archive("zip6", "zip -q -6 -r -y", 1, "");
     tool_archive("zip9", "zip -q -9 -r -y", 1, "");
     tool_archive("zip64", "zip -q -9 -fz -r -y", 1, "");
     tool_archive("7z", "7z a -tzip -mx9 -snl", 1, "");
@@ -726,14 +1029,41 @@ int main(int argc, char **argv)
         if (a.p) check_members("sfx", a.p, a.n, &c, 1, "");
         free(a.p); free(c.p); free(r.p);
     }
+    /* a small archive for the fuzz loop: Info-ZIP's streams (the family's in version 2), 7-Zip's (tokens), a stored one */
     {
         char zpath[2048];
         snprintf(zpath, sizeof zpath, "%s/fz.zip", dir);
-        sh("cd '%s/src' && zip -q -9 -y '%s' sub/dir/small.c sub/link empty && head -c 6000 text.txt > t6 && zip -q -9 '%s' t6 && "
-           "head -c 3000 random.bin > r3 && zip -q -6 '%s' r3", dir, zpath, zpath, zpath);
+        unlink(zpath);
+        sh("mkdir -p '%s/fz' && cd '%s/src' && head -c 6000 text.txt > ../fz/t6 && head -c 3000 random.bin > ../fz/r3 && "
+           "head -c 9000 mixed.bin > ../fz/m9 && zip -q -9 -y '%s' sub/dir/small.c sub/link empty && cd ../fz && zip -q -9 '%s' t6 && "
+           "zip -q -6 '%s' r3 && 7z a -tzip -mx9 '%s' m9 >/dev/null", dir, dir, zpath, zpath, zpath, zpath);
         fuzz(zpath, getenv("ZIP_FUZZ_ROUNDS") ? atoi(getenv("ZIP_FUZZ_ROUNDS")) : 3000);
     }
-    for (int i = 1; i < argc; ++i) real_zip(argv[i]);
-    sh("rm -rf '%s'", dir);
+}
+
+int main(int argc, char **argv)
+{
+    const char *tmp = getenv("TMPDIR");
+    snprintf(dir, sizeof dir, "%s/vgfs_ptest_zip.XXXXXX", tmp && *tmp ? tmp : "/tmp");
+    if (!mkdtemp(dir)) { perror(dir); return 2; }
+    make_sources();
+    fprintf(stderr, "zlib %s (the family was checked with %s)\n", zlibVersion(), VGZ_ZLIB_CHECKED);
+    for (V = 1; V <= 2 && !getenv("ZIP_ONLY_FAMILY"); ++V) {
+        P = vg_plugin_find("ZIP", V);
+        CHECK(P != NULL && P->version == V);
+        if (!P) return PTEST_DONE();
+        fprintf(stderr, "ZIP %u\n", V);
+        suite();
+    }
+    V = 2;
+    P = vg_plugin_find("ZIP", 2);
+    fprintf(stderr, "ZIP 2: the zlib family\n");
+    family_python();
+    family_cases();
+    family_refusals();
+    if (!getenv("ZIP_NO_BIG")) family_big();
+    for (int i = 1; i < argc; ++i)
+        for (V = 1; V <= 2; ++V) { P = vg_plugin_find("ZIP", V); real_zip(argv[i]); }
+    if (!getenv("ZIP_KEEP")) sh("rm -rf '%s'", dir);
     return PTEST_DONE();
 }

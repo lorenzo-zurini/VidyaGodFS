@@ -1,8 +1,9 @@
 /* deflate.h - deflate streams (RFC 1951) as CONTENT + RECORD and back, for the format plugins that hold them.
  *
- * The ZIP plugin uses it for its DEFLATED members. It lives apart from zip.c because a cabinet's MSZIP blocks are deflate
- * streams too (each one's distances may reach into the block before it, which is what `history` is for), so the CAB
- * plugin can share the same decoder, record and encoder instead of keeping a second copy.
+ * The ZIP plugin uses it for its DEFLATED members, and the CAB plugin for its MSZIP blocks (each one's distances may reach
+ * into the block before it: `history` is what they may reach, and `window` gives back the last 32 KiB for the next one),
+ * so both share one decoder, record and encoder. ZIP 1 keeps a stream's token record as below; ZIP 2 and CAB keep each
+ * stream as a UNIT (further down): the token record, or the zlib family's setting (zfamily.h) when zlib makes it again.
  *
  * What a stream becomes:
  *   - its inflated bytes, written to the content;
@@ -58,6 +59,32 @@ typedef struct vgd_checkpoint {
 
 typedef int (*vgd_checkpoint_fn)(void *user, const vgd_checkpoint *cp);
 
+/* What decode can note about a stream as it reads it: what the zlib family's search (zfamily.h) needs to know before it
+ * tries a setting. Content offsets are counted from the stream's first inflated byte. */
+#define VGD_SURVEY_MATCHES 8192
+typedef struct vgd_match { uint32_t pos, len, dist; } vgd_match;
+typedef struct vgd_survey {
+    uint64_t upto;            /* in: the matches that start below this content offset are listed in m */
+    vgd_match m[VGD_SURVEY_MATCHES];
+    size_t nm;
+    int overflow;             /* more matches below upto than m has room for */
+    uint64_t nmatch;          /* every match of the stream */
+    uint32_t maxdist;
+    int reaches_back;         /* a match reaches before the stream's first byte, into its history */
+    int dist1_only;           /* every match has distance 1 (also when there is none) */
+    int any_fixed, any_dynamic, any_stored;
+    uint64_t blocks;
+    int first_type, first_final;
+    uint64_t first_syms;      /* the first block's literals and matches (a stored block: its LEN) */
+    uint64_t max_syms;        /* the most literals and matches any fixed or dynamic block has */
+    uint64_t first_stored;    /* the content offset where the first stored block begins (UINT64_MAX: there is none);
+                                 a stored block's tokens are not known, so matches are listed only below it */
+    uint64_t first_end;       /* the content offset where the first block ends */
+    uint64_t sync[2];         /* where the first two empty stored blocks that are not the last block are */
+    uint64_t nsync, last_sync;
+    int bad_pad;              /* a padding bit (a stored block's, or the last block's) is not zero */
+} vgd_survey;
+
 typedef struct vgd_decode_args {
     const vg_reader *container;
     uint64_t at, n;                    /* the stream starts at byte `at` and may use up to n bytes (it may end before) */
@@ -69,6 +96,10 @@ typedef struct vgd_decode_args {
     uint64_t record_at;                /* record bytes already written before this stream */
     vgd_checkpoint_fn checkpoint;      /* every checkpoint (the first at the stream's start), or NULL */
     void *user;
+    vgd_survey *survey;                /* NULL, or filled in as the stream is read */
+    unsigned char *window;             /* NULL, or room for 32768 bytes: after the stream, the last bytes of the history
+                                          and the output together (the next MSZIP block's history) */
+    size_t *nwindow;                   /* how many of those there are (all 32768 once that many have passed) */
 } vgd_decode_args;
 
 typedef struct vgd_decode_result {
@@ -93,6 +124,75 @@ int vgd_cursor_seek(vgd_cursor *c, const vg_reader *content, uint64_t content_at
 uint64_t vgd_cursor_from(const vgd_cursor *c);
 /* Output bytes [off, off + n) of the stream, off >= vgd_cursor_from. */
 int vgd_cursor_read(vgd_cursor *c, uint64_t off, void *buf, size_t n, char *err, size_t errlen);
+
+/* ---- UNITS: a stream and the bytes after it, as one piece of a record ---------------------------------------------
+ *
+ * The plugins that came after ZIP 1 (ZIP 2, CAB) keep each deflate stream as a UNIT. A unit covers a RANGE of the
+ * container: a stream from its first byte, then whatever bytes the range holds after the stream's end (its TAIL: a ZIP
+ * member's compressed size or an MSZIP payload may hold some), kept as they are. Its first record byte says what it is:
+ *
+ *   1  VGU_TOKENS  the stream's token record as above (vgd_decode, its bits from the next record byte), then the tail;
+ *   2  VGU_FAMILY  the stream as zlib's deflate makes it from its content (zfamily.h: a setting, a check of this build's
+ *                  zlib, the stream's sizes and a CRC-32 of every 256 KiB of it), then the tail.
+ *
+ * So token units and family units sit side by side in one record, and a later kind can join them. Decode tries the
+ * family first when it is given a search (zfamily.h), and falls back to tokens when no setting gives the stream bit for
+ * bit. The container keeps, per unit, where its record bytes are, its range's size and its stream's size (the tail is
+ * the difference), and a token unit's checkpoints. */
+enum { VGU_TOKENS = 1, VGU_FAMILY = 2 };
+
+typedef struct vgz_search vgz_search;   /* zfamily.h */
+
+typedef struct vgu_decode_args {
+    const vg_reader *container;
+    uint64_t at, n;                    /* the range: the stream from `at`, its tail up to at + n */
+    uint64_t max_out;                  /* refused when the stream inflates to more than this */
+    const unsigned char *history;      /* the bytes before the stream its distances may reach (MSZIP), or NULL */
+    size_t nhistory;
+    vg_writer *content, *record;       /* the stream's inflated bytes; the unit */
+    uint64_t record_at;                /* record bytes already written before the unit */
+    vgd_checkpoint_fn checkpoint;      /* a token unit's checkpoints (the first at its stream's start), or NULL */
+    void *user;
+    vgz_search *search;                /* the zlib family's search over one decode's streams, or NULL: tokens only */
+    unsigned char *window;             /* as vgd_decode_args's */
+    size_t *nwindow;
+} vgu_decode_args;
+
+typedef struct vgu_decode_result {
+    uint64_t used;                     /* the stream's bytes (the range's other n - used are the tail) */
+    uint64_t produced;                 /* inflated bytes */
+    uint64_t record_end;               /* record_at plus the unit's bytes */
+    int kind;                          /* VGU_TOKENS or VGU_FAMILY */
+} vgu_decode_result;
+
+/* Decodes one unit. Refused unless its encoder gives the range back bit for bit (a token unit is checked as vgd_decode
+ * checks it; a family unit is the stream zlib made again from the content, compared byte for byte). */
+int vgu_decode(const vgu_decode_args *a, vgu_decode_result *res, char *err, size_t errlen);
+
+/* Where a unit is, for an encoder. */
+typedef struct vgu_unit {
+    uint64_t rec_at, rec_end;          /* the unit's record bytes */
+    uint64_t content_at, content_n;    /* the stream's inflated bytes in the content */
+    uint64_t hist_n;                   /* content bytes just before content_at that are its history (MSZIP), or 0 */
+    uint64_t n, used;                  /* the range's bytes, and its stream's (n - used: the tail) */
+    const vgd_checkpoint *cp;          /* a token unit's checkpoints (they must outlive the cursor's use of the unit), */
+    size_t ncp;                        /* or NULL: the stream's start only */
+} vgu_unit;
+
+/* An encoder over units. It keeps a token cursor, a family cursor (zfamily.h: a deflate state, up to 16 copies of it as
+ * checkpoints and a 256 KiB segment, under 8 MiB together) and the zlib checks already made. */
+typedef struct vgu_cursor vgu_cursor;
+
+vgu_cursor *vgu_cursor_new(void);
+void vgu_cursor_free(vgu_cursor *c);
+/* What an encoder checks when it opens, for each unit: a family unit's setting is one this build's zlib makes the same
+ * bytes with (zfamily.h: its known-answer check), its fields consistent; a token unit needs nothing here. */
+int vgu_check(vgu_cursor *c, const vg_reader *record, uint64_t rec_at, uint64_t rec_end, char *err, size_t errlen);
+/* Starts the cursor on a unit (the readers outlive it); then any range of it reads, in any order. */
+int vgu_cursor_open(vgu_cursor *c, const vg_reader *content, const vg_reader *record, const vgu_unit *u,
+                    char *err, size_t errlen);
+/* Bytes [off, off + n) of the open unit's range. */
+int vgu_cursor_read(vgu_cursor *c, uint64_t off, void *buf, size_t n, char *err, size_t errlen);
 
 #ifdef __cplusplus
 }

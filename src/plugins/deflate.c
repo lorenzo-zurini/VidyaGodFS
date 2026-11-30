@@ -9,6 +9,7 @@
  * header with the same function, a header is checked the same way when it is read from a stream and from a record.
  */
 #include "deflate.h"
+#include "zfamily.h"
 
 #include <stdarg.h>
 #include <stdio.h>
@@ -595,6 +596,8 @@ typedef struct dec {
     unsigned char win[WIN];   /* the history ring */
     uint64_t wpos, produced, nhist;
     vgd_checkpoint A;         /* where the current run began */
+    vgd_survey *sv;           /* (vgd_decode_args.survey) */
+    uint64_t bsyms;           /* the current block's literals and matches so far, for the survey */
     int mode, final;
     huff lit, dist, cl, flit, fdist;
     vgd_cursor *cur;
@@ -782,8 +785,16 @@ static int dec_stream(dec *d)
         d->final = (int)bi_get(in, 1, R);
         int type = (int)bi_get(in, 2, R);
         if (in->err) return dec_fail_in(d, "");
+        vgd_survey *sv = d->sv;
+        if (sv) {
+            sv->blocks++;
+            if (type == 0) sv->any_stored = 1; else if (type == 1) sv->any_fixed = 1; else if (type == 2) sv->any_dynamic = 1;
+            if (sv->blocks == 1) { sv->first_type = type; sv->first_final = d->final; }
+            d->bsyms = 0;
+        }
         if (type == 0) {
-            bi_get(in, (int)((8 - (bi_pos(in) & 7)) & 7), R);
+            if (sv && sv->first_stored == UINT64_MAX) sv->first_stored = d->produced;
+            uint32_t pad = bi_get(in, (int)((8 - (bi_pos(in) & 7)) & 7), R);
             uint32_t len = bi_get(in, 16, R), nlen = bi_get(in, 16, NULL);
             if (in->err) return dec_fail_in(d, "");
             if (nlen != (~len & 0xffff)) return dec_fail_in(d, "a stored block's NLEN is not its LEN's complement");
@@ -791,6 +802,15 @@ static int dec_stream(dec *d)
                 uint32_t b = bi_get(in, 8, NULL);
                 if (in->err) return dec_fail_in(d, "");
                 if (dec_out(d, (unsigned char)b)) return -1;
+            }
+            if (sv) {
+                if (pad) sv->bad_pad = 1;
+                if (sv->blocks == 1) { sv->first_syms = len; sv->first_end = d->produced; }
+                if (len == 0 && !d->final) {
+                    if (sv->nsync < 2) sv->sync[sv->nsync] = d->produced;
+                    sv->nsync++;
+                    sv->last_sync = d->produced;
+                }
             }
             continue;
         }
@@ -818,11 +838,18 @@ static int dec_stream(dec *d)
             in->nacc -= clen;
             if (s < 256) {
                 if (R) bo_put(R, 0, 1);
+                if (sv) d->bsyms++;
                 if (dec_out(d, (unsigned char)s)) return -1;
                 continue;
             }
             if (R) { bo_put(R, 1, 1); bo_put(R, code, clen); }
-            if (s == 256) break;
+            if (s == 256) {
+                if (sv) {
+                    if (sv->blocks == 1) { sv->first_syms = d->bsyms; sv->first_end = d->produced; }
+                    if (d->bsyms > sv->max_syms) sv->max_syms = d->bsyms;
+                }
+                break;
+            }
             if (s > 285) return dec_fail_in(d, "length code 286 or 287 is not deflate");
             uint32_t len = LBASE[s - 257] + bi_get(in, LEXT[s - 257], R);
             int ds = bi_sym(in, D, R);
@@ -832,12 +859,24 @@ static int dec_stream(dec *d)
             if (in->err) return dec_fail_in(d, "");
             uint64_t reach = d->nhist + d->produced;
             if (dist > reach || dist > WIN) return dec_fail_in(d, "a distance reaches before the stream's start");
+            if (sv) {
+                d->bsyms++;
+                sv->nmatch++;
+                if (dist > sv->maxdist) sv->maxdist = dist;
+                if (dist != 1) sv->dist1_only = 0;
+                if (dist > d->produced) sv->reaches_back = 1;
+                if (d->produced < sv->upto) {
+                    if (sv->nm < VGD_SURVEY_MATCHES) { vgd_match *m = &sv->m[sv->nm++]; m->pos = (uint32_t)d->produced; m->len = len; m->dist = dist; }
+                    else sv->overflow = 1;
+                }
+            }
             for (uint32_t i = 0; i < len; ++i)
                 if (dec_out(d, d->win[(d->wpos - dist) & (WIN - 1)])) return -1;
         }
     } while (!d->final);
-    bi_get(in, (int)((8 - (bi_pos(in) & 7)) & 7), R);
+    uint32_t pad = bi_get(in, (int)((8 - (bi_pos(in) & 7)) & 7), R);
     if (in->err) return dec_fail_in(d, "");
+    if (d->sv && pad) d->sv->bad_pad = 1;
     return 0;
 }
 
@@ -847,6 +886,7 @@ int vgd_decode(const vgd_decode_args *a, vgd_decode_result *res, char *err, size
     dec *d = calloc(1, sizeof *d);
     if (!d) { seterr(err, errlen, "deflate: out of memory"); return VG_ERR; }
     d->a = a;
+    d->sv = a->survey;
     d->err = err;
     d->errlen = errlen;
     d->seg = malloc(SEG_MAX);
@@ -873,6 +913,12 @@ int vgd_decode(const vgd_decode_args *a, vgd_decode_result *res, char *err, size
         seterr(err, errlen, "deflate: a checkpoint cannot be kept"); goto out;
     }
     if (dec_stream(d)) goto out;
+    if (a->window) {
+        /* the history and the output together: their last 32 KiB */
+        uint64_t k = d->nhist + d->produced < WIN ? d->nhist + d->produced : WIN;
+        for (uint64_t i = 0; i < k; ++i) a->window[i] = d->win[(d->wpos - k + i) & (WIN - 1)];
+        if (a->nwindow) *a->nwindow = (size_t)k;
+    }
     uint64_t used = dec_obit(d) / 8;
     if (d->R) {
         if (dec_run_end(d, -1, used)) goto out;
@@ -891,4 +937,214 @@ out:
     vgd_cursor_free(d->cur);
     free(d);
     return rc;
+}
+
+/* ---- units -------------------------------------------------------------------------------------------------------- */
+
+static int discard_write(void *ctx, const void *b, size_t n) { (void)b; *(uint64_t *)ctx += n; return VG_OK; }
+
+static int urd(const vg_reader *r, uint64_t at, void *buf, size_t n)
+{
+    if (at > r->size || n > r->size - at) return VG_ERR;
+    return n ? r->read(r->ctx, at, buf, n) : VG_OK;
+}
+
+/* the range's bytes after its stream, to the record as they are */
+static int put_tail(const vgu_decode_args *a, uint64_t used, char *err, size_t errlen)
+{
+    unsigned char b[4096];
+    for (uint64_t at = a->at + used, end = a->at + a->n; at < end;) {
+        size_t k = end - at < sizeof b ? (size_t)(end - at) : sizeof b;
+        if (urd(a->container, at, b, k) != VG_OK) { seterr(err, errlen, "deflate: the container does not read"); return VG_ERR; }
+        if (a->record->write(a->record->ctx, b, k) != VG_OK) { seterr(err, errlen, "deflate: the record cannot be written"); return VG_ERR; }
+        at += k;
+    }
+    return VG_OK;
+}
+
+int vgu_decode(const vgu_decode_args *a, vgu_decode_result *res, char *err, size_t errlen)
+{
+    memset(res, 0, sizeof *res);
+    if (!a->content || !a->record || a->at > a->container->size || a->n > a->container->size - a->at) {
+        seterr(err, errlen, "deflate: a stream outside its container"); return VG_ERR;
+    }
+    int content_done = 0;
+    uint64_t want = 0;
+    if (a->search) {
+        vgz_found f;
+        int r = vgz_decode(a->search, a, &f, err, errlen);
+        if (r < 0) { free(f.crc); return VG_ERR; }
+        if (r == 1) {
+            /* the family unit: its kind, its setting and sizes, its CRCs, its tail */
+            unsigned char head[1 + VGZ_BODY_HEAD_MAX];
+            head[0] = VGU_FAMILY;
+            size_t hn = 1 + vgz_put_head(head + 1, &f);
+            unsigned char *c = malloc(f.ncrc * 4 + 1);
+            int ok = c && f.used <= a->n && a->record->write(a->record->ctx, head, hn) == VG_OK;
+            for (size_t i = 0; ok && i < f.ncrc; i++) {
+                c[4 * i] = (unsigned char)f.crc[i]; c[4 * i + 1] = (unsigned char)(f.crc[i] >> 8);
+                c[4 * i + 2] = (unsigned char)(f.crc[i] >> 16); c[4 * i + 3] = (unsigned char)(f.crc[i] >> 24);
+            }
+            if (ok && f.ncrc) ok = a->record->write(a->record->ctx, c, f.ncrc * 4) == VG_OK;
+            free(c);
+            free(f.crc);
+            if (!ok) { seterr(err, errlen, "deflate: the record cannot be written"); return VG_ERR; }
+            if (put_tail(a, f.used, err, errlen) != VG_OK) return VG_ERR;
+            res->used = f.used;
+            res->produced = f.produced;
+            res->record_end = a->record_at + hn + f.ncrc * 4 + (a->n - f.used);
+            res->kind = VGU_FAMILY;
+            return VG_OK;
+        }
+        content_done = f.content_written;
+        want = f.produced;
+        free(f.crc);
+    }
+    /* the token unit (its content already written when the family's check wrote it) */
+    unsigned char k = VGU_TOKENS;
+    if (a->record->write(a->record->ctx, &k, 1) != VG_OK) { seterr(err, errlen, "deflate: the record cannot be written"); return VG_ERR; }
+    uint64_t sink = 0;
+    vg_writer dw = { &sink, discard_write };
+    vgd_decode_args d = { a->container, a->at, a->n, a->max_out, a->history, a->nhistory, content_done ? &dw : a->content,
+                          a->record, a->record_at + 1, a->checkpoint, a->user, NULL, a->window, a->nwindow };
+    vgd_decode_result r;
+    if (vgd_decode(&d, &r, err, errlen) != VG_OK) return VG_ERR;
+    if (content_done && r.produced != want) { seterr(err, errlen, "deflate: the stream inflated to two different sizes"); return VG_ERR; }
+    if (put_tail(a, r.used, err, errlen) != VG_OK) return VG_ERR;
+    res->used = r.used;
+    res->produced = r.produced;
+    res->record_end = r.record_end + (a->n - r.used);
+    res->kind = VGU_TOKENS;
+    return VG_OK;
+}
+
+struct vgu_cursor {
+    vgd_cursor *tok;
+    vgz_cursor *fam;
+    const vg_reader *content, *record;
+    vgu_unit u;
+    int kind;                       /* the open unit's, 0: none */
+    uint64_t body_end;              /* where its tail begins in the record */
+    vgd_checkpoint start;
+    const vgd_checkpoint *cp;
+    size_t ncp;
+    int tok_seeked;
+};
+
+vgu_cursor *vgu_cursor_new(void)
+{
+    vgu_cursor *c = calloc(1, sizeof *c);
+    if (!c) return NULL;
+    c->tok = vgd_cursor_new();
+    c->fam = vgz_cursor_new();
+    if (!c->tok || !c->fam) { vgu_cursor_free(c); return NULL; }
+    return c;
+}
+
+void vgu_cursor_free(vgu_cursor *c)
+{
+    if (!c) return;
+    vgd_cursor_free(c->tok);
+    vgz_cursor_free(c->fam);
+    free(c);
+}
+
+int vgu_check(vgu_cursor *c, const vg_reader *record, uint64_t rec_at, uint64_t rec_end, char *err, size_t errlen)
+{
+    unsigned char k;
+    if (rec_at >= rec_end || rec_end > record->size || urd(record, rec_at, &k, 1) != VG_OK) {
+        seterr(err, errlen, "deflate: a unit outside its record"); return VG_ERR;
+    }
+    if (k == VGU_TOKENS) return VG_OK;
+    if (k != VGU_FAMILY) { seterr(err, errlen, "deflate: a unit of kind %u, which this build does not know", k); return VG_ERR; }
+    vgz_setting s;
+    uint32_t kat;
+    uint64_t produced, used, crc_at, body_end;
+    if (vgz_get_body(record, rec_at + 1, rec_end, &s, &kat, &produced, &used, &crc_at, &body_end, err, errlen) != VG_OK) return VG_ERR;
+    return vgz_cursor_check(c->fam, &s, kat, err, errlen);
+}
+
+int vgu_cursor_open(vgu_cursor *c, const vg_reader *content, const vg_reader *record, const vgu_unit *u,
+                    char *err, size_t errlen)
+{
+    unsigned char k;
+    c->kind = 0;
+    c->tok_seeked = 0;
+    if (u->rec_at >= u->rec_end || u->rec_end > record->size || u->used > u->n || u->rec_end - u->rec_at < 1 + (u->n - u->used) ||
+        u->content_at > content->size || u->content_n > content->size - u->content_at || u->hist_n > u->content_at ||
+        urd(record, u->rec_at, &k, 1) != VG_OK) {
+        seterr(err, errlen, "deflate: a unit that does not fit its record or content"); return VG_ERR;
+    }
+    c->content = content;
+    c->record = record;
+    c->u = *u;
+    c->body_end = u->rec_end - (u->n - u->used);
+    if (k == VGU_TOKENS) {
+        if (u->cp && u->ncp) {
+            if (u->cp[0].obit || u->cp[0].cpos || u->cp[0].mode != VGD_AT_BLOCK) {
+                seterr(err, errlen, "deflate: a token unit whose first checkpoint is not its start"); return VG_ERR;
+            }
+            c->cp = u->cp;
+            c->ncp = u->ncp;
+        } else {
+            memset(&c->start, 0, sizeof c->start);
+            c->start.rbit = (u->rec_at + 1) * 8;
+            c->cp = &c->start;
+            c->ncp = 1;
+        }
+    } else if (k == VGU_FAMILY) {
+        vgz_setting s;
+        uint32_t kat;
+        uint64_t produced, used, crc_at, body_end;
+        if (vgz_get_body(record, u->rec_at + 1, c->body_end, &s, &kat, &produced, &used, &crc_at, &body_end, err, errlen) != VG_OK)
+            return VG_ERR;
+        if (body_end != c->body_end || produced != u->content_n || used != u->used) {
+            seterr(err, errlen, "deflate: a family unit whose sizes are not its container's"); return VG_ERR;
+        }
+        if (vgz_cursor_open(c->fam, content, u->content_at, u->content_n, u->hist_n, &s, kat, used, record, crc_at, err, errlen) != VG_OK)
+            return VG_ERR;
+    } else {
+        seterr(err, errlen, "deflate: a unit of kind %u, which this build does not know", k); return VG_ERR;
+    }
+    c->kind = k;
+    return VG_OK;
+}
+
+int vgu_cursor_read(vgu_cursor *c, uint64_t off, void *buf, size_t n, char *err, size_t errlen)
+{
+    unsigned char *o = buf;
+    if (!c->kind || off > c->u.n || n > c->u.n - off) { seterr(err, errlen, "deflate: read past a unit's range"); return VG_ERR; }
+    while (n) {
+        size_t k;
+        if (off >= c->u.used) {
+            /* the tail, as it is in the record */
+            k = n;
+            if (urd(c->record, c->body_end + (off - c->u.used), o, k) != VG_OK) { seterr(err, errlen, "deflate: the record does not read"); return VG_ERR; }
+        } else {
+            k = c->u.used - off < n ? (size_t)(c->u.used - off) : n;
+            if (c->kind == VGU_FAMILY) {
+                if (vgz_cursor_read(c->fam, off, o, k, err, errlen) != VG_OK) return VG_ERR;
+            } else {
+                /* the last checkpoint whose first byte is at or before off */
+                size_t lo = 0, hi = c->ncp;
+                while (hi - lo > 1) {
+                    size_t m = (lo + hi) / 2;
+                    if (c->cp[m].obit / 8 <= off) lo = m; else hi = m;
+                }
+                uint64_t from = vgd_cursor_from(c->tok);
+                if (!c->tok_seeked || from > off || from < c->cp[lo].obit / 8) {
+                    c->tok_seeked = 0;
+                    if (vgd_cursor_seek(c->tok, c->content, c->u.content_at, c->u.content_n, c->record, c->body_end, c->u.used,
+                                        &c->cp[lo], err, errlen) != VG_OK)
+                        return VG_ERR;
+                    c->tok_seeked = 1;
+                }
+                if (vgd_cursor_read(c->tok, off, o, k, err, errlen) != VG_OK) { c->tok_seeked = 0; return VG_ERR; }
+            }
+        }
+        o += k;
+        off += k;
+        n -= k;
+    }
+    return VG_OK;
 }
