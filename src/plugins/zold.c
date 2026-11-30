@@ -1,0 +1,119 @@
+/* zold.c - zlib 1.0's deflate decisions, for the zlib family's OLD-ZLIB engine (zfamily.h).
+ *
+ * Old InstallShield volumes (GTA III, Vice City, San Andreas, Worms 4) hold deflate streams that today's zlib does not make
+ * again. Their tokens are zlib's, but two of zlib's decisions were different then:
+ *   - BLOCK TRUNCATION. zlib 1.0.x and 1.1.x ended a block early: every 4096 symbols, at levels 3 to 9, when fewer than
+ *     half of the block's symbols are matches and an upper bound of its compressed size is under half its input (zlib's
+ *     trees.c, _tr_tally). zlib 1.2 kept this only under TRUNCATE_BLOCK and later dropped it.
+ *   - THE END OF THE INPUT. zlib 1.0 did not cap longest_match's nice_match to the input left, so near the end it searched
+ *     on past a match that already reached the end, comparing the window's bytes after the input (zeros: zlib's own
+ *     allocation), and could choose another distance. A handle made with cap = 1 caps it as later zlibs do (the old
+ *     InstallShield volumes need both: Worms 4 has last chunks of files that only the capped search makes, perhaps
+ *     because its compressor's window held the previous chunk's bytes after a short one rather than zeros).
+ * Everything else here is zlib 1.4's deflate, unchanged: the version the family's modern engine runs (the system zlib),
+ * so the old engine differs from it at exactly those two places. This was checked against the data, not against zlib
+ * 1.0's source (none was at hand): on GTA III's volumes these two changes make every chunk today's zlib misses (3424 of
+ * 3424) and all but one of the others; with and without the cap they make all of Vice City's misses and all but 16 of
+ * Worms 4's (each of those a file's last chunk that differs in its last bytes).
+ *
+ * The code is zlib's, under the zlib licence (zold/LICENSE: Jean-loup Gailly and Mark Adler). The files in zold/ are
+ * ALTERED copies of zlib 1.4's deflate.c, trees.c, zutil.c (as .inc, so the build does not compile them alone) and their
+ * headers; each altered file says so at its top, and every change is marked "VidyaGod:". They are compiled here, in one
+ * translation unit, with every external name renamed (vgzold_...), so they never meet the system zlib the rest of the
+ * plugins link; adler32 is the system zlib's (deflate.c calls it for the zlib wrapper, which raw streams never use).
+ */
+#if defined(__GNUC__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wshadow"
+#pragma GCC diagnostic ignored "-Wimplicit-fallthrough"
+#pragma GCC diagnostic ignored "-Wunused-parameter"
+#pragma GCC diagnostic ignored "-Wsign-compare"
+#endif
+
+#define NO_GZIP
+#define deflateInit_ vgzold_deflateInit_
+#define deflateInit2_ vgzold_deflateInit2_
+#define deflateSetDictionary vgzold_deflateSetDictionary
+#define deflateGetDictionary vgzold_deflateGetDictionary
+#define deflateResetKeep vgzold_deflateResetKeep
+#define deflateReset vgzold_deflateReset
+#define deflateSetHeader vgzold_deflateSetHeader
+#define deflatePending vgzold_deflatePending
+#define deflateUsed vgzold_deflateUsed
+#define deflatePrime vgzold_deflatePrime
+#define deflateParams vgzold_deflateParams
+#define deflateTune vgzold_deflateTune
+#define deflateBound vgzold_deflateBound
+#define deflateBound_z vgzold_deflateBound_z
+#define deflate vgzold_zdeflate
+#define deflateEnd vgzold_deflateEnd
+#define deflateCopy vgzold_deflateCopy
+#define deflate_copyright vgzold_deflate_copyright
+#define _tr_init vgzold_tr_init
+#define _tr_stored_block vgzold_tr_stored_block
+#define _tr_flush_bits vgzold_tr_flush_bits
+#define _tr_align vgzold_tr_align
+#define _tr_flush_block vgzold_tr_flush_block
+#define _tr_tally vgzold_tr_tally
+#define _dist_code vgzold_dist_code
+#define _length_code vgzold_length_code
+#define zlibVersion vgzold_zlibVersion
+#define zlibCompileFlags vgzold_zlibCompileFlags
+#define zError vgzold_zError
+#define z_errmsg vgzold_z_errmsg
+#define zcalloc vgzold_zcalloc
+#define zcfree vgzold_zcfree
+
+#include "zold/zutil.inc"
+#include "zold/trees.inc"
+#include "zold/deflate.inc"
+
+#if defined(__GNUC__)
+#pragma GCC diagnostic pop
+#endif
+
+#include "zold.h"
+
+#include <stdint.h>
+
+struct vgzold { z_stream z; };
+
+vgzold *vgzold_new(int level, int wbits, int memlevel, int strategy, int cap)
+{
+    vgzold *h = calloc(1, sizeof *h);
+    if (!h) return NULL;
+    if (deflateInit2(&h->z, level, Z_DEFLATED, -wbits, memlevel, strategy) != Z_OK) { free(h); return NULL; }
+    ((deflate_state *)h->z.state)->vg_cap = cap ? 1 : 0;
+    return h;
+}
+
+int vgzold_dict(vgzold *h, const unsigned char *dict, unsigned n) { return deflateSetDictionary(&h->z, dict, n); }
+
+int vgzold_deflate(vgzold *h, const unsigned char **in, unsigned *in_n, unsigned char **out, unsigned *out_n, int flush)
+{
+    h->z.next_in = (Bytef *)(uintptr_t)*in;
+    h->z.avail_in = *in_n;
+    h->z.next_out = *out;
+    h->z.avail_out = *out_n;
+    int rc = deflate(&h->z, flush);
+    *in = h->z.next_in;
+    *in_n = h->z.avail_in;
+    *out = h->z.next_out;
+    *out_n = h->z.avail_out;
+    return rc;
+}
+
+vgzold *vgzold_copy(vgzold *h)
+{
+    vgzold *c = calloc(1, sizeof *c);
+    if (!c) return NULL;
+    if (deflateCopy(&c->z, &h->z) != Z_OK) { free(c); return NULL; }
+    return c;
+}
+
+void vgzold_free(vgzold *h)
+{
+    if (!h) return;
+    deflateEnd(&h->z);
+    free(h);
+}
