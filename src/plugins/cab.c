@@ -2053,4 +2053,5 @@ const vg_plugin vg_plugin_cab = {
     VG_PLUGIN_ABI, "CAB", 1,
     "Microsoft Cabinet (MSCF): stored, MSZIP and LZX folders; LZX made again by MAKECAB 1.00 where it can be",
     cab_recognise, cab_list, cab_decode, cab_encoded_size, cab_encoder_open, cab_encode, enc_close,
+    0, NULL, NULL, NULL, NULL   /* no side inputs */
 };

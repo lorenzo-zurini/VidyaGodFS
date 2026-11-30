@@ -883,4 +883,5 @@ const vg_plugin vg_plugin_cdsector = {
     cd_encoder_open,
     cd_encode,
     cd_encoder_close,
+    0, NULL, NULL, NULL, NULL   /* no side inputs */
 };

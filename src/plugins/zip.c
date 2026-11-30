@@ -940,5 +940,6 @@ static int zip_encode(void *h, uint64_t at, void *buf, size_t n, char *err, size
 const vg_plugin vg_plugin_zip = {
     VG_PLUGIN_ABI, "ZIP", 1,
     "PKZIP archive, stored and deflated members; deflate kept as its tokens, rebuilt bit for bit",
-    zip_recognise, zip_list, zip_decode, zip_encoded_size, zip_encoder_open, zip_encode, zip_encoder_close
+    zip_recognise, zip_list, zip_decode, zip_encoded_size, zip_encoder_open, zip_encode, zip_encoder_close,
+    0, NULL, NULL, NULL, NULL   /* no side inputs */
 };

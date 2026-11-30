@@ -21,6 +21,7 @@
  *               access needs: checkpoints every so many bytes), through an encoder handle opened once per reader.
  *
  * A listed-only format (ISO 9660: its files are ranges of the image) sets decode and the encoder functions to NULL.
+ * A format that needs files beside its container (side inputs) declares how many and gives the _sides forms (below).
  *
  * Bounds: a plugin reads containers from peers. It must refuse (return VG_ERR with a message), never crash, loop or
  * allocate without bound, on any bytes: every count, offset and size it reads is checked against the container's size
@@ -106,6 +107,18 @@ typedef struct vg_plugin {
     /* bytes [at, at+n) of the container; at+n never past encoded_size. VG_OK or VG_ERR */
     int (*encode)(void *encoder, uint64_t at, void *buf, size_t n, char *err, size_t errlen);
     void (*encoder_close)(void *encoder);
+
+    /* SIDE INPUTS (an addition to ABI 1, at the end: a plugin without them leaves them 0 and NULL). Files a format reads
+     * beside its container, in an order the format defines and its summary states: an InstallShield volume's data1.hdr,
+     * the setup.exe of an Inno Setup installer's slices. nsides: how many it reads. When nsides > 0 the host calls the
+     * _sides forms below (sides: an array of nsides readers) and never list, decode, encoded_size or encoder_open. A side
+     * input is read only, never part of the content: the record may not copy it either (it is there when the container
+     * is made). */
+    uint32_t nsides;
+    int (*list_sides)(const vg_reader *container, const vg_reader *sides, vg_member_fn fn, void *user, char *err, size_t errlen);
+    int (*decode_sides)(const vg_reader *container, const vg_reader *sides, vg_writer *content, vg_writer *record, char *err, size_t errlen);
+    uint64_t (*encoded_size_sides)(const vg_reader *content, const vg_reader *record, const vg_reader *sides, char *err, size_t errlen);
+    void *(*encoder_open_sides)(const vg_reader *content, const vg_reader *record, const vg_reader *sides, char *err, size_t errlen);
 } vg_plugin;
 
 /* The plugins built into this build (vgplugins.c): NULL-terminated, in name order. */

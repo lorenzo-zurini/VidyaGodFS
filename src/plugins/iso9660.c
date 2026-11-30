@@ -876,4 +876,5 @@ const vg_plugin vg_plugin_iso9660 = {
     NULL,
     NULL,
     NULL,
+    0, NULL, NULL, NULL, NULL   /* no side inputs */
 };
