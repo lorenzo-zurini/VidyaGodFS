@@ -7407,6 +7407,54 @@ TEST(a_decoded_layer_reads_cold_and_deep_without_recursing) {
 // listing with a recipe that does not add up.
 //A member of a VIEW over a file by CID, the bytes the view writes included (a cue sheet written from a disc's table of
 //contents is never stored: the view makes it each time): the view runs once per source and description
+//A zpatch file: one zstd frame with its base file's whole bytes as prefix (what `zstd --patch-from` writes), decoded
+//whole over the base. Teeth: decode without the prefix; accept a frame of another size; accept a second frame after it.
+static std::string zpatchOf(const std::string &Base, const std::string &Target) {
+    ZSTD_CCtx *C = ZSTD_createCCtx();
+    ZSTD_CCtx_setParameter(C, ZSTD_c_compressionLevel, 19);
+    ZSTD_CCtx_setParameter(C, ZSTD_c_checksumFlag, 1);
+    ZSTD_CCtx_refPrefix(C, Base.data(), Base.size());
+    std::string Out(ZSTD_compressBound(Target.size()), '\0');
+    const size_t N = ZSTD_compress2(C, Out.data(), Out.size(), Target.data(), Target.size());
+    ZSTD_freeCCtx(C);
+    Out.resize(ZSTD_isError(N) ? 0 : N);
+    return Out;
+}
+TEST(a_listing_serves_a_zpatch_file_decoded_over_its_base) {
+    TmpDir t;
+    std::string err;
+    std::string Base, Target;
+    for (int I = 0; I < 4000; ++I) Base += "line " + std::to_string(I) + " of the old release\n";
+    Target = Base; Target.replace(1000, 3, "NEW"); Target += "and a line the new release adds\n";
+    writeFile(t / "base.bin", Base);
+    const std::string P = zpatchOf(Base, Target);
+    CHECK(!P.empty() && P.size() < 200);                              // (its base is the dictionary: a few bytes of change)
+    writeStoreZip(t / "tree.vgtz", { {"TREE.txt", "VGTREE 2\n", false}, {"patch/t.zst", P, false}, {"patch/two.zst", P + P, false} });
+    const uint64_t TS = Target.size();
+    nlohmann::json R = {
+        {"Cbase", {{"kind", "plain"}, {"size", (uint64_t)Base.size()}, {"file", t.str("base.bin")}}},
+        {"Cz", {{"kind", "zpatch"}, {"size", TS}, {"file", t.str("tree.vgtz")}, {"src", "Cbase"}, {"member", "patch/t.zst"}}},
+        {"Cshort", {{"kind", "zpatch"}, {"size", TS - 1}, {"file", t.str("tree.vgtz")}, {"src", "Cbase"}, {"member", "patch/t.zst"}}},
+        {"Ctwo", {{"kind", "zpatch"}, {"size", TS}, {"file", t.str("tree.vgtz")}, {"src", "Cbase"}, {"member", "patch/two.zst"}}},
+        {"Cnobase", {{"kind", "zpatch"}, {"size", TS}, {"file", t.str("tree.vgtz")}, {"src", "Cnowhere"}, {"member", "patch/t.zst"}}},
+    };
+    writeFile(t / "recipes.json", R.dump());
+    nlohmann::json L = { {"type", "cids"}, {"target", "G"}, {"source", t.str("recipes.json")}, {"files", nlohmann::json::array({ {"t", TS, "Cz"},
+        {"short", TS - 1, "Cshort"}, {"two", TS, "Ctwo"}, {"nobase", TS, "Cnobase"} })} };
+    Spec sp; CHECK(ParseSpecText(nlohmann::json({ {"mountpoint", "/m"}, {"readonly", true}, {"layers", nlohmann::json::array({ L })} }).dump(), sp, err));
+    VfsState S; CHECK(S.Init(sp, err));
+    CHECK(readAll(S, "G/t", 4096) == Target);                         // (read in pieces: decoded once, served from the cache)
+    CHECK_EQ(readAll(S, "G/short", 4096), std::string());             // a frame of another size than the file's
+    CHECK_EQ(readAll(S, "G/two", 4096), std::string());               // a second frame after the first
+    CHECK_EQ(readAll(S, "G/nobase", 4096), std::string());            // nothing makes its base
+    //a zpatch file over 64 MiB, or without its base, tree or member, is refused
+    cidstore::Recipe X;
+    CHECK(!cidstore::ParseRecipe(nlohmann::json::parse(R"({"kind":"zpatch","size":67108865,"file":"t","src":"C","member":"m"})"), X, err));
+    CHECK(!cidstore::ParseRecipe(nlohmann::json::parse(R"({"kind":"zpatch","size":1,"file":"t","member":"m"})"), X, err));
+    CHECK(!cidstore::ParseRecipe(nlohmann::json::parse(R"({"kind":"zpatch","size":1,"src":"C","member":"m"})"), X, err));
+    CHECK(cidstore::ParseRecipe(nlohmann::json::parse(R"({"kind":"zpatch","size":67108864,"file":"t","src":"C","member":"m"})"), X, err));
+}
+
 TEST(a_listing_serves_a_views_member_with_the_bytes_it_writes) {
     TmpDir t;
     std::string err;
@@ -7456,9 +7504,10 @@ TEST(a_listing_serves_a_views_member_with_the_bytes_it_writes) {
       CHECK(St.get("Cb", err) == nullptr); }                         // another description's view: runs again, and cannot
     //a view member's recipe without its path or its description is refused
     cidstore::Recipe X;
-    CHECK(!cidstore::ParseRecipe({ {"kind", "view"}, {"size", 1}, {"src", "C"}, {"file", "t"}, {"desc", "d"} }, X, err));
-    CHECK(!cidstore::ParseRecipe({ {"kind", "view"}, {"size", 1}, {"src", "C"}, {"path", "a"} }, X, err));
-    CHECK(!cidstore::ParseRecipe({ {"kind", "view"}, {"size", 1}, {"src", "C"}, {"path", "a"}, {"desc", "d"} }, X, err));
+    CHECK(cidstore::ParseRecipe({ {"kind", "view"}, {"size", 1u}, {"src", "C"}, {"path", "a"}, {"file", "t"}, {"desc", "d"} }, X, err));   // (sizes unsigned, as a listing's are)
+    CHECK(!cidstore::ParseRecipe({ {"kind", "view"}, {"size", 1u}, {"src", "C"}, {"file", "t"}, {"desc", "d"} }, X, err));
+    CHECK(!cidstore::ParseRecipe({ {"kind", "view"}, {"size", 1u}, {"src", "C"}, {"path", "a"} }, X, err));
+    CHECK(!cidstore::ParseRecipe({ {"kind", "view"}, {"size", 1u}, {"src", "C"}, {"path", "a"}, {"desc", "d"} }, X, err));
 }
 
 TEST(a_listing_of_files_by_cid_is_made_from_its_recipes) {

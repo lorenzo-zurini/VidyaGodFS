@@ -21,11 +21,11 @@ namespace cidstore {
 struct Piece { enum Kind : uint8_t { Src, New, Zero }; Kind kind = Src; std::string cid; uint64_t a = 0, b = 0, n = 0; };
 
 struct Recipe {
-    enum Kind : uint8_t { Plain, ZipMember, New, Range, Pieces, Patch, Coded, View };
+    enum Kind : uint8_t { Plain, ZipMember, New, Range, Pieces, Patch, Coded, View, ZPatch };
     Kind kind = Plain;
     uint64_t size = 0;
     std::string file;             // Plain: the file. New/Pieces/Patch/Coded: the .vgtz holding the line's members
-    std::string member;           // ZipMember: the member's path. New: its add member. Patch: the patch. Coded: the record
+    std::string member;           // ZipMember: the member's path. New: its add member. Patch, ZPatch: the patch. Coded: the record
     std::string src;              // ZipMember: the container's CID. Range: the source. Patch: the base. Coded: the content. View: what it views
     uint64_t a = 0, b = 0;        // Range: bytes [a, b) of src
     std::string add;              // Pieces: the add member its "new" pieces read in order ("" none)
@@ -43,6 +43,8 @@ struct Recipe {
 // {"kind":"new","size":N,"file":T,"member":"add/…"} {"kind":"range","size":N,"src":CID,"a":A,"b":B}
 // {"kind":"pieces","size":N,"file":T,"add":"add/…","pieces":[[CID,A,B]|["new",n]|["zero",n],…]}
 // {"kind":"patch","size":N,"file":T,"src":CID,"member":"patch/…"}
+// {"kind":"zpatch","size":N,"file":T,"src":CID,"member":"patch/…"}  (one zstd frame with src's whole bytes as its prefix,
+//  what `zstd --patch-from` writes: decoded whole on first read, kept in the store's bounded cache of such files)
 // {"kind":"coded","size":N,"file":T,"member":"rec/…","src":CID,"plugin":"vmdesc","version":1,"description":{…} | "desc":"desc/…",
 //  "sides":[CID,…]}  (desc: the tree member holding its description, read once per tree)
 // {"kind":"view","size":N,"src":CID,"path":P,"description":{…} | "file":T,"desc":"desc/…","sides":[CID,…]}  (a member of a VIEW
@@ -58,12 +60,16 @@ public:
     // for the store's life. (Bytes are not checked against the CID here: the application's cache checks every recipe it
     // hands a mount, once, when it first chooses it.)
     static constexpr int kMaxDepth = 1024;   // (a long build history's chain; each level a few hundred bytes of stack)
+    // zpatch: a file and its base held together while it decodes; what is decoded is kept up to kZCache bytes in all
+    // (the least recently read dropped first, decoded again when read again)
+    static constexpr uint64_t kZPatchMax = 64ull << 20, kZPatchBaseMax = 256ull << 20, kZCache = 256ull << 20;
     std::shared_ptr<ByteSource> get(const std::string &Cid, std::string &Err);
     size_t recipes() const { return R.size(); }
     // (the application's cache, checking recipes one by one) a recipe given, or taken back with what was made of it
     void put(const std::string &Cid, Recipe X) { std::lock_guard<std::recursive_mutex> G(mu); R[Cid] = std::move(X); made.erase(Cid); }
     void drop(const std::string &Cid) { std::lock_guard<std::recursive_mutex> G(mu); R.erase(Cid); made.erase(Cid); }
-    void forget() { std::lock_guard<std::recursive_mutex> G(mu); made.clear(); zips.clear(); descs.clear(); views.clear(); }   // (its files closed; made again when asked)
+    void forget() { std::lock_guard<std::recursive_mutex> G(mu); made.clear(); zips.clear(); descs.clear(); views.clear(); }
+    struct ZCache;                                      // the decoded zpatch files, bounded (shared with the sources made)   // (its files closed; made again when asked)
 private:
     std::shared_ptr<ByteSource> make(const std::string &Cid, std::string &Err);
     std::shared_ptr<ZipIndex> zip(const std::string &Path, std::shared_ptr<ByteSource> Src, std::string &Err);
@@ -78,6 +84,7 @@ private:
     std::map<std::string, std::shared_ptr<ZipIndex>> zips;   // trees and zips opened, by path (or CID for a zip by CID)
     struct Viewed;                                      // a view run: its listing, by path, and what it viewed
     std::map<std::string, std::shared_ptr<Viewed>> views;   // by source, side inputs and description
+    std::shared_ptr<ZCache> zcache;
 };
 
 } // namespace cidstore

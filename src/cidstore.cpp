@@ -9,6 +9,9 @@
 
 #include <algorithm>
 #include <cstring>
+#include <cerrno>
+#include <zstd.h>
+#include <list>
 #include <fcntl.h>
 
 namespace cidstore {
@@ -55,6 +58,12 @@ bool ParseRecipe(const json &J, Recipe &O, std::string &Err)
         return true;
     }
     if (K == "patch") { O.kind = Recipe::Patch; if (O.src.empty() || O.file.empty() || O.member.empty()) { Err = "a patch without its base, tree or member"; return false; } return true; }
+    if (K == "zpatch") {
+        O.kind = Recipe::ZPatch;
+        if (O.src.empty() || O.file.empty() || O.member.empty()) { Err = "a zpatch without its base, tree or member"; return false; }
+        if (O.size > Store::kZPatchMax) { Err = "a zpatch file over 64 MiB"; return false; }
+        return true;
+    }
     if (K == "pieces") {
         O.kind = Recipe::Pieces; O.add = Str(J, "add");
         if (!J.contains("pieces") || !J["pieces"].is_array()) { Err = "pieces without their list"; return false; }
@@ -125,6 +134,67 @@ std::shared_ptr<ByteSource> Store::member(const std::string &Tree, const std::st
     if (D == UINT64_MAX) { Err = Tree + "'s " + M + ": its local header does not read"; return nullptr; }
     return std::make_shared<SliceByteSource>(Z->src, D, It->second.size);
 }
+
+//The decoded zpatch files of a store, up to kZCache bytes: the least recently read dropped first
+struct Store::ZCache {
+    std::mutex mu;
+    std::list<std::pair<std::string, std::shared_ptr<const std::vector<uint8_t>>>> order;   // most recently read first
+    std::map<std::string, decltype(order)::iterator> at;
+    uint64_t bytes = 0;
+    std::shared_ptr<const std::vector<uint8_t>> find(const std::string &K) {
+        std::lock_guard<std::mutex> G(mu);
+        const auto It = at.find(K);
+        if (It == at.end()) return nullptr;
+        order.splice(order.begin(), order, It->second);
+        return It->second->second;
+    }
+    void keep(const std::string &K, std::shared_ptr<const std::vector<uint8_t>> V) {
+        std::lock_guard<std::mutex> G(mu);
+        if (at.count(K)) return;
+        bytes += V->size();
+        order.emplace_front(K, std::move(V)); at[K] = order.begin();
+        while (bytes > kZCache && order.size() > 1) { bytes -= order.back().second->size(); at.erase(order.back().first); order.pop_back(); }
+    }
+};
+
+namespace {
+//A zpatch file: one zstd frame over its base's whole bytes as prefix, decoded whole when first read (and again after
+//the cache dropped it). Refused unless it decodes to exactly its size.
+struct ZPatchSource : ByteSource {
+    std::string cid; uint64_t sz; std::shared_ptr<ByteSource> base, patch; std::shared_ptr<Store::ZCache> cache;
+    std::mutex mu;                                       // (one decode at a time per file)
+    ZPatchSource(std::string C, uint64_t S, std::shared_ptr<ByteSource> B, std::shared_ptr<ByteSource> P, std::shared_ptr<Store::ZCache> Z)
+        : cid(std::move(C)), sz(S), base(std::move(B)), patch(std::move(P)), cache(std::move(Z)) {}
+    uint64_t size() const override { return sz; }
+    std::shared_ptr<const std::vector<uint8_t>> bytes() {
+        if (auto V = cache->find(cid)) return V;
+        std::lock_guard<std::mutex> G(mu);
+        if (auto V = cache->find(cid)) return V;
+        std::vector<uint8_t> B(static_cast<size_t>(base->size())), P(static_cast<size_t>(patch->size()));
+        if ((!B.empty() && !base->preadAll(B.data(), B.size(), 0)) || (!P.empty() && !patch->preadAll(P.data(), P.size(), 0))) return nullptr;
+        auto Out = std::make_shared<std::vector<uint8_t>>(static_cast<size_t>(sz));
+        ZSTD_DCtx *D = ZSTD_createDCtx();
+        if (!D) return nullptr;
+        bool Ok = !ZSTD_isError(ZSTD_DCtx_setParameter(D, ZSTD_d_windowLogMax, 31)) && !ZSTD_isError(ZSTD_DCtx_refPrefix(D, B.data(), B.size()));
+        //exactly one frame, the whole member, of exactly the file's size
+        const size_t Frame = Ok ? ZSTD_findFrameCompressedSize(P.data(), P.size()) : 0;
+        Ok = Ok && !ZSTD_isError(Frame) && Frame == P.size();
+        const size_t N = Ok ? ZSTD_decompressDCtx(D, Out->data(), Out->size(), P.data(), P.size()) : 0;
+        ZSTD_freeDCtx(D);
+        if (!Ok || ZSTD_isError(N) || N != sz) return nullptr;
+        cache->keep(cid, Out);
+        return Out;
+    }
+    ssize_t pread(void *buf, size_t n, uint64_t off) override {
+        if (off >= sz || n == 0) return 0;
+        const auto V = bytes();
+        if (!V) return -EIO;
+        const size_t K = static_cast<size_t>(std::min<uint64_t>(n, sz - off));
+        std::memcpy(buf, V->data() + off, K);
+        return static_cast<ssize_t>(K);
+    }
+};
+} // namespace
 
 std::shared_ptr<ByteSource> Store::get(const std::string &Cid, std::string &Err)
 {
@@ -216,6 +286,14 @@ std::shared_ptr<ByteSource> Store::make(const std::string &Cid, std::string &Err
         return coding::CodedByteSource::Create(Desc, Rec, C, X.size, Err, Sides);
     }
     case Recipe::View: return viewMember(X, Err);
+    case Recipe::ZPatch: {
+        auto B = get(X.src, Err); if (!B) return nullptr;
+        auto M = member(X.file, X.member, Err); if (!M) return nullptr;
+        if (B->size() > kZPatchBaseMax) { Err = "a zpatch over a base of more than 256 MiB"; return nullptr; }
+        if (M->size() > ZSTD_compressBound(static_cast<size_t>(X.size))) { Err = "a zpatch member bigger than its file could need"; return nullptr; }
+        if (!zcache) zcache = std::make_shared<ZCache>();
+        return std::make_shared<ZPatchSource>(Cid, X.size, std::move(B), std::move(M), zcache);
+    }
     }
     Err = "an unknown recipe"; return nullptr;
 }
