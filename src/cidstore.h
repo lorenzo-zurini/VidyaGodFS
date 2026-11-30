@@ -36,6 +36,7 @@ struct Recipe {
     std::string descMember;
     std::vector<std::string> sides;   // Coded, View: its side inputs, by CID
     std::string path;             // View: the member of the view's listing it is (its bytes as the view lays them out, written ones too)
+    std::vector<std::string> srcs;    // View: what it views when that is several files joined in order (a disc's tracks), else src
 };
 
 // One recipe from its JSON form (as the application writes it into a mount's listing):
@@ -48,7 +49,7 @@ struct Recipe {
 //  store, kept in the store's bounded cache of such files by recipe)
 // {"kind":"coded","size":N,"file":T,"member":"rec/…","src":CID,"plugin":"vmdesc","version":1,"description":{…} | "desc":"desc/…",
 //  "sides":[CID,…]}  (desc: the tree member holding its description, read once per tree)
-// {"kind":"view","size":N,"src":CID,"path":P,"description":{…} | "file":T,"desc":"desc/…","sides":[CID,…]}  (a member of a VIEW
+// {"kind":"view","size":N,"src":CID | "srcs":[CID,…],"path":P,"description":{…} | "file":T,"desc":"desc/…","sides":[CID,…]}  (a member of a VIEW
 //  over src, a gen 9 description, that the view writes bytes into: the view is run once per source, side inputs and
 //  description, and keeps only those members)
 bool ParseRecipe(const nlohmann::json &J, Recipe &Out, std::string &Err);

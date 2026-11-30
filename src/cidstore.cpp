@@ -109,7 +109,9 @@ bool ParseRecipe(const json &J, Recipe &O, std::string &Err)
         if (J.contains("description")) O.description = J["description"].is_string() ? J["description"].get<std::string>() : J["description"].dump();
         else if (J.contains("desc") && J["desc"].is_string() && !J["desc"].get<std::string>().empty()) O.descMember = J["desc"].get<std::string>();
         else { Err = "a view member without its description"; return false; }
-        if (O.src.empty() || O.path.empty() || (!O.descMember.empty() && O.file.empty())) { Err = "a view member without what it views, its path or its tree"; return false; }
+        if (J.contains("srcs") && J["srcs"].is_array()) for (const auto &S : J["srcs"]) { if (!S.is_string() || S.get<std::string>().empty()) { Err = "a view member's joined sources are CIDs"; return false; } O.srcs.push_back(S.get<std::string>()); }
+        if (!O.srcs.empty() && !O.src.empty()) { Err = "a view member names src or srcs, not both"; return false; }
+        if ((O.src.empty() && O.srcs.empty()) || O.path.empty() || (!O.descMember.empty() && O.file.empty())) { Err = "a view member without what it views, its path or its tree"; return false; }
         if (J.contains("sides") && J["sides"].is_array()) for (const auto &S : J["sides"]) if (S.is_string()) O.sides.push_back(S.get<std::string>());
         return true;
     }
@@ -340,13 +342,21 @@ std::shared_ptr<ByteSource> Store::viewMember(const Recipe &X, std::string &Err)
     std::string Text;
     if (!descText(X, Text, Err)) return nullptr;
     std::string Key = X.src;
+    for (const std::string &S : X.srcs) Key += "+" + S;
     for (const std::string &S : X.sides) Key += "," + S;
     Key += std::string(1, '\0') + Text;
     std::shared_ptr<Viewed> V;
     if (auto It = views.find(Key); It != views.end()) V = It->second;
     else
     {
-        auto C = get(X.src, Err); if (!C) return nullptr;
+        std::shared_ptr<ByteSource> C;
+        if (X.srcs.empty()) { C = get(X.src, Err); if (!C) return nullptr; }
+        else
+        {   //several files joined in order (a disc's tracks: the view's content is all of them)
+            std::vector<std::shared_ptr<ByteSource>> Parts;
+            for (const std::string &S : X.srcs) { auto B = get(S, Err); if (!B) return nullptr; Parts.push_back(std::move(B)); }
+            C = Parts.size() == 1 ? Parts[0] : std::make_shared<ConcatByteSource>(Parts);
+        }
         std::vector<std::shared_ptr<ByteSource>> Sides;
         for (const std::string &S : X.sides) { auto B = get(S, Err); if (!B) return nullptr; Sides.push_back(std::move(B)); }
         coding::Description D;

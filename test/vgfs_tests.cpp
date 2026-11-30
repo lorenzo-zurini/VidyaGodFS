@@ -7503,18 +7503,21 @@ TEST(a_listing_serves_a_views_member_with_the_bytes_it_writes) {
         {"Cb", {{"kind", "view"}, {"size", 4}, {"src", "Cplain"}, {"path", "b"}, {"description", nlohmann::json::parse(Desc)}}},
         {"Cplainc", {{"kind", "view"}, {"size", 4}, {"src", "Cplain"}, {"path", "c"}, {"description", nlohmann::json::parse(Desc)}}},
         {"Cs", {{"kind", "view"}, {"size", 3}, {"src", "Cplain"}, {"path", "s"}, {"file", t.str("tree.vgtz")}, {"desc", "desc/s.json"}, {"sides", {"Cone", "Ctwo"}}}},
+        //a view over two files joined in order (a disc's tracks), its member written then across the join
+        {"Cj", {{"kind", "view"}, {"size", 7}, {"srcs", {"Cplain", "Cone"}}, {"path", "j"}, {"description", nlohmann::json::parse(R"J({"NAME": "j", "ISA": 10, "MODE": "VIEW", "NAMES": "utf-8", "TABLES": {"hdr": [72, 73, 33]}, "ENTRY": "@v", "CODE": ["@v", "echar 106", "wtab hdr", "epart 7 4", "efin", "end"]})J")}}},
         {"Cnone", {{"kind", "view"}, {"size", 1}, {"src", "Cplain"}, {"path", "zz"}, {"file", t.str("tree.vgtz")}, {"desc", "desc/v.json"}}},
         {"Cside", {{"kind", "view"}, {"size", 6}, {"src", "Cplain"}, {"path", "a"}, {"file", t.str("tree.vgtz")}, {"desc", "desc/v.json"}, {"sides", {"Cplain"}}}},
         {"Cnosrc", {{"kind", "view"}, {"size", 6}, {"src", "Cnowhere"}, {"path", "a"}, {"file", t.str("tree.vgtz")}, {"desc", "desc/v.json"}}},
     };
     writeFile(t / "recipes.json", R.dump());
     nlohmann::json L = { {"type", "cids"}, {"target", "G"}, {"source", t.str("recipes.json")}, {"files", nlohmann::json::array({ {"a.cue", 6, "Ca"}, {"b", 4, "Cb"},
-        {"c", 4, "Cplainc"}, {"s", 3, "Cs"}, {"none", 1, "Cnone"}, {"side", 6, "Cside"}, {"nosrc", 6, "Cnosrc"} })} };
+        {"c", 4, "Cplainc"}, {"s", 3, "Cs"}, {"j", 7, "Cj"}, {"none", 1, "Cnone"}, {"side", 6, "Cside"}, {"nosrc", 6, "Cnosrc"} })} };
     Spec sp; CHECK(ParseSpecText(nlohmann::json({ {"mountpoint", "/m"}, {"readonly", true}, {"layers", nlohmann::json::array({ L })} }).dump(), sp, err));
     VfsState S; CHECK(S.Init(sp, err));
     CHECK_EQ(readAll(S, "G/a.cue", 4), std::string("HI!234"));   // written, then bytes [2, 5) of what it views
     CHECK_EQ(readAll(S, "G/b", 3), std::string("#012"));         // (the description inline)
     CHECK_EQ(readAll(S, "G/s", 2), std::string("129"));          // its side inputs, in order, then a byte of what it views
+    CHECK_EQ(readAll(S, "G/j", 3), std::string("HI!7891"));      // written, then bytes [7, 11) of the two files joined (one-two)
     CHECK_EQ(readAll(S, "G/c", 3), std::string());               // a member it writes nothing into is not the view's to serve
     CHECK_EQ(readAll(S, "G/none", 1), std::string());            // the view lists no such member
     CHECK_EQ(readAll(S, "G/side", 4), std::string());            // a side input the description does not read
@@ -7534,6 +7537,8 @@ TEST(a_listing_serves_a_views_member_with_the_bytes_it_writes) {
     cidstore::Recipe X;
     CHECK(cidstore::ParseRecipe({ {"kind", "view"}, {"size", 1u}, {"src", "C"}, {"path", "a"}, {"file", "t"}, {"desc", "d"} }, X, err));   // (sizes unsigned, as a listing's are)
     CHECK(!cidstore::ParseRecipe({ {"kind", "view"}, {"size", 1u}, {"src", "C"}, {"file", "t"}, {"desc", "d"} }, X, err));
+    CHECK(!cidstore::ParseRecipe({ {"kind", "view"}, {"size", 1u}, {"src", "C"}, {"srcs", {"D"}}, {"path", "a"}, {"file", "t"}, {"desc", "d"} }, X, err));   // (src or srcs, not both)
+    CHECK(cidstore::ParseRecipe({ {"kind", "view"}, {"size", 1u}, {"srcs", {"C", "D"}}, {"path", "a"}, {"file", "t"}, {"desc", "d"} }, X, err));
     CHECK(!cidstore::ParseRecipe({ {"kind", "view"}, {"size", 1u}, {"src", "C"}, {"path", "a"} }, X, err));
     CHECK(!cidstore::ParseRecipe({ {"kind", "view"}, {"size", 1u}, {"src", "C"}, {"path", "a"}, {"desc", "d"} }, X, err));
 }
