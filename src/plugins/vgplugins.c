@@ -6,12 +6,14 @@
 extern const vg_plugin vg_plugin_cab;
 extern const vg_plugin vg_plugin_cdsector;
 extern const vg_plugin vg_plugin_iso9660;
+extern const vg_plugin vg_plugin_xdvdfs;
 extern const vg_plugin vg_plugin_zip;
 
 const vg_plugin *const vg_plugins[] = {
     &vg_plugin_cab,
     &vg_plugin_cdsector,
     &vg_plugin_iso9660,
+    &vg_plugin_xdvdfs,
     &vg_plugin_zip,
     NULL
 };
