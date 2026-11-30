@@ -45,7 +45,8 @@
  * the order of their first byte in the container. A file split across volumes is one run of the content.
  *
  * RECORD: for each compressed file, in content order, each chunk as a deflate UNIT of deflate.h (the zlib family's
- * setting when zlib makes the chunk again from its content, its tokens otherwise; then the bytes the chunk's length
+ * setting when zlib makes the chunk again from its content, searched with zlib 1.0's engines too, VGZ_OLD_ZLIB, since
+ * old InstallShield volumes were made by that zlib; its tokens otherwise; then the bytes the chunk's length
  * holds after its stream), then the bytes of the file's data after its last chunk (almost always none); then the INDEX,
  * all varints: the number of volumes and each one's start in the container and in the content (as differences); the
  * number of compressed files, and for each its number of chunks, its usual chunk size (the first chunk's inflated size)
@@ -1388,7 +1389,8 @@ static int iscab_decode_sides(const vg_reader *container, const vg_reader *sides
     int rc = VG_ERR;
     const size_t BUFN = 1u << 20;
     unsigned char *buf = malloc(BUFN), *raw = malloc(BUFN);
-    vgz_search *zs = vgz_search_new();
+    /* (InstallShield's compressor was zlib 1.0's: its block truncation and its end of input, zfamily.h's engines 1 and 2) */
+    vgz_search *zs = vgz_search_new_flags(VGZ_OLD_ZLIB);
     cplist cps = { 0 };
     chlist chs = { 0 };
     iindex x = { 0 };
