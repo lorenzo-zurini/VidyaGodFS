@@ -1,0 +1,1021 @@
+/* test_iscab.c - the ISCAB plugin, version 1: InstallShield data volumes with their data1.hdr as side input 1.
+ *
+ * Synthetic sets are written here (a minimal data1.hdr and its volumes, for versions 5, 6 and 17: zlib-made chunks at
+ * level 6, stored files, obfuscated files, a chunk zlib does not make, bytes after a stream and after the last chunk, a
+ * file split across two volumes, files sharing data, a "link previous" file, duplicate and odd names, invalid files),
+ * then listed, decoded, encoded back bit for bit (whole and at random ranges) and their members compared with their
+ * files; hostile volumes, header files and records are refused without a crash (a fuzz loop: run it under ASan).
+ *
+ * Real sets as arguments: `--real HDR VOLUME [VOLUME...]` (the volumes are joined in that order) and, after one,
+ * `--unshield DIR` (unshield's `x` output for that set: every member is compared with its file there). Each is decoded,
+ * encoded back whole and compared, its record size reported. ISCAB_FUZZ_ROUNDS sets the fuzz loop's rounds.
+ */
+#define _GNU_SOURCE
+#include "ptest.h"
+#include "deflate.h"
+
+#include <zlib.h>
+
+#include <dirent.h>
+#include <fcntl.h>
+#include <stdarg.h>
+#include <stdint.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+static const vg_plugin *P;
+static char dir[1024];
+
+static uint64_t rs = 0x9E3779B97F4A7C15ull;
+static uint64_t rnd(void) { rs ^= rs << 13; rs ^= rs >> 7; rs ^= rs << 17; return rs; }
+
+/* ---- writing sets ------------------------------------------------------------------------------------------------- */
+
+static void w8(ptest_buf *b, unsigned v) { unsigned char c = (unsigned char)v; ptest_buf_write(b, &c, 1); }
+static void w16(ptest_buf *b, unsigned v) { w8(b, v & 0xff); w8(b, (v >> 8) & 0xff); }
+static void w32(ptest_buf *b, uint32_t v) { w16(b, v & 0xffff); w16(b, v >> 16); }
+static void w64(ptest_buf *b, uint64_t v) { w32(b, (uint32_t)v); w32(b, (uint32_t)(v >> 32)); }
+static void put32(unsigned char *p, uint32_t v) { p[0] = (unsigned char)v; p[1] = (unsigned char)(v >> 8); p[2] = (unsigned char)(v >> 16); p[3] = (unsigned char)(v >> 24); }
+static void put64(unsigned char *p, uint64_t v) { put32(p, (uint32_t)v); put32(p + 4, (uint32_t)(v >> 32)); }
+static void zeros(ptest_buf *b, size_t n) { while (n--) w8(b, 0); }
+static void bw(ptest_buf *b, const void *p, size_t n) { if (n) ptest_buf_write(b, p, n); }
+
+static unsigned char obf(unsigned char p, uint64_t seed)
+{
+    unsigned x = (p + (uint32_t)seed % 0x47u) & 0xFF;
+    x = ((x << 2) | (x >> 6)) & 0xFF;
+    return (unsigned char)(x ^ 0xD5);
+}
+
+enum { K_ZLIB = 0, K_STORED_BLOCKS = 1, K_FIXED_STORED = 2 };
+
+typedef struct sfile {
+    const char *dir;              /* a directory of the header (its index is found or added) */
+    const char *name;             /* raw bytes as the header holds them (UTF-8 here, written as UTF-16 for 17+) */
+    const unsigned char *data;
+    size_t n;
+    int comp, obf, kind;          /* kind: how chunks are made */
+    size_t chunk;                 /* inflated bytes per chunk */
+    int level;
+    size_t chunk_tail;            /* bytes after each chunk's stream, inside its length */
+    size_t data_tail;             /* bytes after the last chunk, inside the compressed size */
+    int vol;                      /* the volume it starts in (1-based) */
+    size_t split;                 /* > 0: this many stored bytes in vol, the rest at the start of vol + 1 */
+    int invalid;                  /* flag 8 */
+    int share;                    /* > 0: shares file share-1's data (same offset and sizes) */
+    int link;                     /* > 0: "link previous" to file link-1 (its own data offset 1, no bytes) */
+    int extern_vol;               /* names a volume the set does not have (its data offset points nowhere) */
+} sfile;
+
+typedef struct sset {
+    uint32_t version;
+    int nvol;
+    sfile *f;
+    int nf;
+} sset;
+
+static int major_of(uint32_t v)
+{
+    uint32_t top = v >> 24, m;
+    if (top == 1) m = (v >> 12) & 0xF;
+    else m = (v & 0xFFFF) / 100;
+    return m < 5 ? 5 : (int)m;
+}
+
+/* the stored bytes of a file: chunks (2-byte length, a deflate stream, chunk_tail bytes), data_tail bytes; or the
+ * data; obfuscated when asked */
+static ptest_buf stored_bytes(const sfile *f)
+{
+    ptest_buf b = { 0 };
+    if (!f->comp) {
+        bw(&b, f->data, f->n);
+    } else {
+        unsigned char *z = malloc(2 * f->chunk + 1024);
+        for (size_t at = 0; at < f->n;) {
+            size_t k = f->n - at < f->chunk ? f->n - at : f->chunk;
+            size_t zn = 0;
+            if (f->kind == K_ZLIB) {
+                z_stream s;
+                memset(&s, 0, sizeof s);
+                deflateInit2(&s, f->level, Z_DEFLATED, -15, 8, Z_DEFAULT_STRATEGY);
+                s.next_in = (unsigned char *)f->data + at; s.avail_in = (uInt)k;
+                s.next_out = z; s.avail_out = (uInt)(2 * f->chunk + 1024);
+                deflate(&s, Z_FINISH);
+                zn = s.total_out;
+                deflateEnd(&s);
+            } else {
+                /* streams zlib's family does not make: K_STORED_BLOCKS, a stored block of the first half and a final
+                 * stored block of the rest (zlib never stores compressible bytes); K_FIXED_STORED, a block of fixed-code
+                 * literals for the first half, then a final stored block */
+                size_t h = k / 2, r = k - h;
+                uint64_t acc = 0;
+                int nacc = 0;
+#define BPUT(v, nb) do { acc |= (uint64_t)(v) << nacc; nacc += (nb); while (nacc >= 8) { z[zn++] = (unsigned char)acc; acc >>= 8; nacc -= 8; } } while (0)
+                if (f->kind == K_FIXED_STORED) {
+                    BPUT(0, 1); BPUT(1, 2);
+                    for (size_t i = 0; i < h; ++i) {
+                        unsigned c = f->data[at + i], code, nb;
+                        if (c < 144) { code = 0x30 + c; nb = 8; } else { code = 0x190 + c - 144; nb = 9; }
+                        for (int q = (int)nb - 1; q >= 0; --q) BPUT((code >> q) & 1, 1);
+                    }
+                    BPUT(0, 7);
+                } else {
+                    BPUT(0, 1); BPUT(0, 2);
+                    if (nacc) BPUT(0, 8 - nacc);
+                    BPUT(h & 0xFFFF, 16); BPUT(~h & 0xFFFF, 16);
+                    memcpy(z + zn, f->data + at, h); zn += h;
+                }
+                BPUT(1, 1); BPUT(0, 2);
+                if (nacc) BPUT(0, 8 - nacc);
+                BPUT(r & 0xFFFF, 16); BPUT(~r & 0xFFFF, 16);
+#undef BPUT
+                memcpy(z + zn, f->data + at + h, r); zn += r;
+            }
+            for (size_t t = 0; t < f->chunk_tail; ++t) z[zn++] = (unsigned char)(0xA0 + t);
+            w16(&b, (unsigned)zn);
+            bw(&b, z, zn);
+            at += k;
+        }
+        for (size_t t = 0; t < f->data_tail; ++t) w8(&b, 0x5A);
+        free(z);
+    }
+    if (f->obf)
+        for (size_t i = 0; i < b.n; ++i) b.p[i] = obf(b.p[i], i);
+    return b;
+}
+
+static void put_string(ptest_buf *b, const char *s, int utf16)
+{
+    if (!utf16) { ptest_buf_write(b, s, strlen(s) + 1); return; }
+    /* UTF-8 in, UTF-16LE out */
+    const unsigned char *p = (const unsigned char *)s;
+    while (*p) {
+        uint32_t u;
+        if (*p < 0x80) u = *p++;
+        else if (*p < 0xE0) { u = (uint32_t)(p[0] & 31) << 6 | (p[1] & 63); p += 2; }
+        else if (*p < 0xF0) { u = (uint32_t)(p[0] & 15) << 12 | (uint32_t)(p[1] & 63) << 6 | (p[2] & 63); p += 3; }
+        else { u = (uint32_t)(p[0] & 7) << 18 | (uint32_t)(p[1] & 63) << 12 | (uint32_t)(p[2] & 63) << 6 | (p[3] & 63); p += 4; }
+        if (u >= 0x10000) { u -= 0x10000; w16(b, 0xD800 + (u >> 10)); w16(b, 0xDC00 + (u & 1023)); }
+        else w16(b, u);
+    }
+    w16(b, 0);
+}
+
+/* the header file and the volumes of a set */
+static void build(const sset *S, ptest_buf *hdr, ptest_buf *vols)
+{
+    const int major = major_of(S->version), utf16 = major >= 17, v5 = major <= 5;
+    const int nf = S->nf;
+    ptest_buf *st = calloc((size_t)nf, sizeof *st);
+    uint64_t *off = calloc((size_t)nf, sizeof *off), *cs = calloc((size_t)nf, sizeof *cs);
+    for (int i = 0; i < nf; ++i) if (!S->f[i].share && !S->f[i].link) st[i] = stored_bytes(&S->f[i]);
+    for (int i = 0; i < nf; ++i) cs[i] = S->f[i].share ? cs[S->f[i].share - 1] : S->f[i].link ? 0 : st[i].n;
+    /* the volumes */
+    typedef struct vh { uint32_t first, last; uint64_t f_off, f_exp, f_comp, l_off, l_exp, l_comp; int any; } vh;
+    vh *H = calloc((size_t)S->nvol + 1, sizeof *H);
+    int carry = -1;
+    for (int k = 1; k <= S->nvol; ++k) {
+        ptest_buf *v = &vols[k - 1];
+        memset(v, 0, sizeof *v);
+        zeros(v, 512);
+        vh *h = &H[k];
+        h->first = UINT32_MAX;
+        if (carry >= 0) {
+            const sfile *f = &S->f[carry];
+            h->first = (uint32_t)carry; h->last = (uint32_t)carry; h->any = 1;
+            h->f_off = v->n; h->f_comp = st[carry].n - f->split; h->f_exp = f->n;
+            if (!f->comp) h->f_exp = h->f_comp;
+            bw(v, st[carry].p + f->split, st[carry].n - f->split);
+            carry = -1;
+        }
+        for (int i = 0; i < nf; ++i) {
+            const sfile *f = &S->f[i];
+            if (f->vol != k) continue;
+            if (h->first == UINT32_MAX) h->first = (uint32_t)i;
+            h->last = (uint32_t)i;
+            h->any = 1;
+            if (f->share) { off[i] = off[f->share - 1]; continue; }
+            if (f->link) { off[i] = 1; continue; }
+            if (f->extern_vol) { off[i] = 512; continue; }
+            off[i] = v->n;
+            if (f->split) {
+                h->l_off = v->n; h->l_comp = f->split; h->l_exp = f->comp ? f->n : f->split;
+                bw(v, st[i].p, f->split);
+                carry = i;
+            } else {
+                bw(v, st[i].p, st[i].n);
+            }
+        }
+        if (h->first == UINT32_MAX) h->first = 0;
+        unsigned char *p = v->p;
+        put32(p, 0x28635349); put32(p + 4, S->version); put32(p + 8, 0); put32(p + 12, 512); put32(p + 16, 0);
+        if (v5) {
+            put32(p + 20, 512); put32(p + 28, h->first); put32(p + 32, h->last);
+            put32(p + 36, (uint32_t)h->f_off); put32(p + 40, (uint32_t)h->f_exp); put32(p + 44, (uint32_t)h->f_comp);
+            put32(p + 48, (uint32_t)h->l_off); put32(p + 52, (uint32_t)h->l_exp); put32(p + 56, (uint32_t)h->l_comp);
+        } else {
+            put64(p + 20, 512); put32(p + 28, h->first); put32(p + 32, h->last);
+            put64(p + 36, h->f_off); put64(p + 44, h->f_exp); put64(p + 52, h->f_comp);
+            put64(p + 60, h->l_off); put64(p + 68, h->l_exp); put64(p + 76, h->l_comp);
+        }
+        /* a recognisable pattern in the rest of the header area */
+        for (int q = 100; q < 512; q += 7) p[q] = (unsigned char)(q * 13 + k);
+    }
+    /* the directories */
+    const char *dirs[64];
+    int ndir = 0;
+    for (int i = 0; i < nf; ++i) {
+        int found = 0;
+        for (int d = 0; d < ndir; ++d) if (strcmp(dirs[d], S->f[i].dir) == 0) found = 1;
+        if (!found) dirs[ndir++] = S->f[i].dir;
+    }
+    /* the header file: common header, cabinet descriptor at 0x200, file table at 0x600 */
+    memset(hdr, 0, sizeof *hdr);
+    w32(hdr, 0x28635349); w32(hdr, S->version); w32(hdr, 0); w32(hdr, 0x200); w32(hdr, 0x400);
+    zeros(hdr, 0x600 - hdr->n);
+    ptest_buf ft = { 0 };
+    zeros(&ft, 4u * (unsigned)(ndir + (v5 ? nf : 0)));
+    uint32_t *doff = calloc((size_t)ndir, sizeof *doff), *noff = calloc((size_t)nf, sizeof *noff);
+    for (int d = 0; d < ndir; ++d) { doff[d] = (uint32_t)ft.n; put_string(&ft, dirs[d], utf16); }
+    for (int i = 0; i < nf; ++i) { noff[i] = (uint32_t)ft.n; put_string(&ft, S->f[i].name, utf16); }
+    while (ft.n % 8) w8(&ft, 0);
+    uint32_t ft2 = (uint32_t)ft.n;
+    for (int d = 0; d < ndir; ++d) put32(ft.p + 4 * d, doff[d]);
+    for (int i = 0; i < nf; ++i) {
+        const sfile *f = &S->f[i];
+        int di = 0;
+        for (int d = 0; d < ndir; ++d) if (strcmp(dirs[d], f->dir) == 0) di = d;
+        unsigned flags = (f->comp ? 4u : 0u) | (f->obf ? 2u : 0u) | (f->invalid ? 8u : 0u) | (f->split && !v5 ? 1u : 0u);
+        const sfile *src = f->share ? &S->f[f->share - 1] : f;
+        uint64_t es = src->n, csz = cs[i];
+        if (f->link) { es = S->f[f->link - 1].n; csz = 0; }
+        if (v5) {
+            put32(ft.p + 4 * (ndir + i), (uint32_t)ft.n);
+            w32(&ft, noff[i]); w32(&ft, (uint32_t)di); w16(&ft, flags); w32(&ft, (uint32_t)es); w32(&ft, (uint32_t)csz);
+            zeros(&ft, 0x14); w32(&ft, (uint32_t)off[i]); zeros(&ft, 16);
+        } else {
+            w16(&ft, flags); w64(&ft, es); w64(&ft, csz); w64(&ft, off[i]); zeros(&ft, 16); zeros(&ft, 16);
+            w32(&ft, noff[i]); w16(&ft, (unsigned)di); zeros(&ft, 12);
+            w32(&ft, f->link ? (uint32_t)(f->link - 1) : 0); w32(&ft, 0); w8(&ft, f->link ? 1 : 0);
+            w16(&ft, f->extern_vol ? (unsigned)(S->nvol + 5) : (unsigned)f->vol);
+        }
+    }
+    ptest_buf_write(hdr, ft.p, ft.n);
+    unsigned char *cd = hdr->p + 0x200;
+    put32(cd + 0x0C, 0x400); put32(cd + 0x14, (uint32_t)ft.n); put32(cd + 0x18, (uint32_t)ft.n);
+    put32(cd + 0x1C, (uint32_t)ndir); put32(cd + 0x28, (uint32_t)nf); put32(cd + 0x2C, v5 ? 0 : ft2);
+    for (int i = 0; i < nf; ++i) free(st[i].p);
+    free(st); free(off); free(cs); free(H); free(ft.p); free(doff); free(noff);
+}
+
+/* ---- the plugin's calls over memory ------------------------------------------------------------------------------- */
+
+typedef struct lmember { char *path; uint64_t size, at; uint32_t kind, where; size_t nx; } lmember;
+typedef struct listing { lmember *m; size_t n, cap; int order_ok, parents_ok; } listing;
+
+static int collect(void *user, const vg_member *m)
+{
+    listing *l = user;
+    if (l->n == l->cap) { l->cap = l->cap ? l->cap * 2 : 64; l->m = realloc(l->m, l->cap * sizeof *l->m); }
+    if (l->n && strcmp(l->m[l->n - 1].path, m->path) >= 0) l->order_ok = 0;
+    const char *slash = strrchr(m->path, '/');
+    if (slash) {
+        size_t pn = (size_t)(slash - m->path);
+        int found = 0;
+        for (size_t i = l->n; i-- > 0;)
+            if (strlen(l->m[i].path) == pn && memcmp(l->m[i].path, m->path, pn) == 0 && l->m[i].kind == VG_DIR) { found = 1; break; }
+        if (!found) l->parents_ok = 0;
+    }
+    uint64_t sum = 0;
+    for (size_t i = 0; i < m->nextents; ++i) sum += m->extents[i].n;
+    if (sum != m->size || (m->kind == VG_FILE && m->where != VG_IN_CONTENT)) l->order_ok = 0;
+    lmember x = { strdup(m->path), m->size, m->nextents ? m->extents[0].at : 0, m->kind, m->where, m->nextents };
+    l->m[l->n++] = x;
+    return VG_OK;
+}
+static void free_listing(listing *l) { for (size_t i = 0; i < l->n; ++i) free(l->m[i].path); free(l->m); memset(l, 0, sizeof *l); }
+static const lmember *find_member(const listing *l, const char *path)
+{
+    for (size_t i = 0; i < l->n; ++i) if (strcmp(l->m[i].path, path) == 0) return &l->m[i];
+    return NULL;
+}
+
+static int do_list(const ptest_buf *c, const ptest_buf *h, listing *l, char *err)
+{
+    ptest_mem m, hm;
+    vg_reader r = ptest_reader(&m, c->p, c->n), side = ptest_reader(&hm, h->p, h->n);
+    memset(l, 0, sizeof *l);
+    l->order_ok = l->parents_ok = 1;
+    return P->list_sides(&r, &side, collect, l, err, 512);
+}
+
+static int do_decode(const ptest_buf *c, const ptest_buf *h, ptest_buf *content, ptest_buf *record, char *err)
+{
+    ptest_mem m, hm;
+    vg_reader r = ptest_reader(&m, c->p, c->n), side = ptest_reader(&hm, h->p, h->n);
+    memset(content, 0, sizeof *content);
+    memset(record, 0, sizeof *record);
+    vg_writer cw = ptest_writer(content), rw = ptest_writer(record);
+    return P->decode_sides(&r, &side, &cw, &rw, err, 512);
+}
+
+/* What a record says about its units, read here only to report: the kinds of its units. */
+typedef struct rstat { uint64_t chunks, family, tokens, index_n, first_family; } rstat;
+static int gv(const unsigned char *p, size_t n, size_t *i, uint64_t *v)
+{
+    *v = 0;
+    for (int s = 0; s < 64; s += 7) { if (*i >= n) return -1; unsigned b = p[(*i)++]; *v |= (uint64_t)(b & 0x7f) << s; if (!(b & 0x80)) return 0; }
+    return -1;
+}
+static uint64_t g64(const unsigned char *p) { uint64_t v = 0; for (int i = 7; i >= 0; --i) v = v << 8 | p[i]; return v; }
+static rstat record_stats(const vg_reader *rec)
+{
+    rstat s = { 0 };
+    s.first_family = UINT64_MAX;
+    if (rec->size < 40) return s;
+    unsigned char t[40];
+    rec->read(rec->ctx, rec->size - 40, t, 40);
+    uint64_t at = g64(t + 24), n = g64(t + 32);
+    s.index_n = n + 40;
+    unsigned char *b = malloc(n ? n : 1);
+    rec->read(rec->ctx, at, b, n);
+    size_t i = 0;
+    uint64_t nv, nfc, v, rat = 0;
+    gv(b, n, &i, &nv);
+    for (uint64_t k = 0; k < nv; ++k) { gv(b, n, &i, &v); gv(b, n, &i, &v); }
+    gv(b, n, &i, &nfc);
+    for (uint64_t j = 0; j < nfc; ++j) {
+        uint64_t nc, base, tail;
+        gv(b, n, &i, &nc); gv(b, n, &i, &base); gv(b, n, &i, &tail);
+        for (uint64_t q = 0; q < nc; ++q) {
+            uint64_t L, ct, pc, rn, ncp;
+            gv(b, n, &i, &L); gv(b, n, &i, &ct); gv(b, n, &i, &pc); gv(b, n, &i, &rn); gv(b, n, &i, &ncp);
+            for (uint64_t k = 0; k < ncp; ++k) { gv(b, n, &i, &v); gv(b, n, &i, &v); gv(b, n, &i, &v); gv(b, n, &i, &v); i += 2; }
+            unsigned char kind = 0;
+            rec->read(rec->ctx, rat, &kind, 1);
+            s.chunks++;
+            if (kind == VGU_FAMILY) { if (!s.family) s.first_family = rat; s.family++; } else if (kind == VGU_TOKENS) s.tokens++;
+            rat += rn;
+        }
+        rat += tail;
+    }
+    free(b);
+    return s;
+}
+
+/* decode, then encode whole and at random ranges; 1 when it all holds */
+static int round_trip(const char *label, const ptest_buf *c, const ptest_buf *h, ptest_buf *content, ptest_buf *record, int nrandom)
+{
+    char err[512] = "";
+    int ok = do_decode(c, h, content, record, err) == VG_OK;
+    CHECK(ok);
+    if (!ok) { fprintf(stderr, "  %s: decode: %s\n", label, err); return 0; }
+    ptest_mem cm, rm, hm;
+    vg_reader cr = ptest_reader(&cm, content->p, content->n), rr = ptest_reader(&rm, record->p, record->n), side = ptest_reader(&hm, h->p, h->n);
+    uint64_t sz = P->encoded_size_sides(&cr, &rr, &side, err, sizeof err);
+    CHECK(sz == c->n);
+    void *e = P->encoder_open_sides(&cr, &rr, &side, err, sizeof err);
+    CHECK(e != NULL);
+    if (!e) { fprintf(stderr, "  %s: encoder_open: %s\n", label, err); return 0; }
+    unsigned char *out = malloc(c->n + 1);
+    int whole = P->encode(e, 0, out, c->n, err, sizeof err) == VG_OK && memcmp(out, c->p, c->n) == 0;
+    CHECK(whole);
+    if (!whole) fprintf(stderr, "  %s: whole encode differs (%s)\n", label, err);
+    int ranges = 1;
+    for (int k = 0; k < nrandom && c->n; ++k) {
+        uint64_t at = rnd() % c->n;
+        size_t n = (size_t)(rnd() % 70000) + 1;
+        if (n > c->n - at) n = (size_t)(c->n - at);
+        if (P->encode(e, at, out, n, err, sizeof err) != VG_OK || memcmp(out, c->p + at, n) != 0) { ranges = 0; fprintf(stderr, "  %s: range %llu+%zu: %s\n", label, (unsigned long long)at, n, err); break; }
+    }
+    CHECK(ranges);
+    /* a reader past the end is refused */
+    CHECK(P->encode(e, c->n, out, 1, err, sizeof err) == VG_ERR);
+    P->encoder_close(e);
+    free(out);
+    return whole && ranges;
+}
+
+/* every listed file's bytes in the content are its data */
+static void check_member(const char *label, const listing *l, const ptest_buf *content, const char *path, const unsigned char *data, size_t n)
+{
+    const lmember *m = find_member(l, path);
+    CHECK(m != NULL);
+    if (!m) { fprintf(stderr, "  %s: no member %s\n", label, path); return; }
+    CHECK(m->kind == VG_FILE && m->size == n && m->where == VG_IN_CONTENT);
+    if (n) CHECK(m->nx == 1 && m->at + n <= content->n && memcmp(content->p + m->at, data, n) == 0);
+    else CHECK(m->nx == 0);
+}
+
+/* ---- sources ------------------------------------------------------------------------------------------------------ */
+
+static unsigned char *text_src, *rand_src, *mix_src, *zero_src;
+static const size_t TEXT_N = 300000, RAND_N = 70000, MIX_N = 200000, ZERO_N = 90000;
+
+static void make_sources(void)
+{
+    text_src = malloc(TEXT_N); rand_src = malloc(RAND_N); mix_src = malloc(MIX_N); zero_src = calloc(ZERO_N, 1);
+    static const char *W[] = { "install", "shield ", "volume ", "data1 ", "cabinet ", "the ", "of ", "chunk ", "zlib\n", "file " };
+    for (size_t i = 0; i < TEXT_N;) { const char *w = W[rnd() % 10]; for (const char *p = w; *p && i < TEXT_N; ++p) text_src[i++] = (unsigned char)*p; }
+    for (size_t i = 0; i < RAND_N; ++i) rand_src[i] = (unsigned char)rnd();
+    for (size_t i = 0; i < MIX_N; ++i) mix_src[i] = (i / 4096) % 2 ? (unsigned char)rnd() : text_src[i % TEXT_N];
+}
+
+/* ---- the synthetic suite ------------------------------------------------------------------------------------------ */
+
+typedef struct stats_total { uint64_t family, tokens; } stats_total;
+static stats_total TOT;
+
+/* one set: list it, decode and encode it, check its members; returns the record's stats */
+static rstat run_set(const char *label, const sset *S, int joined_from, int joined_to, listing *lout, ptest_buf *cout)
+{
+    ptest_buf hdr, vols[8];
+    build(S, &hdr, vols);
+    ptest_buf c = { 0 };
+    for (int k = joined_from; k <= joined_to; ++k) ptest_buf_write(&c, vols[k - 1].p, vols[k - 1].n);
+    listing l;
+    char err[512] = "";
+    int lok = do_list(&c, &hdr, &l, err) == VG_OK;
+    CHECK(lok);
+    if (!lok) fprintf(stderr, "  %s: list: %s\n", label, err);
+    CHECK(l.order_ok && l.parents_ok);
+    ptest_mem m;
+    vg_reader r = ptest_reader(&m, c.p, c.n);
+    CHECK(P->recognise(&r) == 1);
+    ptest_buf content = { 0 }, record = { 0 };
+    rstat st = { 0 };
+    if (round_trip(label, &c, &hdr, &content, &record, 60)) {
+        ptest_mem rm;
+        vg_reader rr = ptest_reader(&rm, record.p, record.n);
+        st = record_stats(&rr);
+        TOT.family += st.family; TOT.tokens += st.tokens;
+        fprintf(stderr, "  %s: container %zu, content %zu, record %zu (index %llu), %llu chunks: %llu family, %llu tokens; %zu members\n",
+                label, c.n, content.n, record.n, (unsigned long long)st.index_n, (unsigned long long)st.chunks, (unsigned long long)st.family,
+                (unsigned long long)st.tokens, l.n);
+    }
+    if (lout) *lout = l; else free_listing(&l);
+    if (cout) *cout = content; else free(content.p);
+    free(record.p);
+    free(c.p);
+    free(hdr.p);
+    for (int k = 0; k < S->nvol; ++k) free(vols[k].p);
+    return st;
+}
+
+static void basic_sets(void)
+{
+    for (int pass = 0; pass < 3; ++pass) {
+        uint32_t version = pass == 0 ? 0x01005201u : pass == 1 ? 0x0100600Cu : 0x020006A4u;   /* 5, 6, 17 */
+        const char *vn = pass == 0 ? "v5" : pass == 1 ? "v6" : "v17";
+        sfile F[] = {
+            { "", "readme.txt", text_src, 5000, 0, 0, K_ZLIB, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0 },
+            { "Data", "text.bin", text_src, TEXT_N, 1, 0, K_ZLIB, 32768, 6, 0, 0, 1, 0, 0, 0, 0, 0 },
+            { "Data\\Sub", "mix.bin", mix_src, MIX_N, 1, 0, K_ZLIB, 10240, 6, 0, 0, 1, 0, 0, 0, 0, 0 },
+            { "Data\\Sub", "random.bin", rand_src, RAND_N, 1, 0, K_ZLIB, 32768, 6, 0, 0, 1, 0, 0, 0, 0, 0 },
+            { "Data", "obf.bin", text_src + 1000, 100000, 1, 1, K_ZLIB, 32768, 6, 0, 0, 1, 0, 0, 0, 0, 0 },
+            { "Data", "obfstored.bin", mix_src, 70000, 0, 1, K_ZLIB, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0 },
+            { "Data", "zeros.bin", zero_src, ZERO_N, 1, 0, K_ZLIB, 32768, 9, 0, 0, 1, 0, 0, 0, 0, 0 },
+            { "Data", "stored-blocks.bin", text_src, 40000, 1, 0, K_STORED_BLOCKS, 16384, 6, 0, 0, 1, 0, 0, 0, 0, 0 },
+            { "Data", "fixed.bin", text_src + 7, 9000, 1, 1, K_FIXED_STORED, 4096, 6, 0, 0, 1, 0, 0, 0, 0, 0 },
+            { "Data", "tails.bin", text_src + 99, 50000, 1, 0, K_ZLIB, 32768, 6, 3, 5, 1, 0, 0, 0, 0, 0 },
+            { "Data", "empty.txt", text_src, 0, 0, 0, K_ZLIB, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0 },
+            { "Data", "emptyz.bin", text_src, 0, 1, 0, K_ZLIB, 32768, 6, 0, 0, 1, 0, 0, 0, 0, 0 },
+            { "Data", "invalid.bin", text_src, 100, 0, 0, K_ZLIB, 0, 0, 0, 0, 1, 0, 1, 0, 0, 0 },
+            { "Other", "shared.bin", NULL, 0, 1, 0, K_ZLIB, 32768, 6, 0, 0, 1, 0, 0, 2, 0, 0 },
+            { "Data", "readme.txt", text_src + 5, 300, 0, 0, K_ZLIB, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0 },   /* a duplicate path */
+            { "Data\\..\\.", "caf\xc3\xa9 [1].txt", text_src + 3, 777, 1, 0, K_ZLIB, 32768, 6, 0, 0, 1, 0, 0, 0, 0, 0 },
+            { "Ext", "elsewhere.bin", text_src, 100, 0, 0, K_ZLIB, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1 },
+            { "Data", "linked.bin", NULL, 0, 1, 0, K_ZLIB, 32768, 6, 0, 0, 1, 0, 0, 0, 2, 0 },
+        };
+        int nf = (int)(sizeof F / sizeof F[0]);
+        /* names as the header holds them: Windows-1252 below 17 ("caf\xE9"), UTF-8 written as UTF-16 from 17 */
+        if (pass < 2) F[15].name = "caf\xe9 [1]\x81.txt";
+        F[13].data = F[1].data; F[13].n = F[1].n;
+        F[17].data = F[1].data; F[17].n = F[1].n;
+        if (pass == 0) F[17].link = 0, F[17].data = text_src, F[17].n = 10, F[17].comp = 0;   /* (no links in 5) */
+        if (pass == 0) F[16].extern_vol = 0, F[16].vol = 1;
+        sset S = { version, 1, F, nf };
+        listing l;
+        ptest_buf content;
+        char label[64];
+        snprintf(label, sizeof label, "synthetic %s", vn);
+        rstat st = run_set(label, &S, 1, 1, &l, &content);
+        CHECK(st.family >= 20);
+        CHECK(st.tokens >= 4);      /* stored-blocks.bin (3 chunks) and fixed.bin (3 chunks) */
+        if (content.p) {
+            check_member(label, &l, &content, "readme.txt", text_src, 5000);
+            check_member(label, &l, &content, "Data/text.bin", text_src, TEXT_N);
+            check_member(label, &l, &content, "Data/Sub/mix.bin", mix_src, MIX_N);
+            check_member(label, &l, &content, "Data/Sub/random.bin", rand_src, RAND_N);
+            check_member(label, &l, &content, "Data/obf.bin", text_src + 1000, 100000);
+            check_member(label, &l, &content, "Data/obfstored.bin", mix_src, 70000);
+            check_member(label, &l, &content, "Data/zeros.bin", zero_src, ZERO_N);
+            check_member(label, &l, &content, "Data/stored-blocks.bin", text_src, 40000);
+            check_member(label, &l, &content, "Data/fixed.bin", text_src + 7, 9000);
+            check_member(label, &l, &content, "Data/tails.bin", text_src + 99, 50000);
+            check_member(label, &l, &content, "Data/empty.txt", NULL, 0);
+            check_member(label, &l, &content, "Data/emptyz.bin", NULL, 0);
+            check_member(label, &l, &content, "Other/shared.bin", text_src, TEXT_N);
+            check_member(label, &l, &content, "Data/readme.txt", text_src + 5, 300);
+            CHECK(find_member(&l, "Data/invalid.bin") == NULL);
+            const lmember *a = find_member(&l, "Data/text.bin"), *b = find_member(&l, "Other/shared.bin");
+            CHECK(a && b && a->at == b->at);
+            if (pass < 2) check_member(label, &l, &content, "Data/%2E%2E/caf\xc3\xa9 [1]%81.txt", text_src + 3, 777);
+            else check_member(label, &l, &content, "Data/%2E%2E/caf\xc3\xa9 [1].txt", text_src + 3, 777);
+            if (pass == 0) {
+                check_member(label, &l, &content, "Ext/elsewhere.bin", text_src, 100);
+                check_member(label, &l, &content, "Data/linked.bin", text_src, 10);
+            } else {
+                CHECK(find_member(&l, "Ext/elsewhere.bin") == NULL);
+                check_member(label, &l, &content, "Data/linked.bin", text_src, TEXT_N);
+                const lmember *k = find_member(&l, "Data/linked.bin");
+                CHECK(a && k && a->at == k->at);
+            }
+            /* the content starts with the volume's header, as it is */
+            CHECK(content.n > 512 && content.p[0] == 'I' && content.p[1] == 'S' && content.p[2] == 'c' && content.p[3] == '(');
+        }
+        free(content.p);
+        free_listing(&l);
+    }
+    /* duplicate paths: the second readme.txt at the root is "readme.txt~2" */
+    {
+        sfile F[] = {
+            { "", "a.txt", text_src, 100, 0, 0, K_ZLIB, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0 },
+            { "", "A.txt", text_src + 1, 100, 0, 0, K_ZLIB, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0 },
+            { ".", "a.txt", text_src + 2, 100, 1, 0, K_ZLIB, 32768, 6, 0, 0, 1, 0, 0, 0, 0, 0 },
+            { "a.txt", "b", text_src + 3, 100, 0, 0, K_ZLIB, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0 },
+            { "", "", text_src + 4, 100, 0, 0, K_ZLIB, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0 },
+            { "x\ty", "..", text_src + 5, 100, 0, 0, K_ZLIB, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0 },
+        };
+        sset S = { 0x0100600Cu, 1, F, 6 };
+        listing l;
+        ptest_buf content;
+        run_set("names", &S, 1, 1, &l, &content);
+        if (content.p) {
+            check_member("names", &l, &content, "a.txt~2", text_src, 100);   /* "a.txt" is the folder of a.txt/b */
+            check_member("names", &l, &content, "A.txt", text_src + 1, 100);
+            check_member("names", &l, &content, "a.txt~3", text_src + 2, 100);
+            check_member("names", &l, &content, "a.txt/b", text_src + 3, 100);
+            check_member("names", &l, &content, "%2E", text_src + 4, 100);
+            check_member("names", &l, &content, "x%09y/%2E%2E", text_src + 5, 100);
+            const lmember *d = find_member(&l, "a.txt");
+            CHECK(d && d->kind == VG_DIR);
+        }
+        free(content.p);
+        free_listing(&l);
+    }
+}
+
+/* a file split across two volumes: the joined volumes list it, either volume alone keeps its piece as it is */
+static void split_sets(void)
+{
+    for (int pass = 0; pass < 2; ++pass) {
+        uint32_t version = pass ? 0x0100600Cu : 0x01005201u;
+        sfile F[] = {
+            { "D", "one.bin", text_src, 60000, 1, 1, K_ZLIB, 32768, 6, 0, 0, 1, 0, 0, 0, 0, 0 },
+            { "D", "two.bin", mix_src, MIX_N, 1, 1, K_ZLIB, 32768, 6, 0, 0, 1, 40001, 0, 0, 0, 0 },   /* split, obfuscated */
+            { "D", "three.bin", rand_src, RAND_N, 0, 0, K_ZLIB, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0 },
+            { "D", "four.bin", text_src + 5, 120000, 0, 1, K_ZLIB, 0, 0, 0, 0, 2, 50000, 0, 0, 0, 0 },  /* split, stored */
+            { "D", "five.bin", text_src + 9, 90000, 1, 0, K_ZLIB, 32768, 6, 0, 0, 3, 0, 0, 0, 0, 0 },
+        };
+        sset S = { version, 3, F, 5 };
+        listing l;
+        ptest_buf content;
+        char label[64];
+        snprintf(label, sizeof label, "split %s, volumes 1-3 joined", pass ? "v6" : "v5");
+        run_set(label, &S, 1, 3, &l, &content);
+        if (content.p) {
+            check_member(label, &l, &content, "D/one.bin", text_src, 60000);
+            check_member(label, &l, &content, "D/two.bin", mix_src, MIX_N);
+            check_member(label, &l, &content, "D/three.bin", rand_src, RAND_N);
+            check_member(label, &l, &content, "D/four.bin", text_src + 5, 120000);
+            check_member(label, &l, &content, "D/five.bin", text_src + 9, 90000);
+        }
+        free(content.p);
+        free_listing(&l);
+        snprintf(label, sizeof label, "split %s, volume 1 alone", pass ? "v6" : "v5");
+        run_set(label, &S, 1, 1, &l, &content);
+        CHECK(find_member(&l, "D/one.bin") != NULL && find_member(&l, "D/two.bin") == NULL && find_member(&l, "D/three.bin") == NULL);
+        free(content.p);
+        free_listing(&l);
+        snprintf(label, sizeof label, "split %s, volume 2 alone", pass ? "v6" : "v5");
+        run_set(label, &S, 2, 2, &l, &content);
+        CHECK(find_member(&l, "D/two.bin") == NULL && find_member(&l, "D/three.bin") != NULL && find_member(&l, "D/four.bin") == NULL);
+        free(content.p);
+        free_listing(&l);
+        snprintf(label, sizeof label, "split %s, volumes 2-3 joined", pass ? "v6" : "v5");
+        run_set(label, &S, 2, 3, &l, &content);
+        CHECK(find_member(&l, "D/two.bin") == NULL && find_member(&l, "D/three.bin") != NULL && find_member(&l, "D/four.bin") != NULL &&
+              find_member(&l, "D/five.bin") != NULL);
+        if (content.p) check_member(label, &l, &content, "D/four.bin", text_src + 5, 120000);
+        free(content.p);
+        free_listing(&l);
+    }
+}
+
+/* ---- refusals ----------------------------------------------------------------------------------------------------- */
+
+static void expect_refusal(const char *label, const ptest_buf *c, const ptest_buf *h, const char *needle)
+{
+    listing l;
+    ptest_buf content, record;
+    char err[512] = "", err2[512] = "";
+    int lr = do_list(c, h, &l, err);
+    free_listing(&l);
+    int dr = do_decode(c, h, &content, &record, err2);
+    free(content.p); free(record.p);
+    CHECK(dr == VG_ERR);
+    if (dr != VG_ERR) fprintf(stderr, "  %s: decode took it\n", label);
+    const char *why = lr == VG_ERR ? err : err2;
+    if (needle) {
+        CHECK(strstr(why, needle) != NULL || strstr(err2, needle) != NULL);
+        if (!strstr(why, needle) && !strstr(err2, needle)) fprintf(stderr, "  %s: refused as \"%s\" / \"%s\", not \"%s\"\n", label, err, err2, needle);
+    }
+}
+
+static void refusals(void)
+{
+    sfile F[] = {
+        { "D", "a.bin", text_src, 50000, 1, 0, K_ZLIB, 32768, 6, 0, 0, 1, 0, 0, 0, 0, 0 },
+        { "D", "b.bin", mix_src, 20000, 0, 1, K_ZLIB, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0 },
+    };
+    sset S = { 0x0100600Cu, 1, F, 2 };
+    ptest_buf hdr, vol[1];
+    build(&S, &hdr, vol);
+    ptest_buf c = { 0 }, h = { 0 };
+    const size_t hs = 20 + 64;
+    /* file a's descriptor: in the file table at 0x600 + ft2 */
+    uint32_t ft2 = (uint32_t)hdr.p[0x200 + 0x2C] | (uint32_t)hdr.p[0x200 + 0x2D] << 8;
+    unsigned char *d0 = NULL;
+#define FRESH() do { free(c.p); free(h.p); c.p = malloc(vol[0].n); memcpy(c.p, vol[0].p, vol[0].n); c.n = c.cap = vol[0].n; \
+                     h.p = malloc(hdr.n); memcpy(h.p, hdr.p, hdr.n); h.n = h.cap = hdr.n; d0 = h.p + 0x600 + ft2; } while (0)
+    FRESH(); c.n = 100; expect_refusal("truncated volume", &c, &h, "runs past");
+    FRESH(); c.p[0] = 'X'; expect_refusal("no signature", &c, &h, "not an InstallShield data volume");
+    FRESH(); c.p[5] ^= 1; expect_refusal("another version word", &c, &h, "not an InstallShield data volume");
+    FRESH(); h.p[7] = 9; expect_refusal("unknown version", &c, &h, "version word");
+    FRESH(); h.n = 0x610; expect_refusal("short header file", &c, &h, "header file");
+    FRESH(); put32(h.p + 0x200 + 0x28, 1000000); expect_refusal("too many files", &c, &h, "descriptors");
+    FRESH(); put64(d0 + 0x57 + 18, 600); expect_refusal("overlapping files", &c, &h, "overlap");
+    FRESH(); put64(d0 + 18, 40); expect_refusal("data over the volume header", &c, &h, "not inside its volume");
+    FRESH(); put64(d0 + 2, 50001); expect_refusal("wrong expanded size", &c, &h, "inflate to");
+    FRESH(); put64(d0 + 2, 49999); expect_refusal("expanded size short", &c, &h, NULL);
+    FRESH(); c.p[512 + 2 + 3] ^= 0xFF; expect_refusal("a damaged chunk", &c, &h, NULL);
+    FRESH(); put64(d0 + 2, 1ull << 40); expect_refusal("a decompression bomb", &c, &h, "more bytes than deflate");
+    FRESH(); d0[62] = 50; expect_refusal("a directory the header lacks", &c, &h, "directory or name");
+    FRESH(); put32(d0 + 58, (uint32_t)hdr.n); expect_refusal("a name the header lacks", &c, &h, "directory or name");
+    FRESH(); put64(d0 + 0x57 + 10, 20001); put64(d0 + 0x57 + 2, 20001); expect_refusal("stored file past the container", &c, &h, "runs past");
+    /* a record made with one header file does not encode with another */
+    {
+        FRESH();
+        ptest_buf content, record;
+        char err[512];
+        CHECK(do_decode(&c, &h, &content, &record, err) == VG_OK);
+        ptest_mem cm, rm, hm;
+        vg_reader cr = ptest_reader(&cm, content.p, content.n), rr = ptest_reader(&rm, record.p, record.n);
+        h.p[0x600 + ft2] ^= 2;      /* file a: obfuscated now */
+        vg_reader side = ptest_reader(&hm, h.p, h.n);
+        void *e = P->encoder_open_sides(&cr, &rr, &side, err, sizeof err);
+        unsigned char *out = malloc(c.n);
+        int same = e && P->encode(e, 0, out, c.n, err, sizeof err) == VG_OK && memcmp(out, c.p, c.n) == 0;
+        CHECK(!same);
+        if (e) P->encoder_close(e);
+        h.p[0x600 + ft2] ^= 2;
+        put64(h.p + 0x600 + ft2 + 2, 50001);      /* file a: a byte longer */
+        side = ptest_reader(&hm, h.p, h.n);
+        e = P->encoder_open_sides(&cr, &rr, &side, err, sizeof err);
+        CHECK(e == NULL);
+        if (e) P->encoder_close(e);
+        free(out);
+        /* a family unit whose known-answer check this build's zlib does not give is refused when the encoder opens */
+        h.p[0x600 + ft2 + 2] = hdr.p[0x600 + ft2 + 2];
+        memcpy(h.p, hdr.p, hdr.n);
+        side = ptest_reader(&hm, h.p, h.n);
+        rr = ptest_reader(&rm, record.p, record.n);
+        e = P->encoder_open_sides(&cr, &rr, &side, err, sizeof err);
+        CHECK(e != NULL);
+        if (e) P->encoder_close(e);
+        rstat st = record_stats(&rr);
+        CHECK(st.first_family != UINT64_MAX);
+        if (st.first_family != UINT64_MAX) {
+            record.p[st.first_family + 1 + 5] ^= 0x10;    /* the first byte of its known-answer CRC (after the kind and a 5-byte setting) */
+            e = P->encoder_open_sides(&cr, &rr, &side, err, sizeof err);
+            CHECK(e == NULL);
+            if (e) P->encoder_close(e);
+            else CHECK(strstr(err, "chunk 0") != NULL);
+        }
+        free(content.p); free(record.p);
+    }
+#undef FRESH
+    free(c.p); free(h.p); free(hdr.p); free(vol[0].p);
+    (void)hs;
+}
+
+/* ---- fuzz --------------------------------------------------------------------------------------------------------- */
+
+static int count_member(void *user, const vg_member *m) { (void)m; ++*(size_t *)user; return VG_OK; }
+
+static void fuzz(int rounds)
+{
+    sfile F[] = {
+        { "D", "a.bin", text_src, 40000, 1, 1, K_ZLIB, 16384, 6, 0, 0, 1, 0, 0, 0, 0, 0 },
+        { "D", "b.bin", mix_src, 9000, 0, 1, K_ZLIB, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0 },
+        { "E", "c.bin", text_src + 3, 20000, 1, 0, K_FIXED_STORED, 8192, 6, 0, 0, 1, 0, 0, 0, 0, 0 },
+        { "E", "d.bin", mix_src, 30000, 1, 0, K_ZLIB, 16384, 6, 0, 0, 2, 0, 0, 0, 0, 0 },
+        { "E", "e.bin", text_src, 30000, 1, 1, K_ZLIB, 16384, 6, 0, 0, 2, 2000, 0, 0, 0, 0 },
+        { "E", "f.bin", rand_src, 3000, 0, 0, K_ZLIB, 0, 0, 0, 0, 3, 0, 0, 0, 0, 0 },
+    };
+    sset S = { 0x0100600Cu, 3, F, 6 };
+    ptest_buf hdr, vols[3], a = { 0 };
+    build(&S, &hdr, vols);
+    for (int k = 0; k < 3; ++k) ptest_buf_write(&a, vols[k].p, vols[k].n);
+    ptest_buf c0, r0;
+    char err[512];
+    int base = do_decode(&a, &hdr, &c0, &r0, err) == VG_OK;
+    CHECK(base);
+    if (!base) { fprintf(stderr, "  fuzz base: %s\n", err); return; }
+    unsigned char *x = malloc(a.n), *hx = malloc(hdr.n), *y = malloc(r0.n), *out = malloc(a.n + 1);
+    int decoded = 0, opened = 0, wrong = 0;
+    for (int it = 0; it < rounds; ++it) {
+        /* the volumes or the header file, damaged: whenever decode takes them, encode gives the volumes back exactly */
+        memcpy(x, a.p, a.n);
+        memcpy(hx, hdr.p, hdr.n);
+        int flips = 1 + (int)(rnd() % 6);
+        for (int f = 0; f < flips; ++f) {
+            int where = (int)(rnd() % 3);
+            if (where == 0) {
+                size_t at = rnd() % 2 ? (size_t)(rnd() % a.n) : (size_t)(rnd() % 96) + (rnd() % 3) * (vols[0].n);
+                if (at >= a.n) at = a.n - 1;
+                x[at] = rnd() % 2 ? (unsigned char)rnd() : (unsigned char)(x[at] ^ (1u << (rnd() % 8)));
+            } else {
+                size_t at = rnd() % 2 ? (size_t)(rnd() % hdr.n) : 0x600 + (size_t)(rnd() % (hdr.n - 0x600));
+                if (rnd() % 4 == 0) at = 0x200 + (size_t)(rnd() % 0x30);
+                hx[at] = rnd() % 2 ? (unsigned char)rnd() : (unsigned char)(hx[at] ^ (1u << (rnd() % 8)));
+            }
+        }
+        ptest_buf xb = { x, rnd() % 16 == 0 ? (size_t)(rnd() % a.n) : a.n, a.n };
+        ptest_buf hb = { hx, rnd() % 32 == 0 ? (size_t)(rnd() % hdr.n) : hdr.n, hdr.n };
+        ptest_mem m, hm;
+        vg_reader r = ptest_reader(&m, xb.p, xb.n), side = ptest_reader(&hm, hb.p, hb.n);
+        size_t count = 0;
+        P->recognise(&r);
+        P->list_sides(&r, &side, count_member, &count, err, sizeof err);
+        ptest_buf c, rec;
+        if (do_decode(&xb, &hb, &c, &rec, err) == VG_OK) {
+            ++decoded;
+            ptest_mem cm, rm;
+            vg_reader cr = ptest_reader(&cm, c.p, c.n), rr = ptest_reader(&rm, rec.p, rec.n);
+            void *e = P->encoder_open_sides(&cr, &rr, &side, err, sizeof err);
+            if (!e || P->encode(e, 0, out, xb.n, err, sizeof err) != VG_OK || memcmp(out, xb.p, xb.n) != 0) ++wrong;
+            if (e) P->encoder_close(e);
+        }
+        free(c.p); free(rec.p);
+        /* the record (or the content), damaged: the encoder refuses or gives some bytes, never crashes or hangs */
+        memcpy(y, r0.p, r0.n);
+        int rf = 1 + (int)(rnd() % 6);
+        for (int f = 0; f < rf; ++f) {
+            size_t at = rnd() % 2 ? (size_t)(rnd() % r0.n) : r0.n - 1 - (size_t)(rnd() % (r0.n < 300 ? r0.n : 300));
+            y[at] = rnd() % 2 ? (unsigned char)rnd() : (unsigned char)(y[at] ^ (1u << (rnd() % 8)));
+        }
+        size_t yn = rnd() % 16 == 0 ? (size_t)(rnd() % r0.n) : r0.n;
+        ptest_mem cm, rm, hm0;
+        unsigned char *cc = c0.p;
+        size_t cn = rnd() % 16 == 0 ? (size_t)(rnd() % c0.n) : c0.n;
+        unsigned char *cdam = NULL;
+        if (rnd() % 4 == 0) { cdam = malloc(c0.n); memcpy(cdam, c0.p, c0.n); cdam[rnd() % (c0.n < 4000 ? c0.n : 4000)] ^= (unsigned char)(1u << (rnd() % 8)); cc = cdam; }
+        vg_reader cr = ptest_reader(&cm, cc, cn), rr = ptest_reader(&rm, y, yn), side0 = ptest_reader(&hm0, hdr.p, hdr.n);
+        uint64_t sz = P->encoded_size_sides(&cr, &rr, &side0, err, sizeof err);
+        void *e = P->encoder_open_sides(&cr, &rr, &side0, err, sizeof err);
+        if (e) {
+            ++opened;
+            for (int k = 0; k < 4 && sz != UINT64_MAX && sz; ++k) {
+                uint64_t at = rnd() % sz;
+                size_t n = (size_t)(rnd() % 40000) + 1;
+                if (n > sz - at) n = (size_t)(sz - at);
+                if (n <= a.n + 1) P->encode(e, at, out, n, err, sizeof err);
+            }
+            P->encoder_close(e);
+        }
+        free(cdam);
+    }
+    CHECK(wrong == 0);
+    fprintf(stderr, "  fuzz: %d rounds, %d damaged sets decoded (each encoded back exactly), %d damaged records opened\n", rounds, decoded, opened);
+    free(x); free(hx); free(y); free(out); free(a.p); free(c0.p); free(r0.p); free(hdr.p);
+    for (int k = 0; k < 3; ++k) free(vols[k].p);
+}
+
+/* ---- real sets ---------------------------------------------------------------------------------------------------- */
+
+/* volumes joined, read through pread */
+typedef struct joined { int fd[64]; uint64_t at[65]; int n; } joined;
+static int joined_read(void *ctx, uint64_t at, void *buf, size_t n)
+{
+    joined *j = ctx;
+    unsigned char *o = buf;
+    while (n) {
+        int k = 0;
+        while (k + 1 < j->n && j->at[k + 1] <= at) ++k;
+        uint64_t off = at - j->at[k];
+        size_t m = j->at[k + 1] - at < n ? (size_t)(j->at[k + 1] - at) : n;
+        ssize_t r = pread(j->fd[k], o, m, (off_t)off);
+        if (r != (ssize_t)m) return VG_ERR;
+        o += m; at += m; n -= m;
+    }
+    return VG_OK;
+}
+
+typedef struct fwriter { int fd; uint64_t n; } fwriter;
+static int fw_write(void *ctx, const void *b, size_t n)
+{
+    fwriter *w = ctx;
+    const unsigned char *p = b;
+    while (n) { ssize_t r = write(w->fd, p, n); if (r <= 0) return VG_ERR; p += r; n -= (size_t)r; w->n += (uint64_t)r; }
+    return VG_OK;
+}
+static int fd_read(void *ctx, uint64_t at, void *buf, size_t n) { return pread(*(int *)ctx, buf, n, (off_t)at) == (ssize_t)n ? VG_OK : VG_ERR; }
+
+/* unshield's path for a member path (its directory: ' ', '<', '>', '[', ']' as '_'; every character past ASCII, as one
+ * byte of the header's code page, as '_') */
+static void unshield_name(const char *mine, char *out)
+{
+    const char *slash = strrchr(mine, '/');
+    size_t o = 0;
+    for (const unsigned char *p = (const unsigned char *)mine; *p;) {
+        int in_dir = slash && (const char *)p < slash;
+        unsigned c = *p;
+        if (c >= 0x80) { out[o++] = '_'; ++p; while ((*p & 0xC0) == 0x80) ++p; continue; }
+        if (in_dir && (c == ' ' || c == '<' || c == '>' || c == '[' || c == ']')) c = '_';
+        out[o++] = (char)c;
+        ++p;
+    }
+    out[o] = 0;
+}
+
+typedef struct ucmp { const char *udir; int content_fd; uint64_t compared, matched, missing, differ; char **groups; int ngroups; } ucmp;
+/* the bytes of member m (in the content) and of the file at path are the same */
+static int same_file(const ucmp *u, const vg_member *m, const char *path)
+{
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return -1;
+    struct stat sb;
+    fstat(fd, &sb);
+    int same = (uint64_t)sb.st_size == m->size;
+    unsigned char *a = malloc(1 << 20), *b = malloc(1 << 20);
+    uint64_t at = m->nextents ? m->extents[0].at : 0;
+    for (uint64_t done = 0; same && done < m->size;) {
+        size_t k = m->size - done < (1u << 20) ? (size_t)(m->size - done) : (1u << 20);
+        same = pread(fd, a, k, (off_t)done) == (ssize_t)k && pread(u->content_fd, b, k, (off_t)(at + done)) == (ssize_t)k && memcmp(a, b, k) == 0;
+        done += k;
+    }
+    free(a); free(b);
+    close(fd);
+    return same;
+}
+
+/* A member against unshield's output: unshield puts every file under its file group's folder and keeps the last of
+ * files that share a path, so a member (its "~N" for a duplicate taken off) is the same when the file at its path in
+ * any group's folder is; it is missing when no group has that path. */
+static int ucmp_member(void *user, const vg_member *m)
+{
+    ucmp *u = user;
+    if (m->kind != VG_FILE) return VG_OK;
+    u->compared++;
+    char name[VG_MAX_PATH * 2 + 8], path[16384];
+    unshield_name(m->path, name);
+    char *t = strrchr(name, '~');
+    if (t && t[1] >= '2' && t[1] <= '9' && strspn(t + 1, "0123456789") == strlen(t + 1)) *t = 0;
+    int found = 0, same = 0;
+    for (int g = 0; g < u->ngroups && !same; ++g) {
+        snprintf(path, sizeof path, "%s/%s/%s", u->udir, u->groups[g], name);
+        int r = same_file(u, m, path);
+        if (r >= 0) found = 1;
+        if (r == 1) same = 1;
+    }
+    if (same) u->matched++;
+    else if (!found) { u->missing++; if (u->missing <= 5) fprintf(stderr, "    not in unshield's output: %s\n", m->path); }
+    else { u->differ++; if (u->differ <= 10) fprintf(stderr, "    differs from unshield's (in every group): %s\n", m->path); }
+    return VG_OK;
+}
+
+static void real_set(const char *hdrpath, char **vols, int nvol, const char *udir)
+{
+    joined J = { { 0 }, { 0 }, 0 };
+    for (int k = 0; k < nvol && k < 64; ++k) {
+        J.fd[k] = open(vols[k], O_RDONLY);
+        if (J.fd[k] < 0) { perror(vols[k]); CHECK(0); return; }
+        struct stat sb;
+        fstat(J.fd[k], &sb);
+        J.at[k + 1] = J.at[k] + (uint64_t)sb.st_size;
+        J.n = k + 1;
+    }
+    size_t hn;
+    unsigned char *hp = ptest_slurp(hdrpath, &hn);
+    CHECK(hp != NULL);
+    if (!hp) return;
+    ptest_mem hm;
+    vg_reader side = ptest_reader(&hm, hp, hn);
+    vg_reader cont = { &J, J.at[J.n], joined_read };
+    char cpath[2048], rpath[2048], err[512] = "";
+    snprintf(cpath, sizeof cpath, "%s/real.content", dir);
+    snprintf(rpath, sizeof rpath, "%s/real.record", dir);
+    fwriter cw = { open(cpath, O_RDWR | O_CREAT | O_TRUNC, 0600), 0 }, rw = { open(rpath, O_RDWR | O_CREAT | O_TRUNC, 0600), 0 };
+    vg_writer cwr = { &cw, fw_write }, rwr = { &rw, fw_write };
+    size_t members = 0;
+    CHECK(P->recognise(&cont) == 1);
+    int lok = P->list_sides(&cont, &side, count_member, &members, err, sizeof err) == VG_OK;
+    CHECK(lok);
+    if (!lok) fprintf(stderr, "  real %s: list: %s\n", vols[0], err);
+    int dok = P->decode_sides(&cont, &side, &cwr, &rwr, err, sizeof err) == VG_OK;
+    CHECK(dok);
+    if (!dok) fprintf(stderr, "  real %s: decode: %s\n", vols[0], err);
+    if (dok) {
+        vg_reader cr = { &cw.fd, cw.n, fd_read }, rr = { &rw.fd, rw.n, fd_read };
+        uint64_t sz = P->encoded_size_sides(&cr, &rr, &side, err, sizeof err);
+        CHECK(sz == cont.size);
+        void *e = P->encoder_open_sides(&cr, &rr, &side, err, sizeof err);
+        CHECK(e != NULL);
+        if (!e) fprintf(stderr, "  real: encoder_open: %s\n", err);
+        int same = e != NULL;
+        unsigned char *a = malloc(1 << 20), *b = malloc(1 << 20);
+        for (uint64_t at = 0; same && at < cont.size;) {
+            size_t k = cont.size - at < (1u << 20) ? (size_t)(cont.size - at) : (1u << 20);
+            same = P->encode(e, at, a, k, err, sizeof err) == VG_OK && joined_read(&J, at, b, k) == VG_OK && memcmp(a, b, k) == 0;
+            if (!same) fprintf(stderr, "  real: encode differs near %llu: %s\n", (unsigned long long)at, err);
+            at += k;
+        }
+        CHECK(same);
+        /* random ranges */
+        for (int q = 0; same && q < 200 && cont.size; ++q) {
+            uint64_t at = rnd() % cont.size;
+            size_t k = (size_t)(rnd() % 300000) + 1;
+            if (k > cont.size - at) k = (size_t)(cont.size - at);
+            if (k > (1u << 20)) k = 1u << 20;
+            same = P->encode(e, at, a, k, err, sizeof err) == VG_OK && joined_read(&J, at, b, k) == VG_OK && memcmp(a, b, k) == 0;
+        }
+        CHECK(same);
+        free(a); free(b);
+        if (e) P->encoder_close(e);
+        rstat st = record_stats(&rr);
+        fprintf(stderr, "  real %s%s (%d volume%s): container %llu, %zu members, content %llu, record %llu (%.4f%% of the container; index %llu), "
+                "%llu chunks: %llu family, %llu tokens; %s\n",
+                vols[0], nvol > 1 ? " +" : "", nvol, nvol > 1 ? "s" : "", (unsigned long long)cont.size, members, (unsigned long long)cw.n,
+                (unsigned long long)rw.n, 100.0 * (double)rw.n / (double)cont.size, (unsigned long long)st.index_n,
+                (unsigned long long)st.chunks, (unsigned long long)st.family, (unsigned long long)st.tokens, same ? "encoded back bit for bit" : "ENCODE DIFFERS");
+        if (udir) {
+            ucmp u = { udir, cw.fd, 0, 0, 0, 0, NULL, 0 };
+            DIR *d = opendir(udir);
+            struct dirent *de;
+            while (d && (de = readdir(d))) {
+                if (de->d_name[0] == '.') continue;
+                u.groups = realloc(u.groups, (size_t)(u.ngroups + 1) * sizeof *u.groups);
+                u.groups[u.ngroups++] = strdup(de->d_name);
+            }
+            if (d) closedir(d);
+            P->list_sides(&cont, &side, ucmp_member, &u, err, sizeof err);
+            fprintf(stderr, "    against unshield: %llu files compared, %llu the same, %llu not in its output, %llu different\n",
+                    (unsigned long long)u.compared, (unsigned long long)u.matched, (unsigned long long)u.missing, (unsigned long long)u.differ);
+            CHECK(u.differ == 0);
+            CHECK(u.matched > 0);
+            for (int g = 0; g < u.ngroups; ++g) free(u.groups[g]);
+            free(u.groups);
+        }
+    }
+    close(cw.fd); close(rw.fd);
+    unlink(cpath); unlink(rpath);
+    for (int k = 0; k < J.n; ++k) close(J.fd[k]);
+    free(hp);
+}
+
+int main(int argc, char **argv)
+{
+    const char *tmp = getenv("TMPDIR");
+    snprintf(dir, sizeof dir, "%s/vgfs_ptest_iscab.XXXXXX", tmp && *tmp ? tmp : "/tmp");
+    if (!mkdtemp(dir)) { perror(dir); return 2; }
+    P = vg_plugin_find("ISCAB", 1);
+    CHECK(P != NULL);
+    if (!P) return PTEST_DONE();
+    CHECK(P->nsides == 1 && P->list_sides && P->decode_sides && P->encoded_size_sides && P->encoder_open_sides && P->encode && P->encoder_close);
+    fprintf(stderr, "ISCAB 1 (zlib %s)\n", zlibVersion());
+    make_sources();
+    int real_only = getenv("ISCAB_REAL_ONLY") != NULL;
+    if (!real_only) {
+        basic_sets();
+        split_sets();
+        refusals();
+        CHECK(TOT.family > 0 && TOT.tokens > 0);
+        fuzz(getenv("ISCAB_FUZZ_ROUNDS") ? atoi(getenv("ISCAB_FUZZ_ROUNDS")) : 1500);
+    }
+    for (int i = 1; i < argc; ++i) {
+        if (strcmp(argv[i], "--real") == 0 && i + 2 < argc) {
+            const char *h = argv[++i];
+            char **v = &argv[i + 1];
+            int n = 0;
+            while (i + 1 < argc && strncmp(argv[i + 1], "--", 2) != 0) { ++i; ++n; }
+            const char *udir = NULL;
+            if (i + 2 < argc && strcmp(argv[i + 1], "--unshield") == 0) { udir = argv[i + 2]; i += 2; }
+            real_set(h, v, n, udir);
+        }
+    }
+    rmdir(dir);
+    free(text_src); free(rand_src); free(mix_src); free(zero_src);
+    return PTEST_DONE();
+}
