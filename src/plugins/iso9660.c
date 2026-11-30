@@ -46,6 +46,35 @@
  * Not read by version 1: UDF, El Torito boot images as members, a later session of a multi-session disc, ISO 9660:1999
  * enhanced volume descriptors, logical blocks of other than 2048 bytes, and Mode 2 Form 2 data (a cooked image has only
  * 2048 bytes of each sector).
+ *
+ * VERSION 2 lists everything version 1 does, in the same way, and also reads a RAW CD data track (2352-byte sectors, as
+ * a Redump .bin keeps it), so that such a disc needs no second, cooked copy of itself. On a cooked image it is version 1
+ * exactly: an image is first looked at as cooked, and only when that finds no ISO 9660 volume as raw.
+ *
+ * A raw track is recognised when its size is a whole number of 2352-byte sectors (from 18 to 450,000: a CD's addresses
+ * end at 99:59:74), every one of its first 17 sectors has the sync pattern and a mode byte of 1 or 2, sector 16's
+ * address is BCD, sector 16 is Mode 1 or Mode 2 Form 1, and the volume descriptor set reads through it. Logical sector N
+ * is raw sector N, and the kind of each sector is decided from its own first 24 bytes, as the CDSECTOR plugin decides
+ * it: Mode 1 (user data 2048 bytes at 16), Mode 2 whose two subheader copies agree, Form 2 when the submode's form bit
+ * is set (2324 bytes at 24) and Form 1 when not (2048 bytes at 24), and Mode 2 whose copies differ, formless (2336
+ * bytes at 16). Unlike CDSECTOR, which carries the last valid mode across a damaged mode byte in its sequential pass,
+ * version 2 reads sectors in any order and refuses a sector it has to read that has no sync pattern or a mode byte other
+ * than 1 or 2: a guess there would put a file's bytes in the wrong place.
+ *
+ * Every descriptor, folder and continuation area is read through Mode 1 and Form 1 sectors (any other kind there is
+ * refused). A file's extents are ranges of the raw track, one per sector it lies on (two sectors' data are never
+ * contiguous in a raw track, so nothing joins across sectors):
+ *   - a file that lies only on Mode 1 and Form 1 sectors: each sector's 2048 bytes of user data (the last one only as
+ *     far as the file goes), the same bytes a cooked image holds;
+ *   - a file that lies on any Form 2 or formless sector (XA audio, STR video, often interleaved with Form 1 sectors):
+ *     every one of its sectors whole but for sync and header, 2336 bytes from offset 16 (the subheader, then the
+ *     data and its EDC), whatever the length its directory record gives. This is the 2336-byte sector form PS1 tools
+ *     (psxrip, dumpsxiso, jPSXdec, mkpsxiso) read and write such files in: the subheader is what tells an XA player a
+ *     sector's channel and coding and a video sector from an audio one, and without it the 2324-byte data of a mixed
+ *     file could not be taken apart again. A cooked view of the same disc (CDSECTOR's content) holds zeros in a Form 2
+ *     sector's place, so these files have no cooked counterpart to agree with; their Form 1 sectors' user data is in
+ *     both, at offset 8 of each 2336-byte piece.
+ * Memory stays linear in the track: one byte per sector for the kinds already read, and the extents of one member.
  */
 #include "vgplugin.h"
 
@@ -61,6 +90,8 @@
 #define MAX_RENAME_ROUNDS 8           /* rounds of renaming before clashing names are refused */
 #define MAX_NAME_BYTES (256u << 20)   /* every name and link target together */
 #define TMP_BYTES (4u * VG_MAX_PATH + 64u)
+#define RAW_SECTOR 2352u
+#define MAX_RAW_SECTORS 450000u       /* 100 minutes of 75 frames: the largest address a CD header can write */
 #define NONE UINT32_MAX
 
 /* a directory record's file flags */
@@ -90,9 +121,23 @@ typedef struct {
     uint8_t kind, assoc, hasver;
 } node;
 
+/* the kinds of a raw track's sectors (version 2) */
+enum { K_UNREAD = 0, K_MODE1, K_FORM1, K_FORM2, K_FORMLESS, K_BAD };
+
+/* A raw track read as cooked: the raw reader, its sectors, and each sector's kind once read (NULL: read every time). */
 typedef struct {
-    const vg_reader *r;
+    const vg_reader *raw;
+    uint64_t nsec;
+    unsigned char *kinds;
+} rawmap;
+
+typedef struct {
+    const vg_reader *r;               /* the image as cooked: the container itself, or the raw track through cooked_read */
     uint64_t size;
+    rawmap *raw;                      /* version 2 on a raw track, else NULL */
+    vg_reader cooked;
+    vg_extent *cext;                  /* one file's extents as ranges of the cooked image, before they become raw */
+    size_t capcext;
     char *err;
     size_t errlen;
 
@@ -143,6 +188,61 @@ static int rd(const vg_reader *r, uint64_t at, void *buf, size_t n)
 {
     if (at > r->size || n > r->size - at) return VG_ERR;
     return r->read(r->ctx, at, buf, n) == VG_OK ? VG_OK : VG_ERR;
+}
+
+/* ---- a raw track (version 2) ------------------------------------------------------------------------------------ */
+
+static const unsigned char sync_pattern[12] = { 0, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0 };
+
+/* The kind of raw sector `sec`, from its first 24 bytes (the rule at the top of this file). */
+static unsigned sector_kind(rawmap *m, uint64_t sec)
+{
+    if (sec >= m->nsec) return K_BAD;
+    if (m->kinds && m->kinds[sec]) return m->kinds[sec];
+    unsigned char h[24];
+    unsigned k;
+    if (rd(m->raw, sec * RAW_SECTOR, h, sizeof h) || memcmp(h, sync_pattern, 12) != 0) k = K_BAD;
+    else if (h[15] == 1) k = K_MODE1;
+    else if (h[15] != 2) k = K_BAD;
+    else if (memcmp(h + 16, h + 20, 4) != 0) k = K_FORMLESS;
+    else k = (h[18] & 0x20) ? K_FORM2 : K_FORM1;
+    if (m->kinds) m->kinds[sec] = (unsigned char)k;
+    return k;
+}
+
+/* The cooked image of a raw track: logical sector N is raw sector N's 2048 bytes of user data, and only a Mode 1 or
+ * Form 1 sector has them (anything else read through here does not read). */
+static int cooked_read(void *ctx, uint64_t at, void *buf, size_t n)
+{
+    rawmap *m = ctx;
+    unsigned char *o = buf;
+    while (n) {
+        uint64_t sec = at / SECTOR;
+        size_t in = (size_t)(at % SECTOR), l = SECTOR - in < n ? SECTOR - in : n;
+        unsigned k = sector_kind(m, sec);
+        if (k != K_MODE1 && k != K_FORM1) return VG_ERR;
+        if (rd(m->raw, sec * RAW_SECTOR + (k == K_MODE1 ? 16 : 24) + in, o, l)) return VG_ERR;
+        o += l;
+        at += l;
+        n -= l;
+    }
+    return VG_OK;
+}
+
+static int bcd_ok(unsigned b, unsigned below) { return (b >> 4) <= 9 && (b & 15) <= 9 && (b >> 4) * 10 + (b & 15) < below; }
+
+/* Whether the container looks like a raw track (the rule at the top); *nsec is its count of sectors. */
+static int raw_track(const vg_reader *c, uint64_t *nsec)
+{
+    if (c->size % RAW_SECTOR || c->size / RAW_SECTOR < FIRST_DESCRIPTOR + 2 || c->size / RAW_SECTOR > MAX_RAW_SECTORS) return 0;
+    *nsec = c->size / RAW_SECTOR;
+    unsigned char h[24];
+    for (uint64_t sec = 0; sec <= FIRST_DESCRIPTOR; ++sec)
+        if (rd(c, sec * RAW_SECTOR, h, sizeof h) || memcmp(h, sync_pattern, 12) != 0 || (h[15] != 1 && h[15] != 2)) return 0;
+    if (!bcd_ok(h[12], 100) || !bcd_ok(h[13], 60) || !bcd_ok(h[14], 75)) return 0;
+    rawmap m = { c, *nsec, NULL };
+    unsigned k = sector_kind(&m, FIRST_DESCRIPTOR);
+    return k == K_MODE1 || k == K_FORM1;
 }
 
 /* *p grown to hold `need` elements of `elem` bytes */
@@ -389,6 +489,53 @@ static uint64_t part_extents(const part *p, uint64_t size, vg_extent *out, uint6
         at += step;
     }
     return cnt;
+}
+
+/* A file's extents (into out, when not NULL; *cnt of them, *bytes in all): its parts' ranges of the image, or on a raw
+ * track the same sectors as ranges of the raw track (the rule at the top of this file). */
+static int file_extents(st *s, const node *nd, vg_extent *out, uint64_t *cnt, uint64_t *bytes)
+{
+    *cnt = *bytes = 0;
+    if (!s->raw) {
+        for (uint32_t k = 0; k < nd->nparts; ++k)
+            *cnt += part_extents(&s->parts[nd->part + k], s->size, out ? out + *cnt : NULL, bytes);
+        return VG_OK;
+    }
+    uint64_t nce = 0, cb = 0;
+    for (uint32_t k = 0; k < nd->nparts; ++k) nce += part_extents(&s->parts[nd->part + k], s->size, NULL, &cb);
+    if (grow(s, (void **)&s->cext, &s->capcext, (size_t)nce + 1, sizeof *s->cext)) return VG_ERR;
+    nce = 0;
+    for (uint32_t k = 0; k < nd->nparts; ++k) nce += part_extents(&s->parts[nd->part + k], s->size, s->cext + nce, &cb);
+
+    /* whether the file lies on any sector that is not Mode 1 or Form 1: then every sector of it is taken whole */
+    int whole = 0;
+    for (uint64_t i = 0; i < nce; ++i)
+        for (uint64_t sec = s->cext[i].at / SECTOR; sec <= (s->cext[i].at + s->cext[i].n - 1) / SECTOR; ++sec) {
+            unsigned k = sector_kind(s->raw, sec);
+            if (k == K_BAD) return fail(s, "a file lies on raw sector %llu, which has no sync pattern or no mode 1 or 2", (unsigned long long)sec);
+            if (k != K_MODE1 && k != K_FORM1) whole = 1;
+        }
+    vg_extent cur = { 0, 0 };
+    for (uint64_t i = 0; i < nce; ++i) {
+        uint64_t at = s->cext[i].at, end = at + s->cext[i].n;
+        for (uint64_t sec = at / SECTOR; sec * SECTOR < end; ++sec) {
+            vg_extent x;
+            if (whole) {
+                x.at = sec * RAW_SECTOR + 16;
+                x.n = RAW_SECTOR - 16;
+            } else {
+                uint64_t lo = sec * SECTOR > at ? sec * SECTOR : at, hi = (sec + 1) * SECTOR < end ? (sec + 1) * SECTOR : end;
+                x.at = sec * RAW_SECTOR + (sector_kind(s->raw, sec) == K_MODE1 ? 16 : 24) + (lo - sec * SECTOR);
+                x.n = hi - lo;
+            }
+            *bytes += x.n;
+            if (cur.n && cur.at + cur.n == x.at) { cur.n += x.n; continue; }
+            if (cur.n) { if (out) out[*cnt] = cur; ++*cnt; }
+            cur = x;
+        }
+    }
+    if (cur.n) { if (out) out[*cnt] = cur; ++*cnt; }
+    return VG_OK;
 }
 
 /* ---- sorting ---------------------------------------------------------------------------------------------------- */
@@ -657,10 +804,10 @@ static int read_dir(st *s, uint32_t di)
     for (size_t i = first; i < last; ++i) {
         node *nd = &s->nodes[i];
         if (nd->kind != VG_FILE) continue;
-        for (uint32_t k = 0; k < nd->nparts; ++k) {
-            s->extents += part_extents(&s->parts[nd->part + k], s->size, NULL, &nd->size);
-            if (s->extents > VG_MAX_EXTENTS) return fail(s, "more than %u extents", VG_MAX_EXTENTS);
-        }
+        uint64_t cnt;
+        if (file_extents(s, nd, NULL, &cnt, &nd->size)) return VG_ERR;
+        s->extents += cnt;
+        if (s->extents > VG_MAX_EXTENTS) return fail(s, "more than %u extents", VG_MAX_EXTENTS);
     }
     if (dedup(s, first, last)) return VG_ERR;
     for (size_t i = first; i < last; ++i) {
@@ -812,12 +959,10 @@ static int emit(st *s, vg_member_fn fn, void *user)
         m.where = VG_IN_CONTAINER;
         if (nd->kind == VG_LINK) m.link = s->names + nd->link;
         if (nd->kind == VG_FILE) {
-            uint64_t cnt = 0, bytes = 0;
-            for (uint32_t k = 0; k < nd->nparts; ++k) cnt += part_extents(&s->parts[nd->part + k], s->size, NULL, &bytes);
-            if (grow(s, (void **)&s->ext, &s->capext, (size_t)cnt + 1, sizeof *s->ext)) { rc = VG_ERR; goto out; }
-            cnt = 0;
-            bytes = 0;
-            for (uint32_t k = 0; k < nd->nparts; ++k) cnt += part_extents(&s->parts[nd->part + k], s->size, s->ext + cnt, &bytes);
+            uint64_t cnt, bytes;
+            if (file_extents(s, nd, NULL, &cnt, &bytes) ||
+                grow(s, (void **)&s->ext, &s->capext, (size_t)cnt + 1, sizeof *s->ext) ||
+                file_extents(s, nd, s->ext, &cnt, &bytes)) { rc = VG_ERR; goto out; }
             m.size = bytes;
             m.nextents = (size_t)cnt;
             m.extents = cnt ? s->ext : NULL;
@@ -834,7 +979,8 @@ out:
     return rc;
 }
 
-static int iso_list(const vg_reader *c, vg_member_fn fn, void *user, char *err, size_t errlen)
+/* The listing of an image as cooked (c), or as the raw track behind it (raw, version 2). */
+static int list_image(const vg_reader *c, rawmap *raw, vg_member_fn fn, void *user, char *err, size_t errlen)
 {
     st *s = calloc(1, sizeof *s);
     if (!s) {
@@ -843,6 +989,7 @@ static int iso_list(const vg_reader *c, vg_member_fn fn, void *user, char *err, 
     }
     s->r = c;
     s->size = c->size;
+    s->raw = raw;
     s->err = err;
     s->errlen = errlen;
     s->nm = malloc(VG_MAX_PATH + 1);
@@ -850,6 +997,7 @@ static int iso_list(const vg_reader *c, vg_member_fn fn, void *user, char *err, 
     s->tmp = malloc(TMP_BYTES);
     int rc = s->nm && s->sl && s->tmp ? load(s) : fail(s, "out of memory");
     if (rc == VG_OK) rc = emit(s, fn, user);
+    free(s->cext);
     free(s->nodes);
     free(s->parts);
     free(s->names);
@@ -864,6 +1012,39 @@ static int iso_list(const vg_reader *c, vg_member_fn fn, void *user, char *err, 
     return rc;
 }
 
+static int iso_list(const vg_reader *c, vg_member_fn fn, void *user, char *err, size_t errlen)
+{
+    return list_image(c, NULL, fn, user, err, errlen);
+}
+
+/* version 2: as cooked when the image is one, else as a raw track */
+static int iso_recognise2(const vg_reader *c)
+{
+    uint32_t pvd, svd;
+    uint64_t nsec;
+    if (scan_descriptors(c, &pvd, &svd)) return 1;
+    if (!raw_track(c, &nsec)) return 0;
+    rawmap m = { c, nsec, NULL };
+    vg_reader cooked = { &m, nsec * SECTOR, cooked_read };
+    return scan_descriptors(&cooked, &pvd, &svd);
+}
+
+static int iso_list2(const vg_reader *c, vg_member_fn fn, void *user, char *err, size_t errlen)
+{
+    uint32_t pvd, svd;
+    uint64_t nsec;
+    if (scan_descriptors(c, &pvd, &svd) || !raw_track(c, &nsec)) return list_image(c, NULL, fn, user, err, errlen);
+    rawmap m = { c, nsec, calloc((size_t)nsec, 1) };
+    if (!m.kinds) {
+        if (err && errlen) snprintf(err, errlen, "out of memory");
+        return VG_ERR;
+    }
+    vg_reader cooked = { &m, nsec * SECTOR, cooked_read };
+    int rc = list_image(&cooked, &m, fn, user, err, errlen);
+    free(m.kinds);
+    return rc;
+}
+
 const vg_plugin vg_plugin_iso9660 = {
     VG_PLUGIN_ABI,
     "ISO9660",
@@ -871,6 +1052,22 @@ const vg_plugin vg_plugin_iso9660 = {
     "ISO 9660 file system (levels 1 to 3, multi-extent and interleaved files), with Rock Ridge and Joliet names",
     iso_recognise,
     iso_list,
+    NULL,
+    NULL,
+    NULL,
+    NULL,
+    NULL,
+    0, NULL, NULL, NULL, NULL   /* no side inputs */
+};
+
+const vg_plugin vg_plugin_iso9660v2 = {
+    VG_PLUGIN_ABI,
+    "ISO9660",
+    2,
+    "ISO 9660 file system (levels 1 to 3, multi-extent and interleaved files), with Rock Ridge and Joliet names, in a "
+    "cooked image or a raw CD track (Mode 1, Mode 2 Form 1, and Form 2 files as 2336-byte sectors)",
+    iso_recognise2,
+    iso_list2,
     NULL,
     NULL,
     NULL,

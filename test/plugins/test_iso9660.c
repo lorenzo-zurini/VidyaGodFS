@@ -6,6 +6,11 @@
  * back through its extents as the file it was made from; a fuzz loop of byte flips over all of them; and any real disc
  * images named on the command line (a cooked .iso, or a raw 2352-byte-sector .bin read as cooked).
  *
+ * Version 2 runs all of version 1's tests again (on a cooked image it must be version 1 exactly), then its own: raw
+ * Mode 1 and Mode 2 Form 1 tracks wrapped around every image here, Form 2 and formless files, raw tracks it must not
+ * take, a virtual 650 MB track whose one file has a third of a million extents (memory stays linear), a fuzz loop over
+ * raw tracks, and each raw real image listed as raw against version 1 over a cooked reading of it.
+ *
  * Run: vgfs_ptest_iso9660 [image ...]. ISO9660_FUZZ sets the fuzz iterations per image (default 3000). TMPDIR is where
  * the mkisofs images are made (and removed again).
  */
@@ -15,11 +20,14 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <stdarg.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
 extern const vg_plugin vg_plugin_iso9660;
-static const vg_plugin *P = &vg_plugin_iso9660;
+extern const vg_plugin vg_plugin_iso9660v2;
+static const vg_plugin *const P1 = &vg_plugin_iso9660, *const P2 = &vg_plugin_iso9660v2;
+static const vg_plugin *P = &vg_plugin_iso9660;   /* the version the shared tests run against */
 
 #define SEC 2048u
 
@@ -150,15 +158,17 @@ static void listing_free(listing *L)
     memset(L, 0, sizeof *L);
 }
 
-static int run_list(const vg_reader *r, listing *L, char *err)
+static int run_list_with(const vg_plugin *pl, const vg_reader *r, listing *L, char *err)
 {
     memset(L, 0, sizeof *L);
     L->imgsize = r->size;
     err[0] = 0;
-    int rc = P->list(r, collect, L, err, 256);
+    int rc = pl->list(r, collect, L, err, 256);
     if (rc == VG_OK) parents_check(L);
     return rc;
 }
+
+static int run_list(const vg_reader *r, listing *L, char *err) { return run_list_with(P, r, L, err); }
 
 static int list_mem(const unsigned char *img, size_t n, listing *L, char *err)
 {
@@ -929,15 +939,17 @@ static unsigned char *mk_image(const char *tag, const char *opts, size_t *n)
     return ptest_slurp(image, n);
 }
 
-static unsigned char *keep_rj, *keep_plain;
-static size_t keep_rj_n, keep_plain_n;
+#define NMK 5
+static unsigned char *mk[NMK];
+static size_t mk_n[NMK];
+static int tree_made;
 
 static void test_mkisofs(void)
 {
     if (!have_mkisofs) { fprintf(stderr, "mkisofs: SKIPPED (no mkisofs or genisoimage)\n"); return; }
     char src[600];
     snprintf(src, sizeof src, "%s/src", tmpdir);
-    CHECK(make_tree(src) == 0);
+    if (!tree_made) { CHECK(make_tree(src) == 0); tree_made = 1; }
     static const struct { const char *tag, *opts; int rr, joliet, plain; } v[] = {
         { "plain", "", 0, 0, 1 },
         { "level3", "-iso-level 3 -D", 0, 0, 1 },
@@ -947,8 +959,8 @@ static void test_mkisofs(void)
     };
     for (size_t i = 0; i < sizeof v / sizeof *v; ++i) {
         fprintf(stderr, "mkisofs %s\n", v[i].opts[0] ? v[i].opts : "(level 1)");
-        size_t n = 0;
-        unsigned char *b = mk_image(v[i].tag, v[i].opts, &n);
+        size_t n = mk_n[i];
+        unsigned char *b = mk[i] ? mk[i] : mk_image(v[i].tag, v[i].opts, &n);
         CHECK(b != NULL);
         if (!b) continue;
         ptest_mem pm;
@@ -967,10 +979,264 @@ static void test_mkisofs(void)
             check_against_tree(&L, &r, v[i].rr, v[i].joliet);
         }
         listing_free(&L);
-        if (strcmp(v[i].tag, "rr_joliet") == 0) { keep_rj = b; keep_rj_n = n; }
-        else if (strcmp(v[i].tag, "level3") == 0) { keep_plain = b; keep_plain_n = n; }
-        else free(b);
+        mk[i] = b;
+        mk_n[i] = n;
     }
+}
+
+/* ---- version 2: raw tracks ----------------------------------------------------------------------------------- */
+
+#define RAW 2352u
+
+static unsigned bcd(unsigned v) { return v / 10 << 4 | v % 10; }
+
+/* raw sector i's sync, header (its address, 150 frames after the start, as a first track's are) and mode */
+static void raw_head(unsigned char *o, size_t i, unsigned mode)
+{
+    static const unsigned char sync[12] = { 0, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0 };
+    size_t f = i + 150;
+    memcpy(o, sync, 12);
+    o[12] = (unsigned char)bcd((unsigned)(f / 4500));
+    o[13] = (unsigned char)bcd((unsigned)(f / 75 % 60));
+    o[14] = (unsigned char)bcd((unsigned)(f % 75));
+    o[15] = (unsigned char)mode;
+}
+
+/* a cooked image as a raw track: every sector Mode 1 (mode 1) or Mode 2 Form 1 (mode 2); EDC and ECC left zero */
+static unsigned char *wrap(const unsigned char *c, size_t n, unsigned mode, size_t *rn)
+{
+    size_t ns = n / SEC;
+    unsigned char *r = calloc(ns, RAW);
+    for (size_t i = 0; i < ns; ++i) {
+        unsigned char *o = r + i * RAW;
+        raw_head(o, i, mode);
+        if (mode == 1) memcpy(o + 16, c + i * SEC, SEC);
+        else { o[18] = o[22] = 0x08; memcpy(o + 24, c + i * SEC, SEC); }
+    }
+    *rn = ns * RAW;
+    return r;
+}
+
+/* raw sector i made Form 2 (an XA audio sector), its 2324 bytes of data a pattern of their own */
+static void make_form2(unsigned char *r, size_t i)
+{
+    unsigned char *o = r + i * RAW;
+    o[16] = o[20] = 1;
+    o[17] = o[21] = 0;
+    o[18] = o[22] = 0x24;
+    o[19] = o[23] = 0;
+    for (unsigned k = 0; k < 2324; ++k) o[24 + k] = (unsigned char)(i * 3 + k * 5);
+}
+
+static int same_bytes(const vg_reader *ra, const ment *a, const vg_reader *rb, const ment *b)
+{
+    if (a->size != b->size) return 0;
+    unsigned char *x = member_bytes(ra, a), *y = member_bytes(rb, b);
+    int ok = x && y && memcmp(x, y, a->size) == 0;
+    free(x);
+    free(y);
+    return ok;
+}
+
+/* version 2 over a raw track against version 1 over the cooked image it wraps: the same members, the same bytes, one
+ * extent per sector, no two of them touching */
+static void raw_against_cooked(const char *name, const unsigned char *c, size_t n, unsigned mode)
+{
+    size_t rn;
+    unsigned char *r = wrap(c, n, mode, &rn);
+    ptest_mem pc, pr;
+    vg_reader rc = ptest_reader(&pc, c, n), rr = ptest_reader(&pr, r, rn);
+    CHECK(P2->recognise(&rr) == 1 && P1->recognise(&rr) == 0);
+    listing L1, L2, L3;
+    char e1[256], e2[256], e3[256];
+    CHECK(run_list_with(P1, &rc, &L1, e1) == VG_OK && !L1.bad);
+    CHECK(run_list_with(P2, &rr, &L2, e2) == VG_OK && !L2.bad);
+    if (e2[0] || L2.bad) fprintf(stderr, "  %s mode %u: %s %s\n", name, mode, e2, L2.why);
+    CHECK(run_list_with(P1, &rr, &L3, e3) == VG_ERR);
+    CHECK(L1.n == L2.n);
+    size_t files = 0, sectors = 0, bad = 0;
+    for (size_t i = 0; i < L1.n && i < L2.n; ++i) {
+        const ment *a = &L1.m[i], *b = &L2.m[i];
+        int ok = strcmp(a->path, b->path) == 0 && a->kind == b->kind && a->size == b->size &&
+                 ((a->link == NULL) == (b->link == NULL)) && (!a->link || strcmp(a->link, b->link) == 0);
+        if (ok && a->kind == VG_FILE) {
+            ++files;
+            size_t want = 0;
+            for (size_t k = 0; k < a->nx; ++k) want += (size_t)((a->x[k].n + SEC - 1) / SEC);
+            ok = b->nx == want && same_bytes(&rc, a, &rr, b);
+            for (size_t k = 0; ok && k < b->nx; ++k) {
+                ok = b->x[k].n <= SEC && b->x[k].at % RAW == (mode == 1 ? 16u : 24u);
+                if (k) ok = ok && b->x[k - 1].at + b->x[k - 1].n != b->x[k].at;
+            }
+            sectors += b->nx;
+        }
+        if (!ok && bad++ < 3) fprintf(stderr, "  %s mode %u: \"%s\" differs\n", name, mode, a->path);
+    }
+    CHECK(bad == 0);
+    fprintf(stderr, "  raw %-12s mode %u: %zu members, %zu files on %zu sectors, the same bytes as cooked\n", name, mode, L2.n, files, sectors);
+    listing_free(&L1);
+    listing_free(&L2);
+    listing_free(&L3);
+    free(r);
+}
+
+/* on a cooked image version 2 is version 1: the same listing, extent for extent */
+static void cooked_same(const char *name, const unsigned char *c, size_t n)
+{
+    ptest_mem pc;
+    vg_reader rc = ptest_reader(&pc, c, n);
+    listing L1, L2;
+    char e1[256], e2[256];
+    int r1 = run_list_with(P1, &rc, &L1, e1), r2 = run_list_with(P2, &rc, &L2, e2);
+    int ok = r1 == r2 && strcmp(e1, e2) == 0 && L1.n == L2.n && P1->recognise(&rc) == P2->recognise(&rc);
+    for (size_t i = 0; ok && i < L1.n; ++i) {
+        const ment *a = &L1.m[i], *b = &L2.m[i];
+        ok = strcmp(a->path, b->path) == 0 && a->kind == b->kind && a->size == b->size && a->nx == b->nx &&
+             (!a->nx || memcmp(a->x, b->x, a->nx * sizeof *a->x) == 0);
+    }
+    CHECK(ok);
+    if (!ok) fprintf(stderr, "  %s: version 2 differs from version 1 on the cooked image\n", name);
+    listing_free(&L1);
+    listing_free(&L2);
+}
+
+static void test_raw_form2(void)
+{
+    fprintf(stderr, "raw Mode 2: Form 2 and formless files, damaged sectors\n");
+    img m = build_basic();
+    size_t rn;
+    unsigned char *r = wrap(m.p, m.nsec * SEC, 2, &rn);
+    make_form2(r, 30); make_form2(r, 31); make_form2(r, 33); make_form2(r, 40);   /* every sector of BIG.DAT */
+    make_form2(r, 47);                                                              /* one of INTER.DAT's six */
+    r[62 * RAW + 20] ^= 0x55;                                                       /* A.TXT's sector: formless */
+    ptest_mem pm;
+    vg_reader rr = ptest_reader(&pm, r, rn);
+    CHECK(P2->recognise(&rr) == 1);
+    listing L;
+    char err[256];
+    CHECK(run_list_with(P2, &rr, &L, err) == VG_OK && !L.bad);
+    if (err[0] || L.bad) fprintf(stderr, "  %s %s\n", err, L.why);
+    ment *e = find(&L, "BIG.DAT");
+    static const unsigned big[] = { 30, 31, 33, 40 };
+    CHECK(e && e->size == 4 * 2336 && e->nx == 4);
+    for (unsigned k = 0; e && k < 4 && k < e->nx; ++k) CHECK(e->x[k].at == big[k] * RAW + 16 && e->x[k].n == 2336);
+    e = find(&L, "INTER.DAT");
+    static const unsigned inter[] = { 44, 45, 47, 48, 50, 51 };
+    CHECK(e && e->size == 6 * 2336 && e->nx == 6);
+    for (unsigned k = 0; e && k < 6 && k < e->nx; ++k) CHECK(e->x[k].at == inter[k] * RAW + 16 && e->x[k].n == 2336);
+    e = find(&L, "A.TXT");
+    CHECK(e && e->size == 2336 && e->nx == 1 && e->x[0].at == 62 * RAW + 16);
+    e = find(&L, "FOO.TXT");                                                        /* untouched: Form 1 data */
+    CHECK(e && e->size == 7 && e->nx == 1 && e->x[0].at == 64 * RAW + 24 && memcmp(r + e->x[0].at, m.p + 64 * SEC, 7) == 0);
+    listing_free(&L);
+
+    /* a file on a sector with no sync pattern, or with mode 3; a folder on a Form 2 sector */
+    unsigned char save = r[64 * RAW + 5];
+    r[64 * RAW + 5] = 0;
+    CHECK(run_list_with(P2, &rr, &L, err) == VG_ERR && L.n == 0 && strstr(err, "raw sector 64"));
+    listing_free(&L);
+    r[64 * RAW + 5] = save;
+    r[64 * RAW + 15] = 3;
+    CHECK(run_list_with(P2, &rr, &L, err) == VG_ERR && strstr(err, "raw sector 64"));
+    listing_free(&L);
+    r[64 * RAW + 15] = 2;
+    CHECK(run_list_with(P2, &rr, &L, err) == VG_OK);
+    listing_free(&L);
+    make_form2(r, 21);                                                              /* the folder A */
+    CHECK(run_list_with(P2, &rr, &L, err) == VG_ERR && strstr(err, "do not read"));
+    listing_free(&L);
+    free(r);
+
+    /* tracks version 2 must not take as raw */
+    r = wrap(m.p, m.nsec * SEC, 1, &rn);
+    rr = ptest_reader(&pm, r, rn);
+    CHECK(P2->recognise(&rr) == 1);
+    rr = ptest_reader(&pm, r, rn - 1);
+    CHECK(P2->recognise(&rr) == 0);
+    rr = ptest_reader(&pm, r, rn);
+    r[5 * RAW + 3] = 0;                                                             /* sector 5 without sync */
+    CHECK(P2->recognise(&rr) == 0);
+    CHECK(run_list_with(P2, &rr, &L, err) == VG_ERR && strstr(err, "not an ISO 9660 image"));
+    listing_free(&L);
+    r[5 * RAW + 3] = 0xFF;
+    r[16 * RAW + 14] = 0x7A;                                                        /* frame 7A is not BCD */
+    CHECK(P2->recognise(&rr) == 0);
+    r[16 * RAW + 14] = 0x75;                                                        /* frame 75 is past 74 */
+    CHECK(P2->recognise(&rr) == 0);
+    raw_head(r + 16 * RAW, 16, 1);
+    CHECK(P2->recognise(&rr) == 1);
+    r[16 * RAW + 15] = 3;
+    CHECK(P2->recognise(&rr) == 0);
+    r[16 * RAW + 15] = 1;
+    r[17 * RAW + 15] = 2;                                                           /* the terminator, Mode 2 formless */
+    r[17 * RAW + 16] = 1;
+    CHECK(P2->recognise(&rr) == 0);
+    free(r);
+    free(m.p);
+}
+
+/* A virtual raw track of any size, made as it is read: Mode 1 sectors, the first 24 from a small cooked image, the
+ * rest zeros. One file ALL.DAT covers every sector from 20 on. */
+typedef struct { unsigned char cooked[24 * SEC]; uint64_t nsec; } vtrack;
+
+static int vt_read(void *ctx, uint64_t at, void *buf, size_t n)
+{
+    vtrack *v = ctx;
+    unsigned char *o = buf;
+    while (n) {
+        uint64_t sec = at / RAW;
+        size_t in = (size_t)(at % RAW), l = RAW - in < n ? RAW - in : n;
+        unsigned char s[RAW];
+        memset(s, 0, sizeof s);
+        raw_head(s, (size_t)sec, 1);
+        if (sec < 24) memcpy(s + 16, v->cooked + sec * SEC, SEC);
+        memcpy(o, s + in, l);
+        o += l; at += l; n -= l;
+    }
+    return VG_OK;
+}
+
+typedef struct { size_t members, extents; int ok; } vcount;
+
+static int vt_member(void *u, const vg_member *m)
+{
+    vcount *c = u;
+    ++c->members;
+    if (m->kind != VG_FILE || strcmp(m->path, "ALL.DAT") != 0) { c->ok = 0; return VG_OK; }
+    c->extents = m->nextents;
+    for (size_t i = 0; i < m->nextents; ++i)
+        if (m->extents[i].at != (20 + i) * RAW + 16 || m->extents[i].n != SEC) { c->ok = 0; break; }
+    return VG_OK;
+}
+
+static long maxrss_kb(void) { struct rusage u; getrusage(RUSAGE_SELF, &u); return u.ru_maxrss; }
+
+static void test_raw_big(void)
+{
+    fprintf(stderr, "raw: a virtual 650 MB track with one file on every sector\n");
+    vtrack *v = calloc(1, sizeof *v);
+    img m = { v->cooked, 24 };
+    vdesc(&m, 16, 1, 18, 1, 0);
+    vterm(&m, 17);
+    v->nsec = 330000;
+    dirw r = dw_begin(&m, 18, 1, 18, 1, NULL, 0);
+    dw_add(&r, 20, (uint32_t)((v->nsec - 20) * SEC), 0, "ALL.DAT;1", NULL, 0);
+    vg_reader rd = { v, v->nsec * RAW, vt_read };
+    long before = maxrss_kb();
+    CHECK(P2->recognise(&rd) == 1);
+    vcount c = { 0, 0, 1 };
+    char err[256] = "";
+    CHECK(P2->list(&rd, vt_member, &c, err, sizeof err) == VG_OK);
+    long grew = maxrss_kb() - before;
+    CHECK(c.ok && c.members == 1 && c.extents == v->nsec - 20);
+    fprintf(stderr, "  %zu extents, the peak memory grew by %ld KiB\n", c.extents, grew);
+    CHECK(grew < 64 * 1024);
+    /* past a CD's last address: not a raw track, and nothing of it is read */
+    rd.size = (uint64_t)450001 * RAW;
+    CHECK(P2->recognise(&rd) == 0);
+    rd.size = (uint64_t)450000 * RAW;
+    CHECK(P2->recognise(&rd) == 1);
+    free(v);
 }
 
 /* ---- real disc images ---------------------------------------------------------------------------------------- */
@@ -1106,7 +1372,29 @@ static void test_real(const char *path)
             free(got);
         }
     }
-    if (f.raw) unlink(cooked);
+    if (f.raw) {
+        unlink(cooked);
+        /* version 2 over the raw track itself: the same members as version 1 over the cooked reading, every file's
+         * bytes the same, its extents ranges of the raw track */
+        freader g = { f.fd, (uint64_t)st.st_size, 0, 0 };
+        vg_reader rr = { &g, g.size, fr_read };
+        CHECK(P2->recognise(&rr) == 1 && P1->recognise(&rr) == 0);
+        listing L2;
+        char e2[256];
+        CHECK(run_list_with(P2, &rr, &L2, e2) == VG_OK && !L2.bad);
+        if (e2[0] || L2.bad) fprintf(stderr, "  version 2: %s %s\n", e2, L2.why);
+        size_t same = 0, extents = 0;
+        for (size_t i = 0; i < L.n && i < L2.n; ++i) {
+            const ment *a = &L.m[i], *b = &L2.m[i];
+            if (strcmp(a->path, b->path) || a->kind != b->kind || a->size != b->size) continue;
+            if (a->kind == VG_FILE && !same_bytes(&r, a, &rr, b)) continue;
+            extents += b->nx;
+            ++same;
+        }
+        fprintf(stderr, "  version 2 raw: %zu members, %zu the same as cooked (every byte), %zu extents\n", L2.n, same, extents);
+        CHECK(L2.n == L.n && same == L.n);
+        listing_free(&L2);
+    }
     listing_free(&L);
     close(f.fd);
 }
@@ -1116,27 +1404,85 @@ int main(int argc, char **argv)
     (void)ptest_writer;   /* ptest.h's writer is for coded formats; this one has none */
     CHECK(vg_plugin_find("ISO9660", 1) == P);
     CHECK(P->abi == VG_PLUGIN_ABI && P->decode == NULL && P->encoder_open == NULL && P->encode == NULL);
+    CHECK(vg_plugin_find("ISO9660", 2) == P2 && P2->abi == VG_PLUGIN_ABI && P2->decode == NULL && P2->encode == NULL && P2->nsides == 0);
     const char *t = getenv("TMPDIR");
     snprintf(tmpdir, sizeof tmpdir, "%s/vgfs_iso9660_XXXXXX", t && t[0] ? t : "/tmp");
     CHECK(mkdtemp(tmpdir) != NULL);
     have_mkisofs = sh("mkisofs -version > /dev/null 2>&1") == 0;
     have_isoinfo = sh("isoinfo -version > /dev/null 2>&1") == 0 || sh("command -v isoinfo > /dev/null 2>&1") == 0;
 
-    test_basic();
-    test_rr_joliet();
-    test_hostile();
-    test_mkisofs();
-
     long iters = getenv("ISO9660_FUZZ") ? atol(getenv("ISO9660_FUZZ")) : 3000;
-    fprintf(stderr, "fuzz\n");
-    img a = build_basic(), b = build_rr_joliet(1), c = build_rr_joliet(0);
-    fuzz("basic", a.p, a.nsec * SEC, iters);
-    fuzz("rr+joliet", b.p, b.nsec * SEC, iters);
-    fuzz("joliet", c.p, c.nsec * SEC, iters);
-    if (keep_rj) fuzz("mkisofs -R -J", keep_rj, keep_rj_n, iters);
-    if (keep_plain) fuzz("mkisofs -l3", keep_plain, keep_plain_n, iters);
-    free(a.p); free(b.p); free(c.p); free(keep_rj); free(keep_plain);
+    test_raw_big();   /* first, so that its memory peak is its own */
+    for (int v = 1; v <= 2; ++v) {
+        P = v == 1 ? P1 : P2;
+        fprintf(stderr, "==== version %d: the shared tests\n", v);
+        test_basic();
+        test_rr_joliet();
+        test_hostile();
+        test_mkisofs();
+        fprintf(stderr, "fuzz\n");
+        img a = build_basic(), b = build_rr_joliet(1), c = build_rr_joliet(0);
+        fuzz("basic", a.p, a.nsec * SEC, iters);
+        fuzz("rr+joliet", b.p, b.nsec * SEC, iters);
+        fuzz("joliet", c.p, c.nsec * SEC, iters);
+        if (mk[4]) fuzz("mkisofs -R -J", mk[4], mk_n[4], iters);
+        if (mk[1]) fuzz("mkisofs -l3", mk[1], mk_n[1], iters);
+        free(a.p); free(b.p); free(c.p);
+    }
 
+    fprintf(stderr, "==== version 2: raw tracks\n");
+    {
+        img a = build_basic(), b = build_rr_joliet(1), c = build_rr_joliet(0);
+        const unsigned char *im[3 + NMK] = { a.p, b.p, c.p };
+        size_t in[3 + NMK] = { a.nsec * SEC, b.nsec * SEC, c.nsec * SEC };
+        const char *nm[3 + NMK] = { "basic", "rr+joliet", "joliet", "mk plain", "mk level3", "mk joliet", "mk rr", "mk rr+joliet" };
+        for (int i = 0; i < NMK; ++i) { im[3 + i] = mk[i]; in[3 + i] = mk_n[i]; }
+        for (int i = 0; i < 3 + NMK; ++i) {
+            if (!im[i]) continue;
+            cooked_same(nm[i], im[i], in[i]);
+            raw_against_cooked(nm[i], im[i], in[i], 1);
+            raw_against_cooked(nm[i], im[i], in[i], 2);
+        }
+        test_raw_form2();
+
+        /* An image that reads both ways: a raw track with a cooked primary descriptor planted in sector 13's ECC bytes
+         * and a terminator in sector 14's data. It is taken as cooked, as version 1 takes it (and refused, since its
+         * cooked root record runs into sector 14's header), never as the raw track it also is. */
+        size_t pn;
+        unsigned char *pg = wrap(a.p, a.nsec * SEC, 1, &pn);
+        unsigned char *pvd = pg + 16 * SEC, *term = pg + 17 * SEC;
+        pvd[0] = 1; memcpy(pvd + 1, "CD001", 5); pvd[6] = 1;
+        pvd[128] = 0; pvd[129] = 8; pvd[156] = 34;
+        term[0] = 255; memcpy(term + 1, "CD001", 5); term[6] = 1;
+        ptest_mem pp;
+        vg_reader rp = ptest_reader(&pp, pg, pn);
+        CHECK(P1->recognise(&rp) == 1 && P2->recognise(&rp) == 1);
+        listing LP;
+        char ep[256];
+        CHECK(run_list_with(P2, &rp, &LP, ep) == VG_ERR);
+        listing_free(&LP);
+        cooked_same("both ways", pg, pn);
+        free(pg);
+        P = P2;
+        fprintf(stderr, "fuzz raw\n");
+        size_t rn;
+        unsigned char *r = wrap(a.p, a.nsec * SEC, 2, &rn);
+        make_form2(r, 30); make_form2(r, 31); make_form2(r, 33); make_form2(r, 40); make_form2(r, 47);
+        fuzz("raw form 2", r, rn, iters);
+        free(r);
+        if (mk[4]) {
+            r = wrap(mk[4], mk_n[4], 1, &rn);
+            fuzz("raw mk -R -J", r, rn, iters);
+            free(r);
+            r = wrap(mk[4], mk_n[4], 2, &rn);
+            fuzz("raw2 mk -R -J", r, rn, iters);
+            free(r);
+        }
+        free(a.p); free(b.p); free(c.p);
+    }
+    for (int i = 0; i < NMK; ++i) free(mk[i]);
+
+    P = P1;
     for (int i = 1; i < argc; ++i) test_real(argv[i]);
 
     sh("rm -rf '%s'", tmpdir);
