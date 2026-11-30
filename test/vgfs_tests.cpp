@@ -21,6 +21,7 @@
 #include "deflatelayer.h"
 #include "coding.h"
 #include "viewmode.h"
+#include "cidstore.h"
 #include "treelayer.h"
 #include "descbuilders.h"
 #include <nlohmann/json.hpp>
@@ -7404,6 +7405,41 @@ TEST(a_decoded_layer_reads_cold_and_deep_without_recursing) {
 // those with zeros between. Teeth: serve a range off by one; read new bytes as the compressed member; join pieces out
 // of order or skip the zeros; let a ring of recipes recurse; serve a file whose recipe makes another size; mount a
 // listing with a recipe that does not add up.
+//A member of a VIEW over a file by CID, the bytes the view writes included (a cue sheet written from a disc's table of
+//contents is never stored: the view makes it each time): the view runs once per source and description
+TEST(a_listing_serves_a_views_member_with_the_bytes_it_writes) {
+    TmpDir t;
+    std::string err;
+    const std::string Plain = "0123456789";
+    writeFile(t / "plain.bin", Plain);
+    const std::string Desc = R"J({"NAME": "v", "ISA": 10, "MODE": "VIEW", "NAMES": "utf-8", "TABLES": {"hdr": [72, 73, 33]}, "ENTRY": "@v",
+        "CODE": ["@v", "echar 97", "wtab hdr", "epart 2 3", "efin", "echar 98", "efinish 0 4", "end"]})J";
+    writeStoreZip(t / "tree.vgtz", { {"TREE.txt", "VGTREE 2\n", false}, {"desc/v.json", Desc, false} });
+    nlohmann::json R = {
+        {"Cplain", {{"kind", "plain"}, {"size", 10}, {"file", t.str("plain.bin")}}},
+        {"Ca", {{"kind", "view"}, {"size", 6}, {"src", "Cplain"}, {"path", "a"}, {"file", t.str("tree.vgtz")}, {"desc", "desc/v.json"}}},
+        {"Cb", {{"kind", "view"}, {"size", 4}, {"src", "Cplain"}, {"path", "b"}, {"description", nlohmann::json::parse(Desc)}}},
+        {"Cnone", {{"kind", "view"}, {"size", 1}, {"src", "Cplain"}, {"path", "zz"}, {"file", t.str("tree.vgtz")}, {"desc", "desc/v.json"}}},
+        {"Cside", {{"kind", "view"}, {"size", 6}, {"src", "Cplain"}, {"path", "a"}, {"file", t.str("tree.vgtz")}, {"desc", "desc/v.json"}, {"sides", {"Cplain"}}}},
+        {"Cnosrc", {{"kind", "view"}, {"size", 6}, {"src", "Cnowhere"}, {"path", "a"}, {"file", t.str("tree.vgtz")}, {"desc", "desc/v.json"}}},
+    };
+    writeFile(t / "recipes.json", R.dump());
+    nlohmann::json L = { {"type", "cids"}, {"target", "G"}, {"source", t.str("recipes.json")}, {"files", nlohmann::json::array({ {"a.cue", 6, "Ca"}, {"b", 4, "Cb"},
+        {"none", 1, "Cnone"}, {"side", 6, "Cside"}, {"nosrc", 6, "Cnosrc"} })} };
+    Spec sp; CHECK(ParseSpecText(nlohmann::json({ {"mountpoint", "/m"}, {"readonly", true}, {"layers", nlohmann::json::array({ L })} }).dump(), sp, err));
+    VfsState S; CHECK(S.Init(sp, err));
+    CHECK_EQ(readAll(S, "G/a.cue", 4), std::string("HI!234"));   // written, then bytes [2, 5) of what it views
+    CHECK_EQ(readAll(S, "G/b", 3), std::string("0123"));         // (the description inline)
+    CHECK_EQ(readAll(S, "G/none", 1), std::string());            // the view lists no such member
+    CHECK_EQ(readAll(S, "G/side", 4), std::string());            // a side input the description does not read
+    CHECK_EQ(readAll(S, "G/nosrc", 4), std::string());           // nothing makes what it views
+    //a view member's recipe without its path or its description is refused
+    cidstore::Recipe X;
+    CHECK(!cidstore::ParseRecipe({ {"kind", "view"}, {"size", 1}, {"src", "C"}, {"file", "t"}, {"desc", "d"} }, X, err));
+    CHECK(!cidstore::ParseRecipe({ {"kind", "view"}, {"size", 1}, {"src", "C"}, {"path", "a"} }, X, err));
+    CHECK(!cidstore::ParseRecipe({ {"kind", "view"}, {"size", 1}, {"src", "C"}, {"path", "a"}, {"desc", "d"} }, X, err));
+}
+
 TEST(a_listing_of_files_by_cid_is_made_from_its_recipes) {
     TmpDir t;
     std::string err;

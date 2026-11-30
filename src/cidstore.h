@@ -21,20 +21,21 @@ namespace cidstore {
 struct Piece { enum Kind : uint8_t { Src, New, Zero }; Kind kind = Src; std::string cid; uint64_t a = 0, b = 0, n = 0; };
 
 struct Recipe {
-    enum Kind : uint8_t { Plain, ZipMember, New, Range, Pieces, Patch, Coded };
+    enum Kind : uint8_t { Plain, ZipMember, New, Range, Pieces, Patch, Coded, View };
     Kind kind = Plain;
     uint64_t size = 0;
     std::string file;             // Plain: the file. New/Pieces/Patch/Coded: the .vgtz holding the line's members
     std::string member;           // ZipMember: the member's path. New: its add member. Patch: the patch. Coded: the record
-    std::string src;              // ZipMember: the container's CID. Range: the source. Patch: the base. Coded: the content
+    std::string src;              // ZipMember: the container's CID. Range: the source. Patch: the base. Coded: the content. View: what it views
     uint64_t a = 0, b = 0;        // Range: bytes [a, b) of src
     std::string add;              // Pieces: the add member its "new" pieces read in order ("" none)
     std::vector<Piece> pieces;    // Pieces
     std::string plugin;           // Coded: "vmdesc" (a gen 9 description, wrapped), or a native plugin's encoding (src/plugins)
     uint32_t version = 0;
-    std::string description;      // Coded/vmdesc: the description's JSON text, or (descMember) the tree member holding it
+    std::string description;      // Coded/vmdesc, View: the description's JSON text, or (descMember) the tree member holding it
     std::string descMember;
-    std::vector<std::string> sides;   // Coded: its side inputs, by CID
+    std::vector<std::string> sides;   // Coded, View: its side inputs, by CID
+    std::string path;             // View: the member of the view's listing it is (its bytes as the view lays them out, written ones too)
 };
 
 // One recipe from its JSON form (as the application writes it into a mount's listing):
@@ -44,6 +45,8 @@ struct Recipe {
 // {"kind":"patch","size":N,"file":T,"src":CID,"member":"patch/…"}
 // {"kind":"coded","size":N,"file":T,"member":"rec/…","src":CID,"plugin":"vmdesc","version":1,"description":{…} | "desc":"desc/…",
 //  "sides":[CID,…]}  (desc: the tree member holding its description, read once per tree)
+// {"kind":"view","size":N,"src":CID,"path":P,"description":{…} | "file":T,"desc":"desc/…","sides":[CID,…]}  (a member of a VIEW
+//  over src, a gen 9 description: the view is run once per source and description, its members served from its listing)
 bool ParseRecipe(const nlohmann::json &J, Recipe &Out, std::string &Err);
 
 class Store {
@@ -59,17 +62,21 @@ public:
     // (the application's cache, checking recipes one by one) a recipe given, or taken back with what was made of it
     void put(const std::string &Cid, Recipe X) { std::lock_guard<std::recursive_mutex> G(mu); R[Cid] = std::move(X); made.erase(Cid); }
     void drop(const std::string &Cid) { std::lock_guard<std::recursive_mutex> G(mu); R.erase(Cid); made.erase(Cid); }
-    void forget() { std::lock_guard<std::recursive_mutex> G(mu); made.clear(); zips.clear(); descs.clear(); }   // (its files closed; made again when asked)
+    void forget() { std::lock_guard<std::recursive_mutex> G(mu); made.clear(); zips.clear(); descs.clear(); views.clear(); }   // (its files closed; made again when asked)
 private:
     std::shared_ptr<ByteSource> make(const std::string &Cid, std::string &Err);
     std::shared_ptr<ZipIndex> zip(const std::string &Path, std::shared_ptr<ByteSource> Src, std::string &Err);
     std::shared_ptr<ByteSource> member(const std::string &Tree, const std::string &Member, std::string &Err);
+    bool descText(const Recipe &X, std::string &Text, std::string &Err);   // a Coded/View recipe's description
+    std::shared_ptr<ByteSource> viewMember(const Recipe &X, std::string &Err);
     std::map<std::string, Recipe> R;
     std::recursive_mutex mu;
     std::map<std::string, std::shared_ptr<ByteSource>> made;
     std::set<std::string> making;                       // the CIDs being made now (a ring of recipes is refused)
     std::map<std::string, std::string> descs;           // descriptions read from trees, by "tree\0member"
     std::map<std::string, std::shared_ptr<ZipIndex>> zips;   // trees and zips opened, by path (or CID for a zip by CID)
+    struct Viewed;                                      // a view run: its listing, by path, and what it viewed
+    std::map<std::string, std::shared_ptr<Viewed>> views;   // by source, side inputs and description
 };
 
 } // namespace cidstore

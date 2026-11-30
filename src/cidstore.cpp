@@ -4,6 +4,7 @@
 #include "pluginsource.h"
 #include "hostio.h"
 #include "treelayer.h"
+#include "viewmode.h"
 #include "ziplayer.h"
 
 #include <cstring>
@@ -87,6 +88,16 @@ bool ParseRecipe(const json &J, Recipe &O, std::string &Err)
         else if (J.contains("desc") && J["desc"].is_string() && !J["desc"].get<std::string>().empty()) O.descMember = J["desc"].get<std::string>();
         else { Err = "a vmdesc coded file without its description"; return false; }
         if (O.src.empty() || O.file.empty() || O.member.empty()) { Err = "a coded file without its content, tree or record"; return false; }
+        if (J.contains("sides") && J["sides"].is_array()) for (const auto &S : J["sides"]) if (S.is_string()) O.sides.push_back(S.get<std::string>());
+        return true;
+    }
+    if (K == "view") {
+        O.kind = Recipe::View;
+        O.path = Str(J, "path");
+        if (J.contains("description")) O.description = J["description"].is_string() ? J["description"].get<std::string>() : J["description"].dump();
+        else if (J.contains("desc") && J["desc"].is_string() && !J["desc"].get<std::string>().empty()) O.descMember = J["desc"].get<std::string>();
+        else { Err = "a view member without its description"; return false; }
+        if (O.src.empty() || O.path.empty() || (!O.descMember.empty() && O.file.empty())) { Err = "a view member without what it views, its path or its tree"; return false; }
         if (J.contains("sides") && J["sides"].is_array()) for (const auto &S : J["sides"]) if (S.is_string()) O.sides.push_back(S.get<std::string>());
         return true;
     }
@@ -195,28 +206,64 @@ std::shared_ptr<ByteSource> Store::make(const std::string &Cid, std::string &Err
         }
         std::vector<std::shared_ptr<ByteSource>> Sides;
         for (const std::string &S : X.sides) { auto V = get(S, Err); if (!V) return nullptr; Sides.push_back(std::move(V)); }
-        std::string Text = X.description;
-        if (Text.empty() && !X.descMember.empty())
-        {
-            const std::string K = X.file + std::string(1, '\0') + X.descMember;
-            if (auto It2 = descs.find(K); It2 != descs.end()) Text = It2->second;
-            else
-            {
-                auto Dm = member(X.file, X.descMember, Err); if (!Dm) return nullptr;
-                if (Dm->size() > (64u << 20)) { Err = "a description over 64 MiB"; return nullptr; }
-                Text.assign(static_cast<size_t>(Dm->size()), '\0');
-                if (!Text.empty() && !Dm->preadAll(Text.data(), Text.size(), 0)) { Err = "its description does not read"; return nullptr; }
-                descs[K] = Text;
-            }
-        }
+        std::string Text;
+        if (!descText(X, Text, Err)) return nullptr;
         coding::Description D;
         if (!coding::Read(Text, D, Err)) { Err = "its description does not read: " + Err; return nullptr; }
         const auto Bytes = coding::Serialize(D);
         auto Desc = std::make_shared<MemByteSource>(Bytes);
         return coding::CodedByteSource::Create(Desc, Rec, C, X.size, Err, Sides);
     }
+    case Recipe::View: return viewMember(X, Err);
     }
     Err = "an unknown recipe"; return nullptr;
+}
+
+bool Store::descText(const Recipe &X, std::string &Text, std::string &Err)
+{
+    Text = X.description;
+    if (!Text.empty() || X.descMember.empty()) return true;
+    const std::string K = X.file + std::string(1, '\0') + X.descMember;
+    if (auto It = descs.find(K); It != descs.end()) { Text = It->second; return true; }
+    auto Dm = member(X.file, X.descMember, Err); if (!Dm) return false;
+    if (Dm->size() > (64u << 20)) { Err = "a description over 64 MiB"; return false; }
+    Text.assign(static_cast<size_t>(Dm->size()), '\0');
+    if (!Text.empty() && !Dm->preadAll(Text.data(), Text.size(), 0)) { Err = "its description does not read"; return false; }
+    descs[K] = Text;
+    return true;
+}
+
+struct Store::Viewed { std::shared_ptr<ByteSource> src; std::map<std::string, coding::ViewEntry> byPath; };
+
+std::shared_ptr<ByteSource> Store::viewMember(const Recipe &X, std::string &Err)
+{
+    std::string Text;
+    if (!descText(X, Text, Err)) return nullptr;
+    std::string Key = X.src;
+    for (const std::string &S : X.sides) Key += "," + S;
+    Key += std::string(1, '\0') + Text;
+    std::shared_ptr<Viewed> V;
+    if (auto It = views.find(Key); It != views.end()) V = It->second;
+    else
+    {
+        auto C = get(X.src, Err); if (!C) return nullptr;
+        std::vector<std::shared_ptr<ByteSource>> Sides;
+        for (const std::string &S : X.sides) { auto B = get(S, Err); if (!B) return nullptr; Sides.push_back(std::move(B)); }
+        coding::Description D;
+        if (!coding::Read(Text, D, Err)) { Err = "its description does not read: " + Err; return nullptr; }
+        if (!D.view) { Err = "its description is no VIEW"; return nullptr; }
+        const size_t Reads = D.sides ? D.sides - 1u : 0u;   // (side 0 is the viewed file itself)
+        if (Sides.size() != Reads) { Err = "its description reads " + std::to_string(Reads) + " side input(s), the recipe names " + std::to_string(Sides.size()); return nullptr; }
+        std::vector<coding::ViewEntry> Es;
+        if (!coding::RunView(D, *C, Es, Err, 1ull << 32, Sides)) { if (Err.empty()) Err = "its view does not run"; return nullptr; }
+        V = std::make_shared<Viewed>();
+        V->src = std::move(C);
+        for (auto &E : Es) if (!E.dir) { const std::string P = E.path; V->byPath.emplace(P, std::move(E)); }
+        views[Key] = V;
+    }
+    const auto E = V->byPath.find(X.path);
+    if (E == V->byPath.end()) { Err = "its view lists no " + X.path; return nullptr; }
+    return coding::ViewFileBytes(E->second, V->src);
 }
 
 } // namespace cidstore
