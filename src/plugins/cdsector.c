@@ -1,5 +1,9 @@
-/* cdsector.c - the CDSECTOR format plugin, version 1: a raw CD data track (2352-byte sectors, as in a Redump .bin) as
- * its user data plus a small record of everything the standard algorithms do not regenerate.
+/* cdsector.c - the CDSECTOR format plugin, versions 1 and 2: a raw CD data track (2352-byte sectors, as in a Redump
+ * .bin) as its user data plus a small record of everything the standard algorithms do not regenerate.
+ *
+ * This comment describes version 1. Version 2 (further down, "VERSION 2") kinds and regenerates sectors the same way,
+ * with the same functions, but its content is every sector's user data with no padding and its record is a compact
+ * stream of variable-length integers. Version 1 stays as it shipped: a record made with it reads the same forever.
  *
  * A raw sector is a 12-byte sync pattern, a 4-byte header (the sector's address as BCD minutes, seconds and frames, and
  * its mode), then the mode's own layout (ECMA-130 and the CD-ROM XA specification):
@@ -869,6 +873,541 @@ out:
     return rc;
 }
 
+/* ======================================================================================================== VERSION 2
+ *
+ * Version 2 kinds sectors, regenerates them and keeps exceptions exactly as version 1 does (the functions above are
+ * shared). What changes is the layout of the content and of the record.
+ *
+ * THE CONTENT is every sector's user data in sector order, nothing padded: 2048 bytes for Mode 1 and Form 1, 2324 for
+ * Form 2 (either kind), 2336 for formless, all 2352 for RAW. It is never bigger than the track. Version 1's cooked image
+ * kept 2048 zero bytes in the place of every other sector, which made a PlayStation track's content up to 1.6 times
+ * the track; an ISO 9660 reader reads the raw track itself instead. list gives one member, "data", the whole content.
+ *
+ * THE RECORD is a stream of LEB128 variable-length integers (7 bits a byte, least significant first, the top bit set
+ * on every byte but the last), so that a clean track costs a few bytes a run, not a fixed width:
+ *   "CDS2", sectors (1 to 450,000), start (the first sector's address as an absolute frame, below 450,000),
+ *   subheaders (D), runs (R), exception sectors (X);
+ *   the subheader dictionary: D times 8 bytes, every distinct non-zero Mode 2 subheader, in the order the track first
+ *   uses them;
+ *   R runs: sectors (at least 1), then kind + 8 * subheader, where kind is as in version 1 (1 Mode 1 ... 6 RAW) and
+ *   subheader is 0 for an all-zero one (and for every kind without a subheader) or 1 + its place in the dictionary.
+ *   A run is a stretch of sectors of one kind and one subheader; the runs' sectors add up to the track's exactly;
+ *   X exceptions: the sector (as the distance from the sector after the previous exception's, so the first is its
+ *   sector number), the number of spans (1 to 2352), then per span its offset (as the distance from the end of the
+ *   span before it in the sector, 0 for the first), its length (at least 1, never past the sector's end) and the
+ *   original bytes.
+ * Nothing may follow. A clean Mode 1 track's record is about 15 bytes. The record carries no checkpoints of its own:
+ * an encoder reads it once when it opens (it is small, and it is checked whole then anyway) and makes from it the
+ * index random access needs, every run's first sector and content offset, in memory bounded by the record's size.
+ */
+
+#define REC2_MAGIC "CDS2"
+
+static size_t put_varint(uint8_t *p, uint64_t v)
+{
+    size_t n = 0;
+    do {
+        uint8_t b = (uint8_t)(v & 0x7f);
+        v >>= 7;
+        p[n++] = (uint8_t)(b | (v ? 0x80 : 0));
+    } while (v);
+    return n;
+}
+
+/* A varint at p[*pos], at most `max`. */
+static int get_varint(const uint8_t *p, size_t n, size_t *pos, uint64_t max, uint64_t *v)
+{
+    uint64_t r = 0;
+    for (unsigned shift = 0; shift < 64; shift += 7) {
+        if (*pos >= n) return VG_ERR;
+        uint8_t b = p[(*pos)++];
+        r |= (uint64_t)(b & 0x7f) << shift;
+        if (!(b & 0x80)) {
+            if (r > max) return VG_ERR;
+            *v = r;
+            return VG_OK;
+        }
+    }
+    return VG_ERR;
+}
+
+/* A record checked whole, with the index made from it. */
+typedef struct cdrec2 {
+    const uint8_t *p;
+    size_t n;
+    uint32_t nsectors, start, ndict, nruns, nexc;
+    const uint8_t *dict;           /* ndict * 8 bytes, inside the record */
+    uint32_t *first;               /* per run: its first sector */
+    uint8_t *kind;                 /* per run: its kind */
+    uint32_t *sub;                 /* per run: 0, or 1 + its subheader's place in the dictionary */
+    uint64_t *coff;                /* per run, and one more: where its data starts in the content (the last: the size) */
+    uint32_t *exsector;            /* per exception: its sector */
+    size_t *exat;                  /* per exception: where its span count starts in the record */
+} cdrec2;
+
+static void rec2_free(cdrec2 *R)
+{
+    free(R->first); free(R->kind); free(R->sub); free(R->coff); free(R->exsector); free(R->exat);
+    memset(R, 0, sizeof *R);
+}
+
+static int rec2_parse(cdrec2 *R, const uint8_t *p, size_t n, char *err, size_t errlen)
+{
+    memset(R, 0, sizeof *R);
+    R->p = p;
+    R->n = n;
+    if (n < 4 || memcmp(p, REC2_MAGIC, 4) != 0) return fail(err, errlen, "not a CDSECTOR 2 record");
+    size_t pos = 4;
+    uint64_t nsectors, start, ndict, nruns, nexc;
+    if (get_varint(p, n, &pos, FRAMES_PER_DISC, &nsectors) != VG_OK || nsectors == 0 ||
+        get_varint(p, n, &pos, FRAMES_PER_DISC - 1, &start) != VG_OK ||
+        get_varint(p, n, &pos, nsectors, &ndict) != VG_OK ||
+        get_varint(p, n, &pos, nsectors, &nruns) != VG_OK || nruns == 0 ||
+        get_varint(p, n, &pos, nsectors, &nexc) != VG_OK)
+        return fail(err, errlen, "the record's header is out of range");
+    R->nsectors = (uint32_t)nsectors;
+    R->start = (uint32_t)start;
+    R->ndict = (uint32_t)ndict;
+    R->nruns = (uint32_t)nruns;
+    R->nexc = (uint32_t)nexc;
+
+    /* Every count is checked against the bytes left before anything is allocated for it: a subheader is 8 bytes, a
+     * run at least 2, an exception at least 5. */
+    if (ndict > (n - pos) / 8) return fail(err, errlen, "the record's subheader dictionary is cut short");
+    R->dict = p + pos;
+    pos += (size_t)ndict * 8;
+    if (nruns > (n - pos) / 2) return fail(err, errlen, "the record's runs are cut short");
+    R->first = malloc((size_t)nruns * sizeof *R->first);
+    R->kind = malloc((size_t)nruns);
+    R->sub = malloc((size_t)nruns * sizeof *R->sub);
+    R->coff = malloc(((size_t)nruns + 1) * sizeof *R->coff);
+    if (!R->first || !R->kind || !R->sub || !R->coff) { rec2_free(R); return fail(err, errlen, "out of memory"); }
+    uint64_t sector = 0, off = 0;
+    for (uint32_t k = 0; k < R->nruns; ++k) {
+        uint64_t count, ks;
+        if (sector >= nsectors || get_varint(p, n, &pos, nsectors - sector, &count) != VG_OK || count == 0 ||
+            get_varint(p, n, &pos, 7 + 8 * ndict, &ks) != VG_OK) {
+            rec2_free(R);
+            return fail(err, errlen, "a run of the record is out of range");
+        }
+        unsigned kind = (unsigned)(ks & 7);
+        uint32_t sub = (uint32_t)(ks >> 3);
+        if (kind < 1 || kind > K_LAST || (sub && !has_subheader(kind))) {
+            rec2_free(R);
+            return fail(err, errlen, "a run of the record names an unknown kind or a subheader its kind has none of");
+        }
+        R->first[k] = (uint32_t)sector;
+        R->kind[k] = (uint8_t)kind;
+        R->sub[k] = sub;
+        R->coff[k] = off;
+        off += count * kinds[kind].size;
+        sector += count;
+    }
+    if (sector != nsectors) { rec2_free(R); return fail(err, errlen, "the record's runs do not add up to its sectors"); }
+    R->coff[R->nruns] = off;
+
+    if (nexc > (n - pos) / 5) { rec2_free(R); return fail(err, errlen, "the record's exceptions are cut short"); }
+    R->exsector = malloc(((size_t)nexc ? (size_t)nexc : 1) * sizeof *R->exsector);
+    R->exat = malloc(((size_t)nexc ? (size_t)nexc : 1) * sizeof *R->exat);
+    if (!R->exsector || !R->exat) { rec2_free(R); return fail(err, errlen, "out of memory"); }
+    uint64_t next = 0;               /* the sector after the last exception's */
+    for (uint32_t k = 0; k < R->nexc; ++k) {
+        uint64_t gap, nspans;
+        if (next >= nsectors || get_varint(p, n, &pos, nsectors - 1 - next, &gap) != VG_OK) {
+            rec2_free(R);
+            return fail(err, errlen, "an exception of the record is out of the track");
+        }
+        R->exsector[k] = (uint32_t)(next + gap);
+        R->exat[k] = pos;
+        if (get_varint(p, n, &pos, SECTOR, &nspans) != VG_OK || nspans == 0) {
+            rec2_free(R);
+            return fail(err, errlen, "an exception of the record has no spans");
+        }
+        uint64_t end = 0;
+        for (uint64_t s = 0; s < nspans; ++s) {
+            uint64_t g, len;
+            if (get_varint(p, n, &pos, SECTOR - end, &g) != VG_OK ||
+                get_varint(p, n, &pos, SECTOR - end - g, &len) != VG_OK || len == 0 || len > n - pos) {
+                rec2_free(R);
+                return fail(err, errlen, "an exception span is out of its sector or cut short");
+            }
+            pos += (size_t)len;
+            end += g + len;
+        }
+        next = next + gap + 1;
+    }
+    if (pos != n) { rec2_free(R); return fail(err, errlen, "the record has bytes after its last exception"); }
+    return VG_OK;
+}
+
+/* The run sector i is in (the last whose first sector is at most i), trying the last one found and the next first. */
+static uint32_t find_run2(const cdrec2 *R, uint32_t i, uint32_t *hint)
+{
+    uint32_t h = *hint;
+    if (h < R->nruns && R->first[h] <= i && (h + 1 == R->nruns || i < R->first[h + 1])) return h;
+    if (h + 1 < R->nruns && R->first[h + 1] <= i && (h + 2 == R->nruns || i < R->first[h + 2])) return *hint = h + 1;
+    uint32_t lo = 0, hi = R->nruns;
+    while (hi - lo > 1) {
+        uint32_t mid = lo + (hi - lo) / 2;
+        if (R->first[mid] <= i) lo = mid; else hi = mid;
+    }
+    return *hint = lo;
+}
+
+static void apply_exceptions2(const cdrec2 *R, uint32_t i, uint8_t *s)
+{
+    uint32_t lo = 0, hi = R->nexc;
+    while (lo < hi) {
+        uint32_t mid = lo + (hi - lo) / 2;
+        if (R->exsector[mid] < i) lo = mid + 1; else hi = mid;
+    }
+    if (lo >= R->nexc || R->exsector[lo] != i) return;
+    size_t pos = R->exat[lo];
+    uint64_t nspans = 0, end = 0;
+    get_varint(R->p, R->n, &pos, SECTOR, &nspans);     /* (all of it checked when the record was read) */
+    for (uint64_t k = 0; k < nspans; ++k) {
+        uint64_t g = 0, len = 0;
+        get_varint(R->p, R->n, &pos, SECTOR, &g);
+        get_varint(R->p, R->n, &pos, SECTOR, &len);
+        memcpy(s + end + g, R->p + pos, (size_t)len);
+        pos += (size_t)len;
+        end += g + len;
+    }
+}
+
+typedef struct cdenc2 {
+    cdrec2 R;
+    uint8_t *own;
+    const vg_reader *content;
+    uint32_t hint, cached;
+    uint8_t sec[SECTOR];
+    uint8_t data[SECTOR];
+} cdenc2;
+
+static int enc2_sector(cdenc2 *E, uint32_t i, char *err, size_t errlen)
+{
+    if (E->cached == i) return VG_OK;
+    const cdrec2 *R = &E->R;
+    uint32_t k = find_run2(R, i, &E->hint);
+    unsigned kind = R->kind[k];
+    uint64_t at = R->coff[k] + (uint64_t)(i - R->first[k]) * kinds[kind].size;
+    if (E->content->read(E->content->ctx, at, E->data, kinds[kind].size) != VG_OK) {
+        E->cached = UINT32_MAX;
+        return fail(err, errlen, "the content does not read");
+    }
+    static const uint8_t zero8[8] = { 0 };
+    const uint8_t *sub = R->sub[k] ? R->dict + (size_t)(R->sub[k] - 1) * 8 : zero8;
+    build_sector(E->sec, kind, sector_frame(R->start, i), sub, E->data);
+    apply_exceptions2(R, i, E->sec);
+    E->cached = i;
+    return VG_OK;
+}
+
+static int cd2_encode(void *enc, uint64_t at, void *buf, size_t n, char *err, size_t errlen)
+{
+    cdenc2 *E = (cdenc2 *)enc;
+    uint64_t total = (uint64_t)E->R.nsectors * SECTOR;
+    if (n > total || at > total - n) return fail(err, errlen, "the range is past the end of the track");
+    uint8_t *out = (uint8_t *)buf;
+    while (n) {
+        uint32_t i = (uint32_t)(at / SECTOR), off = (uint32_t)(at % SECTOR);
+        size_t take = SECTOR - off < n ? SECTOR - off : n;
+        if (enc2_sector(E, i, err, errlen) != VG_OK) return VG_ERR;
+        memcpy(out, E->sec + off, take);
+        out += take; at += take; n -= take;
+    }
+    return VG_OK;
+}
+
+static int load_record2(const vg_reader *content, const vg_reader *record, uint8_t **own, cdrec2 *R, char *err, size_t errlen)
+{
+    *own = NULL;
+    memset(R, 0, sizeof *R);
+    if (!record || record->size < 4 || record->size > RECORD_MAX) return fail(err, errlen, "not a CDSECTOR 2 record");
+    uint8_t *p = malloc((size_t)record->size);
+    if (!p) return fail(err, errlen, "out of memory");
+    if (record->read(record->ctx, 0, p, (size_t)record->size) != VG_OK) { free(p); return fail(err, errlen, "the record does not read"); }
+    if (rec2_parse(R, p, (size_t)record->size, err, errlen) != VG_OK) { free(p); return VG_ERR; }
+    if (!content || content->size != R->coff[R->nruns]) {
+        rec2_free(R);
+        free(p);
+        return fail(err, errlen, "the content is not the size the record says");
+    }
+    *own = p;
+    return VG_OK;
+}
+
+static uint64_t cd2_encoded_size(const vg_reader *content, const vg_reader *record, char *err, size_t errlen)
+{
+    uint8_t *own;
+    cdrec2 R;
+    if (load_record2(content, record, &own, &R, err, errlen) != VG_OK) return UINT64_MAX;
+    uint64_t size = (uint64_t)R.nsectors * SECTOR;
+    rec2_free(&R);
+    free(own);
+    return size;
+}
+
+static void *cd2_encoder_open(const vg_reader *content, const vg_reader *record, char *err, size_t errlen)
+{
+    cdenc2 *E = calloc(1, sizeof *E);
+    if (!E) { fail(err, errlen, "out of memory"); return NULL; }
+    if (load_record2(content, record, &E->own, &E->R, err, errlen) != VG_OK) { free(E); return NULL; }
+    E->content = content;
+    E->cached = UINT32_MAX;
+    return E;
+}
+
+static void cd2_encoder_close(void *enc)
+{
+    cdenc2 *E = (cdenc2 *)enc;
+    if (!E) return;
+    rec2_free(&E->R);
+    free(E->own);
+    free(E);
+}
+
+static int cd2_list(const vg_reader *c, vg_member_fn fn, void *user, char *err, size_t errlen)
+{
+    if (!cd_recognise(c)) return fail(err, errlen, "not a raw CD data track (2352-byte sectors starting with a valid sync and header)");
+    uint32_t n = (uint32_t)(c->size / SECTOR);
+    uint64_t size = 0;
+    unsigned lastmode = 0;
+    uint8_t head[24];
+    for (uint32_t i = 0; i < n; ++i) {
+        if (c->read(c->ctx, (uint64_t)i * SECTOR, head, sizeof head) != VG_OK) return fail(err, errlen, "the container does not read");
+        size += kinds[classify(head, &lastmode)].size;
+    }
+    vg_extent e = { 0, size };
+    vg_member m = { "data", size, VG_FILE, VG_IN_CONTENT, NULL, 1, &e };
+    int r = fn(user, &m);
+    if (r != VG_OK && r != VG_STOP) return fail(err, errlen, "the listing was stopped");
+    return VG_OK;
+}
+
+/* The content as decode 2 writes it, made from the container and a checked record. */
+typedef struct contentview2 {
+    chunked C;
+    const cdrec2 *R;
+} contentview2;
+
+static int view2_read(void *ctx, uint64_t at, void *buf, size_t n)
+{
+    contentview2 *V = (contentview2 *)ctx;
+    const cdrec2 *R = V->R;
+    uint64_t size = R->coff[R->nruns];
+    uint8_t *out = (uint8_t *)buf;
+    if (n > size || at > size - n) return VG_ERR;
+    while (n) {
+        uint32_t lo = 0, hi = R->nruns;   /* the last run whose data starts at most at `at`: every run has some */
+        while (hi - lo > 1) {
+            uint32_t mid = lo + (hi - lo) / 2;
+            if (R->coff[mid] <= at) lo = mid; else hi = mid;
+        }
+        unsigned kind = R->kind[lo];
+        uint32_t ksize = kinds[kind].size;
+        uint64_t rel = at - R->coff[lo];
+        uint32_t i = R->first[lo] + (uint32_t)(rel / ksize), off = (uint32_t)(rel % ksize);
+        size_t take = ksize - off < n ? ksize - off : n;
+        const uint8_t *s = chunk_sector(&V->C, i, R->nsectors);
+        if (!s) return VG_ERR;
+        memcpy(out, s + kinds[kind].off + off, take);
+        out += take; at += take; n -= take;
+    }
+    return VG_OK;
+}
+
+/* The spans where built differs from orig, as version 2 writes them (offset from the last span's end, length, bytes);
+ * returns their bytes and sets *nspans. Differences closer than three equal bytes share a span: a span's two varints
+ * cost two bytes here, so keeping up to two equal bytes inside one is never bigger. */
+static size_t make_spans2(const uint8_t *orig, const uint8_t *built, uint8_t *out, uint32_t *nspans)
+{
+    size_t len = 0;
+    uint32_t i = 0, end = 0;
+    *nspans = 0;
+    while (i < SECTOR) {
+        if (orig[i] == built[i]) { ++i; continue; }
+        uint32_t start = i, last = i;
+        for (uint32_t j = i + 1; j < SECTOR; ++j) {
+            if (orig[j] != built[j]) last = j;
+            else if (j - last >= 3) break;
+        }
+        uint32_t sn = last - start + 1;
+        len += put_varint(out + len, start - end);
+        len += put_varint(out + len, sn);
+        memcpy(out + len, orig + start, sn);
+        len += sn;
+        end = last + 1;
+        i = last + 1;
+        ++*nspans;
+    }
+    return len;
+}
+
+/* The subheader dictionary as decode builds it: the entries in order, and an open-addressed hash of them, so that
+ * finding a subheader costs the same however many there are. */
+typedef struct subdict {
+    uint8_t *entries;              /* n * 8 */
+    size_t n, cap;
+    uint32_t *slots;               /* 1 + entry, or 0 for empty */
+    size_t nslots;
+} subdict;
+
+static uint64_t hash8(const uint8_t *p)
+{
+    uint64_t h = 0xcbf29ce484222325ull;
+    for (int k = 0; k < 8; ++k) h = (h ^ p[k]) * 0x100000001b3ull;
+    return h;
+}
+
+/* 1 + the place of sub in the dictionary, adding it when it is new; 0 when out of memory. */
+static uint32_t dict_index(subdict *D, const uint8_t *sub)
+{
+    if (D->nslots) {
+        for (size_t h = hash8(sub) & (D->nslots - 1);; h = (h + 1) & (D->nslots - 1)) {
+            uint32_t e = D->slots[h];
+            if (!e) break;
+            if (memcmp(D->entries + (size_t)(e - 1) * 8, sub, 8) == 0) return e;
+        }
+    }
+    if ((D->n + 1) * 2 > D->nslots) {   /* keep the table at most half full */
+        size_t ns = D->nslots ? D->nslots * 2 : 64;
+        uint32_t *slots = calloc(ns, sizeof *slots);
+        if (!slots) return 0;
+        for (size_t e = 0; e < D->n; ++e) {
+            size_t h = hash8(D->entries + e * 8) & (ns - 1);
+            while (slots[h]) h = (h + 1) & (ns - 1);
+            slots[h] = (uint32_t)(e + 1);
+        }
+        free(D->slots);
+        D->slots = slots;
+        D->nslots = ns;
+    }
+    if (grow(&D->entries, &D->cap, (D->n + 1) * 8, 1) != VG_OK) return 0;
+    memcpy(D->entries + D->n * 8, sub, 8);
+    size_t h = hash8(sub) & (D->nslots - 1);
+    while (D->slots[h]) h = (h + 1) & (D->nslots - 1);
+    D->slots[h] = (uint32_t)(D->n + 1);
+    return (uint32_t)++D->n;
+}
+
+typedef struct run2 { uint32_t count, kind, sub; } run2;
+
+static int cd2_decode(const vg_reader *c, vg_writer *content, vg_writer *record, char *err, size_t errlen)
+{
+    if (!cd_recognise(c)) return fail(err, errlen, "not a raw CD data track (2352-byte sectors starting with a valid sync and header)");
+    uint32_t nsectors = (uint32_t)(c->size / SECTOR);
+    int rc = VG_ERR;
+    subdict D;
+    memset(&D, 0, sizeof D);
+    run2 *runs = NULL;
+    size_t nruns = 0, capruns = 0, nexc = 0, excbytes = 0, capexc = 0;
+    uint8_t *exc = NULL, *rec = NULL;
+    chunked C = { c, malloc((size_t)CHUNK_SECTORS * SECTOR), 0, 0 };
+    contentview2 V = { { c, malloc((size_t)CHUNK_SECTORS * SECTOR), 0, 0 }, NULL };
+    uint8_t *built = malloc(SECTOR), *spans = malloc(EXC_SECTOR_MAX + 32);
+    cdenc2 *E = calloc(1, sizeof *E);
+    const size_t tmpsize = 1u << 16;
+    uint8_t *tmp = malloc(tmpsize);
+    if (!C.buf || !V.C.buf || !built || !spans || !E || !tmp) { fail(err, errlen, "out of memory"); goto out; }
+
+    /* One pass, as in version 1: every sector's kind and subheader into runs, what the regeneration gets wrong into
+     * exceptions. */
+    uint32_t start = track_start(&C, nsectors);
+    unsigned lastmode = 0;
+    uint32_t nextexc = 0;
+    static const uint8_t zero8[8] = { 0 };
+    for (uint32_t i = 0; i < nsectors; ++i) {
+        const uint8_t *s = chunk_sector(&C, i, nsectors);
+        if (!s) { fail(err, errlen, "the container does not read"); goto out; }
+        unsigned kind = classify(s, &lastmode);
+        if (kind == K_FORM2 && rd32(s + 2348) == 0) kind = K_FORM2_NOEDC;
+        uint32_t sub = 0;
+        if (has_subheader(kind) && memcmp(s + 16, zero8, 8) != 0) {
+            sub = dict_index(&D, s + 16);
+            if (!sub) { fail(err, errlen, "out of memory"); goto out; }
+        }
+        if (nruns && runs[nruns - 1].kind == kind && runs[nruns - 1].sub == sub) {
+            ++runs[nruns - 1].count;
+        } else {
+            if (grow(&runs, &capruns, nruns + 1, sizeof *runs) != VG_OK) { fail(err, errlen, "out of memory"); goto out; }
+            runs[nruns].count = 1;
+            runs[nruns].kind = kind;
+            runs[nruns].sub = sub;
+            ++nruns;
+        }
+        build_sector(built, kind, sector_frame(start, i), has_subheader(kind) ? s + 16 : zero8, s + kinds[kind].off);
+        uint32_t nspans;
+        uint8_t *q = spans + 16;
+        size_t len = make_spans2(s, built, q, &nspans);
+        if (len) {
+            size_t h = put_varint(spans, i - nextexc);
+            h += put_varint(spans + h, nspans);
+            if (grow(&exc, &capexc, excbytes + h + len, 1) != VG_OK) { fail(err, errlen, "out of memory"); goto out; }
+            memcpy(exc + excbytes, spans, h);
+            memcpy(exc + excbytes + h, q, len);
+            excbytes += h + len;
+            ++nexc;
+            nextexc = i + 1;
+        }
+    }
+
+    /* The record, then its check: the whole track encoded again from it and the content view. */
+    size_t cap = 4 + 5 * 10 + D.n * 8 + nruns * 20 + excbytes, reclen = 4;
+    rec = malloc(cap);
+    if (!rec) { fail(err, errlen, "out of memory"); goto out; }
+    memcpy(rec, REC2_MAGIC, 4);
+    reclen += put_varint(rec + reclen, nsectors);
+    reclen += put_varint(rec + reclen, start);
+    reclen += put_varint(rec + reclen, D.n);
+    reclen += put_varint(rec + reclen, nruns);
+    reclen += put_varint(rec + reclen, nexc);
+    if (D.n) memcpy(rec + reclen, D.entries, D.n * 8);
+    reclen += D.n * 8;
+    for (size_t k = 0; k < nruns; ++k) {
+        reclen += put_varint(rec + reclen, runs[k].count);
+        reclen += put_varint(rec + reclen, runs[k].kind + 8ull * runs[k].sub);
+    }
+    if (excbytes) memcpy(rec + reclen, exc, excbytes);
+    reclen += excbytes;
+    free(runs); runs = NULL;
+    free(exc); exc = NULL;
+    if (rec2_parse(&E->R, rec, reclen, err, errlen) != VG_OK) goto out;
+    V.R = &E->R;
+    vg_reader view = { &V, E->R.coff[E->R.nruns], view2_read };
+    E->content = &view;
+    E->cached = UINT32_MAX;
+    for (uint32_t i = 0; i < nsectors; i += CHUNK_SECTORS) {
+        uint32_t count = nsectors - i < CHUNK_SECTORS ? nsectors - i : CHUNK_SECTORS;
+        const uint8_t *orig = chunk_sector(&C, i, nsectors);
+        if (!orig) { fail(err, errlen, "the container does not read"); goto out; }
+        for (uint32_t j = 0; j < count; ++j) {
+            if (enc2_sector(E, i + j, err, errlen) != VG_OK) goto out;
+            if (memcmp(E->sec, orig + (size_t)j * SECTOR, SECTOR) != 0) {
+                if (err && errlen) snprintf(err, errlen, "sector %u does not encode back to the original", i + j);
+                goto out;
+            }
+        }
+    }
+
+    /* Checked: the content, then the record. */
+    for (uint64_t at = 0, size = E->R.coff[E->R.nruns]; at < size;) {
+        size_t take = size - at < tmpsize ? (size_t)(size - at) : tmpsize;
+        if (view2_read(&V, at, tmp, take) != VG_OK || content->write(content->ctx, tmp, take) != VG_OK) {
+            fail(err, errlen, "the content could not be written");
+            goto out;
+        }
+        at += take;
+    }
+    if (record->write(record->ctx, rec, reclen) != VG_OK) { fail(err, errlen, "the record could not be written"); goto out; }
+    rc = VG_OK;
+out:
+    if (E) rec2_free(&E->R);
+    free(D.entries); free(D.slots); free(runs); free(exc);
+    free(rec); free(tmp); free(C.buf); free(V.C.buf); free(built); free(spans); free(E);
+    return rc;
+}
+
 /* ----------------------------------------------------------------------------------------------------------- plugin */
 
 const vg_plugin vg_plugin_cdsector = {
@@ -883,5 +1422,21 @@ const vg_plugin vg_plugin_cdsector = {
     cd_encoder_open,
     cd_encode,
     cd_encoder_close,
+    0, NULL, NULL, NULL, NULL   /* no side inputs */
+};
+
+const vg_plugin vg_plugin_cdsector2 = {
+    VG_PLUGIN_ABI,
+    "CDSECTOR",
+    2,
+    "raw CD data track (2352-byte sectors, Mode 1 and Mode 2 XA): every sector's user data unpadded, with sync, header, "
+    "EDC and ECC regenerated",
+    cd_recognise,
+    cd2_list,
+    cd2_decode,
+    cd2_encoded_size,
+    cd2_encoder_open,
+    cd2_encode,
+    cd2_encoder_close,
     0, NULL, NULL, NULL, NULL   /* no side inputs */
 };
