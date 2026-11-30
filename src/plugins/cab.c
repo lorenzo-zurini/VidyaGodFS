@@ -1865,8 +1865,8 @@ static int cab_recognise(const vg_reader *r)
     return cb >= 36 && cb <= r->size && files >= 36 && files <= cb;
 }
 
-const vg_plugin vg_plugin_cab = {
-    VG_PLUGIN_ABI, "CAB", 1,
+const vg_plugin vg_plugin_cab2 = {
+    VG_PLUGIN_ABI, "CAB", 2,
     "Microsoft Cabinet (MSCF): stored, MSZIP and LZX folders; LZX made again by MAKECAB 1.00, MSZIP by zlib, where they can be",
     cab_recognise, cab_list, cab_decode, cab_encoded_size, cab_encoder_open, cab_encode, enc_close,
     0, NULL, NULL, NULL, NULL   /* no side inputs */

@@ -1,0 +1,768 @@
+/* test_cab.c - the CAB plugin's tests (cab.c).
+ *
+ * Cabinets made here: a small MSCF writer puts stored, MSZIP and LZX folders together (with header, folder and data
+ * reserves, set names, odd checksums and names in Windows-1252 and UTF-8). MSZIP folders come from a little deflate
+ * encoder here (fixed codes and stored blocks, the window carried between blocks, padding bits that are not zero);
+ * LZX folders from the MAKECAB 1.00 compressor (lzxmakecab.h: a cabinet MAKECAB would make, which the plugin should
+ * make again and record in a few bytes), and from a hand-made LZX encoder here (literal-only verbatim blocks and
+ * odd-sized uncompressed blocks across frame ends: valid LZX no MAKECAB made, which must fall back to tokens).
+ *
+ * Real cabinets: every MSCF file in the folders named by VGFS_CAB_DIRS (colon-separated; read only), each decoded,
+ * encoded back whole and in random ranges, and every file's bytes compared with what cabextract extracts.
+ *
+ * Hostile input: absurd counts, offsets past the end, overruns, a decompression bomb, LZX trees that do not decode,
+ * and a fuzz loop of random byte changes over cabinets and records (CAB_FUZZ iterations, default 1500).
+ *
+ * Scratch files (cabextract's) go under $TMPDIR. */
+#include "ptest.h"
+#include "../../src/lzxmakecab.h"   /* (the test makes MAKECAB cabinets with it; not on the test target's include path) */
+
+#include <dirent.h>
+#include <stdint.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+extern const vg_plugin vg_plugin_cab;
+static const vg_plugin *P = &vg_plugin_cab;
+
+/* ---------------------------------------------------------------------------------------------------------------- */
+/* helpers                                                                                                            */
+
+static uint64_t rng = 0x9E3779B97F4A7C15ull;
+static uint32_t rnd(void) { rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17; return (uint32_t)(rng >> 16); }
+
+static void w16(uint8_t *p, uint32_t v) { p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); }
+static void w32(uint8_t *p, uint32_t v) { w16(p, v); w16(p + 2, v >> 16); }
+static uint32_t r32(const uint8_t *p) { return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24; }
+
+static void bput(ptest_buf *b, const void *p, size_t n) { ptest_buf_write(b, p, n); }
+static void bu8(ptest_buf *b, unsigned v) { uint8_t c = (uint8_t)v; bput(b, &c, 1); }
+static void bu16(ptest_buf *b, unsigned v) { uint8_t t[2]; w16(t, v); bput(b, t, 2); }
+static void bu32(ptest_buf *b, uint32_t v) { uint8_t t[4]; w32(t, v); bput(b, t, 4); }
+
+static uint32_t csum(const uint8_t *p, size_t n, uint32_t s)
+{
+    size_t i = 0;
+    for (; i + 4 <= n; i += 4) s ^= r32(p + i);
+    uint32_t u = 0;
+    switch (n & 3) { case 3: u |= (uint32_t)p[i++] << 16; /* fall through */ case 2: u |= (uint32_t)p[i++] << 8; /* fall through */ case 1: u |= p[i]; /* fall through */ default: break; }
+    return s ^ u;
+}
+
+/* data that compresses like real files: words, x86-ish code with CALLs (E8), and noise */
+static void gen(uint8_t *p, size_t n, int kind)
+{
+    static const char *words[] = { "the ", "cabinet ", "folder ", "LZX ", "window ", "frame ", "MSZIP ", "data ", "of ", "and ", "\r\n", "Age ", "Empires ", "0123 " };
+    size_t i = 0;
+    while (i < n) {
+        if (kind == 0) { const char *w = words[rnd() % 14]; for (size_t k = 0; w[k] && i < n; k++) p[i++] = (uint8_t)w[k]; }
+        else if (kind == 1) {
+            uint32_t r = rnd() % 10;
+            if (r < 3 && i + 5 <= n) { p[i++] = 0xE8; int32_t rel = (int32_t)(rnd() % 4000) - 2000; w32(p + i, (uint32_t)rel); i += 4; }
+            else if (r < 6) p[i++] = (uint8_t)(0x50 + rnd() % 8);
+            else p[i++] = (uint8_t)(rnd() % 32);
+        } else p[i++] = (uint8_t)rnd();
+    }
+}
+
+/* ---------------------------------------------------------------------------------------------------------------- */
+/* a test deflate encoder (MSZIP blocks): fixed codes, greedy matches over the folder's window, optional stored blocks  */
+
+typedef struct dbw { uint8_t *p; size_t n; uint64_t acc; int bits; } dbw;
+static void dput(dbw *w, int n, uint32_t v) { w->acc |= (uint64_t)(v & ((1ull << n) - 1)) << w->bits; w->bits += n; while (w->bits >= 8) { w->p[w->n++] = (uint8_t)w->acc; w->acc >>= 8; w->bits -= 8; } }
+static void dcode(dbw *w, int len, uint32_t code) { for (int i = len - 1; i >= 0; i--) dput(w, 1, (code >> i) & 1); }
+static void dlit(dbw *w, unsigned v)
+{
+    if (v < 144) dcode(w, 8, 0x30 + v); else if (v < 256) dcode(w, 9, 0x190 + v - 144); else if (v < 280) dcode(w, 7, v - 256); else dcode(w, 8, 0xC0 + v - 280);
+}
+static const uint16_t lb[29] = { 3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258 };
+static const uint8_t le[29] = { 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0 };
+static const uint16_t db[30] = { 1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577 };
+static const uint8_t de[30] = { 0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13 };
+
+/* one MSZIP payload for folder bytes [s, e) of d (matches reach back into earlier blocks); flags: 1 = a stored block
+ * first, 2 = the final padding bits all ones, 4 = a trailing byte after the stream */
+static size_t mszip_block(const uint8_t *d, size_t s, size_t e, uint8_t *out, int flags, int32_t *head)
+{
+    dbw w = { out, 0, 0, 0 };
+    out[w.n++] = 'C'; out[w.n++] = 'K';
+    size_t i = s;
+    if (flags & 1) {
+        size_t n = (e - s) / 3;
+        dput(&w, 1, 0); dput(&w, 2, 0);
+        if (w.bits) dput(&w, 8 - w.bits, 0);
+        dput(&w, 16, (uint32_t)n); dput(&w, 16, (uint32_t)n ^ 0xFFFF);
+        memcpy(out + w.n, d + i, n); w.n += n; i += n;
+    }
+    dput(&w, 1, 1); dput(&w, 2, 1);
+    while (i < e) {
+        uint32_t h = i + 3 <= e ? ((uint32_t)d[i] << 16 ^ (uint32_t)d[i + 1] << 8 ^ d[i + 2]) * 2654435761u >> 17 : 0;
+        int32_t cand = i + 3 <= e ? head[h] : -1;
+        size_t len = 0;
+        if (cand >= 0 && i - (size_t)cand <= 32768) while (len < 258 && i + len < e && d[cand + len] == d[i + len]) len++;
+        if (i + 3 <= e) head[h] = (int32_t)i;
+        if (len >= 3) {
+            int c = 28; while (lb[c] > len) c--;
+            if (c == 28 && len != 258) c = 27;
+            dlit(&w, 257 + (unsigned)c); dput(&w, le[c], (uint32_t)(len - lb[c]));
+            uint32_t dist = (uint32_t)(i - (size_t)cand);
+            int k = 29; while (db[k] > dist) k--;
+            dcode(&w, 5, (uint32_t)k); dput(&w, de[k], dist - db[k]);
+            i += len;
+        } else dlit(&w, d[i++]);
+    }
+    dlit(&w, 256);
+    if (w.bits) dput(&w, 8 - w.bits, (flags & 2) ? 0xFF : 0);
+    if (flags & 4) out[w.n++] = 0x5A;
+    return w.n;
+}
+
+/* ---------------------------------------------------------------------------------------------------------------- */
+/* a hand-made LZX encoder: literal-only verbatim blocks and uncompressed blocks, as a list of (type, size); its padding
+ * bits (at frame ends and before uncompressed blocks) are ones, which decoders ignore and MAKECAB never writes        */
+
+typedef struct lbw { uint8_t *p; size_t n; uint64_t acc; int bits; } lbw;
+static void lput(lbw *w, int n, uint32_t v) { w->acc = w->acc << n | (v & ((1ull << n) - 1)); w->bits += n; while (w->bits >= 16) { uint32_t x = (uint32_t)(w->acc >> (w->bits - 16)); w->p[w->n++] = (uint8_t)x; w->p[w->n++] = (uint8_t)(x >> 8); w->bits -= 16; } w->acc &= (1ull << w->bits) - 1; }
+
+typedef struct hframes { uint8_t *pay[512]; uint32_t n[512], un[512]; int count; } hframes;
+static void hcut(hframes *H, lbw *w, uint32_t un) { H->pay[H->count] = malloc(w->n ? w->n : 1); memcpy(H->pay[H->count], w->p, w->n); H->n[H->count] = (uint32_t)w->n; H->un[H->count] = un; H->count++; w->n = 0; }
+
+/* the pretree: symbols 0..11 four bits, 12..19 five (a complete code); lengths sent as plain deltas */
+static void htree(lbw *w, const uint8_t *prev, const uint8_t *now, int n)
+{
+    for (int i = 0; i < 20; i++) lput(w, 4, i < 12 ? 4 : 5);
+    for (int i = 0; i < n; i++) { int s = (prev[i] - now[i] + 17) % 17; if (s < 12) lput(w, 4, (uint32_t)s); else lput(w, 5, (uint32_t)(24 + s - 12)); }
+}
+static int lzx_hand(const uint8_t *d, uint32_t n, uint32_t wbits, const int *types, const uint32_t *sizes, int nblocks, hframes *H)
+{
+    uint8_t *fb = malloc(1 << 17);
+    lbw w = { fb, 0, 0, 0 };
+    uint32_t nps, pos;
+    static const uint8_t eb[51] = { 0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13, 14, 14, 15, 15, 16, 16, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17, 17 };
+    pos = 4; nps = 4; do { nps++; pos += 1u << eb[nps - 1]; } while (pos < (1u << wbits));
+    uint8_t prev[256 + 400 + 249] = { 0 }, now[256 + 400 + 249] = { 0 };
+    uint32_t at = 0, fend = n < 32768 ? n : 32768;
+    int odd = 0;
+    H->count = 0;
+    lput(&w, 1, 0);
+    for (int b = 0; b < nblocks && at < n; b++) {
+        uint32_t size = sizes[b];
+        if (odd) { w.p[w.n++] = 0; odd = 0; }
+        lput(&w, 3, (uint32_t)types[b]); lput(&w, 24, size);
+        if (types[b] == 1) {
+            memset(now, 0, sizeof now); memset(now, 8, 256);
+            htree(&w, prev, now, 256); htree(&w, prev + 256, now + 256, (int)(8 * nps)); htree(&w, prev + 256 + 400, now + 256 + 400, 249);
+            memcpy(prev, now, sizeof now);
+            for (uint32_t k = 0; k < size; k++) {
+                lput(&w, 8, d[at++]);
+                if (at == fend) { if (w.bits) lput(&w, 16 - w.bits, 0xFFFF); hcut(H, &w, fend - (uint32_t)(H->count * 32768u)); fend = at + 32768 < n ? at + 32768 : n; }
+            }
+        } else {
+            lput(&w, w.bits ? 16 - w.bits : 16, 0xFFFF);   /* (padding bits of ones: kept as found) */
+            for (int i = 0; i < 3; i++) { w32(w.p + w.n, 1); w.n += 4; }
+            for (uint32_t k = 0; k < size; k++) {
+                w.p[w.n++] = d[at++];
+                if (at == fend) { hcut(H, &w, fend - (uint32_t)(H->count * 32768u)); fend = at + 32768 < n ? at + 32768 : n; }
+            }
+            odd = size & 1;
+        }
+    }
+    free(fb);
+    return at == n ? 0 : -1;
+}
+
+/* ---------------------------------------------------------------------------------------------------------------- */
+/* a small MSCF writer                                                                                                */
+
+enum { T_STORED, T_MSZIP, T_LZX, T_LZX_HAND };
+typedef struct tfolder {
+    int type; uint32_t wbits; uint8_t *data; uint32_t n;
+    int mszip_flags;            /* per block: flags of mszip_block, cycled */
+    const int *htypes; const uint32_t *hsizes; int hn;
+} tfolder;
+typedef struct tfile { const char *name; int folder; uint32_t off, n; uint16_t attribs; } tfile;
+typedef struct topts {
+    uint32_t resH, resF, resD;   /* reserve sizes (RESERVE_PRESENT when any is nonzero, or force_reserve) */
+    int force_reserve, set_names, bad_csums, zero_csums, csum_with_reserve, nonzero_reserve;
+    LzxMakecab *warm;            /* an LZX context that has already compressed something (a folder MAKECAB would not make alone) */
+    int tail_word;               /* two bytes after each LZX folder's last frame: valid LZX, never what MAKECAB writes */
+} topts;
+
+static int lzx_sink(void *arg, const uint8_t *p, uint32_t n, uint32_t un)
+{
+    hframes *H = arg;
+    H->pay[H->count] = malloc(n ? n : 1); memcpy(H->pay[H->count], p, n); H->n[H->count] = n; H->un[H->count] = un; H->count++;
+    return 0;
+}
+
+static uint8_t *make_cab(const tfolder *fo, int nf, const tfile *fi, int nfi, const topts *o, size_t *outn)
+{
+    ptest_buf h = { 0 }, data = { 0 };
+    hframes *H = calloc((size_t)nf, sizeof *H);
+    LzxMakecab *m = o->warm;
+    uint32_t mwbits = o->warm ? 17 : 0;   /* (the warm compressor's window) */
+    /* the payloads first */
+    for (int f = 0; f < nf; f++) {
+        const tfolder *F = &fo[f];
+        if (F->type == T_STORED || F->type == T_MSZIP) {
+            int32_t *head = malloc(sizeof(int32_t) << 15);
+            for (int i = 0; i < (1 << 15); i++) head[i] = -1;
+            for (uint32_t s = 0; s < F->n; s += 32768) {
+                uint32_t e = s + 32768 < F->n ? s + 32768 : F->n;
+                uint8_t *pl = malloc(70000);
+                size_t pn;
+                if (F->type == T_STORED) { memcpy(pl, F->data + s, e - s); pn = e - s; }
+                else pn = mszip_block(F->data, s, e, pl, (F->mszip_flags >> (4 * (H[f].count % 4))) & 7, head);
+                H[f].pay[H[f].count] = pl; H[f].n[H[f].count] = (uint32_t)pn; H[f].un[H[f].count] = e - s; H[f].count++;
+            }
+            free(head);
+        } else if (F->type == T_LZX) {
+            if (!m) m = LzxMakecabNew(F->wbits, 0x10000);
+            else if (F->wbits == mwbits) LzxMakecabNextFolder(m);
+            else LzxMakecabNextFolderWindow(m, F->wbits, 0x10000);
+            mwbits = F->wbits;
+            for (uint32_t s = 0; s < F->n; s += 32768) {
+                uint32_t e = s + 32768 < F->n ? s + 32768 : F->n;
+                LzxMakecabCompress(m, F->data + s, e - s, 12000000, 1, lzx_sink, &H[f]);
+            }
+            LzxMakecabFlush(m, lzx_sink, &H[f]);
+            if (o->tail_word && H[f].count) {
+                int k = H[f].count - 1;
+                H[f].pay[k] = realloc(H[f].pay[k], H[f].n[k] + 2);
+                H[f].pay[k][H[f].n[k]] = 0xA5; H[f].pay[k][H[f].n[k] + 1] = 0x5A; H[f].n[k] += 2;
+            }
+        } else lzx_hand(F->data, F->n, F->wbits, F->htypes, F->hsizes, F->hn, &H[f]);
+    }
+    if (m && m != o->warm) LzxMakecabFree(m);
+    int res = o->force_reserve || o->resH || o->resF || o->resD;
+    uint32_t flags = (res ? 4u : 0u) | (o->set_names ? 3u : 0u);
+    /* sizes */
+    size_t hdr = 36 + (res ? 4 + o->resH : 0);
+    const char *setn[4] = { "PREV.CAB", "Disk 1", "NEXT.CAB", "Disk 3" };
+    if (o->set_names) for (int i = 0; i < 4; i++) hdr += strlen(setn[i]) + 1;
+    size_t ftab = (size_t)nf * (8 + o->resF), files = 0;
+    for (int i = 0; i < nfi; i++) files += 16 + strlen(fi[i].name) + 1;
+    size_t dat = hdr + ftab + files, total = dat;
+    for (int f = 0; f < nf; f++) for (int k = 0; k < H[f].count; k++) total += 8 + o->resD + H[f].n[k];
+    bput(&h, "MSCF", 4); bu32(&h, 0); bu32(&h, (uint32_t)total); bu32(&h, 0); bu32(&h, (uint32_t)(hdr + ftab)); bu32(&h, 0);
+    bu8(&h, 3); bu8(&h, 1); bu16(&h, (unsigned)nf); bu16(&h, (unsigned)nfi); bu16(&h, flags); bu16(&h, 0x1234); bu16(&h, 0);
+    if (res) { bu16(&h, o->resH); bu8(&h, o->resF); bu8(&h, o->resD); for (uint32_t i = 0; i < o->resH; i++) bu8(&h, 0xA0 + i); }
+    if (o->set_names) for (int i = 0; i < 4; i++) bput(&h, setn[i], strlen(setn[i]) + 1);
+    size_t at = dat;
+    for (int f = 0; f < nf; f++) {
+        const tfolder *F = &fo[f];
+        unsigned type = F->type == T_STORED ? 0 : F->type == T_MSZIP ? 1 : 3 | F->wbits << 8;
+        bu32(&h, (uint32_t)at); bu16(&h, (unsigned)H[f].count); bu16(&h, type);
+        for (uint32_t i = 0; i < o->resF; i++) bu8(&h, 0x10 + (unsigned)f + i);
+        for (int k = 0; k < H[f].count; k++) at += 8 + o->resD + H[f].n[k];
+    }
+    for (int i = 0; i < nfi; i++) {
+        bu32(&h, fi[i].n); bu32(&h, fi[i].off); bu16(&h, (unsigned)fi[i].folder); bu16(&h, 0x5A21); bu16(&h, 0x6000); bu16(&h, fi[i].attribs);
+        bput(&h, fi[i].name, strlen(fi[i].name) + 1);
+    }
+    for (int f = 0; f < nf; f++)
+        for (int k = 0; k < H[f].count; k++) {
+            uint8_t hd[8 + 255];
+            w16(hd + 4, H[f].n[k]); w16(hd + 6, H[f].un[k]);
+            for (uint32_t i = 0; i < o->resD; i++) hd[8 + i] = o->nonzero_reserve ? (uint8_t)(k * 7 + i + 1) : 0;
+            uint32_t s = csum(H[f].pay[k], H[f].n[k], 0);
+            uint8_t t[4 + 255]; memcpy(t, hd + 4, 4);
+            size_t tn = 4;
+            if (o->csum_with_reserve) { memcpy(t + 4, hd + 8, o->resD); tn += o->resD; }
+            s = csum(t, tn, s);
+            if (o->zero_csums && k % 2 == 0) s = 0;
+            if (o->bad_csums && k % 3 == 1) s = 0xDEADBEEF ^ (uint32_t)k;
+            w32(hd, s);
+            bput(&data, hd, 8 + o->resD); bput(&data, H[f].pay[k], H[f].n[k]);
+            free(H[f].pay[k]);
+        }
+    bput(&h, data.p, data.n);
+    free(data.p); free(H);
+    *outn = h.n;
+    return h.p;
+}
+
+/* ---------------------------------------------------------------------------------------------------------------- */
+/* the record's index, read here only to count each folder's method (the layout is cab.c's)                           */
+
+static uint64_t gv(const uint8_t *p, size_t n, size_t *i) { uint64_t v = 0; for (int s = 0; *i < n && s < 64; s += 7) { uint8_t b = p[(*i)++]; v |= (uint64_t)(b & 127) << s; if (!(b & 128)) break; } return v; }
+static int explicit_csums;   /* blocks whose checksum the last record keeps (neither computed nor zero) */
+static void rec_methods(const uint8_t *r, size_t rn, int cnt[4])
+{
+    explicit_csums = 0;
+    if (rn < 32) return;
+    const uint8_t *ft = r + rn - 24;
+    size_t at = (size_t)((uint64_t)r32(ft) | (uint64_t)r32(ft + 4) << 32), n = r32(ft + 8);
+    const uint8_t *p = r + at;
+    size_t i = 0;
+    gv(p, n, &i); gv(p, n, &i);
+    uint64_t resD = gv(p, n, &i), nf = gv(p, n, &i);
+    for (uint64_t f = 0; f < nf && i < n; f++) {
+        int m = p[i++], fl = p[i++];
+        gv(p, n, &i);
+        uint64_t nb = gv(p, n, &i);
+        gv(p, n, &i);
+        if (!(fl & 1)) for (uint64_t k = 0; k < nb; k++) gv(p, n, &i);
+        if (!(fl & 4)) for (uint64_t k = 0; k < nb; k++) gv(p, n, &i);
+        if (!(fl & 24)) for (uint64_t k = 0; k < nb; k++) { if (p[i++] == 2) { i += 4; explicit_csums++; } }
+        if (!(fl & 2)) i += (size_t)(nb * resD);
+        if (m == 1 || m == 3) { gv(p, n, &i); for (uint64_t k = 0; k < nb; k++) gv(p, n, &i); }
+        if (m == 2 || m == 3) i++;
+        if (m == 2) { gv(p, n, &i); gv(p, n, &i); }
+        if (m == 3) { i++; gv(p, n, &i); gv(p, n, &i); gv(p, n, &i); }
+        if (m >= 0 && m < 4) cnt[m]++;
+    }
+}
+
+/* ---------------------------------------------------------------------------------------------------------------- */
+/* one cabinet, round trip                                                                                            */
+
+typedef struct mem { char *path; uint64_t size, at; int kind; size_t nx; } mem;
+typedef struct lst { mem *m; size_t n, cap; } lst;
+static int on_member(void *u, const vg_member *m)
+{
+    lst *L = u;
+    if (L->n == L->cap) { L->cap = L->cap ? L->cap * 2 : 64; L->m = realloc(L->m, L->cap * sizeof *L->m); }
+    mem *x = &L->m[L->n++];
+    x->path = strdup(m->path); x->size = m->size; x->kind = (int)m->kind; x->nx = m->nextents;
+    x->at = m->nextents ? m->extents[0].at : 0;
+    return VG_OK;
+}
+static void lst_free(lst *L) { for (size_t i = 0; i < L->n; i++) free(L->m[i].path); free(L->m); memset(L, 0, sizeof *L); }
+static const mem *lst_find(const lst *L, const char *p) { for (size_t i = 0; i < L->n; i++) if (!strcmp(L->m[i].path, p)) return &L->m[i]; return NULL; }
+
+static char tmpdir[4096];
+static int have_cabextract;
+
+typedef struct rt { size_t record, content; int methods[4], explicit; int ok; lst L; ptest_buf c, r; } rt;
+
+static int encode_all(const ptest_buf *c, const ptest_buf *r, const uint8_t *cab, size_t n, int backwards)
+{
+    ptest_mem mc, mr;
+    vg_reader rc = ptest_reader(&mc, c->p, c->n), rr = ptest_reader(&mr, r->p, r->n);
+    char err[512] = "";
+    void *E = P->encoder_open(&rc, &rr, err, sizeof err);
+    if (!E) { fprintf(stderr, "  encoder_open: %s\n", err); return 0; }
+    uint8_t *b = malloc(65536);
+    int ok = 1;
+    for (size_t k = 0; ok && k < n; k += 40000) {
+        size_t at = backwards ? (n - k > 40000 ? n - k - 40000 : 0) : k, len = backwards ? (n - k > 40000 ? 40000 : n - k) : (n - k < 40000 ? n - k : 40000);
+        if (P->encode(E, at, b, len, err, sizeof err) != VG_OK) { fprintf(stderr, "  encode at %zu: %s\n", at, err); ok = 0; }
+        else if (memcmp(b, cab + at, len)) { fprintf(stderr, "  encode differs at %zu+%zu\n", at, len); ok = 0; }
+    }
+    P->encoder_close(E);
+    free(b);
+    return ok;
+}
+
+static int random_ranges(const ptest_buf *c, const ptest_buf *r, const uint8_t *cab, size_t n, int count)
+{
+    ptest_mem mc, mr;
+    vg_reader rc = ptest_reader(&mc, c->p, c->n), rr = ptest_reader(&mr, r->p, r->n);
+    char err[512];
+    void *E = P->encoder_open(&rc, &rr, err, sizeof err);
+    if (!E) return 0;
+    uint8_t *b = malloc(200000);
+    int ok = 1;
+    for (int i = 0; ok && i < count; i++) {
+        size_t at = n ? rnd() % n : 0, len = rnd() % 200000;
+        if (len > n - at) len = n - at;
+        if (i % 7 == 6) len = n - at < 3 ? n - at : 3;
+        if (P->encode(E, at, b, len, err, sizeof err) != VG_OK || memcmp(b, cab + at, len)) { fprintf(stderr, "  random range %zu+%zu fails: %s\n", at, len, err); ok = 0; }
+    }
+    P->encoder_close(E);
+    free(b);
+    return ok;
+}
+
+/* cabextract's files against the content's extents (only files cabextract names as we do) */
+static int against_cabextract(const uint8_t *cab, size_t n, const rt *R, const char *label)
+{
+    if (!have_cabextract) return 1;
+    char d[4200], f[4300], cmd[9000];
+    snprintf(d, sizeof d, "%s/x", tmpdir);
+    snprintf(cmd, sizeof cmd, "rm -rf '%s' && mkdir -p '%s'", d, d);
+    if (system(cmd)) return 0;
+    snprintf(f, sizeof f, "%s/t.cab", tmpdir);
+    FILE *o = fopen(f, "wb"); fwrite(cab, 1, n, o); fclose(o);
+    snprintf(cmd, sizeof cmd, "cabextract -q -s -e CP1252 -d '%s' '%s' >/dev/null 2>&1", d, f);
+    if (system(cmd) != 0) { fprintf(stderr, "  cabextract refuses %s\n", label); return 0; }
+    int ok = 1, seen = 0;
+    for (size_t i = 0; i < R->L.n; i++) {
+        const mem *m = &R->L.m[i];
+        if (m->kind != VG_FILE) continue;
+        char p[8500]; snprintf(p, sizeof p, "%s/%s", d, m->path);
+        size_t fn = 0;
+        unsigned char *x = ptest_slurp(p, &fn);
+        if (!x) { if (m->size) { fprintf(stderr, "  cabextract made no %s\n", m->path); ok = 0; } continue; }
+        seen++;
+        if (fn != m->size || (m->size && (m->at + m->size > R->c.n || memcmp(x, R->c.p + m->at, fn)))) { fprintf(stderr, "  %s: %s differs from cabextract's\n", label, m->path); ok = 0; }
+        free(x);
+    }
+    (void)seen;
+    return ok;
+}
+
+/* decode, encode whole (forwards and backwards), random ranges, cabextract; R keeps content, record and list */
+static int roundtrip(const uint8_t *cab, size_t n, const char *label, int cabx, int ranges, rt *R)
+{
+    memset(R, 0, sizeof *R);
+    ptest_mem m;
+    vg_reader rd = ptest_reader(&m, cab, n);
+    char err[512] = "";
+    vg_writer wc = ptest_writer(&R->c), wr = ptest_writer(&R->r);
+    int ok = 1;
+    if (P->recognise(&rd) != 1) { fprintf(stderr, "  %s: not recognised\n", label); ok = 0; }
+    if (P->list(&rd, on_member, &R->L, err, sizeof err) != VG_OK) { fprintf(stderr, "  %s: list: %s\n", label, err); return 0; }
+    if (P->decode(&rd, &wc, &wr, err, sizeof err) != VG_OK) { fprintf(stderr, "  %s: decode: %s\n", label, err); return 0; }
+    R->record = R->r.n; R->content = R->c.n;
+    rec_methods(R->r.p, R->r.n, R->methods);
+    R->explicit = explicit_csums;
+    ptest_mem mc, mr;
+    vg_reader rc = ptest_reader(&mc, R->c.p, R->c.n), rr = ptest_reader(&mr, R->r.p, R->r.n);
+    if (P->encoded_size(&rc, &rr, err, sizeof err) != n) { fprintf(stderr, "  %s: encoded_size: %s\n", label, err); ok = 0; }
+    for (size_t i = 0; i < R->L.n; i++) {
+        const mem *x = &R->L.m[i];
+        if (i && strcmp(R->L.m[i - 1].path, x->path) >= 0) { fprintf(stderr, "  %s: members out of order at %s\n", label, x->path); ok = 0; }
+        if (x->kind == VG_FILE && x->size && (x->nx != 1 || x->at + x->size > R->c.n)) { fprintf(stderr, "  %s: %s's extent is off\n", label, x->path); ok = 0; }
+    }
+    if (!encode_all(&R->c, &R->r, cab, n, 0)) { fprintf(stderr, "  %s: forwards encode fails\n", label); ok = 0; }
+    if (!encode_all(&R->c, &R->r, cab, n, 1)) { fprintf(stderr, "  %s: backwards encode fails\n", label); ok = 0; }
+    if (ranges && !random_ranges(&R->c, &R->r, cab, n, ranges)) ok = 0;
+    if (cabx && !against_cabextract(cab, n, R, label)) ok = 0;
+    R->ok = ok;
+    return ok;
+}
+static void rt_free(rt *R) { lst_free(&R->L); free(R->c.p); free(R->r.p); memset(R, 0, sizeof *R); }
+
+/* a file's bytes through its extent equal what the test put there */
+static int member_is(const rt *R, const char *path, const uint8_t *want, uint64_t n)
+{
+    const mem *m = lst_find(&R->L, path);
+    if (!m) { fprintf(stderr, "  no member %s\n", path); return 0; }
+    return m->kind == VG_FILE && m->size == n && (!n || (m->at + n <= R->c.n && memcmp(R->c.p + m->at, want, n) == 0));
+}
+
+/* ---------------------------------------------------------------------------------------------------------------- */
+
+static int decode_refused(const uint8_t *cab, size_t n, const char *want)
+{
+    ptest_mem m;
+    vg_reader rd = ptest_reader(&m, cab, n);
+    ptest_buf c = { 0 }, r = { 0 };
+    vg_writer wc = ptest_writer(&c), wr = ptest_writer(&r);
+    char err[512] = "";
+    int rc = P->decode(&rd, &wc, &wr, err, sizeof err);
+    free(c.p); free(r.p);
+    if (rc == VG_OK) { fprintf(stderr, "  decoded, but should be refused (%s)\n", want); return 0; }
+    if (want && !strstr(err, want)) { fprintf(stderr, "  refused as \"%s\", not \"%s\"\n", err, want); return 0; }
+    return 1;
+}
+
+static void fuzz_cab(const uint8_t *cab, size_t n, int iters, const char *label)
+{
+    uint8_t *x = malloc(n + 1);
+    int decoded = 0, refused = 0;
+    for (int it = 0; it < iters; it++) {
+        memcpy(x, cab, n);
+        size_t xn = n;
+        int k = 1 + (int)(rnd() % 6);
+        for (int j = 0; j < k; j++) {
+            size_t at = rnd() % 4 ? rnd() % (n < 512 ? n : 512) : rnd() % n;   /* the headers most of the time */
+            if (rnd() % 2) x[at] ^= (uint8_t)(1u << (rnd() % 8)); else x[at] = (uint8_t)rnd();
+        }
+        if (rnd() % 16 == 0) xn = rnd() % n;
+        ptest_mem m;
+        vg_reader rd = ptest_reader(&m, x, xn);
+        char err[512];
+        lst L = { 0 };
+        P->recognise(&rd);
+        P->list(&rd, on_member, &L, err, sizeof err);
+        lst_free(&L);
+        ptest_buf c = { 0 }, r = { 0 };
+        vg_writer wc = ptest_writer(&c), wr = ptest_writer(&r);
+        if (P->decode(&rd, &wc, &wr, err, sizeof err) == VG_OK) {
+            decoded++;
+            CHECK(encode_all(&c, &r, x, xn, 0));
+            /* and a changed record: the encoder may refuse or make other bytes, never crash */
+            if (r.n) {
+                for (int j = 0; j < 3; j++) r.p[rnd() % r.n] ^= (uint8_t)(1u << (rnd() % 8));
+                ptest_mem mc, mr;
+                vg_reader rc = ptest_reader(&mc, c.p, c.n), rr = ptest_reader(&mr, r.p, r.n);
+                uint64_t es = P->encoded_size(&rc, &rr, err, sizeof err);
+                void *E = P->encoder_open(&rc, &rr, err, sizeof err);
+                if (E && es != UINT64_MAX && es < (64u << 20)) {
+                    uint8_t *b = malloc(65536);
+                    for (uint64_t at = 0; at < es; at += 65536) if (P->encode(E, at, b, (size_t)(es - at < 65536 ? es - at : 65536), err, sizeof err) != VG_OK) break;
+                    free(b);
+                }
+                if (E) P->encoder_close(E);
+            }
+        } else refused++;
+        free(c.p); free(r.p);
+    }
+    fprintf(stderr, "  fuzz %s: %d changed cabinets, %d decoded, %d refused (no crash)\n", label, iters, decoded, refused);
+    free(x);
+}
+
+/* the real cabinets of VGFS_CAB_DIRS */
+static void real_cabinets(int fuzz_small)
+{
+    const char *dirs = getenv("VGFS_CAB_DIRS");
+    if (!dirs || !*dirs) { fprintf(stderr, "real cabinets: VGFS_CAB_DIRS not set, skipped\n"); return; }
+    char *ds = strdup(dirs), *save = NULL;
+    int count = 0, same = 0, tokens = 0, mszip = 0, stored = 0, fuzzed[4] = { 0 };
+    size_t tot_cab = 0, tot_rec = 0;
+    for (char *d = strtok_r(ds, ":", &save); d; d = strtok_r(NULL, ":", &save)) {
+        DIR *D = opendir(d);
+        if (!D) { fprintf(stderr, "  no folder %s\n", d); continue; }
+        struct dirent *e;
+        char **names = NULL; size_t nn = 0;
+        while ((e = readdir(D))) { names = realloc(names, (nn + 1) * sizeof *names); names[nn++] = strdup(e->d_name); }
+        closedir(D);
+        for (size_t i = 0; i < nn; i++) for (size_t j = i + 1; j < nn; j++) if (strcmp(names[i], names[j]) > 0) { char *t = names[i]; names[i] = names[j]; names[j] = t; }
+        for (size_t q = 0; q < nn; q++) {
+            char p[8192];
+            snprintf(p, sizeof p, "%s/%s", d, names[q]);
+            struct stat st;
+            if (stat(p, &st) || !S_ISREG(st.st_mode) || st.st_size < 36 || st.st_size > (400 << 20)) { free(names[q]); continue; }
+            size_t n;
+            unsigned char *cab = ptest_slurp(p, &n);
+            if (!cab || memcmp(cab, "MSCF", 4)) { free(cab); free(names[q]); continue; }
+            rt R;
+            int ok = roundtrip(cab, n, names[q], 1, 24, &R);
+            CHECK(ok);
+            CHECK(R.explicit == 0);   /* (every real cabinet here has its checksums right) */
+            count++;
+            same += R.methods[2]; tokens += R.methods[3]; mszip += R.methods[1]; stored += R.methods[0];
+            tot_cab += n; tot_rec += R.record;
+            fprintf(stderr, "  %-44s %10zu bytes -> content %10zu, record %9zu (%.2f%%)  folders: %d stored, %d MSZIP, %d LZX made again, %d LZX tokens  %s\n",
+                    names[q], n, R.content, R.record, 100.0 * (double)R.record / (double)n, R.methods[0], R.methods[1], R.methods[2], R.methods[3], ok ? "ok" : "FAILED");
+            const char *dump = getenv("CAB_DUMP");   /* (a folder to write each record to, to measure them) */
+            if (dump && *dump) { char o[8400]; snprintf(o, sizeof o, "%s/%s.rec", dump, names[q]); FILE *fo = fopen(o, "wb"); if (fo) { fwrite(R.r.p, 1, R.r.n, fo); fclose(fo); } }
+            /* fuzz two small real ones of each kind: MSZIP, LZX tokens, LZX made again */
+            int kind = R.methods[2] ? 2 : R.methods[3] ? 3 : R.methods[1] ? 1 : 0;
+            if (fuzz_small && n < 100000 && fuzzed[kind] < 2) { fuzz_cab(cab, n, fuzz_small, names[q]); fuzzed[kind]++; }
+            rt_free(&R);
+            free(cab); free(names[q]);
+        }
+        free(names);
+    }
+    free(ds);
+    fprintf(stderr, "real cabinets: %d, %zu bytes, records %zu bytes (%.2f%%); folders: %d stored, %d MSZIP, %d LZX made again, %d LZX tokens\n",
+            count, tot_cab, tot_rec, tot_cab ? 100.0 * (double)tot_rec / (double)tot_cab : 0.0, stored, mszip, same, tokens);
+}
+
+/* ---------------------------------------------------------------------------------------------------------------- */
+
+int main(void)
+{
+    const char *td = getenv("TMPDIR");
+    snprintf(tmpdir, sizeof tmpdir, "%s/vgfs_ptest_cab_XXXXXX", td && *td ? td : "/tmp");
+    if (!mkdtemp(tmpdir)) { perror("mkdtemp"); return 1; }
+    have_cabextract = system("cabextract --version >/dev/null 2>&1") == 0;
+    fprintf(stderr, "cabextract: %s\n", have_cabextract ? "found (files are compared with its)" : "not found (skipped)");
+    const char *fz = getenv("CAB_FUZZ");
+    int fuzz = fz ? atoi(fz) : 1500;
+
+    CHECK(vg_plugin_find("CAB", 1) == P);
+    CHECK(P->abi == VG_PLUGIN_ABI && P->decode && P->encoder_open);
+
+    /* data */
+    const uint32_t N1 = 70000, N2 = 150000, N3 = 100000, N4 = 90000;
+    uint8_t *text = malloc(N2), *code = malloc(N2), *noise = malloc(N3), *mix = malloc(N4);
+    gen(text, N2, 0); gen(code, N2, 1); gen(noise, N3, 2);
+    for (uint32_t i = 0; i < N4; i += 1000) gen(mix + i, N4 - i < 1000 ? N4 - i : 1000, (int)(i / 1000) % 3);
+
+    /* 1. stored folders, reserves everywhere, set names, names in 1252 and UTF-8, checksums computed, zero and wrong */
+    {
+        tfolder fo[2] = { { T_STORED, 0, text, N1, 0, 0, 0, 0 }, { T_STORED, 0, noise, 40000, 0, 0, 0, 0 } };
+        tfile fi[5] = {
+            { "dir\\a.txt", 0, 0, 1000, 0 }, { "dir\\sub\\b\xE9\x80.txt", 0, 1000, 60000, 0 }, { "c-\xC3\xA9t\xC3\xA9.bin", 1, 0, 40000, 0x80 },
+            { "dir-x", 0, 61000, 9000, 0 }, { "empty", 1, 40000, 0, 0 } };
+        topts o = { 7, 3, 5, 0, 1, 1, 1, 0, 1, NULL, 0 };
+        size_t n;
+        uint8_t *cab = make_cab(fo, 2, fi, 5, &o, &n);
+        rt R;
+        CHECK(roundtrip(cab, n, "stored+reserves", 0, 64, &R));
+        CHECK(member_is(&R, "dir/a.txt", text, 1000));
+        CHECK(member_is(&R, "dir/sub/b\xC3\xA9\xE2\x82\xAC.txt", text + 1000, 60000));   /* é and € from Windows-1252 */
+        CHECK(member_is(&R, "c-\xC3\xA9t\xC3\xA9.bin", noise, 40000));
+        CHECK(member_is(&R, "dir-x", text + 61000, 9000));
+        CHECK(member_is(&R, "empty", NULL, 0));
+        CHECK(lst_find(&R.L, "dir") && lst_find(&R.L, "dir")->kind == VG_DIR && lst_find(&R.L, "dir/sub") && R.L.n == 7);
+        CHECK(R.L.n == 7 && !strcmp(R.L.m[0].path, "c-\xC3\xA9t\xC3\xA9.bin") && !strcmp(R.L.m[1].path, "dir") && !strcmp(R.L.m[2].path, "dir-x") && !strcmp(R.L.m[3].path, "dir/a.txt"));
+        CHECK(R.methods[0] == 2 && R.methods[1] == 0);
+        CHECK(R.record < 200);   /* stored: just the sizes and the odd checksums and reserves */
+        CHECK(R.explicit == 2);  /* (block 1 of each folder: wrong on purpose; the rest computed or zero) */
+        fprintf(stderr, "stored + reserves: %zu bytes, record %zu\n", n, R.record);
+        rt_free(&R);
+        /* the same with checksums that include the reserve, and all zero reserves */
+        o.csum_with_reserve = 1; o.bad_csums = 0; o.zero_csums = 0;
+        free(cab); cab = make_cab(fo, 2, fi, 5, &o, &n);
+        CHECK(roundtrip(cab, n, "checksums with reserve", 0, 16, &R));
+        CHECK(R.explicit == 0);
+        rt_free(&R);
+        o.csum_with_reserve = 0; o.nonzero_reserve = 0;
+        free(cab); cab = make_cab(fo, 2, fi, 5, &o, &n);
+        CHECK(roundtrip(cab, n, "plain checksums", have_cabextract, 16, &R));
+        CHECK(R.record < 64 && R.explicit == 0);
+        rt_free(&R);
+        if (fuzz) fuzz_cab(cab, n, fuzz, "stored");
+        free(cab);
+    }
+
+    /* 2. MSZIP folders: fixed codes, stored blocks, padding bits that are not zero, a byte after the stream */
+    {
+        tfolder fo[2] = { { T_MSZIP, 0, text, N2, 0x00, 0, 0, 0 }, { T_MSZIP, 0, mix, N4, 0x1 | 0x2 << 4 | 0x7 << 8 | 0x4 << 12, 0, 0, 0 } };
+        tfile fi[2] = { { "text.txt", 0, 0, N2, 0 }, { "mix.bin", 1, 0, N4, 0 } };
+        topts o = { 0 };
+        size_t n;
+        uint8_t *cab = make_cab(fo, 2, fi, 2, &o, &n);
+        rt R;
+        CHECK(roundtrip(cab, n, "MSZIP", have_cabextract, 64, &R));
+        CHECK(member_is(&R, "text.txt", text, N2) && member_is(&R, "mix.bin", mix, N4));
+        CHECK(R.methods[1] == 2 && R.explicit == 0);
+        fprintf(stderr, "MSZIP: %zu bytes, record %zu\n", n, R.record);
+        rt_free(&R);
+        if (fuzz) fuzz_cab(cab, n, fuzz, "MSZIP");
+        free(cab);
+    }
+
+    /* 3. LZX as MAKECAB 1.00 makes it: three folders through one compressor (windows 16, 16, 21), E8 translation */
+    {
+        tfolder fo[4] = { { T_LZX, 16, code, N2, 0, 0, 0, 0 }, { T_LZX, 16, text, N1, 0, 0, 0, 0 }, { T_LZX, 21, mix, N4, 0, 0, 0, 0 }, { T_STORED, 0, noise, 1000, 0, 0, 0, 0 } };
+        tfile fi[4] = { { "code.exe", 0, 0, N2, 0 }, { "text.txt", 1, 0, N1, 0 }, { "mix.bin", 2, 0, N4, 0 }, { "n", 3, 0, 1000, 0 } };
+        topts o = { 0 };
+        size_t n;
+        uint8_t *cab = make_cab(fo, 4, fi, 4, &o, &n);
+        rt R;
+        CHECK(roundtrip(cab, n, "LZX MAKECAB", have_cabextract, 48, &R));
+        CHECK(member_is(&R, "code.exe", code, N2) && member_is(&R, "text.txt", text, N1) && member_is(&R, "mix.bin", mix, N4));
+        CHECK(R.methods[2] == 3 && R.methods[3] == 0);   /* every LZX folder made again ... */
+        CHECK(R.record < 200 && R.explicit == 0);         /* ... so the record is little more than the block sizes */
+        fprintf(stderr, "LZX as MAKECAB makes it: %zu bytes, record %zu (folders made again: %d)\n", n, R.record, R.methods[2]);
+        rt_free(&R);
+        if (fuzz) fuzz_cab(cab, n, fuzz / 3, "LZX MAKECAB");
+        free(cab);
+    }
+
+    /* 4. LZX coded by MAKECAB's compressor but not as MAKECAB wrote it (two bytes after each folder's last frame): the
+     *    token record of MAKECAB's verbatim, aligned and uncompressed blocks */
+    {
+        tfolder fo[2] = { { T_LZX, 17, code, N2, 0, 0, 0, 0 }, { T_LZX, 17, mix, N4, 0, 0, 0, 0 } };
+        tfile fi[2] = { { "code.exe", 0, 0, N2, 0 }, { "mix.bin", 1, 0, N4, 0 } };
+        topts o = { 0 }; o.tail_word = 1;
+        size_t n;
+        uint8_t *cab = make_cab(fo, 2, fi, 2, &o, &n);
+        rt R;
+        CHECK(roundtrip(cab, n, "LZX tokens (MAKECAB-coded)", have_cabextract, 48, &R));
+        CHECK(member_is(&R, "code.exe", code, N2) && member_is(&R, "mix.bin", mix, N4));
+        CHECK(R.methods[3] == 2 && R.methods[2] == 0);
+        fprintf(stderr, "LZX tokens of MAKECAB's blocks: %zu bytes, record %zu\n", n, R.record);
+        rt_free(&R);
+        if (fuzz) fuzz_cab(cab, n, fuzz / 3, "LZX tokens");
+        free(cab);
+    }
+
+    /* 5. hand-made LZX: verbatim literal blocks and odd uncompressed blocks, blocks and raw runs across frame ends */
+    {
+        static const int ht[6] = { 1, 3, 1, 3, 3, 1 };
+        static const uint32_t hs[6] = { 40001, 24575, 999, 32769, 7, 60000 };   /* 158351 > N2: the last is cut at the end */
+        uint32_t hn = 40001 + 24575 + 999 + 32769 + 7;
+        uint32_t hs2[6]; memcpy(hs2, hs, sizeof hs); hs2[5] = N2 - hn;
+        tfolder fo[1] = { { T_LZX_HAND, 15, code, N2, 0, ht, hs2, 6 } };
+        tfile fi[1] = { { "hand.bin", 0, 0, N2, 0 } };
+        topts o = { 0 };
+        size_t n;
+        uint8_t *cab = make_cab(fo, 1, fi, 1, &o, &n);
+        rt R;
+        CHECK(roundtrip(cab, n, "LZX hand-made", have_cabextract, 48, &R));
+        CHECK(member_is(&R, "hand.bin", code, N2));
+        CHECK(R.methods[3] == 1);
+        fprintf(stderr, "LZX hand-made (uncompressed blocks across frames): %zu bytes, record %zu\n", n, R.record);
+        rt_free(&R);
+        if (fuzz) fuzz_cab(cab, n, fuzz / 3, "LZX hand-made");
+        /* a tree that does not decode: the first block's pretree over-subscribed */
+        {
+            uint8_t *x = malloc(n); memcpy(x, cab, n);
+            size_t at = r32(x + 36) + 8;            /* the first CFDATA's payload */
+            x[at] = 0x11; x[at + 1] = 0x11;         /* (E8 bit, block type and size, then pretree lengths of 1: over-subscribed) */
+            x[at + 4] = 0x11; x[at + 5] = 0x11; x[at + 6] = 0x11; x[at + 7] = 0x11;
+            CHECK(decode_refused(x, n, NULL));
+            free(x);
+        }
+        free(cab);
+    }
+
+    /* 6. hostile headers */
+    {
+        uint8_t h[64] = { 'M', 'S', 'C', 'F' };
+        w32(h + 8, 64); w32(h + 16, 44); h[24] = 3; h[25] = 1; w16(h + 26, 65535); w16(h + 28, 65535);
+        CHECK(decode_refused(h, 64, "folder table"));
+        lst L = { 0 }; char err[256];
+        ptest_mem m; vg_reader rd = ptest_reader(&m, h, 64);
+        CHECK(P->list(&rd, on_member, &L, err, sizeof err) == VG_ERR); lst_free(&L);
+        CHECK(P->recognise(&rd) == 1);
+        uint8_t t[8] = { 'M', 'S', 'C', 'F' };
+        ptest_mem m2; vg_reader r2 = ptest_reader(&m2, t, 8);
+        CHECK(P->recognise(&r2) == 0);
+        CHECK(decode_refused(t, 8, "too small"));
+        /* a folder whose block runs past the end, one whose data overruns, Quantum, a continued file */
+        tfolder fo[1] = { { T_STORED, 0, text, 5000, 0, 0, 0, 0 } };
+        tfile fi[1] = { { "a", 0, 0, 5000, 0 } };
+        topts o = { 0 };
+        size_t n;
+        uint8_t *cab = make_cab(fo, 1, fi, 1, &o, &n), *x = malloc(n);
+        size_t ft = 36;
+        memcpy(x, cab, n); w32(x + ft, (uint32_t)n - 4);                 CHECK(decode_refused(x, n, "past the end"));
+        memcpy(x, cab, n); w16(x + r32(x + ft) + 4, 6000);               CHECK(decode_refused(x, n, "past the end"));
+        memcpy(x, cab, n); w16(x + ft + 6, 2);                           CHECK(decode_refused(x, n, "Quantum"));
+        memcpy(x, cab, n); w16(x + 44 + 8, 0xFFFD);                      CHECK(decode_refused(x, n, "continued"));
+        memcpy(x, cab, n); w16(x + r32(x + ft) + 6, 0);                  CHECK(decode_refused(x, n, "continued"));
+        memcpy(x, cab, n); w16(x + ft + 6, 3 | 22 << 8);                 CHECK(decode_refused(x, n, "window"));
+        memcpy(x, cab, n); w32(x + 44 + 4, 4000);                        CHECK(decode_refused(x, n, "past its folder"));
+        memcpy(x, cab, n); w32(x + ft, 10);                              CHECK(decode_refused(x, n, NULL));
+        /* two folders over one run */
+        tfolder fo2[2] = { { T_STORED, 0, text, 5000, 0, 0, 0, 0 }, { T_STORED, 0, text, 5000, 0, 0, 0, 0 } };
+        tfile fi2[2] = { { "a", 0, 0, 10, 0 }, { "b", 1, 0, 10, 0 } };
+        size_t n2; uint8_t *c2 = make_cab(fo2, 2, fi2, 2, &o, &n2);
+        w32(c2 + 36 + 8, r32(c2 + 36));
+        CHECK(decode_refused(c2, n2, "overlap"));
+        free(c2);
+        /* two files of one name; a file that is also a folder; a ".." part */
+        tfile fi3[2] = { { "a\\b", 0, 0, 10, 0 }, { "a\\b", 0, 10, 10, 0 } };
+        c2 = make_cab(fo, 1, fi3, 2, &o, &n2);
+        { ptest_mem mm; vg_reader rr = ptest_reader(&mm, c2, n2); lst L3 = { 0 }; CHECK(P->list(&rr, on_member, &L3, err, sizeof err) == VG_ERR && strstr(err, "two files")); lst_free(&L3); }
+        free(c2);
+        tfile fi4[2] = { { "a", 0, 0, 10, 0 }, { "a\\b", 0, 10, 10, 0 } };
+        c2 = make_cab(fo, 1, fi4, 2, &o, &n2);
+        { ptest_mem mm; vg_reader rr = ptest_reader(&mm, c2, n2); lst L3 = { 0 }; CHECK(P->list(&rr, on_member, &L3, err, sizeof err) == VG_ERR && strstr(err, "both a file and a folder")); lst_free(&L3); }
+        free(c2);
+        tfile fi5[1] = { { "a\\..\\b", 0, 0, 10, 0 } };
+        c2 = make_cab(fo, 1, fi5, 1, &o, &n2);
+        { ptest_mem mm; vg_reader rr = ptest_reader(&mm, c2, n2); lst L3 = { 0 }; CHECK(P->list(&rr, on_member, &L3, err, sizeof err) == VG_ERR && strstr(err, "\"..\"")); lst_free(&L3); }
+        free(c2);
+        free(cab); free(x);
+    }
+
+    /* 7. a decompression bomb: 60000 LZX blocks of 2 bytes each claiming 32 KiB */
+    {
+        size_t nb = 60000, n = 36 + 8 + 16 + 2 + nb * 10;
+        uint8_t *x = calloc(1, n);
+        memcpy(x, "MSCF", 4); w32(x + 8, (uint32_t)n); w32(x + 16, 44); x[24] = 3; x[25] = 1; w16(x + 26, 1); w16(x + 28, 1);
+        w32(x + 36, 62); w16(x + 40, (unsigned)nb); w16(x + 42, 3 | 21 << 8);
+        w32(x + 44, 1u << 30); w32(x + 48, 0); w16(x + 52, 0); x[60] = 'b';
+        for (size_t k = 0; k < nb; k++) { w16(x + 62 + k * 10 + 4, 2); w16(x + 62 + k * 10 + 6, 32768); }
+        CHECK(decode_refused(x, n, "bomb"));
+        free(x);
+    }
+
+    /* 8. the real ones */
+    real_cabinets(fuzz / 5);
+
+    free(text); free(code); free(noise); free(mix);
+    char cmd[4200]; snprintf(cmd, sizeof cmd, "rm -rf '%s'", tmpdir);
+    if (system(cmd)) {}
+    return PTEST_DONE();
+}

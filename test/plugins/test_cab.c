@@ -29,8 +29,8 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-extern const vg_plugin vg_plugin_cab;
-static const vg_plugin *P = &vg_plugin_cab;
+extern const vg_plugin vg_plugin_cab2;
+static const vg_plugin *P = &vg_plugin_cab2;
 
 /* ---------------------------------------------------------------------------------------------------------------- */
 /* helpers                                                                                                            */
@@ -616,7 +616,7 @@ int main(void)
     const char *fz = getenv("CAB_FUZZ");
     int fuzz = fz ? atoi(fz) : 1500;
 
-    CHECK(vg_plugin_find("CAB", 1) == P);
+    CHECK(vg_plugin_find("CAB", 2) == P);
     CHECK(P->abi == VG_PLUGIN_ABI && P->decode && P->encoder_open);
 
     /* data */
