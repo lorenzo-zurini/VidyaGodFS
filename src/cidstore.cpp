@@ -79,7 +79,8 @@ bool ParseRecipe(const json &J, Recipe &O, std::string &Err)
         {   //a native plugin (src/plugins): built into this build, or the recipe is not this build's to make
             if (!plugins::Find(O.plugin, O.version)) { Err = "a coded file by plugin " + O.plugin + " " + std::to_string(V) + ", which this build does not have"; return false; }
             if (O.src.empty() || O.file.empty() || O.member.empty()) { Err = "a coded file without its content, tree or record"; return false; }
-            if (J.contains("sides") && J["sides"].is_array() && !J["sides"].empty()) { Err = "a native plugin's coded file has no side inputs"; return false; }
+            if (J.contains("sides") && J["sides"].is_array()) for (const auto &S : J["sides"]) if (S.is_string()) O.sides.push_back(S.get<std::string>());
+            if (O.sides.size() != plugins::Find(O.plugin, O.version)->nsides) { Err = "a coded file by " + O.plugin + " names " + std::to_string(O.sides.size()) + " side input(s); it reads " + std::to_string(plugins::Find(O.plugin, O.version)->nsides); return false; }
             return true;
         }
         if (J.contains("description")) O.description = J["description"].is_string() ? J["description"].get<std::string>() : J["description"].dump();
@@ -188,7 +189,9 @@ std::shared_ptr<ByteSource> Store::make(const std::string &Cid, std::string &Err
         {
             const vg_plugin *P = plugins::Find(X.plugin, X.version);
             if (!P) { Err = "no plugin " + X.plugin + " " + std::to_string(X.version) + " in this build"; return nullptr; }
-            return plugins::CodedSource(*P, C, Rec, Err);
+            std::vector<std::shared_ptr<ByteSource>> Sides;
+            for (const std::string &S : X.sides) { auto V = get(S, Err); if (!V) return nullptr; Sides.push_back(std::move(V)); }
+            return plugins::CodedSource(*P, C, Rec, Err, std::move(Sides));
         }
         std::vector<std::shared_ptr<ByteSource>> Sides;
         for (const std::string &S : X.sides) { auto V = get(S, Err); if (!V) return nullptr; Sides.push_back(std::move(V)); }
