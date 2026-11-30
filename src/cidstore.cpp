@@ -306,12 +306,14 @@ std::shared_ptr<ByteSource> Store::make(const std::string &Cid, std::string &Err
         auto M = member(X.file, X.member, Err); if (!M) return nullptr;
         if (B->size() > kZPatchBaseMax) { Err = "a zpatch over a base of more than 256 MiB"; return nullptr; }
         if (M->size() > ZSTD_compressBound(static_cast<size_t>(X.size))) { Err = "a zpatch member bigger than its file could need"; return nullptr; }
-        {   //its frame says its size (what --patch-from writes): the file's, or it is refused before it is ever decoded
+        {   //its frame's header reads, and a size it states is the file's (a wrong line refused before it is ever decoded);
+            //a frame that states none (a streaming compressor's) is held to the file's size when decoded
             uint8_t H[18] = {};                                          // (ZSTD_FRAMEHEADERSIZE_MAX: a frame header is at most 18 bytes)
             const size_t Hn = static_cast<size_t>(std::min<uint64_t>(sizeof H, M->size()));
             if (!M->preadAll(H, Hn, 0)) { Err = "its zpatch member does not read"; return nullptr; }
             const unsigned long long Fs = ZSTD_getFrameContentSize(H, Hn);
-            if (Fs != X.size) { Err = "a zpatch frame that does not say its file's size"; return nullptr; }
+            if (Fs == ZSTD_CONTENTSIZE_ERROR) { Err = "a zpatch member that is no zstd frame"; return nullptr; }
+            if (Fs != ZSTD_CONTENTSIZE_UNKNOWN && Fs != X.size) { Err = "a zpatch frame that says another size than its file's"; return nullptr; }
         }
         if (!zcache) zcache = std::make_shared<ZCache>();
         const std::string Key = X.file + std::string(1, '\0') + X.member + std::string(1, '\0') + X.src + std::string(1, '\0') + std::to_string(X.size);

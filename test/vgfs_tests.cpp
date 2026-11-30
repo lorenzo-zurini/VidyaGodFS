@@ -7409,10 +7409,11 @@ TEST(a_decoded_layer_reads_cold_and_deep_without_recursing) {
 //contents is never stored: the view makes it each time): the view runs once per source and description
 //A zpatch file: one zstd frame with its base file's whole bytes as prefix (what `zstd --patch-from` writes), decoded
 //whole over the base. Teeth: decode without the prefix; accept a frame of another size; accept a second frame after it.
-static std::string zpatchOf(const std::string &Base, const std::string &Target, bool Checksum = true) {
+static std::string zpatchOf(const std::string &Base, const std::string &Target, bool Checksum = true, bool SaysSize = true) {
     ZSTD_CCtx *C = ZSTD_createCCtx();
     ZSTD_CCtx_setParameter(C, ZSTD_c_compressionLevel, 19);
     ZSTD_CCtx_setParameter(C, ZSTD_c_checksumFlag, Checksum ? 1 : 0);
+    ZSTD_CCtx_setParameter(C, ZSTD_c_contentSizeFlag, SaysSize ? 1 : 0);
     ZSTD_CCtx_refPrefix(C, Base.data(), Base.size());
     std::string Out(ZSTD_compressBound(Target.size()), '\0');
     const size_t N = ZSTD_compress2(C, Out.data(), Out.size(), Target.data(), Target.size());
@@ -7429,24 +7430,31 @@ TEST(a_listing_serves_a_zpatch_file_decoded_over_its_base) {
     writeFile(t / "base.bin", Base);
     const std::string P = zpatchOf(Base, Target);
     CHECK(!P.empty() && P.size() < 200);                              // (its base is the dictionary: a few bytes of change)
-    writeStoreZip(t / "tree.vgtz", { {"TREE.txt", "VGTREE 2\n", false}, {"patch/t.zst", P, false}, {"patch/two.zst", P + P, false} });
+    //a frame stating no size (as a streaming compressor writes it: Format Development's trees): held to the file's size when decoded
+    const std::string Pn = zpatchOf(Base, Target, true, false);
+    CHECK(ZSTD_getFrameContentSize(Pn.data(), Pn.size()) == ZSTD_CONTENTSIZE_UNKNOWN);
+    writeStoreZip(t / "tree.vgtz", { {"TREE.txt", "VGTREE 2\n", false}, {"patch/t.zst", P, false}, {"patch/two.zst", P + P, false}, {"patch/n.zst", Pn, false} });
     const uint64_t TS = Target.size();
     nlohmann::json R = {
         {"Cbase", {{"kind", "plain"}, {"size", (uint64_t)Base.size()}, {"file", t.str("base.bin")}}},
         {"Cz", {{"kind", "zpatch"}, {"size", TS}, {"file", t.str("tree.vgtz")}, {"src", "Cbase"}, {"member", "patch/t.zst"}}},
         {"Cshort", {{"kind", "zpatch"}, {"size", TS - 1}, {"file", t.str("tree.vgtz")}, {"src", "Cbase"}, {"member", "patch/t.zst"}}},
         {"Clong", {{"kind", "zpatch"}, {"size", TS + 1}, {"file", t.str("tree.vgtz")}, {"src", "Cbase"}, {"member", "patch/t.zst"}}},
+        {"Cnosize", {{"kind", "zpatch"}, {"size", TS}, {"file", t.str("tree.vgtz")}, {"src", "Cbase"}, {"member", "patch/n.zst"}}},
+        {"Cnosizelong", {{"kind", "zpatch"}, {"size", TS + 1}, {"file", t.str("tree.vgtz")}, {"src", "Cbase"}, {"member", "patch/n.zst"}}},
         {"Ctwo", {{"kind", "zpatch"}, {"size", TS}, {"file", t.str("tree.vgtz")}, {"src", "Cbase"}, {"member", "patch/two.zst"}}},
         {"Cnobase", {{"kind", "zpatch"}, {"size", TS}, {"file", t.str("tree.vgtz")}, {"src", "Cnowhere"}, {"member", "patch/t.zst"}}},
     };
     writeFile(t / "recipes.json", R.dump());
     nlohmann::json L = { {"type", "cids"}, {"target", "G"}, {"source", t.str("recipes.json")}, {"files", nlohmann::json::array({ {"t", TS, "Cz"},
-        {"short", TS - 1, "Cshort"}, {"long", TS + 1, "Clong"}, {"two", TS, "Ctwo"}, {"nobase", TS, "Cnobase"} })} };
+        {"short", TS - 1, "Cshort"}, {"long", TS + 1, "Clong"}, {"nosize", TS, "Cnosize"}, {"nosizelong", TS + 1, "Cnosizelong"}, {"two", TS, "Ctwo"}, {"nobase", TS, "Cnobase"} })} };
     Spec sp; CHECK(ParseSpecText(nlohmann::json({ {"mountpoint", "/m"}, {"readonly", true}, {"layers", nlohmann::json::array({ L })} }).dump(), sp, err));
     VfsState S; CHECK(S.Init(sp, err));
     CHECK(readAll(S, "G/t", 4096) == Target);                         // (read in pieces: decoded once, served from the cache)
     CHECK_EQ(readAll(S, "G/short", 4096), std::string());             // a frame of another size than the file's
     CHECK_EQ(readAll(S, "G/long", 4096), std::string());
+    CHECK(readAll(S, "G/nosize", 4096) == Target);                    // no size stated: decoded, and it is the file's
+    CHECK_EQ(readAll(S, "G/nosizelong", 4096), std::string());        // no size stated, the file another size: refused
     CHECK_EQ(readAll(S, "G/two", 4096), std::string());               // a second frame after the first
     CHECK_EQ(readAll(S, "G/nobase", 4096), std::string());            // nothing makes its base
     //a release chain: a zpatch over a zpatch file (mono 9.0 over 8.1.0 over 7.4.0), read through both decodes
