@@ -44,7 +44,8 @@ struct Recipe {
 // {"kind":"pieces","size":N,"file":T,"add":"add/…","pieces":[[CID,A,B]|["new",n]|["zero",n],…]}
 // {"kind":"patch","size":N,"file":T,"src":CID,"member":"patch/…"}
 // {"kind":"zpatch","size":N,"file":T,"src":CID,"member":"patch/…"}  (one zstd frame with src's whole bytes as its prefix,
-//  what `zstd --patch-from` writes: decoded whole on first read, kept in the store's bounded cache of such files)
+//  what `zstd --patch-from` writes, its frame saying the file's size: decoded whole on first read, one at a time per
+//  store, kept in the store's bounded cache of such files by recipe)
 // {"kind":"coded","size":N,"file":T,"member":"rec/…","src":CID,"plugin":"vmdesc","version":1,"description":{…} | "desc":"desc/…",
 //  "sides":[CID,…]}  (desc: the tree member holding its description, read once per tree)
 // {"kind":"view","size":N,"src":CID,"path":P,"description":{…} | "file":T,"desc":"desc/…","sides":[CID,…]}  (a member of a VIEW
@@ -68,8 +69,8 @@ public:
     // (the application's cache, checking recipes one by one) a recipe given, or taken back with what was made of it
     void put(const std::string &Cid, Recipe X) { std::lock_guard<std::recursive_mutex> G(mu); R[Cid] = std::move(X); made.erase(Cid); }
     void drop(const std::string &Cid) { std::lock_guard<std::recursive_mutex> G(mu); R.erase(Cid); made.erase(Cid); }
-    void forget() { std::lock_guard<std::recursive_mutex> G(mu); made.clear(); zips.clear(); descs.clear(); views.clear(); }
-    struct ZCache;                                      // the decoded zpatch files, bounded (shared with the sources made)   // (its files closed; made again when asked)
+    void forget() { std::lock_guard<std::recursive_mutex> G(mu); made.clear(); zips.clear(); descs.clear(); views.clear(); zcache.reset(); }   // (its files closed; made again when asked)
+    struct ZCache;                                      // the decoded zpatch files, bounded, by recipe (shared with the sources made)
 private:
     std::shared_ptr<ByteSource> make(const std::string &Cid, std::string &Err);
     std::shared_ptr<ZipIndex> zip(const std::string &Path, std::shared_ptr<ByteSource> Src, std::string &Err);

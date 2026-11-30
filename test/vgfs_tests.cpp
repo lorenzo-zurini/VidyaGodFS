@@ -7409,10 +7409,10 @@ TEST(a_decoded_layer_reads_cold_and_deep_without_recursing) {
 //contents is never stored: the view makes it each time): the view runs once per source and description
 //A zpatch file: one zstd frame with its base file's whole bytes as prefix (what `zstd --patch-from` writes), decoded
 //whole over the base. Teeth: decode without the prefix; accept a frame of another size; accept a second frame after it.
-static std::string zpatchOf(const std::string &Base, const std::string &Target) {
+static std::string zpatchOf(const std::string &Base, const std::string &Target, bool Checksum = true) {
     ZSTD_CCtx *C = ZSTD_createCCtx();
     ZSTD_CCtx_setParameter(C, ZSTD_c_compressionLevel, 19);
-    ZSTD_CCtx_setParameter(C, ZSTD_c_checksumFlag, 1);
+    ZSTD_CCtx_setParameter(C, ZSTD_c_checksumFlag, Checksum ? 1 : 0);
     ZSTD_CCtx_refPrefix(C, Base.data(), Base.size());
     std::string Out(ZSTD_compressBound(Target.size()), '\0');
     const size_t N = ZSTD_compress2(C, Out.data(), Out.size(), Target.data(), Target.size());
@@ -7435,18 +7435,36 @@ TEST(a_listing_serves_a_zpatch_file_decoded_over_its_base) {
         {"Cbase", {{"kind", "plain"}, {"size", (uint64_t)Base.size()}, {"file", t.str("base.bin")}}},
         {"Cz", {{"kind", "zpatch"}, {"size", TS}, {"file", t.str("tree.vgtz")}, {"src", "Cbase"}, {"member", "patch/t.zst"}}},
         {"Cshort", {{"kind", "zpatch"}, {"size", TS - 1}, {"file", t.str("tree.vgtz")}, {"src", "Cbase"}, {"member", "patch/t.zst"}}},
+        {"Clong", {{"kind", "zpatch"}, {"size", TS + 1}, {"file", t.str("tree.vgtz")}, {"src", "Cbase"}, {"member", "patch/t.zst"}}},
         {"Ctwo", {{"kind", "zpatch"}, {"size", TS}, {"file", t.str("tree.vgtz")}, {"src", "Cbase"}, {"member", "patch/two.zst"}}},
         {"Cnobase", {{"kind", "zpatch"}, {"size", TS}, {"file", t.str("tree.vgtz")}, {"src", "Cnowhere"}, {"member", "patch/t.zst"}}},
     };
     writeFile(t / "recipes.json", R.dump());
     nlohmann::json L = { {"type", "cids"}, {"target", "G"}, {"source", t.str("recipes.json")}, {"files", nlohmann::json::array({ {"t", TS, "Cz"},
-        {"short", TS - 1, "Cshort"}, {"two", TS, "Ctwo"}, {"nobase", TS, "Cnobase"} })} };
+        {"short", TS - 1, "Cshort"}, {"long", TS + 1, "Clong"}, {"two", TS, "Ctwo"}, {"nobase", TS, "Cnobase"} })} };
     Spec sp; CHECK(ParseSpecText(nlohmann::json({ {"mountpoint", "/m"}, {"readonly", true}, {"layers", nlohmann::json::array({ L })} }).dump(), sp, err));
     VfsState S; CHECK(S.Init(sp, err));
     CHECK(readAll(S, "G/t", 4096) == Target);                         // (read in pieces: decoded once, served from the cache)
     CHECK_EQ(readAll(S, "G/short", 4096), std::string());             // a frame of another size than the file's
+    CHECK_EQ(readAll(S, "G/long", 4096), std::string());
     CHECK_EQ(readAll(S, "G/two", 4096), std::string());               // a second frame after the first
     CHECK_EQ(readAll(S, "G/nobase", 4096), std::string());            // nothing makes its base
+    //two recipes claiming one CID never serve each other's bytes (a tree's wrong line, checked first, then the right one):
+    //the wrong one, a frame without a checksum over another base, decodes to bytes of the right size that are not it
+    { std::string Other = Base; Other[10] = 'X'; Other[2000] = 'Y';
+      writeFile(t / "other.bin", Other);
+      writeStoreZip(t / "tree2.vgtz", { {"TREE.txt", "VGTREE 2\n", false}, {"patch/t.zst", zpatchOf(Base, Target, false), false} });
+      const nlohmann::json RR = nlohmann::json::parse(R.dump());
+      cidstore::Recipe Pb, Po, Wrong, Right;
+      CHECK(cidstore::ParseRecipe(RR["Cbase"], Pb, err));
+      CHECK(cidstore::ParseRecipe(nlohmann::json::parse(nlohmann::json({ {"kind", "plain"}, {"size", (uint64_t)Other.size()}, {"file", t.str("other.bin")} }).dump()), Po, err));
+      CHECK(cidstore::ParseRecipe(nlohmann::json::parse(nlohmann::json({ {"kind", "zpatch"}, {"size", TS}, {"file", t.str("tree2.vgtz")}, {"src", "Cother"}, {"member", "patch/t.zst"} }).dump()), Wrong, err));
+      CHECK(cidstore::ParseRecipe(RR["Cz"], Right, err));
+      cidstore::Store St({ {"Cbase", Pb}, {"Cother", Po} });
+      St.put("C", Wrong);
+      auto W = St.get("C", err); std::string Wb(TS, '\0'); CHECK(W && W->preadAll(Wb.data(), Wb.size(), 0) && Wb != Target);
+      St.drop("C"); St.put("C", Right);
+      auto G = St.get("C", err); std::string Gb(TS, '\0'); CHECK(G && G->preadAll(Gb.data(), Gb.size(), 0) && Gb == Target); }
     //a zpatch file over 64 MiB, or without its base, tree or member, is refused
     cidstore::Recipe X;
     CHECK(!cidstore::ParseRecipe(nlohmann::json::parse(R"({"kind":"zpatch","size":67108865,"file":"t","src":"C","member":"m"})"), X, err));
