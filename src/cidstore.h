@@ -36,7 +36,7 @@ struct Recipe {
     std::string descMember;
     std::vector<std::string> sides;   // Coded, View: its side inputs, by CID
     std::string path;             // View: the member of the view's listing it is (its bytes as the view lays them out, written ones too)
-    std::vector<std::string> srcs;    // View: what it views when that is several files joined in order (a disc's tracks), else src
+    std::vector<std::string> srcs;    // View, ZPatch: several files joined in order (a disc's tracks; a file merged from parts), else src
 };
 
 // One recipe from its JSON form (as the application writes it into a mount's listing):
@@ -44,7 +44,8 @@ struct Recipe {
 // {"kind":"new","size":N,"file":T,"member":"add/…"} {"kind":"range","size":N,"src":CID,"a":A,"b":B}
 // {"kind":"pieces","size":N,"file":T,"add":"add/…","pieces":[[CID,A,B]|["new",n]|["zero",n],…]}
 // {"kind":"patch","size":N,"file":T,"src":CID,"member":"patch/…"}
-// {"kind":"zpatch","size":N,"file":T,"src":CID,"member":"patch/…"}  (one zstd frame with src's whole bytes as its prefix,
+// {"kind":"zpatch","size":N,"file":T,"src":CID | "srcs":[CID,…],"member":"patch/…"}  (one zstd frame with its base's whole bytes,
+//  or several bases joined in order, as its prefix,
 //  what `zstd --patch-from` writes, its frame saying the file's size: decoded whole on first read, one at a time per
 //  store, kept in the store's bounded cache of such files by recipe)
 // {"kind":"coded","size":N,"file":T,"member":"rec/…","src":CID,"plugin":"vmdesc","version":1,"description":{…} | "desc":"desc/…",

@@ -62,7 +62,10 @@ bool ParseRecipe(const json &J, Recipe &O, std::string &Err)
     if (K == "patch") { O.kind = Recipe::Patch; if (O.src.empty() || O.file.empty() || O.member.empty()) { Err = "a patch without its base, tree or member"; return false; } return true; }
     if (K == "zpatch") {
         O.kind = Recipe::ZPatch;
-        if (O.src.empty() || O.file.empty() || O.member.empty()) { Err = "a zpatch without its base, tree or member"; return false; }
+        //its base: one file (src), or several joined in order as one prefix (srcs: a file merged from parts, renamed)
+        if (J.contains("srcs") && J["srcs"].is_array()) for (const auto &S : J["srcs"]) { if (!S.is_string() || S.get<std::string>().empty()) { Err = "a zpatch's joined bases are CIDs"; return false; } O.srcs.push_back(S.get<std::string>()); }
+        if (!O.srcs.empty() && (!O.src.empty() || O.srcs.size() < 2)) { Err = "a zpatch names one base (src) or two or more joined (srcs)"; return false; }
+        if ((O.src.empty() && O.srcs.empty()) || O.file.empty() || O.member.empty()) { Err = "a zpatch without its base, tree or member"; return false; }
         if (O.size > Store::kZPatchMax) { Err = "a zpatch file over 64 MiB"; return false; }
         return true;
     }
@@ -302,7 +305,14 @@ std::shared_ptr<ByteSource> Store::make(const std::string &Cid, std::string &Err
     }
     case Recipe::View: return viewMember(X, Err);
     case Recipe::ZPatch: {
-        auto B = get(X.src, Err); if (!B) return nullptr;
+        std::shared_ptr<ByteSource> B;
+        if (X.srcs.empty()) { B = get(X.src, Err); if (!B) return nullptr; }
+        else
+        {   //several bases joined in order: one prefix the frame was compressed over
+            std::vector<std::shared_ptr<ByteSource>> Parts;
+            for (const std::string &S : X.srcs) { auto P = get(S, Err); if (!P) return nullptr; Parts.push_back(std::move(P)); }
+            B = std::make_shared<ConcatByteSource>(Parts);
+        }
         auto M = member(X.file, X.member, Err); if (!M) return nullptr;
         if (B->size() > kZPatchBaseMax) { Err = "a zpatch over a base of more than 256 MiB"; return nullptr; }
         if (M->size() > ZSTD_compressBound(static_cast<size_t>(X.size))) { Err = "a zpatch member bigger than its file could need"; return nullptr; }
@@ -316,7 +326,8 @@ std::shared_ptr<ByteSource> Store::make(const std::string &Cid, std::string &Err
             if (Fs != ZSTD_CONTENTSIZE_UNKNOWN && Fs != X.size) { Err = "a zpatch frame that says another size than its file's"; return nullptr; }
         }
         if (!zcache) zcache = std::make_shared<ZCache>();
-        const std::string Key = X.file + std::string(1, '\0') + X.member + std::string(1, '\0') + X.src + std::string(1, '\0') + std::to_string(X.size);
+        std::string Bases = X.src; for (const std::string &S : X.srcs) Bases += "+" + S;
+        const std::string Key = X.file + std::string(1, '\0') + X.member + std::string(1, '\0') + Bases + std::string(1, '\0') + std::to_string(X.size);
         return std::make_shared<ZPatchSource>(Key, X.size, std::move(B), std::move(M), zcache);
     }
     }

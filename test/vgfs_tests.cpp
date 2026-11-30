@@ -7467,6 +7467,26 @@ TEST(a_listing_serves_a_zpatch_file_decoded_over_its_base) {
       Spec sp3; CHECK(ParseSpecText(nlohmann::json({ {"mountpoint", "/m"}, {"readonly", true}, {"layers", nlohmann::json::array({ L3 })} }).dump(), sp3, err));
       VfsState S3; CHECK(S3.Init(sp3, err));
       CHECK(readAll(S3, "G/third", 4096) == Third); }
+    //a file merged from parts (and renamed): one frame over two bases joined in order as its prefix (srcs)
+    { std::string PartA = Base.substr(0, Base.size() / 2), PartB = Base.substr(Base.size() / 2);
+      writeFile(t / "pa.bin", PartA); writeFile(t / "pb.bin", PartB);
+      const std::string Merged = PartB.substr(0, 9000) + "glue" + PartA.substr(5000, 20000) + "end\n";
+      writeStoreZip(t / "treem.vgtz", { {"TREE.txt", "VGTREE 2\n", false}, {"patch/m.zst", zpatchOf(PartA + PartB, Merged), false} });
+      nlohmann::json RM = nlohmann::json::parse(R.dump());
+      RM["Cpa"] = { {"kind", "plain"}, {"size", (uint64_t)PartA.size()}, {"file", t.str("pa.bin")} };
+      RM["Cpb"] = { {"kind", "plain"}, {"size", (uint64_t)PartB.size()}, {"file", t.str("pb.bin")} };
+      RM["Cm"] = { {"kind", "zpatch"}, {"size", (uint64_t)Merged.size()}, {"file", t.str("treem.vgtz")}, {"srcs", {"Cpa", "Cpb"}}, {"member", "patch/m.zst"} };
+      RM["Cmrev"] = { {"kind", "zpatch"}, {"size", (uint64_t)Merged.size()}, {"file", t.str("treem.vgtz")}, {"srcs", {"Cpb", "Cpa"}}, {"member", "patch/m.zst"} };
+      writeFile(t / "recipesm.json", RM.dump());
+      nlohmann::json LM = { {"type", "cids"}, {"target", "G"}, {"source", t.str("recipesm.json")}, {"files", nlohmann::json::array({ {"m", (uint64_t)Merged.size(), "Cm"}, {"mrev", (uint64_t)Merged.size(), "Cmrev"} })} };
+      Spec spm; CHECK(ParseSpecText(nlohmann::json({ {"mountpoint", "/m"}, {"readonly", true}, {"layers", nlohmann::json::array({ LM })} }).dump(), spm, err));
+      VfsState SM; CHECK(SM.Init(spm, err));
+      CHECK(readAll(SM, "G/m", 4096) == Merged);                        // over its parts joined, in order
+      CHECK(readAll(SM, "G/mrev", 4096) != Merged);                     // (joined in another order: another prefix, not it)
+      cidstore::Recipe X2;
+      CHECK(!cidstore::ParseRecipe(nlohmann::json::parse(R"({"kind":"zpatch","size":1,"file":"t","srcs":["C"],"member":"m"})"), X2, err));            // one: src
+      CHECK(!cidstore::ParseRecipe(nlohmann::json::parse(R"({"kind":"zpatch","size":1,"file":"t","src":"C","srcs":["C","D"],"member":"m"})"), X2, err)); // both
+      CHECK(cidstore::ParseRecipe(nlohmann::json::parse(R"({"kind":"zpatch","size":1,"file":"t","srcs":["C","D"],"member":"m"})"), X2, err)); }
     //two recipes claiming one CID never serve each other's bytes (a tree's wrong line, checked first, then the right one):
     //the wrong one, a frame without a checksum over another base, decodes to bytes of the right size that are not it
     { std::string Other = Base; Other[10] = 'X'; Other[2000] = 'Y';
