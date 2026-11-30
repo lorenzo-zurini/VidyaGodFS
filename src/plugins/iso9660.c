@@ -75,6 +75,14 @@
  *     sector's place, so these files have no cooked counterpart to agree with; their Form 1 sectors' user data is in
  *     both, at offset 8 of each 2336-byte piece.
  * Memory stays linear in the track: one byte per sector for the kinds already read, and the extents of one member.
+ *
+ * VERSION 3 is version 2 (and so version 1 on a cooked image) that also reads a raw track whose sectors are each
+ * followed by 96 bytes of subchannel, 2448 bytes apart, as Alcohol 120% keeps a disc in an .mdf. The stride is decided
+ * by where the sync pattern comes again: a raw track has it at byte 0, and at byte 2352 (a stride of 2352) or at byte
+ * 2448 (2448). It must be at exactly one of the two, since a track that has it at both, or at neither, cannot say which
+ * it is, and is refused. Everything else is version 2's rule, at the stride: the size a whole number of sectors, the
+ * first 17 sectors' sync and mode, sector 16's address and kind, the sectors' kinds, the extents. A sector's subchannel
+ * bytes are never part of a file: a whole Form 2 sector is still its 2336 bytes from offset 16.
  */
 #include "vgplugin.h"
 
@@ -91,6 +99,7 @@
 #define MAX_NAME_BYTES (256u << 20)   /* every name and link target together */
 #define TMP_BYTES (4u * VG_MAX_PATH + 64u)
 #define RAW_SECTOR 2352u
+#define RAW_SECTOR_SUB 2448u          /* a raw sector and its 96 bytes of subchannel (version 3) */
 #define MAX_RAW_SECTORS 450000u       /* 100 minutes of 75 frames: the largest address a CD header can write */
 #define NONE UINT32_MAX
 
@@ -124,9 +133,11 @@ typedef struct {
 /* the kinds of a raw track's sectors (version 2) */
 enum { K_UNREAD = 0, K_MODE1, K_FORM1, K_FORM2, K_FORMLESS, K_BAD };
 
-/* A raw track read as cooked: the raw reader, its sectors, and each sector's kind once read (NULL: read every time). */
+/* A raw track read as cooked: the raw reader, its stride (2352, or 2448 with subchannel: version 3), its sectors, and
+ * each sector's kind once read (NULL: read every time). */
 typedef struct {
     const vg_reader *raw;
+    uint32_t stride;
     uint64_t nsec;
     unsigned char *kinds;
 } rawmap;
@@ -201,7 +212,7 @@ static unsigned sector_kind(rawmap *m, uint64_t sec)
     if (m->kinds && m->kinds[sec]) return m->kinds[sec];
     unsigned char h[24];
     unsigned k;
-    if (rd(m->raw, sec * RAW_SECTOR, h, sizeof h) || memcmp(h, sync_pattern, 12) != 0) k = K_BAD;
+    if (rd(m->raw, sec * m->stride, h, sizeof h) || memcmp(h, sync_pattern, 12) != 0) k = K_BAD;
     else if (h[15] == 1) k = K_MODE1;
     else if (h[15] != 2) k = K_BAD;
     else if (memcmp(h + 16, h + 20, 4) != 0) k = K_FORMLESS;
@@ -221,7 +232,7 @@ static int cooked_read(void *ctx, uint64_t at, void *buf, size_t n)
         size_t in = (size_t)(at % SECTOR), l = SECTOR - in < n ? SECTOR - in : n;
         unsigned k = sector_kind(m, sec);
         if (k != K_MODE1 && k != K_FORM1) return VG_ERR;
-        if (rd(m->raw, sec * RAW_SECTOR + (k == K_MODE1 ? 16 : 24) + in, o, l)) return VG_ERR;
+        if (rd(m->raw, sec * m->stride + (k == K_MODE1 ? 16 : 24) + in, o, l)) return VG_ERR;
         o += l;
         at += l;
         n -= l;
@@ -231,16 +242,17 @@ static int cooked_read(void *ctx, uint64_t at, void *buf, size_t n)
 
 static int bcd_ok(unsigned b, unsigned below) { return (b >> 4) <= 9 && (b & 15) <= 9 && (b >> 4) * 10 + (b & 15) < below; }
 
-/* Whether the container looks like a raw track (the rule at the top); *nsec is its count of sectors. */
-static int raw_track(const vg_reader *c, uint64_t *nsec)
+/* Whether the container looks like a raw track of sectors `stride` bytes apart (the rule at the top); *nsec is its
+ * count of sectors. */
+static int raw_track(const vg_reader *c, uint32_t stride, uint64_t *nsec)
 {
-    if (c->size % RAW_SECTOR || c->size / RAW_SECTOR < FIRST_DESCRIPTOR + 2 || c->size / RAW_SECTOR > MAX_RAW_SECTORS) return 0;
-    *nsec = c->size / RAW_SECTOR;
+    if (c->size % stride || c->size / stride < FIRST_DESCRIPTOR + 2 || c->size / stride > MAX_RAW_SECTORS) return 0;
+    *nsec = c->size / stride;
     unsigned char h[24];
     for (uint64_t sec = 0; sec <= FIRST_DESCRIPTOR; ++sec)
-        if (rd(c, sec * RAW_SECTOR, h, sizeof h) || memcmp(h, sync_pattern, 12) != 0 || (h[15] != 1 && h[15] != 2)) return 0;
+        if (rd(c, sec * stride, h, sizeof h) || memcmp(h, sync_pattern, 12) != 0 || (h[15] != 1 && h[15] != 2)) return 0;
     if (!bcd_ok(h[12], 100) || !bcd_ok(h[13], 60) || !bcd_ok(h[14], 75)) return 0;
-    rawmap m = { c, *nsec, NULL };
+    rawmap m = { c, stride, *nsec, NULL };
     unsigned k = sector_kind(&m, FIRST_DESCRIPTOR);
     return k == K_MODE1 || k == K_FORM1;
 }
@@ -521,11 +533,11 @@ static int file_extents(st *s, const node *nd, vg_extent *out, uint64_t *cnt, ui
         for (uint64_t sec = at / SECTOR; sec * SECTOR < end; ++sec) {
             vg_extent x;
             if (whole) {
-                x.at = sec * RAW_SECTOR + 16;
+                x.at = sec * s->raw->stride + 16;
                 x.n = RAW_SECTOR - 16;
             } else {
                 uint64_t lo = sec * SECTOR > at ? sec * SECTOR : at, hi = (sec + 1) * SECTOR < end ? (sec + 1) * SECTOR : end;
-                x.at = sec * RAW_SECTOR + (sector_kind(s->raw, sec) == K_MODE1 ? 16 : 24) + (lo - sec * SECTOR);
+                x.at = sec * s->raw->stride + (sector_kind(s->raw, sec) == K_MODE1 ? 16 : 24) + (lo - sec * SECTOR);
                 x.n = hi - lo;
             }
             *bytes += x.n;
@@ -1017,24 +1029,24 @@ static int iso_list(const vg_reader *c, vg_member_fn fn, void *user, char *err, 
     return list_image(c, NULL, fn, user, err, errlen);
 }
 
-/* version 2: as cooked when the image is one, else as a raw track */
-static int iso_recognise2(const vg_reader *c)
+/* versions 2 and 3: as cooked when the image is one, else as a raw track of the given stride (0: none) */
+static int recognise_raw(const vg_reader *c, uint32_t stride)
 {
     uint32_t pvd, svd;
     uint64_t nsec;
     if (scan_descriptors(c, &pvd, &svd)) return 1;
-    if (!raw_track(c, &nsec)) return 0;
-    rawmap m = { c, nsec, NULL };
+    if (!stride || !raw_track(c, stride, &nsec)) return 0;
+    rawmap m = { c, stride, nsec, NULL };
     vg_reader cooked = { &m, nsec * SECTOR, cooked_read };
     return scan_descriptors(&cooked, &pvd, &svd);
 }
 
-static int iso_list2(const vg_reader *c, vg_member_fn fn, void *user, char *err, size_t errlen)
+static int list_raw(const vg_reader *c, uint32_t stride, vg_member_fn fn, void *user, char *err, size_t errlen)
 {
     uint32_t pvd, svd;
     uint64_t nsec;
-    if (scan_descriptors(c, &pvd, &svd) || !raw_track(c, &nsec)) return list_image(c, NULL, fn, user, err, errlen);
-    rawmap m = { c, nsec, calloc((size_t)nsec, 1) };
+    if (scan_descriptors(c, &pvd, &svd) || !stride || !raw_track(c, stride, &nsec)) return list_image(c, NULL, fn, user, err, errlen);
+    rawmap m = { c, stride, nsec, calloc((size_t)nsec, 1) };
     if (!m.kinds) {
         if (err && errlen) snprintf(err, errlen, "out of memory");
         return VG_ERR;
@@ -1043,6 +1055,31 @@ static int iso_list2(const vg_reader *c, vg_member_fn fn, void *user, char *err,
     int rc = list_image(&cooked, &m, fn, user, err, errlen);
     free(m.kinds);
     return rc;
+}
+
+static int iso_recognise2(const vg_reader *c) { return recognise_raw(c, RAW_SECTOR); }
+
+static int iso_list2(const vg_reader *c, vg_member_fn fn, void *user, char *err, size_t errlen)
+{
+    return list_raw(c, RAW_SECTOR, fn, user, err, errlen);
+}
+
+/* Version 3's stride: 2352 or 2448, by where the sync pattern comes again after byte 0; 0 when it says neither or both. */
+static uint32_t raw_stride(const vg_reader *c)
+{
+    unsigned char h[12];
+    int at0 = rd(c, 0, h, 12) == VG_OK && memcmp(h, sync_pattern, 12) == 0;
+    int at2352 = rd(c, RAW_SECTOR, h, 12) == VG_OK && memcmp(h, sync_pattern, 12) == 0;
+    int at2448 = rd(c, RAW_SECTOR_SUB, h, 12) == VG_OK && memcmp(h, sync_pattern, 12) == 0;
+    if (!at0 || at2352 == at2448) return 0;
+    return at2352 ? RAW_SECTOR : RAW_SECTOR_SUB;
+}
+
+static int iso_recognise3(const vg_reader *c) { return recognise_raw(c, raw_stride(c)); }
+
+static int iso_list3(const vg_reader *c, vg_member_fn fn, void *user, char *err, size_t errlen)
+{
+    return list_raw(c, raw_stride(c), fn, user, err, errlen);
 }
 
 const vg_plugin vg_plugin_iso9660 = {
@@ -1068,6 +1105,23 @@ const vg_plugin vg_plugin_iso9660v2 = {
     "cooked image or a raw CD track (Mode 1, Mode 2 Form 1, and Form 2 files as 2336-byte sectors)",
     iso_recognise2,
     iso_list2,
+    NULL,
+    NULL,
+    NULL,
+    NULL,
+    NULL,
+    0, NULL, NULL, NULL, NULL   /* no side inputs */
+};
+
+const vg_plugin vg_plugin_iso9660v3 = {
+    VG_PLUGIN_ABI,
+    "ISO9660",
+    3,
+    "ISO 9660 file system (levels 1 to 3, multi-extent and interleaved files), with Rock Ridge and Joliet names, in a "
+    "cooked image or a raw CD track of 2352-byte sectors or 2448 with subchannel (Mode 1, Mode 2 Form 1, and Form 2 "
+    "files as 2336-byte sectors)",
+    iso_recognise3,
+    iso_list3,
     NULL,
     NULL,
     NULL,
