@@ -15,6 +15,13 @@
  * 2448 (each sector followed by 96 bytes of subchannel, as an Alcohol 120% .mdf keeps it), with the tracks it must not
  * take because their stride cannot be told. A real image is read raw at whichever stride it has.
  *
+ * Version 4 runs them all again (on an image whose every file reads, it is version 3 but for a file past the image's
+ * end, which it leaves out rather than cut), then its own: raw tracks at both strides where files lie on sectors with
+ * no sync pattern or a bad mode byte (left out, everything else as version 3 lists the undamaged track, while versions
+ * 1 to 3 refuse as they did), files past the end, damaged folders (still refused), a track with nothing left to list
+ * (refused, naming what was left out), and a fuzz loop over a track with damaged file sectors. A real raw image whose
+ * files version 2 and 3 refuse is listed by version 4, its left-out paths named.
+ *
  * Run: vgfs_ptest_iso9660 [image ...]. ISO9660_FUZZ sets the fuzz iterations per image (default 3000). TMPDIR is where
  * the mkisofs images are made (and removed again).
  */
@@ -31,7 +38,9 @@
 extern const vg_plugin vg_plugin_iso9660;
 extern const vg_plugin vg_plugin_iso9660v2;
 extern const vg_plugin vg_plugin_iso9660v3;
-static const vg_plugin *const P1 = &vg_plugin_iso9660, *const P2 = &vg_plugin_iso9660v2, *const P3 = &vg_plugin_iso9660v3;
+extern const vg_plugin vg_plugin_iso9660v4;
+static const vg_plugin *const P1 = &vg_plugin_iso9660, *const P2 = &vg_plugin_iso9660v2, *const P3 = &vg_plugin_iso9660v3,
+                       *const P4 = &vg_plugin_iso9660v4;
 static const vg_plugin *P = &vg_plugin_iso9660;   /* the version the shared tests run against */
 
 #define SEC 2048u
@@ -352,11 +361,14 @@ static void test_basic(void)
     if (L.bad) fprintf(stderr, "  %s\n", L.why);
     static const char *want[] = { "A", "A-B", "A.TXT", "A/B.TXT", "AB", "BAR", "BAR;1", "BIG.DAT", "DIR", "DIR;1", "FOO.TXT",
                                   "FOO.TXT;1", "GHOST", "HID.TXT", "INTER.DAT", "XAR", "ZERO" };
-    size_t nw = sizeof want / sizeof *want;
+    static const char *want4[] = { "A", "A-B", "A.TXT", "A/B.TXT", "AB", "BAR", "BAR;1", "BIG.DAT", "DIR", "DIR;1", "FOO.TXT",
+                                   "FOO.TXT;1", "HID.TXT", "INTER.DAT", "XAR", "ZERO" };   /* version 4: GHOST left out */
+    const char **wantv = P->version >= 4 ? want4 : want;
+    size_t nw = P->version >= 4 ? sizeof want4 / sizeof *want4 : sizeof want / sizeof *want;
     CHECK(L.n == nw);
     for (size_t i = 0; i < nw && i < L.n; ++i) {
-        CHECK(strcmp(L.m[i].path, want[i]) == 0);
-        if (strcmp(L.m[i].path, want[i])) fprintf(stderr, "  [%zu] \"%s\", want \"%s\"\n", i, L.m[i].path, want[i]);
+        CHECK(strcmp(L.m[i].path, wantv[i]) == 0);
+        if (strcmp(L.m[i].path, wantv[i])) fprintf(stderr, "  [%zu] \"%s\", want \"%s\"\n", i, L.m[i].path, wantv[i]);
     }
     if (L.n != nw) print_listing(&L);
     ment *e = find(&L, "BIG.DAT");
@@ -376,7 +388,8 @@ static void test_basic(void)
     e = find(&L, "ZERO");
     CHECK(e && e->kind == VG_FILE && e->size == 0 && e->nx == 0);
     e = find(&L, "GHOST");
-    CHECK(e && e->size == SEC && ext_is(e, 0, 79, 0, SEC));
+    if (P->version >= 4) CHECK(e == NULL);   /* its record runs past the image's end: left out, not cut */
+    else CHECK(e && e->size == SEC && ext_is(e, 0, 79, 0, SEC));
     CHECK(find(&L, "A")->kind == VG_DIR && bytes_at(&m, find(&L, "A/B.TXT"), 60));
     listing_free(&L);
 
@@ -1047,6 +1060,34 @@ static int same_bytes(const vg_reader *ra, const ment *a, const vg_reader *rb, c
     return ok;
 }
 
+/* Lb is La without the paths in gone (each a file of La): every other member the same, extent for extent, in order */
+static int same_but(const listing *La, const listing *Lb, const char *const *gone, size_t ngone)
+{
+    size_t j = 0, skipped = 0;
+    for (size_t i = 0; i < La->n; ++i) {
+        const ment *a = &La->m[i];
+        int g = 0;
+        for (size_t k = 0; k < ngone; ++k) g |= strcmp(a->path, gone[k]) == 0;
+        if (g) {
+            if (a->kind != VG_FILE) return 0;
+            ++skipped;
+            continue;
+        }
+        if (j >= Lb->n) return 0;
+        const ment *b = &Lb->m[j++];
+        if (strcmp(a->path, b->path) || a->kind != b->kind || a->size != b->size || a->nx != b->nx ||
+            (a->link == NULL) != (b->link == NULL) || (a->link && strcmp(a->link, b->link)) ||
+            (a->nx && memcmp(a->x, b->x, a->nx * sizeof *a->x)))
+            return 0;
+    }
+    return j == Lb->n && skipped == ngone;
+}
+
+/* the files of the images built here that version 4 leaves out on an undamaged track: the basic image's GHOST, whose
+ * record runs past the image's end (versions 1 to 3 cut it there) */
+static const char *const ghost[] = { "GHOST" };
+static size_t gone_undamaged(const char *name) { return strcmp(name, "basic") == 0 ? 1 : 0; }
+
 /* version 2 over a raw track against version 1 over the cooked image it wraps: the same members, the same bytes, one
  * extent per sector, no two of them touching */
 static void raw_against_cooked(const char *name, const unsigned char *c, size_t n, unsigned mode)
@@ -1063,7 +1104,8 @@ static void raw_against_cooked(const char *name, const unsigned char *c, size_t 
         CHECK(run_list_with(P2, &rr, &L3, e3) == VG_ERR && L3.n == 0);
         listing_free(&L3);
     }
-    CHECK(run_list_with(P1, &rc, &L1, e1) == VG_OK && !L1.bad);
+    /* version 4 against version 4 over the cooked image: both leave out a file past the end */
+    CHECK(run_list_with(PR->version >= 4 ? P4 : P1, &rc, &L1, e1) == VG_OK && !L1.bad);
     CHECK(run_list_with(PR, &rr, &L2, e2) == VG_OK && !L2.bad);
     if (e2[0] || L2.bad) fprintf(stderr, "  %s mode %u: %s %s\n", name, mode, e2, L2.why);
     CHECK(run_list_with(P1, &rr, &L3, e3) == VG_ERR);
@@ -1120,22 +1162,45 @@ static void v3_is_v2(const char *name, const unsigned char *c, size_t n, unsigne
     free(r);
 }
 
-/* on a cooked image version 2 is version 1: the same listing, extent for extent */
+/* on an undamaged raw track version 4 is version 3, but for a file past the end: the same listing, extent for extent */
+static void v4_is_v3(const char *name, const unsigned char *c, size_t n, unsigned mode)
+{
+    size_t rn;
+    unsigned char *r = wrap(c, n, mode, &rn);
+    ptest_mem pr;
+    vg_reader rr = ptest_reader(&pr, r, rn);
+    listing L3, L4;
+    char e3[256], e4[256];
+    int r3 = run_list_with(P3, &rr, &L3, e3), r4 = run_list_with(P4, &rr, &L4, e4);
+    int ok = r3 == VG_OK && r4 == VG_OK && P3->recognise(&rr) == 1 && P4->recognise(&rr) == 1 &&
+             same_but(&L3, &L4, ghost, gone_undamaged(name));
+    CHECK(ok);
+    if (!ok) fprintf(stderr, "  %s mode %u: version 4 differs from version 3 on an undamaged %u-byte track\n", name, mode, RAW);
+    listing_free(&L3);
+    listing_free(&L4);
+    free(r);
+}
+
+/* on a cooked image version 2 is version 1: the same listing, extent for extent (version 4: version 3's, but for the
+ * files it leaves out) */
 static void cooked_same(const char *name, const unsigned char *c, size_t n)
 {
     ptest_mem pc;
     vg_reader rc = ptest_reader(&pc, c, n);
     listing L1, L2;
     char e1[256], e2[256];
-    int r1 = run_list_with(P1, &rc, &L1, e1), r2 = run_list_with(PR, &rc, &L2, e2);
-    int ok = r1 == r2 && strcmp(e1, e2) == 0 && L1.n == L2.n && P1->recognise(&rc) == PR->recognise(&rc);
-    for (size_t i = 0; ok && i < L1.n; ++i) {
+    const vg_plugin *ref = PR->version >= 4 ? P3 : P1;
+    int r1 = run_list_with(ref, &rc, &L1, e1), r2 = run_list_with(PR, &rc, &L2, e2);
+    int ok = r1 == r2 && strcmp(e1, e2) == 0 && ref->recognise(&rc) == PR->recognise(&rc);
+    if (PR->version >= 4) ok = ok && same_but(&L1, &L2, ghost, gone_undamaged(name));
+    else ok = ok && L1.n == L2.n;
+    for (size_t i = 0; ok && PR->version < 4 && i < L1.n; ++i) {
         const ment *a = &L1.m[i], *b = &L2.m[i];
         ok = strcmp(a->path, b->path) == 0 && a->kind == b->kind && a->size == b->size && a->nx == b->nx &&
              (!a->nx || memcmp(a->x, b->x, a->nx * sizeof *a->x) == 0);
     }
     CHECK(ok);
-    if (!ok) fprintf(stderr, "  %s: version 2 differs from version 1 on the cooked image\n", name);
+    if (!ok) fprintf(stderr, "  %s: version %u differs from version %u on the cooked image\n", name, PR->version, ref->version);
     listing_free(&L1);
     listing_free(&L2);
 }
@@ -1173,11 +1238,17 @@ static void test_raw_form2(void)
     /* a file on a sector with no sync pattern, or with mode 3; a folder on a Form 2 sector */
     unsigned char save = r[64 * RAW + 5];
     r[64 * RAW + 5] = 0;
-    CHECK(run_list_with(PR, &rr, &L, err) == VG_ERR && L.n == 0 && strstr(err, "raw sector 64"));
+    if (PR->version >= 4)   /* version 4: that file is left out, the version beside it keeps its own name */
+        CHECK(run_list_with(PR, &rr, &L, err) == VG_OK && !L.bad && !find(&L, "FOO.TXT") && find(&L, "FOO.TXT;1"));
+    else
+        CHECK(run_list_with(PR, &rr, &L, err) == VG_ERR && L.n == 0 && strstr(err, "raw sector 64"));
     listing_free(&L);
     r[64 * RAW + 5] = save;
     r[64 * RAW + 15] = 3;
-    CHECK(run_list_with(PR, &rr, &L, err) == VG_ERR && strstr(err, "raw sector 64"));
+    if (PR->version >= 4)
+        CHECK(run_list_with(PR, &rr, &L, err) == VG_OK && !L.bad && !find(&L, "FOO.TXT") && find(&L, "BIG.DAT"));
+    else
+        CHECK(run_list_with(PR, &rr, &L, err) == VG_ERR && strstr(err, "raw sector 64"));
     listing_free(&L);
     r[64 * RAW + 15] = 2;
     CHECK(run_list_with(PR, &rr, &L, err) == VG_OK);
@@ -1240,7 +1311,7 @@ static void test_raw_form2(void)
 
 /* A virtual raw track of any size, made as it is read: Mode 1 sectors, the first 24 from a small cooked image, the
  * rest zeros. One file ALL.DAT covers every sector from 20 on. */
-typedef struct { unsigned char cooked[24 * SEC]; uint64_t nsec; } vtrack;
+typedef struct { unsigned char cooked[24 * SEC]; uint64_t nsec, bad; } vtrack;   /* bad: sectors from it zero (0: none) */
 
 static int vt_read(void *ctx, uint64_t at, void *buf, size_t n)
 {
@@ -1251,7 +1322,7 @@ static int vt_read(void *ctx, uint64_t at, void *buf, size_t n)
         size_t in = (size_t)(at % RAW), l = RAW - in < n ? RAW - in : n;
         unsigned char s[2448];
         memset(s, 0, sizeof s);
-        raw_head(s, (size_t)sec, 1);
+        if (!v->bad || sec < v->bad) raw_head(s, (size_t)sec, 1);
         if (sec < 24) memcpy(s + 16, v->cooked + sec * SEC, SEC);
         memcpy(o, s + in, l);
         o += l; at += l; n -= l;
@@ -1299,6 +1370,289 @@ static void test_raw_big(void)
     CHECK(PR->recognise(&rd) == 0);
     rd.size = (uint64_t)450000 * RAW;
     CHECK(PR->recognise(&rd) == 1);
+    free(v);
+}
+
+/* ---- version 4: files on sectors that are not data sectors ---------------------------------------------------- */
+
+/* raw sector `sec` damaged: zeroed (no sync pattern), mode byte 3, mode byte 0, or one sync byte wrong */
+static void damage(unsigned char *r, unsigned sec, int how)
+{
+    unsigned char *o = r + (size_t)sec * RAW;
+    if (how == 0) memset(o, 0, 2352);
+    else if (how == 1) o[15] = 3;
+    else if (how == 2) o[15] = 0;
+    else o[7] = 0xFE;
+}
+
+/* versions 2 and 3 refuse a track with a damaged file sector exactly as they did, and version 1 takes no raw track */
+static int old_refuse(const vg_reader *rr, unsigned sec)
+{
+    char want[256], err[256];
+    snprintf(want, sizeof want, "a file lies on raw sector %u, which has no sync pattern or no mode 1 or 2", sec);
+    listing L;
+    int ok = run_list_with(P1, rr, &L, err) == VG_ERR && L.n == 0 && strstr(err, "not an ISO 9660 image");
+    listing_free(&L);
+    ok = ok && run_list_with(P3, rr, &L, err) == VG_ERR && L.n == 0 && strcmp(err, want) == 0;
+    listing_free(&L);
+    if (RAW == 2352) {
+        ok = ok && run_list_with(P2, rr, &L, err) == VG_ERR && L.n == 0 && strcmp(err, want) == 0;
+        listing_free(&L);
+    }
+    return ok;
+}
+
+/* an image whose files run to or past its end (40 sectors) */
+static img build_tail(void)
+{
+    img m = img_new(40);
+    vdesc(&m, 16, 1, 20, 1, 0);
+    vterm(&m, 17);
+    dirw r = dw_begin(&m, 20, 1, 20, 1, NULL, 0);
+    dw_add(&r, 46, 10, 0, "BEYOND.DAT;1", NULL, 0);        /* wholly past the end */
+    unsigned char x[64];
+    size_t xl = rec(x, 39, SEC, 0, "GAPEND.DAT;1", 12, NULL, 0);
+    x[26] = 1; x[27] = 5;                                   /* interleaved: its one unit the last sector, its gap past */
+    dw_raw(&r, x, xl);
+    xl = rec(x, 38, 2 * SEC, 0, "GAPOUT.DAT;1", 12, NULL, 0);
+    x[26] = 1; x[27] = 5;                                   /* its second unit past the end */
+    dw_raw(&r, x, xl);
+    dw_add(&r, 39, SEC, 0, "LAST.DAT;1", NULL, 0);         /* to the last byte */
+    dw_add(&r, 30, SEC, 0x80, "MULTI.DAT;1", NULL, 0);     /* its second record past the end */
+    dw_add(&r, 50, 10, 0, "MULTI.DAT;1", NULL, 0);
+    dw_add(&r, 30, 5, 0, "OK.DAT;1", NULL, 0);
+    dw_add(&r, 39, SEC + 1, 0, "OVER.DAT;1", NULL, 0);     /* one byte past */
+    dw_add(&r, 1000, 0, 0, "ZERO.DAT;1", NULL, 0);         /* no bytes: no blocks, whatever block it names */
+    return m;
+}
+
+static void test_v4_damage(void)
+{
+    fprintf(stderr, "version 4, raw %u: files on damaged sectors, past the end; damaged folders\n", RAW);
+    img m = build_basic();
+    static const struct { unsigned sec; int how; const char *gone; } cases[] = {
+        { 62, 0, "A.TXT" },       /* zeroed: no sync pattern */
+        { 62, 1, "A.TXT" },       /* mode byte 3 */
+        { 62, 2, "A.TXT" },       /* mode byte 0 */
+        { 62, 3, "A.TXT" },       /* a byte of the sync pattern wrong */
+        { 60, 0, "A/B.TXT" },     /* in a folder: the folder stays */
+        { 33, 0, "BIG.DAT" },     /* the second of a multi-extent file's records */
+        { 40, 1, "BIG.DAT" },     /* its last record's one sector */
+        { 31, 3, "BIG.DAT" },     /* its first record's second sector */
+        { 47, 0, "INTER.DAT" },   /* one unit of an interleaved file */
+        { 51, 2, "INTER.DAT" },   /* its last, partial unit */
+        { 64, 0, "FOO.TXT" },     /* the version that keeps the name: the other one keeps "FOO.TXT;1" */
+        { 66, 0, "BAR" },         /* the main file: its associated file keeps "BAR;1" */
+        { 70, 0, "XAR" },         /* the data after the extended attribute block */
+        { 71, 1, "AB" },
+        { 46, 0, NULL },          /* the interleaved file's gap: no file's data */
+        { 32, 0, NULL },          /* between a multi-extent file's records */
+        { 41, 0, NULL },          /* after a file's last record */
+        { 69, 0, NULL },          /* the extended attribute block, which is not the file's data */
+        { 78, 0, NULL },          /* no record's */
+    };
+    for (unsigned mode = 1; mode <= 2; ++mode) {
+        size_t rn;
+        unsigned char *r0 = wrap(m.p, m.nsec * SEC, mode, &rn), *r = malloc(rn);
+        ptest_mem pm;
+        vg_reader rr = ptest_reader(&pm, r, rn);
+        listing L3, L4;
+        char e3[256], e4[256];
+        memcpy(r, r0, rn);
+        CHECK(run_list_with(P3, &rr, &L3, e3) == VG_OK && !L3.bad);   /* the undamaged track: what version 4 must match */
+        for (size_t c = 0; c < sizeof cases / sizeof *cases; ++c) {
+            memcpy(r, r0, rn);
+            damage(r, cases[c].sec, cases[c].how);
+            const char *gone[2] = { "GHOST", cases[c].gone };
+            int ok;
+            if (cases[c].gone) ok = old_refuse(&rr, cases[c].sec);
+            else {
+                listing Lx;
+                char ex[256];
+                ok = run_list_with(P3, &rr, &Lx, ex) == VG_OK && same_but(&L3, &Lx, NULL, 0);
+                listing_free(&Lx);
+            }
+            CHECK(ok);
+            if (!ok) fprintf(stderr, "  mode %u sector %u: versions 1 to 3 changed\n", mode, cases[c].sec);
+            int rc = run_list_with(P4, &rr, &L4, e4);
+            ok = rc == VG_OK && !L4.bad && e4[0] == 0 && same_but(&L3, &L4, gone, cases[c].gone ? 2 : 1);
+            CHECK(ok);
+            if (!ok) { fprintf(stderr, "  mode %u sector %u how %d: rc %d \"%s\" %s\n", mode, cases[c].sec, cases[c].how, rc, e4, L4.why); print_listing(&L4); }
+            listing_free(&L4);
+        }
+
+        /* two files on damaged sectors, one in a folder; and a host that stops after two members */
+        memcpy(r, r0, rn);
+        damage(r, 60, 0);
+        damage(r, 67, 1);
+        {
+            const char *gone[3] = { "GHOST", "A/B.TXT", "HID.TXT" };
+            CHECK(run_list_with(P4, &rr, &L4, e4) == VG_OK && same_but(&L3, &L4, gone, 3));
+            listing_free(&L4);
+            memset(&L4, 0, sizeof L4);
+            L4.imgsize = rr.size;
+            L4.stop_after = 2;
+            CHECK(P4->list(&rr, collect, &L4, e4, sizeof e4) == VG_OK && L4.calls == 2);
+            listing_free(&L4);
+        }
+
+        /* a damaged folder still refuses the listing, as version 3 refuses it: the folder A, the root, mode 3 */
+        static const struct { unsigned sec; int how; } dirs[] = { { 21, 0 }, { 21, 1 }, { 20, 0 }, { 22, 3 } };
+        for (size_t d = 0; d < sizeof dirs / sizeof *dirs; ++d) {
+            memcpy(r, r0, rn);
+            damage(r, dirs[d].sec, dirs[d].how);
+            listing Lx;
+            char ex[256];
+            int r3 = run_list_with(P3, &rr, &Lx, ex);
+            listing_free(&Lx);
+            int r4 = run_list_with(P4, &rr, &L4, e4);
+            CHECK(r3 == VG_ERR && r4 == VG_ERR && L4.n == 0 && strcmp(ex, e4) == 0 && strstr(e4, "do not read"));
+            if (r4 != VG_ERR || strcmp(ex, e4)) fprintf(stderr, "  folder sector %u: \"%s\" against \"%s\"\n", dirs[d].sec, e4, ex);
+            listing_free(&L4);
+        }
+        free(r0);
+        free(r);
+        listing_free(&L3);
+    }
+    free(m.p);
+
+    /* nothing left to list: refused, every left-out path named in bytewise order; fewer left out: listed */
+    m = img_new(30);
+    vdesc(&m, 16, 1, 20, 1, 0);
+    vterm(&m, 17);
+    dirw rt = dw_begin(&m, 20, 1, 20, 1, NULL, 0);
+    dw_add(&rt, 25, 100, 0, "ONLY.DAT;1", NULL, 0);
+    dw_add(&rt, 21, SEC, 2, "SUB", NULL, 0);
+    dirw sb = dw_begin(&m, 21, 1, 20, 1, NULL, 0);
+    dw_add(&sb, 26, 5, 0, "Z.DAT;1", NULL, 0);
+    dw_add(&sb, 27, 5, 0, "Y.DAT;1", NULL, 0);
+    {
+        size_t rn;
+        unsigned char *r = wrap(m.p, m.nsec * SEC, 1, &rn);
+        ptest_mem pm;
+        vg_reader rr = ptest_reader(&pm, r, rn);
+        listing L;
+        char err[256];
+        damage(r, 25, 0);
+        damage(r, 26, 1);
+        CHECK(run_list_with(P4, &rr, &L, err) == VG_OK && !L.bad && L.n == 2 && find(&L, "SUB/Y.DAT") && find(&L, "SUB"));
+        listing_free(&L);
+        damage(r, 27, 3);
+        CHECK(run_list_with(P4, &rr, &L, err) == VG_ERR && L.n == 0);
+        CHECK(strcmp(err, "no file could be listed: 3 files lie on sectors that are not data sectors, or past the image's end: "
+                          "\"ONLY.DAT\", \"SUB/Y.DAT\", \"SUB/Z.DAT\"") == 0);
+        fprintf(stderr, "  nothing left: %s\n", err);
+        listing_free(&L);
+        char small[24];
+        memset(&L, 0, sizeof L);
+        L.imgsize = rr.size;
+        memset(small, 'x', sizeof small);
+        CHECK(P4->list(&rr, collect, &L, small, sizeof small) == VG_ERR && L.calls == 0 && memchr(small, 0, sizeof small) &&
+              strncmp(small, "no file could be listed", sizeof small - 1) == 0);
+        listing_free(&L);
+        CHECK(old_refuse(&rr, 25));
+        free(r);
+    }
+    free(m.p);
+
+    /* files that run past the end: cut by versions 1 to 3, left out by version 4, cooked and raw alike */
+    m = build_tail();
+    {
+        static const char *const want[] = { "GAPEND.DAT", "LAST.DAT", "OK.DAT", "ZERO.DAT" };
+        static const char *const out[] = { "BEYOND.DAT", "GAPOUT.DAT", "MULTI.DAT", "OVER.DAT" };
+        size_t rn;
+        unsigned char *r = wrap(m.p, m.nsec * SEC, 2, &rn);
+        ptest_mem pc, pr;
+        vg_reader rc = ptest_reader(&pc, m.p, m.nsec * SEC), rr = ptest_reader(&pr, r, rn);
+        for (int raw = 0; raw <= 1; ++raw) {
+            const vg_reader *x = raw ? &rr : &rc;
+            listing L3, L4;
+            char e3[256], e4[256];
+            CHECK(run_list_with(P3, x, &L3, e3) == VG_OK && !L3.bad && L3.n == 8);
+            CHECK(run_list_with(P4, x, &L4, e4) == VG_OK && !L4.bad && names_are(&L4, want, 4));
+            CHECK(same_but(&L3, &L4, out, 4));
+            ment *e = find(&L3, "OVER.DAT");
+            CHECK(e && e->size == SEC);                                      /* cut by version 3 */
+            e = find(&L3, "BEYOND.DAT");
+            CHECK(e && e->size == 0 && e->nx == 0);
+            e = find(&L4, "GAPEND.DAT");
+            CHECK(e && e->size == SEC && e->nx == 1 && e->x[0].at == (raw ? 39u * RAW + 24 : 39u * SEC));
+            e = find(&L4, "ZERO.DAT");
+            CHECK(e && e->size == 0 && e->nx == 0);
+            if (!raw) {
+                listing L1;
+                char e1[256];
+                CHECK(run_list_with(P1, x, &L1, e1) == VG_OK && same_but(&L1, &L4, out, 4));
+                listing_free(&L1);
+            }
+            listing_free(&L3);
+            listing_free(&L4);
+        }
+        free(r);
+    }
+    free(m.p);
+
+    /* a left-out file whose path would be longer than a path may be: version 3 refuses over its sector, version 4 lists
+     * the rest (a path that is not listed is not bound by the limit) */
+    {
+        const int depth = 2046;                                 /* the deepest folder's path: 2045 "D/" and a "D" */
+        m = img_new(24 + (size_t)depth + 4);
+        vdesc(&m, 16, 1, 20, 1, 0);
+        vterm(&m, 17);
+        uint32_t data = 24 + (uint32_t)depth + 1;
+        for (int i = 0; i < depth + 1; ++i) {
+            uint32_t at = i ? 23 + (uint32_t)i : 20;
+            dirw d = dw_begin(&m, at, 1, i > 1 ? at - 1 : 20, 1, NULL, 0);
+            if (i == 0) dw_add(&d, data + 1, 9, 0, "KEEP.;1", NULL, 0);
+            if (i < depth) dw_add(&d, 24 + (uint32_t)i, SEC, 2, "D", NULL, 0);
+            else dw_add(&d, data, 5, 0, "LONGERNAME.;1", NULL, 0);
+        }
+        size_t rn;
+        unsigned char *rw = wrap(m.p, m.nsec * SEC, 1, &rn);
+        damage(rw, data, 0);
+        ptest_mem pm;
+        vg_reader rr = ptest_reader(&pm, rw, rn);
+        listing L;
+        char err[256];
+        CHECK(old_refuse(&rr, data));
+        CHECK(run_list_with(P4, &rr, &L, err) == VG_OK && !L.bad && L.n == (size_t)depth + 1 && find(&L, "KEEP"));
+        if (L.n != (size_t)depth + 1) fprintf(stderr, "  deep left-out file: %zu members \"%s\"\n", L.n, err);
+        listing_free(&L);
+        free(rw);
+        free(m.p);
+    }
+
+    /* every file left out, each after looking at the whole track: the blocks looked at are bounded */
+    vtrack *v = calloc(1, sizeof *v);
+    m.p = v->cooked;
+    m.nsec = 24;
+    vdesc(&m, 16, 1, 18, 2, 0);
+    vterm(&m, 17);
+    v->nsec = 330000;
+    v->bad = v->nsec - 1;
+    dirw r = dw_begin(&m, 18, 2, 18, 2, NULL, 0);
+    for (int i = 0; i < 60; ++i) {
+        char nm[16];
+        snprintf(nm, sizeof nm, "F%02d.;1", i);
+        dw_add(&r, 20, (uint32_t)((v->nsec - 20) * SEC), 0, nm, NULL, 0);
+    }
+    vg_reader rd = { v, v->nsec * RAW, vt_read };
+    listing L;
+    char err[256];
+    CHECK(P4->recognise(&rd) == 1);
+    CHECK(run_list_with(P4, &rd, &L, err) == VG_ERR && L.n == 0 && strstr(err, "blocks together"));
+    if (!strstr(err, "blocks together")) fprintf(stderr, "  60 files on 330,000 sectors: \"%s\"\n", err);
+    listing_free(&L);
+    /* fewer of them: within the bound, and all left out */
+    m.p = v->cooked;
+    r = dw_begin(&m, 18, 2, 18, 2, NULL, 0);
+    for (int i = 0; i < 3; ++i) {
+        char nm[16];
+        snprintf(nm, sizeof nm, "F%02d.;1", i);
+        dw_add(&r, 20, (uint32_t)((v->nsec - 20) * SEC), 0, nm, NULL, 0);
+    }
+    CHECK(run_list_with(P4, &rd, &L, err) == VG_ERR && L.n == 0 && strstr(err, "no file could be listed: 3 files"));
+    listing_free(&L);
     free(v);
 }
 
@@ -1378,6 +1732,47 @@ static void test_real(const char *path)
     }
     fprintf(stderr, "  %zu files, %zu folders, %llu bytes, %zu with several extents\n", files, dirs, (unsigned long long)bytes, multi);
 
+    /* a raw image: version 4 over the raw track itself, before 7z, so that its bytes are checked against 7z's too */
+    freader g = { f.fd, (uint64_t)st.st_size, 0, 0, 0 };
+    vg_reader rr = { &g, g.size, fr_read };
+    listing L4;
+    memset(&L4, 0, sizeof L4);
+    if (f.raw) {
+        char e4[256];
+        CHECK(P4->recognise(&rr) == 1);
+        CHECK(run_list_with(P4, &rr, &L4, e4) == VG_OK && !L4.bad);
+        if (e4[0] || L4.bad) fprintf(stderr, "  version 4: %s %s\n", e4, L4.why);
+        /* every member version 4 lists is version 1's over the cooked reading, every byte; what it leaves out are files,
+         * each on a sector with no sync pattern or a bad mode byte, or (none such) past the end */
+        size_t j = 0, same = 0, left = 0, files4 = 0;
+        uint64_t bytes4 = 0;
+        for (size_t i = 0; i < L.n; ++i) {
+            const ment *a = &L.m[i];
+            if (j < L4.n && strcmp(a->path, L4.m[j].path) == 0) {
+                const ment *b = &L4.m[j++];
+                if (a->kind == b->kind && a->size == b->size && (a->kind != VG_FILE || same_bytes(&r, a, &rr, b))) ++same;
+                else fprintf(stderr, "  version 4: \"%s\" differs from the cooked reading\n", a->path);
+                if (b->kind == VG_FILE) { ++files4; bytes4 += b->size; }
+                continue;
+            }
+            ++left;
+            CHECK(a->kind == VG_FILE);
+            long badsec = -1;
+            for (size_t k = 0; k < a->nx && badsec < 0; ++k)
+                for (uint64_t sec = a->x[k].at / SEC; sec <= (a->x[k].at + a->x[k].n - 1) / SEC; ++sec) {
+                    unsigned char hh[16];
+                    if (pread(f.fd, hh, 16, (off_t)(sec * f.stride)) != 16 || memcmp(hh, sync, 12) != 0 || (hh[15] != 1 && hh[15] != 2)) { badsec = (long)sec; break; }
+                }
+            fprintf(stderr, "  version 4 left out \"%s\" (%llu bytes as version 1 cuts it, from sector %llu): %s",
+                    a->path, (unsigned long long)a->size, (unsigned long long)(a->nx ? a->x[0].at / SEC : 0),
+                    badsec >= 0 ? "on damaged sector " : "past the end\n");
+            if (badsec >= 0) fprintf(stderr, "%ld\n", badsec);
+        }
+        fprintf(stderr, "  version 4 raw: %zu members (%zu files, %llu bytes), %zu the same as cooked (every byte), %zu left out\n",
+                L4.n, files4, (unsigned long long)bytes4, same, left);
+        CHECK(j == L4.n && same == L4.n && L4.n + left == L.n);
+    }
+
     /* spot checks against 7z: the same names and sizes, and a few files' bytes (a raw image is first written cooked) */
     char cooked[600];
     snprintf(cooked, sizeof cooked, "%s", path);
@@ -1398,7 +1793,11 @@ static void test_real(const char *path)
     snprintf(lst, sizeof lst, "%s/7z.txt", tmpdir);
     char qimg[2400], qpath[2400];
     shq(qimg, sizeof qimg, cooked);
-    if (sh("7z l -slt %s > '%s' 2>/dev/null", qimg, lst) == 0) {
+    /* 7z's exit code is not looked at: it says 2 ("unexpected end of archive") for a whole image that holds a file
+     * whose record runs past its end (a copy-protected disc's), even when listing and extracting the other files */
+    int have7z = sh("command -v 7z > /dev/null 2>&1") == 0;
+    if (have7z) sh("7z l -slt %s > '%s' 2>/dev/null", qimg, lst);
+    if (have7z) {
         FILE *t = fopen(lst, "r");
         char line[2048], cur[2048] = "";
         size_t seen = 0, match = 0;
@@ -1414,7 +1813,12 @@ static void test_real(const char *path)
             else if (line[0] == 0 && cur[0]) {
                 ++seen;
                 ment *e = find(&L, cur);
-                if (e && (e->kind == VG_DIR) == folder && (folder || e->size == size)) ++match;
+                /* a file version 1 cut at the image's end, which 7z gives the size its record says, and which version
+                 * 4 left out of a raw track's listing */
+                int cut = e && f.raw && !folder && e->kind == VG_FILE && e->size < size && !find(&L4, cur);
+                if (cut) fprintf(stderr, "  7z has \"%s\" at %llu bytes, its record's size: version 1 cut it to %llu, version 4 left it out\n",
+                                 cur, (unsigned long long)size, (unsigned long long)e->size);
+                if (e && (e->kind == VG_DIR) == folder && (folder || e->size == size || cut)) ++match;
                 else if (seen - match <= 5) fprintf(stderr, "  7z has \"%s\" (%llu%s), the plugin %s\n", cur, (unsigned long long)size, folder ? ", a folder" : "", e ? "another" : "not");
                 cur[0] = 0;
             }
@@ -1423,21 +1827,32 @@ static void test_real(const char *path)
         fprintf(stderr, "  7z: %zu entries, %zu the same in the plugin's listing\n", seen, match);
         CHECK(match == seen && seen == L.n);
         /* the bytes of the first, the last and the largest file, and of a few in between */
-        size_t pick[8], np = 0, largest = 0;
+        size_t pick[16], np = 0, largest = 0;
         for (size_t i = 0; i < L.n; ++i) if (L.m[i].size > L.m[largest].size) largest = i;
         if (L.n) pick[np++] = largest;
         for (size_t k = 0; k < 7 && L.n; ++k) pick[np++] = (L.n - 1) * k / 6;
+        /* and version 4's over the raw track: the same picks among what it lists */
+        size_t np1 = np;
+        if (L4.n) {
+            largest = 0;
+            for (size_t i = 0; i < L4.n; ++i) if (L4.m[i].size > L4.m[largest].size) largest = i;
+            pick[np++] = largest;
+            for (size_t k = 0; k < 7; ++k) pick[np++] = (L4.n - 1) * k / 6;
+        }
         for (size_t k = 0; k < np; ++k) {
-            ment *e = &L.m[pick[k]];
+            int v4 = k >= np1;
+            ment *e = v4 ? &L4.m[pick[k]] : &L.m[pick[k]];
             if (e->kind != VG_FILE || e->size > (64u << 20)) continue;
             char out[600];
             snprintf(out, sizeof out, "%s/x.bin", tmpdir);
             int rc = sh("7z e -so %s %s > '%s' 2>/dev/null", qimg, shq(qpath, sizeof qpath, e->path), out);
             size_t xn = 0;
-            unsigned char *x = ptest_slurp(out, &xn), *got = member_bytes(&r, e);
-            int same = rc == 0 && x && got && xn == e->size && memcmp(x, got, xn) == 0;
+            unsigned char *x = ptest_slurp(out, &xn), *got = member_bytes(v4 ? &rr : &r, e);
+            (void)rc;
+            int same = x && got && xn == e->size && memcmp(x, got, xn) == 0;
             CHECK(same);
-            fprintf(stderr, "  bytes of %s (%llu): %s\n", e->path, (unsigned long long)e->size, same ? "the same" : "DIFFERENT");
+            fprintf(stderr, "  %s bytes of %s (%llu): %s\n", v4 ? "version 4's raw" : "version 1's", e->path, (unsigned long long)e->size,
+                    same ? "the same as 7z's" : "DIFFERENT");
             free(x);
             free(got);
         }
@@ -1445,9 +1860,8 @@ static void test_real(const char *path)
     if (f.raw) {
         unlink(cooked);
         /* version 2 over the raw track itself: the same members as version 1 over the cooked reading, every file's
-         * bytes the same, its extents ranges of the raw track */
-        freader g = { f.fd, (uint64_t)st.st_size, 0, 0, 0 };
-        vg_reader rr = { &g, g.size, fr_read };
+         * bytes the same, its extents ranges of the raw track; or, on a track with files on damaged sectors (which
+         * version 4 left out), refused over the first of them */
         CHECK(P1->recognise(&rr) == 0);
         CHECK(P2->recognise(&rr) == (f.stride == 2352));
         for (int v = 2; v <= 3; ++v) {
@@ -1456,7 +1870,14 @@ static void test_real(const char *path)
             CHECK(pl->recognise(&rr) == 1);
             listing L2;
             char e2[256];
-            CHECK(run_list_with(pl, &rr, &L2, e2) == VG_OK && !L2.bad);
+            int rc2 = run_list_with(pl, &rr, &L2, e2);
+            if (rc2 == VG_ERR && strstr(e2, "which has no sync pattern or no mode 1 or 2") && L4.n < L.n) {
+                fprintf(stderr, "  version %d raw: refused, \"%s\"\n", v, e2);
+                CHECK(L2.n == 0);
+                listing_free(&L2);
+                continue;
+            }
+            CHECK(rc2 == VG_OK && !L2.bad);
             if (e2[0] || L2.bad) fprintf(stderr, "  version %d: %s %s\n", v, e2, L2.why);
             size_t same = 0, extents = 0;
             for (size_t i = 0; i < L.n && i < L2.n; ++i) {
@@ -1471,6 +1892,7 @@ static void test_real(const char *path)
             listing_free(&L2);
         }
     }
+    listing_free(&L4);
     listing_free(&L);
     close(f.fd);
 }
@@ -1482,6 +1904,8 @@ int main(int argc, char **argv)
     CHECK(P->abi == VG_PLUGIN_ABI && P->decode == NULL && P->encoder_open == NULL && P->encode == NULL);
     CHECK(vg_plugin_find("ISO9660", 2) == P2 && P2->abi == VG_PLUGIN_ABI && P2->decode == NULL && P2->encode == NULL && P2->nsides == 0);
     CHECK(vg_plugin_find("ISO9660", 3) == P3 && P3->abi == VG_PLUGIN_ABI && P3->decode == NULL && P3->encode == NULL && P3->nsides == 0);
+    CHECK(vg_plugin_find("ISO9660", 4) == P4 && P4->abi == VG_PLUGIN_ABI && P4->decode == NULL && P4->encode == NULL && P4->nsides == 0);
+    CHECK(vg_plugin_find("ISO9660", 5) == NULL);
     const char *t = getenv("TMPDIR");
     snprintf(tmpdir, sizeof tmpdir, "%s/vgfs_iso9660_XXXXXX", t && t[0] ? t : "/tmp");
     CHECK(mkdtemp(tmpdir) != NULL);
@@ -1490,14 +1914,16 @@ int main(int argc, char **argv)
 
     long iters = getenv("ISO9660_FUZZ") ? atol(getenv("ISO9660_FUZZ")) : 3000;
     /* the raw tests' versions and strides */
-    static const struct { const vg_plugin *pl; unsigned stride; } rawcfg[] = { { &vg_plugin_iso9660v2, 2352 }, { &vg_plugin_iso9660v3, 2352 }, { &vg_plugin_iso9660v3, 2448 } };
-    for (int k = 0; k < 3; ++k) {   /* first, so that the memory peak is theirs */
+    static const struct { const vg_plugin *pl; unsigned stride; } rawcfg[] = { { &vg_plugin_iso9660v2, 2352 }, { &vg_plugin_iso9660v3, 2352 }, { &vg_plugin_iso9660v3, 2448 },
+                                                                               { &vg_plugin_iso9660v4, 2352 }, { &vg_plugin_iso9660v4, 2448 } };
+    const int nraw = (int)(sizeof rawcfg / sizeof *rawcfg);
+    for (int k = 0; k < nraw; ++k) {   /* first, so that the memory peak is theirs */
         PR = rawcfg[k].pl;
         RAW = rawcfg[k].stride;
         test_raw_big();
     }
-    for (int v = 1; v <= 3; ++v) {
-        P = v == 1 ? P1 : v == 2 ? P2 : P3;
+    for (int v = 1; v <= 4; ++v) {
+        P = v == 1 ? P1 : v == 2 ? P2 : v == 3 ? P3 : P4;
         fprintf(stderr, "==== version %d: the shared tests\n", v);
         test_basic();
         test_rr_joliet();
@@ -1513,7 +1939,7 @@ int main(int argc, char **argv)
         free(a.p); free(b.p); free(c.p);
     }
 
-    for (int k = 0; k < 3; ++k) {
+    for (int k = 0; k < nraw; ++k) {
         PR = rawcfg[k].pl;
         RAW = rawcfg[k].stride;
         fprintf(stderr, "==== version %u: raw tracks of %u-byte sectors\n", PR->version, RAW);
@@ -1528,8 +1954,10 @@ int main(int argc, char **argv)
             raw_against_cooked(nm[i], im[i], in[i], 1);
             raw_against_cooked(nm[i], im[i], in[i], 2);
             if (PR == P3 && RAW == 2352) { v3_is_v2(nm[i], im[i], in[i], 1); v3_is_v2(nm[i], im[i], in[i], 2); }
+            if (PR == P4) { v4_is_v3(nm[i], im[i], in[i], 1); v4_is_v3(nm[i], im[i], in[i], 2); }
         }
         test_raw_form2();
+        if (PR == P4) test_v4_damage();
 
         if (RAW == 2352) {
             /* An image that reads both ways: a raw track with a cooked primary descriptor planted in sector 13's ECC
@@ -1564,6 +1992,13 @@ int main(int argc, char **argv)
             free(r);
             r = wrap(mk[4], mk_n[4], 2, &rn);
             fuzz("raw2 mk -R -J", r, rn, iters);
+            free(r);
+        }
+        if (PR == P4) {
+            /* files on damaged sectors, left out, with the flips on top */
+            r = wrap(a.p, a.nsec * SEC, 1, &rn);
+            damage(r, 62, 0); damage(r, 33, 1); damage(r, 47, 3); damage(r, 60, 2);
+            fuzz("raw damaged", r, rn, iters);
             free(r);
         }
         free(a.p); free(b.p); free(c.p);

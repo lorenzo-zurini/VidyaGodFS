@@ -83,6 +83,22 @@
  * it is, and is refused. Everything else is version 2's rule, at the stride: the size a whole number of sectors, the
  * first 17 sectors' sync and mode, sector 16's address and kind, the sectors' kinds, the extents. A sector's subchannel
  * bytes are never part of a file: a whole Form 2 sector is still its 2336 bytes from offset 16.
+ *
+ * VERSION 4 is version 3 (the image cooked, or a raw track of 2352 or 2448-byte sectors, decided as version 3 decides
+ * it), except for a FILE that lies, even in part, where no data can be read for it: on a raw track sector that has no
+ * sync pattern or a mode byte other than 1 or 2 (copy-protected discs, SafeDisc's among them, put such sectors under
+ * files on purpose), or past the image's end. Versions 2 and 3 refuse the whole listing over such a file, and versions
+ * 1 to 3 cut a file at the image's end; version 4 leaves the file OUT of the listing, since its bytes are not there to be
+ * served, and lists every other member as version 3 would: the same paths (names are made unique before any file is
+ * left out, so a file beside a left-out one keeps the name version 3 gives it) and the same extents. A file of no bytes
+ * has no blocks and is never left out. Folders are as before: a folder that does not read through Mode 1 or Form 1
+ * sectors, or runs past the image's end, still refuses the listing. The blocks looked at for every file together are
+ * bounded by VG_MAX_EXTENTS, as listed extents are.
+ *
+ * What was left out. The ABI has no channel for a warning beside a listing that succeeds, so a listing that leaves files
+ * out succeeds without a word (err untouched), and the left-out files show as the paths that are not there. When files
+ * were left out and no file or link remains to be listed, the listing is refused instead (an image of nothing but
+ * folders is not a reading of it), and err names the left-out paths in bytewise order, as many as it holds.
  */
 #include "vgplugin.h"
 
@@ -128,6 +144,7 @@ typedef struct {
     uint64_t size;
     uint16_t pathlen, depth;          /* the path's bytes; a folder's depth (the root is 0) */
     uint8_t kind, assoc, hasver;
+    uint8_t out;                      /* version 4: a file left out (its blocks are not all data sectors) */
 } node;
 
 /* the kinds of a raw track's sectors (version 2) */
@@ -151,6 +168,10 @@ typedef struct {
     size_t capcext;
     char *err;
     size_t errlen;
+    int v4;                           /* version 4: a file whose blocks do not all read is left out, not refused */
+    uint64_t checked;                 /* version 4: the blocks looked at for every file together */
+    uint32_t *left;                   /* version 4: the left-out files' paths, in the name arena */
+    size_t nleft, capleft;
 
     int joliet, rr;                   /* the tree read; whether Rock Ridge names it */
     unsigned skip;                    /* the SP entry's count of bytes to skip at the start of each system use area */
@@ -550,6 +571,51 @@ static int file_extents(st *s, const node *nd, vg_extent *out, uint64_t *cnt, ui
     return VG_OK;
 }
 
+/* Version 4: 1 when every block a file's records name lies within the image and, on a raw track, on a sector with
+ * the sync pattern and a mode byte of 1 or 2; 0 when not (the file is left out); VG_ERR when the blocks looked at for
+ * every file together pass VG_MAX_EXTENTS. Its walk is part_extents', without the cut at the image's end. */
+static int file_whole(st *s, const node *nd)
+{
+    for (uint32_t k = 0; k < nd->nparts; ++k) {
+        const part *p = &s->parts[nd->part + k];
+        uint64_t at = p->at, left = p->len;
+        uint64_t unit = p->fus && p->igs ? (uint64_t)p->fus * SECTOR : left;
+        uint64_t step = unit + (uint64_t)(p->fus ? p->igs : 0) * SECTOR;
+        while (left > 0) {
+            uint64_t n = unit < left ? unit : left;
+            if (at >= s->size || n > s->size - at) return 0;
+            uint64_t first = at / SECTOR, last = (at + n - 1) / SECTOR;
+            s->checked += s->raw ? last - first + 1 : 1;
+            if (s->checked > VG_MAX_EXTENTS) return fail(s, "the files lie on more than %u blocks together", VG_MAX_EXTENTS);
+            if (s->raw)
+                for (uint64_t sec = first; sec <= last; ++sec)
+                    if (sector_kind(s->raw, sec) == K_BAD) return 0;
+            left -= n;
+            at += step;
+        }
+    }
+    return 1;
+}
+
+/* Version 4: the path of folder di's child i (a file left out) kept for the note a refusal gives. */
+static int keep_left_out(st *s, uint32_t di, size_t i)
+{
+    const node *nd = &s->nodes[i];
+    size_t pl = (size_t)s->nodes[di].pathlen + (di ? 1 : 0) + nd->namelen;   /* at most 2 * VG_MAX_PATH + 1 */
+    size_t pos = pl - nd->namelen;
+    memcpy(s->tmp + pos, s->names + nd->name, nd->namelen);
+    for (uint32_t d = di; d != 0; d = s->nodes[d].parent) {
+        s->tmp[--pos] = '/';
+        pos -= s->nodes[d].namelen;
+        memcpy(s->tmp + pos, s->names + s->nodes[d].name, s->nodes[d].namelen);
+    }
+    uint32_t off;
+    if (arena_put(s, s->tmp, pl, &off)) return VG_ERR;
+    if (grow(s, (void **)&s->left, &s->capleft, s->nleft + 1, sizeof *s->left)) return VG_ERR;
+    s->left[s->nleft++] = off;
+    return VG_OK;
+}
+
 /* ---- sorting ---------------------------------------------------------------------------------------------------- */
 
 typedef int (*cmp_fn)(const st *s, uint32_t a, uint32_t b);
@@ -816,6 +882,11 @@ static int read_dir(st *s, uint32_t di)
     for (size_t i = first; i < last; ++i) {
         node *nd = &s->nodes[i];
         if (nd->kind != VG_FILE) continue;
+        if (s->v4) {
+            int w = file_whole(s, nd);
+            if (w < 0) return VG_ERR;
+            if (!w) { nd->out = 1; continue; }
+        }
         uint64_t cnt;
         if (file_extents(s, nd, NULL, &cnt, &nd->size)) return VG_ERR;
         s->extents += cnt;
@@ -824,8 +895,22 @@ static int read_dir(st *s, uint32_t di)
     if (dedup(s, first, last)) return VG_ERR;
     for (size_t i = first; i < last; ++i) {
         size_t pl = (size_t)s->nodes[di].pathlen + (di ? 1 : 0) + s->nodes[i].namelen;
+        if (s->nodes[i].out) continue;   /* version 4: not listed, so not bound by a listed path's length */
         if (pl > VG_MAX_PATH) return fail(s, "a path is longer than %u bytes", VG_MAX_PATH);
         s->nodes[i].pathlen = (uint16_t)pl;
+    }
+    if (s->v4) {
+        /* the left-out files go, after their names took part in making the folder's names unique */
+        size_t w = first;
+        for (size_t i = first; i < last; ++i) {
+            if (s->nodes[i].out) {
+                if (keep_left_out(s, di, i)) return VG_ERR;
+                continue;
+            }
+            s->nodes[w++] = s->nodes[i];
+        }
+        s->nnodes = w;
+        s->nodes[di].nchild = (uint32_t)(w - first);
     }
     return VG_OK;
 }
@@ -915,6 +1000,33 @@ static int load(st *s)
     return VG_OK;
 }
 
+static int cmp_str(const void *a, const void *b) { return strcmp(*(const char *const *)a, *(const char *const *)b); }
+
+/* Version 4, after the tree is read: refused, naming the left-out files, when files were left out and no file or link
+ * remains to list (the rule at the top). */
+static int nothing_left(st *s)
+{
+    if (!s->nleft) return VG_OK;
+    for (size_t i = 0; i < s->nnodes; ++i)
+        if (s->nodes[i].kind != VG_DIR) return VG_OK;
+    const char **p = malloc(s->nleft * sizeof *p);
+    if (!p) return fail(s, "out of memory");
+    for (size_t i = 0; i < s->nleft; ++i) p[i] = s->names + s->left[i];
+    qsort(p, s->nleft, sizeof *p, cmp_str);
+    if (s->err && s->errlen) {
+        int k = snprintf(s->err, s->errlen, "no file could be listed: %zu file%s lie%s on sectors that are not data sectors, or past the image's end:",
+                         s->nleft, s->nleft == 1 ? "" : "s", s->nleft == 1 ? "s" : "");
+        size_t at = k < 0 ? 0 : (size_t)k;
+        for (size_t i = 0; i < s->nleft && at + 1 < s->errlen; ++i) {
+            k = snprintf(s->err + at, s->errlen - at, "%s \"%s\"", i ? "," : "", p[i]);
+            if (k < 0) break;
+            at += (size_t)k;
+        }
+    }
+    free(p);
+    return VG_ERR;
+}
+
 /* ---- giving the members ----------------------------------------------------------------------------------------- */
 
 typedef struct { size_t begin, end, pos, prefix; } frame;
@@ -991,8 +1103,8 @@ out:
     return rc;
 }
 
-/* The listing of an image as cooked (c), or as the raw track behind it (raw, version 2). */
-static int list_image(const vg_reader *c, rawmap *raw, vg_member_fn fn, void *user, char *err, size_t errlen)
+/* The listing of an image as cooked (c), or as the raw track behind it (raw, version 2); v4: version 4's rule. */
+static int list_image(const vg_reader *c, rawmap *raw, int v4, vg_member_fn fn, void *user, char *err, size_t errlen)
 {
     st *s = calloc(1, sizeof *s);
     if (!s) {
@@ -1002,12 +1114,14 @@ static int list_image(const vg_reader *c, rawmap *raw, vg_member_fn fn, void *us
     s->r = c;
     s->size = c->size;
     s->raw = raw;
+    s->v4 = v4;
     s->err = err;
     s->errlen = errlen;
     s->nm = malloc(VG_MAX_PATH + 1);
     s->sl = malloc(2 * VG_MAX_PATH);
     s->tmp = malloc(TMP_BYTES);
     int rc = s->nm && s->sl && s->tmp ? load(s) : fail(s, "out of memory");
+    if (rc == VG_OK && s->v4) rc = nothing_left(s);
     if (rc == VG_OK) rc = emit(s, fn, user);
     free(s->cext);
     free(s->nodes);
@@ -1020,13 +1134,14 @@ static int list_image(const vg_reader *c, rawmap *raw, vg_member_fn fn, void *us
     free(s->idx);
     free(s->idx2);
     free(s->ext);
+    free(s->left);
     free(s);
     return rc;
 }
 
 static int iso_list(const vg_reader *c, vg_member_fn fn, void *user, char *err, size_t errlen)
 {
-    return list_image(c, NULL, fn, user, err, errlen);
+    return list_image(c, NULL, 0, fn, user, err, errlen);
 }
 
 /* versions 2 and 3: as cooked when the image is one, else as a raw track of the given stride (0: none) */
@@ -1041,18 +1156,18 @@ static int recognise_raw(const vg_reader *c, uint32_t stride)
     return scan_descriptors(&cooked, &pvd, &svd);
 }
 
-static int list_raw(const vg_reader *c, uint32_t stride, vg_member_fn fn, void *user, char *err, size_t errlen)
+static int list_raw(const vg_reader *c, uint32_t stride, int v4, vg_member_fn fn, void *user, char *err, size_t errlen)
 {
     uint32_t pvd, svd;
     uint64_t nsec;
-    if (scan_descriptors(c, &pvd, &svd) || !stride || !raw_track(c, stride, &nsec)) return list_image(c, NULL, fn, user, err, errlen);
+    if (scan_descriptors(c, &pvd, &svd) || !stride || !raw_track(c, stride, &nsec)) return list_image(c, NULL, v4, fn, user, err, errlen);
     rawmap m = { c, stride, nsec, calloc((size_t)nsec, 1) };
     if (!m.kinds) {
         if (err && errlen) snprintf(err, errlen, "out of memory");
         return VG_ERR;
     }
     vg_reader cooked = { &m, nsec * SECTOR, cooked_read };
-    int rc = list_image(&cooked, &m, fn, user, err, errlen);
+    int rc = list_image(&cooked, &m, v4, fn, user, err, errlen);
     free(m.kinds);
     return rc;
 }
@@ -1061,7 +1176,7 @@ static int iso_recognise2(const vg_reader *c) { return recognise_raw(c, RAW_SECT
 
 static int iso_list2(const vg_reader *c, vg_member_fn fn, void *user, char *err, size_t errlen)
 {
-    return list_raw(c, RAW_SECTOR, fn, user, err, errlen);
+    return list_raw(c, RAW_SECTOR, 0, fn, user, err, errlen);
 }
 
 /* Version 3's stride: 2352 or 2448, by where the sync pattern comes again after byte 0; 0 when it says neither or both. */
@@ -1079,7 +1194,12 @@ static int iso_recognise3(const vg_reader *c) { return recognise_raw(c, raw_stri
 
 static int iso_list3(const vg_reader *c, vg_member_fn fn, void *user, char *err, size_t errlen)
 {
-    return list_raw(c, raw_stride(c), fn, user, err, errlen);
+    return list_raw(c, raw_stride(c), 0, fn, user, err, errlen);
+}
+
+static int iso_list4(const vg_reader *c, vg_member_fn fn, void *user, char *err, size_t errlen)
+{
+    return list_raw(c, raw_stride(c), 1, fn, user, err, errlen);
 }
 
 const vg_plugin vg_plugin_iso9660 = {
@@ -1122,6 +1242,23 @@ const vg_plugin vg_plugin_iso9660v3 = {
     "files as 2336-byte sectors)",
     iso_recognise3,
     iso_list3,
+    NULL,
+    NULL,
+    NULL,
+    NULL,
+    NULL,
+    0, NULL, NULL, NULL, NULL   /* no side inputs */
+};
+
+const vg_plugin vg_plugin_iso9660v4 = {
+    VG_PLUGIN_ABI,
+    "ISO9660",
+    4,
+    "ISO 9660 file system (levels 1 to 3, multi-extent and interleaved files), with Rock Ridge and Joliet names, in a "
+    "cooked image or a raw CD track of 2352-byte sectors or 2448 with subchannel (Mode 1, Mode 2 Form 1, and Form 2 "
+    "files as 2336-byte sectors); a file on sectors that are not data sectors, or past the image's end, left out",
+    iso_recognise3,
+    iso_list4,
     NULL,
     NULL,
     NULL,
