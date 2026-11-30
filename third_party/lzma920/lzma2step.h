@@ -14,6 +14,10 @@ typedef size_t (*Lzma2StepRead)(void *arg, uint64_t off, uint8_t *buf, size_t n)
  * hash bytes (2..4), single-threaded, as Lzma2Enc_Encode with one block thread. NULL: settings the SDK refuses. */
 Lzma2Step *Lzma2StepNew(uint32_t dict, int lc, int lp, int pb, int fb, int algo, int bt, int hashBytes,
                         Lzma2StepRead read, void *arg, uint64_t size);
+/* The same with the SDK's match finder of mfThreads threads (1, or 2: LzFindMt, as 7-Zip and Inno Setup run it with two
+ * threads per encoder; here on one thread, seqmt/lzfindmt_seq.c, with the threaded finder's matches). */
+Lzma2Step *Lzma2StepNew2(uint32_t dict, int lc, int lp, int pb, int fb, int algo, int bt, int hashBytes, int mfThreads,
+                         Lzma2StepRead read, void *arg, uint64_t size);
 /* The next sub-block's bytes (one LZMA chunk, or copy chunks), or at the end the stream's 0x00 end byte (*end = 1).
  * 0: ok; nonzero: the SDK's error. *out stays valid until the next call. */
 int Lzma2StepNext(Lzma2Step *s, const uint8_t **out, size_t *n, int *end);

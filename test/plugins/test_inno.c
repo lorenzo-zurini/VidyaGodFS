@@ -1,0 +1,748 @@
+/* test_inno.c - the INNO and INNOEXE plugins' tests.
+ *
+ * Without arguments: synthetic installers built here from the format (a minimal PE setup program whose RCDATA #11111 is
+ * the loader table, a 5.6.2 setup header in stored blocks, data entries, and data: stored chunks, LZMA2 chunks made by
+ * the LZMA SDK 9.20 with the settings Inno 5.5 and 5.6.2 use and with settings no Inno uses, zlib chunks, x86 CALL
+ * filtered files, a chunk across a slice boundary, Inno's 2-byte LZMA2 trailers and odd gaps), each decoded, listed and
+ * encoded again whole and at random ranges; then refusals, and a fuzz loop over damaged copies.
+ *
+ * With arguments: real installers, read only.
+ *   vgfs_ptest_inno exe SETUP.EXE                      a setup program that holds its data (INNOEXE)
+ *   vgfs_ptest_inno slices SETUP.EXE SLICE1 [SLICE2…]  a setup program and its slices, joined (INNO)
+ * optionally followed by "dump DIR" (every member's bytes written under DIR, for a comparison with innoextract) and
+ * "work DIR" (where the content and record are written; default: the current folder), or "list" (only list: every
+ * member's path and size on stdout), or "maxrecord N" (the record must be at most N bytes).
+ */
+#include "ptest.h"
+#include "lzma2step.h"
+
+#include <zlib.h>
+
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <sys/types.h>
+#include <time.h>
+#include <unistd.h>
+
+extern const vg_plugin vg_plugin_inno, vg_plugin_innoexe;
+
+/* ------------------------------------------------------------------------------------------------------------------ */
+/* building blocks                                                                                                      */
+
+static void put8(ptest_buf *b, unsigned v) { unsigned char c = (unsigned char)v; ptest_buf_write(b, &c, 1); }
+static void put16(ptest_buf *b, unsigned v) { put8(b, v & 255); put8(b, (v >> 8) & 255); }
+static void put32(ptest_buf *b, uint32_t v) { put16(b, v & 0xffff); put16(b, v >> 16); }
+static void put64(ptest_buf *b, uint64_t v) { put32(b, (uint32_t)v); put32(b, (uint32_t)(v >> 32)); }
+static void putn(ptest_buf *b, const void *p, size_t n) { if (n) ptest_buf_write(b, p, n); }
+static void w32(unsigned char *p, uint32_t v) { p[0] = (unsigned char)v; p[1] = (unsigned char)(v >> 8); p[2] = (unsigned char)(v >> 16); p[3] = (unsigned char)(v >> 24); }
+
+static uint64_t rng = 88172645463325252ull;
+static uint32_t rnd(void) { rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17; return (uint32_t)(rng >> 11); }
+
+/* Inno's x86 CALL filter, as Inno's compiler applies it (one 64 KiB block at a time from the file's start) */
+static void ref_filter(unsigned char *p, size_t n)
+{
+    for (size_t bs = 0; bs < n; bs += 65536) {
+        size_t bl = n - bs < 65536 ? n - bs : 65536;
+        unsigned char *q = p + bs;
+        if (bl < 5) continue;
+        for (size_t i = 0; i < bl - 4;) {
+            unsigned char b = q[i++];
+            if (b != 0xE8 && b != 0xE9) continue;
+            if (q[i + 3] == 0 || q[i + 3] == 0xFF) {
+                uint32_t addr = (uint32_t)(bs + i + 4) & 0xFFFFFF;
+                uint32_t rel = q[i] | q[i + 1] << 8 | (uint32_t)q[i + 2] << 16;
+                if (rel & 0x800000) q[i + 3] = (unsigned char)~q[i + 3];
+                rel += addr;
+                q[i] = (unsigned char)rel; q[i + 1] = (unsigned char)(rel >> 8); q[i + 2] = (unsigned char)(rel >> 16);
+            }
+            i += 4;
+        }
+    }
+}
+
+/* SHA-1 (the test's own, against the plugin's check) */
+static uint32_t rol(uint32_t x, int s) { return x << s | x >> (32 - s); }
+static void sha1(const unsigned char *m, size_t n, unsigned char out[20])
+{
+    uint32_t h[5] = { 0x67452301, 0xEFCDAB89, 0x98BADCFE, 0x10325476, 0xC3D2E1F0 };
+    size_t total = ((n + 9 + 63) / 64) * 64;
+    unsigned char *b = calloc(total, 1);
+    memcpy(b, m, n); b[n] = 0x80;
+    uint64_t bits = (uint64_t)n * 8;
+    for (int i = 0; i < 8; i++) b[total - 1 - i] = (unsigned char)(bits >> (8 * i));
+    for (size_t o = 0; o < total; o += 64) {
+        uint32_t w[80], a = h[0], bb = h[1], c = h[2], d = h[3], e = h[4];
+        for (int i = 0; i < 16; i++) w[i] = (uint32_t)b[o + 4 * i] << 24 | (uint32_t)b[o + 4 * i + 1] << 16 | (uint32_t)b[o + 4 * i + 2] << 8 | b[o + 4 * i + 3];
+        for (int i = 16; i < 80; i++) w[i] = rol(w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16], 1);
+        for (int i = 0; i < 80; i++) {
+            uint32_t f = i < 20 ? (bb & c) | (~bb & d) : i < 40 ? bb ^ c ^ d : i < 60 ? (bb & c) | (bb & d) | (c & d) : bb ^ c ^ d;
+            uint32_t k = i < 20 ? 0x5A827999 : i < 40 ? 0x6ED9EBA1 : i < 60 ? 0x8F1BBCDC : 0xCA62C1D6;
+            uint32_t t = rol(a, 5) + f + e + k + w[i];
+            e = d; d = c; c = rol(bb, 30); bb = a; a = t;
+        }
+        h[0] += a; h[1] += bb; h[2] += c; h[3] += d; h[4] += e;
+    }
+    free(b);
+    for (int i = 0; i < 5; i++) { out[4 * i] = (unsigned char)(h[i] >> 24); out[4 * i + 1] = (unsigned char)(h[i] >> 16); out[4 * i + 2] = (unsigned char)(h[i] >> 8); out[4 * i + 3] = (unsigned char)h[i]; }
+}
+
+/* an LZMA2 chunk's bytes (property byte + stream) made by the LZMA SDK 9.20 */
+typedef struct memin { const unsigned char *p; size_t n; } memin;
+static size_t memin_read(void *a, uint64_t off, uint8_t *b, size_t n) { memin *m = a; if (off >= m->n) return 0; if (n > m->n - off) n = m->n - off; memcpy(b, m->p + off, n); return n; }
+/* block: the input cut into blocks of that many bytes, each from a reset dictionary (the SDK's block threads) */
+static void lzma2_chunk(ptest_buf *out, const unsigned char *p, size_t n, unsigned prop, int fb, int algo, int bt, size_t block, int mft)
+{
+    uint32_t dict = (2u | (prop & 1)) << (prop / 2 + 11);
+    put8(out, prop);
+    size_t at = 0;
+    do {
+        size_t k = block && n - at > block ? block : n - at;
+        memin m = { p + at, k };
+        Lzma2Step *s = Lzma2StepNew2(dict, 3, 0, 2, fb, algo, bt, 4, mft, memin_read, &m, k);
+        for (;;) { const uint8_t *o; size_t q; int end; if (Lzma2StepNext(s, &o, &q, &end)) abort(); if (end) break; putn(out, o, q); }
+        Lzma2StepFree(s);
+        at += k;
+    } while (at < n);
+    put8(out, 0);
+}
+static void zlib_chunk(ptest_buf *out, const unsigned char *p, size_t n, int level)
+{
+    uLongf cap = compressBound(n) + 64;
+    unsigned char *z = malloc(cap);
+    z_stream s; memset(&s, 0, sizeof s);
+    deflateInit2(&s, level, Z_DEFLATED, 15, 8, Z_DEFAULT_STRATEGY);
+    s.next_in = (unsigned char *)p; s.avail_in = (uInt)n; s.next_out = z; s.avail_out = (uInt)cap;
+    deflate(&s, Z_FINISH);
+    putn(out, z, cap - s.avail_out);
+    deflateEnd(&s);
+    free(z);
+}
+
+/* ------------------------------------------------------------------------------------------------------------------ */
+/* a synthetic installer                                                                                                */
+
+enum { K_STORED, K_LZMA2_55, K_LZMA2_562, K_LZMA2_ODD, K_ZLIB, K_LZMA2_557 };
+
+typedef struct sfile { const char *dest; int data; } sfile;      /* a file entry: its destination, its data entry */
+typedef struct sdata {
+    unsigned char *bytes; size_t n;    /* the file as installed */
+    int kind, filter;
+    int gap;                           /* bytes after its chunk: 0 none, 1 Inno's LZMA2 trailer, 2 odd bytes */
+} sdata;
+
+/* structured damage (the fuzz): bytes of the setup header's blocks and of the loader table changed BEFORE their CRCs
+ * are made, so the parser meets them */
+static int g_damage_h, g_damage_table;
+
+typedef struct inst {
+    ptest_buf exe, data;               /* the setup program; the data (one run: INNOEXE's, or the slices joined) */
+    int sliced;
+} inst;
+
+static void put_ustr(ptest_buf *b, const char *s)
+{
+    size_t n = strlen(s);
+    put32(b, (uint32_t)(2 * n));
+    for (size_t i = 0; i < n; i++) put16(b, (unsigned char)s[i]);
+}
+
+static void put_block(ptest_buf *b, const unsigned char *p, size_t n)
+{
+    /* a setup block, stored: header CRC, stored size, "not compressed", then 4096-byte pieces with their CRCs */
+    size_t stored = n + 4 * ((n + 4095) / 4096);
+    unsigned char h[9];
+    w32(h + 4, (uint32_t)stored); h[8] = 0;
+    w32(h, (uint32_t)crc32(0, h + 4, 5));
+    putn(b, h, 9);
+    for (size_t o = 0; o < n; o += 4096) {
+        size_t k = n - o < 4096 ? n - o : 4096;
+        put32(b, (uint32_t)crc32(0, p + o, (uInt)k));
+        putn(b, p + o, k);
+    }
+}
+
+/* the minimal PE setup program: its loader table in RCDATA #11111 at file offset 0x200 + 0x58 */
+static void put_pe(ptest_buf *b, unsigned char table[44])
+{
+    unsigned char h[0x400];
+    memset(h, 0, sizeof h);
+    h[0] = 'M'; h[1] = 'Z'; w32(h + 0x3c, 0x40);
+    memcpy(h + 0x40, "PE\0\0", 4);
+    h[0x44] = 0x4c; h[0x45] = 0x01; h[0x46] = 1;            /* i386, one section */
+    h[0x54] = 224;                                           /* SizeOfOptionalHeader */
+    unsigned char *o = h + 0x58;
+    o[0] = 0x0b; o[1] = 0x01; w32(o + 92, 16);
+    w32(o + 96 + 16, 0x1000); w32(o + 96 + 20, 0x84);      /* the resource directory */
+    unsigned char *s = h + 0x58 + 224;
+    memcpy(s, ".rsrc", 5); w32(s + 8, 0x100); w32(s + 12, 0x1000); w32(s + 16, 0x200); w32(s + 20, 0x200);
+    unsigned char *r = h + 0x200;
+    r[14] = 1; w32(r + 16, 10); w32(r + 20, 0x80000018u);
+    r[0x18 + 14] = 1; w32(r + 0x18 + 16, 11111); w32(r + 0x18 + 20, 0x80000030u);
+    r[0x30 + 14] = 1; w32(r + 0x30 + 16, 0); w32(r + 0x30 + 20, 0x48);
+    w32(r + 0x48, 0x1058); w32(r + 0x4c, 44);
+    memcpy(r + 0x58, table, 44);
+    putn(b, h, sizeof h);
+}
+
+/* An installer of these files and data entries. sliced: the data in slices of at most slice_max bytes each (a chunk may
+ * run across them); otherwise in the setup program. comp: the setup's compression (4 LZMA2, 1 zlib). */
+static void build(inst *I, const sfile *F, int nf, const sdata *Dt, int nd, int sliced, size_t slice_max, int comp, const char *version)
+{
+    memset(I, 0, sizeof *I);
+    I->sliced = sliced;
+    /* the data stream (chunks and gaps), and where each chunk is */
+    ptest_buf ds = { 0 };
+    uint64_t *dpos = calloc(nd, sizeof *dpos), *csz = calloc(nd, sizeof *csz);
+    for (int i = 0; i < nd; i++) {
+        unsigned char *t = malloc(Dt[i].n ? Dt[i].n : 1);
+        memcpy(t, Dt[i].bytes, Dt[i].n);
+        if (Dt[i].filter) ref_filter(t, Dt[i].n);
+        ptest_buf c = { 0 };
+        unsigned prop = 0;
+        switch (Dt[i].kind) {
+        case K_STORED: putn(&c, t, Dt[i].n); break;
+        case K_LZMA2_55: prop = 22; lzma2_chunk(&c, t, Dt[i].n, prop, 64, 1, 1, 0, 1); break;
+        case K_LZMA2_562: prop = 12; lzma2_chunk(&c, t, Dt[i].n, prop, 5, 1, 1, 0, 1); break;
+        case K_LZMA2_557: prop = 12; lzma2_chunk(&c, t, Dt[i].n, prop, 5, 1, 1, 1u << 20, 2); break;
+        case K_LZMA2_ODD: prop = 16; lzma2_chunk(&c, t, Dt[i].n, prop, 100, 1, 1, 0, 1); break;
+        case K_ZLIB: zlib_chunk(&c, t, Dt[i].n, 6); break;
+        }
+        dpos[i] = ds.n; csz[i] = c.n;
+        putn(&ds, "zlb\x1a", 4); putn(&ds, c.p, c.n);
+        if (Dt[i].gap == 1) { put8(&ds, prop); put8(&ds, 0); }
+        if (Dt[i].gap == 2) for (int k = 0; k < 7; k++) put8(&ds, rnd() & 255);
+        free(c.p); free(t);
+    }
+    /* slices: each its header and up to slice_max - 12 data bytes */
+    uint64_t *sbase = NULL; int ns = 0;
+    if (sliced) {
+        size_t body = slice_max - 12;
+        ns = (int)((ds.n + body - 1) / body);
+        sbase = calloc(ns, sizeof *sbase);
+        for (int k = 0; k < ns; k++) {
+            size_t a = (size_t)k * body, n = ds.n - a < body ? ds.n - a : body;
+            sbase[k] = a;
+            putn(&I->data, "idska32\x1a", 8); put32(&I->data, (uint32_t)(n + 12)); putn(&I->data, ds.p + a, n);
+        }
+    } else putn(&I->data, ds.p, ds.n);
+    /* the setup header's first block: strings, counts, the fixed fields, the file entries */
+    ptest_buf h1 = { 0 }, h2 = { 0 };
+    for (int i = 0; i < 34; i++) put32(&h1, 0);
+    uint32_t cnt[16] = { 0 };
+    cnt[7] = (uint32_t)nf; cnt[8] = (uint32_t)nd;
+    for (int i = 0; i < 16; i++) put32(&h1, cnt[i]);
+    unsigned char fx[93];
+    memset(fx, 0, sizeof fx);
+    fx[20 + 54] = (unsigned char)comp;
+    putn(&h1, fx, sizeof fx);
+    for (int i = 0; i < nf; i++) {
+        for (int j = 0; j < 10; j++) { if (j == 1) put_ustr(&h1, F[i].dest); else put32(&h1, 0); }
+        unsigned char q[43]; memset(q, 0, sizeof q);
+        w32(q + 20, F[i].data < 0 ? 0xFFFFFFFFu : (uint32_t)F[i].data);
+        putn(&h1, q, sizeof q);
+    }
+    for (int i = 0; i < nd; i++) {
+        uint32_t first = 0, last = 0, start = (uint32_t)dpos[i];
+        if (sliced) {
+            size_t body = slice_max - 12;
+            first = (uint32_t)(dpos[i] / body); start = (uint32_t)(dpos[i] - sbase[first] + 12);
+            uint64_t end = dpos[i] + 4 + csz[i];
+            last = (uint32_t)((end - 1) / body);
+        }
+        put32(&h2, first); put32(&h2, last); put32(&h2, start);
+        put64(&h2, 0); put64(&h2, Dt[i].n); put64(&h2, csz[i]);
+        unsigned char d[20]; sha1(Dt[i].bytes, Dt[i].n, d); putn(&h2, d, 20);
+        put64(&h2, 0); put32(&h2, 0); put32(&h2, 0);
+        put16(&h2, (Dt[i].kind != K_STORED ? 0x80 : 0) | (Dt[i].filter ? 0x10 : 0) | 0x02);
+    }
+    for (int k = 0; k < g_damage_h; k++) {
+        ptest_buf *B = rnd() % 3 ? &h1 : &h2;
+        if (!B->n) continue;
+        size_t at = rnd() % 4 == 0 ? (size_t)(rnd() % (B->n < 600 ? B->n : 600)) : (size_t)(rnd() % B->n);
+        if (B == &h1 && rnd() % 2) at = 34 * 4 + rnd() % 64;                     /* the entry counts */
+        B->p[at] = rnd() % 3 ? (unsigned char)(B->p[at] ^ (1u << (rnd() % 8))) : (unsigned char)rnd();
+    }
+    ptest_buf hdr = { 0 };
+    char id[64]; memset(id, 0, sizeof id); memcpy(id, version, strlen(version));
+    putn(&hdr, id, 64);
+    put_block(&hdr, h1.p, h1.n);
+    put_block(&hdr, h2.p, h2.n);
+    /* the setup program: the PE, then (INNOEXE) the data, then the setup header */
+    unsigned char table[44];
+    memcpy(table, "rDlPtS\xcd\xe6\xd7\x7b\x0b\x2a", 12);
+    w32(table + 12, 1);
+    const uint32_t off1 = sliced ? 0 : 0x400, off0 = sliced ? 0x400 : (uint32_t)(0x400 + I->data.n);
+    const uint32_t total = off0 + (uint32_t)hdr.n + 100;
+    w32(table + 16, total); w32(table + 20, off0 + (uint32_t)hdr.n); w32(table + 24, 100); w32(table + 28, 0);
+    w32(table + 32, off0); w32(table + 36, off1);
+    for (int k = 0; k < g_damage_table; k++) table[16 + rnd() % 24] ^= (unsigned char)(1u << (rnd() % 8));
+    w32(table + 40, (uint32_t)crc32(0, table, 40));
+    put_pe(&I->exe, table);
+    if (!sliced) putn(&I->exe, I->data.p, I->data.n);
+    putn(&I->exe, hdr.p, hdr.n);
+    for (int i = 0; i < 100; i++) put8(&I->exe, i);    /* "setup.e32" */
+    for (int i = 0; i < 37; i++) put8(&I->exe, 0xAA);  /* bytes past TotalSize (a signature) */
+    free(ds.p); free(h1.p); free(h2.p); free(hdr.p); free(dpos); free(csz); free(sbase);
+}
+
+/* ------------------------------------------------------------------------------------------------------------------ */
+/* running a plugin over an installer in memory                                                                         */
+
+typedef struct lst { int n, files; char paths[64][256]; uint64_t at[64], size[64]; int kind[64]; } lst;
+static int lst_fn(void *u, const vg_member *m)
+{
+    lst *L = u;
+    if (L->n < 64) {
+        snprintf(L->paths[L->n], 256, "%s", m->path);
+        L->kind[L->n] = (int)m->kind; L->size[L->n] = m->size; L->at[L->n] = m->nextents ? m->extents[0].at : 0;
+    }
+    if (m->kind == VG_FILE) L->files++;
+    L->n++;
+    return VG_OK;
+}
+static int lst_find(const lst *L, const char *p) { for (int i = 0; i < L->n && i < 64; i++) if (strcmp(L->paths[i], p) == 0) return i; return -1; }
+
+typedef struct run { ptest_buf content, record; lst L; char err[512]; int rc; } run;
+
+static const vg_plugin *plug(const inst *I) { return I->sliced ? &vg_plugin_inno : &vg_plugin_innoexe; }
+static const unsigned char *cont_p(const inst *I) { return I->sliced ? I->data.p : I->exe.p; }
+static size_t cont_n(const inst *I) { return I->sliced ? I->data.n : I->exe.n; }
+
+static int do_decode(const inst *I, run *R)
+{
+    memset(R, 0, sizeof *R);
+    const vg_plugin *P = plug(I);
+    ptest_mem mc, ms;
+    vg_reader c = ptest_reader(&mc, cont_p(I), cont_n(I)), s = ptest_reader(&ms, I->exe.p, I->exe.n);
+    vg_writer wc = ptest_writer(&R->content), wr = ptest_writer(&R->record);
+    R->rc = P->nsides ? P->decode_sides(&c, &s, &wc, &wr, R->err, sizeof R->err) : P->decode(&c, &wc, &wr, R->err, sizeof R->err);
+    if (R->rc == VG_OK) {
+        int lr = P->nsides ? P->list_sides(&c, &s, lst_fn, &R->L, R->err, sizeof R->err) : P->list(&c, lst_fn, &R->L, R->err, sizeof R->err);
+        if (lr != VG_OK) R->rc = lr;
+    }
+    return R->rc;
+}
+
+/* the container encoded again: whole, then at random ranges with one encoder, then a few with fresh encoders */
+static int check_encode(const inst *I, run *R)
+{
+    const vg_plugin *P = plug(I);
+    ptest_mem mc, mr, ms;
+    vg_reader c = ptest_reader(&mc, R->content.p, R->content.n), r = ptest_reader(&mr, R->record.p, R->record.n), s = ptest_reader(&ms, I->exe.p, I->exe.n);
+    char err[256];
+    uint64_t size = P->nsides ? P->encoded_size_sides(&c, &r, &s, err, sizeof err) : P->encoded_size(&c, &r, err, sizeof err);
+    if (size != cont_n(I)) { fprintf(stderr, "  encoded size %llu, container %zu (%s)\n", (unsigned long long)size, cont_n(I), err); return 0; }
+    void *E = P->nsides ? P->encoder_open_sides(&c, &r, &s, err, sizeof err) : P->encoder_open(&c, &r, err, sizeof err);
+    if (!E) { fprintf(stderr, "  encoder_open: %s\n", err); return 0; }
+    unsigned char *o = malloc(size + 1);
+    int ok = P->encode(E, 0, o, size, err, sizeof err) == VG_OK && memcmp(o, cont_p(I), size) == 0;
+    if (!ok) fprintf(stderr, "  whole encode differs (%s)\n", err);
+    for (int t = 0; ok && t < 300; t++) {
+        uint64_t a = rnd() % size, n = 1 + rnd() % (t % 3 == 0 ? 70000 : 300);
+        if (n > size - a) n = size - a;
+        if (P->encode(E, a, o, n, err, sizeof err) != VG_OK || memcmp(o, cont_p(I) + a, n) != 0) { fprintf(stderr, "  range [%llu,+%llu) differs (%s)\n", (unsigned long long)a, (unsigned long long)n, err); ok = 0; }
+    }
+    if (ok && P->encode(E, size, o, 1, err, sizeof err) == VG_OK) { fprintf(stderr, "  a read past the end was served\n"); ok = 0; }
+    P->encoder_close(E);
+    free(o);
+    return ok;
+}
+
+static int member_is(const run *R, const char *path, const unsigned char *bytes, size_t n)
+{
+    int i = lst_find(&R->L, path);
+    if (i < 0) { fprintf(stderr, "  no member %s\n", path); return 0; }
+    if (R->L.kind[i] != VG_FILE || R->L.size[i] != n || R->L.at[i] + n > R->content.n) { fprintf(stderr, "  member %s is not its file\n", path); return 0; }
+    return memcmp(R->content.p + R->L.at[i], bytes, n) == 0;
+}
+
+/* ------------------------------------------------------------------------------------------------------------------ */
+/* synthetic data                                                                                                       */
+
+static unsigned char *text(size_t n)
+{
+    static const char *w[] = { "the ", "data ", "of ", "an ", "installer ", "is ", "made ", "again ", "bit ", "for ", "\r\n" };
+    unsigned char *p = malloc(n + 16); size_t o = 0;
+    while (o < n) { const char *s = w[rnd() % 11]; size_t k = strlen(s); memcpy(p + o, s, k); o += k; }
+    return p;
+}
+/* code-like bytes: many E8/E9 with near and far operands, and E8/E9 near the ends of 64 KiB blocks */
+static unsigned char *code(size_t n)
+{
+    unsigned char *p = malloc(n + 16);
+    for (size_t i = 0; i < n; i++) p[i] = (unsigned char)(rnd() % 7 == 0 ? 0x90 : rnd() & 0x3f);
+    for (size_t i = 0; i + 5 < n; i += 3 + rnd() % 23) {
+        p[i] = rnd() & 1 ? 0xE8 : 0xE9;
+        uint32_t rel = rnd() % 5 == 0 ? (uint32_t)-(int32_t)(rnd() % 100000) : rnd() % 0x900000;
+        if (rnd() % 9 == 0) rel = rnd();
+        w32(p + i + 1, rel);
+    }
+    for (size_t b = 65536; b < n; b += 65536) for (int k = 1; k <= 6 && b >= (size_t)k; k++) p[b - k] = 0xE8;
+    /* long repeats, as real code has (matches past 64 bytes, so the encoder's fast bytes matter) */
+    for (size_t i = 4096; i + 1200 < n; i += 2000 + rnd() % 3000) {
+        size_t len = 80 + rnd() % 900, from = rnd() % (i - len < 4096 ? 1 : i - len);
+        memmove(p + i, p + from, len);
+    }
+    return p;
+}
+static unsigned char *noise(size_t n) { unsigned char *p = malloc(n + 1); for (size_t i = 0; i < n; i++) p[i] = (unsigned char)rnd(); return p; }
+
+/* the files of a synthetic installer: every kind of chunk and gap */
+static int synth(sfile *F, sdata *D, int zlib)
+{
+    int nd = 0;
+    D[nd++] = (sdata){ text(5000), 5000, K_STORED, 0, 0 };                         /* 0 readme */
+    D[nd++] = (sdata){ code(300000), 300000, zlib ? K_ZLIB : K_LZMA2_55, 1, zlib ? 0 : 1 };   /* 1 game.exe: filtered */
+    D[nd++] = (sdata){ text(700000), 700000, zlib ? K_ZLIB : K_LZMA2_562, 0, zlib ? 0 : 1 };  /* 2 a 5.6.2 chunk */
+    D[nd++] = (sdata){ code(70000), 70000, K_STORED, 1, 2 };                       /* 3 a stored filtered file, odd gap */
+    D[nd++] = (sdata){ malloc(1), 0, K_STORED, 0, 0 };                              /* 4 an empty file */
+    D[nd++] = (sdata){ text(90000), 90000, zlib ? K_ZLIB : K_LZMA2_ODD, 0, 0 };    /* 5 settings no Inno uses */
+    D[nd++] = (sdata){ noise(40000), 40000, zlib ? K_ZLIB : K_LZMA2_55, 0, zlib ? 2 : 1 };   /* 6 incompressible */
+    D[nd++] = (sdata){ code(2500000), 2500000, zlib ? K_ZLIB : K_LZMA2_557, 1, 1 };         /* 7 SDK blocks of 1 MiB, two-thread finder */
+    int nf = 0;
+    F[nf++] = (sfile){ "{app}\\readme.txt", 0 };
+    F[nf++] = (sfile){ "{app}\\bin\\game.exe", 1 };
+    F[nf++] = (sfile){ "{app}\\data\\big.dat", 2 };
+    F[nf++] = (sfile){ "{app}\\bin\\stored.dll", 3 };
+    F[nf++] = (sfile){ "{app}\\empty.txt", 4 };
+    F[nf++] = (sfile){ "{app}\\data\\odd.dat", 5 };
+    F[nf++] = (sfile){ "{app}\\data\\noise.bin", 6 };
+    F[nf++] = (sfile){ "{app}\\bin\\blocks.dll", 7 };
+    F[nf++] = (sfile){ "{tmp}\\readme.txt", 0 };                   /* a second destination of data entry 0 */
+    F[nf++] = (sfile){ "{app}\\readme.txt", 0 };                   /* the very same again: one member */
+    F[nf++] = (sfile){ "{app}\\readme.txt", 5 };                   /* the same path, other data: "~2" */
+    F[nf++] = (sfile){ "{app}\\.\\x\\..\\y\\\\z.txt", 3 };          /* "." dropped, ".." kept as text, an empty part */
+    F[nf++] = (sfile){ "", -1 };                                    /* the uninstaller: no data entry */
+    return nf * 100 + nd;
+}
+
+static void test_synthetic(int sliced, int zlib)
+{
+    sfile F[16]; sdata D[16];
+    int k = synth(F, D, zlib), nf = k / 100, nd = k % 100;
+    inst I;
+    build(&I, F, nf, D, nd, sliced, sliced ? 250000 : 0, zlib ? 1 : 4, "Inno Setup Setup Data (5.6.2) (u)");
+    fprintf(stderr, "synthetic %s, %s: container %zu bytes%s\n", sliced ? "INNO (slices)" : "INNOEXE", zlib ? "zlib" : "LZMA2", cont_n(&I), sliced ? "" : "");
+    CHECK(plug(&I)->recognise(&(vg_reader){ &(ptest_mem){ cont_p(&I) }, cont_n(&I), ptest_mem_read }) == 1);
+    CHECK((sliced ? &vg_plugin_innoexe : &vg_plugin_inno)->recognise(&(vg_reader){ &(ptest_mem){ cont_p(&I) }, cont_n(&I), ptest_mem_read }) == 0);
+    run R;
+    int rc = do_decode(&I, &R);
+    if (rc) fprintf(stderr, "  decode: %s\n", R.err);
+    CHECK(rc == VG_OK);
+    if (rc == VG_OK) {
+        fprintf(stderr, "  content %zu, record %zu bytes, %d members\n", R.content.n, R.record.n, R.L.n);
+        CHECK(member_is(&R, "{app}/readme.txt", D[0].bytes, D[0].n));
+        CHECK(member_is(&R, "{tmp}/readme.txt", D[0].bytes, D[0].n));
+        CHECK(member_is(&R, "{app}/bin/game.exe", D[1].bytes, D[1].n));
+        CHECK(member_is(&R, "{app}/data/big.dat", D[2].bytes, D[2].n));
+        CHECK(member_is(&R, "{app}/bin/stored.dll", D[3].bytes, D[3].n));
+        CHECK(member_is(&R, "{app}/empty.txt", D[4].bytes, 0));
+        CHECK(member_is(&R, "{app}/data/odd.dat", D[5].bytes, D[5].n));
+        CHECK(member_is(&R, "{app}/readme.txt~2", D[5].bytes, D[5].n));
+        CHECK(member_is(&R, "{app}/data/noise.bin", D[6].bytes, D[6].n));
+        CHECK(member_is(&R, "{app}/bin/blocks.dll", D[7].bytes, D[7].n));
+        CHECK(member_is(&R, "{app}/x/%2E%2E/y/z.txt", D[3].bytes, D[3].n));
+        CHECK(lst_find(&R.L, "{app}") >= 0 && R.L.kind[lst_find(&R.L, "{app}")] == VG_DIR);
+        CHECK(lst_find(&R.L, "{app}/bin") >= 0 && lst_find(&R.L, "{tmp}") >= 0);
+        CHECK(R.L.files == 11);
+        for (int i = 1; i < R.L.n && i < 64; i++) CHECK(strcmp(R.L.paths[i - 1], R.L.paths[i]) < 0);
+        /* the record holds bytes only where nothing makes them: the odd LZMA2 settings, the odd gaps */
+        CHECK(R.record.n < (zlib ? 16000 : 40000));
+        CHECK(check_encode(&I, &R));
+        /* another setup program is refused (INNO) */
+        if (sliced) {
+            ptest_mem mc, mr, ms;
+            unsigned char *x = malloc(I.exe.n); memcpy(x, I.exe.p, I.exe.n); x[I.exe.n - 1] ^= 1;
+            vg_reader c = ptest_reader(&mc, R.content.p, R.content.n), r = ptest_reader(&mr, R.record.p, R.record.n), s = ptest_reader(&ms, x, I.exe.n);
+            char err[256];
+            void *E = vg_plugin_inno.encoder_open_sides(&c, &r, &s, err, sizeof err);
+            CHECK(E == NULL);
+            if (E) vg_plugin_inno.encoder_close(E);
+            free(x);
+        }
+    }
+    free(R.content.p); free(R.record.p);
+    /* damaged copies: never a crash, and never a success that does not encode back */
+    const int rounds = 120;
+    int refused = 0;
+    for (int t = 0; t < rounds; t++) {
+        inst J = I;
+        int which = t % 2;
+        ptest_buf *B = which && sliced ? &I.data : &I.exe;
+        unsigned char *copy = malloc(B->n);
+        memcpy(copy, B->p, B->n);
+        int nflip = 1 + (int)(rnd() % 4);
+        for (int f = 0; f < nflip; f++) {
+            size_t at = t % 5 == 0 ? 0x400 + rnd() % 2000 : rnd() % B->n;   /* often the setup header's region */
+            if (!sliced && t % 5 == 0) at = B->n - 200 - rnd() % 3000;
+            copy[at % B->n] ^= (unsigned char)(1 + rnd() % 255);
+        }
+        ptest_buf dmg = { copy, B->n, B->n };
+        if (B == &I.exe) J.exe = dmg; else J.data = dmg;
+        run S;
+        if (do_decode(&J, &S) == VG_OK) CHECK(check_encode(&J, &S));
+        else refused++;
+        free(S.content.p); free(S.record.p);
+        free(copy);
+    }
+    fprintf(stderr, "  fuzz: %d of %d damaged copies refused, the rest encode back\n", refused, rounds);
+    for (int i = 0; i < nd; i++) free(D[i].bytes);
+    free(I.exe.p); free(I.data.p);
+}
+
+/* Structured damage: setup headers, data entries and loader tables changed with their CRCs made again; records changed
+ * under a valid content. Never a crash; a decode that succeeds encodes back; a damaged record never crashes the encoder. */
+static void test_structured_fuzz(int rounds)
+{
+    int ok = 0, refused = 0, rec_refused = 0, rec_served = 0;
+    for (int t = 0; t < rounds; t++) {
+        sfile F[16]; sdata D[16];
+        int k = synth(F, D, t % 4 == 3), nf = k / 100, nd = k % 100;
+        for (int i = 0; i < nd; i++) if (D[i].n > 20000) { D[i].n = 20000 + rnd() % 3000; }   /* small, for speed */
+        if (t % 9 == 0) D[7].n = (1u << 20) + 5000 + rnd() % 20000;                         /* a second SDK block */
+        g_damage_h = t % 7 == 6 ? 0 : 1 + (int)(rnd() % 3); g_damage_table = t % 7 == 6;
+        inst I;
+        build(&I, F, nf, D, nd, t % 2, 9000 + rnd() % 30000, t % 4 == 3 ? 1 : 4, "Inno Setup Setup Data (5.6.2) (u)");
+        g_damage_h = g_damage_table = 0;
+        run R;
+        if (do_decode(&I, &R) == VG_OK) { ok++; CHECK(check_encode(&I, &R)); }
+        else refused++;
+        free(R.content.p); free(R.record.p);
+        free(I.exe.p); free(I.data.p);
+        /* the same installer undamaged, then its record damaged */
+        build(&I, F, nf, D, nd, t % 2, 9000 + rnd() % 30000, t % 4 == 3 ? 1 : 4, "Inno Setup Setup Data (5.6.2) (u)");
+        if (do_decode(&I, &R) == VG_OK && R.record.n > 32) {
+            const vg_plugin *P = plug(&I);
+            int nflip = 1 + (int)(rnd() % 3);
+            for (int f = 0; f < nflip; f++) {
+                size_t at = rnd() % 2 ? R.record.n - 24 - 1 - rnd() % (R.record.n - 24 < 200 ? R.record.n - 24 : 200) : rnd() % R.record.n;
+                R.record.p[at] ^= (unsigned char)(1 + rnd() % 255);
+            }
+            ptest_mem mc, mr, ms;
+            vg_reader c = ptest_reader(&mc, R.content.p, R.content.n), r = ptest_reader(&mr, R.record.p, R.record.n), s = ptest_reader(&ms, I.exe.p, I.exe.n);
+            char err[256];
+            void *E = P->nsides ? P->encoder_open_sides(&c, &r, &s, err, sizeof err) : P->encoder_open(&c, &r, err, sizeof err);
+            if (!E) rec_refused++;
+            else {
+                uint64_t size = cont_n(&I);
+                unsigned char *o = malloc(size);
+                if (P->encode(E, 0, o, size, err, sizeof err) == VG_OK) rec_served++;
+                P->encoder_close(E);
+                free(o);
+            }
+        }
+        free(R.content.p); free(R.record.p);
+        for (int i = 0; i < nd; i++) free(D[i].bytes);
+        free(I.exe.p); free(I.data.p);
+    }
+    fprintf(stderr, "structured fuzz: %d rounds; damaged setups: %d decoded (and encoded back), %d refused; damaged records: %d refused, %d served\n",
+            rounds, ok, refused, rec_refused, rec_served);
+}
+
+/* refusals: other setup data versions, encryption, overlapping chunks */
+static void test_refusals(void)
+{
+    sfile F[2] = { { "{app}\\a.txt", 0 }, { "{app}\\b.txt", 1 } };
+    sdata D[2] = { { text(1000), 1000, K_STORED, 0, 0 }, { text(3000), 3000, K_LZMA2_55, 0, 1 } };
+    inst I; run R;
+    build(&I, F, 2, D, 2, 0, 0, 4, "Inno Setup Setup Data (5.4.2) (u)");
+    CHECK(do_decode(&I, &R) == VG_ERR && strstr(R.err, "5.4.2"));
+    free(I.exe.p); free(I.data.p); free(R.content.p); free(R.record.p);
+    build(&I, F, 2, D, 2, 0, 0, 3, "Inno Setup Setup Data (5.6.2) (u)");
+    CHECK(do_decode(&I, &R) == VG_ERR);   /* LZMA1 */
+    free(I.exe.p); free(I.data.p); free(R.content.p); free(R.record.p);
+    /* the slices handed to INNOEXE, and a setup program with its data handed to INNO */
+    build(&I, F, 2, D, 2, 1, 4000, 4, "Inno Setup Setup Data (5.6.2) (u)");
+    CHECK(do_decode(&I, &R) == VG_OK);
+    free(R.content.p); free(R.record.p);
+    I.sliced = 0;
+    CHECK(do_decode(&I, &R) == VG_ERR);
+    free(I.exe.p); free(I.data.p); free(R.content.p); free(R.record.p);
+    /* a setup block's piece damaged (its CRC no longer agrees), a stored file's byte damaged (its SHA-1), a slice's
+     * size changed: each refused, and for the reason */
+    build(&I, F, 2, D, 2, 0, 0, 4, "Inno Setup Setup Data (5.6.2) (u)");
+    {
+        size_t at = 0x400 + I.data.n + 64 + 9 + 4 + 140;   /* inside the first block's first piece */
+        I.exe.p[at] ^= 0x20;
+        CHECK(do_decode(&I, &R) == VG_ERR && strstr(R.err, "CRC"));
+        free(R.content.p); free(R.record.p);
+        I.exe.p[at] ^= 0x20;
+        I.exe.p[0x400 + 4 + 100] ^= 0x01;                  /* inside a.txt, a stored chunk */
+        CHECK(do_decode(&I, &R) == VG_ERR && strstr(R.err, "SHA-1"));
+        if (!strstr(R.err, "SHA-1")) fprintf(stderr, "  (the SHA-1 case: %s)\n", R.err);
+        free(R.content.p); free(R.record.p);
+    }
+    free(I.exe.p); free(I.data.p);
+    build(&I, F, 2, D, 2, 1, 3000, 4, "Inno Setup Setup Data (5.6.2) (u)");
+    {
+        CHECK(do_decode(&I, &R) == VG_OK);
+        free(R.content.p); free(R.record.p);
+        I.data.p[8] -= 1;                                  /* slice 1 one byte shorter than it is */
+        CHECK(do_decode(&I, &R) == VG_ERR);
+        free(R.content.p); free(R.record.p);
+    }
+    free(I.exe.p); free(I.data.p);
+    for (int i = 0; i < 2; i++) free(D[i].bytes);
+}
+
+/* ------------------------------------------------------------------------------------------------------------------ */
+/* real installers                                                                                                      */
+
+typedef struct fset { int n; int fd[64]; uint64_t base[65], size; } fset;
+static int fset_read(void *ctx, uint64_t at, void *buf, size_t n)
+{
+    fset *F = ctx;
+    unsigned char *o = buf;
+    while (n) {
+        int k = 0;
+        while (k + 1 < F->n && F->base[k + 1] <= at) k++;
+        uint64_t in = at - F->base[k];
+        size_t t = n < F->base[k + 1] - at ? n : (size_t)(F->base[k + 1] - at);
+        if (t == 0) return VG_ERR;
+        ssize_t g = pread(F->fd[k], o, t, (off_t)in);
+        if (g <= 0) return VG_ERR;
+        o += g; at += (uint64_t)g; n -= (size_t)g;
+    }
+    return VG_OK;
+}
+static int fset_open(fset *F, char **paths, int n)
+{
+    memset(F, 0, sizeof *F);
+    for (int i = 0; i < n && i < 64; i++) {
+        F->fd[i] = open(paths[i], O_RDONLY);
+        struct stat st;
+        if (F->fd[i] < 0 || fstat(F->fd[i], &st)) return -1;
+        F->base[i] = F->size; F->size += (uint64_t)st.st_size; F->n++;
+    }
+    F->base[F->n] = F->size;
+    return 0;
+}
+
+typedef struct fw { int fd; uint64_t n; } fw;
+static int fw_write(void *ctx, const void *b, size_t n) { fw *W = ctx; const char *p = b; while (n) { ssize_t k = write(W->fd, p, n); if (k <= 0) return VG_ERR; p += k; n -= (size_t)k; W->n += (uint64_t)k; } return VG_OK; }
+
+static double now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (double)t.tv_sec + t.tv_nsec / 1e9; }
+
+typedef struct dumpu { const char *dir; vg_reader *content; int files, bad; uint64_t bytes; } dumpu;
+static int dump_fn(void *u, const vg_member *m)
+{
+    dumpu *U = u;
+    char p[8192];
+    snprintf(p, sizeof p, "%s/%s", U->dir, m->path);
+    if (m->kind == VG_DIR) { mkdir(p, 0755); return VG_OK; }
+    int fd = open(p, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0) { U->bad++; return VG_OK; }
+    unsigned char *b = malloc(1 << 20);
+    for (size_t e = 0; e < m->nextents; e++)
+        for (uint64_t a = 0; a < m->extents[e].n;) {
+            size_t k = m->extents[e].n - a < (1u << 20) ? (size_t)(m->extents[e].n - a) : (1u << 20);
+            if (U->content->read(U->content->ctx, m->extents[e].at + a, b, k) || write(fd, b, k) != (ssize_t)k) { U->bad++; break; }
+            a += k;
+        }
+    free(b); close(fd);
+    U->files++; U->bytes += m->size;
+    return VG_OK;
+}
+typedef struct cnt { int files, dirs, print; uint64_t bytes; } cnt;
+static int cnt_fn(void *u, const vg_member *m)
+{
+    cnt *C = u;
+    if (m->kind == VG_DIR) C->dirs++; else { C->files++; C->bytes += m->size; if (C->print) printf("%s\t%llu\n", m->path, (unsigned long long)m->size); }
+    return VG_OK;
+}
+
+static int real(int argc, char **argv)
+{
+    int sliced = strcmp(argv[1], "slices") == 0;
+    const char *dump = NULL, *work = ".";
+    int nfiles = 0, listonly = 0;
+    unsigned long long maxrecord = 0;
+    char *files[64];
+    for (int i = 2; i < argc; i++) {
+        if (strcmp(argv[i], "dump") == 0 && i + 1 < argc) dump = argv[++i];
+        else if (strcmp(argv[i], "work") == 0 && i + 1 < argc) work = argv[++i];
+        else if (strcmp(argv[i], "list") == 0) listonly = 1;
+        else if (strcmp(argv[i], "maxrecord") == 0 && i + 1 < argc) maxrecord = strtoull(argv[++i], NULL, 10);
+        else if (nfiles < 64) files[nfiles++] = argv[i];
+    }
+    if (nfiles < 1 + sliced) { fprintf(stderr, "usage: see the top of test_inno.c\n"); return 2; }
+    const vg_plugin *P = sliced ? &vg_plugin_inno : &vg_plugin_innoexe;
+    fset X, C;
+    if (fset_open(&X, files, 1) || fset_open(&C, sliced ? files + 1 : files, sliced ? nfiles - 1 : 1)) { fprintf(stderr, "cannot open the installer\n"); return 2; }
+    vg_reader cr = { &C, C.size, fset_read }, sr = { &X, X.size, fset_read };
+    char err[1024];
+    fprintf(stderr, "%s: %s, container %llu bytes\n", P->name, files[0], (unsigned long long)C.size);
+    CHECK(P->recognise(&cr) == 1);
+    cnt N = { 0, 0, listonly, 0 };
+    int lr = P->nsides ? P->list_sides(&cr, &sr, cnt_fn, &N, err, sizeof err) : P->list(&cr, cnt_fn, &N, err, sizeof err);
+    if (lr) fprintf(stderr, "  list: %s\n", err);
+    CHECK(lr == VG_OK);
+    fprintf(stderr, "  list: %d files (%llu bytes), %d folders\n", N.files, (unsigned long long)N.bytes, N.dirs);
+    if (listonly) return PTEST_DONE();
+    char cp[4096], rp[4096];
+    snprintf(cp, sizeof cp, "%s/inno.content", work); snprintf(rp, sizeof rp, "%s/inno.record", work);
+    fw wc = { open(cp, O_RDWR | O_CREAT | O_TRUNC, 0644), 0 }, wr = { open(rp, O_RDWR | O_CREAT | O_TRUNC, 0644), 0 };
+    vg_writer Wc = { &wc, fw_write }, Wr = { &wr, fw_write };
+    double t0 = now();
+    int rc = P->nsides ? P->decode_sides(&cr, &sr, &Wc, &Wr, err, sizeof err) : P->decode(&cr, &Wc, &Wr, err, sizeof err);
+    double t1 = now();
+    if (rc) fprintf(stderr, "  decode: %s\n", err);
+    CHECK(rc == VG_OK);
+    if (rc) return PTEST_DONE();
+    fprintf(stderr, "  decode: %.1f s; content %llu bytes, RECORD %llu bytes\n", t1 - t0, (unsigned long long)wc.n, (unsigned long long)wr.n);
+    if (maxrecord) CHECK(wr.n <= maxrecord);
+    char *cpaths[1] = { cp }, *rpaths[1] = { rp };
+    fset FC, FR;
+    fset_open(&FC, cpaths, 1); fset_open(&FR, rpaths, 1);
+    vg_reader rc_ = { &FC, FC.size, fset_read }, rr_ = { &FR, FR.size, fset_read };
+    uint64_t size = P->nsides ? P->encoded_size_sides(&rc_, &rr_, &sr, err, sizeof err) : P->encoded_size(&rc_, &rr_, err, sizeof err);
+    CHECK(size == C.size);
+    void *E = P->nsides ? P->encoder_open_sides(&rc_, &rr_, &sr, err, sizeof err) : P->encoder_open(&rc_, &rr_, err, sizeof err);
+    if (!E) fprintf(stderr, "  encoder_open: %s\n", err);
+    CHECK(E != NULL);
+    if (E) {
+        unsigned char *a = malloc(1 << 20), *b = malloc(1 << 20);
+        int ok = 1;
+        for (uint64_t at = 0; ok && at < size;) {
+            size_t n = size - at < (1u << 20) ? (size_t)(size - at) : (1u << 20);
+            if (P->encode(E, at, a, n, err, sizeof err) || cr.read(cr.ctx, at, b, n) || memcmp(a, b, n)) { fprintf(stderr, "  encode differs at %llu (%s)\n", (unsigned long long)at, err); ok = 0; }
+            at += n;
+        }
+        double t2 = now();
+        CHECK(ok);
+        fprintf(stderr, "  encode whole: %s, %.1f s\n", ok ? "bit for bit" : "DIFFERS", t2 - t1);
+        /* random ranges, the same encoder: small containers anywhere, large ones near where it is (forward) */
+        int rok = 1;
+        for (int t = 0; rok && t < 40; t++) {
+            uint64_t at = size > (64u << 20) ? size - 1 - rnd() % (32u << 20) : rnd() % size, n = 1 + rnd() % 200000;
+            if (n > size - at) n = size - at;
+            if (P->encode(E, at, a, n, err, sizeof err) || cr.read(cr.ctx, at, b, n) || memcmp(a, b, n)) { fprintf(stderr, "  range at %llu differs (%s)\n", (unsigned long long)at, err); rok = 0; }
+        }
+        CHECK(rok);
+        fprintf(stderr, "  encode at random ranges: %s, %.1f s\n", rok ? "bit for bit" : "DIFFERS", now() - t2);
+        P->encoder_close(E);
+        free(a); free(b);
+    }
+    if (dump) {
+        dumpu U = { dump, &rc_, 0, 0, 0 };
+        int dr = P->nsides ? P->list_sides(&cr, &sr, dump_fn, &U, err, sizeof err) : P->list(&cr, dump_fn, &U, err, sizeof err);
+        CHECK(dr == VG_OK && U.bad == 0);
+        fprintf(stderr, "  dumped %d members (%llu bytes) under %s\n", U.files, (unsigned long long)U.bytes, dump);
+    }
+    return PTEST_DONE();
+}
+
+int main(int argc, char **argv)
+{
+    if (argc > 2) return real(argc, argv);
+    CHECK(vg_plugin_find("INNO", 1) == &vg_plugin_inno && vg_plugin_find("INNOEXE", 1) == &vg_plugin_innoexe);
+    CHECK(vg_plugin_inno.nsides == 1 && vg_plugin_innoexe.nsides == 0);
+    test_synthetic(0, 0);
+    test_synthetic(1, 0);
+    test_synthetic(0, 1);
+    test_synthetic(1, 1);
+    test_refusals();
+    test_structured_fuzz(argc > 1 ? atoi(argv[1]) : 150);
+    return PTEST_DONE();
+}
