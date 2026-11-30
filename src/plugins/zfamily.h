@@ -22,6 +22,14 @@
  *     somewhere later is refused there, never wrong bytes.
  * The predictor was checked with zlib VGZ_ZLIB_CHECKED (the build's own, stated in every refusal).
  *
+ * ENGINES. A setting also names the deflate that makes it: 0, the system zlib (every record ZIP 2 and CAB 2 make); 1,
+ * zlib 1.0's decisions (zold.c: this build's own port of zlib's deflate, with zlib 1.0.x's block truncation every 4096
+ * symbols and without the later cap of nice_match at the input's end); 2, the same truncation with the cap. Old
+ * InstallShield volumes need 1 and 2. The engine is part of the record (bits 4 and 5 of the setting's flags byte: builds
+ * without engines 1 and 2 refuse such records, since they require those bits to be zero) and of its known-answer check.
+ * A search tries engines 1 and 2 only when it is made with VGZ_OLD_ZLIB (vgz_search_new_flags), so the searches and
+ * records of the plugins that do not ask stay exactly as they were.
+ *
  * The search (vgz_search) is bounded: the survey of a stream (deflate.h) rules out what cannot have made it (distances
  * longer than a window; a first block that is not the last one ends when zlib's symbol buffer fills, which fixes
  * memLevel, and no block holds more symbols than that buffer; matches of distance 1 only, no matches, fixed blocks only,
@@ -49,6 +57,8 @@ extern "C" {
 #define VGZ_SEG (256u << 10)          /* a family record keeps a CRC-32 of every this many bytes of the stream */
 
 enum { VGZ_FINISH = 0, VGZ_SYNC = 1, VGZ_FULL = 2 };
+enum { VGZ_ENGINE_ZLIB = 0, VGZ_ENGINE_ZLIB10 = 1, VGZ_ENGINE_ZLIB10_CAP = 2 };
+#define VGZ_OLD_ZLIB 1u                /* vgz_search_new_flags: also try engines 1 and 2, zlib 1.0's decisions */
 
 typedef struct vgz_setting {
     uint8_t level;                    /* 1..9 */
@@ -60,6 +70,7 @@ typedef struct vgz_setting {
                                          then finished with no more input */
     uint8_t dict;                     /* the stream's history (the bytes before it) was its preset dictionary */
     uint64_t every;                   /* with a flush: the content bytes from one flush point to the next */
+    uint8_t engine;                   /* VGZ_ENGINE_ZLIB (the system zlib), VGZ_ENGINE_ZLIB10 or _ZLIB10_CAP (zold.c) */
 } vgz_setting;
 
 int vgz_setting_valid(const vgz_setting *s);
@@ -70,8 +81,10 @@ int vgz_kat(const vgz_setting *s, uint32_t *crc);
 
 /* ---- decode ------------------------------------------------------------------------------------------------------- */
 
-/* One decode's search, across its streams (what made earlier streams is tried first). */
+/* One decode's search, across its streams (what made earlier streams is tried first). vgz_search_new is
+ * vgz_search_new_flags(0): the system zlib only. */
 vgz_search *vgz_search_new(void);
+vgz_search *vgz_search_new_flags(unsigned flags);
 void vgz_search_free(vgz_search *s);
 
 typedef struct vgz_found {
@@ -88,7 +101,8 @@ typedef struct vgz_found {
  * failed, out of memory), err set. */
 int vgz_decode(vgz_search *s, const vgu_decode_args *a, vgz_found *f, char *err, size_t errlen);
 
-/* A family unit's body (after its kind byte): the setting (5 bytes, and `every` as a varint with a flush), the known-
+/* A family unit's body (after its kind byte): the setting (5 bytes: level, windowBits, memLevel, strategy, then the flush
+ * pattern in bits 0-1, flush_end in bit 2, dict in bit 3, the engine in bits 4-5; and `every` as a varint with a flush), the known-
  * answer CRC, the content and stream sizes as varints, then the segment CRCs. */
 #define VGZ_BODY_HEAD_MAX 48
 size_t vgz_put_head(unsigned char *p, const vgz_found *f);

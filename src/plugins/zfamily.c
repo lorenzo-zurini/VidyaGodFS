@@ -9,6 +9,7 @@
  * inside the objects that own them, and checkpoints (deflateCopy's copies) are each allocated on their own.
  */
 #include "zfamily.h"
+#include "zold.h"
 
 #include <zlib.h>
 
@@ -61,7 +62,7 @@ static int get_v(const unsigned char *p, size_t n, size_t *i, uint64_t *v)
 int vgz_setting_valid(const vgz_setting *s)
 {
     if (s->level < 1 || s->level > 9 || s->wbits < 9 || s->wbits > 15 || s->memlevel < 1 || s->memlevel > 9) return 0;
-    if (s->strategy > 4 || s->flush > VGZ_FULL || s->flush_end > 1 || s->dict > 1) return 0;
+    if (s->strategy > 4 || s->flush > VGZ_FULL || s->flush_end > 1 || s->dict > 1 || s->engine > VGZ_ENGINE_ZLIB10_CAP) return 0;
     if (s->flush == VGZ_FINISH) return s->every == 0 && s->flush_end == 0;
     return s->every >= 1 && s->every <= (1ull << 40);
 }
@@ -69,7 +70,8 @@ int vgz_setting_valid(const vgz_setting *s)
 static int same_setting(const vgz_setting *a, const vgz_setting *b)
 {
     return a->level == b->level && a->wbits == b->wbits && a->memlevel == b->memlevel && a->strategy == b->strategy &&
-           a->flush == b->flush && a->flush_end == b->flush_end && a->dict == b->dict && a->every == b->every;
+           a->flush == b->flush && a->flush_end == b->flush_end && a->dict == b->dict && a->every == b->every &&
+           a->engine == b->engine;
 }
 
 void vgz_describe(const vgz_setting *s, char *buf, size_t n)
@@ -79,8 +81,10 @@ void vgz_describe(const vgz_setting *s, char *buf, size_t n)
     if (s->flush != VGZ_FINISH)
         snprintf(fl, sizeof fl, ", a %s flush every %llu bytes%s", s->flush == VGZ_SYNC ? "sync" : "full",
                  (unsigned long long)s->every, s->flush_end ? " (the end's too)" : "");
-    snprintf(buf, n, "level %u, windowBits %u, memLevel %u, %s strategy%s%s", s->level, s->wbits, s->memlevel,
-             s->strategy < 5 ? st[s->strategy] : "?", fl, s->dict ? ", its history as the dictionary" : "");
+    snprintf(buf, n, "level %u, windowBits %u, memLevel %u, %s strategy%s%s%s", s->level, s->wbits, s->memlevel,
+             s->strategy < 5 ? st[s->strategy] : "?", fl, s->dict ? ", its history as the dictionary" : "",
+             s->engine == VGZ_ENGINE_ZLIB10 ? ", zlib 1.0's decisions" : s->engine == VGZ_ENGINE_ZLIB10_CAP ?
+             ", zlib 1.0's block truncation with the later cap at the input's end" : "");
 }
 
 /* ---- the run: one deflate state under the call pattern ------------------------------------------------------------ */
@@ -89,7 +93,8 @@ typedef int (*out_fn)(void *user, const unsigned char *p, size_t n, uint64_t at)
 
 typedef struct run {
     z_stream z;
-    int live;                 /* z holds a deflate state */
+    int live;                 /* z holds a deflate state (the system zlib's) */
+    vgzold *oz;               /* or this one does (engine 1, zold.c) */
     int w, m;                 /* the windowBits and memLevel it was made with */
     vgz_setting s;
     uint64_t total;           /* the content's bytes */
@@ -102,6 +107,8 @@ static void run_end(run *r)
 {
     if (r->live) deflateEnd(&r->z);
     r->live = 0;
+    vgzold_free(r->oz);
+    r->oz = NULL;
 }
 
 static void run_free(run *r)
@@ -120,6 +127,20 @@ static void run_free(run *r)
 static int run_start(run *r, const vgz_setting *s, const unsigned char *dict, size_t ndict, uint64_t total, int reuse)
 {
     if (!r->obuf && !(r->obuf = malloc(VGZ_OBUF))) return -1;
+    if (s->engine != VGZ_ENGINE_ZLIB) {
+        /* (always a fresh state: the search's reuse is for the system zlib's tries only) */
+        run_end(r);
+        if (!(r->oz = vgzold_new(s->level, s->wbits, s->memlevel, s->strategy, s->engine == VGZ_ENGINE_ZLIB10_CAP))) return -1;
+        if (s->dict && ndict) {
+            size_t k = ndict < 32768 ? ndict : 32768;
+            if (vgzold_dict(r->oz, dict + ndict - k, (unsigned)k) != Z_OK) { run_end(r); return -1; }
+        }
+        r->s = *s;
+        r->total = total;
+        r->cpos = r->opos = 0;
+        r->done = 0;
+        return 0;
+    }
     if (reuse && r->live && r->w == s->wbits && r->m == s->memlevel) {
         if (deflateReset(&r->z) != Z_OK || deflateParams(&r->z, s->level, s->strategy) != Z_OK) { run_end(r); return -1; }
     } else {
@@ -152,24 +173,41 @@ static uint64_t run_next(const run *r)
     return e < r->total ? e : r->total;
 }
 
+/* one deflate() of the run's engine: input from *in, the output buffer refilled; *out_left: its room left after */
+static int run_deflate(run *r, const unsigned char **in, unsigned *in_n, unsigned *out_left, int flush)
+{
+    if (r->oz) {
+        unsigned char *o = r->obuf;
+        *out_left = VGZ_OBUF;
+        return vgzold_deflate(r->oz, in, in_n, &o, out_left, flush);
+    }
+    r->z.next_in = (Bytef *)(uintptr_t)*in;
+    r->z.avail_in = *in_n;
+    r->z.next_out = r->obuf;
+    r->z.avail_out = VGZ_OBUF;
+    int rc = deflate(&r->z, flush);
+    *in = r->z.next_in;
+    *in_n = r->z.avail_in;
+    *out_left = r->z.avail_out;
+    return rc;
+}
+
 static int run_call(run *r, const unsigned char *p, size_t n, int flush, out_fn out, void *user)
 {
-    r->z.next_in = (Bytef *)(uintptr_t)p;
-    r->z.avail_in = (uInt)n;
+    const unsigned char *in = p;
+    unsigned in_n = (unsigned)n, left;
     for (;;) {
-        r->z.next_out = r->obuf;
-        r->z.avail_out = VGZ_OBUF;
-        int rc = deflate(&r->z, flush);
+        int rc = run_deflate(r, &in, &in_n, &left, flush);
         if (rc != Z_OK && rc != Z_STREAM_END && rc != Z_BUF_ERROR) return -1;
-        size_t k = VGZ_OBUF - r->z.avail_out;
+        size_t k = VGZ_OBUF - left;
         if (k) {
             if (out(user, r->obuf, k, r->opos)) return -1;
             r->opos += k;
         }
         if (rc == Z_STREAM_END) { r->done = 1; break; }
-        if (r->z.avail_out) break;
+        if (left) break;
     }
-    return r->z.avail_in ? -1 : 0;
+    return in_n ? -1 : 0;
 }
 
 /* The next piece: exactly run_next(r) - r->cpos content bytes at p. */
@@ -227,6 +265,15 @@ static void kat_text(unsigned char *t)
     }
 }
 
+/* For zlib 1.0's engines the text goes on with an ending where the cap at the input's end decides: the marker "vgzEN"
+ * once followed by zeros, once (more recently) by 'q', and once as the input's last bytes (after a 'Q' nothing else
+ * follows, so the last match starts at the marker). The capped search takes the recent copy; the uncapped one goes on
+ * past the input's end into the window's zeros and takes the old one. */
+static const unsigned char KAT_TAIL[] = "\nvgzEN\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0"
+                                        " the zlib family's known answer vgzENq and so it ends QvgzEN";
+#define KAT_TAIL_N (sizeof KAT_TAIL - 1)
+#define KAT_SHORT 20000u
+
 static int kat_out(void *user, const unsigned char *p, size_t n, uint64_t at)
 {
     (void)at;
@@ -237,10 +284,10 @@ static int kat_out(void *user, const unsigned char *p, size_t n, uint64_t at)
 int vgz_kat(const vgz_setting *s, uint32_t *crc)
 {
     if (!vgz_setting_valid(s)) return VG_ERR;
-    unsigned char *t = malloc(KAT_N);
+    unsigned char *t = malloc(KAT_N), *t2 = malloc(32768 + KAT_SHORT + KAT_TAIL_N);
     run *r = calloc(1, sizeof *r);
     int rc = VG_ERR;
-    if (t && r) {
+    if (t && t2 && r) {
         kat_text(t);
         /* a flush every 4099 bytes, whatever the record's distance between them: the flush is what is checked */
         vgz_setting k = *s;
@@ -249,10 +296,21 @@ int vgz_kat(const vgz_setting *s, uint32_t *crc)
         size_t n = KAT_N, nd = 0;
         if (k.dict) { dict = t; nd = 32768; in = t + 32768; n = KAT_N - 32768; }
         uint32_t c = (uint32_t)crc32(0, NULL, 0);
-        if (run_start(r, &k, dict, nd, n, 0) == 0 && run_mem(r, in, kat_out, &c) == 0) { *crc = c; rc = VG_OK; }
+        if (run_start(r, &k, dict, nd, n, 0) == 0 && run_mem(r, in, kat_out, &c) == 0) rc = VG_OK;
+        if (rc == VG_OK && s->engine != VGZ_ENGINE_ZLIB) {
+            /* zlib 1.0's engines: a second, short stream (no window slides, so the window past its input is zeros) of
+             * the text's first bytes and the ending where the cap decides, its output's CRC going on from the first's */
+            size_t nd2 = k.dict ? 32768 : 0;   /* (with a dictionary: the text's first 32 KiB, as in the first stream) */
+            memcpy(t2, t, nd2 + KAT_SHORT);
+            memcpy(t2 + nd2 + KAT_SHORT, KAT_TAIL, KAT_TAIL_N);
+            n = KAT_SHORT + KAT_TAIL_N;
+            rc = run_start(r, &k, t2, nd2, n, 0) == 0 && run_mem(r, t2 + nd2, kat_out, &c) == 0 ? VG_OK : VG_ERR;
+        }
+        if (rc == VG_OK) *crc = c;
         run_free(r);
     }
     free(t);
+    free(t2);
     free(r);
     return rc;
 }
@@ -267,7 +325,7 @@ int vgz_kat(const vgz_setting *s, uint32_t *crc)
 #define CAND_CAP (256u << 10)     /* a try's output at most */
 #define MAX_VERIFY 6              /* settings checked over a whole stream at most */
 #define FULL_SEARCHES 16          /* streams per decode that get every setting tried */
-#define MAX_CAND 2400
+#define MAX_CAND 4800
 #define NHIT 8
 #define NKAT 16
 
@@ -275,6 +333,7 @@ static const uint8_t LEVELS[9] = { 6, 9, 1, 5, 4, 7, 8, 3, 2 };
 static const uint8_t MEMS[9] = { 8, 9, 7, 6, 5, 4, 3, 2, 1 };
 
 struct vgz_search {
+    unsigned flags;               /* VGZ_OLD_ZLIB */
     vgz_setting hit[NHIT];        /* settings that made earlier streams, the latest first */
     int nhit;
     int full_left;
@@ -292,10 +351,13 @@ struct vgz_search {
     int nkc;
 };
 
-vgz_search *vgz_search_new(void)
+vgz_search *vgz_search_new(void) { return vgz_search_new_flags(0); }
+
+vgz_search *vgz_search_new_flags(unsigned flags)
 {
     vgz_search *s = calloc(1, sizeof *s);
     if (!s) return NULL;
+    s->flags = flags & VGZ_OLD_ZLIB;
     s->full_left = FULL_SEARCHES;
     s->sv = malloc(sizeof *s->sv);
     s->sc = malloc(sizeof *s->sc);
@@ -390,77 +452,94 @@ static size_t candidates(vgz_search *S, const vgd_survey *v, uint64_t produced, 
     wl[nw++] = 15;
     if (!have_hist)
         for (int w = 14; w >= wmin; w--) if ((uint64_t)(1u << w) - 262 < produced) wl[nw++] = (uint8_t)w;
-    /* the memLevel: a first block that is not the last one ended when zlib's symbol buffer filled, 2^(memLevel+6) - 1
-     * symbols (unless a flush ended it) */
-    int mfix = 0, mhint = 0, mmin = 1;
     /* no block holds more symbols than the buffer: memLevel is at least the one whose buffer the largest one fits */
+    int mmin = 1;
     while (mmin <= 9 && (1ull << (mmin + 6)) - 1 < v->max_syms) mmin++;
     if (mmin > 9) return 0;
-    if (!v->first_final && v->blocks > 1) {
-        int m = 0;
-        for (int mm = 1; mm <= 9; mm++) if (v->first_syms + 1 == 1ull << (mm + 6)) m = mm;
-        int by_flush = K && v->first_end == K;
-        if (v->first_type == 0) {
-            /* a stored first block covers the buffer's symbols, matches among them: the largest buffer it holds */
-            for (int mm = 1; mm <= 9; mm++) if ((1ull << (mm + 6)) - 1 <= v->first_syms) mhint = mm;
-        } else if (!by_flush) {
-            if (!m || m < mmin) return 0;
-            mfix = m;
-        }
-    }
-    uint8_t ml[9];
-    int nm = 0;
-    if (mfix) ml[nm++] = (uint8_t)mfix;
-    else {
-        if (mhint >= mmin) ml[nm++] = (uint8_t)mhint;
-        for (int i = 0; i < 9; i++) if (MEMS[i] != mhint && MEMS[i] >= mmin) ml[nm++] = MEMS[i];
-    }
-    /* the strategies */
-    uint8_t sl[5];
-    int ns = 0;
-    if (v->nmatch == 0) sl[ns++] = Z_HUFFMAN_ONLY;
-    else if (v->dist1_only) sl[ns++] = Z_RLE;
-    sl[ns++] = Z_DEFAULT_STRATEGY;
-    sl[ns++] = Z_FILTERED;
-    if (!v->any_dynamic) sl[ns++] = Z_FIXED;
     uint8_t dl[2];
     int nd = 0;
     if (have_hist) dl[nd++] = 1;
     if (!have_hist || !v->reaches_back) dl[nd++] = 0;
+    /* per engine: the memLevels, the strategies */
+    int ne = S->flags & VGZ_OLD_ZLIB ? 3 : 1, ok_e[3] = { 0, 0, 0 }, mfix_e[3] = { 0, 0, 0 }, nm_e[3] = { 0, 0, 0 }, ns_e[3] = { 0, 0, 0 };
+    uint8_t ml_e[3][9], sl_e[3][5];
+    for (int e = 0; e < ne; e++) {
+        /* a first block that is not the last one ended when zlib's symbol buffer filled, 2^(memLevel+6) - 1 symbols
+         * (unless a flush ended it); zlib 1.0's (engine 1) may also have ended it early, after a multiple of 4096 */
+        int mfix = 0, mhint = 0, ok = 1;
+        if (!v->first_final && v->blocks > 1) {
+            int m = 0;
+            for (int mm = 1; mm <= 9; mm++) if (v->first_syms + 1 == 1ull << (mm + 6)) m = mm;
+            int by_flush = K && v->first_end == K;
+            int truncated = e != VGZ_ENGINE_ZLIB && v->first_syms && v->first_syms % 4096 == 0;
+            if (v->first_type == 0) {
+                /* a stored first block covers the buffer's symbols, matches among them: the largest buffer it holds */
+                for (int mm = 1; mm <= 9; mm++) if ((1ull << (mm + 6)) - 1 <= v->first_syms) mhint = mm;
+            } else if (!by_flush && !truncated) {
+                if (!m || m < mmin) ok = 0;
+                mfix = m;
+            }
+        }
+        int nm = 0;
+        if (mfix) ml_e[e][nm++] = (uint8_t)mfix;
+        else {
+            if (mhint >= mmin) ml_e[e][nm++] = (uint8_t)mhint;
+            for (int i = 0; i < 9; i++) if (MEMS[i] != mhint && MEMS[i] >= mmin) ml_e[e][nm++] = MEMS[i];
+        }
+        /* the strategies (zlib 1.0 had no RLE and no fixed strategy) */
+        int ns = 0;
+        if (v->nmatch == 0) sl_e[e][ns++] = Z_HUFFMAN_ONLY;
+        else if (v->dist1_only && e == VGZ_ENGINE_ZLIB) sl_e[e][ns++] = Z_RLE;
+        sl_e[e][ns++] = Z_DEFAULT_STRATEGY;
+        sl_e[e][ns++] = Z_FILTERED;
+        if (!v->any_dynamic && e == VGZ_ENGINE_ZLIB) sl_e[e][ns++] = Z_FIXED;
+        ok_e[e] = ok;
+        mfix_e[e] = mfix;
+        nm_e[e] = nm;
+        ns_e[e] = ns;
+    }
 
     /* the settings that made earlier streams, where they fit */
     for (int i = 0; i < S->nhit; i++) {
         const vgz_setting *h = &S->hit[i];
-        int ok = h->wbits >= wmin && (!mfix || h->memlevel == mfix) && h->memlevel >= mmin &&
+        int e = h->engine;
+        if (e >= ne || !ok_e[e]) continue;
+        int ok = h->wbits >= wmin && (!mfix_e[e] || h->memlevel == mfix_e[e]) && h->memlevel >= mmin &&
                  (h->dict ? have_hist : !have_hist || !v->reaches_back);
         if (ok && v->nsync == 0) ok = h->flush == VGZ_FINISH;
         if (ok && v->nsync) ok = h->flush != VGZ_FINISH && h->every == K && h->flush_end == base[0].flush_end;
         if (ok && n < MAX_CAND) out[n++] = *h;
     }
     *first_new = n;
-    /* then every other one (the common ones only, once the full searches are spent) */
+    /* then every other one (the common ones only, once the full searches are spent): the system zlib's, then, when the
+     * search asks for them, zlib 1.0's without and with the cap */
     static const uint8_t COMMON_LEVELS[3] = { 6, 9, 1 };
-    for (int b = 0; b < nb; b++)
-        for (int di = 0; di < nd; di++)
-            for (int mi = 0; mi < (full ? nm : (nm < 2 ? nm : 2)); mi++)
-                for (int wi = 0; wi < (full ? nw : 1); wi++)
-                    for (int si = 0; si < (full ? ns : 1); si++) {
-                        vgz_setting s = base[b];
-                        s.dict = dl[di];
-                        s.memlevel = ml[mi];
-                        s.wbits = wl[wi];
-                        s.strategy = sl[si];
-                        if (s.strategy == Z_HUFFMAN_ONLY || s.strategy == Z_RLE) {
-                            /* neither looks at the level or the window: one try per memLevel */
-                            if (wi == 0) { s.level = 6; add_cand(out, &n, MAX_CAND, &s, S->hit, S->nhit); }
-                            if (full) continue;
-                            s.strategy = Z_DEFAULT_STRATEGY;   /* (the common ones: the default strategy too) */
+    for (int e = 0; e < ne; e++) {
+        if (!ok_e[e]) continue;
+        int nm = nm_e[e], ns = ns_e[e];
+        for (int b = 0; b < nb; b++)
+            for (int di = 0; di < nd; di++)
+                for (int mi = 0; mi < (full ? nm : (nm < 2 ? nm : 2)); mi++)
+                    for (int wi = 0; wi < (full ? nw : 1); wi++)
+                        for (int si = 0; si < (full ? ns : 1); si++) {
+                            vgz_setting s = base[b];
+                            s.engine = (uint8_t)e;
+                            s.dict = dl[di];
+                            s.memlevel = ml_e[e][mi];
+                            s.wbits = wl[wi];
+                            s.strategy = sl_e[e][si];
+                            if (s.strategy == Z_HUFFMAN_ONLY || s.strategy == Z_RLE) {
+                                /* neither looks at the level or the window: one try per memLevel */
+                                if (wi == 0) { s.level = 6; add_cand(out, &n, MAX_CAND, &s, S->hit, S->nhit); }
+                                if (full) continue;
+                                s.strategy = Z_DEFAULT_STRATEGY;   /* (the common ones: the default strategy too) */
+                            }
+                            for (int li = 0; li < (full ? 9 : 3); li++) {
+                                s.level = full ? LEVELS[li] : COMMON_LEVELS[li];
+                                add_cand(out, &n, MAX_CAND, &s, S->hit, S->nhit);
+                            }
                         }
-                        for (int li = 0; li < (full ? 9 : 3); li++) {
-                            s.level = full ? LEVELS[li] : COMMON_LEVELS[li];
-                            add_cand(out, &n, MAX_CAND, &s, S->hit, S->nhit);
-                        }
-                    }
+    }
     return n;
 }
 
@@ -738,7 +817,7 @@ size_t vgz_put_head(unsigned char *p, const vgz_found *f)
     p[n++] = s->wbits;
     p[n++] = s->memlevel;
     p[n++] = s->strategy;
-    p[n++] = (unsigned char)(s->flush | s->flush_end << 2 | s->dict << 3);
+    p[n++] = (unsigned char)(s->flush | s->flush_end << 2 | s->dict << 3 | s->engine << 4);
     if (s->flush != VGZ_FINISH) n += put_v(p + n, s->every);
     st32(p + n, f->kat);
     n += 4;
@@ -762,7 +841,8 @@ int vgz_get_body(const vg_reader *record, uint64_t at, uint64_t end, vgz_setting
     s->flush = h[4] & 3;
     s->flush_end = (h[4] >> 2) & 1;
     s->dict = (h[4] >> 3) & 1;
-    int bad = (h[4] >> 4) != 0;
+    s->engine = (h[4] >> 4) & 3;
+    int bad = (h[4] >> 6) != 0;
     if (s->flush != VGZ_FINISH && get_v(h, hn, &i, &s->every)) bad = 1;
     if (!bad && i + 4 > hn) bad = 1;
     if (!bad) { *kat = le32(h + i); i += 4; }
@@ -780,7 +860,7 @@ int vgz_get_body(const vg_reader *record, uint64_t at, uint64_t end, vgz_setting
 
 /* ---- the encoder -------------------------------------------------------------------------------------------------- */
 
-typedef struct cpk { uint64_t cpos, opos; z_stream *z; } cpk;
+typedef struct cpk { uint64_t cpos, opos; z_stream *z; vgzold *oz; } cpk;   /* one of z, oz */
 
 struct vgz_cursor {
     struct { vgz_setting s; uint32_t kat; } kc[64];
@@ -809,9 +889,17 @@ struct vgz_cursor {
     uint64_t spacing;
 };
 
+static void cp_free(cpk *k)
+{
+    if (k->z) { deflateEnd(k->z); free(k->z); }
+    vgzold_free(k->oz);
+    k->z = NULL;
+    k->oz = NULL;
+}
+
 static void drop_cps(vgz_cursor *c)
 {
-    for (int i = 0; i < c->ncp; i++) { deflateEnd(c->cp[i].z); free(c->cp[i].z); }
+    for (int i = 0; i < c->ncp; i++) cp_free(&c->cp[i]);
     c->ncp = 0;
     c->spacing = VGZ_CP_SPACING;
 }
@@ -852,9 +940,13 @@ int vgz_cursor_check(vgz_cursor *c, const vgz_setting *s, uint32_t kat, char *er
     }
     if (mine == kat) return VG_OK;
     vgz_describe(s, d, sizeof d);
-    seterr(err, errlen, "deflate: this record's stream was made with zlib's deflate (%s) by a zlib whose known-answer check gave "
-           "%08x; this build's zlib %s gives %08x, so it would not make the same bytes (the family was checked with zlib %s): "
-           "refused", d, kat, zlibVersion(), mine, VGZ_ZLIB_CHECKED);
+    if (s->engine != VGZ_ENGINE_ZLIB)
+        seterr(err, errlen, "deflate: this record's stream was made with zlib 1.0's deflate decisions (%s), whose known-answer check "
+               "gave %08x; this build's port of them (zold.c) gives %08x, so it would not make the same bytes: refused", d, kat, mine);
+    else
+        seterr(err, errlen, "deflate: this record's stream was made with zlib's deflate (%s) by a zlib whose known-answer check gave "
+               "%08x; this build's zlib %s gives %08x, so it would not make the same bytes (the family was checked with zlib %s): "
+               "refused", d, kat, zlibVersion(), mine, VGZ_ZLIB_CHECKED);
     return VG_ERR;
 }
 
@@ -933,20 +1025,21 @@ static void maybe_checkpoint(vgz_cursor *c)
         /* full: every other one goes, and the next ones are twice as far apart */
         int k = 0;
         for (int i = 0; i < c->ncp; i++) {
-            if (i & 1) { deflateEnd(c->cp[i].z); free(c->cp[i].z); }
+            if (i & 1) cp_free(&c->cp[i]);
             else c->cp[k++] = c->cp[i];
         }
         c->ncp = k;
         c->spacing *= 2;
         if (c->r.opos < c->cp[c->ncp - 1].opos + c->spacing) return;
     }
-    z_stream *z = calloc(1, sizeof *z);
-    if (!z) return;
-    if (deflateCopy(z, &c->r.z) != Z_OK) { free(z); return; }   /* (no checkpoint: only slower) */
-    c->cp[c->ncp].cpos = c->r.cpos;
-    c->cp[c->ncp].opos = c->r.opos;
-    c->cp[c->ncp].z = z;
-    c->ncp++;
+    cpk k = { c->r.cpos, c->r.opos, NULL, NULL };
+    if (c->r.oz) {
+        if (!(k.oz = vgzold_copy(c->r.oz))) return;   /* (no checkpoint: only slower) */
+    } else {
+        if (!(k.z = calloc(1, sizeof *k.z))) return;
+        if (deflateCopy(k.z, &c->r.z) != Z_OK) { free(k.z); return; }
+    }
+    c->cp[c->ncp++] = k;
 }
 
 /* Makes segment t, from the live state when it has not passed the segment's start, else from the last checkpoint
@@ -966,8 +1059,12 @@ static int produce(vgz_cursor *c, uint64_t t, char *err, size_t errlen)
             run_end(&c->r);
             memset(&c->r.z, 0, sizeof c->r.z);
             if (!c->r.obuf && !(c->r.obuf = malloc(VGZ_OBUF))) { seterr(err, errlen, "deflate: out of memory"); return VG_ERR; }
-            if (deflateCopy(&c->r.z, c->cp[best].z) != Z_OK) { seterr(err, errlen, "deflate: out of memory"); return VG_ERR; }
-            c->r.live = 1;
+            if (c->cp[best].oz) {
+                if (!(c->r.oz = vgzold_copy(c->cp[best].oz))) { seterr(err, errlen, "deflate: out of memory"); return VG_ERR; }
+            } else {
+                if (deflateCopy(&c->r.z, c->cp[best].z) != Z_OK) { seterr(err, errlen, "deflate: out of memory"); return VG_ERR; }
+                c->r.live = 1;
+            }
             c->r.w = c->s.wbits;
             c->r.m = c->s.memlevel;
             c->r.s = c->s;
@@ -1002,8 +1099,9 @@ static int produce(vgz_cursor *c, uint64_t t, char *err, size_t errlen)
     if ((uint32_t)crc32(0, c->seg, (uInt)c->seg_n) != c->crc[t]) {
         char d[200];
         vgz_describe(&c->s, d, sizeof d);
-        seterr(err, errlen, "deflate: this build's zlib %s makes other bytes than the record's in bytes %llu..%llu of a stream "
-               "(%s): refused", zlibVersion(), (unsigned long long)lo, (unsigned long long)hi, d);
+        seterr(err, errlen, "deflate: this build's %s%s makes other bytes than the record's in bytes %llu..%llu of a stream "
+               "(%s): refused", c->s.engine != VGZ_ENGINE_ZLIB ? "port of zlib 1.0's decisions" : "zlib ",
+               c->s.engine != VGZ_ENGINE_ZLIB ? "" : zlibVersion(), (unsigned long long)lo, (unsigned long long)hi, d);
         return VG_ERR;
     }
     c->seg_ok = 1;

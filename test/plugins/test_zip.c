@@ -910,7 +910,7 @@ static void family_refusals(void)
     CHECK(!E && strstr(err, "known-answer") && strstr(err, zlibVersion()));
     if (E) P->encoder_close(E);
     /* another level with its own right check: it opens, but its stream's segment CRCs refuse it at encode */
-    vgz_setting st = { 5, 15, 8, 0, 0, 0, 0, 0 };
+    vgz_setting st = { 5, 15, 8, 0, 0, 0, 0, 0, VGZ_ENGINE_ZLIB };
     uint32_t kat = 0;
     CHECK(vgz_kat(&st, &kat) == VG_OK);
     y[u + 6] = (unsigned char)kat; y[u + 7] = (unsigned char)(kat >> 8); y[u + 8] = (unsigned char)(kat >> 16); y[u + 9] = (unsigned char)(kat >> 24);
