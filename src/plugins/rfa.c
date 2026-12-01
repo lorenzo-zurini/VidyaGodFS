@@ -1,0 +1,279 @@
+/* rfa.c - the RFA format plugin, version 1 (vgplugin.h): the .rfa archives of DICE's Refractor engine (Battlefield
+ * 1942 and its expansions, Battlefield Vietnam). Segments, record and listing: segrec.h. It reads no side inputs.
+ *
+ * THE FORMAT. The directory's offset (32-bit), a flag word (1: the files are compressed, 0: stored), then the files' data
+ * (in the archives met, after 148 more bytes of the archive's own), then at that offset the directory: a file count
+ * (32-bit) and per file its name's length, its name ('/'-separated), its stored size, its decoded size, its offset, and
+ * three words of its own (32-bit each); then 4 more bytes. A compressed file's data is a SEGMENT TABLE (a count, then
+ * per segment its stored size, its decoded size and its offset after the table, 32-bit each) then the segments back to
+ * back, each an LZO1X stream of at most 32 KiB decoded, on its own (no match reaches into the segment before it).
+ *
+ * PIECES: the files' ranges (two files naming the same range share it), not overlapping, after the first 8 bytes and
+ * before the directory. Everything else is kept RAW: the header, gaps, each segment table, the directory.
+ * CONTENT: each piece's decoded bytes, in container order. MEMBERS: every file, at its piece's decoded bytes.
+ * SEGMENTS: a stored file is SR_STORED; a compressed file's table is RAW and each LZO1X segment is of kind LZO: its ops
+ * (lztok.h: no LZO compressor is needed, none is vendored: LZO is GPL). A segment that is not an LZO1X stream decoding to
+ * its stated size is SR_STORED when its sizes are equal (stored as it is), else the archive is refused.
+ *
+ * Bounds: a directory of at most 256 MiB, a segment of at most 1 MiB stored and decoded.
+ */
+#include "lztok.h"
+#include "segrec.h"
+#include "vgplugin.h"
+
+#include <stdlib.h>
+#include <string.h>
+
+#define DIR_MAX (256u << 20)
+#define SEG_MAX (1u << 20)
+enum { K_LZO = SR_CODED };
+
+static uint32_t rd32(const unsigned char *p) { return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24; }
+
+typedef struct rfile { uint32_t name_at, name_n; uint64_t cs, us, off; uint32_t piece; } rfile;
+typedef struct rpiece { uint64_t off, cs, us, content_at; } rpiece;
+
+typedef struct rarc {
+    uint64_t dir_at;
+    uint32_t flag;
+    unsigned char *dir;
+    size_t dir_n;
+    rfile *f;
+    size_t nf;
+    rpiece *p;
+    size_t np;
+} rarc;
+
+static void rfree(rarc *a) { free(a->dir); free(a->f); free(a->p); memset(a, 0, sizeof *a); }
+
+static int head_ok(const vg_reader *c, uint64_t *dir_at, uint32_t *flag, uint32_t *count)
+{
+    unsigned char h[8];
+    if (c->size < 12 || sr_rd(c, 0, h, 8) != VG_OK) return 0;
+    uint64_t d = rd32(h);
+    uint32_t f = rd32(h + 4);
+    if (d < 8 || d > c->size - 4 || f > 1 || sr_rd(c, d, h, 4) != VG_OK) return 0;
+    uint32_t n = rd32(h);
+    if (n > (c->size - d - 4) / 28 || c->size - d > DIR_MAX) return 0;
+    *dir_at = d; *flag = f; *count = n;
+    return 1;
+}
+
+static void sort_ix(uint32_t *ix, uint32_t *tmp, size_t n, const rfile *e)
+{
+    if (n < 2) return;
+    size_t h = n / 2;
+    sort_ix(ix, tmp, h, e);
+    sort_ix(ix + h, tmp, n - h, e);
+    size_t i = 0, j = h, k = 0;
+    while (i < h && j < n) {
+        const rfile *a = &e[ix[i]], *b = &e[ix[j]];
+        int le = a->off != b->off ? a->off < b->off : a->cs != b->cs ? a->cs < b->cs : ix[i] < ix[j];
+        tmp[k++] = le ? ix[i++] : ix[j++];
+    }
+    while (i < h) tmp[k++] = ix[i++];
+    while (j < n) tmp[k++] = ix[j++];
+    memcpy(ix, tmp, n * sizeof *ix);
+}
+
+static int ropen(rarc *a, const vg_reader *c, char *err, size_t errlen)
+{
+    memset(a, 0, sizeof *a);
+    uint32_t n;
+    if (!head_ok(c, &a->dir_at, &a->flag, &n)) { sr_seterr(err, errlen, "rfa: not a Refractor archive (its directory does not fit it)"); return VG_ERR; }
+    a->dir_n = (size_t)(c->size - a->dir_at);
+    a->dir = malloc(a->dir_n);
+    a->f = calloc(n ? n : 1, sizeof *a->f);
+    a->p = calloc(n ? n : 1, sizeof *a->p);
+    if (!a->dir || !a->f || !a->p) { rfree(a); sr_seterr(err, errlen, "rfa: out of memory"); return VG_ERR; }
+    if (sr_rd(c, a->dir_at, a->dir, a->dir_n) != VG_OK) { rfree(a); sr_seterr(err, errlen, "rfa: the directory does not read"); return VG_ERR; }
+    size_t p = 4;
+    for (uint32_t i = 0; i < n; ++i) {
+        if (a->dir_n - p < 4) goto bad;
+        uint32_t L = rd32(a->dir + p);
+        if (L > VG_MAX_PATH || L > a->dir_n - p - 4 || a->dir_n - p - 4 - L < 24) goto bad;
+        rfile *f = &a->f[i];
+        f->name_at = (uint32_t)(p + 4);
+        f->name_n = L;
+        p += 4 + L;
+        f->cs = rd32(a->dir + p); f->us = rd32(a->dir + p + 4); f->off = rd32(a->dir + p + 8);
+        p += 24;
+        if (a->flag == 0 && f->cs != f->us) { rfree(a); sr_seterr(err, errlen, "rfa: a stored file states another decoded size"); return VG_ERR; }
+    }
+    a->nf = n;
+    uint32_t *ix = malloc((n ? n : 1) * sizeof *ix), *tmp = malloc((n ? n : 1) * sizeof *tmp);
+    if (!ix || !tmp) { free(ix); free(tmp); rfree(a); sr_seterr(err, errlen, "rfa: out of memory"); return VG_ERR; }
+    size_t m = 0;
+    for (uint32_t i = 0; i < n; ++i) {
+        a->f[i].piece = UINT32_MAX;
+        if (a->f[i].cs) ix[m++] = i;
+        else if (a->f[i].us) { free(ix); free(tmp); rfree(a); sr_seterr(err, errlen, "rfa: a file of no stored bytes states decoded ones"); return VG_ERR; }
+    }
+    sort_ix(ix, tmp, m, a->f);
+    free(tmp);
+    uint64_t end = 8, cat = 0;
+    for (size_t k = 0; k < m; ++k) {
+        rfile *f = &a->f[ix[k]];
+        if (a->np && f->off == a->p[a->np - 1].off && f->cs == a->p[a->np - 1].cs) {
+            if (f->us != a->p[a->np - 1].us) { free(ix); rfree(a); sr_seterr(err, errlen, "rfa: two files share bytes but not their decoded size"); return VG_ERR; }
+            f->piece = (uint32_t)(a->np - 1);
+            continue;
+        }
+        if (f->off < end || f->off > a->dir_at || f->cs > a->dir_at - f->off) {
+            free(ix); rfree(a); sr_seterr(err, errlen, "rfa: a file's data at %llu overlaps another's, the header or the directory", (unsigned long long)f->off); return VG_ERR;
+        }
+        rpiece *q = &a->p[a->np];
+        q->off = f->off; q->cs = f->cs; q->us = f->us; q->content_at = cat;
+        f->piece = (uint32_t)a->np++;
+        cat += f->us;
+        end = f->off + f->cs;
+    }
+    free(ix);
+    return VG_OK;
+bad:
+    sr_seterr(err, errlen, "rfa: the directory does not read at its byte %zu", p);
+    rfree(a);
+    return VG_ERR;
+}
+
+/* ---- the generator ------------------------------------------------------------------------------------------------- */
+
+static int g_check(const sr_seg *s, char *err, size_t errlen)
+{
+    if (s->kind != K_LZO || s->arg != 0 || s->r_n > s->n || s->n > SEG_MAX || s->c_n > SEG_MAX) { sr_seterr(err, errlen, "rfa: a segment's sizes do not fit its kind"); return VG_ERR; }
+    return VG_OK;
+}
+
+static int gen(void *state, sr_src *src, uint64_t i, const sr_seg *s, const unsigned char *content, const unsigned char *rec,
+               unsigned char *out, char *err, size_t errlen)
+{
+    (void)state; (void)src; (void)i;
+    if (lzt_lzo1x_build(rec, (size_t)s->r_n, content, s->c_n, out, (size_t)s->n)) { sr_seterr(err, errlen, "rfa: an LZO1X segment's ops do not make it"); return VG_ERR; }
+    return VG_OK;
+}
+
+static const sr_plugin SP = { "rfa", { 'V', 'G', 'R', 'F', 'A', 'R', 'C', '1' }, 1, gen, NULL, NULL, g_check };
+
+/* ---- the calls ------------------------------------------------------------------------------------------------------- */
+
+static int rfa_recognise(const vg_reader *c)
+{
+    uint64_t d;
+    uint32_t f, n;
+    if (!head_ok(c, &d, &f, &n)) return 0;
+    if (n == 0) return c->size - d == 8;
+    unsigned char h[4 + 64];
+    size_t k = c->size - d - 4 < sizeof h ? (size_t)(c->size - d - 4) : sizeof h;
+    if (k < 8 || sr_rd(c, d + 4, h, k) != VG_OK) return 0;
+    uint32_t L = rd32(h);
+    if (L == 0 || L > VG_MAX_PATH || L > c->size - d - 8) return 0;
+    for (size_t i = 4; i < k && i < 4 + L; ++i) if (h[i] < 0x20) return 0;
+    return 1;
+}
+
+static int rfa_list(const vg_reader *c, vg_member_fn fn, void *user, char *err, size_t errlen)
+{
+    rarc a;
+    if (ropen(&a, c, err, errlen) != VG_OK) return VG_ERR;
+    int rc = VG_ERR;
+    sr_list *l = sr_list_new();
+    if (!l) { sr_seterr(err, errlen, "rfa: out of memory"); goto done; }
+    for (size_t i = 0; i < a.nf; ++i) {
+        const rfile *f = &a.f[i];
+        uint64_t at = f->piece == UINT32_MAX ? 0 : a.p[f->piece].content_at;
+        if (sr_list_add(l, a.dir + f->name_at, f->name_n, at, f->us, err, errlen) != VG_OK) goto done;
+    }
+    rc = sr_list_emit(l, fn, user, err, errlen);
+done:
+    sr_list_free(l);
+    rfree(&a);
+    return rc;
+}
+
+static int rfa_decode(const vg_reader *c, vg_writer *content, vg_writer *record, char *err, size_t errlen)
+{
+    rarc a;
+    if (ropen(&a, c, err, errlen) != VG_OK) return VG_ERR;
+    int rc = VG_ERR;
+    uint64_t nlzo = 0, nraw = 0, nstored = 0;
+    unsigned char *src = NULL, *dec = NULL, *ops = NULL;
+    size_t cap = 0;
+    sr_build *b = sr_build_new(&SP, content, record, NULL, 0, err, errlen);
+    if (!b) goto done;
+    dec = malloc(SEG_MAX);
+    ops = malloc(SEG_MAX);
+    if (!dec || !ops) { sr_seterr(err, errlen, "rfa: out of memory"); goto done; }
+    uint64_t pos = 0;
+    for (size_t i = 0; i < a.np; ++i) {
+        const rpiece *q = &a.p[i];
+        if (sr_raw(b, c, pos, q->off - pos, err, errlen) != VG_OK) goto done;
+        pos = q->off + q->cs;
+        if (a.flag == 0) {
+            if (sr_stored(b, c, q->off, q->cs, err, errlen) != VG_OK) goto done;
+            ++nstored;
+            continue;
+        }
+        if (q->cs > cap) {
+            free(src);
+            cap = (size_t)q->cs;
+            src = malloc(cap);
+            if (!src) { cap = 0; sr_seterr(err, errlen, "rfa: out of memory"); goto done; }
+        }
+        if (sr_rd(c, q->off, src, (size_t)q->cs) != VG_OK) { sr_seterr(err, errlen, "rfa: the archive does not read"); goto done; }
+        if (q->cs < 4) { sr_seterr(err, errlen, "rfa: the file at %llu has no room for its segment table", (unsigned long long)q->off); goto done; }
+        uint64_t ns = rd32(src), table = 4 + 12 * ns;
+        if (table > q->cs) { sr_seterr(err, errlen, "rfa: the file at %llu has no room for its segment table", (unsigned long long)q->off); goto done; }
+        if (sr_raw(b, c, q->off, table, err, errlen) != VG_OK) goto done;
+        uint64_t at = table, made = 0;
+        for (uint64_t k = 0; k < ns; ++k) {
+            const unsigned char *t = src + 4 + 12 * k;
+            uint64_t scs = rd32(t), sus = rd32(t + 4), so = rd32(t + 8);
+            if (so != at - table || scs > q->cs - at || sus > q->us - made || scs > SEG_MAX || sus > SEG_MAX) {
+                sr_seterr(err, errlen, "rfa: the file at %llu's segments do not fit it", (unsigned long long)q->off); goto done;
+            }
+            size_t on = 0, used = 0;
+            uint64_t got = 0;
+            char e2[256];
+            int lzo = lzt_lzo1x_split(src + at, (size_t)scs, dec, 0, sus, ops, &on, &got, &used, e2, sizeof e2) == 0 && got == sus && used == scs;
+            int r = 0;
+            if (lzo) {
+                r = sr_check(b, sr_build_count(b), K_LZO, 0, src + at, scs, dec, sus, ops, on, err, errlen);
+                if (r < 0) goto done;
+            }
+            if (r) {
+                if (sr_put(b, K_LZO, 0, scs, dec, sus, ops, on, err, errlen) != VG_OK) goto done;
+                ++nlzo;
+            } else if (scs == sus) {
+                if (sr_stored(b, c, q->off + at, scs, err, errlen) != VG_OK) goto done;
+                ++nraw;
+            } else {
+                sr_seterr(err, errlen, "rfa: a segment of the file at %llu does not decode: %s", (unsigned long long)q->off, e2); goto done;
+            }
+            at += scs;
+            made += sus;
+        }
+        if (at != q->cs || made != q->us) { sr_seterr(err, errlen, "rfa: the file at %llu's segments do not add up to its sizes", (unsigned long long)q->off); goto done; }
+    }
+    if (sr_raw(b, c, pos, c->size - pos, err, errlen) != VG_OK) goto done;
+    rc = sr_finish(b, c->size, err, errlen);
+    if (rc == VG_OK)
+        sr_seterr(err, errlen, "rfa: %llu LZO1X segments by ops, %llu segments stored, %llu files stored", (unsigned long long)nlzo,
+                  (unsigned long long)nraw, (unsigned long long)nstored);
+done:
+    sr_build_free(b);
+    free(src); free(dec); free(ops);
+    rfree(&a);
+    return rc;
+}
+
+static uint64_t rfa_encoded_size(const vg_reader *content, const vg_reader *record, char *err, size_t errlen) { return sr_encoded_size(&SP, content, record, err, errlen); }
+static void *rfa_encoder_open(const vg_reader *content, const vg_reader *record, char *err, size_t errlen) { return sr_enc_open(&SP, content, record, err, errlen); }
+static int rfa_encode(void *e, uint64_t at, void *buf, size_t n, char *err, size_t errlen) { return sr_enc_read(e, at, buf, n, err, errlen); }
+static void rfa_encoder_close(void *e) { sr_enc_close(e); }
+
+const vg_plugin vg_plugin_rfa = {
+    VG_PLUGIN_ABI, "RFA", 1,
+    "Refractor archive (Battlefield 1942, Vietnam): LZO1X segments kept as their ops (no LZO compressor: GPL)",
+    rfa_recognise, rfa_list, rfa_decode, rfa_encoded_size, rfa_encoder_open, rfa_encode, rfa_encoder_close,
+    0, NULL, NULL, NULL, NULL   /* no side inputs */
+};
