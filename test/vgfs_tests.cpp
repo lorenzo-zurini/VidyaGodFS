@@ -3190,6 +3190,102 @@ TEST(unity_plugins_list_and_code_a_bundle_and_its_serialized_file_through_the_ho
     CHECK(SRecord.size() < 400);                    //the metadata (compressed) and the trailer: the padding costs nothing
 }
 
+// ==========================================================================
+// The FSB plugin through the host (src/plugins/fsb.c; its own tests: test/plugins/test_fsb.c): an FMOD Studio bank (RIFF
+// "FEV " whose SND chunk holds an FSB5 of three samples, one sharing another's offset) lists every sample as a range of
+// the content holding exactly its data, the record holds no sample's bytes, and CodedSource makes the bank again bit for
+// bit from content + record. The same sample in another bank is the same bytes in its content (the point: a CID match).
+// ==========================================================================
+namespace {
+std::vector<uint8_t> fsbStudioBank(const std::vector<std::pair<std::string, std::string>> &Samples, const std::string &Meta) {
+    std::vector<uint8_t> Sh, Nt, Data;
+    auto U32 = [](std::vector<uint8_t> &B, uint32_t V) { for (int i = 0; i < 4; ++i) B.push_back(uint8_t(V >> (8 * i))); };
+    std::vector<uint32_t> Off;
+    for (size_t i = 0; i < Samples.size(); ++i) {
+        if (Samples[i].second.empty() && i) { Off.push_back(Off.back()); continue; }      //no data: the one before's offset
+        Off.push_back(uint32_t(Data.size()));
+        Data.insert(Data.end(), Samples[i].second.begin(), Samples[i].second.end());
+        while (Data.size() % 32) Data.push_back(0);
+    }
+    std::string Str;
+    for (size_t i = 0; i < Samples.size(); ++i) {
+        const uint64_t M = 1u | (9u << 1) | ((uint64_t)(Off[i] >> 5) << 7) | ((uint64_t)1000 << 34);
+        U32(Sh, uint32_t(M)); U32(Sh, uint32_t(M >> 32));
+        U32(Sh, (8u << 1) | (6u << 25)); for (int k = 0; k < 8; ++k) Sh.push_back(uint8_t(0xC0 + k));   //an 8-byte chunk
+        U32(Nt, uint32_t(4 * Samples.size() + Str.size())); Str += Samples[i].first; Str.push_back(0);
+    }
+    Nt.insert(Nt.end(), Str.begin(), Str.end());
+    std::vector<uint8_t> F = { 'F', 'S', 'B', '5' };
+    U32(F, 1); U32(F, uint32_t(Samples.size())); U32(F, uint32_t(Sh.size())); U32(F, uint32_t(Nt.size())); U32(F, uint32_t(Data.size())); U32(F, 15);
+    F.resize(0x3C, 0x42);
+    F.insert(F.end(), Sh.begin(), Sh.end()); F.insert(F.end(), Nt.begin(), Nt.end()); F.insert(F.end(), Data.begin(), Data.end());
+    std::vector<uint8_t> B = { 'R', 'I', 'F', 'F', 0, 0, 0, 0, 'F', 'E', 'V', ' ', 'L', 'I', 'S', 'T' };
+    U32(B, uint32_t(Meta.size())); B.insert(B.end(), Meta.begin(), Meta.end());
+    if (Meta.size() & 1) B.push_back(0);
+    const size_t Snd = B.size();
+    B.insert(B.end(), { 'S', 'N', 'D', ' ', 0, 0, 0, 0 });
+    while (B.size() % 32) B.push_back(0);
+    B.insert(B.end(), F.begin(), F.end());
+    const uint32_t SndN = uint32_t(B.size() - Snd - 8), RiffN = uint32_t(B.size() - 8);
+    for (int k = 0; k < 4; ++k) { B[Snd + 4 + k] = uint8_t(SndN >> (8 * k)); B[4 + k] = uint8_t(RiffN >> (8 * k)); }
+    return B;
+}
+} // namespace
+
+TEST(fsb_plugin_lists_and_codes_sound_banks_through_the_host) {
+    const vg_plugin *P = plugins::Find("FSB", 1);
+    CHECK(P != nullptr);
+    if (!P) return;
+    std::mt19937 R(11);
+    std::string Boom, Hiss;
+    for (int i = 0; i < 50000; ++i) Boom += char(R() & 0xFF);
+    for (int i = 0; i < 7001; ++i) Hiss += char(i % 7 ? R() & 0xFF : 0);
+    std::vector<uint8_t> Contents[2];
+    for (int Build = 0; Build < 2; ++Build) {
+        //the second build: other metadata, the samples in another order, a sample more; boom.wav is the same
+        const std::vector<std::pair<std::string, std::string>> S = Build == 0
+            ? std::vector<std::pair<std::string, std::string>>{ { "boom", Boom }, { "hiss", Hiss }, { "hiss_alias", "" } }
+            : std::vector<std::pair<std::string, std::string>>{ { "new", Hiss.substr(0, 999) }, { "boom", Boom } };
+        const std::vector<uint8_t> A = fsbStudioBank(S, Build == 0 ? std::string("event metadata, version 1") : std::string("v2"));
+        auto Src = std::make_shared<MemByteSource>(A);
+        vg_reader Rd{ const_cast<std::vector<uint8_t> *>(&A), A.size(), [](void *C, uint64_t At, void *Buf, size_t N) { std::memcpy(Buf, static_cast<std::vector<uint8_t> *>(C)->data() + At, N); return VG_OK; } };
+        CHECK(P->recognise(&Rd) == 1);
+        std::vector<plugins::Member> Ms; std::string Err;
+        CHECK(plugins::List(*P, *Src, Ms, Err));
+        CHECK_EQ(Ms.size(), S.size());
+        struct W { std::vector<uint8_t> B; static int Put(void *Ctx, const void *Bytes, size_t Len) { auto *w = static_cast<W *>(Ctx); w->B.insert(w->B.end(), (const uint8_t *)Bytes, (const uint8_t *)Bytes + Len); return VG_OK; } };
+        W Cw, Rw; vg_writer CW{ &Cw, W::Put }, RW{ &Rw, W::Put };
+        char E[512] = "";
+        CHECK(P->decode(&Rd, &CW, &RW, E, sizeof E) == VG_OK);
+        if (E[0]) std::cerr << "  decode: " << E << "\n";
+        CHECK(Rw.B.size() < A.size() - Cw.B.size() + 200);                     //the record: the skeleton, no sample
+        const plugins::Member *BoomM = nullptr;
+        for (auto &M : Ms) if (M.path == "boom") BoomM = &M;
+        CHECK(BoomM != nullptr);
+        if (BoomM) {
+            CHECK(BoomM->where == VG_IN_CONTENT && BoomM->extents.size() == 1 && BoomM->size == (Boom.size() + 31) / 32 * 32);
+            if (BoomM->extents.size() == 1 && BoomM->extents[0].at + BoomM->size <= Cw.B.size()) {
+                CHECK(std::memcmp(Cw.B.data() + BoomM->extents[0].at, Boom.data(), Boom.size()) == 0);
+                Contents[Build].assign(Cw.B.begin() + long(BoomM->extents[0].at), Cw.B.begin() + long(BoomM->extents[0].at + BoomM->size));
+            }
+        }
+        if (Build == 0) {
+            const plugins::Member *H = nullptr, *Al = nullptr;
+            for (auto &M : Ms) { if (M.path == "hiss") H = &M; if (M.path == "hiss_alias") Al = &M; }
+            CHECK(H && Al && H->extents.size() == 1 && Al->extents.size() == 1 && H->extents[0].at == Al->extents[0].at && H->size == Al->size);
+        }
+        auto Out = plugins::CodedSource(*P, std::make_shared<MemByteSource>(Cw.B), std::make_shared<MemByteSource>(Rw.B), Err);
+        CHECK(Out != nullptr);
+        if (!Out) { std::cerr << "  CodedSource: " << Err << "\n"; continue; }
+        CHECK_EQ(Out->size(), uint64_t(A.size()));
+        std::vector<uint8_t> Got(A.size());
+        bool Ok = true;
+        for (size_t At = 0; At < A.size() && Ok; At += 999) Ok = Out->preadAll(Got.data() + At, std::min<size_t>(999, A.size() - At), At);
+        CHECK(Ok && Got == A);
+    }
+    CHECK(!Contents[0].empty() && Contents[0] == Contents[1]);                  //the same sample, the same member bytes
+}
+
 // KEEP-subtree durability: MODIFYING a file that exists only in a LOWER layer, under an rw-passthrough
 // subtree, must copy up INTO the passthrough source (durable) — not the ephemeral writelayer. This was
 // the "seeded config never persists the game's changes" hole: creates went durable, edits vanished.
