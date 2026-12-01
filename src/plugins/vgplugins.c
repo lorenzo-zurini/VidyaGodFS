@@ -3,6 +3,7 @@
 
 #include <string.h>
 
+extern const vg_plugin vg_plugin_afs;
 extern const vg_plugin vg_plugin_bsa;
 extern const vg_plugin vg_plugin_cab;
 extern const vg_plugin vg_plugin_cab2;
@@ -10,6 +11,9 @@ extern const vg_plugin vg_plugin_cdsector;
 extern const vg_plugin vg_plugin_cfb;
 extern const vg_plugin vg_plugin_cdsector2;
 extern const vg_plugin vg_plugin_fsb;
+extern const vg_plugin vg_plugin_dgo;
+extern const vg_plugin vg_plugin_dk2wad;
+extern const vg_plugin vg_plugin_grp;
 extern const vg_plugin vg_plugin_inno;
 extern const vg_plugin vg_plugin_innoexe;
 extern const vg_plugin vg_plugin_iscab;
@@ -19,11 +23,15 @@ extern const vg_plugin vg_plugin_iso9660v3;
 extern const vg_plugin vg_plugin_iso9660v4;
 extern const vg_plugin vg_plugin_unityfs;
 extern const vg_plugin vg_plugin_unitysf;
+extern const vg_plugin vg_plugin_ozlb;
+extern const vg_plugin vg_plugin_rff;
+extern const vg_plugin vg_plugin_wad;
 extern const vg_plugin vg_plugin_xdvdfs;
 extern const vg_plugin vg_plugin_zip;
 extern const vg_plugin vg_plugin_zip2;
 
 const vg_plugin *const vg_plugins[] = {
+    &vg_plugin_afs,
     &vg_plugin_bsa,
     &vg_plugin_cab,
     &vg_plugin_cab2,
@@ -31,6 +39,9 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_cdsector2,
     &vg_plugin_fsb,
     &vg_plugin_cfb,
+    &vg_plugin_dgo,
+    &vg_plugin_dk2wad,
+    &vg_plugin_grp,
     &vg_plugin_inno,
     &vg_plugin_innoexe,
     &vg_plugin_iscab,
@@ -40,6 +51,9 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_iso9660v4,
     &vg_plugin_unityfs,
     &vg_plugin_unitysf,
+    &vg_plugin_ozlb,
+    &vg_plugin_rff,
+    &vg_plugin_wad,
     &vg_plugin_xdvdfs,
     &vg_plugin_zip,
     &vg_plugin_zip2,

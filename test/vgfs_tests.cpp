@@ -3379,6 +3379,77 @@ TEST(cfb_plugin_lists_and_codes_compound_files_through_the_host) {
     CHECK(Rw.B.size() < 1200);
 }
 
+// ==========================================================================
+// The simple archive plugins through the host (src/plugins: wad.c, grp.c, afs.c, dgo.c, ozlb.c, rff.c, dk2wad.c; their
+// own tests: test/plugins/test_<name>.c). A Jak II style CGO: OZLB codes the oZlB file (its LZO1X kept as instructions
+// without literals), CodedSource makes it again bit for bit from content + record, and the content is a DGO the DGO
+// plugin lists as ranges of it (the converter's recursion). A WAD lists its lumps as ranges of the container.
+// ==========================================================================
+TEST(simple_archive_plugins_list_and_code_through_the_host) {
+    for (const char *N : { "AFS", "DGO", "DK2WAD", "GRP", "OZLB", "RFF", "WAD" }) CHECK(plugins::Find(N, 1) != nullptr);
+    const vg_plugin *Oz = plugins::Find("OZLB", 1), *Dgo = plugins::Find("DGO", 1), *Wad = plugins::Find("WAD", 1);
+    if (!Oz || !Dgo || !Wad) return;
+    auto U32 = [](std::vector<uint8_t> &B, uint32_t V) { for (int i = 0; i < 4; ++i) B.push_back(uint8_t(V >> (8 * i))); };
+    auto Name = [](std::vector<uint8_t> &B, const std::string &S, size_t W) { B.insert(B.end(), S.begin(), S.end()); B.resize(B.size() + W - S.size(), 0); };
+    //the plain CGO: one object of 96 bytes ("gcommon"), a repeating pattern
+    std::vector<uint8_t> Obj;
+    for (int i = 0; i < 96; ++i) Obj.push_back(uint8_t("gkernel!"[i % 8]));
+    std::vector<uint8_t> Cgo;
+    U32(Cgo, 1); Name(Cgo, "KERNEL.CGO", 60); U32(Cgo, uint32_t(Obj.size())); Name(Cgo, "gcommon", 60);
+    Cgo.insert(Cgo.end(), Obj.begin(), Obj.end());
+    //its LZO1X stream: the first 136 bytes as literals (the first byte: 17 + 136), then the last 88 as one match 8 back
+    //(32-63: length 88 = 2 + 86 → 32 | 0 and the extension 86 - 31 = 55; distance 8 → (8 - 1) << 2), then the end
+    const size_t Lits = Cgo.size() - 88;
+    std::vector<uint8_t> Z = { uint8_t(17 + Lits) };
+    Z.insert(Z.end(), Cgo.begin(), Cgo.begin() + long(Lits));
+    Z.insert(Z.end(), { 32, 55, uint8_t(7 << 2), 0, 0x11, 0, 0 });
+    std::vector<uint8_t> A = { 'o', 'Z', 'l', 'B' };
+    U32(A, uint32_t(Cgo.size())); U32(A, uint32_t(Z.size()));
+    A.insert(A.end(), Z.begin(), Z.end());
+    A.resize(A.size() + 1000, 0);                                   //the disc's padding
+    auto Src = std::make_shared<MemByteSource>(A);
+    std::vector<plugins::Member> Ms; std::string Err;
+    CHECK(plugins::List(*Oz, *Src, Ms, Err));
+    CHECK(Ms.size() == 1 && Ms[0].path == "data" && Ms[0].where == VG_IN_CONTENT && Ms[0].size == Cgo.size());
+    struct W { std::vector<uint8_t> B; static int Put(void *Ctx, const void *Bytes, size_t Len) { auto *w = static_cast<W *>(Ctx); w->B.insert(w->B.end(), (const uint8_t *)Bytes, (const uint8_t *)Bytes + Len); return VG_OK; } };
+    W Cw, Rw; vg_writer CW{ &Cw, W::Put }, RW{ &Rw, W::Put };
+    vg_reader Rd{ &A, A.size(), [](void *C, uint64_t At, void *Buf, size_t N) { std::memcpy(Buf, static_cast<std::vector<uint8_t> *>(C)->data() + At, N); return VG_OK; } };
+    char E[512] = "";
+    CHECK(Oz->decode(&Rd, &CW, &RW, E, sizeof E) == VG_OK);
+    if (E[0]) std::cerr << "  decode: " << E << "\n";
+    CHECK(Cw.B == Cgo);
+    //the record holds the instructions only: none of the 136 literal bytes
+    CHECK(Rw.B.size() < 56 + 16 + 8);
+    auto Out = plugins::CodedSource(*Oz, std::make_shared<MemByteSource>(Cw.B), std::make_shared<MemByteSource>(Rw.B), Err);
+    CHECK(Out != nullptr);
+    if (Out) {
+        CHECK_EQ(Out->size(), uint64_t(A.size()));
+        std::vector<uint8_t> Got(A.size());
+        bool Ok = true;
+        for (size_t At = 0; At < A.size() && Ok; At += 33) Ok = Out->preadAll(Got.data() + At, std::min<size_t>(33, A.size() - At), At);
+        CHECK(Ok && Got == A);
+    }
+    //the content is a DGO: its object is a range of it
+    auto Content = std::make_shared<MemByteSource>(Cw.B);
+    std::vector<plugins::Member> Objs;
+    CHECK(plugins::List(*Dgo, *Content, Objs, Err));
+    CHECK(Objs.size() == 1 && Objs[0].path == "gcommon" && Objs[0].where == VG_IN_CONTAINER && Objs[0].extents.size() == 1);
+    if (Objs.size() == 1 && Objs[0].extents.size() == 1) CHECK(std::memcmp(Cw.B.data() + Objs[0].extents[0].at, Obj.data(), Obj.size()) == 0);
+    //a WAD: lumps as ranges of the container, a map's lumps told apart by ~2
+    std::vector<uint8_t> Wd = { 'P', 'W', 'A', 'D' };
+    U32(Wd, 4); U32(Wd, 12 + 10);
+    Wd.insert(Wd.end(), { 't', 'h', 'i', 'n', 'g', 's', '1', '2', '3', '4' });
+    auto Lump = [&](uint32_t At, uint32_t N, const std::string &Nm) { U32(Wd, At); U32(Wd, N); Name(Wd, Nm, 8); };
+    Lump(0, 0, "MAP01"); Lump(12, 6, "THINGS"); Lump(0, 0, "MAP02"); Lump(18, 4, "THINGS");
+    std::vector<plugins::Member> Lumps;
+    auto WSrc = std::make_shared<MemByteSource>(Wd);
+    CHECK(plugins::List(*Wad, *WSrc, Lumps, Err));
+    CHECK(Lumps.size() == 4);
+    for (auto &M : Lumps)
+        if (M.path == "THINGS~2") CHECK(M.where == VG_IN_CONTAINER && M.extents.size() == 1 && M.extents[0].at == 18 && M.extents[0].n == 4);
+    CHECK(std::any_of(Lumps.begin(), Lumps.end(), [](const plugins::Member &M) { return M.path == "THINGS~2"; }));
+}
+
 // KEEP-subtree durability: MODIFYING a file that exists only in a LOWER layer, under an rw-passthrough
 // subtree, must copy up INTO the passthrough source (durable) — not the ephemeral writelayer. This was
 // the "seeded config never persists the game's changes" hole: creates went durable, edits vanished.
