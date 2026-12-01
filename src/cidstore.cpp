@@ -1,5 +1,6 @@
 // cidstore.cpp - GEN 10: files by CID, made from their recipes (see cidstore.h).
 #include "cidstore.h"
+#include "vgdelta.h"
 #include "coding.h"
 #include "pluginsource.h"
 #include "hostio.h"
@@ -186,16 +187,7 @@ struct Store::ZCache {
 namespace {
 //Where decoded zpatch files go: VIDYAGODFS_SCRATCH, else $XDG_CACHE_HOME/vidyagodfs, else ~/.cache/vidyagodfs (the SSD
 //on every machine we have). Each file is unlinked as soon as it is made: its space lives only while it is mapped.
-std::string ScratchDir()
-{
-    std::string D;
-    if (const char *E = std::getenv("VIDYAGODFS_SCRATCH"); E && *E) D = E;
-    else if (const char *X = std::getenv("XDG_CACHE_HOME"); X && *X) D = std::string(X) + "/vidyagodfs";
-    else if (const char *H = std::getenv("HOME"); H && *H) D = std::string(H) + "/.cache/vidyagodfs";
-    else D = "/tmp/vidyagodfs";
-    std::error_code Ec; std::filesystem::create_directories(D, Ec);
-    return D;
-}
+std::string ScratchDir() { return vgdelta::ScratchDir(); }
 
 //Bytes made into a sink: an unlinked scratch file, mapped when done (POSIX), else memory (Windows: no map path here).
 struct Sink {

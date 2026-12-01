@@ -12,6 +12,7 @@
 #include <string>
 #include <unordered_map>
 #include <vector>
+#include <span>
 
 // ---------------------------------------------------------------------------
 // .vgdelta — a random-access, layerable, compressed binary delta of one whole (zip) byte-stream against a
@@ -48,6 +49,10 @@ struct BlockRec {
     uint32_t compLen   = 0;
     uint32_t uncompLen = 0;
 };
+
+// Where VidyaGodFS keeps scratch files (decoded zpatch files, a delta chain's flat maps): VIDYAGODFS_SCRATCH, else
+// $XDG_CACHE_HOME/vidyagodfs, else ~/.cache/vidyagodfs (the SSD on every machine we have); made if missing.
+std::string ScratchDir();
 
 // One .vgdelta file's ADD-block store — the literal bytes it introduced. A flattened DeltaByteSource keeps one
 // per delta file in the collapsed chain, so its ADD segments read straight from the original file (no copy).
@@ -94,7 +99,9 @@ public:
     bool     scattered() const override { return true; }
     uint64_t size() const override { return TargetSize; }
     size_t   runs() const { return Segs.size(); }   // the flat map's runs (tests)
-    const std::vector<FlatSeg> &flatRuns() const { return Segs; }   // (tests)
+    std::span<const FlatSeg> flatRuns() const { return Segs; }
+    // Whether its flat map lies in a scratch file on the SSD, mapped, rather than in memory (tests).
+    bool     runsOnDisk() const { return SegKeep != nullptr; }
     //Whether a run continues the one before it (the same kind, from where it ended, of the same file): never, once
     //Create has joined them (tests).
     bool     runsLeftUnjoined() const {
@@ -115,7 +122,13 @@ private:
 
     std::shared_ptr<ByteSource>              BaseSrc;    // the ULTIMATE (non-delta) base — for COPY
     std::vector<std::shared_ptr<AddSource>>  AddSources; // one per delta file surviving in the flattened chain
-    std::vector<FlatSeg>                     Segs;       // flat, sorted by targetOff, gap-free over [0,TargetSize)
+    //flat, sorted by targetOff, gap-free over [0,TargetSize): in OwnSegs, or (over kSpillSegBytes) in an unlinked
+    //scratch file on the SSD, mapped (SegKeep), so a mount of a long chain holds no map in memory (KCD1's 131 layers held
+    //5.8 GB, a map of the whole chain each)
+    std::span<const FlatSeg>                 Segs;
+    std::vector<FlatSeg>                     OwnSegs;
+    std::shared_ptr<void>                    SegKeep;
+    void Settle(std::vector<FlatSeg> V);
     uint64_t                                 TargetSize = 0;
     std::mutex                               PrefMu;     // the last ranges prefetched: one inside them is not again
     std::array<std::pair<uint64_t, uint64_t>, 16> Prefetched{};

@@ -3,6 +3,10 @@
 #include <thread>
 #include <condition_variable>
 #include "vgdelta.h"
+#ifndef _WIN32
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 #include <zstd.h>
 
@@ -217,7 +221,7 @@ bool ParseDelta(const std::shared_ptr<ByteSource> &delta, Parsed &P, std::string
 }
 
 // Largest flat segment with targetOff <= o.
-size_t SegAt(const std::vector<FlatSeg> &segs, uint64_t o) {
+size_t SegAt(std::span<const FlatSeg> segs, uint64_t o) {
     size_t i = (size_t)(std::upper_bound(segs.begin(), segs.end(), o,
                    [](uint64_t v, const FlatSeg &s) { return v < s.targetOff; }) - segs.begin());
     return i ? i - 1 : 0;
@@ -234,6 +238,7 @@ std::shared_ptr<DeltaByteSource> DeltaByteSource::Create(std::shared_ptr<ByteSou
 
     auto D = std::shared_ptr<DeltaByteSource>(new DeltaByteSource());
     D->TargetSize = P.targetSize;
+    std::vector<FlatSeg> V;
 
     if (auto *bd = dynamic_cast<DeltaByteSource *>(base.get())) {
         // COMPOSE: rewrite this delta's COPY-from-M ranges through the base's flat map (M over the ultimate
@@ -242,17 +247,17 @@ std::shared_ptr<DeltaByteSource> DeltaByteSource::Create(std::shared_ptr<ByteSou
         D->AddSources = bd->AddSources;                 // indices preserved; this file appended
         uint32_t thisAdd = (uint32_t)D->AddSources.size();
         D->AddSources.push_back(P.add);
-        const std::vector<FlatSeg> &B = bd->Segs;
-        D->Segs.reserve(P.segs.size());
+        const std::span<const FlatSeg> B = bd->Segs;
+        V.reserve(P.segs.size());
         for (const RawSeg &s : P.segs) {
-            if (s.kind == KIND_ADD) { D->Segs.push_back({ 0, s.len, s.srcOff, thisAdd, KIND_ADD }); continue; }
+            if (s.kind == KIND_ADD) { V.push_back({ 0, s.len, s.srcOff, thisAdd, KIND_ADD }); continue; }
             uint64_t m = s.srcOff, rem = s.len; size_t bi = SegAt(B, m);
             while (rem > 0 && bi < B.size()) {
                 const FlatSeg &bs = B[bi];
                 uint64_t bsEnd = bs.targetOff + bs.len;
                 if (m < bs.targetOff || m >= bsEnd) { err = "vgdelta: compose gap"; return nullptr; }
                 uint64_t take = std::min(bsEnd, m + rem) - m;
-                D->Segs.push_back({ 0, take, bs.srcOff + (m - bs.targetOff), bs.addSrc, bs.kind });
+                V.push_back({ 0, take, bs.srcOff + (m - bs.targetOff), bs.addSrc, bs.kind });
                 m += take; rem -= take; ++bi;
             }
             if (rem > 0) { err = "vgdelta: compose out of range"; return nullptr; }
@@ -266,8 +271,8 @@ std::shared_ptr<DeltaByteSource> DeltaByteSource::Create(std::shared_ptr<ByteSou
         }
         D->BaseSrc = std::move(base);
         D->AddSources.push_back(P.add);
-        D->Segs.reserve(P.segs.size());
-        for (const RawSeg &s : P.segs) D->Segs.push_back({ 0, s.len, s.srcOff, 0, s.kind });
+        V.reserve(P.segs.size());
+        for (const RawSeg &s : P.segs) V.push_back({ 0, s.len, s.srcOff, 0, s.kind });
     }
 
     //Runs that continue each other (the same kind, from where the last one ended, of the same file) are one run: a
@@ -275,24 +280,74 @@ std::shared_ptr<DeltaByteSource> DeltaByteSource::Create(std::shared_ptr<ByteSou
     //and a read issues a pread per run.
     {
         size_t W = 0;
-        for (size_t R = 0; R < D->Segs.size(); ++R)
+        for (size_t R = 0; R < V.size(); ++R)
         {
-            const FlatSeg &s = D->Segs[R];
+            const FlatSeg &s = V[R];
             if (s.len == 0) continue;
             if (W > 0)
             {
-                FlatSeg &p = D->Segs[W - 1];
+                FlatSeg &p = V[W - 1];
                 if (p.kind == s.kind && p.srcOff + p.len == s.srcOff && (s.kind == KIND_COPY || p.addSrc == s.addSrc))
                 { p.len += s.len; continue; }
             }
-            D->Segs[W++] = s;
+            V[W++] = s;
         }
-        D->Segs.resize(W);
-        D->Segs.shrink_to_fit();
+        V.resize(W);
+        V.shrink_to_fit();
     }
-    uint64_t t = 0; for (FlatSeg &s : D->Segs) { s.targetOff = t; t += s.len; }
+    uint64_t t = 0; for (FlatSeg &s : V) { s.targetOff = t; t += s.len; }
     if (t != D->TargetSize) { err = "vgdelta: flat segments do not cover target"; return nullptr; }
+    D->Settle(std::move(V));
     return D;
+}
+
+std::string ScratchDir()
+{
+    std::string D;
+    if (const char *E = std::getenv("VIDYAGODFS_SCRATCH"); E && *E) D = E;
+    else if (const char *X = std::getenv("XDG_CACHE_HOME"); X && *X) D = std::string(X) + "/vidyagodfs";
+    else if (const char *H = std::getenv("HOME"); H && *H) D = std::string(H) + "/.cache/vidyagodfs";
+    else D = "/tmp/vidyagodfs";
+    std::error_code Ec; std::filesystem::create_directories(D, Ec);
+    return D;
+}
+
+//A flat map past VGFS_SPILL_SEG_BYTES (default 4 MiB) goes to an unlinked scratch file on the SSD and is mapped: what a
+//read touches is paged in, the rest stays on disk. Smaller ones (and Windows) stay in memory.
+void DeltaByteSource::Settle(std::vector<FlatSeg> V)
+{
+#ifndef _WIN32
+    const char *E = std::getenv("VGFS_SPILL_SEG_BYTES"); const long long EB = E ? std::atoll(E) : 0;
+    const uint64_t Spill = EB > 0 ? (uint64_t)EB : (4ull << 20);
+    const uint64_t Bytes = (uint64_t)V.size() * sizeof(FlatSeg);
+    if (Bytes > Spill)
+    {
+        std::string T = ScratchDir() + "/vgdelta-segs-XXXXXX";
+        const int Fd = ::mkstemp(T.data());
+        if (Fd >= 0)
+        {
+            ::unlink(T.c_str());
+            bool Ok = true;
+            const char *P = reinterpret_cast<const char *>(V.data());
+            for (uint64_t At = 0; Ok && At < Bytes;)
+            {
+                const ssize_t W = ::pwrite(Fd, P + At, (size_t)std::min<uint64_t>(Bytes - At, 64u << 20), (off_t)At);
+                if (W <= 0) Ok = false; else At += (uint64_t)W;
+            }
+            void *M = Ok ? ::mmap(nullptr, (size_t)Bytes, PROT_READ, MAP_SHARED, Fd, 0) : MAP_FAILED;
+            ::close(Fd);
+            if (M != MAP_FAILED)
+            {
+                SegKeep = std::shared_ptr<void>(M, [Bytes](void *X) { ::munmap(X, (size_t)Bytes); });
+                Segs = std::span<const FlatSeg>(static_cast<const FlatSeg *>(M), V.size());
+                return;                                              // (V freed: the map lives on the SSD now)
+            }
+        }
+    }
+#endif
+    V.shrink_to_fit();
+    OwnSegs = std::move(V);
+    Segs = std::span<const FlatSeg>(OwnSegs.data(), OwnSegs.size());
 }
 
 namespace {

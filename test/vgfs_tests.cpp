@@ -7409,6 +7409,45 @@ TEST(a_decoded_layer_reads_cold_and_deep_without_recursing) {
 // listing with a recipe that does not add up.
 //A member of a VIEW over a file by CID, the bytes the view writes included (a cue sheet written from a disc's table of
 //contents is never stored: the view makes it each time): the view runs once per source and description
+//A delta chain's flat map past VGFS_SPILL_SEG_BYTES lies in an unlinked scratch file on the SSD, mapped, never in memory
+//(KCD1's 131-layer mount held 5.8 GB of them): the chain reads the same either way. Teeth: keep it in memory; spill
+//the wrong number of runs; leave the scratch file on disk.
+TEST(a_delta_chains_flat_map_lies_on_the_ssd_not_in_memory) {
+    TmpDir t;
+    std::filesystem::create_directories(t / "scratch");
+    setenv("VIDYAGODFS_SCRATCH", t.str("scratch").c_str(), 1);
+    setenv("VGFS_SPILL_SEG_BYTES", "1", 1);
+    struct Unset { ~Unset() { unsetenv("VIDYAGODFS_SCRATCH"); unsetenv("VGFS_SPILL_SEG_BYTES"); } } U;
+    std::vector<uint8_t> V0(3u << 20); uint64_t H = 0x9E3779B97F4A7C15ull;
+    for (size_t I = 0; I < V0.size(); I += 8) { H ^= H << 13; H ^= H >> 7; H ^= H << 17; std::memcpy(&V0[I], &H, 8); }
+    std::vector<uint8_t> V1 = V0, V2;
+    for (size_t I = 0; I < V1.size(); I += 70000) V1[I] ^= 0x5A;                       // scattered edits: many runs
+    V2.assign(V1.begin() + 4096, V1.end()); V2.insert(V2.end(), V0.begin(), V0.begin() + 100000);
+    for (size_t I = 33; I < V2.size(); I += 90001) V2[I] ^= 0xA5;
+    const auto D1 = vgdelta::GenerateDelta(V0.data(), V0.size(), V1.data(), V1.size());
+    const auto D2 = vgdelta::GenerateDelta(V1.data(), V1.size(), V2.data(), V2.size());
+    CHECK(!D1.empty() && !D2.empty());
+    std::string err;
+    auto L1 = vgdelta::DeltaByteSource::Create(std::make_shared<MemByteSource>(D1), std::make_shared<MemByteSource>(V0), err);
+    CHECK(L1 != nullptr);
+    auto L2 = L1 ? vgdelta::DeltaByteSource::Create(std::make_shared<MemByteSource>(D2), L1, err) : nullptr;
+    CHECK(L2 != nullptr);
+    if (!L2) return;
+    CHECK(L1->runsOnDisk() && L2->runsOnDisk());
+    CHECK(L2->runs() > 30);
+    std::vector<uint8_t> Got(V2.size());
+    CHECK(L2->preadAll(Got.data(), Got.size(), 0));
+    CHECK(Got == V2);                                                       // (the chain, composed over a mapped map)
+    std::ifstream Maps("/proc/self/maps"); std::string Line; int Mapped = 0;
+    while (std::getline(Maps, Line)) if (Line.find(t.str("scratch") + "/vgdelta-segs-") != std::string::npos && Line.find("(deleted)") != std::string::npos) ++Mapped;
+    CHECK(Mapped >= 2);
+    CHECK(std::filesystem::is_empty(t / "scratch"));
+    //under the threshold: in memory, as before
+    setenv("VGFS_SPILL_SEG_BYTES", "1000000000", 1);
+    auto M1 = vgdelta::DeltaByteSource::Create(std::make_shared<MemByteSource>(D1), std::make_shared<MemByteSource>(V0), err);
+    CHECK(M1 && !M1->runsOnDisk());
+}
+
 //A zpatch file: one zstd frame with its base file's whole bytes as prefix (what `zstd --patch-from` writes), decoded
 //over the base, streamed into an unlinked scratch file on the SSD and mapped. Teeth: decode without the prefix; accept a
 //frame of another size; accept a second frame after it; decode into memory; leave the scratch file on disk; keep the
