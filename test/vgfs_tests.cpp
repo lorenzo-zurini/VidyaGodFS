@@ -7408,10 +7408,13 @@ TEST(a_decoded_layer_reads_cold_and_deep_without_recursing) {
 //A member of a VIEW over a file by CID, the bytes the view writes included (a cue sheet written from a disc's table of
 //contents is never stored: the view makes it each time): the view runs once per source and description
 //A zpatch file: one zstd frame with its base file's whole bytes as prefix (what `zstd --patch-from` writes), decoded
-//whole over the base. Teeth: decode without the prefix; accept a frame of another size; accept a second frame after it.
-static std::string zpatchOf(const std::string &Base, const std::string &Target, bool Checksum = true, bool SaysSize = true) {
+//over the base, streamed into an unlinked scratch file on the SSD and mapped. Teeth: decode without the prefix; accept a
+//frame of another size; accept a second frame after it; decode into memory; leave the scratch file on disk; keep the
+//64 MiB cap.
+static std::string zpatchOf(const std::string &Base, const std::string &Target, bool Checksum = true, bool SaysSize = true, int Level = 19) {
     ZSTD_CCtx *C = ZSTD_createCCtx();
-    ZSTD_CCtx_setParameter(C, ZSTD_c_compressionLevel, 19);
+    ZSTD_CCtx_setParameter(C, ZSTD_c_compressionLevel, Level);
+    ZSTD_CCtx_setParameter(C, ZSTD_c_windowLog, 28);                   // (a window over base and file: what --patch-from sets)
     ZSTD_CCtx_setParameter(C, ZSTD_c_checksumFlag, Checksum ? 1 : 0);
     ZSTD_CCtx_setParameter(C, ZSTD_c_contentSizeFlag, SaysSize ? 1 : 0);
     ZSTD_CCtx_refPrefix(C, Base.data(), Base.size());
@@ -7424,6 +7427,9 @@ static std::string zpatchOf(const std::string &Base, const std::string &Target, 
 TEST(a_listing_serves_a_zpatch_file_decoded_over_its_base) {
     TmpDir t;
     std::string err;
+    std::filesystem::create_directories(t / "scratch");
+    setenv("VIDYAGODFS_SCRATCH", t.str("scratch").c_str(), 1);
+    struct Unset { ~Unset() { unsetenv("VIDYAGODFS_SCRATCH"); } } U;
     std::string Base, Target;
     for (int I = 0; I < 4000; ++I) Base += "line " + std::to_string(I) + " of the old release\n";
     Target = Base; Target.replace(1000, 3, "NEW"); Target += "and a line the new release adds\n";
@@ -7503,9 +7509,28 @@ TEST(a_listing_serves_a_zpatch_file_decoded_over_its_base) {
       auto W = St.get("C", err); std::string Wb(TS, '\0'); CHECK(W && W->preadAll(Wb.data(), Wb.size(), 0) && Wb != Target);
       St.drop("C"); St.put("C", Right);
       auto G = St.get("C", err); std::string Gb(TS, '\0'); CHECK(G && G->preadAll(Gb.data(), Gb.size(), 0) && Gb == Target); }
-    //a zpatch file over 64 MiB, or without its base, tree or member, is refused
+    //a zpatch file over 64 MiB (an edited game archive): decoded into an unlinked scratch file in VIDYAGODFS_SCRATCH and
+    //mapped, never held in memory; the scratch folder left empty
+    { std::string BigBase(70u << 20, '\0'); uint64_t H = 88172645463325252ull;
+      for (size_t I = 0; I < BigBase.size(); I += 8) { H ^= H << 13; H ^= H >> 7; H ^= H << 17; std::memcpy(&BigBase[I], &H, 8); }
+      std::string BigT = BigBase; BigT.replace(12345, 5, "EDIT!"); BigT.replace(50u << 20, 4, "MORE"); BigT += std::string(2u << 20, 'z');
+      writeFile(t / "bigbase.bin", BigBase);
+      writeStoreZip(t / "treeb.vgtz", { {"TREE.txt", "VGTREE 2\n", false}, {"patch/b.zst", zpatchOf(BigBase, BigT, true, true, 1), false} });
+      cidstore::Recipe Bb, Bz;
+      CHECK(cidstore::ParseRecipe(nlohmann::json::parse(nlohmann::json({ {"kind", "plain"}, {"size", (uint64_t)BigBase.size()}, {"file", t.str("bigbase.bin")} }).dump()), Bb, err));
+      CHECK(cidstore::ParseRecipe(nlohmann::json::parse(nlohmann::json({ {"kind", "zpatch"}, {"size", (uint64_t)BigT.size()}, {"file", t.str("treeb.vgtz")}, {"src", "Cbb"}, {"member", "patch/b.zst"} }).dump()), Bz, err));
+      cidstore::Store St({ {"Cbb", Bb}, {"Cbz", Bz} });
+      auto G = St.get("Cbz", err);
+      std::string Got(BigT.size(), '\0');
+      CHECK(G && G->preadAll(Got.data(), Got.size(), 0));
+      CHECK(Got == BigT);
+      std::ifstream Maps("/proc/self/maps"); std::string Line; bool Mapped = false;
+      while (std::getline(Maps, Line)) if (Line.find(t.str("scratch") + "/zpatch-") != std::string::npos && Line.find("(deleted)") != std::string::npos) Mapped = true;
+      CHECK(Mapped);                                                    // (its bytes: a deleted scratch file, mapped)
+      CHECK(std::filesystem::is_empty(t / "scratch")); }                // (unlinked as soon as it was made)
+    //a zpatch file without its base, tree or member is refused (its size is the frame's business: zstd's window)
     cidstore::Recipe X;
-    CHECK(!cidstore::ParseRecipe(nlohmann::json::parse(R"({"kind":"zpatch","size":67108865,"file":"t","src":"C","member":"m"})"), X, err));
+    CHECK(cidstore::ParseRecipe(nlohmann::json::parse(R"({"kind":"zpatch","size":67108865,"file":"t","src":"C","member":"m"})"), X, err));
     CHECK(!cidstore::ParseRecipe(nlohmann::json::parse(R"({"kind":"zpatch","size":1,"file":"t","member":"m"})"), X, err));
     CHECK(!cidstore::ParseRecipe(nlohmann::json::parse(R"({"kind":"zpatch","size":1,"src":"C","member":"m"})"), X, err));
     CHECK(cidstore::ParseRecipe(nlohmann::json::parse(R"({"kind":"zpatch","size":67108864,"file":"t","src":"C","member":"m"})"), X, err));

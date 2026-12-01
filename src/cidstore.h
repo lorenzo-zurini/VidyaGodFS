@@ -46,7 +46,7 @@ struct Recipe {
 // {"kind":"patch","size":N,"file":T,"src":CID,"member":"patch/…"}
 // {"kind":"zpatch","size":N,"file":T,"src":CID | "srcs":[CID,…],"member":"patch/…"}  (one zstd frame with its base's whole bytes,
 //  or several bases joined in order, as its prefix,
-//  what `zstd --patch-from` writes, its frame saying the file's size: decoded whole on first read, one at a time per
+//  what `zstd --patch-from` writes, its frame saying the file's size: streamed to an SSD scratch file on first read, one decode per
 //  store, kept in the store's bounded cache of such files by recipe)
 // {"kind":"coded","size":N,"file":T,"member":"rec/…","src":CID,"plugin":"vmdesc","version":1,"description":{…} | "desc":"desc/…",
 //  "sides":[CID,…]}  (desc: the tree member holding its description, read once per tree)
@@ -63,9 +63,10 @@ public:
     // for the store's life. (Bytes are not checked against the CID here: the application's cache checks every recipe it
     // hands a mount, once, when it first chooses it.)
     static constexpr int kMaxDepth = 1024;   // (a long build history's chain; each level a few hundred bytes of stack)
-    // zpatch: a file and its base held together while it decodes; what is decoded is kept up to kZCache bytes in all
-    // (the least recently read dropped first, decoded again when read again)
-    static constexpr uint64_t kZPatchMax = 64ull << 20, kZPatchBaseMax = 256ull << 20, kZCache = 256ull << 20;
+    // zpatch: streamed into an unlinked scratch file on the SSD (VIDYAGODFS_SCRATCH, else ~/.cache/vidyagodfs) and
+    // mapped, never held in memory; its base at most zstd's 2 GiB window; up to kZDisk bytes of decoded files kept in all
+    // (the least recently read let go first, decoded again when read again)
+    static constexpr uint64_t kZPatchBaseMax = 2ull << 30, kZDisk = 32ull << 30;
     std::shared_ptr<ByteSource> get(const std::string &Cid, std::string &Err);
     size_t recipes() const { return R.size(); }
     // (the application's cache, checking recipes one by one) a recipe given, or taken back with what was made of it
