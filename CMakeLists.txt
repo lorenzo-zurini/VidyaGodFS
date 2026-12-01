@@ -113,6 +113,12 @@ target_include_directories(vgfs_xz545 PRIVATE third_party/xz545 third_party/xz54
 target_compile_options(vgfs_xz545 PRIVATE -O2 -w)
 target_include_directories(vgfs_plugins PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
 target_link_libraries(vgfs_plugins PUBLIC vgfs_lzxmakecab vgfs_lzma920 vgfs_lz4r131 vgfs_lz4v194 vgfs_bz108 vgfs_xz545 ZLIB::ZLIB)
+# The VFS4A plugin makes Metro: Last Light Redux's linked LZ4 blocks again with lz4 r117's streaming compressor
+# (third_party/lz4r117: unchanged, BSD-2), its symbols renamed (lz4r117_names.h) like the others'
+add_library(vgfs_lz4r117 STATIC third_party/lz4r117/vg_lz4.c)
+set_target_properties(vgfs_lz4r117 PROPERTIES C_STANDARD 99 POSITION_INDEPENDENT_CODE ON)
+target_compile_options(vgfs_lz4r117 PRIVATE -O2 -w)
+target_link_libraries(vgfs_plugins PUBLIC vgfs_lz4r117)
 if(VGFS_SANITIZE)
     target_compile_options(vgfs_plugins PRIVATE -fsanitize=address,undefined -fno-omit-frame-pointer)
     target_link_options(vgfs_plugins PUBLIC -fsanitize=address,undefined)
@@ -261,6 +267,9 @@ if(VGFS_BUILD_TESTS)
         target_include_directories(vgfs_ptest_${N} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/test/plugins)
         if(N STREQUAL "bsa")   # it makes LZ4 frames with the plugins' own lz4 r131
             target_include_directories(vgfs_ptest_${N} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/third_party/lz4r131)
+        endif()
+        if(N STREQUAL "vfs4a")   # it makes linked LZ4 blocks with the plugins' own lz4 r117 ("lz4r117/lz4.h")
+            target_include_directories(vgfs_ptest_${N} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
         endif()
         if(N STREQUAL "unity" OR N STREQUAL "bzip2")   # LZ4HC blocks with the plugins' own lz4 1.9.4 ("lz4v194/lz4hc.h"),
             # bzip2 streams with their own bzip2 1.0.8 ("bzip2108/bzlib.h")

@@ -63,6 +63,7 @@ extern const vg_plugin vg_plugin_refpack;
 extern const vg_plugin vg_plugin_rez;
 extern const vg_plugin vg_plugin_sga;
 extern const vg_plugin vg_plugin_tar;
+extern const vg_plugin vg_plugin_vfs4a;
 
 const vg_plugin *const vg_plugins[] = {
     &vg_plugin_afs,
@@ -119,6 +120,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_unityfs,
     &vg_plugin_unitysf,
     &vg_plugin_upkg,
+    &vg_plugin_vfs4a,
     &vg_plugin_wad,
     &vg_plugin_xdvdfs,
     &vg_plugin_xz,

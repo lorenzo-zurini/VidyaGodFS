@@ -1,0 +1,683 @@
+/* vfs4a.c - the VFS4A format plugin, version 1 (vgplugin.h): the .vfs0/.vfs1 archives of 4A Games' engine (Metro 2033
+ * of 2010, Metro: Last Light Redux of 2014), whose directory is a separate index file, the plugin's SIDE INPUT 1: the
+ * folder's content.vfx (Last Light Redux) or content.vfi (Metro 2033). Segments, record and listing: segrec.h.
+ *
+ * THE FORMAT. A .vfsN is 8 bytes (a zero word and a word of its own), its files' data back to back, then 24 bytes (3, 16
+ * and the index's 16-byte GUID). The index names every archive of the folder (its file name and size) and every file:
+ *   .vfx (version 1, compression 1): version, compression, the GUID, the archive, file and duplicate counts; per archive
+ *     its name (NUL-terminated), its level names (a count, then each NUL-terminated) and its size; per entry a 16-bit
+ *     flags word, then a folder's child count (16-bit) and first child (32-bit), or a file's archive (16-bit), offset,
+ *     decoded and stored sizes (32-bit each); then its name: a length byte (the name and its NUL), a key byte, and the
+ *     name's bytes each XORed with the key, then a NUL. Entry 0 is the root folder; a path is its folders' names and
+ *     the file's, by '\'. Then per duplicate 20 bytes: flags, archive, offset, decoded and stored size, and the entry
+ *     whose name it carries. Then 8 more bytes.
+ *   .vfi: chunks (a 32-bit id, a 32-bit size, the body): 0xFFFFFFFF (a zero word and the GUID), then per archive a chunk
+ *     whose id is its number, holding sub-chunks 0 (its name, NUL-terminated, and its size), 1 (its files: per file a
+ *     32-bit hash, offset, decoded and stored size, a name length (with its NUL) and the name XORed with the hash's low
+ *     byte, then a NUL) and 2 (a zero word).
+ * The archive a container is: the one whose stated size is the container's (refused when none or two are, or when the
+ * GUID at its end is not the index's). A file whose stored size equals its decoded size is stored as it is. Otherwise:
+ *   Last Light Redux: LZ4 BLOCKS, each a 32-bit size (the block's, its 8 header bytes included), a 32-bit decoded size,
+ *     and an LZ4 block whose matches may reach into the file's earlier blocks (a linked stream per file, 192 KiB blocks);
+ *   Metro 2033: QuickLZ 1.5 level 3 CHUNKS of a streaming state (matches reach into the file's earlier chunks), each its
+ *     3-byte header (flags, then the chunk's and its decoded size as bytes) or 9-byte one (flags bit 1: 32-bit sizes);
+ *     flags bit 0 clear: the chunk's data is stored.
+ *
+ * PIECES: the ranges of the container the entries name (files and duplicates), each once (entries naming the very same
+ * range share it), not overlapping, between the header and the trailer. Gaps (the header, the trailer, anything between
+ * pieces) are kept RAW.
+ * CONTENT: each piece's decoded bytes, in container order. MEMBERS: every entry of the archive (files, then duplicates by
+ * their entry's name), at its piece's decoded bytes (sr_list's names and duplicates).
+ * SEGMENTS: a stored piece is SR_STORED. A Redux file's blocks are each a segment of kind L117 when lz4 r117's streaming
+ * compressor makes the file's every block again (arg bit 0: the file's first block, where the stream starts anew), else
+ * each block is of kind LZ4T (its ops, lztok.h). A 2033 chunk is of kind QLZ: its header then its ops (a stored chunk:
+ * its header). A block or chunk that its kind does not make again is SR_KEEP. A file that does not decode refuses the
+ * archive (the index states its decoded size). HEAD: one byte, the index's kind (1 .vfx, 2 .vfi).
+ *
+ * Bounds: an index of at most 256 MiB, a compressed file of at most 1 GiB decoded, an L117 block of at most 4 MiB
+ * decoded (a larger one is LZ4T).
+ */
+#include "lz4r117/lz4r117_names.h"
+#include "lz4r117/lz4.h"
+
+#include "lztok.h"
+#include "segrec.h"
+#include "vgplugin.h"
+
+#include <stdlib.h>
+#include <string.h>
+
+#define IDX_MAX (256u << 20)
+#define FILE_MAX (1u << 30)
+#define L117_MAX (4u << 20)
+#define KB64 65536u
+
+enum { K_L117 = SR_CODED, K_LZ4T = SR_CODED + 1, K_QLZ = SR_CODED + 2 };
+enum { IX_VFX = 1, IX_VFI = 2 };
+
+static uint32_t rd32(const unsigned char *p) { return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24; }
+static uint16_t rd16(const unsigned char *p) { return (uint16_t)(p[0] | p[1] << 8); }
+static void wr32(unsigned char *p, uint32_t v) { for (int i = 0; i < 4; ++i) p[i] = (unsigned char)(v >> (8 * i)); }
+
+/* ---- the index --------------------------------------------------------------------------------------------------- */
+
+typedef struct ventry { uint64_t off, us, cs; uint32_t name_at, name_n; uint32_t parent; uint8_t xkey; uint8_t dup; } ventry;
+
+typedef struct vindex {
+    int kind;
+    unsigned char *d;
+    size_t n;
+    unsigned char guid[16];
+    ventry *e;              /* the entries of the chosen archive (files, then duplicates) */
+    size_t ne;
+    /* .vfx: all entries (folders too), to build paths */
+    uint32_t nall;
+    uint32_t *parent;       /* per entry its folder (UINT32_MAX: the root) */
+    uint32_t *nm_at; uint8_t *nm_n; uint8_t *nm_key;
+} vindex;
+
+static void vfree(vindex *x)
+{
+    free(x->d); free(x->e); free(x->parent); free(x->nm_at); free(x->nm_n); free(x->nm_key);
+    memset(x, 0, sizeof *x);
+}
+
+static int push_e(vindex *x, size_t *cap, ventry v)
+{
+    if (x->ne >= VG_MAX_MEMBERS) return -1;
+    if (x->ne == *cap) {
+        size_t c = *cap ? *cap * 2 : 1024;
+        ventry *q = realloc(x->e, c * sizeof *q);
+        if (!q) return -1;
+        x->e = q;
+        *cap = c;
+    }
+    x->e[x->ne++] = v;
+    return 0;
+}
+
+/* a NUL-terminated string at d[*p, n): its length, *p past its NUL; -1 when it does not end */
+static long zstr(const unsigned char *d, size_t n, size_t *p)
+{
+    const unsigned char *z = *p < n ? memchr(d + *p, 0, n - *p) : NULL;
+    if (!z) return -1;
+    long L = (long)(z - (d + *p));
+    *p += (size_t)L + 1;
+    return L;
+}
+
+static int parse_vfx(vindex *x, uint64_t csize, char *err, size_t errlen)
+{
+    const unsigned char *d = x->d;
+    size_t n = x->n, p = 36, cap = 0;
+    if (n < 36 || rd32(d) != 1 || rd32(d + 4) != 1) { sr_seterr(err, errlen, "vfs4a: the .vfx is not version 1"); return VG_ERR; }
+    memcpy(x->guid, d + 8, 16);
+    uint32_t npak = rd32(d + 24), nfile = rd32(d + 28), ndup = rd32(d + 32);
+    if (npak > 65536 || nfile > VG_MAX_MEMBERS || ndup > VG_MAX_MEMBERS) { sr_seterr(err, errlen, "vfs4a: the .vfx states too many entries"); return VG_ERR; }
+    long pick = -1;
+    for (uint32_t i = 0; i < npak; ++i) {
+        if (zstr(d, n, &p) < 0 || n - p < 4) goto bad;
+        uint32_t nl = rd32(d + p);
+        p += 4;
+        if (nl > 65536) goto bad;
+        for (uint32_t j = 0; j < nl; ++j) if (zstr(d, n, &p) < 0) goto bad;
+        if (n - p < 4) goto bad;
+        if (rd32(d + p) == csize) {
+            if (pick >= 0) { sr_seterr(err, errlen, "vfs4a: two archives of the index have this container's size"); return VG_ERR; }
+            pick = i;
+        }
+        p += 4;
+    }
+    if (pick < 0) { sr_seterr(err, errlen, "vfs4a: no archive of the index has this container's size"); return VG_ERR; }
+    x->nall = nfile;
+    x->parent = malloc((nfile ? nfile : 1) * sizeof *x->parent);
+    x->nm_at = malloc((nfile ? nfile : 1) * sizeof *x->nm_at);
+    x->nm_n = malloc(nfile ? nfile : 1);
+    x->nm_key = malloc(nfile ? nfile : 1);
+    if (!x->parent || !x->nm_at || !x->nm_n || !x->nm_key) { sr_seterr(err, errlen, "vfs4a: out of memory"); return VG_ERR; }
+    for (uint32_t i = 0; i < nfile; ++i) x->parent[i] = UINT32_MAX;
+    for (uint32_t i = 0; i < nfile; ++i) {
+        if (n - p < 2) goto bad;
+        uint16_t fl = rd16(d + p);
+        p += 2;
+        ventry v = { 0 };
+        int file = 0;
+        if (fl & 8) {
+            if (n - p < 6) goto bad;
+            uint32_t cnt = rd16(d + p), first = rd32(d + p + 2);
+            p += 6;
+            if (first > nfile || cnt > nfile - first) goto bad;
+            for (uint32_t k = first; k < first + cnt; ++k) {
+                if (k <= i || x->parent[k] != UINT32_MAX) goto bad;   /* children come after their folder, once */
+                x->parent[k] = i;
+            }
+        } else {
+            if (n - p < 14) goto bad;
+            uint32_t pak = rd16(d + p);
+            v.off = rd32(d + p + 2); v.us = rd32(d + p + 6); v.cs = rd32(d + p + 10);
+            p += 14;
+            file = pak == (uint32_t)pick;
+        }
+        if (n - p < 2) goto bad;
+        uint32_t L = d[p];
+        uint8_t key = d[p + 1];
+        if (L == 0 || n - p < 2 + (size_t)L || d[p + 1 + L] != 0) goto bad;
+        x->nm_at[i] = (uint32_t)(p + 2);
+        x->nm_n[i] = (uint8_t)(L - 1);
+        x->nm_key[i] = key;
+        p += 2 + L;
+        if (file) {
+            v.parent = i;   /* the entry whose path it has */
+            if (push_e(x, &cap, v)) { sr_seterr(err, errlen, "vfs4a: out of memory"); return VG_ERR; }
+        }
+    }
+    for (uint32_t i = 0; i < ndup; ++i) {
+        if (n - p < 20) goto bad;
+        uint32_t pak = rd16(d + p + 2), idx = rd32(d + p + 16);
+        if (idx >= nfile) goto bad;
+        if (pak == (uint32_t)pick) {
+            ventry v = { rd32(d + p + 4), rd32(d + p + 8), rd32(d + p + 12), 0, 0, idx, 0, 1 };
+            if (push_e(x, &cap, v)) { sr_seterr(err, errlen, "vfs4a: out of memory"); return VG_ERR; }
+        }
+        p += 20;
+    }
+    return VG_OK;
+bad:
+    sr_seterr(err, errlen, "vfs4a: the .vfx does not read at its byte %zu", p);
+    return VG_ERR;
+}
+
+static int parse_vfi(vindex *x, uint64_t csize, char *err, size_t errlen)
+{
+    const unsigned char *d = x->d;
+    size_t n = x->n, p = 0, cap = 0;
+    int guid = 0, found = 0;
+    while (p < n) {
+        if (n - p < 8) goto bad;
+        uint32_t id = rd32(d + p), sz = rd32(d + p + 4);
+        p += 8;
+        if (sz > n - p) goto bad;
+        size_t end = p + sz;
+        if (id == 0xFFFFFFFFu) {
+            if (sz != 20 || guid) goto bad;
+            memcpy(x->guid, d + p + 4, 16);
+            guid = 1;
+            p = end;
+            continue;
+        }
+        size_t q = p, files_at = 0, files_n = 0;
+        int named = 0;
+        uint64_t psize = 0;
+        while (q < end) {
+            if (end - q < 8) goto bad;
+            uint32_t sid = rd32(d + q), ss = rd32(d + q + 4);
+            q += 8;
+            if (ss > end - q) goto bad;
+            if (sid == 0) {
+                size_t r = q;
+                if (zstr(d, q + ss, &r) < 0 || q + ss - r != 4) goto bad;
+                psize = rd32(d + r);
+                named = 1;
+            } else if (sid == 1) { files_at = q; files_n = ss; }
+            q += ss;
+        }
+        if (!named) goto bad;
+        if (psize == csize) {
+            if (found) { sr_seterr(err, errlen, "vfs4a: two archives of the index have this container's size"); return VG_ERR; }
+            found = 1;
+            size_t r = files_at, fend = files_at + files_n;
+            while (r < fend) {
+                if (fend - r < 20) goto bad;
+                uint32_t h = rd32(d + r), L = rd32(d + r + 16);
+                if (L == 0 || L > fend - r - 20 || d[r + 20 + L - 1] != 0) goto bad;
+                ventry v = { rd32(d + r + 4), rd32(d + r + 8), rd32(d + r + 12), (uint32_t)(r + 20), L - 1, 0, (uint8_t)h, 0 };
+                if (push_e(x, &cap, v)) { sr_seterr(err, errlen, "vfs4a: out of memory"); return VG_ERR; }
+                r += 20 + L;
+            }
+        }
+        p = end;
+    }
+    if (!guid) goto bad;
+    if (!found) { sr_seterr(err, errlen, "vfs4a: no archive of the index has this container's size"); return VG_ERR; }
+    return VG_OK;
+bad:
+    sr_seterr(err, errlen, "vfs4a: the .vfi does not read at its byte %zu", p);
+    return VG_ERR;
+}
+
+/* reads the index, finds the container's archive among its archives and checks the container's head and trailer */
+static int vopen(vindex *x, const vg_reader *c, const vg_reader *side, char *err, size_t errlen)
+{
+    memset(x, 0, sizeof *x);
+    if (side->size < 8 || side->size > IDX_MAX) { sr_seterr(err, errlen, "vfs4a: the side input is not an index this plugin reads"); return VG_ERR; }
+    x->n = (size_t)side->size;
+    x->d = malloc(x->n);
+    if (!x->d) { sr_seterr(err, errlen, "vfs4a: out of memory"); return VG_ERR; }
+    if (sr_rd(side, 0, x->d, x->n) != VG_OK) { sr_seterr(err, errlen, "vfs4a: the index does not read"); vfree(x); return VG_ERR; }
+    x->kind = rd32(x->d) == 0xFFFFFFFFu ? IX_VFI : IX_VFX;
+    int rc = x->kind == IX_VFI ? parse_vfi(x, c->size, err, errlen) : parse_vfx(x, c->size, err, errlen);
+    if (rc != VG_OK) { vfree(x); return VG_ERR; }
+    unsigned char t[24];
+    if (c->size < 32 || sr_rd(c, c->size - 24, t, 24) != VG_OK || rd32(t) != 3 || rd32(t + 4) != 16 || memcmp(t + 8, x->guid, 16) != 0) {
+        sr_seterr(err, errlen, "vfs4a: the archive's trailer does not carry the index's GUID"); vfree(x); return VG_ERR;
+    }
+    return VG_OK;
+}
+
+/* ---- pieces -------------------------------------------------------------------------------------------------------- */
+
+typedef struct vpiece { uint64_t off, cs, us, content_at; } vpiece;
+
+typedef struct vlayout { vpiece *p; size_t np; uint32_t *piece_of; uint64_t content; } vlayout;
+
+static void lfree(vlayout *L) { free(L->p); free(L->piece_of); memset(L, 0, sizeof *L); }
+
+static void sort_ix(uint32_t *ix, uint32_t *tmp, size_t n, const ventry *e)
+{
+    if (n < 2) return;
+    size_t h = n / 2;
+    sort_ix(ix, tmp, h, e);
+    sort_ix(ix + h, tmp, n - h, e);
+    size_t i = 0, j = h, k = 0;
+    while (i < h && j < n) {
+        const ventry *a = &e[ix[i]], *b = &e[ix[j]];
+        int le = a->off != b->off ? a->off < b->off : a->cs != b->cs ? a->cs < b->cs : ix[i] < ix[j];
+        tmp[k++] = le ? ix[i++] : ix[j++];
+    }
+    while (i < h) tmp[k++] = ix[i++];
+    while (j < n) tmp[k++] = ix[j++];
+    memcpy(ix, tmp, n * sizeof *ix);
+}
+
+static int vlayout_make(const vindex *x, uint64_t csize, vlayout *L, char *err, size_t errlen)
+{
+    memset(L, 0, sizeof *L);
+    size_t ne = x->ne;
+    uint32_t *ix = malloc((ne ? ne : 1) * sizeof *ix), *tmp = malloc((ne ? ne : 1) * sizeof *tmp);
+    L->p = calloc(ne ? ne : 1, sizeof *L->p);
+    L->piece_of = malloc((ne ? ne : 1) * sizeof *L->piece_of);
+    if (!ix || !tmp || !L->p || !L->piece_of) { free(ix); free(tmp); lfree(L); sr_seterr(err, errlen, "vfs4a: out of memory"); return VG_ERR; }
+    size_t m = 0;
+    for (size_t i = 0; i < ne; ++i) {
+        L->piece_of[i] = UINT32_MAX;
+        if (x->e[i].cs) ix[m++] = (uint32_t)i;
+        else if (x->e[i].us) { free(ix); free(tmp); lfree(L); sr_seterr(err, errlen, "vfs4a: an entry stores no bytes of a file that has some"); return VG_ERR; }
+    }
+    sort_ix(ix, tmp, m, x->e);
+    free(tmp);
+    uint64_t end = 8, cat = 0;
+    for (size_t k = 0; k < m; ++k) {
+        const ventry *v = &x->e[ix[k]];
+        if (L->np && v->off == L->p[L->np - 1].off && v->cs == L->p[L->np - 1].cs) {
+            if (v->us != L->p[L->np - 1].us) { free(ix); lfree(L); sr_seterr(err, errlen, "vfs4a: two entries share stored bytes but not their decoded size"); return VG_ERR; }
+            L->piece_of[ix[k]] = (uint32_t)(L->np - 1);
+            continue;
+        }
+        if (v->off < end || v->off > csize - 24 || v->cs > csize - 24 - v->off) {
+            free(ix); lfree(L); sr_seterr(err, errlen, "vfs4a: an entry's bytes at %llu overlap another's or the archive's head or trailer", (unsigned long long)v->off); return VG_ERR;
+        }
+        if (v->us != v->cs && v->us > FILE_MAX) { free(ix); lfree(L); sr_seterr(err, errlen, "vfs4a: a compressed file decodes to more than %u bytes", FILE_MAX); return VG_ERR; }
+        vpiece *q = &L->p[L->np];
+        q->off = v->off; q->cs = v->cs; q->us = v->us; q->content_at = cat;
+        L->piece_of[ix[k]] = (uint32_t)L->np++;
+        cat += v->us;
+        end = v->off + v->cs;
+    }
+    free(ix);
+    L->content = cat;
+    return VG_OK;
+}
+
+/* ---- the generator ------------------------------------------------------------------------------------------------- */
+
+typedef struct gstate {
+    void *lz;                 /* lz4 r117's stream (NULL until the first L117 block) */
+    char *buf;                /* its input buffer: 64 KiB of history and a block */
+    size_t used;
+    unsigned char *tmp;       /* its output */
+    uint64_t next;            /* the segment the stream is ready for (UINT64_MAX: none) */
+} gstate;
+
+static void *g_new(const unsigned char *head, size_t head_n, char *err, size_t errlen)
+{
+    if (head_n != 1 || (head[0] != IX_VFX && head[0] != IX_VFI)) { sr_seterr(err, errlen, "vfs4a: the record's head does not read"); return NULL; }
+    gstate *g = calloc(1, sizeof *g);
+    if (!g) { sr_seterr(err, errlen, "vfs4a: out of memory"); return NULL; }
+    g->next = UINT64_MAX;
+    return g;
+}
+
+static void g_free(void *s)
+{
+    gstate *g = s;
+    if (!g) return;
+    if (g->lz) vglz117_LZ4_free(g->lz);
+    free(g->buf);
+    free(g->tmp);
+    free(g);
+}
+
+static int g_check(const sr_seg *s, char *err, size_t errlen)
+{
+    int ok = 1;
+    if (s->kind == K_L117) ok = s->r_n == 0 && s->n >= 8 && s->c_n <= L117_MAX && s->arg <= 1;
+    else if (s->kind == K_LZ4T) ok = s->n >= 9 && s->arg == 0;
+    else if (s->kind == K_QLZ) ok = s->r_n >= 3 && s->n >= 3 && s->arg == 0;
+    if (!ok) sr_seterr(err, errlen, "vfs4a: a segment's sizes do not fit its kind");
+    return ok ? VG_OK : VG_ERR;
+}
+
+/* feeds one block to the stream: its compressed size, or -1 */
+static int l117_feed(gstate *g, const unsigned char *p, size_t n)
+{
+    if (g->used + n > KB64 + L117_MAX) {
+        char *nb = vglz117_LZ4_slideInputBuffer(g->lz);
+        g->used = (size_t)(nb - g->buf);
+        if (g->used + n > KB64 + L117_MAX) return -1;
+    }
+    memcpy(g->buf + g->used, p, n);
+    int k = vglz117_LZ4_compress_continue(g->lz, g->buf + g->used, (char *)g->tmp, (int)n);
+    g->used += n;
+    return n && k <= 0 ? -1 : k;
+}
+
+static int l117_reset(gstate *g)
+{
+    if (!g->lz) {
+        g->buf = malloc(KB64 + L117_MAX);
+        g->tmp = malloc((size_t)vglz117_LZ4_compressBound((int)L117_MAX));
+        if (!g->buf || !g->tmp) return -1;
+        g->lz = vglz117_LZ4_create(g->buf);
+        if (!g->lz) return -1;
+    } else if (vglz117_LZ4_resetStreamState(g->lz, g->buf) != 0) return -1;
+    g->used = 0;
+    return 0;
+}
+
+static int gen(void *state, sr_src *src, uint64_t i, const sr_seg *s, const unsigned char *content, const unsigned char *rec,
+               unsigned char *out, char *err, size_t errlen)
+{
+    gstate *g = state;
+    if (s->kind == K_L117) {
+        if (s->arg & 1) {
+            if (l117_reset(g)) { sr_seterr(err, errlen, "vfs4a: out of memory"); return VG_ERR; }
+        } else if (g->next != i) {
+            /* the stream again from the file's first block */
+            uint64_t j = i;
+            for (;;) {
+                if (j == 0) { sr_seterr(err, errlen, "vfs4a: a linked block has no first block before it"); return VG_ERR; }
+                --j;
+                const sr_seg *t; const unsigned char *tc, *tr;
+                if (sr_fetch(src, j, &t, &tc, &tr, err, errlen) != VG_OK) return VG_ERR;
+                if (t->kind != K_L117) { sr_seterr(err, errlen, "vfs4a: a linked block follows another kind"); return VG_ERR; }
+                if (t->arg & 1) break;
+            }
+            if (l117_reset(g)) { sr_seterr(err, errlen, "vfs4a: out of memory"); return VG_ERR; }
+            for (; j < i; ++j) {
+                const sr_seg *t; const unsigned char *tc, *tr;
+                if (sr_fetch(src, j, &t, &tc, &tr, err, errlen) != VG_OK) return VG_ERR;
+                if (l117_feed(g, tc, (size_t)t->c_n) < 0) { g->next = UINT64_MAX; sr_seterr(err, errlen, "vfs4a: lz4 r117 refused a block"); return VG_ERR; }
+            }
+        }
+        g->next = UINT64_MAX;
+        int k = l117_feed(g, content, (size_t)s->c_n);
+        if (k < 0 || (uint64_t)k + 8 != s->n) { sr_seterr(err, errlen, "vfs4a: lz4 r117 does not make block %llu again", (unsigned long long)i); return VG_ERR; }
+        wr32(out, (uint32_t)s->n);
+        wr32(out + 4, (uint32_t)s->c_n);
+        memcpy(out + 8, g->tmp, (size_t)k);
+        g->next = i + 1;
+        return VG_OK;
+    }
+    if (s->kind == K_LZ4T) {
+        wr32(out, (uint32_t)s->n);
+        wr32(out + 4, (uint32_t)s->c_n);
+        if (lzt_lz4_build(rec, (size_t)s->r_n, content, s->c_n, out + 8, (size_t)s->n - 8)) { sr_seterr(err, errlen, "vfs4a: an LZ4 block's ops do not make it"); return VG_ERR; }
+        return VG_OK;
+    }
+    if (s->kind == K_QLZ) {
+        size_t h = (rec[0] & 2) ? 9 : 3;
+        if (s->r_n < h || s->n < h) { sr_seterr(err, errlen, "vfs4a: a QuickLZ chunk's header does not fit"); return VG_ERR; }
+        memcpy(out, rec, h);
+        if (!(rec[0] & 1)) {
+            if (s->n - h != s->c_n || s->r_n != h) { sr_seterr(err, errlen, "vfs4a: a stored QuickLZ chunk's sizes do not fit"); return VG_ERR; }
+            memcpy(out + h, content, (size_t)s->c_n);
+            return VG_OK;
+        }
+        if (lzt_qlz3_build(rec + h, (size_t)(s->r_n - h), content, s->c_n, out + h, (size_t)(s->n - h))) { sr_seterr(err, errlen, "vfs4a: a QuickLZ chunk's ops do not make it"); return VG_ERR; }
+        return VG_OK;
+    }
+    sr_seterr(err, errlen, "vfs4a: no such kind");
+    return VG_ERR;
+}
+
+static const sr_plugin SP = { "vfs4a", { 'V', 'G', 'V', 'F', 'S', '4', 'A', '1' }, 3, gen, g_new, g_free, g_check };
+
+/* ---- list ----------------------------------------------------------------------------------------------------------- */
+
+/* an entry's path (raw bytes, '\' separated) into buf (room for VG_MAX_PATH + 1); its length, or -1 */
+static long entry_path(const vindex *x, const ventry *v, unsigned char *buf)
+{
+    if (x->kind == IX_VFI) {
+        if (v->name_n > VG_MAX_PATH) return -1;
+        for (uint32_t k = 0; k < v->name_n; ++k) buf[k] = x->d[v->name_at + k] ^ v->xkey;
+        return v->name_n;
+    }
+    /* .vfx: the entry's name, its folders' before it */
+    uint32_t chain[256];
+    int nc = 0;
+    for (uint32_t j = v->parent; j != UINT32_MAX && j != 0; j = x->parent[j]) {
+        if (nc == 256) return -1;
+        chain[nc++] = j;
+    }
+    size_t o = 0;
+    for (int k = nc - 1; k >= 0; --k) {
+        uint32_t j = chain[k];
+        if (o + x->nm_n[j] + 1 > VG_MAX_PATH) return -1;
+        for (uint32_t b = 0; b < x->nm_n[j]; ++b) buf[o++] = x->d[x->nm_at[j] + b] ^ x->nm_key[j];
+        if (k) buf[o++] = '\\';
+    }
+    return (long)o;
+}
+
+static int vfs_list(const vg_reader *c, const vg_reader *sides, vg_member_fn fn, void *user, char *err, size_t errlen)
+{
+    vindex x;
+    vlayout L;
+    if (vopen(&x, c, &sides[0], err, errlen) != VG_OK) return VG_ERR;
+    if (vlayout_make(&x, c->size, &L, err, errlen) != VG_OK) { vfree(&x); return VG_ERR; }
+    int rc = VG_ERR;
+    sr_list *l = sr_list_new();
+    unsigned char *buf = malloc(VG_MAX_PATH + 1);
+    if (!l || !buf) { sr_seterr(err, errlen, "vfs4a: out of memory"); goto done; }
+    for (size_t i = 0; i < x.ne; ++i) {
+        long n = entry_path(&x, &x.e[i], buf);
+        if (n < 0) { sr_seterr(err, errlen, "vfs4a: an entry's path is too long or too deep"); goto done; }
+        uint32_t pi = L.piece_of[i];
+        uint64_t at = pi == UINT32_MAX ? 0 : L.p[pi].content_at;
+        if (sr_list_add(l, buf, (size_t)n, at, x.e[i].us, err, errlen) != VG_OK) goto done;
+    }
+    rc = sr_list_emit(l, fn, user, err, errlen);
+done:
+    free(buf);
+    sr_list_free(l);
+    lfree(&L);
+    vfree(&x);
+    return rc;
+}
+
+/* ---- decode --------------------------------------------------------------------------------------------------------- */
+
+typedef struct dstat { uint64_t l117, lz4t, qlz, keep, stored; } dstat;
+
+static int decode_lz4(sr_build *b, const unsigned char *src, const vpiece *q, unsigned char *dec, unsigned char *ops, dstat *st,
+                      char *err, size_t errlen)
+{
+    /* the blocks */
+    size_t nb = 0, cap = 0;
+    struct blk { uint64_t at, n, c_at, c_n, ops_at, ops_n; } *bl = NULL;
+    uint64_t p = 0, o = 0;
+    size_t on = 0;
+    while (p < q->cs) {
+        if (q->cs - p < 8) { free(bl); sr_seterr(err, errlen, "vfs4a: a file's last LZ4 block has no room for its header"); return VG_ERR; }
+        uint64_t bc = rd32(src + p), bu = rd32(src + p + 4);
+        if (bc < 9 || bc > q->cs - p || bu > q->us - o) { free(bl); sr_seterr(err, errlen, "vfs4a: a file's LZ4 blocks do not fit it"); return VG_ERR; }
+        size_t used, before = on;
+        uint64_t made;
+        if (lzt_lz4_split(src + p + 8, (size_t)(bc - 8), dec, o, o + bu, ops, &on, &made, &used, err, errlen)) { free(bl); return VG_ERR; }
+        if (made != bu || used != bc - 8) { free(bl); sr_seterr(err, errlen, "vfs4a: an LZ4 block does not decode to its stated size"); return VG_ERR; }
+        if (nb == cap) {
+            cap = cap ? cap * 2 : 64;
+            struct blk *nbl = realloc(bl, cap * sizeof *bl);
+            if (!nbl) { free(bl); sr_seterr(err, errlen, "vfs4a: out of memory"); return VG_ERR; }
+            bl = nbl;
+        }
+        struct blk B = { p, bc, o, bu, before, on - before };
+        bl[nb++] = B;
+        p += bc;
+        o += bu;
+    }
+    if (o != q->us) { free(bl); sr_seterr(err, errlen, "vfs4a: a file's LZ4 blocks decode to %llu bytes, its entry states %llu", (unsigned long long)o, (unsigned long long)q->us); return VG_ERR; }
+    /* lz4 r117 for the whole file, or each block by its ops */
+    int all = 1;
+    uint64_t base = sr_build_count(b);
+    for (size_t k = 0; k < nb && all; ++k) {
+        if (bl[k].c_n > L117_MAX) { all = 0; break; }
+        int r = sr_check(b, base + k, K_L117, k == 0, src + bl[k].at, bl[k].n, dec + bl[k].c_at, bl[k].c_n, NULL, 0, err, errlen);
+        if (r < 0) { free(bl); return VG_ERR; }
+        all = r;
+    }
+    for (size_t k = 0; k < nb; ++k) {
+        const struct blk *B = &bl[k];
+        int rc;
+        if (all) { rc = sr_put(b, K_L117, k == 0, B->n, dec + B->c_at, B->c_n, NULL, 0, err, errlen); st->l117++; }
+        else {
+            int r = sr_check(b, sr_build_count(b), K_LZ4T, 0, src + B->at, B->n, dec + B->c_at, B->c_n, ops + B->ops_at, B->ops_n, err, errlen);
+            if (r < 0) { free(bl); return VG_ERR; }
+            if (r) { rc = sr_put(b, K_LZ4T, 0, B->n, dec + B->c_at, B->c_n, ops + B->ops_at, B->ops_n, err, errlen); st->lz4t++; }
+            else { rc = sr_keep(b, src + B->at, B->n, dec + B->c_at, B->c_n, err, errlen); st->keep++; }
+        }
+        if (rc != VG_OK) { free(bl); return VG_ERR; }
+    }
+    free(bl);
+    return VG_OK;
+}
+
+static int decode_qlz(sr_build *b, const unsigned char *src, const vpiece *q, unsigned char *dec, unsigned char *ops, dstat *st,
+                      char *err, size_t errlen)
+{
+    uint64_t p = 0, o = 0;
+    while (p < q->cs) {
+        unsigned fl = src[p];
+        size_t h = (fl & 2) ? 9 : 3;
+        if (q->cs - p < h) { sr_seterr(err, errlen, "vfs4a: a QuickLZ chunk's header runs past its file"); return VG_ERR; }
+        uint64_t cc = h == 9 ? rd32(src + p + 1) : src[p + 1], uu = h == 9 ? rd32(src + p + 5) : src[p + 2];
+        if (cc < h || cc > q->cs - p || uu > q->us - o) { sr_seterr(err, errlen, "vfs4a: a file's QuickLZ chunks do not fit it"); return VG_ERR; }
+        size_t on = 0, used = 0;
+        memcpy(ops, src + p, h);
+        on = h;
+        if (fl & 1) {
+            if (lzt_qlz3_split(src + p + h, (size_t)(cc - h), dec, o, uu, ops, &on, &used, err, errlen)) return VG_ERR;
+            if (used != cc - h) { sr_seterr(err, errlen, "vfs4a: a QuickLZ chunk ends before its stated size"); return VG_ERR; }
+        } else {
+            if (cc - h != uu) { sr_seterr(err, errlen, "vfs4a: a stored QuickLZ chunk's sizes differ"); return VG_ERR; }
+            memcpy(dec + o, src + p + h, (size_t)uu);
+        }
+        int r = sr_check(b, sr_build_count(b), K_QLZ, 0, src + p, cc, dec + o, uu, ops, on, err, errlen);
+        if (r < 0) return VG_ERR;
+        int rc = r ? sr_put(b, K_QLZ, 0, cc, dec + o, uu, ops, on, err, errlen) : sr_keep(b, src + p, cc, dec + o, uu, err, errlen);
+        if (rc != VG_OK) return VG_ERR;
+        if (r) st->qlz++; else st->keep++;
+        p += cc;
+        o += uu;
+    }
+    if (o != q->us) { sr_seterr(err, errlen, "vfs4a: a file's QuickLZ chunks decode to %llu bytes, its entry states %llu", (unsigned long long)o, (unsigned long long)q->us); return VG_ERR; }
+    return VG_OK;
+}
+
+static int vfs_decode(const vg_reader *c, const vg_reader *sides, vg_writer *content, vg_writer *record, char *err, size_t errlen)
+{
+    vindex x;
+    vlayout L;
+    if (vopen(&x, c, &sides[0], err, errlen) != VG_OK) return VG_ERR;
+    if (vlayout_make(&x, c->size, &L, err, errlen) != VG_OK) { vfree(&x); return VG_ERR; }
+    unsigned char head = (unsigned char)x.kind;
+    int qlz = x.kind == IX_VFI;
+    vfree(&x);
+    int rc = VG_ERR;
+    unsigned char *src = NULL, *dec = NULL, *ops = NULL;
+    size_t srccap = 0, deccap = 0;
+    dstat st = { 0 };
+    sr_build *b = sr_build_new(&SP, content, record, &head, 1, err, errlen);
+    if (!b) { lfree(&L); return VG_ERR; }
+    uint64_t pos = 0;
+    for (size_t i = 0; i < L.np; ++i) {
+        const vpiece *q = &L.p[i];
+        if (sr_raw(b, c, pos, q->off - pos, err, errlen) != VG_OK) goto done;
+        if (q->cs == q->us) {
+            if (sr_stored(b, c, q->off, q->cs, err, errlen) != VG_OK) goto done;
+            st.stored++;
+        } else {
+            if (q->cs > srccap) {
+                free(src); free(ops);
+                srccap = (size_t)q->cs;
+                src = malloc(srccap);
+                ops = malloc(srccap + 16);
+                if (!src || !ops) { srccap = 0; sr_seterr(err, errlen, "vfs4a: out of memory"); goto done; }
+            }
+            if (q->us > deccap) {
+                free(dec);
+                deccap = (size_t)q->us;
+                dec = malloc(deccap);
+                if (!dec) { deccap = 0; sr_seterr(err, errlen, "vfs4a: out of memory"); goto done; }
+            }
+            if (sr_rd(c, q->off, src, (size_t)q->cs) != VG_OK) { sr_seterr(err, errlen, "vfs4a: the archive does not read"); goto done; }
+            int r = qlz ? decode_qlz(b, src, q, dec, ops, &st, err, errlen) : decode_lz4(b, src, q, dec, ops, &st, err, errlen);
+            if (r != VG_OK) goto done;
+        }
+        pos = q->off + q->cs;
+    }
+    if (sr_raw(b, c, pos, c->size - pos, err, errlen) != VG_OK) goto done;
+    rc = sr_finish(b, c->size, err, errlen);
+    if (rc == VG_OK)
+        sr_seterr(err, errlen, "vfs4a: %llu stored, %llu lz4 r117 blocks, %llu LZ4 blocks by ops, %llu QuickLZ chunks by ops, %llu kept",
+                  (unsigned long long)st.stored, (unsigned long long)st.l117, (unsigned long long)st.lz4t, (unsigned long long)st.qlz,
+                  (unsigned long long)st.keep);
+done:
+    sr_build_free(b);
+    free(src);
+    free(dec);
+    free(ops);
+    lfree(&L);
+    return rc;
+}
+
+/* ---- the rest ------------------------------------------------------------------------------------------------------- */
+
+static int vfs_recognise(const vg_reader *c)
+{
+    unsigned char h[4], t[8];
+    if (c->size < 32 || sr_rd(c, 0, h, 4) != VG_OK || sr_rd(c, c->size - 24, t, 8) != VG_OK) return 0;
+    return rd32(h) == 0 && rd32(t) == 3 && rd32(t + 4) == 16;
+}
+
+static uint64_t vfs_encoded_size(const vg_reader *content, const vg_reader *record, const vg_reader *sides, char *err, size_t errlen)
+{
+    (void)sides;
+    return sr_encoded_size(&SP, content, record, err, errlen);
+}
+
+static void *vfs_encoder_open(const vg_reader *content, const vg_reader *record, const vg_reader *sides, char *err, size_t errlen)
+{
+    (void)sides;
+    return sr_enc_open(&SP, content, record, err, errlen);
+}
+
+static int vfs_encode(void *e, uint64_t at, void *buf, size_t n, char *err, size_t errlen) { return sr_enc_read(e, at, buf, n, err, errlen); }
+static void vfs_encoder_close(void *e) { sr_enc_close(e); }
+
+const vg_plugin vg_plugin_vfs4a = {
+    VG_PLUGIN_ABI, "VFS4A", 1,
+    "4A Games .vfs archive (Metro 2033, Metro: Last Light Redux; side 1: the folder's content.vfx or content.vfi): LZ4 blocks made again by lz4 r117, QuickLZ chunks kept as ops",
+    vfs_recognise, NULL, NULL, NULL, NULL, vfs_encode, vfs_encoder_close,
+    1, vfs_list, vfs_decode, vfs_encoded_size, vfs_encoder_open
+};
