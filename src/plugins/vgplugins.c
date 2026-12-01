@@ -14,6 +14,8 @@ extern const vg_plugin vg_plugin_fsb;
 extern const vg_plugin vg_plugin_dgo;
 extern const vg_plugin vg_plugin_dk2wad;
 extern const vg_plugin vg_plugin_grp;
+extern const vg_plugin vg_plugin_chromepak;
+extern const vg_plugin vg_plugin_idpak;
 extern const vg_plugin vg_plugin_inno;
 extern const vg_plugin vg_plugin_innoexe;
 extern const vg_plugin vg_plugin_iscab;
@@ -26,6 +28,8 @@ extern const vg_plugin vg_plugin_unitysf;
 extern const vg_plugin vg_plugin_ozlb;
 extern const vg_plugin vg_plugin_rff;
 extern const vg_plugin vg_plugin_wad;
+extern const vg_plugin vg_plugin_tentonspak;
+extern const vg_plugin vg_plugin_uepak;
 extern const vg_plugin vg_plugin_xdvdfs;
 extern const vg_plugin vg_plugin_zip;
 extern const vg_plugin vg_plugin_zip2;
@@ -42,6 +46,8 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_dgo,
     &vg_plugin_dk2wad,
     &vg_plugin_grp,
+    &vg_plugin_chromepak,
+    &vg_plugin_idpak,
     &vg_plugin_inno,
     &vg_plugin_innoexe,
     &vg_plugin_iscab,
@@ -54,6 +60,8 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_ozlb,
     &vg_plugin_rff,
     &vg_plugin_wad,
+    &vg_plugin_tentonspak,
+    &vg_plugin_uepak,
     &vg_plugin_xdvdfs,
     &vg_plugin_zip,
     &vg_plugin_zip2,

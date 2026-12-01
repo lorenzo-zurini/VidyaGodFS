@@ -3450,6 +3450,107 @@ TEST(simple_archive_plugins_list_and_code_through_the_host) {
     CHECK(std::any_of(Lumps.begin(), Lumps.end(), [](const plugins::Member &M) { return M.path == "THINGS~2"; }));
 }
 
+// ==========================================================================
+// The UEPAK plugin through the host (src/plugins/pak.c; its own tests: test/plugins/test_pak.c): an Unreal Engine 4
+// pak of version 3 as Little Nightmares ships it (stored entries, each aligned to 2048 bytes with zeros) and one of
+// version 8 with zlib blocks list their members as ranges of the content, and CodedSource makes each archive again bit
+// for bit from content + record. The record of the stored one is its directory and a few flags: no file byte.
+// ==========================================================================
+namespace {
+std::vector<uint8_t> uePak(uint32_t Version, uint32_t Align, const std::vector<std::pair<std::string, std::string>> &Files, bool Zlib) {
+    std::vector<uint8_t> B, Idx;
+    auto U32 = [](std::vector<uint8_t> &V, uint32_t X) { for (int i = 0; i < 4; ++i) V.push_back(uint8_t(X >> (8 * i))); };
+    auto U64 = [&](std::vector<uint8_t> &V, uint64_t X) { U32(V, uint32_t(X)); U32(V, uint32_t(X >> 32)); };
+    auto Str = [&](std::vector<uint8_t> &V, const std::string &S) { U32(V, uint32_t(S.size() + 1)); V.insert(V.end(), S.begin(), S.end()); V.push_back(0); };
+    Str(Idx, "../../../");
+    U32(Idx, uint32_t(Files.size()));
+    for (const auto &F : Files) {
+        while (Align && B.size() % Align) B.push_back(0);
+        const uint64_t Off = B.size();
+        std::vector<uint8_t> Data;
+        std::vector<std::pair<uint64_t, uint64_t>> Blocks;
+        const uint32_t Bs = 65536;
+        if (Zlib) {
+            for (size_t At = 0; At < F.second.size(); At += Bs) {
+                const size_t N = std::min<size_t>(Bs, F.second.size() - At);
+                uLongf Zn = compressBound(uLong(N)); std::vector<uint8_t> Z(Zn);
+                compress2(Z.data(), &Zn, reinterpret_cast<const Bytef *>(F.second.data() + At), uLong(N), 6);
+                Blocks.push_back({ Data.size(), Data.size() + Zn });
+                Data.insert(Data.end(), Z.begin(), Z.begin() + long(Zn));
+            }
+        } else Data.assign(F.second.begin(), F.second.end());
+        auto Ser = [&](uint64_t O, uint64_t HdrN) {
+            std::vector<uint8_t> E;
+            U64(E, O); U64(E, Data.size()); U64(E, F.second.size()); U32(E, Zlib ? 1 : 0);
+            for (int i = 0; i < 20; ++i) E.push_back(uint8_t(i * 13 + F.first.size()));
+            if (Zlib) { U32(E, uint32_t(Blocks.size())); for (auto &Bl : Blocks) { U64(E, Bl.first + HdrN + (Version >= 5 ? 0 : Off)); U64(E, Bl.second + HdrN + (Version >= 5 ? 0 : Off)); } }
+            E.push_back(0); U32(E, Zlib ? Bs : 0);
+            return E;
+        };
+        const uint64_t HdrN = Ser(0, 0).size();
+        std::vector<uint8_t> H = Ser(0, HdrN);
+        B.insert(B.end(), H.begin(), H.end());
+        B.insert(B.end(), Data.begin(), Data.end());
+        Str(Idx, F.first);
+        const std::vector<uint8_t> E = Ser(Off, HdrN);
+        Idx.insert(Idx.end(), E.begin(), E.end());
+    }
+    const uint64_t Io = B.size();
+    B.insert(B.end(), Idx.begin(), Idx.end());
+    if (Version >= 7) B.insert(B.end(), 16, 0);
+    if (Version >= 4) B.push_back(0);
+    U32(B, 0x5A6F12E1u); U32(B, Version); U64(B, Io); U64(B, Idx.size()); B.insert(B.end(), 20, 0x11);
+    if (Version >= 8) { const char *Names[5] = { "Zlib", "", "", "", "" }; for (auto *N : Names) { char Nm[32] = {}; std::memcpy(Nm, N, std::strlen(N)); B.insert(B.end(), Nm, Nm + 32); } }
+    return B;
+}
+} // namespace
+
+TEST(uepak_plugin_lists_and_codes_archives_through_the_host) {
+    const vg_plugin *P = plugins::Find("UEPAK", 1);
+    CHECK(P != nullptr);
+    if (!P) return;
+    std::string Text, Mixed;
+    for (int i = 0; i < 150000; ++i) Text += "six and the maw "[i % 16];
+    std::mt19937 R(7);
+    for (int i = 0; i < 90000; ++i) Mixed += char(i % 5 ? 'a' + (R() % 6) : R() & 0xFF);
+    const std::vector<std::pair<std::string, std::string>> Files = { { "Atlas/Content/Text.uasset", Text }, { "Atlas/Content/Mixed.uexp", Mixed }, { "Engine/Small.ini", Mixed.substr(0, 999) } };
+    for (const bool Zlib : { false, true }) {
+        const std::vector<uint8_t> A = Zlib ? uePak(8, 0, Files, true) : uePak(3, 2048, Files, false);
+        auto Src = std::make_shared<MemByteSource>(A);
+        std::vector<plugins::Member> Ms; std::string Err;
+        CHECK(plugins::List(*P, *Src, Ms, Err));
+        struct W { std::vector<uint8_t> B; static int Put(void *Ctx, const void *Bytes, size_t Len) { auto *w = static_cast<W *>(Ctx); w->B.insert(w->B.end(), (const uint8_t *)Bytes, (const uint8_t *)Bytes + Len); return VG_OK; } };
+        W Cw, Rw; vg_writer CW{ &Cw, W::Put }, RW{ &Rw, W::Put };
+        vg_reader Rd{ const_cast<std::vector<uint8_t> *>(&A), A.size(), [](void *C, uint64_t At, void *Buf, size_t N) { std::memcpy(Buf, static_cast<std::vector<uint8_t> *>(C)->data() + At, N); return VG_OK; } };
+        char E[512] = "";
+        CHECK(P->recognise(&Rd) == 1);
+        CHECK(P->decode(&Rd, &CW, &RW, E, sizeof E) == VG_OK);
+        if (E[0]) std::cerr << "  decode: " << E << "\n";
+        size_t Found = 0;
+        for (auto &M : Ms) for (auto &F : Files)
+            if (M.path == F.first) {
+                ++Found;
+                CHECK(M.where == VG_IN_CONTENT && M.size == F.second.size() && M.extents.size() == 1);
+                if (M.extents.size() == 1 && M.extents[0].at + M.extents[0].n <= Cw.B.size())
+                    CHECK(std::memcmp(Cw.B.data() + M.extents[0].at, F.second.data(), F.second.size()) == 0);
+            }
+        CHECK_EQ(Found, Files.size());
+        CHECK_EQ(Cw.B.size(), Text.size() + Mixed.size() + 999);
+        auto Out = plugins::CodedSource(*P, std::make_shared<MemByteSource>(Cw.B), std::make_shared<MemByteSource>(Rw.B), Err);
+        CHECK(Out != nullptr);
+        if (!Out) { std::cerr << "  CodedSource: " << Err << "\n"; continue; }
+        CHECK_EQ(Out->size(), uint64_t(A.size()));
+        std::vector<uint8_t> Got(A.size());
+        bool Ok = true;
+        for (size_t At = 0; At < A.size() && Ok; At += 1777) Ok = Out->preadAll(Got.data() + At, std::min<size_t>(1777, A.size() - At), At);
+        CHECK(Ok && Got == A);
+        //the stored pak's record: its directory (compressed), flags and trailer, no file byte and no padding byte
+        if (!Zlib) CHECK(Rw.B.size() < 400);
+        //zlib blocks cost their settings: far less than their compressed bytes
+        else CHECK(Rw.B.size() < 1500);
+    }
+}
+
 // KEEP-subtree durability: MODIFYING a file that exists only in a LOWER layer, under an rw-passthrough
 // subtree, must copy up INTO the passthrough source (durable) — not the ephemeral writelayer. This was
 // the "seeded config never persists the game's changes" hole: creates went durable, edits vanished.
