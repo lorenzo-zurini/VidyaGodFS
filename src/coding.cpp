@@ -397,6 +397,46 @@ void E8Inverse(uint8_t *b, uint32_t n, uint32_t cur, uint32_t fs) {
 }
 struct ViewFrame { uint32_t n = 0, cur = 0, fs = 0; };
 
+// What lies behind the place of one coded stream's CODE runs, read where the format reads it (an LZMA literal's match byte,
+// anywhere in its dictionary): aligned blocks of the content, shared by the stream's segments (each restored mid-stream
+// reads behind from nothing, and a reader going front to back has every next segment read about what the last ones
+// did), the least recently used going past the format's WINDOW (at least 4 MiB, at most 64 MiB a stream).
+struct BehindCache {
+    static constexpr uint32_t kBlock = 64u << 10;
+    using Block = std::shared_ptr<const std::vector<uint8_t>>;
+    explicit BehindCache(uint64_t Window) : cap(std::min<uint64_t>(64u << 20, std::max<uint64_t>(4u << 20, Window)) + kBlock) {}
+    // the block at At: kept, or read by Fetch, once (a machine asking for a block another is reading waits for it: the
+    // stream's segments decode in parallel and reach the same blocks together); nullptr when Fetch fails
+    template <class F> Block get(uint64_t At, F &&Fetch) {
+        std::unique_lock<std::mutex> l(m);
+        for (;;) {
+            auto it = blocks.find(At);
+            if (it != blocks.end()) { it->second.second = ++clock; return it->second.first; }
+            if (!reading.count(At)) break;
+            cv.wait(l);
+        }
+        reading.insert(At);
+        l.unlock();
+        Block B = Fetch();
+        l.lock();
+        reading.erase(At);
+        if (B) {
+            bytes += B->size();
+            while (bytes > cap && !blocks.empty()) {                    // the least recently read go
+                auto old = blocks.begin(); for (auto j = blocks.begin(); j != blocks.end(); ++j) if (j->second.second < old->second.second) old = j;
+                bytes -= old->second.first->size(); blocks.erase(old);
+            }
+            blocks.emplace(At, std::make_pair(B, ++clock));
+        }
+        cv.notify_all();
+        return B;
+    }
+private:
+    std::mutex m; std::condition_variable cv; const uint64_t cap; uint64_t bytes = 0, clock = 0;
+    std::unordered_map<uint64_t, std::pair<Block, uint64_t>> blocks;    // a block's start: its bytes, when last read
+    std::set<uint64_t> reading;                                         // blocks a machine is reading now
+};
+
 struct Content {
     uint8_t *w = nullptr; size_t cap = 0;            // DECODE: the buffer written
     const uint8_t *mem = nullptr; uint64_t size = 0; // CODE: all in memory ...
@@ -446,28 +486,45 @@ struct Content {
     uint8_t rawAt(uint64_t i) {
         if (mem) return i < size ? mem[i] : 0;
         if (i >= size) return 0;
-        if (i < lo || i >= hi) { refill(i); if (err || i < lo || i >= hi) return 0; }
+        if (i >= lo && i < hi) return buf[(size_t)(i - lo)];
+        if (i < lo && hi > lo) return behindAt(i);                       // behind the window: never moves it
+        refill(i); if (err || i < lo || i >= hi) return 0;
         return buf[(size_t)(i - lo)];
+    }
+    // BEHIND the window (an LZMA literal's match byte, up to the dictionary behind the place: BG2's INNO description has a
+    // 64 MiB WINDOW): aligned blocks of the content from the stream's BehindCache, which its segments share, and the few
+    // this machine read last. Such reads used to move the window itself back (a prepend the next step forward trimmed
+    // again) or throw it away for a fresh one there (and the next read at the place threw that away again): reading 64 MiB
+    // of BG2's joined slices asked the content for 181 GB (12-01).
+    BehindCache *behind = nullptr;                                      // the stream's (none: this machine's own, below)
+    std::shared_ptr<BehindCache> behindOwn;
+    struct BehindHeld { uint64_t at = UINT64_MAX, used = 0; BehindCache::Block b; };
+    std::array<BehindHeld, 16> held{}; size_t heldLast = 0; uint64_t heldClock = 0;
+    uint8_t behindAt(uint64_t i) {
+        const uint64_t a = i & ~(uint64_t)(BehindCache::kBlock - 1);
+        if (held[heldLast].at == a) return (*held[heldLast].b)[(size_t)(i - a)];
+        size_t v = 0;
+        for (size_t k = 0; k < held.size(); ++k) {
+            if (held[k].at == a) { held[k].used = ++heldClock; heldLast = k; return (*held[k].b)[(size_t)(i - a)]; }
+            if (held[k].used < held[v].used) v = k;
+        }
+        if (!behind) { if (!behindOwn) behindOwn = std::make_shared<BehindCache>(window); behind = behindOwn.get(); }
+        BehindCache::Block b = behind->get(a, [&]() -> BehindCache::Block {
+            auto n = std::make_shared<std::vector<uint8_t>>((size_t)std::min<uint64_t>(BehindCache::kBlock, size - a));
+            return src->preadAll(n->data(), n->size(), a) ? n : nullptr; });
+        if (!b) { err = true; return 0; }
+        held[v].at = a; held[v].b = std::move(b); held[v].used = ++heldClock; heldLast = v;
+        return (*held[v].b)[(size_t)(i - a)];
     }
     // The window SLIDES: reading forward fetches only the new bytes from the layer below and drops what falls out of the
     // format's window in batches, so a layer reads each byte of the one below about once, however deep the stack.
     // It GROWS with demand (16 KiB, doubling to 1 MiB while reads are contiguous): a segment that needs a little of the layer below asks for a
     // little, so the layers under it are not made to decode far ahead of what is read (that serialises the pipeline).
-    // What lies BEHIND is fetched only when it is read (an LZMA literal's match byte): a format whose code never looks back
-    // (LZ4, deflate: copies do not read their source to be coded) asks the layer below for nothing before its segment.
+    // What lies BEHIND the window is fetched only when it is read, in blocks of its own (behindAt): a format whose code
+    // never looks back (LZ4, deflate: copies do not read their source to be coded) asks the layer below for nothing
+    // before its segment, and one that does (LZMA's match byte) never moves the window it reads forward through.
     void refill(uint64_t i, uint32_t need = 1) {
         const uint64_t back = std::min<uint64_t>(window, 8u << 20) + 4096;
-        if (hi > lo && i < lo && lo - i <= back) {                        // behind, within the format's window: prepend
-            // doubling (a description reading further and further back fetches in few reads), never past the format's
-            // window, and the far end is dropped so the window stays about 2 windows big: a description walking
-            // backwards cannot make it hold the whole content
-            const uint64_t ext = std::max<uint64_t>(lo - i, std::min<uint64_t>(back, std::max<uint64_t>(buf.size(), 64u << 10))), from = lo > ext ? lo - ext : 0;
-            const size_t keepHi = (size_t)std::min<uint64_t>(buf.size(), 2 * back + (4u << 20));
-            std::vector<uint8_t> b((size_t)(lo - from) + keepHi);
-            if (!src->preadAll(b.data(), (size_t)(lo - from), from)) { err = true; return; }
-            memcpy(b.data() + (lo - from), buf.data(), keepHi); buf.swap(b); hi = lo + keepHi; lo = from;
-            return;
-        }
         if (hi > lo && i >= hi && i - hi <= (64u << 10)) {               // forward, contiguous (or a small gap): append
             grow = std::min<uint32_t>(grow * 2, 1u << 20);
             const uint64_t to2 = std::min<uint64_t>(size, std::max<uint64_t>(i + need, hi + grow));
@@ -492,7 +549,13 @@ struct Content {
     bool copyTo(std::vector<uint8_t> &out, uint64_t i, uint32_t n) {
         if (i > size || n > size - i) return false;
         if (mem) { out.insert(out.end(), mem + i, mem + i + n); return true; }
-        if ((i < lo || i + n > hi) && n <= (32u << 10)) { refill(i, n); if (err) return false; }   // a short run slides the window (one read below, not one per run)
+        //a short run ahead slides the window (one read below, not one per run); one behind it is served from the blocks
+        //behind (the window stays where the place is)
+        if (i < lo && hi > lo && n <= (32u << 10)) {
+            for (uint32_t k = 0; k < n; ++k) { const uint8_t c = behindAt(i + k); if (err) return false; out.push_back(c); }
+            return true;
+        }
+        if ((i < lo || i + n > hi) && n <= (32u << 10)) { refill(i, n); if (err) return false; }
         if (i >= lo && i + n <= hi) { out.insert(out.end(), buf.data() + (i - lo), buf.data() + (i - lo) + n); return true; }
         const size_t o = out.size(); out.resize(o + n);
         if (!src->preadAll(out.data() + o, n, i)) { err = true; return false; }
@@ -2223,6 +2286,7 @@ struct CodedByteSource::Impl : std::enable_shared_from_this<CodedByteSource::Imp
     uint32_t depth = 0;                                                     // coded layers under this one (the pool runs lower ones first)
     bool predicted = false;                                                 // a VGCQ record: its runs take the families' predictions
     std::shared_ptr<PredictCache> pcache = std::make_shared<PredictCache>();
+    std::shared_ptr<BehindCache> behind;                                    // what its segments read behind their place, shared
 
     uint64_t segEnd(size_t k) const { return k + 1 < cks.size() ? cks[k + 1].out : size; }
     size_t segOf(uint64_t off) const { size_t lo = 0, hi = cks.size(); while (hi - lo > 1) { const size_t m = (lo + hi) / 2; if (cks[m].out <= off) lo = m; else hi = m; } return lo; }
@@ -2244,6 +2308,7 @@ struct CodedByteSource::Impl : std::enable_shared_from_this<CodedByteSource::Imp
         c->m = std::make_unique<Machine>(D, *S, kCode); Machine &m = *c->m; m.sides = &sides; m.out = &c->out; m.maxCache = size + 1; m.outBase = cks[k].out;
         if (!m.restore(p.data() + r.at, (size_t)sn)) return nullptr;
         m.X.src = content.get(); m.X.size = content->size(); m.X.window = D.window;
+        m.X.behind = behind.get();
         m.noPredict = !predicted; m.pcache = pcache; m.prog0 = m.progress();
         if (!chunk(k, p, r.at + (size_t)sn, m.Dc.chunk, m.Dc.base)) return nullptr;
         m.Dc.setChunk(); m.Dc.total = total;
@@ -2357,6 +2422,7 @@ std::shared_ptr<CodedByteSource> CodedByteSource::Create(std::shared_ptr<ByteSou
     if (!Parse(d.data(), d.size(), S->I->D, Err)) return nullptr;
     if (S->I->D.view) { Err = "a VIEW lists files; it codes no stream"; return nullptr; }
     S->I->S = std::make_unique<Spec>(S->I->D);
+    S->I->behind = std::make_shared<BehindCache>(S->I->D.window);
     if (!S->I->S->ok) { Err = "a description too complex to run"; return nullptr; }
     if (Content->size() > MaxContent(S->I->D)) { Err = S->I->D.width == 64 ? "content over 1 TiB is not supported" : "content over 4 GiB needs WIDTH 64"; return nullptr; }
     //ISA 10: its side inputs, read whole (a header, a table: kMaxSideBytes together)

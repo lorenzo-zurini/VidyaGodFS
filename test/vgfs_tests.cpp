@@ -5367,6 +5367,133 @@ TEST(copy_runs_are_handed_down_through_every_layer) {
         std::cerr << "  sparse: content read " << sb->bytes.load() << "/" << sparse.size() << " in " << sb->reads.load() << " reads\n";
         CHECK(sb->bytes.load() * 10 <= sparse.size() * 13); }
 }
+// A CODE run that reads the content far BEHIND its place, within its WINDOW but past the 8 MiB the window keeps behind
+// it (LZMA's match byte, rep0 back, up to a 64 MiB dictionary: BG2's INNO description), reads the content about once
+// front to back: those reads are served beside the window, never by moving it back or throwing it away (reading 64 MiB
+// of BG2's joined slices asked the content for 181 GB, 12-01). Here each byte past 10 MiB is coded against the byte
+// 10 MiB before it. Teeth: the content refuses reads past 6 times its size (a thrashing window asks for terabytes).
+struct CappedCountingSource : ByteSource {
+    std::shared_ptr<ByteSource> inner; uint64_t cap; std::atomic<uint64_t> bytes{0};
+    CappedCountingSource(std::shared_ptr<ByteSource> s, uint64_t c) : inner(std::move(s)), cap(c) {}
+    ssize_t pread(void *buf, size_t n, uint64_t off) override {
+        if (bytes.load() > cap) return -EIO;
+        const ssize_t r = inner->pread(buf, n, off); if (r > 0) bytes += (uint64_t)r; return r; }
+    uint64_t size() const override { return inner->size(); }
+};
+TEST(a_code_run_reading_far_behind_reads_its_content_about_once) {
+    const uint64_t D = 10u << 20, N = D + (2u << 20);
+    const auto content = sampleContent(1, (size_t)N, 93);
+    std::vector<uint8_t> shipped(content.begin(), content.end());
+    for (uint64_t i = D; i < N; ++i) shipped[(size_t)i] = (uint8_t)(content[(size_t)i] ^ content[(size_t)(i - D)]);
+    const std::string text = R"J({"NAME": "far behind", "ISA": 10, "CODER": "BITS", "WINDOW": 16777216, "ENTRY": "@s",
+        "CODE": ["@s", "byterun 10485760", "@loop", "mark", "decode: set r1 (shr (inleft) 3)", "code: set r1 (xleft)", "jz r1 @done",
+                 "raw 8 (xor (byte r0) (byte (sub r0 10485760))) r2", "outlit (xor r2 (byte (sub r0 10485760)))", "jmp @loop", "@done", "end"]})J";
+    coding::Description d; std::string err;
+    CHECK(coding::Read(text, d, err));
+    std::vector<uint8_t> c, rec;
+    CHECK(coding::Mint(d, shipped.data(), shipped.size(), (size_t)N, (size_t)N, 256u << 10, c, rec, err));
+    CHECK(c == content);
+    if (c != content) { std::cerr << "  mint: " << err << "\n"; return; }
+    auto bottom = std::make_shared<CappedCountingSource>(std::make_shared<MemByteSource>(content), 6 * N);
+    auto s = coding::CodedByteSource::Create(std::make_shared<MemByteSource>(coding::Serialize(d)), std::make_shared<MemByteSource>(rec), bottom, 0, err);
+    CHECK(s != nullptr); if (!s) return;
+    CHECK(s->checkpoints() >= 8);                               // segments start inside the loop: each reads behind from cold
+    std::vector<uint8_t> got(shipped.size());
+    bool ok = true;
+    for (size_t o = 0; ok && o < got.size(); o += 65536) ok = s->preadAll(got.data() + o, std::min<size_t>(65536, got.size() - o), o);
+    CHECK(ok);
+    CHECK(got == shipped);
+    std::cerr << "  far behind: content read " << bottom->bytes.load() << "/" << N << "; decoded " << s->segmentsDecoded() << "/" << s->checkpoints()
+              << ", generated " << s->bytesGenerated() << "\n";
+    CHECK(bottom->bytes.load() <= 2 * N);                       // the copy run once, the loop's place and its far bytes once each
+    CHECK_EQ(s->segmentsDecoded(), (uint64_t)s->checkpoints());   // each segment decoded once
+    // and anywhere, in any order (a reader restored mid-loop reads behind from nothing)
+    auto s2 = coding::CodedByteSource::Create(std::make_shared<MemByteSource>(coding::Serialize(d)), std::make_shared<MemByteSource>(rec),
+                                              std::make_shared<MemByteSource>(content), 0, err);
+    CHECK(s2 != nullptr);
+    if (s2) CHECK(readsBack(*s2, shipped, 17, 40));
+    // short byte runs behind the place (the place set back 10 MiB for one byte, then forward again): served beside the
+    // window too, not by fetching a window there and another back at the place
+    std::vector<uint8_t> pairs(content.begin(), content.begin() + (long)D);
+    for (uint64_t i = D; i < N; ++i) { pairs.push_back(content[(size_t)i]); pairs.push_back(content[(size_t)(i - D)]); }
+    const std::string text2 = R"J({"NAME": "far copies", "ISA": 10, "CODER": "BITS", "WINDOW": 16777216, "ENTRY": "@s",
+        "CODE": ["@s", "byterun 10485760", "@loop", "mark", "decode: set r1 (shr (inleft) 4)", "code: set r1 (xleft)", "jz r1 @done",
+                 "byterun 1", "set r0 (sub r0 10485761)", "byterun 1", "set r0 (add r0 10485760)", "jmp @loop", "@done", "end"]})J";
+    coding::Description d2; std::vector<uint8_t> c2, rec2;
+    CHECK(coding::Read(text2, d2, err));
+    CHECK(coding::Mint(d2, pairs.data(), pairs.size(), (size_t)N, (size_t)N, 256u << 10, c2, rec2, err));
+    CHECK(c2 == content);
+    if (c2 != content) { std::cerr << "  mint: " << err << "\n"; return; }
+    auto bottom2 = std::make_shared<CappedCountingSource>(std::make_shared<MemByteSource>(content), 6 * N);
+    auto s3 = coding::CodedByteSource::Create(std::make_shared<MemByteSource>(coding::Serialize(d2)), std::make_shared<MemByteSource>(rec2), bottom2, 0, err);
+    CHECK(s3 != nullptr); if (!s3) return;
+    std::vector<uint8_t> got2(pairs.size()); ok = true;
+    for (size_t o = 0; ok && o < got2.size(); o += 65536) ok = s3->preadAll(got2.data() + o, std::min<size_t>(65536, got2.size() - o), o);
+    CHECK(ok);
+    CHECK(got2 == pairs);
+    std::cerr << "  far copies: content read " << bottom2->bytes.load() << "/" << N << "; decoded " << s3->segmentsDecoded() << "/" << s3->checkpoints() << "\n";
+    CHECK(bottom2->bytes.load() <= 2 * N);
+    CHECK_EQ(s3->segmentsDecoded(), (uint64_t)s3->checkpoints());
+    // reads spread over the window (each byte against one 1 to 8 MiB behind it, the distance turning with the place, as
+    // LZMA's rep0 jumps about its dictionary): every 256 KiB segment reads 2 MiB behind. The stream's segments share what
+    // they read behind, so the content is read under 3 times in all (each segment its own blocks: about 5 times).
+    const uint64_t D3 = 8u << 20, N3 = 16u << 20;
+    const auto content3 = sampleContent(1, (size_t)N3, 94);
+    std::vector<uint8_t> spread(content3.begin(), content3.end());
+    for (uint64_t i = D3; i < N3; ++i) spread[(size_t)i] = (uint8_t)(content3[(size_t)i] ^ content3[(size_t)(i - ((1 + (i & 7)) << 20))]);
+    const std::string text3 = R"J({"NAME": "spread behind", "ISA": 10, "CODER": "BITS", "WINDOW": 16777216, "ENTRY": "@s",
+        "CODE": ["@s", "byterun 8388608", "@loop", "mark", "decode: set r1 (shr (inleft) 3)", "code: set r1 (xleft)", "jz r1 @done",
+                 "raw 8 (xor (byte r0) (byte (sub r0 (shl (add 1 (and r0 7)) 20)))) r2", "outlit (xor r2 (byte (sub r0 (shl (add 1 (and r0 7)) 20))))",
+                 "jmp @loop", "@done", "end"]})J";
+    coding::Description d3; std::vector<uint8_t> c3, rec3;
+    CHECK(coding::Read(text3, d3, err));
+    CHECK(coding::Mint(d3, spread.data(), spread.size(), (size_t)N3, (size_t)N3, 256u << 10, c3, rec3, err));
+    CHECK(c3 == content3);
+    if (c3 != content3) { std::cerr << "  mint: " << err << "\n"; return; }
+    auto bottom3 = std::make_shared<CappedCountingSource>(std::make_shared<MemByteSource>(content3), 6 * N3);
+    auto s4 = coding::CodedByteSource::Create(std::make_shared<MemByteSource>(coding::Serialize(d3)), std::make_shared<MemByteSource>(rec3), bottom3, 0, err);
+    CHECK(s4 != nullptr); if (!s4) return;
+    CHECK(s4->checkpoints() >= 24);
+    std::vector<uint8_t> got3(spread.size()); ok = true;
+    for (size_t o = 0; ok && o < got3.size(); o += 65536) ok = s4->preadAll(got3.data() + o, std::min<size_t>(65536, got3.size() - o), o);
+    CHECK(ok);
+    CHECK(got3 == spread);
+    std::cerr << "  spread behind: content read " << bottom3->bytes.load() << "/" << N3 << "; decoded " << s4->segmentsDecoded() << "/" << s4->checkpoints() << "\n";
+    CHECK(bottom3->bytes.load() <= 3 * N3);
+    CHECK_EQ(s4->segmentsDecoded(), (uint64_t)s4->checkpoints());
+    // a preset dictionary (every byte past 8 MiB against one of the 64 KiB at 64 KiB): the segments decoding in parallel all
+    // reach that block at once, and it is read once, the others waiting for it. Teeth: that block's reads are slow.
+    struct SlowBlockSource : ByteSource {
+        std::shared_ptr<ByteSource> inner; std::atomic<int> atBlock{0};
+        explicit SlowBlockSource(std::shared_ptr<ByteSource> s) : inner(std::move(s)) {}
+        ssize_t pread(void *buf, size_t n, uint64_t off) override {
+            if (off == 65536) { ++atBlock; std::this_thread::sleep_for(std::chrono::milliseconds(30)); }
+            return inner->pread(buf, n, off); }
+        uint64_t size() const override { return inner->size(); }
+    };
+    const uint64_t N4 = (8u << 20) + (2u << 20);
+    const auto content4 = sampleContent(1, (size_t)N4, 95);
+    std::vector<uint8_t> preset(content4.begin(), content4.end());
+    for (uint64_t i = 8u << 20; i < N4; ++i) preset[(size_t)i] = (uint8_t)(content4[(size_t)i] ^ content4[(size_t)(65536 + (i & 65535))]);
+    const std::string text4 = R"J({"NAME": "preset dictionary", "ISA": 10, "CODER": "BITS", "WINDOW": 16777216, "ENTRY": "@s",
+        "CODE": ["@s", "byterun 8388608", "@loop", "mark", "decode: set r1 (shr (inleft) 3)", "code: set r1 (xleft)", "jz r1 @done",
+                 "raw 8 (xor (byte r0) (byte (add 65536 (and r0 65535)))) r2", "outlit (xor r2 (byte (add 65536 (and r0 65535))))",
+                 "jmp @loop", "@done", "end"]})J";
+    coding::Description d4; std::vector<uint8_t> c4, rec4;
+    CHECK(coding::Read(text4, d4, err));
+    CHECK(coding::Mint(d4, preset.data(), preset.size(), (size_t)N4, (size_t)N4, 256u << 10, c4, rec4, err));
+    CHECK(c4 == content4);
+    if (c4 != content4) { std::cerr << "  mint: " << err << "\n"; return; }
+    auto slow = std::make_shared<SlowBlockSource>(std::make_shared<MemByteSource>(content4));
+    auto s5 = coding::CodedByteSource::Create(std::make_shared<MemByteSource>(coding::Serialize(d4)), std::make_shared<MemByteSource>(rec4), slow, 0, err);
+    CHECK(s5 != nullptr); if (!s5) return;
+    std::vector<uint8_t> got4(preset.size()); ok = true;
+    for (size_t o = 0; ok && o < got4.size(); o += 100000) ok = s5->preadAll(got4.data() + o, std::min<size_t>(100000, got4.size() - o), o);   // (the reader's own reads never start at 64 KiB)
+    CHECK(ok);
+    CHECK(got4 == preset);
+    std::cerr << "  preset dictionary: its block read " << slow->atBlock.load() << " time(s); decoded " << s5->segmentsDecoded() << "/" << s5->checkpoints() << "\n";
+    CHECK_EQ(slow->atBlock.load(), 1);
+}
 TEST(a_deep_stack_of_mixed_encodings_reads_through_every_layer) {
     const int depth = 21;
     std::vector<std::vector<uint8_t>> S = {sampleContent(3, 300000, 41)};      // S[0] the content, S[k] layer k's stream
