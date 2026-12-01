@@ -97,6 +97,9 @@ public:
     // Every base run and every ADD block not already held that [off, off+n) is made of, queued at once.
     void     prefetch(uint64_t off, uint64_t n) override;
     bool     scattered() const override { return true; }
+    // Its runs over [off, off+len): a COPY run as the ultimate base describes that range, an ADD run as its delta file
+    // and where in the file's ADD stream it reads.
+    bool     describe(uint64_t off, uint64_t len, std::string &Out) const override;
     uint64_t size() const override { return TargetSize; }
     size_t   runs() const { return Segs.size(); }   // the flat map's runs (tests)
     std::span<const FlatSeg> flatRuns() const { return Segs; }

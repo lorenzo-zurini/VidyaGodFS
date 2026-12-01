@@ -1719,6 +1719,56 @@ static void writeDelta(const fs::path &out, const std::string &base, const fs::p
     auto d = vgdelta::GenerateDelta((const uint8_t *)base.data(), base.size(), (const uint8_t *)tgt.data(), tgt.size());
     std::ofstream o(out, std::ios::binary); o.write((const char *)d.data(), (std::streamsize)d.size());
 }
+
+//A file's recipe (user.vgfs.recipe: VfsRecipe) is the same in every version of a delta chain that leaves it alone, so a
+//catalogue reading every version hashes it once: unchanged (A) and moved within the archive (C) alike, an edited file
+//(B) another, two files never one. Teeth: describe a mapped file without its range; describe a zip member by its local
+//header instead of its bytes; let an ADD run pass for a base run.
+TEST(a_files_recipe_is_kept_by_a_version_that_leaves_it_alone) {
+    TmpDir t;
+    std::string A(300000, '\0'), B(300000, '\0'), C(200000, '\0');
+    uint64_t H = 0x1234567ull;
+    for (std::string *X : { &A, &B, &C }) for (size_t I = 0; I < X->size(); I += 8) { H ^= H << 13; H ^= H >> 7; H ^= H << 17; std::memcpy(&(*X)[I], &H, std::min<size_t>(8, X->size() - I)); }
+    std::string B2 = B; B2.replace(150000, 9, "EDITED!!!");
+    std::string D(50000, 'd'); for (size_t I = 0; I < D.size(); I += 7) D[I] = (char)(I * 31);
+    writeStoreZip(t / "base.zip", { { "A.bin", A, false }, { "B.bin", B, false }, { "C.bin", C, false } });
+    writeStoreZip(t / "next.zip", { { "C.bin", C, false }, { "A.bin", A, false }, { "B.bin", B2, false }, { "D.bin", D, false } });
+    writeDelta(t / "next.vgdelta", slurpFile(t / "base.zip"), t / "next.zip");
+    std::ostringstream js;
+    js << "{\"mountpoint\":\"" << t.str("mnt") << "\",\"readonly\":true,\"layers\":["
+       << "{\"type\":\"zip\",\"source\":\"" << t.str("base.zip") << "\",\"target\":\"v0\"},"
+       << "{\"type\":\"zip\",\"source\":\"" << t.str("base.zip") << "\",\"target\":\"v1\",\"cid\":\"QmBase\"},"
+       << "{\"type\":\"delta\",\"source\":\"" << t.str("next.vgdelta") << "\",\"target\":\"v1\",\"cid\":\"QmNext\",\"bases\":[\"QmBase\"]}]}";
+    writeFile(t / "spec.json", js.str());
+    Spec sp; std::string err;
+    CHECK(ParseSpec(t.str("spec.json"), sp, err));
+    VfsState S;
+    CHECK(S.Init(sp, err));
+    std::map<std::string, std::string> R;
+    for (const char *P : { "v0/A.bin", "v0/B.bin", "v0/C.bin", "v1/A.bin", "v1/B.bin", "v1/C.bin", "v1/D.bin" })
+    { std::string X; CHECK_EQ(VfsRecipe(S, P, X), 0); CHECK_EQ(X.size(), size_t(32)); R[P] = X; }
+    CHECK_EQ(R["v0/A.bin"], R["v1/A.bin"]);                                 // left alone
+    CHECK_EQ(R["v0/C.bin"], R["v1/C.bin"]);                                 // moved within the archive, same bytes
+    CHECK(R["v0/B.bin"] != R["v1/B.bin"]);                                  // edited
+    CHECK(R["v0/A.bin"] != R["v0/C.bin"] && R["v0/A.bin"] != R["v0/B.bin"] && R["v1/D.bin"] != R["v1/A.bin"]);
+    std::string X;
+    CHECK(VfsRecipe(S, "v1/nothing.bin", X) != 0);
+    CHECK(VfsRecipe(S, "v1", X) != 0);                                      // (a folder has none)
+    //the delta's own words: a run its delta adds is the delta file's (A{…}), one it copies the base's, never mixed up
+    auto Bm = std::make_shared<MmapByteSource>(); CHECK(Bm->Map(t.str("base.zip")));
+    auto Dm = std::make_shared<MmapByteSource>(); CHECK(Dm->Map(t.str("next.vgdelta")));
+    auto Dv = vgdelta::DeltaByteSource::Create(Dm, Bm, err);
+    CHECK(Dv != nullptr);
+    if (!Dv) return;
+    std::string All; CHECK(Dv->describe(0, Dv->size(), All));
+    CHECK(All.find("A{F") != std::string::npos);                             // (D's bytes, B's edit: added)
+    const std::string Next = slurpFile(t / "next.zip");
+    const size_t Ai = Next.find(A.substr(0, 64));                            // (A's bytes in the new archive: copied)
+    CHECK(Ai != std::string::npos);
+    std::string Ad; CHECK(Dv->describe(Ai, A.size(), Ad));
+    CHECK(Ad.find("A{") == std::string::npos && Ad.rfind("F", 0) == 0);
+}
+
 // A delta over the files it names (by their paths, the CIDs zipLayer and deltaLayer give them).
 static LayerSpec deltaLayer(const std::string &src, const std::string &target, std::vector<std::string> bases) {
     LayerSpec L; L.type = LayerType::Delta; L.source = src; L.cid = src; L.target = NormalizeVPath(target); L.bases = std::move(bases);

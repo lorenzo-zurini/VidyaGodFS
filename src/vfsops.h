@@ -56,6 +56,12 @@ struct VfsAttr {
     uint32_t gid       = 0;
 };
 
+// How a file's bytes are made, as 32 hex digits (a 128-bit hash of its ByteSource's description): two files with the
+// same recipe in one mount are the same bytes, so a reader that hashed one need not read the other (a catalogue walking
+// every version of a delta chain reads only what a version changed). -ENODATA: it cannot say (a file with patches
+// laid over it, a compressed zip member, bytes made in memory); read it.
+int VfsRecipe(VfsState &S, const std::string &v, std::string &out);
+
 // readdir sink: invoked once per merged child name (the backend fills its own dir buffer).
 using DirFiller = std::function<void(const std::string &name)>;
 

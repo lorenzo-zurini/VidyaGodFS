@@ -6,6 +6,7 @@
 #include "vfsops.h"
 
 #include <set>
+#include <cstdio>
 #include <string>
 #include <filesystem>
 #include <cerrno>
@@ -338,6 +339,48 @@ int VfsOpen(VfsState &S, const std::string &v, int flags, OpenFile *&out)
     //A lower file read as it is: with its patches. A copy (the writelayer's, a kept folder's) is read as it is.
     if (!wantWrite && !rr.rwPassthrough && (rr.kind == HitKind::DirLayer || rr.kind == HitKind::FileLayer)) of->patch = PatchesFor(S, v);
     if (!wantWrite && Followed) TakeMarker(S, v, of, Seen, rr);
+    return 0;
+}
+
+//Two FNV-1a passes with different bases, each finished by splitmix64: 128 bits, ample for telling apart the files of
+//one mount (an identity, not a guard against anyone forging one).
+static std::string Hash128(const std::string &T)
+{
+    uint64_t A = 1469598103934665603ull, B = 0x84222325cbf29ce4ull;
+    for (unsigned char C : T) { A = (A ^ C) * 1099511628211ull; B = (B ^ (uint64_t)(C + 0x9E)) * 0x100000001b3ull; B ^= B >> 29; }
+    const auto Mix = [](uint64_t X) { X += 0x9E3779B97F4A7C15ull; X = (X ^ (X >> 30)) * 0xBF58476D1CE4E5B9ull; X = (X ^ (X >> 27)) * 0x94D049BB133111EBull; return X ^ (X >> 31); };
+    A = Mix(A ^ T.size()); B = Mix(B + A);
+    char H[33]; std::snprintf(H, sizeof H, "%016llx%016llx", (unsigned long long)A, (unsigned long long)B);
+    return H;
+}
+
+int VfsRecipe(VfsState &S, const std::string &v, std::string &out)
+{
+    out.clear();
+    ResolveResult rr = Resolve(S, v);
+    if (rr.kind == HitKind::None) return -ENOENT;
+    if (PatchesFor(S, v)) return -ENODATA;                     // (its bytes are not what lies below)
+    std::string D;
+    if (rr.kind == HitKind::ZipEntry)
+    {
+        if (!rr.zipEntry || rr.zipEntry->isDir || rr.zipEntry->symlink) return -ENODATA;
+        if (!rr.zipEntry->stored || !rr.layer || !rr.layer->zip || !rr.layer->zip->src) return -ENODATA;
+        const uint64_t At = ZipDataOffset(*rr.layer->zip, *rr.zipEntry);
+        if (At == UINT64_MAX || !rr.layer->zip->src->describe(At, rr.zipEntry->size, D)) return -ENODATA;
+    }
+    else if (rr.kind == HitKind::DirLayer || rr.kind == HitKind::FileLayer)
+    {
+        std::error_code Ec;                                     // (a link followed, as a read would)
+        if (!std::filesystem::is_regular_file(rr.hostPath, Ec)) return -ENODATA;
+        const uint64_t Size = std::filesystem::file_size(rr.hostPath, Ec);
+        if (Ec) return -ENODATA;
+        HostIO::Fd Fd = HostIO::Open(rr.hostPath, O_RDONLY);
+        if (Fd < 0) return (int)Fd;
+        FdByteSource F((int)Fd, Size, true);
+        if (!F.describe(0, Size, D)) return -ENODATA;
+    }
+    else return -ENODATA;                                       // (the writelayer's: changing)
+    out = Hash128(D);
     return 0;
 }
 

@@ -557,6 +557,24 @@ void DeltaByteSource::prefetch(uint64_t off, uint64_t n) {
     flush();
 }
 
+bool DeltaByteSource::describe(uint64_t off, uint64_t len, std::string &Out) const {
+    if (off > TargetSize || len > TargetSize - off) return false;
+    if (len == 0) return true;
+    const uint64_t end = off + len;
+    for (size_t idx = SegAt(Segs, off); idx < Segs.size() && Segs[idx].targetOff < end; ++idx) {
+        const FlatSeg &s = Segs[idx];
+        const uint64_t a = off > s.targetOff ? off - s.targetOff : 0;
+        const uint64_t b = std::min<uint64_t>(s.len, end - s.targetOff);
+        if (s.kind == KIND_COPY) { if (!BaseSrc || !BaseSrc->describe(s.srcOff + a, b - a, Out)) return false; continue; }
+        if (s.addSrc >= AddSources.size() || !AddSources[s.addSrc] || !AddSources[s.addSrc]->file) return false;
+        const AddSource &A = *AddSources[s.addSrc];
+        Out += "A{";
+        if (!A.file->describe(0, A.file->size(), Out)) return false;
+        Out += "}" + std::to_string(s.srcOff + a) + "+" + std::to_string(b - a) + ";";
+    }
+    return true;
+}
+
 ssize_t DeltaByteSource::pread(void *buf, size_t n, uint64_t off) {
     if (off >= TargetSize || Segs.empty()) return 0;
     size_t want = n < (size_t)(TargetSize - off) ? n : (size_t)(TargetSize - off);

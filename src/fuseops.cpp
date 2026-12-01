@@ -204,6 +204,18 @@ static int op_utimens(const char *path, const struct timespec tv[2], struct fuse
     return VfsUtimens(*St(), V(path), { (int64_t)tv[0].tv_sec, (int64_t)tv[0].tv_nsec }, { (int64_t)tv[1].tv_sec, (int64_t)tv[1].tv_nsec });
 }
 
+//user.vgfs.recipe: how the file's bytes are made (VfsRecipe), for a reader that skips files it has hashed already.
+static int op_getxattr(const char *path, const char *name, char *value, size_t size)
+{
+    if (!name || std::strcmp(name, "user.vgfs.recipe") != 0) return -ENODATA;
+    std::string R;
+    if (int e = VfsRecipe(*St(), V(path), R); e != 0) return e;
+    if (size == 0) return (int)R.size();
+    if (size < R.size()) return -ERANGE;
+    std::memcpy(value, R.data(), R.size());
+    return (int)R.size();
+}
+
 static int op_readlink(const char *path, char *buf, size_t size)
 {
     std::string tgt;
@@ -239,6 +251,7 @@ const struct fuse_operations *VidyagodfsOps()
     static struct fuse_operations ops = {};
     ops.getattr  = op_getattr;
     ops.readlink = op_readlink;
+    ops.getxattr = op_getxattr;
     ops.mkdir    = op_mkdir;
     ops.unlink   = op_unlink;
     ops.rmdir    = op_rmdir;

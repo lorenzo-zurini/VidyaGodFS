@@ -42,6 +42,11 @@ struct ByteSource {
     virtual void prefetch(uint64_t off, uint64_t n) { (void)off; (void)n; }
     // Whether its bytes lie in runs all over what it reads from (a delta's view), not in one run as stored.
     virtual bool scattered() const { return false; }
+    // How [off, off+len) of these bytes is made, appended to Out as canonical text: two ranges described alike are the
+    // same bytes, made the same way (a file a delta chain leaves alone is described alike from version to version, so
+    // what hashes it once need not read it again). False: this source cannot say (bytes in memory, a decoder's): read
+    // them. Within one process: a file is named by its device and inode.
+    virtual bool describe(uint64_t off, uint64_t len, std::string &Out) const { (void)off; (void)len; (void)Out; return false; }
 
     // Reads EXACTLY n bytes across any short reads; false on EOF/error. Convenience for header/CD parsers.
     bool preadAll(void *buf, size_t n, uint64_t off) {
@@ -70,6 +75,16 @@ struct FdByteSource : ByteSource {
         if (off < sz && n) HostIO::Prefetch(fd, off, n < sz - off ? n : sz - off);
     }
     uint64_t size() const override { return sz; }
+    bool describe(uint64_t off, uint64_t len, std::string &Out) const override {
+#ifndef _WIN32
+        struct stat st{};
+        if (fd < 0 || ::fstat(fd, &st) != 0 || off > sz || len > sz - off) return false;
+        Out += "F" + std::to_string((uint64_t)st.st_dev) + ":" + std::to_string((uint64_t)st.st_ino) + "@" + std::to_string(off) + "+" + std::to_string(len) + ";";
+        return true;
+#else
+        (void)off; (void)len; (void)Out; return false;
+#endif
+    }
 };
 
 // Wraps an owned in-memory buffer (authoring byte-verification + tests).
@@ -104,12 +119,18 @@ struct MmapByteSource : ByteSource {
 #ifndef _WIN32
     int   fd = -1;
     void *m  = nullptr;
+    uint64_t dev = 0, ino = 0;                  // (its file, for describe; 0 0: not mapped from a file)
+    bool describe(uint64_t off, uint64_t len, std::string &Out) const override {
+        if (!ino || off > n || len > n - off) return false;
+        Out += "F" + std::to_string(dev) + ":" + std::to_string(ino) + "@" + std::to_string(off) + "+" + std::to_string(len) + ";";
+        return true;
+    }
     bool Map(const std::string &path) {
         fd = ::open(path.c_str(), O_RDONLY);
         if (fd < 0) return false;
         struct stat st{};
         if (::fstat(fd, &st) != 0 || st.st_size <= 0) return false;
-        n = (uint64_t)st.st_size;
+        n = (uint64_t)st.st_size; dev = (uint64_t)st.st_dev; ino = (uint64_t)st.st_ino;
         m = ::mmap(nullptr, (size_t)n, PROT_READ, MAP_PRIVATE, fd, 0);
         if (m == MAP_FAILED) { m = nullptr; return false; }
         ::madvise(m, (size_t)n, MADV_SEQUENTIAL);
@@ -154,6 +175,10 @@ struct SliceByteSource : ByteSource {
     }
     void prefetch(uint64_t o, uint64_t n) override { if (o < len) src->prefetch(off + o, n < len - o ? n : len - o); }
     uint64_t size() const override { return len; }
+    bool describe(uint64_t o, uint64_t n, std::string &Out) const override {
+        if (o > len || n > len - o) return false;
+        return src->describe(off + o, n, Out);
+    }
 };
 
 struct ConcatByteSource : ByteSource {
@@ -191,6 +216,18 @@ struct ConcatByteSource : ByteSource {
     bool scattered() const override {
         for (const Part &pt : parts) if (pt.src && pt.src->scattered()) return true;
         return false;
+    }
+    bool describe(uint64_t off, uint64_t n, std::string &Out) const override {
+        if (off > total || n > total - off) return false;
+        const uint64_t end = off + n;
+        for (const Part &pt : parts)
+            if (pt.len && pt.start < end && off < pt.start + pt.len) {
+                if (!pt.src) return false;
+                const uint64_t a = off > pt.start ? off - pt.start : 0;
+                const uint64_t b = end < pt.start + pt.len ? end - pt.start : pt.len;
+                if (!pt.src->describe(a, b - a, Out)) return false;
+            }
+        return true;
     }
     void prefetch(uint64_t off, uint64_t n) override {
         const uint64_t end = off + n < off || off + n > total ? total : off + n;
