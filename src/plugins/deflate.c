@@ -864,6 +864,8 @@ static int dec_stream(dec *d)
                 sv->nmatch++;
                 if (dist > sv->maxdist) sv->maxdist = dist;
                 if (dist != 1) sv->dist1_only = 0;
+                if (len == 3 && dist > 4096) sv->far3 = 1;
+                if (len <= 5) sv->short_match = 1;
                 if (dist > d->produced) sv->reaches_back = 1;
                 if (d->produced < sv->upto) {
                     if (sv->nm < VGD_SURVEY_MATCHES) { vgd_match *m = &sv->m[sv->nm++]; m->pos = (uint32_t)d->produced; m->len = len; m->dist = dist; }

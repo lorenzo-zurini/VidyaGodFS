@@ -83,6 +83,8 @@ typedef struct vgd_survey {
     uint64_t sync[2];         /* where the first two empty stored blocks that are not the last block are */
     uint64_t nsync, last_sync;
     int bad_pad;              /* a padding bit (a stored block's, or the last block's) is not zero */
+    int far3;                 /* a match of length 3 reaches more than 4096 bytes back (zlib's TOO_FAR) */
+    int short_match;          /* a match is 5 bytes long or shorter */
 } vgd_survey;
 
 typedef struct vgd_decode_args {

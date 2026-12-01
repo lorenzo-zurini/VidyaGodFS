@@ -349,6 +349,9 @@ struct vgz_search {
     vgz_setting *cands;
     struct { vgz_setting s; uint32_t kat; } kc[NKAT];
     int nkc;
+    run fr;                       /* the latest hit's check, run along the survey (vgz_decode) */
+    unsigned char *fpiece, *fcmp;
+    uint64_t nfast, ntries, nchecks;   /* vgz_search_counts */
 };
 
 vgz_search *vgz_search_new(void) { return vgz_search_new_flags(0); }
@@ -364,15 +367,25 @@ vgz_search *vgz_search_new_flags(unsigned flags)
     s->pre = malloc(X3);
     s->orig = malloc(ORIG_CAP);
     s->cands = malloc(MAX_CAND * sizeof *s->cands);
-    if (!s->sv || !s->sc || !s->pre || !s->orig || !s->cands) { vgz_search_free(s); return NULL; }
+    s->fpiece = malloc(VGZ_PIECE);
+    s->fcmp = malloc(VGZ_OBUF);
+    if (!s->sv || !s->sc || !s->pre || !s->orig || !s->cands || !s->fpiece || !s->fcmp) { vgz_search_free(s); return NULL; }
     return s;
+}
+
+void vgz_search_counts(const vgz_search *s, uint64_t *fast, uint64_t *tries, uint64_t *checks)
+{
+    *fast = s->nfast;
+    *tries = s->ntries;
+    *checks = s->nchecks;
 }
 
 void vgz_search_free(vgz_search *s)
 {
     if (!s) return;
     run_free(&s->r);
-    free(s->sv); free(s->sc); free(s->pre); free(s->orig); free(s->cand); free(s->cands);
+    run_free(&s->fr);
+    free(s->sv); free(s->sc); free(s->pre); free(s->orig); free(s->cand); free(s->cands); free(s->fpiece); free(s->fcmp);
     free(s);
 }
 
@@ -394,9 +407,15 @@ static void survey_reset(vgd_survey *v, uint64_t upto)
     v->sync[0] = v->sync[1] = 0;
     v->nsync = v->last_sync = 0;
     v->bad_pad = 0;
+    v->far3 = v->short_match = 0;
 }
 
-typedef struct capw { vgz_search *S; uint64_t n; } capw;
+struct vstate;
+static void f_feed(struct vstate *V, const unsigned char *p, size_t n);
+
+/* the survey's writer: the first X3 content bytes kept; with the fast check (vgz_decode), the content also written and
+ * given to the latest hit's deflate */
+typedef struct capw { vgz_search *S; uint64_t n; vg_writer *content; struct vstate *fast; int werr; } capw;
 static int cap_write(void *ctx, const void *b, size_t n)
 {
     capw *c = ctx;
@@ -405,6 +424,8 @@ static int cap_write(void *ctx, const void *b, size_t n)
         memcpy(c->S->pre + c->n, b, k);
         c->S->npre = (size_t)c->n + k;
     }
+    if (c->content && c->content->write(c->content->ctx, b, n) != VG_OK) { c->werr = 1; return VG_ERR; }
+    if (c->fast) f_feed(c->fast, b, n);
     c->n += n;
     return VG_OK;
 }
@@ -418,6 +439,18 @@ static void add_cand(vgz_setting *out, size_t *n, size_t cap, const vgz_setting 
 {
     for (int i = 0; i < nhit; i++) if (same_setting(&hits[i], s)) return;
     if (*n < cap) out[(*n)++] = *s;
+}
+
+/* Whether zlib's deflate at the setting's level can have chosen the stream's matches (every engine decides alike here):
+ * at levels 4 to 9 (deflate_slow) it drops a match of 3 bytes that reaches more than TOO_FAR (4096) bytes back, and
+ * with the filtered strategy every match of 5 bytes or fewer. Levels 1 to 3 (deflate_fast) drop neither; Huffman-only
+ * and RLE do not look at the level. */
+static int level_fits(const vgd_survey *v, const vgz_setting *s)
+{
+    if (s->strategy == Z_HUFFMAN_ONLY || s->strategy == Z_RLE || s->level < 4) return 1;
+    if (v->far3) return 0;
+    if (s->strategy == Z_FILTERED && v->short_match) return 0;
+    return 1;
 }
 
 /* The settings that could have made the stream its survey describes, the likely ones first; *first_new: where the
@@ -508,6 +541,7 @@ static size_t candidates(vgz_search *S, const vgd_survey *v, uint64_t produced, 
                  (h->dict ? have_hist : !have_hist || !v->reaches_back);
         if (ok && v->nsync == 0) ok = h->flush == VGZ_FINISH;
         if (ok && v->nsync) ok = h->flush != VGZ_FINISH && h->every == K && h->flush_end == base[0].flush_end;
+        if (ok) ok = level_fits(v, h);
         if (ok && n < MAX_CAND) out[n++] = *h;
     }
     *first_new = n;
@@ -536,7 +570,7 @@ static size_t candidates(vgz_search *S, const vgd_survey *v, uint64_t produced, 
                             }
                             for (int li = 0; li < (full ? 9 : 3); li++) {
                                 s.level = full ? LEVELS[li] : COMMON_LEVELS[li];
-                                add_cand(out, &n, MAX_CAND, &s, S->hit, S->nhit);
+                                if (level_fits(v, &s)) add_cand(out, &n, MAX_CAND, &s, S->hit, S->nhit);
                             }
                         }
     }
@@ -609,18 +643,25 @@ static int p3_out(void *user, const unsigned char *p, size_t n, uint64_t at)
     if (memcmp(p, T->S->orig + at, k) != 0) { T->bad = 1; return -1; }
     return 0;
 }
-static int try_real(vgz_search *S, const vgz_setting *s, const unsigned char *hist, size_t nh, uint64_t produced)
+static int try_real(vgz_search *S, const vgz_setting *s, const unsigned char *hist, size_t nh, uint64_t produced,
+                    uint64_t used, int *exact)
 {
+    *exact = 0;
     if (run_start(&S->r, s, hist, nh, produced, 0)) return -1;
     p3 T = { S, 0 };
     uint64_t have = S->npre;
+    /* a stream whose content and bytes are all kept is made to its end: then the try is the whole stream's check */
+    int whole = have == produced && used <= S->norig;
     while (S->r.cpos < have && !S->r.done) {
         uint64_t e = run_next(&S->r);
         if (e > have) break;
         if (run_piece(&S->r, S->pre + S->r.cpos, (size_t)(e - S->r.cpos), p3_out, &T)) return 0;
-        if (S->r.opos >= S->norig) break;
+        if (S->r.opos >= S->norig && !whole) break;
     }
-    return T.bad ? 0 : 1;
+    if (T.bad) return 0;
+    /* (a pass either way: *exact says whether the whole check holds, 1, or does not, -1) */
+    if (whole) *exact = S->r.done && S->r.opos == used ? 1 : -1;
+    return 1;
 }
 
 /* the check of one setting over the whole stream, as its content is inflated (and, for the first, written) */
@@ -682,6 +723,36 @@ static int v_write(void *ctx, const void *b, size_t n)
     return (V->bad || V->zerr) && !V->content ? VG_ERR : VG_OK;
 }
 
+/* The FAST check: the latest hit run along the survey's own inflate, before the stream's size is known. A piece is
+ * given to deflate only once content after it has come (so it is not the last), and the last one when the stream has
+ * ended (f_finish): the same pieces, flushes and Z_FINISH as the stream's call pattern, so what it makes is what verify
+ * would. Its first differing byte stops it (V->bad); the inflate goes on for the survey and the content. */
+static void f_feed(vstate *V, const unsigned char *p, size_t n)
+{
+    while (n && !V->bad && !V->zerr) {
+        size_t need = (size_t)(run_next(V->r) - V->r->cpos);
+        if (V->pn == need) {
+            if (run_piece(V->r, V->piece, V->pn, v_out, V)) { if (!V->bad) V->zerr = 1; return; }
+            V->pn = 0;
+            continue;
+        }
+        size_t k = n < need - V->pn ? n : need - V->pn;
+        memcpy(V->piece + V->pn, p, k);
+        V->pn += k;
+        p += k;
+        n -= k;
+    }
+}
+
+/* the stream has ended after `produced` content bytes and `used` bytes: 1 when the hit made it bit for bit */
+static int f_finish(vstate *V, uint64_t produced, uint64_t used)
+{
+    if (V->bad || V->zerr || V->r->cpos + V->pn != produced) return 0;
+    V->r->total = produced;
+    if (run_piece(V->r, V->piece, V->pn, v_out, V)) return 0;
+    return V->r->done && !V->bad && V->r->opos == used;
+}
+
 /* 1: the setting makes the stream bit for bit (f gets its segment CRCs); 0: it does not; -1: stop (err set) */
 static int verify(vgz_search *S, const vgu_decode_args *a, const vgz_setting *s, uint64_t produced, uint64_t used,
                   vg_writer *content, vgz_found *f, char *err, size_t errlen)
@@ -700,7 +771,7 @@ static int verify(vgz_search *S, const vgu_decode_args *a, const vgz_setting *s,
     V.cmp = malloc(VGZ_OBUF);
     V.crc = calloc(ncrc ? ncrc : 1, sizeof *V.crc);
     int rc = -1;
-    (void)S;
+    S->nchecks++;
     if (!r || !V.piece || !V.cmp || !V.crc) { seterr(err, errlen, "deflate: out of memory"); goto out; }
     for (size_t i = 0; i < ncrc; i++) V.crc[i] = (uint32_t)crc32(0, NULL, 0);
     size_t nh = a->nhistory < 32768 ? a->nhistory : 32768;
@@ -731,6 +802,30 @@ out:
     return rc;
 }
 
+/* A try that was the whole stream (try_prefix's *exact: a fresh state, the stream's own call pattern over its whole
+ * content, its bytes the stream's) is that setting's check over the whole stream already: its content is the first
+ * `produced` bytes kept from the survey, its bytes the stream's first `used` kept in orig. 1 (f gets the CRCs), -1. */
+static int take_exact(vgz_search *S, uint64_t used, uint64_t produced, vg_writer *content, vgz_found *f, char *err,
+                      size_t errlen)
+{
+    if (produced > S->npre || used > S->norig) return 0;   /* (never: an exact try needed both) */
+    size_t ncrc = (size_t)((used + VGZ_SEG - 1) / VGZ_SEG);
+    uint32_t *crc = calloc(ncrc ? ncrc : 1, sizeof *crc);
+    if (!crc) { seterr(err, errlen, "deflate: out of memory"); return -1; }
+    for (size_t i = 0; i < ncrc; i++) {
+        uint64_t lo = (uint64_t)i * VGZ_SEG, hi = lo + VGZ_SEG < used ? lo + VGZ_SEG : used;
+        crc[i] = (uint32_t)crc32(crc32(0, NULL, 0), S->orig + lo, (uInt)(hi - lo));
+    }
+    if (content && produced && content->write(content->ctx, S->pre, (size_t)produced) != VG_OK) {
+        free(crc);
+        seterr(err, errlen, "deflate: the content cannot be written");
+        return -1;
+    }
+    f->crc = crc;
+    f->ncrc = ncrc;
+    return 1;
+}
+
 static int search_kat(vgz_search *S, const vgz_setting *s, uint32_t *kat)
 {
     for (int i = 0; i < S->nkc; i++) if (same_setting(&S->kc[i].s, s)) { *kat = S->kc[i].kat; return VG_OK; }
@@ -755,52 +850,98 @@ int vgz_decode(vgz_search *S, const vgu_decode_args *a, vgz_found *f, char *err,
     memset(f, 0, sizeof *f);
     /* the zlib this build runs must be the one it was built against (zlib's own rule), or nothing it checks holds */
     if (strcmp(zlibVersion(), ZLIB_VERSION) != 0) return 0;
-    /* the survey, and the first X3 content bytes */
+    size_t nh = a->nhistory < 32768 ? a->nhistory : 32768;
+    const unsigned char *hist = a->history ? a->history + a->nhistory - nh : NULL;
+    /* The survey, and the first X3 content bytes. When an earlier stream was found, the latest setting found is run
+     * along it (most streams of an archive share one): the content is written as it is inflated, and a stream that
+     * setting makes needs nothing more. A setting that the search below would try first, and keep, when it makes the
+     * stream: the tries are what a stream must pass to be made, and the earlier hits are its first candidates. */
     vgd_survey *v = S->sv;
     survey_reset(v, X2);
     S->npre = 0;
-    capw cw = { S, 0 };
+    vstate FV;
+    memset(&FV, 0, sizeof FV);
+    size_t fncrc = (size_t)((a->n + VGZ_SEG - 1) / VGZ_SEG);
+    vgz_setting fs = S->hit[0];
+    int fast = S->nhit > 0 && a->content;
+    if (fast) {
+        FV.r = &S->fr;
+        FV.container = a->container;
+        FV.at = a->at;
+        FV.used = a->n;
+        FV.piece = S->fpiece;
+        FV.cmp = S->fcmp;
+        FV.crc = malloc((fncrc ? fncrc : 1) * sizeof *FV.crc);
+        if (!FV.crc) { seterr(err, errlen, "deflate: out of memory"); return -1; }
+        for (size_t i = 0; i < fncrc; i++) FV.crc[i] = (uint32_t)crc32(0, NULL, 0);
+        if (run_start(&S->fr, &fs, hist, nh, UINT64_MAX, 0)) { free(FV.crc); seterr(err, errlen, "deflate: zlib does not start (out of memory)"); return -1; }
+    }
+    capw cw = { S, 0, fast ? a->content : NULL, fast ? &FV : NULL, 0 };
     vg_writer w = { &cw, cap_write };
     vgd_decode_args d = { a->container, a->at, a->n, a->max_out, a->history, a->nhistory, &w, NULL, 0, NULL, NULL, v,
                           a->window, a->nwindow };
     vgd_decode_result res;
     char why[160];
-    if (vgd_decode(&d, &res, why, sizeof why) != VG_OK) return 0;   /* (the token decode says why) */
-    if (v->bad_pad || v->overflow) return 0;
+    int drc = vgd_decode(&d, &res, why, sizeof why);
+    /* (with the fast check the content is written, whole or in part: the token decode that follows writes none) */
+    f->content_written = fast && cw.n > 0;
+    if (cw.werr) { free(FV.crc); seterr(err, errlen, "deflate: the content cannot be written"); return -1; }
+    if (drc != VG_OK) { free(FV.crc); return 0; }   /* (the token decode says why) */
+    if (fast) f->content_written = 1;
     uint64_t produced = res.produced, used = res.used;
+    f->used = used;
+    f->produced = produced;
+    int full = S->full_left > 0;
+    size_t first_new = 0, nc = 0;
+    if (!v->bad_pad && !v->overflow) nc = candidates(S, v, produced, nh > 0, full, &first_new);
+    if (fast) {
+        /* kept only where the search would try it first */
+        int ok = nc && first_new && same_setting(&S->cands[0], &fs) && f_finish(&FV, produced, used);
+        if (ok && search_kat(S, &fs, &f->kat) == VG_OK) {
+            f->setting = fs;
+            f->crc = FV.crc;
+            f->ncrc = (size_t)((used + VGZ_SEG - 1) / VGZ_SEG);
+            S->nfast++;
+            return 1;   /* (it is the latest hit already: note_hit would leave the hits as they are) */
+        }
+        free(FV.crc);
+        FV.crc = NULL;
+        if (ok) { seterr(err, errlen, "deflate: zlib does not start (out of memory)"); return -1; }
+    }
+    if (v->bad_pad || v->overflow) return 0;
     S->norig = used < ORIG_CAP ? (size_t)used : ORIG_CAP;
     if (rd(a->container, a->at, S->orig, S->norig) != VG_OK) return 0;
-    size_t nh = a->nhistory < 32768 ? a->nhistory : 32768;
-    const unsigned char *hist = a->history ? a->history + a->nhistory - nh : NULL;
-    int full = S->full_left > 0;
-    size_t first_new, nc = candidates(S, v, produced, nh > 0, full, &first_new);
-    vgz_setting pass[MAX_VERIFY];
+    /* Each setting that passes the tries is checked over the whole stream at once, so the search stops at the first
+     * that makes it (the same one it would find by first gathering up to MAX_VERIFY that pass, then checking them in
+     * order: the tries do not depend on the checks). */
     int np = 0, went_on = 0;
     for (size_t i = 0; i < nc && np < MAX_VERIFY; i++) {
         if (i >= first_new) went_on = 1;
-        int exact = 0, t = try_prefix(S, &S->cands[i], hist, nh, produced, used, X1, &exact);
-        if (t > 0 && !exact) t = try_prefix(S, &S->cands[i], hist, nh, produced, used, X2, &exact);
-        if (t > 0 && !exact) t = try_real(S, &S->cands[i], hist, nh, produced);
+        const vgz_setting *cs = &S->cands[i];
+        S->ntries++;
+        int exact = 0, t = try_prefix(S, cs, hist, nh, produced, used, X1, &exact);
+        if (t > 0 && !exact) t = try_prefix(S, cs, hist, nh, produced, used, X2, &exact);
+        if (t > 0 && !exact) t = try_real(S, cs, hist, nh, produced, used, &exact);
         if (t < 0) { seterr(err, errlen, "deflate: zlib does not start (out of memory)"); return -1; }
         if (!t) continue;
-        pass[np++] = S->cands[i];
-        if (exact) break;
-    }
-    f->used = used;
-    f->produced = produced;
-    for (int k = 0; k < np; k++) {
-        int r = verify(S, a, &pass[k], produced, used, k == 0 ? a->content : NULL, f, err, errlen);
-        if (k == 0) f->content_written = 1;
+        np++;
+        if (exact < 0) continue;   /* (try_real made the whole stream, and not bit for bit: a check that failed) */
+        if (fast && same_setting(cs, &fs)) continue;   /* (the fast check was this one's whole check: it failed) */
+        int r = exact ? take_exact(S, used, produced, f->content_written ? NULL : a->content, f, err, errlen)
+                      : verify(S, a, cs, produced, used, f->content_written ? NULL : a->content, f, err, errlen);
+        f->content_written = 1;
         if (r < 0) return -1;
-        if (r == 0) continue;
-        if (search_kat(S, &pass[k], &f->kat) != VG_OK) {
-            free(f->crc); f->crc = NULL;
-            seterr(err, errlen, "deflate: zlib does not start (out of memory)");
-            return -1;
+        if (r == 1) {
+            if (search_kat(S, cs, &f->kat) != VG_OK) {
+                free(f->crc); f->crc = NULL;
+                seterr(err, errlen, "deflate: zlib does not start (out of memory)");
+                return -1;
+            }
+            f->setting = *cs;
+            note_hit(S, cs);
+            return 1;
         }
-        f->setting = pass[k];
-        note_hit(S, &pass[k]);
-        return 1;
+        if (exact) break;
     }
     /* a full search that found nothing spends one of the decode's */
     if (went_on && full) S->full_left--;

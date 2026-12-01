@@ -226,6 +226,12 @@ static void chunks_and_dict(void)
     CHECK(decode_unit(s, sn, 32768, d + 32768, 32768, S, &u) && u.res.kind == VGU_FAMILY && u.r.n > 5 && (u.r.p[5] & 8));
     CHECK(encode_unit(&u, s, sn, d + 32768, 32768, 8));
     unit_free(&u);
+    /* then a chunk with no history, by the same setting: the latest hit (with a dictionary) is not one the search would
+     * try for it, so the fast check does not keep it; the record says no dictionary */
+    sn = make(VGZ_ENGINE_ZLIB10, d + 131072, 32768, 9, 8, 15, 0, NULL, 0, s, 65536);
+    CHECK(decode_unit(s, sn, 32768, NULL, 0, S, &u) && u.res.kind == VGU_FAMILY && u.r.n > 5 && !(u.r.p[5] & 8));
+    CHECK(encode_unit(&u, s, sn, NULL, 0, 4));
+    unit_free(&u);
     vgz_search_free(S);
     fprintf(stderr, "chunks: %d chunks of one file through one search, and one with a dictionary\n", k);
     free(d); free(s);
@@ -321,6 +327,236 @@ static void refusals(void)
     free(keep); free(o); free(d); free(s); free(s0);
 }
 
+/* ---- the search's short cuts: each must find what the full search finds, and never keep a setting that misses ------ */
+
+/* noise: random bytes (3-byte strings repeat by chance, far apart) */
+static void noise(unsigned char *p, size_t n, uint64_t seed)
+{
+    uint64_t x = seed;
+    for (size_t i = 0; i < n; i++) { x ^= x << 13; x ^= x >> 7; x ^= x << 17; p[i] = (unsigned char)(x >> 29); }
+}
+
+/* engine 0 through zlib with a flush every `every` content bytes (and at the end too when flush_end), in one call each */
+static size_t make_flush(const unsigned char *in, size_t n, int lv, int flush, size_t every, int flush_end, unsigned char *out, size_t cap)
+{
+    z_stream z;
+    memset(&z, 0, sizeof z);
+    if (deflateInit2(&z, lv, Z_DEFLATED, -15, 8, 0) != Z_OK) return 0;
+    z.next_out = out; z.avail_out = (uInt)cap;
+    for (size_t at = 0; at < n;) {
+        size_t k = n - at < every ? n - at : every;
+        z.next_in = (Bytef *)(in + at); z.avail_in = (uInt)k; at += k;
+        if (at < n || (flush_end && k == every)) deflate(&z, flush);
+        else deflate(&z, Z_NO_FLUSH);
+    }
+    while (deflate(&z, Z_FINISH) == Z_OK) {}
+    size_t o = z.total_out;
+    deflateEnd(&z);
+    return o;
+}
+
+static int level_of(const unit *u) { return u->res.kind == VGU_FAMILY && u->r.n > 5 ? u->r.p[1] : -1; }
+
+/* What the survey says about zlib's own streams is what level_fits relies on: at levels 4 to 9 (every engine) no match of
+ * 3 bytes from more than 4096 back, and with the filtered strategy none of 5 bytes or fewer. Level 1 does make far ones
+ * (so the flag is seen), and such a stream is still found. */
+static void survey_rules(void)
+{
+    size_t n = 400000;
+    unsigned char *d = malloc(n), *s = malloc(n + 65536);
+    int checked = 0, far_at_1 = 0;
+    for (int data = 0; data < 3; data++) {
+        if (data == 0) noise(d, n, 99);
+        else if (data == 1) gen(d, n, 5150);
+        else { noise(d, n, 7); gen(d + n / 2, n / 2, 8); }   /* (noise, then words) */
+        for (int e = 0; e <= 2; e++)
+            for (int lv = 1; lv <= 9; lv++)
+                for (int st = 0; st <= 1; st++) {
+                    size_t sn = make(e, d, n, lv, 8, 15, st, NULL, 0, s, n + 65536);
+                    vgd_survey *v = calloc(1, sizeof *v);
+                    v->upto = 0;
+                    v->dist1_only = 1;
+                    v->first_type = -1;
+                    v->first_stored = UINT64_MAX;
+                    ptest_mem m;
+                    vg_reader r = ptest_reader(&m, s, sn);
+                    ptest_buf cb = { 0 };
+                    vg_writer w = ptest_writer(&cb);
+                    vgd_decode_args a = { &r, 0, sn, n, NULL, 0, &w, NULL, 0, NULL, NULL, v, NULL, NULL };
+                    vgd_decode_result res;
+                    char err[256];
+                    CHECK(vgd_decode(&a, &res, err, sizeof err) == VG_OK && res.produced == n && memcmp(cb.p, d, n) == 0);
+                    if (lv >= 4) CHECK(!v->far3);
+                    if (lv >= 4 && st == Z_FILTERED) CHECK(!v->short_match);
+                    if (lv == 1 && e == 0 && v->far3) far_at_1++;
+                    checked++;
+                    free(v);
+                    free(cb.p);
+                }
+    }
+    CHECK(far_at_1 >= 2);
+    /* a level 1 stream with far matches: found (its level is not ruled out), and made again */
+    noise(d, n, 7);
+    gen(d + n / 2, n / 2, 8);
+    size_t sn = make(VGZ_ENGINE_ZLIB, d, n, 1, 8, 15, 0, NULL, 0, s, n + 65536);
+    vgz_search *S = vgz_search_new();
+    unit u;
+    CHECK(decode_unit(s, sn, n, NULL, 0, S, &u) && u.res.kind == VGU_FAMILY && level_of(&u) == 1 && encode_unit(&u, s, sn, NULL, 0, 4));
+    unit_free(&u);
+    uint64_t fast = 0, tries1 = 0, triesN = 0, checks = 0;
+    vgz_search_counts(S, &fast, &tries1, &checks);
+    CHECK(tries1 == 1);   /* (levels 6 and 9, before 1 in the search's order, are not tried) */
+    vgz_search_free(S);
+    /* a stream no one setting makes (level 9, then level 4 after 1500 bytes: the same deflate_slow, no block ends
+     * there): kept as tokens, every check of it failed */
+    gen(d, 200000, 6);
+    {
+        z_stream z;
+        memset(&z, 0, sizeof z);
+        CHECK(deflateInit2(&z, 9, Z_DEFLATED, -15, 8, 0) == Z_OK);
+        z.next_out = s; z.avail_out = (uInt)(n + 65536);
+        z.next_in = d; z.avail_in = 1500;
+        deflate(&z, Z_NO_FLUSH);
+        deflateParams(&z, 4, 0);
+        z.avail_in += 200000 - 1500;
+        while (deflate(&z, Z_FINISH) == Z_OK) {}
+        sn = z.total_out;
+        deflateEnd(&z);
+    }
+    S = vgz_search_new();
+    CHECK(decode_unit(s, sn, 200000, NULL, 0, S, &u) && u.res.kind == VGU_TOKENS && encode_unit(&u, s, sn, NULL, 0, 4));
+    unit_free(&u);
+    vgz_search_counts(S, &fast, &triesN, &checks);
+    CHECK(triesN == 12);   /* (one window, memLevel 8: the default strategy's 9 levels, the filtered one's 1 to 3) */
+    vgz_search_free(S);
+    fprintf(stderr, "survey rules: %d streams of zlib's (3 engines, levels 1-9, default and filtered); level 1 reached far in %d; "
+            "settings tried: %llu for a far-reaching level 1 stream, %llu for one zlib did not make\n", checked, far_at_1,
+            (unsigned long long)tries1, (unsigned long long)triesN);
+    free(d); free(s);
+}
+
+/* The fast check: a run of streams made with one setting, of every size the call pattern cares about (none, one byte,
+ * a try's sizes, a piece's multiples, past a try): after the first, each is made by the fast check alone, and each
+ * one's record makes it again. */
+static void fast_runs(void)
+{
+    static const size_t SZ[] = { 50000, 0, 1, 2048, 3000, 16000, 20000, 65536, 131072, 262144, 262145, 300000, 700000 };
+    const int NS = (int)(sizeof SZ / sizeof *SZ);
+    size_t cap = 700000 + 65536;
+    unsigned char *d = malloc(cap), *s = malloc(cap);
+    vgz_search *S = vgz_search_new();
+    int all = 1;
+    for (int i = 0; i < NS; i++) {
+        gen(d, SZ[i], 1000 + (uint64_t)i);
+        size_t sn = make(VGZ_ENGINE_ZLIB, d, SZ[i], 9, 8, 15, 0, NULL, 0, s, cap);
+        unit u;
+        int ok = decode_unit(s, sn, SZ[i], NULL, 0, S, &u) && u.res.kind == VGU_FAMILY && encode_unit(&u, s, sn, NULL, 0, 5);
+        if (ok && SZ[i] >= 3000) ok = level_of(&u) == 9;
+        if (!ok) fprintf(stderr, "  fast run: the stream of %zu bytes\n", SZ[i]);
+        all = all && ok;
+        unit_free(&u);
+    }
+    CHECK(all);
+    uint64_t fast = 0, tries = 0, checks = 0;
+    vgz_search_counts(S, &fast, &tries, &checks);
+    CHECK(fast == (uint64_t)NS - 1);
+    uint64_t tries_first = tries;
+    /* streams a try made whole (up to 256 KiB of content) need no check of their own; a longer one, one */
+    for (int k = 0; k < 2; k++) {
+        size_t m = k ? 300000 : 200000;
+        gen(d, m, 55 + (uint64_t)k);
+        size_t sn = make(VGZ_ENGINE_ZLIB, d, m, 6, 8, 15, 0, NULL, 0, s, cap);
+        vgz_search *S2 = vgz_search_new();
+        unit u;
+        uint64_t f2, t2, c2;
+        CHECK(decode_unit(s, sn, m, NULL, 0, S2, &u) && u.res.kind == VGU_FAMILY && encode_unit(&u, s, sn, NULL, 0, 3));
+        vgz_search_counts(S2, &f2, &t2, &c2);
+        CHECK(c2 == (uint64_t)k && t2 == 1);
+        unit_free(&u);
+        vgz_search_free(S2);
+    }
+    /* a flush pattern (the fast check feeds the pieces that end at its flush points), the same setting again */
+    for (int k = 0; k < 2; k++) {
+        gen(d, 100000, 77 + (uint64_t)k);
+        size_t sn = make_flush(d, 100000, 6, Z_SYNC_FLUSH, 25000, 0, s, cap);
+        unit u;
+        CHECK(decode_unit(s, sn, 100000, NULL, 0, S, &u) && u.res.kind == VGU_FAMILY && encode_unit(&u, s, sn, NULL, 0, 5));
+        unit_free(&u);
+    }
+    vgz_search_counts(S, &fast, &tries, &checks);
+    CHECK(fast == (uint64_t)NS);   /* (the second flushed stream: by the fast check) */
+    fprintf(stderr, "fast runs: %d streams of one setting, %llu by the fast check, %llu settings tried in all (%llu on the first)\n",
+            NS + 2, (unsigned long long)fast, (unsigned long long)tries, (unsigned long long)tries_first);
+    vgz_search_free(S);
+    free(d); free(s);
+}
+
+/* NEAR MISSES: settings that make the same bytes for a long way and then differ must not be kept for each other. */
+static void near_misses(void)
+{
+    size_t nn = 1200000, nt = 300000, n = nn + nt, cap = n + n / 8 + 65536;
+    unsigned char *d = malloc(n), *s8 = malloc(cap), *s9 = malloc(cap), *t = malloc(cap);
+    /* two levels that make the same bytes of noise and part in the words after it */
+    static const int PAIRS[][2] = { { 6, 7 }, { 7, 6 }, { 5, 6 }, { 8, 9 }, { 4, 5 } };
+    int la = 0, lb = 0;
+    size_t na = 0, nb = 0, same = 0;
+    for (int p = 0; p < 5 && !la; p++)
+        for (uint64_t seed = 1; seed <= 3 && !la; seed++) {
+            noise(d, nn, 4321 * seed);
+            gen(d + nn, nt, 1234 * seed);
+            na = make(VGZ_ENGINE_ZLIB, d, n, PAIRS[p][0], 8, 15, 0, NULL, 0, s8, cap);
+            nb = make(VGZ_ENGINE_ZLIB, d, n, PAIRS[p][1], 8, 15, 0, NULL, 0, s9, cap);
+            same = 0;
+            while (same < na && same < nb && s8[same] == s9[same]) same++;
+            if (same > 400000 && (na != nb || same < na)) { la = PAIRS[p][0]; lb = PAIRS[p][1]; }
+        }
+    CHECK(la != 0);   /* (they agree well past every try, and differ) */
+    vgz_search *S = vgz_search_new();
+    unit u;
+    /* level lb found first, from a stream of the words alone */
+    size_t tn = make(VGZ_ENGINE_ZLIB, d + nn, nt, lb, 8, 15, 0, NULL, 0, t, cap);
+    CHECK(decode_unit(t, tn, nt, NULL, 0, S, &u) && level_of(&u) == lb);
+    unit_free(&u);
+    /* level la's stream: lb is run along it and parts late; la is found */
+    uint64_t f0, t0, f1, t1, checks;
+    vgz_search_counts(S, &f0, &t0, &checks);
+    CHECK(decode_unit(s8, na, n, NULL, 0, S, &u) && level_of(&u) == la && encode_unit(&u, s8, na, NULL, 0, 6));
+    vgz_search_counts(S, &f1, &t1, &checks);
+    CHECK(f1 == f0 && t1 > t0);
+    unit_free(&u);
+    /* and lb's (la the latest hit now): lb is found, not la */
+    CHECK(decode_unit(s9, nb, n, NULL, 0, S, &u) && level_of(&u) == lb && encode_unit(&u, s9, nb, NULL, 0, 6));
+    unit_free(&u);
+    vgz_search_free(S);
+    /* a stream that differs from the latest hit only at its end (a flush at the end too, or not) */
+    S = vgz_search_new();
+    gen(d, 100000, 31);
+    size_t a = make_flush(d, 100000, 6, Z_SYNC_FLUSH, 25000, 0, s8, cap), b = make_flush(d, 100000, 6, Z_SYNC_FLUSH, 25000, 1, s9, cap);
+    CHECK(a != b);
+    CHECK(decode_unit(s8, a, 100000, NULL, 0, S, &u) && u.res.kind == VGU_FAMILY && u.r.n > 5 && !(u.r.p[5] & 4) && encode_unit(&u, s8, a, NULL, 0, 4));
+    unit_free(&u);
+    CHECK(decode_unit(s9, b, 100000, NULL, 0, S, &u) && u.res.kind == VGU_FAMILY && u.r.n > 5 && (u.r.p[5] & 4) && encode_unit(&u, s9, b, NULL, 0, 4));
+    unit_free(&u);
+    CHECK(decode_unit(s8, a, 100000, NULL, 0, S, &u) && u.res.kind == VGU_FAMILY && u.r.n > 5 && !(u.r.p[5] & 4) && encode_unit(&u, s8, a, NULL, 0, 4));
+    unit_free(&u);
+    vgz_search_free(S);
+    /* a stream zlib did not make, after hits: tokens, its content written once */
+    S = vgz_search_new();
+    gen(d, 60000, 5);
+    size_t k = make(VGZ_ENGINE_ZLIB, d, 60000, 6, 8, 15, 0, NULL, 0, t, cap);
+    CHECK(decode_unit(t, k, 60000, NULL, 0, S, &u) && u.res.kind == VGU_FAMILY);
+    unit_free(&u);
+    t[k / 2] ^= 0x01;   /* (one bit: it may no longer inflate, or inflate to other bytes zlib does not make) */
+    int dec = decode_unit(t, k, 60000, NULL, 0, S, &u);
+    if (dec) CHECK(u.c.n == u.res.produced && encode_unit(&u, t, k, NULL, 0, 4));   /* (its content written once) */
+    int tokens = u.res.kind == VGU_TOKENS;
+    unit_free(&u);
+    vgz_search_free(S);
+    fprintf(stderr, "near misses: levels %d and %d agree for %zu of %zu bytes and are told apart; flush at the end or not; a damaged stream%s\n",
+            la, lb, same, na, dec ? (tokens ? " kept as tokens" : " (another stream zlib makes)") : " refused");
+    free(d); free(s8); free(s9); free(t);
+}
+
 int main(void)
 {
     known_answers();
@@ -328,5 +564,8 @@ int main(void)
     chunks_and_dict();
     long_stream();
     refusals();
+    survey_rules();
+    fast_runs();
+    near_misses();
     return PTEST_DONE();
 }

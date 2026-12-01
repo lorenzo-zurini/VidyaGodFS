@@ -36,10 +36,17 @@
  * the sync markers a flush leaves, padding bits that are not zero). Each remaining setting is tried on the first 2 KiB
  * of content, then on the first 16000 bytes (their tokens compared with the stream's, or all of its bytes when the stream
  * is that short), then as itself over the first 256 KiB (every byte it has made by then must be the stream's); at most
- * six that pass all three are checked over the whole stream, and the first that makes it bit for bit is the record.
- * Settings that made earlier streams of the same decode are tried first. Until 16 streams of a decode have had every
- * setting tried and none found, every stream gets every setting; after that only the earlier ones and the common ones
- * (levels 6, 9 and 1, the two likeliest memLevels, the default strategy, a 32 KiB window).
+ * six that pass all three are checked over the whole stream, each as soon as it passes, and the first that makes it bit
+ * for bit is the record. A try that already made the whole stream (short streams) is its check. Settings that made
+ * earlier streams of the same decode are tried first. Until 16 streams of a decode have had every setting tried and none
+ * found, every stream gets every setting; after that only the earlier ones and the common ones (levels 6, 9 and 1, the
+ * two likeliest memLevels, the default strategy, a 32 KiB window). Levels 4 to 9 are not tried on a stream with a match
+ * zlib drops there (3 bytes from more than 4096 back; with the filtered strategy, 5 bytes or fewer).
+ *
+ * The FAST CHECK: once a stream of a decode was found, the latest setting found is run along the next stream's survey
+ * (the one inflate that also writes its content). When it makes the stream bit for bit, and is the setting the search
+ * would try first, it is the record, and nothing else runs: one inflate and one deflate per stream, as a rebuild costs.
+ * When it does not, its first differing byte stops it and the search goes on as above (without checking it again).
  */
 #ifndef VG_ZFAMILY_H
 #define VG_ZFAMILY_H
@@ -86,6 +93,10 @@ int vgz_kat(const vgz_setting *s, uint32_t *crc);
 vgz_search *vgz_search_new(void);
 vgz_search *vgz_search_new_flags(unsigned flags);
 void vgz_search_free(vgz_search *s);
+/* What a search has done (for tests and measurements): the streams the latest hit made in the survey's own pass (the
+ * fast check), the settings tried on a stream's first bytes, and the checks that inflated a stream again to deflate it
+ * whole (short streams need none: their tries made them whole). */
+void vgz_search_counts(const vgz_search *s, uint64_t *fast, uint64_t *tries, uint64_t *checks);
 
 typedef struct vgz_found {
     vgz_setting setting;
