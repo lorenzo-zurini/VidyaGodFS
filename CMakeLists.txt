@@ -84,7 +84,14 @@ add_library(vgfs_lz4r131 STATIC third_party/lz4r131/vg_lz4.c third_party/lz4r131
             third_party/lz4r131/vg_xxhash.c)
 set_target_properties(vgfs_lz4r131 PROPERTIES C_STANDARD 99 POSITION_INDEPENDENT_CODE ON)
 target_compile_options(vgfs_lz4r131 PRIVATE -O2 -w)
-target_link_libraries(vgfs_plugins PUBLIC vgfs_lzxmakecab vgfs_lzma920 vgfs_lz4r131 ZLIB::ZLIB)
+# The Unity plugin makes UnityFS bundles' LZ4HC blocks again with lz4 1.9.4 (third_party/lz4v194: unchanged, BSD-2) at
+# level 12, its symbols renamed (lz4v194_names.h) like lz4 r131's; the plugin includes its headers by their folder
+# ("lz4v194/lz4hc.h"), so they never stand in for r131's or the system's
+add_library(vgfs_lz4v194 STATIC third_party/lz4v194/vg_lz4.c third_party/lz4v194/vg_lz4hc.c)
+set_target_properties(vgfs_lz4v194 PROPERTIES C_STANDARD 99 POSITION_INDEPENDENT_CODE ON)
+target_compile_options(vgfs_lz4v194 PRIVATE -O2 -w)
+target_include_directories(vgfs_plugins PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+target_link_libraries(vgfs_plugins PUBLIC vgfs_lzxmakecab vgfs_lzma920 vgfs_lz4r131 vgfs_lz4v194 ZLIB::ZLIB)
 if(VGFS_SANITIZE)
     target_compile_options(vgfs_plugins PRIVATE -fsanitize=address,undefined -fno-omit-frame-pointer)
     target_link_options(vgfs_plugins PUBLIC -fsanitize=address,undefined)
@@ -233,6 +240,9 @@ if(VGFS_BUILD_TESTS)
         target_include_directories(vgfs_ptest_${N} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/test/plugins)
         if(N STREQUAL "bsa")   # it makes LZ4 frames with the plugins' own lz4 r131
             target_include_directories(vgfs_ptest_${N} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/third_party/lz4r131)
+        endif()
+        if(N STREQUAL "unity")   # it makes LZ4HC blocks with the plugins' own lz4 1.9.4 ("lz4v194/lz4hc.h")
+            target_include_directories(vgfs_ptest_${N} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
         endif()
         target_compile_definitions(vgfs_ptest_${N} PRIVATE VGFS_TEST_DATA="${CMAKE_CURRENT_SOURCE_DIR}/test/data")
         target_compile_options(vgfs_ptest_${N} PRIVATE -O1 -g -Wall -Wextra)

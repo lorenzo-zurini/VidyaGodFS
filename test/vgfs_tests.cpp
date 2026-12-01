@@ -3066,6 +3066,130 @@ TEST(bsa_plugin_lists_and_codes_archives_through_the_host) {
     }
 }
 
+// ==========================================================================
+// The Unity plugins through the host (src/plugins/unity.c; their own tests: test/plugins/test_unity.c): a UnityFS bundle
+// (format 7: a stored block, an LZ4HC block and an LZ4 block, made here by the system's lz4, which the plugin's lz4
+// 1.9.4 may or may not make again: kept RAW when not) whose node is a serialized file of format 17 lists the node as a
+// range of its content; that node, read from the content, lists its objects as "obj/<path id>.<class id>"; and
+// CodedSource makes the bundle and the serialized file again bit for bit from content + record.
+// ==========================================================================
+namespace {
+std::vector<uint8_t> unitySerializedFile(const std::vector<std::pair<int64_t, std::string>> &Objects) {
+    //format 17, little-endian, no type trees; one type (class 28, Texture2D); the objects in the order given, each on 8 bytes
+    std::vector<uint8_t> M(20, 0);
+    auto U8 = [&](uint8_t V) { M.push_back(V); };
+    auto U16 = [&](uint16_t V) { U8(uint8_t(V)); U8(uint8_t(V >> 8)); };
+    auto U32 = [&](uint32_t V) { for (int i = 0; i < 4; ++i) U8(uint8_t(V >> (8 * i))); };
+    auto U64 = [&](uint64_t V) { U32(uint32_t(V)); U32(uint32_t(V >> 32)); };
+    auto Str = [&](const std::string &S) { M.insert(M.end(), S.begin(), S.end()); U8(0); };
+    Str("2018.3.12f1"); U32(19); U8(0);
+    U32(1); U32(28); U8(0); U16(0xFFFF); for (int i = 0; i < 16; ++i) U8(uint8_t(i));
+    U32(uint32_t(Objects.size()));
+    std::vector<uint64_t> At; uint64_t Pos = 0;
+    for (auto &O : Objects) { At.push_back(Pos); Pos = (Pos + O.second.size() + 7) & ~uint64_t(7); }
+    for (size_t i = 0; i < Objects.size(); ++i) {
+        while (M.size() % 4) U8(0);
+        U64(uint64_t(Objects[i].first)); U32(uint32_t(At[i])); U32(uint32_t(Objects[i].second.size())); U32(0);
+    }
+    U32(0);                                   //script types
+    U32(1); Str(""); for (int i = 0; i < 16; ++i) U8(0); U32(0); Str("library/unity default resources");
+    Str("");                                  //the user information
+    const uint32_t MetaSize = uint32_t(M.size() - 20), DataOff = uint32_t((M.size() + 15) & ~size_t(15));
+    const uint32_t Size = DataOff + uint32_t(Pos);
+    auto Be = [&](size_t At_, uint32_t V) { for (int i = 0; i < 4; ++i) M[At_ + i] = uint8_t(V >> (24 - 8 * i)); };
+    Be(0, MetaSize); Be(4, Size); Be(8, 17); Be(12, DataOff);
+    M.resize(Size, 0);
+    for (size_t i = 0; i < Objects.size(); ++i) std::memcpy(M.data() + DataOff + At[i], Objects[i].second.data(), Objects[i].second.size());
+    return M;
+}
+
+std::vector<uint8_t> unityBundle(const std::vector<uint8_t> &Data, const std::string &NodeName) {
+    std::vector<uint8_t> Bi(16, 0), Blocks, B;
+    auto Be32 = [](std::vector<uint8_t> &V, uint32_t X) { for (int i = 0; i < 4; ++i) V.push_back(uint8_t(X >> (24 - 8 * i))); };
+    auto Be64 = [&](std::vector<uint8_t> &V, uint64_t X) { Be32(V, uint32_t(X >> 32)); Be32(V, uint32_t(X)); };
+    const size_t Bs = (Data.size() + 2) / 3;
+    Be32(Bi, 3);
+    for (int k = 0; k < 3; ++k) {
+        const size_t At = k * Bs, N = std::min(Bs, Data.size() - At);
+        std::vector<uint8_t> Z(LZ4_compressBound(int(N)));
+        int C = int(N); uint16_t Fl = 0x40;
+        if (k == 0) Z.assign(Data.begin() + long(At), Data.begin() + long(At + N));
+        else if (k == 1) { C = LZ4_compress_HC(reinterpret_cast<const char *>(Data.data() + At), reinterpret_cast<char *>(Z.data()), int(N), int(Z.size()), 12); Fl = 3; }
+        else { C = LZ4_compress_default(reinterpret_cast<const char *>(Data.data() + At), reinterpret_cast<char *>(Z.data()), int(N), int(Z.size())); Fl = 2; }
+        Blocks.insert(Blocks.end(), Z.begin(), Z.begin() + C);
+        Be32(Bi, uint32_t(N)); Be32(Bi, uint32_t(C)); Bi.push_back(uint8_t(Fl >> 8)); Bi.push_back(uint8_t(Fl));
+    }
+    Be32(Bi, 1); Be64(Bi, 0); Be64(Bi, Data.size()); Be32(Bi, 4); Bi.insert(Bi.end(), NodeName.begin(), NodeName.end()); Bi.push_back(0);
+    const std::string Head = std::string("UnityFS") + '\0';
+    B.insert(B.end(), Head.begin(), Head.end()); Be32(B, 7);
+    for (const char *S : { "5.x.x", "2019.4.40f1" }) { B.insert(B.end(), S, S + std::strlen(S)); B.push_back(0); }
+    const size_t SizeAt = B.size();
+    Be64(B, 0); Be32(B, uint32_t(Bi.size())); Be32(B, uint32_t(Bi.size())); Be32(B, 0x40);   //blocks info stored
+    while (B.size() % 16) B.push_back(0);
+    B.insert(B.end(), Bi.begin(), Bi.end());
+    B.insert(B.end(), Blocks.begin(), Blocks.end());
+    for (int i = 0; i < 8; ++i) B[SizeAt + i] = uint8_t(uint64_t(B.size()) >> (56 - 8 * i));
+    return B;
+}
+
+//decode through the plugin; then the container again through CodedSource, read in odd pieces
+bool unityRoundTrip(const vg_plugin &P, const std::vector<uint8_t> &A, std::vector<uint8_t> &Content, std::vector<uint8_t> &Record) {
+    struct W { std::vector<uint8_t> *B; static int Put(void *Ctx, const void *Bytes, size_t Len) { auto *w = static_cast<W *>(Ctx); w->B->insert(w->B->end(), (const uint8_t *)Bytes, (const uint8_t *)Bytes + Len); return VG_OK; } };
+    Content.clear(); Record.clear();
+    W Cw{ &Content }, Rw{ &Record }; vg_writer CW{ &Cw, W::Put }, RW{ &Rw, W::Put };
+    vg_reader Rd{ const_cast<std::vector<uint8_t> *>(&A), A.size(), [](void *C, uint64_t At, void *Buf, size_t N) { std::memcpy(Buf, static_cast<std::vector<uint8_t> *>(C)->data() + At, N); return VG_OK; } };
+    char E[512] = "";
+    if (P.decode(&Rd, &CW, &RW, E, sizeof E) != VG_OK) { std::cerr << "  decode: " << E << "\n"; return false; }
+    std::string Err;
+    auto Out = plugins::CodedSource(P, std::make_shared<MemByteSource>(Content), std::make_shared<MemByteSource>(Record), Err);
+    if (!Out) { std::cerr << "  CodedSource: " << Err << "\n"; return false; }
+    if (Out->size() != A.size()) return false;
+    std::vector<uint8_t> Got(A.size());
+    for (size_t At = 0; At < A.size(); At += 1013)
+        if (!Out->preadAll(Got.data() + At, std::min<size_t>(1013, A.size() - At), At)) return false;
+    return Got == A;
+}
+} // namespace
+
+TEST(unity_plugins_list_and_code_a_bundle_and_its_serialized_file_through_the_host) {
+    const vg_plugin *Fs = plugins::Find("UNITYFS", 1), *Sf = plugins::Find("UNITYSF", 1);
+    CHECK(Fs != nullptr && Sf != nullptr);
+    if (!Fs || !Sf) return;
+    std::string Tex, Mesh;
+    std::mt19937 R(17);
+    for (int i = 0; i < 30000; ++i) Tex += char(i % 3 ? "slugcat "[i % 8] : char(R() & 0xFF));
+    for (int i = 0; i < 1237; ++i) Mesh += char('a' + R() % 4);
+    const std::vector<std::pair<int64_t, std::string>> Objects = { { -42, Tex }, { 7, Mesh }, { 1, "odd" } };
+    const std::vector<uint8_t> S = unitySerializedFile(Objects);
+    const std::vector<uint8_t> Data = S;
+    const std::vector<uint8_t> A = unityBundle(Data, "CAB-feedfacecafe");
+    auto Src = std::make_shared<MemByteSource>(A);
+    std::vector<plugins::Member> Ms; std::string Err;
+    CHECK(plugins::List(*Fs, *Src, Ms, Err));
+    CHECK_EQ(Ms.size(), size_t(1));
+    std::vector<uint8_t> Content, Record;
+    CHECK(unityRoundTrip(*Fs, A, Content, Record));
+    CHECK(Content == Data);
+    if (Ms.size() == 1) CHECK(Ms[0].path == "CAB-feedfacecafe" && Ms[0].where == VG_IN_CONTENT && Ms[0].extents.size() == 1 && Ms[0].extents[0].at == 0 && Ms[0].extents[0].n == S.size());
+    //the node: a serialized file whose objects are their bytes in its content
+    auto SSrc = std::make_shared<MemByteSource>(S);
+    std::vector<plugins::Member> Os;
+    CHECK(plugins::List(*Sf, *SSrc, Os, Err));
+    std::vector<uint8_t> SContent, SRecord;
+    CHECK(unityRoundTrip(*Sf, S, SContent, SRecord));
+    size_t Found = 0;
+    for (auto &M : Os) for (auto &O : Objects)
+        if (M.path == "obj/" + std::to_string(O.first) + ".28") {
+            ++Found;
+            CHECK(M.where == VG_IN_CONTENT && M.size == O.second.size() && M.extents.size() == 1);
+            if (M.extents.size() == 1 && M.extents[0].at + M.extents[0].n <= SContent.size())
+                CHECK(std::memcmp(SContent.data() + M.extents[0].at, O.second.data(), O.second.size()) == 0);
+        }
+    CHECK_EQ(Found, Objects.size());
+    CHECK_EQ(SContent.size(), Tex.size() + Mesh.size() + 3);
+    CHECK(SRecord.size() < 400);                    //the metadata (compressed) and the trailer: the padding costs nothing
+}
+
 // KEEP-subtree durability: MODIFYING a file that exists only in a LOWER layer, under an rw-passthrough
 // subtree, must copy up INTO the passthrough source (durable) — not the ephemeral writelayer. This was
 // the "seeded config never persists the game's changes" hole: creates went durable, edits vanished.
