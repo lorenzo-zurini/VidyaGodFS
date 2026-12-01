@@ -64,10 +64,12 @@ extern const vg_plugin vg_plugin_rez;
 extern const vg_plugin vg_plugin_sga;
 extern const vg_plugin vg_plugin_tar;
 extern const vg_plugin vg_plugin_vfs4a;
+extern const vg_plugin vg_plugin_arxpak;
 
 const vg_plugin *const vg_plugins[] = {
     &vg_plugin_afs,
     &vg_plugin_akpk,
+    &vg_plugin_arxpak,
     &vg_plugin_bifc,
     &vg_plugin_biff,
     &vg_plugin_biffkey,

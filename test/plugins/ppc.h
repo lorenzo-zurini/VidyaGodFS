@@ -13,12 +13,12 @@ static size_t SIDE_N;
 static uint64_t rs = 0x9E3779B97F4A7C15ull;
 static uint64_t rnd(void) { rs ^= rs << 13; rs ^= rs >> 7; rs ^= rs << 17; return rs; }
 
-static void w8(ptest_buf *b, unsigned v) { unsigned char x = (unsigned char)v; ptest_buf_write(b, &x, 1); }
-static void w16(ptest_buf *b, unsigned v) { w8(b, v & 0xFF); w8(b, (v >> 8) & 0xFF); }
-static void w32(ptest_buf *b, uint32_t v) { unsigned char x[4] = { (unsigned char)v, (unsigned char)(v >> 8), (unsigned char)(v >> 16), (unsigned char)(v >> 24) }; ptest_buf_write(b, x, 4); }
-static void wbytes(ptest_buf *b, const void *p, size_t n) { ptest_buf_write(b, p, n); }
-static void p32(unsigned char *p, uint32_t v) { for (int i = 0; i < 4; ++i) p[i] = (unsigned char)(v >> (8 * i)); }
-static uint32_t g32(const unsigned char *p) { return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24; }
+static inline void w8(ptest_buf *b, unsigned v) { unsigned char x = (unsigned char)v; ptest_buf_write(b, &x, 1); }
+static inline void w16(ptest_buf *b, unsigned v) { w8(b, v & 0xFF); w8(b, (v >> 8) & 0xFF); }
+static inline void w32(ptest_buf *b, uint32_t v) { unsigned char x[4] = { (unsigned char)v, (unsigned char)(v >> 8), (unsigned char)(v >> 16), (unsigned char)(v >> 24) }; ptest_buf_write(b, x, 4); }
+static inline void wbytes(ptest_buf *b, const void *p, size_t n) { ptest_buf_write(b, p, n); }
+static inline void p32(unsigned char *p, uint32_t v) { for (int i = 0; i < 4; ++i) p[i] = (unsigned char)(v >> (8 * i)); }
+static inline uint32_t g32(const unsigned char *p) { return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24; }
 
 typedef struct lmember { char *path; uint64_t size, at; uint32_t kind, where; size_t nx; } lmember;
 typedef struct listing { lmember *m; size_t n, cap; int order_ok, parents_ok; } listing;
