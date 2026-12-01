@@ -7,6 +7,7 @@ extern const vg_plugin vg_plugin_bsa;
 extern const vg_plugin vg_plugin_cab;
 extern const vg_plugin vg_plugin_cab2;
 extern const vg_plugin vg_plugin_cdsector;
+extern const vg_plugin vg_plugin_cfb;
 extern const vg_plugin vg_plugin_cdsector2;
 extern const vg_plugin vg_plugin_fsb;
 extern const vg_plugin vg_plugin_inno;
@@ -29,6 +30,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_cdsector,
     &vg_plugin_cdsector2,
     &vg_plugin_fsb,
+    &vg_plugin_cfb,
     &vg_plugin_inno,
     &vg_plugin_innoexe,
     &vg_plugin_iscab,

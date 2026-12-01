@@ -3286,6 +3286,99 @@ TEST(fsb_plugin_lists_and_codes_sound_banks_through_the_host) {
     CHECK(!Contents[0].empty() && Contents[0] == Contents[1]);                  //the same sample, the same member bytes
 }
 
+// ==========================================================================
+// The CFB plugin through the host (src/plugins/cfb.c; its own tests: test/plugins/test_cfb.c): a small Windows Installer
+// style compound file (version 3) with a big stream under MSI's coded name "Data1.cab", two mini streams, one in a
+// storage, junk after the big stream's end, lists its streams as ranges of the content, and CodedSource makes the file
+// again bit for bit from content + record.
+// ==========================================================================
+namespace {
+std::vector<uint8_t> cfbFile(const std::string &Big, const std::string &X, const std::string &Y) {
+    const size_t S = 512;
+    std::vector<uint8_t> F(S * 16, 0);                        //the header and 15 sectors: FAT, dir x2, mini FAT, mini stream, 10 big
+    auto P16 = [&](size_t At, uint32_t V) { F[At] = uint8_t(V); F[At + 1] = uint8_t(V >> 8); };
+    auto P32 = [&](size_t At, uint32_t V) { for (int i = 0; i < 4; ++i) F[At + i] = uint8_t(V >> (8 * i)); };
+    auto Sec = [&](uint32_t I) { return S * (I + 1); };
+    const uint8_t Sig[8] = { 0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1 };
+    std::copy(Sig, Sig + 8, F.begin());
+    P16(0x18, 0x3E); P16(0x1A, 3); P16(0x1C, 0xFFFE); P16(0x1E, 9); P16(0x20, 6);
+    P32(0x2C, 1); P32(0x30, 1); P32(0x38, 4096); P32(0x3C, 3); P32(0x40, 1); P32(0x44, 0xFFFFFFFE); P32(0x48, 0);
+    for (int i = 0; i < 109; ++i) P32(0x4C + 4 * i, i ? 0xFFFFFFFF : 0);
+    for (uint32_t i = 0; i < 128; ++i) P32(Sec(0) + 4 * i, 0xFFFFFFFF);
+    P32(Sec(0), 0xFFFFFFFD); P32(Sec(0) + 4, 2); P32(Sec(0) + 8, 0xFFFFFFFE); P32(Sec(0) + 12, 0xFFFFFFFE); P32(Sec(0) + 16, 0xFFFFFFFE);
+    for (uint32_t i = 5; i < 15; ++i) P32(Sec(0) + 4 * i, i < 14 ? i + 1 : 0xFFFFFFFE);
+    for (uint32_t i = 0; i < 128; ++i) P32(Sec(3) + 4 * i, 0xFFFFFFFF);
+    P32(Sec(3), 1); P32(Sec(3) + 4, 0xFFFFFFFE); P32(Sec(3) + 8, 0xFFFFFFFE);  //X: mini 0-1, Y: mini 2
+    std::copy(X.begin(), X.end(), F.begin() + long(Sec(4)));
+    std::copy(Y.begin(), Y.end(), F.begin() + long(Sec(4) + 128));
+    std::copy(Big.begin(), Big.end(), F.begin() + long(Sec(5)));
+    for (size_t i = Sec(5) + Big.size(); i < Sec(15); ++i) F[i] = uint8_t(0x5A ^ i);   //junk after the big stream
+    //the directory: root, "Data1.cab" (MSI coded), "x", storage "S", "S/y"; children chained through right
+    const size_t D = Sec(1);
+    auto Entry = [&](uint32_t I, const std::vector<uint16_t> &Name, uint8_t Type, uint32_t Right, uint32_t Child, uint32_t Start, uint32_t Size) {
+        const size_t E = D + 128 * I;
+        for (size_t k = 0; k < Name.size(); ++k) P16(E + 2 * k, Name[k]);
+        P16(E + 64, uint32_t(Name.size() + 1) * 2); F[E + 66] = Type; F[E + 67] = 1;
+        P32(E + 68, 0xFFFFFFFF); P32(E + 72, Right); P32(E + 76, Child); P32(E + 116, Start); P32(E + 120, Size);
+    };
+    auto M = [](char C) { return C >= '0' && C <= '9' ? C - '0' : C >= 'A' && C <= 'Z' ? C - 'A' + 10 : C >= 'a' && C <= 'z' ? C - 'a' + 36 : C == '.' ? 62 : 63; };
+    std::vector<uint16_t> Data1;
+    const std::string N = "Data1.cab";
+    for (size_t i = 0; i < N.size(); i += 2) Data1.push_back(i + 1 < N.size() ? uint16_t(0x3800 + M(N[i]) + (M(N[i + 1]) << 6)) : uint16_t(0x4800 + M(N[i])));
+    Entry(0, { 'R', 'o', 'o', 't', ' ', 'E', 'n', 't', 'r', 'y' }, 5, 0xFFFFFFFF, 1, 4, 192);
+    const uint8_t Msi[16] = { 0x84, 0x10, 0x0C, 0, 0, 0, 0, 0, 0xC0, 0, 0, 0, 0, 0, 0, 0x46 };
+    std::copy(Msi, Msi + 16, F.begin() + long(D + 80));
+    Entry(1, Data1, 2, 2, 0xFFFFFFFF, 5, uint32_t(Big.size()));
+    Entry(2, { 'x' }, 2, 3, 0xFFFFFFFF, 0, uint32_t(X.size()));
+    Entry(3, { 'S' }, 1, 0xFFFFFFFF, 4, 0, 0);
+    Entry(4, { 'y' }, 2, 0xFFFFFFFF, 0xFFFFFFFF, 2, uint32_t(Y.size()));
+    for (uint32_t I = 5; I < 8; ++I) { P32(D + 128 * I + 68, 0xFFFFFFFF); P32(D + 128 * I + 72, 0xFFFFFFFF); P32(D + 128 * I + 76, 0xFFFFFFFF); }
+    return F;
+}
+} // namespace
+
+TEST(cfb_plugin_lists_and_codes_compound_files_through_the_host) {
+    const vg_plugin *P = plugins::Find("CFB", 1);
+    CHECK(P != nullptr);
+    if (!P) return;
+    std::string Big, X, Y;
+    for (int i = 0; i < 4700; ++i) Big += char("MSCF the cabinet inside "[i % 24]);
+    for (int i = 0; i < 100; ++i) X += char('a' + i % 26);
+    Y = "0123456789";
+    const std::vector<uint8_t> A = cfbFile(Big, X, Y);
+    auto Src = std::make_shared<MemByteSource>(A);
+    std::vector<plugins::Member> Ms; std::string Err;
+    CHECK(plugins::List(*P, *Src, Ms, Err));
+    struct W { std::vector<uint8_t> B; static int Put(void *Ctx, const void *Bytes, size_t Len) { auto *w = static_cast<W *>(Ctx); w->B.insert(w->B.end(), (const uint8_t *)Bytes, (const uint8_t *)Bytes + Len); return VG_OK; } };
+    W Cw, Rw; vg_writer CW{ &Cw, W::Put }, RW{ &Rw, W::Put };
+    vg_reader Rd{ const_cast<std::vector<uint8_t> *>(&A), A.size(), [](void *C, uint64_t At, void *Buf, size_t N) { std::memcpy(Buf, static_cast<std::vector<uint8_t> *>(C)->data() + At, N); return VG_OK; } };
+    char E[512] = "";
+    CHECK(P->decode(&Rd, &CW, &RW, E, sizeof E) == VG_OK);
+    if (E[0]) std::cerr << "  decode: " << E << "\n";
+    //the members, in path order, each stream its bytes in the content
+    const std::vector<std::pair<std::string, const std::string *>> Want = { { "Data1.cab", &Big }, { "S", nullptr }, { "S/y", &Y }, { "x", &X } };
+    CHECK_EQ(Ms.size(), Want.size());
+    for (size_t i = 0; i < Ms.size() && i < Want.size(); ++i) {
+        CHECK_EQ(Ms[i].path, Want[i].first);
+        if (!Want[i].second) { CHECK(Ms[i].kind == VG_DIR); continue; }
+        const std::string &D = *Want[i].second;
+        CHECK(Ms[i].where == VG_IN_CONTENT && Ms[i].size == D.size() && Ms[i].extents.size() == 1);
+        if (Ms[i].extents.size() == 1 && Ms[i].extents[0].at + D.size() <= Cw.B.size())
+            CHECK(std::memcmp(Cw.B.data() + Ms[i].extents[0].at, D.data(), D.size()) == 0);
+    }
+    CHECK_EQ(Cw.B.size(), Big.size() + X.size() + Y.size());
+    auto Out = plugins::CodedSource(*P, std::make_shared<MemByteSource>(Cw.B), std::make_shared<MemByteSource>(Rw.B), Err);
+    CHECK(Out != nullptr);
+    if (!Out) { std::cerr << "  CodedSource: " << Err << "\n"; return; }
+    CHECK_EQ(Out->size(), uint64_t(A.size()));
+    std::vector<uint8_t> Got(A.size());
+    bool Ok = true;
+    for (size_t At = 0; At < A.size() && Ok; At += 333) Ok = Out->preadAll(Got.data() + At, std::min<size_t>(333, A.size() - At), At);
+    CHECK(Ok && Got == A);
+    //the record: the meta sectors (zlib) and the junk, never the streams
+    CHECK(Rw.B.size() < 1200);
+}
+
 // KEEP-subtree durability: MODIFYING a file that exists only in a LOWER layer, under an rw-passthrough
 // subtree, must copy up INTO the passthrough source (durable) — not the ephemeral writelayer. This was
 // the "seeded config never persists the game's changes" hole: creates went durable, edits vanished.
