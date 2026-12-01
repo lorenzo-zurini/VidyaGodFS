@@ -66,6 +66,7 @@ extern const vg_plugin vg_plugin_tar;
 extern const vg_plugin vg_plugin_vfs4a;
 extern const vg_plugin vg_plugin_arxpak;
 extern const vg_plugin vg_plugin_rfa;
+extern const vg_plugin vg_plugin_forge;
 
 const vg_plugin *const vg_plugins[] = {
     &vg_plugin_afs,
@@ -91,6 +92,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_dgo,
     &vg_plugin_dk2wad,
     &vg_plugin_erf,
+    &vg_plugin_forge,
     &vg_plugin_fsb,
     &vg_plugin_grp,
     &vg_plugin_gzip,

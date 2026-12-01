@@ -234,4 +234,47 @@ static void real_file(const char *path, const char *side)
     SIDE_N = 0;
 }
 
+static inline void lzo_ext(ptest_buf *o, size_t v) { while (v > 255) { w8(o, 0); v -= 255; } w8(o, (unsigned)v); }
+
+/* a greedy LZO1X stream of d[0, n) */
+static inline void lzo1x(ptest_buf *o, const unsigned char *d, size_t n)
+{
+    typedef struct tok { size_t lit_at, lit_n, ml, dist; } tok;   /* literals, then a match (ml 0: none, the end) */
+    tok *t = malloc((n + 2) * sizeof *t);
+    size_t nt = 0, anchor = 0, i = 1;
+    while (i + 3 <= n) {
+        size_t best = 0, bd = 0;
+        for (size_t back = 1; back <= 2000 && back <= i; ++back) {
+            size_t L = 0;
+            while (i + L < n && L < 600 && d[i + L] == d[i - back + L]) ++L;
+            if (L > best) { best = L; bd = back; }
+        }
+        if (best < 3) { ++i; continue; }
+        tok x = { anchor, i - anchor, best, bd };
+        t[nt++] = x;
+        i += best;
+        anchor = i;
+    }
+    tok last = { anchor, n - anchor, 0, 0 };
+    t[nt++] = last;
+    for (size_t k = 0; k < nt; ++k) {
+        size_t L = t[k].lit_n;
+        if (k == 0) {
+            if (L <= 238) w8(o, (unsigned)(17 + L));
+            else { w8(o, 0); lzo_ext(o, L - 18); }
+            wbytes(o, d + t[k].lit_at, L);
+        } else if (L >= 4) {                 /* a literal run after a match that ended with none */
+            if (L <= 18) w8(o, (unsigned)(L - 3)); else { w8(o, 0); lzo_ext(o, L - 18); }
+            wbytes(o, d + t[k].lit_at, L);
+        }
+        if (!t[k].ml) break;
+        size_t after = t[k + 1].lit_n, bits = after <= 3 ? after : 0, ml = t[k].ml - 2;
+        if (ml <= 31) w8(o, (unsigned)(32 | ml)); else { w8(o, 32); lzo_ext(o, ml - 31); }
+        w16(o, (unsigned)((t[k].dist - 1) << 2 | bits));
+        if (bits) wbytes(o, d + t[k + 1].lit_at, bits);
+    }
+    w8(o, 0x11); w8(o, 0); w8(o, 0);
+    free(t);
+}
+
 #endif
