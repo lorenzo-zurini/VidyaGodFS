@@ -49,6 +49,8 @@
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <filesystem>
+#include <sys/resource.h>
+#include <sys/wait.h>
 #include <fstream>
 #include <functional>
 #include <iostream>
@@ -7527,7 +7529,29 @@ TEST(a_listing_serves_a_zpatch_file_decoded_over_its_base) {
       std::ifstream Maps("/proc/self/maps"); std::string Line; bool Mapped = false;
       while (std::getline(Maps, Line)) if (Line.find(t.str("scratch") + "/zpatch-") != std::string::npos && Line.find("(deleted)") != std::string::npos) Mapped = true;
       CHECK(Mapped);                                                    // (its bytes: a deleted scratch file, mapped)
-      CHECK(std::filesystem::is_empty(t / "scratch")); }                // (unlinked as soon as it was made)
+      CHECK(std::filesystem::is_empty(t / "scratch"));                  // (unlinked as soon as it was made)
+      //decoded with no window of the decoder's own: in a child whose private writable memory may grow by only 32 MiB
+      //(RLIMIT_DATA; a shared mapping of the scratch file is not counted, a malloc'd window of the file's size is)
+      { const pid_t Pid = fork();
+        if (Pid == 0)
+        {
+            std::ifstream St("/proc/self/status"); std::string L2; uint64_t DataKb = 0;
+            while (std::getline(St, L2)) if (L2.rfind("VmData:", 0) == 0) DataKb = std::stoull(L2.substr(7));
+            struct rlimit Rl{}; Rl.rlim_cur = Rl.rlim_max = (DataKb << 10) + (32u << 20);
+            if (setrlimit(RLIMIT_DATA, &Rl) != 0) _exit(3);
+            cidstore::Store St2({ {"Cbb", Bb}, {"Cbz", Bz} });
+            std::string E2; auto G2 = St2.get("Cbz", E2);
+            std::vector<uint8_t> Buf(1u << 20); uint64_t H2 = 1469598103934665603ull, H1 = 1469598103934665603ull;
+            for (uint64_t At = 0; G2 && At < BigT.size(); At += Buf.size())
+            {
+                const size_t K = static_cast<size_t>(std::min<uint64_t>(Buf.size(), BigT.size() - At));
+                if (!G2->preadAll(Buf.data(), K, At)) _exit(4);
+                for (size_t I = 0; I < K; ++I) { H2 = (H2 ^ Buf[I]) * 1099511628211ull; H1 = (H1 ^ (uint8_t)BigT[At + I]) * 1099511628211ull; }
+            }
+            _exit(G2 && H1 == H2 ? 0 : 5);
+        }
+        int Status = 0; waitpid(Pid, &Status, 0);
+        CHECK(WIFEXITED(Status) && WEXITSTATUS(Status) == 0); } }
     //a zpatch file without its base, tree or member is refused (its size is the frame's business: zstd's window)
     cidstore::Recipe X;
     CHECK(cidstore::ParseRecipe(nlohmann::json::parse(R"({"kind":"zpatch","size":67108865,"file":"t","src":"C","member":"m"})"), X, err));

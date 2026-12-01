@@ -266,42 +266,54 @@ struct ZPatchSource : ByteSource {
         cache->keep(key, V);
         return V;
     }
+    //decoded straight into its scratch file, sized to the file and mapped writable
     std::shared_ptr<const Store::ZCache::Decoded> decode(std::string &Why) {
         std::shared_ptr<void> KeepBase;
         const uint8_t *B = base->size() ? FlatOf(base, KeepBase) : nullptr;
         if (base->size() && !B) { Why = "its base does not read"; return nullptr; }
-        Sink Out;
-        if (!Out.open(Why)) return nullptr;
+        auto V = std::make_shared<Store::ZCache::Decoded>();
+        uint8_t *Dst = nullptr;
+#ifndef _WIN32
+        const std::string Dir = ScratchDir();
+        std::string T = Dir + "/zpatch-XXXXXX";
+        const int Fd = ::mkstemp(T.data());
+        if (Fd < 0) { Why = "no scratch file can be made in " + Dir + ": " + std::strerror(errno); return nullptr; }
+        ::unlink(T.c_str());
+        struct Close { int fd; ~Close() { ::close(fd); } } Cl{ Fd };
+        if (sz)
+        {
+            if (::ftruncate(Fd, static_cast<off_t>(sz)) != 0) { Why = std::string("its scratch file cannot grow: ") + std::strerror(errno); return nullptr; }
+            void *M = ::mmap(nullptr, static_cast<size_t>(sz), PROT_READ | PROT_WRITE, MAP_SHARED, Fd, 0);
+            if (M == MAP_FAILED) { Why = std::string("its scratch file does not map: ") + std::strerror(errno); return nullptr; }
+            const uint64_t N = sz;
+            V->keep = std::shared_ptr<void>(M, [N](void *X) { ::munmap(X, static_cast<size_t>(N)); });
+            Dst = static_cast<uint8_t *>(M);
+        }
+#else
+        auto Mem = std::make_shared<std::vector<uint8_t>>(static_cast<size_t>(sz));
+        V->keep = Mem; Dst = Mem->data();
+#endif
+        V->p = Dst; V->n = sz;
+        //one shot, its member flat too (where the tree is mapped, else spilled once): the whole file is the output buffer,
+        //so the decoder keeps no window of its own (streaming would hold up to the whole file in memory)
+        std::shared_ptr<void> KeepPatch;
+        const uint8_t *P = patch->size() ? FlatOf(patch, KeepPatch) : nullptr;
+        if (!P) { Why = "its member does not read"; return nullptr; }
+        const size_t Frame = ZSTD_findFrameCompressedSize(P, static_cast<size_t>(patch->size()));
+        if (ZSTD_isError(Frame) || Frame != patch->size()) { Why = ZSTD_isError(Frame) ? ZSTD_getErrorName(Frame) : "bytes after its frame"; return nullptr; }
         ZSTD_DCtx *D = ZSTD_createDCtx();
         if (!D) { Why = "no zstd context"; return nullptr; }
         struct Free { ZSTD_DCtx *d; ~Free() { ZSTD_freeDCtx(d); } } F{ D };
         if (ZSTD_isError(ZSTD_DCtx_setParameter(D, ZSTD_d_windowLogMax, 31)) || ZSTD_isError(ZSTD_DCtx_refPrefix(D, B, static_cast<size_t>(base->size()))))
         { Why = "its base cannot be its prefix"; return nullptr; }
-        std::vector<uint8_t> In(1u << 20), Buf(ZSTD_DStreamOutSize() * 8);
-        bool Done = false;                                  // (its frame ended: nothing may follow it)
-        const auto Drain = [&](ZSTD_inBuffer &I) {
-            for (;;)
-            {
-                ZSTD_outBuffer O{ Buf.data(), Buf.size(), 0 };
-                const size_t R = ZSTD_decompressStream(D, &O, &I);
-                if (ZSTD_isError(R)) { Why = ZSTD_getErrorName(R); return false; }
-                if (O.pos && (Out.n + O.pos > sz || !Out.write(Buf.data(), O.pos, Why))) { if (Why.empty()) Why = "it decodes longer than its file"; return false; }
-                if (R == 0) { Done = true; if (I.pos < I.size) { Why = "bytes after its frame"; return false; } return true; }
-                if (I.pos == I.size && O.pos < O.size) return true;     // (all of this input taken, nothing held back)
-            }
-        };
-        for (uint64_t At = 0; At < patch->size();)
-        {
-            if (Done) { Why = "bytes after its frame"; return nullptr; }
-            const size_t K = static_cast<size_t>(std::min<uint64_t>(In.size(), patch->size() - At));
-            if (!patch->preadAll(In.data(), K, At)) { Why = "its member does not read"; return nullptr; }
-            ZSTD_inBuffer I{ In.data(), K, 0 };
-            if (!Drain(I)) return nullptr;
-            At += K;
-        }
-        if (!Done) { Why = "its frame does not end"; return nullptr; }
-        if (Out.n != sz) { Why = "it decodes to " + std::to_string(Out.n) + " bytes, its file is " + std::to_string(sz); return nullptr; }
-        return Out.done(Why);
+        uint8_t Spare = 0;                                    // (a file of no bytes: somewhere to point the output)
+        const size_t N = ZSTD_decompressDCtx(D, Dst ? Dst : &Spare, static_cast<size_t>(sz), P, static_cast<size_t>(patch->size()));
+        if (ZSTD_isError(N)) { Why = ZSTD_getErrorName(N); return nullptr; }                   // (longer than its file: no room)
+        if (N != sz) { Why = "it decodes to " + std::to_string(N) + " bytes, its file is " + std::to_string(sz); return nullptr; }
+#ifndef _WIN32
+        if (sz) ::mprotect(Dst, static_cast<size_t>(sz), PROT_READ);
+#endif
+        return V;
     }
     ssize_t pread(void *buf, size_t n, uint64_t off) override {
         if (off >= sz || n == 0) return 0;
