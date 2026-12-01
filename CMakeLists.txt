@@ -70,14 +70,21 @@ file(GLOB_RECURSE VGFS_PLUGIN_SRC CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/
 add_library(vgfs_plugins STATIC ${VGFS_PLUGIN_SRC})
 set_target_properties(vgfs_plugins PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON POSITION_INDEPENDENT_CODE ON)
 target_include_directories(vgfs_plugins PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src/plugins PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src
-                           ${CMAKE_CURRENT_SOURCE_DIR}/third_party/lzma920)
+                           ${CMAKE_CURRENT_SOURCE_DIR}/third_party/lzma920 ${CMAKE_CURRENT_SOURCE_DIR}/third_party/lz4r131)
 target_compile_options(vgfs_plugins PRIVATE -O2 -Wall -Wextra -Wshadow -Wvla $<$<BOOL:${VGFS_WERROR}>:-Werror>)
 # zlib backs the zlib family (src/plugins/zfamily.c: deflate streams zlib makes again). It is portable C; the Windows build
 # bundles it. The family was checked with zlib 1.4 (zfamily.h: VGZ_ZLIB_CHECKED), and a record refuses a zlib that does
 # not give its known-answer check. INNO reads LZMA2 chunks with the LZMA SDK 9.20's decoder and makes them again with
 # its encoder (vgfs_lzma920).
 find_package(ZLIB REQUIRED)
-target_link_libraries(vgfs_plugins PUBLIC vgfs_lzxmakecab vgfs_lzma920 ZLIB::ZLIB)
+# BSA makes Skyrim SE's LZ4 frames again with lz4 r131 (third_party/lz4r131: unchanged, BSD-2), its symbols renamed
+# (lz4r131_names.h) so that it links beside the system's liblz4; its headers are the plugins' alone (PRIVATE), never
+# in the way of the system's lz4.h
+add_library(vgfs_lz4r131 STATIC third_party/lz4r131/vg_lz4.c third_party/lz4r131/vg_lz4hc.c third_party/lz4r131/vg_lz4frame.c
+            third_party/lz4r131/vg_xxhash.c)
+set_target_properties(vgfs_lz4r131 PROPERTIES C_STANDARD 99 POSITION_INDEPENDENT_CODE ON)
+target_compile_options(vgfs_lz4r131 PRIVATE -O2 -w)
+target_link_libraries(vgfs_plugins PUBLIC vgfs_lzxmakecab vgfs_lzma920 vgfs_lz4r131 ZLIB::ZLIB)
 if(VGFS_SANITIZE)
     target_compile_options(vgfs_plugins PRIVATE -fsanitize=address,undefined -fno-omit-frame-pointer)
     target_link_options(vgfs_plugins PUBLIC -fsanitize=address,undefined)
@@ -224,6 +231,9 @@ if(VGFS_BUILD_TESTS)
         add_executable(vgfs_ptest_${N} ${T})
         set_target_properties(vgfs_ptest_${N} PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON)
         target_include_directories(vgfs_ptest_${N} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/test/plugins)
+        if(N STREQUAL "bsa")   # it makes LZ4 frames with the plugins' own lz4 r131
+            target_include_directories(vgfs_ptest_${N} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/third_party/lz4r131)
+        endif()
         target_compile_definitions(vgfs_ptest_${N} PRIVATE VGFS_TEST_DATA="${CMAKE_CURRENT_SOURCE_DIR}/test/data")
         target_compile_options(vgfs_ptest_${N} PRIVATE -O1 -g -Wall -Wextra)
         if(VGFS_SANITIZE)

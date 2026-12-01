@@ -24,6 +24,7 @@
 #include "cidstore.h"
 #include "treelayer.h"
 #include "descbuilders.h"
+#include "pluginsource.h"
 #include <nlohmann/json.hpp>
 #include "lz4family.h"
 #include "lzxmakecab.h"
@@ -2968,6 +2969,101 @@ int main() {
     std::cerr << "\n" << (g_fail ? "FAILED " : "PASSED ") << g_checks << " checks, " << g_fail << " failures across "
               << g_tests.size() << " tests\n";
     return g_fail ? 1 : 0;
+}
+
+// ==========================================================================
+// The BSA plugin through the host (src/plugins/bsa.c; its own tests: test/plugins/test_bsa.c): a Fallout 3 style
+// archive (zlib members, embedded names, a stored one by bit 30) and a Skyrim SE style one (LZ4 frames made here by the
+// system's lz4 1.10, which Bethesda's lz4 r131 does not make again: each kept RAW in the record) list their members as
+// ranges of the content, and CodedSource makes each archive again bit for bit from content + record.
+// ==========================================================================
+namespace {
+std::vector<uint8_t> bsaArchive(uint32_t Version, const std::vector<std::pair<std::string, std::string>> &Files) {
+    //one folder "meshes\x", the files in it; compressed (0x4) with names (0x3) and, for 104, embedded names (0x100)
+    const uint32_t Flags = 0x7 | (Version == 104 ? 0x100u : 0u);
+    const std::string Folder = "meshes\\x";
+    std::vector<uint8_t> B;
+    auto U32 = [&](uint32_t V) { for (int i = 0; i < 4; ++i) B.push_back(uint8_t(V >> (8 * i))); };
+    auto U64 = [&](uint64_t V) { U32(uint32_t(V)); U32(uint32_t(V >> 32)); };
+    uint32_t NameLen = 0;
+    for (auto &F : Files) NameLen += uint32_t(F.first.size() + 1);
+    B.insert(B.end(), { 'B', 'S', 'A', 0 }); U32(Version); U32(36); U32(Flags); U32(1); U32(uint32_t(Files.size()));
+    U32(uint32_t(Folder.size() + 1)); U32(NameLen); U32(0);
+    U64(0x6d65736801234567ull); U32(uint32_t(Files.size())); if (Version == 105) { U32(0); U64(0); } else U32(0);
+    B.push_back(uint8_t(Folder.size() + 1)); B.insert(B.end(), Folder.begin(), Folder.end()); B.push_back(0);
+    const size_t Recs = B.size();
+    for (size_t i = 0; i < Files.size(); ++i) { U64(i * 7919 + 1); U32(0); U32(0); }
+    for (auto &F : Files) { B.insert(B.end(), F.first.begin(), F.first.end()); B.push_back(0); }
+    for (size_t i = 0; i < Files.size(); ++i) {
+        const std::string &D = Files[i].second;
+        const size_t At = B.size();
+        if (Version == 104) { const std::string N = Folder + "\\" + Files[i].first; B.push_back(uint8_t(N.size())); B.insert(B.end(), N.begin(), N.end()); }
+        const bool Stored = i == 0;                                   //the first file: stored, by bit 30
+        if (Stored) B.insert(B.end(), D.begin(), D.end());
+        else {
+            U32(uint32_t(D.size()));
+            if (Version == 105) {
+                LZ4F_preferences_t Pr{}; Pr.compressionLevel = 12; Pr.frameInfo.blockSizeID = LZ4F_max4MB;
+                std::vector<uint8_t> Z(LZ4F_compressFrameBound(D.size(), &Pr));
+                const size_t N = LZ4F_compressFrame(Z.data(), Z.size(), D.data(), D.size(), &Pr);
+                B.insert(B.end(), Z.begin(), Z.begin() + long(N));
+            } else {
+                uLongf N = compressBound(uLong(D.size())); std::vector<uint8_t> Z(N);
+                compress2(Z.data(), &N, reinterpret_cast<const Bytef *>(D.data()), uLong(D.size()), 6);
+                B.insert(B.end(), Z.begin(), Z.begin() + long(N));
+            }
+        }
+        const uint32_t Len = uint32_t(B.size() - At) | (Stored ? 0x40000000u : 0u);
+        for (int k = 0; k < 4; ++k) { B[Recs + i * 16 + 8 + k] = uint8_t(Len >> (8 * k)); B[Recs + i * 16 + 12 + k] = uint8_t(At >> (8 * k)); }
+    }
+    return B;
+}
+} // namespace
+
+TEST(bsa_plugin_lists_and_codes_archives_through_the_host) {
+    const vg_plugin *P = plugins::Find("BSA", 1);
+    CHECK(P != nullptr);
+    if (!P) return;
+    std::string Text, Mixed;
+    for (int i = 0; i < 40000; ++i) Text += "the dragonborn comes "[i % 21];
+    std::mt19937 R(5);
+    for (int i = 0; i < 70000; ++i) Mixed += char(i % 5 ? 'a' + (R() % 6) : R() & 0xFF);
+    const std::vector<std::pair<std::string, std::string>> Files = { { "stored.nif", Mixed.substr(0, 3000) }, { "text.nif", Text }, { "mixed.nif", Mixed } };
+    for (uint32_t Version : { 104u, 105u }) {
+        const std::vector<uint8_t> A = bsaArchive(Version, Files);
+        auto Src = std::make_shared<MemByteSource>(A);
+        std::vector<plugins::Member> Ms; std::string Err;
+        CHECK(plugins::List(*P, *Src, Ms, Err));
+        //decode: content + record
+        struct W { std::vector<uint8_t> B; static int Put(void *Ctx, const void *Bytes, size_t Len) { auto *w = static_cast<W *>(Ctx); w->B.insert(w->B.end(), (const uint8_t *)Bytes, (const uint8_t *)Bytes + Len); return VG_OK; } };
+        W Cw, Rw; vg_writer CW{ &Cw, W::Put }, RW{ &Rw, W::Put };
+        vg_reader Rd{ const_cast<std::vector<uint8_t> *>(&A), A.size(), [](void *C, uint64_t At, void *Buf, size_t N) { std::memcpy(Buf, static_cast<std::vector<uint8_t> *>(C)->data() + At, N); return VG_OK; } };
+        char E[512] = "";
+        CHECK(P->decode(&Rd, &CW, &RW, E, sizeof E) == VG_OK);
+        if (E[0]) std::cerr << "  decode: " << E << "\n";
+        //every file is its bytes in the content
+        size_t Found = 0;
+        for (auto &M : Ms) for (auto &F : Files)
+            if (M.path == "meshes/x/" + F.first) {
+                ++Found;
+                CHECK(M.where == VG_IN_CONTENT && M.size == F.second.size() && M.extents.size() == 1);
+                if (M.extents.size() == 1 && M.extents[0].at + M.extents[0].n <= Cw.B.size())
+                    CHECK(std::memcmp(Cw.B.data() + M.extents[0].at, F.second.data(), F.second.size()) == 0);
+            }
+        CHECK_EQ(Found, Files.size());
+        CHECK_EQ(Cw.B.size(), Text.size() + Mixed.size() + 3000);
+        //the archive again, from content + record, read in odd pieces
+        auto Out = plugins::CodedSource(*P, std::make_shared<MemByteSource>(Cw.B), std::make_shared<MemByteSource>(Rw.B), Err);
+        CHECK(Out != nullptr);
+        if (!Out) { std::cerr << "  CodedSource: " << Err << "\n"; continue; }
+        CHECK_EQ(Out->size(), uint64_t(A.size()));
+        std::vector<uint8_t> Got(A.size());
+        bool Ok = true;
+        for (size_t At = 0; At < A.size() && Ok; At += 777) Ok = Out->preadAll(Got.data() + At, std::min<size_t>(777, A.size() - At), At);
+        CHECK(Ok && Got == A);
+        //104's zlib members cost the record only their settings: far less than their compressed bytes
+        if (Version == 104) CHECK(Rw.B.size() < 1500);
+    }
 }
 
 // KEEP-subtree durability: MODIFYING a file that exists only in a LOWER layer, under an rw-passthrough

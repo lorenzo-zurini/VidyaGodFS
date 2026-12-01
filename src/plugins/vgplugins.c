@@ -3,6 +3,7 @@
 
 #include <string.h>
 
+extern const vg_plugin vg_plugin_bsa;
 extern const vg_plugin vg_plugin_cab;
 extern const vg_plugin vg_plugin_cab2;
 extern const vg_plugin vg_plugin_cdsector;
@@ -19,6 +20,7 @@ extern const vg_plugin vg_plugin_zip;
 extern const vg_plugin vg_plugin_zip2;
 
 const vg_plugin *const vg_plugins[] = {
+    &vg_plugin_bsa,
     &vg_plugin_cab,
     &vg_plugin_cab2,
     &vg_plugin_cdsector,
