@@ -741,23 +741,25 @@ static void state_after(int fmt, fstate *fs, const tk *T, size_t M, size_t k, ui
     }
 }
 
-/* ---- the match finder ------------------------------------------------------------------------------------------ */
+/* ---- the predictor ------------------------------------------------------------------------------------------- */
 
-#define HB 16u
+#define HB_MIN 10u
+#define HB_MAX 16u
+#define DEPTH_MAX 8u
 #define RING (1u << 18)
 #define RMASK (RING - 1)
-#define RANK_MAX 16384u          /* chain steps a distance's rank may take (past them: the distance whole) */
-#define LAZY_MAX 32u             /* a predicted match this long or longer: the next position is not looked at */
+#define NCAND 16u                /* the candidates a missed distance is coded among (nearest first) */
 
 typedef struct ctxs {
-    prob ism[7][5][3];            /* match or literal: the predicted length's class, the run, what the next position offers */
-    prob lne[7][3], lgt[7][3];
-    prob dne[7][3];
-    gam gless, gmore, graw;
-    prob resc[2];
-    gam grank[2];
-    prob dtree[64];
-    prob esc[2];
+    gam grun;                     /* a run of correct predictions */
+    prob islit[7];                /* a predicted match missed: the step is a literal (by the predicted length's class) */
+    prob same[7];                 /* ... a match at the predicted distance */
+    prob inlist[2];               /* a distance among the candidates (by whether a match was predicted) */
+    gam gidx[2];
+    prob dtree[64];               /* a distance coded whole: its bit count, then its bits */
+    prob lfull[2];                /* the length: all the distance gives (by whether it is the predicted one) */
+    gam gshort[2];
+    prob esc[2];                  /* a boundary's instruction bytes kept whole: at a match (a miss), at the end */
     gam gesc;
     prob ebyte[256];
     prob pad;
@@ -767,10 +769,14 @@ typedef struct model {
     int fmt;
     lzm_params P;
     const unsigned char *W;
-    uint32_t base, end;           /* the first position a match may reach (the window's), the content's end */
-    uint32_t *head, *prev;
-    uint32_t *head2, *prev2;      /* the same over 2-byte keys (LZO1X's 2-byte matches) */
+    uint32_t base, end;           /* the first position a match may reach, the content's end */
+    uint32_t *head, *prev;        /* the hash chain over 4-byte keys (every position) */
+    uint32_t *head3;              /* per 3-byte hash its latest position + 1 */
+    uint32_t hb;                  /* their hash bits (from the stream's size) */
+    uint16_t *head2;              /* LZO1X's 2-byte matches: per 2-byte key its latest position + 1, its low 16 bits (use2) */
+    int use2;
     uint32_t ins;                 /* positions below it are in the chains */
+    uint32_t lp, lh;              /* the position the last search hashed, and its hash (ins_to takes it from there) */
     uint32_t *slot;               /* finder 1 and 2: one position (+ 1) per hash, as a fast encoder keeps them */
     uint32_t next_search, lit0;   /* skipping: the next position the encoder looks at, where its literal run began */
     uint32_t dmax, lmax;
@@ -778,30 +784,42 @@ typedef struct model {
     int est;
     uint64_t esc_max;             /* an escape's bytes, at most (the ops') */
     ctxs X;
-    uint64_t steps;
     const char *why;
 } model;
 
-static inline uint32_t h3(const unsigned char *q) { return (((uint32_t)q[0] | (uint32_t)q[1] << 8 | (uint32_t)q[2] << 16) * 2654435761u) >> (32 - HB); }
+static inline uint32_t h3(const model *m, const unsigned char *q)
+{
+    return (((uint32_t)q[0] | (uint32_t)q[1] << 8 | (uint32_t)q[2] << 16) * 2654435761u) >> (32 - m->hb);
+}
+
+static inline uint32_t rd32u(const unsigned char *q) { uint32_t v; memcpy(&v, q, 4); return v; }
+
+static inline uint32_t h4(const model *m, const unsigned char *q) { return (rd32u(q) * 2246822519u) >> (32 - m->hb); }
+
+#define NICE 32u                  /* finder 0: a match this long ends the search */
 
 static inline void ins_to(model *m, uint32_t x)
 {
-    for (; m->ins < x; m->ins++) {
-        uint32_t q = m->ins;
-        if (q + 1 >= m->end) continue;
-        if (m->head2) {
-            uint32_t h2 = (uint32_t)m->W[q] | (uint32_t)m->W[q + 1] << 8;
-            m->prev2[q & RMASK] = m->head2[h2];
-            m->head2[h2] = q + 1;
-        }
-        if (q + 2 >= m->end) continue;
-        uint32_t h = h3(m->W + q);
+    uint32_t e3 = m->end >= 2 ? m->end - 2 : 0, e4 = m->end >= 3 ? m->end - 3 : 0, q = m->ins;
+    if (m->P.finder) {
+        /* the fast encoders' finders keep no chain: per 3-byte hash its latest position only (a missed distance's one
+         * candidate) */
+        for (; q < x && q < e3; q++) m->head3[h3(m, m->W + q)] = q + 1;
+        if (m->ins < x) m->ins = x;
+        return;
+    }
+    for (; q < x; q++) {
+        const unsigned char *w = m->W + q;
+        if (m->use2 && q + 1 < m->end) m->head2[(uint32_t)w[0] | (uint32_t)w[1] << 8] = (uint16_t)(q + 1);
+        if (q >= e3) continue;
+        m->head3[h3(m, w)] = q + 1;
+        if (q >= e4) continue;
+        uint32_t h = q == m->lp ? m->lh : h4(m, w);
         m->prev[q & RMASK] = m->head[h];
         m->head[h] = q + 1;
     }
+    if (m->ins < x) m->ins = x;
 }
-
-static inline uint32_t key2(const model *m, uint32_t p) { return (uint32_t)m->W[p] | (uint32_t)m->W[p + 1] << 8; }
 
 static inline uint32_t mlen(const unsigned char *a, const unsigned char *b, uint32_t max)
 {
@@ -827,24 +845,29 @@ static inline uint32_t maxlen_at(const model *m, uint32_t p)
     return r < m->lmax ? r : m->lmax;
 }
 
-/* The predicted match at p after `run` literals: the longest the format sends (of equal ones the nearest, or the
- * farthest), at least P.minm long; 0 when none. p must be in the chains' reach (ins_to(p) done). */
-static uint32_t longest(model *m, uint32_t p, uint32_t run, uint32_t *dist)
+static inline uint32_t window_lo(const model *m, uint32_t p) { return p - m->base > m->dmax ? p - m->dmax : m->base; }
+
+/* Finder 0: the longest match the format sends among the P.depth nearest candidates of p's 4-byte chain (of equal ones
+ * the nearest, or the farthest; a match of NICE bytes ends the search); else the nearest 3-byte match (the latest
+ * position of p's 3-byte hash, when it holds p's 3 bytes and the format sends it); else LZO1X's 2-byte match, the
+ * nearest. 0: none (or shorter than P.minm). The chains hold the positions below p. */
+static inline uint32_t chain_look(model *m, uint32_t p, uint32_t run, uint32_t *dist)
 {
     const lzm_params *P = &m->P;
     uint32_t maxl = maxlen_at(m, p), best = 0, bd = 0;
     *dist = 0;
     if (maxl < 2) return 0;
-    uint32_t nice = P->nice < maxl ? P->nice : maxl;
-    uint32_t lim = p - m->base > m->dmax ? p - m->dmax : m->base;
-    if (maxl >= 3) {
-        const unsigned char *s = m->W + p;
-        uint32_t cur = m->head[h3(s)], chain = P->chain;
-        while (cur && cur - 1 >= lim) {
+    uint32_t lim = window_lo(m, p);
+    const unsigned char *s = m->W + p;
+    if (maxl >= 4) {
+        uint32_t h = h4(m, s), cur = m->head[h], s4 = rd32u(s), nice = maxl < NICE ? maxl : NICE;
+        m->lp = p;
+        m->lh = h;
+        for (uint32_t d = P->depth; d && cur && cur - 1 >= lim; d--) {
             uint32_t q = cur - 1;
             const unsigned char *t = m->W + q;
-            uint32_t at = P->far && best ? best - 1 : best;   /* (far: a candidate as long as the best is one too) */
-            if (t[at] == s[at] && t[0] == s[0] && t[1] == s[1] && t[2] == s[2]) {
+            uint32_t at = P->far && best ? best - 1 : best;
+            if (rd32u(t) == s4 && t[at] == s[at]) {
                 uint32_t len = mlen(t, s, maxl);
                 if ((len > best || (P->far && len == best)) && allowed(m->fmt, len, p - q, run)) {
                     best = len;
@@ -852,19 +875,26 @@ static uint32_t longest(model *m, uint32_t p, uint32_t run, uint32_t *dist)
                     if (len >= nice && !P->far) break;
                 }
             }
-            if (!--chain) break;
             uint32_t nx = m->prev[q & RMASK];
             if (nx >= cur) break;
             cur = nx;
         }
-        m->steps += P->chain - chain;
     }
-    if (best < 3 && m->fmt == LZM_LZO1X && P->minm <= 2 && run >= 1 && run <= 3) {
-        /* a 2-byte match, the nearest */
-        uint32_t lim2 = p - m->base > LZO_D2 ? p - LZO_D2 : m->base, cur = m->head2[key2(m, p)];
+    if (best < 3 && maxl >= 3) {
+        uint32_t c = m->head3[h3(m, s)];
+        if (c && c - 1 >= lim) {
+            const unsigned char *t = m->W + c - 1;
+            if (t[0] == s[0] && t[1] == s[1] && t[2] == s[2] && allowed(m->fmt, 3, p - (c - 1), run)) {
+                best = mlen(t, s, maxl) >= 4 ? 0 : 3;   /* (a longer one is the chain's to find) */
+                if (best) bd = p - (c - 1);
+            }
+        }
+    }
+    if (best < 3 && m->use2 && run >= 1 && run <= 3) {
+        /* the latest position of p's 2 bytes, from its low 16 bits: taken when it is within 1024 and holds them */
+        uint32_t e = m->head2[(uint32_t)s[0] | (uint32_t)s[1] << 8], d = (uint32_t)(p + 1 - e) & 0xFFFFu;
         best = 0;
-        if (cur && cur - 1 == p) cur = m->prev2[p & RMASK];
-        if (cur && cur - 1 >= lim2) { best = 2; bd = p - (cur - 1); }
+        if (e && d >= 1 && d <= LZO_D2 && d <= p - m->base && s[-(int64_t)d] == s[0] && s[1 - (int64_t)d] == s[1]) { best = 2; bd = d; }
     }
     if (best < P->minm || best < FI[m->fmt].lmin) return 0;
     *dist = bd;
@@ -873,13 +903,12 @@ static uint32_t longest(model *m, uint32_t p, uint32_t run, uint32_t *dist)
 
 /* A fast encoder's look at p (finder 1: LZO 1's lzo1x_1, its hash of 4 bytes and a 3-byte match, 4 when farther than
  * 2048; finder 2: LZO 2's, its multiplicative hash of 4 bytes and a 4-byte match): the match its slot gives, 0 when
- * none (*why: 1 a candidate that does not match, 2 no candidate). The slot then holds p. */
-static uint32_t slot_look(model *m, uint32_t p, uint32_t *dist, int *why)
+ * none. The slot then holds p. */
+static uint32_t slot_look(model *m, uint32_t p, uint32_t *dist)
 {
     const unsigned char *s = m->W + p;
     uint32_t mask = (1u << m->P.hbits) - 1, d;
     *dist = 0;
-    *why = 2;
     if (m->P.finder == 1) {
         uint32_t dx = ((((uint32_t)s[3] << 6 ^ s[2]) << 5 ^ s[1]) << 5) ^ s[0];
         d = ((0x21u * dx) >> 5) & mask;
@@ -891,7 +920,6 @@ static uint32_t slot_look(model *m, uint32_t p, uint32_t *dist, int *why)
     m->slot[d] = p + 1;
     if (!c) return 0;
     uint32_t q = c - 1, off = p - q;
-    *why = 1;
     if (q >= p || off > m->dmax || q < m->base) return 0;
     const unsigned char *t = m->W + q;
     if (m->P.finder == 1) {
@@ -902,86 +930,55 @@ static uint32_t slot_look(model *m, uint32_t p, uint32_t *dist, int *why)
     }
     uint32_t L = mlen(t, s, maxlen_at(m, p));
     if (L < m->P.minm || !allowed(m->fmt, L, off, 3)) return 0;
-    *why = 0;
     *dist = off;
     return L;
 }
 
-/* the rank of distance D among the candidates at p of at least L bytes that the format sends, nearest first;
- * UINT32_MAX when they do not give it */
-static uint32_t rank_of(model *m, uint32_t p, uint32_t L, uint32_t D, uint32_t run)
+/* The prediction at p after `run` literals (its chains up to date): a match's length and distance, or 0 (a literal). */
+static inline uint32_t predict(model *m, uint32_t p, uint32_t run, uint32_t *dist)
 {
-    uint32_t target = p - D, r = 0;
-    if (L == 2) {
-        if (!allowed(m->fmt, 2, D, run)) return UINT32_MAX;
-        uint32_t cur = m->head2[key2(m, p)];
-        while (cur) {
-            uint32_t q = cur - 1;
-            if (q == target) return r;
-            if (q < target) break;
-            if (q < p) r++;
-            uint32_t nx = m->prev2[q & RMASK];
-            if (nx >= cur) break;
-            cur = nx;
-        }
-        return UINT32_MAX;
-    }
-    uint32_t lim = p - m->base > m->dmax ? p - m->dmax : m->base;
-    const unsigned char *s = m->W + p;
-    uint32_t cur = m->head[h3(s)];
-    for (uint32_t steps = 0; cur && cur - 1 >= lim && steps < RANK_MAX; steps++) {
-        uint32_t q = cur - 1;
-        if (q == target) return r;
-        if (q < target) break;
-        const unsigned char *t = m->W + q;
-        if (t[L - 1] == s[L - 1] && mlen(t, s, L) >= L && allowed(m->fmt, L, p - q, run)) r++;
-        uint32_t nx = m->prev[q & RMASK];
-        if (nx >= cur) break;
-        cur = nx;
-    }
-    return UINT32_MAX;
+    if (!m->P.finder) return chain_look(m, p, run, dist);
+    *dist = 0;
+    /* a fast encoder looks at p only when it is not too near the end, nor skipped */
+    if (p < m->next_search || p + m->P.margin >= m->end || p + 4 > m->end || p < m->base + m->P.start) return 0;
+    uint32_t L = slot_look(m, p, dist);
+    m->next_search = p + 1 + (m->P.skip ? (p - m->lit0) >> m->P.skip : 0);
+    return L;
 }
 
-/* the distance of the candidate of rank r (0: none) */
-static uint32_t dist_of(model *m, uint32_t p, uint32_t L, uint32_t r, uint32_t run)
+/* The candidates a missed distance is coded among, nearest first (the predicted distance left out): the nearest
+ * positions of p's 4-byte chain that hold p's 4 bytes (finder 0), then the latest position of p's 3-byte hash. */
+static uint32_t cands(const model *m, uint32_t p, uint32_t skipd, uint32_t *out)
 {
-    if (L == 2) {
-        uint32_t cur = m->head2[key2(m, p)];
-        while (cur) {
+    uint32_t maxl = maxlen_at(m, p), n = 0, lim = window_lo(m, p);
+    if (maxl < 3) return 0;
+    const unsigned char *s = m->W + p;
+    if (!m->P.finder && maxl >= 4) {
+        uint32_t cur = m->head[h4(m, s)], s4 = rd32u(s);
+        for (uint32_t steps = 0; cur && cur - 1 >= lim && n < NCAND - 1 && steps < 4 * NCAND; steps++) {
             uint32_t q = cur - 1;
-            if (q < p) {
-                if (!allowed(m->fmt, 2, p - q, run)) return 0;
-                if (!r) return p - q;
-                r--;
-            }
-            uint32_t nx = m->prev2[q & RMASK];
+            if (rd32u(m->W + q) == s4 && p - q != skipd) out[n++] = p - q;
+            uint32_t nx = m->prev[q & RMASK];
             if (nx >= cur) break;
             cur = nx;
         }
-        return 0;
     }
-    uint32_t lim = p - m->base > m->dmax ? p - m->dmax : m->base;
-    const unsigned char *s = m->W + p;
-    uint32_t cur = m->head[h3(s)];
-    for (uint32_t steps = 0; cur && cur - 1 >= lim && steps < RANK_MAX; steps++) {
-        uint32_t q = cur - 1;
-        const unsigned char *t = m->W + q;
-        if (t[L - 1] == s[L - 1] && mlen(t, s, L) >= L && allowed(m->fmt, L, p - q, run)) { if (!r) return p - q; r--; }
-        uint32_t nx = m->prev[q & RMASK];
-        if (nx >= cur) break;
-        cur = nx;
+    uint32_t c = m->head3[h3(m, s)];
+    if (c && c - 1 >= lim) {
+        const unsigned char *t = m->W + c - 1;
+        uint32_t d = p - (c - 1);
+        int dup = d == skipd;
+        for (uint32_t i = 0; i < n && !dup; i++) dup = out[i] == d;
+        if (!dup && t[0] == s[0] && t[1] == s[1] && t[2] == s[2]) out[n++] = d;
     }
-    return 0;
+    return n;
 }
 
 static void ctx_init(ctxs *X)
 {
     pinit((prob *)X, sizeof *X / sizeof(prob), 32768);
-    pinit(&X->lne[0][0], sizeof X->lne / sizeof(prob), 58000);
-    pinit(&X->dne[0][0], sizeof X->dne / sizeof(prob), 58000);
-    pinit(&X->resc[0], 2, 62000);
-    for (int i = 0; i < 2; i++) pinit(&X->grank[i].u[0], 1, 58000);
-    pinit(&X->esc[0], 2, 63000);
+    pinit(&X->esc[0], 2, 60000);
+    pinit(&X->lfull[0], 2, 50000);
     pinit(&X->pad, 1, 62000);
 }
 
@@ -990,11 +987,6 @@ static int lclass(uint32_t L) { return L == 0 ? 0 : L == 2 ? 1 : L == 3 ? 2 : L 
 /* ---- the run: every decision, coded (P given) or decoded (P NULL) ------------------------------------------------- */
 
 typedef struct escs { uint32_t *at; uint32_t *len; size_t n, cap; bbuf bytes; } escs;
-
-typedef struct run_out {
-    parsed *P;                       /* decoding: the matches found (and the escapes in E) */
-    escs *E;
-} run_out;
 
 static int esc_push(escs *E, uint32_t k, const unsigned char *s, size_t n)
 {
@@ -1035,116 +1027,114 @@ static int esc_step(model *m, rcoder *c, int last, const unsigned char *act, siz
     return 1;
 }
 
-/* One boundary's syntax as a body is made: the encoder's (fs goes on from it), or its actual bytes whole (an escape: fs
- * goes on from them). */
-static int boundary(model *m, rcoder *c, int syn, fstate *fs, const tk *T, size_t M, size_t k, uint64_t H, const parsed *in,
-                    const unsigned char *ops, bbuf *tmp, uint64_t *nesc)
+/* Which boundaries the format's encoder does not send as the stream has them (escaped: their bytes kept whole):
+ * esc[k] for k = 0 .. the number of matches. 0, or -1 out of memory. */
+static int escapes_of(int fmt, int syn, const parsed *P, const unsigned char *ops, uint64_t H, uint64_t end, unsigned char *esc)
 {
-    const unsigned char *act = ops + in->seg[k];
-    size_t an = in->seg[k + 1] - in->seg[k];
-    fstate f0 = *fs;
-    tmp->n = 0;
-    emit_seg(m->fmt, syn, fs, T, M, k, H, m->end, in->pad, in->npad, tmp);
-    if (tmp->oom) { m->why = "out of memory"; return -1; }
-    int isesc = tmp->n != an || memcmp(tmp->p, act, an) != 0;
-    int r = esc_step(m, c, k == M, isesc ? act : NULL, an, NULL, (uint32_t)k, tmp, nesc);
-    if (r > 0) {
-        *fs = f0;
-        state_after(m->fmt, fs, T, M, k, H, m->end, act, an);
+    bbuf o = { 0 };
+    fstate fs = { -1, 0 };
+    for (size_t k = 0; k <= P->n; k++) {
+        fstate f0 = fs;
+        o.n = 0;
+        emit_seg(fmt, syn, &fs, P->t, P->n, k, H, end, P->pad, P->npad, &o);
+        if (o.oom) { free(o.p); return -1; }
+        const unsigned char *a = ops + P->seg[k];
+        size_t an = P->seg[k + 1] - P->seg[k];
+        esc[k] = o.n != an || memcmp(o.p, a, an) != 0;
+        if (esc[k]) { fs = f0; state_after(fmt, &fs, P->t, P->n, k, H, end, a, an); }
     }
-    return r;
+    free(o.p);
+    return 0;
 }
 
-/* Runs the model over the content [H, end). Coding: in is the parse (its matches, boundaries), ops the actual ops.
- * Decoding: out->P gets the matches, out->E the escapes; the boundaries' bytes are made after (emit). */
-static int run(model *m, rcoder *c, int syn, const parsed *in, const unsigned char *ops, parsed *outP, escs *E, uint64_t H,
-               uint64_t *nesc)
+/* A step the prediction does not give: coded from the actual (*L, *D; *L 0: a literal), or decoded into them. L0, D0:
+ * the prediction. esc: the boundary this match ends is escaped (coding; its bytes in ebytes) */
+static int miss(model *m, rcoder *c, uint32_t p, uint32_t run, uint32_t L0, uint32_t D0, uint32_t *L, uint32_t *D)
 {
     int enc = !c->dec;
     ctxs *X = &m->X;
-    uint32_t p = (uint32_t)H, run = 0;
+    int prm = L0 != 0, lc = lclass(L0);
+    if (prm && rc_bit(c, &X->islit[lc], enc ? *L == 0 : 0)) { *L = 0; *D = 0; return 0; }
+    int same = prm ? rc_bit(c, &X->same[lc], enc ? *D == D0 : 0) : 0;
+    uint32_t dist = D0;
+    if (!same) {
+        uint32_t cv[NCAND], nc = cands(m, p, prm ? D0 : 0, cv), idx = UINT32_MAX;
+        if (enc) for (uint32_t i = 0; i < nc; i++) if (cv[i] == *D) { idx = i; break; }
+        if (rc_bit(c, &X->inlist[prm], idx != UINT32_MAX)) {
+            idx = rc_gamma(c, &X->gidx[prm], idx);
+            if (idx >= nc) { m->why = "a candidate the chain does not have"; return -1; }
+            dist = cv[idx];
+        } else {
+            uint32_t b = rc_tree(c, X->dtree, 5, enc ? (uint32_t)ilog2(*D) : 0);
+            if (b > 17) { m->why = "a distance too far"; return -1; }
+            dist = (1u << b) | rc_direct(c, enc ? *D & ((1u << b) - 1) : 0, (int)b);
+        }
+    }
+    if (!dist || dist > p - m->base) { m->why = "a distance before the content's start"; return -1; }
+    uint32_t full = mlen(m->W + p - dist, m->W + p, maxlen_at(m, p)), len;
+    if (rc_bit(c, &X->lfull[same], enc ? *L == full : 1)) len = full;
+    else {
+        uint32_t v = rc_gamma(c, &X->gshort[same], enc ? full - 1 - *L : 0);
+        if (v + 1 > full) { m->why = "a match shorter than none"; return -1; }
+        len = full - 1 - v;
+    }
+    if (len < FI[m->fmt].lmin || !allowed(m->fmt, len, dist, run)) { m->why = "a match the format does not send"; return -1; }
+    *L = len;
+    *D = dist;
+    return 0;
+}
+
+/* Runs the model over the content [H, end): the actual steps against the predictions, as runs of correct predictions
+ * and the misses between them. Coding: in is the parse, esc its escaped boundaries (NULL: estimating), ops the ops.
+ * Decoding: out->P gets the matches, out->E the escapes; the boundaries' bytes are made after (emit_all). */
+static int run(model *m, rcoder *c, const parsed *in, const unsigned char *esc, const unsigned char *ops, parsed *outP,
+               escs *E, uint64_t H, uint64_t *nesc)
+{
+    int enc = !c->dec;
+    ctxs *X = &m->X;
+    uint32_t p = (uint32_t)H, run = 0, end = m->stop < m->end ? m->stop : m->end;
     size_t k = 0;
-    fstate fs = { -1, 0 };
     bbuf tmp = { 0 };
     const tk *T = enc ? in->t : NULL;
     size_t M = enc ? in->n : 0;
     int rc = -1;
-    /* (decoding: the boundaries' bytes are made after every match is known, so `boundary` only codes there) */
-    uint32_t L0 = 0, D0 = 0, nxtL = 0, nxtD = 0;
-    int have_next = 0;
-    while (p < m->end && p < m->stop) {
+    uint32_t hits = 0, left = 0;
+    int have = 0;
+    while (p < end) {
         ins_to(m, p);
-        int lz = 0;
-        if (m->P.finder) {
-            /* a fast encoder looks at p only when it is not too near the end, nor skipped */
-            int why = 2;
-            L0 = 0;
-            if (p >= m->next_search && p + m->P.margin < m->end && p + 4 <= m->end && p >= H + m->P.start) {
-                L0 = slot_look(m, p, &D0, &why);
-                m->next_search = p + 1 + (m->P.skip ? (p - m->lit0) >> m->P.skip : 0);
-            }
-            lz = L0 ? 0 : why;
+        uint32_t D0, L0 = predict(m, p, run, &D0), L, D;
+        int hit;
+        if (enc) {
+            int am = k < M && T[k].pos == p;
+            L = am ? T[k].len : 0;
+            D = am ? T[k].dist : 0;
+            hit = L == L0 && (!L || (D == D0 && !(esc && esc[k])));
+            if (!hit) { rc_gamma(c, &X->grun, hits); hits = 0; }
+            else hits++;
         } else {
-            if (have_next) { L0 = nxtL; D0 = nxtD; have_next = 0; }
-            else L0 = longest(m, p, run, &D0);
-            if (L0 && L0 < LAZY_MAX && p + 1 < m->end) {
-                ins_to(m, p + 1);
-                nxtL = longest(m, p + 1, run + 1, &nxtD);
-                have_next = 1;
-                lz = nxtL > L0 ? 2 : 1;
-            }
+            /* a run's count: that many correct predictions, then a miss (the last run ends with the content) */
+            if (!have) { left = rc_gamma(c, &X->grun, 0); have = 1; }
+            if (left) { left--; hit = 1; }
+            else { hit = 0; have = 0; }
+            L = L0;
+            D = D0;
         }
-        int lb = lclass(L0), rb = run < 4 ? (int)run : 4;
-        int ism = enc ? (k < M && T[k].pos == p) : 0;
-        ism = rc_bit(c, &X->ism[lb][rb][lz], ism);
-        if (!ism) {
+        if (!hit) {
+            if (miss(m, c, p, run, L0, D0, &L, &D)) goto done;
+        }
+        if (!L) {
             p++;
             run++;
-            continue;   /* the next position's prediction was made (with run + 1) */
+            continue;
         }
-        have_next = 0;
-        uint32_t L = enc ? T[k].len : 0, D = enc ? T[k].dist : 0, maxl = maxlen_at(m, p);
-        int cl = lz;
-        if (L0) {
-            if (!rc_bit(c, &X->lne[lb][cl], L != L0)) L = L0;
-            else if (!rc_bit(c, &X->lgt[lb][cl], L > L0)) {
-                uint32_t v = rc_gamma(c, &X->gless, enc ? L0 - 1 - L : 0);
-                if (v + FI[m->fmt].lmin >= L0) { m->why = "a match shorter than the format's"; goto done; }
-                L = L0 - 1 - v;
-            } else {
-                uint32_t v = rc_gamma(c, &X->gmore, enc ? L - L0 - 1 : 0);
-                if (v >= maxl) { m->why = "a match past the content's end"; goto done; }
-                L = L0 + 1 + v;
-            }
-        } else {
-            uint32_t v = rc_gamma(c, &X->graw, enc ? L - FI[m->fmt].lmin : 0);
-            if (v >= maxl) { m->why = "a match past the content's end"; goto done; }
-            L = FI[m->fmt].lmin + v;
-        }
-        if (L > maxl || L < FI[m->fmt].lmin) { m->why = "a match the content cannot hold"; goto done; }
-        int eq = L == L0;
-        if (eq && !rc_bit(c, &X->dne[lb][cl], enc ? D != D0 : 0)) {
-            D = D0;
-        } else {
-            uint32_t r = enc ? rank_of(m, p, L, D, run) : 0;
-            if (!rc_bit(c, &X->resc[eq], r == UINT32_MAX)) {
-                r = rc_gamma(c, &X->grank[eq], r);
-                if (!enc) D = dist_of(m, p, L, r, run);
-                if (!D) { m->why = "a distance the chain does not give"; goto done; }
-            } else {
-                uint32_t b = rc_tree(c, X->dtree, 5, enc ? (uint32_t)ilog2(D) : 0);
-                if (b > 17) { m->why = "a distance too far"; goto done; }
-                D = (1u << b) | rc_direct(c, enc ? D & ((1u << b) - 1) : 0, (int)b);
-            }
-        }
-        if (D > p - m->base || !allowed(m->fmt, L, D, run)) { m->why = "a match the format does not send"; goto done; }
+        if (L > end - p && !m->est) { m->why = "a match past the content's end"; goto done; }
         if (!enc && tk_push(outP, p, L, D)) { m->why = "out of memory"; goto done; }
-        /* the boundary this match ends (its syntax) */
-        if (m->est) {
-        } else if (enc) {
-            if (boundary(m, c, syn, &fs, T, M, k, H, in, ops, &tmp, nesc) < 0) goto done;
-        } else if (esc_step(m, c, 0, NULL, 0, E, (uint32_t)(outP->n - 1), &tmp, nesc) < 0) {
-            goto done;
+        if (!hit && !m->est) {
+            /* the boundary this match ends: kept whole? */
+            const unsigned char *act = NULL;
+            size_t an = 0;
+            if (enc && esc[k]) { act = ops + in->seg[k]; an = in->seg[k + 1] - in->seg[k]; }
+            if (esc_step(m, c, 0, act, an, E, (uint32_t)(enc ? k : outP->n - 1), &tmp, nesc) < 0) goto done;
         }
         k++;
         p += L;
@@ -1152,16 +1142,19 @@ static int run(model *m, rcoder *c, int syn, const parsed *in, const unsigned ch
         m->next_search = p;
         m->lit0 = p;
     }
+    if (enc && hits) rc_gamma(c, &X->grun, hits);
+    if (!enc && have && left && !m->est) { m->why = "a run past the content's end"; goto done; }
     if (m->est) {
     } else if (enc) {
-        if (k != M) { m->why = "the matches are not the content's"; goto done; }
+        if (k != M || p != m->end) { m->why = "the matches are not the content's"; goto done; }
         if (m->fmt == LZM_YAZ0 && in->npad) {
             if (rc_bit(c, &X->pad, in->pad != 0)) rc_direct(c, in->pad, in->npad);
         }
-        if (boundary(m, c, syn, &fs, T, M, k, H, in, ops, &tmp, nesc) < 0) goto done;
+        const unsigned char *act = esc[M] ? ops + in->seg[M] : NULL;
+        if (esc_step(m, c, 1, act, in->seg[M + 1] - in->seg[M], NULL, (uint32_t)M, &tmp, nesc) < 0) goto done;
     } else {
+        if (p != m->end) { m->why = "the steps run past the content's end"; goto done; }
         if (m->fmt == LZM_YAZ0) {
-            /* the pad's width is the stream's: items modulo 8 (known once every match is) */
             uint64_t items = 0;
             uint32_t q = (uint32_t)H;
             for (size_t i = 0; i < outP->n; i++) { items += outP->t[i].pos - q + 1; q = outP->t[i].pos + outP->t[i].len; }
@@ -1208,7 +1201,7 @@ static int emit_all(int fmt, int syn, const parsed *P, const escs *E, uint64_t H
 static int params_valid(const lzm_params *p)
 {
     return p->finder <= 2 && p->syn <= 7 && p->far <= 1 && p->minm >= 2 && p->minm <= 8 && p->hbits >= 10 &&
-           p->hbits <= 18 && p->skip <= 16 && p->nice >= 4 && p->chain >= 1 && p->chain <= 65535;
+           p->hbits <= 18 && p->skip <= 16 && p->depth >= 1 && p->depth <= DEPTH_MAX;
 }
 
 static lzm_params default_params(int fmt)
@@ -1218,8 +1211,7 @@ static lzm_params default_params(int fmt)
     p.finder = 0;
     p.minm = fmt == LZM_LZO1X ? 2 : 3;
     p.hbits = 14;
-    p.nice = 65535;
-    p.chain = 1024;
+    p.depth = 4;
     return p;
 }
 
@@ -1227,18 +1219,19 @@ static int model_alloc(model *m)
 {
     memset(m, 0, sizeof *m);
     /* (a chain's entry is written before it is read: only the heads and the slots start cleared, in model_start) */
-    m->head = malloc(sizeof(uint32_t) << HB);
+    m->head = malloc(sizeof(uint32_t) << HB_MAX);
+    m->head3 = malloc(sizeof(uint32_t) << HB_MAX);
     m->prev = malloc(sizeof(uint32_t) * RING);
-    m->head2 = malloc(sizeof(uint32_t) << 16);
-    m->prev2 = malloc(sizeof(uint32_t) * RING);
+    m->head2 = malloc(sizeof(uint16_t) << 16);
     m->slot = malloc(sizeof(uint32_t) << 18);
-    return m->head && m->prev && m->head2 && m->prev2 && m->slot ? 0 : -1;
+    return m->head && m->head3 && m->prev && m->head2 && m->slot ? 0 : -1;
 }
 
 static void model_free(model *m)
 {
-    free(m->head); free(m->prev); free(m->head2); free(m->prev2); free(m->slot);
-    m->head = m->prev = m->head2 = m->prev2 = m->slot = NULL;
+    free(m->head); free(m->head3); free(m->prev); free(m->head2); free(m->slot);
+    m->head = m->head3 = m->prev = m->slot = NULL;
+    m->head2 = NULL;
 }
 
 struct lzm_ctx { model m; bbuf ops; };
@@ -1268,12 +1261,18 @@ static void model_start(model *m, int fmt, const lzm_params *P, const unsigned c
     m->dmax = FI[fmt].dmax;
     m->lmax = FI[fmt].lmax;
     m->base = 0;
-    memset(m->head, 0, sizeof(uint32_t) << HB);
-    memset(m->head2, 0, sizeof(uint32_t) << 16);
+    m->ins = H > m->dmax ? (uint32_t)(H - m->dmax) : 0;
+    /* the 3-byte chain's hash bits: from the positions it holds (a small stream clears a small table) */
+    uint32_t n = m->end - m->ins, hb = HB_MIN;
+    while (hb < HB_MAX && (2u << hb) < n) hb++;   /* about two positions a hash: a table that stays in the cache */
+    m->hb = hb;
+    if (!P->finder) memset(m->head, 0, sizeof(uint32_t) << hb);
+    memset(m->head3, 0, sizeof(uint32_t) << hb);
+    m->use2 = fmt == LZM_LZO1X && P->minm <= 2 && !P->finder;
+    if (m->use2) memset(m->head2, 0, sizeof(uint16_t) << 16);
     if (P->finder) memset(m->slot, 0, sizeof(uint32_t) << P->hbits);
     m->next_search = m->lit0 = (uint32_t)H;
-    m->ins = H > m->dmax ? (uint32_t)(H - m->dmax) : 0;
-    m->steps = 0;
+    m->lp = UINT32_MAX;
     m->why = NULL;
     m->stop = m->end;
     m->est = 0;
@@ -1293,8 +1292,7 @@ static size_t body_head(unsigned char *b, int fmt, const lzm_params *p, uint64_t
     b[n++] = p->skip;
     b[n++] = p->start;
     b[n++] = p->margin;
-    n += put_v(b + n, p->nice);
-    n += put_v(b + n, p->chain);
+    b[n++] = p->depth;
     n += put_v(b + n, ops_n);
     n += put_v(b + n, nhead);
     return n;
@@ -1317,12 +1315,10 @@ static int read_head(const unsigned char *b, size_t n, bhead *h)
     h->p.skip = b[5];
     h->p.start = b[6];
     h->p.margin = b[7];
-    i = 8;
-    uint64_t nice, chain;
-    if (get_v(b, n, &i, &nice) || get_v(b, n, &i, &chain) || get_v(b, n, &i, &h->ops_n) || get_v(b, n, &i, &h->nhead)) return -1;
-    if (nice > 65535 || chain > 65535) return -1;
-    h->p.nice = (uint16_t)nice;
-    h->p.chain = (uint32_t)chain;
+    if (n < 9) return -1;
+    h->p.depth = b[8];
+    i = 9;
+    if (get_v(b, n, &i, &h->ops_n) || get_v(b, n, &i, &h->nhead)) return -1;
     if (!params_valid(&h->p) || h->nhead > n - i || h->ops_n > LZM_MAX || h->nhead > h->ops_n) return -1;
     h->at = i;
     return 0;
@@ -1357,7 +1353,7 @@ static int decode_body(model *m, const bhead *h, const unsigned char *body, size
     m->esc_max = h->ops_n;
     size_t code = h->at + (size_t)h->nhead;
     rc_dec_init(&c, body + code, nbody - code);
-    if (run(m, &c, SYN_OF(h->fmt, &h->p), NULL, NULL, &P, &E, H, &nesc)) {
+    if (run(m, &c, NULL, NULL, NULL, &P, &E, H, &nesc)) {
         seterr(err, errlen, "lzmodel: the body does not decode (%s)", m->why ? m->why : "?");
         goto done;
     }
@@ -1469,13 +1465,13 @@ int lzm_build(lzm_ctx *x, int fmt, const unsigned char *body, size_t nbody, cons
 }
 
 /* the coded bytes of the parse with parameters P (SIZE_MAX: they do not code), into c->o */
-static size_t code_with(model *m, rcoder *c, int fmt, const lzm_params *P, const parsed *in, const unsigned char *ops,
-                        const unsigned char *W, uint64_t H, uint64_t dn, uint64_t *nesc)
+static size_t code_with(model *m, rcoder *c, int fmt, const lzm_params *P, const parsed *in, const unsigned char *esc,
+                        const unsigned char *ops, const unsigned char *W, uint64_t H, uint64_t dn, uint64_t *nesc)
 {
     model_start(m, fmt, P, W, H, dn);
     rc_enc_init(c);
     *nesc = 0;
-    if (run(m, c, SYN_OF(fmt, P), in, ops, NULL, NULL, H, nesc)) return SIZE_MAX;
+    if (run(m, c, in, esc, ops, NULL, NULL, H, nesc)) return SIZE_MAX;
     rc_enc_flush(c);
     return c->oom ? SIZE_MAX : c->on;
 }
@@ -1520,7 +1516,7 @@ static size_t est_cost(model *m, rcoder *c, int fmt, const lzm_params *P, const 
     m->est = 1;
     rc_enc_init(c);
     uint64_t ne = 0;
-    if (run(m, c, P->syn, in, NULL, NULL, NULL, H, &ne)) return SIZE_MAX;
+    if (run(m, c, in, NULL, NULL, NULL, NULL, H, &ne)) return SIZE_MAX;
     rc_enc_flush(c);
     return c->oom ? SIZE_MAX : c->on;
 }
@@ -1528,62 +1524,55 @@ static size_t est_cost(model *m, rcoder *c, int fmt, const lzm_params *P, const 
 static int same_params(const lzm_params *a, const lzm_params *b)
 {
     return a->finder == b->finder && a->far == b->far && a->minm == b->minm && a->hbits == b->hbits && a->skip == b->skip &&
-           a->start == b->start && a->margin == b->margin && a->nice == b->nice && a->chain == b->chain;
+           a->start == b->start && a->margin == b->margin && a->depth == b->depth;
 }
 
-/* the candidate parameter sets: the encoders whose ways the model knows */
+/* the candidate parameter sets, cheapest first: the encoders whose ways the model knows */
 static int candidates(int fmt, lzm_params *out)
 {
     int n = 0;
     lzm_params p = default_params(fmt);
-    out[n++] = p;                                                   /* an optimal parse: the longest, the nearest */
-    p.chain = 256; out[n++] = p;                                    /* ... found sooner */
-    p.chain = 64; out[n++] = p;
-    p = default_params(fmt);
-    p.far = 1; out[n++] = p;                                        /* of equal candidates the farthest */
-    p = default_params(fmt);
     if (fmt == LZM_LZO1X) {
-        p.minm = 3; out[n++] = p;                                   /* ... with no 2-byte matches */
-        p = default_params(fmt);
-        p.finder = 1; p.minm = 3; p.start = 4; p.margin = 13;
-        p.hbits = 15; out[n++] = p;                                 /* LZO 1's lzo1x_1 (and LZO Professional's) */
-        p.hbits = 14; out[n++] = p;
-        p = default_params(fmt);
-        p.finder = 2; p.minm = 4; p.hbits = 14; p.skip = 5; p.start = 4; p.margin = 20;
-        out[n++] = p;                                               /* LZO 2's lzo1x_1 */
-        p.hbits = 15; out[n++] = p;
-    } else {
-        p.chain = 16; out[n++] = p;                                 /* a shallow search */
+        lzm_params q = p;
+        q.finder = 1; q.minm = 3; q.start = 4; q.margin = 13;
+        q.hbits = 15; out[n++] = q;                                 /* LZO 1's lzo1x_1 (and LZO Professional's) */
+        q.hbits = 14; out[n++] = q;
+        q = p;
+        q.finder = 2; q.minm = 4; q.hbits = 14; q.skip = 5; q.start = 4; q.margin = 20;
+        out[n++] = q;                                               /* LZO 2's lzo1x_1 */
     }
+    /* a greedy parse: the longest of the nearest few candidates, the nearest of equal ones */
+    for (uint8_t d = 1; d <= DEPTH_MAX; d *= 2) { p.depth = d; out[n++] = p; }
+    p.depth = 4;
+    p.far = 1; out[n++] = p;                                        /* ... of equal ones the farthest */
+    if (fmt == LZM_LZO1X) { p.far = 0; p.minm = 3; out[n++] = p; }  /* ... with no 2-byte matches */
     return n;
 }
 
 static lzm_params estimate(model *m, rcoder *c, int fmt, const parsed *in, const unsigned char *W, uint64_t H, uint64_t dn,
                            const lzm_memory *mem)
 {
-    lzm_params cand[16];
+    lzm_params cand[17];
     int n = candidates(fmt, cand), bi = -1;
     if (mem && mem->have) {
-        int dup = 0;
-        for (int i = 0; i < n; i++) dup |= same_params(&cand[i], &mem->p);
-        if (!dup && n < 16) { memmove(cand + 1, cand, (size_t)n * sizeof *cand); cand[0] = mem->p; n++; }
+        /* the parameters the streams before took come first: kept while they code within the margin */
+        int j = 0;
+        for (int i = 0; i < n; i++) if (!same_params(&cand[i], &mem->p)) cand[j++] = cand[i];
+        memmove(cand + 1, cand, (size_t)j * sizeof *cand);
+        cand[0] = mem->p;
+        n = j + 1;
     }
     uint32_t stop = (uint32_t)(H + (dn < EST_BYTES ? dn : EST_BYTES));
-    size_t bs = SIZE_MAX, sz[16];
-    uint64_t steps[16];
+    size_t bs = SIZE_MAX, sz[17];
     for (int i = 0; i < n; i++) {
         sz[i] = est_cost(m, c, fmt, &cand[i], in, W, H, dn, stop);
-        steps[i] = m->steps;
         if (sz[i] < bs) { bs = sz[i]; bi = i; }
     }
     if (bi < 0) return default_params(fmt);
-    /* of the sets coding within 2% of the smallest, the one whose searches take the fewest steps (rebuilding runs the
-     * same searches) */
-    size_t lim = bs + bs / 50 + 4;
-    int pick = bi;
-    for (int i = 0; i < n; i++)
-        if (sz[i] <= lim && steps[i] < steps[pick]) pick = i;
-    return cand[pick];
+    /* the first (the memory's, then the cheapest to run) of the sets coding within 6% of the smallest (speed first) */
+    size_t lim = bs + bs / 16 + 4;
+    for (int i = 0; i < n; i++) if (sz[i] <= lim) return cand[i];
+    return cand[bi];
 }
 
 int lzm_make(lzm_ctx *x, int fmt, const unsigned char *ops, size_t ops_n, const unsigned char *W, uint64_t hist, uint64_t dn,
@@ -1598,6 +1587,7 @@ int lzm_make(lzm_ctx *x, int fmt, const unsigned char *ops, size_t ops_n, const 
     rcoder c;
     memset(&c, 0, sizeof c);
     int rc = 0;
+    unsigned char *escf = NULL;
     lzm_ctx *own = x ? NULL : lzm_ctx_new();
     if (!x && !(x = own)) { seterr(err, errlen, "lzmodel: out of memory"); return -1; }
     model *mp = &x->m;
@@ -1627,13 +1617,20 @@ int lzm_make(lzm_ctx *x, int fmt, const unsigned char *ops, size_t ops_n, const 
         }
     }
     prm.syn = (uint8_t)syn;
+    escf = malloc(P.n + 1);
+    if (!escf || escapes_of(fmt, syn, &P, ops, hist, hist + dn, escf)) { rc = -1; goto done; }
     uint64_t nesc;
-    size_t best = code_with(mp, &c, fmt, &prm, &P, ops, W, hist, dn, &nesc);
+    size_t best = code_with(mp, &c, fmt, &prm, &P, escf, ops, W, hist, dn, &nesc);
     if (c.oom) { rc = -1; goto done; }
     if (best == SIZE_MAX) { seterr(err, errlen, "lzmodel: %s", mp->why ? mp->why : "the stream does not code"); goto done; }
     {
         unsigned char hb[64];
         size_t hn = body_head(hb, fmt, &prm, ops_n, P.head);
+        if ((uint64_t)(hn + P.head + best) * 5 > (uint64_t)ops_n * 4) {
+            /* not clearly smaller than the ops (a fifth less at least): the caller keeps them */
+            seterr(err, errlen, "lzmodel: a body of %zu bytes for %zu bytes of ops: not worth it", hn + P.head + best, ops_n);
+            goto done;
+        }
         unsigned char *b = malloc(hn + P.head + best);
         if (!b) { rc = -1; goto done; }
         memcpy(b, hb, hn);
@@ -1661,5 +1658,6 @@ done:
     lzm_ctx_free(own);
     parsed_free(&P);
     free(c.o);
+    free(escf);
     return rc;
 }

@@ -2,25 +2,28 @@
  *
  * Several formats keep a stream as its OPS (lztok.h): the stream with every literal byte taken out, the literals coming
  * back from the decoded content. That is exact whatever compressor made the stream, but it keeps every instruction:
- * a fifth to two thirds of the container. The model keeps instead what a PREDICTOR cannot guess, in the manner of the
- * deflate model (dmodel.h):
+ * a fifth to two thirds of the container. The model keeps instead what a PREDICTOR cheap by construction does not
+ * guess (made again as fast as the container is read: speed first, then a small record):
  *
- *   - A match finder runs over the decoded bytes (the history before them included): hash chains over 3-byte keys,
- *     each candidate checked byte for byte, within the format's window. Its PARAMETERS (lzm_params: how it parses, how
- *     deep it searches, which of several equal candidates it takes, the shortest match it takes, how it skips) are
- *     chosen per stream by trying a few sets on the stream's start; they are the body's first bytes. At each position it
- *     predicts a match (length, distance) or a literal, the format's own limits applied (a RefPack 3-byte match reaches
- *     1024 bytes back at most, an LZO1X 2-byte match only after 1 to 3 literals, ...).
- *   - Each actual decision is coded against that prediction with an adaptive binary range coder (LZMA's, two
- *     adaptation rates mixed): match or literal (in the context of the predicted length, the literals since the last
- *     match and what the next position offers); the length as equal, shorter or longer than predicted; the distance as
- *     its RANK among the candidates that match at least that long and that the format can send, nearest first (0
- *     nearly always); a distance the chain does not give is coded whole.
- *   - The format's SYNTAX: the model's matches and literal runs are sent as the format's encoder sends them (the
- *     shortest instruction that holds them, literal runs as the reference encoders cut them). Where the stream's
- *     instruction bytes are other than that, they are kept whole for that instruction (an ESCAPE), so any stream is
- *     made again whatever made it.
- * Literal bytes and matched bytes are never in the body: the content has them.
+ *   - A greedy parse runs over the decoded bytes (the history before them included), with no lookahead. Its finder
+ *     (lzm_params) is either a hash chain over 4-byte keys of which it looks at the P.depth nearest candidates (1 to 8;
+ *     the longest match, of equal ones the nearest or the farthest; 32 bytes end the search), then the latest position
+ *     of p's 3-byte hash, then LZO1X's 2-byte match; or a fast encoder's one slot per hash (LZO 1's lzo1x_1, which LZO
+ *     Professional's blocks follow, or LZO 2's, with its skipping). At each step it predicts a match (length,
+ *     distance) or a literal, the format's limits applied (a RefPack 3-byte match reaches 1024 bytes back at most, an
+ *     LZO1X 2-byte match only after 1 to 3 literals, ...). The parameters are chosen per stream on its start (the
+ *     cheapest set within a few percent of the smallest record) and carried from stream to stream.
+ *   - The actual steps are coded against the predictions as RUNS: how many steps the prediction gives right, then the
+ *     step it misses (an adaptive binary range coder, LZMA's, two adaptation rates mixed): a literal where a match was
+ *     predicted, or a match: at the predicted distance or another (its index among the candidates the step's search
+ *     met, nearest first, or the distance whole), its length as all the distance gives or shorter.
+ *   - The format's SYNTAX: the matches and literal runs are sent as the format's encoder sends them (the shortest
+ *     instruction that holds them, literal runs as the reference encoders cut them, the variants seen: lzo1x_1's, a
+ *     first literal run as any other, matches of one code kind). Where the stream's instruction bytes are other than
+ *     that, they are kept whole for that instruction (an ESCAPE: its step is then a miss), so any stream is made again
+ *     whatever made it.
+ * Literal bytes and matched bytes are never in the body: the content has them. A body is made only when it is a fifth
+ * smaller than the ops at least: else the caller keeps the ops.
  *
  * FORMATS (each one's ops as its plugin makes them):
  *   LZM_LZO1X    lztok.h's LZO1X ops (the instruction bytes, the end marker included). Matches of 2 bytes (after 1 to 3
@@ -35,8 +38,9 @@
  *                to 33 in the 3-byte code), at most 131071 back, ending at least 4 bytes before the chunk's end;
  *                they reach into the history (the stream's chunks before).
  *
- * BODY: LZM_VERSION; the format; the parameters (lzm_params, as varints); the ops' length; the head's length and its
- * bytes (the format's own header: kept whole); then the coded bytes.
+ * BODY: LZM_VERSION; the format; the parameters (lzm_params: a byte of finder, syntax and tie rule, then minm, hbits,
+ * skip, start, margin and depth, a byte each); the ops' length and the head's (varints) and the head's bytes (the
+ * format's own header: kept whole); then the coded bytes.
  *
  * VERSIONS. The predictor, the contexts, their first probabilities, the order of the decisions and the canonical syntax
  * are what a body means: a change to any of them (not to how parameters are chosen, which the body states) needs a new
@@ -62,19 +66,18 @@ extern "C" {
 enum { LZM_LZO1X = 1, LZM_REFPACK = 2, LZM_YAZ0 = 3, LZM_QLZ3 = 4 };
 
 typedef struct lzm_params {
-    uint8_t finder;                        /* 0: hash chains (every candidate, the longest); 1: one slot per hash as
-                                              LZO 1's lzo1x_1 keeps it; 2: as LZO 2's lzo1x_1 does */
+    uint8_t finder;                        /* 0: a hash chain (the depth nearest candidates, the longest); 1: one slot
+                                              per hash as LZO 1's lzo1x_1 keeps it; 2: as LZO 2's lzo1x_1 does */
     uint8_t syn;                           /* the format's syntax: LZO1X bit 0, no 2-byte M1 for 3-byte matches (lzo1x_1);
                                               bit 1, the first literal run as any other (LZO 1's lzo1x_1); bit 2,
                                               no 2-byte codes for matches of 3 or more (16-63 only) */
-    uint8_t far;                           /* 0: of equally long candidates the nearest; 1: the farthest */
+    uint8_t far;                           /* finder 0: of equally long candidates the nearest; 1: the farthest */
     uint8_t minm;                          /* the shortest match predicted beyond the format's own (2 to 8) */
     uint8_t hbits;                         /* finder 1: the slots' hash bits (10 to 18) */
     uint8_t skip;                          /* finder 1, 2: literals skip ahead 1 + (run >> skip) (0: never) */
     uint8_t start;                         /* finder 1, 2: the first position the encoder looks at */
     uint8_t margin;                        /* finder 1, 2: it looks at no position this near the end */
-    uint16_t nice;                         /* a search stops at a match this long (4 to 65535) */
-    uint32_t chain;                        /* candidates a search looks at, at most (1 to 65535) */
+    uint8_t depth;                         /* finder 0: the candidates a search looks at (1 to 8) */
 } lzm_params;
 
 /* what one decode's streams teach the next ones */

@@ -164,7 +164,7 @@ int main(int argc, char **argv)
             vgs_stats s2 = rec_stats(&r2);
             CHECK(s2.yaz0 == 1 && s2.yaz0_model == 1 && s2.raw == 0);
             CHECK(c2.n == c.n && memcmp(c2.p, c.p, c.n) == 0);
-            CHECK(r2.n * 4 < r.n);
+            CHECK(r2.n * 2 < r.n);
             fprintf(stderr, "  version 2: record %zu bytes (version 1: %zu)\n", r2.n, r.n);
             ptest_mem cm, rm;
             vg_reader cr = ptest_reader(&cm, c.p, c.n), rr1 = ptest_reader(&rm, r.p, r.n);

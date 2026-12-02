@@ -9832,7 +9832,7 @@ TEST(lz_model_streams_through_the_host) {
             for (size_t At = 0; At < F.size() && Ok; At += 913) Ok = Out->preadAll(Got.data() + At, std::min<size_t>(913, F.size() - At), At);
             CHECK(Ok && Got == F);
         }
-        CHECK(Rec[2] * 4 < Rec[1]);   // the model's body: a small part of the ops
+        CHECK(Rec[2] * 2 < Rec[1]);   // the model's body: less than half the ops
         std::cerr << "  " << Name << ": " << F.size() << " bytes, record " << Rec[1] << " (version 1), " << Rec[2] << " (version 2)\n";
     }
 }

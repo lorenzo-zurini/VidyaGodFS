@@ -12,8 +12,8 @@
  * from the content; any stream is made again exactly from its ops, whatever made it.
  *
  * VERSION 2 (magic "VGYAZ02\0") keeps the ops as the LZ model's body instead (lzmodel.h: what a predictor run over the
- * decoded bytes does not guess; Nintendo's Switch and Wii U encoders' streams cost a fraction of a percent of the file)
- * when it is smaller than them. Version 1 is unchanged.
+ * decoded bytes does not guess; Nintendo's Switch encoder's streams cost a few percent of the file) when it is clearly
+ * smaller than them. Version 1 is unchanged.
  *
  * MEMBER: one file, "data", the decoded bytes. Recognised: "Yaz0", a decoded size of at most VGS_PIECE_MAX, a file of
  * at least 16 bytes. A stream that does not decode is kept RAW (zeros as its content).

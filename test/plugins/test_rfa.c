@@ -85,7 +85,7 @@ static void case_rfa(void)
     ptest_buf a = make_rfa(f, 7, 1);
     check_all("rfa", &a, f, 7, "rfa: 13 LZO1X segments by ops, 1 segments stored, 0 files stored");
     /* version 2: the LZ model's bodies */
-    later_version("rfa 2", vg_plugin_find("RFA", 2), a.p, a.n, "11 LZO1X segments by the model", 3.0);   /* (the 1- and 575-byte files: their ops are smaller) */
+    later_version("rfa 2", vg_plugin_find("RFA", 2), a.p, a.n, "12 LZO1X segments by the model", 3.0);   /* (the 1-byte file: its ops are smaller) */
     fuzz_archive("rfa", a.p, a.n, 200);
     fuzz_record("rfa", a.p, a.n, 300);
     /* a segment that is not LZO1X and not stored: refused */

@@ -331,8 +331,10 @@ static int model_trip(const char *label, int f, const unsigned char *stream, siz
     unsigned char *body = NULL;
     size_t nb = 0;
     int r = ok ? lzm_make(X, f, ops, on, dec, H, dn, &mem, &body, &nb, err, sizeof err) : 0;
-    CHECK(r == 1);
-    if (r != 1) fprintf(stderr, "  %s: not made: %s\n", label, err);
+    /* (a stream whose body would not be a fifth smaller than its ops is not made: the caller keeps the ops) */
+    int small = r == 0 && strstr(err, "not worth it") && on < 64;
+    CHECK(r == 1 || small);
+    if (r != 1 && !small) fprintf(stderr, "  %s: not made: %s\n", label, err);
     int same = 0;
     if (r == 1) {
         same = lzm_build(X, f, body, nb, dec, H, dn, re, sn, err, sizeof err) == 0 && memcmp(re, stream, sn) == 0;
@@ -346,7 +348,7 @@ static int model_trip(const char *label, int f, const unsigned char *stream, siz
         uint64_t on3;
         lzm_params pp;
         CHECK(lzm_describe(body, nb, &f2, &on3, &pp) == 0 && f2 == f && on3 == on);
-        if (getenv("LZM_SHOW")) fprintf(stderr, "  %s: finder %u far %u minm %u chain %u syn %u: body %zu ops %zu\n", label, pp.finder, pp.far, pp.minm, pp.chain, pp.syn, nb, on);
+        if (getenv("LZM_SHOW")) fprintf(stderr, "  %s: finder %u far %u minm %u depth %u syn %u: body %zu ops %zu\n", label, pp.finder, pp.far, pp.minm, pp.depth, pp.syn, nb, on);
     }
     *nbody = nb;
     *nops = on;
@@ -388,10 +390,11 @@ static void case_strategies(void)
             model_trip(label, f, o.p, o.n, W, 0, N, &nb, &on, &ne, NULL);
             /* as the reference encoders write them: no instruction kept whole; a predictable parse costs little */
             CHECK(ne == 0);
-            /* (the farthest of equal candidates in long runs of one byte lies past the model's search: it costs more) */
-            size_t k = st == S_FAR ? 3 : st == S_RANDOM ? 1 : 6;
-            CHECK(nb * k < on);
-            if (nb * k >= on) fprintf(stderr, "  %s: body %zu of ops %zu\n", label, nb, on);
+            /* the model searches the few nearest candidates: an encoder that searches them all is predicted less well (the
+             * farthest of equal candidates in long runs of one byte lies past its search: it costs more) */
+            size_t num = st == S_FAR ? 3 : st == S_RANDOM ? 4 : 2, den = 5;   /* at most 60%, 80%, 40% of the ops */
+            CHECK(nb * den < on * num);
+            if (nb * den >= on * num) fprintf(stderr, "  %s: body %zu of ops %zu\n", label, nb, on);
         }
     }
     free(W); free(o.p); free(L.m);
@@ -443,8 +446,8 @@ static void case_history(void)
         size_t nb, on;
         uint64_t ne;
         model_trip(f == F_LZO ? "LZO1X history" : "QuickLZ history", f, o.p, o.n, W, H, N, &nb, &on, &ne, NULL);
-        CHECK(ne == 0 && nb * 4 < on);
-        if (ne || nb * 4 >= on) fprintf(stderr, "  history: %llu escapes, body %zu of ops %zu\n", (unsigned long long)ne, nb, on);
+        CHECK(ne == 0 && nb * 2 < on);
+        if (ne || nb * 2 >= on) fprintf(stderr, "  history: %llu escapes, body %zu of ops %zu\n", (unsigned long long)ne, nb, on);
         /* the same body over another history does not make the stream */
         unsigned char *body = NULL;
         model_trip("again", f, o.p, o.n, W, H, N, &nb, &on, &ne, &body);

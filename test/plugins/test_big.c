@@ -239,7 +239,7 @@ static void case_bigf(void)
     CHECK(ps_round_trip(PR, "refpack", s.p, s.n, &c, &rec, 60));
     CHECK(c.n == 50000 && memcmp(c.p, mix, 50000) == 0);
     CHECK(rec.n + 9000 < s.n);
-    ps_later_version(PR, vg_plugin_find("REFPACK", 2), "refpack v2", s.p, s.n, 4.0);
+    ps_later_version(PR, vg_plugin_find("REFPACK", 2), "refpack v2", s.p, s.n, 2.0);
     CHECK(ps_list(PR, s.p, s.n, &L, err) == VG_OK && ps_member_is(&L, "data", c.p, mix, 50000));
     ps_free_listing(&L);
     ps_hostile_record(PR, &c, &rec, s.n, rec.n, 200);
