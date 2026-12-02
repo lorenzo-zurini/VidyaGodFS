@@ -268,6 +268,17 @@ static void case_open(void)
     CHECK(content_is(&c, d, 7000));
     CHECK(record_stats(&r, &st) == 0 && st.members == 1 && st.open == 1 && st.tail_n == 15 && st.tail_mode == 1);
     free(c.p); free(r.p);
+    /* an open member, then a block that does not end on a byte (a fixed one of one literal, its last bits padded) and
+     * the file's end: the member ends at the last byte boundary between blocks (its flush), the rest is the tail */
+    b.n = 0;
+    open_member(&b, d, 7000, 6, Z_SYNC_FLUSH, 7000);
+    b_u8(&b, 0x02 | (0x15 << 3));           /* BFINAL 0, BTYPE 01; then 'x' (code 10101000, sent from its top bit) */
+    b_u8(&b, 0);                            /* the code's last 3 bits (zeros), then end-of-block (7 zero bits), padding */
+    b_u8(&b, 0);
+    CHECK(ps_round_trip(P, "open, then an unaligned block", b.p, b.n, &c, &r, 30));
+    CHECK(content_is(&c, d, 7000));
+    CHECK(record_stats(&r, &st) == 0 && st.members == 1 && st.open == 1 && st.tail_n == 3 && st.tail_mode == 1);
+    free(c.p); free(r.p);
     free(want.p); free(b.p); free(d);
 }
 
