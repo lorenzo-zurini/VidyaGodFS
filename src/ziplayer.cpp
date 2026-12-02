@@ -1,4 +1,5 @@
 #include "ziplayer.h"
+#include "memlimit.h"     // UsableMemory: the index budget
 #include "layerspec.h"   // NormalizeVPath, SafeMemberName
 #include <cstdio>
 #include "zipscan.h"     // CentralDirOffsets / LocalDataOffset (the shared ZIP64 CD walker)
@@ -14,9 +15,9 @@
 #ifndef NOMINMAX
 #define NOMINMAX         // (std::max, std::clamp below)
 #endif
-#include <windows.h>     // GlobalMemoryStatusEx: the index budget
+#include <windows.h>
 #else
-#include <unistd.h>      // sysconf: the index budget
+#include <unistd.h>
 #endif
 #include <iostream>
 #ifdef __GLIBC__
@@ -334,15 +335,7 @@ size_t ZipIndexBudget()
     if (const size_t B = g_IndexBudget.load()) return B;
     if (const char *E = std::getenv("VGFS_INDEX_CACHE_MB"); E && *E)
         if (const long long Mb = std::atoll(E); Mb > 0) return (size_t)Mb << 20;
-    uint64_t Ram = 0;
-#ifdef _WIN32
-    MEMORYSTATUSEX M{}; M.dwLength = sizeof M;
-    if (GlobalMemoryStatusEx(&M)) Ram = M.ullTotalPhys;
-#else
-    const long Pages = sysconf(_SC_PHYS_PAGES), Page = sysconf(_SC_PAGE_SIZE);
-    if (Pages > 0 && Page > 0) Ram = (uint64_t)Pages * (uint64_t)Page;
-#endif
-    return (size_t)std::clamp<uint64_t>(Ram / 128, 64ull << 20, 256ull << 20);
+    return (size_t)std::clamp<uint64_t>(UsableMemory() / 128, 64ull << 20, 256ull << 20);   // (its cgroup's, when capped)
 }
 void SetZipIndexBudget(size_t Bytes) { g_IndexBudget.store(Bytes); }
 void SetZipIndexGraceMs(long long Ms) { g_IndexGraceMs.store(Ms < 0 ? -1 : Ms); }

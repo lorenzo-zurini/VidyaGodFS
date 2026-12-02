@@ -3,6 +3,7 @@
 #include <thread>
 #include <condition_variable>
 #include "vgdelta.h"
+#include "memlimit.h"
 #ifndef _WIN32
 #include <sys/mman.h>
 #include <unistd.h>
@@ -28,7 +29,7 @@
 #include <unistd.h>     //   … write/fdatasync/close, and getpid for the scratch-name salt
 #else
 #include <process.h>    // _getpid — unistd.h does not exist here
-#include <windows.h>    // GlobalMemoryStatusEx: the block budget
+#include <windows.h>
 #endif
 
 namespace vgdelta {
@@ -440,22 +441,15 @@ std::atomic<size_t> g_Budget{ 0 };
 std::atomic<long long> g_Decompressions{ 0 }, g_PrefetchScans{ 0 };
 std::atomic<int> g_SlowDecompressMs{ 0 };
 
-//A 32nd of the machine's memory, between 128 MiB and 1 GiB (VGFS_BLOCK_CACHE_MB overrides): a fixed 128 MiB was too
-//small for a large game's update (its patch blocks decompressed again and again once they passed it) on a machine
-//with memory to spare, and the same on a Deck and on a 64 GB desktop.
+//A 32nd of the memory this process may use (UsableMemory: the machine's, or its cgroup's), between 128 MiB and 1 GiB
+//(VGFS_BLOCK_CACHE_MB overrides): a fixed 128 MiB was too small for a large game's update (its patch blocks
+//decompressed again and again once they passed it) on a machine with memory to spare, and the same on a Deck and on a
+//64 GB desktop; a 32nd of the machine's took 1 GiB of a storage job's 8 GB scope.
 size_t DefaultBudget()
 {
     if (const char *E = std::getenv("VGFS_BLOCK_CACHE_MB"); E && *E)
         if (const long long Mb = std::atoll(E); Mb > 0) return (size_t)Mb << 20;
-    uint64_t Ram = 0;
-#ifdef _WIN32
-    MEMORYSTATUSEX M{}; M.dwLength = sizeof M;
-    if (GlobalMemoryStatusEx(&M)) Ram = M.ullTotalPhys;
-#else
-    const long Pages = sysconf(_SC_PHYS_PAGES), Page = sysconf(_SC_PAGE_SIZE);
-    if (Pages > 0 && Page > 0) Ram = (uint64_t)Pages * (uint64_t)Page;
-#endif
-    return (size_t)std::clamp<uint64_t>(Ram / 32, 128ull << 20, 1ull << 30);
+    return (size_t)std::clamp<uint64_t>(UsableMemory() / 32, 128ull << 20, 1ull << 30);
 }
 
 //A block being decompressed: every other reader of it waits for this one, instead of decompressing it again.

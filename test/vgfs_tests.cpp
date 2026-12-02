@@ -17,6 +17,7 @@
 #include "ziplayer.h"
 #include "zipscan.h"
 #include "vgdelta.h"
+#include "memlimit.h"
 #include "bytesource.h"
 #include "deflatelayer.h"
 #include "coding.h"
@@ -2678,20 +2679,46 @@ TEST(the_block_cache_keeps_within_its_budget) {
     CHECK(vgdelta::CachedBlockBytes() >= vgdelta::CachedBlockBudget() - Block);
 }
 
-// The budget is the machine's to set: a 32nd of its memory, never under 128 MiB nor over 1 GiB (a fixed 128 MiB thrashed
-// on a large game's update on any machine). Teeth: a fixed budget (the bounds or the scale broken).
+// The budget is the memory's to set: a 32nd of what the process may use, never under 128 MiB nor over 1 GiB (a fixed
+// 128 MiB thrashed on a large game's update on any machine). Teeth: a fixed budget (the bounds or the scale broken).
 TEST(the_block_budget_follows_the_machines_memory) {
     const size_t B = vgdelta::DefaultCachedBlockBudget();
     CHECK(B >= (128u << 20) && B <= (1u << 30));
-    const long Pages = sysconf(_SC_PHYS_PAGES), Page = sysconf(_SC_PAGE_SIZE);
-    const uint64_t Ram = (uint64_t)Pages * (uint64_t)Page;
-    CHECK_EQ((uint64_t)B, std::clamp<uint64_t>(Ram / 32, 128ull << 20, 1ull << 30));
+    CHECK_EQ((uint64_t)B, std::clamp<uint64_t>(UsableMemory() / 32, 128ull << 20, 1ull << 30));
+    ::setenv("VGFS_MEMORY_MB", "12288", 1);                          // (neither this machine's nor a scope's 8 GB)
+    CHECK_EQ(vgdelta::DefaultCachedBlockBudget(), (size_t)384 << 20);
+    SetZipIndexBudget(0); CHECK_EQ(ZipIndexBudget(), (size_t)96 << 20);
+    ::unsetenv("VGFS_MEMORY_MB");
     ::setenv("VGFS_BLOCK_CACHE_MB", "300", 1);
     CHECK_EQ(vgdelta::DefaultCachedBlockBudget(), (size_t)300 << 20);
     vgdelta::ShareCachedBlockBudget(2);                              // one told how much to keep keeps it whole
     CHECK_EQ(vgdelta::CachedBlockBudget(), (size_t)300 << 20);
     ::unsetenv("VGFS_BLOCK_CACHE_MB");
     vgdelta::SetCachedBlockBudget(0);
+}
+
+// The memory a budget scales with is the machine's, or the cgroup's that caps the process (memory.max / memory.high of
+// its cgroup or one above it, the smallest): a storage job in an 8 GB scope on a 32 GB machine sized its caches by 32
+// GB and filled the scope (Subnautica, 12-02). Read independently here from /proc/self/cgroup and /sys/fs/cgroup.
+// Teeth: the machine's memory alone (UsableMemory ignoring the cgroup), when the tests run in a capped scope (as they
+// do: systemd-run -p MemoryMax=8G).
+TEST(the_memory_budgets_scale_with_is_the_cgroups_when_it_caps_the_process) {
+    const long Pages = sysconf(_SC_PHYS_PAGES), Page = sysconf(_SC_PAGE_SIZE);
+    uint64_t Want = (uint64_t)Pages * (uint64_t)Page;
+    std::string Rel;
+    { std::ifstream C("/proc/self/cgroup"); std::string L; while (std::getline(C, L)) if (L.rfind("0::", 0) == 0) Rel = L.substr(3); }
+    for (std::string R = Rel; !R.empty();)
+    {
+        for (const char *F : { "/memory.max", "/memory.high" })
+        {
+            std::ifstream X("/sys/fs/cgroup" + (R == "/" ? std::string() : R) + F); std::string V;
+            if (X >> V && V != "max") Want = std::min<uint64_t>(Want, std::stoull(V));
+        }
+        if (R == "/") break;
+        const size_t S = R.rfind('/'); R = S == 0 ? std::string("/") : R.substr(0, S);
+    }
+    CHECK_EQ(UsableMemory(), Want);
+    std::printf("    (usable memory %llu MiB, cgroup %s)\n", (unsigned long long)(Want >> 20), Rel.c_str());
 }
 
 // The mounts of one launch (a runner build, the game) share one budget: each took the machine's 32nd, so a launch held

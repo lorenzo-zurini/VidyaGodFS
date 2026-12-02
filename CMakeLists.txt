@@ -42,6 +42,7 @@ set(VGFS_CORE_SRC
     src/overlay.cpp
     src/vfsops.cpp
     src/vgdelta.cpp
+    src/memlimit.cpp
     src/deflatelayer.cpp
     src/coding.cpp
     src/codingtext.cpp
