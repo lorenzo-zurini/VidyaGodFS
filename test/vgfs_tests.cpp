@@ -3551,6 +3551,121 @@ TEST(uepak_plugin_lists_and_codes_archives_through_the_host) {
     }
 }
 
+// The console plugins through the host (src/plugins/vgseg.c and dcx.c, binder.c, …; their own tests:
+// test/plugins/test_dcx.c, test_binder.c, …): a DCX (DFLT: a zlib stream at level 9) around a BND3 lists one member,
+// "data", the BND3's bytes in its content; the BND3 lists its two files by path; a BXF data file lists its files through
+// its header file given as a side input; CodedSource makes each again bit for bit from content + record (with the side
+// for BXF), and the DCX's record keeps the zlib family's setting, not its stream.
+namespace {
+std::vector<uint8_t> consoleBnd3(const std::vector<std::pair<std::string, std::string>> &Files) {
+    std::vector<uint8_t> B;
+    auto U32 = [&](uint32_t V) { for (int i = 3; i >= 0; --i) B.push_back(uint8_t(V >> (8 * i))); };
+    auto Put32 = [&](size_t At, uint32_t V) { for (int i = 0; i < 4; ++i) B[At + i] = uint8_t(V >> (24 - 8 * i)); };
+    const std::string Head = "BND307D7R6";
+    B.insert(B.end(), Head.begin(), Head.end()); B.push_back(0); B.push_back(0);
+    B.push_back(0x2E); B.push_back(1); B.push_back(1); B.push_back(0);
+    U32(uint32_t(Files.size())); U32(0); U32(0); U32(0);
+    const size_t Ent = B.size();
+    B.resize(B.size() + 24 * Files.size(), 0);
+    std::vector<size_t> NameAt;
+    for (auto &F : Files) { NameAt.push_back(B.size()); B.insert(B.end(), F.first.begin(), F.first.end()); B.push_back(0); }
+    for (size_t i = 0; i < Files.size(); ++i) {
+        while (B.size() % 16) B.push_back(0);
+        const size_t At = B.size(), E = Ent + 24 * i;
+        B.insert(B.end(), Files[i].second.begin(), Files[i].second.end());
+        B[E] = 0x40;
+        Put32(E + 4, uint32_t(Files[i].second.size())); Put32(E + 8, uint32_t(At)); Put32(E + 12, uint32_t(100 + i));
+        Put32(E + 16, uint32_t(NameAt[i])); Put32(E + 20, uint32_t(Files[i].second.size()));
+    }
+    return B;
+}
+
+std::vector<uint8_t> consoleDcx(const std::vector<uint8_t> &Data) {
+    std::vector<uint8_t> B;
+    auto U32 = [&](uint32_t V) { for (int i = 3; i >= 0; --i) B.push_back(uint8_t(V >> (8 * i))); };
+    auto Str = [&](const char *S, size_t N) { B.insert(B.end(), S, S + N); };
+    uLongf N = compressBound(uLong(Data.size()));
+    std::vector<uint8_t> Z(N);
+    compress2(Z.data(), &N, Data.data(), uLong(Data.size()), 9);
+    Str("DCX\0", 4); U32(0x10000); U32(0x18); U32(0x24); U32(0x44); U32(0x4C);
+    Str("DCS\0", 4); U32(uint32_t(Data.size())); U32(uint32_t(N));
+    Str("DCP\0DFLT", 8); U32(0x20); U32(0x09000000); U32(0); U32(0); U32(0); U32(0x00010100);
+    Str("DCA\0", 4); U32(8);
+    B.insert(B.end(), Z.begin(), Z.begin() + long(N));
+    return B;
+}
+
+bool consoleRoundTrip(const vg_plugin &P, const std::vector<uint8_t> &A, std::vector<uint8_t> &Content, std::vector<uint8_t> &Record,
+                      const std::vector<uint8_t> *Side) {
+    struct W { std::vector<uint8_t> *B; static int Put(void *Ctx, const void *Bytes, size_t Len) { auto *w = static_cast<W *>(Ctx); w->B->insert(w->B->end(), (const uint8_t *)Bytes, (const uint8_t *)Bytes + Len); return VG_OK; } };
+    Content.clear(); Record.clear();
+    W Cw{ &Content }, Rw{ &Record }; vg_writer CW{ &Cw, W::Put }, RW{ &Rw, W::Put };
+    auto ReadVec = [](void *C, uint64_t At, void *Buf, size_t N) { std::memcpy(Buf, static_cast<std::vector<uint8_t> *>(C)->data() + At, N); return VG_OK; };
+    vg_reader Rd{ const_cast<std::vector<uint8_t> *>(&A), A.size(), ReadVec };
+    char E[512] = "";
+    std::vector<std::shared_ptr<ByteSource>> Sides;
+    if (Side) {
+        vg_reader Sr{ const_cast<std::vector<uint8_t> *>(Side), Side->size(), ReadVec };
+        if (P.decode_sides(&Rd, &Sr, &CW, &RW, E, sizeof E) != VG_OK) { std::cerr << "  decode: " << E << "\n"; return false; }
+        Sides.push_back(std::make_shared<MemByteSource>(*Side));
+    } else if (P.decode(&Rd, &CW, &RW, E, sizeof E) != VG_OK) { std::cerr << "  decode: " << E << "\n"; return false; }
+    std::string Err;
+    auto Out = plugins::CodedSource(P, std::make_shared<MemByteSource>(Content), std::make_shared<MemByteSource>(Record), Err, Sides);
+    if (!Out) { std::cerr << "  CodedSource: " << Err << "\n"; return false; }
+    if (Out->size() != A.size()) return false;
+    std::vector<uint8_t> Got(A.size());
+    for (size_t At = 0; At < A.size(); At += 997)
+        if (!Out->preadAll(Got.data() + At, std::min<size_t>(997, A.size() - At), At)) return false;
+    return Got == A;
+}
+} // namespace
+
+TEST(console_plugins_list_and_code_a_dcx_binder_and_split_binder_through_the_host) {
+    const vg_plugin *Dcx = plugins::Find("DCX", 1), *Bnd = plugins::Find("BND", 1), *Bxf = plugins::Find("BXF", 1);
+    CHECK(Dcx != nullptr && Bnd != nullptr && Bxf != nullptr);
+    if (!Dcx || !Bnd || !Bxf) return;
+    std::string Flver, Tpf;
+    std::mt19937 R(11);
+    for (int i = 0; i < 50000; ++i) Flver += char(i % 4 ? "the old hunters "[i % 16] : char(R() & 0xFF));
+    for (int i = 0; i < 3001; ++i) Tpf += char(R() & 0xFF);
+    const std::vector<std::pair<std::string, std::string>> Files = { { "N:\\DemonsSoul\\data\\obj\\o0020.flver", Flver }, { "N:\\DemonsSoul\\data\\obj\\o0020.tpf", Tpf } };
+    const std::vector<uint8_t> Bnd3 = consoleBnd3(Files), Dc = consoleDcx(Bnd3);
+    std::vector<plugins::Member> Ms; std::string Err;
+    CHECK(plugins::List(*Dcx, *std::make_shared<MemByteSource>(Dc), Ms, Err));
+    CHECK(Ms.size() == 1 && Ms[0].path == "data" && Ms[0].where == VG_IN_CONTENT && Ms[0].size == Bnd3.size());
+    std::vector<uint8_t> C, Rec;
+    CHECK(consoleRoundTrip(*Dcx, Dc, C, Rec, nullptr));
+    CHECK(C == Bnd3);
+    CHECK(Rec.size() < 400);                       //the zlib family's setting, the header and the trailer: no stream
+    //the binder inside: its files by path, their bytes in its content
+    Ms.clear();
+    CHECK(plugins::List(*Bnd, *std::make_shared<MemByteSource>(Bnd3), Ms, Err));
+    std::vector<uint8_t> BC, BR;
+    CHECK(consoleRoundTrip(*Bnd, Bnd3, BC, BR, nullptr));
+    size_t Found = 0;
+    for (auto &M : Ms) for (auto &F : Files) {
+        std::string Path = F.first;
+        std::replace(Path.begin(), Path.end(), '\\', '/');
+        if (M.path == Path && M.extents.size() == 1 && M.extents[0].at + M.size <= BC.size() &&
+            std::memcmp(BC.data() + M.extents[0].at, F.second.data(), F.second.size()) == 0) ++Found;
+    }
+    CHECK_EQ(Found, Files.size());
+    //the split binder: the same headers as a BHF3, the data as a BDF3 (16-byte header), the header file a side input
+    std::vector<uint8_t> Bhf(Bnd3.begin(), Bnd3.end()), Bdf;
+    std::memcpy(Bhf.data(), "BHF3", 4);
+    const std::string BdfHead = std::string("BDF307D7R6") + std::string(6, '\0');
+    Bdf.insert(Bdf.end(), BdfHead.begin(), BdfHead.end());
+    Bdf.resize(Bnd3.size());
+    for (size_t i = 16; i < Bnd3.size(); ++i) Bdf[i] = Bnd3[i];      //the data at the same offsets
+    Ms.clear();
+    CHECK(plugins::List(*Bxf, *std::make_shared<MemByteSource>(Bdf), Ms, Err, { std::make_shared<MemByteSource>(Bhf) }));
+    CHECK(Ms.size() >= 2);
+    CHECK(!plugins::List(*Bxf, *std::make_shared<MemByteSource>(Bdf), Ms, Err));   //without its side input: refused
+    std::vector<uint8_t> XC, XR;
+    CHECK(consoleRoundTrip(*Bxf, Bdf, XC, XR, &Bhf));
+    CHECK(XC == BC);                                //the same files, the same content
+}
+
 // KEEP-subtree durability: MODIFYING a file that exists only in a LOWER layer, under an rw-passthrough
 // subtree, must copy up INTO the passthrough source (durable) — not the ephemeral writelayer. This was
 // the "seeded config never persists the game's changes" hole: creates went durable, edits vanished.

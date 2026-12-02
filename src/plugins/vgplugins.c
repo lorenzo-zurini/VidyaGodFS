@@ -33,16 +33,30 @@ extern const vg_plugin vg_plugin_uepak;
 extern const vg_plugin vg_plugin_xdvdfs;
 extern const vg_plugin vg_plugin_zip;
 extern const vg_plugin vg_plugin_zip2;
+extern const vg_plugin vg_plugin_bnd;
+extern const vg_plugin vg_plugin_bxf;
+extern const vg_plugin vg_plugin_dcx;
+extern const vg_plugin vg_plugin_pfs0;
+extern const vg_plugin vg_plugin_psarc;
+extern const vg_plugin vg_plugin_rarc;
+extern const vg_plugin vg_plugin_rcf;
+extern const vg_plugin vg_plugin_sarc;
+extern const vg_plugin vg_plugin_tpf;
+extern const vg_plugin vg_plugin_tvpk;
+extern const vg_plugin vg_plugin_yaz0;
 
 const vg_plugin *const vg_plugins[] = {
     &vg_plugin_afs,
+    &vg_plugin_bnd,
     &vg_plugin_bsa,
+    &vg_plugin_bxf,
     &vg_plugin_cab,
     &vg_plugin_cab2,
     &vg_plugin_cdsector,
     &vg_plugin_cdsector2,
     &vg_plugin_cfb,
     &vg_plugin_chromepak,
+    &vg_plugin_dcx,
     &vg_plugin_dgo,
     &vg_plugin_dk2wad,
     &vg_plugin_fsb,
@@ -56,13 +70,21 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_iso9660v3,
     &vg_plugin_iso9660v4,
     &vg_plugin_ozlb,
+    &vg_plugin_pfs0,
+    &vg_plugin_psarc,
+    &vg_plugin_rarc,
+    &vg_plugin_rcf,
     &vg_plugin_rff,
+    &vg_plugin_sarc,
     &vg_plugin_tentonspak,
+    &vg_plugin_tpf,
+    &vg_plugin_tvpk,
     &vg_plugin_uepak,
     &vg_plugin_unityfs,
     &vg_plugin_unitysf,
     &vg_plugin_wad,
     &vg_plugin_xdvdfs,
+    &vg_plugin_yaz0,
     &vg_plugin_zip,
     &vg_plugin_zip2,
     NULL
