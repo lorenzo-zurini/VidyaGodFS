@@ -97,8 +97,22 @@ add_library(vgfs_bz108 STATIC third_party/bzip2108/vg_blocksort.c third_party/bz
             third_party/bzip2108/vg_bzlib.c third_party/bzip2108/vg_error.c)
 set_target_properties(vgfs_bz108 PROPERTIES C_STANDARD 99 POSITION_INDEPENDENT_CODE ON)
 target_compile_options(vgfs_bz108 PRIVATE -O2 -w)
+# XZ makes .xz blocks' LZMA2 data again with liblzma 5.4.5 (third_party/xz545: the raw LZMA2 encoder and decoder,
+# unchanged, public domain), its symbols renamed (xz545_names.h) so that it links beside the system's liblzma
+set(VGFS_XZ545 common filter_common filter_encoder filter_decoder easy_preset vli_size vli_encoder vli_decoder lz_encoder
+    lz_encoder_mf lz_decoder lzma_encoder lzma_encoder_optimum_fast lzma_encoder_optimum_normal lzma_encoder_presets lzma2_encoder
+    lzma_decoder lzma2_decoder fastpos_table price_table crc32_table crc32_fast)
+list(TRANSFORM VGFS_XZ545 PREPEND third_party/xz545/vg_)
+list(TRANSFORM VGFS_XZ545 APPEND .c)
+add_library(vgfs_xz545 STATIC ${VGFS_XZ545})
+set_target_properties(vgfs_xz545 PROPERTIES C_STANDARD 99 POSITION_INDEPENDENT_CODE ON)
+target_compile_definitions(vgfs_xz545 PRIVATE HAVE_CONFIG_H)
+target_include_directories(vgfs_xz545 PRIVATE third_party/xz545 third_party/xz545/api third_party/xz545/common third_party/xz545/check
+                           third_party/xz545/lz third_party/xz545/lzma third_party/xz545/rangecoder third_party/xz545/tuklib
+                           third_party/xz545/simple third_party/xz545/delta)
+target_compile_options(vgfs_xz545 PRIVATE -O2 -w)
 target_include_directories(vgfs_plugins PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
-target_link_libraries(vgfs_plugins PUBLIC vgfs_lzxmakecab vgfs_lzma920 vgfs_lz4r131 vgfs_lz4v194 vgfs_bz108 ZLIB::ZLIB)
+target_link_libraries(vgfs_plugins PUBLIC vgfs_lzxmakecab vgfs_lzma920 vgfs_lz4r131 vgfs_lz4v194 vgfs_bz108 vgfs_xz545 ZLIB::ZLIB)
 if(VGFS_SANITIZE)
     target_compile_options(vgfs_plugins PRIVATE -fsanitize=address,undefined -fno-omit-frame-pointer)
     target_link_options(vgfs_plugins PUBLIC -fsanitize=address,undefined)
@@ -251,6 +265,9 @@ if(VGFS_BUILD_TESTS)
         if(N STREQUAL "unity" OR N STREQUAL "bzip2")   # LZ4HC blocks with the plugins' own lz4 1.9.4 ("lz4v194/lz4hc.h"),
             # bzip2 streams with their own bzip2 1.0.8 ("bzip2108/bzlib.h")
             target_include_directories(vgfs_ptest_${N} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+        endif()
+        if(N STREQUAL "xz")   # it makes .xz files with the system's liblzma
+            target_link_libraries(vgfs_ptest_${N} PRIVATE PkgConfig::TEST_LZMA)
         endif()
         target_compile_definitions(vgfs_ptest_${N} PRIVATE VGFS_TEST_DATA="${CMAKE_CURRENT_SOURCE_DIR}/test/data")
         target_compile_options(vgfs_ptest_${N} PRIVATE -O1 -g -Wall -Wextra)

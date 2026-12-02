@@ -1,0 +1,274 @@
+/* test_xz.c - the XZ plugin, version 1: .xz files made here with the system's liblzma (one block at presets 1, 6 and 6e,
+ * single-threaded; several blocks with their sizes in their headers, as xz -T makes them; an empty file; several streams
+ * with stream padding; junk after the last stream; a block of a setting no preset is (kept raw)) decode to their bytes and
+ * are made again bit for bit from content + record, at any offset. A block with another filter is refused; damaged files
+ * and records are refused or read without a crash.
+ *
+ * Extra arguments are real .xz files to round-trip too (read only): their blocks, how many were made again, the record
+ * size and speeds are printed.
+ */
+#include "psimple.h"
+
+#include <lzma.h>
+#include <time.h>
+
+static const vg_plugin *P;
+
+/* one stream of d[0, n): single-threaded at preset (| LZMA_PRESET_EXTREME), or with blocks of `block` bytes */
+static void xz_stream(ptest_buf *b, const unsigned char *d, size_t n, uint32_t preset, uint64_t block)
+{
+    lzma_stream z = LZMA_STREAM_INIT;
+    lzma_ret r;
+    if (block) {
+        lzma_mt mt;
+        memset(&mt, 0, sizeof mt);
+        mt.threads = 2;
+        mt.block_size = block;
+        mt.preset = preset;
+        mt.check = LZMA_CHECK_CRC64;
+        r = lzma_stream_encoder_mt(&z, &mt);
+    } else r = lzma_easy_encoder(&z, preset, LZMA_CHECK_CRC64);
+    CHECK(r == LZMA_OK);
+    unsigned char out[65536];
+    z.next_in = d;
+    z.avail_in = n;
+    do {
+        z.next_out = out;
+        z.avail_out = sizeof out;
+        r = lzma_code(&z, LZMA_FINISH);
+        b_put(b, out, sizeof out - z.avail_out);
+    } while (r == LZMA_OK);
+    CHECK(r == LZMA_STREAM_END);
+    lzma_end(&z);
+}
+
+/* a stream with custom LZMA2 options (a setting no preset has) */
+static void xz_custom(ptest_buf *b, const unsigned char *d, size_t n)
+{
+    lzma_options_lzma o;
+    lzma_lzma_preset(&o, 6);
+    o.nice_len = 100;
+    lzma_filter f[2] = { { LZMA_FILTER_LZMA2, &o }, { LZMA_VLI_UNKNOWN, NULL } };
+    lzma_stream z = LZMA_STREAM_INIT;
+    CHECK(lzma_stream_encoder(&z, f, LZMA_CHECK_CRC32) == LZMA_OK);
+    unsigned char out[65536];
+    z.next_in = d;
+    z.avail_in = n;
+    lzma_ret r;
+    do { z.next_out = out; z.avail_out = sizeof out; r = lzma_code(&z, LZMA_FINISH); b_put(b, out, sizeof out - z.avail_out); } while (r == LZMA_OK);
+    lzma_end(&z);
+}
+
+static void xz_bcj(ptest_buf *b, const unsigned char *d, size_t n)
+{
+    lzma_options_lzma o;
+    lzma_lzma_preset(&o, 6);
+    lzma_filter f[3] = { { LZMA_FILTER_X86, NULL }, { LZMA_FILTER_LZMA2, &o }, { LZMA_VLI_UNKNOWN, NULL } };
+    lzma_stream z = LZMA_STREAM_INIT;
+    CHECK(lzma_stream_encoder(&z, f, LZMA_CHECK_CRC64) == LZMA_OK);
+    unsigned char out[65536];
+    z.next_in = d;
+    z.avail_in = n;
+    lzma_ret r;
+    do { z.next_out = out; z.avail_out = sizeof out; r = lzma_code(&z, LZMA_FINISH); b_put(b, out, sizeof out - z.avail_out); } while (r == LZMA_OK);
+    lzma_end(&z);
+}
+
+/* the record's index, as xz.c writes it */
+typedef struct rstat { uint64_t units, made, raw, last_gap; } rstat;
+static int rv(const unsigned char *p, size_t n, size_t *i, uint64_t *v)
+{
+    *v = 0;
+    for (int s = 0; s < 64; s += 7) { if (*i >= n) return -1; unsigned c = p[(*i)++]; *v |= (uint64_t)(c & 127) << s; if (!(c & 128)) return 0; }
+    return -1;
+}
+static int record_stats(const ptest_buf *r, rstat *st)
+{
+    memset(st, 0, sizeof *st);
+    if (r->n < 40 || memcmp(r->p + r->n - 40, "VGXZREC1", 8) != 0) return -1;
+    const unsigned char *t = r->p + r->n - 40;
+    uint64_t ia = 0, in = 0;
+    for (int k = 0; k < 8; ++k) { ia |= (uint64_t)t[24 + k] << (8 * k); in |= (uint64_t)t[32 + k] << (8 * k); }
+    const unsigned char *x = r->p + ia;
+    size_t i = 0, n = (size_t)in;
+    if (rv(x, n, &i, &st->units)) return -1;
+    for (uint64_t u = 0; u < st->units; ++u) {
+        uint64_t gap, len, usize, made, preset, props, v;
+        if (rv(x, n, &i, &gap) || rv(x, n, &i, &len) || rv(x, n, &i, &usize) || rv(x, n, &i, &made) || rv(x, n, &i, &preset) || rv(x, n, &i, &props)) return -1;
+        if (!made) { ++st->raw; continue; }
+        ++st->made;
+        for (uint64_t k = 0; k < (len + (1u << 20) - 1) >> 20; ++k) if (rv(x, n, &i, &v)) return -1;
+    }
+    return rv(x, n, &i, &st->last_gap);
+}
+
+static int content_is(const ptest_buf *c, const unsigned char *d, size_t n) { return c->n == n && (n == 0 || memcmp(c->p, d, n) == 0); }
+
+static unsigned char *mixed(size_t n)
+{
+    unsigned char *d = malloc(n), *t = ps_bytes(n, 0);
+    for (size_t i = 0; i < n;) {
+        size_t k = 1 + (size_t)(ps_rnd() % 5000);
+        if (k > n - i) k = n - i;
+        int kind = (int)(ps_rnd() % 3);
+        if (kind == 0) memcpy(d + i, t + i, k);
+        else if (kind == 1) for (size_t j = 0; j < k; ++j) d[i + j] = (unsigned char)ps_rnd();
+        else memset(d + i, (int)(ps_rnd() & 255), k);
+        i += k;
+    }
+    free(t);
+    return d;
+}
+
+static void case_presets(void)
+{
+    size_t n = 600000;
+    unsigned char *d = mixed(n);
+    const uint32_t presets[4] = { 6, 6 | LZMA_PRESET_EXTREME, 1, 3 };
+    for (int k = 0; k < 4; ++k) {
+        ptest_buf b = { 0 }, c, r;
+        xz_stream(&b, d, n, presets[k], 0);
+        char label[32];
+        snprintf(label, sizeof label, "preset %u%s", presets[k] & 15, presets[k] & LZMA_PRESET_EXTREME ? "e" : "");
+        CHECK(ps_recognise(P, b.p, b.n) == 1);
+        CHECK(ps_round_trip(P, label, b.p, b.n, &c, &r, 40));
+        CHECK(content_is(&c, d, n));
+        rstat st;
+        CHECK(record_stats(&r, &st) == 0 && st.units == 1 && st.made == 1);
+        CHECK(r.n < 150);
+        if (k == 0) {
+            listing l;
+            char err[256];
+            CHECK(ps_list(P, b.p, b.n, &l, err) == VG_OK && l.n == 1 && ps_member_is(&l, "data", c.p, d, n));
+            ps_free_listing(&l);
+            ps_hostile_record(P, &c, &r, b.n, r.n, 200);
+        }
+        free(c.p); free(r.p); free(b.p);
+    }
+    free(d);
+}
+
+static void case_blocks(void)
+{
+    size_t n = 1300000;
+    unsigned char *d = mixed(n);
+    ptest_buf b = { 0 }, c, r;
+    xz_stream(&b, d, n, 6, 250000);
+    CHECK(ps_round_trip(P, "blocks", b.p, b.n, &c, &r, 80));
+    CHECK(content_is(&c, d, n));
+    rstat st;
+    CHECK(record_stats(&r, &st) == 0 && st.units == 6 && st.made == 6);
+    free(c.p); free(r.p);
+    /* streams back to back, padding between, an empty stream, junk after the last */
+    ptest_buf want = { 0 };
+    b.n = 0;
+    xz_stream(&b, d, 200000, 6, 0); b_put(&want, d, 200000);
+    b_zeros(&b, 8);
+    xz_stream(&b, d, 0, 6, 0);
+    xz_stream(&b, d + 200000, 300000, 2, 100000); b_put(&want, d + 200000, 300000);
+    b_put(&b, "not an xz stream", 16);
+    CHECK(ps_round_trip(P, "streams", b.p, b.n, &c, &r, 80));
+    CHECK(content_is(&c, want.p, want.n));
+    CHECK(record_stats(&r, &st) == 0 && st.units == 4 && st.made == 4);
+    free(c.p); free(r.p);
+    ps_hostile_container(P, b.p, b.n, b.n, 40);
+    free(want.p); free(b.p); free(d);
+}
+
+static void case_raw_refused(void)
+{
+    size_t n = 200000;
+    unsigned char *d = mixed(n);
+    ptest_buf b = { 0 }, c, r;
+    xz_custom(&b, d, n);
+    CHECK(ps_round_trip(P, "custom", b.p, b.n, &c, &r, 40));
+    CHECK(content_is(&c, d, n));
+    rstat st;
+    CHECK(record_stats(&r, &st) == 0 && st.units == 1 && st.raw == 1 && r.n > b.n);
+    free(c.p); free(r.p);
+    /* an empty file: no block */
+    b.n = 0;
+    xz_stream(&b, d, 0, 6, 0);
+    CHECK(ps_round_trip(P, "empty", b.p, b.n, &c, &r, 5));
+    CHECK(c.n == 0 && record_stats(&r, &st) == 0 && st.units == 0);
+    free(c.p); free(r.p);
+    char err[256] = "";
+    b.n = 0;
+    xz_bcj(&b, d, n);
+    CHECK(ps_decode(P, b.p, b.n, &c, &r, err) == VG_ERR && strstr(err, "LZMA2 alone"));
+    free(c.p); free(r.p);
+    b.n = 0;
+    xz_stream(&b, d, n, 6, 0);
+    CHECK(ps_decode(P, b.p, b.n - 30, &c, &r, err) == VG_ERR);
+    free(c.p); free(r.p);
+    unsigned char *x = malloc(b.n);
+    memcpy(x, b.p, b.n);
+    x[7] ^= 1;   /* the header's CRC no longer holds */
+    CHECK(ps_recognise(P, x, b.n) == 0);
+    memcpy(x, b.p, b.n);
+    x[b.n / 2] ^= 0x55;
+    CHECK(ps_decode(P, x, b.n, &c, &r, err) == VG_ERR);
+    free(c.p); free(r.p);
+    CHECK(ps_round_trip(P, "refused", b.p, b.n, &c, &r, 5));
+    ptest_mem cm, rm;
+    vg_reader cr = ptest_reader(&cm, c.p, c.n - 1), rr = ptest_reader(&rm, r.p, r.n);
+    CHECK(P->encoder_open(&cr, &rr, err, sizeof err) == NULL && strstr(err, "content"));
+    /* a segment CRC that is not the data's: the encoder refuses the bytes, never gives others */
+    cr = ptest_reader(&cm, c.p, c.n);
+    c.p[c.n / 2] ^= 1;
+    void *e = P->encoder_open(&cr, &rr, err, sizeof err);
+    unsigned char *o = malloc(b.n);
+    CHECK(e && P->encode(e, 0, o, b.n, err, sizeof err) == VG_ERR && strstr(err, "not made again"));
+    if (e) P->encoder_close(e);
+    free(o);
+    free(c.p); free(r.p);
+    ps_hostile_container(P, b.p, b.n, 200, 40);
+    free(x); free(b.p); free(d);
+}
+
+static double now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (double)t.tv_sec + t.tv_nsec / 1e9; }
+
+static void real_xz(const char *path)
+{
+    size_t n;
+    unsigned char *a = ptest_slurp(path, &n);
+    if (!a) { fprintf(stderr, "  %s: does not read\n", path); CHECK(0); return; }
+    ptest_buf c, r;
+    char err[512] = "";
+    double t0 = now();
+    int ok = ps_decode(P, a, n, &c, &r, err) == VG_OK;
+    double t1 = now();
+    CHECK(ok);
+    if (!ok) { fprintf(stderr, "  %s: decode: %s\n", path, err); free(a); free(c.p); free(r.p); return; }
+    ptest_mem cm, rm;
+    vg_reader cr = ptest_reader(&cm, c.p, c.n), rr = ptest_reader(&rm, r.p, r.n);
+    void *e = P->encoder_open(&cr, &rr, err, sizeof err);
+    unsigned char *o = malloc(n ? n : 1);
+    int same = e && P->encode(e, 0, o, n, err, sizeof err) == VG_OK && memcmp(o, a, n) == 0;
+    double t2 = now();
+    CHECK(same);
+    if (!same) fprintf(stderr, "  %s: %s\n", path, err);
+    if (e) P->encoder_close(e);
+    rstat st;
+    record_stats(&r, &st);
+    fprintf(stderr, "  %s: %s, %zu bytes, %llu blocks (%llu made, %llu raw); content %zu, record %zu (%.3f%%); decode %.2f MB/s, rebuild %.2f MB/s\n",
+            path, same ? "BIT-EXACT" : "DIFFERS", n, (unsigned long long)st.units, (unsigned long long)st.made, (unsigned long long)st.raw,
+            c.n, r.n, 100.0 * (double)r.n / (double)n, n / 1e6 / (t1 - t0), n / 1e6 / (t2 - t1));
+    free(o); free(c.p); free(r.p); free(a);
+}
+
+int main(int argc, char **argv)
+{
+    P = vg_plugin_find("XZ", 1);
+    CHECK(P != NULL);
+    if (!P) return PTEST_DONE();
+    CHECK(P->nsides == 0 && P->decode && P->encoder_open);
+    if (argc > 1) { for (int i = 1; i < argc; ++i) real_xz(argv[i]); return PTEST_DONE(); }
+    fprintf(stderr, "one block, presets\n");
+    case_presets();
+    fprintf(stderr, "blocks, streams\n");
+    case_blocks();
+    fprintf(stderr, "raw, empty, refused\n");
+    case_raw_refused();
+    return PTEST_DONE();
+}
