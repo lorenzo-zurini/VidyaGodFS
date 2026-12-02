@@ -452,6 +452,7 @@ int sr_enc_read(sr_enc *e, uint64_t at, void *buf, size_t n, char *err, size_t e
         }
         if (lo >= e->L.ns) { sr_seterr(err, errlen, "%s: no segment at byte %llu", e->P->tag, (unsigned long long)at); return VG_ERR; }
         const sr_seg *g = &e->L.s[lo];
+        if (at < g->at || at - g->at >= g->n) { sr_seterr(err, errlen, "%s: no segment holds byte %llu", e->P->tag, (unsigned long long)at); return VG_ERR; }
         uint64_t off = at - g->at;
         size_t k = g->n - off < n ? (size_t)(g->n - off) : n;
         int rc = VG_OK;
