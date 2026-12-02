@@ -3545,6 +3545,79 @@ TEST(stream_plugins_gzip_then_tar_through_the_host) {
 }
 
 // ==========================================================================
+// BZIP2 2 through the host (src/plugins/bzip2.c, src/plugins/bzmodel.c; their own tests: test/plugins/test_bzip2.c): a
+// stream whose blocks bzip2 1.0.8 made, but whose first block ends where bzip2 never ends one (two streams' blocks put
+// in one, as an encoder that cuts blocks its own way does). BZIP2 1 keeps it raw; BZIP2 2 keeps each block as the
+// model's few bytes, and CodedSource makes the stream again bit for bit from content + record, read in odd pieces.
+// ==========================================================================
+extern "C" int vgbz108_BZ2_bzBuffToBuffCompress(char *, unsigned *, char *, unsigned, int, int, int);
+extern "C" int vgbz108_BZ2_bzBuffToBuffDecompress(char *, unsigned *, char *, unsigned, int, int);
+TEST(bzip2_model_through_the_host) {
+    const vg_plugin *B1 = plugins::Find("BZIP2", 1), *B2 = plugins::Find("BZIP2", 2);
+    CHECK(B1 != nullptr && B2 != nullptr);
+    if (!B1 || !B2) return;
+    auto Bit = [](const std::vector<uint8_t> &V, uint64_t P) { return (V[P >> 3] >> (7 - (P & 7))) & 1; };
+    auto Bits = [&](const std::vector<uint8_t> &V, uint64_t P, unsigned N) { uint64_t X = 0; for (unsigned i = 0; i < N; ++i) X = X << 1 | Bit(V, P + i); return X; };
+    //a one-block stream of bzip2 1.0.8's: its block's bits (after "BZh9", before the end marker) and its CRC
+    auto Block = [&](const std::string &Text, std::vector<int> &Out, uint32_t &Crc) {
+        std::vector<char> Z(Text.size() + Text.size() / 100 + 1200);
+        unsigned Zn = unsigned(Z.size());
+        CHECK(vgbz108_BZ2_bzBuffToBuffCompress(Z.data(), &Zn, const_cast<char *>(Text.data()), unsigned(Text.size()), 9, 0, 30) == 0);
+        std::vector<uint8_t> S(Z.begin(), Z.begin() + Zn);
+        for (unsigned Pad = 0; Pad < 8; ++Pad) {
+            const uint64_t End = uint64_t(S.size()) * 8 - Pad - 80;
+            if (Bits(S, End, 48) == 0x177245385090ull) {
+                for (uint64_t P = 32; P < End; ++P) Out.push_back(Bit(S, P));
+                Crc = uint32_t(Bits(S, End + 48, 32));
+                return;
+            }
+        }
+        CHECK(false);
+    };
+    std::string X, Y;
+    for (int i = 0; i < 2500; ++i) X += "row " + std::to_string(i * 7919 % 10007) + " of the first part\n";
+    for (int i = 0; i < 3000; ++i) Y += "line " + std::to_string(i * 104729 % 99991) + ", the second\n";
+    std::vector<int> Bs;
+    uint32_t C1 = 0, C2 = 0;
+    Block(X, Bs, C1);
+    Block(Y, Bs, C2);
+    const uint32_t Comb = ((C1 << 1) | (C1 >> 31)) ^ C2;
+    for (int i = 47; i >= 0; --i) Bs.push_back(int((0x177245385090ull >> i) & 1));
+    for (int i = 31; i >= 0; --i) Bs.push_back(int((Comb >> i) & 1));
+    while (Bs.size() % 8) Bs.push_back(0);
+    std::vector<uint8_t> A = { 'B', 'Z', 'h', '9' };
+    for (size_t i = 0; i < Bs.size(); i += 8) { uint8_t V = 0; for (int k = 0; k < 8; ++k) V = uint8_t(V << 1 | Bs[i + k]); A.push_back(V); }
+    const std::string Want = X + Y;
+    std::vector<char> Back(Want.size() + 16);
+    unsigned Bn = unsigned(Back.size());
+    CHECK(vgbz108_BZ2_bzBuffToBuffDecompress(Back.data(), &Bn, reinterpret_cast<char *>(A.data()), unsigned(A.size()), 0, 0) == 0 &&
+          Bn == Want.size() && std::memcmp(Back.data(), Want.data(), Bn) == 0);
+    struct W { std::vector<uint8_t> B; static int Put(void *Ctx, const void *Bytes, size_t Len) { auto *w = static_cast<W *>(Ctx); w->B.insert(w->B.end(), (const uint8_t *)Bytes, (const uint8_t *)Bytes + Len); return VG_OK; } };
+    vg_reader Rd{ &A, A.size(), [](void *C, uint64_t At, void *Buf, size_t N) { std::memcpy(Buf, static_cast<std::vector<uint8_t> *>(C)->data() + At, N); return VG_OK; } };
+    char E[512] = "";
+    W C1w, R1w;
+    vg_writer CW1{ &C1w, W::Put }, RW1{ &R1w, W::Put };
+    CHECK(B1->decode(&Rd, &CW1, &RW1, E, sizeof E) == VG_OK && R1w.B.size() >= A.size());   //version 1: raw
+    W Cw, Rw;
+    vg_writer CW{ &Cw, W::Put }, RW{ &Rw, W::Put };
+    CHECK(B2->decode(&Rd, &CW, &RW, E, sizeof E) == VG_OK);
+    if (E[0]) std::cerr << "  decode: " << E << "\n";
+    CHECK(Cw.B.size() == Want.size() && std::memcmp(Cw.B.data(), Want.data(), Want.size()) == 0);
+    std::cerr << "  BZIP2 2: record " << Rw.B.size() << " bytes for a stream of " << A.size() << "\n";
+    CHECK(Rw.B.size() < 160 && Rw.B.size() * 50 < A.size());   //two blocks' sizes and CRCs, two bodies of a few bytes: no bit of either block
+    std::string Err;
+    auto Out = plugins::CodedSource(*B2, std::make_shared<MemByteSource>(Cw.B), std::make_shared<MemByteSource>(Rw.B), Err);
+    CHECK(Out != nullptr);
+    if (Out) {
+        CHECK_EQ(Out->size(), uint64_t(A.size()));
+        std::vector<uint8_t> Got(A.size());
+        bool Ok = true;
+        for (size_t At = 0; At < A.size() && Ok; At += 777) Ok = Out->preadAll(Got.data() + At, std::min<size_t>(777, A.size() - At), At);
+        CHECK(Ok && Got == A);
+    }
+}
+
+// ==========================================================================
 // The UEPAK plugin through the host (src/plugins/pak.c; its own tests: test/plugins/test_pak.c): an Unreal Engine 4
 // pak of version 3 as Little Nightmares ships it (stored entries, each aligned to 2048 bytes with zeros) and one of
 // version 8 with zlib blocks list their members as ranges of the content, and CodedSource makes each archive again bit

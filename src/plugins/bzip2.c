@@ -1,5 +1,5 @@
-/* bzip2.c - the BZIP2 format plugin, version 1 (vgplugin.h): bzip2 files, one stream or several back to back (pbzip2's),
- * their content the decoded bytes of all of them as one file ("data"). It reads no side inputs.
+/* bzip2.c - the BZIP2 format plugin, versions 1 and 2 (vgplugin.h): bzip2 files, one stream or several back to back
+ * (pbzip2's), their content the decoded bytes of all of them as one file ("data"). It reads no side inputs.
  *
  * THE FORMAT. A stream is "BZh" and its block size (a digit, 1 to 9: hundreds of kB), then BLOCKS, each a bit string that
  * begins with the 48-bit magic 0x314159265359 and the block's CRC, then 0x177245385090 and the stream's combined CRC, then
@@ -16,25 +16,35 @@
  * block's bytes are compressed again ALONE (a stream of their own, at the stream's block size: its block's bits are the
  * same) and its bits compared with the stream's where they must be; then the end marker, the combined CRC and the zero
  * padding. A stream whose every bit is made so is MADE: its record is its block size and per block its decoded bytes,
- * its bits and its CRC. Any other (another compressor's: lbzip2's, a randomised block of bzip2 0.9's, padding that is not
- * zeros) is RAW: its bytes in the record (it still decodes: its content is its decoded bytes).
+ * its bits and its CRC.
+ *
+ * VERSION 1 keeps any other stream (another compressor's: 7-Zip's, lbzip2's, a randomised block of bzip2 0.9's, padding
+ * that is not zeros) RAW: its bytes in the record (it still decodes: its content is its decoded bytes). VERSION 2 tries
+ * the bzip2 MODEL first (bzmodel.h): the stream is parsed block by block (its content checked against bzip2 1.0.8's as it
+ * goes), and each block kept as the model's BODY when the model makes it again bit for bit from its content and that
+ * body and the body is smaller than the block, else as its BITS; with the end marker, the combined CRC and zero padding a
+ * stream so kept is MODELLED. A stream the parser does not read whole, or whose end is not so, stays raw.
  *
  * After the last stream, bytes that do not begin a stream that decodes are the TAIL (kept as zeros, or their bytes).
  *
- * RECORD: the raw streams' bytes, in order; the tail's bytes (unless all zeros); then the INDEX, all varints: the number
- * of streams, per stream its kind (0 raw, 1 made), its block size, its bytes, its decoded bytes and (made) its number of
- * blocks, then per block its decoded bytes, its bits and its CRC; then the tail's length and mode (0 zeros, 1 its bytes);
- * then a 40-byte trailer: "VGBZIP21", the file's size, the content's size, where the index begins and how long it is.
+ * RECORD: per stream in order its raw bytes (raw) or its blocks' bodies and bits (modelled: a block's bits from bit 0 of
+ * its first byte, zeros after its last); the tail's bytes (unless all zeros); then the INDEX, all varints: the number of
+ * streams, per stream its kind (0 raw, 1 made, 2 modelled: version 2 only), its block size, its bytes, its decoded bytes
+ * and (made) its number of blocks, then per block its decoded bytes, its bits and its CRC; (modelled) the model's
+ * version (VGBM_VERSION), its number of blocks, then per block its kind (0 body, 1 bits), its decoded bytes, its bits, its
+ * CRC and (body) the body's length; then the tail's length and mode (0 zeros, 1 its bytes); then a 40-byte trailer:
+ * "VGBZIP21" ("VGBZIP22": version 2), the file's size, the content's size, where the index begins and how long it is.
  *
  * LIST and DECODE both first walk the file: every stream inflated once to find its end and its decoded size (no header
- * gives them). The ENCODER makes a made stream's bytes from the bits of the blocks a read reaches (each compressed again
- * from the content when reached; the latest one kept).
+ * gives them). The ENCODER makes a stream's bytes from the bits of the blocks a read reaches (each made again from the
+ * content, compressed again or through the model, or read from the record, when reached; the latest one kept).
  *
  * Bounds: a block's decoded bytes at most 64 MiB (bzip2's runs give at most about 46 MB), a stream's decoded bytes at
  * most 2^46, at most 2^24 streams. Recognised: "BZh", a digit 1-9 and a block's or the end's magic, in 14 bytes or more.
  */
 #include "bzip2108/bz108_names.h"
 #include "bzip2108/bzlib.h"
+#include "bzmodel.h"
 #include "vgplugin.h"
 
 #include <stdarg.h>
@@ -47,6 +57,10 @@
 #define BLOCK_MAX (64u << 20)
 #define MAX_STREAMS (1u << 24)
 static const unsigned char MAGIC[8] = { 'V', 'G', 'B', 'Z', 'I', 'P', '2', '1' };
+static const unsigned char MAGIC2[8] = { 'V', 'G', 'B', 'Z', 'I', 'P', '2', '2' };
+#define WIN (VGBM_BLOCK_BYTES_MAX + (1u << 20))   /* the stream bytes a model pass holds: a block's at most, and some */
+enum { K_RAW = 0, K_MADE = 1, K_MODEL = 2 };      /* a stream's kind */
+enum { B_ALONE = 0, B_BODY = 1, B_BITS = 2 };      /* a block's (in memory: the index writes 0 body, 1 bits) */
 static const unsigned char BLOCK_MAGIC[6] = { 0x31, 0x41, 0x59, 0x26, 0x53, 0x59 };
 static const unsigned char END_MAGIC[6] = { 0x17, 0x72, 0x45, 0x38, 0x50, 0x90 };
 
@@ -303,15 +317,21 @@ static int bz_list(const vg_reader *c, vg_member_fn fn, void *user, char *err, s
 
 /* ---- the index ------------------------------------------------------------------------------------------------------ */
 
-typedef struct bblock { uint64_t cn, blen, content_at, bit_at; uint32_t crc; } bblock;
+typedef struct bblock {
+    uint64_t cn, blen, content_at, bit_at;   /* bit_at: in its stream */
+    uint64_t rec_at, nbody;                   /* B_BODY and B_BITS: its bytes in the record */
+    uint32_t crc;
+    unsigned kind;                            /* B_ALONE, B_BODY, B_BITS */
+} bblock;
 typedef struct bx {
     uint64_t at, used, usize, content_at, raw_rec;
-    unsigned level, made;
+    unsigned level, kind;
     uint64_t b_first, nb;
     uint32_t combined;
     uint64_t end_bit;         /* where the end marker begins */
 } bx;
 typedef struct bindex {
+    unsigned ver;
     uint64_t container_size, content_size, index_at, index_n, n, nb;
     bx *s;
     bblock *b;
@@ -357,31 +377,41 @@ static int iv(const unsigned char *p, size_t n, size_t *i, uint64_t *v)
 
 static int addto(uint64_t *v, uint64_t d, uint64_t lim) { if (*v > lim || d > lim - *v) return -1; *v += d; return 0; }
 
-static void put_index(vbuf *b, const bx *s, uint64_t n, const bblock *bl, uint64_t tail_n, unsigned tail_mode,
+static void put_index(vbuf *b, unsigned ver, const bx *s, uint64_t n, const bblock *bl, uint64_t tail_n, unsigned tail_mode,
                       uint64_t container_size, uint64_t content_size, uint64_t index_at)
 {
     size_t start = b->n;
     vb_v(b, n);
     for (uint64_t i = 0; i < n; ++i) {
-        vb_v(b, s[i].made); vb_v(b, s[i].level); vb_v(b, s[i].used); vb_v(b, s[i].usize);
-        if (!s[i].made) continue;
-        vb_v(b, s[i].nb);
-        for (uint64_t k = 0; k < s[i].nb; ++k) { const bblock *q = &bl[s[i].b_first + k]; vb_v(b, q->cn); vb_v(b, q->blen); vb_v(b, q->crc); }
+        vb_v(b, s[i].kind); vb_v(b, s[i].level); vb_v(b, s[i].used); vb_v(b, s[i].usize);
+        if (s[i].kind == K_MADE) {
+            vb_v(b, s[i].nb);
+            for (uint64_t k = 0; k < s[i].nb; ++k) { const bblock *q = &bl[s[i].b_first + k]; vb_v(b, q->cn); vb_v(b, q->blen); vb_v(b, q->crc); }
+        } else if (s[i].kind == K_MODEL) {
+            vb_v(b, VGBM_VERSION);
+            vb_v(b, s[i].nb);
+            for (uint64_t k = 0; k < s[i].nb; ++k) {
+                const bblock *q = &bl[s[i].b_first + k];
+                vb_v(b, q->kind == B_BITS); vb_v(b, q->cn); vb_v(b, q->blen); vb_v(b, q->crc);
+                if (q->kind == B_BODY) vb_v(b, q->nbody);
+            }
+        }
     }
     vb_v(b, tail_n);
     vb_v(b, tail_mode);
     unsigned char t[TRAILER];
-    memcpy(t, MAGIC, 8);
+    memcpy(t, ver >= 2 ? MAGIC2 : MAGIC, 8);
     wr64(t + 8, container_size); wr64(t + 16, content_size); wr64(t + 24, index_at); wr64(t + 32, b->n - start);
     vb_put(b, t, TRAILER);
 }
 
-static int read_trailer(const vg_reader *record, bindex *x, char *err, size_t errlen)
+static int read_trailer(const vg_reader *record, unsigned ver, bindex *x, char *err, size_t errlen)
 {
     unsigned char t[TRAILER];
     memset(x, 0, sizeof *x);
-    if (record->size < TRAILER || rd(record, record->size - TRAILER, t, TRAILER) != VG_OK || memcmp(t, MAGIC, 8) != 0) {
-        seterr(err, errlen, "bzip2: the record is not a BZIP2 1 record"); return VG_ERR;
+    x->ver = ver;
+    if (record->size < TRAILER || rd(record, record->size - TRAILER, t, TRAILER) != VG_OK || memcmp(t, ver >= 2 ? MAGIC2 : MAGIC, 8) != 0) {
+        seterr(err, errlen, "bzip2: the record is not a BZIP2 %u record", ver); return VG_ERR;
     }
     x->container_size = rd64(t + 8); x->content_size = rd64(t + 16); x->index_at = rd64(t + 24); x->index_n = rd64(t + 32);
     if (x->index_at > record->size - TRAILER || x->index_n != record->size - TRAILER - x->index_at) {
@@ -392,9 +422,9 @@ static int read_trailer(const vg_reader *record, bindex *x, char *err, size_t er
 
 static void free_index(bindex *x) { free(x->s); free(x->b); x->s = NULL; x->b = NULL; }
 
-static int load_index(const vg_reader *record, uint64_t content_size, bindex *x, char *err, size_t errlen)
+static int load_index(const vg_reader *record, unsigned ver, uint64_t content_size, bindex *x, char *err, size_t errlen)
 {
-    if (read_trailer(record, x, err, errlen) != VG_OK) return VG_ERR;
+    if (read_trailer(record, ver, x, err, errlen) != VG_OK) return VG_ERR;
     if (x->content_size != content_size) { seterr(err, errlen, "bzip2: the content is not the size its record says"); return VG_ERR; }
     unsigned char *p = malloc(x->index_n ? (size_t)x->index_n : 1);
     if (!p || rd(record, x->index_at, p, (size_t)x->index_n) != VG_OK) { free(p); seterr(err, errlen, "bzip2: the record's index does not read"); return VG_ERR; }
@@ -411,26 +441,35 @@ static int load_index(const vg_reader *record, uint64_t content_size, bindex *x,
     uint64_t at = 0, cat = 0, rat = 0, nb = 0;
     for (uint64_t k = 0; !bad && k < ns; ++k) {
         bx *s = &x->s[k];
-        uint64_t made, level;
-        if (iv(p, n, &i, &made) || iv(p, n, &i, &level) || iv(p, n, &i, &s->used) || iv(p, n, &i, &s->usize) ||
-            made > 1 || level < 1 || level > 9 || s->used < 14) { bad = 1; break; }
-        s->made = (unsigned)made;
+        uint64_t kind, level;
+        if (iv(p, n, &i, &kind) || iv(p, n, &i, &level) || iv(p, n, &i, &s->used) || iv(p, n, &i, &s->usize) ||
+            kind > (ver >= 2 ? K_MODEL : K_MADE) || level < 1 || level > 9 || s->used < 14) { bad = 1; break; }
+        s->kind = (unsigned)kind;
         s->level = (unsigned)level;
         s->at = at;
         s->content_at = cat;
         if (addto(&at, s->used, x->container_size) || addto(&cat, s->usize, x->content_size)) { bad = 1; break; }
-        if (!made) { s->raw_rec = rat; if (addto(&rat, s->used, x->index_at)) { bad = 1; break; } continue; }
-        uint64_t cnt;
-        if (iv(p, n, &i, &cnt) || cnt > n / 3 + 1 - nb || (cnt == 0) != (s->usize == 0)) { bad = 1; break; }
+        if (kind == K_RAW) { s->raw_rec = rat; if (addto(&rat, s->used, x->index_at)) { bad = 1; break; } continue; }
+        uint64_t cnt, mv = VGBM_VERSION;
+        if ((kind == K_MODEL && (iv(p, n, &i, &mv) || mv != VGBM_VERSION)) || iv(p, n, &i, &cnt) || cnt > n / 3 + 1 - nb ||
+            (cnt == 0) != (s->usize == 0)) { bad = 1; break; }
         s->b_first = nb;
         s->nb = cnt;
         uint64_t bit = 32, c_in = 0;
         uint32_t comb = 0;
         for (uint64_t j = 0; j < cnt; ++j) {
             bblock *q = &x->b[nb + j];
-            uint64_t crc;
-            if (iv(p, n, &i, &q->cn) || iv(p, n, &i, &q->blen) || iv(p, n, &i, &crc) || crc > 0xffffffffu ||
-                q->cn == 0 || q->cn > BLOCK_MAX || q->blen < 80) { bad = 1; break; }
+            uint64_t crc, bk = 0;
+            if ((kind == K_MODEL && (iv(p, n, &i, &bk) || bk > 1)) || iv(p, n, &i, &q->cn) || iv(p, n, &i, &q->blen) ||
+                iv(p, n, &i, &crc) || crc > 0xffffffffu || q->cn == 0 || q->cn > BLOCK_MAX || q->blen < 80) { bad = 1; break; }
+            q->kind = kind == K_MADE ? B_ALONE : bk ? B_BITS : B_BODY;
+            if (kind == K_MODEL) {
+                if (q->blen > 8ull * VGBM_BLOCK_BYTES_MAX) { bad = 1; break; }
+                if (q->kind == B_BODY) { if (iv(p, n, &i, &q->nbody) || q->nbody == 0 || q->nbody > VGBM_BLOCK_BYTES_MAX) { bad = 1; break; } }
+                else q->nbody = (q->blen + 7) / 8;
+                q->rec_at = rat;
+                if (addto(&rat, q->nbody, x->index_at)) { bad = 1; break; }
+            }
             q->crc = (uint32_t)crc;
             q->content_at = s->content_at + c_in;
             q->bit_at = bit;
@@ -464,9 +503,12 @@ typedef struct benc {
     bindex x;
     const vg_reader *content, *record;
     alone a;
-    uint64_t cached;          /* the block a holds (UINT64_MAX: none) */
-    unsigned char *blk, *tmp;
-    size_t blk_cap;
+    vgbm *m;                  /* the model (made when a modelled block is first reached) */
+    uint64_t cached;          /* the block whose bits are at cbits (UINT64_MAX: none) */
+    const unsigned char *cbits;
+    uint64_t coff;            /* its first bit in cbits */
+    unsigned char *blk, *tmp, *rb;
+    size_t blk_cap, rb_cap;
 } benc;
 
 static void benc_free(benc *e)
@@ -474,28 +516,52 @@ static void benc_free(benc *e)
     if (!e) return;
     free_index(&e->x);
     free(e->a.out);
+    vgbm_free(e->m);
     free(e->blk);
     free(e->tmp);
+    free(e->rb);
     free(e);
 }
 
-static benc *benc_open(const vg_reader *content, const vg_reader *record, char *err, size_t errlen)
+static benc *benc_open(const vg_reader *content, const vg_reader *record, unsigned ver, char *err, size_t errlen)
 {
     benc *e = calloc(1, sizeof *e);
     if (!e) { seterr(err, errlen, "bzip2: out of memory"); return NULL; }
     e->content = content;
     e->record = record;
     e->cached = UINT64_MAX;
-    if (load_index(record, content->size, &e->x, err, errlen) != VG_OK) { benc_free(e); return NULL; }
+    if (load_index(record, ver, content->size, &e->x, err, errlen) != VG_OK) { benc_free(e); return NULL; }
     e->tmp = malloc(BUFN + 16);
     if (!e->tmp) { benc_free(e); seterr(err, errlen, "bzip2: out of memory"); return NULL; }
     return e;
+}
+
+/* n record bytes at `at` into e->rb, 8 zero bytes after them */
+static int rec_bytes(benc *e, uint64_t at, uint64_t n, char *err, size_t errlen)
+{
+    if (n + 8 > e->rb_cap) {
+        unsigned char *q = realloc(e->rb, (size_t)n + 8);
+        if (!q) { seterr(err, errlen, "bzip2: out of memory"); return VG_ERR; }
+        e->rb = q;
+        e->rb_cap = (size_t)n + 8;
+    }
+    if (rd(e->record, at, e->rb, (size_t)n) != VG_OK) { seterr(err, errlen, "bzip2: the record does not read"); return VG_ERR; }
+    memset(e->rb + n, 0, 8);
+    return VG_OK;
 }
 
 static int block_bits(benc *e, const bx *s, uint64_t k, char *err, size_t errlen)
 {
     if (e->cached == k) return VG_OK;
     const bblock *q = &e->x.b[k];
+    e->cached = UINT64_MAX;
+    if (q->kind == B_BITS) {
+        if (rec_bytes(e, q->rec_at, q->nbody, err, errlen) != VG_OK) return VG_ERR;
+        e->cbits = e->rb;
+        e->coff = 0;
+        e->cached = k;
+        return VG_OK;
+    }
     if (q->cn > e->blk_cap) {
         unsigned char *p = realloc(e->blk, (size_t)q->cn);
         if (!p) { seterr(err, errlen, "bzip2: out of memory"); return VG_ERR; }
@@ -503,14 +569,27 @@ static int block_bits(benc *e, const bx *s, uint64_t k, char *err, size_t errlen
         e->blk_cap = (size_t)q->cn;
     }
     if (rd(e->content, q->content_at, e->blk, (size_t)q->cn) != VG_OK) { seterr(err, errlen, "bzip2: the content does not read"); return VG_ERR; }
-    e->cached = UINT64_MAX;
-    if (alone_make(&e->a, e->blk, (size_t)q->cn, s->level) != 0) { seterr(err, errlen, "bzip2: a block is not made again (out of memory?)"); return VG_ERR; }
-    if (e->a.blen != q->blen || e->a.crc != q->crc) { seterr(err, errlen, "bzip2: block %llu is not made again as its record says", (unsigned long long)k); return VG_ERR; }
+    if (q->kind == B_ALONE) {
+        if (alone_make(&e->a, e->blk, (size_t)q->cn, s->level) != 0) { seterr(err, errlen, "bzip2: a block is not made again (out of memory?)"); return VG_ERR; }
+        if (e->a.blen != q->blen || e->a.crc != q->crc) { seterr(err, errlen, "bzip2: block %llu is not made again as its record says", (unsigned long long)k); return VG_ERR; }
+        e->cbits = e->a.out;
+        e->coff = 32;
+    } else {
+        if (!e->m && !(e->m = vgbm_new())) { seterr(err, errlen, "bzip2: out of memory"); return VG_ERR; }
+        if (rec_bytes(e, q->rec_at, q->nbody, err, errlen) != VG_OK) return VG_ERR;
+        const unsigned char *bits;
+        uint64_t blen;
+        uint32_t crc;
+        if (vgbm_emit(e->m, e->blk, (size_t)q->cn, s->level, e->rb, (size_t)q->nbody, &bits, &blen, &crc, err, errlen) != 0) return VG_ERR;
+        if (blen != q->blen || crc != q->crc) { seterr(err, errlen, "bzip2: block %llu is not made again as its record says", (unsigned long long)k); return VG_ERR; }
+        e->cbits = bits;
+        e->coff = 0;
+    }
     e->cached = k;
     return VG_OK;
 }
 
-/* bytes [off, off + n) of a made stream into o (n <= BUFN) */
+/* bytes [off, off + n) of a made or modelled stream into o (n <= BUFN) */
 static int made_read(benc *e, const bx *s, uint64_t off, unsigned char *o, size_t n, char *err, size_t errlen)
 {
     unsigned char *d = e->tmp;
@@ -531,7 +610,7 @@ static int made_read(benc *e, const bx *s, uint64_t off, unsigned char *o, size_
             uint64_t from = q->bit_at > lo ? q->bit_at : lo, to = q->bit_at + q->blen < hi ? q->bit_at + q->blen : hi;
             if (from >= to) continue;
             if (block_bits(e, s, k, err, errlen) != VG_OK) return VG_ERR;
-            or_bits(d, from - lo, e->a.out, 32 + (from - q->bit_at), to - from);
+            or_bits(d, from - lo, e->cbits, e->coff + (from - q->bit_at), to - from);
         }
     }
     /* the end: its magic, the combined CRC (zeros after it) */
@@ -564,7 +643,7 @@ static int benc_read(benc *e, uint64_t at, unsigned char *o, size_t n, char *err
             uint64_t off = at - s->at;
             k = s->used - off < n ? (size_t)(s->used - off) : n;
             if (k > BUFN) k = BUFN;
-            if (!s->made) { if (rd(e->record, s->raw_rec + off, o, k) != VG_OK) { seterr(err, errlen, "bzip2: the record does not read"); return VG_ERR; } }
+            if (s->kind == K_RAW) { if (rd(e->record, s->raw_rec + off, o, k) != VG_OK) { seterr(err, errlen, "bzip2: the record does not read"); return VG_ERR; } }
             else if (made_read(e, s, off, o, k, err, errlen) != VG_OK) return VG_ERR;
         }
         o += k;
@@ -628,7 +707,9 @@ static int block_done(checker *k, size_t n)
         else { if (getbits(k->orig, s0 + p, (unsigned)(nb - p)) != getbits(k->a.out, 32 + p, (unsigned)(nb - p))) k->ok = 0; p = nb; }
     }
     if (!k->ok) return 0;
-    bblock q = { n, k->a.blen, 0, 0, k->a.crc };
+    bblock q;
+    memset(&q, 0, sizeof q);
+    q.cn = n; q.blen = k->a.blen; q.crc = k->a.crc; q.kind = B_ALONE;
     vb_put(k->blocks, &q, sizeof q);
     if (k->blocks->oom) { k->ok = 0; return -1; }
     k->comb = (k->comb << 1 | k->comb >> 31) ^ k->a.crc;
@@ -662,7 +743,178 @@ static int check_sink(void *user, const unsigned char *p, size_t n)
     return 0;
 }
 
-static int bz_decode(const vg_reader *c, vg_writer *content, vg_writer *record, char *err, size_t errlen)
+/* ---- the model pass (version 2) ------------------------------------------------------------------------------------ */
+
+/* bzip2 1.0.8 inflating a stream again, its output compared with the bytes the model's parser gives */
+typedef struct follower {
+    bz_stream z;
+    int live, end_seen;
+    const vg_reader *c;
+    uint64_t pos, end;
+    unsigned char *in, *out;
+    size_t oat, on;
+} follower;
+
+static int fol_open(follower *f, const vg_reader *c, uint64_t at, uint64_t used, unsigned char *in, unsigned char *out)
+{
+    memset(f, 0, sizeof *f);
+    if (BZ2_bzDecompressInit(&f->z, 0, 0) != BZ_OK) return -1;
+    f->live = 1;
+    f->c = c;
+    f->pos = at;
+    f->end = at + used;
+    f->in = in;
+    f->out = out;
+    return 0;
+}
+
+static void fol_close(follower *f) { if (f->live) BZ2_bzDecompressEnd(&f->z); f->live = 0; }
+
+/* more output (0), or none (-1: the stream's end, or it does not inflate) */
+static int fol_more(follower *f)
+{
+    while (!f->end_seen) {
+        if (f->z.avail_in == 0 && f->pos < f->end) {
+            size_t k = f->end - f->pos < BUFN ? (size_t)(f->end - f->pos) : BUFN;
+            if (rd(f->c, f->pos, f->in, k) != VG_OK) return -1;
+            f->z.next_in = (char *)f->in;
+            f->z.avail_in = (unsigned)k;
+            f->pos += k;
+        }
+        unsigned before = f->z.avail_in;
+        f->z.next_out = (char *)f->out;
+        f->z.avail_out = BUFN;
+        int r = BZ2_bzDecompress(&f->z);
+        f->oat = 0;
+        f->on = BUFN - f->z.avail_out;
+        if (r == BZ_STREAM_END) f->end_seen = 1;
+        else if (r != BZ_OK) return -1;
+        if (f->on) return 0;
+        if (!f->end_seen && f->z.avail_in == before && f->pos >= f->end) return -1;
+    }
+    return -1;
+}
+
+static int fol_cmp(follower *f, const unsigned char *p, size_t n)
+{
+    while (n) {
+        if (f->oat == f->on && fol_more(f) != 0) return -1;
+        size_t k = f->on - f->oat < n ? f->on - f->oat : n;
+        if (memcmp(f->out + f->oat, p, k) != 0) return -1;
+        f->oat += k;
+        p += k;
+        n -= k;
+    }
+    return 0;
+}
+
+/* 1 when bzip2 1.0.8 gives nothing more and has reached the stream's end */
+static int fol_done(follower *f)
+{
+    if (f->oat != f->on) return 0;
+    if (!f->end_seen && fol_more(f) == 0) return 0;
+    return f->end_seen && f->oat == f->on;
+}
+
+typedef struct mpass {
+    vgbm *m;
+    unsigned char *win;       /* the stream's bytes [wb, wb + wn), 8 zero bytes after them */
+    uint64_t wb, wn;
+    vbuf bodies;              /* the stream's bodies, back to back */
+    uint64_t nbody_blocks, nbits_blocks;
+} mpass;
+
+/* the stream through the model: 1 modelled (its blocks appended to `blocks`, bodies in P->bodies), 0 not, -1 out of
+ * memory or a read error */
+static int model_stream(const vg_reader *c, const bstream *s, mpass *P, follower *f, vbuf *blocks, uint32_t *comb_out,
+                        uint64_t *end_bit, char *err, size_t errlen)
+{
+    char why[256];
+    if (!P->m && !(P->m = vgbm_new())) { seterr(err, errlen, "bzip2: out of memory"); return -1; }
+    if (!P->win && !(P->win = malloc(WIN + 8))) { seterr(err, errlen, "bzip2: out of memory"); return -1; }
+    P->wb = P->wn = 0;
+    P->bodies.n = 0;
+    uint64_t bit = 32, total = s->used * 8, nblk = 0, c_in = 0;
+    uint32_t comb = 0;
+    vgbm_params hint = { 1, 16, 4, 0 };
+    for (;;) {
+        /* the window holds the block, whatever its length */
+        uint64_t byte = bit >> 3;
+        if (byte < P->wb || byte + VGBM_BLOCK_BYTES_MAX > P->wb + P->wn) {
+            if (P->wb + P->wn < s->used || byte < P->wb || P->wn == 0) {
+                P->wb = byte;
+                P->wn = s->used - byte < WIN ? s->used - byte : WIN;
+                if (rd(c, s->at + P->wb, P->win, (size_t)P->wn) != VG_OK) { seterr(err, errlen, "bzip2: it does not read"); return -1; }
+                memset(P->win + P->wn, 0, 8);
+            }
+        }
+        uint64_t wbit = bit - P->wb * 8, wbits = P->wn * 8;
+        if (wbit + 48 > wbits) return 0;
+        uint64_t magic = getbits(P->win, wbit, 48);
+        if (magic == 0x177245385090ull) break;
+        if (magic != 0x314159265359ull) return 0;
+        uint64_t blen;
+        uint32_t crc;
+        const unsigned char *content;
+        size_t cn;
+        if (vgbm_parse(P->m, P->win, wbits, wbit, s->level, &blen, &crc, &content, &cn, why, sizeof why) != 0) return 0;
+        if (cn == 0 || cn > BLOCK_MAX || fol_cmp(f, content, cn) != 0) return 0;
+        const unsigned char *body;
+        size_t nbody;
+        int search = nblk == 0 || (nblk & (nblk - 1)) == 0;
+        int r = vgbm_model(P->m, &hint, search, &body, &nbody, why, sizeof why);
+        if (r < 0) { seterr(err, errlen, "bzip2: out of memory"); return -1; }
+        bblock q;
+        memset(&q, 0, sizeof q);
+        q.cn = cn; q.blen = blen; q.crc = crc; q.bit_at = bit;
+        if (r == 1 && nbody < (blen + 7) / 8) {
+            q.kind = B_BODY;
+            q.nbody = nbody;
+            vb_put(&P->bodies, body, nbody);
+            P->nbody_blocks++;
+        } else {
+            q.kind = B_BITS;
+            q.nbody = (blen + 7) / 8;
+            P->nbits_blocks++;
+        }
+        vb_put(blocks, &q, sizeof q);
+        if (blocks->oom || P->bodies.oom) { seterr(err, errlen, "bzip2: out of memory"); return -1; }
+        comb = (comb << 1 | comb >> 31) ^ crc;
+        bit += blen;
+        c_in += cn;
+        nblk++;
+    }
+    /* the end: magic, the combined CRC, zero padding to the stream's last byte */
+    uint64_t wbit = bit - P->wb * 8;
+    if (bit + 80 > total || total - (bit + 80) >= 8 || getbits(P->win, wbit + 48, 32) != comb ||
+        getbits(P->win, wbit + 80, (unsigned)(total - (bit + 80))) != 0)
+        return 0;
+    if (c_in != s->usize || !fol_done(f)) return 0;
+    *comb_out = comb;
+    *end_bit = bit;
+    return 1;
+}
+
+/* a block's bits [bit, bit + blen) of the stream at `at`, from bit 0 of their first byte, into the record */
+static int copy_bits(const vg_reader *c, uint64_t at, uint64_t bit, uint64_t blen, vg_writer *record)
+{
+    uint64_t first = bit >> 3, last = (bit + blen + 7) >> 3, nout = (blen + 7) / 8;
+    size_t m = (size_t)(last - first);
+    unsigned char *src = malloc(m + 8), *o = malloc((size_t)nout + 1);
+    int rc = VG_ERR;
+    if (src && o && rd(c, at + first, src, m) == VG_OK) {
+        memset(src + m, 0, 8);
+        unsigned s0 = (unsigned)(bit & 7);
+        for (uint64_t i = 0; i < nout; ++i) o[i] = (unsigned char)get8(src, s0 + 8 * i);
+        if (blen & 7) o[nout - 1] &= (unsigned char)(0xff << (8 - (blen & 7)));
+        rc = record->write(record->ctx, o, (size_t)nout);
+    }
+    free(src);
+    free(o);
+    return rc;
+}
+
+static int bz_decode_v(const vg_reader *c, unsigned ver, vg_writer *content, vg_writer *record, char *err, size_t errlen)
 {
     if (!bz_recognise(c)) { seterr(err, errlen, "bzip2: not a bzip2 file"); return VG_ERR; }
     bwalk w;
@@ -673,7 +925,11 @@ static int bz_decode(const vg_reader *c, vg_writer *content, vg_writer *record, 
     vbuf blocks = { 0 }, ix = { 0 };
     bindex back = { 0 };
     checker k;
+    mpass P;
+    follower f;
     memset(&k, 0, sizeof k);
+    memset(&P, 0, sizeof P);
+    memset(&f, 0, sizeof f);
     uint64_t rec_at = 0, cat = 0;
     if (!in || !out || !buf || !S) { seterr(err, errlen, "bzip2: out of memory"); goto done; }
     for (uint64_t i = 0; i < w.n; ++i) {
@@ -703,11 +959,36 @@ static int bz_decode(const vg_reader *c, vg_writer *content, vg_writer *record, 
                        s->used * 8 - (k.bit + 80) < 8 && getbits(t, b0 + 80, (unsigned)(s->used * 8 - (k.bit + 80))) == 0;
             }
         }
-        q->made = (unsigned)k.ok;
+        q->kind = k.ok ? K_MADE : K_RAW;
         q->b_first = bfirst;
         q->nb = k.ok ? blocks.n / sizeof(bblock) - bfirst : 0;
         if (!k.ok) blocks.n = bfirst * sizeof(bblock);
-        if (!q->made) {
+        if (!k.ok && ver >= 2) {
+            /* the model, its content checked against bzip2 1.0.8's again */
+            uint32_t comb = 0;
+            uint64_t end_bit = 0;
+            if (fol_open(&f, c, s->at, s->used, in, out) != 0) { seterr(err, errlen, "bzip2: out of memory"); goto done; }
+            int r = model_stream(c, s, &P, &f, &blocks, &comb, &end_bit, err, errlen);
+            fol_close(&f);
+            if (r < 0) goto done;
+            if (r == 1) {
+                q->kind = K_MODEL;
+                q->nb = blocks.n / sizeof(bblock) - bfirst;
+                q->combined = comb;
+                q->end_bit = end_bit;
+                bblock *B = (bblock *)blocks.p + bfirst;
+                size_t bo = 0;
+                for (uint64_t j = 0; j < q->nb; ++j) {
+                    B[j].rec_at = rec_at;
+                    int wr = B[j].kind == B_BODY ? record->write(record->ctx, P.bodies.p + bo, (size_t)B[j].nbody)
+                                                 : copy_bits(c, s->at, B[j].bit_at, B[j].blen, record);
+                    if (wr != VG_OK) { seterr(err, errlen, "bzip2: the record cannot be written"); goto done; }
+                    if (B[j].kind == B_BODY) bo += (size_t)B[j].nbody;
+                    rec_at += B[j].nbody;
+                }
+            } else blocks.n = bfirst * sizeof(bblock);
+        }
+        if (q->kind == K_RAW) {
             q->raw_rec = rec_at;
             for (uint64_t p = 0; p < s->used;) {
                 size_t m = s->used - p < BUFN ? (size_t)(s->used - p) : BUFN;
@@ -734,24 +1015,33 @@ static int bz_decode(const vg_reader *c, vg_writer *content, vg_writer *record, 
             rec_at += m;
         }
     if (blocks.oom) { seterr(err, errlen, "bzip2: out of memory"); goto done; }
-    put_index(&ix, S, w.n, (const bblock *)blocks.p, tail_n, tail_mode, c->size, w.content_size, rec_at);
+    put_index(&ix, ver, S, w.n, (const bblock *)blocks.p, tail_n, tail_mode, c->size, w.content_size, rec_at);
     if (ix.oom) { seterr(err, errlen, "bzip2: out of memory"); goto done; }
     if (record->write(record->ctx, ix.p, ix.n) != VG_OK) { seterr(err, errlen, "bzip2: the record cannot be written"); goto done; }
     /* the index read back as an encoder reads it must give every place decode used */
     {
         memspan ms = { ix.p, rec_at, ix.n };
         vg_reader back_r = { &ms, rec_at + ix.n, memspan_read };
-        if (load_index(&back_r, w.content_size, &back, err, errlen) != VG_OK) goto done;
+        if (load_index(&back_r, ver, w.content_size, &back, err, errlen) != VG_OK) goto done;
         int same = back.n == w.n && back.tail_at == w.tail_at && (!tail_mode || back.tail_rec == tail_rec);
+        const bblock *B = (const bblock *)blocks.p;
         for (uint64_t i = 0; same && i < w.n; ++i) {
             const bx *b = &back.s[i];
-            same = b->at == S[i].at && b->content_at == S[i].content_at && b->made == S[i].made && (S[i].made || b->raw_rec == S[i].raw_rec);
-            if (same && b->made) same = b->end_bit + 80 <= b->used * 8;
+            same = b->at == S[i].at && b->content_at == S[i].content_at && b->kind == S[i].kind && (S[i].kind != K_RAW || b->raw_rec == S[i].raw_rec);
+            if (same && b->kind != K_RAW) same = b->end_bit + 80 <= b->used * 8 && b->nb == S[i].nb;
+            if (same && b->kind == K_MODEL) {
+                same = b->end_bit == S[i].end_bit && b->combined == S[i].combined;
+                for (uint64_t j = 0; same && j < b->nb; ++j) {
+                    const bblock *x = &back.b[b->b_first + j], *y = &B[S[i].b_first + j];
+                    same = x->kind == y->kind && x->rec_at == y->rec_at && x->nbody == y->nbody && x->bit_at == y->bit_at && x->cn == y->cn;
+                }
+            }
         }
         if (!same) { seterr(err, errlen, "bzip2: the record's index does not read back as written"); goto done; }
     }
     rc = VG_OK;
 done:
+    fol_close(&f);
     free(in);
     free(out);
     free(buf);
@@ -761,23 +1051,28 @@ done:
     free(k.blk);
     free(k.orig);
     free(k.a.out);
+    vgbm_free(P.m);
+    free(P.win);
+    free(P.bodies.p);
     free_index(&back);
     bwalk_free(&w);
     return rc;
 }
 
-static uint64_t bz_encoded_size(const vg_reader *content, const vg_reader *record, char *err, size_t errlen)
+static uint64_t bz_encoded_size_v(const vg_reader *content, const vg_reader *record, unsigned ver, char *err, size_t errlen)
 {
     bindex x;
-    if (read_trailer(record, &x, err, errlen) != VG_OK) return UINT64_MAX;
+    if (read_trailer(record, ver, &x, err, errlen) != VG_OK) return UINT64_MAX;
     if (x.content_size != content->size) { seterr(err, errlen, "bzip2: the content is not the size its record says"); return UINT64_MAX; }
     return x.container_size;
 }
 
-static void *bz_encoder_open(const vg_reader *content, const vg_reader *record, char *err, size_t errlen)
-{
-    return benc_open(content, record, err, errlen);
-}
+static int bz_decode(const vg_reader *c, vg_writer *content, vg_writer *record, char *err, size_t errlen) { return bz_decode_v(c, 1, content, record, err, errlen); }
+static int bz2_decode(const vg_reader *c, vg_writer *content, vg_writer *record, char *err, size_t errlen) { return bz_decode_v(c, 2, content, record, err, errlen); }
+static uint64_t bz_encoded_size(const vg_reader *content, const vg_reader *record, char *err, size_t errlen) { return bz_encoded_size_v(content, record, 1, err, errlen); }
+static uint64_t bz2_encoded_size(const vg_reader *content, const vg_reader *record, char *err, size_t errlen) { return bz_encoded_size_v(content, record, 2, err, errlen); }
+static void *bz_encoder_open(const vg_reader *content, const vg_reader *record, char *err, size_t errlen) { return benc_open(content, record, 1, err, errlen); }
+static void *bz2_encoder_open(const vg_reader *content, const vg_reader *record, char *err, size_t errlen) { return benc_open(content, record, 2, err, errlen); }
 
 static int bz_encode(void *h, uint64_t at, void *buf, size_t n, char *err, size_t errlen)
 {
@@ -791,5 +1086,13 @@ const vg_plugin vg_plugin_bzip2 = {
     "bzip2 file, one stream or several: their decoded bytes as one file; made again block by block by bzip2 1.0.8, "
     "else kept as they are",
     bz_recognise, bz_list, bz_decode, bz_encoded_size, bz_encoder_open, bz_encode, bz_encoder_close,
+    0, NULL, NULL, NULL, NULL   /* no side inputs */
+};
+
+const vg_plugin vg_plugin_bzip22 = {
+    VG_PLUGIN_ABI, "BZIP2", 2,
+    "bzip2 file, one stream or several: their decoded bytes as one file; made again block by block by bzip2 1.0.8, "
+    "else through the bzip2 model (any encoder's blocks: 7-Zip's, lbzip2's), else kept as they are",
+    bz_recognise, bz_list, bz2_decode, bz2_encoded_size, bz2_encoder_open, bz_encode, bz_encoder_close,
     0, NULL, NULL, NULL, NULL   /* no side inputs */
 };
