@@ -60,6 +60,7 @@ extern const vg_plugin vg_plugin_rbf;
 extern const vg_plugin vg_plugin_refpack;
 extern const vg_plugin vg_plugin_rez;
 extern const vg_plugin vg_plugin_sga;
+extern const vg_plugin vg_plugin_tar;
 
 const vg_plugin *const vg_plugins[] = {
     &vg_plugin_afs,
@@ -106,6 +107,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_rff,
     &vg_plugin_sarc,
     &vg_plugin_sga,
+    &vg_plugin_tar,
     &vg_plugin_tentonspak,
     &vg_plugin_tpf,
     &vg_plugin_tvpk,

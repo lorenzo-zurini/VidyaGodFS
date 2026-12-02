@@ -196,6 +196,7 @@ int vgarc_emit(const vgarc_entry *e, size_t n, unsigned flags, uint32_t where, c
         if (e[i].name_n > VG_MAX_PATH) { seterr(err, errlen, "%s: file %zu's name is longer than %u bytes", who, i, VG_MAX_PATH); goto done; }
         size_t t = to_utf8(e[i].name, e[i].name_n, tmp);
         size_t k = clean_path(tmp, t, flat, out);
+        if (k == 0 && e[i].kind == VG_DIR) { path[i] = NULL; plen[i] = 0; continue; }   /* the root */
         if (k == 0) { memcpy(out, "%2E", 3); k = 3; }
         if (k > VG_MAX_PATH) { seterr(err, errlen, "%s: file %zu's path is longer than %u bytes", who, i, VG_MAX_PATH); goto done; }
         path[i] = pool_alloc(&P, k + 1);
@@ -207,6 +208,7 @@ int vgarc_emit(const vgarc_entry *e, size_t n, unsigned flags, uint32_t where, c
     /* the folders: every path's parents (its longest first: once one is there, so are its own) */
     if (!flat)
         for (size_t i = 0; i < n; ++i) {
+            if (!path[i]) continue;
             uint32_t cut[VG_MAX_PATH / 2 + 2];
             uint64_t ch[VG_MAX_PATH / 2 + 2];
             int np = 0;
@@ -215,6 +217,7 @@ int vgarc_emit(const vgarc_entry *e, size_t n, unsigned flags, uint32_t where, c
                 if (path[i][k] == '/') { ch[np] = h; cut[np++] = k; }
                 h = fnv_step(h, (unsigned char)path[i][k]);
             }
+            if (e[i].kind == VG_DIR) { ch[np] = h; cut[np++] = plen[i]; }   /* the folder itself, then its parents */
             while (np-- > 0) {
                 int added;
                 if (!ht_add(&taken, path[i], cut[np], ch[np], 1, &added)) { seterr(err, errlen, "%s: out of memory", who); goto done; }
@@ -223,7 +226,10 @@ int vgarc_emit(const vgarc_entry *e, size_t n, unsigned flags, uint32_t where, c
             }
         }
     /* the files, in directory order: a taken path gets ~2, ~3, … */
+    uint64_t nfiles = 0;
     for (size_t i = 0; i < n; ++i) {
+        if (e[i].kind == VG_DIR) continue;
+        ++nfiles;
         int added;
         uint64_t h = fnv(path[i], plen[i]);
         if (!ht_add(&taken, path[i], plen[i], h, 2, &added)) { seterr(err, errlen, "%s: out of memory", who); goto done; }
@@ -243,13 +249,13 @@ int vgarc_emit(const vgarc_entry *e, size_t n, unsigned flags, uint32_t where, c
             if (added) { path[i] = p; plen[i] = pn; break; }
         }
     }
-    if (nfolders + n > VG_MAX_MEMBERS) { seterr(err, errlen, "%s: more than %u members", who, VG_MAX_MEMBERS); goto done; }
+    if (nfolders + nfiles > VG_MAX_MEMBERS) { seterr(err, errlen, "%s: more than %u members", who, VG_MAX_MEMBERS); goto done; }
     uint64_t ni = 0;
-    it = calloc((size_t)(nfolders + n) + 1, sizeof *it);
+    it = calloc((size_t)(nfolders + nfiles) + 1, sizeof *it);
     if (!it) { seterr(err, errlen, "%s: out of memory", who); goto done; }
     for (size_t i = 0; i < taken.cap; ++i)
         if (taken.t[i].p && taken.t[i].v == 1) { it[ni].p = taken.t[i].p; it[ni].n = taken.t[i].n; it[ni++].file = NONE; }
-    for (size_t i = 0; i < n; ++i) { it[ni].p = path[i]; it[ni].n = plen[i]; it[ni++].file = (uint32_t)i; }
+    for (size_t i = 0; i < n; ++i) if (e[i].kind != VG_DIR) { it[ni].p = path[i]; it[ni].n = plen[i]; it[ni++].file = (uint32_t)i; }
     qsort(it, (size_t)ni, sizeof *it, cmp_item);
     for (uint64_t i = 0; i < ni; ++i) {
         vg_member m;
@@ -263,7 +269,8 @@ int vgarc_emit(const vgarc_entry *e, size_t n, unsigned flags, uint32_t where, c
             const vgarc_entry *f = &e[it[i].file];
             m.kind = VG_FILE;
             m.where = where;
-            if (f->n) {
+            if (f->kind == VG_LINK) { m.kind = VG_LINK; m.link = f->link; }
+            else if (f->n) {
                 x.at = f->at;
                 x.n = f->n;
                 m.size = f->n;

@@ -12,6 +12,8 @@
  *     empty is %2E;
  *   - duplicates: in directory order, a file whose path is already taken (by an earlier file, or by a folder another
  *     path implies) gets "~2" after it, or "~3", the first one free.
+ *   - a folder the archive names (kind VG_DIR) is a folder like the ones paths imply (a name that leaves no path, the
+ *     root, is no member); a link (VG_LINK) takes its path as a file does.
  *
  * The plugin keeps its own entries; the helper allocates only while it runs and frees everything before it returns.
  */
@@ -31,6 +33,10 @@ typedef struct vgarc_entry {
     const unsigned char *name;  /* the directory's bytes for its name (no NUL needed) */
     size_t name_n;
     uint64_t at, n;             /* its one extent (of the container or the content: `where`); n 0: a file of no bytes */
+    /* (left zero by the plugins that list files only) */
+    uint32_t kind;              /* VG_FILE; VG_DIR: a folder the archive names (listed even when empty; at, n unused);
+                                   VG_LINK: a link to `link` (at, n unused) */
+    const char *link;           /* VG_LINK: its target, NUL-terminated, relative and clean (the plugin checked it) */
 } vgarc_entry;
 
 #define VGARC_FLAT 1u

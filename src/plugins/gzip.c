@@ -254,6 +254,7 @@ static int gzip_list(const vg_reader *c, vg_member_fn fn, void *user, char *err,
     gwalk w;
     if (walk(c, &w, err, errlen) != VG_OK) return VG_ERR;
     vgarc_entry e;
+    memset(&e, 0, sizeof e);
     member_name(&w, &e.name, &e.name_n);
     e.at = 0;
     e.n = w.content_size;
