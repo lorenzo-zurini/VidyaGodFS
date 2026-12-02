@@ -90,8 +90,15 @@ target_compile_options(vgfs_lz4r131 PRIVATE -O2 -w)
 add_library(vgfs_lz4v194 STATIC third_party/lz4v194/vg_lz4.c third_party/lz4v194/vg_lz4hc.c)
 set_target_properties(vgfs_lz4v194 PROPERTIES C_STANDARD 99 POSITION_INDEPENDENT_CODE ON)
 target_compile_options(vgfs_lz4v194 PRIVATE -O2 -w)
+# BZIP2 makes bzip2 streams again with bzip2 1.0.8 (third_party/bzip2108: unchanged, BSD-style), its symbols renamed
+# (bz108_names.h) so that it links beside the system's libbz2, built without its file functions (BZ_NO_STDIO)
+add_library(vgfs_bz108 STATIC third_party/bzip2108/vg_blocksort.c third_party/bzip2108/vg_huffman.c third_party/bzip2108/vg_crctable.c
+            third_party/bzip2108/vg_randtable.c third_party/bzip2108/vg_compress.c third_party/bzip2108/vg_decompress.c
+            third_party/bzip2108/vg_bzlib.c third_party/bzip2108/vg_error.c)
+set_target_properties(vgfs_bz108 PROPERTIES C_STANDARD 99 POSITION_INDEPENDENT_CODE ON)
+target_compile_options(vgfs_bz108 PRIVATE -O2 -w)
 target_include_directories(vgfs_plugins PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
-target_link_libraries(vgfs_plugins PUBLIC vgfs_lzxmakecab vgfs_lzma920 vgfs_lz4r131 vgfs_lz4v194 ZLIB::ZLIB)
+target_link_libraries(vgfs_plugins PUBLIC vgfs_lzxmakecab vgfs_lzma920 vgfs_lz4r131 vgfs_lz4v194 vgfs_bz108 ZLIB::ZLIB)
 if(VGFS_SANITIZE)
     target_compile_options(vgfs_plugins PRIVATE -fsanitize=address,undefined -fno-omit-frame-pointer)
     target_link_options(vgfs_plugins PUBLIC -fsanitize=address,undefined)
@@ -241,7 +248,8 @@ if(VGFS_BUILD_TESTS)
         if(N STREQUAL "bsa")   # it makes LZ4 frames with the plugins' own lz4 r131
             target_include_directories(vgfs_ptest_${N} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/third_party/lz4r131)
         endif()
-        if(N STREQUAL "unity")   # it makes LZ4HC blocks with the plugins' own lz4 1.9.4 ("lz4v194/lz4hc.h")
+        if(N STREQUAL "unity" OR N STREQUAL "bzip2")   # LZ4HC blocks with the plugins' own lz4 1.9.4 ("lz4v194/lz4hc.h"),
+            # bzip2 streams with their own bzip2 1.0.8 ("bzip2108/bzlib.h")
             target_include_directories(vgfs_ptest_${N} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
         endif()
         target_compile_definitions(vgfs_ptest_${N} PRIVATE VGFS_TEST_DATA="${CMAKE_CURRENT_SOURCE_DIR}/test/data")
