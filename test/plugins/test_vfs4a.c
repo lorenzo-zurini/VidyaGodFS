@@ -3,8 +3,7 @@
  * made by another LZ4 compressor kept as ops, duplicates, an empty file) and Metro 2033 (.vfi; QuickLZ level 3 chunks
  * whose matches reach into earlier chunks, stored chunks); damaged archives and indexes; then real ones given on the
  * command line as pairs: archive index. */
-#include "lz4r117/lz4r117_names.h"
-#include "lz4r117/lz4.h"
+#include "lz4x.h"
 
 #include "ppc.h"
 
@@ -26,16 +25,16 @@ static void make_sources(void)
 /* lz4 r117's linked blocks of d[0, n), blk bytes each, as the format holds them */
 static void l117_file(ptest_buf *o, const unsigned char *d, size_t n, size_t blk)
 {
-    char *buf = malloc(n + 1), *out = malloc((size_t)LZ4_compressBound((int)blk) + 16);
-    memcpy(buf, d, n);
-    void *s = LZ4_create(buf);
+    unsigned char *out = malloc(LZ4X_BOUND(blk));
+    lz4x *s = lz4x_new();
+    lz4x_r117_reset(s, 4u << 20);
     for (size_t at = 0; at < n; at += blk) {
         size_t k = n - at < blk ? n - at : blk;
-        int c = LZ4_compress_continue(s, buf + at, out, (int)k);
+        long c = lz4x_r117_block(s, d + at, k, out);
         w32(o, (uint32_t)c + 8); w32(o, (uint32_t)k); wbytes(o, out, (size_t)c);
     }
-    LZ4_free(s);
-    free(buf); free(out);
+    lz4x_free(s);
+    free(out);
 }
 
 /* another LZ4 compressor: greedy, the longest match of 4+ bytes among the last 64 places, each block alone */

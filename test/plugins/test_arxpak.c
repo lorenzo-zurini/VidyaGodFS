@@ -1,9 +1,8 @@
 /* test_arxpak.c - the ARXPAK plugin (src/plugins/arxpak.c): Arx Fatalis .pak archives. Synthetic paks: stored and
- * imploded files (binary and ASCII, 1, 2 and 4 KiB dictionaries; made here by pklib's implode), an imploded file whose
+ * imploded files (binary and ASCII, 1, 2 and 4 KiB dictionaries; made here by dcl.c's implode), an imploded file whose
  * last bytes PKWARE's DCL left otherwise (kept as its tail), one with junk after its end marker (kept whole), an empty
  * file, two files sharing their bytes; damaged paks and records; then real paks given on the command line. */
-#include "pklib/pklib_names.h"
-#include "pklib/pklib.h"
+#include "dcl.h"
 
 #include "ppc.h"
 
@@ -20,15 +19,15 @@ static void make_sources(void)
     for (size_t i = 0; i < RAND_N; ++i) RAND[i] = (unsigned char)rnd();
 }
 
-typedef struct io { const unsigned char *in; size_t n, p; ptest_buf *out; } io;
-static unsigned rb(char *buf, unsigned *size, void *v) { io *x = v; size_t k = *size < x->n - x->p ? *size : x->n - x->p; memcpy(buf, x->in + x->p, k); x->p += k; return (unsigned)k; }
-static void wb(char *buf, unsigned *size, void *v) { io *x = v; ptest_buf_write(x->out, buf, *size); }
-
 static void imploded(ptest_buf *o, const unsigned char *d, size_t n, unsigned type, unsigned dsize)
 {
-    static char work[CMP_BUFFER_SIZE];
-    io x = { d, n, 0, o };
-    implode(rb, wb, work, &x, &type, &dsize);
+    dcl *w = dcl_new();
+    unsigned char *s = malloc(n + n / 2 + 64);
+    size_t len;
+    dcl_implode(w, d, n, type, dsize == 1024 ? 4 : dsize == 2048 ? 5 : 6, s, n + n / 2 + 64, &len);
+    ptest_buf_write(o, s, len);
+    free(s);
+    dcl_free(w);
 }
 
 enum { M_STORED, M_IMP, M_IMP_TAIL, M_IMP_JUNK, M_SHARE };

@@ -12,8 +12,8 @@
  * first word and the FAT. Everything else (the first word, gaps, the FAT, bytes after it) is kept RAW.
  * CONTENT: each piece's decoded bytes, in container order. MEMBERS: every file at its piece's decoded bytes.
  * SEGMENTS: a stored file is SR_STORED (its decoded size, stated as 0, is its stored size); an imploded file is of kind IMP when
- * pklib's implode makes it again (pkimp.h; its record: the bytes after what implode's output keeps), else SR_KEEP. An
- * imploded file that does not explode to its decoded size refuses the archive.
+ * PKWARE's implode (dcl.c) makes it again (pkimp.h; its record: the bytes after what implode's output keeps), else
+ * SR_KEEP. An imploded file that does not explode to its decoded size refuses the archive.
  *
  * Bounds: a FAT of at most 256 MiB, an imploded file of at most SR_MAX_SEG bytes stored and decoded.
  */
@@ -319,7 +319,7 @@ static void arx_encoder_close(void *e) { sr_enc_close(e); }
 
 const vg_plugin vg_plugin_arxpak = {
     VG_PLUGIN_ABI, "ARXPAK", 1,
-    "Arx Fatalis .pak (scrambled FAT): PKWARE-imploded files made again by StormLib's pklib",
+    "Arx Fatalis .pak (scrambled FAT): PKWARE-imploded files made again by PKWARE's implode (dcl.c)",
     arx_recognise, arx_list, arx_decode, arx_encoded_size, arx_encoder_open, arx_encode, arx_encoder_close,
     0, NULL, NULL, NULL, NULL   /* no side inputs */
 };

@@ -42,9 +42,7 @@
  * Bounds: an index of at most 256 MiB, a compressed file of at most 1 GiB decoded, an L117 block of at most 4 MiB
  * decoded (a larger one is LZ4T).
  */
-#include "lz4r117/lz4r117_names.h"
-#include "lz4r117/lz4.h"
-
+#include "lz4x.h"
 #include "lzmodel.h"
 #include "lztok.h"
 #include "segrec.h"
@@ -339,9 +337,7 @@ static int vlayout_make(const vindex *x, uint64_t csize, vlayout *L, char *err, 
 /* ---- the generator ------------------------------------------------------------------------------------------------- */
 
 typedef struct gstate {
-    void *lz;                 /* lz4 r117's stream (NULL until the first L117 block) */
-    char *buf;                /* its input buffer: 64 KiB of history and a block */
-    size_t used;
+    lz4x *lz;                 /* lz4 r117's stream (lz4x.h; NULL until the first L117 block) */
     unsigned char *tmp;       /* its output */
     uint64_t next;            /* the segment the stream is ready for (UINT64_MAX: none) */
     lzm_ctx *lzx;             /* QLZM: the model's buffers */
@@ -364,8 +360,7 @@ static void g_free(void *s)
 {
     gstate *g = s;
     if (!g) return;
-    if (g->lz) vglz117_LZ4_free(g->lz);
-    free(g->buf);
+    lz4x_free(g->lz);
     free(g->tmp);
     lzm_ctx_free(g->lzx);
     free(g->w);
@@ -386,28 +381,19 @@ static int g_check(const sr_seg *s, char *err, size_t errlen)
 /* feeds one block to the stream: its compressed size, or -1 */
 static int l117_feed(gstate *g, const unsigned char *p, size_t n)
 {
-    if (g->used + n > KB64 + L117_MAX) {
-        char *nb = vglz117_LZ4_slideInputBuffer(g->lz);
-        g->used = (size_t)(nb - g->buf);
-        if (g->used + n > KB64 + L117_MAX) return -1;
-    }
-    memcpy(g->buf + g->used, p, n);
-    int k = vglz117_LZ4_compress_continue(g->lz, g->buf + g->used, (char *)g->tmp, (int)n);
-    g->used += n;
-    return n && k <= 0 ? -1 : k;
+    long k = lz4x_r117_block(g->lz, p, n, g->tmp);
+    return k <= 0 ? -1 : (int)k;
 }
 
+/* a new stream, its window 64 KiB and a block of at most L117_MAX bytes */
 static int l117_reset(gstate *g)
 {
     if (!g->lz) {
-        g->buf = malloc(KB64 + L117_MAX);
-        g->tmp = malloc((size_t)vglz117_LZ4_compressBound((int)L117_MAX));
-        if (!g->buf || !g->tmp) return -1;
-        g->lz = vglz117_LZ4_create(g->buf);
-        if (!g->lz) return -1;
-    } else if (vglz117_LZ4_resetStreamState(g->lz, g->buf) != 0) return -1;
-    g->used = 0;
-    return 0;
+        g->lz = lz4x_new();
+        g->tmp = malloc(LZ4X_BOUND(L117_MAX));
+        if (!g->lz || !g->tmp) return -1;
+    }
+    return lz4x_r117_reset(g->lz, L117_MAX);
 }
 
 static int gen(void *state, sr_src *src, uint64_t i, const sr_seg *s, const unsigned char *content, const unsigned char *rec,

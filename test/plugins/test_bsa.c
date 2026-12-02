@@ -10,8 +10,7 @@
  */
 #include "ptest.h"
 
-#include "lz4r131_names.h"
-#include "lz4frame.h"
+#include "lz4x.h"
 
 #include <zlib.h>
 
@@ -201,14 +200,13 @@ static void zstream(ptest_buf *b, const unsigned char *d, size_t n, int level)
 
 static void lz4frame(ptest_buf *b, const unsigned char *d, size_t n, int level)
 {
-    LZ4F_preferences_t p;
-    memset(&p, 0, sizeof p);
-    p.frameInfo.blockSizeID = LZ4F_max4MB;
-    p.compressionLevel = level;
-    size_t cap = LZ4F_compressFrameBound(n, &p);
+    lz4x_fprefs p = { level, 7, 0, 0, 0 };
+    size_t cap = lz4x_r131_frame_bound(n);
     unsigned char *o = malloc(cap);
-    size_t r = LZ4F_compressFrame(o, cap, d, n, &p);
-    if (LZ4F_isError(r)) { fprintf(stderr, "lz4 failed\n"); exit(2); }
+    lz4x *x = lz4x_new();
+    size_t r = lz4x_r131_frame(x, d, n, &p, o, cap);
+    lz4x_free(x);
+    if (r == SIZE_MAX) { fprintf(stderr, "lz4 failed\n"); exit(2); }
     ptest_buf_write(b, o, r);
     free(o);
 }

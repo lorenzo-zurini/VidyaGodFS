@@ -71,26 +71,14 @@ file(GLOB_RECURSE VGFS_PLUGIN_SRC CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/
 add_library(vgfs_plugins STATIC ${VGFS_PLUGIN_SRC})
 set_target_properties(vgfs_plugins PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON POSITION_INDEPENDENT_CODE ON)
 target_include_directories(vgfs_plugins PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src/plugins PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src
-                           ${CMAKE_CURRENT_SOURCE_DIR}/third_party/lzma920 ${CMAKE_CURRENT_SOURCE_DIR}/third_party/lz4r131)
+                           ${CMAKE_CURRENT_SOURCE_DIR}/third_party/lzma920)
 target_compile_options(vgfs_plugins PRIVATE -O2 -Wall -Wextra -Wshadow -Wvla $<$<BOOL:${VGFS_WERROR}>:-Werror>)
 # zlib backs the zlib family (src/plugins/zfamily.c: deflate streams zlib makes again). It is portable C; the Windows build
 # bundles it. The family was checked with zlib 1.4 (zfamily.h: VGZ_ZLIB_CHECKED), and a record refuses a zlib that does
 # not give its known-answer check. INNO reads LZMA2 chunks with the LZMA SDK 9.20's decoder and makes them again with
-# its encoder (vgfs_lzma920).
+# its encoder (vgfs_lzma920). LZ4 (lz4x.c: lz4 r117, r131 and 1.9.4's decisions), PKWARE's DCL implode (dcl.c) and Storm's
+# Huffman coder (mpqhuff.c) are plugin sources like any other, adapted from lz4 (BSD-2) and StormLib (MIT).
 find_package(ZLIB REQUIRED)
-# BSA makes Skyrim SE's LZ4 frames again with lz4 r131 (third_party/lz4r131: unchanged, BSD-2), its symbols renamed
-# (lz4r131_names.h) so that it links beside the system's liblz4; its headers are the plugins' alone (PRIVATE), never
-# in the way of the system's lz4.h
-add_library(vgfs_lz4r131 STATIC third_party/lz4r131/vg_lz4.c third_party/lz4r131/vg_lz4hc.c third_party/lz4r131/vg_lz4frame.c
-            third_party/lz4r131/vg_xxhash.c)
-set_target_properties(vgfs_lz4r131 PROPERTIES C_STANDARD 99 POSITION_INDEPENDENT_CODE ON)
-target_compile_options(vgfs_lz4r131 PRIVATE -O2 -w)
-# The Unity plugin makes UnityFS bundles' LZ4HC blocks again with lz4 1.9.4 (third_party/lz4v194: unchanged, BSD-2) at
-# level 12, its symbols renamed (lz4v194_names.h) like lz4 r131's; the plugin includes its headers by their folder
-# ("lz4v194/lz4hc.h"), so they never stand in for r131's or the system's
-add_library(vgfs_lz4v194 STATIC third_party/lz4v194/vg_lz4.c third_party/lz4v194/vg_lz4hc.c)
-set_target_properties(vgfs_lz4v194 PROPERTIES C_STANDARD 99 POSITION_INDEPENDENT_CODE ON)
-target_compile_options(vgfs_lz4v194 PRIVATE -O2 -w)
 # BZIP2 makes bzip2 streams again with bzip2 1.0.8 (third_party/bzip2108: unchanged, BSD-style), its symbols renamed
 # (bz108_names.h) so that it links beside the system's libbz2, built without its file functions (BZ_NO_STDIO)
 add_library(vgfs_bz108 STATIC third_party/bzip2108/vg_blocksort.c third_party/bzip2108/vg_huffman.c third_party/bzip2108/vg_crctable.c
@@ -113,29 +101,11 @@ target_include_directories(vgfs_xz545 PRIVATE third_party/xz545 third_party/xz54
                            third_party/xz545/simple third_party/xz545/delta)
 target_compile_options(vgfs_xz545 PRIVATE -O2 -w)
 target_include_directories(vgfs_plugins PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
-target_link_libraries(vgfs_plugins PUBLIC vgfs_lzxmakecab vgfs_lzma920 vgfs_lz4r131 vgfs_lz4v194 vgfs_bz108 vgfs_xz545 ZLIB::ZLIB)
-# The VFS4A plugin makes Metro: Last Light Redux's linked LZ4 blocks again with lz4 r117's streaming compressor
-# (third_party/lz4r117: unchanged, BSD-2), its symbols renamed (lz4r117_names.h) like the others'
-add_library(vgfs_lz4r117 STATIC third_party/lz4r117/vg_lz4.c)
-set_target_properties(vgfs_lz4r117 PROPERTIES C_STANDARD 99 POSITION_INDEPENDENT_CODE ON)
-target_compile_options(vgfs_lz4r117 PRIVATE -O2 -w)
-target_link_libraries(vgfs_plugins PUBLIC vgfs_lz4r117)
+target_link_libraries(vgfs_plugins PUBLIC vgfs_lzxmakecab vgfs_lzma920 vgfs_bz108 vgfs_xz545 ZLIB::ZLIB)
 # ZSTD and ZSTDDICT make Tears of the Kingdom's frames again with level-19 encoders adapted from zstd 1.4.5, 1.3.7 and 1.5.7
 # (src/plugins/zstd145/zs145.c and the others: one file each, BSD, their notice kept): compiled as libzstd is, without
 # the plugins' warnings
 set_source_files_properties(src/plugins/zstd145/zs145.c src/plugins/zstd137/zs137.c src/plugins/zstd157/zs157.c PROPERTIES COMPILE_OPTIONS "-w")
-# ARXPAK and MPQ make PKWARE-imploded data again with StormLib's pklib (third_party/pklib: unchanged, MIT), its symbols
-# renamed (pklib_names.h)
-add_library(vgfs_pklib STATIC third_party/pklib/vg_implode.c third_party/pklib/vg_explode.c)
-set_target_properties(vgfs_pklib PROPERTIES C_STANDARD 99 POSITION_INDEPENDENT_CODE ON)
-target_compile_options(vgfs_pklib PRIVATE -O2 -w)
-target_link_libraries(vgfs_plugins PUBLIC vgfs_pklib)
-# MPQ makes the Huffman layer of Warcraft III's sound sectors again with StormLib's coder (third_party/stormhuff: huff.cpp
-# unchanged, MIT; vg_huff.cpp renames its classes and gives C calls)
-add_library(vgfs_stormhuff STATIC third_party/stormhuff/vg_huff.cpp)
-set_target_properties(vgfs_stormhuff PROPERTIES CXX_STANDARD 11 POSITION_INDEPENDENT_CODE ON)
-target_compile_options(vgfs_stormhuff PRIVATE -O2 -w)
-target_link_libraries(vgfs_plugins PUBLIC vgfs_stormhuff)
 if(VGFS_SANITIZE)
     target_compile_options(vgfs_plugins PRIVATE -fsanitize=address,undefined -fno-omit-frame-pointer)
     target_link_options(vgfs_plugins PUBLIC -fsanitize=address,undefined)
@@ -282,14 +252,7 @@ if(VGFS_BUILD_TESTS)
         add_executable(vgfs_ptest_${N} ${T})
         set_target_properties(vgfs_ptest_${N} PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON)
         target_include_directories(vgfs_ptest_${N} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/test/plugins)
-        if(N STREQUAL "bsa")   # it makes LZ4 frames with the plugins' own lz4 r131
-            target_include_directories(vgfs_ptest_${N} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/third_party/lz4r131)
-        endif()
-        if(N STREQUAL "vfs4a" OR N STREQUAL "arxpak" OR N STREQUAL "mpq")   # lz4 r117 ("lz4r117/lz4.h"), pklib ("pklib/pklib.h")
-            target_include_directories(vgfs_ptest_${N} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
-        endif()
-        if(N STREQUAL "unity" OR N STREQUAL "bzip2")   # LZ4HC blocks with the plugins' own lz4 1.9.4 ("lz4v194/lz4hc.h"),
-            # bzip2 streams with their own bzip2 1.0.8 ("bzip2108/bzlib.h")
+        if(N STREQUAL "bzip2")   # bzip2 streams with the plugins' own bzip2 1.0.8 ("bzip2108/bzlib.h")
             target_include_directories(vgfs_ptest_${N} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
         endif()
         if(N STREQUAL "zstd")   # it makes test frames of other settings (and trains a dictionary) with the system's libzstd

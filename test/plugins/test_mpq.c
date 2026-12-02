@@ -4,9 +4,8 @@
  * ADPCM mono and stereo (coded here from the samples, so the plugin meets exceptions), with sector checksums, with
  * incompressible sectors, unnamed (encrypted: kept RAW; not encrypted: listed by block), empty; a sector of junk after
  * its implode stream (kept); damaged archives and records; then real archives given on the command line. */
-#include "pklib/pklib_names.h"
-#include "pklib/pklib.h"
-#include "stormhuff/vg_huff.h"
+#include "dcl.h"
+#include "mpqhuff.h"
 
 #include "ppc.h"
 
@@ -96,16 +95,15 @@ static void adpcm(ptest_buf *o, const unsigned char *pcm, size_t n, int ch, int 
 
 /* ---- implode ------------------------------------------------------------------------------------------------------ */
 
-typedef struct io { const unsigned char *in; size_t n, p; ptest_buf *out; } io;
-static unsigned rb(char *buf, unsigned *size, void *v) { io *x = v; size_t k = *size < x->n - x->p ? *size : x->n - x->p; memcpy(buf, x->in + x->p, k); x->p += k; return (unsigned)k; }
-static void wb(char *buf, unsigned *size, void *v) { io *x = v; ptest_buf_write(x->out, buf, *size); }
 static void imploded(ptest_buf *o, const unsigned char *d, size_t n)
 {
-    static char work[CMP_BUFFER_SIZE];
-    memset(work, 0, sizeof work);
-    unsigned type = 0, dsize = 4096;
-    io x = { d, n, 0, o };
-    implode(rb, wb, work, &x, &type, &dsize);
+    dcl *w = dcl_new();
+    unsigned char *s = malloc(n + n / 2 + 64);
+    size_t len;
+    dcl_implode(w, d, n, 0, 6, s, n + n / 2 + 64, &len);
+    ptest_buf_write(o, s, len);
+    free(s);
+    dcl_free(w);
 }
 
 /* ---- archives ----------------------------------------------------------------------------------------------------- */
@@ -129,7 +127,7 @@ static void compress_sector(ptest_buf *o, const unsigned char *d, size_t n, uint
         ptest_buf ad = { 0 };
         adpcm(&ad, d, n, how == 'A' ? 2 : 1, 5);
         unsigned char *h = malloc(ad.n * 2 + 64);
-        size_t k = vgsh_compress(0, ad.p, ad.n, h, ad.n * 2 + 64);
+        size_t k = mph_compress(0, ad.p, ad.n, h, ad.n * 2 + 64);
         w8(&s, how == 'A' ? 0x81 : 0x41);
         wbytes(&s, h, k);
         free(h); free(ad.p);

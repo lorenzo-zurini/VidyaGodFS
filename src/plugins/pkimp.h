@@ -1,12 +1,11 @@
-/* pkimp.h - PKWARE DCL implode streams (StormLib's pklib, third_party/pklib) for the plugins that hold them (ARXPAK,
- * MPQ): explode a stream, and make one again as it was.
+/* pkimp.h - PKWARE DCL implode streams (dcl.h) for the plugins that hold them (ARXPAK, MPQ): explode a stream, and make
+ * one again as it was.
  *
- * A stream is made again by pklib's implode of its decoded bytes with the stream's own type and dictionary size (its
- * first two bytes), then cut: the first `keep` bytes of implode's output are the stream's, and the bytes after them (the
- * TAIL: the bits after the end marker that PKWARE's DCL left as its output buffer held them, a byte more or less) are
- * kept as they are. A stream whose tail would be longer than PKI_TAIL_MAX bytes is not made again. pklib's implode
- * writes its last byte with bits its work area held from the call before: the work area is cleared before every implode,
- * so what it makes never depends on what it made before. */
+ * A stream is made again by dcl.c's implode (PKWARE's decisions) of its decoded bytes with the stream's own type and
+ * dictionary size (its first two bytes), then cut: the first `keep` bytes of implode's output are the stream's, and the
+ * bytes after them (the TAIL: the bits after the end marker that PKWARE's DCL left as its output buffer held them, a
+ * byte more or less) are kept as they are. A stream whose tail would be longer than PKI_TAIL_MAX bytes is not made
+ * again. Every implode starts from a cleared work area, so what it makes never depends on what it made before. */
 #ifndef VG_PKIMP_H
 #define VG_PKIMP_H
 
@@ -19,7 +18,7 @@ extern "C" {
 
 #define PKI_TAIL_MAX 16u
 
-typedef struct pki pki;     /* a work area (pklib's state: about 40 KiB) */
+typedef struct pki pki;     /* a work area (dcl.h's: about 90 KiB) */
 
 pki *pki_new(void);
 void pki_free(pki *w);

@@ -57,17 +57,14 @@
  *
  * Bounds: at most VG_MAX_MEMBERS files and folders, a directory of at most BSA_MAX_DIR bytes, a stated decoded size of
  * at most 1032 times its stream's bytes plus 1024, an LZ4 piece made again only up to BSA_LZ4_MAX decoded bytes (a
- * larger one is kept RAW). The LZ4 frames are lz4 r131's (third_party/lz4r131, unchanged), the lz4 Bethesda's tools
- * used: lz4 1.7.x already parses some blocks differently (its second match search starts a byte earlier), so the
- * vendored version is part of what version 1 of this plugin is. Which LZ4 settings are tried, for each frame: those of
+ * larger one is kept RAW). The LZ4 frames are lz4 r131's (lz4x.h reproduces its decisions), the lz4 Bethesda's tools
+ * used: lz4 1.7.x already parses some blocks differently (its second match search starts a byte earlier), so r131's
+ * decisions are part of what version 1 of this plugin is. Which LZ4 settings are tried, for each frame: those of
  * the frame before it that was made again, then level 16 and level 9 with the block size, block mode and checksums its
  * header implies; after 16 frames none of which was made again, none is tried (the rest are RAW).
  */
-#include "lz4r131_names.h"
-#include "lz4frame.h"
-#include "lz4frame_static.h"
-
 #include "deflate.h"
+#include "lz4x.h"
 #include "vgplugin.h"
 #include "zfamily.h"
 
@@ -674,34 +671,34 @@ done:
     return rc;
 }
 
-/* ---- LZ4 frames: lz4 r131's LZ4F_compressFrame ------------------------------------------------------------------- */
+/* ---- LZ4 frames: lz4 r131's LZ4F_compressFrame (lz4x.h: its decisions) ------------------------------------------- */
 
 static int lzset_valid(uint32_t s) { uint32_t lv = s & 31; return lv >= 1 && lv <= 16 && s < (1u << 10); }
 
-static void lzset_prefs(uint32_t s, LZ4F_preferences_t *p)
+static void lzset_prefs(uint32_t s, lz4x_fprefs *p)
 {
-    memset(p, 0, sizeof *p);
-    p->compressionLevel = (int)(s & 31);
-    p->frameInfo.blockSizeID = (LZ4F_blockSizeID_t)(4 + ((s >> 5) & 3));
-    p->frameInfo.blockMode = (s >> 7) & 1 ? LZ4F_blockIndependent : LZ4F_blockLinked;
-    p->frameInfo.contentChecksumFlag = (s >> 8) & 1 ? LZ4F_contentChecksumEnabled : LZ4F_noContentChecksum;
-    p->frameInfo.contentSize = (s >> 9) & 1;   /* LZ4F_compressFrame puts the real size in when it is not 0 */
+    p->level = (int)(s & 31);
+    p->bsid = 4 + ((s >> 5) & 3);
+    p->independent = (s >> 7) & 1;
+    p->checksum = (s >> 8) & 1;
+    p->content_size = (s >> 9) & 1;   /* LZ4F_compressFrame puts the real size in (none for no bytes) */
 }
 
-/* makes the frame of src[0, n) with setting s into *out (grown as needed); its size, or SIZE_MAX */
-static size_t lz_make(uint32_t s, const unsigned char *src, size_t n, unsigned char **out, size_t *cap)
+/* makes the frame of src[0, n) with setting s into *out (grown as needed), with the tables *x (made when NULL); its size,
+ * or SIZE_MAX (levels 1 and 2, r131's fast compressor, are never tried, so never in a record) */
+static size_t lz_make(lz4x **x, uint32_t s, const unsigned char *src, size_t n, unsigned char **out, size_t *cap)
 {
-    LZ4F_preferences_t p;
+    lz4x_fprefs p;
     lzset_prefs(s, &p);
-    size_t b = LZ4F_compressFrameBound(n, &p);
+    size_t b = lz4x_r131_frame_bound(n);
     if (b > *cap) {
         unsigned char *q = realloc(*out, b);
         if (!q) return SIZE_MAX;
         *out = q;
         *cap = b;
     }
-    size_t r = LZ4F_compressFrame(*out, *cap, src, n, &p);
-    return LZ4F_isError(r) ? SIZE_MAX : r;
+    if (!*x && !(*x = lz4x_new())) return SIZE_MAX;
+    return lz4x_r131_frame(*x, src, n, &p, *out, *cap);
 }
 
 /* lz4 r131's LZ4F_optimalBSID */
@@ -744,21 +741,7 @@ static uint32_t lz_guess(const unsigned char *h, size_t hn, size_t n, unsigned l
  * does not end exactly at n */
 static size_t lz_decode(const unsigned char *src, size_t n, unsigned char *dst, size_t cap)
 {
-    LZ4F_decompressionContext_t dc;
-    if (LZ4F_isError(LZ4F_createDecompressionContext(&dc, LZ4F_VERSION))) return SIZE_MAX;
-    size_t in = 0, outn = 0, r = 1;
-    while (in < n) {
-        size_t sn = n - in, dn = cap - outn;
-        r = LZ4F_decompress(dc, dst + outn, &dn, src + in, &sn, NULL);
-        if (LZ4F_isError(r)) break;
-        in += sn;
-        outn += dn;
-        if (r == 0) break;
-        if (sn == 0 && dn == 0) { r = 1; break; }     /* no progress: dst is full */
-    }
-    LZ4F_freeDecompressionContext(dc);
-    if (LZ4F_isError(r) || r != 0 || in != n) return SIZE_MAX;
-    return outn;
+    return lz4x_frame_decode(src, n, dst, cap);
 }
 
 /* ---- decode ------------------------------------------------------------------------------------------------------- */
@@ -1032,6 +1015,7 @@ static int bsa_decode(const vg_reader *c, vg_writer *content_out, vg_writer *rec
     size_t bufn = 1u << 20;
     unsigned char *buf = malloc(bufn), *ob = malloc(bufn), *src = NULL, *dst = NULL, *mine = NULL;
     size_t src_cap = 0, dst_cap = 0, mine_cap = 0;
+    lz4x *lzx = NULL;
     vgz_search *zs = vgz_search_new();
     vbuf ix = { 0 }, tail = { 0 };
     unsigned char *dz = NULL;
@@ -1111,7 +1095,7 @@ static int bsa_decode(const vg_reader *c, vg_writer *content_out, vg_writer *rec
                     int seen = 0;
                     for (int j = 0; j < k; ++j) seen |= cand[j] == cand[k];
                     if (seen) continue;
-                    size_t r = lz_make(cand[k], src, d, &dst, &dst_cap);
+                    size_t r = lz_make(&lzx, cand[k], src, d, &dst, &dst_cap);
                     if (r == (size_t)dn && memcmp(dst, mine, r) == 0) { q->kind = K_LZ4; q->lzset = cand[k]; break; }
                 }
                 if (q->kind == K_LZ4) { lz_wins++; lz_last = q->lzset; } else lz_fails++;
@@ -1224,6 +1208,7 @@ done:
     free(ob);
     free(src);
     free(dst);
+    lz4x_free(lzx);
     free(mine);
     free(dz);
     free(ix.p);
@@ -1253,6 +1238,7 @@ typedef struct benc {
     uint64_t cur_piece;            /* the piece the unit cursor is open on, or UINT64_MAX */
     unsigned char *lz_src, *lz_out;
     size_t lz_src_cap, lz_out_cap, lz_n;
+    lz4x *lzx;                     /* the LZ4 encoder's tables */
     uint64_t lz_piece;             /* the piece whose frame lz_out holds, or UINT64_MAX */
     uint64_t ad_piece;             /* the piece whose Adler-32 ad is, or UINT64_MAX */
     uint32_t ad;
@@ -1268,6 +1254,7 @@ static void bsa_encoder_close(void *h)
     vgu_cursor_free(e->cur);
     free(e->lz_src);
     free(e->lz_out);
+    lz4x_free(e->lzx);
     free(e);
 }
 
@@ -1356,7 +1343,7 @@ static int piece_read(benc *e, uint64_t i, uint64_t off, unsigned char *o, size_
                 e->lz_src_cap = (size_t)dec;
             }
             if (rd(e->content, q->content_at, e->lz_src, (size_t)dec) != VG_OK) { seterr(err, errlen, "bsa: the content does not read"); return VG_ERR; }
-            size_t r = lz_make(q->lzset, e->lz_src, (size_t)dec, &e->lz_out, &e->lz_out_cap);
+            size_t r = lz_make(&e->lzx, q->lzset, e->lz_src, (size_t)dec, &e->lz_out, &e->lz_out_cap);
             if (r != dn) { seterr(err, errlen, "bsa: piece %llu's LZ4 frame is not made again at its size", (unsigned long long)i); return VG_ERR; }
             e->lz_n = r;
             e->lz_piece = i;

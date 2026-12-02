@@ -49,7 +49,7 @@
  * marker), then a 64-byte trailer: "VGUNFS01", the file's size, the content's size, where the head begins in the record,
  * its size, the tail's size, where the index begins and its length.
  *
- * A block is made again from its decoded bytes: LZ4 blocks by lz4 1.9.4 (third_party/lz4v194, unchanged), the version
+ * A block is made again from its decoded bytes: LZ4 blocks as lz4 1.9.4 makes them (lz4x.h: its decisions), the version
  * whose level 12 makes Unity 2019-2022's LZ4HC blocks bit for bit (lz4 r131 and 1.7.3 make none, lz4 1.11 misses some),
  * so it is part of what version 1 is; LZMA blocks by the LZMA SDK 9.20 (third_party/lzma920) with the block's
  * properties, the normal mode (bt4) and fb 64 with an end marker: Unity's settings, which make its LZMA bundles bit for
@@ -67,9 +67,7 @@
  * UNITY_HEAD_MAX decoded bytes, a block of at most FS_BLOCK_MAX decoded bytes (LZMA blocks above FS_LZMA_REMAKE_MAX are
  * kept RAW).
  */
-#include "lz4v194/lz4v194_names.h"
-#include "lz4v194/lz4.h"
-#include "lz4v194/lz4hc.h"
+#include "lz4x.h"
 
 #include "LzmaDec.h"
 #include "LzmaEnc.h"
@@ -1042,7 +1040,7 @@ static int fs_unpack(unsigned comp, const unsigned char *src, size_t n, unsigned
     case 1: return lzma_decode(src, n, dst, un, &mark);
     case 2: case 3:
         if (n > INT32_MAX || un > INT32_MAX) return VG_ERR;
-        return LZ4_decompress_safe((const char *)src, (char *)dst, (int)n, (int)un) == (int)un ? VG_OK : VG_ERR;
+        return lz4x_block_decode(src, n, dst, un, 0) == (long)un ? VG_OK : VG_ERR;
     default: return VG_ERR;
     }
 }
@@ -1173,12 +1171,12 @@ done:
 /* ---- making blocks again ------------------------------------------------------------------------------------------ */
 
 typedef struct maker {
-    void *lz4state;
+    lz4x *lz4;
     unsigned char *out;
     size_t cap;
 } maker;
 
-static void maker_free(maker *m) { free(m->lz4state); free(m->out); memset(m, 0, sizeof *m); }
+static void maker_free(maker *m) { lz4x_free(m->lz4); free(m->out); memset(m, 0, sizeof *m); }
 
 static int maker_room(maker *m, size_t n)
 {
@@ -1196,17 +1194,13 @@ static int lzma_props_ok(uint64_t s) { uint64_t pr = s >> 10, fb = (s >> 1) & 51
 static size_t make_block(maker *m, int kind, uint64_t setting, const unsigned char *src, size_t n)
 {
     if (kind == K_LZ4) {
-        if (n > LZ4_MAX_INPUT_SIZE || setting > 12) return SIZE_MAX;
-        int bound = LZ4_compressBound((int)n);
-        if (maker_room(m, (size_t)bound + 1) != VG_OK) return SIZE_MAX;
-        if (!m->lz4state && !(m->lz4state = malloc((size_t)LZ4_sizeofStateHC()))) return SIZE_MAX;
-        int r;
-        if (setting == 0) {
-            /* LZ4_compress_default, in the HC state's room (it is larger than the fast one's) */
-            r = LZ4_compress_fast_extState(m->lz4state, (const char *)src, (char *)m->out, (int)n, bound, 1);
-        } else {
-            r = LZ4_compress_HC_extStateHC(m->lz4state, (const char *)src, (char *)m->out, (int)n, bound, (int)setting);
-        }
+        if (n > 0x7E000000u || setting > 12) return SIZE_MAX;
+        size_t bound = LZ4X_BOUND(n);
+        if (maker_room(m, bound + 1) != VG_OK) return SIZE_MAX;
+        if (!m->lz4 && !(m->lz4 = lz4x_new())) return SIZE_MAX;
+        /* 0: LZ4_compress_default; 10-12: LZ4HC at that level (lz4 1.9.4's decisions, lz4x.h; the other levels are
+         * never tried, so never in a record) */
+        long r = lz4x_v194(m->lz4, src, n, (int)setting, m->out, bound);
         return r > 0 || n == 0 ? (size_t)r : SIZE_MAX;
     }
     if (kind == K_LZMA) {

@@ -5,7 +5,7 @@
  * a gap that is not zeros is kept; a metadata that does not read to its last byte is refused. UNITYFS: bundles of
  * formats 6, 7 and 8 (the blocks info compressed or not, at the start or the end, the data aligned or not) with stored,
  * LZ4HC (lz4 1.9.4 level 12), LZ4 and LZMA (Unity's settings) blocks round-trip, each made again at no cost; a block no
- * setting here makes (LZ4HC level 3, LZMA fb 32) is kept RAW and the bundle still decodes; its nodes are their bytes in
+ * setting here makes (lz4 r131's LZ4HC level 3, LZMA fb 32) is kept RAW and the bundle still decodes; its nodes are their bytes in
  * the content, and a node that is a serialized file decodes again with UNITYSF. Hostile files and records are refused
  * without a crash.
  *
@@ -15,9 +15,7 @@
  */
 #include "ptest.h"
 
-#include "lz4v194/lz4v194_names.h"
-#include "lz4v194/lz4.h"
-#include "lz4v194/lz4hc.h"
+#include "lz4x.h"
 
 #include "LzmaEnc.h"
 
@@ -424,8 +422,11 @@ enum { B_STORED, B_HC12, B_FAST, B_HC3, B_LZMA64, B_LZMA32 };
 
 static size_t lz4_make(int mode, const unsigned char *src, size_t n, unsigned char *dst, size_t cap)
 {
-    if (mode == B_FAST) return (size_t)LZ4_compress_default((const char *)src, (char *)dst, (int)n, (int)cap);
-    return (size_t)LZ4_compress_HC((const char *)src, (char *)dst, (int)n, (int)cap, mode == B_HC12 ? 12 : 3);
+    /* B_HC3: lz4 r131's LZ4HC level 3, which no setting the plugin tries makes */
+    lz4x *x = lz4x_new();
+    long r = mode == B_HC3 ? (long)lz4x_r131_hc(x, src, n, 3, dst, cap) : lz4x_v194(x, src, n, mode == B_FAST ? 0 : 12, dst, cap);
+    lz4x_free(x);
+    return (size_t)r;
 }
 
 static void *sz_alloc(void *p, size_t n) { (void)p; return malloc(n); }
@@ -475,7 +476,7 @@ static void build_fs(ptest_buf *F, uint32_t fmt, unsigned bicomp, int at_end, in
     size_t cn = bi.n;
     if (bicomp == 0) memcpy(cbi, bi.p, bi.n);
     else if (bicomp == 1) cn = lzma_make(64, 1, bi.p, bi.n, cbi, bi.n * 2 + 65536);
-    else cn = (size_t)LZ4_compress_HC((const char *)bi.p, (char *)cbi, (int)bi.n, (int)(bi.n * 2 + 65536), 12);
+    else cn = lz4_make(B_HC12, bi.p, bi.n, cbi, bi.n * 2 + 65536);
     uint32_t flags = bicomp | (at_end ? 0x80u : 0) | (pad ? 0x200u : 0) | 0x40u;
     F->n = 0;
     ptest_buf_write(F, "UnityFS", 8);

@@ -33,8 +33,8 @@
  *   output's length (varint), then ADPCM: the bit shift, the stream's first byte, its exception count and their length
  *   (varints) and its EXCEPTIONS (below); Huffman: its
  *   data type; zlib: the stream's 2 header bytes and its deflate unit (deflate.h: zlib's setting, else its tokens; the
- *   Adler-32 after it is the unit's tail); implode: its type and dictionary size, and the bytes after what pklib's implode
- *   keeps (pkimp.h).
+ *   Adler-32 after it is the unit's tail); implode: its type and dictionary size, and the bytes after what PKWARE's
+ *   implode (dcl.c) keeps (pkimp.h). Huffman is Storm's coder (mpqhuff.c).
  *   ADPCM is made again by the coder of Storm.dll (as StormLib documents it) from the decoded samples. Decoding loses
  *   what the samples were, so the coder run over the decoded samples may choose otherwise at a sample: there the group of
  *   bytes the original has for that sample (its step markers 0x81 and its code or 0x80) is an exception: per exception its
@@ -49,7 +49,7 @@
 #include "deflate.h"
 #include "pkimp.h"
 #include "segrec.h"
-#include "stormhuff/vg_huff.h"
+#include "mpqhuff.h"
 #include "vgplugin.h"
 #include "zfamily.h"
 
@@ -683,7 +683,7 @@ static int sector_decode(dctx *d, const unsigned char *s, size_t sn, unsigned mo
             if (rec && (rb_put(r, cur, 2) || rb_v(r, res.used) || rb_v(r, unit.n) || rb_put(r, unit.p, unit.n))) { free(unit.p); goto oom; }
             free(unit.p);
         } else if (m == 0x01) {
-            got = vgsh_decompress(cur, curn, dst, cap);
+            got = mph_decompress(cur, curn, dst, cap);
             if (!got) { sr_seterr(err, errlen, "mpq: a Huffman stream does not decode"); goto out; }
             if (rec && rb_put(r, cur, 1)) goto oom;
         } else {
@@ -789,7 +789,7 @@ static int gen(void *state, sr_src *src, uint64_t i, const sr_seg *s, const unsi
                 p += un;
             } else if (m == 0x01) {
                 if (rn - p < 1) goto bad;
-                size_t k2 = vgsh_compress(rec[p++], cur, curn, dst, (size_t)on);
+                size_t k2 = mph_compress(rec[p++], cur, curn, dst, (size_t)on);
                 if (k2 != on) { sr_seterr(err, errlen, "mpq: Huffman does not make a stream again"); return VG_ERR; }
             } else {
                 uint64_t en, nexc;
@@ -1025,7 +1025,7 @@ static void mpq_encoder_close(void *e) { sr_enc_close(e); }
 
 const vg_plugin vg_plugin_mpq = {
     VG_PLUGIN_ABI, "MPQ", 1,
-    "Blizzard MPQ, format 0 and 1: encrypted tables and files read by Blizzard's key schedule, sectors made again (zlib family, pklib implode, StormLib Huffman, Storm's ADPCM with exceptions)",
+    "Blizzard MPQ, format 0 and 1: encrypted tables and files read by Blizzard's key schedule, sectors made again (zlib family, PKWARE implode, Storm's Huffman and ADPCM with exceptions)",
     mpq_recognise, mpq_list, mpq_decode, mpq_encoded_size, mpq_encoder_open, mpq_encode, mpq_encoder_close,
     0, NULL, NULL, NULL, NULL   /* no side inputs */
 };
