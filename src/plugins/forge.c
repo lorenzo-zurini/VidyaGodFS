@@ -225,6 +225,7 @@ static int forge_decode_v(const vg_reader *c, int v2, vg_writer *content, vg_wri
     unsigned char *t = malloc(4 * 65536u), *src = malloc(65536 + 4), *dec = malloc(65536), *ops = malloc(65536 + 8);
     lzm_memory mem;
     memset(&mem, 0, sizeof mem);
+    mem.trust = 1;   /* each body is checked as its segment (sr_check) */
     sr_build *b = sr_build_new(v2 ? &SP2 : &SP, content, record, NULL, 0, err, errlen);
     if (!b) goto done;
     if (!t || !src || !dec || !ops) { sr_seterr(err, errlen, "forge: out of memory"); goto done; }

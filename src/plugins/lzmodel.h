@@ -43,7 +43,8 @@
  * LZM_VERSION with the old model kept beside it for the records already made. Only integers: every build makes the
  * same bytes.
  *
- * lzm_make makes a body only when lzm_ops gives the very ops back from it (checked before it returns).
+ * lzm_make makes a body only when lzm_ops gives the very ops back from it (checked before it returns, unless the caller
+ * says it checks the stream itself: lzm_memory.trust).
  */
 #ifndef VG_LZMODEL_H
 #define VG_LZMODEL_H
@@ -83,6 +84,8 @@ typedef struct lzm_memory {
     int streak;                            /* how many estimates in a row chose them */
     uint64_t made, refused, estimates;     /* bodies made, streams refused, estimates run (for tests and reports) */
     uint64_t escapes;                      /* instructions kept whole in the bodies made */
+    int trust;                             /* set by a caller that makes the stream again from each body and compares
+                                              it: lzm_make then skips its own check (the ops decoded again) */
 } lzm_memory;
 
 /* A context: the model's buffers (a few MiB), kept from one stream to the next. Any call takes NULL for a context of

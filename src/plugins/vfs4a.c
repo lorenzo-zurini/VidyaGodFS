@@ -703,6 +703,7 @@ static int vfs_decode_v(const vg_reader *c, int v2, const vg_reader *sides, vg_w
     size_t srccap = 0, deccap = 0;
     dstat st;
     memset(&st, 0, sizeof st);
+    st.mem.trust = 1;   /* each body is checked as its segment (sr_check) */
     sr_build *b = sr_build_new(v2 ? &SP2 : &SP, content, record, &head, 1, err, errlen);
     if (!b) { lfree(&L); return VG_ERR; }
     uint64_t pos = 0;

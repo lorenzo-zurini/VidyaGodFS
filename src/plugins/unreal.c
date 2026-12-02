@@ -1854,6 +1854,7 @@ static int pk_open(upkg *k, vbuild *B, ulayout *L, mlist *ml, const vg_reader *c
     B->decode = decode;
     B->lzot = ver >= 2;
     B->lzom = ver >= 3;
+    B->lzmem.trust = 1;   /* each body makes its block again and is compared (block_lzo) */
     B->L = L;
     if (k->coded) {
         if (decode && !(B->zs = vgz_search_new())) { seterr(err, errlen, "upkg: out of memory"); return VG_ERR; }
@@ -2120,6 +2121,7 @@ static int uechunk_decode_v(const vg_reader *c, int v2, vg_writer *content, vg_w
     B.decode = 1;
     B.lzot = v2 >= 2;
     B.lzom = v2 >= 3;
+    B.lzmem.trust = 1;
     B.L = &L;
     L.segmented = 1;
     urange *r = calloc((size_t)E.n, sizeof *r);

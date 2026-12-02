@@ -845,6 +845,7 @@ int vgs_decode_m(const vg_reader *c, const vgs_plan *plan, const char *magic, co
     lzm_ctx *lzx = NULL;
     lzm_memory lzmem;
     memset(&lzmem, 0, sizeof lzmem);
+    lzmem.trust = 1;   /* each body makes its Yaz0 stream again and is compared */
     vgs_stats st;
     memset(&st, 0, sizeof st);
     uint64_t budget = VGS_VERIFY_MAX;

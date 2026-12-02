@@ -567,6 +567,7 @@ struct vgsc_build {
 int vgsc_model(vgsc_build *b)
 {
     if (!b->lzx) b->lzx = lzm_ctx_new();
+    b->lzmem.trust = 1;   /* each body makes its stream again and is compared (vgsc_refpack) */
     return b->lzx ? VG_OK : VG_ERR;
 }
 

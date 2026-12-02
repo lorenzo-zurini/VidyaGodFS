@@ -1643,8 +1643,9 @@ int lzm_make(lzm_ctx *x, int fmt, const unsigned char *ops, size_t ops_n, const 
         /* the check: the ops again from the body alone */
         bhead h;
         char e2[160];
-        if (read_head(b, bn, &h) || decode_body(mp, &h, b, bn, W, hist, dn, &x->ops, e2, sizeof e2) || x->ops.n != ops_n ||
-            memcmp(x->ops.p, ops, ops_n)) {
+        if (!(mem && mem->trust) &&
+            (read_head(b, bn, &h) || decode_body(mp, &h, b, bn, W, hist, dn, &x->ops, e2, sizeof e2) || x->ops.n != ops_n ||
+             memcmp(x->ops.p, ops, ops_n))) {
             free(b);
             seterr(err, errlen, "lzmodel: the body does not make the ops again");
             goto done;
