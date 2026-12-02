@@ -900,6 +900,7 @@ int vgs_decode(const vg_reader *c, const vgs_plan *plan, const char *magic, cons
                 }
                 unit_n = res.record_end - rec_at;
                 if (res.kind == VGU_FAMILY) { if (kind == VGS_ZLIB) st.zfamily++; else st.deflate_family++; cps.n = 0; }
+                else if (res.kind == VGU_MODEL) { if (kind == VGS_ZLIB) st.zmodel++; else st.deflate_model++; cps.n = 0; }
                 else { if (kind == VGS_ZLIB) st.ztokens++; else st.deflate_tokens++; }
                 uint64_t tat = sat + used, tn = sn - used;
                 if (kind == VGS_ZLIB && tn >= 4) {
@@ -1200,8 +1201,10 @@ int vgs_record_stats(const char *magic, const vg_reader *record, vgs_stats *st, 
         if (kind == VGS_ZLIB || kind == VGS_DEFLATE) rd(record, q->body_at + (kind == VGS_ZLIB ? 2 : 0), &k, 1);
         switch (kind) {
         case VGS_STORED: st->stored++; break;
-        case VGS_ZLIB: if (k == VGU_FAMILY) st->zfamily++; else st->ztokens++; break;
-        case VGS_DEFLATE: if (k == VGU_FAMILY) st->deflate_family++; else st->deflate_tokens++; break;
+        case VGS_ZLIB: if (k == VGU_FAMILY) st->zfamily++; else if (k == VGU_MODEL) st->zmodel++; else st->ztokens++; break;
+        case VGS_DEFLATE:
+            if (k == VGU_FAMILY) st->deflate_family++; else if (k == VGU_MODEL) st->deflate_model++; else st->deflate_tokens++;
+            break;
         case VGS_YAZ0: st->yaz0++; if (q->flags & F_YFAM) st->yaz0_family++; break;
         default: st->raw++; break;
         }

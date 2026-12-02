@@ -10,6 +10,7 @@
  */
 #include "zfamily.h"
 #include "zold.h"
+#include "dmodel.h"
 
 #include <zlib.h>
 
@@ -356,7 +357,10 @@ struct vgz_search {
     run fr;                       /* the latest hit's check, run along the survey (vgz_decode) */
     unsigned char *fpiece, *fcmp;
     uint64_t nfast, ntries, nchecks;   /* vgz_search_counts */
+    vgm_memory mem;               /* the model's (dmodel.h), across the decode's streams */
 };
+
+vgm_memory *vgz_search_memory(vgz_search *s) { return &s->mem; }
 
 vgz_search *vgz_search_new(void) { return vgz_search_new_flags(0); }
 

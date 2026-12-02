@@ -16,7 +16,8 @@
  *     VGS_STORED   its bytes are the file's.
  *     VGS_ZLIB     a zlib stream (RFC 1950: a 2-byte header, raw deflate, the Adler-32 big-endian), then any bytes up
  *                  to the range's end (padding). The deflate stream is a UNIT (deflate.h: the zlib family's setting
- *                  when zlib makes it again, its tokens otherwise); the header and the padding are kept as they are;
+ *                  when zlib makes it again, else the model's correction (dmodel.h), else its tokens); the header and
+ *                  the padding are kept as they are;
  *                  the Adler-32 costs nothing when it is the decoded bytes'.
  *     VGS_DEFLATE  a raw deflate stream, then any bytes up to the range's end; the stream a unit.
  *     VGS_YAZ0     a Yaz0 stream (Nintendo's LZ77: "Yaz0", the decoded size and 8 bytes, big-endian, then groups of a
@@ -89,6 +90,7 @@ void vgs_plan_free(vgs_plan *plan);
 
 typedef struct vgs_stats {
     uint64_t pieces, stored, zfamily, ztokens, deflate_family, deflate_tokens, yaz0, yaz0_family, raw, padded;
+    uint64_t zmodel, deflate_model;   /* zlib and deflate pieces whose stream is a model unit (dmodel.h) */
     uint64_t gaps_raw;          /* gaps kept raw in the record (past VGS_LIT_MAX) */
     uint64_t adler_implied;     /* zlib pieces whose Adler-32 costs nothing */
     int verified_whole;         /* decode made the whole container again and compared it */

@@ -577,7 +577,8 @@ static void crafted(void)
         CHECK(expect_refusal("overlap", &a, "overlap", 1));
         free(a.p);
     }
-    /* one fixed block of 5 MB of zeros: a checkpoint falls between two of its tokens */
+    /* one fixed block of 5 MB of zeros: in ZIP 1 a checkpoint falls between two of its tokens; ZIP 2 keeps it as a model
+     * unit (dmodel.h: no zlib setting makes it), a few bytes */
     {
         static bw w;
         memset(&w, 0, sizeof w);
@@ -591,7 +592,8 @@ static void crafted(void)
         rinfo ri;
         CHECK(read_rinfo(&r, &ri));
         rinfo_free(&ri);
-        CHECK(cp_modes[1] >= 1);
+        if (V == 1) CHECK(cp_modes[1] >= 1);
+        else CHECK(r.n < 2000);
         int zeros = c.n > 5160001;
         for (size_t i = 0; zeros && i < 5160001; ++i) zeros = c.p[30 + 1 + i] == 0;
         CHECK(zeros);

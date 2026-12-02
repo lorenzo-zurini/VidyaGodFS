@@ -424,7 +424,8 @@ static void survey_rules(void)
         deflateEnd(&z);
     }
     S = vgz_search_new();
-    CHECK(decode_unit(s, sn, 200000, NULL, 0, S, &u) && u.res.kind == VGU_TOKENS && encode_unit(&u, s, sn, NULL, 0, 4));
+    /* (no setting makes it: the model unit takes it, dmodel.h) */
+    CHECK(decode_unit(s, sn, 200000, NULL, 0, S, &u) && u.res.kind == VGU_MODEL && encode_unit(&u, s, sn, NULL, 0, 4));
     unit_free(&u);
     vgz_search_counts(S, &fast, &triesN, &checks);
     CHECK(triesN == 12);   /* (one window, memLevel 8: the default strategy's 9 levels, the filtered one's 1 to 3) */

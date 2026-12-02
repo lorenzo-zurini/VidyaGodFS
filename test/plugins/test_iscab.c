@@ -320,7 +320,7 @@ static int do_decode(const ptest_buf *c, const ptest_buf *h, ptest_buf *content,
 }
 
 /* What a record says about its units, read here only to report: the kinds of its units. */
-typedef struct rstat { uint64_t chunks, family, tokens, index_n, first_family; } rstat;
+typedef struct rstat { uint64_t chunks, family, tokens, model, index_n, first_family; } rstat;
 static int gv(const unsigned char *p, size_t n, size_t *i, uint64_t *v)
 {
     *v = 0;
@@ -355,6 +355,7 @@ static rstat record_stats(const vg_reader *rec)
             rec->read(rec->ctx, rat, &kind, 1);
             s.chunks++;
             if (kind == VGU_FAMILY) { if (!s.family) s.first_family = rat; s.family++; } else if (kind == VGU_TOKENS) s.tokens++;
+            else if (kind == VGU_MODEL) s.model++;
             rat += rn;
         }
         rat += tail;
@@ -423,7 +424,7 @@ static void make_sources(void)
 
 /* ---- the synthetic suite ------------------------------------------------------------------------------------------ */
 
-typedef struct stats_total { uint64_t family, tokens; } stats_total;
+typedef struct stats_total { uint64_t family, tokens, model; } stats_total;
 static stats_total TOT;
 
 /* one set: list it, decode and encode it, check its members; returns the record's stats */
@@ -448,10 +449,10 @@ static rstat run_set(const char *label, const sset *S, int joined_from, int join
         ptest_mem rm;
         vg_reader rr = ptest_reader(&rm, record.p, record.n);
         st = record_stats(&rr);
-        TOT.family += st.family; TOT.tokens += st.tokens;
-        fprintf(stderr, "  %s: container %zu, content %zu, record %zu (index %llu), %llu chunks: %llu family, %llu tokens; %zu members\n",
+        TOT.family += st.family; TOT.tokens += st.tokens; TOT.model += st.model;
+        fprintf(stderr, "  %s: container %zu, content %zu, record %zu (index %llu), %llu chunks: %llu family, %llu model, %llu tokens; %zu members\n",
                 label, c.n, content.n, record.n, (unsigned long long)st.index_n, (unsigned long long)st.chunks, (unsigned long long)st.family,
-                (unsigned long long)st.tokens, l.n);
+                (unsigned long long)st.model, (unsigned long long)st.tokens, l.n);
     }
     if (lout) *lout = l; else free_listing(&l);
     if (cout) *cout = content; else free(content.p);
@@ -501,7 +502,7 @@ static void basic_sets(void)
         snprintf(label, sizeof label, "synthetic %s", vn);
         rstat st = run_set(label, &S, 1, 1, &l, &content);
         CHECK(st.family >= 20);
-        CHECK(st.tokens >= 4);      /* stored-blocks.bin (3 chunks) and fixed.bin (3 chunks) */
+        CHECK(st.model >= 4);       /* stored-blocks.bin (3 chunks) and fixed.bin (3 chunks): not zlib's, the model's */
         if (content.p) {
             check_member(label, &l, &content, "readme.txt", text_src, 5000);
             check_member(label, &l, &content, "Data/text.bin", text_src, TEXT_N);
@@ -1001,7 +1002,7 @@ int main(int argc, char **argv)
         basic_sets();
         split_sets();
         refusals();
-        CHECK(TOT.family > 0 && TOT.tokens > 0);
+        CHECK(TOT.family > 0 && TOT.model > 0);
         fuzz(getenv("ISCAB_FUZZ_ROUNDS") ? atoi(getenv("ISCAB_FUZZ_ROUNDS")) : 1500);
     }
     for (int i = 1; i < argc; ++i) {

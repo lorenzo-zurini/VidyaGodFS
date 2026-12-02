@@ -136,11 +136,12 @@ int main(int argc, char **argv)
         st = rec_stats(&r);
         CHECK(st.zfamily == 1 && st.adler_implied == 0);
         free(c.p); free(r.p); free(a.p);
-        /* level 0 (stored blocks): not the family's: its tokens */
+        /* level 0 (stored blocks): not the family's: the model's (a few bytes) */
         a = make_dflt(d, 70000, 0, 0);
         CHECK(round_trip("dflt0", a.p, a.n, NULL, &c, &r, 50));
         st = rec_stats(&r);
-        CHECK(st.ztokens == 1 && st.zfamily == 0);
+        CHECK(st.zmodel == 1 && st.ztokens == 0 && st.zfamily == 0);
+        CHECK(r.n < 400);
         free(c.p); free(r.p); free(a.p);
         /* a damaged stream: RAW, the container still made again, the member zeros */
         a = make_dflt(d, n, 9, 0);

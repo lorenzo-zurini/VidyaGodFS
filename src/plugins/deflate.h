@@ -136,12 +136,16 @@ int vgd_cursor_read(vgd_cursor *c, uint64_t off, void *buf, size_t n, char *err,
  *   1  VGU_TOKENS  the stream's token record as above (vgd_decode, its bits from the next record byte), then the tail;
  *   2  VGU_FAMILY  the stream as zlib's deflate makes it from its content (zfamily.h: a setting, a check of this build's
  *                  zlib, the stream's sizes and a CRC-32 of every 256 KiB of it), then the tail.
+ *   3  VGU_MODEL   any other stream: a model's parameters and the coded corrections to its predictions (dmodel.h: a few
+ *                  per cent of the stream where its tokens took about half), then the tail.
  *
  * So token units and family units sit side by side in one record, and a later kind can join them. Decode tries the
  * family first when it is given a search (zfamily.h), and falls back to tokens when no setting gives the stream bit for
- * bit. The container keeps, per unit, where its record bytes are, its range's size and its stream's size (the tail is
- * the difference), and a token unit's checkpoints. */
-enum { VGU_TOKENS = 1, VGU_FAMILY = 2 };
+ * bit; then the model (dmodel.h), and tokens only when the model is not made (a stream past its limits, or one it does not
+ * code smaller than tokens). Builds before kind 3 refuse a record that has one (vgu_check). The container keeps, per
+ * unit, where its record bytes are, its range's size and its stream's size (the tail is the difference), and a token
+ * unit's checkpoints. */
+enum { VGU_TOKENS = 1, VGU_FAMILY = 2, VGU_MODEL = 3 };
 
 typedef struct vgz_search vgz_search;   /* zfamily.h */
 
@@ -164,7 +168,7 @@ typedef struct vgu_decode_result {
     uint64_t used;                     /* the stream's bytes (the range's other n - used are the tail) */
     uint64_t produced;                 /* inflated bytes */
     uint64_t record_end;               /* record_at plus the unit's bytes */
-    int kind;                          /* VGU_TOKENS or VGU_FAMILY */
+    int kind;                          /* VGU_TOKENS, VGU_FAMILY or VGU_MODEL */
 } vgu_decode_result;
 
 /* Decodes one unit. Refused unless its encoder gives the range back bit for bit (a token unit is checked as vgd_decode
@@ -188,7 +192,8 @@ typedef struct vgu_cursor vgu_cursor;
 vgu_cursor *vgu_cursor_new(void);
 void vgu_cursor_free(vgu_cursor *c);
 /* What an encoder checks when it opens, for each unit: a family unit's setting is one this build's zlib makes the same
- * bytes with (zfamily.h: its known-answer check), its fields consistent; a token unit needs nothing here. */
+ * bytes with (zfamily.h: its known-answer check), its fields consistent; a model unit's version, parameters and
+ * segments are this build's (dmodel.h); a token unit needs nothing here. */
 int vgu_check(vgu_cursor *c, const vg_reader *record, uint64_t rec_at, uint64_t rec_end, char *err, size_t errlen);
 /* Starts the cursor on a unit (the readers outlive it); then any range of it reads, in any order. */
 int vgu_cursor_open(vgu_cursor *c, const vg_reader *content, const vg_reader *record, const vgu_unit *u,

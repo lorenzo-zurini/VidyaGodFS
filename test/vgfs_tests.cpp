@@ -25,6 +25,7 @@
 #include "treelayer.h"
 #include "descbuilders.h"
 #include "pluginsource.h"
+#include "vgseg.h"
 #include <nlohmann/json.hpp>
 #include "lz4family.h"
 #include "lzxmakecab.h"
@@ -3932,6 +3933,98 @@ TEST(classic_plugins_list_and_code_through_the_host) {
     CHECK(Named.size() == 2 && Named[0].path == "CLASSES.2da" && Named[1].path == "SW1H01.itm");
     std::vector<plugins::Member> None;
     CHECK(!plugins::List(*Key, *Content, None, Err));   //its side input is missing
+}
+
+namespace {
+//A zlib stream no zlib setting makes: fixed-Huffman blocks of a greedy matcher that remembers one position per hash and
+//sends at most 7 bytes a match, split every 5000 tokens, with a stored block of 1000 bytes in the middle.
+std::vector<uint8_t> oddZlib(const std::vector<uint8_t> &D) {
+    std::vector<uint8_t> O = { 0x78, 0xDA };
+    uint64_t Acc = 0; int N = 0;
+    auto Put = [&](uint32_t V, int K) { Acc |= uint64_t(V) << N; N += K; while (N >= 8) { O.push_back(uint8_t(Acc)); Acc >>= 8; N -= 8; } };
+    auto Huff = [&](uint32_t Code, int Len) { uint32_t R = 0; for (int i = 0; i < Len; ++i) R |= ((Code >> i) & 1) << (Len - 1 - i); Put(R, Len); };
+    auto Lit = [&](unsigned S) {
+        if (S < 144) Huff(0x30 + S, 8); else if (S < 256) Huff(0x190 + S - 144, 9); else if (S < 280) Huff(S - 256, 7); else Huff(0xC0 + S - 280, 8);
+    };
+    static const uint16_t DB[30] = { 1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577 };
+    static const uint8_t DX[30] = { 0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13 };
+    std::vector<int64_t> Last(1 << 14, -1);
+    size_t I = 0, Toks = 0;
+    const size_t StoredAt = D.size() / 2;
+    bool StoredDone = false, Open = false;
+    while (I < D.size()) {
+        if (!StoredDone && I >= StoredAt) {
+            if (Open) { Lit(256); Open = false; }
+            Put(0, 1); Put(0, 2); Put(0, (8 - N) & 7);
+            const size_t K = std::min<size_t>(1000, D.size() - I);
+            Put(uint32_t(K), 16); Put(uint32_t(~K & 0xFFFF), 16);
+            for (size_t j = 0; j < K; ++j) Put(D[I + j], 8);
+            I += K; StoredDone = true; continue;
+        }
+        if (!Open || Toks % 5000 == 0) { if (Open) Lit(256); Put(0, 1); Put(1, 2); Open = true; }
+        ++Toks;
+        size_t L = 0, Dist = 0;
+        if (I + 3 <= D.size()) {
+            const uint32_t H = (uint32_t(D[I]) << 8 ^ uint32_t(D[I + 1]) << 4 ^ D[I + 2]) & 0x3FFF;
+            const int64_t Q = Last[H];
+            Last[H] = int64_t(I);
+            if (Q >= 0 && I - size_t(Q) <= 32768)
+                while (L < 7 && I + L < D.size() && D[size_t(Q) + L] == D[I + L]) ++L;
+            Dist = I - size_t(Q);
+        }
+        if (L < 3) { Lit(D[I++]); continue; }
+        Lit(257 + unsigned(L - 3));
+        int Ds = 29; while (DB[Ds] > Dist) --Ds;
+        Huff(uint32_t(Ds), 5); Put(uint32_t(Dist - DB[Ds]), DX[Ds]);
+        I += L;
+    }
+    if (Open) Lit(256);
+    Put(1, 1); Put(1, 2); Lit(256);   //an empty final fixed block
+    Put(0, (8 - N) & 7);
+    const uint32_t A = adler32(adler32(0, nullptr, 0), D.data(), uInt(D.size()));
+    for (int i = 3; i >= 0; --i) O.push_back(uint8_t(A >> (8 * i)));
+    return O;
+}
+} // namespace
+
+//A deflate stream no zlib setting makes (DCX's, via vgseg) becomes a MODEL unit: the record keeps the corrections to the
+//model's predictions (a few per cent of the stream, where its tokens took half), and the host reads it back bit for bit.
+TEST(a_deflate_stream_zlib_does_not_make_is_kept_as_the_models_corrections) {
+    const vg_plugin *Dcx = plugins::Find("DCX", 1);
+    CHECK(Dcx != nullptr);
+    if (!Dcx) return;
+    std::vector<uint8_t> Data;
+    std::mt19937 R(5);
+    const char *Words[] = { "hunter ", "yharnam ", "blood ", "echoes ", "the ", "of ", "moon ", "\n" };
+    while (Data.size() < 300000) {
+        if (R() % 10 == 0) Data.push_back(uint8_t(R()));
+        else for (const char *W = Words[R() % 8]; *W; ++W) Data.push_back(uint8_t(*W));
+    }
+    const std::vector<uint8_t> Z = oddZlib(Data);
+    {   //it is deflate (zlib inflates it), and not zlib's
+        std::vector<uint8_t> Back(Data.size());
+        uLongf Bn = uLongf(Back.size());
+        CHECK(uncompress(Back.data(), &Bn, Z.data(), uLong(Z.size())) == Z_OK && Bn == Data.size() && Back == Data);
+    }
+    std::vector<uint8_t> Dc;
+    auto U32 = [&](uint32_t V) { for (int i = 3; i >= 0; --i) Dc.push_back(uint8_t(V >> (8 * i))); };
+    auto Str = [&](const char *S, size_t N) { Dc.insert(Dc.end(), S, S + N); };
+    Str("DCX\0", 4); U32(0x10000); U32(0x18); U32(0x24); U32(0x44); U32(0x4C);
+    Str("DCS\0", 4); U32(uint32_t(Data.size())); U32(uint32_t(Z.size()));
+    Str("DCP\0DFLT", 8); U32(0x20); U32(0x09000000); U32(0); U32(0); U32(0); U32(0x00010100);
+    Str("DCA\0", 4); U32(8);
+    Dc.insert(Dc.end(), Z.begin(), Z.end());
+    std::vector<uint8_t> C, Rec;
+    CHECK(consoleRoundTrip(*Dcx, Dc, C, Rec, nullptr));
+    CHECK(C == Data);
+    struct Rv { static int Read(void *Ctx, uint64_t At, void *Buf, size_t N) { std::memcpy(Buf, static_cast<std::vector<uint8_t> *>(Ctx)->data() + At, N); return VG_OK; } };
+    vg_reader RR{ &Rec, Rec.size(), Rv::Read };
+    vgs_stats St;
+    char E[256] = "";
+    CHECK(vgs_record_stats("VGDCX1\0", &RR, &St, E, sizeof E) == VG_OK);
+    CHECK_EQ(St.zmodel, uint64_t(1));
+    CHECK_EQ(St.ztokens + St.zfamily, uint64_t(0));
+    CHECK(Rec.size() * 5 < Z.size());               //the corrections (about 9%), not the stream's tokens (about half)
 }
 
 // KEEP-subtree durability: MODIFYING a file that exists only in a LOWER layer, under an rw-passthrough
