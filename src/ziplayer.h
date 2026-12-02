@@ -9,6 +9,9 @@
 #include <memory>
 #include <cstdint>
 #include <ctime>
+#include <atomic>
+#include <functional>
+#include <mutex>
 
 //One file entry inside a zip layer, captured at index time.
 struct ZipEntry {
@@ -45,8 +48,51 @@ struct ZipIndex {
     std::string                 archivePath;  // for diagnostics only
     std::shared_ptr<ByteSource> src;          // the archive byte stream (file or delta view)
     std::unordered_map<std::string, ZipEntry>              byName;      // files + explicit dir entries
-    std::unordered_map<std::string, std::set<std::string>> dirChildren; // parent vrel → child segment names
+    using Children = std::unordered_map<std::string, std::set<std::string>>;
+    Children dirChildren; // parent vrel → child segment names
 };
+
+//A layer's index as the running filesystem holds it: made again from its archive's bytes when it is not in memory. A
+//mount of a chain of 900 versions, each at a place of its own (a catalogue hashing every version), held 900 indexes of
+//up to 28,000 members, over 5 GB: now the indexes nothing used lately go once they pass a budget, and come back when a
+//lookup needs them. An index in use (a lookup's result, an open file) stays while it is held, whatever the budget; one
+//used within the last moments (VGFS_INDEX_GRACE_MS, 2 s) is never dropped for another, so a mount that needs more
+//indexes at once than its budget holds them all, as before, rather than making them again on every lookup.
+//An index that cannot be made again (a tree's, a view's, a listing's) is kept for good.
+class ZipIndexHandle
+{
+public:
+    using Builder = std::function<std::shared_ptr<ZipIndex>()>;
+    //Kept for good.
+    static std::shared_ptr<ZipIndexHandle> Kept(std::shared_ptr<ZipIndex> Z);
+    //Made again by Rebuild whenever it is not held: Z, made already (or null), goes to the cache, which may drop it.
+    static std::shared_ptr<ZipIndexHandle> Lazy(std::shared_ptr<ZipIndex> Z, Builder Rebuild);
+    ~ZipIndexHandle();
+    //The index, held while the pointer is: made again if it went. Null when it no longer builds (its bytes do not read).
+    std::shared_ptr<ZipIndex> Get();
+    //Whether its index is in memory now (tests).
+    bool Resident() const;
+    size_t bytes = 0;                        // its index's estimated size (ZipIndexBytes)
+    std::atomic<uint64_t> lastUse{ 0 };      // the cache's clock at its last Get (0: never asked for)
+    std::atomic<int64_t> lastUseMs{ INT64_MIN / 2 };   // the steady clock then, in ms
+    std::atomic<bool> inCache{ false };      // set under the cache's lock
+private:
+    ZipIndexHandle() = default;
+    mutable std::mutex Mu;                   // one maker at a time
+    std::shared_ptr<ZipIndex> Strong;        // Kept
+    std::weak_ptr<ZipIndex> Weak;            // Lazy: alive while the cache or a caller holds it
+    Builder Rebuild;
+};
+//The estimated memory of an index (its names, entries and folders as the containers hold them).
+size_t ZipIndexBytes(const ZipIndex &Z);
+//The budget for the indexes the process holds beyond those in use: VGFS_INDEX_CACHE_MB, else a 128th of memory between
+//64 and 256 MiB. Set: tests (0: the default again).
+size_t ZipIndexBudget();
+void   SetZipIndexBudget(size_t Bytes);
+void   SetZipIndexGraceMs(long long Ms);     // tests (negative: the default again)
+size_t ZipIndexCachedBytes();               // what the cache holds now
+long long DebugZipIndexBuilds();             // TEST ONLY: indexes made again after they went
+long long DebugZipIndexDrops();              // TEST ONLY: indexes the cache dropped
 
 //What a link that leads to no file inside its archive resolves to, once worked out (ZipEntry::linkTo).
 extern const ZipEntry kNoZipTarget;
@@ -62,7 +108,8 @@ std::shared_ptr<ZipIndex> BuildZipIndexLibzip(std::shared_ptr<ByteSource> Src, c
 //NOT owned). There is no materialization (no memory buffer, no temp file).
 struct ZipReader {
     bool        stored = false;
-    ByteSource *src    = nullptr;  // borrowed (ZipIndex::src.get())
+    ByteSource *src    = nullptr;  // borrowed (ZipIndex::src.get(), or the entry's own bytes): `keep` holds them
+    std::shared_ptr<ZipIndex> keep;   // the index the entry is in, held while the file is open (it may go from the cache)
     uint64_t    dataOffset = 0;
     uint64_t    size = 0;
 };
@@ -73,7 +120,7 @@ uint64_t ZipDataOffset(const ZipIndex &Z, const ZipEntry &E);
 
 //Prepares Out to serve entry E. STORED → zero-copy reader. A compressed entry returns -EIO (the app blocks
 //non-STORE zips up front; this guards the fallback path).
-int OpenZipEntry(ZipIndex &Z, const ZipEntry &E, ZipReader &Out);
+int OpenZipEntry(const std::shared_ptr<ZipIndex> &Z, const ZipEntry &E, ZipReader &Out);
 
 //Symlink flattening: chases a symlink entry to its final NON-symlink target WITHIN the same archive
 //(targets resolve against the entry's own directory, using the zip's INTERNAL names — i.e. the tree as

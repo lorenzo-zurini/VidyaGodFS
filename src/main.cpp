@@ -9,6 +9,9 @@
 #include <climits>
 #include <cstdlib>
 #include <string>
+#ifdef __GLIBC__
+#include <malloc.h>      // mallopt: a fixed mmap threshold
+#endif
 
 // vidyagodfs <spec.json> <mountpoint> [--watch-pid <pid>] [--uncached] [extra backend opts...]
 //
@@ -59,6 +62,13 @@ int main(int argc, char **argv)
         backendArgs.push_back(a);
     }
 
+#ifdef __GLIBC__
+    //The decompressed delta blocks (256 KiB each, a cache of up to 1 GiB) are mapped and unmapped one by one, never laid
+    //in the heap among the small allocations that outlive them: glibc raises its threshold to the size of the first one
+    //freed, and from then on every block went into a thread's heap, which kept its holes. Hashing a chain of 874 versions
+    //through the mount held 2.8 GB with the threshold moving, 1.8 GB with it fixed here.
+    mallopt(M_MMAP_THRESHOLD, 128 * 1024);
+#endif
     Spec spec;
     std::string err;
     if (!ParseSpec(specPath, spec, err)) { std::cerr << "[vidyagodfs] " << err << "\n"; return 1; }

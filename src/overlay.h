@@ -55,7 +55,7 @@ struct Layer {
     // delta never surfaces at all; this covers the rest (a base surfacing partly outside the delta).
     std::vector<std::string> maskedUnder;
     int         priority = 0;
-    std::shared_ptr<ZipIndex> zip;  // Zip layers only
+    std::shared_ptr<ZipIndexHandle> zip;  // Zip layers only: its index, made again when it went (ZipIndexHandle)
     std::string fileVPath;   // File layers only: where it appears — target [+ "/"] + basename(source), or its submount's path
     std::string fileBase;    // File layers only: the name it appears by — basename(fileVPath)
     std::shared_ptr<KeptMasks> kept;   // rw Dir layers (kept folders) only
@@ -176,7 +176,8 @@ struct ResolveResult {
     HitKind          kind = HitKind::None;
     std::string      hostPath;            // WriteLayer / DirLayer / FileLayer real host path
     const Layer *    layer = nullptr;     // matched Dir/File/Zip layer
-    const ZipEntry * zipEntry = nullptr;  // ZipEntry hits
+    const ZipEntry * zipEntry = nullptr;  // ZipEntry hits: an entry of `zip`
+    std::shared_ptr<ZipIndex> zip;        // ZipEntry hits: the layer's index, held while the result is
     bool             rwPassthrough = false;
 };
 

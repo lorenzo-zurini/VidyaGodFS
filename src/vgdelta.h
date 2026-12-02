@@ -105,6 +105,10 @@ public:
     std::span<const FlatSeg> flatRuns() const { return Segs; }
     // Whether its flat map lies in a scratch file on the SSD, mapped, rather than in memory (tests).
     bool     runsOnDisk() const { return SegKeep != nullptr; }
+    // Its flat map's pages a read touched, given back (a mapped one; one in memory holds on): they page in again from the
+    // scratch file when a read needs them.
+    void     release() override;
+    ~DeltaByteSource() override;
     //Whether a run continues the one before it (the same kind, from where it ended, of the same file): never, once
     //Create has joined them (tests).
     bool     runsLeftUnjoined() const {
@@ -125,9 +129,10 @@ private:
 
     std::shared_ptr<ByteSource>              BaseSrc;    // the ULTIMATE (non-delta) base — for COPY
     std::vector<std::shared_ptr<AddSource>>  AddSources; // one per delta file surviving in the flattened chain
-    //flat, sorted by targetOff, gap-free over [0,TargetSize): in OwnSegs, or (over kSpillSegBytes) in an unlinked
-    //scratch file on the SSD, mapped (SegKeep), so a mount of a long chain holds no map in memory (KCD1's 131 layers held
-    //5.8 GB, a map of the whole chain each)
+    //flat, sorted by targetOff, gap-free over [0,TargetSize): in OwnSegs, or (over VGFS_SPILL_SEG_BYTES, or once the
+    //maps in memory pass VGFS_SEG_MEMORY_MB) in an unlinked scratch file on the SSD, mapped (SegKeep), so a mount of a
+    //long chain holds no map in memory (KCD1's 131 layers held 5.8 GB, a map of the whole chain each; Minecraft's 874
+    //held 1.3 GB in maps of under 4 MiB each)
     std::span<const FlatSeg>                 Segs;
     std::vector<FlatSeg>                     OwnSegs;
     std::shared_ptr<void>                    SegKeep;
@@ -138,6 +143,12 @@ private:
     size_t                                   PrefNext = 0;
 
 };
+
+// The bytes of flat maps the process holds in memory now (not those mapped from scratch files), and how much it keeps
+// so before every further map goes to the SSD: VGFS_SEG_MEMORY_MB, else 64 MiB (a game's few deltas stay in memory).
+size_t HeldSegBytes();
+size_t SegMemoryBudget();
+void   SetSegMemoryBudget(size_t Bytes);   // tests (0: the default again)
 
 // The bytes of decompressed ADD blocks the process holds now (all delta views together), and the most it keeps.
 size_t CachedBlockBytes();

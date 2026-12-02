@@ -2444,14 +2444,14 @@ TEST(an_archive_is_indexed_without_reading_its_members) {
     const ZipEntry &E = M->byName.at("m123.txt");
     ZipReader R;
     const int before = manySrc->reads.load();
-    CHECK_EQ(OpenZipEntry(*M, E, R), 0);
+    CHECK_EQ(OpenZipEntry(M, E, R), 0);
     char buf[16] = {0};
     CHECK_EQ(ReadZipEntry(R, buf, sizeof buf, 0), 4);
     CHECK_EQ(std::string(buf, 4), std::string("y123"));
     const int opened = manySrc->reads.load();
     CHECK(opened > before);
     ZipReader R2;
-    CHECK_EQ(OpenZipEntry(*M, E, R2), 0);
+    CHECK_EQ(OpenZipEntry(M, E, R2), 0);
     CHECK_EQ(manySrc->reads.load(), opened);                    // its header is known now
 }
 
@@ -2470,9 +2470,9 @@ TEST(a_member_whose_local_header_is_damaged_does_not_open) {
     CHECK(Z && Z->byName.count("bad.txt"));
     if (!Z) return;
     ZipReader R;
-    CHECK_EQ(OpenZipEntry(*Z, Z->byName.at("bad.txt"), R), -EIO);
+    CHECK_EQ(OpenZipEntry(Z, Z->byName.at("bad.txt"), R), -EIO);
     CHECK_EQ(ZipDataOffset(*Z, Z->byName.at("bad.txt")), UINT64_MAX);
-    CHECK_EQ(OpenZipEntry(*Z, Z->byName.at("ok.txt"), R), 0);
+    CHECK_EQ(OpenZipEntry(Z, Z->byName.at("ok.txt"), R), 0);
 }
 
 // A stored member read by handing over its archive's file (the splice path, VfsReadFrom) is handed at its own bytes:
@@ -2582,11 +2582,11 @@ TEST(a_read_through_a_delta_asks_for_its_runs_before_reading_them) {
     if (!Z) return;
     R->asked.clear();
     ZipReader Zr;
-    CHECK_EQ(OpenZipEntry(*Z, Z->byName.at("a.dll"), Zr), 0);
+    CHECK_EQ(OpenZipEntry(Z, Z->byName.at("a.dll"), Zr), 0);
     CHECK_EQ(R->asked.size(), (size_t)1);
     if (!R->asked.empty()) { CHECK_EQ(R->asked[0].first, Zr.dataOffset); CHECK_EQ(R->asked[0].second, (uint64_t)5000); }
     R->scat = false;
-    CHECK_EQ(OpenZipEntry(*Z, Z->byName.at("a.dll"), Zr), 0);
+    CHECK_EQ(OpenZipEntry(Z, Z->byName.at("a.dll"), Zr), 0);
     CHECK_EQ(R->asked.size(), (size_t)1);
 }
 
@@ -2836,7 +2836,7 @@ TEST(the_index_from_the_directory_walk_is_libzips) {
             const auto It = A->byName.find(N);
             if (It == A->byName.end()) continue;
             ZipReader R; char buf[32] = {0};
-            CHECK_EQ(OpenZipEntry(*A, It->second, R), 0);                    // served: its bytes read
+            CHECK_EQ(OpenZipEntry(A, It->second, R), 0);                    // served: its bytes read
             const int got = ReadZipEntry(R, buf, sizeof buf, 0);
             CHECK_EQ(std::string(buf, got > 0 ? (size_t)got : 0), Want);
         }
@@ -2909,7 +2909,7 @@ TEST(a_central_directory_longer_than_one_read_is_walked_whole) {
         CHECK(It != Z->byName.end());
         if (It == Z->byName.end()) continue;
         ZipReader R; char buf[16] = {0};
-        CHECK_EQ(OpenZipEntry(*Z, It->second, R), 0);
+        CHECK_EQ(OpenZipEntry(Z, It->second, R), 0);
         const int got = ReadZipEntry(R, buf, sizeof buf, 0);
         CHECK_EQ(std::string(buf, got > 0 ? (size_t)got : 0), std::to_string(i));
     }
@@ -8817,6 +8817,150 @@ TEST(a_delta_chains_flat_map_lies_on_the_ssd_not_in_memory) {
     setenv("VGFS_SPILL_SEG_BYTES", "1000000000", 1);
     auto M1 = vgdelta::DeltaByteSource::Create(std::make_shared<MemByteSource>(D1), std::make_shared<MemByteSource>(V0), err);
     CHECK(M1 && !M1->runsOnDisk());
+}
+
+//A chain of hundreds of versions mounted side by side, each at a place of its own (the catalogue hashing every version of
+//Minecraft: 874 deltas, 11.6 M members, held 5.1 GB of indexes and 1.3 GB of flat maps, and was killed at 8 GB): its
+//indexes past their budget go and are made again when a lookup needs them, its flat maps past theirs lie in scratch
+//files, and every member reads as that version has it — the first, a middle, the last, the first again once it went,
+//and a file held open across all of that. In a child whose private memory may grow by only 40 MiB (RLIMIT_DATA), the
+//whole chain's indexes being about 115 MiB. Teeth: keep every index (eager, as before); never drop one from the cache;
+//make an index again from another version's bytes; drop the hold an open file or a lookup has on its index.
+static std::string chainMember(int K, int V) {          // member K as version V has it: changed every (K % 7 + 2) versions
+    const int M = K % 7 + 2, U = V - V % M;
+    std::string S = "member " + std::to_string(K) + " as changed in version " + std::to_string(U) + "\n";
+    return S + S;
+}
+static std::string chainName(int K) { return "data/group_" + std::to_string(K % 13) + "/a_member_with_a_name_long_enough_to_allocate_" + std::to_string(K) + ".txt"; }
+static int chainMembers(int V) { return 700 + V; }       // a version adds one member
+//A .vgdelta of Cur over Prev written here, quickly (GenerateDelta took 0.7 s a version): runs of 32 bytes or more found
+//in Prev by a hash of each aligned 32 bytes and extended, the rest one ADD stream in 256 KiB zstd blocks.
+static std::vector<uint8_t> quickDelta(const std::vector<uint8_t> &Prev, const std::vector<uint8_t> &Cur) {
+    constexpr size_t W = 32;
+    const auto Hash = [](const uint8_t *P) { uint64_t H = 1469598103934665603ull; for (size_t I = 0; I < W; ++I) H = (H ^ P[I]) * 1099511628211ull; return H; };
+    std::unordered_map<uint64_t, size_t> At;
+    for (size_t I = 0; I + W <= Prev.size(); I += W) At.try_emplace(Hash(&Prev[I]), I);
+    std::vector<std::tuple<uint8_t, uint64_t, uint64_t>> Segs;   // kind, len, src
+    std::vector<uint8_t> Add;
+    const auto Literal = [&](uint8_t B) {
+        if (Segs.empty() || std::get<0>(Segs.back()) != vgdelta::KIND_ADD) Segs.emplace_back(vgdelta::KIND_ADD, 0, Add.size());
+        ++std::get<1>(Segs.back()); Add.push_back(B);
+    };
+    for (size_t P = 0; P < Cur.size();)
+    {
+        const auto It = P + W <= Cur.size() ? At.find(Hash(&Cur[P])) : At.end();
+        if (It == At.end() || std::memcmp(&Prev[It->second], &Cur[P], W) != 0) { Literal(Cur[P++]); continue; }
+        size_t S = It->second, N = W;
+        while (P + N < Cur.size() && S + N < Prev.size() && Prev[S + N] == Cur[P + N]) ++N;
+        Segs.emplace_back(vgdelta::KIND_COPY, N, S); P += N;
+    }
+    std::vector<uint8_t> Out;
+    const auto U32 = [&](uint32_t V) { for (int I = 0; I < 4; ++I) Out.push_back(uint8_t(V >> (8 * I))); };
+    const auto U64 = [&](uint64_t V) { U32(uint32_t(V)); U32(uint32_t(V >> 32)); };
+    const auto Z = [](const std::vector<uint8_t> &R) { std::vector<uint8_t> C(ZSTD_compressBound(R.size())); C.resize(ZSTD_compress(C.data(), C.size(), R.data(), R.size(), 1)); return C; };
+    std::vector<uint8_t> SegRaw, BlkRaw, Frames;
+    for (const auto &[K, L, Src] : Segs) { SegRaw.push_back(K); for (int I = 0; I < 8; ++I) SegRaw.push_back(uint8_t(L >> (8 * I))); for (int I = 0; I < 8; ++I) SegRaw.push_back(uint8_t(Src >> (8 * I))); }
+    uint32_t Blocks = 0;
+    for (size_t B = 0; B < Add.size(); B += vgdelta::DEFAULT_BLOCK, ++Blocks)
+    {
+        const std::vector<uint8_t> Raw(Add.begin() + (std::ptrdiff_t)B, Add.begin() + (std::ptrdiff_t)std::min(Add.size(), B + vgdelta::DEFAULT_BLOCK));
+        const std::vector<uint8_t> F = Z(Raw);
+        for (int I = 0; I < 8; ++I) BlkRaw.push_back(uint8_t(Frames.size() >> (8 * I)));
+        for (int I = 0; I < 4; ++I) BlkRaw.push_back(uint8_t(F.size() >> (8 * I)));
+        for (int I = 0; I < 4; ++I) BlkRaw.push_back(uint8_t(Raw.size() >> (8 * I)));
+        Frames.insert(Frames.end(), F.begin(), F.end());
+    }
+    Out.insert(Out.end(), vgdelta::MAGIC, vgdelta::MAGIC + 4); U32(vgdelta::VERSION); U32(vgdelta::DEFAULT_BLOCK);
+    U64(Cur.size()); U64(Prev.size()); U64(vgdelta::Fnv1a64(Prev.data(), Prev.size())); U32((uint32_t)Segs.size()); U32(Blocks);
+    for (const std::vector<uint8_t> *T : { &SegRaw, &BlkRaw }) { const auto C = Z(*T); U64(C.size()); U64(T->size()); Out.insert(Out.end(), C.begin(), C.end()); }
+    Out.insert(Out.end(), Frames.begin(), Frames.end());
+    return Out;
+}
+
+TEST(a_chain_of_hundreds_of_versions_mounts_side_by_side_in_bounded_memory) {
+    TmpDir t;
+    std::filesystem::create_directories(t / "scratch");
+    setenv("VIDYAGODFS_SCRATCH", t.str("scratch").c_str(), 1);
+    struct Unset { ~Unset() { unsetenv("VIDYAGODFS_SCRATCH"); } } U;
+    constexpr int N = 300;
+    Spec sp; sp.mountpoint = "/m"; sp.readOnly = true;
+    std::vector<uint8_t> Prev;
+    for (int V = 0; V < N; ++V)
+    {
+        std::vector<std::tuple<std::string, std::string, bool>> E;
+        for (int K = 0; K < chainMembers(V); ++K) E.emplace_back(chainName(K), chainMember(K, V), false);
+        const fs::path Z = t / ("v" + std::to_string(V) + ".zip");
+        writeStoreZip(Z, E);
+        std::ifstream In(Z, std::ios::binary);
+        std::vector<uint8_t> Cur((std::istreambuf_iterator<char>(In)), std::istreambuf_iterator<char>());
+        char Place[16]; std::snprintf(Place, sizeof Place, "L/%04d", V);
+        LayerSpec L; L.target = Place; L.cid = "C" + std::to_string(V);
+        if (V == 0) { L.type = LayerType::Zip; L.source = Z.string(); }
+        else
+        {
+            const auto D = quickDelta(Prev, Cur);
+            if (V == 10)                                     // (the writer here is the format: checked once)
+            {
+                std::string Why;
+                auto Rb = vgdelta::DeltaByteSource::Create(std::make_shared<MemByteSource>(D), std::make_shared<MemByteSource>(Prev), Why, true);
+                std::vector<uint8_t> Back(Cur.size());
+                CHECK(Rb && Rb->runs() > 20 && Rb->preadAll(Back.data(), Back.size(), 0) && Back == Cur);
+            }
+            const fs::path Dp = t / ("v" + std::to_string(V) + ".vgdelta");
+            std::ofstream(Dp, std::ios::binary).write(reinterpret_cast<const char *>(D.data()), (std::streamsize)D.size());
+            std::filesystem::remove(Z);
+            L.type = LayerType::Delta; L.source = Dp.string(); L.bases = { "C" + std::to_string(V - 1) };
+        }
+        sp.layers.push_back(L);
+        Prev = std::move(Cur);
+    }
+    const pid_t Pid = fork();
+    if (Pid == 0)
+    {
+        std::ifstream St("/proc/self/status"); std::string L2; uint64_t DataKb = 0;
+        while (std::getline(St, L2)) if (L2.rfind("VmData:", 0) == 0) DataKb = std::stoull(L2.substr(7));
+        struct rlimit Rl{}; Rl.rlim_cur = Rl.rlim_max = (DataKb << 10) + (40u << 20);
+        if (setrlimit(RLIMIT_DATA, &Rl) != 0) _exit(3);
+        SetZipIndexBudget(2u << 20);                         // a few versions' indexes
+        SetZipIndexGraceMs(0);                               // (none kept for being used a moment ago: reads here are quick)
+        vgdelta::SetCachedBlockBudget(8u << 20);
+        vgdelta::SetSegMemoryBudget(1u << 20);              // the flat maps past 1 MiB in scratch files, mapped
+        const long long Drops0 = DebugZipIndexDrops(), Builds0 = DebugZipIndexBuilds();
+        try
+        {
+            static VfsState S;                               // (never destroyed: the child leaves with _exit)
+            std::string Err;
+            if (!S.Init(sp, Err)) _exit(4);
+            //a version whole: every member it has, read, and none it does not have
+            const auto Version = [&](int V) {
+                char Place[16]; std::snprintf(Place, sizeof Place, "L/%04d", V);
+                for (int K = 0; K < chainMembers(V) + 3; ++K)
+                {
+                    const std::string Path = std::string(Place) + "/" + chainName(K);
+                    VfsAttr A;
+                    if (K >= chainMembers(V)) { if (VfsGetattr(S, Path, A) != -ENOENT) return false; continue; }
+                    if (readAll(S, Path, 4096) != chainMember(K, V)) return false;
+                }
+                return readdirNames(S, std::string(Place) + "/data").size() == 13;
+            };
+            OpenFile *Held = nullptr;                         // a file of the first version, open throughout
+            if (VfsOpen(S, "L/0000/" + chainName(5), 0, Held) != 0 || !Held) _exit(5);
+            int Step = 0;
+            for (const int V : { 0, 1, N / 2, N - 1, 7, 0, N - 2, 123 }) { ++Step; if (!Version(V)) _exit(100 + Step); }
+            if (DebugZipIndexDrops() - Drops0 < N - 20 || DebugZipIndexBuilds() - Builds0 < 5) _exit(6);   // went, and came back
+            if (ZipIndexCachedBytes() > (3u << 20)) _exit(7);                            // the budget and one index
+            if (vgdelta::HeldSegBytes() > (1u << 20)) _exit(10);                         // the rest of the maps on the SSD
+            char Buf[256]; const ssize_t Got = VfsRead(Held, Buf, sizeof Buf, 0);
+            if (Got < 0 || std::string(Buf, (size_t)Got) != chainMember(5, 0)) _exit(8);
+            VfsRelease(Held);
+        }
+        catch (...) { _exit(9); }                            // (memory ran out)
+        _exit(0);
+    }
+    int Status = 0; waitpid(Pid, &Status, 0);
+    CHECK(WIFEXITED(Status));
+    CHECK_EQ(WIFEXITED(Status) ? WEXITSTATUS(Status) : -1, 0);
+    CHECK(std::filesystem::is_empty(t / "scratch"));
 }
 
 //A zpatch file: one zstd frame with its base file's whole bytes as prefix (what `zstd --patch-from` writes), decoded

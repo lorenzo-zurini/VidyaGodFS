@@ -312,15 +312,40 @@ std::string ScratchDir()
     return D;
 }
 
+namespace {
+std::atomic<size_t> g_SegHeld{ 0 }, g_SegBudget{ 0 };
+} // namespace
+size_t HeldSegBytes() { return g_SegHeld.load(); }
+size_t SegMemoryBudget()
+{
+    if (const size_t B = g_SegBudget.load()) return B;
+    if (const char *E = std::getenv("VGFS_SEG_MEMORY_MB"); E && *E)
+        if (const long long Mb = std::atoll(E); Mb > 0) return (size_t)Mb << 20;
+    return 64u << 20;
+}
+void SetSegMemoryBudget(size_t Bytes) { g_SegBudget.store(Bytes); }
+
+DeltaByteSource::~DeltaByteSource() { g_SegHeld -= OwnSegs.capacity() * sizeof(FlatSeg); }
+
+void DeltaByteSource::release()
+{
+#ifndef _WIN32
+    //A shared mapping of a file: the pages leave this process, the file keeps the bytes (a read after pages them in again)
+    if (SegKeep && !Segs.empty()) ::madvise(const_cast<FlatSeg *>(Segs.data()), Segs.size() * sizeof(FlatSeg), MADV_DONTNEED);
+#endif
+}
+
 //A flat map past VGFS_SPILL_SEG_BYTES (default 4 MiB) goes to an unlinked scratch file on the SSD and is mapped: what a
-//read touches is paged in, the rest stays on disk. Smaller ones (and Windows) stay in memory.
+//read touches is paged in, the rest stays on disk. So does every map once the ones in memory pass their budget (a chain
+//of hundreds of versions, each a map of its own): memory holds a budget's worth, whatever the depth. Smaller ones (and
+//Windows) stay in memory.
 void DeltaByteSource::Settle(std::vector<FlatSeg> V)
 {
 #ifndef _WIN32
     const char *E = std::getenv("VGFS_SPILL_SEG_BYTES"); const long long EB = E ? std::atoll(E) : 0;
     const uint64_t Spill = EB > 0 ? (uint64_t)EB : (4ull << 20);
     const uint64_t Bytes = (uint64_t)V.size() * sizeof(FlatSeg);
-    if (Bytes > Spill)
+    if (Bytes > Spill || g_SegHeld.load() + Bytes > SegMemoryBudget())
     {
         std::string T = ScratchDir() + "/vgdelta-segs-XXXXXX";
         const int Fd = ::mkstemp(T.data());
@@ -347,6 +372,7 @@ void DeltaByteSource::Settle(std::vector<FlatSeg> V)
 #endif
     V.shrink_to_fit();
     OwnSegs = std::move(V);
+    g_SegHeld += OwnSegs.capacity() * sizeof(FlatSeg);
     Segs = std::span<const FlatSeg>(OwnSegs.data(), OwnSegs.size());
 }
 

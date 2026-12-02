@@ -84,14 +84,15 @@ static void CollectChildren(VfsState &S, const std::string &v, std::set<std::str
             else if (L.type == LayerType::Zip)
             {
                 std::string rel = SourceRel(L, v);
-                auto it = L.zip->dirChildren.find(rel);
-                if (it != L.zip->dirChildren.end())
+                const std::shared_ptr<ZipIndex> Z = L.zip ? L.zip->Get() : nullptr;   // (made again if it went)
+                const auto it = Z ? Z->dirChildren.find(rel) : ZipIndex::Children::iterator();
+                if (Z && it != Z->dirChildren.end())
                     for (const std::string &c : it->second)
                     {
                         //A link entry claiming a target longer than any path does not exist (Resolve): not listed.
-                        const auto eit = L.zip->byName.find(rel.empty() ? c : rel + "/" + c);
-                        if (S.flattenSymlinks && eit != L.zip->byName.end() && eit->second.symlink
-                            && (eit->second.size > 4096 || !eit->second.stored) && ResolveZipSymlink(*L.zip, eit->second) == nullptr)
+                        const auto eit = Z->byName.find(rel.empty() ? c : rel + "/" + c);
+                        if (S.flattenSymlinks && eit != Z->byName.end() && eit->second.symlink
+                            && (eit->second.size > 4096 || !eit->second.stored) && ResolveZipSymlink(*Z, eit->second) == nullptr)
                             continue;
                         if (!Hidden(c)) out.insert(c);   // a link listed as a file or as a link
                     }
@@ -246,7 +247,9 @@ static void TakeMarker(VfsState &S, const std::string &v, OpenFile *of, const Op
     if (S.debugHook) S.debugHook("open-before-marker");
     of->pending = S.PendingFor(v, Seen.detaches, [&] {
         const ResolveResult now = Resolve(S, v);
-        return now.kind == rr.kind && now.hostPath == rr.hostPath && now.zipEntry == rr.zipEntry && now.layer == rr.layer;
+        //(an entry by its name: an index made again after it went holds the same entry elsewhere)
+        const bool SameEntry = now.zipEntry == rr.zipEntry || (now.zipEntry && rr.zipEntry && now.zipEntry->name == rr.zipEntry->name);
+        return now.kind == rr.kind && now.hostPath == rr.hostPath && SameEntry && now.layer == rr.layer;
     });
     of->state = &S;
     of->vrel = v;
@@ -287,7 +290,7 @@ int VfsOpen(VfsState &S, const std::string &v, int flags, OpenFile *&out)
     if (!wantWrite && rr.kind == HitKind::ZipEntry && rr.zipEntry)
     {
         auto *zr = new ZipReader;
-        int e = OpenZipEntry(*const_cast<ZipIndex *>(rr.layer->zip.get()), *rr.zipEntry, *zr);
+        int e = OpenZipEntry(rr.zip, *rr.zipEntry, *zr);
         if (e != 0) { delete zr; return e; }
         auto *of = new OpenFile; of->zip = zr; of->patch = PatchesFor(S, v); out = of;
         if (Followed) TakeMarker(S, v, of, Seen, rr);
@@ -304,7 +307,7 @@ int VfsOpen(VfsState &S, const std::string &v, int flags, OpenFile *&out)
         if (rr.kind == HitKind::ZipEntry)
         {
             auto *zr = new ZipReader;
-            if (int e = OpenZipEntry(*const_cast<ZipIndex *>(rr.layer->zip.get()), *rr.zipEntry, *zr); e != 0)
+            if (int e = OpenZipEntry(rr.zip, *rr.zipEntry, *zr); e != 0)
             { delete zr; delete of; return e; }
             of->zip = zr;
         }
@@ -364,9 +367,9 @@ int VfsRecipe(VfsState &S, const std::string &v, std::string &out)
     if (rr.kind == HitKind::ZipEntry)
     {
         if (!rr.zipEntry || rr.zipEntry->isDir || rr.zipEntry->symlink) return -ENODATA;
-        if (!rr.zipEntry->stored || !rr.layer || !rr.layer->zip || !rr.layer->zip->src) return -ENODATA;
-        const uint64_t At = ZipDataOffset(*rr.layer->zip, *rr.zipEntry);
-        if (At == UINT64_MAX || !rr.layer->zip->src->describe(At, rr.zipEntry->size, D)) return -ENODATA;
+        if (!rr.zipEntry->stored || !rr.zip || !rr.zip->src) return -ENODATA;
+        const uint64_t At = ZipDataOffset(*rr.zip, *rr.zipEntry);
+        if (At == UINT64_MAX || !rr.zip->src->describe(At, rr.zipEntry->size, D)) return -ENODATA;
     }
     else if (rr.kind == HitKind::DirLayer || rr.kind == HitKind::FileLayer)
     {
@@ -855,7 +858,7 @@ int VfsReadlink(VfsState &S, const std::string &v, std::string &target)
     {
         if (rr.zipEntry->size > 4096) return -ENAMETOOLONG;   // the archive's claim: never an allocation of it
         ZipReader zr;
-        if (int e = OpenZipEntry(*const_cast<ZipIndex *>(rr.layer->zip.get()), *rr.zipEntry, zr); e != 0) return e;
+        if (int e = OpenZipEntry(rr.zip, *rr.zipEntry, zr); e != 0) return e;
         std::string t(rr.zipEntry->size, '\0');
         int got = ReadZipEntry(zr, t.data(), t.size(), 0);
         if (got < 0) return got;

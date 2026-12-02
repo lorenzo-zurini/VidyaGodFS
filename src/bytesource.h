@@ -47,6 +47,10 @@ struct ByteSource {
     // what hashes it once need not read it again). False: this source cannot say (bytes in memory, a decoder's): read
     // them. Within one process: a file is named by its device and inode.
     virtual bool describe(uint64_t off, uint64_t len, std::string &Out) const { (void)off; (void)len; (void)Out; return false; }
+    // Gives back the memory it holds only to be quick (a delta's flat map, mapped from its scratch file: the pages a
+    // read touched): it reads the same afterwards, paging in again what a read needs. Safe while others read. A mount
+    // of a long chain calls it on a version nothing reads now. The default holds nothing of the kind.
+    virtual void release() {}
 
     // Reads EXACTLY n bytes across any short reads; false on EOF/error. Convenience for header/CD parsers.
     bool preadAll(void *buf, size_t n, uint64_t off) {

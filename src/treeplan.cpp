@@ -259,6 +259,7 @@ std::shared_ptr<ByteSource> LayerBytes::Get(size_t I, std::string *Err)
         std::string Why;
         Src = vgdelta::DeltaByteSource::Create(Src, Base, Why, false);
         if (!Src) return Fail("bad delta " + L.source + ": " + Why);
+        for (const auto &B : Parts) B->release();            // composing read its bases' maps whole: given back
         Parts.clear(); Base.reset();
         for (size_t B : P.bases[I])                          // a flattened delta needs nothing of its bases' views
         {

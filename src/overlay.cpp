@@ -201,7 +201,8 @@ bool VfsState::Init(const Spec &S, std::string &Err)
         }
         HostIO::Close(Fd);
     }
-    std::vector<std::shared_ptr<ZipIndex>> Index(S.layers.size());
+    //Each layer's index: kept, or (an archive's, a delta's) made again from its bytes when it went (ZipIndexHandle).
+    std::vector<std::shared_ptr<ZipIndexHandle>> Index(S.layers.size());
     std::map<std::string, std::shared_ptr<cidstore::Store>> Stores;   // GEN 10: by recipes file
     std::vector<bool> Failed(S.layers.size(), false);
     //Each round surfaces what the failures so far stopped hiding, and may find a failure beneath them (a delta whose own
@@ -275,7 +276,11 @@ bool VfsState::Init(const Spec &S, std::string &Err)
             return Z;
         };
         Files = [&](size_t B, std::string &Why) -> std::shared_ptr<ZipIndex> {
-            if (Index[B]) return Index[B];
+            if (Index[B])
+            {
+                if (auto Z = Index[B]->Get()) return Z;
+                Why = "its index could not be made again"; return nullptr;
+            }
             if (Built[B]) return Built[B];
             if (NoFiles[B]) { Why = "it did not build"; return nullptr; }
             const LayerSpec &BL = S.layers[B];
@@ -373,7 +378,7 @@ bool VfsState::Init(const Spec &S, std::string &Err)
             {
                 if (Index[I] || Failed[I]) continue;
                 std::string Why;
-                Index[I] = CidsIndex(I, Why);
+                if (auto Z = CidsIndex(I, Why)) Index[I] = ZipIndexHandle::Kept(std::move(Z));
                 if (!Index[I]) { std::cerr << "[vidyagodfs] skipping listing " << I << " (" << LS.target << "): " << Why << "\n"; Failed[I] = true; }
                 continue;
             }
@@ -383,7 +388,7 @@ bool VfsState::Init(const Spec &S, std::string &Err)
             std::string Why;
             if (View || LS.type == LayerType::Tree)
             {
-                Index[I] = Files(I, Why);
+                if (auto Z = Files(I, Why)) Index[I] = ZipIndexHandle::Kept(std::move(Z));
                 if (!Index[I])
                 {
                     std::cerr << "[vidyagodfs] skipping " << (View ? "view " : "tree ") << LS.source << ": " << Why << "\n";
@@ -399,7 +404,11 @@ bool VfsState::Init(const Spec &S, std::string &Err)
                 if (Bytes.Failed(I)) { Failed[I] = true; NewFailure = true; }
                 continue;
             }
-            Index[I] = Coded ? CodedIndex(Src, LS) : Built[I] ? Built[I] : BuildZipIndex(Src, LS.source);   // (a tree's base: indexed already)
+            if (Coded) Index[I] = ZipIndexHandle::Kept(CodedIndex(Src, LS));
+            //an archive's index (a tree's base: made already) can be made again from its bytes: it goes to the cache,
+            //which drops it once the indexes held pass their budget (a chain of 900 versions mounted side by side)
+            else if (auto Z = Built[I] ? std::move(Built[I]) : BuildZipIndex(Src, LS.source))
+                Index[I] = ZipIndexHandle::Lazy(std::move(Z), [Src, Name = LS.source] { return BuildZipIndex(Src, Name); });
             if (!Index[I]) std::cerr << "[vidyagodfs] skipping unreadable zip layer: " << LS.source << "\n";
         }
         for (size_t I = 0; I < S.layers.size(); ++I)          // a delta read only as a base can fail too
@@ -467,6 +476,8 @@ bool VfsState::Init(const Spec &S, std::string &Err)
             if (L.type == LayerType::File) { Add(L.fileVPath); continue; }
             Add(L.target);
             if (L.type != LayerType::Zip || !L.zip) continue;
+            const std::shared_ptr<ZipIndex> Z = L.zip->Get();   // (one at a time: an index past the budget goes again)
+            if (!Z) continue;
             auto AddZip = [&](const std::string &Rel) {
                 std::string Under = Rel;
                 if (!L.subpath.empty())
@@ -478,16 +489,16 @@ bool VfsState::Init(const Spec &S, std::string &Err)
             };
             if (L.subpath.empty())
             {
-                for (const auto &[Name, E] : L.zip->byName) AddZip(Name);
-                for (const auto &[Dir, Kids] : L.zip->dirChildren) AddZip(Dir);
+                for (const auto &[Name, E] : Z->byName) AddZip(Name);
+                for (const auto &[Dir, Kids] : Z->dirChildren) AddZip(Dir);
                 continue;
             }
             //A submount spells only what lies under its subpath: walked from there down the archive's own tree, not
             //found by a look at every member of the archive — once per submount of it.
             AddZip(L.subpath);
             std::function<void(const std::string &)> Walk = [&](const std::string &D) {
-                const auto It = L.zip->dirChildren.find(D);
-                if (It == L.zip->dirChildren.end()) return;
+                const auto It = Z->dirChildren.find(D);
+                if (It == Z->dirChildren.end()) return;
                 for (const std::string &K : It->second) { const std::string C = D + "/" + K; ++g_CaseWalks; AddZip(C); Walk(C); }
             };
             Walk(L.subpath);
@@ -903,11 +914,13 @@ ResolveResult Resolve(VfsState &S, const std::string &vrel)
         else // Zip
         {
             std::string rel = SourceRel(L, vrel);
-            auto fit = L.zip->byName.find(rel);
-            bool isDir = (fit != L.zip->byName.end() && fit->second.isDir) || L.zip->dirChildren.count(rel);
-            if (fit != L.zip->byName.end() || isDir)
+            std::shared_ptr<ZipIndex> Z = L.zip ? L.zip->Get() : nullptr;   // (made again if it went; held from here)
+            if (!Z) continue;                                                // its bytes no longer read: it has nothing
+            auto fit = Z->byName.find(rel);
+            bool isDir = (fit != Z->byName.end() && fit->second.isDir) || Z->dirChildren.count(rel);
+            if (fit != Z->byName.end() || isDir)
             {
-                const ZipEntry *e = (fit != L.zip->byName.end()) ? &fit->second : nullptr; // null → synthesized dir
+                const ZipEntry *e = (fit != Z->byName.end()) ? &fit->second : nullptr; // null → synthesized dir
                 // An archive link that resolves to a FILE inside the archive is served as that file: links
                 // authored for the archive's own tree (proton's default_pfx template, drivers/mountmgr.sys ->
                 // ../../../../../../lib/wine/...) resolve only there, not where the layer is mounted. Every
@@ -916,12 +929,12 @@ ResolveResult Resolve(VfsState &S, const std::string &vrel)
                 // as an installed copy would be resolved (a self-mounting bundle's entrypoint into /nix/store).
                 if (S.flattenSymlinks && e && e->symlink)
                 {
-                    if (const ZipEntry *T = ResolveZipSymlink(*L.zip, *e)) e = T;
+                    if (const ZipEntry *T = ResolveZipSymlink(*Z, *e)) e = T;
                     //A target longer than any path is no link (its size is the archive's claim, read on every
                     //lookup): this layer does not have it.
                     else if (e->size > 4096 || !e->stored) continue;
                 }
-                R.kind = HitKind::ZipEntry; R.layer = &L; R.zipEntry = e;
+                R.kind = HitKind::ZipEntry; R.layer = &L; R.zipEntry = e; R.zip = std::move(Z);
                 return R;
             }
         }
@@ -1304,7 +1317,7 @@ static int CopyUpImpl(VfsState &S, const std::string &vrel, const ResolveResult 
     {
         if (rr.zipEntry->size > 4096) return -ENAMETOOLONG;
         ZipReader zr;
-        if (int e = OpenZipEntry(*const_cast<ZipIndex *>(rr.layer->zip.get()), *rr.zipEntry, zr); e != 0) return e;
+        if (int e = OpenZipEntry(rr.zip, *rr.zipEntry, zr); e != 0) return e;
         std::string tgt(rr.zipEntry->size, '\0');
         int got = ReadZipEntry(zr, tgt.data(), tgt.size(), 0);
         if (got < 0) return got;
@@ -1334,7 +1347,7 @@ static int CopyUpImpl(VfsState &S, const std::string &vrel, const ResolveResult 
     if (rr.kind == HitKind::ZipEntry && rr.zipEntry)
     {
         ZipReader zr;
-        rc = OpenZipEntry(*const_cast<ZipIndex *>(rr.layer->zip.get()), *rr.zipEntry, zr);
+        rc = OpenZipEntry(rr.zip, *rr.zipEntry, zr);
         if (rc == 0)
         {
             char buf[256 * 1024];
