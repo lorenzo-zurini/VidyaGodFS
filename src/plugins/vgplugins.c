@@ -72,6 +72,7 @@ extern const vg_plugin vg_plugin_rfa;
 extern const vg_plugin vg_plugin_forge;
 extern const vg_plugin vg_plugin_mpq;
 extern const vg_plugin vg_plugin_chm;
+extern const vg_plugin vg_plugin_romfs;
 
 const vg_plugin *const vg_plugins[] = {
     &vg_plugin_afs,
@@ -123,6 +124,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_rez,
     &vg_plugin_rfa,
     &vg_plugin_rff,
+    &vg_plugin_romfs,
     &vg_plugin_sarc,
     &vg_plugin_sga,
     &vg_plugin_tar,

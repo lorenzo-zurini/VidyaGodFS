@@ -4054,6 +4054,79 @@ TEST(classic_plugins_list_and_code_through_the_host) {
     CHECK(!plugins::List(*Key, *Content, None, Err));   //its side input is missing
 }
 
+// ==========================================================================
+// The ROMFS plugin through the host (src/plugins/romfs.c; its own test: test/plugins/test_romfs.c). A Switch RomFS image
+// (as Tears of the Kingdom's romfs.bin: data from 0x200, each file 16-aligned, then the directory hash table, the
+// directories, the file hash table and the files) of three files in a folder: ROMFS makes it content (its files back to
+// back) + record (its tables and padding), CodedSource makes it again bit for bit, and its listing places each file in
+// the content by path (the converter's recursion: each member by its CID).
+// ==========================================================================
+TEST(romfs_image_through_the_host) {
+    const vg_plugin *Rom = plugins::Find("ROMFS", 1);
+    CHECK(Rom != nullptr);
+    if (!Rom) return;
+    CHECK(Rom->nsides == 0 && Rom->decode && Rom->encoder_open);
+    auto P32 = [](std::vector<uint8_t> &V, uint32_t X) { for (int i = 0; i < 4; ++i) V.push_back(uint8_t(X >> (8 * i))); };
+    auto P64 = [&](std::vector<uint8_t> &V, uint64_t X) { P32(V, uint32_t(X)); P32(V, uint32_t(X >> 32)); };
+    std::vector<uint8_t> A(5000), B(70001), C(33);
+    for (size_t i = 0; i < A.size(); ++i) A[i] = uint8_t(i * 7);
+    for (size_t i = 0; i < B.size(); ++i) B[i] = uint8_t((i * 2654435761u) >> 13);
+    for (size_t i = 0; i < C.size(); ++i) C[i] = uint8_t('a' + i % 26);
+    const std::vector<std::pair<std::string, const std::vector<uint8_t> *>> Files = { { "ZsDic.pack.zs", &A }, { "Bootup.pack.zs", &B }, { "x.txt", &C } };
+    std::vector<uint8_t> Data; std::vector<uint64_t> Off;
+    for (auto &F : Files) { while (Data.size() % 16) Data.push_back(0); Off.push_back(Data.size()); Data.insert(Data.end(), F.second->begin(), F.second->end()); }
+    while (Data.size() % 4) Data.push_back(0);
+    std::vector<uint8_t> Dm, Fm;
+    const uint32_t None = 0xFFFFFFFFu;
+    P32(Dm, 0); P32(Dm, None); P32(Dm, 0x18); P32(Dm, None); P32(Dm, None); P32(Dm, 0);           //the root: its child Pack
+    P32(Dm, 0); P32(Dm, None); P32(Dm, None); P32(Dm, 0); P32(Dm, None); P32(Dm, 4);              //Pack: its first file
+    for (char Ch : std::string("Pack")) Dm.push_back(uint8_t(Ch));
+    for (size_t i = 0; i < Files.size(); ++i) {
+        const std::string &N = Files[i].first;
+        const uint32_t Here = uint32_t(Fm.size()), Next = i + 1 < Files.size() ? Here + 0x20 + uint32_t((N.size() + 3) & ~size_t(3)) : None;
+        P32(Fm, 0x18); P32(Fm, Next); P64(Fm, Off[i]); P64(Fm, Files[i].second->size()); P32(Fm, None); P32(Fm, uint32_t(N.size()));
+        for (char Ch : N) Fm.push_back(uint8_t(Ch));
+        while (Fm.size() % 4) Fm.push_back(0);
+    }
+    const uint64_t DH = 0x200 + Data.size(), DMo = DH + 4, FH = DMo + Dm.size(), FMo = FH + 12;
+    std::vector<uint8_t> Img;
+    P64(Img, 0x50); P64(Img, DH); P64(Img, 4); P64(Img, DMo); P64(Img, Dm.size()); P64(Img, FH); P64(Img, 12); P64(Img, FMo); P64(Img, Fm.size()); P64(Img, 0x200);
+    Img.resize(0x200, 0);
+    Img.insert(Img.end(), Data.begin(), Data.end());
+    P32(Img, 0); Img.insert(Img.end(), Dm.begin(), Dm.end()); P32(Img, 0); P32(Img, None); P32(Img, None); Img.insert(Img.end(), Fm.begin(), Fm.end());
+    auto ImgSrc = std::make_shared<MemByteSource>(Img);
+    std::vector<plugins::Member> Ms; std::string Err;
+    CHECK(plugins::List(*Rom, *ImgSrc, Ms, Err));
+    std::map<std::string, plugins::Member> ByPath;
+    for (auto &M : Ms) ByPath[M.path] = M;
+    CHECK(Ms.size() == 4 && ByPath.count("Pack") && ByPath["Pack"].kind == VG_DIR);
+    struct W { std::vector<uint8_t> B; static int Put(void *Ctx, const void *Bytes, size_t Len) { auto *w = static_cast<W *>(Ctx); w->B.insert(w->B.end(), (const uint8_t *)Bytes, (const uint8_t *)Bytes + Len); return VG_OK; } };
+    W Ic, Ir; vg_writer ICW{ &Ic, W::Put }, IRW{ &Ir, W::Put };
+    vg_reader IR{ &Img, Img.size(), [](void *Ctx, uint64_t At, void *Buf, size_t N) { std::memcpy(Buf, static_cast<std::vector<uint8_t> *>(Ctx)->data() + At, N); return VG_OK; } };
+    char E[512] = "";
+    CHECK(Rom->decode(&IR, &ICW, &IRW, E, sizeof E) == VG_OK);
+    if (E[0]) std::cerr << "  decode: " << E << "\n";
+    CHECK(Ic.B.size() == A.size() + B.size() + C.size() && Ir.B.size() < 600);   //no file's bytes in the record
+    for (auto &F : Files) {
+        const auto &M = ByPath["Pack/" + F.first];
+        std::vector<uint8_t> V;
+        for (auto &X : M.extents) V.insert(V.end(), Ic.B.begin() + long(X.at), Ic.B.begin() + long(X.at + X.n));
+        CHECK(M.where == VG_IN_CONTENT && V == *F.second);
+    }
+    auto Out = plugins::CodedSource(*Rom, std::make_shared<MemByteSource>(Ic.B), std::make_shared<MemByteSource>(Ir.B), Err);
+    CHECK(Out != nullptr);
+    if (Out) {
+        CHECK_EQ(Out->size(), uint64_t(Img.size()));
+        std::vector<uint8_t> Got(Img.size());
+        bool Ok = true;
+        for (size_t At = 0; At < Img.size() && Ok; At += 999) Ok = Out->preadAll(Got.data() + At, std::min<size_t>(999, Img.size() - At), At);
+        CHECK(Ok && Got == Img);
+    }
+    //content one byte short: refused
+    Ic.B.pop_back();
+    CHECK(!plugins::CodedSource(*Rom, std::make_shared<MemByteSource>(Ic.B), std::make_shared<MemByteSource>(Ir.B), Err));
+}
+
 namespace {
 //A zlib stream no zlib setting makes: fixed-Huffman blocks of a greedy matcher that remembers one position per hash and
 //sends at most 7 bytes a match, split every 5000 tokens, with a stored block of 1000 bytes in the middle.
