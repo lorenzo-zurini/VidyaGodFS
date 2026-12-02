@@ -8899,3 +8899,129 @@ TEST(a_coded_source_reads_whole_in_a_process_forked_after_it_read_ahead) {
     std::vector<uint8_t> again(shipped.size());                           // the parent's pool still serves it
     CHECK(src->preadAll(again.data(), again.size(), 0) && again == shipped);
 }
+
+// ==========================================================================
+// The PC archive plugins through the host (src/plugins/vfs4a.c, arxpak.c; their own tests: test/plugins/test_vfs4a.c,
+// test_arxpak.c, and the shared segment record of segrec.h): a Metro: Last Light Redux style .vfs0 whose index (a .vfx)
+// is its side input, with a stored file and a file of LZ4 blocks made by the system's lz4 (which lz4 r117 does not make
+// again: each block kept as its ops), and an Arx Fatalis .pak of stored files; each lists its members as ranges of the
+// content, and CodedSource makes it again bit for bit from content + record (and the side input, for the .vfs0).
+// ==========================================================================
+namespace {
+void PcU32(std::vector<uint8_t> &B, uint32_t V) { for (int i = 0; i < 4; ++i) B.push_back(uint8_t(V >> (8 * i))); }
+void PcU16(std::vector<uint8_t> &B, uint32_t V) { B.push_back(uint8_t(V)); B.push_back(uint8_t(V >> 8)); }
+void PcName(std::vector<uint8_t> &B, const std::string &S, uint8_t Key) {
+    B.push_back(uint8_t(S.size() + 1)); B.push_back(Key);
+    for (char C : S) B.push_back(uint8_t(C) ^ Key);
+    B.push_back(0);
+}
+struct PcW { std::vector<uint8_t> B; static int Put(void *Ctx, const void *Bytes, size_t Len) { auto *w = static_cast<PcW *>(Ctx); w->B.insert(w->B.end(), (const uint8_t *)Bytes, (const uint8_t *)Bytes + Len); return VG_OK; } };
+vg_reader PcReader(const std::vector<uint8_t> &V) {
+    return vg_reader{ const_cast<std::vector<uint8_t> *>(&V), V.size(), [](void *C, uint64_t At, void *Buf, size_t N) { std::memcpy(Buf, static_cast<std::vector<uint8_t> *>(C)->data() + At, N); return VG_OK; } };
+}
+} // namespace
+
+TEST(pc_archive_plugins_list_and_code_through_the_host) {
+    std::string Text, Mixed;
+    for (int i = 0; i < 90000; ++i) Text += "the tunnels of the metro "[i % 25];
+    std::mt19937 R(7);
+    for (int i = 0; i < 50000; ++i) Mixed += char(i % 5 ? 'a' + (R() % 6) : R() & 0xFF);
+    const uint8_t Guid[16] = { 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16 };
+    // ---- VFS4A: the archive, then its index
+    std::vector<uint8_t> A;
+    PcU32(A, 0); PcU32(A, 0x06225000);
+    const uint32_t Off1 = uint32_t(A.size());
+    A.insert(A.end(), Mixed.begin(), Mixed.begin() + 3000);
+    const uint32_t Off2 = uint32_t(A.size());
+    for (size_t At = 0; At < Text.size(); At += 40000) {
+        const int K = int(std::min<size_t>(40000, Text.size() - At));
+        std::vector<char> Z(size_t(LZ4_compressBound(K)));
+        const int N = LZ4_compress_default(Text.data() + At, Z.data(), K, int(Z.size()));
+        PcU32(A, uint32_t(N + 8)); PcU32(A, uint32_t(K)); A.insert(A.end(), Z.begin(), Z.begin() + N);
+    }
+    const uint32_t Cs2 = uint32_t(A.size() - Off2);
+    PcU32(A, 3); PcU32(A, 16); A.insert(A.end(), Guid, Guid + 16);
+    std::vector<uint8_t> X;
+    PcU32(X, 1); PcU32(X, 1); X.insert(X.end(), Guid, Guid + 16); PcU32(X, 1); PcU32(X, 4); PcU32(X, 0);
+    for (char C : std::string("content00.vfs0")) X.push_back(uint8_t(C));
+    X.push_back(0); PcU32(X, 0); PcU32(X, uint32_t(A.size()));
+    PcU16(X, 8); PcU16(X, 1); PcU32(X, 1); PcName(X, "", 0);
+    PcU16(X, 8); PcU16(X, 2); PcU32(X, 2); PcName(X, "content", 0x5A);
+    PcU16(X, 0); PcU16(X, 0); PcU32(X, Off1); PcU32(X, 3000); PcU32(X, 3000); PcName(X, "config.bin", 0x31);
+    PcU16(X, 0); PcU16(X, 0); PcU32(X, Off2); PcU32(X, uint32_t(Text.size())); PcU32(X, Cs2); PcName(X, "text.bin", 0x77);
+    PcU32(X, 0); PcU32(X, 0);
+    {
+        const vg_plugin *P = plugins::Find("VFS4A", 1);
+        CHECK(P != nullptr && P->nsides == 1);
+        if (!P) return;
+        auto Side = std::make_shared<MemByteSource>(X);
+        std::vector<plugins::Member> Ms; std::string Err;
+        auto Src = std::make_shared<MemByteSource>(A);
+        CHECK(plugins::List(*P, *Src, Ms, Err, { Side }));
+        CHECK(!plugins::List(*P, *Src, Ms, Err));                          // without its index: refused
+        PcW Cw, Rw; vg_writer CW{ &Cw, PcW::Put }, RW{ &Rw, PcW::Put };
+        vg_reader Rd = PcReader(A), Sd = PcReader(X);
+        char E[512] = "";
+        CHECK(P->decode_sides(&Rd, &Sd, &CW, &RW, E, sizeof E) == VG_OK);
+        CHECK(std::string(E).find("1 stored, 0 lz4 r117 blocks, 3 LZ4 blocks by ops") != std::string::npos);
+        size_t Found = 0;
+        for (auto &M : Ms) {
+            const std::string *Want = M.path == "content/text.bin" ? &Text : nullptr;
+            const std::string Cfg = Mixed.substr(0, 3000);
+            if (M.path == "content/config.bin") Want = &Cfg;
+            if (!Want) continue;
+            ++Found;
+            CHECK(M.where == VG_IN_CONTENT && M.size == Want->size() && M.extents.size() == 1);
+            if (M.extents.size() == 1 && M.extents[0].at + M.extents[0].n <= Cw.B.size())
+                CHECK(std::memcmp(Cw.B.data() + M.extents[0].at, Want->data(), Want->size()) == 0);
+        }
+        CHECK_EQ(Found, size_t(2));
+        auto Out = plugins::CodedSource(*P, std::make_shared<MemByteSource>(Cw.B), std::make_shared<MemByteSource>(Rw.B), Err, { Side });
+        CHECK(Out != nullptr);
+        if (Out) {
+            CHECK_EQ(Out->size(), uint64_t(A.size()));
+            std::vector<uint8_t> Got(A.size());
+            bool Ok = true;
+            for (size_t At = 0; At < A.size() && Ok; At += 1777) Ok = Out->preadAll(Got.data() + At, std::min<size_t>(1777, A.size() - At), At);
+            CHECK(Ok && Got == A);
+        } else std::cerr << "  CodedSource: " << Err << "\n";
+    }
+    // ---- ARXPAK: two stored files, the FAT scrambled by its key
+    {
+        static const char Key[] = "AVQF3FCKE50GRIAYXJP2AMEYO5QGA0JGIIH2NHBTVOA1VOGGU5H3GSSIARKPRQPQKKYEOIAQG1XRX0J4F5OEAEFI4DD3LL45VJTVOA1VOGGUKE50GRIAYX";
+        std::vector<uint8_t> K, Fat;
+        PcU32(K, 0);
+        K.insert(K.end(), Text.begin(), Text.begin() + 5000);
+        K.insert(K.end(), Mixed.begin(), Mixed.begin() + 7000);
+        for (char C : std::string("SFX\\")) Fat.push_back(uint8_t(C));
+        Fat.push_back(0); PcU32(Fat, 2);
+        for (char C : std::string("a.wav")) Fat.push_back(uint8_t(C));
+        Fat.push_back(0); PcU32(Fat, 4); PcU32(Fat, 0); PcU32(Fat, 0); PcU32(Fat, 5000);
+        for (char C : std::string("b.wav")) Fat.push_back(uint8_t(C));
+        Fat.push_back(0); PcU32(Fat, 5004); PcU32(Fat, 0); PcU32(Fat, 0); PcU32(Fat, 7000);
+        const uint32_t FatAt = uint32_t(K.size());
+        for (int i = 0; i < 4; ++i) K[size_t(i)] = uint8_t(FatAt >> (8 * i));
+        PcU32(K, uint32_t(Fat.size()));
+        for (size_t i = 0; i < Fat.size(); ++i) K.push_back(Fat[i] ^ uint8_t(Key[i % (sizeof Key - 1)]));
+        const vg_plugin *P = plugins::Find("ARXPAK", 1);
+        CHECK(P != nullptr && P->nsides == 0);
+        if (!P) return;
+        auto Src = std::make_shared<MemByteSource>(K);
+        std::vector<plugins::Member> Ms; std::string Err;
+        CHECK(plugins::List(*P, *Src, Ms, Err));
+        PcW Cw, Rw; vg_writer CW{ &Cw, PcW::Put }, RW{ &Rw, PcW::Put };
+        vg_reader Rd = PcReader(K);
+        char E[512] = "";
+        CHECK(P->decode(&Rd, &CW, &RW, E, sizeof E) == VG_OK);
+        CHECK_EQ(Cw.B.size(), size_t(12000));
+        bool SawB = false;
+        for (auto &M : Ms) if (M.path == "SFX/b.wav") { SawB = M.extents.size() == 1 && std::memcmp(Cw.B.data() + M.extents[0].at, Mixed.data(), 7000) == 0; }
+        CHECK(SawB);
+        auto Out = plugins::CodedSource(*P, std::make_shared<MemByteSource>(Cw.B), std::make_shared<MemByteSource>(Rw.B), Err);
+        CHECK(Out != nullptr);
+        if (Out) {
+            std::vector<uint8_t> Got(K.size());
+            CHECK(Out->preadAll(Got.data(), Got.size(), 0) && Got == K);
+        }
+    }
+}

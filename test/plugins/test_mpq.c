@@ -251,6 +251,17 @@ static void check_all(const char *label, const ptest_buf *a, const mf *f, int nf
             for (char *q = p; *q; ++q) if (*q == '\\') *q = '/';
             const lmember *m = find_member(&l, p);
             CHECK(m && m->size == f[i].n);
+            /* the decoded samples are the sound's, give or take ADPCM's steps: their mean error is small */
+            if (m && m->size == f[i].n && m->at + m->size <= c.n) {
+                double err_sum = 0;
+                for (size_t k = 0; k + 1 < f[i].n; k += 2) {
+                    int a = (int16_t)(f[i].d[k] | f[i].d[k + 1] << 8), b = (int16_t)(c.p[m->at + k] | c.p[m->at + k + 1] << 8);
+                    err_sum += a > b ? a - b : b - a;
+                }
+                double mean = err_sum / (double)(f[i].n / 2);
+                CHECK(mean < 3000.0);
+                if (mean >= 3000.0) fprintf(stderr, "  %s: decoded samples off by %.0f on average\n", p, mean);
+            }
             continue;
         }
         char p[256];
@@ -296,7 +307,7 @@ static void case_mpq(void)
         CHECK(strstr(stats, "41:") && strstr(stats, "81:") && strstr(stats, "08:") && strstr(stats, "02:"));
         unsigned long long ex = 0, smp = 0;
         const char *q = strstr(stats, "ADPCM exceptions ");
-        CHECK(q && sscanf(q, "ADPCM exceptions %llu of %llu", &ex, &smp) == 2 && ex > 0 && smp > ex);
+        CHECK(q && sscanf(q, "ADPCM exceptions %llu of %llu", &ex, &smp) == 2 && ex > 0 && ex * 10 < smp);   /* exceptions are rare */
         free(c.p); free(r.p);
     }
     fuzz_archive("map", a.p, a.n, 200);
