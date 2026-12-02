@@ -1,0 +1,682 @@
+/* test_zstd.c - the ZSTD and ZSTDDICT plugins, version 1: zstd files made here with the plugins' own zstd 1.4.5 and 1.3.7
+ * (zsengine.h: streaming at levels 19, 3 and 1, with a checksum, without a content size; one pass in memory past the
+ * window) and with the system's libzstd (a newer encoder: kept as a model or raw); several frames with skippable frames
+ * and junk between and after; an empty frame; frames with a dictionary trained here (ZSTDDICT, the dictionary a side
+ * input), a raw-content dictionary, a frame that needs a dictionary given to ZSTD (refused), the wrong dictionary
+ * (refused). Every decoded file is made again bit for bit from content + record, at any offset; damaged files and records
+ * are refused or read without a crash.
+ *
+ * Extra arguments are real zstd files to round-trip too (read only), each `-d DICT` before them naming the dictionary the
+ * files after it use (ZSTDDICT); their frames, how many were made again, the record size and speeds are printed.
+ */
+#include "psimple.h"
+#include "zsengine.h"
+#include "zsmodel.h"
+
+#define ZSTD_STATIC_LINKING_ONLY
+#include <zstd.h>
+#include <zdict.h>
+#include <time.h>
+
+static const vg_plugin *P, *PD;
+
+/* ---- making frames ------------------------------------------------------------------------------------------------ */
+
+/* a frame by the plugins' engine: ver 145 or 137, streamed in pieces of `piece` bytes (pledged: the size known) */
+static void eng_frame(ptest_buf *b, int ver, int level, int mode, int checksum, int pledged, const unsigned char *d, size_t n,
+                      const void *dict, size_t ndict, int dict_id)
+{
+    vgzs_cfg c = { level, mode, checksum, dict_id, pledged, n };
+    void *e = ver == 145 ? zs145_enc_open(&c, dict, ndict) : zs137_enc_open(&c, dict, ndict);
+    CHECK(e != NULL);
+    if (!e) return;
+    unsigned char out[50000];
+    size_t pos = 0;
+    for (;;) {
+        size_t k = n - pos < 70000 ? n - pos : 70000, off = 0;
+        int end = pos + k == n, r;
+        do {
+            size_t used, made;
+            r = ver == 145 ? zs145_enc_step(e, d + pos + off, k - off, &used, out, sizeof out, &made, end)
+                           : zs137_enc_step(e, d + pos + off, k - off, &used, out, sizeof out, &made, end);
+            off += used;
+            b_put(b, out, made);
+            CHECK(r >= 0);
+            if (r < 0) break;
+            if (!end && off == k && made < sizeof out) break;
+        } while (r == 0);
+        pos += k;
+        if (end || r != 0) break;
+    }
+    if (ver == 145) zs145_enc_close(e); else zs137_enc_close(e);
+}
+
+static void once_frame(ptest_buf *b, int ver, int level, const unsigned char *d, size_t n, const void *dict, size_t ndict)
+{
+    vgzs_cfg c = { level, VGZS_LOAD, 0, ndict != 0, 1, n };
+    size_t cap = ZSTD_compressBound(n) + 64;
+    unsigned char *o = malloc(cap);
+    size_t m = ver == 145 ? zs145_enc_once(&c, dict, ndict, d, n, o, cap) : zs137_enc_once(&c, dict, ndict, d, n, o, cap);
+    CHECK(m > 0);
+    b_put(b, o, m);
+    free(o);
+}
+
+/* a frame by the system's libzstd (1.5.7 here: made again by the plugins' own 1.5.7); odd: with hash and chain tables of
+ * a size no level gives (an encoder no vendored libzstd is: a model unit) */
+static void sys_frame_x(ptest_buf *b, int level, const unsigned char *d, size_t n, const void *dict, size_t ndict, int odd)
+{
+    ZSTD_CCtx *z = ZSTD_createCCtx();
+    ZSTD_CCtx_setParameter(z, ZSTD_c_compressionLevel, level);
+    if (odd) { ZSTD_CCtx_setParameter(z, ZSTD_c_hashLog, 15); ZSTD_CCtx_setParameter(z, ZSTD_c_chainLog, 15); }
+    if (ndict) ZSTD_CCtx_loadDictionary(z, dict, ndict);
+    size_t cap = ZSTD_compressBound(n);
+    unsigned char *o = malloc(cap);
+    size_t m = ZSTD_compress2(z, o, cap, d, n);
+    CHECK(!ZSTD_isError(m));
+    if (!ZSTD_isError(m)) b_put(b, o, m);
+    free(o);
+    ZSTD_freeCCtx(z);
+}
+static void sys_frame(ptest_buf *b, int level, const unsigned char *d, size_t n, const void *dict, size_t ndict) { sys_frame_x(b, level, d, n, dict, ndict, 0); }
+static void odd_frame(ptest_buf *b, int level, const unsigned char *d, size_t n, const void *dict, size_t ndict) { sys_frame_x(b, level, d, n, dict, ndict, 1); }
+
+static unsigned char *mixed(size_t n)
+{
+    unsigned char *d = malloc(n), *t = ps_bytes(n, 0);
+    for (size_t i = 0; i < n;) {
+        size_t k = 1 + (size_t)(ps_rnd() % 5000);
+        if (k > n - i) k = n - i;
+        int kind = (int)(ps_rnd() % 4);
+        if (kind == 0) memcpy(d + i, t + i, k);
+        else if (kind == 1) for (size_t j = 0; j < k; ++j) d[i + j] = (unsigned char)ps_rnd();
+        else if (kind == 2) memset(d + i, (int)(ps_rnd() & 255), k);
+        else for (size_t j = 0; j < k; ++j) d[i + j] = (unsigned char)("ABCDEFGH"[ps_rnd() % 8]);   /* skewed literals */
+        i += k;
+    }
+    free(t);
+    return d;
+}
+
+/* records like "key=value;" over a small vocabulary: what a dictionary helps with */
+static unsigned char *records(size_t n, uint64_t seed)
+{
+    static const char *K[] = { "Actor", "Position", "Rotation", "Scale", "Hash", "Name", "Links", "Phive", "Dynamic", "Static" };
+    unsigned char *d = malloc(n);
+    uint64_t s = seed;
+    size_t i = 0;
+    while (i < n) {
+        s = s * 6364136223846793005ull + 1442695040888963407ull;
+        char t[64];
+        int k = snprintf(t, sizeof t, "%s=%u;", K[(s >> 33) % 10], (unsigned)((s >> 40) % 1000));
+        for (int j = 0; j < k && i < n; ++j) d[i++] = (unsigned char)t[j];
+    }
+    return d;
+}
+
+/* ---- the record ---------------------------------------------------------------------------------------------------- */
+
+typedef struct rstat { uint64_t units, made, model, raw, v145, v137, v157, once; } rstat;
+static int rv(const unsigned char *p, size_t n, size_t *i, uint64_t *v)
+{
+    *v = 0;
+    for (int s = 0; s < 64; s += 7) { if (*i >= n) return -1; unsigned c = p[(*i)++]; *v |= (uint64_t)(c & 127) << s; if (!(c & 128)) return 0; }
+    return -1;
+}
+static int record_stats(const ptest_buf *r, rstat *st)
+{
+    memset(st, 0, sizeof *st);
+    if (r->n < 40 || memcmp(r->p + r->n - 40, "VGZSREC1", 8) != 0) return -1;
+    const unsigned char *t = r->p + r->n - 40;
+    uint64_t ia = 0, in = 0;
+    for (int k = 0; k < 8; ++k) { ia |= (uint64_t)t[24 + k] << (8 * k); in |= (uint64_t)t[32 + k] << (8 * k); }
+    const unsigned char *x = r->p + ia;
+    size_t i = 0, n = (size_t)in;
+    uint64_t hd, v;
+    if (rv(x, n, &i, &hd)) return -1;
+    if (hd) for (int k = 0; k < 3; ++k) if (rv(x, n, &i, &v)) return -1;
+    if (rv(x, n, &i, &st->units)) return -1;
+    for (uint64_t u = 0; u < st->units; ++u) {
+        uint64_t gap, len, usize, kind, ver, flags, lv;
+        if (rv(x, n, &i, &gap) || rv(x, n, &i, &len) || rv(x, n, &i, &usize) || rv(x, n, &i, &kind)) return -1;
+        if (kind == 0) { ++st->raw; continue; }
+        if (kind == 2) { ++st->model; if (rv(x, n, &i, &flags) || rv(x, n, &i, &v) || rv(x, n, &i, &v)) return -1; continue; }
+        ++st->made;
+        if (rv(x, n, &i, &ver) || rv(x, n, &i, &flags) || rv(x, n, &i, &lv)) return -1;
+        if (ver == 0) ++st->v145; else if (ver == 1) ++st->v137; else ++st->v157;
+        if (flags & 1) ++st->once;
+        for (uint64_t k = 0; k < (len + (1u << 20) - 1) >> 20; ++k) if (rv(x, n, &i, &v)) return -1;
+    }
+    return 0;
+}
+
+static int content_is(const ptest_buf *c, const unsigned char *d, size_t n) { return c->n == n && (n == 0 || memcmp(c->p, d, n) == 0); }
+
+/* ---- the round trip with or without the side --------------------------------------------------------------------- */
+
+static int z_decode(const vg_plugin *Q, const unsigned char *a, size_t n, const unsigned char *dict, size_t ndict, ptest_buf *c, ptest_buf *r, char *err)
+{
+    ptest_mem m, dm;
+    vg_reader cr = ptest_reader(&m, a, n), side = ptest_reader(&dm, dict, ndict);
+    memset(c, 0, sizeof *c);
+    memset(r, 0, sizeof *r);
+    vg_writer cw = ptest_writer(c), rw = ptest_writer(r);
+    return Q->nsides ? Q->decode_sides(&cr, &side, &cw, &rw, err, 256) : Q->decode(&cr, &cw, &rw, err, 256);
+}
+
+static void *z_open(const vg_plugin *Q, const ptest_buf *c, const ptest_buf *r, const unsigned char *dict, size_t ndict,
+                    ptest_mem *cm, ptest_mem *rm, ptest_mem *dm, vg_reader rs[3], char *err)
+{
+    rs[0] = ptest_reader(cm, c->p, c->n);
+    rs[1] = ptest_reader(rm, r->p, r->n);
+    rs[2] = ptest_reader(dm, dict, ndict);
+    return Q->nsides ? Q->encoder_open_sides(&rs[0], &rs[1], &rs[2], err, 256) : Q->encoder_open(&rs[0], &rs[1], err, 256);
+}
+
+static int z_round_trip(const vg_plugin *Q, const char *label, const unsigned char *a, size_t n, const unsigned char *dict, size_t ndict,
+                        ptest_buf *c, ptest_buf *r, int nrandom)
+{
+    char err[256] = "";
+    int ok = z_decode(Q, a, n, dict, ndict, c, r, err) == VG_OK;
+    CHECK(ok);
+    if (!ok) { fprintf(stderr, "  %s: decode: %s\n", label, err); return 0; }
+    ptest_mem cm, rm, dm;
+    vg_reader rs[3];
+    void *e = z_open(Q, c, r, dict, ndict, &cm, &rm, &dm, rs, err);
+    CHECK(e != NULL);
+    if (!e) { fprintf(stderr, "  %s: encoder_open: %s\n", label, err); return 0; }
+    CHECK((Q->nsides ? Q->encoded_size_sides(&rs[0], &rs[1], &rs[2], err, sizeof err) : Q->encoded_size(&rs[0], &rs[1], err, sizeof err)) == n);
+    unsigned char *out = malloc(n ? n : 1);
+    int whole = Q->encode(e, 0, out, n, err, sizeof err) == VG_OK && memcmp(out, a, n) == 0;
+    CHECK(whole);
+    if (!whole) fprintf(stderr, "  %s: the whole file is not made again: %s\n", label, err);
+    memset(out, 0, n);
+    int seq = 1;
+    for (size_t at = 0; at < n && seq;) {
+        size_t k = 1 + (size_t)(ps_rnd() % 9000);
+        if (k > n - at) k = n - at;
+        seq = Q->encode(e, at, out + at, k, err, sizeof err) == VG_OK;
+        at += k;
+    }
+    CHECK(seq && memcmp(out, a, n) == 0);
+    int rnd_ok = 1;
+    unsigned char *piece = malloc(200000);
+    for (int i = 0; i < nrandom && rnd_ok && n; ++i) {
+        uint64_t at = ps_rnd() % n;
+        size_t k = (size_t)(ps_rnd() % (i % 4 == 0 ? 200000 : 300)) + 1;
+        if (k > n - at) k = (size_t)(n - at);
+        rnd_ok = Q->encode(e, at, piece, k, err, sizeof err) == VG_OK && memcmp(piece, a + at, k) == 0;
+    }
+    CHECK(rnd_ok);
+    CHECK(n == 0 || Q->encode(e, n - 1, piece, 2, err, sizeof err) != VG_OK);
+    free(piece);
+    free(out);
+    Q->encoder_close(e);
+    return whole && seq && rnd_ok;
+}
+
+/* damaged records: refused at open or at encode, or (when the damage missed what matters) the same bytes; never a crash */
+static void hostile_record(const vg_plugin *Q, const ptest_buf *c, const ptest_buf *r, const unsigned char *a, size_t n,
+                           const unsigned char *dict, size_t ndict, int rounds)
+{
+    unsigned char *o = malloc(n ? n : 1);
+    int wrong = 0;
+    for (int k = 0; k < rounds; ++k) {
+        ptest_buf x = { 0 };
+        b_put(&x, r->p, r->n);
+        size_t at = (k % 3) ? r->n - 1 - (size_t)(ps_rnd() % (r->n < 120 ? r->n : 120)) : (size_t)(ps_rnd() % r->n);
+        x.p[at] ^= (unsigned char)(1u << (ps_rnd() % 8));
+        if (k % 9 == 4) x.n = (size_t)(ps_rnd() % r->n);
+        ptest_mem cm, rm, dm;
+        vg_reader rs[3];
+        char err[256];
+        void *e = z_open(Q, c, &x, dict, ndict, &cm, &rm, &dm, rs, err);
+        if (e) {
+            if (Q->encode(e, 0, o, n, err, sizeof err) == VG_OK && memcmp(o, a, n) != 0) ++wrong;
+            Q->encoder_close(e);
+        }
+        free(x.p);
+    }
+    CHECK(wrong == 0);
+    if (wrong) fprintf(stderr, "  %d damaged records gave other bytes without refusing\n", wrong);
+    free(o);
+}
+
+/* ---- the cases ------------------------------------------------------------------------------------------------------ */
+
+static void case_made(void)
+{
+    size_t n = 700000;
+    unsigned char *d = mixed(n);
+    struct { int ver, level, mode, ck, pledged; const char *label; unsigned v145, v137; } T[] = {
+        { 145, 19, VGZS_ATTACH, 0, 1, "1.4.5 level 19", 1, 0 },
+        { 145, 19, VGZS_ATTACH, 1, 1, "1.4.5 level 19, checksum", 1, 0 },
+        { 145, 19, VGZS_ATTACH, 0, 0, "1.4.5 level 19, no content size", 1, 0 },
+        { 137, 19, VGZS_LOAD, 0, 1, "1.3.7 level 19", 0, 1 },
+        { 145, 19, VGZS_LOAD, 1, 1, "1.4.5 level 19 loaded, checksum", 1, 0 },
+    };
+    for (size_t k = 0; k < sizeof T / sizeof T[0]; ++k) {
+        ptest_buf b = { 0 }, c, r;
+        eng_frame(&b, T[k].ver, T[k].level, T[k].mode, T[k].ck, T[k].pledged, d, n, NULL, 0, 0);
+        CHECK(ps_recognise(P, b.p, b.n) == 1);
+        CHECK(z_round_trip(P, T[k].label, b.p, b.n, NULL, 0, &c, &r, 40));
+        CHECK(content_is(&c, d, n));
+        rstat st;
+        CHECK(record_stats(&r, &st) == 0 && st.units == 1 && st.made == 1 && st.v145 == T[k].v145 && st.v137 == T[k].v137);
+        CHECK(r.n < 120);
+        if (k == 0) {
+            listing l;
+            char err[256];
+            CHECK(ps_list(P, b.p, b.n, &l, err) == VG_OK && l.n == 1 && ps_member_is(&l, "data", c.p, d, n));
+            ps_free_listing(&l);
+            hostile_record(P, &c, &r, b.p, b.n, NULL, 0, 150);
+            /* the segment CRC (the varint before the final gap's 0 and the trailer) changed: refused, though the bytes
+             * libzstd makes are the frame's */
+            ptest_buf x = { 0 };
+            b_put(&x, r.p, r.n);
+            CHECK(x.p[x.n - 41] == 0 && (x.p[x.n - 43] & 0x80));
+            x.p[x.n - 43] ^= 0x01;
+            ptest_mem cm, rm, dm;
+            vg_reader rs[3];
+            char e2[256] = "";
+            void *e = z_open(P, &c, &x, NULL, 0, &cm, &rm, &dm, rs, e2);
+            unsigned char *o = malloc(b.n);
+            CHECK(e && P->encode(e, 0, o, b.n, e2, sizeof e2) == VG_ERR && strstr(e2, "not made again"));
+            if (e) P->encoder_close(e);
+            free(o); free(x.p);
+        }
+        free(c.p); free(r.p); free(b.p);
+    }
+    free(d);
+}
+
+static void case_once_in_memory(void)
+{
+    /* 9 MB at level 19, loaded afresh: its window (8 MiB) is shorter than its content (as Tears of the Kingdom's Mals
+     * archives): made in memory, in one pass */
+    size_t n = 9000000, period = 8000000;   /* repeats from just inside the window: the streaming buffer loses some */
+    unsigned char *d = mixed(n);
+    for (size_t i = period; i < n; ++i) d[i] = (i % 1000 == 7) ? (unsigned char)ps_rnd() : d[i - period];
+    ptest_buf b = { 0 }, c, r, s = { 0 };
+    once_frame(&b, 145, 19, d, n, NULL, 0);
+    eng_frame(&s, 145, 19, VGZS_LOAD, 0, 1, d, n, NULL, 0, 0);
+    CHECK(s.n != b.n || memcmp(s.p, b.p, b.n) != 0);   /* (the streaming encoder makes other bytes there) */
+    CHECK(z_round_trip(P, "one pass", b.p, b.n, NULL, 0, &c, &r, 30));
+    CHECK(content_is(&c, d, n));
+    rstat st;
+    CHECK(record_stats(&r, &st) == 0 && st.made == 1 && st.once == 1);
+    free(c.p); free(r.p); free(b.p); free(s.p); free(d);
+}
+
+static void case_frames(void)
+{
+    size_t n = 400000;
+    unsigned char *d = mixed(n);
+    ptest_buf b = { 0 }, want = { 0 }, c, r;
+    eng_frame(&b, 145, 19, VGZS_ATTACH, 0, 1, d, 150000, NULL, 0, 0); b_put(&want, d, 150000);
+    odd_frame(&b, 5, d + 3, 70000, NULL, 0); b_put(&want, d + 3, 70000);   /* odd settings: a model */
+    b_u32(&b, 0x184D2A53); b_u32(&b, 11); b_put(&b, "hello there", 11);   /* a skippable frame */
+    eng_frame(&b, 145, 19, VGZS_ATTACH, 1, 1, d, 0, NULL, 0, 0);           /* an empty frame */
+    eng_frame(&b, 137, 19, VGZS_LOAD, 0, 1, d + 150000, 250000, NULL, 0, 0); b_put(&want, d + 150000, 250000);
+    sys_frame(&b, 19, d, 200000, NULL, 0); b_put(&want, d, 200000);       /* another libzstd */
+    b_put(&b, "junk after the last frame", 25);
+    CHECK(z_round_trip(P, "frames", b.p, b.n, NULL, 0, &c, &r, 80));
+    CHECK(content_is(&c, want.p, want.n));
+    rstat st;
+    CHECK(record_stats(&r, &st) == 0 && st.units == 5 && st.made >= 3 && st.model >= 1 && st.made + st.model + st.raw == 5);
+    fprintf(stderr, "  frames: %llu made, %llu model, %llu raw; record %zu of %zu\n", (unsigned long long)st.made,
+            (unsigned long long)st.model, (unsigned long long)st.raw, r.n, b.n);
+    free(c.p); free(r.p);
+    ps_hostile_container(P, b.p, b.n, b.n, 30);
+    free(want.p); free(b.p); free(d);
+}
+
+/* content whose blocks zstd sends raw (random), RLE (one byte over a whole block) and compressed */
+static unsigned char *blocky(size_t *n)
+{
+    size_t a = 200000, z = 300000, t = 400000;
+    unsigned char *d = malloc(a + z + t), *x = ps_bytes(a, 1), *y = mixed(t);
+    memcpy(d, x, a);
+    memset(d + a, 0x41, z);
+    memcpy(d + a + z, y, t);
+    free(x); free(y);
+    *n = a + z + t;
+    return d;
+}
+
+static void case_other_encoder(void)
+{
+    /* the system's libzstd with tables of sizes no level gives: no vendored libzstd makes it, a model unit */
+    size_t n;
+    unsigned char *d = blocky(&n);
+    const int levels[3] = { 19, 3, 1 };
+    for (int k = 0; k < 3; ++k) {
+        ptest_buf b = { 0 }, c, r;
+        odd_frame(&b, levels[k], d, n, NULL, 0);
+        char label[64];
+        snprintf(label, sizeof label, "system libzstd level %d, odd tables", levels[k]);
+        CHECK(z_round_trip(P, label, b.p, b.n, NULL, 0, &c, &r, 30));
+        CHECK(content_is(&c, d, n));
+        rstat st;
+        CHECK(record_stats(&r, &st) == 0 && st.units == 1 && st.model == 1);
+        fprintf(stderr, "  system libzstd %s level %d, odd tables: %s, record %zu of %zu (%.1f%%)\n", ZSTD_versionString(), levels[k],
+                st.made ? "made" : st.model ? "model" : "raw", r.n, b.n, 100.0 * (double)r.n / (double)b.n);
+        CHECK(r.n < b.n / 5);
+        if (k == 0) hostile_record(P, &c, &r, b.p, b.n, NULL, 0, 150);
+        {
+            /* each of the model body's first bytes (its version, strategy, sizes and the frame header it keeps) changed:
+             * refused, never other bytes (the unit's CRC) */
+            unsigned char *o = malloc(b.n);
+            int wrong = 0;
+            for (size_t at = 0; at < 24; ++at)
+                for (unsigned mask = 1; mask < 4; mask <<= 1) {
+                    ptest_buf x = { 0 };
+                    b_put(&x, r.p, r.n);
+                    x.p[at] ^= (unsigned char)mask;
+                    ptest_mem cm, rm, dm;
+                    vg_reader rs[3];
+                    char err[256];
+                    void *e = z_open(P, &c, &x, NULL, 0, &cm, &rm, &dm, rs, err);
+                    if (e && P->encode(e, 0, o, b.n, err, sizeof err) == VG_OK && memcmp(o, b.p, b.n) != 0) wrong++;
+                    if (e) P->encoder_close(e);
+                    free(x.p);
+                }
+            CHECK(wrong == 0);
+            free(o);
+        }
+        free(c.p); free(r.p); free(b.p);
+    }
+    /* with a checksum */
+    {
+        ptest_buf b = { 0 }, c, r;
+        ZSTD_CCtx *z = ZSTD_createCCtx();
+        ZSTD_CCtx_setParameter(z, ZSTD_c_compressionLevel, 7);
+        ZSTD_CCtx_setParameter(z, ZSTD_c_checksumFlag, 1);
+        ZSTD_CCtx_setParameter(z, ZSTD_c_hashLog, 15);
+        size_t cap = ZSTD_compressBound(n);
+        unsigned char *o = malloc(cap);
+        size_t m = ZSTD_compress2(z, o, cap, d, n);
+        b_put(&b, o, m);
+        free(o);
+        ZSTD_freeCCtx(z);
+        CHECK(z_round_trip(P, "system libzstd, checksum", b.p, b.n, NULL, 0, &c, &r, 20));
+        rstat st;
+        CHECK(record_stats(&r, &st) == 0 && st.model == 1);
+        free(c.p); free(r.p); free(b.p);
+    }
+    /* the system's libzstd 1.5.7 at a level, as it is: made again by the plugins' own 1.5.7 (ZSTD_compress2, in memory) */
+    /* zstd 1.5.7's ZSTD_compress2 at level 19 (as the TotK recomp's patches were made; 1.5 MB: its streaming calls fed in
+     * pieces make other bytes than its one pass): made again by the encoder adapted from 1.5.7, in memory */
+    {
+        size_t nm = 1500000;
+        unsigned char *dm = mixed(nm);
+        ptest_buf b = { 0 }, c, r;
+        vgzs_cfg cf = { 19, VGZS_ATTACH, 0, 0, 1, nm };
+        {
+            unsigned char *f = malloc(nm + 65536);
+            size_t fn = zs157_enc_once(&cf, NULL, 0, dm, nm, f, nm + 65536);
+            CHECK(fn > 0);
+            b_put(&b, f, fn);
+            free(f);
+        }
+        void *e = zs157_enc_open(&cf, NULL, 0);
+        unsigned char *o = malloc(nm + 4096);
+        size_t pos = 0, no = 0;
+        int rr = 0;
+        while (e && rr == 0 && pos < nm) { size_t k = nm - pos < 300000 ? nm - pos : 300000, u, m; rr = zs157_enc_step(e, dm + pos, k, &u, o + no, nm + 4096 - no, &m, 0); pos += u; no += m; }
+        while (e && rr == 0) { size_t u, m; rr = zs157_enc_step(e, NULL, 0, &u, o + no, nm + 4096 - no, &m, 1); no += m; }
+        CHECK(rr == 1 && (no != b.n || memcmp(o, b.p, b.n) != 0));
+        if (e) zs157_enc_close(e);
+        free(o);
+        CHECK(z_round_trip(P, "zstd 1.5.7 ZSTD_compress2, level 19", b.p, b.n, NULL, 0, &c, &r, 20));
+        rstat st;
+        CHECK(record_stats(&r, &st) == 0 && st.made == 1 && st.v157 == 1 && r.n < 120);
+        free(c.p); free(r.p); free(b.p); free(dm);
+    }
+    free(d);
+}
+
+/* the model alone: a body makes its frame, a damaged body is refused or makes other bytes (never a crash) */
+static void case_model(void)
+{
+    size_t n = 300000;
+    unsigned char *d = mixed(n);
+    ptest_buf f = { 0 };
+    sys_frame(&f, 12, d, n, NULL, 0);
+    unsigned char *body = NULL;
+    size_t nb = 0;
+    zsm_stats st;
+    char err[256] = "";
+    CHECK(zsm_make(f.p, f.n, d, n, NULL, &body, &nb, &st, err, sizeof err) == 1);
+    if (!body) { fprintf(stderr, "  model: %s\n", err); free(f.p); free(d); return; }
+    fprintf(stderr, "  model of a level 12 frame: %zu of %zu (%.1f%%), %llu blocks, %llu sequences (%llu predicted whole)\n", nb, f.n,
+            100.0 * (double)nb / (double)f.n, (unsigned long long)st.blocks, (unsigned long long)st.sequences, (unsigned long long)st.seq_predicted);
+    CHECK(st.compressed >= 1 && st.sequences > 1000 && st.seq_predicted > st.sequences / 4);
+    uint64_t nf, nc;
+    CHECK(zsm_check(body, nb, &nf, &nc) == 0 && nf == f.n && nc == n);
+    unsigned char *o = malloc(f.n);
+    CHECK(zsm_build(body, nb, d, n, NULL, o, f.n, err, sizeof err) == 0 && memcmp(o, f.p, f.n) == 0);
+    /* other content: refused or other bytes */
+    d[n / 2] ^= 1;
+    CHECK(zsm_build(body, nb, d, n, NULL, o, f.n, err, sizeof err) != 0 || memcmp(o, f.p, f.n) != 0);
+    d[n / 2] ^= 1;
+    int same = 0;
+    for (int k = 0; k < 60; ++k) {
+        unsigned char *x = malloc(nb);
+        memcpy(x, body, nb);
+        size_t at = (size_t)(ps_rnd() % nb);
+        x[at] ^= (unsigned char)(1u << (ps_rnd() % 8));
+        if (zsm_build(x, k % 5 == 4 ? at : nb, d, n, NULL, o, f.n, err, sizeof err) == 0 && memcmp(o, f.p, f.n) == 0) same++;
+        free(x);
+    }
+    CHECK(same < 10);   /* (a flip in the coder's last bytes can leave the frame as it was) */
+    free(o); free(body); free(f.p); free(d);
+}
+
+static void case_dict(void)
+{
+    /* a dictionary trained here, ID 77 */
+    size_t ns = 400, each = 2000;
+    unsigned char *samples = malloc(ns * each);
+    size_t *sizes = malloc(ns * sizeof *sizes);
+    for (size_t i = 0; i < ns; ++i) {
+        unsigned char *x = records(each, 1000 + i);
+        memcpy(samples + i * each, x, each);
+        sizes[i] = each;
+        free(x);
+    }
+    unsigned char dict[16384];
+    size_t nd = ZDICT_trainFromBuffer(dict, sizeof dict, samples, sizes, (unsigned)ns);
+    CHECK(!ZDICT_isError(nd) && nd >= 8);
+    if (!ZDICT_isError(nd)) { dict[4] = 77; dict[5] = dict[6] = dict[7] = 0; }   /* its ID: 77 */
+    CHECK(ZDICT_getDictID(dict, nd) == 77);
+    free(samples); free(sizes);
+    if (ZDICT_isError(nd)) return;
+    size_t n = 30000;
+    unsigned char *d = records(n, 5);
+    struct { int ver, mode; const char *label; } T[] = { { 145, VGZS_ATTACH, "dict 1.4.5 attached" }, { 145, VGZS_LOAD, "dict 1.4.5 loaded" } };
+    for (int k = 0; k < 2; ++k) {
+        ptest_buf b = { 0 }, c, r;
+        if (T[k].mode == VGZS_LOAD) once_frame(&b, 145, 19, d, n, dict, nd);
+        else eng_frame(&b, 145, 19, VGZS_ATTACH, 0, 1, d, n, dict, nd, 1);
+        CHECK(ps_recognise(PD, b.p, b.n) == 1);
+        CHECK(z_round_trip(PD, T[k].label, b.p, b.n, dict, nd, &c, &r, 40));
+        CHECK(content_is(&c, d, n));
+        rstat st;
+        CHECK(record_stats(&r, &st) == 0 && st.made == 1 && st.v145 == 1);
+        char err[256] = "";
+        /* ZSTD (no side) refuses a frame that names a dictionary */
+        ptest_buf c2, r2;
+        CHECK(z_decode(P, b.p, b.n, NULL, 0, &c2, &r2, err) == VG_ERR && strstr(err, "ZSTDDICT"));
+        free(c2.p); free(r2.p);
+        /* another dictionary: refused at decode and at encoder open */
+        unsigned char other[16384];
+        memcpy(other, dict, nd);
+        other[4] = 78;
+        CHECK(z_decode(PD, b.p, b.n, other, nd, &c2, &r2, err) == VG_ERR);
+        free(c2.p); free(r2.p);
+        other[4] = 77;
+        other[nd - 1] ^= 1;   /* the same ID, other bytes */
+        ptest_mem cm, rm, dm;
+        vg_reader rs[3];
+        CHECK(z_open(PD, &c, &r, other, nd, &cm, &rm, &dm, rs, err) == NULL && strstr(err, "dictionary"));
+        if (k == 0) hostile_record(PD, &c, &r, b.p, b.n, dict, nd, 100);
+        free(c.p); free(r.p); free(b.p);
+    }
+    /* 1.5 MB loaded afresh in one pass: the streaming calls, the dictionary attached, make other bytes (as with Tears of the
+     * Kingdom's Bootup pack): a ONCE unit of 1.4.5 */
+    {
+        size_t nb = 1500000;
+        unsigned char *e = records(nb, 11);
+        ptest_buf b = { 0 }, s2 = { 0 }, c, r;
+        once_frame(&b, 145, 19, e, nb, dict, nd);
+        eng_frame(&s2, 145, 19, VGZS_ATTACH, 0, 1, e, nb, dict, nd, 1);
+        CHECK(s2.n != b.n || memcmp(s2.p, b.p, b.n) != 0);
+        CHECK(z_round_trip(PD, "dict 1.4.5 loaded, large", b.p, b.n, dict, nd, &c, &r, 20));
+        rstat st;
+        CHECK(record_stats(&r, &st) == 0 && st.made == 1 && st.v145 == 1 && st.once == 1);
+        free(c.p); free(r.p); free(b.p); free(s2.p); free(e);
+    }
+    /* a raw-content dictionary (no ID): the frame names none, decodes only with it */
+    {
+        ptest_buf b = { 0 }, c, r;
+        const unsigned char *raw = d + 1000;
+        unsigned char *e = records(n, 5);
+        eng_frame(&b, 145, 19, VGZS_ATTACH, 0, 1, e, n, raw, 4000, 1);
+        CHECK(z_round_trip(PD, "raw dictionary", b.p, b.n, raw, 4000, &c, &r, 20));
+        CHECK(content_is(&c, e, n));
+        rstat st;
+        CHECK(record_stats(&r, &st) == 0 && st.made == 1);
+        free(c.p); free(r.p); free(b.p); free(e);
+    }
+    /* a frame by the system's libzstd with the dictionary and odd tables: a model unit that reads the dictionary */
+    {
+        ptest_buf b = { 0 }, c, r;
+        odd_frame(&b, 19, d, n, dict, nd);
+        CHECK(z_round_trip(PD, "dict, system libzstd", b.p, b.n, dict, nd, &c, &r, 20));
+        CHECK(content_is(&c, d, n));
+        rstat st;
+        CHECK(record_stats(&r, &st) == 0 && st.model == 1);
+        free(c.p); free(r.p); free(b.p);
+    }
+    free(d);
+}
+
+static void case_refused(void)
+{
+    size_t n = 200000;
+    unsigned char *d = mixed(n);
+    ptest_buf b = { 0 }, c, r;
+    char err[256] = "";
+    eng_frame(&b, 145, 19, VGZS_ATTACH, 1, 1, d, n, NULL, 0, 0);
+    CHECK(z_decode(P, b.p, b.n - 30, NULL, 0, &c, &r, err) == VG_ERR);   /* cut short */
+    free(c.p); free(r.p);
+    unsigned char *x = malloc(b.n);
+    memcpy(x, b.p, b.n);
+    x[4] |= 8;   /* the descriptor's reserved bit */
+    CHECK(ps_recognise(P, x, b.n) == 0);
+    memcpy(x, b.p, b.n);
+    x[b.n - 2] ^= 0x55;   /* the checksum */
+    CHECK(z_decode(P, x, b.n, NULL, 0, &c, &r, err) == VG_ERR);
+    free(c.p); free(r.p);
+    CHECK(z_round_trip(P, "refused", b.p, b.n, NULL, 0, &c, &r, 5));
+    ptest_mem cm, rm;
+    vg_reader cr = ptest_reader(&cm, c.p, c.n - 1), rr = ptest_reader(&rm, r.p, r.n);
+    CHECK(P->encoder_open(&cr, &rr, err, sizeof err) == NULL && strstr(err, "content"));
+    /* content that is not the frame's: the encoder refuses the bytes, never gives others */
+    cr = ptest_reader(&cm, c.p, c.n);
+    c.p[c.n / 2] ^= 1;
+    void *e = P->encoder_open(&cr, &rr, err, sizeof err);
+    unsigned char *o = malloc(b.n);
+    CHECK(e && P->encode(e, 0, o, b.n, err, sizeof err) == VG_ERR && strstr(err, "not made again"));
+    if (e) P->encoder_close(e);
+    free(o);
+    free(c.p); free(r.p);
+    ps_hostile_container(P, b.p, b.n, 200, 40);
+    free(x); free(b.p); free(d);
+}
+
+/* ---- real files ----------------------------------------------------------------------------------------------------- */
+
+static double now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (double)t.tv_sec + t.tv_nsec / 1e9; }
+
+static uint64_t tot_n, tot_rec, tot_files, tot_exact, tot_units, tot_made, tot_model, tot_raw;
+static double tot_dt, tot_et;
+
+static void real_zstd(const char *path, const unsigned char *dict, size_t ndict, int quiet)
+{
+    size_t n;
+    unsigned char *a = ptest_slurp(path, &n);
+    if (!a) { fprintf(stderr, "  %s: does not read\n", path); CHECK(0); return; }
+    /* the plugin: ZSTDDICT when a frame names a dictionary (and one was given) */
+    const vg_plugin *Q = P;
+    if (ndict && n > 5 && (a[4] & 3)) Q = PD;
+    ptest_buf c, r;
+    char err[512] = "";
+    double t0 = now();
+    int ok = z_decode(Q, a, n, dict, ndict, &c, &r, err) == VG_OK;
+    double t1 = now();
+    CHECK(ok);
+    if (!ok) { fprintf(stderr, "  %s: decode: %s\n", path, err); free(a); free(c.p); free(r.p); return; }
+    ptest_mem cm, rm, dm;
+    vg_reader rs[3];
+    void *e = z_open(Q, &c, &r, dict, ndict, &cm, &rm, &dm, rs, err);
+    unsigned char *o = malloc(n ? n : 1);
+    int same = e && Q->encode(e, 0, o, n, err, sizeof err) == VG_OK && memcmp(o, a, n) == 0;
+    double t2 = now();
+    CHECK(same);
+    if (!same) fprintf(stderr, "  %s: %s\n", path, err);
+    if (e) Q->encoder_close(e);
+    rstat st;
+    record_stats(&r, &st);
+    tot_files++; tot_exact += same; tot_n += n; tot_rec += r.n; tot_units += st.units; tot_made += st.made; tot_model += st.model; tot_raw += st.raw;
+    tot_dt += t1 - t0; tot_et += t2 - t1;
+    if (!quiet || !st.made || !same)
+        fprintf(stderr, "  %s: %s %s, %zu bytes, %llu frames (%llu made: %llu by 1.4.5, %llu by 1.3.7, %llu by 1.5.7, %llu one pass; %llu model, %llu raw); "
+                "content %zu, record %zu (%.3f%%); decode %.2f MB/s, rebuild %.2f MB/s (content)\n",
+                path, Q->name, same ? "BIT-EXACT" : "DIFFERS", n, (unsigned long long)st.units, (unsigned long long)st.made,
+                (unsigned long long)st.v145, (unsigned long long)st.v137, (unsigned long long)st.v157, (unsigned long long)st.once, (unsigned long long)st.model,
+                (unsigned long long)st.raw, c.n, r.n, 100.0 * (double)r.n / (double)n, c.n / 1e6 / (t1 - t0), c.n / 1e6 / (t2 - t1));
+    free(o); free(c.p); free(r.p); free(a);
+}
+
+int main(int argc, char **argv)
+{
+    P = vg_plugin_find("ZSTD", 1);
+    PD = vg_plugin_find("ZSTDDICT", 1);
+    CHECK(P != NULL && PD != NULL);
+    if (!P || !PD) return PTEST_DONE();
+    CHECK(P->nsides == 0 && P->decode && P->encoder_open);
+    CHECK(PD->nsides == 1 && PD->decode_sides && PD->encoder_open_sides && PD->list_sides && !PD->decode);
+    if (argc > 1) {
+        unsigned char *dict = NULL;
+        size_t nd = 0;
+        int quiet = 0;
+        for (int i = 1; i < argc; ++i) {
+            if (strcmp(argv[i], "-q") == 0) { quiet = 1; continue; }
+            if (strcmp(argv[i], "-d") == 0 && i + 1 < argc) { free(dict); dict = ptest_slurp(argv[++i], &nd); continue; }
+            real_zstd(argv[i], dict, nd, quiet);
+        }
+        free(dict);
+        fprintf(stderr, "%llu files, %llu bit-exact; %llu frames: %llu made, %llu model, %llu raw; %llu bytes, record %llu (%.3f%%); "
+                "decode %.2f s, rebuild %.2f s\n", (unsigned long long)tot_files, (unsigned long long)tot_exact, (unsigned long long)tot_units,
+                (unsigned long long)tot_made, (unsigned long long)tot_model, (unsigned long long)tot_raw, (unsigned long long)tot_n,
+                (unsigned long long)tot_rec, tot_n ? 100.0 * (double)tot_rec / (double)tot_n : 0.0, tot_dt, tot_et);
+        return PTEST_DONE();
+    }
+    fprintf(stderr, "one frame, made\n");
+    case_made();
+    fprintf(stderr, "one pass in memory\n");
+    case_once_in_memory();
+    fprintf(stderr, "frames, skippable, empty, junk\n");
+    case_frames();
+    fprintf(stderr, "another encoder\n");
+    case_other_encoder();
+    fprintf(stderr, "the model\n");
+    case_model();
+    fprintf(stderr, "dictionaries\n");
+    case_dict();
+    fprintf(stderr, "refused\n");
+    case_refused();
+    return PTEST_DONE();
+}

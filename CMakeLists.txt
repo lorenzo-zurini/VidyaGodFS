@@ -120,6 +120,10 @@ add_library(vgfs_lz4r117 STATIC third_party/lz4r117/vg_lz4.c)
 set_target_properties(vgfs_lz4r117 PROPERTIES C_STANDARD 99 POSITION_INDEPENDENT_CODE ON)
 target_compile_options(vgfs_lz4r117 PRIVATE -O2 -w)
 target_link_libraries(vgfs_plugins PUBLIC vgfs_lz4r117)
+# ZSTD and ZSTDDICT make Tears of the Kingdom's frames again with level-19 encoders adapted from zstd 1.4.5, 1.3.7 and 1.5.7
+# (src/plugins/zstd145/zs145.c and the others: one file each, BSD, their notice kept): compiled as libzstd is, without
+# the plugins' warnings
+set_source_files_properties(src/plugins/zstd145/zs145.c src/plugins/zstd137/zs137.c src/plugins/zstd157/zs157.c PROPERTIES COMPILE_OPTIONS "-w")
 # ARXPAK and MPQ make PKWARE-imploded data again with StormLib's pklib (third_party/pklib: unchanged, MIT), its symbols
 # renamed (pklib_names.h)
 add_library(vgfs_pklib STATIC third_party/pklib/vg_implode.c third_party/pklib/vg_explode.c)
@@ -287,6 +291,9 @@ if(VGFS_BUILD_TESTS)
         if(N STREQUAL "unity" OR N STREQUAL "bzip2")   # LZ4HC blocks with the plugins' own lz4 1.9.4 ("lz4v194/lz4hc.h"),
             # bzip2 streams with their own bzip2 1.0.8 ("bzip2108/bzlib.h")
             target_include_directories(vgfs_ptest_${N} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+        endif()
+        if(N STREQUAL "zstd")   # it makes test frames of other settings (and trains a dictionary) with the system's libzstd
+            target_link_libraries(vgfs_ptest_${N} PRIVATE PkgConfig::LIBZSTD)
         endif()
         if(N STREQUAL "xz")   # it makes .xz files with the system's liblzma
             target_link_libraries(vgfs_ptest_${N} PRIVATE PkgConfig::TEST_LZMA)

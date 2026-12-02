@@ -83,6 +83,8 @@ extern const vg_plugin vg_plugin_forge2;
 extern const vg_plugin vg_plugin_mpq;
 extern const vg_plugin vg_plugin_chm;
 extern const vg_plugin vg_plugin_romfs;
+extern const vg_plugin vg_plugin_zstd;
+extern const vg_plugin vg_plugin_zstddict;
 
 const vg_plugin *const vg_plugins[] = {
     &vg_plugin_afs,
@@ -165,6 +167,8 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_yaz02,
     &vg_plugin_zip,
     &vg_plugin_zip2,
+    &vg_plugin_zstd,
+    &vg_plugin_zstddict,
     NULL
 };
 

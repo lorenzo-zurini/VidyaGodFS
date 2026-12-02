@@ -35,6 +35,8 @@
 #include <lz4hc.h>
 #include <lz4frame.h>
 #include <zstd.h>
+#include <zdict.h>
+#include "plugins/zsengine.h"
 #include "lzma2step.h"
 #include "flacstep.h"
 #include <cmath>
@@ -4152,6 +4154,142 @@ TEST(romfs_image_through_the_host) {
     //content one byte short: refused
     Ic.B.pop_back();
     CHECK(!plugins::CodedSource(*Rom, std::make_shared<MemByteSource>(Ic.B), std::make_shared<MemByteSource>(Ir.B), Err));
+}
+
+// ==========================================================================
+// The ROMFS, ZSTD and ZSTDDICT plugins through the host (src/plugins: romfs.c, zstd.c, zsmodel.c; their own tests:
+// test/plugins/test_romfs.c, test_zstd.c). A Switch RomFS image holds a zstd dictionary and two .zs files that name it
+// (as Tears of the Kingdom's do): ROMFS makes the image content (its files) + record (its tables) and back, and lists
+// the files as ranges of that content (the converter's recursion), ZSTD refuses a
+// frame that needs a dictionary, ZSTDDICT decodes each with the dictionary member as its side input (named by its CID in
+// the recipe, never copied into the record), and CodedSource makes each again bit for bit: one frame zstd 1.4.5 makes
+// (a few dozen bytes of record), one of the system's newer libzstd (a model unit: a few per cent of the frame).
+// ==========================================================================
+TEST(romfs_and_zstd_with_a_dictionary_member_through_the_host) {
+    const vg_plugin *Rom = plugins::Find("ROMFS", 1), *Zs = plugins::Find("ZSTD", 1), *Zd = plugins::Find("ZSTDDICT", 1);
+    CHECK(Rom != nullptr && Zs != nullptr && Zd != nullptr);
+    if (!Rom || !Zs || !Zd) return;
+    CHECK(Zs->nsides == 0 && Zd->nsides == 1 && Rom->nsides == 0);
+    //records over a small vocabulary, a dictionary trained on them (its ID set to 1, as TotK's zs.zsdic)
+    auto Records = [](size_t N, uint64_t Seed) {
+        static const char *K[] = { "Actor", "Translate", "Rotate", "Scale", "Hash", "Gyaml", "Links", "Phive", "Dynamic", "SRTHash" };
+        std::vector<uint8_t> D; uint64_t S = Seed;
+        while (D.size() < N) { S = S * 6364136223846793005ull + 1442695040888963407ull; std::string T = std::string(K[(S >> 33) % 10]) + "=" + std::to_string((S >> 40) % 1000) + ";"; D.insert(D.end(), T.begin(), T.end()); }
+        D.resize(N); return D;
+    };
+    std::vector<uint8_t> Samples; std::vector<size_t> Sizes;
+    for (int i = 0; i < 300; ++i) { auto R = Records(1500, 77 + i); Samples.insert(Samples.end(), R.begin(), R.end()); Sizes.push_back(R.size()); }
+    std::vector<uint8_t> Dict(16384);
+    size_t ND = ZDICT_trainFromBuffer(Dict.data(), Dict.size(), Samples.data(), Sizes.data(), unsigned(Sizes.size()));
+    CHECK(!ZDICT_isError(ND));
+    if (ZDICT_isError(ND)) return;
+    Dict.resize(ND); Dict[4] = 1; Dict[5] = Dict[6] = Dict[7] = 0;
+    const auto A = Records(60000, 5), B = Records(90000, 9);
+    //frame A by the plugins' zstd 1.4.5 at level 19 (the dictionary attached); frame B by the system's libzstd, odd tables
+    std::vector<uint8_t> FA(ZSTD_compressBound(A.size()) + 64), FB(ZSTD_compressBound(B.size()));
+    {
+        vgzs_cfg C = { 19, VGZS_ATTACH, 0, 1, 1, A.size() };
+        void *E = zs145_enc_open(&C, Dict.data(), Dict.size());
+        CHECK(E != nullptr);
+        size_t Pos = 0, At = 0;
+        int R = 0;
+        for (int Guard = 0; R == 0 && Guard < 1000; ++Guard) {
+            size_t U = 0, Mk = 0;
+            R = zs145_enc_step(E, A.data() + Pos, A.size() - Pos, &U, FA.data() + At, FA.size() - At, &Mk, 1);
+            Pos += U; At += Mk;
+        }
+        CHECK(R == 1);
+        FA.resize(At);
+        zs145_enc_close(E);
+        ZSTD_CCtx *Z = ZSTD_createCCtx();
+        ZSTD_CCtx_setParameter(Z, ZSTD_c_compressionLevel, 12);
+        ZSTD_CCtx_setParameter(Z, ZSTD_c_hashLog, 15);   //tables no level gives: no vendored libzstd makes it
+        ZSTD_CCtx_loadDictionary(Z, Dict.data(), Dict.size());
+        size_t M = ZSTD_compress2(Z, FB.data(), FB.size(), B.data(), B.size());
+        ZSTD_freeCCtx(Z);
+        CHECK(!ZSTD_isError(M));
+        FB.resize(M);
+    }
+    //the RomFS: data at 0x200 (16-aligned), then the tables (directory hash, directories, file hash, files)
+    auto P32 = [](std::vector<uint8_t> &V, uint32_t X) { for (int i = 0; i < 4; ++i) V.push_back(uint8_t(X >> (8 * i))); };
+    auto P64 = [&](std::vector<uint8_t> &V, uint64_t X) { P32(V, uint32_t(X)); P32(V, uint32_t(X >> 32)); };
+    const std::vector<std::pair<std::string, const std::vector<uint8_t> *>> Files = { { "ZsDic.zsdic", &Dict }, { "a.byml.zs", &FA }, { "b.byml.zs", &FB } };
+    std::vector<uint8_t> Data; std::vector<uint64_t> Off;
+    for (auto &F : Files) { while (Data.size() % 16) Data.push_back(0); Off.push_back(Data.size()); Data.insert(Data.end(), F.second->begin(), F.second->end()); }
+    while (Data.size() % 4) Data.push_back(0);
+    std::vector<uint8_t> Dm, Fm;
+    const uint32_t None = 0xFFFFFFFFu;
+    P32(Dm, 0); P32(Dm, None); P32(Dm, 0x18); P32(Dm, None); P32(Dm, None); P32(Dm, 0);           //the root: its child Pack
+    P32(Dm, 0); P32(Dm, None); P32(Dm, None); P32(Dm, 0); P32(Dm, None); P32(Dm, 4);              //Pack: its first file
+    for (char C : std::string("Pack")) Dm.push_back(uint8_t(C));
+    for (size_t i = 0; i < Files.size(); ++i) {
+        const std::string &N = Files[i].first;
+        const uint32_t Here = uint32_t(Fm.size()), Next = i + 1 < Files.size() ? Here + 0x20 + uint32_t((N.size() + 3) & ~size_t(3)) : None;
+        P32(Fm, 0x18); P32(Fm, Next); P64(Fm, Off[i]); P64(Fm, Files[i].second->size()); P32(Fm, None); P32(Fm, uint32_t(N.size()));
+        for (char C : N) Fm.push_back(uint8_t(C));
+        while (Fm.size() % 4) Fm.push_back(0);
+    }
+    const uint64_t DH = 0x200 + Data.size(), DMo = DH + 4, FH = DMo + Dm.size(), FMo = FH + 12;
+    std::vector<uint8_t> Img;
+    P64(Img, 0x50); P64(Img, DH); P64(Img, 4); P64(Img, DMo); P64(Img, Dm.size()); P64(Img, FH); P64(Img, 12); P64(Img, FMo); P64(Img, Fm.size()); P64(Img, 0x200);
+    Img.resize(0x200, 0);
+    Img.insert(Img.end(), Data.begin(), Data.end());
+    P32(Img, 0); Img.insert(Img.end(), Dm.begin(), Dm.end()); P32(Img, 0); P32(Img, None); P32(Img, None); Img.insert(Img.end(), Fm.begin(), Fm.end());
+    auto ImgSrc = std::make_shared<MemByteSource>(Img);
+    std::vector<plugins::Member> Ms; std::string Err;
+    CHECK(plugins::List(*Rom, *ImgSrc, Ms, Err));
+    std::map<std::string, plugins::Member> ByPath;
+    for (auto &M : Ms) ByPath[M.path] = M;
+    CHECK(ByPath.count("Pack/ZsDic.zsdic") && ByPath.count("Pack/a.byml.zs") && ByPath.count("Pack/b.byml.zs") && ByPath.count("Pack"));
+    struct W { std::vector<uint8_t> B; static int Put(void *Ctx, const void *Bytes, size_t Len) { auto *w = static_cast<W *>(Ctx); w->B.insert(w->B.end(), (const uint8_t *)Bytes, (const uint8_t *)Bytes + Len); return VG_OK; } };
+    auto Rd = [](std::vector<uint8_t> &V) { return vg_reader{ &V, V.size(), [](void *C, uint64_t At, void *Buf, size_t N) { std::memcpy(Buf, static_cast<std::vector<uint8_t> *>(C)->data() + At, N); return VG_OK; } }; };
+    //the image as content (its files back to back) + record (its tables and padding), made again bit for bit
+    W Ic, Ir; vg_writer ICW{ &Ic, W::Put }, IRW{ &Ir, W::Put };
+    vg_reader IR = Rd(Img);
+    char IE[512] = "";
+    CHECK(Rom->decode(&IR, &ICW, &IRW, IE, sizeof IE) == VG_OK);
+    CHECK(Ic.B.size() == Dict.size() + FA.size() + FB.size() && Ir.B.size() < 600);
+    auto ImgOut = plugins::CodedSource(*Rom, std::make_shared<MemByteSource>(Ic.B), std::make_shared<MemByteSource>(Ir.B), Err);
+    CHECK(ImgOut != nullptr);
+    if (ImgOut) { std::vector<uint8_t> Got(Img.size()); CHECK(ImgOut->preadAll(Got.data(), Got.size(), 0) && Got == Img); }
+    auto Bytes = [&](const plugins::Member &M) { std::vector<uint8_t> V; for (auto &X : M.extents) V.insert(V.end(), Ic.B.begin() + long(X.at), Ic.B.begin() + long(X.at + X.n)); return V; };
+    if (!ByPath.count("Pack/a.byml.zs")) return;
+    CHECK(Bytes(ByPath["Pack/ZsDic.zsdic"]) == Dict && Bytes(ByPath["Pack/a.byml.zs"]) == FA && ByPath["Pack/a.byml.zs"].where == VG_IN_CONTENT);
+    auto DictSrc = std::make_shared<MemByteSource>(Bytes(ByPath["Pack/ZsDic.zsdic"]));
+    for (int k = 0; k < 2; ++k) {
+        std::vector<uint8_t> Zs1 = Bytes(ByPath[k ? "Pack/b.byml.zs" : "Pack/a.byml.zs"]);
+        const auto &Want = k ? B : A;
+        //ZSTD alone refuses it: the frame names dictionary 1
+        std::vector<plugins::Member> Zm;
+        auto ZsSrc = std::make_shared<MemByteSource>(Zs1);
+        CHECK(!plugins::List(*Zs, *ZsSrc, Zm, Err));
+        CHECK(plugins::List(*Zd, *ZsSrc, Zm, Err, { DictSrc }));
+        CHECK(Zm.size() == 1 && Zm[0].size == Want.size() && Zm[0].where == VG_IN_CONTENT);
+        W Cw, Rw; vg_writer CW{ &Cw, W::Put }, RW{ &Rw, W::Put };
+        vg_reader R = Rd(Zs1);
+        std::vector<uint8_t> DictBytes = Bytes(ByPath["Pack/ZsDic.zsdic"]);
+        vg_reader S = Rd(DictBytes);
+        char E[512] = "";
+        CHECK(Zd->decode_sides(&R, &S, &CW, &RW, E, sizeof E) == VG_OK);
+        if (E[0]) std::cerr << "  decode: " << E << "\n";
+        CHECK(Cw.B == Want);
+        //the record never holds the dictionary: A's is the index alone, B's the model's correction
+        if (k == 0) CHECK(Rw.B.size() < 120);
+        else CHECK(Rw.B.size() < FB.size() / 4 && Rw.B.size() > 100);
+        auto Out = plugins::CodedSource(*Zd, std::make_shared<MemByteSource>(Cw.B), std::make_shared<MemByteSource>(Rw.B), Err, { DictSrc });
+        CHECK(Out != nullptr);
+        if (Out) {
+            CHECK_EQ(Out->size(), uint64_t(Zs1.size()));
+            std::vector<uint8_t> Got(Zs1.size());
+            bool Ok = true;
+            for (size_t At = 0; At < Zs1.size() && Ok; At += 1000) Ok = Out->preadAll(Got.data() + At, std::min<size_t>(1000, Zs1.size() - At), At);
+            CHECK(Ok && Got == Zs1);
+        }
+        //another dictionary (one byte of it changed): refused, never other bytes
+        std::vector<uint8_t> Other = DictBytes; Other.back() ^= 1;
+        CHECK(!plugins::CodedSource(*Zd, std::make_shared<MemByteSource>(Cw.B), std::make_shared<MemByteSource>(Rw.B), Err, { std::make_shared<MemByteSource>(Other) }));
+        CHECK(!plugins::CodedSource(*Zd, std::make_shared<MemByteSource>(Cw.B), std::make_shared<MemByteSource>(Rw.B), Err));   //no side
+    }
 }
 
 namespace {
