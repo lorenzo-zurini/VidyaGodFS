@@ -1,0 +1,346 @@
+/* test_mpq.c - the MPQ plugin (src/plugins/mpq.c): Blizzard MPQ archives. Synthetic archives made here: a Warcraft III
+ * map (a 512-byte header before the archive, format 0) and a format 1 archive, with an encrypted listfile, files that are
+ * stored, zlib-compressed (encrypted, with the adjusted key), single units, imploded by flag and by mask, Huffman over
+ * ADPCM mono and stereo (coded here from the samples, so the plugin meets exceptions), with sector checksums, with
+ * incompressible sectors, unnamed (encrypted: kept RAW; not encrypted: listed by block), empty; a sector of junk after
+ * its implode stream (kept); damaged archives and records; then real archives given on the command line. */
+#include "pklib/pklib_names.h"
+#include "pklib/pklib.h"
+#include "stormhuff/vg_huff.h"
+
+#include "ppc.h"
+
+#include <zlib.h>
+
+static unsigned char *TEXT, *PCM1, *PCM2, *RAND;
+static const size_t TEXT_N = 60000, PCM_N = 30000, RAND_N = 9000;
+
+static void make_sources(void)
+{
+    static const char *words[] = { "war3map ", "footman ", "peasant ", "lumber ", "gold ", "orc ", "\r\n", "trigger " };
+    TEXT = malloc(TEXT_N); PCM1 = malloc(PCM_N); PCM2 = malloc(PCM_N); RAND = malloc(RAND_N);
+    for (size_t i = 0; i < TEXT_N;) { const char *w = words[rnd() % 8]; for (size_t k = 0; w[k] && i < TEXT_N; ++k) TEXT[i++] = (unsigned char)w[k]; }
+    for (size_t i = 0; i < PCM_N / 2; ++i) {   /* a sound: a square wave, loud noise, clipping, 16-bit */
+        int v = (int)(9000 * ((i % 40) < 20 ? 1 : -1) * (int)((i / 300) % 3)) + (int)(rnd() % 30000) - 15000;
+        if (i % 1000 < 50) v = i % 2 ? 32767 : -32768;
+        PCM1[2 * i] = (unsigned char)(v & 0xFF); PCM1[2 * i + 1] = (unsigned char)((v >> 8) & 0xFF);
+        int w2 = (int)((i % 100) * 300) - 15000 + (int)(rnd() % 500);
+        PCM2[2 * i] = (unsigned char)(w2 & 0xFF); PCM2[2 * i + 1] = (unsigned char)((w2 >> 8) & 0xFF);
+    }
+    for (size_t i = 0; i < RAND_N; ++i) RAND[i] = (unsigned char)rnd();
+}
+
+/* ---- Blizzard's key schedule ------------------------------------------------------------------------------------- */
+
+static uint32_t CT[0x500];
+static void ct_init(void)
+{
+    uint32_t seed = 0x00100001;
+    for (unsigned i = 0; i < 0x100; ++i)
+        for (unsigned j = 0, idx = i; j < 5; ++j, idx += 0x100) {
+            seed = (seed * 125 + 3) % 0x2AAAAB; uint32_t t1 = (seed & 0xFFFF) << 16;
+            seed = (seed * 125 + 3) % 0x2AAAAB; CT[idx] = t1 | (seed & 0xFFFF);
+        }
+}
+static uint32_t hs(const char *s, unsigned type)
+{
+    uint32_t s1 = 0x7FED7FED, s2 = 0xEEEEEEEE;
+    for (; *s; ++s) { unsigned ch = (unsigned char)*s; if (ch >= 'a' && ch <= 'z') ch -= 32; if (ch == '/') ch = '\\'; s1 = CT[type * 0x100 + ch] ^ (s1 + s2); s2 = ch + s1 + s2 + (s2 << 5) + 3; }
+    return s1;
+}
+static void enc(unsigned char *p, size_t n, uint32_t key)
+{
+    uint32_t s2 = 0xEEEEEEEE;
+    for (size_t i = 0; i + 4 <= n; i += 4) {
+        s2 += CT[0x400 + (key & 0xFF)];
+        uint32_t v = g32(p + i);
+        p32(p + i, v ^ (key + s2));
+        key = ((~key << 0x15) + 0x11111111) | (key >> 0x0B);
+        s2 = v + s2 + (s2 << 5) + 3;
+    }
+}
+
+/* ---- Storm's ADPCM coder, from the samples themselves (StormLib's CompressADPCM) --------------------------------- */
+
+static const int NEXT_STEP[32] = { -1, 0, -1, 4, -1, 2, -1, 6, -1, 1, -1, 5, -1, 3, -1, 7, -1, 1, -1, 5, -1, 3, -1, 7, -1, 2, -1, 4, -1, 6, -1, 8 };
+static const int STEP[89] = {
+    7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 19, 21, 23, 25, 28, 31, 34, 37, 41, 45, 50, 55, 60, 66, 73, 80, 88, 97, 107, 118,
+    130, 143, 157, 173, 190, 209, 230, 253, 279, 307, 337, 371, 408, 449, 494, 544, 598, 658, 724, 796, 876, 963, 1060,
+    1166, 1282, 1411, 1552, 1707, 1878, 2066, 2272, 2499, 2749, 3024, 3327, 3660, 4026, 4428, 4871, 5358, 5894, 6484, 7132,
+    7845, 8630, 9493, 10442, 11487, 12635, 13899, 15289, 16818, 18500, 20350, 22385, 24623, 27086, 29794, 32767
+};
+static void adpcm(ptest_buf *o, const unsigned char *pcm, size_t n, int ch, int level)
+{
+    int shift = level - 1, pred[2], si[2] = { 0x2C, 0x2C };
+    w8(o, 0); w8(o, (unsigned)shift);
+    size_t i = 0;
+    for (int c = 0; c < ch; ++c) { pred[c] = (int16_t)(pcm[i] | pcm[i + 1] << 8); w8(o, pcm[i]); w8(o, pcm[i + 1]); i += 2; }
+    int c = ch - 1;
+    for (; i + 2 <= n; i += 2) {
+        c = (c + 1) % ch;
+        int x = (int16_t)(pcm[i] | pcm[i + 1] << 8), e = 0, d = x - pred[c];
+        if (d < 0) { d = -d; e |= 0x40; }
+        int ss = STEP[si[c]];
+        if (d < (ss >> level)) { if (si[c]) si[c]--; w8(o, 0x80); continue; }
+        while (d > (ss << 1)) { if (si[c] >= 0x58) break; si[c] += 8; if (si[c] > 0x58) si[c] = 0x58; ss = STEP[si[c]]; w8(o, 0x81); }
+        int mb = 1 << (shift - 1); if (mb > 0x20) mb = 0x20;
+        int diff = ss >> shift, tot = 0;
+        for (int b = 1; b <= mb; b <<= 1) { if (tot + ss <= d) { tot += ss; e |= b; } ss >>= 1; }
+        int dd = diff + tot;
+        if (e & 0x40) { pred[c] -= dd; if (pred[c] <= -32768) pred[c] = -32768; } else { pred[c] += dd; if (pred[c] >= 32767) pred[c] = 32767; }
+        w8(o, (unsigned)e);
+        int ni = si[c] + NEXT_STEP[e & 0x1F];
+        si[c] = ni < 0 ? 0 : ni > 88 ? 88 : ni;
+    }
+}
+
+/* ---- implode ------------------------------------------------------------------------------------------------------ */
+
+typedef struct io { const unsigned char *in; size_t n, p; ptest_buf *out; } io;
+static unsigned rb(char *buf, unsigned *size, void *v) { io *x = v; size_t k = *size < x->n - x->p ? *size : x->n - x->p; memcpy(buf, x->in + x->p, k); x->p += k; return (unsigned)k; }
+static void wb(char *buf, unsigned *size, void *v) { io *x = v; ptest_buf_write(x->out, buf, *size); }
+static void imploded(ptest_buf *o, const unsigned char *d, size_t n)
+{
+    static char work[CMP_BUFFER_SIZE];
+    memset(work, 0, sizeof work);
+    unsigned type = 0, dsize = 4096;
+    io x = { d, n, 0, o };
+    implode(rb, wb, work, &x, &type, &dsize);
+}
+
+/* ---- archives ----------------------------------------------------------------------------------------------------- */
+
+#define FE 0x80000000u
+#define FI 0x100u
+#define FC 0x200u
+#define FX 0x10000u
+#define FK 0x20000u
+#define FS 0x1000000u
+#define FCRC 0x4000000u
+
+/* how a file's sectors are compressed: z zlib, p mask 0x08, a Huffman+ADPCM mono, A stereo, j mask 0x08 with junk after */
+typedef struct mf { const char *name; const unsigned char *d; size_t n; uint32_t flags; char how; int listed; } mf;
+
+static void compress_sector(ptest_buf *o, const unsigned char *d, size_t n, uint32_t flags, char how)
+{
+    ptest_buf s = { 0 };
+    if (flags & FI) imploded(&s, d, n);
+    else if (how == 'a' || how == 'A') {
+        ptest_buf ad = { 0 };
+        adpcm(&ad, d, n, how == 'A' ? 2 : 1, 5);
+        unsigned char *h = malloc(ad.n * 2 + 64);
+        size_t k = vgsh_compress(0, ad.p, ad.n, h, ad.n * 2 + 64);
+        w8(&s, how == 'A' ? 0x81 : 0x41);
+        wbytes(&s, h, k);
+        free(h); free(ad.p);
+    } else if (how == 'p' || how == 'j') {
+        w8(&s, 0x08);
+        imploded(&s, d, n);
+        if (how == 'j') for (int k = 0; k < 30; ++k) w8(&s, (unsigned)k);
+    } else {
+        uLongf zn = compressBound((uLong)n);
+        unsigned char *z = malloc(zn);
+        compress2(z, &zn, d, (uLong)n, 6);
+        w8(&s, 0x02);
+        wbytes(&s, z, zn);
+        free(z);
+    }
+    if (s.n >= n) wbytes(o, d, n); else wbytes(o, s.p, s.n);   /* a sector that does not shrink is stored */
+    free(s.p);
+}
+
+static uint32_t file_key(const char *name, uint32_t off, uint32_t us, uint32_t flags)
+{
+    const char *b = name;
+    for (const char *q = name; *q; ++q) if (*q == '\\' || *q == '/') b = q + 1;
+    uint32_t k = hs(b, 3);
+    return (flags & FK) ? (k + off) ^ us : k;
+}
+
+static ptest_buf make_mpq(const mf *f0, int nf0, int map, int v1)
+{
+    /* the listfile, made from the listed names */
+    ptest_buf lf = { 0 };
+    for (int i = 0; i < nf0; ++i) if (f0[i].listed) { wbytes(&lf, f0[i].name, strlen(f0[i].name)); w8(&lf, '\r'); w8(&lf, '\n'); }
+    mf f[20];
+    memcpy(f, f0, (size_t)nf0 * sizeof *f);
+    mf L = { "(listfile)", lf.p, lf.n, FE | FC | FX | FK, 'z', 0 };
+    f[nf0] = L;
+    int nf = nf0 + 1;
+    ptest_buf a = { 0 };
+    size_t base = 0;
+    if (map) { wbytes(&a, "HM3W", 4); while (a.n < 512) w8(&a, 0); base = 512; }
+    size_t hsz = v1 ? 44 : 32;
+    for (size_t k = 0; k < hsz; ++k) w8(&a, 0);
+    uint32_t ss = 4096, boff[20], bcs[20];
+    for (int i = 0; i < nf; ++i) {
+        uint32_t off = (uint32_t)(a.n - base), us = (uint32_t)f[i].n, fl = f[i].flags;
+        boff[i] = off;
+        uint32_t key = (fl & FX) ? file_key(f[i].name, off, us, fl) : 0;
+        if (!(fl & (FI | FC))) {
+            size_t at = a.n;
+            wbytes(&a, f[i].d, f[i].n);
+            if (fl & FX) for (size_t s = 0; s * ss < f[i].n; ++s) enc(a.p + at + s * ss, f[i].n - s * ss < ss ? f[i].n - s * ss : ss, key + (uint32_t)s);
+        } else if (fl & FS) {
+            size_t at = a.n;
+            compress_sector(&a, f[i].d, f[i].n, fl, f[i].how);
+            if (fl & FX) enc(a.p + at, a.n - at, key);
+        } else {
+            size_t ns = (f[i].n + ss - 1) / ss, nt = ns + 1 + ((fl & FCRC) ? 1 : 0), at = a.n;
+            for (size_t k = 0; k < nt; ++k) w32(&a, 0);
+            uint32_t *offs = calloc(nt, sizeof *offs);
+            for (size_t s = 0; s < ns; ++s) {
+                offs[s] = (uint32_t)(a.n - at);
+                size_t s0 = a.n, k = f[i].n - s * ss < ss ? f[i].n - s * ss : ss;
+                compress_sector(&a, f[i].d + s * ss, k, fl, f[i].how);
+                if (fl & FX) enc(a.p + s0, a.n - s0, key + (uint32_t)s);
+            }
+            offs[ns] = (uint32_t)(a.n - at);
+            if (fl & FCRC) { for (size_t s = 0; s < ns; ++s) w32(&a, (uint32_t)(0xC0DE0000u + s)); offs[ns + 1] = (uint32_t)(a.n - at); }
+            for (size_t k = 0; k < nt; ++k) p32(a.p + at + 4 * k, offs[k]);
+            if (fl & FX) enc(a.p + at, 4 * nt, key - 1);
+            free(offs);
+        }
+        bcs[i] = (uint32_t)(a.n - base - off);
+    }
+    /* the hash table: 64 entries, every file by its name (listed or not) */
+    uint32_t hn = 64, hto = (uint32_t)(a.n - base);
+    unsigned char ht[64 * 16];
+    memset(ht, 0xFF, sizeof ht);
+    for (int i = 0; i < nf; ++i) {
+        uint32_t h = hs(f[i].name, 0) % hn;
+        while (g32(ht + 16 * h + 12) != 0xFFFFFFFFu) h = (h + 1) % hn;
+        p32(ht + 16 * h, hs(f[i].name, 1)); p32(ht + 16 * h + 4, hs(f[i].name, 2)); p32(ht + 16 * h + 8, 0); p32(ht + 16 * h + 12, (uint32_t)i);
+    }
+    enc(ht, sizeof ht, hs("(hash table)", 3));
+    wbytes(&a, ht, sizeof ht);
+    uint32_t bto = (uint32_t)(a.n - base);
+    size_t bt_at = a.n;
+    for (int i = 0; i < nf; ++i) { w32(&a, boff[i]); w32(&a, bcs[i]); w32(&a, (uint32_t)f[i].n); w32(&a, f[i].flags); }
+    enc(a.p + bt_at, 16 * (size_t)nf, hs("(block table)", 3));
+    size_t hib = 0;
+    if (v1) { hib = a.n - base; for (int i = 0; i < nf; ++i) w16(&a, 0); }
+    unsigned char *h = a.p + base;
+    memcpy(h, "MPQ\x1A", 4); p32(h + 4, (uint32_t)hsz); p32(h + 8, (uint32_t)(a.n - base)); h[12] = (unsigned char)v1; h[13] = 0; h[14] = 3; h[15] = 0;
+    p32(h + 16, hto); p32(h + 20, bto); p32(h + 24, hn); p32(h + 28, (uint32_t)nf);
+    if (v1) { p32(h + 32, (uint32_t)hib); p32(h + 36, 0); }
+    if (map) for (int k = 0; k < 20; ++k) w8(&a, (unsigned)(0xA0 + k));   /* bytes after the archive (a map's signature) */
+    free(lf.p);
+    return a;
+}
+
+static void check_all(const char *label, const ptest_buf *a, const mf *f, int nf, const char *want)
+{
+    listing l;
+    char err[256];
+    ptest_mem m;
+    vg_reader r = ptest_reader(&m, a->p, a->n);
+    CHECK(P->recognise(&r));
+    int ok = do_list(a->p, a->n, &l, err) == VG_OK;
+    CHECK(ok && l.order_ok && l.parents_ok);
+    if (!ok) fprintf(stderr, "  %s: list: %s\n", label, err);
+    ptest_buf c, rec;
+    char stats[256] = "";
+    CHECK(round_trip(label, a->p, a->n, &c, &rec, 80, stats));
+    if (want && !strstr(stats, want)) { CHECK(0); fprintf(stderr, "  %s: %s (wanted %s)\n", label, stats, want); }
+    for (int i = 0; i < nf; ++i) {
+        if (!f[i].listed || !f[i].n) continue;
+        if (f[i].how == 'a' || f[i].how == 'A') {   /* ADPCM: the member is the decoded samples (the coding loses what they were) */
+            char p[256];
+            snprintf(p, sizeof p, "%s", f[i].name);
+            for (char *q = p; *q; ++q) if (*q == '\\') *q = '/';
+            const lmember *m = find_member(&l, p);
+            CHECK(m && m->size == f[i].n);
+            continue;
+        }
+        char p[256];
+        snprintf(p, sizeof p, "%s", f[i].name);
+        for (char *q = p; *q; ++q) if (*q == '\\') *q = '/';
+        check_member(&l, &c, p, f[i].d, f[i].n);
+    }
+    free_listing(&l);
+    free(c.p); free(rec.p);
+}
+
+static void case_mpq(void)
+{
+    mf f[] = {
+        { "war3map.j", TEXT, 20000, FE | FC | FX | FK, 'z', 1 },
+        { "war3map.w3e", TEXT + 100, 9000, FE | FC, 'z', 1 },
+        { "Units\\stored.txt", TEXT + 7, 5000, FE, 0, 1 },
+        { "Units\\secret.txt", TEXT + 9, 5000, FE | FX, 0, 1 },
+        { "single.txt", TEXT + 50, 12000, FE | FC | FS | FX, 'z', 1 },
+        { "imploded.bin", TEXT + 3, 10000, FE | FI | FX, 0, 1 },
+        { "Sound\\mono.wav", PCM1, PCM_N, FE | FC | FX | FK, 'a', 1 },
+        { "Sound\\stereo.wav", PCM2, PCM_N, FE | FC, 'A', 1 },
+        { "maskimp.bin", TEXT + 11, 8000, FE | FC | FCRC, 'p', 1 },
+        { "noise.bin", RAND, RAND_N, FE | FC, 'z', 1 },
+        { "junk.bin", TEXT + 13, 3000, FE | FC, 'j', 1 },
+        { "hidden.dat", TEXT + 17, 2000, FE | FC | FX, 'z', 0 },
+        { "visible.dat", TEXT + 19, 2000, FE | FC, 'z', 0 },
+    };
+    int nf = 13;
+    ptest_buf a = make_mpq(f, nf, 1, 0);
+    check_all("map", &a, f, nf, "1 unnamed encrypted blocks");
+    {
+        listing l;
+        char err[256];
+        CHECK(do_list(a.p, a.n, &l, err) == VG_OK);
+        CHECK(find_member(&l, "%unnamed/12") != NULL);      /* visible.dat: not listed, not encrypted: by its block */
+        CHECK(find_member(&l, "(listfile)") != NULL);
+        free_listing(&l);
+        ptest_buf c, r;
+        char stats[256];
+        CHECK(do_decode(a.p, a.n, &c, &r, stats) == VG_OK);
+        CHECK(strstr(stats, "(1 kept)") != NULL);          /* junk.bin's sector: 30 bytes after its implode stream */
+        CHECK(strstr(stats, "41:") && strstr(stats, "81:") && strstr(stats, "08:") && strstr(stats, "02:"));
+        unsigned long long ex = 0, smp = 0;
+        const char *q = strstr(stats, "ADPCM exceptions ");
+        CHECK(q && sscanf(q, "ADPCM exceptions %llu of %llu", &ex, &smp) == 2 && ex > 0 && smp > ex);
+        free(c.p); free(r.p);
+    }
+    fuzz_archive("map", a.p, a.n, 200);
+    fuzz_record("map", a.p, a.n, 300);
+    free(a.p);
+    ptest_buf b = make_mpq(f, 4, 0, 1);
+    check_all("format 1", &b, f, 4, "0 unnamed encrypted blocks");
+    free(b.p);
+    /* damaged: a sector of a method this plugin does not read, a stream that does not decode */
+    {
+        mf g[] = { { "a.txt", TEXT, 6000, FE | FC, 'z', 1 } };
+        ptest_buf x = make_mpq(g, 1, 0, 0);
+        size_t at = 32 + 4 * 3;          /* a.txt's first sector: its mask */
+        CHECK(x.p[at] == 0x02);
+        x.p[at] = 0x10;
+        ptest_buf c, r;
+        char err[256];
+        CHECK(do_decode(x.p, x.n, &c, &r, err) == VG_ERR && strstr(err, "methods 0x10"));
+        free(c.p); free(r.p);
+        x.p[at] = 0x01;                  /* zlib's bytes read as Huffman: not its size */
+        CHECK(do_decode(x.p, x.n, &c, &r, err) == VG_ERR);
+        free(c.p); free(r.p);
+        free(x.p);
+    }
+    /* no header: not recognised */
+    {
+        unsigned char z[2048] = { 0 };
+        ptest_mem m;
+        vg_reader r = ptest_reader(&m, z, sizeof z);
+        CHECK(!P->recognise(&r));
+    }
+}
+
+int main(int argc, char **argv)
+{
+    P = vg_plugin_find("MPQ", 1);
+    CHECK(P != NULL);
+    if (!P) return PTEST_DONE();
+    CHECK(P->nsides == 0 && P->decode && P->encoder_open);
+    ct_init();
+    make_sources();
+    fprintf(stderr, "MPQ archives\n");
+    case_mpq();
+    for (int i = 1; i < argc; ++i) real_file(argv[i], NULL);
+    free(TEXT); free(PCM1); free(PCM2); free(RAND);
+    return PTEST_DONE();
+}

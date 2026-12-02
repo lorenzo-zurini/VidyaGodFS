@@ -125,6 +125,12 @@ add_library(vgfs_pklib STATIC third_party/pklib/vg_implode.c third_party/pklib/v
 set_target_properties(vgfs_pklib PROPERTIES C_STANDARD 99 POSITION_INDEPENDENT_CODE ON)
 target_compile_options(vgfs_pklib PRIVATE -O2 -w)
 target_link_libraries(vgfs_plugins PUBLIC vgfs_pklib)
+# MPQ makes the Huffman layer of Warcraft III's sound sectors again with StormLib's coder (third_party/stormhuff: huff.cpp
+# unchanged, MIT; vg_huff.cpp renames its classes and gives C calls)
+add_library(vgfs_stormhuff STATIC third_party/stormhuff/vg_huff.cpp)
+set_target_properties(vgfs_stormhuff PROPERTIES CXX_STANDARD 11 POSITION_INDEPENDENT_CODE ON)
+target_compile_options(vgfs_stormhuff PRIVATE -O2 -w)
+target_link_libraries(vgfs_plugins PUBLIC vgfs_stormhuff)
 if(VGFS_SANITIZE)
     target_compile_options(vgfs_plugins PRIVATE -fsanitize=address,undefined -fno-omit-frame-pointer)
     target_link_options(vgfs_plugins PUBLIC -fsanitize=address,undefined)

@@ -67,6 +67,7 @@ extern const vg_plugin vg_plugin_vfs4a;
 extern const vg_plugin vg_plugin_arxpak;
 extern const vg_plugin vg_plugin_rfa;
 extern const vg_plugin vg_plugin_forge;
+extern const vg_plugin vg_plugin_mpq;
 
 const vg_plugin *const vg_plugins[] = {
     &vg_plugin_afs,
@@ -105,6 +106,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_iso9660v3,
     &vg_plugin_iso9660v4,
     &vg_plugin_ltar,
+    &vg_plugin_mpq,
     &vg_plugin_ozlb,
     &vg_plugin_pfs0,
     &vg_plugin_psarc,

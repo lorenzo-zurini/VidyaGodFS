@@ -61,11 +61,23 @@ int pki_explode(pki *w, const unsigned char *src, size_t n, unsigned char *dst, 
     return r == CMP_NO_ERROR && !x.over && x.len == dn ? 0 : -1;
 }
 
+int pki_explode_n(pki *w, const unsigned char *src, size_t n, unsigned char *dst, size_t cap, size_t *len)
+{
+    if (n > UINT32_MAX || n < 2) return -1;
+    pio x = { src, n, 0, dst, cap, 0, 0 };
+    unsigned r = vgpk_explode(rd_cb, wr_cb, w->work, &x);
+    if (r != CMP_NO_ERROR || x.over) return -1;
+    *len = x.len;
+    return 0;
+}
+
 int pki_implode(pki *w, const unsigned char *dec, size_t dn, unsigned ctype, unsigned dbits, unsigned char *out, size_t cap, size_t *len)
 {
     if (ctype > 1 || dbits < 4 || dbits > 6 || dn > UINT32_MAX) return -1;
     unsigned type = ctype, dsize = 64u << dbits;
     pio x = { dec, dn, 0, out, cap, 0, 0 };
+    /* implode's last byte takes bits from its work area as an earlier call left it: cleared, every call decides alike */
+    memset(w->work, 0, sizeof w->work);
     if (vgpk_implode(rd_cb, wr_cb, w->work, &x, &type, &dsize) != CMP_NO_ERROR) return -1;
     *len = x.len;
     return 0;
