@@ -47,10 +47,27 @@ extern const vg_plugin vg_plugin_yaz0;
 extern const vg_plugin vg_plugin_akpk;
 extern const vg_plugin vg_plugin_uechunk;
 extern const vg_plugin vg_plugin_upkg;
+extern const vg_plugin vg_plugin_bifc;
+extern const vg_plugin vg_plugin_biff;
+extern const vg_plugin vg_plugin_biffkey;
+extern const vg_plugin vg_plugin_big;
+extern const vg_plugin vg_plugin_bigc;
+extern const vg_plugin vg_plugin_cmbig;
+extern const vg_plugin vg_plugin_erf;
+extern const vg_plugin vg_plugin_ltar;
+extern const vg_plugin vg_plugin_rbf;
+extern const vg_plugin vg_plugin_refpack;
+extern const vg_plugin vg_plugin_rez;
+extern const vg_plugin vg_plugin_sga;
 
 const vg_plugin *const vg_plugins[] = {
     &vg_plugin_afs,
     &vg_plugin_akpk,
+    &vg_plugin_bifc,
+    &vg_plugin_biff,
+    &vg_plugin_biffkey,
+    &vg_plugin_big,
+    &vg_plugin_bigc,
     &vg_plugin_bnd,
     &vg_plugin_bsa,
     &vg_plugin_bxf,
@@ -60,9 +77,11 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_cdsector2,
     &vg_plugin_cfb,
     &vg_plugin_chromepak,
+    &vg_plugin_cmbig,
     &vg_plugin_dcx,
     &vg_plugin_dgo,
     &vg_plugin_dk2wad,
+    &vg_plugin_erf,
     &vg_plugin_fsb,
     &vg_plugin_grp,
     &vg_plugin_idpak,
@@ -73,13 +92,18 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_iso9660v2,
     &vg_plugin_iso9660v3,
     &vg_plugin_iso9660v4,
+    &vg_plugin_ltar,
     &vg_plugin_ozlb,
     &vg_plugin_pfs0,
     &vg_plugin_psarc,
     &vg_plugin_rarc,
+    &vg_plugin_rbf,
     &vg_plugin_rcf,
+    &vg_plugin_refpack,
+    &vg_plugin_rez,
     &vg_plugin_rff,
     &vg_plugin_sarc,
+    &vg_plugin_sga,
     &vg_plugin_tentonspak,
     &vg_plugin_tpf,
     &vg_plugin_tvpk,

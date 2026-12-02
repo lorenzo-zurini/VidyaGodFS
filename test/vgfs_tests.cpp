@@ -3766,6 +3766,81 @@ TEST(unreal_plugins_list_and_code_a_package_and_its_fully_compressed_form_throug
     CHECK(CRecord.size() < 1000);                   //zlib's blocks cost their settings
 }
 
+// ==========================================================================
+// The plugin-classic plugins through the host (src/plugins: biff.c, bifc.c, rez.c, ltar.c, big.c, refpack.c, sga.c,
+// rbf.c, bigc.c over segs.c; their own tests: test/plugins/test_<name>.c). A BIFC of two zlib blocks: BIFC codes it,
+// CodedSource makes it again bit for bit from content + record, the content is a BIF that BIFF lists as ranges of it
+// (the converter's recursion), and BIFFKEY names its resources from a KEY given as a side input.
+// ==========================================================================
+TEST(classic_plugins_list_and_code_through_the_host) {
+    for (const char *N : { "BIFF", "BIFFKEY", "BIFC", "REZ", "LTAR", "BIG", "REFPACK", "SGA", "RBF", "BIGC", "CMBIG", "ERF" }) CHECK(plugins::Find(N, 1) != nullptr);
+    const vg_plugin *Bifc = plugins::Find("BIFC", 1), *Biff = plugins::Find("BIFF", 1), *Key = plugins::Find("BIFFKEY", 1);
+    if (!Bifc || !Biff || !Key) return;
+    CHECK(Key->nsides == 1 && Biff->nsides == 0);
+    auto U16 = [](std::vector<uint8_t> &B, uint32_t V) { B.push_back(uint8_t(V)); B.push_back(uint8_t(V >> 8)); };
+    auto U32 = [](std::vector<uint8_t> &B, uint32_t V) { for (int i = 0; i < 4; ++i) B.push_back(uint8_t(V >> (8 * i))); };
+    //the plain BIF: two resources (a 2DA of text, an ITM)
+    std::string Text;
+    for (int i = 0; i < 400; ++i) Text += "2DA V1.0 ROW " + std::to_string(i % 37) + "\n";
+    std::vector<uint8_t> Bif = { 'B', 'I', 'F', 'F', 'V', '1', ' ', ' ' };
+    U32(Bif, 2); U32(Bif, 0); U32(Bif, 20);
+    U32(Bif, 0x00500000); U32(Bif, 52); U32(Bif, uint32_t(Text.size())); U16(Bif, 0x3F4); U16(Bif, 0);
+    U32(Bif, 0x00500001); U32(Bif, 52 + uint32_t(Text.size())); U32(Bif, 4); U16(Bif, 0x3ED); U16(Bif, 0);
+    Bif.insert(Bif.end(), Text.begin(), Text.end());
+    Bif.insert(Bif.end(), { 'I', 'T', 'M', '!' });
+    //the BIFC: two blocks, zlib level 9
+    std::vector<uint8_t> A = { 'B', 'I', 'F', 'C', 'V', '1', '.', '0' };
+    U32(A, uint32_t(Bif.size()));
+    for (size_t O = 0; O < Bif.size(); O += 4000) {
+        size_t M = std::min<size_t>(4000, Bif.size() - O);
+        std::vector<uint8_t> Z(compressBound(uLong(M)));
+        uLongf N = Z.size();
+        compress2(Z.data(), &N, Bif.data() + O, uLong(M), 9);
+        U32(A, uint32_t(M)); U32(A, uint32_t(N));
+        A.insert(A.end(), Z.begin(), Z.begin() + long(N));
+    }
+    auto Src = std::make_shared<MemByteSource>(A);
+    std::vector<plugins::Member> Ms; std::string Err;
+    CHECK(plugins::List(*Bifc, *Src, Ms, Err));
+    CHECK(Ms.size() == 1 && Ms[0].path == "data.bif" && Ms[0].where == VG_IN_CONTENT && Ms[0].size == Bif.size());
+    struct W { std::vector<uint8_t> B; static int Put(void *Ctx, const void *Bytes, size_t Len) { auto *w = static_cast<W *>(Ctx); w->B.insert(w->B.end(), (const uint8_t *)Bytes, (const uint8_t *)Bytes + Len); return VG_OK; } };
+    W Cw, Rw; vg_writer CW{ &Cw, W::Put }, RW{ &Rw, W::Put };
+    vg_reader Rd{ &A, A.size(), [](void *C, uint64_t At, void *Buf, size_t N) { std::memcpy(Buf, static_cast<std::vector<uint8_t> *>(C)->data() + At, N); return VG_OK; } };
+    char E[512] = "";
+    CHECK(Bifc->decode(&Rd, &CW, &RW, E, sizeof E) == VG_OK);
+    if (E[0]) std::cerr << "  decode: " << E << "\n";
+    CHECK(Cw.B == Bif);
+    //the record: two zlib family units and the heads, no deflate token
+    CHECK(Rw.B.size() < 300);
+    auto Out = plugins::CodedSource(*Bifc, std::make_shared<MemByteSource>(Cw.B), std::make_shared<MemByteSource>(Rw.B), Err);
+    CHECK(Out != nullptr);
+    if (Out) {
+        CHECK_EQ(Out->size(), uint64_t(A.size()));
+        std::vector<uint8_t> Got(A.size());
+        bool Ok = true;
+        for (size_t At = 0; At < A.size() && Ok; At += 77) Ok = Out->preadAll(Got.data() + At, std::min<size_t>(77, A.size() - At), At);
+        CHECK(Ok && Got == A);
+    }
+    //the content is a BIF: its resources are ranges of it, by index
+    auto Content = std::make_shared<MemByteSource>(Cw.B);
+    std::vector<plugins::Member> Res;
+    CHECK(plugins::List(*Biff, *Content, Res, Err));
+    CHECK(Res.size() == 2 && Res[0].path == "000000.2da" && Res[1].path == "000001.itm" && Res[1].extents.size() == 1 && Res[1].extents[0].n == 4);
+    //with its KEY beside it: by resref
+    std::vector<uint8_t> K = { 'K', 'E', 'Y', ' ', 'V', '1', ' ', ' ' };
+    U32(K, 1); U32(K, 2); U32(K, 24); U32(K, 24 + 12 + 9);
+    U32(K, uint32_t(Bif.size())); U32(K, 36); U16(K, 9); U16(K, 1);
+    for (char C : std::string("data.bif")) K.push_back(uint8_t(C));
+    K.push_back(0);
+    auto Ref = [&](const std::string &R, uint32_t T, uint32_t L) { for (size_t i = 0; i < 8; ++i) K.push_back(i < R.size() ? uint8_t(R[i]) : 0); U16(K, T); U32(K, L); };
+    Ref("SW1H01", 0x3ED, 0x00000001); Ref("CLASSES", 0x3F4, 0x00000000);
+    std::vector<plugins::Member> Named;
+    CHECK(plugins::List(*Key, *Content, Named, Err, { std::make_shared<MemByteSource>(K) }));
+    CHECK(Named.size() == 2 && Named[0].path == "CLASSES.2da" && Named[1].path == "SW1H01.itm");
+    std::vector<plugins::Member> None;
+    CHECK(!plugins::List(*Key, *Content, None, Err));   //its side input is missing
+}
+
 // KEEP-subtree durability: MODIFYING a file that exists only in a LOWER layer, under an rw-passthrough
 // subtree, must copy up INTO the passthrough source (durable) — not the ephemeral writelayer. This was
 // the "seeded config never persists the game's changes" hole: creates went durable, edits vanished.

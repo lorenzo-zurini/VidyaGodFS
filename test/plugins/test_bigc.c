@@ -1,0 +1,179 @@
+/* test_bigc.c - the BIGC and CMBIG plugins, version 1: a Codemasters BIGC made here (LZSS.C's stream of a CMBIG archive)
+ * decodes to the archive and is made again bit for bit with nothing of the stream in its record; a stream LZSS.C does
+ * not make (literals only) is kept RAW, still decoded; bytes after the stream are kept; the CMBIG plugin lists the
+ * decoded archive's files at their bytes; EA's "BIGF" is not taken for one; damaged files and records are refused or
+ * read without a crash.
+ *
+ * Extra arguments are real BIGC files to round-trip too (read only).
+ */
+#include "psimple.h"
+
+#include "segs.h"
+
+static const vg_plugin *P, *PC;
+
+/* LZSS.C (the Python port that made Colin McRae Rally 2005's files again) of OK_A, OK_B, 300 bytes of ps_bytes text, 30 zeros */
+static const char OK_A[] = "cbbbbbbaadcbbbbcbaadacccdaaddbcbbcabcacdaacbcdacaddabababbbaccaaabcadbdacabacaddcaaadbbbbddbadd";
+static const char OK_B[] = "adaccdbcdcdacbcbdacabacdbabbdddaaaccaacaadbacaccbaacadbdabcdccbacdbdbcdcddcabcbbddacbbccdccbcaabacdaddcabbdccbbcadcbdaadaddbdcadddccccddcadddcbcbddbaccbcbdaaacdccddddcacdaabadcdbbddddcabcccacbaccdbcbbdbaacadaacacdaaabbdcbbdabbaaaabdddaacbbccbacaacbddaabdadabbbabbcadcdcdabdbdcddababbcdbacdcacdcdaadcbdbdccbdacacbbbabcbddbbccbddbcdbbdbcdcbdbbaacdabcadabbcbaaccbacabcbdccddbcbaccdadbdcabcacbadabdbcbdacbbdcdcaacaabaacbcaddbcacddcdabdbdbacbbbcbabccdabcbbddbbadbccbbbcadbbddbacacdbaaccbacdabcddccbaaaddaccadddbcacaccbabaadbccbbaccdbccbcbccbaaadabdddbcabbbbddaaddbbcaadbcaad";
+static const unsigned char OK_GOLD[461] = {
+    0xBB, 0x63, 0x62, 0xEF, 0xF2, 0x61, 0x61, 0x64, 0xEE, 0xF2, 0x63, 0xBE, 0xF4, 0xF1, 0x61, 0x63, 0x63, 0x63, 0x64, 0xF5,
+    0xF0, 0x64, 0xCE, 0xFC, 0xF0, 0x62, 0x63, 0x61, 0x0E, 0x00, 0x05, 0x01, 0x63, 0x62, 0x9A, 0x05, 0x00, 0x63, 0x08, 0x00,
+    0x61, 0x62, 0x21, 0x01, 0xF3, 0xF0, 0x63, 0x37, 0x63, 0x61, 0x61, 0x10, 0x01, 0x64, 0x62, 0x1B, 0x01, 0x28, 0x00, 0x04,
+    0x08, 0x00, 0x2B, 0x01, 0x64, 0xEF, 0xF1, 0x09, 0x00, 0x1E, 0x01, 0x01, 0x01, 0x0A, 0x00, 0x01, 0x64, 0x1A, 0x01, 0xFC,
+    0xF0, 0x34, 0x04, 0x48, 0x00, 0x45, 0x01, 0x06, 0x00, 0x29, 0x02, 0x00, 0x2B, 0x00, 0x48, 0x00, 0x12, 0x00, 0xFD, 0xF1,
+    0x30, 0x03, 0x53, 0x01, 0xFD, 0xF0, 0x51, 0x00, 0x00, 0x52, 0x03, 0x3D, 0x00, 0x0B, 0x01, 0x1F, 0x00, 0x0C, 0x01, 0x87,
+    0x02, 0x2B, 0x00, 0x61, 0x01, 0x00, 0x3B, 0x02, 0x45, 0x00, 0x7B, 0x00, 0x2F, 0x01, 0x5B, 0x01, 0x00, 0x00, 0x09, 0x00,
+    0x3D, 0x00, 0x00, 0x69, 0x00, 0x03, 0x00, 0x94, 0x02, 0xCC, 0x01, 0x5A, 0x01, 0x76, 0x01, 0x59, 0x03, 0x16, 0x00, 0x00,
+    0x88, 0x00, 0x69, 0x00, 0x3D, 0x00, 0x05, 0x01, 0x49, 0x00, 0x51, 0x00, 0x68, 0x01, 0x96, 0x02, 0x00, 0x2A, 0x00, 0x8A,
+    0x01, 0x51, 0x01, 0x45, 0x00, 0x7D, 0x03, 0x71, 0x01, 0x05, 0x01, 0xB4, 0x02, 0x08, 0x45, 0x00, 0x25, 0x00, 0x2C, 0x00,
+    0x61, 0x68, 0x03, 0xA0, 0x02, 0x38, 0x01, 0x17, 0x00, 0x00, 0x6A, 0x01, 0x33, 0x00, 0x2B, 0x11, 0x24, 0x01, 0xBC, 0x01,
+    0x55, 0x01, 0x8F, 0x00, 0x93, 0x01, 0x00, 0x23, 0x02, 0x63, 0x01, 0x54, 0x00, 0xEA, 0x01, 0x06, 0x01, 0x5B, 0x00, 0xB6,
+    0x02, 0x1B, 0x01, 0x00, 0xEE, 0xF1, 0x98, 0x01, 0x09, 0x00, 0x3B, 0x11, 0x09, 0x01, 0xFD, 0x01, 0x53, 0x01, 0x8F, 0x00,
+    0x00, 0x7D, 0x01, 0x84, 0x01, 0x4B, 0x12, 0x7C, 0x02, 0x3D, 0x12, 0x5A, 0x01, 0xD1, 0x01, 0xFC, 0xF1, 0x00, 0x04, 0x01,
+    0xC7, 0x02, 0x11, 0x01, 0x49, 0x00, 0x5B, 0x11, 0x5B, 0x02, 0xB5, 0x01, 0x3D, 0x01, 0x00, 0xA9, 0x02, 0x17, 0x01, 0x08,
+    0x02, 0x13, 0x00, 0x58, 0x15, 0x28, 0x00, 0xFA, 0xF3, 0xA2, 0x01, 0x00, 0x98, 0x04, 0xF3, 0xF0, 0x0A, 0x00, 0x00, 0x22,
+    0x41, 0x01, 0xDE, 0x02, 0x62, 0x02, 0xB1, 0x13, 0x00, 0x84, 0x02, 0x88, 0x02, 0x07, 0x01, 0x29, 0x01, 0x69, 0x00, 0x11,
+    0x01, 0x7A, 0x02, 0xF4, 0xF1, 0x00, 0x16, 0x22, 0x4F, 0x03, 0x59, 0x01, 0x37, 0x24, 0x32, 0x12, 0x0E, 0x01, 0x44, 0x02,
+    0x07, 0x02, 0xFC, 0xA8, 0x01, 0xF0, 0x11, 0x61, 0x64, 0x74, 0x63, 0x6E, 0x75, 0xFF, 0x65, 0x6C, 0x67, 0x71, 0x72, 0x78,
+    0x20, 0x68, 0xFF, 0x20, 0x68, 0x6B, 0x20, 0x6D, 0x72, 0x61, 0x2C, 0xFF, 0x75, 0x6F, 0x20, 0x6F, 0x65, 0x64, 0x65, 0x20,
+    0xFF, 0x66, 0x70, 0x20, 0x7A, 0x20, 0x69, 0x77, 0x6A, 0xFF, 0x76, 0x20, 0x6F, 0x20, 0x62, 0x6F, 0x73, 0x74, 0x01, 0x79,
+    0x93, 0x2F, 0xA5, 0x2B, 0x86, 0x2A, 0xC0, 0x2F, 0xD2, 0x2B, 0xB3, 0x2A, 0xED, 0x2F, 0x00, 0x92, 0x2F, 0xA4, 0x26, 0x1A,
+    0x3F, 0xBF, 0x2F, 0xD1, 0x26, 0x47, 0x3F, 0xEC, 0x2F, 0x3E, 0x36, 0x04, 0x74, 0x3F, 0x19, 0x39, 0x00, 0xB2, 0x3F, 0xBE,
+    0x38,
+};
+
+
+static void cmbig(ptest_buf *b, const char *const *names, const unsigned char *const *d, const size_t *n, size_t nf)
+{
+    memset(b, 0, sizeof *b);
+    b_put(b, "BIGF", 4);
+    b_u32(b, (uint32_t)nf);
+    b_u32(b, 0x800);
+    b_u32(b, 0x800);
+    b_zeros(b, 20);
+    size_t off = 0;
+    for (size_t i = 0; i < nf; ++i) { b_name(b, names[i], 16); b_u32(b, (uint32_t)n[i]); b_u32(b, (uint32_t)off); off = (off + n[i] + 0x7FF) & ~(size_t)0x7FF; }
+    b_zeros(b, 0x800 - b->n);
+    for (size_t i = 0; i < nf; ++i) { b_put(b, d[i], n[i]); while (b->n % 0x800) b_u8(b, 0); }
+}
+
+/* a literal-only LZSS.C stream: valid, not what LZSS.C makes of compressible bytes */
+static void literals(ptest_buf *b, const unsigned char *d, size_t n)
+{
+    for (size_t i = 0; i < n; i += 8) { size_t k = n - i < 8 ? n - i : 8; b_u8(b, 0xFF); b_put(b, d + i, k); }
+}
+
+static void bigc(ptest_buf *b, const unsigned char *d, size_t n, int lit, const char *tail)
+{
+    memset(b, 0, sizeof *b);
+    b_put(b, "BIGC", 4);
+    b_u32(b, (uint32_t)n);
+    b_u32(b, 0);
+    if (lit) literals(b, d, n);
+    else {
+        unsigned char *o = malloc(n * 2 + 64);
+        size_t m = vgsc_olzss_encode(d, n, o, n * 2 + 64);
+        b_put(b, o, m);
+        free(o);
+    }
+    p32(b->p + 8, (uint32_t)(b->n - 12));
+    if (tail) b_put(b, tail, strlen(tail));
+}
+
+static void case_bigc(void)
+{
+    unsigned char *t = ps_bytes(50000, 0), *r = ps_bytes(3000, 1);
+    const char *names[] = { "6R4glaD.dds", "6R4bod.dds", "6R4bod.dds", "empty" };
+    const unsigned char *d[] = { t, r, t + 100, t };
+    size_t n[] = { 40000, 3000, 500, 0 };
+    ptest_buf a;
+    cmbig(&a, names, d, n, 4);
+    CHECK(ps_recognise(PC, a.p, a.n) == 1 && ps_recognise(vg_plugin_find("BIG", 1), a.p, a.n) == 0);
+    listing L;
+    char err[256] = "";
+    CHECK(ps_list(PC, a.p, a.n, &L, err) == VG_OK);
+    CHECK(ps_member_is(&L, "6R4glaD.dds", a.p, t, 40000));
+    CHECK(ps_member_is(&L, "6R4bod.dds", a.p, r, 3000));
+    CHECK(ps_member_is(&L, "6R4bod.dds~2", a.p, t + 100, 500));
+    CHECK(ps_member_is(&L, "empty", a.p, NULL, 0));
+    ps_free_listing(&L);
+    ps_hostile_container(PC, a.p, a.n, 36 + 24 * 4, 300);
+    ptest_buf b, c, rec;
+    bigc(&b, a.p, a.n, 0, NULL);
+    CHECK(ps_recognise(P, b.p, b.n) == 1);
+    CHECK(ps_round_trip(P, "bigc", b.p, b.n, &c, &rec, 40));
+    CHECK(c.n == a.n && memcmp(c.p, a.p, a.n) == 0);
+    CHECK(rec.n < 200);
+    CHECK(ps_list(P, b.p, b.n, &L, err) == VG_OK && ps_member_is(&L, "data.big", c.p, a.p, a.n));
+    ps_free_listing(&L);
+    ps_hostile_record(P, &c, &rec, b.n, rec.n, 200);
+    ps_hostile_container(P, b.p, b.n, 64, 60);
+    free(c.p);
+    free(rec.p);
+    free(b.p);
+    /* literals only, and bytes after the stream: kept RAW, still decoded */
+    bigc(&b, a.p, a.n, 1, "PAD!");
+    p32(b.p + 8, (uint32_t)(b.n - 12 - 4));
+    CHECK(ps_round_trip(P, "bigc literal", b.p, b.n, &c, &rec, 40));
+    CHECK(c.n == a.n && memcmp(c.p, a.p, a.n) == 0);
+    CHECK(rec.n > b.n - 100);
+    free(c.p);
+    free(rec.p);
+    /* a stream said to run past the file */
+    p32(b.p + 8, (uint32_t)b.n);
+    CHECK(ps_recognise(P, b.p, b.n) == 0);
+    free(b.p);
+    /* a file past the archive's end: not a CMBIG */
+    p32(a.p + 36 + 16, 0x7FFFFFF0u);
+    CHECK(ps_recognise(PC, a.p, a.n) == 0);
+    free(a.p);
+    free(t);
+    free(r);
+}
+
+/* the encoder against the reference */
+static void case_gold(void)
+{
+    size_t an = strlen(OK_A), bn = strlen(OK_B), n = an + bn + 330;
+    unsigned char *in = calloc(n, 1), *t = ps_bytes(300, 0), out[1024];
+    memcpy(in, OK_A, an);
+    memcpy(in + an, OK_B, bn);
+    memcpy(in + an + bn, t, 300);
+    CHECK(vgsc_olzss_encode(in, n, out, sizeof out) == sizeof OK_GOLD && memcmp(out, OK_GOLD, sizeof OK_GOLD) == 0);
+    size_t used;
+    unsigned char *back = malloc(n);
+    CHECK(vgsc_olzss_decode(OK_GOLD, sizeof OK_GOLD, back, n, &used) == n && used == sizeof OK_GOLD && memcmp(back, in, n) == 0);
+    free(back);
+    free(in);
+    free(t);
+}
+
+static void real(const char *path)
+{
+    size_t n;
+    unsigned char *a = ptest_slurp(path, &n);
+    if (!a) { fprintf(stderr, "  %s: does not read\n", path); CHECK(0); return; }
+    ptest_buf c, r;
+    CHECK(ps_round_trip(P, path, a, n, &c, &r, 20));
+    listing L;
+    char err[256] = "";
+    CHECK(ps_list(PC, c.p, c.n, &L, err) == VG_OK);
+    fprintf(stderr, "  %s: %zu bytes, content %zu (%zu files), record %zu\n", path, n, c.n, L.n, r.n);
+    ps_free_listing(&L);
+    free(c.p);
+    free(r.p);
+    free(a);
+}
+
+int main(int argc, char **argv)
+{
+    P = vg_plugin_find("BIGC", 1);
+    PC = vg_plugin_find("CMBIG", 1);
+    CHECK(P && PC);
+    if (!P || !PC) return PTEST_DONE();
+    fprintf(stderr, "Codemasters BIGC and its archive\n");
+    case_bigc();
+    case_gold();
+    for (int i = 1; i < argc; ++i) real(argv[i]);
+    return PTEST_DONE();
+}

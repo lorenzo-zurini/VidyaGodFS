@@ -1,0 +1,280 @@
+/* test_big.c - the BIG and REFPACK plugins, version 1: an EA BIGF made here (stored files, RefPack files from a small
+ * RefPack writer below using every opcode, a RefPack file with bytes after its end, one stating another size, two files
+ * sharing a range, alignment padding, "L253" after the entries) and a BIG4 with chunkzip (raw deflate, stored (kinds 0, 4) and
+ * RefPack chunks, aligned) and chunkref files decode to their files and are made again bit for bit; RefPack costs the
+ * record its opcodes only; a stored file that merely starts like RefPack but is not plausible stays stored; the
+ * REFPACK plugin makes a RefPack-wrapped file again; overlapping files and damaged archives and records are refused or
+ * read without a crash.
+ *
+ * Extra arguments are real BIG archives (or, with a leading "rp:", RefPack files) to round-trip too (read only).
+ */
+#include "psimple.h"
+
+#include <zlib.h>
+
+static const vg_plugin *P, *PR;
+
+/* ---- a RefPack writer (greedy, hash chains) -------------------------------------------------------------------- */
+
+static unsigned rp_kinds[5];   /* literal runs, 2-, 3-, 4-byte matches, the end */
+
+static void rp_lits(ptest_buf *b, const unsigned char *p, size_t *L)
+{
+    while (*L > 3) {
+        size_t k = *L & ~(size_t)3;
+        if (k > 112) k = 112;
+        b_u8(b, 0xE0 + (unsigned)((k - 4) / 4));
+        b_put(b, p, k);
+        p += k;
+        *L -= k;
+        ++rp_kinds[0];
+    }
+}
+
+static void refpack(const unsigned char *d, size_t n, ptest_buf *b)
+{
+    b_u8(b, 0x10); b_u8(b, 0xFB);
+    b_u8(b, (unsigned)(n >> 16) & 255); b_u8(b, (unsigned)(n >> 8) & 255); b_u8(b, (unsigned)n & 255);
+    enum { HB = 15 };
+    int32_t *head = malloc(sizeof *head << HB), *prev = malloc(sizeof *prev * (n + 1));
+    for (size_t i = 0; i < (1u << HB); ++i) head[i] = -1;
+#define H(p) ((((unsigned)d[p] << 10) ^ ((unsigned)d[(p) + 1] << 5) ^ d[(p) + 2]) & ((1u << HB) - 1))
+    size_t i = 0, lit = 0;
+    while (i < n) {
+        size_t best = 0, bd = 0;
+        if (i + 2 < n) {
+            int depth = 0;
+            for (int32_t c = head[H(i)]; c >= 0 && depth < 64; c = prev[c], ++depth) {
+                size_t dist = i - (size_t)c, k = 0;
+                if (dist > 131072) break;
+                while (i + k < n && k < 1028 && d[c + k] == d[i + k]) ++k;
+                if (k > best) { best = k; bd = dist; }
+            }
+        }
+        int ok = best >= 5 || (best >= 4 && bd <= 16384) || (best >= 3 && bd <= 1024);
+        if (ok) {
+            size_t L = i - lit;
+            rp_lits(b, d + lit, &L);
+            const unsigned char *lp = d + i - L;
+            size_t dd = bd - 1;
+            if (best <= 10 && bd <= 1024) { b_u8(b, (unsigned)(((dd >> 8) << 5) | ((best - 3) << 2) | L)); b_u8(b, (unsigned)(dd & 255)); ++rp_kinds[1]; }
+            else if (best <= 67 && bd <= 16384) { b_u8(b, 0x80 | (unsigned)(best - 4)); b_u8(b, (unsigned)((L << 6) | (dd >> 8))); b_u8(b, (unsigned)(dd & 255)); ++rp_kinds[2]; }
+            else { b_u8(b, 0xC0 | (unsigned)(((dd >> 16) << 4) | (((best - 5) >> 8) << 2) | L)); b_u8(b, (unsigned)((dd >> 8) & 255)); b_u8(b, (unsigned)(dd & 255)); b_u8(b, (unsigned)((best - 5) & 255)); ++rp_kinds[3]; }
+            b_put(b, lp, L);
+            for (size_t k = 0; k < best; ++k) if (i + k + 2 < n) { unsigned h = H(i + k); prev[i + k] = head[h]; head[h] = (int32_t)(i + k); }
+            i += best;
+            lit = i;
+        } else {
+            if (i + 2 < n) { unsigned h = H(i); prev[i] = head[h]; head[h] = (int32_t)i; }
+            ++i;
+        }
+    }
+    size_t L = n - lit;
+    rp_lits(b, d + lit, &L);
+    b_u8(b, 0xFC | (unsigned)L);
+    b_put(b, d + n - L, L);
+    ++rp_kinds[4];
+#undef H
+    free(head);
+    free(prev);
+}
+
+/* ---- EA archives --------------------------------------------------------------------------------------------- */
+
+static void be(ptest_buf *b, uint32_t v) { b_u8(b, v >> 24); b_u8(b, (v >> 16) & 255); b_u8(b, (v >> 8) & 255); b_u8(b, v & 255); }
+static void pbe(unsigned char *p, uint32_t v) { p[0] = (unsigned char)(v >> 24); p[1] = (unsigned char)(v >> 16); p[2] = (unsigned char)(v >> 8); p[3] = (unsigned char)v; }
+
+enum { STORED = 0, RP = 1, CHUNK = 2 };
+typedef struct bf { const char *name; const unsigned char *d; size_t n; int kind; int share; int junk; int lie; } bf;
+
+/* a chunkzip (ref: chunkref, RefPack chunks) of d[0, n): chunks of cs bytes, aligned to 16 */
+static void chunkfile(ptest_buf *b, const unsigned char *d, size_t n, size_t cs, int ref)
+{
+    size_t start = b->n;
+    b_put(b, ref ? "chunkref" : "chunkzip", 8);
+    be(b, 2); be(b, (uint32_t)n); be(b, (uint32_t)cs); be(b, (uint32_t)((n + cs - 1) / cs)); be(b, 16);
+    for (size_t o = 0, k = 0; o < n; o += cs, ++k) {
+        size_t m = n - o < cs ? n - o : cs;
+        while ((b->n - start + 8) % 16) b_u8(b, 0);
+        ptest_buf z;
+        memset(&z, 0, sizeof z);
+        uint32_t kind;
+        if (ref || k == 2) { refpack(d + o, m, &z); kind = 2; }
+        else if (k == 1 || k == 3) { b_put(&z, d + o, m); kind = k == 1 ? 0 : 4; }
+        else {
+            z_stream s;
+            memset(&s, 0, sizeof s);
+            deflateInit2(&s, 9, Z_DEFLATED, -15, 8, Z_DEFAULT_STRATEGY);
+            z.p = malloc(deflateBound(&s, m));
+            s.next_in = (unsigned char *)(d + o); s.avail_in = (uInt)m; s.next_out = z.p; s.avail_out = (uInt)deflateBound(&s, m);
+            deflate(&s, Z_FINISH);
+            z.n = s.total_out;
+            deflateEnd(&s);
+            kind = 1;
+        }
+        be(b, (uint32_t)z.n); be(b, kind);
+        b_put(b, z.p, z.n);
+        free(z.p);
+    }
+}
+
+static void make(ptest_buf *b, const char *magic, const bf *f, size_t nf, int l253, int overlap)
+{
+    memset(b, 0, sizeof *b);
+    b_put(b, magic, 4);
+    b_u32(b, 0);
+    be(b, (uint32_t)nf);
+    be(b, 0);
+    size_t ents = b->n;
+    for (size_t i = 0; i < nf; ++i) { be(b, 0); be(b, 0); b_put(b, f[i].name, strlen(f[i].name) + 1); }
+    if (l253) { b_put(b, "L253", 4); b_u32(b, 0x12345678); }
+    pbe(b->p + 12, (uint32_t)b->n);
+    uint32_t at[16], n[16];
+    for (size_t i = 0; i < nf; ++i) {
+        if (f[i].share >= 0) { at[i] = at[f[i].share]; n[i] = n[f[i].share]; continue; }
+        while (b->n % 64) b_u8(b, 0);
+        at[i] = (uint32_t)b->n;
+        if (f[i].kind == STORED) b_put(b, f[i].d, f[i].n);
+        else if (f[i].kind == RP) {
+            size_t s = b->n;
+            refpack(f[i].d, f[i].n, b);
+            if (f[i].lie) b->p[s + 3] += 9;
+            if (f[i].junk) b_put(b, "JUNK", 4);
+        } else chunkfile(b, f[i].d, f[i].n, 16384, f[i].junk);
+        n[i] = (uint32_t)(b->n - at[i]);
+    }
+    if (overlap) at[1] = at[0] + 1;
+    size_t p = ents;
+    for (size_t i = 0; i < nf; ++i) { pbe(b->p + p, at[i]); pbe(b->p + p + 4, n[i]); p += 8 + strlen(f[i].name) + 1; }
+    p32(b->p + 4, (uint32_t)b->n);
+}
+
+static void case_bigf(void)
+{
+    unsigned char *t = ps_bytes(90000, 0), *r = ps_bytes(9000, 1);
+    unsigned char fake[64];
+    memcpy(fake, "\x10\xfb\x7f\xff\xff", 5);   /* starts like RefPack, states 8 MB: not plausible for 64 bytes */
+    memcpy(fake + 5, t, 59);
+    memset(rp_kinds, 0, sizeof rp_kinds);
+    bf f[] = {
+        { "data\\fe\\logo.fsh", t, 30000, RP, -1, 0, 0 },
+        { "data/ini/game.ini", r, 9000, STORED, -1, 0, 0 },
+        { "data\\fe\\same.fsh", t, 30000, RP, 0, 0, 0 },
+        { "data\\junk.fsh", t + 500, 4000, RP, -1, 1, 0 },
+        { "data\\lie.fsh", t + 900, 3000, RP, -1, 0, 1 },
+        { "data\\fake.bin", fake, 64, STORED, -1, 0, 0 },
+        { "empty.dat", t, 0, STORED, -1, 0, 0 },
+    };
+    ptest_buf b, c, rec;
+    make(&b, "BIGF", f, 7, 1, 0);
+    CHECK(rp_kinds[0] && rp_kinds[1] && rp_kinds[2] && rp_kinds[4]);
+    CHECK(ps_recognise(P, b.p, b.n) == 1 && ps_recognise(PR, b.p, b.n) == 0);
+    CHECK(ps_round_trip(P, "bigf", b.p, b.n, &c, &rec, 80));
+    listing L;
+    char err[256] = "";
+    CHECK(ps_list(P, b.p, b.n, &L, err) == VG_OK);
+    CHECK(L.order_ok && L.parents_ok);
+    CHECK(ps_member_is(&L, "data/fe/logo.fsh", c.p, t, 30000));
+    CHECK(ps_member_is(&L, "data/ini/game.ini", c.p, r, 9000));
+    CHECK(ps_member_is(&L, "data/fe/same.fsh", c.p, t, 30000));
+    CHECK(ps_member_is(&L, "data/junk.fsh", c.p, t + 500, 4000));
+    CHECK(ps_member_is(&L, "data/fake.bin", c.p, fake, 64));
+    CHECK(ps_member_is(&L, "empty.dat", c.p, NULL, 0));
+    const lmember *m = ps_find(&L, "data/lie.fsh");
+    CHECK(m && m->size == 3000 + 9 * 256);   /* the stated size; decoded bytes then zeros */
+    ps_free_listing(&L);
+    fprintf(stderr, "  BIGF: %zu bytes, content %zu, record %zu\n", b.n, c.n, rec.n);
+    CHECK(rec.n < b.n / 2);
+    ps_hostile_record(P, &c, &rec, b.n, rec.n, 300);
+    ps_hostile_container(P, b.p, b.n, 200, 150);
+    free(c.p);
+    free(rec.p);
+    free(b.p);
+    make(&b, "BIGF", f, 7, 0, 1);
+    CHECK(ps_list(P, b.p, b.n, &L, err) == VG_ERR && strstr(err, "overlap"));
+    ps_free_listing(&L);
+    b.p[3] = 'X';
+    CHECK(ps_recognise(P, b.p, b.n) == 0);
+    free(b.p);
+    /* a BIG4 of chunked files */
+    bf g[] = {
+        { "data/rendering.cdb", t, 70000, CHUNK, -1, 0, 0 },
+        { "data/ref.cdb", t + 100, 40000, CHUNK, -1, 1, 0 },
+        { "data/plain.ini", r, 777, STORED, -1, 0, 0 },
+    };
+    make(&b, "BIG4", g, 3, 0, 0);
+    CHECK(ps_round_trip(P, "big4", b.p, b.n, &c, &rec, 80));
+    CHECK(ps_list(P, b.p, b.n, &L, err) == VG_OK);
+    CHECK(ps_member_is(&L, "data/rendering.cdb", c.p, t, 70000));
+    CHECK(ps_member_is(&L, "data/ref.cdb", c.p, t + 100, 40000));
+    CHECK(ps_member_is(&L, "data/plain.ini", c.p, r, 777));
+    ps_free_listing(&L);
+    fprintf(stderr, "  BIG4: %zu bytes, content %zu, record %zu\n", b.n, c.n, rec.n);
+    CHECK(rec.n < 3000 + b.n / 4);
+    ps_hostile_record(P, &c, &rec, b.n, rec.n, 200);
+    free(c.p);
+    free(rec.p);
+    /* a damaged chunk: the rest of that file kept as it is, zeros in its place */
+    unsigned char *x = malloc(b.n);
+    memcpy(x, b.p, b.n);
+    size_t ch = 0;
+    for (size_t i = 0; i + 8 < b.n; ++i) if (memcmp(x + i, "chunkzip", 8) == 0) { ch = i; break; }
+    pbe(x + ch + 0x28 + 4, 7);   /* the first chunk's kind */
+    ptest_buf c2, r2;
+    CHECK(ps_round_trip(P, "big4 damaged", x, b.n, &c2, &r2, 20));
+    CHECK(c2.n == c.n || c2.n == 70000 + 40000 + 777);
+    free(c2.p);
+    free(r2.p);
+    free(x);
+    free(b.p);
+    /* REFPACK: one stream */
+    ptest_buf s;
+    memset(&s, 0, sizeof s);
+    unsigned char *mix = malloc(50000);
+    memcpy(mix, t, 41000);
+    memcpy(mix + 41000, r, 9000);   /* literals: the record keeps none of them */
+    refpack(mix, 50000, &s);
+    CHECK(ps_recognise(PR, s.p, s.n) == 1);
+    CHECK(ps_round_trip(PR, "refpack", s.p, s.n, &c, &rec, 60));
+    CHECK(c.n == 50000 && memcmp(c.p, mix, 50000) == 0);
+    CHECK(rec.n + 9000 < s.n);
+    CHECK(ps_list(PR, s.p, s.n, &L, err) == VG_OK && ps_member_is(&L, "data", c.p, mix, 50000));
+    ps_free_listing(&L);
+    ps_hostile_record(PR, &c, &rec, s.n, rec.n, 200);
+    ps_hostile_container(PR, s.p, s.n, 64, 150);
+    free(c.p);
+    free(rec.p);
+    s.p[2] = 0x7F;   /* a size it cannot state for so few bytes */
+    CHECK(ps_recognise(PR, s.p, s.n) == 0);
+    free(s.p);
+    free(mix);
+    free(t);
+    free(r);
+}
+
+static void real(const char *path)
+{
+    const vg_plugin *Q = P;
+    if (strncmp(path, "rp:", 3) == 0) { Q = PR; path += 3; }
+    size_t n;
+    unsigned char *a = ptest_slurp(path, &n);
+    if (!a) { fprintf(stderr, "  %s: does not read\n", path); CHECK(0); return; }
+    ptest_buf c, r;
+    CHECK(ps_round_trip(Q, path, a, n, &c, &r, 20));
+    fprintf(stderr, "  %s: %zu bytes, content %zu, record %zu\n", path, n, c.n, r.n);
+    free(c.p);
+    free(r.p);
+    free(a);
+}
+
+int main(int argc, char **argv)
+{
+    P = vg_plugin_find("BIG", 1);
+    PR = vg_plugin_find("REFPACK", 1);
+    CHECK(P && PR);
+    if (!P || !PR) return PTEST_DONE();
+    fprintf(stderr, "EA BIG archives and RefPack files\n");
+    case_bigf();
+    for (int i = 1; i < argc; ++i) real(argv[i]);
+    return PTEST_DONE();
+}
