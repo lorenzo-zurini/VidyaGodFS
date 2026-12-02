@@ -114,6 +114,7 @@ typedef struct lzx_ctx {
     /* host ----------------------------------------------------------------------------------- */
     u32 nframes;
     int translate;                   /* the engine: 0 = the input is already the translated window */
+    int variant;                     /* LZXMK_VARIANT_*: whose compressor (lzxmakecab.h) */
     LzxFrameSink sink; void *sink_arg;
     uint64_t steps, limit;           /* the match finder's tree steps (one per node visited, one per position), and their
                                         bound: its trees have no depth limit of their own, so crafted input could make it
@@ -731,11 +732,13 @@ reps:
         for (i = len; i >= 2; i--) tbl[i] = 0;
         if (len0 > BREAK_LENGTH) goto done;
     }
+    /* (MAKECAB: R1 or R2 reaching the best length takes every length from R0; the ITSS variant keeps R0 for the lengths
+       R0 reaches, as it does for the longer ones R1 or R2 reach) */
     for (len = 0; len < best && w[BufPos + len] == w[BufPos - c->R[1] + len]; len++) ;
-    if (len == best) { for (i = len; i >= 2; i--) tbl[i] = 1; goto done; }
+    if (len == best && c->variant == LZXMK_VARIANT_MAKECAB) { for (i = len; i >= 2; i--) tbl[i] = 1; goto done; }
     if (len > len0) { for (i = len0 + 1; i <= len; i++) tbl[i] = 1; len0 = len; }
     for (len = 0; len < best && w[BufPos + len] == w[BufPos - c->R[2] + len]; len++) ;
-    if (len == best) { for (i = len; i >= 2; i--) tbl[i] = 2; goto done; }
+    if (len == best && c->variant == LZXMK_VARIANT_MAKECAB) { for (i = len; i >= 2; i--) tbl[i] = 2; goto done; }
     if (len > len0) { for (i = len0 + 1; i <= len; i++) tbl[i] = 2; }
 done:
     lim = 0x7fff - (int)(BufPos & 0x7fff);              /* 0x41d989 */
@@ -1175,12 +1178,18 @@ int LzxMakecabNextFolderWindow(LzxMakecab *m, uint32_t window_bits, uint32_t sec
     memcpy(c->main_freq, m->c->main_freq, sizeof c->main_freq);
     memcpy(c->secondary_freq, m->c->secondary_freq, sizeof c->secondary_freq);
     memcpy(c->aligned_freq, m->c->aligned_freq, sizeof c->aligned_freq);
-    c->steps = m->c->steps; c->limit = m->c->limit;
+    c->steps = m->c->steps; c->limit = m->c->limit; c->variant = m->c->variant;
     lzx_free(m->c); m->c = c;
     return LZXMK_OK;
 }
 
 void LzxMakecabLimit(LzxMakecab *m, uint64_t steps) { if (m) m->c->limit = steps; }
+int LzxMakecabVariant(LzxMakecab *m, int variant)
+{
+    if (!m || m->dead || (variant != LZXMK_VARIANT_MAKECAB && variant != LZXMK_VARIANT_ITSS)) return LZXMK_ERROR;
+    m->c->variant = variant;
+    return LZXMK_OK;
+}
 uint64_t LzxMakecabSteps(const LzxMakecab *m) { return m ? m->c->steps : 0; }
 
 int LzxMakecabNextFolder(LzxMakecab *m)

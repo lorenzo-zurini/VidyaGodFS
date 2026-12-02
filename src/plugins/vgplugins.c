@@ -68,6 +68,7 @@ extern const vg_plugin vg_plugin_arxpak;
 extern const vg_plugin vg_plugin_rfa;
 extern const vg_plugin vg_plugin_forge;
 extern const vg_plugin vg_plugin_mpq;
+extern const vg_plugin vg_plugin_chm;
 
 const vg_plugin *const vg_plugins[] = {
     &vg_plugin_afs,
@@ -87,6 +88,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_cdsector,
     &vg_plugin_cdsector2,
     &vg_plugin_cfb,
+    &vg_plugin_chm,
     &vg_plugin_chromepak,
     &vg_plugin_cmbig,
     &vg_plugin_dcx,

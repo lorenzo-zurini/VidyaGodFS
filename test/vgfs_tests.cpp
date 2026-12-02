@@ -4027,6 +4027,97 @@ TEST(a_deflate_stream_zlib_does_not_make_is_kept_as_the_models_corrections) {
     CHECK(Rec.size() * 5 < Z.size());               //the corrections (about 9%), not the stream's tokens (about half)
 }
 
+// ==========================================================================
+// The CHM plugin through the host (src/plugins/chm.c; its own tests: test/plugins/test_chm.c): a CHM made here the way
+// the HTML Help compiler makes one (section 1 compressed by the LZX family's ITSS variant, a reset every two frames, the
+// last frame filled with zeros) lists its files as ranges of its content (section 1's after the CHM less its stream, a
+// section 0 file where it lies), the record is a few bytes, and CodedSource makes the CHM again bit for bit.
+// ==========================================================================
+namespace {
+std::vector<uint8_t> chmFile(const std::vector<std::pair<std::string, std::string>> &Files, size_t &Ulen) {
+    auto Put = [](std::vector<uint8_t> &B, uint64_t V, int N) { for (int i = 0; i < N; ++i) B.push_back(uint8_t(V >> (8 * i))); };
+    auto Enc = [](std::vector<uint8_t> &B, uint64_t V) { std::vector<uint8_t> T; do { T.push_back(V & 0x7f); V >>= 7; } while (V); for (size_t i = T.size(); i-- > 0;) B.push_back(uint8_t(T[i] | (i ? 0x80 : 0))); };
+    std::vector<uint8_t> S1;
+    std::vector<uint64_t> Off;
+    for (auto &F : Files) { Off.push_back(S1.size()); S1.insert(S1.end(), F.second.begin(), F.second.end()); }
+    Ulen = S1.size();
+    std::vector<uint8_t> Z, In(S1);
+    In.resize((S1.size() + 32767) / 32768 * 32768, 0);
+    LzxMakecab *M = LzxMakecabNew(16, 0x10000);
+    LzxMakecabVariant(M, LZXMK_VARIANT_ITSS);
+    auto Sink = [](void *A, const uint8_t *P, uint32_t N, uint32_t) { auto *V = static_cast<std::vector<uint8_t> *>(A); V->insert(V->end(), P, P + N); return 0; };
+    for (size_t S = 0; S < In.size(); S += 65536) {
+        if (S) LzxMakecabNextFolder(M);
+        for (size_t A = S; A < std::min(In.size(), S + 65536); A += 32768) LzxMakecabCompress(M, In.data() + A, 32768, 0, 0, Sink, &Z);
+        LzxMakecabFlush(M, Sink, &Z);
+    }
+    LzxMakecabFree(M);
+    //section 0: ControlData, ResetTable (its header), SpanInfo, the stream, then a stored file
+    std::vector<uint8_t> S0;
+    std::vector<std::tuple<std::string, uint64_t, uint64_t, uint64_t>> E;   //name, section, offset, length
+    auto Add0 = [&](const std::string &N, const std::vector<uint8_t> &D) { E.emplace_back(N, 0, S0.size(), D.size()); S0.insert(S0.end(), D.begin(), D.end()); };
+    std::vector<uint8_t> Cd; Put(Cd, 6, 4); Cd.insert(Cd.end(), { 'L', 'Z', 'X', 'C' }); Put(Cd, 2, 4); Put(Cd, 2, 4); Put(Cd, 2, 4); Put(Cd, 1, 4); Put(Cd, 0, 4);
+    std::vector<uint8_t> Rt; Put(Rt, 2, 4); Put(Rt, 0, 4); Put(Rt, 8, 4); Put(Rt, 0x28, 4); Put(Rt, Ulen, 8); Put(Rt, Z.size(), 8); Put(Rt, 32768, 8);
+    std::vector<uint8_t> Sp; Put(Sp, Ulen, 8);
+    Add0("::DataSpace/Storage/MSCompressed/ControlData", Cd);
+    Add0("::DataSpace/Storage/MSCompressed/Transform/{7FC28940-9D31-11D0-9B27-00A0C91E9C7C}/InstanceData/ResetTable", Rt);
+    Add0("::DataSpace/Storage/MSCompressed/SpanInfo", Sp);
+    Add0("::DataSpace/Storage/MSCompressed/Content", Z);
+    Add0("/stored.txt", std::vector<uint8_t>(500, 'S'));
+    for (size_t i = 0; i < Files.size(); ++i) E.emplace_back(Files[i].first, 1, Off[i], Files[i].second.size());
+    std::vector<uint8_t> Chunk(4096, 0);
+    std::vector<uint8_t> Ents;
+    for (auto &[N, Sec, O, L] : E) { Enc(Ents, N.size()); Ents.insert(Ents.end(), N.begin(), N.end()); Enc(Ents, Sec); Enc(Ents, O); Enc(Ents, L); }
+    std::memcpy(Chunk.data(), "PMGL", 4);
+    std::memcpy(Chunk.data() + 20, Ents.data(), Ents.size());
+    const uint32_t Free = uint32_t(4096 - 20 - Ents.size()); for (int i = 0; i < 4; ++i) Chunk[4 + i] = uint8_t(Free >> (8 * i));
+    for (int i = 0; i < 4; ++i) { Chunk[12 + i] = 0xFF; Chunk[16 + i] = 0xFF; }
+    Chunk[4094] = uint8_t(E.size());
+    std::vector<uint8_t> Out;
+    const uint64_t DirOff = 0x60 + 0x18, DirLen = 0x54 + 4096, DataOff = DirOff + DirLen;
+    Out.insert(Out.end(), { 'I', 'T', 'S', 'F' }); Put(Out, 3, 4); Put(Out, 0x60, 4); Put(Out, 1, 4); Put(Out, 0, 4); Put(Out, 0x409, 4);
+    Out.resize(0x38, 0x11); Put(Out, 0x60, 8); Put(Out, 0x18, 8); Put(Out, DirOff, 8); Put(Out, DirLen, 8); Put(Out, DataOff, 8);
+    Put(Out, 0x1FE, 4); Put(Out, 0, 4); Put(Out, DataOff + S0.size(), 8); Put(Out, 0, 8);
+    std::vector<uint8_t> Sp2; Sp2.insert(Sp2.end(), { 'I', 'T', 'S', 'P' }); Put(Sp2, 1, 4); Put(Sp2, 0x54, 4); Put(Sp2, 10, 4); Put(Sp2, 4096, 4); Put(Sp2, 2, 4);
+    Put(Sp2, 1, 4); Put(Sp2, 0xFFFFFFFF, 4); Put(Sp2, 0, 4); Put(Sp2, 0, 4); Put(Sp2, 0xFFFFFFFF, 4); Put(Sp2, 1, 4); Put(Sp2, 0x409, 4);
+    Sp2.resize(0x44, 0); Put(Sp2, 0x54, 4); Put(Sp2, 0xFFFFFFFF, 4); Put(Sp2, 0xFFFFFFFF, 4); Put(Sp2, 0xFFFFFFFF, 4);
+    Out.insert(Out.end(), Sp2.begin(), Sp2.end());
+    Out.insert(Out.end(), Chunk.begin(), Chunk.end());
+    Out.insert(Out.end(), S0.begin(), S0.end());
+    return Out;
+}
+} // namespace
+
+TEST(chm_plugin_lists_and_codes_html_help_through_the_host) {
+    const vg_plugin *P = plugins::Find("CHM", 1);
+    CHECK(P != nullptr);
+    if (!P) return;
+    std::string Page, Pic;
+    std::mt19937 R(29);
+    for (int i = 0; i < 150000; ++i) Page += char(i % 7 ? "<p>the help topic</p>\r\n"[i % 23] : char('a' + R() % 26));
+    for (int i = 0; i < 9001; ++i) Pic += char(R() & 0xFF);
+    size_t Ulen = 0;
+    const std::vector<uint8_t> C = chmFile({ { "/html/topic.htm", Page }, { "/#SYSTEM", "system" }, { "/pic.gif", Pic } }, Ulen);
+    std::vector<plugins::Member> Ms; std::string Err;
+    CHECK(plugins::List(*P, *std::make_shared<MemByteSource>(C), Ms, Err));
+    std::vector<uint8_t> Content, Record;
+    CHECK(unityRoundTrip(*P, C, Content, Record));
+    size_t Found = 0;
+    for (auto &M : Ms) {
+        const std::string Stored(500, 'S');
+        const std::string *Want = M.path == "html/topic.htm" ? &Page : M.path == "pic.gif" ? &Pic : M.path == "stored.txt" ? &Stored : nullptr;
+        if (M.path == "html") { ++Found; CHECK(M.kind == VG_DIR); }
+        if (!Want) continue;
+        ++Found;
+        CHECK(M.where == VG_IN_CONTENT && M.size == Want->size() && M.extents.size() == 1);
+        if (M.extents.size() == 1 && M.extents[0].at + M.extents[0].n <= Content.size())
+            CHECK(std::memcmp(Content.data() + M.extents[0].at, Want->data(), Want->size()) == 0);
+    }
+    CHECK_EQ(Found, size_t(4));
+    CHECK(Content.size() > Ulen && Content.size() < C.size() + Ulen);
+    CHECK(Record.size() < 100);                     //every interval made again by the ITSS compressor
+}
+
 // KEEP-subtree durability: MODIFYING a file that exists only in a LOWER layer, under an rw-passthrough
 // subtree, must copy up INTO the passthrough source (durable) — not the ephemeral writelayer. This was
 // the "seeded config never persists the game's changes" hole: creates went durable, edits vanished.

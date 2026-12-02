@@ -19,6 +19,12 @@ void LzxMakecabFree(LzxMakecab *m);
  * bound). Past it the call stops with LZXMK_OVER: its binary trees have no depth limit, so crafted input could be slow. */
 void LzxMakecabLimit(LzxMakecab *m, uint64_t steps);
 uint64_t LzxMakecabSteps(const LzxMakecab *m);
+/* Whose compressor this is (before the first call; it holds across folders): MAKECAB 1.00's (the default), or the one
+ * Microsoft HTML Help's storage (ITSS: hhc.exe, itss.dll) compresses a CHM's section with. That one differs in one choice
+ * only, among repeated offsets: when R1 or R2 matches as far as the longest match found, MAKECAB codes every shorter
+ * length with it too, ITSS keeps R0 for the lengths R0 reaches (found in, and checked on, every CHM of the library). */
+enum { LZXMK_VARIANT_MAKECAB = 0, LZXMK_VARIANT_ITSS = 1 };
+int LzxMakecabVariant(LzxMakecab *m, int variant);
 int LzxMakecabNextFolder(LzxMakecab *m);   /* between folders (not before the first) */
 /* between folders, the next one of another window or second partition (MAKECAB: a new CompressionMemory) */
 int LzxMakecabNextFolderWindow(LzxMakecab *m, uint32_t window_bits, uint32_t second_partition);
