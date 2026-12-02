@@ -3861,6 +3861,52 @@ TEST(unreal_plugins_list_and_code_a_package_and_its_fully_compressed_form_throug
 }
 
 // ==========================================================================
+// UECHUNK 2 and UPKG 2 through the host: a texture cache of two LZO1X blocks (64 literals, then a 1280-byte match of
+// them: the long M3 form). Version 2 keeps the first block as its ops (the record far smaller than the block) and the
+// second, which has a byte after its stream's end, whole; CodedSource makes it again bit for bit. Version 1 refuses the
+// padded block; a version 1 record is refused by version 2.
+// ==========================================================================
+TEST(unreal_plugins_version_2_code_lzo_blocks_as_their_ops_through_the_host) {
+    const vg_plugin *Ec2 = plugins::Find("UECHUNK", 2), *Ec1 = plugins::Find("UECHUNK", 1), *Up2 = plugins::Find("UPKG", 2);
+    CHECK(Ec2 != nullptr && Ec1 != nullptr && Up2 != nullptr);
+    if (!Ec2 || !Ec1 || !Up2) return;
+    std::mt19937 R(29);
+    std::vector<uint8_t> Lit(64), Data;
+    for (auto &C : Lit) C = uint8_t(R() & 0xFF);
+    for (int k = 0; k < 21; ++k) Data.insert(Data.end(), Lit.begin(), Lit.end());   //1344 bytes
+    std::vector<uint8_t> Stream = { uint8_t(17 + 64) };
+    Stream.insert(Stream.end(), Lit.begin(), Lit.end());
+    for (uint8_t B : { 32, 0, 0, 0, 0, 227, 252, 0, 0x11, 0, 0 }) Stream.push_back(B);   //M3: 1280 bytes from 64 back; the end
+    auto Chunk = [&](bool Pad) {
+        std::vector<uint8_t> B;
+        auto U32 = [&](uint32_t V) { for (int i = 0; i < 4; ++i) B.push_back(uint8_t(V >> (8 * i))); };
+        const uint32_t S1 = uint32_t(Stream.size()), S2 = S1 + (Pad ? 1 : 0);
+        U32(0x9E2A83C1u); U32(uint32_t(Data.size())); U32(S1 + S2);   //block size: each block's 1344 bytes
+        U32(uint32_t(2 * Data.size()));
+        U32(S1); U32(uint32_t(Data.size())); U32(S2); U32(uint32_t(Data.size()));
+        B.insert(B.end(), Stream.begin(), Stream.end());
+        B.insert(B.end(), Stream.begin(), Stream.end());
+        if (Pad) B.push_back(0x5A);
+        return B;
+    };
+    std::vector<uint8_t> Want = Data;
+    Want.insert(Want.end(), Data.begin(), Data.end());
+    std::vector<uint8_t> Content, Record, C1, R1;
+    const std::vector<uint8_t> Plain = Chunk(false), Padded = Chunk(true);
+    CHECK(unityRoundTrip(*Ec2, Plain, Content, Record));
+    CHECK(Content == Want);
+    CHECK(Record.size() < 200);                     //two blocks as their ops: no literal kept
+    CHECK(unityRoundTrip(*Ec2, Padded, Content, Record));
+    CHECK(Content == Want);
+    CHECK(Record.size() > Stream.size() && Record.size() < Stream.size() + 250);   //the padded block whole, the other as its ops
+    CHECK(!unityRoundTrip(*Ec1, Padded, C1, R1));   //version 1 refuses a byte after the stream
+    CHECK(unityRoundTrip(*Ec1, Plain, C1, R1));     //version 1 keeps both blocks whole, and still rebuilds
+    CHECK(C1 == Want && R1.size() > 2 * Stream.size());
+    std::string Err;
+    CHECK(!plugins::CodedSource(*Ec2, std::make_shared<MemByteSource>(C1), std::make_shared<MemByteSource>(R1), Err));
+}
+
+// ==========================================================================
 // The plugin-classic plugins through the host (src/plugins: biff.c, bifc.c, rez.c, ltar.c, big.c, refpack.c, sga.c,
 // rbf.c, bigc.c over segs.c; their own tests: test/plugins/test_<name>.c). A BIFC of two zlib blocks: BIFC codes it,
 // CodedSource makes it again bit for bit from content + record, the content is a BIF that BIFF lists as ranges of it

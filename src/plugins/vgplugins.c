@@ -49,7 +49,9 @@ extern const vg_plugin vg_plugin_tvpk;
 extern const vg_plugin vg_plugin_yaz0;
 extern const vg_plugin vg_plugin_akpk;
 extern const vg_plugin vg_plugin_uechunk;
+extern const vg_plugin vg_plugin_uechunk2;
 extern const vg_plugin vg_plugin_upkg;
+extern const vg_plugin vg_plugin_upkg2;
 extern const vg_plugin vg_plugin_bifc;
 extern const vg_plugin vg_plugin_biff;
 extern const vg_plugin vg_plugin_biffkey;
@@ -126,10 +128,12 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_tpf,
     &vg_plugin_tvpk,
     &vg_plugin_uechunk,
+    &vg_plugin_uechunk2,
     &vg_plugin_uepak,
     &vg_plugin_unityfs,
     &vg_plugin_unitysf,
     &vg_plugin_upkg,
+    &vg_plugin_upkg2,
     &vg_plugin_vfs4a,
     &vg_plugin_wad,
     &vg_plugin_xdvdfs,

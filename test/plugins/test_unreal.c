@@ -1,4 +1,4 @@
-/* test_unreal.c - the Unreal plugins, version 1 (UPKG, UECHUNK, AKPK).
+/* test_unreal.c - the Unreal plugins: UPKG and UECHUNK versions 1 and 2, AKPK version 1.
  *
  * UPKG: packages made here in each variant the plugin reads - Unreal Engine 1 (version 61: NUL-terminated names; 68),
  * OldUnreal 227 (an export flagged 0x100 with 4 more bytes), Unreal Engine 2 (128/29, a UTF-16 name), Vengeance (141/56
@@ -10,6 +10,12 @@
  * plugin's own LZO1X decoder (streams made here by a small LZO1X encoder that uses every instruction). UECHUNK: a
  * texture file cache of zlib and LZO chunks; AKPK: a Wwise pack with banks, streams and padding. Hostile containers and
  * records (cut, bytes flipped) are refused without a crash.
+ *
+ * Version 2 (UPKG 2, UECHUNK 2): every case above again, each LZO block now an LZOT segment (its ops in the record, its
+ * literals from the content); an LZO package whose blocks hold every LZO1X instruction kind (counted as they are made)
+ * rebuilt from its ops; a block with a byte after its stream's end is kept whole (RAW) in version 2 and refused by
+ * version 1; a version 1 record still rebuilds through version 1 and is refused by version 2, and the other way round.
+ * UNREAL_VERSION (1 or 2, default 2) picks the version real files are run with.
  *
  * Extra arguments are real files (read only) to round-trip with whichever plugin recognises them, reported: members,
  * units (zlib family / tokens), RAW bytes, record size, decode and rebuild speed. Run it under ASan (VGFS_SANITIZE=ON)
@@ -25,7 +31,8 @@
 #include <time.h>
 #include <unistd.h>
 
-static const vg_plugin *UP, *EC, *AK, *P;
+static const vg_plugin *UP, *EC, *AK, *P, *UP1, *EC1, *UP2, *EC2;
+static int VER = 1;   /* the version UP and EC are */
 
 static uint64_t rs = 0x9E3779B97F4A7C15ull;
 static uint64_t rnd(void) { rs ^= rs << 13; rs ^= rs >> 7; rs ^= rs << 17; return rs; }
@@ -138,7 +145,7 @@ static int getv(const unsigned char *p, size_t n, size_t *i, uint64_t *v)
     for (int s = 0; s < 64; s += 7) { if (*i >= n) return -1; unsigned b = p[(*i)++]; *v |= (uint64_t)(b & 0x7f) << s; if (!(b & 0x80)) return 0; }
     return -1;
 }
-typedef struct rstats { uint64_t raw, gapz, pieces, segs, fam, tok, vcopy; } rstats;
+typedef struct rstats { uint64_t raw, gapz, pieces, segs, fam, tok, vcopy, lzot, lzot_ops, lzot_n, rawseg; } rstats;
 static void record_stats(const ptest_buf *r, rstats *s)
 {
     memset(s, 0, sizeof *s);
@@ -147,6 +154,7 @@ static void record_stats(const ptest_buf *r, rstats *s)
     s->raw = le(t + 24, 8);
     s->gapz = le(t + 32, 8);
     uint64_t ix = le(t + 40, 8), ixn = le(t + 48, 8);
+    if (ix > r->n - 64 || ixn > r->n - 64 - ix) { memset(s, 0, sizeof *s); return; }   /* not a record (a failed decode's bytes) */
     const unsigned char *p = r->p + ix;
     size_t i = 0;
     uint64_t seg, np, v;
@@ -161,7 +169,9 @@ static void record_stats(const ptest_buf *r, rstats *s)
         getv(p, ixn, &i, &kind);
         getv(p, ixn, &i, &n);
         if (kind == 0) { getv(p, ixn, &i, &x); s->vcopy++; }
-        else if (kind == 1) rat += n;
+        else if (kind == 1) { rat += n; s->rawseg += n; }
+        else if (rat >= r->n) break;
+        else if (kind == 3) { getv(p, ixn, &i, &x); getv(p, ixn, &i, &vn); getv(p, ixn, &i, &rn); s->lzot++; s->lzot_ops += rn; s->lzot_n += n; rat += rn; }
         else {
             getv(p, ixn, &i, &x); getv(p, ixn, &i, &vn); getv(p, ixn, &i, &rn); getv(p, ixn, &i, &used);
             if (r->p[rat] == 2) s->fam++; else s->tok++;
@@ -204,6 +214,11 @@ static size_t lzo_ext(unsigned char *o, size_t len)   /* the zero bytes and the 
     o[k++] = (unsigned char)len;
     return k;
 }
+/* the instruction kinds lzo_encode made (a bit each), and the LZO blocks made, since the counters were last cleared */
+enum { K_FIRST = 1, K_FIRST_LONG = 2, K_RUN = 4, K_RUN_LONG = 8, K_M1A = 16, K_M1B = 32, K_M2 = 64, K_M3 = 128, K_M3_LONG = 256,
+       K_M4 = 512, K_M4_LONG = 1024, K_S = 2048, K_ALL = 4095 };
+static unsigned lzo_kinds;
+static size_t lzo_blocks, lzo_pad;   /* lzo_pad: a byte after the end marker of every lzo_pad-th block made (0: none) */
 /* Encodes src: literal runs and matches found by a simple search (distances up to 49151), so that M1 (both kinds),
  * M2, M3 and M4 all occur in varied data. */
 static size_t lzo_encode(const unsigned char *src, size_t n, unsigned char *o)
@@ -228,12 +243,13 @@ static size_t lzo_encode(const unsigned char *src, size_t n, unsigned char *o)
         /* flush the literals */
         if (lit) {
             if (state == -1) {
-                if (lit <= 238) { o[op++] = (unsigned char)(17 + lit); }
-                else { o[op++] = 0; op += lzo_ext(o + op, lit - 18); }
+                if (lit <= 238) { o[op++] = (unsigned char)(17 + lit); lzo_kinds |= K_FIRST; }
+                else { o[op++] = 0; op += lzo_ext(o + op, lit - 18); lzo_kinds |= K_FIRST_LONG; }
                 memcpy(o + op, src + lit_at, lit); op += lit;
                 state = lit < 4 ? (int)lit : 4;
             } else if (lit <= 3 && state != 4 && state >= 0 && last_s_at) {
                 o[last_s_at] |= (unsigned char)lit;
+                lzo_kinds |= K_S;
                 memcpy(o + op, src + lit_at, lit); op += lit;
                 state = (int)lit;
             } else if (lit <= 3 && state == 0 && last_s_at) {
@@ -249,8 +265,8 @@ static size_t lzo_encode(const unsigned char *src, size_t n, unsigned char *o)
                     if (lit < 4) { /* at the very end: nothing better */ }
                     best = 0;
                 }
-                if (lit - 3 <= 15) o[op++] = (unsigned char)(lit - 3);
-                else { o[op++] = 0; op += lzo_ext(o + op, lit - 18); }
+                if (lit - 3 <= 15) { o[op++] = (unsigned char)(lit - 3); lzo_kinds |= K_RUN; }
+                else { o[op++] = 0; op += lzo_ext(o + op, lit - 18); lzo_kinds |= K_RUN_LONG; }
                 memcpy(o + op, src + lit_at, lit); op += lit;
                 state = 4;
                 last_s_at = 0;
@@ -267,29 +283,34 @@ static size_t lzo_encode(const unsigned char *src, size_t n, unsigned char *o)
         if (state == 4 && len == 3 && dist >= 2049 && dist <= 3072) {
             size_t d = dist - 2049;
             o[op++] = (unsigned char)((d & 3) << 2); o[op++] = (unsigned char)(d >> 2); last_s_at = op - 2;
+            lzo_kinds |= K_M1B;
         } else if (state >= 1 && state <= 3 && len == 2 && dist <= 1024) {
             size_t d = dist - 1;
             o[op++] = (unsigned char)((d & 3) << 2); o[op++] = (unsigned char)(d >> 2); last_s_at = op - 2;
+            lzo_kinds |= K_M1A;
         } else if (len >= 3 && len <= 8 && dist <= 2048) {
             size_t d = dist - 1;
             o[op++] = (unsigned char)(((len - 1) << 5) | ((d & 7) << 2)); o[op++] = (unsigned char)(d >> 3); last_s_at = op - 2;
+            lzo_kinds |= K_M2;
         } else if (dist <= 16384) {
             size_t d = dist - 1;
-            if (len - 2 <= 31) o[op++] = (unsigned char)(32 | (len - 2));
-            else { o[op++] = 32; op += lzo_ext(o + op, len - 2 - 31); }
+            if (len - 2 <= 31) { o[op++] = (unsigned char)(32 | (len - 2)); lzo_kinds |= K_M3; }
+            else { o[op++] = 32; op += lzo_ext(o + op, len - 2 - 31); lzo_kinds |= K_M3_LONG; }
             o[op++] = (unsigned char)((d & 63) << 2); o[op++] = (unsigned char)(d >> 6); last_s_at = op - 2;
         } else {
             size_t d = dist - 16384;
             unsigned hbit = (unsigned)((d >> 14) & 1);
             d &= 16383;
-            if (len - 2 <= 7) o[op++] = (unsigned char)(16 | (hbit << 3) | (len - 2));
-            else { o[op++] = (unsigned char)(16 | (hbit << 3)); op += lzo_ext(o + op, len - 2 - 7); }
+            if (len - 2 <= 7) { o[op++] = (unsigned char)(16 | (hbit << 3) | (len - 2)); lzo_kinds |= K_M4; }
+            else { o[op++] = (unsigned char)(16 | (hbit << 3)); op += lzo_ext(o + op, len - 2 - 7); lzo_kinds |= K_M4_LONG; }
             o[op++] = (unsigned char)((d & 63) << 2); o[op++] = (unsigned char)(d >> 6); last_s_at = op - 2;
         }
         ip += len;
         state = 0;
     }
     o[op++] = 0x11; o[op++] = 0; o[op++] = 0;
+    if (lzo_pad && ++lzo_blocks % lzo_pad == 0) o[op++] = 0x5A;   /* a byte after the stream's end */
+    else if (!lzo_pad) ++lzo_blocks;
     return op;
 }
 
@@ -645,14 +666,16 @@ static void test_packages(int rounds)
 {
     char err[256] = "";
     P = UP;
-    make_xdata();
+    if (!XDATA[0]) make_xdata();
     static const struct { int v, method; } CASES[] = {
         { V_UE1_61, 0 }, { V_UE1_68, 0 }, { V_227, 0 }, { V_UE2, 0 }, { V_VENG57, 0 }, { V_VENG56, 1 }, { V_VENG59, 1 },
         { V_UE3_30, 0 }, { V_UE3_30, 1 }, { V_UE3_30, 2 }, { V_UE3_30, 3 }, { V_UE3_75, 0 }, { V_UE3_75, 2 }, { V_UE3_75, 3 },
     };
     for (size_t t = 0; t < sizeof CASES / sizeof CASES[0]; ++t) {
         int v = CASES[t].v, method = CASES[t].method;
+        lzo_blocks = 0;
         bb a = make_package(v, method);
+        size_t nlzo = lzo_blocks;
         ptest_mem mm;
         vg_reader r = ptest_reader(&mm, a.p, a.n);
         CHECK(UP->recognise(&r) == 1 && EC->recognise(&r) == 0 && AK->recognise(&r) == 0);
@@ -670,10 +693,16 @@ static void test_packages(int rounds)
         if (method == 0) CHECK(s.segs == 0 && s.raw == 0 && record.n < 1200);
         if (method == 1) CHECK(s.fam > 0 && s.tok == (v == V_VENG56 || v == V_VENG59 ? 1u : 0u));
         if (method == 3) CHECK(s.fam > 0 && s.tok == 2);   /* the third block of each of the two chunks */
-        if (method == 2) CHECK(s.fam == 0 && s.tok == 0 && s.raw > a.n / 2);   /* LZO blocks are RAW */
+        if (method == 2 && VER == 1) CHECK(s.fam == 0 && s.tok == 0 && s.lzot == 0 && s.raw > a.n / 2);   /* LZO blocks are RAW */
+        if (method == 2 && VER == 2) {   /* LZO blocks are their ops: RAW only the summary and the chunk headers */
+            CHECK(s.fam == 0 && s.tok == 0 && nlzo > 4 && s.lzot == nlzo && s.lzot_n > a.n / 2 && s.rawseg < 600);
+            CHECK(s.lzot_ops < s.lzot_n * 3 / 4 && s.raw == s.rawseg + s.lzot_ops && record.n < a.n * 3 / 4);   /* this encoder: few literals */
+        }
+        if (method != 2) CHECK(s.lzot == 0);
         if (v == V_VENG56 || v == V_VENG59) CHECK(s.vcopy == 1);
-        fprintf(stderr, "  %-26s method %d: %6zu bytes, content %6zu, record %6zu (units %llu family, %llu tokens; RAW %llu)\n",
-                VNAME[v], method, a.n, content.n, record.n, (unsigned long long)s.fam, (unsigned long long)s.tok, (unsigned long long)s.raw);
+        fprintf(stderr, "  v%d %-26s method %d: %6zu bytes, content %6zu, record %6zu (units %llu family, %llu tokens; LZOT %llu, ops %llu; RAW %llu)\n",
+                VER, VNAME[v], method, a.n, content.n, record.n, (unsigned long long)s.fam, (unsigned long long)s.tok,
+                (unsigned long long)s.lzot, (unsigned long long)s.lzot_ops, (unsigned long long)s.rawseg);
         fuzz(a.p, a.n, &record, &content, rounds);
         free(content.p);
         free(record.p);
@@ -708,6 +737,7 @@ static void test_chunks(int rounds)
     int methods[4] = { 1, 2, 4, 2 };
     unsigned char *src = malloc(131072);
     size_t total = 0;
+    lzo_blocks = 0;
     for (int i = 0; i < 4; ++i) {
         for (size_t k = 0; k < sizes[i]; ++k) src[k] = (unsigned char)(k % 5 ? (uint64_t)(unsigned char)"dxt1 mip data "[(k + (size_t)i) % 14] : rnd());
         ue3_chunk_make(&f, src, sizes[i], 16384, methods[i]);
@@ -729,8 +759,9 @@ static void test_chunks(int rounds)
         rstats s;
         record_stats(&record, &s);
         CHECK(s.fam > 0);
-        fprintf(stderr, "  %-26s           %6zu bytes, content %6zu, record %6zu (units %llu family; RAW %llu)\n", "texture file cache", f.n, content.n, record.n,
-                (unsigned long long)s.fam, (unsigned long long)s.raw);
+        CHECK(VER == 1 ? s.lzot == 0 : s.lzot == lzo_blocks && lzo_blocks >= 6);   /* chunks 2 and 4 all LZO, chunk 3 every other block */
+        fprintf(stderr, "  v%d %-26s           %6zu bytes, content %6zu, record %6zu (units %llu family; LZOT %llu; RAW %llu)\n", VER, "texture file cache", f.n, content.n, record.n,
+                (unsigned long long)s.fam, (unsigned long long)s.lzot, (unsigned long long)s.rawseg);
         fuzz(f.p, f.n, &record, &content, rounds);
         free(content.p);
         free(record.p);
@@ -747,7 +778,7 @@ static void test_chunks(int rounds)
 
 static void test_lzo(void)
 {
-    /* through UECHUNK: one-block chunks of varied data, each its bytes again */
+    /* through UECHUNK: one-block chunks of varied data, each its bytes again (version 2: from its ops too) */
     P = EC;
     char err[256];
     for (int t = 0; t < 40; ++t) {
@@ -762,8 +793,148 @@ static void test_lzo(void)
         int ok = do_decode(f.p, f.n, &c, &r, err) == VG_OK && c.n == n && memcmp(c.p, s, n) == 0;
         CHECK(ok);
         if (!ok) fprintf(stderr, "  LZO stream %d (%zu bytes): %s\n", t, n, err);
+        if (ok && VER == 2) {   /* the stream as its ops, made again from them */
+            rstats st;
+            record_stats(&r, &st);
+            unsigned char *b = NULL;
+            uint64_t bn = 0;
+            int same = rebuild(&c, &r, &b, &bn, err) == VG_OK && bn == f.n && memcmp(b, f.p, f.n) == 0;
+            CHECK(same && st.lzot == 1 && st.rawseg == 24 && st.lzot_ops <= st.lzot_n);
+            if (!same) fprintf(stderr, "  LZO stream %d (%zu bytes) from its ops: %s\n", t, n, err);
+            free(b);
+        }
         free(c.p); free(r.p); free(f.p); free(s);
     }
+}
+
+/* ---- version 2: LZO blocks as their ops ----------------------------------------------------------------------------- */
+
+/* a container's record from one plugin, given to another plugin's encoder: refused */
+static int foreign_refused(const vg_plugin *Q, const ptest_buf *content, const ptest_buf *record)
+{
+    char err[256] = "";
+    ptest_mem cm, rm;
+    vg_reader c = ptest_reader(&cm, content->p, content->n), r = ptest_reader(&rm, record->p, record->n);
+    void *e = Q->encoder_open(&c, &r, err, 256);
+    if (e) Q->encoder_close(e);
+    return !e && Q->encoded_size(&c, &r, err, 256) == UINT64_MAX;
+}
+
+static void test_lzot(void)
+{
+    char err[256] = "";
+    rstats s;
+    ptest_buf content, record, c1, r1;
+    /* a UE3 package of LZO blocks and a texture cache of varied LZO chunks: every instruction kind among their blocks */
+    lzo_kinds = 0;
+    lzo_blocks = 0;
+    bb a = make_package(V_UE3_30, 2);
+    size_t nblk = lzo_blocks;
+    bb f = { 0 };
+    size_t total = 0;
+    unsigned char *src = malloc(70000);
+    for (int i = 0; i < 6; ++i) {   /* long runs, long literals, far matches: the long and far kinds */
+        size_t n = 20000 + 10000 * (size_t)i;
+        for (size_t k = 0; k < n; ++k)
+            src[k] = i % 3 == 0 ? (unsigned char)rnd() : i % 3 == 1 ? (unsigned char)(k < 400 ? rnd() : k / 1000) : (unsigned char)(k >= 20000 && rnd() % 4 ? src[k - 18000 + rnd() % 3] : rnd() % 7);
+        ue3_chunk_make(&f, src, n, 65536, 2);
+        total += n;
+    }
+    free(src);
+    size_t fblk = lzo_blocks - nblk;
+    /* by hand, the kinds lzo_encode never makes: a 2-byte M1 match (after 1 to 3 literals) and an M4 of a long length */
+    static const unsigned char HAND[] = {
+        21, 'A', 'B', 'C', 'D',              /* the first literal run: 4 bytes (state 4) */
+        77, 0, 'E',                          /* M2: 3 bytes from 4 back, then 1 literal (state 1) */
+        6, 0, 'F', 'G',                      /* M1 (state 1): 2 bytes from 2 back, then 2 literals */
+        32, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        77, 0, 0,                            /* M3 of 20000 bytes (78 zero bytes, 77) from 1 back, no literals */
+        16, 0, 36, 7, 0, 'X', 'Y', 'Z',      /* M4 of 300 bytes (a zero byte, 36) from 16385 back, then 3 literals */
+        0x11, 0, 0 };                        /* the end */
+    const size_t HAND_N = 12 + 20000 + 300 + 3;
+    {
+        size_t hat = f.n;
+        u32(&f, 0x9E2A83C1u); u32(&f, 65536); u32(&f, (uint32_t)sizeof HAND); u32(&f, (uint32_t)HAND_N);
+        u32(&f, (uint32_t)sizeof HAND); u32(&f, (uint32_t)HAND_N);
+        put(&f, HAND, sizeof HAND);
+        (void)hat;
+        total += HAND_N;
+        ++fblk;
+        lzo_kinds |= K_FIRST | K_M2 | K_S | K_M1A | K_M3_LONG | K_M4_LONG;
+    }
+    CHECK(lzo_kinds == K_ALL);
+    if (lzo_kinds != K_ALL) fprintf(stderr, "  instruction kinds made: %#x of %#x\n", lzo_kinds, (unsigned)K_ALL);
+    P = UP2;
+    int ok = round_trip(a.p, a.n, &content, &record, err);
+    CHECK(ok);
+    if (!ok) fprintf(stderr, "  v2 LZO package: %s\n", err);
+    record_stats(&record, &s);
+    CHECK(s.lzot == nblk && s.lzot_ops < s.lzot_n * 3 / 4 && s.rawseg < 600);
+    /* the version 1 record of it still rebuilds through version 1, and each version refuses the other's record */
+    P = UP1;
+    CHECK(round_trip(a.p, a.n, &c1, &r1, err));
+    CHECK(c1.n == content.n && memcmp(c1.p, content.p, c1.n) == 0 && r1.n > record.n);
+    CHECK(foreign_refused(UP2, &c1, &r1) && foreign_refused(UP1, &content, &record));
+    free(content.p); free(record.p); free(c1.p); free(r1.p);
+    P = EC2;
+    ok = round_trip(f.p, f.n, &content, &record, err);
+    CHECK(ok && content.n == total);
+    if (!ok) fprintf(stderr, "  v2 LZO texture cache: %s\n", err);
+    record_stats(&record, &s);
+    CHECK(s.lzot == fblk && s.lzot_ops <= s.lzot_n);
+    if (ok) {   /* the hand-made block decoded as its instructions say */
+        const unsigned char *h = content.p + content.n - HAND_N;
+        CHECK(memcmp(h, "ABCDABCECEFGG", 13) == 0 && h[12 + 19999] == 'G' && memcmp(h + HAND_N - 3, "XYZ", 3) == 0);
+    }
+    fprintf(stderr, "  v2 every LZO1X kind: package %zu bytes, %zu blocks; texture cache %zu bytes, %zu blocks, record %zu (ops %llu of %llu)\n",
+            a.n, nblk, f.n, fblk, record.n, (unsigned long long)s.lzot_ops, (unsigned long long)s.lzot_n);
+    P = EC1;
+    CHECK(round_trip(f.p, f.n, &c1, &r1, err));
+    CHECK(foreign_refused(EC2, &c1, &r1) && foreign_refused(EC1, &content, &record));
+    free(content.p); free(record.p); free(c1.p); free(r1.p);
+    free(a.p);
+    free(f.p);
+
+    /* a block with a byte after its stream's end (every third block): kept whole in version 2, refused by version 1 */
+    lzo_pad = 3;
+    lzo_blocks = 0;
+    a = make_package(V_UE3_75, 2);
+    nblk = lzo_blocks;
+    memset(&f, 0, sizeof f);
+    src = malloc(50000);
+    for (size_t k = 0; k < 50000; ++k) src[k] = (unsigned char)(k % 5 ? "mip "[k % 4] : rnd());
+    ue3_chunk_make(&f, src, 50000, 8192, 2);
+    free(src);
+    fblk = lzo_blocks - nblk;
+    lzo_pad = 0;
+    size_t npad = nblk / 3, fpad = (nblk + fblk) / 3 - nblk / 3;
+    P = UP2;
+    ok = round_trip(a.p, a.n, &content, &record, err);
+    CHECK(ok);
+    if (!ok) fprintf(stderr, "  v2 package with padded LZO blocks: %s\n", err);
+    record_stats(&record, &s);
+    CHECK(npad > 0 && s.lzot == nblk - npad && s.rawseg > npad * 100);
+    free(content.p); free(record.p);
+    listing l;   /* version 2 lists what it decodes; version 1 refuses it */
+    CHECK(do_list(a.p, a.n, &l, err) == VG_OK && l.n > 0);
+    free_listing(&l);
+    P = UP1;
+    CHECK(do_list(a.p, a.n, &l, err) == VG_ERR);
+    CHECK(do_decode(a.p, a.n, &content, &record, err) == VG_ERR && strstr(err, "LZO") != NULL);
+    free(content.p); free(record.p);
+    P = EC2;
+    ok = round_trip(f.p, f.n, &content, &record, err);
+    CHECK(ok && content.n == 50000);
+    if (!ok) fprintf(stderr, "  v2 texture cache with padded LZO blocks: %s\n", err);
+    record_stats(&record, &s);
+    CHECK(fpad > 0 && s.lzot == fblk - fpad && s.rawseg > fpad * 100);
+    free(content.p); free(record.p);
+    P = EC1;
+    CHECK(do_decode(f.p, f.n, &content, &record, err) == VG_ERR);
+    free(content.p); free(record.p);
+    free(a.p);
+    free(f.p);
 }
 
 /* ---- AKPK: a Wwise pack ------------------------------------------------------------------------------------------- */
@@ -902,11 +1073,16 @@ static int big_file(const char *path, const char *base, uint64_t size)
 
 int main(int argc, char **argv)
 {
-    UP = vg_plugin_find("UPKG", 1);
-    EC = vg_plugin_find("UECHUNK", 1);
+    UP1 = vg_plugin_find("UPKG", 1);
+    EC1 = vg_plugin_find("UECHUNK", 1);
+    UP2 = vg_plugin_find("UPKG", 2);
+    EC2 = vg_plugin_find("UECHUNK", 2);
     AK = vg_plugin_find("AKPK", 1);
-    CHECK(UP && EC && AK);
-    if (!UP || !EC || !AK) return PTEST_DONE();
+    CHECK(UP1 && EC1 && UP2 && EC2 && AK);
+    if (!UP1 || !EC1 || !UP2 || !EC2 || !AK) return PTEST_DONE();
+    VER = getenv("UNREAL_VERSION") && atoi(getenv("UNREAL_VERSION")) == 1 ? 1 : 2;
+    UP = VER == 1 ? UP1 : UP2;
+    EC = VER == 1 ? EC1 : EC2;
     char err[256] = "";
 
     /* ---- real files ---------------------------------------------------------------------------------------------- */
@@ -945,9 +1121,9 @@ int main(int argc, char **argv)
         CHECK(same);
         rstats s;
         record_stats(&record, &s);
-        fprintf(stderr, "  %-60.60s %-7s %s %7zu members  content %10zu  record %9zu (%5.1f%%)  raw %9llu  units %llu fam / %llu tok  decode %6.1f MB/s  rebuild %6.1f MB/s%s%s\n",
-                base, P->name, same ? "OK  " : "FAIL", files, content.n, record.n, 100.0 * (double)record.n / (double)(n ? n : 1),
-                (unsigned long long)s.raw, (unsigned long long)s.fam, (unsigned long long)s.tok,
+        fprintf(stderr, "  %-40.40s %-7s %u %s %6zu members  content %10zu  record %9zu (%5.1f%%)  RAW %9llu  LZOT %6llu ops %9llu  units %llu fam / %llu tok  decode %6.1f MB/s  rebuild %6.1f MB/s%s%s\n",
+                base, P->name, P->version, same ? "OK  " : "FAIL", files, content.n, record.n, 100.0 * (double)record.n / (double)(n ? n : 1),
+                (unsigned long long)s.rawseg, (unsigned long long)s.lzot, (unsigned long long)s.lzot_ops, (unsigned long long)s.fam, (unsigned long long)s.tok,
                 (double)n / 1e6 / (dt > 1e-6 ? dt : 1e-6), (double)n / 1e6 / (et > 1e-6 ? et : 1e-6), er == VG_OK ? "" : "  ", er == VG_OK ? "" : err);
         free(b);
         free(content.p);
@@ -957,9 +1133,14 @@ int main(int argc, char **argv)
     }
     if (argc > 1) return PTEST_DONE();
     int rounds = getenv("UNREAL_FUZZ") ? atoi(getenv("UNREAL_FUZZ")) : 150;
-    test_lzo();
-    test_packages(rounds);
-    test_chunks(rounds);
+    for (VER = 1; VER <= 2; ++VER) {   /* every case through version 1, then version 2 */
+        UP = VER == 1 ? UP1 : UP2;
+        EC = VER == 1 ? EC1 : EC2;
+        test_lzo();
+        test_packages(rounds);
+        test_chunks(rounds);
+    }
+    test_lzot();
     test_akpk(rounds);
     for (size_t i = 0; i < NX; ++i) free(XDATA[i]);
     return PTEST_DONE();
