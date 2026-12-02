@@ -3451,6 +3451,99 @@ TEST(simple_archive_plugins_list_and_code_through_the_host) {
 }
 
 // ==========================================================================
+// The stream plugins through the host (src/plugins: gzip.c, tar.c, bzip2.c; their own tests: test/plugins/test_<name>.c).
+// A .tar.gz as source packages ship it, its gzip member finished, then a second member left open by a sync flush (as
+// Frostpunk's data files are): GZIP lists one file, its content the tar, CodedSource makes the file again bit for bit
+// from content + record (the record a few dozen bytes: zlib makes both streams again), and TAR lists the tar's files as
+// ranges of that content (the converter's recursion).
+// ==========================================================================
+TEST(stream_plugins_gzip_then_tar_through_the_host) {
+    for (const char *N : { "GZIP", "TAR", "BZIP2" }) CHECK(plugins::Find(N, 1) != nullptr);
+    const vg_plugin *Gz = plugins::Find("GZIP", 1), *Tar = plugins::Find("TAR", 1);
+    if (!Gz || !Tar) return;
+    //a ustar archive: a folder and two files
+    std::vector<uint8_t> T;
+    auto Entry = [&](const std::string &Name, char Type, const std::string &Data) {
+        uint8_t H[512] = {};
+        std::memcpy(H, Name.data(), Name.size());
+        std::snprintf(reinterpret_cast<char *>(H) + 100, 8, "%07o", 0644);
+        std::snprintf(reinterpret_cast<char *>(H) + 124, 12, "%011o", unsigned(Data.size()));
+        std::snprintf(reinterpret_cast<char *>(H) + 136, 12, "%011o", 1700000000u);
+        H[156] = uint8_t(Type);
+        std::memcpy(H + 257, "ustar", 6); std::memcpy(H + 263, "00", 2);
+        std::memset(H + 148, ' ', 8);
+        unsigned Sum = 0; for (uint8_t C : H) Sum += C;
+        std::snprintf(reinterpret_cast<char *>(H) + 148, 8, "%06o", Sum); H[155] = ' ';
+        T.insert(T.end(), H, H + 512);
+        T.insert(T.end(), Data.begin(), Data.end());
+        T.resize((T.size() + 511) / 512 * 512, 0);
+    };
+    std::string Big;
+    for (int i = 0; i < 4000; ++i) Big += "line " + std::to_string(i) + " of a source file\n";
+    Entry("pkg-1.0/", '5', "");
+    Entry("pkg-1.0/README", '0', "read me\n");
+    Entry("pkg-1.0/src/main.c", '0', Big);
+    T.resize(T.size() + 1024, 0);
+    //gzip: the first 30000 bytes as a finished member, the rest as one left open by a sync flush
+    auto Deflate = [](const uint8_t *P, size_t N, int Flush) {
+        std::vector<uint8_t> O(N + N / 100 + 1024);
+        z_stream z{};
+        deflateInit2(&z, 9, Z_DEFLATED, -15, 8, Z_DEFAULT_STRATEGY);
+        z.next_in = const_cast<uint8_t *>(P); z.avail_in = uInt(N); z.next_out = O.data(); z.avail_out = uInt(O.size());
+        deflate(&z, Flush);
+        O.resize(O.size() - z.avail_out);
+        deflateEnd(&z);
+        return O;
+    };
+    std::vector<uint8_t> A = { 0x1f, 0x8b, 8, 8, 0, 0, 0, 0, 2, 3 };
+    for (char C : std::string("pkg-1.0.tar")) A.push_back(uint8_t(C));
+    A.push_back(0);
+    const size_t Cut = 30000;
+    auto S1 = Deflate(T.data(), Cut, Z_FINISH);
+    A.insert(A.end(), S1.begin(), S1.end());
+    const uLong Crc = crc32(0, T.data(), uInt(Cut));
+    for (int i = 0; i < 4; ++i) A.push_back(uint8_t(Crc >> (8 * i)));
+    for (int i = 0; i < 4; ++i) A.push_back(uint8_t(Cut >> (8 * i)));
+    A.insert(A.end(), { 0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 0 });
+    auto S2 = Deflate(T.data() + Cut, T.size() - Cut, Z_SYNC_FLUSH);
+    A.insert(A.end(), S2.begin(), S2.end());
+    auto Src = std::make_shared<MemByteSource>(A);
+    std::vector<plugins::Member> Ms; std::string Err;
+    CHECK(plugins::List(*Gz, *Src, Ms, Err));
+    CHECK(Ms.size() == 1 && Ms[0].path == "pkg-1.0.tar" && Ms[0].where == VG_IN_CONTENT && Ms[0].size == T.size());
+    struct W { std::vector<uint8_t> B; static int Put(void *Ctx, const void *Bytes, size_t Len) { auto *w = static_cast<W *>(Ctx); w->B.insert(w->B.end(), (const uint8_t *)Bytes, (const uint8_t *)Bytes + Len); return VG_OK; } };
+    W Cw, Rw; vg_writer CW{ &Cw, W::Put }, RW{ &Rw, W::Put };
+    vg_reader Rd{ &A, A.size(), [](void *C, uint64_t At, void *Buf, size_t N) { std::memcpy(Buf, static_cast<std::vector<uint8_t> *>(C)->data() + At, N); return VG_OK; } };
+    char E[512] = "";
+    CHECK(Gz->decode(&Rd, &CW, &RW, E, sizeof E) == VG_OK);
+    if (E[0]) std::cerr << "  decode: " << E << "\n";
+    CHECK(Cw.B == T);
+    CHECK(Rw.B.size() < 200);   //two zlib settings and their checks, the headers: no token of either stream
+    auto Out = plugins::CodedSource(*Gz, std::make_shared<MemByteSource>(Cw.B), std::make_shared<MemByteSource>(Rw.B), Err);
+    CHECK(Out != nullptr);
+    if (Out) {
+        CHECK_EQ(Out->size(), uint64_t(A.size()));
+        std::vector<uint8_t> Got(A.size());
+        bool Ok = true;
+        for (size_t At = 0; At < A.size() && Ok; At += 777) Ok = Out->preadAll(Got.data() + At, std::min<size_t>(777, A.size() - At), At);
+        CHECK(Ok && Got == A);
+    }
+    //the content is a tar: its files are ranges of it
+    auto Content = std::make_shared<MemByteSource>(Cw.B);
+    std::vector<plugins::Member> Fs;
+    CHECK(plugins::List(*Tar, *Content, Fs, Err));
+    bool SawMain = false, SawDir = false;
+    for (auto &M : Fs) {
+        if (M.path == "pkg-1.0/src/main.c") {
+            SawMain = M.kind == VG_FILE && M.where == VG_IN_CONTAINER && M.extents.size() == 1 && M.size == Big.size() &&
+                      std::memcmp(Cw.B.data() + M.extents[0].at, Big.data(), Big.size()) == 0;
+        }
+        if (M.path == "pkg-1.0/src") SawDir = M.kind == VG_DIR;
+    }
+    CHECK(SawMain && SawDir && Fs.size() == 4);
+}
+
+// ==========================================================================
 // The UEPAK plugin through the host (src/plugins/pak.c; its own tests: test/plugins/test_pak.c): an Unreal Engine 4
 // pak of version 3 as Little Nightmares ships it (stored entries, each aligned to 2048 bytes with zeros) and one of
 // version 8 with zlib blocks list their members as ranges of the content, and CodedSource makes each archive again bit
