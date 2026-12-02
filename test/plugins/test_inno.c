@@ -1,7 +1,8 @@
 /* test_inno.c - the INNO and INNOEXE plugins' tests.
  *
  * Without arguments: synthetic installers built here from the format (a minimal PE setup program whose RCDATA #11111 is
- * the loader table, a 5.6.2 setup header in stored blocks, data entries, and data: stored chunks, LZMA2 chunks made by
+ * the loader table, a setup header in stored blocks (5.6.2; and 5.5.0, 5.5.7, 6.0.0, 6.1.0, 6.3.0, each laid out field
+ * by field as innoextract reads it), data entries, and data: stored chunks, LZMA2 chunks made by
  * the LZMA SDK 9.20 with the settings Inno 5.5 and 5.6.2 use and with settings no Inno uses, zlib chunks, x86 CALL
  * filtered files, a chunk across a slice boundary, Inno's 2-byte LZMA2 trailers and odd gaps), each decoded, listed and
  * encoded again whole and at random ranges; then refusals, and a fuzz loop over damaged copies.
@@ -12,6 +13,7 @@
  * optionally followed by "dump DIR" (every member's bytes written under DIR, for a comparison with innoextract) and
  * "work DIR" (where the content and record are written; default: the current folder), or "list" (only list: every
  * member's path and size on stdout), or "maxrecord N" (the record must be at most N bytes).
+ * With "versions": only the setup data versions' tests (test_versions, test_refusals6), for mutants.
  */
 #include "ptest.h"
 #include "lzma2step.h"
@@ -134,6 +136,7 @@ typedef struct sdata {
 /* structured damage (the fuzz): bytes of the setup header's blocks and of the loader table changed BEFORE their CRCs
  * are made, so the parser meets them */
 static int g_damage_h, g_damage_table;
+static int g_encrypt;                 /* the last data entry marked encrypted (0x40) */
 
 typedef struct inst {
     ptest_buf exe, data;               /* the setup program; the data (one run: INNOEXE's, or the slices joined) */
@@ -160,6 +163,55 @@ static void put_block(ptest_buf *b, const unsigned char *p, size_t n)
         put32(b, (uint32_t)crc32(0, p + o, (uInt)k));
         putn(b, p + o, k);
     }
+}
+
+/* where the entry counts are in the first setup block built last (for the structured damage) */
+static size_t g_counts_at;
+
+/* a setup data version as the tests write it: 550, 557, 562, 600, 610 or 630 (the others: as 5.6.2) */
+static int sver_of(const char *id)
+{
+    static const struct { const char *id; int v; } k[] = {
+        { "(5.5.0) (u)", 550 }, { "(5.5.7) (u)", 557 }, { "(5.6.2) (u)", 562 }, { "(6.0.0) (u)", 600 }, { "(6.1.0) (u)", 610 }, { "(6.3.0)", 630 },
+    };
+    for (size_t i = 0; i < sizeof k / sizeof k[0]; i++) { const char *p = strstr(id, k[i].id); if (p && p[strlen(k[i].id)] == 0) return k[i].v; }
+    return 562;
+}
+
+/* a string the plugin skips: 0 to 7 UTF-16 characters */
+static void put_junk_str(ptest_buf *b)
+{
+    const unsigned n = rnd() % 8;
+    put32(b, 2 * n);
+    for (unsigned i = 0; i < n; i++) put16(b, 'a' + rnd() % 26);
+}
+static void put_junk(ptest_buf *b, size_t n) { for (size_t i = 0; i < n; i++) put8(b, 0x10 | (rnd() & 0xEF)); }
+/* an entry the plugin skips: k strings, then n fixed bytes */
+static void put_entry(ptest_buf *b, int k, size_t n) { for (int i = 0; i < k; i++) put_junk_str(b); put_junk(b, n); }
+
+/* The setup header's fields after the entry counts, as each version has them (innoextract's header.cpp): the Windows
+ * version range, colors, the wizard (6.0), the password, disk space, modes, privileges, language detection, then the
+ * compression, the architectures (1-byte sets until 6.3), the pages, the display size and the flags (a set of one bit
+ * each: 46 in 5.5.0, 47 in 5.5.7, 45 in 5.6.2, 48 in 6.0 and 6.1, 49 in 6.3; 3-byte sets are 4). */
+static void put_fixed(ptest_buf *h, int v, int comp)
+{
+    put_junk(h, 20);                    /* the Windows version range */
+    put_junk(h, 8);                     /* back color, back color 2 */
+    if (v < 557) put_junk(h, 4);        /* the image back color */
+    if (v >= 600) put_junk(h, 9);       /* the wizard style, its resize percentages */
+    if (v >= 557) put_junk(h, 1);       /* the image alpha format */
+    put_junk(h, 20 + 8);                /* the password's SHA-1, its salt */
+    put_junk(h, 8 + 4);                 /* extra disk space, slices per disk */
+    put_junk(h, 3);                     /* the uninstall log mode, dir exists warning, privileges required */
+    if (v >= 600) put_junk(h, 1);       /* the privileges required overrides */
+    put_junk(h, 2);                     /* show language dialog, language detection */
+    put8(h, (unsigned)comp);
+    if (v < 630) put_junk(h, 2);        /* the architectures allowed and installed in 64-bit mode */
+    put_junk(h, 2);                     /* disable dir page, disable program group page */
+    put_junk(h, 8);                     /* the uninstall display size */
+    const int nflags = v == 550 ? 46 : v == 557 ? 47 : v == 562 ? 45 : v < 630 ? 48 : 49;
+    const int nb = (nflags + 7) / 8 == 3 ? 4 : (nflags + 7) / 8;
+    put_junk(h, (size_t)nb);
 }
 
 /* the minimal PE setup program: its loader table in RCDATA #11111 at file offset 0x200 + 0x58 */
@@ -226,19 +278,29 @@ static void build(inst *I, const sfile *F, int nf, const sdata *Dt, int nd, int 
             putn(&I->data, "idska32\x1a", 8); put32(&I->data, (uint32_t)(n + 12)); putn(&I->data, ds.p + a, n);
         }
     } else putn(&I->data, ds.p, ds.n);
-    /* the setup header's first block: strings, counts, the fixed fields, the file entries */
+    /* the setup header's first block: strings, counts, the fixed fields, an entry of each kind before the files, the
+     * file entries; written field by field for the version (sver_of), every byte the plugin should not read made
+     * nonzero (and every fixed byte above 4, so a wrong compression byte is never a method) */
+    const int v = sver_of(version);
     ptest_buf h1 = { 0 }, h2 = { 0 };
-    for (int i = 0; i < 34; i++) put32(&h1, 0);
-    uint32_t cnt[16] = { 0 };
+    const int nstr = 31 + (v >= 557) + 2 * (v >= 562) + 2 * (v >= 630);
+    for (int i = 0; i < nstr; i++) put_junk_str(&h1);
+    uint32_t cnt[16] = { 1, 2, 1, 1, 1, 1, 1 };        /* languages, messages, permissions, types, components, tasks, folders */
     cnt[7] = (uint32_t)nf; cnt[8] = (uint32_t)nd;
+    g_counts_at = h1.n;
     for (int i = 0; i < 16; i++) put32(&h1, cnt[i]);
-    unsigned char fx[93];
-    memset(fx, 0, sizeof fx);
-    fx[20 + 54] = (unsigned char)comp;
-    putn(&h1, fx, sizeof fx);
+    put_fixed(&h1, v, comp);
+    put_entry(&h1, 10, 21);                              /* a language */
+    put_entry(&h1, 2, 4); put_entry(&h1, 2, 4);          /* two custom messages */
+    put_entry(&h1, 1, 0);                                /* a permission */
+    put_entry(&h1, 4, 30);                               /* a type */
+    put_entry(&h1, 5, 42);                               /* a component */
+    put_entry(&h1, 6, 26);                               /* a task */
+    put_entry(&h1, 7, 27);                               /* a folder */
     for (int i = 0; i < nf; i++) {
-        for (int j = 0; j < 10; j++) { if (j == 1) put_ustr(&h1, F[i].dest); else put32(&h1, 0); }
-        unsigned char q[43]; memset(q, 0, sizeof q);
+        for (int j = 0; j < 10; j++) { if (j == 1) put_ustr(&h1, F[i].dest); else put_junk_str(&h1); }
+        unsigned char q[43];
+        for (int j = 0; j < 43; j++) q[j] = (unsigned char)(1 + rnd() % 255);
         w32(q + 20, F[i].data < 0 ? 0xFFFFFFFFu : (uint32_t)F[i].data);
         putn(&h1, q, sizeof q);
     }
@@ -253,14 +315,20 @@ static void build(inst *I, const sfile *F, int nf, const sdata *Dt, int nd, int 
         put32(&h2, first); put32(&h2, last); put32(&h2, start);
         put64(&h2, 0); put64(&h2, Dt[i].n); put64(&h2, csz[i]);
         unsigned char d[20]; sha1(Dt[i].bytes, Dt[i].n, d); putn(&h2, d, 20);
-        put64(&h2, 0); put32(&h2, 0); put32(&h2, 0);
-        put16(&h2, (Dt[i].kind != K_STORED ? 0x80 : 0) | (Dt[i].filter ? 0x10 : 0) | 0x02);
+        put64(&h2, 0x01D0000000000000ull | rnd()); put32(&h2, rnd()); put32(&h2, rnd());   /* the file's time and version */
+        /* flags: compressed, CALL filtered, version info not valid; also time stamp in UTC, solid break, and before 6.3
+         * Sign or SignOnce (bits 9, 10), which say nothing of the data */
+        unsigned fl = (Dt[i].kind != K_STORED ? 0x80 : 0) | (Dt[i].filter ? 0x10 : 0) | 0x02 | (rnd() % 2 ? 0x04 : 0) | (rnd() % 2 ? 0x100 : 0);
+        if (v >= 557 && v < 630) fl |= (rnd() % 3) << 9;
+        if (g_encrypt && i == nd - 1) fl |= 0x40;
+        put16(&h2, fl);
+        if (v >= 630) put8(&h2, 1 + rnd() % 3);           /* 6.3: how Inno signs the file (yes, once, check) */
     }
     for (int k = 0; k < g_damage_h; k++) {
         ptest_buf *B = rnd() % 3 ? &h1 : &h2;
         if (!B->n) continue;
         size_t at = rnd() % 4 == 0 ? (size_t)(rnd() % (B->n < 600 ? B->n : 600)) : (size_t)(rnd() % B->n);
-        if (B == &h1 && rnd() % 2) at = 34 * 4 + rnd() % 64;                     /* the entry counts */
+        if (B == &h1 && rnd() % 2) at = g_counts_at + rnd() % 64;               /* the entry counts */
         B->p[at] = rnd() % 3 ? (unsigned char)(B->p[at] ^ (1u << (rnd() % 8))) : (unsigned char)rnd();
     }
     ptest_buf hdr = { 0 };
@@ -489,6 +557,85 @@ static void test_synthetic(int sliced, int zlib)
     fprintf(stderr, "  fuzz: %d of %d damaged copies refused, the rest encode back\n", refused, rounds);
     for (int i = 0; i < nd; i++) free(D[i].bytes);
     free(I.exe.p); free(I.data.p);
+}
+
+/* Every setup data version read, each laid out as it is (put_fixed, the data entries' size): a small installer of
+ * LZMA2 (5.6.2's settings, filtered and not), stored and zlib-less chunks, in the setup program and in slices; each
+ * decoded, its members checked and the container encoded again. Then an installer of each layout labelled with the
+ * other versions' strings: refused (never listed wrong) unless the two layouts are one (6.0.0 and 6.1.0). */
+static void test_versions(void)
+{
+    static const char *ids[] = { "Inno Setup Setup Data (5.5.0) (u)", "Inno Setup Setup Data (5.5.7) (u)", "Inno Setup Setup Data (5.6.2) (u)",
+                                 "Inno Setup Setup Data (6.0.0) (u)", "Inno Setup Setup Data (6.1.0) (u)", "Inno Setup Setup Data (6.3.0)" };
+    const int nv = (int)(sizeof ids / sizeof ids[0]);
+    sfile F[4] = { { "{app}\\readme.txt", 0 }, { "{app}\\bin\\game.exe", 1 }, { "{app}\\data\\a.dat", 2 }, { "{tmp}\\setup.dll", 3 } };
+    for (int vi = 0; vi < nv; vi++) {
+        for (int sliced = 0; sliced < 2; sliced++) {
+            sdata D[4] = { { text(4000), 4000, K_STORED, 0, 0 }, { code(150000), 150000, K_LZMA2_562, 1, 1 },
+                           { text(120000), 120000, K_LZMA2_562, 0, 1 }, { code(30000), 30000, K_STORED, 1, 0 } };
+            inst I; run R;
+            build(&I, F, 4, D, 4, sliced, sliced ? 60000 : 0, 4, ids[vi]);
+            int rc = do_decode(&I, &R);
+            if (rc) fprintf(stderr, "  %s, %s: %s\n", ids[vi], sliced ? "slices" : "exe", R.err);
+            CHECK(rc == VG_OK);
+            if (rc == VG_OK) {
+                CHECK(R.L.files == 4);
+                CHECK(member_is(&R, "{app}/readme.txt", D[0].bytes, D[0].n));
+                CHECK(member_is(&R, "{app}/bin/game.exe", D[1].bytes, D[1].n));
+                CHECK(member_is(&R, "{app}/data/a.dat", D[2].bytes, D[2].n));
+                CHECK(member_is(&R, "{tmp}/setup.dll", D[3].bytes, D[3].n));
+                CHECK(R.record.n < 2000);
+                CHECK(check_encode(&I, &R));
+            }
+            free(R.content.p); free(R.record.p);
+            /* the same bytes under every other version's string */
+            const int v = sver_of(ids[vi]);
+            for (int wi = 0; wi < nv && !sliced; wi++) {
+                if (wi == vi) continue;
+                const int w = sver_of(ids[wi]);
+                const size_t at = 0x400 + I.data.n;                     /* the setup header's 64-byte version string */
+                unsigned char save[64];
+                memcpy(save, I.exe.p + at, 64);
+                memset(I.exe.p + at, 0, 64); memcpy(I.exe.p + at, ids[wi], strlen(ids[wi]));
+                rc = do_decode(&I, &R);
+                const int same = (v == 600 || v == 610) && (w == 600 || w == 610);
+                if (same) CHECK(rc == VG_OK && R.L.files == 4 && member_is(&R, "{app}/data/a.dat", D[2].bytes, D[2].n));
+                else {
+                    if (rc == VG_OK) fprintf(stderr, "  a %s layout read as %s: listed %d files\n", ids[vi], ids[wi], R.L.files);
+                    CHECK(rc == VG_ERR);
+                }
+                free(R.content.p); free(R.record.p);
+                memcpy(I.exe.p + at, save, 64);
+            }
+            for (int i = 0; i < 4; i++) free(D[i].bytes);
+            free(I.exe.p); free(I.data.p);
+        }
+    }
+    fprintf(stderr, "versions: 5.5.0, 5.5.7, 5.6.2, 6.0.0, 6.1.0, 6.3.0 each read, in a setup program and in slices; each refused under the others' strings\n");
+}
+
+/* an encrypted 6.x data entry, and a compression byte above LZMA2: refused */
+static void test_refusals6(void)
+{
+    sfile F[2] = { { "{app}\\a.txt", 0 }, { "{app}\\b.txt", 1 } };
+    sdata D[2] = { { text(1000), 1000, K_STORED, 0, 0 }, { text(3000), 3000, K_LZMA2_562, 0, 1 } };
+    inst I; run R;
+    build(&I, F, 2, D, 2, 0, 0, 4, "Inno Setup Setup Data (6.3.0)");
+    CHECK(do_decode(&I, &R) == VG_OK);
+    free(R.content.p); free(R.record.p);
+    free(I.exe.p); free(I.data.p);
+    /* a compression byte no Inno writes, even with every chunk stored (where it is never used) */
+    sdata Ds[2] = { { text(500), 500, K_STORED, 0, 0 }, { text(700), 700, K_STORED, 0, 0 } };
+    build(&I, F, 2, Ds, 2, 0, 0, 5, "Inno Setup Setup Data (6.1.0) (u)");
+    CHECK(do_decode(&I, &R) == VG_ERR && strstr(R.err, "compression 5 is not one Inno has"));
+    for (int i = 0; i < 2; i++) free(Ds[i].bytes);
+    free(I.exe.p); free(I.data.p); free(R.content.p); free(R.record.p);
+    g_encrypt = 1;
+    build(&I, F, 2, D, 2, 0, 0, 4, "Inno Setup Setup Data (6.3.0)");
+    g_encrypt = 0;
+    CHECK(do_decode(&I, &R) == VG_ERR && strstr(R.err, "encrypted"));
+    free(I.exe.p); free(I.data.p); free(R.content.p); free(R.record.p);
+    for (int i = 0; i < 2; i++) free(D[i].bytes);
 }
 
 /* Structured damage: setup headers, data entries and loader tables changed with their CRCs made again; records changed
@@ -736,6 +883,7 @@ static int real(int argc, char **argv)
 int main(int argc, char **argv)
 {
     if (argc > 2) return real(argc, argv);
+    if (argc == 2 && strcmp(argv[1], "versions") == 0) { test_versions(); test_refusals6(); return PTEST_DONE(); }
     CHECK(vg_plugin_find("INNO", 1) == &vg_plugin_inno && vg_plugin_find("INNOEXE", 1) == &vg_plugin_innoexe);
     CHECK(vg_plugin_inno.nsides == 1 && vg_plugin_innoexe.nsides == 0);
     test_synthetic(0, 0);
@@ -743,6 +891,8 @@ int main(int argc, char **argv)
     test_synthetic(0, 1);
     test_synthetic(1, 1);
     test_refusals();
+    test_versions();
+    test_refusals6();
     test_structured_fuzz(argc > 1 ? atoi(argv[1]) : 150);
     return PTEST_DONE();
 }

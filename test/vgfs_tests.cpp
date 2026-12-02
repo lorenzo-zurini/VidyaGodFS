@@ -9085,6 +9085,189 @@ TEST(a_coded_source_reads_whole_in_a_process_forked_after_it_read_ahead) {
 }
 
 // ==========================================================================
+// The INNOEXE plugin through the host (src/plugins/inno.c; its own tests: test/plugins/test_inno.c) on an Inno Setup
+// 6.3 setup program: a minimal PE whose RCDATA #11111 is the loader table, its data (a stored chunk, an x86 CALL filtered
+// LZMA2 chunk made by the LZMA SDK 9.20 the way Inno 6 makes them, Inno's 2-byte trailer), then the setup header laid out
+// as 6.3 has it (36 strings, no architecture sets, 49 flags, 75-byte data entries with their sign byte). Its files list
+// as ranges of the content, unfiltered; CodedSource makes it again bit for bit; read as a 6.1 header it is refused.
+// ==========================================================================
+namespace {
+struct InnoW { std::vector<uint8_t> B; static int Put(void *Ctx, const void *Bytes, size_t Len) { auto *w = static_cast<InnoW *>(Ctx); w->B.insert(w->B.end(), (const uint8_t *)Bytes, (const uint8_t *)Bytes + Len); return VG_OK; } };
+void InnoU32(std::vector<uint8_t> &B, uint32_t V) { for (int i = 0; i < 4; ++i) B.push_back(uint8_t(V >> (8 * i))); }
+void InnoAt32(std::vector<uint8_t> &B, size_t At, uint32_t V) { for (int i = 0; i < 4; ++i) B[At + i] = uint8_t(V >> (8 * i)); }
+void InnoStr(std::vector<uint8_t> &B, const std::string &S) { InnoU32(B, uint32_t(2 * S.size())); for (char C : S) { B.push_back(uint8_t(C)); B.push_back(0); } }
+//a setup block, stored: header CRC, size, "not compressed", 4096-byte pieces each after its CRC
+void InnoBlock(std::vector<uint8_t> &B, const std::vector<uint8_t> &P) {
+    std::vector<uint8_t> H(9, 0);
+    InnoAt32(H, 4, uint32_t(P.size() + 4 * ((P.size() + 4095) / 4096)));
+    InnoAt32(H, 0, uint32_t(crc32(0, H.data() + 4, 5)));
+    B.insert(B.end(), H.begin(), H.end());
+    for (size_t O = 0; O < P.size(); O += 4096) {
+        const size_t K = std::min<size_t>(4096, P.size() - O);
+        InnoU32(B, uint32_t(crc32(0, P.data() + O, uInt(K))));
+        B.insert(B.end(), P.begin() + long(O), P.begin() + long(O + K));
+    }
+}
+//Inno's x86 CALL filter, one 64 KiB block at a time from the file's start
+void InnoFilter(std::vector<uint8_t> &P) {
+    for (size_t B0 = 0; B0 < P.size(); B0 += 65536) {
+        const size_t N = std::min<size_t>(65536, P.size() - B0);
+        for (size_t i = 0; N >= 5 && i < N - 4;) {
+            const uint8_t C = P[B0 + i++];
+            if (C != 0xE8 && C != 0xE9) continue;
+            uint8_t *Q = &P[B0 + i];
+            if (Q[3] == 0 || Q[3] == 0xFF) {
+                uint32_t Rel = Q[0] | Q[1] << 8 | Q[2] << 16;
+                if (Rel & 0x800000) Q[3] = uint8_t(~Q[3]);
+                Rel = (Rel + uint32_t(B0 + i + 4)) & 0xFFFFFF;
+                Q[0] = uint8_t(Rel); Q[1] = uint8_t(Rel >> 8); Q[2] = uint8_t(Rel >> 16);
+            }
+            i += 4;
+        }
+    }
+}
+std::vector<uint8_t> InnoSha1(const std::vector<uint8_t> &M) {
+    auto Rol = [](uint32_t X, int S) { return X << S | X >> (32 - S); };
+    uint32_t H[5] = { 0x67452301, 0xEFCDAB89, 0x98BADCFE, 0x10325476, 0xC3D2E1F0 };
+    std::vector<uint8_t> P = M;
+    P.push_back(0x80);
+    while (P.size() % 64 != 56) P.push_back(0);
+    for (int i = 7; i >= 0; --i) P.push_back(uint8_t((uint64_t(M.size()) * 8) >> (8 * i)));
+    for (size_t O = 0; O < P.size(); O += 64) {
+        uint32_t W[80], A = H[0], B = H[1], C = H[2], D = H[3], E = H[4];
+        for (int i = 0; i < 16; ++i) W[i] = uint32_t(P[O + 4 * i]) << 24 | P[O + 4 * i + 1] << 16 | P[O + 4 * i + 2] << 8 | P[O + 4 * i + 3];
+        for (int i = 16; i < 80; ++i) W[i] = Rol(W[i - 3] ^ W[i - 8] ^ W[i - 14] ^ W[i - 16], 1);
+        for (int i = 0; i < 80; ++i) {
+            const uint32_t F = i < 20 ? (B & C) | (~B & D) : i < 40 || i >= 60 ? B ^ C ^ D : (B & C) | (B & D) | (C & D);
+            const uint32_t K = i < 20 ? 0x5A827999 : i < 40 ? 0x6ED9EBA1 : i < 60 ? 0x8F1BBCDC : 0xCA62C1D6;
+            const uint32_t T = Rol(A, 5) + F + E + K + W[i];
+            E = D; D = C; C = Rol(B, 30); B = A; A = T;
+        }
+        H[0] += A; H[1] += B; H[2] += C; H[3] += D; H[4] += E;
+    }
+    std::vector<uint8_t> R;
+    for (uint32_t V : H) for (int i = 3; i >= 0; --i) R.push_back(uint8_t(V >> (8 * i)));
+    return R;
+}
+} // namespace
+
+TEST(innoexe_plugin_lists_and_codes_an_inno_setup_6_3_installer_through_the_host) {
+    const vg_plugin *P = plugins::Find("INNOEXE", 1);
+    CHECK(P != nullptr);
+    if (!P) return;
+    std::mt19937 R(63);
+    std::vector<uint8_t> Readme, Game;
+    for (int i = 0; i < 20000; ++i) Readme.push_back(uint8_t("welcome to the installer "[i % 25]));
+    for (int i = 0; i < 200000; ++i) Game.push_back(i % 9 == 0 ? uint8_t(0xE8) : i % 9 == 4 ? uint8_t(R() % 2 ? 0 : 0xFF) : uint8_t("push ebp mov esp "[i % 17]));
+    //the data: "zlb\x1a" + Readme stored; "zlb\x1a" + the filtered Game as LZMA2 (property 12: a 256 KiB dictionary,
+    //lc3 lp0 pb2, 5 fast bytes, normal, BT4: the settings decode tries first after 64 fast bytes), then Inno's trailer
+    std::vector<uint8_t> Data = { 'z', 'l', 'b', 0x1a };
+    Data.insert(Data.end(), Readme.begin(), Readme.end());
+    const uint32_t GamePos = uint32_t(Data.size());
+    std::vector<uint8_t> F = Game;
+    InnoFilter(F);
+    std::vector<uint8_t> Lz = { 12 };
+    struct Mem { const std::vector<uint8_t> *V; } M{ &F };
+    Lzma2Step *St = Lzma2StepNew2(3u << 17, 3, 0, 2, 5, 1, 1, 4, 1, [](void *A, uint64_t Off, uint8_t *B, size_t N) -> size_t {
+        const auto *V = static_cast<Mem *>(A)->V; if (Off >= V->size()) return 0; N = std::min<size_t>(N, V->size() - Off); std::memcpy(B, V->data() + Off, N); return N; }, &M, F.size());
+    CHECK(St != nullptr);
+    if (!St) return;
+    for (;;) { const uint8_t *O; size_t N; int End; if (Lzma2StepNext(St, &O, &N, &End)) break; if (End) break; Lz.insert(Lz.end(), O, O + N); }
+    Lzma2StepFree(St);
+    Lz.push_back(0);
+    Data.insert(Data.end(), { 'z', 'l', 'b', 0x1a });
+    Data.insert(Data.end(), Lz.begin(), Lz.end());
+    Data.push_back(12); Data.push_back(0);
+    //the setup header's first block, as 6.3 lays it out
+    std::vector<uint8_t> H1, H2;
+    for (int i = 0; i < 36; ++i) InnoStr(H1, i == 0 ? "App" : "");
+    const uint32_t Counts[16] = { 0, 0, 0, 0, 0, 0, 0, 2, 2 };
+    for (uint32_t C : Counts) InnoU32(H1, C);
+    std::vector<uint8_t> Fixed(20 + 82, 0x33);
+    Fixed[20 + 64] = 4;                           //the compression: LZMA2
+    H1.insert(H1.end(), Fixed.begin(), Fixed.end());
+    for (int f = 0; f < 2; ++f) {
+        for (int j = 0; j < 10; ++j) InnoStr(H1, j == 1 ? (f ? "{app}\\bin\\game.exe" : "{app}\\readme.txt") : "");
+        std::vector<uint8_t> Q(43, 0x44);
+        InnoAt32(Q, 20, uint32_t(f));
+        H1.insert(H1.end(), Q.begin(), Q.end());
+    }
+    for (int d = 0; d < 2; ++d) {
+        const std::vector<uint8_t> &Bytes = d ? Game : Readme;
+        std::vector<uint8_t> E(75, 0);
+        InnoAt32(E, 8, d ? GamePos : 0);
+        InnoAt32(E, 20, uint32_t(Bytes.size()));
+        InnoAt32(E, 28, uint32_t(d ? Lz.size() : Readme.size()));
+        const std::vector<uint8_t> Sh = InnoSha1(Bytes);
+        std::copy(Sh.begin(), Sh.end(), E.begin() + 36);
+        E[72] = d ? 0x90 : 0x00;                  //compressed, CALL filtered
+        E[74] = 1;                                //6.3: signed
+        H2.insert(H2.end(), E.begin(), E.end());
+    }
+    std::vector<uint8_t> Hdr(64, 0);
+    const std::string Id = "Inno Setup Setup Data (6.3.0)";
+    std::copy(Id.begin(), Id.end(), Hdr.begin());
+    InnoBlock(Hdr, H1); InnoBlock(Hdr, H2);
+    //the PE: one section, its resources RCDATA #11111 (the loader table) at 0x258
+    std::vector<uint8_t> A(0x400, 0);
+    A[0] = 'M'; A[1] = 'Z'; InnoAt32(A, 0x3c, 0x40);
+    A[0x40] = 'P'; A[0x41] = 'E'; A[0x44] = 0x4c; A[0x45] = 0x01; A[0x46] = 1; A[0x54] = 224;
+    A[0x58] = 0x0b; A[0x59] = 0x01; InnoAt32(A, 0x58 + 92, 16); InnoAt32(A, 0x58 + 112, 0x1000); InnoAt32(A, 0x58 + 116, 0x84);
+    const size_t S = 0x58 + 224;
+    std::memcpy(&A[S], ".rsrc", 5); InnoAt32(A, S + 8, 0x100); InnoAt32(A, S + 12, 0x1000); InnoAt32(A, S + 16, 0x200); InnoAt32(A, S + 20, 0x200);
+    A[0x200 + 14] = 1; InnoAt32(A, 0x200 + 16, 10); InnoAt32(A, 0x200 + 20, 0x80000018u);
+    A[0x218 + 14] = 1; InnoAt32(A, 0x218 + 16, 11111); InnoAt32(A, 0x218 + 20, 0x80000030u);
+    A[0x230 + 14] = 1; InnoAt32(A, 0x230 + 16, 0); InnoAt32(A, 0x230 + 20, 0x48);
+    InnoAt32(A, 0x248, 0x1058); InnoAt32(A, 0x24c, 44);
+    const uint32_t Off1 = 0x400, Off0 = uint32_t(0x400 + Data.size()), Total = Off0 + uint32_t(Hdr.size());
+    const uint8_t Magic[12] = { 'r', 'D', 'l', 'P', 't', 'S', 0xcd, 0xe6, 0xd7, 0x7b, 0x0b, 0x2a };
+    std::memcpy(&A[0x258], Magic, 12);
+    InnoAt32(A, 0x258 + 12, 1); InnoAt32(A, 0x258 + 16, Total); InnoAt32(A, 0x258 + 32, Off0); InnoAt32(A, 0x258 + 36, Off1);
+    InnoAt32(A, 0x258 + 40, uint32_t(crc32(0, &A[0x258], 40)));
+    A.insert(A.end(), Data.begin(), Data.end());
+    A.insert(A.end(), Hdr.begin(), Hdr.end());
+    //list and decode through the host
+    auto Src = std::make_shared<MemByteSource>(A);
+    std::vector<plugins::Member> Ms; std::string Err;
+    CHECK(plugins::List(*P, *Src, Ms, Err));
+    if (!Err.empty()) std::cerr << "  list: " << Err << "\n";
+    InnoW Cw, Rw; vg_writer CW{ &Cw, InnoW::Put }, RW{ &Rw, InnoW::Put };
+    vg_reader Rd{ &A, A.size(), [](void *C, uint64_t At, void *Buf, size_t N) { std::memcpy(Buf, static_cast<std::vector<uint8_t> *>(C)->data() + At, N); return VG_OK; } };
+    char E[512] = "";
+    CHECK(P->decode(&Rd, &CW, &RW, E, sizeof E) == VG_OK);
+    if (E[0]) std::cerr << "  decode: " << E << "\n";
+    size_t Found = 0;
+    for (auto &Mb : Ms) {
+        const std::vector<uint8_t> *Want = Mb.path == "{app}/readme.txt" ? &Readme : Mb.path == "{app}/bin/game.exe" ? &Game : nullptr;
+        if (!Want) continue;
+        ++Found;
+        CHECK(Mb.where == VG_IN_CONTENT && Mb.size == Want->size() && Mb.extents.size() == 1);
+        if (Mb.extents.size() == 1 && Mb.extents[0].at + Mb.extents[0].n <= Cw.B.size())
+            CHECK(std::memcmp(Cw.B.data() + Mb.extents[0].at, Want->data(), Want->size()) == 0);
+    }
+    CHECK_EQ(Found, size_t(2));
+    //the LZMA2 chunk made again by the encoder: the record holds settings, not its bytes
+    CHECK(Rw.B.size() < 400);
+    auto Out = plugins::CodedSource(*P, std::make_shared<MemByteSource>(Cw.B), std::make_shared<MemByteSource>(Rw.B), Err);
+    CHECK(Out != nullptr);
+    if (Out) {
+        CHECK_EQ(Out->size(), uint64_t(A.size()));
+        std::vector<uint8_t> Got(A.size());
+        bool Ok = true;
+        for (size_t At = 0; At < A.size() && Ok; At += 1777) Ok = Out->preadAll(Got.data() + At, std::min<size_t>(1777, A.size() - At), At);
+        CHECK(Ok && Got == A);
+    }
+    //the same bytes said to be 6.1's: its 34 strings, its 74-byte data entries do not fit, refused
+    std::vector<uint8_t> B61 = A;
+    const std::string Id61 = "Inno Setup Setup Data (6.1.0) (u)";
+    std::fill(B61.begin() + Off0, B61.begin() + Off0 + 64, 0);
+    std::copy(Id61.begin(), Id61.end(), B61.begin() + Off0);
+    std::vector<plugins::Member> Ms61;
+    MemByteSource Src61(B61);
+    CHECK(!plugins::List(*P, Src61, Ms61, Err));
+}
+
+// ==========================================================================
 // The PC archive plugins through the host (src/plugins/vfs4a.c, arxpak.c; their own tests: test/plugins/test_vfs4a.c,
 // test_arxpak.c, and the shared segment record of segrec.h): a Metro: Last Light Redux style .vfs0 whose index (a .vfx)
 // is its side input, with a stored file and a file of LZ4 blocks made by the system's lz4 (which lz4 r117 does not make

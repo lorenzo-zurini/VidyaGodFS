@@ -1,5 +1,5 @@
-/* inno.c - the INNO and INNOEXE format plugins, version 1: Inno Setup 5.5 and 5.6 installers, as GOG ships them
- * (vgplugin.h).
+/* inno.c - the INNO and INNOEXE format plugins, version 1: Inno Setup 5.5, 5.6 and 6.0 to 6.3 installers, as GOG and
+ * others ship them (vgplugin.h).
  *
  * An Inno Setup installer is a setup program (the setup loader, a Windows PE file) and its DATA: a run of CHUNKS, each a
  * 4-byte "zlb\x1a" and then its compressed bytes. The data is either inside the setup program (one run of chunks between
@@ -21,9 +21,14 @@
  * An INNOEXE content starts with the setup program's own bytes (every byte of it outside its data, in the order they are
  * in it: the loader, then the setup header and what follows it), so the encoder reads the setup header from there.
  *
- * Setup data versions read: "Inno Setup Setup Data (5.5.0) (u)", "(5.5.7) (u)" and "(5.6.2) (u)" (the Unicode builds of
- * Inno Setup 5.5.0 to 5.6.2, the ones GOG's installers use); any other is refused. Chunks are stored, LZMA2 (the setup
- * header's compression 4) or zlib (compression 1); bzip2, LZMA1 and encrypted chunks are refused.
+ * Setup data versions read: "Inno Setup Setup Data (5.5.0) (u)", "(5.5.7) (u)", "(5.6.2) (u)", "(6.0.0) (u)", "(6.1.0) (u)"
+ * and "(6.3.0)" (the Unicode builds of Inno Setup 5.5.0 to 5.6.2, the ones GOG's installers use, and every Inno Setup 6
+ * from 6.0.0 to 6.3.3: 6.2 writes 6.1.0's data, and 6.3 has no ANSI build so no "(u)"); any other is refused (6.4 hashes
+ * its files with SHA-256 and its password with PBKDF2: a layout of its own). The versions differ in the setup header's
+ * strings and fixed fields and in the data entries' size (kVersions); their entries are alike. Chunks are stored, LZMA2
+ * (the setup header's compression 4) or zlib (compression 1); bzip2, LZMA1 and encrypted chunks are refused. The LZMA SDK
+ * 9.20's encoder makes Inno 6's LZMA2 chunks again as it makes Inno 5.5's (every chunk of a real 6.1.0 installer, with
+ * the settings below).
  *
  * The CONTENT is (for INNOEXE, after the setup program's own bytes) every chunk's decoded stream, in the order the chunks
  * are in the data, with the x86 CALL filter undone on every file that has it: list's VG_IN_CONTENT extents are ranges of
@@ -110,7 +115,6 @@
 #define INNO_KEEP_ONE (8u << 20)            /* … each at most this */
 #define INNO_MAX_LZMA_ENC_PROP 28u          /* the LZMA2 encoder up to a 64 MiB dictionary */
 #define INNO_MAX_LZMA_DEC_DICT (256u << 20)
-#define INNO_DE_SIZE 74u                    /* a data entry (5.3.9 and later) */
 #define INNO_PROBE_MORE (2u << 20)          /* input a probe gives the encoder past the first sub-block */
 #define INNO_ZPROBE (1u << 20)              /* input a zlib probe gives */
 
@@ -370,13 +374,24 @@ typedef struct setup {
     uint8_t *h;                      /* the first setup block, decoded (the file entries' names point into it) */
 } setup;
 
-typedef struct sver { const char *id; int ver; uint32_t nstr, fixed, compat; } sver;
-/* the setup data versions read: the strings before the entry counts, the fixed fields after the Windows version range
- * (to the language entries), and where in those the compression byte is */
+/* A setup data version read. The setup header's first block: nstr strings, the 16 entry counts, the Windows version
+ * range (20 bytes), then `fixed` bytes of fields (compression at `compat` among them) and the entries. Its second block:
+ * the data entries, `desize` bytes each (chunk place and sizes, the SHA-1, the file time and version, the flags as a
+ * 16-bit set at byte 72, and from 6.3 a byte for how Inno signs the file). From innoextract's reading of each version
+ * (its header.cpp, data.cpp): 5.5.7 dropped the image back color and added the image alpha format; 5.6.1 moved
+ * ChangesEnvironment and ChangesAssociations from flags to strings (2 more); 6.0 added the wizard style and resize
+ * percentages (9 bytes), the privileges override set (1) and three header flags; 6.3 made the architectures strings (2
+ * more strings, their two 1-byte sets gone), added the UninstallLogging flag (49 flags: 7 bytes) and the data entries'
+ * sign byte (the Sign and SignOnce flags gone from their set). The language, message, permission, type, component, task,
+ * folder and file entries are alike from 5.5.0 to 6.3. */
+typedef struct sver { const char *id; int ver; uint32_t nstr, fixed, compat, desize; } sver;
 static const sver kVersions[] = {
-    { "Inno Setup Setup Data (5.5.0) (u)", 550, 31, 76, 57 },
-    { "Inno Setup Setup Data (5.5.7) (u)", 557, 32, 73, 54 },
-    { "Inno Setup Setup Data (5.6.2) (u)", 562, 34, 73, 54 },
+    { "Inno Setup Setup Data (5.5.0) (u)", 550, 31, 76, 57, 74 },
+    { "Inno Setup Setup Data (5.5.7) (u)", 557, 32, 73, 54, 74 },
+    { "Inno Setup Setup Data (5.6.2) (u)", 562, 34, 73, 54, 74 },
+    { "Inno Setup Setup Data (6.0.0) (u)", 600, 34, 83, 64, 74 },
+    { "Inno Setup Setup Data (6.1.0) (u)", 610, 34, 83, 64, 74 },   /* Inno Setup 6.1.0 to 6.2.2 */
+    { "Inno Setup Setup Data (6.3.0)", 630, 36, 82, 64, 75 },       /* 6.3.0 to 6.3.3: every 6.3 build is Unicode */
 };
 
 static void setup_free(setup *S) { free(S->d); free(S->f); free(S->h); memset(S, 0, sizeof *S); }
@@ -459,7 +474,7 @@ static int setup_parse(const vg_reader *r, setup *S, char *err, size_t errlen)
     for (size_t i = 0; i < sizeof kVersions / sizeof kVersions[0]; i++) if (strcmp(id, kVersions[i].id) == 0) V = &kVersions[i];
     if (!V) {
         for (int i = 0; i < 64; i++) if ((unsigned char)id[i] < 0x20 || (unsigned char)id[i] > 0x7e) id[i] = id[i] ? '?' : 0;
-        return fail(err, errlen, "setup data \"%s\" is not a version this plugin reads (5.5.0, 5.5.7, 5.6.2, Unicode)", id);
+        return fail(err, errlen, "setup data \"%s\" is not a version this plugin reads (5.5.0, 5.5.7, 5.6.2, 6.0.0, 6.1.0 Unicode; 6.3.0)", id);
     }
     S->ver = V->ver;
     buf h1 = { 0 }, h2 = { 0 };
@@ -474,6 +489,7 @@ static int setup_parse(const vg_reader *r, setup *S, char *err, size_t errlen)
     const uint8_t *fx = cur_take(&c, 20 + V->fixed);
     if (c.bad || !fx) { buf_free(&h2); return fail(err, errlen, "the setup header is cut short"); }
     S->comp = fx[20 + V->compat];
+    if (S->comp > C_LZMA2) { buf_free(&h2); return fail(err, errlen, "the setup header's compression %u is not one Inno has", S->comp); }
     skip_entries(&c, cnt[0], 10, 21);   /* languages */
     skip_entries(&c, cnt[1], 2, 4);     /* custom messages */
     skip_entries(&c, cnt[2], 1, 0);     /* permissions */
@@ -494,11 +510,11 @@ static int setup_parse(const vg_reader *r, setup *S, char *err, size_t errlen)
     }
     if (c.bad) { buf_free(&h2); return fail(err, errlen, "the setup header's entries are cut short"); }
     S->nd = cnt[8];
-    if ((uint64_t)S->nd * INNO_DE_SIZE != h2.n) { buf_free(&h2); return fail(err, errlen, "the data entries block is %zu bytes, not %u entries", h2.n, S->nd); }
+    if ((uint64_t)S->nd * V->desize != h2.n) { buf_free(&h2); return fail(err, errlen, "the data entries block is %zu bytes, not %u entries of %u", h2.n, S->nd, V->desize); }
     S->d = zalloc_n(S->nd, sizeof *S->d);
     if (!S->d) { buf_free(&h2); return fail(err, errlen, "out of memory"); }
     for (uint32_t i = 0; i < S->nd; i++) {
-        const uint8_t *q = h2.p + (size_t)i * INNO_DE_SIZE;
+        const uint8_t *q = h2.p + (size_t)i * V->desize;
         dentry *D = &S->d[i];
         D->first = le32(q); D->last = le32(q + 4); D->start = le32(q + 8);
         D->sub = le64(q + 12); D->size = le64(q + 20); D->csize = le64(q + 28);
