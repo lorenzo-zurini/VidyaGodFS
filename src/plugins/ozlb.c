@@ -1,4 +1,4 @@
-/* ozlb.c - the OZLB format plugin, version 1 (vgplugin.h): the "oZlB" compression of Naughty Dog's Jak II and Jak 3,
+/* ozlb.c - the OZLB format plugin, versions 1 and 2 (vgplugin.h): the "oZlB" compression of Naughty Dog's Jak II and Jak 3,
  * which wraps their DGO and CGO files (and is read back by OpenGOAL's decompress_dgo). Its content is the plain file,
  * which the DGO plugin lists. It reads no side inputs.
  *
@@ -30,11 +30,17 @@
  * container out from the index; an LZO1X chunk is made again whole when a read reaches it (one chunk cached).
  * Decode checks itself: the whole container is made again from the record and the decoded bytes and compared.
  *
+ * VERSION 2 ("VGOZLB2\0") keeps an LZO1X chunk as kind 3, LZM, instead when the LZ model makes it (lzmodel.h: what a
+ * predictor run over the chunk's decoded bytes, and the 48 KiB before them its matches reach, does not guess, a few
+ * percent of the ops) in fewer bytes than its ops: the OPS region then holds the model's body in the chunk's place, the
+ * index states its length. The rest is version 1's, which is unchanged.
+ *
  * Bounds: a decoded size of at most 1 GiB (OZLB_MAX) and of at most 300 times the file's size plus a chunk (OZLB_RATIO:
  * LZO1X makes at most about 255 bytes of one), a chunk's decoded bytes within it, matches within the bytes decoded so
  * far, at most 2^24 zero words before a chunk. Recognised: "oZlB" and a decoded size of 1 to OZLB_MAX bytes,
  * in a file of at least 12 bytes.
  */
+#include "lzmodel.h"
 #include "vgplugin.h"
 
 #include <stdarg.h>
@@ -48,8 +54,10 @@
 #define OZLB_RATIO 300u   /* LZO1X makes at most about 255 bytes of one (an extended length's zero byte) */
 #define REC_HDR 56u
 static const unsigned char MAGIC[8] = { 'V', 'G', 'O', 'Z', 'L', 'B', '1', 0 };
+static const unsigned char MAGIC2[8] = { 'V', 'G', 'O', 'Z', 'L', 'B', '2', 0 };
+#define HIST 49151u   /* the farthest an LZO1X match reaches: a chunk's history for the model */
 
-enum { K_LZO = 0, K_STORED = 1, K_RAW = 2 };
+enum { K_LZO = 0, K_STORED = 1, K_RAW = 2, K_LZM = 3 };
 
 static void seterr(char *err, size_t errlen, const char *fmt, ...)
 {
@@ -211,6 +219,7 @@ typedef struct ochunk {
 } ochunk;
 
 typedef struct olay {
+    int v2;
     uint64_t size, content_size, nchunks;
     ochunk *ch;
     uint64_t tail_at, tail_raw_at;
@@ -226,10 +235,11 @@ static int place(olay *L, uint64_t ops_base, uint64_t ops_len, uint64_t raw_base
     for (uint64_t k = 0; k < L->nchunks; ++k) {
         ochunk *q = &L->ch[k];
         int last = k + 1 == L->nchunks;
-        if (q->kind > K_RAW || q->zw > ZW_MAX || q->cs == 0 || q->cs > UINT32_MAX) return -1;
+        if (q->kind > (L->v2 ? K_LZM : K_RAW) || q->zw > ZW_MAX || q->cs == 0 || q->cs > UINT32_MAX) return -1;
         if (q->kind == K_STORED ? (q->cs < CHUNK_MAX || q->out_n != CHUNK_MAX || q->ops_n) : (q->cs >= CHUNK_MAX || q->out_n > CHUNK_MAX)) return -1;
-        if (q->kind != K_LZO && q->ops_n) return -1;
-        if (q->kind == K_LZO && q->ops_n > q->cs) return -1;
+        if (q->kind != K_LZO && q->kind != K_LZM && q->ops_n) return -1;
+        if ((q->kind == K_LZO || q->kind == K_LZM) && q->ops_n > q->cs) return -1;
+        if (q->kind == K_LZM && !q->ops_n) return -1;
         q->span_at = pos;
         q->body_at = pos + 4 * q->zw + 4;
         q->body_n = q->kind == K_STORED ? CHUNK_MAX : q->cs;
@@ -261,6 +271,7 @@ typedef struct oenc {
     olay L;
     int64_t cached;                 /* the chunk whose body is in body[] (-1: none) */
     unsigned char *body, *dec, *ops;
+    lzm_ctx *lzx;                   /* version 2: the model's buffers (dec then holds a chunk's history too) */
 } oenc;
 
 static void oenc_free(oenc *e)
@@ -270,6 +281,7 @@ static void oenc_free(oenc *e)
     free(e->body);
     free(e->dec);
     free(e->ops);
+    lzm_ctx_free(e->lzx);
     free(e);
 }
 
@@ -285,10 +297,11 @@ static int iv(const unsigned char *p, size_t n, size_t *i, uint64_t *v)
     return VG_ERR;
 }
 
-static oenc *load(const vg_reader *content, const vg_reader *record, char *err, size_t errlen)
+static oenc *load(const vg_reader *content, const vg_reader *record, const unsigned char *want_magic, char *err, size_t errlen)
 {
     unsigned char h[REC_HDR];
-    if (rd(record, 0, h, REC_HDR) != VG_OK || memcmp(h, MAGIC, 8) != 0) { seterr(err, errlen, "ozlb: not an OZLB record"); return NULL; }
+    if (rd(record, 0, h, REC_HDR) != VG_OK || (memcmp(h, want_magic, 8) != 0)) { seterr(err, errlen, "ozlb: not an OZLB record of this version"); return NULL; }
+    int v2 = want_magic[6] == '2';
     uint64_t size = rd64(h + 8), csize = rd64(h + 16), nch = rd64(h + 24), ilen = rd64(h + 32), olen = rd64(h + 40), rlen = rd64(h + 48);
     uint64_t avail = record->size - REC_HDR;
     if (csize > OZLB_MAX || nch > csize || nch > (1u << 26) || ilen > avail || olen > avail - ilen || rlen != avail - ilen - olen
@@ -299,10 +312,12 @@ static oenc *load(const vg_reader *content, const vg_reader *record, char *err, 
     if (e) {
         e->L.ch = calloc((size_t)nch + 1, sizeof *e->L.ch);
         e->body = malloc(CHUNK_MAX);
-        e->dec = malloc(CHUNK_MAX);
+        e->dec = malloc(CHUNK_MAX + HIST);
         e->ops = malloc(CHUNK_MAX);
+        if (v2) e->lzx = lzm_ctx_new();
     }
-    if (!e || !ix || !e->L.ch || !e->body || !e->dec || !e->ops) { seterr(err, errlen, "ozlb: out of memory"); free(ix); oenc_free(e); return NULL; }
+    if (!e || !ix || !e->L.ch || !e->body || !e->dec || !e->ops || (v2 && !e->lzx)) { seterr(err, errlen, "ozlb: out of memory"); free(ix); oenc_free(e); return NULL; }
+    e->L.v2 = v2;
     e->content = content;
     e->record = record;
     e->cached = -1;
@@ -316,7 +331,7 @@ static oenc *load(const vg_reader *content, const vg_reader *record, char *err, 
         uint64_t kind = 0, pr = 0;
         ok = iv(ix, (size_t)ilen, &i, &q->zw) == VG_OK && iv(ix, (size_t)ilen, &i, &q->cs) == VG_OK && iv(ix, (size_t)ilen, &i, &kind) == VG_OK
              && iv(ix, (size_t)ilen, &i, &q->out_n) == VG_OK && iv(ix, (size_t)ilen, &i, &q->ops_n) == VG_OK && iv(ix, (size_t)ilen, &i, &pr) == VG_OK
-             && kind <= K_RAW && pr <= 1;
+             && kind <= (uint64_t)(v2 ? K_LZM : K_RAW) && pr <= 1;
         q->kind = (uint8_t)kind;
         q->padraw = (uint8_t)pr;
     }
@@ -333,10 +348,16 @@ static int make_body(oenc *e, uint64_t k, char *err, size_t errlen)
 {
     if (e->cached == (int64_t)k) return VG_OK;
     const ochunk *q = &e->L.ch[k];
-    if (rd(e->content, q->content_at, e->dec, (size_t)q->out_n) != VG_OK) { seterr(err, errlen, "ozlb: its content does not read"); return VG_ERR; }
+    uint64_t hist = q->kind == K_LZM ? (q->content_at < HIST ? q->content_at : HIST) : 0;
+    if (rd(e->content, q->content_at - hist, e->dec, (size_t)(hist + q->out_n)) != VG_OK) { seterr(err, errlen, "ozlb: its content does not read"); return VG_ERR; }
     if (rd(e->record, q->ops_at, e->ops, (size_t)q->ops_n) != VG_OK) { seterr(err, errlen, "ozlb: its record does not read"); return VG_ERR; }
     e->cached = -1;
-    if (lz_build(e->ops, (size_t)q->ops_n, e->dec, q->out_n, e->body, (size_t)q->cs) != 0) { seterr(err, errlen, "ozlb: chunk %llu's ops do not make its stream", (unsigned long long)k); return VG_ERR; }
+    if (q->kind == K_LZM) {
+        char why[160];
+        if (lzm_build(e->lzx, LZM_LZO1X, e->ops, (size_t)q->ops_n, e->dec, hist, q->out_n, e->body, (size_t)q->cs, why, sizeof why)) {
+            seterr(err, errlen, "ozlb: chunk %llu's model does not make its stream (%s)", (unsigned long long)k, why); return VG_ERR;
+        }
+    } else if (lz_build(e->ops, (size_t)q->ops_n, e->dec, q->out_n, e->body, (size_t)q->cs) != 0) { seterr(err, errlen, "ozlb: chunk %llu's ops do not make its stream", (unsigned long long)k); return VG_ERR; }
     e->cached = (int64_t)k;
     return VG_OK;
 }
@@ -451,7 +472,7 @@ static int mem_read(void *ctx, uint64_t at, void *buf, size_t n) { memcpy(buf, (
 
 static int all_zero(const unsigned char *p, size_t n) { for (size_t i = 0; i < n; ++i) if (p[i]) return 0; return 1; }
 
-static int ozlb_decode(const vg_reader *c, vg_writer *content, vg_writer *record, char *err, size_t errlen)
+static int ozlb_decode_v(const vg_reader *c, int v2, vg_writer *content, vg_writer *record, char *err, size_t errlen)
 {
     unsigned char h[8];
     if (!ozlb_recognise(c) || c->read(c->ctx, 0, h, 8) != VG_OK) { seterr(err, errlen, "ozlb: not an oZlB file"); return VG_ERR; }
@@ -461,6 +482,10 @@ static int ozlb_decode(const vg_reader *c, vg_writer *content, vg_writer *record
     unsigned char *out = malloc((size_t)total), *body = malloc(CHUNK_MAX + 4), *chk = malloc(1u << 20), *want = malloc(1u << 20);
     vbuf ix = { 0 }, ops = { 0 }, raw = { 0 };
     oenc *e = NULL;
+    lzm_ctx *lzx = v2 ? lzm_ctx_new() : NULL;
+    lzm_memory mem;
+    memset(&mem, 0, sizeof mem);
+    if (v2 && !lzx) { seterr(err, errlen, "ozlb: out of memory"); goto done; }
     if (!out || !body || !chk || !want) { seterr(err, errlen, "ozlb: out of memory"); goto done; }
     uint64_t pos = 8, o = 0, nch = 0;
     while (o < total) {
@@ -492,7 +517,22 @@ static int ozlb_decode(const vg_reader *c, vg_writer *content, vg_writer *record
             size_t on = 0;
             if (lz_split(body, cs, out, o, o + lim, ops.p + before, &on, &made, &used, err, errlen) != 0) goto done;
             q.out_n = made;
-            if (used == cs) { q.kind = K_LZO; q.ops_n = on; ops.n = before + on; }
+            if (used == cs) {
+                q.kind = K_LZO;
+                q.ops_n = on;
+                if (v2) {
+                    /* the model's body in the ops' place, when it makes them in fewer bytes (the history: the 48 KiB before) */
+                    uint64_t hist = o < HIST ? o : HIST;
+                    unsigned char *mb = NULL;
+                    size_t nb = 0;
+                    char why[160];
+                    int m = lzm_make(lzx, LZM_LZO1X, ops.p + before, on, out + o - hist, hist, made, &mem, &mb, &nb, why, sizeof why);
+                    if (m < 0) { seterr(err, errlen, "ozlb: out of memory"); goto done; }
+                    if (m && nb < on) { memcpy(ops.p + before, mb, nb); q.kind = K_LZM; q.ops_n = nb; }
+                    free(mb);
+                }
+                ops.n = before + q.ops_n;
+            }
             else { q.kind = K_RAW; vb_put(&raw, body, cs); }
             pos += cs;
         }
@@ -530,7 +570,7 @@ static int ozlb_decode(const vg_reader *c, vg_writer *content, vg_writer *record
     if (ix.bad || ops.bad || raw.bad) { seterr(err, errlen, "ozlb: out of memory"); goto done; }
     vbuf rec = { 0 };
     unsigned char hd[REC_HDR];
-    memcpy(hd, MAGIC, 8);
+    memcpy(hd, v2 ? MAGIC2 : MAGIC, 8);
     wr64(hd + 8, size);
     wr64(hd + 16, total);
     wr64(hd + 24, nch);
@@ -544,7 +584,7 @@ static int ozlb_decode(const vg_reader *c, vg_writer *content, vg_writer *record
     if (rec.bad) { free(rec.p); seterr(err, errlen, "ozlb: out of memory"); goto done; }
     /* the check: the whole container made again by the encoder from this record and the decoded bytes */
     vg_reader cr = { out, total, mem_read }, rr = { rec.p, rec.n, mem_read };
-    e = load(&cr, &rr, err, errlen);
+    e = load(&cr, &rr, v2 ? MAGIC2 : MAGIC, err, errlen);
     int same = e != NULL;
     for (uint64_t p = 0; same && p < size;) {
         size_t m = size - p < (1u << 20) ? (size_t)(size - p) : (1u << 20);
@@ -558,6 +598,7 @@ static int ozlb_decode(const vg_reader *c, vg_writer *content, vg_writer *record
     if (same) rc = VG_OK;
 done:
     oenc_free(e);
+    lzm_ctx_free(lzx);
     free(out);
     free(body);
     free(chk);
@@ -568,19 +609,22 @@ done:
     return rc;
 }
 
-static uint64_t ozlb_encoded_size(const vg_reader *content, const vg_reader *record, char *err, size_t errlen)
+static int ozlb_decode(const vg_reader *c, vg_writer *content, vg_writer *record, char *err, size_t errlen) { return ozlb_decode_v(c, 0, content, record, err, errlen); }
+static int ozlb2_decode(const vg_reader *c, vg_writer *content, vg_writer *record, char *err, size_t errlen) { return ozlb_decode_v(c, 1, content, record, err, errlen); }
+
+static uint64_t encoded_size(const vg_reader *content, const vg_reader *record, const unsigned char *magic, char *err, size_t errlen)
 {
-    oenc *e = load(content, record, err, errlen);
+    oenc *e = load(content, record, magic, err, errlen);
     if (!e) return UINT64_MAX;
     uint64_t n = e->L.size;
     oenc_free(e);
     return n;
 }
 
-static void *ozlb_encoder_open(const vg_reader *content, const vg_reader *record, char *err, size_t errlen)
-{
-    return load(content, record, err, errlen);
-}
+static uint64_t ozlb_encoded_size(const vg_reader *content, const vg_reader *record, char *err, size_t errlen) { return encoded_size(content, record, MAGIC, err, errlen); }
+static uint64_t ozlb2_encoded_size(const vg_reader *content, const vg_reader *record, char *err, size_t errlen) { return encoded_size(content, record, MAGIC2, err, errlen); }
+static void *ozlb_encoder_open(const vg_reader *content, const vg_reader *record, char *err, size_t errlen) { return load(content, record, MAGIC, err, errlen); }
+static void *ozlb2_encoder_open(const vg_reader *content, const vg_reader *record, char *err, size_t errlen) { return load(content, record, MAGIC2, err, errlen); }
 
 static int ozlb_encode(void *h, uint64_t at, void *buf, size_t n, char *err, size_t errlen)
 {
@@ -599,6 +643,21 @@ const vg_plugin vg_plugin_ozlb = {
     ozlb_decode,
     ozlb_encoded_size,
     ozlb_encoder_open,
+    ozlb_encode,
+    ozlb_encoder_close,
+    0, NULL, NULL, NULL, NULL   /* no side inputs */
+};
+
+const vg_plugin vg_plugin_ozlb2 = {
+    VG_PLUGIN_ABI,
+    "OZLB",
+    2,
+    "Naughty Dog's oZlB compression (Jak II, Jak 3 DGO/CGO): the plain file as \"data\"; LZO1X by the LZ model, else its instructions",
+    ozlb_recognise,
+    ozlb_list,
+    ozlb2_decode,
+    ozlb2_encoded_size,
+    ozlb2_encoder_open,
     ozlb_encode,
     ozlb_encoder_close,
     0, NULL, NULL, NULL, NULL   /* no side inputs */

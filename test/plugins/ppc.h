@@ -217,6 +217,35 @@ static void fuzz_record(const char *label, const unsigned char *a, size_t n, int
     free(x); free(o); free(c.p); free(r.p);
 }
 
+/* The plugin's later version P2 over an archive P1 (the current P) decodes too: made again bit for bit (whole, in pieces,
+ * at random places), decode's message holding `want`, its record smaller than P1's by at least a factor `shrink`, each
+ * version refusing the other's record; then its records damaged (never a crash). P is P1 again after. */
+static inline void later_version(const char *label, const vg_plugin *P2, const unsigned char *a, size_t n, const char *want, double shrink)
+{
+    const vg_plugin *P1 = P;
+    uint64_t keep_rs = rs;   /* (the caller's random sequence goes on as without this) */
+    ptest_buf c1, r1, c2, r2;
+    char err[256] = "", stats[256] = "";
+    CHECK(do_decode(a, n, &c1, &r1, err) == VG_OK);
+    P = P2;
+    CHECK(round_trip(label, a, n, &c2, &r2, 80, stats));
+    if (want && !strstr(stats, want)) { CHECK(0); fprintf(stderr, "  %s: %s (wanted %s)\n", label, stats, want); }
+    CHECK(c2.n == c1.n && memcmp(c2.p, c1.p, c1.n) == 0);
+    CHECK((double)r2.n * shrink < (double)r1.n);
+    fprintf(stderr, "  %s: record %zu bytes (version %u: %zu)\n", label, r2.n, P1->version, r1.n);
+    ptest_mem cm, rm;
+    vg_reader cr = ptest_reader(&cm, c1.p, c1.n), rr = ptest_reader(&rm, r1.p, r1.n);
+    CHECK(do_size(&cr, &rr, err) == UINT64_MAX);
+    P = P1;
+    vg_reader cr2 = ptest_reader(&cm, c2.p, c2.n), rr2 = ptest_reader(&rm, r2.p, r2.n);
+    CHECK(do_size(&cr2, &rr2, err) == UINT64_MAX);
+    P = P2;
+    fuzz_record(label, a, n, 150);
+    P = P1;
+    rs = keep_rs;
+    free(c1.p); free(r1.p); free(c2.p); free(r2.p);
+}
+
 /* a real file given on the command line (with its side input, when the plugin reads one) */
 static void real_file(const char *path, const char *side)
 {

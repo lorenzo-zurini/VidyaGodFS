@@ -1,4 +1,4 @@
-/* test_dk2wad.c - the DK2WAD plugin, version 1: Dungeon Keeper 2 WADs made here, with stored files and RefPack files
+/* test_dk2wad.c - the DK2WAD plugin, versions 1 and 2 (version 2: the LZ model's bodies): Dungeon Keeper 2 WADs made here, with stored files and RefPack files
  * (from a small RefPack writer below using every opcode: literal runs, the 2-, 3- and 4-byte matches, the end with
  * literals), decode to their files and are made again bit for bit; a RefPack file costs the record only its opcodes;
  * a stream with bytes after its end is kept RAW; paths come from the name block ('\' separating folders, duplicates
@@ -141,6 +141,7 @@ static void case_dk2(void)
     make_dk2(&b, f, 9);
     for (int k = 0; k < 5; ++k) CHECK(rp_kinds[k] > 0);
     CHECK(ps_recognise(P, b.p, b.n) == 1);
+    ps_later_version(P, vg_plugin_find("DK2WAD", 2), "dk2 v2", b.p, b.n, 3.0);   /* version 2: RefPack by the LZ model */
     if (ps_round_trip(P, "dk2", b.p, b.n, &c, &rec, 80)) {
         listing L;
         char err[256] = "";

@@ -2,6 +2,7 @@
 #include "segs.h"
 
 #include "deflate.h"
+#include "lzmodel.h"
 #include "zfamily.h"
 
 #include <zlib.h>
@@ -559,7 +560,15 @@ struct vgsc_build {
     int nl_broken;                 /* a stream's window could not be followed: chained streams are kept RAW */
     nltree *nt;
     oktree *ot;
+    lzm_ctx *lzx;                  /* REFPACKM: the model's buffers (NULL: RefPack streams kept as REFPACK) */
+    lzm_memory lzmem;
 };
+
+int vgsc_model(vgsc_build *b)
+{
+    if (!b->lzx) b->lzx = lzm_ctx_new();
+    return b->lzx ? VG_OK : VG_ERR;
+}
 
 vgsc_build *vgsc_begin(const vg_reader *container, vg_writer *content, vg_writer *record, const char *who)
 {
@@ -588,6 +597,7 @@ void vgsc_free(vgsc_build *b)
     free(b->io);
     free(b->nt);
     free(b->ot);
+    lzm_ctx_free(b->lzx);
     if (b->zs) vgz_search_free(b->zs);
     free(b);
 }
@@ -850,11 +860,27 @@ int vgsc_refpack(vgsc_build *b, uint64_t at, uint64_t n, uint64_t dec_n, char *e
         rc = raw_stream(b, at, n, dec, made, dec_n, 0, err, errlen);
         goto done;
     }
+    uint32_t kind = VGSC_REFPACK;
+    unsigned char *body = NULL;
+    if (b->lzx) {
+        /* the model's body when it makes the stream again in fewer bytes than its opcodes */
+        size_t nb = 0;
+        char why[160];
+        int m = lzm_make(b->lzx, LZM_REFPACK, ops, ops_n, dec, 0, dec_n, &b->lzmem, &body, &nb, why, sizeof why);
+        if (m < 0) { seterr(err, errlen, "%s: out of memory", b->who); goto done; }
+        if (m && nb < ops_n && lzm_build(b->lzx, LZM_REFPACK, body, nb, dec, 0, dec_n, re, used, why, sizeof why) == 0 &&
+            memcmp(re, src, used) == 0) {
+            memcpy(ops, body, nb);
+            ops_n = nb;
+            kind = VGSC_REFPACKM;
+        }
+        free(body);
+    }
     if (b->rw.write(b->rw.ctx, ops, ops_n) != VG_OK || (dec_n && b->cw.write(b->cw.ctx, dec, (size_t)dec_n) != VG_OK)) {
         seterr(err, errlen, "%s: a writer failed", b->who);
         goto done;
     }
-    if (push(b, VGSC_REFPACK, used, dec_n, ops_n, 0, err, errlen) != VG_OK) goto done;
+    if (push(b, kind, used, dec_n, ops_n, 0, err, errlen) != VG_OK) goto done;
     rc = used < n ? vgsc_raw(b, at + used, n - used, err, errlen) : VG_OK;
 done:
     free(src);
@@ -989,7 +1015,7 @@ static int parse_table(const unsigned char *t, size_t tn, uint64_t ns, uint64_t 
         uint64_t f, n, cn, rn, used = 0;
         if (get_varint(t, tn, &i, &f) || get_varint(t, tn, &i, &n) || get_varint(t, tn, &i, &cn) || get_varint(t, tn, &i, &rn)) goto bad;
         unsigned kind = KIND(f);
-        if (f >= 64 || kind > VGSC_OLZSS) goto bad;
+        if (f >= 64 || kind > VGSC_REFPACKM) goto bad;
         if (kind == VGSC_ZLIB || kind == VGSC_UNIT) { if (get_varint(t, tn, &i, &used)) goto bad; }
         if ((f & (VGSC_CHAIN | F_WIN)) && kind != VGSC_NLZSS && kind != VGSC_RAW && kind != VGSC_COPY) goto bad;
         if ((f & VGSC_CHAIN) && !(f & F_WIN)) goto bad;
@@ -1000,6 +1026,7 @@ static int parse_table(const unsigned char *t, size_t tn, uint64_t ns, uint64_t 
         case VGSC_ZLIB: if (n < 6 || used != n - 6 || rn < 2) goto bad; break;
         case VGSC_UNIT: if (used > n || !rn) goto bad; break;
         case VGSC_REFPACK: if (rn > n || rn < 5 || n > VGSC_STREAM_MAX || cn > VGSC_STREAM_MAX) goto bad; break;
+        case VGSC_REFPACKM: if (rn > n || rn < 8 || n > VGSC_STREAM_MAX || cn > VGSC_STREAM_MAX) goto bad; break;
         case VGSC_NLZSS: case VGSC_OLZSS: if (rn || !n || n > VGSC_STREAM_MAX || cn > VGSC_STREAM_MAX) goto bad; break;
         }
         if ((n == 0 && !(kind == VGSC_RAW && cn)) || n > size - a || cn > csize - ca || rn > table_at - ra) goto bad;
@@ -1084,6 +1111,7 @@ typedef struct venc {
     unsigned char *io;
     nltree *nt;
     oktree *ot;
+    lzm_ctx *lzx;
 } venc;
 
 static int load_trailer(const vg_reader *content, const vg_reader *record, const unsigned char magic[8], const char *who,
@@ -1123,6 +1151,7 @@ void vgsc_close(void *h)
     free(e->io);
     free(e->nt);
     free(e->ot);
+    lzm_ctx_free(e->lzx);
     free(e);
 }
 
@@ -1205,6 +1234,15 @@ static int make_stream(venc *e, uint64_t k, char *err, size_t errlen)
         if (!ops) { seterr(err, errlen, "%s: out of memory", e->who); goto done; }
         if (rd(e->record, e->L.rat[k], ops, (size_t)s->rn) != VG_OK) { seterr(err, errlen, "%s: the record does not read", e->who); goto done; }
         if (rp_build(ops, (size_t)s->rn, dec, s->cn, e->sbuf, s->n) != 0) { seterr(err, errlen, "%s: the RefPack stream at %llu is not made again", e->who, (unsigned long long)e->L.at[k]); goto done; }
+    } else if (kind == VGSC_REFPACKM) {
+        char why[160];
+        ops = malloc((size_t)s->rn);
+        if (!ops || (!e->lzx && !(e->lzx = lzm_ctx_new()))) { seterr(err, errlen, "%s: out of memory", e->who); goto done; }
+        if (rd(e->record, e->L.rat[k], ops, (size_t)s->rn) != VG_OK) { seterr(err, errlen, "%s: the record does not read", e->who); goto done; }
+        if (lzm_build(e->lzx, LZM_REFPACK, ops, (size_t)s->rn, dec, 0, s->cn, e->sbuf, (size_t)s->n, why, sizeof why) != 0) {
+            seterr(err, errlen, "%s: the RefPack stream at %llu is not made again by its model (%s)", e->who, (unsigned long long)e->L.at[k], why);
+            goto done;
+        }
     } else if (kind == VGSC_NLZSS) {
         unsigned char win[NL_WS];
         if (window_before(e, k, win, err, errlen) != VG_OK) goto done;

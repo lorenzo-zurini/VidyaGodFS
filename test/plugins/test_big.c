@@ -1,4 +1,4 @@
-/* test_big.c - the BIG and REFPACK plugins, version 1: an EA BIGF made here (stored files, RefPack files from a small
+/* test_big.c - the BIG and REFPACK plugins, versions 1 and 2 (version 2: the LZ model's bodies): an EA BIGF made here (stored files, RefPack files from a small
  * RefPack writer below using every opcode, a RefPack file with bytes after its end, one stating another size, two files
  * sharing a range, alignment padding, "L253" after the entries) and a BIG4 with chunkzip (raw deflate, stored (kinds 0, 4) and
  * RefPack chunks, aligned) and chunkref files decode to their files and are made again bit for bit; RefPack costs the
@@ -170,6 +170,7 @@ static void case_bigf(void)
     CHECK(rp_kinds[0] && rp_kinds[1] && rp_kinds[2] && rp_kinds[4]);
     CHECK(ps_recognise(P, b.p, b.n) == 1 && ps_recognise(PR, b.p, b.n) == 0);
     CHECK(ps_round_trip(P, "bigf", b.p, b.n, &c, &rec, 80));
+    ps_later_version(P, vg_plugin_find("BIG", 2), "bigf v2", b.p, b.n, 1.3);   /* version 2: RefPack by the LZ model */
     listing L;
     char err[256] = "";
     CHECK(ps_list(P, b.p, b.n, &L, err) == VG_OK);
@@ -238,6 +239,7 @@ static void case_bigf(void)
     CHECK(ps_round_trip(PR, "refpack", s.p, s.n, &c, &rec, 60));
     CHECK(c.n == 50000 && memcmp(c.p, mix, 50000) == 0);
     CHECK(rec.n + 9000 < s.n);
+    ps_later_version(PR, vg_plugin_find("REFPACK", 2), "refpack v2", s.p, s.n, 4.0);
     CHECK(ps_list(PR, s.p, s.n, &L, err) == VG_OK && ps_member_is(&L, "data", c.p, mix, 50000));
     ps_free_listing(&L);
     ps_hostile_record(PR, &c, &rec, s.n, rec.n, 200);

@@ -1,4 +1,4 @@
-/* test_yaz0.c - the YAZ0 plugin, version 1: streams made here by a greedy encoder (2- and 3-byte matches, overlapping
+/* test_yaz0.c - the YAZ0 plugin, versions 1 and 2 (version 2: the ops as the LZ model's body): streams made here by a greedy encoder (2- and 3-byte matches, overlapping
  * copies, a last group cut short), one of literals only, one with padding after it and a Switch alignment word, an
  * empty one, a damaged one (kept RAW: still made again, zeros as its content): the member is the decoded bytes, the
  * record holds the ops (no literal byte), everything round-trips bit for bit; hostile files refused without a crash.
@@ -153,6 +153,29 @@ int main(int argc, char **argv)
         CHECK(r.n < sn);
         damaged_records(a.p, a.n, &c, &r, NULL);
         fuzz(a.p, a.n, NULL, 80);
+        /* version 2: the ops as the LZ model's body, the stream made again bit for bit; each version refuses the
+         * other's record */
+        {
+            const vg_plugin *P1 = P;
+            ptest_buf c2, r2;
+            P = vg_plugin_find("YAZ0", 2);
+            PMAGIC = "VGYAZ02";
+            CHECK(P != NULL && round_trip("greedy v2", a.p, a.n, NULL, &c2, &r2, 200));
+            vgs_stats s2 = rec_stats(&r2);
+            CHECK(s2.yaz0 == 1 && s2.yaz0_model == 1 && s2.raw == 0);
+            CHECK(c2.n == c.n && memcmp(c2.p, c.p, c.n) == 0);
+            CHECK(r2.n * 4 < r.n);
+            fprintf(stderr, "  version 2: record %zu bytes (version 1: %zu)\n", r2.n, r.n);
+            ptest_mem cm, rm;
+            vg_reader cr = ptest_reader(&cm, c.p, c.n), rr1 = ptest_reader(&rm, r.p, r.n);
+            CHECK(enc_size(&cr, &rr1, NULL, err) == UINT64_MAX);
+            damaged_records(a.p, a.n, &c2, &r2, NULL);
+            P = P1;
+            PMAGIC = "VGYAZ01";
+            vg_reader rr2 = ptest_reader(&rm, r2.p, r2.n);
+            CHECK(enc_size(&cr, &rr2, NULL, err) == UINT64_MAX);
+            free(c2.p); free(r2.p);
+        }
         free_listing(&l); free(c.p); free(r.p); free(a.p);
     }
     /* Nintendo's GameCube-era encoder: found, no ops kept (the record is the header and trailer), made again exactly */

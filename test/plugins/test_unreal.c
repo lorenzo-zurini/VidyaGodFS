@@ -1,4 +1,4 @@
-/* test_unreal.c - the Unreal plugins: UPKG and UECHUNK versions 1 and 2, AKPK version 1.
+/* test_unreal.c - the Unreal plugins: UPKG and UECHUNK versions 1, 2 and 3 (3: LZO blocks by the LZ model), AKPK version 1.
  *
  * UPKG: packages made here in each variant the plugin reads - Unreal Engine 1 (version 61: NUL-terminated names; 68),
  * OldUnreal 227 (an export flagged 0x100 with 4 more bytes), Unreal Engine 2 (128/29, a UTF-16 name), Vengeance (141/56
@@ -31,7 +31,7 @@
 #include <time.h>
 #include <unistd.h>
 
-static const vg_plugin *UP, *EC, *AK, *P, *UP1, *EC1, *UP2, *EC2;
+static const vg_plugin *UP, *EC, *AK, *P, *UP1, *EC1, *UP2, *EC2, *UP3, *EC3;
 static int VER = 1;   /* the version UP and EC are */
 
 static uint64_t rs = 0x9E3779B97F4A7C15ull;
@@ -145,7 +145,7 @@ static int getv(const unsigned char *p, size_t n, size_t *i, uint64_t *v)
     for (int s = 0; s < 64; s += 7) { if (*i >= n) return -1; unsigned b = p[(*i)++]; *v |= (uint64_t)(b & 0x7f) << s; if (!(b & 0x80)) return 0; }
     return -1;
 }
-typedef struct rstats { uint64_t raw, gapz, pieces, segs, fam, tok, vcopy, lzot, lzot_ops, lzot_n, rawseg; } rstats;
+typedef struct rstats { uint64_t raw, gapz, pieces, segs, fam, tok, vcopy, lzot, lzot_ops, lzot_n, rawseg, lzom, lzom_body; } rstats;
 static void record_stats(const ptest_buf *r, rstats *s)
 {
     memset(s, 0, sizeof *s);
@@ -172,6 +172,7 @@ static void record_stats(const ptest_buf *r, rstats *s)
         else if (kind == 1) { rat += n; s->rawseg += n; }
         else if (rat >= r->n) break;
         else if (kind == 3) { getv(p, ixn, &i, &x); getv(p, ixn, &i, &vn); getv(p, ixn, &i, &rn); s->lzot++; s->lzot_ops += rn; s->lzot_n += n; rat += rn; }
+        else if (kind == 4) { getv(p, ixn, &i, &x); getv(p, ixn, &i, &vn); getv(p, ixn, &i, &rn); s->lzom++; s->lzom_body += rn; s->lzot_n += n; rat += rn; }
         else {
             getv(p, ixn, &i, &x); getv(p, ixn, &i, &vn); getv(p, ixn, &i, &rn); getv(p, ixn, &i, &used);
             if (r->p[rat] == 2) s->fam++; else s->tok++;
@@ -893,6 +894,30 @@ static void test_lzot(void)
     CHECK(round_trip(f.p, f.n, &c1, &r1, err));
     CHECK(foreign_refused(EC2, &c1, &r1) && foreign_refused(EC1, &content, &record));
     free(content.p); free(record.p); free(c1.p); free(r1.p);
+
+    /* version 3 (UPKG 3, UECHUNK 3): the same blocks as the LZ model's bodies (LZOM), each a few percent of its ops; the
+     * same content; each of versions 2 and 3 refuses the other's record */
+    for (int which = 0; which < 2; ++which) {
+        const unsigned char *x = which ? f.p : a.p;
+        size_t xn = which ? f.n : a.n;
+        rstats s2, s3;
+        P = which ? EC2 : UP2;
+        CHECK(round_trip(x, xn, &c1, &r1, err));
+        record_stats(&r1, &s2);
+        P = which ? EC3 : UP3;
+        ok = round_trip(x, xn, &content, &record, err);
+        CHECK(ok);
+        if (!ok) fprintf(stderr, "  v3 %s: %s\n", which ? "texture cache" : "package", err);
+        record_stats(&record, &s3);
+        CHECK(c1.n == content.n && memcmp(c1.p, content.p, c1.n) == 0);
+        CHECK(s3.lzom > 0 && s3.lzom + s3.lzot == s2.lzot && s3.lzom_body * 3 < s2.lzot_ops && record.n < r1.n);
+        CHECK(foreign_refused(which ? EC3 : UP3, &c1, &r1) && foreign_refused(which ? EC2 : UP2, &content, &record));
+        fprintf(stderr, "  v3 every LZO1X kind, %s: record %zu (LZOM %llu, bodies %llu bytes; version 2: %zu, ops %llu)\n",
+                which ? "texture cache" : "package", record.n, (unsigned long long)s3.lzom, (unsigned long long)s3.lzom_body, r1.n,
+                (unsigned long long)s2.lzot_ops);
+        fuzz(x, xn, &record, &content, 60);
+        free(content.p); free(record.p); free(c1.p); free(r1.p);
+    }
     free(a.p);
     free(f.p);
 
@@ -1077,6 +1102,9 @@ int main(int argc, char **argv)
     EC1 = vg_plugin_find("UECHUNK", 1);
     UP2 = vg_plugin_find("UPKG", 2);
     EC2 = vg_plugin_find("UECHUNK", 2);
+    UP3 = vg_plugin_find("UPKG", 3);
+    EC3 = vg_plugin_find("UECHUNK", 3);
+    CHECK(UP3 && EC3);
     AK = vg_plugin_find("AKPK", 1);
     CHECK(UP1 && EC1 && UP2 && EC2 && AK);
     if (!UP1 || !EC1 || !UP2 || !EC2 || !AK) return PTEST_DONE();

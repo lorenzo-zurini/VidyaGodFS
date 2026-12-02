@@ -1,4 +1,4 @@
-/* test_vfs4a.c - the VFS4A plugin (src/plugins/vfs4a.c): 4A Games .vfs archives with their index as side input 1.
+/* test_vfs4a.c - the VFS4A plugin, versions 1 and 2 (src/plugins/vfs4a.c; version 2: QuickLZ chunks by the LZ model): 4A Games .vfs archives with their index as side input 1.
  * Synthetic archives of both kinds: Last Light Redux (.vfx; stored files, LZ4 blocks made by lz4 r117's stream, blocks
  * made by another LZ4 compressor kept as ops, duplicates, an empty file) and Metro 2033 (.vfi; QuickLZ level 3 chunks
  * whose matches reach into earlier chunks, stored chunks); damaged archives and indexes; then real ones given on the
@@ -322,6 +322,9 @@ static void case_2033(void)
     };
     built B = make_vfi(f, 5);
     expect(&B, f, 5, "2033", "1 stored, 0 lz4 r117 blocks, 0 LZ4 blocks by ops, 15 QuickLZ chunks by ops, 0 kept");
+    /* version 2: QuickLZ chunks by the LZ model, their history the file's chunks before (fetched at random places) */
+    use_side(&B);
+    later_version("2033 v2", vg_plugin_find("VFS4A", 2), B.arc.p, B.arc.n, "QuickLZ chunks by the model", 1.5);
     fuzz_archive("2033", B.arc.p, B.arc.n, 150);
     fuzz_record("2033", B.arc.p, B.arc.n, 200);
     /* a chunk that states more decoded bytes than its file's: refused */

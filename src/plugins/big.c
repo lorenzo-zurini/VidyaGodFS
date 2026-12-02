@@ -1,4 +1,4 @@
-/* big.c - the BIG format plugin, version 1 (vgplugin.h): Electronic Arts' BIG archives ("BIGF", "BIG4", "BIGH": FIFA,
+/* big.c - the BIG format plugin, versions 1 and 2 (vgplugin.h): Electronic Arts' BIG archives ("BIGF", "BIG4", "BIGH": FIFA,
  * Need for Speed, Command & Conquer, …), whose files are stored, RefPack-compressed, or EA's "chunkzip"/"chunkref"
  * files (FIFA 12: zlib or RefPack chunks). It reads no side inputs.
  *
@@ -25,6 +25,8 @@
  * (stored: its bytes), in archive order: a REFPACK piece decodes to its stated size, a CHUNKED piece to its decoded size.
  * MEMBERS: every file, its name read as a path (arcnames.h), two of one path "~2", "~3", …; a file of no bytes is an
  * empty member; every member VG_IN_CONTENT.
+ * VERSION 2 (magic "VGBIG2\0\0") keeps a RefPack stream (a piece's or a chunk's) as REFPACKM, the LZ model's body
+ * (lzmodel.h, a few percent of its opcodes), when it is smaller than its opcodes; version 1 is unchanged.
  * RECORD (segs.h, magic "VGBIG1\0\0"): the bytes outside the pieces RAW; a stored piece COPY; a RefPack piece REFPACK
  * (its opcodes; RAW with its decoded bytes in the content when its stream does not read exactly); a chunked piece's
  * heads and gaps RAW and each chunk UNIT (deflate: the zlib family or tokens), REFPACK or COPY. A stream that decodes to
@@ -43,6 +45,7 @@
 #include <string.h>
 
 static const unsigned char MAGIC[8] = { 'V', 'G', 'B', 'I', 'G', '1', 0, 0 };
+static const unsigned char MAGIC2[8] = { 'V', 'G', 'B', 'I', 'G', '2', 0, 0 };
 #define DIR_MAX (256u << 20)
 
 enum { K_STORED = 0, K_REFPACK = 1, K_CHUNKED = 2 };
@@ -218,13 +221,13 @@ static int chunked(vgsc_build *b, const vg_reader *c, const bpiece *q, char *err
     return vgsc_rest(b, q->at + pos, q->n - pos, left, err, errlen);
 }
 
-static int big_decode(const vg_reader *c, vg_writer *content, vg_writer *record, char *err, size_t errlen)
+static int big_decode_v(const vg_reader *c, int v2, vg_writer *content, vg_writer *record, char *err, size_t errlen)
 {
     barc a;
     if (bread(c, &a, 1, err, errlen) != 1) return VG_ERR;
     vgsc_build *b = vgsc_begin(c, content, record, "big");
     int rc = VG_ERR;
-    if (!b) { seterr(err, errlen, "big: out of memory"); goto done; }
+    if (!b || (v2 && vgsc_model(b) != VG_OK)) { seterr(err, errlen, "big: out of memory"); goto done; }
     uint64_t pos = 0;
     for (uint32_t i = 0; i < a.np; ++i) {
         const bpiece *q = &a.p[i];
@@ -237,11 +240,22 @@ static int big_decode(const vg_reader *c, vg_writer *content, vg_writer *record,
     }
     if (vgsc_raw(b, pos, c->size - pos, err, errlen) != VG_OK) goto done;
     if (vgsc_content_at(b) != a.content) { seterr(err, errlen, "big: the content is not the size its files state"); goto done; }
-    rc = vgsc_end(b, MAGIC, NULL, err, errlen);
+    rc = vgsc_end(b, v2 ? MAGIC2 : MAGIC, NULL, err, errlen);
 done:
     vgsc_free(b);
     bfree(&a);
     return rc;
+}
+
+static int big_decode(const vg_reader *c, vg_writer *content, vg_writer *record, char *err, size_t errlen) { return big_decode_v(c, 0, content, record, err, errlen); }
+static int big2_decode(const vg_reader *c, vg_writer *content, vg_writer *record, char *err, size_t errlen) { return big_decode_v(c, 1, content, record, err, errlen); }
+static uint64_t big2_encoded_size(const vg_reader *content, const vg_reader *record, char *err, size_t errlen)
+{
+    return vgsc_size(content, record, MAGIC2, "big", err, errlen);
+}
+static void *big2_encoder_open(const vg_reader *content, const vg_reader *record, char *err, size_t errlen)
+{
+    return vgsc_open(content, record, MAGIC2, "big", err, errlen);
 }
 
 static uint64_t big_encoded_size(const vg_reader *content, const vg_reader *record, char *err, size_t errlen)
@@ -264,6 +278,21 @@ const vg_plugin vg_plugin_big = {
     big_decode,
     big_encoded_size,
     big_encoder_open,
+    vgsc_read,
+    vgsc_close,
+    0, NULL, NULL, NULL, NULL   /* no side inputs */
+};
+
+const vg_plugin vg_plugin_big2 = {
+    VG_PLUGIN_ABI,
+    "BIG",
+    2,
+    "EA BIG archive (\"BIGF\", \"BIG4\", \"BIGH\": FIFA, Need for Speed), RefPack (by the LZ model) and chunkzip/chunkref files decoded",
+    big_recognise,
+    big_list,
+    big2_decode,
+    big2_encoded_size,
+    big2_encoder_open,
     vgsc_read,
     vgsc_close,
     0, NULL, NULL, NULL, NULL   /* no side inputs */

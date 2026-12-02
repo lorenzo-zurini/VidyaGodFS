@@ -1,4 +1,5 @@
-/* test_rfa.c - the RFA plugin (src/plugins/rfa.c): Refractor .rfa archives. Synthetic archives: files of one and of
+/* test_rfa.c - the RFA plugin, versions 1 and 2 (src/plugins/rfa.c): Refractor .rfa archives (version 2: the LZ model's
+ * bodies, lzmodel.h, made again bit for bit in a third of version 1's record at most). Synthetic archives: files of one and of
  * many LZO1X segments (made here by a plain greedy LZO1X writer: first literals, literal runs short and long, matches of
  * every length with 0 to 3 literals after them), a segment stored as it is, files sharing their bytes, an empty file, a
  * stored archive (flag 0); damaged archives and records; then real archives given on the command line. */
@@ -83,6 +84,8 @@ static void case_rfa(void)
     };
     ptest_buf a = make_rfa(f, 7, 1);
     check_all("rfa", &a, f, 7, "rfa: 13 LZO1X segments by ops, 1 segments stored, 0 files stored");
+    /* version 2: the LZ model's bodies */
+    later_version("rfa 2", vg_plugin_find("RFA", 2), a.p, a.n, "11 LZO1X segments by the model", 3.0);   /* (the 1- and 575-byte files: their ops are smaller) */
     fuzz_archive("rfa", a.p, a.n, 200);
     fuzz_record("rfa", a.p, a.n, 300);
     /* a segment that is not LZO1X and not stored: refused */

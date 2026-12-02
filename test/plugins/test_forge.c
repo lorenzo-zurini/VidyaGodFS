@@ -1,4 +1,4 @@
-/* test_forge.c - the FORGE plugin (src/plugins/forge.c): Ubisoft .forge version 25. Synthetic forges: a plain datafile,
+/* test_forge.c - the FORGE plugin, versions 1 and 2 (src/plugins/forge.c; version 2: LZO1X chunks by the LZ model): Ubisoft .forge version 25. Synthetic forges: a plain datafile,
  * datafiles of compressed sections (LZO1X chunks made here by a plain LZO1X writer, chunks stored as they are, a chunk
  * whose checksum is not its Adler-32), a forge without a name table; damaged forges and records; then real forges given
  * on the command line. */
@@ -118,6 +118,8 @@ static void case_forge(void)
     };
     ptest_buf a = make_forge(f, 4, 1, 1);
     expect("forge", &a, f, 4, 1, "forge: 1 plain datafiles, 12 LZO1X chunks by ops, 3 stored chunks, 1 checksums kept");
+    /* version 2: the LZ model's bodies (a chunk whose checksum is kept keeps it before its body) */
+    later_version("forge 2", vg_plugin_find("FORGE", 2), a.p, a.n, "12 LZO1X chunks by the model, 0 by ops, 3 stored chunks, 1 checksums kept", 3.0);
     fuzz_archive("forge", a.p, a.n, 200);
     fuzz_record("forge", a.p, a.n, 300);
     free(a.p);

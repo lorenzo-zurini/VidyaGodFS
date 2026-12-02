@@ -3,6 +3,7 @@
 
 #include "arcnames.h"
 #include "deflate.h"
+#include "lzmodel.h"
 #include "zfamily.h"
 
 #include <zlib.h>
@@ -16,7 +17,8 @@
 #define F_ADLER 16u
 #define F_GAPRAW 32u
 #define F_YFAM 64u
-#define F_ALL 127u
+#define F_YMOD 128u   /* a Yaz0 stream's ops as the LZ model's body (vgs_decode_m with lzmodel set) */
+#define F_ALL 255u
 #define INDEX_MAX (512ull << 20)
 #define CP_FIELDS 7
 
@@ -441,6 +443,7 @@ static int load_layout(const char *magic, const char *who, const vg_reader *reco
             if (q->used < 16 || q->used > q->n || q->unit_n > q->used - 16 || ((q->flags & F_YFAM) && q->unit_n)) { bad = 1; break; }
         }
         if ((q->flags & F_YFAM) && kind != VGS_YAZ0) { bad = 1; break; }
+        if ((q->flags & F_YMOD) && (kind != VGS_YAZ0 || (q->flags & F_YFAM) || q->unit_n < 8)) { bad = 1; break; }
         if (kind == VGS_ZLIB || kind == VGS_DEFLATE) {
             if (iv(ix, n, &i, &ncp) || ncp > (ix_n - i) / CP_FIELDS) { bad = 1; break; }
             for (uint64_t c = 0; c < ncp * CP_FIELDS; ++c) { uint64_t v; if (iv(ix, n, &i, &v)) { bad = 1; break; } }
@@ -510,6 +513,7 @@ typedef struct senc {
     uint32_t ad;
     unsigned char *yz;             /* a Yaz0 piece's stream, made whole */
     uint64_t yz_piece;
+    lzm_ctx *lzx;               /* F_YMOD: the model's buffers */
 } senc;
 
 void vgs_encoder_close(void *h)
@@ -519,6 +523,7 @@ void vgs_encoder_close(void *h)
     free_elayout(&e->L);
     vgu_cursor_free(e->cur);
     free(e->yz);
+    lzm_ctx_free(e->lzx);
     free(e);
 }
 
@@ -602,9 +607,16 @@ static int piece_read(senc *e, uint64_t i, uint64_t off, unsigned char *o, size_
             e->yz = NULL;
             unsigned char *hdr_ops = malloc((size_t)(16 + q->unit_n)), *d = malloc(dec ? (size_t)dec : 1), *s = malloc((size_t)q->used);
             int ok = hdr_ops && d && s && rd(e->record, q->body_at, hdr_ops, (size_t)(16 + q->unit_n)) == VG_OK &&
-                     rd(e->content, q->content_at, d, (size_t)dec) == VG_OK &&
-                     ((q->flags & F_YFAM) ? yaz0_nintendo(hdr_ops, d, (size_t)dec, s, (size_t)q->used, NULL) == q->used
-                                         : vgs_yaz0_rebuild(hdr_ops, hdr_ops + 16, (size_t)q->unit_n, d, (size_t)dec, s, (size_t)q->used) == VG_OK);
+                     rd(e->content, q->content_at, d, (size_t)dec) == VG_OK;
+            if (ok && (q->flags & F_YMOD)) {
+                char why[160];
+                ok = (e->lzx || (e->lzx = lzm_ctx_new())) &&
+                     lzm_build(e->lzx, LZM_YAZ0, hdr_ops + 16, (size_t)q->unit_n, d, 0, dec, s, (size_t)q->used, why, sizeof why) == 0 &&
+                     memcmp(s, hdr_ops, 16) == 0;
+            } else if (ok) {
+                ok = (q->flags & F_YFAM) ? yaz0_nintendo(hdr_ops, d, (size_t)dec, s, (size_t)q->used, NULL) == q->used
+                                         : vgs_yaz0_rebuild(hdr_ops, hdr_ops + 16, (size_t)q->unit_n, d, (size_t)dec, s, (size_t)q->used) == VG_OK;
+            }
             free(hdr_ops);
             free(d);
             if (!ok) { free(s); seterr(err, errlen, "%s: the Yaz0 stream at byte %llu is not made again", e->who, (unsigned long long)q->at); return VG_ERR; }
@@ -824,6 +836,15 @@ static int mspan_read(void *ctx, uint64_t at, void *buf, size_t n) { memcpy(buf,
 int vgs_decode(const vg_reader *c, const vgs_plan *plan, const char *magic, const char *who, vg_writer *content_out,
                vg_writer *record_out, vgs_stats *st_out, char *err, size_t errlen)
 {
+    return vgs_decode_m(c, plan, magic, who, 0, content_out, record_out, st_out, err, errlen);
+}
+
+int vgs_decode_m(const vg_reader *c, const vgs_plan *plan, const char *magic, const char *who, int lzmodel,
+                 vg_writer *content_out, vg_writer *record_out, vgs_stats *st_out, char *err, size_t errlen)
+{
+    lzm_ctx *lzx = NULL;
+    lzm_memory lzmem;
+    memset(&lzmem, 0, sizeof lzmem);
     vgs_stats st;
     memset(&st, 0, sizeof st);
     uint64_t budget = VGS_VERIFY_MAX;
@@ -923,6 +944,26 @@ int vgs_decode(const vg_reader *c, const vgs_plan *plan, const char *magic, cons
             int ok = n >= 16 && be32(ysrc + 4) == dn && vgs_yaz0_decode(ysrc, n, ydst, dn, yops, &opsn, &u) == VG_OK &&
                      vgs_yaz0_rebuild(ysrc, yops, opsn, ydst, dn, yre, u) == VG_OK && memcmp(yre, ysrc, u) == 0;
             if (ok && yaz0_nintendo(ysrc, ydst, dn, yre, u, ysrc) == u) { flags |= F_YFAM; opsn = 0; st.yaz0_family++; }
+            if (ok && lzmodel && opsn) {
+                /* the model's body in the ops' place when it makes the stream again in fewer bytes (its ops: the
+                 * header then these) */
+                unsigned char *mb = NULL, *o16 = malloc(opsn + 16);
+                size_t nb = 0;
+                char why[160];
+                if (!o16 || (!lzx && !(lzx = lzm_ctx_new()))) { free(o16); seterr(err, errlen, "%s: out of memory", who); goto done; }
+                memcpy(o16, ysrc, 16);
+                memcpy(o16 + 16, yops, opsn);
+                int m = lzm_make(lzx, LZM_YAZ0, o16, opsn + 16, ydst, 0, dn, &lzmem, &mb, &nb, why, sizeof why);
+                free(o16);
+                if (m < 0) { seterr(err, errlen, "%s: out of memory", who); goto done; }
+                if (m && nb < opsn && lzm_build(lzx, LZM_YAZ0, mb, nb, ydst, 0, dn, yre, u, why, sizeof why) == 0 && memcmp(yre, ysrc, u) == 0) {
+                    memcpy(yops, mb, nb);
+                    opsn = nb;
+                    flags |= F_YMOD;
+                    st.yaz0_model++;
+                }
+                free(mb);
+            }
             if (ok) {
                 st.yaz0++;
                 used = u;
@@ -1056,6 +1097,7 @@ int vgs_decode(const vg_reader *c, const vgs_plan *plan, const char *magic, cons
     if (st_out) *st_out = st;
     rc = VG_OK;
 done:
+    lzm_ctx_free(lzx);
     free(buf);
     free(ob);
     free(ysrc);
@@ -1168,6 +1210,17 @@ int vgs_decode_parsed(const vg_reader *c, const vgs_parse *P, const char *magic,
     return rc;
 }
 
+int vgs_decode_parsed_m(const vg_reader *c, const vgs_parse *P, const char *magic, const char *who, int lzmodel,
+                        vg_writer *content, vg_writer *record, vgs_stats *st, char *err, size_t errlen)
+{
+    if (P->oom) { seterr(err, errlen, "%s: out of memory", who); return VG_ERR; }
+    vgs_plan plan;
+    if (vgs_plan_make(P->p, P->np, c->size, &plan, NULL, who, err, errlen) != VG_OK) return VG_ERR;
+    int rc = vgs_decode_m(c, &plan, magic, who, lzmodel, content, record, st, err, errlen);
+    vgs_plan_free(&plan);
+    return rc;
+}
+
 size_t vgs_utf16_to_utf8(const unsigned char *s, size_t units, int be, char *out)
 {
     size_t o = 0;
@@ -1205,7 +1258,7 @@ int vgs_record_stats(const char *magic, const vg_reader *record, vgs_stats *st, 
         case VGS_DEFLATE:
             if (k == VGU_FAMILY) st->deflate_family++; else if (k == VGU_MODEL) st->deflate_model++; else st->deflate_tokens++;
             break;
-        case VGS_YAZ0: st->yaz0++; if (q->flags & F_YFAM) st->yaz0_family++; break;
+        case VGS_YAZ0: st->yaz0++; if (q->flags & F_YFAM) st->yaz0_family++; if (q->flags & F_YMOD) st->yaz0_model++; break;
         default: st->raw++; break;
         }
         if (kind != VGS_RAW && kind != VGS_STORED && q->pad) st->padded++;

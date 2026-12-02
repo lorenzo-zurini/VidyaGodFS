@@ -1,4 +1,4 @@
-/* unreal.c - the Unreal plugins: UPKG and UECHUNK versions 1 and 2, AKPK version 1. UPKG (Unreal Engine 1, 2, 2.5 and 3 packages: .u .utx .uax .usx .ukx
+/* unreal.c - the Unreal plugins: UPKG and UECHUNK versions 1, 2 and 3, AKPK version 1. UPKG (Unreal Engine 1, 2, 2.5 and 3 packages: .u .utx .uax .usx .ukx
  * .umx .unr .upk .xxx and the maps and packages of games that renamed them), UECHUNK (files that are UE3 compressed
  * chunks back to back: texture file caches .tfc, fully compressed packages) and AKPK (Audiokinetic Wwise sound packs,
  * .pck, and the localized packs UE3 games name after a language: Dishonored's .int .deu .fra …).
@@ -18,24 +18,30 @@
  *   UNIT   a deflate stream and the bytes after it in its range (zlib's Adler-32), as deflate.h's units: the zlib
  *          family's setting (zfamily.h) when zlib's deflate makes the stream again from its view bytes, its tokens
  *          otherwise. The zlib header before it is a RAW segment.
- *   LZOT   (version 2 only) an LZO1X block as its OPS: the stream with its literals taken out (lztok.h); the literals
+ *   LZOT   (version 2 and 3) an LZO1X block as its OPS: the stream with its literals taken out (lztok.h); the literals
  *          are its view bytes, so the block costs the record its instructions alone (no LZO compressor is needed).
+ *   LZOM   (version 3 only) an LZO1X block as the LZ model's body (lzmodel.h): its ops as a predictor run over its view
+ *          bytes does not guess them (a hash-slot match finder in the manner of LZO 1's lzo1x_1, which LZO Professional's
+ *          blocks follow closely), a few percent of the ops. A block the model does not make (or not smaller) is LZOT.
  * A container that is not compressed is its view (no segments).
  *
  * VERSIONS. UPKG 1 and UECHUNK 1 keep every LZO block RAW (whole); UPKG 2 and UECHUNK 2 keep an LZO block that is one
  * LZO1X stream as an LZOT segment (checked as it is made: its ops and view bytes make the block again), and RAW only a
- * block whose stream ends before the block does (bytes after its end marker, which version 1 refuses). Everything else
- * (what they read, list and the rest of the record) is the same. Version 1 is kept, unchanged, for its records.
+ * block whose stream ends before the block does (bytes after its end marker, which version 1 refuses). UPKG 3 and
+ * UECHUNK 3 keep such a block as an LZOM segment instead when the model makes it. Everything else (what they read, list
+ * and the rest of the record) is the same. Versions 1 and 2 are kept, unchanged, for their records.
  *
  * RECORD: the RAW region (every RAW segment's bytes and every unit, in file order), the gaps (zlib), the INDEX, then a
- * 64-byte trailer: a magic ("VGUPKG01", "VGUECH01", "VGAKPK01"; version 2: "VGUPKG02", "VGUECH02"), the container's size, the content's size, the RAW
+ * 64-byte trailer: a magic ("VGUPKG01", "VGUECH01", "VGAKPK01"; version 2: "VGUPKG02", "VGUECH02"; version 3: "VGUPKG03",
+ * "VGUECH03"), the container's size, the content's size, the RAW
  * region's size, the gaps' compressed size, where the index begins and its length, the view's size.
  * INDEX (varints): 1 when the container has segments else 0, the number of pieces, then per piece the distance from the
  * end of the one before (the first: from 0) and its length; with segments, their number and per segment its kind (0
- * VCOPY, 1 RAW, 2 UNIT, 3 LZOT) and length in the file, then VCOPY: its place in the view (zigzag, from the end of the
+ * VCOPY, 1 RAW, 2 UNIT, 3 LZOT, 4 LZOM) and length in the file, then VCOPY: its place in the view (zigzag, from the end of the
  * view range of the segment before); UNIT: the same, its view bytes' count, its record bytes' count and its stream's
  * length (the rest of its range is its tail); LZOT: its place in the view (as VCOPY), its view bytes' count and its ops'
- * count. A RAW segment's, a unit's and an LZOT segment's record bytes follow the ones before them.
+ * count; LZOM: the same, its body's count for its ops'. A RAW segment's, a unit's and an LZOT or LZOM segment's record
+ * bytes follow the ones before them.
  * The encoder reads the index and gaps alone: it never parses the container's format again. Decode checks itself: every
  * unit is checked by deflate.h as it is made, the record is read back as the encoder reads it and must give the same
  * layout, and every byte that is not a unit's is made again from content + record and compared.
@@ -90,6 +96,7 @@
  * exports or files, UE_MAX_NAMES names, UE_MAX_CHUNKS chunks and UE_MAX_BLOCK decoded bytes per block.
  */
 #include "deflate.h"
+#include "lzmodel.h"
 #include "lztok.h"
 #include "vgplugin.h"
 #include "zfamily.h"
@@ -119,8 +126,10 @@ static const unsigned char ECH_MAGIC[8] = { 'V', 'G', 'U', 'E', 'C', 'H', '0', '
 static const unsigned char AKP_MAGIC[8] = { 'V', 'G', 'A', 'K', 'P', 'K', '0', '1' };
 static const unsigned char PKG2_MAGIC[8] = { 'V', 'G', 'U', 'P', 'K', 'G', '0', '2' };
 static const unsigned char ECH2_MAGIC[8] = { 'V', 'G', 'U', 'E', 'C', 'H', '0', '2' };
-/* a version 2 record's magic (UPKG 2, UECHUNK 2): its index may hold LZOT segments */
-static int magic_v2(const unsigned char *m) { return m[7] == '2'; }
+static const unsigned char PKG3_MAGIC[8] = { 'V', 'G', 'U', 'P', 'K', 'G', '0', '3' };
+static const unsigned char ECH3_MAGIC[8] = { 'V', 'G', 'U', 'E', 'C', 'H', '0', '3' };
+/* a record's version by its magic: 2 (UPKG 2, UECHUNK 2) may hold LZOT segments, 3 also LZOM ones */
+static int magic_ver(const unsigned char *m) { return m[7] - '0'; }
 
 static void seterr(char *err, size_t errlen, const char *fmt, ...)
 {
@@ -622,12 +631,13 @@ static int lzo_decode(const unsigned char *src, size_t n, unsigned char *dst, si
 /* ---- the layout: pieces of the view, segments of the file --------------------------------------------------------- */
 
 typedef struct upiece { uint64_t at, n, content_at; } upiece;
-enum { S_VCOPY = 0, S_RAW = 1, S_UNIT = 2, S_LZOT = 3 };
+enum { S_VCOPY = 0, S_RAW = 1, S_UNIT = 2, S_LZOT = 3, S_LZOM = 4 };
 typedef struct useg {
     uint8_t kind;
     uint64_t file_at, n;        /* its bytes of the file */
     uint64_t v_at, v_n;         /* VCOPY: its view bytes (v_n = n); UNIT, LZOT: the stream's view bytes */
-    uint64_t rec_at, rec_n;     /* RAW: its bytes in the record (rec_n = n); UNIT: the unit; LZOT: the stream's ops */
+    uint64_t rec_at, rec_n;     /* RAW: its bytes in the record (rec_n = n); UNIT: the unit; LZOT: the stream's ops;
+                                   LZOM: the model's body */
     uint64_t used;              /* UNIT: its stream's bytes (n - used: its tail) */
 } useg;
 
@@ -734,7 +744,7 @@ static void ul_put_index(vbuf *b, const ulayout *L)
             vb_v(b, s->rec_n);
             vb_v(b, s->used);
             vend = s->v_at + s->v_n;
-        } else if (s->kind == S_LZOT) {
+        } else if (s->kind == S_LZOT || s->kind == S_LZOM) {
             vb_v(b, zz((int64_t)(s->v_at - vend)));
             vb_v(b, s->v_n);
             vb_v(b, s->rec_n);
@@ -806,7 +816,7 @@ static int ul_load(const vg_reader *record, const unsigned char *magic, const ch
             memset(s, 0, sizeof *s);
             GET(kind);
             GET(n);
-            if (kind > (magic_v2(magic) ? S_LZOT : S_UNIT) || n == 0 || n > L->file_size - fat) goto bad;
+            if (kind > (magic_ver(magic) >= 3 ? S_LZOM : magic_ver(magic) == 2 ? S_LZOT : S_UNIT) || n == 0 || n > L->file_size - fat) goto bad;
             s->kind = (uint8_t)kind;
             s->file_at = fat;
             s->n = n;
@@ -823,7 +833,7 @@ static int ul_load(const vg_reader *record, const unsigned char *magic, const ch
                 s->rec_at = rat;
                 s->rec_n = n;
                 rat += n;
-            } else if (kind == S_LZOT) {
+            } else if (kind == S_LZOT || kind == S_LZOM) {
                 uint64_t vn, rn;
                 GET(x);
                 GET(vn);
@@ -890,8 +900,10 @@ typedef struct uenc {
     vg_reader vr;               /* the view, for the units' cursor */
     vgu_cursor *cur;
     uint64_t cur_seg;
-    unsigned char *lz, *lz_dec, *lz_ops;   /* LZOT: the block made last (segment lz_seg), its view bytes, its ops */
+    unsigned char *lz, *lz_dec, *lz_ops;   /* LZOT, LZOM: the block made last (segment lz_seg), its view bytes, its ops
+                                              (LZOM: its body) */
     uint64_t lz_seg;
+    lzm_ctx *lzx;               /* LZOM: the model's buffers */
 } uenc;
 
 static int uenc_vread(void *ctx, uint64_t at, void *buf, size_t n)
@@ -927,6 +939,7 @@ static void uenc_close(void *h)
     free(e->lz);
     free(e->lz_dec);
     free(e->lz_ops);
+    lzm_ctx_free(e->lzx);
     free(e);
 }
 
@@ -978,7 +991,8 @@ static uenc *uenc_open(const vg_reader *content, const vg_reader *record, const 
     return e;
 }
 
-/* An LZOT segment's block made again: its ops (the record) with the literals its view bytes give back (lztok.h). */
+/* An LZOT segment's block made again: its ops (the record) with the literals its view bytes give back (lztok.h); an
+ * LZOM segment's: its ops from the model's body (the record) and its view bytes, then the same (lzmodel.h). */
 static int uenc_lzot(uenc *e, uint64_t i, char *err, size_t errlen)
 {
     const useg *s = &e->L.s[i];
@@ -986,7 +1000,10 @@ static int uenc_lzot(uenc *e, uint64_t i, char *err, size_t errlen)
     if (!e->lz) {   /* sized once, for the record's largest LZOT block (its ops are never longer than it) */
         uint64_t mn = 1, mv = 1;
         for (uint64_t k = 0; k < e->L.ns; ++k)
-            if (e->L.s[k].kind == S_LZOT) { if (e->L.s[k].n > mn) mn = e->L.s[k].n; if (e->L.s[k].v_n > mv) mv = e->L.s[k].v_n; }
+            if (e->L.s[k].kind == S_LZOT || e->L.s[k].kind == S_LZOM) {
+                if (e->L.s[k].n > mn) mn = e->L.s[k].n;
+                if (e->L.s[k].v_n > mv) mv = e->L.s[k].v_n;
+            }
         e->lz = malloc((size_t)mn);
         e->lz_ops = malloc((size_t)mn);
         e->lz_dec = malloc((size_t)mv);
@@ -994,7 +1011,14 @@ static int uenc_lzot(uenc *e, uint64_t i, char *err, size_t errlen)
     }
     if (uenc_vread(e, s->v_at, e->lz_dec, (size_t)s->v_n) != VG_OK) { seterr(err, errlen, "%s: the content does not read", e->who); return VG_ERR; }
     if (rd(e->record, s->rec_at, e->lz_ops, (size_t)s->rec_n) != VG_OK) { seterr(err, errlen, "%s: the record does not read", e->who); return VG_ERR; }
-    if (lzt_lzo1x_build(e->lz_ops, (size_t)s->rec_n, e->lz_dec, s->v_n, e->lz, (size_t)s->n) != 0) {
+    if (s->kind == S_LZOM) {
+        char why[160];
+        if (!e->lzx && !(e->lzx = lzm_ctx_new())) { seterr(err, errlen, "%s: out of memory", e->who); return VG_ERR; }
+        if (lzm_build(e->lzx, LZM_LZO1X, e->lz_ops, (size_t)s->rec_n, e->lz_dec, 0, s->v_n, e->lz, (size_t)s->n, why, sizeof why)) {
+            seterr(err, errlen, "%s: the LZO block at byte %llu is not made by its model (%s)", e->who, (unsigned long long)s->file_at, why);
+            return VG_ERR;
+        }
+    } else if (lzt_lzo1x_build(e->lz_ops, (size_t)s->rec_n, e->lz_dec, s->v_n, e->lz, (size_t)s->n) != 0) {
         seterr(err, errlen, "%s: the LZO block at byte %llu is not made by its ops", e->who, (unsigned long long)s->file_at); return VG_ERR;
     }
     e->lz_seg = i;
@@ -1021,7 +1045,7 @@ static int uenc_read(void *h, uint64_t at, void *buf, size_t n, char *err, size_
             if (uenc_vread(e, s->v_at + off, o, k) != VG_OK) { seterr(err, errlen, "%s: the content does not read", e->who); return VG_ERR; }
         } else if (s->kind == S_RAW) {
             if (rd(e->record, s->rec_at + off, o, k) != VG_OK) { seterr(err, errlen, "%s: the record does not read", e->who); return VG_ERR; }
-        } else if (s->kind == S_LZOT) {
+        } else if (s->kind == S_LZOT || s->kind == S_LZOM) {
             if (e->lz_seg != i && uenc_lzot(e, i, err, errlen) != VG_OK) return VG_ERR;
             memcpy(o, e->lz + off, k);
         } else {
@@ -1187,9 +1211,12 @@ typedef struct vbuild {
     vgz_search *zs;
     unsigned char *tmp;           /* a block's compressed bytes */
     size_t tmpcap;
-    int lzot;                     /* version 2: LZO blocks as their ops (LZOT segments) */
+    int lzot;                     /* version 2 and 3: LZO blocks as their ops (LZOT segments) */
+    int lzom;                     /* version 3: ... or the model's (LZOM segments) */
+    lzm_ctx *lzx;
+    lzm_memory lzmem;
     unsigned char *ops, *chk;     /* an LZO block's ops, and the block made again from them (tmpcap bytes each) */
-    uint64_t n_fam, n_tok, n_zraw, n_lzo, n_lzot;
+    uint64_t n_fam, n_tok, n_zraw, n_lzo, n_lzot, n_lzom;
 } vbuild;
 
 static void vbuild_free(vbuild *B)
@@ -1199,6 +1226,7 @@ static void vbuild_free(vbuild *B)
     free(B->tmp);
     free(B->ops);
     free(B->chk);
+    lzm_ctx_free(B->lzx);
     if (B->zs) vgz_search_free(B->zs);
     memset(B, 0, sizeof *B);
 }
@@ -1354,6 +1382,26 @@ static int block_lzo(vbuild *B, uint64_t at, uint64_t n, uint64_t v_at, uint64_t
         char why[160];
         if (lzt_lzo1x_split(B->tmp, (size_t)n, vp, 0, want, B->ops, &on, &made, &used, why, sizeof why) == 0 && made == want &&
             used == n && lzt_lzo1x_build(B->ops, on, vp, want, B->chk, (size_t)n) == 0 && memcmp(B->chk, B->tmp, (size_t)n) == 0) {
+            if (B->lzom) {
+                /* version 3: the model's body when it makes the block again and is smaller than its ops */
+                unsigned char *body = NULL;
+                size_t nb = 0;
+                if (!B->lzx && !(B->lzx = lzm_ctx_new())) { seterr(err, errlen, "%s: out of memory", B->who); return VG_ERR; }
+                int m = lzm_make(B->lzx, LZM_LZO1X, B->ops, on, vp, 0, want, &B->lzmem, &body, &nb, why, sizeof why);
+                if (m < 0) { seterr(err, errlen, "%s: out of memory", B->who); return VG_ERR; }
+                int ok = m && nb < on &&
+                         lzm_build(B->lzx, LZM_LZO1X, body, nb, vp, 0, want, B->chk, (size_t)n, why, sizeof why) == 0 &&
+                         memcmp(B->chk, B->tmp, (size_t)n) == 0;
+                if (ok) {
+                    useg s = { S_LZOM, at, n, v_at, want, rpos(B), nb, 0 };
+                    vb_put(&B->raw, body, nb);
+                    free(body);
+                    if (B->raw.oom || ul_seg(B->L, &s)) { seterr(err, errlen, "%s: out of memory", B->who); return VG_ERR; }
+                    B->n_lzom++;
+                    return VG_OK;
+                }
+                free(body);
+            }
             useg s = { S_LZOT, at, n, v_at, want, rpos(B), on, 0 };
             vb_put(&B->raw, B->ops, on);
             if (B->raw.oom || ul_seg(B->L, &s)) { seterr(err, errlen, "%s: out of memory", B->who); return VG_ERR; }
@@ -1794,7 +1842,7 @@ static int pk_none(const upkg *k, uint32_t i)
 }
 
 /* Everything list and decode share: the summary, the view, the tables, the pieces, the members. */
-static int pk_open(upkg *k, vbuild *B, ulayout *L, mlist *ml, const vg_reader *c, int decode, int lzot, vg_reader *vsrc, memr *vm,
+static int pk_open(upkg *k, vbuild *B, ulayout *L, mlist *ml, const vg_reader *c, int decode, int ver, vg_reader *vsrc, memr *vm,
                    char *err, size_t errlen)
 {
     memset(B, 0, sizeof *B);
@@ -1804,7 +1852,8 @@ static int pk_open(upkg *k, vbuild *B, ulayout *L, mlist *ml, const vg_reader *c
     B->who = "upkg";
     B->c = c;
     B->decode = decode;
-    B->lzot = lzot;
+    B->lzot = ver >= 2;
+    B->lzom = ver >= 3;
     B->L = L;
     if (k->coded) {
         if (decode && !(B->zs = vgz_search_new())) { seterr(err, errlen, "upkg: out of memory"); return VG_ERR; }
@@ -1872,7 +1921,7 @@ static int upkg_decode_v(const vg_reader *c, int v2, vg_writer *content, vg_writ
     vg_reader vs;
     memr vm;
     int rc = pk_open(&k, &B, &L, &ml, c, 1, v2, &vs, &vm, err, errlen);
-    if (rc == VG_OK) rc = ul_finish("upkg", v2 ? PKG2_MAGIC : PKG_MAGIC, &L, c, &vs, &B.raw, content, record, err, errlen);
+    if (rc == VG_OK) rc = ul_finish("upkg", v2 >= 3 ? PKG3_MAGIC : v2 ? PKG2_MAGIC : PKG_MAGIC, &L, c, &vs, &B.raw, content, record, err, errlen);
     mlist_free(&ml);
     ul_free(&L);
     vbuild_free(&B);
@@ -1891,8 +1940,18 @@ static void *upkg_encoder_open(const vg_reader *content, const vg_reader *record
     return uenc_open(content, record, PKG_MAGIC, "upkg", err, errlen);
 }
 
-static int upkg2_list(const vg_reader *c, vg_member_fn fn, void *user, char *err, size_t errlen) { return upkg_list_v(c, 1, fn, user, err, errlen); }
-static int upkg2_decode(const vg_reader *c, vg_writer *content, vg_writer *record, char *err, size_t errlen) { return upkg_decode_v(c, 1, content, record, err, errlen); }
+static int upkg2_list(const vg_reader *c, vg_member_fn fn, void *user, char *err, size_t errlen) { return upkg_list_v(c, 2, fn, user, err, errlen); }
+static int upkg2_decode(const vg_reader *c, vg_writer *content, vg_writer *record, char *err, size_t errlen) { return upkg_decode_v(c, 2, content, record, err, errlen); }
+static int upkg3_list(const vg_reader *c, vg_member_fn fn, void *user, char *err, size_t errlen) { return upkg_list_v(c, 3, fn, user, err, errlen); }
+static int upkg3_decode(const vg_reader *c, vg_writer *content, vg_writer *record, char *err, size_t errlen) { return upkg_decode_v(c, 3, content, record, err, errlen); }
+static uint64_t upkg3_encoded_size(const vg_reader *content, const vg_reader *record, char *err, size_t errlen)
+{
+    return uenc_size(content, record, PKG3_MAGIC, "upkg", err, errlen);
+}
+static void *upkg3_encoder_open(const vg_reader *content, const vg_reader *record, char *err, size_t errlen)
+{
+    return uenc_open(content, record, PKG3_MAGIC, "upkg", err, errlen);
+}
 static uint64_t upkg2_encoded_size(const vg_reader *content, const vg_reader *record, char *err, size_t errlen)
 {
     return uenc_size(content, record, PKG2_MAGIC, "upkg", err, errlen);
@@ -1913,6 +1972,13 @@ const vg_plugin vg_plugin_upkg2 = {
     VG_PLUGIN_ABI, "UPKG", 2,
     "Unreal Engine 1, 2, 2.5 (Vengeance: BioShock 1/2) and 3 (Dishonored, BioShock Infinite) package: its exports; LZO blocks as their ops",
     upkg_recognise, upkg2_list, upkg2_decode, upkg2_encoded_size, upkg2_encoder_open, uenc_read, uenc_close,
+    0, NULL, NULL, NULL, NULL
+};
+
+const vg_plugin vg_plugin_upkg3 = {
+    VG_PLUGIN_ABI, "UPKG", 3,
+    "Unreal Engine 1, 2, 2.5 (Vengeance: BioShock 1/2) and 3 (Dishonored, BioShock Infinite) package: its exports; LZO blocks by the LZ model, else their ops",
+    upkg_recognise, upkg3_list, upkg3_decode, upkg3_encoded_size, upkg3_encoder_open, uenc_read, uenc_close,
     0, NULL, NULL, NULL, NULL
 };
 
@@ -2040,7 +2106,7 @@ static int tailr_read(void *ctx, uint64_t at, void *buf, size_t n)
  * RAW bytes are the container's own, and the index is read back as the encoder reads it. */
 static int uechunk_decode_v(const vg_reader *c, int v2, vg_writer *content, vg_writer *record, char *err, size_t errlen)
 {
-    const unsigned char *magic = v2 ? ECH2_MAGIC : ECH_MAGIC;
+    const unsigned char *magic = v2 >= 3 ? ECH3_MAGIC : v2 ? ECH2_MAGIC : ECH_MAGIC;
     echunks E;
     vbuild B;
     ulayout L;
@@ -2052,7 +2118,8 @@ static int uechunk_decode_v(const vg_reader *c, int v2, vg_writer *content, vg_w
     B.who = "uechunk";
     B.c = c;
     B.decode = 1;
-    B.lzot = v2;
+    B.lzot = v2 >= 2;
+    B.lzom = v2 >= 3;
     B.L = &L;
     L.segmented = 1;
     urange *r = calloc((size_t)E.n, sizeof *r);
@@ -2111,7 +2178,16 @@ done:
 }
 
 static int uechunk_decode(const vg_reader *c, vg_writer *content, vg_writer *record, char *err, size_t errlen) { return uechunk_decode_v(c, 0, content, record, err, errlen); }
-static int uechunk2_decode(const vg_reader *c, vg_writer *content, vg_writer *record, char *err, size_t errlen) { return uechunk_decode_v(c, 1, content, record, err, errlen); }
+static int uechunk2_decode(const vg_reader *c, vg_writer *content, vg_writer *record, char *err, size_t errlen) { return uechunk_decode_v(c, 2, content, record, err, errlen); }
+static int uechunk3_decode(const vg_reader *c, vg_writer *content, vg_writer *record, char *err, size_t errlen) { return uechunk_decode_v(c, 3, content, record, err, errlen); }
+static uint64_t uechunk3_encoded_size(const vg_reader *content, const vg_reader *record, char *err, size_t errlen)
+{
+    return uenc_size(content, record, ECH3_MAGIC, "uechunk", err, errlen);
+}
+static void *uechunk3_encoder_open(const vg_reader *content, const vg_reader *record, char *err, size_t errlen)
+{
+    return uenc_open(content, record, ECH3_MAGIC, "uechunk", err, errlen);
+}
 static uint64_t uechunk2_encoded_size(const vg_reader *content, const vg_reader *record, char *err, size_t errlen)
 {
     return uenc_size(content, record, ECH2_MAGIC, "uechunk", err, errlen);
@@ -2141,6 +2217,13 @@ const vg_plugin vg_plugin_uechunk2 = {
     VG_PLUGIN_ABI, "UECHUNK", 2,
     "Unreal Engine 3 compressed chunks back to back (a texture file cache .tfc, a fully compressed package): each chunk; LZO blocks as their ops",
     uechunk_recognise, uechunk_list, uechunk2_decode, uechunk2_encoded_size, uechunk2_encoder_open, uenc_read, uenc_close,
+    0, NULL, NULL, NULL, NULL
+};
+
+const vg_plugin vg_plugin_uechunk3 = {
+    VG_PLUGIN_ABI, "UECHUNK", 3,
+    "Unreal Engine 3 compressed chunks back to back (a texture file cache .tfc, a fully compressed package): each chunk; LZO blocks by the LZ model, else their ops",
+    uechunk_recognise, uechunk_list, uechunk3_decode, uechunk3_encoded_size, uechunk3_encoder_open, uenc_read, uenc_close,
     0, NULL, NULL, NULL, NULL
 };
 

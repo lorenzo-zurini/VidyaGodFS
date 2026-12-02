@@ -1,4 +1,4 @@
-/* rfa.c - the RFA format plugin, version 1 (vgplugin.h): the .rfa archives of DICE's Refractor engine (Battlefield
+/* rfa.c - the RFA format plugin, versions 1 and 2 (vgplugin.h): the .rfa archives of DICE's Refractor engine (Battlefield
  * 1942 and its expansions, Battlefield Vietnam). Segments, record and listing: segrec.h. It reads no side inputs.
  *
  * THE FORMAT. The directory's offset (32-bit), a flag word (1: the files are compressed, 0: stored), then the files' data
@@ -14,9 +14,13 @@
  * SEGMENTS: a stored file is SR_STORED; a compressed file's table is RAW and each LZO1X segment is of kind LZO: its ops
  * (lztok.h: no LZO compressor is needed, none is vendored: LZO is GPL). A segment that is not an LZO1X stream decoding to
  * its stated size is SR_STORED when its sizes are equal (stored as it is), else the archive is refused.
+ * VERSION 2 keeps an LZO1X segment as kind LZM instead: the LZ model's body (lzmodel.h: what a predictor run over the
+ * segment's decoded bytes does not guess, a few percent of the ops), its ops when the model does not make it or they
+ * are smaller (kind LZO). Its trailer's magic is VGRFARC2; each version refuses the other's records, and version 1 is unchanged.
  *
  * Bounds: a directory of at most 256 MiB, a segment of at most 1 MiB stored and decoded.
  */
+#include "lzmodel.h"
 #include "lztok.h"
 #include "segrec.h"
 #include "vgplugin.h"
@@ -26,7 +30,7 @@
 
 #define DIR_MAX (256u << 20)
 #define SEG_MAX (1u << 20)
-enum { K_LZO = SR_CODED };
+enum { K_LZO = SR_CODED, K_LZM = SR_CODED + 1 };
 
 static uint32_t rd32(const unsigned char *p) { return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24; }
 
@@ -140,19 +144,41 @@ bad:
 
 static int g_check(const sr_seg *s, char *err, size_t errlen)
 {
-    if (s->kind != K_LZO || s->arg != 0 || s->r_n > s->n || s->n > SEG_MAX || s->c_n > SEG_MAX) { sr_seterr(err, errlen, "rfa: a segment's sizes do not fit its kind"); return VG_ERR; }
+    if ((s->kind != K_LZO && s->kind != K_LZM) || s->arg != 0 || s->r_n > s->n || s->n > SEG_MAX || s->c_n > SEG_MAX) {
+        sr_seterr(err, errlen, "rfa: a segment's sizes do not fit its kind");
+        return VG_ERR;
+    }
     return VG_OK;
 }
 
 static int gen(void *state, sr_src *src, uint64_t i, const sr_seg *s, const unsigned char *content, const unsigned char *rec,
                unsigned char *out, char *err, size_t errlen)
 {
-    (void)state; (void)src; (void)i;
+    (void)src; (void)i;
+    if (s->kind == K_LZM) {
+        char e2[160];
+        if (lzm_build(state, LZM_LZO1X, rec, (size_t)s->r_n, content, 0, s->c_n, out, (size_t)s->n, e2, sizeof e2)) {
+            sr_seterr(err, errlen, "rfa: an LZO1X segment's model does not make it (%s)", e2);
+            return VG_ERR;
+        }
+        return VG_OK;
+    }
     if (lzt_lzo1x_build(rec, (size_t)s->r_n, content, s->c_n, out, (size_t)s->n)) { sr_seterr(err, errlen, "rfa: an LZO1X segment's ops do not make it"); return VG_ERR; }
     return VG_OK;
 }
 
+static void *g_new(const unsigned char *head, size_t head_n, char *err, size_t errlen)
+{
+    (void)head; (void)head_n;
+    lzm_ctx *x = lzm_ctx_new();
+    if (!x) sr_seterr(err, errlen, "rfa: out of memory");
+    return x;
+}
+
+static void g_free(void *state) { lzm_ctx_free(state); }
+
 static const sr_plugin SP = { "rfa", { 'V', 'G', 'R', 'F', 'A', 'R', 'C', '1' }, 1, gen, NULL, NULL, g_check };
+static const sr_plugin SP2 = { "rfa", { 'V', 'G', 'R', 'F', 'A', 'R', 'C', '2' }, 2, gen, g_new, g_free, g_check };
 
 /* ---- the calls ------------------------------------------------------------------------------------------------------- */
 
@@ -190,15 +216,17 @@ done:
     return rc;
 }
 
-static int rfa_decode(const vg_reader *c, vg_writer *content, vg_writer *record, char *err, size_t errlen)
+static int rfa_decode_v(const vg_reader *c, int v2, vg_writer *content, vg_writer *record, char *err, size_t errlen)
 {
     rarc a;
     if (ropen(&a, c, err, errlen) != VG_OK) return VG_ERR;
     int rc = VG_ERR;
-    uint64_t nlzo = 0, nraw = 0, nstored = 0;
+    uint64_t nlzo = 0, nlzm = 0, nraw = 0, nstored = 0, mbytes = 0;
     unsigned char *src = NULL, *dec = NULL, *ops = NULL;
     size_t cap = 0;
-    sr_build *b = sr_build_new(&SP, content, record, NULL, 0, err, errlen);
+    lzm_memory mem;
+    memset(&mem, 0, sizeof mem);
+    sr_build *b = sr_build_new(v2 ? &SP2 : &SP, content, record, NULL, 0, err, errlen);
     if (!b) goto done;
     dec = malloc(SEG_MAX);
     ops = malloc(SEG_MAX);
@@ -236,13 +264,27 @@ static int rfa_decode(const vg_reader *c, vg_writer *content, vg_writer *record,
             char e2[256];
             int lzo = lzt_lzo1x_split(src + at, (size_t)scs, dec, 0, sus, ops, &on, &got, &used, e2, sizeof e2) == 0 && got == sus && used == scs;
             int r = 0;
-            if (lzo) {
-                r = sr_check(b, sr_build_count(b), K_LZO, 0, src + at, scs, dec, sus, ops, on, err, errlen);
+            if (lzo && v2) {
+                /* the model's body, when it makes the ops (checked again as the segment) */
+                unsigned char *body = NULL;
+                size_t nb = 0;
+                int m = lzm_make(sr_build_state(b), LZM_LZO1X, ops, on, dec, 0, sus, &mem, &body, &nb, e2, sizeof e2);
+                if (m < 0) { sr_seterr(err, errlen, "rfa: out of memory"); goto done; }
+                if (m && nb < on) {
+                    r = sr_check(b, sr_build_count(b), K_LZM, 0, src + at, scs, dec, sus, body, nb, err, errlen);
+                    if (r > 0 && sr_put(b, K_LZM, 0, scs, dec, sus, body, nb, err, errlen) != VG_OK) r = -1;
+                    if (r > 0) { ++nlzm; mbytes += nb; }
+                }
+                free(body);
                 if (r < 0) goto done;
             }
+            if (lzo && !r) {
+                r = sr_check(b, sr_build_count(b), K_LZO, 0, src + at, scs, dec, sus, ops, on, err, errlen);
+                if (r < 0) goto done;
+                if (r && sr_put(b, K_LZO, 0, scs, dec, sus, ops, on, err, errlen) != VG_OK) goto done;
+                if (r) ++nlzo;
+            }
             if (r) {
-                if (sr_put(b, K_LZO, 0, scs, dec, sus, ops, on, err, errlen) != VG_OK) goto done;
-                ++nlzo;
             } else if (scs == sus) {
                 if (sr_stored(b, c, q->off + at, scs, err, errlen) != VG_OK) goto done;
                 ++nraw;
@@ -256,7 +298,11 @@ static int rfa_decode(const vg_reader *c, vg_writer *content, vg_writer *record,
     }
     if (sr_raw(b, c, pos, c->size - pos, err, errlen) != VG_OK) goto done;
     rc = sr_finish(b, c->size, err, errlen);
-    if (rc == VG_OK)
+    if (rc == VG_OK && v2)
+        sr_seterr(err, errlen, "rfa: %llu LZO1X segments by the model (%llu bytes), %llu by ops, %llu segments stored, %llu files stored",
+                  (unsigned long long)nlzm, (unsigned long long)mbytes, (unsigned long long)nlzo, (unsigned long long)nraw,
+                  (unsigned long long)nstored);
+    else if (rc == VG_OK)
         sr_seterr(err, errlen, "rfa: %llu LZO1X segments by ops, %llu segments stored, %llu files stored", (unsigned long long)nlzo,
                   (unsigned long long)nraw, (unsigned long long)nstored);
 done:
@@ -266,8 +312,12 @@ done:
     return rc;
 }
 
+static int rfa_decode(const vg_reader *c, vg_writer *content, vg_writer *record, char *err, size_t errlen) { return rfa_decode_v(c, 0, content, record, err, errlen); }
+static int rfa2_decode(const vg_reader *c, vg_writer *content, vg_writer *record, char *err, size_t errlen) { return rfa_decode_v(c, 1, content, record, err, errlen); }
 static uint64_t rfa_encoded_size(const vg_reader *content, const vg_reader *record, char *err, size_t errlen) { return sr_encoded_size(&SP, content, record, err, errlen); }
 static void *rfa_encoder_open(const vg_reader *content, const vg_reader *record, char *err, size_t errlen) { return sr_enc_open(&SP, content, record, err, errlen); }
+static uint64_t rfa2_encoded_size(const vg_reader *content, const vg_reader *record, char *err, size_t errlen) { return sr_encoded_size(&SP2, content, record, err, errlen); }
+static void *rfa2_encoder_open(const vg_reader *content, const vg_reader *record, char *err, size_t errlen) { return sr_enc_open(&SP2, content, record, err, errlen); }
 static int rfa_encode(void *e, uint64_t at, void *buf, size_t n, char *err, size_t errlen) { return sr_enc_read(e, at, buf, n, err, errlen); }
 static void rfa_encoder_close(void *e) { sr_enc_close(e); }
 
@@ -275,5 +325,12 @@ const vg_plugin vg_plugin_rfa = {
     VG_PLUGIN_ABI, "RFA", 1,
     "Refractor archive (Battlefield 1942, Vietnam): LZO1X segments kept as their ops (no LZO compressor: GPL)",
     rfa_recognise, rfa_list, rfa_decode, rfa_encoded_size, rfa_encoder_open, rfa_encode, rfa_encoder_close,
+    0, NULL, NULL, NULL, NULL   /* no side inputs */
+};
+
+const vg_plugin vg_plugin_rfa2 = {
+    VG_PLUGIN_ABI, "RFA", 2,
+    "Refractor archive (Battlefield 1942, Vietnam): LZO1X segments by the LZ model (lzmodel.h), else their ops",
+    rfa_recognise, rfa_list, rfa2_decode, rfa2_encoded_size, rfa2_encoder_open, rfa_encode, rfa_encoder_close,
     0, NULL, NULL, NULL, NULL   /* no side inputs */
 };

@@ -1,4 +1,4 @@
-/* test_ozlb.c - the OZLB plugin, version 1: oZlB files made here (LZO1X chunks from a small LZO1X writer below that
+/* test_ozlb.c - the OZLB plugin, versions 1 and 2 (version 2: the LZ model's bodies): oZlB files made here (LZO1X chunks from a small LZO1X writer below that
  * uses every instruction kind: the first byte's literals, literal runs short and extended, the two- and three-byte
  * matches after literals, 64-255, 32-63 and 16-31 matches with extended lengths and distances past 16 KiB, matches
  * reaching into the chunk before; stored chunks, one of them with a size above 0x8000; zero words before a chunk;
@@ -185,6 +185,7 @@ static void case_plain(void)
     ptest_buf b, c, r;
     make_ozlb(&b, d, n, NULL, 0, 228000, 0);
     CHECK(ps_recognise(P, b.p, b.n) == 1);
+    ps_later_version(P, vg_plugin_find("OZLB", 2), "plain v2", b.p, b.n, 3.0);
     if (ps_round_trip(P, "plain", b.p, b.n, &c, &r, 80)) {
         CHECK(c.n == n && memcmp(c.p, d, n) == 0);
         listing L;
@@ -222,6 +223,7 @@ static void case_kinds(void)
     memset(made_kinds, 0, sizeof made_kinds);
     make_ozlb(&b, d, n, o, 1, 101, 1);
     for (int k = 0; k < I_KINDS; ++k) { CHECK(made_kinds[k] > 0); if (!made_kinds[k]) fprintf(stderr, "  the writer made no instruction of kind %d\n", k); }
+    ps_later_version(P, vg_plugin_find("OZLB", 2), "every kind v2", b.p, b.n, 1.2);   /* version 2: LZO1X by the LZ model */
     if (ps_round_trip(P, "every kind", b.p, b.n, &c, &r, 120)) {
         CHECK(c.n == n && memcmp(c.p, d, n) == 0);
         uint64_t nch, ops, raw;

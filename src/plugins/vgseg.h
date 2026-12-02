@@ -40,7 +40,7 @@
  *   compressed and its own size, the number of pieces, the final gap's length and 8 bytes of zeros.
  *   INDEX, per piece: its flags (bits 0-3 the kind as kept: 0 stored, 1 zlib, 2 deflate, 3 Yaz0, 15 RAW; 16 the bytes
  *   after a zlib stream begin with its Adler-32; 32 its gap is raw in the record; 64 a Yaz0 stream made by Nintendo's
- *   GameCube-era encoder), the gap's length, its size in the
+ *   GameCube-era encoder; 128 a Yaz0 stream whose ops are the LZ model's body, lzmodel.h), the gap's length, its size in the
  *   container, its decoded size, the zeros after its decoded bytes, its stream's bytes, its unit's (ops') record bytes,
  *   then (zlib and deflate) the number of its token unit's checkpoints and each one's fields (deflate.h). Then a final
  *   flag (32: the final gap is raw).
@@ -91,6 +91,7 @@ void vgs_plan_free(vgs_plan *plan);
 typedef struct vgs_stats {
     uint64_t pieces, stored, zfamily, ztokens, deflate_family, deflate_tokens, yaz0, yaz0_family, raw, padded;
     uint64_t zmodel, deflate_model;   /* zlib and deflate pieces whose stream is a model unit (dmodel.h) */
+    uint64_t yaz0_model;        /* Yaz0 pieces whose ops are the LZ model's body (lzmodel.h) */
     uint64_t gaps_raw;          /* gaps kept raw in the record (past VGS_LIT_MAX) */
     uint64_t adler_implied;     /* zlib pieces whose Adler-32 costs nothing */
     int verified_whole;         /* decode made the whole container again and compared it */
@@ -100,6 +101,10 @@ typedef struct vgs_stats {
  * may be NULL. Refused unless every check passes (see above). */
 int vgs_decode(const vg_reader *c, const vgs_plan *plan, const char *magic, const char *who, vg_writer *content,
                vg_writer *record, vgs_stats *st, char *err, size_t errlen);
+/* The same, a Yaz0 stream's ops kept as the LZ model's body (lzmodel.h; flag 128) when lzmodel is set and the body is
+ * smaller than them: a plugin's later version, whose record's magic is its own (the readers read the flag always). */
+int vgs_decode_m(const vg_reader *c, const vgs_plan *plan, const char *magic, const char *who, int lzmodel,
+                 vg_writer *content, vg_writer *record, vgs_stats *st, char *err, size_t errlen);
 
 /* What a record holds (for tests and reports): its pieces by kind as kept. VG_OK or VG_ERR. */
 int vgs_record_stats(const char *magic, const vg_reader *record, vgs_stats *st, char *err, size_t errlen);
@@ -139,6 +144,8 @@ int vgs_list_parsed(const vgs_parse *P, uint64_t container_size, unsigned arcfla
                     char *err, size_t errlen);
 int vgs_decode_parsed(const vg_reader *c, const vgs_parse *P, const char *magic, const char *who, vg_writer *content,
                       vg_writer *record, vgs_stats *st, char *err, size_t errlen);
+int vgs_decode_parsed_m(const vg_reader *c, const vgs_parse *P, const char *magic, const char *who, int lzmodel,
+                        vg_writer *content, vg_writer *record, vgs_stats *st, char *err, size_t errlen);
 
 /* UTF-16 code units (little- or big-endian) as UTF-8 into out (room: 3 bytes per unit); its length. An unpaired
  * surrogate becomes U+FFFD. */

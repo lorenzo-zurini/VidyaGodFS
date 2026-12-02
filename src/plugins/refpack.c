@@ -1,4 +1,4 @@
-/* refpack.c - the REFPACK format plugin, version 1 (vgplugin.h): a file that is one EA RefPack stream (FIFA 2005's
+/* refpack.c - the REFPACK format plugin, versions 1 and 2 (vgplugin.h): a file that is one EA RefPack stream (FIFA 2005's
  * compressed .big files, and EA's other RefPack-wrapped files). Its content is the decoded file. It reads no side
  * inputs.
  *
@@ -11,6 +11,9 @@
  * the bytes after its end RAW; a stream that does not decode to exactly its stated size is RAW, its decoded bytes cut
  * or filled with zeros.
  *
+ * VERSION 2 (magic "VGRFPK2\0") keeps the stream as REFPACKM instead: the LZ model's body (lzmodel.h), a few percent of
+ * the opcodes, when it is smaller than them; version 1 is unchanged.
+ *
  * Recognised: a RefPack head that states a decoded size from the file's size minus 1/64 (RefPack makes at most 113
  * bytes of 112) to 260 times it, of at most 256 MiB, whose first opcode gives literals first.
  */
@@ -22,6 +25,7 @@
 #include <string.h>
 
 static const unsigned char MAGIC[8] = { 'V', 'G', 'R', 'F', 'P', 'K', '1', 0 };
+static const unsigned char MAGIC2[8] = { 'V', 'G', 'R', 'F', 'P', 'K', '2', 0 };
 
 static void seterr(char *err, size_t errlen, const char *fmt, ...)
 {
@@ -61,16 +65,27 @@ static int refpack_list(const vg_reader *c, vg_member_fn fn, void *user, char *e
     return VG_OK;
 }
 
-static int refpack_decode(const vg_reader *c, vg_writer *content, vg_writer *record, char *err, size_t errlen)
+static int decode_v(const vg_reader *c, int v2, vg_writer *content, vg_writer *record, char *err, size_t errlen)
 {
     uint64_t dec;
     if (!head(c, &dec)) { seterr(err, errlen, "refpack: not a RefPack stream"); return VG_ERR; }
     vgsc_build *b = vgsc_begin(c, content, record, "refpack");
-    if (!b) { seterr(err, errlen, "refpack: out of memory"); return VG_ERR; }
+    if (!b || (v2 && vgsc_model(b) != VG_OK)) { vgsc_free(b); seterr(err, errlen, "refpack: out of memory"); return VG_ERR; }
     int rc = vgsc_refpack(b, 0, c->size, dec, err, errlen);
-    if (rc == VG_OK) rc = vgsc_end(b, MAGIC, NULL, err, errlen);
+    if (rc == VG_OK) rc = vgsc_end(b, v2 ? MAGIC2 : MAGIC, NULL, err, errlen);
     vgsc_free(b);
     return rc;
+}
+
+static int refpack_decode(const vg_reader *c, vg_writer *content, vg_writer *record, char *err, size_t errlen) { return decode_v(c, 0, content, record, err, errlen); }
+static int refpack2_decode(const vg_reader *c, vg_writer *content, vg_writer *record, char *err, size_t errlen) { return decode_v(c, 1, content, record, err, errlen); }
+static uint64_t refpack2_encoded_size(const vg_reader *content, const vg_reader *record, char *err, size_t errlen)
+{
+    return vgsc_size(content, record, MAGIC2, "refpack", err, errlen);
+}
+static void *refpack2_encoder_open(const vg_reader *content, const vg_reader *record, char *err, size_t errlen)
+{
+    return vgsc_open(content, record, MAGIC2, "refpack", err, errlen);
 }
 
 static uint64_t refpack_encoded_size(const vg_reader *content, const vg_reader *record, char *err, size_t errlen)
@@ -93,6 +108,21 @@ const vg_plugin vg_plugin_refpack = {
     refpack_decode,
     refpack_encoded_size,
     refpack_encoder_open,
+    vgsc_read,
+    vgsc_close,
+    0, NULL, NULL, NULL, NULL   /* no side inputs */
+};
+
+const vg_plugin vg_plugin_refpack2 = {
+    VG_PLUGIN_ABI,
+    "REFPACK",
+    2,
+    "EA RefPack-compressed file (0x10FB: FIFA 2005's compressed .big), its opcodes by the LZ model, its literals the content's",
+    refpack_recognise,
+    refpack_list,
+    refpack2_decode,
+    refpack2_encoded_size,
+    refpack2_encoder_open,
     vgsc_read,
     vgsc_close,
     0, NULL, NULL, NULL, NULL   /* no side inputs */

@@ -233,4 +233,31 @@ static inline void ps_hostile_record(const vg_plugin *P, const ptest_buf *conten
     free(o);
 }
 
+/* The plugin's later version P2 over a container P1 decodes too: the same content, the container made again bit for bit
+ * (whole, in pieces, at random places), a record smaller than P1's by at least a factor `shrink`, each version refusing
+ * the other's record (its magic), and P2's record damaged without a crash. */
+static inline void ps_later_version(const vg_plugin *P1, const vg_plugin *P2, const char *label, const unsigned char *a, size_t n, double shrink)
+{
+    ptest_buf c1, r1, c2, r2;
+    char err[256] = "";
+    uint64_t keep_rs = ps_rs;   /* (the caller's random sequence goes on as without this) */
+    CHECK(P2 != NULL && P2 != P1);
+    if (!P2) return;
+    CHECK(ps_decode(P1, a, n, &c1, &r1, err) == VG_OK);
+    if (ps_round_trip(P2, label, a, n, &c2, &r2, 80)) {
+        CHECK(c2.n == c1.n && memcmp(c2.p, c1.p, c1.n) == 0);
+        CHECK((double)r2.n * shrink < (double)r1.n);
+        fprintf(stderr, "  %s: record %zu bytes (version %u: %zu)\n", label, r2.n, P1->version, r1.n);
+        ptest_mem cm, rm;
+        vg_reader cr = ptest_reader(&cm, c1.p, c1.n), rr1 = ptest_reader(&rm, r1.p, r1.n);
+        CHECK(P2->encoded_size(&cr, &rr1, err, sizeof err) == UINT64_MAX);
+        vg_reader rr2 = ptest_reader(&rm, r2.p, r2.n);
+        CHECK(P1->encoded_size(&cr, &rr2, err, sizeof err) == UINT64_MAX);
+        ps_hostile_record(P2, &c2, &r2, n, r2.n, 200);
+        free(c2.p); free(r2.p);
+    }
+    free(c1.p); free(r1.p);
+    ps_rs = keep_rs;
+}
+
 #endif

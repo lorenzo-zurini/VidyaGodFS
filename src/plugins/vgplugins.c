@@ -15,6 +15,7 @@ extern const vg_plugin vg_plugin_cdsector2;
 extern const vg_plugin vg_plugin_fsb;
 extern const vg_plugin vg_plugin_dgo;
 extern const vg_plugin vg_plugin_dk2wad;
+extern const vg_plugin vg_plugin_dk2wad2;
 extern const vg_plugin vg_plugin_grp;
 extern const vg_plugin vg_plugin_gzip;
 extern const vg_plugin vg_plugin_chromepak;
@@ -29,6 +30,7 @@ extern const vg_plugin vg_plugin_iso9660v4;
 extern const vg_plugin vg_plugin_unityfs;
 extern const vg_plugin vg_plugin_unitysf;
 extern const vg_plugin vg_plugin_ozlb;
+extern const vg_plugin vg_plugin_ozlb2;
 extern const vg_plugin vg_plugin_rff;
 extern const vg_plugin vg_plugin_wad;
 extern const vg_plugin vg_plugin_tentonspak;
@@ -48,28 +50,36 @@ extern const vg_plugin vg_plugin_sarc;
 extern const vg_plugin vg_plugin_tpf;
 extern const vg_plugin vg_plugin_tvpk;
 extern const vg_plugin vg_plugin_yaz0;
+extern const vg_plugin vg_plugin_yaz02;
 extern const vg_plugin vg_plugin_akpk;
 extern const vg_plugin vg_plugin_uechunk;
 extern const vg_plugin vg_plugin_uechunk2;
+extern const vg_plugin vg_plugin_uechunk3;
 extern const vg_plugin vg_plugin_upkg;
 extern const vg_plugin vg_plugin_upkg2;
+extern const vg_plugin vg_plugin_upkg3;
 extern const vg_plugin vg_plugin_bifc;
 extern const vg_plugin vg_plugin_biff;
 extern const vg_plugin vg_plugin_biffkey;
 extern const vg_plugin vg_plugin_big;
+extern const vg_plugin vg_plugin_big2;
 extern const vg_plugin vg_plugin_bigc;
 extern const vg_plugin vg_plugin_cmbig;
 extern const vg_plugin vg_plugin_erf;
 extern const vg_plugin vg_plugin_ltar;
 extern const vg_plugin vg_plugin_rbf;
 extern const vg_plugin vg_plugin_refpack;
+extern const vg_plugin vg_plugin_refpack2;
 extern const vg_plugin vg_plugin_rez;
 extern const vg_plugin vg_plugin_sga;
 extern const vg_plugin vg_plugin_tar;
 extern const vg_plugin vg_plugin_vfs4a;
+extern const vg_plugin vg_plugin_vfs4a2;
 extern const vg_plugin vg_plugin_arxpak;
 extern const vg_plugin vg_plugin_rfa;
+extern const vg_plugin vg_plugin_rfa2;
 extern const vg_plugin vg_plugin_forge;
+extern const vg_plugin vg_plugin_forge2;
 extern const vg_plugin vg_plugin_mpq;
 extern const vg_plugin vg_plugin_chm;
 extern const vg_plugin vg_plugin_romfs;
@@ -82,6 +92,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_biff,
     &vg_plugin_biffkey,
     &vg_plugin_big,
+    &vg_plugin_big2,
     &vg_plugin_bigc,
     &vg_plugin_bnd,
     &vg_plugin_bsa,
@@ -99,8 +110,10 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_dcx,
     &vg_plugin_dgo,
     &vg_plugin_dk2wad,
+    &vg_plugin_dk2wad2,
     &vg_plugin_erf,
     &vg_plugin_forge,
+    &vg_plugin_forge2,
     &vg_plugin_fsb,
     &vg_plugin_grp,
     &vg_plugin_gzip,
@@ -115,14 +128,17 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_ltar,
     &vg_plugin_mpq,
     &vg_plugin_ozlb,
+    &vg_plugin_ozlb2,
     &vg_plugin_pfs0,
     &vg_plugin_psarc,
     &vg_plugin_rarc,
     &vg_plugin_rbf,
     &vg_plugin_rcf,
     &vg_plugin_refpack,
+    &vg_plugin_refpack2,
     &vg_plugin_rez,
     &vg_plugin_rfa,
+    &vg_plugin_rfa2,
     &vg_plugin_rff,
     &vg_plugin_romfs,
     &vg_plugin_sarc,
@@ -133,16 +149,20 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_tvpk,
     &vg_plugin_uechunk,
     &vg_plugin_uechunk2,
+    &vg_plugin_uechunk3,
     &vg_plugin_uepak,
     &vg_plugin_unityfs,
     &vg_plugin_unitysf,
     &vg_plugin_upkg,
     &vg_plugin_upkg2,
+    &vg_plugin_upkg3,
     &vg_plugin_vfs4a,
+    &vg_plugin_vfs4a2,
     &vg_plugin_wad,
     &vg_plugin_xdvdfs,
     &vg_plugin_xz,
     &vg_plugin_yaz0,
+    &vg_plugin_yaz02,
     &vg_plugin_zip,
     &vg_plugin_zip2,
     NULL

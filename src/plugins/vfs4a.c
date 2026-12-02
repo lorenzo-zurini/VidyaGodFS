@@ -1,4 +1,4 @@
-/* vfs4a.c - the VFS4A format plugin, version 1 (vgplugin.h): the .vfs0/.vfs1 archives of 4A Games' engine (Metro 2033
+/* vfs4a.c - the VFS4A format plugin, versions 1 and 2 (vgplugin.h): the .vfs0/.vfs1 archives of 4A Games' engine (Metro 2033
  * of 2010, Metro: Last Light Redux of 2014), whose directory is a separate index file, the plugin's SIDE INPUT 1: the
  * folder's content.vfx (Last Light Redux) or content.vfi (Metro 2033). Segments, record and listing: segrec.h.
  *
@@ -34,12 +34,18 @@
  * its header). A block or chunk that its kind does not make again is SR_KEEP. A file that does not decode refuses the
  * archive (the index states its decoded size). HEAD: one byte, the index's kind (1 .vfx, 2 .vfi).
  *
+ * VERSION 2 (magic VGVFS4A2) keeps a compressed 2033 chunk as kind QLZM when the LZ model makes it in fewer bytes than
+ * its ops: its record its header then the model's body (lzmodel.h: what a predictor run over the chunk's decoded bytes,
+ * and the 128 KiB of the file before them its matches reach, does not guess, a tenth of the ops), its arg the number of
+ * the file's chunks before it whose decoded bytes are that history (the encoder fetches them). Version 1 is unchanged.
+ *
  * Bounds: an index of at most 256 MiB, a compressed file of at most 1 GiB decoded, an L117 block of at most 4 MiB
  * decoded (a larger one is LZ4T).
  */
 #include "lz4r117/lz4r117_names.h"
 #include "lz4r117/lz4.h"
 
+#include "lzmodel.h"
 #include "lztok.h"
 #include "segrec.h"
 #include "vgplugin.h"
@@ -52,7 +58,9 @@
 #define L117_MAX (4u << 20)
 #define KB64 65536u
 
-enum { K_L117 = SR_CODED, K_LZ4T = SR_CODED + 1, K_QLZ = SR_CODED + 2 };
+enum { K_L117 = SR_CODED, K_LZ4T = SR_CODED + 1, K_QLZ = SR_CODED + 2, K_QLZM = SR_CODED + 3 };
+#define QHIST 131071u        /* the farthest a QuickLZ level 3 match reaches */
+#define QARG_MAX 64u         /* chunks a QLZM chunk's history spans, at most */
 enum { IX_VFX = 1, IX_VFI = 2 };
 
 static uint32_t rd32(const unsigned char *p) { return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24; }
@@ -336,6 +344,11 @@ typedef struct gstate {
     size_t used;
     unsigned char *tmp;       /* its output */
     uint64_t next;            /* the segment the stream is ready for (UINT64_MAX: none) */
+    lzm_ctx *lzx;             /* QLZM: the model's buffers */
+    unsigned char *w;         /* QLZM: the history then the chunk's decoded bytes (wcap bytes) */
+    size_t wcap;
+    const unsigned char *hint;   /* decode: the history's first byte, the chunk's decoded bytes after it (no fetch) */
+    uint64_t hint_n;
 } gstate;
 
 static void *g_new(const unsigned char *head, size_t head_n, char *err, size_t errlen)
@@ -354,6 +367,8 @@ static void g_free(void *s)
     if (g->lz) vglz117_LZ4_free(g->lz);
     free(g->buf);
     free(g->tmp);
+    lzm_ctx_free(g->lzx);
+    free(g->w);
     free(g);
 }
 
@@ -363,6 +378,7 @@ static int g_check(const sr_seg *s, char *err, size_t errlen)
     if (s->kind == K_L117) ok = s->r_n == 0 && s->n >= 8 && s->c_n <= L117_MAX && s->arg <= 1;
     else if (s->kind == K_LZ4T) ok = s->n >= 9 && s->arg == 0;
     else if (s->kind == K_QLZ) ok = s->r_n >= 3 && s->n >= 3 && s->arg == 0;
+    else if (s->kind == K_QLZM) ok = s->r_n >= 11 && s->n >= 3 && s->arg <= QARG_MAX && s->c_n >= 1;
     if (!ok) sr_seterr(err, errlen, "vfs4a: a segment's sizes do not fit its kind");
     return ok ? VG_OK : VG_ERR;
 }
@@ -446,11 +462,55 @@ static int gen(void *state, sr_src *src, uint64_t i, const sr_seg *s, const unsi
         if (lzt_qlz3_build(rec + h, (size_t)(s->r_n - h), content, s->c_n, out + h, (size_t)(s->n - h))) { sr_seterr(err, errlen, "vfs4a: a QuickLZ chunk's ops do not make it"); return VG_ERR; }
         return VG_OK;
     }
+    if (s->kind == K_QLZM) {
+        size_t h = (rec[0] & 2) ? 9 : 3;
+        if (s->r_n < h + 8 || s->n < h || !(rec[0] & 1)) { sr_seterr(err, errlen, "vfs4a: a QuickLZ chunk's header does not fit"); return VG_ERR; }
+        memcpy(out, rec, h);
+        const unsigned char *W;
+        uint64_t hist;
+        char why[160];
+        if (!g->lzx && !(g->lzx = lzm_ctx_new())) { sr_seterr(err, errlen, "vfs4a: out of memory"); return VG_ERR; }
+        if (g->hint) {
+            W = g->hint;
+            hist = g->hint_n;
+        } else {
+            /* the history: the decoded bytes of the file's `arg` chunks before this one, its last 128 KiB */
+            uint64_t tot = 0;
+            for (uint64_t j = 1; j <= s->arg; ++j) {
+                const sr_seg *t; const unsigned char *tc, *tr;
+                if (j > i || sr_fetch(src, i - j, &t, &tc, &tr, err, errlen) != VG_OK) { if (j > i) sr_seterr(err, errlen, "vfs4a: a chunk's history is not there"); return VG_ERR; }
+                tot += t->c_n;
+            }
+            hist = tot < QHIST ? tot : QHIST;
+            if (hist + s->c_n > g->wcap) {
+                unsigned char *q = realloc(g->w, (size_t)(hist + s->c_n));
+                if (!q) { sr_seterr(err, errlen, "vfs4a: out of memory"); return VG_ERR; }
+                g->w = q;
+                g->wcap = (size_t)(hist + s->c_n);
+            }
+            uint64_t end = hist;   /* filled from its end: the nearest chunk first */
+            for (uint64_t j = 1; j <= s->arg && end; ++j) {
+                const sr_seg *t; const unsigned char *tc, *tr;
+                if (sr_fetch(src, i - j, &t, &tc, &tr, err, errlen) != VG_OK) return VG_ERR;
+                uint64_t k = t->c_n < end ? t->c_n : end;
+                memcpy(g->w + end - k, tc + (t->c_n - k), (size_t)k);
+                end -= k;
+            }
+            memcpy(g->w + hist, content, (size_t)s->c_n);
+            W = g->w;
+        }
+        if (lzm_build(g->lzx, LZM_QLZ3, rec + h, (size_t)(s->r_n - h), W, hist, s->c_n, out + h, (size_t)(s->n - h), why, sizeof why)) {
+            sr_seterr(err, errlen, "vfs4a: a QuickLZ chunk's model does not make it (%s)", why);
+            return VG_ERR;
+        }
+        return VG_OK;
+    }
     sr_seterr(err, errlen, "vfs4a: no such kind");
     return VG_ERR;
 }
 
 static const sr_plugin SP = { "vfs4a", { 'V', 'G', 'V', 'F', 'S', '4', 'A', '1' }, 3, gen, g_new, g_free, g_check };
+static const sr_plugin SP2 = { "vfs4a", { 'V', 'G', 'V', 'F', 'S', '4', 'A', '2' }, 4, gen, g_new, g_free, g_check };
 
 /* ---- list ----------------------------------------------------------------------------------------------------------- */
 
@@ -507,7 +567,7 @@ done:
 
 /* ---- decode --------------------------------------------------------------------------------------------------------- */
 
-typedef struct dstat { uint64_t l117, lz4t, qlz, keep, stored; } dstat;
+typedef struct dstat { uint64_t l117, lz4t, qlz, qlzm, keep, stored; lzm_memory mem; } dstat;
 
 static int decode_lz4(sr_build *b, const unsigned char *src, const vpiece *q, unsigned char *dec, unsigned char *ops, dstat *st,
                       char *err, size_t errlen)
@@ -562,10 +622,11 @@ static int decode_lz4(sr_build *b, const unsigned char *src, const vpiece *q, un
     return VG_OK;
 }
 
-static int decode_qlz(sr_build *b, const unsigned char *src, const vpiece *q, unsigned char *dec, unsigned char *ops, dstat *st,
+static int decode_qlz(sr_build *b, int v2, const unsigned char *src, const vpiece *q, unsigned char *dec, unsigned char *ops, dstat *st,
                       char *err, size_t errlen)
 {
-    uint64_t p = 0, o = 0;
+    uint64_t p = 0, o = 0, nch = 0;
+    uint64_t sizes[QARG_MAX];   /* the decoded sizes of the file's last chunks, the latest at (nch - 1) % QARG_MAX */
     while (p < q->cs) {
         unsigned fl = src[p];
         size_t h = (fl & 2) ? 9 : 3;
@@ -582,11 +643,45 @@ static int decode_qlz(sr_build *b, const unsigned char *src, const vpiece *q, un
             if (cc - h != uu) { sr_seterr(err, errlen, "vfs4a: a stored QuickLZ chunk's sizes differ"); return VG_ERR; }
             memcpy(dec + o, src + p + h, (size_t)uu);
         }
-        int r = sr_check(b, sr_build_count(b), K_QLZ, 0, src + p, cc, dec + o, uu, ops, on, err, errlen);
-        if (r < 0) return VG_ERR;
-        int rc = r ? sr_put(b, K_QLZ, 0, cc, dec + o, uu, ops, on, err, errlen) : sr_keep(b, src + p, cc, dec + o, uu, err, errlen);
-        if (rc != VG_OK) return VG_ERR;
-        if (r) st->qlz++; else st->keep++;
+        int r = 0;
+        if (v2 && (fl & 1)) {
+            /* the model's body after the header, when it makes the ops in fewer bytes (its history: the file's chunks
+             * before, at most QARG_MAX of them and 128 KiB) */
+            uint64_t arg = 0, tot = 0;
+            while (arg < nch && arg < QARG_MAX && tot < QHIST) { tot += sizes[(nch - 1 - arg) % QARG_MAX]; arg++; }
+            uint64_t hist = tot < QHIST ? tot : QHIST;
+            unsigned char *body = NULL;
+            size_t nb = 0;
+            char why[160];
+            gstate *g = sr_build_state(b);
+            if (!g->lzx && !(g->lzx = lzm_ctx_new())) { sr_seterr(err, errlen, "vfs4a: out of memory"); return VG_ERR; }
+            int m = lzm_make(g->lzx, LZM_QLZ3, ops + h, on - h, dec + o - hist, hist, uu, &st->mem, &body, &nb, why, sizeof why);
+            if (m < 0) { sr_seterr(err, errlen, "vfs4a: out of memory"); return VG_ERR; }
+            if (m && nb < on - h) {
+                unsigned char *rec = malloc(h + nb);
+                if (!rec) { free(body); sr_seterr(err, errlen, "vfs4a: out of memory"); return VG_ERR; }
+                memcpy(rec, src + p, h);
+                memcpy(rec + h, body, nb);
+                g->hint = dec + o - hist;
+                g->hint_n = hist;
+                r = sr_check(b, sr_build_count(b), K_QLZM, (uint32_t)arg, src + p, cc, dec + o, uu, rec, h + nb, err, errlen);
+                g->hint = NULL;
+                if (r > 0 && sr_put(b, K_QLZM, (uint32_t)arg, cc, dec + o, uu, rec, h + nb, err, errlen) != VG_OK) r = -1;
+                if (r > 0) st->qlzm++;
+                free(rec);
+            }
+            free(body);
+            if (r < 0) return VG_ERR;
+        }
+        if (!r) {
+            r = sr_check(b, sr_build_count(b), K_QLZ, 0, src + p, cc, dec + o, uu, ops, on, err, errlen);
+            if (r < 0) return VG_ERR;
+            int rc = r ? sr_put(b, K_QLZ, 0, cc, dec + o, uu, ops, on, err, errlen) : sr_keep(b, src + p, cc, dec + o, uu, err, errlen);
+            if (rc != VG_OK) return VG_ERR;
+            if (r) st->qlz++; else st->keep++;
+        }
+        sizes[nch % QARG_MAX] = uu;
+        nch++;
         p += cc;
         o += uu;
     }
@@ -594,7 +689,7 @@ static int decode_qlz(sr_build *b, const unsigned char *src, const vpiece *q, un
     return VG_OK;
 }
 
-static int vfs_decode(const vg_reader *c, const vg_reader *sides, vg_writer *content, vg_writer *record, char *err, size_t errlen)
+static int vfs_decode_v(const vg_reader *c, int v2, const vg_reader *sides, vg_writer *content, vg_writer *record, char *err, size_t errlen)
 {
     vindex x;
     vlayout L;
@@ -606,8 +701,9 @@ static int vfs_decode(const vg_reader *c, const vg_reader *sides, vg_writer *con
     int rc = VG_ERR;
     unsigned char *src = NULL, *dec = NULL, *ops = NULL;
     size_t srccap = 0, deccap = 0;
-    dstat st = { 0 };
-    sr_build *b = sr_build_new(&SP, content, record, &head, 1, err, errlen);
+    dstat st;
+    memset(&st, 0, sizeof st);
+    sr_build *b = sr_build_new(v2 ? &SP2 : &SP, content, record, &head, 1, err, errlen);
     if (!b) { lfree(&L); return VG_ERR; }
     uint64_t pos = 0;
     for (size_t i = 0; i < L.np; ++i) {
@@ -631,14 +727,18 @@ static int vfs_decode(const vg_reader *c, const vg_reader *sides, vg_writer *con
                 if (!dec) { deccap = 0; sr_seterr(err, errlen, "vfs4a: out of memory"); goto done; }
             }
             if (sr_rd(c, q->off, src, (size_t)q->cs) != VG_OK) { sr_seterr(err, errlen, "vfs4a: the archive does not read"); goto done; }
-            int r = qlz ? decode_qlz(b, src, q, dec, ops, &st, err, errlen) : decode_lz4(b, src, q, dec, ops, &st, err, errlen);
+            int r = qlz ? decode_qlz(b, v2, src, q, dec, ops, &st, err, errlen) : decode_lz4(b, src, q, dec, ops, &st, err, errlen);
             if (r != VG_OK) goto done;
         }
         pos = q->off + q->cs;
     }
     if (sr_raw(b, c, pos, c->size - pos, err, errlen) != VG_OK) goto done;
     rc = sr_finish(b, c->size, err, errlen);
-    if (rc == VG_OK)
+    if (rc == VG_OK && v2)
+        sr_seterr(err, errlen, "vfs4a: %llu stored, %llu lz4 r117 blocks, %llu LZ4 blocks by ops, %llu QuickLZ chunks by the model, %llu by ops, %llu kept",
+                  (unsigned long long)st.stored, (unsigned long long)st.l117, (unsigned long long)st.lz4t, (unsigned long long)st.qlzm,
+                  (unsigned long long)st.qlz, (unsigned long long)st.keep);
+    else if (rc == VG_OK)
         sr_seterr(err, errlen, "vfs4a: %llu stored, %llu lz4 r117 blocks, %llu LZ4 blocks by ops, %llu QuickLZ chunks by ops, %llu kept",
                   (unsigned long long)st.stored, (unsigned long long)st.l117, (unsigned long long)st.lz4t, (unsigned long long)st.qlz,
                   (unsigned long long)st.keep);
@@ -658,6 +758,19 @@ static int vfs_recognise(const vg_reader *c)
     unsigned char h[4], t[8];
     if (c->size < 32 || sr_rd(c, 0, h, 4) != VG_OK || sr_rd(c, c->size - 24, t, 8) != VG_OK) return 0;
     return rd32(h) == 0 && rd32(t) == 3 && rd32(t + 4) == 16;
+}
+
+static int vfs_decode(const vg_reader *c, const vg_reader *sides, vg_writer *content, vg_writer *record, char *err, size_t errlen) { return vfs_decode_v(c, 0, sides, content, record, err, errlen); }
+static int vfs2_decode(const vg_reader *c, const vg_reader *sides, vg_writer *content, vg_writer *record, char *err, size_t errlen) { return vfs_decode_v(c, 1, sides, content, record, err, errlen); }
+static uint64_t vfs2_encoded_size(const vg_reader *content, const vg_reader *record, const vg_reader *sides, char *err, size_t errlen)
+{
+    (void)sides;
+    return sr_encoded_size(&SP2, content, record, err, errlen);
+}
+static void *vfs2_encoder_open(const vg_reader *content, const vg_reader *record, const vg_reader *sides, char *err, size_t errlen)
+{
+    (void)sides;
+    return sr_enc_open(&SP2, content, record, err, errlen);
 }
 
 static uint64_t vfs_encoded_size(const vg_reader *content, const vg_reader *record, const vg_reader *sides, char *err, size_t errlen)
@@ -680,4 +793,11 @@ const vg_plugin vg_plugin_vfs4a = {
     "4A Games .vfs archive (Metro 2033, Metro: Last Light Redux; side 1: the folder's content.vfx or content.vfi): LZ4 blocks made again by lz4 r117, QuickLZ chunks kept as ops",
     vfs_recognise, NULL, NULL, NULL, NULL, vfs_encode, vfs_encoder_close,
     1, vfs_list, vfs_decode, vfs_encoded_size, vfs_encoder_open
+};
+
+const vg_plugin vg_plugin_vfs4a2 = {
+    VG_PLUGIN_ABI, "VFS4A", 2,
+    "4A Games .vfs archive (Metro 2033, Metro: Last Light Redux; side 1: the folder's content.vfx or content.vfi): LZ4 blocks made again by lz4 r117, QuickLZ chunks by the LZ model, else as ops",
+    vfs_recognise, NULL, NULL, NULL, NULL, vfs_encode, vfs_encoder_close,
+    1, vfs_list, vfs2_decode, vfs2_encoded_size, vfs2_encoder_open
 };

@@ -13,6 +13,9 @@
  *   UNIT     a raw deflate stream and whatever follows it in the segment, as a unit (deflate.h).
  *   REFPACK  EA's RefPack stream: its head and opcodes in the record (the stream with every literal byte taken out),
  *            its literals from the content. No RefPack compressor is needed (EA's is closed).
+ *   REFPACKM EA's RefPack stream as the LZ model's body (lzmodel.h: what a predictor run over its decoded bytes does
+ *            not guess, a few percent of its opcodes), made only by a builder that asks for it (vgsc_model: the
+ *            plugins' later versions), when the body is smaller than the opcodes; else REFPACK.
  *   NLZSS    an LZSS stream as Mark Nelson's LZSS (The Data Compression Book, 1991: 12-bit offsets, 4-bit lengths, a
  *            binary tree, bits from the top of each byte) makes it from its decoded bytes, which Relic's Homeworld made
  *            its .big files with. Its WINDOW starts as zeros, or as the window the previous NLZSS segment left (CHAIN:
@@ -57,12 +60,13 @@ extern "C" {
 #define VGSC_CHAIN_MAX 4096u
 #define VGSC_TRAILER 56u
 
-enum { VGSC_RAW = 0, VGSC_COPY = 1, VGSC_ZLIB = 2, VGSC_UNIT = 3, VGSC_REFPACK = 4, VGSC_NLZSS = 5, VGSC_OLZSS = 6 };
+enum { VGSC_RAW = 0, VGSC_COPY = 1, VGSC_ZLIB = 2, VGSC_UNIT = 3, VGSC_REFPACK = 4, VGSC_NLZSS = 5, VGSC_OLZSS = 6,
+       VGSC_REFPACKM = 7 };
 #define VGSC_CHAIN 16u
 
 /* what a decode made: segments by kind, and the streams that fell back to RAW */
 typedef struct vgsc_stats {
-    uint64_t seg[7];
+    uint64_t seg[8];
     uint64_t zfamily, ztokens;      /* ZLIB and UNIT segments by how deflate.h kept them */
     uint64_t fallback;              /* streams kept RAW */
 } vgsc_stats;
@@ -71,6 +75,9 @@ typedef struct vgsc_build vgsc_build;
 
 /* A decode's builder over the container, writing the content and the record. who: the plugin's name in errors. */
 vgsc_build *vgsc_begin(const vg_reader *container, vg_writer *content, vg_writer *record, const char *who);
+/* RefPack streams as the LZ model's bodies from now on (REFPACKM; the record's magic must be one whose reader expects
+ * them). VG_OK, or VG_ERR when out of memory. */
+int vgsc_model(vgsc_build *b);
 /* Frees it (after vgsc_end, or to give up). */
 void vgsc_free(vgsc_build *b);
 

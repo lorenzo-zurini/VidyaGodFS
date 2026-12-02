@@ -9728,3 +9728,111 @@ TEST(pc_archive_plugins_list_and_code_through_the_host) {
         }
     }
 }
+
+// ==========================================================================
+// The LZ model through the host (src/plugins/lzmodel.c; its own tests: test/plugins/test_lzmodel.c and the plugins'
+// later versions in test_big.c, test_yaz0.c, ...): an EA RefPack file and a Nintendo Yaz0 file, each written here by a
+// greedy encoder, decoded by REFPACK 2 and YAZ0 2 (their streams as the model's bodies) and by version 1 (as their
+// ops); CodedSource makes each again bit for bit from content + record, and version 2's record is a small part of
+// version 1's.
+// ==========================================================================
+namespace {
+// the greedy matches of D (the longest, the nearest; at most MaxD back, MinL to MaxL long; RefPack: its limits)
+struct LzM { size_t pos, len, dist; };
+std::vector<LzM> LzGreedy(const std::string &D, size_t MaxD, size_t MaxL, bool RefPack) {
+    std::vector<LzM> Out;
+    for (size_t P = 0; P < D.size();) {
+        size_t Best = 0, BD = 0;
+        for (size_t Q = P > MaxD ? P - MaxD : 0; Q < P; ++Q) {
+            size_t L = 0;
+            while (P + L < D.size() && L < MaxL && D[Q + L] == D[P + L]) ++L;
+            const size_t Dist = P - Q;
+            if (RefPack && ((L == 3 && Dist > 1024) || (L == 4 && Dist > 16384))) continue;
+            if (L >= Best) { Best = L; BD = Dist; }
+        }
+        if (Best >= 3) { Out.push_back({ P, Best, BD }); P += Best; } else ++P;
+    }
+    return Out;
+}
+std::vector<uint8_t> RefPackOf(const std::string &D) {
+    std::vector<uint8_t> O = { 0x10, 0xFB, uint8_t(D.size() >> 16), uint8_t(D.size() >> 8), uint8_t(D.size()) };
+    size_t P = 0;
+    auto Ms = LzGreedy(D, 131072, 1028, true);
+    for (size_t K = 0; K <= Ms.size(); ++K) {
+        const size_t Next = K < Ms.size() ? Ms[K].pos : D.size();
+        size_t R = Next - P;
+        while (R > 3) {
+            const size_t B = std::min<size_t>(R & ~size_t(3), 112);
+            O.push_back(uint8_t(0xE0 + B / 4 - 1)); O.insert(O.end(), D.begin() + long(P), D.begin() + long(P + B)); P += B; R -= B;
+        }
+        if (K == Ms.size()) { O.push_back(uint8_t(0xFC | R)); O.insert(O.end(), D.begin() + long(P), D.begin() + long(P + R)); break; }
+        const size_t L = Ms[K].len, Off = Ms[K].dist - 1;
+        if (L <= 10 && Off < 1024) { O.push_back(uint8_t(((Off >> 3) & 0x60) | ((L - 3) << 2) | R)); O.push_back(uint8_t(Off)); }
+        else if (L <= 67 && Off < 16384) { O.push_back(uint8_t(0x80 | (L - 4))); O.push_back(uint8_t((R << 6) | (Off >> 8))); O.push_back(uint8_t(Off)); }
+        else { O.push_back(uint8_t(0xC0 | ((Off >> 12) & 0x10) | (((L - 5) >> 6) & 0x0C) | R)); O.push_back(uint8_t(Off >> 8)); O.push_back(uint8_t(Off)); O.push_back(uint8_t(L - 5)); }
+        O.insert(O.end(), D.begin() + long(P), D.begin() + long(P + R));
+        P = Ms[K].pos + L;
+    }
+    return O;
+}
+std::vector<uint8_t> Yaz0Of(const std::string &D) {
+    std::vector<uint8_t> O = { 'Y', 'a', 'z', '0', uint8_t(D.size() >> 24), uint8_t(D.size() >> 16), uint8_t(D.size() >> 8), uint8_t(D.size()), 0, 0, 0, 0, 0, 0, 0, 0 };
+    auto Ms = LzGreedy(D, 4096, 273, false);
+    size_t P = 0, K = 0;
+    while (P < D.size()) {
+        const size_t F = O.size();
+        O.push_back(0);
+        for (int B = 7; B >= 0 && P < D.size(); --B) {
+            if (K < Ms.size() && Ms[K].pos == P) {
+                const size_t Off = Ms[K].dist - 1, L = Ms[K].len;
+                if (L <= 17) { O.push_back(uint8_t(((L - 2) << 4) | (Off >> 8))); O.push_back(uint8_t(Off)); }
+                else { O.push_back(uint8_t(Off >> 8)); O.push_back(uint8_t(Off)); O.push_back(uint8_t(L - 0x12)); }
+                P += L; ++K;
+            } else { O[F] |= uint8_t(1u << B); O.push_back(uint8_t(D[P++])); }
+        }
+    }
+    return O;
+}
+} // namespace
+
+TEST(lz_model_streams_through_the_host) {
+    std::string D;
+    std::mt19937 R(11);
+    static const char *const W[] = { "dungeon ", "keeper ", "imp ", "the ", "heart ", "of ", "mario ", "kart ", "\r\n" };
+    while (D.size() < 24000) {
+        if (R() % 10 == 0 && D.size() > 100) { const size_t A = R() % (D.size() - 50); D += D.substr(A, 3 + R() % 40); }
+        else if (R() % 20 == 0) D += char(R());
+        else D += W[R() % 9];
+    }
+    for (int Which = 0; Which < 2; ++Which) {
+        const std::vector<uint8_t> F = Which ? Yaz0Of(D) : RefPackOf(D);
+        const char *Name = Which ? "YAZ0" : "REFPACK";
+        size_t Rec[3] = { 0, 0, 0 };
+        for (uint32_t V = 1; V <= 2; ++V) {
+            const vg_plugin *P = plugins::Find(Name, V);
+            CHECK(P != nullptr);
+            if (!P) return;
+            vg_reader Rd = PcReader(F);
+            CHECK(P->recognise(&Rd) == 1);
+            std::vector<plugins::Member> Ms; std::string Err;
+            MemByteSource FSrc(F);
+            CHECK(plugins::List(*P, FSrc, Ms, Err));
+            CHECK(Ms.size() == 1 && Ms[0].size == D.size());
+            PcW Cw, Rw; vg_writer CW{ &Cw, PcW::Put }, RW{ &Rw, PcW::Put };
+            char E[512] = "";
+            CHECK(P->decode(&Rd, &CW, &RW, E, sizeof E) == VG_OK);
+            CHECK(Cw.B.size() == D.size() && std::memcmp(Cw.B.data(), D.data(), D.size()) == 0);
+            Rec[V] = Rw.B.size();
+            auto Out = plugins::CodedSource(*P, std::make_shared<MemByteSource>(Cw.B), std::make_shared<MemByteSource>(Rw.B), Err);
+            CHECK(Out != nullptr);
+            if (!Out) { std::cerr << "  " << Name << " " << V << ": " << Err << "\n"; continue; }
+            CHECK_EQ(Out->size(), uint64_t(F.size()));
+            std::vector<uint8_t> Got(F.size());
+            bool Ok = true;
+            for (size_t At = 0; At < F.size() && Ok; At += 913) Ok = Out->preadAll(Got.data() + At, std::min<size_t>(913, F.size() - At), At);
+            CHECK(Ok && Got == F);
+        }
+        CHECK(Rec[2] * 4 < Rec[1]);   // the model's body: a small part of the ops
+        std::cerr << "  " << Name << ": " << F.size() << " bytes, record " << Rec[1] << " (version 1), " << Rec[2] << " (version 2)\n";
+    }
+}
