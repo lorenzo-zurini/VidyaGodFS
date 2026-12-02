@@ -64,7 +64,8 @@ int vgz_setting_valid(const vgz_setting *s)
     if (s->level < 1 || s->level > 9 || s->wbits < 9 || s->wbits > 15 || s->memlevel < 1 || s->memlevel > 9) return 0;
     if (s->strategy > 4 || s->flush > VGZ_FULL || s->flush_end > 1 || s->dict > 1 || s->engine > VGZ_ENGINE_ZLIB10_CAP) return 0;
     if (s->flush == VGZ_FINISH) return s->every == 0 && s->flush_end == 0;
-    return s->every >= 1 && s->every <= (1ull << 40);
+    if (s->every == VGZ_EVERY_END) return s->flush_end == 1;
+    return s->every >= 1 && s->every < VGZ_EVERY_END;
 }
 
 static int same_setting(const vgz_setting *a, const vgz_setting *b)
@@ -78,7 +79,9 @@ void vgz_describe(const vgz_setting *s, char *buf, size_t n)
 {
     static const char *const st[5] = { "default", "filtered", "Huffman-only", "RLE", "fixed" };
     char fl[96] = "";
-    if (s->flush != VGZ_FINISH)
+    if (s->flush != VGZ_FINISH && s->every == VGZ_EVERY_END)
+        snprintf(fl, sizeof fl, ", a %s flush at the end only", s->flush == VGZ_SYNC ? "sync" : "full");
+    else if (s->flush != VGZ_FINISH)
         snprintf(fl, sizeof fl, ", a %s flush every %llu bytes%s", s->flush == VGZ_SYNC ? "sync" : "full",
                  (unsigned long long)s->every, s->flush_end ? " (the end's too)" : "");
     snprintf(buf, n, "level %u, windowBits %u, memLevel %u, %s strategy%s%s%s", s->level, s->wbits, s->memlevel,
@@ -216,7 +219,8 @@ static int run_piece(run *r, const unsigned char *p, size_t n, out_fn out, void 
     if (r->done || r->cpos + n != run_next(r)) return -1;
     uint64_t end = r->cpos + n;
     int last = end == r->total;
-    int at_flush = r->s.flush != VGZ_FINISH && end > 0 && end % r->s.every == 0 && (end < r->total || r->s.flush_end);
+    int at_flush = r->s.flush != VGZ_FINISH && end > 0 &&
+                   (r->s.every == VGZ_EVERY_END ? end == r->total : end % r->s.every == 0 && (end < r->total || r->s.flush_end));
     int f = at_flush ? (r->s.flush == VGZ_SYNC ? Z_SYNC_FLUSH : Z_FULL_FLUSH) : last ? Z_FINISH : Z_NO_FLUSH;
     if (run_call(r, p, n, f, out, user)) return -1;
     r->cpos = end;
@@ -333,7 +337,7 @@ static const uint8_t LEVELS[9] = { 6, 9, 1, 5, 4, 7, 8, 3, 2 };
 static const uint8_t MEMS[9] = { 8, 9, 7, 6, 5, 4, 3, 2, 1 };
 
 struct vgz_search {
-    unsigned flags;               /* VGZ_OLD_ZLIB */
+    unsigned flags;               /* VGZ_OLD_ZLIB, VGZ_END_FLUSH */
     vgz_setting hit[NHIT];        /* settings that made earlier streams, the latest first */
     int nhit;
     int full_left;
@@ -360,7 +364,7 @@ vgz_search *vgz_search_new_flags(unsigned flags)
 {
     vgz_search *s = calloc(1, sizeof *s);
     if (!s) return NULL;
-    s->flags = flags & VGZ_OLD_ZLIB;
+    s->flags = flags & (VGZ_OLD_ZLIB | VGZ_END_FLUSH);
     s->full_left = FULL_SEARCHES;
     s->sv = malloc(sizeof *s->sv);
     s->sc = malloc(sizeof *s->sc);
@@ -471,6 +475,8 @@ static size_t candidates(vgz_search *S, const vgd_survey *v, uint64_t produced, 
         if (K == 0) return 0;
         int fe = v->last_sync == produced && produced % K == 0;
         base[0].flush = VGZ_SYNC; base[0].every = K; base[0].flush_end = (uint8_t)fe;
+        /* one flush, at the end: with VGZ_END_FLUSH, the setting that says so whatever the stream's size */
+        if ((S->flags & VGZ_END_FLUSH) && v->nsync == 1 && fe && K == produced) base[0].every = VGZ_EVERY_END;
         base[1] = base[0];
         base[1].flush = VGZ_FULL;
         nb = 2;
@@ -540,7 +546,7 @@ static size_t candidates(vgz_search *S, const vgd_survey *v, uint64_t produced, 
         int ok = h->wbits >= wmin && (!mfix_e[e] || h->memlevel == mfix_e[e]) && h->memlevel >= mmin &&
                  (h->dict ? have_hist : !have_hist || !v->reaches_back);
         if (ok && v->nsync == 0) ok = h->flush == VGZ_FINISH;
-        if (ok && v->nsync) ok = h->flush != VGZ_FINISH && h->every == K && h->flush_end == base[0].flush_end;
+        if (ok && v->nsync) ok = h->flush != VGZ_FINISH && h->every == base[0].every && h->flush_end == base[0].flush_end;
         if (ok) ok = level_fits(v, h);
         if (ok && n < MAX_CAND) out[n++] = *h;
     }

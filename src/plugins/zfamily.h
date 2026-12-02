@@ -66,6 +66,15 @@ extern "C" {
 enum { VGZ_FINISH = 0, VGZ_SYNC = 1, VGZ_FULL = 2 };
 enum { VGZ_ENGINE_ZLIB = 0, VGZ_ENGINE_ZLIB10 = 1, VGZ_ENGINE_ZLIB10_CAP = 2 };
 #define VGZ_OLD_ZLIB 1u                /* vgz_search_new_flags: also try engines 1 and 2, zlib 1.0's decisions */
+/* A flush at the content's END ONLY (every = VGZ_EVERY_END, flush_end 1): the whole content in its pieces, the last one
+ * with the flush, then Z_FINISH with no input; a stream that never had its Z_FINISH (a gzip member left open, gzip.c)
+ * is that stream without the empty last block Z_FINISH adds. One setting for every stream so made, whatever its size
+ * (every = the stream's size would be another setting per stream). Searches made with VGZ_END_FLUSH record a stream whose
+ * one sync marker ends its content so; the others keep every = its size, as before (their records do not change). No
+ * search ever recorded every = 2^40 before this (a content that large), so it changes no earlier record; a build without
+ * it refuses such a record (its known-answer check differs). */
+#define VGZ_END_FLUSH 2u
+#define VGZ_EVERY_END (1ull << 40)
 
 typedef struct vgz_setting {
     uint8_t level;                    /* 1..9 */
@@ -76,7 +85,8 @@ typedef struct vgz_setting {
     uint8_t flush_end;                /* with a flush: when the content ends on a flush point it is flushed there too,
                                          then finished with no more input */
     uint8_t dict;                     /* the stream's history (the bytes before it) was its preset dictionary */
-    uint64_t every;                   /* with a flush: the content bytes from one flush point to the next */
+    uint64_t every;                   /* with a flush: the content bytes from one flush point to the next
+                                         (VGZ_EVERY_END: the end is the only one) */
     uint8_t engine;                   /* VGZ_ENGINE_ZLIB (the system zlib), VGZ_ENGINE_ZLIB10 or _ZLIB10_CAP (zold.c) */
 } vgz_setting;
 

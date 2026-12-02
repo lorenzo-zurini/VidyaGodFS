@@ -14,6 +14,7 @@ extern const vg_plugin vg_plugin_fsb;
 extern const vg_plugin vg_plugin_dgo;
 extern const vg_plugin vg_plugin_dk2wad;
 extern const vg_plugin vg_plugin_grp;
+extern const vg_plugin vg_plugin_gzip;
 extern const vg_plugin vg_plugin_chromepak;
 extern const vg_plugin vg_plugin_idpak;
 extern const vg_plugin vg_plugin_inno;
@@ -84,6 +85,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_erf,
     &vg_plugin_fsb,
     &vg_plugin_grp,
+    &vg_plugin_gzip,
     &vg_plugin_idpak,
     &vg_plugin_inno,
     &vg_plugin_innoexe,
