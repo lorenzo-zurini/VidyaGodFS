@@ -44,9 +44,13 @@ extern const vg_plugin vg_plugin_sarc;
 extern const vg_plugin vg_plugin_tpf;
 extern const vg_plugin vg_plugin_tvpk;
 extern const vg_plugin vg_plugin_yaz0;
+extern const vg_plugin vg_plugin_akpk;
+extern const vg_plugin vg_plugin_uechunk;
+extern const vg_plugin vg_plugin_upkg;
 
 const vg_plugin *const vg_plugins[] = {
     &vg_plugin_afs,
+    &vg_plugin_akpk,
     &vg_plugin_bnd,
     &vg_plugin_bsa,
     &vg_plugin_bxf,
@@ -79,9 +83,11 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_tentonspak,
     &vg_plugin_tpf,
     &vg_plugin_tvpk,
+    &vg_plugin_uechunk,
     &vg_plugin_uepak,
     &vg_plugin_unityfs,
     &vg_plugin_unitysf,
+    &vg_plugin_upkg,
     &vg_plugin_wad,
     &vg_plugin_xdvdfs,
     &vg_plugin_yaz0,

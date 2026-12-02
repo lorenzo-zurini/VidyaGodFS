@@ -3666,6 +3666,106 @@ TEST(console_plugins_list_and_code_a_dcx_binder_and_split_binder_through_the_hos
     CHECK(XC == BC);                                //the same files, the same content
 }
 
+// ==========================================================================
+// The Unreal plugins through the host (src/plugins/unreal.c; their own tests: test/plugins/test_unreal.c): an Unreal
+// Engine 1 package (version 68: a texture in a group, a sound) lists its exports as "Group/Name.Class" ranges of its
+// content; the package compressed whole as UE3 chunks (a fully compressed package: zlib blocks of 4 KiB) lists one
+// member, the package itself, which UPKG lists again; CodedSource makes both again bit for bit from content + record.
+// ==========================================================================
+namespace {
+std::vector<uint8_t> unrealPackage(const std::string &Tex, const std::string &Snd) {
+    std::vector<uint8_t> B;
+    auto U8 = [&](uint8_t V) { B.push_back(V); };
+    auto U32 = [&](uint32_t V) { for (int i = 0; i < 4; ++i) U8(uint8_t(V >> (8 * i))); };
+    auto Ci = [&](int32_t V) {   //a compact index: sign, 6 bits, then 7 bits a byte
+        uint32_t A = uint32_t(V < 0 ? -V : V);
+        uint8_t C = uint8_t((V < 0 ? 0x80 : 0) | (A & 0x3F));
+        A >>= 6;
+        U8(uint8_t(C | (A ? 0x40 : 0)));
+        while (A) { uint8_t D = uint8_t(A & 0x7F); A >>= 7; U8(uint8_t(D | (A ? 0x80 : 0))); }
+    };
+    const std::vector<std::string> Names = { "None", "Core", "Engine", "Class", "Package", "Texture", "Sound", "Skins", "JBunny", "Hop" };
+    U32(0x9E2A83C1u); U32(68); U32(1);
+    const size_t F = B.size();
+    for (int i = 0; i < 6; ++i) U32(0);
+    for (int i = 0; i < 16; ++i) U8(uint8_t(i));
+    U32(1); U32(3); U32(uint32_t(Names.size()));
+    const uint32_t NameAt = uint32_t(B.size());
+    for (auto &N : Names) { Ci(int32_t(N.size() + 1)); B.insert(B.end(), N.begin(), N.end()); U8(0); U32(0x70010); }
+    const uint32_t TexAt = uint32_t(B.size());
+    B.insert(B.end(), Tex.begin(), Tex.end());
+    const uint32_t SndAt = uint32_t(B.size());
+    B.insert(B.end(), Snd.begin(), Snd.end());
+    const uint32_t ImpAt = uint32_t(B.size());
+    Ci(1); Ci(4); U32(0); Ci(2);        //Engine (a package)
+    Ci(1); Ci(3); U32(uint32_t(-1)); Ci(5);   //Engine.Texture (a class)
+    Ci(1); Ci(3); U32(uint32_t(-1)); Ci(6);   //Engine.Sound
+    Ci(1); Ci(3); U32(0); Ci(4);        //Package (a class)
+    const uint32_t ExpAt = uint32_t(B.size());
+    Ci(-4); Ci(0); U32(0); Ci(7); U32(0x70004); Ci(0);                                            //Skins.Package, no bytes
+    Ci(-2); Ci(0); U32(1); Ci(8); U32(0x70004); Ci(int32_t(Tex.size())); Ci(int32_t(TexAt));     //Skins/JBunny.Texture
+    Ci(-3); Ci(0); U32(1); Ci(9); U32(0x70004); Ci(int32_t(Snd.size())); Ci(int32_t(SndAt));     //Skins/Hop.Sound
+    const uint32_t Fields[6] = { uint32_t(Names.size()), NameAt, 3, ExpAt, 4, ImpAt };
+    for (int k = 0; k < 6; ++k) for (int i = 0; i < 4; ++i) B[F + 4 * k + i] = uint8_t(Fields[k] >> (8 * i));
+    return B;
+}
+
+std::vector<uint8_t> ue3Chunks(const std::vector<uint8_t> &Data) {
+    std::vector<uint8_t> B, Blocks;
+    auto U32 = [&](uint32_t V) { for (int i = 0; i < 4; ++i) B.push_back(uint8_t(V >> (8 * i))); };
+    const size_t Bs = 4096, Nb = (Data.size() + Bs - 1) / Bs;
+    U32(0x9E2A83C1u); U32(uint32_t(Bs)); U32(0); U32(uint32_t(Data.size()));
+    for (size_t i = 0; i < Nb; ++i) {
+        const size_t N = std::min(Bs, Data.size() - i * Bs);
+        uLongf Zn = compressBound(uLong(N));
+        std::vector<uint8_t> Z(Zn);
+        compress2(Z.data(), &Zn, Data.data() + i * Bs, uLong(N), 6);
+        Blocks.insert(Blocks.end(), Z.begin(), Z.begin() + long(Zn));
+        U32(uint32_t(Zn)); U32(uint32_t(N));
+    }
+    for (int i = 0; i < 4; ++i) B[8 + i] = uint8_t(uint32_t(Blocks.size()) >> (8 * i));
+    B.insert(B.end(), Blocks.begin(), Blocks.end());
+    return B;
+}
+} // namespace
+
+TEST(unreal_plugins_list_and_code_a_package_and_its_fully_compressed_form_through_the_host) {
+    const vg_plugin *Up = plugins::Find("UPKG", 1), *Ec = plugins::Find("UECHUNK", 1);
+    CHECK(Up != nullptr && Ec != nullptr);
+    if (!Up || !Ec) return;
+    std::string Tex, Snd;
+    std::mt19937 R(23);
+    for (int i = 0; i < 20000; ++i) Tex += char(i % 5 ? "bunny skin "[i % 11] : char(R() & 0xFF));
+    for (int i = 0; i < 3001; ++i) Snd += char('a' + R() % 3);
+    const std::vector<uint8_t> Pkg = unrealPackage(Tex, Snd);
+    std::vector<plugins::Member> Ms; std::string Err;
+    CHECK(plugins::List(*Up, *std::make_shared<MemByteSource>(Pkg), Ms, Err));
+    std::vector<uint8_t> Content, Record;
+    CHECK(unityRoundTrip(*Up, Pkg, Content, Record));
+    CHECK_EQ(Content.size(), Tex.size() + Snd.size());
+    size_t Found = 0;
+    for (auto &M : Ms) {
+        const std::string *Want = M.path == "Skins/JBunny.Texture" ? &Tex : M.path == "Skins/Hop.Sound" ? &Snd : nullptr;
+        if (M.path == "Skins.Package") { ++Found; CHECK(M.size == 0); }
+        if (!Want) continue;
+        ++Found;
+        CHECK(M.where == VG_IN_CONTENT && M.size == Want->size() && M.extents.size() == 1);
+        if (M.extents.size() == 1 && M.extents[0].at + M.extents[0].n <= Content.size())
+            CHECK(std::memcmp(Content.data() + M.extents[0].at, Want->data(), Want->size()) == 0);
+    }
+    CHECK_EQ(Found, size_t(3));
+    CHECK(Record.size() < 600);                     //the tables (compressed) and the trailer
+    //compressed whole: one member, the package, which UPKG reads again
+    const std::vector<uint8_t> Ch = ue3Chunks(Pkg);
+    std::vector<plugins::Member> Cs;
+    CHECK(plugins::List(*Ec, *std::make_shared<MemByteSource>(Ch), Cs, Err));
+    CHECK(Cs.size() == 1 && Cs[0].path == "chunk_000000000000" && Cs[0].size == Pkg.size());
+    std::vector<uint8_t> CContent, CRecord;
+    CHECK(unityRoundTrip(*Ec, Ch, CContent, CRecord));
+    CHECK(CContent == Pkg);
+    CHECK(CRecord.size() < 1000);                   //zlib's blocks cost their settings
+}
+
 // KEEP-subtree durability: MODIFYING a file that exists only in a LOWER layer, under an rw-passthrough
 // subtree, must copy up INTO the passthrough source (durable) — not the ephemeral writelayer. This was
 // the "seeded config never persists the game's changes" hole: creates went durable, edits vanished.
