@@ -30,6 +30,7 @@
 #include <unistd.h>
 
 extern const vg_plugin vg_plugin_cab2;
+extern const vg_plugin vg_plugin_cab3;
 static const vg_plugin *P = &vg_plugin_cab2;
 
 /* ---------------------------------------------------------------------------------------------------------------- */
@@ -320,7 +321,7 @@ static uint64_t gv(const uint8_t *p, size_t n, size_t *i) { uint64_t v = 0; for 
 static int explicit_csums;   /* blocks whose checksum the last record keeps (neither computed nor zero) */
 static int msz_blocks, msz_family;   /* the last record's MSZIP blocks, and those of them that are zlib family units */
 static size_t msz_family_at;         /* (where the last family unit is, for the refusal test) */
-static void rec_methods(const uint8_t *r, size_t rn, int cnt[4])
+static void rec_methods(const uint8_t *r, size_t rn, int cnt[5])
 {
     explicit_csums = 0;
     msz_blocks = msz_family = 0;
@@ -355,7 +356,8 @@ static void rec_methods(const uint8_t *r, size_t rn, int cnt[4])
         if (m == 2 || m == 3) i++;
         if (m == 2) { gv(p, n, &i); gv(p, n, &i); }
         if (m == 3) { i++; gv(p, n, &i); gv(p, n, &i); gv(p, n, &i); }
-        if (m >= 0 && m < 4) cnt[m]++;
+        if (m == 4) gv(p, n, &i);   /* (version 3: the payloads kept) */
+        if (m >= 0 && m < 5) cnt[m]++;
     }
 }
 
@@ -379,7 +381,7 @@ static const mem *lst_find(const lst *L, const char *p) { for (size_t i = 0; i <
 static char tmpdir[4096];
 static int have_cabextract;
 
-typedef struct rt { size_t record, content; int methods[4], explicit, mblocks, mfamily; int ok; lst L; ptest_buf c, r; } rt;
+typedef struct rt { size_t record, content; int methods[5], explicit, mblocks, mfamily; int ok; lst L; ptest_buf c, r; } rt;
 
 static int encode_all(const ptest_buf *c, const ptest_buf *r, const uint8_t *cab, size_t n, int backwards)
 {
@@ -558,7 +560,7 @@ static void real_cabinets(int fuzz_small)
     const char *dirs = getenv("VGFS_CAB_DIRS");
     if (!dirs || !*dirs) { fprintf(stderr, "real cabinets: VGFS_CAB_DIRS not set, skipped\n"); return; }
     char *ds = strdup(dirs), *save = NULL;
-    int count = 0, same = 0, tokens = 0, mszip = 0, stored = 0, fuzzed[4] = { 0 }, mblocks = 0, mfamily = 0, msz_cabs = 0;
+    int kept = 0, count = 0, same = 0, tokens = 0, mszip = 0, stored = 0, fuzzed[4] = { 0 }, mblocks = 0, mfamily = 0, msz_cabs = 0;
     size_t tot_cab = 0, tot_rec = 0, msz_cab = 0, msz_rec = 0;
     for (char *d = strtok_r(ds, ":", &save); d; d = strtok_r(NULL, ":", &save)) {
         DIR *D = opendir(d);
@@ -581,7 +583,7 @@ static void real_cabinets(int fuzz_small)
             CHECK(ok);
             CHECK(R.explicit == 0);   /* (every real cabinet here has its checksums right) */
             count++;
-            same += R.methods[2]; tokens += R.methods[3]; mszip += R.methods[1]; stored += R.methods[0];
+            same += R.methods[2]; tokens += R.methods[3]; kept += R.methods[4]; mszip += R.methods[1]; stored += R.methods[0];
             tot_cab += n; tot_rec += R.record;
             mblocks += R.mblocks; mfamily += R.mfamily;
             if (R.methods[1] && !R.methods[2] && !R.methods[3]) { msz_cabs++; msz_cab += n; msz_rec += R.record; }
@@ -598,8 +600,8 @@ static void real_cabinets(int fuzz_small)
         free(names);
     }
     free(ds);
-    fprintf(stderr, "real cabinets: %d, %zu bytes, records %zu bytes (%.2f%%); folders: %d stored, %d MSZIP, %d LZX made again, %d LZX tokens\n",
-            count, tot_cab, tot_rec, tot_cab ? 100.0 * (double)tot_rec / (double)tot_cab : 0.0, stored, mszip, same, tokens);
+    fprintf(stderr, "real cabinets: %d, %zu bytes, records %zu bytes (%.2f%%); folders: %d stored, %d MSZIP, %d LZX made again, %d LZX tokens, %d LZX payloads kept\n",
+            count, tot_cab, tot_rec, tot_cab ? 100.0 * (double)tot_rec / (double)tot_cab : 0.0, stored, mszip, same, tokens, kept);
     fprintf(stderr, "real cabinets, MSZIP: %d of %d blocks the zlib family's; the %d cabinets of MSZIP folders only: %zu bytes, records %zu bytes (%.2f%%)\n",
             mfamily, mblocks, msz_cabs, msz_cab, msz_rec, msz_cab ? 100.0 * (double)msz_rec / (double)msz_cab : 0.0);
 }
@@ -750,6 +752,51 @@ int main(void)
         free(cab);
     }
 
+    /* 4b. version 3: the same kind of folders (coded by MAKECAB's compressor, not as MAKECAB wrote them); a folder whose
+     *     tokens would cost more than its payloads keeps the payloads (method 4): the record never more than the
+     *     payloads (and the index); version 2 keeps tokens; each reads the other's record or refuses it, never wrong */
+    {
+        tfolder fo[3] = { { T_LZX, 17, code, N2, 0, 0, 0, 0 }, { T_LZX, 21, text, N2, 0, 0, 0, 0 }, { T_LZX, 15, noise, N3, 0, 0, 0, 0 } };
+        tfile fi[3] = { { "code.exe", 0, 0, N2, 0 }, { "text.txt", 1, 0, N2, 0 }, { "noise.bin", 2, 0, N3, 0 } };
+        topts o = { 0 }; o.tail_word = 1;
+        size_t n;
+        uint8_t *cab = make_cab(fo, 3, fi, 3, &o, &n);
+        rt R2, R3;
+        const vg_plugin *P2 = P;
+        CHECK(roundtrip(cab, n, "LZX tokens, version 2", 0, 16, &R2));
+        P = &vg_plugin_cab3;
+        CHECK(roundtrip(cab, n, "LZX tokens or payloads, version 3", have_cabextract, 48, &R3));
+        CHECK(member_is(&R3, "code.exe", code, N2) && member_is(&R3, "text.txt", text, N2) && member_is(&R3, "noise.bin", noise, N3));
+        CHECK(R2.methods[3] == 3 && R2.methods[4] == 0);
+        CHECK(R3.methods[3] + R3.methods[4] == 3 && R3.methods[4] >= 1);
+        CHECK(R3.record < R2.record && R3.record <= n);
+        fprintf(stderr, "LZX version 3: %zu bytes, record %zu (version 2: %zu); folders: %d tokens, %d payloads kept\n", n, R3.record, R2.record, R3.methods[3], R3.methods[4]);
+        /* a record whose kept payloads run past its index (100 bytes cut before it, the footer moved to match): refused
+         * when it is opened, not when a block is read */
+        {
+            ptest_buf rr2 = { 0 };
+            size_t ixat = (size_t)r32(R3.r.p + R3.r.n - 24), ixn = R3.r.n - 24 - ixat;
+            ptest_buf_write(&rr2, R3.r.p, ixat - 100);
+            ptest_buf_write(&rr2, R3.r.p + ixat, ixn + 24);
+            w32(rr2.p + rr2.n - 24, (uint32_t)(ixat - 100));
+            ptest_mem mc, mr;
+            vg_reader rc = ptest_reader(&mc, R3.c.p, R3.c.n), rrd = ptest_reader(&mr, rr2.p, rr2.n);
+            char e2[512];
+            void *E = P->encoder_open(&rc, &rrd, e2, sizeof e2);
+            CHECK(E == NULL);
+            if (E) P->encoder_close(E);
+            free(rr2.p);
+        }
+        /* version 2's encoder reads version 3's record (method 4) as version 3's does */
+        P = P2;
+        CHECK(encode_all(&R3.c, &R3.r, cab, n, 1));
+        P = &vg_plugin_cab3;
+        if (fuzz) fuzz_cab(cab, n, fuzz / 5, "LZX version 3");
+        P = P2;
+        rt_free(&R2); rt_free(&R3);
+        free(cab);
+    }
+
     /* 5. hand-made LZX: verbatim literal blocks and odd uncompressed blocks, blocks and raw runs across frame ends */
     {
         static const int ht[6] = { 1, 3, 1, 3, 3, 1 };
@@ -844,6 +891,10 @@ int main(void)
     }
 
     /* 8. the real ones */
+    {   /* the real cabinets by version 3 when asked (CAB_VERSION=3) */
+        const char *v = getenv("CAB_VERSION");
+        if (v && atoi(v) == 3) P = &vg_plugin_cab3;
+    }
     real_cabinets(fuzz / 5);
 
     free(text); free(code); free(noise); free(mix);

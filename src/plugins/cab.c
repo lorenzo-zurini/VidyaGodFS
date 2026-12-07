@@ -33,6 +33,11 @@
  * it makes (at most CAB_KEEP bytes of them; the oldest go first), and starts over from the first reproduced folder only
  * when a frame it dropped is asked for again.
  *
+ * VERSION 3 decodes as version 2, except that an LZX folder MAKECAB 1.00 does not make again and whose tokens (with its
+ * trees) would cost more than its CFDATA payloads keeps the payloads themselves (method 4: back to back in the record,
+ * their content still decoded): a fallback never costs more than the folder's compressed bytes. Version 2's records
+ * read the same in both; version 2 never makes method 4.
+ *
  * Refused in version 1: Quantum folders, folders continued from or into another cabinet of a set (iFolder 0xFFFD..0xFFFF
  * or a CFDATA block of no uncompressed bytes), LZX folders whose CFDATA blocks are not one LZX frame each (every
  * cabinet MAKECAB or CABARC made has one frame per block), and anything that does not encode back bit for bit.
@@ -63,7 +68,7 @@
 #define CAB_SECOND_PARTITION 0x10000u    /* what MAKECAB 1.00 passes its LZX compressor */
 #define CAB_MAX_CFDATA (8u + 255u + 65535u)
 
-enum { M_STORED = 0, M_MSZIP = 1, M_LZX_SAME = 2, M_LZX_TOKENS = 3 };
+enum { M_STORED = 0, M_MSZIP = 1, M_LZX_SAME = 2, M_LZX_TOKENS = 3, M_RAW = 4 };   /* M_RAW: version 3, the payloads kept */
 enum { CS_COMPUTED = 0, CS_ZERO = 1, CS_STORED = 2, CS_WITH_RESERVE = 3 };
 enum { FF_STD_SIZES = 1, FF_ZERO_RESERVE = 2, FF_DATA_IS_UNCOMP = 4, FF_ALL_COMPUTED = 8, FF_ALL_ZERO = 16 };
 
@@ -1143,7 +1148,7 @@ static int eidx_parse(eidx *X, uint8_t *ix, size_t ixn, uint64_t recsize, uint64
         efold *F = &X->f[i];
         F->method = (uint8_t)cur_u8(&c); F->flags = (uint8_t)cur_u8(&c);
         F->coff = cur_v(&c); F->nblocks = cur_v(&c); F->usize = cur_v(&c);
-        if (c.bad || F->method > 3 || (F->flags & ~31u) || F->nblocks > 65535 || total + F->nblocks > CAB_MAX_BLOCKS || F->usize > (uint64_t)F->nblocks * CAB_FRAME)
+        if (c.bad || F->method > 4 || (F->flags & ~31u) || F->nblocks > 65535 || total + F->nblocks > CAB_MAX_BLOCKS || F->usize > (uint64_t)F->nblocks * CAB_FRAME)
             return fail(err, errlen, "the CAB record's folder %u does not read", i);
         if (total + F->nblocks > bcap) {
             size_t nc = bcap ? bcap : 64;
@@ -1194,6 +1199,15 @@ static int eidx_parse(eidx *X, uint8_t *ix, size_t ixn, uint64_t recsize, uint64
                     if (B[k].cbData < 3 || t > B[k].cbData - 3 || n < 1 + t) c.bad = 1;
                     B[k].tail = (uint32_t)t;
                 }
+            }
+        }
+        if (F->method == M_RAW) {
+            /* the payloads, back to back from pay_at */
+            uint64_t at = F->pay_at = cur_v(&c);
+            if (F->flags & FF_DATA_IS_UNCOMP) c.bad = 1;
+            for (uint64_t k = 0; k < F->nblocks; k++) {
+                if (at < 8 || at > payend || B[k].cbData > payend - at) { c.bad = 1; break; }
+                B[k].seg_at = at; B[k].seg_n = B[k].cbData; at += B[k].cbData;
             }
         }
         if (F->method == M_LZX_SAME || F->method == M_LZX_TOKENS) {
@@ -1381,6 +1395,9 @@ static int enc_block(enc *E, uint64_t g, char *err, size_t errlen)
             return fail(err, errlen, "folder %u block %llu's MSZIP record does not encode: %s", f, (unsigned long long)k, why);
         break;
     }
+    case M_RAW:
+        if (rread(E->record, B->seg_at, pl, B->cbData)) return fail(err, errlen, "the CAB record does not read");
+        break;
     case M_LZX_SAME:
         if (enc_frame(E, f, g, err, errlen)) return VG_ERR;
         if (E->frn[g] != B->cbData) return fail(err, errlen, "folder %u block %llu: the MAKECAB frame is %u bytes, the record says %u", f, (unsigned long long)k, E->frn[g], B->cbData);
@@ -1484,6 +1501,9 @@ typedef struct dec {
     vgz_search *zs;                    /* the zlib family's search over the cabinet's MSZIP blocks */
     uint8_t frame[CAB_FRAME], frame2[CAB_FRAME];
     chain ch; int chain_ok;            /* the MAKECAB chain: every LZX folder so far was made again */
+    int v3;                            /* version 3: a folder whose tokens cost more than its payloads keeps the payloads */
+    buf hold;                          /* (version 3) an LZX folder's token segments until they are known to be smaller */
+    uint64_t nraw;                     /* folders kept as their payloads */
     uint64_t nfamily;                  /* MSZIP blocks the zlib family made again */
 } dec;
 
@@ -1561,7 +1581,7 @@ static int dec_sink(void *arg, const uint8_t *p, uint32_t n, uint32_t un)
 /* One pass over an LZX folder: every frame decoded; its real bytes written to the content from frame `write_from` on;
  * with S, fed to the MAKECAB chain (which stops at its first frame that differs); with capture, its tokens and trees
  * recorded and each frame encoded again from them and compared. *written: frames whose content is written. */
-static int dec_lzx_pass(dec *D, uint32_t f, uint64_t write_from, dsink *S, int capture, uint64_t *written)
+static int dec_lzx_pass(dec *D, uint32_t f, uint64_t write_from, dsink *S, int capture, uint64_t *written, uint64_t cap, int *toobig)
 {
     const cfolder *F = &D->C.f[f];
     const uint32_t resD = D->C.resD;
@@ -1598,7 +1618,11 @@ static int dec_lzx_pass(dec *D, uint32_t f, uint64_t write_from, dsink *S, int c
                 fail(D->err, D->errlen, "folder %u block %llu: its LZX tokens do not encode back to it", f, (unsigned long long)k); goto out;
             }
             memcpy(D->blk + 8 + resD, D->tmp.p, B->cbData);
-            if (dec_record(D, D->seg.p, D->seg.n)) goto out;
+            if (cap) {   /* (version 3) held until the folder's tokens are known to cost less than its payloads */
+                buf_put(&D->hold, D->seg.p, D->seg.n);
+                if (D->hold.oom) { fail(D->err, D->errlen, "out of memory"); goto out; }
+                if (D->hold.n + D->trees.n > cap) { *toobig = 1; rc = VG_OK; goto out; }
+            } else if (dec_record(D, D->seg.p, D->seg.n)) goto out;
             D->seglen[g] = (uint32_t)D->seg.n;
         } else memcpy(D->blk + 8 + resD, pl, B->cbData);
         if (dec_check_block(D, f, g)) goto out;
@@ -1611,6 +1635,44 @@ static int dec_lzx_pass(dec *D, uint32_t f, uint64_t write_from, dsink *S, int c
     rc = VG_OK;
 out:
     if (have_e) lzxe_free(&e);
+    free(d->win); free(d);
+    return rc;
+}
+
+/* (version 3) An LZX folder kept as its payloads: every frame decoded again from the folder's start (the content from
+ * frame write_from on), every payload into the record, every block checked. */
+static int dec_lzx_raw(dec *D, uint32_t f, uint64_t write_from)
+{
+    const cfolder *F = &D->C.f[f];
+    const uint32_t resD = D->C.resD;
+    lzxd *d = malloc(sizeof *d);
+    int rc = VG_ERR;
+    if (!d || lzxd_init(d, F->wbits, F->usize)) { free(d); return fail(D->err, D->errlen, "out of memory"); }
+    D->fi[f].method = M_RAW;
+    D->fi[f].pay_at = D->recn;
+    for (uint64_t k = 0; k < F->nblocks; k++) {
+        const uint64_t g = F->first + k;
+        const cblock *B = &D->C.b[g];
+        const uint8_t *pl = D->orig + 8 + resD;
+        if (dec_read_block(D, g)) goto out;
+        if (k >= write_from) {
+            const char *why = lzxd_frame(d, pl, B->cbData, k * CAB_FRAME, B->cbUncomp, NULL, NULL);
+            if (why) { fail(D->err, D->errlen, "folder %u block %llu: %s", f, (unsigned long long)k, why); goto out; }
+            lzxd_copy(d, k * CAB_FRAME, B->cbUncomp, D->frame);
+            if (e8_applies(d->e8flag, d->e8size, k, B->cbUncomp)) e8_inverse(D->frame, B->cbUncomp, k * CAB_FRAME, d->e8size);
+            if (dec_content(D, D->frame, B->cbUncomp)) goto out;
+        } else {
+            const char *why = lzxd_frame(d, pl, B->cbData, k * CAB_FRAME, B->cbUncomp, NULL, NULL);
+            if (why) { fail(D->err, D->errlen, "folder %u block %llu: %s", f, (unsigned long long)k, why); goto out; }
+        }
+        if (dec_record(D, pl, B->cbData)) goto out;
+        D->seglen[g] = B->cbData;
+        memcpy(D->blk + 8 + resD, pl, B->cbData);
+        if (dec_check_block(D, f, g)) goto out;
+    }
+    D->nraw++;
+    rc = VG_OK;
+out:
     free(d->win); free(d);
     return rc;
 }
@@ -1675,13 +1737,23 @@ static int dec_folder(dec *D, uint32_t f)
     if (D->chain_ok) {
         dsink S = { D, f, 0, 0 };
         if (chain_start(&D->ch, F->wbits, CAB_SECOND_PARTITION, F->usize)) S.bad = 1;
-        else if (dec_lzx_pass(D, f, 0, &S, 0, &written)) return VG_ERR;
+        else if (dec_lzx_pass(D, f, 0, &S, 0, &written, 0, NULL)) return VG_ERR;
         if (!S.bad) { I->method = M_LZX_SAME; I->second = CAB_SECOND_PARTITION; return VG_OK; }
         D->chain_ok = 0; chain_free(&D->ch);
     }
     I->method = M_LZX_TOKENS;
     I->pay_at = D->recn;
-    if (dec_lzx_pass(D, f, written, NULL, 1, &written)) return VG_ERR;
+    if (D->v3) {
+        /* the tokens held; past the payloads' bytes, the payloads instead (a fallback costs no more than the folder) */
+        uint64_t pay = 0;
+        int toobig = 0;
+        for (uint64_t k = 0; k < F->nblocks; k++) pay += D->C.b[F->first + k].cbData;
+        D->hold.n = 0;
+        if (dec_lzx_pass(D, f, written, NULL, 1, &written, pay ? pay : 1, &toobig)) return VG_ERR;
+        if (toobig) { D->hold.n = 0; return dec_lzx_raw(D, f, written); }
+        if (dec_record(D, D->hold.p, D->hold.n)) return VG_ERR;
+        D->hold.n = 0;
+    } else if (dec_lzx_pass(D, f, written, NULL, 1, &written, 0, NULL)) return VG_ERR;
     if (written != F->nblocks) return fail(D->err, D->errlen, "folder %u: not every frame was written", f);
     I->trees_at = D->recn; I->trees_n = D->trees.n;
     return dec_record(D, D->trees.p, D->trees.n);
@@ -1730,6 +1802,7 @@ static void dec_index(dec *D, buf *ix)
                 if (rread(D->r, B[k].at + 8, t, C->resD)) { ix->oom = 1; break; }
                 buf_put(ix, t, C->resD);
             }
+        if (I->method == M_RAW) buf_v(ix, I->pay_at);
         if (I->method == M_MSZIP || I->method == M_LZX_TOKENS) {
             buf_v(ix, I->pay_at);
             for (uint32_t k = 0; k < F->nblocks; k++) {
@@ -1757,14 +1830,15 @@ static int dec_check_index(dec *D, const buf *ix, uint64_t recsize)
     for (uint32_t i = 0; ok && i < C->nfolders; i++) {
         const efold *F = &X.f[i]; const dfold *I = &D->fi[i];
         ok = F->method == I->method && F->coff == C->f[i].coff && F->usize == C->f[i].usize && F->ustart == C->f[i].ustart && F->nblocks == C->f[i].nblocks;
-        if (ok && I->method != M_STORED && I->method != M_MSZIP) ok = F->wbits == I->wbits;
+        if (ok && I->method != M_STORED && I->method != M_MSZIP && I->method != M_RAW) ok = F->wbits == I->wbits;
+        if (ok && I->method == M_RAW) ok = F->pay_at == I->pay_at;
         if (ok && I->method == M_LZX_TOKENS) ok = F->trees_at == I->trees_at && F->trees_n == I->trees_n && F->e8flag == I->e8flag && F->e8size == I->e8size;
     }
     for (uint32_t f = 0; ok && f < C->nfolders; f++)
         for (uint64_t g = C->f[f].first; ok && g < C->f[f].first + C->f[f].nblocks; g++) {
             const eblk *B = &X.b[g]; const cblock *Q = &C->b[g];
             ok = B->at == Q->at && B->cbData == Q->cbData && B->cbUncomp == Q->cbUncomp && B->mode == D->mode[g] && (B->mode != CS_STORED || B->csum == Q->csum);
-            if (ok && (D->fi[f].method == M_MSZIP || D->fi[f].method == M_LZX_TOKENS)) ok = B->seg_n == D->seglen[g];
+            if (ok && (D->fi[f].method == M_MSZIP || D->fi[f].method == M_LZX_TOKENS || D->fi[f].method == M_RAW)) ok = B->seg_n == D->seglen[g];
             if (ok && D->fi[f].method == M_MSZIP) ok = B->tail == D->tail[g];
         }
     eidx_free(&X);
@@ -1798,13 +1872,14 @@ out:
     return rc2;
 }
 
-static int cab_decode(const vg_reader *container, vg_writer *content, vg_writer *record, char *err, size_t errlen)
+static int cab_decode_v(const vg_reader *container, vg_writer *content, vg_writer *record, int v3, char *err, size_t errlen)
 {
     dec *D = calloc(1, sizeof *D);
     if (!D) return fail(err, errlen, "out of memory");
     int rc = VG_ERR;
     buf ix = { 0 };
     D->r = container; D->content = content; D->record = record; D->err = err; D->errlen = errlen; D->tee = 1; D->chain_ok = 1;
+    D->v3 = v3;
     if (cab_parse(container, &D->C, err, errlen)) goto out;
     const cab *C = &D->C;
     D->orig = malloc(CAB_MAX_CFDATA); D->blk = malloc(CAB_MAX_CFDATA);
@@ -1845,13 +1920,23 @@ out:
     buf_free(&ix);
     if (D) {
         chain_free(&D->ch);
-        buf_free(&D->tc); buf_free(&D->tr); buf_free(&D->tmp); buf_free(&D->seg); buf_free(&D->trees);
+        buf_free(&D->tc); buf_free(&D->tr); buf_free(&D->tmp); buf_free(&D->seg); buf_free(&D->trees); buf_free(&D->hold);
         free(D->orig); free(D->blk); free(D->fi); free(D->mode); free(D->seglen); free(D->tail);
         vgz_search_free(D->zs);
         cab_free(&D->C);
         free(D);
     }
     return rc;
+}
+
+static int cab_decode(const vg_reader *container, vg_writer *content, vg_writer *record, char *err, size_t errlen)
+{
+    return cab_decode_v(container, content, record, 0, err, errlen);
+}
+
+static int cab_decode3(const vg_reader *container, vg_writer *content, vg_writer *record, char *err, size_t errlen)
+{
+    return cab_decode_v(container, content, record, 1, err, errlen);
 }
 
 /* ------------------------------------------------------------------------------------------------------------------ */
@@ -1869,5 +1954,13 @@ const vg_plugin vg_plugin_cab2 = {
     VG_PLUGIN_ABI, "CAB", 2,
     "Microsoft Cabinet (MSCF): stored, MSZIP and LZX folders; LZX made again by MAKECAB 1.00, MSZIP by zlib, where they can be",
     cab_recognise, cab_list, cab_decode, cab_encoded_size, cab_encoder_open, cab_encode, enc_close,
+    0, NULL, NULL, NULL, NULL   /* no side inputs */
+};
+
+const vg_plugin vg_plugin_cab3 = {
+    VG_PLUGIN_ABI, "CAB", 3,
+    "Microsoft Cabinet (MSCF): as version 2, and an LZX folder no encoder here makes again whose tokens would cost more "
+    "than its payloads keeps the payloads (never more than the cabinet's bytes)",
+    cab_recognise, cab_list, cab_decode3, cab_encoded_size, cab_encoder_open, cab_encode, enc_close,
     0, NULL, NULL, NULL, NULL   /* no side inputs */
 };

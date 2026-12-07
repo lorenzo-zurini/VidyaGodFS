@@ -9,6 +9,7 @@ extern const vg_plugin vg_plugin_bzip2;
 extern const vg_plugin vg_plugin_bzip22;
 extern const vg_plugin vg_plugin_cab;
 extern const vg_plugin vg_plugin_cab2;
+extern const vg_plugin vg_plugin_cab3;
 extern const vg_plugin vg_plugin_cdsector;
 extern const vg_plugin vg_plugin_cfb;
 extern const vg_plugin vg_plugin_cso;
@@ -115,6 +116,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_bzip22,
     &vg_plugin_cab,
     &vg_plugin_cab2,
+    &vg_plugin_cab3,
     &vg_plugin_cdsector,
     &vg_plugin_cdsector2,
     &vg_plugin_cfb,
