@@ -96,6 +96,7 @@ extern const vg_plugin vg_plugin_bfres;
 extern const vg_plugin vg_plugin_bntx;
 extern const vg_plugin vg_plugin_cpk;
 extern const vg_plugin vg_plugin_yaz03;
+extern const vg_plugin vg_plugin_wwbank;
 
 const vg_plugin *const vg_plugins[] = {
     &vg_plugin_afs,
@@ -182,6 +183,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_vfs4a2,
     &vg_plugin_wad,
     &vg_plugin_wbfs,
+    &vg_plugin_wwbank,
     &vg_plugin_xdvdfs,
     &vg_plugin_xz,
     &vg_plugin_yaz0,

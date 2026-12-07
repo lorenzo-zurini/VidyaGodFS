@@ -4764,6 +4764,28 @@ TEST(troika_vpk_recognised_by_its_directory) {
     CHECK(P && P->recognise(&Rd) == 0);
 }
 
+// ==========================================================================
+// A Wwise sound bank through the host (src/plugins/wwbank.c; its own tests: test/plugins/test_wwbank.c): BKHD, DIDX,
+// DATA of two sounds, HIRC; WWBANK lists the sounds by ID and CodedSource makes the bank again bit for bit.
+// ==========================================================================
+TEST(wwise_bank_through_the_host) {
+    std::mt19937 R(5);
+    std::vector<uint8_t> S1(3000), S2(5000);
+    for (auto &C : S1) C = uint8_t(R());
+    for (auto &C : S2) C = uint8_t(R());
+    std::vector<uint8_t> B;
+    auto W = [&](uint32_t V) { for (int I = 0; I < 4; ++I) B.push_back(uint8_t(V >> (8 * I))); };
+    auto Tag = [&](const char *T) { B.insert(B.end(), T, T + 4); };
+    Tag("BKHD"); W(16); W(62); W(0x1234); W(0); W(0);
+    Tag("DIDX"); W(24); W(1001); W(0); W(3000); W(1002); W(3008); W(5000);
+    Tag("DATA"); W(8008); B.insert(B.end(), S1.begin(), S1.end()); B.resize(B.size() + 8, 0); B.insert(B.end(), S2.begin(), S2.end());
+    Tag("HIRC"); W(5); B.insert(B.end(), { 1, 2, 3, 4, 5 });
+    NxCoded X = NxRound("WWBANK", 1, B);
+    CHECK(X.Ok && X.Ms.size() == 2 && NxFind(X.Ms, "1001.wem") && NxFind(X.Ms, "1002.wem"));
+    CHECK(X.C.size() == 8000 && std::memcmp(X.C.data(), S1.data(), 3000) == 0 && std::memcmp(X.C.data() + 3000, S2.data(), 5000) == 0);
+    CHECK(X.R.size() < 400);
+}
+
 // KEEP-subtree durability: MODIFYING a file that exists only in a LOWER layer, under an rw-passthrough
 // subtree, must copy up INTO the passthrough source (durable) — not the ephemeral writelayer. This was
 // the "seeded config never persists the game's changes" hole: creates went durable, edits vanished.
