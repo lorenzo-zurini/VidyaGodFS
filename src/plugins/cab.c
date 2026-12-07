@@ -43,6 +43,11 @@
  * installers were made): when it makes the folder again the cabinet's later folders are tried with it too, as method 5
  * (fields as method 2's). One cabinet's reproduced folders are all one compressor's.
  *
+ * VERSION 5 decodes as version 4, and a Quantum folder (method 2: Internet Explorer 4's cabinets) too: its frames decoded
+ * by qtm.h into the content, its payloads kept in the record as method 4 (no Quantum compressor is known, and a frame's
+ * parse, which qtm.h makes the frame again from, costs about as much as the frame itself). Versions 1-4 still refuse
+ * Quantum, in listing too.
+ *
  * Refused in version 1: Quantum folders, folders continued from or into another cabinet of a set (iFolder 0xFFFD..0xFFFF
  * or a CFDATA block of no uncompressed bytes), LZX folders whose CFDATA blocks are not one LZX frame each (every
  * cabinet MAKECAB or CABARC made has one frame per block), and anything that does not encode back bit for bit.
@@ -55,6 +60,7 @@
 #include "vgplugin.h"
 #include "deflate.h"
 #include "lzxmakecab.h"
+#include "qtm.h"
 #include "zfamily.h"
 
 #include <stdarg.h>
@@ -218,7 +224,7 @@ static void sort_runs(const cab *c, uint32_t *v, uint32_t *tmp, uint32_t n)
     memcpy(v, tmp, n * sizeof *v);
 }
 
-static int cab_parse(const vg_reader *r, cab *c, char *err, size_t errlen)
+static int cab_parse_q(const vg_reader *r, cab *c, int quantum, char *err, size_t errlen)
 {
     uint8_t h[40], t[CAB_MAX_NAME + 1];
     memset(c, 0, sizeof *c);
@@ -253,7 +259,11 @@ static int cab_parse(const vg_reader *r, cab *c, char *err, size_t errlen)
         if (rread(r, off + i * fsz, h, 8)) return fail(err, errlen, "the folder table does not read");
         F->coff = le32(h); F->nblocks = le16(h + 4); F->type = le16(h + 6);
         F->method = F->type & 15;
-        if (F->method == 2) return fail(err, errlen, "folder %u is Quantum coded: refused (not in CAB version 1)", i);
+        if (F->method == 2 && !quantum) return fail(err, errlen, "folder %u is Quantum coded: refused (not in CAB version 1)", i);
+        if (F->method == 2) {
+            F->wbits = (F->type >> 8) & 31;
+            if (F->wbits < 10 || F->wbits > 21) return fail(err, errlen, "folder %u: Quantum window of %u bits (10..21 exist)", i, F->wbits);
+        }
         if (F->method > 3) return fail(err, errlen, "folder %u has unknown compression type 0x%04x", i, F->type);
         if (F->method == 3) {
             F->wbits = (F->type >> 8) & 31;
@@ -413,10 +423,11 @@ static int lmem_cmp(const void *a, const void *b)
     return x->n < y->n ? -1 : x->n > y->n;
 }
 
-static int cab_list(const vg_reader *container, vg_member_fn fn, void *user, char *err, size_t errlen)
+
+static int cab_list_q(const vg_reader *container, int quantum, vg_member_fn fn, void *user, char *err, size_t errlen)
 {
     cab C;
-    if (cab_parse(container, &C, err, errlen)) { cab_free(&C); return VG_ERR; }
+    if (cab_parse_q(container, &C, quantum, err, errlen)) { cab_free(&C); return VG_ERR; }
     int rc = VG_ERR;
     char *paths = NULL; lmem *m = NULL; size_t *pat = NULL;
     char tmp[VG_MAX_PATH + 1];
@@ -483,6 +494,9 @@ out:
     free(paths); free(m); free(pat); buf_free(&P); cab_free(&C);
     return rc;
 }
+
+static int cab_list(const vg_reader *c, vg_member_fn fn, void *user, char *err, size_t errlen) { return cab_list_q(c, 0, fn, user, err, errlen); }
+static int cab_list5(const vg_reader *c, vg_member_fn fn, void *user, char *err, size_t errlen) { return cab_list_q(c, 1, fn, user, err, errlen); }
 
 /* ------------------------------------------------------------------------------------------------------------------ */
 /* checksums                                                                                                            */
@@ -1514,6 +1528,7 @@ typedef struct dec {
     chain ch; int chain_ok;            /* the MAKECAB chain: every LZX folder so far was made again */
     int v3;                            /* version 3: a folder whose tokens cost more than its payloads keeps the payloads */
     int v4;                            /* version 4: LZX folders MAKECAB does not make again tried with the ITSS compressor */
+    int v5;                            /* version 5: Quantum folders decoded (their payloads kept: method 4) */
     int variant, made_again;           /* the chain's compressor; folders it made so far */
     buf hold;                          /* (version 3) an LZX folder's token segments until they are known to be smaller */
     uint64_t nraw;                     /* folders kept as their payloads */
@@ -1690,11 +1705,44 @@ out:
     return rc;
 }
 
+/* (version 5) A Quantum folder: decoded (qtm.h) into the content, its payloads kept in the record (method 4, as version
+ * 3's kept LZX folders): no Quantum compressor is known, and a frame's parse costs about as much as its payload. */
+static int dec_qtm_raw(dec *D, uint32_t f)
+{
+    const cfolder *F = &D->C.f[f];
+    const uint32_t resD = D->C.resD;
+    qtm *q = qtm_new(F->wbits);
+    int rc = VG_ERR;
+    if (!q) return fail(D->err, D->errlen, "out of memory");
+    D->fi[f].method = M_RAW;
+    D->fi[f].pay_at = D->recn;
+    for (uint64_t k = 0; k < F->nblocks; k++) {
+        const uint64_t g = F->first + k;
+        const cblock *B = &D->C.b[g];
+        const uint8_t *pl = D->orig + 8 + resD;
+        if (k + 1 < F->nblocks && B->cbUncomp != CAB_FRAME) { fail(D->err, D->errlen, "folder %u: a Quantum block of other than 32768 bytes before the last", f); goto out; }
+        if (dec_read_block(D, g)) goto out;
+        const char *why = qtm_decode(q, pl, B->cbData, D->frame, B->cbUncomp, NULL, NULL, NULL);
+        if (why) { fail(D->err, D->errlen, "folder %u block %llu: %s", f, (unsigned long long)k, why); goto out; }
+        if (dec_content(D, D->frame, B->cbUncomp)) goto out;
+        if (dec_record(D, pl, B->cbData)) goto out;
+        D->seglen[g] = B->cbData;
+        memcpy(D->blk + 8 + resD, pl, B->cbData);
+        if (dec_check_block(D, f, g)) goto out;
+    }
+    D->nraw++;
+    rc = VG_OK;
+out:
+    qtm_free(q);
+    return rc;
+}
+
 static int dec_folder(dec *D, uint32_t f)
 {
     const cfolder *F = &D->C.f[f];
     const uint32_t resD = D->C.resD;
     dfold *I = &D->fi[f];
+    if (F->method == 2) return dec_qtm_raw(D, f);
     I->method = (uint8_t)(F->method == 0 ? M_STORED : F->method == 1 ? M_MSZIP : M_LZX_TOKENS);
     I->wbits = (uint8_t)F->wbits;
     I->pay_at = I->trees_at = D->recn;
@@ -1895,15 +1943,15 @@ out:
     return rc2;
 }
 
-static int cab_decode_v(const vg_reader *container, vg_writer *content, vg_writer *record, int v3, char *err, size_t errlen, int v4)
+static int cab_decode_v(const vg_reader *container, vg_writer *content, vg_writer *record, int v3, char *err, size_t errlen, int v4, int v5)
 {
     dec *D = calloc(1, sizeof *D);
     if (!D) return fail(err, errlen, "out of memory");
     int rc = VG_ERR;
     buf ix = { 0 };
     D->r = container; D->content = content; D->record = record; D->err = err; D->errlen = errlen; D->tee = 1; D->chain_ok = 1;
-    D->v3 = v3; D->v4 = v4;
-    if (cab_parse(container, &D->C, err, errlen)) goto out;
+    D->v3 = v3; D->v4 = v4; D->v5 = v5;
+    if (cab_parse_q(container, &D->C, v5, err, errlen)) goto out;
     const cab *C = &D->C;
     D->orig = malloc(CAB_MAX_CFDATA); D->blk = malloc(CAB_MAX_CFDATA);
     D->fi = calloc(C->nfolders ? C->nfolders : 1, sizeof *D->fi);
@@ -1954,17 +2002,22 @@ out:
 
 static int cab_decode(const vg_reader *container, vg_writer *content, vg_writer *record, char *err, size_t errlen)
 {
-    return cab_decode_v(container, content, record, 0, err, errlen, 0);
+    return cab_decode_v(container, content, record, 0, err, errlen, 0, 0);
 }
 
 static int cab_decode3(const vg_reader *container, vg_writer *content, vg_writer *record, char *err, size_t errlen)
 {
-    return cab_decode_v(container, content, record, 1, err, errlen, 0);
+    return cab_decode_v(container, content, record, 1, err, errlen, 0, 0);
 }
 
 static int cab_decode4(const vg_reader *container, vg_writer *content, vg_writer *record, char *err, size_t errlen)
 {
-    return cab_decode_v(container, content, record, 1, err, errlen, 1);
+    return cab_decode_v(container, content, record, 1, err, errlen, 1, 0);
+}
+
+static int cab_decode5(const vg_reader *container, vg_writer *content, vg_writer *record, char *err, size_t errlen)
+{
+    return cab_decode_v(container, content, record, 1, err, errlen, 1, 1);
 }
 
 /* ------------------------------------------------------------------------------------------------------------------ */
@@ -1998,5 +2051,12 @@ const vg_plugin vg_plugin_cab4 = {
     "Microsoft Cabinet (MSCF): as version 3, and LZX folders the MAKECAB compressor does not make again tried with the "
     "ITSS one (cabinet.dll's: PhysX's installers), made again bit for bit at no cost",
     cab_recognise, cab_list, cab_decode4, cab_encoded_size, cab_encoder_open, cab_encode, enc_close,
+    0, NULL, NULL, NULL, NULL   /* no side inputs */
+};
+
+const vg_plugin vg_plugin_cab5 = {
+    VG_PLUGIN_ABI, "CAB", 5,
+    "Microsoft Cabinet (MSCF): as version 4, and Quantum folders decoded (Internet Explorer 4's cabinets), their payloads kept",
+    cab_recognise, cab_list5, cab_decode5, cab_encoded_size, cab_encoder_open, cab_encode, enc_close,
     0, NULL, NULL, NULL, NULL   /* no side inputs */
 };

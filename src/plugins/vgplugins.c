@@ -115,6 +115,7 @@ extern const vg_plugin vg_plugin_xcompress;
 extern const vg_plugin vg_plugin_sevenzip;
 extern const vg_plugin vg_plugin_godotpck;
 extern const vg_plugin vg_plugin_rvz;
+extern const vg_plugin vg_plugin_cab5;
 
 const vg_plugin *const vg_plugins[] = {
     &vg_plugin_afs,
@@ -140,6 +141,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_cab2,
     &vg_plugin_cab3,
     &vg_plugin_cab4,
+    &vg_plugin_cab5,
     &vg_plugin_cdsector,
     &vg_plugin_cdsector2,
     &vg_plugin_cfb,

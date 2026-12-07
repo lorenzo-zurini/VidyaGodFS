@@ -4668,6 +4668,100 @@ TEST(esp_plugin_lists_records_and_codes_plugin_files_through_the_host) {
 
 
 
+#include "plugins/qtm.h"
+
+// ==========================================================================
+// NAM's Internet Explorer 4 and Netscape bundle through the host (src/plugins: zipseq.c, qtm.c and cab.c's version 5;
+// their own tests: test/plugins/test_zipseq.c, test_qtm.c, test_cabq.c). A Netscape-style installer: a stub, then two
+// zips each after a header record; ZIPSEQ lists both zips' files, and CodedSource makes it again bit for bit. A cabinet
+// with a Quantum folder (its frames made by qtm.h): CAB 5 decodes it and CodedSource makes it again; CAB 4 refuses it.
+// ==========================================================================
+TEST(nam_bundle_plugins_through_the_host) {
+    const vg_plugin *Zs = plugins::Find("ZIPSEQ", 1), *C5 = plugins::Find("CAB", 5), *C4 = plugins::Find("CAB", 4);
+    CHECK(Zs != nullptr && C5 != nullptr && C4 != nullptr);
+    if (!Zs || !C5 || !C4) return;
+    auto U16 = [](std::vector<uint8_t> &B, uint32_t V) { B.push_back(uint8_t(V)); B.push_back(uint8_t(V >> 8)); };
+    auto U32 = [&](std::vector<uint8_t> &B, uint32_t V) { U16(B, V & 0xFFFF); U16(B, V >> 16); };
+    // a zip of one stored file at the end of B
+    auto Zip = [&](std::vector<uint8_t> &B, const std::string &Name, const std::string &Data) {
+        const size_t S = B.size();
+        U32(B, 0x04034b50); U16(B, 20); U16(B, 0); U16(B, 0); U16(B, 0); U16(B, 0);
+        U32(B, uint32_t(crc32(0, (const Bytef *)Data.data(), uInt(Data.size())))); U32(B, uint32_t(Data.size())); U32(B, uint32_t(Data.size()));
+        U16(B, uint32_t(Name.size())); U16(B, 0);
+        B.insert(B.end(), Name.begin(), Name.end()); B.insert(B.end(), Data.begin(), Data.end());
+        const size_t Cd = B.size() - S;
+        U32(B, 0x02014b50); U16(B, 20); U16(B, 20); U16(B, 0); U16(B, 0); U16(B, 0); U16(B, 0);
+        U32(B, uint32_t(crc32(0, (const Bytef *)Data.data(), uInt(Data.size())))); U32(B, uint32_t(Data.size())); U32(B, uint32_t(Data.size()));
+        U16(B, uint32_t(Name.size())); U16(B, 0); U16(B, 0); U16(B, 1); U16(B, 0); U32(B, 0x20); U32(B, 0);
+        B.insert(B.end(), Name.begin(), Name.end());
+        const size_t Cds = B.size() - S - Cd;
+        U32(B, 0x06054b50); U16(B, 0); U16(B, 0); U16(B, 1); U16(B, 1); U32(B, uint32_t(Cds)); U32(B, uint32_t(Cd)); U16(B, 0);
+    };
+    std::vector<uint8_t> A = { 'M', 'Z' };
+    A.resize(3000, 0x90);
+    std::string D1(2000, 'a'), D2;
+    for (int i = 0; i < 5000; ++i) D2 += char("netscape communicator "[i % 22]);
+    U32(A, 3); A.insert(A.end(), { 0xE8, 0x54, 0xF1 }); U32(A, 0);
+    Zip(A, "cd.ini", D1);
+    U32(A, 3); A.insert(A.end(), { 0xE8, 0x55, 0xF2 }); U32(A, 0);
+    Zip(A, "setup.exe", D2);
+    MemByteSource ASrc(A);
+    std::vector<plugins::Member> Ms; std::string Err;
+    CHECK(plugins::List(*Zs, ASrc, Ms, Err));
+    CHECK(Ms.size() == 2 && Ms[0].path == "cd.ini" && Ms[1].path == "setup.exe");
+    PcW Cw, Rw; vg_writer CW{ &Cw, PcW::Put }, RW{ &Rw, PcW::Put };
+    vg_reader Rd = PcReader(A);
+    char E[512] = "";
+    CHECK(Zs->decode(&Rd, &CW, &RW, E, sizeof E) == VG_OK);
+    auto Out = plugins::CodedSource(*Zs, std::make_shared<MemByteSource>(Cw.B), std::make_shared<MemByteSource>(Rw.B), Err);
+    CHECK(Out != nullptr);
+    if (Out) {
+        std::vector<uint8_t> Got(A.size());
+        CHECK(Out->preadAll(Got.data(), Got.size(), 0) && Got == A);
+    }
+    // a cabinet: one Quantum folder of one frame (literals and a match, made by qtm.h), one file
+    std::string Q;
+    for (int i = 0; i < 9000; ++i) Q += char("internet explorer 4 "[i % 20]);
+    std::vector<uint8_t> Ops;
+    auto V = [&](uint64_t X) { while (X >= 128) { Ops.push_back(uint8_t(X | 128)); X >>= 7; } Ops.push_back(uint8_t(X)); };
+    V(20); V(259); V(20);   // 20 literals, then matches 20 back to the end
+    size_t Done = 20 + 259;
+    while (Done < Q.size()) { size_t L = std::min<size_t>(259, Q.size() - Done); if (L < 3) break; V(0); V(L); V(20); Done += L; }
+    V(Q.size() - Done);
+    qtm *Qm = qtm_new(16);
+    std::vector<uint8_t> Pay(40000);
+    const size_t Pn = qtm_compress(Qm, (const uint8_t *)Q.data(), uint32_t(Q.size()), Ops.data(), Ops.size(), Pay.data(), Pay.size());
+    qtm_free(Qm);
+    CHECK(Pn != size_t(-1));
+    if (Pn == size_t(-1)) return;
+    std::vector<uint8_t> C;
+    const std::string Fn = "ie4.txt";
+    const size_t Hdr = 36, Ft = 8, Fi = 16 + Fn.size() + 1, Dat = Hdr + Ft + Fi, Total = Dat + 8 + Pn;
+    C.insert(C.end(), { 'M', 'S', 'C', 'F' }); U32(C, 0); U32(C, uint32_t(Total)); U32(C, 0); U32(C, uint32_t(Hdr + Ft)); U32(C, 0);
+    C.push_back(3); C.push_back(1); U16(C, 1); U16(C, 1); U16(C, 0); U16(C, 0x1234); U16(C, 0);
+    U32(C, uint32_t(Dat)); U16(C, 1); U16(C, 2 | 7 << 4 | 16 << 8);
+    U32(C, uint32_t(Q.size())); U32(C, 0); U16(C, 0); U16(C, 0x5A21); U16(C, 0x6000); U16(C, 0x20);
+    C.insert(C.end(), Fn.begin(), Fn.end()); C.push_back(0);
+    U32(C, 0); U16(C, uint32_t(Pn)); U16(C, uint32_t(Q.size()));
+    C.insert(C.end(), Pay.begin(), Pay.begin() + long(Pn));
+    MemByteSource CSrc(C);
+    Ms.clear();
+    CHECK(plugins::List(*C5, CSrc, Ms, Err));
+    CHECK(Ms.size() == 1 && Ms[0].path == "ie4.txt" && Ms[0].size == Q.size());
+    CHECK(!plugins::List(*C4, CSrc, Ms, Err));
+    PcW Cw2, Rw2; vg_writer CW2{ &Cw2, PcW::Put }, RW2{ &Rw2, PcW::Put };
+    vg_reader Rd2 = PcReader(C);
+    CHECK(C5->decode(&Rd2, &CW2, &RW2, E, sizeof E) == VG_OK);
+    bool Found = Cw2.B.size() >= Q.size() && std::search(Cw2.B.begin(), Cw2.B.end(), Q.begin(), Q.end()) != Cw2.B.end();
+    CHECK(Found);
+    auto Out2 = plugins::CodedSource(*C5, std::make_shared<MemByteSource>(Cw2.B), std::make_shared<MemByteSource>(Rw2.B), Err);
+    CHECK(Out2 != nullptr);
+    if (Out2) {
+        std::vector<uint8_t> Got(C.size());
+        CHECK(Out2->preadAll(Got.data(), Got.size(), 0) && Got == C);
+    }
+}
+
 // KEEP-subtree durability: MODIFYING a file that exists only in a LOWER layer, under an rw-passthrough
 // subtree, must copy up INTO the passthrough source (durable) — not the ephemeral writelayer. This was
 // the "seeded config never persists the game's changes" hole: creates went durable, edits vanished.
