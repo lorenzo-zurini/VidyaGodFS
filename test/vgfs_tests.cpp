@@ -41,6 +41,7 @@
 #include "lzmaenc.h"
 #include "plugins/bz2x.h"
 #include "d7z.h"
+#include "dcl.h"
 #include "flacx.h"
 #include <cmath>
 #include <chrono>
@@ -10961,4 +10962,32 @@ TEST(arena_global_bsa_through_the_host) {
     B[B.size() - 4] = 45;   // (the second file's size one more)
     vg_reader Rd2 = PcReader(B);
     CHECK(P->recognise(&Rd2) == 0);
+}
+
+// ==========================================================================
+// Caesar III's mission pack through the host (src/plugins/c3pak.c; its own tests: test/plugins/test_c3pak.c): a 50-slot
+// table and one mission (its two words, a PKWARE DCL chunk behind its length, a raw run); C3PAK lists the mission as its
+// chunks' bytes (exploded, then raw), decodes the pack with a small record (implode makes the chunk again), and
+// CodedSource makes it again bit for bit.
+// ==========================================================================
+TEST(caesar3_mission_pack_through_the_host) {
+    std::vector<uint8_t> Grid(26244), Run(333);
+    for (size_t I = 0; I < Grid.size(); ++I) Grid[I] = uint8_t(I % 162 < 100 ? 0 : 1 + I % 7);
+    for (size_t I = 0; I < Run.size(); ++I) Run[I] = uint8_t((I * 2654435761u) >> 11);
+    dcl *W = dcl_new();
+    size_t Len = 0;
+    dcl_implode(W, Grid.data(), Grid.size(), 0, 6, nullptr, 0, &Len);
+    std::vector<uint8_t> Z(Len);
+    dcl_implode(W, Grid.data(), Grid.size(), 0, 6, Z.data(), Len, &Len);
+    dcl_free(W);
+    std::vector<uint8_t> P(200, 0);
+    auto U32 = [&](uint32_t V) { for (int I = 0; I < 4; ++I) P.push_back(uint8_t(V >> (8 * I))); };
+    P[0] = 200;
+    U32(0); U32(0x66); U32(uint32_t(Z.size()));
+    P.insert(P.end(), Z.begin(), Z.end());
+    P.insert(P.end(), Run.begin(), Run.end());
+    NxCoded X = NxRound("C3PAK", 1, P);
+    CHECK(X.Ok && X.Ms.size() == 1 && NxFind(X.Ms, "mission_00"));
+    CHECK(X.C.size() == Grid.size() + Run.size() && std::memcmp(X.C.data(), Grid.data(), Grid.size()) == 0);
+    CHECK(X.R.size() < 600);
 }
