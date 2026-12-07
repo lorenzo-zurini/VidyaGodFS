@@ -12,11 +12,11 @@
  * block is compressed, and the run still open goes into the next block. So the block ends before the open run's first
  * byte; the last block ends with the input. This plugin finds those places in the decoded bytes the same way.
  *
- * DECODE, per stream: bzip2 1.0.8's decompressor (third_party/bzip2108, vendored, symbols renamed) inflates it; each
- * block's bytes are compressed again ALONE (a stream of their own, at the stream's block size: its block's bits are the
- * same) and its bits compared with the stream's where they must be; then the end marker, the combined CRC and the zero
- * padding. A stream whose every bit is made so is MADE: its record is its block size and per block its decoded bytes,
- * its bits and its CRC.
+ * DECODE, per stream: bz2x.h's decoder (bzip2 1.0.8's decompressor, adapted) inflates it; each block's bytes are
+ * compressed again ALONE by bz2x.h's encoder (bzip2 1.0.x's compressor, adapted: the block it makes of those bytes as a
+ * stream of their own, at the stream's block size, whose bits are the same) and its bits compared with the stream's
+ * where they must be; then the end marker, the combined CRC and the zero padding. A stream whose every bit is made so is
+ * MADE: its record is its block size and per block its decoded bytes, its bits and its CRC.
  *
  * VERSION 1 keeps any other stream (another compressor's: 7-Zip's, lbzip2's, a randomised block of bzip2 0.9's, padding
  * that is not zeros) RAW: its bytes in the record (it still decodes: its content is its decoded bytes). VERSION 2 tries
@@ -42,8 +42,7 @@
  * Bounds: a block's decoded bytes at most 64 MiB (bzip2's runs give at most about 46 MB), a stream's decoded bytes at
  * most 2^46, at most 2^24 streams. Recognised: "BZh", a digit 1-9 and a block's or the end's magic, in 14 bytes or more.
  */
-#include "bzip2108/bz108_names.h"
-#include "bzip2108/bzlib.h"
+#include "bz2x.h"
 #include "bzmodel.h"
 #include "vgplugin.h"
 
@@ -163,48 +162,17 @@ static int blocker_byte(blocker *b, unsigned c, uint64_t *bstart, uint64_t *bend
 /* ---- one block compressed alone ------------------------------------------------------------------------------------- */
 
 typedef struct alone {
-    unsigned char *out;      /* the stream bzip2 made of the block's bytes alone (a byte of slack after it) */
-    size_t cap;
-    uint64_t blen;           /* its block's bits: [32, 32 + blen) of out */
+    bz2x_enc *enc;              /* bzip2 1.0.x's compressor (made at first use) */
+    const unsigned char *bits;  /* the block's bits, from bit 0 (inside enc; zero bytes after them) */
+    uint64_t blen;
     uint32_t crc;
 } alone;
 
-/* the block d[0, n) at block size `level`; 0, or -1 (out of memory, or bzip2 did not make one block) */
+/* the block d[0, n) at block size `level`; 0, or -1 (out of memory, or bzip2 would not make one block of them) */
 static int alone_make(alone *a, const unsigned char *d, size_t n, unsigned level)
 {
-    size_t need = n + n / 100 + 1200;
-    if (need > a->cap) {
-        unsigned char *q = realloc(a->out, need + 8);
-        if (!q) return -1;
-        a->out = q;
-        a->cap = need;
-    }
-    bz_stream z;
-    memset(&z, 0, sizeof z);
-    if (BZ2_bzCompressInit(&z, (int)level, 0, 30) != BZ_OK) return -1;
-    z.next_in = (char *)(uintptr_t)d;
-    z.avail_in = (unsigned)n;
-    z.next_out = (char *)a->out;
-    z.avail_out = (unsigned)a->cap;
-    int r;
-    do r = BZ2_bzCompress(&z, BZ_FINISH); while (r == BZ_FINISH_OK && z.avail_out);
-    size_t m = a->cap - z.avail_out;
-    BZ2_bzCompressEnd(&z);
-    if (r != BZ_STREAM_END || m < 4 + 10 + 10) return -1;
-    memset(a->out + m, 0, 8);
-    if (getbits(a->out, 32, 48) != 0x314159265359ull) return -1;
-    a->crc = (uint32_t)getbits(a->out, 80, 32);
-    for (unsigned pad = 0; pad < 8; ++pad) {
-        uint64_t total = 8ull * m - pad;
-        if (total < 32 + 80 + 80) break;
-        uint64_t blen = total - 32 - 80;
-        if (getbits(a->out, 32 + blen, 48) == 0x177245385090ull && getbits(a->out, 32 + blen + 48, 32) == a->crc &&
-            getbits(a->out, total, pad) == 0) {
-            a->blen = blen;
-            return 0;
-        }
-    }
-    return -1;
+    if (!a->enc && !(a->enc = bz2x_enc_new())) return -1;
+    return bz2x_block(a->enc, d, n, level, &a->bits, &a->blen, &a->crc) == 0 ? 0 : -1;
 }
 
 /* ---- the streams ---------------------------------------------------------------------------------------------------- */
@@ -223,46 +191,43 @@ static int stream_head(const vg_reader *c, uint64_t at, unsigned *level)
     return 1;
 }
 
-/* the stream at `at` inflated (its bytes to out when out is given): its length and decoded size. 0, or -1. */
+/* a decoder's input: the file's bytes [pos, end) */
+typedef struct rdin { const vg_reader *c; uint64_t pos, end; } rdin;
+static size_t rdin_fn(void *user, unsigned char *buf, size_t cap)
+{
+    rdin *r = user;
+    if (r->pos >= r->end) return 0;
+    size_t k = r->end - r->pos < cap ? (size_t)(r->end - r->pos) : cap;
+    if (rd(r->c, r->pos, buf, k) != VG_OK) return 0;
+    r->pos += k;
+    return k;
+}
+
+/* the stream at `at` inflated (its bytes to sink when given), as bzip2 1.0.8 inflates it: its length and decoded size.
+ * 0, or -1. */
 typedef int (*sink_fn)(void *user, const unsigned char *p, size_t n);
-static int inflate_stream(const vg_reader *c, uint64_t at, unsigned char *in, unsigned char *outb, sink_fn sink, void *user,
+static int inflate_stream(const vg_reader *c, uint64_t at, bz2x_dec *d, unsigned char *outb, sink_fn sink, void *user,
                           uint64_t *used, uint64_t *usize)
 {
-    bz_stream z;
-    memset(&z, 0, sizeof z);
-    if (BZ2_bzDecompressInit(&z, 0, 0) != BZ_OK) return -1;
-    uint64_t pos = at, tin = 0, tout = 0;
-    int rc = -1;
+    rdin r = { c, at, c->size };
+    bz2x_dec_start(d, rdin_fn, &r);
+    uint64_t tout = 0;
     for (;;) {
-        if (z.avail_in == 0) {
-            if (pos >= c->size) break;
-            size_t k = c->size - pos < BUFN ? (size_t)(c->size - pos) : BUFN;
-            if (rd(c, pos, in, k) != VG_OK) break;
-            z.next_in = (char *)in;
-            z.avail_in = (unsigned)k;
-            pos += k;
-        }
-        unsigned before = z.avail_in;
-        z.next_out = (char *)outb;
-        z.avail_out = BUFN;
-        int r = BZ2_bzDecompress(&z);
-        tin += before - z.avail_in;
-        size_t made = BUFN - z.avail_out;
+        size_t made;
+        int x = bz2x_dec_read(d, outb, BUFN, &made);
         tout += made;
-        if (made && sink && sink(user, outb, made) != 0) break;
-        if (r == BZ_STREAM_END) { *used = tin; *usize = tout; rc = 0; break; }
-        if (r != BZ_OK) break;
-        if (tout > (1ull << 46)) break;
+        if (made && sink && sink(user, outb, made) != 0) return -1;
+        if (x == BZ2X_END) { *used = bz2x_dec_used(d); *usize = tout; return 0; }
+        if (x != BZ2X_MORE || tout > (1ull << 46)) return -1;
     }
-    BZ2_bzDecompressEnd(&z);
-    return rc;
 }
 
 static int walk(const vg_reader *c, bwalk *w, char *err, size_t errlen)
 {
     memset(w, 0, sizeof *w);
-    unsigned char *in = malloc(BUFN), *out = malloc(BUFN);
-    if (!in || !out) { free(in); free(out); seterr(err, errlen, "bzip2: out of memory"); return VG_ERR; }
+    bz2x_dec *in = bz2x_dec_new();
+    unsigned char *out = malloc(BUFN);
+    if (!in || !out) { bz2x_dec_free(in); free(out); seterr(err, errlen, "bzip2: out of memory"); return VG_ERR; }
     uint64_t pos = 0, total = 0;
     int rc = VG_OK;
     while (pos < c->size) {
@@ -288,7 +253,7 @@ static int walk(const vg_reader *c, bwalk *w, char *err, size_t errlen)
         total += usize;
         pos += used;
     }
-    free(in);
+    bz2x_dec_free(in);
     free(out);
     if (rc != VG_OK) { bwalk_free(w); return VG_ERR; }
     w->tail_at = pos;
@@ -515,7 +480,7 @@ static void benc_free(benc *e)
 {
     if (!e) return;
     free_index(&e->x);
-    free(e->a.out);
+    bz2x_enc_free(e->a.enc);
     vgbm_free(e->m);
     free(e->blk);
     free(e->tmp);
@@ -572,8 +537,8 @@ static int block_bits(benc *e, const bx *s, uint64_t k, char *err, size_t errlen
     if (q->kind == B_ALONE) {
         if (alone_make(&e->a, e->blk, (size_t)q->cn, s->level) != 0) { seterr(err, errlen, "bzip2: a block is not made again (out of memory?)"); return VG_ERR; }
         if (e->a.blen != q->blen || e->a.crc != q->crc) { seterr(err, errlen, "bzip2: block %llu is not made again as its record says", (unsigned long long)k); return VG_ERR; }
-        e->cbits = e->a.out;
-        e->coff = 32;
+        e->cbits = e->a.bits;
+        e->coff = 0;
     } else {
         if (!e->m && !(e->m = vgbm_new())) { seterr(err, errlen, "bzip2: out of memory"); return VG_ERR; }
         if (rec_bytes(e, q->rec_at, q->nbody, err, errlen) != VG_OK) return VG_ERR;
@@ -703,8 +668,8 @@ static int block_done(checker *k, size_t n)
     memset(k->orig + m, 0, 8);
     uint64_t s0 = k->bit & 7, nb = k->a.blen;
     for (uint64_t p = 0; p < nb && k->ok;) {
-        if (nb - p >= 8) { if (get8(k->orig, s0 + p) != get8(k->a.out, 32 + p)) k->ok = 0; p += 8; }
-        else { if (getbits(k->orig, s0 + p, (unsigned)(nb - p)) != getbits(k->a.out, 32 + p, (unsigned)(nb - p))) k->ok = 0; p = nb; }
+        if (nb - p >= 8) { if (get8(k->orig, s0 + p) != get8(k->a.bits, p)) k->ok = 0; p += 8; }
+        else { if (getbits(k->orig, s0 + p, (unsigned)(nb - p)) != getbits(k->a.bits, p, (unsigned)(nb - p))) k->ok = 0; p = nb; }
     }
     if (!k->ok) return 0;
     bblock q;
@@ -745,52 +710,38 @@ static int check_sink(void *user, const unsigned char *p, size_t n)
 
 /* ---- the model pass (version 2) ------------------------------------------------------------------------------------ */
 
-/* bzip2 1.0.8 inflating a stream again, its output compared with the bytes the model's parser gives */
+/* bzip2 1.0.8's decoder inflating a stream again (its bytes [at, at + used)), its output compared with the bytes the
+ * model's parser gives */
 typedef struct follower {
-    bz_stream z;
-    int live, end_seen;
-    const vg_reader *c;
-    uint64_t pos, end;
-    unsigned char *in, *out;
+    bz2x_dec *d;
+    rdin r;
+    int end_seen;
+    unsigned char *out;
     size_t oat, on;
 } follower;
 
-static int fol_open(follower *f, const vg_reader *c, uint64_t at, uint64_t used, unsigned char *in, unsigned char *out)
+static void fol_open(follower *f, bz2x_dec *d, const vg_reader *c, uint64_t at, uint64_t used, unsigned char *out)
 {
     memset(f, 0, sizeof *f);
-    if (BZ2_bzDecompressInit(&f->z, 0, 0) != BZ_OK) return -1;
-    f->live = 1;
-    f->c = c;
-    f->pos = at;
-    f->end = at + used;
-    f->in = in;
+    f->d = d;
+    f->r.c = c;
+    f->r.pos = at;
+    f->r.end = at + used;
     f->out = out;
-    return 0;
+    bz2x_dec_start(d, rdin_fn, &f->r);
 }
-
-static void fol_close(follower *f) { if (f->live) BZ2_bzDecompressEnd(&f->z); f->live = 0; }
 
 /* more output (0), or none (-1: the stream's end, or it does not inflate) */
 static int fol_more(follower *f)
 {
     while (!f->end_seen) {
-        if (f->z.avail_in == 0 && f->pos < f->end) {
-            size_t k = f->end - f->pos < BUFN ? (size_t)(f->end - f->pos) : BUFN;
-            if (rd(f->c, f->pos, f->in, k) != VG_OK) return -1;
-            f->z.next_in = (char *)f->in;
-            f->z.avail_in = (unsigned)k;
-            f->pos += k;
-        }
-        unsigned before = f->z.avail_in;
-        f->z.next_out = (char *)f->out;
-        f->z.avail_out = BUFN;
-        int r = BZ2_bzDecompress(&f->z);
+        size_t made;
+        int r = bz2x_dec_read(f->d, f->out, BUFN, &made);
         f->oat = 0;
-        f->on = BUFN - f->z.avail_out;
-        if (r == BZ_STREAM_END) f->end_seen = 1;
-        else if (r != BZ_OK) return -1;
+        f->on = made;
+        if (r == BZ2X_END) f->end_seen = 1;
+        else if (r != BZ2X_MORE) return -1;
         if (f->on) return 0;
-        if (!f->end_seen && f->z.avail_in == before && f->pos >= f->end) return -1;
     }
     return -1;
 }
@@ -920,7 +871,8 @@ static int bz_decode_v(const vg_reader *c, unsigned ver, vg_writer *content, vg_
     bwalk w;
     if (walk(c, &w, err, errlen) != VG_OK) return VG_ERR;
     int rc = VG_ERR;
-    unsigned char *in = malloc(BUFN), *out = malloc(BUFN), *buf = malloc(BUFN);
+    bz2x_dec *in = bz2x_dec_new();
+    unsigned char *out = malloc(BUFN), *buf = malloc(BUFN);
     bx *S = calloc(w.n ? (size_t)w.n : 1, sizeof *S);
     vbuf blocks = { 0 }, ix = { 0 };
     bindex back = { 0 };
@@ -967,9 +919,8 @@ static int bz_decode_v(const vg_reader *c, unsigned ver, vg_writer *content, vg_
             /* the model, its content checked against bzip2 1.0.8's again */
             uint32_t comb = 0;
             uint64_t end_bit = 0;
-            if (fol_open(&f, c, s->at, s->used, in, out) != 0) { seterr(err, errlen, "bzip2: out of memory"); goto done; }
+            fol_open(&f, in, c, s->at, s->used, out);
             int r = model_stream(c, s, &P, &f, &blocks, &comb, &end_bit, err, errlen);
-            fol_close(&f);
             if (r < 0) goto done;
             if (r == 1) {
                 q->kind = K_MODEL;
@@ -1041,8 +992,7 @@ static int bz_decode_v(const vg_reader *c, unsigned ver, vg_writer *content, vg_
     }
     rc = VG_OK;
 done:
-    fol_close(&f);
-    free(in);
+    bz2x_dec_free(in);
     free(out);
     free(buf);
     free(S);
@@ -1050,7 +1000,7 @@ done:
     free(ix.p);
     free(k.blk);
     free(k.orig);
-    free(k.a.out);
+    bz2x_enc_free(k.a.enc);
     vgbm_free(P.m);
     free(P.win);
     free(P.bodies.p);

@@ -1,4 +1,4 @@
-/* test_bzip2.c - the BZIP2 plugin, version 1: bzip2 files made here with the plugins' own bzip2 1.0.8 (one block; many
+/* test_bzip2.c - the BZIP2 plugin, version 1: bzip2 files made here with bz2x.h's bzip2 1.0.x compressor (one block; many
  * blocks at block size 1, with long runs of one byte across their ends, where bzip2 carries the open run into the next
  * block; several streams at several block sizes, an empty one; tails of zeros and of junk; a stream whose padding bits are
  * not zeros: kept raw) decode to their bytes and are made again bit for bit from content + record, at any offset.
@@ -9,8 +9,7 @@
  */
 #include "psimple.h"
 
-#include "bzip2108/bz108_names.h"
-#include "bzip2108/bzlib_private.h"
+#include "bz2x.h"
 
 #include <time.h>
 
@@ -18,12 +17,13 @@ static const vg_plugin *P, *P1, *P2;
 
 static void stream(ptest_buf *b, const unsigned char *d, size_t n, int level)
 {
-    unsigned cap = (unsigned)(n + n / 100 + 1200);
-    char *o = malloc(cap);
-    unsigned m = cap;
-    int r = BZ2_bzBuffToBuffCompress(o, &m, (char *)(uintptr_t)d, (unsigned)n, level, 0, 30);
-    CHECK(r == BZ_OK);
-    b_put(b, o, m);
+    size_t cap = BZ2X_BOUND(n);
+    unsigned char *o = malloc(cap);
+    bz2x_enc *e = bz2x_enc_new();
+    size_t m = e && o ? bz2x_compress(e, o, cap, d, n, (unsigned)level) : SIZE_MAX;
+    CHECK(m != SIZE_MAX);
+    if (m != SIZE_MAX) b_put(b, o, m);
+    bz2x_enc_free(e);
     free(o);
 }
 
@@ -300,7 +300,7 @@ static void wblock(wbits *w, const unsigned char *d, size_t n, const wopts *o, u
     if (o->rnd) {
         int togo = 0, tpos = 0;
         for (size_t i = 0; i < rn; ++i) {
-            if (togo == 0) { togo = BZ2_rNums[tpos]; if (++tpos == 512) tpos = 0; }
+            if (togo == 0) { togo = bz2x_rnums[tpos]; if (++tpos == 512) tpos = 0; }
             togo--;
             r[i] ^= (unsigned char)(togo == 1);
         }
@@ -369,7 +369,7 @@ static void wblock(wbits *w, const unsigned char *d, size_t n, const wopts *o, u
         }
         for (unsigned g = 0; g < groups; ++g)
             for (size_t i = g * 50; i < nm && i < g * 50 + 50; ++i) rf[sel[g]][mtf[i]]++;
-        for (unsigned t = 0; t < ng; ++t) BZ2_hbMakeCodeLengths(len[t], rf[t], (int)alpha, (int)o->maxlen);
+        for (unsigned t = 0; t < ng; ++t) bz2x_code_lengths(len[t], rf[t], (int)alpha, (int)o->maxlen);
     }
     /* longer codes stay a prefix code */
     for (unsigned k = 0; k < o->odd_lens; ++k) { unsigned t = k % ng, v = (k * 37) % alpha; if (len[t][v] < 20) len[t][v]++; }
@@ -437,13 +437,13 @@ static void wstream(ptest_buf *out, const unsigned char *d, const size_t *cuts, 
     free(w.b.p);
 }
 
-/* the stream inflates to want with bzip2 1.0.8 (the writer above writes bzip2 streams) */
+/* the stream inflates to want with bzip2 1.0.8's decoder (the writer above writes bzip2 streams) */
 static int inflates_to(const ptest_buf *b, const unsigned char *want, size_t n)
 {
-    unsigned m = (unsigned)n + 16;
-    char *o = malloc(m);
-    int r = BZ2_bzBuffToBuffDecompress(o, &m, (char *)b->p, (unsigned)b->n, 0, 0);
-    int ok = r == BZ_OK && m == n && memcmp(o, want, n) == 0;
+    size_t m = 0;
+    unsigned char *o = malloc(n + 16);
+    int r = bz2x_decompress(o, n + 16, &m, b->p, b->n, NULL);
+    int ok = r == 0 && m == n && memcmp(o, want, n) == 0;
     free(o);
     return ok;
 }

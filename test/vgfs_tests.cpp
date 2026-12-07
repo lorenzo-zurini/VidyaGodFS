@@ -38,6 +38,7 @@
 #include <zdict.h>
 #include "plugins/zsengine.h"
 #include "lzmaenc.h"
+#include "plugins/bz2x.h"
 #include "flacstep.h"
 #include <cmath>
 #include <chrono>
@@ -3579,8 +3580,6 @@ TEST(stream_plugins_gzip_then_tar_through_the_host) {
 // in one, as an encoder that cuts blocks its own way does). BZIP2 1 keeps it raw; BZIP2 2 keeps each block as the
 // model's few bytes, and CodedSource makes the stream again bit for bit from content + record, read in odd pieces.
 // ==========================================================================
-extern "C" int vgbz108_BZ2_bzBuffToBuffCompress(char *, unsigned *, char *, unsigned, int, int, int);
-extern "C" int vgbz108_BZ2_bzBuffToBuffDecompress(char *, unsigned *, char *, unsigned, int, int);
 TEST(bzip2_model_through_the_host) {
     const vg_plugin *B1 = plugins::Find("BZIP2", 1), *B2 = plugins::Find("BZIP2", 2);
     CHECK(B1 != nullptr && B2 != nullptr);
@@ -3589,9 +3588,12 @@ TEST(bzip2_model_through_the_host) {
     auto Bits = [&](const std::vector<uint8_t> &V, uint64_t P, unsigned N) { uint64_t X = 0; for (unsigned i = 0; i < N; ++i) X = X << 1 | Bit(V, P + i); return X; };
     //a one-block stream of bzip2 1.0.8's: its block's bits (after "BZh9", before the end marker) and its CRC
     auto Block = [&](const std::string &Text, std::vector<int> &Out, uint32_t &Crc) {
-        std::vector<char> Z(Text.size() + Text.size() / 100 + 1200);
-        unsigned Zn = unsigned(Z.size());
-        CHECK(vgbz108_BZ2_bzBuffToBuffCompress(Z.data(), &Zn, const_cast<char *>(Text.data()), unsigned(Text.size()), 9, 0, 30) == 0);
+        std::vector<uint8_t> Z(BZ2X_BOUND(Text.size()));
+        bz2x_enc *Enc = bz2x_enc_new();
+        const size_t Zn = Enc ? bz2x_compress(Enc, Z.data(), Z.size(), reinterpret_cast<const unsigned char *>(Text.data()), Text.size(), 9) : SIZE_MAX;
+        bz2x_enc_free(Enc);
+        CHECK(Zn != SIZE_MAX);
+        if (Zn == SIZE_MAX) return;
         std::vector<uint8_t> S(Z.begin(), Z.begin() + Zn);
         for (unsigned Pad = 0; Pad < 8; ++Pad) {
             const uint64_t End = uint64_t(S.size()) * 8 - Pad - 80;
@@ -3617,9 +3619,9 @@ TEST(bzip2_model_through_the_host) {
     std::vector<uint8_t> A = { 'B', 'Z', 'h', '9' };
     for (size_t i = 0; i < Bs.size(); i += 8) { uint8_t V = 0; for (int k = 0; k < 8; ++k) V = uint8_t(V << 1 | Bs[i + k]); A.push_back(V); }
     const std::string Want = X + Y;
-    std::vector<char> Back(Want.size() + 16);
-    unsigned Bn = unsigned(Back.size());
-    CHECK(vgbz108_BZ2_bzBuffToBuffDecompress(Back.data(), &Bn, reinterpret_cast<char *>(A.data()), unsigned(A.size()), 0, 0) == 0 &&
+    std::vector<unsigned char> Back(Want.size() + 16);
+    size_t Bn = 0;
+    CHECK(bz2x_decompress(Back.data(), Back.size(), &Bn, A.data(), A.size(), nullptr) == 0 &&
           Bn == Want.size() && std::memcmp(Back.data(), Want.data(), Bn) == 0);
     struct W { std::vector<uint8_t> B; static int Put(void *Ctx, const void *Bytes, size_t Len) { auto *w = static_cast<W *>(Ctx); w->B.insert(w->B.end(), (const uint8_t *)Bytes, (const uint8_t *)Bytes + Len); return VG_OK; } };
     vg_reader Rd{ &A, A.size(), [](void *C, uint64_t At, void *Buf, size_t N) { std::memcpy(Buf, static_cast<std::vector<uint8_t> *>(C)->data() + At, N); return VG_OK; } };

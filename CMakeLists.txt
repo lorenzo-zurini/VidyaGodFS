@@ -76,18 +76,12 @@ target_compile_options(vgfs_plugins PRIVATE -O2 -Wall -Wextra -Wshadow -Wvla $<$
 # bundles it. The family was checked with zlib 1.4 (zfamily.h: VGZ_ZLIB_CHECKED), and a record refuses a zlib that does
 # not give its known-answer check. The LZMA family is ours (src/plugins/lzmadec.c, lzmaenc.c: LZMA, LZMA2 and xz decoders,
 # and the LZMA SDK 9.20's and liblzma 5.4.5's encoders' decisions, adapted): INNO, UNITYFS, XZ and the coding algebra use it.
-# LZ4 (lz4x.c: lz4 r117, r131 and 1.9.4's decisions), PKWARE's DCL implode (dcl.c) and Storm's Huffman coder (mpqhuff.c)
-# are plugin sources like any other, adapted from lz4 (BSD-2) and StormLib (MIT).
+# LZ4 (lz4x.c: lz4 r117, r131 and 1.9.4's decisions), PKWARE's DCL implode (dcl.c), Storm's Huffman coder (mpqhuff.c) and
+# bzip2 (bz2x*.c: bzip2 1.0.8's decoder and 1.0.x's compressor) are plugin sources like any other, adapted from lz4
+# (BSD-2), StormLib (MIT) and bzip2 (BSD-style).
 find_package(ZLIB REQUIRED)
-# BZIP2 makes bzip2 streams again with bzip2 1.0.8 (third_party/bzip2108: unchanged, BSD-style), its symbols renamed
-# (bz108_names.h) so that it links beside the system's libbz2, built without its file functions (BZ_NO_STDIO)
-add_library(vgfs_bz108 STATIC third_party/bzip2108/vg_blocksort.c third_party/bzip2108/vg_huffman.c third_party/bzip2108/vg_crctable.c
-            third_party/bzip2108/vg_randtable.c third_party/bzip2108/vg_compress.c third_party/bzip2108/vg_decompress.c
-            third_party/bzip2108/vg_bzlib.c third_party/bzip2108/vg_error.c)
-set_target_properties(vgfs_bz108 PROPERTIES C_STANDARD 99 POSITION_INDEPENDENT_CODE ON)
-target_compile_options(vgfs_bz108 PRIVATE -O2 -w)
 target_include_directories(vgfs_plugins PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
-target_link_libraries(vgfs_plugins PUBLIC vgfs_lzxmakecab vgfs_bz108 ZLIB::ZLIB)
+target_link_libraries(vgfs_plugins PUBLIC vgfs_lzxmakecab ZLIB::ZLIB)
 # ZSTD and ZSTDDICT make Tears of the Kingdom's frames again with level-19 encoders adapted from zstd 1.4.5, 1.3.7 and 1.5.7
 # (src/plugins/zstd145/zs145.c and the others: one file each, BSD, their notice kept): compiled as libzstd is, without
 # the plugins' warnings
@@ -226,9 +220,6 @@ if(VGFS_BUILD_TESTS)
         add_executable(vgfs_ptest_${N} ${T})
         set_target_properties(vgfs_ptest_${N} PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON)
         target_include_directories(vgfs_ptest_${N} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/test/plugins)
-        if(N STREQUAL "bzip2")   # bzip2 streams with the plugins' own bzip2 1.0.8 ("bzip2108/bzlib.h")
-            target_include_directories(vgfs_ptest_${N} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
-        endif()
         if(N STREQUAL "zstd")   # it makes test frames of other settings (and trains a dictionary) with the system's libzstd
             target_link_libraries(vgfs_ptest_${N} PRIVATE PkgConfig::LIBZSTD)
         endif()

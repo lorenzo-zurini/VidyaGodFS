@@ -1,11 +1,10 @@
-/* bzmodel.c - the bzip2 model (bzmodel.h). bzip2 1.0.8's block sort and table builder are the vendored ones
- * (third_party/bzip2108, symbols renamed); 7-Zip's Huffman_Generate is written here from its algorithm (C/HuffEnc.c: the
+/* bzmodel.c - the bzip2 model (bzmodel.h). bzip2 1.0.8's block sort and table builder are bz2x.h's (adapted from
+ * bzip2 1.0.8); 7-Zip's Huffman_Generate is written here from its algorithm (C/HuffEnc.c: the
  * symbols sorted by count then index, two queues merged, a leaf first on equal counts, depths past the longest moved up to
  * the deepest free level); the parser follows bzip2 1.0.8's decompress.c. */
 #include "bzmodel.h"
 
-#include "bzip2108/bz108_names.h"
-#include "bzip2108/bzlib_private.h"
+#include "bz2x.h"
 
 #include <stdarg.h>
 #include <stdio.h>
@@ -220,7 +219,6 @@ struct vgbm {
     unsigned char *content;                  /* the block's content (+ 8 of slack) */
     size_t ccap, cn;
     /* the forward path (content -> the symbols) */
-    EState *es;
     uint32_t *arr1, *arr2, *ftab;
     uint32_t fn, fptr, fnmtf;
     unsigned falpha;
@@ -254,13 +252,12 @@ vgbm *vgbm_new(void)
     m->ll = malloc(VGBM_NBLOCK_MAX);
     m->d = malloc(VGBM_NBLOCK_MAX);
     m->tt = malloc(VGBM_NBLOCK_MAX * sizeof *m->tt);
-    m->es = calloc(1, sizeof *m->es);
     m->arr1 = malloc(VGBM_NBLOCK_MAX * sizeof *m->arr1);
-    m->arr2 = malloc((VGBM_NBLOCK_MAX + BZ_N_OVERSHOOT) * sizeof *m->arr2);
+    m->arr2 = malloc((VGBM_NBLOCK_MAX + BZ2X_OVERSHOOT) * sizeof *m->arr2);
     m->ftab = malloc(65537 * sizeof *m->ftab);
     m->mtf = malloc((VGBM_NBLOCK_MAX + 1) * sizeof *m->mtf);
     m->gcost = malloc((size_t)MAXSEL * MAXT * sizeof *m->gcost);
-    if (!m->sel || !m->csel || !m->esel || !m->ll || !m->d || !m->tt || !m->es || !m->arr1 || !m->arr2 || !m->ftab || !m->mtf || !m->gcost) {
+    if (!m->sel || !m->csel || !m->esel || !m->ll || !m->d || !m->tt || !m->arr1 || !m->arr2 || !m->ftab || !m->mtf || !m->gcost) {
         vgbm_free(m);
         return NULL;
     }
@@ -270,7 +267,7 @@ vgbm *vgbm_new(void)
 void vgbm_free(vgbm *m)
 {
     if (!m) return;
-    free(m->sel); free(m->csel); free(m->esel); free(m->ll); free(m->d); free(m->tt); free(m->es); free(m->arr1); free(m->arr2);
+    free(m->sel); free(m->csel); free(m->esel); free(m->ll); free(m->d); free(m->tt); free(m->arr1); free(m->arr2);
     free(m->ftab); free(m->mtf); free(m->gcost); free(m->content); free(m->rc.o); free(m->best); free(m->w.p);
     free(m);
 }
@@ -294,7 +291,7 @@ static int content_room(vgbm *m, size_t n)
 typedef struct symrd {
     bitr *b;
     const vgbm *m;
-    Int32 limit[MAXT][BZ_MAX_CODE_LEN], base[MAXT][BZ_MAX_CODE_LEN], perm[MAXT][MAXA];
+    int32_t limit[MAXT][BZ2X_MAX_CODE_LEN], base[MAXT][BZ2X_MAX_CODE_LEN], perm[MAXT][MAXA];
     int minlen[MAXT];
     unsigned gno, gpos, t;                   /* gno: the next group's selector */
     uint32_t nsym;
@@ -314,12 +311,12 @@ static int next_sym(symrd *R)
     uint32_t zvec = br_get(R->b, (unsigned)zn);
     for (;;) {
         if (zn > 20 || R->b->bad) return -1;
-        if ((Int32)zvec <= R->limit[t][zn]) break;
+        if ((int32_t)zvec <= R->limit[t][zn]) break;
         zn++;
         zvec = zvec << 1 | br_get(R->b, 1);
     }
-    Int32 k = (Int32)zvec - R->base[t][zn];
-    if (k < 0 || k >= (Int32)BZ_MAX_ALPHA_SIZE) return -1;
+    int32_t k = (int32_t)zvec - R->base[t][zn];
+    if (k < 0 || k >= BZ2X_MAX_ALPHA) return -1;
     R->nsym++;
     return (int)R->perm[t][k];
 }
@@ -388,13 +385,13 @@ int vgbm_parse(vgbm *m, const unsigned char *src, uint64_t nbits, uint64_t bit, 
     R.b = &b;
     R.m = m;
     R.gno = R.gpos = R.t = 0;
-    Int32 (*limit)[BZ_MAX_CODE_LEN] = R.limit, (*base)[BZ_MAX_CODE_LEN] = R.base, (*perm)[MAXA] = R.perm;
+    int32_t (*limit)[BZ2X_MAX_CODE_LEN] = R.limit, (*base)[BZ2X_MAX_CODE_LEN] = R.base, (*perm)[MAXA] = R.perm;
     int *minlen = R.minlen;
     memset(R.perm, 0, sizeof R.perm);
     for (unsigned t = 0; t < m->ngroups; ++t) {
         int mn = 32, mx = 0;
         for (unsigned i = 0; i < m->alpha; ++i) { if (m->len[t][i] > mx) mx = m->len[t][i]; if (m->len[t][i] < mn) mn = m->len[t][i]; }
-        BZ2_hbCreateDecodeTables(limit[t], base[t], perm[t], m->len[t], mn, mx, (Int32)m->alpha);
+        bz2x_decode_tables(limit[t], base[t], perm[t], m->len[t], mn, mx, (int)m->alpha);
         minlen[t] = mn;
     }
     uint8_t yy[256];
@@ -452,9 +449,9 @@ int vgbm_parse(vgbm *m, const unsigned char *src, uint64_t nbits, uint64_t bit, 
         for (uint32_t k = 0; k < nblock; ++k) { m->d[k] = m->ll[p]; p = m->tt[p]; }
     }
     if (m->rand) {
-        Int32 togo = 0, tpos = 0;
+        int32_t togo = 0, tpos = 0;
         for (uint32_t k = 0; k < nblock; ++k) {
-            if (togo == 0) { togo = BZ2_rNums[tpos]; if (++tpos == 512) tpos = 0; }
+            if (togo == 0) { togo = bz2x_rnums[tpos]; if (++tpos == 512) tpos = 0; }
             togo--;
             m->d[k] ^= (uint8_t)(togo == 1);
         }
@@ -512,29 +509,19 @@ static int fwd_sort(vgbm *m, const unsigned char *c, size_t cn, unsigned cap, un
     uint32_t n = rle1(c, cn, cap, blk, 100000u * level);
     if (n == UINT32_MAX || n == 0) return -1;
     if (rnd) {
-        Int32 togo = 0, tpos = 0;
+        int32_t togo = 0, tpos = 0;
         for (uint32_t k = 0; k < n; ++k) {
-            if (togo == 0) { togo = BZ2_rNums[tpos]; if (++tpos == 512) tpos = 0; }
+            if (togo == 0) { togo = bz2x_rnums[tpos]; if (++tpos == 512) tpos = 0; }
             togo--;
             blk[k] ^= (uint8_t)(togo == 1);
         }
     }
     memset(m->present, 0, sizeof m->present);
     for (uint32_t k = 0; k < n; ++k) m->present[blk[k]] = 1;
-    EState *s = m->es;
-    s->arr1 = m->arr1;
-    s->arr2 = m->arr2;
-    s->ftab = m->ftab;
-    s->ptr = m->arr1;
-    s->block = blk;
-    s->nblock = (Int32)n;
-    s->workFactor = 30;
-    s->verbosity = 0;
-    s->origPtr = -1;
-    BZ2_blockSort(s);
-    if (s->origPtr < 0 || (uint32_t)s->origPtr >= n) return -1;
+    int32_t optr = bz2x_sort(m->arr1, m->arr2, m->ftab, (int32_t)n);
+    if (optr < 0 || (uint32_t)optr >= n) return -1;
     m->fn = n;
-    m->fptr = (uint32_t)s->origPtr;
+    m->fptr = (uint32_t)optr;
     m->fcap = cap;
     m->frand = rnd;
     m->fvalid = 1;
@@ -651,10 +638,9 @@ static int build(unsigned builder, const uint32_t *rf, unsigned alpha, unsigned 
         for (unsigned v = 0; v < alpha; ++v) f[v] = rf[v] ? rf[v] : 1;
         return huff7(f, alpha, maxlen, lens);
     }
-    Int32 f[MAXA];
-    for (unsigned v = 0; v < alpha; ++v) f[v] = (Int32)rf[v];
-    BZ2_hbMakeCodeLengths(lens, f, (Int32)alpha, (Int32)maxlen);
-    return 0;
+    int32_t f[MAXA];
+    for (unsigned v = 0; v < alpha; ++v) f[v] = (int32_t)rf[v];
+    return bz2x_code_lengths(lens, f, (int)alpha, (int)maxlen);
 }
 
 static int params_ok(const vgbm_params *p, unsigned alpha)
@@ -861,7 +847,7 @@ static int serialize(vgbm *m, const unsigned char *content, size_t cn)
     uint32_t groups = (m->fnmtf + GS - 1) / GS;
     if (bw_reserve(w, 64 + 32 * 17 + (size_t)groups * 1 + 8 * 1600) != 0) return -1;
     uint32_t crc = 0xffffffffu;
-    for (size_t i = 0; i < cn; ++i) crc = (crc << 8) ^ BZ2_crc32Table[(crc >> 24) ^ content[i]];
+    for (size_t i = 0; i < cn; ++i) crc = BZ2X_CRC(crc, content[i]);
     crc = ~crc;
     bw_put(w, 0x314159u, 24);
     bw_put(w, 0x265359u, 24);
