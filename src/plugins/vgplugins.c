@@ -104,6 +104,7 @@ extern const vg_plugin vg_plugin_wwbank;
 extern const vg_plugin vg_plugin_hhar;
 extern const vg_plugin vg_plugin_xcompress;
 extern const vg_plugin vg_plugin_sevenzip;
+extern const vg_plugin vg_plugin_godotpck;
 
 const vg_plugin *const vg_plugins[] = {
     &vg_plugin_afs,
@@ -144,6 +145,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_forge2,
     &vg_plugin_fsb,
     &vg_plugin_gcm,
+    &vg_plugin_godotpck,
     &vg_plugin_grp,
     &vg_plugin_gzip,
     &vg_plugin_hhar,
