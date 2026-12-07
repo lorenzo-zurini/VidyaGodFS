@@ -44,6 +44,7 @@ extern const vg_plugin vg_plugin_rff;
 extern const vg_plugin vg_plugin_wad;
 extern const vg_plugin vg_plugin_wad2;
 extern const vg_plugin vg_plugin_wbfs;
+extern const vg_plugin vg_plugin_wiipart;
 extern const vg_plugin vg_plugin_tentonspak;
 extern const vg_plugin vg_plugin_uepak;
 extern const vg_plugin vg_plugin_xdvdfs;
@@ -206,6 +207,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_wad,
     &vg_plugin_wad2,
     &vg_plugin_wbfs,
+    &vg_plugin_wiipart,
     &vg_plugin_wwbank,
     &vg_plugin_xcompress,
     &vg_plugin_xdvdfs,

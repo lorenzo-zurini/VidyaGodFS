@@ -10222,7 +10222,7 @@ TEST(chd_plugin_lists_and_codes_a_cd_through_the_host) {
 }
 
 // ==========================================================================
-// The other disc plugins through the host (src/plugins/gcm.c, nrg.c, cso.c, wbfs.c; their own tests:
+// The other disc plugins through the host (src/plugins/gcm.c (GCM and WIIPART), nrg.c, cso.c, wbfs.c; their own tests:
 // test/plugins/test_gcm.c, test_nrg.c, test_cso.c, test_wbfs.c): a GameCube image and a Nero image list their files and
 // tracks as ranges of the container; a CISO image (zlib level 9 blocks, one stored) and a WBFS file (32 KiB sectors, a
 // block absent) decode to their ISO and disc, and CodedSource makes each again bit for bit from content + record.
@@ -10272,6 +10272,25 @@ TEST(disc_plugins_list_and_code_through_the_host) {
         auto Src = std::make_shared<MemByteSource>(G);
         std::vector<plugins::Member> Ms; std::string Err;
         CHECK(plugins::List(*Gcm, *Src, Ms, Err));
+        bool Found = false;
+        for (auto &M : Ms) if (M.path == "files/a.txt") Found = M.where == VG_IN_CONTAINER && M.extents.size() == 1 && M.extents[0].at == 0x3000 && M.size == 5;
+        CHECK(Found);
+    }
+    {   // the same disc as a Wii partition's decrypted data (WIIPART): the Wii magic, offsets in 4-byte units
+        const vg_plugin *Wp = plugins::Find("WIIPART", 1);
+        CHECK(Wp != nullptr);
+        std::vector<uint8_t> G(0x4000, 0);
+        DiscBe(G, 0x18, 0x5D1C9EA3u, 4);
+        DiscBe(G, 0x2454, 0x40, 4); DiscBe(G, 0x2458, 0x10, 4);
+        DiscBe(G, 0x420, 0x2500 / 4, 4);
+        DiscBe(G, 0x424, 0x2600 / 4, 4); DiscBe(G, 0x428, (24 + 8) / 4, 4);
+        G[0x2600] = 1; DiscBe(G, 0x2608, 2, 4);
+        DiscBe(G, 0x260C, 0, 4); DiscBe(G, 0x2610, 0x3000 / 4, 4); DiscBe(G, 0x2614, 5, 4);
+        std::memcpy(G.data() + 0x2618, "a.txt", 6);
+        std::memcpy(G.data() + 0x3000, "hello", 5);
+        auto Src = std::make_shared<MemByteSource>(G);
+        std::vector<plugins::Member> Ms; std::string Err;
+        CHECK(Wp && plugins::List(*Wp, *Src, Ms, Err));
         bool Found = false;
         for (auto &M : Ms) if (M.path == "files/a.txt") Found = M.where == VG_IN_CONTAINER && M.extents.size() == 1 && M.extents[0].at == 0x3000 && M.size == 5;
         CHECK(Found);

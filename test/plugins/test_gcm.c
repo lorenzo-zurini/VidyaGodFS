@@ -1,4 +1,5 @@
-/* test_gcm.c - the GCM plugin, version 1: GameCube disc images made here (boot.bin with the magic, bi2.bin, an
+/* test_gcm.c - the GCM plugin, version 1, and its Wii variant WIIPART (the same disc made with the Wii magic and every
+ * offset in 4-byte units, as a Wii partition's decrypted data holds it): GameCube disc images made here (boot.bin with the magic, bi2.bin, an
  * apploader, a DOL, an FST of nested folders) list their system files and every FST file as ranges of the image, in path
  * order with their folders, Windows-1252 names read into UTF-8, an empty file without an extent. Damaged FSTs (a folder
  * whose range escapes its parent, a name past the table, a file past the image, a bad flag) are refused, and random
@@ -8,6 +9,7 @@
 #include "psimple.h"
 
 static const vg_plugin *P;
+static unsigned SHIFT;   /* 0: a GameCube disc; 2: a Wii partition's decrypted data (WIIPART) */
 
 static void be32(unsigned char *p, uint32_t v) { p[0] = (unsigned char)(v >> 24); p[1] = (unsigned char)(v >> 16); p[2] = (unsigned char)(v >> 8); p[3] = (unsigned char)v; }
 
@@ -18,8 +20,8 @@ static unsigned char *make_gcm(const fent *f, int nf, size_t *n, uint32_t *file_
 {
     const size_t cap = 1 << 20;
     unsigned char *a = calloc(cap, 1);
-    memcpy(a, "GZLE01", 6);
-    be32(a + 0x1C, 0xC2339F3Du);
+    memcpy(a, SHIFT ? "RMGE01" : "GZLE01", 6);
+    be32(a + (SHIFT ? 0x18 : 0x1C), SHIFT ? 0x5D1C9EA3u : 0xC2339F3Du);
     memcpy(a + 0x20, "TEST GAME", 9);
     /* apploader: header, 100 bytes of code, 20 of trailer */
     memcpy(a + 0x2440, "2004/02/03", 10);
@@ -40,7 +42,7 @@ static unsigned char *make_gcm(const fent *f, int nf, size_t *n, uint32_t *file_
     for (int i = 0; i < nf; ++i) { const size_t l = strlen(f[i].name) + 1; memcpy(tab + nat, f[i].name, l); be32(a + fst + 12 * (i + 1), nat); nat += (uint32_t)l; }
     a[fst] = 1; be32(a + fst + 8, count);
     memcpy(a + fst + names, tab, nat);
-    const uint32_t fst_n = names + nat;
+    const uint32_t fst_n = (names + nat + 3) & ~3u;
     at = fst + fst_n;
     for (int i = 0; i < nf; ++i) {
         unsigned char *e = a + fst + 12 * (i + 1);
@@ -48,12 +50,12 @@ static unsigned char *make_gcm(const fent *f, int nf, size_t *n, uint32_t *file_
         if (f[i].dir) { be32(e + 4, f[i].parent); be32(e + 8, f[i].next); continue; }
         at = (at + 31) & ~31u;
         const uint32_t len = (uint32_t)strlen(f[i].data);
-        be32(e + 4, at); be32(e + 8, len);
+        be32(e + 4, at >> SHIFT); be32(e + 8, len);
         memcpy(a + at, f[i].data, len);
         file_at[i] = at;
         at += len;
     }
-    be32(a + 0x420, dol); be32(a + 0x424, fst); be32(a + 0x428, fst_n);
+    be32(a + 0x420, dol >> SHIFT); be32(a + 0x424, fst >> SHIFT); be32(a + 0x428, fst_n >> SHIFT);
     free(tab);
     *n = (size_t)at + 100;
     return a;
@@ -95,23 +97,23 @@ static void case_disc(void)
     m = ps_find(&l, "sys/main.dol");
     CHECK(m && m->size == 0x1C0);
     m = ps_find(&l, "sys/fst.bin");
-    CHECK(m && m->size == 8 * 12 + 56);
+    CHECK(m && m->size == 8 * 12 + 56);   /* (a multiple of 4: both kinds' tables are padded so) */
     const lmember *d = ps_find(&l, "files/audio/se");
     CHECK(d && d->kind == VG_DIR);
     CHECK(l.n == 5 + 3 + 6);   /* sys parts; files, audio, se; six files */
     ps_free_listing(&l);
     /* damage, each refused */
     unsigned char *x = malloc(n);
-    const uint32_t fst = (uint32_t)a[0x424] << 24 | (uint32_t)a[0x425] << 16 | (uint32_t)a[0x426] << 8 | a[0x427];
+    const uint32_t fst = ((uint32_t)a[0x424] << 24 | (uint32_t)a[0x425] << 16 | (uint32_t)a[0x426] << 8 | a[0x427]) << SHIFT;
     struct { size_t at; uint32_t v; const char *what; } bad[] = {
         { fst + 12 * 3 + 8, 6, "a folder past its parent's end" },
         { fst + 12 * 1 + 8, 1, "a folder ending before itself" },
         { fst + 12 * 3 + 4, 2, "a folder naming another parent" },
         { fst + 12 * 2 + 0, 0x00FFFFFF, "a name past the table" },
-        { fst + 12 * 2 + 4, (uint32_t)n - 4, "a file past the image" },
+        { fst + 12 * 2 + 4, ((uint32_t)n - 4) >> SHIFT, "a file past the image" },
         { fst + 12 * 5, 0x07000000, "flag 7" },
         { 0x428, 0x7FFFFFFF, "an FST past the image" },
-        { 0x420, (uint32_t)n - 8, "a DOL past the image" },
+        { 0x420, ((uint32_t)n - 8) >> SHIFT, "a DOL past the image" },
     };
     for (size_t i = 0; i < sizeof bad / sizeof bad[0]; ++i) {
         memcpy(x, a, n);
@@ -124,8 +126,18 @@ static void case_disc(void)
         ps_free_listing(&l);
     }
     memcpy(x, a, n);
-    x[0x1C] ^= 1;
+    x[SHIFT ? 0x18 : 0x1C] ^= 1;
     CHECK(ps_recognise(P, x, n) == 0);
+    /* each kind refuses the other's */
+    const vg_plugin *other = vg_plugin_find(SHIFT ? "GCM" : "WIIPART", 1);
+    ptest_mem om;
+    vg_reader orr = ptest_reader(&om, a, n);
+    CHECK(other && other->recognise(&orr) == 0);
+    if (SHIFT) {   /* a whole Wii disc's own header (its partitions encrypted): the magic, but no FST in it */
+        memcpy(x, a, n);
+        memset(x + 0x420, 0, 12);
+        CHECK(ps_recognise(P, x, n) == 0);
+    }
     ps_hostile_container(P, a, n, fst + 200, 3000);
     free(x);
     free(a);
@@ -139,6 +151,14 @@ int main(int argc, char **argv)
     CHECK(P->decode == NULL && P->nsides == 0);
     fprintf(stderr, "a GameCube disc\n");
     case_disc();
+    P = vg_plugin_find("WIIPART", 1);
+    CHECK(P != NULL && P->decode == NULL);
+    if (!P) return PTEST_DONE();
+    SHIFT = 2;
+    fprintf(stderr, "a Wii partition's decrypted data\n");
+    case_disc();
+    P = vg_plugin_find("GCM", 1);
+    SHIFT = 0;
     for (int i = 1; i < argc; ++i) {
         size_t n = 0;
         unsigned char *a = ptest_slurp(argv[i], &n);
