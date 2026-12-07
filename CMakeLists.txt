@@ -70,14 +70,14 @@ target_compile_options(vgfs_lzxmakecab PRIVATE -O2 -Wall -Wextra $<$<BOOL:${VGFS
 file(GLOB_RECURSE VGFS_PLUGIN_SRC CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/src/plugins/*.c)
 add_library(vgfs_plugins STATIC ${VGFS_PLUGIN_SRC})
 set_target_properties(vgfs_plugins PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON POSITION_INDEPENDENT_CODE ON)
-target_include_directories(vgfs_plugins PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src/plugins PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src
-                           ${CMAKE_CURRENT_SOURCE_DIR}/third_party/lzma920)
+target_include_directories(vgfs_plugins PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src/plugins PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_compile_options(vgfs_plugins PRIVATE -O2 -Wall -Wextra -Wshadow -Wvla $<$<BOOL:${VGFS_WERROR}>:-Werror>)
 # zlib backs the zlib family (src/plugins/zfamily.c: deflate streams zlib makes again). It is portable C; the Windows build
 # bundles it. The family was checked with zlib 1.4 (zfamily.h: VGZ_ZLIB_CHECKED), and a record refuses a zlib that does
-# not give its known-answer check. INNO reads LZMA2 chunks with the LZMA SDK 9.20's decoder and makes them again with
-# its encoder (vgfs_lzma920). LZ4 (lz4x.c: lz4 r117, r131 and 1.9.4's decisions), PKWARE's DCL implode (dcl.c) and Storm's
-# Huffman coder (mpqhuff.c) are plugin sources like any other, adapted from lz4 (BSD-2) and StormLib (MIT).
+# not give its known-answer check. The LZMA family is ours (src/plugins/lzmadec.c, lzmaenc.c: LZMA, LZMA2 and xz decoders,
+# and the LZMA SDK 9.20's and liblzma 5.4.5's encoders' decisions, adapted): INNO, UNITYFS, XZ and the coding algebra use it.
+# LZ4 (lz4x.c: lz4 r117, r131 and 1.9.4's decisions), PKWARE's DCL implode (dcl.c) and Storm's Huffman coder (mpqhuff.c)
+# are plugin sources like any other, adapted from lz4 (BSD-2) and StormLib (MIT).
 find_package(ZLIB REQUIRED)
 # BZIP2 makes bzip2 streams again with bzip2 1.0.8 (third_party/bzip2108: unchanged, BSD-style), its symbols renamed
 # (bz108_names.h) so that it links beside the system's libbz2, built without its file functions (BZ_NO_STDIO)
@@ -86,22 +86,8 @@ add_library(vgfs_bz108 STATIC third_party/bzip2108/vg_blocksort.c third_party/bz
             third_party/bzip2108/vg_bzlib.c third_party/bzip2108/vg_error.c)
 set_target_properties(vgfs_bz108 PROPERTIES C_STANDARD 99 POSITION_INDEPENDENT_CODE ON)
 target_compile_options(vgfs_bz108 PRIVATE -O2 -w)
-# XZ makes .xz blocks' LZMA2 data again with liblzma 5.4.5 (third_party/xz545: the raw LZMA2 encoder and decoder,
-# unchanged, public domain), its symbols renamed (xz545_names.h) so that it links beside the system's liblzma
-set(VGFS_XZ545 common filter_common filter_encoder filter_decoder easy_preset vli_size vli_encoder vli_decoder lz_encoder
-    lz_encoder_mf lz_decoder lzma_encoder lzma_encoder_optimum_fast lzma_encoder_optimum_normal lzma_encoder_presets lzma2_encoder
-    lzma_decoder lzma2_decoder fastpos_table price_table crc32_table crc32_fast)
-list(TRANSFORM VGFS_XZ545 PREPEND third_party/xz545/vg_)
-list(TRANSFORM VGFS_XZ545 APPEND .c)
-add_library(vgfs_xz545 STATIC ${VGFS_XZ545})
-set_target_properties(vgfs_xz545 PROPERTIES C_STANDARD 99 POSITION_INDEPENDENT_CODE ON)
-target_compile_definitions(vgfs_xz545 PRIVATE HAVE_CONFIG_H)
-target_include_directories(vgfs_xz545 PRIVATE third_party/xz545 third_party/xz545/api third_party/xz545/common third_party/xz545/check
-                           third_party/xz545/lz third_party/xz545/lzma third_party/xz545/rangecoder third_party/xz545/tuklib
-                           third_party/xz545/simple third_party/xz545/delta)
-target_compile_options(vgfs_xz545 PRIVATE -O2 -w)
 target_include_directories(vgfs_plugins PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
-target_link_libraries(vgfs_plugins PUBLIC vgfs_lzxmakecab vgfs_lzma920 vgfs_bz108 vgfs_xz545 ZLIB::ZLIB)
+target_link_libraries(vgfs_plugins PUBLIC vgfs_lzxmakecab vgfs_bz108 ZLIB::ZLIB)
 # ZSTD and ZSTDDICT make Tears of the Kingdom's frames again with level-19 encoders adapted from zstd 1.4.5, 1.3.7 and 1.5.7
 # (src/plugins/zstd145/zs145.c and the others: one file each, BSD, their notice kept): compiled as libzstd is, without
 # the plugins' warnings
@@ -113,18 +99,6 @@ endif()
 
 add_library(vgfs_core STATIC ${VGFS_CORE_SRC})
 target_link_libraries(vgfs_core PUBLIC vgfs_lzxmakecab vgfs_plugins)
-# The LZMA encoder family (third_party/lzma920: the LZMA SDK 9.20's encoder and decoder, public domain, unchanged;
-# lzma2step.c drives its LZMA2 encoder one sub-block at a time), C, single-threaded, linked into vgfs_core
-# (LzmaEnc.c is built without _7ZIP_ST so that it can run the SDK's match finder of two threads, which seqmt/ runs on
-# one thread: that is what 7-Zip and Inno Setup made their LZMA2 with; with one match finder thread it is unchanged)
-add_library(vgfs_lzma920 STATIC third_party/lzma920/lzma2step.c third_party/lzma920/LzmaEnc.c third_party/lzma920/LzFind.c
-            third_party/lzma920/LzmaDec.c third_party/lzma920/Lzma2Dec.c third_party/lzma920/seqmt/lzfindmt_seq.c)
-set_target_properties(vgfs_lzma920 PROPERTIES C_STANDARD 99 POSITION_INDEPENDENT_CODE ON)
-set_source_files_properties(third_party/lzma920/lzma2step.c third_party/lzma920/LzFind.c third_party/lzma920/LzmaDec.c
-                            third_party/lzma920/Lzma2Dec.c PROPERTIES COMPILE_DEFINITIONS _7ZIP_ST)
-target_include_directories(vgfs_lzma920 PUBLIC third_party/lzma920 PRIVATE third_party/lzma920/seqmt)
-target_compile_options(vgfs_lzma920 PRIVATE -O2 -w)
-target_link_libraries(vgfs_core PUBLIC vgfs_lzma920)
 # The FLAC family (ISA 10): libFLAC 1.5.0's encoder, vendored (BSD, COPYING.Xiph), built as the reference build is (below)
 # with its own libm (flacmath.h): its frames are the reference build's, on a machine with AVX2 and FMA (the paths it then
 # takes), checked by a pinned self-test stream per process (flacstep.c includes stream_encoder.c: one frame at a time)

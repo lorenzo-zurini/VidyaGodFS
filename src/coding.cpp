@@ -2,7 +2,7 @@
 #include "lz4family.h"
 #include "zfamily.h"
 #include "lzxmakecab.h"
-#include "lzma2step.h"
+#include "lzmaenc.h"
 #include "flacstep.h"
 
 #include <zstd.h>

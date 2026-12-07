@@ -17,7 +17,7 @@
 
 #include "lz4x.h"
 
-#include "LzmaEnc.h"
+#include "lzmaenc.h"
 
 #include <stdint.h>
 #include <time.h>
@@ -429,22 +429,13 @@ static size_t lz4_make(int mode, const unsigned char *src, size_t n, unsigned ch
     return (size_t)r;
 }
 
-static void *sz_alloc(void *p, size_t n) { (void)p; return malloc(n); }
-static void sz_free(void *p, void *a) { (void)p; free(a); }
-static ISzAlloc kA = { sz_alloc, sz_free };
-
 static size_t lzma_make(int fb, int em, const unsigned char *src, size_t n, unsigned char *dst, size_t cap)
 {
-    CLzmaEncProps p;
-    LzmaEncProps_Init(&p);
-    p.dictSize = 1u << 19;
-    p.fb = fb;
-    p.algo = 1;
-    p.numThreads = 1;
-    p.writeEndMark = (unsigned)em;
-    SizeT ol = cap - 5, ps = 5;
-    if (LzmaEncode(dst + 5, &ol, src, n, &p, dst, &ps, em, NULL, &kA, &kA) != SZ_OK) return 0;
-    return (size_t)ol + 5;
+    /* the LZMA SDK 9.20's LzmaEncode at its defaults but these (our reimplementation: test_lzma.c holds it to the SDK's
+     * own bytes) */
+    size_t ol = cap - 5;
+    if (lzma_sdk920_encode(src, n, 1u << 19, 3, 0, 2, fb, 1, 1, 4, em, dst, dst + 5, &ol) != 0) return 0;
+    return ol + 5;
 }
 
 typedef struct bnode { const char *path; uint64_t off, size; } bnode;

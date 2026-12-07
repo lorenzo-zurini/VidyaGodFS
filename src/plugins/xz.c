@@ -9,12 +9,15 @@
  *
  * Every byte that is not a block's LZMA2 data (stream headers and footers, block headers, padding, checks, indexes,
  * whatever follows the last stream) is LAYOUT, kept as it is in the record: a few dozen bytes per block. Each block's
- * LZMA2 data is a UNIT: MADE when liblzma 5.4.5 (third_party/xz545, vendored, symbols renamed) makes it again from the
+ * LZMA2 data is a UNIT: MADE when liblzma 5.4.5's encoder (as lzmaenc.c reimplements it: XZ545) makes it again from the
  * block's decoded bytes at one of xz's presets whose dictionary is the block's (0-9, normal or extreme: 6 first, xz's
  * default, single-threaded or not: a block's data is the same), else RAW (its bytes in the record).
  *
  * The record keeps a CRC-32 of every 1 MiB of a made unit's data; the encoder gives no byte of a segment until it has made
- * the whole segment and its CRC is the record's, so a liblzma that made other bytes is refused there, never wrong bytes.
+ * the whole segment and its CRC is the record's, so an encoder that made other bytes is refused there, never wrong bytes.
+ *
+ * Decoding is ours too (lzmadec.c), and every block's check (CRC-32, CRC-64 or SHA-256, by the stream's flags) is
+ * verified as the block is inflated: a damaged block refuses the file. (The library's .xz files are all LZMA2 alone.)
  *
  * RECORD: the layout and the raw units' bytes, in file order; then the INDEX, all varints: the number of units, per unit
  * the layout bytes before it, its data's bytes, its decoded bytes, its kind (0 raw, 1 made), its preset (made: 0-9, +16
@@ -28,8 +31,8 @@
  *
  * Bounds: at most 2^24 blocks; a block's decoded bytes at most 2^46. Recognised: the stream magic and its header's CRC.
  */
-#include "xz545/xz545_names.h"
-#include "xz545/api/lzma.h"
+#include "lzmadec.h"
+#include "lzmaenc.h"
 #include "vgplugin.h"
 
 #include <stdarg.h>
@@ -80,6 +83,163 @@ static int xvli(const unsigned char *p, size_t n, size_t *i, uint64_t *v)
 
 static uint32_t dict_of(unsigned props) { return props == 40 ? 0xFFFFFFFFu : (uint32_t)(2 | (props & 1)) << (props / 2 + 11); }
 
+/* ---- the blocks' checks: CRC-32, CRC-64 (ECMA-182), SHA-256 -------------------------------------------------------- */
+
+typedef struct xcheck {
+    unsigned type;                     /* 1 CRC-32, 4 CRC-64, 10 SHA-256; others are not verified */
+    uLong crc32v;
+    uint64_t crc64v;
+    uint32_t h[8];
+    unsigned char blk[64];
+    uint64_t total;
+} xcheck;
+
+/* the CRC-64 table (ECMA-182, reflected: 0xC96C5795D7870F42) */
+static const uint64_t crc64_tab[256] = {
+    0x0000000000000000ULL, 0xB32E4CBE03A75F6FULL, 0xF4843657A840A05BULL, 0x47AA7AE9ABE7FF34ULL,
+    0x7BD0C384FF8F5E33ULL, 0xC8FE8F3AFC28015CULL, 0x8F54F5D357CFFE68ULL, 0x3C7AB96D5468A107ULL,
+    0xF7A18709FF1EBC66ULL, 0x448FCBB7FCB9E309ULL, 0x0325B15E575E1C3DULL, 0xB00BFDE054F94352ULL,
+    0x8C71448D0091E255ULL, 0x3F5F08330336BD3AULL, 0x78F572DAA8D1420EULL, 0xCBDB3E64AB761D61ULL,
+    0x7D9BA13851336649ULL, 0xCEB5ED8652943926ULL, 0x891F976FF973C612ULL, 0x3A31DBD1FAD4997DULL,
+    0x064B62BCAEBC387AULL, 0xB5652E02AD1B6715ULL, 0xF2CF54EB06FC9821ULL, 0x41E11855055BC74EULL,
+    0x8A3A2631AE2DDA2FULL, 0x39146A8FAD8A8540ULL, 0x7EBE1066066D7A74ULL, 0xCD905CD805CA251BULL,
+    0xF1EAE5B551A2841CULL, 0x42C4A90B5205DB73ULL, 0x056ED3E2F9E22447ULL, 0xB6409F5CFA457B28ULL,
+    0xFB374270A266CC92ULL, 0x48190ECEA1C193FDULL, 0x0FB374270A266CC9ULL, 0xBC9D3899098133A6ULL,
+    0x80E781F45DE992A1ULL, 0x33C9CD4A5E4ECDCEULL, 0x7463B7A3F5A932FAULL, 0xC74DFB1DF60E6D95ULL,
+    0x0C96C5795D7870F4ULL, 0xBFB889C75EDF2F9BULL, 0xF812F32EF538D0AFULL, 0x4B3CBF90F69F8FC0ULL,
+    0x774606FDA2F72EC7ULL, 0xC4684A43A15071A8ULL, 0x83C230AA0AB78E9CULL, 0x30EC7C140910D1F3ULL,
+    0x86ACE348F355AADBULL, 0x3582AFF6F0F2F5B4ULL, 0x7228D51F5B150A80ULL, 0xC10699A158B255EFULL,
+    0xFD7C20CC0CDAF4E8ULL, 0x4E526C720F7DAB87ULL, 0x09F8169BA49A54B3ULL, 0xBAD65A25A73D0BDCULL,
+    0x710D64410C4B16BDULL, 0xC22328FF0FEC49D2ULL, 0x85895216A40BB6E6ULL, 0x36A71EA8A7ACE989ULL,
+    0x0ADDA7C5F3C4488EULL, 0xB9F3EB7BF06317E1ULL, 0xFE5991925B84E8D5ULL, 0x4D77DD2C5823B7BAULL,
+    0x64B62BCAEBC387A1ULL, 0xD7986774E864D8CEULL, 0x90321D9D438327FAULL, 0x231C512340247895ULL,
+    0x1F66E84E144CD992ULL, 0xAC48A4F017EB86FDULL, 0xEBE2DE19BC0C79C9ULL, 0x58CC92A7BFAB26A6ULL,
+    0x9317ACC314DD3BC7ULL, 0x2039E07D177A64A8ULL, 0x67939A94BC9D9B9CULL, 0xD4BDD62ABF3AC4F3ULL,
+    0xE8C76F47EB5265F4ULL, 0x5BE923F9E8F53A9BULL, 0x1C4359104312C5AFULL, 0xAF6D15AE40B59AC0ULL,
+    0x192D8AF2BAF0E1E8ULL, 0xAA03C64CB957BE87ULL, 0xEDA9BCA512B041B3ULL, 0x5E87F01B11171EDCULL,
+    0x62FD4976457FBFDBULL, 0xD1D305C846D8E0B4ULL, 0x96797F21ED3F1F80ULL, 0x2557339FEE9840EFULL,
+    0xEE8C0DFB45EE5D8EULL, 0x5DA24145464902E1ULL, 0x1A083BACEDAEFDD5ULL, 0xA9267712EE09A2BAULL,
+    0x955CCE7FBA6103BDULL, 0x267282C1B9C65CD2ULL, 0x61D8F8281221A3E6ULL, 0xD2F6B4961186FC89ULL,
+    0x9F8169BA49A54B33ULL, 0x2CAF25044A02145CULL, 0x6B055FEDE1E5EB68ULL, 0xD82B1353E242B407ULL,
+    0xE451AA3EB62A1500ULL, 0x577FE680B58D4A6FULL, 0x10D59C691E6AB55BULL, 0xA3FBD0D71DCDEA34ULL,
+    0x6820EEB3B6BBF755ULL, 0xDB0EA20DB51CA83AULL, 0x9CA4D8E41EFB570EULL, 0x2F8A945A1D5C0861ULL,
+    0x13F02D374934A966ULL, 0xA0DE61894A93F609ULL, 0xE7741B60E174093DULL, 0x545A57DEE2D35652ULL,
+    0xE21AC88218962D7AULL, 0x5134843C1B317215ULL, 0x169EFED5B0D68D21ULL, 0xA5B0B26BB371D24EULL,
+    0x99CA0B06E7197349ULL, 0x2AE447B8E4BE2C26ULL, 0x6D4E3D514F59D312ULL, 0xDE6071EF4CFE8C7DULL,
+    0x15BB4F8BE788911CULL, 0xA6950335E42FCE73ULL, 0xE13F79DC4FC83147ULL, 0x521135624C6F6E28ULL,
+    0x6E6B8C0F1807CF2FULL, 0xDD45C0B11BA09040ULL, 0x9AEFBA58B0476F74ULL, 0x29C1F6E6B3E0301BULL,
+    0xC96C5795D7870F42ULL, 0x7A421B2BD420502DULL, 0x3DE861C27FC7AF19ULL, 0x8EC62D7C7C60F076ULL,
+    0xB2BC941128085171ULL, 0x0192D8AF2BAF0E1EULL, 0x4638A2468048F12AULL, 0xF516EEF883EFAE45ULL,
+    0x3ECDD09C2899B324ULL, 0x8DE39C222B3EEC4BULL, 0xCA49E6CB80D9137FULL, 0x7967AA75837E4C10ULL,
+    0x451D1318D716ED17ULL, 0xF6335FA6D4B1B278ULL, 0xB199254F7F564D4CULL, 0x02B769F17CF11223ULL,
+    0xB4F7F6AD86B4690BULL, 0x07D9BA1385133664ULL, 0x4073C0FA2EF4C950ULL, 0xF35D8C442D53963FULL,
+    0xCF273529793B3738ULL, 0x7C0979977A9C6857ULL, 0x3BA3037ED17B9763ULL, 0x888D4FC0D2DCC80CULL,
+    0x435671A479AAD56DULL, 0xF0783D1A7A0D8A02ULL, 0xB7D247F3D1EA7536ULL, 0x04FC0B4DD24D2A59ULL,
+    0x3886B22086258B5EULL, 0x8BA8FE9E8582D431ULL, 0xCC0284772E652B05ULL, 0x7F2CC8C92DC2746AULL,
+    0x325B15E575E1C3D0ULL, 0x8175595B76469CBFULL, 0xC6DF23B2DDA1638BULL, 0x75F16F0CDE063CE4ULL,
+    0x498BD6618A6E9DE3ULL, 0xFAA59ADF89C9C28CULL, 0xBD0FE036222E3DB8ULL, 0x0E21AC88218962D7ULL,
+    0xC5FA92EC8AFF7FB6ULL, 0x76D4DE52895820D9ULL, 0x317EA4BB22BFDFEDULL, 0x8250E80521188082ULL,
+    0xBE2A516875702185ULL, 0x0D041DD676D77EEAULL, 0x4AAE673FDD3081DEULL, 0xF9802B81DE97DEB1ULL,
+    0x4FC0B4DD24D2A599ULL, 0xFCEEF8632775FAF6ULL, 0xBB44828A8C9205C2ULL, 0x086ACE348F355AADULL,
+    0x34107759DB5DFBAAULL, 0x873E3BE7D8FAA4C5ULL, 0xC094410E731D5BF1ULL, 0x73BA0DB070BA049EULL,
+    0xB86133D4DBCC19FFULL, 0x0B4F7F6AD86B4690ULL, 0x4CE50583738CB9A4ULL, 0xFFCB493D702BE6CBULL,
+    0xC3B1F050244347CCULL, 0x709FBCEE27E418A3ULL, 0x3735C6078C03E797ULL, 0x841B8AB98FA4B8F8ULL,
+    0xADDA7C5F3C4488E3ULL, 0x1EF430E13FE3D78CULL, 0x595E4A08940428B8ULL, 0xEA7006B697A377D7ULL,
+    0xD60ABFDBC3CBD6D0ULL, 0x6524F365C06C89BFULL, 0x228E898C6B8B768BULL, 0x91A0C532682C29E4ULL,
+    0x5A7BFB56C35A3485ULL, 0xE955B7E8C0FD6BEAULL, 0xAEFFCD016B1A94DEULL, 0x1DD181BF68BDCBB1ULL,
+    0x21AB38D23CD56AB6ULL, 0x9285746C3F7235D9ULL, 0xD52F0E859495CAEDULL, 0x6601423B97329582ULL,
+    0xD041DD676D77EEAAULL, 0x636F91D96ED0B1C5ULL, 0x24C5EB30C5374EF1ULL, 0x97EBA78EC690119EULL,
+    0xAB911EE392F8B099ULL, 0x18BF525D915FEFF6ULL, 0x5F1528B43AB810C2ULL, 0xEC3B640A391F4FADULL,
+    0x27E05A6E926952CCULL, 0x94CE16D091CE0DA3ULL, 0xD3646C393A29F297ULL, 0x604A2087398EADF8ULL,
+    0x5C3099EA6DE60CFFULL, 0xEF1ED5546E415390ULL, 0xA8B4AFBDC5A6ACA4ULL, 0x1B9AE303C601F3CBULL,
+    0x56ED3E2F9E224471ULL, 0xE5C372919D851B1EULL, 0xA26908783662E42AULL, 0x114744C635C5BB45ULL,
+    0x2D3DFDAB61AD1A42ULL, 0x9E13B115620A452DULL, 0xD9B9CBFCC9EDBA19ULL, 0x6A978742CA4AE576ULL,
+    0xA14CB926613CF817ULL, 0x1262F598629BA778ULL, 0x55C88F71C97C584CULL, 0xE6E6C3CFCADB0723ULL,
+    0xDA9C7AA29EB3A624ULL, 0x69B2361C9D14F94BULL, 0x2E184CF536F3067FULL, 0x9D36004B35545910ULL,
+    0x2B769F17CF112238ULL, 0x9858D3A9CCB67D57ULL, 0xDFF2A94067518263ULL, 0x6CDCE5FE64F6DD0CULL,
+    0x50A65C93309E7C0BULL, 0xE388102D33392364ULL, 0xA4226AC498DEDC50ULL, 0x170C267A9B79833FULL,
+    0xDCD7181E300F9E5EULL, 0x6FF954A033A8C131ULL, 0x28532E49984F3E05ULL, 0x9B7D62F79BE8616AULL,
+    0xA707DB9ACF80C06DULL, 0x14299724CC279F02ULL, 0x5383EDCD67C06036ULL, 0xE0ADA17364673F59ULL
+};
+
+static const uint32_t SHA_K[64] = {
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5, 0xd807aa98, 0x12835b01,
+    0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc,
+    0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147,
+    0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116, 0x1e376c08,
+    0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3, 0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208,
+    0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2 };
+#define ROR(x, n) (((x) >> (n)) | ((x) << (32 - (n))))
+static void sha_block(uint32_t *h, const unsigned char *b)
+{
+    uint32_t w[64], a[8];
+    for (int i = 0; i < 16; ++i) w[i] = (uint32_t)b[4 * i] << 24 | (uint32_t)b[4 * i + 1] << 16 | (uint32_t)b[4 * i + 2] << 8 | b[4 * i + 3];
+    for (int i = 16; i < 64; ++i) {
+        const uint32_t s0 = ROR(w[i - 15], 7) ^ ROR(w[i - 15], 18) ^ (w[i - 15] >> 3), s1 = ROR(w[i - 2], 17) ^ ROR(w[i - 2], 19) ^ (w[i - 2] >> 10);
+        w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+    }
+    memcpy(a, h, sizeof a);
+    for (int i = 0; i < 64; ++i) {
+        const uint32_t t1 = a[7] + (ROR(a[4], 6) ^ ROR(a[4], 11) ^ ROR(a[4], 25)) + ((a[4] & a[5]) ^ (~a[4] & a[6])) + SHA_K[i] + w[i];
+        const uint32_t t2 = (ROR(a[0], 2) ^ ROR(a[0], 13) ^ ROR(a[0], 22)) + ((a[0] & a[1]) ^ (a[0] & a[2]) ^ (a[1] & a[2]));
+        memmove(a + 1, a, 7 * sizeof a[0]);
+        a[4] += t1;
+        a[0] = t1 + t2;
+    }
+    for (int i = 0; i < 8; ++i) h[i] += a[i];
+}
+
+static void check_start(xcheck *x, unsigned type)
+{
+    static const uint32_t H0[8] = { 0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19 };
+    memset(x, 0, sizeof *x);
+    x->type = type;
+    x->crc32v = crc32(0, NULL, 0);
+    x->crc64v = ~0ull;
+    memcpy(x->h, H0, sizeof H0);
+}
+
+static int check_sink(void *user, const unsigned char *p, size_t n)
+{
+    xcheck *x = user;
+    if (x->type == 1) {
+        for (size_t i = 0; i < n;) { uInt k = n - i > (1u << 30) ? (1u << 30) : (uInt)(n - i); x->crc32v = crc32(x->crc32v, p + i, k); i += k; }
+    } else if (x->type == 4) {
+        uint64_t c = x->crc64v;
+        for (size_t i = 0; i < n; ++i) c = crc64_tab[(c ^ p[i]) & 0xFF] ^ (c >> 8);
+        x->crc64v = c;
+    } else if (x->type == 10) {
+        for (size_t i = 0; i < n; ++i) {
+            x->blk[x->total++ & 63] = p[i];
+            if ((x->total & 63) == 0) sha_block(x->h, x->blk);
+        }
+    }
+    return 0;
+}
+
+/* the check's bytes as the file holds them; its size, or 0 for a type not verified */
+static unsigned check_end(xcheck *x, unsigned char *o)
+{
+    if (x->type == 1) { uint32_t v = (uint32_t)x->crc32v; for (int i = 0; i < 4; ++i) o[i] = (unsigned char)(v >> (8 * i)); return 4; }
+    if (x->type == 4) { uint64_t v = ~x->crc64v; for (int i = 0; i < 8; ++i) o[i] = (unsigned char)(v >> (8 * i)); return 8; }
+    if (x->type == 10) {
+        const uint64_t bits = x->total * 8;
+        unsigned char pad[72];
+        size_t pn = 64 - (size_t)(x->total & 63);
+        if (pn < 9) pn += 64;
+        memset(pad, 0, sizeof pad);
+        pad[0] = 0x80;
+        for (int i = 0; i < 8; ++i) pad[pn - 1 - i] = (unsigned char)(bits >> (8 * i));
+        const uint64_t t = x->total;
+        check_sink(x, pad, pn);
+        x->total = t;
+        for (int i = 0; i < 8; ++i) for (int j = 0; j < 4; ++j) o[4 * i + j] = (unsigned char)(x->h[i] >> (24 - 8 * j));
+        return 32;
+    }
+    return 0;
+}
+
 /* ---- the walk ------------------------------------------------------------------------------------------------------- */
 
 typedef struct xunit { uint64_t at, n, usize; unsigned props; } xunit;
@@ -92,33 +252,30 @@ typedef int (*sink_fn)(void *user, const unsigned char *p, size_t n);
 static int lzma2_inflate(const vg_reader *c, uint64_t at, uint64_t limit, unsigned props, unsigned char *in, unsigned char *out,
                          sink_fn sink, void *user, uint64_t *used, uint64_t *usize)
 {
-    lzma_options_lzma o;
-    memset(&o, 0, sizeof o);
-    o.dict_size = dict_of(props) < LZMA_DICT_SIZE_MIN ? LZMA_DICT_SIZE_MIN : dict_of(props);
-    lzma_filter f[2] = { { LZMA_FILTER_LZMA2, &o }, { LZMA_VLI_UNKNOWN, NULL } };
-    lzma_stream z = LZMA_STREAM_INIT;
-    if (lzma_raw_decoder(&z, f) != LZMA_OK) return -1;
+    const uint32_t dict = dict_of(props);
+    if (dict > (1u << 30)) return -1;          /* (a dictionary of over 1 GiB is not one read) */
+    lz2dec *z = lz2dec_new(dict);
+    if (!z) return -1;
     uint64_t pos = at, end = limit;
+    size_t ip = 0, il = 0;
     int rc = -1;
     for (;;) {
-        if (z.avail_in == 0 && pos < end) {
+        if (ip == il && pos < end) {
             size_t k = end - pos < BUFN ? (size_t)(end - pos) : BUFN;
             if (rd(c, pos, in, k) != VG_OK) break;
-            z.next_in = in;
-            z.avail_in = k;
+            ip = 0; il = k;
             pos += k;
         }
-        z.next_out = out;
-        z.avail_out = BUFN;
-        lzma_ret r = lzma_code(&z, LZMA_RUN);
-        size_t made = BUFN - z.avail_out;
+        size_t sn = il - ip, made = BUFN;
+        const int r = lz2dec_run(z, in + ip, &sn, out, &made);
+        ip += sn;
         if (made && sink && sink(user, out, made) != 0) break;
-        if (r == LZMA_STREAM_END) { *used = z.total_in; *usize = z.total_out; rc = 0; break; }
-        if (r != LZMA_OK) break;
-        if (z.avail_in == 0 && pos >= end && made == 0) break;
-        if (z.total_out > (1ull << 46)) break;
+        if (r == LZ2_END) { *used = lz2dec_in(z); *usize = lz2dec_out(z); rc = 0; break; }
+        if (r != LZ2_MORE) break;
+        if (ip == il && pos >= end && made == 0 && sn == 0) break;
+        if (lz2dec_out(z) > (1ull << 46)) break;
     }
-    lzma_end(&z);
+    lz2dec_free(z);
     return rc;
 }
 
@@ -160,7 +317,9 @@ static int walk(const vg_reader *c, xwalk *w, char *err, size_t errlen)
             for (; i < hs - 4; ++i) if (h[i]) { ok = 0; break; }
             if (!ok) break;
             uint64_t dat = p + hs, used, usize;
-            if (lzma2_inflate(c, dat, c->size, props, in, out, NULL, NULL, &used, &usize) != 0 ||
+            xcheck ck;
+            check_start(&ck, h0[7] & 15);
+            if (lzma2_inflate(c, dat, c->size, props, in, out, check_sink, &ck, &used, &usize) != 0 ||
                 ((fl & 0x40) && hc != used) || ((fl & 0x80) && hu != usize)) { ok = 0; break; }
             if (w->n == MAX_UNITS) { ok = 0; break; }
             if (w->n == w->cap) {
@@ -175,10 +334,17 @@ static int walk(const vg_reader *c, xwalk *w, char *err, size_t errlen)
             total += usize;
             p = dat + used;
             p += (4 - (used & 3)) & 3;
+            {
+                /* the block's check, verified when it is one of xz's three */
+                unsigned char want[32], have[32];
+                const unsigned cn = check_end(&ck, want);
+                if (cn && (cn != csize || rd(c, p, have, cn) != VG_OK || memcmp(want, have, cn) != 0)) { ok = -2; break; }
+            }
             p += csize;
             if (p > c->size) { ok = 0; break; }
         }
         if (ok == -1) { seterr(err, errlen, "xz: a block whose filters are not LZMA2 alone"); rc = VG_ERR; break; }
+        if (ok == -2) { seterr(err, errlen, "xz: a block's check differs (damaged)"); rc = VG_ERR; break; }
         if (ok == 1) {
             /* the index (its indicator byte is at p), then the footer: the footer's backward size is the index's */
             ok = 0;
@@ -233,14 +399,9 @@ static int xz_list(const vg_reader *c, vg_member_fn fn, void *user, char *err, s
 
 /* ---- the encoder of one unit ---------------------------------------------------------------------------------------- */
 
-static int preset_encoder(lzma_stream *z, unsigned preset, unsigned props)
+static xz545_lzma2 *preset_encoder(unsigned preset)
 {
-    lzma_options_lzma o;
-    if (lzma_lzma_preset(&o, (preset & 15) | (preset & 16 ? LZMA_PRESET_EXTREME : 0))) return -1;
-    (void)props;
-    lzma_filter f[2] = { { LZMA_FILTER_LZMA2, &o }, { LZMA_VLI_UNKNOWN, NULL } };
-    *z = (lzma_stream)LZMA_STREAM_INIT;
-    return lzma_raw_encoder(z, f) == LZMA_OK ? 0 : -1;
+    return xz545_lzma2_new((preset & 15) | (preset & 16 ? XZ545_EXTREME : 0));
 }
 
 /* the presets whose dictionary is props's, xz's default first */
@@ -249,9 +410,7 @@ static int presets_for(unsigned props, unsigned *out)
     static const unsigned ORDER[10] = { 6, 9, 5, 7, 8, 4, 3, 2, 1, 0 };
     int n = 0;
     for (int i = 0; i < 10; ++i) {
-        lzma_options_lzma o;
-        if (lzma_lzma_preset(&o, ORDER[i])) continue;
-        if (o.dict_size != dict_of(props)) continue;
+        if (xz545_preset_dict(ORDER[i]) != dict_of(props)) continue;
         out[n++] = ORDER[i];
         out[n++] = ORDER[i] | 16;
     }
@@ -396,8 +555,9 @@ static int load_index(const vg_reader *record, uint64_t content_size, xindex *x,
 typedef struct xenc {
     xindex x;
     const vg_reader *content, *record;
-    lzma_stream z;
-    int zon;
+    xz545_lzma2 *z;
+    const unsigned char *zin;     /* the content z has not taken yet */
+    size_t zinn;
     uint64_t unit;            /* the unit z makes (UINT64_MAX: none) */
     uint64_t cpos, opos;      /* content given to it, data it has made */
     unsigned char *in, *seg;  /* seg: the verified segment [seg_at, seg_at + seg_n) of the unit's data */
@@ -408,7 +568,7 @@ typedef struct xenc {
 static void xenc_free(xenc *e)
 {
     if (!e) return;
-    if (e->zon) lzma_end(&e->z);
+    xz545_lzma2_free(e->z);
     free_index(&e->x);
     free(e->in);
     free(e->seg);
@@ -434,11 +594,10 @@ static int next_seg(xenc *e, uint64_t k, uint64_t want_at, char *err, size_t err
 {
     const ux *u = &e->x.u[k];
     if (e->unit != k || want_at < e->seg_at) {
-        if (e->zon) lzma_end(&e->z);
-        e->zon = 0;
+        xz545_lzma2_free(e->z);
         e->unit = UINT64_MAX;
-        if (preset_encoder(&e->z, u->preset, u->props) != 0) { seterr(err, errlen, "xz: liblzma does not start (out of memory)"); return VG_ERR; }
-        e->zon = 1;
+        e->zinn = 0;
+        if (!(e->z = preset_encoder(u->preset))) { seterr(err, errlen, "xz: the encoder does not start (out of memory)"); return VG_ERR; }
         e->unit = k;
         e->cpos = e->opos = 0;
         e->seg_at = 0;
@@ -452,23 +611,23 @@ static int next_seg(xenc *e, uint64_t k, uint64_t want_at, char *err, size_t err
         uint64_t s_n = u->n - s_at < SEG ? u->n - s_at : SEG;
         size_t got = 0;
         while (got < s_n) {
-            if (e->z.avail_in == 0 && e->cpos < u->usize) {
+            if (e->zinn == 0 && e->cpos < u->usize) {
                 size_t m = u->usize - e->cpos < BUFN ? (size_t)(u->usize - e->cpos) : BUFN;
                 if (rd(e->content, u->content_at + e->cpos, e->in, m) != VG_OK) { seterr(err, errlen, "xz: the content does not read"); return VG_ERR; }
-                e->z.next_in = e->in;
-                e->z.avail_in = m;
+                e->zin = e->in;
+                e->zinn = m;
                 e->cpos += m;
             }
-            e->z.next_out = e->seg + got;
-            e->z.avail_out = (size_t)(s_n - got);
-            lzma_ret r = lzma_code(&e->z, e->cpos == u->usize && e->z.avail_in == 0 ? LZMA_FINISH : LZMA_RUN);
-            got = (size_t)(s_n - e->z.avail_out);
-            if (r == LZMA_STREAM_END) break;
-            if (r != LZMA_OK) { seterr(err, errlen, "xz: liblzma failed making unit %llu", (unsigned long long)k); e->unit = UINT64_MAX; return VG_ERR; }
+            size_t took = e->zinn, made = (size_t)(s_n - got);
+            const int r = xz545_lzma2_code(e->z, e->zin, &took, e->seg + got, &made, e->cpos == u->usize);
+            e->zin += took; e->zinn -= took;
+            got += made;
+            if (r == 1) break;
+            if (r < 0) { seterr(err, errlen, "xz: the encoder failed making unit %llu (out of memory)", (unsigned long long)k); e->unit = UINT64_MAX; return VG_ERR; }
         }
         uint64_t idx = s_at / SEG;
         if (got != s_n || (uint32_t)crc32(0, e->seg, (uInt)got) != e->x.crc[u->crc_first + idx]) {
-            seterr(err, errlen, "xz: unit %llu's data is not made again (another liblzma?)", (unsigned long long)k);
+            seterr(err, errlen, "xz: unit %llu's data is not made again", (unsigned long long)k);
             e->unit = UINT64_MAX;
             return VG_ERR;
         }
@@ -534,8 +693,8 @@ typedef struct trier {
     const vg_reader *c;
     vg_writer *content;       /* the first pass writes the content too */
     int werr;
-    lzma_stream z;
-    int zon, ok;
+    xz545_lzma2 *z;
+    int ok;
     uint64_t at, n, opos;     /* the unit's data in the file; what the encoder has made */
     unsigned char *obuf, *cmp;
     vbuf *crcs;               /* the segment CRCs, as made */
@@ -566,18 +725,15 @@ static int trier_out(trier *t, size_t made)
 
 static int trier_feed(trier *t, const unsigned char *p, size_t n, int finish)
 {
-    t->z.next_in = p;
-    t->z.avail_in = n;
     for (;;) {
-        t->z.next_out = t->obuf;
-        t->z.avail_out = BUFN;
-        lzma_ret r = lzma_code(&t->z, finish ? LZMA_FINISH : LZMA_RUN);
-        size_t made = BUFN - t->z.avail_out;
+        size_t took = n, made = BUFN;
+        const int r = xz545_lzma2_code(t->z, p, &took, t->obuf, &made, finish);
+        p += took; n -= took;
         if (made) trier_out(t, made);
         if (!t->ok) return 0;
-        if (r == LZMA_STREAM_END) return 0;
-        if (r != LZMA_OK) { t->ok = 0; return 0; }
-        if (!finish && t->z.avail_in == 0 && t->z.avail_out) return 0;
+        if (r == 1) return 0;
+        if (r < 0) { t->ok = 0; return 0; }
+        if (!finish && n == 0 && made < BUFN) return 0;
     }
 }
 
@@ -628,15 +784,15 @@ static int xz_decode(const vg_reader *c, vg_writer *content, vg_writer *record, 
             t.c = c; t.content = ci < 0 ? content : NULL; t.werr = 0; t.at = wu->at; t.n = wu->n; t.opos = 0; t.crcs = &crcs;
             t.scrc = crc32(0, NULL, 0); t.sfill = 0;
             crcs.n = crc_start;
-            t.ok = nc > 0 && preset_encoder(&t.z, cand[pc], wu->props) == 0;
-            t.zon = t.ok;
+            t.z = nc > 0 ? preset_encoder(cand[pc]) : NULL;
+            t.ok = t.z != NULL;
             uint64_t used, usize;
             int r = lzma2_inflate(c, wu->at, wu->at + wu->n, wu->props, in, out, trier_sink, &t, &used, &usize);
-            if (t.werr) { if (t.zon) lzma_end(&t.z); seterr(err, errlen, "xz: the content cannot be written"); goto done; }
-            if (ci < 0 && (r != 0 || used != wu->n || usize != wu->usize)) { if (t.zon) lzma_end(&t.z); seterr(err, errlen, "xz: block %llu does not inflate again as it did", (unsigned long long)i); goto done; }
+            if (t.werr) { xz545_lzma2_free(t.z); seterr(err, errlen, "xz: the content cannot be written"); goto done; }
+            if (ci < 0 && (r != 0 || used != wu->n || usize != wu->usize)) { xz545_lzma2_free(t.z); seterr(err, errlen, "xz: block %llu does not inflate again as it did", (unsigned long long)i); goto done; }
             if (t.ok && r == 0) trier_feed(&t, NULL, 0, 1);
-            if (t.zon) lzma_end(&t.z);
-            t.zon = 0;
+            xz545_lzma2_free(t.z);
+            t.z = NULL;
             if (t.ok && r == 0 && t.opos == wu->n) {
                 if (t.sfill) { uint32_t v = (uint32_t)t.scrc; vb_put(&crcs, &v, sizeof v); }
                 found = 1;

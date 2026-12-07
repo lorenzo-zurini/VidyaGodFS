@@ -1,0 +1,71 @@
+/* lzmaenc.h - our LZMA encoders: exact reimplementations of the choices two reference encoders make, so that the bytes
+ * they made are made again from the decoded bytes alone. Written from the LZMA format and our study of how each
+ * encoder decides (its match finder, its optimal and fast parsers, its LZMA2 chunking, the input it can see); no
+ * library code is inside, and none is linked.
+ *
+ *   SDK920  the LZMA SDK 9.20 (2010) encoder, as Inno Setup 5.x/6.x, 7-Zip 9.20 and Unity link it: its single-thread
+ *           match finder (hash chain HC4, binary trees BT2/BT3/BT4) over a stream it reads into a window, or its
+ *           two-thread match finder (LzFindMt: a hash stage, a binary-tree stage and the encoder's own 2- and 3-byte
+ *           hashes, whose matches differ in rare places; emulated here on one thread, stage by stage); normal mode
+ *           (the optimal parser) or fast mode; its LZMA2 encoder one sub-block at a time (Lzma2Step), and its one-shot
+ *           LZMA encoder (whole input in memory, with or without an end mark).
+ *   XZ545   liblzma 5.4.5's raw LZMA2 encoder at xz's presets 0-9 (and their extreme forms): HC3, HC4 and BT4 with
+ *           depths, fast and normal modes, and its own LZMA2 chunking.
+ *
+ * The two share the range coder, the model and the parsers' logic; they differ in where an LZMA2 chunk ends, what is
+ * reset or recomputed at a chunk's start, how much input the encoder sees ahead, two comparisons in the fast parser,
+ * and the defaults that tie a match finder's depth to the fast bytes. */
+#ifndef VIDYAGODFS_LZMAENC_H
+#define VIDYAGODFS_LZMAENC_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* ---- SDK920: LZMA2, one sub-block at a time ------------------------------------------------------------------------ */
+
+typedef struct Lzma2Step Lzma2Step;
+/* Reads n bytes of the input at off into buf; returns how many (0: its end). */
+typedef size_t (*Lzma2StepRead)(void *arg, uint64_t off, uint8_t *buf, size_t n);
+/* An encoder over an input of size bytes: dictionary, lc lp pb, fast bytes, algorithm (0 fast, 1 normal), binary-tree
+ * mode, hash bytes (2..4), the SDK's single-thread match finder. NULL: settings the SDK refuses, or out of memory. */
+Lzma2Step *Lzma2StepNew(uint32_t dict, int lc, int lp, int pb, int fb, int algo, int bt, int hashBytes,
+                        Lzma2StepRead read, void *arg, uint64_t size);
+/* The same with the SDK's match finder of mfThreads threads (1, or 2: its two-thread finder, which 7-Zip and Inno Setup
+ * ran with two threads per encoder; here its stages run in turn on one, and give the threaded finder's matches). */
+Lzma2Step *Lzma2StepNew2(uint32_t dict, int lc, int lp, int pb, int fb, int algo, int bt, int hashBytes, int mfThreads,
+                         Lzma2StepRead read, void *arg, uint64_t size);
+/* The next sub-block's bytes (one LZMA chunk, or copy chunks), or at the end the stream's 0x00 end byte (*end = 1).
+ * 0: ok; nonzero: an error (the input did not read, out of memory). *out stays valid until the next call. */
+int Lzma2StepNext(Lzma2Step *s, const uint8_t **out, size_t *n, int *end);
+void Lzma2StepFree(Lzma2Step *s);
+
+/* ---- SDK920: one LZMA stream, its input whole in memory ------------------------------------------------------------ */
+
+/* src[0, n) as LzmaEncode makes it: dictionary, lc lp pb, fast bytes, algorithm, binary-tree mode, hash bytes, an end
+ * mark or not; props gets its 5 property bytes, out the stream (*outlen: its room in, its length out). 0: made; -1:
+ * settings it refuses, out of memory, or no room. */
+int lzma_sdk920_encode(const uint8_t *src, size_t n, uint32_t dict, int lc, int lp, int pb, int fb, int algo, int bt,
+                       int hashBytes, int endMark, uint8_t props[5], uint8_t *out, size_t *outlen);
+
+/* ---- XZ545: raw LZMA2 at an xz preset ---------------------------------------------------------------------------------- */
+
+#define XZ545_EXTREME 16u                 /* with a preset level 0-9: its extreme form */
+typedef struct xz545_lzma2 xz545_lzma2;
+/* An encoder of xz's preset (0-9, | XZ545_EXTREME). NULL: not a preset, or out of memory. */
+xz545_lzma2 *xz545_lzma2_new(unsigned preset);
+/* the preset's dictionary size (0: not a preset) */
+uint32_t xz545_preset_dict(unsigned preset);
+/* Takes in[0, *inlen) (all of it, or what fits now: *inlen says) and makes out[0, *outlen) (*outlen says how much);
+ * finish: no input comes after this. Returns 0 (call again), 1 (the stream has ended: every byte is out, its 0x00 end
+ * byte too) or -1 (out of memory). Its bytes do not depend on how the input is cut. */
+int xz545_lzma2_code(xz545_lzma2 *e, const uint8_t *in, size_t *inlen, uint8_t *out, size_t *outlen, int finish);
+void xz545_lzma2_free(xz545_lzma2 *e);
+
+#ifdef __cplusplus
+}
+#endif
+#endif

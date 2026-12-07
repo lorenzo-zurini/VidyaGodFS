@@ -43,11 +43,11 @@
  *
  * The RECORD holds what the content does not, so that the container is made again bit for bit:
  *   - an LZMA2 chunk (its first byte the LZMA2 dictionary property, then the LZMA2 stream) is made again by the LZMA SDK
- *     9.20's LZMA2 encoder (lzma2step.h, the version Inno 5.x links) with the dictionary its property gives, lc lp pb
+ *     9.20's LZMA2 encoder (lzmaenc.h: our reimplementation of the version Inno 5.x links) with the dictionary its property gives, lc lp pb
  *     from its stream, and the encoder settings that make it: decode tries 64 fast bytes, normal mode, BT4 (Inno 5.5's
  *     "max"/"ultra"/"ultra64", as GOG's 5.5.0 installers have them), then 5 fast bytes (what GOG's 5.5.7 and 5.6.2
  *     installers have), then 273 and 32, then fast mode with HC4 (the settings that made the chunk before first), each
- *     with the SDK's match finder of one thread and of two (LzFindMt, run here on one thread: seqmt/lzfindmt_seq.c; the
+ *     with the SDK's match finder of one thread and of two (LzFindMt, its stages run in turn on one thread in lzmaenc.c; the
  *     two agree but for rare places, so a chunk made only in part by one is tried whole with the other), each on the
  *     chunk's first LZMA2 sub-block. A stream whose dictionary is first reset where the SDK's first BLOCK ends (4 times
  *     the dictionary, at least 1 MiB: the SDK's block threads, as GOG's 5.5.7 installers were made) is made in blocks,
@@ -91,9 +91,8 @@
  * entry order, and the same path for the same data entry twice is one member.
  */
 #include "vgplugin.h"
-#include "lzma2step.h"
-#include "Lzma2Dec.h"
-#include "LzmaDec.h"
+#include "lzmadec.h"
+#include "lzmaenc.h"
 
 #include <zlib.h>
 
@@ -279,13 +278,6 @@ static void sha1_final(sha1 *s, uint8_t out[20])
     for (int i = 0; i < 5; i++) { out[4 * i] = (uint8_t)(s->h[i] >> 24); out[4 * i + 1] = (uint8_t)(s->h[i] >> 16); out[4 * i + 2] = (uint8_t)(s->h[i] >> 8); out[4 * i + 3] = (uint8_t)s->h[i]; }
 }
 
-/* ------------------------------------------------------------------------------------------------------------------ */
-/* the LZMA SDK's allocator                                                                                             */
-
-static void *sz_alloc(void *p, size_t s) { (void)p; return s ? malloc(s) : NULL; }
-static void sz_free(void *p, void *a) { (void)p; free(a); }
-static ISzAlloc kAlloc = { sz_alloc, sz_free };
-
 static uint64_t lzma2_dict(unsigned prop) { return prop >= 40 ? 0xFFFFFFFFu : (uint64_t)(2u | (prop & 1)) << (prop / 2 + 11); }
 
 /* ------------------------------------------------------------------------------------------------------------------ */
@@ -420,24 +412,20 @@ static int setup_block(const vg_reader *r, uint64_t at, buf *out, uint64_t *end,
     if (!h[8]) { *out = raw; return VG_OK; }
     /* LZMA1: 5 property bytes, then the stream (decoded until its input ends or its end mark) */
     if (raw.n < 5 || le32(raw.p + 1) > INNO_MAX_HEADER) { buf_free(&raw); return fail(err, errlen, "a setup block's LZMA properties are not ones read"); }
-    CLzmaDec L;
-    LzmaDec_Construct(&L);
-    if (LzmaDec_Allocate(&L, raw.p, 5, &kAlloc) != SZ_OK) { buf_free(&raw); return fail(err, errlen, "a setup block's LZMA properties are not ones read"); }
-    LzmaDec_Init(&L);
+    /* decoded until its end mark, or until a symbol would need bytes past its input (into a buffer that grows) */
     buf o = { 0 };
-    size_t ip = 5;
     int rc = VG_OK;
-    for (;;) {
-        if (!buf_room(&o, 1 << 16)) { rc = fail(err, errlen, "out of memory"); break; }
-        SizeT dn = o.cap - o.n, sn = raw.n - ip;
-        ELzmaStatus st;
-        if (LzmaDec_DecodeToBuf(&L, o.p + o.n, &dn, raw.p + ip, &sn, LZMA_FINISH_ANY, &st) != SZ_OK) { rc = fail(err, errlen, "a setup block's LZMA stream is damaged"); break; }
-        o.n += dn; ip += sn;
-        if (o.n > INNO_MAX_HEADER) { rc = fail(err, errlen, "a setup block decodes to more than %u bytes", INNO_MAX_HEADER); break; }
-        if (st == LZMA_STATUS_FINISHED_WITH_MARK || (ip == raw.n && dn == 0)) break;
-        if (dn == 0 && sn == 0) { rc = fail(err, errlen, "a setup block's LZMA stream stops"); break; }
+    for (size_t cap = raw.n * 4 > (1u << 20) ? raw.n * 4 : (1u << 20);; cap *= 2) {
+        if (cap > (size_t)INNO_MAX_HEADER + 1) cap = (size_t)INNO_MAX_HEADER + 1;
+        buf_free(&o);
+        if (!buf_room(&o, cap)) { rc = fail(err, errlen, "out of memory"); break; }
+        size_t dn, sn;
+        int st;
+        if (lzma1_decode_mem(raw.p, raw.p + 5, raw.n - 5, o.p, cap, LZ1_UNTIL, &dn, &sn, &st) != 0) { rc = fail(err, errlen, "a setup block's LZMA stream is damaged"); break; }
+        o.n = dn;
+        if (st != LZ1_STATUS_FULL) break;
+        if (cap > INNO_MAX_HEADER) { rc = fail(err, errlen, "a setup block decodes to more than %u bytes", INNO_MAX_HEADER); break; }
     }
-    LzmaDec_Free(&L, &kAlloc);
     buf_free(&raw);
     if (rc) { buf_free(&o); return rc; }
     *out = o;
@@ -789,7 +777,7 @@ static uint32_t region_at(const layout *L, const chunk *C, uint64_t p)
 
 typedef struct sdec {
     uint32_t how;
-    CLzma2Dec d; int dalloc;
+    lz2dec *d;
     z_stream z; int zinit;
     const layout *L; const vg_reader *r;
     uint64_t at0, at, end;            /* the stream's first byte, the next to read, and the end it may not pass */
@@ -800,7 +788,7 @@ typedef struct sdec {
 
 static void sdec_close(sdec *s)
 {
-    if (s->dalloc) Lzma2Dec_Free(&s->d, &kAlloc);
+    lz2dec_free(s->d);
     if (s->zinit) inflateEnd(&s->z);
     free(s->in);
     memset(s, 0, sizeof *s);
@@ -817,10 +805,7 @@ static int sdec_open(sdec *s, uint32_t how, const layout *L, const vg_reader *r,
         unsigned p = prop;
         while (p > 0 && lzma2_dict(p - 1) >= ulen) p--;
         if (prop > 40 || lzma2_dict(p) > INNO_MAX_LZMA_DEC_DICT) return VG_ERR;
-        Lzma2Dec_Construct(&s->d);
-        if (Lzma2Dec_Allocate(&s->d, (Byte)p, &kAlloc) != SZ_OK) return VG_ERR;
-        s->dalloc = 1;
-        Lzma2Dec_Init(&s->d);
+        if (!(s->d = lz2dec_new((uint32_t)lzma2_dict(p)))) return VG_ERR;
     } else {
         if (inflateInit(&s->z) != Z_OK) return VG_ERR;
         s->zinit = 1;
@@ -847,11 +832,11 @@ static int sdec_read(sdec *s, uint8_t *b, size_t n)
         const size_t avail = s->il - s->ip;
         size_t got, used;
         if (s->how == H_LZMA2) {
-            SizeT dn = n, sn = avail;
-            ELzmaStatus st;
-            if (Lzma2Dec_DecodeToBuf(&s->d, b, &dn, s->in + s->ip, &sn, LZMA_FINISH_ANY, &st) != SZ_OK) return VG_ERR;
+            size_t dn = n, sn = avail;
+            const int r = lz2dec_run(s->d, s->in + s->ip, &sn, b, &dn);
+            if (r == LZ2_ERR) return VG_ERR;
             got = dn; used = sn;
-            if (st == LZMA_STATUS_FINISHED_WITH_MARK) s->done = 1;
+            if (r == LZ2_END) s->done = 1;
         } else {
             s->z.next_in = s->in + s->ip; s->z.avail_in = (uInt)avail;
             s->z.next_out = b; s->z.avail_out = (uInt)min64(n, 1u << 30);
@@ -875,12 +860,12 @@ static int sdec_end(sdec *s, uint64_t *used)
         if (sdec_fill(s)) return VG_ERR;
         const size_t avail = s->il - s->ip;
         if (s->how == H_LZMA2) {
-            SizeT dn = 0, sn = avail;
-            ELzmaStatus st;
-            Byte one;
-            if (Lzma2Dec_DecodeToBuf(&s->d, &one, &dn, s->in + s->ip, &sn, LZMA_FINISH_END, &st) != SZ_OK) return VG_ERR;
+            size_t dn = 0, sn = avail;
+            uint8_t one;
+            const int r = lz2dec_run(s->d, s->in + s->ip, &sn, &one, &dn);
+            if (r == LZ2_ERR) return VG_ERR;
             s->ip += sn;
-            if (st == LZMA_STATUS_FINISHED_WITH_MARK) s->done = 1;
+            if (r == LZ2_END) s->done = 1;
             else if (sn == 0) return VG_ERR;
         } else {
             uint8_t one;

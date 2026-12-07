@@ -51,7 +51,7 @@
  *
  * A block is made again from its decoded bytes: LZ4 blocks as lz4 1.9.4 makes them (lz4x.h: its decisions), the version
  * whose level 12 makes Unity 2019-2022's LZ4HC blocks bit for bit (lz4 r131 and 1.7.3 make none, lz4 1.11 misses some),
- * so it is part of what version 1 is; LZMA blocks by the LZMA SDK 9.20 (third_party/lzma920) with the block's
+ * so it is part of what version 1 is; LZMA blocks by our reimplementation of the LZMA SDK 9.20's encoder (lzmaenc.c) with the block's
  * properties, the normal mode (bt4) and fb 64 with an end marker: Unity's settings, which make its LZMA bundles bit for
  * bit. Settings tried per block: the last one that made a block of its kind, then Unity's (LZ4HC 12, LZ4 fast, LZMA fb 64
  * with and without an end marker); a block none makes is RAW (its stored bytes in the record), never a refusal; after
@@ -69,8 +69,8 @@
  */
 #include "lz4x.h"
 
-#include "LzmaDec.h"
-#include "LzmaEnc.h"
+#include "lzmadec.h"
+#include "lzmaenc.h"
 #include "vgplugin.h"
 
 #include <zlib.h>
@@ -1012,22 +1012,15 @@ static void fs_free(fsbundle *B)
     memset(B, 0, sizeof *B);
 }
 
-static void *sz_alloc(void *p, size_t n) { (void)p; return malloc(n); }
-static void sz_free(void *p, void *a) { (void)p; free(a); }
-static ISzAlloc kAlloc = { sz_alloc, sz_free };
-
 /* decodes an LZMA block (5 property bytes, then the stream) of exactly un decoded bytes; *mark: it ends in an end
  * marker. VG_OK when the stream decodes to un bytes using all of its n bytes. */
 static int lzma_decode(const unsigned char *src, size_t n, unsigned char *dst, size_t un, int *mark)
 {
     if (n < 5) return VG_ERR;
-    SizeT dl = un, sl = n - 5;
-    ELzmaStatus st;
-    SRes r = LzmaDecode(dst, &dl, src + 5, &sl, src, 5, LZMA_FINISH_END, &st, &kAlloc);
-    if (r != SZ_OK || dl != un || sl != n - 5) return VG_ERR;
-    if (st == LZMA_STATUS_FINISHED_WITH_MARK) *mark = 1;
-    else if (st == LZMA_STATUS_MAYBE_FINISHED_WITHOUT_MARK) *mark = 0;
-    else return VG_ERR;
+    size_t dl, sl;
+    int st;
+    if (lzma1_decode_mem(src, src + 5, n - 5, dst, un, LZ1_EXACT, &dl, &sl, &st) != 0 || dl != un || sl != n - 5) return VG_ERR;
+    *mark = st == LZ1_STATUS_MARK;
     return VG_OK;
 }
 
@@ -1207,23 +1200,12 @@ static size_t make_block(maker *m, int kind, uint64_t setting, const unsigned ch
         if (!lzma_props_ok(setting)) return SIZE_MAX;
         uint64_t pr = setting >> 10;
         unsigned d = (unsigned)(pr & 0xFF);
-        CLzmaEncProps P;
-        LzmaEncProps_Init(&P);
-        P.level = 5;
-        P.dictSize = (uint32_t)(pr >> 8);
-        P.lc = (int)(d % 9);
-        P.lp = (int)(d / 9 % 5);
-        P.pb = (int)(d / 45);
-        P.algo = 1;
-        P.fb = (int)((setting >> 1) & 511);
-        P.btMode = 1;
-        P.numHashBytes = 4;
-        P.writeEndMark = (unsigned)(setting & 1);
-        P.numThreads = 1;
+        const int fb = (int)((setting >> 1) & 511), em = (int)(setting & 1);
         size_t cap = n + n / 2 + 65536;
         if (maker_room(m, cap + 5) != VG_OK) return SIZE_MAX;
-        SizeT ol = cap, ps = 5;
-        if (LzmaEncode(m->out + 5, &ol, src, n, &P, m->out, &ps, P.writeEndMark, NULL, &kAlloc, &kAlloc) != SZ_OK || ps != 5) return SIZE_MAX;
+        size_t ol = cap;
+        if (lzma_sdk920_encode(src, n, (uint32_t)(pr >> 8), (int)(d % 9), (int)(d / 9 % 5), (int)(d / 45), fb, 1, 1, 4, em, m->out, m->out + 5, &ol) != 0)
+            return SIZE_MAX;
         return (size_t)ol + 5;
     }
     return SIZE_MAX;

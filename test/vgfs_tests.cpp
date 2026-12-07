@@ -37,7 +37,7 @@
 #include <zstd.h>
 #include <zdict.h>
 #include "plugins/zsengine.h"
-#include "lzma2step.h"
+#include "lzmaenc.h"
 #include "flacstep.h"
 #include <cmath>
 #include <chrono>

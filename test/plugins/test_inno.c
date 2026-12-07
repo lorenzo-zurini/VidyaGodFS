@@ -16,7 +16,7 @@
  * With "versions": only the setup data versions' tests (test_versions, test_refusals6), for mutants.
  */
 #include "ptest.h"
-#include "lzma2step.h"
+#include "lzmaenc.h"
 
 #include <zlib.h>
 
