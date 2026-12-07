@@ -10158,3 +10158,106 @@ TEST(chd_plugin_lists_and_codes_a_cd_through_the_host) {
     for (size_t At = 0; At < C.size() && Ok; At += 1777) Ok = Out->preadAll(Got.data() + At, std::min<size_t>(1777, C.size() - At), At);
     CHECK(Ok && Got == C);
 }
+
+// ==========================================================================
+// The other disc plugins through the host (src/plugins/gcm.c, nrg.c, cso.c, wbfs.c; their own tests:
+// test/plugins/test_gcm.c, test_nrg.c, test_cso.c, test_wbfs.c): a GameCube image and a Nero image list their files and
+// tracks as ranges of the container; a CISO image (zlib level 9 blocks, one stored) and a WBFS file (32 KiB sectors, a
+// block absent) decode to their ISO and disc, and CodedSource makes each again bit for bit from content + record.
+// ==========================================================================
+namespace {
+struct DiscW { std::vector<uint8_t> B; static int Put(void *Ctx, const void *Bytes, size_t Len) { auto *w = static_cast<DiscW *>(Ctx); w->B.insert(w->B.end(), (const uint8_t *)Bytes, (const uint8_t *)Bytes + Len); return VG_OK; } };
+void DiscBe(std::vector<uint8_t> &B, size_t At, uint64_t V, int N) { for (int i = 0; i < N; ++i) B[At + size_t(i)] = uint8_t(V >> (8 * (N - 1 - i))); }
+// decode C with P, check the content holds Want at member Path, then make C again through CodedSource
+void DiscRoundTrip(const vg_plugin *P, const std::vector<uint8_t> &C, const std::string &Path, const std::vector<uint8_t> &Want) {
+    auto Src = std::make_shared<MemByteSource>(C);
+    std::vector<plugins::Member> Ms; std::string Err;
+    CHECK(plugins::List(*P, *Src, Ms, Err));
+    DiscW Cw, Rw; vg_writer CW{ &Cw, DiscW::Put }, RW{ &Rw, DiscW::Put };
+    vg_reader Rd{ const_cast<std::vector<uint8_t> *>(&C), C.size(), [](void *Ctx, uint64_t At, void *Buf, size_t N) { std::memcpy(Buf, static_cast<std::vector<uint8_t> *>(Ctx)->data() + At, N); return VG_OK; } };
+    char E[512] = "";
+    CHECK(P->decode(&Rd, &CW, &RW, E, sizeof E) == VG_OK);
+    if (E[0]) std::cerr << "  decode: " << E << "\n";
+    bool Found = false;
+    for (auto &M : Ms)
+        if (M.path == Path && M.where == VG_IN_CONTENT && M.extents.size() == 1 && M.size == Want.size() && M.extents[0].at + M.size <= Cw.B.size())
+            Found = std::memcmp(Cw.B.data() + M.extents[0].at, Want.data(), Want.size()) == 0;
+    CHECK(Found);
+    auto Out = plugins::CodedSource(*P, std::make_shared<MemByteSource>(Cw.B), std::make_shared<MemByteSource>(Rw.B), Err);
+    CHECK(Out != nullptr);
+    if (!Out) { std::cerr << "  CodedSource: " << Err << "\n"; return; }
+    std::vector<uint8_t> Got(C.size());
+    bool Ok = Out->size() == C.size();
+    for (size_t At = 0; At < C.size() && Ok; At += 3001) Ok = Out->preadAll(Got.data() + At, std::min<size_t>(3001, C.size() - At), At);
+    CHECK(Ok && Got == C);
+}
+} // namespace
+
+TEST(disc_plugins_list_and_code_through_the_host) {
+    const vg_plugin *Gcm = plugins::Find("GCM", 1), *Nrg = plugins::Find("NRG", 1), *Cso = plugins::Find("CSO", 1), *Wbfs = plugins::Find("WBFS", 1);
+    CHECK(Gcm && Nrg && Cso && Wbfs);
+    if (!Gcm || !Nrg || !Cso || !Wbfs) return;
+    {   // GameCube: boot.bin, bi2, an apploader of 0x40 + 0x10 bytes, a 0x100-byte DOL, an FST of one file "a.txt"
+        std::vector<uint8_t> G(0x4000, 0);
+        DiscBe(G, 0x1C, 0xC2339F3Du, 4);
+        DiscBe(G, 0x2454, 0x40, 4); DiscBe(G, 0x2458, 0x10, 4);
+        DiscBe(G, 0x420, 0x2500, 4);                           // a DOL of its header alone
+        DiscBe(G, 0x424, 0x2600, 4); DiscBe(G, 0x428, 24 + 6, 4);
+        G[0x2600] = 1; DiscBe(G, 0x2608, 2, 4);                // root: 2 entries
+        DiscBe(G, 0x260C, 0, 4); DiscBe(G, 0x2610, 0x3000, 4); DiscBe(G, 0x2614, 5, 4);
+        std::memcpy(G.data() + 0x2618, "a.txt", 6);
+        std::memcpy(G.data() + 0x3000, "hello", 5);
+        auto Src = std::make_shared<MemByteSource>(G);
+        std::vector<plugins::Member> Ms; std::string Err;
+        CHECK(plugins::List(*Gcm, *Src, Ms, Err));
+        bool Found = false;
+        for (auto &M : Ms) if (M.path == "files/a.txt") Found = M.where == VG_IN_CONTAINER && M.extents.size() == 1 && M.extents[0].at == 0x3000 && M.size == 5;
+        CHECK(Found);
+    }
+    {   // Nero: one Mode 1 track of 4 sectors, NER5 + DAOX
+        std::vector<uint8_t> N(4 * 2048, 0x41);
+        const size_t Chain = N.size();
+        N.resize(Chain + 8 + 22 + 42 + 8 + 12, 0);
+        std::memcpy(N.data() + Chain, "DAOX", 4); DiscBe(N, Chain + 4, 22 + 42, 4);
+        N[Chain + 8 + 20] = 1; N[Chain + 8 + 21] = 1;
+        DiscBe(N, Chain + 8 + 22 + 12, 2048, 2);
+        DiscBe(N, Chain + 8 + 22 + 18, 0, 8); DiscBe(N, Chain + 8 + 22 + 26, 0, 8); DiscBe(N, Chain + 8 + 22 + 34, 4 * 2048, 8);
+        std::memcpy(N.data() + Chain + 8 + 64, "END!", 4);
+        std::memcpy(N.data() + N.size() - 12, "NER5", 4); DiscBe(N, N.size() - 8, Chain, 8);
+        auto Src = std::make_shared<MemByteSource>(N);
+        std::vector<plugins::Member> Ms; std::string Err;
+        CHECK(plugins::List(*Nrg, *Src, Ms, Err));
+        CHECK(Ms.size() == 1 && Ms[0].path == "Track 01.iso" && Ms[0].size == 4 * 2048 && Ms[0].where == VG_IN_CONTAINER);
+    }
+    {   // CISO 1: three 2048-byte blocks, the second random (stored)
+        std::vector<uint8_t> Iso(3 * 2048);
+        std::mt19937 R(9);
+        for (size_t i = 0; i < Iso.size(); ++i) Iso[i] = i / 2048 == 1 ? uint8_t(R()) : uint8_t("ISO 9660 sectors "[i % 17]);
+        std::vector<uint8_t> C(24 + 16, 0);
+        std::memcpy(C.data(), "CISO", 4);
+        auto Le = [&](size_t At, uint64_t V, int K) { for (int i = 0; i < K; ++i) C[At + size_t(i)] = uint8_t(V >> (8 * i)); };
+        Le(4, 24, 4); Le(8, Iso.size(), 8); Le(16, 2048, 4); C[20] = 1;
+        for (int b = 0; b < 3; ++b) {
+            std::vector<uint8_t> Z(4096);
+            z_stream S{}; deflateInit2(&S, 9, Z_DEFLATED, -15, 8, Z_DEFAULT_STRATEGY);
+            S.next_in = Iso.data() + b * 2048; S.avail_in = 2048; S.next_out = Z.data(); S.avail_out = uInt(Z.size());
+            deflate(&S, Z_FINISH); const size_t Zn = S.total_out; deflateEnd(&S);
+            const bool Stored = Zn >= 2048;
+            Le(24 + 4 * size_t(b), C.size() | (Stored ? 0x80000000u : 0u), 4);
+            if (Stored) C.insert(C.end(), Iso.begin() + b * 2048, Iso.begin() + (b + 1) * 2048);
+            else C.insert(C.end(), Z.begin(), Z.begin() + long(Zn));
+        }
+        Le(24 + 12, C.size(), 4);
+        DiscRoundTrip(Cso, C, "image.iso", Iso);
+    }
+    {   // WBFS: 32 KiB sectors; disc blocks 0 and 2 in sectors 19 and 18, block 1 absent
+        const size_t Bs = 32768;
+        std::vector<uint8_t> Disc(3 * Bs, 0), W(20 * Bs, 0);
+        for (size_t i = 0; i < Bs; ++i) { Disc[i] = uint8_t(i * 7); Disc[2 * Bs + i] = uint8_t(i * 11 + 1); }
+        std::memcpy(W.data(), "WBFS", 4); W[5] = 0x10; W[8] = 9; W[9] = 15; W[12] = 1;
+        std::memcpy(W.data() + 512, Disc.data(), 0x100);
+        DiscBe(W, 512 + 0x100, 19, 2); DiscBe(W, 512 + 0x100 + 4, 18, 2);
+        std::memcpy(W.data() + 19 * Bs, Disc.data(), Bs); std::memcpy(W.data() + 18 * Bs, Disc.data() + 2 * Bs, Bs);
+        DiscRoundTrip(Wbfs, W, "disc.iso", Disc);
+    }
+}

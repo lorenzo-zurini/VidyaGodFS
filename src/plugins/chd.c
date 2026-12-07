@@ -33,8 +33,8 @@
  * settings (lc 3, lp 0, pb 2, the dictionary its reduceSize gives, fast bytes 64 (level 9, chdman until MAME 0.2xx) or
  * 32 (level 6)), the system zlib at chdman's (level 9, raw, memLevel 8, default strategy; its known-answer check is in
  * the record), MAME's Huffman (mamehuff.h), and the CD codecs' parity stripping in one of four FLAVOURS (cdecc.h). The
- * settings are found by decode on the first hunks; a hunk no setting makes again is a FALLBACK: its compressed bytes in
- * the record. The record keeps a CRC-32 of every group of 16 hunks' made bytes: an encoder gives no byte of a group it
+ * settings are found by decode: every candidate that made every hunk so far stays (try_settings), the first one left
+ * is recorded; a hunk no candidate left makes again is a FALLBACK: its compressed bytes in the record. The record keeps a CRC-32 of every group of 16 hunks' made bytes: an encoder gives no byte of a group it
  * has not made whole and checked.
  *
  * RECORD LAYOUT: the span bytes, then the blobs (fallback hunks' and exceptions' bytes) in the order decode met them,
@@ -903,7 +903,7 @@ typedef struct dstate {
     chd *c;
     codec k;
     settings s;
-    int fb_known, flavour_known;
+    uint32_t mask;                      /* the settings not ruled out (try_settings) */
     uint64_t rec_at;
     blob *blobs;
     size_t nblobs, capblobs;
@@ -1014,26 +1014,50 @@ static int read_raw(dstate *d, uint32_t h, uint8_t *comp, uint8_t *raw, int dept
     return VG_OK;
 }
 
-/* a codec hunk made again: with the settings found so far, or (before they are found) each candidate in turn; 1 when
- * it is made bit for bit */
+/* The settings decode has not ruled out: bit fi * 4 + fl for fast bytes FBS[fi] and parity flavour FLAVOURS[fl]. A hunk
+ * is made with each candidate left (once per distinct way it can come out: fast bytes count only for LZMA, the flavour
+ * only through which sectors it strips); those that make it stay; a hunk none makes is a fallback and rules none out.
+ * The record keeps the first one left. */
+static const int FBS[2] = { 64, 32 };
+static const unsigned FLAVOURS[4] = { CDECC_MODE2 | CDECC_SYNC, 0, CDECC_MODE2, CDECC_SYNC };
+
 static int try_settings(dstate *d, uint32_t tag, const uint8_t *raw, const uint8_t *comp, uint32_t len, uint8_t *out)
 {
-    static const int fbs[2] = { 64, 32 };
-    static const unsigned flavours[4] = { CDECC_MODE2 | CDECC_SYNC, 0, CDECC_MODE2, CDECC_SYNC };
-    const int need_fb = (tag == C_LZMA || tag == C_CDLZ) && !d->fb_known, need_fl = tag_is_cd(tag) && !d->flavour_known;
-    for (int i = 0; i < (need_fb ? 2 : 1); ++i)
-        for (int j = 0; j < (need_fl ? 4 : 1); ++j) {
-            settings s = d->s;
-            if (need_fb) s.fb = fbs[i];
-            if (need_fl) s.flavour = flavours[j];
-            const uint32_t n = hunk_encode(&d->k, tag, raw, d->c->hunkbytes, &s, out);
-            if (n == len && memcmp(out, comp, len) == 0) {
-                if (need_fb) { d->s.fb = s.fb; d->fb_known = 1; }
-                if (need_fl) { d->s.flavour = s.flavour; d->flavour_known = 1; }
-                return 1;
-            }
+    const int use_fb = tag == C_LZMA || tag == C_CDLZ, use_fl = tag_is_cd(tag);
+    const uint32_t frames = d->c->hunkbytes / FRAME;
+    uint8_t strip[4][(MAX_HUNKBYTES / FRAME + 7) / 8];
+    int same_as[4] = { 0, 1, 2, 3 };
+    if (use_fl) {
+        memset(strip, 0, sizeof strip);
+        for (int fl = 0; fl < 4; ++fl) {
+            for (uint32_t f = 0; f < frames; ++f)
+                if (cdecc_strippable(raw + (size_t)f * FRAME, FLAVOURS[fl])) strip[fl][f / 8] |= (uint8_t)(1u << (f % 8));
+            for (int q = 0; q < fl; ++q) if (memcmp(strip[q], strip[fl], (frames + 7) / 8) == 0) { same_as[fl] = same_as[q]; break; }
         }
-    return 0;
+    }
+    int result[8];                                   /* per combo: -1 not tried, 0 differs, 1 made */
+    uint32_t made = 0;
+    for (int c = 0; c < 8; ++c) {
+        result[c] = -1;
+        if (!(d->mask >> c & 1)) continue;
+        const int fi = c / 4, fl = c % 4;
+        /* the combo whose result this one shares: the same fast bytes where they count, the same stripping */
+        const int key = (use_fb ? fi : 0) * 4 + (use_fl ? same_as[fl] : 0);
+        for (int q = 0; q < c && result[c] < 0; ++q) {
+            const int kq = (use_fb ? q / 4 : 0) * 4 + (use_fl ? same_as[q % 4] : 0);
+            if (kq == key && result[q] >= 0) result[c] = result[q];
+        }
+        if (result[c] < 0) {
+            settings s = d->s;
+            s.fb = FBS[fi];
+            s.flavour = FLAVOURS[fl];
+            const uint32_t n = hunk_encode(&d->k, tag, raw, d->c->hunkbytes, &s, out);
+            result[c] = n == len && memcmp(out, comp, len) == 0;
+        }
+        if (result[c]) made |= 1u << c;
+    }
+    if (made) d->mask = made;
+    return made != 0;
 }
 
 static int write_index(dstate *d, const span *spans, size_t nspans, uint64_t index_at)
@@ -1078,8 +1102,7 @@ static int chd_decode(const vg_reader *r, vg_writer *content, vg_writer *record,
     dstate d;
     memset(&d, 0, sizeof d);
     d.r = r; d.content = content; d.record = record; d.c = &c; d.err = err; d.errlen = errlen;
-    d.s.fb = 64;
-    d.s.flavour = CDECC_MODE2 | CDECC_SYNC;
+    d.mask = 0xFF;
     hrange *hr = NULL;
     span *spans = NULL;
     size_t nhr = 0, nspans = 0;
@@ -1138,6 +1161,7 @@ static int chd_decode(const vg_reader *r, vg_writer *content, vg_writer *record,
     if (memcmp(c.rawsha1, zero, 20) != 0 && memcmp(got, c.rawsha1, 20) != 0) { seterr(err, errlen, "CHD: the data's SHA-1 is not the header's"); goto done; }
     if (subn && put_content(&d, d.sub, (size_t)subn)) { seterr(err, errlen, "CHD: the content does not write"); goto done; }
     if (d.content_at != c.content_size) { seterr(err, errlen, "CHD: the content is %llu bytes, not %llu", (unsigned long long)d.content_at, (unsigned long long)c.content_size); goto done; }
+    for (int k = 0; k < 8; ++k) if (d.mask >> k & 1) { d.s.fb = FBS[k / 4]; d.s.flavour = FLAVOURS[k % 4]; break; }
     if (write_index(&d, spans, nspans, d.rec_at)) goto done;
     rc = VG_OK;
 done:

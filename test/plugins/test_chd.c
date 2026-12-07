@@ -400,6 +400,7 @@ static void mode2f1(uint8_t *s, uint32_t lba)
 }
 
 typedef struct cdtrack { const char *type; uint32_t frames; int sub; } cdtrack;
+static int zero_first_hunk;   /* make_cd: the first 8 frames all zero (a hunk both LZMA settings code alike) */
 
 /* a CD's logical data from its tracks: frames of 2448 bytes, each track padded to 4 frames; *bins gets each track's
  * .bin bytes (audio little-endian), *subs its subcode */
@@ -429,6 +430,7 @@ static uint8_t *make_cd(const cdtrack *t, int nt, uint32_t hb, uint64_t *logical
         }
         f += (4 - t[i].frames % 4) % 4;
     }
+    if (zero_first_hunk) { memset(L, 0, 8 * FRAME); memset(bins[0], 0, 8 * SECTOR); }
     return L;
 }
 
@@ -519,6 +521,12 @@ static void cases_cd(void)
     fprintf(stderr, "LZMA at level 6 (fast bytes 32)\n");
     const how l6 = { 32, 9, CDECC_MODE2 | CDECC_SYNC };
     s = cd_case("level 6", m1, 1, &l6, NULL, 0, 0);
+    CHECK(s.fb == 32);
+    fprintf(stderr, "LZMA at level 6, its first hunk zeros (which level 9 makes alike)\n");
+    zero_first_hunk = 1;
+    const int lz[4] = { 0, 0, 0, 0 };
+    s = cd_case("level 6, zero hunk first", m1, 1, &l6, lz, 0, 0);
+    zero_first_hunk = 0;
     CHECK(s.fb == 32);
 
     fprintf(stderr, "a CD whose padding and NONE subcode hold bytes\n");
