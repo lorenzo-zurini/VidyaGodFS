@@ -4477,6 +4477,90 @@ TEST(chm_plugin_lists_and_codes_html_help_through_the_host) {
     CHECK(Record.size() < 100);                     //every interval made again by the ITSS compressor
 }
 
+// ==========================================================================
+// The ESP plugin through the host (src/plugins/esp.c; its own tests: test/plugins/test_esp.c): a Skyrim-style master
+// (a plain record, a record compressed at zlib level 9, a cell's temporary children in a world) and a mod that holds the
+// same NPC record unchanged, its WEAP record uncompressed and an edited copy of the master's REFR, every record stamped
+// by another version-control user and date. Each record is a member at "<group folders>/<signature>_<FormID>", its
+// version-control bytes kept in the record (zero in the member); a compressed one is its record decompressed, so the
+// mod's uncompressed WEAP is byte for byte the master's member (one CID), the unchanged NPC too, and the edited REFR is
+// the one member that differs at its path. CodedSource makes both files again bit for bit from content + record.
+// ==========================================================================
+namespace {
+struct EspFile {
+    std::vector<uint8_t> B;
+    uint32_t Vc = 0x00012345;                           //the version-control bytes every record is stamped with
+    void U32(uint32_t V) { for (int i = 0; i < 4; ++i) B.push_back(uint8_t(V >> (8 * i))); }
+    void Sig(const char *S) { B.insert(B.end(), S, S + 4); }
+    void Rec(const char *S, uint32_t Flags, uint32_t Fid, const std::string &D) {
+        Sig(S); U32(uint32_t(D.size())); U32(Flags); U32(Fid); U32(Vc); U32(44);
+        B.insert(B.end(), D.begin(), D.end());
+    }
+    void ZRec(const char *S, uint32_t Fid, const std::string &D) {
+        uLongf N = compressBound(uLong(D.size())); std::vector<uint8_t> Z(N);
+        compress2(Z.data(), &N, reinterpret_cast<const Bytef *>(D.data()), uLong(D.size()), 9);
+        std::string Body(4, '\0');
+        for (int i = 0; i < 4; ++i) Body[i] = char(D.size() >> (8 * i));
+        Body.append(reinterpret_cast<const char *>(Z.data()), N);
+        Rec(S, 0x40000, Fid, Body);
+    }
+    size_t Open(uint32_t Label, uint32_t Type) { const size_t At = B.size(); Sig("GRUP"); U32(0); U32(Label); U32(Type); U32(0x1234); U32(0); return At; }
+    void Close(size_t At) { const uint32_t N = uint32_t(B.size() - At); for (int i = 0; i < 4; ++i) B[At + 4 + i] = uint8_t(N >> (8 * i)); }
+    static uint32_t L(const char *S) { return uint32_t(uint8_t(S[0])) | uint32_t(uint8_t(S[1])) << 8 | uint32_t(uint8_t(S[2])) << 16 | uint32_t(uint8_t(S[3])) << 24; }
+};
+} // namespace
+
+TEST(esp_plugin_lists_records_and_codes_plugin_files_through_the_host) {
+    const vg_plugin *P = plugins::Find("ESP", 1);
+    CHECK(P != nullptr);
+    if (!P) return;
+    std::string Npc, Weap, Refr;
+    std::mt19937 R(41);
+    for (int i = 0; i < 700; ++i) Npc += char(i % 5 ? 'a' + R() % 20 : R() & 0xFF);
+    for (int i = 0; i < 20000; ++i) Weap += "EDIDIronSword\0DATA\x10\x00"[i % 20];
+    for (int i = 0; i < 90; ++i) Refr += char(R() & 0xFF);
+    std::string Refr2 = Refr; Refr2[10] ^= 0x7F;
+    const std::string Hedr = std::string("HEDR\x0c\x00", 6) + std::string("\x9a\x99\xd9\x3f\x03\x00\x00\x00\x00\x08\x00\x00", 12);
+    auto Make = [&](bool Mod) {
+        EspFile F;
+        if (Mod) F.Vc = 0x0002A1B0;                     //saved later, by another user
+        F.Rec("TES4", Mod ? 0 : 1, 0, Hedr);
+        size_t G = F.Open(EspFile::L("NPC_"), 0); F.Rec("NPC_", 0, 0x00013BBF, Npc); F.Close(G);
+        G = F.Open(EspFile::L("WEAP"), 0);
+        if (Mod) F.Rec("WEAP", 0, 0x00012EB7, Weap); else F.ZRec("WEAP", 0x00012EB7, Weap);
+        F.Close(G);
+        G = F.Open(EspFile::L("WRLD"), 0); F.Rec("WRLD", 0, 0x3C, "tamriel");
+        const size_t W = F.Open(0x3C, 1), B = F.Open(0x0000FFFF, 4), S = F.Open(0x0000FFFE, 5);
+        F.Rec("CELL", 0, 0xD74C, "cell");
+        const size_t C = F.Open(0xD74C, 6), T = F.Open(0xD74C, 9);
+        F.Rec("REFR", 0, 0x0001A0A0, Mod ? Refr2 : Refr);
+        F.Close(T); F.Close(C); F.Close(S); F.Close(B); F.Close(W); F.Close(G);
+        return F.B;
+    };
+    std::map<std::string, std::string> Got[2];
+    for (int Mod = 0; Mod < 2; ++Mod) {
+        const std::vector<uint8_t> A = Make(Mod == 1);
+        std::vector<plugins::Member> Ms; std::string Err;
+        CHECK(plugins::List(*P, *std::make_shared<MemByteSource>(A), Ms, Err));
+        std::vector<uint8_t> Content, Record;
+        CHECK(unityRoundTrip(*P, A, Content, Record));
+        for (auto &M : Ms)
+            if (M.kind == VG_FILE && M.extents.size() == 1 && M.extents[0].at + M.extents[0].n <= Content.size())
+                Got[Mod][M.path] = std::string(reinterpret_cast<const char *>(Content.data() + M.extents[0].at), M.extents[0].n);
+        CHECK(Record.size() < 300);
+    }
+    const std::string RefrPath = "WRLD/world_0000003C/block_0_-1/subblock_0_-2/cell_0000D74C/temporary/REFR_0001A0A0";
+    for (const char *Path : { "TES4_00000000", "NPC_/NPC__00013BBF", "WEAP/WEAP_00012EB7", "WRLD/WRLD_0000003C", "WRLD/world_0000003C/block_0_-1/subblock_0_-2/CELL_0000D74C" })
+        CHECK(Got[0].count(Path) && Got[1].count(Path));
+    CHECK(Got[0].count(RefrPath) && Got[1].count(RefrPath));
+    //the master's compressed WEAP, decompressed, is the mod's plain one; the NPC is shared; the edited REFR is not
+    CHECK(Got[0]["WEAP/WEAP_00012EB7"] == Got[1]["WEAP/WEAP_00012EB7"]);
+    CHECK_EQ(Got[0]["WEAP/WEAP_00012EB7"].size(), size_t(24 + 20000));
+    CHECK(Got[0]["WEAP/WEAP_00012EB7"].substr(24) == Weap);
+    CHECK(Got[0]["NPC_/NPC__00013BBF"] == Got[1]["NPC_/NPC__00013BBF"]);
+    CHECK(Got[0][RefrPath] != Got[1][RefrPath] && Got[1][RefrPath].substr(24) == Refr2);
+}
+
 // KEEP-subtree durability: MODIFYING a file that exists only in a LOWER layer, under an rw-passthrough
 // subtree, must copy up INTO the passthrough source (durable) — not the ephemeral writelayer. This was
 // the "seeded config never persists the game's changes" hole: creates went durable, edits vanished.

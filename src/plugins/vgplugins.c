@@ -66,6 +66,7 @@ extern const vg_plugin vg_plugin_big2;
 extern const vg_plugin vg_plugin_bigc;
 extern const vg_plugin vg_plugin_cmbig;
 extern const vg_plugin vg_plugin_erf;
+extern const vg_plugin vg_plugin_esp;
 extern const vg_plugin vg_plugin_ltar;
 extern const vg_plugin vg_plugin_rbf;
 extern const vg_plugin vg_plugin_refpack;
@@ -114,6 +115,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_dk2wad,
     &vg_plugin_dk2wad2,
     &vg_plugin_erf,
+    &vg_plugin_esp,
     &vg_plugin_forge,
     &vg_plugin_forge2,
     &vg_plugin_fsb,
