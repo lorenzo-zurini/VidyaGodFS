@@ -27,6 +27,7 @@
 #include "descbuilders.h"
 #include "pluginsource.h"
 #include "vgseg.h"
+#include "sha256.h"
 #include <nlohmann/json.hpp>
 #include "lz4family.h"
 #include "lzxmakecab.h"
@@ -4084,6 +4085,108 @@ TEST(classic_plugins_list_and_code_through_the_host) {
     CHECK(Named.size() == 2 && Named[0].path == "CLASSES.2da" && Named[1].path == "SW1H01.itm");
     std::vector<plugins::Member> None;
     CHECK(!plugins::List(*Key, *Content, None, Err));   //its side input is missing
+}
+
+// ==========================================================================
+// The NCA plugin through the host (src/plugins/nca.c; its own test: test/plugins/test_nca.c). A plaintext Switch NCA (as
+// hactool --plaintext leaves it, each section's encryption type 1): a PFS0 of two files under HierarchicalSha256 and a
+// RomFS-sized image under three IVFC levels. NCA lists the two images as members, makes the NCA content (the images,
+// without their hash levels) + record (the header's own bytes: every hash is made again), CodedSource makes it again bit
+// for bit, and the PFS0 member is a PFS0 the PFS0 plugin lists (the converter's recursion).
+// ==========================================================================
+TEST(nca_plaintext_through_the_host) {
+    const vg_plugin *Nca = plugins::Find("NCA", 1), *Pfs = plugins::Find("PFS0", 1);
+    CHECK(Nca != nullptr && Pfs != nullptr);
+    if (!Nca || !Pfs) return;
+    CHECK(Nca->nsides == 0 && Nca->decode && Nca->encoder_open);
+    auto P32 = [](uint8_t *P, uint32_t X) { for (int i = 0; i < 4; ++i) P[i] = uint8_t(X >> (8 * i)); };
+    auto P64 = [&](uint8_t *P, uint64_t X) { P32(P, uint32_t(X)); P32(P + 4, uint32_t(X >> 32)); };
+    auto Sha = [](const uint8_t *D, size_t N, uint8_t *Out) { vg_sha256_of(D, N, Out); };
+    //a PFS0 of two files
+    std::vector<uint8_t> Pf(0x10 + 2 * 0x18 + 0x10, 0);
+    std::memcpy(Pf.data(), "PFS0", 4); P32(Pf.data() + 4, 2); P32(Pf.data() + 8, 0x10);
+    std::vector<uint8_t> F1(5000), F2(777);
+    for (size_t i = 0; i < F1.size(); ++i) F1[i] = uint8_t(i * 13 + 1);
+    for (size_t i = 0; i < F2.size(); ++i) F2[i] = uint8_t(i * 7 + 3);
+    P64(Pf.data() + 0x10, 0); P64(Pf.data() + 0x18, F1.size()); P32(Pf.data() + 0x20, 0);
+    P64(Pf.data() + 0x28, F1.size()); P64(Pf.data() + 0x30, F2.size()); P32(Pf.data() + 0x38, 5);
+    std::memcpy(Pf.data() + 0x40, "main\0rtld\0", 10);
+    Pf.insert(Pf.end(), F1.begin(), F1.end()); Pf.insert(Pf.end(), F2.begin(), F2.end());
+    std::vector<uint8_t> Rom(70000);
+    for (size_t i = 0; i < Rom.size(); ++i) Rom[i] = uint8_t((i * 2654435761u) >> 11);
+    std::vector<uint8_t> N(0xC00, 0);
+    for (int i = 0; i < 0x200; ++i) N[i] = uint8_t(i * 31 + 5);   //the signatures: kept
+    std::memcpy(N.data() + 0x200, "NCA3", 4);
+    //section 0: hash table (3 blocks of 0x800), the PFS0 at 0x200
+    const uint64_t Bs = 0x800, Nh = (Pf.size() + Bs - 1) / Bs;
+    std::vector<uint8_t> Table(Nh * 32);
+    for (uint64_t k = 0; k < Nh; ++k) Sha(Pf.data() + k * Bs, std::min<uint64_t>(Bs, Pf.size() - k * Bs), Table.data() + 32 * k);
+    std::vector<uint8_t> S0(0x200, 0);
+    std::memcpy(S0.data(), Table.data(), Table.size());
+    S0.insert(S0.end(), Pf.begin(), Pf.end());
+    while (S0.size() % 0x200) S0.push_back(0);
+    uint8_t *Fs = N.data() + 0x400;
+    Fs[0] = 2; Fs[2] = 1; Fs[3] = 2; Fs[4] = 1;
+    Sha(Table.data(), Table.size(), Fs + 8);
+    P32(Fs + 8 + 0x20, uint32_t(Bs)); P32(Fs + 8 + 0x24, 2); P64(Fs + 8 + 0x30, Table.size()); P64(Fs + 8 + 0x38, 0x200); P64(Fs + 8 + 0x40, Pf.size());
+    //section 1: IVFC, blocks of 0x400: level 0 (one block) over level 1 over the data
+    const uint64_t Ib = 0x400, Nd = (Rom.size() + Ib - 1) / Ib, L1n = (Nd * 32 + Ib - 1) / Ib * Ib, L0n = Ib;
+    std::vector<uint8_t> S1(L0n + L1n + Rom.size(), 0);
+    std::memcpy(S1.data() + L0n + L1n, Rom.data(), Rom.size());
+    auto Blocks = [&](const uint8_t *D, uint64_t Len, uint8_t *Out) {
+        for (uint64_t k = 0; k * Ib < Len; ++k) { std::vector<uint8_t> B(Ib, 0); std::memcpy(B.data(), D + k * Ib, std::min(Ib, Len - k * Ib)); Sha(B.data(), Ib, Out + 32 * k); }
+    };
+    Blocks(S1.data() + L0n + L1n, Rom.size(), S1.data() + L0n);
+    Blocks(S1.data() + L0n, L1n, S1.data());
+    while (S1.size() % 0x200) S1.push_back(0);
+    Fs = N.data() + 0x600;
+    Fs[0] = 2; Fs[2] = 0; Fs[3] = 3; Fs[4] = 1;
+    std::memcpy(Fs + 8, "IVFC", 4); P32(Fs + 12, 0x20000); P32(Fs + 16, 0x20); P32(Fs + 20, 4);
+    const uint64_t LvAt[3] = { 0, L0n, L0n + L1n }, Sz[3] = { L0n, L1n, Rom.size() };
+    for (int k = 0; k < 3; ++k) { P64(Fs + 8 + 16 + 24 * k, LvAt[k]); P64(Fs + 8 + 24 + 24 * k, Sz[k]); P32(Fs + 8 + 32 + 24 * k, 10); }
+    Blocks(S1.data(), L0n, Fs + 8 + 0xC0);
+    const uint64_t Start0 = 0xC00, Start1 = Start0 + S0.size();
+    P32(N.data() + 0x240, uint32_t(Start0 / 0x200)); P32(N.data() + 0x244, uint32_t((Start0 + S0.size()) / 0x200));
+    P32(N.data() + 0x250, uint32_t(Start1 / 0x200)); P32(N.data() + 0x254, uint32_t((Start1 + S1.size()) / 0x200));
+    P64(N.data() + 0x208, 0xC00 + S0.size() + S1.size());
+    Sha(N.data() + 0x400, 0x200, N.data() + 0x280);
+    Sha(N.data() + 0x600, 0x200, N.data() + 0x2A0);
+    std::vector<uint8_t> Nca0 = N;
+    Nca0.insert(Nca0.end(), S0.begin(), S0.end()); Nca0.insert(Nca0.end(), S1.begin(), S1.end());
+    auto NcaSrc = std::make_shared<MemByteSource>(Nca0);
+    std::vector<plugins::Member> Ms; std::string Err;
+    CHECK(plugins::List(*Nca, *NcaSrc, Ms, Err));
+    CHECK(Ms.size() == 2 && Ms[0].path == "section0.pfs0" && Ms[1].path == "section1.romfs");
+    if (Ms.size() != 2) return;
+    struct W { std::vector<uint8_t> B; static int Put(void *Ctx, const void *Bytes, size_t Len) { auto *w = static_cast<W *>(Ctx); w->B.insert(w->B.end(), (const uint8_t *)Bytes, (const uint8_t *)Bytes + Len); return VG_OK; } };
+    W Nc, Nr; vg_writer NCW{ &Nc, W::Put }, NRW{ &Nr, W::Put };
+    vg_reader NR{ &Nca0, Nca0.size(), [](void *Ctx, uint64_t At, void *Buf, size_t Len) { std::memcpy(Buf, static_cast<std::vector<uint8_t> *>(Ctx)->data() + At, Len); return VG_OK; } };
+    char E[512] = "";
+    CHECK(Nca->decode(&NR, &NCW, &NRW, E, sizeof E) == VG_OK);
+    if (E[0]) std::cerr << "  decode: " << E << "\n";
+    CHECK(Nc.B.size() == Pf.size() + Rom.size());
+    CHECK(Nr.B.size() < 0x200 + 0x200 + 64 + 64 * 8);   //the signatures and fields, no hash level
+    auto Bytes = [&](const plugins::Member &M) { std::vector<uint8_t> V; for (auto &X : M.extents) V.insert(V.end(), Nc.B.begin() + long(X.at), Nc.B.begin() + long(X.at + X.n)); return V; };
+    CHECK(Ms[0].where == VG_IN_CONTENT && Bytes(Ms[0]) == Pf && Bytes(Ms[1]) == Rom);
+    auto Out = plugins::CodedSource(*Nca, std::make_shared<MemByteSource>(Nc.B), std::make_shared<MemByteSource>(Nr.B), Err);
+    CHECK(Out != nullptr);
+    if (Out) {
+        CHECK_EQ(Out->size(), uint64_t(Nca0.size()));
+        std::vector<uint8_t> Got(Nca0.size());
+        bool Ok = true;
+        for (size_t Pos = Nca0.size(); Pos > 0 && Ok;) { size_t K = std::min<size_t>(1000, Pos); Pos -= K; Ok = Out->preadAll(Got.data() + Pos, K, Pos); }   //back to front
+        CHECK(Ok && Got == Nca0);
+    }
+    //the PFS0 member is the PFS0 plugin's: its two files
+    auto PfSrc = std::make_shared<MemByteSource>(Bytes(Ms[0]));
+    std::vector<plugins::Member> Pm;
+    CHECK(plugins::List(*Pfs, *PfSrc, Pm, Err) && Pm.size() == 2);
+    //content one byte short: refused; an encrypted header: no NCA
+    Nc.B.pop_back();
+    CHECK(!plugins::CodedSource(*Nca, std::make_shared<MemByteSource>(Nc.B), std::make_shared<MemByteSource>(Nr.B), Err));
+    for (int i = 0x200; i < 0x400; ++i) Nca0[i] ^= uint8_t(i * 17 + 1);
+    vg_reader NR2{ &Nca0, Nca0.size(), NR.read };
+    CHECK(Nca->recognise(&NR2) == 0);
 }
 
 // ==========================================================================
