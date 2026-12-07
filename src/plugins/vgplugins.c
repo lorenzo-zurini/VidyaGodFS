@@ -24,6 +24,7 @@ extern const vg_plugin vg_plugin_grp;
 extern const vg_plugin vg_plugin_gzip;
 extern const vg_plugin vg_plugin_chromepak;
 extern const vg_plugin vg_plugin_idpak;
+extern const vg_plugin vg_plugin_ilffres;
 extern const vg_plugin vg_plugin_inno;
 extern const vg_plugin vg_plugin_innoexe;
 extern const vg_plugin vg_plugin_ipk;
@@ -32,6 +33,7 @@ extern const vg_plugin vg_plugin_iso9660;
 extern const vg_plugin vg_plugin_iso9660v2;
 extern const vg_plugin vg_plugin_iso9660v3;
 extern const vg_plugin vg_plugin_iso9660v4;
+extern const vg_plugin vg_plugin_lgres;
 extern const vg_plugin vg_plugin_sh3arc;
 extern const vg_plugin vg_plugin_unityfs;
 extern const vg_plugin vg_plugin_unitysf;
@@ -145,6 +147,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_gzip,
     &vg_plugin_hhar,
     &vg_plugin_idpak,
+    &vg_plugin_ilffres,
     &vg_plugin_inno,
     &vg_plugin_innoexe,
     &vg_plugin_ipk,
@@ -153,6 +156,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_iso9660v2,
     &vg_plugin_iso9660v3,
     &vg_plugin_iso9660v4,
+    &vg_plugin_lgres,
     &vg_plugin_ltar,
     &vg_plugin_mpq,
     &vg_plugin_nrg,
