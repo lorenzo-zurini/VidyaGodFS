@@ -66,6 +66,7 @@ extern const vg_plugin vg_plugin_tvpk;
 extern const vg_plugin vg_plugin_yaz0;
 extern const vg_plugin vg_plugin_yaz02;
 extern const vg_plugin vg_plugin_akpk;
+extern const vg_plugin vg_plugin_arenabsa;
 extern const vg_plugin vg_plugin_uechunk;
 extern const vg_plugin vg_plugin_uechunk2;
 extern const vg_plugin vg_plugin_uechunk3;
@@ -116,6 +117,7 @@ extern const vg_plugin vg_plugin_rvz;
 const vg_plugin *const vg_plugins[] = {
     &vg_plugin_afs,
     &vg_plugin_akpk,
+    &vg_plugin_arenabsa,
     &vg_plugin_arxpak,
     &vg_plugin_bfres,
     &vg_plugin_bifc,

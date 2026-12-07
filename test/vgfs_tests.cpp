@@ -10934,3 +10934,31 @@ TEST(jazz2_resurrection_pack_through_the_host) {
     CHECK(X.C.size() == F1.size() + F2.size() && std::memcmp(X.C.data(), F1.data(), F1.size()) == 0);
     CHECK(X.R.size() < 400);
 }
+
+// ==========================================================================
+// The Elder Scrolls: Arena's GLOBAL.BSA through the host (src/plugins/arenabsa.c; its own tests:
+// test/plugins/test_arenabsa.c): a count, two files' data and the directory of 14-byte names and sizes at the end;
+// ARENABSA recognises it by its structure alone, lists both files as ranges of the archive, and does not take it when
+// the sizes no longer add up.
+// ==========================================================================
+TEST(arena_global_bsa_through_the_host) {
+    const vg_plugin *P = plugins::Find("ARENABSA", 1);
+    CHECK(P != nullptr);
+    if (!P) return;
+    std::vector<uint8_t> B = { 2, 0 };
+    const std::string A(700, 'a'), Bs(300, 'b');
+    B.insert(B.end(), A.begin(), A.end()); B.insert(B.end(), Bs.begin(), Bs.end());
+    auto Entry = [&](const std::string &N, uint32_t S) { for (size_t I = 0; I < 14; ++I) B.push_back(I < N.size() ? uint8_t(N[I]) : 0); for (int I = 0; I < 4; ++I) B.push_back(uint8_t(S >> (8 * I))); };
+    Entry("START.MIF", 700); Entry("01AXE.CFA", 300);
+    vg_reader Rd = PcReader(B);
+    CHECK(P->recognise(&Rd) == 1);
+    MemByteSource Src(B);
+    std::vector<plugins::Member> Ms; std::string Err;
+    CHECK(plugins::List(*P, Src, Ms, Err));
+    const plugins::Member *M1 = NxFind(Ms, "START.MIF"), *M2 = NxFind(Ms, "01AXE.CFA");
+    CHECK(M1 && M1->where == VG_IN_CONTAINER && M1->size == 700 && M1->extents.size() == 1 && M1->extents[0].at == 2);
+    CHECK(M2 && M2->size == 300 && M2->extents.size() == 1 && M2->extents[0].at == 702);
+    B[B.size() - 4] = 45;   // (the second file's size one more)
+    vg_reader Rd2 = PcReader(B);
+    CHECK(P->recognise(&Rd2) == 0);
+}
