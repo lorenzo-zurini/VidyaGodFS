@@ -4561,319 +4561,6 @@ TEST(esp_plugin_lists_records_and_codes_plugin_files_through_the_host) {
     CHECK(Got[0][RefrPath] != Got[1][RefrPath] && Got[1][RefrPath].substr(24) == Refr2);
 }
 
-#include "yaz0nx.h"
-
-// ==========================================================================
-// Nintendo's Switch resources and CRI packs through the host (src/plugins/bfres.c, cpk.c, yaz0nx.c; their own tests:
-// test/plugins/test_bfres.c, test_cpk.c, test_yaz0.c): a BNTX of two textures embedded in a BFRES beside a shader archive
-// and its buffers, the BFRES Yaz0-compressed by Nintendo's Wii U / Switch encoder (yaz0nx.h) as Breath of the Wild's
-// ".sbfres" are. YAZ0 3 keeps that stream as no ops at all (its record a trailer and an index), YAZ0 2 as the LZ model's
-// body; BFRES lists the BNTX, the shader archive and the buffers; BNTX lists the textures; a CRI pack lists its files.
-// CodedSource makes each container again bit for bit from content + record.
-// ==========================================================================
-namespace {
-void NxPut(std::vector<uint8_t> &B, size_t At, uint64_t V, int N) { for (int I = 0; I < N; ++I) B[At + size_t(I)] = uint8_t(V >> (8 * I)); }
-void NxW(std::vector<uint8_t> &B, uint64_t V, int N) { for (int I = 0; I < N; ++I) B.push_back(uint8_t(V >> (8 * I))); }
-void NxPad(std::vector<uint8_t> &B, size_t To) { while (B.size() % To) B.push_back(0); }
-size_t NxStr(std::vector<uint8_t> &B, const std::string &S) { NxPad(B, 2); size_t At = B.size(); NxW(B, S.size(), 2); B.insert(B.end(), S.begin(), S.end()); B.push_back(0); return At; }
-std::vector<uint8_t> NxHead(const char *Magic, uint32_t Ver) {
-    std::vector<uint8_t> B(Magic, Magic + 8);
-    NxW(B, Ver, 4); B.push_back(0xFF); B.push_back(0xFE); B.push_back(0x0C); B.push_back(0x40);
-    B.resize(32, 0);
-    return B;
-}
-std::vector<uint8_t> NxBntx(const std::vector<std::pair<std::string, std::string>> &T) {
-    std::vector<uint8_t> B = NxHead("BNTX\0\0\0\0", 0x40000);
-    B.insert(B.end(), { 'N', 'X', ' ', ' ' }); NxW(B, T.size(), 4);
-    NxW(B, 0x60, 8); size_t FBrtd = B.size(); NxW(B, 0, 8); NxW(B, 0, 8); NxW(B, 0, 4);
-    B.resize(0x60, 0); B.resize(0x60 + 8 * T.size(), 0);
-    std::vector<size_t> Ti;
-    for (size_t I = 0; I < T.size(); ++I) {
-        NxPad(B, 8); Ti.push_back(B.size()); NxPut(B, 0x60 + 8 * I, B.size(), 8);
-        B.insert(B.end(), { 'B', 'R', 'T', 'I' }); B.resize(B.size() + 0x9C, 0);
-        NxPut(B, Ti[I] + 0x16, 1, 2); NxPut(B, Ti[I] + 0x50, T[I].second.size(), 4);
-    }
-    for (size_t I = 0; I < T.size(); ++I) NxPut(B, Ti[I] + 0x60, NxStr(B, T[I].first), 8);
-    std::vector<size_t> Ptr;
-    for (size_t I = 0; I < T.size(); ++I) { NxPad(B, 8); Ptr.push_back(B.size()); NxPut(B, Ti[I] + 0x70, B.size(), 8); NxW(B, 0, 8); }
-    NxPad(B, 0x1000); B.resize(B.size() + 0xF0, 0);
-    NxPut(B, FBrtd, B.size(), 8);
-    B.insert(B.end(), { 'B', 'R', 'T', 'D' }); B.resize(B.size() + 12, 0);
-    for (size_t I = 0; I < T.size(); ++I) { NxPad(B, 0x200); NxPut(B, Ptr[I], B.size(), 8); B.insert(B.end(), T[I].second.begin(), T[I].second.end()); }
-    NxPad(B, 0x1000); NxPut(B, 0x18, B.size(), 4); B.insert(B.end(), { '_', 'R', 'L', 'T' }); B.resize(B.size() + 0x3C, 0);
-    NxPut(B, 0x1C, B.size(), 4);
-    return B;
-}
-std::vector<uint8_t> NxBfres(const std::vector<std::pair<std::string, std::vector<uint8_t>>> &Ext, const std::string &Buffers) {
-    std::vector<uint8_t> B = NxHead("FRES    ", 0x50003);
-    B.resize(0xD0, 0);
-    NxPut(B, 0x20, NxStr(B, "Model"), 8);
-    std::vector<size_t> Names;
-    for (auto &E : Ext) Names.push_back(NxStr(B, E.first));
-    NxPad(B, 8); NxPut(B, 0xA0, B.size(), 8);
-    B.insert(B.end(), { '_', 'D', 'I', 'C' }); NxW(B, Ext.size(), 4); NxW(B, 0xFFFFFFFFu, 4); NxW(B, 0, 4); NxW(B, 0, 8);
-    for (size_t I = 0; I < Ext.size(); ++I) { NxW(B, I, 4); NxW(B, 0, 4); NxW(B, Names[I], 8); }
-    NxPut(B, 0x98, B.size(), 8);
-    size_t Arr = B.size(); B.resize(B.size() + 16 * Ext.size(), 0);
-    NxPut(B, 0xC8, Ext.size(), 2);
-    NxPad(B, 8); size_t Bi = B.size(); NxPut(B, 0x90, Bi, 8); NxW(B, 0x22, 4); NxW(B, Buffers.size(), 4); NxW(B, 0, 8);
-    NxPad(B, 0x1000); NxPut(B, Bi + 8, B.size(), 8); B.insert(B.end(), Buffers.begin(), Buffers.end());
-    for (size_t I = 0; I < Ext.size(); ++I) {
-        NxPad(B, 0x1000); NxPut(B, Arr + 16 * I, B.size(), 8); NxPut(B, Arr + 16 * I + 8, Ext[I].second.size(), 4);
-        B.insert(B.end(), Ext[I].second.begin(), Ext[I].second.end());
-    }
-    NxPad(B, 0x1000); NxPut(B, 0x18, B.size(), 4); B.insert(B.end(), { '_', 'R', 'L', 'T' }); B.resize(B.size() + 0x2C, 0);
-    NxPut(B, 0x1C, B.size(), 4);
-    return B;
-}
-// decode through the host's calls, then CodedSource makes the container again; the content, record and member list
-struct NxCoded { std::vector<uint8_t> C, R; std::vector<plugins::Member> Ms; bool Ok = false; };
-NxCoded NxRound(const char *Name, uint32_t V, const std::vector<uint8_t> &F) {
-    NxCoded X;
-    const vg_plugin *P = plugins::Find(Name, V);
-    CHECK(P != nullptr);
-    if (!P) return X;
-    vg_reader Rd = PcReader(F);
-    CHECK(P->recognise(&Rd) == 1);
-    std::string Err;
-    MemByteSource FSrc(F);
-    CHECK(plugins::List(*P, FSrc, X.Ms, Err));
-    PcW Cw, Rw; vg_writer CW{ &Cw, PcW::Put }, RW{ &Rw, PcW::Put };
-    char E[512] = "";
-    CHECK(P->decode(&Rd, &CW, &RW, E, sizeof E) == VG_OK);
-    if (*E) std::cerr << "  " << Name << ": " << E << "\n";
-    X.C = Cw.B; X.R = Rw.B;
-    auto Out = plugins::CodedSource(*P, std::make_shared<MemByteSource>(Cw.B), std::make_shared<MemByteSource>(Rw.B), Err);
-    CHECK(Out != nullptr);
-    if (!Out) { std::cerr << "  " << Name << ": " << Err << "\n"; return X; }
-    CHECK_EQ(Out->size(), uint64_t(F.size()));
-    std::vector<uint8_t> Got(F.size());
-    bool Ok = true;
-    for (size_t At = 0; At < F.size() && Ok; At += 3001) Ok = Out->preadAll(Got.data() + At, std::min<size_t>(3001, F.size() - At), At);
-    CHECK(Ok && Got == F);
-    X.Ok = Ok && Got == F;
-    return X;
-}
-const plugins::Member *NxFind(const std::vector<plugins::Member> &Ms, const std::string &P) {
-    for (auto &M : Ms) if (M.path == P) return &M;
-    return nullptr;
-}
-} // namespace
-
-TEST(nintendo_and_cri_containers_through_the_host) {
-    std::mt19937 R(77);
-    auto Text = [&](size_t N) { static const char *const W[] = { "link ", "hyrule ", "korok ", "seed ", "\n" }; std::string S; while (S.size() < N) S += W[R() % 5]; S.resize(N); return S; };
-    auto Noise = [&](size_t N) { std::string S(N, 0); for (auto &C : S) C = char(R()); return S; };
-    const std::string Alb = Text(0x4000), Nrm = Noise(0x2000), Buf = Text(0x1800), Sha = Text(0x3000);
-    const std::vector<uint8_t> Bntx = NxBntx({ { "Obj_Alb", Alb }, { "Obj_Nrm", Nrm } });
-    const std::vector<uint8_t> Bfres = NxBfres({ { "Turbo_UBER.bfsha", std::vector<uint8_t>(Sha.begin(), Sha.end()) }, { "textures.bntx", Bntx } }, Buf);
-    // the .sbfres: Nintendo's encoder's Yaz0
-    std::vector<uint8_t> Hdr = { 'Y', 'a', 'z', '0', uint8_t(Bfres.size() >> 24), uint8_t(Bfres.size() >> 16), uint8_t(Bfres.size() >> 8), uint8_t(Bfres.size()), 0, 0, 0, 0, 0, 0, 0, 0 };
-    std::vector<uint8_t> Sb(Bfres.size() + Bfres.size() / 8 + 64);
-    const size_t SbN = yaz0nx_encode(Hdr.data(), Bfres.data(), Bfres.size(), Sb.data(), Sb.size(), nullptr);
-    CHECK(SbN != SIZE_MAX && SbN < Bfres.size());
-    Sb.resize(SbN);
-    NxCoded Y3 = NxRound("YAZ0", 3, Sb), Y2 = NxRound("YAZ0", 2, Sb);
-    CHECK(Y3.Ok && Y2.Ok && Y3.C == Bfres && Y3.R.size() < 200 && Y3.R.size() < Y2.R.size());
-    vgs_stats St;
-    {
-        MemByteSource RS(Y3.R);
-        vg_reader RR{ &RS, Y3.R.size(), [](void *C, uint64_t At, void *B, size_t N) { return static_cast<MemByteSource *>(C)->preadAll(B, N, At) ? VG_OK : VG_ERR; } };
-        char E[256];
-        CHECK(vgs_record_stats("VGYAZ03", &RR, &St, E, sizeof E) == VG_OK && St.yaz0_nx == 1);
-    }
-    std::cerr << "  YAZ0 of a BFRES (Nintendo's encoder): " << Sb.size() << " bytes, record " << Y3.R.size() << " (version 3), " << Y2.R.size() << " (version 2)\n";
-    // the BFRES: its external files and buffers; the BNTX member: its textures
-    NxCoded Bf = NxRound("BFRES", 1, Y3.C);
-    CHECK(Bf.Ok && Bf.Ms.size() == 3);
-    const plugins::Member *Tm = NxFind(Bf.Ms, "textures.bntx");
-    CHECK(Tm && NxFind(Bf.Ms, "Turbo_UBER.bfsha") && NxFind(Bf.Ms, "buffers"));
-    CHECK(Bf.R.size() < 1200);
-    NxCoded Bn = NxRound("BNTX", 1, Bntx);
-    CHECK(Bn.Ok && Bn.Ms.size() == 2 && NxFind(Bn.Ms, "Obj_Alb") && NxFind(Bn.Ms, "Obj_Nrm") && Bn.C.size() == Alb.size() + Nrm.size());
-    CHECK(Bn.C.size() >= Alb.size() && std::memcmp(Bn.C.data(), Alb.data(), Alb.size()) == 0);
-    // a CRI pack: "CPK ", a header table, a TOC of two files (both @UTF, big-endian)
-    auto Utf = [](const std::vector<std::pair<std::string, uint8_t>> &Cols, const std::vector<std::vector<uint64_t>> &Rows, std::vector<std::string> Strs) {
-        // strings: 0 "<NULL>", then the table's name, then the columns', then Strs (string cells name them by index + 2 + ncols)
-        std::vector<uint8_t> S;
-        std::vector<uint32_t> So;
-        auto AddS = [&](const std::string &X) { So.push_back(uint32_t(S.size())); S.insert(S.end(), X.begin(), X.end()); S.push_back(0); };
-        AddS("<NULL>"); AddS("T");
-        for (auto &C : Cols) AddS(C.first);
-        for (auto &X : Strs) AddS(X);
-        auto Be = [](std::vector<uint8_t> &B, uint64_t V, int N) { for (int I = N - 1; I >= 0; --I) B.push_back(uint8_t(V >> (8 * I))); };
-        std::vector<uint8_t> Cl, Rw;
-        size_t RowLen = 0;
-        for (size_t I = 0; I < Cols.size(); ++I) { Cl.push_back(Cols[I].second); Be(Cl, So[2 + I], 4); RowLen += (Cols[I].second & 0xF) == 0xA || (Cols[I].second & 0xF) == 4 ? 4 : 8; }
-        for (auto &Row : Rows)
-            for (size_t I = 0; I < Cols.size(); ++I) {
-                const uint8_t Ty = Cols[I].second & 0xF;
-                if (Ty == 0xA) Be(Rw, So[2 + Cols.size() + Row[I]], 4); else Be(Rw, Row[I], Ty == 4 ? 4 : 8);
-            }
-        std::vector<uint8_t> T = { '@', 'U', 'T', 'F', 0, 0, 0, 0 };
-        const size_t RowsAt = 24 + Cl.size(), StrAt = RowsAt + Rw.size();
-        Be(T, 1, 2); Be(T, RowsAt, 2); Be(T, StrAt, 4); Be(T, StrAt + S.size(), 4); Be(T, So[1], 4);
-        Be(T, Cols.size(), 2); Be(T, RowLen, 2); Be(T, Rows.size(), 4);
-        T.insert(T.end(), Cl.begin(), Cl.end()); T.insert(T.end(), Rw.begin(), Rw.end()); T.insert(T.end(), S.begin(), S.end());
-        while (T.size() % 8) T.push_back(0);
-        const size_t Sz = T.size() - 8;
-        T[4] = uint8_t(Sz >> 24); T[5] = uint8_t(Sz >> 16); T[6] = uint8_t(Sz >> 8); T[7] = uint8_t(Sz);
-        return T;
-    };
-    const std::string A1 = Noise(5000), A2 = Text(777);
-    const size_t Content = 2048, TocAt = Content + 5120 + 777 + 3;   // (the TOC 8-aligned after the data)
-    std::vector<uint8_t> Toc = Utf({ { "DirName", 0x5A }, { "FileName", 0x5A }, { "FileSize", 0x54 }, { "ExtractSize", 0x54 }, { "FileOffset", 0x56 } },
-                                   { { 0, 1, A1.size(), A1.size(), 0 }, { 0, 2, A2.size(), A2.size(), 5120 } }, { "Synth", "a.aax", "b.aax" });
-    std::vector<uint8_t> Hd = Utf({ { "ContentOffset", 0x56 }, { "TocOffset", 0x56 }, { "Files", 0x54 } }, { { Content, TocAt, 2 } }, {});
-    std::vector<uint8_t> Cpk = { 'C', 'P', 'K', ' ', 0xFF, 0, 0, 0, uint8_t(Hd.size()), uint8_t(Hd.size() >> 8), 0, 0, 0, 0, 0, 0 };
-    Cpk.insert(Cpk.end(), Hd.begin(), Hd.end());
-    Cpk.resize(Content, 0);
-    Cpk.insert(Cpk.end(), A1.begin(), A1.end()); Cpk.resize(Content + 5120, 0);
-    Cpk.insert(Cpk.end(), A2.begin(), A2.end()); Cpk.resize(TocAt, 0);
-    Cpk.insert(Cpk.end(), { 'T', 'O', 'C', ' ', 0xFF, 0, 0, 0, uint8_t(Toc.size()), uint8_t(Toc.size() >> 8), 0, 0, 0, 0, 0, 0 });
-    Cpk.insert(Cpk.end(), Toc.begin(), Toc.end());
-    NxCoded Ck = NxRound("CPK", 1, Cpk);
-    CHECK(Ck.Ok && Ck.Ms.size() == 3 && NxFind(Ck.Ms, "Synth/a.aax") && NxFind(Ck.Ms, "Synth/b.aax"));
-    CHECK(Ck.C.size() == A1.size() + A2.size() && std::memcmp(Ck.C.data(), A1.data(), A1.size()) == 0);
-}
-
-// ==========================================================================
-// Troika's VPK recognised by its directory, never by its footer alone (src/plugins/tvpk.c): a pack lists and is made
-// again through the host; a foreign file of 2 MiB ending with a footer that fits is not taken for one.
-// ==========================================================================
-TEST(troika_vpk_recognised_by_its_directory) {
-    std::vector<uint8_t> B;
-    auto W = [&](uint32_t V) { for (int I = 0; I < 4; ++I) B.push_back(uint8_t(V >> (8 * I))); };
-    std::string D1(4000, 'a'), D2(1500, 'b');
-    for (size_t I = 0; I < D1.size(); ++I) D1[I] = char('a' + I % 23);
-    B.insert(B.end(), D1.begin(), D1.end()); B.insert(B.end(), D2.begin(), D2.end());
-    const uint32_t Dir = uint32_t(B.size());
-    const std::string N1 = "sound/a.wav", N2 = "models/b.mdl";
-    W(uint32_t(N1.size())); B.insert(B.end(), N1.begin(), N1.end()); W(0); W(4000);
-    W(uint32_t(N2.size())); B.insert(B.end(), N2.begin(), N2.end()); W(4000); W(1500);
-    W(2); W(Dir); B.push_back(0);
-    NxCoded X = NxRound("TVPK", 1, B);
-    CHECK(X.Ok && NxFind(X.Ms, "sound/a.wav") && NxFind(X.Ms, "models/b.mdl"));
-    std::vector<uint8_t> F(2u << 20);
-    std::mt19937 R(9);
-    for (auto &C : F) C = uint8_t(R());
-    const size_t N = F.size();
-    F[N - 9] = 1; F[N - 8] = F[N - 7] = F[N - 6] = 0; F[N - 5] = 100; F[N - 4] = F[N - 3] = F[N - 2] = 0; F[N - 1] = 0;
-    const vg_plugin *P = plugins::Find("TVPK", 1);
-    vg_reader Rd = PcReader(F);
-    CHECK(P && P->recognise(&Rd) == 0);
-}
-
-// ==========================================================================
-// A Wwise sound bank through the host (src/plugins/wwbank.c; its own tests: test/plugins/test_wwbank.c): BKHD, DIDX,
-// DATA of two sounds, HIRC; WWBANK lists the sounds by ID and CodedSource makes the bank again bit for bit.
-// ==========================================================================
-TEST(wwise_bank_through_the_host) {
-    std::mt19937 R(5);
-    std::vector<uint8_t> S1(3000), S2(5000);
-    for (auto &C : S1) C = uint8_t(R());
-    for (auto &C : S2) C = uint8_t(R());
-    std::vector<uint8_t> B;
-    auto W = [&](uint32_t V) { for (int I = 0; I < 4; ++I) B.push_back(uint8_t(V >> (8 * I))); };
-    auto Tag = [&](const char *T) { B.insert(B.end(), T, T + 4); };
-    Tag("BKHD"); W(16); W(62); W(0x1234); W(0); W(0);
-    Tag("DIDX"); W(24); W(1001); W(0); W(3000); W(1002); W(3008); W(5000);
-    Tag("DATA"); W(8008); B.insert(B.end(), S1.begin(), S1.end()); B.resize(B.size() + 8, 0); B.insert(B.end(), S2.begin(), S2.end());
-    Tag("HIRC"); W(5); B.insert(B.end(), { 1, 2, 3, 4, 5 });
-    NxCoded X = NxRound("WWBANK", 1, B);
-    CHECK(X.Ok && X.Ms.size() == 2 && NxFind(X.Ms, "1001.wem") && NxFind(X.Ms, "1002.wem"));
-    CHECK(X.C.size() == 8000 && std::memcmp(X.C.data(), S1.data(), 3000) == 0 && std::memcmp(X.C.data() + 3000, S2.data(), 5000) == 0);
-    CHECK(X.R.size() < 400);
-}
-
-
-
-
-// ==========================================================================
-// The archives branch through the host (src/plugins: hhar.c, xcompress.c, sh3arc.c, lgres.c, ilffres.c, ipk.c, sevenzip.c;
-// their own tests: test/plugins/test_<name>.c). A Sonic Unleashed style .pfd: a Hedgehog Engine archive (HHAR, listed: its
-// files are ranges of it) whose one file is an XMemCompress stream made here by the LZX family as Microsoft's
-// XMemCompress makes it (the ITSS variant, a 512 KiB second partition); XCOMPRESS decodes it to its bytes and CodedSource
-// makes it again bit for bit from content + record (the converter's recursion). A Silent Hill 3 archive lists its files
-// by number as ranges of it.
-// ==========================================================================
-TEST(archives_branch_plugins_list_and_code_through_the_host) {
-    for (const char *N : { "HHAR", "XCOMPRESS", "SH3ARC", "LGRES", "ILFFRES", "IPK", "SEVENZIP" }) CHECK(plugins::Find(N, 1) != nullptr);
-    const vg_plugin *Ar = plugins::Find("HHAR", 1), *Xc = plugins::Find("XCOMPRESS", 1), *Sh = plugins::Find("SH3ARC", 1);
-    if (!Ar || !Xc || !Sh) return;
-    std::string D;
-    std::mt19937 R(11);
-    for (int i = 0; i < 70000; ++i) D += char(i % 7 ? "sonic unleashed "[i % 16] : char(R() & 0xFF));
-    auto BE = [](std::vector<uint8_t> &B, uint32_t V) { for (int i = 3; i >= 0; --i) B.push_back(uint8_t(V >> (8 * i))); };
-    // the XMemCompress stream: one block of 70000 bytes, frames of 32 KiB and a short last one
-    struct Sink { std::vector<uint8_t> B; };
-    Sink S;
-    LzxMakecab *M = LzxMakecabNew(17, 0x80000);
-    CHECK(M && LzxMakecabVariant(M, LZXMK_VARIANT_ITSS) == LZXMK_OK);
-    if (!M) return;
-    auto Put = [](void *A, const uint8_t *Pl, uint32_t N, uint32_t Unc) -> int {
-        auto *s = static_cast<Sink *>(A);
-        if (Unc == 32768) { s->B.push_back(uint8_t(N >> 8)); s->B.push_back(uint8_t(N)); }
-        else for (uint8_t C : { uint8_t(0xFF), uint8_t(Unc >> 8), uint8_t(Unc), uint8_t(N >> 8), uint8_t(N) }) s->B.push_back(C);
-        s->B.insert(s->B.end(), Pl, Pl + N);
-        return 0;
-    };
-    for (size_t At = 0; At < D.size(); At += 32768)
-        CHECK(LzxMakecabCompress(M, (const uint8_t *)D.data() + At, uint32_t(std::min<size_t>(32768, D.size() - At)), 0, 0, Put, &S) == LZXMK_OK);
-    CHECK(LzxMakecabFlush(M, Put, &S) == LZXMK_OK);
-    LzxMakecabFree(M);
-    S.B.insert(S.B.end(), { 0, 0, 0 });
-    std::vector<uint8_t> X;
-    BE(X, 0x0FF512EE); BE(X, 0x01030000); BE(X, 0); BE(X, 0); BE(X, 0x20000); BE(X, 0x80000);
-    BE(X, 0); BE(X, uint32_t(D.size())); BE(X, 0); BE(X, uint32_t(S.B.size() + 4)); BE(X, uint32_t(D.size())); BE(X, uint32_t(S.B.size()));
-    BE(X, uint32_t(S.B.size()));
-    X.insert(X.end(), S.B.begin(), S.B.end());
-    // the .pfd: its header, one entry (aligned to 0x800) holding the stream
-    std::vector<uint8_t> A;
-    PcU32(A, 0); PcU32(A, 16); PcU32(A, 20); PcU32(A, 0x800);
-    const uint32_t Tot = uint32_t((0x800 - 16) + ((X.size() + 0x7FF) & ~size_t(0x7FF)));
-    PcU32(A, Tot); PcU32(A, uint32_t(X.size())); PcU32(A, 0x800 - 16); PcU32(A, 0); PcU32(A, 0);
-    for (char C : std::string("gia-825.ar")) A.push_back(uint8_t(C));
-    A.resize(0x800, 0);
-    A.insert(A.end(), X.begin(), X.end());
-    A.resize(16 + Tot, 0);
-    MemByteSource ASrc(A);
-    std::vector<plugins::Member> Ms; std::string Err;
-    CHECK(plugins::List(*Ar, ASrc, Ms, Err));
-    CHECK(Ms.size() == 1 && Ms[0].path == "gia-825.ar" && Ms[0].where == VG_IN_CONTAINER && Ms[0].extents.size() == 1);
-    if (Ms.size() != 1 || Ms[0].extents.size() != 1) return;
-    std::vector<uint8_t> Member(A.begin() + long(Ms[0].extents[0].at), A.begin() + long(Ms[0].extents[0].at + Ms[0].extents[0].n));
-    CHECK(Member == X);
-    // the member, a container in turn: XCOMPRESS
-    vg_reader Rd = PcReader(Member);
-    CHECK(Xc->recognise(&Rd) == 1 && Ar->recognise(&Rd) == 0);
-    PcW Cw, Rw; vg_writer CW{ &Cw, PcW::Put }, RW{ &Rw, PcW::Put };
-    char E[512] = "";
-    CHECK(Xc->decode(&Rd, &CW, &RW, E, sizeof E) == VG_OK);
-    CHECK(Cw.B.size() == D.size() && std::memcmp(Cw.B.data(), D.data(), D.size()) == 0);
-    CHECK(Rw.B.size() < 300);
-    auto Out = plugins::CodedSource(*Xc, std::make_shared<MemByteSource>(Cw.B), std::make_shared<MemByteSource>(Rw.B), Err);
-    CHECK(Out != nullptr);
-    if (Out) {
-        CHECK_EQ(Out->size(), uint64_t(Member.size()));
-        std::vector<uint8_t> Got(Member.size());
-        bool Ok = true;
-        for (size_t At = 0; At < Member.size() && Ok; At += 4099) Ok = Out->preadAll(Got.data() + At, std::min<size_t>(4099, Member.size() - At), At);
-        CHECK(Ok && Got == Member);
-    } else std::cerr << "  CodedSource: " << Err << "\n";
-    // a Silent Hill 3 archive: two files after its table
-    std::vector<uint8_t> H;
-    PcU32(H, 0x20030507); PcU32(H, 2); PcU32(H, 0); PcU32(H, 0);
-    PcU32(H, 64); PcU32(H, 48); PcU32(H, 100); PcU32(H, 100);
-    PcU32(H, 164); PcU32(H, 52); PcU32(H, 7); PcU32(H, 7);
-    H.resize(64, 0);
-    H.insert(H.end(), D.begin(), D.begin() + 107);
-    MemByteSource HSrc(H);
-    Ms.clear();
-    CHECK(plugins::List(*Sh, HSrc, Ms, Err));
-    CHECK(Ms.size() == 2 && Ms[0].path == "0000" && Ms[1].path == "0001" && Ms[1].extents.size() == 1 && Ms[1].extents[0].at == 164 && Ms[1].size == 7);
-}
-
 // KEEP-subtree durability: MODIFYING a file that exists only in a LOWER layer, under an rw-passthrough
 // subtree, must copy up INTO the passthrough source (durable) — not the ephemeral writelayer. This was
 // the "seeded config never persists the game's changes" hole: creates went durable, edits vanished.
@@ -10574,3 +10261,317 @@ TEST(disc_plugins_list_and_code_through_the_host) {
         DiscRoundTrip(Wbfs, W, "disc.iso", Disc);
     }
 }
+
+#include "yaz0nx.h"
+
+// ==========================================================================
+// Nintendo's Switch resources and CRI packs through the host (src/plugins/bfres.c, cpk.c, yaz0nx.c; their own tests:
+// test/plugins/test_bfres.c, test_cpk.c, test_yaz0.c): a BNTX of two textures embedded in a BFRES beside a shader archive
+// and its buffers, the BFRES Yaz0-compressed by Nintendo's Wii U / Switch encoder (yaz0nx.h) as Breath of the Wild's
+// ".sbfres" are. YAZ0 3 keeps that stream as no ops at all (its record a trailer and an index), YAZ0 2 as the LZ model's
+// body; BFRES lists the BNTX, the shader archive and the buffers; BNTX lists the textures; a CRI pack lists its files.
+// CodedSource makes each container again bit for bit from content + record.
+// ==========================================================================
+namespace {
+void NxPut(std::vector<uint8_t> &B, size_t At, uint64_t V, int N) { for (int I = 0; I < N; ++I) B[At + size_t(I)] = uint8_t(V >> (8 * I)); }
+void NxW(std::vector<uint8_t> &B, uint64_t V, int N) { for (int I = 0; I < N; ++I) B.push_back(uint8_t(V >> (8 * I))); }
+void NxPad(std::vector<uint8_t> &B, size_t To) { while (B.size() % To) B.push_back(0); }
+size_t NxStr(std::vector<uint8_t> &B, const std::string &S) { NxPad(B, 2); size_t At = B.size(); NxW(B, S.size(), 2); B.insert(B.end(), S.begin(), S.end()); B.push_back(0); return At; }
+std::vector<uint8_t> NxHead(const char *Magic, uint32_t Ver) {
+    std::vector<uint8_t> B(Magic, Magic + 8);
+    NxW(B, Ver, 4); B.push_back(0xFF); B.push_back(0xFE); B.push_back(0x0C); B.push_back(0x40);
+    B.resize(32, 0);
+    return B;
+}
+std::vector<uint8_t> NxBntx(const std::vector<std::pair<std::string, std::string>> &T) {
+    std::vector<uint8_t> B = NxHead("BNTX\0\0\0\0", 0x40000);
+    B.insert(B.end(), { 'N', 'X', ' ', ' ' }); NxW(B, T.size(), 4);
+    NxW(B, 0x60, 8); size_t FBrtd = B.size(); NxW(B, 0, 8); NxW(B, 0, 8); NxW(B, 0, 4);
+    B.resize(0x60, 0); B.resize(0x60 + 8 * T.size(), 0);
+    std::vector<size_t> Ti;
+    for (size_t I = 0; I < T.size(); ++I) {
+        NxPad(B, 8); Ti.push_back(B.size()); NxPut(B, 0x60 + 8 * I, B.size(), 8);
+        B.insert(B.end(), { 'B', 'R', 'T', 'I' }); B.resize(B.size() + 0x9C, 0);
+        NxPut(B, Ti[I] + 0x16, 1, 2); NxPut(B, Ti[I] + 0x50, T[I].second.size(), 4);
+    }
+    for (size_t I = 0; I < T.size(); ++I) NxPut(B, Ti[I] + 0x60, NxStr(B, T[I].first), 8);
+    std::vector<size_t> Ptr;
+    for (size_t I = 0; I < T.size(); ++I) { NxPad(B, 8); Ptr.push_back(B.size()); NxPut(B, Ti[I] + 0x70, B.size(), 8); NxW(B, 0, 8); }
+    NxPad(B, 0x1000); B.resize(B.size() + 0xF0, 0);
+    NxPut(B, FBrtd, B.size(), 8);
+    B.insert(B.end(), { 'B', 'R', 'T', 'D' }); B.resize(B.size() + 12, 0);
+    for (size_t I = 0; I < T.size(); ++I) { NxPad(B, 0x200); NxPut(B, Ptr[I], B.size(), 8); B.insert(B.end(), T[I].second.begin(), T[I].second.end()); }
+    NxPad(B, 0x1000); NxPut(B, 0x18, B.size(), 4); B.insert(B.end(), { '_', 'R', 'L', 'T' }); B.resize(B.size() + 0x3C, 0);
+    NxPut(B, 0x1C, B.size(), 4);
+    return B;
+}
+std::vector<uint8_t> NxBfres(const std::vector<std::pair<std::string, std::vector<uint8_t>>> &Ext, const std::string &Buffers) {
+    std::vector<uint8_t> B = NxHead("FRES    ", 0x50003);
+    B.resize(0xD0, 0);
+    NxPut(B, 0x20, NxStr(B, "Model"), 8);
+    std::vector<size_t> Names;
+    for (auto &E : Ext) Names.push_back(NxStr(B, E.first));
+    NxPad(B, 8); NxPut(B, 0xA0, B.size(), 8);
+    B.insert(B.end(), { '_', 'D', 'I', 'C' }); NxW(B, Ext.size(), 4); NxW(B, 0xFFFFFFFFu, 4); NxW(B, 0, 4); NxW(B, 0, 8);
+    for (size_t I = 0; I < Ext.size(); ++I) { NxW(B, I, 4); NxW(B, 0, 4); NxW(B, Names[I], 8); }
+    NxPut(B, 0x98, B.size(), 8);
+    size_t Arr = B.size(); B.resize(B.size() + 16 * Ext.size(), 0);
+    NxPut(B, 0xC8, Ext.size(), 2);
+    NxPad(B, 8); size_t Bi = B.size(); NxPut(B, 0x90, Bi, 8); NxW(B, 0x22, 4); NxW(B, Buffers.size(), 4); NxW(B, 0, 8);
+    NxPad(B, 0x1000); NxPut(B, Bi + 8, B.size(), 8); B.insert(B.end(), Buffers.begin(), Buffers.end());
+    for (size_t I = 0; I < Ext.size(); ++I) {
+        NxPad(B, 0x1000); NxPut(B, Arr + 16 * I, B.size(), 8); NxPut(B, Arr + 16 * I + 8, Ext[I].second.size(), 4);
+        B.insert(B.end(), Ext[I].second.begin(), Ext[I].second.end());
+    }
+    NxPad(B, 0x1000); NxPut(B, 0x18, B.size(), 4); B.insert(B.end(), { '_', 'R', 'L', 'T' }); B.resize(B.size() + 0x2C, 0);
+    NxPut(B, 0x1C, B.size(), 4);
+    return B;
+}
+// decode through the host's calls, then CodedSource makes the container again; the content, record and member list
+struct NxCoded { std::vector<uint8_t> C, R; std::vector<plugins::Member> Ms; bool Ok = false; };
+NxCoded NxRound(const char *Name, uint32_t V, const std::vector<uint8_t> &F) {
+    NxCoded X;
+    const vg_plugin *P = plugins::Find(Name, V);
+    CHECK(P != nullptr);
+    if (!P) return X;
+    vg_reader Rd = PcReader(F);
+    CHECK(P->recognise(&Rd) == 1);
+    std::string Err;
+    MemByteSource FSrc(F);
+    CHECK(plugins::List(*P, FSrc, X.Ms, Err));
+    PcW Cw, Rw; vg_writer CW{ &Cw, PcW::Put }, RW{ &Rw, PcW::Put };
+    char E[512] = "";
+    CHECK(P->decode(&Rd, &CW, &RW, E, sizeof E) == VG_OK);
+    if (*E) std::cerr << "  " << Name << ": " << E << "\n";
+    X.C = Cw.B; X.R = Rw.B;
+    auto Out = plugins::CodedSource(*P, std::make_shared<MemByteSource>(Cw.B), std::make_shared<MemByteSource>(Rw.B), Err);
+    CHECK(Out != nullptr);
+    if (!Out) { std::cerr << "  " << Name << ": " << Err << "\n"; return X; }
+    CHECK_EQ(Out->size(), uint64_t(F.size()));
+    std::vector<uint8_t> Got(F.size());
+    bool Ok = true;
+    for (size_t At = 0; At < F.size() && Ok; At += 3001) Ok = Out->preadAll(Got.data() + At, std::min<size_t>(3001, F.size() - At), At);
+    CHECK(Ok && Got == F);
+    X.Ok = Ok && Got == F;
+    return X;
+}
+const plugins::Member *NxFind(const std::vector<plugins::Member> &Ms, const std::string &P) {
+    for (auto &M : Ms) if (M.path == P) return &M;
+    return nullptr;
+}
+} // namespace
+
+TEST(nintendo_and_cri_containers_through_the_host) {
+    std::mt19937 R(77);
+    auto Text = [&](size_t N) { static const char *const W[] = { "link ", "hyrule ", "korok ", "seed ", "\n" }; std::string S; while (S.size() < N) S += W[R() % 5]; S.resize(N); return S; };
+    auto Noise = [&](size_t N) { std::string S(N, 0); for (auto &C : S) C = char(R()); return S; };
+    const std::string Alb = Text(0x4000), Nrm = Noise(0x2000), Buf = Text(0x1800), Sha = Text(0x3000);
+    const std::vector<uint8_t> Bntx = NxBntx({ { "Obj_Alb", Alb }, { "Obj_Nrm", Nrm } });
+    const std::vector<uint8_t> Bfres = NxBfres({ { "Turbo_UBER.bfsha", std::vector<uint8_t>(Sha.begin(), Sha.end()) }, { "textures.bntx", Bntx } }, Buf);
+    // the .sbfres: Nintendo's encoder's Yaz0
+    std::vector<uint8_t> Hdr = { 'Y', 'a', 'z', '0', uint8_t(Bfres.size() >> 24), uint8_t(Bfres.size() >> 16), uint8_t(Bfres.size() >> 8), uint8_t(Bfres.size()), 0, 0, 0, 0, 0, 0, 0, 0 };
+    std::vector<uint8_t> Sb(Bfres.size() + Bfres.size() / 8 + 64);
+    const size_t SbN = yaz0nx_encode(Hdr.data(), Bfres.data(), Bfres.size(), Sb.data(), Sb.size(), nullptr);
+    CHECK(SbN != SIZE_MAX && SbN < Bfres.size());
+    Sb.resize(SbN);
+    NxCoded Y3 = NxRound("YAZ0", 3, Sb), Y2 = NxRound("YAZ0", 2, Sb);
+    CHECK(Y3.Ok && Y2.Ok && Y3.C == Bfres && Y3.R.size() < 200 && Y3.R.size() < Y2.R.size());
+    vgs_stats St;
+    {
+        MemByteSource RS(Y3.R);
+        vg_reader RR{ &RS, Y3.R.size(), [](void *C, uint64_t At, void *B, size_t N) { return static_cast<MemByteSource *>(C)->preadAll(B, N, At) ? VG_OK : VG_ERR; } };
+        char E[256];
+        CHECK(vgs_record_stats("VGYAZ03", &RR, &St, E, sizeof E) == VG_OK && St.yaz0_nx == 1);
+    }
+    std::cerr << "  YAZ0 of a BFRES (Nintendo's encoder): " << Sb.size() << " bytes, record " << Y3.R.size() << " (version 3), " << Y2.R.size() << " (version 2)\n";
+    // the BFRES: its external files and buffers; the BNTX member: its textures
+    NxCoded Bf = NxRound("BFRES", 1, Y3.C);
+    CHECK(Bf.Ok && Bf.Ms.size() == 3);
+    const plugins::Member *Tm = NxFind(Bf.Ms, "textures.bntx");
+    CHECK(Tm && NxFind(Bf.Ms, "Turbo_UBER.bfsha") && NxFind(Bf.Ms, "buffers"));
+    CHECK(Bf.R.size() < 1200);
+    NxCoded Bn = NxRound("BNTX", 1, Bntx);
+    CHECK(Bn.Ok && Bn.Ms.size() == 2 && NxFind(Bn.Ms, "Obj_Alb") && NxFind(Bn.Ms, "Obj_Nrm") && Bn.C.size() == Alb.size() + Nrm.size());
+    CHECK(Bn.C.size() >= Alb.size() && std::memcmp(Bn.C.data(), Alb.data(), Alb.size()) == 0);
+    // a CRI pack: "CPK ", a header table, a TOC of two files (both @UTF, big-endian)
+    auto Utf = [](const std::vector<std::pair<std::string, uint8_t>> &Cols, const std::vector<std::vector<uint64_t>> &Rows, std::vector<std::string> Strs) {
+        // strings: 0 "<NULL>", then the table's name, then the columns', then Strs (string cells name them by index + 2 + ncols)
+        std::vector<uint8_t> S;
+        std::vector<uint32_t> So;
+        auto AddS = [&](const std::string &X) { So.push_back(uint32_t(S.size())); S.insert(S.end(), X.begin(), X.end()); S.push_back(0); };
+        AddS("<NULL>"); AddS("T");
+        for (auto &C : Cols) AddS(C.first);
+        for (auto &X : Strs) AddS(X);
+        auto Be = [](std::vector<uint8_t> &B, uint64_t V, int N) { for (int I = N - 1; I >= 0; --I) B.push_back(uint8_t(V >> (8 * I))); };
+        std::vector<uint8_t> Cl, Rw;
+        size_t RowLen = 0;
+        for (size_t I = 0; I < Cols.size(); ++I) { Cl.push_back(Cols[I].second); Be(Cl, So[2 + I], 4); RowLen += (Cols[I].second & 0xF) == 0xA || (Cols[I].second & 0xF) == 4 ? 4 : 8; }
+        for (auto &Row : Rows)
+            for (size_t I = 0; I < Cols.size(); ++I) {
+                const uint8_t Ty = Cols[I].second & 0xF;
+                if (Ty == 0xA) Be(Rw, So[2 + Cols.size() + Row[I]], 4); else Be(Rw, Row[I], Ty == 4 ? 4 : 8);
+            }
+        std::vector<uint8_t> T = { '@', 'U', 'T', 'F', 0, 0, 0, 0 };
+        const size_t RowsAt = 24 + Cl.size(), StrAt = RowsAt + Rw.size();
+        Be(T, 1, 2); Be(T, RowsAt, 2); Be(T, StrAt, 4); Be(T, StrAt + S.size(), 4); Be(T, So[1], 4);
+        Be(T, Cols.size(), 2); Be(T, RowLen, 2); Be(T, Rows.size(), 4);
+        T.insert(T.end(), Cl.begin(), Cl.end()); T.insert(T.end(), Rw.begin(), Rw.end()); T.insert(T.end(), S.begin(), S.end());
+        while (T.size() % 8) T.push_back(0);
+        const size_t Sz = T.size() - 8;
+        T[4] = uint8_t(Sz >> 24); T[5] = uint8_t(Sz >> 16); T[6] = uint8_t(Sz >> 8); T[7] = uint8_t(Sz);
+        return T;
+    };
+    const std::string A1 = Noise(5000), A2 = Text(777);
+    const size_t Content = 2048, TocAt = Content + 5120 + 777 + 3;   // (the TOC 8-aligned after the data)
+    std::vector<uint8_t> Toc = Utf({ { "DirName", 0x5A }, { "FileName", 0x5A }, { "FileSize", 0x54 }, { "ExtractSize", 0x54 }, { "FileOffset", 0x56 } },
+                                   { { 0, 1, A1.size(), A1.size(), 0 }, { 0, 2, A2.size(), A2.size(), 5120 } }, { "Synth", "a.aax", "b.aax" });
+    std::vector<uint8_t> Hd = Utf({ { "ContentOffset", 0x56 }, { "TocOffset", 0x56 }, { "Files", 0x54 } }, { { Content, TocAt, 2 } }, {});
+    std::vector<uint8_t> Cpk = { 'C', 'P', 'K', ' ', 0xFF, 0, 0, 0, uint8_t(Hd.size()), uint8_t(Hd.size() >> 8), 0, 0, 0, 0, 0, 0 };
+    Cpk.insert(Cpk.end(), Hd.begin(), Hd.end());
+    Cpk.resize(Content, 0);
+    Cpk.insert(Cpk.end(), A1.begin(), A1.end()); Cpk.resize(Content + 5120, 0);
+    Cpk.insert(Cpk.end(), A2.begin(), A2.end()); Cpk.resize(TocAt, 0);
+    Cpk.insert(Cpk.end(), { 'T', 'O', 'C', ' ', 0xFF, 0, 0, 0, uint8_t(Toc.size()), uint8_t(Toc.size() >> 8), 0, 0, 0, 0, 0, 0 });
+    Cpk.insert(Cpk.end(), Toc.begin(), Toc.end());
+    NxCoded Ck = NxRound("CPK", 1, Cpk);
+    CHECK(Ck.Ok && Ck.Ms.size() == 3 && NxFind(Ck.Ms, "Synth/a.aax") && NxFind(Ck.Ms, "Synth/b.aax"));
+    CHECK(Ck.C.size() == A1.size() + A2.size() && std::memcmp(Ck.C.data(), A1.data(), A1.size()) == 0);
+}
+
+// ==========================================================================
+// Troika's VPK recognised by its directory, never by its footer alone (src/plugins/tvpk.c): a pack lists and is made
+// again through the host; a foreign file of 2 MiB ending with a footer that fits is not taken for one.
+// ==========================================================================
+TEST(troika_vpk_recognised_by_its_directory) {
+    std::vector<uint8_t> B;
+    auto W = [&](uint32_t V) { for (int I = 0; I < 4; ++I) B.push_back(uint8_t(V >> (8 * I))); };
+    std::string D1(4000, 'a'), D2(1500, 'b');
+    for (size_t I = 0; I < D1.size(); ++I) D1[I] = char('a' + I % 23);
+    B.insert(B.end(), D1.begin(), D1.end()); B.insert(B.end(), D2.begin(), D2.end());
+    const uint32_t Dir = uint32_t(B.size());
+    const std::string N1 = "sound/a.wav", N2 = "models/b.mdl";
+    W(uint32_t(N1.size())); B.insert(B.end(), N1.begin(), N1.end()); W(0); W(4000);
+    W(uint32_t(N2.size())); B.insert(B.end(), N2.begin(), N2.end()); W(4000); W(1500);
+    W(2); W(Dir); B.push_back(0);
+    NxCoded X = NxRound("TVPK", 1, B);
+    CHECK(X.Ok && NxFind(X.Ms, "sound/a.wav") && NxFind(X.Ms, "models/b.mdl"));
+    std::vector<uint8_t> F(2u << 20);
+    std::mt19937 R(9);
+    for (auto &C : F) C = uint8_t(R());
+    const size_t N = F.size();
+    F[N - 9] = 1; F[N - 8] = F[N - 7] = F[N - 6] = 0; F[N - 5] = 100; F[N - 4] = F[N - 3] = F[N - 2] = 0; F[N - 1] = 0;
+    const vg_plugin *P = plugins::Find("TVPK", 1);
+    vg_reader Rd = PcReader(F);
+    CHECK(P && P->recognise(&Rd) == 0);
+}
+
+// ==========================================================================
+// A Wwise sound bank through the host (src/plugins/wwbank.c; its own tests: test/plugins/test_wwbank.c): BKHD, DIDX,
+// DATA of two sounds, HIRC; WWBANK lists the sounds by ID and CodedSource makes the bank again bit for bit.
+// ==========================================================================
+TEST(wwise_bank_through_the_host) {
+    std::mt19937 R(5);
+    std::vector<uint8_t> S1(3000), S2(5000);
+    for (auto &C : S1) C = uint8_t(R());
+    for (auto &C : S2) C = uint8_t(R());
+    std::vector<uint8_t> B;
+    auto W = [&](uint32_t V) { for (int I = 0; I < 4; ++I) B.push_back(uint8_t(V >> (8 * I))); };
+    auto Tag = [&](const char *T) { B.insert(B.end(), T, T + 4); };
+    Tag("BKHD"); W(16); W(62); W(0x1234); W(0); W(0);
+    Tag("DIDX"); W(24); W(1001); W(0); W(3000); W(1002); W(3008); W(5000);
+    Tag("DATA"); W(8008); B.insert(B.end(), S1.begin(), S1.end()); B.resize(B.size() + 8, 0); B.insert(B.end(), S2.begin(), S2.end());
+    Tag("HIRC"); W(5); B.insert(B.end(), { 1, 2, 3, 4, 5 });
+    NxCoded X = NxRound("WWBANK", 1, B);
+    CHECK(X.Ok && X.Ms.size() == 2 && NxFind(X.Ms, "1001.wem") && NxFind(X.Ms, "1002.wem"));
+    CHECK(X.C.size() == 8000 && std::memcmp(X.C.data(), S1.data(), 3000) == 0 && std::memcmp(X.C.data() + 3000, S2.data(), 5000) == 0);
+    CHECK(X.R.size() < 400);
+}
+
+
+
+
+// ==========================================================================
+// The archives branch through the host (src/plugins: hhar.c, xcompress.c, sh3arc.c, lgres.c, ilffres.c, ipk.c, sevenzip.c;
+// their own tests: test/plugins/test_<name>.c). A Sonic Unleashed style .pfd: a Hedgehog Engine archive (HHAR, listed: its
+// files are ranges of it) whose one file is an XMemCompress stream made here by the LZX family as Microsoft's
+// XMemCompress makes it (the ITSS variant, a 512 KiB second partition); XCOMPRESS decodes it to its bytes and CodedSource
+// makes it again bit for bit from content + record (the converter's recursion). A Silent Hill 3 archive lists its files
+// by number as ranges of it.
+// ==========================================================================
+TEST(archives_branch_plugins_list_and_code_through_the_host) {
+    for (const char *N : { "HHAR", "XCOMPRESS", "SH3ARC", "LGRES", "ILFFRES", "IPK", "SEVENZIP" }) CHECK(plugins::Find(N, 1) != nullptr);
+    const vg_plugin *Ar = plugins::Find("HHAR", 1), *Xc = plugins::Find("XCOMPRESS", 1), *Sh = plugins::Find("SH3ARC", 1);
+    if (!Ar || !Xc || !Sh) return;
+    std::string D;
+    std::mt19937 R(11);
+    for (int i = 0; i < 70000; ++i) D += char(i % 7 ? "sonic unleashed "[i % 16] : char(R() & 0xFF));
+    auto BE = [](std::vector<uint8_t> &B, uint32_t V) { for (int i = 3; i >= 0; --i) B.push_back(uint8_t(V >> (8 * i))); };
+    // the XMemCompress stream: one block of 70000 bytes, frames of 32 KiB and a short last one
+    struct Sink { std::vector<uint8_t> B; };
+    Sink S;
+    LzxMakecab *M = LzxMakecabNew(17, 0x80000);
+    CHECK(M && LzxMakecabVariant(M, LZXMK_VARIANT_ITSS) == LZXMK_OK);
+    if (!M) return;
+    auto Put = [](void *A, const uint8_t *Pl, uint32_t N, uint32_t Unc) -> int {
+        auto *s = static_cast<Sink *>(A);
+        if (Unc == 32768) { s->B.push_back(uint8_t(N >> 8)); s->B.push_back(uint8_t(N)); }
+        else for (uint8_t C : { uint8_t(0xFF), uint8_t(Unc >> 8), uint8_t(Unc), uint8_t(N >> 8), uint8_t(N) }) s->B.push_back(C);
+        s->B.insert(s->B.end(), Pl, Pl + N);
+        return 0;
+    };
+    for (size_t At = 0; At < D.size(); At += 32768)
+        CHECK(LzxMakecabCompress(M, (const uint8_t *)D.data() + At, uint32_t(std::min<size_t>(32768, D.size() - At)), 0, 0, Put, &S) == LZXMK_OK);
+    CHECK(LzxMakecabFlush(M, Put, &S) == LZXMK_OK);
+    LzxMakecabFree(M);
+    S.B.insert(S.B.end(), { 0, 0, 0 });
+    std::vector<uint8_t> X;
+    BE(X, 0x0FF512EE); BE(X, 0x01030000); BE(X, 0); BE(X, 0); BE(X, 0x20000); BE(X, 0x80000);
+    BE(X, 0); BE(X, uint32_t(D.size())); BE(X, 0); BE(X, uint32_t(S.B.size() + 4)); BE(X, uint32_t(D.size())); BE(X, uint32_t(S.B.size()));
+    BE(X, uint32_t(S.B.size()));
+    X.insert(X.end(), S.B.begin(), S.B.end());
+    // the .pfd: its header, one entry (aligned to 0x800) holding the stream
+    std::vector<uint8_t> A;
+    PcU32(A, 0); PcU32(A, 16); PcU32(A, 20); PcU32(A, 0x800);
+    const uint32_t Tot = uint32_t((0x800 - 16) + ((X.size() + 0x7FF) & ~size_t(0x7FF)));
+    PcU32(A, Tot); PcU32(A, uint32_t(X.size())); PcU32(A, 0x800 - 16); PcU32(A, 0); PcU32(A, 0);
+    for (char C : std::string("gia-825.ar")) A.push_back(uint8_t(C));
+    A.resize(0x800, 0);
+    A.insert(A.end(), X.begin(), X.end());
+    A.resize(16 + Tot, 0);
+    MemByteSource ASrc(A);
+    std::vector<plugins::Member> Ms; std::string Err;
+    CHECK(plugins::List(*Ar, ASrc, Ms, Err));
+    CHECK(Ms.size() == 1 && Ms[0].path == "gia-825.ar" && Ms[0].where == VG_IN_CONTAINER && Ms[0].extents.size() == 1);
+    if (Ms.size() != 1 || Ms[0].extents.size() != 1) return;
+    std::vector<uint8_t> Member(A.begin() + long(Ms[0].extents[0].at), A.begin() + long(Ms[0].extents[0].at + Ms[0].extents[0].n));
+    CHECK(Member == X);
+    // the member, a container in turn: XCOMPRESS
+    vg_reader Rd = PcReader(Member);
+    CHECK(Xc->recognise(&Rd) == 1 && Ar->recognise(&Rd) == 0);
+    PcW Cw, Rw; vg_writer CW{ &Cw, PcW::Put }, RW{ &Rw, PcW::Put };
+    char E[512] = "";
+    CHECK(Xc->decode(&Rd, &CW, &RW, E, sizeof E) == VG_OK);
+    CHECK(Cw.B.size() == D.size() && std::memcmp(Cw.B.data(), D.data(), D.size()) == 0);
+    CHECK(Rw.B.size() < 300);
+    auto Out = plugins::CodedSource(*Xc, std::make_shared<MemByteSource>(Cw.B), std::make_shared<MemByteSource>(Rw.B), Err);
+    CHECK(Out != nullptr);
+    if (Out) {
+        CHECK_EQ(Out->size(), uint64_t(Member.size()));
+        std::vector<uint8_t> Got(Member.size());
+        bool Ok = true;
+        for (size_t At = 0; At < Member.size() && Ok; At += 4099) Ok = Out->preadAll(Got.data() + At, std::min<size_t>(4099, Member.size() - At), At);
+        CHECK(Ok && Got == Member);
+    } else std::cerr << "  CodedSource: " << Err << "\n";
+    // a Silent Hill 3 archive: two files after its table
+    std::vector<uint8_t> H;
+    PcU32(H, 0x20030507); PcU32(H, 2); PcU32(H, 0); PcU32(H, 0);
+    PcU32(H, 64); PcU32(H, 48); PcU32(H, 100); PcU32(H, 100);
+    PcU32(H, 164); PcU32(H, 52); PcU32(H, 7); PcU32(H, 7);
+    H.resize(64, 0);
+    H.insert(H.end(), D.begin(), D.begin() + 107);
+    MemByteSource HSrc(H);
+    Ms.clear();
+    CHECK(plugins::List(*Sh, HSrc, Ms, Err));
+    CHECK(Ms.size() == 2 && Ms[0].path == "0000" && Ms[1].path == "0001" && Ms[1].extents.size() == 1 && Ms[1].extents[0].at == 164 && Ms[1].size == 7);
+}
+
