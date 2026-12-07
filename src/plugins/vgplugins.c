@@ -103,6 +103,7 @@ extern const vg_plugin vg_plugin_yaz03;
 extern const vg_plugin vg_plugin_wwbank;
 extern const vg_plugin vg_plugin_hhar;
 extern const vg_plugin vg_plugin_xcompress;
+extern const vg_plugin vg_plugin_sevenzip;
 
 const vg_plugin *const vg_plugins[] = {
     &vg_plugin_afs,
@@ -175,6 +176,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_rff,
     &vg_plugin_romfs,
     &vg_plugin_sarc,
+    &vg_plugin_sevenzip,
     &vg_plugin_sga,
     &vg_plugin_sh3arc,
     &vg_plugin_tar,

@@ -4788,6 +4788,92 @@ TEST(wwise_bank_through_the_host) {
 
 
 
+
+// ==========================================================================
+// The archives branch through the host (src/plugins: hhar.c, xcompress.c, sh3arc.c, lgres.c, ilffres.c, ipk.c, sevenzip.c;
+// their own tests: test/plugins/test_<name>.c). A Sonic Unleashed style .pfd: a Hedgehog Engine archive (HHAR, listed: its
+// files are ranges of it) whose one file is an XMemCompress stream made here by the LZX family as Microsoft's
+// XMemCompress makes it (the ITSS variant, a 512 KiB second partition); XCOMPRESS decodes it to its bytes and CodedSource
+// makes it again bit for bit from content + record (the converter's recursion). A Silent Hill 3 archive lists its files
+// by number as ranges of it.
+// ==========================================================================
+TEST(archives_branch_plugins_list_and_code_through_the_host) {
+    for (const char *N : { "HHAR", "XCOMPRESS", "SH3ARC", "LGRES", "ILFFRES", "IPK", "SEVENZIP" }) CHECK(plugins::Find(N, 1) != nullptr);
+    const vg_plugin *Ar = plugins::Find("HHAR", 1), *Xc = plugins::Find("XCOMPRESS", 1), *Sh = plugins::Find("SH3ARC", 1);
+    if (!Ar || !Xc || !Sh) return;
+    std::string D;
+    std::mt19937 R(11);
+    for (int i = 0; i < 70000; ++i) D += char(i % 7 ? "sonic unleashed "[i % 16] : char(R() & 0xFF));
+    auto BE = [](std::vector<uint8_t> &B, uint32_t V) { for (int i = 3; i >= 0; --i) B.push_back(uint8_t(V >> (8 * i))); };
+    // the XMemCompress stream: one block of 70000 bytes, frames of 32 KiB and a short last one
+    struct Sink { std::vector<uint8_t> B; };
+    Sink S;
+    LzxMakecab *M = LzxMakecabNew(17, 0x80000);
+    CHECK(M && LzxMakecabVariant(M, LZXMK_VARIANT_ITSS) == LZXMK_OK);
+    if (!M) return;
+    auto Put = [](void *A, const uint8_t *Pl, uint32_t N, uint32_t Unc) -> int {
+        auto *s = static_cast<Sink *>(A);
+        if (Unc == 32768) { s->B.push_back(uint8_t(N >> 8)); s->B.push_back(uint8_t(N)); }
+        else for (uint8_t C : { uint8_t(0xFF), uint8_t(Unc >> 8), uint8_t(Unc), uint8_t(N >> 8), uint8_t(N) }) s->B.push_back(C);
+        s->B.insert(s->B.end(), Pl, Pl + N);
+        return 0;
+    };
+    for (size_t At = 0; At < D.size(); At += 32768)
+        CHECK(LzxMakecabCompress(M, (const uint8_t *)D.data() + At, uint32_t(std::min<size_t>(32768, D.size() - At)), 0, 0, Put, &S) == LZXMK_OK);
+    CHECK(LzxMakecabFlush(M, Put, &S) == LZXMK_OK);
+    LzxMakecabFree(M);
+    S.B.insert(S.B.end(), { 0, 0, 0 });
+    std::vector<uint8_t> X;
+    BE(X, 0x0FF512EE); BE(X, 0x01030000); BE(X, 0); BE(X, 0); BE(X, 0x20000); BE(X, 0x80000);
+    BE(X, 0); BE(X, uint32_t(D.size())); BE(X, 0); BE(X, uint32_t(S.B.size() + 4)); BE(X, uint32_t(D.size())); BE(X, uint32_t(S.B.size()));
+    BE(X, uint32_t(S.B.size()));
+    X.insert(X.end(), S.B.begin(), S.B.end());
+    // the .pfd: its header, one entry (aligned to 0x800) holding the stream
+    std::vector<uint8_t> A;
+    PcU32(A, 0); PcU32(A, 16); PcU32(A, 20); PcU32(A, 0x800);
+    const uint32_t Tot = uint32_t((0x800 - 16) + ((X.size() + 0x7FF) & ~size_t(0x7FF)));
+    PcU32(A, Tot); PcU32(A, uint32_t(X.size())); PcU32(A, 0x800 - 16); PcU32(A, 0); PcU32(A, 0);
+    for (char C : std::string("gia-825.ar")) A.push_back(uint8_t(C));
+    A.resize(0x800, 0);
+    A.insert(A.end(), X.begin(), X.end());
+    A.resize(16 + Tot, 0);
+    MemByteSource ASrc(A);
+    std::vector<plugins::Member> Ms; std::string Err;
+    CHECK(plugins::List(*Ar, ASrc, Ms, Err));
+    CHECK(Ms.size() == 1 && Ms[0].path == "gia-825.ar" && Ms[0].where == VG_IN_CONTAINER && Ms[0].extents.size() == 1);
+    if (Ms.size() != 1 || Ms[0].extents.size() != 1) return;
+    std::vector<uint8_t> Member(A.begin() + long(Ms[0].extents[0].at), A.begin() + long(Ms[0].extents[0].at + Ms[0].extents[0].n));
+    CHECK(Member == X);
+    // the member, a container in turn: XCOMPRESS
+    vg_reader Rd = PcReader(Member);
+    CHECK(Xc->recognise(&Rd) == 1 && Ar->recognise(&Rd) == 0);
+    PcW Cw, Rw; vg_writer CW{ &Cw, PcW::Put }, RW{ &Rw, PcW::Put };
+    char E[512] = "";
+    CHECK(Xc->decode(&Rd, &CW, &RW, E, sizeof E) == VG_OK);
+    CHECK(Cw.B.size() == D.size() && std::memcmp(Cw.B.data(), D.data(), D.size()) == 0);
+    CHECK(Rw.B.size() < 300);
+    auto Out = plugins::CodedSource(*Xc, std::make_shared<MemByteSource>(Cw.B), std::make_shared<MemByteSource>(Rw.B), Err);
+    CHECK(Out != nullptr);
+    if (Out) {
+        CHECK_EQ(Out->size(), uint64_t(Member.size()));
+        std::vector<uint8_t> Got(Member.size());
+        bool Ok = true;
+        for (size_t At = 0; At < Member.size() && Ok; At += 4099) Ok = Out->preadAll(Got.data() + At, std::min<size_t>(4099, Member.size() - At), At);
+        CHECK(Ok && Got == Member);
+    } else std::cerr << "  CodedSource: " << Err << "\n";
+    // a Silent Hill 3 archive: two files after its table
+    std::vector<uint8_t> H;
+    PcU32(H, 0x20030507); PcU32(H, 2); PcU32(H, 0); PcU32(H, 0);
+    PcU32(H, 64); PcU32(H, 48); PcU32(H, 100); PcU32(H, 100);
+    PcU32(H, 164); PcU32(H, 52); PcU32(H, 7); PcU32(H, 7);
+    H.resize(64, 0);
+    H.insert(H.end(), D.begin(), D.begin() + 107);
+    MemByteSource HSrc(H);
+    Ms.clear();
+    CHECK(plugins::List(*Sh, HSrc, Ms, Err));
+    CHECK(Ms.size() == 2 && Ms[0].path == "0000" && Ms[1].path == "0001" && Ms[1].extents.size() == 1 && Ms[1].extents[0].at == 164 && Ms[1].size == 7);
+}
+
 // KEEP-subtree durability: MODIFYING a file that exists only in a LOWER layer, under an rw-passthrough
 // subtree, must copy up INTO the passthrough source (durable) — not the ephemeral writelayer. This was
 // the "seeded config never persists the game's changes" hole: creates went durable, edits vanished.
