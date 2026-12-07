@@ -1,5 +1,0 @@
-#define TEST_INTERVAL(...)
-#define TEST_SIG(...)
-#define TEST_SYM_INTERVAL(...)
-#define TEST_ULP(...)
-#define TEST_ULP_NONNEAREST(...)

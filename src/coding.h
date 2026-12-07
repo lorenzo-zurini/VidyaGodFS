@@ -161,7 +161,7 @@ enum OpCode : uint8_t {
     OP_LZMASIZE, // register tgt = the byte size of chunk x of the open stream (its header and data; the end byte the last),
                  // or 0xFFFFFFFF (past its last, or the family not at hand)
     OP_LZMAEMIT, // chunk x at the stream's byte position: CODE writes it; DECODE compares (register tgt = 1 if it is there)
-    // ---- ISA 10: the FLAC ENCODER FAMILY (flacstep.h: libFLAC 1.5.0's encoder, plain C): a FLAC stream's frames made from its
+    // ---- ISA 10: the FLAC ENCODER FAMILY (flacx.h: libFLAC 1.5.0's encoder decisions, our C): a FLAC stream's frames made from its
     // PCM, any frame from its own block alone (frames are independent at the levels it takes), as the LZMA family's chunks
     OP_FLACOPEN, // the frames of the PCM content [x, x+v) (interleaved signed little-endian samples), knob imm (FlacKnob),
                  // format m (FlacFormat): one decision; register tgt = 1 when the family is at hand, else 0xFFFFFFFF
@@ -184,7 +184,7 @@ bool LzmaKnob(uint32_t Knob);
 // sample rate, 20-22 channels - 1, 23-27 bits per sample - 1 (4..32; each sample ceil(bits/8) bytes in the content)
 bool FlacKnob(uint32_t Knob);
 bool FlacFormat(uint64_t Format);
-bool FlacFamilyHere();                        // this machine and build make the family's frames (FMA + the pinned self-test)
+bool FlacFamilyHere();                        // this build makes the family's frames (its pinned self-test)
 constexpr uint8_t kFree = 1;          // op flag: its value is a decision
 constexpr uint8_t kBounded = 2;       // op flag (HUFFRUN, ISA 7): v bounds the run (0 too: a run of no literals)
 

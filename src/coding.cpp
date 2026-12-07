@@ -3,7 +3,7 @@
 #include "zfamily.h"
 #include "lzxmakecab.h"
 #include "lzmaenc.h"
-#include "flacstep.h"
+#include "flacx.h"
 
 #include <zstd.h>
 
@@ -628,7 +628,7 @@ struct PredictCache {
     struct LzmaFamily { std::mutex m; std::map<std::tuple<uint64_t, uint64_t, uint32_t>, std::shared_ptr<LzmaStream>> streams;
                         std::atomic<uint64_t> encoded{0}, paid{0}, kept{0}, clock{0}, content{0}; };   // content: the stream's content size (credit's bound)
     std::shared_ptr<LzmaFamily> lzma; uint64_t lzmaKept = 64ull << 20;   // (chunk bytes a family's streams keep; tests lower it)
-    //the FLAC family (ISA 10): frames made from their blocks alone (flacstep.h), kept to 64 MiB counting each entry's
+    //the FLAC family (ISA 10): frames made from their blocks alone (flacx.h), kept to 64 MiB counting each entry's
     //own cost, 65,536 frames at most (the least recently used go, in constant time; one asked for again is made again).
     //Its work: every encoding charged its block (at least) and an encoder's setup; at most 8 x what it has read and served
     //(the content, and every frame given to a reader) and 64 MiB: a reader that loops over a soundtrack keeps its credit
@@ -892,7 +892,7 @@ struct Machine {
         auto fam = pcache->flacFamily();
         const FlacRef L = flacList[(size_t)idx];
         FlacStepCfg C; if (!FlacCfg(L.knob, L.fmt, C)) { flacWhy = "the FLAC family does not take this stream's settings"; return -1; }
-        if (!FlacStepMachine()) { flacWhy = "this machine cannot make the FLAC family's frames (it needs FMA)"; return -1; }
+        if (!FlacStepMachine()) { flacWhy = "this build does not make the FLAC family's frames (its pinned self-test differs)"; return -1; }
         const uint64_t Have = mode == kDecode ? X.cap : X.size;
         if (!L.n || L.at > Have || L.n > Have - L.at) return fail("a FLAC stream past the content"), -2;
         const uint64_t ss = (uint64_t)C.channels * ((C.bps + 7) / 8), total = L.n / ss;

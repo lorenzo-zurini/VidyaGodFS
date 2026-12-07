@@ -80,12 +80,18 @@ target_compile_options(vgfs_plugins PRIVATE -O2 -Wall -Wextra -Wshadow -Wvla $<$
 # bzip2 (bz2x*.c: bzip2 1.0.8's decoder and 1.0.x's compressor) are plugin sources like any other, adapted from lz4
 # (BSD-2), StormLib (MIT) and bzip2 (BSD-style).
 find_package(ZLIB REQUIRED)
-target_include_directories(vgfs_plugins PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
 target_link_libraries(vgfs_plugins PUBLIC vgfs_lzxmakecab ZLIB::ZLIB)
+if(UNIX)
+    target_link_libraries(vgfs_plugins PUBLIC m)   # (flacx: fma, lround, frexp)
+endif()
 # ZSTD and ZSTDDICT make Tears of the Kingdom's frames again with level-19 encoders adapted from zstd 1.4.5, 1.3.7 and 1.5.7
 # (src/plugins/zstd145/zs145.c and the others: one file each, BSD, their notice kept): compiled as libzstd is, without
 # the plugins' warnings
 set_source_files_properties(src/plugins/zstd145/zs145.c src/plugins/zstd137/zs137.c src/plugins/zstd157/zs157.c PROPERTIES COMPILE_OPTIONS "-w")
+# FLAC (flacx*.c: frames decoded, and libFLAC 1.5.0's encoder decisions for the FLAC family, adapted from libFLAC (BSD)
+# and Arm's optimized-routines (MIT)): its float sums are the reference build's only when no multiply and add are fused
+# behind its back (it writes the fused ones as fma()): never contract, never fast-math, at any optimisation level
+set_source_files_properties(src/plugins/flacxenc.c src/plugins/flacxdec.c src/plugins/flacxmath.c PROPERTIES COMPILE_OPTIONS "-ffp-contract=off;-fno-fast-math")
 if(VGFS_SANITIZE)
     target_compile_options(vgfs_plugins PRIVATE -fsanitize=address,undefined -fno-omit-frame-pointer)
     target_link_options(vgfs_plugins PUBLIC -fsanitize=address,undefined)
@@ -93,33 +99,6 @@ endif()
 
 add_library(vgfs_core STATIC ${VGFS_CORE_SRC})
 target_link_libraries(vgfs_core PUBLIC vgfs_lzxmakecab vgfs_plugins)
-# The FLAC family (ISA 10): libFLAC 1.5.0's encoder, vendored (BSD, COPYING.Xiph), built as the reference build is (below)
-# with its own libm (flacmath.h): its frames are the reference build's, on a machine with AVX2 and FMA (the paths it then
-# takes), checked by a pinned self-test stream per process (flacstep.c includes stream_encoder.c: one frame at a time)
-file(GLOB VGFS_LIBFLAC_SRC third_party/libflac150/src/*.c)
-list(FILTER VGFS_LIBFLAC_SRC EXCLUDE REGEX "stream_encoder\\.c$")
-# its libm (flacmath.h): optimized-routines' cosf/log/exp built as glibc's FMA variants, the bits the library's FLACs carry
-add_library(vgfs_flacmath STATIC third_party/libflac150/math/cosf.c third_party/libflac150/math/sincosf_data.c third_party/libflac150/math/log.c
-            third_party/libflac150/math/log_data.c third_party/libflac150/math/exp.c third_party/libflac150/math/exp_data.c
-            third_party/libflac150/math/math_err.c third_party/libflac150/math/math_errf.c)
-set_target_properties(vgfs_flacmath PROPERTIES C_STANDARD 99 POSITION_INDEPENDENT_CODE ON)
-target_include_directories(vgfs_flacmath PRIVATE third_party/libflac150/math)
-target_compile_options(vgfs_flacmath PRIVATE -O2 -w -ffp-contract=fast -fno-builtin)
-if(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64|i.86")
-  target_compile_options(vgfs_flacmath PRIVATE -mfma)   # (elsewhere flacstep makes no frame: no build there is checked yet)
-endif()
-add_library(vgfs_libflac150 STATIC ${VGFS_LIBFLAC_SRC} third_party/libflac150/flacstep.c)
-set_target_properties(vgfs_libflac150 PROPERTIES C_STANDARD 99 POSITION_INDEPENDENT_CODE ON)
-target_compile_definitions(vgfs_libflac150 PRIVATE HAVE_CONFIG_H FLAC__NO_DLL)
-target_include_directories(vgfs_libflac150 PRIVATE third_party/libflac150 third_party/libflac150/include third_party/libflac150/src/include third_party/libflac150/src)
-target_include_directories(vgfs_libflac150 PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/third_party/libflac150/public>)
-# (built as the reference libFLAC is, Arch's flac 1.5.0: -O2 -march=x86-64 -mtune=generic, libFLAC's own associative math
-#  (src/libFLAC/CMakeLists.txt), its x86 intrinsics chosen at run time: the library's FLACs carry the float sums in the
-#  order these give. Measured: plain C at -ffp-contract=off differed in NetMech Track04 frame 63, plain C at -O3 in
-#  Mercenaries Track17 frame 85; this build makes both, and every other, identical)
-target_compile_options(vgfs_libflac150 PRIVATE -O2 -march=x86-64 -mtune=generic -w -fassociative-math -fno-signed-zeros -fno-trapping-math -freciprocal-math -include ${CMAKE_CURRENT_SOURCE_DIR}/third_party/libflac150/flacmath.h)
-target_link_libraries(vgfs_libflac150 PRIVATE vgfs_flacmath m)
-target_link_libraries(vgfs_core PUBLIC vgfs_libflac150)
 set_target_properties(vgfs_core PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF POSITION_INDEPENDENT_CODE ON)
 target_include_directories(vgfs_core PUBLIC src)
 target_link_libraries(vgfs_core PUBLIC nlohmann_json::nlohmann_json)

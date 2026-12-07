@@ -39,7 +39,7 @@
 #include "plugins/zsengine.h"
 #include "lzmaenc.h"
 #include "plugins/bz2x.h"
-#include "flacstep.h"
+#include "flacx.h"
 #include <cmath>
 #include <chrono>
 #include <zlib.h>
@@ -8778,6 +8778,14 @@ TEST(the_flac_family_makes_a_streams_frames_from_its_pcm) {
     //below 128) at byte 4
     CHECK(frames.size() == 25);
     for (size_t k = 0; k < frames.size(); ++k) CHECK(frames[k].size() > 16 && frames[k][0] == 0xFF && frames[k][1] == 0xF8 && frames[k][4] == k);
+    //and each decodes (flacx_decode_frame, the plugins' FLAC decoder) to its block's samples; one bit off, it is refused
+    for (size_t k = 0; k < frames.size(); ++k) {
+        const unsigned cnt = std::min(4096u, NS - (unsigned)k * 4096u); std::vector<int32_t> back(cnt * 2); FlacxFrame f{};
+        CHECK(flacx_decode_frame(frames[k].data(), frames[k].size(), 16, 44100, back.data(), back.size(), &f) == 0 && f.bytes == frames[k].size()
+              && f.number == k && f.blocksize == cnt && std::memcmp(back.data(), all.data() + k * 4096 * 2, cnt * 2 * sizeof(int32_t)) == 0);
+        std::vector<uint8_t> bad = frames[k]; bad[bad.size() / 2] ^= 0x10;
+        CHECK(flacx_decode_frame(bad.data(), bad.size(), 16, 44100, back.data(), back.size(), &f) == -1);
+    }
     //each frame made alone is the frame one encoder makes of the whole stream (level 5 and 8); level 8's are pinned: the
     //system's `flac -8 --blocksize=4096` made these bytes from this PCM (a compiler or libm that changes a frame fails here)
     for (const unsigned Lv : { 5u, 8u }) {
