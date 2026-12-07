@@ -31,6 +31,7 @@
 
 extern const vg_plugin vg_plugin_cab2;
 extern const vg_plugin vg_plugin_cab3;
+extern const vg_plugin vg_plugin_cab4;
 static const vg_plugin *P = &vg_plugin_cab2;
 
 /* ---------------------------------------------------------------------------------------------------------------- */
@@ -195,6 +196,8 @@ typedef struct topts {
     int force_reserve, set_names, bad_csums, zero_csums, csum_with_reserve, nonzero_reserve;
     LzxMakecab *warm;            /* an LZX context that has already compressed something (a folder MAKECAB would not make alone) */
     int tail_word;               /* two bytes after each LZX folder's last frame: valid LZX, never what MAKECAB writes */
+    int itss;                    /* LZX by the ITSS compressor (cabinet.dll's), not MAKECAB's */
+    int itss_from;               /* (when not 0) folders from this one on by a new ITSS compressor: two compressors' */
 } topts;
 
 static int lzx_sink(void *arg, const uint8_t *p, uint32_t n, uint32_t un)
@@ -249,7 +252,8 @@ static uint8_t *make_cab(const tfolder *fo, int nf, const tfile *fi, int nfi, co
             }
             free(head);
         } else if (F->type == T_LZX) {
-            if (!m) m = LzxMakecabNew(F->wbits, 0x10000);
+            if (m && o->itss_from && f == o->itss_from) { if (m != o->warm) LzxMakecabFree(m); m = NULL; }
+            if (!m) { m = LzxMakecabNew(F->wbits, 0x10000); if (o->itss || (o->itss_from && f >= o->itss_from)) LzxMakecabVariant(m, LZXMK_VARIANT_ITSS); }
             else if (F->wbits == mwbits) LzxMakecabNextFolder(m);
             else LzxMakecabNextFolderWindow(m, F->wbits, 0x10000);
             mwbits = F->wbits;
@@ -321,7 +325,7 @@ static uint64_t gv(const uint8_t *p, size_t n, size_t *i) { uint64_t v = 0; for 
 static int explicit_csums;   /* blocks whose checksum the last record keeps (neither computed nor zero) */
 static int msz_blocks, msz_family;   /* the last record's MSZIP blocks, and those of them that are zlib family units */
 static size_t msz_family_at;         /* (where the last family unit is, for the refusal test) */
-static void rec_methods(const uint8_t *r, size_t rn, int cnt[5])
+static void rec_methods(const uint8_t *r, size_t rn, int cnt[6])
 {
     explicit_csums = 0;
     msz_blocks = msz_family = 0;
@@ -353,11 +357,11 @@ static void rec_methods(const uint8_t *r, size_t rn, int cnt[5])
                 u += sn;
             }
         }
-        if (m == 2 || m == 3) i++;
-        if (m == 2) { gv(p, n, &i); gv(p, n, &i); }
+        if (m == 2 || m == 3 || m == 5) i++;
+        if (m == 2 || m == 5) { gv(p, n, &i); gv(p, n, &i); }
         if (m == 3) { i++; gv(p, n, &i); gv(p, n, &i); gv(p, n, &i); }
         if (m == 4) gv(p, n, &i);   /* (version 3: the payloads kept) */
-        if (m >= 0 && m < 5) cnt[m]++;
+        if (m >= 0 && m < 6) cnt[m]++;
     }
 }
 
@@ -381,7 +385,7 @@ static const mem *lst_find(const lst *L, const char *p) { for (size_t i = 0; i <
 static char tmpdir[4096];
 static int have_cabextract;
 
-typedef struct rt { size_t record, content; int methods[5], explicit, mblocks, mfamily; int ok; lst L; ptest_buf c, r; } rt;
+typedef struct rt { size_t record, content; int methods[6], explicit, mblocks, mfamily; int ok; lst L; ptest_buf c, r; } rt;
 
 static int encode_all(const ptest_buf *c, const ptest_buf *r, const uint8_t *cab, size_t n, int backwards)
 {
@@ -583,16 +587,16 @@ static void real_cabinets(int fuzz_small)
             CHECK(ok);
             CHECK(R.explicit == 0);   /* (every real cabinet here has its checksums right) */
             count++;
-            same += R.methods[2]; tokens += R.methods[3]; kept += R.methods[4]; mszip += R.methods[1]; stored += R.methods[0];
+            same += R.methods[2] + R.methods[5]; tokens += R.methods[3]; kept += R.methods[4]; mszip += R.methods[1]; stored += R.methods[0];
             tot_cab += n; tot_rec += R.record;
             mblocks += R.mblocks; mfamily += R.mfamily;
             if (R.methods[1] && !R.methods[2] && !R.methods[3]) { msz_cabs++; msz_cab += n; msz_rec += R.record; }
             fprintf(stderr, "  %-44s %10zu bytes -> content %10zu, record %9zu (%.2f%%)  folders: %d stored, %d MSZIP (%d of %d blocks zlib family), %d LZX made again, %d LZX tokens  %s\n",
-                    names[q], n, R.content, R.record, 100.0 * (double)R.record / (double)n, R.methods[0], R.methods[1], R.mfamily, R.mblocks, R.methods[2], R.methods[3], ok ? "ok" : "FAILED");
+                    names[q], n, R.content, R.record, 100.0 * (double)R.record / (double)n, R.methods[0], R.methods[1], R.mfamily, R.mblocks, R.methods[2] + R.methods[5], R.methods[3], ok ? "ok" : "FAILED");
             const char *dump = getenv("CAB_DUMP");   /* (a folder to write each record to, to measure them) */
             if (dump && *dump) { char o[8400]; snprintf(o, sizeof o, "%s/%s.rec", dump, names[q]); FILE *fo = fopen(o, "wb"); if (fo) { fwrite(R.r.p, 1, R.r.n, fo); fclose(fo); } }
             /* fuzz two small real ones of each kind: MSZIP, LZX tokens, LZX made again */
-            int kind = R.methods[2] ? 2 : R.methods[3] ? 3 : R.methods[1] ? 1 : 0;
+            int kind = R.methods[2] || R.methods[5] ? 2 : R.methods[3] ? 3 : R.methods[1] ? 1 : 0;
             if (fuzz_small && n < 100000 && fuzzed[kind] < 2) { fuzz_cab(cab, n, fuzz_small, names[q]); fuzzed[kind]++; }
             rt_free(&R);
             free(cab); free(names[q]);
@@ -633,7 +637,7 @@ int main(void)
         tfile fi[5] = {
             { "dir\\a.txt", 0, 0, 1000, 0 }, { "dir\\sub\\b\xE9\x80.txt", 0, 1000, 60000, 0 }, { "c-\xC3\xA9t\xC3\xA9.bin", 1, 0, 40000, 0x80 },
             { "dir-x", 0, 61000, 9000, 0 }, { "empty", 1, 40000, 0, 0 } };
-        topts o = { 7, 3, 5, 0, 1, 1, 1, 0, 1, NULL, 0 };
+        topts o = { 7, 3, 5, 0, 1, 1, 1, 0, 1, NULL, 0, 0, 0 };
         size_t n;
         uint8_t *cab = make_cab(fo, 2, fi, 5, &o, &n);
         rt R;
@@ -797,6 +801,45 @@ int main(void)
         free(cab);
     }
 
+    /* 4c. version 4: LZX folders made by the ITSS compressor (cabinet.dll's: PhysX's installers), two windows; version
+     *     2 keeps their tokens, version 4 makes them again (method 5); a cabinet of MAKECAB's still method 2 */
+    {
+        tfolder fo[3] = { { T_LZX, 17, code, N2, 0, 0, 0, 0 }, { T_LZX, 17, text, N2, 0, 0, 0, 0 }, { T_LZX, 21, mix, N4, 0, 0, 0, 0 } };
+        tfile fi[3] = { { "code.exe", 0, 0, N2, 0 }, { "text.txt", 1, 0, N2, 0 }, { "mix.bin", 2, 0, N4, 0 } };
+        topts o = { 0 }; o.itss = 1;
+        size_t n;
+        uint8_t *cab = make_cab(fo, 3, fi, 3, &o, &n);
+        rt R2, R4;
+        const vg_plugin *P2 = P;
+        CHECK(roundtrip(cab, n, "LZX by ITSS, version 2", 0, 16, &R2));
+        CHECK(R2.methods[2] == 0 && R2.methods[5] == 0);
+        P = &vg_plugin_cab4;
+        CHECK(roundtrip(cab, n, "LZX by ITSS, version 4", have_cabextract, 48, &R4));
+        CHECK(member_is(&R4, "code.exe", code, N2) && member_is(&R4, "text.txt", text, N2) && member_is(&R4, "mix.bin", mix, N4));
+        CHECK(R4.methods[5] == 3 && R4.methods[2] == 0 && R4.record < 400);
+        fprintf(stderr, "LZX by ITSS: %zu bytes, record %zu (version 4), %zu (version 2)\n", n, R4.record, R2.record);
+        if (fuzz) fuzz_cab(cab, n, fuzz / 5, "LZX ITSS version 4");
+        rt_free(&R2); rt_free(&R4);
+        free(cab);
+        /* MAKECAB's folders under version 4: method 2 as before */
+        topts o2 = { 0 };
+        cab = make_cab(fo, 3, fi, 3, &o2, &n);
+        CHECK(roundtrip(cab, n, "LZX by MAKECAB, version 4", 0, 16, &R4));
+        CHECK(R4.methods[2] == 3 && R4.methods[5] == 0);
+        rt_free(&R4);
+        free(cab);
+        /* MAKECAB's first folder, then folders by a new ITSS compressor: one cabinet's reproduced folders are one
+         * compressor's, so its later folders keep their tokens (a record mixing methods 2 and 5 is refused) */
+        topts o3 = { 0 }; o3.itss_from = 1;
+        cab = make_cab(fo, 3, fi, 3, &o3, &n);
+        CHECK(roundtrip(cab, n, "LZX by MAKECAB then ITSS, version 4", 0, 16, &R4));
+        CHECK(R4.methods[2] == 1 && R4.methods[5] == 0 && R4.methods[3] + R4.methods[4] == 2);
+        fprintf(stderr, "MAKECAB then ITSS: methods %d %d %d %d %d %d\n", R4.methods[0], R4.methods[1], R4.methods[2], R4.methods[3], R4.methods[4], R4.methods[5]);
+        rt_free(&R4);
+        free(cab);
+        P = P2;
+    }
+
     /* 5. hand-made LZX: verbatim literal blocks and odd uncompressed blocks, blocks and raw runs across frame ends */
     {
         static const int ht[6] = { 1, 3, 1, 3, 3, 1 };
@@ -894,6 +937,7 @@ int main(void)
     {   /* the real cabinets by version 3 when asked (CAB_VERSION=3) */
         const char *v = getenv("CAB_VERSION");
         if (v && atoi(v) == 3) P = &vg_plugin_cab3;
+        if (v && atoi(v) == 4) P = &vg_plugin_cab4;
     }
     real_cabinets(fuzz / 5);
 

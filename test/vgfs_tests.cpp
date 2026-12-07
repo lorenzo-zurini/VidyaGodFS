@@ -6408,7 +6408,7 @@ uint32_t checksum(const uint8_t *p, size_t n, uint32_t c) {
 // (MAKECAB: always 12,000,000), window 2^wbits, second partition `second`
 std::vector<uint8_t> make(const std::vector<std::vector<uint8_t>> &fs, const std::vector<uint32_t> &e8, std::vector<uint64_t> *steps = nullptr,
                           uint32_t second = 0x10000, uint32_t wbits = 21, std::vector<size_t> of = {}, uint16_t setid = 0x6BF,
-                          std::vector<uint32_t> wb = {}) {
+                          std::vector<uint32_t> wb = {}, int variant = LZXMK_VARIANT_MAKECAB) {
     const char *names[] = {"code.bin", "words.txt", "more.bin"};
     if (of.empty()) for (size_t i = 0; i < fs.size(); ++i) of.push_back(i);
     const size_t nf = of.back() + 1;
@@ -6417,6 +6417,7 @@ std::vector<uint8_t> make(const std::vector<std::vector<uint8_t>> &fs, const std
     for (size_t i = 0; i < fs.size(); ++i) { uoff[i] = (uint32_t)in[of[i]].size(); in[of[i]].insert(in[of[i]].end(), fs[i].begin(), fs[i].end()); }
     std::vector<std::vector<std::vector<uint8_t>>> frames(nf); std::vector<std::vector<uint32_t>> unc(nf);
     LzxMakecab *m = LzxMakecabNew(wb[0], second); if (!m) return {};
+    if (LzxMakecabVariant(m, variant) != LZXMK_OK) { LzxMakecabFree(m); return {}; }
     struct A { std::vector<std::vector<uint8_t>> *f; std::vector<uint32_t> *u; };
     auto sink = [](void *a, const uint8_t *p, uint32_t n, uint32_t un) { auto *x = (A *)a; x->f->emplace_back(p, p + n); x->u->push_back(un); return 0; };
     for (size_t i = 0; i < nf; ++i) {
@@ -10622,4 +10623,23 @@ TEST(seven_zip_deflate_through_the_host) {
     NxCoded X = NxRound("GZIP", 1, Gz);
     CHECK(X.Ok && X.C == D && X.R.size() < 200);
     std::cerr << "  7-Zip's deflate in a .gz: " << Gz.size() << " bytes, record " << X.R.size() << "\n";
+}
+
+// ==========================================================================
+// CAB 4 (src/plugins/cab.c): a cabinet whose LZX folders the ITSS compressor made (cabinet.dll's, as PhysX's installers
+// were made; lzxmakecab.h's variant) is made again by it through the host, its record a few hundred bytes; CAB 2 keeps
+// its tokens (MAKECAB's compressor does not make it), and a cabinet of MAKECAB's stays method 2 under version 4.
+// ==========================================================================
+TEST(cab_lzx_by_the_itss_compressor_through_the_host) {
+    const auto fs = lzxcab::files();
+    const auto cab = lzxcab::make(fs, {12000000, 12000000}, nullptr, 0x10000, 21, {}, 0x6BF, {}, LZXMK_VARIANT_ITSS);
+    CHECK(cab.size() > 10000 && lzxcab::fnv(cab) != lzxcab::kMakecabFnv);   // (another compressor's bytes)
+    NxCoded X4 = NxRound("CAB", 4, cab);
+    CHECK(X4.Ok && NxFind(X4.Ms, "code.bin") && NxFind(X4.Ms, "words.txt"));
+    CHECK(X4.R.size() < 400);
+    NxCoded X2 = NxRound("CAB", 2, cab);
+    CHECK(X2.Ok && X2.R.size() > 4 * X4.R.size());
+    NxCoded M4 = NxRound("CAB", 4, lzxcab::make(fs, {12000000, 12000000}));
+    CHECK(M4.Ok && M4.R.size() < 400);
+    std::cerr << "  ITSS cabinet " << cab.size() << " bytes: record " << X4.R.size() << " (CAB 4), " << X2.R.size() << " (CAB 2)\n";
 }
