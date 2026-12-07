@@ -733,6 +733,67 @@ static void test_refusals(void)
     for (int i = 0; i < 2; i++) free(D[i].bytes);
 }
 
+/* A data-less setup program (S.T.A.L.K.E.R.'s setup-bp.exe: 5.1.10, Offset1 = Offset0, no data entries): no members,
+ * an empty content, the whole program in the record, made again bit for bit; of a version read in full, the general
+ * path; with data bytes or data entries, refused; its record damaged, refused. */
+static void test_dataless(void)
+{
+    sfile F[1] = { { "{app}\\unins000.exe", -1 } };   /* a file entry without data (the uninstaller) */
+    inst I; run R;
+    build(&I, F, 1, NULL, 0, 0, 0, 4, "Inno Setup Setup Data (5.1.10)");
+    CHECK(do_decode(&I, &R) == VG_OK);
+    if (R.rc) fprintf(stderr, "  data-less 5.1.10: %s\n", R.err);
+    CHECK(R.L.n == 0 && R.content.n == 0 && R.record.n == I.exe.n + 32 && memcmp(R.record.p, "VGINNOD1", 8) == 0);
+    CHECK(R.rc == VG_OK && check_encode(&I, &R));
+    {   /* the record damaged (a byte of the program, its footer's size), or a content given: refused */
+        const vg_plugin *P = &vg_plugin_innoexe;
+        char err[256];
+        for (int k = 0; k < 3; k++) {
+            ptest_buf rec = { 0 }; putn(&rec, R.record.p, R.record.n);
+            unsigned char one = 1;
+            if (k == 0) rec.p[8 + 0x210] ^= 4;
+            if (k == 1) rec.p[rec.n - 24] ^= 1;
+            ptest_mem mc, mr;
+            vg_reader c = ptest_reader(&mc, &one, k == 2 ? 1 : 0), r = ptest_reader(&mr, rec.p, rec.n);
+            void *E = P->encoder_open(&c, &r, err, sizeof err);
+            CHECK(E == NULL);
+            if (E) P->encoder_close(E);
+            free(rec.p);
+        }
+    }
+    free(R.content.p); free(R.record.p);
+    /* its second block holding a data entry's bytes: refused */
+    {
+        const size_t b1 = 0x400 + 64, s1 = (size_t)I.exe.p[b1 + 4] | (size_t)I.exe.p[b1 + 5] << 8 | (size_t)I.exe.p[b1 + 6] << 16, b2 = b1 + 9 + s1;
+        CHECK(I.exe.p[b2 + 4] == 0 && I.exe.p[b2 + 8] == 0);   /* (the empty block: stored size 0) */
+        ptest_buf x = { 0 }, blk = { 0 };
+        unsigned char de[74];
+        for (int i = 0; i < 74; i++) de[i] = (unsigned char)rnd();
+        put_block(&blk, de, sizeof de);
+        putn(&x, I.exe.p, b2); putn(&x, blk.p, blk.n); putn(&x, I.exe.p + b2 + 9, I.exe.n - b2 - 9);
+        inst J = { x, { 0 }, 0 };
+        CHECK(do_decode(&J, &R) == VG_ERR && strstr(R.err, "5.1.10"));
+        free(R.content.p); free(R.record.p); free(x.p); free(blk.p);
+    }
+    /* data bytes in the program (Offset1 one byte before Offset0, the table's CRC made again): refused */
+    {
+        unsigned char *t = I.exe.p + 0x200 + 0x58;
+        const uint32_t off1 = (uint32_t)t[36] | (uint32_t)t[37] << 8;
+        w32(t + 36, off1 - 1); w32(t + 40, (uint32_t)crc32(0, t, 40));
+        CHECK(do_decode(&I, &R) == VG_ERR && strstr(R.err, "5.1.10"));
+        free(R.content.p); free(R.record.p);
+        w32(t + 36, off1); w32(t + 40, (uint32_t)crc32(0, t, 40));
+    }
+    free(I.exe.p); free(I.data.p);
+    /* data-less of a version read in full: the general path (its content the program, its record the index) */
+    build(&I, F, 1, NULL, 0, 0, 0, 4, "Inno Setup Setup Data (5.5.0) (u)");
+    CHECK(do_decode(&I, &R) == VG_OK && R.L.n == 0 && R.content.n == I.exe.n && memcmp(R.record.p, "VGINNOR1", 8) == 0);
+    CHECK(R.rc == VG_OK && check_encode(&I, &R));
+    free(R.content.p); free(R.record.p);
+    free(I.exe.p); free(I.data.p);
+    fprintf(stderr, "data-less: 5.1.10 kept whole in the record, made again; 5.5.0 by the general path; data entries, data bytes and damaged records refused\n");
+}
+
 /* ------------------------------------------------------------------------------------------------------------------ */
 /* real installers                                                                                                      */
 
@@ -884,6 +945,7 @@ int main(int argc, char **argv)
 {
     if (argc > 2) return real(argc, argv);
     if (argc == 2 && strcmp(argv[1], "versions") == 0) { test_versions(); test_refusals6(); return PTEST_DONE(); }
+    if (argc == 2 && strcmp(argv[1], "dataless") == 0) { test_dataless(); return PTEST_DONE(); }
     CHECK(vg_plugin_find("INNO", 1) == &vg_plugin_inno && vg_plugin_find("INNOEXE", 1) == &vg_plugin_innoexe);
     CHECK(vg_plugin_inno.nsides == 1 && vg_plugin_innoexe.nsides == 0);
     test_synthetic(0, 0);
@@ -891,6 +953,7 @@ int main(int argc, char **argv)
     test_synthetic(0, 1);
     test_synthetic(1, 1);
     test_refusals();
+    test_dataless();
     test_versions();
     test_refusals6();
     test_structured_fuzz(argc > 1 ? atoi(argv[1]) : 150);

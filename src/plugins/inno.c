@@ -79,6 +79,14 @@
  * times the container plus 64 MiB; LZMA2 dictionaries for decoding at most 256 MiB (the decoder's is cut to the chunk's
  * length) and the encoder is used up to property 28 (64 MiB; larger chunks are kept as bytes).
  *
+ * A DATA-LESS SETUP PROGRAM (INNOEXE) of a setup data version not read above (S.T.A.L.K.E.R.'s setup-bp.exe, 5.1.10): its
+ * loader table says its data is empty (Offset1 = Offset0: no bytes between them, and no slices: Offset1 is not 0), and the
+ * setup header's second block, read as every version since 4.1.6 has it (CRC-checked pieces, LZMA1), decodes to no
+ * bytes: no data entries. It has no members; its content is empty and its record is the whole setup program (a magic,
+ * its bytes, a footer: its size and CRC-32, and the magic again). The first block is only checked to read: no layout of
+ * an unread version is assumed. A data-less setup program of a version read above takes the general path (its content
+ * its own bytes, no chunks).
+ *
  * GOG's "Galaxy" installers (5.6.2) hold most files as stored chunks of their own zlib streams, named by a hash under
  * {tmp} (their scripts inflate and rename them after Inno has installed them): those members are listed as Inno has
  * them, the zlib streams; inflating them is a layer over the member (a zlib format), not this plugin's.
@@ -127,6 +135,7 @@ enum { G_BYTES = 0, G_TRAILER = 1 };                                         /* 
 
 static const char REC_MAGIC[8] = { 'V', 'G', 'I', 'N', 'N', 'O', 'R', '1' };
 static const char IDX_MAGIC[8] = { 'V', 'G', 'I', 'N', 'N', 'O', 'X', '1' };
+static const char DL_MAGIC[8] = { 'V', 'G', 'I', 'N', 'N', 'O', 'D', '1' };    /* a data-less setup program's record */
 static const uint8_t CHUNK_ID[4] = { 'z', 'l', 'b', 0x1a };
 static const uint8_t SLICE_ID[8] = { 'i', 'd', 's', 'k', 'a', '3', '2', 0x1a };
 static const uint8_t TABLE_ID[12] = { 'r', 'D', 'l', 'P', 't', 'S', 0xcd, 0xe6, 0xd7, 0x7b, 0x0b, 0x2a };
@@ -389,6 +398,12 @@ static const sver kVersions[] = {
 
 static void setup_free(setup *S) { free(S->d); free(S->f); free(S->h); memset(S, 0, sizeof *S); }
 
+static const sver *version_of(const char *id)
+{
+    for (size_t i = 0; i < sizeof kVersions / sizeof kVersions[0]; i++) if (strcmp(id, kVersions[i].id) == 0) return &kVersions[i];
+    return NULL;
+}
+
 /* a setup block at `at`: its bytes (LZMA1 decoded when it is compressed), and where it ends */
 static int setup_block(const vg_reader *r, uint64_t at, buf *out, uint64_t *end, char *err, size_t errlen)
 {
@@ -459,8 +474,7 @@ static int setup_parse(const vg_reader *r, setup *S, char *err, size_t errlen)
     char id[65];
     if (rread(r, S->off0, id, 64)) return fail(err, errlen, "the setup header does not read");
     id[64] = 0;
-    const sver *V = NULL;
-    for (size_t i = 0; i < sizeof kVersions / sizeof kVersions[0]; i++) if (strcmp(id, kVersions[i].id) == 0) V = &kVersions[i];
+    const sver *V = version_of(id);
     if (!V) {
         for (int i = 0; i < 64; i++) if ((unsigned char)id[i] < 0x20 || (unsigned char)id[i] > 0x7e) id[i] = id[i] ? '?' : 0;
         return fail(err, errlen, "setup data \"%s\" is not a version this plugin reads (5.5.0, 5.5.6, 5.5.7, 5.6.2, 6.0.0, 6.1.0 Unicode; 6.3.0)", id);
@@ -512,6 +526,33 @@ static int setup_parse(const vg_reader *r, setup *S, char *err, size_t errlen)
         if (D->sub > (1ull << 50) || D->size > (1ull << 50) || D->csize > (1ull << 50)) { buf_free(&h2); return fail(err, errlen, "data entry %u's sizes are not ones an installer has", i); }
     }
     buf_free(&h2);
+    return VG_OK;
+}
+
+/* A data-less setup program of a version setup_parse does not read (the rule at the top): VG_OK, or why not */
+static int dataless_parse(const vg_reader *r, char *err, size_t errlen)
+{
+    uint64_t tat; uint32_t tlen;
+    uint8_t t[44];
+    if (find_table(r, &tat, &tlen) || tlen < 44 || rread(r, tat, t, 44) || memcmp(t, TABLE_ID, 12) != 0 || le32(t + 12) != 1 || crc32_of(0, t, 40) != le32(t + 40))
+        return fail(err, errlen, "no Inno Setup loader table of version 1");
+    const uint64_t total = le32(t + 16), off0 = le32(t + 32), off1 = le32(t + 36);
+    if (total > r->size || off0 + 64 > total) return fail(err, errlen, "the loader table's offsets are past the setup program");
+    if (!off1 || off1 != off0) return fail(err, errlen, "the setup program has data");
+    char id[65];
+    if (rread(r, off0, id, 64)) return fail(err, errlen, "the setup header does not read");
+    id[64] = 0;
+    if (memcmp(id, "Inno Setup Setup Data (", 23) != 0) return fail(err, errlen, "no setup header at the loader table's Offset0");
+    if (version_of(id)) return fail(err, errlen, "a setup data version read in full");
+    buf h1 = { 0 }, h2 = { 0 };
+    uint64_t e1, e2;
+    if (setup_block(r, off0 + 64, &h1, &e1, err, errlen)) return VG_ERR;
+    buf_free(&h1);
+    if (setup_block(r, e1, &h2, &e2, err, errlen)) return VG_ERR;
+    const size_t nd = h2.n;
+    buf_free(&h2);
+    if (e2 > total) return fail(err, errlen, "the setup header is past the setup program");
+    if (nd) return fail(err, errlen, "the setup header has data entries (%zu bytes of them)", nd);
     return VG_OK;
 }
 
@@ -1335,6 +1376,7 @@ static int open_layout(int mode, const vg_reader *container, const vg_reader *ex
 
 static int innoexe_list(const vg_reader *container, vg_member_fn fn, void *user, char *err, size_t errlen)
 {
+    if (dataless_parse(container, NULL, 0) == VG_OK) return VG_OK;   /* (no members) */
     setup S; layout L;
     if (open_layout(MODE_EXE, container, NULL, &S, &L, err, errlen)) return VG_ERR;
     int rc = inno_members(&S, &L, fn, user, err, errlen);
@@ -1380,6 +1422,7 @@ typedef struct enc {
     kept k[INNO_NKEEP]; uint32_t knext;
     uint8_t *fb; uint32_t fchunk; uint64_t fbs; uint32_t fbn; int fvalid;   /* the last filtered block */
     uint32_t schunk;                                                         /* the chunk a maker's source reads */
+    int dl; uint64_t dlsize;                                                 /* a data-less setup program: the record holds it */
 } enc;
 
 static void enc_close(void *p)
@@ -1533,6 +1576,10 @@ static int inno_encode(void *p, uint64_t at, void *bufp, size_t n, char *err, si
     enc *E = p;
     const layout *L = &E->L;
     uint8_t *o = bufp;
+    if (E->dl) {   /* a data-less setup program: its bytes are the record's */
+        if (at > E->dlsize || n > E->dlsize - at) return fail(err, errlen, "past the container's end");
+        return n && rread(E->record, 8 + at, o, n) ? fail(err, errlen, "the record does not read") : VG_OK;
+    }
     if (at > L->size || n > L->size - at) return fail(err, errlen, "past the container's end");
     while (n) {
         size_t take;
@@ -1622,8 +1669,42 @@ bad:
     return NULL;
 }
 
+/* a data-less setup program's record: its size (VG_OK), the CRC-32 checked when `check` */
+static int dl_record(const vg_reader *record, uint64_t *size, int check, char *err, size_t errlen)
+{
+    uint8_t ft[24], mg[8];
+    if (record->size < 32 || rread(record, record->size - 24, ft, 24) || memcmp(ft + 16, DL_MAGIC, 8) != 0 || rread(record, 0, mg, 8) || memcmp(mg, DL_MAGIC, 8) != 0)
+        return fail(err, errlen, "not a data-less INNOEXE record");
+    const uint64_t n = le64(ft);
+    if (n != record->size - 32 || le32(ft + 12) != 0) return fail(err, errlen, "the data-less INNOEXE record's footer is not its size");
+    if (check) {
+        uint8_t *b = malloc(INNO_STEP);
+        if (!b) return fail(err, errlen, "out of memory");
+        uint32_t c = 0;
+        for (uint64_t at = 0; at < n;) {
+            size_t k = (size_t)min64(INNO_STEP, n - at);
+            if (rread(record, 8 + at, b, k)) { free(b); return fail(err, errlen, "the data-less INNOEXE record does not read"); }
+            c = crc32_of(c, b, k); at += k;
+        }
+        free(b);
+        if (c != le32(ft + 8)) return fail(err, errlen, "the data-less INNOEXE record's CRC-32 differs");
+    }
+    *size = n;
+    return VG_OK;
+}
+
 static void *innoexe_encoder_open(const vg_reader *content, const vg_reader *record, char *err, size_t errlen)
 {
+    uint8_t mg[8];
+    if (record->size >= 32 && rread(record, 0, mg, 8) == VG_OK && memcmp(mg, DL_MAGIC, 8) == 0) {
+        uint64_t n;
+        if (dl_record(record, &n, 1, err, errlen)) return NULL;
+        if (content->size != 0) { fail(err, errlen, "a data-less setup program's content is empty, not %llu bytes", (unsigned long long)content->size); return NULL; }
+        enc *E = calloc(1, sizeof *E);
+        if (!E) { fail(err, errlen, "out of memory"); return NULL; }
+        E->content = content; E->record = record; E->dl = 1; E->dlsize = n;
+        return E;
+    }
     return enc_open(MODE_EXE, content, record, NULL, err, errlen);
 }
 static void *inno_encoder_open_sides(const vg_reader *content, const vg_reader *record, const vg_reader *sides, char *err, size_t errlen)
@@ -1633,6 +1714,11 @@ static void *inno_encoder_open_sides(const vg_reader *content, const vg_reader *
 static uint64_t innoexe_encoded_size(const vg_reader *content, const vg_reader *record, char *err, size_t errlen)
 {
     (void)content;
+    uint8_t mg[8];
+    if (record->size >= 32 && rread(record, 0, mg, 8) == VG_OK && memcmp(mg, DL_MAGIC, 8) == 0) {
+        uint64_t n;
+        return dl_record(record, &n, 0, err, errlen) ? UINT64_MAX : n;
+    }
     rindex_t X;
     if (index_read(&X, record, err, errlen)) return UINT64_MAX;
     uint64_t s = X.mode == MODE_EXE ? X.size : UINT64_MAX;
@@ -2070,7 +2156,7 @@ static int dec_run(int mode, const vg_reader *container, const vg_reader *sides,
     if (mode == MODE_EXE) {
         /* the setup program's own bytes: before its data, then from its setup header on */
         for (uint64_t at = 0; at < L->size;) {
-            if (at == L->off1) { at = L->off0; continue; }
+            if (at == L->off1 && L->off0 > L->off1) { at = L->off0; continue; }   /* (no data: nothing to skip) */
             const uint64_t to = at < L->off1 ? L->off1 : L->size;
             size_t k = (size_t)min64(INNO_STEP, to - at);
             if (rread(container, at, D->io, k) || dec_content(D, D->io, k)) { fail(err, errlen, "the setup program does not read"); goto out; }
@@ -2115,8 +2201,32 @@ out:
     return rc;
 }
 
+/* a data-less setup program: the record is it (the rule at the top) */
+static int dataless_decode(const vg_reader *container, vg_writer *record, char *err, size_t errlen)
+{
+    uint8_t *b = malloc(INNO_STEP);
+    if (!b) return fail(err, errlen, "out of memory");
+    uint32_t c = 0;
+    int rc = VG_OK;
+    if (record->write(record->ctx, DL_MAGIC, 8)) rc = fail(err, errlen, "the record does not write");
+    for (uint64_t at = 0; !rc && at < container->size;) {
+        size_t k = (size_t)min64(INNO_STEP, container->size - at);
+        if (rread(container, at, b, k)) rc = fail(err, errlen, "the setup program does not read");
+        else if (record->write(record->ctx, b, k)) rc = fail(err, errlen, "the record does not write");
+        else { c = crc32_of(c, b, k); at += k; }
+    }
+    free(b);
+    if (rc) return rc;
+    uint8_t ft[24];
+    st32(ft, (uint32_t)container->size); st32(ft + 4, (uint32_t)(container->size >> 32)); st32(ft + 8, c); st32(ft + 12, 0);
+    memcpy(ft + 16, DL_MAGIC, 8);
+    if (record->write(record->ctx, ft, 24)) return fail(err, errlen, "the record does not write");
+    return VG_OK;
+}
+
 static int innoexe_decode(const vg_reader *container, vg_writer *content, vg_writer *record, char *err, size_t errlen)
 {
+    if (dataless_parse(container, NULL, 0) == VG_OK) return dataless_decode(container, record, err, errlen);
     return dec_run(MODE_EXE, container, NULL, content, record, err, errlen);
 }
 static int inno_decode_sides(const vg_reader *container, const vg_reader *sides, vg_writer *content, vg_writer *record, char *err, size_t errlen)
@@ -2153,7 +2263,8 @@ const vg_plugin vg_plugin_inno = {
 
 const vg_plugin vg_plugin_innoexe = {
     VG_PLUGIN_ABI, "INNOEXE", 1,
-    "Inno Setup 5.5.0-5.6.2 (Unicode) setup program holding its own data; LZMA2 made again by the LZMA SDK 9.20",
+    "Inno Setup 5.5.0-5.6.2 (Unicode) and 6.0-6.3 setup program holding its own data; LZMA2 made again by the LZMA SDK 9.20; "
+    "a data-less setup program of any other version (5.1.10's) kept whole in the record",
     innoexe_recognise, innoexe_list, innoexe_decode, innoexe_encoded_size, innoexe_encoder_open, inno_encode, enc_close,
     0, NULL, NULL, NULL, NULL   /* no side inputs */
 };

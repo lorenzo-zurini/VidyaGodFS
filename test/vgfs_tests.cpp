@@ -10643,3 +10643,39 @@ TEST(cab_lzx_by_the_itss_compressor_through_the_host) {
     CHECK(M4.Ok && M4.R.size() < 400);
     std::cerr << "  ITSS cabinet " << cab.size() << " bytes: record " << X4.R.size() << " (CAB 4), " << X2.R.size() << " (CAB 2)\n";
 }
+
+// ==========================================================================
+// A data-less Inno setup program through INNOEXE (src/plugins/inno.c; test_inno.c's test_dataless): as S.T.A.L.K.E.R.'s
+// setup-bp.exe, setup data 5.1.10 (a version not read in full), Offset1 = Offset0 and an empty data entries block. It
+// lists no members; its content is empty and its record the whole program; CodedSource makes it again bit for bit.
+// ==========================================================================
+TEST(a_data_less_inno_setup_program_through_the_host) {
+    const vg_plugin *P = plugins::Find("INNOEXE", 1);
+    CHECK(P != nullptr);
+    if (!P) return;
+    std::vector<uint8_t> H1;
+    for (int I = 0; I < 40; ++I) InnoStr(H1, "S.T.A.L.K.E.R. string " + std::to_string(I));
+    std::vector<uint8_t> Hdr(64, 0);
+    const std::string Id = "Inno Setup Setup Data (5.1.10)";
+    std::copy(Id.begin(), Id.end(), Hdr.begin());
+    InnoBlock(Hdr, H1); InnoBlock(Hdr, {});
+    std::vector<uint8_t> A(0x400, 0);
+    A[0] = 'M'; A[1] = 'Z'; InnoAt32(A, 0x3c, 0x40);
+    A[0x40] = 'P'; A[0x41] = 'E'; A[0x44] = 0x4c; A[0x45] = 0x01; A[0x46] = 1; A[0x54] = 224;
+    A[0x58] = 0x0b; A[0x59] = 0x01; InnoAt32(A, 0x58 + 92, 16); InnoAt32(A, 0x58 + 112, 0x1000); InnoAt32(A, 0x58 + 116, 0x84);
+    const size_t S = 0x58 + 224;
+    std::memcpy(&A[S], ".rsrc", 5); InnoAt32(A, S + 8, 0x100); InnoAt32(A, S + 12, 0x1000); InnoAt32(A, S + 16, 0x200); InnoAt32(A, S + 20, 0x200);
+    A[0x200 + 14] = 1; InnoAt32(A, 0x200 + 16, 10); InnoAt32(A, 0x200 + 20, 0x80000018u);
+    A[0x218 + 14] = 1; InnoAt32(A, 0x218 + 16, 11111); InnoAt32(A, 0x218 + 20, 0x80000030u);
+    A[0x230 + 14] = 1; InnoAt32(A, 0x230 + 16, 0); InnoAt32(A, 0x230 + 20, 0x48);
+    InnoAt32(A, 0x248, 0x1058); InnoAt32(A, 0x24c, 44);
+    const uint32_t Off = 0x400, Total = Off + uint32_t(Hdr.size()) + 300;
+    const uint8_t Magic[12] = { 'r', 'D', 'l', 'P', 't', 'S', 0xcd, 0xe6, 0xd7, 0x7b, 0x0b, 0x2a };
+    std::memcpy(&A[0x258], Magic, 12);
+    InnoAt32(A, 0x258 + 12, 1); InnoAt32(A, 0x258 + 16, Total); InnoAt32(A, 0x258 + 32, Off); InnoAt32(A, 0x258 + 36, Off);
+    InnoAt32(A, 0x258 + 40, uint32_t(crc32(0, &A[0x258], 40)));
+    A.insert(A.end(), Hdr.begin(), Hdr.end());
+    for (int I = 0; I < 300 + 41; ++I) A.push_back(uint8_t(I * 7));   // "setup.e32", then a signature past TotalSize
+    NxCoded X = NxRound("INNOEXE", 1, A);
+    CHECK(X.Ok && X.Ms.empty() && X.C.empty() && X.R.size() == A.size() + 32);
+}
