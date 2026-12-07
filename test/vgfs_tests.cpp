@@ -10095,3 +10095,66 @@ TEST(lz_model_streams_through_the_host) {
         std::cerr << "  " << Name << ": " << F.size() << " bytes, record " << Rec[1] << " (version 1), " << Rec[2] << " (version 2)\n";
     }
 }
+
+// ==========================================================================
+// The CHD plugin through the host (src/plugins/chd.c; its own tests: test/plugins/test_chd.c): an uncompressed CHD
+// version 5 of a CD (a Mode 1 track of 7 frames and an audio track of 5, each padded to 4 frames, frames of 2448
+// bytes, CHT2 metadata, a hunk-number map with an absent hunk) lists "Track 01.bin" and "Track 02.bin" as ranges of the
+// content, the audio track's samples little-endian again; CodedSource makes the CHD again bit for bit.
+// ==========================================================================
+TEST(chd_plugin_lists_and_codes_a_cd_through_the_host) {
+    const vg_plugin *P = plugins::Find("CHD", 1);
+    CHECK(P != nullptr && P->nsides == 0);
+    if (!P) return;
+    const uint32_t HunkBytes = 4 * 2448;
+    std::vector<uint8_t> Logical(size_t(4) * HunkBytes, 0), Bin1, Bin2;
+    for (uint32_t F = 0; F < 7; ++F)                               // track 1: frames 0..6 (pad 7), sector bytes only
+        for (uint32_t i = 0; i < 2352; ++i) { const uint8_t V = uint8_t((i * 7 + F * 13) & 0xFF); Logical[F * 2448 + i] = V; Bin1.push_back(V); }
+    for (uint32_t F = 0; F < 5; ++F)                               // track 2: frames 8..12 (pad 13..15), big-endian samples
+        for (uint32_t i = 0; i < 2352; i += 2) {
+            const uint8_t Lo = uint8_t(i + F), Hi = uint8_t(i >> 3);
+            Logical[(8 + F) * 2448 + i] = Hi; Logical[(8 + F) * 2448 + i + 1] = Lo; Bin2.push_back(Lo); Bin2.push_back(Hi);
+        }
+    // hunks 0..3 cover 16 frames; hunk 3 (frames 12..15) holds track 2's last frame: all four present, hunk 2 too
+    std::vector<uint8_t> C;
+    auto Be = [&](uint64_t V, int N) { for (int i = N - 1; i >= 0; --i) C.push_back(uint8_t(V >> (8 * i))); };
+    for (char Ch : std::string("MComprHD")) C.push_back(uint8_t(Ch));
+    Be(124, 4); Be(5, 4); C.resize(32, 0); Be(uint64_t(16) * 2448, 8); Be(0, 8); Be(124, 8); Be(HunkBytes, 4); Be(2448, 4);
+    C.resize(124, 0);                                              // (no SHA-1: the plugin checks it only when set)
+    const std::string M1 = "TRACK:1 TYPE:MODE1_RAW SUBTYPE:NONE FRAMES:7 PREGAP:0 PGTYPE:MODE1 PGSUB:NONE POSTGAP:0";
+    const std::string M2 = "TRACK:2 TYPE:AUDIO SUBTYPE:NONE FRAMES:5 PREGAP:0 PGTYPE:MODE1 PGSUB:NONE POSTGAP:0";
+    const size_t Meta2 = 124 + 16 + M1.size() + 1;
+    Be(0x43485432, 4); C.push_back(1); Be(M1.size() + 1, 3); Be(Meta2, 8); C.insert(C.end(), M1.begin(), M1.end()); C.push_back(0);
+    Be(0x43485432, 4); C.push_back(1); Be(M2.size() + 1, 3); Be(0, 8); C.insert(C.end(), M2.begin(), M2.end()); C.push_back(0);
+    while (C.size() % HunkBytes) C.push_back(0);
+    std::vector<uint32_t> Map;
+    for (int H = 0; H < 4; ++H) { Map.push_back(uint32_t(C.size() / HunkBytes)); C.insert(C.end(), Logical.begin() + long(H) * HunkBytes, Logical.begin() + long(H + 1) * HunkBytes); }
+    const uint64_t MapAt = C.size();
+    for (uint32_t V : Map) Be(V, 4);
+    for (int i = 0; i < 8; ++i) C[40 + size_t(i)] = uint8_t(MapAt >> (56 - 8 * i));
+    auto Src = std::make_shared<MemByteSource>(C);
+    std::vector<plugins::Member> Ms; std::string Err;
+    CHECK(plugins::List(*P, *Src, Ms, Err));
+    CHECK_EQ(Ms.size(), size_t(2));
+    struct W { std::vector<uint8_t> B; static int Put(void *Ctx, const void *Bytes, size_t Len) { auto *w = static_cast<W *>(Ctx); w->B.insert(w->B.end(), (const uint8_t *)Bytes, (const uint8_t *)Bytes + Len); return VG_OK; } };
+    W Cw, Rw; vg_writer CW{ &Cw, W::Put }, RW{ &Rw, W::Put };
+    vg_reader Rd{ &C, C.size(), [](void *Ctx, uint64_t At, void *Buf, size_t N) { std::memcpy(Buf, static_cast<std::vector<uint8_t> *>(Ctx)->data() + At, N); return VG_OK; } };
+    char E[512] = "";
+    CHECK(P->decode(&Rd, &CW, &RW, E, sizeof E) == VG_OK);
+    if (E[0]) std::cerr << "  decode: " << E << "\n";
+    CHECK_EQ(Cw.B.size(), Bin1.size() + Bin2.size());
+    for (auto &M : Ms) {
+        const std::vector<uint8_t> &Want = M.path == "Track 01.bin" ? Bin1 : Bin2;
+        CHECK(M.where == VG_IN_CONTENT && M.size == Want.size() && M.extents.size() == 1);
+        if (M.extents.size() == 1 && M.extents[0].at + M.extents[0].n <= Cw.B.size())
+            CHECK(std::memcmp(Cw.B.data() + M.extents[0].at, Want.data(), Want.size()) == 0);
+    }
+    auto Out = plugins::CodedSource(*P, std::make_shared<MemByteSource>(Cw.B), std::make_shared<MemByteSource>(Rw.B), Err);
+    CHECK(Out != nullptr);
+    if (!Out) { std::cerr << "  CodedSource: " << Err << "\n"; return; }
+    CHECK_EQ(Out->size(), uint64_t(C.size()));
+    std::vector<uint8_t> Got(C.size());
+    bool Ok = true;
+    for (size_t At = 0; At < C.size() && Ok; At += 1777) Ok = Out->preadAll(Got.data() + At, std::min<size_t>(1777, C.size() - At), At);
+    CHECK(Ok && Got == C);
+}
