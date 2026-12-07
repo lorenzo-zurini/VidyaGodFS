@@ -204,6 +204,23 @@ static void test_refusals(void)
     CHECK(list_with(c, n, &cat, &l, err) == VG_ERR && strstr(err, "two of"));
     ps_free_listing(&l);
     free(cat.p); memset(&cat, 0, sizeof cat);
+    /* the same file listed three times, byte for byte (BioShock 2's 2013 catalog): that file; a copy of another name, or
+     * with one field changed, is another file that fits: refused */
+    {
+        const tfile same[3] = { { "x.blk", X, 2, 32768 }, { "x.blk", X, 2, 32768 }, { "x.blk", X, 2, 32768 } };
+        const tfile other[2] = { { "x.blk", X, 2, 32768 }, { "z.blk", X, 2, 32768 } };
+        ptest_buf k = { 0 };
+        catalog(&k, same, 3);
+        CHECK(list_with(c, n, &k, &l, err) == VG_OK && l.n == 3 && ps_find(&l, "P/a") && ps_find(&l, "P/b"));
+        ps_free_listing(&l); free(k.p); memset(&k, 0, sizeof k);
+        catalog(&k, other, 2);
+        CHECK(list_with(c, n, &k, &l, err) == VG_ERR && strstr(err, "two of"));
+        ps_free_listing(&l); free(k.p); memset(&k, 0, sizeof k);
+        catalog(&k, same, 2);
+        k.p[k.n - 4] ^= 1;   /* (the second copy's last object's export index: a copy no longer) */
+        CHECK(list_with(c, n, &k, &l, err) == VG_ERR && strstr(err, "two of"));
+        ps_free_listing(&l); free(k.p);
+    }
     /* one file: listed; then flags, two sizes, a byte after it, a cut, a first index other than 0 */
     catalog(&cat, two, 1);
     CHECK(list_with(c, n, &cat, &l, err) == VG_OK);

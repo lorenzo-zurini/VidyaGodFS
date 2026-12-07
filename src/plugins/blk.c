@@ -19,8 +19,9 @@
  *
  * WHICH FILE OF THE CATALOG this .blk is: the plugin sees no names, so it is the catalog file whose objects end within
  * the last 32 KiB of the container (the end of its last object at most the container's size and less than 32 KiB
- * before it: BioShock 2's multiplayer file has 16 zero bytes after its last object). Exactly one file must fit; two
- * that fit, or none, refuse.
+ * before it: BioShock 2's multiplayer file has 16 zero bytes after its last object). Exactly one file must fit: copies
+ * of one file, byte for byte the same (its time, name and objects), are that file (BioShock 2's 2013 single-player
+ * catalog lists each DLC file 27 times); two different files that fit, or none, refuse.
  *
  * MEMBERS: every object as "<package>/<name>" (UTF-16 made UTF-8; arcnames.h's rule: '/' and '\' separate folders, a
  * later object of the same path gets "~2"), its bytes the one range [offset, offset + size). Bytes in no member: the
@@ -108,7 +109,7 @@ static size_t utf8_of(const unsigned char *s, size_t chars, char *o)
     return q;
 }
 
-typedef struct bfile { size_t first, n; uint64_t end; } bfile;   /* a catalog file: its objects' place in the cursor's pass */
+typedef struct bfile { size_t first, n; uint64_t end; size_t at, len; } bfile;   /* a catalog file: its objects, their end, its bytes */
 
 /* One pass over the catalog: every file's objects counted and checked, each file's end; with `want` (a file's index),
  * that file's objects into e (names into the names buffer). VG_OK or VG_ERR. */
@@ -125,6 +126,7 @@ static int catalog_pass(const unsigned char *d, size_t n, bfile **files, size_t 
     size_t total = 0, q = 0;
     for (int64_t f = 0; f < nf; f++) {
         size_t k;
+        const size_t fat = c.i;
         skip(&c, 8);
         ustr(&c, &k);
         const int64_t m = cidx(&c);
@@ -151,7 +153,7 @@ static int catalog_pass(const unsigned char *d, size_t n, bfile **files, size_t 
                 q += w;
             }
         }
-        if (F) { F[f].first = total; F[f].n = (size_t)m; F[f].end = end; }
+        if (F) { F[f].first = total; F[f].n = (size_t)m; F[f].end = end; F[f].at = fat; F[f].len = c.i - fat; }
         total += (size_t)m;
     }
     if (c.i != c.n) { seterr(err, errlen, "blk: %zu bytes after the catalog's last file", c.n - c.i); free(F); return VG_ERR; }
@@ -186,7 +188,12 @@ static int blk_list(const vg_reader *c, const vg_reader *sides, vg_member_fn fn,
     size_t pick = nf;
     for (size_t f = 0; f < nf; f++) {
         if (!F[f].n || F[f].end > c->size || c->size - F[f].end >= BLK_ALIGN) continue;
-        if (pick != nf) { seterr(err, errlen, "blk: two of the catalog's files fit a container of %llu bytes", (unsigned long long)c->size); goto done; }
+        if (pick != nf) {
+            /* (a copy of the same file, byte for byte, is that file: BioShock 2's 2013 catalog lists its DLC files 27 times) */
+            if (F[f].len == F[pick].len && memcmp(d + F[f].at, d + F[pick].at, F[f].len) == 0) continue;
+            seterr(err, errlen, "blk: two of the catalog's files fit a container of %llu bytes", (unsigned long long)c->size);
+            goto done;
+        }
         pick = f;
     }
     if (pick == nf) { seterr(err, errlen, "blk: none of the catalog's %zu files ends where this container does (%llu bytes)", nf, (unsigned long long)c->size); goto done; }
