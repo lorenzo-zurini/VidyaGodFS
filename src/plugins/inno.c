@@ -21,7 +21,7 @@
  * An INNOEXE content starts with the setup program's own bytes (every byte of it outside its data, in the order they are
  * in it: the loader, then the setup header and what follows it), so the encoder reads the setup header from there.
  *
- * Setup data versions read: "Inno Setup Setup Data (5.5.0) (u)", "(5.5.7) (u)", "(5.6.2) (u)", "(6.0.0) (u)", "(6.1.0) (u)"
+ * Setup data versions read: "Inno Setup Setup Data (5.5.0) (u)", "(5.5.6) (u)", "(5.5.7) (u)", "(5.6.2) (u)", "(6.0.0) (u)", "(6.1.0) (u)"
  * and "(6.3.0)" (the Unicode builds of Inno Setup 5.5.0 to 5.6.2, the ones GOG's installers use, and every Inno Setup 6
  * from 6.0.0 to 6.3.3: 6.2 writes 6.1.0's data, and 6.3 has no ANSI build so no "(u)"); any other is refused (6.4 hashes
  * its files with SHA-256 and its password with PBKDF2: a layout of its own). The versions differ in the setup header's
@@ -370,7 +370,7 @@ typedef struct setup {
  * range (20 bytes), then `fixed` bytes of fields (compression at `compat` among them) and the entries. Its second block:
  * the data entries, `desize` bytes each (chunk place and sizes, the SHA-1, the file time and version, the flags as a
  * 16-bit set at byte 72, and from 6.3 a byte for how Inno signs the file). From innoextract's reading of each version
- * (its header.cpp, data.cpp): 5.5.7 dropped the image back color and added the image alpha format; 5.6.1 moved
+ * (its header.cpp, data.cpp): 5.5.6 added the setup mutex (a string); 5.5.7 dropped the image back color and added the image alpha format; 5.6.1 moved
  * ChangesEnvironment and ChangesAssociations from flags to strings (2 more); 6.0 added the wizard style and resize
  * percentages (9 bytes), the privileges override set (1) and three header flags; 6.3 made the architectures strings (2
  * more strings, their two 1-byte sets gone), added the UninstallLogging flag (49 flags: 7 bytes) and the data entries'
@@ -379,6 +379,7 @@ typedef struct setup {
 typedef struct sver { const char *id; int ver; uint32_t nstr, fixed, compat, desize; } sver;
 static const sver kVersions[] = {
     { "Inno Setup Setup Data (5.5.0) (u)", 550, 31, 76, 57, 74 },
+    { "Inno Setup Setup Data (5.5.6) (u)", 556, 32, 76, 57, 74 },   /* 5.5.6: the setup mutex string */
     { "Inno Setup Setup Data (5.5.7) (u)", 557, 32, 73, 54, 74 },
     { "Inno Setup Setup Data (5.6.2) (u)", 562, 34, 73, 54, 74 },
     { "Inno Setup Setup Data (6.0.0) (u)", 600, 34, 83, 64, 74 },
@@ -462,7 +463,7 @@ static int setup_parse(const vg_reader *r, setup *S, char *err, size_t errlen)
     for (size_t i = 0; i < sizeof kVersions / sizeof kVersions[0]; i++) if (strcmp(id, kVersions[i].id) == 0) V = &kVersions[i];
     if (!V) {
         for (int i = 0; i < 64; i++) if ((unsigned char)id[i] < 0x20 || (unsigned char)id[i] > 0x7e) id[i] = id[i] ? '?' : 0;
-        return fail(err, errlen, "setup data \"%s\" is not a version this plugin reads (5.5.0, 5.5.7, 5.6.2, 6.0.0, 6.1.0 Unicode; 6.3.0)", id);
+        return fail(err, errlen, "setup data \"%s\" is not a version this plugin reads (5.5.0, 5.5.6, 5.5.7, 5.6.2, 6.0.0, 6.1.0 Unicode; 6.3.0)", id);
     }
     S->ver = V->ver;
     buf h1 = { 0 }, h2 = { 0 };

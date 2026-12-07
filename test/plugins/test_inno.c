@@ -1,7 +1,7 @@
 /* test_inno.c - the INNO and INNOEXE plugins' tests.
  *
  * Without arguments: synthetic installers built here from the format (a minimal PE setup program whose RCDATA #11111 is
- * the loader table, a setup header in stored blocks (5.6.2; and 5.5.0, 5.5.7, 6.0.0, 6.1.0, 6.3.0, each laid out field
+ * the loader table, a setup header in stored blocks (5.6.2; and 5.5.0, 5.5.6, 5.5.7, 6.0.0, 6.1.0, 6.3.0, each laid out field
  * by field as innoextract reads it), data entries, and data: stored chunks, LZMA2 chunks made by
  * the LZMA SDK 9.20 with the settings Inno 5.5 and 5.6.2 use and with settings no Inno uses, zlib chunks, x86 CALL
  * filtered files, a chunk across a slice boundary, Inno's 2-byte LZMA2 trailers and odd gaps), each decoded, listed and
@@ -168,11 +168,11 @@ static void put_block(ptest_buf *b, const unsigned char *p, size_t n)
 /* where the entry counts are in the first setup block built last (for the structured damage) */
 static size_t g_counts_at;
 
-/* a setup data version as the tests write it: 550, 557, 562, 600, 610 or 630 (the others: as 5.6.2) */
+/* a setup data version as the tests write it: 550, 556, 557, 562, 600, 610 or 630 (the others: as 5.6.2) */
 static int sver_of(const char *id)
 {
     static const struct { const char *id; int v; } k[] = {
-        { "(5.5.0) (u)", 550 }, { "(5.5.7) (u)", 557 }, { "(5.6.2) (u)", 562 }, { "(6.0.0) (u)", 600 }, { "(6.1.0) (u)", 610 }, { "(6.3.0)", 630 },
+        { "(5.5.0) (u)", 550 }, { "(5.5.6) (u)", 556 }, { "(5.5.7) (u)", 557 }, { "(5.6.2) (u)", 562 }, { "(6.0.0) (u)", 600 }, { "(6.1.0) (u)", 610 }, { "(6.3.0)", 630 },
     };
     for (size_t i = 0; i < sizeof k / sizeof k[0]; i++) { const char *p = strstr(id, k[i].id); if (p && p[strlen(k[i].id)] == 0) return k[i].v; }
     return 562;
@@ -192,7 +192,7 @@ static void put_entry(ptest_buf *b, int k, size_t n) { for (int i = 0; i < k; i+
 /* The setup header's fields after the entry counts, as each version has them (innoextract's header.cpp): the Windows
  * version range, colors, the wizard (6.0), the password, disk space, modes, privileges, language detection, then the
  * compression, the architectures (1-byte sets until 6.3), the pages, the display size and the flags (a set of one bit
- * each: 46 in 5.5.0, 47 in 5.5.7, 45 in 5.6.2, 48 in 6.0 and 6.1, 49 in 6.3; 3-byte sets are 4). */
+ * each: 46 in 5.5.0 and 5.5.6, 47 in 5.5.7, 45 in 5.6.2, 48 in 6.0 and 6.1, 49 in 6.3; 3-byte sets are 4). */
 static void put_fixed(ptest_buf *h, int v, int comp)
 {
     put_junk(h, 20);                    /* the Windows version range */
@@ -209,7 +209,7 @@ static void put_fixed(ptest_buf *h, int v, int comp)
     if (v < 630) put_junk(h, 2);        /* the architectures allowed and installed in 64-bit mode */
     put_junk(h, 2);                     /* disable dir page, disable program group page */
     put_junk(h, 8);                     /* the uninstall display size */
-    const int nflags = v == 550 ? 46 : v == 557 ? 47 : v == 562 ? 45 : v < 630 ? 48 : 49;
+    const int nflags = v == 550 || v == 556 ? 46 : v == 557 ? 47 : v == 562 ? 45 : v < 630 ? 48 : 49;
     const int nb = (nflags + 7) / 8 == 3 ? 4 : (nflags + 7) / 8;
     put_junk(h, (size_t)nb);
 }
@@ -283,7 +283,7 @@ static void build(inst *I, const sfile *F, int nf, const sdata *Dt, int nd, int 
      * nonzero (and every fixed byte above 4, so a wrong compression byte is never a method) */
     const int v = sver_of(version);
     ptest_buf h1 = { 0 }, h2 = { 0 };
-    const int nstr = 31 + (v >= 557) + 2 * (v >= 562) + 2 * (v >= 630);
+    const int nstr = 31 + (v >= 556) + 2 * (v >= 562) + 2 * (v >= 630);
     for (int i = 0; i < nstr; i++) put_junk_str(&h1);
     uint32_t cnt[16] = { 1, 2, 1, 1, 1, 1, 1 };        /* languages, messages, permissions, types, components, tasks, folders */
     cnt[7] = (uint32_t)nf; cnt[8] = (uint32_t)nd;
@@ -565,7 +565,7 @@ static void test_synthetic(int sliced, int zlib)
  * other versions' strings: refused (never listed wrong) unless the two layouts are one (6.0.0 and 6.1.0). */
 static void test_versions(void)
 {
-    static const char *ids[] = { "Inno Setup Setup Data (5.5.0) (u)", "Inno Setup Setup Data (5.5.7) (u)", "Inno Setup Setup Data (5.6.2) (u)",
+    static const char *ids[] = { "Inno Setup Setup Data (5.5.0) (u)", "Inno Setup Setup Data (5.5.6) (u)", "Inno Setup Setup Data (5.5.7) (u)", "Inno Setup Setup Data (5.6.2) (u)",
                                  "Inno Setup Setup Data (6.0.0) (u)", "Inno Setup Setup Data (6.1.0) (u)", "Inno Setup Setup Data (6.3.0)" };
     const int nv = (int)(sizeof ids / sizeof ids[0]);
     sfile F[4] = { { "{app}\\readme.txt", 0 }, { "{app}\\bin\\game.exe", 1 }, { "{app}\\data\\a.dat", 2 }, { "{tmp}\\setup.dll", 3 } };
@@ -611,7 +611,7 @@ static void test_versions(void)
             free(I.exe.p); free(I.data.p);
         }
     }
-    fprintf(stderr, "versions: 5.5.0, 5.5.7, 5.6.2, 6.0.0, 6.1.0, 6.3.0 each read, in a setup program and in slices; each refused under the others' strings\n");
+    fprintf(stderr, "versions: 5.5.0, 5.5.6, 5.5.7, 5.6.2, 6.0.0, 6.1.0, 6.3.0 each read, in a setup program and in slices; each refused under the others' strings\n");
 }
 
 /* an encrypted 6.x data entry, and a compression byte above LZMA2: refused */
