@@ -49,12 +49,18 @@
  * DECODE reads each hunk, decodes it (refused unless its CRC-16 is the map's and, at the end, the logical data's SHA-1 is
  * the header's), encodes it again and compares (a difference makes it a fallback), writes its content, then the record.
  *
+ * FLAC hunks (flac, cdfl) are made again by flacx.h's libFLAC 1.5.0 decisions at chdman's level 8: a chdman whose libFLAC
+ * decided otherwise leaves them as fallbacks. A flac hunk is a byte-order letter ('L' or 'B', the smaller of the two
+ * encodings, 'L' on a tie) and the frames; a cdfl hunk is the sectors as big-endian samples (no parity stripped, block
+ * size 2352 samples or less), then the subcode deflated.
+ *
  * Not read by version 1 (refused): CHD versions 1 to 4, a CHD with a parent (a PARENT hunk needs the parent as a side
- * input), and a hunk of the codecs flac, cdfl (they wait on the FLAC decoder), zstd, cdzs or avhu (a header may name
- * them: chdman's CD default is cdlz, cdzl, cdfl; only the hunks' own codecs count). None of them is in the library.
+ * input), and a hunk of the codecs zstd, cdzs or avhu (a header may name codecs no hunk uses: chdman's CD default is
+ * cdlz, cdzl, cdfl; only the hunks' own codecs count). None of them is in the library.
  * Bounds: at most 8 M hunks of at most 4 MiB, a map of at most 256 MiB, 4096 metadata entries of at most 16 MiB each.
  */
 #include "cdecc.h"
+#include "flacx.h"
 #include "lzmadec.h"
 #include "lzmaenc.h"
 #include "mamehuff.h"
@@ -89,6 +95,8 @@ static const unsigned char TRAILER_MAGIC[8] = { 'V', 'G', 'C', 'H', 'D', 'R', '0
 #define C_HUFF TAG('h', 'u', 'f', 'f')
 #define C_CDZL TAG('c', 'd', 'z', 'l')
 #define C_CDLZ TAG('c', 'd', 'l', 'z')
+#define C_CDFL TAG('c', 'd', 'f', 'l')
+#define C_FLAC TAG('f', 'l', 'a', 'c')
 
 /* hunk kinds (the map's, after its pseudo-types are resolved), plus ABSENT: an uncompressed CHD's hunk number 0 */
 enum { H_CODEC0 = 0, H_NONE = 4, H_SELF = 5, H_PARENT = 6, H_ABSENT = 7 };
@@ -219,7 +227,7 @@ typedef struct chd {
 
 static void chd_free(chd *c) { free(c->hunk); c->hunk = NULL; }
 
-static int codec_known(uint32_t tag) { return tag == C_ZLIB || tag == C_LZMA || tag == C_HUFF || tag == C_CDZL || tag == C_CDLZ; }
+static int codec_known(uint32_t tag) { return tag == C_ZLIB || tag == C_LZMA || tag == C_HUFF || tag == C_FLAC || tag == C_CDZL || tag == C_CDLZ || tag == C_CDFL; }
 
 static void tag_str(uint32_t t, char *s)
 {
@@ -586,10 +594,11 @@ static int chd_recognise(const vg_reader *r)
 typedef struct settings { int fb; unsigned flavour; int kat_set; uint32_t kat; } settings;
 
 typedef struct codec {
-    z_stream zd, zi;
+    z_stream zd, zi;   /* (FLAC frames need no state: each frame is made from its block alone) */
     int zd_ok, zi_ok;
     uint8_t *buf;                     /* a hunk's sectors then subcode, taken apart */
     uint8_t *tmp;
+    int32_t *pcm;                     /* FLAC samples */
 } codec;
 
 static int codec_init(codec *k, uint32_t hunkbytes)
@@ -597,7 +606,8 @@ static int codec_init(codec *k, uint32_t hunkbytes)
     memset(k, 0, sizeof *k);
     k->buf = malloc(hunkbytes);
     k->tmp = malloc((size_t)hunkbytes + 64);
-    if (!k->buf || !k->tmp) return -1;
+    k->pcm = malloc(sizeof(int32_t) * ((size_t)hunkbytes / 2 + 2u * 65536u));
+    if (!k->buf || !k->tmp || !k->pcm) return -1;
     if (deflateInit2(&k->zd, Z_BEST_COMPRESSION, Z_DEFLATED, -MAX_WBITS, 8, Z_DEFAULT_STRATEGY) != Z_OK) return -1;
     k->zd_ok = 1;
     if (inflateInit2(&k->zi, -MAX_WBITS) != Z_OK) return -1;
@@ -611,20 +621,77 @@ static void codec_free(codec *k)
     if (k->zi_ok) inflateEnd(&k->zi);
     free(k->buf);
     free(k->tmp);
+    free(k->pcm);
     memset(k, 0, sizeof *k);
 }
 
 /* chdman's zlib compressor: one deflate(Z_FINISH) into srclen bytes; 0 when it does not fit */
-static uint32_t z_enc(codec *k, const uint8_t *src, uint32_t n, uint8_t *dst)
+static uint32_t z_enc_cap(codec *k, const uint8_t *src, uint32_t n, uint8_t *dst, uint32_t cap)
 {
     if (deflateReset(&k->zd) != Z_OK) return 0;
     k->zd.next_in = (Bytef *)src;
     k->zd.avail_in = n;
     k->zd.next_out = dst;
-    k->zd.avail_out = n;
+    k->zd.avail_out = cap;
     const int zr = deflate(&k->zd, Z_FINISH);
-    if (zr != Z_STREAM_END || k->zd.total_out >= n) return 0;
+    if (zr != Z_STREAM_END) return 0;
     return (uint32_t)k->zd.total_out;
+}
+static uint32_t z_enc(codec *k, const uint8_t *src, uint32_t n, uint8_t *dst)
+{
+    const uint32_t out = z_enc_cap(k, src, n, dst, n);
+    return out < n ? out : 0;
+}
+
+/* ---- FLAC (flacx.h): chdman's flac_encoder is libFLAC at level 8, 2 channels of 16 bits at 44100 Hz, the block size
+ * below, its metadata stripped: the frames alone, numbered from 0 in each hunk ---- */
+
+/* chd_flac_compressor::blocksize (flac) and chd_cd_flac_compressor::blocksize (cdfl) */
+static uint32_t flac_bs(uint32_t bytes) { uint32_t b = bytes / 4; while (b > 2048) b /= 2; return b; }
+static uint32_t cdfl_bs(uint32_t bytes) { uint32_t b = bytes / 4; while (b > SECTOR) b /= 2; return b; }
+
+/* the frames of n bytes of 16-bit stereo samples (big-endian when be) into dst[0, cap); their length, 0 when refused,
+ * or cap + 1 when they do not fit (chdman's buffer: it then refuses the codec) */
+static uint32_t flac_frames(const uint8_t *src, uint32_t n, int be, uint32_t bs, uint8_t *dst, uint32_t cap, int32_t *pcm)
+{
+    const FlacStepCfg cfg = { 8, bs, -1, -1, 2, 16, 44100 };
+    const uint32_t samples = n / 4;
+    for (uint32_t i = 0; i < samples * 2; ++i)
+        pcm[i] = be ? (int16_t)(src[2 * i] << 8 | src[2 * i + 1]) : (int16_t)(src[2 * i + 1] << 8 | src[2 * i]);
+    uint32_t at = 0;
+    for (uint32_t k = 0; k * bs < samples; ++k) {
+        const uint32_t m = samples - k * bs < bs ? samples - k * bs : bs;
+        uint8_t *f = NULL;
+        size_t fn = 0;
+        if (FlacStepFrame(&cfg, pcm + (size_t)k * bs * 2, m, k, &f, &fn)) return 0;
+        if (fn > cap - at) { free(f); return cap + 1; }
+        memcpy(dst + at, f, fn);
+        at += (uint32_t)fn;
+        free(f);
+    }
+    return at;
+}
+
+/* the frames at src[0, n) to `samples` stereo samples, written as 16-bit bytes (big-endian when be); the bytes they
+ * took, or 0 when they do not decode to exactly that */
+static uint32_t flac_unframes(const uint8_t *src, uint32_t n, uint32_t samples, int be, uint8_t *dst, int32_t *pcm)
+{
+    uint32_t at = 0, got = 0;
+    while (got < samples) {
+        FlacxFrame f;
+        if (flacx_decode_frame(src + at, n - at, 16, 44100, pcm, 2u * 65536u, &f) || f.channels != 2 || f.bps != 16 ||
+            f.blocksize > samples - got)
+            return 0;
+        for (uint32_t i = 0; i < f.blocksize * 2; ++i) {
+            const int32_t v = pcm[i];
+            uint8_t *q = dst + 2 * ((size_t)got * 2 + i);
+            if (be) { q[0] = (uint8_t)(v >> 8); q[1] = (uint8_t)v; }
+            else { q[0] = (uint8_t)v; q[1] = (uint8_t)(v >> 8); }
+        }
+        got += f.blocksize;
+        at += (uint32_t)f.bytes;
+    }
+    return at;
 }
 
 static int z_dec(codec *k, const uint8_t *src, uint32_t n, uint8_t *dst, uint32_t out)
@@ -673,6 +740,31 @@ static uint32_t hunk_encode(codec *k, uint32_t tag, const uint8_t *raw, uint32_t
     if (tag == C_ZLIB) return z_enc(k, raw, hb, dst);
     if (tag == C_LZMA) return lz_enc(raw, hb, dst, s->fb);
     if (tag == C_HUFF) { const size_t n = mh8_encode(raw, hb, dst, hb); return n < hb ? (uint32_t)n : 0; }
+    if (tag == C_FLAC) {
+        /* both byte orders; the smaller (little-endian on a tie), after its order's letter */
+        const uint32_t bs = flac_bs(hb);
+        const uint32_t le = flac_frames(raw, hb, 0, bs, dst + 1, hb - 1, k->pcm);
+        const uint32_t be = flac_frames(raw, hb, 1, bs, k->tmp, hb - 1, k->pcm);
+        if (!le || !be) return 0;
+        const uint32_t n = le < be ? le : be;
+        if (n + 1 >= hb) return 0;
+        dst[0] = 'L';
+        if (n != le) { dst[0] = 'B'; memcpy(dst + 1, k->tmp, n); }
+        return n + 1;
+    }
+    if (tag == C_CDFL) {
+        /* the sectors as big-endian samples (no parity stripped), then the subcode deflated after them */
+        const uint32_t frames = hb / FRAME, bn = frames * SECTOR;
+        for (uint32_t f = 0; f < frames; ++f) {
+            memcpy(k->buf + (size_t)f * SECTOR, raw + (size_t)f * FRAME, SECTOR);
+            memcpy(k->buf + (size_t)bn + (size_t)f * SUBCODE, raw + (size_t)f * FRAME + SECTOR, SUBCODE);
+        }
+        const uint32_t n = flac_frames(k->buf, bn, 1, cdfl_bs(bn), dst, hb, k->pcm);
+        if (!n || n >= hb) return 0;
+        const uint32_t sn = z_enc_cap(k, k->buf + bn, frames * SUBCODE, dst + n, hb - n);
+        if (!sn || n + sn >= hb) return 0;
+        return n + sn;
+    }
     /* the CD codecs */
     const uint32_t frames = hb / FRAME, cb = hb < 65536 ? 2 : 3, eb = (frames + 7) / 8, head = eb + cb;
     memset(dst, 0, head);
@@ -698,6 +790,20 @@ static int hunk_decode(codec *k, uint32_t tag, const uint8_t *src, uint32_t n, u
     if (tag == C_ZLIB) return z_dec(k, src, n, raw, hb);
     if (tag == C_LZMA) return lz_dec(src, n, raw, hb);
     if (tag == C_HUFF) return mh8_decode(src, n, raw, hb);
+    if (tag == C_FLAC) {
+        if (n < 1 || (src[0] != 'L' && src[0] != 'B')) return -1;
+        return flac_unframes(src + 1, n - 1, hb / 4, src[0] == 'B', raw, k->pcm) ? 0 : -1;
+    }
+    if (tag == C_CDFL) {
+        const uint32_t frames = hb / FRAME, bn = frames * SECTOR;
+        const uint32_t used = flac_unframes(src, n, bn / 4, 1, k->buf, k->pcm);
+        if (!used || z_dec(k, src + used, n - used, k->buf + bn, frames * SUBCODE)) return -1;
+        for (uint32_t f = 0; f < frames; ++f) {
+            memcpy(raw + (size_t)f * FRAME, k->buf + (size_t)f * SECTOR, SECTOR);
+            memcpy(raw + (size_t)f * FRAME + SECTOR, k->buf + (size_t)bn + (size_t)f * SUBCODE, SUBCODE);
+        }
+        return 0;
+    }
     const uint32_t frames = hb / FRAME, cb = hb < 65536 ? 2 : 3, eb = (frames + 7) / 8, head = eb + cb;
     if (n < head) return -1;
     const uint32_t bn = cb > 2 ? (uint32_t)src[eb] << 16 | (uint32_t)src[eb + 1] << 8 | src[eb + 2] : (uint32_t)src[eb] << 8 | src[eb + 1];
@@ -714,7 +820,7 @@ static int hunk_decode(codec *k, uint32_t tag, const uint8_t *src, uint32_t n, u
 }
 
 static int tag_is_cd(uint32_t tag) { return tag == C_CDZL || tag == C_CDLZ; }
-static int tag_uses_zlib(uint32_t tag) { return tag == C_ZLIB || tag == C_CDZL || tag == C_CDLZ; }
+static int tag_uses_zlib(uint32_t tag) { return tag == C_ZLIB || tag == C_CDZL || tag == C_CDLZ || tag == C_CDFL; }
 
 static const vgz_setting CHDMAN_ZLIB = { 9, 15, 8, 0, VGZ_FINISH, 0, 0, 0, VGZ_ENGINE_ZLIB };
 
@@ -1318,7 +1424,7 @@ static void chd_encoder_close(void *e) { enc_free(e); }
 
 const vg_plugin vg_plugin_chd = {
     VG_PLUGIN_ABI, "CHD", 1,
-    "MAME CHD v5 (cdlz, cdzl, lzma, zlib, huff hunks): CD tracks or the logical image",
+    "MAME CHD v5 (cdlz, cdzl, cdfl, lzma, zlib, huff, flac hunks): CD tracks or the logical image",
     chd_recognise, chd_list, chd_decode, chd_encoded_size, chd_encoder_open, chd_encode, chd_encoder_close,
     0, NULL, NULL, NULL, NULL,
 };

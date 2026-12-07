@@ -7,11 +7,15 @@
  * as exceptions). Members are the tracks' .bin bytes. Damaged CHDs (a hunk's byte, the map's CRC, the data's SHA-1) are
  * refused; random damage to CHDs and records never crashes, and a record whose group CRC lies is refused.
  *
+ * FLAC hunks (cdfl in the mixed CD, flac in the hard disk, one little- and one big-endian) are libFLAC level 8's
+ * frames as flacx.h makes them.
+ *
  * Extra arguments are real CHDs to round-trip too (read whole into memory: small ones only).
  */
 #include "psimple.h"
 
 #include "cdecc.h"
+#include "flacx.h"
 #include "lzmaenc.h"
 #include "mamehuff.h"
 
@@ -26,6 +30,7 @@ static const vg_plugin *P;
 #define C_CDZL TAG('c', 'd', 'z', 'l')
 #define C_CDLZ TAG('c', 'd', 'l', 'z')
 #define C_CDFL TAG('c', 'd', 'f', 'l')
+#define C_FLAC TAG('f', 'l', 'a', 'c')
 #define FRAME 2448u
 #define SECTOR 2352u
 
@@ -114,8 +119,57 @@ static uint32_t t_cd(uint32_t tag, const uint8_t *raw, uint32_t hb, uint8_t *d, 
     free(buf);
     return out;
 }
+/* libFLAC level 8 frames (flacx.h) of 16-bit stereo bytes, big- or little-endian */
+static uint32_t t_frames(const uint8_t *s, uint32_t n, int be, uint32_t bs, uint8_t *d)
+{
+    const FlacStepCfg cfg = { 8, bs, -1, -1, 2, 16, 44100 };
+    const uint32_t samples = n / 4;
+    int32_t *pcm = malloc(sizeof(int32_t) * samples * 2);
+    for (uint32_t i = 0; i < samples * 2; ++i) pcm[i] = be ? (int16_t)(s[2 * i] << 8 | s[2 * i + 1]) : (int16_t)(s[2 * i + 1] << 8 | s[2 * i]);
+    uint32_t at = 0;
+    for (uint32_t k = 0; k * bs < samples; ++k) {
+        uint8_t *f = NULL;
+        size_t fn = 0;
+        const uint32_t m = samples - k * bs < bs ? samples - k * bs : bs;
+        if (FlacStepFrame(&cfg, pcm + (size_t)k * bs * 2, m, k, &f, &fn)) { at = 0; break; }
+        memcpy(d + at, f, fn);
+        at += (uint32_t)fn;
+        free(f);
+    }
+    free(pcm);
+    return at;
+}
 static uint32_t t_encode(uint32_t tag, const uint8_t *raw, uint32_t hb, uint8_t *d, const how *w)
 {
+    if (tag == C_FLAC) {
+        uint32_t bs = hb / 4;
+        while (bs > 2048) bs /= 2;
+        uint8_t *b = malloc(hb * 2);
+        const uint32_t le = t_frames(raw, hb, 0, bs, d + 1), be = t_frames(raw, hb, 1, bs, b);
+        uint32_t n = le <= be ? le : be;
+        d[0] = 'L';
+        if (be < le) { d[0] = 'B'; memcpy(d + 1, b, be); }
+        free(b);
+        return n && n + 1 < hb ? n + 1 : 0;
+    }
+    if (tag == C_CDFL) {
+        const uint32_t frames = hb / FRAME, bn = frames * SECTOR;
+        uint8_t *b = malloc(hb);
+        for (uint32_t f = 0; f < frames; ++f) { memcpy(b + f * SECTOR, raw + f * FRAME, SECTOR); memcpy(b + bn + f * 96, raw + f * FRAME + SECTOR, 96); }
+        uint32_t bs = bn / 4;
+        while (bs > SECTOR) bs /= 2;
+        uint32_t n = t_frames(b, bn, 1, bs, d), out = 0;
+        if (n && n < hb) {
+            z_stream z;
+            memset(&z, 0, sizeof z);
+            deflateInit2(&z, 9, Z_DEFLATED, -15, 8, Z_DEFAULT_STRATEGY);
+            z.next_in = b + bn; z.avail_in = frames * 96; z.next_out = d + n; z.avail_out = hb - n;
+            if (deflate(&z, Z_FINISH) == Z_STREAM_END && n + z.total_out < hb) out = n + (uint32_t)z.total_out;
+            deflateEnd(&z);
+        }
+        free(b);
+        return out;
+    }
     if (tag == C_ZLIB) return t_zlib(raw, hb, d, w->zlevel);
     if (tag == C_LZMA) return t_lzma(raw, hb, d, w->fb);
     if (tag == C_HUFF) { size_t n = mh8_encode(raw, hb, d, hb); return n < hb ? (uint32_t)n : 0; }
@@ -218,6 +272,8 @@ static void write_map(ptest_buf *out, uint8_t *rawmap, uint32_t hunks)
     free(bits);
 }
 
+static int forced_none;   /* hunks a spec wanted compressed that their codec could not shrink */
+
 /* the CHD of a spec */
 static ptest_buf make_chd(const spec *s)
 {
@@ -257,7 +313,7 @@ static ptest_buf make_chd(const spec *s)
             how w = s->w;
             if ((int)k == s->odd_hunk) w.zlevel = 1;
             n = t_encode(s->comp[t], data, hb, comp, &w);
-            if (!n) t = T_NONE;
+            if (!n) { t = T_NONE; forced_none++; }
         }
         if (t == T_NONE) { memcpy(comp, data, hb); n = hb; }
         r[0] = (uint8_t)t;
@@ -403,7 +459,9 @@ static rstats cd_case(const char *label, const cdtrack *t, int nt, const how *w,
     spec s = { .hunkbytes = hb, .unitbytes = FRAME, .comp = { C_CDLZ, C_CDZL, C_CDFL, 0 }, .logical = L, .logical_n = ln,
                .nmeta = nt, .types = types, .w = *w, .odd_hunk = -1 };
     for (int i = 0; i < nt; ++i) { meta[i] = cht2(i + 1, &t[i]); s.metatag[i] = TAG('C', 'H', 'T', '2'); s.meta[i] = meta[i]; }
+    forced_none = 0;
     ptest_buf chd = make_chd(&s);
+    if (!pad_bytes) CHECK(forced_none == 0);
     listing l;
     char err[256] = "";
     CHECK(ps_recognise(P, chd.p, chd.n) == 1);
@@ -447,7 +505,8 @@ static void cases_cd(void)
 
     fprintf(stderr, "a CD of a Mode 2 track, an audio track and a track with subcode\n");
     const cdtrack mix[3] = { { "MODE2_RAW", 37, 0 }, { "AUDIO", 45, 0 }, { "MODE1_RAW", 22, 1 } };
-    cd_case("mixed", mix, 3, &chdman, NULL, 0, 0);
+    const int withfl[4] = { 0, 2, 1, 2 };     /* cdlz, cdfl, cdzl, cdfl in turn */
+    cd_case("mixed", mix, 3, &chdman, withfl, 0, 0);
 
     fprintf(stderr, "a CD from an older chdman (parity checked with the header as it is, no sync check)\n");
     const how old = { 64, 9, 0 };
@@ -486,13 +545,17 @@ static void case_hd(void)
     memcpy(L + 9 * hb, L + 2 * hb, hb);       /* hunk 9 = hunk 2, 10 = 2 again, 11 = 3 */
     memcpy(L + 10 * hb, L + 2 * hb, hb);
     memcpy(L + 11 * hb, L + 3 * hb, hb);
+    for (uint32_t i = 0; i < hb; i += 2) { const int16_t v = (int16_t)(9000 * ((i / 4) % 37) / 37 - 4000); L[13 * hb + i] = (uint8_t)v; L[13 * hb + i + 1] = (uint8_t)(v >> 8); }
+    for (uint32_t i = 0; i < hb; i += 2) { const int16_t v = (int16_t)(7000 * ((i / 4) % 23) / 23 - 3000); L[12 * hb + i] = (uint8_t)(v >> 8); L[12 * hb + i + 1] = (uint8_t)v; }
     memset(L + ln, 0, (size_t)(hb * hunks - ln));
-    const int types[14] = { 0, 1, 2, T_NONE, 0, 1, 2, T_NONE, 1, T_SELF, T_SELF, T_SELF, 0, 1 };
+    const int types[14] = { 0, 1, 2, T_NONE, 0, 1, 2, T_NONE, 1, T_SELF, T_SELF, T_SELF, 3, 3 };
     const uint32_t refs[14] = { 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 2, 3, 0, 0 };
-    spec s = { .hunkbytes = hb, .unitbytes = 512, .comp = { C_LZMA, C_ZLIB, C_HUFF, 0 }, .logical = L, .logical_n = ln,
+    spec s = { .hunkbytes = hb, .unitbytes = 512, .comp = { C_LZMA, C_ZLIB, C_HUFF, C_FLAC }, .logical = L, .logical_n = ln,
                .nmeta = 1, .metatag = { TAG('G', 'D', 'D', 'D') }, .meta = { "CYLS:7,HEADS:1,SECS:8,BPS:512" },
                .types = types, .refs = refs, .w = { 64, 9, 3 }, .odd_hunk = 5 };
+    forced_none = 0;
     ptest_buf chd = make_chd(&s);
+    CHECK(forced_none == 0);
     listing l;
     char err[256] = "";
     CHECK(ps_list(P, chd.p, chd.n, &l, err) == VG_OK);
