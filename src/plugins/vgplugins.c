@@ -97,6 +97,8 @@ extern const vg_plugin vg_plugin_bntx;
 extern const vg_plugin vg_plugin_cpk;
 extern const vg_plugin vg_plugin_yaz03;
 extern const vg_plugin vg_plugin_wwbank;
+extern const vg_plugin vg_plugin_hhar;
+extern const vg_plugin vg_plugin_xcompress;
 
 const vg_plugin *const vg_plugins[] = {
     &vg_plugin_afs,
@@ -139,6 +141,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_gcm,
     &vg_plugin_grp,
     &vg_plugin_gzip,
+    &vg_plugin_hhar,
     &vg_plugin_idpak,
     &vg_plugin_inno,
     &vg_plugin_innoexe,
@@ -184,6 +187,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_wad,
     &vg_plugin_wbfs,
     &vg_plugin_wwbank,
+    &vg_plugin_xcompress,
     &vg_plugin_xdvdfs,
     &vg_plugin_xz,
     &vg_plugin_yaz0,
