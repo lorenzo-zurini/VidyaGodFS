@@ -136,11 +136,11 @@ int main(int argc, char **argv)
         st = rec_stats(&r);
         CHECK(st.zfamily == 1 && st.adler_implied == 0);
         free(c.p); free(r.p); free(a.p);
-        /* level 0 (stored blocks): not the family's: the model's (a few bytes) */
+        /* level 0 (stored blocks): not the family's: 7-Zip's emulation makes stored blocks again (a few bytes) */
         a = make_dflt(d, 70000, 0, 0);
         CHECK(round_trip("dflt0", a.p, a.n, NULL, &c, &r, 50));
         st = rec_stats(&r);
-        CHECK(st.zmodel == 1 && st.ztokens == 0 && st.zfamily == 0);
+        CHECK(st.z7 == 1 && st.zmodel == 0 && st.ztokens == 0 && st.zfamily == 0);
         CHECK(r.n < 400);
         free(c.p); free(r.p); free(a.p);
         /* a damaged stream: RAW, the container still made again, the member zeros */

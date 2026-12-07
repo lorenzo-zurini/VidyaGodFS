@@ -320,7 +320,7 @@ static int do_decode(const ptest_buf *c, const ptest_buf *h, ptest_buf *content,
 }
 
 /* What a record says about its units, read here only to report: the kinds of its units. */
-typedef struct rstat { uint64_t chunks, family, tokens, model, index_n, first_family; } rstat;
+typedef struct rstat { uint64_t chunks, family, tokens, model, z7, index_n, first_family; } rstat;
 static int gv(const unsigned char *p, size_t n, size_t *i, uint64_t *v)
 {
     *v = 0;
@@ -356,6 +356,7 @@ static rstat record_stats(const vg_reader *rec)
             s.chunks++;
             if (kind == VGU_FAMILY) { if (!s.family) s.first_family = rat; s.family++; } else if (kind == VGU_TOKENS) s.tokens++;
             else if (kind == VGU_MODEL) s.model++;
+            else if (kind == VGU_7Z) s.z7++;
             rat += rn;
         }
         rat += tail;
@@ -502,7 +503,8 @@ static void basic_sets(void)
         snprintf(label, sizeof label, "synthetic %s", vn);
         rstat st = run_set(label, &S, 1, 1, &l, &content);
         CHECK(st.family >= 20);
-        CHECK(st.model >= 4);       /* stored-blocks.bin (3 chunks) and fixed.bin (3 chunks): not zlib's, the model's */
+        CHECK(st.model + st.z7 >= 4);   /* stored-blocks.bin (3 chunks) and fixed.bin (3 chunks): not zlib's; the model's, or
+                                         * 7-Zip's emulation's (d7z.h) where it makes them for less */
         if (content.p) {
             check_member(label, &l, &content, "readme.txt", text_src, 5000);
             check_member(label, &l, &content, "Data/text.bin", text_src, TEXT_N);

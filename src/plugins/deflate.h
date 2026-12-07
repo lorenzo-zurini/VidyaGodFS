@@ -138,14 +138,15 @@ int vgd_cursor_read(vgd_cursor *c, uint64_t off, void *buf, size_t n, char *err,
  *                  zlib, the stream's sizes and a CRC-32 of every 256 KiB of it), then the tail.
  *   3  VGU_MODEL   any other stream: a model's parameters and the coded corrections to its predictions (dmodel.h: a few
  *                  per cent of the stream where its tokens took about half), then the tail.
+ *   4  VGU_7Z      a stream 7-Zip's Deflate encoder made (d7z.h: its emulation and a few corrections), then the tail.
  *
  * So token units and family units sit side by side in one record, and a later kind can join them. Decode tries the
  * family first when it is given a search (zfamily.h), and falls back to tokens when no setting gives the stream bit for
- * bit; then the model (dmodel.h), and tokens only when the model is not made (a stream past its limits, or one it does not
- * code smaller than tokens). Builds before kind 3 refuse a record that has one (vgu_check). The container keeps, per
+ * bit; then 7-Zip's emulation (d7z.h, a stream without history), then the model (dmodel.h), and tokens only when the model is not made (a stream past its limits, or one it does not
+ * code smaller than tokens). Builds before kind 3 (or 4) refuse a record that has one (vgu_check). The container keeps, per
  * unit, where its record bytes are, its range's size and its stream's size (the tail is the difference), and a token
  * unit's checkpoints. */
-enum { VGU_TOKENS = 1, VGU_FAMILY = 2, VGU_MODEL = 3 };
+enum { VGU_TOKENS = 1, VGU_FAMILY = 2, VGU_MODEL = 3, VGU_7Z = 4 };
 
 typedef struct vgz_search vgz_search;   /* zfamily.h */
 

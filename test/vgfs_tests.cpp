@@ -39,6 +39,7 @@
 #include "plugins/zsengine.h"
 #include "lzmaenc.h"
 #include "plugins/bz2x.h"
+#include "d7z.h"
 #include "flacx.h"
 #include <cmath>
 #include <chrono>
@@ -10577,3 +10578,48 @@ TEST(archives_branch_plugins_list_and_code_through_the_host) {
     CHECK(Ms.size() == 2 && Ms[0].path == "0000" && Ms[1].path == "0001" && Ms[1].extents.size() == 1 && Ms[1].extents[0].at == 164 && Ms[1].size == 7);
 }
 
+
+// ==========================================================================
+// 7-Zip's Deflate encoder emulated (src/plugins/d7z.c, deflate.h's unit kind 4; its own tests: test/plugins/test_d7z.c)
+// through the host: a .gz holding the stream 7-Zip made of a generated input (made here from a known body, checked by
+// its FNV-1a against 7-Zip's), decoded by GZIP 1: its unit is kind 4, its record a few bytes, and CodedSource makes the
+// file again bit for bit at any range.
+// ==========================================================================
+namespace {
+std::vector<uint8_t> D7Gen() {   // test_d7z.c's input 0
+    std::vector<uint8_t> D(41000);
+    uint64_t S = 0x1234567ull;
+    static const char *const W[] = { "the ", "hunter ", "must ", "hunt ", "blood ", "moon ", "yharnam ", "beast ", "\n", "of ",
+                                     "church ", "old ", "ones ", "dream ", "insight ", "echoes " };
+    size_t I = 0;
+    while (I < D.size()) {
+        S ^= S << 13; S ^= S >> 7; S ^= S << 17;
+        const unsigned R = unsigned(S % 100);
+        if (R < 70) { const char *X = W[(S >> 20) & 15]; for (size_t J = 0; X[J] && I < D.size(); J++) D[I++] = uint8_t(X[J]); }
+        else if (R < 85 && I > 300) { const size_t From = I - 1 - size_t((S >> 24) % (I < 30000 ? I - 1 : 30000)), L = 3 + (S >> 40) % 60; for (size_t J = 0; J < L && I < D.size(); J++, I++) D[I] = D[From + J]; }
+        else { char B[16]; const int BL = snprintf(B, sizeof B, "%d ", int((S >> 30) % 100000)); for (int J = 0; J < BL && I < D.size(); J++) D[I++] = uint8_t(B[J]); }
+    }
+    return D;
+}
+} // namespace
+
+TEST(seven_zip_deflate_through_the_host) {
+    const std::vector<uint8_t> D = D7Gen();
+    static const char Hex[] = "012020a8c002a23d0106a8c002bc2103f208090de91307b9018503050a";
+    std::vector<uint8_t> Body;
+    for (size_t I = 0; Hex[I]; I += 2) Body.push_back(uint8_t(std::stoi(std::string(Hex + I, 2), nullptr, 16)));
+    std::vector<uint8_t> Stream(7842);
+    char E[256] = "";
+    CHECK(d7z_build(Body.data(), Body.size(), D.data(), D.size(), Stream.data(), Stream.size(), E, sizeof E) == VG_OK);
+    uint64_t H = 0xcbf29ce484222325ull;
+    for (uint8_t C : Stream) { H ^= C; H *= 0x100000001b3ull; }
+    CHECK_EQ(H, 0x72d572fc90eccdfaull);   // 7-Zip 26.06's stream ("-mx=9 -mfb=32 -mpass=1")
+    std::vector<uint8_t> Gz = { 0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 2, 3 };
+    Gz.insert(Gz.end(), Stream.begin(), Stream.end());
+    const uint32_t Crc = uint32_t(crc32(0, D.data(), uInt(D.size()))), Sz = uint32_t(D.size());
+    for (int I = 0; I < 4; I++) Gz.push_back(uint8_t(Crc >> (8 * I)));
+    for (int I = 0; I < 4; I++) Gz.push_back(uint8_t(Sz >> (8 * I)));
+    NxCoded X = NxRound("GZIP", 1, Gz);
+    CHECK(X.Ok && X.C == D && X.R.size() < 200);
+    std::cerr << "  7-Zip's deflate in a .gz: " << Gz.size() << " bytes, record " << X.R.size() << "\n";
+}

@@ -94,6 +94,7 @@ typedef struct vgs_stats {
     uint64_t zmodel, deflate_model;   /* zlib and deflate pieces whose stream is a model unit (dmodel.h) */
     uint64_t yaz0_model;        /* Yaz0 pieces whose ops are the LZ model's body (lzmodel.h) */
     uint64_t yaz0_nx;           /* Yaz0 pieces Nintendo's Wii U / Switch encoder makes again (yaz0nx.h): no ops */
+    uint64_t z7;                /* zlib and deflate pieces whose stream is 7-Zip's (d7z.h, deflate.h's unit kind 4) */
     uint64_t gaps_raw;          /* gaps kept raw in the record (past VGS_LIT_MAX) */
     uint64_t adler_implied;     /* zlib pieces whose Adler-32 costs nothing */
     int verified_whole;         /* decode made the whole container again and compared it */

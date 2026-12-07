@@ -11,6 +11,7 @@
 #include "deflate.h"
 #include "zfamily.h"
 #include "dmodel.h"
+#include "d7z.h"
 
 #include <stdarg.h>
 #include <stdio.h>
@@ -1002,6 +1003,33 @@ int vgu_decode(const vgu_decode_args *a, vgu_decode_result *res, char *err, size
         content_done = f.content_written;
         want = f.produced;
         free(f.crc);
+        /* 7-Zip's Deflate encoder, emulated: its streams from their content and a few corrections */
+        if (!a->nhistory) {
+            d7z_made z;
+            char why[160] = "";
+            int zr = d7z_make(a, &z, why, sizeof why);
+            if (zr < 0) { seterr(err, errlen, "deflate: out of memory"); return VG_ERR; }
+            if (zr == 1) {
+                unsigned char k = VGU_7Z;
+                int ok = (!content_done || z.produced == want) && z.used <= a->n;
+                if (!ok) seterr(err, errlen, "deflate: the stream inflated to two different sizes");
+                else if (a->record->write(a->record->ctx, &k, 1) != VG_OK || a->record->write(a->record->ctx, z.body, z.nbody) != VG_OK) {
+                    ok = 0; seterr(err, errlen, "deflate: the record cannot be written");
+                } else if (!content_done && z.produced && a->content->write(a->content->ctx, z.content, (size_t)z.produced) != VG_OK) {
+                    ok = 0; seterr(err, errlen, "deflate: the content cannot be written");
+                }
+                uint64_t nb = z.nbody;
+                free(z.body);
+                free(z.content);
+                if (!ok) return VG_ERR;
+                if (put_tail(a, z.used, err, errlen) != VG_OK) return VG_ERR;
+                res->used = z.used;
+                res->produced = z.produced;
+                res->record_end = a->record_at + 1 + nb + (a->n - z.used);
+                res->kind = VGU_7Z;
+                return VG_OK;
+            }
+        }
         /* the model: any stream, from its content and the corrections to its predictions */
         vgm_made m;
         r = vgm_make(a, vgz_search_memory(a->search), &m, err, errlen);   /* (out of memory: tokens, which need little) */
@@ -1048,6 +1076,7 @@ struct vgu_cursor {
     vgd_cursor *tok;
     vgz_cursor *fam;
     vgm_cursor *mod;                /* made at the first model unit */
+    d7z_cursor *z7;                 /* made at the first 7-Zip unit */
     const vg_reader *content, *record;
     vgu_unit u;
     int kind;                       /* the open unit's, 0: none */
@@ -1074,6 +1103,7 @@ void vgu_cursor_free(vgu_cursor *c)
     vgd_cursor_free(c->tok);
     vgz_cursor_free(c->fam);
     vgm_cursor_free(c->mod);
+    d7z_cursor_free(c->z7);
     free(c);
 }
 
@@ -1085,6 +1115,7 @@ int vgu_check(vgu_cursor *c, const vg_reader *record, uint64_t rec_at, uint64_t 
     }
     if (k == VGU_TOKENS) return VG_OK;
     if (k == VGU_MODEL) return vgm_check(record, rec_at + 1, rec_end, err, errlen);
+    if (k == VGU_7Z) return d7z_check(record, rec_at + 1, rec_end, err, errlen);
     if (k != VGU_FAMILY) { seterr(err, errlen, "deflate: a unit of kind %u, which this build does not know", k); return VG_ERR; }
     vgz_setting s;
     uint32_t kat;
@@ -1137,6 +1168,11 @@ int vgu_cursor_open(vgu_cursor *c, const vg_reader *content, const vg_reader *re
         if (vgm_cursor_open(c->mod, content, u->content_at, u->content_n, u->hist_n, record, u->rec_at + 1, c->body_end, u->used,
                             err, errlen) != VG_OK)
             return VG_ERR;
+    } else if (k == VGU_7Z) {
+        if (u->hist_n) { seterr(err, errlen, "deflate: a 7-Zip unit with history"); return VG_ERR; }
+        if (!c->z7 && !(c->z7 = d7z_cursor_new())) { seterr(err, errlen, "deflate: out of memory"); return VG_ERR; }
+        if (d7z_cursor_open(c->z7, content, u->content_at, u->content_n, record, u->rec_at + 1, c->body_end, u->used, err, errlen) != VG_OK)
+            return VG_ERR;
     } else {
         seterr(err, errlen, "deflate: a unit of kind %u, which this build does not know", k); return VG_ERR;
     }
@@ -1160,6 +1196,8 @@ int vgu_cursor_read(vgu_cursor *c, uint64_t off, void *buf, size_t n, char *err,
                 if (vgz_cursor_read(c->fam, off, o, k, err, errlen) != VG_OK) return VG_ERR;
             } else if (c->kind == VGU_MODEL) {
                 if (vgm_cursor_read(c->mod, off, o, k, err, errlen) != VG_OK) return VG_ERR;
+            } else if (c->kind == VGU_7Z) {
+                if (d7z_cursor_read(c->z7, off, o, k, err, errlen) != VG_OK) return VG_ERR;
             } else {
                 /* the last checkpoint whose first byte is at or before off */
                 size_t lo = 0, hi = c->ncp;
