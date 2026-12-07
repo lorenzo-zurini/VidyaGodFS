@@ -101,6 +101,7 @@ extern const vg_plugin vg_plugin_mpq;
 extern const vg_plugin vg_plugin_nrg;
 extern const vg_plugin vg_plugin_chm;
 extern const vg_plugin vg_plugin_romfs;
+extern const vg_plugin vg_plugin_zipseq;
 extern const vg_plugin vg_plugin_zstd;
 extern const vg_plugin vg_plugin_zstddict;
 extern const vg_plugin vg_plugin_bfres;
@@ -225,6 +226,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_yaz03,
     &vg_plugin_zip,
     &vg_plugin_zip2,
+    &vg_plugin_zipseq,
     &vg_plugin_zstd,
     &vg_plugin_zstddict,
     NULL

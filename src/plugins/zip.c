@@ -11,7 +11,8 @@
  * in archive, content and record, and its checkpoints); then a 48-byte trailer that says where the index is.
  *
  * Rules a listing follows, so that every archive lists the same way everywhere:
- *   - Refused: encryption (flag bits 0 or 6), any method but 0 and 8, archives on more than one disk, a stored member
+ *   - Refused: encryption (flag bits 0 or 6), any method but 0 and 8, archives on more than one disk (an entry's
+ *     disk may be 1 when the end record says the archive is one disk, as Netscape's installers write), a stored member
  *     whose two sizes differ, deflated members whose data ranges overlap (unless they are the very same range), a
  *     declared size deflate cannot reach (more than 1032 times the compressed size, plus 258), and names longer than
  *     VG_MAX_PATH bytes once made into paths. A whole archive is refused, never a member: the ABI has no way to list a
@@ -453,7 +454,9 @@ static int zparse(zarc *z, const vg_reader *r, htab *taken, char *err, size_t er
             if (local == 0xFFFFFFFFu) { local = rd64(x); x += 8; }
             edisk = 0;
         }
-        if (edisk != 0) { seterr(err, errlen, "zip: archives on more than one disk are refused"); goto done; }
+        /* (the end record says the archive is one disk; Netscape's installer builder wrote 1, the number of that disk
+         * counted from 1, as every entry's disk) */
+        if (edisk > 1) { seterr(err, errlen, "zip: archives on more than one disk are refused"); goto done; }
         if (local > r->size - shift || cache_read(&cc, local + shift, b, 30) != VG_OK || rd32(b) != 0x04034b50) {
             seterr(err, errlen, "zip: member %llu has no local header where the directory says", (unsigned long long)i); goto done;
         }

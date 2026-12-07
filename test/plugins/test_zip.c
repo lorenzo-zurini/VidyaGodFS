@@ -1043,6 +1043,26 @@ static void suite(void)
     }
 }
 
+/* an entry whose disk is 1 in an archive of one disk (Netscape's installers write it): read; a disk of 2 is refused */
+static void case_disk1(void)
+{
+    unsigned char *t = malloc(4000);
+    for (int i = 0; i < 4000; ++i) t[i] = (unsigned char)"netscape "[i % 9];
+    zspec e[1] = { { "_setup.lib", 0, 0, 0, 0, 0, t, 4000, 4000, -1, 0, 0 } };
+    ptest_buf z = mkzip(e, 1, 0, 0);
+    const unsigned char *q = z.p + z.n - 6;
+    uint32_t cd = (uint32_t)q[0] | (uint32_t)q[1] << 8 | (uint32_t)q[2] << 16 | (uint32_t)q[3] << 24;
+    z.p[cd + 34] = 1;
+    ptest_buf c, r;
+    CHECK(round_trip("disk 1", z.p, z.n, &c, &r, 20));
+    free(c.p); free(r.p);
+    z.p[cd + 34] = 2;
+    char err[256] = "";
+    CHECK(do_decode(z.p, z.n, &c, &r, err) == VG_ERR && strstr(err, "more than one disk"));
+    free(c.p); free(r.p);
+    free(z.p); free(t);
+}
+
 /* recognition: a zip's structure, not an end record found by chance (FTEQCC's progs.dat ends in an empty one) */
 static void case_recognition(void)
 {
@@ -1096,6 +1116,7 @@ int main(int argc, char **argv)
         if (!P) return PTEST_DONE();
         fprintf(stderr, "ZIP %u\n", V);
         case_recognition();
+        case_disk1();
         suite();
     }
     V = 2;
