@@ -4,6 +4,7 @@
 #include "arcnames.h"
 #include "deflate.h"
 #include "lzmodel.h"
+#include "yaz0nx.h"
 #include "zfamily.h"
 
 #include <zlib.h>
@@ -18,7 +19,8 @@
 #define F_GAPRAW 32u
 #define F_YFAM 64u
 #define F_YMOD 128u   /* a Yaz0 stream's ops as the LZ model's body (vgs_decode_m with lzmodel set) */
-#define F_ALL 255u
+#define F_YNX 256u   /* a Yaz0 stream Nintendo's Wii U / Switch encoder makes again (yaz0nx.h; vgs_decode_m, lzmodel bit 1) */
+#define F_ALL 511u
 #define INDEX_MAX (512ull << 20)
 #define CP_FIELDS 7
 
@@ -440,10 +442,11 @@ static int load_layout(const char *magic, const char *who, const vg_reader *reco
         } else if (kind == VGS_DEFLATE) {
             if (q->used == 0 || q->used > q->n || q->unit_n == 0) { bad = 1; break; }
         } else if (kind == VGS_YAZ0) {
-            if (q->used < 16 || q->used > q->n || q->unit_n > q->used - 16 || ((q->flags & F_YFAM) && q->unit_n)) { bad = 1; break; }
+            if (q->used < 16 || q->used > q->n || q->unit_n > q->used - 16 || ((q->flags & (F_YFAM | F_YNX)) && q->unit_n)) { bad = 1; break; }
         }
         if ((q->flags & F_YFAM) && kind != VGS_YAZ0) { bad = 1; break; }
         if ((q->flags & F_YMOD) && (kind != VGS_YAZ0 || (q->flags & F_YFAM) || q->unit_n < 8)) { bad = 1; break; }
+        if ((q->flags & F_YNX) && (kind != VGS_YAZ0 || (q->flags & (F_YFAM | F_YMOD)))) { bad = 1; break; }
         if (kind == VGS_ZLIB || kind == VGS_DEFLATE) {
             if (iv(ix, n, &i, &ncp) || ncp > (ix_n - i) / CP_FIELDS) { bad = 1; break; }
             for (uint64_t c = 0; c < ncp * CP_FIELDS; ++c) { uint64_t v; if (iv(ix, n, &i, &v)) { bad = 1; break; } }
@@ -605,7 +608,7 @@ static int piece_read(senc *e, uint64_t i, uint64_t off, unsigned char *o, size_
             e->yz_piece = UINT64_MAX;
             free(e->yz);
             e->yz = NULL;
-            unsigned char *hdr_ops = malloc((size_t)(16 + q->unit_n)), *d = malloc(dec ? (size_t)dec : 1), *s = malloc((size_t)q->used);
+            unsigned char *hdr_ops = malloc((size_t)(16 + q->unit_n)), *d = malloc(dec ? (size_t)dec : 1), *s = malloc((size_t)q->used + 1);
             int ok = hdr_ops && d && s && rd(e->record, q->body_at, hdr_ops, (size_t)(16 + q->unit_n)) == VG_OK &&
                      rd(e->content, q->content_at, d, (size_t)dec) == VG_OK;
             if (ok && (q->flags & F_YMOD)) {
@@ -614,7 +617,8 @@ static int piece_read(senc *e, uint64_t i, uint64_t off, unsigned char *o, size_
                      lzm_build(e->lzx, LZM_YAZ0, hdr_ops + 16, (size_t)q->unit_n, d, 0, dec, s, (size_t)q->used, why, sizeof why) == 0 &&
                      memcmp(s, hdr_ops, 16) == 0;
             } else if (ok) {
-                ok = (q->flags & F_YFAM) ? yaz0_nintendo(hdr_ops, d, (size_t)dec, s, (size_t)q->used, NULL) == q->used
+                ok = (q->flags & F_YNX)    ? yaz0nx_encode(hdr_ops, d, (size_t)dec, s, (size_t)q->used, NULL) == q->used
+                   : (q->flags & F_YFAM) ? yaz0_nintendo(hdr_ops, d, (size_t)dec, s, (size_t)q->used + 1, NULL) == q->used
                                          : vgs_yaz0_rebuild(hdr_ops, hdr_ops + 16, (size_t)q->unit_n, d, (size_t)dec, s, (size_t)q->used) == VG_OK;
             }
             free(hdr_ops);
@@ -935,7 +939,7 @@ int vgs_decode_m(const vg_reader *c, const vgs_plan *plan, const char *magic, co
             } else kind = VGS_RAW;
         } else if (kind == VGS_YAZ0) {
             size_t n = (size_t)q->n, dn = (size_t)q->dn, opsn = 0, u = 0;
-            unsigned char *s2 = realloc(ysrc, n), *d2 = realloc(ydst, dn ? dn : 1), *o2 = realloc(yops, n), *r2 = realloc(yre, n);
+            unsigned char *s2 = realloc(ysrc, n + 1), *d2 = realloc(ydst, dn ? dn : 1), *o2 = realloc(yops, n), *r2 = realloc(yre, n + 1);
             if (s2) ysrc = s2;
             if (d2) ydst = d2;
             if (o2) yops = o2;
@@ -944,7 +948,10 @@ int vgs_decode_m(const vg_reader *c, const vgs_plan *plan, const char *magic, co
             if (rd(c, q->at, ysrc, n) != VG_OK) { seterr(err, errlen, "%s: the container does not read", who); goto done; }
             int ok = n >= 16 && be32(ysrc + 4) == dn && vgs_yaz0_decode(ysrc, n, ydst, dn, yops, &opsn, &u) == VG_OK &&
                      vgs_yaz0_rebuild(ysrc, yops, opsn, ydst, dn, yre, u) == VG_OK && memcmp(yre, ysrc, u) == 0;
-            if (ok && yaz0_nintendo(ysrc, ydst, dn, yre, u, ysrc) == u) { flags |= F_YFAM; opsn = 0; st.yaz0_family++; }
+            /* (yaz0_nintendo wants room for a 3-byte match even where a 2-byte one ends the stream: versions that read
+             * flag 256 give it that byte, so a stream ending so is the family's too; earlier ones decide as they did) */
+            if (ok && yaz0_nintendo(ysrc, ydst, dn, yre, (lzmodel & 2) ? u + 1 : u, ysrc) == u) { flags |= F_YFAM; opsn = 0; st.yaz0_family++; }
+            else if (ok && (lzmodel & 2) && yaz0nx_encode(ysrc, ydst, dn, yre, u, ysrc) == u) { flags |= F_YNX; opsn = 0; st.yaz0_nx++; }
             if (ok && lzmodel && opsn) {
                 /* the model's body in the ops' place when it makes the stream again in fewer bytes (its ops: the
                  * header then these) */
@@ -1259,7 +1266,7 @@ int vgs_record_stats(const char *magic, const vg_reader *record, vgs_stats *st, 
         case VGS_DEFLATE:
             if (k == VGU_FAMILY) st->deflate_family++; else if (k == VGU_MODEL) st->deflate_model++; else st->deflate_tokens++;
             break;
-        case VGS_YAZ0: st->yaz0++; if (q->flags & F_YFAM) st->yaz0_family++; if (q->flags & F_YMOD) st->yaz0_model++; break;
+        case VGS_YAZ0: st->yaz0++; if (q->flags & F_YFAM) st->yaz0_family++; if (q->flags & F_YMOD) st->yaz0_model++; if (q->flags & F_YNX) st->yaz0_nx++; break;
         default: st->raw++; break;
         }
         if (kind != VGS_RAW && kind != VGS_STORED && q->pad) st->padded++;

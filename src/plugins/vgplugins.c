@@ -91,11 +91,16 @@ extern const vg_plugin vg_plugin_chm;
 extern const vg_plugin vg_plugin_romfs;
 extern const vg_plugin vg_plugin_zstd;
 extern const vg_plugin vg_plugin_zstddict;
+extern const vg_plugin vg_plugin_bfres;
+extern const vg_plugin vg_plugin_bntx;
+extern const vg_plugin vg_plugin_cpk;
+extern const vg_plugin vg_plugin_yaz03;
 
 const vg_plugin *const vg_plugins[] = {
     &vg_plugin_afs,
     &vg_plugin_akpk,
     &vg_plugin_arxpak,
+    &vg_plugin_bfres,
     &vg_plugin_bifc,
     &vg_plugin_biff,
     &vg_plugin_biffkey,
@@ -103,6 +108,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_big2,
     &vg_plugin_bigc,
     &vg_plugin_bnd,
+    &vg_plugin_bntx,
     &vg_plugin_bsa,
     &vg_plugin_bxf,
     &vg_plugin_bzip2,
@@ -116,6 +122,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_chm,
     &vg_plugin_chromepak,
     &vg_plugin_cmbig,
+    &vg_plugin_cpk,
     &vg_plugin_cso,
     &vg_plugin_dcx,
     &vg_plugin_dgo,
@@ -177,6 +184,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_xz,
     &vg_plugin_yaz0,
     &vg_plugin_yaz02,
+    &vg_plugin_yaz03,
     &vg_plugin_zip,
     &vg_plugin_zip2,
     &vg_plugin_zstd,

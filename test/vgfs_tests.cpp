@@ -4561,6 +4561,182 @@ TEST(esp_plugin_lists_records_and_codes_plugin_files_through_the_host) {
     CHECK(Got[0][RefrPath] != Got[1][RefrPath] && Got[1][RefrPath].substr(24) == Refr2);
 }
 
+#include "yaz0nx.h"
+
+// ==========================================================================
+// Nintendo's Switch resources and CRI packs through the host (src/plugins/bfres.c, cpk.c, yaz0nx.c; their own tests:
+// test/plugins/test_bfres.c, test_cpk.c, test_yaz0.c): a BNTX of two textures embedded in a BFRES beside a shader archive
+// and its buffers, the BFRES Yaz0-compressed by Nintendo's Wii U / Switch encoder (yaz0nx.h) as Breath of the Wild's
+// ".sbfres" are. YAZ0 3 keeps that stream as no ops at all (its record a trailer and an index), YAZ0 2 as the LZ model's
+// body; BFRES lists the BNTX, the shader archive and the buffers; BNTX lists the textures; a CRI pack lists its files.
+// CodedSource makes each container again bit for bit from content + record.
+// ==========================================================================
+namespace {
+void NxPut(std::vector<uint8_t> &B, size_t At, uint64_t V, int N) { for (int I = 0; I < N; ++I) B[At + size_t(I)] = uint8_t(V >> (8 * I)); }
+void NxW(std::vector<uint8_t> &B, uint64_t V, int N) { for (int I = 0; I < N; ++I) B.push_back(uint8_t(V >> (8 * I))); }
+void NxPad(std::vector<uint8_t> &B, size_t To) { while (B.size() % To) B.push_back(0); }
+size_t NxStr(std::vector<uint8_t> &B, const std::string &S) { NxPad(B, 2); size_t At = B.size(); NxW(B, S.size(), 2); B.insert(B.end(), S.begin(), S.end()); B.push_back(0); return At; }
+std::vector<uint8_t> NxHead(const char *Magic, uint32_t Ver) {
+    std::vector<uint8_t> B(Magic, Magic + 8);
+    NxW(B, Ver, 4); B.push_back(0xFF); B.push_back(0xFE); B.push_back(0x0C); B.push_back(0x40);
+    B.resize(32, 0);
+    return B;
+}
+std::vector<uint8_t> NxBntx(const std::vector<std::pair<std::string, std::string>> &T) {
+    std::vector<uint8_t> B = NxHead("BNTX\0\0\0\0", 0x40000);
+    B.insert(B.end(), { 'N', 'X', ' ', ' ' }); NxW(B, T.size(), 4);
+    NxW(B, 0x60, 8); size_t FBrtd = B.size(); NxW(B, 0, 8); NxW(B, 0, 8); NxW(B, 0, 4);
+    B.resize(0x60, 0); B.resize(0x60 + 8 * T.size(), 0);
+    std::vector<size_t> Ti;
+    for (size_t I = 0; I < T.size(); ++I) {
+        NxPad(B, 8); Ti.push_back(B.size()); NxPut(B, 0x60 + 8 * I, B.size(), 8);
+        B.insert(B.end(), { 'B', 'R', 'T', 'I' }); B.resize(B.size() + 0x9C, 0);
+        NxPut(B, Ti[I] + 0x16, 1, 2); NxPut(B, Ti[I] + 0x50, T[I].second.size(), 4);
+    }
+    for (size_t I = 0; I < T.size(); ++I) NxPut(B, Ti[I] + 0x60, NxStr(B, T[I].first), 8);
+    std::vector<size_t> Ptr;
+    for (size_t I = 0; I < T.size(); ++I) { NxPad(B, 8); Ptr.push_back(B.size()); NxPut(B, Ti[I] + 0x70, B.size(), 8); NxW(B, 0, 8); }
+    NxPad(B, 0x1000); B.resize(B.size() + 0xF0, 0);
+    NxPut(B, FBrtd, B.size(), 8);
+    B.insert(B.end(), { 'B', 'R', 'T', 'D' }); B.resize(B.size() + 12, 0);
+    for (size_t I = 0; I < T.size(); ++I) { NxPad(B, 0x200); NxPut(B, Ptr[I], B.size(), 8); B.insert(B.end(), T[I].second.begin(), T[I].second.end()); }
+    NxPad(B, 0x1000); NxPut(B, 0x18, B.size(), 4); B.insert(B.end(), { '_', 'R', 'L', 'T' }); B.resize(B.size() + 0x3C, 0);
+    NxPut(B, 0x1C, B.size(), 4);
+    return B;
+}
+std::vector<uint8_t> NxBfres(const std::vector<std::pair<std::string, std::vector<uint8_t>>> &Ext, const std::string &Buffers) {
+    std::vector<uint8_t> B = NxHead("FRES    ", 0x50003);
+    B.resize(0xD0, 0);
+    NxPut(B, 0x20, NxStr(B, "Model"), 8);
+    std::vector<size_t> Names;
+    for (auto &E : Ext) Names.push_back(NxStr(B, E.first));
+    NxPad(B, 8); NxPut(B, 0xA0, B.size(), 8);
+    B.insert(B.end(), { '_', 'D', 'I', 'C' }); NxW(B, Ext.size(), 4); NxW(B, 0xFFFFFFFFu, 4); NxW(B, 0, 4); NxW(B, 0, 8);
+    for (size_t I = 0; I < Ext.size(); ++I) { NxW(B, I, 4); NxW(B, 0, 4); NxW(B, Names[I], 8); }
+    NxPut(B, 0x98, B.size(), 8);
+    size_t Arr = B.size(); B.resize(B.size() + 16 * Ext.size(), 0);
+    NxPut(B, 0xC8, Ext.size(), 2);
+    NxPad(B, 8); size_t Bi = B.size(); NxPut(B, 0x90, Bi, 8); NxW(B, 0x22, 4); NxW(B, Buffers.size(), 4); NxW(B, 0, 8);
+    NxPad(B, 0x1000); NxPut(B, Bi + 8, B.size(), 8); B.insert(B.end(), Buffers.begin(), Buffers.end());
+    for (size_t I = 0; I < Ext.size(); ++I) {
+        NxPad(B, 0x1000); NxPut(B, Arr + 16 * I, B.size(), 8); NxPut(B, Arr + 16 * I + 8, Ext[I].second.size(), 4);
+        B.insert(B.end(), Ext[I].second.begin(), Ext[I].second.end());
+    }
+    NxPad(B, 0x1000); NxPut(B, 0x18, B.size(), 4); B.insert(B.end(), { '_', 'R', 'L', 'T' }); B.resize(B.size() + 0x2C, 0);
+    NxPut(B, 0x1C, B.size(), 4);
+    return B;
+}
+// decode through the host's calls, then CodedSource makes the container again; the content, record and member list
+struct NxCoded { std::vector<uint8_t> C, R; std::vector<plugins::Member> Ms; bool Ok = false; };
+NxCoded NxRound(const char *Name, uint32_t V, const std::vector<uint8_t> &F) {
+    NxCoded X;
+    const vg_plugin *P = plugins::Find(Name, V);
+    CHECK(P != nullptr);
+    if (!P) return X;
+    vg_reader Rd = PcReader(F);
+    CHECK(P->recognise(&Rd) == 1);
+    std::string Err;
+    MemByteSource FSrc(F);
+    CHECK(plugins::List(*P, FSrc, X.Ms, Err));
+    PcW Cw, Rw; vg_writer CW{ &Cw, PcW::Put }, RW{ &Rw, PcW::Put };
+    char E[512] = "";
+    CHECK(P->decode(&Rd, &CW, &RW, E, sizeof E) == VG_OK);
+    if (*E) std::cerr << "  " << Name << ": " << E << "\n";
+    X.C = Cw.B; X.R = Rw.B;
+    auto Out = plugins::CodedSource(*P, std::make_shared<MemByteSource>(Cw.B), std::make_shared<MemByteSource>(Rw.B), Err);
+    CHECK(Out != nullptr);
+    if (!Out) { std::cerr << "  " << Name << ": " << Err << "\n"; return X; }
+    CHECK_EQ(Out->size(), uint64_t(F.size()));
+    std::vector<uint8_t> Got(F.size());
+    bool Ok = true;
+    for (size_t At = 0; At < F.size() && Ok; At += 3001) Ok = Out->preadAll(Got.data() + At, std::min<size_t>(3001, F.size() - At), At);
+    CHECK(Ok && Got == F);
+    X.Ok = Ok && Got == F;
+    return X;
+}
+const plugins::Member *NxFind(const std::vector<plugins::Member> &Ms, const std::string &P) {
+    for (auto &M : Ms) if (M.path == P) return &M;
+    return nullptr;
+}
+} // namespace
+
+TEST(nintendo_and_cri_containers_through_the_host) {
+    std::mt19937 R(77);
+    auto Text = [&](size_t N) { static const char *const W[] = { "link ", "hyrule ", "korok ", "seed ", "\n" }; std::string S; while (S.size() < N) S += W[R() % 5]; S.resize(N); return S; };
+    auto Noise = [&](size_t N) { std::string S(N, 0); for (auto &C : S) C = char(R()); return S; };
+    const std::string Alb = Text(0x4000), Nrm = Noise(0x2000), Buf = Text(0x1800), Sha = Text(0x3000);
+    const std::vector<uint8_t> Bntx = NxBntx({ { "Obj_Alb", Alb }, { "Obj_Nrm", Nrm } });
+    const std::vector<uint8_t> Bfres = NxBfres({ { "Turbo_UBER.bfsha", std::vector<uint8_t>(Sha.begin(), Sha.end()) }, { "textures.bntx", Bntx } }, Buf);
+    // the .sbfres: Nintendo's encoder's Yaz0
+    std::vector<uint8_t> Hdr = { 'Y', 'a', 'z', '0', uint8_t(Bfres.size() >> 24), uint8_t(Bfres.size() >> 16), uint8_t(Bfres.size() >> 8), uint8_t(Bfres.size()), 0, 0, 0, 0, 0, 0, 0, 0 };
+    std::vector<uint8_t> Sb(Bfres.size() + Bfres.size() / 8 + 64);
+    const size_t SbN = yaz0nx_encode(Hdr.data(), Bfres.data(), Bfres.size(), Sb.data(), Sb.size(), nullptr);
+    CHECK(SbN != SIZE_MAX && SbN < Bfres.size());
+    Sb.resize(SbN);
+    NxCoded Y3 = NxRound("YAZ0", 3, Sb), Y2 = NxRound("YAZ0", 2, Sb);
+    CHECK(Y3.Ok && Y2.Ok && Y3.C == Bfres && Y3.R.size() < 200 && Y3.R.size() < Y2.R.size());
+    vgs_stats St;
+    {
+        MemByteSource RS(Y3.R);
+        vg_reader RR{ &RS, Y3.R.size(), [](void *C, uint64_t At, void *B, size_t N) { return static_cast<MemByteSource *>(C)->preadAll(B, N, At) ? VG_OK : VG_ERR; } };
+        char E[256];
+        CHECK(vgs_record_stats("VGYAZ03", &RR, &St, E, sizeof E) == VG_OK && St.yaz0_nx == 1);
+    }
+    std::cerr << "  YAZ0 of a BFRES (Nintendo's encoder): " << Sb.size() << " bytes, record " << Y3.R.size() << " (version 3), " << Y2.R.size() << " (version 2)\n";
+    // the BFRES: its external files and buffers; the BNTX member: its textures
+    NxCoded Bf = NxRound("BFRES", 1, Y3.C);
+    CHECK(Bf.Ok && Bf.Ms.size() == 3);
+    const plugins::Member *Tm = NxFind(Bf.Ms, "textures.bntx");
+    CHECK(Tm && NxFind(Bf.Ms, "Turbo_UBER.bfsha") && NxFind(Bf.Ms, "buffers"));
+    CHECK(Bf.R.size() < 1200);
+    NxCoded Bn = NxRound("BNTX", 1, Bntx);
+    CHECK(Bn.Ok && Bn.Ms.size() == 2 && NxFind(Bn.Ms, "Obj_Alb") && NxFind(Bn.Ms, "Obj_Nrm") && Bn.C.size() == Alb.size() + Nrm.size());
+    CHECK(Bn.C.size() >= Alb.size() && std::memcmp(Bn.C.data(), Alb.data(), Alb.size()) == 0);
+    // a CRI pack: "CPK ", a header table, a TOC of two files (both @UTF, big-endian)
+    auto Utf = [](const std::vector<std::pair<std::string, uint8_t>> &Cols, const std::vector<std::vector<uint64_t>> &Rows, std::vector<std::string> Strs) {
+        // strings: 0 "<NULL>", then the table's name, then the columns', then Strs (string cells name them by index + 2 + ncols)
+        std::vector<uint8_t> S;
+        std::vector<uint32_t> So;
+        auto AddS = [&](const std::string &X) { So.push_back(uint32_t(S.size())); S.insert(S.end(), X.begin(), X.end()); S.push_back(0); };
+        AddS("<NULL>"); AddS("T");
+        for (auto &C : Cols) AddS(C.first);
+        for (auto &X : Strs) AddS(X);
+        auto Be = [](std::vector<uint8_t> &B, uint64_t V, int N) { for (int I = N - 1; I >= 0; --I) B.push_back(uint8_t(V >> (8 * I))); };
+        std::vector<uint8_t> Cl, Rw;
+        size_t RowLen = 0;
+        for (size_t I = 0; I < Cols.size(); ++I) { Cl.push_back(Cols[I].second); Be(Cl, So[2 + I], 4); RowLen += (Cols[I].second & 0xF) == 0xA || (Cols[I].second & 0xF) == 4 ? 4 : 8; }
+        for (auto &Row : Rows)
+            for (size_t I = 0; I < Cols.size(); ++I) {
+                const uint8_t Ty = Cols[I].second & 0xF;
+                if (Ty == 0xA) Be(Rw, So[2 + Cols.size() + Row[I]], 4); else Be(Rw, Row[I], Ty == 4 ? 4 : 8);
+            }
+        std::vector<uint8_t> T = { '@', 'U', 'T', 'F', 0, 0, 0, 0 };
+        const size_t RowsAt = 24 + Cl.size(), StrAt = RowsAt + Rw.size();
+        Be(T, 1, 2); Be(T, RowsAt, 2); Be(T, StrAt, 4); Be(T, StrAt + S.size(), 4); Be(T, So[1], 4);
+        Be(T, Cols.size(), 2); Be(T, RowLen, 2); Be(T, Rows.size(), 4);
+        T.insert(T.end(), Cl.begin(), Cl.end()); T.insert(T.end(), Rw.begin(), Rw.end()); T.insert(T.end(), S.begin(), S.end());
+        while (T.size() % 8) T.push_back(0);
+        const size_t Sz = T.size() - 8;
+        T[4] = uint8_t(Sz >> 24); T[5] = uint8_t(Sz >> 16); T[6] = uint8_t(Sz >> 8); T[7] = uint8_t(Sz);
+        return T;
+    };
+    const std::string A1 = Noise(5000), A2 = Text(777);
+    const size_t Content = 2048, TocAt = Content + 5120 + 777 + 3;   // (the TOC 8-aligned after the data)
+    std::vector<uint8_t> Toc = Utf({ { "DirName", 0x5A }, { "FileName", 0x5A }, { "FileSize", 0x54 }, { "ExtractSize", 0x54 }, { "FileOffset", 0x56 } },
+                                   { { 0, 1, A1.size(), A1.size(), 0 }, { 0, 2, A2.size(), A2.size(), 5120 } }, { "Synth", "a.aax", "b.aax" });
+    std::vector<uint8_t> Hd = Utf({ { "ContentOffset", 0x56 }, { "TocOffset", 0x56 }, { "Files", 0x54 } }, { { Content, TocAt, 2 } }, {});
+    std::vector<uint8_t> Cpk = { 'C', 'P', 'K', ' ', 0xFF, 0, 0, 0, uint8_t(Hd.size()), uint8_t(Hd.size() >> 8), 0, 0, 0, 0, 0, 0 };
+    Cpk.insert(Cpk.end(), Hd.begin(), Hd.end());
+    Cpk.resize(Content, 0);
+    Cpk.insert(Cpk.end(), A1.begin(), A1.end()); Cpk.resize(Content + 5120, 0);
+    Cpk.insert(Cpk.end(), A2.begin(), A2.end()); Cpk.resize(TocAt, 0);
+    Cpk.insert(Cpk.end(), { 'T', 'O', 'C', ' ', 0xFF, 0, 0, 0, uint8_t(Toc.size()), uint8_t(Toc.size() >> 8), 0, 0, 0, 0, 0, 0 });
+    Cpk.insert(Cpk.end(), Toc.begin(), Toc.end());
+    NxCoded Ck = NxRound("CPK", 1, Cpk);
+    CHECK(Ck.Ok && Ck.Ms.size() == 3 && NxFind(Ck.Ms, "Synth/a.aax") && NxFind(Ck.Ms, "Synth/b.aax"));
+    CHECK(Ck.C.size() == A1.size() + A2.size() && std::memcmp(Ck.C.data(), A1.data(), A1.size()) == 0);
+}
+
 // KEEP-subtree durability: MODIFYING a file that exists only in a LOWER layer, under an rw-passthrough
 // subtree, must copy up INTO the passthrough source (durable) — not the ephemeral writelayer. This was
 // the "seeded config never persists the game's changes" hole: creates went durable, edits vanished.

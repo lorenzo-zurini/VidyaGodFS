@@ -245,10 +245,10 @@ static void real_file(const char *path, const char *side_path)
     vgs_stats st = rec_stats(&record);
     double mb = f.n / 1048576.0;
     printf("REAL %s | %s | %zu bytes | %zu files | pieces %llu: stored %llu, zlib fam %llu model %llu tok %llu, deflate fam %llu model %llu tok %llu, "
-           "yaz0 %llu (family %llu), RAW %llu, padded %llu | record %zu (%.4f%%) | decode %.1f MB/s, rebuild %.1f MB/s\n",
+           "yaz0 %llu (family %llu, nx %llu, model %llu), RAW %llu, padded %llu | record %zu (%.4f%%) | decode %.1f MB/s, rebuild %.1f MB/s\n",
            same ? "EXACT" : "DIFFERS", path, f.n, files, (unsigned long long)st.pieces, (unsigned long long)st.stored,
            (unsigned long long)st.zfamily, (unsigned long long)st.zmodel, (unsigned long long)st.ztokens, (unsigned long long)st.deflate_family,
-           (unsigned long long)st.deflate_model, (unsigned long long)st.deflate_tokens, (unsigned long long)st.yaz0, (unsigned long long)st.yaz0_family, (unsigned long long)st.raw,
+           (unsigned long long)st.deflate_model, (unsigned long long)st.deflate_tokens, (unsigned long long)st.yaz0, (unsigned long long)st.yaz0_family, (unsigned long long)st.yaz0_nx, (unsigned long long)st.yaz0_model, (unsigned long long)st.raw,
            (unsigned long long)st.padded, record.n, f.n ? 100.0 * record.n / f.n : 0.0, mb / (t1 - t0 + 1e-9),
            mb / (t3 - t2 + 1e-9));
     fflush(stdout);

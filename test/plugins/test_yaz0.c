@@ -7,6 +7,9 @@
  * Extra arguments are real Yaz0 files to round-trip too (read only), their numbers printed.
  */
 #include "pconsole.h"
+#include "yaz0nx.h"
+
+#define NX_KNOWN_ANSWER 0x09b84c163992d91aull  /* yaz0nx over nx_streams' input */
 
 /* a greedy Yaz0 encoder: the longest match in the last 4096 bytes (at least 3), else a literal */
 static ptest_buf yaz0_make(const unsigned char *d, size_t n, uint32_t align, int literals_only)
@@ -109,6 +112,70 @@ static unsigned char *sample(size_t n, int seed)
     return d;
 }
 
+/* Nintendo's Wii U / Switch encoder (yaz0nx.h) over a fixed input of 300 KiB (words, repeats far and near, noise,
+ * runs: every window slide, lazy match and chain limit): its stream's FNV-1a is a known answer (the encoder that made
+ * Breath of the Wild's and Mario Kart 8 Deluxe's streams again bit for bit); version 3 keeps such a stream as no ops,
+ * versions 1 and 2 never do; a stream one flag bit away is not the encoder's (version 3 keeps it by the model). */
+static void nx_streams(void)
+{
+    size_t n = 300 * 1024;
+    unsigned char *d = malloc(n);
+    uint64_t s = 12345;
+    static const char *const w[] = { "korok ", "seed ", "hyrule ", "castle ", "\r\n", "link ", "zelda ", "ganon " };
+    for (size_t i = 0; i < n;) {
+        s ^= s << 13; s ^= s >> 7; s ^= s << 17;
+        unsigned k = (unsigned)(s % 100);
+        if (k < 60) { const char *x = w[s >> 40 & 7]; for (size_t j = 0; x[j] && i < n; ++j) d[i++] = (unsigned char)x[j]; }
+        else if (k < 75 && i > 5000) { size_t from = i - 1 - (size_t)((s >> 20) % 4200), L = 3 + (s >> 33) % 300; for (size_t j = 0; j < L && i < n; ++j, ++i) d[i] = d[from + j]; }
+        else if (k < 80) { size_t L = (s >> 30) % 600; for (size_t j = 0; j < L && i < n; ++j) d[i++] = 0; }
+        else if (k < 90 && i > 70000) { size_t from = i - 1 - (size_t)((s >> 20) % 4095), L = 25 + (s >> 33) % 20; for (size_t j = 0; j < L && i < n; ++j, ++i) d[i] = d[from + j]; }
+        else if (k < 97) { size_t L = 1 + (s >> 30) % 40; for (size_t j = 0; j < L && i < n; ++j) { s ^= s << 13; s ^= s >> 7; s ^= s << 17; d[i++] = (unsigned char)("ab\0"[s % 3]); } }
+        else d[i++] = (unsigned char)(s >> 50);
+    }
+    {   /* runs of one byte, a tail after the farthest: a chain longer than a good match's quarter of max_chain */
+        size_t at = n - 4000;
+        for (int k = 0; k < 40; ++k) d[at++] = 'a';
+        for (int k = 0; k < 60; ++k) d[at++] = (unsigned char)(0x80 + k);
+        while (at < n - 300) {
+            for (int k = 0; k < 35; ++k) d[at++] = 'a';
+            s ^= s << 13; s ^= s >> 7; s ^= s << 17;
+            d[at++] = (unsigned char)(s | 1);
+        }
+        for (int k = 0; k < 40; ++k) d[at++] = 'a';
+        for (int k = 0; k < 60; ++k) d[at++] = (unsigned char)(0x80 + k);
+        while (at < n) d[at++] = 'q';
+    }
+    unsigned char hdr[16] = { 'Y', 'a', 'z', '0', (unsigned char)(n >> 24), (unsigned char)(n >> 16), (unsigned char)(n >> 8), (unsigned char)n };
+    size_t cap = n + n / 8 + 64;
+    unsigned char *o = malloc(cap);
+    size_t m = yaz0nx_encode(hdr, d, n, o, cap, NULL);
+    CHECK(m != SIZE_MAX && m < n);
+    uint64_t h = 0xcbf29ce484222325ull;
+    for (size_t i = 0; i < m && m != SIZE_MAX; ++i) { h ^= o[i]; h *= 0x100000001b3ull; }
+    fprintf(stderr, "  yaz0nx: %zu bytes, FNV-1a %016llx\n", m, (unsigned long long)h);
+    CHECK(h == NX_KNOWN_ANSWER);
+    /* with expect: the same length, stops at a byte that differs */
+    unsigned char *o2 = malloc(cap);
+    CHECK(yaz0nx_encode(hdr, d, n, o2, m, o) == m);
+    o[m / 2] ^= 1;
+    CHECK(yaz0nx_encode(hdr, d, n, o2, m, o) == SIZE_MAX);
+    o[m / 2] ^= 1;
+    CHECK(yaz0nx_encode(hdr, d, n, o2, m - 1, NULL) == SIZE_MAX);   /* no room */
+    for (uint32_t v = 1; v <= 3; ++v) {
+        ptest_buf c, r;
+        P = vg_plugin_find("YAZ0", v);
+        PMAGIC = v == 1 ? "VGYAZ01" : v == 2 ? "VGYAZ02" : "VGYAZ03";
+        CHECK(P != NULL && round_trip(v == 3 ? "nx v3" : "nx v1/v2", o, m, NULL, &c, &r, 60));
+        vgs_stats st = rec_stats(&r);
+        CHECK(st.yaz0 == 1 && st.yaz0_nx == (v == 3) && c.n == n && memcmp(c.p, d, n) == 0);
+        if (v == 3) { CHECK(r.n < 200); damaged_records(o, m, &c, &r, NULL); }
+        free(c.p); free(r.p);
+    }
+    free(o2);
+    free(o);
+    free(d);
+}
+
 int main(int argc, char **argv)
 {
     P = vg_plugin_find("YAZ0", 1);
@@ -175,6 +242,15 @@ int main(int argc, char **argv)
             vg_reader rr2 = ptest_reader(&rm, r2.p, r2.n);
             CHECK(enc_size(&cr, &rr2, NULL, err) == UINT64_MAX);
             free(c2.p); free(r2.p);
+            /* version 3: not Nintendo's encoder's stream: kept by the model as version 2 keeps it */
+            P = vg_plugin_find("YAZ0", 3);
+            PMAGIC = "VGYAZ03";
+            CHECK(P != NULL && round_trip("greedy v3", a.p, a.n, NULL, &c2, &r2, 100));
+            vgs_stats s3 = rec_stats(&r2);
+            CHECK(s3.yaz0 == 1 && s3.yaz0_model == 1 && s3.yaz0_nx == 0 && s3.yaz0_family == 0);
+            free(c2.p); free(r2.p);
+            P = P1;
+            PMAGIC = "VGYAZ01";
         }
         free_listing(&l); free(c.p); free(r.p); free(a.p);
     }
@@ -249,6 +325,9 @@ int main(int argc, char **argv)
         free(a.p);
     }
     free(d);
+    nx_streams();
+    if (getenv("YAZ0_REAL_V2")) { P = vg_plugin_find("YAZ0", 2); PMAGIC = "VGYAZ02"; }   /* real files by version 2 */
+    else { P = vg_plugin_find("YAZ0", 3); PMAGIC = "VGYAZ03"; }                         /* else by version 3 */
     real_files(argc, argv);
     return PTEST_DONE();
 }

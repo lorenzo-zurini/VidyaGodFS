@@ -15,6 +15,10 @@
  * decoded bytes does not guess; Nintendo's Switch encoder's streams cost a few percent of the file) when it is clearly
  * smaller than them. Version 1 is unchanged.
  *
+ * VERSION 3 (magic "VGYAZ03\0") keeps no ops at all for a stream Nintendo's Wii U / Switch encoder makes again
+ * (yaz0nx.h: zlib's lazy matcher sending Yaz0; Breath of the Wild's and Mario Kart 8 Deluxe's), else as version 2.
+ * Versions 1 and 2 are unchanged.
+ *
  * MEMBER: one file, "data", the decoded bytes. Recognised: "Yaz0", a decoded size of at most VGS_PIECE_MAX, a file of
  * at least 16 bytes. A stream that does not decode is kept RAW (zeros as its content).
  */
@@ -22,6 +26,7 @@
 
 static const char MAGIC[8] = { 'V', 'G', 'Y', 'A', 'Z', '0', '1', 0 };
 static const char MAGIC2[8] = { 'V', 'G', 'Y', 'A', 'Z', '0', '2', 0 };
+static const char MAGIC3[8] = { 'V', 'G', 'Y', 'A', 'Z', '0', '3', 0 };
 #define WHO "yaz0"
 
 static int parse(const vg_reader *c, vgs_parse *P, char *err, size_t errlen)
@@ -45,12 +50,22 @@ static int yaz0_recognise(const vg_reader *c)
 
 VGS_PLUGIN_CALLS(yaz0, parse, MAGIC, WHO, VGARC_FLAT)
 VGS_ENCODERS(yaz02, MAGIC2, WHO)
+VGS_ENCODERS(yaz03, MAGIC3, WHO)
 
 static int yaz02_decode(const vg_reader *c, vg_writer *content, vg_writer *record, char *err, size_t errlen)
 {
     vgs_parse P;
     if (parse(c, &P, err, errlen) != VG_OK) return VG_ERR;
     int rc = vgs_decode_parsed_m(c, &P, MAGIC2, WHO, 1, content, record, NULL, err, errlen);
+    vgs_parse_free(&P);
+    return rc;
+}
+
+static int yaz03_decode(const vg_reader *c, vg_writer *content, vg_writer *record, char *err, size_t errlen)
+{
+    vgs_parse P;
+    if (parse(c, &P, err, errlen) != VG_OK) return VG_ERR;
+    int rc = vgs_decode_parsed_m(c, &P, MAGIC3, WHO, 3, content, record, NULL, err, errlen);
     vgs_parse_free(&P);
     return rc;
 }
@@ -66,5 +81,13 @@ const vg_plugin vg_plugin_yaz02 = {
     VG_PLUGIN_ABI, "YAZ0", 2,
     "Nintendo Yaz0 (.szs, .sbfres, …): the decoded file, the stream kept by the LZ model (else its matches)",
     yaz0_recognise, yaz0_list, yaz02_decode, yaz02_encoded_size, yaz02_encoder_open, vgs_encode, vgs_encoder_close,
+    0, NULL, NULL, NULL, NULL   /* no side inputs */
+};
+
+const vg_plugin vg_plugin_yaz03 = {
+    VG_PLUGIN_ABI, "YAZ0", 3,
+    "Nintendo Yaz0 (.szs, .sbfres, …): the decoded file; a stream Nintendo's Wii U / Switch encoder makes again costs "
+    "nothing, any other is kept by the LZ model (else its matches)",
+    yaz0_recognise, yaz0_list, yaz03_decode, yaz03_encoded_size, yaz03_encoder_open, vgs_encode, vgs_encoder_close,
     0, NULL, NULL, NULL, NULL   /* no side inputs */
 };
