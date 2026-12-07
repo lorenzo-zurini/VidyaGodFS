@@ -31,6 +31,7 @@ extern const vg_plugin vg_plugin_iso9660;
 extern const vg_plugin vg_plugin_iso9660v2;
 extern const vg_plugin vg_plugin_iso9660v3;
 extern const vg_plugin vg_plugin_iso9660v4;
+extern const vg_plugin vg_plugin_sh3arc;
 extern const vg_plugin vg_plugin_unityfs;
 extern const vg_plugin vg_plugin_unitysf;
 extern const vg_plugin vg_plugin_ozlb;
@@ -169,6 +170,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_romfs,
     &vg_plugin_sarc,
     &vg_plugin_sga,
+    &vg_plugin_sh3arc,
     &vg_plugin_tar,
     &vg_plugin_tentonspak,
     &vg_plugin_tpf,
