@@ -10679,3 +10679,41 @@ TEST(a_data_less_inno_setup_program_through_the_host) {
     NxCoded X = NxRound("INNOEXE", 1, A);
     CHECK(X.Ok && X.Ms.empty() && X.C.empty() && X.R.size() == A.size() + 32);
 }
+
+// ==========================================================================
+// BioShock's bulk content through the host (src/plugins/blk.c; its own tests: test/plugins/test_blk.c): a .blk of two
+// objects at 32 KiB boundaries and its Catalog.bdc (two files: the other one ends elsewhere) as the side input; BLK
+// lists each object as "<package>/<name>", a range of the container, and refuses the .blk without a catalog file that
+// ends where it does.
+// ==========================================================================
+TEST(bioshock_bulk_content_listed_through_its_catalog) {
+    const vg_plugin *P = plugins::Find("BLK", 1);
+    CHECK(P != nullptr && P->nsides == 1);
+    if (!P) return;
+    std::vector<uint8_t> C;
+    auto U8 = [&](unsigned V) { C.push_back(uint8_t(V)); };
+    auto U32 = [&](uint32_t V) { for (int I = 0; I < 4; ++I) U8(V >> (8 * I)); };
+    auto Str = [&](const std::string &S) { U8(unsigned(S.size() + 1)); for (char Ch : S) { U8(uint8_t(Ch)); U8(0); } U8(0); U8(0); };
+    auto Obj = [&](const std::string &N, const std::string &Pk, uint32_t At, uint32_t Sz) { Str(N); Str(Pk); U32(0); U32(At); U32(Sz); U32(Sz); U32(7); };
+    U8(0); for (int I = 0; I < 12; ++I) U8(0); U8(2);
+    for (int I = 0; I < 8; ++I) U8(0);
+    Str("1-medicalLevel.blk"); U8(1); Obj("other", "Gen", 32768, 999);
+    for (int I = 0; I < 8; ++I) U8(0);
+    Str("2-subbayLevel.blk"); U8(2); Obj("glass_condensation", "Gen_Glass", 32768, 40000); Obj("Loadroom_Door_Diffuse", "Gen_Architecture", 98304, 5000);
+    std::vector<uint8_t> B(98304 + 5000, 0);
+    for (size_t I = 0; I < 40000; ++I) B[32768 + I] = uint8_t(1 + I % 250);
+    for (size_t I = 0; I < 5000; ++I) B[98304 + I] = uint8_t(2 + I % 199);
+    vg_reader Rd = PcReader(B);
+    CHECK(P->recognise(&Rd) == 1);
+    MemByteSource Src(B);
+    std::vector<plugins::Member> Ms; std::string Err;
+    CHECK(plugins::List(*P, Src, Ms, Err, { std::make_shared<MemByteSource>(C) }));
+    if (!Err.empty()) std::cerr << "  blk: " << Err << "\n";
+    const plugins::Member *G = NxFind(Ms, "Gen_Glass/glass_condensation"), *D = NxFind(Ms, "Gen_Architecture/Loadroom_Door_Diffuse");
+    CHECK(G && G->where == VG_IN_CONTAINER && G->size == 40000 && G->extents.size() == 1 && G->extents[0].at == 32768);
+    CHECK(D && D->size == 5000 && D->extents.size() == 1 && D->extents[0].at == 98304);
+    std::vector<uint8_t> Short(B.begin(), B.end() - 1);
+    MemByteSource SrcS(Short);
+    Ms.clear();
+    CHECK(!plugins::List(*P, SrcS, Ms, Err, { std::make_shared<MemByteSource>(C) }));
+}

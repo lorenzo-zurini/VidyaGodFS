@@ -99,6 +99,7 @@ extern const vg_plugin vg_plugin_zstd;
 extern const vg_plugin vg_plugin_zstddict;
 extern const vg_plugin vg_plugin_bfres;
 extern const vg_plugin vg_plugin_bntx;
+extern const vg_plugin vg_plugin_blk;
 extern const vg_plugin vg_plugin_cpk;
 extern const vg_plugin vg_plugin_yaz03;
 extern const vg_plugin vg_plugin_wwbank;
@@ -118,6 +119,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_big,
     &vg_plugin_big2,
     &vg_plugin_bigc,
+    &vg_plugin_blk,
     &vg_plugin_bnd,
     &vg_plugin_bntx,
     &vg_plugin_bsa,
