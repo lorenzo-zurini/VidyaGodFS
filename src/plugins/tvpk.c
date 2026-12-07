@@ -7,7 +7,11 @@
  * directory holds its name's length, its name (no NUL; '/' separates folders), its data's offset and size.
  *
  * MEMBERS: every file, by its name as a path. Duplicates get "~2", … Recognised: a footer whose directory fits between
- * its offset and the footer exactly.
+ * its offset and the footer exactly, and that directory read whole (in pieces, however big): every name of printable
+ * bytes and no '\', every file's data inside the data before the directory, the entries ending exactly at the footer, and
+ * the files covering the data (at most a quarter of it unclaimed, and none for a pack whose directory is all it holds).
+ * The footer alone (9 bytes any file may end with) never claims a file: Silent Hill 2's and Halo's maps, Unity objects
+ * and FSB samples did before the directory was always read (12-02).
  */
 #include "vgsegplug.h"
 
@@ -59,15 +63,46 @@ static int parse(const vg_reader *c, vgs_parse *P, char *err, size_t errlen)
     return VG_OK;
 }
 
+/* the directory read in pieces of at most 1 MiB and checked as the comment at the top says: 1 when it is one */
+static int dir_checked(const vg_reader *c, uint64_t count, uint64_t dir, uint64_t dirn)
+{
+    enum { WIN = 1u << 20, ENT_MAX = 4 + VG_MAX_PATH + 8 };
+    unsigned char *w = malloc(WIN + ENT_MAX);
+    if (!w) return 0;
+    uint64_t at = 0, have = 0, base = 0, covered = 0;   /* w holds directory bytes [base, base + have) */
+    int ok = 1;
+    for (uint64_t k = 0; k < count && ok; ++k) {
+        if (at - base + ENT_MAX > have && base + have < dirn) {   /* refill: keep the rest, read up to WIN more */
+            uint64_t keep = base + have - at;
+            memmove(w, w + (at - base), (size_t)keep);
+            base = at;
+            uint64_t more = dirn - (base + keep);
+            if (more > WIN) more = WIN;
+            if (rd(c, dir + base + keep, w + keep, (size_t)more) != VG_OK) { ok = 0; break; }
+            have = keep + more;
+        }
+        const unsigned char *e = w + (at - base);
+        uint64_t left = base + have - at;
+        if (left < 4) { ok = 0; break; }
+        uint64_t L = le32(e);
+        if (L == 0 || L > VG_MAX_PATH || left < 4 + L + 8) { ok = 0; break; }
+        for (uint64_t i = 0; i < L && ok; ++i) if (e[4 + i] < 0x20 || e[4 + i] == 0x7F || e[4 + i] == '\\') ok = 0;
+        uint64_t off = le32(e + 4 + L), sz = le32(e + 4 + L + 4);
+        if (off > dir || sz > dir - off) ok = 0;
+        covered += sz;
+        at += 4 + L + 8;
+    }
+    free(w);
+    if (!ok || at != dirn) return 0;
+    /* the files cover the data: three quarters of it at least (overlapping entries could count twice: a rough bound) */
+    return dir == 0 || (covered <= dir * 4 && covered * 4 >= dir * 3);
+}
+
 static int tvpk_recognise(const vg_reader *c)
 {
     uint64_t count, dir, dirn;
     if (!foot(c, &count, &dir, &dirn)) return 0;
-    if (dirn > (1u << 20)) return 1;   /* a large directory: the footer's fit is enough here; list checks the rest */
-    unsigned char *d = malloc((size_t)dirn + 1);
-    int ok = d && rd(c, dir, d, (size_t)dirn) == VG_OK && parse_dir(d, dirn, count, dir, NULL);
-    free(d);
-    return ok;
+    return dir_checked(c, count, dir, dirn);
 }
 
 VGS_PLUGIN_CALLS(tvpk, parse, MAGIC, WHO, 0)

@@ -4737,6 +4737,33 @@ TEST(nintendo_and_cri_containers_through_the_host) {
     CHECK(Ck.C.size() == A1.size() + A2.size() && std::memcmp(Ck.C.data(), A1.data(), A1.size()) == 0);
 }
 
+// ==========================================================================
+// Troika's VPK recognised by its directory, never by its footer alone (src/plugins/tvpk.c): a pack lists and is made
+// again through the host; a foreign file of 2 MiB ending with a footer that fits is not taken for one.
+// ==========================================================================
+TEST(troika_vpk_recognised_by_its_directory) {
+    std::vector<uint8_t> B;
+    auto W = [&](uint32_t V) { for (int I = 0; I < 4; ++I) B.push_back(uint8_t(V >> (8 * I))); };
+    std::string D1(4000, 'a'), D2(1500, 'b');
+    for (size_t I = 0; I < D1.size(); ++I) D1[I] = char('a' + I % 23);
+    B.insert(B.end(), D1.begin(), D1.end()); B.insert(B.end(), D2.begin(), D2.end());
+    const uint32_t Dir = uint32_t(B.size());
+    const std::string N1 = "sound/a.wav", N2 = "models/b.mdl";
+    W(uint32_t(N1.size())); B.insert(B.end(), N1.begin(), N1.end()); W(0); W(4000);
+    W(uint32_t(N2.size())); B.insert(B.end(), N2.begin(), N2.end()); W(4000); W(1500);
+    W(2); W(Dir); B.push_back(0);
+    NxCoded X = NxRound("TVPK", 1, B);
+    CHECK(X.Ok && NxFind(X.Ms, "sound/a.wav") && NxFind(X.Ms, "models/b.mdl"));
+    std::vector<uint8_t> F(2u << 20);
+    std::mt19937 R(9);
+    for (auto &C : F) C = uint8_t(R());
+    const size_t N = F.size();
+    F[N - 9] = 1; F[N - 8] = F[N - 7] = F[N - 6] = 0; F[N - 5] = 100; F[N - 4] = F[N - 3] = F[N - 2] = 0; F[N - 1] = 0;
+    const vg_plugin *P = plugins::Find("TVPK", 1);
+    vg_reader Rd = PcReader(F);
+    CHECK(P && P->recognise(&Rd) == 0);
+}
+
 // KEEP-subtree durability: MODIFYING a file that exists only in a LOWER layer, under an rw-passthrough
 // subtree, must copy up INTO the passthrough source (durable) — not the ephemeral writelayer. This was
 // the "seeded config never persists the game's changes" hole: creates went durable, edits vanished.
