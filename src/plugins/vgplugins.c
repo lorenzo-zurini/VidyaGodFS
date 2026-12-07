@@ -11,6 +11,7 @@ extern const vg_plugin vg_plugin_cab;
 extern const vg_plugin vg_plugin_cab2;
 extern const vg_plugin vg_plugin_cdsector;
 extern const vg_plugin vg_plugin_cfb;
+extern const vg_plugin vg_plugin_cso;
 extern const vg_plugin vg_plugin_chd;
 extern const vg_plugin vg_plugin_cdsector2;
 extern const vg_plugin vg_plugin_fsb;
@@ -114,6 +115,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_chm,
     &vg_plugin_chromepak,
     &vg_plugin_cmbig,
+    &vg_plugin_cso,
     &vg_plugin_dcx,
     &vg_plugin_dgo,
     &vg_plugin_dk2wad,
