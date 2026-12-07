@@ -4564,6 +4564,64 @@ TEST(esp_plugin_lists_records_and_codes_plugin_files_through_the_host) {
 
 
 
+// ==========================================================================
+// The RVZ plugin through the host (src/plugins/rvz.c; its own tests: test/plugins/test_rvz.c): an RVZ of a GameCube
+// disc stored without compression (method 0: tables and groups as they are), 32 KiB chunks, the second group packed (a
+// data run, a padding run with its seed, a data run) and the third all zero, decodes to "disc.iso" with the padding as
+// zeros, and CodedSource makes the file again bit for bit from content + record.
+// ==========================================================================
+TEST(rvz_plugin_codes_a_gamecube_disc_through_the_host) {
+    const vg_plugin *P = plugins::Find("RVZ", 1);
+    CHECK(P != nullptr && P->nsides == 0);
+    if (!P) return;
+    const uint32_t Chunk = 0x8000, Groups = 3;
+    std::vector<uint8_t> Disc(size_t(Groups) * Chunk);
+    for (size_t i = 0; i < Disc.size(); ++i) Disc[i] = uint8_t("GameCube disc data "[i % 19]);
+    std::fill(Disc.begin() + 2 * Chunk, Disc.end(), 0);
+    std::vector<uint8_t> F(0x400, 0);
+    auto Be = [](std::vector<uint8_t> &B, size_t At, uint64_t V, int N) { for (int i = 0; i < N; ++i) B[At + size_t(i)] = uint8_t(V >> (8 * (N - 1 - i))); };
+    std::vector<uint8_t> GroupT(12 * Groups, 0);
+    // group 0: stored
+    Be(GroupT, 0, F.size() / 4, 4); Be(GroupT, 4, Chunk, 4);
+    F.insert(F.end(), Disc.begin(), Disc.begin() + Chunk);
+    // group 1: packed, stored: data [0, 0x2000), padding [0x2000, 0x6000), data [0x6000, 0x8000)
+    const size_t G1 = F.size();
+    std::vector<uint8_t> Pk(4); Be(Pk, 0, 0x2000, 4); Pk.insert(Pk.end(), Disc.begin() + Chunk, Disc.begin() + Chunk + 0x2000);
+    const size_t J = Pk.size(); Pk.resize(J + 4 + 68); Be(Pk, J, 0x80004000u, 4); for (int i = 0; i < 68; ++i) Pk[J + 4 + size_t(i)] = uint8_t(i * 3 + 1);
+    const size_t T = Pk.size(); Pk.resize(T + 4); Be(Pk, T, 0x2000, 4); Pk.insert(Pk.end(), Disc.begin() + Chunk + 0x6000, Disc.begin() + 2 * Chunk);
+    F.insert(F.end(), Pk.begin(), Pk.end());
+    Be(GroupT, 12, G1 / 4, 4); Be(GroupT, 16, Pk.size(), 4); Be(GroupT, 20, Pk.size(), 4);
+    // group 2: all zero (size 0)
+    std::memcpy(F.data(), "RVZ\x01", 4); Be(F, 4, 0x01000000, 4); Be(F, 8, 0x00030000, 4); Be(F, 12, 0xDC, 4); Be(F, 0x24, Disc.size(), 8);
+    const size_t D = 0x48;
+    Be(F, D, 1, 4); Be(F, D + 4, 0, 4); Be(F, D + 8, 0, 4); Be(F, D + 12, Chunk, 4);
+    std::memcpy(F.data() + D + 16, Disc.data(), 0x80);
+    const size_t Q = D + 0x90, RawAt = 0x200, GroupAt = 0x220;
+    Be(F, Q, 0, 4); Be(F, Q + 4, 48, 4); Be(F, Q + 8, 0x124, 8);
+    Be(F, Q + 36, 1, 4); Be(F, Q + 40, RawAt, 8); Be(F, Q + 48, 24, 4);
+    Be(F, Q + 52, Groups, 4); Be(F, Q + 56, GroupAt, 8); Be(F, Q + 64, 12 * Groups, 4);
+    Be(F, RawAt, 0x80, 8); Be(F, RawAt + 8, Disc.size() - 0x80, 8); Be(F, RawAt + 16, 0, 4); Be(F, RawAt + 20, Groups, 4);
+    std::memcpy(F.data() + GroupAt, GroupT.data(), GroupT.size());
+    Be(F, 0x2C, F.size(), 8);
+    auto Src = std::make_shared<MemByteSource>(F);
+    std::vector<plugins::Member> Ms; std::string Err;
+    CHECK(plugins::List(*P, *Src, Ms, Err));
+    struct W { std::vector<uint8_t> B; static int Put(void *Ctx, const void *Bytes, size_t Len) { auto *w = static_cast<W *>(Ctx); w->B.insert(w->B.end(), (const uint8_t *)Bytes, (const uint8_t *)Bytes + Len); return VG_OK; } };
+    W Cw, Rw; vg_writer CW{ &Cw, W::Put }, RW{ &Rw, W::Put };
+    vg_reader Rd{ &F, F.size(), [](void *Ctx, uint64_t At, void *Buf, size_t N) { std::memcpy(Buf, static_cast<std::vector<uint8_t> *>(Ctx)->data() + At, N); return VG_OK; } };
+    char E[512] = "";
+    CHECK(P->decode(&Rd, &CW, &RW, E, sizeof E) == VG_OK);
+    if (E[0]) std::cerr << "  decode: " << E << "\n";
+    std::vector<uint8_t> Want = Disc;
+    std::fill(Want.begin() + Chunk + 0x2000, Want.begin() + Chunk + 0x6000, 0);
+    CHECK(Ms.size() == 1 && Ms[0].path == "disc.iso" && Cw.B == Want);
+    auto Out = plugins::CodedSource(*P, std::make_shared<MemByteSource>(Cw.B), std::make_shared<MemByteSource>(Rw.B), Err);
+    CHECK(Out != nullptr);
+    if (!Out) { std::cerr << "  CodedSource: " << Err << "\n"; return; }
+    std::vector<uint8_t> Got(F.size());
+    CHECK(Out->size() == F.size() && Out->preadAll(Got.data(), Got.size(), 0) && Got == F);
+}
+
 // KEEP-subtree durability: MODIFYING a file that exists only in a LOWER layer, under an rw-passthrough
 // subtree, must copy up INTO the passthrough source (durable) — not the ephemeral writelayer. This was
 // the "seeded config never persists the game's changes" hole: creates went durable, edits vanished.
