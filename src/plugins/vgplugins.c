@@ -99,6 +99,7 @@ extern const vg_plugin vg_plugin_forge;
 extern const vg_plugin vg_plugin_forge2;
 extern const vg_plugin vg_plugin_mpq;
 extern const vg_plugin vg_plugin_nrg;
+extern const vg_plugin vg_plugin_nso;
 extern const vg_plugin vg_plugin_chm;
 extern const vg_plugin vg_plugin_romfs;
 extern const vg_plugin vg_plugin_zipseq;
@@ -181,6 +182,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_mpq,
     &vg_plugin_nca,
     &vg_plugin_nrg,
+    &vg_plugin_nso,
     &vg_plugin_ozlb,
     &vg_plugin_ozlb2,
     &vg_plugin_pfs0,

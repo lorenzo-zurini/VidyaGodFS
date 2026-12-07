@@ -13,8 +13,8 @@
  *
  * Arguments (read only): "-chain FILE" decodes a real plaintext NSP or NCA all the way down (NSP: PFS0 → NCAs: NCA →
  * section images: PFS0 / ROMFS → files), each container by its plugin (each decode checks its own rebuild), then makes
- * FILE again from the leaves alone through every encoder (the leaves read from FILE where the test's own parse of each
- * format says they lie) and compares it byte for byte and by SHA-256; it prints each container's members, record size
+ * FILE again from the leaves alone through every encoder (an ExeFS's NSO: its decompressed segments, kept from its decode) (the leaves read from FILE where the test's own parse of each
+ * format says they lie) and compares it byte for byte and by SHA-256 (NSP: … → ExeFS PFS0 → NSO → segments too); it prints each container's members, record size
  * and speeds. Nothing is held whole: contents are hashed as they stream.
  */
 #include "pconsole.h"
@@ -610,6 +610,7 @@ struct node {
     /* rebuild */
     vg_reader content, out;
     void *enc;
+    ptest_buf mem;             /* an NSO's content (its segments decompressed: no place in the file) */
 };
 
 static int collect_cm(void *user, const vg_member *m)
@@ -675,7 +676,9 @@ static void place_members(node *d)
     }
 }
 
-static const char *CHAIN_PLUGINS[] = { "PFS0", "NCA", "ROMFS", NULL };
+static const char *CHAIN_PLUGINS[] = { "PFS0", "NCA", "ROMFS", "NSO", NULL };
+typedef struct teew { hashw *h; ptest_buf *b; } teew;
+static int teew_write(void *ctx, const void *b, size_t n) { teew *t = ctx; hashw_write(t->h, b, n); return ptest_buf_write(t->b, b, n); }
 static uint64_t total_members, total_records, total_leaf_bytes;
 
 static node *decode_node(int fd, uint64_t base, uint64_t size, const char *name, int depth)
@@ -695,7 +698,9 @@ static node *decode_node(int fd, uint64_t base, uint64_t size, const char *name,
     if (pl->list(&r, collect_cm, d, err, sizeof err) != VG_OK) { fprintf(stderr, "  %s: list: %s\n", name, err); CHECK(0); return d; }
     hashw hw;
     vg_sha256_init(&hw.s); hw.n = 0;
-    vg_writer cw = { &hw, hashw_write }, rw = ptest_writer(&d->rec);
+    int keep = strcmp(pl->name, "NSO") == 0;
+    teew tw = { &hw, &d->mem };
+    vg_writer cw = keep ? (vg_writer){ &tw, teew_write } : (vg_writer){ &hw, hashw_write }, rw = ptest_writer(&d->rec);
     double t0 = now();
     int ok = pl->decode(&r, &cw, &rw, err, sizeof err) == VG_OK;
     double t1 = now();
@@ -710,6 +715,7 @@ static node *decode_node(int fd, uint64_t base, uint64_t size, const char *name,
     if (strcmp(pl->name, "NCA") == 0) { rinfo x = rec_info(&d->rec); printf(" | literals %llu, hash spans %llu (%llu bytes), fallbacks %u", (unsigned long long)x.lit, (unsigned long long)x.by_kind[SP_HASH_K], (unsigned long long)x.bytes_kind[SP_HASH_K], x.fallbacks); CHECK(x.fallbacks == 0); }
     printf("\n");
     fflush(stdout);
+    if (keep) return d;        /* its members are its decompressed segments: leaves, served from its content */
     place_members(d);
     for (size_t k = 0; k < d->nm; ++k) {
         if (d->m[k].at == UINT64_MAX) { fprintf(stderr, "  %s: member %s not placed by the test's own parse\n", name, d->m[k].path); CHECK(0); continue; }
@@ -736,6 +742,7 @@ static int out_read(void *ctx, uint64_t at, void *buf, size_t n)
 static int content_read(void *ctx, uint64_t at, void *buf, size_t n)
 {
     node *d = ctx;
+    if (d->mem.p || (d->cn == 0 && strcmp(d->pl->name, "NSO") == 0)) { if (at > d->mem.n || n > d->mem.n - at) return VG_ERR; memcpy(buf, d->mem.p + at, n); return VG_OK; }
     unsigned char *o = buf;
     size_t lo = 0, hi = d->nm;
     while (hi - lo > 1) { size_t m = lo + (hi - lo) / 2; if (d->m[m].cat <= at) lo = m; else hi = m; }

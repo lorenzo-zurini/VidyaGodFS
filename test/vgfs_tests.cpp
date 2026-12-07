@@ -28,6 +28,7 @@
 #include "pluginsource.h"
 #include "vgseg.h"
 #include "sha256.h"
+#include "lz4x.h"
 #include <nlohmann/json.hpp>
 #include "lz4family.h"
 #include "lzxmakecab.h"
@@ -4188,6 +4189,65 @@ TEST(nca_plaintext_through_the_host) {
     for (int i = 0x200; i < 0x400; ++i) Nca0[i] ^= uint8_t(i * 17 + 1);
     vg_reader NR2{ &Nca0, Nca0.size(), NR.read };
     CHECK(Nca->recognise(&NR2) == 0);
+}
+
+// ==========================================================================
+// The NSO plugin through the host (src/plugins/nso.c; its own test: test/plugins/test_nso.c). A Switch executable as an
+// ExeFS holds it: a 0x100-byte header, a one-byte module name, text and rodata LZ4 blocks LZ4 1.9.4's default compressor
+// made, data stored, each segment's SHA-256 in the header. NSO lists text, rodata and data as members of its content (the
+// segments decompressed), its record holds neither a segment's bytes nor a hash, and CodedSource makes it again bit for bit.
+// ==========================================================================
+TEST(nso_executable_through_the_host) {
+    const vg_plugin *Nso = plugins::Find("NSO", 1);
+    CHECK(Nso != nullptr);
+    if (!Nso) return;
+    auto P32 = [](uint8_t *P, uint32_t X) { for (int i = 0; i < 4; ++i) P[i] = uint8_t(X >> (8 * i)); };
+    std::vector<uint8_t> Seg[3] = { std::vector<uint8_t>(30000), std::vector<uint8_t>(9000), std::vector<uint8_t>(700) };
+    for (int s = 0; s < 3; ++s) for (size_t i = 0; i < Seg[s].size(); ++i) Seg[s][i] = uint8_t((i / (5 + s)) * 13 + (i % 7 == 0 ? s : 0));
+    std::vector<uint8_t> H(0x101, 0), Body;
+    std::memcpy(H.data(), "NSO0", 4);
+    P32(H.data() + 12, 0b011011);   //text and rodata compressed and checked
+    uint32_t At = 0x101;
+    lz4x *X = lz4x_new();
+    for (int s = 0; s < 3; ++s) {
+        std::vector<uint8_t> C(LZ4X_BOUND(Seg[s].size()) + 64);
+        size_t Cn = Seg[s].size();
+        if (s < 2) Cn = size_t(lz4x_v194(X, Seg[s].data(), Seg[s].size(), 0, C.data(), C.size()));
+        else std::memcpy(C.data(), Seg[s].data(), Cn);
+        P32(H.data() + 0x10 + 16 * s, At); P32(H.data() + 0x18 + 16 * s, uint32_t(Seg[s].size())); P32(H.data() + 0x60 + 4 * s, uint32_t(Cn));
+        vg_sha256_of(Seg[s].data(), Seg[s].size(), H.data() + 0xA0 + 32 * s);
+        Body.insert(Body.end(), C.begin(), C.begin() + long(Cn));
+        At += uint32_t(Cn);
+    }
+    lz4x_free(X);
+    P32(H.data() + 0x1C, 0x100); P32(H.data() + 0x2C, 1);
+    std::vector<uint8_t> File = H;
+    File.insert(File.end(), Body.begin(), Body.end());
+    auto Src = std::make_shared<MemByteSource>(File);
+    std::vector<plugins::Member> Ms; std::string Err;
+    CHECK(plugins::List(*Nso, *Src, Ms, Err));
+    CHECK(Ms.size() == 3 && Ms[0].path == "data" && Ms[1].path == "rodata" && Ms[2].path == "text");
+    if (Ms.size() != 3) return;
+    struct W { std::vector<uint8_t> B; static int Put(void *Ctx, const void *Bytes, size_t Len) { auto *w = static_cast<W *>(Ctx); w->B.insert(w->B.end(), (const uint8_t *)Bytes, (const uint8_t *)Bytes + Len); return VG_OK; } };
+    W Nc, Nr; vg_writer CW{ &Nc, W::Put }, RW{ &Nr, W::Put };
+    vg_reader R{ &File, File.size(), [](void *Ctx, uint64_t Pos, void *Buf, size_t Len) { std::memcpy(Buf, static_cast<std::vector<uint8_t> *>(Ctx)->data() + Pos, Len); return VG_OK; } };
+    char E[512] = "";
+    CHECK(Nso->decode(&R, &CW, &RW, E, sizeof E) == VG_OK);
+    if (E[0]) std::cerr << "  decode: " << E << "\n";
+    CHECK(Nc.B.size() == Seg[0].size() + Seg[1].size() + Seg[2].size());
+    CHECK(Nr.B.size() == 32 + 3 * 40 + 0x101);   //the header (hashes as zeros) and the name: no segment bytes, no ops
+    auto Bytes = [&](const plugins::Member &M) { std::vector<uint8_t> V; for (auto &Ex : M.extents) V.insert(V.end(), Nc.B.begin() + long(Ex.at), Nc.B.begin() + long(Ex.at + Ex.n)); return V; };
+    CHECK(Bytes(Ms[2]) == Seg[0] && Bytes(Ms[1]) == Seg[1] && Bytes(Ms[0]) == Seg[2]);
+    auto Out = plugins::CodedSource(*Nso, std::make_shared<MemByteSource>(Nc.B), std::make_shared<MemByteSource>(Nr.B), Err);
+    CHECK(Out != nullptr);
+    if (Out) {
+        std::vector<uint8_t> Got(File.size());
+        bool Ok = true;
+        for (size_t Pos = 0; Pos < File.size() && Ok; Pos += 777) Ok = Out->preadAll(Got.data() + Pos, std::min<size_t>(777, File.size() - Pos), Pos);
+        CHECK(Ok && Got == File);
+    }
+    Nc.B.pop_back();
+    CHECK(!plugins::CodedSource(*Nso, std::make_shared<MemByteSource>(Nc.B), std::make_shared<MemByteSource>(Nr.B), Err));
 }
 
 // ==========================================================================
