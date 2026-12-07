@@ -1,4 +1,4 @@
-/* zsengine.h - the level-19 zstd encoders adapted from zstd 1.4.5, 1.3.7 and 1.5.7 as plain calls (src/plugins/zstd145/zs145.c,
+/* zsengine.h - the level-19 zstd encoders adapted from zstd 1.4.5, 1.3.7, 1.5.7 and 1.5.2 as plain calls (src/plugins/zstd145/zs145.c,
  * zstd137/zs137.c, zstd157/zs157.c: each one file under names of its own, zs145_ and so on, so that versions never meet; the
  * engine at the end of each implements this header for it). Only level 19 (its strategies btopt, btultra and btultra2) is
  * kept in them: callers pass level 19 alone.
@@ -37,15 +37,18 @@ typedef struct vgzs_cfg {
 void *zs145_enc_open(const vgzs_cfg *c, const void *dict, size_t ndict);
 void *zs137_enc_open(const vgzs_cfg *c, const void *dict, size_t ndict);
 void *zs157_enc_open(const vgzs_cfg *c, const void *dict, size_t ndict);
+void *zs152_enc_open(const vgzs_cfg *c, const void *dict, size_t ndict);   /* (1.5.2: zstd152/zs152.c, Dolphin's RVZ) */
 /* one call of the streaming compressor: takes *used of in[0, nin) and makes *made bytes into out[0, cap). end: in is the
  * content's last piece (called again, with what was not taken, until it returns 1). 1: the frame is done; 0: call again
  * (with more input, or more room); -1: refused. */
 int zs145_enc_step(void *e, const void *in, size_t nin, size_t *used, void *out, size_t cap, size_t *made, int end);
 int zs137_enc_step(void *e, const void *in, size_t nin, size_t *used, void *out, size_t cap, size_t *made, int end);
 int zs157_enc_step(void *e, const void *in, size_t nin, size_t *used, void *out, size_t cap, size_t *made, int end);
+int zs152_enc_step(void *e, const void *in, size_t nin, size_t *used, void *out, size_t cap, size_t *made, int end);
 void zs145_enc_close(void *e);
 void zs137_enc_close(void *e);
 void zs157_enc_close(void *e);
+void zs152_enc_close(void *e);
 
 /* ONE PASS, as ZSTD_compress_advanced makes a frame (what ZSTD_compress_usingDict does, with the flags of c): the whole
  * content at once, every match over it in place (when the content is longer than the window, the streaming encoder's
@@ -54,10 +57,13 @@ size_t zs145_enc_once(const vgzs_cfg *c, const void *dict, size_t ndict, const v
 size_t zs137_enc_once(const vgzs_cfg *c, const void *dict, size_t ndict, const void *src, size_t n, void *dst, size_t cap);
 /* 1.5.7: VGZS_LOAD as above; VGZS_ATTACH as ZSTD_compress2 makes it (1.5.x reads the whole content in place too) */
 size_t zs157_enc_once(const vgzs_cfg *c, const void *dict, size_t ndict, const void *src, size_t n, void *dst, size_t cap);
+/* 1.5.2: the same as 1.5.7's */
+size_t zs152_enc_once(const vgzs_cfg *c, const void *dict, size_t ndict, const void *src, size_t n, void *dst, size_t cap);
 /* the window log the encoder takes (its level's, for the content's size when pledged, and the dictionary's size); 0: refused */
 unsigned zs145_window_log(const vgzs_cfg *c, size_t ndict);
 unsigned zs137_window_log(const vgzs_cfg *c, size_t ndict);
 unsigned zs157_window_log(const vgzs_cfg *c, size_t ndict);
+unsigned zs152_window_log(const vgzs_cfg *c, size_t ndict);
 #ifdef __cplusplus
 }
 #endif

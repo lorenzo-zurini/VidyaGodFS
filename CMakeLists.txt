@@ -87,7 +87,7 @@ endif()
 # ZSTD and ZSTDDICT make Tears of the Kingdom's frames again with level-19 encoders adapted from zstd 1.4.5, 1.3.7 and 1.5.7
 # (src/plugins/zstd145/zs145.c and the others: one file each, BSD, their notice kept): compiled as libzstd is, without
 # the plugins' warnings
-set_source_files_properties(src/plugins/zstd145/zs145.c src/plugins/zstd137/zs137.c src/plugins/zstd157/zs157.c PROPERTIES COMPILE_OPTIONS "-w")
+set_source_files_properties(src/plugins/zstd145/zs145.c src/plugins/zstd137/zs137.c src/plugins/zstd157/zs157.c src/plugins/zstd152/zs152.c PROPERTIES COMPILE_OPTIONS "-w")
 # FLAC (flacx*.c: frames decoded, and libFLAC 1.5.0's encoder decisions for the FLAC family, adapted from libFLAC (BSD)
 # and Arm's optimized-routines (MIT)): its float sums are the reference build's only when no multiply and add are fused
 # behind its back (it writes the fused ones as fma()): never contract, never fast-math, at any optimisation level
