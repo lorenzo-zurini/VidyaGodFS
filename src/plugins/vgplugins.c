@@ -34,6 +34,7 @@ extern const vg_plugin vg_plugin_iso9660;
 extern const vg_plugin vg_plugin_iso9660v2;
 extern const vg_plugin vg_plugin_iso9660v3;
 extern const vg_plugin vg_plugin_iso9660v4;
+extern const vg_plugin vg_plugin_jz2pak;
 extern const vg_plugin vg_plugin_lgres;
 extern const vg_plugin vg_plugin_sh3arc;
 extern const vg_plugin vg_plugin_unityfs;
@@ -167,6 +168,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_iso9660v2,
     &vg_plugin_iso9660v3,
     &vg_plugin_iso9660v4,
+    &vg_plugin_jz2pak,
     &vg_plugin_lgres,
     &vg_plugin_ltar,
     &vg_plugin_mpq,

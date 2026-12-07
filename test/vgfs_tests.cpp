@@ -10898,3 +10898,39 @@ TEST(rvz_plugin_codes_a_gamecube_disc_through_the_host) {
     CHECK(Out->size() == F.size() && Out->preadAll(Got.data(), Got.size(), 0) && Got == F);
 }
 
+// Jazz² Resurrection's pack through the host (src/plugins/jz2pak.c; its own tests: test/plugins/test_jz2pak.c): two
+// raw deflate files the system zlib made, named by their 8-byte hashes in the directory; JZ2PAK lists them, decodes the
+// pack with a record of a few hundred bytes (the zlib family makes both streams again), and CodedSource makes it again
+// bit for bit.
+// ==========================================================================
+TEST(jazz2_resurrection_pack_through_the_host) {
+    std::vector<uint8_t> F1(20000), F2(3000);
+    for (size_t I = 0; I < F1.size(); ++I) F1[I] = uint8_t("aura sprite frames of jazz "[I % 27] + I / 4000);
+    for (size_t I = 0; I < F2.size(); ++I) F2[I] = uint8_t((I * 2654435761u) >> 13);
+    std::vector<uint8_t> P = { 0xEF, 0xBB, 0xBF, 0xF0, 0x9F, 0x8C, 0xAA, 0x3A }, D;
+    auto Var = [&](uint64_t V) { do { uint8_t X = uint8_t(V & 0x7f); V >>= 7; D.push_back(uint8_t(X | (V ? 0x80 : 0))); } while (V); };
+    Var(0); Var(2);
+    const uint64_t Hash[2] = { 0x000e8f5759464bd0ull, 0x0085295db3d83b32ull };
+    const std::vector<uint8_t> *Fs[2] = { &F1, &F2 };
+    for (int K = 0; K < 2; ++K) {
+        z_stream S{};
+        deflateInit2(&S, 6, Z_DEFLATED, -15, 8, Z_DEFAULT_STRATEGY);
+        std::vector<uint8_t> Z(deflateBound(&S, uLong(Fs[K]->size())));
+        S.next_in = const_cast<uint8_t *>(Fs[K]->data()); S.avail_in = uInt(Fs[K]->size()); S.next_out = Z.data(); S.avail_out = uInt(Z.size());
+        deflate(&S, Z_FINISH);
+        Z.resize(S.total_out);
+        deflateEnd(&S);
+        Var(256);
+        for (int B = 7; B >= 0; --B) D.push_back(uint8_t(Hash[K] >> (8 * B)));
+        Var(P.size()); Var(Fs[K]->size()); Var(Z.size());
+        P.insert(P.end(), Z.begin(), Z.end());
+    }
+    const uint64_t At = P.size();
+    P.insert(P.end(), D.begin(), D.end());
+    P.insert(P.end(), { 0xF0, 0x9F, 0x8C, 0xAA, 1, 0, 4, 0 });
+    for (int B = 0; B < 8; ++B) P.push_back(uint8_t(At >> (8 * B)));
+    NxCoded X = NxRound("JZ2PAK", 1, P);
+    CHECK(X.Ok && X.Ms.size() == 2 && NxFind(X.Ms, "000e8f5759464bd0") && NxFind(X.Ms, "0085295db3d83b32"));
+    CHECK(X.C.size() == F1.size() + F2.size() && std::memcmp(X.C.data(), F1.data(), F1.size()) == 0);
+    CHECK(X.R.size() < 400);
+}
