@@ -42,6 +42,7 @@ extern const vg_plugin vg_plugin_ozlb;
 extern const vg_plugin vg_plugin_ozlb2;
 extern const vg_plugin vg_plugin_rff;
 extern const vg_plugin vg_plugin_wad;
+extern const vg_plugin vg_plugin_wad2;
 extern const vg_plugin vg_plugin_wbfs;
 extern const vg_plugin vg_plugin_tentonspak;
 extern const vg_plugin vg_plugin_uepak;
@@ -201,6 +202,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_vfs4a,
     &vg_plugin_vfs4a2,
     &vg_plugin_wad,
+    &vg_plugin_wad2,
     &vg_plugin_wbfs,
     &vg_plugin_wwbank,
     &vg_plugin_xcompress,
