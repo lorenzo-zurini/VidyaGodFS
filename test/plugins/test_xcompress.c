@@ -198,6 +198,41 @@ static void case_settings(void)
     free(d);
 }
 
+/* a block of more than a segment (64 MiB decoded): coded in parts of 32 MiB of input, each made by the compressor the
+ * part before left; an encoder asked for a later part first makes the parts before it again */
+static void case_parts(void)
+{
+    size_t n = 70u << 20;
+    unsigned char *d = malloc(n);
+    for (size_t i = 0; i < n; ++i) d[i] = (unsigned char)"xmemcompress parts of a large block "[(i + i / 7919) % 36];
+    for (size_t i = 0; i < n; i += 4099) d[i] = (unsigned char)ps_rnd();
+    ptest_buf s, c, r;
+    make_stream(&s, d, n, n, 17, LZXMK_VARIANT_ITSS, 0x80000, -1);
+    char err[256] = "";
+    int ok = ps_decode(P, s.p, s.n, &c, &r, err) == VG_OK;
+    CHECK(ok);
+    if (!ok) { fprintf(stderr, "  parts: %s\n", err); free(s.p); free(d); return; }
+    check_content(&s, &c, d, n);
+    CHECK(r.n < 2 * (n / LZX_FRAME) + 600);   /* two bytes a frame's header, the parts' entries */
+    fprintf(stderr, "  parts: %zu bytes, content %zu, record %zu\n", s.n, c.n, r.n);
+    ptest_mem cm, rm;
+    vg_reader cr = ptest_reader(&cm, c.p, c.n), rr = ptest_reader(&rm, r.p, r.n);
+    CHECK(P->encoded_size(&cr, &rr, err, sizeof err) == s.n);
+    unsigned char *o = malloc(s.n);
+    /* the last bytes first (the third part: made after the two before it), then the first, then the whole */
+    void *e = P->encoder_open(&cr, &rr, err, sizeof err);
+    CHECK(e != NULL);
+    if (e) {
+        size_t k = 1000;   /* (the third part's bytes: 6 MiB of input, a few KB) */
+        CHECK(P->encode(e, s.n - k, o, k, err, sizeof err) == VG_OK && !memcmp(o, s.p + s.n - k, k));
+        k = 100000;
+        CHECK(P->encode(e, 10, o, k, err, sizeof err) == VG_OK && !memcmp(o, s.p + 10, k));
+        CHECK(P->encode(e, 0, o, s.n, err, sizeof err) == VG_OK && !memcmp(o, s.p, s.n));
+        P->encoder_close(e);
+    }
+    free(o); free(c.p); free(r.p); free(s.p); free(d);
+}
+
 static void case_damage(void)
 {
     size_t n = 40000;
@@ -289,6 +324,8 @@ int main(int argc, char **argv)
     case_lzxdec();
     fprintf(stderr, "streams of both settings, and a kept block\n");
     case_settings();
+    fprintf(stderr, "a block in parts\n");
+    case_parts();
     fprintf(stderr, "damaged streams\n");
     case_damage();
     for (int i = 1; i < argc; ++i) real(argv[i]);

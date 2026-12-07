@@ -16,12 +16,19 @@
  * that SETTING first and MAKECAB's own (0x10000) next.
  *
  * CONTENT: the decoded bytes, one member ("data"). RECORD (segrec.h, magic "VGXCMP01"): the header (raw); per block one
- * coded segment (its 4-byte size and its frames: the block's SKELETON in the record, its bytes with every frame payload
- * taken out; arg: the window bits | the setting << 8) or, when no setting makes it again, the block kept (SR_KEEP: its
- * bytes in the record, its decoded bytes in the content: the per-block fallback); any bytes after the last block (raw).
+ * coded segment K_BLOCK (its 4-byte size and its frames: the block's SKELETON in the record, its bytes with every frame
+ * payload taken out; arg: the window bits | the setting << 8) or, when no setting makes it again, the block kept
+ * (SR_KEEP: its bytes in the record, its decoded bytes in the content: the per-block fallback); any bytes after the last
+ * block (raw). A block larger than a segment (SR_MAX_SEG, decoded or coded) is PARTS (K_PART): each part 32 MiB of its
+ * input (the last shorter) and the frames the compressor gives while it is fed that input (its output lags its input),
+ * their skeleton in the record; arg as K_BLOCK's | PART_FIRST | PART_LAST. A part is made by the compressor the part
+ * before it left: an encoder asked for a later part first feeds the parts before it again (up to a block's size of
+ * work, so random reads across a large block cost much more than reading it in order). A large block no setting makes
+ * is refused (a kept segment holds at most SR_MAX_SEG bytes).
  *
- * Refused: a stream that does not decode, a block decoding to more than SR_MAX_SEG bytes, a decoded size other than the
- * header's. Bounds: every size is checked against the stream and the frame; the LZX family's work is bounded per block.
+ * Refused: a stream that does not decode, a block of more than XC_BLOCK_MAX decoded bytes, a decoded size other than
+ * the header's. Bounds: every size is checked against the stream and the frame; the LZX family's work is bounded per
+ * block (XC_STEPS a byte).
  */
 #include "lzxdec.h"
 #include "lzxmakecab.h"
@@ -33,7 +40,11 @@
 
 #define XC_MAGIC 0x0FF512EEu
 #define XC_HEAD 48u
-enum { K_BLOCK = SR_CODED };
+enum { K_BLOCK = SR_CODED, K_PART = SR_CODED + 1 };
+#define PART_FIRST (1u << 16)
+#define PART_LAST (1u << 17)
+#define PART_FRAMES 1024u            /* a part of a large block: its input is 32 MiB (1024 frames) */
+#define XC_BLOCK_MAX (1ull << 30)    /* a block's decoded bytes, at most */
 /* the LZX family's match finder work a decoded byte may cost (its trees have no depth limit: a bound on hostile input);
  * Sonic Unleashed's streams take up to ~150 */
 #define XC_STEPS 1024u
@@ -89,7 +100,7 @@ static long long walk(const unsigned char *blk, size_t n, frame_fn f, void *u)
 
 /* ---- the generator: a block from its skeleton and its decoded bytes ------------------------------------------------- */
 
-typedef struct gstate { LzxMakecab *mk; uint32_t mk_wbits; int mk_setting; } gstate;
+typedef struct gstate { LzxMakecab *mk; uint64_t next_i; uint32_t chain_arg; } gstate;
 
 typedef struct gsink {
     const unsigned char *skel; size_t skn, sp;   /* the skeleton and where its next frame header is */
@@ -127,6 +138,7 @@ static void *g_new(const unsigned char *head, size_t head_n, char *err, size_t e
     if (head_n != 0) { sr_seterr(err, errlen, "xcompress: the record's head does not read"); return NULL; }
     gstate *g = calloc(1, sizeof *g);
     if (!g) sr_seterr(err, errlen, "xcompress: out of memory");
+    else g->next_i = UINT64_MAX;
     return g;
 }
 
@@ -140,21 +152,91 @@ static void g_free(void *s)
 
 static int g_check(const sr_seg *s, char *err, size_t errlen)
 {
-    uint32_t wb = s->arg & 0xFF, st = s->arg >> 8;
-    if (s->kind != K_BLOCK || wb < 15 || wb > 21 || st >= NSETTINGS || s->r_n < 4 || s->r_n > s->n) {
+    uint32_t wb = s->arg & 0xFF, st = s->arg >> 8 & 0xFF;
+    int ok = s->kind == K_BLOCK ? (s->arg >> 16) == 0 && s->r_n >= 4
+                                : s->kind == K_PART && (s->arg >> 18) == 0 && s->r_n >= ((s->arg & PART_FIRST) ? 4u : 0u)
+                                  && ((s->arg & PART_LAST) || s->c_n % LZX_FRAME == 0);
+    if (!ok || wb < 15 || wb > 21 || st >= NSETTINGS || s->r_n > s->n) {
         sr_seterr(err, errlen, "xcompress: a segment's sizes do not fit its kind");
         return VG_ERR;
     }
     return VG_OK;
 }
 
+static int drop_frame(void *a, const uint8_t *pl, uint32_t n, uint32_t unc) { (void)a; (void)pl; (void)n; (void)unc; return 0; }
+
+static int new_mk(gstate *G, uint32_t arg, uint64_t bytes)
+{
+    uint32_t wb = arg & 0xFF, st = arg >> 8 & 0xFF;
+    LzxMakecabFree(G->mk);
+    G->mk = LzxMakecabNew(wb, SETTINGS[st].sp);
+    if (!G->mk || LzxMakecabVariant(G->mk, SETTINGS[st].variant) != LZXMK_OK) return -1;
+    LzxMakecabLimit(G->mk, XC_STEPS * bytes + 1000000);
+    G->chain_arg = arg & 0xFFFF;
+    return 0;
+}
+
+/* feeds content[0, n) to the compressor in frames of 32 KiB (the last one shorter) */
+static int feed(gstate *G, const unsigned char *content, uint64_t n, LzxFrameSink sink, void *arg)
+{
+    int r = LZXMK_OK;
+    for (uint64_t q = 0; q < n && r == LZXMK_OK; q += LZX_FRAME)
+        r = LzxMakecabCompress(G->mk, content + q, (uint32_t)(n - q < LZX_FRAME ? n - q : LZX_FRAME), 0, 0, sink, arg);
+    return r;
+}
+
+/* A part of a large block: the frames the compressor gives while it is fed the part's input (its first part from a fresh
+ * compressor; a later one from the compressor the part before left, made again from the parts before it when an encoder
+ * asks for this part first). */
+static int gen_part(gstate *G, sr_src *src, uint64_t i, const sr_seg *s, const unsigned char *content, const unsigned char *rec,
+                    unsigned char *out, char *err, size_t errlen)
+{
+    uint32_t arg = s->arg;
+    if (arg & PART_FIRST) {
+        if (new_mk(G, arg, s->c_n)) { sr_seterr(err, errlen, "xcompress: out of memory"); return VG_ERR; }
+    } else if (!G->mk || G->next_i != i || G->chain_arg != (arg & 0xFFFF)) {
+        /* the parts before this one, back to the block's first: their input again */
+        uint64_t j = i, total = 0;
+        for (;;) {
+            const sr_seg *q;
+            const unsigned char *qc, *qr;
+            if (j == 0 || i - j >= 64) { sr_seterr(err, errlen, "xcompress: a part's block has no first part"); return VG_ERR; }
+            if (sr_fetch(src, --j, &q, &qc, &qr, err, errlen) != VG_OK) return VG_ERR;
+            if (q->kind != K_PART || (q->arg & 0xFFFF) != (arg & 0xFFFF) || (q->arg & PART_LAST)) { sr_seterr(err, errlen, "xcompress: a part's block does not read"); return VG_ERR; }
+            total += q->c_n;
+            if (q->arg & PART_FIRST) break;
+        }
+        if (new_mk(G, arg, total + s->c_n)) { sr_seterr(err, errlen, "xcompress: out of memory"); return VG_ERR; }
+        for (uint64_t k = j; k < i; ++k) {
+            const sr_seg *q;
+            const unsigned char *qc, *qr;
+            if (sr_fetch(src, k, &q, &qc, &qr, err, errlen) != VG_OK) return VG_ERR;
+            if (feed(G, qc, q->c_n, drop_frame, NULL) != LZXMK_OK) { sr_seterr(err, errlen, "xcompress: the LZX family does not make a part again"); return VG_ERR; }
+        }
+    }
+    size_t lead = (arg & PART_FIRST) ? 4 : 0;
+    gsink g = { rec, (size_t)s->r_n, lead, out, (size_t)s->n, lead, 0 };
+    memcpy(out, rec, lead);
+    int r = feed(G, content, s->c_n, g_frame, &g);
+    if (r == LZXMK_OK && !g.bad && (arg & PART_LAST)) r = LzxMakecabFlush(G->mk, g_frame, &g);
+    G->next_i = (arg & PART_LAST) ? UINT64_MAX : i + 1;
+    if (r != LZXMK_OK || g.bad || g.skn - g.sp != g.on - g.op || (!(arg & PART_LAST) && g.sp != g.skn)) {
+        G->next_i = UINT64_MAX;
+        sr_seterr(err, errlen, "xcompress: the LZX family does not make a part again");
+        return VG_ERR;
+    }
+    memcpy(out + g.op, rec + g.sp, g.skn - g.sp);
+    return VG_OK;
+}
+
 static int gen(void *state, sr_src *src, uint64_t i, const sr_seg *s, const unsigned char *content, const unsigned char *rec,
                unsigned char *out, char *err, size_t errlen)
 {
-    (void)src; (void)i;
     gstate *G = state;
+    if (s->kind == K_PART) return gen_part(G, src, i, s, content, rec, out, err, errlen);
     uint32_t wb = s->arg & 0xFF, st = s->arg >> 8;
     /* a fresh compressor per block (a block is a stream of its own) */
+    G->next_i = UINT64_MAX;
     LzxMakecabFree(G->mk);
     G->mk = LzxMakecabNew(wb, SETTINGS[st].sp);
     if (!G->mk || LzxMakecabVariant(G->mk, SETTINGS[st].variant) != LZXMK_OK) { sr_seterr(err, errlen, "xcompress: out of memory"); return VG_ERR; }
@@ -179,7 +261,7 @@ static int gen(void *state, sr_src *src, uint64_t i, const sr_seg *s, const unsi
     return VG_OK;
 }
 
-static const sr_plugin SP = { "xcompress", { 'V', 'G', 'X', 'C', 'M', 'P', '0', '1' }, 1, gen, g_new, g_free, g_check };
+static const sr_plugin SP = { "xcompress", { 'V', 'G', 'X', 'C', 'M', 'P', '0', '1' }, 2, gen, g_new, g_free, g_check };
 
 /* ---- the calls ------------------------------------------------------------------------------------------------------- */
 
@@ -218,6 +300,98 @@ static int d_frame(void *u, size_t at, uint32_t fs, uint32_t cs)
     return 0;
 }
 
+/* ---- a block larger than a segment: its parts ------------------------------------------------------------------- */
+
+typedef struct flist { size_t *hdr, *pay; uint32_t *cs; size_t n, cap; size_t end; } flist;
+static int f_collect(void *u, size_t at, uint32_t fs, uint32_t cs)
+{
+    (void)fs;
+    flist *f = u;
+    if (f->n == f->cap) {
+        size_t nc = f->cap ? f->cap * 2 : 1024;
+        size_t *a = realloc(f->hdr, nc * sizeof *a);
+        if (a) f->hdr = a;
+        size_t *b = realloc(f->pay, nc * sizeof *b);
+        if (b) f->pay = b;
+        uint32_t *c = realloc(f->cs, nc * sizeof *c);
+        if (c) f->cs = c;
+        if (!a || !b || !c) return 1;
+        f->cap = nc;
+    }
+    f->pay[f->n] = at; f->cs[f->n] = cs;
+    f->hdr[f->n] = f->n ? f->end : 0;   /* frames lie back to back: a header begins where the frame before ends */
+    f->end = at + cs;
+    f->n++;
+    return 0;
+}
+
+/* the compressor's frames compared with the block's, one by one */
+typedef struct psink { const unsigned char *blk; const flist *f; size_t fi; int bad; } psink;
+static int p_frame(void *a, const uint8_t *pl, uint32_t n, uint32_t unc)
+{
+    (void)unc;
+    psink *p = a;
+    if (p->bad || p->fi >= p->f->n) { p->bad = 1; return 1; }
+    uint32_t cs = p->f->cs[p->fi];
+    if (n == cs + 1 && pl[n - 1] == 0 && p->fi + 1 == p->f->n) n = cs;   /* the pad XMemCompress leaves out */
+    if (n != cs || memcmp(p->blk + p->f->pay[p->fi], pl, n)) { p->bad = 1; return 1; }
+    p->fi++;
+    return 0;
+}
+
+/* the block blk[0, n) (its 4-byte size, frames, the bytes after them) decoded to dec[0, dn), as parts of PART_FRAMES
+ * frames of input. VG_OK, or VG_ERR (err set) when no setting makes it again or a part does not fit a segment. */
+static int put_parts(sr_build *b, uint32_t wbits, int *pref, const unsigned char *blk, size_t n, const unsigned char *dec,
+                     size_t dn, char *err, size_t errlen)
+{
+    flist f = { 0 };
+    size_t nch = (dn + LZX_FRAME - 1) / LZX_FRAME;
+    size_t *emitted = malloc((nch ? nch : 1) * sizeof *emitted);
+    unsigned char *skel = NULL;
+    int rc = VG_ERR, st = -1;
+    gstate G = { NULL, UINT64_MAX, 0 };
+    if (!emitted || walk(blk + 4, n - 4, f_collect, &f) < 0) { sr_seterr(err, errlen, "xcompress: out of memory"); goto done; }
+    for (size_t k = 0; k < f.n; ++k) { f.pay[k] += 4; f.hdr[k] += 4; }   /* (offsets of blk, after its size) */
+    for (size_t k = 0; k < NSETTINGS && st < 0; ++k) {
+        int s2 = (int)((*pref + k) % NSETTINGS);
+        if (new_mk(&G, wbits | (uint32_t)s2 << 8, dn)) { sr_seterr(err, errlen, "xcompress: out of memory"); goto done; }
+        psink p = { blk, &f, 0, 0 };
+        int r = LZXMK_OK;
+        for (size_t c = 0; c < nch && r == LZXMK_OK && !p.bad; ++c) {
+            size_t q = c * LZX_FRAME;
+            r = LzxMakecabCompress(G.mk, dec + q, (uint32_t)(dn - q < LZX_FRAME ? dn - q : LZX_FRAME), 0, 0, p_frame, &p);
+            emitted[c] = p.fi;
+        }
+        if (r == LZXMK_OK && !p.bad) r = LzxMakecabFlush(G.mk, p_frame, &p);
+        if (r == LZXMK_OK && !p.bad && p.fi == f.n) st = s2;
+    }
+    LzxMakecabFree(G.mk);
+    if (st < 0) { sr_seterr(err, errlen, "xcompress: a block of more than %u bytes that no setting makes again", SR_MAX_SEG); goto done; }
+    *pref = st;
+    skel = malloc(n);
+    if (!skel) { sr_seterr(err, errlen, "xcompress: out of memory"); goto done; }
+    for (size_t c0 = 0; c0 < nch; c0 += PART_FRAMES) {
+        size_t c1 = c0 + PART_FRAMES < nch ? c0 + PART_FRAMES : nch;
+        int first = c0 == 0, last = c1 == nch;
+        size_t f0 = first ? 0 : emitted[c0 - 1], f1 = last ? f.n : emitted[c1 - 1];
+        size_t start = first ? 0 : (f0 < f.n ? f.hdr[f0] : f.end + 4);
+        size_t end = last ? n : (f1 < f.n ? f.hdr[f1] : f.end + 4);
+        size_t sk = 0, at = start;
+        for (size_t k = f0; k < f1; ++k) { memcpy(skel + sk, blk + at, f.pay[k] - at); sk += f.pay[k] - at; at = f.pay[k] + f.cs[k]; }
+        if (at < end) { memcpy(skel + sk, blk + at, end - at); sk += end - at; }
+        size_t q0 = c0 * LZX_FRAME, q1 = c1 * LZX_FRAME < dn ? c1 * LZX_FRAME : dn;
+        uint32_t arg = wbits | (uint32_t)st << 8 | (first ? PART_FIRST : 0) | (last ? PART_LAST : 0);
+        if (end - start > SR_MAX_SEG) { sr_seterr(err, errlen, "xcompress: a part of a block does not fit a segment"); goto done; }
+        int r = sr_check(b, sr_build_count(b), K_PART, arg, blk + start, end - start, dec + q0, q1 - q0, skel, sk, err, errlen);
+        if (r <= 0) { if (!r) sr_seterr(err, errlen, "xcompress: a part of a block is not made again"); goto done; }
+        if (sr_put(b, K_PART, arg, end - start, dec + q0, q1 - q0, skel, sk, err, errlen) != VG_OK) goto done;
+    }
+    rc = VG_OK;
+done:
+    free(f.hdr); free(f.pay); free(f.cs); free(emitted); free(skel);
+    return rc;
+}
+
 static int xc_decode(const vg_reader *c, vg_writer *content, vg_writer *record, char *err, size_t errlen)
 {
     xhead h;
@@ -233,7 +407,7 @@ static int xc_decode(const vg_reader *c, vg_writer *content, vg_writer *record, 
         unsigned char sz[4];
         if (c->size - pos < 4 || sr_rd(c, pos, sz, 4) != VG_OK) { sr_seterr(err, errlen, "xcompress: a block at %llu runs past the stream", (unsigned long long)pos); goto done; }
         uint32_t bn = be32(sz);
-        if (bn > c->size - pos - 4 || bn > SR_MAX_SEG - 4) { sr_seterr(err, errlen, "xcompress: a block at %llu runs past the stream or its limit", (unsigned long long)pos); goto done; }
+        if (bn > c->size - pos - 4 || bn > XC_BLOCK_MAX) { sr_seterr(err, errlen, "xcompress: a block at %llu runs past the stream or its limit", (unsigned long long)pos); goto done; }
         size_t n = (size_t)bn + 4;
         free(blk); free(skel);
         blk = malloc(n); skel = malloc(n);
@@ -241,8 +415,10 @@ static int xc_decode(const vg_reader *c, vg_writer *content, vg_writer *record, 
         if (sr_rd(c, pos, blk, n) != VG_OK) { sr_seterr(err, errlen, "xcompress: a block does not read"); goto done; }
         /* decode it: one LZX stream */
         uint64_t left = h.usz - total;
-        size_t dcap = left < SR_MAX_SEG ? (size_t)left : SR_MAX_SEG;
-        if (!dec) { dec = malloc(SR_MAX_SEG); if (!dec) { sr_seterr(err, errlen, "xcompress: out of memory"); goto done; } }
+        size_t dcap = left < XC_BLOCK_MAX ? (size_t)left : (size_t)XC_BLOCK_MAX;
+        free(dec);
+        dec = malloc(dcap ? dcap : 1);
+        if (!dec) { sr_seterr(err, errlen, "xcompress: out of memory"); goto done; }
         lzxdec_reset(d);
         memcpy(skel, blk, 4);
         dctx x = { d, blk + 4, dec, 0, dcap, skel + 4, 0, 0, NULL };
@@ -251,6 +427,13 @@ static int xc_decode(const vg_reader *c, vg_writer *content, vg_writer *record, 
         if (x.dn == 0) { sr_seterr(err, errlen, "xcompress: a block of no frames before the stream's end"); goto done; }
         memcpy(skel + 4 + x.skn, blk + 4 + x.last, n - 4 - x.last);
         size_t skn = 4 + x.skn + (n - 4 - x.last);
+        if (x.dn > SR_MAX_SEG || n > SR_MAX_SEG) {
+            /* larger than a segment: in parts, each made by the compressor the part before left */
+            if (put_parts(b, h.wbits, &pref, blk, n, dec, x.dn, err, errlen) != VG_OK) goto done;
+            total += x.dn;
+            pos += n;
+            continue;
+        }
         /* made again by a setting of the LZX family, the one that made the last block first */
         int made = 0;
         for (size_t k = 0; k < NSETTINGS && !made; ++k) {
