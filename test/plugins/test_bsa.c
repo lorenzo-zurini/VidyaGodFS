@@ -132,6 +132,7 @@ static int round_trip(const char *label, const unsigned char *a, size_t n, ptest
 
 /* what a record's index head says: pieces, then stored, zlib family, zlib tokens, LZ4, RAW; and per piece flags */
 typedef struct rstats { uint64_t np, stored, zfam, ztok, lz4, raw, gaps, names, zhdrs, tails, pads, lzset; } rstats;
+static uint32_t rd32le(const unsigned char *p) { return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24; }
 static uint64_t rd64t(const unsigned char *p) { uint64_t v = 0; for (int i = 7; i >= 0; --i) v = v << 8 | p[i]; return v; }
 static int gv(const unsigned char *p, size_t n, size_t *i, uint64_t *v)
 {
@@ -679,6 +680,31 @@ static void real_bsa(const char *path)
     free(c.p); free(r.p); free(a);
 }
 
+/* recognition: a TES3 header (0x100 and two sizes) is common by chance (a Quake .lmp begins 00 01 00 00 80 00 00 00
+ * 00 00 00 00): only one with files, its first name at 0 and its name table ending in a NUL is one */
+static void case_tes3_recognition(void)
+{
+    const char *names[] = { "meshes\\a.nif", "textures\\b.dds" };
+    const unsigned char *data[] = { TEXT, RAND };
+    size_t n[] = { 1000, 500 };
+    ptest_buf b = make_tes3(names, data, n, 2);
+    ptest_mem m;
+    vg_reader r = ptest_reader(&m, b.p, b.n);
+    CHECK(P->recognise(&r) == 1);
+    unsigned char *x = malloc(b.n);
+    memcpy(x, b.p, b.n); p32(x + 12 + 16, 1);          /* the first name not at 0 */
+    r = ptest_reader(&m, x, b.n);
+    CHECK(P->recognise(&r) == 0);
+    memcpy(x, b.p, b.n); x[12 + rd32le(b.p + 4) - 1] = 'x';   /* the name table not ended */
+    CHECK(P->recognise(&r) == 0);
+    memcpy(x, b.p, b.n); p32(x + 12, 0x7FFFFFF);       /* the first file past the end */
+    CHECK(P->recognise(&r) == 0);
+    unsigned char lmp[600] = { 0, 1, 0, 0, 0x80, 0, 0, 0 };
+    r = ptest_reader(&m, lmp, sizeof lmp);
+    CHECK(P->recognise(&r) == 0);
+    free(x); free(b.p);
+}
+
 int main(int argc, char **argv)
 {
     P = vg_plugin_find("BSA", 1);
@@ -694,6 +720,7 @@ int main(int argc, char **argv)
     case_103();
     fprintf(stderr, "TES3\n");
     case_tes3();
+    case_tes3_recognition();
     fprintf(stderr, "a compressed file with no stream\n");
     case_raw_zlib();
     fprintf(stderr, "hostile archives and records\n");

@@ -516,11 +516,34 @@ done:
 
 /* ---- recognise and list ------------------------------------------------------------------------------------------- */
 
+/* Whether the archive's structure reads as zip's: an end record (and its zip64 records), a central directory that fits
+ * before it, and its first entry a central directory entry whose local header is one too (where the end record says,
+ * or past a self-extractor's bytes). An archive of no entries is one only when it is nothing but its end record and
+ * comment (a file that merely ends in an empty end record, as FTEQCC's progs.dat files do, is not). */
 static int zip_recognise(const vg_reader *c)
 {
-    uint64_t at;
-    unsigned char e22[22];
-    return find_eocd(c, &at, e22);
+    uint64_t eocd;
+    unsigned char e22[22], b[64];
+    if (!find_eocd(c, &eocd, e22)) return 0;
+    uint64_t count = rd16(e22 + 10), cd_size = rd32(e22 + 12), cd_at = rd32(e22 + 16), cd_end = eocd;
+    if (eocd >= 20 && rd(c, eocd - 20, b, 20) == VG_OK && rd32(b) == 0x07064b50) {
+        uint64_t z64 = rd64(b + 8), loc = eocd - 20;
+        int ok = z64 <= loc && loc - z64 >= 56 && rd(c, z64, b, 56) == VG_OK && rd32(b) == 0x06064b50;
+        if (!ok && loc >= 56) { z64 = loc - 56; ok = rd(c, z64, b, 56) == VG_OK && rd32(b) == 0x06064b50; }
+        if (!ok) return 0;
+        count = rd64(b + 32); cd_size = rd64(b + 40); cd_at = rd64(b + 48); cd_end = z64;
+    }
+    if (count == 0) return eocd == 0;
+    if (cd_at > cd_end || cd_size > cd_end - cd_at || cd_size < 46) return 0;
+    uint64_t shift = 0;
+    if (!(rd(c, cd_at, b, 46) == VG_OK && rd32(b) == 0x02014b50)) {
+        shift = cd_end - (cd_at + cd_size);
+        if (!shift || rd(c, cd_at + shift, b, 46) != VG_OK || rd32(b) != 0x02014b50) return 0;
+    }
+    uint64_t local = rd32(b + 42);
+    unsigned char l4[4];
+    if (local != 0xFFFFFFFFu && (local > c->size - shift || rd(c, local + shift, l4, 4) != VG_OK || rd32(l4) != 0x04034b50)) return 0;
+    return 1;
 }
 
 typedef struct item { const char *p; uint32_t n, ent; } item;   /* ent: NONE for a folder */

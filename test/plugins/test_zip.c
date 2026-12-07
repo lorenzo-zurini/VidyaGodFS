@@ -1043,6 +1043,46 @@ static void suite(void)
     }
 }
 
+/* recognition: a zip's structure, not an end record found by chance (FTEQCC's progs.dat ends in an empty one) */
+static void case_recognition(void)
+{
+    unsigned char *t = malloc(5000);
+    for (int i = 0; i < 5000; ++i) t[i] = (unsigned char)"progs.dat bytes "[i % 16];
+    zspec e[2] = { { "a.txt", 0, 0, 0, 0, 0, t, 3000, 3000, -1, 0, 0 }, { "b.txt", 0, 0, 0, 0, 0, t + 3000, 100, 100, -1, 0, 0 } };
+    ptest_buf z = mkzip(e, 2, 0, 0);
+    ptest_mem m;
+    vg_reader r = ptest_reader(&m, z.p, z.n);
+    CHECK(P->recognise(&r) == 1);
+    /* bytes before it (a self-extractor's): still one */
+    ptest_buf sfx = { 0 };
+    ptest_buf_write(&sfx, t, 777);
+    ptest_buf_write(&sfx, z.p, z.n);
+    r = ptest_reader(&m, sfx.p, sfx.n);
+    CHECK(P->recognise(&r) == 1);
+    /* the first directory entry's local header is not one */
+    unsigned char *x = malloc(z.n);
+    memcpy(x, z.p, z.n); x[0] = 'Q';
+    r = ptest_reader(&m, x, z.n);
+    CHECK(P->recognise(&r) == 0);
+    /* the directory is not where the end record says */
+    memcpy(x, z.p, z.n);
+    const unsigned char *q = z.p + z.n - 6;   /* the end record's directory offset */
+    uint32_t cd = (uint32_t)q[0] | (uint32_t)q[1] << 8 | (uint32_t)q[2] << 16 | (uint32_t)q[3] << 24;
+    x[cd] = 'Q';
+    r = ptest_reader(&m, x, z.n);
+    CHECK(P->recognise(&r) == 0);
+    /* an empty zip is one; data that merely ends in an empty end record (its directory at the record) is not */
+    ptest_buf empty = mkzip(e, 0, 0, 0);
+    r = ptest_reader(&m, empty.p, empty.n);
+    CHECK(P->recognise(&r) == 1);
+    ptest_buf progs = { 0 };
+    ptest_buf_write(&progs, t, 5000);
+    w32(&progs, 0x06054b50); w16(&progs, 0); w16(&progs, 0); w16(&progs, 0); w16(&progs, 0); w32(&progs, 0); w32(&progs, 5000); w16(&progs, 0);
+    r = ptest_reader(&m, progs.p, progs.n);
+    CHECK(P->recognise(&r) == 0);
+    free(x); free(z.p); free(sfx.p); free(empty.p); free(progs.p); free(t);
+}
+
 int main(int argc, char **argv)
 {
     const char *tmp = getenv("TMPDIR");
@@ -1055,6 +1095,7 @@ int main(int argc, char **argv)
         CHECK(P != NULL && P->version == V);
         if (!P) return PTEST_DONE();
         fprintf(stderr, "ZIP %u\n", V);
+        case_recognition();
         suite();
     }
     V = 2;

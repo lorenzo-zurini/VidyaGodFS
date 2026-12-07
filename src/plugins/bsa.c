@@ -381,13 +381,25 @@ static int bheads(barc *a, const vg_reader *c, char *err, size_t errlen)
     return VG_OK;
 }
 
+/* A TES3 header is a 32-bit 0x100 and two sizes, which other files begin with by chance (Quake's rerelease has a .lmp
+ * that does): recognised only with at least one file, the first name at offset 0 of the name table, the name table
+ * ending in a NUL, and the first file inside the archive. */
 static int bsa_recognise(const vg_reader *c)
 {
     unsigned char h[36];
     uint64_t avail = c->size < 36 ? c->size : 36;
     if (avail < 12 || rd(c, 0, h, (size_t)avail) != VG_OK) return 0;
     int t;
-    return dir_size(h, avail, c->size, &t) != 0;
+    uint64_t n = dir_size(h, avail, c->size, &t);
+    if (!n) return 0;
+    if (!t) return 1;
+    uint64_t hoff = rd32(h + 4), nfi = rd32(h + 8);
+    unsigned char r[8], z;
+    if (nfi == 0 || hoff < 12 * nfi + 1) return 0;
+    if (rd(c, 12, r, 8) != VG_OK || rd32(r + 4) > c->size - n || rd32(r) > c->size - n - rd32(r + 4)) return 0;
+    if (rd(c, 12 + 8 * nfi, r, 4) != VG_OK || rd32(r) != 0) return 0;
+    if (rd(c, 12 + hoff - 1, &z, 1) != VG_OK || z != 0) return 0;
+    return 1;
 }
 
 /* ---- names -------------------------------------------------------------------------------------------------------- */
