@@ -35,13 +35,14 @@ enum { K_IMP = SR_CODED };
 
 static uint32_t rd32(const unsigned char *p) { return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24; }
 
-typedef struct c3 { uint32_t nslots, nused; uint32_t *slot; uint64_t *at, *end; } c3;   /* used missions: slot, range */
+typedef struct c3 { uint32_t nslots, nused; uint32_t *slot; uint64_t *at, *end; uint32_t head; const char *member; } c3;   /* used missions: slot, range; the raw bytes opening each; its member's name (NULL: "mission_NN") */
 
 static void c3_free(c3 *t) { free(t->slot); free(t->at); free(t->end); memset(t, 0, sizeof *t); }
 
 static int c3_open(const vg_reader *c, c3 *t, char *err, size_t errlen)
 {
     memset(t, 0, sizeof *t);
+    t->head = 8;
     unsigned char h[C3_TABLE_MAX];
     if (c->size < 16 || sr_rd(c, 0, h, 4) != VG_OK) { sr_seterr(err, errlen, "c3pak: too small"); return VG_ERR; }
     const uint32_t tl = rd32(h);
@@ -173,8 +174,8 @@ static int walk(const vg_reader *c, const c3 *t, work *W, const walker *k, char 
         if (!m) { sr_seterr(err, errlen, "c3pak: out of memory"); goto done; }
         if (sr_rd(c, a, m, mn) != VG_OK) { sr_seterr(err, errlen, "c3pak: the pack does not read"); goto done; }
         if (k->mission && k->mission(k->u, t->slot[i], 1)) goto fail;
-        if (k->raw(k->u, a, 8)) goto fail;
-        size_t p = 8, run = 8;
+        if (k->raw(k->u, a, t->head)) goto fail;
+        size_t p = t->head, run = t->head;
         while (p < mn) {
             size_t dn, keep;
             if (!chunk_at(W, m, mn, p, p == run ? 2 : C3_SCAN_MIN, &dn, &keep)) { p++; continue; }
@@ -198,7 +199,7 @@ done:
 }
 
 /* list: the content's layout */
-typedef struct lstate { sr_list *l; uint64_t cat, start; char *err; size_t errlen; } lstate;
+typedef struct lstate { sr_list *l; uint64_t cat, start; char *err; size_t errlen; const char *member; } lstate;
 static int l_raw(void *u, uint64_t at, uint64_t n) { (void)u; (void)at; (void)n; return 0; }
 static int l_stored(void *u, uint64_t at, uint64_t n) { (void)at; ((lstate *)u)->cat += n; return 0; }
 static int l_coded(void *u, uint64_t at, uint64_t n, const unsigned char *s, const unsigned char *d, size_t dn, size_t keep)
@@ -208,17 +209,19 @@ static int l_mission(void *u, uint32_t slot, int start)
     lstate *L = u;
     if (start) { L->start = L->cat; return 0; }
     char name[32];
-    const int nl = snprintf(name, sizeof name, "mission_%02u", slot);
+    const int nl = L->member ? snprintf(name, sizeof name, "%s", L->member) : snprintf(name, sizeof name, "mission_%02u", slot);
     return sr_list_add(L->l, (const unsigned char *)name, (size_t)nl, L->start, L->cat - L->start, L->err, L->errlen) != VG_OK;
 }
 
-static int c3_list(const vg_reader *c, vg_member_fn fn, void *user, char *err, size_t errlen)
+typedef int (*opener)(const vg_reader *c, c3 *t, char *err, size_t errlen);
+
+static int list_with(opener open, const vg_reader *c, vg_member_fn fn, void *user, char *err, size_t errlen)
 {
     c3 t;
     if (err && errlen) err[0] = 0;
-    if (c3_open(c, &t, err, errlen) != VG_OK) return VG_ERR;
+    if (open(c, &t, err, errlen) != VG_OK) return VG_ERR;
     work W = { pki_new(), malloc(C3_DEC_MAX), C3_DEC_MAX };
-    lstate L = { sr_list_new(), 0, 0, err, errlen };
+    lstate L = { sr_list_new(), 0, 0, err, errlen, t.member };
     int rc = VG_ERR;
     if (!W.w || !W.dec || !L.l) { sr_seterr(err, errlen, "c3pak: out of memory"); goto done; }
     const walker k = { l_raw, l_stored, l_coded, l_mission, &L };
@@ -247,20 +250,20 @@ static int d_coded(void *u, uint64_t at, uint64_t n, const unsigned char *s, con
     return sr_put(D->b, K_IMP, arg, n, d, dn, s + keep, n - keep, D->err, D->errlen) != VG_OK;
 }
 
-static int c3_decode(const vg_reader *c, vg_writer *content, vg_writer *record, char *err, size_t errlen)
+static int decode_with(opener open, const sr_plugin *sp, const vg_reader *c, vg_writer *content, vg_writer *record, char *err, size_t errlen)
 {
     c3 t;
     if (err && errlen) err[0] = 0;
-    if (c3_open(c, &t, err, errlen) != VG_OK) return VG_ERR;
+    if (open(c, &t, err, errlen) != VG_OK) return VG_ERR;
     work W = { pki_new(), malloc(C3_DEC_MAX), C3_DEC_MAX };
-    dstate D = { sr_build_new(&SP, content, record, NULL, 0, err, errlen), c, err, errlen, 0, 0, 0 };
+    dstate D = { sr_build_new(sp, content, record, NULL, 0, err, errlen), c, err, errlen, 0, 0, 0 };
     int rc = VG_ERR;
     if (!W.w || !W.dec || !D.b) { if (D.b) sr_seterr(err, errlen, "c3pak: out of memory"); goto done; }
     const walker k = { d_raw, d_stored, d_coded, NULL, &D };
     if (walk(c, &t, &W, &k, err, errlen) != VG_OK) goto done;
     rc = sr_finish(D.b, c->size, err, errlen);
     if (rc == VG_OK)
-        sr_seterr(err, errlen, "c3pak: %u missions, %llu chunks made again by implode (%llu tail bytes kept), %llu raw bytes stored", t.nused,
+        sr_seterr(err, errlen, "%s: %u missions, %llu chunks made again by implode (%llu tail bytes kept), %llu raw bytes stored", sp->tag, t.nused,
                   (unsigned long long)D.coded, (unsigned long long)D.tails, (unsigned long long)D.stored);
 done:
     sr_build_free(D.b);
@@ -268,6 +271,9 @@ done:
     c3_free(&t);
     return rc;
 }
+
+static int c3_list(const vg_reader *c, vg_member_fn fn, void *user, char *err, size_t errlen) { return list_with(c3_open, c, fn, user, err, errlen); }
+static int c3_decode(const vg_reader *c, vg_writer *content, vg_writer *record, char *err, size_t errlen) { return decode_with(c3_open, &SP, c, content, record, err, errlen); }
 
 static uint64_t c3_encoded_size(const vg_reader *content, const vg_reader *record, char *err, size_t errlen) { return sr_encoded_size(&SP, content, record, err, errlen); }
 static void *c3_encoder_open(const vg_reader *content, const vg_reader *record, char *err, size_t errlen) { return sr_enc_open(&SP, content, record, err, errlen); }
@@ -278,5 +284,50 @@ const vg_plugin vg_plugin_c3pak = {
     VG_PLUGIN_ABI, "C3PAK", 1,
     "Caesar III mission pack (mission1.pak: saved games of PKWARE DCL chunks and raw runs), the chunks made again by PKWARE's implode",
     c3_recognise, c3_list, c3_decode, c3_encoded_size, c3_encoder_open, c3_encode, c3_encoder_close,
+    0, NULL, NULL, NULL, NULL   /* no side inputs */
+};
+
+/* ==== ZEUSPAK, version 1 ============================================================================================== *
+ *
+ * Zeus: Master of Olympus's adventures (Adventures/<name>.pak: an adventure's episodes as the game saves its state):
+ * the format's number 0x22A7 (32 bits), then the state in the same CHUNKS as a Caesar III mission (a 32-bit length and a
+ * PKWARE DCL stream, or raw bytes of sizes only the game knows). The whole file is one "mission": its first 4 bytes
+ * RAW, then the chunks found and coded exactly as C3PAK's (segrec.h, implode made again by pki), the raw runs between
+ * them STORED. MEMBERS: "adventure", every chunk's bytes in order, exploded or raw. Record magic "VGZSPK1".
+ * Recognised: 0x22A7 and at least 16 bytes. (Its saved games, .sav, and maps, .map, have other headers: not these.) */
+
+static const sr_plugin SPZ = { "zeuspak", { 'V', 'G', 'Z', 'S', 'P', 'K', '1', 0 }, 1, gen, g_new, g_free, g_check };
+
+static int zeus_open(const vg_reader *c, c3 *t, char *err, size_t errlen)
+{
+    memset(t, 0, sizeof *t);
+    unsigned char h[4];
+    if (c->size < 16 || sr_rd(c, 0, h, 4) != VG_OK || rd32(h) != 0x22A7u) { sr_seterr(err, errlen, "zeuspak: not a Zeus adventure (0x22A7)"); return VG_ERR; }
+    if (c->size > SR_MAX_SEG) { sr_seterr(err, errlen, "zeuspak: larger than %u bytes", SR_MAX_SEG); return VG_ERR; }
+    t->nslots = t->nused = 1;
+    t->slot = calloc(1, sizeof *t->slot); t->at = calloc(1, sizeof *t->at); t->end = calloc(1, sizeof *t->end);
+    if (!t->slot || !t->at || !t->end) { c3_free(t); sr_seterr(err, errlen, "zeuspak: out of memory"); return VG_ERR; }
+    t->end[0] = c->size;
+    t->head = 4;
+    t->member = "adventure";
+    return VG_OK;
+}
+
+static int zeus_recognise(const vg_reader *c)
+{
+    c3 t;
+    if (zeus_open(c, &t, NULL, 0) != VG_OK) return 0;
+    c3_free(&t);
+    return 1;
+}
+static int zeus_list(const vg_reader *c, vg_member_fn fn, void *user, char *err, size_t errlen) { return list_with(zeus_open, c, fn, user, err, errlen); }
+static int zeus_decode(const vg_reader *c, vg_writer *content, vg_writer *record, char *err, size_t errlen) { return decode_with(zeus_open, &SPZ, c, content, record, err, errlen); }
+static uint64_t zeus_encoded_size(const vg_reader *content, const vg_reader *record, char *err, size_t errlen) { return sr_encoded_size(&SPZ, content, record, err, errlen); }
+static void *zeus_encoder_open(const vg_reader *content, const vg_reader *record, char *err, size_t errlen) { return sr_enc_open(&SPZ, content, record, err, errlen); }
+
+const vg_plugin vg_plugin_zeuspak = {
+    VG_PLUGIN_ABI, "ZEUSPAK", 1,
+    "Zeus: Master of Olympus adventure (Adventures/*.pak: a saved state of PKWARE DCL chunks and raw runs), the chunks made again by PKWARE's implode",
+    zeus_recognise, zeus_list, zeus_decode, zeus_encoded_size, zeus_encoder_open, c3_encode, c3_encoder_close,
     0, NULL, NULL, NULL, NULL   /* no side inputs */
 };

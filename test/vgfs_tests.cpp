@@ -10994,6 +10994,32 @@ TEST(caesar3_mission_pack_through_the_host) {
     CHECK(X.R.size() < 600);
 }
 
+// ==========================================================================
+// Zeus: Master of Olympus's adventures through the host (src/plugins/c3pak.c's ZEUSPAK; its own tests:
+// test/plugins/test_zeuspak.c): 0x22A7, a raw run, a PKWARE DCL chunk behind its length, a raw run; ZEUSPAK lists the
+// "adventure" as its bytes (raw, exploded, raw), decodes with a small record and CodedSource makes it again bit for bit.
+// ==========================================================================
+TEST(zeus_adventure_through_the_host) {
+    std::vector<uint8_t> Grid(51984), Run(333);
+    for (size_t I = 0; I < Grid.size(); ++I) Grid[I] = uint8_t(I % 228 < 150 ? 0 : 1 + I % 5);
+    for (size_t I = 0; I < Run.size(); ++I) Run[I] = uint8_t((I * 2654435761u) >> 11);
+    dcl *W = dcl_new();
+    size_t Len = 0;
+    dcl_implode(W, Grid.data(), Grid.size(), 0, 6, nullptr, 0, &Len);
+    std::vector<uint8_t> Z(Len);
+    dcl_implode(W, Grid.data(), Grid.size(), 0, 6, Z.data(), Len, &Len);
+    dcl_free(W);
+    std::vector<uint8_t> P;
+    auto U32 = [&](uint32_t V) { for (int I = 0; I < 4; ++I) P.push_back(uint8_t(V >> (8 * I))); };
+    U32(0x22A7); P.insert(P.end(), Run.begin(), Run.begin() + 20); U32(uint32_t(Z.size()));
+    P.insert(P.end(), Z.begin(), Z.end());
+    P.insert(P.end(), Run.begin(), Run.end());
+    NxCoded X = NxRound("ZEUSPAK", 1, P);
+    CHECK(X.Ok && X.Ms.size() == 1 && NxFind(X.Ms, "adventure"));
+    CHECK(X.C.size() == 20 + Grid.size() + Run.size() && std::memcmp(X.C.data() + 20, Grid.data(), Grid.size()) == 0);
+    CHECK(X.R.size() < 600);
+}
+
 // The NSO plugin through the host (src/plugins/nso.c; its own test: test/plugins/test_nso.c). A Switch executable as an
 // ExeFS holds it: a 0x100-byte header, a one-byte module name, text and rodata LZ4 blocks LZ4 1.9.4's default compressor
 // made, data stored, each segment's SHA-256 in the header. NSO lists text, rodata and data as members of its content (the

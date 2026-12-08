@@ -51,6 +51,7 @@ extern const vg_plugin vg_plugin_tentonspak;
 extern const vg_plugin vg_plugin_uepak;
 extern const vg_plugin vg_plugin_xdvdfs;
 extern const vg_plugin vg_plugin_xz;
+extern const vg_plugin vg_plugin_zeuspak;
 extern const vg_plugin vg_plugin_zip;
 extern const vg_plugin vg_plugin_zip2;
 extern const vg_plugin vg_plugin_bnd;
@@ -238,6 +239,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_yaz0,
     &vg_plugin_yaz02,
     &vg_plugin_yaz03,
+    &vg_plugin_zeuspak,
     &vg_plugin_zip,
     &vg_plugin_zip2,
     &vg_plugin_zipseq,
