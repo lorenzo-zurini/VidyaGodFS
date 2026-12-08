@@ -162,7 +162,7 @@ static int read_rinfo(const ptest_buf *record, rinfo *ri)
         ri->ns = ns; ri->ncp = ncp;
         return 1;
     }
-    if (record->n >= 40 && memcmp(record->p + record->n - 40, "VGZIPRC2", 8) == 0) {
+    if (record->n >= 40 && (memcmp(record->p + record->n - 40, "VGZIPRC2", 8) == 0 || memcmp(record->p + record->n - 40, "VGZIPRC3", 8) == 0)) {
         const unsigned char *t = record->p + record->n - 40;
         uint64_t at = rd64t(t + 24), n = rd64t(t + 32), ns, data_end = 0, rec_at = 0;
         if (at + n + 40 != record->n) return 0;
@@ -175,7 +175,7 @@ static int read_rinfo(const ptest_buf *record, rinfo *ri)
             uint64_t gap, usize, tail, ncp;
             if (gv(p, n, &i, &gap) || gv(p, n, &i, &S->csize) || gv(p, n, &i, &usize) || gv(p, n, &i, &tail) || gv(p, n, &i, &S->rec_n) || gv(p, n, &i, &ncp)) return 0;
             S->data_at = data_end + gap; S->rec_at = rec_at; S->cp_first = ri->ncp; S->ncp = ncp;
-            S->kind = S->rec_at < record->n ? record->p[S->rec_at] : 0;
+            S->kind = tail == S->csize ? 0 : S->rec_at < record->n ? record->p[S->rec_at] : 0;   /* (ZIP 3: a RAW stream, kind 0) */
             uint64_t ob = 0, d;
             for (uint64_t j = 0; j < ncp; ++j) {
                 if (gv(p, n, &i, &d)) return 0;
@@ -1103,6 +1103,70 @@ static void case_recognition(void)
     free(x); free(z.p); free(sfx.p); free(empty.p); free(progs.p); free(t);
 }
 
+/* ZIP 3: a member whose deflate stream inflates to other than its stated size (3 bytes short, 4 past: Crysis's two
+ * terraintexture.pak) or not at all is kept RAW, the other members decoded; ZIP 2 refuses all three archives */
+static ptest_buf deflated(const unsigned char *d, size_t n)
+{
+    ptest_buf b = { 0 };
+    z_stream z;
+    memset(&z, 0, sizeof z);
+    deflateInit2(&z, 6, Z_DEFLATED, -15, 8, Z_DEFAULT_STRATEGY);
+    b.p = malloc(n + 1024); b.cap = n + 1024;
+    z.next_in = (unsigned char *)d; z.avail_in = (uInt)n; z.next_out = b.p; z.avail_out = (uInt)b.cap;
+    deflate(&z, Z_FINISH);
+    b.n = z.total_out;
+    deflateEnd(&z);
+    return b;
+}
+
+static void case_raw3(void)
+{
+    const vg_plugin *Z2 = vg_plugin_find("ZIP", 2), *Z3 = vg_plugin_find("ZIP", 3), *keep = P;
+    CHECK(Z3 != NULL);
+    if (!Z3) return;
+    unsigned char *t = malloc(60000);
+    for (int i = 0; i < 60000; ++i) t[i] = (unsigned char)"terraintexture tile "[i % 20] ^ (unsigned char)(i / 977);
+    ptest_buf a = deflated(t, 20000), b = deflated(t + 20000, 30000), c = deflated(t + 50000, 10000);
+    unsigned char junk[300];
+    for (int i = 0; i < 300; ++i) junk[i] = (unsigned char)(i * 151 + 7);
+    ptest_buf d = deflated(t + 20000, 30000);
+    memset(d.p + d.n / 2, 0xFF, 40);           /* damaged half way */
+    struct { uint64_t usize; const unsigned char *data; size_t n; const char *label; } cases[4] = {
+        { 30000 + 3, b.p, b.n, "short" },      /* inflates 3 bytes short of its header */
+        { 30000 - 4, b.p, b.n, "past" },       /* inflates past it */
+        { 5000, junk, 300, "no stream" },      /* does not inflate */
+        { 30000, d.p, d.n, "damaged" } };      /* inflates half way */
+    for (int k = 0; k < 4; ++k) {
+        zspec e[3] = { { "a.raw", 0, 8, 0, 0, 0, a.p, a.n, 20000, -1, 0, 0 }, { "tile2_5.raw", 0, 8, 0, 0, 0, cases[k].data, cases[k].n, cases[k].usize, -1, 0, 0 },
+                       { "c.raw", 0, 8, 0, 0, 0, c.p, c.n, 10000, -1, 0, 0 } };
+        ptest_buf z = mkzip(e, 3, 0, 0), co, re;
+        char err[256] = "";
+        P = Z2;
+        CHECK(do_decode(z.p, z.n, &co, &re, err) == VG_ERR);
+        free(co.p); free(re.p);
+        P = Z3;
+        if (round_trip(cases[k].label, z.p, z.n, &co, &re, 30)) {
+            listing L;
+            CHECK(do_list(z.p, z.n, &L, err) == VG_OK);
+            const lmember *m = find_member(&L, "a.raw");
+            CHECK(m && m->size == 20000 && !memcmp(co.p + m->at, t, 20000));
+            m = find_member(&L, "c.raw");
+            CHECK(m && m->size == 10000 && !memcmp(co.p + m->at, t + 50000, 10000));
+            m = find_member(&L, "tile2_5.raw");
+            CHECK(m && m->size == cases[k].usize);
+            if (m && k == 0) CHECK(!memcmp(co.p + m->at, t + 20000, 30000) && !co.p[m->at + 30000] && !co.p[m->at + 30002]);   /* zeros after */
+            if (m && k == 1) CHECK(!memcmp(co.p + m->at, t + 20000, 30000 - 4));                                              /* cut */
+            free_listing(&L);
+            CHECK(re.n > cases[k].n && re.n < cases[k].n + 1200);   /* the raw stream whole, a.raw and c.raw as zlib's */
+            fprintf(stderr, "  ZIP 3 %s: %zu bytes, record %zu\n", cases[k].label, z.n, re.n);
+            free(co.p); free(re.p);
+        }
+        free(z.p);
+    }
+    P = keep;
+    free(a.p); free(b.p); free(c.p); free(d.p); free(t);
+}
+
 int main(int argc, char **argv)
 {
     const char *tmp = getenv("TMPDIR");
@@ -1125,9 +1189,13 @@ int main(int argc, char **argv)
     family_python();
     family_cases();
     family_refusals();
+    fprintf(stderr, "ZIP 3: raw streams\n");
+    case_raw3();
     if (!getenv("ZIP_NO_BIG")) family_big();
+    /* real archives under versions 1 and 2, or (ZIP_REAL_V=3) under version 3 only (archives 1 and 2 refuse) */
+    const char *rv = getenv("ZIP_REAL_V");
     for (int i = 1; i < argc; ++i)
-        for (V = 1; V <= 2; ++V) { P = vg_plugin_find("ZIP", V); real_zip(argv[i]); }
+        for (V = rv ? (uint32_t)atoi(rv) : 1; V <= (rv ? (uint32_t)atoi(rv) : 2); ++V) { P = vg_plugin_find("ZIP", V); real_zip(argv[i]); }
     if (!getenv("ZIP_KEEP")) sh("rm -rf '%s'", dir);
     return PTEST_DONE();
 }
