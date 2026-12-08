@@ -4822,6 +4822,45 @@ TEST(nam_bundle_plugins_through_the_host) {
     }
 }
 
+
+// ==========================================================================
+// EA UK's link files through the host (src/plugins/ccd.c; its own test: test/plugins/test_ccd.c): a .ccd of a folder
+// holding two files over one RefPack stream whose head is 0x15 0xFB (literal runs and its end) lists both files at
+// their bytes of the decoded stream, and CodedSource makes the file again bit for bit from content + record.
+// ==========================================================================
+TEST(ccd_link_file_through_the_host) {
+    std::vector<uint8_t> Data(1000);
+    for (size_t I = 0; I < Data.size(); ++I) Data[I] = uint8_t("quidditch world cup "[I % 20] + I / 97);
+    std::vector<uint8_t> S = { 0x15, 0xFB, 0, 0, uint8_t(Data.size() >> 8), uint8_t(Data.size()) };
+    for (size_t At = 0; At < Data.size();) {
+        const size_t K = std::min<size_t>(112, (Data.size() - At) & ~size_t(3));
+        if (K == 0) break;
+        S.push_back(uint8_t(0xE0 + (K - 4) / 4));
+        S.insert(S.end(), Data.begin() + long(At), Data.begin() + long(At + K));
+        At += K;
+    }
+    S.push_back(0xFC);
+    std::vector<uint8_t> H;
+    auto U32 = [&](uint32_t V) { for (int I = 0; I < 4; ++I) H.push_back(uint8_t(V >> (8 * I))); };
+    const uint32_t Ftab = 32 + 24 * 2, Names = Ftab + 16 * 2;
+    const std::string N = std::string("\0", 1) + "logos" + std::string("\0", 1) + "a.fsh" + std::string("\0", 1) + "b.txt" + std::string("\0", 1);
+    const uint32_t HSize = Names + uint32_t(N.size()) + 5;
+    H.insert(H.end(), { 'F', 'K', 'N', 'L' }); U32(2); U32(HSize); U32(uint32_t(Data.size())); U32(uint32_t(S.size())); U32(2); U32(2); U32(0x53545245);
+    U32(Names); U32(40); U32(Ftab); U32(Ftab); U32(0); U32(1);                     // the root: no files, one folder
+    U32(Names + 1); U32(64); U32(Ftab); U32(Ftab + 32); U32(2); U32(0);            // logos: two files
+    U32(Names + 7); U32(0); U32(600); U32(600);
+    U32(Names + 13); U32(600); U32(400); U32(400);
+    H.insert(H.end(), N.begin(), N.end());
+    H.insert(H.end(), { 0x55, 0x55, 0xAE, 0xAE, 0x8A });
+    CHECK_EQ(H.size(), size_t(HSize));
+    H.insert(H.end(), S.begin(), S.end());
+    NxCoded X = NxRound("CCD", 1, H);
+    CHECK(X.Ok && X.C == Data);
+    const plugins::Member *A = NxFind(X.Ms, "logos/a.fsh"), *B = NxFind(X.Ms, "logos/b.txt");
+    CHECK(A && A->where == VG_IN_CONTENT && A->size == 600 && A->extents.size() == 1 && A->extents[0].at == 0);
+    CHECK(B && B->size == 400 && B->extents.size() == 1 && B->extents[0].at == 600);
+}
+
 // KEEP-subtree durability: MODIFYING a file that exists only in a LOWER layer, under an rw-passthrough
 // subtree, must copy up INTO the passthrough source (durable) — not the ephemeral writelayer. This was
 // the "seeded config never persists the game's changes" hole: creates went durable, edits vanished.
