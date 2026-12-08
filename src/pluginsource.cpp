@@ -1,9 +1,11 @@
 // pluginsource.cpp - see pluginsource.h.
 #include "pluginsource.h"
 
+#include <list>
 #include <mutex>
 
 namespace plugins {
+int MaxOpenEncoders = 32;
 namespace {
 
 int ReadAt(void *Ctx, uint64_t At, void *Buf, size_t N)
@@ -28,7 +30,18 @@ int OnMember(void *User, const vg_member *M)
     return VG_OK;
 }
 
-// A coded container, made range by range by one encoder (its calls one at a time)
+// A coded container, made range by range by one encoder (its calls one at a time). Its encoder is open only while it
+// is read: opened at its first read, let go once a read reaches the end, and at most MaxOpenEncoders are open at once
+// across every coded source (opening one more lets go of the one read least recently that is not being read now). A
+// store keeps one source per CID for its life: TotK's validate, 12-08, held some 26,700 zstd encoders (1 MB each) and
+// 24,000 segment cursors open at once, 34 GB. The bytes are the encoder's either way: a later read starts it over, as
+// reading backwards does.
+struct Coded;
+struct OpenEncoders {
+    std::mutex mu;
+    std::list<Coded *> lru;                              // most recently read first
+    static OpenEncoders &Get() { static OpenEncoders O; return O; }
+};
 struct Coded : ByteSource {
     const vg_plugin *P = nullptr;
     std::shared_ptr<ByteSource> content, record;
@@ -38,22 +51,45 @@ struct Coded : ByteSource {
     void *enc = nullptr;
     uint64_t n = 0;
     std::mutex mu;
-    ~Coded() override { if (enc) P->encoder_close(enc); }
+    bool listed = false;
+    std::list<Coded *>::iterator at;
+    ~Coded() override { std::lock_guard<std::mutex> G(mu); let_go(); }
     void *open(char *E, size_t En) {
         return P->nsides ? P->encoder_open_sides(&rc, &rr, rs.data(), E, En) : P->encoder_open(&rc, &rr, E, En);
     }
-    //The encoder is let go once a read reaches the end, and opened again only if the source is read again: a source kept
-    //(a store keeps one per CID for its life) holds no encoder state. TotK's validate, 12-08: thousands of zstd rebuilds
-    //checked one after another, each keeping its btultra2 window and match tables, grew past 12 GB. The bytes are the
-    //encoder's either way (a later read starts it over, as reading backwards does).
+    void let_go() {                                     // (its mu held)
+        if (enc) { P->encoder_close(enc); enc = nullptr; }
+        auto &O = OpenEncoders::Get();
+        std::lock_guard<std::mutex> G(O.mu);
+        if (listed) { O.lru.erase(at); listed = false; }
+    }
+    void used() {                                       // (its mu held, its encoder open): first in line, others let go past the cap
+        auto &O = OpenEncoders::Get();
+        std::lock_guard<std::mutex> G(O.mu);            // (held throughout: a source listed cannot finish its destructor meanwhile)
+        if (listed) O.lru.splice(O.lru.begin(), O.lru, at);
+        else { O.lru.push_front(this); at = O.lru.begin(); listed = true; }
+        const size_t Cap = static_cast<size_t>(std::max(1, MaxOpenEncoders));
+        for (auto It = O.lru.end(); O.lru.size() > Cap && It != O.lru.begin();)
+        {
+            --It;
+            Coded *X = *It;
+            if (X == this) continue;
+            std::unique_lock<std::mutex> L(X->mu, std::try_to_lock);   // (one being read now, or going, keeps its place)
+            if (!L.owns_lock()) continue;
+            if (X->enc) { X->P->encoder_close(X->enc); X->enc = nullptr; }
+            X->listed = false;
+            It = O.lru.erase(It);
+        }
+    }
     ssize_t pread(void *Buf, size_t N, uint64_t Off) override {
         if (Off >= n) return 0;
         const size_t K = static_cast<size_t>(std::min<uint64_t>(N, n - Off));
         char Err[256] = {};
         std::lock_guard<std::mutex> G(mu);
         if (!enc && !(enc = open(Err, sizeof Err))) return -1;
+        used();
         if (P->encode(enc, Off, Buf, K, Err, sizeof Err) != VG_OK) return -1;
-        if (Off + K == n) { P->encoder_close(enc); enc = nullptr; }
+        if (Off + K == n) let_go();
         return static_cast<ssize_t>(K);
     }
     uint64_t size() const override { return n; }
@@ -92,8 +128,9 @@ std::shared_ptr<ByteSource> CodedSource(const vg_plugin &P, std::shared_ptr<Byte
     char E[512] = {};
     S->n = WithSides ? P.encoded_size_sides(&S->rc, &S->rr, S->rs.data(), E, sizeof E) : P.encoded_size(&S->rc, &S->rr, E, sizeof E);
     if (S->n == UINT64_MAX) { Err = std::string(P.name) + ": " + (E[0] ? E : "its record does not read"); return nullptr; }
-    S->enc = S->open(E, sizeof E);
-    if (!S->enc) { Err = std::string(P.name) + ": " + (E[0] ? E : "its record does not read"); return nullptr; }
+    void *X = S->open(E, sizeof E);                     // (opened once to check its record, then let go: opened again when read)
+    if (!X) { Err = std::string(P.name) + ": " + (E[0] ? E : "its record does not read"); return nullptr; }
+    P.encoder_close(X);
     return S;
 }
 

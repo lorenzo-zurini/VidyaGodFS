@@ -11372,23 +11372,68 @@ TEST(coded_source_lets_its_encoder_go_at_the_end_and_opens_it_again_when_read_ag
         auto Out = plugins::CodedSource(W, std::make_shared<MemByteSource>(Content), std::make_shared<MemByteSource>(Record), Err);
         CHECK(Out != nullptr);
         if (!Out) return;
-        CHECK(gEncOpens == 1 && gEncCloses == 0);
+        CHECK(gEncOpens == 1 && gEncCloses == 1);            // made: its record checked, its encoder let go
         std::vector<uint8_t> Got(A.size());
         for (size_t At = 0; At < A.size(); At += 997) CHECK(Out->preadAll(Got.data() + At, std::min<size_t>(997, A.size() - At), At));
         CHECK(Got == A);
-        CHECK(gEncOpens == 1 && gEncCloses == 1);            // the end read: let go
+        CHECK(gEncOpens == 2 && gEncCloses == 2);            // read: opened, let go at the end
         std::vector<uint8_t> Mid(3000);
         CHECK(Out->preadAll(Mid.data(), Mid.size(), A.size() / 2));
         CHECK(std::memcmp(Mid.data(), A.data() + A.size() / 2, Mid.size()) == 0);
-        CHECK(gEncOpens == 2 && gEncCloses == 1);            // read again: opened again, held until its end or the source goes
+        CHECK(gEncOpens == 3 && gEncCloses == 2);            // read again: opened again, held until its end or the source goes
         std::vector<uint8_t> Tail(A.size() - A.size() / 3);
         CHECK(Out->preadAll(Tail.data(), Tail.size(), A.size() / 3));
         CHECK(std::memcmp(Tail.data(), A.data() + A.size() / 3, Tail.size()) == 0);
-        CHECK(gEncOpens == 2 && gEncCloses == 2);
+        CHECK(gEncOpens == 3 && gEncCloses == 3);
         CHECK(Out->preadAll(Mid.data(), 100, 0));
         CHECK(std::memcmp(Mid.data(), A.data(), 100) == 0);
     }
-    CHECK(gEncOpens == 3 && gEncCloses == 3);                // dropped before its end: closed with it
+    CHECK(gEncOpens == 4 && gEncCloses == 4);                // dropped before its end: closed with it
+    //a bad record is still refused when the source is made (its encoder opened to check it)
+    {
+        std::vector<uint8_t> Bad = Record; Bad.resize(Bad.size() / 2);
+        std::string Err;
+        CHECK(plugins::CodedSource(W, std::make_shared<MemByteSource>(Content), std::make_shared<MemByteSource>(Bad), Err) == nullptr);
+    }
+}
+
+// At most MaxOpenEncoders coded sources keep an encoder open at once: sources read part way (never to their end) let go
+// of the one read least recently; each still reads its own bytes after (opened again).
+TEST(coded_sources_keep_at_most_max_open_encoders_open) {
+    const vg_plugin *Fs = plugins::Find("UNITYFS", 1);
+    if (!Fs || Fs->nsides) { CHECK(false); return; }
+    std::vector<std::vector<uint8_t>> As, Cs, Rs;
+    for (int k = 0; k < 7; ++k) {
+        std::string Data; std::mt19937 Rn(100 + k);
+        for (int i = 0; i < 9000 + 500 * k; ++i) Data += char(i % 4 ? "capped "[i % 7] : char(Rn() & 0xFF));
+        As.push_back(unityBundle(std::vector<uint8_t>(Data.begin(), Data.end()), "CAB-cap" + std::to_string(k)));
+        std::vector<uint8_t> C, R; CHECK(unityRoundTrip(*Fs, As.back(), C, R)); Cs.push_back(C); Rs.push_back(R);
+    }
+    vg_plugin W = *Fs; gCountedReal = Fs; W.encoder_open = &countedOpen; W.encoder_close = &countedClose;
+    const int Was = plugins::MaxOpenEncoders;
+    plugins::MaxOpenEncoders = 3;
+    gEncOpens = gEncCloses = 0;
+    {
+        std::vector<std::shared_ptr<ByteSource>> Out;
+        std::string Err;
+        for (int k = 0; k < 7; ++k) Out.push_back(plugins::CodedSource(W, std::make_shared<MemByteSource>(Cs[k]), std::make_shared<MemByteSource>(Rs[k]), Err));
+        CHECK(gEncOpens - gEncCloses == 0);
+        for (int k = 0; k < 7; ++k) {                        // each read part way: never at its end
+            std::vector<uint8_t> B(200);
+            CHECK(Out[k] && Out[k]->preadAll(B.data(), B.size(), 10));
+            CHECK(std::memcmp(B.data(), As[k].data() + 10, B.size()) == 0);
+            CHECK(gEncOpens - gEncCloses <= 3);
+        }
+        CHECK(gEncOpens - gEncCloses == 3);
+        for (int k = 0; k < 7; ++k) {                        // the ones let go read on, opened again
+            std::vector<uint8_t> B(300);
+            CHECK(Out[k]->preadAll(B.data(), B.size(), 500));
+            CHECK(std::memcmp(B.data(), As[k].data() + 500, B.size()) == 0);
+            CHECK(gEncOpens - gEncCloses <= 3);
+        }
+    }
+    CHECK(gEncOpens == gEncCloses);
+    plugins::MaxOpenEncoders = Was;
 }
 
 // ==========================================================================

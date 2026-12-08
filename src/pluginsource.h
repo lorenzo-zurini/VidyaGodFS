@@ -12,6 +12,10 @@
 
 namespace plugins {
 
+// How many coded sources keep an encoder open at once, across all of them (the least recently read is let go past it)
+extern int MaxOpenEncoders;
+
+
 struct Member {
     std::string path, link;
     uint64_t size = 0;
