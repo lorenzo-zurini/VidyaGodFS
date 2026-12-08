@@ -11390,3 +11390,20 @@ TEST(coded_source_lets_its_encoder_go_at_the_end_and_opens_it_again_when_read_ag
     }
     CHECK(gEncOpens == 3 && gEncCloses == 3);                // dropped before its end: closed with it
 }
+
+// ==========================================================================
+// X-COM's run-length coded pictures through the host (src/plugins/ufospk.c; its own test: test/plugins/test_ufospk.c):
+// a 320 x 200 picture of a skipped band, a run of pixels and a skipped rest decodes to its 64000 bytes ("image"), and
+// CodedSource makes the file again bit for bit from content + record.
+// ==========================================================================
+TEST(xcom_picture_through_the_host) {
+    std::vector<uint8_t> Pic(64000, 0), F;
+    auto U16 = [&](unsigned V) { F.push_back(uint8_t(V)); F.push_back(uint8_t(V >> 8)); };
+    U16(0xFFFF); U16(16000);
+    U16(0xFFFE); U16(500);
+    for (int I = 0; I < 1000; ++I) { Pic[32000 + I] = uint8_t(1 + I % 200); F.push_back(Pic[32000 + I]); }
+    U16(0xFFFF); U16(15500);
+    U16(0xFFFD);
+    NxCoded X = NxRound("UFOSPK", 1, F);
+    CHECK(X.Ok && X.C == Pic && X.Ms.size() == 1 && NxFind(X.Ms, "image") && X.R.size() < 64);
+}
