@@ -59,6 +59,7 @@ extern const vg_plugin vg_plugin_zip2;
 extern const vg_plugin vg_plugin_bnd;
 extern const vg_plugin vg_plugin_bxf;
 extern const vg_plugin vg_plugin_dcx;
+extern const vg_plugin vg_plugin_nbstore;
 extern const vg_plugin vg_plugin_nca;
 extern const vg_plugin vg_plugin_pfs0;
 extern const vg_plugin vg_plugin_psarc;
@@ -191,6 +192,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_lgres,
     &vg_plugin_ltar,
     &vg_plugin_mpq,
+    &vg_plugin_nbstore,
     &vg_plugin_nca,
     &vg_plugin_nrg,
     &vg_plugin_nso,
