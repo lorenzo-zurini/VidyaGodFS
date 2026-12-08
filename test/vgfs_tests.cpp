@@ -11345,3 +11345,48 @@ TEST(sonic_cd_archive_through_the_host) {
     CHECK(W && W->where == VG_IN_CONTAINER && W->size == 100 && W->extents.size() == 1 && W->extents[0].at == Data);
     CHECK(F && F->size == 50 && F->extents.size() == 1 && F->extents[0].at == Data + 100);
 }
+
+// A coded source lets its encoder go once a read reaches the end, and opens it again only when read again (12-08: TotK's
+// validate kept thousands of finished zstd rebuilds, each with its encoder's window and tables, past 12 GB). The bytes are
+// the same every time: a full read, a read again from the middle, a source dropped before its end.
+namespace {
+const vg_plugin *gCountedReal = nullptr;
+int gEncOpens = 0, gEncCloses = 0;
+void *countedOpen(const vg_reader *C, const vg_reader *R, char *E, size_t En) { void *X = gCountedReal->encoder_open(C, R, E, En); if (X) ++gEncOpens; return X; }
+void countedClose(void *X) { ++gEncCloses; gCountedReal->encoder_close(X); }
+}
+TEST(coded_source_lets_its_encoder_go_at_the_end_and_opens_it_again_when_read_again) {
+    const vg_plugin *Fs = plugins::Find("UNITYFS", 1);
+    CHECK(Fs != nullptr && Fs->nsides == 0);
+    if (!Fs || Fs->nsides) return;
+    std::string Data;
+    std::mt19937 Rn(5);
+    for (int i = 0; i < 40000; ++i) Data += char(i % 5 ? "encoder "[i % 8] : char(Rn() & 0xFF));
+    const std::vector<uint8_t> A = unityBundle(std::vector<uint8_t>(Data.begin(), Data.end()), "CAB-counted");
+    std::vector<uint8_t> Content, Record;
+    CHECK(unityRoundTrip(*Fs, A, Content, Record));
+    vg_plugin W = *Fs; gCountedReal = Fs; W.encoder_open = &countedOpen; W.encoder_close = &countedClose;
+    gEncOpens = gEncCloses = 0;
+    {
+        std::string Err;
+        auto Out = plugins::CodedSource(W, std::make_shared<MemByteSource>(Content), std::make_shared<MemByteSource>(Record), Err);
+        CHECK(Out != nullptr);
+        if (!Out) return;
+        CHECK(gEncOpens == 1 && gEncCloses == 0);
+        std::vector<uint8_t> Got(A.size());
+        for (size_t At = 0; At < A.size(); At += 997) CHECK(Out->preadAll(Got.data() + At, std::min<size_t>(997, A.size() - At), At));
+        CHECK(Got == A);
+        CHECK(gEncOpens == 1 && gEncCloses == 1);            // the end read: let go
+        std::vector<uint8_t> Mid(3000);
+        CHECK(Out->preadAll(Mid.data(), Mid.size(), A.size() / 2));
+        CHECK(std::memcmp(Mid.data(), A.data() + A.size() / 2, Mid.size()) == 0);
+        CHECK(gEncOpens == 2 && gEncCloses == 1);            // read again: opened again, held until its end or the source goes
+        std::vector<uint8_t> Tail(A.size() - A.size() / 3);
+        CHECK(Out->preadAll(Tail.data(), Tail.size(), A.size() / 3));
+        CHECK(std::memcmp(Tail.data(), A.data() + A.size() / 3, Tail.size()) == 0);
+        CHECK(gEncOpens == 2 && gEncCloses == 2);
+        CHECK(Out->preadAll(Mid.data(), 100, 0));
+        CHECK(std::memcmp(Mid.data(), A.data(), 100) == 0);
+    }
+    CHECK(gEncOpens == 3 && gEncCloses == 3);                // dropped before its end: closed with it
+}

@@ -39,12 +39,22 @@ struct Coded : ByteSource {
     uint64_t n = 0;
     std::mutex mu;
     ~Coded() override { if (enc) P->encoder_close(enc); }
+    void *open(char *E, size_t En) {
+        return P->nsides ? P->encoder_open_sides(&rc, &rr, rs.data(), E, En) : P->encoder_open(&rc, &rr, E, En);
+    }
+    //The encoder is let go once a read reaches the end, and opened again only if the source is read again: a source kept
+    //(a store keeps one per CID for its life) holds no encoder state. TotK's validate, 12-08: thousands of zstd rebuilds
+    //checked one after another, each keeping its btultra2 window and match tables, grew past 12 GB. The bytes are the
+    //encoder's either way (a later read starts it over, as reading backwards does).
     ssize_t pread(void *Buf, size_t N, uint64_t Off) override {
         if (Off >= n) return 0;
         const size_t K = static_cast<size_t>(std::min<uint64_t>(N, n - Off));
         char Err[256] = {};
         std::lock_guard<std::mutex> G(mu);
-        return P->encode(enc, Off, Buf, K, Err, sizeof Err) == VG_OK ? static_cast<ssize_t>(K) : -1;
+        if (!enc && !(enc = open(Err, sizeof Err))) return -1;
+        if (P->encode(enc, Off, Buf, K, Err, sizeof Err) != VG_OK) return -1;
+        if (Off + K == n) { P->encoder_close(enc); enc = nullptr; }
+        return static_cast<ssize_t>(K);
     }
     uint64_t size() const override { return n; }
 };
@@ -82,7 +92,7 @@ std::shared_ptr<ByteSource> CodedSource(const vg_plugin &P, std::shared_ptr<Byte
     char E[512] = {};
     S->n = WithSides ? P.encoded_size_sides(&S->rc, &S->rr, S->rs.data(), E, sizeof E) : P.encoded_size(&S->rc, &S->rr, E, sizeof E);
     if (S->n == UINT64_MAX) { Err = std::string(P.name) + ": " + (E[0] ? E : "its record does not read"); return nullptr; }
-    S->enc = WithSides ? P.encoder_open_sides(&S->rc, &S->rr, S->rs.data(), E, sizeof E) : P.encoder_open(&S->rc, &S->rr, E, sizeof E);
+    S->enc = S->open(E, sizeof E);
     if (!S->enc) { Err = std::string(P.name) + ": " + (E[0] ? E : "its record does not read"); return nullptr; }
     return S;
 }
