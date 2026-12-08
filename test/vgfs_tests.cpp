@@ -4902,6 +4902,41 @@ TEST(unity_web_bundle_through_the_host) {
     CHECK(B && B->size == 3000 && B->extents.size() == 1 && B->extents[0].at == O2);
 }
 
+
+// ==========================================================================
+// Reflexive Arcade's zips through the host (src/plugins/razip.c; its own test: test/plugins/test_razip.c): a zip of
+// two stored files whose end record is signed "RE" is not ZIP's, lists as RAZIP and is made again bit for bit.
+// ==========================================================================
+TEST(reflexive_arcade_zip_through_the_host) {
+    std::vector<uint8_t> Z, Cd;
+    auto L16 = [](std::vector<uint8_t> &V, unsigned X) { V.push_back(uint8_t(X)); V.push_back(uint8_t(X >> 8)); };
+    auto L32 = [](std::vector<uint8_t> &V, uint32_t X) { for (int I = 0; I < 4; ++I) V.push_back(uint8_t(X >> (8 * I))); };
+    const std::string Names[2] = { "Cache/Resources/!None.Frame", "Application.version.txt" };
+    const std::string Bodies[2] = { std::string(46, '\x01'), "CAssetVersionInfo\r\n{\r\n\tVersion Number=1\r\n}" };
+    for (int K = 0; K < 2; ++K) {
+        const uint32_t At = uint32_t(Z.size()), Crc = uint32_t(crc32(0, (const Bytef *)Bodies[K].data(), uInt(Bodies[K].size())));
+        L32(Z, 0x04034b50); L16(Z, 10); L16(Z, 0); L16(Z, 0); L16(Z, 0x608A); L16(Z, 0x3385); L32(Z, Crc);
+        L32(Z, uint32_t(Bodies[K].size())); L32(Z, uint32_t(Bodies[K].size())); L16(Z, unsigned(Names[K].size())); L16(Z, 0);
+        Z.insert(Z.end(), Names[K].begin(), Names[K].end()); Z.insert(Z.end(), Bodies[K].begin(), Bodies[K].end());
+        L32(Cd, 0x02014b50); L16(Cd, 42); L16(Cd, 10); L16(Cd, 0); L16(Cd, 0); L16(Cd, 0x608A); L16(Cd, 0x3385); L32(Cd, Crc);
+        L32(Cd, uint32_t(Bodies[K].size())); L32(Cd, uint32_t(Bodies[K].size())); L16(Cd, unsigned(Names[K].size())); L16(Cd, 0); L16(Cd, 0);
+        L16(Cd, 0); L16(Cd, 0); L32(Cd, 0); L32(Cd, At);
+        Cd.insert(Cd.end(), Names[K].begin(), Names[K].end());
+    }
+    const uint32_t CdAt = uint32_t(Z.size());
+    Z.insert(Z.end(), Cd.begin(), Cd.end());
+    Z.insert(Z.end(), { 'R', 'E', 5, 6 }); L16(Z, 0); L16(Z, 0); L16(Z, 2); L16(Z, 2); L32(Z, uint32_t(Cd.size())); L32(Z, CdAt); L16(Z, 0);
+    const vg_plugin *Zip = plugins::Find("ZIP", 2);
+    vg_reader Rd = PcReader(Z);
+    CHECK(Zip && Zip->recognise(&Rd) == 0);
+    NxCoded X = NxRound("RAZIP", 1, Z);
+    CHECK(X.Ok);
+    const plugins::Member *A = NxFind(X.Ms, "Application.version.txt");
+    CHECK(A && A->size == Bodies[1].size() && A->extents.size() == 1 &&
+          std::memcmp(X.C.data() + A->extents[0].at, Bodies[1].data(), Bodies[1].size()) == 0);
+    CHECK(NxFind(X.Ms, "Cache/Resources/!None.Frame") != nullptr);
+}
+
 // KEEP-subtree durability: MODIFYING a file that exists only in a LOWER layer, under an rw-passthrough
 // subtree, must copy up INTO the passthrough source (durable) — not the ephemeral writelayer. This was
 // the "seeded config never persists the game's changes" hole: creates went durable, edits vanished.

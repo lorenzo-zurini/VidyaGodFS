@@ -119,6 +119,7 @@ extern const vg_plugin vg_plugin_rvz;
 extern const vg_plugin vg_plugin_cab5;
 extern const vg_plugin vg_plugin_ccd;
 extern const vg_plugin vg_plugin_unityweb;
+extern const vg_plugin vg_plugin_razip;
 
 const vg_plugin *const vg_plugins[] = {
     &vg_plugin_afs,
@@ -191,6 +192,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_pfs0,
     &vg_plugin_psarc,
     &vg_plugin_rarc,
+    &vg_plugin_razip,
     &vg_plugin_rbf,
     &vg_plugin_rcf,
     &vg_plugin_refpack,
