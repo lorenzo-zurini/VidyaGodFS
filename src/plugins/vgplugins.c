@@ -4,6 +4,7 @@
 #include <string.h>
 
 extern const vg_plugin vg_plugin_afs;
+extern const vg_plugin vg_plugin_arcl;
 extern const vg_plugin vg_plugin_bsa;
 extern const vg_plugin vg_plugin_bzip2;
 extern const vg_plugin vg_plugin_bzip22;
@@ -127,6 +128,7 @@ extern const vg_plugin vg_plugin_xcompck;
 const vg_plugin *const vg_plugins[] = {
     &vg_plugin_afs,
     &vg_plugin_akpk,
+    &vg_plugin_arcl,
     &vg_plugin_arenabsa,
     &vg_plugin_arxpak,
     &vg_plugin_bfres,

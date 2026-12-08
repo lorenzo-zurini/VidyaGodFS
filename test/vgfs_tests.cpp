@@ -11317,3 +11317,31 @@ TEST(underworld_strings_and_xcom_sprites_through_the_host) {
     CHECK(!plugins::List(*P, Src, Ms, Err, { std::make_shared<MemByteSource>(Bad) }));
 }
 
+// ==========================================================================
+// Sonic CD (2011 PC)'s archives through the host (src/plugins/arcl.c; its own test: test/plugins/test_arcl.c): an
+// "ARCL" of two files whose directory is scrambled by the Park-Miller generator seeded with the count lists both files
+// as ranges of it.
+// ==========================================================================
+TEST(sonic_cd_archive_through_the_host) {
+    const vg_plugin *P = plugins::Find("ARCL", 1);
+    CHECK(P != nullptr);
+    if (!P) return;
+    std::vector<uint8_t> A = { 'A', 'R', 'C', 'L', 2, 0 };
+    const uint32_t Data = 6 + 2 * 0x28;
+    auto Entry = [&](const std::string &N, uint32_t At, uint32_t Sz) {
+        std::string F = N; F.resize(32, '\0');
+        A.insert(A.end(), F.begin(), F.end());
+        for (uint32_t V : { At, Sz }) for (int I = 0; I < 4; ++I) A.push_back(uint8_t(V >> (8 * I)));
+    };
+    Entry("sounds/BackButton.wav", Data, 100);
+    Entry("Font18.fnt", Data + 100, 50);
+    uint64_t S = 2;
+    for (size_t I = 6; I < Data; ++I) { S = S * 48271 % 0x7FFFFFFF; A[I] ^= uint8_t(S % 255); }
+    for (int I = 0; I < 150; ++I) A.push_back(uint8_t(I * 3));
+    MemByteSource Src(A);
+    std::vector<plugins::Member> Ms; std::string Err;
+    CHECK(plugins::List(*P, Src, Ms, Err));
+    const plugins::Member *W = NxFind(Ms, "sounds/BackButton.wav"), *F = NxFind(Ms, "Font18.fnt");
+    CHECK(W && W->where == VG_IN_CONTAINER && W->size == 100 && W->extents.size() == 1 && W->extents[0].at == Data);
+    CHECK(F && F->size == 50 && F->extents.size() == 1 && F->extents[0].at == Data + 100);
+}
