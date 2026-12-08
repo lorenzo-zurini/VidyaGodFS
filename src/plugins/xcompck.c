@@ -1,0 +1,131 @@
+/* xcompck.c - the XCOMPCK format plugin, version 1 (vgplugin.h): X-COM's sprite packs (UFO: Enemy Unknown / X-COM: UFO
+ * Defense 1994 and Terror from the Deep 1995: the .PCK files of TERRAIN, UNITS and UFOGRAPH). It is a listed-only format:
+ * every sprite is one range of the pack, so list gives VG_IN_CONTAINER extents and there is no decode and no encoder.
+ *
+ * SIDE INPUT 1: the pack's index, the .TAB file of the same name beside it: where each sprite begins, 16 bits each
+ * (UFO) or 32 bits each (Terror from the Deep), little-endian, the first 0. A pack without a .TAB (UFOGRAPH's single
+ * pictures, BIGOB_xx.PCK) is one sprite or another picture format, not a pack.
+ *
+ * THE FORMAT. Sprites back to back, each run-length coded: a byte of rows left empty at its top, then its pixels left to
+ * right, top to bottom, a byte each, where 0xFE n is n empty pixels, up to 0xFF, its end.
+ *
+ * MEMBERS: every sprite, "<n>" (its index in decimal, 4 digits, or as many as the last index takes, zeros first),
+ * VG_IN_CONTAINER at its bytes (from its place to the next sprite's, the last to the pack's end).
+ *
+ * Recognised (the pack alone): sprites back to back, each one ending in its 0xFF and the last at the pack's end. A
+ * listing needs the index: 16-bit places when they read as the pack's (the first 0, rising, every sprite ending in its
+ * 0xFF exactly where the next begins), else 32-bit ones read so; else refused.
+ */
+#include "vgplugin.h"
+
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define PACK_MAX (256u << 20)     /* a pack (and its index) of at most this many bytes */
+
+static void seterr(char *err, size_t errlen, const char *fmt, ...)
+{
+    if (!err || !errlen) return;
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(err, errlen, fmt, ap);
+    va_end(ap);
+}
+
+/* the sprite at p[s, e): its row byte, its pixels and 0xFE runs, and its 0xFF at e - 1 (nothing after it) */
+static int sprite_ok(const unsigned char *p, size_t s, size_t e)
+{
+    if (e - s < 2 || p[e - 1] != 0xFF || p[s] == 0xFF) return 0;
+    size_t i = s + 1;
+    while (i < e - 1) {
+        if (p[i] == 0xFF) return 0;
+        i += p[i] == 0xFE ? 2 : 1;
+    }
+    return i == e - 1;
+}
+
+static unsigned char *slurp(const vg_reader *r)
+{
+    if (r->size == 0 || r->size > PACK_MAX) return NULL;
+    unsigned char *p = malloc((size_t)r->size);
+    if (p && r->read(r->ctx, 0, p, (size_t)r->size) != VG_OK) { free(p); p = NULL; }
+    return p;
+}
+
+static int xcompck_recognise(const vg_reader *c)
+{
+    unsigned char *p = slurp(c);
+    if (!p) return 0;
+    const size_t n = (size_t)c->size;
+    int ok = 1;
+    size_t s = 0;
+    while (ok && s < n) {
+        size_t i = s + 1;
+        if (p[s] == 0xFF || p[s] == 0xFE) { ok = 0; break; }
+        while (i < n && p[i] != 0xFF) i += p[i] == 0xFE ? 2 : 1;
+        if (i >= n) { ok = 0; break; }
+        s = i + 1;
+    }
+    free(p);
+    return ok;
+}
+
+/* the places of the index t[0, tn) at w bytes each, read as the pack's p[0, n): their number, or 0 */
+static size_t places(const unsigned char *p, size_t n, const unsigned char *t, size_t tn, unsigned w, uint64_t *at)
+{
+    if (tn == 0 || tn % w) return 0;
+    const size_t k = tn / w;
+    for (size_t i = 0; i < k; ++i) {
+        uint64_t v = 0;
+        for (unsigned b = w; b-- > 0;) v = v << 8 | t[i * w + b];
+        at[i] = v;
+        if (i == 0 ? v != 0 : v <= at[i - 1]) return 0;
+        if (v >= n) return 0;
+    }
+    for (size_t i = 0; i < k; ++i)
+        if (!sprite_ok(p, (size_t)at[i], i + 1 < k ? (size_t)at[i + 1] : n)) return 0;
+    return k;
+}
+
+static int xcompck_list(const vg_reader *c, const vg_reader *sides, vg_member_fn fn, void *user, char *err, size_t errlen)
+{
+    unsigned char *p = slurp(c), *t = slurp(&sides[0]);
+    uint64_t *at = NULL;
+    int rc = VG_ERR;
+    if (!p || !t) { seterr(err, errlen, "xcompck: the pack or its index does not read"); goto done; }
+    const size_t n = (size_t)c->size, tn = (size_t)sides[0].size;
+    at = malloc((tn / 2 + 1) * sizeof *at);
+    if (!at) { seterr(err, errlen, "xcompck: out of memory"); goto done; }
+    size_t k = places(p, n, t, tn, 2, at);
+    if (!k) k = places(p, n, t, tn, 4, at);
+    if (!k || k > VG_MAX_MEMBERS) { seterr(err, errlen, "xcompck: the index's places are not the pack's sprites"); goto done; }
+    int w = 4;
+    for (size_t q = k - 1; q >= 10000; q /= 10) ++w;     /* every name the same width: path order is index order */
+    for (size_t i = 0; i < k; ++i) {
+        char name[24];
+        size_t v = i;
+        for (int d = w; d-- > 0; v /= 10) name[d] = (char)('0' + v % 10);
+        name[w] = 0;
+        const uint64_t e = i + 1 < k ? at[i + 1] : n;
+        vg_extent x = { at[i], e - at[i] };
+        vg_member m = { name, x.n, VG_FILE, VG_IN_CONTAINER, NULL, 1, &x };
+        int r = fn(user, &m);
+        if (r == VG_STOP) break;
+        if (r != VG_OK) { seterr(err, errlen, "xcompck: listing stopped by its caller"); goto done; }
+    }
+    rc = VG_OK;
+done:
+    free(at);
+    free(p);
+    free(t);
+    return rc;
+}
+
+const vg_plugin vg_plugin_xcompck = {
+    VG_PLUGIN_ABI, "XCOMPCK", 1,
+    "X-COM sprite pack (.PCK; side 1: its .TAB index): every run-length coded sprite a member",
+    xcompck_recognise, NULL, NULL, NULL, NULL, NULL, NULL,
+    1, xcompck_list, NULL, NULL, NULL
+};

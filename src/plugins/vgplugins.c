@@ -120,6 +120,8 @@ extern const vg_plugin vg_plugin_cab5;
 extern const vg_plugin vg_plugin_ccd;
 extern const vg_plugin vg_plugin_unityweb;
 extern const vg_plugin vg_plugin_razip;
+extern const vg_plugin vg_plugin_uwstr;
+extern const vg_plugin vg_plugin_xcompck;
 
 const vg_plugin *const vg_plugins[] = {
     &vg_plugin_afs,
@@ -221,6 +223,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_upkg,
     &vg_plugin_upkg2,
     &vg_plugin_upkg3,
+    &vg_plugin_uwstr,
     &vg_plugin_vfs4a,
     &vg_plugin_vfs4a2,
     &vg_plugin_wad,
@@ -228,6 +231,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_wbfs,
     &vg_plugin_wiipart,
     &vg_plugin_wwbank,
+    &vg_plugin_xcompck,
     &vg_plugin_xcompress,
     &vg_plugin_xdvdfs,
     &vg_plugin_xz,

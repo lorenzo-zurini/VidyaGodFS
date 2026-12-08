@@ -4937,6 +4937,36 @@ TEST(reflexive_arcade_zip_through_the_host) {
     CHECK(NxFind(X.Ms, "Cache/Resources/!None.Frame") != nullptr);
 }
 
+
+// ==========================================================================
+// Ultima Underworld's strings and X-COM's sprite packs through the host (src/plugins/uwstr.c, xcompck.c; their own
+// tests: test/plugins/test_uwstr.c, test_xcompck.c): a STRINGS.PAK of a three-node tree and one block of two strings
+// decodes to "aa|" and "|" and is made again bit for bit; a .PCK of two sprites lists them with its .TAB.
+// ==========================================================================
+TEST(underworld_strings_and_xcom_sprites_through_the_host) {
+    std::vector<uint8_t> F = { 3, 0, 'a', 2, 0xFF, 0xFF, '|', 2, 0xFF, 0xFF, 0, 0xFF, 0, 1, 1, 0, 0x01, 0x00, 0, 0, 0, 0 };
+    const uint32_t Block = uint32_t(F.size());
+    for (int I = 0; I < 4; ++I) F[18 + I] = uint8_t(Block >> (8 * I));
+    F.insert(F.end(), { 2, 0, 0, 0, 1, 0, 0x20, 0x80 });   // two strings, at 0 and 1: "aa|" (0 0 1) and "|" (1)
+    NxCoded X = NxRound("UWSTR", 1, F);
+    const std::vector<uint8_t> Want = { 'a', 'a', '|', '|' };
+    CHECK(X.Ok && X.C == Want);
+    const plugins::Member *B = NxFind(X.Ms, "0001");
+    CHECK(B && B->where == VG_IN_CONTENT && B->size == 4);
+    const vg_plugin *P = plugins::Find("XCOMPCK", 1);
+    CHECK(P != nullptr && P->nsides == 1);
+    if (!P) return;
+    const std::vector<uint8_t> Pck = { 2, 10, 11, 0xFE, 5, 12, 0xFF, 0, 0xFE, 0xFF, 13, 0xFF }, Tab = { 0, 0, 7, 0 };
+    MemByteSource Src(Pck);
+    std::vector<plugins::Member> Ms; std::string Err;
+    CHECK(plugins::List(*P, Src, Ms, Err, { std::make_shared<MemByteSource>(Tab) }));
+    CHECK(Ms.size() == 2 && Ms[0].path == "0000" && Ms[0].size == 7 && Ms[1].path == "0001" && Ms[1].extents.size() == 1 &&
+          Ms[1].extents[0].at == 7 && Ms[1].size == 5 && Ms[1].where == VG_IN_CONTAINER);
+    const std::vector<uint8_t> Bad = { 0, 0, 6, 0 };
+    Ms.clear();
+    CHECK(!plugins::List(*P, Src, Ms, Err, { std::make_shared<MemByteSource>(Bad) }));
+}
+
 // KEEP-subtree durability: MODIFYING a file that exists only in a LOWER layer, under an rw-passthrough
 // subtree, must copy up INTO the passthrough source (durable) — not the ephemeral writelayer. This was
 // the "seeded config never persists the game's changes" hole: creates went durable, edits vanished.
