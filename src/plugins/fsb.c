@@ -32,7 +32,10 @@
  * banks there: the rest is kept as it is).
  *
  * PIECES: the samples' data, as ranges of the file, in file order. In an FSB3 or FSB4 a sample's piece is its data's
- * stated length, from where the one before ended; the data's bytes after the last piece stay with the bank. In an FSB5
+ * stated length, from where the one before ended; the data's bytes after the last piece stay with the bank. When the
+ * samples' data so read runs past the bank's, the bank is read again with SHARED samples: a sample with a full header,
+ * no name, and the same length in samples and length of data as the sample before it has no data of its own but that
+ * sample's (its piece; Crysis Warhead's weapons_exp1_bank00.fsb keeps a sound's 2D and 3D variants so). In an FSB5
  * the samples are taken in offset order, and samples with the same offset share one piece. A sample of no bytes has no
  * piece. Every other byte of the file (headers, sample headers, names, the RIFF chunks around a bank, bytes between and
  * after banks) is the SKELETON.
@@ -214,33 +217,53 @@ static int read_bank(ffile *F, const vg_reader *c, uint64_t q, int kind, uint32_
     F->heads += head_n;
     uint64_t data_at = q + head_n, ds = bank_n - head_n;
     if (kind != 5) {
-        uint32_t hs = kind == 4 ? 48 : 24, mode = rd32(h + 20), shend = head_n;
-        uint64_t p = hs, cur = 0;
-        for (uint32_t i = 0; i < ns; ++i) {
-            fsamp *s = &F->s[F->ns + i];
-            s->bank = F->nb - 1; s->piece = NONE; s->name_at = NONE; s->name_n = 0;
-            uint64_t lc;
-            if (i > 0 && (mode & 2)) {
-                if (p + 8 > shend) { seterr(err, errlen, "fsb: the bank at byte %llu: sample %u's header runs past the headers", (unsigned long long)q, i); return VG_ERR; }
-                lc = rd32(h + p + 4);
-                p += 8;
-            } else {
-                if (p + 2 > shend) { seterr(err, errlen, "fsb: the bank at byte %llu: sample %u's header runs past the headers", (unsigned long long)q, i); return VG_ERR; }
-                uint32_t sz = rd16(h + p);
-                if (sz < 40 || p + sz > shend) { seterr(err, errlen, "fsb: the bank at byte %llu: sample %u's header (%u bytes) does not fit", (unsigned long long)q, i, sz); return VG_ERR; }
-                uint32_t nl = 0;
-                while (nl < 30 && h[p + 2 + nl]) ++nl;
-                s->name_at = (uint32_t)p + 2; s->name_n = nl;
-                lc = rd32(h + p + 36);
-                p += sz;
+        uint32_t hs = kind == 4 ? 48 : 24, mode = rd32(h + 20), shend = head_n, np0 = F->np;
+        uint64_t cs0 = F->content_size;
+        /* read plainly first; when the data runs past the bank's, again with shared samples (see PIECES) */
+        for (int share = 0; share < 2; ++share) {
+            uint64_t p = hs, cur = 0;
+            uint32_t prev_ls = 0;
+            int over = 0;
+            F->np = np0; F->content_size = cs0;
+            for (uint32_t i = 0; i < ns; ++i) {
+                fsamp *s = &F->s[F->ns + i];
+                s->bank = F->nb - 1; s->piece = NONE; s->name_at = NONE; s->name_n = 0;
+                uint64_t lc;
+                uint32_t ls = 0;
+                int full = 0;
+                if (i > 0 && (mode & 2)) {
+                    if (p + 8 > shend) { seterr(err, errlen, "fsb: the bank at byte %llu: sample %u's header runs past the headers", (unsigned long long)q, i); return VG_ERR; }
+                    lc = rd32(h + p + 4);
+                    p += 8;
+                } else {
+                    if (p + 2 > shend) { seterr(err, errlen, "fsb: the bank at byte %llu: sample %u's header runs past the headers", (unsigned long long)q, i); return VG_ERR; }
+                    uint32_t sz = rd16(h + p);
+                    if (sz < 40 || p + sz > shend) { seterr(err, errlen, "fsb: the bank at byte %llu: sample %u's header (%u bytes) does not fit", (unsigned long long)q, i, sz); return VG_ERR; }
+                    uint32_t nl = 0;
+                    while (nl < 30 && h[p + 2 + nl]) ++nl;
+                    s->name_at = (uint32_t)p + 2; s->name_n = nl;
+                    ls = rd32(h + p + 32);
+                    lc = rd32(h + p + 36);
+                    full = 1;
+                    p += sz;
+                }
+                if (share && full && i > 0 && s->name_n == 0 && ls == prev_ls && lc == s[-1].len) {
+                    s->off = s[-1].off; s->len = lc; s->piece = s[-1].piece;   /* the previous sample's data */
+                    continue;
+                }
+                prev_ls = ls;
+                if (lc > ds - cur) {
+                    if (!share) { over = 1; break; }
+                    seterr(err, errlen, "fsb: the bank at byte %llu: sample %u's data runs past the bank's", (unsigned long long)q, i); return VG_ERR;
+                }
+                s->off = cur; s->len = lc;
+                if (lc) {
+                    if (add_piece(F, data_at + cur, lc)) { seterr(err, errlen, "fsb: out of memory"); return VG_ERR; }
+                    s->piece = F->np - 1;
+                }
+                cur += lc;
             }
-            if (lc > ds - cur) { seterr(err, errlen, "fsb: the bank at byte %llu: sample %u's data runs past the bank's", (unsigned long long)q, i); return VG_ERR; }
-            s->off = cur; s->len = lc;
-            if (lc) {
-                if (add_piece(F, data_at + cur, lc)) { seterr(err, errlen, "fsb: out of memory"); return VG_ERR; }
-                s->piece = F->np - 1;
-            }
-            cur += lc;
+            if (!over) break;
         }
     } else {
         uint32_t ver = rd32(h + 4), hs = ver == 0 ? 0x40 : 0x3C, shs = rd32(h + 12), nms = rd32(h + 16);

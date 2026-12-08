@@ -157,11 +157,12 @@ static void make_sources(void)
 
 /* FSB3 (v 3.1, 80-byte headers) or FSB4 (80-byte headers); basic: flag 0x2, every sample after the first 8 bytes;
  * shpad: bytes after the sample headers within their stated size; tail: data bytes after the last sample */
-static ptest_buf make_fsb34(int four, int basic, const tsamp *s, size_t ns, size_t shpad, size_t tail)
+/* shared (NULL: none): shared[i] != 0, sample i has its header only, its data the sample's before it */
+static ptest_buf make_fsb34s(int four, int basic, const tsamp *s, size_t ns, size_t shpad, size_t tail, const int *shared)
 {
     ptest_buf b = { 0 };
     size_t shs = shpad, ds = tail;
-    for (size_t i = 0; i < ns; ++i) { shs += (basic && i) ? 8 : 80; ds += s[i].n; }
+    for (size_t i = 0; i < ns; ++i) { shs += (basic && i) ? 8 : 80; ds += shared && shared[i] ? 0 : s[i].n; }
     put(&b, four ? "FSB4" : "FSB3", 4);
     p32(&b, (uint32_t)ns); p32(&b, (uint32_t)shs); p32(&b, (uint32_t)ds); p32(&b, four ? 0x40000 : 0x30001); p32(&b, basic ? 2 : 0);
     if (four) { zeros(&b, 8); for (int i = 0; i < 16; ++i) { unsigned char h = (unsigned char)(0xA0 + i); put(&b, &h, 1); } }
@@ -176,9 +177,14 @@ static ptest_buf make_fsb34(int four, int basic, const tsamp *s, size_t ns, size
         p32(&b, 0x3f800000); p32(&b, 0x461c4000); p32(&b, 0); p16(&b, 0); p16(&b, 0);
     }
     for (size_t i = 0; i < shpad; ++i) { unsigned char z = (unsigned char)(0x11 * (i + 1)); put(&b, &z, 1); }
-    for (size_t i = 0; i < ns; ++i) put(&b, s[i].data, s[i].n);
+    for (size_t i = 0; i < ns; ++i) if (!shared || !shared[i]) put(&b, s[i].data, s[i].n);
     for (size_t i = 0; i < tail; ++i) { unsigned char z = (unsigned char)(0x5A ^ i); put(&b, &z, 1); }
     return b;
+}
+
+static ptest_buf make_fsb34(int four, int basic, const tsamp *s, size_t ns, size_t shpad, size_t tail)
+{
+    return make_fsb34s(four, basic, s, ns, shpad, tail, NULL);
 }
 
 /* FSB5: version 0 or 1; samples laid out in `order` (a permutation of 0..ns-1; NULL: as given), each aligned to 32 with
@@ -292,6 +298,57 @@ static void case_fsb3(void)
     CHECK(member_is(&l, &c, "first", DATA[4], DATAN[4]));
     CHECK(member_is(&l, &c, "1", DATA[5], DATAN[5]));
     CHECK(member_is(&l, &c, "2", DATA[6], DATAN[6]));
+    free_listing(&l); free(c.p); free(r.p); free(a.p);
+}
+
+/* Shared samples (Crysis Warhead): nameless samples with the lengths of the one before them and no data of their own */
+static void case_shared(void)
+{
+    char err[256];
+    listing l;
+    ptest_buf c, r;
+    tsamp s[] = { { "fire.wav", DATA[0], DATAN[0] }, { NULL, DATA[0], DATAN[0] }, { NULL, DATA[0], DATAN[0] },
+                  { "b.wav", DATA[1], DATAN[1] }, { NULL, DATA[3], DATAN[3] }, { NULL, DATA[3], DATAN[3] } };
+    const int sh[] = { 0, 1, 1, 0, 0, 1 };
+    for (int four = 0; four < 2; ++four) {
+        ptest_buf a = make_fsb34s(four, 0, s, 6, 0, four ? 9 : 0, sh);
+        CHECK(round_trip(four ? "fsb4 shared" : "fsb3 shared", a.p, a.n, &c, &r, 200));
+        CHECK(do_list(a.p, a.n, &l, err) == VG_OK && l.n == 6);
+        CHECK(c.n == DATAN[0] + DATAN[1] + DATAN[3]);
+        CHECK(member_is(&l, &c, "fire.wav", DATA[0], DATAN[0]));
+        CHECK(member_is(&l, &c, "1", DATA[0], DATAN[0]) && member_is(&l, &c, "2", DATA[0], DATAN[0]));
+        CHECK(find_member(&l, "1") && find_member(&l, "2") && find_member(&l, "fire.wav") && find_member(&l, "1")->at == find_member(&l, "fire.wav")->at
+              && find_member(&l, "2")->at == find_member(&l, "fire.wav")->at);
+        CHECK(member_is(&l, &c, "b.wav", DATA[1], DATAN[1]));
+        CHECK(member_is(&l, &c, "4", DATA[3], DATAN[3]) && member_is(&l, &c, "5", DATA[3], DATAN[3]));
+        CHECK(find_member(&l, "5") && find_member(&l, "4") && find_member(&l, "5")->at == find_member(&l, "4")->at);
+        CHECK(record_is_skeleton(&a, &c, &r, 160));
+        free_listing(&l); free(c.p); free(r.p);
+        /* a shared sample whose length of data is one more than the one before it: its own, and past the bank's */
+        ptest_buf x = { 0 };
+        put(&x, a.p, a.n);
+        s32(x.p + (four ? 48 : 24) + 80 + 36, (uint32_t)DATAN[0] + 1);
+        CHECK(do_list(x.p, x.n, &l, err) == VG_ERR && strstr(err, "past"));
+        free_listing(&l);
+        CHECK(do_decode(x.p, x.n, &c, &r, err) == VG_ERR);
+        free(c.p); free(r.p);
+        /* ... or the same with a name, or another length in samples */
+        memcpy(x.p, a.p, a.n);
+        x.p[(four ? 48 : 24) + 80 + 2] = 'n';
+        CHECK(do_list(x.p, x.n, &l, err) == VG_ERR && strstr(err, "past"));
+        free_listing(&l);
+        memcpy(x.p, a.p, a.n);
+        s32(x.p + (four ? 48 : 24) + 5 * 80 + 32, (uint32_t)DATAN[3] / 2 + 1);
+        CHECK(do_list(x.p, x.n, &l, err) == VG_ERR && strstr(err, "sample 5's data runs past"));
+        free_listing(&l);
+        free(x.p); free(a.p);
+    }
+    /* nameless samples with the lengths of the one before them, when the data holds them all: their own data */
+    tsamp t[] = { { "x.wav", DATA[0], DATAN[0] }, { NULL, DATA[0], DATAN[0] } };
+    ptest_buf a = make_fsb34(0, 0, t, 2, 0, 0);
+    CHECK(round_trip("fsb3 not shared", a.p, a.n, &c, &r, 100));
+    CHECK(do_list(a.p, a.n, &l, err) == VG_OK && l.n == 2 && c.n == 2 * DATAN[0]);
+    CHECK(find_member(&l, "1") && find_member(&l, "1")->at == DATAN[0] && member_is(&l, &c, "1", DATA[0], DATAN[0]));
     free_listing(&l); free(c.p); free(r.p); free(a.p);
 }
 
@@ -645,6 +702,8 @@ int main(int argc, char **argv)
     }
     fprintf(stderr, "FSB3\n");
     case_fsb3();
+    fprintf(stderr, "FSB3 and FSB4: shared samples\n");
+    case_shared();
     fprintf(stderr, "FSB4\n");
     case_fsb4();
     fprintf(stderr, "FSB5\n");
