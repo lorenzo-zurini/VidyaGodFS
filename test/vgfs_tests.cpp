@@ -28,7 +28,6 @@
 #include "pluginsource.h"
 #include "vgseg.h"
 #include "sha256.h"
-#include "lz4x.h"
 #include <nlohmann/json.hpp>
 #include "lz4family.h"
 #include "lzxmakecab.h"
@@ -42,7 +41,6 @@
 #include "lzmaenc.h"
 #include "plugins/bz2x.h"
 #include "d7z.h"
-#include "dcl.h"
 #include "flacx.h"
 #include <cmath>
 #include <chrono>
@@ -72,6 +70,10 @@
 #include <sstream>
 #include <string>
 #include <vector>
+#include "yaz0nx.h"
+#include "lz4x.h"
+#include "dcl.h"
+#include "plugins/qtm.h"
 
 namespace fs = std::filesystem;
 
@@ -4192,65 +4194,6 @@ TEST(nca_plaintext_through_the_host) {
 }
 
 // ==========================================================================
-// The NSO plugin through the host (src/plugins/nso.c; its own test: test/plugins/test_nso.c). A Switch executable as an
-// ExeFS holds it: a 0x100-byte header, a one-byte module name, text and rodata LZ4 blocks LZ4 1.9.4's default compressor
-// made, data stored, each segment's SHA-256 in the header. NSO lists text, rodata and data as members of its content (the
-// segments decompressed), its record holds neither a segment's bytes nor a hash, and CodedSource makes it again bit for bit.
-// ==========================================================================
-TEST(nso_executable_through_the_host) {
-    const vg_plugin *Nso = plugins::Find("NSO", 1);
-    CHECK(Nso != nullptr);
-    if (!Nso) return;
-    auto P32 = [](uint8_t *P, uint32_t X) { for (int i = 0; i < 4; ++i) P[i] = uint8_t(X >> (8 * i)); };
-    std::vector<uint8_t> Seg[3] = { std::vector<uint8_t>(30000), std::vector<uint8_t>(9000), std::vector<uint8_t>(700) };
-    for (int s = 0; s < 3; ++s) for (size_t i = 0; i < Seg[s].size(); ++i) Seg[s][i] = uint8_t((i / (5 + s)) * 13 + (i % 7 == 0 ? s : 0));
-    std::vector<uint8_t> H(0x101, 0), Body;
-    std::memcpy(H.data(), "NSO0", 4);
-    P32(H.data() + 12, 0b011011);   //text and rodata compressed and checked
-    uint32_t At = 0x101;
-    lz4x *X = lz4x_new();
-    for (int s = 0; s < 3; ++s) {
-        std::vector<uint8_t> C(LZ4X_BOUND(Seg[s].size()) + 64);
-        size_t Cn = Seg[s].size();
-        if (s < 2) Cn = size_t(lz4x_v194(X, Seg[s].data(), Seg[s].size(), 0, C.data(), C.size()));
-        else std::memcpy(C.data(), Seg[s].data(), Cn);
-        P32(H.data() + 0x10 + 16 * s, At); P32(H.data() + 0x18 + 16 * s, uint32_t(Seg[s].size())); P32(H.data() + 0x60 + 4 * s, uint32_t(Cn));
-        vg_sha256_of(Seg[s].data(), Seg[s].size(), H.data() + 0xA0 + 32 * s);
-        Body.insert(Body.end(), C.begin(), C.begin() + long(Cn));
-        At += uint32_t(Cn);
-    }
-    lz4x_free(X);
-    P32(H.data() + 0x1C, 0x100); P32(H.data() + 0x2C, 1);
-    std::vector<uint8_t> File = H;
-    File.insert(File.end(), Body.begin(), Body.end());
-    auto Src = std::make_shared<MemByteSource>(File);
-    std::vector<plugins::Member> Ms; std::string Err;
-    CHECK(plugins::List(*Nso, *Src, Ms, Err));
-    CHECK(Ms.size() == 3 && Ms[0].path == "data" && Ms[1].path == "rodata" && Ms[2].path == "text");
-    if (Ms.size() != 3) return;
-    struct W { std::vector<uint8_t> B; static int Put(void *Ctx, const void *Bytes, size_t Len) { auto *w = static_cast<W *>(Ctx); w->B.insert(w->B.end(), (const uint8_t *)Bytes, (const uint8_t *)Bytes + Len); return VG_OK; } };
-    W Nc, Nr; vg_writer CW{ &Nc, W::Put }, RW{ &Nr, W::Put };
-    vg_reader R{ &File, File.size(), [](void *Ctx, uint64_t Pos, void *Buf, size_t Len) { std::memcpy(Buf, static_cast<std::vector<uint8_t> *>(Ctx)->data() + Pos, Len); return VG_OK; } };
-    char E[512] = "";
-    CHECK(Nso->decode(&R, &CW, &RW, E, sizeof E) == VG_OK);
-    if (E[0]) std::cerr << "  decode: " << E << "\n";
-    CHECK(Nc.B.size() == Seg[0].size() + Seg[1].size() + Seg[2].size());
-    CHECK(Nr.B.size() == 32 + 3 * 40 + 0x101);   //the header (hashes as zeros) and the name: no segment bytes, no ops
-    auto Bytes = [&](const plugins::Member &M) { std::vector<uint8_t> V; for (auto &Ex : M.extents) V.insert(V.end(), Nc.B.begin() + long(Ex.at), Nc.B.begin() + long(Ex.at + Ex.n)); return V; };
-    CHECK(Bytes(Ms[2]) == Seg[0] && Bytes(Ms[1]) == Seg[1] && Bytes(Ms[0]) == Seg[2]);
-    auto Out = plugins::CodedSource(*Nso, std::make_shared<MemByteSource>(Nc.B), std::make_shared<MemByteSource>(Nr.B), Err);
-    CHECK(Out != nullptr);
-    if (Out) {
-        std::vector<uint8_t> Got(File.size());
-        bool Ok = true;
-        for (size_t Pos = 0; Pos < File.size() && Ok; Pos += 777) Ok = Out->preadAll(Got.data() + Pos, std::min<size_t>(777, File.size() - Pos), Pos);
-        CHECK(Ok && Got == File);
-    }
-    Nc.B.pop_back();
-    CHECK(!plugins::CodedSource(*Nso, std::make_shared<MemByteSource>(Nc.B), std::make_shared<MemByteSource>(Nr.B), Err));
-}
-
-// ==========================================================================
 // The ROMFS plugin through the host (src/plugins/romfs.c; its own test: test/plugins/test_romfs.c). A Switch RomFS image
 // (as Tears of the Kingdom's romfs.bin: data from 0x200, each file 16-aligned, then the directory hash table, the
 // directories, the file hash table and the files) of three files in a folder: ROMFS makes it content (its files back to
@@ -4727,245 +4670,6 @@ TEST(esp_plugin_lists_records_and_codes_plugin_files_through_the_host) {
 }
 
 
-
-#include "plugins/qtm.h"
-
-// ==========================================================================
-// NAM's Internet Explorer 4 and Netscape bundle through the host (src/plugins: zipseq.c, qtm.c and cab.c's version 5;
-// their own tests: test/plugins/test_zipseq.c, test_qtm.c, test_cabq.c). A Netscape-style installer: a stub, then two
-// zips each after a header record; ZIPSEQ lists both zips' files, and CodedSource makes it again bit for bit. A cabinet
-// with a Quantum folder (its frames made by qtm.h): CAB 5 decodes it and CodedSource makes it again; CAB 4 refuses it.
-// ==========================================================================
-TEST(nam_bundle_plugins_through_the_host) {
-    const vg_plugin *Zs = plugins::Find("ZIPSEQ", 1), *C5 = plugins::Find("CAB", 5), *C4 = plugins::Find("CAB", 4);
-    CHECK(Zs != nullptr && C5 != nullptr && C4 != nullptr);
-    if (!Zs || !C5 || !C4) return;
-    auto U16 = [](std::vector<uint8_t> &B, uint32_t V) { B.push_back(uint8_t(V)); B.push_back(uint8_t(V >> 8)); };
-    auto U32 = [&](std::vector<uint8_t> &B, uint32_t V) { U16(B, V & 0xFFFF); U16(B, V >> 16); };
-    // a zip of one stored file at the end of B
-    auto Zip = [&](std::vector<uint8_t> &B, const std::string &Name, const std::string &Data) {
-        const size_t S = B.size();
-        U32(B, 0x04034b50); U16(B, 20); U16(B, 0); U16(B, 0); U16(B, 0); U16(B, 0);
-        U32(B, uint32_t(crc32(0, (const Bytef *)Data.data(), uInt(Data.size())))); U32(B, uint32_t(Data.size())); U32(B, uint32_t(Data.size()));
-        U16(B, uint32_t(Name.size())); U16(B, 0);
-        B.insert(B.end(), Name.begin(), Name.end()); B.insert(B.end(), Data.begin(), Data.end());
-        const size_t Cd = B.size() - S;
-        U32(B, 0x02014b50); U16(B, 20); U16(B, 20); U16(B, 0); U16(B, 0); U16(B, 0); U16(B, 0);
-        U32(B, uint32_t(crc32(0, (const Bytef *)Data.data(), uInt(Data.size())))); U32(B, uint32_t(Data.size())); U32(B, uint32_t(Data.size()));
-        U16(B, uint32_t(Name.size())); U16(B, 0); U16(B, 0); U16(B, 1); U16(B, 0); U32(B, 0x20); U32(B, 0);
-        B.insert(B.end(), Name.begin(), Name.end());
-        const size_t Cds = B.size() - S - Cd;
-        U32(B, 0x06054b50); U16(B, 0); U16(B, 0); U16(B, 1); U16(B, 1); U32(B, uint32_t(Cds)); U32(B, uint32_t(Cd)); U16(B, 0);
-    };
-    std::vector<uint8_t> A = { 'M', 'Z' };
-    A.resize(3000, 0x90);
-    std::string D1(2000, 'a'), D2;
-    for (int i = 0; i < 5000; ++i) D2 += char("netscape communicator "[i % 22]);
-    U32(A, 3); A.insert(A.end(), { 0xE8, 0x54, 0xF1 }); U32(A, 0);
-    Zip(A, "cd.ini", D1);
-    U32(A, 3); A.insert(A.end(), { 0xE8, 0x55, 0xF2 }); U32(A, 0);
-    Zip(A, "setup.exe", D2);
-    MemByteSource ASrc(A);
-    std::vector<plugins::Member> Ms; std::string Err;
-    CHECK(plugins::List(*Zs, ASrc, Ms, Err));
-    CHECK(Ms.size() == 2 && Ms[0].path == "cd.ini" && Ms[1].path == "setup.exe");
-    PcW Cw, Rw; vg_writer CW{ &Cw, PcW::Put }, RW{ &Rw, PcW::Put };
-    vg_reader Rd = PcReader(A);
-    char E[512] = "";
-    CHECK(Zs->decode(&Rd, &CW, &RW, E, sizeof E) == VG_OK);
-    auto Out = plugins::CodedSource(*Zs, std::make_shared<MemByteSource>(Cw.B), std::make_shared<MemByteSource>(Rw.B), Err);
-    CHECK(Out != nullptr);
-    if (Out) {
-        std::vector<uint8_t> Got(A.size());
-        CHECK(Out->preadAll(Got.data(), Got.size(), 0) && Got == A);
-    }
-    // a cabinet: one Quantum folder of one frame (literals and a match, made by qtm.h), one file
-    std::string Q;
-    for (int i = 0; i < 9000; ++i) Q += char("internet explorer 4 "[i % 20]);
-    std::vector<uint8_t> Ops;
-    auto V = [&](uint64_t X) { while (X >= 128) { Ops.push_back(uint8_t(X | 128)); X >>= 7; } Ops.push_back(uint8_t(X)); };
-    V(20); V(259); V(20);   // 20 literals, then matches 20 back to the end
-    size_t Done = 20 + 259;
-    while (Done < Q.size()) { size_t L = std::min<size_t>(259, Q.size() - Done); if (L < 3) break; V(0); V(L); V(20); Done += L; }
-    V(Q.size() - Done);
-    qtm *Qm = qtm_new(16);
-    std::vector<uint8_t> Pay(40000);
-    const size_t Pn = qtm_compress(Qm, (const uint8_t *)Q.data(), uint32_t(Q.size()), Ops.data(), Ops.size(), Pay.data(), Pay.size());
-    qtm_free(Qm);
-    CHECK(Pn != size_t(-1));
-    if (Pn == size_t(-1)) return;
-    std::vector<uint8_t> C;
-    const std::string Fn = "ie4.txt";
-    const size_t Hdr = 36, Ft = 8, Fi = 16 + Fn.size() + 1, Dat = Hdr + Ft + Fi, Total = Dat + 8 + Pn;
-    C.insert(C.end(), { 'M', 'S', 'C', 'F' }); U32(C, 0); U32(C, uint32_t(Total)); U32(C, 0); U32(C, uint32_t(Hdr + Ft)); U32(C, 0);
-    C.push_back(3); C.push_back(1); U16(C, 1); U16(C, 1); U16(C, 0); U16(C, 0x1234); U16(C, 0);
-    U32(C, uint32_t(Dat)); U16(C, 1); U16(C, 2 | 7 << 4 | 16 << 8);
-    U32(C, uint32_t(Q.size())); U32(C, 0); U16(C, 0); U16(C, 0x5A21); U16(C, 0x6000); U16(C, 0x20);
-    C.insert(C.end(), Fn.begin(), Fn.end()); C.push_back(0);
-    U32(C, 0); U16(C, uint32_t(Pn)); U16(C, uint32_t(Q.size()));
-    C.insert(C.end(), Pay.begin(), Pay.begin() + long(Pn));
-    MemByteSource CSrc(C);
-    Ms.clear();
-    CHECK(plugins::List(*C5, CSrc, Ms, Err));
-    CHECK(Ms.size() == 1 && Ms[0].path == "ie4.txt" && Ms[0].size == Q.size());
-    CHECK(!plugins::List(*C4, CSrc, Ms, Err));
-    PcW Cw2, Rw2; vg_writer CW2{ &Cw2, PcW::Put }, RW2{ &Rw2, PcW::Put };
-    vg_reader Rd2 = PcReader(C);
-    CHECK(C5->decode(&Rd2, &CW2, &RW2, E, sizeof E) == VG_OK);
-    bool Found = Cw2.B.size() >= Q.size() && std::search(Cw2.B.begin(), Cw2.B.end(), Q.begin(), Q.end()) != Cw2.B.end();
-    CHECK(Found);
-    auto Out2 = plugins::CodedSource(*C5, std::make_shared<MemByteSource>(Cw2.B), std::make_shared<MemByteSource>(Rw2.B), Err);
-    CHECK(Out2 != nullptr);
-    if (Out2) {
-        std::vector<uint8_t> Got(C.size());
-        CHECK(Out2->preadAll(Got.data(), Got.size(), 0) && Got == C);
-    }
-}
-
-
-// ==========================================================================
-// EA UK's link files through the host (src/plugins/ccd.c; its own test: test/plugins/test_ccd.c): a .ccd of a folder
-// holding two files over one RefPack stream whose head is 0x15 0xFB (literal runs and its end) lists both files at
-// their bytes of the decoded stream, and CodedSource makes the file again bit for bit from content + record.
-// ==========================================================================
-TEST(ccd_link_file_through_the_host) {
-    std::vector<uint8_t> Data(1000);
-    for (size_t I = 0; I < Data.size(); ++I) Data[I] = uint8_t("quidditch world cup "[I % 20] + I / 97);
-    std::vector<uint8_t> S = { 0x15, 0xFB, 0, 0, uint8_t(Data.size() >> 8), uint8_t(Data.size()) };
-    for (size_t At = 0; At < Data.size();) {
-        const size_t K = std::min<size_t>(112, (Data.size() - At) & ~size_t(3));
-        if (K == 0) break;
-        S.push_back(uint8_t(0xE0 + (K - 4) / 4));
-        S.insert(S.end(), Data.begin() + long(At), Data.begin() + long(At + K));
-        At += K;
-    }
-    S.push_back(0xFC);
-    std::vector<uint8_t> H;
-    auto U32 = [&](uint32_t V) { for (int I = 0; I < 4; ++I) H.push_back(uint8_t(V >> (8 * I))); };
-    const uint32_t Ftab = 32 + 24 * 2, Names = Ftab + 16 * 2;
-    const std::string N = std::string("\0", 1) + "logos" + std::string("\0", 1) + "a.fsh" + std::string("\0", 1) + "b.txt" + std::string("\0", 1);
-    const uint32_t HSize = Names + uint32_t(N.size()) + 5;
-    H.insert(H.end(), { 'F', 'K', 'N', 'L' }); U32(2); U32(HSize); U32(uint32_t(Data.size())); U32(uint32_t(S.size())); U32(2); U32(2); U32(0x53545245);
-    U32(Names); U32(40); U32(Ftab); U32(Ftab); U32(0); U32(1);                     // the root: no files, one folder
-    U32(Names + 1); U32(64); U32(Ftab); U32(Ftab + 32); U32(2); U32(0);            // logos: two files
-    U32(Names + 7); U32(0); U32(600); U32(600);
-    U32(Names + 13); U32(600); U32(400); U32(400);
-    H.insert(H.end(), N.begin(), N.end());
-    H.insert(H.end(), { 0x55, 0x55, 0xAE, 0xAE, 0x8A });
-    CHECK_EQ(H.size(), size_t(HSize));
-    H.insert(H.end(), S.begin(), S.end());
-    NxCoded X = NxRound("CCD", 1, H);
-    CHECK(X.Ok && X.C == Data);
-    const plugins::Member *A = NxFind(X.Ms, "logos/a.fsh"), *B = NxFind(X.Ms, "logos/b.txt");
-    CHECK(A && A->where == VG_IN_CONTENT && A->size == 600 && A->extents.size() == 1 && A->extents[0].at == 0);
-    CHECK(B && B->size == 400 && B->extents.size() == 1 && B->extents[0].at == 600);
-}
-
-
-// ==========================================================================
-// Unity 3-4 web bundles through the host (src/plugins/unityweb.c; its own test: test/plugins/test_unityweb.c): a
-// UnityWeb bundle whose LZMA stream the LZMA SDK 4.x's prices made (Unity 3.x's setting: fb 273) lists its two files
-// and CodedSource makes it again bit for bit, the stream made from the content by its setting alone.
-// ==========================================================================
-TEST(unity_web_bundle_through_the_host) {
-    std::vector<uint8_t> D;
-    auto BE = [](std::vector<uint8_t> &V, uint32_t X) { for (int I = 3; I >= 0; --I) V.push_back(uint8_t(X >> (8 * I))); };
-    BE(D, 2);
-    for (const char *Nm : { "CustomAssetBundle-1", "level0.resS" }) { D.insert(D.end(), Nm, Nm + std::strlen(Nm) + 1); BE(D, 0); BE(D, 0); }
-    while (D.size() % 4) D.push_back(0);
-    const uint32_t O1 = uint32_t(D.size());
-    for (int I = 0; I < 20000; ++I) D.push_back(uint8_t("zineth arcane kids "[I % 19] ^ (I / 500)));
-    const uint32_t O2 = uint32_t(D.size());
-    std::mt19937 R(5);
-    for (int I = 0; I < 3000; ++I) D.push_back(uint8_t(R()));
-    auto PutBE = [](std::vector<uint8_t> &V, size_t At, uint32_t X) { for (int I = 0; I < 4; ++I) V[At + I] = uint8_t(X >> (24 - 8 * I)); };
-    PutBE(D, 4 + 20, O1); PutBE(D, 4 + 24, 20000); PutBE(D, 4 + 28 + 12, O2); PutBE(D, 4 + 28 + 16, 3000);
-    std::vector<uint8_t> C(D.size() * 2 + 4096 + 13);
-    size_t Len = C.size() - 13;
-    CHECK(lzma_sdk4_encode(D.data(), D.size(), 1u << 23, 3, 0, 2, 273, 1, 1, 4, 0, C.data(), C.data() + 13, &Len) == 0);
-    for (int I = 0; I < 8; ++I) C[5 + I] = uint8_t(uint64_t(D.size()) >> (8 * I));
-    C.resize(Len + 13);
-    std::vector<uint8_t> F;
-    const char Sig[] = "UnityWeb";
-    F.insert(F.end(), Sig, Sig + 9); BE(F, 3);
-    for (const char *V : { "3.x.x", "3.5.0f1" }) F.insert(F.end(), V, V + std::strlen(V) + 1);
-    const size_t Min = F.size();
-    BE(F, 0); BE(F, 0); BE(F, 1); BE(F, 1); BE(F, uint32_t(C.size())); BE(F, uint32_t(D.size())); BE(F, 0); BE(F, 64);
-    while (F.size() % 4) F.push_back(0);
-    const uint32_t Hs = uint32_t(F.size());
-    F.insert(F.end(), C.begin(), C.end());
-    PutBE(F, Min, uint32_t(F.size())); PutBE(F, Min + 4, Hs); PutBE(F, Min + 24, uint32_t(F.size()));
-    NxCoded X = NxRound("UNITYWEB", 1, F);
-    CHECK(X.Ok && X.C == D && X.R.size() < Hs + 13 + 80);
-    const plugins::Member *A = NxFind(X.Ms, "CustomAssetBundle-1"), *B = NxFind(X.Ms, "level0.resS");
-    CHECK(A && A->size == 20000 && A->extents.size() == 1 && A->extents[0].at == O1);
-    CHECK(B && B->size == 3000 && B->extents.size() == 1 && B->extents[0].at == O2);
-}
-
-
-// ==========================================================================
-// Reflexive Arcade's zips through the host (src/plugins/razip.c; its own test: test/plugins/test_razip.c): a zip of
-// two stored files whose end record is signed "RE" is not ZIP's, lists as RAZIP and is made again bit for bit.
-// ==========================================================================
-TEST(reflexive_arcade_zip_through_the_host) {
-    std::vector<uint8_t> Z, Cd;
-    auto L16 = [](std::vector<uint8_t> &V, unsigned X) { V.push_back(uint8_t(X)); V.push_back(uint8_t(X >> 8)); };
-    auto L32 = [](std::vector<uint8_t> &V, uint32_t X) { for (int I = 0; I < 4; ++I) V.push_back(uint8_t(X >> (8 * I))); };
-    const std::string Names[2] = { "Cache/Resources/!None.Frame", "Application.version.txt" };
-    const std::string Bodies[2] = { std::string(46, '\x01'), "CAssetVersionInfo\r\n{\r\n\tVersion Number=1\r\n}" };
-    for (int K = 0; K < 2; ++K) {
-        const uint32_t At = uint32_t(Z.size()), Crc = uint32_t(crc32(0, (const Bytef *)Bodies[K].data(), uInt(Bodies[K].size())));
-        L32(Z, 0x04034b50); L16(Z, 10); L16(Z, 0); L16(Z, 0); L16(Z, 0x608A); L16(Z, 0x3385); L32(Z, Crc);
-        L32(Z, uint32_t(Bodies[K].size())); L32(Z, uint32_t(Bodies[K].size())); L16(Z, unsigned(Names[K].size())); L16(Z, 0);
-        Z.insert(Z.end(), Names[K].begin(), Names[K].end()); Z.insert(Z.end(), Bodies[K].begin(), Bodies[K].end());
-        L32(Cd, 0x02014b50); L16(Cd, 42); L16(Cd, 10); L16(Cd, 0); L16(Cd, 0); L16(Cd, 0x608A); L16(Cd, 0x3385); L32(Cd, Crc);
-        L32(Cd, uint32_t(Bodies[K].size())); L32(Cd, uint32_t(Bodies[K].size())); L16(Cd, unsigned(Names[K].size())); L16(Cd, 0); L16(Cd, 0);
-        L16(Cd, 0); L16(Cd, 0); L32(Cd, 0); L32(Cd, At);
-        Cd.insert(Cd.end(), Names[K].begin(), Names[K].end());
-    }
-    const uint32_t CdAt = uint32_t(Z.size());
-    Z.insert(Z.end(), Cd.begin(), Cd.end());
-    Z.insert(Z.end(), { 'R', 'E', 5, 6 }); L16(Z, 0); L16(Z, 0); L16(Z, 2); L16(Z, 2); L32(Z, uint32_t(Cd.size())); L32(Z, CdAt); L16(Z, 0);
-    const vg_plugin *Zip = plugins::Find("ZIP", 2);
-    vg_reader Rd = PcReader(Z);
-    CHECK(Zip && Zip->recognise(&Rd) == 0);
-    NxCoded X = NxRound("RAZIP", 1, Z);
-    CHECK(X.Ok);
-    const plugins::Member *A = NxFind(X.Ms, "Application.version.txt");
-    CHECK(A && A->size == Bodies[1].size() && A->extents.size() == 1 &&
-          std::memcmp(X.C.data() + A->extents[0].at, Bodies[1].data(), Bodies[1].size()) == 0);
-    CHECK(NxFind(X.Ms, "Cache/Resources/!None.Frame") != nullptr);
-}
-
-
-// ==========================================================================
-// Ultima Underworld's strings and X-COM's sprite packs through the host (src/plugins/uwstr.c, xcompck.c; their own
-// tests: test/plugins/test_uwstr.c, test_xcompck.c): a STRINGS.PAK of a three-node tree and one block of two strings
-// decodes to "aa|" and "|" and is made again bit for bit; a .PCK of two sprites lists them with its .TAB.
-// ==========================================================================
-TEST(underworld_strings_and_xcom_sprites_through_the_host) {
-    std::vector<uint8_t> F = { 3, 0, 'a', 2, 0xFF, 0xFF, '|', 2, 0xFF, 0xFF, 0, 0xFF, 0, 1, 1, 0, 0x01, 0x00, 0, 0, 0, 0 };
-    const uint32_t Block = uint32_t(F.size());
-    for (int I = 0; I < 4; ++I) F[18 + I] = uint8_t(Block >> (8 * I));
-    F.insert(F.end(), { 2, 0, 0, 0, 1, 0, 0x20, 0x80 });   // two strings, at 0 and 1: "aa|" (0 0 1) and "|" (1)
-    NxCoded X = NxRound("UWSTR", 1, F);
-    const std::vector<uint8_t> Want = { 'a', 'a', '|', '|' };
-    CHECK(X.Ok && X.C == Want);
-    const plugins::Member *B = NxFind(X.Ms, "0001");
-    CHECK(B && B->where == VG_IN_CONTENT && B->size == 4);
-    const vg_plugin *P = plugins::Find("XCOMPCK", 1);
-    CHECK(P != nullptr && P->nsides == 1);
-    if (!P) return;
-    const std::vector<uint8_t> Pck = { 2, 10, 11, 0xFE, 5, 12, 0xFF, 0, 0xFE, 0xFF, 13, 0xFF }, Tab = { 0, 0, 7, 0 };
-    MemByteSource Src(Pck);
-    std::vector<plugins::Member> Ms; std::string Err;
-    CHECK(plugins::List(*P, Src, Ms, Err, { std::make_shared<MemByteSource>(Tab) }));
-    CHECK(Ms.size() == 2 && Ms[0].path == "0000" && Ms[0].size == 7 && Ms[1].path == "0001" && Ms[1].extents.size() == 1 &&
-          Ms[1].extents[0].at == 7 && Ms[1].size == 5 && Ms[1].where == VG_IN_CONTAINER);
-    const std::vector<uint8_t> Bad = { 0, 0, 6, 0 };
-    Ms.clear();
-    CHECK(!plugins::List(*P, Src, Ms, Err, { std::make_shared<MemByteSource>(Bad) }));
-}
 
 // KEEP-subtree durability: MODIFYING a file that exists only in a LOWER layer, under an rw-passthrough
 // subtree, must copy up INTO the passthrough source (durable) — not the ephemeral writelayer. This was
@@ -10688,7 +10392,6 @@ TEST(disc_plugins_list_and_code_through_the_host) {
     }
 }
 
-#include "yaz0nx.h"
 
 // ==========================================================================
 // Nintendo's Switch resources and CRI packs through the host (src/plugins/bfres.c, cpk.c, yaz0nx.c; their own tests:
@@ -11290,3 +10993,301 @@ TEST(caesar3_mission_pack_through_the_host) {
     CHECK(X.C.size() == Grid.size() + Run.size() && std::memcmp(X.C.data(), Grid.data(), Grid.size()) == 0);
     CHECK(X.R.size() < 600);
 }
+
+// The NSO plugin through the host (src/plugins/nso.c; its own test: test/plugins/test_nso.c). A Switch executable as an
+// ExeFS holds it: a 0x100-byte header, a one-byte module name, text and rodata LZ4 blocks LZ4 1.9.4's default compressor
+// made, data stored, each segment's SHA-256 in the header. NSO lists text, rodata and data as members of its content (the
+// segments decompressed), its record holds neither a segment's bytes nor a hash, and CodedSource makes it again bit for bit.
+// ==========================================================================
+TEST(nso_executable_through_the_host) {
+    const vg_plugin *Nso = plugins::Find("NSO", 1);
+    CHECK(Nso != nullptr);
+    if (!Nso) return;
+    auto P32 = [](uint8_t *P, uint32_t X) { for (int i = 0; i < 4; ++i) P[i] = uint8_t(X >> (8 * i)); };
+    std::vector<uint8_t> Seg[3] = { std::vector<uint8_t>(30000), std::vector<uint8_t>(9000), std::vector<uint8_t>(700) };
+    for (int s = 0; s < 3; ++s) for (size_t i = 0; i < Seg[s].size(); ++i) Seg[s][i] = uint8_t((i / (5 + s)) * 13 + (i % 7 == 0 ? s : 0));
+    std::vector<uint8_t> H(0x101, 0), Body;
+    std::memcpy(H.data(), "NSO0", 4);
+    P32(H.data() + 12, 0b011011);   //text and rodata compressed and checked
+    uint32_t At = 0x101;
+    lz4x *X = lz4x_new();
+    for (int s = 0; s < 3; ++s) {
+        std::vector<uint8_t> C(LZ4X_BOUND(Seg[s].size()) + 64);
+        size_t Cn = Seg[s].size();
+        if (s < 2) Cn = size_t(lz4x_v194(X, Seg[s].data(), Seg[s].size(), 0, C.data(), C.size()));
+        else std::memcpy(C.data(), Seg[s].data(), Cn);
+        P32(H.data() + 0x10 + 16 * s, At); P32(H.data() + 0x18 + 16 * s, uint32_t(Seg[s].size())); P32(H.data() + 0x60 + 4 * s, uint32_t(Cn));
+        vg_sha256_of(Seg[s].data(), Seg[s].size(), H.data() + 0xA0 + 32 * s);
+        Body.insert(Body.end(), C.begin(), C.begin() + long(Cn));
+        At += uint32_t(Cn);
+    }
+    lz4x_free(X);
+    P32(H.data() + 0x1C, 0x100); P32(H.data() + 0x2C, 1);
+    std::vector<uint8_t> File = H;
+    File.insert(File.end(), Body.begin(), Body.end());
+    auto Src = std::make_shared<MemByteSource>(File);
+    std::vector<plugins::Member> Ms; std::string Err;
+    CHECK(plugins::List(*Nso, *Src, Ms, Err));
+    CHECK(Ms.size() == 3 && Ms[0].path == "data" && Ms[1].path == "rodata" && Ms[2].path == "text");
+    if (Ms.size() != 3) return;
+    struct W { std::vector<uint8_t> B; static int Put(void *Ctx, const void *Bytes, size_t Len) { auto *w = static_cast<W *>(Ctx); w->B.insert(w->B.end(), (const uint8_t *)Bytes, (const uint8_t *)Bytes + Len); return VG_OK; } };
+    W Nc, Nr; vg_writer CW{ &Nc, W::Put }, RW{ &Nr, W::Put };
+    vg_reader R{ &File, File.size(), [](void *Ctx, uint64_t Pos, void *Buf, size_t Len) { std::memcpy(Buf, static_cast<std::vector<uint8_t> *>(Ctx)->data() + Pos, Len); return VG_OK; } };
+    char E[512] = "";
+    CHECK(Nso->decode(&R, &CW, &RW, E, sizeof E) == VG_OK);
+    if (E[0]) std::cerr << "  decode: " << E << "\n";
+    CHECK(Nc.B.size() == Seg[0].size() + Seg[1].size() + Seg[2].size());
+    CHECK(Nr.B.size() == 32 + 3 * 40 + 0x101);   //the header (hashes as zeros) and the name: no segment bytes, no ops
+    auto Bytes = [&](const plugins::Member &M) { std::vector<uint8_t> V; for (auto &Ex : M.extents) V.insert(V.end(), Nc.B.begin() + long(Ex.at), Nc.B.begin() + long(Ex.at + Ex.n)); return V; };
+    CHECK(Bytes(Ms[2]) == Seg[0] && Bytes(Ms[1]) == Seg[1] && Bytes(Ms[0]) == Seg[2]);
+    auto Out = plugins::CodedSource(*Nso, std::make_shared<MemByteSource>(Nc.B), std::make_shared<MemByteSource>(Nr.B), Err);
+    CHECK(Out != nullptr);
+    if (Out) {
+        std::vector<uint8_t> Got(File.size());
+        bool Ok = true;
+        for (size_t Pos = 0; Pos < File.size() && Ok; Pos += 777) Ok = Out->preadAll(Got.data() + Pos, std::min<size_t>(777, File.size() - Pos), Pos);
+        CHECK(Ok && Got == File);
+    }
+    Nc.B.pop_back();
+    CHECK(!plugins::CodedSource(*Nso, std::make_shared<MemByteSource>(Nc.B), std::make_shared<MemByteSource>(Nr.B), Err));
+}
+
+// ==========================================================================
+
+// ==========================================================================
+// NAM's Internet Explorer 4 and Netscape bundle through the host (src/plugins: zipseq.c, qtm.c and cab.c's version 5;
+// their own tests: test/plugins/test_zipseq.c, test_qtm.c, test_cabq.c). A Netscape-style installer: a stub, then two
+// zips each after a header record; ZIPSEQ lists both zips' files, and CodedSource makes it again bit for bit. A cabinet
+// with a Quantum folder (its frames made by qtm.h): CAB 5 decodes it and CodedSource makes it again; CAB 4 refuses it.
+// ==========================================================================
+TEST(nam_bundle_plugins_through_the_host) {
+    const vg_plugin *Zs = plugins::Find("ZIPSEQ", 1), *C5 = plugins::Find("CAB", 5), *C4 = plugins::Find("CAB", 4);
+    CHECK(Zs != nullptr && C5 != nullptr && C4 != nullptr);
+    if (!Zs || !C5 || !C4) return;
+    auto U16 = [](std::vector<uint8_t> &B, uint32_t V) { B.push_back(uint8_t(V)); B.push_back(uint8_t(V >> 8)); };
+    auto U32 = [&](std::vector<uint8_t> &B, uint32_t V) { U16(B, V & 0xFFFF); U16(B, V >> 16); };
+    // a zip of one stored file at the end of B
+    auto Zip = [&](std::vector<uint8_t> &B, const std::string &Name, const std::string &Data) {
+        const size_t S = B.size();
+        U32(B, 0x04034b50); U16(B, 20); U16(B, 0); U16(B, 0); U16(B, 0); U16(B, 0);
+        U32(B, uint32_t(crc32(0, (const Bytef *)Data.data(), uInt(Data.size())))); U32(B, uint32_t(Data.size())); U32(B, uint32_t(Data.size()));
+        U16(B, uint32_t(Name.size())); U16(B, 0);
+        B.insert(B.end(), Name.begin(), Name.end()); B.insert(B.end(), Data.begin(), Data.end());
+        const size_t Cd = B.size() - S;
+        U32(B, 0x02014b50); U16(B, 20); U16(B, 20); U16(B, 0); U16(B, 0); U16(B, 0); U16(B, 0);
+        U32(B, uint32_t(crc32(0, (const Bytef *)Data.data(), uInt(Data.size())))); U32(B, uint32_t(Data.size())); U32(B, uint32_t(Data.size()));
+        U16(B, uint32_t(Name.size())); U16(B, 0); U16(B, 0); U16(B, 1); U16(B, 0); U32(B, 0x20); U32(B, 0);
+        B.insert(B.end(), Name.begin(), Name.end());
+        const size_t Cds = B.size() - S - Cd;
+        U32(B, 0x06054b50); U16(B, 0); U16(B, 0); U16(B, 1); U16(B, 1); U32(B, uint32_t(Cds)); U32(B, uint32_t(Cd)); U16(B, 0);
+    };
+    std::vector<uint8_t> A = { 'M', 'Z' };
+    A.resize(3000, 0x90);
+    std::string D1(2000, 'a'), D2;
+    for (int i = 0; i < 5000; ++i) D2 += char("netscape communicator "[i % 22]);
+    U32(A, 3); A.insert(A.end(), { 0xE8, 0x54, 0xF1 }); U32(A, 0);
+    Zip(A, "cd.ini", D1);
+    U32(A, 3); A.insert(A.end(), { 0xE8, 0x55, 0xF2 }); U32(A, 0);
+    Zip(A, "setup.exe", D2);
+    MemByteSource ASrc(A);
+    std::vector<plugins::Member> Ms; std::string Err;
+    CHECK(plugins::List(*Zs, ASrc, Ms, Err));
+    CHECK(Ms.size() == 2 && Ms[0].path == "cd.ini" && Ms[1].path == "setup.exe");
+    PcW Cw, Rw; vg_writer CW{ &Cw, PcW::Put }, RW{ &Rw, PcW::Put };
+    vg_reader Rd = PcReader(A);
+    char E[512] = "";
+    CHECK(Zs->decode(&Rd, &CW, &RW, E, sizeof E) == VG_OK);
+    auto Out = plugins::CodedSource(*Zs, std::make_shared<MemByteSource>(Cw.B), std::make_shared<MemByteSource>(Rw.B), Err);
+    CHECK(Out != nullptr);
+    if (Out) {
+        std::vector<uint8_t> Got(A.size());
+        CHECK(Out->preadAll(Got.data(), Got.size(), 0) && Got == A);
+    }
+    // a cabinet: one Quantum folder of one frame (literals and a match, made by qtm.h), one file
+    std::string Q;
+    for (int i = 0; i < 9000; ++i) Q += char("internet explorer 4 "[i % 20]);
+    std::vector<uint8_t> Ops;
+    auto V = [&](uint64_t X) { while (X >= 128) { Ops.push_back(uint8_t(X | 128)); X >>= 7; } Ops.push_back(uint8_t(X)); };
+    V(20); V(259); V(20);   // 20 literals, then matches 20 back to the end
+    size_t Done = 20 + 259;
+    while (Done < Q.size()) { size_t L = std::min<size_t>(259, Q.size() - Done); if (L < 3) break; V(0); V(L); V(20); Done += L; }
+    V(Q.size() - Done);
+    qtm *Qm = qtm_new(16);
+    std::vector<uint8_t> Pay(40000);
+    const size_t Pn = qtm_compress(Qm, (const uint8_t *)Q.data(), uint32_t(Q.size()), Ops.data(), Ops.size(), Pay.data(), Pay.size());
+    qtm_free(Qm);
+    CHECK(Pn != size_t(-1));
+    if (Pn == size_t(-1)) return;
+    std::vector<uint8_t> C;
+    const std::string Fn = "ie4.txt";
+    const size_t Hdr = 36, Ft = 8, Fi = 16 + Fn.size() + 1, Dat = Hdr + Ft + Fi, Total = Dat + 8 + Pn;
+    C.insert(C.end(), { 'M', 'S', 'C', 'F' }); U32(C, 0); U32(C, uint32_t(Total)); U32(C, 0); U32(C, uint32_t(Hdr + Ft)); U32(C, 0);
+    C.push_back(3); C.push_back(1); U16(C, 1); U16(C, 1); U16(C, 0); U16(C, 0x1234); U16(C, 0);
+    U32(C, uint32_t(Dat)); U16(C, 1); U16(C, 2 | 7 << 4 | 16 << 8);
+    U32(C, uint32_t(Q.size())); U32(C, 0); U16(C, 0); U16(C, 0x5A21); U16(C, 0x6000); U16(C, 0x20);
+    C.insert(C.end(), Fn.begin(), Fn.end()); C.push_back(0);
+    U32(C, 0); U16(C, uint32_t(Pn)); U16(C, uint32_t(Q.size()));
+    C.insert(C.end(), Pay.begin(), Pay.begin() + long(Pn));
+    MemByteSource CSrc(C);
+    Ms.clear();
+    CHECK(plugins::List(*C5, CSrc, Ms, Err));
+    CHECK(Ms.size() == 1 && Ms[0].path == "ie4.txt" && Ms[0].size == Q.size());
+    CHECK(!plugins::List(*C4, CSrc, Ms, Err));
+    PcW Cw2, Rw2; vg_writer CW2{ &Cw2, PcW::Put }, RW2{ &Rw2, PcW::Put };
+    vg_reader Rd2 = PcReader(C);
+    CHECK(C5->decode(&Rd2, &CW2, &RW2, E, sizeof E) == VG_OK);
+    bool Found = Cw2.B.size() >= Q.size() && std::search(Cw2.B.begin(), Cw2.B.end(), Q.begin(), Q.end()) != Cw2.B.end();
+    CHECK(Found);
+    auto Out2 = plugins::CodedSource(*C5, std::make_shared<MemByteSource>(Cw2.B), std::make_shared<MemByteSource>(Rw2.B), Err);
+    CHECK(Out2 != nullptr);
+    if (Out2) {
+        std::vector<uint8_t> Got(C.size());
+        CHECK(Out2->preadAll(Got.data(), Got.size(), 0) && Got == C);
+    }
+}
+
+
+// ==========================================================================
+// EA UK's link files through the host (src/plugins/ccd.c; its own test: test/plugins/test_ccd.c): a .ccd of a folder
+// holding two files over one RefPack stream whose head is 0x15 0xFB (literal runs and its end) lists both files at
+// their bytes of the decoded stream, and CodedSource makes the file again bit for bit from content + record.
+// ==========================================================================
+TEST(ccd_link_file_through_the_host) {
+    std::vector<uint8_t> Data(1000);
+    for (size_t I = 0; I < Data.size(); ++I) Data[I] = uint8_t("quidditch world cup "[I % 20] + I / 97);
+    std::vector<uint8_t> S = { 0x15, 0xFB, 0, 0, uint8_t(Data.size() >> 8), uint8_t(Data.size()) };
+    for (size_t At = 0; At < Data.size();) {
+        const size_t K = std::min<size_t>(112, (Data.size() - At) & ~size_t(3));
+        if (K == 0) break;
+        S.push_back(uint8_t(0xE0 + (K - 4) / 4));
+        S.insert(S.end(), Data.begin() + long(At), Data.begin() + long(At + K));
+        At += K;
+    }
+    S.push_back(0xFC);
+    std::vector<uint8_t> H;
+    auto U32 = [&](uint32_t V) { for (int I = 0; I < 4; ++I) H.push_back(uint8_t(V >> (8 * I))); };
+    const uint32_t Ftab = 32 + 24 * 2, Names = Ftab + 16 * 2;
+    const std::string N = std::string("\0", 1) + "logos" + std::string("\0", 1) + "a.fsh" + std::string("\0", 1) + "b.txt" + std::string("\0", 1);
+    const uint32_t HSize = Names + uint32_t(N.size()) + 5;
+    H.insert(H.end(), { 'F', 'K', 'N', 'L' }); U32(2); U32(HSize); U32(uint32_t(Data.size())); U32(uint32_t(S.size())); U32(2); U32(2); U32(0x53545245);
+    U32(Names); U32(40); U32(Ftab); U32(Ftab); U32(0); U32(1);                     // the root: no files, one folder
+    U32(Names + 1); U32(64); U32(Ftab); U32(Ftab + 32); U32(2); U32(0);            // logos: two files
+    U32(Names + 7); U32(0); U32(600); U32(600);
+    U32(Names + 13); U32(600); U32(400); U32(400);
+    H.insert(H.end(), N.begin(), N.end());
+    H.insert(H.end(), { 0x55, 0x55, 0xAE, 0xAE, 0x8A });
+    CHECK_EQ(H.size(), size_t(HSize));
+    H.insert(H.end(), S.begin(), S.end());
+    NxCoded X = NxRound("CCD", 1, H);
+    CHECK(X.Ok && X.C == Data);
+    const plugins::Member *A = NxFind(X.Ms, "logos/a.fsh"), *B = NxFind(X.Ms, "logos/b.txt");
+    CHECK(A && A->where == VG_IN_CONTENT && A->size == 600 && A->extents.size() == 1 && A->extents[0].at == 0);
+    CHECK(B && B->size == 400 && B->extents.size() == 1 && B->extents[0].at == 600);
+}
+
+
+// ==========================================================================
+// Unity 3-4 web bundles through the host (src/plugins/unityweb.c; its own test: test/plugins/test_unityweb.c): a
+// UnityWeb bundle whose LZMA stream the LZMA SDK 4.x's prices made (Unity 3.x's setting: fb 273) lists its two files
+// and CodedSource makes it again bit for bit, the stream made from the content by its setting alone.
+// ==========================================================================
+TEST(unity_web_bundle_through_the_host) {
+    std::vector<uint8_t> D;
+    auto BE = [](std::vector<uint8_t> &V, uint32_t X) { for (int I = 3; I >= 0; --I) V.push_back(uint8_t(X >> (8 * I))); };
+    BE(D, 2);
+    for (const char *Nm : { "CustomAssetBundle-1", "level0.resS" }) { D.insert(D.end(), Nm, Nm + std::strlen(Nm) + 1); BE(D, 0); BE(D, 0); }
+    while (D.size() % 4) D.push_back(0);
+    const uint32_t O1 = uint32_t(D.size());
+    for (int I = 0; I < 20000; ++I) D.push_back(uint8_t("zineth arcane kids "[I % 19] ^ (I / 500)));
+    const uint32_t O2 = uint32_t(D.size());
+    std::mt19937 R(5);
+    for (int I = 0; I < 3000; ++I) D.push_back(uint8_t(R()));
+    auto PutBE = [](std::vector<uint8_t> &V, size_t At, uint32_t X) { for (int I = 0; I < 4; ++I) V[At + I] = uint8_t(X >> (24 - 8 * I)); };
+    PutBE(D, 4 + 20, O1); PutBE(D, 4 + 24, 20000); PutBE(D, 4 + 28 + 12, O2); PutBE(D, 4 + 28 + 16, 3000);
+    std::vector<uint8_t> C(D.size() * 2 + 4096 + 13);
+    size_t Len = C.size() - 13;
+    CHECK(lzma_sdk4_encode(D.data(), D.size(), 1u << 23, 3, 0, 2, 273, 1, 1, 4, 0, C.data(), C.data() + 13, &Len) == 0);
+    for (int I = 0; I < 8; ++I) C[5 + I] = uint8_t(uint64_t(D.size()) >> (8 * I));
+    C.resize(Len + 13);
+    std::vector<uint8_t> F;
+    const char Sig[] = "UnityWeb";
+    F.insert(F.end(), Sig, Sig + 9); BE(F, 3);
+    for (const char *V : { "3.x.x", "3.5.0f1" }) F.insert(F.end(), V, V + std::strlen(V) + 1);
+    const size_t Min = F.size();
+    BE(F, 0); BE(F, 0); BE(F, 1); BE(F, 1); BE(F, uint32_t(C.size())); BE(F, uint32_t(D.size())); BE(F, 0); BE(F, 64);
+    while (F.size() % 4) F.push_back(0);
+    const uint32_t Hs = uint32_t(F.size());
+    F.insert(F.end(), C.begin(), C.end());
+    PutBE(F, Min, uint32_t(F.size())); PutBE(F, Min + 4, Hs); PutBE(F, Min + 24, uint32_t(F.size()));
+    NxCoded X = NxRound("UNITYWEB", 1, F);
+    CHECK(X.Ok && X.C == D && X.R.size() < Hs + 13 + 80);
+    const plugins::Member *A = NxFind(X.Ms, "CustomAssetBundle-1"), *B = NxFind(X.Ms, "level0.resS");
+    CHECK(A && A->size == 20000 && A->extents.size() == 1 && A->extents[0].at == O1);
+    CHECK(B && B->size == 3000 && B->extents.size() == 1 && B->extents[0].at == O2);
+}
+
+
+// ==========================================================================
+// Reflexive Arcade's zips through the host (src/plugins/razip.c; its own test: test/plugins/test_razip.c): a zip of
+// two stored files whose end record is signed "RE" is not ZIP's, lists as RAZIP and is made again bit for bit.
+// ==========================================================================
+TEST(reflexive_arcade_zip_through_the_host) {
+    std::vector<uint8_t> Z, Cd;
+    auto L16 = [](std::vector<uint8_t> &V, unsigned X) { V.push_back(uint8_t(X)); V.push_back(uint8_t(X >> 8)); };
+    auto L32 = [](std::vector<uint8_t> &V, uint32_t X) { for (int I = 0; I < 4; ++I) V.push_back(uint8_t(X >> (8 * I))); };
+    const std::string Names[2] = { "Cache/Resources/!None.Frame", "Application.version.txt" };
+    const std::string Bodies[2] = { std::string(46, '\x01'), "CAssetVersionInfo\r\n{\r\n\tVersion Number=1\r\n}" };
+    for (int K = 0; K < 2; ++K) {
+        const uint32_t At = uint32_t(Z.size()), Crc = uint32_t(crc32(0, (const Bytef *)Bodies[K].data(), uInt(Bodies[K].size())));
+        L32(Z, 0x04034b50); L16(Z, 10); L16(Z, 0); L16(Z, 0); L16(Z, 0x608A); L16(Z, 0x3385); L32(Z, Crc);
+        L32(Z, uint32_t(Bodies[K].size())); L32(Z, uint32_t(Bodies[K].size())); L16(Z, unsigned(Names[K].size())); L16(Z, 0);
+        Z.insert(Z.end(), Names[K].begin(), Names[K].end()); Z.insert(Z.end(), Bodies[K].begin(), Bodies[K].end());
+        L32(Cd, 0x02014b50); L16(Cd, 42); L16(Cd, 10); L16(Cd, 0); L16(Cd, 0); L16(Cd, 0x608A); L16(Cd, 0x3385); L32(Cd, Crc);
+        L32(Cd, uint32_t(Bodies[K].size())); L32(Cd, uint32_t(Bodies[K].size())); L16(Cd, unsigned(Names[K].size())); L16(Cd, 0); L16(Cd, 0);
+        L16(Cd, 0); L16(Cd, 0); L32(Cd, 0); L32(Cd, At);
+        Cd.insert(Cd.end(), Names[K].begin(), Names[K].end());
+    }
+    const uint32_t CdAt = uint32_t(Z.size());
+    Z.insert(Z.end(), Cd.begin(), Cd.end());
+    Z.insert(Z.end(), { 'R', 'E', 5, 6 }); L16(Z, 0); L16(Z, 0); L16(Z, 2); L16(Z, 2); L32(Z, uint32_t(Cd.size())); L32(Z, CdAt); L16(Z, 0);
+    const vg_plugin *Zip = plugins::Find("ZIP", 2);
+    vg_reader Rd = PcReader(Z);
+    CHECK(Zip && Zip->recognise(&Rd) == 0);
+    NxCoded X = NxRound("RAZIP", 1, Z);
+    CHECK(X.Ok);
+    const plugins::Member *A = NxFind(X.Ms, "Application.version.txt");
+    CHECK(A && A->size == Bodies[1].size() && A->extents.size() == 1 &&
+          std::memcmp(X.C.data() + A->extents[0].at, Bodies[1].data(), Bodies[1].size()) == 0);
+    CHECK(NxFind(X.Ms, "Cache/Resources/!None.Frame") != nullptr);
+}
+
+
+// ==========================================================================
+// Ultima Underworld's strings and X-COM's sprite packs through the host (src/plugins/uwstr.c, xcompck.c; their own
+// tests: test/plugins/test_uwstr.c, test_xcompck.c): a STRINGS.PAK of a three-node tree and one block of two strings
+// decodes to "aa|" and "|" and is made again bit for bit; a .PCK of two sprites lists them with its .TAB.
+// ==========================================================================
+TEST(underworld_strings_and_xcom_sprites_through_the_host) {
+    std::vector<uint8_t> F = { 3, 0, 'a', 2, 0xFF, 0xFF, '|', 2, 0xFF, 0xFF, 0, 0xFF, 0, 1, 1, 0, 0x01, 0x00, 0, 0, 0, 0 };
+    const uint32_t Block = uint32_t(F.size());
+    for (int I = 0; I < 4; ++I) F[18 + I] = uint8_t(Block >> (8 * I));
+    F.insert(F.end(), { 2, 0, 0, 0, 1, 0, 0x20, 0x80 });   // two strings, at 0 and 1: "aa|" (0 0 1) and "|" (1)
+    NxCoded X = NxRound("UWSTR", 1, F);
+    const std::vector<uint8_t> Want = { 'a', 'a', '|', '|' };
+    CHECK(X.Ok && X.C == Want);
+    const plugins::Member *B = NxFind(X.Ms, "0001");
+    CHECK(B && B->where == VG_IN_CONTENT && B->size == 4);
+    const vg_plugin *P = plugins::Find("XCOMPCK", 1);
+    CHECK(P != nullptr && P->nsides == 1);
+    if (!P) return;
+    const std::vector<uint8_t> Pck = { 2, 10, 11, 0xFE, 5, 12, 0xFF, 0, 0xFE, 0xFF, 13, 0xFF }, Tab = { 0, 0, 7, 0 };
+    MemByteSource Src(Pck);
+    std::vector<plugins::Member> Ms; std::string Err;
+    CHECK(plugins::List(*P, Src, Ms, Err, { std::make_shared<MemByteSource>(Tab) }));
+    CHECK(Ms.size() == 2 && Ms[0].path == "0000" && Ms[0].size == 7 && Ms[1].path == "0001" && Ms[1].extents.size() == 1 &&
+          Ms[1].extents[0].at == 7 && Ms[1].size == 5 && Ms[1].where == VG_IN_CONTAINER);
+    const std::vector<uint8_t> Bad = { 0, 0, 6, 0 };
+    Ms.clear();
+    CHECK(!plugins::List(*P, Src, Ms, Err, { std::make_shared<MemByteSource>(Bad) }));
+}
+
