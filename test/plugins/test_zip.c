@@ -1167,6 +1167,66 @@ static void case_raw3(void)
     free(a.p); free(b.p); free(c.p); free(d.p); free(t);
 }
 
+/* ZIP 3: members it cannot read (Crytek's encrypted method 6, an unknown method, the encryption flag) are listed as
+ * "<path>.vgencrypted", their stored bytes as they are, among sound members; ZIP 2 refuses the archive */
+static void case_opaque3(void)
+{
+    const vg_plugin *Z2 = vg_plugin_find("ZIP", 2), *Z3 = vg_plugin_find("ZIP", 3), *keep = P;
+    if (!Z3) { CHECK(Z3 != NULL); return; }
+    unsigned char *t = malloc(40000), enc[400], unk[123];
+    for (int i = 0; i < 40000; ++i) t[i] = (unsigned char)"sound member "[i % 13] ^ (unsigned char)(i / 501);
+    for (int i = 0; i < 400; ++i) enc[i] = (unsigned char)(i * 197 + 31);
+    for (int i = 0; i < 123; ++i) unk[i] = (unsigned char)(i * 89 + 5);
+    ptest_buf a = deflated(t, 20000), c = deflated(t + 20000, 20000);
+    zspec e[9] = { { "a.raw", 0, 8, 0, 0, 0, a.p, a.n, 20000, -1, 0, 0 },
+                   { "levels/mission.xml", 0, 6, 0, 0, 0, enc, 400, 5000, -1, 0, 0 },       /* Crytek's method 6 */
+                   { "b.bin", 0, 0, 0, 0, 0, t, 777, 777, -1, 0, 0 },
+                   { "enc.txt", 0, 8, 1, 0, 0, enc + 100, 200, 300, -1, 0, 0 },           /* flag bit 0 */
+                   { "x.dat", 0, 99, 0, 0, 0, unk, 123, 9, -1, 0, 0 },                     /* a method nobody knows */
+                   { "empty/", 0, 6, 0, 0, 0, NULL, 0, 0, -1, 0, 0 },                      /* not a folder */
+                   { "c.raw", 0, 8, 0, 0, 0, c.p, c.n, 20000, -1, 0, 0 },
+                   { "", 0, 0, 0, 0, 0, t + 1000, 5, 5, -1, 0, 0 },                        /* names left empty */
+                   { "", 0, 6, 0, 0, 0, unk + 7, 50, 70, -1, 0, 0 } };
+    ptest_buf z = mkzip(e, 9, 0, 0), co, re, co2, re2;
+    /* the same archive with those members stored: the record must be the very same bytes */
+    zspec f[9];
+    memcpy(f, e, sizeof f);
+    for (int i = 1; i < 9; ++i) if (e[i].method != 8 || e[i].flags) if (e[i].method) { f[i].method = 0; f[i].flags = 0; f[i].usize = f[i].n; }
+    ptest_buf zs = mkzip(f, 9, 0, 0);
+    CHECK(z.n == zs.n);
+    char err[256] = "";
+    listing L;
+    P = Z2;
+    CHECK(do_list(z.p, z.n, &L, err) == VG_ERR && strstr(err, "method 6"));
+    free_listing(&L);
+    CHECK(do_decode(z.p, z.n, &co, &re, err) == VG_ERR);
+    free(co.p); free(re.p);
+    P = Z3;
+    if (round_trip("opaque", z.p, z.n, &co, &re, 40) && do_decode(zs.p, zs.n, &co2, &re2, err) == VG_OK) {
+        CHECK(co.n == co2.n && re.n == re2.n && !memcmp(re.p, re2.p, re.n));   /* (headers differ: method, flags) */
+        CHECK(do_list(z.p, z.n, &L, err) == VG_OK && L.order_ok && L.parents_ok);
+        struct { const char *path; const unsigned char *d; size_t n; } want[7] = {
+            { "levels/mission.xml.vgencrypted", enc, 400 }, { "enc.txt.vgencrypted", enc + 100, 200 },
+            { "x.dat.vgencrypted", unk, 123 }, { "empty.vgencrypted", NULL, 0 }, { "b.bin", t, 777 },
+            { "%2E", t + 1000, 5 }, { "%2E.vgencrypted", unk + 7, 50 } };
+        for (int k = 0; k < 7; ++k) {
+            const lmember *m = find_member(&L, want[k].path);
+            CHECK(m && m->kind == VG_FILE && m->size == want[k].n && m->nx == (want[k].n != 0));
+            if (m && want[k].n) CHECK(m->where == VG_IN_CONTAINER && m->at + want[k].n <= z.n && !memcmp(z.p + m->at, want[k].d, want[k].n));
+        }
+        CHECK(!find_member(&L, "levels/mission.xml") && !find_member(&L, "enc.txt") && !find_member(&L, "empty"));
+        const lmember *m = find_member(&L, "a.raw");
+        CHECK(m && m->where == VG_IN_CONTENT && m->size == 20000 && !memcmp(co.p + m->at, t, 20000));
+        m = find_member(&L, "c.raw");
+        CHECK(m && m->where == VG_IN_CONTENT && m->size == 20000 && !memcmp(co.p + m->at, t + 20000, 20000));
+        CHECK(L.n == 10);   /* the 9 members and the folder "levels" */
+        free_listing(&L);
+        free(co.p); free(re.p); free(co2.p); free(re2.p);
+    }
+    P = keep;
+    free(z.p); free(zs.p); free(a.p); free(c.p); free(t);
+}
+
 int main(int argc, char **argv)
 {
     const char *tmp = getenv("TMPDIR");
@@ -1191,6 +1251,8 @@ int main(int argc, char **argv)
     family_refusals();
     fprintf(stderr, "ZIP 3: raw streams\n");
     case_raw3();
+    fprintf(stderr, "ZIP 3: members it cannot read\n");
+    case_opaque3();
     if (!getenv("ZIP_NO_BIG")) family_big();
     /* real archives under versions 1 and 2, or (ZIP_REAL_V=3) under version 3 only (archives 1 and 2 refuse) */
     const char *rv = getenv("ZIP_REAL_V");

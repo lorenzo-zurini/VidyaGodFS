@@ -32,7 +32,12 @@
  * archive: the stream is RAW, found by the inflate that makes the content (no pass of its own), its bytes kept whole at
  * the end of its record range (its index entry's tail is its whole range; unit bytes its decode wrote first stay before
  * them), and the content holds what it inflated to, cut or followed by zeros to the stated size, so every other member
- * decodes as in version 2 and the listing is version 2's. Its record ends in "VGZIPRC3"; version 2's encoder reads both.
+ * decodes as in version 2. Version 3 also lists a member it cannot read, rather than refusing the archive: one whose
+ * method is neither 0 nor 8 (Crysis Warhead's level.pak hold Crytek's encrypted method 6) or that is encrypted (flag bits
+ * 0 or 6) is OPAQUE: listed as "<its path>.vgencrypted", a file of its stored bytes as they are (a range of the
+ * archive, VG_IN_CONTAINER, its compressed size), never a folder or a link. Its bytes stay in the content where they
+ * are, so it costs the record nothing; no key is ever tried. Its record ends in "VGZIPRC3"; version 2's encoder reads
+ * both.
  */
 #include "deflate.h"
 #include "vgplugin.h"
@@ -74,6 +79,7 @@ typedef struct zent {
     uint16_t made_by, method;
     uint8_t dir;              /* 1: a folder, 2: the root (not listed) */
     uint8_t unixlink;
+    uint8_t opaque;           /* version 3: a method this plugin does not read, or encrypted ("….vgencrypted") */
     char *path;               /* its final path, NUL-terminated */
     uint32_t plen;
 } zent;
@@ -87,6 +93,7 @@ typedef struct achunk { struct achunk *next; size_t n, cap; char data[]; } achun
 
 typedef struct zarc {
     uint64_t size, n, ns, content_size, nfolders;
+    int v3;                   /* version 3's reading: unread and encrypted members are OPAQUE */
     zent *e;
     zstream *s;
     achunk *pool;
@@ -283,6 +290,8 @@ static hslot *ht_add(htab *ht, const char *p, uint32_t n, uint64_t h, uint32_t v
 
 /* Every member's final path, and the folders. On VG_OK, folders holds every folder (value 1) and every file or link
  * (value 2). */
+#define OPAQUE_SUFFIX ".vgencrypted"
+
 static int name_all(zarc *z, const unsigned char *const *raw, const uint16_t *rawn, const uint16_t *flags, htab *taken,
                     char *err, size_t errlen)
 {
@@ -295,12 +304,10 @@ static int name_all(zarc *z, const unsigned char *const *raw, const uint16_t *ra
     for (uint64_t i = 0; i < z->n; ++i) {
         zent *e = &z->e[i];
         size_t n = clean_name(raw[i], rawn[i], flags[i] & 0x800, out, tmp);
+        if (n == 0 && !e->dir) { memcpy(out, "%2E", 3); n = 3; }
+        if (e->opaque) { memcpy(out + n, OPAQUE_SUFFIX, sizeof OPAQUE_SUFFIX - 1); n += sizeof OPAQUE_SUFFIX - 1; }
         if (n > VG_MAX_PATH) { seterr(err, errlen, "zip: member %llu's path is longer than %u bytes", (unsigned long long)i, VG_MAX_PATH); goto done; }
-        if (n == 0) {
-            if (e->dir) { e->dir = 2; continue; }
-            memcpy(out, "%2E", 3);
-            n = 3;
-        }
+        if (n == 0) { e->dir = 2; continue; }   /* (a file left empty is "%2E", above) */
         e->path = pool_alloc(z, n + 1);
         if (!e->path) { seterr(err, errlen, "zip: the members' paths take too much memory"); goto done; }
         memcpy(e->path, out, n);
@@ -382,11 +389,12 @@ static int find_stream(const zarc *z, uint64_t data_at, uint64_t csize)
 /* Reads the central directory and every local header, and names every member. With taken set the names' table is
  * kept for list; decode passes NULL and drops it, but runs the names all the same, so that it refuses whatever list
  * refuses. */
-static int zparse(zarc *z, const vg_reader *r, htab *taken, char *err, size_t errlen)
+static int zparse(zarc *z, const vg_reader *r, htab *taken, int v3, char *err, size_t errlen)
 {
     unsigned char e22[22], b[64];
     uint64_t eocd;
     memset(z, 0, sizeof *z);
+    z->v3 = v3;
     z->size = r->size;
     if (!find_eocd(r, &eocd, e22)) { seterr(err, errlen, "zip: no end of central directory record ends the archive"); return VG_ERR; }
     uint64_t disk = rd16(e22 + 4), cddisk = rd16(e22 + 6), ndisk = rd16(e22 + 8), count = rd16(e22 + 10);
@@ -438,8 +446,11 @@ static int zparse(zarc *z, const vg_reader *r, htab *taken, char *err, size_t er
         e->stream = NONE;
         uint64_t local = rd32(b + 42);
         uint32_t edisk = rd16(b + 34);
-        if (flags & 0x41) { seterr(err, errlen, "zip: encrypted members are refused"); goto done; }
-        if (e->method != 0 && e->method != 8) { seterr(err, errlen, "zip: method %u is refused (only stored and deflated are read)", e->method); goto done; }
+        if ((flags & 0x41) || (e->method != 0 && e->method != 8)) {
+            if (z->v3) e->opaque = 1;
+            else if (flags & 0x41) { seterr(err, errlen, "zip: encrypted members are refused"); goto done; }
+            else { seterr(err, errlen, "zip: method %u is refused (only stored and deflated are read)", e->method); goto done; }
+        }
         unsigned char *nm = (unsigned char *)pool_alloc(z, nl ? nl : 1);
         if (!nm || cache_read(&cc, pos + 46, nm, nl) != VG_OK || cache_read(&cc, pos + 46 + nl, extra, xl) != VG_OK) {
             seterr(err, errlen, "zip: the central directory does not read, or its names take too much memory"); goto done;
@@ -471,15 +482,15 @@ static int zparse(zarc *z, const vg_reader *r, htab *taken, char *err, size_t er
         if (e->data_at > r->size || e->csize > r->size - e->data_at) {
             seterr(err, errlen, "zip: member %llu's data runs past the archive", (unsigned long long)i); goto done;
         }
-        if (e->method == 0 && e->csize != e->usize) { seterr(err, errlen, "zip: stored member %llu has two different sizes", (unsigned long long)i); goto done; }
-        if (e->method == 8 && e->usize > e->csize * 1032 + 258) {
+        if (!e->opaque && e->method == 0 && e->csize != e->usize) { seterr(err, errlen, "zip: stored member %llu has two different sizes", (unsigned long long)i); goto done; }
+        if (!e->opaque && e->method == 8 && e->usize > e->csize * 1032 + 258) {
             seterr(err, errlen, "zip: member %llu declares more bytes than deflate can make from its data", (unsigned long long)i); goto done;
         }
         unsigned host = e->made_by >> 8, mode = (e->ext >> 16) & 0170000;
         int slash = nl && (nm[nl - 1] == '/' || nm[nl - 1] == '\\');
-        e->dir = e->usize == 0 && (slash || (host == 3 && mode == 0040000));
-        e->unixlink = !e->dir && host == 3 && mode == 0120000;
-        if (e->method == 8) {
+        e->dir = !e->opaque && e->usize == 0 && (slash || (host == 3 && mode == 0040000));
+        e->unixlink = !e->opaque && !e->dir && host == 3 && mode == 0120000;
+        if (e->method == 8 && !e->opaque) {
             zstream *s = &z->s[z->ns++];
             s->data_at = e->data_at; s->csize = e->csize; s->usize = e->usize;
         }
@@ -507,7 +518,7 @@ static int zparse(zarc *z, const vg_reader *r, htab *taken, char *err, size_t er
     }
     z->content_size = csz;
     for (uint64_t i = 0; i < z->n; ++i)
-        if (z->e[i].method == 8) z->e[i].stream = (uint32_t)find_stream(z, z->e[i].data_at, z->e[i].csize);
+        if (z->e[i].method == 8 && !z->e[i].opaque) z->e[i].stream = (uint32_t)find_stream(z, z->e[i].data_at, z->e[i].csize);
     {
         htab own = { 0 }, *t = taken ? taken : &own;
         if (name_all(z, raw, rawn, flg, t, err, errlen) != VG_OK) goto done;
@@ -599,11 +610,11 @@ static int link_target(const vg_reader *r, const zent *e, char *t, char *err, si
     return 1;
 }
 
-static int zip_list(const vg_reader *c, vg_member_fn fn, void *user, char *err, size_t errlen)
+static int zip_list_v(const vg_reader *c, vg_member_fn fn, void *user, int v3, char *err, size_t errlen)
 {
     zarc z;
     htab taken = { 0 };
-    if (zparse(&z, c, &taken, err, errlen) != VG_OK) return VG_ERR;
+    if (zparse(&z, c, &taken, v3, err, errlen) != VG_OK) return VG_ERR;
     int rc = VG_ERR;
     char *pbuf = malloc(VG_MAX_PATH + 1), *tbuf = malloc(VG_MAX_PATH + 1);
     uint64_t ni = 0, cap = z.nfolders + z.n;
@@ -634,9 +645,10 @@ static int zip_list(const vg_reader *c, vg_member_fn fn, void *user, char *err, 
             } else {
                 m.kind = VG_FILE;
                 m.size = e->usize;
-                if (e->method == 8) { m.where = VG_IN_CONTENT; x.at = z.s[e->stream].content_at; }
+                if (e->opaque) { m.size = e->csize; m.where = VG_IN_CONTAINER; x.at = e->data_at; }   /* as stored */
+                else if (e->method == 8) { m.where = VG_IN_CONTENT; x.at = z.s[e->stream].content_at; }
                 else { m.where = VG_IN_CONTAINER; x.at = e->data_at; }
-                x.n = e->usize;
+                x.n = m.size;
                 if (x.n) { m.nextents = 1; m.extents = &x; }
             }
         }
@@ -652,6 +664,16 @@ done:
     free(taken.t);
     zfree(&z);
     return rc;
+}
+
+static int zip_list(const vg_reader *c, vg_member_fn fn, void *user, char *err, size_t errlen)
+{
+    return zip_list_v(c, fn, user, 0, err, errlen);
+}
+
+static int zip3_list(const vg_reader *c, vg_member_fn fn, void *user, char *err, size_t errlen)
+{
+    return zip_list_v(c, fn, user, 1, err, errlen);
 }
 
 /* ---- the index ---------------------------------------------------------------------------------------------------- */
@@ -814,7 +836,7 @@ static int counted_write(void *ctx, const void *b, size_t n)
 static int zip_decode(const vg_reader *c, vg_writer *content_out, vg_writer *record_out, char *err, size_t errlen)
 {
     zarc z;
-    if (zparse(&z, c, NULL, err, errlen) != VG_OK) return VG_ERR;
+    if (zparse(&z, c, NULL, 0, err, errlen) != VG_OK) return VG_ERR;
     counted cc = { content_out, 0 }, rc_ = { record_out, 0 };
     vg_writer content_w = { &cc, counted_write }, record_w = { &rc_, counted_write };
     vg_writer *content = &content_w, *record = &record_w;
@@ -1185,7 +1207,7 @@ static int finish_raw_stream(const vg_reader *c, const zstream *s, capped *cap, 
 static int zip_decode_v(const vg_reader *c, vg_writer *content_out, vg_writer *record_out, int v3, char *err, size_t errlen)
 {
     zarc z;
-    if (zparse(&z, c, NULL, err, errlen) != VG_OK) return VG_ERR;
+    if (zparse(&z, c, NULL, v3, err, errlen) != VG_OK) return VG_ERR;
     counted cc = { content_out, 0 }, rc_ = { record_out, 0 };
     vg_writer content_w = { &cc, counted_write }, record_w = { &rc_, counted_write };
     vg_writer *content = &content_w, *record = &record_w;
@@ -1376,6 +1398,6 @@ const vg_plugin vg_plugin_zip3 = {
     VG_PLUGIN_ABI, "ZIP", 3,
     "PKZIP archive as version 2, and a member whose deflate stream does not inflate to its stated size kept as it is "
     "(Crysis's terraintexture.pak), the rest decoded",
-    zip_recognise, zip_list, zip3_decode, zip2_encoded_size, zip2_encoder_open, zip2_encode, zip2_encoder_close,
+    zip_recognise, zip3_list, zip3_decode, zip2_encoded_size, zip2_encoder_open, zip2_encode, zip2_encoder_close,
     0, NULL, NULL, NULL, NULL   /* no side inputs */
 };
