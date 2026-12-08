@@ -59,9 +59,9 @@
  * compression is none of these, refuses the bundle. Decode checks itself: every block made again is compared, and the
  * record is read back as the encoder reads it and must give the same layout.
  *
- * Not covered here: UnityWeb and UnityRaw (Unity 3-4 web bundles: one LZMA stream that the SDK 9.20 does not make again
- * at any setting tried), and the .resS / .resource files beside serialized files (raw texture data at offsets objects
- * name; .resource: FMOD FSB5 banks back to back).
+ * Not covered here: UnityWeb and UnityRaw (Unity 3-4 web bundles: unityweb.c's UNITYWEB plugin; their one LZMA stream
+ * is the LZMA SDK 4.x's, not 9.20's), and the .resS / .resource files beside serialized files (raw texture data at
+ * offsets objects name; .resource: FMOD FSB5 banks back to back).
  *
  * Bounds: at most VG_MAX_MEMBERS objects or nodes, a head of at most UNITY_HEAD_MAX bytes, a blocks info of at most
  * UNITY_HEAD_MAX decoded bytes, a block of at most FS_BLOCK_MAX decoded bytes (LZMA blocks above FS_LZMA_REMAKE_MAX are

@@ -4861,6 +4861,47 @@ TEST(ccd_link_file_through_the_host) {
     CHECK(B && B->size == 400 && B->extents.size() == 1 && B->extents[0].at == 600);
 }
 
+
+// ==========================================================================
+// Unity 3-4 web bundles through the host (src/plugins/unityweb.c; its own test: test/plugins/test_unityweb.c): a
+// UnityWeb bundle whose LZMA stream the LZMA SDK 4.x's prices made (Unity 3.x's setting: fb 273) lists its two files
+// and CodedSource makes it again bit for bit, the stream made from the content by its setting alone.
+// ==========================================================================
+TEST(unity_web_bundle_through_the_host) {
+    std::vector<uint8_t> D;
+    auto BE = [](std::vector<uint8_t> &V, uint32_t X) { for (int I = 3; I >= 0; --I) V.push_back(uint8_t(X >> (8 * I))); };
+    BE(D, 2);
+    for (const char *Nm : { "CustomAssetBundle-1", "level0.resS" }) { D.insert(D.end(), Nm, Nm + std::strlen(Nm) + 1); BE(D, 0); BE(D, 0); }
+    while (D.size() % 4) D.push_back(0);
+    const uint32_t O1 = uint32_t(D.size());
+    for (int I = 0; I < 20000; ++I) D.push_back(uint8_t("zineth arcane kids "[I % 19] ^ (I / 500)));
+    const uint32_t O2 = uint32_t(D.size());
+    std::mt19937 R(5);
+    for (int I = 0; I < 3000; ++I) D.push_back(uint8_t(R()));
+    auto PutBE = [](std::vector<uint8_t> &V, size_t At, uint32_t X) { for (int I = 0; I < 4; ++I) V[At + I] = uint8_t(X >> (24 - 8 * I)); };
+    PutBE(D, 4 + 20, O1); PutBE(D, 4 + 24, 20000); PutBE(D, 4 + 28 + 12, O2); PutBE(D, 4 + 28 + 16, 3000);
+    std::vector<uint8_t> C(D.size() * 2 + 4096 + 13);
+    size_t Len = C.size() - 13;
+    CHECK(lzma_sdk4_encode(D.data(), D.size(), 1u << 23, 3, 0, 2, 273, 1, 1, 4, 0, C.data(), C.data() + 13, &Len) == 0);
+    for (int I = 0; I < 8; ++I) C[5 + I] = uint8_t(uint64_t(D.size()) >> (8 * I));
+    C.resize(Len + 13);
+    std::vector<uint8_t> F;
+    const char Sig[] = "UnityWeb";
+    F.insert(F.end(), Sig, Sig + 9); BE(F, 3);
+    for (const char *V : { "3.x.x", "3.5.0f1" }) F.insert(F.end(), V, V + std::strlen(V) + 1);
+    const size_t Min = F.size();
+    BE(F, 0); BE(F, 0); BE(F, 1); BE(F, 1); BE(F, uint32_t(C.size())); BE(F, uint32_t(D.size())); BE(F, 0); BE(F, 64);
+    while (F.size() % 4) F.push_back(0);
+    const uint32_t Hs = uint32_t(F.size());
+    F.insert(F.end(), C.begin(), C.end());
+    PutBE(F, Min, uint32_t(F.size())); PutBE(F, Min + 4, Hs); PutBE(F, Min + 24, uint32_t(F.size()));
+    NxCoded X = NxRound("UNITYWEB", 1, F);
+    CHECK(X.Ok && X.C == D && X.R.size() < Hs + 13 + 80);
+    const plugins::Member *A = NxFind(X.Ms, "CustomAssetBundle-1"), *B = NxFind(X.Ms, "level0.resS");
+    CHECK(A && A->size == 20000 && A->extents.size() == 1 && A->extents[0].at == O1);
+    CHECK(B && B->size == 3000 && B->extents.size() == 1 && B->extents[0].at == O2);
+}
+
 // KEEP-subtree durability: MODIFYING a file that exists only in a LOWER layer, under an rw-passthrough
 // subtree, must copy up INTO the passthrough source (durable) — not the ephemeral writelayer. This was
 // the "seeded config never persists the game's changes" hole: creates went durable, edits vanished.

@@ -1,8 +1,9 @@
-/* lzmaenc.c - our LZMA encoders (lzmaenc.h): one encoder, two flavours (SDK920, XZ545).
+/* lzmaenc.c - our LZMA encoders (lzmaenc.h): one encoder, two flavours (SDK920, XZ545), two price models (9.20's, SDK 4.x's).
  *
  * Adapted from the LZMA SDK 9.20 (LzmaEnc.c, LzFind.c, LzFindMt.c, Lzma2Enc.c: 2009-2010, Igor Pavlov, placed in the
- * public domain) and from liblzma 5.4.5 (lzma_encoder*.c, lzma2_encoder.c, lz_encoder*.c: Lasse Collin and Igor Pavlov,
- * placed in the public domain): their encoders' decisions, fitted to one encoder of our own structure and naming.
+ * public domain), from liblzma 5.4.5 (lzma_encoder*.c, lzma2_encoder.c, lz_encoder*.c: Lasse Collin and Igor Pavlov,
+ * placed in the public domain) and, for its price table alone, from the LZMA SDK 4.x (RangeCoderBit.cpp's CPriceTables:
+ * Igor Pavlov, public domain): their encoders' decisions, fitted to one encoder of our own structure and naming.
  *
  * HOW THE ENCODER DECIDES (both references, as we found them to behave):
  *
@@ -15,8 +16,9 @@
  * The NORMAL parser prices every way to code the next stretch (up to 4095 positions ahead, cut short when a match of
  * the fast bytes or more turns up): a literal, a short rep, a rep of each of the four distances at each length, a match
  * at each length of each reported pair, and the two-step forms literal + rep0, rep + literal + rep0 and match + literal
- * + rep0; prices come from a 128-entry table of bit costs (in 1/16 bits) and per-state tables of length, distance-slot,
- * distance and align prices that are refreshed after so many matches (128) or align codings (16). It then codes the
+ * + rep0; prices come from a 128-entry table of bit costs (in 1/16 bits; the SDK 4.x's: 512 entries in 1/64 bits, its
+ * only difference here) and per-state tables of length, distance-slot, distance and align prices that are refreshed
+ * after so many matches (128) or align codings (16). It then codes the
  * cheapest path one symbol at a time. The FAST parser takes the longest rep or match with a few rules of thumb.
  *
  * What the encoder SEES AHEAD matters: the parsers measure reps and the two-step forms only within the bytes the match
@@ -150,9 +152,12 @@ static inline uint32_t match_len(const uint8_t *a, const uint8_t *b, uint32_t le
     return len;
 }
 
-#define PRICE0(p) PRICES[(p) >> 4]
-#define PRICE1(p) PRICES[((p) ^ 2047u) >> 4]
-#define PRICE(p, bit) PRICES[((p) ^ ((0u - (uint32_t)(bit)) & 2047u)) >> 4]
+/* a bit's price by its probability, from the encoder's price table PT (pricing code keeps PT in scope: a parameter, or
+ * e->pt): PT[bit][p], made from a model's table by price_table() */
+typedef uint32_t ptable[2][2048];
+#define PRICE0(p) (PT[0][(p)])
+#define PRICE1(p) (PT[1][(p)])
+#define PRICE(p, bit) (PT[(bit)][(p)])
 
 /* ---- the range encoder --------------------------------------------------------------------------------------------- */
 
@@ -238,7 +243,7 @@ static void rc_tree_rev(rcenc *r, prob *probs, unsigned nbits, uint32_t sym)
     }
 }
 
-static inline uint32_t tree_price(const prob *probs, unsigned nbits, uint32_t sym)
+static inline uint32_t tree_price(const ptable PT, const prob *probs, unsigned nbits, uint32_t sym)
 {
     uint32_t price = 0;
     sym |= 1u << nbits;
@@ -246,7 +251,7 @@ static inline uint32_t tree_price(const prob *probs, unsigned nbits, uint32_t sy
     return price;
 }
 
-static inline uint32_t tree_rev_price(const prob *probs, unsigned nbits, uint32_t sym)
+static inline uint32_t tree_rev_price(const ptable PT, const prob *probs, unsigned nbits, uint32_t sym)
 {
     uint32_t price = 0, m = 1;
     while (nbits--) {
@@ -286,20 +291,20 @@ static void len_encode(rcenc *r, lenenc *L, uint32_t sym, uint32_t ps)
 }
 
 /* the length prices of position state ps, from the given probabilities (L's own, or a copy of them) */
-static void len_prices_of(lenenc *L, prob choice, prob choice2, const prob *low, const prob *mid, const prob *high, uint32_t ps)
+static void len_prices_of(const ptable PT, lenenc *L, prob choice, prob choice2, const prob *low, const prob *mid, const prob *high, uint32_t ps)
 {
     const uint32_t a0 = PRICE0(choice), a1 = PRICE1(choice);
     const uint32_t b0 = a1 + PRICE0(choice2), b1 = a1 + PRICE1(choice2);
     uint32_t *pr = L->prices[ps];
     const uint32_t n = L->table_size;
     uint32_t i = 0;
-    for (; i < 8 && i < n; ++i) pr[i] = a0 + tree_price(low, 3, i);
-    for (; i < 16 && i < n; ++i) pr[i] = b0 + tree_price(mid, 3, i - 8);
-    for (; i < n; ++i) pr[i] = b1 + tree_price(high, 8, i - 16);
+    for (; i < 8 && i < n; ++i) pr[i] = a0 + tree_price(PT, low, 3, i);
+    for (; i < 16 && i < n; ++i) pr[i] = b0 + tree_price(PT, mid, 3, i - 8);
+    for (; i < n; ++i) pr[i] = b1 + tree_price(PT, high, 8, i - 16);
     L->counters[ps] = n;
 }
 
-static void len_prices(lenenc *L, uint32_t ps) { len_prices_of(L, L->choice, L->choice2, L->low[ps], L->mid[ps], L->high, ps); }
+static void len_prices(const ptable PT, lenenc *L, uint32_t ps) { len_prices_of(PT, L, L->choice, L->choice2, L->low[ps], L->mid[ps], L->high, ps); }
 
 static void fill_probs(prob *p, size_t n) { for (size_t i = 0; i < n; ++i) p[i] = PROB_INIT; }
 
@@ -339,6 +344,8 @@ struct lze {
     prob *saved_lit;
     uint32_t slot_prices[4][64], dist_prices[4][FULL_DIST], align_prices[ALIGN_SIZE];
     uint32_t match_price_count, align_price_count;
+    ptable pt;                       /* the bit prices (price_table: the price model's) */
+    uint32_t pshift;                 /* a direct bit's price: 1 << pshift */
     /* the parser */
     opt opts[OPTS];
     uint32_t opt_end, opt_cur;
@@ -846,7 +853,7 @@ static void mt_skip(lze *e, uint32_t n)
 
 static void fill_align_prices(lze *e)
 {
-    for (uint32_t i = 0; i < ALIGN_SIZE; ++i) e->align_prices[i] = tree_rev_price(e->m.align, ALIGN_BITS, i);
+    for (uint32_t i = 0; i < ALIGN_SIZE; ++i) e->align_prices[i] = tree_rev_price(e->pt, e->m.align, ALIGN_BITS, i);
     e->align_price_count = 0;
 }
 
@@ -855,12 +862,12 @@ static void fill_dist_prices(lze *e)
     uint32_t temp[FULL_DIST];
     for (uint32_t i = 4; i < FULL_DIST; ++i) {
         const uint32_t slot = dist_slot(i), fb = (slot >> 1) - 1, base = (2 | (slot & 1)) << fb;
-        temp[i] = tree_rev_price(e->m.special + base - slot - 1, fb, i - base);
+        temp[i] = tree_rev_price(e->pt, e->m.special + base - slot - 1, fb, i - base);
     }
     for (uint32_t ls = 0; ls < 4; ++ls) {
         uint32_t *sp = e->slot_prices[ls];
-        for (uint32_t s = 0; s < e->dist_table_size; ++s) sp[s] = tree_price(e->m.slot[ls], 6, s);
-        for (uint32_t s = DIST_MODEL_END; s < e->dist_table_size; ++s) sp[s] += ((s >> 1) - 1 - ALIGN_BITS) << 4;
+        for (uint32_t s = 0; s < e->dist_table_size; ++s) sp[s] = tree_price(e->pt, e->m.slot[ls], 6, s);
+        for (uint32_t s = DIST_MODEL_END; s < e->dist_table_size; ++s) sp[s] += ((s >> 1) - 1 - ALIGN_BITS) << e->pshift;
         uint32_t *dp = e->dist_prices[ls];
         for (uint32_t i = 0; i < 4; ++i) dp[i] = sp[i];
         for (uint32_t i = 4; i < FULL_DIST; ++i) dp[i] = sp[dist_slot(i)] + temp[i];
@@ -868,7 +875,7 @@ static void fill_dist_prices(lze *e)
     e->match_price_count = 0;
 }
 
-static inline uint32_t lit_price(const prob *probs, uint32_t sym)
+static inline uint32_t lit_price(const ptable PT, const prob *probs, uint32_t sym)
 {
     uint32_t price = 0;
     sym |= 0x100;
@@ -876,7 +883,7 @@ static inline uint32_t lit_price(const prob *probs, uint32_t sym)
     return price;
 }
 
-static inline uint32_t lit_price_matched(const prob *probs, uint32_t sym, uint32_t mb)
+static inline uint32_t lit_price_matched(const ptable PT, const prob *probs, uint32_t sym, uint32_t mb)
 {
     uint32_t price = 0, offs = 0x100;
     sym |= 0x100;
@@ -896,11 +903,16 @@ static inline prob *lit_probs(const lze *e, uint32_t pos, uint32_t prev)
 
 static inline uint32_t rep1_price(const lze *e, uint32_t state, uint32_t ps)
 {
+    const ptable *const PTP = &e->pt;
+#define PT (*PTP)
     return PRICE0(e->m.is_rep0[state]) + PRICE0(e->m.is_rep0_long[state][ps]);
+#undef PT
 }
 
 static inline uint32_t pure_rep_price(const lze *e, uint32_t idx, uint32_t state, uint32_t ps)
 {
+    const ptable *const PTP = &e->pt;
+#define PT (*PTP)
     uint32_t price;
     if (idx == 0) { price = PRICE0(e->m.is_rep0[state]); price += PRICE1(e->m.is_rep0_long[state][ps]); }
     else {
@@ -909,6 +921,7 @@ static inline uint32_t pure_rep_price(const lze *e, uint32_t idx, uint32_t state
         else { price += PRICE1(e->m.is_rep1[state]); price += PRICE(e->m.is_rep2[state], idx - 2); }
     }
     return price;
+#undef PT
 }
 
 static inline uint32_t rep_price(const lze *e, uint32_t idx, uint32_t len, uint32_t state, uint32_t ps)
@@ -921,7 +934,7 @@ static void init_prices(lze *e)
 {
     if (!e->fast) { fill_dist_prices(e); fill_align_prices(e); }
     e->m.len.table_size = e->m.replen.table_size = e->nice + 1 - MATCH_MIN;
-    for (uint32_t ps = 0; ps < (1u << e->pb); ++ps) { len_prices(&e->m.len, ps); len_prices(&e->m.replen, ps); }
+    for (uint32_t ps = 0; ps < (1u << e->pb); ++ps) { len_prices(e->pt, &e->m.len, ps); len_prices(e->pt, &e->m.replen, ps); }
 }
 
 /* the model, state and reps reset (and the parser's buffered results dropped) */
@@ -1011,6 +1024,8 @@ static inline uint32_t dist_len_price(const lze *e, uint32_t dist, uint32_t len,
 /* the normal (optimal) parser: the next symbol's length, *back its rep index (< 4), distance + 4, or ~0 a literal */
 static uint32_t optimum(lze *e, uint32_t position, uint32_t *back)
 {
+    const ptable *const PTP = &e->pt;
+#define PT (*PTP)
     opt *const o = e->opts;
     if (e->opt_end != e->opt_cur) {
         const opt *c = &o[e->opt_cur];
@@ -1058,7 +1073,7 @@ static uint32_t optimum(lze *e, uint32_t position, uint32_t *back)
     uint32_t ps = position & ((1u << e->pb) - 1);
     {
         const prob *lp = lit_probs(e, position, *(data - 1));
-        o[1].price = PRICE0(e->m.is_match[st0][ps]) + (!IS_LIT_STATE(st0) ? lit_price_matched(lp, cur_byte, match_byte) : lit_price(lp, cur_byte));
+        o[1].price = PRICE0(e->m.is_match[st0][ps]) + (!IS_LIT_STATE(st0) ? lit_price_matched(e->pt, lp, cur_byte, match_byte) : lit_price(e->pt, lp, cur_byte));
     }
     MAKE_LIT(&o[1]);
     uint32_t match_price = PRICE1(e->m.is_match[st0][ps]);
@@ -1142,7 +1157,7 @@ static uint32_t optimum(lze *e, uint32_t position, uint32_t *back)
         uint32_t cur1_price = cur_price + PRICE0(e->m.is_match[state][ps]);
         {
             const prob *lp = lit_probs(e, position, *(data - 1));
-            cur1_price += !IS_LIT_STATE(state) ? lit_price_matched(lp, cur_byte, match_byte) : lit_price(lp, cur_byte);
+            cur1_price += !IS_LIT_STATE(state) ? lit_price_matched(e->pt, lp, cur_byte, match_byte) : lit_price(e->pt, lp, cur_byte);
         }
         opt *no = &o[cur + 1];
         if (cur1_price < no->price) { no->price = cur1_price; no->pos_prev = cur; MAKE_LIT(no); next_is_char = 1; }
@@ -1196,7 +1211,7 @@ static uint32_t optimum(lze *e, uint32_t position, uint32_t *back)
             if (lt2 >= 2) {
                 uint32_t st2 = REP_NEXT[state], psn = (position + lt) & ((1u << e->pb) - 1);
                 const uint32_t clc = price + e->m.replen.prices[ps][lt - 2] + PRICE0(e->m.is_match[st2][psn]) +
-                                     lit_price_matched(lit_probs(e, position + lt, data[lt - 1]), data[lt], d2[lt]);
+                                     lit_price_matched(e->pt, lit_probs(e, position + lt, data[lt - 1]), data[lt], d2[lt]);
                 st2 = LIT_NEXT[st2];
                 psn = (position + lt + 1) & ((1u << e->pb) - 1);
                 const uint32_t nrp = clc + PRICE1(e->m.is_match[st2][psn]) + PRICE1(e->m.is_rep[st2]);
@@ -1233,7 +1248,7 @@ static uint32_t optimum(lze *e, uint32_t position, uint32_t *back)
                     if (lt2 >= 2) {
                         uint32_t st2 = MATCH_NEXT[state], psn = (position + lt) & ((1u << e->pb) - 1);
                         const uint32_t clc = cl + PRICE0(e->m.is_match[st2][psn]) +
-                                             lit_price_matched(lit_probs(e, position + lt, data[lt - 1]), data[lt], d2[lt]);
+                                             lit_price_matched(e->pt, lit_probs(e, position + lt, data[lt - 1]), data[lt], d2[lt]);
                         st2 = LIT_NEXT[st2];
                         psn = (psn + 1) & ((1u << e->pb) - 1);
                         const uint32_t nrp = clc + PRICE1(e->m.is_match[st2][psn]) + PRICE1(e->m.is_rep[st2]);
@@ -1250,6 +1265,7 @@ static uint32_t optimum(lze *e, uint32_t position, uint32_t *back)
             }
         }
     }
+#undef PT
 }
 
 #define CHANGE_PAIR(small, big) (((big) >> 7) > (small))
@@ -1327,11 +1343,11 @@ static void code_len(lze *e, lenenc *L, uint32_t sym, uint32_t ps)
         const prob c1 = L->choice, c2 = L->choice2;
         memcpy(low, L->low[ps], sizeof low); memcpy(mid, L->mid[ps], sizeof mid); memcpy(high, L->high, sizeof high);
         len_encode(&e->rc, L, sym, ps);
-        len_prices_of(L, c1, c2, low, mid, high, ps);
+        len_prices_of(e->pt, L, c1, c2, low, mid, high, ps);
         return;
     }
     len_encode(&e->rc, L, sym, ps);
-    if (--L->counters[ps] == 0) len_prices(L, ps);
+    if (--L->counters[ps] == 0) len_prices(e->pt, L, ps);
 }
 
 static void code_symbol(lze *e, uint32_t len, uint32_t back, uint32_t pos32)
@@ -1437,11 +1453,33 @@ static uint32_t hash_mask_for(uint32_t dict, int hash_bytes)
 
 /* an encoder: the model, the finder's tables, and its window (before/after: what the window keeps behind and ahead of
  * the finder besides the dictionary and the longest match; wbuf NULL: a window of its own) */
+/* the price models: PM_920, the LZMA SDK 9.20's and liblzma's (PRICES: 128 entries by p's top 7 bits, in 1/16 bits;
+ * a bit 1 priced at p ^ 2047); PM_SDK4, the LZMA SDK 4.x's (CPriceTables: 512 entries by p's top 9 bits, in 1/64 bits
+ * (kNumMoveReducingBits 2, kNumBitPriceShiftBits 6), each a whole number of bits plus the linear part of the next; a
+ * bit 1 priced at 2048 - p). The encoder's decisions are the same code: only the prices they compare differ. */
+enum { PM_920 = 0, PM_SDK4 = 1 };
+static void price_table(lze *e, int pm)
+{
+    if (pm == PM_SDK4) {
+        uint32_t t[512] = { 0 };
+        for (int i = 8; i >= 0; --i) {
+            const uint32_t start = 1u << (8 - i), end = 1u << (9 - i);
+            for (uint32_t j = start; j < end; ++j) t[j] = ((uint32_t)i << 6) + (((end - j) << 6) >> (8 - i));
+        }
+        for (uint32_t p = 0; p < 2048; ++p) { e->pt[0][p] = t[p >> 2]; e->pt[1][p] = t[((2048u - p) & 2047u) >> 2]; }
+        e->pshift = 6;
+    } else {
+        for (uint32_t p = 0; p < 2048; ++p) { e->pt[0][p] = PRICES[p >> 4]; e->pt[1][p] = PRICES[(p ^ 2047u) >> 4]; }
+        e->pshift = 4;
+    }
+}
+
 static lze *lze_make(int flavor, uint32_t dict, unsigned lc, unsigned lp, unsigned pb, uint32_t nice, int fast, int mfkind,
                      int hash_bytes, uint32_t cut, int mt, int wmode, uint32_t before, uint32_t after)
 {
     lze *e = (lze *)calloc(1, sizeof *e);
     if (!e) return NULL;
+    price_table(e, PM_920);
     e->flavor = flavor;
     e->dict = dict; e->lc = lc; e->lp = lp; e->pb = pb; e->nice = nice; e->fast = (uint32_t)fast;
     e->mfkind = mfkind; e->hash_bytes = hash_bytes; e->cut = cut; e->mt = mt; e->wmode = wmode;
@@ -1685,8 +1723,8 @@ void Lzma2StepFree(Lzma2Step *s)
 
 /* ---- SDK920: one LZMA stream in memory --------------------------------------------------------------------------------- */
 
-int lzma_sdk920_encode(const uint8_t *src, size_t n, uint32_t dict, int lc, int lp, int pb, int fb, int algo, int bt,
-                       int hashBytes, int endMark, uint8_t props[5], uint8_t *out, size_t *outlen)
+static int sdk_encode(int pmodel, const uint8_t *src, size_t n, uint32_t dict, int lc, int lp, int pb, int fb, int algo, int bt,
+                      int hashBytes, int endMark, uint8_t props[5], uint8_t *out, size_t *outlen)
 {
     uint32_t mc;
     int hb = hashBytes;
@@ -1695,6 +1733,7 @@ int lzma_sdk920_encode(const uint8_t *src, size_t n, uint32_t dict, int lc, int 
     lze *e = lze_make(FLAVOR_SDK, dict, (unsigned)lc, (unsigned)lp, (unsigned)pb, (uint32_t)fb, algo == 0, sdk_mfkind(bt, hb), hb, mc, 0,
                       WIN_DIRECT, OPTS, MATCH_MAX);
     if (!e) return -1;
+    price_table(e, pmodel);
     /* the properties: lc lp pb, and the dictionary rounded up to 2^i or 3 * 2^i */
     props[0] = (uint8_t)((pb * 5 + lp) * 9 + lc);
     uint32_t d = dict;
@@ -1713,6 +1752,18 @@ int lzma_sdk920_encode(const uint8_t *src, size_t n, uint32_t dict, int lc, int 
     if (!e->rc.oom && e->rc.n <= *outlen) { memcpy(out, e->rc.out, e->rc.n); *outlen = e->rc.n; rc = 0; }
     lze_free(e);
     return rc;
+}
+
+int lzma_sdk920_encode(const uint8_t *src, size_t n, uint32_t dict, int lc, int lp, int pb, int fb, int algo, int bt,
+                       int hashBytes, int endMark, uint8_t props[5], uint8_t *out, size_t *outlen)
+{
+    return sdk_encode(PM_920, src, n, dict, lc, lp, pb, fb, algo, bt, hashBytes, endMark, props, out, outlen);
+}
+
+int lzma_sdk4_encode(const uint8_t *src, size_t n, uint32_t dict, int lc, int lp, int pb, int fb, int algo, int bt,
+                     int hashBytes, int endMark, uint8_t props[5], uint8_t *out, size_t *outlen)
+{
+    return sdk_encode(PM_SDK4, src, n, dict, lc, lp, pb, fb, algo, bt, hashBytes, endMark, props, out, outlen);
 }
 
 /* ---- XZ545: raw LZMA2 at a preset (liblzma 5.4.5's lzma2_encoder.c and lzma_encoder.c, public domain, adapted) ------ */
@@ -1741,7 +1792,7 @@ uint32_t xz545_preset_dict(unsigned preset)
 static void xz_reset(lze *e)
 {
     model_reset(e);
-    if (!e->fast) for (uint32_t ps = 0; ps < (1u << e->pb); ++ps) { len_prices(&e->m.len, ps); len_prices(&e->m.replen, ps); }
+    if (!e->fast) for (uint32_t ps = 0; ps < (1u << e->pb); ++ps) { len_prices(e->pt, &e->m.len, ps); len_prices(e->pt, &e->m.replen, ps); }
     e->match_price_count = e->align_price_count = 0xFFFFFFFFu / 2;
 }
 

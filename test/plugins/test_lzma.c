@@ -1,7 +1,7 @@
 /* test_lzma.c - our LZMA family (lzmadec.c, lzmaenc.c): the decoders, and the encoders held to the bytes the reference
  * encoders made.
  *
- * KNOWN ANSWERS: the lengths and CRC-32s below are of the bytes the LZMA SDK 9.20 (Lzma2Enc driven one sub-block at a
+ * KNOWN ANSWERS: the lengths and CRC-32s below (but ONES4's: see there) are of the bytes the LZMA SDK 9.20 (Lzma2Enc driven one sub-block at a
  * time, its single- and two-thread match finders; LzmaEncode) and liblzma 5.4.5 (its raw LZMA2 encoder at xz presets)
  * made from the inputs kat_make() makes (text, noise, structured bytes, long repeats; copy chunks at the start and
  * between chunks that keep their state; copies at exactly the distances the fast parsers compare with; a stream whose
@@ -132,6 +132,19 @@ static const kat_one ONES[] = {
     { 2, 64, 1, 19, 99248, 0x0549B82Cu },
     { 2, 32, 0, 16, 196352, 0x42614A71u },
     { 2, 273, 1, 20, 99311, 0xE7F1CC85u },
+};
+/* SDK4: LzmaEncode's decisions with the LZMA SDK 4.x's price table (lzma_sdk4_encode), dictionary 8 MiB as Unity 3.x's
+ * web bundles have it. These answers were made by a second, separate build of the encoder (9.20's source with only its
+ * table swapped for CPriceTables'), the one that made Zineth's octo.unity3d (Unity 3.5.0f1, 433,320 coded bytes) again
+ * bit for bit; the two agree on every one. */
+static const kat_one ONES4[] = {
+    { 0, 273, 0, 23, 216074, 0xCCE1C840u },
+    { 0, 273, 1, 23, 216081, 0x44009422u },
+    { 0, 64, 0, 23, 216032, 0x8B471DF4u },
+    { 0, 32, 1, 23, 217325, 0x5AB8AAF7u },
+    { 1, 273, 0, 23, 80936, 0x0AD4459Fu },
+    { 1, 64, 1, 23, 80834, 0xE7DDB966u },
+    { 1, 32, 0, 23, 80822, 0x442BA134u },
 };
 typedef struct { int input; unsigned preset; size_t len; uint32_t crc; } kat_xz;
 static const kat_xz XZS[] = {
@@ -298,6 +311,19 @@ static void test_known_answers(void)
         CHECK(lzma1_decode_mem(c, c + 5, len, o, n - 1, LZ1_EXACT, &ol, &used, &st) != 0);
         /* truncated: refused */
         CHECK(lzma1_decode_mem(c, c + 5, len - 7, o, n, LZ1_EXACT, &ol, &used, &st) != 0);
+        free(c); free(o);
+    }
+    for (size_t i = 0; i < sizeof ONES4 / sizeof ONES4[0]; ++i) {
+        const kat_one *k = &ONES4[i];
+        const size_t n = KAT_N[k->input], cap = n * 2 + 65536;
+        unsigned char *c = malloc(cap + 5), *o = malloc(n + 1);
+        size_t len = cap, ol = 0, used = 0;
+        int st = 0;
+        CHECK(lzma_sdk4_encode(IN[k->input], n, 1u << k->dictlog, 3, 0, 2, k->fb, 1, 1, 4, k->em, c, c + 5, &len) == 0);
+        const uint32_t crc = (uint32_t)crc32(0, c, (uInt)(len + 5));
+        CHECK(len + 5 == k->len && crc == k->crc);
+        if (len + 5 != k->len || crc != k->crc) fprintf(stderr, "  SDK4 LZMA input %d fb %d mark %d: %zu bytes %08X, want %zu %08X\n", k->input, k->fb, k->em, len + 5, crc, k->len, k->crc);
+        CHECK(lzma1_decode_mem(c, c + 5, len, o, n, LZ1_EXACT, &ol, &used, &st) == 0 && ol == n && used == len && !memcmp(o, IN[k->input], n));
         free(c); free(o);
     }
     for (size_t i = 0; i < sizeof XZS / sizeof XZS[0]; ++i) {

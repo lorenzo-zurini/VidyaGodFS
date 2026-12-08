@@ -118,6 +118,7 @@ extern const vg_plugin vg_plugin_godotpck;
 extern const vg_plugin vg_plugin_rvz;
 extern const vg_plugin vg_plugin_cab5;
 extern const vg_plugin vg_plugin_ccd;
+extern const vg_plugin vg_plugin_unityweb;
 
 const vg_plugin *const vg_plugins[] = {
     &vg_plugin_afs,
@@ -214,6 +215,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_uepak,
     &vg_plugin_unityfs,
     &vg_plugin_unitysf,
+    &vg_plugin_unityweb,
     &vg_plugin_upkg,
     &vg_plugin_upkg2,
     &vg_plugin_upkg3,

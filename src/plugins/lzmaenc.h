@@ -51,6 +51,15 @@ void Lzma2StepFree(Lzma2Step *s);
 int lzma_sdk920_encode(const uint8_t *src, size_t n, uint32_t dict, int lc, int lp, int pb, int fb, int algo, int bt,
                        int hashBytes, int endMark, uint8_t props[5], uint8_t *out, size_t *outlen);
 
+/* ---- SDK4: one LZMA stream as the LZMA SDK 4.x priced it -------------------------------------------------------------- */
+
+/* As lzma_sdk920_encode, every decision the same code, but the bits priced as the LZMA SDK 4.x priced them (its
+ * C++ CPriceTables: 512 entries in 1/64 bits, where 9.20 has 128 in 1/16): Unity 3.x's web bundles (UnityWeb, Unity
+ * 3.5's octo.unity3d of Zineth: normal mode, BT4, fb 273, the SDK's default cut 16 + fb / 2, no end mark) are made so
+ * bit for bit. */
+int lzma_sdk4_encode(const uint8_t *src, size_t n, uint32_t dict, int lc, int lp, int pb, int fb, int algo, int bt,
+                     int hashBytes, int endMark, uint8_t props[5], uint8_t *out, size_t *outlen);
+
 /* ---- XZ545: raw LZMA2 at an xz preset ---------------------------------------------------------------------------------- */
 
 #define XZ545_EXTREME 16u                 /* with a preset level 0-9: its extreme form */
