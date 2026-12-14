@@ -127,6 +127,15 @@ extern const vg_plugin vg_plugin_unityweb;
 extern const vg_plugin vg_plugin_razip;
 extern const vg_plugin vg_plugin_uwstr;
 extern const vg_plugin vg_plugin_xcompck;
+/* plugin-pcarch (Daggerfall, SimCity 3000, Wipeout XL, EA speech banks, Colin McRae 2005, Rise of Legends, git) */
+extern const vg_plugin vg_plugin_cmpak;
+extern const vg_plugin vg_plugin_dfbsa;
+extern const vg_plugin vg_plugin_easchl;
+extern const vg_plugin vg_plugin_gitpack;
+extern const vg_plugin vg_plugin_rolbig;
+extern const vg_plugin vg_plugin_sc3pak;
+extern const vg_plugin vg_plugin_wocmp;
+extern const vg_plugin vg_plugin_wowad;
 
 const vg_plugin *const vg_plugins[] = {
     &vg_plugin_afs,
@@ -162,18 +171,22 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_chm,
     &vg_plugin_chromepak,
     &vg_plugin_cmbig,
+    &vg_plugin_cmpak,
     &vg_plugin_cpk,
     &vg_plugin_cso,
     &vg_plugin_dcx,
+    &vg_plugin_dfbsa,
     &vg_plugin_dgo,
     &vg_plugin_dk2wad,
     &vg_plugin_dk2wad2,
+    &vg_plugin_easchl,
     &vg_plugin_erf,
     &vg_plugin_esp,
     &vg_plugin_forge,
     &vg_plugin_forge2,
     &vg_plugin_fsb,
     &vg_plugin_gcm,
+    &vg_plugin_gitpack,
     &vg_plugin_godotpck,
     &vg_plugin_grp,
     &vg_plugin_gzip,
@@ -210,9 +223,11 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_rfa,
     &vg_plugin_rfa2,
     &vg_plugin_rff,
+    &vg_plugin_rolbig,
     &vg_plugin_romfs,
     &vg_plugin_rvz,
     &vg_plugin_sarc,
+    &vg_plugin_sc3pak,
     &vg_plugin_sevenzip,
     &vg_plugin_sga,
     &vg_plugin_sh3arc,
@@ -238,6 +253,8 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_wad2,
     &vg_plugin_wbfs,
     &vg_plugin_wiipart,
+    &vg_plugin_wocmp,
+    &vg_plugin_wowad,
     &vg_plugin_wwbank,
     &vg_plugin_xcompck,
     &vg_plugin_xcompress,

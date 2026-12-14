@@ -27,6 +27,8 @@
 #include "descbuilders.h"
 #include "pluginsource.h"
 #include "vgseg.h"
+#include "segs.h"
+#include "nelzss.h"
 #include "sha256.h"
 #include <nlohmann/json.hpp>
 #include "lz4family.h"
@@ -10964,6 +10966,155 @@ TEST(arena_global_bsa_through_the_host) {
     B[B.size() - 4] = 45;   // (the second file's size one more)
     vg_reader Rd2 = PcReader(B);
     CHECK(P->recognise(&Rd2) == 0);
+}
+
+// ==========================================================================
+// plugin-pcarch's eight formats through the host (src/plugins/dfbsa.c, sc3pak.c, wowad.c, easchl.c, cmpak.c, wocmp.c,
+// rolbig.c, gitpack.c; their own tests: test/plugins/test_<name>.c). The four listed ones (Daggerfall's numbered BSA, SimCity
+// 3000's SYS.PAK, Wipeout's WAD, an EA bank of two SCHl streams) list their files as ranges of the container, at their
+// bytes; the four coded ones (Colin McRae 2005's LZSS .pak, Wipeout's .cmp, a Rise of Legends .big, a git pack) decode through the
+// host and CodedSource makes each again bit for bit, its members their decoded bytes, its record small.
+// ==========================================================================
+namespace {
+void PcaLe(std::vector<uint8_t> &B, uint64_t V, int N) { for (int I = 0; I < N; ++I) B.push_back(uint8_t(V >> (8 * I))); }
+void PcaStr16(std::vector<uint8_t> &B, const std::string &S) { PcaLe(B, S.size(), 4); for (char C : S) { B.push_back(uint8_t(C)); B.push_back(0); } }
+std::vector<plugins::Member> PcaList(const char *Name, const std::vector<uint8_t> &F) {
+    std::vector<plugins::Member> Ms;
+    const vg_plugin *P = plugins::Find(Name, 1);
+    CHECK(P != nullptr);
+    if (!P) return Ms;
+    vg_reader Rd = PcReader(F);
+    CHECK(P->recognise(&Rd) == 1);
+    MemByteSource Src(F);
+    std::string Err;
+    CHECK(plugins::List(*P, Src, Ms, Err));
+    return Ms;
+}
+bool PcaAt(const std::vector<plugins::Member> &Ms, const std::string &Path, const std::vector<uint8_t> &F, const std::string &Want) {
+    const plugins::Member *M = NxFind(Ms, Path);
+    return M && M->where == VG_IN_CONTAINER && M->size == Want.size() && M->extents.size() == 1 &&
+           std::memcmp(F.data() + M->extents[0].at, Want.data(), Want.size()) == 0;
+}
+bool PcaIn(const NxCoded &X, const std::string &Path, const std::string &Want) {
+    const plugins::Member *M = NxFind(X.Ms, Path);
+    return M && M->where == VG_IN_CONTENT && M->size == Want.size() && M->extents.size() == 1 &&
+           M->extents[0].at + Want.size() <= X.C.size() && std::memcmp(X.C.data() + M->extents[0].at, Want.data(), Want.size()) == 0;
+}
+} // namespace
+
+TEST(pcarch_formats_through_the_host) {
+    const std::string A(700, 'a'), Bs = "the quick brown fox jumps over the lazy dog " + std::string(300, 'q');
+    {   // Daggerfall: numbers directory
+        std::vector<uint8_t> F;
+        PcaLe(F, 2, 2); PcaLe(F, 0x0200, 2);
+        F.insert(F.end(), A.begin(), A.end()); F.insert(F.end(), Bs.begin(), Bs.end());
+        PcaLe(F, 44005, 4); PcaLe(F, A.size(), 4); PcaLe(F, 99902, 4); PcaLe(F, Bs.size(), 4);
+        auto Ms = PcaList("DFBSA", F);
+        CHECK(PcaAt(Ms, "44005", F, A) && PcaAt(Ms, "99902", F, Bs));
+    }
+    {   // SimCity 3000: two .ini files as counted lines
+        auto Ini = [](const std::string &L) { std::vector<uint8_t> V; PcaLe(V, 1, 4); PcaLe(V, L.size(), 4); V.insert(V.end(), L.begin(), L.end()); return V; };
+        const std::vector<uint8_t> I1 = Ini("[Admin]"), I2 = Ini("Enabled=ON");
+        std::vector<uint8_t> F;
+        PcaLe(F, 2, 4);
+        const size_t Dir = 4 + 8 + 5 + 8 + 5;
+        PcaLe(F, 5, 4); F.insert(F.end(), { 'a', '.', 'i', 'n', 'i' }); PcaLe(F, Dir, 4);
+        PcaLe(F, 5, 4); F.insert(F.end(), { 'b', '.', 'i', 'n', 'i' }); PcaLe(F, Dir + I1.size(), 4);
+        F.insert(F.end(), I1.begin(), I1.end()); F.insert(F.end(), I2.begin(), I2.end());
+        auto Ms = PcaList("SC3PAK", F);
+        CHECK(PcaAt(Ms, "a.ini", F, std::string(I1.begin(), I1.end())) && PcaAt(Ms, "b.ini", F, std::string(I2.begin(), I2.end())));
+    }
+    {   // Wipeout: two stored files, leftover bytes after the names' NULs
+        std::vector<uint8_t> F;
+        PcaLe(F, 2, 2);
+        for (auto &E : { std::make_pair(std::string("track.trv"), A.size()), std::make_pair(std::string("sky.cmp"), Bs.size()) }) {
+            std::string N = E.first; N.push_back('\0'); N.resize(16, char(0xA1));
+            F.insert(F.end(), N.begin(), N.end()); PcaLe(F, E.second, 4); PcaLe(F, E.second, 4); F.push_back(0);
+        }
+        F.insert(F.end(), A.begin(), A.end()); F.insert(F.end(), Bs.begin(), Bs.end());
+        auto Ms = PcaList("WOWAD", F);
+        CHECK(PcaAt(Ms, "track.trv", F, A) && PcaAt(Ms, "sky.cmp", F, Bs));
+    }
+    {   // EA: two SCHl streams, a gap of zeros
+        auto Stream = [&](std::vector<uint8_t> &F, const std::string &D) {
+            auto Blk = [&](const char *T, const std::string &Body) { F.insert(F.end(), T, T + 4); PcaLe(F, 8 + Body.size(), 4); F.insert(F.end(), Body.begin(), Body.end()); };
+            Blk("SCHl", std::string("PT\0\0\x06\x01", 6)); Blk("SCCl", std::string(4, '\x01')); Blk("SCDl", D); Blk("SCEl", "");
+        };
+        std::vector<uint8_t> F;
+        Stream(F, A);
+        const size_t L0 = F.size();
+        F.resize(1024, 0);
+        Stream(F, Bs);
+        const size_t L1 = F.size() - 1024;
+        F.resize(F.size() + 100, 0);
+        auto Ms = PcaList("EASCHL", F);
+        CHECK(Ms.size() == 2 && PcaAt(Ms, "00000000.asf", F, std::string(F.begin(), F.begin() + long(L0))) &&
+              PcaAt(Ms, "00000400.asf", F, std::string(F.begin() + 1024, F.begin() + long(1024 + L1))));
+    }
+    {   // Colin McRae 2005: two sizes and an LZSS.C stream of a DDS
+        std::string Dds = "DDS " + Bs + A;
+        std::vector<uint8_t> Z(Dds.size() * 2 + 64);
+        const size_t Zn = vgsc_olzss_encode(reinterpret_cast<const unsigned char *>(Dds.data()), Dds.size(), Z.data(), Z.size());
+        CHECK(Zn < Dds.size());
+        std::vector<uint8_t> F;
+        PcaLe(F, Dds.size(), 4); PcaLe(F, Zn, 4); F.insert(F.end(), Z.begin(), Z.begin() + long(Zn));
+        NxCoded X = NxRound("CMPAK", 1, F);
+        CHECK(X.Ok && PcaIn(X, "data.dds", Dds) && X.R.size() < 100);
+    }
+    {   // Rise of Legends: kind 0, two zlib files
+        std::vector<std::pair<std::string, std::string>> Fs = { { ".\\data\\ammo.xml", A }, { ".\\art\\fx.xml", Bs } };
+        std::vector<std::vector<uint8_t>> Zs;
+        for (auto &E : Fs) { uLongf N = compressBound(uLong(E.second.size())); std::vector<uint8_t> Z(N); compress2(Z.data(), &N, reinterpret_cast<const Bytef *>(E.second.data()), uLong(E.second.size()), 6); Z.resize(N); Zs.push_back(Z); }
+        auto Dir = [&](uint64_t Base) {
+            std::vector<uint8_t> D;
+            PcaLe(D, 11, 4); D.push_back(1); PcaStr16(D, "WAR-BUILDER"); PcaLe(D, 0, 4); PcaLe(D, 2, 4); PcaLe(D, 2, 4); D.insert(D.end(), { 0xFF, 0xFF, 0 });
+            for (size_t I = 0; I < Fs.size(); ++I) {
+                PcaStr16(D, Fs[I].first); PcaLe(D, 0, 8); PcaLe(D, Base, 4); PcaLe(D, Fs[I].second.size(), 4); PcaLe(D, 0, 4); PcaLe(D, 0x44c1213a, 4);
+                PcaStr16(D, "bxml"); PcaLe(D, 0, 2);
+                Base += 4 + Zs[I].size();
+            }
+            return D;
+        };
+        std::vector<uint8_t> F = Dir(Dir(0).size());
+        for (auto &Z : Zs) { PcaLe(F, Z.size(), 4); F.insert(F.end(), Z.begin(), Z.end()); }
+        NxCoded X = NxRound("ROLBIG", 1, F);
+        CHECK(X.Ok && PcaIn(X, "data/ammo.xml", A) && PcaIn(X, "art/fx.xml", Bs) && X.R.size() < 400);
+    }
+    {   // Wipeout .cmp: two images and one 13-bit Nelson LZSS stream of them
+        const std::string Im = std::string("\x10\0\0\0", 4) + Bs, All = Im + A;
+        nelz *Z = nelz_new(13);
+        std::vector<uint8_t> S(All.size() * 2 + 64);
+        const size_t Sn = nelz_encode(Z, reinterpret_cast<const unsigned char *>(All.data()), All.size(), S.data(), S.size());
+        nelz_free(Z);
+        CHECK(Sn < All.size());
+        std::vector<uint8_t> F;
+        PcaLe(F, 2, 4); PcaLe(F, Im.size(), 4); PcaLe(F, A.size(), 4); F.insert(F.end(), S.begin(), S.begin() + long(Sn));
+        NxCoded X = NxRound("WOCMP", 1, F);
+        CHECK(X.Ok && PcaIn(X, "0000.tim", Im) && PcaIn(X, "0001.tim", A) && X.R.size() < 120);
+    }
+    {   // git: a blob and a commit (levels 6 and 1), the trailing hash
+        std::vector<uint8_t> F = { 'P', 'A', 'C', 'K', 0, 0, 0, 2, 0, 0, 0, 2 };
+        std::vector<size_t> At;
+        int Level = 6;
+        for (const std::string *D : { &A, &Bs }) {
+            At.push_back(F.size());
+            uint64_t Sz = D->size();
+            unsigned C = ((D == &A ? 3u : 1u) << 4) | unsigned(Sz & 15);
+            Sz >>= 4;
+            while (Sz) { F.push_back(uint8_t(C | 0x80)); C = unsigned(Sz & 0x7f); Sz >>= 7; }
+            F.push_back(uint8_t(C));
+            uLongf N = compressBound(uLong(D->size()));
+            std::vector<uint8_t> Z(N);
+            compress2(Z.data(), &N, reinterpret_cast<const Bytef *>(D->data()), uLong(D->size()), Level);
+            F.insert(F.end(), Z.begin(), Z.begin() + long(N));
+            Level = 1;
+        }
+        F.resize(F.size() + 20, 0x5A);
+        NxCoded X = NxRound("GITPACK", 1, F);
+        char N0[32], N1[32];
+        std::snprintf(N0, sizeof N0, "%08zx.blob", At[0]); std::snprintf(N1, sizeof N1, "%08zx.commit", At[1]);
+        CHECK(X.Ok && PcaIn(X, N0, A) && PcaIn(X, N1, Bs) && X.R.size() < 300);
+    }
 }
 
 // ==========================================================================
