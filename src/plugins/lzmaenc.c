@@ -1560,7 +1560,9 @@ static void lze_start(lze *e, const uint8_t *direct, size_t n)
 #define LZ2_PACK_MAX 65536u
 #define LZ2_UNPACK_MAX (1u << 21)
 
-/* codes until the input ends, or (limits) the sub-block's limits; 0 or -1 (the input did not read) */
+/* codes until the input ends, or (limits 1) the sub-block's limits, or (limits 2) a piece of Lzma1Step's; 0 or -1 (the
+ * input did not read) */
+#define STEP1_UNPACK (1u << 20)
 static int sdk_block(lze *e, int limits)
 {
     uint32_t now32 = (uint32_t)e->now;
@@ -1587,7 +1589,8 @@ static int sdk_block(lze *e, int limits)
                 if (e->align_price_count >= ALIGN_SIZE) fill_align_prices(e);
             }
             if (e->f_avail(e) == 0) break;
-            if (limits && (now32 - start + OPTS + 300 >= LZ2_UNPACK_MAX || 1 + e->rc.shifts + OPTS * 2 >= LZ2_PACK_MAX)) break;
+            if (limits == 1 && (now32 - start + OPTS + 300 >= LZ2_UNPACK_MAX || 1 + e->rc.shifts + OPTS * 2 >= LZ2_PACK_MAX)) break;
+            if (limits == 2 && now32 - start >= STEP1_UNPACK) break;   /* (Lzma1Step: a piece) */
         }
     }
     e->now += now32 - start;
@@ -1764,6 +1767,110 @@ int lzma_sdk4_encode(const uint8_t *src, size_t n, uint32_t dict, int lc, int lp
                      int hashBytes, int endMark, uint8_t props[5], uint8_t *out, size_t *outlen)
 {
     return sdk_encode(PM_SDK4, src, n, dict, lc, lp, pb, fb, algo, bt, hashBytes, endMark, props, out, outlen);
+}
+
+/* ---- SDK920 / SDK4: one LZMA stream a piece at a time ----------------------------------------------------------------- */
+
+/* The stream lzma_sdk920_encode (or lzma_sdk4_encode) makes, made from an input read through `read` into a window of the
+ * SDK's own size (the SDK's stream mode: the finder always sees more than the fast bytes and the longest match ahead
+ * until the input ends, so every decision is the one-shot encoder's), and handed out as it is made: neither the input
+ * nor the stream is ever whole in memory. A piece is what sdk_block codes up to a symbol boundary after STEP1_UNPACK
+ * input bytes (it stops only where its loop would go on unchanged: between two optimum runs, prices refreshed). */
+
+struct Lzma1Step {
+    lze *e;
+    int started, done, ended, end_mark;
+    uint64_t out;                    /* stream bytes handed out */
+};
+
+Lzma1Step *Lzma1StepNew(int sdk4, uint32_t dict, int lc, int lp, int pb, int fb, int algo, int bt, int hashBytes, int endMark,
+                        Lzma2StepRead read, void *arg, uint64_t size)
+{
+    uint32_t mc;
+    int hb = hashBytes;
+    if (sdk_settings(&dict, lc, lp, pb, &fb, algo, bt, &hb, &mc)) return NULL;
+    Lzma1Step *s = (Lzma1Step *)calloc(1, sizeof *s);
+    if (!s) return NULL;
+    s->e = lze_make(FLAVOR_SDK, dict, (unsigned)lc, (unsigned)lp, (unsigned)pb, (uint32_t)fb, algo == 0, sdk_mfkind(bt, hb), hb, mc, 0,
+                    WIN_PULL, OPTS, MATCH_MAX);
+    if (!s->e) { free(s); return NULL; }
+    price_table(s->e, sdk4 ? PM_SDK4 : PM_920);
+    s->e->read = read; s->e->rarg = arg; s->e->rsize = size;
+    s->end_mark = endMark != 0;
+    return s;
+}
+
+int Lzma1StepNext(Lzma1Step *s, const uint8_t **out, size_t *n, int *end)
+{
+    *out = NULL; *n = 0; *end = 0;
+    if (s->ended) { *end = 1; return 0; }
+    lze *e = s->e;
+    if (!s->started) {
+        lze_start(e, NULL, 0);
+        if (e->rerr) return -1;
+        init_prices(e);
+        rc_start(&e->rc);
+        s->started = 1;
+    }
+    e->rc.n = 0;                     /* (what it held was handed out) */
+    if (!s->done) {
+        if (sdk_block(e, 2)) return -1;
+        if (e->f_avail(e) == 0) {
+            if (s->end_mark) code_end_mark(e, (uint32_t)e->now & ((1u << e->pb) - 1));
+            rc_flush(&e->rc);
+            s->done = 1;
+        }
+    }
+    if (e->rc.oom) return -1;
+    if (s->done && e->rc.n == 0) s->ended = 1;
+    *out = e->rc.out; *n = e->rc.n; *end = s->ended;
+    s->out += e->rc.n;
+    return 0;
+}
+
+uint64_t Lzma1StepOut(const Lzma1Step *s) { return s->out; }
+
+Lzma1Step *Lzma1StepClone(const Lzma1Step *s)
+{
+    const lze *a = s->e;
+    if (a->mt || a->wmode != WIN_PULL) return NULL;
+    Lzma1Step *t = (Lzma1Step *)malloc(sizeof *t);
+    lze *b = (lze *)malloc(sizeof *b);
+    if (!t || !b) { free(t); free(b); return NULL; }
+    *t = *s;
+    *b = *a;
+    t->e = b;
+    const size_t nlit = ((size_t)0x300 << (a->lc + a->lp)) * sizeof(prob);
+    b->lit = (prob *)malloc(nlit);
+    b->saved_lit = (prob *)malloc(nlit);
+    b->wbuf = (uint8_t *)malloc(a->wsize);
+    b->hash = (uint32_t *)malloc((size_t)a->hash_count * sizeof(uint32_t));
+    b->son = (uint32_t *)malloc((size_t)a->son_count * sizeof(uint32_t));
+    b->heads = NULL; b->btbuf = NULL; b->ep = NULL; b->bt_p = NULL;
+    b->rc.out = NULL; b->rc.n = 0; b->rc.cap = 0;
+    b->wown = 1;
+    if (!b->lit || !b->saved_lit || !b->wbuf || !b->hash || !b->son) { lze_free(b); free(t); return NULL; }
+    memcpy(b->lit, a->lit, nlit);
+    memcpy(b->saved_lit, a->saved_lit, nlit);
+    memcpy(b->wbuf, a->wbuf, a->wsize);
+    b->wp = b->wbuf + (a->wp - a->wbuf);
+    memcpy(b->hash, a->hash, (size_t)a->hash_count * sizeof(uint32_t));
+    memcpy(b->son, a->son, (size_t)a->son_count * sizeof(uint32_t));
+    return t;
+}
+
+size_t Lzma1StepMemory(const Lzma1Step *s)
+{
+    const lze *e = s->e;
+    return sizeof *s + sizeof *e + 2 * ((size_t)0x300 << (e->lc + e->lp)) * sizeof(prob) + e->wsize +
+           ((size_t)e->hash_count + e->son_count) * sizeof(uint32_t) + e->rc.cap;
+}
+
+void Lzma1StepFree(Lzma1Step *s)
+{
+    if (!s) return;
+    lze_free(s->e);
+    free(s);
 }
 
 /* ---- XZ545: raw LZMA2 at a preset (liblzma 5.4.5's lzma2_encoder.c and lzma_encoder.c, public domain, adapted) ------ */

@@ -4,7 +4,8 @@
  * every length with 0 to 3 literals after them), a segment stored as it is, files sharing their bytes, an empty file, a
  * stored archive (flag 0); damaged archives and records; data that only looks like an archive's header (a directory whose
  * first file list would refuse, as UE4 NavCollision exports of Little Nightmares) is not recognised, while an archive whose
- * first file reads and a later one does not is still recognised and refused; then real archives given on the command line. */
+ * first file reads and a later one does not is still recognised and refused (KSP's Launcher mainData object obj/5.94,
+ * a Unity list of shader names, is one such look-alike); then real archives given on the command line. */
 #include "ppc.h"
 
 static unsigned char *TEXT, *MIXED, *RAND;
@@ -151,10 +152,14 @@ static void case_lookalike(void)
     ent good[] = { { "a.con", 10, 10, 8 }, { "b.con", 5, 5, 18 } };
     ent later_bad[] = { { "a.con", 10, 10, 8 }, { "b.con", 5, 6, 18 } };
     ent empty_first[] = { { "e.con", 0, 0, 0 }, { "a.con", 10, 10, 8 } };
+    /* a Unity object read as an archive (KSP's Launcher mainData, obj/5.94: a list of 108 shader names, each a number, a
+     * length and the name; "a directory" at 108, flag 1, a first file whose sizes and offset are the next names' bytes) */
+    ent unity[] = { { "Hidden/Camera-DepthTexture", 131072, 4063232, 2097152 } };
     struct { const char *label; uint32_t flag, data_n; const ent *e; int n; int want; } C[] = {
         { "NavCollision", 0, 28, nav, 1, 0 }, { "stored, two sizes", 0, 40, stored_sizes, 1, 0 }, { "none stored", 0, 40, no_stored, 1, 0 },
         { "none stored, compressed", 1, 40, no_stored, 1, 0 },
         { "in the header", 0, 40, in_header, 1, 0 }, { "past the directory", 0, 40, past_dir, 1, 0 },
+        { "a Unity name list", 1, 100, unity, 1, 0 },
         { "two good files", 0, 40, good, 2, 1 }, { "a later file bad", 0, 40, later_bad, 2, 1 }, { "an empty first file", 0, 40, empty_first, 2, 1 },
     };
     for (size_t i = 0; i < sizeof C / sizeof C[0]; ++i)

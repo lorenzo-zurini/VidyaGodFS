@@ -11707,6 +11707,86 @@ TEST(unity_web_bundle_through_the_host) {
 
 
 // ==========================================================================
+// UNITYWEB 2 and UNITYRES 1 through the host (src/plugins/unityweb.c, unityres.c; their own tests: test_unityweb.c,
+// test_unityres.c). A UnityWeb bundle whose stream (the SDK 4.x's prices, fb 273, no end mark) stops at its stated size
+// while its coder's last bytes would decode into symbols past it, as KSP's KSPedia bundles do: version 1 refuses it,
+// version 2 lists its file and CodedSource makes it again bit for bit from its setting alone. A Unity .resource of three
+// MP4 movies (BallisticNG's video clips) lists each movie as a range of the file; a file of one movie is no container.
+// ==========================================================================
+TEST(unity_kspedia_bundle_and_video_resource_through_the_host) {
+    auto BE = [](std::vector<uint8_t> &V, uint32_t X) { for (int I = 3; I >= 0; --I) V.push_back(uint8_t(X >> (8 * I))); };
+    auto PutBE = [](std::vector<uint8_t> &V, size_t At, uint32_t X) { for (int I = 0; I < 4; ++I) V[At + I] = uint8_t(X >> (24 - 8 * I)); };
+    const vg_plugin *W1 = plugins::Find("UNITYWEB", 1);
+    CHECK(W1 != nullptr && plugins::Find("UNITYWEB", 2) != nullptr && plugins::Find("UNITYRES", 1) != nullptr);
+    if (!W1) return;
+    bool Found = false;
+    for (int T = 0; T < 40 && !Found; ++T) {
+        std::vector<uint8_t> D;
+        BE(D, 1);
+        const char *Nm = "CAB-kspedia";
+        D.insert(D.end(), Nm, Nm + std::strlen(Nm) + 1); BE(D, 0); BE(D, 0);
+        while (D.size() % 4) D.push_back(0);
+        const uint32_t O1 = uint32_t(D.size());
+        std::mt19937 R(uint32_t(100 + T));
+        for (int I = 0; I < 30000; ++I) D.push_back(I % 7 ? uint8_t("kerbal space program "[I % 21]) : uint8_t(R()));
+        PutBE(D, 4 + 12, O1); PutBE(D, 4 + 16, uint32_t(D.size() - O1));
+        std::vector<uint8_t> C(D.size() * 2 + 4096 + 13);
+        size_t Len = C.size() - 13;
+        CHECK(lzma_sdk4_encode(D.data(), D.size(), 1u << 19, 3, 0, 2, 273, 1, 1, 4, 0, C.data(), C.data() + 13, &Len) == 0);
+        for (int I = 0; I < 8; ++I) C[5 + I] = uint8_t(uint64_t(D.size()) >> (8 * I));
+        C.resize(Len + 13);
+        std::vector<uint8_t> F;
+        const char Sig[] = "UnityWeb";
+        F.insert(F.end(), Sig, Sig + 9); BE(F, 3);
+        for (const char *V : { "5.x.x", "5.2.4f1" }) F.insert(F.end(), V, V + std::strlen(V) + 1);
+        const size_t Min = F.size();
+        BE(F, 0); BE(F, 0); BE(F, 1); BE(F, 1); BE(F, uint32_t(C.size())); BE(F, uint32_t(D.size())); BE(F, 0); BE(F, 52);
+        while (F.size() % 4) F.push_back(0);
+        const uint32_t Hs = uint32_t(F.size());
+        F.insert(F.end(), C.begin(), C.end());
+        PutBE(F, Min, uint32_t(F.size())); PutBE(F, Min + 4, Hs); PutBE(F, Min + 24, uint32_t(F.size()));
+        vg_reader Rd = PcReader(F);
+        PcW Cw, Rw; vg_writer CW{ &Cw, PcW::Put }, RW{ &Rw, PcW::Put };
+        char E[512] = "";
+        if (W1->decode(&Rd, &CW, &RW, E, sizeof E) == VG_OK) continue;   // (version 1 reads this one: not the case)
+        Found = true;
+        CHECK(std::strstr(E, "does not decode") != nullptr);
+        NxCoded X = NxRound("UNITYWEB", 2, F);
+        CHECK(X.Ok && X.C == D && X.R.size() < Hs + 13 + 80);
+        const plugins::Member *A = NxFind(X.Ms, "CAB-kspedia");
+        CHECK(A && A->size == D.size() - O1 && A->extents.size() == 1 && A->extents[0].at == O1);
+    }
+    CHECK(Found);
+    // three movies back to back
+    std::vector<uint8_t> Res;
+    std::vector<std::pair<size_t, size_t>> At;
+    std::mt19937 R(9);
+    auto Box = [&](const char *Type, size_t N) { BE(Res, uint32_t(8 + N)); Res.insert(Res.end(), Type, Type + 4); for (size_t I = 0; I < N; ++I) Res.push_back(uint8_t(R())); };
+    for (int M = 0; M < 3; ++M) {
+        const size_t S = Res.size();
+        BE(Res, 16); Res.insert(Res.end(), { 'f', 't', 'y', 'p', 'm', 'p', '4', '2', 0, 0, 0, 0 });
+        Box("mdat", 5000 + 1000 * size_t(M));
+        Box("moov", 700);
+        At.push_back({ S, Res.size() - S });
+    }
+    const vg_plugin *Ur = plugins::Find("UNITYRES", 1);
+    vg_reader Rd = PcReader(Res);
+    CHECK(Ur && Ur->recognise(&Rd) == 1);
+    std::vector<plugins::Member> Ms; std::string Err;
+    MemByteSource Src(Res);
+    CHECK(Ur && plugins::List(*Ur, Src, Ms, Err));
+    CHECK(Ms.size() == 3);
+    for (int M = 0; M < 3 && Ms.size() == 3; ++M) {
+        const plugins::Member *A = NxFind(Ms, std::to_string(M) + ".mp4");
+        CHECK(A && A->where == VG_IN_CONTAINER && A->size == At[size_t(M)].second && A->extents.size() == 1 && A->extents[0].at == At[size_t(M)].first);
+    }
+    std::vector<uint8_t> One(Res.begin(), Res.begin() + long(At[0].second));
+    vg_reader R1 = PcReader(One);
+    CHECK(Ur && Ur->recognise(&R1) == 0);
+}
+
+
+// ==========================================================================
 // Reflexive Arcade's zips through the host (src/plugins/razip.c; its own test: test/plugins/test_razip.c): a zip of
 // two stored files whose end record is signed "RE" is not ZIP's, lists as RAZIP and is made again bit for bit.
 // ==========================================================================

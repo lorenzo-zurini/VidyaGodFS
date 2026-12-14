@@ -60,6 +60,28 @@ int lzma_sdk920_encode(const uint8_t *src, size_t n, uint32_t dict, int lc, int 
 int lzma_sdk4_encode(const uint8_t *src, size_t n, uint32_t dict, int lc, int lp, int pb, int fb, int algo, int bt,
                      int hashBytes, int endMark, uint8_t props[5], uint8_t *out, size_t *outlen);
 
+/* ---- SDK920 / SDK4: one LZMA stream a piece at a time ------------------------------------------------------------- */
+
+/* The stream lzma_sdk920_encode (sdk4 0) or lzma_sdk4_encode (sdk4 1) makes of an input of `size` bytes with these
+ * settings, its input read through `read` and its bytes handed out as they are made (about one piece per MiB of input):
+ * the same bytes, bit for bit, with neither the input nor the stream whole in memory (the window and the finder's tables
+ * only: about 12 times the dictionary). The SDK's single-thread finder. NULL: settings the SDK refuses, or out of
+ * memory. */
+typedef struct Lzma1Step Lzma1Step;
+Lzma1Step *Lzma1StepNew(int sdk4, uint32_t dict, int lc, int lp, int pb, int fb, int algo, int bt, int hashBytes, int endMark,
+                        Lzma2StepRead read, void *arg, uint64_t size);
+/* The stream's next bytes (*n of them at *out, valid until the next call; *n may be 0 while the input lasts), *end 1 once
+ * every byte is out (the end mark and the coder's last bytes included). 0: ok; nonzero: the input did not read, or out
+ * of memory. */
+int Lzma1StepNext(Lzma1Step *s, const uint8_t **out, size_t *n, int *end);
+/* the stream bytes handed out so far */
+uint64_t Lzma1StepOut(const Lzma1Step *s);
+/* A copy of the encoder where it is (its own memory; it reads through the same `read`), so that the stream can be taken
+ * up again from there; NULL when out of memory. What it holds: Lzma1StepMemory bytes. */
+Lzma1Step *Lzma1StepClone(const Lzma1Step *s);
+size_t Lzma1StepMemory(const Lzma1Step *s);
+void Lzma1StepFree(Lzma1Step *s);
+
 /* ---- XZ545: raw LZMA2 at an xz preset ---------------------------------------------------------------------------------- */
 
 #define XZ545_EXTREME 16u                 /* with a preset level 0-9: its extreme form */

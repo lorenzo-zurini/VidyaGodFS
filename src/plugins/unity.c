@@ -1,5 +1,5 @@
-/* unity.c - the Unity plugins, version 1: UNITYSF, Unity's serialized files (.assets, levelN, globalgamemanagers,
- * mainData, the files inside bundles), and UNITYFS, Unity's UnityFS asset bundles.
+/* unity.c - the Unity plugins: UNITYSF (version 1), Unity's serialized files (.assets, levelN, globalgamemanagers,
+ * mainData, the files inside bundles), and UNITYFS (versions 1 and 2), Unity's UnityFS asset bundles.
  *
  * UNITYSF. A serialized file of format 9 to 22 (Unity 3.5 to 2023) is a header, its METADATA, then its objects' data.
  * The header (big-endian) is the metadata's size, the file's size, the format, the data's offset, an endianness byte (0:
@@ -59,6 +59,16 @@
  * compression is none of these, refuses the bundle. Decode checks itself: every block made again is compared, and the
  * record is read back as the encoder reads it and must give the same layout.
  *
+ * UNITYFS VERSION 2 reads what version 1 reads, and bundles whose one LZMA block decodes to more than version 1's 512 MiB
+ * or 64 MiB (Unity 2017-2019's streamed LZMA bundles: one block of the whole data, flags 0x41; KSP Breaking Ground's
+ * serenity_assets, 608 MB in one block, which version 1 refuses as "block 0 runs past the data's end"): a block of up to
+ * FS_BLOCK_MAX2 decoded bytes, and an LZMA block above FS_LZMA_REMAKE_MAX made again (and checked by decode) a piece at a
+ * time by Lzma1Step (lzmaenc.h: the same SDK 9.20 encoder, its input read through the content, its bytes handed out as
+ * they are made), with its properties (5 bytes) before the stream; the encoder keeps the last FS_HIST stream bytes and up
+ * to FS_SNAPS copies of the block's encoder (FS_SNAP_MEM bytes in all), so reads in order make the block once and a read
+ * behind (or far ahead) starts again from the last copy before it. Its record is version 1's layout with the trailer magic VGUNFS02;
+ * each version refuses the other's records.
+ *
  * Not covered here: UnityWeb and UnityRaw (Unity 3-4 web bundles: unityweb.c's UNITYWEB plugin; their one LZMA stream
  * is the LZMA SDK 4.x's, not 9.20's), and the .resS / .resource files beside serialized files (raw texture data at
  * offsets objects name; .resource: FMOD FSB5 banks back to back).
@@ -84,10 +94,16 @@
 #define UNITY_HEAD_MAX (256u << 20)
 #define FS_BLOCK_MAX (512u << 20)
 #define FS_LZMA_REMAKE_MAX (64u << 20)    /* an LZMA block is made again whole for a read: about 1 MB/s */
+#define FS_BLOCK_MAX2 (2u << 30)          /* (version 2) a block decoded whole in memory by decode, beside its stored bytes */
+#define FS_HIST (8u << 20)                /* (version 2) a streamed block's last stream bytes the encoder keeps */
+#define FS_SNAPS 8                        /* (version 2) the encoder's copies of a streamed block's encoder, at most */
+#define FS_SNAP_MEM (64u << 20)           /* (version 2) and the memory they hold together, at most */
+#define FS_SNAP_MIN (1u << 20)            /* (version 2) stream bytes between two of them, at least */
 #define POOL_MAX (256u << 20)
 #define TRAILER 64
 static const unsigned char SF_MAGIC[8] = { 'V', 'G', 'U', 'N', 'S', 'F', '0', '1' };
 static const unsigned char FS_MAGIC[8] = { 'V', 'G', 'U', 'N', 'F', 'S', '0', '1' };
+static const unsigned char FS_MAGIC2[8] = { 'V', 'G', 'U', 'N', 'F', 'S', '0', '2' };
 
 static void seterr(char *err, size_t errlen, const char *fmt, ...)
 {
@@ -995,6 +1011,7 @@ typedef struct fsblock {
 typedef struct fsnode { uint64_t off, size; uint32_t name_at, name_n; } fsnode;
 
 typedef struct fsbundle {
+    uint32_t ver;                 /* the plugin version reading it */
     uint32_t format, flags;
     uint64_t size, hdr_end, bi_at, cbi, ubi, data_at, data_end, content_size;
     unsigned char *bi;            /* the blocks info, decoded */
@@ -1040,9 +1057,10 @@ static int fs_unpack(unsigned comp, const unsigned char *src, size_t n, unsigned
 
 /* Parses a bundle from c (the container, or the record's head and tail at their places; its first `prefix` bytes read):
  * header, blocks info, blocks and nodes. */
-static int fs_open(fsbundle *B, const vg_reader *c, uint64_t size, uint64_t prefix, char *err, size_t errlen)
+static int fs_open(fsbundle *B, const vg_reader *c, uint64_t size, uint64_t prefix, uint32_t ver, char *err, size_t errlen)
 {
     memset(B, 0, sizeof *B);
+    B->ver = ver;
     unsigned char h[256];
     size_t avail = size < sizeof h ? (size_t)size : sizeof h;
     if (avail > prefix) avail = (size_t)prefix;
@@ -1096,7 +1114,8 @@ static int fs_open(fsbundle *B, const vg_reader *c, uint64_t size, uint64_t pref
         b->usz = be32(bi + q);
         b->csz = be32(bi + q + 4);
         b->flags = (uint16_t)(bi[q + 8] << 8 | bi[q + 9]);
-        if (b->usz > FS_BLOCK_MAX || b->csz > lim - at) { fs_free(B); seterr(err, errlen, "unityfs: block %u runs past the data's end", i); return VG_ERR; }
+        if (ver >= 2 && b->usz > FS_BLOCK_MAX2) { fs_free(B); seterr(err, errlen, "unityfs: block %u decodes to more than %u bytes", i, FS_BLOCK_MAX2); return VG_ERR; }
+        if ((ver < 2 && b->usz > FS_BLOCK_MAX) || b->csz > lim - at) { fs_free(B); seterr(err, errlen, "unityfs: block %u runs past the data's end", i); return VG_ERR; }
         b->at = at;
         b->content_at = cat;
         at += b->csz;
@@ -1138,10 +1157,10 @@ static int fs_recognise(const vg_reader *c)
     return f >= 6 && f <= 8;
 }
 
-static int fs_list(const vg_reader *c, vg_member_fn fn, void *user, char *err, size_t errlen)
+static int fs_list_v(const vg_reader *c, vg_member_fn fn, void *user, char *err, size_t errlen, uint32_t ver)
 {
     fsbundle B;
-    if (fs_open(&B, c, c->size, c->size, err, errlen) != VG_OK) return VG_ERR;
+    if (fs_open(&B, c, c->size, c->size, ver, err, errlen) != VG_OK) return VG_ERR;
     mlist L;
     int rc = VG_ERR;
     char *out = malloc(3 * (size_t)VG_MAX_PATH + 16);
@@ -1160,6 +1179,9 @@ done:
     fs_free(&B);
     return rc;
 }
+
+static int fs_list(const vg_reader *c, vg_member_fn fn, void *user, char *err, size_t errlen) { return fs_list_v(c, fn, user, err, errlen, 1); }
+static int fs_list2(const vg_reader *c, vg_member_fn fn, void *user, char *err, size_t errlen) { return fs_list_v(c, fn, user, err, errlen, 2); }
 
 /* ---- making blocks again ------------------------------------------------------------------------------------------ */
 
@@ -1211,6 +1233,73 @@ static size_t make_block(maker *m, int kind, uint64_t setting, const unsigned ch
     return SIZE_MAX;
 }
 
+/* ---- (version 2) LZMA blocks made again a piece at a time ----------------------------------------------------------- */
+
+/* An LZMA block above FS_LZMA_REMAKE_MAX (Unity's streamed bundles: one LZMA block of the whole data, KSP Breaking
+ * Ground's 608 MB serenity_assets) is made by Lzma1Step: the same encoder's bytes, from its decoded bytes read a piece
+ * at a time, so neither the block nor its stored bytes are ever whole in memory when it is read. Its first 5 bytes are
+ * the properties the SDK writes (lc lp pb, the dictionary rounded up to 2^i or 3 * 2^i). */
+
+/* the dictionary the LZMA SDK 9.20 writes in its properties for `d` (LzmaEnc_WriteProperties) */
+static uint32_t sdk_dict_written(uint32_t d)
+{
+    if (d == 0) d = 1u << 24;
+    for (int i = 11; i <= 30; ++i) {
+        if (d <= (2u << i)) return 2u << i;
+        if (d <= (3u << i)) return 3u << i;
+    }
+    return d;
+}
+
+static void stream_props(uint64_t setting, unsigned char pr[5])
+{
+    const uint64_t p = setting >> 10;
+    pr[0] = (unsigned char)(p & 0xFF);
+    const uint32_t d = sdk_dict_written((uint32_t)(p >> 8));
+    for (int i = 0; i < 4; ++i) pr[1 + i] = (unsigned char)(d >> (8 * i));
+}
+
+static Lzma1Step *stream_new(uint64_t setting, Lzma2StepRead read, void *arg, uint64_t size)
+{
+    if (!lzma_props_ok(setting)) return NULL;
+    const uint64_t pr = setting >> 10;
+    const unsigned d = (unsigned)(pr & 0xFF);
+    return Lzma1StepNew(0, (uint32_t)(pr >> 8), (int)(d % 9), (int)(d / 9 % 5), (int)(d / 45), (int)((setting >> 1) & 511), 1, 1, 4,
+                        (int)(setting & 1), read, arg, size);
+}
+
+typedef struct memsrc { const unsigned char *p; uint64_t n; } memsrc;
+static size_t memsrc_read(void *arg, uint64_t off, uint8_t *buf, size_t n)
+{
+    const memsrc *m = arg;
+    if (off >= m->n) return 0;
+    if (n > m->n - off) n = (size_t)(m->n - off);
+    memcpy(buf, m->p + off, n);
+    return n;
+}
+
+/* 1: the block of `setting` made from dec[0, un) is src[0, csz), compared as it is made (it stops at the first byte that
+ * differs); 0: not */
+static int stream_same(uint64_t setting, const unsigned char *dec, size_t un, const unsigned char *src, size_t csz)
+{
+    unsigned char pr[5];
+    stream_props(setting, pr);
+    if (csz < 5 || memcmp(pr, src, 5) != 0) return 0;
+    memsrc m = { dec, un };
+    Lzma1Step *st = stream_new(setting, memsrc_read, &m, un);
+    if (!st) return 0;
+    size_t at = 5;
+    int end = 0, same = 1;
+    while (same && !end) {
+        const uint8_t *b;
+        size_t n;
+        if (Lzma1StepNext(st, &b, &n, &end) != 0 || n > csz - at || memcmp(b, src + at, n) != 0) { same = 0; break; }
+        at += n;
+    }
+    Lzma1StepFree(st);
+    return same && at == csz;
+}
+
 /* ---- decode ------------------------------------------------------------------------------------------------------- */
 
 /* the index: the number of blocks, then per block its code and, when it changes, its setting */
@@ -1234,11 +1323,11 @@ typedef struct fslayout {
 
 static void fs_free_layout(fslayout *L) { fs_free(&L->B); free(L->head); free(L->tail); memset(L, 0, sizeof *L); }
 
-static int fs_load_layout(const vg_reader *record, uint64_t content_size, fslayout *L, char *err, size_t errlen)
+static int fs_load_layout(const vg_reader *record, uint64_t content_size, fslayout *L, uint32_t ver, char *err, size_t errlen)
 {
     memset(L, 0, sizeof *L);
     uint64_t t[7];
-    if (read_trailer(record, FS_MAGIC, t) != VG_OK) { seterr(err, errlen, "unityfs: the record is not a UNITYFS 1 record"); return VG_ERR; }
+    if (read_trailer(record, ver >= 2 ? FS_MAGIC2 : FS_MAGIC, t) != VG_OK) { seterr(err, errlen, "unityfs: the record is not a UNITYFS %u record", ver); return VG_ERR; }
     L->container_size = t[0]; L->content_size = t[1]; L->head_at = t[2]; L->head_n = t[3]; L->tail_n = t[4];
     L->index_at = t[5]; L->index_n = t[6];
     uint64_t rend = record->size - TRAILER;
@@ -1256,7 +1345,7 @@ static int fs_load_layout(const vg_reader *record, uint64_t content_size, fslayo
     }
     mspans ms = { { { L->head, 0, L->head_n }, { L->tail, L->container_size - L->tail_n, L->tail_n } }, 2 };
     vg_reader hr = { &ms, L->container_size, mspans_read };
-    if (fs_open(&L->B, &hr, L->container_size, L->head_n, err, errlen) != VG_OK) return VG_ERR;
+    if (fs_open(&L->B, &hr, L->container_size, L->head_n, ver, err, errlen) != VG_OK) return VG_ERR;
     fsbundle *B = &L->B;
     if (B->data_at != L->head_n || B->data_end != L->container_size - L->tail_n || B->content_size != L->content_size) {
         seterr(err, errlen, "unityfs: the record's head and tail are not the bundle's"); return VG_ERR;
@@ -1273,7 +1362,7 @@ static int fs_load_layout(const vg_reader *record, uint64_t content_size, fslayo
         unsigned comp = x->flags & 0x3F;
         if (x->kind == K_STORED && (comp != 0 || x->usz != x->csz)) { bad = 1; break; }
         if (x->kind == K_LZ4 && comp != 2 && comp != 3) { bad = 1; break; }
-        if (x->kind == K_LZMA && (comp != 1 || x->usz > FS_LZMA_REMAKE_MAX)) { bad = 1; break; }
+        if (x->kind == K_LZMA && (comp != 1 || (ver < 2 && x->usz > FS_LZMA_REMAKE_MAX))) { bad = 1; break; }
         if (x->kind == K_RAW && comp > 3) { bad = 1; break; }
         if (code & FS_SET) {
             if ((x->kind != K_LZ4 && x->kind != K_LZMA) || iv(b, n, &i, &last[x->kind])) { bad = 1; break; }
@@ -1293,10 +1382,10 @@ static int fs_load_layout(const vg_reader *record, uint64_t content_size, fslayo
     return VG_OK;
 }
 
-static int fs_decode(const vg_reader *c, vg_writer *content_out, vg_writer *record_out, char *err, size_t errlen)
+static int fs_decode_v(const vg_reader *c, vg_writer *content_out, vg_writer *record_out, char *err, size_t errlen, uint32_t ver)
 {
     fsbundle B;
-    if (fs_open(&B, c, c->size, c->size, err, errlen) != VG_OK) return VG_ERR;
+    if (fs_open(&B, c, c->size, c->size, ver, err, errlen) != VG_OK) return VG_ERR;
     counted cc = { content_out, 0 }, rc_ = { record_out, 0 };
     vg_writer content = { &cc, counted_write }, record = { &rc_, counted_write };
     int rc = VG_ERR;
@@ -1338,7 +1427,8 @@ static int fs_decode(const vg_reader *c, vg_writer *content_out, vg_writer *reco
         /* made again? */
         int kind = comp == 1 ? K_LZMA : K_LZ4;
         x->kind = K_RAW;
-        if (!(fails[kind] >= 16 && !wins[kind]) && !(kind == K_LZMA && x->usz > FS_LZMA_REMAKE_MAX)) {
+        const int streamed = kind == K_LZMA && x->usz > FS_LZMA_REMAKE_MAX;   /* (version 2: made again a piece at a time) */
+        if (!(fails[kind] >= 16 && !wins[kind]) && !(streamed && ver < 2)) {
             uint64_t cand[4];
             int nc = 0;
             if (last[kind] != UINT64_MAX) cand[nc++] = last[kind];
@@ -1353,6 +1443,10 @@ static int fs_decode(const vg_reader *c, vg_writer *content_out, vg_writer *reco
                 int seen = 0;
                 for (int j = 0; j < k; ++j) seen |= cand[j] == cand[k];
                 if (seen) continue;
+                if (streamed) {
+                    if (stream_same(cand[k], dec, x->usz, src, x->csz)) { x->kind = (uint8_t)kind; x->setting = cand[k]; break; }
+                    continue;
+                }
                 size_t r = make_block(&mk, kind, cand[k], dec, x->usz);
                 if (r == x->csz && memcmp(mk.out, src, r) == 0) { x->kind = (uint8_t)kind; x->setting = cand[k]; break; }
             }
@@ -1375,12 +1469,12 @@ static int fs_decode(const vg_reader *c, vg_writer *content_out, vg_writer *reco
     fs_put_index(&ix, &B);
     vb_put(&tail, ix.p, ix.n);
     uint64_t t[7] = { B.size, B.content_size, head_at, head_n, tail_n, head_at + head_n + tail_n, ix.n };
-    put_trailer(&tail, FS_MAGIC, t);
+    put_trailer(&tail, ver >= 2 ? FS_MAGIC2 : FS_MAGIC, t);
     if (tail.oom || ix.oom) { seterr(err, errlen, "unityfs: out of memory"); goto done; }
     {
         mspans ms = { { { tail.p, head_at, tail.n } }, 1 };
         vg_reader br = { &ms, head_at + tail.n, mspans_read };
-        if (fs_load_layout(&br, B.content_size, &back, err, errlen) != VG_OK) goto done;
+        if (fs_load_layout(&br, B.content_size, &back, ver, err, errlen) != VG_OK) goto done;
         int same = back.B.nb == B.nb && back.B.nn == B.nn && back.B.data_at == B.data_at && back.B.data_end == B.data_end;
         for (uint32_t i = 0; same && i < B.nb; ++i) {
             const fsblock *x = &B.b[i], *y = &back.B.b[i];
@@ -1403,19 +1497,130 @@ done:
     return rc;
 }
 
+static int fs_decode(const vg_reader *c, vg_writer *content_out, vg_writer *record_out, char *err, size_t errlen) { return fs_decode_v(c, content_out, record_out, err, errlen, 1); }
+static int fs_decode2(const vg_reader *c, vg_writer *content_out, vg_writer *record_out, char *err, size_t errlen) { return fs_decode_v(c, content_out, record_out, err, errlen, 2); }
+
 /* ---- encode ------------------------------------------------------------------------------------------------------- */
 
-static uint64_t fs_encoded_size(const vg_reader *content, const vg_reader *record, char *err, size_t errlen)
+static uint64_t fs_encoded_size_v(const vg_reader *content, const vg_reader *record, char *err, size_t errlen, uint32_t ver)
 {
     uint64_t t[7];
-    if (read_trailer(record, FS_MAGIC, t) != VG_OK) { seterr(err, errlen, "unityfs: the record is not a UNITYFS 1 record"); return UINT64_MAX; }
+    if (read_trailer(record, ver >= 2 ? FS_MAGIC2 : FS_MAGIC, t) != VG_OK) { seterr(err, errlen, "unityfs: the record is not a UNITYFS %u record", ver); return UINT64_MAX; }
     if (t[1] != content->size) { seterr(err, errlen, "unityfs: the content is not the size its record says"); return UINT64_MAX; }
     return t[0];
+}
+static uint64_t fs_encoded_size(const vg_reader *content, const vg_reader *record, char *err, size_t errlen) { return fs_encoded_size_v(content, record, err, errlen, 1); }
+static uint64_t fs_encoded_size2(const vg_reader *content, const vg_reader *record, char *err, size_t errlen) { return fs_encoded_size_v(content, record, err, errlen, 2); }
+
+/* (version 2) a streamed LZMA block's encoder as a reader keeps it: the one running, the stream bytes it made last
+ * (the last FS_HIST of them, so that a read a little behind is served without making them again), and copies of it
+ * taken every so many stream bytes (a read further behind starts from the last copy before it) */
+typedef struct fssnap { Lzma1Step *st; uint64_t at; } fssnap;
+typedef struct fsstream {
+    uint32_t block;               /* the block it makes, or NONE */
+    const vg_reader *content;
+    uint64_t base, usz;           /* the block's decoded bytes in the content */
+    Lzma1Step *cur;
+    int ended;
+    unsigned char *w;             /* stream bytes [w_at, w_at + w_n) (the block's bytes from 5 on: after the properties) */
+    size_t w_n, w_cap;
+    uint64_t w_at;
+    fssnap snap[FS_SNAPS];
+    int nsnap, max_snaps;
+    uint64_t every, next_snap;
+} fsstream;
+
+static size_t fsstream_read(void *arg, uint64_t off, uint8_t *buf, size_t n)
+{
+    const fsstream *z = arg;
+    if (off >= z->usz) return 0;
+    if (n > z->usz - off) n = (size_t)(z->usz - off);
+    return rd(z->content, z->base + off, buf, n) == VG_OK ? n : 0;
+}
+
+static void fsstream_drop(fsstream *z)
+{
+    Lzma1StepFree(z->cur);
+    z->cur = NULL;
+    for (int i = 0; i < z->nsnap; ++i) Lzma1StepFree(z->snap[i].st);
+    z->nsnap = 0;
+    z->block = NONE;
+    z->w_n = 0;
+}
+
+/* stream bytes [at, at + n) of block `lo` into o */
+static int fsstream_get(fsstream *z, const vg_reader *content, const fsblock *x, uint32_t lo, uint64_t at, unsigned char *o, size_t n, char *err, size_t errlen)
+{
+    if (z->block != lo) {
+        fsstream_drop(z);
+        z->block = lo;
+        z->content = content;
+        z->base = x->content_at;
+        z->usz = x->usz;
+        z->every = x->csz / FS_SNAPS > FS_SNAP_MIN ? x->csz / FS_SNAPS : FS_SNAP_MIN;
+        z->max_snaps = -1;
+        z->cur = NULL;
+    }
+    while (n) {
+        if (z->cur && at >= z->w_at && at < z->w_at + z->w_n) {
+            size_t k = (size_t)(z->w_at + z->w_n - at) < n ? (size_t)(z->w_at + z->w_n - at) : n;
+            memcpy(o, z->w + (at - z->w_at), k);
+            o += k; at += k; n -= k;
+            continue;
+        }
+        int best = -1;
+        for (int i = 0; i < z->nsnap; ++i) if (z->snap[i].at <= at) best = i;
+        if (!z->cur || at < z->w_at || (best >= 0 && z->snap[best].at > z->w_at + z->w_n)) {
+            /* from the start, or from the last copy at or before `at` (behind, or ahead of where it is) */
+            Lzma1StepFree(z->cur);
+            z->cur = best >= 0 ? Lzma1StepClone(z->snap[best].st) : stream_new(x->setting, fsstream_read, z, x->usz);
+            if (!z->cur) { seterr(err, errlen, "unityfs: out of memory (block %u's encoder)", lo); return VG_ERR; }
+            z->w_at = best >= 0 ? z->snap[best].at : 0;
+            z->w_n = 0;
+            z->ended = 0;
+            if (best < 0) z->next_snap = z->every;
+        }
+        if (z->ended) { seterr(err, errlen, "unityfs: block %u is not made again at its size", lo); return VG_ERR; }
+        const uint8_t *b;
+        size_t k;
+        if (Lzma1StepNext(z->cur, &b, &k, &z->ended) != 0) { seterr(err, errlen, "unityfs: block %u's encoder failed (the content does not read)", lo); return VG_ERR; }
+        /* keep the last FS_HIST bytes and these */
+        if (z->w_n + k > z->w_cap) {
+            size_t drop = z->w_n + k > FS_HIST ? z->w_n + k - FS_HIST : 0;
+            if (drop > z->w_n) drop = z->w_n;
+            memmove(z->w, z->w + drop, z->w_n - drop);
+            z->w_n -= drop;
+            z->w_at += drop;
+            if (z->w_n + k > z->w_cap) {
+                unsigned char *q = realloc(z->w, z->w_n + k);
+                if (!q) { seterr(err, errlen, "unityfs: out of memory"); return VG_ERR; }
+                z->w = q;
+                z->w_cap = z->w_n + k;
+            }
+        }
+        if (k) memcpy(z->w + z->w_n, b, k);
+        z->w_n += k;
+        const uint64_t made = Lzma1StepOut(z->cur);
+        if (made >= z->next_snap && !z->ended) {
+            if (z->max_snaps < 0) {
+                size_t m = Lzma1StepMemory(z->cur);
+                z->max_snaps = (int)(FS_SNAP_MEM / (m ? m : 1));
+                if (z->max_snaps > FS_SNAPS) z->max_snaps = FS_SNAPS;
+            }
+            if (z->nsnap < z->max_snaps && (z->nsnap == 0 || z->snap[z->nsnap - 1].at < made)) {
+                Lzma1Step *c = Lzma1StepClone(z->cur);
+                if (c) { z->snap[z->nsnap].st = c; z->snap[z->nsnap].at = made; z->nsnap++; }
+            }
+            while (z->next_snap <= made) z->next_snap += z->every;
+        }
+    }
+    return VG_OK;
 }
 
 typedef struct fsenc {
     fslayout L;
     const vg_reader *content, *record;
+    fsstream z;                   /* (version 2) a streamed LZMA block's encoder */
     maker mk;
     unsigned char *src;
     size_t src_cap;
@@ -1427,21 +1632,26 @@ static void fs_encoder_close(void *h)
     fsenc *e = h;
     if (!e) return;
     fs_free_layout(&e->L);
+    fsstream_drop(&e->z);
+    free(e->z.w);
     maker_free(&e->mk);
     free(e->src);
     free(e);
 }
 
-static void *fs_encoder_open(const vg_reader *content, const vg_reader *record, char *err, size_t errlen)
+static void *fs_encoder_open_v(const vg_reader *content, const vg_reader *record, char *err, size_t errlen, uint32_t ver)
 {
     fsenc *e = calloc(1, sizeof *e);
     if (!e) { seterr(err, errlen, "unityfs: out of memory"); return NULL; }
     e->content = content;
     e->record = record;
     e->made = NONE;
-    if (fs_load_layout(record, content->size, &e->L, err, errlen) != VG_OK) { fs_encoder_close(e); return NULL; }
+    e->z.block = NONE;
+    if (fs_load_layout(record, content->size, &e->L, ver, err, errlen) != VG_OK) { fs_encoder_close(e); return NULL; }
     return e;
 }
+static void *fs_encoder_open(const vg_reader *content, const vg_reader *record, char *err, size_t errlen) { return fs_encoder_open_v(content, record, err, errlen, 1); }
+static void *fs_encoder_open2(const vg_reader *content, const vg_reader *record, char *err, size_t errlen) { return fs_encoder_open_v(content, record, err, errlen, 2); }
 
 static int fs_encode(void *h, uint64_t at, void *buf, size_t n, char *err, size_t errlen)
 {
@@ -1471,6 +1681,19 @@ static int fs_encode(void *h, uint64_t at, void *buf, size_t n, char *err, size_
                 if (rd(e->content, x->content_at + off, o, k) != VG_OK) { seterr(err, errlen, "unityfs: the content does not read"); return VG_ERR; }
             } else if (x->kind == K_RAW) {
                 if (rd(e->record, x->rec_at + off, o, k) != VG_OK) { seterr(err, errlen, "unityfs: the record does not read"); return VG_ERR; }
+            } else if (x->kind == K_LZMA && x->usz > FS_LZMA_REMAKE_MAX) {
+                /* (version 2 only: version 1's records keep no such block) the properties, then the stream */
+                uint64_t o2 = off;
+                size_t left = k;
+                unsigned char *p = o;
+                if (o2 < 5) {
+                    unsigned char pr[5];
+                    stream_props(x->setting, pr);
+                    size_t hn = 5 - (size_t)o2 < left ? 5 - (size_t)o2 : left;
+                    memcpy(p, pr + o2, hn);
+                    p += hn; o2 += hn; left -= hn;
+                }
+                if (left && fsstream_get(&e->z, e->content, x, lo, o2 - 5, p, left, err, errlen) != VG_OK) return VG_ERR;
             } else {
                 if (e->made != lo) {
                     e->made = NONE;
@@ -1499,5 +1722,12 @@ const vg_plugin vg_plugin_unityfs = {
     VG_PLUGIN_ABI, "UNITYFS", 1,
     "UnityFS asset bundle, formats 6 to 8: its nodes (LZ4HC blocks made again by lz4 1.9.4 level 12, LZMA by the SDK 9.20)",
     fs_recognise, fs_list, fs_decode, fs_encoded_size, fs_encoder_open, fs_encode, fs_encoder_close,
+    0, NULL, NULL, NULL, NULL   /* no side inputs */
+};
+
+const vg_plugin vg_plugin_unityfs2 = {
+    VG_PLUGIN_ABI, "UNITYFS", 2,
+    "UnityFS asset bundle, formats 6 to 8: its nodes (LZ4HC blocks made again by lz4 1.9.4 level 12, LZMA by the SDK 9.20, a streamed LZMA block of up to 2 GiB a piece at a time)",
+    fs_recognise, fs_list2, fs_decode2, fs_encoded_size2, fs_encoder_open2, fs_encode, fs_encoder_close,
     0, NULL, NULL, NULL, NULL   /* no side inputs */
 };

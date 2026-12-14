@@ -1,4 +1,4 @@
-/* unityweb.c - the UNITYWEB format plugin, version 1 (vgplugin.h): Unity 3 and 4's web bundles (.unity3d, the web
+/* unityweb.c - the UNITYWEB format plugin, versions 1 and 2 (vgplugin.h): Unity 3 to 5's web bundles (.unity3d, the web
  * player's streamed files and AssetBundles: "UnityWeb", one LZMA stream, and "UnityRaw", stored). It reads no side
  * inputs. (UnityFS bundles, Unity 5 on, are unity.c's.)
  *
@@ -26,6 +26,12 @@
  * coded bytes stay RAW (in the record), never a refusal. The encoder makes a made stream whole when it opens (about 2
  * MB/s); a stream decoding to more than WEB_REMAKE_MAX bytes is kept RAW.
  *
+ * VERSION 2 reads one more kind of stream: one with a stated size and no end mark whose range coder's last bytes would
+ * decode into a few symbols more past that size (version 1 decodes until the input runs out and refuses it: "the data
+ * does not decode"). Version 2 decodes such a stream to exactly its stated size, every input byte used (KSP's KSPedia
+ * .ksp bundles, Unity 5.2.4: 80 of them, made again by the SDK 4.x's prices at fb 273). Everything else is version 1's;
+ * its record's trailer magic is VGUNWB02, and each version refuses the other's records.
+ *
  * Recognised: the signature, a format of 1 to 3, version strings of at most 64 bytes, a header that fits, at least one
  * level, and (UnityWeb) an LZMA header whose decoded size is the last level's (or unknown: all 0xFF bytes).
  */
@@ -44,6 +50,7 @@
 #define TABLE_PREFIX (1u << 20)        /* the decoded bytes listing reads first for the file table (more if it needs) */
 #define TRAILER 40u
 static const unsigned char MAGIC[8] = { 'V', 'G', 'U', 'N', 'W', 'B', '0', '1' };
+static const unsigned char MAGIC2[8] = { 'V', 'G', 'U', 'N', 'W', 'B', '0', '2' };
 enum { K_STORED = 0, K_MADE = 1, K_RAW = 2 };
 
 static void seterr(char *err, size_t errlen, const char *fmt, ...)
@@ -160,7 +167,7 @@ static int web_recognise(const vg_reader *c)
 
 /* the decoded data's first `want` bytes (or all), into *out (*made of them); *mark: the stream ends in an end mark (when
  * decoded whole). 0, or -1 when it does not decode */
-static int web_data(const vg_reader *c, const web *w, uint64_t want, unsigned char **out, uint64_t *made, int *mark)
+static int web_data(const vg_reader *c, const web *w, uint64_t want, unsigned char **out, uint64_t *made, int *mark, int ver)
 {
     *out = NULL;
     *made = 0;
@@ -183,6 +190,13 @@ static int web_data(const vg_reader *c, const web *w, uint64_t want, unsigned ch
         ok = lzma1_decode_mem(w->props, s, (size_t)w->body, d, (size_t)want + 64, LZ1_UNTIL, &got, &used, &status) == 0 &&
              got == want && used == w->body && status != LZ1_STATUS_FULL;
         *mark = status == LZ1_STATUS_MARK;
+        if (!ok && ver >= 2) {
+            /* (version 2) a stream that stops at its stated size with no end mark, whose coder's last bytes would make a
+             * few symbols more if decoding went on (KSP's KSPedia bundles, Unity 5.2): exactly the stated bytes */
+            ok = lzma1_decode_mem(w->props, s, (size_t)w->body, d, (size_t)want, LZ1_EXACT, &got, &used, &status) == 0 &&
+                 got == want && used == w->body;
+            *mark = status == LZ1_STATUS_MARK;
+        }
     } else {
         ok = lzma1_decode_mem(w->props, s, (size_t)w->body, d, (size_t)want, LZ1_UNTIL, &got, &used, &status) == 0 && got == want;
     }
@@ -228,7 +242,7 @@ static int table(const unsigned char *d, uint64_t n, uint64_t usize, vg_member_f
     return rc;
 }
 
-static int web_list(const vg_reader *c, vg_member_fn fn, void *user, char *err, size_t errlen)
+static int web_list_v(const vg_reader *c, vg_member_fn fn, void *user, char *err, size_t errlen, int ver)
 {
     web w;
     if (web_head(c, &w) != 0) { seterr(err, errlen, "unityweb: not a UnityWeb or UnityRaw bundle"); return VG_ERR; }
@@ -236,13 +250,16 @@ static int web_list(const vg_reader *c, vg_member_fn fn, void *user, char *err, 
         unsigned char *d;
         uint64_t made;
         int mark;
-        if (web_data(c, &w, want, &d, &made, &mark) != 0) { seterr(err, errlen, "unityweb: the data does not decode"); return VG_ERR; }
+        if (web_data(c, &w, want, &d, &made, &mark, ver) != 0) { seterr(err, errlen, "unityweb: the data does not decode"); return VG_ERR; }
         const int r = table(d, made, w.usize, fn, user, err, errlen);
         free(d);
         if (r != 1) return r;
         if (made >= w.usize) { seterr(err, errlen, "unityweb: the file table runs past the data"); return VG_ERR; }
     }
 }
+
+static int web_list(const vg_reader *c, vg_member_fn fn, void *user, char *err, size_t errlen) { return web_list_v(c, fn, user, err, errlen, 1); }
+static int web_list2(const vg_reader *c, vg_member_fn fn, void *user, char *err, size_t errlen) { return web_list_v(c, fn, user, err, errlen, 2); }
 
 /* ---- making a stream again ------------------------------------------------------------------------------------------ */
 
@@ -276,11 +293,11 @@ typedef struct webrec {
     unsigned char *made;          /* K_MADE: the coded bytes */
 } webrec;
 
-static int rec_read(const vg_reader *content, const vg_reader *record, webrec *R, int make, char *err, size_t errlen)
+static int rec_read(const vg_reader *content, const vg_reader *record, webrec *R, int make, int ver, char *err, size_t errlen)
 {
     unsigned char t[TRAILER];
     memset(R, 0, sizeof *R);
-    if (record->size < TRAILER || rd(record, record->size - TRAILER, t, TRAILER) != VG_OK || memcmp(t, MAGIC, 8) != 0) {
+    if (record->size < TRAILER || rd(record, record->size - TRAILER, t, TRAILER) != VG_OK || memcmp(t, ver >= 2 ? MAGIC2 : MAGIC, 8) != 0) {
         seterr(err, errlen, "unityweb: not a record of this plugin");
         return -1;
     }
@@ -359,16 +376,16 @@ static int enc_read(webenc *h, uint64_t at, unsigned char *buf, size_t n, char *
     return VG_OK;
 }
 
-static int web_decode(const vg_reader *c, vg_writer *content, vg_writer *record, char *err, size_t errlen)
+static int web_decode_v(const vg_reader *c, vg_writer *content, vg_writer *record, char *err, size_t errlen, int ver)
 {
     web w;
     uint64_t nm = 0;
-    if (web_list(c, count_member, &nm, err, errlen) != VG_OK || web_head(c, &w) != 0) return VG_ERR;
+    if (web_list_v(c, count_member, &nm, err, errlen, ver) != VG_OK || web_head(c, &w) != 0) return VG_ERR;
     unsigned char *d = NULL, *src = NULL;
     uint64_t made;
     int mark, rc = VG_ERR;
     wbuf rb = { 0 };
-    if (web_data(c, &w, w.usize, &d, &made, &mark) != 0 || made != w.usize) { seterr(err, errlen, "unityweb: the data does not decode"); goto done; }
+    if (web_data(c, &w, w.usize, &d, &made, &mark, ver) != 0 || made != w.usize) { seterr(err, errlen, "unityweb: the data does not decode"); goto done; }
     /* the head as it is */
     src = malloc(w.head > w.tail ? (size_t)w.head + 1 : (size_t)w.tail + 1);
     if (!src || rd(c, 0, src, (size_t)w.head) != VG_OK) { seterr(err, errlen, "unityweb: out of memory or the bundle does not read"); goto done; }
@@ -397,7 +414,7 @@ static int web_decode(const vg_reader *c, vg_writer *content, vg_writer *record,
     wb_v(&rb, kind); wb_v(&rb, head_n); wb_v(&rb, w.body); wb_v(&rb, w.tail);
     if (kind == K_MADE) { wb_v(&rb, won.model); wb_v(&rb, won.fb); wb_v(&rb, won.algo); wb_v(&rb, won.hb); wb_v(&rb, won.mark); }
     unsigned char t[TRAILER];
-    memcpy(t, MAGIC, 8);
+    memcpy(t, ver >= 2 ? MAGIC2 : MAGIC, 8);
     wr64(t + 8, c->size); wr64(t + 16, made); wr64(t + 24, iat); wr64(t + 32, rb.n - iat);
     wb_put(&rb, t, TRAILER);
     if (rb.oom) { seterr(err, errlen, "unityweb: out of memory"); goto done; }
@@ -411,7 +428,7 @@ static int web_decode(const vg_reader *c, vg_writer *content, vg_writer *record,
         memset(&h, 0, sizeof h);
         h.content = &cr;
         h.record = &rr;
-        int same = whole && orig && rd(c, 0, orig, (size_t)c->size) == VG_OK && rec_read(&cr, &rr, &h.R, 0, err, errlen) == 0;
+        int same = whole && orig && rd(c, 0, orig, (size_t)c->size) == VG_OK && rec_read(&cr, &rr, &h.R, 0, ver, err, errlen) == 0;
         if (same && kind == K_MADE) h.R.made = orig + head_n;
         same = same && enc_read(&h, 0, whole, (size_t)c->size, err, errlen) == VG_OK && memcmp(whole, orig, (size_t)c->size) == 0;
         free(whole);
@@ -430,24 +447,31 @@ done:
     return rc;
 }
 
+static int web_decode(const vg_reader *c, vg_writer *content, vg_writer *record, char *err, size_t errlen) { return web_decode_v(c, content, record, err, errlen, 1); }
+static int web_decode2(const vg_reader *c, vg_writer *content, vg_writer *record, char *err, size_t errlen) { return web_decode_v(c, content, record, err, errlen, 2); }
+
 /* ---- the encoder ------------------------------------------------------------------------------------------------------ */
 
-static uint64_t web_encoded_size(const vg_reader *content, const vg_reader *record, char *err, size_t errlen)
+static uint64_t web_encoded_size_v(const vg_reader *content, const vg_reader *record, char *err, size_t errlen, int ver)
 {
     webrec R;
-    if (rec_read(content, record, &R, 0, err, errlen) != 0) return UINT64_MAX;
+    if (rec_read(content, record, &R, 0, ver, err, errlen) != 0) return UINT64_MAX;
     return R.size;
 }
+static uint64_t web_encoded_size(const vg_reader *content, const vg_reader *record, char *err, size_t errlen) { return web_encoded_size_v(content, record, err, errlen, 1); }
+static uint64_t web_encoded_size2(const vg_reader *content, const vg_reader *record, char *err, size_t errlen) { return web_encoded_size_v(content, record, err, errlen, 2); }
 
-static void *web_encoder_open(const vg_reader *content, const vg_reader *record, char *err, size_t errlen)
+static void *web_encoder_open_v(const vg_reader *content, const vg_reader *record, char *err, size_t errlen, int ver)
 {
     webenc *h = calloc(1, sizeof *h);
     if (!h) { seterr(err, errlen, "unityweb: out of memory"); return NULL; }
     h->content = content;
     h->record = record;
-    if (rec_read(content, record, &h->R, 1, err, errlen) != 0) { free(h); return NULL; }
+    if (rec_read(content, record, &h->R, 1, ver, err, errlen) != 0) { free(h); return NULL; }
     return h;
 }
+static void *web_encoder_open(const vg_reader *content, const vg_reader *record, char *err, size_t errlen) { return web_encoder_open_v(content, record, err, errlen, 1); }
+static void *web_encoder_open2(const vg_reader *content, const vg_reader *record, char *err, size_t errlen) { return web_encoder_open_v(content, record, err, errlen, 2); }
 
 static int web_encode(void *e, uint64_t at, void *buf, size_t n, char *err, size_t errlen)
 {
@@ -471,6 +495,21 @@ const vg_plugin vg_plugin_unityweb = {
     web_decode,
     web_encoded_size,
     web_encoder_open,
+    web_encode,
+    web_encoder_close,
+    0, NULL, NULL, NULL, NULL   /* no side inputs */
+};
+
+const vg_plugin vg_plugin_unityweb2 = {
+    VG_PLUGIN_ABI,
+    "UNITYWEB",
+    2,
+    "Unity 3-5 web bundle (\"UnityWeb\": one LZMA stream, made again by the LZMA SDK 4.x's or 9.20's encoder, also one that stops at its stated size without an end mark; \"UnityRaw\": stored), its files the members",
+    web_recognise,
+    web_list2,
+    web_decode2,
+    web_encoded_size2,
+    web_encoder_open2,
     web_encode,
     web_encoder_close,
     0, NULL, NULL, NULL, NULL   /* no side inputs */

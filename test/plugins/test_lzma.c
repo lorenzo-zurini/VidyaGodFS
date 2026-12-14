@@ -8,6 +8,9 @@
  * last 3 bytes were seen just before, where the two-thread finder stops looking), measured once with those libraries built apart (they are not in the
  * repository). Every one must be made again exactly; each is decoded back by our decoders too.
  *
+ * LZMA1STEP (one LZMA stream a piece at a time): every SDK920 and SDK4 one-shot answer made again by it, whole and from
+ * a copy of the encoder taken after its first piece; an empty input; settings it refuses; an input that does not read.
+ *
  * DECODERS: round trips, an LZMA stream with and without an end mark, an LZMA2 stream cut anywhere and fed a byte at a
  * time, and refusals: a damaged chunk, a truncated stream, an LZMA2 stream that does not reset its dictionary first or
  * whose first LZMA chunk has no properties, lc + lp above 4, a distance before the stream's start. None may crash. */
@@ -325,6 +328,76 @@ static void test_known_answers(void)
         if (len + 5 != k->len || crc != k->crc) fprintf(stderr, "  SDK4 LZMA input %d fb %d mark %d: %zu bytes %08X, want %zu %08X\n", k->input, k->fb, k->em, len + 5, crc, k->len, k->crc);
         CHECK(lzma1_decode_mem(c, c + 5, len, o, n, LZ1_EXACT, &ol, &used, &st) == 0 && ol == n && used == len && !memcmp(o, IN[k->input], n));
         free(c); free(o);
+    }
+    /* Lzma1Step: the one-shot answers, a piece at a time, and from a copy taken after the first piece */
+    for (int set = 0; set < 2; ++set) {
+        const kat_one *ks = set ? ONES4 : ONES;
+        const size_t nk = set ? sizeof ONES4 / sizeof ONES4[0] : sizeof ONES / sizeof ONES[0];
+        for (size_t i = 0; i < nk; ++i) {
+            const kat_one *k = &ks[i];
+            src s = { IN[k->input], KAT_N[k->input] };
+            Lzma1Step *e = Lzma1StepNew(set, 1u << k->dictlog, 3, 0, 2, k->fb, 1, 1, 4, k->em, src_read, &s, s.n);
+            CHECK(e != NULL);
+            if (!e) continue;
+            const unsigned char props[5] = { 93, 0, 0, (unsigned char)((1u << k->dictlog) >> 16), (unsigned char)((1u << k->dictlog) >> 24) };
+            ptest_buf b = { 0 }, b2 = { 0 };
+            ptest_buf_write(&b, props, 5);
+            Lzma1Step *copy = NULL;
+            size_t copy_at = 0;
+            int end = 0, pieces = 0, bad = 0;
+            while (!end) {
+                const uint8_t *o; size_t q;
+                if (Lzma1StepNext(e, &o, &q, &end)) { bad = 1; break; }
+                ptest_buf_write(&b, o, q);
+                if (++pieces == 1 && !end) { copy = Lzma1StepClone(e); copy_at = b.n; CHECK(copy != NULL && Lzma1StepMemory(copy) > (1u << k->dictlog)); }
+            }
+            CHECK(!bad && Lzma1StepOut(e) + 5 == b.n);
+            const uint32_t crc = (uint32_t)crc32(0, b.p, (uInt)b.n);
+            CHECK(b.n == k->len && crc == k->crc);
+            if (b.n != k->len || crc != k->crc) fprintf(stderr, "  Lzma1Step %s input %d fb %d mark %d: %zu bytes %08X, want %zu %08X\n", set ? "SDK4" : "SDK920", k->input, k->fb, k->em, b.n, crc, k->len, k->crc);
+            if (copy) {
+                ptest_buf_write(&b2, b.p, copy_at);
+                for (end = 0; !end;) {
+                    const uint8_t *o; size_t q;
+                    if (Lzma1StepNext(copy, &o, &q, &end)) { bad = 1; break; }
+                    ptest_buf_write(&b2, o, q);
+                }
+                CHECK(!bad && b2.n == b.n && memcmp(b2.p, b.p, b.n) == 0);
+                Lzma1StepFree(copy);
+            }
+            CHECK(pieces > 1 || KAT_N[k->input] < (1u << 20));
+            Lzma1StepFree(e);
+            free(b.p); free(b2.p);
+        }
+    }
+    {
+        /* an empty input: the one-shot's bytes (the coder's flush, and the end mark when asked) */
+        for (int em = 0; em < 2; ++em) {
+            unsigned char c[64], pr[5];
+            size_t len = sizeof c;
+            CHECK(lzma_sdk920_encode((const unsigned char *)"", 0, 1u << 16, 3, 0, 2, 64, 1, 1, 4, em, pr, c, &len) == 0);
+            src s = { (const unsigned char *)"", 0 };
+            Lzma1Step *e = Lzma1StepNew(0, 1u << 16, 3, 0, 2, 64, 1, 1, 4, em, src_read, &s, 0);
+            ptest_buf b = { 0 };
+            int end = 0, bad = 0;
+            while (e && !end) { const uint8_t *o; size_t q; if (Lzma1StepNext(e, &o, &q, &end)) { bad = 1; break; } ptest_buf_write(&b, o, q); }
+            CHECK(e && !bad && b.n == len && memcmp(b.p, c, len) == 0);
+            /* once ended, it stays ended */
+            const uint8_t *o; size_t q;
+            CHECK(e && Lzma1StepNext(e, &o, &q, &end) == 0 && end && q == 0);
+            Lzma1StepFree(e);
+            free(b.p);
+        }
+        /* settings the SDK refuses */
+        CHECK(Lzma1StepNew(0, 1u << 16, 9, 0, 2, 64, 1, 1, 4, 0, src_read, NULL, 0) == NULL);
+        CHECK(Lzma1StepNew(0, 1u << 31, 3, 0, 2, 64, 1, 1, 4, 0, src_read, NULL, 0) == NULL);
+        /* an input that is shorter than it says: an error, not a crash */
+        src s = { IN[0], 300000 };
+        Lzma1Step *e = Lzma1StepNew(0, 1u << 16, 3, 0, 2, 64, 1, 1, 4, 0, src_read, &s, 3000000);
+        int end = 0, r = 0;
+        for (int guard = 0; e && !end && guard < 100 && r == 0; ++guard) { const uint8_t *o; size_t q; r = Lzma1StepNext(e, &o, &q, &end); }
+        CHECK(e && r != 0);
+        Lzma1StepFree(e);
     }
     for (size_t i = 0; i < sizeof XZS / sizeof XZS[0]; ++i) {
         const kat_xz *k = &XZS[i];

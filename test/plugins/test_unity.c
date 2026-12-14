@@ -1,4 +1,4 @@
-/* test_unity.c - the Unity plugins, version 1. UNITYSF: serialized files made here in formats 9, 10, 15, 17, 21 and 22,
+/* test_unity.c - the Unity plugins: UNITYSF 1, UNITYFS 1 and 2. UNITYSF: serialized files made here in formats 9, 10, 15, 17, 21 and 22,
  * little- and big-endian, with and without type trees (both tree layouts), objects out of path order, of odd sizes (so
  * that Unity's 8-byte alignment pads after them), sharing a range, overlapping, of no bytes, round-trip bit for bit;
  * every object is its bytes in the content under "obj/<path id>.<class id>"; zero padding costs the record nothing and
@@ -7,6 +7,10 @@
  * LZ4HC (lz4 1.9.4 level 12), LZ4 and LZMA (Unity's settings) blocks round-trip, each made again at no cost; a block no
  * setting here makes (lz4 r131's LZ4HC level 3, LZMA fb 32) is kept RAW and the bundle still decodes; its nodes are their bytes in
  * the content, and a node that is a serialized file decodes again with UNITYSF. Hostile files and records are refused
+ * without a crash. UNITYFS 2 does all of that too, and a streamed bundle (one LZMA block of 66 MiB, above version 1's
+ * 64 MiB remake bound: version 1 keeps it RAW) is made again a piece at a time: whole, in order, a little behind (from
+ * the encoder's last bytes), far behind and far ahead (from its copies of the encoder), from a fresh encoder at the end;
+ * its record is a few hundred bytes, each version refuses the other's record, and a damaged setting is refused or read
  * without a crash.
  *
  * Extra arguments are real files (read only) to round-trip with whichever plugin recognises them, reported: members,
@@ -22,7 +26,7 @@
 #include <stdint.h>
 #include <time.h>
 
-static const vg_plugin *SF, *FS, *P;
+static const vg_plugin *SF, *FS, *FS2, *FSX, *P;   /* FSX: the UNITYFS version a case runs */
 
 static uint64_t rs = 0x9E3779B97F4A7C15ull;
 static uint64_t rnd(void) { rs ^= rs << 13; rs ^= rs >> 7; rs ^= rs << 17; return rs; }
@@ -157,7 +161,7 @@ static uint64_t sf_kept(const ptest_buf *r)
 static void fs_kinds(const ptest_buf *r, uint64_t k[4])
 {
     memset(k, 0, 4 * sizeof *k);
-    if (r->n < 64 || memcmp(r->p + r->n - 64, "VGUNFS01", 8)) return;
+    if (r->n < 64 || (memcmp(r->p + r->n - 64, "VGUNFS01", 8) && memcmp(r->p + r->n - 64, "VGUNFS02", 8))) return;
     const unsigned char *t = r->p + r->n - 64;
     uint64_t ia = rd64t(t + 48), in = rd64t(t + 56), nb, c, v;
     size_t i = 0;
@@ -515,9 +519,9 @@ static void test_fs_case(const char *label, uint32_t fmt, unsigned bicomp, int a
     ptest_buf F = { 0 }, content, record;
     build_fs(&F, fmt, bicomp, at_end, pad, d, n, bs, modes, nm, nodes, 3);
     vg_reader fr = { &(ptest_mem){ F.p }, F.n, ptest_mem_read };
-    CHECK(FS->recognise(&fr));
+    CHECK(FSX->recognise(&fr));
     CHECK(!SF->recognise(&fr));
-    P = FS;
+    P = FSX;
     listing l;
     char err[256] = "";
     int lr = do_list(F.p, F.n, &l, err);
@@ -539,7 +543,7 @@ static void test_fs_case(const char *label, uint32_t fmt, unsigned bicomp, int a
             ptest_buf c2, r2;
             CHECK(round_trip("the bundle's CAB file", content.p + cab->at, (size_t)cab->size, &c2, &r2, 20));
             free(c2.p); free(r2.p);
-            P = FS;
+            P = FSX;
         }
         uint64_t k[4];
         fs_kinds(&record, k);
@@ -600,6 +604,113 @@ static void test_fs_case(const char *label, uint32_t fmt, unsigned bicomp, int a
     free(d);
 }
 
+static double now(void);
+
+/* ---- UNITYFS 2: a streamed bundle ---------------------------------------------------------------------------------- */
+
+/* one LZMA block of 66 MiB (Unity's streamed bundles: flags 0x41, Unity's settings, an end mark) over text with random
+ * runs, so that it compresses to about 10 MiB: above version 1's remake bound */
+static void test_fs_streamed(void)
+{
+    fprintf(stderr, "UNITYFS 2: a streamed bundle\n");
+    const size_t n = (size_t)66 << 20;
+    unsigned char *d = malloc(n);
+    static const char words[] = "the rain falls on the slugcat and the iterator thinks of ";
+    for (size_t i = 0; i < n; ++i) d[i] = i % 4001 < 3401 ? (unsigned char)words[(i / 7 + i / 1000) % (sizeof words - 1)] : (unsigned char)rnd();
+    static const int lzma[] = { B_LZMA64 };
+    bnode nodes[2] = { { "CAB-streamed", 0, 1000 }, { "CAB-streamed.resS", 1000, n - 1000 } };
+    ptest_buf F = { 0 }, c1, r1, c2, r2;
+    build_fs(&F, 6, 3, 0, 0, d, n, n, lzma, 1, nodes, 2);
+    char err[256] = "";
+    /* version 1: the block kept RAW (its stored bytes in the record) */
+    P = FS;
+    CHECK(do_decode(F.p, F.n, &c1, &r1, err) == VG_OK);
+    uint64_t k[4];
+    fs_kinds(&r1, k);
+    CHECK(k[3] == 1 && r1.n > F.n - 1000);
+    /* version 2: made again; its record a few hundred bytes */
+    P = FS2;
+    double t0 = now();
+    int ok = do_decode(F.p, F.n, &c2, &r2, err) == VG_OK;
+    CHECK(ok);
+    if (!ok) fprintf(stderr, "  decode: %s\n", err);
+    fs_kinds(&r2, k);
+    CHECK(ok && k[2] == 1 && k[3] == 0 && r2.n < 600);
+    CHECK(ok && c2.n == n && memcmp(c2.p, d, n) == 0);
+    fprintf(stderr, "  %zu bytes, content %zu, record %zu (version 1's: %zu); decode %.1fs\n", F.n, c2.n, r2.n, r1.n, now() - t0);
+    if (ok) {
+        ptest_mem cm, rm;
+        vg_reader cr = ptest_reader(&cm, c2.p, c2.n), rr = ptest_reader(&rm, r2.p, r2.n);
+        CHECK(FS2->encoded_size(&cr, &rr, err, sizeof err) == F.n);
+        unsigned char *out = malloc(F.n);
+        /* whole */
+        void *e = FS2->encoder_open(&cr, &rr, err, sizeof err);
+        CHECK(e != NULL);
+        int whole = e && enc_range(e, 0, out, F.n) == VG_OK && memcmp(out, F.p, F.n) == 0;
+        CHECK(whole);
+        /* in order, odd pieces, now and then a little behind (the encoder's last bytes) */
+        memset(out, 0, F.n);
+        int seq = 1;
+        for (size_t at = 0; at < F.n && seq;) {
+            size_t q = 1 + (size_t)(rnd() % 70000);
+            if (q > F.n - at) q = F.n - at;
+            seq = enc_range(e, at, out + at, q) == VG_OK;
+            if (seq && at > 300000 && rnd() % 20 == 0) {
+                uint64_t b = at - 1 - rnd() % 300000;
+                unsigned char tmp[777];
+                seq = enc_range(e, b, tmp, sizeof tmp) == VG_OK && memcmp(tmp, F.p + b, sizeof tmp) == 0;
+            }
+            at += q;
+        }
+        CHECK(seq && memcmp(out, F.p, F.n) == 0);
+        /* far behind and far ahead: from the encoder's copies, or from the start */
+        int far = 1;
+        unsigned char *piece = malloc(100000);
+        const uint64_t pts[] = { 7, F.n / 2, F.n / 9, F.n - 5000, 100, F.n / 3, F.n / 4 * 3, 0, F.n / 5, F.n - 1 };
+        for (size_t i = 0; i < sizeof pts / sizeof pts[0] && far; ++i) {
+            size_t q = F.n - pts[i] < 100000 ? (size_t)(F.n - pts[i]) : 100000;
+            far = enc_range(e, pts[i], piece, q) == VG_OK && memcmp(piece, F.p + pts[i], q) == 0;
+        }
+        CHECK(far);
+        CHECK(FS2->encode(e, F.n - 1, piece, 2, err, sizeof err) != VG_OK);
+        if (e) FS2->encoder_close(e);
+        /* a fresh encoder asked for the last bytes first */
+        e = FS2->encoder_open(&cr, &rr, err, sizeof err);
+        CHECK(e && enc_range(e, F.n - 4096, piece, 4096) == VG_OK && memcmp(piece, F.p + F.n - 4096, 4096) == 0);
+        if (e) FS2->encoder_close(e);
+        /* each version refuses the other's record */
+        vg_reader cr1 = ptest_reader(&cm, c1.p, c1.n), rr1 = ptest_reader(&rm, r1.p, r1.n);
+        CHECK(FS2->encoder_open(&cr1, &rr1, err, sizeof err) == NULL && FS2->encoded_size(&cr1, &rr1, err, sizeof err) == UINT64_MAX);
+        vg_reader cr2 = ptest_reader(&cm, c2.p, c2.n), rr2 = ptest_reader(&rm, r2.p, r2.n);
+        CHECK(FS->encoder_open(&cr2, &rr2, err, sizeof err) == NULL && FS->encoded_size(&cr2, &rr2, err, sizeof err) == UINT64_MAX);
+        /* a damaged setting (the index's last bytes) or content: refused, or read without a crash and not the bundle */
+        for (int t = 0; t < 4; ++t) {
+            ptest_buf rb = { malloc(r2.n), r2.n, r2.n };
+            memcpy(rb.p, r2.p, r2.n);
+            const uint64_t ia = rd64t(rb.p + rb.n - 64 + 48), in = rd64t(rb.p + rb.n - 64 + 56);
+            if (t < 3) rb.p[ia + in - 1 - (size_t)t] ^= 0x10;
+            vg_reader rbr = ptest_reader(&rm, rb.p, rb.n);
+            ptest_buf cb = { malloc(c2.n), c2.n, c2.n };
+            memcpy(cb.p, c2.p, c2.n);
+            if (t == 3) cb.p[n / 2] ^= 1;
+            vg_reader cbr = ptest_reader(&cm, cb.p, cb.n);
+            void *e2 = FS2->encoder_open(&cbr, &rbr, err, sizeof err);
+            if (e2) {
+                int r = FS2->encode(e2, 0, out, F.n, err, sizeof err);
+                CHECK(r != VG_OK || memcmp(out, F.p, F.n) != 0);
+                FS2->encoder_close(e2);
+            }
+            free(rb.p);
+            free(cb.p);
+        }
+        free(piece);
+        free(out);
+    }
+    free(c1.p); free(r1.p); free(c2.p); free(r2.p);
+    free(F.p);
+    free(d);
+}
+
 /* ---- real files --------------------------------------------------------------------------------------------------- */
 
 static double now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (double)t.tv_sec + t.tv_nsec / 1e9; }
@@ -609,7 +720,7 @@ static int count_member(void *user, const vg_member *m) { if (m->kind == VG_FILE
 static void real_file(const char *label, const unsigned char *a, size_t n, int depth)
 {
     vg_reader r = { &(ptest_mem){ a }, n, ptest_mem_read };
-    P = FS->recognise(&r) ? FS : SF->recognise(&r) ? SF : NULL;
+    P = FS2->recognise(&r) ? FS2 : SF->recognise(&r) ? SF : NULL;   /* (UNITYFS 2: version 1's bundles and the streamed ones) */
     if (!P) { fprintf(stderr, "  %s: neither plugin's\n", label); return; }
     char err[256] = "";
     uint64_t nm = 0;
@@ -634,7 +745,7 @@ static void real_file(const char *label, const unsigned char *a, size_t n, int d
     }
     CHECK(same);
     char extra[128] = "";
-    if (P == FS) {
+    if (P == FS2) {
         uint64_t k[4];
         fs_kinds(&record, k);
         snprintf(extra, sizeof extra, " blocks: stored %llu, LZ4 %llu, LZMA %llu, RAW %llu", (unsigned long long)k[0], (unsigned long long)k[1], (unsigned long long)k[2], (unsigned long long)k[3]);
@@ -643,12 +754,12 @@ static void real_file(const char *label, const unsigned char *a, size_t n, int d
             depth * 2, "", P->name, label, n, (unsigned long long)nm, content.n, record.n, 100.0 * (double)record.n / (double)(n ? n : 1), extra,
             n / 1e6 / (t1 - t0 + 1e-9), n / 1e6 / (t3 - t2 + 1e-9), same ? "bit for bit" : "DIFFERENT");
     /* a bundle's nodes that are serialized files, again (UNITYSF) */
-    if (P == FS && depth == 0) {
+    if (P == FS2 && depth == 0) {
         typedef struct { uint64_t at, n; char path[200]; } nd;
         nd *v = calloc(4096, sizeof *v);
         size_t nv = 0;
         listing l;
-        P = FS;
+        P = FS2;
         if (do_list(a, n, &l, err) == VG_OK) {
             for (size_t i = 0; i < l.n && nv < 4096; ++i)
                 if (l.m[i].kind == VG_FILE && l.m[i].size) { v[nv].at = l.m[i].at; v[nv].n = l.m[i].size; snprintf(v[nv].path, sizeof v[nv].path, "%s", l.m[i].path); ++nv; }
@@ -669,8 +780,9 @@ int main(int argc, char **argv)
 {
     SF = vg_plugin_find("UNITYSF", 1);
     FS = vg_plugin_find("UNITYFS", 1);
-    CHECK(SF != NULL && FS != NULL);
-    if (!SF || !FS) return PTEST_DONE();
+    FS2 = vg_plugin_find("UNITYFS", 2);
+    CHECK(SF != NULL && FS != NULL && FS2 != NULL);
+    if (!SF || !FS || !FS2) return PTEST_DONE();
     if (argc > 1) {
         for (int i = 1; i < argc; ++i) {
             size_t n = 0;
@@ -702,12 +814,17 @@ int main(int argc, char **argv)
     static const int fallback[] = { B_HC12, B_HC3, B_STORED };
     static const int lzma[] = { B_LZMA64, B_STORED, B_LZMA32 };
     static const int stored[] = { B_STORED };
-    test_fs_case("format 6, LZ4HC blocks", 6, 3, 0, 0, all_hc, 1, 0, 9, 0, 0);
-    test_fs_case("format 7, mixed blocks", 7, 3, 0, 0, mixed, 4, 2, 7, 0, 0);
-    test_fs_case("format 8, mixed blocks, padded", 8, 3, 0, 1, mixed, 4, 2, 7, 0, 0);
-    test_fs_case("format 8, blocks info at the end", 8, 0, 1, 1, mixed, 4, 2, 7, 0, 0);
-    test_fs_case("format 6, LZMA blocks info, a fallback block", 6, 1, 0, 0, fallback, 3, 3, 3, 0, 3);
-    test_fs_case("format 7, LZMA blocks", 7, 3, 0, 0, lzma, 3, 3, 0, 3, 3);
-    test_fs_case("format 8, stored", 8, 0, 0, 1, stored, 1, 9, 0, 0, 0);
+    for (int v = 0; v < 2; ++v) {
+        FSX = v ? FS2 : FS;
+        fprintf(stderr, "UNITYFS %u\n", FSX->version);
+        test_fs_case("format 6, LZ4HC blocks", 6, 3, 0, 0, all_hc, 1, 0, 9, 0, 0);
+        test_fs_case("format 7, mixed blocks", 7, 3, 0, 0, mixed, 4, 2, 7, 0, 0);
+        test_fs_case("format 8, mixed blocks, padded", 8, 3, 0, 1, mixed, 4, 2, 7, 0, 0);
+        test_fs_case("format 8, blocks info at the end", 8, 0, 1, 1, mixed, 4, 2, 7, 0, 0);
+        test_fs_case("format 6, LZMA blocks info, a fallback block", 6, 1, 0, 0, fallback, 3, 3, 3, 0, 3);
+        test_fs_case("format 7, LZMA blocks", 7, 3, 0, 0, lzma, 3, 3, 0, 3, 3);
+        test_fs_case("format 8, stored", 8, 0, 0, 1, stored, 1, 9, 0, 0, 0);
+    }
+    test_fs_streamed();
     return PTEST_DONE();
 }
