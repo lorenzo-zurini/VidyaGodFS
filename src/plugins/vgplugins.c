@@ -134,6 +134,7 @@ extern const vg_plugin vg_plugin_uwstr;
 extern const vg_plugin vg_plugin_xcompck;
 /* plugin-unityfix (KSP's KSPedia bundles and Breaking Ground's streamed bundle, BallisticNG's video .resource) */
 extern const vg_plugin vg_plugin_unityfs2;
+extern const vg_plugin vg_plugin_unityfs3;
 extern const vg_plugin vg_plugin_unityres;
 extern const vg_plugin vg_plugin_unityweb2;
 /* plugin-pcarch (Daggerfall, SimCity 3000, Wipeout XL, EA speech banks, Colin McRae 2005, Rise of Legends, git) */
@@ -266,6 +267,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_ufospk,
     &vg_plugin_unityfs,
     &vg_plugin_unityfs2,
+    &vg_plugin_unityfs3,
     &vg_plugin_unityres,
     &vg_plugin_unitysf,
     &vg_plugin_unityweb,

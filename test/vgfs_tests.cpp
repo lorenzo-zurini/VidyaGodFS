@@ -43,6 +43,7 @@
 #include <zdict.h>
 #include "plugins/zsengine.h"
 #include "lzmaenc.h"
+#include "lzmaenc19.h"
 #include "plugins/bz2x.h"
 #include "d7z.h"
 #include "zcrypt.h"
@@ -3230,6 +3231,56 @@ TEST(unity_plugins_list_and_code_a_bundle_and_its_serialized_file_through_the_ho
     CHECK_EQ(Found, Objects.size());
     CHECK_EQ(SContent.size(), Tex.size() + Mesh.size() + 3);
     CHECK(SRecord.size() < 400);                    //the metadata (compressed) and the trailer: the padding costs nothing
+}
+
+// ==========================================================================
+// UNITYFS 3 through the host (src/plugins/unity.c, lzmaenc19.c; their own tests: test_unity.c, test_lzmaenc19.c): a
+// bundle of one LZMA block that the LZMA SDK 19.00's encoder made at Unity 2019.4's settings (d 512 KiB, fb 64, an end
+// mark), as Unity 2019.3 and later write theirs. UNITYFS 2 decodes it only with the block's stored bytes in its record
+// (the SDK 9.20's encoder makes another stream); UNITYFS 3 makes the block again from its setting alone, and
+// CodedSource gives the bundle back bit for bit.
+// ==========================================================================
+TEST(unity_bundle_of_the_lzma_sdk_19_through_the_host) {
+    const vg_plugin *Fs2 = plugins::Find("UNITYFS", 2), *Fs3 = plugins::Find("UNITYFS", 3);
+    CHECK(Fs2 != nullptr && Fs3 != nullptr);
+    if (!Fs2 || !Fs3) return;
+    std::vector<uint8_t> Data;
+    std::mt19937 R(2019);
+    static const char *const W[] = { "kerbal ", "serenity ", "robotics ", "hinge ", "\n" };
+    while (Data.size() < 300000) {
+        const unsigned C = R() % 10;
+        if (C < 3) for (unsigned L = 1 + R() % 30; L--;) Data.push_back(uint8_t(R()));
+        else if (C < 6 && Data.size() > 5000) { const size_t D = 1 + R() % (Data.size() - 1), L = 2 + R() % 200; for (size_t J = 0; J < L; ++J) Data.push_back(Data[Data.size() - D]); }
+        else for (const char *P = W[R() % 5]; *P; ++P) Data.push_back(uint8_t(*P));
+    }
+    std::vector<uint8_t> Blk(Data.size() * 2 + 65536);
+    size_t Len = Blk.size() - 5;
+    CHECK(lzma19_encode(Data.data(), Data.size(), 1u << 19, 3, 0, 2, 64, 1, 1, 4, 0, 1, Blk.data(), Blk.data() + 5, &Len) == 0);
+    Blk.resize(Len + 5);
+    std::vector<uint8_t> Bi(16, 0), B;
+    auto Be32 = [](std::vector<uint8_t> &V, uint32_t X) { for (int i = 0; i < 4; ++i) V.push_back(uint8_t(X >> (24 - 8 * i))); };
+    auto Be64 = [&](std::vector<uint8_t> &V, uint64_t X) { Be32(V, uint32_t(X >> 32)); Be32(V, uint32_t(X)); };
+    Be32(Bi, 1); Be32(Bi, uint32_t(Data.size())); Be32(Bi, uint32_t(Blk.size())); Bi.push_back(0); Bi.push_back(0x41);
+    Be32(Bi, 1); Be64(Bi, 0); Be64(Bi, Data.size()); Be32(Bi, 4);
+    const std::string Node = "CAB-0123456789abcdef0123456789abcdef";
+    Bi.insert(Bi.end(), Node.begin(), Node.end()); Bi.push_back(0);
+    const std::string Head = std::string("UnityFS") + '\0';
+    B.insert(B.end(), Head.begin(), Head.end()); Be32(B, 7);
+    for (const char *S : { "5.x.x", "2019.4.18f1" }) { B.insert(B.end(), S, S + std::strlen(S)); B.push_back(0); }
+    const size_t SizeAt = B.size();
+    Be64(B, 0); Be32(B, uint32_t(Bi.size())); Be32(B, uint32_t(Bi.size())); Be32(B, 0x40);
+    while (B.size() % 16) B.push_back(0);
+    B.insert(B.end(), Bi.begin(), Bi.end());
+    B.insert(B.end(), Blk.begin(), Blk.end());
+    for (int i = 0; i < 8; ++i) B[SizeAt + i] = uint8_t(uint64_t(B.size()) >> (56 - 8 * i));
+    std::vector<uint8_t> C2, R2, C3, R3;
+    CHECK(unityRoundTrip(*Fs2, B, C2, R2));
+    CHECK(C2 == Data && R2.size() > Blk.size());                 //version 2: the block's stored bytes kept
+    CHECK(unityRoundTrip(*Fs3, B, C3, R3));
+    CHECK(C3 == Data && R3.size() < 600);                        //version 3: the block made again
+    std::vector<plugins::Member> Ms; std::string Err;
+    MemByteSource Src(B);
+    CHECK(plugins::List(*Fs3, Src, Ms, Err) && Ms.size() == 1 && Ms[0].path == Node && Ms[0].size == Data.size());
 }
 
 // ==========================================================================

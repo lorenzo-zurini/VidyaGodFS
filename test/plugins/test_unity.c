@@ -1,4 +1,4 @@
-/* test_unity.c - the Unity plugins: UNITYSF 1, UNITYFS 1 and 2. UNITYSF: serialized files made here in formats 9, 10, 15, 17, 21 and 22,
+/* test_unity.c - the Unity plugins: UNITYSF 1, UNITYFS 1 to 3. UNITYSF: serialized files made here in formats 9, 10, 15, 17, 21 and 22,
  * little- and big-endian, with and without type trees (both tree layouts), objects out of path order, of odd sizes (so
  * that Unity's 8-byte alignment pads after them), sharing a range, overlapping, of no bytes, round-trip bit for bit;
  * every object is its bytes in the content under "obj/<path id>.<class id>"; zero padding costs the record nothing and
@@ -11,7 +11,8 @@
  * 64 MiB remake bound: version 1 keeps it RAW) is made again a piece at a time: whole, in order, a little behind (from
  * the encoder's last bytes), far behind and far ahead (from its copies of the encoder), from a fresh encoder at the end;
  * its record is a few hundred bytes, each version refuses the other's record, and a damaged setting is refused or read
- * without a crash.
+ * without a crash. UNITYFS 3 does all of that too, and makes the LZMA SDK 19.00's blocks (Unity 2019.3 on) again, whole
+ * and streamed (version 2 keeps them RAW).
  *
  * Extra arguments are real files (read only) to round-trip with whichever plugin recognises them, reported: members,
  * RAW blocks, record size, decode and rebuild speed, and (for a bundle) its serialized-file nodes round-tripped too.
@@ -22,11 +23,12 @@
 #include "lz4x.h"
 
 #include "lzmaenc.h"
+#include "lzmaenc19.h"
 
 #include <stdint.h>
 #include <time.h>
 
-static const vg_plugin *SF, *FS, *FS2, *FSX, *P;   /* FSX: the UNITYFS version a case runs */
+static const vg_plugin *SF, *FS, *FS2, *FS3, *FSX, *P;   /* FSX: the UNITYFS version a case runs */
 
 static uint64_t rs = 0x9E3779B97F4A7C15ull;
 static uint64_t rnd(void) { rs ^= rs << 13; rs ^= rs >> 7; rs ^= rs << 17; return rs; }
@@ -161,7 +163,7 @@ static uint64_t sf_kept(const ptest_buf *r)
 static void fs_kinds(const ptest_buf *r, uint64_t k[4])
 {
     memset(k, 0, 4 * sizeof *k);
-    if (r->n < 64 || (memcmp(r->p + r->n - 64, "VGUNFS01", 8) && memcmp(r->p + r->n - 64, "VGUNFS02", 8))) return;
+    if (r->n < 64 || (memcmp(r->p + r->n - 64, "VGUNFS01", 8) && memcmp(r->p + r->n - 64, "VGUNFS02", 8) && memcmp(r->p + r->n - 64, "VGUNFS03", 8))) return;
     const unsigned char *t = r->p + r->n - 64;
     uint64_t ia = rd64t(t + 48), in = rd64t(t + 56), nb, c, v;
     size_t i = 0;
@@ -422,7 +424,7 @@ static void test_sf_refusals(void)
 
 /* ---- bundles made here -------------------------------------------------------------------------------------------- */
 
-enum { B_STORED, B_HC12, B_FAST, B_HC3, B_LZMA64, B_LZMA32 };
+enum { B_STORED, B_HC12, B_FAST, B_HC3, B_LZMA64, B_LZMA32, B_LZMA19 };
 
 static size_t lz4_make(int mode, const unsigned char *src, size_t n, unsigned char *dst, size_t cap)
 {
@@ -461,6 +463,12 @@ static void build_fs(ptest_buf *F, uint32_t fmt, unsigned bicomp, int at_end, in
         unsigned fl = 0;
         if (mode == B_STORED) { memcpy(tmp, data + i * bs, u); c = u; fl = 0x40; }
         else if (mode == B_LZMA64 || mode == B_LZMA32) { c = lzma_make(mode == B_LZMA64 ? 64 : 32, 1, data + i * bs, u, tmp, bs * 2 + 65536); fl = 1; }
+        else if (mode == B_LZMA19) {
+            /* the LZMA SDK 19.00's encoder at Unity 2019.4's settings (lzmaenc19.h: test_lzmaenc19.c holds it to the SDK's bytes) */
+            size_t ol = bs * 2 + 65536 - 5;
+            CHECK(lzma19_encode(data + i * bs, u, 1u << 19, 3, 0, 2, 64, 1, 1, 4, 0, 1, tmp, tmp + 5, &ol) == 0);
+            c = ol + 5; fl = 1;
+        }
         else { c = lz4_make(mode, data + i * bs, u, tmp, bs * 2 + 65536); fl = mode == B_FAST ? 2 : 3; }
         ptest_buf_write(&blocks, tmp, c);
         w32(&bi, (uint32_t)u); w32(&bi, (uint32_t)c); w16(&bi, fl);
@@ -610,26 +618,27 @@ static double now(void);
 
 /* one LZMA block of 66 MiB (Unity's streamed bundles: flags 0x41, Unity's settings, an end mark) over text with random
  * runs, so that it compresses to about 10 MiB: above version 1's remake bound */
-static void test_fs_streamed(void)
+static void test_fs_streamed(int e19)
 {
-    fprintf(stderr, "UNITYFS 2: a streamed bundle\n");
+    const vg_plugin *Raw = e19 ? FS2 : FS, *Made = e19 ? FS3 : FS2;
+    fprintf(stderr, "UNITYFS %u: a streamed bundle (the LZMA SDK %s's)\n", Made->version, e19 ? "19.00" : "9.20");
     const size_t n = (size_t)66 << 20;
     unsigned char *d = malloc(n);
     static const char words[] = "the rain falls on the slugcat and the iterator thinks of ";
     for (size_t i = 0; i < n; ++i) d[i] = i % 4001 < 3401 ? (unsigned char)words[(i / 7 + i / 1000) % (sizeof words - 1)] : (unsigned char)rnd();
-    static const int lzma[] = { B_LZMA64 };
+    static const int lzma[] = { B_LZMA64 }, lzma19[] = { B_LZMA19 };
     bnode nodes[2] = { { "CAB-streamed", 0, 1000 }, { "CAB-streamed.resS", 1000, n - 1000 } };
     ptest_buf F = { 0 }, c1, r1, c2, r2;
-    build_fs(&F, 6, 3, 0, 0, d, n, n, lzma, 1, nodes, 2);
+    build_fs(&F, 6, 3, 0, 0, d, n, n, e19 ? lzma19 : lzma, 1, nodes, 2);
     char err[256] = "";
-    /* version 1: the block kept RAW (its stored bytes in the record) */
-    P = FS;
+    /* the version before: the block kept RAW (its stored bytes in the record) */
+    P = Raw;
     CHECK(do_decode(F.p, F.n, &c1, &r1, err) == VG_OK);
     uint64_t k[4];
     fs_kinds(&r1, k);
     CHECK(k[3] == 1 && r1.n > F.n - 1000);
-    /* version 2: made again; its record a few hundred bytes */
-    P = FS2;
+    /* made again; its record a few hundred bytes */
+    P = Made;
     double t0 = now();
     int ok = do_decode(F.p, F.n, &c2, &r2, err) == VG_OK;
     CHECK(ok);
@@ -641,10 +650,10 @@ static void test_fs_streamed(void)
     if (ok) {
         ptest_mem cm, rm;
         vg_reader cr = ptest_reader(&cm, c2.p, c2.n), rr = ptest_reader(&rm, r2.p, r2.n);
-        CHECK(FS2->encoded_size(&cr, &rr, err, sizeof err) == F.n);
+        CHECK(Made->encoded_size(&cr, &rr, err, sizeof err) == F.n);
         unsigned char *out = malloc(F.n);
         /* whole */
-        void *e = FS2->encoder_open(&cr, &rr, err, sizeof err);
+        void *e = Made->encoder_open(&cr, &rr, err, sizeof err);
         CHECK(e != NULL);
         int whole = e && enc_range(e, 0, out, F.n) == VG_OK && memcmp(out, F.p, F.n) == 0;
         CHECK(whole);
@@ -672,17 +681,17 @@ static void test_fs_streamed(void)
             far = enc_range(e, pts[i], piece, q) == VG_OK && memcmp(piece, F.p + pts[i], q) == 0;
         }
         CHECK(far);
-        CHECK(FS2->encode(e, F.n - 1, piece, 2, err, sizeof err) != VG_OK);
-        if (e) FS2->encoder_close(e);
+        CHECK(Made->encode(e, F.n - 1, piece, 2, err, sizeof err) != VG_OK);
+        if (e) Made->encoder_close(e);
         /* a fresh encoder asked for the last bytes first */
-        e = FS2->encoder_open(&cr, &rr, err, sizeof err);
+        e = Made->encoder_open(&cr, &rr, err, sizeof err);
         CHECK(e && enc_range(e, F.n - 4096, piece, 4096) == VG_OK && memcmp(piece, F.p + F.n - 4096, 4096) == 0);
-        if (e) FS2->encoder_close(e);
+        if (e) Made->encoder_close(e);
         /* each version refuses the other's record */
         vg_reader cr1 = ptest_reader(&cm, c1.p, c1.n), rr1 = ptest_reader(&rm, r1.p, r1.n);
-        CHECK(FS2->encoder_open(&cr1, &rr1, err, sizeof err) == NULL && FS2->encoded_size(&cr1, &rr1, err, sizeof err) == UINT64_MAX);
+        CHECK(Made->encoder_open(&cr1, &rr1, err, sizeof err) == NULL && Made->encoded_size(&cr1, &rr1, err, sizeof err) == UINT64_MAX);
         vg_reader cr2 = ptest_reader(&cm, c2.p, c2.n), rr2 = ptest_reader(&rm, r2.p, r2.n);
-        CHECK(FS->encoder_open(&cr2, &rr2, err, sizeof err) == NULL && FS->encoded_size(&cr2, &rr2, err, sizeof err) == UINT64_MAX);
+        CHECK(Raw->encoder_open(&cr2, &rr2, err, sizeof err) == NULL && Raw->encoded_size(&cr2, &rr2, err, sizeof err) == UINT64_MAX);
         /* a damaged setting (the index's last bytes) or content: refused, or read without a crash and not the bundle */
         for (int t = 0; t < 4; ++t) {
             ptest_buf rb = { malloc(r2.n), r2.n, r2.n };
@@ -694,11 +703,11 @@ static void test_fs_streamed(void)
             memcpy(cb.p, c2.p, c2.n);
             if (t == 3) cb.p[n / 2] ^= 1;
             vg_reader cbr = ptest_reader(&cm, cb.p, cb.n);
-            void *e2 = FS2->encoder_open(&cbr, &rbr, err, sizeof err);
+            void *e2 = Made->encoder_open(&cbr, &rbr, err, sizeof err);
             if (e2) {
-                int r = FS2->encode(e2, 0, out, F.n, err, sizeof err);
+                int r = Made->encode(e2, 0, out, F.n, err, sizeof err);
                 CHECK(r != VG_OK || memcmp(out, F.p, F.n) != 0);
-                FS2->encoder_close(e2);
+                Made->encoder_close(e2);
             }
             free(rb.p);
             free(cb.p);
@@ -720,7 +729,7 @@ static int count_member(void *user, const vg_member *m) { if (m->kind == VG_FILE
 static void real_file(const char *label, const unsigned char *a, size_t n, int depth)
 {
     vg_reader r = { &(ptest_mem){ a }, n, ptest_mem_read };
-    P = FS2->recognise(&r) ? FS2 : SF->recognise(&r) ? SF : NULL;   /* (UNITYFS 2: version 1's bundles and the streamed ones) */
+    P = FS3->recognise(&r) ? FS3 : SF->recognise(&r) ? SF : NULL;   /* (UNITYFS 3: every earlier version's bundles, the SDK 19.00's blocks) */
     if (!P) { fprintf(stderr, "  %s: neither plugin's\n", label); return; }
     char err[256] = "";
     uint64_t nm = 0;
@@ -745,7 +754,7 @@ static void real_file(const char *label, const unsigned char *a, size_t n, int d
     }
     CHECK(same);
     char extra[128] = "";
-    if (P == FS2) {
+    if (P == FS3) {
         uint64_t k[4];
         fs_kinds(&record, k);
         snprintf(extra, sizeof extra, " blocks: stored %llu, LZ4 %llu, LZMA %llu, RAW %llu", (unsigned long long)k[0], (unsigned long long)k[1], (unsigned long long)k[2], (unsigned long long)k[3]);
@@ -754,12 +763,12 @@ static void real_file(const char *label, const unsigned char *a, size_t n, int d
             depth * 2, "", P->name, label, n, (unsigned long long)nm, content.n, record.n, 100.0 * (double)record.n / (double)(n ? n : 1), extra,
             n / 1e6 / (t1 - t0 + 1e-9), n / 1e6 / (t3 - t2 + 1e-9), same ? "bit for bit" : "DIFFERENT");
     /* a bundle's nodes that are serialized files, again (UNITYSF) */
-    if (P == FS2 && depth == 0) {
+    if (P == FS3 && depth == 0) {
         typedef struct { uint64_t at, n; char path[200]; } nd;
         nd *v = calloc(4096, sizeof *v);
         size_t nv = 0;
         listing l;
-        P = FS2;
+        P = FS3;
         if (do_list(a, n, &l, err) == VG_OK) {
             for (size_t i = 0; i < l.n && nv < 4096; ++i)
                 if (l.m[i].kind == VG_FILE && l.m[i].size) { v[nv].at = l.m[i].at; v[nv].n = l.m[i].size; snprintf(v[nv].path, sizeof v[nv].path, "%s", l.m[i].path); ++nv; }
@@ -781,8 +790,9 @@ int main(int argc, char **argv)
     SF = vg_plugin_find("UNITYSF", 1);
     FS = vg_plugin_find("UNITYFS", 1);
     FS2 = vg_plugin_find("UNITYFS", 2);
-    CHECK(SF != NULL && FS != NULL && FS2 != NULL);
-    if (!SF || !FS || !FS2) return PTEST_DONE();
+    FS3 = vg_plugin_find("UNITYFS", 3);
+    CHECK(SF != NULL && FS != NULL && FS2 != NULL && FS3 != NULL);
+    if (!SF || !FS || !FS2 || !FS3) return PTEST_DONE();
     if (argc > 1) {
         for (int i = 1; i < argc; ++i) {
             size_t n = 0;
@@ -814,8 +824,9 @@ int main(int argc, char **argv)
     static const int fallback[] = { B_HC12, B_HC3, B_STORED };
     static const int lzma[] = { B_LZMA64, B_STORED, B_LZMA32 };
     static const int stored[] = { B_STORED };
-    for (int v = 0; v < 2; ++v) {
-        FSX = v ? FS2 : FS;
+    static const int sdk19[] = { B_LZMA19, B_STORED };
+    for (int v = 0; v < 3; ++v) {
+        FSX = v == 2 ? FS3 : v ? FS2 : FS;
         fprintf(stderr, "UNITYFS %u\n", FSX->version);
         test_fs_case("format 6, LZ4HC blocks", 6, 3, 0, 0, all_hc, 1, 0, 9, 0, 0);
         test_fs_case("format 7, mixed blocks", 7, 3, 0, 0, mixed, 4, 2, 7, 0, 0);
@@ -824,7 +835,12 @@ int main(int argc, char **argv)
         test_fs_case("format 6, LZMA blocks info, a fallback block", 6, 1, 0, 0, fallback, 3, 3, 3, 0, 3);
         test_fs_case("format 7, LZMA blocks", 7, 3, 0, 0, lzma, 3, 3, 0, 3, 3);
         test_fs_case("format 8, stored", 8, 0, 0, 1, stored, 1, 9, 0, 0, 0);
+        /* the LZMA SDK 19.00's blocks (Unity 2019.3 on): the 9.20's encoder happens to make 4 of these 8 KiB ones too, not
+         * the fifth (kept RAW before version 3); version 3 makes all five */
+        if (v < 2) test_fs_case("format 7, the SDK 19.00's LZMA blocks (one RAW)", 7, 3, 0, 0, sdk19, 2, 4, 0, 4, 1);
+        else test_fs_case("format 7, the SDK 19.00's LZMA blocks", 7, 3, 0, 0, sdk19, 2, 4, 0, 5, 0);
     }
-    test_fs_streamed();
+    test_fs_streamed(0);
+    test_fs_streamed(1);
     return PTEST_DONE();
 }
