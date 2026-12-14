@@ -136,6 +136,11 @@ extern const vg_plugin vg_plugin_rolbig;
 extern const vg_plugin vg_plugin_sc3pak;
 extern const vg_plugin vg_plugin_wocmp;
 extern const vg_plugin vg_plugin_wowad;
+/* plugin-refusals (12-14): new versions of plugins that refused real files */
+extern const vg_plugin vg_plugin_chm2;
+extern const vg_plugin vg_plugin_cab6;
+extern const vg_plugin vg_plugin_iscab2;
+extern const vg_plugin vg_plugin_xz2;
 
 const vg_plugin *const vg_plugins[] = {
     &vg_plugin_afs,
@@ -163,12 +168,14 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_cab3,
     &vg_plugin_cab4,
     &vg_plugin_cab5,
+    &vg_plugin_cab6,
     &vg_plugin_ccd,
     &vg_plugin_cdsector,
     &vg_plugin_cdsector2,
     &vg_plugin_cfb,
     &vg_plugin_chd,
     &vg_plugin_chm,
+    &vg_plugin_chm2,
     &vg_plugin_chromepak,
     &vg_plugin_cmbig,
     &vg_plugin_cmpak,
@@ -197,6 +204,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_innoexe,
     &vg_plugin_ipk,
     &vg_plugin_iscab,
+    &vg_plugin_iscab2,
     &vg_plugin_iso9660,
     &vg_plugin_iso9660v2,
     &vg_plugin_iso9660v3,
@@ -260,6 +268,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_xcompress,
     &vg_plugin_xdvdfs,
     &vg_plugin_xz,
+    &vg_plugin_xz2,
     &vg_plugin_yaz0,
     &vg_plugin_yaz02,
     &vg_plugin_yaz03,

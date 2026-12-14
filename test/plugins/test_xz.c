@@ -4,6 +4,10 @@
  * are made again bit for bit from content + record, at any offset. A block with another filter is refused; damaged files
  * and records are refused or read without a crash.
  *
+ * Version 2 (case_delta): delta then LZMA2 (distances 1, 4, 256) refused by version 1, made again by version 2 (record
+ * VGXZREC2), mixed with LZMA2-alone streams and a raw delta block; a file of LZMA2 alone gives version 1's record; BCJ
+ * still refused; hostile records and containers.
+ *
  * Extra arguments are real .xz files to round-trip too (read only): their blocks, how many were made again, the record
  * size and speeds are printed.
  */
@@ -226,6 +230,102 @@ static void case_raw_refused(void)
     free(x); free(b.p); free(d);
 }
 
+/* ---- version 2: delta, then LZMA2 ------------------------------------------------------------------------------- */
+
+static void xz_delta(ptest_buf *b, const unsigned char *d, size_t n, uint32_t dist, int custom)
+{
+    lzma_options_lzma o;
+    lzma_lzma_preset(&o, 6);
+    if (custom) { o.lc = 1; o.pb = 0; }   /* (no preset codes so) */
+    lzma_options_delta od;
+    memset(&od, 0, sizeof od);
+    od.type = LZMA_DELTA_TYPE_BYTE;
+    od.dist = dist;
+    lzma_filter f[3] = { { LZMA_FILTER_DELTA, &od }, { LZMA_FILTER_LZMA2, &o }, { LZMA_VLI_UNKNOWN, NULL } };
+    lzma_stream z = LZMA_STREAM_INIT;
+    CHECK(lzma_stream_encoder(&z, f, LZMA_CHECK_CRC32) == LZMA_OK);
+    unsigned char out[65536];
+    z.next_in = d;
+    z.avail_in = n;
+    lzma_ret r;
+    do { z.next_out = out; z.avail_out = sizeof out; r = lzma_code(&z, LZMA_FINISH); b_put(b, out, sizeof out - z.avail_out); } while (r == LZMA_OK);
+    CHECK(r == LZMA_STREAM_END);
+    lzma_end(&z);
+}
+
+/* 16-bit stereo-like samples: what the delta filter is for */
+static unsigned char *samples(size_t n)
+{
+    unsigned char *d = malloc(n);
+    int a = 0, b = 0;
+    for (size_t i = 0; i + 4 <= n; i += 4) {
+        a += (int)(ps_rnd() % 61) - 30; b += (int)(ps_rnd() % 41) - 20;
+        d[i] = (unsigned char)a; d[i + 1] = (unsigned char)(a >> 8); d[i + 2] = (unsigned char)b; d[i + 3] = (unsigned char)(b >> 8);
+    }
+    for (size_t i = n & ~(size_t)3; i < n; ++i) d[i] = 7;
+    return d;
+}
+
+static void case_delta(void)
+{
+    const vg_plugin *P1 = P, *P2 = vg_plugin_find("XZ", 2);
+    CHECK(P2 != NULL && P2->nsides == 0);
+    if (!P2) return;
+    size_t n = 500003;
+    unsigned char *d = samples(n);
+    const uint32_t dists[3] = { 4, 1, 256 };
+    char err[256] = "";
+    for (int k = 0; k < 3; ++k) {
+        ptest_buf b = { 0 }, c, r;
+        xz_delta(&b, d, n, dists[k], 0);
+        char label[48];
+        snprintf(label, sizeof label, "delta %u + LZMA2", dists[k]);
+        CHECK(ps_decode(P1, b.p, b.n, &c, &r, err) == VG_ERR && strstr(err, "LZMA2 alone"));   /* version 1 refuses it */
+        free(c.p); free(r.p);
+        CHECK(ps_round_trip(P2, label, b.p, b.n, &c, &r, 40));
+        CHECK(content_is(&c, d, n));
+        CHECK(r.n < 150 && r.n >= 40 && memcmp(r.p + r.n - 40, "VGXZREC2", 8) == 0);   /* made again: delta done again first */
+        fprintf(stderr, "  %s: %zu bytes, record %zu\n", label, b.n, r.n);
+        if (k == 0) ps_hostile_record(P2, &c, &r, b.n, r.n, 200);
+        free(c.p); free(r.p);
+        if (k == 0) ps_hostile_container(P2, b.p, b.n, 300, 40);
+        free(b.p);
+    }
+    /* a stream of delta, then one of LZMA2 alone, in one file; and delta over a setting no preset is (kept raw) */
+    {
+        ptest_buf b = { 0 }, c, r, want = { 0 };
+        xz_delta(&b, d, 200000, 2, 0); b_put(&want, d, 200000);
+        xz_stream(&b, d + 200000, 100000, 6, 0); b_put(&want, d + 200000, 100000);
+        xz_delta(&b, d + 300000, 100000, 3, 1); b_put(&want, d + 300000, 100000);
+        CHECK(ps_round_trip(P2, "delta, plain, delta raw", b.p, b.n, &c, &r, 60));
+        CHECK(content_is(&c, want.p, want.n));
+        fprintf(stderr, "  delta, plain, delta raw: %zu bytes, record %zu\n", b.n, r.n);
+        CHECK(memcmp(r.p + r.n - 40, "VGXZREC2", 8) == 0 && r.n > 20000);   /* (the third block raw) */
+        free(c.p); free(r.p); free(b.p); free(want.p);
+    }
+    /* a file of LZMA2 alone: version 2's record is version 1's; BCJ is still refused */
+    {
+        ptest_buf b = { 0 }, c1, r1, c2, r2;
+        xz_stream(&b, d, n, 6, 0);
+        CHECK(ps_decode(P1, b.p, b.n, &c1, &r1, err) == VG_OK && ps_decode(P2, b.p, b.n, &c2, &r2, err) == VG_OK);
+        CHECK(r1.n == r2.n && memcmp(r1.p, r2.p, r1.n) == 0 && c1.n == c2.n && memcmp(c1.p, c2.p, c1.n) == 0);
+        free(c1.p); free(r1.p); free(c2.p); free(r2.p);
+        b.n = 0;
+        xz_bcj(&b, d, n);
+        CHECK(ps_decode(P2, b.p, b.n, &c2, &r2, err) == VG_ERR && strstr(err, "neither"));
+        free(c2.p); free(r2.p); free(b.p);
+    }
+    /* damaged: a delta block's check no longer holds when one data byte changes */
+    {
+        ptest_buf b = { 0 }, c, r;
+        xz_delta(&b, d, n, 4, 0);
+        b.p[b.n / 2] ^= 0x20;
+        CHECK(ps_decode(P2, b.p, b.n, &c, &r, err) == VG_ERR);
+        free(c.p); free(r.p); free(b.p);
+    }
+    free(d);
+}
+
 static double now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (double)t.tv_sec + t.tv_nsec / 1e9; }
 
 static void real_xz(const char *path)
@@ -270,5 +370,7 @@ int main(int argc, char **argv)
     case_blocks();
     fprintf(stderr, "raw, empty, refused\n");
     case_raw_refused();
+    fprintf(stderr, "version 2: delta\n");
+    case_delta();
     return PTEST_DONE();
 }

@@ -6,6 +6,12 @@
  * then listed, decoded, encoded back bit for bit (whole and at random ranges) and their members compared with their
  * files; hostile volumes, header files and records are refused without a crash (a fuzz loop: run it under ASan).
  *
+ * Version 2 (self_headed): a version 5 volume carrying its own header (its descriptor and file table inside it, no
+ * data1.hdr) with old-compression files (10240-byte chunks, each a raw deflate ended by a sync flush and never finished),
+ * an obfuscated one, a stored one and a 2-byte-chunk one: listed, decoded, encoded back whole and at random ranges, the
+ * record VGISCAB2 and small; version 1 refuses it; a volume of 2-byte chunks only gives version 1's record; damaged
+ * volumes refused; a fuzz loop.
+ *
  * Real sets as arguments: `--real HDR VOLUME [VOLUME...]` (the volumes are joined in that order) and, after one,
  * `--unshield DIR` (unshield's `x` output for that set: every member is compared with its file there). Each is decoded,
  * encoded back whole and compared, its record size reported. ISCAB_FUZZ_ROUNDS sets the fuzz loop's rounds.
@@ -988,6 +994,187 @@ static void real_set(const char *hdrpath, char **vols, int nvol, const char *udi
     free(hp);
 }
 
+/* ---- version 2: a volume carrying its own header, InstallShield 5's old compression ------------------------------- */
+
+typedef struct ofile { const char *name; const unsigned char *data; size_t n; int mode, obf; } ofile;   /* mode 0 stored, 1 old, 2 2-byte chunks */
+
+/* old compression: 10240-byte chunks, each a fresh raw deflate ended by Z_SYNC_FLUSH, never finished */
+static ptest_buf old_bytes(const ofile *f)
+{
+    ptest_buf b = { 0 };
+    unsigned char *z = malloc(40000);
+    for (size_t at = 0; at < f->n;) {
+        size_t k = f->n - at < 10240 ? f->n - at : 10240;
+        z_stream s;
+        memset(&s, 0, sizeof s);
+        deflateInit2(&s, 6, Z_DEFLATED, -15, 8, Z_DEFAULT_STRATEGY);
+        s.next_in = (unsigned char *)f->data + at; s.avail_in = (uInt)k; s.next_out = z; s.avail_out = 40000;
+        deflate(&s, Z_SYNC_FLUSH);
+        if (f->mode == 2) { deflate(&s, Z_FINISH); w16(&b, (unsigned)s.total_out); }
+        bw(&b, z, s.total_out);
+        deflateEnd(&s);
+        at += k;
+    }
+    free(z);
+    return b;
+}
+
+/* a version 5 volume: its common header names a cabinet descriptor at 0x200 inside itself (cds bytes), the file table
+ * at 0x240, the files' data from `data_at` (0: right after the file table) */
+static void self_volume(const ofile *F, int nf, uint32_t data_at, ptest_buf *v)
+{
+    ptest_buf *st = calloc((size_t)nf, sizeof *st);
+    for (int i = 0; i < nf; ++i) {
+        if (F[i].mode) st[i] = old_bytes(&F[i]); else bw(&st[i], F[i].data, F[i].n);
+        if (F[i].obf) for (size_t q = 0; q < st[i].n; ++q) st[i].p[q] = obf(st[i].p[q], q);
+    }
+    ptest_buf ft = { 0 };
+    zeros(&ft, 4u * (unsigned)(1 + nf));
+    uint32_t doff = (uint32_t)ft.n;
+    put_string(&ft, "", 0);
+    uint32_t *noff = calloc((size_t)nf, sizeof *noff);
+    for (int i = 0; i < nf; ++i) { noff[i] = (uint32_t)ft.n; put_string(&ft, F[i].name, 0); }
+    while (ft.n % 8) w8(&ft, 0);
+    size_t desc0 = ft.n;
+    ft.n += (size_t)nf * 58;   /* (the descriptors, filled in below) */
+    ptest_buf_write(&ft, "", 0);
+    if (ft.n > ft.cap) { ft.p = realloc(ft.p, ft.n); ft.cap = ft.n; }
+    memset(ft.p + desc0, 0, (size_t)nf * 58);
+    uint32_t D = data_at ? data_at : (uint32_t)((0x240 + ft.n + 15) & ~(size_t)15);
+    uint64_t at = D;
+    for (int i = 0; i < nf; ++i) {
+        unsigned char *e = ft.p + desc0 + 58 * (size_t)i;
+        put32(ft.p + 4 * (1 + i), (uint32_t)(desc0 + 58 * (size_t)i));
+        put32(e, noff[i]); put32(e + 4, 0); e[8] = (unsigned char)((F[i].mode ? 4 : 0) | (F[i].obf ? 2 : 0)); e[9] = 0;
+        put32(e + 10, (uint32_t)F[i].n); put32(e + 14, (uint32_t)st[i].n); put32(e + 38, (uint32_t)at);
+        at += st[i].n;
+    }
+    put32(ft.p, doff);
+    memset(v, 0, sizeof *v);
+    zeros(v, D);
+    unsigned char *p = v->p;
+    put32(p, 0x28635349); put32(p + 4, 0x01000004u); put32(p + 8, 0); put32(p + 12, 0x200); put32(p + 16, 0x30);
+    put32(p + 20, D); put32(p + 28, 0); put32(p + 32, (uint32_t)nf - 1);
+    unsigned char *cd = p + 0x200;
+    put32(cd + 0x0C, 0x40); put32(cd + 0x10, (uint32_t)ft.n); put32(cd + 0x14, (uint32_t)ft.n); put32(cd + 0x1C, 1); put32(cd + 0x28, (uint32_t)nf);
+    if (0x240 + ft.n <= D) memcpy(p + 0x240, ft.p, ft.n);
+    for (int i = 0; i < nf; ++i) { bw(v, st[i].p, st[i].n); free(st[i].p); }
+    free(st); free(noff); free(ft.p);
+}
+
+static int self_decode(const vg_plugin *Q, const ptest_buf *c, ptest_buf *content, ptest_buf *record, char *err)
+{
+    ptest_mem m;
+    vg_reader r = ptest_reader(&m, c->p, c->n);
+    vg_writer cw = ptest_writer(content), rw = ptest_writer(record);
+    return Q->decode(&r, &cw, &rw, err, 512);
+}
+
+static void self_headed(void)
+{
+    const vg_plugin *P2 = vg_plugin_find("ISCAB", 2);
+    CHECK(P2 != NULL && P2->nsides == 0 && P2->list && P2->decode && P2->encoder_open);
+    if (!P2) return;
+    const ofile F[5] = { { "big.txt", text_src, 100000, 1, 0 }, { "obf.bin", mix_src, 45000, 1, 1 }, { "stored.dat", rand_src, 5000, 0, 0 },
+                         { "one.txt", text_src + 7, 3000, 1, 0 }, { "chunks.txt", text_src + 99, 30000, 2, 0 } };
+    ptest_buf v;
+    self_volume(F, 5, 0, &v);
+    ptest_mem m;
+    vg_reader r = ptest_reader(&m, v.p, v.n);
+    CHECK(P2->recognise(&r) == 1);
+    listing l = { 0 };
+    l.order_ok = l.parents_ok = 1;
+    char err[512] = "";
+    CHECK(P2->list(&r, collect, &l, err, sizeof err) == VG_OK);
+    ptest_buf content = { 0 }, record = { 0 };
+    int ok = self_decode(P2, &v, &content, &record, err) == VG_OK;
+    CHECK(ok);
+    if (!ok) fprintf(stderr, "  self-headed: decode: %s\n", err);
+    for (int i = 0; ok && i < 5; ++i) check_member("self-headed", &l, &content, F[i].name, F[i].data, F[i].n);
+    CHECK(record.n >= 40 && memcmp(record.p + record.n - 40, "VGISCAB2", 8) == 0);
+    CHECK(record.n * 10 < v.n);   /* (every old chunk a zlib family unit: zlib's sync flush, then the END_FLUSH setting) */
+    fprintf(stderr, "  self-headed v5 volume: %zu bytes, content %zu, record %zu, %zu members\n", v.n, content.n, record.n, l.n);
+    if (ok) {
+        ptest_mem cm, rm;
+        vg_reader cr = ptest_reader(&cm, content.p, content.n), rr = ptest_reader(&rm, record.p, record.n);
+        CHECK(P2->encoded_size(&cr, &rr, err, sizeof err) == v.n);
+        void *e = P2->encoder_open(&cr, &rr, err, sizeof err);
+        CHECK(e != NULL);
+        if (e) {
+            unsigned char *out = malloc(v.n);
+            CHECK(P2->encode(e, 0, out, v.n, err, sizeof err) == VG_OK && memcmp(out, v.p, v.n) == 0);
+            for (int k = 0; k < 80; ++k) {
+                uint64_t at = rnd() % v.n;
+                size_t n = (size_t)(rnd() % 30000) + 1;
+                if (n > v.n - at) n = (size_t)(v.n - at);
+                CHECK(P2->encode(e, at, out, n, err, sizeof err) == VG_OK && memcmp(out, v.p + at, n) == 0);
+            }
+            P2->encoder_close(e);
+            free(out);
+        }
+    }
+    /* version 1, given the volume's own header as its side input, refuses the old-compression files */
+    {
+        ptest_buf c1 = { 0 }, r1 = { 0 };
+        ptest_mem cm, hm;
+        vg_reader cr = ptest_reader(&cm, v.p, v.n), side = ptest_reader(&hm, v.p, v.n);
+        vg_writer cw = ptest_writer(&c1), rw = ptest_writer(&r1);
+        CHECK(P->decode_sides(&cr, &side, &cw, &rw, err, sizeof err) == VG_ERR);
+        free(c1.p); free(r1.p);
+    }
+    /* a volume of 2-byte-length chunks only: version 2's record is version 1's (with the volume's header as its side) */
+    {
+        const ofile G[2] = { { "a.txt", text_src, 40000, 2, 0 }, { "b.dat", rand_src, 3000, 0, 0 } };
+        ptest_buf w, c1 = { 0 }, r1 = { 0 }, c2 = { 0 }, r2 = { 0 };
+        self_volume(G, 2, 0, &w);
+        CHECK(self_decode(P2, &w, &c2, &r2, err) == VG_OK);
+        ptest_mem cm, hm;
+        vg_reader cr = ptest_reader(&cm, w.p, w.n), side = ptest_reader(&hm, w.p, w.n);
+        vg_writer cw = ptest_writer(&c1), rw = ptest_writer(&r1);
+        CHECK(P->decode_sides(&cr, &side, &cw, &rw, err, sizeof err) == VG_OK);
+        CHECK(r1.n == r2.n && memcmp(r1.p, r2.p, r1.n) == 0 && c1.n == c2.n && memcmp(c1.p, c2.p, c1.n) == 0);
+        CHECK(r2.n >= 40 && memcmp(r2.p + r2.n - 40, "VGISCAB1", 8) == 0);
+        free(w.p); free(c1.p); free(r1.p); free(c2.p); free(r2.p);
+    }
+    /* refused: no descriptor inside the volume (not recognised); the last chunk's flush marker cut off; a file's data
+     * inside the header */
+    {
+        ptest_buf w = { 0 };
+        bw(&w, v.p, v.n);
+        put32(w.p + 12, 0);
+        ptest_mem mw; vg_reader rw_ = ptest_reader(&mw, w.p, w.n);
+        CHECK(P2->recognise(&rw_) == 0);
+        free(w.p);
+        const ofile H[1] = { { "x.txt", text_src, 25000, 1, 0 } };
+        self_volume(H, 1, 0, &w);
+        w.n -= 4;   /* (the marker of the last chunk; the descriptor still says the old size) */
+        ptest_buf c = { 0 }, rr = { 0 };
+        CHECK(self_decode(P2, &w, &c, &rr, err) == VG_ERR);
+        free(w.p); free(c.p); free(rr.p);
+        self_volume(H, 1, 0x210, &w);   /* (the data starts inside the descriptor: the table not even written) */
+        c.n = rr.n = 0;
+        CHECK(self_decode(P2, &w, &c, &rr, err) == VG_ERR);
+        free(w.p); free(c.p); free(rr.p);
+    }
+    /* changed bytes: refused or decoded, never a crash, and what decodes encodes back */
+    for (int round = 0; round < 300; ++round) {
+        ptest_buf w = { 0 }, c = { 0 }, rr = { 0 };
+        bw(&w, v.p, v.n);
+        int nch = 1 + (int)(rnd() % 4);
+        for (int k = 0; k < nch; ++k) w.p[rnd() % (round % 2 ? 0x400 : w.n)] ^= (unsigned char)(1 + rnd() % 255);
+        if (self_decode(P2, &w, &c, &rr, err) == VG_OK) {
+            ptest_mem cm, rm;
+            vg_reader cr = ptest_reader(&cm, c.p, c.n), rr2 = ptest_reader(&rm, rr.p, rr.n);
+            void *e = P2->encoder_open(&cr, &rr2, err, sizeof err);
+            CHECK(e != NULL);
+            if (e) { unsigned char *out = malloc(w.n); CHECK(P2->encode(e, 0, out, w.n, err, sizeof err) == VG_OK && memcmp(out, w.p, w.n) == 0); free(out); P2->encoder_close(e); }
+        }
+        free(w.p); free(c.p); free(rr.p);
+    }
+    free_listing(&l);
+    free(content.p); free(record.p); free(v.p);
+}
+
 int main(int argc, char **argv)
 {
     const char *tmp = getenv("TMPDIR");
@@ -1004,6 +1191,7 @@ int main(int argc, char **argv)
         basic_sets();
         split_sets();
         refusals();
+        self_headed();
         CHECK(TOT.family > 0 && TOT.model > 0);
         fuzz(getenv("ISCAB_FUZZ_ROUNDS") ? atoi(getenv("ISCAB_FUZZ_ROUNDS")) : 1500);
     }

@@ -67,6 +67,21 @@
  * Bounds: the header file at most ISC_MAX_HDR bytes, at most VG_MAX_MEMBERS files and ISC_MAX_VOLUMES volumes, a file's
  * declared size at most 1118 times its stored bytes plus 258 (more than deflate can make), paths at most VG_MAX_PATH
  * bytes; every chunk consumes at least three bytes, every count in a record is checked against the bytes it takes.
+ *
+ * VERSION 2 takes a volume that carries its own header (no side input): InstallShield 5's single-disc data1.cab, _sys1.cab
+ * and _user1.cab of 1997 (Shadow Warrior's CD), whose common header names a cabinet descriptor inside the volume itself
+ * (unshield reads such a set's data1.cab as its header when there is no data1.hdr). Its header is the volume's first
+ * bytes up to the end of its descriptor and of the file table the descriptor points at, read from the container on decode and from the content by the encoder: decode
+ * refuses a volume where a listed file's data starts before the descriptor's end (the content would not begin with
+ * those bytes). Such volumes also use InstallShield 5's OLD compression (unshield -O): a compressed file's data has no
+ * 2-byte chunk lengths; it is raw deflate chunks (10240 bytes of the file each), every one ended by a flush (an empty
+ * stored block: its LEN and NLEN 00 00 FF FF) and none finished, each inflating on its own (unshield splits them at the
+ * marker, skipping one whose next byte is odd). Version 2 takes a file whose data does not walk as 2-byte-length chunks
+ * as such: each chunk, its marker included, a unit of deflate.h over the chunk followed by 03 00 (as gzip.c reads an open
+ * member: the empty last block zlib adds when Z_FINISH follows a flush; the encoder never gives those two bytes), searched
+ * with the END_FLUSH settings too. In the index such a chunk's length is its unit's range (the chunk and the two bytes).
+ * A record with any such file ends "VGISCAB2" and keeps one more varint per compressed file (1: old compression, 0:
+ * 2-byte-length chunks); otherwise it is version 1's record exactly. Version 1 is unchanged (it refuses those files).
  */
 #include "deflate.h"
 #include "vgplugin.h"
@@ -91,6 +106,7 @@ enum { F_SPLIT = 1, F_OBFUSCATED = 2, F_COMPRESSED = 4, F_INVALID = 8 };
 enum { LINK_PREV = 1 };
 
 static const unsigned char MAGIC[8] = { 'V', 'G', 'I', 'S', 'C', 'A', 'B', '1' };
+static const unsigned char MAGIC2[8] = { 'V', 'G', 'I', 'S', 'C', 'A', 'B', '2' };   /* (version 2) with one-stream files */
 
 static int seterr(char *err, size_t errlen, const char *fmt, ...)
 {
@@ -881,10 +897,12 @@ static int addto(uint64_t *v, uint64_t d, uint64_t lim) { if (*v > lim || d > li
  * used: its stream's bytes; cat: its inflated bytes' place in the content; rat, rn: its unit in the record. */
 typedef struct ichunk { uint64_t lat, cat, rat, rn, produced; uint32_t L, used; size_t cp0, ncp; } ichunk;
 /* a compressed file's chunks and what follows them */
-typedef struct ifc { size_t c0, nc; uint64_t base, tail_lat, tail_rat, tail_n; } ifc;
+typedef struct ifc { size_t c0, nc; uint64_t base, tail_lat, tail_rat, tail_n; int old; } ifc;   /* old: (version 2) one stream,
+                                                                                         no chunk lengths */
 
 typedef struct iindex {
     uint64_t Z, content_size, index_at, index_n;
+    int v2;                       /* (version 2) the record ends VGISCAB2: each compressed file says whether it is one stream */
     uint32_t nv;
     uint64_t *vB, *vC;
     ifc *fc;                      /* per compressed stream, in content order */
@@ -906,6 +924,7 @@ static void put_index(vbuf *b, const iindex *x)
     for (uint32_t j = 0; j < x->nfc; ++j) {
         const ifc *f = &x->fc[j];
         vb_v(b, f->nc); vb_v(b, f->base); vb_v(b, f->tail_n);
+        if (x->v2) vb_v(b, (uint64_t)f->old);
         for (size_t q = 0; q < f->nc; ++q) {
             const ichunk *c = &x->ch[f->c0 + q];
             vb_v(b, c->L); vb_v(b, c->L - c->used); vb_v(b, c->produced == f->base ? 0 : c->produced + 1); vb_v(b, c->rn); vb_v(b, c->ncp);
@@ -920,7 +939,7 @@ static void put_index(vbuf *b, const iindex *x)
         }
     }
     unsigned char t[ISC_TRAILER];
-    memcpy(t, MAGIC, 8);
+    memcpy(t, x->v2 ? MAGIC2 : MAGIC, 8);
     wr64(t + 8, x->Z); wr64(t + 16, x->content_size); wr64(t + 24, x->index_at); wr64(t + 32, b->n - start);
     vb_put(b, t, ISC_TRAILER);
 }
@@ -929,8 +948,9 @@ static int read_trailer(const vg_reader *record, iindex *x, char *err, size_t er
 {
     unsigned char t[ISC_TRAILER];
     memset(x, 0, sizeof *x);
-    if (record->size < ISC_TRAILER || rd(record, record->size - ISC_TRAILER, t, ISC_TRAILER) != VG_OK || memcmp(t, MAGIC, 8) != 0)
+    if (record->size < ISC_TRAILER || rd(record, record->size - ISC_TRAILER, t, ISC_TRAILER) != VG_OK || (memcmp(t, MAGIC, 8) != 0 && memcmp(t, MAGIC2, 8) != 0))
         return seterr(err, errlen, "the record is not an ISCAB 1 record");
+    x->v2 = t[7] == '2';
     x->Z = rd64(t + 8); x->content_size = rd64(t + 16); x->index_at = rd64(t + 24); x->index_n = rd64(t + 32);
     if (x->index_at > record->size - ISC_TRAILER || x->index_n != record->size - ISC_TRAILER - x->index_at)
         return seterr(err, errlen, "the record's index does not fit it");
@@ -980,13 +1000,14 @@ static int index_chunks(iindex *x, const islay *L, const unsigned char *b, size_
         ifc *f = &x->fc[j++];
         uint64_t nc, lat = 0, cat = S->content_at, made = 0;
         if (iv(b, n, i, &nc) || iv(b, n, i, &f->base) || iv(b, n, i, &f->tail_n) || nc > n / 5 + 1 - nch) return -1;
+        if (x->v2) { uint64_t o; if (iv(b, n, i, &o) || o > 1) return -1; f->old = (int)o; }
         f->c0 = nch;
         f->nc = (size_t)nc;
         for (uint64_t q = 0; q < nc; ++q) {
             ichunk *c = &x->ch[nch++];
             uint64_t L16, tail, pcode, rn, cps;
             if (iv(b, n, i, &L16) || iv(b, n, i, &tail) || iv(b, n, i, &pcode) || iv(b, n, i, &rn) || iv(b, n, i, &cps)) return -1;
-            if (L16 == 0 || L16 > 0xFFFF || tail >= L16 || cps == 1 || cps > n / 6 + 1 - ncp) return -1;
+            if (L16 < (f->old ? 3u : 1u) || L16 > (f->old ? UINT32_MAX : 0xFFFF) || tail >= L16 || cps == 1 || cps > n / 6 + 1 - ncp) return -1;
             c->L = (uint32_t)L16;
             c->used = (uint32_t)(L16 - tail);
             c->produced = pcode ? pcode - 1 : f->base;
@@ -994,7 +1015,7 @@ static int index_chunks(iindex *x, const islay *L, const unsigned char *b, size_
             c->cat = cat;
             c->rat = rat;
             c->rn = rn;
-            if (addto(&lat, 2 + L16, S->size) || addto(&made, c->produced, S->es) || rn < 1 + tail || addto(&rat, rn, x->index_at)) return -1;
+            if (addto(&lat, f->old ? L16 - 2 : 2 + L16, S->size) || addto(&made, c->produced, S->es) || rn < 1 + tail || addto(&rat, rn, x->index_at)) return -1;
             cat += c->produced;
             c->cp0 = ncp;
             c->ncp = (size_t)cps;
@@ -1161,7 +1182,7 @@ static int stream_plain(ienc *E, uint32_t s, uint64_t loff, unsigned char *o, si
             while (hi - lo > 1) { size_t m = (lo + hi) / 2; if (E->x.ch[f->c0 + m].lat <= loff) lo = m; else hi = m; }
             const size_t ci = f->c0 + lo;
             const ichunk *c = &E->x.ch[ci];
-            uint64_t rel = loff - c->lat;
+            uint64_t rel = loff - c->lat + (f->old ? 2 : 0);   /* (version 2: a stream with no length before it) */
             if (rel < 2) {
                 /* the chunk's length, little-endian */
                 unsigned char h[2] = { (unsigned char)c->L, (unsigned char)(c->L >> 8) };
@@ -1174,8 +1195,8 @@ static int stream_plain(ienc *E, uint32_t s, uint64_t loff, unsigned char *o, si
                     if (vgu_cursor_open(E->cur, E->content, E->record, &u, err, errlen) != VG_OK) return VG_ERR;
                     E->cur_chunk = ci;
                 }
-                uint64_t off = rel - 2;
-                k = c->L - off < n ? (size_t)(c->L - off) : n;
+                uint64_t off = rel - 2, lim = f->old ? c->L - 2 : c->L;   /* (a one-stream chunk: never the 03 00 after it) */
+                k = lim - off < n ? (size_t)(lim - off) : n;
                 if (vgu_cursor_read(E->cur, off, o, k, err, errlen) != VG_OK) { E->cur_chunk = SIZE_MAX; return VG_ERR; }
             }
         }
@@ -1375,8 +1396,74 @@ out:
     return ok;
 }
 
-static int iscab_decode_sides(const vg_reader *container, const vg_reader *sides, vg_writer *content, vg_writer *record,
-                              char *err, size_t errlen)
+/* (version 2) the bytes of a stream's data as a reader (deobfuscated), for a one-stream file's unit */
+typedef struct sdr { const dec *D; const islay *L; const isstream *S; uint64_t at, n; unsigned char *raw; size_t cap; } sdr;
+static const unsigned char FINAL_BLOCK[2] = { 0x03, 0x00 };   /* an empty last block with the fixed codes */
+/* chunk [at, at + n) of the stream's data, then 03 00: the open stream as a whole one (as gzip.c reads an open member) */
+static int sdr_read(void *ctx, uint64_t at, void *b, size_t n)
+{
+    sdr *r = ctx;
+    unsigned char *o = b;
+    if (at < r->n) {
+        size_t k = r->n - at < n ? (size_t)(r->n - at) : n;
+        if (k > r->cap) {
+            unsigned char *q = realloc(r->raw, k);
+            if (!q) return VG_ERR;
+            r->raw = q; r->cap = k;
+        }
+        if (read_data(r->D, r->L, r->S, r->at + at, o, r->raw, k) != VG_OK) return VG_ERR;
+        o += k; at += k; n -= k;
+    }
+    if (n) {
+        if (at - r->n + n > 2) return VG_ERR;
+        memcpy(o, FINAL_BLOCK + (at - r->n), n);
+    }
+    return VG_OK;
+}
+
+/* (version 2) the next chunk of InstallShield 5's old compression from pos: up to and with the next 00 00 FF FF (a flush's
+ * empty stored block), skipping one whose next byte is odd (a marker inside a block: unshield's rule). Its length, or 0
+ * when there is no marker. */
+static uint64_t old_chunk(const dec *D, const islay *L, const isstream *S, uint64_t pos, unsigned char *buf, unsigned char *raw, size_t bufn)
+{
+    uint32_t w = 0;
+    int have = 0;
+    for (uint64_t at = pos; at < S->size;) {
+        size_t k = S->size - at < bufn ? (size_t)(S->size - at) : bufn;
+        if (read_data(D, L, S, at, buf, raw, k) != VG_OK) return 0;
+        for (size_t i = 0; i < k; ++i) {
+            w = w << 8 | buf[i];
+            if (++have >= 4 && w == 0x0000FFFFu) {
+                const uint64_t end = at + i + 1;
+                unsigned char nx;
+                if (end < S->size && (read_data(D, L, S, end, &nx, raw, 1) != VG_OK || (nx & 1))) continue;
+                return end - pos;
+            }
+        }
+        at += k;
+    }
+    return 0;
+}
+
+/* (version 2) whether a compressed file's data walks as chunks: its 2-byte lengths, from its start, lead exactly to its
+ * end (or leave fewer than 3 bytes, as the chunk loop stops). -1: the data does not read */
+static int walks_as_chunks(const dec *D, const islay *L, const isstream *S, unsigned char *raw)
+{
+    uint64_t pos = 0;
+    int n = 0;
+    while (S->size - pos >= 3) {
+        unsigned char h2[2];
+        if (read_data(D, L, S, pos, h2, raw, 2) != VG_OK) return -1;
+        uint32_t len = rd16(h2);
+        if (len == 0 || len > S->size - pos - 2) return 0;
+        pos += 2 + (uint64_t)len;
+        n++;
+    }
+    return n > 0;
+}
+
+static int iscab_decode_v(const vg_reader *container, const vg_reader *sides, vg_writer *content, vg_writer *record,
+                          char *err, size_t errlen, int v2)
 {
     islay L;
     names N;
@@ -1391,13 +1478,16 @@ static int iscab_decode_sides(const vg_reader *container, const vg_reader *sides
     unsigned char *buf = malloc(BUFN), *raw = malloc(BUFN);
     /* (InstallShield's compressor was zlib 1.0's: its block truncation and its end of input, zfamily.h's engines 1 and 2) */
     vgz_search *zs = vgz_search_new_flags(VGZ_OLD_ZLIB);
+    /* (version 2) old compression's chunks, each an open stream ended by its flush: the END_FLUSH settings too (a search of
+     * its own, so that the chunked files' records stay version 1's) */
+    vgz_search *zs2 = v2 ? vgz_search_new_flags(VGZ_OLD_ZLIB | VGZ_END_FLUSH) : NULL;
     cplist cps = { 0 };
     chlist chs = { 0 };
     iindex x = { 0 };
     vbuf ix = { 0 };
     ienc back;
     int have_back = 0;
-    if (!buf || !raw || !zs) { seterr(err, errlen, "out of memory"); goto done; }
+    if (!buf || !raw || !zs || (v2 && !zs2)) { seterr(err, errlen, "out of memory"); goto done; }
     x.fc = calloc(L.ns ? L.ns : 1, sizeof *x.fc);
     if (!x.fc) { seterr(err, errlen, "out of memory"); goto done; }
     /* the gaps: every byte that is not a listed file's data, in order */
@@ -1429,7 +1519,40 @@ static int iscab_decode_sides(const vg_reader *container, const vg_reader *sides
         ifc *f = &x.fc[x.nfc++];
         f->c0 = chs.n;
         uint64_t pos = 0, made = 0;
-        while (made < S->es && S->size - pos >= 3) {
+        if (v2 && S->es && S->size) {
+            const int w = walks_as_chunks(&D, &L, S, raw);
+            if (w < 0) { seterr(err, errlen, "file %u's data does not read, or does not obfuscate back", S->file); goto done; }
+            if (!w) {
+                /* (version 2) InstallShield 5's old compression: chunks each ended by a flush (00 00 FF FF), never finished;
+                 * each chunk one unit, given 03 00 after it (vgz END_FLUSH: what zlib makes when Z_FINISH follows a flush) */
+                f->old = 1;
+                x.v2 = 1;
+                while (made < S->es && pos < S->size) {
+                    const uint64_t len = old_chunk(&D, &L, S, pos, buf, raw, BUFN);
+                    if (!len || len > UINT32_MAX - 2) { seterr(err, errlen, "file %u: no flush marker ends its data's chunk at byte %llu (old compression)", S->file, (unsigned long long)pos); goto done; }
+                    sdr sr = { &D, &L, S, pos, len, NULL, 0 };
+                    vg_reader cr = { &sr, len + 2, sdr_read };
+                    ichunk *c = ch_push(&chs);
+                    if (!c) { free(sr.raw); seterr(err, errlen, "out of memory"); goto done; }
+                    c->L = (uint32_t)(len + 2); c->lat = pos; c->cat = S->content_at + made; c->rat = D.recn; c->cp0 = cps.n;
+                    vgu_decode_args a = { &cr, 0, len + 2, S->es - made, NULL, 0, &cw, &rw, D.recn, cp_push, &cps, zs2, NULL, NULL };
+                    vgu_decode_result res;
+                    char why[512];
+                    int r = vgu_decode(&a, &res, why, sizeof why);
+                    free(sr.raw);
+                    if (r != VG_OK) { seterr(err, errlen, "file %u, its chunk at byte %llu (old compression): %s", S->file, (unsigned long long)pos, why); goto done; }
+                    c->used = (uint32_t)res.used;
+                    c->produced = res.produced;
+                    c->rn = res.record_end - c->rat;
+                    c->ncp = cps.n - c->cp0;
+                    if (c->ncp == 1) { cps.n = c->cp0; c->ncp = 0; }
+                    if (res.record_end != D.recn) { seterr(err, errlen, "a unit's record is not the size it says"); goto done; }
+                    made += res.produced;
+                    pos += len;
+                }
+            }
+        }
+        while (!f->old && made < S->es && S->size - pos >= 3) {
             unsigned char h2[2];
             if (read_data(&D, &L, S, pos, h2, raw, 2) != VG_OK) { seterr(err, errlen, "file %u's data does not read, or does not obfuscate back", S->file); goto done; }
             uint32_t len = rd16(h2);
@@ -1466,7 +1589,7 @@ static int iscab_decode_sides(const vg_reader *container, const vg_reader *sides
         }
         f->nc = chs.n - f->c0;
         f->base = f->nc ? chs.p[f->c0].produced : 0;
-        f->tail_lat = pos;
+        f->tail_lat = pos;   /* (a one-stream file: its data's end, the bytes after its stream kept by its unit) */
         f->tail_rat = D.recn;
         f->tail_n = S->size - pos;
         /* the bytes after the last chunk, as they are (deobfuscated: the encoder obfuscates them with the rest) */
@@ -1524,6 +1647,7 @@ done:
     free(buf);
     free(raw);
     vgz_search_free(zs);
+    vgz_search_free(zs2);
     free(cps.p);
     free(chs.p);
     free(ix.p);
@@ -1533,9 +1657,99 @@ done:
     return rc;
 }
 
+static int iscab_decode_sides(const vg_reader *container, const vg_reader *sides, vg_writer *content, vg_writer *record,
+                              char *err, size_t errlen)
+{
+    return iscab_decode_v(container, sides, content, record, err, errlen, 0);
+}
+
 const vg_plugin vg_plugin_iscab = {
     VG_PLUGIN_ABI, "ISCAB", 1,
     "InstallShield data volume(s) (versions 5 and 6+; side 1: data1.hdr): zlib chunks made again by zlib where they can be, else kept as tokens; obfuscated files deobfuscated",
     iscab_recognise, NULL, NULL, NULL, NULL, iscab_encode, iscab_encoder_close,
     1, iscab_list, iscab_decode_sides, iscab_encoded_size_sides, iscab_encoder_open_sides
+};
+
+/* ---- version 2: a volume with its own header ------------------------------------------------------------------------ */
+
+/* where the volume's own cabinet descriptor ends (the header version 2 reads), or 0 when it names none inside itself */
+static uint64_t own_header_end(const vg_reader *r)
+{
+    unsigned char h[20], d[0x18];
+    if (r->size < 60 || rd(r, 0, h, 20) != VG_OK || rd32(h) != ISC_SIG || !major_of(rd32(h + 4))) return 0;
+    const uint64_t cdo = rd32(h + 12), cds = rd32(h + 16);
+    if (cdo < 20 || cds < 0x30 || cdo + cds > r->size || rd(r, cdo, d, sizeof d) != VG_OK) return 0;
+    /* the descriptor, and the file table it points at (its two sizes: the directories and descriptors, as written) */
+    const uint64_t ft = cdo + rd32(d + 0x0C), fts = rd32(d + 0x10) > rd32(d + 0x14) ? rd32(d + 0x10) : rd32(d + 0x14);
+    const uint64_t end = max64(cdo + cds, ft + fts);
+    return end <= r->size && end <= ISC_MAX_HDR ? end : 0;
+}
+
+/* the first n bytes of a reader, as a reader of its own (the header file version 2 hands version 1's code) */
+typedef struct pfx { const vg_reader *r; } pfx;
+static int pfx_read(void *ctx, uint64_t at, void *b, size_t n) { const vg_reader *r = ((const pfx *)ctx)->r; return r->read(r->ctx, at, b, n); }
+
+static int iscab2_recognise(const vg_reader *c) { return iscab_recognise(c) && own_header_end(c) != 0; }
+
+static int iscab2_list(const vg_reader *container, vg_member_fn fn, void *user, char *err, size_t errlen)
+{
+    const uint64_t he = own_header_end(container);
+    if (!he) return seterr(err, errlen, "the volume names no cabinet descriptor inside itself");
+    pfx px = { container };
+    vg_reader side = { &px, he, pfx_read };
+    return iscab_list(container, &side, fn, user, err, errlen);
+}
+
+static int iscab2_decode(const vg_reader *container, vg_writer *content, vg_writer *record, char *err, size_t errlen)
+{
+    const uint64_t he = own_header_end(container);
+    if (!he) return seterr(err, errlen, "the volume names no cabinet descriptor inside itself");
+    pfx px = { container };
+    vg_reader side = { &px, he, pfx_read };
+    islay L;
+    if (lay_container(&L, container, &side, err, errlen) != VG_OK) return VG_ERR;
+    const int before = L.npc && L.pc[0].at < he;   /* (the pieces in container order) */
+    lay_free(&L);
+    if (before) return seterr(err, errlen, "a file's data starts inside the volume's own header: not read in version 2");
+    return iscab_decode_v(container, &side, content, record, err, errlen, 1);
+}
+
+typedef struct own { pfx px; vg_reader side; void *inner; } own;
+
+static void iscab2_encoder_close(void *h)
+{
+    own *o = h;
+    if (!o) return;
+    iscab_encoder_close(o->inner);
+    free(o);
+}
+
+static void *iscab2_encoder_open(const vg_reader *content, const vg_reader *record, char *err, size_t errlen)
+{
+    const uint64_t he = own_header_end(content);
+    if (!he) { seterr(err, errlen, "the content does not begin with a volume naming its own cabinet descriptor"); return NULL; }
+    own *o = calloc(1, sizeof *o);
+    if (!o) { seterr(err, errlen, "out of memory"); return NULL; }
+    o->px.r = content;
+    o->side.ctx = &o->px; o->side.size = he; o->side.read = pfx_read;
+    o->inner = iscab_encoder_open_sides(content, record, &o->side, err, errlen);
+    if (!o->inner) { free(o); return NULL; }
+    return o;
+}
+
+static int iscab2_encode(void *h, uint64_t at, void *buf, size_t n, char *err, size_t errlen)
+{
+    return iscab_encode(((own *)h)->inner, at, buf, n, err, errlen);
+}
+
+static uint64_t iscab2_encoded_size(const vg_reader *content, const vg_reader *record, char *err, size_t errlen)
+{
+    return iscab_encoded_size_sides(content, record, NULL, err, errlen);
+}
+
+const vg_plugin vg_plugin_iscab2 = {
+    VG_PLUGIN_ABI, "ISCAB", 2,
+    "InstallShield 5 data volume carrying its own header (single-disc data1.cab/_sys1.cab/_user1.cab, no data1.hdr): as version 1, the header read from the volume itself",
+    iscab2_recognise, iscab2_list, iscab2_decode, iscab2_encoded_size, iscab2_encoder_open, iscab2_encode, iscab2_encoder_close,
+    0, NULL, NULL, NULL, NULL   /* no side inputs: the volume holds its header */
 };

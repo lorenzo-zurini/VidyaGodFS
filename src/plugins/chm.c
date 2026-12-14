@@ -34,6 +34,16 @@
  * keeps what it has made (at most CHM_KEEP bytes; the oldest go first), starting over only when a part it dropped is
  * asked for again.
  *
+ * VERSION 2 decodes as version 1, and takes LZX with E8 translation too (the HTML Help 1.0 compiler of 1997 turned it on:
+ * NAM's Internet Explorer 4 help files). The header that starts every reset interval then names a translation size (all
+ * the intervals the same one); section 1 is the stream's bytes with the translation undone as libmspack undoes it (each
+ * frame on its own: every 0xE8 before the frame's last 10 bytes, its 32-bit operand an absolute target made relative
+ * again when it falls in [-position, size), the position counted from the INTERVAL's start, as the compressor counts it
+ * (it starts over at each reset), and only in an interval's first 32768 frames). The encoder translates the content's
+ * frames forward again (that direction is exactly the inverse: the 0xE8 bytes and the operands it skips are the same in
+ * both) and hands the compressor the translated window. The record then starts VGCHMRC2 and names the size after the
+ * variant; a CHM without the translation writes version 1's record (VGCHMRC1), so version 2 changes nothing it did.
+ *
  * Refused in version 1: LZX with E8 translation (never in a CHM: the readers' handling of it is not settled), control
  * data other than LZXC version 1 or 2, a window other than 2^15..2^21, a reset interval that is not whole frames, LZX
  * data that does not decode, and anything that does not encode back bit for bit. Directory entries whose names are not
@@ -65,6 +75,7 @@
 #define CHM_IO (1u << 20)                /* bytes copied at once */
 
 static const char REC_MAGIC[8] = { 'V', 'G', 'C', 'H', 'M', 'R', 'C', '1' };
+static const char REC_MAGIC2[8] = { 'V', 'G', 'C', 'H', 'M', 'R', 'C', '2' };   /* (version 2) with an E8 translation size */
 enum { IV_MADE = 0, IV_RAW = 1 };
 
 static const char N_CONTENT[] = "::DataSpace/Storage/MSCompressed/Content";
@@ -526,10 +537,39 @@ static const char *lzxd_tree(lzxd *d, br *b, uint8_t *lens, uint32_t n)
 
 /* What decoding a stream found: section 1's bytes (out, ulen and the zeros after it the last frame was filled with: pad),
  * and each interval's start in the stream (istart[0..nint], istart[nint] where the last one ends). */
-typedef struct lzxrun { uint8_t *out; uint64_t pad; uint64_t *istart; uint32_t nint; } lzxrun;
+typedef struct lzxrun { uint8_t *out; uint64_t pad; uint64_t *istart; uint32_t nint; uint32_t e8; } lzxrun;
+
+/* (version 2) E8 translation over one frame b[0, n) at position pos of its interval: undone (dir 0, as libmspack's lzxd
+ * undoes it) or done again (dir 1, its exact inverse). Every 0xE8 before the frame's last 10 bytes; its operand skipped. */
+static void chm_e8(uint8_t *b, uint32_t n, uint64_t pos, uint32_t size, int dir)
+{
+    if (n <= 10 || !size) return;
+    const int64_t F = size;
+    for (uint32_t i = 0; i < n - 10; i++) {
+        if (b[i] != 0xE8) continue;
+        const int64_t cur = (int64_t)pos + i, v = (int32_t)le32(b + i + 1);
+        int64_t w = v;
+        if (!dir) { if (v >= -cur && v < F) w = v >= 0 ? v - cur : v + F; }
+        else if (v >= -cur && v < F) w = v < F - cur ? v + cur : v - F;
+        const uint32_t u = (uint32_t)w;
+        b[i + 1] = (uint8_t)u; b[i + 2] = (uint8_t)(u >> 8); b[i + 3] = (uint8_t)(u >> 16); b[i + 4] = (uint8_t)(u >> 24);
+        i += 4;
+    }
+}
+
+/* every frame of section 1's bytes out[0, total) (intervals of I bytes), in the direction dir */
+static void chm_e8_all(uint8_t *out, uint64_t total, uint64_t I, uint32_t size, int dir)
+{
+    if (!size) return;
+    for (uint64_t fs = 0; fs < total; fs += CHM_FRAME) {
+        const uint64_t inpos = fs % I;
+        if (inpos / CHM_FRAME >= 32768) continue;
+        chm_e8(out + fs, (uint32_t)min64(CHM_FRAME, total - fs), inpos, size, dir);
+    }
+}
 
 /* the whole stream s[0, sn) */
-static const char *lzx_decode(const chm *c, const uint8_t *s, size_t sn, lzxrun *R)
+static const char *lzx_decode(const chm *c, const uint8_t *s, size_t sn, lzxrun *R, int e8ok)
 {
     lzxd *d = malloc(sizeof *d);
     const uint64_t I = (uint64_t)c->rframes * CHM_FRAME, ulen = c->ulen, ulenp = (ulen + CHM_FRAME - 1) / CHM_FRAME * CHM_FRAME;
@@ -556,7 +596,13 @@ static const char *lzx_decode(const chm *c, const uint8_t *s, size_t sn, lzxrun 
         uint64_t bremain = 0;
         uint32_t bsize = 0;
         br_at(&b, at);
-        if (br_get(&b, 1)) { why = "LZX with E8 translation (refused in version 1)"; break; }
+        if (br_get(&b, 1)) {
+            if (!e8ok) { why = "LZX with E8 translation (refused in version 1)"; break; }
+            const uint32_t hi = br_get(&b, 16), e8 = hi << 16 | br_get(&b, 16);
+            if (e8 == 0) { why = "LZX with E8 translation of size 0"; break; }   /* (the compressor writes no header bit then) */
+            if (k && e8 != R->e8) { why = "LZX with E8 translation of another size in a later interval"; break; }
+            R->e8 = e8;
+        } else if (R->e8) { why = "LZX with E8 translation in some intervals only"; break; }
         int done = 0;
         for (uint64_t fs = istart; fs < iend && !done && !why; fs += CHM_FRAME) {
             const uint64_t fend = fs + CHM_FRAME;
@@ -632,7 +678,7 @@ static const char *lzx_decode(const chm *c, const uint8_t *s, size_t sn, lzxrun 
         if (bremain) { why = "an LZX block across a reset"; break; }
         if (odd) { if (at >= sn) { why = "an LZX pad byte past the stream's end"; break; } at++; }
     }
-    if (!why) { R->istart[nint] = at; R->pad = o > ulen ? o - ulen : 0; }
+    if (!why) { R->istart[nint] = at; R->pad = o > ulen ? o - ulen : 0; chm_e8_all(out, o, I, R->e8, 0); }
     free(d);
     return why;
 }
@@ -642,7 +688,7 @@ static const char *lzx_decode(const chm *c, const uint8_t *s, size_t sn, lzxrun 
 
 typedef struct rec {
     uint64_t size, cat, clen, ulen, pad, tail, tail_at;
-    uint32_t wbits, rframes, second, variant, nint;
+    uint32_t wbits, rframes, second, variant, nint, e8;   /* e8: (version 2) the E8 translation size, or 0 */
     uint64_t *ilen, *istart, *raw_at;   /* per interval: its compressed length, start in the stream, its bytes in the record (raw) */
     uint8_t *kind;
 } rec;
@@ -651,9 +697,11 @@ static void rec_free(rec *R) { free(R->ilen); free(R->istart); free(R->raw_at); 
 
 static void rec_write(buf *o, const rec *R, const uint8_t *stream)
 {
-    buf_put(o, REC_MAGIC, 8);
+    buf_put(o, R->e8 ? REC_MAGIC2 : REC_MAGIC, 8);
     buf_v(o, R->size); buf_v(o, R->cat); buf_v(o, R->clen); buf_v(o, R->ulen); buf_v(o, R->wbits); buf_v(o, R->rframes);
-    buf_v(o, R->second); buf_v(o, R->variant); buf_v(o, R->pad); buf_v(o, R->nint);
+    buf_v(o, R->second); buf_v(o, R->variant);
+    if (R->e8) buf_v(o, R->e8);
+    buf_v(o, R->pad); buf_v(o, R->nint);
     for (uint32_t k = 0; k < R->nint; k++) { buf_v(o, R->ilen[k]); buf_u8(o, R->kind[k]); }
     buf_v(o, R->tail);
     for (uint32_t k = 0; k < R->nint; k++) if (R->kind[k] == IV_RAW) buf_put(o, stream + R->istart[k], (size_t)R->ilen[k]);
@@ -665,13 +713,16 @@ static int rec_parse(rec *R, const uint8_t *p, size_t n, uint64_t recsize, uint6
 {
     memset(R, 0, sizeof *R);
     cur c = { p, n, 0, 0 };
-    if (n < 8 || memcmp(p, REC_MAGIC, 8) != 0) return fail(err, errlen, "not a CHM record");
+    if (n < 8 || (memcmp(p, REC_MAGIC, 8) != 0 && memcmp(p, REC_MAGIC2, 8) != 0)) return fail(err, errlen, "not a CHM record");
+    const int has_e8 = p[7] == '2';
     c.i = 8;
     R->size = cur_v(&c); R->cat = cur_v(&c); R->clen = cur_v(&c); R->ulen = cur_v(&c);
-    const uint64_t wb = cur_v(&c), rf = cur_v(&c), sec = cur_v(&c), var = cur_v(&c);
+    const uint64_t wb = cur_v(&c), rf = cur_v(&c), sec = cur_v(&c), var = cur_v(&c), e8 = has_e8 ? cur_v(&c) : 0;
     R->pad = cur_v(&c);
     const uint64_t ni = cur_v(&c);
     if (c.bad) return fail(err, errlen, "a CHM record cut short");
+    if (has_e8 && (e8 == 0 || e8 > 0xFFFFFFFFu || R->clen == 0)) return fail(err, errlen, "a CHM record of another E8 translation");
+    R->e8 = (uint32_t)e8;
     if (R->cat > R->size || R->clen > R->size - R->cat) return fail(err, errlen, "a CHM record's stream past its CHM");
     if (R->ulen > R->size * 1024 + (64u << 20)) return fail(err, errlen, "a CHM record of a decompression bomb");
     if (content_size != R->size - R->clen + R->ulen) return fail(err, errlen, "a CHM record for content of another size");
@@ -755,7 +806,8 @@ static int gen_compress(gen *g, uint32_t k, char *err, size_t errlen)
         const uint64_t have = a < R->ulen ? min64(n, R->ulen - a) : 0;
         if (rread(g->content, s1 + a, g->in, (size_t)have)) return fail(err, errlen, "the content does not read");
         memset(g->in + have, 0, n - have);
-        if (LzxMakecabCompress(g->m, g->in, n, 0, 0, gen_sink, &g->iv) != LZXMK_OK) { g->dead = 1; g->iv.n = 0; break; }
+        if (R->e8 && (a - istart) / CHM_FRAME < 32768) chm_e8(g->in, n, a - istart, R->e8, 1);   /* (version 2) */
+        if (LzxMakecabCompress(g->m, g->in, n, R->e8, 0, gen_sink, &g->iv) != LZXMK_OK) { g->dead = 1; g->iv.n = 0; break; }
         a += n;
     }
     if (!g->dead && LzxMakecabFlush(g->m, gen_sink, &g->iv) != LZXMK_OK) { g->dead = 1; g->iv.n = 0; }
@@ -910,7 +962,7 @@ static int copy_out(const vg_reader *r, uint64_t at, uint64_t n, vg_writer *w, u
     return VG_OK;
 }
 
-static int chm_decode(const vg_reader *container, vg_writer *content, vg_writer *record, char *err, size_t errlen)
+static int chm_decode_v(const vg_reader *container, vg_writer *content, vg_writer *record, int e8ok, char *err, size_t errlen)
 {
     chm c;
     rec R;
@@ -926,7 +978,7 @@ static int chm_decode(const vg_reader *container, vg_writer *content, vg_writer 
         stream = malloc((size_t)c.clen);
         if (!stream) { fail(err, errlen, "out of memory"); goto out; }
         if (rread(container, c.cat, stream, (size_t)c.clen)) { fail(err, errlen, "the CHM does not read"); goto out; }
-        const char *why = lzx_decode(&c, stream, (size_t)c.clen, &L);
+        const char *why = lzx_decode(&c, stream, (size_t)c.clen, &L, e8ok);
         if (why) { fail(err, errlen, "%s", why); goto out; }
         R.wbits = c.wbits; R.rframes = c.rframes; R.second = CHM_SECOND_PARTITION; R.variant = LZXMK_VARIANT_ITSS;
         /* the zeros the last frame was filled with: up to its end, all zero, or the last interval is RAW (and no zeros) */
@@ -934,7 +986,7 @@ static int chm_decode(const vg_reader *container, vg_writer *content, vg_writer 
         for (uint64_t i = c.ulen; i < c.ulen + L.pad; i++) if (L.out[i]) lastok = 0;
         if (L.pad && (c.ulen + L.pad) % CHM_FRAME) lastok = 0;
         if (!lastok) L.pad = 0;
-        R.pad = L.pad; R.nint = L.nint;
+        R.pad = L.pad; R.nint = L.nint; R.e8 = L.e8;
         R.ilen = calloc(L.nint + 1u, sizeof *R.ilen); R.istart = calloc(L.nint + 1u, sizeof *R.istart);
         R.raw_at = calloc(L.nint + 1u, sizeof *R.raw_at); R.kind = calloc(L.nint + 1u, 1);
         if (!R.ilen || !R.istart || !R.raw_at || !R.kind) { fail(err, errlen, "out of memory"); goto out; }
@@ -996,6 +1048,16 @@ out:
     return rc;
 }
 
+static int chm_decode(const vg_reader *container, vg_writer *content, vg_writer *record, char *err, size_t errlen)
+{
+    return chm_decode_v(container, content, record, 0, err, errlen);
+}
+
+static int chm_decode2(const vg_reader *container, vg_writer *content, vg_writer *record, char *err, size_t errlen)
+{
+    return chm_decode_v(container, content, record, 1, err, errlen);
+}
+
 /* ------------------------------------------------------------------------------------------------------------------ */
 
 static int chm_recognise(const vg_reader *r)
@@ -1011,5 +1073,13 @@ const vg_plugin vg_plugin_chm = {
     VG_PLUGIN_ABI, "CHM", 1,
     "Microsoft Compiled HTML Help (ITSF): its files by name; the LZX section made again by the HTML Help compiler's own compressor (the LZX family's ITSS variant), where it can be",
     chm_recognise, chm_list, chm_decode, chm_encoded_size, chm_encoder_open, chm_encode, chm_encoder_close,
+    0, NULL, NULL, NULL, NULL   /* no side inputs */
+};
+
+const vg_plugin vg_plugin_chm2 = {
+    VG_PLUGIN_ABI, "CHM", 2,
+    "Microsoft Compiled HTML Help (ITSF): as version 1, and LZX with E8 translation (HTML Help 1.0's CHMs) undone into the "
+    "files, done again for the compressor",
+    chm_recognise, chm_list, chm_decode2, chm_encoded_size, chm_encoder_open, chm_encode, chm_encoder_close,
     0, NULL, NULL, NULL, NULL   /* no side inputs */
 };

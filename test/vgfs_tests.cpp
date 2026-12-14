@@ -11603,3 +11603,64 @@ TEST(xcom_picture_through_the_host) {
     NxCoded X = NxRound("UFOSPK", 1, F);
     CHECK(X.Ok && X.C == Pic && X.Ms.size() == 1 && NxFind(X.Ms, "image") && X.R.size() < 64);
 }
+
+// ==========================================================================
+// Plugins that refused real files, through the host (src/plugins: cab.c's version 6, xz.c's version 2; their own tests:
+// test/plugins/test_cab.c test_set, test_xz.c case_delta; chm.c 2 and iscab.c 2 in test_chm.c and test_iscab.c). A
+// cabinet in the middle of a set (NAM's IE4_n.CAB): its first folder continued from the cabinet before (kept, no
+// content), its second a stored folder whose last block is split into the next cabinet: CAB 6 lists only the file whole
+// in it and CodedSource makes it again bit for bit; CAB 5 refuses it. An xz file of delta then LZMA2 (shared-mime-info's
+// test file): XZ 2 decodes it to its bytes and CodedSource makes it again; XZ 1 refuses it.
+// ==========================================================================
+TEST(refused_formats_set_cabinet_and_delta_xz_through_the_host) {
+    auto U16 = [](std::vector<uint8_t> &B, uint32_t V) { B.push_back(uint8_t(V)); B.push_back(uint8_t(V >> 8)); };
+    auto U32 = [&](std::vector<uint8_t> &B, uint32_t V) { U16(B, V & 0xFFFF); U16(B, V >> 16); };
+    std::mt19937 Rn(614);
+    std::vector<uint8_t> Head(3000), Fresh(4000), Next(1000);
+    for (auto &C : Head) C = uint8_t(Rn()); for (size_t I = 0; I < Fresh.size(); ++I) Fresh[I] = uint8_t("fresh folder "[I % 13]); for (auto &C : Next) C = uint8_t(Rn());
+    struct Blk { const std::vector<uint8_t> *D; uint16_t Un; };
+    const std::vector<Blk> F0 = { { &Head, 3000 } }, F1 = { { &Fresh, 4000 }, { &Next, 0 } };
+    struct Fi { std::string N; uint16_t Folder; uint32_t Off, Size; };
+    const std::vector<Fi> Files = { { "head.bin", 0xFFFD, 5000, 3000 }, { "fresh.txt", 1, 0, 4000 }, { "next.bin", 0xFFFE, 4000, 6000 } };
+    const std::string Pn = "ie4_1.CAB", Pd = "Disk 1", Nn = "ie4_3.CAB", Nd = "Disk 3";
+    size_t Hdr = 36 + Pn.size() + 1 + Pd.size() + 1 + Nn.size() + 1 + Nd.size() + 1, Fsz = 0;
+    for (auto &F : Files) Fsz += 16 + F.N.size() + 1;
+    const size_t Dat = Hdr + 2 * 8 + Fsz, Total = Dat + 8 + 3000 + 8 + 4000 + 8 + 1000;
+    std::vector<uint8_t> C = { 'M', 'S', 'C', 'F' };
+    U32(C, 0); U32(C, uint32_t(Total)); U32(C, 0); U32(C, uint32_t(Hdr + 16)); U32(C, 0);
+    C.push_back(3); C.push_back(1); U16(C, 2); U16(C, uint32_t(Files.size())); U16(C, 3); U16(C, 77); U16(C, 1);
+    for (auto *S : { &Pn, &Pd, &Nn, &Nd }) { C.insert(C.end(), S->begin(), S->end()); C.push_back(0); }
+    U32(C, uint32_t(Dat)); U16(C, 1); U16(C, 0);
+    U32(C, uint32_t(Dat + 8 + 3000)); U16(C, 2); U16(C, 0);
+    for (auto &F : Files) { U32(C, F.Size); U32(C, F.Off); U16(C, F.Folder); U16(C, 0x2731); U16(C, 0x5B8E); U16(C, 0x20); C.insert(C.end(), F.N.begin(), F.N.end()); C.push_back(0); }
+    for (auto *Fo : { &F0, &F1 })
+        for (auto &B : *Fo) { U32(C, 0); U16(C, uint32_t(B.D->size())); U16(C, B.Un); C.insert(C.end(), B.D->begin(), B.D->end()); }
+    CHECK(C.size() == Total);
+    const vg_plugin *C5 = plugins::Find("CAB", 5);
+    CHECK(C5 != nullptr);
+    std::vector<plugins::Member> Ms; std::string Err;
+    MemByteSource CSrc(C);
+    if (C5) CHECK(!plugins::List(*C5, CSrc, Ms, Err));
+    NxCoded X = NxRound("CAB", 6, C);
+    CHECK(X.Ok && X.Ms.size() == 1 && NxFind(X.Ms, "fresh.txt") && !NxFind(X.Ms, "head.bin") && !NxFind(X.Ms, "next.bin"));
+    if (auto *M = NxFind(X.Ms, "fresh.txt")) CHECK(M->size == 4000);
+    CHECK(std::search(X.C.begin(), X.C.end(), Fresh.begin(), Fresh.end()) != X.C.end());
+    CHECK(std::search(X.C.begin(), X.C.end(), Head.begin(), Head.end()) == X.C.end());   // (kept in the record, not content)
+    // xz: delta (distance 2) then LZMA2 at preset 6
+    std::vector<uint8_t> S(200000);
+    int A = 0;
+    for (size_t I = 0; I + 1 < S.size(); I += 2) { A += int(Rn() % 21) - 10; S[I] = uint8_t(A); S[I + 1] = uint8_t(A >> 8); }
+    lzma_options_lzma O; lzma_lzma_preset(&O, 6);
+    lzma_options_delta Od{}; Od.type = LZMA_DELTA_TYPE_BYTE; Od.dist = 2;
+    lzma_filter Flt[3] = { { LZMA_FILTER_DELTA, &Od }, { LZMA_FILTER_LZMA2, &O }, { LZMA_VLI_UNKNOWN, nullptr } };
+    std::vector<uint8_t> Xz(S.size() + 65536);
+    size_t Xn = 0;
+    CHECK(lzma_stream_buffer_encode(Flt, LZMA_CHECK_CRC32, nullptr, S.data(), S.size(), Xz.data(), &Xn, Xz.size()) == LZMA_OK);
+    Xz.resize(Xn);
+    const vg_plugin *X1 = plugins::Find("XZ", 1);
+    MemByteSource XSrc(Xz);
+    Ms.clear();
+    if (X1) CHECK(!plugins::List(*X1, XSrc, Ms, Err));
+    NxCoded Y = NxRound("XZ", 2, Xz);
+    CHECK(Y.Ok && Y.C == S && Y.Ms.size() == 1 && NxFind(Y.Ms, "data") && Y.R.size() < 200);
+}
