@@ -111,6 +111,9 @@ static void case_not_pack(void)
     CHECK(ps_recognise(P, most, sizeof most) == 1);
     most[0] = 64;
     CHECK(ps_recognise(P, most, sizeof most) == 0);
+    const unsigned char empty63[] = { 63, 0xFF }, empty64[] = { 64, 0xFF };   /* (empty rows alone: 2016 and 2048 pixels) */
+    CHECK(ps_recognise(P, empty63, sizeof empty63) == 1);
+    CHECK(ps_recognise(P, empty64, sizeof empty64) == 0);
     unsigned char more[35] = { 63 };
     for (int k = 1; k < 32; ++k) more[k] = (unsigned char)k;           /* 63 rows and 31 pixels */
     more[32] = 0xFE; more[33] = 2; more[34] = 0xFF;                    /* then a run of 2: 2049 */
