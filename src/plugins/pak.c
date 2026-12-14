@@ -9,6 +9,7 @@
  *               an encoded entry's data holds its SHA-1, which the index does not, so it is kept in the record). A pak
  *               with only the path hash index (no full directory index) is refused: its paths are only hashes.
  *   IDPAK       id Software's PACK (Quake, Quake II, Half-Life): a 12-byte header, 64-byte directory entries.
+ *               Recognised only with at least one entry, each named and inside the file (id_plausible: 12-14).
  *   CHROMEPAK   Chromium's resource pack (grit), versions 4 and 5 (Paradox's pdx_browser, CEF): resources by id.
  *   TENTONSPAK  10tons' "PAK\0V11\0" (Crimsonland): a 16-byte header, the files, then an index of names at the end.
  *
@@ -834,6 +835,33 @@ static int popen_c(int fmt, const vg_reader *c, pak *a, char *err, size_t errlen
     return VG_OK;
 }
 
+/* IDPAK's magic is a common word: a Bethesda plugin's AI package record ("PACK", its data size, its flags: Skyrim's
+ * PACK records, ESP members, took the size for the directory's offset and flags of 0 for an empty directory, 12-14)
+ * passes the header's check alone. A PACK is recognised only with at least one directory entry, and each of its first
+ * ID_SNIFF entries a name (a first byte that is not NUL, no control byte before its NUL or the field's end) and its
+ * bytes inside the file (after the header, unless it has none). Recognition only: what IDPAK 1 lists, decodes and
+ * encodes is unchanged. */
+#define ID_SNIFF 1024u
+static int id_plausible(const vg_reader *c, const pak *a)
+{
+    uint64_t n = a->dr[1].n / 64;
+    if (n == 0) return 0;
+    if (n > ID_SNIFF) n = ID_SNIFF;
+    unsigned char *d = malloc((size_t)n * 64);
+    if (!d) return 0;
+    int ok = rd(c, a->dr[1].at, d, (size_t)n * 64) == VG_OK;
+    for (uint64_t i = 0; ok && i < n; ++i) {
+        const unsigned char *s = d + 64 * i;
+        if (s[0] == 0) ok = 0;
+        for (int k = 0; ok && k < 56 && s[k]; ++k)
+            if (s[k] < 0x20 || s[k] == 0x7F) ok = 0;
+        uint64_t at = rd32(s + 56), sz = rd32(s + 60);
+        if ((sz && at < 12) || at > a->size || sz > a->size - at) ok = 0;
+    }
+    free(d);
+    return ok;
+}
+
 static int recognise_fmt(int fmt, const vg_reader *c)
 {
     pak a;
@@ -848,6 +876,7 @@ static int recognise_fmt(int fmt, const vg_reader *c)
     }
     char e[8];
     int ok = locate(fmt, c, &a, e, sizeof e) == VG_OK;
+    if (ok && FMT_OF(fmt) == FMT_ID) ok = id_plausible(c, &a);
     return ok;
 }
 

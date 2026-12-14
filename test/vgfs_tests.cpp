@@ -4876,6 +4876,63 @@ TEST(esp_plugin_lists_records_and_codes_plugin_files_through_the_host) {
     CHECK(Got[0][RefrPath] != Got[1][RefrPath] && Got[1][RefrPath].substr(24) == Refr2);
 }
 
+// ==========================================================================
+// IDPAK leaves a Bethesda plugin's AI package records alone (12-14): Skyrim.esm's PACK records, members of ESP, begin
+// "PACK", their data's size and flags of 0, which IDPAK's header check took for a directory of no entries (the
+// converter reported 21 of them as undecoded id PAKs). Through the host: a master holding a PACK record lists it as
+// PACK/PACK_<FormID>; IDPAK does not recognise the member's bytes; a real-shaped id PACK of two files is still
+// recognised, listed and made again bit for bit.
+// ==========================================================================
+TEST(idpak_does_not_take_an_esp_pack_record_through_the_host) {
+    const vg_plugin *Esp = plugins::Find("ESP", 1), *Id = plugins::Find("IDPAK", 1);
+    CHECK(Esp != nullptr && Id != nullptr);
+    if (!Esp || !Id) return;
+    auto Reader = [](std::vector<uint8_t> &V) {
+        return vg_reader{ &V, V.size(), [](void *C, uint64_t At, void *Buf, size_t N) { std::memcpy(Buf, static_cast<std::vector<uint8_t> *>(C)->data() + At, N); return VG_OK; } };
+    };
+    std::string Pack = std::string("EDID\x1e\x00", 6) + "ccAARSSE001MaintenanceSandbox" + std::string(1, '\0');
+    Pack += std::string("PKDT\x0c\x00\x00\x04\x00\x00\x12\x00\x00\x00\x00\x00\x00\x00", 18);
+    for (int i = 0; i < 300; ++i) Pack += std::string("ANAM\x08\x00", 6) + "Sandbox" + char('0' + i % 10);
+    EspFile F;
+    F.Rec("TES4", 1, 0, std::string("HEDR\x0c\x00", 6) + std::string("\x9a\x99\xd9\x3f\x01\x00\x00\x00\x00\x08\x00\x00", 12));
+    const size_t G = F.Open(EspFile::L("PACK"), 0); F.Rec("PACK", 0, 0x050009C6, Pack); F.Close(G);
+    std::vector<plugins::Member> Ms; std::string Err;
+    CHECK(plugins::List(*Esp, *std::make_shared<MemByteSource>(F.B), Ms, Err));
+    std::vector<uint8_t> Content, Record;
+    CHECK(unityRoundTrip(*Esp, F.B, Content, Record));
+    std::vector<uint8_t> Rec;
+    for (auto &M : Ms)
+        if (M.path == "PACK/PACK_050009C6" && M.extents.size() == 1 && M.extents[0].at + M.extents[0].n <= Content.size())
+            Rec.assign(Content.begin() + long(M.extents[0].at), Content.begin() + long(M.extents[0].at + M.extents[0].n));
+    CHECK_EQ(Rec.size(), size_t(24) + Pack.size());
+    CHECK(Rec.size() > 24 && std::memcmp(Rec.data(), "PACK", 4) == 0);
+    vg_reader Rr = Reader(Rec);
+    CHECK(Id->recognise(&Rr) == 0);
+    std::vector<plugins::Member> Im;
+    CHECK(!plugins::List(*Id, *std::make_shared<MemByteSource>(Rec), Im, Err) || Im.empty());
+    //an id PACK of two files (Quake II's layout: the files, then 64-byte entries at the end)
+    std::vector<uint8_t> A = { 'P', 'A', 'C', 'K', 0, 0, 0, 0, 0, 0, 0, 0 };
+    const std::string D1(5000, 'q'), D2 = "// autoexec\nbind w +forward\n";
+    A.insert(A.end(), D1.begin(), D1.end()); A.insert(A.end(), D2.begin(), D2.end());
+    const uint32_t Dir = uint32_t(A.size());
+    for (auto [Name, At, N] : { std::tuple<const char *, uint32_t, uint32_t>{ "pics/colormap.pcx", 12, 5000 }, { "autoexec.cfg", 5012, uint32_t(D2.size()) } }) {
+        std::vector<uint8_t> E(64, 0);
+        std::memcpy(E.data(), Name, std::strlen(Name));
+        for (int i = 0; i < 4; ++i) { E[56 + i] = uint8_t(At >> (8 * i)); E[60 + i] = uint8_t(N >> (8 * i)); }
+        A.insert(A.end(), E.begin(), E.end());
+    }
+    for (int i = 0; i < 4; ++i) { A[4 + i] = uint8_t(Dir >> (8 * i)); A[8 + i] = uint8_t(128u >> (8 * i)); }
+    vg_reader Ar = Reader(A);
+    CHECK(Id->recognise(&Ar) == 1);
+    Im.clear();
+    CHECK(plugins::List(*Id, *std::make_shared<MemByteSource>(A), Im, Err));
+    size_t Files = 0;
+    for (auto &M : Im) if (M.kind == VG_FILE) ++Files;
+    CHECK_EQ(Files, size_t(2));
+    std::vector<uint8_t> C2, R2;
+    CHECK(unityRoundTrip(*Id, A, C2, R2));
+}
+
 
 
 // KEEP-subtree durability: MODIFYING a file that exists only in a LOWER layer, under an rw-passthrough

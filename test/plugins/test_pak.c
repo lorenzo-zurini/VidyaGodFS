@@ -814,7 +814,74 @@ static void case_idpak(void)
     CHECK(s.ok && s.gapk == 1 && s.bodies == 4 && s.kinds[0] == 2);
     fprintf(stderr, "  idpak: %zu bytes, record %zu\n", A.n, record.n);
     free_listing(&l);
-    free(content.p); free(record.p); free(A.p);
+    free(content.p); free(record.p);
+
+    /* recognition (12-14): the archive above with one thing wrong in its directory is not a PACK */
+    size_t e0 = dir, e3 = dir + 3 * 64;
+    struct { size_t at; unsigned char v; int ok; const char *what; } flips[] = {
+        { e0, 0, 0, "the first entry has no name" },
+        { e3, 0, 0, "the last entry has no name" },
+        { e0 + 4, 0x07, 0, "a control byte in a name" },
+        { e3 + 10, 0x7F, 0, "DEL in a name" },
+        { e0 + 4, 0xE9, 1, "a Windows-1252 byte in a name" },
+        { e0 + 59, 0x01, 0, "a file's offset past the end" },
+        { e3 + 63, 0x01, 0, "a file's size past the end" },
+    };
+    for (size_t i = 0; i < sizeof flips / sizeof *flips; ++i) {
+        unsigned char keep = A.p[flips[i].at];
+        A.p[flips[i].at] = flips[i].v;
+        r = ptest_reader(&m, A.p, A.n);
+        int got = P->recognise(&r);
+        if (got != flips[i].ok) fprintf(stderr, "  idpak recognise: %s: %d\n", flips[i].what, got);
+        CHECK(got == flips[i].ok);
+        A.p[flips[i].at] = keep;
+    }
+    /* a file before the header's end: refused with bytes, accepted with none (an empty file's offset says nothing) */
+    unsigned char keep8[8];
+    memcpy(keep8, A.p + e0 + 56, 8);
+    memset(A.p + e0 + 56, 0, 8); A.p[e0 + 56] = 4; A.p[e0 + 60] = 8;
+    r = ptest_reader(&m, A.p, A.n);
+    CHECK(P->recognise(&r) == 0);
+    memset(A.p + e0 + 56, 0, 8);
+    r = ptest_reader(&m, A.p, A.n);
+    CHECK(P->recognise(&r) == 1);
+    memcpy(A.p + e0 + 56, keep8, 8);
+    /* a 56-byte name with no NUL (the field full) is still a name */
+    unsigned char keepn[56];
+    memcpy(keepn, A.p + e0, 56);
+    memset(A.p + e0, 'n', 56);
+    r = ptest_reader(&m, A.p, A.n);
+    CHECK(P->recognise(&r) == 1);
+    memcpy(A.p + e0, keepn, 56);
+    /* an empty directory: not a PACK (nothing to list), even a header alone */
+    for (int k = 0; k < 4; ++k) A.p[8 + k] = 0;
+    r = ptest_reader(&m, A.p, A.n);
+    CHECK(P->recognise(&r) == 0);
+    r = ptest_reader(&m, "PACK\x0c\0\0\0\0\0\0\0", 12);
+    CHECK(P->recognise(&r) == 0);
+    free(A.p);
+
+    /* A Bethesda plugin's AI package record (Skyrim.esm's PACK records, members of ESP): "PACK", its data's size, flags
+     * of 0, its form ID, then subrecords. The header's check alone takes it (the size for the directory's offset, the
+     * flags for an empty directory, 24 bytes from the offset to the end); recognition refuses it */
+    buf E = { 0 };
+    bput(&E, "PACK", 4); b32(&E, 0); b32(&E, 0); b32(&E, 0x050009C6u); b32(&E, 0); b32(&E, 0x2C);
+    const char *edid = "ccAARSSE001MaintenanceSandbox";
+    bput(&E, "EDID", 4); b8(&E, (unsigned)strlen(edid) + 1); b8(&E, 0); bput(&E, edid, strlen(edid) + 1);
+    bput(&E, "PKDT", 4); b8(&E, 12); b8(&E, 0); b32(&E, 0x400); b32(&E, 0x12); b32(&E, 0);
+    bput(&E, "PSDT", 4); b8(&E, 12); b8(&E, 0); bput(&E, MIXED, 12);
+    for (int s = 0; s < 40; ++s) { bput(&E, "ANAM", 4); b8(&E, 64); b8(&E, 0); bput(&E, TEXT + 64 * s, 64); }
+    uint32_t ds = (uint32_t)E.n - 24;
+    for (int k = 0; k < 4; ++k) E.p[4 + k] = (unsigned char)(ds >> (8 * k));
+    r = ptest_reader(&m, E.p, E.n);
+    CHECK(P->recognise(&r) == 0);
+    /* and every other PAK plugin leaves it alone too */
+    for (int i = 0; i < 4; ++i) {
+        static const char *pn[] = { "UEPAK", "CHROMEPAK", "TENTONSPAK", "UEPAK" };
+        const vg_plugin *Q = vg_plugin_find(pn[i], i == 3 ? 2 : 1);
+        CHECK(Q && Q->recognise(&r) == 0);
+    }
+    free(E.p);
 }
 
 static void case_tentons(void)
