@@ -9,6 +9,7 @@
  */
 #define _GNU_SOURCE
 #include "ptest.h"
+#include "zcrypt.h"
 #include "zfamily.h"
 
 #include <zlib.h>
@@ -126,8 +127,8 @@ static int enc_range(void *e, uint64_t at, unsigned char *out, size_t n)
 
 /* What a record's index says about its streams (either version's layout), read here only to report and to aim reads. */
 static uint64_t rd64t(const unsigned char *p) { uint64_t v = 0; for (int i = 7; i >= 0; --i) v = v << 8 | p[i]; return v; }
-typedef struct sinfo { uint64_t data_at, csize, rec_at, rec_n, cp_first, ncp; int kind; } sinfo;
-typedef struct rinfo { sinfo *s; uint64_t ns, ncp, deflated, family, family_csize, family_rec; uint64_t *obit; uint8_t *mode; } rinfo;
+typedef struct sinfo { uint64_t data_at, csize, rec_at, rec_n, cp_first, ncp, hdr; int kind, cipher; } sinfo;
+typedef struct rinfo { sinfo *s; uint64_t ns, ncp, deflated, family, family_csize, family_rec, encrypted, raw; uint64_t *obit; uint8_t *mode; } rinfo;
 static uint64_t cp_modes[3];
 
 static int gv(const unsigned char *p, size_t n, size_t *i, uint64_t *v)
@@ -162,20 +163,31 @@ static int read_rinfo(const ptest_buf *record, rinfo *ri)
         ri->ns = ns; ri->ncp = ncp;
         return 1;
     }
-    if (record->n >= 40 && (memcmp(record->p + record->n - 40, "VGZIPRC2", 8) == 0 || memcmp(record->p + record->n - 40, "VGZIPRC3", 8) == 0)) {
+    int v4 = record->n >= 40 && memcmp(record->p + record->n - 40, "VGZIPRC4", 8) == 0;
+    if (record->n >= 40 && (memcmp(record->p + record->n - 40, "VGZIPRC2", 8) == 0 || memcmp(record->p + record->n - 40, "VGZIPRC3", 8) == 0 || v4)) {
         const unsigned char *t = record->p + record->n - 40;
-        uint64_t at = rd64t(t + 24), n = rd64t(t + 32), ns, data_end = 0, rec_at = 0;
+        uint64_t at = rd64t(t + 24), n = rd64t(t + 32), ns, data_end = 0, rec_at = 0, nk = 0, kinds[256];
         if (at + n + 40 != record->n) return 0;
         const unsigned char *p = record->p + at;
         size_t i = 0;
+        if (v4) {   /* (ZIP 4) the keys first: their kinds are what is kept */
+            if (gv(p, n, &i, &nk) || nk > 255) return 0;
+            for (uint64_t k = 0; k < nk; ++k) { uint64_t len; if (gv(p, n, &i, &kinds[k]) || gv(p, n, &i, &len)) return 0; i += (size_t)len; }
+        }
         if (gv(p, n, &i, &ns)) return 0;
         ri->s = calloc(ns + 1, sizeof *ri->s); ri->obit = calloc(n / 6 + 1, 8); ri->mode = calloc(n / 6 + 1, 1);
         for (uint64_t k = 0; k < ns; ++k) {
             sinfo *S = &ri->s[k];
             uint64_t gap, usize, tail, ncp;
             if (gv(p, n, &i, &gap) || gv(p, n, &i, &S->csize) || gv(p, n, &i, &usize) || gv(p, n, &i, &tail) || gv(p, n, &i, &S->rec_n) || gv(p, n, &i, &ncp)) return 0;
+            uint64_t cipher = 0, seed = 0;
+            if (v4 && (gv(p, n, &i, &cipher) || cipher > nk || (cipher && gv(p, n, &i, &seed)))) return 0;
+            S->cipher = (int)cipher;
+            S->hdr = cipher && kinds[cipher - 1] == 1 ? 12 : 0;
             S->data_at = data_end + gap; S->rec_at = rec_at; S->cp_first = ri->ncp; S->ncp = ncp;
             S->kind = tail == S->csize ? 0 : S->rec_at < record->n ? record->p[S->rec_at] : 0;   /* (ZIP 3: a RAW stream, kind 0) */
+            if (cipher) ri->encrypted++;
+            if (!S->kind) ri->raw++;
             uint64_t ob = 0, d;
             for (uint64_t j = 0; j < ncp; ++j) {
                 if (gv(p, n, &i, &d)) return 0;
@@ -184,6 +196,10 @@ static int read_rinfo(const ptest_buf *record, rinfo *ri)
                 ri->mode[ri->ncp] = p[i] & 3; i += 2;
                 cp_modes[ri->mode[ri->ncp] % 3]++;
                 ri->ncp++;
+            }
+            if (cipher) {   /* (ZIP 4) its kept states, every 64 KiB after its header */
+                uint64_t payload = S->csize - S->hdr;
+                i += (size_t)((payload ? (payload - 1) / (64u << 10) : 0) * (kinds[cipher - 1] == 1 ? 12 : 4));
             }
             ri->deflated += S->csize;
             if (S->kind == 2) { ri->family++; ri->family_csize += S->csize; ri->family_rec += S->rec_n; }
@@ -238,9 +254,14 @@ static int round_trip(const char *label, const unsigned char *a, size_t n, ptest
         rinfo ri;
         int edge_ok = read_rinfo(record, &ri);
         for (uint64_t si = 0; si < ri.ns && edge_ok; ++si) {
-            uint64_t npos = ri.s[si].kind == 2 ? (ri.s[si].csize + VGZ_SEG - 1) / VGZ_SEG : ri.s[si].ncp;
+            uint64_t npos = ri.s[si].kind == 2 ? (ri.s[si].csize - ri.s[si].hdr + VGZ_SEG - 1) / VGZ_SEG : ri.s[si].ncp;
+            /* (ZIP 4) an encrypted stream: also every 64 KiB of it, where a kept state starts the cipher */
+            if (ri.s[si].cipher) npos += (ri.s[si].csize - ri.s[si].hdr) / (64u << 10) + 1;
             for (uint64_t k = 0; k < npos && edge_ok; ++k) {
-                uint64_t at = ri.s[si].data_at + (ri.s[si].kind == 2 ? k * VGZ_SEG : ri.obit[ri.s[si].cp_first + k] / 8);
+                uint64_t nfirst = ri.s[si].kind == 2 ? (ri.s[si].csize - ri.s[si].hdr + VGZ_SEG - 1) / VGZ_SEG : ri.s[si].ncp;
+                uint64_t at = ri.s[si].data_at + ri.s[si].hdr + (k >= nfirst ? (k - nfirst) * (64u << 10) :
+                              ri.s[si].kind == 2 ? k * VGZ_SEG : ri.obit[ri.s[si].cp_first + k] / 8);
+                if (at >= n) continue;
                 for (int fresh = 0; fresh < 2 && edge_ok; ++fresh) {
                     void *f = fresh ? P->encoder_open(&cr, &rr, err, sizeof err) : e;
                     uint64_t lo = at ? at - 1 : at;
@@ -387,6 +408,7 @@ typedef struct zspec {
     uint64_t cd_csize;                 /* nonzero: the directory's compressed size instead of n */
     int zip64;                         /* the directory gives both sizes and the offset in a zip64 field */
 } zspec;
+static const uint32_t *mk_crc;         /* (ZIP 4's cases) each entry's CRC-32 for both headers, or NULL: 0 */
 
 static void w16(ptest_buf *b, unsigned v) { unsigned char x[2] = { (unsigned char)v, (unsigned char)(v >> 8) }; ptest_buf_write(b, x, 2); }
 static void w32(ptest_buf *b, uint32_t v) { w16(b, v & 0xffff); w16(b, v >> 16); }
@@ -400,7 +422,7 @@ static ptest_buf mkzip(const zspec *e, int ne, uint32_t eocd_count_override, uin
         local[i] = (uint32_t)b.n;
         if (e[i].same_local_as >= 0) continue;
         w32(&b, 0x04034b50); w16(&b, 20); w16(&b, e[i].flags); w16(&b, e[i].method); w16(&b, 0); w16(&b, 0);
-        w32(&b, 0); w32(&b, (uint32_t)e[i].n); w32(&b, (uint32_t)e[i].usize); w16(&b, (unsigned)nl); w16(&b, 0);
+        w32(&b, mk_crc ? mk_crc[i] : 0); w32(&b, (uint32_t)e[i].n); w32(&b, (uint32_t)e[i].usize); w16(&b, (unsigned)nl); w16(&b, 0);
         ptest_buf_write(&b, e[i].name, nl);
         if (e[i].n) ptest_buf_write(&b, e[i].data, e[i].n);
     }
@@ -410,7 +432,7 @@ static ptest_buf mkzip(const zspec *e, int ne, uint32_t eocd_count_override, uin
         int li = e[i].same_local_as >= 0 ? e[i].same_local_as : i;
         uint64_t cs = e[i].cd_csize ? e[i].cd_csize : e[i].n;
         w32(&b, 0x02014b50); w16(&b, e[i].made_by ? e[i].made_by : 20); w16(&b, 20); w16(&b, e[i].flags); w16(&b, e[i].method);
-        w16(&b, 0); w16(&b, 0); w32(&b, 0); w32(&b, e[i].zip64 ? 0xFFFFFFFFu : (uint32_t)cs);
+        w16(&b, 0); w16(&b, 0); w32(&b, mk_crc ? mk_crc[i] : 0); w32(&b, e[i].zip64 ? 0xFFFFFFFFu : (uint32_t)cs);
         w32(&b, e[i].zip64 ? 0xFFFFFFFFu : (uint32_t)e[i].usize); w16(&b, (unsigned)nl); w16(&b, e[i].zip64 ? 28 : 0);
         w16(&b, 0); w16(&b, 0); w16(&b, 0);
         w32(&b, e[i].ext); w32(&b, e[i].zip64 ? 0xFFFFFFFFu : local[li]);
@@ -1227,6 +1249,297 @@ static void case_opaque3(void)
     free(z.p); free(zs.p); free(a.p); free(c.p); free(t);
 }
 
+
+/* ---- ZIP 4: members encrypted with a key their game ships to every copy --------------------------------------------- */
+
+/* the fuzz loop over an archive made here */
+static void fuzz_mem(const unsigned char *a, size_t n, const char *name)
+{
+    char path[2048];
+    snprintf(path, sizeof path, "%s/%s", dir, name);
+    FILE *f = fopen(path, "wb");
+    if (!f) { CHECK(0); return; }
+    fwrite(a, 1, n, f);
+    fclose(f);
+    fuzz(path, getenv("ZIP_FUZZ_ROUNDS") ? atoi(getenv("ZIP_FUZZ_ROUNDS")) / 10 : 200);
+}
+
+static const char SAVAGE_PW[] = "reiyt79fds87fdsHHfdsJK7fdddf89yvufi";
+static const unsigned char CRY2_KEY[68] = {
+    0xBE, 0xBA, 0xFE, 0xCA,
+    23, 50, 38, 42, 11, 52, 4, 41, 63, 3, 18, 8, 16, 22, 6, 48, 21, 19, 40, 61, 17, 9, 55, 14, 34, 36, 37, 0, 59, 51, 53, 47,
+    54, 56, 27, 7, 10, 29, 20, 33, 35, 44, 62, 13, 25, 58, 60, 15, 39, 28, 30, 5, 12, 43, 1, 45, 46, 24, 32, 26, 31, 49, 57, 2 };
+
+/* CryEngine 2's decryption as Crysis Warhead's CrySystem.dll runs it, written here apart from zcrypt.c: the archives
+ * below are encrypted with zcrypt.c, and this gives their streams back */
+static void cry2_reference_decrypt(uint32_t crc, unsigned char *buf, size_t n)
+{
+    uint32_t T[256];
+    for (uint32_t i = 0; i < 256; ++i) { uint32_t c = i; for (int k = 0; k < 8; ++k) c = c & 1 ? (c >> 1) ^ 0xEDB88320u : c >> 1; T[i] = c; }
+    uint32_t key = crc ^ 0xCAFEBABEu;
+    for (size_t pos = 0; pos < n; pos += 64) {
+        size_t len = n - pos > 64 ? 64 : n - pos;
+        unsigned sh = (key >> 16) & 0x3f;
+        unsigned char tmp[64];
+        for (size_t i = 0; i < len; ++i) { unsigned char c = buf[pos + i]; tmp[i] = (unsigned char)(c ^ (key & 0xff)); key = (key >> 8) ^ T[c]; }
+        if (len == 64) for (int j = 0; j < 64; ++j) buf[pos + j] = tmp[(CRY2_KEY[4 + j] + sh) & 63];
+        else memcpy(buf + pos, tmp, len);
+    }
+}
+
+/* a member's stream encrypted with zcrypt.c: CryEngine 2's (hdr NULL) or ZipCrypto's after the 12 header bytes given */
+static ptest_buf encrypt_stream(int kind, const unsigned char *key, size_t kn, uint32_t seed, const unsigned char *hdr,
+                                const unsigned char *d, size_t n)
+{
+    ptest_buf b = { 0 };
+    vgzc_state s;
+    unsigned char h[12];
+    if (kind == VGZC_ZIPCRYPTO) {
+        /* hdr: the header's 12 bytes as the archive holds them (encrypted: the writer's random bytes) */
+        vgzc_start(kind, key, kn, 0, hdr, &s, NULL);
+        memcpy(h, hdr, 12);
+        ptest_buf_write(&b, h, 12);
+    } else vgzc_start(kind, key, kn, seed, NULL, &s, NULL);
+    unsigned char *o = malloc(n ? n : 1);
+    vgzc_encrypt(kind, key, &s, d, o, n);
+    ptest_buf_write(&b, o, n);
+    free(o);
+    return b;
+}
+
+static uint32_t crc_of(const unsigned char *d, size_t n) { return (uint32_t)crc32(0, d, (uInt)n); }
+
+/* ZipCrypto: Info-ZIP's `zip -P` with Savage XR's password (flag bit 3: the check byte is the time's), with another
+ * password, stored, and crafted members whose check byte is the CRC's, whose check byte is wrong, and whose stream is
+ * damaged after a sound start (RAW) */
+static void case_zipcrypto4(void)
+{
+    const vg_plugin *Z3 = vg_plugin_find("ZIP", 3), *Z4 = vg_plugin_find("ZIP", 4), *keep = P;
+    CHECK(Z4 != NULL && Z4->version == 4);
+    if (!Z4 || !Z3) return;
+    uint32_t keepv = V;
+    V = 4;
+    char err[256] = "";
+    struct { const char *label, *cmd; int nenc; const char *encrypted, *plain; } tc[4] = {
+        { "zc savage", "zip -q -P '%s' zc.zip text.txt mixed.bin && zip -q zc.zip sub/dir/small.c", 2, NULL, "text.txt" },
+        { "zc stream", "sh -c 'zip -q -P \"$0\" - text.txt mixed.bin | cat > zc.zip' '%s'", 2, NULL, "mixed.bin" },
+        { "zc other", "zip -q -P 'not%s' zc.zip text.txt", 0, "text.txt.vgencrypted", NULL },
+        { "zc stored", "zip -q -0 -P '%s' zc.zip text.txt", 0, "text.txt.vgencrypted", NULL } };
+    for (int k = 0; k < 4; ++k) {
+        char cmd[1024], zpath[2048];
+        snprintf(cmd, sizeof cmd, tc[k].cmd, SAVAGE_PW);
+        snprintf(zpath, sizeof zpath, "%s/src/zc.zip", dir);
+        unlink(zpath);
+        if (sh("cd '%s/src' && %s", dir, cmd)) { CHECK(0); continue; }
+        ptest_buf a = readall(zpath), co, re;
+        sh("mv '%s' '%s/%s.zip'", zpath, dir, k == 0 ? "zc_savage" : k == 2 ? "zc_other" : "zc_x");
+        P = Z4;
+        if (round_trip(tc[k].label, a.p, a.n, &co, &re, 200)) {
+            rinfo ri;
+            CHECK(read_rinfo(&re, &ri) && ri.encrypted == (uint64_t)tc[k].nenc);
+            listing L;
+            CHECK(do_list(a.p, a.n, &L, err) == VG_OK && L.order_ok && L.parents_ok);
+            if (tc[k].plain) {
+                /* every member by its own name, its bytes its file's */
+                const char *names[3] = { "text.txt", "mixed.bin", k == 0 ? "sub/dir/small.c" : NULL };
+                for (int j = 0; j < 3 && names[j]; ++j) {
+                    char src[2048];
+                    snprintf(src, sizeof src, "%s/src/%s", dir, names[j]);
+                    ptest_buf f = readall(src);
+                    const lmember *m = find_member(&L, names[j]);
+                    /* (small.c, added without a password, is stored: a range of the archive) */
+                    const unsigned char *base = m && m->where == VG_IN_CONTENT ? co.p : a.p;
+                    size_t bn = m && m->where == VG_IN_CONTENT ? co.n : a.n;
+                    CHECK(m && m->kind == VG_FILE && m->size == f.n && (m->where == VG_IN_CONTENT || j == 2) && m->at + f.n <= bn &&
+                          !memcmp(base + m->at, f.p, f.n));
+                    free(f.p);
+                }
+                CHECK(!find_member(&L, "text.txt.vgencrypted") && !find_member(&L, "mixed.bin.vgencrypted"));
+            }
+            if (tc[k].encrypted) CHECK(find_member(&L, tc[k].encrypted) != NULL);
+            fprintf(stderr, "  ZIP 4 %s: %zu bytes, %llu encrypted streams, record %zu\n", tc[k].label, a.n, (unsigned long long)ri.encrypted, re.n);
+            free_listing(&L);
+            rinfo_free(&ri);
+            free(co.p); free(re.p);
+        }
+        /* version 3 keeps them as they are */
+        if (k < 2) {
+            P = Z3;
+            listing L;
+            CHECK(do_list(a.p, a.n, &L, err) == VG_OK && find_member(&L, "text.txt.vgencrypted") && find_member(&L, "mixed.bin.vgencrypted"));
+            free_listing(&L);
+        }
+        free(a.p);
+    }
+    /* crafted: the check byte is the CRC's (no flag bit 3); wrong; and a sound start but a damaged stream */
+    {
+        unsigned char *t = malloc(70000);
+        for (int i = 0; i < 70000; ++i) t[i] = (unsigned char)"savage newerth python "[i % 22] ^ (unsigned char)(i / 3001);
+        ptest_buf d = deflated(t, 70000);
+        uint32_t crc = crc_of(t, 70000);
+        unsigned char hdr[12];
+        for (int i = 0; i < 12; ++i) hdr[i] = (unsigned char)(i * 37 + 11);
+        /* a header whose last decrypted byte is the CRC's high byte: try last bytes until one decrypts to it */
+        vgzc_state s;
+        unsigned check = 0;
+        for (int v = 0; v < 256; ++v) {
+            hdr[11] = (unsigned char)v;
+            vgzc_start(VGZC_ZIPCRYPTO, (const unsigned char *)SAVAGE_PW, sizeof SAVAGE_PW - 1, 0, hdr, &s, &check);
+            if (check == crc >> 24) break;
+        }
+        CHECK(check == crc >> 24);
+        ptest_buf good = encrypt_stream(VGZC_ZIPCRYPTO, (const unsigned char *)SAVAGE_PW, sizeof SAVAGE_PW - 1, 0, hdr, d.p, d.n);
+        ptest_buf wrong = encrypt_stream(VGZC_ZIPCRYPTO, (const unsigned char *)SAVAGE_PW, sizeof SAVAGE_PW - 1, 0, hdr, d.p, d.n);
+        wrong.p[11] ^= 0x5A;                       /* the check byte no longer holds */
+        ptest_buf damaged = encrypt_stream(VGZC_ZIPCRYPTO, (const unsigned char *)SAVAGE_PW, sizeof SAVAGE_PW - 1, 0, hdr, d.p, d.n);
+        for (size_t i = damaged.n / 2; i < damaged.n / 2 + 40; ++i) damaged.p[i] ^= 0xA5;
+        zspec e[4] = { { "cl_newerth.py", 0, 8, 1, 0, 0, good.p, good.n, 70000, -1, 0, 0 },
+                       { "db_motd.txt", 0, 8, 1, 0, 0, wrong.p, wrong.n, 70000, -1, 0, 0 },
+                       { "sv_newerth.py", 0, 8, 1, 0, 0, damaged.p, damaged.n, 70000, -1, 0, 0 },
+                       { "plain.txt", 0, 0, 0, 0, 0, t, 1000, 1000, -1, 0, 0 } };
+        uint32_t crcs[4] = { crc, crc, crc, crc_of(t, 1000) };
+        mk_crc = crcs;
+        ptest_buf z = mkzip(e, 4, 0, 0), co, re;
+        mk_crc = NULL;
+        P = Z4;
+        if (round_trip("zc crafted", z.p, z.n, &co, &re, 100)) {
+            listing L;
+            CHECK(do_list(z.p, z.n, &L, err) == VG_OK);
+            const lmember *m = find_member(&L, "cl_newerth.py");
+            CHECK(m && m->size == 70000 && m->where == VG_IN_CONTENT && !memcmp(co.p + m->at, t, 70000));
+            CHECK(find_member(&L, "db_motd.txt.vgencrypted") != NULL);
+            m = find_member(&L, "sv_newerth.py");          /* RAW: listed, its stated size, its bytes kept */
+            CHECK(m && m->size == 70000 && m->where == VG_IN_CONTENT);
+            rinfo ri;
+            CHECK(read_rinfo(&re, &ri) && ri.encrypted == 1 && ri.raw == 1);
+            CHECK(re.n > damaged.n && memmem(re.p, re.n, damaged.p, damaged.n) != NULL);   /* the RAW stream whole, still encrypted */
+            rinfo_free(&ri);
+            free_listing(&L);
+            free(co.p); free(re.p);
+        }
+        fuzz_mem(z.p, z.n, "zc_crafted.zip");
+        free(z.p); free(good.p); free(wrong.p); free(damaged.p); free(d.p); free(t);
+    }
+    P = keep;
+    V = keepv;
+}
+
+/* CryEngine 2: method 6 members as Crysis Warhead's level.pak holds them (made by 2.0, flags 0, keyed by their CRC-32),
+ * among stored and deflated ones; one made by PKZIP 1 (its implode) and one whose CRC-32 is not its key */
+static ptest_buf cry2_archive(unsigned char **tp)
+{
+    unsigned char *t = malloc(400000);
+    for (int i = 0; i < 200000; ++i) t[i] = (unsigned char)"brush/solid10_{6d8680be}.cgf "[i % 29] ^ (unsigned char)(i / 1777);
+    for (int i = 200000; i < 400000; ++i) t[i] = (unsigned char)rnd();
+    struct { size_t at, n; } part[4] = { { 0, 50000 }, { 200000, 200000 }, { 1000, 20 }, { 60000, 3036 } };
+    ptest_buf enc[4], dfl[4];
+    uint32_t crc[4];
+    for (int k = 0; k < 4; ++k) {
+        dfl[k] = deflated(t + part[k].at, part[k].n);
+        crc[k] = crc_of(t + part[k].at, part[k].n);
+        enc[k] = encrypt_stream(VGZC_CRY2, CRY2_KEY, 68, crc[k], NULL, dfl[k].p, dfl[k].n);
+        /* the reference decryptor gives the stream back */
+        unsigned char *x = malloc(enc[k].n);
+        memcpy(x, enc[k].p, enc[k].n);
+        cry2_reference_decrypt(crc[k], x, enc[k].n);
+        CHECK(!memcmp(x, dfl[k].p, dfl[k].n) && memcmp(enc[k].p, dfl[k].p, dfl[k].n > 64 ? 64 : dfl[k].n));
+        free(x);
+    }
+    ptest_buf plain = deflated(t + 7000, 9000);
+    zspec e[8] = { { "brush/solid10.cgf", 0, 6, 0, 20, 0, enc[0].p, enc[0].n, 50000, -1, 0, 0 },
+                   { "terrain/cover.ctc", 0, 6, 0, 20, 0, enc[1].p, enc[1].n, 200000, -1, 0, 0 },
+                   { "tiny.xml", 0, 6, 0, 20, 0, enc[2].p, enc[2].n, 20, -1, 0, 0 },
+                   { "filelist.xml", 0, 0, 0, 20, 0, t + 3000, 4000, 4000, -1, 0, 0 },
+                   { "leveldata.xml", 0, 8, 0, 20, 0, plain.p, plain.n, 9000, -1, 0, 0 },
+                   { "brush/solid2.cgf", 0, 6, 0, 20, 0, enc[3].p, enc[3].n, 3036, -1, 0, 0 },
+                   { "pkzip1.dat", 0, 6, 0, 10, 0, enc[0].p, enc[0].n, 50000, -1, 0, 0 },        /* made by 1.0 */
+                   { "wrongkey.cgf", 0, 6, 0, 20, 0, enc[3].p, enc[3].n, 3036, -1, 0, 0 } };   /* its CRC-32 not its key */
+    uint32_t crcs[8] = { crc[0], crc[1], crc[2], crc_of(t + 3000, 4000), crc_of(t + 7000, 9000), crc[3], crc[0], crc[3] ^ 0x10000u };
+    mk_crc = crcs;
+    ptest_buf z = mkzip(e, 8, 0, 0);
+    mk_crc = NULL;
+    for (int k = 0; k < 4; ++k) { free(enc[k].p); free(dfl[k].p); }
+    free(plain.p);
+    *tp = t;
+    return z;
+}
+
+static void case_cry2_4(void)
+{
+    const vg_plugin *Z3 = vg_plugin_find("ZIP", 3), *Z4 = vg_plugin_find("ZIP", 4), *keep = P;
+    if (!Z4 || !Z3) { CHECK(0); return; }
+    uint32_t keepv = V;
+    V = 4;
+    unsigned char *t;
+    ptest_buf z = cry2_archive(&t), co, re;
+    char err[256] = "";
+    P = Z4;
+    if (round_trip("cry2", z.p, z.n, &co, &re, 300)) {
+        listing L;
+        CHECK(do_list(z.p, z.n, &L, err) == VG_OK && L.order_ok && L.parents_ok);
+        struct { const char *path; size_t at, n; } want[5] = { { "brush/solid10.cgf", 0, 50000 }, { "terrain/cover.ctc", 200000, 200000 },
+                                                               { "tiny.xml", 1000, 20 }, { "brush/solid2.cgf", 60000, 3036 },
+                                                               { "leveldata.xml", 7000, 9000 } };
+        for (int k = 0; k < 5; ++k) {
+            const lmember *m = find_member(&L, want[k].path);
+            CHECK(m && m->kind == VG_FILE && m->size == want[k].n && m->where == VG_IN_CONTENT && !memcmp(co.p + m->at, t + want[k].at, want[k].n));
+        }
+        CHECK(find_member(&L, "pkzip1.dat.vgencrypted") != NULL);
+        CHECK(find_member(&L, "wrongkey.cgf") || find_member(&L, "wrongkey.cgf.vgencrypted"));   /* RAW or kept */
+        rinfo ri;
+        CHECK(read_rinfo(&re, &ri) && ri.encrypted == 4);
+        fprintf(stderr, "  ZIP 4 cry2: %zu bytes, %llu encrypted streams, record %zu\n", z.n, (unsigned long long)ri.encrypted, re.n);
+        rinfo_free(&ri);
+        free_listing(&L);
+        /* the record's key is the one used: its constant changed, the encoder still opens but makes other bytes */
+        unsigned char *key = memmem(re.p, re.n, CRY2_KEY, 68);
+        CHECK(key != NULL);
+        if (key) {
+            ptest_mem cm, rm;
+            vg_reader cr = ptest_reader(&cm, co.p, co.n), rr = ptest_reader(&rm, re.p, re.n);
+            key[0] ^= 1;
+            void *e = P->encoder_open(&cr, &rr, err, sizeof err);
+            unsigned char *out = malloc(z.n);
+            CHECK(e && P->encode(e, 0, out, z.n, err, sizeof err) == VG_OK && memcmp(out, z.p, z.n) != 0);
+            if (e) P->encoder_close(e);
+            key[0] ^= 1;
+            /* a permutation that is none is refused */
+            uint8_t was = key[10];
+            key[10] = key[11];
+            e = P->encoder_open(&cr, &rr, err, sizeof err);
+            CHECK(e == NULL && strstr(err, "not consistent"));
+            if (e) P->encoder_close(e);
+            key[10] = was;
+            /* the other versions' encoders do not read a ZIP 4 record, nor ZIP 4's a ZIP 3 one */
+            e = Z3->encoder_open(&cr, &rr, err, sizeof err);
+            CHECK(e == NULL && strstr(err, "not a ZIP 2 or ZIP 3"));
+            if (e) Z3->encoder_close(e);
+            ptest_buf c3, r3;
+            P = Z3;
+            CHECK(do_decode(z.p, z.n, &c3, &r3, err) == VG_OK);
+            vg_reader cr3 = ptest_reader(&cm, c3.p, c3.n), rr3 = ptest_reader(&rm, r3.p, r3.n);
+            e = Z4->encoder_open(&cr3, &rr3, err, sizeof err);
+            CHECK(e == NULL && strstr(err, "not a ZIP 4"));
+            if (e) Z4->encoder_close(e);
+            free(c3.p); free(r3.p);
+            P = Z4;
+            free(out);
+        }
+        free(co.p); free(re.p);
+    }
+    /* version 3 keeps them as they are */
+    P = Z3;
+    listing L;
+    CHECK(do_list(z.p, z.n, &L, err) == VG_OK && find_member(&L, "brush/solid10.cgf.vgencrypted") && find_member(&L, "terrain/cover.ctc.vgencrypted"));
+    free_listing(&L);
+    /* hostile bytes over an archive of encrypted members and its record */
+    P = Z4;
+    fuzz_mem(z.p, z.n, "cry2.zip");
+    free(z.p); free(t);
+    P = keep;
+    V = keepv;
+}
+
 int main(int argc, char **argv)
 {
     const char *tmp = getenv("TMPDIR");
@@ -1234,7 +1547,8 @@ int main(int argc, char **argv)
     if (!mkdtemp(dir)) { perror(dir); return 2; }
     make_sources();
     fprintf(stderr, "zlib %s (the family was checked with %s)\n", zlibVersion(), VGZ_ZLIB_CHECKED);
-    for (V = 1; V <= 2 && !getenv("ZIP_ONLY_FAMILY"); ++V) {
+    /* (ZIP_ONLY_V4: version 4's cases alone, for mutation runs) */
+    for (V = 1; V <= 2 && !getenv("ZIP_ONLY_FAMILY") && !getenv("ZIP_ONLY_V4"); ++V) {
         P = vg_plugin_find("ZIP", V);
         CHECK(P != NULL && P->version == V);
         if (!P) return PTEST_DONE();
@@ -1245,15 +1559,35 @@ int main(int argc, char **argv)
     }
     V = 2;
     P = vg_plugin_find("ZIP", 2);
-    fprintf(stderr, "ZIP 2: the zlib family\n");
-    family_python();
-    family_cases();
-    family_refusals();
+    if (!getenv("ZIP_ONLY_V4")) {
+        fprintf(stderr, "ZIP 2: the zlib family\n");
+        family_python();
+        family_cases();
+        family_refusals();
+    }
     fprintf(stderr, "ZIP 3: raw streams\n");
     case_raw3();
     fprintf(stderr, "ZIP 3: members it cannot read\n");
     case_opaque3();
-    if (!getenv("ZIP_NO_BIG")) family_big();
+    fprintf(stderr, "ZIP 4: archives without encrypted members\n");
+    V = 4;
+    P = vg_plugin_find("ZIP", 4);
+    CHECK(P != NULL);
+    if (P) {
+        tool_archive("zip9", "zip -q -9 -r -y", 1, "");
+        tool_archive("7z", "7z a -tzip -mx9 -snl", 1, "");
+        tool_archive("python", "python3 -I -c 'import os,sys,zipfile; z=zipfile.ZipFile(sys.argv[1],\"w\",zipfile.ZIP_DEFLATED,compresslevel=6); "
+                     "[z.write(os.path.join(d,f)) for d,_,fs in sorted(os.walk(sys.argv[2])) for f in sorted(fs)]; z.close()'", -1, "");
+        case_recognition();
+        case_disk1();
+    }
+    fprintf(stderr, "ZIP 4: ZipCrypto (Savage XR)\n");
+    case_zipcrypto4();
+    fprintf(stderr, "ZIP 4: CryEngine 2's method 6 (Crysis Warhead)\n");
+    case_cry2_4();
+    V = 2;
+    P = vg_plugin_find("ZIP", 2);
+    if (!getenv("ZIP_NO_BIG") && !getenv("ZIP_ONLY_V4")) family_big();
     /* real archives under versions 1 and 2, or (ZIP_REAL_V=3) under version 3 only (archives 1 and 2 refuse) */
     const char *rv = getenv("ZIP_REAL_V");
     for (int i = 1; i < argc; ++i)

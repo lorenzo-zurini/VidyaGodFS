@@ -38,9 +38,33 @@
  * archive, VG_IN_CONTAINER, its compressed size), never a folder or a link. Its bytes stay in the content where they
  * are, so it costs the record nothing; no key is ever tried. Its record ends in "VGZIPRC3"; version 2's encoder reads
  * both.
+ *
+ * VERSION 4 decodes as version 3, and also DECRYPTS a member whose key a game ships to every copy (USER 2026-12-14: such
+ * a key is data, kept in the record), with the ciphers of zcrypt.h, its deflate stream then a unit as any other's:
+ *   - PKWARE's traditional encryption (flag bit 0 without bit 6) over a deflated member, when one of the passwords this
+ *     plugin knows (KNOWN_KEYS below) gives the header's check byte (the high byte of the local header's time with flag
+ *     bit 3, of the CRC-32 without it) and a first decrypted byte that can start a deflate block: Savage XR's
+ *     game/python/newerth.zip, opened by its game.dll with a password written in it.
+ *   - CryEngine 2's pak cipher: method 6 with none of flag bits 0, 1, 2 and 6 and a "version made by" of 2.0 or later
+ *     (PKZIP's own implode, method 6 too, was PKZIP 1's), keyed by the member's CRC-32 as its directory entry gives it,
+ *     when a key this plugin knows gives a first decrypted byte that can start a deflate block: Crysis Warhead's
+ *     level.pak (the key from its CrySystem.dll).
+ * Such a member is listed by its own path, its inflated bytes in the content as a deflated member's are; its stream's
+ * range (the 12-byte header included) is replaced by them. One whose stream does not then inflate to its stated size is
+ * RAW, as version 3 keeps a damaged stream (its bytes, still encrypted, kept whole). A member whose key the plugin does not
+ * know stays "<path>.vgencrypted" as in version 3.
+ *
+ * Version 4's RECORD is version 2's, each encrypted stream's unit followed by its tail (decrypted, as the stream's) and
+ * then its header as it is (ZipCrypto's 12 bytes: the writer's random bytes, never made again); its index (all varints)
+ * begins with the KEYS (their number; each one's kind, length and bytes: a ZipCrypto password, or CryEngine 2's constant
+ * and permutation), and each stream's six numbers are followed by its key (0: none, else 1 + its place in the keys) and,
+ * with a key, its seed (CryEngine 2: the CRC-32; ZipCrypto: 0); after its checkpoints come, with a key, the cipher's
+ * states every 64 KiB of the encrypted data after the header (zcrypt.h's bytes, the first at 64 KiB: the start is the
+ * key's), so an encoder starts anywhere. Its trailer is version 2's with "VGZIPRC4"; only version 4 reads it.
  */
 #include "deflate.h"
 #include "vgplugin.h"
+#include "zcrypt.h"
 #include "zfamily.h"
 
 #include <stdarg.h>
@@ -80,6 +104,8 @@ typedef struct zent {
     uint8_t dir;              /* 1: a folder, 2: the root (not listed) */
     uint8_t unixlink;
     uint8_t opaque;           /* version 3: a method this plugin does not read, or encrypted ("….vgencrypted") */
+    uint8_t cipher, key;      /* version 4: decrypted (zcrypt.h's kind, 0: not), with KNOWN_KEYS[key] */
+    uint32_t crc;             /* its directory entry's CRC-32 */
     char *path;               /* its final path, NUL-terminated */
     uint32_t plen;
 } zent;
@@ -87,13 +113,30 @@ typedef struct zent {
 typedef struct zstream {
     uint64_t data_at, csize, content_at, usize;
     uint64_t used, tail_at, cp_first, cp_count;   /* filled by decode, read back from the index */
+    uint8_t cipher, key;      /* (version 4) as its member's */
+    uint32_t seed;            /* (version 4) the cipher's seed: CryEngine 2's CRC-32 */
 } zstream;
+
+/* (version 4) The keys games ship to every copy, each found in the game's own code; decode tries them, the record keeps
+ * the one a member was encrypted with. */
+typedef struct known_key { int kind; const char *game; size_t n; const unsigned char *b; } known_key;
+static const unsigned char SAVAGE_XR[] = "reiyt79fds87fdsHHfdsJK7fdddf89yvufi";   /* game/game.dll: zip.read(name, it) */
+static const unsigned char CRYSIS_WARHEAD[68] = {   /* Bin32/CrySystem.dll (and Bin64's): its constant, then its permutation */
+    0xBE, 0xBA, 0xFE, 0xCA,
+    23, 50, 38, 42, 11, 52, 4, 41, 63, 3, 18, 8, 16, 22, 6, 48, 21, 19, 40, 61, 17, 9, 55, 14, 34, 36, 37, 0, 59, 51, 53, 47,
+    54, 56, 27, 7, 10, 29, 20, 33, 35, 44, 62, 13, 25, 58, 60, 15, 39, 28, 30, 5, 12, 43, 1, 45, 46, 24, 32, 26, 31, 49, 57, 2 };
+static const known_key KNOWN_KEYS[] = {
+    { VGZC_ZIPCRYPTO, "Savage: The Battle for Newerth (Savage XR)", sizeof SAVAGE_XR - 1, SAVAGE_XR },
+    { VGZC_CRY2, "Crysis Warhead", sizeof CRYSIS_WARHEAD, CRYSIS_WARHEAD },
+};
+#define NKNOWN (sizeof KNOWN_KEYS / sizeof KNOWN_KEYS[0])
 
 typedef struct achunk { struct achunk *next; size_t n, cap; char data[]; } achunk;
 
 typedef struct zarc {
     uint64_t size, n, ns, content_size, nfolders;
     int v3;                   /* version 3's reading: unread and encrypted members are OPAQUE */
+    int v4;                   /* version 4's: members whose key it knows are decrypted */
     zent *e;
     zstream *s;
     achunk *pool;
@@ -376,6 +419,36 @@ static int cmp_stream(const void *a, const void *b)
     return 0;
 }
 
+/* (version 4) Whether a member a key it knows decrypts: the cipher and the key on 1. Read from its first bytes only (the
+ * header's check byte, and the first decrypted byte: a deflate block's type is never 3). ltime: the local header's time. */
+static int find_key(cache *cc, zent *e, unsigned flags, unsigned made_by, unsigned ltime)
+{
+    unsigned char d[64], p[64];
+    int kind = 0;
+    size_t hdr = 0, n;
+    if (e->method == 8 && (flags & 0x41) == 0x01) kind = VGZC_ZIPCRYPTO;
+    else if (e->method == 6 && !(flags & 0x47) && (made_by & 0xff) >= 20) kind = VGZC_CRY2;
+    if (!kind) return 0;
+    hdr = vgzc_header(kind);
+    if (e->csize <= hdr || e->usize > (e->csize - hdr) * 1032 + 258) return 0;
+    n = kind == VGZC_CRY2 ? (e->csize < 64 ? (size_t)e->csize : 64) : hdr + 1;
+    if (cache_read(cc, e->data_at, d, n) != VG_OK) return 0;
+    for (size_t k = 0; k < NKNOWN; ++k) {
+        const known_key *K = &KNOWN_KEYS[k];
+        if (K->kind != kind) continue;
+        vgzc_state s;
+        unsigned check;
+        vgzc_start(kind, K->b, K->n, e->crc, d, &s, &check);
+        if (kind == VGZC_ZIPCRYPTO && check != ((flags & 8) ? (ltime >> 8) & 0xff : e->crc >> 24)) continue;
+        vgzc_decrypt(kind, K->b, &s, d + hdr, p, n - hdr);
+        if (((p[0] >> 1) & 3) == 3) continue;
+        e->cipher = (uint8_t)kind;
+        e->key = (uint8_t)k;
+        return 1;
+    }
+    return 0;
+}
+
 static int find_stream(const zarc *z, uint64_t data_at, uint64_t csize)
 {
     uint64_t lo = 0, hi = z->ns;
@@ -389,12 +462,13 @@ static int find_stream(const zarc *z, uint64_t data_at, uint64_t csize)
 /* Reads the central directory and every local header, and names every member. With taken set the names' table is
  * kept for list; decode passes NULL and drops it, but runs the names all the same, so that it refuses whatever list
  * refuses. */
-static int zparse(zarc *z, const vg_reader *r, htab *taken, int v3, char *err, size_t errlen)
+static int zparse(zarc *z, const vg_reader *r, htab *taken, int ver, char *err, size_t errlen)
 {
     unsigned char e22[22], b[64];
     uint64_t eocd;
     memset(z, 0, sizeof *z);
-    z->v3 = v3;
+    z->v3 = ver >= 3;
+    z->v4 = ver >= 4;
     z->size = r->size;
     if (!find_eocd(r, &eocd, e22)) { seterr(err, errlen, "zip: no end of central directory record ends the archive"); return VG_ERR; }
     uint64_t disk = rd16(e22 + 4), cddisk = rd16(e22 + 6), ndisk = rd16(e22 + 8), count = rd16(e22 + 10);
@@ -443,6 +517,7 @@ static int zparse(zarc *z, const vg_reader *r, htab *taken, int v3, char *err, s
         e->csize = rd32(b + 20);
         e->usize = rd32(b + 24);
         e->ext = rd32(b + 38);
+        e->crc = rd32(b + 16);
         e->stream = NONE;
         uint64_t local = rd32(b + 42);
         uint32_t edisk = rd16(b + 34);
@@ -482,17 +557,19 @@ static int zparse(zarc *z, const vg_reader *r, htab *taken, int v3, char *err, s
         if (e->data_at > r->size || e->csize > r->size - e->data_at) {
             seterr(err, errlen, "zip: member %llu's data runs past the archive", (unsigned long long)i); goto done;
         }
+        if (e->opaque && z->v4 && find_key(&cc, e, flags, e->made_by, rd16(b + 10))) e->opaque = 0;   /* (b: the local header) */
         if (!e->opaque && e->method == 0 && e->csize != e->usize) { seterr(err, errlen, "zip: stored member %llu has two different sizes", (unsigned long long)i); goto done; }
         if (!e->opaque && e->method == 8 && e->usize > e->csize * 1032 + 258) {
             seterr(err, errlen, "zip: member %llu declares more bytes than deflate can make from its data", (unsigned long long)i); goto done;
         }
         unsigned host = e->made_by >> 8, mode = (e->ext >> 16) & 0170000;
         int slash = nl && (nm[nl - 1] == '/' || nm[nl - 1] == '\\');
-        e->dir = !e->opaque && e->usize == 0 && (slash || (host == 3 && mode == 0040000));
-        e->unixlink = !e->opaque && !e->dir && host == 3 && mode == 0120000;
-        if (e->method == 8 && !e->opaque) {
+        e->dir = !e->opaque && !e->cipher && e->usize == 0 && (slash || (host == 3 && mode == 0040000));
+        e->unixlink = !e->opaque && !e->cipher && !e->dir && host == 3 && mode == 0120000;
+        if ((e->method == 8 || e->cipher) && !e->opaque) {
             zstream *s = &z->s[z->ns++];
             s->data_at = e->data_at; s->csize = e->csize; s->usize = e->usize;
+            s->cipher = e->cipher; s->key = e->key; s->seed = e->cipher == VGZC_CRY2 ? e->crc : 0;
         }
         pos += 46u + nl + xl + cl;
     }
@@ -502,6 +579,9 @@ static int zparse(zarc *z, const vg_reader *r, htab *taken, int v3, char *err, s
     for (uint64_t i = 0; i < z->ns; ++i) {
         if (k && z->s[i].data_at == z->s[k - 1].data_at && z->s[i].csize == z->s[k - 1].csize) {
             if (z->s[i].usize != z->s[k - 1].usize) { seterr(err, errlen, "zip: two members share a stream but not its size"); goto done; }
+            if (z->s[i].cipher != z->s[k - 1].cipher || z->s[i].key != z->s[k - 1].key || z->s[i].seed != z->s[k - 1].seed) {
+                seterr(err, errlen, "zip: two members share a stream but not its key"); goto done;
+            }
             continue;
         }
         if (k && z->s[i].data_at < z->s[k - 1].data_at + z->s[k - 1].csize) { seterr(err, errlen, "zip: deflated members overlap"); goto done; }
@@ -518,7 +598,7 @@ static int zparse(zarc *z, const vg_reader *r, htab *taken, int v3, char *err, s
     }
     z->content_size = csz;
     for (uint64_t i = 0; i < z->n; ++i)
-        if (z->e[i].method == 8 && !z->e[i].opaque) z->e[i].stream = (uint32_t)find_stream(z, z->e[i].data_at, z->e[i].csize);
+        if ((z->e[i].method == 8 || z->e[i].cipher) && !z->e[i].opaque) z->e[i].stream = (uint32_t)find_stream(z, z->e[i].data_at, z->e[i].csize);
     {
         htab own = { 0 }, *t = taken ? taken : &own;
         if (name_all(z, raw, rawn, flg, t, err, errlen) != VG_OK) goto done;
@@ -610,11 +690,11 @@ static int link_target(const vg_reader *r, const zent *e, char *t, char *err, si
     return 1;
 }
 
-static int zip_list_v(const vg_reader *c, vg_member_fn fn, void *user, int v3, char *err, size_t errlen)
+static int zip_list_v(const vg_reader *c, vg_member_fn fn, void *user, int ver, char *err, size_t errlen)
 {
     zarc z;
     htab taken = { 0 };
-    if (zparse(&z, c, &taken, v3, err, errlen) != VG_OK) return VG_ERR;
+    if (zparse(&z, c, &taken, ver, err, errlen) != VG_OK) return VG_ERR;
     int rc = VG_ERR;
     char *pbuf = malloc(VG_MAX_PATH + 1), *tbuf = malloc(VG_MAX_PATH + 1);
     uint64_t ni = 0, cap = z.nfolders + z.n;
@@ -646,7 +726,7 @@ static int zip_list_v(const vg_reader *c, vg_member_fn fn, void *user, int v3, c
                 m.kind = VG_FILE;
                 m.size = e->usize;
                 if (e->opaque) { m.size = e->csize; m.where = VG_IN_CONTAINER; x.at = e->data_at; }   /* as stored */
-                else if (e->method == 8) { m.where = VG_IN_CONTENT; x.at = z.s[e->stream].content_at; }
+                else if (e->method == 8 || e->cipher) { m.where = VG_IN_CONTENT; x.at = z.s[e->stream].content_at; }
                 else { m.where = VG_IN_CONTAINER; x.at = e->data_at; }
                 x.n = m.size;
                 if (x.n) { m.nextents = 1; m.extents = &x; }
@@ -673,7 +753,12 @@ static int zip_list(const vg_reader *c, vg_member_fn fn, void *user, char *err, 
 
 static int zip3_list(const vg_reader *c, vg_member_fn fn, void *user, char *err, size_t errlen)
 {
-    return zip_list_v(c, fn, user, 1, err, errlen);
+    return zip_list_v(c, fn, user, 3, err, errlen);
+}
+
+static int zip4_list(const vg_reader *c, vg_member_fn fn, void *user, char *err, size_t errlen)
+{
+    return zip_list_v(c, fn, user, 4, err, errlen);
 }
 
 /* ---- the index ---------------------------------------------------------------------------------------------------- */
@@ -1018,14 +1103,32 @@ const vg_plugin vg_plugin_zip = {
 #define TRAILER2 40
 static const unsigned char MAGIC2[8] = { 'V', 'G', 'Z', 'I', 'P', 'R', 'C', '2' };
 static const unsigned char MAGIC3[8] = { 'V', 'G', 'Z', 'I', 'P', 'R', 'C', '3' };
+static const unsigned char MAGIC4[8] = { 'V', 'G', 'Z', 'I', 'P', 'R', 'C', '4' };
+#define CIPHER_STEP (64u << 10)   /* (version 4) a cipher's state kept every this many encrypted bytes (whole blocks) */
+#define MAX_KEYS 255u
 
-typedef struct z2s { uint64_t data_at, csize, content_at, usize, tail, rec_at, rec_n, cp_first, cp_count; } z2s;
+typedef struct z2s {
+    uint64_t data_at, csize, content_at, usize, tail, rec_at, rec_n, cp_first, cp_count;
+    uint32_t cipher;           /* (version 4) 0, or 1 + its key's place in the record's keys */
+    uint32_t seed;
+    uint64_t hdr, cs_first;    /* its cipher's header bytes; its first kept state in the index's states */
+} z2s;
+typedef struct zkey { int kind; size_t n; const unsigned char *b; } zkey;
 typedef struct z2index {
     uint64_t container_size, content_size, ns, ncp, index_at, index_n;
-    int v3;                    /* a ZIP 3 record: a stream whose tail is its whole range is RAW (its bytes the record's) */
+    int v3;                    /* a ZIP 3 or 4 record: a stream whose tail is its whole range is RAW (its bytes the record's) */
+    int v4;                    /* a ZIP 4 record: keys, and streams encrypted with them */
     z2s *s;
     vgd_checkpoint *cp;
+    uint32_t nkeys;
+    zkey *keys;
+    unsigned char *keybytes;   /* the keys' bytes (owned) */
+    vgzc_state *cs;            /* every encrypted stream's kept states, in stream order */
+    uint64_t ncs;
 } z2index;
+
+/* (version 4) how many states an encrypted stream of `payload` bytes after its header keeps (at 64 KiB, 128 KiB, …) */
+static uint64_t cipher_states(uint64_t payload) { return payload ? (payload - 1) / CIPHER_STEP : 0; }
 
 typedef struct vbuf { unsigned char *p; size_t n, cap; int oom; } vbuf;
 static void vb_put(vbuf *b, const void *d, size_t n)
@@ -1051,39 +1154,59 @@ static void vb_v(vbuf *b, uint64_t v)
     vb_put(b, t, n);
 }
 
-static void put_index2(vbuf *b, const z2s *s, uint64_t ns, const vgd_checkpoint *cp, uint64_t container_size,
-                       uint64_t content_size, uint64_t index_at, int v3)
+/* the index of x's streams, checkpoints and (v4) keys and states; ver 2, 3 or 4 */
+static void put_index2(vbuf *b, const z2index *x, int ver)
 {
     size_t start = b->n;
-    vb_v(b, ns);
+    if (ver >= 4) {
+        vb_v(b, x->nkeys);
+        for (uint32_t k = 0; k < x->nkeys; ++k) { vb_v(b, (uint64_t)x->keys[k].kind); vb_v(b, x->keys[k].n); vb_put(b, x->keys[k].b, x->keys[k].n); }
+    }
+    vb_v(b, x->ns);
     uint64_t data_end = 0;
-    for (uint64_t i = 0; i < ns; ++i) {
-        vb_v(b, s[i].data_at - data_end); vb_v(b, s[i].csize); vb_v(b, s[i].usize); vb_v(b, s[i].tail);
-        vb_v(b, s[i].rec_n); vb_v(b, s[i].cp_count);
-        vgd_checkpoint prev = { 0, 0, (s[i].rec_at + 1) * 8, 0, 0, 0, 0 };
-        for (uint64_t k = 0; k < s[i].cp_count; ++k) {
-            const vgd_checkpoint *c = &cp[s[i].cp_first + k];
+    for (uint64_t i = 0; i < x->ns; ++i) {
+        const z2s *s = &x->s[i];
+        vb_v(b, s->data_at - data_end); vb_v(b, s->csize); vb_v(b, s->usize); vb_v(b, s->tail);
+        vb_v(b, s->rec_n); vb_v(b, s->cp_count);
+        if (ver >= 4) {
+            vb_v(b, s->cipher);
+            if (s->cipher) vb_v(b, s->seed);
+        }
+        vgd_checkpoint prev = { 0, 0, (s->rec_at + 1) * 8, 0, 0, 0, 0 };
+        for (uint64_t k = 0; k < s->cp_count; ++k) {
+            const vgd_checkpoint *c = &x->cp[s->cp_first + k];
             vb_v(b, c->obit - prev.obit); vb_v(b, c->cpos - prev.cpos); vb_v(b, c->rbit - prev.rbit);
             vb_v(b, c->mode == VGD_IN_DYNAMIC ? c->rbit - c->hbit : 0);
             vb_u8(b, (unsigned)(c->mode | c->final << 2)); vb_u8(b, c->partial);
             prev = *c;
         }
-        data_end = s[i].data_at + s[i].csize;
+        if (ver >= 4 && s->cipher) {
+            int kind = x->keys[s->cipher - 1].kind;
+            unsigned char st[12];
+            for (uint64_t k = 0; k < cipher_states(s->csize - s->hdr); ++k) {
+                vgzc_state_put(kind, &x->cs[s->cs_first + k], st);
+                vb_put(b, st, vgzc_state_bytes(kind));
+            }
+        }
+        data_end = s->data_at + s->csize;
     }
     unsigned char t[TRAILER2];
-    memcpy(t, v3 ? MAGIC3 : MAGIC2, 8);
-    wr64(t + 8, container_size); wr64(t + 16, content_size); wr64(t + 24, index_at); wr64(t + 32, b->n - start);
+    memcpy(t, ver >= 4 ? MAGIC4 : ver == 3 ? MAGIC3 : MAGIC2, 8);
+    wr64(t + 8, x->container_size); wr64(t + 16, x->content_size); wr64(t + 24, x->index_at); wr64(t + 32, b->n - start);
     vb_put(b, t, TRAILER2);
 }
 
-static int read_trailer2(const vg_reader *record, z2index *x, char *err, size_t errlen)
+/* want4: a ZIP 4 record is wanted (the encoder of version 4); else a ZIP 2 or ZIP 3 one */
+static int read_trailer2(const vg_reader *record, z2index *x, int want4, char *err, size_t errlen)
 {
     unsigned char t[TRAILER2];
     memset(x, 0, sizeof *x);
-    if (record->size < TRAILER2 || rd(record, record->size - TRAILER2, t, TRAILER2) != VG_OK || (memcmp(t, MAGIC2, 8) != 0 && memcmp(t, MAGIC3, 8) != 0)) {
-        seterr(err, errlen, "zip: the record is not a ZIP 2 or ZIP 3 record"); return VG_ERR;
-    }
-    x->v3 = memcmp(t, MAGIC3, 8) == 0;
+    int ok = record->size >= TRAILER2 && rd(record, record->size - TRAILER2, t, TRAILER2) == VG_OK;
+    if (want4) ok = ok && memcmp(t, MAGIC4, 8) == 0;
+    else ok = ok && (memcmp(t, MAGIC2, 8) == 0 || memcmp(t, MAGIC3, 8) == 0);
+    if (!ok) { seterr(err, errlen, want4 ? "zip: the record is not a ZIP 4 record" : "zip: the record is not a ZIP 2 or ZIP 3 record"); return VG_ERR; }
+    x->v3 = want4 || memcmp(t, MAGIC3, 8) == 0;
+    x->v4 = want4;
     x->container_size = rd64(t + 8); x->content_size = rd64(t + 16); x->index_at = rd64(t + 24); x->index_n = rd64(t + 32);
     if (x->index_at > record->size - TRAILER2 || x->index_n != record->size - TRAILER2 - x->index_at) {
         seterr(err, errlen, "zip: the record's index does not fit it"); return VG_ERR;
@@ -1107,46 +1230,78 @@ static int iv(const unsigned char *p, size_t n, size_t *i, uint64_t *v)
 /* v + d, when it stays at or below lim */
 static int addto(uint64_t *v, uint64_t d, uint64_t lim) { if (*v > lim || d > lim - *v) return -1; *v += d; return 0; }
 
-static void free_index2(z2index *x) { free(x->s); free(x->cp); x->s = NULL; x->cp = NULL; }
+static void free_index2(z2index *x)
+{
+    free(x->s); free(x->cp); free(x->keys); free(x->keybytes); free(x->cs);
+    x->s = NULL; x->cp = NULL; x->keys = NULL; x->keybytes = NULL; x->cs = NULL;
+}
 
 /* the index, every number checked against the others and the sizes before an encoder uses it */
-static int load_index2(const vg_reader *record, uint64_t content_size, z2index *x, char *err, size_t errlen)
+static int load_index2(const vg_reader *record, uint64_t content_size, int want4, z2index *x, char *err, size_t errlen)
 {
-    if (read_trailer2(record, x, err, errlen) != VG_OK) return VG_ERR;
+    if (read_trailer2(record, x, want4, err, errlen) != VG_OK) return VG_ERR;
     if (x->content_size != content_size) { seterr(err, errlen, "zip: the content is not the size its record says"); return VG_ERR; }
     unsigned char *b = malloc(x->index_n ? (size_t)x->index_n : 1);
     if (!b || rd(record, x->index_at, b, (size_t)x->index_n) != VG_OK) { free(b); seterr(err, errlen, "zip: the record's index does not read"); return VG_ERR; }
     size_t i = 0, n = (size_t)x->index_n;
     uint64_t ns;
-    int bad = iv(b, n, &i, &ns) || ns > x->container_size / 2 + 1;
-    /* a checkpoint takes at least 6 index bytes, a stream 6 */
+    int bad = 0;
+    if (x->v4) {
+        /* the keys: each takes at least 3 index bytes */
+        uint64_t nk;
+        bad = iv(b, n, &i, &nk) || nk > MAX_KEYS || nk > n / 3;
+        if (!bad) {
+            x->keys = calloc(nk ? (size_t)nk : 1, sizeof *x->keys);
+            x->keybytes = malloc(n ? n : 1);
+            if (!x->keys || !x->keybytes) { free(b); seterr(err, errlen, "zip: out of memory"); return VG_ERR; }
+            x->nkeys = (uint32_t)nk;
+        }
+        size_t kb = 0;
+        for (uint32_t k = 0; !bad && k < x->nkeys; ++k) {
+            uint64_t kind, len;
+            if (iv(b, n, &i, &kind) || iv(b, n, &i, &len) || len > VGZC_KEY_MAX || len > n - i ||
+                (kind != VGZC_ZIPCRYPTO && kind != VGZC_CRY2) || !vgzc_key_ok((int)kind, b + i, (size_t)len)) { bad = 1; break; }
+            memcpy(x->keybytes + kb, b + i, (size_t)len);
+            x->keys[k].kind = (int)kind; x->keys[k].n = (size_t)len; x->keys[k].b = x->keybytes + kb;
+            kb += (size_t)len; i += (size_t)len;
+        }
+    }
+    bad = bad || iv(b, n, &i, &ns) || ns > x->container_size / 2 + 1;
+    /* a checkpoint takes at least 6 index bytes, a stream 6, a kept state 4 */
     if (!bad) {
         x->s = calloc(ns ? (size_t)ns : 1, sizeof *x->s);
         x->cp = calloc(n / 6 + 1, sizeof *x->cp);
-        if (!x->s || !x->cp) { free(b); seterr(err, errlen, "zip: out of memory"); return VG_ERR; }
+        x->cs = x->v4 ? calloc(n / 4 + 1, sizeof *x->cs) : NULL;
+        if (!x->s || !x->cp || (x->v4 && !x->cs)) { free(b); seterr(err, errlen, "zip: out of memory"); return VG_ERR; }
         x->ns = ns;
     }
-    uint64_t data_end = 0, content_end = 0, rec_at = 0, cps = 0;
+    uint64_t data_end = 0, content_end = 0, rec_at = 0, cps = 0, css = 0;
     for (uint64_t k = 0; !bad && k < ns; ++k) {
         z2s *s = &x->s[k];
-        uint64_t gap, ncp;
+        uint64_t gap, ncp, cipher = 0, seed = 0;
         if (iv(b, n, &i, &gap) || iv(b, n, &i, &s->csize) || iv(b, n, &i, &s->usize) || iv(b, n, &i, &s->tail) ||
             iv(b, n, &i, &s->rec_n) || iv(b, n, &i, &ncp)) { bad = 1; break; }
+        if (x->v4 && (iv(b, n, &i, &cipher) || cipher > x->nkeys || (cipher && iv(b, n, &i, &seed)) || seed > UINT32_MAX)) { bad = 1; break; }
+        int kind = cipher ? x->keys[cipher - 1].kind : 0;
+        if (kind == VGZC_ZIPCRYPTO && seed) { bad = 1; break; }
+        s->cipher = (uint32_t)cipher; s->seed = (uint32_t)seed; s->hdr = kind ? vgzc_header(kind) : 0; s->cs_first = css;
         s->data_at = data_end;
         s->content_at = content_end;
         s->rec_at = rec_at;
         if (addto(&s->data_at, gap, x->container_size) || addto(&s->content_at, gap, x->content_size) ||
             s->csize > x->container_size - s->data_at || s->usize > x->content_size - s->content_at ||
             s->rec_n > x->index_at - rec_at || ncp > n / 6 + 1 - cps) { bad = 1; break; }
-        if (x->v3 && s->csize && s->tail == s->csize) {
+        if (x->v3 && !cipher && s->csize && s->tail == s->csize) {
             /* (ZIP 3) a RAW stream: its bytes end its record range (after any unit bytes its decode left), no checkpoints */
             if (s->rec_n < s->csize || ncp) { bad = 1; break; }
             s->cp_first = cps; s->cp_count = 0;
             data_end = s->data_at + s->csize; content_end = s->content_at + s->usize; rec_at += s->rec_n;
             continue;
         }
-        if (s->tail >= s->csize || s->rec_n < 1 + s->tail) { bad = 1; break; }
-        uint64_t used = s->csize - s->tail, body_end = rec_at + s->rec_n - s->tail;
+        /* (an encrypted stream's range is its header, then the encrypted unit's range: its record range the unit, then
+         * the tail, then the header) */
+        if (s->csize <= s->hdr || s->tail >= s->csize - s->hdr || s->rec_n < 1 + s->tail + s->hdr) { bad = 1; break; }
+        uint64_t used = s->csize - s->hdr - s->tail, body_end = rec_at + s->rec_n - s->hdr - s->tail;
         s->cp_first = cps;
         s->cp_count = ncp;
         vgd_checkpoint prev = { 0, 0, (rec_at + 1) * 8, 0, 0, 0, 0 };
@@ -1165,6 +1320,14 @@ static int load_index2(const vg_reader *record, uint64_t content_size, z2index *
                 (j == 0 && (dob || dcp || drb || c->mode != VGD_AT_BLOCK)) || (j > 0 && (dob == 0 || drb == 0))) { bad = 1; break; }
             prev = *c;
         }
+        if (bad) break;
+        if (cipher) {
+            uint64_t nst = cipher_states(s->csize - s->hdr);
+            size_t sb = vgzc_state_bytes(kind);
+            if (nst > (n - i) / sb) { bad = 1; break; }
+            for (uint64_t j = 0; j < nst; ++j, i += sb) vgzc_state_get(kind, b + i, &x->cs[css + j]);
+            css += nst;
+        }
         cps += ncp;
         data_end = s->data_at + s->csize;
         content_end = s->content_at + s->usize;
@@ -1172,6 +1335,7 @@ static int load_index2(const vg_reader *record, uint64_t content_size, z2index *
     }
     free(b);
     x->ncp = cps;
+    x->ncs = css;
     if (bad || i != n || rec_at != x->index_at || x->container_size - data_end != x->content_size - content_end) {
         seterr(err, errlen, "zip: the record's index is not consistent"); return VG_ERR;
     }
@@ -1204,10 +1368,94 @@ static int finish_raw_stream(const vg_reader *c, const zstream *s, capped *cap, 
     return VG_OK;
 }
 
-static int zip_decode_v(const vg_reader *c, vg_writer *content_out, vg_writer *record_out, int v3, char *err, size_t errlen)
+/* (ZIP 4) A reader of an encrypted stream's data after its header, decrypted: 64 KiB at a time, each from the state at
+ * its start (the states kept as they are reached: the ones the record keeps). Every piece is encrypted again from the
+ * same state and compared with the archive's bytes, so a member is decoded only when encryption makes it again. */
+typedef struct dreader {
+    const vg_reader *c;
+    uint64_t base, n;          /* the encrypted bytes are c's [base, base + n) */
+    int kind;
+    const unsigned char *key;
+    vgzc_state *st;            /* st[k]: the state at k * CIPHER_STEP, for k < nst */
+    uint64_t nst, capst;
+    unsigned char *win, *raw, *again;   /* a decrypted piece; its encrypted bytes; those made again */
+    uint64_t win_at;           /* the piece's start (UINT64_MAX: none) */
+    size_t win_n;
+    int bad;                   /* 1: encryption did not make a piece again; 2: out of memory */
+} dreader;
+
+static int dr_piece(dreader *d, uint64_t k)
+{
+    while (d->nst <= k) {
+        if (dr_piece(d, d->nst - 1) != VG_OK) return VG_ERR;   /* (each piece reached keeps the state after it) */
+    }
+    uint64_t at = k * CIPHER_STEP;
+    size_t len = d->n - at < CIPHER_STEP ? (size_t)(d->n - at) : CIPHER_STEP;
+    vgzc_state s = d->st[k], s2 = d->st[k];
+    if (rd(d->c, d->base + at, d->raw, len) != VG_OK) return VG_ERR;
+    vgzc_decrypt(d->kind, d->key, &s, d->raw, d->win, len);
+    vgzc_encrypt(d->kind, d->key, &s2, d->win, d->again, len);
+    if (memcmp(d->again, d->raw, len) != 0 || memcmp(&s, &s2, sizeof s) != 0) { d->bad = 1; return VG_ERR; }
+    d->win_at = at;
+    d->win_n = len;
+    if (k + 1 == d->nst && at + len < d->n) {
+        if (d->nst == d->capst) {
+            uint64_t cap = d->capst * 2;
+            vgzc_state *q = realloc(d->st, (size_t)cap * sizeof *q);
+            if (!q) { d->bad = 2; return VG_ERR; }
+            d->st = q;
+            d->capst = cap;
+        }
+        d->st[d->nst++] = s;
+    }
+    return VG_OK;
+}
+
+static int dr_read(void *ctx, uint64_t at, void *buf, size_t n)
+{
+    dreader *d = ctx;
+    unsigned char *o = buf;
+    if (at > d->n || n > d->n - at) return VG_ERR;
+    while (n) {
+        if (d->win_at == UINT64_MAX || at < d->win_at || at >= d->win_at + d->win_n)
+            if (dr_piece(d, at / CIPHER_STEP) != VG_OK) return VG_ERR;
+        size_t k = (size_t)(d->win_at + d->win_n - at) < n ? (size_t)(d->win_at + d->win_n - at) : n;
+        memcpy(o, d->win + (at - d->win_at), k);
+        o += k; at += k; n -= k;
+    }
+    return VG_OK;
+}
+
+static void dr_free(dreader *d) { free(d->st); free(d->win); free(d->raw); free(d->again); memset(d, 0, sizeof *d); }
+
+static int dr_open(dreader *d, const vg_reader *c, const zstream *s, int kind, const unsigned char *key, size_t keyn)
+{
+    unsigned char hdr[VGZC_ZIPCRYPTO_HEADER];
+    size_t h = vgzc_header(kind);
+    memset(d, 0, sizeof *d);
+    d->c = c; d->base = s->data_at + h; d->n = s->csize - h; d->kind = kind; d->key = key; d->win_at = UINT64_MAX;
+    d->capst = 16;
+    d->st = malloc(d->capst * sizeof *d->st);
+    d->win = malloc(CIPHER_STEP); d->raw = malloc(CIPHER_STEP); d->again = malloc(CIPHER_STEP);
+    if (!d->st || !d->win || !d->raw || !d->again || rd(c, s->data_at, hdr, h) != VG_OK) { d->bad = 2; return VG_ERR; }
+    vgzc_start(kind, key, keyn, s->seed, hdr, &d->st[0], NULL);
+    d->nst = 1;
+    return VG_OK;
+}
+
+/* (ZIP 4) every state the record keeps for a stream: decrypts on to its end (each piece checked as dr_read checks it) */
+static int dr_finish(dreader *d)
+{
+    uint64_t last = d->n ? (d->n - 1) / CIPHER_STEP : 0;
+    return d->n ? dr_piece(d, last) : VG_OK;
+}
+
+/* ver: 2, 3 or 4 */
+static int zip_decode_v(const vg_reader *c, vg_writer *content_out, vg_writer *record_out, int ver, char *err, size_t errlen)
 {
     zarc z;
-    if (zparse(&z, c, NULL, v3, err, errlen) != VG_OK) return VG_ERR;
+    if (zparse(&z, c, NULL, ver, err, errlen) != VG_OK) return VG_ERR;
+    int v3 = ver >= 3, v4 = ver >= 4;
     counted cc = { content_out, 0 }, rc_ = { record_out, 0 };
     vg_writer content_w = { &cc, counted_write }, record_w = { &rc_, counted_write };
     vg_writer *content = &content_w, *record = &record_w;
@@ -1218,7 +1466,12 @@ static int zip_decode_v(const vg_reader *c, vg_writer *content_out, vg_writer *r
     z2s *S = calloc(z.ns ? z.ns : 1, sizeof *S);
     vgz_search *zs = vgz_search_new();
     vbuf ix = { 0 };
-    z2index back = { 0 };
+    z2index back = { 0 }, x = { 0 };
+    zkey keys[NKNOWN];
+    int keyat[NKNOWN];          /* a known key's place in the record's keys, or -1 */
+    vgzc_state *cs = NULL;
+    uint64_t ncs = 0, capcs = 0;
+    for (size_t k = 0; k < NKNOWN; ++k) keyat[k] = -1;
     if (!buf || !S || !zs) { seterr(err, errlen, "zip: out of memory"); goto done; }
     uint64_t pos = 0, rec_at = 0;
     for (uint64_t i = 0; i < z.ns; ++i) {
@@ -1227,16 +1480,39 @@ static int zip_decode_v(const vg_reader *c, vg_writer *content_out, vg_writer *r
         S[i].data_at = s->data_at; S[i].csize = s->csize; S[i].content_at = s->content_at; S[i].usize = s->usize;
         S[i].rec_at = rec_at;
         S[i].cp_first = cps.n;
+        S[i].cs_first = ncs;
         capped cap = { content, s->usize };
         vg_writer capw = { &cap, capped_write };
+        /* (ZIP 4) an encrypted stream: its unit is made over its decrypted bytes */
+        dreader dr = { 0 };
+        vg_reader drr = { &dr, 0, dr_read };
+        const vg_reader *src = c;
+        uint64_t at = s->data_at, n = s->csize, hdr = 0;
+        if (v4 && s->cipher) {
+            const known_key *K = &KNOWN_KEYS[s->key];
+            if (dr_open(&dr, c, s, s->cipher, K->b, K->n) != VG_OK) { dr_free(&dr); seterr(err, errlen, "zip: out of memory"); goto done; }
+            drr.size = dr.n;
+            src = &drr; at = 0; n = dr.n; hdr = vgzc_header(s->cipher);
+        }
         /* (ZIP 3: a stream that runs past its stated size runs on a little, so the content gets its first bytes) */
-        vgu_decode_args a = { c, s->data_at, s->csize, v3 ? s->usize + (1u << 20) : s->usize, NULL, 0, v3 ? &capw : content, record, rec_at,
+        vgu_decode_args a = { src, at, n, v3 ? s->usize + (1u << 20) : s->usize, NULL, 0, v3 ? &capw : content, record, rec_at,
                               cp_push, &cps, zs, NULL, NULL };
         vgu_decode_result res;
         char why[512];
-        int dr = vgu_decode(&a, &res, why, sizeof why);
-        if (v3 && s->csize && (dr != VG_OK || res.produced != s->usize)) {
-            /* (ZIP 3) RAW: found by this same inflate */
+        int dr_ok = 1;
+        int dres = vgu_decode(&a, &res, why, sizeof why);
+        if (v4 && s->cipher && dres == VG_OK && res.produced == s->usize) dr_ok = dr_finish(&dr) == VG_OK;
+        if (dr.bad) {
+            int why_bad = dr.bad;
+            dr_free(&dr);
+            seterr(err, errlen, why_bad == 2 ? "zip: out of memory" : "zip: the encrypted stream at byte %llu is not made again by encryption",
+                   (unsigned long long)s->data_at);
+            goto done;
+        }
+        if (!dr_ok) { dr_free(&dr); seterr(err, errlen, "zip: the encrypted stream at byte %llu does not read", (unsigned long long)s->data_at); goto done; }
+        if (v3 && s->csize && (dres != VG_OK || res.produced != s->usize)) {
+            /* (ZIP 3) RAW: found by this same inflate (ZIP 4: an encrypted one's bytes kept as they are, still encrypted) */
+            dr_free(&dr);
             cps.n = S[i].cp_first;
             if (finish_raw_stream(c, s, &cap, record, buf, bufn, err, errlen) != VG_OK) goto done;
             S[i].tail = s->csize; S[i].rec_n = rc_.n - rec_at; S[i].cp_count = 0;
@@ -1244,7 +1520,7 @@ static int zip_decode_v(const vg_reader *c, vg_writer *content_out, vg_writer *r
             pos = s->data_at + s->csize;
             continue;
         }
-        if (dr != VG_OK) {
+        if (dres != VG_OK) {
             seterr(err, errlen, "zip: the stream at byte %llu: %s", (unsigned long long)s->data_at, why); goto done;
         }
         if (res.produced != s->usize) {
@@ -1252,24 +1528,53 @@ static int zip_decode_v(const vg_reader *c, vg_writer *content_out, vg_writer *r
                    (unsigned long long)s->data_at, (unsigned long long)res.produced, (unsigned long long)s->usize);
             goto done;
         }
-        S[i].tail = s->csize - res.used;
-        S[i].rec_n = res.record_end - rec_at;
+        S[i].tail = n - res.used;
         S[i].cp_count = cps.n - S[i].cp_first;
-        rec_at = res.record_end;
+        uint64_t rend = res.record_end;
+        if (v4 && s->cipher) {
+            /* the header as it is after the unit; the states kept (all but the first, the key's) */
+            if (copy_range(c, s->data_at, hdr, record, buf, bufn) != VG_OK) { dr_free(&dr); seterr(err, errlen, "zip: the record cannot be written"); goto done; }
+            if (keyat[s->key] < 0) {
+                keyat[s->key] = (int)x.nkeys;
+                keys[x.nkeys].kind = KNOWN_KEYS[s->key].kind; keys[x.nkeys].n = KNOWN_KEYS[s->key].n; keys[x.nkeys].b = KNOWN_KEYS[s->key].b;
+                x.nkeys++;
+            }
+            S[i].cipher = (uint32_t)keyat[s->key] + 1;
+            S[i].seed = s->seed;
+            S[i].hdr = hdr;
+            uint64_t want = cipher_states(dr.n);
+            if (dr.nst != want + 1) { dr_free(&dr); seterr(err, errlen, "zip: the encrypted stream at byte %llu does not read", (unsigned long long)s->data_at); goto done; }
+            if (ncs + want > capcs) {
+                uint64_t cap2 = capcs ? capcs : 64;
+                while (cap2 < ncs + want) cap2 *= 2;
+                vgzc_state *q = realloc(cs, (size_t)cap2 * sizeof *q);
+                if (!q) { dr_free(&dr); seterr(err, errlen, "zip: out of memory"); goto done; }
+                cs = q;
+                capcs = cap2;
+            }
+            if (want) memcpy(cs + ncs, dr.st + 1, (size_t)want * sizeof *cs);
+            ncs += want;
+            dr_free(&dr);
+            rend += hdr;
+        }
+        S[i].rec_n = rend - rec_at;
+        rec_at = rend;
         pos = s->data_at + s->csize;
     }
     if (copy_range(c, pos, z.size - pos, content, buf, bufn) != VG_OK) { seterr(err, errlen, "zip: the content cannot be written"); goto done; }
-    put_index2(&ix, S, z.ns, cps.p, z.size, z.content_size, rec_at, v3);
+    x.container_size = z.size; x.content_size = z.content_size; x.ns = z.ns; x.index_at = rec_at;
+    x.s = S; x.cp = cps.p; x.keys = keys; x.cs = cs; x.ncs = ncs;
+    put_index2(&ix, &x, ver);
     if (ix.oom) { seterr(err, errlen, "zip: out of memory"); goto done; }
     if (record->write(record->ctx, ix.p, ix.n) != VG_OK) { seterr(err, errlen, "zip: the record cannot be written"); goto done; }
     /* the index read back as an encoder reads it must say exactly what was written */
     {
         memspan ms = { ix.p, rec_at, ix.n };
         vg_reader back_r = { &ms, rec_at + ix.n, memspan_read };
-        if (load_index2(&back_r, z.content_size, &back, err, errlen) != VG_OK) goto done;
+        if (load_index2(&back_r, z.content_size, v4, &back, err, errlen) != VG_OK) goto done;
         vbuf again = { 0 };
-        put_index2(&again, back.s, back.ns, back.cp, back.container_size, back.content_size, back.index_at, back.v3);
-        int same = !again.oom && again.n == ix.n && memcmp(again.p, ix.p, ix.n) == 0 && back.ncp == cps.n;
+        put_index2(&again, &back, v4 ? 4 : back.v3 ? 3 : 2);
+        int same = !again.oom && again.n == ix.n && memcmp(again.p, ix.p, ix.n) == 0 && back.ncp == cps.n && back.ncs == ncs;
         free(again.p);
         if (!same) { seterr(err, errlen, "zip: the record's index does not read back as written"); goto done; }
     }
@@ -1280,6 +1585,7 @@ done:
     free(S);
     free(ix.p);
     free(cps.p);
+    free(cs);
     free_index2(&back);
     vgz_search_free(zs);
     zfree(&z);
@@ -1288,20 +1594,35 @@ done:
 
 static int zip2_decode(const vg_reader *c, vg_writer *content, vg_writer *record, char *err, size_t errlen)
 {
-    return zip_decode_v(c, content, record, 0, err, errlen);
+    return zip_decode_v(c, content, record, 2, err, errlen);
 }
 
 static int zip3_decode(const vg_reader *c, vg_writer *content, vg_writer *record, char *err, size_t errlen)
 {
-    return zip_decode_v(c, content, record, 1, err, errlen);
+    return zip_decode_v(c, content, record, 3, err, errlen);
+}
+
+static int zip4_decode(const vg_reader *c, vg_writer *content, vg_writer *record, char *err, size_t errlen)
+{
+    return zip_decode_v(c, content, record, 4, err, errlen);
+}
+
+static uint64_t encoded_size_v(const vg_reader *content, const vg_reader *record, int want4, char *err, size_t errlen)
+{
+    z2index x;
+    if (read_trailer2(record, &x, want4, err, errlen) != VG_OK) return UINT64_MAX;
+    if (x.content_size != content->size) { seterr(err, errlen, "zip: the content is not the size its record says"); return UINT64_MAX; }
+    return x.container_size;
 }
 
 static uint64_t zip2_encoded_size(const vg_reader *content, const vg_reader *record, char *err, size_t errlen)
 {
-    z2index x;
-    if (read_trailer2(record, &x, err, errlen) != VG_OK) return UINT64_MAX;
-    if (x.content_size != content->size) { seterr(err, errlen, "zip: the content is not the size its record says"); return UINT64_MAX; }
-    return x.container_size;
+    return encoded_size_v(content, record, 0, err, errlen);
+}
+
+static uint64_t zip4_encoded_size(const vg_reader *content, const vg_reader *record, char *err, size_t errlen)
+{
+    return encoded_size_v(content, record, 1, err, errlen);
 }
 
 typedef struct zenc2 {
@@ -1309,6 +1630,10 @@ typedef struct zenc2 {
     const vg_reader *content, *record;
     vgu_cursor *cur;
     uint64_t cur_stream;       /* the stream the cursor is open on, or UINT64_MAX */
+    /* (ZIP 4) the cipher carried on through an encrypted stream: its state at cs_pos (a block's start, or the end) */
+    uint64_t cs_stream, cs_pos;
+    vgzc_state cs_state;
+    unsigned char *plain, *enc;          /* CIPHER_STEP bytes each */
 } zenc2;
 
 static void zip2_encoder_close(void *h)
@@ -1317,30 +1642,92 @@ static void zip2_encoder_close(void *h)
     if (!e) return;
     free_index2(&e->x);
     vgu_cursor_free(e->cur);
+    free(e->plain);
+    free(e->enc);
     free(e);
 }
 
-static void *zip2_encoder_open(const vg_reader *content, const vg_reader *record, char *err, size_t errlen)
+static void *encoder_open_v(const vg_reader *content, const vg_reader *record, int want4, char *err, size_t errlen)
 {
     zenc2 *e = calloc(1, sizeof *e);
     if (!e) { seterr(err, errlen, "zip: out of memory"); return NULL; }
     e->content = content;
     e->record = record;
     e->cur_stream = UINT64_MAX;
-    if (load_index2(record, content->size, &e->x, err, errlen) != VG_OK) { zip2_encoder_close(e); return NULL; }
+    e->cs_stream = UINT64_MAX;
+    if (load_index2(record, content->size, want4, &e->x, err, errlen) != VG_OK) { zip2_encoder_close(e); return NULL; }
     e->cur = vgu_cursor_new();
-    if (!e->cur) { zip2_encoder_close(e); seterr(err, errlen, "zip: out of memory"); return NULL; }
+    if (want4) { e->plain = malloc(CIPHER_STEP); e->enc = malloc(CIPHER_STEP); }
+    if (!e->cur || (want4 && (!e->plain || !e->enc))) { zip2_encoder_close(e); seterr(err, errlen, "zip: out of memory"); return NULL; }
     /* every unit's checks now (a family unit's zlib among them), so that a record this build cannot make is refused here */
     for (uint64_t i = 0; i < e->x.ns; ++i) {
         char why[512];
-        if (e->x.v3 && e->x.s[i].csize && e->x.s[i].tail == e->x.s[i].csize) continue;   /* (a RAW stream) */
-        if (vgu_check(e->cur, record, e->x.s[i].rec_at, e->x.s[i].rec_at + e->x.s[i].rec_n, why, sizeof why) != VG_OK) {
-            seterr(err, errlen, "zip: the stream at byte %llu: %s", (unsigned long long)e->x.s[i].data_at, why);
+        const z2s *s = &e->x.s[i];
+        if (e->x.v3 && !s->cipher && s->csize && s->tail == s->csize) continue;   /* (a RAW stream) */
+        if (vgu_check(e->cur, record, s->rec_at, s->rec_at + s->rec_n - s->hdr, why, sizeof why) != VG_OK) {
+            seterr(err, errlen, "zip: the stream at byte %llu: %s", (unsigned long long)s->data_at, why);
             zip2_encoder_close(e);
             return NULL;
         }
     }
     return e;
+}
+
+static void *zip2_encoder_open(const vg_reader *content, const vg_reader *record, char *err, size_t errlen)
+{
+    return encoder_open_v(content, record, 0, err, errlen);
+}
+
+static void *zip4_encoder_open(const vg_reader *content, const vg_reader *record, char *err, size_t errlen)
+{
+    return encoder_open_v(content, record, 1, err, errlen);
+}
+
+/* the unit cursor on stream lo (an encrypted stream's unit: its range after the header, its record bytes before it) */
+static int open_unit(zenc2 *e, uint64_t lo, char *err, size_t errlen)
+{
+    const z2s *s = &e->x.s[lo];
+    if (e->cur_stream == lo) return VG_OK;
+    uint64_t n = s->csize - s->hdr;
+    vgu_unit u = { s->rec_at, s->rec_at + s->rec_n - s->hdr, s->content_at, s->usize, 0, n, n - s->tail,
+                   e->x.cp + s->cp_first, (size_t)s->cp_count };
+    e->cur_stream = UINT64_MAX;
+    if (vgu_cursor_open(e->cur, e->content, e->record, &u, err, errlen) != VG_OK) return VG_ERR;
+    e->cur_stream = lo;
+    return VG_OK;
+}
+
+/* (ZIP 4) bytes [p, p + k) of encrypted stream lo's data after its header: its unit's bytes encrypted, from the state the
+ * encoder carries when it is at or before p and no kept state is nearer, else from the nearest kept state at or before */
+static int cipher_read(zenc2 *e, uint64_t lo, uint64_t p, unsigned char *o, size_t k, char *err, size_t errlen)
+{
+    const z2s *s = &e->x.s[lo];
+    const zkey *K = &e->x.keys[s->cipher - 1];
+    uint64_t n = s->csize - s->hdr, B = vgzc_block(K->kind), b0 = p - p % B, end = p + k;
+    if (open_unit(e, lo, err, errlen) != VG_OK) return VG_ERR;
+    if (e->cs_stream != lo || e->cs_pos > b0 || b0 / CIPHER_STEP * CIPHER_STEP > e->cs_pos) {
+        uint64_t j = b0 / CIPHER_STEP;
+        e->cs_stream = UINT64_MAX;
+        if (j) e->cs_state = e->x.cs[s->cs_first + j - 1];
+        else {
+            unsigned char hdr[VGZC_ZIPCRYPTO_HEADER];
+            if (rd(e->record, s->rec_at + s->rec_n - s->hdr, hdr, (size_t)s->hdr) != VG_OK) { seterr(err, errlen, "zip: the record does not read"); return VG_ERR; }
+            vgzc_start(K->kind, K->b, K->n, s->seed, hdr, &e->cs_state, NULL);
+        }
+        e->cs_pos = j * CIPHER_STEP;
+        e->cs_stream = lo;
+    }
+    while (e->cs_pos < end) {
+        uint64_t want = (end - e->cs_pos + B - 1) / B * B, left = n - e->cs_pos;
+        size_t len = (size_t)(want < CIPHER_STEP ? want : CIPHER_STEP);
+        if (len > left) len = (size_t)left;
+        if (vgu_cursor_read(e->cur, e->cs_pos, e->plain, len, err, errlen) != VG_OK) { e->cur_stream = e->cs_stream = UINT64_MAX; return VG_ERR; }
+        vgzc_encrypt(K->kind, K->b, &e->cs_state, e->plain, e->enc, len);
+        uint64_t lo_ = p > e->cs_pos ? p : e->cs_pos, hi = end < e->cs_pos + len ? end : e->cs_pos + len;
+        if (hi > lo_) memcpy(o + (lo_ - p), e->enc + (lo_ - e->cs_pos), (size_t)(hi - lo_));
+        e->cs_pos += len;
+    }
+    return VG_OK;
 }
 
 static int zip2_encode(void *h, uint64_t at, void *buf, size_t n, char *err, size_t errlen)
@@ -1363,20 +1750,22 @@ static int zip2_encode(void *h, uint64_t at, void *buf, size_t n, char *err, siz
             if (lo) cat = at - (x->s[lo - 1].data_at + x->s[lo - 1].csize) + (x->s[lo - 1].content_at + x->s[lo - 1].usize);
             k = end - at < n ? (size_t)(end - at) : n;
             if (rd(e->content, cat, o, k) != VG_OK) { seterr(err, errlen, "zip: the content does not read"); return VG_ERR; }
-        } else if (x->v3 && s->tail == s->csize) {
+        } else if (x->v3 && !s->cipher && s->tail == s->csize) {
             /* (ZIP 3) a RAW stream: its bytes from the record */
             uint64_t off = at - s->data_at;
             k = s->csize - off < n ? (size_t)(s->csize - off) : n;
             if (rd(e->record, s->rec_at + (s->rec_n - s->csize) + off, o, k) != VG_OK) { seterr(err, errlen, "zip: the record does not read"); return VG_ERR; }
+        } else if (s->cipher) {
+            /* (ZIP 4) an encrypted stream: its header from the record, then its unit's bytes encrypted */
+            uint64_t off = at - s->data_at;
+            k = s->csize - off < n ? (size_t)(s->csize - off) : n;
+            if (off < s->hdr) {
+                if (k > s->hdr - off) k = (size_t)(s->hdr - off);
+                if (rd(e->record, s->rec_at + s->rec_n - s->hdr + off, o, k) != VG_OK) { seterr(err, errlen, "zip: the record does not read"); return VG_ERR; }
+            } else if (cipher_read(e, lo, off - s->hdr, o, k, err, errlen) != VG_OK) return VG_ERR;
         } else {
             uint64_t off = at - s->data_at;
-            if (e->cur_stream != lo) {
-                vgu_unit u = { s->rec_at, s->rec_at + s->rec_n, s->content_at, s->usize, 0, s->csize, s->csize - s->tail,
-                               x->cp + s->cp_first, (size_t)s->cp_count };
-                e->cur_stream = UINT64_MAX;
-                if (vgu_cursor_open(e->cur, e->content, e->record, &u, err, errlen) != VG_OK) return VG_ERR;
-                e->cur_stream = lo;
-            }
+            if (open_unit(e, lo, err, errlen) != VG_OK) return VG_ERR;
             k = s->csize - off < n ? (size_t)(s->csize - off) : n;
             if (vgu_cursor_read(e->cur, off, o, k, err, errlen) != VG_OK) { e->cur_stream = UINT64_MAX; return VG_ERR; }
         }
@@ -1399,5 +1788,13 @@ const vg_plugin vg_plugin_zip3 = {
     "PKZIP archive as version 2, and a member whose deflate stream does not inflate to its stated size kept as it is "
     "(Crysis's terraintexture.pak), the rest decoded",
     zip_recognise, zip3_list, zip3_decode, zip2_encoded_size, zip2_encoder_open, zip2_encode, zip2_encoder_close,
+    0, NULL, NULL, NULL, NULL   /* no side inputs */
+};
+
+const vg_plugin vg_plugin_zip4 = {
+    VG_PLUGIN_ABI, "ZIP", 4,
+    "PKZIP archive as version 3, and members encrypted with a key their game ships to every copy decrypted, the key kept "
+    "in the record (Savage XR's newerth.zip: ZipCrypto; Crysis Warhead's level.pak: CryEngine 2's method 6)",
+    zip_recognise, zip4_list, zip4_decode, zip4_encoded_size, zip4_encoder_open, zip2_encode, zip2_encoder_close,
     0, NULL, NULL, NULL, NULL   /* no side inputs */
 };

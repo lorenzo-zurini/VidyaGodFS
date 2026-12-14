@@ -45,6 +45,7 @@
 #include "lzmaenc.h"
 #include "plugins/bz2x.h"
 #include "d7z.h"
+#include "zcrypt.h"
 #include "flacx.h"
 #include <cmath>
 #include <chrono>
@@ -11577,6 +11578,95 @@ TEST(reflexive_arcade_zip_through_the_host) {
     CHECK(A && A->size == Bodies[1].size() && A->extents.size() == 1 &&
           std::memcmp(X.C.data() + A->extents[0].at, Bodies[1].data(), Bodies[1].size()) == 0);
     CHECK(NxFind(X.Ms, "Cache/Resources/!None.Frame") != nullptr);
+}
+
+
+// ==========================================================================
+// Encrypted zip members through the host (src/plugins/zip.c version 4 and zcrypt.c; their own tests:
+// test/plugins/test_zip.c, test_zcrypt.c): a pak like Crysis Warhead's level.pak (a CryEngine 2 method 6 member past
+// 128 KiB, so the encoder starts from the record's kept cipher states, beside a stored one) and a zip like Savage XR's
+// newerth.zip (a ZipCrypto member with a data descriptor: its check byte is its time's) list their members by name with
+// their bytes and are made again bit for bit; version 3 keeps both as "<path>.vgencrypted".
+// ==========================================================================
+TEST(encrypted_zip_members_through_the_host) {
+    static const unsigned char CryKey[68] = { 0xBE, 0xBA, 0xFE, 0xCA,
+        23, 50, 38, 42, 11, 52, 4, 41, 63, 3, 18, 8, 16, 22, 6, 48, 21, 19, 40, 61, 17, 9, 55, 14, 34, 36, 37, 0, 59, 51, 53, 47,
+        54, 56, 27, 7, 10, 29, 20, 33, 35, 44, 62, 13, 25, 58, 60, 15, 39, 28, 30, 5, 12, 43, 1, 45, 46, 24, 32, 26, 31, 49, 57, 2 };
+    static const char Pw[] = "reiyt79fds87fdsHHfdsJK7fdddf89yvufi";
+    std::mt19937 R(1214);
+    std::string Body;
+    while (Body.size() < 100000) Body += "brush/solid" + std::to_string(R() % 1000) + "_{6d8680be}.cgf\n";
+    for (int I = 0; I < 160000; ++I) Body.push_back(char(R()));
+    auto Deflate = [](const std::string &S) {
+        z_stream Z{};
+        deflateInit2(&Z, 6, Z_DEFLATED, -15, 8, Z_DEFAULT_STRATEGY);
+        std::vector<uint8_t> O(deflateBound(&Z, uLong(S.size())));
+        Z.next_in = (Bytef *)S.data(); Z.avail_in = uInt(S.size()); Z.next_out = O.data(); Z.avail_out = uInt(O.size());
+        deflate(&Z, Z_FINISH);
+        O.resize(Z.total_out);
+        deflateEnd(&Z);
+        return O;
+    };
+    const uint32_t Crc = uint32_t(crc32(0, (const Bytef *)Body.data(), uInt(Body.size())));
+    auto L16 = [](std::vector<uint8_t> &V, unsigned X) { V.push_back(uint8_t(X)); V.push_back(uint8_t(X >> 8)); };
+    auto L32 = [](std::vector<uint8_t> &V, uint32_t X) { for (int I = 0; I < 4; ++I) V.push_back(uint8_t(X >> (8 * I))); };
+    struct Ent { std::string Name; unsigned Method, Flags, MadeBy, Time; uint32_t Crc; std::vector<uint8_t> Data; size_t USize; };
+    auto Zip = [&](const std::vector<Ent> &Es) {
+        std::vector<uint8_t> Z, Cd;
+        for (const Ent &E : Es) {
+            const uint32_t At = uint32_t(Z.size());
+            L32(Z, 0x04034b50); L16(Z, 20); L16(Z, E.Flags); L16(Z, E.Method); L16(Z, E.Time); L16(Z, 0x4D8B); L32(Z, E.Crc);
+            L32(Z, uint32_t(E.Data.size())); L32(Z, uint32_t(E.USize)); L16(Z, unsigned(E.Name.size())); L16(Z, 0);
+            Z.insert(Z.end(), E.Name.begin(), E.Name.end()); Z.insert(Z.end(), E.Data.begin(), E.Data.end());
+            if (E.Flags & 8) { L32(Z, 0x08074b50); L32(Z, E.Crc); L32(Z, uint32_t(E.Data.size())); L32(Z, uint32_t(E.USize)); }
+            L32(Cd, 0x02014b50); L16(Cd, E.MadeBy); L16(Cd, 20); L16(Cd, E.Flags); L16(Cd, E.Method); L16(Cd, E.Time); L16(Cd, 0x4D8B);
+            L32(Cd, E.Crc); L32(Cd, uint32_t(E.Data.size())); L32(Cd, uint32_t(E.USize)); L16(Cd, unsigned(E.Name.size()));
+            L16(Cd, 0); L16(Cd, 0); L16(Cd, 0); L16(Cd, 0); L32(Cd, 0); L32(Cd, At);
+            Cd.insert(Cd.end(), E.Name.begin(), E.Name.end());
+        }
+        const uint32_t CdAt = uint32_t(Z.size());
+        Z.insert(Z.end(), Cd.begin(), Cd.end());
+        L32(Z, 0x06054b50); L16(Z, 0); L16(Z, 0); L16(Z, unsigned(Es.size())); L16(Z, unsigned(Es.size()));
+        L32(Z, uint32_t(Cd.size())); L32(Z, CdAt); L16(Z, 0);
+        return Z;
+    };
+    const std::vector<uint8_t> D = Deflate(Body);
+    // Crysis Warhead's: the stream encrypted from the CRC-32 (zcrypt.c; test_zcrypt.c checks it against known answers)
+    std::vector<uint8_t> Cry(D.size());
+    vgzc_state St;
+    vgzc_start(VGZC_CRY2, CryKey, 68, Crc, nullptr, &St, nullptr);
+    vgzc_encrypt(VGZC_CRY2, CryKey, &St, D.data(), Cry.data(), D.size());
+    CHECK(Cry.size() > (128u << 10));
+    const std::string List = "<filelist/>";
+    const std::vector<uint8_t> Pak = Zip({ { "objects/level.cgf", 6, 0, 20, 0x56C4, Crc, Cry, Body.size() },
+                                           { "filelist.xml", 0, 0, 20, 0x56C4, uint32_t(crc32(0, (const Bytef *)List.data(), uInt(List.size()))),
+                                             std::vector<uint8_t>(List.begin(), List.end()), List.size() } });
+    // Savage XR's: a 12-byte header whose last byte decrypts to the time's high byte (0x56), then the stream
+    std::vector<uint8_t> Hdr(12);
+    for (int I = 0; I < 12; ++I) Hdr[I] = uint8_t(I * 29 + 3);
+    unsigned Check = 0;
+    for (int V = 0; V < 256 && Check != 0x56; ++V) {
+        Hdr[11] = uint8_t(V);
+        vgzc_start(VGZC_ZIPCRYPTO, (const unsigned char *)Pw, sizeof Pw - 1, 0, Hdr.data(), &St, &Check);
+    }
+    CHECK(Check == 0x56);
+    std::vector<uint8_t> Zc = Hdr;
+    Zc.resize(12 + D.size());
+    vgzc_encrypt(VGZC_ZIPCRYPTO, (const unsigned char *)Pw, &St, D.data(), Zc.data() + 12, D.size());
+    const std::vector<uint8_t> Py = Zip({ { "cl_newerth.py", 8, 9, 20, 0x56C4, Crc, Zc, Body.size() } });
+    for (const std::vector<uint8_t> *A : { &Pak, &Py }) {
+        const std::string Name = A == &Pak ? "objects/level.cgf" : "cl_newerth.py";
+        NxCoded X = NxRound("ZIP", 4, *A);
+        CHECK(X.Ok);
+        const plugins::Member *M = NxFind(X.Ms, Name);
+        CHECK(M && M->where == VG_IN_CONTENT && M->size == Body.size() && M->extents.size() == 1 &&
+              M->extents[0].at + Body.size() <= X.C.size() && std::memcmp(X.C.data() + M->extents[0].at, Body.data(), Body.size()) == 0);
+        CHECK(X.R.size() < 2000);   // the key, the headers' bytes and the units: the members are the content's
+        const vg_plugin *Z3 = plugins::Find("ZIP", 3);
+        MemByteSource Src(*A);
+        std::vector<plugins::Member> Ms; std::string Err;
+        CHECK(Z3 && plugins::List(*Z3, Src, Ms, Err) && NxFind(Ms, Name + ".vgencrypted") != nullptr && !NxFind(Ms, Name));
+    }
 }
 
 

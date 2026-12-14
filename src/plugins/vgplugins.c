@@ -110,6 +110,7 @@ extern const vg_plugin vg_plugin_nso;
 extern const vg_plugin vg_plugin_chm;
 extern const vg_plugin vg_plugin_romfs;
 extern const vg_plugin vg_plugin_zip3;
+extern const vg_plugin vg_plugin_zip4;
 extern const vg_plugin vg_plugin_zipseq;
 extern const vg_plugin vg_plugin_zstd;
 extern const vg_plugin vg_plugin_zstddict;
@@ -282,6 +283,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_zip,
     &vg_plugin_zip2,
     &vg_plugin_zip3,
+    &vg_plugin_zip4,
     &vg_plugin_zipseq,
     &vg_plugin_zstd,
     &vg_plugin_zstddict,
