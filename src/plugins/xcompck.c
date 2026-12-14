@@ -12,8 +12,11 @@
  * MEMBERS: every sprite, "<n>" (its index in decimal, 4 digits, or as many as the last index takes, zeros first),
  * VG_IN_CONTAINER at its bytes (from its place to the next sprite's, the last to the pack's end).
  *
- * Recognised (the pack alone): sprites back to back, each one ending in its 0xFF and the last at the pack's end. A
- * listing needs the index: 16-bit places when they read as the pack's (the first 0, rising, every sprite ending in its
+ * Recognised (the pack alone): sprites back to back, each one ending in its 0xFF and the last at the pack's end, and
+ * each one an X-COM sprite's size: fewer than 64 empty rows at its top and at most 64 rows of 32 pixels in all (its
+ * empty rows, pixels and empty runs; X-COM's are 32 x 40, BIGOBS 32 x 48). Without the size any file whose every 0xFF
+ * is followed by neither 0xFF nor 0xFE and that ends in one was taken for a pack (12-14: 17 of Bloodborne's BC1
+ * textures inside its TPFs). A listing needs the index: 16-bit places when they read as the pack's (the first 0, rising, every sprite ending in its
  * 0xFF exactly where the next begins), else 32-bit ones read so; else refused.
  */
 #include "vgplugin.h"
@@ -24,6 +27,8 @@
 #include <string.h>
 
 #define PACK_MAX (256u << 20)     /* a pack (and its index) of at most this many bytes */
+#define SPRITE_W 32u              /* every X-COM sprite is 32 pixels wide */
+#define SPRITE_ROWS 64u           /* and fewer rows than this (48 at most) */
 
 static void seterr(char *err, size_t errlen, const char *fmt, ...)
 {
@@ -62,10 +67,13 @@ static int xcompck_recognise(const vg_reader *c)
     int ok = 1;
     size_t s = 0;
     while (ok && s < n) {
-        size_t i = s + 1;
-        if (p[s] == 0xFF || p[s] == 0xFE) { ok = 0; break; }
-        while (i < n && p[i] != 0xFF) i += p[i] == 0xFE ? 2 : 1;
-        if (i >= n) { ok = 0; break; }
+        size_t i = s + 1, px = (size_t)p[s] * SPRITE_W;
+        if (p[s] >= SPRITE_ROWS) { ok = 0; break; }   /* (0xFF and 0xFE too) */
+        while (i < n && p[i] != 0xFF) {
+            if (p[i] == 0xFE) { px += i + 1 < n ? p[i + 1] : 0; i += 2; }
+            else { ++px; ++i; }
+        }
+        if (i >= n || px > (size_t)SPRITE_W * SPRITE_ROWS) { ok = 0; break; }
         s = i + 1;
     }
     free(p);

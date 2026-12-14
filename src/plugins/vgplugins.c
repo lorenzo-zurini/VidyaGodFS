@@ -146,6 +146,8 @@ extern const vg_plugin vg_plugin_chm2;
 extern const vg_plugin vg_plugin_cab6;
 extern const vg_plugin vg_plugin_iscab2;
 extern const vg_plugin vg_plugin_xz2;
+/* plugin-ninfromfix (12-14): Breath of the Wild's animation-only BFRES */
+extern const vg_plugin vg_plugin_bfres2;
 
 const vg_plugin *const vg_plugins[] = {
     &vg_plugin_afs,
@@ -154,6 +156,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_arenabsa,
     &vg_plugin_arxpak,
     &vg_plugin_bfres,
+    &vg_plugin_bfres2,
     &vg_plugin_bifc,
     &vg_plugin_biff,
     &vg_plugin_biffkey,

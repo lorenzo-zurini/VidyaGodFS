@@ -10775,6 +10775,46 @@ TEST(nintendo_and_cri_containers_through_the_host) {
 }
 
 // ==========================================================================
+// BFRES 2 through the host (src/plugins/bfres.c; its own test: test/plugins/test_bfres.c): an animation-only BFRES (a
+// skeletal and a scene animation, Breath of the Wild's *_Animation.sbfres and .bcamanim kind) lists nothing in version 1
+// and each animation's own structures as one member in version 2 (the range from the lowest place its header's own
+// pointers name, as the relocation table names them, to where the next thing begins); CodedSource makes it again.
+// ==========================================================================
+TEST(bfres_2_lists_each_animation_through_the_host) {
+    std::mt19937 R(1214);
+    std::vector<uint8_t> B = NxHead("FRES    ", 0x50003);
+    B.resize(0x198, 0);
+    const size_t Fska = 0xD0, Fscn = 0x130, Walk = 0x198, Cam = 0x398;
+    std::memcpy(&B[Fska], "FSKA", 4); NxPut(B, Fska + 4, 96, 4); NxPut(B, Fska + 8, 96, 4);
+    std::memcpy(&B[Fscn], "FSCN", 4); NxPut(B, Fscn + 4, 104, 4); NxPut(B, Fscn + 8, 104, 4);
+    NxPut(B, 0x38, Fska, 8); NxPut(B, 0xBE, 1, 2); NxPut(B, 0x78, Fscn, 8); NxPut(B, 0xC6, 1, 2);
+    for (size_t I = 0; I < 0x300; ++I) B.push_back(uint8_t(R()));
+    NxPut(B, Fska + 0x28, Walk, 8); NxPut(B, Fska + 0x30, Walk + 0x20, 8); NxPut(B, Fscn + 0x20, Cam, 8);
+    NxPut(B, Fska + 0x20, Cam + 8, 8);                  // (the skeleton it binds to: never its own range's start)
+    const size_t Sp = B.size();
+    NxPut(B, 0x20, NxStr(B, "Anim"), 8); NxPut(B, Fska + 0x10, NxStr(B, "Walk"), 8); NxPut(B, Fscn + 0x10, NxStr(B, "Cam"), 8);
+    NxPad(B, 8); NxPut(B, 0xB0, Sp, 8); NxPut(B, 0xB8, B.size() - Sp, 4);
+    const size_t Rl = B.size();
+    NxPut(B, 0x18, Rl, 4);
+    B.insert(B.end(), { '_', 'R', 'L', 'T' }); NxW(B, Rl, 4); NxW(B, 1, 4); NxW(B, 0, 4);
+    const uint32_t E[][4] = { { 0x20, 1, 1, 0 }, { 0x38, 1, 1, 0 }, { 0x78, 1, 1, 0 }, { 0xB0, 1, 1, 0 },
+        { uint32_t(Fska + 0x10), 1, 5, 0 }, { uint32_t(Fscn + 0x10), 1, 3, 0 } };
+    NxW(B, 0, 8); NxW(B, 0, 4); NxW(B, Rl, 4); NxW(B, 0, 4); NxW(B, std::size(E), 4);
+    for (auto &X : E) { NxW(B, X[0], 4); NxW(B, X[1], 2); NxW(B, X[2], 1); NxW(B, X[3], 1); }
+    NxPad(B, 8); NxPut(B, 0x1C, B.size(), 4);
+    NxCoded V1 = NxRound("BFRES", 1, B), V2 = NxRound("BFRES", 2, B);
+    CHECK(V1.Ok && V2.Ok && V1.Ms.empty());
+    const plugins::Member *W = NxFind(V2.Ms, "SkeletalAnim/Walk"), *C = NxFind(V2.Ms, "SceneAnim/Cam");
+    CHECK(W && C && NxFind(V2.Ms, "SkeletalAnim") && NxFind(V2.Ms, "SceneAnim"));
+    if (!W || !C) return;
+    CHECK_EQ(W->size, uint64_t(Cam - Walk));
+    CHECK_EQ(C->size, uint64_t(Sp - Cam));
+    CHECK(V2.C.size() == Sp - Walk && std::memcmp(V2.C.data(), &B[Walk], Sp - Walk) == 0);
+    CHECK(V2.R.size() < 900);
+    std::cerr << "  BFRES 2 of two animations: " << B.size() << " bytes, " << V2.Ms.size() << " members, record " << V2.R.size() << "\n";
+}
+
+// ==========================================================================
 // Troika's VPK recognised by its directory, never by its footer alone (src/plugins/tvpk.c): a pack lists and is made
 // again through the host; a foreign file of 2 MiB ending with a footer that fits is not taken for one.
 // ==========================================================================

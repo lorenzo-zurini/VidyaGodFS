@@ -1,7 +1,7 @@
 /* test_xcompck.c - the XCOMPCK plugin (X-COM's .PCK sprite packs, side 1: the .TAB index): packs made here (16-bit
  * places as UFO's, 32-bit as Terror from the Deep's, a sprite with a run of 255 empty pixels whose count is 0xFF) list
  * every sprite at its bytes; an index whose places are not the pack's sprites, a pack cut short and a sprite whose end
- * comes early are refused; damaged packs never crash.
+ * comes early are refused; sprites taller than X-COM's are not recognised; damaged packs never crash.
  *
  * Extra arguments are real pairs "PACK.PCK:PACK.TAB" (read only).
  */
@@ -90,6 +90,31 @@ static void case_not_pack(void)
     CHECK(ps_recognise(P, spk, sizeof spk) == 0);
     const unsigned char cut[] = { 0x03, 0x10, 0x11, 0xFE };
     CHECK(ps_recognise(P, cut, sizeof cut) == 0);
+    /* sprites no X-COM pack holds (Bloodborne's BC1 textures were taken for packs, 12-14): 64 empty rows or more at a
+     * sprite's top; more than 64 rows of 32 pixels in all (empty rows, pixels, empty runs). 63 rows and 32 pixels, the
+     * most a sprite may make, is one */
+    const unsigned char tall[] = { 0x04, 0x21, 0x20, 0x00, 0xFF, 0x55, 0x56, 0x1C, 0xFF, 0x00, 0x00, 0x00, 0xFF };
+    CHECK(ps_recognise(P, tall, sizeof tall) == 0);
+    CHECK(ps_recognise(P, tall, 5) == 1);
+    ptest_buf b = { 0 };
+    b_u8(&b, 0);
+    for (int k = 0; k < 8; ++k) { b_u8(&b, 0xFE); b_u8(&b, 0xFF); }   /* 8 x 255 = 2040 pixels */
+    for (int k = 0; k < 8; ++k) b_u8(&b, 0x11);                      /* 2048 */
+    b_u8(&b, 0xFF);
+    CHECK(ps_recognise(P, b.p, b.n) == 1);
+    b.p[b.n - 1] = 0x12; b_u8(&b, 0xFF);                               /* 2049 */
+    CHECK(ps_recognise(P, b.p, b.n) == 0);
+    free(b.p);
+    unsigned char most[34] = { 63 };
+    for (int k = 1; k < 33; ++k) most[k] = (unsigned char)k;
+    most[33] = 0xFF;
+    CHECK(ps_recognise(P, most, sizeof most) == 1);
+    most[0] = 64;
+    CHECK(ps_recognise(P, most, sizeof most) == 0);
+    unsigned char more[35] = { 63 };
+    for (int k = 1; k < 32; ++k) more[k] = (unsigned char)k;           /* 63 rows and 31 pixels */
+    more[32] = 0xFE; more[33] = 2; more[34] = 0xFF;                    /* then a run of 2: 2049 */
+    CHECK(ps_recognise(P, more, sizeof more) == 0);
 }
 
 static void real(const char *spec)

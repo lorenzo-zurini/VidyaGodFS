@@ -30,11 +30,31 @@
  * name. Names are flat (VGARC_FLAT); duplicates get "~2", … Two members over the very same bytes are one piece; members
  * that overlap otherwise are refused (no file seen does).
  * Recognised: the magic, the byte order mark FF FE, a header and stated file size that fit the container.
+ *
+ * BFRES VERSION 2 (12-14) lists every RESOURCE too: each model, skeletal, material, bone visibility, shape and scene
+ * animation as "<kind>/<name>" (Model/, SkeletalAnim/, MaterialAnim/, BoneVisibilityAnim/, ShapeAnim/, SceneAnim/),
+ * so a file of animations only (Breath of the Wild's *_Animation.sbfres, its events' cutscenes, its cameras' .bcamanim)
+ * is no longer one whole record. Each kind's headers are an array of fixed-size blocks ("FMDL" 120 bytes, "FSKA" 96,
+ * "FMAA" 120, "FBVS" 104, "FSHA" 96, "FSCN" 104 in file versions 0.2 to 0.8, the ones with a 16-byte block header:
+ * magic, next, size, 4 bytes), the resource's name at +0x10. NintendoWare's converter writes every resource's own
+ * structures (its arrays, curves, keys, user data) back to back after all the headers, in resource order, so a
+ * resource's member is ONE RANGE: from the lowest place its header points to (a pointer the RELOCATION TABLE names, at
+ * +0x20 on (a model, a scene animation) or +0x28 on (the other animations: +0x20 is the model or skeleton they bind
+ * to, another resource's), never into the string pool) up to the next place anything begins (another resource's range,
+ * a header array, a dictionary, the memory pool, the buffers, an external file, the string pool, the relocation table,
+ * the file's end). The relocation table ("_RLT" at the header's 0x18: its sections (24 bytes each: a pointer, a place,
+ * a size, the first entry's index and the number of entries) then entries (8 bytes: a place, a number of structures,
+ * pointers each, 8-byte words skipped after them)) is what says which words are pointers. Headers, dictionaries,
+ * names and the table stay the record's gaps, as the external files' and buffers' do. Version 1's members (external
+ * files flat, "buffers") are listed as they were. A file whose resource layout is not this one (a later version, a
+ * header without its magic, a range over an external file or the buffers, a table that does not read) is listed as
+ * version 1 lists it.
  */
 #include "vgsegplug.h"
 
 static const char MAGIC_BFRES[8] = { 'V', 'G', 'B', 'F', 'R', 'S', '1', 0 };
 static const char MAGIC_BNTX[8] = { 'V', 'G', 'B', 'N', 'T', 'X', '1', 0 };
+static const char MAGIC_BFRES2[8] = { 'V', 'G', 'B', 'F', 'R', 'S', '2', 0 };
 
 #define NX_MAX_ENTRIES 65536u          /* textures or external files, at most */
 
@@ -101,7 +121,23 @@ static long nx_dict_name(const nxfile *f, uint64_t dic, uint32_t i, char *buf)
 
 /* ---- BFRES ---------------------------------------------------------------------------------------------------- */
 
-static int bfres_parse(const vg_reader *c, vgs_parse *P, char *err, size_t errlen)
+/* a member of version 2 (whose paths have folders: '/'): prefix + the name, its '/' and '\\' made %2F and %5C as version
+ * 1's flat names make them (an external file is named as it was). tmp: room for 3 * VG_MAX_PATH + 64 bytes */
+static void nx_add_escaped(vgs_parse *P, const char *prefix, const char *name, size_t n, char *tmp)
+{
+    size_t k = strlen(prefix);
+    memcpy(tmp, prefix, k);
+    for (size_t i = 0; i < n && k + 3 < 3 * VG_MAX_PATH; ++i) {
+        if (name[i] == '/') { memcpy(tmp + k, "%2F", 3); k += 3; }
+        else if (name[i] == '\\') { memcpy(tmp + k, "%5C", 3); k += 3; }
+        else tmp[k++] = name[i];
+    }
+    vgs_add_file(P, tmp, k);
+}
+
+static int bfres_resources(const nxfile *f, vgs_parse *P, const uint64_t (*taken)[2], size_t ntaken);
+
+static int bfres_parse_v(const vg_reader *c, vgs_parse *P, int version, char *err, size_t errlen)
 {
     memset(P, 0, sizeof *P);
     nxfile f;
@@ -112,8 +148,13 @@ static int bfres_parse(const vg_reader *c, vgs_parse *P, char *err, size_t errle
         nx_u16(&f, 0xC8, &next) != VG_OK) {
         seterr(err, errlen, "bfres: the header does not read"); return VG_ERR;
     }
-    char *name = malloc(VG_MAX_PATH);
-    if (!name) { seterr(err, errlen, "bfres: out of memory"); return VG_ERR; }
+    char *name = malloc(VG_MAX_PATH), *tmp = version > 1 ? malloc(3 * VG_MAX_PATH + 64) : NULL;
+    uint64_t (*taken)[2] = version > 1 ? malloc(((size_t)(next <= NX_MAX_ENTRIES ? next : 0) + 1) * sizeof *taken) : NULL;
+    size_t ntaken = 0;
+    if (!name || (version > 1 && (!tmp || !taken))) {
+        free(name); free(tmp); free(taken);
+        seterr(err, errlen, "bfres: out of memory"); return VG_ERR;
+    }
     int rc = VG_ERR;
     if (next) {
         uint32_t dn;
@@ -129,8 +170,10 @@ static int bfres_parse(const vg_reader *c, vgs_parse *P, char *err, size_t errle
             if (at > f.size || n > f.size - at) { seterr(err, errlen, "bfres: external file %u runs past the end", i); goto done; }
             long nl = nx_dict_name(&f, extdic, i, name);
             if (nl < 0) { seterr(err, errlen, "bfres: external file %u's name does not read", i); goto done; }
-            vgs_add_file(P, name, (size_t)nl);
+            if (version > 1) nx_add_escaped(P, "", name, (size_t)nl, tmp);
+            else vgs_add_file(P, name, (size_t)nl);
             if (n) vgs_add_piece(P, at, n, n, VGS_STORED);
+            if (taken && n) { taken[ntaken][0] = at; taken[ntaken][1] = n; ++ntaken; }
         }
     }
     if (binfo) {
@@ -141,12 +184,191 @@ static int bfres_parse(const vg_reader *c, vgs_parse *P, char *err, size_t errle
         }
         vgs_add_file(P, "buffers", 7);
         if (bn) vgs_add_piece(P, bat, bn, bn, VGS_STORED);
+        if (taken && bn) { taken[ntaken][0] = bat; taken[ntaken][1] = bn; ++ntaken; }
     }
+    if (version > 1 && !P->oom) bfres_resources(&f, P, (const uint64_t (*)[2])taken, ntaken);
     if (P->oom) { seterr(err, errlen, "bfres: out of memory"); goto done; }
     rc = VG_OK;
 done:
-    free(name);
+    free(name); free(tmp); free(taken);
     if (rc != VG_OK) vgs_parse_free(P);
+    return rc;
+}
+
+static int bfres_parse(const vg_reader *c, vgs_parse *P, char *err, size_t errlen)
+{
+    return bfres_parse_v(c, P, 1, err, errlen);
+}
+
+static int bfres2_parse(const vg_reader *c, vgs_parse *P, char *err, size_t errlen)
+{
+    return bfres_parse_v(c, P, 2, err, errlen);
+}
+
+/* ---- BFRES 2: the resources ------------------------------------------------------------------------------------ */
+
+static int cmp_u64(const void *a, const void *b)
+{
+    uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b;
+    return x < y ? -1 : x > y;
+}
+
+/* every place the relocation table names a pointer at, sorted, no two the same (*n of them, malloc'd); NULL when the
+ * table does not read (or names a place past the file) */
+static uint64_t *nx_pointers(const nxfile *f, size_t *n)
+{
+    uint32_t rl, ns;
+    unsigned char m[4];
+    *n = 0;
+    if (nx_u32(f, 0x18, &rl) != VG_OK || rl < 0x20 || (uint64_t)rl + 16 > f->size || rd(f->c, rl, m, 4) != VG_OK ||
+        memcmp(m, "_RLT", 4) != 0 || nx_u32(f, (uint64_t)rl + 8, &ns) != VG_OK || ns == 0 || ns > 64)
+        return NULL;
+    uint64_t tot = 0, eb = (uint64_t)rl + 16 + 24 * (uint64_t)ns;
+    for (uint32_t i = 0; i < ns; ++i) {
+        uint32_t ei, ec;
+        if (nx_u32(f, (uint64_t)rl + 16 + 24 * (uint64_t)i + 16, &ei) != VG_OK ||
+            nx_u32(f, (uint64_t)rl + 16 + 24 * (uint64_t)i + 20, &ec) != VG_OK)
+            return NULL;
+        if ((uint64_t)ei + ec > tot) tot = (uint64_t)ei + ec;
+    }
+    if (tot == 0 || eb > f->size || tot > (f->size - eb) / 8) return NULL;
+    unsigned char *e = malloc((size_t)tot * 8);
+    const uint64_t cap = f->size / 8;
+    size_t k = 0, room = 1024;
+    uint64_t *out = malloc(room * sizeof *out);
+    if (!e || !out || rd(f->c, eb, e, (size_t)tot * 8) != VG_OK) goto fail;
+    for (uint64_t i = 0; i < tot; ++i) {
+        const unsigned char *q = e + 8 * i;
+        uint64_t at = le32(q);
+        const uint32_t sc = (uint32_t)q[4] | (uint32_t)q[5] << 8, oc = q[6], pc = q[7];
+        if (oc == 0) continue;
+        for (uint32_t s = 0; s < sc; ++s) {
+            for (uint32_t o = 0; o < oc; ++o, at += 8) {
+                if (at > f->size || 8 > f->size - at || k >= cap) goto fail;
+                if (k == room) {
+                    uint64_t *g = realloc(out, 2 * room * sizeof *out);
+                    if (!g) goto fail;
+                    out = g; room *= 2;
+                }
+                out[k++] = at;
+            }
+            at += 8 * (uint64_t)pc;
+        }
+    }
+    free(e);
+    qsort(out, k, sizeof *out, cmp_u64);
+    size_t u = 0;
+    for (size_t i = 0; i < k; ++i)
+        if (!u || out[u - 1] != out[i]) out[u++] = out[i];
+    *n = u;
+    return out;
+fail:
+    free(e); free(out);
+    return NULL;
+}
+
+typedef struct nxkind { const char *folder; uint32_t array_at, count_at; char magic[4]; uint32_t size, own; } nxkind;
+static const nxkind NX_KINDS[] = {
+    { "Model/", 0x28, 0xBC, { 'F', 'M', 'D', 'L' }, 120, 0x20 },
+    { "SkeletalAnim/", 0x38, 0xBE, { 'F', 'S', 'K', 'A' }, 96, 0x28 },
+    { "MaterialAnim/", 0x48, 0xC0, { 'F', 'M', 'A', 'A' }, 120, 0x28 },
+    { "BoneVisibilityAnim/", 0x58, 0xC2, { 'F', 'B', 'V', 'S' }, 104, 0x28 },
+    { "ShapeAnim/", 0x68, 0xC4, { 'F', 'S', 'H', 'A' }, 96, 0x28 },
+    { "SceneAnim/", 0x78, 0xC6, { 'F', 'S', 'C', 'N' }, 104, 0x20 },
+};
+#define NX_NKINDS (sizeof NX_KINDS / sizeof NX_KINDS[0])
+
+typedef struct nxres { uint32_t kind; uint64_t hdr, start; } nxres;
+
+/* the resources as members (BFRES 2); taken: the external files' and the buffers' ranges. Adds nothing when the
+ * layout is not the one this reads (version 1's listing stands); VG_OK, or VG_ERR when out of memory (P->oom) */
+static int bfres_resources(const nxfile *f, vgs_parse *P, const uint64_t (*taken)[2], size_t ntaken)
+{
+    unsigned char h[16];
+    if (rd(f->c, 0, h, 16) != VG_OK || h[11] != 0 || h[10] >= 9) return VG_OK;   /* 0.9 on: other header sizes */
+    uint32_t cnt[NX_NKINDS];
+    size_t total = 0;
+    for (size_t k = 0; k < NX_NKINDS; ++k) {
+        if (nx_u16(f, NX_KINDS[k].count_at, &cnt[k]) != VG_OK) return VG_OK;
+        total += cnt[k];
+    }
+    if (!total) return VG_OK;
+    uint64_t sp;
+    uint32_t sn;
+    if (nx_u64(f, 0xB0, &sp) != VG_OK || nx_u32(f, 0xB8, &sn) != VG_OK || sp > f->size || sn > f->size - sp) return VG_OK;
+    size_t np = 0;
+    uint64_t *ptr = nx_pointers(f, &np);
+    nxres *res = malloc(total * sizeof *res);
+    uint64_t *bounds = malloc((total + ntaken + 32) * sizeof *bounds);
+    char *name = malloc(VG_MAX_PATH), *tmp = malloc(3 * VG_MAX_PATH + 64);
+    int rc = VG_OK;
+    if (!res || !bounds || !name || !tmp) { P->oom = 1; rc = VG_ERR; goto done; }
+    if (!ptr) goto done;
+    size_t nr = 0;
+    for (size_t k = 0; k < NX_NKINDS; ++k) {
+        if (!cnt[k]) continue;
+        uint64_t arr;
+        if (nx_u64(f, NX_KINDS[k].array_at, &arr) != VG_OK || arr < 0xD0 || arr > f->size ||
+            (uint64_t)cnt[k] * NX_KINDS[k].size > f->size - arr)
+            goto done;
+        for (uint32_t i = 0; i < cnt[k]; ++i) {
+            const uint64_t hd = arr + (uint64_t)NX_KINDS[k].size * i;
+            unsigned char mg[4];
+            if (rd(f->c, hd, mg, 4) != VG_OK || memcmp(mg, NX_KINDS[k].magic, 4) != 0) goto done;
+            /* the lowest place its own pointers name (lower bound of hd + own among the table's places) */
+            size_t lo = 0, hi = np;
+            while (lo < hi) { size_t mid = lo + (hi - lo) / 2; if (ptr[mid] < hd + NX_KINDS[k].own) lo = mid + 1; else hi = mid; }
+            uint64_t st = UINT64_MAX;
+            for (size_t j = lo; j < np && ptr[j] < hd + NX_KINDS[k].size; ++j) {
+                uint64_t t;
+                if (nx_u64(f, ptr[j], &t) != VG_OK) goto done;
+                if (t == 0 || (t >= sp && t < sp + sn) || t < 0xD0 || t >= f->size) continue;
+                if (t < st) st = t;
+            }
+            res[nr].kind = (uint32_t)k; res[nr].hdr = hd; res[nr].start = st;
+            ++nr;
+        }
+    }
+    /* where anything begins */
+    size_t nbd = 0;
+    bounds[nbd++] = f->size;
+    bounds[nbd++] = sp;
+    {
+        uint32_t rl;
+        if (nx_u32(f, 0x18, &rl) == VG_OK) bounds[nbd++] = rl;
+    }
+    for (uint32_t o = 0x28; o < 0xA8; o += 8) {
+        uint64_t v;
+        if (nx_u64(f, o, &v) == VG_OK && v) bounds[nbd++] = v;
+    }
+    for (size_t i = 0; i < ntaken; ++i) bounds[nbd++] = taken[i][0];
+    for (size_t i = 0; i < nr; ++i)
+        if (res[i].start != UINT64_MAX) bounds[nbd++] = res[i].start;
+    qsort(bounds, nbd, sizeof *bounds, cmp_u64);
+    /* each range: up to the next place (an external file's, the buffers' included: never over one, unless the very
+     * same range); every name read. Then the members */
+    for (int pass = 0; pass < 2; ++pass)
+        for (size_t i = 0; i < nr; ++i) {
+            uint64_t na, st = res[i].start, en = 0;
+            long nl;
+            if (nx_u64(f, res[i].hdr + 0x10, &na) != VG_OK || (nl = nx_string(f, na, name)) < 0) goto done;
+            if (st != UINT64_MAX) {
+                size_t lo = 0, hi = nbd;
+                while (lo < hi) { size_t mid = lo + (hi - lo) / 2; if (bounds[mid] <= st) lo = mid + 1; else hi = mid; }
+                if (lo == nbd) goto done;
+                en = bounds[lo];
+                for (size_t t = 0; t < ntaken; ++t) {
+                    const uint64_t a = taken[t][0], e = a + taken[t][1];
+                    if (st < e && a < en && !(a == st && e == en)) goto done;
+                }
+            }
+            if (!pass) continue;
+            nx_add_escaped(P, NX_KINDS[res[i].kind].folder, name, (size_t)nl, tmp);
+            if (st != UINT64_MAX) vgs_add_piece(P, st, en - st, en - st, VGS_STORED);
+        }
+    if (P->oom) rc = VG_ERR;
+done:
+    free(ptr); free(res); free(bounds); free(name); free(tmp);
     return rc;
 }
 
@@ -163,6 +385,17 @@ const vg_plugin vg_plugin_bfres = {
     "NintendoWare Switch model resource (.bfres; Mario Kart 8 Deluxe, Breath of the Wild): its external files (the "
     "embedded BNTX, shader archive) and its vertex and index buffers stored",
     bfres_recognise, bfres_list, bfres_decode, bfres_encoded_size, bfres_encoder_open, vgs_encode, vgs_encoder_close,
+    0, NULL, NULL, NULL, NULL   /* no side inputs */
+};
+
+VGS_PLUGIN_CALLS(bfres2, bfres2_parse, MAGIC_BFRES2, "bfres", 0)
+
+const vg_plugin vg_plugin_bfres2 = {
+    VG_PLUGIN_ABI, "BFRES", 2,
+    "NintendoWare Switch model resource (.bfres; Mario Kart 8 Deluxe, Breath of the Wild): every model and animation "
+    "(skeletal, material, bone visibility, shape, scene: the cameras' .bcamanim) a member, its own structures one range; "
+    "its external files (the embedded BNTX, shader archive) and its vertex and index buffers stored",
+    bfres_recognise, bfres2_list, bfres2_decode, bfres2_encoded_size, bfres2_encoder_open, vgs_encode, vgs_encoder_close,
     0, NULL, NULL, NULL, NULL   /* no side inputs */
 };
 
