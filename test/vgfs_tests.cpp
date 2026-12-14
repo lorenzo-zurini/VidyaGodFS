@@ -4161,6 +4161,69 @@ TEST(unreal_plugins_version_2_code_lzo_blocks_as_their_ops_through_the_host) {
 }
 
 // ==========================================================================
+// UECHUNK 4 through the host: UE4's compressed bulk data (FCompressedChunkInfo, every field 64-bit), as Little
+// Nightmares' font assets hold their font files (UE4PKG's BulkData member). Two zlib blocks of 128 KiB: listed as one
+// chunk, coded, made again bit for bit by CodedSource; versions 1 to 3 do not read it. And RFA no longer takes a UE4
+// NavCollision export for an archive (a directory offset of 36, one file "#" whose sizes are past the data): neither
+// version recognises it, while a real-shaped stored archive still lists.
+// ==========================================================================
+TEST(uechunk_4_codes_ue4_bulk_data_and_rfa_leaves_navcollision_alone_through_the_host) {
+    const vg_plugin *Ec4 = plugins::Find("UECHUNK", 4), *Ec3 = plugins::Find("UECHUNK", 3);
+    const vg_plugin *Rfa1 = plugins::Find("RFA", 1), *Rfa2 = plugins::Find("RFA", 2);
+    CHECK(Ec4 != nullptr && Ec3 != nullptr && Rfa1 != nullptr && Rfa2 != nullptr);
+    if (!Ec4 || !Ec3 || !Rfa1 || !Rfa2) return;
+    std::mt19937 R(41);
+    std::vector<uint8_t> Font(200000);
+    for (size_t i = 0; i < Font.size(); ++i) Font[i] = i < 4 ? uint8_t("\0\1\0\0"[i]) : i % 9 ? uint8_t("glyf loca cmap "[(i / 2) % 15]) : uint8_t(R() & 0xFF);
+    std::vector<uint8_t> B, Blocks;
+    auto U64 = [&](uint64_t V) { for (int i = 0; i < 8; ++i) B.push_back(uint8_t(V >> (8 * i))); };
+    const size_t Bs = 131072, Nb = (Font.size() + Bs - 1) / Bs;
+    U64(0x9E2A83C1u); U64(Bs); U64(0); U64(Font.size());
+    for (size_t i = 0; i < Nb; ++i) {
+        const size_t N = std::min(Bs, Font.size() - i * Bs);
+        std::vector<uint8_t> Z(compressBound(uLong(N)));
+        uLongf Zn = uLongf(Z.size());
+        compress2(Z.data(), &Zn, Font.data() + i * Bs, uLong(N), 9);
+        Blocks.insert(Blocks.end(), Z.begin(), Z.begin() + long(Zn));
+        U64(Zn); U64(N);
+    }
+    for (int i = 0; i < 8; ++i) B[16 + i] = uint8_t(uint64_t(Blocks.size()) >> (8 * i));
+    B.insert(B.end(), Blocks.begin(), Blocks.end());
+    std::vector<plugins::Member> Ms; std::string Err;
+    CHECK(plugins::List(*Ec4, *std::make_shared<MemByteSource>(B), Ms, Err));
+    CHECK(Ms.size() == 1 && Ms[0].path == "chunk_000000000000" && Ms[0].size == Font.size() && Ms[0].where == VG_IN_CONTENT);
+    std::vector<uint8_t> Content, Record;
+    CHECK(unityRoundTrip(*Ec4, B, Content, Record));
+    CHECK(Content == Font);
+    CHECK(Record.size() < 400);                     //two zlib blocks: their settings; the header kept as it is
+    std::vector<plugins::Member> M3;
+    CHECK(!plugins::List(*Ec3, *std::make_shared<MemByteSource>(B), M3, Err));
+    vg_reader Rd{ &B, B.size(), [](void *C, uint64_t At, void *Buf, size_t N) { std::memcpy(Buf, static_cast<std::vector<uint8_t> *>(C)->data() + At, N); return VG_OK; } };
+    CHECK(Ec4->recognise(&Rd) == 1 && Ec3->recognise(&Rd) == 0);
+    //a NavCollision export's first bytes (SM_MusicBox's NavCollision_24): not an archive
+    std::vector<uint8_t> Nav = { 0x24, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x37, 0xF2, 0x37, 0xA2, 3, 0, 0, 0 };
+    Nav.resize(36, 0);
+    for (uint32_t V : { 1u, 1u }) for (int i = 0; i < 4; ++i) Nav.push_back(uint8_t(V >> (8 * i)));
+    Nav.push_back('#');
+    for (uint32_t V : { 0u, 0x48000000u, 0x5D000000u, 0x5D000026u, 0xF4000000u, 0xA6u }) for (int i = 0; i < 4; ++i) Nav.push_back(uint8_t(V >> (8 * i)));
+    for (int i = 0; i < 2000; ++i) Nav.push_back(uint8_t(R() & 0xFF));
+    vg_reader Nr{ &Nav, Nav.size(), [](void *C, uint64_t At, void *Buf, size_t N) { std::memcpy(Buf, static_cast<std::vector<uint8_t> *>(C)->data() + At, N); return VG_OK; } };
+    CHECK(Rfa1->recognise(&Nr) == 0 && Rfa2->recognise(&Nr) == 0);
+    //a stored archive of one file still recognised and listed
+    std::vector<uint8_t> A;
+    auto P32 = [&](uint32_t V) { for (int i = 0; i < 4; ++i) A.push_back(uint8_t(V >> (8 * i))); };
+    P32(8 + 10); P32(0);
+    for (int i = 0; i < 10; ++i) A.push_back(uint8_t('a' + i));
+    P32(1); P32(5); for (char C : std::string("a.con")) A.push_back(uint8_t(C));
+    P32(10); P32(10); P32(8); P32(0); P32(0); P32(0); P32(0);
+    vg_reader Ar{ &A, A.size(), [](void *C, uint64_t At, void *Buf, size_t N) { std::memcpy(Buf, static_cast<std::vector<uint8_t> *>(C)->data() + At, N); return VG_OK; } };
+    CHECK(Rfa2->recognise(&Ar) == 1);
+    std::vector<plugins::Member> Am;
+    CHECK(plugins::List(*Rfa2, *std::make_shared<MemByteSource>(A), Am, Err));
+    CHECK(Am.size() == 1 && Am[0].path == "a.con" && Am[0].size == 10);
+}
+
+// ==========================================================================
 // The plugin-classic plugins through the host (src/plugins: biff.c, bifc.c, rez.c, ltar.c, big.c, refpack.c, sga.c,
 // rbf.c, bigc.c over segs.c; their own tests: test/plugins/test_<name>.c). A BIFC of two zlib blocks: BIFC codes it,
 // CodedSource makes it again bit for bit from content + record, the content is a BIF that BIFF lists as ranges of it

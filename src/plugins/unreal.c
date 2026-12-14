@@ -1,4 +1,4 @@
-/* unreal.c - the Unreal plugins: UPKG and UECHUNK versions 1, 2 and 3, AKPK version 1, UE4PKG version 1 (UE4 packages:
+/* unreal.c - the Unreal plugins: UPKG versions 1, 2 and 3, UECHUNK versions 1 to 4, AKPK version 1, UE4PKG version 1 (UE4 packages:
  * described at its section, below). UPKG (Unreal Engine 1, 2, 2.5 and 3 packages: .u .utx .uax .usx .ukx
  * .umx .unr .upk .xxx and the maps and packages of games that renamed them), UECHUNK (files that are UE3 compressed
  * chunks back to back: texture file caches .tfc, fully compressed packages) and AKPK (Audiokinetic Wwise sound packs,
@@ -30,7 +30,8 @@
  * LZO1X stream as an LZOT segment (checked as it is made: its ops and view bytes make the block again), and RAW only a
  * block whose stream ends before the block does (bytes after its end marker, which version 1 refuses). UPKG 3 and
  * UECHUNK 3 keep such a block as an LZOM segment instead when the model makes it. Everything else (what they read, list
- * and the rest of the record) is the same. Versions 1 and 2 are kept, unchanged, for their records.
+ * and the rest of the record) is the same. Versions 1 and 2 are kept, unchanged, for their records. UECHUNK 4 is UECHUNK 3
+ * that also reads UE4's wide chunk headers (below); its record is version 3's, magic "VGUECH04".
  *
  * RECORD: the RAW region (every RAW segment's bytes and every unit, in file order), the gaps (zlib), the INDEX, then a
  * 64-byte trailer: a magic ("VGUPKG01", "VGUECH01", "VGAKPK01"; version 2: "VGUPKG02", "VGUECH02"; version 3: "VGUPKG03",
@@ -82,7 +83,11 @@
  * apart per block: a zlib header that inflates to the block's size, else an LZO1X stream that does); decoded one chunk
  * at a time, its view and record bytes written as they are made (texture caches reach gigabytes). MEMBERS: each
  * chunk's decoded bytes, "chunk_<its file offset as 12 hex digits>" (a TFC's texture mips; a fully compressed package
- * is one member that is itself a package, decoded by UPKG).
+ * is one member that is itself a package, decoded by UPKG). Version 4 also reads WIDE chunks, as UE4 writes compressed
+ * bulk data (FArchive::SerializeCompressed: FCompressedChunkInfo's fields are 64-bit): the same header and block table
+ * with every field 64 bits wide (the tag's high half zero; a file is wide throughout when its first header is). Little
+ * Nightmares' font assets keep their font files so (UE4PKG's BulkData member: one zlib chunk of 128 KiB blocks), which
+ * versions 1 to 3 do not recognise.
  *
  * AKPK. "AKPK", the header's size, version 1, the sizes of the language map, the sound bank table, the streamed file
  * table and (when the header has room for it) the external file table; the language map (count, then id and string
@@ -129,6 +134,7 @@ static const unsigned char PKG2_MAGIC[8] = { 'V', 'G', 'U', 'P', 'K', 'G', '0', 
 static const unsigned char ECH2_MAGIC[8] = { 'V', 'G', 'U', 'E', 'C', 'H', '0', '2' };
 static const unsigned char PKG3_MAGIC[8] = { 'V', 'G', 'U', 'P', 'K', 'G', '0', '3' };
 static const unsigned char ECH3_MAGIC[8] = { 'V', 'G', 'U', 'E', 'C', 'H', '0', '3' };
+static const unsigned char ECH4_MAGIC[8] = { 'V', 'G', 'U', 'E', 'C', 'H', '0', '4' };
 /* a record's version by its magic: 2 (UPKG 2, UECHUNK 2) may hold LZOT segments, 3 also LZOM ones */
 static int magic_ver(const unsigned char *m) { return m[7] - '0'; }
 
@@ -1420,30 +1426,60 @@ static int block_lzo(vbuild *B, uint64_t at, uint64_t n, uint64_t v_at, uint64_t
 
 /* A UE3 compressed chunk at file byte `at` (its bytes end at or before `end`), decoded to the view at v_at.
  * method: 1 zlib, 2 LZO1X, 0 told apart per block. Its file end in *cend, its decoded size in *vlen. */
-static int ue3_chunk(vbuild *B, uint64_t at, uint64_t end, uint64_t v_at, unsigned method, uint64_t *cend, uint64_t *vlen,
+/* A compressed chunk's header at byte at (before end): NARROW, as UE3 writes it (the tag, the block size, the compressed
+ * and decoded sums, 32-bit each, then per block its compressed and decoded sizes, 32-bit), or WIDE, as UE4 writes it
+ * (FCompressedChunkInfo: the same fields 64-bit each, the tag's high half zero; UE4's compressed bulk data, Little
+ * Nightmares' font files). Its fields, its length (hlen: the block table's end) and the block table (t, malloc'd: the
+ * caller frees it), checked to add up. A size past 32 bits in a wide header is refused (no block is that big). */
+typedef struct chead { uint64_t bs, csum, usum, nb, hlen; unsigned char *t; } chead;
+static uint64_t ch_word(const unsigned char *p, int wide) { return wide ? le64(p) : le32(p); }
+static void ch_block(const chead *H, int wide, uint64_t i, uint64_t *bc, uint64_t *bu)
+{
+    *bc = ch_word(H->t + (wide ? 16 : 8) * i, wide);
+    *bu = ch_word(H->t + (wide ? 16 : 8) * i + (wide ? 8 : 4), wide);
+}
+static int ch_head(const vg_reader *c, uint64_t at, uint64_t end, int wide, chead *H, const char *who, char *err, size_t errlen)
+{
+    unsigned char h[32];
+    const uint64_t w = wide ? 8 : 4, hn = 4 * w, ew = 2 * w;
+    memset(H, 0, sizeof *H);
+    if (end < at || end - at < hn || rd(c, at, h, (size_t)hn) != VG_OK || ch_word(h, wide) != UE_TAG) {
+        seterr(err, errlen, "%s: no compressed chunk at byte %llu", who, (unsigned long long)at); return VG_ERR;
+    }
+    H->bs = ch_word(h + w, wide); H->csum = ch_word(h + 2 * w, wide); H->usum = ch_word(h + 3 * w, wide);
+    if (H->bs == 0 || H->bs > UE_MAX_BLOCK) { seterr(err, errlen, "%s: the chunk at byte %llu has a block size of %llu", who, (unsigned long long)at, (unsigned long long)H->bs); return VG_ERR; }
+    if (wide && (H->csum > end - at || H->usum > (uint64_t)UE_MAX_CHUNKS * H->bs)) {   /* (64-bit sums: bounded before any arithmetic) */ seterr(err, errlen, "%s: the chunk at byte %llu states more bytes than it can hold", who, (unsigned long long)at); return VG_ERR; }
+    H->nb = (H->usum + H->bs - 1) / H->bs;
+    if (H->nb > UE_MAX_CHUNKS || ew * H->nb > end - at - hn) { seterr(err, errlen, "%s: the chunk at byte %llu holds more blocks than it has room for", who, (unsigned long long)at); return VG_ERR; }
+    H->t = malloc((size_t)(ew * H->nb + 1));
+    if (!H->t) { seterr(err, errlen, "%s: out of memory", who); return VG_ERR; }
+    if (rd(c, at + hn, H->t, (size_t)(ew * H->nb)) != VG_OK) { free(H->t); H->t = NULL; seterr(err, errlen, "%s: the container does not read", who); return VG_ERR; }
+    H->hlen = hn + ew * H->nb;
+    uint64_t sc = 0, su = 0;
+    for (uint64_t i = 0; i < H->nb; ++i) {
+        uint64_t bc, bu;
+        ch_block(H, wide, i, &bc, &bu);
+        if (bu > H->bs || bc > end - at) { su = UINT64_MAX / 2; break; }
+        sc += bc; su += bu;
+    }
+    if (su != H->usum || sc != H->csum || sc > end - at - H->hlen) {
+        free(H->t); H->t = NULL; seterr(err, errlen, "%s: the chunk at byte %llu does not add up", who, (unsigned long long)at); return VG_ERR;
+    }
+    return VG_OK;
+}
+
+static int ue3_chunk(vbuild *B, uint64_t at, uint64_t end, uint64_t v_at, unsigned method, int wide, uint64_t *cend, uint64_t *vlen,
                      char *err, size_t errlen)
 {
-    unsigned char h[16];
-    if (end < at || end - at < 16 || rd(B->c, at, h, 16) != VG_OK || le32(h) != UE_TAG) {
-        seterr(err, errlen, "%s: no compressed chunk at byte %llu", B->who, (unsigned long long)at); return VG_ERR;
-    }
-    uint64_t bs = le32(h + 4), csum = le32(h + 8), usum = le32(h + 12);
-    if (bs == 0 || bs > UE_MAX_BLOCK) { seterr(err, errlen, "%s: the chunk at byte %llu has a block size of %llu", B->who, (unsigned long long)at, (unsigned long long)bs); return VG_ERR; }
-    uint64_t nb = (usum + bs - 1) / bs;
-    if (nb > UE_MAX_CHUNKS || 8 * nb > end - at - 16) { seterr(err, errlen, "%s: the chunk at byte %llu holds more blocks than it has room for", B->who, (unsigned long long)at); return VG_ERR; }
-    unsigned char *t = malloc((size_t)(8 * nb + 1));
-    if (!t) { seterr(err, errlen, "%s: out of memory", B->who); return VG_ERR; }
-    if (rd(B->c, at + 16, t, (size_t)(8 * nb)) != VG_OK) { free(t); seterr(err, errlen, "%s: the container does not read", B->who); return VG_ERR; }
-    uint64_t sc = 0, su = 0;
-    for (uint64_t i = 0; i < nb; ++i) { sc += le32(t + 8 * i); su += le32(t + 8 * i + 4); if (le32(t + 8 * i + 4) > bs) su = UINT64_MAX / 2; }
-    uint64_t data = at + 16 + 8 * nb;
-    if (su != usum || sc != csum || sc > end - data) {
-        free(t); seterr(err, errlen, "%s: the chunk at byte %llu does not add up", B->who, (unsigned long long)at); return VG_ERR;
-    }
-    if (v_room(B, v_at + usum, err, errlen) != VG_OK || seg_raw(B, at, 16 + 8 * nb, err, errlen) != VG_OK) { free(t); return VG_ERR; }
+    chead H;
+    if (ch_head(B->c, at, end, wide, &H, B->who, err, errlen) != VG_OK) return VG_ERR;
+    unsigned char *t = H.t;
+    uint64_t nb = H.nb, usum = H.usum, data = at + H.hlen;
+    if (v_room(B, v_at + usum, err, errlen) != VG_OK || seg_raw(B, at, H.hlen, err, errlen) != VG_OK) { free(t); return VG_ERR; }
     uint64_t p = data, v = v_at;
     for (uint64_t i = 0; i < nb; ++i) {
-        uint64_t bc = le32(t + 8 * i), bu = le32(t + 8 * i + 4), made = 0;
+        uint64_t bc, bu, made = 0;
+        ch_block(&H, wide, i, &bc, &bu);
         int r;
         unsigned char zh[2] = { 0, 0 };
         unsigned m = method;
@@ -1647,7 +1683,7 @@ static int pk_view(upkg *k, vbuild *B, char *err, size_t errlen)
             if (s[j].uat < s[i].uat + s[i].un && s[i].uat < s[j].uat + s[j].un) { free(s); seterr(err, errlen, "upkg: two chunks decode to the same bytes"); return VG_ERR; }
         if (seg_raw(B, p, s[i].cat - p, err, errlen) != VG_OK) { free(s); return VG_ERR; }
         uint64_t cend, vlen;
-        if (ue3_chunk(B, s[i].cat, s[i].cat + s[i].cn, s[i].uat, k->cflags, &cend, &vlen, err, errlen) != VG_OK) { free(s); return VG_ERR; }
+        if (ue3_chunk(B, s[i].cat, s[i].cat + s[i].cn, s[i].uat, k->cflags, 0, &cend, &vlen, err, errlen) != VG_OK) { free(s); return VG_ERR; }
         if (vlen != s[i].un) { seterr(err, errlen, "upkg: chunk %llu decodes to %llu bytes, not its %llu", (unsigned long long)i, (unsigned long long)vlen, (unsigned long long)s[i].un); free(s); return VG_ERR; }
         if (seg_raw(B, cend, s[i].cat + s[i].cn - cend, err, errlen) != VG_OK) { free(s); return VG_ERR; }
         p = s[i].cat + s[i].cn;
@@ -1995,19 +2031,20 @@ const vg_plugin vg_plugin_upkg3 = {
 /* ---- UECHUNK: UE3 compressed chunks back to back (texture file caches, fully compressed packages) ---------------- */
 /* ================================================================================================================== */
 
-typedef struct echunks { uint64_t *at, *v_at, *v_n; uint64_t n, cap; } echunks;
+typedef struct echunks { uint64_t *at, *v_at, *v_n; uint64_t n, cap; int wide; } echunks;
 
 static void ech_free(echunks *E) { free(E->at); free(E->v_at); free(E->v_n); memset(E, 0, sizeof *E); }
 
-/* The chunks from their headers alone (list never decodes a block): each one's file offset and decoded place. */
-static int ech_scan_(const vg_reader *c, echunks *E, char *err, size_t errlen)
+/* The chunks from their headers alone (list never decodes a block): each one's file offset and decoded place. wide: a
+ * file whose first chunk's header is wide (UE4's) is read as wide chunks throughout (version 4); else narrow (UE3's). */
+static int ech_scan_(const vg_reader *c, echunks *E, int wide_ok, char *err, size_t errlen)
 {
     memset(E, 0, sizeof *E);
     uint64_t p = 0, v = 0;
-    unsigned char *t = NULL;
-    size_t tcap = 0;
+    unsigned char w0[8];
+    if (wide_ok && c->size >= 8 && rd(c, 0, w0, 8) == VG_OK && le32(w0) == UE_TAG && le32(w0 + 4) == 0) E->wide = 1;   /* (a narrow chunk's block size is never 0) */
     while (p < c->size) {
-        if (E->n == UE_MAX_CHUNKS) { free(t); seterr(err, errlen, "uechunk: more than %u chunks", UE_MAX_CHUNKS); return VG_ERR; }
+        if (E->n == UE_MAX_CHUNKS) { seterr(err, errlen, "uechunk: more than %u chunks", UE_MAX_CHUNKS); return VG_ERR; }
         if (E->n == E->cap) {
             uint64_t k = E->cap ? 2 * E->cap : 64;
             uint64_t *x = realloc(E->at, (size_t)k * 8);
@@ -2016,40 +2053,26 @@ static int ech_scan_(const vg_reader *c, echunks *E, char *err, size_t errlen)
             if (y) E->v_at = y;
             uint64_t *z = y ? realloc(E->v_n, (size_t)k * 8) : NULL;
             if (z) E->v_n = z;
-            if (!z) { free(t); seterr(err, errlen, "uechunk: out of memory"); return VG_ERR; }
+            if (!z) { seterr(err, errlen, "uechunk: out of memory"); return VG_ERR; }
             E->cap = k;
         }
-        unsigned char h[16];
-        if (c->size - p < 16 || rd(c, p, h, 16) != VG_OK || le32(h) != UE_TAG) { free(t); seterr(err, errlen, "uechunk: no compressed chunk at byte %llu", (unsigned long long)p); return VG_ERR; }
-        uint64_t bs = le32(h + 4), csum = le32(h + 8), usum = le32(h + 12);
-        if (bs == 0 || bs > UE_MAX_BLOCK) { free(t); seterr(err, errlen, "uechunk: the chunk at byte %llu has a block size of %llu", (unsigned long long)p, (unsigned long long)bs); return VG_ERR; }
-        uint64_t nb = (usum + bs - 1) / bs;
-        if (nb > UE_MAX_CHUNKS || 8 * nb > c->size - p - 16) { free(t); seterr(err, errlen, "uechunk: the chunk at byte %llu holds more blocks than it has room for", (unsigned long long)p); return VG_ERR; }
-        if (8 * nb + 1 > tcap) {
-            unsigned char *q = realloc(t, (size_t)(8 * nb + 1));
-            if (!q) { free(t); seterr(err, errlen, "uechunk: out of memory"); return VG_ERR; }
-            t = q;
-            tcap = (size_t)(8 * nb + 1);
-        }
-        if (rd(c, p + 16, t, (size_t)(8 * nb)) != VG_OK) { free(t); seterr(err, errlen, "uechunk: the container does not read"); return VG_ERR; }
-        uint64_t sc = 0, su = 0;
-        for (uint64_t i = 0; i < nb; ++i) { sc += le32(t + 8 * i); su += le32(t + 8 * i + 4); if (le32(t + 8 * i + 4) > bs) su = UINT64_MAX / 2; }
-        if (su != usum || sc != csum || sc > c->size - p - 16 - 8 * nb) { free(t); seterr(err, errlen, "uechunk: the chunk at byte %llu does not add up", (unsigned long long)p); return VG_ERR; }
+        chead H;
+        if (ch_head(c, p, c->size, E->wide, &H, "uechunk", err, errlen) != VG_OK) return VG_ERR;
+        free(H.t);
         E->at[E->n] = p;
         E->v_at[E->n] = v;
-        E->v_n[E->n] = usum;
+        E->v_n[E->n] = H.usum;
         E->n++;
-        p += 16 + 8 * nb + sc;
-        v += usum;
+        p += H.hlen + H.csum;
+        v += H.usum;
     }
-    free(t);
     if (E->n == 0) { seterr(err, errlen, "uechunk: no chunk"); return VG_ERR; }
     return VG_OK;
 }
 
-static int ech_scan(const vg_reader *c, echunks *E, char *err, size_t errlen)
+static int ech_scan(const vg_reader *c, echunks *E, int wide_ok, char *err, size_t errlen)
 {
-    int rc = ech_scan_(c, E, err, errlen);
+    int rc = ech_scan_(c, E, wide_ok, err, errlen);
     if (rc != VG_OK) ech_free(E);
     return rc;
 }
@@ -2084,20 +2107,35 @@ static int uechunk_recognise(const vg_reader *c)
     return le32(h + 16) <= cs && le32(h + 20) <= bs;
 }
 
-static int uechunk_list(const vg_reader *c, vg_member_fn fn, void *user, char *err, size_t errlen)
+static int uechunk_list_v(const vg_reader *c, int wide_ok, vg_member_fn fn, void *user, char *err, size_t errlen)
 {
     echunks E;
     ulayout L;
     mlist ml;
     memset(&L, 0, sizeof L);
     memset(&ml, 0, sizeof ml);
-    int rc = ech_scan(c, &E, err, errlen);
+    int rc = ech_scan(c, &E, wide_ok, err, errlen);
     if (rc == VG_OK) rc = ech_members(&E, &L, &ml, err, errlen);
     if (rc == VG_OK) rc = mlist_emit(&ml, "uechunk", fn, user, err, errlen);
     ech_free(&E);
     ul_free(&L);
     mlist_free(&ml);
     return rc;
+}
+static int uechunk_list(const vg_reader *c, vg_member_fn fn, void *user, char *err, size_t errlen) { return uechunk_list_v(c, 0, fn, user, err, errlen); }
+static int uechunk4_list(const vg_reader *c, vg_member_fn fn, void *user, char *err, size_t errlen) { return uechunk_list_v(c, 1, fn, user, err, errlen); }
+
+/* version 4 also recognises a file whose first chunk's header is wide (UE4's FCompressedChunkInfo) */
+static int uechunk4_recognise(const vg_reader *c)
+{
+    if (uechunk_recognise(c)) return 1;
+    unsigned char h[48];
+    if (c->size < 48 || rd(c, 0, h, 48) != VG_OK || le64(h) != UE_TAG) return 0;
+    uint64_t bs = le64(h + 8), cs = le64(h + 16), us = le64(h + 24);
+    if (bs < 4096 || bs > UE_MAX_BLOCK || (bs & (bs - 1)) || us == 0 || us > (uint64_t)UE_MAX_CHUNKS * bs || cs > c->size) return 0;
+    uint64_t nb = (us + bs - 1) / bs;
+    if (32 + 16 * nb > c->size) return 0;
+    return le64(h + 32) <= cs && le64(h + 40) <= bs;   /* the first block's sizes */
 }
 
 /* a record known only by its tail (index and trailer) at its end: what ul_load reads of it */
@@ -2115,7 +2153,7 @@ static int tailr_read(void *ctx, uint64_t at, void *buf, size_t n)
  * RAW bytes are the container's own, and the index is read back as the encoder reads it. */
 static int uechunk_decode_v(const vg_reader *c, int v2, vg_writer *content, vg_writer *record, char *err, size_t errlen)
 {
-    const unsigned char *magic = v2 >= 3 ? ECH3_MAGIC : v2 ? ECH2_MAGIC : ECH_MAGIC;
+    const unsigned char *magic = v2 >= 4 ? ECH4_MAGIC : v2 >= 3 ? ECH3_MAGIC : v2 ? ECH2_MAGIC : ECH_MAGIC;
     echunks E;
     vbuild B;
     ulayout L;
@@ -2123,7 +2161,7 @@ static int uechunk_decode_v(const vg_reader *c, int v2, vg_writer *content, vg_w
     int rc = VG_ERR;
     memset(&B, 0, sizeof B);
     memset(&L, 0, sizeof L);
-    if (ech_scan(c, &E, err, errlen) != VG_OK) return VG_ERR;
+    if (ech_scan(c, &E, v2 >= 4, err, errlen) != VG_OK) return VG_ERR;
     B.who = "uechunk";
     B.c = c;
     B.decode = 1;
@@ -2142,7 +2180,7 @@ static int uechunk_decode_v(const vg_reader *c, int v2, vg_writer *content, vg_w
         uint64_t cend, vlen, end = i + 1 < E.n ? E.at[i + 1] : c->size;
         B.v_base = E.v_at[i];
         B.vn = B.v_base;
-        if (ue3_chunk(&B, E.at[i], end, E.v_at[i], 0, &cend, &vlen, err, errlen) != VG_OK) goto done;
+        if (ue3_chunk(&B, E.at[i], end, E.v_at[i], 0, E.wide, &cend, &vlen, err, errlen) != VG_OK) goto done;
         if (cend != end || vlen != E.v_n[i]) { seterr(err, errlen, "uechunk: the chunk at byte %llu does not read as its header says", (unsigned long long)E.at[i]); goto done; }
         if (vlen && content->write(content->ctx, B.v, (size_t)vlen) != VG_OK) { seterr(err, errlen, "uechunk: the content cannot be written"); goto done; }
         if (B.raw.n && record->write(record->ctx, B.raw.p, B.raw.n) != VG_OK) { seterr(err, errlen, "uechunk: the record cannot be written"); goto done; }
@@ -2190,6 +2228,15 @@ done:
 static int uechunk_decode(const vg_reader *c, vg_writer *content, vg_writer *record, char *err, size_t errlen) { return uechunk_decode_v(c, 0, content, record, err, errlen); }
 static int uechunk2_decode(const vg_reader *c, vg_writer *content, vg_writer *record, char *err, size_t errlen) { return uechunk_decode_v(c, 2, content, record, err, errlen); }
 static int uechunk3_decode(const vg_reader *c, vg_writer *content, vg_writer *record, char *err, size_t errlen) { return uechunk_decode_v(c, 3, content, record, err, errlen); }
+static int uechunk4_decode(const vg_reader *c, vg_writer *content, vg_writer *record, char *err, size_t errlen) { return uechunk_decode_v(c, 4, content, record, err, errlen); }
+static uint64_t uechunk4_encoded_size(const vg_reader *content, const vg_reader *record, char *err, size_t errlen)
+{
+    return uenc_size(content, record, ECH4_MAGIC, "uechunk", err, errlen);
+}
+static void *uechunk4_encoder_open(const vg_reader *content, const vg_reader *record, char *err, size_t errlen)
+{
+    return uenc_open(content, record, ECH4_MAGIC, "uechunk", err, errlen);
+}
 static uint64_t uechunk3_encoded_size(const vg_reader *content, const vg_reader *record, char *err, size_t errlen)
 {
     return uenc_size(content, record, ECH3_MAGIC, "uechunk", err, errlen);
@@ -2234,6 +2281,13 @@ const vg_plugin vg_plugin_uechunk3 = {
     VG_PLUGIN_ABI, "UECHUNK", 3,
     "Unreal Engine 3 compressed chunks back to back (a texture file cache .tfc, a fully compressed package): each chunk; LZO blocks by the LZ model, else their ops",
     uechunk_recognise, uechunk_list, uechunk3_decode, uechunk3_encoded_size, uechunk3_encoder_open, uenc_read, uenc_close,
+    0, NULL, NULL, NULL, NULL
+};
+
+const vg_plugin vg_plugin_uechunk4 = {
+    VG_PLUGIN_ABI, "UECHUNK", 4,
+    "Unreal Engine compressed chunks back to back: UE3's (a texture file cache .tfc, a fully compressed package) and UE4's 64-bit headers (compressed bulk data): each chunk; LZO blocks by the LZ model, else their ops",
+    uechunk4_recognise, uechunk4_list, uechunk4_decode, uechunk4_encoded_size, uechunk4_encoder_open, uenc_read, uenc_close,
     0, NULL, NULL, NULL, NULL
 };
 

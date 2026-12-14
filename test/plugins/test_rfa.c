@@ -2,7 +2,9 @@
  * bodies, lzmodel.h, made again bit for bit in a third of version 1's record at most). Synthetic archives: files of one and of
  * many LZO1X segments (made here by a plain greedy LZO1X writer: first literals, literal runs short and long, matches of
  * every length with 0 to 3 literals after them), a segment stored as it is, files sharing their bytes, an empty file, a
- * stored archive (flag 0); damaged archives and records; then real archives given on the command line. */
+ * stored archive (flag 0); damaged archives and records; data that only looks like an archive's header (a directory whose
+ * first file list would refuse, as UE4 NavCollision exports of Little Nightmares) is not recognised, while an archive whose
+ * first file reads and a later one does not is still recognised and refused; then real archives given on the command line. */
 #include "ppc.h"
 
 static unsigned char *TEXT, *MIXED, *RAND;
@@ -115,6 +117,61 @@ static void case_rfa(void)
     free(s.p);
 }
 
+/* a directory by hand: the header (directory offset, flag), data bytes up to it, then the entries */
+typedef struct ent { const char *name; uint32_t cs, us, off; } ent;
+static ptest_buf hand_rfa(uint32_t flag, uint32_t data_n, const ent *e, int n)
+{
+    ptest_buf a = { 0 };
+    w32(&a, 8 + data_n); w32(&a, flag);
+    for (uint32_t k = 0; k < data_n; ++k) w8(&a, (unsigned)(k * 13 + 1));
+    w32(&a, (uint32_t)n);
+    for (int i = 0; i < n; ++i) { w32(&a, (uint32_t)strlen(e[i].name)); wbytes(&a, e[i].name, strlen(e[i].name)); w32(&a, e[i].cs); w32(&a, e[i].us); w32(&a, e[i].off); w32(&a, 0); w32(&a, 0); w32(&a, 0); }
+    for (int k = 0; k < 40; ++k) w8(&a, (unsigned)(k * 7));   /* (bytes after it, as a NavCollision's go on) */
+    return a;
+}
+
+static int recognised(const vg_plugin *Q, const ptest_buf *a)
+{
+    ptest_mem m;
+    vg_reader r = ptest_reader(&m, a->p, a->n);
+    return Q->recognise(&r);
+}
+
+static void case_lookalike(void)
+{
+    const vg_plugin *Q[2] = { vg_plugin_find("RFA", 1), vg_plugin_find("RFA", 2) };
+    char err[256];
+    listing l;
+    /* Little Nightmares' NavCollision_24 of SM_MusicBox: a directory at 36, one file "#", its sizes past the file */
+    ent nav[] = { { "#", 0, 0x48000000u, 0x5D000000u } };
+    ent stored_sizes[] = { { "a.con", 10, 11, 8 } };            /* stored, two sizes */
+    ent no_stored[] = { { "a.con", 0, 5, 8 } };                  /* decoded bytes of none stored */
+    ent in_header[] = { { "a.con", 10, 10, 4 } };                /* its data in the header */
+    ent past_dir[] = { { "a.con", 30, 30, 20 } };                /* its data past the directory */
+    ent good[] = { { "a.con", 10, 10, 8 }, { "b.con", 5, 5, 18 } };
+    ent later_bad[] = { { "a.con", 10, 10, 8 }, { "b.con", 5, 6, 18 } };
+    ent empty_first[] = { { "e.con", 0, 0, 0 }, { "a.con", 10, 10, 8 } };
+    struct { const char *label; uint32_t data_n; const ent *e; int n; int want; } C[] = {
+        { "NavCollision", 28, nav, 1, 0 }, { "stored, two sizes", 40, stored_sizes, 1, 0 }, { "none stored", 40, no_stored, 1, 0 },
+        { "in the header", 40, in_header, 1, 0 }, { "past the directory", 40, past_dir, 1, 0 },
+        { "two good files", 40, good, 2, 1 }, { "a later file bad", 40, later_bad, 2, 1 }, { "an empty first file", 40, empty_first, 2, 1 },
+    };
+    for (size_t i = 0; i < sizeof C / sizeof C[0]; ++i)
+        for (int q = 0; q < 2; ++q) {
+            ptest_buf a = hand_rfa(0, C[i].data_n, C[i].e, C[i].n);
+            int got = recognised(Q[q], &a);
+            CHECK(got == C[i].want);
+            if (got != C[i].want) fprintf(stderr, "  rfa %d %s: recognised %d\n", q + 1, C[i].label, got);
+            /* what list does is unchanged: a look-alike and a later bad file are refused, the good ones listed */
+            P = Q[q];
+            int lr = do_list(a.p, a.n, &l, err);
+            CHECK((lr == VG_OK) == (C[i].want && C[i].e != later_bad));
+            if (lr == VG_OK) free_listing(&l);
+            free(a.p);
+        }
+    P = Q[0];
+}
+
 int main(int argc, char **argv)
 {
     P = vg_plugin_find("RFA", 1);
@@ -124,6 +181,7 @@ int main(int argc, char **argv)
     make_sources();
     fprintf(stderr, "Refractor archives\n");
     case_rfa();
+    case_lookalike();
     for (int i = 1; i < argc; ++i) real_file(argv[i], NULL);
     free(TEXT); free(MIXED); free(RAND);
     return PTEST_DONE();

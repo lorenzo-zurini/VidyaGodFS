@@ -1,4 +1,5 @@
-/* test_unreal.c - the Unreal plugins: UPKG and UECHUNK versions 1, 2 and 3 (3: LZO blocks by the LZ model), AKPK version 1.
+/* test_unreal.c - the Unreal plugins: UPKG and UECHUNK versions 1, 2 and 3 (3: LZO blocks by the LZ model), UECHUNK 4
+ * (UE4's wide chunk headers), AKPK version 1.
  *
  * UPKG: packages made here in each variant the plugin reads - Unreal Engine 1 (version 61: NUL-terminated names; 68),
  * OldUnreal 227 (an export flagged 0x100 with 4 more bytes), Unreal Engine 2 (128/29, a UTF-16 name), Vengeance (141/56
@@ -17,6 +18,12 @@
  * version 1; a version 1 record still rebuilds through version 1 and is refused by version 2, and the other way round.
  * UNREAL_VERSION (1 or 2, default 2) picks the version real files are run with.
  *
+ * Version 4 (UECHUNK 4): UE4's compressed bulk data (64-bit chunk headers, as Little Nightmares' font assets keep their
+ * font files): two wide chunks (zlib blocks, one stored by hand: a token unit; LZO blocks: the LZ model) round-trip
+ * with their members; versions 1 to 3 do not recognise them; a narrow texture cache reads as version 3 reads it (the
+ * same content and record but its magic); a wide chunk that does not add up, a field past 32 bits, a narrow chunk after
+ * a wide one and a file cut short are refused; each version's encoder refuses the other's record.
+ *
  * Extra arguments are real files (read only) to round-trip with whichever plugin recognises them, reported: members,
  * units (zlib family / tokens), RAW bytes, record size, decode and rebuild speed. Run it under ASan (VGFS_SANITIZE=ON)
  * for the fuzz loops to mean something.
@@ -31,7 +38,7 @@
 #include <time.h>
 #include <unistd.h>
 
-static const vg_plugin *UP, *EC, *AK, *P, *UP1, *EC1, *UP2, *EC2, *UP3, *EC3;
+static const vg_plugin *UP, *EC, *AK, *P, *UP1, *EC1, *UP2, *EC2, *UP3, *EC3, *EC4;
 static int VER = 1;   /* the version UP and EC are */
 
 static uint64_t rs = 0x9E3779B97F4A7C15ull;
@@ -531,6 +538,30 @@ static void ue3_chunk_make(bb *o, const unsigned char *src, size_t n, uint32_t b
     free(z);
 }
 
+/* a UE4 (wide) chunk of src: every field 64-bit, block kinds by method as ue3_chunk_make's */
+static void ue4_chunk_make(bb *o, const unsigned char *src, size_t n, uint32_t bs, int method)
+{
+    size_t nb = (n + bs - 1) / bs;
+    bb data = { 0 };
+    size_t hat = o->n;
+    u64(o, 0x9E2A83C1u); u64(o, bs); u64(o, 0); u64(o, (uint64_t)n);
+    size_t tat = o->n;
+    for (size_t i = 0; i < nb; ++i) { u64(o, 0); u64(o, 0); }
+    unsigned char *z = malloc(2 * bs + 1024);
+    for (size_t i = 0; i < nb; ++i) {
+        size_t m = n - i * bs < bs ? n - i * bs : bs, zn;
+        if (method == 2) zn = lzo_encode(src + i * bs, m, z);
+        else if (method == 3 && i == 2) zn = zlib_stored(src + i * bs, m, z);
+        else { uLongf q = 2 * bs + 1024; compress2(z, &q, src + i * bs, (uLong)m, 9); zn = q; }
+        put(&data, z, zn);
+        set32(o, tat + 16 * i, (uint32_t)zn); set32(o, tat + 16 * i + 8, (uint32_t)m);
+    }
+    set32(o, hat + 16, (uint32_t)data.n);
+    put(o, data.p, data.n);
+    free(data.p);
+    free(z);
+}
+
 /* the package as a file: the view itself, or compressed as its family does */
 static bb make_package(int v, int method)
 {
@@ -773,6 +804,105 @@ static void test_chunks(int rounds)
     free(record.p);
     free(src);
     free(f.p);
+}
+
+/* ---- UECHUNK 4: UE4's compressed bulk data (wide chunk headers) ---------------------------------------------------- */
+
+static int foreign_refused(const vg_plugin *Q, const ptest_buf *content, const ptest_buf *record);
+
+static int narrow_recognised(const unsigned char *a, size_t n)
+{
+    ptest_mem m;
+    vg_reader r = ptest_reader(&m, a, n);
+    return EC1->recognise(&r) || EC2->recognise(&r) || EC3->recognise(&r);
+}
+
+static void test_wide(int rounds)
+{
+    char err[256] = "";
+    const vg_plugin *was = P;
+    P = EC4;
+    size_t na = 300000, nb = 5000;
+    unsigned char *src = malloc(na + nb);
+    for (size_t k = 0; k < na + nb; ++k) src[k] = k % 7 ? (unsigned char)"glyf loca cmap hmtx "[(k / 3) % 20] : (unsigned char)rnd();
+    bb f = { 0 };
+    ue4_chunk_make(&f, src, na, 131072, 3);   /* three blocks: zlib, zlib, stored by hand */
+    size_t at_b = f.n;
+    ue4_chunk_make(&f, src + na, nb, 131072, 2);   /* one LZO block */
+    ptest_mem mm;
+    vg_reader r = ptest_reader(&mm, f.p, f.n);
+    CHECK(EC4->recognise(&r) == 1);
+    CHECK(!narrow_recognised(f.p, f.n));
+    {   /* versions 1 to 3 refuse it outright */
+        listing l;
+        const vg_plugin *Q[3] = { EC1, EC2, EC3 };
+        for (int q = 0; q < 3; ++q) { P = Q[q]; CHECK(do_list(f.p, f.n, &l, err) == VG_ERR); }
+        P = EC4;
+    }
+    ptest_buf content, record;
+    int ok = round_trip(f.p, f.n, &content, &record, err);
+    CHECK(ok);
+    if (!ok) fprintf(stderr, "  wide chunks: %s\n", err);
+    else {
+        CHECK(content.n == na + nb && memcmp(content.p, src, na + nb) == 0);
+        CHECK(record.n >= 64 && memcmp(record.p + record.n - 64, "VGUECH04", 8) == 0);
+        listing l;
+        CHECK(do_list(f.p, f.n, &l, err) == VG_OK);
+        char nm[32];
+        snprintf(nm, sizeof nm, "chunk_%012llx", (unsigned long long)at_b);
+        CHECK(l.n == 2 && strcmp(l.m[0].path, "chunk_000000000000") == 0 && l.m[0].size == na && strcmp(l.m[1].path, nm) == 0 && l.m[1].size == nb);
+        free_listing(&l);
+        rstats s;
+        record_stats(&record, &s);
+        CHECK(s.fam == 2 && s.tok == 1 && s.lzom + s.lzot == 1);   /* zlib's own blocks, the hand-stored one, the LZO one */
+        CHECK(s.rawseg >= 2 * (32 + 16));                          /* both wide headers kept as they are */
+        CHECK(foreign_refused(EC3, &content, &record));
+        fprintf(stderr, "  v4 %-26s           %6zu bytes, content %6zu, record %6zu (units %llu family, %llu tokens; LZ %llu)\n", "UE4 bulk data", f.n, content.n, record.n,
+                (unsigned long long)s.fam, (unsigned long long)s.tok, (unsigned long long)(s.lzom + s.lzot));
+        fuzz(f.p, f.n, &record, &content, rounds);
+        free(content.p);
+        free(record.p);
+    }
+    /* damaged: the compressed sum one off; a block size past 32 bits; a narrow chunk after a wide one; cut short */
+    bb d = { 0 };
+    put(&d, f.p, f.n);
+    d.p[16] ^= 1;
+    CHECK(do_decode(d.p, d.n, &content, &record, err) == VG_ERR);
+    free(content.p); free(record.p);
+    memcpy(d.p, f.p, f.n);
+    d.p[12] = 1;   /* the block size's high half */
+    { ptest_mem m2; vg_reader r2 = ptest_reader(&m2, d.p, d.n); CHECK(EC4->recognise(&r2) == 0); }
+    CHECK(do_decode(d.p, d.n, &content, &record, err) == VG_ERR);
+    free(content.p); free(record.p);
+    memcpy(d.p, f.p, f.n);
+    d.n = at_b;
+    ue3_chunk_make(&d, src + na, nb, 16384, 1);
+    CHECK(do_decode(d.p, d.n, &content, &record, err) == VG_ERR);
+    free(content.p); free(record.p);
+    CHECK(do_decode(f.p, f.n - 5, &content, &record, err) == VG_ERR);
+    free(content.p); free(record.p);
+    free(d.p);
+    /* a narrow (UE3) texture cache: version 4 reads it as version 3 does, its record but the magic the same */
+    bb t = { 0 };
+    ue3_chunk_make(&t, src, 70000, 16384, 4);
+    ue3_chunk_make(&t, src + 70000, 9000, 16384, 1);
+    ptest_buf c3, r3, c4, r4;
+    P = EC3;
+    int ok3 = round_trip(t.p, t.n, &c3, &r3, err);
+    P = EC4;
+    int ok4 = round_trip(t.p, t.n, &c4, &r4, err);
+    CHECK(ok3 && ok4);
+    if (ok3 && ok4) {
+        CHECK(c3.n == c4.n && memcmp(c3.p, c4.p, c3.n) == 0 && r3.n == r4.n);
+        CHECK(r3.n == r4.n && memcmp(r3.p, r4.p, r3.n - 64) == 0 && memcmp(r3.p + r3.n - 56, r4.p + r4.n - 56, 56) == 0);
+        CHECK(memcmp(r4.p + r4.n - 64, "VGUECH04", 8) == 0 && memcmp(r3.p + r3.n - 64, "VGUECH03", 8) == 0);
+        CHECK(foreign_refused(EC3, &c4, &r4) && foreign_refused(EC4, &c3, &r3));
+    }
+    free(c3.p); free(r3.p); free(c4.p); free(r4.p);
+    free(t.p);
+    free(f.p);
+    free(src);
+    P = was;
 }
 
 /* ---- the LZO1X decoder, on streams made here ---------------------------------------------------------------------- */
@@ -1045,7 +1175,7 @@ static int big_file(const char *path, const char *base, uint64_t size)
     snprintf(rp, sizeof rp, "%s/unreal_test_record.%d", tmpd, (int)getpid());
     fdr a = { open(path, O_RDONLY) };
     vg_reader r = { &a, size, fdr_read };
-    P = UP->recognise(&r) ? UP : EC->recognise(&r) ? EC : AK->recognise(&r) ? AK : NULL;
+    P = UP->recognise(&r) ? UP : EC->recognise(&r) ? EC : EC4->recognise(&r) ? EC4 : AK->recognise(&r) ? AK : NULL;
     if (!P) { fprintf(stderr, "  %-60.60s not recognised\n", base); close(a.fd); return 0; }
     listing l;
     memset(&l, 0, sizeof l);
@@ -1104,7 +1234,9 @@ int main(int argc, char **argv)
     EC2 = vg_plugin_find("UECHUNK", 2);
     UP3 = vg_plugin_find("UPKG", 3);
     EC3 = vg_plugin_find("UECHUNK", 3);
-    CHECK(UP3 && EC3);
+    EC4 = vg_plugin_find("UECHUNK", 4);
+    CHECK(UP3 && EC3 && EC4);
+    if (!UP3 || !EC3 || !EC4) return PTEST_DONE();
     AK = vg_plugin_find("AKPK", 1);
     CHECK(UP1 && EC1 && UP2 && EC2 && AK);
     if (!UP1 || !EC1 || !UP2 || !EC2 || !AK) return PTEST_DONE();
@@ -1123,7 +1255,7 @@ int main(int argc, char **argv)
         if (!a) { fprintf(stderr, "  %s: does not read\n", argv[ai]); CHECK(0); continue; }
         ptest_mem m;
         vg_reader r = ptest_reader(&m, a, n);
-        P = UP->recognise(&r) ? UP : EC->recognise(&r) ? EC : AK->recognise(&r) ? AK : NULL;
+        P = UP->recognise(&r) ? UP : EC->recognise(&r) ? EC : EC4->recognise(&r) ? EC4 : AK->recognise(&r) ? AK : NULL;
         const char *base = strrchr(argv[ai], '/') ? strrchr(argv[ai], '/') + 1 : argv[ai];
         if (!P) { fprintf(stderr, "  %-60.60s not recognised\n", base); free(a); continue; }
         listing l;
@@ -1169,6 +1301,7 @@ int main(int argc, char **argv)
         test_chunks(rounds);
     }
     test_lzot();
+    test_wide(rounds);
     test_akpk(rounds);
     for (size_t i = 0; i < NX; ++i) free(XDATA[i]);
     return PTEST_DONE();

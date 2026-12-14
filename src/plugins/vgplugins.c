@@ -76,6 +76,7 @@ extern const vg_plugin vg_plugin_arenabsa;
 extern const vg_plugin vg_plugin_uechunk;
 extern const vg_plugin vg_plugin_uechunk2;
 extern const vg_plugin vg_plugin_uechunk3;
+extern const vg_plugin vg_plugin_uechunk4;
 extern const vg_plugin vg_plugin_upkg;
 extern const vg_plugin vg_plugin_upkg2;
 extern const vg_plugin vg_plugin_upkg3;
@@ -252,6 +253,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_uechunk,
     &vg_plugin_uechunk2,
     &vg_plugin_uechunk3,
+    &vg_plugin_uechunk4,
     &vg_plugin_uepak,
     &vg_plugin_uepak2,
     &vg_plugin_ufospk,

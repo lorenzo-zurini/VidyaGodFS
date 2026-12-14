@@ -182,19 +182,28 @@ static const sr_plugin SP2 = { "rfa", { 'V', 'G', 'R', 'F', 'A', 'R', 'C', '2' }
 
 /* ---- the calls ------------------------------------------------------------------------------------------------------- */
 
+/* The header, and the directory's first file as list reads it: its name (no control byte) and its sizes and offset as
+ * list checks every file's (a stored file's two sizes equal, no decoded bytes without stored ones, its data after the
+ * header and before the directory). A file whose first entry list would refuse is not recognised: data that only
+ * looks like a header (12-14: UE4 NavCollision exports of Little Nightmares, a directory offset of 36 and one file
+ * named "#" whose sizes are past the file) is no archive, never reported refused. What list and decode do is unchanged. */
 static int rfa_recognise(const vg_reader *c)
 {
     uint64_t d;
     uint32_t f, n;
     if (!head_ok(c, &d, &f, &n)) return 0;
     if (n == 0) return c->size - d == 8;
-    unsigned char h[4 + 64];
+    unsigned char h[4 + VG_MAX_PATH + 24];
     size_t k = c->size - d - 4 < sizeof h ? (size_t)(c->size - d - 4) : sizeof h;
     if (k < 8 || sr_rd(c, d + 4, h, k) != VG_OK) return 0;
     uint32_t L = rd32(h);
     if (L == 0 || L > VG_MAX_PATH || L > c->size - d - 8) return 0;
     for (size_t i = 4; i < k && i < 4 + L; ++i) if (h[i] < 0x20) return 0;
-    return 1;
+    if (k < 4 + (size_t)L + 24) return 0;                /* (list: an entry is its name and 24 bytes) */
+    uint64_t cs = rd32(h + 4 + L), us = rd32(h + 8 + L), off = rd32(h + 12 + L);
+    if (f == 0 && cs != us) return 0;
+    if (cs == 0) return us == 0;
+    return off >= 8 && off <= d && cs <= d - off;
 }
 
 static int rfa_list(const vg_reader *c, vg_member_fn fn, void *user, char *err, size_t errlen)
