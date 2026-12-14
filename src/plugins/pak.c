@@ -1,9 +1,13 @@
-/* pak.c - the PAK format plugins, version 1: archives named .pak that are not zips. One engine, four formats:
+/* pak.c - the PAK format plugins, version 1 (UEPAK also 2): archives named .pak that are not zips. One engine, four formats:
  *
  *   UEPAK       Unreal Engine 4's pak, versions 1 to 9 (the index of entries every version up to 4.24 writes; version 9 only
  *               when its index is not frozen). Members stored or zlib-compressed in blocks; an encrypted entry, or one in
  *               another method (Oodle, gzip, LZ4, a custom one), is kept as it is. Versions 10 and later (the path hash
  *               index) and encrypted indexes are refused.
+ *               UEPAK 2 reads versions 1 to 9 exactly as UEPAK 1 (the same members and records) and also 10 to 12 (UE
+ *               4.25 to 5.x: the paths from the full directory index, each entry encoded in a few bytes; the header before
+ *               an encoded entry's data holds its SHA-1, which the index does not, so it is kept in the record). A pak
+ *               with only the path hash index (no full directory index) is refused: its paths are only hashes.
  *   IDPAK       id Software's PACK (Quake, Quake II, Half-Life): a 12-byte header, 64-byte directory entries.
  *   CHROMEPAK   Chromium's resource pack (grit), versions 4 and 5 (Paradox's pdx_browser, CEF): resources by id.
  *   TENTONSPAK  10tons' "PAK\0V11\0" (Crimsonland): a 16-byte header, the files, then an index of names at the end.
@@ -71,6 +75,10 @@
 static const unsigned char MAGIC[8] = { 'V', 'G', 'P', 'A', 'K', 'R', 'C', '1' };
 
 enum { FMT_UE = 1, FMT_ID = 2, FMT_CR = 3, FMT_TT = 4 };
+/* the plugin's version rides above the format in the entry points' `fmt` (UEPAK 2: FMT_UE2); records keep the format */
+#define FMT_UE2 (FMT_UE | 2 << 8)
+#define FMT_OF(f) ((f) & 0xFF)
+#define PV_OF(f) ((f) >> 8 ? (f) >> 8 : 1)
 enum { K_DIR = 0, K_STORED = 1, K_ZLIB = 2, K_OPAQUE = 3 };
 #define F_GAPK 1u
 #define F_HDRK 2u
@@ -114,6 +122,9 @@ typedef struct pent {
     uint64_t name_at;              /* its name in the directory (NONE: a number, `id`) */
     uint32_t name_n, id;
     uint8_t utf16, kind, deleted;
+    uint8_t dutf16;                /* UE 10+: its folder's name is UTF-16 */
+    uint64_t dname_at;             /* UE 10+: its folder's name in the full directory index */
+    uint32_t dname_n;
     uint32_t piece;                /* NONE: no piece (deleted) */
     uint64_t blk;                  /* zlib: its first block in pak.b */
     uint32_t nb;
@@ -137,6 +148,7 @@ typedef struct region {
 
 typedef struct pak {
     int fmt;
+    int pv;                        /* the plugin's version (UEPAK 2 reads UE 10 to 12) */
     uint32_t ver, variant;         /* UE 8: variant 1 is 4.22's (a 1-byte method, 4 method names) */
     uint64_t size;
     unsigned char *dir;
@@ -207,6 +219,8 @@ static int ue_footer(const unsigned char *t, uint64_t n, uint32_t *ver, uint32_t
 static int locate(int fmt, const vg_reader *c, pak *a, char *err, size_t errlen)
 {
     uint64_t size = c->size;
+    a->pv = PV_OF(fmt);
+    fmt = FMT_OF(fmt);
     a->fmt = fmt;
     a->size = size;
     a->ndr = 0;
@@ -218,7 +232,8 @@ static int locate(int fmt, const vg_reader *c, pak *a, char *err, size_t errlen)
         if (!ue_footer(t, n, &a->ver, &a->variant, &fs)) { seterr(err, errlen, "uepak: no footer of a version this plugin knows"); return VG_ERR; }
         const unsigned char *m = t + n - fs + (fs == 44 ? 0 : fs == 45 ? 1 : 17);
         uint64_t io = rd64(m + 8), isz = rd64(m + 16);
-        if (io > size - fs || isz != size - fs - io) { seterr(err, errlen, "uepak: the index does not end where the footer begins"); return VG_ERR; }
+        /* (10 and later: the path hash and full directory indexes lie between the primary index and the footer) */
+        if (io > size - fs || (a->pv >= 2 && a->ver >= 10 ? isz > size - fs - io : isz != size - fs - io)) { seterr(err, errlen, "uepak: the index does not end where the footer begins"); return VG_ERR; }
         a->ndr = 1;
         a->dr[0].at = io;
         a->dr[0].n = size - io;
@@ -281,6 +296,22 @@ static int fstring(cur *c, uint64_t *at, uint32_t *n, uint8_t *u16)
     return 0;
 }
 
+/* a name in the full directory index: an FString, or (version 12, UTF-8 names) bytes that may not end with a NUL */
+static int fdi_string(cur *c, uint32_t ver, uint64_t *at, uint32_t *n, uint8_t *u16)
+{
+    if (ver < 12 || c->n - c->i < 4) return fstring(c, at, n, u16);
+    int32_t s = (int32_t)rd32(c->p + c->i);
+    if (s <= 0) return fstring(c, at, n, u16);
+    uint64_t bytes = (uint64_t)s;
+    if (bytes > 4 * (uint64_t)VG_MAX_PATH || bytes > c->n - c->i - 4) return -1;
+    c->i += 4;
+    *at = c->i;
+    *u16 = 0;
+    *n = (uint32_t)(c->p[c->i + bytes - 1] == 0 ? bytes - 1 : bytes);
+    c->i += bytes;
+    return 0;
+}
+
 static int add_block(pak *a, uint64_t at, uint64_t n, uint64_t exp)
 {
     if (a->nb == a->bcap) {
@@ -311,6 +342,252 @@ static int ascii_ieq(const unsigned char *p, size_t n, const char *s)
     return p[k] == 0;
 }
 
+/* An entry as every version writes it in its index (and before its data), from c's place: its offset, sizes, method,
+ * hash, blocks, flags and block size; its piece, kind and zlib blocks set. 0, -1 when it runs past the index's end, or
+ * -2 with err set. */
+static int ue_legacy(pak *a, cur *cp, pent *e, uint32_t i, uint32_t zmeth, char *err, size_t errlen)
+{
+    cur c = *cp;
+    const unsigned char *d = c.p;
+    uint32_t ver = a->ver, variant = a->variant;
+    e->ser_at = c.i;
+    e->piece = NONE;
+    if (take(&c, 24)) return -1;
+    const unsigned char *s = d + e->ser_at;
+    uint64_t off = rd64(s), size = rd64(s + 8), usize = rd64(s + 16);
+    uint32_t meth;
+    if (ver >= 8 && variant) { if (take(&c, 1)) return -1; meth = d[c.i - 1]; }
+    else { if (take(&c, 4)) return -1; meth = rd32(d + c.i - 4); }
+    if (ver == 1 && take(&c, 8)) return -1;
+    if (take(&c, 20)) return -1;
+    uint32_t flags = 0, bsize = 0;
+    int64_t nblk = 0;
+    uint64_t blk_at = 0;
+    if (ver >= 3) {
+        if (meth) {
+            if (take(&c, 4)) return -1;
+            nblk = (int32_t)rd32(d + c.i - 4);
+            if (nblk < 0 || (uint64_t)nblk > (c.n - c.i) / 16) return -1;
+            blk_at = c.i;
+            c.i += 16 * (uint64_t)nblk;
+        }
+        if (take(&c, 5)) return -1;
+        flags = d[c.i - 5];
+        bsize = rd32(d + c.i - 4);
+    }
+    *cp = c;
+    e->hdr_n = c.i - e->ser_at;
+    e->at = off;
+    e->n = size;
+    e->un = usize;
+    e->deleted = (flags & 2) != 0;
+    if (off > a->size || e->hdr_n > a->size - off || size > a->size - off - e->hdr_n) {
+        if (e->deleted) return 0;
+        seterr(err, errlen, "uepak: entry %u's data runs past the archive's end", i); return -2;
+    }
+    /* its kind: stored, zlib in blocks that fit its data, or opaque */
+    int zl = ver >= 8 ? (meth != 0 && meth == zmeth) : (meth & 0x0F) == 1 && !(meth & ~0x3Fu);
+    if ((flags & 1) || (meth && !zl) || (ver < 3 && meth)) e->kind = K_OPAQUE;
+    else if (!meth) e->kind = size == usize ? K_STORED : K_OPAQUE;
+    else {
+        e->kind = K_OPAQUE;
+        uint64_t ds = off + e->hdr_n, de = ds + size, pos = ds, left = usize, first = a->nb;
+        uint64_t need = bsize ? (usize + bsize - 1) / bsize : (usize ? 1 : 0);
+        int ok = (uint64_t)nblk == need;
+        for (int64_t k = 0; ok && k < nblk; ++k) {
+            uint64_t s0 = rd64(d + blk_at + 16 * (uint64_t)k), s1 = rd64(d + blk_at + 16 * (uint64_t)k + 8);
+            if (ver >= 5) { if (s0 > UINT64_MAX - off || s1 > UINT64_MAX - off) { ok = 0; break; } s0 += off; s1 += off; }
+            uint64_t exp = bsize && left > bsize ? bsize : left;
+            if (s0 < pos || s1 < s0 || s1 > de || s1 - s0 < 7 || exp == 0) { ok = 0; break; }
+            if (add_block(a, s0, s1 - s0, exp)) { seterr(err, errlen, "uepak: more than %u blocks", VG_MAX_EXTENTS); return -2; }
+            a->b[a->nb - 1].gap_at = pos;
+            pos = s1;
+            left -= exp;
+        }
+        if (ok && left == 0) { e->kind = K_ZLIB; e->blk = first; e->nb = (uint32_t)nblk; }
+        else a->nb = first;
+    }
+    return 0;
+}
+
+/* An ENCODED entry (UE 10 and later), from p[0, n): a bit field (bit 31 the offset fits 32 bits, 30 the decoded size
+ * does, 29 the stored size does, bits 28-23 the method, 22 encrypted, 21-6 the block count, 5-0 the block size / 2048,
+ * 0x3F: it follows as 32 bits), the block size when stated, the offset, the decoded size, the stored size (compressed
+ * only), then each block's stored size unless there is one block, not encrypted. The header before the data is the entry
+ * as earlier versions write it (not in the index: its hash is not here), so it stays in the record. Its bytes' count in
+ * *used. 0, -1 when it runs past p's end, or -2 with err set. */
+static int ue_encoded(pak *a, const unsigned char *p, uint64_t n, pent *e, uint32_t i, uint32_t zmeth, uint64_t *used, char *err, size_t errlen)
+{
+    uint64_t q = 4, off, usize, size, bsize;
+    if (n < 4) return -1;
+    uint32_t v = rd32(p);
+    if ((v & 0x3F) == 0x3F) { if (n - q < 4) return -1; bsize = rd32(p + q); q += 4; }
+    else bsize = (uint64_t)(v & 0x3F) << 11;
+    uint32_t meth = (v >> 23) & 0x3F, nblk = (v >> 6) & 0xFFFF;
+    int encr = (v >> 22) & 1;
+#define UE_TAKE(dst, bit) do { if (v & (1u << (bit))) { if (n - q < 4) return -1; dst = rd32(p + q); q += 4; } \
+                               else { if (n - q < 8) return -1; dst = rd64(p + q); q += 8; } } while (0)
+    UE_TAKE(off, 31);
+    UE_TAKE(usize, 30);
+    if (meth) UE_TAKE(size, 29); else size = usize;
+#undef UE_TAKE
+    const unsigned char *bs = NULL;
+    if (nblk > 1 || (nblk == 1 && encr)) { if ((n - q) / 4 < nblk) return -1; bs = p + q; q += 4 * (uint64_t)nblk; }
+    if (nblk == 1) bsize = usize;
+    *used = q;
+    e->ser_at = NONE;
+    e->piece = NONE;
+    e->hdr_n = 53 + (meth ? 4 + 16 * (uint64_t)nblk : 0);
+    e->at = off;
+    e->n = size;
+    e->un = usize;
+    e->deleted = 0;
+    if (off > a->size || e->hdr_n > a->size - off || size > a->size - off - e->hdr_n) { seterr(err, errlen, "uepak: entry %u's data runs past the archive's end", i); return -2; }
+    int zl = meth != 0 && meth == zmeth;
+    if (encr || (meth && !zl)) e->kind = K_OPAQUE;
+    else if (!meth) e->kind = size == usize ? K_STORED : K_OPAQUE;
+    else {
+        e->kind = K_OPAQUE;
+        uint64_t ds = off + e->hdr_n, de = ds + size, pos = ds, left = usize, first = a->nb;
+        uint64_t need = bsize ? (usize + bsize - 1) / bsize : (usize ? 1 : 0);
+        int ok = nblk == need;
+        for (uint32_t k = 0; ok && k < nblk; ++k) {
+            uint64_t len = bs ? rd32(bs + 4 * (uint64_t)k) : size, exp = bsize && left > bsize ? bsize : left;
+            if (len > de - pos || len < 7 || exp == 0) { ok = 0; break; }
+            if (add_block(a, pos, len, exp)) { seterr(err, errlen, "uepak: more than %u blocks", VG_MAX_EXTENTS); return -2; }
+            a->b[a->nb - 1].gap_at = pos;
+            pos += len;
+            left -= exp;
+        }
+        if (ok && left == 0) { e->kind = K_ZLIB; e->blk = first; e->nb = nblk; }
+        else a->nb = first;
+    }
+    return 0;
+}
+
+/* a UE bool (32 bits: 0 or 1) at c's place; -1 when it does not read or is neither */
+static int ue_bool(cur *c)
+{
+    if (c->n - c->i < 4) return -1;
+    uint32_t v = rd32(c->p + c->i);
+    c->i += 4;
+    return v <= 1 ? (int)v : -1;
+}
+
+/* UE 10 to 12 (4.25's path hash index and later; UEPAK 2). The primary index at the footer's offset: the mount point,
+ * the entry count, the path hash seed, whether the path hash index is there (then its offset, size and SHA-1), whether
+ * the full directory index is (the same), the encoded entries (a count of bytes, then them), and the entries that do
+ * not encode (a count, then each as earlier versions write it). The FULL DIRECTORY INDEX: a count of folders, each its
+ * name, a count of files, and per file its name and where its entry is (>= 0: a place in the encoded entries; < 0:
+ * -(index + 1) among the others; version 12's UTF-8 names need not end with a NUL). Entries are taken in its order. Both indexes lie between the primary index and the
+ * footer, inside the directory range; the path hash index (hashes of the paths) is not needed and stays there. */
+static int ue_parse10(pak *a, uint64_t isz, uint64_t fs, uint32_t zmeth, char *err, size_t errlen)
+{
+    const unsigned char *d = a->dir;
+    uint64_t dn = a->dir_n, io = a->dr[0].at, lim = dn - fs;   /* the indexes' bytes, relative to the directory */
+    cur c = { d, isz, 0 };
+    if (fstring(&c, &a->mount_at, &a->mount_n, &a->mount_utf16) || c.n - c.i < 12) { seterr(err, errlen, "uepak: the mount point does not read"); return VG_ERR; }
+    int32_t ne = (int32_t)rd32(d + c.i);
+    c.i += 12;                                             /* the count, the path hash seed */
+    if (ne < 0 || (uint32_t)ne > VG_MAX_MEMBERS) { seterr(err, errlen, "uepak: the index holds %d entries", ne); return VG_ERR; }
+    uint64_t at[2] = { 0, 0 }, len[2] = { 0, 0 };
+    int has[2];
+    for (int k = 0; k < 2; ++k) {
+        has[k] = ue_bool(&c);
+        if (has[k] < 0) { seterr(err, errlen, "uepak: the primary index does not read"); return VG_ERR; }
+        if (has[k]) {
+            if (c.n - c.i < 36) { seterr(err, errlen, "uepak: the primary index does not read"); return VG_ERR; }
+            at[k] = rd64(d + c.i); len[k] = rd64(d + c.i + 8);
+            c.i += 36;
+            if (at[k] < io + isz || at[k] - io > lim || len[k] > lim - (at[k] - io)) { seterr(err, errlen, "uepak: an index lies outside the directory"); return VG_ERR; }
+        }
+    }
+    if (!has[1]) { seterr(err, errlen, "uepak: no full directory index (the paths are only hashed): not read"); return VG_ERR; }
+    if (c.n - c.i < 4) { seterr(err, errlen, "uepak: the primary index does not read"); return VG_ERR; }
+    int32_t encn = (int32_t)rd32(d + c.i);
+    c.i += 4;
+    if (encn < 0 || c.n - c.i < 4 || (uint64_t)encn > c.n - c.i - 4) { seterr(err, errlen, "uepak: the encoded entries do not fit the index"); return VG_ERR; }
+    uint64_t enc_at = c.i;
+    c.i += (uint64_t)encn;
+    int32_t nf = (int32_t)rd32(d + c.i);
+    c.i += 4;
+    if (nf < 0 || (uint64_t)nf > (c.n - c.i) / 53) { seterr(err, errlen, "uepak: the index holds %d entries that do not encode", nf); return VG_ERR; }
+    /* the full directory index: counted first (its files are the entries) */
+    cur f = { d, at[1] - io + len[1], at[1] - io };
+    uint64_t total = 0;
+    if (f.n - f.i < 4) goto fdi_bad;
+    int32_t nd = (int32_t)rd32(d + f.i);
+    f.i += 4;
+    if (nd < 0) goto fdi_bad;
+    for (int32_t k = 0; k < nd; ++k) {
+        uint64_t sa; uint32_t sn; uint8_t su;
+        if (fdi_string(&f, a->ver, &sa, &sn, &su) || f.n - f.i < 4) goto fdi_bad;
+        int32_t nfile = (int32_t)rd32(d + f.i);
+        f.i += 4;
+        if (nfile < 0) goto fdi_bad;
+        for (int32_t j = 0; j < nfile; ++j) {
+            if (fdi_string(&f, a->ver, &sa, &sn, &su) || f.n - f.i < 4) goto fdi_bad;
+            f.i += 4;
+            if (++total > VG_MAX_MEMBERS) { seterr(err, errlen, "uepak: more than %u entries", VG_MAX_MEMBERS); return VG_ERR; }
+        }
+    }
+    if (f.i != f.n) goto fdi_bad;
+    if (total != (uint64_t)ne) { seterr(err, errlen, "uepak: the full directory index names %llu files, the index %d entries", (unsigned long long)total, ne); return VG_ERR; }
+    /* the entries that do not encode, as earlier versions write them (their places, to be taken by the directory's) */
+    uint64_t *fat = malloc(((size_t)nf + 1) * sizeof *fat);
+    a->ne = (uint32_t)total;
+    a->e = calloc(a->ne ? a->ne : 1, sizeof *a->e);
+    if (!fat || !a->e) { free(fat); seterr(err, errlen, "uepak: out of memory"); return VG_ERR; }
+    for (int32_t k = 0; k < nf; ++k) {
+        fat[k] = c.i;
+        pent tmp;
+        memset(&tmp, 0, sizeof tmp);
+        uint64_t nb0 = a->nb;
+        int r = ue_legacy(a, &c, &tmp, (uint32_t)k, zmeth, err, errlen);
+        a->nb = nb0;                                       /* (parsed again for each file naming it) */
+        if (r == -1) { free(fat); seterr(err, errlen, "uepak: the index's entries run past its end"); return VG_ERR; }
+        if (r == -2) { free(fat); return VG_ERR; }
+    }
+    fat[nf] = c.i;
+    if (c.i != c.n) { free(fat); seterr(err, errlen, "uepak: the primary index does not end where its footer says"); return VG_ERR; }
+    /* the files, in the full directory index's order */
+    f.i = at[1] - io + 4;
+    uint32_t i = 0;
+    for (int32_t k = 0; k < nd; ++k) {
+        uint64_t da; uint32_t dl; uint8_t du;
+        fdi_string(&f, a->ver, &da, &dl, &du);
+        int32_t nfile = (int32_t)rd32(d + f.i);
+        f.i += 4;
+        for (int32_t j = 0; j < nfile; ++j, ++i) {
+            pent *e = &a->e[i];
+            uint64_t na; uint32_t nl; uint8_t nu;
+            fdi_string(&f, a->ver, &na, &nl, &nu);
+            int32_t loc = (int32_t)rd32(d + f.i);
+            f.i += 4;
+            int r;
+            if (loc >= 0) {
+                uint64_t used;
+                if ((uint64_t)loc >= (uint64_t)encn) { free(fat); seterr(err, errlen, "uepak: file %u's entry is past the encoded entries", i); return VG_ERR; }
+                r = ue_encoded(a, d + enc_at + (uint64_t)loc, (uint64_t)encn - (uint64_t)loc, e, i, zmeth, &used, err, errlen);
+            } else {
+                uint64_t x = (uint64_t)(-(int64_t)loc) - 1;
+                if (x >= (uint64_t)nf) { free(fat); seterr(err, errlen, "uepak: file %u's entry is not among those that do not encode", i); return VG_ERR; }
+                cur ec = { d, fat[x + 1], fat[x] };
+                r = ue_legacy(a, &ec, e, i, zmeth, err, errlen);
+            }
+            if (r == -1) { free(fat); seterr(err, errlen, "uepak: file %u's entry runs past the index's end", i); return VG_ERR; }
+            if (r == -2) { free(fat); return VG_ERR; }
+            e->name_at = na; e->name_n = nl; e->utf16 = nu;
+            e->dname_at = da; e->dname_n = dl; e->dutf16 = du;
+        }
+    }
+    free(fat);
+    return VG_OK;
+fdi_bad:
+    seterr(err, errlen, "uepak: the full directory index does not read");
+    return VG_ERR;
+}
+
 static int ue_parse(pak *a, char *err, size_t errlen)
 {
     const unsigned char *d = a->dir;
@@ -322,12 +599,12 @@ static int ue_parse(pak *a, char *err, size_t errlen)
     const unsigned char *m = f + (fs == 44 ? 0 : fs == 45 ? 1 : 17);
     a->ver = ver;
     a->variant = variant;
-    if (ver >= 10) { seterr(err, errlen, "uepak: version %u (the path hash index of UE 4.25 and later) is not read by UEPAK 1", ver); return VG_ERR; }
+    if (ver >= 10 && a->pv < 2) { seterr(err, errlen, "uepak: version %u (the path hash index of UE 4.25 and later) is not read by UEPAK 1", ver); return VG_ERR; }
     if (ver >= 4 && f[fs == 45 ? 0 : 16]) { seterr(err, errlen, "uepak: the index is encrypted (no key is tried)"); return VG_ERR; }
-    if (ver == 9 && m[44]) { seterr(err, errlen, "uepak: a frozen index (version 9) is not read by UEPAK 1"); return VG_ERR; }
+    if (ver == 9 && m[44]) { seterr(err, errlen, "uepak: a frozen index (version 9) is not read by UEPAK %d", a->pv); return VG_ERR; }
     uint64_t io = rd64(m + 8), isz = rd64(m + 16);
-    if (a->ndr != 1 || io != a->dr[0].at || isz != dn - fs) { seterr(err, errlen, "uepak: the index is not where its footer says"); return VG_ERR; }
-    /* the compression methods' names (version 8 and 9): zlib's number among them, 0 when none */
+    if (a->ndr != 1 || io != a->dr[0].at || (ver >= 10 ? isz > dn - fs : isz != dn - fs)) { seterr(err, errlen, "uepak: the index is not where its footer says"); return VG_ERR; }
+    /* the compression methods' names (version 8 and later): zlib's number among them, 0 when none */
     uint32_t zmeth = 1;
     if (ver >= 8) {
         const unsigned char *names = m + 44 + (ver == 9 ? 1 : 0);
@@ -335,6 +612,7 @@ static int ue_parse(pak *a, char *err, size_t errlen)
         zmeth = 0;
         for (unsigned i = 0; i < k && !zmeth; ++i) if (ascii_ieq(names + 32 * i, 32, "zlib")) zmeth = i + 1;
     }
+    if (ver >= 10) return ue_parse10(a, isz, fs, zmeth, err, errlen);
     cur c = { d, isz, 0 };
     uint64_t mat;
     if (fstring(&c, &mat, &a->mount_n, &a->mount_utf16) || c.n - c.i < 4) { seterr(err, errlen, "uepak: the mount point does not read"); return VG_ERR; }
@@ -352,62 +630,9 @@ static int ue_parse(pak *a, char *err, size_t errlen)
         if (fstring(&c, &nat, &e->name_n, &u16)) { seterr(err, errlen, "uepak: entry %u's name does not read", i); return VG_ERR; }
         e->name_at = nat;
         e->utf16 = u16;
-        e->ser_at = c.i;
-        e->piece = NONE;
-        if (take(&c, 24)) goto trunc;
-        const unsigned char *s = d + e->ser_at;
-        uint64_t off = rd64(s), size = rd64(s + 8), usize = rd64(s + 16);
-        uint32_t meth;
-        if (ver >= 8 && variant) { if (take(&c, 1)) goto trunc; meth = d[c.i - 1]; }
-        else { if (take(&c, 4)) goto trunc; meth = rd32(d + c.i - 4); }
-        if (ver == 1 && take(&c, 8)) goto trunc;
-        if (take(&c, 20)) goto trunc;
-        uint32_t flags = 0, bsize = 0;
-        int64_t nblk = 0;
-        uint64_t blk_at = 0;
-        if (ver >= 3) {
-            if (meth) {
-                if (take(&c, 4)) goto trunc;
-                nblk = (int32_t)rd32(d + c.i - 4);
-                if (nblk < 0 || (uint64_t)nblk > (c.n - c.i) / 16) goto trunc;
-                blk_at = c.i;
-                c.i += 16 * (uint64_t)nblk;
-            }
-            if (take(&c, 5)) goto trunc;
-            flags = d[c.i - 5];
-            bsize = rd32(d + c.i - 4);
-        }
-        e->hdr_n = c.i - e->ser_at;
-        e->at = off;
-        e->n = size;
-        e->un = usize;
-        e->deleted = (flags & 2) != 0;
-        if (off > a->size || e->hdr_n > a->size - off || size > a->size - off - e->hdr_n) {
-            if (e->deleted) continue;
-            seterr(err, errlen, "uepak: entry %u's data runs past the archive's end", i); return VG_ERR;
-        }
-        /* its kind: stored, zlib in blocks that fit its data, or opaque */
-        int zl = ver >= 8 ? (meth != 0 && meth == zmeth) : (meth & 0x0F) == 1 && !(meth & ~0x3Fu);
-        if ((flags & 1) || (meth && !zl) || (ver < 3 && meth)) e->kind = K_OPAQUE;
-        else if (!meth) e->kind = size == usize ? K_STORED : K_OPAQUE;
-        else {
-            e->kind = K_OPAQUE;
-            uint64_t ds = off + e->hdr_n, de = ds + size, pos = ds, left = usize, first = a->nb;
-            uint64_t need = bsize ? (usize + bsize - 1) / bsize : (usize ? 1 : 0);
-            int ok = (uint64_t)nblk == need;
-            for (int64_t k = 0; ok && k < nblk; ++k) {
-                uint64_t s0 = rd64(d + blk_at + 16 * (uint64_t)k), s1 = rd64(d + blk_at + 16 * (uint64_t)k + 8);
-                if (ver >= 5) { if (s0 > UINT64_MAX - off || s1 > UINT64_MAX - off) { ok = 0; break; } s0 += off; s1 += off; }
-                uint64_t exp = bsize && left > bsize ? bsize : left;
-                if (s0 < pos || s1 < s0 || s1 > de || s1 - s0 < 7 || exp == 0) { ok = 0; break; }
-                if (add_block(a, s0, s1 - s0, exp)) { seterr(err, errlen, "uepak: more than %u blocks", VG_MAX_EXTENTS); return VG_ERR; }
-                a->b[a->nb - 1].gap_at = pos;
-                pos = s1;
-                left -= exp;
-            }
-            if (ok && left == 0) { e->kind = K_ZLIB; e->blk = first; e->nb = (uint32_t)nblk; }
-            else a->nb = first;
-        }
+        int r = ue_legacy(a, &c, e, i, zmeth, err, errlen);
+        if (r == -1) goto trunc;
+        if (r == -2) return VG_ERR;
     }
     return VG_OK;
 trunc:
@@ -613,7 +838,7 @@ static int recognise_fmt(int fmt, const vg_reader *c)
 {
     pak a;
     memset(&a, 0, sizeof a);
-    if (fmt == FMT_CR) {
+    if (FMT_OF(fmt) == FMT_CR) {
         /* a weak magic: the whole table must parse (every range within the file, after the table, in order) */
         char e[8];
         if (popen_c(fmt, c, &a, e, sizeof e) != VG_OK) return 0;
@@ -627,6 +852,7 @@ static int recognise_fmt(int fmt, const vg_reader *c)
 }
 
 static int ue_recognise(const vg_reader *c) { return recognise_fmt(FMT_UE, c); }
+static int ue2_recognise(const vg_reader *c) { return recognise_fmt(FMT_UE2, c); }
 static int id_recognise(const vg_reader *c) { return recognise_fmt(FMT_ID, c); }
 static int tt_recognise(const vg_reader *c) { return recognise_fmt(FMT_TT, c); }
 static int cr_recognise(const vg_reader *c) { return recognise_fmt(FMT_CR, c); }
@@ -818,6 +1044,11 @@ static size_t ent_name(const pak *a, const pent *e, char *tmp)
         t = mt - s;
         if (t) tmp[t++] = '/';
     }
+    if (a->fmt == FMT_UE && a->ver >= 10) {
+        /* its folder's name (it ends with '/', the top one is "/") */
+        t = e->dutf16 ? u16_to_utf8(a->dir + e->dname_at, e->dname_n, tmp, t) : to_utf8(a->dir + e->dname_at, e->dname_n, tmp, t);
+        tmp[t++] = '/';
+    }
     return e->utf16 ? u16_to_utf8(a->dir + e->name_at, e->name_n, tmp, t) : to_utf8(a->dir + e->name_at, e->name_n, tmp, t);
 }
 
@@ -828,8 +1059,8 @@ static int list_fmt(int fmt, const vg_reader *c, vg_member_fn fn, void *user, ch
     int rc = VG_ERR;
     pool P = { 0 };
     htab taken = { 0 }, dups = { 0 };
-    /* a name of up to 4 * VG_MAX_PATH code units, its mount point as long, 6 bytes each as UTF-8 at most */
-    size_t tmpn = 6u * 8u * VG_MAX_PATH + 64;
+    /* a name of up to 4 * VG_MAX_PATH code units, its mount point and (UE 10+) its folder as long, 6 bytes each as UTF-8 at most */
+    size_t tmpn = 6u * 12u * VG_MAX_PATH + 64;
     char *tmp = malloc(tmpn), *out = malloc(3 * tmpn), *pbuf = malloc(VG_MAX_PATH + 1);
     char **path = calloc(a.ne ? a.ne : 1, sizeof *path);
     uint32_t *plen = calloc(a.ne ? a.ne : 1, sizeof *plen);
@@ -935,6 +1166,7 @@ done:
 }
 
 static int ue_list(const vg_reader *c, vg_member_fn fn, void *u, char *e, size_t n) { return list_fmt(FMT_UE, c, fn, u, e, n); }
+static int ue2_list(const vg_reader *c, vg_member_fn fn, void *u, char *e, size_t n) { return list_fmt(FMT_UE2, c, fn, u, e, n); }
 static int id_list(const vg_reader *c, vg_member_fn fn, void *u, char *e, size_t n) { return list_fmt(FMT_ID, c, fn, u, e, n); }
 static int tt_list(const vg_reader *c, vg_member_fn fn, void *u, char *e, size_t n) { return list_fmt(FMT_TT, c, fn, u, e, n); }
 static int cr_list(const vg_reader *c, vg_member_fn fn, void *u, char *e, size_t n) { return list_fmt(FMT_CR, c, fn, u, e, n); }
@@ -1209,6 +1441,8 @@ static int load_layout(int fmt, const vg_reader *record, uint64_t content_size, 
 {
     memset(L, 0, sizeof *L);
     unsigned char t[TRAILER];
+    int pv = PV_OF(fmt);
+    fmt = FMT_OF(fmt);
     if (record->size < TRAILER || rd(record, record->size - TRAILER, t, TRAILER) != VG_OK || memcmp(t, MAGIC, 8) != 0 || rd32(t + 8) != (uint32_t)fmt || rd32(t + 12) != 1) {
         seterr(err, errlen, "pak: the record is not a record of this plugin"); return VG_ERR;
     }
@@ -1222,6 +1456,7 @@ static int load_layout(int fmt, const vg_reader *record, uint64_t content_size, 
     }
     pak *a = &L->a;
     a->fmt = fmt;
+    a->pv = pv;
     a->size = L->container_size;
     a->mount_at = NONE;
     a->dir_n = dir_n;
@@ -1338,10 +1573,11 @@ static int decode_fmt(int fmt, const vg_reader *c, vg_writer *content_out, vg_wr
             /* the header: the index entry with offset 0, or with the piece's own offset, or kept */
             unsigned char *h = e->hdr_n <= bufn ? buf : malloc((size_t)e->hdr_n);
             if (!h || rd(c, g->at, h, (size_t)e->hdr_n) != VG_OK) { if (h != buf) free(h); seterr(err, errlen, "pak: entry %u's header does not read", g->ent); goto done; }
-            const unsigned char *s = a.dir + e->ser_at;
+            /* (UE 10+: an encoded entry has no such bytes in the index: its header is kept) */
+            const unsigned char *s = e->ser_at == NONE ? NULL : a.dir + e->ser_at;
             unsigned char o8[8];
             wr64(o8, 0);
-            int same = memcmp(h + 8, s + 8, (size_t)e->hdr_n - 8) == 0;
+            int same = s && memcmp(h + 8, s + 8, (size_t)e->hdr_n - 8) == 0;
             int zero_off = same && memcmp(h, o8, 8) == 0;
             wr64(o8, g->at);
             int own_off = same && memcmp(h, o8, 8) == 0;
@@ -1440,7 +1676,7 @@ static int decode_fmt(int fmt, const vg_reader *c, vg_writer *content_out, vg_wr
     uint64_t index_n = tail.n - zn;
     unsigned char t[TRAILER];
     memcpy(t, MAGIC, 8);
-    wr32(t + 8, (uint32_t)fmt); wr32(t + 12, 1);
+    wr32(t + 8, (uint32_t)FMT_OF(fmt)); wr32(t + 12, 1);
     wr64(t + 16, a.size); wr64(t + 24, a.content_size); wr64(t + 32, dir_at); wr64(t + 40, zn); wr64(t + 48, a.dir_n); wr64(t + 56, index_n);
     vb_put(&tail, t, TRAILER);
     if (tail.oom) { seterr(err, errlen, "pak: out of memory"); goto done; }
@@ -1473,6 +1709,7 @@ done:
 }
 
 static int ue_decode(const vg_reader *c, vg_writer *w, vg_writer *r, char *e, size_t n) { return decode_fmt(FMT_UE, c, w, r, e, n); }
+static int ue2_decode(const vg_reader *c, vg_writer *w, vg_writer *r, char *e, size_t n) { return decode_fmt(FMT_UE2, c, w, r, e, n); }
 static int id_decode(const vg_reader *c, vg_writer *w, vg_writer *r, char *e, size_t n) { return decode_fmt(FMT_ID, c, w, r, e, n); }
 static int tt_decode(const vg_reader *c, vg_writer *w, vg_writer *r, char *e, size_t n) { return decode_fmt(FMT_TT, c, w, r, e, n); }
 static int cr_decode(const vg_reader *c, vg_writer *w, vg_writer *r, char *e, size_t n) { return decode_fmt(FMT_CR, c, w, r, e, n); }
@@ -1482,7 +1719,7 @@ static int cr_decode(const vg_reader *c, vg_writer *w, vg_writer *r, char *e, si
 static uint64_t encoded_size_fmt(int fmt, const vg_reader *content, const vg_reader *record, char *err, size_t errlen)
 {
     unsigned char t[TRAILER];
-    if (record->size < TRAILER || rd(record, record->size - TRAILER, t, TRAILER) != VG_OK || memcmp(t, MAGIC, 8) != 0 || rd32(t + 8) != (uint32_t)fmt || rd32(t + 12) != 1) {
+    if (record->size < TRAILER || rd(record, record->size - TRAILER, t, TRAILER) != VG_OK || memcmp(t, MAGIC, 8) != 0 || rd32(t + 8) != (uint32_t)FMT_OF(fmt) || rd32(t + 12) != 1) {
         seterr(err, errlen, "pak: the record is not a record of this plugin"); return UINT64_MAX;
     }
     if (rd64(t + 24) != content->size) { seterr(err, errlen, "pak: the content is not the size its record says"); return UINT64_MAX; }
@@ -1490,6 +1727,7 @@ static uint64_t encoded_size_fmt(int fmt, const vg_reader *content, const vg_rea
 }
 
 static uint64_t ue_encoded_size(const vg_reader *c, const vg_reader *r, char *e, size_t n) { return encoded_size_fmt(FMT_UE, c, r, e, n); }
+static uint64_t ue2_encoded_size(const vg_reader *c, const vg_reader *r, char *e, size_t n) { return encoded_size_fmt(FMT_UE2, c, r, e, n); }
 static uint64_t id_encoded_size(const vg_reader *c, const vg_reader *r, char *e, size_t n) { return encoded_size_fmt(FMT_ID, c, r, e, n); }
 static uint64_t tt_encoded_size(const vg_reader *c, const vg_reader *r, char *e, size_t n) { return encoded_size_fmt(FMT_TT, c, r, e, n); }
 static uint64_t cr_encoded_size(const vg_reader *c, const vg_reader *r, char *e, size_t n) { return encoded_size_fmt(FMT_CR, c, r, e, n); }
@@ -1538,6 +1776,7 @@ static void *encoder_open_fmt(int fmt, const vg_reader *content, const vg_reader
 }
 
 static void *ue_encoder_open(const vg_reader *c, const vg_reader *r, char *e, size_t n) { return encoder_open_fmt(FMT_UE, c, r, e, n); }
+static void *ue2_encoder_open(const vg_reader *c, const vg_reader *r, char *e, size_t n) { return encoder_open_fmt(FMT_UE2, c, r, e, n); }
 static void *id_encoder_open(const vg_reader *c, const vg_reader *r, char *e, size_t n) { return encoder_open_fmt(FMT_ID, c, r, e, n); }
 static void *tt_encoder_open(const vg_reader *c, const vg_reader *r, char *e, size_t n) { return encoder_open_fmt(FMT_TT, c, r, e, n); }
 static void *cr_encoder_open(const vg_reader *c, const vg_reader *r, char *e, size_t n) { return encoder_open_fmt(FMT_CR, c, r, e, n); }
@@ -1631,6 +1870,13 @@ const vg_plugin vg_plugin_uepak = {
     VG_PLUGIN_ABI, "UEPAK", 1,
     "Unreal Engine 4 pak, versions 1-9 (stored members, zlib blocks made again by the zlib family; encrypted and other methods kept as they are)",
     ue_recognise, ue_list, ue_decode, ue_encoded_size, ue_encoder_open, pak_encode, pak_encoder_close,
+    0, NULL, NULL, NULL, NULL
+};
+
+const vg_plugin vg_plugin_uepak2 = {
+    VG_PLUGIN_ABI, "UEPAK", 2,
+    "Unreal Engine 4 and 5 pak, versions 1-12 (as UEPAK 1; 10-12: the full directory index's paths, encoded entries' headers kept)",
+    ue2_recognise, ue2_list, ue2_decode, ue2_encoded_size, ue2_encoder_open, pak_encode, pak_encoder_close,
     0, NULL, NULL, NULL, NULL
 };
 

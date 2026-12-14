@@ -1,4 +1,4 @@
-/* test_pak.c - the PAK plugins, version 1 (UEPAK, IDPAK, CHROMEPAK, TENTONSPAK): archives of every version made here
+/* test_pak.c - the PAK plugins, version 1 (UEPAK, IDPAK, CHROMEPAK, TENTONSPAK) and UEPAK 2: archives of every version made here
  * round-trip bit for bit, their members read back as their files from the content, and the record keeps what it should.
  *
  * UEPAK: versions 1 to 9 (8 in both of its forms), stored members and zlib blocks of several block sizes and levels;
@@ -6,7 +6,11 @@
  * entry's own offset or that is not the index's at all is given back, a block zlib does not make again (level 0) is kept
  * as tokens, a block that does not inflate is RAW (zeros in the content) and the archive still decodes, an encrypted
  * entry and one in another method (Oodle) are kept as they are and not listed, a UTF-16 name and the mount point make
- * the paths. Versions 10 and later, encrypted and frozen indexes are refused. IDPAK, CHROMEPAK (4 and 5, with an alias)
+ * the paths. Versions 10 and later, encrypted and frozen indexes are refused. UEPAK 2: versions 10, 11 and 12 (encoded
+ * entries with 32- and 64-bit fields, one zlib block, several, a stated block size, entries that do not encode, an entry
+ * named twice, Oodle and encrypted entries opaque, version 12's UTF-8 names without a NUL, UTF-16 names) round-trip with
+ * their paths from the full directory index; a pak without one, a count that is not its, an entry place past the encoded
+ * entries and an encrypted index are refused; versions 1 to 9 give UEPAK 1's very members and record. IDPAK, CHROMEPAK (4 and 5, with an alias)
  * and TENTONSPAK round-trip with their names. Hostile archives and records are refused without a crash.
  *
  * Extra arguments are real archives (PAK_REAL_ONLY=1: only them) (read only, through files: they may be larger than memory): each is decoded by
@@ -495,6 +499,294 @@ static void case_ue_refused(void)
     free(content.p); free(record.p); free(U.a.p);
 }
 
+/* ---- UEPAK 2: versions 10 to 12 (the path hash and full directory indexes, encoded entries) ---------------------- */
+
+typedef struct ue10file {
+    const char *dir, *name;    /* its folder ("Atlas/Content/", "/" for the top) and name */
+    const unsigned char *data;
+    size_t n;
+    int method;                /* UM_NONE, UM_ZLIB, UM_OODLE */
+    uint32_t bsize;
+    int encrypted;
+    int wide;                  /* 64-bit offset and sizes in its encoded entry (32 would do) */
+    int legacy;                /* not encoded: among the entries that do not encode */
+    int dup_of;                /* (1-based) another file's entry: the same bytes under a second name */
+    int utf16;                 /* its name as UTF-16 (10 and 11) */
+} ue10file;
+
+typedef struct ue10opt { uint32_t ver; int no_fdi; int count_off; int bad_loc; int enc_index; } ue10opt;
+
+static void fdi_str(buf *b, uint32_t ver, const char *s, int utf16)
+{
+    if (ver >= 12 && !utf16) { b32(b, (uint32_t)strlen(s)); bput(b, s, strlen(s)); return; }   /* UTF-8, no NUL */
+    fstr(b, s, utf16);
+}
+
+static void build_ue10(const ue10opt *o, const ue10file *f, size_t nf, uebuilt *out)
+{
+    memset(out, 0, sizeof *out);
+    buf *A = &out->a;
+    buf enc = { 0 }, leg = { 0 };
+    int32_t *loc = calloc(nf, sizeof *loc);
+    uint32_t nleg = 0;
+    ueopt lo = { o->ver, 0, 0, 0, 0 };
+    for (size_t i = 0; i < nf; ++i) {
+        const ue10file *F = &f[i];
+        if (F->dup_of) { loc[i] = loc[F->dup_of - 1]; continue; }
+        while (A->n % 16) b8(A, 0);
+        uint64_t off = A->n;
+        unsigned char hash[20];
+        for (int k = 0; k < 20; ++k) hash[k] = (unsigned char)rnd();
+        uint32_t meth = F->method == UM_ZLIB ? 1 : F->method == UM_OODLE ? 2 : 0;
+        uint32_t nb = 0, bs = F->bsize;
+        uint64_t (*blk)[2] = NULL;
+        uint32_t *bsz = NULL;
+        buf data = { 0 };
+        if (meth) {
+            nb = bs ? (uint32_t)((F->n + bs - 1) / bs) : 1;
+            blk = calloc(nb, sizeof *blk); bsz = calloc(nb, sizeof *bsz);
+            for (uint32_t k = 0; k < nb; ++k) {
+                size_t s0 = (size_t)k * bs, sn = bs && F->n - s0 > bs ? bs : F->n - s0;
+                uLongf zn = compressBound((uLong)sn);
+                unsigned char *z = malloc(zn);
+                if (meth == 2) { zn = sn / 2 + 3; for (size_t q = 0; q < zn; ++q) z[q] = (unsigned char)rnd(); }
+                else compress2(z, &zn, F->data + s0, (uLong)sn, 6);
+                blk[k][0] = data.n; bput(&data, z, zn); blk[k][1] = data.n; bsz[k] = (uint32_t)zn;
+                if (F->encrypted) while (data.n % 16) b8(&data, 0);
+                free(z);
+            }
+            if (F->method == UM_ZLIB && !F->encrypted) out->nb[out->nz++] = nb;
+        } else bput(&data, F->data, F->n);
+        uint64_t hn = 53 + (meth ? 4 + 16 * (uint64_t)nb : 0);
+        for (uint32_t k = 0; k < nb; ++k) { blk[k][0] += hn; blk[k][1] += hn; }   /* relative to the entry */
+        uint64_t dsize = F->encrypted ? data.n : (meth ? data.n : F->n);
+        /* the header before the data: the legacy form, offset 0 */
+        buf h = { 0 };
+        ser(&h, &lo, 0, dsize, F->n, meth, hash, (const uint64_t (*)[2])blk, nb, F->encrypted ? 1 : 0, meth ? (nb == 1 ? (uint32_t)F->n : bs) : 0);
+        bput(A, h.p, h.n);
+        bput(A, data.p, data.n);
+        if (F->legacy) {
+            loc[i] = -(int32_t)(++nleg);
+            ser(&leg, &lo, off, dsize, F->n, meth, hash, (const uint64_t (*)[2])blk, nb, F->encrypted ? 1 : 0, meth ? (nb == 1 ? (uint32_t)F->n : bs) : 0);
+        } else {
+            loc[i] = (int32_t)enc.n;
+            uint32_t bsf = bs && (bs & 2047) == 0 && (bs >> 11) < 0x3F ? bs >> 11 : 0x3F;
+            if (!meth || nb == 0) bsf = 0;
+            int w = F->wide;
+            uint32_t v = bsf | (nb & 0xFFFF) << 6 | (F->encrypted ? 1u << 22 : 0) | (meth & 0x3F) << 23 | (w ? 0 : 7u << 29);
+            b32(&enc, v);
+            if (bsf == 0x3F) b32(&enc, bs);
+            if (w) { b64(&enc, off); b64(&enc, F->n); if (meth) b64(&enc, dsize); }
+            else { b32(&enc, (uint32_t)off); b32(&enc, (uint32_t)F->n); if (meth) b32(&enc, (uint32_t)dsize); }
+            if (nb > 1 || (nb == 1 && F->encrypted)) for (uint32_t k = 0; k < nb; ++k) b32(&enc, bsz[k]);
+        }
+        free(h.p); free(data.p); free(blk); free(bsz);
+    }
+    /* the primary index (its offsets filled in below) */
+    uint64_t io = A->n;
+    buf pi = { 0 };
+    fstr(&pi, "../../../", 0);
+    b32(&pi, (uint32_t)nf + (uint32_t)o->count_off);
+    b64(&pi, 0x4B99ECCAull);
+    b32(&pi, 1); size_t ph_at = pi.n; b64(&pi, 0); b64(&pi, 0); for (int k = 0; k < 20; ++k) b8(&pi, (unsigned)rnd());
+    b32(&pi, o->no_fdi ? 0 : 1); size_t fd_at = pi.n;
+    if (!o->no_fdi) { b64(&pi, 0); b64(&pi, 0); for (int k = 0; k < 20; ++k) b8(&pi, (unsigned)rnd()); }
+    b32(&pi, (uint32_t)enc.n); bput(&pi, enc.p, enc.n);
+    b32(&pi, nleg); bput(&pi, leg.p, leg.n);
+    /* the path hash index: hashes (not read) */
+    buf ph = { 0 };
+    b32(&ph, (uint32_t)nf);
+    for (size_t i = 0; i < nf; ++i) { b64(&ph, rnd()); b32(&ph, (uint32_t)loc[i]); }
+    b32(&ph, 0);
+    /* the full directory index: folders in first-seen order */
+    buf fd = { 0 };
+    const char *dirs[64];
+    size_t nd = 0;
+    for (size_t i = 0; i < nf; ++i) {
+        size_t d = 0;
+        while (d < nd && strcmp(dirs[d], f[i].dir) != 0) ++d;
+        if (d == nd) dirs[nd++] = f[i].dir;
+    }
+    b32(&fd, (uint32_t)nd);
+    for (size_t d = 0; d < nd; ++d) {
+        fstr(&fd, dirs[d], 0);                               /* (folder names keep their NUL, as Weltall's) */
+        uint32_t c = 0;
+        for (size_t i = 0; i < nf; ++i) c += strcmp(f[i].dir, dirs[d]) == 0;
+        b32(&fd, c);
+        for (size_t i = 0; i < nf; ++i) {
+            if (strcmp(f[i].dir, dirs[d]) != 0) continue;
+            fdi_str(&fd, o->ver, f[i].name, f[i].utf16);
+            b32(&fd, (uint32_t)(o->bad_loc && i == 0 ? (int32_t)enc.n + 5 : loc[i]));
+        }
+    }
+    uint64_t pho = io + pi.n, fdo = pho + ph.n;
+    for (int k = 0; k < 8; ++k) { pi.p[ph_at + k] = (unsigned char)(pho >> (8 * k)); pi.p[ph_at + 8 + k] = (unsigned char)((uint64_t)ph.n >> (8 * k)); }
+    if (!o->no_fdi) for (int k = 0; k < 8; ++k) { pi.p[fd_at + k] = (unsigned char)(fdo >> (8 * k)); pi.p[fd_at + 8 + k] = (unsigned char)((uint64_t)fd.n >> (8 * k)); }
+    uint64_t isz = pi.n;
+    bput(A, pi.p, pi.n); bput(A, ph.p, ph.n);
+    if (!o->no_fdi) bput(A, fd.p, fd.n);
+    for (int k = 0; k < 16; ++k) b8(A, 0);
+    b8(A, o->enc_index ? 1 : 0);
+    unsigned char ih[20];
+    for (int k = 0; k < 20; ++k) ih[k] = (unsigned char)rnd();
+    b32(A, 0x5A6F12E1u); b32(A, o->ver); b64(A, io); b64(A, isz); bput(A, ih, 20);
+    static const char *names[5] = { "Zlib", "Oodle", "", "", "" };
+    for (int q = 0; q < 5; ++q) { unsigned char nm[32] = { 0 }; memcpy(nm, names[q], strlen(names[q])); bput(A, nm, 32); }
+    free(enc.p); free(leg.p); free(pi.p); free(ph.p); free(fd.p); free(loc);
+}
+
+static void case_ue10(void)
+{
+    const vg_plugin *P1 = vg_plugin_find("UEPAK", 1), *P2 = vg_plugin_find("UEPAK", 2);
+    CHECK(P2 != NULL && P2->decode && P2->encoder_open);
+    if (!P2) return;
+    for (uint32_t ver = 10; ver <= 12; ++ver) {
+        ue10file F[] = {
+            { "/", "Atlas.uproject", TEXT, 3000, 0, 0, 0, 0, 0, 0, 0 },
+            { "Atlas/Content/", "Level01.umap", MIXED, 90000, 0, 0, 0, 1, 0, 0, 0 },              /* stored, 64-bit fields */
+            { "Atlas/Content/", "Text.uexp", TEXT + 5, 200000, UM_ZLIB, 65536, 0, 0, 0, 0, 0 },   /* 4 zlib blocks */
+            { "Atlas/Content/", "One.uasset", MIXED + 9, 30000, UM_ZLIB, 65536, 0, 0, 0, 0, 0 },  /* one block: no sizes stored */
+            { "Atlas/Content/", "Odd.ubulk", TEXT + 77, 150000, UM_ZLIB, 100000, 0, 0, 0, 0, 0 }, /* block size stated (0x3F) */
+            { "Engine/Config/", "Base.ini", TEXT + 3, 777, 0, 0, 0, 0, 1, 0, 0 },                 /* not encoded */
+            { "Engine/Config/", "Zipped.ini", TEXT + 11, 70000, UM_ZLIB, 65536, 0, 0, 1, 0, 0 },  /* not encoded, zlib */
+            { "Engine/", "Oodle.bin", RAND, 20000, UM_OODLE, 65536, 0, 0, 0, 0, 0 },              /* another method: opaque */
+            { "Engine/", "Secret.bin", TEXT, 20000, UM_ZLIB, 65536, 1, 0, 0, 0, 0 },              /* encrypted: opaque */
+            { "Engine/", "Again.ini", NULL, 0, 0, 0, 0, 0, 0, 6, 0 },                            /* Base.ini's entry again */
+            { "Engine/", "Wide.txt", MIXED + 1, 555, 0, 0, 0, 0, 0, 0, ver < 12 },               /* a UTF-16 name (10, 11) */
+            { "Atlas/Content/", "Empty.uasset", TEXT, 0, 0, 0, 0, 0, 0, 0, 0 },
+        };
+        F[9].data = F[5].data; F[9].n = F[5].n;
+        size_t nf = sizeof F / sizeof *F;
+        ue10opt o = { ver, 0, 0, 0, 0 };
+        uebuilt U;
+        build_ue10(&o, F, nf, &U);
+        char label[32];
+        snprintf(label, sizeof label, "v%u", ver);
+        ptest_mem m;
+        vg_reader r = ptest_reader(&m, U.a.p, U.a.n);
+        CHECK(P1->recognise(&r) == 0);                           /* UEPAK 1 does not take it */
+        CHECK(P2->recognise(&r) == 1);
+        P = P2;
+        ptest_buf content, record;
+        char err[256] = "";
+        int ok = round_trip(label, U.a.p, U.a.n, &content, &record, 300);
+        listing l;
+        CHECK(do_list(U.a.p, U.a.n, &l, err) == VG_OK);
+        if (l.n == 0) fprintf(stderr, "  %s: list: %s\n", label, err);
+        CHECK(l.order_ok && l.parents_ok);
+        CHECK(nfiles(&l) == nf - 2);                             /* Oodle and Secret are not members */
+        if (ok) {
+            for (size_t i = 0; i < nf; ++i) {
+                if (F[i].method == UM_OODLE || F[i].encrypted) continue;
+                char path[256];
+                snprintf(path, sizeof path, "%s%s", strcmp(F[i].dir, "/") ? F[i].dir : "", F[i].name);
+                CHECK(member_is(&l, &content, path, F[i].data, F[i].n));
+            }
+            CHECK(find_member(&l, "Engine/Oodle.bin") == NULL && find_member(&l, "Engine/Secret.bin") == NULL);
+        }
+        rstats s = rstat(&record, U.nb);
+        CHECK(s.ok);
+        /* encoded entries keep their headers (their hashes are not in the index); the two that do not encode give them */
+        CHECK(s.hdrk == 9 && s.hoff == 0 && s.raw == 0 && s.kinds[3] == 2 && s.kinds[2] == 4 && s.kinds[1] == 5);
+        fprintf(stderr, "  %s: %zu bytes, %zu members, record %zu (headers kept %llu)\n", label, U.a.n, nfiles(&l), record.n, (unsigned long long)s.hdrk);
+        free_listing(&l);
+        free(content.p); free(record.p); free(U.a.p);
+    }
+    /* refused: no full directory index, a count that is not the directory's, an entry place past the encoded bytes,
+     * an encrypted index */
+    ue10file G[] = { { "/", "A.bin", TEXT, 1000, 0, 0, 0, 0, 0, 0, 0 }, { "X/", "B.bin", MIXED, 2000, 0, 0, 0, 0, 0, 0, 0 } };
+    static const struct { ue10opt o; const char *needle; } R[] = {
+        { { 11, 1, 0, 0, 0 }, "no full directory index" },
+        { { 11, 0, 1, 0, 0 }, "names 2 files" },
+        { { 12, 0, 0, 1, 0 }, "past the encoded entries" },
+        { { 10, 0, 0, 0, 1 }, "encrypted" },
+    };
+    P = P2;
+    for (size_t i = 0; i < sizeof R / sizeof *R; ++i) {
+        uebuilt U;
+        build_ue10(&R[i].o, G, 2, &U);
+        ptest_buf content, record;
+        char err[256] = "";
+        int r = do_decode(U.a.p, U.a.n, &content, &record, err);
+        CHECK(r == VG_ERR && strstr(err, R[i].needle));
+        if (r != VG_ERR || !strstr(err, R[i].needle)) fprintf(stderr, "  refusal %zu: \"%s\"\n", i, err);
+        free(content.p); free(record.p); free(U.a.p);
+    }
+    /* flipped bytes in the indexes and footer: never a crash, what decodes round-trips */
+    {
+        ue10opt o = { 12, 0, 0, 0, 0 };
+        ue10file H[] = { { "/", "A.bin", TEXT, 3000, 0, 0, 0, 0, 0, 0, 0 }, { "X/", "B.bin", MIXED, 70000, UM_ZLIB, 16384, 0, 0, 0, 0, 0 },
+                         { "X/", "C.bin", RAND, 500, 0, 0, 0, 0, 1, 0, 0 } };
+        uebuilt U;
+        build_ue10(&o, H, 3, &U);
+        unsigned char *x = malloc(U.a.n);
+        int decoded = 0, bad = 0;
+        size_t tailn = U.a.n - 3000 - 70000;                     /* (roughly the indexes and the footer) */
+        for (int it = 0; it < 3000; ++it) {
+            memcpy(x, U.a.p, U.a.n);
+            int flips = 1 + (int)(rnd() % 3);
+            for (int k = 0; k < flips; ++k) x[U.a.n - 1 - (size_t)(rnd() % (tailn < 2000 ? tailn : 2000))] = it % 5 == 0 ? 0xFF : (unsigned char)rnd();
+            listing l;
+            if (do_list(x, U.a.n, &l, (char[256]){0}) == VG_OK) free_listing(&l); else free_listing(&l);
+            ptest_buf content, record;
+            char err[256];
+            if (do_decode(x, U.a.n, &content, &record, err) == VG_OK) {
+                decoded++;
+                ptest_mem cm, rm;
+                vg_reader cr = ptest_reader(&cm, content.p, content.n), rr = ptest_reader(&rm, record.p, record.n);
+                void *e = P->encoder_open(&cr, &rr, err, sizeof err);
+                unsigned char *out = malloc(U.a.n);
+                if (!e || P->encode(e, 0, out, U.a.n, err, sizeof err) != VG_OK || memcmp(out, x, U.a.n) != 0) bad++;
+                free(out);
+                if (e) P->encoder_close(e);
+            }
+            free(content.p); free(record.p);
+        }
+        CHECK(bad == 0);
+        fprintf(stderr, "  v12 flipped: %d of 3000 decoded, all made again\n", decoded);
+        free(x); free(U.a.p);
+    }
+}
+
+/* UEPAK 2 reads versions 1 to 9 as UEPAK 1 does: the same members and the very same record, and each reads the other's */
+static void case_ue2_same(void)
+{
+    const vg_plugin *P1 = vg_plugin_find("UEPAK", 1), *P2 = vg_plugin_find("UEPAK", 2);
+    static const ueopt V[] = { { 1, 0, 0, 0, 0 }, { 3, 0, 2048, 0, 0 }, { 6, 0, 0, 0, 1 }, { 7, 0, 4096, 0, 0 }, { 8, 1, 0, 0, 1 }, { 8, 0, 2048, 0, 0 }, { 9, 0, 0, 0, 1 } };
+    for (size_t v = 0; v < sizeof V / sizeof *V; ++v) {
+        int z = V[v].ver >= 3;
+        uefile F[] = {
+            { "Atlas/Content/Maps/Level01.umap", TEXT, 70000, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 },
+            { "Atlas/Content/Text.uexp", TEXT, 200000, z ? UM_ZLIB : 0, 6, 0, 0, 65536, 0, 0, 0, 0, 0 },
+            { "Junk.bin", MIXED, 5000, 0, 0, 0, 0, 0, 0, 1, 7, 0, 0 },
+            { "Oodle.bin", RAND, 10000, z ? UM_OODLE : 0, 0, 0, 0, 65536, 0, 0, 0, 0, 0 },
+        };
+        uebuilt U;
+        build_ue(&V[v], F, 4, &U);
+        ptest_buf c1, r1, c2, r2;
+        char err[256] = "";
+        P = P1; CHECK(do_decode(U.a.p, U.a.n, &c1, &r1, err) == VG_OK);
+        P = P2; CHECK(do_decode(U.a.p, U.a.n, &c2, &r2, err) == VG_OK);
+        CHECK(c1.n == c2.n && r1.n == r2.n && memcmp(c1.p, c2.p, c1.n) == 0 && memcmp(r1.p, r2.p, r1.n) == 0);
+        listing l1, l2;
+        P = P1; CHECK(do_list(U.a.p, U.a.n, &l1, err) == VG_OK);
+        P = P2; CHECK(do_list(U.a.p, U.a.n, &l2, err) == VG_OK);
+        int same = l1.n == l2.n;
+        for (size_t i = 0; same && i < l1.n; ++i) same = strcmp(l1.m[i].path, l2.m[i].path) == 0 && l1.m[i].size == l2.m[i].size && l1.m[i].at == l2.m[i].at;
+        CHECK(same);
+        /* each version's encoder over the other's record */
+        ptest_mem cm, rm;
+        vg_reader cr = ptest_reader(&cm, c1.p, c1.n), rr = ptest_reader(&rm, r1.p, r1.n);
+        void *e = P2->encoder_open(&cr, &rr, err, sizeof err);
+        unsigned char *out = malloc(U.a.n);
+        CHECK(e && P2->encode(e, 0, out, U.a.n, err, sizeof err) == VG_OK && memcmp(out, U.a.p, U.a.n) == 0);
+        if (e) P2->encoder_close(e);
+        free(out);
+        free_listing(&l1); free_listing(&l2);
+        free(c1.p); free(r1.p); free(c2.p); free(r2.p); free(U.a.p);
+    }
+}
+
 /* ---- the other formats -------------------------------------------------------------------------------------------- */
 
 static void case_idpak(void)
@@ -712,6 +1004,10 @@ static void real_pak(const char *path)
     if (!in.f) { fprintf(stderr, "  %s: cannot open\n", path); CHECK(0); return; }
     vg_reader cr = { &in, fsize(in.f), ff_read };
     P = NULL;
+    {   /* UEPAK 2 first: it reads every version UEPAK 1 does, and 10 to 12 */
+        const vg_plugin *Q = vg_plugin_find("UEPAK", 2);
+        if (Q && Q->recognise(&cr)) P = Q;
+    }
     for (int i = 0; i < 4 && !P; ++i) { const vg_plugin *Q = vg_plugin_find(names[i], 1); if (Q->recognise(&cr)) P = Q; }
     if (!P) { fprintf(stderr, "  %s: no PAK plugin recognises it\n", path); CHECK(0); fclose(in.f); return; }
     char err[512] = "";
@@ -790,6 +1086,10 @@ int main(int argc, char **argv)
     case_ue_kept();
     fprintf(stderr, "UEPAK: what is refused\n");
     case_ue_refused();
+    fprintf(stderr, "UEPAK 2: versions 10 to 12\n");
+    case_ue10();
+    fprintf(stderr, "UEPAK 2: versions 1 to 9 as UEPAK 1\n");
+    case_ue2_same();
     fprintf(stderr, "IDPAK\n");
     case_idpak();
     fprintf(stderr, "TENTONSPAK\n");

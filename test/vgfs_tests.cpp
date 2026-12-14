@@ -3757,6 +3757,145 @@ TEST(uepak_plugin_lists_and_codes_archives_through_the_host) {
     }
 }
 
+// UE4PKG through the host (src/plugins/unreal.c; its own test: test/plugins/test_ue4pkg.c): a cooked, unversioned UE4
+// package (Little Nightmares' layout: legacy -6, name hashes, 32-bit serial sizes) lists its exports by path and its
+// bulk data as "BulkData", each its bytes in the content; CodedSource makes the package again bit for bit, and the
+// record holds the header (zlib), not the exports or the bulk data. UEPAK 2 takes a version 11 pak (the full directory
+// index, encoded entries) that UEPAK 1 does not, and makes it again.
+TEST(ue4pkg_and_uepak2_list_and_code_through_the_host) {
+    auto U32 = [](std::vector<uint8_t> &B, uint32_t V) { for (int i = 0; i < 4; ++i) B.push_back(uint8_t(V >> (8 * i))); };
+    auto U64 = [&](std::vector<uint8_t> &B, uint64_t V) { U32(B, uint32_t(V)); U32(B, uint32_t(V >> 32)); };
+    auto Set32 = [](std::vector<uint8_t> &B, size_t At, uint32_t V) { for (int i = 0; i < 4; ++i) B[At + i] = uint8_t(V >> (8 * i)); };
+    auto Str = [&](std::vector<uint8_t> &B, const std::string &S) { U32(B, uint32_t(S.size() + 1)); B.insert(B.end(), S.begin(), S.end()); B.push_back(0); };
+    struct W { std::vector<uint8_t> B; static int Put(void *Ctx, const void *Bytes, size_t Len) { auto *w = static_cast<W *>(Ctx); w->B.insert(w->B.end(), (const uint8_t *)Bytes, (const uint8_t *)Bytes + Len); return VG_OK; } };
+    auto Code = [&](const vg_plugin *P, const std::vector<uint8_t> &A, std::vector<plugins::Member> &Ms, W &Cw, W &Rw) {
+        auto Src = std::make_shared<MemByteSource>(A);
+        std::string Err;
+        CHECK(plugins::List(*P, *Src, Ms, Err));
+        vg_writer CW{ &Cw, W::Put }, RW{ &Rw, W::Put };
+        vg_reader Rd{ const_cast<std::vector<uint8_t> *>(&A), A.size(), [](void *C, uint64_t At, void *Buf, size_t N) { std::memcpy(Buf, static_cast<std::vector<uint8_t> *>(C)->data() + At, N); return VG_OK; } };
+        char E[512] = "";
+        CHECK(P->recognise(&Rd) == 1);
+        CHECK(P->decode(&Rd, &CW, &RW, E, sizeof E) == VG_OK);
+        if (E[0]) std::cerr << "  decode: " << E << "\n";
+        auto Out = plugins::CodedSource(*P, std::make_shared<MemByteSource>(Cw.B), std::make_shared<MemByteSource>(Rw.B), Err);
+        CHECK(Out != nullptr);
+        if (!Out) { std::cerr << "  CodedSource: " << Err << "\n"; return; }
+        CHECK_EQ(Out->size(), uint64_t(A.size()));
+        std::vector<uint8_t> Got(A.size());
+        bool Ok = true;
+        for (size_t At = 0; At < A.size() && Ok; At += 1777) Ok = Out->preadAll(Got.data() + At, std::min<size_t>(1777, A.size() - At), At);
+        CHECK(Ok && Got == A);
+    };
+    std::mt19937 R(11);
+    std::string Mesh, Tex, Bulk;
+    for (int i = 0; i < 4000; ++i) Mesh += char(i % 3 ? 'a' + R() % 7 : R() & 0xFF);
+    for (int i = 0; i < 2500; ++i) Tex += char('A' + R() % 20);
+    for (int i = 0; i < 30000; ++i) Bulk += char(R() & 0xFF);
+    // ---- the package
+    std::vector<uint8_t> A;
+    const std::vector<std::string> Names = { "None", "/Script/Engine", "Package", "Class", "StaticMesh", "Texture2D", "Kitchen", "Chef" };
+    U32(A, 0x9E2A83C1u); U32(A, uint32_t(-6)); U32(A, 864); U32(A, 0); U32(A, 0); U32(A, 0);
+    const size_t AtTotal = A.size(); U32(A, 0);
+    Str(A, "None"); U32(A, 0x80000000u);
+    U32(A, uint32_t(Names.size())); const size_t AtNo = A.size(); U32(A, 0);
+    U32(A, 0); U32(A, 0);                                                                       // gatherable text
+    U32(A, 2); const size_t AtEo = A.size(); U32(A, 0);
+    U32(A, 3); const size_t AtIo = A.size(); U32(A, 0);
+    const size_t AtDep = A.size(); U32(A, 0);
+    U32(A, 0); U32(A, 0); U32(A, 0);                                                            // soft refs, thumbnails
+    A.insert(A.end(), 16, 0x42);                                                                // the GUID
+    U32(A, 1); U32(A, 2); U32(A, uint32_t(Names.size()));                                      // a generation
+    for (int i = 0; i < 2; ++i) { U32(A, 0x000D0004); A.push_back(2); A.push_back(0); U32(A, 77); U32(A, 0); }   // engine versions: 4.13.2, no branch
+    U32(A, 0); U32(A, 0); U32(A, 0x1234); U32(A, 0); U32(A, 0);                                 // compression, chunks, source, cook list, textures
+    const size_t AtAr = A.size(); U32(A, 0);
+    const size_t AtBulk = A.size(); U64(A, 0);
+    U32(A, 0); U32(A, 0);                                                                       // world tiles, chunk ids
+    Set32(A, AtNo, uint32_t(A.size()));
+    for (auto &N : Names) { Str(A, N); U32(A, R()); }
+    Set32(A, AtIo, uint32_t(A.size()));
+    const int32_t Im[3][4] = { { 1, 2, 0, 1 }, { 1, 3, -1, 4 }, { 1, 3, -1, 5 } };
+    for (auto &I : Im) { U32(A, uint32_t(I[0])); U32(A, 0); U32(A, uint32_t(I[1])); U32(A, 0); U32(A, uint32_t(I[2])); U32(A, uint32_t(I[3])); U32(A, 0); }
+    Set32(A, AtEo, uint32_t(A.size()));
+    size_t SerAt[2];
+    const int32_t Ex[2][4] = { { -2, 0, 6, int32_t(4000) }, { -3, 1, 7, int32_t(2500) } };     // Kitchen.StaticMesh, Kitchen/Chef.Texture2D
+    for (int i = 0; i < 2; ++i) {
+        U32(A, uint32_t(Ex[i][0])); U32(A, 0); U32(A, uint32_t(Ex[i][1])); U32(A, uint32_t(Ex[i][2])); U32(A, 0); U32(A, 1);
+        SerAt[i] = A.size(); U32(A, uint32_t(Ex[i][3])); U32(A, 0);
+        U32(A, 0); U32(A, 0); U32(A, 0); A.insert(A.end(), 16, 0); U32(A, 0); U32(A, 0); U32(A, 1);
+    }
+    Set32(A, AtDep, uint32_t(A.size())); U32(A, 0); U32(A, 0);
+    Set32(A, AtAr, uint32_t(A.size())); U32(A, 0);
+    Set32(A, AtTotal, uint32_t(A.size()));
+    Set32(A, SerAt[0] + 4, uint32_t(A.size())); A.insert(A.end(), Mesh.begin(), Mesh.end());
+    Set32(A, SerAt[1] + 4, uint32_t(A.size())); A.insert(A.end(), Tex.begin(), Tex.end());
+    { const uint64_t V = A.size(); for (int i = 0; i < 8; ++i) A[AtBulk + i] = uint8_t(V >> (8 * i)); }
+    A.insert(A.end(), Bulk.begin(), Bulk.end());
+    U32(A, 0x9E2A83C1u);
+    const vg_plugin *U4 = plugins::Find("UE4PKG", 1);
+    CHECK(U4 != nullptr);
+    if (U4) {
+        std::vector<plugins::Member> Ms; W Cw, Rw;
+        Code(U4, A, Ms, Cw, Rw);
+        const std::map<std::string, std::string> Want = { { "Kitchen.StaticMesh", Mesh }, { "Kitchen/Chef.Texture2D", Tex }, { "BulkData", Bulk } };
+        size_t Found = 0;
+        for (auto &M : Ms) {
+            auto It = Want.find(M.path);
+            if (It == Want.end()) continue;
+            ++Found;
+            CHECK(M.where == VG_IN_CONTENT && M.size == It->second.size() && M.extents.size() == 1);
+            if (M.extents.size() == 1 && M.extents[0].at + M.extents[0].n <= Cw.B.size())
+                CHECK(std::memcmp(Cw.B.data() + M.extents[0].at, It->second.data(), It->second.size()) == 0);
+        }
+        CHECK_EQ(Found, Want.size());
+        CHECK_EQ(Cw.B.size(), Mesh.size() + Tex.size() + Bulk.size());
+        CHECK(Rw.B.size() < 800);                                                               // the header, zlib; the tag
+    }
+    // ---- a version 11 pak: its paths from the full directory index, its entries encoded
+    std::vector<uint8_t> K;
+    const std::vector<std::pair<std::string, std::string>> Files = { { "Atlas/Content/", Mesh }, { "Engine/", Tex } };
+    std::vector<uint8_t> Enc;
+    std::vector<uint32_t> Loc;
+    for (auto &F : Files) {
+        const uint64_t Off = K.size();
+        U64(K, 0); U64(K, F.second.size()); U64(K, F.second.size()); U32(K, 0); K.insert(K.end(), 20, 0x5A); K.push_back(0); U32(K, 0);
+        K.insert(K.end(), F.second.begin(), F.second.end());
+        Loc.push_back(uint32_t(Enc.size()));
+        U32(Enc, 7u << 29); U32(Enc, uint32_t(Off)); U32(Enc, uint32_t(F.second.size()));
+    }
+    const uint64_t Io = K.size();
+    std::vector<uint8_t> Pi, Ph, Fd;
+    Str(Pi, "../../../"); U32(Pi, 2); U64(Pi, 0x1234);
+    U32(Pi, 1); const size_t PhAt = Pi.size(); U64(Pi, 0); U64(Pi, 0); Pi.insert(Pi.end(), 20, 1);
+    U32(Pi, 1); const size_t FdAt = Pi.size(); U64(Pi, 0); U64(Pi, 0); Pi.insert(Pi.end(), 20, 2);
+    U32(Pi, uint32_t(Enc.size())); Pi.insert(Pi.end(), Enc.begin(), Enc.end()); U32(Pi, 0);
+    U32(Ph, 0); U32(Ph, 0);
+    U32(Fd, 2);
+    Str(Fd, "Atlas/Content/"); U32(Fd, 1); Str(Fd, "Chef.uasset"); U32(Fd, Loc[0]);
+    Str(Fd, "Engine/"); U32(Fd, 1); Str(Fd, "Base.ini"); U32(Fd, Loc[1]);
+    const uint64_t PhOff = Io + Pi.size(), FdOff = PhOff + Ph.size();
+    for (int i = 0; i < 8; ++i) { Pi[PhAt + i] = uint8_t(PhOff >> (8 * i)); Pi[PhAt + 8 + i] = uint8_t(uint64_t(Ph.size()) >> (8 * i)); Pi[FdAt + i] = uint8_t(FdOff >> (8 * i)); Pi[FdAt + 8 + i] = uint8_t(uint64_t(Fd.size()) >> (8 * i)); }
+    const uint64_t Isz = Pi.size();
+    K.insert(K.end(), Pi.begin(), Pi.end()); K.insert(K.end(), Ph.begin(), Ph.end()); K.insert(K.end(), Fd.begin(), Fd.end());
+    K.insert(K.end(), 16, 0); K.push_back(0);
+    U32(K, 0x5A6F12E1u); U32(K, 11); U64(K, Io); U64(K, Isz); K.insert(K.end(), 20, 0x11);
+    { const char *Mn[5] = { "Zlib", "", "", "", "" }; for (auto *N : Mn) { char Nm[32] = {}; std::memcpy(Nm, N, std::strlen(N)); K.insert(K.end(), Nm, Nm + 32); } }
+    const vg_plugin *P1 = plugins::Find("UEPAK", 1), *P2 = plugins::Find("UEPAK", 2);
+    CHECK(P1 != nullptr && P2 != nullptr);
+    if (P1 && P2) {
+        vg_reader Rd{ &K, K.size(), [](void *C, uint64_t At, void *Buf, size_t N) { std::memcpy(Buf, static_cast<std::vector<uint8_t> *>(C)->data() + At, N); return VG_OK; } };
+        CHECK(P1->recognise(&Rd) == 0);
+        std::vector<plugins::Member> Ms; W Cw, Rw;
+        Code(P2, K, Ms, Cw, Rw);
+        size_t Found = 0;
+        for (auto &M : Ms) {
+            if (M.path == "Atlas/Content/Chef.uasset") { ++Found; CHECK(M.size == Mesh.size() && M.extents.size() == 1 && std::memcmp(Cw.B.data() + M.extents[0].at, Mesh.data(), Mesh.size()) == 0); }
+            if (M.path == "Engine/Base.ini") { ++Found; CHECK(M.size == Tex.size() && M.extents.size() == 1 && std::memcmp(Cw.B.data() + M.extents[0].at, Tex.data(), Tex.size()) == 0); }
+        }
+        CHECK_EQ(Found, size_t(2));
+    }
+}
+
 // The console plugins through the host (src/plugins/vgseg.c and dcx.c, binder.c, …; their own tests:
 // test/plugins/test_dcx.c, test_binder.c, …): a DCX (DFLT: a zlib stream at level 9) around a BND3 lists one member,
 // "data", the BND3's bytes in its content; the BND3 lists its two files by path; a BXF data file lists its files through

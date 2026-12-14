@@ -50,6 +50,7 @@ extern const vg_plugin vg_plugin_wbfs;
 extern const vg_plugin vg_plugin_wiipart;
 extern const vg_plugin vg_plugin_tentonspak;
 extern const vg_plugin vg_plugin_uepak;
+extern const vg_plugin vg_plugin_uepak2;
 extern const vg_plugin vg_plugin_xdvdfs;
 extern const vg_plugin vg_plugin_xz;
 extern const vg_plugin vg_plugin_ufospk;
@@ -78,6 +79,7 @@ extern const vg_plugin vg_plugin_uechunk3;
 extern const vg_plugin vg_plugin_upkg;
 extern const vg_plugin vg_plugin_upkg2;
 extern const vg_plugin vg_plugin_upkg3;
+extern const vg_plugin vg_plugin_ue4pkg;
 extern const vg_plugin vg_plugin_bifc;
 extern const vg_plugin vg_plugin_biff;
 extern const vg_plugin vg_plugin_biffkey;
@@ -243,10 +245,12 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_tentonspak,
     &vg_plugin_tpf,
     &vg_plugin_tvpk,
+    &vg_plugin_ue4pkg,
     &vg_plugin_uechunk,
     &vg_plugin_uechunk2,
     &vg_plugin_uechunk3,
     &vg_plugin_uepak,
+    &vg_plugin_uepak2,
     &vg_plugin_ufospk,
     &vg_plugin_unityfs,
     &vg_plugin_unitysf,

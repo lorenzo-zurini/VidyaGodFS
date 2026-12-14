@@ -1,4 +1,5 @@
-/* unreal.c - the Unreal plugins: UPKG and UECHUNK versions 1, 2 and 3, AKPK version 1. UPKG (Unreal Engine 1, 2, 2.5 and 3 packages: .u .utx .uax .usx .ukx
+/* unreal.c - the Unreal plugins: UPKG and UECHUNK versions 1, 2 and 3, AKPK version 1, UE4PKG version 1 (UE4 packages:
+ * described at its section, below). UPKG (Unreal Engine 1, 2, 2.5 and 3 packages: .u .utx .uax .usx .ukx
  * .umx .unr .upk .xxx and the maps and packages of games that renamed them), UECHUNK (files that are UE3 compressed
  * chunks back to back: texture file caches .tfc, fully compressed packages) and AKPK (Audiokinetic Wwise sound packs,
  * .pck, and the localized packs UE3 games name after a language: Dishonored's .int .deu .fra …).
@@ -1465,7 +1466,7 @@ static int ue3_chunk(vbuild *B, uint64_t at, uint64_t end, uint64_t v_at, unsign
 /* ---- UPKG: Unreal packages ---------------------------------------------------------------------------------------- */
 /* ================================================================================================================== */
 
-enum { F_UE12 = 1, F_VENG = 2, F_UE3 = 3 };
+enum { F_UE12 = 1, F_VENG = 2, F_UE3 = 3, F_UE4 = 4 };
 
 typedef struct uimp { uint32_t name, num; int32_t outer; } uimp;
 typedef struct uexp { int32_t cls, outer; uint32_t name, num; uint64_t at, n; } uexp;
@@ -1492,6 +1493,13 @@ typedef struct upkg {
     uexp *ex;
     uint64_t tab[3][2];           /* the name, import and export tables' view ranges */
     uint64_t v_lo;                /* UE3 coded: the view below this is not the file's (zeros) */
+    /* UE4 (UE4PKG) */
+    uint32_t u4ver;               /* the object version its fields are read as (stated, or the one an unversioned one tiles as) */
+    int32_t legacy;               /* the legacy file version (-2 to -7) */
+    uint64_t total, bulk;         /* the header's size; where the bulk data begins */
+    uint32_t gtc;                 /* gatherable text entries (cooked: none) */
+    uint64_t gto;
+    int hard;                     /* the summary read, and holds what this plugin does not read (not a misread) */
 } upkg;
 
 static void pk_free(upkg *k)
@@ -2390,5 +2398,336 @@ const vg_plugin vg_plugin_akpk = {
     VG_PLUGIN_ABI, "AKPK", 1,
     "Audiokinetic Wwise sound pack (.pck; Dishonored's .int .deu .fra …): its sound banks and streamed sounds",
     akpk_recognise, akpk_list, akpk_decode, akpk_encoded_size, akpk_encoder_open, uenc_read, uenc_close,
+    0, NULL, NULL, NULL, NULL
+};
+
+/* ================================================================================================================== */
+/* ---- UE4PKG: Unreal Engine 4 packages (.uasset, .umap) ------------------------------------------------------------ */
+/* ================================================================================================================== */
+/*
+ * THE FORMAT (little-endian; the fields by the package's object version, FileVersionUE4). The SUMMARY: the tag, the
+ * legacy file version (-2 to -7: UE4), the UE3 version (unless -4), the object version and the licensee's (both 0 in a
+ * cooked, UNVERSIONED package), the custom versions (a count, then per entry: -2 a tag and a version; -3 to -5 a GUID, a
+ * version and a name; -6 and -7 a GUID and a version), the header's size, the folder name, the package flags, the name
+ * count and offset, [516+ and not editor-filtered: the localization id], [459+: the gatherable text count and offset],
+ * the export count and offset, the import count and offset, the depends offset, [384+: the soft package references'
+ * count and offset], [510+: the searchable names' offset], the thumbnails' offset, the GUID, [518+ not filtered: the
+ * persistent GUID; 518-519: the owner's too], the generations (a count, then export and name counts), the saved-by
+ * engine version (336+: major, minor, patch, changelist, branch; earlier a changelist), [444+: the compatible engine
+ * version], the compression flags, the compressed chunks (a count: none, here), the package source, the additional
+ * packages to cook (a count of strings), [before -7: the texture allocations, none], the asset registry's offset, the
+ * BULK DATA's offset (64 bits), [224+: the world tile info's offset], [326+: the chunk ids (a count of numbers); 278+:
+ * a chunk id], [507+: the preload dependencies' count and offset].
+ * NAMES: a string (a 32-bit length, negative: UTF-16), [504+: two 16-bit hashes]. IMPORTS (28 bytes, [520+ not
+ * filtered: 8 more]): the class package and class name (names: an index and a number), the outer, the object name.
+ * EXPORTS: the class, the super, [508+: the template], the outer, the object name (8), the object flags, the serial size
+ * and offset (511+: 64 bits each, else 32), forced export, not for client, not for server, the package GUID, the package
+ * flags, [365+: not always loaded for editor game], [485+: is asset], [507+: the first export dependency and four
+ * dependency counts].
+ * A cooked package is: the summary and its tables (the header, TotalHeaderSize bytes), the exports' serialized bytes
+ * back to back, the BULK DATA (texture mips, sounds, … that exports point into, from BulkDataStartOffset), then the tag
+ * again (4 bytes).
+ *
+ * UNVERSIONED packages (cooked: Little Nightmares' 4.13/4.14 build) do not say how their fields are laid out: they are
+ * read as each object version whose fields differ, newest first (U4_VERSIONS), and the first whose summary ends where
+ * the names begin, whose names end where the imports begin, whose imports end where the exports begin and whose exports
+ * end where the depends table begins is the one. A package that tiles as none is refused.
+ *
+ * MEMBERS (the UPKG model: a view with no segments, the gaps zlib in the record): every export, named as UPKG names them
+ * ("Characters/AI/Chef/ANIM_BP_Chef.AnimBlueprintGeneratedClass", a name with a number as name_<number-1>), and the bulk
+ * data, from BulkDataStartOffset to the closing tag (or the file's end), as "BulkData" (an export's leaf always has a
+ * '.' and its class; a folder of that name would rename it "BulkData~2"). Not read (refused): packages with compressed
+ * chunks, texture allocations, UE5 packages (legacy -8 and below), and split packages whose exports lie in a .uexp beside
+ * them (their exports are past the .uasset's end; none in this library).
+ */
+static const unsigned char U4_MAGIC[8] = { 'V', 'G', 'U', '4', 'P', 'K', '0', '1' };
+
+/* an object version from each range whose fields read alike, newest first (UE 4.27 back to 4.2) */
+static const uint32_t U4_VERSIONS[] = { 522, 518, 516, 513, 510, 508, 507, 504, 498, 482, 451, 413, 382, 363 };
+#define U4_FILTER 0x80000000u       /* PKG_FilterEditorOnly: a cooked package (no editor-only fields) */
+
+/* An FString skipped (at most 64 Ki units) */
+static void u4_fstring_skip(cur *c) { c_fstring_skip(c); }
+
+/* The summary read as object version `ver` (the tables' places; the bulk data's). */
+static int u4_summary(upkg *k, const vg_reader *c, uint32_t ver, char *err, size_t errlen)
+{
+    pk_free(k);
+    k->size = c->size;
+    k->family = F_UE4;
+    k->u4ver = ver;
+    cur *q = malloc(sizeof *q);
+    if (!q) { seterr(err, errlen, "ue4pkg: out of memory"); return VG_ERR; }
+    c_init(q, c, 0, c->size);
+    uint32_t tag = c_u32(q);
+    int32_t legacy = c_i32(q);
+    k->legacy = legacy;
+    if (q->bad || tag != UE_TAG || legacy > -2 || legacy < -7) { free(q); seterr(err, errlen, "ue4pkg: not a UE4 package (legacy version %d)", legacy); return VG_ERR; }
+    if (legacy != -4) c_i32(q);                          /* the UE3 version */
+    c_i32(q); c_i32(q);                                  /* the object version, the licensee's */
+    int32_t ncv = c_i32(q);
+    if (ncv < 0 || ncv > 4096) q->bad = 1;
+    for (int32_t i = 0; i < ncv && !q->bad; ++i) {
+        if (legacy == -2) c_skip(q, 8);
+        else if (legacy >= -5) { c_skip(q, 20); u4_fstring_skip(q); }
+        else c_skip(q, 20);
+    }
+    k->total = (uint32_t)c_i32(q);
+    u4_fstring_skip(q);                                  /* the folder name */
+    k->flags = c_u32(q);
+    int filtered = (k->flags & U4_FILTER) != 0;
+    k->nn = c_u32(q); k->no = c_u32(q);
+    if (!filtered && ver >= 516) u4_fstring_skip(q);     /* the localization id */
+    if (ver >= 459) { k->gtc = c_u32(q); k->gto = c_u32(q); }
+    k->ne = c_u32(q); k->eo = c_u32(q); k->ni = c_u32(q); k->io = c_u32(q); k->dep = c_u32(q);
+    if (ver >= 384) c_skip(q, 8);                        /* soft package references */
+    if (ver >= 510) c_skip(q, 4);                        /* searchable names */
+    c_skip(q, 4 + 16);                                   /* thumbnails, the GUID */
+    if (!filtered && ver >= 518) c_skip(q, ver < 520 ? 32 : 16);
+    int32_t gc = c_i32(q);
+    if (gc < 0 || gc > 65536) q->bad = 1; else c_skip(q, 8 * (uint64_t)gc);
+    for (int i = 0; i < (ver >= 444 ? 2 : 1); ++i) {
+        if (ver >= 336) { c_skip(q, 10); u4_fstring_skip(q); }
+        else c_skip(q, 4);
+    }
+    c_u32(q);                                            /* the compression flags */
+    int32_t nch = c_i32(q);
+    if (!q->bad && nch != 0) { free(q); k->hard = 1; seterr(err, errlen, "ue4pkg: compressed chunks (%d): not read", nch); return VG_ERR; }
+    c_skip(q, 4);                                        /* the package source */
+    int32_t na = c_i32(q);
+    if (na < 0 || na > 65536) q->bad = 1;
+    for (int32_t i = 0; i < na && !q->bad; ++i) u4_fstring_skip(q);
+    int32_t ntex = legacy > -7 ? c_i32(q) : 0;
+    if (!q->bad && ntex != 0) { free(q); k->hard = 1; seterr(err, errlen, "ue4pkg: texture allocations: not read"); return VG_ERR; }
+    c_skip(q, 4);                                        /* the asset registry */
+    k->bulk = c_u64(q);
+    if (ver >= 224) c_skip(q, 4);
+    if (ver >= 326) { int32_t n = c_i32(q); if (n < 0 || n > 65536) q->bad = 1; else c_skip(q, 4 * (uint64_t)n); }
+    else if (ver >= 278) c_skip(q, 4);
+    if (ver >= 507) c_skip(q, 8);
+    k->sum_end = q->p;
+    int bad = q->bad;
+    free(q);
+    if (bad) { seterr(err, errlen, "ue4pkg: the summary does not read"); return VG_ERR; }
+    if (k->nn > UE_MAX_NAMES || k->ni > VG_MAX_MEMBERS || k->ne > VG_MAX_MEMBERS) { seterr(err, errlen, "ue4pkg: more names, imports or exports than this plugin reads"); return VG_ERR; }
+    if (k->total < k->sum_end || k->total > c->size || k->bulk < k->total) { seterr(err, errlen, "ue4pkg: the header or the bulk data is not within the file"); return VG_ERR; }
+    if (k->bulk > c->size) {
+        k->hard = k->sum_end == k->no;                   /* (read right, else a misread) */
+        seterr(err, errlen, "ue4pkg: the bulk data begins past the file's end (a split package, its exports in a .uexp beside it? not read)");
+        return VG_ERR;
+    }
+    if (k->sum_end != k->no && k->nn) { seterr(err, errlen, "ue4pkg: the names do not begin where the summary ends"); return VG_ERR; }
+    return VG_OK;
+}
+
+/* The name, import and export tables (as object version k->u4ver), and that they tile the header. */
+static int u4_tables(upkg *k, const vg_reader *v, char *err, size_t errlen)
+{
+    int rc = VG_ERR;
+    uint32_t ver = k->u4ver;
+    int filtered = (k->flags & U4_FILTER) != 0;
+    cur *q = malloc(sizeof *q);
+    unsigned char *sb = malloc(2 * 65536 + 16);
+    k->nm = calloc(k->nn ? k->nn : 1, sizeof *k->nm);
+    k->nml = calloc(k->nn ? k->nn : 1, sizeof *k->nml);
+    k->im = calloc(k->ni ? k->ni : 1, sizeof *k->im);
+    k->ex = calloc(k->ne ? k->ne : 1, sizeof *k->ex);
+    if (!q || !sb || !k->nm || !k->nml || !k->im || !k->ex) { seterr(err, errlen, "ue4pkg: out of memory"); goto done; }
+    /* names */
+    c_init(q, v, k->no, k->total);
+    for (uint32_t i = 0; i < k->nn && !q->bad; ++i) {
+        int32_t L = c_i32(q);
+        size_t n;
+        int u16 = 0;
+        if (L < -65536 || L > 65536) { q->bad = 1; break; }
+        if (L < 0) { u16 = 1; n = (size_t)(-(int64_t)L); c_get(q, sb, 2 * n); }
+        else { n = (size_t)L; c_get(q, sb, n); }
+        if (ver >= 504) c_skip(q, 4);                    /* its hashes */
+        if (q->bad) break;
+        if (pk_name(k, i, sb, n, u16) != 0) { seterr(err, errlen, "ue4pkg: out of memory"); goto done; }
+    }
+    if (q->bad) { seterr(err, errlen, "ue4pkg: the name table does not read"); goto done; }
+    k->tab[0][0] = k->no;
+    k->tab[0][1] = k->nn ? q->p : k->no;
+    if (k->nn && (k->gtc ? q->p > k->gto : q->p != k->io)) { seterr(err, errlen, "ue4pkg: the names do not end where the imports begin"); goto done; }
+    /* imports */
+    c_init(q, v, k->io, k->total);
+    for (uint32_t i = 0; i < k->ni && !q->bad; ++i) {
+        uimp *m = &k->im[i];
+        int64_t cp = c_i32(q); c_u32(q);
+        int64_t cn = c_i32(q); c_u32(q);
+        m->outer = c_i32(q);
+        int64_t nm = c_i32(q);
+        m->num = c_u32(q);
+        if (ver >= 520 && !filtered) c_skip(q, 8);       /* the package name */
+        if (cp < 0 || cp >= k->nn || cn < 0 || cn >= k->nn || nm < 0 || nm >= k->nn) { q->bad = 1; break; }
+        if (m->outer < -(int64_t)k->ni || m->outer > (int64_t)k->ne) { q->bad = 1; break; }
+        m->name = (uint32_t)nm;
+    }
+    if (q->bad) { seterr(err, errlen, "ue4pkg: the import table does not read"); goto done; }
+    k->tab[1][0] = k->io;
+    k->tab[1][1] = k->ni ? q->p : k->io;
+    if (k->ni && k->ne && q->p != k->eo) { seterr(err, errlen, "ue4pkg: the imports do not end where the exports begin"); goto done; }
+    /* exports */
+    c_init(q, v, k->eo, k->total);
+    for (uint32_t i = 0; i < k->ne && !q->bad; ++i) {
+        uexp *x = &k->ex[i];
+        int64_t sup, nm, sz, off;
+        x->cls = c_i32(q); sup = c_i32(q);
+        if (ver >= 508) c_i32(q);                        /* the template */
+        x->outer = c_i32(q);
+        nm = c_i32(q); x->num = c_u32(q);
+        c_u32(q);                                        /* the object flags */
+        if (ver >= 511) { sz = (int64_t)c_u64(q); off = (int64_t)c_u64(q); }
+        else { sz = c_i32(q); off = c_i32(q); }
+        c_skip(q, 12 + 16 + 4);                          /* forced, not for client, not for server; the GUID, flags */
+        if (ver >= 365) c_skip(q, 4);
+        if (ver >= 485) c_skip(q, 4);
+        if (ver >= 507) c_skip(q, 20);
+        if (q->bad) break;
+        if (nm < 0 || nm >= k->nn || x->cls < -(int64_t)k->ni || x->cls > (int64_t)k->ne || sup < -(int64_t)k->ni || sup > (int64_t)k->ne ||
+            x->outer < -(int64_t)k->ni || x->outer > (int64_t)k->ne || sz < 0 || off < 0 || (uint64_t)off > v->size || (uint64_t)sz > v->size - (uint64_t)off ||
+            (sz > 0 && (uint64_t)off < k->total)) {
+            q->bad = 1; break;
+        }
+        x->name = (uint32_t)nm;
+        x->at = sz ? (uint64_t)off : 0;
+        x->n = (uint64_t)sz;
+    }
+    if (q->bad) { seterr(err, errlen, "ue4pkg: the export table does not read"); goto done; }
+    k->tab[2][0] = k->eo;
+    k->tab[2][1] = k->ne ? q->p : k->eo;
+    if (k->ne && q->p != k->dep) { seterr(err, errlen, "ue4pkg: the export table does not end where the depends table begins"); goto done; }
+    rc = VG_OK;
+done:
+    free(q);
+    free(sb);
+    return rc;
+}
+
+/* The summary and tables: as the version the package states, else (unversioned) the first of U4_VERSIONS that tiles. */
+static int u4_read(upkg *k, const vg_reader *c, char *err, size_t errlen)
+{
+    unsigned char h[20];
+    memset(k, 0, sizeof *k);
+    if (c->size < 64 || rd(c, 0, h, 20) != VG_OK) { seterr(err, errlen, "ue4pkg: not a UE4 package"); return VG_ERR; }
+    int32_t legacy = (int32_t)le32(h + 4);
+    if (legacy <= -8) { seterr(err, errlen, "ue4pkg: an Unreal Engine 5 package (legacy version %d): not read", legacy); return VG_ERR; }
+    uint32_t stated = le32(h + (legacy != -4 ? 12 : 8));
+    if (stated) {
+        if (stated < 214 || stated > 522) { seterr(err, errlen, "ue4pkg: object version %u: not one this plugin reads", stated); return VG_ERR; }
+        if (u4_summary(k, c, stated, err, errlen) != VG_OK || u4_tables(k, c, err, errlen) != VG_OK) { pk_free(k); return VG_ERR; }
+        return VG_OK;
+    }
+    char first[256] = "", hard[256] = "";
+    for (size_t i = 0; i < sizeof U4_VERSIONS / sizeof *U4_VERSIONS; ++i) {
+        char e2[256] = "";
+        if (u4_summary(k, c, U4_VERSIONS[i], e2, sizeof e2) == VG_OK && u4_tables(k, c, e2, sizeof e2) == VG_OK) return VG_OK;
+        if (k->hard && !hard[0]) snprintf(hard, sizeof hard, "%s", e2);
+        pk_free(k);
+        if (!first[0]) snprintf(first, sizeof first, "%s", e2);
+    }
+    /* (what a version read and this plugin does not read, before a package no version reads) */
+    if (hard[0]) seterr(err, errlen, "%s", hard);
+    else seterr(err, errlen, "ue4pkg: an unversioned package that reads as no UE4 version (as 4.27: %s)", first);
+    return VG_ERR;
+}
+
+/* the bulk data's end: before the closing tag, when the file ends with one */
+static uint64_t u4_bulk_end(const upkg *k, const vg_reader *c)
+{
+    unsigned char t[4];
+    if (c->size >= k->bulk + 4 && rd(c, c->size - 4, t, 4) == VG_OK && le32(t) == UE_TAG) return c->size - 4;
+    return c->size;
+}
+
+/* Everything list and decode share: the tables, the pieces (exports and bulk data), the members. */
+static int u4_open(upkg *k, ulayout *L, mlist *ml, const vg_reader *c, char *err, size_t errlen)
+{
+    memset(L, 0, sizeof *L);
+    memset(ml, 0, sizeof *ml);
+    if (u4_read(k, c, err, errlen) != VG_OK) return VG_ERR;
+    L->v_size = c->size;
+    uint64_t bend = u4_bulk_end(k, c), bn = bend > k->bulk ? bend - k->bulk : 0;
+    urange *r = malloc((size_t)(k->ne + 1) * sizeof *r);
+    if (!r) { seterr(err, errlen, "ue4pkg: out of memory"); return VG_ERR; }
+    for (uint32_t i = 0; i < k->ne; ++i) { r[i].at = k->ex[i].at; r[i].n = k->ex[i].n; }
+    r[k->ne].at = k->bulk;
+    r[k->ne].n = bn;
+    int pr = ul_pieces(L, r, (uint64_t)k->ne + 1);
+    free(r);
+    uint32_t nm = bn ? 1 : 0;
+    for (uint32_t i = 0; i < k->ne; ++i) nm += !pk_none(k, i);
+    if (pr != 0 || mlist_init(ml, nm) != 0) { seterr(err, errlen, "ue4pkg: out of memory"); return VG_ERR; }
+    char *out = malloc(VG_MAX_PATH + 1), *tmp = malloc((size_t)(MAX_DEPTH + 2) * (3 * NAME_MAX_BYTES + 32));
+    if (!out || !tmp) { free(out); free(tmp); seterr(err, errlen, "ue4pkg: out of memory"); return VG_ERR; }
+    uint32_t j = 0;
+    for (uint32_t i = 0; i < k->ne; ++i) {
+        if (pk_none(k, i)) continue;
+        size_t n = pk_path(k, i, out, tmp);
+        if (mlist_set(ml, j, out, n) != 0) { free(out); free(tmp); seterr(err, errlen, "ue4pkg: the paths take too much memory"); return VG_ERR; }
+        ml->size[j] = k->ex[i].n;
+        ml->at[j] = k->ex[i].n ? ul_content_at(L, k->ex[i].at) : 0;
+        ++j;
+    }
+    if (bn) {
+        if (mlist_set(ml, j, "BulkData", 8) != 0) { free(out); free(tmp); seterr(err, errlen, "ue4pkg: out of memory"); return VG_ERR; }
+        ml->size[j] = bn;
+        ml->at[j] = ul_content_at(L, k->bulk);
+    }
+    free(out);
+    free(tmp);
+    return VG_OK;
+}
+
+static int ue4pkg_recognise(const vg_reader *c)
+{
+    unsigned char h[8];
+    if (c->size < 64 || rd(c, 0, h, 8) != VG_OK || le32(h) != UE_TAG) return 0;
+    int32_t legacy = (int32_t)le32(h + 4);
+    return legacy <= -2 && legacy >= -7;
+}
+
+static int ue4pkg_list(const vg_reader *c, vg_member_fn fn, void *user, char *err, size_t errlen)
+{
+    upkg k;
+    ulayout L;
+    mlist ml;
+    int rc = u4_open(&k, &L, &ml, c, err, errlen);
+    if (rc == VG_OK) rc = mlist_emit(&ml, "ue4pkg", fn, user, err, errlen);
+    mlist_free(&ml);
+    ul_free(&L);
+    pk_free(&k);
+    return rc;
+}
+
+static int ue4pkg_decode(const vg_reader *c, vg_writer *content, vg_writer *record, char *err, size_t errlen)
+{
+    upkg k;
+    ulayout L;
+    mlist ml;
+    vbuf raw = { 0 };
+    int rc = u4_open(&k, &L, &ml, c, err, errlen);
+    if (rc == VG_OK) rc = ul_finish("ue4pkg", U4_MAGIC, &L, c, c, &raw, content, record, err, errlen);
+    mlist_free(&ml);
+    ul_free(&L);
+    pk_free(&k);
+    free(raw.p);
+    return rc;
+}
+
+static uint64_t ue4pkg_encoded_size(const vg_reader *content, const vg_reader *record, char *err, size_t errlen)
+{
+    return uenc_size(content, record, U4_MAGIC, "ue4pkg", err, errlen);
+}
+static void *ue4pkg_encoder_open(const vg_reader *content, const vg_reader *record, char *err, size_t errlen)
+{
+    return uenc_open(content, record, U4_MAGIC, "ue4pkg", err, errlen);
+}
+
+const vg_plugin vg_plugin_ue4pkg = {
+    VG_PLUGIN_ABI, "UE4PKG", 1,
+    "Unreal Engine 4 package (.uasset, .umap; cooked and unversioned too): its exports and its bulk data",
+    ue4pkg_recognise, ue4pkg_list, ue4pkg_decode, ue4pkg_encoded_size, ue4pkg_encoder_open, uenc_read, uenc_close,
     0, NULL, NULL, NULL, NULL
 };
