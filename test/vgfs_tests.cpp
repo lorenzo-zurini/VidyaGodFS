@@ -30,6 +30,8 @@
 #include "segs.h"
 #include "nelzss.h"
 #include "sha256.h"
+#include "idea.h"   // (MOLEBOX: test packages encrypted as MoleBox does)
+#include "md5.h"
 #include <nlohmann/json.hpp>
 #include "lz4family.h"
 #include "lzxmakecab.h"
@@ -11802,4 +11804,69 @@ TEST(refused_formats_set_cabinet_and_delta_xz_through_the_host) {
     if (X1) CHECK(!plugins::List(*X1, XSrc, Ms, Err));
     NxCoded Y = NxRound("XZ", 2, Xz);
     CHECK(Y.Ok && Y.C == S && Y.Ms.size() == 1 && NxFind(Y.Ms, "data") && Y.R.size() < 200);
+}
+
+
+// ==========================================================================
+// MoleBox's external packages through the host (src/plugins/molebox.c; its own tests: test/plugins/test_molebox.c,
+// test_idea.c, test_md5.c): a package as Cradle of Rome's res.pak is made (a text file in two zlib chunks and a short
+// stored one, each after its table of chunk sizes and before random filler, the directory and every chunk IDEA-ECB under
+// the game's key, the trailer with the plain directory's MD5) lists its files by name, decodes to their bytes and is made
+// again bit for bit by CodedSource; with the MD5 changed no known key opens it and it is not recognised.
+// ==========================================================================
+TEST(molebox_package_through_the_host) {
+    static const uint8_t Key[16] = { 0x94, 0xB6, 0x99, 0xBE, 0xE4, 0xB0, 0x62, 0x30, 0x84, 0x32, 0x63, 0xA9, 0x13, 0x78, 0x77, 0xF6 };
+    vg_idea K;
+    vg_idea_init(&K, Key);
+    auto L32 = [](std::vector<uint8_t> &V, uint32_t X) { for (int I = 0; I < 4; ++I) V.push_back(uint8_t(X >> (8 * I))); };
+    auto P32 = [](std::vector<uint8_t> &V, size_t At, uint32_t X) { for (int I = 0; I < 4; ++I) V[At + I] = uint8_t(X >> (8 * I)); };
+    std::string Text;
+    while (Text.size() < 100000) Text += "<Level goal=\"aqueduct\" moves=\"" + std::to_string(Text.size() % 977) + "\"/>\r\n";
+    Text.resize(100000);
+    const std::string Short = "short and stored";
+    const std::string Names[2] = { "Levels\\Episode_0\\Level_0.xml", "Settings\\short.txt" };
+    std::vector<uint8_t> F, Dir;
+    uint32_t Off[2];
+    for (int Fi = 0; Fi < 2; ++Fi) {
+        const std::string &D = Fi ? Short : Text;
+        const size_t Nc = (D.size() + 0xFFFF) / 0x10000, Tab = F.size();
+        F.resize(F.size() + 4 * Nc);
+        Off[Fi] = uint32_t(F.size());
+        for (size_t C = 0; C < Nc; ++C) {
+            const size_t Len = std::min<size_t>(0x10000, D.size() - C * 0x10000), At = F.size();
+            std::vector<uint8_t> Z(compressBound(uLong(Len)));
+            uLongf Zn = uLongf(Z.size());
+            CHECK(compress2(Z.data(), &Zn, (const Bytef *)D.data() + C * 0x10000, uLong(Len), 9) == Z_OK);
+            uint32_t Word;
+            if (Zn < Len) { F.insert(F.end(), Z.begin(), Z.begin() + Zn); Word = uint32_t(Zn); }
+            else { F.insert(F.end(), D.begin() + C * 0x10000, D.begin() + C * 0x10000 + Len); Word = 0x80000000u | uint32_t(Len); }
+            vg_idea_ecb(&K, 0, F.data() + At, (F.size() - At) / 8);
+            P32(F, Tab + 4 * C, Word);
+        }
+        for (int I = 0; I < 6 + 4 * Fi; ++I) F.push_back(uint8_t(0x3D * (I + 1)));   // filler
+    }
+    uint32_t NameAt[2];
+    for (int Fi = 0; Fi < 2; ++Fi) { NameAt[Fi] = uint32_t(Dir.size()); Dir.insert(Dir.end(), Names[Fi].begin(), Names[Fi].end()); Dir.push_back(0); }
+    const uint32_t Nsz = uint32_t(Dir.size());
+    for (int Fi = 0; Fi < 2; ++Fi) { L32(Dir, NameAt[Fi]); L32(Dir, Off[Fi]); L32(Dir, uint32_t(Fi ? Short.size() : Text.size())); L32(Dir, 0x33); }
+    while (Dir.size() % 8) Dir.push_back(0);
+    uint8_t Md5[16];
+    vg_md5_of(Dir.data(), Dir.size(), Md5);
+    vg_idea_ecb(&K, 0, Dir.data(), Dir.size() / 8);
+    const uint32_t DirAt = uint32_t(F.size());
+    F.insert(F.end(), Dir.begin(), Dir.end());
+    L32(F, uint32_t(Dir.size())); L32(F, uint32_t(Dir.size())); L32(F, DirAt); L32(F, Nsz); L32(F, 2); L32(F, uint32_t(F.size() + 4 + 16 + 4));
+    F.insert(F.end(), Md5, Md5 + 16);
+    L32(F, 0x9232286Fu);
+    NxCoded X = NxRound("MOLEBOX", 1, F);
+    CHECK(X.Ok);
+    const plugins::Member *A = NxFind(X.Ms, "Levels/Episode_0/Level_0.xml"), *B = NxFind(X.Ms, "Settings/short.txt");
+    CHECK(A && A->size == Text.size() && A->extents.size() == 1 && A->extents[0].at + Text.size() <= X.C.size() &&
+          std::memcmp(X.C.data() + A->extents[0].at, Text.data(), Text.size()) == 0);
+    CHECK(B && B->size == Short.size() && B->extents.size() == 1 && std::memcmp(X.C.data() + B->extents[0].at, Short.data(), Short.size()) == 0);
+    CHECK(X.C.size() == Text.size() + Short.size() && X.R.size() < 600);
+    F[F.size() - 20] ^= 1;   // the MD5: no known key
+    const vg_plugin *Mb = plugins::Find("MOLEBOX", 1);
+    vg_reader Rd = PcReader(F);
+    CHECK(Mb && Mb->recognise(&Rd) == 0);
 }

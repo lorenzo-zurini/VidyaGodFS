@@ -103,6 +103,7 @@ extern const vg_plugin vg_plugin_rfa;
 extern const vg_plugin vg_plugin_rfa2;
 extern const vg_plugin vg_plugin_forge;
 extern const vg_plugin vg_plugin_forge2;
+extern const vg_plugin vg_plugin_molebox;   /* plugin-cradle (Cradle of Rome's res.pak) */
 extern const vg_plugin vg_plugin_mpq;
 extern const vg_plugin vg_plugin_nrg;
 extern const vg_plugin vg_plugin_nso;
@@ -214,6 +215,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_jz2pak,
     &vg_plugin_lgres,
     &vg_plugin_ltar,
+    &vg_plugin_molebox,
     &vg_plugin_mpq,
     &vg_plugin_nbstore,
     &vg_plugin_nca,
