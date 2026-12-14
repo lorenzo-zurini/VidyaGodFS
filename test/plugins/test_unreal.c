@@ -836,7 +836,13 @@ static void test_wide(int rounds)
     {   /* versions 1 to 3 refuse it outright */
         listing l;
         const vg_plugin *Q[3] = { EC1, EC2, EC3 };
-        for (int q = 0; q < 3; ++q) { P = Q[q]; CHECK(do_list(f.p, f.n, &l, err) == VG_ERR); }
+        for (int q = 0; q < 3; ++q) {
+            P = Q[q];
+            CHECK(do_list(f.p, f.n, &l, err) == VG_ERR);
+            ptest_buf c0, r0;
+            CHECK(do_decode(f.p, f.n, &c0, &r0, err) == VG_ERR);   /* (nor decode it) */
+            free(c0.p); free(r0.p);
+        }
         P = EC4;
     }
     ptest_buf content, record;

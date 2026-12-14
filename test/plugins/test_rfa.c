@@ -151,14 +151,15 @@ static void case_lookalike(void)
     ent good[] = { { "a.con", 10, 10, 8 }, { "b.con", 5, 5, 18 } };
     ent later_bad[] = { { "a.con", 10, 10, 8 }, { "b.con", 5, 6, 18 } };
     ent empty_first[] = { { "e.con", 0, 0, 0 }, { "a.con", 10, 10, 8 } };
-    struct { const char *label; uint32_t data_n; const ent *e; int n; int want; } C[] = {
-        { "NavCollision", 28, nav, 1, 0 }, { "stored, two sizes", 40, stored_sizes, 1, 0 }, { "none stored", 40, no_stored, 1, 0 },
-        { "in the header", 40, in_header, 1, 0 }, { "past the directory", 40, past_dir, 1, 0 },
-        { "two good files", 40, good, 2, 1 }, { "a later file bad", 40, later_bad, 2, 1 }, { "an empty first file", 40, empty_first, 2, 1 },
+    struct { const char *label; uint32_t flag, data_n; const ent *e; int n; int want; } C[] = {
+        { "NavCollision", 0, 28, nav, 1, 0 }, { "stored, two sizes", 0, 40, stored_sizes, 1, 0 }, { "none stored", 0, 40, no_stored, 1, 0 },
+        { "none stored, compressed", 1, 40, no_stored, 1, 0 },
+        { "in the header", 0, 40, in_header, 1, 0 }, { "past the directory", 0, 40, past_dir, 1, 0 },
+        { "two good files", 0, 40, good, 2, 1 }, { "a later file bad", 0, 40, later_bad, 2, 1 }, { "an empty first file", 0, 40, empty_first, 2, 1 },
     };
     for (size_t i = 0; i < sizeof C / sizeof C[0]; ++i)
         for (int q = 0; q < 2; ++q) {
-            ptest_buf a = hand_rfa(0, C[i].data_n, C[i].e, C[i].n);
+            ptest_buf a = hand_rfa(C[i].flag, C[i].data_n, C[i].e, C[i].n);
             int got = recognised(Q[q], &a);
             CHECK(got == C[i].want);
             if (got != C[i].want) fprintf(stderr, "  rfa %d %s: recognised %d\n", q + 1, C[i].label, got);
