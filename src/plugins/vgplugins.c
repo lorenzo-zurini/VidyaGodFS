@@ -97,6 +97,7 @@ extern const vg_plugin vg_plugin_refpack2;
 extern const vg_plugin vg_plugin_rez;
 extern const vg_plugin vg_plugin_sga;
 extern const vg_plugin vg_plugin_tar;
+extern const vg_plugin vg_plugin_squashfs;
 extern const vg_plugin vg_plugin_vfs4a;
 extern const vg_plugin vg_plugin_vfs4a2;
 extern const vg_plugin vg_plugin_arxpak;
@@ -253,6 +254,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_sevenzip,
     &vg_plugin_sga,
     &vg_plugin_sh3arc,
+    &vg_plugin_squashfs,
     &vg_plugin_tar,
     &vg_plugin_tentonspak,
     &vg_plugin_tpf,

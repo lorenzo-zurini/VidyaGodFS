@@ -23,7 +23,8 @@ static uint64_t rs = 0x9E3779B97F4A7C15ull;
 static uint64_t rnd(void) { rs ^= rs << 13; rs ^= rs >> 7; rs ^= rs << 17; return rs; }
 static double now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec + t.tv_nsec / 1e9; }
 
-typedef struct lmember { char *path; uint64_t size, at; uint32_t kind, where; size_t nx; } lmember;
+/* end: past its last byte (a member's extents may lie apart: a SquashFS file's blocks, then its tail in a fragment) */
+typedef struct lmember { char *path; uint64_t size, at, end; uint32_t kind, where; size_t nx; } lmember;
 typedef struct listing { lmember *m; size_t n, cap; int order_ok, parents_ok; } listing;
 
 static int collect(void *user, const vg_member *m)
@@ -39,10 +40,13 @@ static int collect(void *user, const vg_member *m)
             if (strlen(l->m[i].path) == pn && memcmp(l->m[i].path, m->path, pn) == 0 && l->m[i].kind == VG_DIR) { found = 1; break; }
         if (!found) l->parents_ok = 0;
     }
-    uint64_t sum = 0;
-    for (size_t i = 0; i < m->nextents; ++i) sum += m->extents[i].n;
+    uint64_t sum = 0, end = 0;
+    for (size_t i = 0; i < m->nextents; ++i) {
+        sum += m->extents[i].n;
+        if (m->extents[i].at + m->extents[i].n > end) end = m->extents[i].at + m->extents[i].n;
+    }
     if (sum != m->size) l->order_ok = 0;
-    lmember x = { strdup(m->path), m->size, m->nextents ? m->extents[0].at : 0, m->kind, m->where, m->nextents };
+    lmember x = { strdup(m->path), m->size, m->nextents ? m->extents[0].at : 0, end, m->kind, m->where, m->nextents };
     l->m[l->n++] = x;
     return VG_OK;
 }
@@ -215,7 +219,7 @@ static void real_file(const char *path, const char *side_path)
     /* every member's extent lies in the content */
     int ext_ok = 1;
     size_t files = 0;
-    for (size_t i = 0; i < l.n; ++i) if (l.m[i].kind == VG_FILE) { files++; if (l.m[i].nx && l.m[i].at + l.m[i].size > content.n) ext_ok = 0; }
+    for (size_t i = 0; i < l.n; ++i) if (l.m[i].kind == VG_FILE) { files++; if (l.m[i].nx && l.m[i].end > content.n) ext_ok = 0; }
     CHECK(ext_ok);
     ptest_mem cm, rm;
     vg_reader cr = ptest_reader(&cm, content.p, content.n), rr = ptest_reader(&rm, record.p, record.n);
