@@ -12238,7 +12238,7 @@ TEST(existing_plugins_new_versions_bcj_xz_and_termless_iso_through_the_host) {
     Ms.clear();
     if (I5) CHECK(plugins::List(*I5, ISrc, Ms, Err));
     const plugins::Member *A = nullptr;
-    for (const auto &M : Ms) if (M.path == "A") A = &M;
+    for (const auto &M : Ms) if (M.path == "A.TXT") A = &M;
     CHECK(A && A->size == 11 && A->extents.size() == 1 && A->extents[0].at == 20 * 2048);
 }
 
