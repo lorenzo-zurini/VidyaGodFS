@@ -37,8 +37,19 @@
  * "VGXZREC2" and keeps one more varint per unit (its delta distance, 0 for none); otherwise it is version 1's record.
  * Version 1 is unchanged (it refuses those files, as before).
  *
+ * VERSION 3 decodes as version 2, and takes blocks whose filter chain is up to three filters before LZMA2, each delta or
+ * a branch converter (bcj.h: x86, PowerPC, IA-64, ARM, ARM-Thumb, SPARC, ARM64; with no properties or a 4-byte start
+ * offset): xz's --x86, --arm64, --sparc, … and chains of them (xz-utils' test files good-1-x86-lzma2.xz,
+ * good-1-3delta-lzma2.xz, good-1-arm64-lzma2-2.xz in TimeSplitters' system sources). The content is the bytes after
+ * every filter is undone (the last first, as liblzma runs them; a branch converter gives the bytes it could not decide
+ * at the block's end as they are), the block's check verified over them; the unit is the LZMA2 data, made again from
+ * the content with the filters done again in order. A record with a branch converter or more than one filter ends
+ * "VGXZREC3" and keeps, per unit, its filters (their number; each one's ID and its delta distance or start offset);
+ * otherwise it is version 2's (or version 1's) record. Versions 1 and 2 are unchanged.
+ *
  * Bounds: at most 2^24 blocks; a block's decoded bytes at most 2^46. Recognised: the stream magic and its header's CRC.
  */
+#include "bcj.h"
 #include "lzmadec.h"
 #include "lzmaenc.h"
 #include "vgplugin.h"
@@ -55,6 +66,7 @@
 #define MAX_UNITS (1u << 24)
 static const unsigned char MAGIC[8] = { 'V', 'G', 'X', 'Z', 'R', 'E', 'C', '1' };
 static const unsigned char MAGIC2[8] = { 'V', 'G', 'X', 'Z', 'R', 'E', 'C', '2' };   /* (version 2) with delta distances */
+static const unsigned char MAGIC3[8] = { 'V', 'G', 'X', 'Z', 'R', 'E', 'C', '3' };   /* (version 3) with filter chains */
 
 /* (version 2) the delta filter, as liblzma's: a ring of the last 256 bytes before the filter (decode: after undoing it) */
 typedef struct xdelta { unsigned char hist[256]; unsigned pos, dist; } xdelta;
@@ -67,6 +79,54 @@ static void delta_enc(xdelta *d, unsigned char *b, size_t n)
 {
     for (size_t i = 0; i < n; ++i) { const unsigned char t = d->hist[(d->dist + d->pos) & 0xFF]; d->hist[d->pos-- & 0xFF] = b[i]; b[i] = (unsigned char)(b[i] - t); }
 }
+/* (version 3) a block's filters before its LZMA2: delta (ID 0x03, its distance) and the branch converters (IDs 0x04 x86,
+ * 0x05 PowerPC, 0x06 IA-64, 0x07 ARM, 0x08 ARM-Thumb, 0x09 SPARC, 0x0A ARM64; their start offset) as a CHAIN of up to
+ * three, run as liblzma runs them: encoding, the first filter first; decoding, the last first. A branch converter keeps
+ * back the bytes it cannot yet decide (bcj.h) until more come, and gives them as they are at the block's end. */
+#define MAXF 3u
+#define XF_DELTA 0x03u
+typedef struct xfilt { unsigned id; uint32_t prop; } xfilt;   /* delta: its distance; a branch converter: its start */
+static int bcj_kind(unsigned id) { return id >= 0x04 && id <= 0x0A ? (int)(id - 0x04) + VGBCJ_X86 : 0; }
+typedef struct xstage { xfilt f; xdelta d; vgbcj b; unsigned char *w, *o; size_t pend; } xstage;
+typedef struct xchain { unsigned nf; int enc; xstage s[MAXF]; } xchain;
+#define XCH_ROOM ((1u << 20) + 64u)
+static void chain_free(xchain *c) { for (unsigned i = 0; i < MAXF; ++i) { free(c->s[i].w); free(c->s[i].o); } memset(c, 0, sizeof *c); }
+/* a chain of nf filters (from a block's first), encoding or decoding; -1 when out of memory */
+static int chain_init(xchain *c, const xfilt *f, unsigned nf, int enc)
+{
+    memset(c, 0, sizeof *c);
+    c->nf = nf; c->enc = enc;
+    for (unsigned i = 0; i < nf; ++i) {
+        xstage *st = &c->s[i];
+        st->f = f[i];
+        st->w = malloc(XCH_ROOM); st->o = malloc(XCH_ROOM);
+        if (!st->w || !st->o) { chain_free(c); return -1; }
+        if (f[i].id == XF_DELTA) delta_start(&st->d, f[i].prop);
+        else vgbcj_init(&st->b, bcj_kind(f[i].id), f[i].prop, enc);
+    }
+    return 0;
+}
+/* in[0, n) (at most 1 MiB) through the chain; *out: what comes out (valid until the next call); final: the block's end
+ * (everything kept back comes out) */
+static size_t chain_run(xchain *c, const unsigned char *in, size_t n, int final, const unsigned char **out)
+{
+    const unsigned char *p = in;
+    size_t pn = n;
+    for (unsigned k = 0; k < c->nf; ++k) {
+        xstage *st = &c->s[c->enc ? k : c->nf - 1 - k];
+        memcpy(st->w + st->pend, p, pn);
+        size_t total = st->pend + pn, done;
+        if (st->f.id == XF_DELTA) { if (c->enc) delta_enc(&st->d, st->w, total); else delta_dec(&st->d, st->w, total); done = total; }
+        else { done = vgbcj_run(&st->b, st->w, total); if (final) done = total; }
+        memcpy(st->o, st->w, done);
+        memmove(st->w, st->w + done, total - done);
+        st->pend = total - done;
+        p = st->o; pn = done;
+    }
+    *out = p;
+    return pn;
+}
+
 static const unsigned char XZ_MAGIC[6] = { 0xFD, '7', 'z', 'X', 'Z', 0 };
 static const unsigned CHECK_SIZE[16] = { 0, 4, 4, 4, 8, 8, 8, 16, 16, 16, 32, 32, 32, 64, 64, 64 };
 
@@ -263,17 +323,17 @@ static unsigned check_end(xcheck *x, unsigned char *o)
 
 /* ---- the walk ------------------------------------------------------------------------------------------------------- */
 
-typedef struct xunit { uint64_t at, n, usize; unsigned props, delta; } xunit;   /* delta: (version 2) its distance, or 0 */
+typedef struct xunit { uint64_t at, n, usize; unsigned props, delta, nf; xfilt f[MAXF]; } xunit;   /* delta: (version 2) its distance, or 0; nf, f: (version 3) its filters */
 
-/* (version 2) the check over a delta block's bytes after the filter is undone */
-typedef struct dcheck { xdelta d; xcheck *ck; unsigned char *tmp; } dcheck;
+/* (versions 2 and 3) the check over a filtered block's bytes after its filters are undone */
+typedef struct dcheck { xchain ch; xcheck *ck; } dcheck;
 static int check_sink(void *user, const unsigned char *p, size_t n);
 static int dcheck_sink(void *user, const unsigned char *p, size_t n)
 {
     dcheck *x = user;
-    memcpy(x->tmp, p, n);
-    delta_dec(&x->d, x->tmp, n);
-    return check_sink(x->ck, x->tmp, n);
+    const unsigned char *o;
+    size_t m = chain_run(&x->ch, p, n, 0, &o);
+    return check_sink(x->ck, o, m);
 }
 typedef struct xwalk { xunit *u; uint64_t n, cap, content_size; } xwalk;
 
@@ -314,11 +374,12 @@ static int lzma2_inflate(const vg_reader *c, uint64_t at, uint64_t limit, unsign
 static int stream_head_ok(const unsigned char *h) { return memcmp(h, XZ_MAGIC, 6) == 0 && h[6] == 0 && !(h[7] & 0xf0) && crc32(0, h + 6, 2) == rd32(h + 8); }
 
 /* the file's blocks; *end_at: where the last stream (and its padding) ends. -1 with err set: refused. */
-static int walk(const vg_reader *c, xwalk *w, int delta_ok, char *err, size_t errlen)
+static int walk(const vg_reader *c, xwalk *w, int ver, char *err, size_t errlen)
 {
     memset(w, 0, sizeof *w);
-    unsigned char *in = malloc(BUFN), *out = malloc(BUFN), *tmp = delta_ok ? malloc(BUFN) : NULL, h[1024];
-    if (!in || !out || (delta_ok && !tmp)) { free(in); free(out); free(tmp); seterr(err, errlen, "xz: out of memory"); return VG_ERR; }
+    const int delta_ok = ver >= 2;
+    unsigned char *in = malloc(BUFN), *out = malloc(BUFN), h[1024];
+    if (!in || !out) { free(in); free(out); seterr(err, errlen, "xz: out of memory"); return VG_ERR; }
     uint64_t pos = 0, total = 0;
     int rc = VG_OK, streams = 0;
     while (pos < c->size && rc == VG_OK) {
@@ -340,16 +401,26 @@ static int walk(const vg_reader *c, xwalk *w, int delta_ok, char *err, size_t er
             unsigned fl = h[1];
             size_t i = 2;
             uint64_t hc = 0, hu = 0, id, ps;
-            if ((fl & 0x3c) || (fl & 3) > (delta_ok ? 1u : 0u)) { ok = -1; break; }   /* reserved bits, or more filters */
+            if ((fl & 0x3c) || (fl & 3) > (ver >= 3 ? 3u : delta_ok ? 1u : 0u)) { ok = -1; break; }   /* reserved bits, or more filters */
             if ((fl & 0x40) && xvli(h, hs - 4, &i, &hc)) { ok = 0; break; }
             if ((fl & 0x80) && xvli(h, hs - 4, &i, &hu)) { ok = 0; break; }
-            unsigned delta = 0;
-            if (fl & 3) {
-                /* (version 2) delta first: its ID 0x03, one property byte (the distance less one) */
-                if (xvli(h, hs - 4, &i, &id) || xvli(h, hs - 4, &i, &ps)) { ok = 0; break; }
-                if (id != 0x03 || ps != 1 || i >= hs - 4) { ok = -1; break; }
-                delta = (unsigned)h[i++] + 1;
+            unsigned delta = 0, nf = fl & 3;
+            xfilt f[MAXF];
+            for (unsigned k = 0; k < nf && ok == 1; ++k) {
+                /* (version 2) delta first: its ID 0x03, one property byte (the distance less one); (version 3) up to
+                 * three of delta and the branch converters (no properties, or a 4-byte start offset) */
+                if (xvli(h, hs - 4, &i, &id) || xvli(h, hs - 4, &i, &ps) || ps > hs - 4 - i) { ok = 0; break; }
+                if (id == XF_DELTA && ps == 1) { f[k].id = XF_DELTA; f[k].prop = (uint32_t)h[i++] + 1; }
+                else if (ver >= 3 && bcj_kind((unsigned)id) && (ps == 0 || ps == 4)) {
+                    f[k].id = (unsigned)id;
+                    f[k].prop = ps ? rd32(h + i) : 0;
+                    i += ps;
+                    if (f[k].prop % vgbcj_align(bcj_kind((unsigned)id))) { ok = -1; break; }
+                } else { ok = -1; break; }
             }
+            if (ok != 1) break;
+            if (nf == 1 && f[0].id == XF_DELTA && ver == 2) delta = f[0].prop;
+            else if (nf && ver < 3) { ok = -1; break; }
             if (xvli(h, hs - 4, &i, &id) || xvli(h, hs - 4, &i, &ps)) { ok = 0; break; }
             if (id != 0x21 || ps != 1 || i >= hs - 4 || h[i] > 40) { ok = -1; break; }
             unsigned props = h[i++];
@@ -358,10 +429,15 @@ static int walk(const vg_reader *c, xwalk *w, int delta_ok, char *err, size_t er
             uint64_t dat = p + hs, used, usize;
             xcheck ck;
             check_start(&ck, h0[7] & 15);
-            dcheck dk = { { { 0 }, 0, 0 }, &ck, tmp };
-            if (delta) delta_start(&dk.d, delta);
-            if (lzma2_inflate(c, dat, c->size, props, in, out, delta ? dcheck_sink : check_sink, delta ? (void *)&dk : (void *)&ck, &used, &usize) != 0 ||
-                ((fl & 0x40) && hc != used) || ((fl & 0x80) && hu != usize)) { ok = 0; break; }
+            dcheck dk;
+            memset(&dk, 0, sizeof dk);
+            dk.ck = &ck;
+            if (nf && chain_init(&dk.ch, f, nf, 0) != 0) { ok = 0; break; }
+            int bad = lzma2_inflate(c, dat, c->size, props, in, out, nf ? dcheck_sink : check_sink, nf ? (void *)&dk : (void *)&ck, &used, &usize) != 0 ||
+                      ((fl & 0x40) && hc != used) || ((fl & 0x80) && hu != usize);
+            if (!bad && nf) { const unsigned char *o; size_t m = chain_run(&dk.ch, NULL, 0, 1, &o); check_sink(&ck, o, m); }   /* what was kept back */
+            chain_free(&dk.ch);
+            if (bad) { ok = 0; break; }
             if (w->n == MAX_UNITS) { ok = 0; break; }
             if (w->n == w->cap) {
                 uint64_t cap = w->cap ? w->cap * 2 : 64;
@@ -371,7 +447,8 @@ static int walk(const vg_reader *c, xwalk *w, int delta_ok, char *err, size_t er
                 w->cap = cap;
             }
             xunit *u = &w->u[w->n++];
-            u->at = dat; u->n = used; u->usize = usize; u->props = props; u->delta = delta;
+            u->at = dat; u->n = used; u->usize = usize; u->props = props; u->delta = delta; u->nf = ver >= 3 ? nf : 0;
+            if (ver >= 3) memcpy(u->f, f, sizeof f);
             total += usize;
             p = dat + used;
             p += (4 - (used & 3)) & 3;
@@ -384,7 +461,7 @@ static int walk(const vg_reader *c, xwalk *w, int delta_ok, char *err, size_t er
             p += csize;
             if (p > c->size) { ok = 0; break; }
         }
-        if (ok == -1) { seterr(err, errlen, delta_ok ? "xz: a block whose filters are neither LZMA2 alone nor delta and LZMA2" : "xz: a block whose filters are not LZMA2 alone"); rc = VG_ERR; break; }
+        if (ok == -1) { seterr(err, errlen, ver >= 3 ? "xz: a block whose filters are not up to three of delta and the branch converters, then LZMA2" : delta_ok ? "xz: a block whose filters are neither LZMA2 alone nor delta and LZMA2" : "xz: a block whose filters are not LZMA2 alone"); rc = VG_ERR; break; }
         if (ok == -2) { seterr(err, errlen, "xz: a block's check differs (damaged)"); rc = VG_ERR; break; }
         if (ok == 1) {
             /* the index (its indicator byte is at p), then the footer: the footer's backward size is the index's */
@@ -414,7 +491,6 @@ static int walk(const vg_reader *c, xwalk *w, int delta_ok, char *err, size_t er
     }
     free(in);
     free(out);
-    free(tmp);
     if (rc != VG_OK) { xwalk_free(w); return VG_ERR; }
     w->content_size = total;
     return VG_OK;
@@ -426,11 +502,11 @@ static int xz_recognise(const vg_reader *c)
     return c->size >= 32 && c->read(c->ctx, 0, h, 12) == VG_OK && stream_head_ok(h);
 }
 
-static int xz_list_v(const vg_reader *c, vg_member_fn fn, void *user, char *err, size_t errlen, int v2)
+static int xz_list_v(const vg_reader *c, vg_member_fn fn, void *user, char *err, size_t errlen, int ver)
 {
     if (!xz_recognise(c)) { seterr(err, errlen, "xz: not an xz file"); return VG_ERR; }
     xwalk w;
-    if (walk(c, &w, v2, err, errlen) != VG_OK) return VG_ERR;
+    if (walk(c, &w, ver, err, errlen) != VG_OK) return VG_ERR;
     vg_extent x = { 0, w.content_size };
     vg_member m = { "data", w.content_size, VG_FILE, VG_IN_CONTENT, NULL, w.content_size ? 1 : 0, &x };
     xwalk_free(&w);
@@ -438,8 +514,9 @@ static int xz_list_v(const vg_reader *c, vg_member_fn fn, void *user, char *err,
     if (r != VG_OK && r != VG_STOP) { seterr(err, errlen, "xz: listing stopped by its caller"); return VG_ERR; }
     return VG_OK;
 }
-static int xz_list(const vg_reader *c, vg_member_fn fn, void *user, char *err, size_t errlen) { return xz_list_v(c, fn, user, err, errlen, 0); }
-static int xz_list2(const vg_reader *c, vg_member_fn fn, void *user, char *err, size_t errlen) { return xz_list_v(c, fn, user, err, errlen, 1); }
+static int xz_list(const vg_reader *c, vg_member_fn fn, void *user, char *err, size_t errlen) { return xz_list_v(c, fn, user, err, errlen, 1); }
+static int xz_list2(const vg_reader *c, vg_member_fn fn, void *user, char *err, size_t errlen) { return xz_list_v(c, fn, user, err, errlen, 2); }
+static int xz_list3(const vg_reader *c, vg_member_fn fn, void *user, char *err, size_t errlen) { return xz_list_v(c, fn, user, err, errlen, 3); }
 
 /* ---- the encoder of one unit ---------------------------------------------------------------------------------------- */
 
@@ -465,10 +542,12 @@ static int presets_for(unsigned props, unsigned *out)
 
 typedef struct ux {
     uint64_t gap, at, n, usize, content_at, gap_rec, raw_rec, crc_first;
-    unsigned made, preset, props, delta;
+    unsigned made, preset, props, delta, nf;
+    xfilt f[MAXF];            /* (version 3) its filters (a version 2 delta block: one, the delta) */
 } ux;
 typedef struct xindex {
     int v2;                   /* (version 2) the record ends VGXZREC2: each unit names its delta distance */
+    int v3;                   /* (version 3) the record ends VGXZREC3: each unit names its filters */
     uint64_t container_size, content_size, index_at, index_n, n, last_gap, last_gap_at, last_gap_rec;
     ux *u;
     uint32_t *crc;
@@ -517,17 +596,22 @@ static void put_index(vbuf *b, const ux *u, uint64_t n, const uint32_t *crc, uin
                       uint64_t content_size, uint64_t index_at)
 {
     size_t start = b->n;
-    int v2 = 0;
-    for (uint64_t i = 0; i < n; ++i) if (u[i].delta) v2 = 1;
+    int v2 = 0, v3 = 0;
+    for (uint64_t i = 0; i < n; ++i) {
+        if (u[i].delta || (u[i].nf == 1 && u[i].f[0].id == XF_DELTA)) v2 = 1;
+        else if (u[i].nf) v3 = 1;
+    }
+    if (v3) v2 = 0;   /* (a version 3 record names every unit's filters, its delta blocks' too) */
     vb_v(b, n);
     for (uint64_t i = 0; i < n; ++i) {
         vb_v(b, u[i].gap); vb_v(b, u[i].n); vb_v(b, u[i].usize); vb_v(b, u[i].made); vb_v(b, u[i].preset); vb_v(b, u[i].props);
-        if (v2) vb_v(b, u[i].delta);
+        if (v2) vb_v(b, u[i].delta ? u[i].delta : u[i].nf == 1 && u[i].f[0].id == XF_DELTA ? u[i].f[0].prop : 0);
+        if (v3) { vb_v(b, u[i].nf); for (unsigned k = 0; k < u[i].nf; ++k) { vb_v(b, u[i].f[k].id); vb_v(b, u[i].f[k].prop); } }
         if (u[i].made) for (uint64_t k = 0; k < (u[i].n + SEG - 1) / SEG; ++k) vb_v(b, crc[u[i].crc_first + k]);
     }
     vb_v(b, last_gap);
     unsigned char t[TRAILER];
-    memcpy(t, v2 ? MAGIC2 : MAGIC, 8);
+    memcpy(t, v3 ? MAGIC3 : v2 ? MAGIC2 : MAGIC, 8);
     wr64(t + 8, container_size); wr64(t + 16, content_size); wr64(t + 24, index_at); wr64(t + 32, b->n - start);
     vb_put(b, t, TRAILER);
 }
@@ -536,10 +620,12 @@ static int read_trailer(const vg_reader *record, xindex *x, char *err, size_t er
 {
     unsigned char t[TRAILER];
     memset(x, 0, sizeof *x);
-    if (record->size < TRAILER || rd(record, record->size - TRAILER, t, TRAILER) != VG_OK || (memcmp(t, MAGIC, 8) != 0 && memcmp(t, MAGIC2, 8) != 0)) {
+    if (record->size < TRAILER || rd(record, record->size - TRAILER, t, TRAILER) != VG_OK ||
+        (memcmp(t, MAGIC, 8) != 0 && memcmp(t, MAGIC2, 8) != 0 && memcmp(t, MAGIC3, 8) != 0)) {
         seterr(err, errlen, "xz: the record is not an XZ 1 record"); return VG_ERR;
     }
     x->v2 = t[7] == '2';
+    x->v3 = t[7] == '3';
     x->container_size = rd64(t + 8); x->content_size = rd64(t + 16); x->index_at = rd64(t + 24); x->index_n = rd64(t + 32);
     if (x->index_at > record->size - TRAILER || x->index_n != record->size - TRAILER - x->index_at) {
         seterr(err, errlen, "xz: the record's index does not fit it"); return VG_ERR;
@@ -571,7 +657,24 @@ static int load_index(const vg_reader *record, uint64_t content_size, xindex *x,
         if (iv(p, n, &i, &u->gap) || iv(p, n, &i, &u->n) || iv(p, n, &i, &u->usize) || iv(p, n, &i, &made) || iv(p, n, &i, &preset) ||
             iv(p, n, &i, &props) || made > 1 || preset > 31 || (preset & 15) > 9 || props > 40 || u->n == 0) { bad = 1; break; }
         u->made = (unsigned)made; u->preset = (unsigned)preset; u->props = (unsigned)props;
-        if (x->v2) { uint64_t d; if (iv(p, n, &i, &d) || d > 256) { bad = 1; break; } u->delta = (unsigned)d; }
+        if (x->v2) {
+            uint64_t d;
+            if (iv(p, n, &i, &d) || d > 256) { bad = 1; break; }
+            u->delta = (unsigned)d;
+            if (d) { u->nf = 1; u->f[0].id = XF_DELTA; u->f[0].prop = (uint32_t)d; }
+        }
+        if (x->v3) {
+            uint64_t nf;
+            if (iv(p, n, &i, &nf) || nf > MAXF) { bad = 1; break; }
+            u->nf = (unsigned)nf;
+            for (unsigned j = 0; j < u->nf && !bad; ++j) {
+                uint64_t id, pr;
+                if (iv(p, n, &i, &id) || iv(p, n, &i, &pr) || pr > 0xFFFFFFFFu) { bad = 1; break; }
+                if (id == XF_DELTA ? (pr < 1 || pr > 256) : (!bcj_kind((unsigned)id) || pr % vgbcj_align(bcj_kind((unsigned)id)))) { bad = 1; break; }
+                u->f[j].id = (unsigned)id; u->f[j].prop = (uint32_t)pr;
+            }
+            if (bad) break;
+        }
         u->gap_rec = rat;
         if (addto(&rat, u->gap, x->index_at) || addto(&at, u->gap, x->container_size)) { bad = 1; break; }
         u->at = at;
@@ -611,7 +714,7 @@ typedef struct xenc {
     uint64_t unit;            /* the unit z makes (UINT64_MAX: none) */
     uint64_t cpos, opos;      /* content given to it, data it has made */
     unsigned char *in, *seg;  /* seg: the verified segment [seg_at, seg_at + seg_n) of the unit's data */
-    xdelta ed;                /* (version 2) the delta filter over the unit's content, from its start */
+    xchain ch;                /* (versions 2 and 3) the unit's filters over its content, from its start */
     uint64_t seg_at, seg_n;
     int seg_ok;
 } xenc;
@@ -623,6 +726,7 @@ static void xenc_free(xenc *e)
     free_index(&e->x);
     free(e->in);
     free(e->seg);
+    chain_free(&e->ch);
     free(e);
 }
 
@@ -651,7 +755,8 @@ static int next_seg(xenc *e, uint64_t k, uint64_t want_at, char *err, size_t err
         if (!(e->z = preset_encoder(u->preset))) { seterr(err, errlen, "xz: the encoder does not start (out of memory)"); return VG_ERR; }
         e->unit = k;
         e->cpos = e->opos = 0;
-        delta_start(&e->ed, u->delta);
+        chain_free(&e->ch);
+        if (u->nf && chain_init(&e->ch, u->f, u->nf, 1) != 0) { e->unit = UINT64_MAX; seterr(err, errlen, "xz: out of memory"); return VG_ERR; }
         e->seg_at = 0;
         e->seg_n = 0;
         e->seg_ok = 0;
@@ -666,10 +771,9 @@ static int next_seg(xenc *e, uint64_t k, uint64_t want_at, char *err, size_t err
             if (e->zinn == 0 && e->cpos < u->usize) {
                 size_t m = u->usize - e->cpos < BUFN ? (size_t)(u->usize - e->cpos) : BUFN;
                 if (rd(e->content, u->content_at + e->cpos, e->in, m) != VG_OK) { seterr(err, errlen, "xz: the content does not read"); return VG_ERR; }
-                if (u->delta) delta_enc(&e->ed, e->in, m);
-                e->zin = e->in;
-                e->zinn = m;
                 e->cpos += m;
+                if (u->nf) e->zinn = chain_run(&e->ch, e->in, m, e->cpos == u->usize, &e->zin);
+                else { e->zin = e->in; e->zinn = m; }
             }
             size_t took = e->zinn, made = (size_t)(s_n - got);
             const int r = xz545_lzma2_code(e->z, e->zin, &took, e->seg + got, &made, e->cpos == u->usize);
@@ -753,8 +857,7 @@ typedef struct trier {
     vbuf *crcs;               /* the segment CRCs, as made */
     uLong scrc;
     uint64_t sfill;
-    xdelta *dd;               /* (version 2) a delta block: its filter undone into dbuf before the content */
-    unsigned char *dbuf;
+    xchain *ch;               /* (versions 2 and 3) a filtered block: its filters undone before the content */
 } trier;
 
 static int trier_out(trier *t, size_t made)
@@ -795,39 +898,41 @@ static int trier_feed(trier *t, const unsigned char *p, size_t n, int finish)
 static int trier_sink(void *user, const unsigned char *p, size_t n)
 {
     trier *t = user;
-    if (t->content && t->dd) {
-        memcpy(t->dbuf, p, n);
-        delta_dec(t->dd, t->dbuf, n);
-        if (t->content->write(t->content->ctx, t->dbuf, n) != VG_OK) { t->werr = 1; return -1; }
+    if (t->content && t->ch) {
+        const unsigned char *o;
+        size_t m = chain_run(t->ch, p, n, 0, &o);
+        if (m && t->content->write(t->content->ctx, o, m) != VG_OK) { t->werr = 1; return -1; }
     } else if (t->content && t->content->write(t->content->ctx, p, n) != VG_OK) { t->werr = 1; return -1; }
     if (t->ok) trier_feed(t, p, n, 0);
     /* with no content to write, a try that failed need not inflate on */
     return !t->ok && !t->content ? -1 : 0;
 }
 
-static int xz_decode_v(const vg_reader *c, vg_writer *content, vg_writer *record, char *err, size_t errlen, int v2)
+static int xz_decode_v(const vg_reader *c, vg_writer *content, vg_writer *record, char *err, size_t errlen, int ver)
 {
     if (!xz_recognise(c)) { seterr(err, errlen, "xz: not an xz file"); return VG_ERR; }
     xwalk w;
-    if (walk(c, &w, v2, err, errlen) != VG_OK) return VG_ERR;
-    xdelta dd;
+    if (walk(c, &w, ver, err, errlen) != VG_OK) return VG_ERR;
+    xchain dch;
+    memset(&dch, 0, sizeof dch);
     int rc = VG_ERR;
     unsigned char *in = malloc(BUFN), *out = malloc(BUFN), *buf = malloc(BUFN);
     trier t;
     memset(&t, 0, sizeof t);
     t.obuf = malloc(BUFN);
     t.cmp = malloc(BUFN);
-    t.dbuf = v2 ? malloc(BUFN) : NULL;
     ux *U = calloc(w.n ? (size_t)w.n : 1, sizeof *U);
     vbuf crcs = { 0 }, ix = { 0 };
     xindex back = { 0 };
     uint64_t rec_at = 0, cat = 0, pos = 0;
-    if (!in || !out || !buf || !t.obuf || !t.cmp || !U || (v2 && !t.dbuf)) { seterr(err, errlen, "xz: out of memory"); goto done; }
+    if (!in || !out || !buf || !t.obuf || !t.cmp || !U) { seterr(err, errlen, "xz: out of memory"); goto done; }
     for (uint64_t i = 0; i < w.n; ++i) {
         const xunit *wu = &w.u[i];
         ux *u = &U[i];
         u->gap = wu->at - pos;
         u->at = wu->at; u->n = wu->n; u->usize = wu->usize; u->props = wu->props; u->delta = wu->delta; u->content_at = cat;
+        u->nf = wu->nf; memcpy(u->f, wu->f, sizeof u->f);
+        if (wu->delta) { u->nf = 1; u->f[0].id = XF_DELTA; u->f[0].prop = wu->delta; }
         u->gap_rec = rec_at;
         for (uint64_t p = pos; p < wu->at;) {
             size_t m = wu->at - p < BUFN ? (size_t)(wu->at - p) : BUFN;
@@ -844,8 +949,12 @@ static int xz_decode_v(const vg_reader *c, vg_writer *content, vg_writer *record
             if (ci == 0) continue;   /* (it rode along the first pass) */
             t.c = c; t.content = ci < 0 ? content : NULL; t.werr = 0; t.at = wu->at; t.n = wu->n; t.opos = 0; t.crcs = &crcs;
             t.scrc = crc32(0, NULL, 0); t.sfill = 0;
-            t.dd = NULL;
-            if (ci < 0 && wu->delta) { delta_start(&dd, wu->delta); t.dd = &dd; }
+            t.ch = NULL;
+            chain_free(&dch);
+            if (ci < 0 && u->nf) {
+                if (chain_init(&dch, u->f, u->nf, 0) != 0) { seterr(err, errlen, "xz: out of memory"); goto done; }
+                t.ch = &dch;
+            }
             crcs.n = crc_start;
             t.z = nc > 0 ? preset_encoder(cand[pc]) : NULL;
             t.ok = t.z != NULL;
@@ -853,6 +962,11 @@ static int xz_decode_v(const vg_reader *c, vg_writer *content, vg_writer *record
             int r = lzma2_inflate(c, wu->at, wu->at + wu->n, wu->props, in, out, trier_sink, &t, &used, &usize);
             if (t.werr) { xz545_lzma2_free(t.z); seterr(err, errlen, "xz: the content cannot be written"); goto done; }
             if (ci < 0 && (r != 0 || used != wu->n || usize != wu->usize)) { xz545_lzma2_free(t.z); seterr(err, errlen, "xz: block %llu does not inflate again as it did", (unsigned long long)i); goto done; }
+            if (ci < 0 && t.ch) {   /* what the filters kept back, at the block's end */
+                const unsigned char *o;
+                size_t m = chain_run(t.ch, NULL, 0, 1, &o);
+                if (m && content->write(content->ctx, o, m) != VG_OK) { xz545_lzma2_free(t.z); seterr(err, errlen, "xz: the content cannot be written"); goto done; }
+            }
             if (t.ok && r == 0) trier_feed(&t, NULL, 0, 1);
             xz545_lzma2_free(t.z);
             t.z = NULL;
@@ -895,7 +1009,8 @@ static int xz_decode_v(const vg_reader *c, vg_writer *content, vg_writer *record
         int same = back.n == w.n && back.last_gap_at == pos && back.last_gap_rec == last_rec;
         for (uint64_t i = 0; same && i < w.n; ++i)
             same = back.u[i].at == U[i].at && back.u[i].content_at == U[i].content_at && back.u[i].gap_rec == U[i].gap_rec &&
-                   back.u[i].made == U[i].made && (U[i].made || back.u[i].raw_rec == U[i].raw_rec) && back.u[i].delta == U[i].delta;
+                   back.u[i].made == U[i].made && (U[i].made || back.u[i].raw_rec == U[i].raw_rec) && back.u[i].nf == U[i].nf &&
+                   memcmp(back.u[i].f, U[i].f, U[i].nf * sizeof U[i].f[0]) == 0;
         if (!same) { seterr(err, errlen, "xz: the record's index does not read back as written"); goto done; }
     }
     rc = VG_OK;
@@ -905,7 +1020,7 @@ done:
     free(buf);
     free(t.obuf);
     free(t.cmp);
-    free(t.dbuf);
+    chain_free(&dch);
     free(U);
     free(crcs.p);
     free(ix.p);
@@ -914,8 +1029,9 @@ done:
     return rc;
 }
 
-static int xz_decode(const vg_reader *c, vg_writer *content, vg_writer *record, char *err, size_t errlen) { return xz_decode_v(c, content, record, err, errlen, 0); }
-static int xz_decode2(const vg_reader *c, vg_writer *content, vg_writer *record, char *err, size_t errlen) { return xz_decode_v(c, content, record, err, errlen, 1); }
+static int xz_decode(const vg_reader *c, vg_writer *content, vg_writer *record, char *err, size_t errlen) { return xz_decode_v(c, content, record, err, errlen, 1); }
+static int xz_decode2(const vg_reader *c, vg_writer *content, vg_writer *record, char *err, size_t errlen) { return xz_decode_v(c, content, record, err, errlen, 2); }
+static int xz_decode3(const vg_reader *c, vg_writer *content, vg_writer *record, char *err, size_t errlen) { return xz_decode_v(c, content, record, err, errlen, 3); }
 
 static uint64_t xz_encoded_size(const vg_reader *content, const vg_reader *record, char *err, size_t errlen)
 {
@@ -950,5 +1066,14 @@ const vg_plugin vg_plugin_xz2 = {
     "xz file (LZMA2 blocks, or delta then LZMA2): its decoded bytes as one file; each block made again by liblzma 5.4.5 "
     "at an xz preset (the delta filter done again first), else kept as it is",
     xz_recognise, xz_list2, xz_decode2, xz_encoded_size, xz_encoder_open, xz_encode, xz_encoder_close,
+    0, NULL, NULL, NULL, NULL   /* no side inputs */
+};
+
+const vg_plugin vg_plugin_xz3 = {
+    VG_PLUGIN_ABI, "XZ", 3,
+    "xz file (LZMA2 blocks after up to three of delta and the branch converters: x86, PowerPC, IA-64, ARM, ARM-Thumb, "
+    "SPARC, ARM64): its decoded bytes as one file; each block made again by liblzma 5.4.5 at an xz preset (its filters "
+    "done again first), else kept as it is",
+    xz_recognise, xz_list3, xz_decode3, xz_encoded_size, xz_encoder_open, xz_encode, xz_encoder_close,
     0, NULL, NULL, NULL, NULL   /* no side inputs */
 };

@@ -157,6 +157,7 @@ extern const vg_plugin vg_plugin_bfres2;
 /* stage2-existing (12-16): new versions of existing plugins that refused real files */
 extern const vg_plugin vg_plugin_iso9660v5;
 extern const vg_plugin vg_plugin_sevenzip2;
+extern const vg_plugin vg_plugin_xz3;
 
 const vg_plugin *const vg_plugins[] = {
     &vg_plugin_afs,
@@ -297,6 +298,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_xdvdfs,
     &vg_plugin_xz,
     &vg_plugin_xz2,
+    &vg_plugin_xz3,
     &vg_plugin_yaz0,
     &vg_plugin_yaz02,
     &vg_plugin_yaz03,

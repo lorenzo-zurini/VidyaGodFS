@@ -326,6 +326,105 @@ static void case_delta(void)
     free(d);
 }
 
+/* ---- version 3: chains of delta and branch converters, then LZMA2 ---------------------------------------------- */
+
+/* an xz file of d[0, n): the filters (liblzma IDs, start offsets or delta distances), then LZMA2 at preset 6 (lc 1 when
+ * custom: no preset codes it so) */
+static void xz_chain(ptest_buf *b, const unsigned char *d, size_t n, const lzma_vli *ids, const uint32_t *props, int nf, int custom)
+{
+    lzma_options_lzma o;
+    lzma_lzma_preset(&o, 6);
+    if (custom) { o.lc = 1; o.pb = 0; }
+    lzma_options_bcj ob[3];
+    lzma_options_delta od[3];
+    lzma_filter f[5];
+    for (int k = 0; k < nf; ++k) {
+        f[k].id = ids[k];
+        if (ids[k] == LZMA_FILTER_DELTA) { memset(&od[k], 0, sizeof od[k]); od[k].type = LZMA_DELTA_TYPE_BYTE; od[k].dist = props[k]; f[k].options = &od[k]; }
+        else { ob[k].start_offset = props[k]; f[k].options = props[k] ? &ob[k] : NULL; }
+    }
+    f[nf].id = LZMA_FILTER_LZMA2; f[nf].options = &o;
+    f[nf + 1].id = LZMA_VLI_UNKNOWN; f[nf + 1].options = NULL;
+    lzma_stream z = LZMA_STREAM_INIT;
+    CHECK(lzma_stream_encoder(&z, f, LZMA_CHECK_CRC64) == LZMA_OK);
+    unsigned char out[65536];
+    z.next_in = d;
+    z.avail_in = n;
+    lzma_ret r;
+    do { z.next_out = out; z.avail_out = sizeof out; r = lzma_code(&z, LZMA_FINISH); b_put(b, out, sizeof out - z.avail_out); } while (r == LZMA_OK);
+    CHECK(r == LZMA_STREAM_END);
+    lzma_end(&z);
+}
+
+/* x86-like code */
+static unsigned char *code86(size_t n)
+{
+    unsigned char *p = malloc(n);
+    for (size_t i = 0; i < n; ++i) p[i] = (unsigned char)(ps_rnd() % 9 == 0 ? (ps_rnd() % 2 ? 0xE8 : 0xE9) : "\x55\x8b\xec\x83\xc4\x50\x53\x00\xff\x90"[ps_rnd() % 10]);
+    return p;
+}
+
+static void case_chains(void)
+{
+    const vg_plugin *P2 = vg_plugin_find("XZ", 2), *P3 = vg_plugin_find("XZ", 3);
+    CHECK(P3 != NULL && P3->nsides == 0 && P3->decode);
+    if (!P2 || !P3) return;
+    size_t n = 700001;   /* (odd: a branch converter keeps bytes back at the end) */
+    unsigned char *d = code86(n);
+    char err[256] = "";
+    static const struct { const char *label; int nf; lzma_vli id[3]; uint32_t prop[3]; } C[] = {
+        { "x86", 1, { LZMA_FILTER_X86 }, { 0 } },
+        { "x86 from 4096", 1, { LZMA_FILTER_X86 }, { 4096 } },
+        { "ARM64", 1, { LZMA_FILTER_ARM64 }, { 0 } },
+        { "SPARC", 1, { LZMA_FILTER_SPARC }, { 0 } },
+        { "PowerPC", 1, { LZMA_FILTER_POWERPC }, { 0 } },
+        { "IA-64", 1, { LZMA_FILTER_IA64 }, { 0 } },
+        { "ARM-Thumb", 1, { LZMA_FILTER_ARMTHUMB }, { 0 } },
+        { "three deltas", 3, { LZMA_FILTER_DELTA, LZMA_FILTER_DELTA, LZMA_FILTER_DELTA }, { 1, 2, 4 } },
+        { "x86 then delta", 2, { LZMA_FILTER_X86, LZMA_FILTER_DELTA }, { 0, 2 } },
+        { "delta then ARM", 2, { LZMA_FILTER_DELTA, LZMA_FILTER_ARM }, { 3, 0 } },
+    };
+    for (size_t k = 0; k < sizeof C / sizeof C[0]; ++k) {
+        ptest_buf b = { 0 }, c, r;
+        xz_chain(&b, d, n, C[k].id, C[k].prop, C[k].nf, 0);
+        CHECK(ps_decode(P2, b.p, b.n, &c, &r, err) == VG_ERR);   /* version 2 refuses it */
+        free(c.p); free(r.p);
+        CHECK(ps_round_trip(P3, C[k].label, b.p, b.n, &c, &r, 30));
+        CHECK(content_is(&c, d, n));
+        CHECK(r.n < 200 && memcmp(r.p + r.n - 40, "VGXZREC3", 8) == 0);   /* made again: the filters done again first */
+        fprintf(stderr, "  %s: %zu bytes, record %zu\n", C[k].label, b.n, r.n);
+        if (k == 0) { ps_hostile_record(P3, &c, &r, b.n, r.n, 200); ps_hostile_container(P3, b.p, b.n, 300, 30); }
+        free(c.p); free(r.p); free(b.p);
+    }
+    /* a chain over a setting no preset is: kept raw; a delta block alone: version 2's record; an empty block */
+    {
+        ptest_buf b = { 0 }, c, r, c2, r2;
+        xz_chain(&b, d, 100000, C[0].id, C[0].prop, 1, 1);
+        CHECK(ps_round_trip(P3, "x86, kept raw", b.p, b.n, &c, &r, 20));
+        CHECK(content_is(&c, d, 100000) && r.n > b.n);
+        free(c.p); free(r.p);
+        b.n = 0;
+        unsigned char *smp = samples(n);
+        xz_delta(&b, smp, n, 4, 0);
+        CHECK(ps_decode(P2, b.p, b.n, &c2, &r2, err) == VG_OK && ps_decode(P3, b.p, b.n, &c, &r, err) == VG_OK);
+        CHECK(r.n == r2.n && memcmp(r.p, r2.p, r.n) == 0 && memcmp(r.p + r.n - 40, "VGXZREC2", 8) == 0);
+        free(c.p); free(r.p); free(c2.p); free(r2.p); free(smp);
+        b.n = 0;
+        xz_chain(&b, d, 0, C[0].id, C[0].prop, 1, 0);
+        CHECK(ps_round_trip(P3, "x86, empty", b.p, b.n, &c, &r, 5));
+        CHECK(c.n == 0);
+        free(c.p); free(r.p);
+        /* damaged: one data byte of an x86 block; an unknown filter ID */
+        b.n = 0;
+        xz_chain(&b, d, n, C[0].id, C[0].prop, 1, 0);
+        b.p[b.n / 2] ^= 0x20;
+        CHECK(ps_decode(P3, b.p, b.n, &c, &r, err) == VG_ERR);
+        free(c.p); free(r.p);
+        free(b.p);
+    }
+    free(d);
+}
+
 static double now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (double)t.tv_sec + t.tv_nsec / 1e9; }
 
 static void real_xz(const char *path)
@@ -363,7 +462,7 @@ int main(int argc, char **argv)
     CHECK(P != NULL);
     if (!P) return PTEST_DONE();
     CHECK(P->nsides == 0 && P->decode && P->encoder_open);
-    if (argc > 1) { for (int i = 1; i < argc; ++i) real_xz(argv[i]); return PTEST_DONE(); }
+    if (argc > 1) { P = vg_plugin_find("XZ", 3); for (int i = 1; i < argc; ++i) real_xz(argv[i]); return PTEST_DONE(); }   /* (real files: the latest version) */
     fprintf(stderr, "one block, presets\n");
     case_presets();
     fprintf(stderr, "blocks, streams\n");
@@ -372,5 +471,7 @@ int main(int argc, char **argv)
     case_raw_refused();
     fprintf(stderr, "version 2: delta\n");
     case_delta();
+    fprintf(stderr, "version 3: filter chains\n");
+    case_chains();
     return PTEST_DONE();
 }
