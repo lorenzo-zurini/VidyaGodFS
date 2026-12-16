@@ -163,6 +163,13 @@ extern const vg_plugin vg_plugin_iso9660v5;
 extern const vg_plugin vg_plugin_sevenzip2;
 extern const vg_plugin vg_plugin_xz3;
 
+/* stage2-archives (12-16): the stage's class b containers no plugin read (God of War's PAKs, …) */
+extern const vg_plugin vg_plugin_gowpak;
+extern const vg_plugin vg_plugin_mopa;
+extern const vg_plugin vg_plugin_hpi;
+extern const vg_plugin vg_plugin_ar;
+extern const vg_plugin vg_plugin_retropak;
+/* (end stage2-archives) */
 const vg_plugin *const vg_plugins[] = {
     &vg_plugin_afs,
     &vg_plugin_akpk,
@@ -318,6 +325,13 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_zipseq,
     &vg_plugin_zstd,
     &vg_plugin_zstddict,
+    /* stage2-archives (12-16) */
+    &vg_plugin_gowpak,
+    &vg_plugin_mopa,
+    &vg_plugin_hpi,
+    &vg_plugin_ar,
+    &vg_plugin_retropak,
+    /* (end stage2-archives) */
     NULL
 };
 
