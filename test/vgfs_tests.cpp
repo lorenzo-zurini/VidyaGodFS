@@ -12189,6 +12189,60 @@ TEST(refused_formats_set_cabinet_and_delta_xz_through_the_host) {
 
 
 // ==========================================================================
+// Existing plugins' new versions for files they refused (stage2-existing 12-16), through the host (their own tests:
+// test/plugins/test_xz.c case_chains, test_sevenzip.c case_filters, test_iso9660.c test_v5, test_bcj.c). An xz file of
+// the x86 branch converter then LZMA2 (as xz-utils' good-1-x86-lzma2.xz): XZ 2 refuses it, XZ 3 decodes it to its bytes
+// and CodedSource makes it again from a small record. An ISO image whose descriptor set has no terminator (System
+// Shock's CD): ISO9660 4 refuses it, ISO9660 5 lists its file where it is.
+// ==========================================================================
+TEST(existing_plugins_new_versions_bcj_xz_and_termless_iso_through_the_host) {
+    std::mt19937 Rn(1216);
+    std::vector<uint8_t> S(300001);
+    for (auto &C : S) { const uint32_t R = Rn(); C = R % 9 == 0 ? uint8_t(R % 2 ? 0xE8 : 0xE9) : uint8_t("\x55\x8b\xec\x83\x00\xff\x90"[(R >> 8) % 7]); }
+    lzma_options_lzma O; lzma_lzma_preset(&O, 6);
+    lzma_filter Flt[3] = { { LZMA_FILTER_X86, nullptr }, { LZMA_FILTER_LZMA2, &O }, { LZMA_VLI_UNKNOWN, nullptr } };
+    std::vector<uint8_t> Xz(S.size() + 65536);
+    size_t Xn = 0;
+    CHECK(lzma_stream_buffer_encode(Flt, LZMA_CHECK_CRC64, nullptr, S.data(), S.size(), Xz.data(), &Xn, Xz.size()) == LZMA_OK);
+    Xz.resize(Xn);
+    std::vector<plugins::Member> Ms; std::string Err;
+    const vg_plugin *X2 = plugins::Find("XZ", 2);
+    MemByteSource XSrc(Xz);
+    CHECK(X2 != nullptr);
+    if (X2) CHECK(!plugins::List(*X2, XSrc, Ms, Err));
+    NxCoded Y = NxRound("XZ", 3, Xz);
+    CHECK(Y.Ok && Y.C == S && Y.Ms.size() == 1 && NxFind(Y.Ms, "data") && Y.R.size() < 200);
+    // ISO 9660, its terminator a zeroed sector: one file "A.TXT" at sector 20
+    std::vector<uint8_t> I(24 * 2048, 0);
+    auto Both32 = [&](size_t At, uint32_t V) { for (int K = 0; K < 4; ++K) { I[At + K] = uint8_t(V >> 8 * K); I[At + 7 - K] = uint8_t(V >> 8 * K); } };
+    auto Rec = [&](size_t At, uint32_t Lba, uint32_t Len, uint8_t Fl, const std::string &Id) {
+        const size_t L = 33 + Id.size() + !(Id.size() & 1);
+        I[At] = uint8_t(L); Both32(At + 2, Lba); Both32(At + 10, Len); I[At + 25] = Fl; I[At + 28] = 1; I[At + 31] = 1;
+        I[At + 32] = uint8_t(Id.size()); std::copy(Id.begin(), Id.end(), I.begin() + At + 33);
+        return L;
+    };
+    const size_t V = 16 * 2048;
+    I[V] = 1; std::copy_n("CD001", 5, I.begin() + V + 1); I[V + 6] = 1;
+    Both32(V + 80, 24); I[V + 120] = 1; I[V + 123] = 1; I[V + 124] = 1; I[V + 127] = 1; I[V + 128] = 0; I[V + 129] = 8; I[V + 130] = 8; I[V + 131] = 0;
+    Rec(V + 156, 19, 2048, 2, std::string(1, '\0'));
+    size_t D = 19 * 2048;
+    D += Rec(D, 19, 2048, 2, std::string(1, '\0'));
+    D += Rec(D, 19, 2048, 2, std::string(1, '\1'));
+    Rec(D, 20, 11, 0, "A.TXT;1");
+    std::copy_n("hello, iso!", 11, I.begin() + 20 * 2048);
+    MemByteSource ISrc(I);
+    const vg_plugin *I4 = plugins::Find("ISO9660", 4), *I5 = plugins::Find("ISO9660", 5);
+    CHECK(I4 != nullptr && I5 != nullptr);
+    Ms.clear();
+    if (I4) CHECK(!plugins::List(*I4, ISrc, Ms, Err));
+    Ms.clear();
+    if (I5) CHECK(plugins::List(*I5, ISrc, Ms, Err));
+    const plugins::Member *A = nullptr;
+    for (const auto &M : Ms) if (M.path == "A") A = &M;
+    CHECK(A && A->size == 11 && A->extents.size() == 1 && A->extents[0].at == 20 * 2048);
+}
+
+// ==========================================================================
 // MoleBox's external packages through the host (src/plugins/molebox.c; its own tests: test/plugins/test_molebox.c,
 // test_idea.c, test_md5.c): a package as Cradle of Rome's res.pak is made (a text file in two zlib chunks and a short
 // stored one, each after its table of chunk sizes and before random filler, the directory and every chunk IDEA-ECB under

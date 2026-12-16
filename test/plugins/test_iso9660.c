@@ -1965,8 +1965,10 @@ static void test_v5(const char *name, const unsigned char *c, size_t n)
     CHECK(P1->recognise(&rz) == 0 && P2->recognise(&rz) == 0 && P3->recognise(&rz) == 0 && P4->recognise(&rz) == 0);
     listing Lz;
     char ez[256];
+    memset(&Lz, 0, sizeof Lz);
     CHECK(run_list_with(P4, &rz, &Lz, ez) == VG_ERR);
     listing_free(&Lz);
+    memset(&Lz, 0, sizeof Lz);
     ok = P5->recognise(&rz) == 1 && run_list_with(P5, &rz, &Lz, ez) == VG_OK && r4 == VG_OK && same_listing(&L4, &Lz);
     CHECK(ok);
     if (!ok) fprintf(stderr, "  %s: no terminator: version 5 does not list it as version 4 lists it with one (%s)\n", name, ez);
@@ -1980,6 +1982,8 @@ static void test_v5(const char *name, const unsigned char *c, size_t n)
         vg_reader rr = ptest_reader(&p1, raw, rn), rr2 = ptest_reader(&p2, raw2, rn2);
         listing La, Lb;
         char ea[256], eb[256];
+        memset(&La, 0, sizeof La);
+        memset(&Lb, 0, sizeof Lb);
         CHECK(P4->recognise(&rr) == 0);
         ok = P5->recognise(&rr) == 1 && run_list_with(P5, &rr, &La, ea) == VG_OK && run_list_with(P4, &rr2, &Lb, eb) == VG_OK && same_listing(&La, &Lb);
         CHECK(ok);
@@ -2003,6 +2007,7 @@ static void test_v5_refused(const unsigned char *c, size_t n)
     ptest_mem pm;
     listing L;
     char e[256];
+    memset(&L, 0, sizeof L);
     memcpy(z, c, n);
     memset(z + 17 * SEC, 0, SEC);
     z[17 * SEC + 2047] = 1;            /* one byte that is not zero */
