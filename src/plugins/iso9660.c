@@ -99,6 +99,11 @@
  * out succeeds without a word (err untouched), and the left-out files show as the paths that are not there. When files
  * were left out and no file or link remains to be listed, the listing is refused instead (an image of nothing but
  * folders is not a reading of it), and err names the left-out paths in bytewise order, as many as it holds.
+ *
+ * VERSION 5 is version 4, except that a volume descriptor set may end without a terminator: at the first sector after a
+ * primary volume descriptor that is not a descriptor, when that sector is nothing but zeros and the primary descriptor's
+ * logical blocks are 2048 bytes (System Shock's CD, SYSTEMSHOCK.BIN of the 2015 Steam release: its sector 17 is blank).
+ * Versions 1 to 4 refuse such an image. An image whose set ends in a terminator lists exactly as in version 4.
  */
 #include "vgplugin.h"
 
@@ -169,6 +174,7 @@ typedef struct {
     char *err;
     size_t errlen;
     int v4;                           /* version 4: a file whose blocks do not all read is left out, not refused */
+    int loose;                        /* version 5: a descriptor set may end at a zeroed sector, no terminator */
     uint64_t checked;                 /* version 4: the blocks looked at for every file together */
     uint32_t *left;                   /* version 4: the left-out files' paths, in the name arena */
     size_t nleft, capleft;
@@ -916,14 +922,23 @@ static int read_dir(st *s, uint32_t di)
 }
 
 /* Whether the volume descriptor set from sector 16 holds a primary volume descriptor and ends with a terminator;
- * *pvd and *svd are the sectors of the primary and of the first Joliet supplementary descriptor (NONE: none). */
-static int scan_descriptors(const vg_reader *c, uint32_t *pvd, uint32_t *svd)
+ * *pvd and *svd are the sectors of the primary and of the first Joliet supplementary descriptor (NONE: none). loose
+ * (version 5): a set may also end at a sector of nothing but zeros where its terminator should be, once a primary
+ * descriptor of 2048-byte logical blocks has been read (System Shock's CD, mastered with no terminator). */
+static int scan_descriptors(const vg_reader *c, uint32_t *pvd, uint32_t *svd, int loose)
 {
     *pvd = *svd = NONE;
     for (uint32_t i = 0; i < MAX_DESCRIPTORS; ++i) {
         uint32_t sector = FIRST_DESCRIPTOR + i;
-        unsigned char b[91];
-        if (rd(c, (uint64_t)sector * SECTOR, b, sizeof b) || memcmp(b + 1, "CD001", 5) != 0) return 0;
+        unsigned char b[SECTOR];
+        if (rd(c, (uint64_t)sector * SECTOR, b, 91)) return 0;
+        if (memcmp(b + 1, "CD001", 5) != 0) {
+            if (!loose || *pvd == NONE || rd(c, (uint64_t)sector * SECTOR, b, SECTOR)) return 0;
+            for (uint32_t k = 0; k < SECTOR; ++k)
+                if (b[k]) return 0;
+            unsigned char p[136];
+            return rd(c, (uint64_t)*pvd * SECTOR, p, sizeof p) == VG_OK && le16(p + 128) == SECTOR;
+        }
         if (b[0] == 1 && b[6] == 1 && *pvd == NONE) *pvd = sector;
         if (b[0] == 2 && *svd == NONE && b[88] == '%' && b[89] == '/' && (b[90] == '@' || b[90] == 'C' || b[90] == 'E'))
             *svd = sector;
@@ -935,7 +950,7 @@ static int scan_descriptors(const vg_reader *c, uint32_t *pvd, uint32_t *svd)
 static int iso_recognise(const vg_reader *c)
 {
     uint32_t pvd, svd;
-    return scan_descriptors(c, &pvd, &svd);
+    return scan_descriptors(c, &pvd, &svd, 0);
 }
 
 /* A volume descriptor's root folder: VG_ERR (and no message, the caller says what it means) when it does not read,
@@ -971,7 +986,7 @@ static int detect_rr(st *s, uint64_t at, uint32_t len)
 static int load(st *s)
 {
     uint32_t pvd, svd;
-    if (!scan_descriptors(s->r, &pvd, &svd)) return fail(s, "not an ISO 9660 image (no primary volume descriptor and terminator from sector 16)");
+    if (!scan_descriptors(s->r, &pvd, &svd, s->loose)) return fail(s, "not an ISO 9660 image (no primary volume descriptor and terminator from sector 16)");
     uint64_t at;
     uint32_t len;
     if (root_of(s, pvd, &at, &len))
@@ -1103,8 +1118,11 @@ out:
     return rc;
 }
 
-/* The listing of an image as cooked (c), or as the raw track behind it (raw, version 2); v4: version 4's rule. */
-static int list_image(const vg_reader *c, rawmap *raw, int v4, vg_member_fn fn, void *user, char *err, size_t errlen)
+/* The listing of an image as cooked (c), or as the raw track behind it (raw, version 2); mode: V4 (version 4's rule)
+ * and LOOSE (version 5's descriptor set). */
+#define MODE_V4 1
+#define MODE_LOOSE 2
+static int list_image(const vg_reader *c, rawmap *raw, int mode, vg_member_fn fn, void *user, char *err, size_t errlen)
 {
     st *s = calloc(1, sizeof *s);
     if (!s) {
@@ -1114,7 +1132,8 @@ static int list_image(const vg_reader *c, rawmap *raw, int v4, vg_member_fn fn, 
     s->r = c;
     s->size = c->size;
     s->raw = raw;
-    s->v4 = v4;
+    s->v4 = (mode & MODE_V4) != 0;
+    s->loose = (mode & MODE_LOOSE) != 0;
     s->err = err;
     s->errlen = errlen;
     s->nm = malloc(VG_MAX_PATH + 1);
@@ -1145,34 +1164,35 @@ static int iso_list(const vg_reader *c, vg_member_fn fn, void *user, char *err, 
 }
 
 /* versions 2 and 3: as cooked when the image is one, else as a raw track of the given stride (0: none) */
-static int recognise_raw(const vg_reader *c, uint32_t stride)
+static int recognise_raw(const vg_reader *c, uint32_t stride, int loose)
 {
     uint32_t pvd, svd;
     uint64_t nsec;
-    if (scan_descriptors(c, &pvd, &svd)) return 1;
+    if (scan_descriptors(c, &pvd, &svd, loose)) return 1;
     if (!stride || !raw_track(c, stride, &nsec)) return 0;
     rawmap m = { c, stride, nsec, NULL };
     vg_reader cooked = { &m, nsec * SECTOR, cooked_read };
-    return scan_descriptors(&cooked, &pvd, &svd);
+    return scan_descriptors(&cooked, &pvd, &svd, loose);
 }
 
-static int list_raw(const vg_reader *c, uint32_t stride, int v4, vg_member_fn fn, void *user, char *err, size_t errlen)
+static int list_raw(const vg_reader *c, uint32_t stride, int mode, vg_member_fn fn, void *user, char *err, size_t errlen)
 {
     uint32_t pvd, svd;
     uint64_t nsec;
-    if (scan_descriptors(c, &pvd, &svd) || !stride || !raw_track(c, stride, &nsec)) return list_image(c, NULL, v4, fn, user, err, errlen);
+    if (scan_descriptors(c, &pvd, &svd, (mode & MODE_LOOSE) != 0) || !stride || !raw_track(c, stride, &nsec))
+        return list_image(c, NULL, mode, fn, user, err, errlen);
     rawmap m = { c, stride, nsec, calloc((size_t)nsec, 1) };
     if (!m.kinds) {
         if (err && errlen) snprintf(err, errlen, "out of memory");
         return VG_ERR;
     }
     vg_reader cooked = { &m, nsec * SECTOR, cooked_read };
-    int rc = list_image(&cooked, &m, v4, fn, user, err, errlen);
+    int rc = list_image(&cooked, &m, mode, fn, user, err, errlen);
     free(m.kinds);
     return rc;
 }
 
-static int iso_recognise2(const vg_reader *c) { return recognise_raw(c, RAW_SECTOR); }
+static int iso_recognise2(const vg_reader *c) { return recognise_raw(c, RAW_SECTOR, 0); }
 
 static int iso_list2(const vg_reader *c, vg_member_fn fn, void *user, char *err, size_t errlen)
 {
@@ -1190,7 +1210,7 @@ static uint32_t raw_stride(const vg_reader *c)
     return at2352 ? RAW_SECTOR : RAW_SECTOR_SUB;
 }
 
-static int iso_recognise3(const vg_reader *c) { return recognise_raw(c, raw_stride(c)); }
+static int iso_recognise3(const vg_reader *c) { return recognise_raw(c, raw_stride(c), 0); }
 
 static int iso_list3(const vg_reader *c, vg_member_fn fn, void *user, char *err, size_t errlen)
 {
@@ -1199,7 +1219,15 @@ static int iso_list3(const vg_reader *c, vg_member_fn fn, void *user, char *err,
 
 static int iso_list4(const vg_reader *c, vg_member_fn fn, void *user, char *err, size_t errlen)
 {
-    return list_raw(c, raw_stride(c), 1, fn, user, err, errlen);
+    return list_raw(c, raw_stride(c), MODE_V4, fn, user, err, errlen);
+}
+
+/* ---- version 5 ---------------------------------------------------------------------------------------------------- */
+static int iso_recognise5(const vg_reader *c) { return recognise_raw(c, raw_stride(c), 1); }
+
+static int iso_list5(const vg_reader *c, vg_member_fn fn, void *user, char *err, size_t errlen)
+{
+    return list_raw(c, raw_stride(c), MODE_V4 | MODE_LOOSE, fn, user, err, errlen);
 }
 
 const vg_plugin vg_plugin_iso9660 = {
@@ -1259,6 +1287,22 @@ const vg_plugin vg_plugin_iso9660v4 = {
     "files as 2336-byte sectors); a file on sectors that are not data sectors, or past the image's end, left out",
     iso_recognise3,
     iso_list4,
+    NULL,
+    NULL,
+    NULL,
+    NULL,
+    NULL,
+    0, NULL, NULL, NULL, NULL   /* no side inputs */
+};
+
+const vg_plugin vg_plugin_iso9660v5 = {
+    VG_PLUGIN_ABI,
+    "ISO9660",
+    5,
+    "ISO 9660 file system as version 4, and a volume descriptor set that ends at a zeroed sector instead of a terminator "
+    "(System Shock's CD)",
+    iso_recognise5,
+    iso_list5,
     NULL,
     NULL,
     NULL,

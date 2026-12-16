@@ -154,6 +154,8 @@ extern const vg_plugin vg_plugin_iscab2;
 extern const vg_plugin vg_plugin_xz2;
 /* plugin-ninfromfix (12-14): Breath of the Wild's animation-only BFRES */
 extern const vg_plugin vg_plugin_bfres2;
+/* stage2-existing (12-16): new versions of existing plugins that refused real files */
+extern const vg_plugin vg_plugin_iso9660v5;
 
 const vg_plugin *const vg_plugins[] = {
     &vg_plugin_afs,
@@ -223,6 +225,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_iso9660v2,
     &vg_plugin_iso9660v3,
     &vg_plugin_iso9660v4,
+    &vg_plugin_iso9660v5,
     &vg_plugin_jz2pak,
     &vg_plugin_lgres,
     &vg_plugin_ltar,

@@ -39,8 +39,9 @@ extern const vg_plugin vg_plugin_iso9660;
 extern const vg_plugin vg_plugin_iso9660v2;
 extern const vg_plugin vg_plugin_iso9660v3;
 extern const vg_plugin vg_plugin_iso9660v4;
+extern const vg_plugin vg_plugin_iso9660v5;
 static const vg_plugin *const P1 = &vg_plugin_iso9660, *const P2 = &vg_plugin_iso9660v2, *const P3 = &vg_plugin_iso9660v3,
-                       *const P4 = &vg_plugin_iso9660v4;
+                       *const P4 = &vg_plugin_iso9660v4, *const P5 = &vg_plugin_iso9660v5;
 static const vg_plugin *P = &vg_plugin_iso9660;   /* the version the shared tests run against */
 
 #define SEC 2048u
@@ -1718,6 +1719,7 @@ static void test_real(const char *path)
         fprintf(stderr, "  raw sectors of %u bytes, mode %u, read as cooked\n", stride, h[15]);
     }
     vg_reader r = { &f, f.size, fr_read };
+    if (P->recognise(&r) != 1 && P5->recognise(&r) == 1) { fprintf(stderr, "  no terminator: read by version 5\n"); P = P5; }
     CHECK(P->recognise(&r) == 1);
     listing L;
     char err[256];
@@ -1776,6 +1778,28 @@ static void test_real(const char *path)
     /* spot checks against 7z: the same names and sizes, and a few files' bytes (a raw image is first written cooked) */
     char cooked[600];
     snprintf(cooked, sizeof cooked, "%s", path);
+    int termless = P == P5 && !f.raw;
+    if (termless) {
+        /* 7z reads no image without a terminator either: it is given a copy with one written where it should be (the
+         * zeroed sector after the descriptors), so that it is still an oracle of what the files are */
+        snprintf(cooked, sizeof cooked, "%s/terminated.iso", tmpdir);
+        FILE *o = fopen(cooked, "wb");
+        unsigned char *b = malloc(1 << 20);
+        for (uint64_t at = 0; o && b && at < f.size;) {
+            size_t n = f.size - at < (1u << 20) ? (size_t)(f.size - at) : (1u << 20);
+            if (fr_read(&f, at, b, n)) break;
+            if (at == 0 && n >= 64u * SEC) {
+                unsigned t = 17;
+                while (t < 63 && memcmp(b + (size_t)t * SEC + 1, "CD001", 5) == 0) ++t;   /* the zeroed sector after the set */
+                b[(size_t)t * SEC] = 255; memcpy(b + (size_t)t * SEC + 1, "CD001", 5); b[(size_t)t * SEC + 6] = 1;
+                fprintf(stderr, "  a terminator written into sector %u of 7z's copy\n", t);
+            }
+            fwrite(b, 1, n, o);
+            at += n;
+        }
+        if (o) fclose(o);
+        free(b);
+    }
     if (f.raw) {
         snprintf(cooked, sizeof cooked, "%s/cooked.iso", tmpdir);
         FILE *o = fopen(cooked, "wb");
@@ -1851,12 +1875,13 @@ static void test_real(const char *path)
             (void)rc;
             int same = x && got && xn == e->size && memcmp(x, got, xn) == 0;
             CHECK(same);
-            fprintf(stderr, "  %s bytes of %s (%llu): %s\n", v4 ? "version 4's raw" : "version 1's", e->path, (unsigned long long)e->size,
+            fprintf(stderr, "  %s%u's bytes of %s (%llu): %s\n", v4 ? "raw, version " : "version ", v4 ? 4u : P->version, e->path, (unsigned long long)e->size,
                     same ? "the same as 7z's" : "DIFFERENT");
             free(x);
             free(got);
         }
     }
+    if (termless) unlink(cooked);
     if (f.raw) {
         unlink(cooked);
         /* version 2 over the raw track itself: the same members as version 1 over the cooked reading, every file's
@@ -1897,6 +1922,110 @@ static void test_real(const char *path)
     close(f.fd);
 }
 
+/* ---- version 5 ----------------------------------------------------------------------------------------------------- */
+
+static int same_listing(const listing *La, const listing *Lb)
+{
+    if (La->n != Lb->n) return 0;
+    for (size_t i = 0; i < La->n; ++i) {
+        const ment *a = &La->m[i], *b = &Lb->m[i];
+        if (strcmp(a->path, b->path) != 0 || a->kind != b->kind || a->size != b->size || a->nx != b->nx ||
+            (a->nx && memcmp(a->x, b->x, a->nx * sizeof *a->x) != 0) || (!a->link) != (!b->link) || (a->link && strcmp(a->link, b->link) != 0))
+            return 0;
+    }
+    return 1;
+}
+
+/* where the image's terminator is (the first type-255 descriptor from sector 16) */
+static unsigned terminator_of(const unsigned char *c, size_t n)
+{
+    for (unsigned s = 16; (size_t)(s + 1) * SEC <= n && s < 64; ++s)
+        if (c[(size_t)s * SEC] == 255 && memcmp(c + (size_t)s * SEC + 1, "CD001", 5) == 0) return s;
+    return 0;
+}
+
+/* an image with its terminator lists in version 5 exactly as in version 4; with the terminator zeroed, versions 1 to 4
+ * refuse it and version 5 lists it as version 4 listed it whole, cooked and as raw tracks of both modes */
+static void test_v5(const char *name, const unsigned char *c, size_t n)
+{
+    ptest_mem pm;
+    vg_reader r = ptest_reader(&pm, c, n);
+    listing L4, L5;
+    char e4[256], e5[256];
+    int r4 = run_list_with(P4, &r, &L4, e4), r5 = run_list_with(P5, &r, &L5, e5);
+    int ok = r4 == r5 && P4->recognise(&r) == P5->recognise(&r) && (r4 != VG_OK || same_listing(&L4, &L5));
+    CHECK(ok);
+    if (!ok) fprintf(stderr, "  %s: version 5 differs from version 4 on an image with a terminator\n", name);
+    unsigned t = terminator_of(c, n);
+    CHECK(t > 16);
+    unsigned char *z = malloc(n);
+    memcpy(z, c, n);
+    memset(z + (size_t)t * SEC, 0, SEC);
+    vg_reader rz = ptest_reader(&pm, z, n);
+    CHECK(P1->recognise(&rz) == 0 && P2->recognise(&rz) == 0 && P3->recognise(&rz) == 0 && P4->recognise(&rz) == 0);
+    listing Lz;
+    char ez[256];
+    CHECK(run_list_with(P4, &rz, &Lz, ez) == VG_ERR);
+    listing_free(&Lz);
+    ok = P5->recognise(&rz) == 1 && run_list_with(P5, &rz, &Lz, ez) == VG_OK && r4 == VG_OK && same_listing(&L4, &Lz);
+    CHECK(ok);
+    if (!ok) fprintf(stderr, "  %s: no terminator: version 5 does not list it as version 4 lists it with one (%s)\n", name, ez);
+    listing_free(&Lz);
+    for (unsigned mode = 1; mode <= 2; ++mode) {
+        size_t rn, rn2;
+        unsigned keep = RAW;
+        RAW = 2352;
+        unsigned char *raw = wrap(z, n, mode, &rn), *raw2 = wrap(c, n, mode, &rn2);
+        ptest_mem p1, p2;
+        vg_reader rr = ptest_reader(&p1, raw, rn), rr2 = ptest_reader(&p2, raw2, rn2);
+        listing La, Lb;
+        char ea[256], eb[256];
+        CHECK(P4->recognise(&rr) == 0);
+        ok = P5->recognise(&rr) == 1 && run_list_with(P5, &rr, &La, ea) == VG_OK && run_list_with(P4, &rr2, &Lb, eb) == VG_OK && same_listing(&La, &Lb);
+        CHECK(ok);
+        if (!ok) fprintf(stderr, "  %s: no terminator, raw mode %u: version 5 differs from version 4 with one\n", name, mode);
+        listing_free(&La);
+        listing_free(&Lb);
+        RAW = keep;
+        free(raw);
+        free(raw2);
+    }
+    listing_free(&L4);
+    listing_free(&L5);
+    free(z);
+}
+
+/* where version 5 still refuses: the sector after the set is not all zeros, no primary descriptor, logical blocks of
+ * other than 2048 bytes */
+static void test_v5_refused(const unsigned char *c, size_t n)
+{
+    unsigned char *z = malloc(n);
+    ptest_mem pm;
+    listing L;
+    char e[256];
+    memcpy(z, c, n);
+    memset(z + 17 * SEC, 0, SEC);
+    z[17 * SEC + 2047] = 1;            /* one byte that is not zero */
+    vg_reader r = ptest_reader(&pm, z, n);
+    CHECK(P5->recognise(&r) == 0 && run_list_with(P5, &r, &L, e) == VG_ERR && strstr(e, "terminator"));
+    listing_free(&L);
+    memset(z + 17 * SEC, 0, SEC);
+    z[16 * SEC] = 2;                   /* the primary descriptor made a supplementary one: no primary */
+    CHECK(P5->recognise(&r) == 0);
+    memcpy(z, c, n);
+    memset(z + 17 * SEC, 0, SEC);
+    z[16 * SEC + 128] = 0; z[16 * SEC + 129] = 4;   /* 1024-byte logical blocks */
+    CHECK(P5->recognise(&r) == 0);
+    memcpy(z, c, n);
+    memset(z + 16 * SEC, 0, 2 * SEC);  /* nothing at all */
+    CHECK(P5->recognise(&r) == 0);
+    /* cut right after the primary descriptor: no sector where the terminator should be */
+    memcpy(z, c, n);
+    vg_reader rc = ptest_reader(&pm, z, 17 * SEC);
+    CHECK(P5->recognise(&rc) == 0);
+    free(z);
+}
+
 int main(int argc, char **argv)
 {
     (void)ptest_writer;   /* ptest.h's writer is for coded formats; this one has none */
@@ -1905,7 +2034,8 @@ int main(int argc, char **argv)
     CHECK(vg_plugin_find("ISO9660", 2) == P2 && P2->abi == VG_PLUGIN_ABI && P2->decode == NULL && P2->encode == NULL && P2->nsides == 0);
     CHECK(vg_plugin_find("ISO9660", 3) == P3 && P3->abi == VG_PLUGIN_ABI && P3->decode == NULL && P3->encode == NULL && P3->nsides == 0);
     CHECK(vg_plugin_find("ISO9660", 4) == P4 && P4->abi == VG_PLUGIN_ABI && P4->decode == NULL && P4->encode == NULL && P4->nsides == 0);
-    CHECK(vg_plugin_find("ISO9660", 5) == NULL);
+    CHECK(vg_plugin_find("ISO9660", 5) == P5 && P5->abi == VG_PLUGIN_ABI && P5->decode == NULL && P5->encode == NULL && P5->nsides == 0);
+    CHECK(vg_plugin_find("ISO9660", 6) == NULL);
     const char *t = getenv("TMPDIR");
     snprintf(tmpdir, sizeof tmpdir, "%s/vgfs_iso9660_XXXXXX", t && t[0] ? t : "/tmp");
     CHECK(mkdtemp(tmpdir) != NULL);
@@ -2003,10 +2133,20 @@ int main(int argc, char **argv)
         }
         free(a.p); free(b.p); free(c.p);
     }
+    fprintf(stderr, "==== version 5: a descriptor set with no terminator\n");
+    {
+        img a = build_basic(), b = build_rr_joliet(1), c = build_rr_joliet(0);
+        const unsigned char *im[3 + NMK] = { a.p, b.p, c.p };
+        size_t in[3 + NMK] = { a.nsec * SEC, b.nsec * SEC, c.nsec * SEC };
+        const char *nm[3 + NMK] = { "basic", "rr+joliet", "joliet", "mk plain", "mk level3", "mk joliet", "mk rr", "mk rr+joliet" };
+        for (int i = 0; i < NMK; ++i) { im[3 + i] = mk[i]; in[3 + i] = mk_n[i]; }
+        for (int i = 0; i < 3 + NMK; ++i) if (im[i]) test_v5(nm[i], im[i], in[i]);
+        test_v5_refused(a.p, a.nsec * SEC);
+        free(a.p); free(b.p); free(c.p);
+    }
     for (int i = 0; i < NMK; ++i) free(mk[i]);
 
-    P = P1;
-    for (int i = 1; i < argc; ++i) test_real(argv[i]);
+    for (int i = 1; i < argc; ++i) { P = P1; test_real(argv[i]); }
 
     sh("rm -rf '%s'", tmpdir);
     return PTEST_DONE();
