@@ -169,6 +169,7 @@ extern const vg_plugin vg_plugin_mopa;
 extern const vg_plugin vg_plugin_hpi;
 extern const vg_plugin vg_plugin_ar;
 extern const vg_plugin vg_plugin_retropak;
+extern const vg_plugin vg_plugin_repak;
 /* (end stage2-archives) */
 const vg_plugin *const vg_plugins[] = {
     &vg_plugin_afs,
@@ -331,6 +332,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_hpi,
     &vg_plugin_ar,
     &vg_plugin_retropak,
+    &vg_plugin_repak,
     /* (end stage2-archives) */
     NULL
 };
