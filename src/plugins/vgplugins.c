@@ -156,6 +156,7 @@ extern const vg_plugin vg_plugin_xz2;
 extern const vg_plugin vg_plugin_bfres2;
 /* stage2-existing (12-16): new versions of existing plugins that refused real files */
 extern const vg_plugin vg_plugin_iso9660v5;
+extern const vg_plugin vg_plugin_sevenzip2;
 
 const vg_plugin *const vg_plugins[] = {
     &vg_plugin_afs,
@@ -255,6 +256,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_sarc,
     &vg_plugin_sc3pak,
     &vg_plugin_sevenzip,
+    &vg_plugin_sevenzip2,
     &vg_plugin_sga,
     &vg_plugin_sh3arc,
     &vg_plugin_squashfs,

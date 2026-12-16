@@ -4,9 +4,13 @@
  * by name in the content, and are made again bit for bit; damaged archives are refused or made again, never crash;
  * what is not a 7z archive, or holds a coder this version does not read, is refused.
  *
- * Extra arguments are real .7z files (or path:offset:size ranges) to code too (read only).
+ * Version 2 runs the same cases, and archives of folders of a branch converter (x86, ARM, SPARC) and LZMA or LZMA2, in
+ * both coder orders (7-Zip writes the coder first), one of them kept; its folder entries are folders, not empty files.
+ *
+ * Extra arguments are real .7z files (or path:offset:size ranges) to code too (read only, with version 2).
  */
 #include "plist.h"
+#include "bcj.h"
 #include "lzmaenc.h"
 
 #include <zlib.h>
@@ -52,7 +56,23 @@ static void lzma1(ptest_buf *o, unsigned char props[5], const unsigned char *d, 
     free(t);
 }
 
-typedef struct fold { int coder; unsigned char props[5]; size_t nprops; ptest_buf pack; size_t unpack; size_t nsub; size_t sub[4]; } fold;
+typedef struct fold {
+    int coder; unsigned char props[5]; size_t nprops; ptest_buf pack; size_t unpack; size_t nsub; size_t sub[4];
+    int filter, order;   /* (version 2) a branch converter's bcj.h kind (0: none); order 1: the coder written first, as 7-Zip does */
+} fold;
+
+static void coder(ptest_buf *h, const fold *F)
+{
+    if (F->coder == 0) { b_u8(h, 0x01); b_u8(h, 0x00); }
+    else if (F->coder == 2) { b_u8(h, 0x21); b_u8(h, 0x21); num(h, 1); b_u8(h, F->props[0]); }
+    else { b_u8(h, 0x23); b_u8(h, 3); b_u8(h, 1); b_u8(h, 1); num(h, 5); b_put(h, F->props, 5); }
+}
+static void filter_coder(ptest_buf *h, int kind)
+{
+    static const unsigned char ids[8][4] = { { 0 }, { 3, 3, 1, 3 }, { 3, 3, 2, 5 }, { 3, 3, 4, 1 }, { 3, 3, 5, 1 }, { 3, 3, 7, 1 }, { 3, 3, 8, 5 } };
+    if (kind == VGBCJ_ARM64) { b_u8(h, 0x01); b_u8(h, 0x0A); return; }
+    b_u8(h, 0x04); b_put(h, ids[kind], 4);
+}
 
 /* streams info: pack info, folders, substreams (sizes) */
 static void streams(ptest_buf *h, uint64_t packpos, fold *F, size_t nf, int subs)
@@ -62,13 +82,14 @@ static void streams(ptest_buf *h, uint64_t packpos, fold *F, size_t nf, int subs
     b_u8(h, 0x00);
     b_u8(h, 0x07); b_u8(h, 0x0B); num(h, nf); b_u8(h, 0);
     for (size_t i = 0; i < nf; ++i) {
-        num(h, 1);
-        if (F[i].coder == 0) { b_u8(h, 0x01); b_u8(h, 0x00); }
-        else if (F[i].coder == 2) { b_u8(h, 0x21); b_u8(h, 0x21); num(h, 1); b_u8(h, F[i].props[0]); }
-        else { b_u8(h, 0x23); b_u8(h, 3); b_u8(h, 1); b_u8(h, 1); num(h, 5); b_put(h, F[i].props, 5); }
+        if (!F[i].filter) { num(h, 1); coder(h, &F[i]); continue; }
+        /* two coders; the bind pair: the filter's in stream from the coder's out stream */
+        num(h, 2);
+        if (F[i].order) { coder(h, &F[i]); filter_coder(h, F[i].filter); num(h, 1); num(h, 0); }
+        else { filter_coder(h, F[i].filter); coder(h, &F[i]); num(h, 0); num(h, 1); }
     }
     b_u8(h, 0x0C);
-    for (size_t i = 0; i < nf; ++i) num(h, F[i].unpack);
+    for (size_t i = 0; i < nf; ++i) { num(h, F[i].unpack); if (F[i].filter) num(h, F[i].unpack); }
     b_u8(h, 0x00);
     if (subs) {
         b_u8(h, 0x08); b_u8(h, 0x0D);
@@ -111,6 +132,16 @@ static void make(ptest_buf *a, fold *F, size_t nf, const char *const *names, siz
         for (size_t j = 0; j < 8; ++j) if (8 * k + j < nfiles && 8 * k + j >= nfiles - nempty) v |= 0x80u >> j;
         b_u8(&h, v);
     }
+    /* kEmptyFile: of the entries with no stream, all but the last are empty files (the last is a folder) */
+    if (nempty > 1) {
+        size_t eb = (nempty + 7) / 8;
+        b_u8(&h, 0x0F); num(&h, eb);
+        for (size_t k = 0; k < eb; ++k) {
+            unsigned v = 0;
+            for (size_t j = 0; j < 8; ++j) if (8 * k + j + 1 < nempty) v |= 0x80u >> j;
+            b_u8(&h, v);
+        }
+    }
     ptest_buf nm = { 0 };
     b_u8(&nm, 0);
     for (size_t i = 0; i < nfiles; ++i) { for (const char *s = names[i]; *s; ++s) { b_u8(&nm, (unsigned char)*s); b_u8(&nm, 0); } b_u8(&nm, 0); b_u8(&nm, 0); }
@@ -119,7 +150,7 @@ static void make(ptest_buf *a, fold *F, size_t nf, const char *const *names, siz
     free(nm.p);
     if (!encoded) { sig(a, a->n - 32, &h); b_put(a, h.p, h.n); free(h.p); return; }
     /* the header LZMA-compressed after the pack streams, and an encoded header naming it */
-    fold E = { 1, { 0 }, 5, { 0 }, h.n, 1, { 0 } };
+    fold E = { 1, { 0 }, 5, { 0 }, h.n, 1, { 0 }, 0, 0 };
     lzma1(&E.pack, E.props, h.p, h.n, 273);
     uint64_t hp = a->n - 32;
     b_put(a, E.pack.p, E.pack.n);
@@ -186,6 +217,60 @@ static void case_archive(int encoded)
     free(mix); free(t); free(r);
 }
 
+/* (version 2) folders of a branch converter and LZMA or LZMA2, in both coder orders; folders told from empty files */
+static void case_filters(const vg_plugin *P1, const vg_plugin *P2)
+{
+    unsigned char *x86 = malloc(120000), *arm = malloc(80000), *sp = malloc(30000), *t = ps_bytes(50000, 0);
+    for (size_t i = 0; i < 120000; ++i) x86[i] = (unsigned char)(ps_rnd() % 9 == 0 ? (ps_rnd() % 2 ? 0xE8 : 0xE9) : "\x55\x8b\xec\x83\xc4\x50\x53\x00\xff"[ps_rnd() % 9]);
+    for (size_t i = 0; i < 80000; i += 4) { uint32_t r = (uint32_t)ps_rnd(); arm[i] = (unsigned char)r; arm[i + 1] = (unsigned char)(r >> 8); arm[i + 2] = (unsigned char)(r >> 16); arm[i + 3] = r % 3 ? 0xEB : 0xE1; }
+    /* text with SPARC calls among it (text: so that 100 fast bytes make another stream than 7-Zip's settings do) */
+    memcpy(sp, t + 11, 30000);
+    for (size_t i = 0; i < 30000; i += 64) { sp[i] = 0x40; sp[i + 1] = (unsigned char)(ps_rnd() & 0x3F); }
+    fold F[4];
+    memset(F, 0, sizeof F);
+    unsigned char *f0 = malloc(120000), *f1 = malloc(80000), *f3 = malloc(30000);
+    memcpy(f0, x86, 120000); vgbcj_buffer(VGBCJ_X86, 0, 1, f0, 120000);
+    memcpy(f1, arm, 80000); vgbcj_buffer(VGBCJ_ARM, 0, 1, f1, 80000);
+    memcpy(f3, sp, 30000); vgbcj_buffer(VGBCJ_SPARC, 0, 1, f3, 30000);
+    /* x86 + LZMA at -mx5, the coder first (7-Zip's order); ARM + LZMA2 at -mx7, the filter first; plain LZMA2; SPARC +
+     * LZMA2 at fb 100 (no setting of 7-Zip's: kept) */
+    F[0].coder = 1; F[0].nprops = 5; lzma1(&F[0].pack, F[0].props, f0, 120000, 32); F[0].unpack = 120000; F[0].nsub = 2; F[0].sub[0] = 70000; F[0].filter = VGBCJ_X86; F[0].order = 1;
+    F[1].coder = 2; F[1].props[0] = 16; F[1].nprops = 1; lzma2(&F[1].pack, f1, 80000, 16, 64, 2); F[1].unpack = 80000; F[1].nsub = 1; F[1].filter = VGBCJ_ARM;
+    F[2].coder = 2; F[2].props[0] = 16; F[2].nprops = 1; lzma2(&F[2].pack, t, 50000, 16, 64, 2); F[2].unpack = 50000; F[2].nsub = 1;
+    F[3].coder = 2; F[3].props[0] = 16; F[3].nprops = 1; lzma2(&F[3].pack, f3, 30000, 16, 100, 1); F[3].unpack = 30000; F[3].nsub = 1; F[3].filter = VGBCJ_SPARC;
+    const char *names[] = { "bin/game.exe", "bin/game.dll", "arm/lib.so", "readme.txt", "sparc/a.out", "bin/empty.cfg", "bin" };
+    ptest_buf a, c, rec;
+    make(&a, F, 4, names, 7, 2, 1);
+    char err[256] = "";
+    CHECK(ps_decode(P1, a.p, a.n, &c, &rec, err) == VG_ERR);   /* version 1: two coders refused */
+    free(c.p); free(rec.p);
+    if (ps_round_trip(P2, "branch converters", a.p, a.n, &c, &rec, 60)) {
+        listing L;
+        CHECK(ps_list(P2, a.p, a.n, &L, err) == VG_OK && L.order_ok && L.parents_ok);
+        CHECK(ps_member_is(&L, "bin/game.exe", c.p, x86, 70000));
+        CHECK(ps_member_is(&L, "bin/game.dll", c.p, x86 + 70000, 50000));
+        CHECK(ps_member_is(&L, "arm/lib.so", c.p, arm, 80000));
+        CHECK(ps_member_is(&L, "readme.txt", c.p, t, 50000));
+        CHECK(ps_member_is(&L, "sparc/a.out", c.p, sp, 30000));
+        CHECK(ps_member_is(&L, "bin/empty.cfg", c.p, NULL, 0));
+        CHECK(L.n == 9);   /* 6 files, the folders arm, bin, sparc: the entry "bin" is that folder, not a file "bin~2" */
+        CHECK(!ps_find(&L, "bin~2"));
+        ps_free_listing(&L);
+        CHECK(rec.n > F[3].pack.n && rec.n < F[3].pack.n + 2000);   /* the kept folder, and a few bytes */
+        fprintf(stderr, "  branch converters: %zu bytes, content %zu, record %zu (kept folder %zu)\n", a.n, c.n, rec.n, F[3].pack.n);
+        ps_hostile_record(P2, &c, &rec, a.n, rec.n, 150);
+        /* version 1's encoder refuses the record (its magic) */
+        ptest_mem cm, rm;
+        vg_reader cr = ptest_reader(&cm, c.p, c.n), rr = ptest_reader(&rm, rec.p, rec.n);
+        CHECK(P1->encoded_size(&cr, &rr, err, sizeof err) == UINT64_MAX);
+        free(c.p); free(rec.p);
+    }
+    ps_hostile_container(P2, a.p, a.n, 32, 30);
+    free(a.p);
+    for (int i = 0; i < 4; ++i) free(F[i].pack.p);
+    free(x86); free(arm); free(sp); free(t); free(f0); free(f1); free(f3);
+}
+
 static void real(const char *spec)
 {
     size_t n;
@@ -198,14 +283,21 @@ static void real(const char *spec)
 
 int main(int argc, char **argv)
 {
-    P = vg_plugin_find("SEVENZIP", 1);
-    CHECK(P != NULL);
-    if (!P) return PTEST_DONE();
-    CHECK(P->nsides == 0 && P->decode && P->encoder_open);
-    fprintf(stderr, "an archive, plain header\n");
-    case_archive(0);
-    fprintf(stderr, "an archive, encoded header\n");
-    case_archive(1);
+    const vg_plugin *P1 = vg_plugin_find("SEVENZIP", 1), *P2 = vg_plugin_find("SEVENZIP", 2);
+    CHECK(P1 != NULL && P2 != NULL);
+    if (!P1 || !P2) return PTEST_DONE();
+    CHECK(P1->nsides == 0 && P1->decode && P1->encoder_open && P2->nsides == 0 && P2->decode && P2->encoder_open);
+    P = argc > 1 ? P2 : P1;
     for (int i = 1; i < argc; ++i) real(argv[i]);
+    if (argc > 1) return PTEST_DONE();
+    for (int v = 1; v <= 2; ++v) {
+        P = v == 1 ? P1 : P2;
+        fprintf(stderr, "version %d: an archive, plain header\n", v);
+        case_archive(0);
+        fprintf(stderr, "version %d: an archive, encoded header\n", v);
+        case_archive(1);
+    }
+    fprintf(stderr, "version 2: branch converters\n");
+    case_filters(P1, P2);
     return PTEST_DONE();
 }

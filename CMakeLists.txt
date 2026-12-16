@@ -205,6 +205,9 @@ if(VGFS_BUILD_TESTS)
         if(N STREQUAL "xz")   # it makes .xz files with the system's liblzma
             target_link_libraries(vgfs_ptest_${N} PRIVATE PkgConfig::TEST_LZMA)
         endif()
+        if(N STREQUAL "bcj")   # (stage2-refusals) it checks the branch converters against the system's liblzma
+            target_link_libraries(vgfs_ptest_${N} PRIVATE PkgConfig::TEST_LZMA)
+        endif()
         target_compile_definitions(vgfs_ptest_${N} PRIVATE VGFS_TEST_DATA="${CMAKE_CURRENT_SOURCE_DIR}/test/data")
         target_compile_options(vgfs_ptest_${N} PRIVATE -O1 -g -Wall -Wextra)
         if(VGFS_SANITIZE)
