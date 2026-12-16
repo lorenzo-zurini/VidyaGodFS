@@ -30,6 +30,8 @@
 #include "vgseg.h"
 #include "segs.h"
 #include "nelzss.h"
+#include "lzsst.h"   // (stage2-archives: MOPA and HPI test streams)
+#include "relzw.h"   // (REPAK)
 #include "sha256.h"
 #include "idea.h"   // (MOLEBOX: test packages encrypted as MoleBox does)
 #include "md5.h"
@@ -12450,4 +12452,130 @@ TEST(molebox_package_through_the_host) {
     const vg_plugin *Mb = plugins::Find("MOLEBOX", 1);
     vg_reader Rd = PcReader(F);
     CHECK(Mb && Mb->recognise(&Rd) == 0);
+}
+
+// ==========================================================================
+// The stage's class b containers through the host (stage2-archives 12-16; their own tests: test/plugins/test_mopa.c,
+// test_hpi.c, test_repak.c, test_retropak.c, test_gowpak.c, test_ar.c): a Pacific Assault .rez (an LZSS file made by
+// lzsst_ok_rel, a stored one), a Total Annihilation HPI (an LZ77 chunk made by lzsst_nel_ta and Cavedog's extra byte, a
+// stored file), a Resident Evil PC .pak (relzw) and a Metroid Prime 2 pak (a block kept as it is) are decoded through
+// the host and made again bit for bit by CodedSource; an ar archive and a God of War PAK (with GODOFWAR.TOC) list their
+// files as ranges of themselves.
+// ==========================================================================
+TEST(stage2_archives_through_the_host) {
+    std::string Text;
+    for (int I = 0; Text.size() < 20000; ++I) Text += "self waitthread anim/SayManager.scr::Init " + std::to_string(I % 37) + "\r\n";
+    const std::vector<uint8_t> T(Text.begin(), Text.end());
+    auto U32 = [](std::vector<uint8_t> &B, uint32_t V) { for (int I = 0; I < 4; ++I) B.push_back(uint8_t(V >> (8 * I))); };
+    auto Put32 = [](std::vector<uint8_t> &B, size_t At, uint32_t V) { for (int I = 0; I < 4; ++I) B[At + size_t(I)] = uint8_t(V >> (8 * I)); };
+    // ---- MOPA
+    {
+        lzsst *W = lzsst_new();
+        std::vector<uint8_t> Lz(T.size() + 64);
+        Lz.resize(lzsst_ok_rel(W, T.data(), T.size(), nullptr, Lz.data(), Lz.size()));
+        lzsst_free(W);
+        std::vector<uint8_t> A = { 'M', 'O', 'P', 'A' };
+        U32(A, 1); U32(A, 0); A.insert(A.end(), { 'L', 'Z', 'S', 'S', 'R', 'L', 'E', ' ', 'N', 'O', 'N', 'E' }); U32(A, 1); U32(A, 2);
+        const std::string N1 = "anim/aim.scr", N2 = "anim/raw.scr";
+        const size_t Dir = 32 + 32, Data = Dir + N1.size() + 1 + N2.size() + 1;
+        U32(A, uint32_t(Data)); U32(A, uint32_t(T.size())); U32(A, uint32_t(Dir - 24) | 1u << 29); U32(A, uint32_t(Lz.size()));
+        U32(A, uint32_t(Data + Lz.size())); U32(A, 500); U32(A, uint32_t(Dir - 24 + N1.size() + 1)); U32(A, 500);
+        A.insert(A.end(), N1.begin(), N1.end()); A.push_back(0); A.insert(A.end(), N2.begin(), N2.end()); A.push_back(0);
+        Put32(A, 8, uint32_t(A.size() - 24));
+        A.insert(A.end(), Lz.begin(), Lz.end());
+        A.insert(A.end(), T.begin(), T.begin() + 500);
+        NxCoded X = NxRound("MOPA", 1, A);
+        const plugins::Member *M = NxFind(X.Ms, "anim/aim.scr");
+        CHECK(X.Ok && M && M->size == T.size() && M->extents.size() == 1 && std::memcmp(X.C.data() + M->extents[0].at, T.data(), T.size()) == 0);
+    }
+    // ---- HPI (version 1, no key)
+    {
+        lzsst *W = lzsst_new();
+        std::vector<uint8_t> Lz(T.size() + 64);
+        const std::vector<uint8_t> F(T.begin(), T.begin() + 9000);
+        Lz.resize(lzsst_nel_ta(W, F.data(), F.size(), Lz.data(), Lz.size()));
+        lzsst_free(W);
+        Lz.push_back(0x84);   // (the byte Cavedog's packer wrote after the end)
+        std::vector<uint8_t> A = { 'H', 'A', 'P', 'I' };
+        U32(A, 0x00010000); U32(A, 0); U32(A, 0); U32(A, 20);
+        // root: 2 entries at 28; entries 9 bytes each; file data entries at 46 and 55; names at 64
+        U32(A, 2); U32(A, 28);
+        U32(A, 64); U32(A, 46); A.push_back(0);
+        U32(A, 70); U32(A, 55); A.push_back(0);
+        const size_t FileA = A.size(); U32(A, 0); U32(A, 9000); A.push_back(1);
+        const size_t FileB = A.size(); U32(A, 0); U32(A, 300); A.push_back(0);
+        for (char C : std::string("a.fbi")) A.push_back(uint8_t(C));
+        A.push_back(0);
+        for (char C : std::string("b.txt")) A.push_back(uint8_t(C));
+        A.push_back(0);
+        Put32(A, 8, uint32_t(A.size()));
+        Put32(A, FileA, uint32_t(A.size()));
+        U32(A, uint32_t(19 + Lz.size()));
+        uint32_t Sum = 0;
+        for (uint8_t B : Lz) Sum += B;
+        A.insert(A.end(), { 'S', 'Q', 'S', 'H', 2, 1, 0 }); U32(A, uint32_t(Lz.size())); U32(A, 9000); U32(A, Sum);
+        A.insert(A.end(), Lz.begin(), Lz.end());
+        Put32(A, FileB, uint32_t(A.size()));
+        A.insert(A.end(), T.begin() + 100, T.begin() + 400);
+        NxCoded X = NxRound("HPI", 1, A);
+        const plugins::Member *M = NxFind(X.Ms, "a.fbi"), *B = NxFind(X.Ms, "b.txt");
+        CHECK(X.Ok && M && M->size == 9000 && std::memcmp(X.C.data() + M->extents[0].at, F.data(), 9000) == 0);
+        CHECK(B && B->size == 300 && std::memcmp(X.C.data() + B->extents[0].at, T.data() + 100, 300) == 0);
+    }
+    // ---- REPAK
+    {
+        relzw *W = relzw_new();
+        std::vector<uint8_t> S(T.size() * 2);
+        S.resize(relzw_encode(W, T.data(), T.size(), S.data(), S.size()));
+        relzw_free(W);
+        NxCoded X = NxRound("REPAK", 1, S);
+        CHECK(X.Ok && X.C == T && X.Ms.size() == 1 && X.Ms[0].path == "data");
+    }
+    // ---- RETROPAK: one resource, its one block kept as it is (a negative size)
+    {
+        auto BE32 = [](std::vector<uint8_t> &B, uint32_t V) { for (int I = 3; I >= 0; --I) B.push_back(uint8_t(V >> (8 * I))); };
+        std::vector<uint8_t> A = { 0, 3, 0, 5 };
+        BE32(A, 0); BE32(A, 0); BE32(A, 1);
+        BE32(A, 1); A.insert(A.end(), { 'S', 'T', 'R', 'G' }); BE32(A, 0xBEEF); BE32(A, 4 + 2 + 1000 + 26); BE32(A, 64);
+        A.resize(64, 0);
+        BE32(A, 1000); A.push_back(uint8_t((0x10000 - 1000) >> 8)); A.push_back(uint8_t((0x10000 - 1000) & 255));
+        A.insert(A.end(), T.begin(), T.begin() + 1000);
+        A.resize(A.size() + 26, 0);
+        NxCoded X = NxRound("RETROPAK", 1, A);
+        const plugins::Member *M = NxFind(X.Ms, "0000BEEF.STRG");
+        CHECK(X.Ok && M && M->size == 1000 && std::memcmp(X.C.data() + M->extents[0].at, T.data(), 1000) == 0);
+    }
+    // ---- AR and GOWPAK: listed
+    {
+        std::vector<uint8_t> A = { '!', '<', 'a', 'r', 'c', 'h', '>', '\n' };
+        auto Hdr = [&](const std::string &Name, size_t Size) {
+            char H[61];
+            std::snprintf(H, sizeof H, "%-16s%-12s%-6s%-6s%-8s%-10zu`\n", Name.c_str(), "0", "0", "0", "644", Size);
+            A.insert(A.end(), H, H + 60);
+        };
+        Hdr("a.o/", 7); A.insert(A.end(), T.begin(), T.begin() + 7); A.push_back('\n');
+        Hdr("b.o/", 10); A.insert(A.end(), T.begin() + 50, T.begin() + 60);
+        const vg_plugin *P = plugins::Find("AR", 1);
+        CHECK(P != nullptr);
+        if (!P) return;
+        MemByteSource Src(A);
+        std::vector<plugins::Member> Ms; std::string Err;
+        CHECK(plugins::List(*P, Src, Ms, Err));
+        const plugins::Member *B = NxFind(Ms, "b.o");
+        CHECK(Ms.size() == 2 && B && B->where == VG_IN_CONTAINER && B->extents.size() == 1 && B->extents[0].at == 8 + 60 + 8 + 60 && B->size == 10);
+        const vg_plugin *G = plugins::Find("GOWPAK", 1);
+        CHECK(G != nullptr && G->nsides == 1);
+        if (!G) return;
+        std::vector<uint8_t> Toc, Pak(3 * 2048, 0x55);
+        auto Entry = [&](const std::string &Name, uint32_t Part, uint32_t Size, uint32_t Sector) {
+            std::string N = Name; N.resize(12, '\0');
+            Toc.insert(Toc.end(), N.begin(), N.end()); U32(Toc, Part); U32(Toc, Size); U32(Toc, Sector);
+        };
+        Entry("R_PERM.WAD", 0, 3000, 0); Entry("BONUS03.PSS", 1, 9000, 0); Entry("A01HL01.VAG", 0, 100, 2);
+        MemByteSource PSrc(Pak);
+        Ms.clear();
+        CHECK(plugins::List(*G, PSrc, Ms, Err, { std::make_shared<MemByteSource>(Toc) }));
+        const plugins::Member *V = NxFind(Ms, "A01HL01.VAG");
+        CHECK(Ms.size() == 2 && V && V->where == VG_IN_CONTAINER && V->extents.size() == 1 && V->extents[0].at == 4096 && V->size == 100);
+    }
 }
