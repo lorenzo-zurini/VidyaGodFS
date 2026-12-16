@@ -65,7 +65,7 @@ static ptest_buf make_pak(const rres *r, int nr, int named)
         if (r[i].how == R_EMPTY) { off[i] = (uint32_t)(dir + data.n); sz[i] = 0; continue; }
         off[i] = (uint32_t)(dir + data.n);
         resource(&data, &r[i]);
-        while (data.n % 32) w8(&data, 0);
+        while (data.n % 32) w8(&data, 0xA5);   /* (padding not zeros: kept as it is) */
         sz[i] = (uint32_t)(dir + data.n - off[i]);
     }
     w8(&a, 0); w8(&a, 3); w8(&a, 0); w8(&a, 5); wbe32(&a, 0);
