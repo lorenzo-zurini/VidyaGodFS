@@ -26,6 +26,7 @@
 #include "treelayer.h"
 #include "descbuilders.h"
 #include "pluginsource.h"
+#include "vgdeltaplugin.h"
 #include "vgseg.h"
 #include "segs.h"
 #include "nelzss.h"
@@ -5731,6 +5732,151 @@ TEST(a_hostile_description_is_refused) {
 }
 
 // A record that does not belong is refused at creation; one source serves many threads at once.
+// VGDELTA 1 (USER 2026-12-16): a gen 9 opaque delta kept as a coded line, content = its base, record = the .vgdelta, the
+// container = what gen 9's applier rebuilds. Through the plugin ABI and through a store's recipes: a chain over CIDs
+// composed into one flat map (the host's own DeltaByteSource), a STORE zip it makes listed by ZIP, bases joined by a
+// pieces line, and every record or base that does not fit refused.
+TEST(a_kept_gen9_delta_is_a_coded_line_and_its_chain_composes_flat) {
+    TmpDir t; std::string err;
+    auto Rand = [](size_t N, uint64_t H) { std::string S(N, '\0'); for (size_t I = 0; I < N; ++I) { H ^= H << 13; H ^= H >> 7; H ^= H << 17; S[I] = (char)(H & 0xff); } return S; };
+    const std::string A = Rand(300000, 11), Bf = Rand(200000, 22);
+    // the builds: STORE zips, each a few edits of the one before (as gen 9's depot builds)
+    writeStoreZip(t / "b0.zip", { {"a.bin", A, false}, {"b.bin", Bf, false} });
+    std::string A1 = A; A1.replace(1000, 6, "EDITED"); A1 += Rand(5000, 33);
+    writeStoreZip(t / "b1.zip", { {"a.bin", A1, false}, {"b.bin", Bf, false}, {"c.txt", "new file", false} });
+    std::string B2 = Bf; B2.replace(150000, 4, "MORE");
+    writeStoreZip(t / "b2.zip", { {"a.bin", A1, false}, {"b.bin", B2, false}, {"c.txt", "new file", false} });
+    std::string A3 = A1.substr(4000) + Rand(70000, 44);
+    writeStoreZip(t / "b3.zip", { {"a.bin", A3, false}, {"b.bin", B2, false} });
+    const std::string Z0 = slurpFile(t / "b0.zip"), Z1 = slurpFile(t / "b1.zip"), Z2 = slurpFile(t / "b2.zip"), Z3 = slurpFile(t / "b3.zip");
+    auto Delta = [](const std::string &B, const std::string &T) { auto D = vgdelta::GenerateDelta((const uint8_t *)B.data(), B.size(), (const uint8_t *)T.data(), T.size(), 4096);
+                                                                   return std::string(D.begin(), D.end()); };
+    const std::string D1 = Delta(Z0, Z1), D2 = Delta(Z1, Z2), D3 = Delta(Z2, Z3);
+    CHECK(!D1.empty() && !D2.empty() && !D3.empty());
+
+    // the plugin: in the registry, made only
+    const vg_plugin *P = plugins::Find("VGDELTA", 1);
+    CHECK(P == &vg_plugin_vgdelta);
+    CHECK(P && P->decode == nullptr && P->nsides == 0 && P->encoder_open && P->encode && P->encoded_size);
+    auto Mem = [](const std::string &S) { return std::make_shared<MemByteSource>(std::vector<uint8_t>(S.begin(), S.end())); };
+    auto Z0s = Mem(Z0), Z1s = Mem(Z1), D1s = Mem(D1), D2s = Mem(D2);
+    vg_reader R0{ Z0s.get(), Z0s->size(), [](void *C, uint64_t At, void *B, size_t N) { return static_cast<ByteSource *>(C)->preadAll(B, N, At) ? VG_OK : VG_ERR; } };
+    vg_reader R1 = R0; R1.ctx = Z1s.get(); R1.size = Z1s->size();
+    vg_reader Rd1 = R0; Rd1.ctx = D1s.get(); Rd1.size = D1s->size();
+    vg_reader Rd2 = R0; Rd2.ctx = D2s.get(); Rd2.size = D2s->size();
+    CHECK_EQ(P->recognise(&R0), 0);                                     // no container is "a delta"
+    CHECK_EQ(P->recognise(&Rd1), 0);
+    char E[256] = {};
+    CHECK_EQ(P->list(&R1, [](void *, const vg_member *) { return VG_OK; }, nullptr, E, sizeof E), VG_ERR);
+    CHECK(std::string(E).find("lists nothing") != std::string::npos);
+    // through the ABI: the target, read anywhere, in pieces of any size
+    CHECK_EQ(P->encoded_size(&R0, &Rd1, E, sizeof E), (uint64_t)Z1.size());
+    void *Enc = P->encoder_open(&R0, &Rd1, E, sizeof E);
+    CHECK(Enc != nullptr);
+    if (Enc)
+    {
+        std::string Got(Z1.size(), '\0');
+        for (size_t At = 0; At < Got.size();) { const size_t N = std::min<size_t>(Got.size() - At, 1 + (At * 7919) % 70001); CHECK_EQ(P->encode(Enc, At, &Got[At], N, E, sizeof E), VG_OK); At += N; }
+        CHECK(Got == Z1);
+        char One = 0;
+        CHECK_EQ(P->encode(Enc, Z1.size(), &One, 1, E, sizeof E), VG_ERR); // past the end
+        CHECK_EQ(P->encode(Enc, Z1.size() - 1, &One, 1, E, sizeof E), VG_OK);
+        CHECK_EQ(One, Z1.back());
+        P->encoder_close(Enc);
+    }
+    // a record over another base, or no record at all, refused (a base of another size; a damaged or cut record)
+    E[0] = 0; CHECK_EQ(P->encoded_size(&R1, &Rd1, E, sizeof E), UINT64_MAX);
+    CHECK(std::string(E).find("base size") != std::string::npos);
+    CHECK(P->encoder_open(&R1, &Rd1, E, sizeof E) == nullptr);
+    std::string Bad = D1; Bad[0] = 'X';
+    auto Bads = Mem(Bad); vg_reader Rb = R0; Rb.ctx = Bads.get(); Rb.size = Bads->size();
+    CHECK_EQ(P->encoded_size(&R0, &Rb, E, sizeof E), UINT64_MAX);
+    auto Cut = Mem(D1.substr(0, D1.size() / 2)); vg_reader Rc = R0; Rc.ctx = Cut.get(); Rc.size = Cut->size();
+    void *CutEnc = P->encoder_open(&R0, &Rc, E, sizeof E);           // (a cut record: refused, or its reads fail)
+    if (CutEnc) { std::string G(Z1.size(), '\0'); CHECK_EQ(P->encode(CutEnc, 0, G.data(), G.size(), E, sizeof E), VG_ERR); P->encoder_close(CutEnc); }
+    // the generic coded source (every other plugin's road) makes the same bytes
+    { auto G = plugins::CodedSource(*P, Z1s, D2s, err);
+      CHECK(G != nullptr);
+      std::string Got(Z2.size(), '\0'); CHECK(G && G->size() == Z2.size() && G->preadAll(Got.data(), Got.size(), 0) && Got == Z2);
+      CHECK(!plugins::CodedSource(*P, Z0s, D2s, err)); }              // (over the wrong build: refused)
+
+    // through a store's recipes: the root zip plain, each build a coded line over the one before by CID
+    writeFile(t / "b0plain.zip", Z0);
+    writeStoreZip(t / "kept.vgtz", { {"TREE.txt", "VGTREE 2\n", false}, {"rec/d1.vgdelta", D1, false}, {"rec/d2.vgdelta", D2, false}, {"rec/d3.vgdelta", D3, false} });
+    auto Rec = [&](const nlohmann::json &J) { cidstore::Recipe X; CHECK(cidstore::ParseRecipe(J, X, err)); return X; };
+    auto Coded = [&](const std::string &Src, size_t N, const std::string &M) {
+        return Rec({ {"kind", "coded"}, {"plugin", "VGDELTA"}, {"version", 1u}, {"size", (uint64_t)N}, {"file", t.str("kept.vgtz")}, {"member", M}, {"src", Src} }); };
+    std::map<std::string, cidstore::Recipe> Rs;
+    Rs["C0"] = Rec({ {"kind", "plain"}, {"size", (uint64_t)Z0.size()}, {"file", t.str("b0plain.zip")} });
+    Rs["C1"] = Coded("C0", Z1.size(), "rec/d1.vgdelta");
+    Rs["C2"] = Coded("C1", Z2.size(), "rec/d2.vgdelta");
+    Rs["C3"] = Coded("C2", Z3.size(), "rec/d3.vgdelta");
+    Rs["C3short"] = Coded("C2", Z3.size() - 1, "rec/d3.vgdelta");     // a line of another size than the delta makes
+    Rs["C3wrong"] = Coded("C0", Z3.size(), "rec/d3.vgdelta");         // a line over another build than its delta's (another size)
+    Rs["C3same"] = Coded("C1", Z3.size(), "rec/d3.vgdelta");          // (b1 and b2 are one size: d3 reads b1, makes other bytes)
+    cidstore::Store St(std::move(Rs));
+    for (const auto &[C, Want] : std::vector<std::pair<std::string, const std::string *>>{ {"C1", &Z1}, {"C2", &Z2}, {"C3", &Z3} })
+    {
+        auto S = St.get(C, err);
+        CHECK(S != nullptr);
+        std::string Got(Want->size(), '\0');
+        CHECK(S && S->preadAll(Got.data(), Got.size(), 0) && Got == *Want);
+    }
+    CHECK(St.get("C3short", err) == nullptr);
+    CHECK(St.get("C3wrong", err) == nullptr);
+    CHECK_EQ(Z1.size(), Z2.size());
+    { auto W = St.get("C3same", err); std::string Got(Z3.size(), '\0');   // (made, never Z3: the CID a line claims is what
+      CHECK(!W || !W->preadAll(Got.data(), Got.size(), 0) || Got != Z3); } //  checks it, as for every line)
+    // the chain is one flat map over the root zip (gen 9's composition), not three sources read through each other
+    { auto S3 = std::dynamic_pointer_cast<vgdelta::DeltaByteSource>(St.get("C3", err));
+      CHECK(S3 != nullptr);
+      std::string Ce;
+      auto Flat = vgdelta::DeltaByteSource::Create(Mem(D3), vgdelta::DeltaByteSource::Create(Mem(D2), vgdelta::DeltaByteSource::Create(Mem(D1), Z0s, Ce), Ce), Ce);
+      auto Over = vgdelta::DeltaByteSource::Create(Mem(D3), Mem(Z2), Ce);  // (d3 over its base's bytes: its own runs)
+      CHECK(Flat && Over && S3 && S3->runs() == Flat->runs());
+      if (S3 && Flat) for (size_t I = 0; I < Flat->runs(); ++I) { const auto &X = S3->flatRuns()[I], &Y = Flat->flatRuns()[I];
+          CHECK(X.kind == Y.kind && X.srcOff == Y.srcOff && X.len == Y.len && X.addSrc == Y.addSrc); }
+      bool Beyond = false;                                               // (every copy reads the root zip: none past its end)
+      if (S3) for (const auto &X : S3->flatRuns()) if (X.kind == vgdelta::KIND_COPY && X.srcOff + X.len > Z0.size()) Beyond = true;
+      CHECK(!Beyond); }
+    // what it makes is a STORE zip: ZIP lists its members where they lie in it (an open line serves them as ranges)
+    { auto S2 = St.get("C2", err); std::vector<plugins::Member> Ms;
+      const vg_plugin *Zp = plugins::Find("ZIP", 1);
+      CHECK(Zp && S2 && plugins::List(*Zp, *S2, Ms, err));
+      size_t Seen = 0;
+      for (const auto &M : Ms)
+      {
+          if (M.kind != VG_FILE) continue;
+          CHECK_EQ(M.where, (uint32_t)VG_IN_CONTAINER);
+          std::string Got;
+          for (const auto &X : M.extents) { std::string B(X.n, '\0'); CHECK(S2->preadAll(B.data(), B.size(), X.at)); Got += B; }
+          if (M.path == "a.bin") { CHECK(Got == A1); ++Seen; }
+          if (M.path == "b.bin") { CHECK(Got == B2); ++Seen; }
+          if (M.path == "c.txt") { CHECK(Got == "new file"); ++Seen; }
+      }
+      CHECK_EQ(Seen, (size_t)3); }
+    // bases joined in order (a delta over several sources): its content a pieces line joining them by CID
+    { const std::string J1 = Rand(90000, 55), J2 = Rand(60000, 66);
+      std::string Tj = J2.substr(100, 50000) + J1.substr(7, 80000) + "tail";
+      std::vector<std::pair<const uint8_t *, size_t>> Bs = { { (const uint8_t *)J1.data(), J1.size() }, { (const uint8_t *)J2.data(), J2.size() } };
+      CHECK(vgdelta::GenerateDeltaToFile(Bs, (const uint8_t *)Tj.data(), Tj.size(), t.str("dj.vgdelta"), err, 4096));
+      writeFile(t / "j1.bin", J1); writeFile(t / "j2.bin", J2);
+      writeStoreZip(t / "keptj.vgtz", { {"TREE.txt", "VGTREE 2\n", false}, {"rec/dj.vgdelta", slurpFile(t / "dj.vgdelta"), false} });
+      std::map<std::string, cidstore::Recipe> Rj;
+      Rj["J1"] = Rec({ {"kind", "plain"}, {"size", (uint64_t)J1.size()}, {"file", t.str("j1.bin")} });
+      Rj["J2"] = Rec({ {"kind", "plain"}, {"size", (uint64_t)J2.size()}, {"file", t.str("j2.bin")} });
+      Rj["JJ"] = Rec({ {"kind", "pieces"}, {"size", (uint64_t)(J1.size() + J2.size())}, {"pieces", { {"J1", 0u, J1.size()}, {"J2", 0u, J2.size()} }} });
+      Rj["JT"] = Rec({ {"kind", "coded"}, {"plugin", "VGDELTA"}, {"version", 1u}, {"size", (uint64_t)Tj.size()}, {"file", t.str("keptj.vgtz")}, {"member", "rec/dj.vgdelta"}, {"src", "JJ"} });
+      Rj["JTone"] = Rec({ {"kind", "coded"}, {"plugin", "VGDELTA"}, {"version", 1u}, {"size", (uint64_t)Tj.size()}, {"file", t.str("keptj.vgtz")}, {"member", "rec/dj.vgdelta"}, {"src", "J1"} });
+      cidstore::Store Sj(std::move(Rj));
+      auto S = Sj.get("JT", err); std::string Got(Tj.size(), '\0');
+      CHECK(S && S->preadAll(Got.data(), Got.size(), 0) && Got == Tj);
+      CHECK(Sj.get("JTone", err) == nullptr); }                          // (one of its bases only: refused)
+    // a line naming side inputs is refused (VGDELTA reads none)
+    { cidstore::Recipe X;
+      CHECK(!cidstore::ParseRecipe({ {"kind", "coded"}, {"plugin", "VGDELTA"}, {"version", 1u}, {"size", 1u}, {"file", "t"}, {"member", "m"}, {"src", "C"}, {"sides", {"S"}} }, X, err)); }
+}
+
 TEST(a_coded_source_refuses_a_bad_record_and_reads_from_many_threads) {
     const auto in = sampleContent(3, 200000, 8); const auto alone = lzmaAlone(in, 6, 3, 0, 2);
     std::vector<uint8_t> record; const auto d = lzmaFor(alone);

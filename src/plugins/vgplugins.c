@@ -100,6 +100,7 @@ extern const vg_plugin vg_plugin_tar;
 extern const vg_plugin vg_plugin_squashfs;
 extern const vg_plugin vg_plugin_vfs4a;
 extern const vg_plugin vg_plugin_vfs4a2;
+extern const vg_plugin vg_plugin_vgdelta;   /* (src/vgdeltaplugin.cpp: gen 9's delta applier, host code) */
 extern const vg_plugin vg_plugin_arxpak;
 extern const vg_plugin vg_plugin_rfa;
 extern const vg_plugin vg_plugin_rfa2;
@@ -286,6 +287,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_uwstr,
     &vg_plugin_vfs4a,
     &vg_plugin_vfs4a2,
+    &vg_plugin_vgdelta,
     &vg_plugin_wad,
     &vg_plugin_wad2,
     &vg_plugin_wbfs,

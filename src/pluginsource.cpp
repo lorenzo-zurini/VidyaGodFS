@@ -1,5 +1,7 @@
 // pluginsource.cpp - see pluginsource.h.
 #include "pluginsource.h"
+#include "vgdelta.h"
+#include "vgdeltaplugin.h"
 
 #include <list>
 #include <mutex>
@@ -121,6 +123,15 @@ std::shared_ptr<ByteSource> CodedSource(const vg_plugin &P, std::shared_ptr<Byte
         || (WithSides ? !P.encoder_open_sides || !P.encoded_size_sides : !P.encoder_open || !P.encoded_size))
     { Err = "the plugin " + std::string(P.name) + " codes nothing"; return nullptr; }
     if (Sides.size() != P.nsides) { Err = std::string(P.name) + " reads " + std::to_string(P.nsides) + " side input(s), " + std::to_string(Sides.size()) + " given"; return nullptr; }
+    if (vgdelta::IsPlugin(P))
+    {   //a kept gen 9 delta: gen 9's applier over its base, read at random by any thread; over a base that is another
+        //delta's output it composes the two into one flat map (a chain of hundreds of builds reads as one delta)
+        if (!Content || !Record) { Err = "VGDELTA: no content or record"; return nullptr; }
+        std::string E;
+        auto D = vgdelta::DeltaByteSource::Create(std::move(Record), std::move(Content), E);
+        if (!D) { Err = "VGDELTA: " + (E.empty() ? std::string("the record is no .vgdelta") : E); return nullptr; }
+        return D;
+    }
     auto S = std::make_shared<Coded>();
     S->P = &P; S->content = std::move(Content); S->record = std::move(Record); S->sides = std::move(Sides);
     S->rc = Reader(*S->content); S->rr = Reader(*S->record);

@@ -41,8 +41,6 @@ set(VGFS_CORE_SRC
     src/ziplayer.cpp
     src/overlay.cpp
     src/vfsops.cpp
-    src/vgdelta.cpp
-    src/memlimit.cpp
     src/deflatelayer.cpp
     src/coding.cpp
     src/codingtext.cpp
@@ -95,6 +93,18 @@ set_source_files_properties(src/plugins/flacxenc.c src/plugins/flacxdec.c src/pl
 if(VGFS_SANITIZE)
     target_compile_options(vgfs_plugins PRIVATE -fsanitize=address,undefined -fno-omit-frame-pointer)
     target_link_options(vgfs_plugins PUBLIC -fsanitize=address,undefined)
+endif()
+
+# gen 9's .vgdelta applier (and the memory limits it keeps) with VGDELTA 1, the plugin that keeps an opaque delta as a
+# coded line (src/vgdeltaplugin.cpp): C++ over libzstd, host code the plugin registry (vgplugins.c) names, so the plugins
+# link it; vgfs_core gets it through them.
+add_library(vgfs_vgdelta STATIC src/vgdelta.cpp src/memlimit.cpp src/vgdeltaplugin.cpp)
+set_target_properties(vgfs_vgdelta PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF POSITION_INDEPENDENT_CODE ON)
+target_include_directories(vgfs_vgdelta PUBLIC src)
+target_compile_options(vgfs_vgdelta PRIVATE ${VGFS_WARNINGS} $<$<BOOL:${VGFS_WERROR}>:-Werror>)
+target_link_libraries(vgfs_plugins PUBLIC vgfs_vgdelta)
+if(VGFS_SANITIZE)
+    target_compile_options(vgfs_vgdelta PRIVATE -fsanitize=address,undefined -fno-omit-frame-pointer)
 endif()
 
 add_library(vgfs_core STATIC ${VGFS_CORE_SRC})
@@ -150,6 +160,7 @@ if(WIN32)
     pkg_check_modules(LIBZIP  REQUIRED IMPORTED_TARGET libzip)
     pkg_check_modules(LIBZSTD REQUIRED IMPORTED_TARGET libzstd)
     target_link_libraries(vgfs_core  PUBLIC PkgConfig::LIBZIP PkgConfig::LIBZSTD)
+    target_link_libraries(vgfs_vgdelta PUBLIC PkgConfig::LIBZSTD)
 else()
     find_package(PkgConfig REQUIRED)
     pkg_check_modules(FUSE3  REQUIRED IMPORTED_TARGET fuse3)
@@ -159,6 +170,7 @@ else()
     target_compile_definitions(vidyagodfs PRIVATE FUSE_USE_VERSION=31 _FILE_OFFSET_BITS=64)
     target_link_libraries(vidyagodfs PRIVATE PkgConfig::FUSE3)
     target_link_libraries(vgfs_core  PUBLIC PkgConfig::LIBZIP PkgConfig::LIBZSTD)
+    target_link_libraries(vgfs_vgdelta PUBLIC PkgConfig::LIBZSTD)
 endif()
 
 # ---- unit tests (unmounted: real temp-dir fixtures + in-test zips, drive VfsState/Resolve/VfsOps) ----
@@ -199,7 +211,7 @@ if(VGFS_BUILD_TESTS)
         add_executable(vgfs_ptest_${N} ${T})
         set_target_properties(vgfs_ptest_${N} PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON)
         target_include_directories(vgfs_ptest_${N} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/test/plugins)
-        if(N STREQUAL "zstd")   # it makes test frames of other settings (and trains a dictionary) with the system's libzstd
+        if(N STREQUAL "zstd" OR N STREQUAL "vgdelta")   # zstd: test frames of other settings (and a dictionary); vgdelta: .vgdelta files written by hand
             target_link_libraries(vgfs_ptest_${N} PRIVATE PkgConfig::LIBZSTD)
         endif()
         if(N STREQUAL "xz")   # it makes .xz files with the system's liblzma
