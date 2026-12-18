@@ -63,7 +63,6 @@ extern const vg_plugin vg_plugin_dcx;
 extern const vg_plugin vg_plugin_nbstore;
 extern const vg_plugin vg_plugin_nca;
 extern const vg_plugin vg_plugin_pfs0;
-extern const vg_plugin vg_plugin_png;
 extern const vg_plugin vg_plugin_psarc;
 extern const vg_plugin vg_plugin_rarc;
 extern const vg_plugin vg_plugin_rcf;
@@ -242,7 +241,6 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_ozlb,
     &vg_plugin_ozlb2,
     &vg_plugin_pfs0,
-    &vg_plugin_png,
     &vg_plugin_psarc,
     &vg_plugin_rarc,
     &vg_plugin_razip,
