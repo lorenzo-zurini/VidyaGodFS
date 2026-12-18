@@ -117,6 +117,7 @@ extern const vg_plugin vg_plugin_zip4;
 extern const vg_plugin vg_plugin_zipseq;
 extern const vg_plugin vg_plugin_zstd;
 extern const vg_plugin vg_plugin_zstddict;
+extern const vg_plugin vg_plugin_bars;
 extern const vg_plugin vg_plugin_bfres;
 extern const vg_plugin vg_plugin_bntx;
 extern const vg_plugin vg_plugin_blk;
@@ -166,6 +167,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_arcl,
     &vg_plugin_arenabsa,
     &vg_plugin_arxpak,
+    &vg_plugin_bars,
     &vg_plugin_bfres,
     &vg_plugin_bfres2,
     &vg_plugin_bifc,
