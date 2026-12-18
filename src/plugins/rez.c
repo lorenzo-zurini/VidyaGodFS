@@ -144,6 +144,9 @@ static int dir(walk *w, uint64_t at, uint64_t size, size_t pre, size_t pn, int d
             memcpy(w->names + np + pn, d + p, L);
             if (el) { w->names[np + pn + L] = '.'; memcpy(w->names + np + pn + L + 1, ext, el); }
             w->nn += need;
+            /* a grown array's new entries are not zero: every field set (12-18: kind and link left as the allocator
+               left them listed resources as links to garbage, Shogo's SOUND.REZ crashed the host) */
+            memset(&w->e[w->n], 0, sizeof w->e[w->n]);
             /* names move when the pool grows: keep offsets now, pointers at the end */
             w->e[w->n].name = (const unsigned char *)(uintptr_t)np;
             w->e[w->n].name_n = need;

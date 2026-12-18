@@ -1,11 +1,14 @@
 /* test_rez.c - the REZ plugin, version 1 (listed only): a REZ file made here (RezMgr's head, nested directories, an
  * old copy of a directory left behind, resources with keys and descriptions, a type of no characters) lists every
  * resource at its bytes as "DIR/SUB/NAME.EXT"; duplicates ~2; a resource outside the file, a directory loop and a
- * directory cut short are refused; what is not a REZ file is not recognised; damaged ones never crash.
+ * directory cut short are refused; what is not a REZ file is not recognised; damaged ones never crash. With the
+ * allocator filling new memory with junk (M_PERTURB), a directory of 600 resources lists 600 files, every one a file.
  *
  * Extra arguments are real REZ files to list too (read only).
  */
 #include "psimple.h"
+
+#include <malloc.h>
 
 static const vg_plugin *P;
 
@@ -156,6 +159,29 @@ static void real_rez(const char *path)
     free(a);
 }
 
+/* 600 resources in one directory: the entry array grows past its first 256 (realloc), and every entry is a file */
+static void case_grown(void)
+{
+    const size_t D = 0xA8, N = 600, LEN = 10;
+    char nm[16];
+    size_t dir_n = 0;
+    for (size_t i = 0; i < N; ++i) { snprintf(nm, sizeof nm, "R%04zu", i); dir_n += dsize_res(nm, "", 0); }
+    const size_t root_at = D + N * LEN;
+    ptest_buf b;
+    memset(&b, 0, sizeof b);
+    head(&b, (uint32_t)root_at, (uint32_t)dir_n);
+    for (size_t i = 0; i < N * LEN; ++i) b_u8(&b, (unsigned)(i * 7));
+    for (size_t i = 0; i < N; ++i) { snprintf(nm, sizeof nm, "R%04zu", i); rent(&b, (uint32_t)(D + i * LEN), (uint32_t)LEN, "WAV", nm, "", 0); }
+    listing L;
+    char err[256] = "";
+    CHECK(ps_list(P, b.p, b.n, &L, err) == VG_OK);
+    size_t files = 0;
+    for (size_t i = 0; i < L.n; ++i) if (L.m[i].kind == VG_FILE && L.m[i].size == LEN) ++files;
+    CHECK(L.n == N && files == N);
+    ps_free_listing(&L);
+    free(b.p);
+}
+
 int main(int argc, char **argv)
 {
     P = vg_plugin_find("REZ", 1);
@@ -164,6 +190,9 @@ int main(int argc, char **argv)
     CHECK(P->nsides == 0 && !P->decode && !P->encoder_open);
     fprintf(stderr, "a REZ file\n");
     case_rez();
+    mallopt(M_PERTURB, 0x5A);                  /* new memory is junk, not zeros: a field left unset shows */
+    case_grown();
+    mallopt(M_PERTURB, 0);
     for (int i = 1; i < argc; ++i) real_rez(argv[i]);
     return PTEST_DONE();
 }

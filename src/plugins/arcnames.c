@@ -183,6 +183,13 @@ int vgarc_emit(const vgarc_entry *e, size_t n, unsigned flags, uint32_t where, c
 {
     const int flat = (flags & VGARC_FLAT) != 0;
     if (n > VG_MAX_MEMBERS) { seterr(err, errlen, "%s: more than %u files", who, VG_MAX_MEMBERS); return VG_ERR; }
+    /* every entry a file, a folder or a link with a target: a plugin that left a field as the allocator left it is
+       refused here, never followed (12-18: REZ listed resources as links to garbage and crashed the host) */
+    for (size_t i = 0; i < n; ++i)
+        if (e[i].kind > VG_LINK || (e[i].kind == VG_LINK && !e[i].link)) {
+            seterr(err, errlen, "%s: entry %zu is neither a file, a folder nor a link with a target (kind %u)", who, i, (unsigned)e[i].kind);
+            return VG_ERR;
+        }
     int rc = VG_ERR;
     pool P = { 0 };
     htab taken = { 0 }, dups = { 0 };
