@@ -704,12 +704,12 @@ std::shared_ptr<ByteSource> SeekableZstdSource(std::shared_ptr<ByteSource> Z, st
     std::vector<uint8_t> T((size_t)Frames * 8);
     if (!Z->preadAll(T.data(), T.size(), TableAt)) { Err = "a seek table that does not read"; return nullptr; }
     auto S = std::make_shared<SeekSource>();
-    const uint64_t Bound = ZSTD_compressBound(kZstdFrame);
+    const uint64_t Bound = ZSTD_compressBound(kZstdFrameMax);
     uint64_t c = 0, d = 0;
     for (uint32_t k = 0; k < Frames; ++k) {
         S->cOff.push_back(c); S->dOff.push_back(d);
         const uint32_t cl = Rd(&T[k * 8]), dl = Rd(&T[k * 8 + 4]);
-        if (dl == 0 || dl > kZstdFrame || cl == 0 || cl > Bound) { Err = "a seekable frame over its size"; return nullptr; }
+        if (dl == 0 || dl > kZstdFrameMax || cl == 0 || cl > Bound) { Err = "a seekable frame over its size"; return nullptr; }
         c += cl; d += dl;
     }
     if (c != TableAt - 8) { Err = "a seek table that does not cover its frames"; return nullptr; }
