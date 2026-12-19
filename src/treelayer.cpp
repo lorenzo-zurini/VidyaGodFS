@@ -215,7 +215,7 @@ private:
     std::list<std::pair<uint64_t, std::shared_ptr<const std::vector<uint8_t>>>> order;
     std::unordered_map<uint64_t, std::list<std::pair<uint64_t, std::shared_ptr<const std::vector<uint8_t>>>>::iterator> at;
 };
-Lru &FrameCache() { static Lru L(64ull << 20); return L; }
+Lru &FrameCache() { static Lru L(1ull << 30); return L; }   // (gen 10: a patch frame reads its base stretch, which may be a patch too: the frames of a chain must stay)
 Lru &PatchCache() { static Lru L(256ull << 20); return L; }
 uint64_t NewId() { static std::atomic<uint64_t> N{ 1 }; return N++; }
 
