@@ -8319,7 +8319,7 @@ TEST(a_trees_added_bytes_read_in_frames) {
     std::string Z = vgtree::SeekableZstd(Bin.data(), Bin.size(), err);
     std::string Z2 = Z; Z2[Z2.size() - 9] = 9;                                                   // nine frames said, three there
     CHECK(!vgtree::SeekableZstdSource(std::make_shared<MemByteSource>(std::vector<uint8_t>(Z2.begin(), Z2.end())), err));
-    std::string Z3 = Z; Z3[Z3.size() - 9 - 24 + 4] = (char)0xFF; Z3[Z3.size() - 9 - 24 + 5] = (char)0xFF; Z3[Z3.size() - 9 - 24 + 6] = (char)0x7F;   // a frame of 8 MiB said
+    std::string Z3 = Z; Z3[Z3.size() - 9 - 24 + 4] = (char)0xFF; Z3[Z3.size() - 9 - 24 + 5] = (char)0xFF; Z3[Z3.size() - 9 - 24 + 6] = (char)0xFF;   // a frame of 16 MiB said (over kZstdFrameMax)
     CHECK(!vgtree::SeekableZstdSource(std::make_shared<MemByteSource>(std::vector<uint8_t>(Z3.begin(), Z3.end())), err));
     // an add of another size than its table: its reads fail
     vgtree::Table T2 = T; T2.entries[0].size = Bin.size() - 1;

@@ -114,6 +114,13 @@ bool PatchInfo(const std::string &Patch, std::string &OldName, std::string &NewN
 bool SeekableZstdTo(const uint8_t *P, size_t N, const std::function<bool(const void *, size_t)> &Sink, std::string &Err);
 std::string SeekableZstd(const uint8_t *P, size_t N, std::string &Err);
 std::shared_ptr<ByteSource> SeekableZstdSource(std::shared_ptr<ByteSource> Compressed, std::string &Err);
+// A seekable zpatch (gen 10, spec 26): zstd frames, each compressed with a stretch of the base as its prefix, then a seek
+// table in a skippable frame: per frame its compressed and decompressed sizes and the base stretch (start, length), u32
+// u32 u64 u64 little-endian; then the frame count (u32), a zero byte and kSeekZPatchMagic. A read decodes only the frames
+// it touches, each with its stretch of the base. IsSeekZPatch: whether a patch member ends in that table.
+constexpr uint32_t kSeekZPatchMagic = 0x8F92EAB3;
+bool IsSeekZPatch(const ByteSource &Patch);
+std::shared_ptr<ByteSource> SeekZPatchSource(std::shared_ptr<ByteSource> Base, std::shared_ptr<ByteSource> Patch, uint64_t Size, std::string &Err);
 
 } // namespace vgtree
 

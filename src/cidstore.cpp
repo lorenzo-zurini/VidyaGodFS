@@ -442,6 +442,7 @@ std::shared_ptr<ByteSource> Store::make(const std::string &Cid, std::string &Err
             B = std::make_shared<ConcatByteSource>(Parts);
         }
         auto M = member(X.file, X.member, Err); if (!M) return nullptr;
+        if (vgtree::IsSeekZPatch(*M)) return vgtree::SeekZPatchSource(std::move(B), std::move(M), X.size, Err);   // (gen 10: frame by frame)
         if (B->size() > kZPatchBaseMax) { Err = "a zpatch over a base of more than 2 GiB (zstd's window)"; return nullptr; }
         if (M->size() > ZSTD_compressBound(static_cast<size_t>(X.size))) { Err = "a zpatch member bigger than its file could need"; return nullptr; }
         {   //its frame's header reads, and a size it states is the file's (a wrong line refused before it is ever decoded);

@@ -691,6 +691,86 @@ std::string SeekableZstd(const uint8_t *P, size_t N, std::string &Err) {
     return O;
 }
 
+struct SeekZPatch : ByteSource {
+    std::shared_ptr<ByteSource> base, z;
+    std::vector<uint64_t> cOff, dOff, bAt, bLen;
+    const uint64_t id = NewId();
+    std::atomic<bool> told{ false };
+    std::shared_ptr<const std::vector<uint8_t>> frame(size_t k) {
+        const uint64_t K = (id << 24) | k;
+        if (auto F = FrameCache().get(K)) return F;
+        std::vector<uint8_t> C((size_t)(cOff[k + 1] - cOff[k])), B((size_t)bLen[k]);
+        auto D = std::make_shared<std::vector<uint8_t>>((size_t)(dOff[k + 1] - dOff[k]));
+        const bool Read = z->preadAll(C.data(), C.size(), cOff[k]) && (B.empty() || base->preadAll(B.data(), B.size(), bAt[k]));
+        size_t R = 0;
+        if (Read) {
+            ZSTD_DCtx *Dx = ZSTD_createDCtx();
+            R = !Dx ? (size_t)-1 : ZSTD_isError(ZSTD_DCtx_setParameter(Dx, ZSTD_d_windowLogMax, 31)) || ZSTD_isError(ZSTD_DCtx_refPrefix(Dx, B.data(), B.size()))
+                ? (size_t)-1 : ZSTD_decompressDCtx(Dx, D->data(), D->size(), C.data(), C.size());
+            if (Dx) ZSTD_freeDCtx(Dx);
+        }
+        if (!Read || ZSTD_isError(R) || R != D->size()) {
+            if (!told.exchange(true)) std::fprintf(stderr, "vidyagodfs: a patched file does not read (frame %zu: %s)\n", k, Read ? "not its zstd" : "a short read");
+            return nullptr;
+        }
+        FrameCache().put(K, D);
+        return D;
+    }
+    ssize_t pread(void *buf, size_t n, uint64_t off) override {
+        size_t done = 0;
+        while (done < n && off + done < dOff.back()) {
+            const uint64_t pos = off + done;
+            const size_t k = (size_t)(std::upper_bound(dOff.begin(), dOff.end(), pos) - dOff.begin()) - 1;
+            const auto F = frame(k);
+            if (!F) return done ? (ssize_t)done : -EIO;
+            const size_t in = (size_t)(pos - dOff[k]), take = std::min(n - done, F->size() - in);
+            std::memcpy((uint8_t *)buf + done, F->data() + in, take);
+            done += take;
+        }
+        return (ssize_t)done;
+    }
+    uint64_t size() const override { return dOff.back(); }
+};
+
+bool IsSeekZPatch(const ByteSource &P) {
+    uint8_t F[9];
+    if (P.size() < 17 || !const_cast<ByteSource &>(P).preadAll(F, 9, P.size() - 9)) return false;
+    return ((uint32_t)F[5] | ((uint32_t)F[6] << 8) | ((uint32_t)F[7] << 16) | ((uint32_t)F[8] << 24)) == kSeekZPatchMagic && F[4] == 0;
+}
+
+std::shared_ptr<ByteSource> SeekZPatchSource(std::shared_ptr<ByteSource> Base, std::shared_ptr<ByteSource> Z, uint64_t Size, std::string &Err) {
+    const uint64_t N = Z->size();
+    uint8_t F[9];
+    if (N < 17 || !Z->preadAll(F, 9, N - 9)) { Err = "not a seekable zpatch"; return nullptr; }
+    const auto Rd = [](const uint8_t *p) { return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24); };
+    const auto Rd8 = [&](const uint8_t *p) { return (uint64_t)Rd(p) | ((uint64_t)Rd(p + 4) << 32); };
+    const uint32_t Frames = Rd(F), Magic = Rd(F + 5);
+    if (Magic != kSeekZPatchMagic || F[4] != 0 || Frames == 0 || Frames > (1u << 24) || (uint64_t)Frames * 24 + 17 > N) { Err = "not a seekable zpatch (its seek table)"; return nullptr; }
+    const uint64_t TableAt = N - 9 - (uint64_t)Frames * 24;
+    uint8_t H[8];
+    if (!Z->preadAll(H, 8, TableAt - 8) || Rd(H) != kSkippable || Rd(H + 4) != Frames * 24 + 9) { Err = "not a seekable zpatch (its skippable frame)"; return nullptr; }
+    std::vector<uint8_t> T((size_t)Frames * 24);
+    if (!Z->preadAll(T.data(), T.size(), TableAt)) { Err = "a seek table that does not read"; return nullptr; }
+    auto S = std::make_shared<SeekZPatch>();
+    const uint64_t Bound = ZSTD_compressBound(kZstdFrameMax);
+    uint64_t c = 0, d = 0;
+    for (uint32_t k = 0; k < Frames; ++k) {
+        S->cOff.push_back(c); S->dOff.push_back(d);
+        const uint8_t *E = &T[(size_t)k * 24];
+        const uint32_t cl = Rd(E), dl = Rd(E + 4);
+        const uint64_t ba = Rd8(E + 8), bl = Rd8(E + 16);
+        if (dl == 0 || dl > kZstdFrameMax || cl == 0 || cl > Bound) { Err = "a seekable zpatch frame over its size"; return nullptr; }
+        if (ba > Base->size() || bl > Base->size() - ba || bl > (1ull << 30)) { Err = "a seekable zpatch frame's base stretch outside its base"; return nullptr; }
+        S->bAt.push_back(ba); S->bLen.push_back(bl);
+        c += cl; d += dl;
+    }
+    if (c != TableAt - 8) { Err = "a seek table that does not cover its frames"; return nullptr; }
+    if (d != Size) { Err = "a seekable zpatch of another size than its file's"; return nullptr; }
+    S->cOff.push_back(c); S->dOff.push_back(d);
+    S->base = std::move(Base); S->z = std::move(Z);
+    return S;
+}
+
 std::shared_ptr<ByteSource> SeekableZstdSource(std::shared_ptr<ByteSource> Z, std::string &Err) {
     const uint64_t N = Z->size();
     uint8_t F[9];
