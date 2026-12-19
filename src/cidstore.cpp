@@ -96,12 +96,13 @@ bool ParseRecipe(const json &J, Recipe &O, std::string &Err)
         return true;
     }
     if (K == "coded") {
-        O.kind = Recipe::Coded; O.plugin = Str(J, "plugin");
+        O.kind = Recipe::Coded; O.plugin = Str(J, "plugin"); O.rec = Str(J, "rec");
+        if (!O.rec.empty() && !O.member.empty()) { Err = "a coded file names its record as a member and as a CID"; return false; }
         uint64_t V = 0; U64(J, "version", V); O.version = static_cast<uint32_t>(V);
         if (O.plugin != "vmdesc" || O.version != 1)
         {   //a native plugin (src/plugins): built into this build, or the recipe is not this build's to make
             if (!plugins::Find(O.plugin, O.version)) { Err = "a coded file by plugin " + O.plugin + " " + std::to_string(V) + ", which this build does not have"; return false; }
-            if (O.src.empty() || O.file.empty() || O.member.empty()) { Err = "a coded file without its content, tree or record"; return false; }
+            if (O.src.empty() || O.file.empty() || (O.member.empty() && O.rec.empty())) { Err = "a coded file without its content, tree or record"; return false; }
             if (J.contains("sides") && J["sides"].is_array()) for (const auto &S : J["sides"]) if (S.is_string()) O.sides.push_back(S.get<std::string>());
             if (O.sides.size() != plugins::Find(O.plugin, O.version)->nsides) { Err = "a coded file by " + O.plugin + " names " + std::to_string(O.sides.size()) + " side input(s); it reads " + std::to_string(plugins::Find(O.plugin, O.version)->nsides); return false; }
             return true;
@@ -109,7 +110,7 @@ bool ParseRecipe(const json &J, Recipe &O, std::string &Err)
         if (J.contains("description")) O.description = J["description"].is_string() ? J["description"].get<std::string>() : J["description"].dump();
         else if (J.contains("desc") && J["desc"].is_string() && !J["desc"].get<std::string>().empty()) O.descMember = J["desc"].get<std::string>();
         else { Err = "a vmdesc coded file without its description"; return false; }
-        if (O.src.empty() || O.file.empty() || O.member.empty()) { Err = "a coded file without its content, tree or record"; return false; }
+        if (O.src.empty() || O.file.empty() || (O.member.empty() && O.rec.empty())) { Err = "a coded file without its content, tree or record"; return false; }
         if (J.contains("sides") && J["sides"].is_array()) for (const auto &S : J["sides"]) if (S.is_string()) O.sides.push_back(S.get<std::string>());
         return true;
     }
@@ -411,7 +412,7 @@ std::shared_ptr<ByteSource> Store::make(const std::string &Cid, std::string &Err
     }
     case Recipe::Coded: {
         auto C = get(X.src, Err); if (!C) return nullptr;
-        auto Rec = member(X.file, X.member, Err); if (!Rec) return nullptr;
+        auto Rec = X.rec.empty() ? member(X.file, X.member, Err) : get(X.rec, Err); if (!Rec) return nullptr;
         if (X.plugin != "vmdesc")                                       // a native plugin rebuilds it from content + record
         {
             const vg_plugin *P = plugins::Find(X.plugin, X.version);

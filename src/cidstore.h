@@ -37,6 +37,7 @@ struct Recipe {
     std::vector<std::string> sides;   // Coded, View: its side inputs, by CID
     std::string path;             // View: the member of the view's listing it is (its bytes as the view lays them out, written ones too)
     std::vector<std::string> srcs;    // View, ZPatch: several files joined in order (a disc's tracks; a file merged from parts), else src
+    std::string rec;              // Coded: its record as a file of its own, by CID (stored and patched like any file), else member
 };
 
 // One recipe from its JSON form (as the application writes it into a mount's listing):
