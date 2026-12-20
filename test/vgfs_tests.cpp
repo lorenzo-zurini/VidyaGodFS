@@ -10060,11 +10060,7 @@ TEST(a_listing_serves_a_zpatch_file_decoded_over_its_base) {
       std::ifstream Maps("/proc/self/maps"); std::string Line; bool Mapped = false;
       while (std::getline(Maps, Line)) if (Line.find(t.str("scratch") + "/zpatch-") != std::string::npos && Line.find("(deleted)") != std::string::npos) Mapped = true;
       CHECK(Mapped);                                                    // (its bytes: a deleted scratch file, mapped)
-      {   // (unlinked as soon as it was made; a flat folder is decision 26's kept versions, not this file)
-          bool Left = false;
-          for (const auto &E : std::filesystem::directory_iterator(t / "scratch")) if (E.path().filename() != "flat") Left = true;
-          CHECK(!Left);
-      }
+      CHECK(std::filesystem::is_empty(t / "scratch"));                  // (unlinked as soon as it was made)
       //decoded with no window of the decoder's own: in a child whose private writable memory may grow by only 32 MiB
       //(RLIMIT_DATA; a shared mapping of the scratch file is not counted, a malloc'd window of the file's size is)
       { const pid_t Pid = fork();

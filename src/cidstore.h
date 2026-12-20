@@ -65,23 +65,17 @@ public:
     // hands a mount, once, when it first chooses it.)
     static constexpr int kMaxDepth = 16384;  // (a long build history's chain, two or three levels a version on its first
                                              // read: a thousand Minecraft versions; each level a few hundred bytes of stack)
-    // DECISION 26 (PLAN_REBUILD 4d): a file made by a zpatch over several joined bases (a version's stream over its
-    // parent's anchor) is written flat, once, to <scratch>/flat/<CID>, and read flat from then on, in this run and later
-    // ones: reading a version walks down to the nearest one held flat and flattens each step on the way back. Up to
-    // kFlatDisk bytes are kept, the least recently used dropped first.
-    static constexpr uint64_t kFlatDisk = 64ull << 30;
     // zpatch: streamed into an unlinked scratch file on the SSD (VIDYAGODFS_SCRATCH, else ~/.cache/vidyagodfs) and
     // mapped, never held in memory; its base at most zstd's 2 GiB window; up to kZDisk bytes of decoded files kept in all
     // (the least recently read let go first, decoded again when read again)
     static constexpr uint64_t kZPatchBaseMax = 2ull << 30, kZDisk = 32ull << 30;
     std::shared_ptr<ByteSource> get(const std::string &Cid, std::string &Err);
-    static void TrimFlat();
     // How many stored pieces a composed file reads (DECISION 27: a chain composed to its leaves; 0: not composed)
     size_t PartsOf(const std::string &Cid, std::string &Err);
     size_t recipes() const { return R.size(); }
     // (the application's cache, checking recipes one by one) a recipe given, or taken back with what was made of it
     void put(const std::string &Cid, Recipe X) { std::lock_guard<std::recursive_mutex> G(mu); R[Cid] = std::move(X); made.erase(Cid); }
-    // (a recipe found not to make its CID: forgotten, and its flat copy deleted, so it is never read flat again)
+    // (a recipe found not to make its CID: forgotten)
     void drop(const std::string &Cid);
     void forget() { std::lock_guard<std::recursive_mutex> G(mu); made.clear(); zips.clear(); descs.clear(); views.clear(); zcache.reset(); }   // (its files closed; made again when asked)
     struct ZCache;                                      // the decoded zpatch files, bounded, by recipe (shared with the sources made)
