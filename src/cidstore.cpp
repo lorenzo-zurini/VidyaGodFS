@@ -17,6 +17,8 @@
 #include <list>
 #include <fcntl.h>
 #include <filesystem>
+#include <fstream>
+#include <tuple>
 #include <cstdlib>
 #ifndef _WIN32
 #include <sys/mman.h>
@@ -347,13 +349,82 @@ std::shared_ptr<ByteSource> Store::get(const std::string &Cid, std::string &Err)
     std::lock_guard<std::recursive_mutex> G(mu);
     if (auto It = made.find(Cid); It != made.end()) return It->second;
     if (making.count(Cid)) { Err = "the recipes of " + Cid + " go round in a ring"; return nullptr; }
+    const auto Rx = R.find(Cid);
+    const bool Flattens = Rx != R.end() && Rx->second.kind == Recipe::ZPatch && Rx->second.srcs.size() > 1;
+    const std::string FlatPath = Flattens ? ScratchDir() + "/flat/" + Cid : std::string();
+    if (Flattens)
+    {   // held flat already (decision 26): a plain read
+        std::string E2;
+        if (auto F = OpenFile(FlatPath, E2); F && F->size() == Rx->second.size)
+        {
+            std::error_code Et;
+            std::filesystem::last_write_time(FlatPath, std::filesystem::file_time_type::clock::now(), Et);   // (its use, for the oldest-first drop)
+            made[Cid] = F;
+            return F;
+        }
+    }
     if (making.size() >= static_cast<size_t>(kMaxDepth)) { Err = Cid + " is made through more than " + std::to_string(kMaxDepth) + " recipes"; return nullptr; }
     making.insert(Cid);
     auto S = make(Cid, Err);
     making.erase(Cid);
     if (S && S->size() != R.at(Cid).size) { Err = Cid + " is made " + std::to_string(S->size()) + " bytes, its recipe says " + std::to_string(R.at(Cid).size); S = nullptr; }
+    if (S && Flattens)
+    {   // written flat once: a temporary name, renamed when whole (a run cut short leaves nothing half made)
+        std::error_code Ec;
+        std::filesystem::create_directories(ScratchDir() + "/flat", Ec);
+        static std::atomic<uint64_t> Seq{ 0 };
+        const std::string Tmp = FlatPath + ".tmp." + std::to_string(++Seq) + "." + std::to_string(reinterpret_cast<uintptr_t>(this));
+        bool Ok;
+        {
+            std::ofstream O(Tmp, std::ios::binary | std::ios::trunc);
+            Ok = static_cast<bool>(O);
+            std::vector<char> Buf(8u << 20);
+            for (uint64_t At = 0; Ok && At < S->size();)
+            {
+                const size_t N = static_cast<size_t>(std::min<uint64_t>(Buf.size(), S->size() - At));
+                if (!S->preadAll(Buf.data(), N, At) || !O.write(Buf.data(), static_cast<std::streamsize>(N))) { Ok = false; break; }
+                At += N;
+            }
+            if (Ok) { O.close(); Ok = !O.fail(); }
+        }
+        std::error_code Er;
+        if (Ok) std::filesystem::rename(Tmp, FlatPath, Er);
+        if (Ok && !Er)
+        {
+            std::string E2;
+            if (auto F = OpenFile(FlatPath, E2)) S = F;
+            TrimFlat();
+        }
+        else std::filesystem::remove(Tmp, Er);
+    }
     if (S) made[Cid] = S;
     return S;
+}
+
+void Store::drop(const std::string &Cid)
+{
+    std::lock_guard<std::recursive_mutex> G(mu);
+    R.erase(Cid);
+    made.erase(Cid);
+    std::error_code Ec;
+    std::filesystem::remove(ScratchDir() + "/flat/" + Cid, Ec);
+}
+
+void Store::TrimFlat()
+{   // past kFlatDisk, the least recently used flat files go (a version read again is made again from its nearest)
+    std::error_code Ec;
+    std::vector<std::tuple<std::filesystem::file_time_type, uint64_t, std::string>> Fs;
+    uint64_t Total = 0;
+    for (const auto &E : std::filesystem::directory_iterator(ScratchDir() + "/flat", Ec))
+    {
+        if (!E.is_regular_file(Ec) || E.path().filename().string().find(".tmp.") != std::string::npos) continue;
+        const uint64_t N = E.file_size(Ec);
+        Total += N;
+        Fs.emplace_back(E.last_write_time(Ec), N, E.path().string());
+    }
+    if (Total <= kFlatDisk) return;
+    std::sort(Fs.begin(), Fs.end());
+    for (const auto &[T, N, P] : Fs) { if (Total <= kFlatDisk) break; std::filesystem::remove(P, Ec); Total -= N; }
 }
 
 std::shared_ptr<ByteSource> Store::make(const std::string &Cid, std::string &Err)
