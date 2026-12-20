@@ -21,7 +21,7 @@ namespace cidstore {
 struct Piece { enum Kind : uint8_t { Src, New, Zero }; Kind kind = Src; std::string cid; uint64_t a = 0, b = 0, n = 0; };
 
 struct Recipe {
-    enum Kind : uint8_t { Plain, ZipMember, New, Range, Pieces, Patch, Coded, View, ZPatch };
+    enum Kind : uint8_t { Plain, ZipMember, New, Range, Pieces, Patch, Coded, View, ZPatch, Join };
     Kind kind = Plain;
     uint64_t size = 0;
     std::string file;             // Plain: the file. New/Pieces/Patch/Coded: the .vgtz holding the line's members
@@ -76,6 +76,8 @@ public:
     static constexpr uint64_t kZPatchBaseMax = 2ull << 30, kZDisk = 32ull << 30;
     std::shared_ptr<ByteSource> get(const std::string &Cid, std::string &Err);
     static void TrimFlat();
+    // How many stored pieces a composed file reads (DECISION 27: a chain composed to its leaves; 0: not composed)
+    size_t PartsOf(const std::string &Cid, std::string &Err);
     size_t recipes() const { return R.size(); }
     // (the application's cache, checking recipes one by one) a recipe given, or taken back with what was made of it
     void put(const std::string &Cid, Recipe X) { std::lock_guard<std::recursive_mutex> G(mu); R[Cid] = std::move(X); made.erase(Cid); }

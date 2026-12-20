@@ -78,6 +78,12 @@ bool ParseRecipe(const json &J, Recipe &O, std::string &Err)
 
         return true;
     }
+    if (K == "join") {   // a node's anchor (DECISION 27): its files' CIDs in order, joined
+        O.kind = Recipe::Join;
+        if (!J.contains("srcs") || !J["srcs"].is_array() || J["srcs"].empty()) { Err = "a join without its sources"; return false; }
+        for (const auto &S : J["srcs"]) { if (!S.is_string() || S.get<std::string>().empty()) { Err = "a join's sources are CIDs"; return false; } O.srcs.push_back(S.get<std::string>()); }
+        return true;
+    }
     if (K == "pieces") {
         O.kind = Recipe::Pieces; O.add = Str(J, "add");
         if (!J.contains("pieces") || !J["pieces"].is_array()) { Err = "pieces without their list"; return false; }
@@ -427,6 +433,77 @@ void Store::TrimFlat()
     for (const auto &[T, N, P] : Fs) { if (Total <= kFlatDisk) break; std::filesystem::remove(P, Ec); Total -= N; }
 }
 
+namespace {
+//A file made of parts of other files (pieces, a range, a join of an anchor), composed down to the files that really hold
+//bytes (DECISION 27, PLAN_REBUILD 4d): a part whose source is itself composed, a slice or a join is replaced by that
+//source's own parts for the bytes it covers, so a file a thousand versions deep is one list of leaves. A read is a binary
+//search and the leaves' reads: depth costs nothing.
+struct Composed : ByteSource {
+    struct Part { std::shared_ptr<ByteSource> leaf; uint64_t at = 0, len = 0, out = 0; };
+    std::vector<Part> parts;
+    uint64_t total = 0;
+    void push(const std::shared_ptr<ByteSource> &L, uint64_t At, uint64_t N) {
+        if (!N) return;
+        if (!parts.empty() && parts.back().leaf == L && parts.back().at + parts.back().len == At) { parts.back().len += N; total += N; return; }
+        parts.push_back({ L, At, N, total });
+        total += N;
+    }
+    void add(const std::shared_ptr<ByteSource> &S, uint64_t A, uint64_t N) {
+        if (!N) return;
+        if (auto *F = dynamic_cast<Composed *>(S.get())) {
+            size_t K = static_cast<size_t>(std::upper_bound(F->parts.begin(), F->parts.end(), A, [](uint64_t V, const Part &P) { return V < P.out; }) - F->parts.begin());
+            if (K) --K;
+            while (N && K < F->parts.size()) {
+                const Part &P = F->parts[K];
+                const uint64_t In = A - P.out, Take = std::min<uint64_t>(N, P.len - In);
+                push(P.leaf, P.at + In, Take);
+                A += Take; N -= Take; ++K;
+            }
+            return;
+        }
+        if (auto *Sl = dynamic_cast<SliceByteSource *>(S.get())) { add(Sl->src, Sl->off + A, N); return; }
+        if (auto *Cc = dynamic_cast<ConcatByteSource *>(S.get())) {
+            size_t K = static_cast<size_t>(std::upper_bound(Cc->parts.begin(), Cc->parts.end(), A, [](uint64_t V, const ConcatByteSource::Part &P) { return V < P.start; }) - Cc->parts.begin());
+            if (K) --K;
+            while (N && K < Cc->parts.size()) {
+                const auto &P = Cc->parts[K];
+                if (A < P.start || A >= P.start + P.len) { ++K; continue; }
+                const uint64_t In = A - P.start, Take = std::min<uint64_t>(N, P.len - In);
+                add(P.src, In, Take);
+                A += Take; N -= Take; ++K;
+            }
+            return;
+        }
+        push(S, A, N);
+    }
+    ssize_t pread(void *buf, size_t n, uint64_t off) override {
+        if (off >= total) return 0;
+        size_t done = 0;
+        size_t K = static_cast<size_t>(std::upper_bound(parts.begin(), parts.end(), off, [](uint64_t V, const Part &P) { return V < P.out; }) - parts.begin());
+        if (K) --K;
+        while (done < n && K < parts.size() && off + done < total) {
+            const Part &P = parts[K];
+            const uint64_t In = off + done - P.out;
+            if (In >= P.len) { ++K; continue; }
+            const size_t Want = static_cast<size_t>(std::min<uint64_t>(n - done, P.len - In));
+            const ssize_t R = P.leaf->pread(static_cast<uint8_t *>(buf) + done, Want, P.at + In);
+            if (R <= 0) return done ? static_cast<ssize_t>(done) : R;
+            done += static_cast<size_t>(R);
+            if (static_cast<size_t>(R) < Want) break;
+        }
+        return static_cast<ssize_t>(done);
+    }
+    uint64_t size() const override { return total; }
+};
+} // namespace
+
+size_t Store::PartsOf(const std::string &Cid, std::string &Err)
+{
+    auto S = get(Cid, Err);
+    const auto *C = dynamic_cast<const Composed *>(S.get());
+    return C ? C->parts.size() : 0;
+}
+
 std::shared_ptr<ByteSource> Store::make(const std::string &Cid, std::string &Err)
 {
     const auto It = R.find(Cid);
@@ -452,25 +529,33 @@ std::shared_ptr<ByteSource> Store::make(const std::string &Cid, std::string &Err
     case Recipe::Range: {
         auto S = get(X.src, Err); if (!S) return nullptr;
         if (X.b > S->size()) { Err = "a range past the end of " + X.src; return nullptr; }
-        return std::make_shared<SliceByteSource>(S, X.a, X.b - X.a);
+        auto C = std::make_shared<Composed>();
+        C->add(S, X.a, X.b - X.a);
+        return C;
+    }
+    case Recipe::Join: {   // a node's anchor: its files one after another (kept lazy: a piece takes only what it covers)
+        std::vector<std::shared_ptr<ByteSource>> Parts;
+        for (const std::string &C2 : X.srcs) { auto S = get(C2, Err); if (!S) return nullptr; Parts.push_back(std::move(S)); }
+        return std::make_shared<ConcatByteSource>(Parts);
     }
     case Recipe::Pieces: {
         std::shared_ptr<ByteSource> Add;
         if (!X.add.empty()) { auto M = member(X.file, X.add, Err); if (!M) return nullptr; Add = vgtree::SeekableZstdSource(M, Err); if (!Add) return nullptr; }
-        std::vector<std::shared_ptr<ByteSource>> Parts; uint64_t AddAt = 0;
+        auto C = std::make_shared<Composed>();
+        uint64_t AddAt = 0;
         for (const Piece &P : X.pieces) {
-            if (P.kind == Piece::Zero) Parts.push_back(std::make_shared<ZeroByteSource>(P.n));
+            if (P.kind == Piece::Zero) C->push(std::make_shared<ZeroByteSource>(P.n), 0, P.n);
             else if (P.kind == Piece::New) {
                 if (AddAt + P.n > Add->size()) { Err = "pieces read past their add member"; return nullptr; }
-                Parts.push_back(std::make_shared<SliceByteSource>(Add, AddAt, P.n)); AddAt += P.n;
+                C->add(Add, AddAt, P.n); AddAt += P.n;
             } else {
                 auto S = get(P.cid, Err); if (!S) return nullptr;
                 if (P.b > S->size()) { Err = "a piece past the end of " + P.cid; return nullptr; }
-                Parts.push_back(std::make_shared<SliceByteSource>(S, P.a, P.n));
+                C->add(S, P.a, P.n);
             }
         }
         if (Add && AddAt != Add->size()) { Err = "pieces that leave bytes of their add member unread"; return nullptr; }
-        return Parts.size() == 1 ? Parts[0] : std::make_shared<ConcatByteSource>(Parts);
+        return C;
     }
     case Recipe::Patch: {
         auto B = get(X.src, Err); if (!B) return nullptr;
