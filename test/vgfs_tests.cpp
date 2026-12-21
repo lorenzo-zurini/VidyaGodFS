@@ -12583,9 +12583,11 @@ TEST(stage2_archives_through_the_host) {
 
 // ==========================================================================
 // arc-wrappers (12-21): compression wrappers and containers through the host (their own tests: test/plugins/test_fr3.c,
-// test_yay0.c, ...). FR3: an OpenGOAL .fr3 (an 8-byte decoded size, then a zstd frame at level 1) lists "data", the
+// test_yay0.c, test_iostore.c, ...). FR3: an OpenGOAL .fr3 (an 8-byte decoded size, then a zstd frame at level 1) lists "data", the
 // decoded bytes, and is made again bit for bit. YAY0: a Yay0 file written here (literals, a short and a long match, the
-// last mask word cut short into the link table as Dolphin's fonts have it) likewise.
+// last mask word cut short into the link table as Dolphin's fonts have it) likewise. IOSTORE: a .ucas with its .utoc as
+// the side input lists its stored chunk (by its ID: no directory index), leaves its "Oodle" one unlisted, and is made
+// again bit for bit through the host's side inputs.
 // ==========================================================================
 TEST(arc_wrappers_through_the_host) {
     std::string Text;
@@ -12616,5 +12618,46 @@ TEST(arc_wrappers_through_the_host) {
         for (int I = 0; I < 40; ++I) D.push_back(D[D.size() - 6]);
         NxCoded X = NxRound("YAY0", 1, A);
         CHECK(X.Ok && X.C == D && X.Ms.size() == 1 && X.Ms[0].path == "data");
+    }
+    // ---- IOSTORE: a .ucas of one stored block and one "Oodle" one, its .utoc (version 8, no index) the side input
+    {
+        std::vector<uint8_t> Ucas(T.begin(), T.begin() + 3000), Toc;
+        Ucas.resize(3008, 0);                                   // (fill to 16)
+        for (int I = 0; I < 500; ++I) Ucas.push_back(uint8_t(I * 37 + 11));
+        auto L = [](std::vector<uint8_t> &B, uint64_t V, int N) { for (int I = 0; I < N; ++I) B.push_back(uint8_t(V >> (8 * I))); };
+        auto B40 = [](std::vector<uint8_t> &B, uint64_t V) { for (int I = 4; I >= 0; --I) B.push_back(uint8_t(V >> (8 * I))); };
+        const char *Magic = "-==--==--==--==-";
+        Toc.insert(Toc.end(), Magic, Magic + 16);
+        L(Toc, 8, 4); L(Toc, 144, 4); L(Toc, 2, 4); L(Toc, 2, 4); L(Toc, 12, 4); L(Toc, 1, 4); L(Toc, 32, 4); L(Toc, 65536, 4);
+        L(Toc, 0, 4); L(Toc, 1, 4); L(Toc, 7, 8); Toc.resize(Toc.size() + 16, 0); L(Toc, 1, 4); L(Toc, 0, 4);
+        L(Toc, ~0ull, 8); L(Toc, 0, 4); L(Toc, 0, 4); Toc.resize(144, 0);
+        L(Toc, 0x55, 8); L(Toc, 0, 3); Toc.push_back(2);          // chunk 0: BulkData, stored
+        L(Toc, 0x66, 8); L(Toc, 0, 3); Toc.push_back(2);          // chunk 1: BulkData, "Oodle"
+        B40(Toc, 0); B40(Toc, 3000); B40(Toc, 65536); B40(Toc, 4000);
+        L(Toc, 0, 5); L(Toc, 3000, 3); L(Toc, 3000, 3); Toc.push_back(0);
+        L(Toc, 3008, 5); L(Toc, 500, 3); L(Toc, 4000, 3); Toc.push_back(1);
+        const char *Oodle = "Oodle";
+        Toc.insert(Toc.end(), Oodle, Oodle + 5); Toc.resize(Toc.size() + 27, 0);
+        Toc.resize(Toc.size() + 48, 0);
+        const vg_plugin *P = plugins::Find("IOSTORE", 1);
+        CHECK(P != nullptr && P->nsides == 1);
+        if (!P) return;
+        std::vector<std::shared_ptr<ByteSource>> Sides = { std::make_shared<MemByteSource>(Toc) };
+        MemByteSource USrc(Ucas);
+        std::vector<plugins::Member> Ms;
+        std::string Err;
+        CHECK(plugins::List(*P, USrc, Ms, Err, Sides));
+        const plugins::Member *M = NxFind(Ms, "_chunks/BulkData/550000000000000000000002");
+        CHECK(M && M->size == 3000 && Ms.size() == 3);
+        vg_reader Rd = PcReader(Ucas), Sd = PcReader(Toc);
+        PcW Cw, Rw; vg_writer CW{ &Cw, PcW::Put }, RW{ &Rw, PcW::Put };
+        char E[512] = "";
+        CHECK(P->decode_sides(&Rd, &Sd, &CW, &RW, E, sizeof E) == VG_OK);
+        CHECK(Cw.B.size() == 3000 && std::memcmp(Cw.B.data(), T.data(), 3000) == 0);
+        auto Out = plugins::CodedSource(*P, std::make_shared<MemByteSource>(Cw.B), std::make_shared<MemByteSource>(Rw.B), Err, Sides);
+        CHECK(Out != nullptr);
+        if (!Out) return;
+        std::vector<uint8_t> Got(Ucas.size());
+        CHECK(Out->size() == Ucas.size() && Out->preadAll(Got.data(), Got.size(), 0) && Got == Ucas);
     }
 }
