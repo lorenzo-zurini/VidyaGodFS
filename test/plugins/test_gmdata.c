@@ -182,6 +182,26 @@ static void case_gm80(void)
         b_u32(&a, (uint32_t)n);
         b_put(&a, e, n);
         roundtrip(round == 0 ? "8.0 small" : round == 1 ? "8.0" : "8.0 random", &a, d, n);
+        /* reads that end just before and just after the encoder's checkpoints (every 65536 bytes of the block) */
+        if (n > 70000) {
+            ptest_buf c, r;
+            char err[256];
+            if (ps_decode(P, a.p, a.n, &c, &r, err) == VG_OK) {
+                ptest_mem cm, rm;
+                vg_reader cr = ptest_reader(&cm, c.p, c.n), rr = ptest_reader(&rm, r.p, r.n);
+                void *en = P->encoder_open(&cr, &rr, err, sizeof err);
+                size_t start = a.n - n;
+                int ok = en != NULL;
+                for (size_t back = 250; ok && back <= 320; back += 7)
+                    for (size_t cp = 65536; ok && cp + 64 < n; cp += 65536) {
+                        unsigned char o[40];
+                        ok = P->encode(en, start + cp - back, o, 40, err, sizeof err) == VG_OK && memcmp(o, a.p + start + cp - back, 40) == 0;
+                    }
+                CHECK(ok);
+                if (en) P->encoder_close(en);
+                free(c.p); free(r.p);
+            }
+        }
         /* a table that is no permutation, or a size that does not end the file: not this plugin's */
         unsigned char keep = a.p[8 + 4 * g1];
         a.p[8 + 4 * g1] = a.p[8 + 4 * g1 + 1];

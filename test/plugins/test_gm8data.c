@@ -56,7 +56,8 @@ int main(int argc, char **argv)
     ps_free_listing(&l);
     ps_hostile_container(P, a.p, a.n, a.n, 150);
     /* the settings stream damaged (as when the XOR is still on): not recognised */
-    a.p[300] ^= 0xA5; a.p[301] ^= 0x5A; a.p[2000] ^= 0x77;
+    CHECK(a.p[36] + 256u * a.p[37] > 100);                        /* (the damage below lies inside the settings' stream) */
+    a.p[60] ^= 0xA5; a.p[61] ^= 0x5A; a.p[90] ^= 0x77;
     CHECK(ps_recognise(P, a.p, a.n) == 0);
     /* no DLL name after the settings */
     free(a.p);
