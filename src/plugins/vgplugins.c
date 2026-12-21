@@ -184,6 +184,7 @@ extern const vg_plugin vg_plugin_wolfvswap;
 extern const vg_plugin vg_plugin_wolfaud;
 extern const vg_plugin vg_plugin_eessa;
 extern const vg_plugin vg_plugin_fodat2;
+extern const vg_plugin vg_plugin_fodat1;
 extern const vg_plugin vg_plugin_mohawk;
 extern const vg_plugin vg_plugin_mw4vbd;
 extern const vg_plugin vg_plugin_eatpk;
@@ -371,6 +372,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_wolfaud,
     &vg_plugin_eessa,
     &vg_plugin_fodat2,
+    &vg_plugin_fodat1,
     &vg_plugin_mohawk,
     &vg_plugin_mw4vbd,
     &vg_plugin_eatpk,
