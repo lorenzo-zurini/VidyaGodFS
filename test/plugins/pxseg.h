@@ -85,7 +85,9 @@ static void xreal_file(const char *path, const char *sides_spec)
             P->encoder_close(e);
         }
         CHECK(same);
-        xs_stats st = xrec_stats(&record);
+        xs_stats st;
+        memset(&st, 0, sizeof st);
+        if (XMAGIC) st = xrec_stats(&record);
         double mb = f.n / 1048576.0;
         printf("REAL %s | %s | %zu bytes | %zu files | pieces %llu: stored %llu, coded %llu, RAW %llu (decoded %llu) | record %zu (%.4f%%) | decode %.1f MB/s, rebuild %.1f MB/s\n",
                same ? "EXACT" : "DIFFERS", path, f.n, files, (unsigned long long)st.pieces, (unsigned long long)st.stored,

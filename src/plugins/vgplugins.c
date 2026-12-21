@@ -188,6 +188,7 @@ extern const vg_plugin vg_plugin_mohawk;
 extern const vg_plugin vg_plugin_mw4vbd;
 extern const vg_plugin vg_plugin_eatpk;
 extern const vg_plugin vg_plugin_dk2sdt;
+extern const vg_plugin vg_plugin_dbpf;
 /* (end arc-classic) */
 /* (end archives-1221) */
 const vg_plugin *const vg_plugins[] = {
@@ -370,6 +371,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_mw4vbd,
     &vg_plugin_eatpk,
     &vg_plugin_dk2sdt,
+    &vg_plugin_dbpf,
     /* (end arc-classic) */
     /* (end archives-1221) */
     NULL
