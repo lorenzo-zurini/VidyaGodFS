@@ -402,10 +402,10 @@ static int lod_open(const vg_reader *c, lod *a)
         uint32_t cs = rd32(p + 28);
         e->comp = cs != 0;
         e->n = cs ? cs : e->dn;
-        if (e->at < a->dir_end || e->at > c->size || e->n > c->size - e->at) { free(d); lod_free(a); return 0; }
+        if (e->at > c->size || e->n > c->size - e->at) { free(d); lod_free(a); return 0; }
         a->ord[i] = (uint32_t)i;
     }
-    free(d);
+    free(d);   /* (a file inside the directory: refused by the walk below, which starts at the directory's end) */
     /* by place (a merge of sorted runs would do; an insertion sort is fine for the archives' few thousand) */
     for (size_t k = 1; k < a->ne; ++k) {
         uint32_t v = a->ord[k];

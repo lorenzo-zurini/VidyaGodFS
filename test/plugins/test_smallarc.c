@@ -126,8 +126,8 @@ static void case_gfx(void)
     at_range(&c, nm[1], c.p + base + 200, 69800);
     at_range(&c, nm[2], c.p + base + 70000, 500);
     damage("gfx index", &c, 200);
-    /* (the last offset, 4 bytes before the data, made 0: not after the one before) */
-    c.p[base - 4] = 0; c.p[base - 3] = 0; c.p[base - 2] = 0; c.p[base - 1] = 0;
+    /* (the last offset, 4 bytes before the data, made 200: the same as the one before, not after it) */
+    c.p[base - 4] = 200; c.p[base - 3] = 0; c.p[base - 2] = 0; c.p[base - 1] = 0;
     CHECK(refused(&c));
     free(c.p);
 }
@@ -254,6 +254,9 @@ static void case_sdpa(void)
     a.n--;                           /* (the last sound past the end) */
     CHECK(refused(&a));
     a.n++;
+    w8(&a, 0);                       /* (a byte after the last sound) */
+    CHECK(refused(&a));
+    a.n--;
     p32(a.p + 8 + 12, 8 + 36 + 2999);   /* (not right after the one before) */
     CHECK(refused(&a));
     free(a.p);
