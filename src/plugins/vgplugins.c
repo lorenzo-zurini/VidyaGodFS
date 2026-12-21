@@ -182,6 +182,7 @@ extern const vg_plugin vg_plugin_rsdk3;
 extern const vg_plugin vg_plugin_wolfvga;
 extern const vg_plugin vg_plugin_wolfvswap;
 extern const vg_plugin vg_plugin_wolfaud;
+extern const vg_plugin vg_plugin_eessa;
 /* (end arc-classic) */
 /* (end archives-1221) */
 const vg_plugin *const vg_plugins[] = {
@@ -358,6 +359,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_wolfvga,
     &vg_plugin_wolfvswap,
     &vg_plugin_wolfaud,
+    &vg_plugin_eessa,
     /* (end arc-classic) */
     /* (end archives-1221) */
     NULL
