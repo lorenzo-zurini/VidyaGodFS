@@ -147,6 +147,14 @@ if(NOT WIN32)
     target_compile_options(vgcode PRIVATE ${VGFS_WARNINGS} $<$<BOOL:${VGFS_WERROR}>:-Werror>)
 endif()
 
+# plugprobe (arc-identify, 12-21): what the format plugins make of files and folders, every member at every depth
+# (tools/plugprobe.c: the plugin that took each item, or none, its first bytes and hints that it is a container)
+if(NOT WIN32)
+    add_executable(plugprobe tools/plugprobe.c)
+    set_target_properties(plugprobe PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON)
+    target_link_libraries(plugprobe PRIVATE vgfs_plugins m)
+endif()
+
 if(WIN32)
     # WinFsp's FUSE-compatibility layer (<fuse3/fuse.h>): header-only glue whose static inlines
     # load winfsp-x64.dll at runtime, so we only need its include dir — no import lib for the FUSE API.
