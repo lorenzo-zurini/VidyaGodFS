@@ -15,8 +15,11 @@
  * plugin is members by CID, not removing the protection: encode is NULL because the file is rebuilt from ranges.
  *
  * WHAT IT READS. A PE file (an "MZ" header, at e_lfanew a "PE\0\0" signature, a COFF header and a PE32 or PE32+ optional
- * header, then the section table). Recognise requires a section named exactly "stxt774" and one named exactly
- * "stxt371" (names no ordinary program uses) and a non-empty overlay. Sections may not overlap on disk.
+ * header, then the section table). Recognise requires a section named exactly "stxt774" OR one named exactly "stxt371"
+ * (names no ordinary program uses) and a non-empty overlay. SafeDisc 2 executables carry both sections; SafeDisc 1.x
+ * ones and the C-Dilla loader DLL (CDAC21BA.DLL) carry only stxt371; a few SafeDisc 2 executables (Need for Speed Most
+ * Wanted) carry no plaintext "BoG_ *90.0&!!" string, so the section name, not the signature, is the mark. Sections may
+ * not overlap on disk.
  *
  * MEMBERS. One per non-empty section, named "NN_<name>" (NN the 2-digit section index, <name> the section's name with
  * every byte outside [A-Za-z0-9._-] turned to '_', empty -> "sec"); its one extent is [PointerToRawData,
@@ -116,7 +119,7 @@ static int sd_recognise(const vg_reader *c)
 {
     sd_pe *o = malloc(sizeof *o);
     if (!o) return 0;
-    int r = sd_layout(c, o) == VG_OK && o->has774 && o->has371;
+    int r = sd_layout(c, o) == VG_OK && (o->has774 || o->has371);
     free(o);
     return r;
 }
@@ -147,9 +150,9 @@ static int sd_list(const vg_reader *c, vg_member_fn fn, void *user, char *err, s
 {
     sd_pe *o = malloc(sizeof *o);
     if (!o) { sd_seterr(err, errlen, "safedisc: out of memory"); return VG_ERR; }
-    if (sd_layout(c, o) != VG_OK || !o->has774 || !o->has371) {
+    if (sd_layout(c, o) != VG_OK || !(o->has774 || o->has371)) {
         free(o);
-        sd_seterr(err, errlen, "safedisc: not a SafeDisc program (needs stxt774 and stxt371 sections and an overlay)");
+        sd_seterr(err, errlen, "safedisc: not a SafeDisc program (needs an stxt774 or stxt371 section and an overlay)");
         return VG_ERR;
     }
     int r = VG_OK;

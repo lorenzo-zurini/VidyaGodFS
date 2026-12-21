@@ -123,13 +123,21 @@ static void case_refused(void)
         ps_free_listing(&l);
         free(b.p);
     }
-    /* only one of the two SafeDisc sections */
+    /* a lone stxt371 (SafeDisc 1.x / the C-Dilla CDAC21BA.DLL) is SafeDisc too, and a lone stxt774: both accepted */
     {
-        const char *names[2] = { "stxt774", ".rdata" };
+        const char *n1[2] = { "stxt371", ".rdata" };
+        const char *n2[2] = { ".text", "stxt774" };
         const uint32_t raw[2] = { 0x1000, 0x200 };
         ptest_buf b = { 0 };
-        sdpe(&b, 2, names, raw, 500);
-        CHECK(ps_recognise(P, b.p, b.n) == 0);
+        sdpe(&b, 2, n1, raw, 500);
+        CHECK(ps_recognise(P, b.p, b.n) == 1);
+        listing l2;
+        CHECK(ps_list(P, b.p, b.n, &l2, err) == VG_OK && ps_find(&l2, "overlay") != NULL);
+        ps_free_listing(&l2);
+        free(b.p);
+        b.p = NULL; b.n = b.cap = 0;
+        sdpe(&b, 2, n2, raw, 500);
+        CHECK(ps_recognise(P, b.p, b.n) == 1);
         free(b.p);
     }
     /* both SafeDisc sections but no overlay (the last section reaches EOF) */
