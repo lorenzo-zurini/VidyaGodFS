@@ -222,6 +222,10 @@ if(VGFS_BUILD_TESTS)
         if(N STREQUAL "zstd" OR N STREQUAL "vgdelta" OR N STREQUAL "fr3")   # zstd: test frames of other settings (and a dictionary); vgdelta: .vgdelta files written by hand; fr3 (arc-wrappers): OpenGOAL-style level-1 frames
             target_link_libraries(vgfs_ptest_${N} PRIVATE PkgConfig::LIBZSTD)
         endif()
+        if(N STREQUAL "lz4f")   # (arc-wrappers) it makes .lz4 frames with the system's liblz4
+            pkg_check_modules(TEST_LZ4 REQUIRED IMPORTED_TARGET liblz4)
+            target_link_libraries(vgfs_ptest_${N} PRIVATE PkgConfig::TEST_LZ4)
+        endif()
         if(N STREQUAL "xz")   # it makes .xz files with the system's liblzma
             target_link_libraries(vgfs_ptest_${N} PRIVATE PkgConfig::TEST_LZMA)
         endif()

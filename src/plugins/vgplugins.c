@@ -181,6 +181,7 @@ extern const vg_plugin vg_plugin_innoexe2;
 extern const vg_plugin vg_plugin_fr3;
 extern const vg_plugin vg_plugin_yay0;
 extern const vg_plugin vg_plugin_iostore;
+extern const vg_plugin vg_plugin_lz4f;
 /* (end arc-wrappers) */
 /* (end archives-1221) */
 const vg_plugin *const vg_plugins[] = {
@@ -356,6 +357,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_fr3,
     &vg_plugin_yay0,
     &vg_plugin_iostore,
+    &vg_plugin_lz4f,
     /* (end arc-wrappers) */
     /* (end archives-1221) */
     NULL
