@@ -3953,6 +3953,91 @@ TEST(ue4pkg_and_uepak2_list_and_code_through_the_host) {
     }
 }
 
+// UEPAK 3 through the host (arc-oodle: src/plugins/pak.c over src/plugins/oodle.c; its own tests: test/plugins/test_pak.c
+// case_ue3 and test/plugins/test_oodle.c): a version 11 pak of two entries compressed with the method named "Oodle", one
+// Kraken block each (a stored quantum; one byte repeated), lists both as members with their decoded bytes in the
+// content, and CodedSource makes the pak again bit for bit; UEPAK 2 lists neither (opaque).
+TEST(uepak3_decodes_oodle_kraken_entries_through_the_host) {
+    auto U32 = [](std::vector<uint8_t> &B, uint32_t V) { for (int i = 0; i < 4; ++i) B.push_back(uint8_t(V >> (8 * i))); };
+    auto U64 = [&](std::vector<uint8_t> &B, uint64_t V) { U32(B, uint32_t(V)); U32(B, uint32_t(V >> 32)); };
+    auto Str = [&](std::vector<uint8_t> &B, const std::string &S) { U32(B, uint32_t(S.size() + 1)); B.insert(B.end(), S.begin(), S.end()); B.push_back(0); };
+    struct W { std::vector<uint8_t> B; static int Put(void *Ctx, const void *Bytes, size_t Len) { auto *w = static_cast<W *>(Ctx); w->B.insert(w->B.end(), (const uint8_t *)Bytes, (const uint8_t *)Bytes + Len); return VG_OK; } };
+    std::mt19937 R(21);
+    std::string Mesh, Fill(5000, 'Z');
+    for (int i = 0; i < 4000; ++i) Mesh += char(i % 3 ? 'a' + R() % 7 : R() & 0xFF);
+    auto Kraken = [](const std::string &D) {   // one Kraken block: one byte repeated, else a stored quantum
+        std::vector<uint8_t> Z = { 0x8C, 0x06 };
+        if (D.find_first_not_of(D[0]) == std::string::npos) { Z.insert(Z.end(), { 0x07, 0xFF, 0xFF, uint8_t(D[0]) }); return Z; }
+        const uint32_t Q = uint32_t(D.size() - 1);
+        Z.insert(Z.end(), { uint8_t(Q >> 16), uint8_t(Q >> 8), uint8_t(Q) });
+        Z.insert(Z.end(), D.begin(), D.end());
+        return Z;
+    };
+    std::vector<uint8_t> K, Enc;
+    std::vector<uint32_t> Loc;
+    for (const std::string *F : { &Mesh, &Fill }) {
+        const uint64_t Off = K.size();
+        const std::vector<uint8_t> Z = Kraken(*F);
+        // the header before the data (the legacy form: kept in the record, an encoded entry has no hash in the index)
+        U64(K, 0); U64(K, Z.size()); U64(K, F->size()); U32(K, 1); K.insert(K.end(), 20, 0x5A);
+        U32(K, 1); U64(K, 73); U64(K, 73 + Z.size()); K.push_back(0); U32(K, uint32_t(F->size()));
+        K.insert(K.end(), Z.begin(), Z.end());
+        Loc.push_back(uint32_t(Enc.size()));
+        U32(Enc, 1u << 6 | 1u << 23 | 7u << 29); U32(Enc, uint32_t(Off)); U32(Enc, uint32_t(F->size())); U32(Enc, uint32_t(Z.size()));
+    }
+    const uint64_t Io = K.size();
+    std::vector<uint8_t> Pi, Ph, Fd;
+    Str(Pi, "../../../"); U32(Pi, 2); U64(Pi, 0x1234);
+    U32(Pi, 1); const size_t PhAt = Pi.size(); U64(Pi, 0); U64(Pi, 0); Pi.insert(Pi.end(), 20, 1);
+    U32(Pi, 1); const size_t FdAt = Pi.size(); U64(Pi, 0); U64(Pi, 0); Pi.insert(Pi.end(), 20, 2);
+    U32(Pi, uint32_t(Enc.size())); Pi.insert(Pi.end(), Enc.begin(), Enc.end()); U32(Pi, 0);
+    U32(Ph, 0); U32(Ph, 0);
+    U32(Fd, 1);
+    Str(Fd, "Weltall/Content/"); U32(Fd, 2); Str(Fd, "Mesh.uasset"); U32(Fd, Loc[0]); Str(Fd, "Fill.ubulk"); U32(Fd, Loc[1]);
+    const uint64_t PhOff = Io + Pi.size(), FdOff = PhOff + Ph.size();
+    for (int i = 0; i < 8; ++i) { Pi[PhAt + i] = uint8_t(PhOff >> (8 * i)); Pi[PhAt + 8 + i] = uint8_t(uint64_t(Ph.size()) >> (8 * i)); Pi[FdAt + i] = uint8_t(FdOff >> (8 * i)); Pi[FdAt + 8 + i] = uint8_t(uint64_t(Fd.size()) >> (8 * i)); }
+    const uint64_t Isz = Pi.size();
+    K.insert(K.end(), Pi.begin(), Pi.end()); K.insert(K.end(), Ph.begin(), Ph.end()); K.insert(K.end(), Fd.begin(), Fd.end());
+    K.insert(K.end(), 16, 0); K.push_back(0);
+    U32(K, 0x5A6F12E1u); U32(K, 11); U64(K, Io); U64(K, Isz); K.insert(K.end(), 20, 0x11);
+    { const char *Mn[5] = { "Oodle", "", "", "", "" }; for (auto *N : Mn) { char Nm[32] = {}; std::memcpy(Nm, N, std::strlen(N)); K.insert(K.end(), Nm, Nm + 32); } }
+    const vg_plugin *P2 = plugins::Find("UEPAK", 2), *P3 = plugins::Find("UEPAK", 3);
+    CHECK(P2 != nullptr && P3 != nullptr);
+    if (!P2 || !P3) return;
+    auto Src = std::make_shared<MemByteSource>(K);
+    std::string Err;
+    std::vector<plugins::Member> M2, Ms;
+    CHECK(plugins::List(*P2, *Src, M2, Err));
+    for (auto &M : M2) CHECK(M.path.find("Mesh") == std::string::npos && M.path.find("Fill") == std::string::npos);
+    CHECK(plugins::List(*P3, *Src, Ms, Err));
+    W Cw, Rw;
+    vg_writer CW{ &Cw, W::Put }, RW{ &Rw, W::Put };
+    vg_reader Rd{ &K, K.size(), [](void *C, uint64_t At, void *Buf, size_t N) { std::memcpy(Buf, static_cast<std::vector<uint8_t> *>(C)->data() + At, N); return VG_OK; } };
+    char E[512] = "";
+    CHECK(P3->recognise(&Rd) == 1);
+    CHECK(P3->decode(&Rd, &CW, &RW, E, sizeof E) == VG_OK);
+    if (E[0]) std::cerr << "  decode: " << E << "\n";
+    size_t Found = 0;
+    for (auto &M : Ms) {
+        const std::string *Want = M.path == "Weltall/Content/Mesh.uasset" ? &Mesh : M.path == "Weltall/Content/Fill.ubulk" ? &Fill : nullptr;
+        if (!Want) continue;
+        ++Found;
+        CHECK(M.where == VG_IN_CONTENT && M.size == Want->size() && M.extents.size() == 1);
+        if (M.extents.size() == 1 && M.extents[0].at + M.extents[0].n <= Cw.B.size())
+            CHECK(std::memcmp(Cw.B.data() + M.extents[0].at, Want->data(), Want->size()) == 0);
+    }
+    CHECK_EQ(Found, size_t(2));
+    CHECK(Rw.B.size() < K.size() - Mesh.size());   // the stored quantum's bytes are not in the record
+    auto Out = plugins::CodedSource(*P3, std::make_shared<MemByteSource>(Cw.B), std::make_shared<MemByteSource>(Rw.B), Err);
+    CHECK(Out != nullptr);
+    if (!Out) { std::cerr << "  CodedSource: " << Err << "\n"; return; }
+    CHECK_EQ(Out->size(), uint64_t(K.size()));
+    std::vector<uint8_t> Got(K.size());
+    bool Ok = true;
+    for (size_t At = 0; At < K.size() && Ok; At += 1001) Ok = Out->preadAll(Got.data() + At, std::min<size_t>(1001, K.size() - At), At);
+    CHECK(Ok && Got == K);
+}
+
 // The console plugins through the host (src/plugins/vgseg.c and dcx.c, binder.c, …; their own tests:
 // test/plugins/test_dcx.c, test_binder.c, …): a DCX (DFLT: a zlib stream at level 9) around a BND3 lists one member,
 // "data", the BND3's bytes in its content; the BND3 lists its two files by path; a BXF data file lists its files through

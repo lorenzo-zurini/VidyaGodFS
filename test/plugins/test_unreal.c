@@ -16,7 +16,7 @@
  * literals from the content); an LZO package whose blocks hold every LZO1X instruction kind (counted as they are made)
  * rebuilt from its ops; a block with a byte after its stream's end is kept whole (RAW) in version 2 and refused by
  * version 1; a version 1 record still rebuilds through version 1 and is refused by version 2, and the other way round.
- * UNREAL_VERSION (1 or 2, default 2) picks the version real files are run with.
+ * UNREAL_VERSION (1, 2 or 3, default 2) picks the version real files are run with.
  *
  * Version 4 (UECHUNK 4): UE4's compressed bulk data (64-bit chunk headers, as Little Nightmares' font assets keep their
  * font files): two wide chunks (zlib blocks, one stored by hand: a token unit; LZO blocks: the LZ model) round-trip
@@ -1246,9 +1246,10 @@ int main(int argc, char **argv)
     AK = vg_plugin_find("AKPK", 1);
     CHECK(UP1 && EC1 && UP2 && EC2 && AK);
     if (!UP1 || !EC1 || !UP2 || !EC2 || !AK) return PTEST_DONE();
-    VER = getenv("UNREAL_VERSION") && atoi(getenv("UNREAL_VERSION")) == 1 ? 1 : 2;
-    UP = VER == 1 ? UP1 : UP2;
-    EC = VER == 1 ? EC1 : EC2;
+    VER = getenv("UNREAL_VERSION") ? atoi(getenv("UNREAL_VERSION")) : 2;
+    if (VER < 1 || VER > 3) VER = 2;
+    UP = VER == 1 ? UP1 : VER == 3 ? UP3 : UP2;   /* (3: real files with the LZ model's LZOM segments) */
+    EC = VER == 1 ? EC1 : VER == 3 ? EC3 : EC2;
     char err[256] = "";
 
     /* ---- real files ---------------------------------------------------------------------------------------------- */
@@ -1287,9 +1288,10 @@ int main(int argc, char **argv)
         CHECK(same);
         rstats s;
         record_stats(&record, &s);
-        fprintf(stderr, "  %-40.40s %-7s %u %s %6zu members  content %10zu  record %9zu (%5.1f%%)  RAW %9llu  LZOT %6llu ops %9llu  units %llu fam / %llu tok  decode %6.1f MB/s  rebuild %6.1f MB/s%s%s\n",
+        fprintf(stderr, "  %-40.40s %-7s %u %s %6zu members  content %10zu  record %9zu (%5.1f%%)  RAW %9llu  LZOT %6llu ops %9llu  LZOM %6llu body %9llu  units %llu fam / %llu tok  decode %6.1f MB/s  rebuild %6.1f MB/s%s%s\n",
                 base, P->name, P->version, same ? "OK  " : "FAIL", files, content.n, record.n, 100.0 * (double)record.n / (double)(n ? n : 1),
-                (unsigned long long)s.rawseg, (unsigned long long)s.lzot, (unsigned long long)s.lzot_ops, (unsigned long long)s.fam, (unsigned long long)s.tok,
+                (unsigned long long)s.rawseg, (unsigned long long)s.lzot, (unsigned long long)s.lzot_ops, (unsigned long long)s.lzom, (unsigned long long)s.lzom_body,
+                (unsigned long long)s.fam, (unsigned long long)s.tok,
                 (double)n / 1e6 / (dt > 1e-6 ? dt : 1e-6), (double)n / 1e6 / (et > 1e-6 ? et : 1e-6), er == VG_OK ? "" : "  ", er == VG_OK ? "" : err);
         free(b);
         free(content.p);
