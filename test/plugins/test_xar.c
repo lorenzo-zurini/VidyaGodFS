@@ -36,7 +36,7 @@ static ptest_buf archive(const unsigned char *t, int bad_toc_size)
     snprintf(toc, sizeof toc,
              "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<xar>\n <toc>\n  <checksum style=\"sha1\"><offset>0</offset><size>20</size></checksum>\n"
              "  <file id=\"1\"><name>dir</name><type>directory</type>\n"
-             "   <file id=\"2\"><ea id=\"0\"><name>com.apple.x</name><offset>%zu</offset><length>7</length><size>7</size>"
+             "   <file id=\"2\"><ea id=\"0\"><name enctype=\"base64\">Y29tLmFwcGxlLng=</name><offset>%zu</offset><length>7</length><size>7</size>"
              "<encoding style=\"application/octet-stream\"/></ea>\n"
              "    <data><length>500</length><offset>%zu</offset><size>500</size><encoding style=\"application/octet-stream\"/></data>"
              "<type>file</type><name>a.txt</name></file>\n"

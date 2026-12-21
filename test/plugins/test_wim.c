@@ -30,22 +30,43 @@ static void dentry(ptest_buf *m, const char *name, uint32_t attr, uint64_t sub, 
     le(m->p + start, m->n - start, 8);
 }
 
-/* XPRESS, literals only: every symbol of 9 bits (code = symbol), written MSB first into 16-bit little-endian words */
-static void xpress_literals(ptest_buf *o, const unsigned char *d, size_t n)
+/* XPRESS as written here: code lengths that differ between neighbouring symbols (literals: even 8 bits, odd 10; matches:
+ * even 9, odd 11), canonical codes, greedy matches of 3 to 17 bytes up to 4096 back (no extra length bytes), the bits
+ * written high first into 16-bit little-endian words */
+static void xpress_encode(ptest_buf *o, const unsigned char *d, size_t n)
 {
-    for (int i = 0; i < 256; ++i) b_u8(o, 0x99);
-    uint32_t acc = 0;
+    unsigned char len[512];
+    for (int s = 0; s < 512; ++s) len[s] = s < 256 ? (s % 2 ? 10 : 8) : (s % 2 ? 11 : 9);
+    for (int i = 0; i < 256; ++i) b_u8(o, (unsigned)(len[2 * i] | len[2 * i + 1] << 4));
+    uint32_t code[512], next[16] = { 0 }, cnt[16] = { 0 }, c = 0;
+    for (int s = 0; s < 512; ++s) cnt[len[s]]++;
+    for (int l = 1; l <= 15; ++l) { c = (c + cnt[l - 1]) << 1; next[l] = c; }
+    for (int s = 0; s < 512; ++s) code[s] = next[len[s]]++;
+    uint64_t acc = 0;
     int nb = 0;
-    for (size_t i = 0; i < n; ++i) {
-        acc = acc << 9 | d[i];
-        nb += 9;
-        while (nb >= 16) { const unsigned w = (acc >> (nb - 16)) & 0xFFFF; b_u8(o, w & 255); b_u8(o, w >> 8); nb -= 16; }
+#define PUT(v, k) do { acc = acc << (k) | (uint64_t)(v); nb += (k); while (nb >= 16) { const unsigned w = (unsigned)(acc >> (nb - 16)) & 0xFFFF; b_u8(o, w & 255); b_u8(o, w >> 8); nb -= 16; } } while (0)
+    for (size_t i = 0; i < n;) {
+        size_t best = 0, dist = 0;
+        for (size_t j = i > 4096 ? i - 4096 : 0; j < i; ++j) {
+            size_t L = 0;
+            while (L < 17 && i + L < n && d[j + L] == d[i + L]) ++L;
+            if (L > best) { best = L; dist = i - j; }
+        }
+        if (best >= 3) {
+            unsigned lg = 0;
+            while ((2u << lg) <= dist) ++lg;
+            const unsigned sym = 256 + (lg << 4) + (unsigned)(best - 3);
+            PUT(code[sym], len[sym]);
+            if (lg) PUT(dist - (1u << lg), lg);
+            i += best;
+        } else { PUT(code[d[i]], len[d[i]]); ++i; }
     }
-    if (nb) { const unsigned w = (acc << (16 - nb)) & 0xFFFF; b_u8(o, w & 255); b_u8(o, w >> 8); }
+    if (nb) { const unsigned w = (unsigned)(acc << (16 - nb)) & 0xFFFF; b_u8(o, w & 255); b_u8(o, w >> 8); }
+#undef PUT
     b_u16(o, 0); b_u16(o, 0);
 }
 
-static const unsigned char SHA_A[20] = { 1, 2, 3 }, SHA_B[20] = { 4, 5, 6 };
+static const unsigned char SHA_A[20] = { 1, 2, 3 }, SHA_B[20] = { 4, 5, 6 }, SHA_C[20] = { 7, 8, 9 };
 
 static ptest_buf image(const unsigned char *t, int xpress, int images, int parts)
 {
@@ -56,6 +77,8 @@ static ptest_buf image(const unsigned char *t, int xpress, int images, int parts
     b_put(&f, t, 300);
     const uint64_t b_at = f.n;
     b_put(&f, t + 500, 77);
+    const uint64_t c_at = f.n;   /* c.bin: flagged compressed, its sizes equal (a chunk table and data, not its bytes) */
+    b_put(&f, t + 600, 50);
     /* metadata: security data (8 bytes: length 8, 0 entries), root, root's run, dir's run */
     ptest_buf m = { 0 };
     b_le(&m, 8, 4); b_le(&m, 0, 4);
@@ -64,6 +87,7 @@ static ptest_buf image(const unsigned char *t, int xpress, int images, int parts
     const size_t run1 = m.n;
     dentry(&m, "a.txt", 0x20, 0, SHA_A);
     dentry(&m, "b.bin", 0x20, 0, SHA_B);
+    dentry(&m, "c.bin", 0x20, 0, SHA_C);
     const size_t dir_at = m.n;
     dentry(&m, "dir", 0x10, 0, NULL);
     dentry(&m, "lnk", 0x400, 0, NULL);
@@ -78,7 +102,7 @@ static ptest_buf image(const unsigned char *t, int xpress, int images, int parts
         meta_at[i] = f.n;
         if (xpress) {
             ptest_buf x = { 0 };
-            xpress_literals(&x, m.p, m.n);
+            xpress_encode(&x, m.p, m.n);
             b_put(&f, x.p, x.n);
             meta_n[i] = x.n;
             free(x.p);
@@ -88,6 +112,7 @@ static ptest_buf image(const unsigned char *t, int xpress, int images, int parts
     const uint64_t lt_at = f.n;
     b_res(&f, 300, 0, a_at, 300); b_u16(&f, 1); b_u32(&f, 1); b_put(&f, SHA_A, 20);
     b_res(&f, 77, 4, b_at, 900); b_u16(&f, 1); b_u32(&f, 1); b_put(&f, SHA_B, 20);
+    b_res(&f, 50, 4, c_at, 50); b_u16(&f, 1); b_u32(&f, 1); b_put(&f, SHA_C, 20);
     for (int i = 0; i < images; ++i) {
         b_res(&f, meta_n[i], 2 | (xpress ? 4 : 0), meta_at[i], m.n); b_u16(&f, 1); b_u32(&f, 1);
         unsigned char sh[20] = { 9, (unsigned char)i };
@@ -124,12 +149,12 @@ static void one(const char *label, int xpress, int images)
         const char *a = images > 1 ? "2/a.txt" : "a.txt", *e = images > 1 ? "1/dir/empty" : "dir/empty";
         CHECK(ps_member_is(&l, a, c.p, t, 300));
         CHECK(ps_member_is(&l, e, c.p, "", 0));
-        CHECK(ps_find(&l, images > 1 ? "1/b.bin" : "b.bin") == NULL && ps_find(&l, images > 1 ? "1/dir/lnk" : "dir/lnk") == NULL);
+        CHECK(ps_find(&l, images > 1 ? "1/c.bin" : "c.bin") == NULL && ps_find(&l, images > 1 ? "1/b.bin" : "b.bin") == NULL && ps_find(&l, images > 1 ? "1/dir/lnk" : "dir/lnk") == NULL);
         CHECK(l.n == (images > 1 ? 2u * 4 : 3u));
         uint64_t un = 0;
         ptest_mem m;
         vg_reader rr = ptest_reader(&m, f.p, f.n);
-        CHECK(vg_wim_unlisted(&rr, &un, err, sizeof err) == VG_OK && un == (uint64_t)images);
+        CHECK(vg_wim_unlisted(&rr, &un, err, sizeof err) == VG_OK && un == 2u * (uint64_t)images);
         fprintf(stderr, "  %s: %zu bytes, content %zu, record %zu\n", label, f.n, c.n, r.n);
         ps_hostile_record(P, &c, &r, f.n, r.n, 200);
         free(c.p); free(r.p);

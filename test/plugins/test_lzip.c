@@ -15,13 +15,14 @@ extern const vg_plugin vg_plugin_lzip;
 static const vg_plugin *P = &vg_plugin_lzip;
 
 /* one member: dictionary 2^dlog, the SDK's stream at fast bytes fb with an end mark */
+static uint32_t dict_of(unsigned b) { const uint32_t base = 1u << (b & 31); return base - (base / 16) * (b >> 5); }
 static void member_v(ptest_buf *f, const unsigned char *d, size_t n, unsigned dlog, int fb, int version)
 {
     const size_t start = f->n;
     b_put(f, "LZIP", 4); b_u8(f, (unsigned)version); b_u8(f, dlog);
     size_t cap = n + n / 2 + 1024, on = cap;
     unsigned char *z = malloc(cap), props[5];
-    CHECK(lzma_sdk920_encode(d, n, 1u << dlog, 3, 0, 2, fb, 1, 1, 4, 1, props, z, &on) == 0);
+    CHECK(lzma_sdk920_encode(d, n, dict_of(dlog), 3, 0, 2, fb, 1, 1, 4, 1, props, z, &on) == 0);
     b_put(f, z, on);
     free(z);
     b_u32(f, (uint32_t)crc32(0, d, (uInt)n));
@@ -83,6 +84,15 @@ int main(int argc, char **argv)
         b_put(&f, "\0\0\0trailing", 11);
         one("two members, fast bytes 273 and 36, trailing bytes (made)", &f, t, 40000, 1);
         free(f.p);
+    }
+    {   /* a dictionary of 64 KiB less a sixteenth (61440), and a repeat 63000 bytes back that only a full 64 KiB reaches */
+        unsigned char *u = malloc(100000);
+        for (size_t i = 0; i < 100000; ++i) u[i] = i >= 63000 ? u[i - 63000] : (unsigned char)ps_rnd();
+        ptest_buf f = { 0 };
+        member(&f, u, 100000, 0x20 | 16, 36);
+        one("a dictionary with a fraction (made)", &f, u, 100000, 1);
+        free(f.p);
+        free(u);
     }
     {
         ptest_buf f = { 0 };
