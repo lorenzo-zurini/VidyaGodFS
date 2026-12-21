@@ -189,6 +189,7 @@ extern const vg_plugin vg_plugin_issetup;
 extern const vg_plugin vg_plugin_macrsrc;
 extern const vg_plugin vg_plugin_dcldir;
 extern const vg_plugin vg_plugin_is3z;
+extern const vg_plugin vg_plugin_is3ex;
 /* (end arc-installers) */
 /* (end archives-1221) */
 const vg_plugin *const vg_plugins[] = {
@@ -372,6 +373,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_macrsrc,
     &vg_plugin_dcldir,
     &vg_plugin_is3z,
+    &vg_plugin_is3ex,
     /* (end arc-installers) */
     /* (end archives-1221) */
     NULL
