@@ -27,7 +27,8 @@
  * Every field is read back with bounds (sizes must add up to the container's and the content's sizes, the body to the
  * index's start), so a damaged record is refused, never trusted.
  *
- * Bounds: a coded piece of at most XS_PIECE_MAX bytes decoding to at most XS_PIECE_MAX bytes (a larger one is RAW), at
+ * Bounds: a coded piece of at most XS_PIECE_MAX bytes (a larger one is RAW) decoding to at most XS_PIECE_MAX bytes (a
+ * file said to decode to more is refused), at
  * most VG_MAX_MEMBERS pieces, an index of at most XS_INDEX_MAX bytes. Copies and gaps stream in fixed chunks.
  */
 #ifndef VG_XSEG_H

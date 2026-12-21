@@ -155,6 +155,7 @@ static int plan_make(const xs_parse *P, uint64_t csize, plan *pl, const char *wh
         if (!e->p.n) { pl->eat[ix[k]] = 0; continue; }
         if (e->p.at > csize || e->p.n > csize - e->p.at) { seterr(err, errlen, "%s: a file runs past the container's end", who); goto bad; }
         if (e->p.kind > XS_MAX_KINDS) { seterr(err, errlen, "%s: a piece of kind %u", who, e->p.kind); goto bad; }
+        if (e->p.kind && e->p.dn > XS_PIECE_MAX) { seterr(err, errlen, "%s: a file said to decode to %llu bytes", who, (unsigned long long)e->p.dn); goto bad; }
         if (pl->np && e->p.at == pl->p[pl->np - 1].at && e->p.n == pl->p[pl->np - 1].n) {
             const xs_piece *q = &pl->p[pl->np - 1];
             if (q->kind != e->p.kind || q->dn != e->p.dn) { seterr(err, errlen, "%s: two files of one range decode apart", who); goto bad; }

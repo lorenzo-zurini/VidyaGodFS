@@ -192,6 +192,7 @@ extern const vg_plugin vg_plugin_dbpf;
 extern const vg_plugin vg_plugin_flutf;
 extern const vg_plugin vg_plugin_jj2;
 extern const vg_plugin vg_plugin_opck;
+extern const vg_plugin vg_plugin_nwn2trn;
 /* (end arc-classic) */
 /* (end archives-1221) */
 const vg_plugin *const vg_plugins[] = {
@@ -378,6 +379,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_flutf,
     &vg_plugin_jj2,
     &vg_plugin_opck,
+    &vg_plugin_nwn2trn,
     /* (end arc-classic) */
     /* (end archives-1221) */
     NULL

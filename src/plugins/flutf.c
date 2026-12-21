@@ -4,7 +4,7 @@
  *
  * THE FORMAT (little-endian), as Freelancer reads it: a 56-byte header: "UTF ", a version (0x101), the node tree's
  * offset and length, a 32-bit field, a node's length (44), the names' offset, their allocated and their used length,
- * the data's offset and two more 32-bit fields. A NODE: the next sibling's offset (from the tree; 0: none), its name's
+ * the data's offset, and 16 bytes more. A NODE: the next sibling's offset (from the tree; 0: none), its name's
  * offset (from the names, NUL-ended), its flags (0x10 a folder, else data), a 32-bit field, its first child's offset
  * (a folder; 0: none) or its data's offset (from the data), the data's allocated length, its length and its length
  * again, and three FILETIME-like words. The root is the node at offset 0 of the tree ("\").
@@ -138,7 +138,7 @@ static int parse(const vg_reader *c, walker *W, char *err, size_t errlen)
     W->names = s;
     W->tn = (size_t)tn;
     W->nn = (size_t)nn;
-    W->data = le32(h + 40);
+    W->data = le32(h + 36);
     W->size = c->size;
     W->max_visits = (size_t)tn / 44;
     /* the root ("\") is a folder: its children are the top-level nodes */
