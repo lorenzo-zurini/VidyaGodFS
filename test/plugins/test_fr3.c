@@ -9,7 +9,11 @@
 
 #include "zsengine.h"
 
+#include <zlib.h>
 #include <zstd.h>
+
+#define ZS150_KAT_SIZE 22046u
+#define ZS150_KAT_CRC 0x0fa53073u
 
 extern const vg_plugin vg_plugin_fr3, vg_plugin_fr32;
 static const vg_plugin *P = &vg_plugin_fr3;
@@ -44,6 +48,7 @@ static ptest_buf fr3_make150(const unsigned char *d, size_t n)
 static void version2(void)
 {
     const vg_plugin *P2 = &vg_plugin_fr32;
+    ps_rs = 0x5EED0F0F5EED0F0Full;   /* (the known answer's input: its own random sequence) */
     unsigned char *t = ps_bytes(400000, 0);
     for (size_t i = 0; i < 400000; i += 37) t[i] = (unsigned char)ps_rnd();   /* (literals to code, matches of all lengths) */
     ptest_buf f = fr3_make150(t, 400000), c, r;
@@ -55,7 +60,38 @@ static void version2(void)
         free(c.p); free(r.p);
     }
     ps_later_version(P, P2, "versions 1 and 2", f.p, f.n, 2.0);
+    /* the KNOWN ANSWER: zstd 1.5.0 at level 1 (zs150 made every one of OpenGOAL's 405 .fr3 frames again; this is its
+     * frame of this input, so a change to its match finder or its Huffman sort shows here) */
+    {
+        const uint32_t crc = (uint32_t)crc32(0, f.p + 8, (uInt)(f.n - 8));
+        fprintf(stderr, "  zs150 known answer: %zu bytes, CRC-32 %08x\n", f.n - 8, crc);
+        CHECK(f.n - 8 == ZS150_KAT_SIZE && crc == ZS150_KAT_CRC);
+    }
+    /* a record of another kind than 0 or 1: refused */
+    {
+        char err[256] = "";
+        CHECK(ps_decode(P2, f.p, f.n, &c, &r, err) == VG_OK);
+        r.p[r.n - 8] = 2;
+        ptest_mem cm, rm;
+        vg_reader cr = ptest_reader(&cm, c.p, c.n), rr = ptest_reader(&rm, r.p, r.n);
+        CHECK(P2->encoded_size(&cr, &rr, err, sizeof err) == UINT64_MAX && P2->encoder_open(&cr, &rr, err, sizeof err) == NULL);
+        free(c.p); free(r.p);
+    }
     free(f.p);
+    /* a frame that decodes the same but is not zstd 1.5.0's (its window descriptor raised): kept as version 1 keeps it */
+    {
+        unsigned char *u = ps_bytes(700000, 0);
+        for (size_t i = 0; i < 700000; i += 41) u[i] = (unsigned char)ps_rnd();
+        ptest_buf g = fr3_make150(u, 700000);
+        CHECK(g.p[8 + 4] == 0x80 && g.p[8 + 5] == 0x48);   /* (content size, no single segment: a window byte) */
+        g.p[8 + 5] = 0x50;
+        if (ps_round_trip(P2, "version 2, a larger window stated", g.p, g.n, &c, &r, 20)) {
+            CHECK(r.n > 8 + 32 && r.p[r.n - 8] == 0);
+            free(c.p); free(r.p);
+        }
+        free(g.p);
+        free(u);
+    }
     /* a frame zstd 1.5.0 does not make (the system's libzstd at level 19): kept as version 1 keeps it */
     f = fr3_make(t, 100000, 19, 100000);
     if (ps_round_trip(P2, "version 2, another encoder's frame", f.p, f.n, &c, &r, 40)) {
