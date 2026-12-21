@@ -1,0 +1,282 @@
+/* plugprobe: what the format plugins (src/plugins) make of files, recursively. For a file, or every file under a folder:
+ * the first plugin that recognises it and lists it (plugins with side inputs are named, not run), then each of its
+ * members, decoded through the plugin when it is a coded format, probed the same way at every depth. One line an item:
+ *
+ *   <depth> <path> <size> <plugin|none|needs-sides:NAME|...> <first 16 bytes, hex> [hints]
+ *
+ * A member's path is its container's path, '#', the plugin's name, ':', the member's path. Hints say whether an item that
+ * no plugin took looks like a container: "sigs=PK:3,RIFF:12" (known signatures found inside, past the start, in the
+ * first --scan bytes), "dense=7.98" (bits a byte over samples of the file, shown at 7.5 and up) and "big" (over 1 MiB).
+ * Signatures equal to the item's own first bytes are not counted (Ogg pages, RIFF lists). An item no plugin took is marked
+ * "CONTAINER?" when it holds other formats' signatures, or is dense (7.5 bits a byte or more) and big, unless it starts as a
+ * media file (Ogg, RIFF, PNG, JPEG, MP3, MP4, Bink, Smacker, DDS, FLAC, Matroska).
+ *
+ *   plugprobe [--depth N] [--max-decode BYTES] [--scan BYTES] [--quiet-plain] <file or folder>...
+ *     --depth N           recurse at most N levels (default 8)
+ *     --max-decode BYTES  do not decode a coded container larger than this (default 4 GiB): its members are listed,
+ *                         not probed
+ *     --scan BYTES        how much of an item the signature scan reads (default 16 MiB)
+ *     --quiet-plain       print only items a plugin took and items marked CONTAINER?
+ *
+ * Decoded content goes to unnamed temporary files ($TMPDIR, else /tmp): point TMPDIR at SSD scratch, and run it under
+ * a memory limit when it walks real files. Exit 0; 2 on a usage error. */
+#define _GNU_SOURCE
+#include "vgplugin.h"
+
+#include <dirent.h>
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+
+static int MAXDEPTH = 8, QUIET = 0;
+static uint64_t MAXDEC = 4ull << 30, SCAN = 16u << 20;
+
+/* ---- readers: a file, or extents of another reader ---------------------------------------------------------------- */
+
+typedef struct fsrc { FILE *f; } fsrc;
+static int f_read(void *c, uint64_t at, void *b, size_t n)
+{
+    FILE *f = ((fsrc *)c)->f;
+    if (fseeko(f, (off_t)at, SEEK_SET)) return VG_ERR;
+    return fread(b, 1, n, f) == n ? VG_OK : VG_ERR;
+}
+
+typedef struct xsrc { const vg_reader *base; vg_extent *ex; size_t n; } xsrc;
+static int x_read(void *c, uint64_t at, void *b, size_t n)
+{
+    xsrc *x = c;
+    unsigned char *o = b;
+    uint64_t pos = 0;
+    for (size_t i = 0; i < x->n && n; ++i) {
+        uint64_t e = x->ex[i].n;
+        if (at < pos + e) {
+            uint64_t off = at - pos, k = e - off < n ? e - off : n;
+            if (x->base->read(x->base->ctx, x->ex[i].at + off, o, (size_t)k) != VG_OK) return VG_ERR;
+            o += k; n -= (size_t)k; at += k;
+        }
+        pos += e;
+    }
+    return n ? VG_ERR : VG_OK;
+}
+
+static int w_write(void *c, const void *b, size_t n) { return fwrite(b, 1, n, (FILE *)c) == n ? VG_OK : VG_ERR; }
+
+/* ---- hints ------------------------------------------------------------------------------------------------------- */
+
+static const struct { const char *name; const char *sig; size_t n; } SIGS[] = {
+    { "PK", "PK\x03\x04", 4 }, { "Rar", "Rar!\x1a\x07", 6 }, { "7z", "7z\xbc\xaf\x27\x1c", 6 }, { "gz", "\x1f\x8b\x08\x00", 4 }, { "gz", "\x1f\x8b\x08\x08", 4 },
+    { "zstd", "\x28\xb5\x2f\xfd", 4 }, { "xz", "\xfd" "7zXZ", 5 }, { "MSCF", "MSCF\0\0\0\0", 8 }, { "ISc(", "ISc(", 4 },
+    { "RIFF", "RIFF", 4 }, { "OggS", "OggS\0", 5 }, { "PNG", "\x89PNG\r\n", 6 }, { "DDS", "DDS |", 5 }, { "JFIF", "\xff\xd8\xff\xe0", 4 },
+    { "MZ", "MZ\x90\0", 4 }, { "BZh", "BZh91AY", 7 }, { "FSB5", "FSB5", 4 }, { "BKHD", "BKHD", 4 }, { "UE", "\xc1\x83\x2a\x9e", 4 },
+    { "UnityFS", "UnityFS", 7 }, { "Yaz0", "Yaz0", 4 }, { "SARC", "SARC", 4 }, { "BSA", "BSA\0", 4 },
+};
+#define NSIGS (sizeof SIGS / sizeof SIGS[0])
+
+/* a media file whose own format repeats its signature (Ogg pages, RIFF lists) or is dense by nature */
+static int media_head(const unsigned char *h, size_t k)
+{
+    static const char *const M[] = { "OggS", "RIFF", "\x89PNG", "\xff\xd8\xff", "ID3", "BIK", "KB2", "SMK", "DDS ", "fLaC", "\x1a\x45\xdf\xa3" };
+    for (size_t i = 0; i < sizeof M / sizeof M[0]; ++i) if (k >= strlen(M[i]) && memcmp(h, M[i], strlen(M[i])) == 0) return 1;
+    if (k >= 8 && memcmp(h + 4, "ftyp", 4) == 0) return 1;
+    if (k >= 2 && h[0] == 0xFF && (h[1] & 0xE0) == 0xE0) return 1;   /* (MPEG audio) */
+    return 0;
+}
+
+static void hints(const vg_reader *r, char *out, size_t cap, int *suspect)
+{
+    unsigned cnt[NSIGS] = { 0 };
+    size_t hist[256] = { 0 }, total = 0;
+    const size_t B = 1u << 16;
+    unsigned char *buf = malloc(B + 16), head[16] = { 0 };
+    *suspect = 0;
+    out[0] = 0;
+    if (!buf) return;
+    size_t hk = r->size < 16 ? (size_t)r->size : 16;
+    if (hk) r->read(r->ctx, 0, head, hk);
+    int media = media_head(head, hk);
+    uint64_t lim = r->size < SCAN ? r->size : SCAN;
+    for (uint64_t at = 0; at < lim; at += B) {
+        size_t k = lim - at < B + 16 ? (size_t)(lim - at) : B + 16;
+        if (r->read(r->ctx, at, buf, k) != VG_OK) break;
+        size_t scan = k > B ? B : k;
+        for (size_t i = (at == 0 ? 1 : 0); i < scan; ++i)
+            for (size_t s = 0; s < NSIGS; ++s)
+                if (buf[i] == (unsigned char)SIGS[s].sig[0] && i + SIGS[s].n <= k && memcmp(buf + i, SIGS[s].sig, SIGS[s].n) == 0) cnt[s]++;
+        for (size_t i = 0; i < scan; ++i) hist[buf[i]]++;
+        total += scan;
+    }
+    /* (and a sample past the scanned part, for the density) */
+    if (r->size > lim) for (int q = 1; q <= 16; ++q) {
+        uint64_t at = r->size / 17 * (uint64_t)q;
+        size_t k = r->size - at < B ? (size_t)(r->size - at) : B;
+        if (at < lim || r->read(r->ctx, at, buf, k) != VG_OK) continue;
+        for (size_t i = 0; i < k; ++i) hist[buf[i]]++;
+        total += k;
+    }
+    free(buf);
+    size_t o = 0;
+    int any = 0;
+    for (size_t s = 0; s < NSIGS; ++s) if (cnt[s] && !(hk >= SIGS[s].n && memcmp(head, SIGS[s].sig, SIGS[s].n) == 0)) {
+        o += (size_t)snprintf(out + o, cap - o, "%s%s:%u", any ? "," : "sigs=", SIGS[s].name, cnt[s]);
+        any = 1;
+        if (o >= cap) return;
+    }
+    double h = 0;
+    for (int i = 0; i < 256 && total; ++i) if (hist[i]) { double p = (double)hist[i] / (double)total; h -= p * log2(p); }
+    if (h >= 7.5 && o < cap) o += (size_t)snprintf(out + o, cap - o, "%sdense=%.2f", o ? " " : "", h);
+    if (r->size > (1u << 20) && o < cap) o += (size_t)snprintf(out + o, cap - o, "%sbig", o ? " " : "");
+    *suspect = (any && !media) || (!media && h >= 7.5 && r->size > (1u << 20));
+}
+
+/* ---- the walk ---------------------------------------------------------------------------------------------------- */
+
+typedef struct mem { char *path; uint64_t size; uint32_t where; vg_extent *ex; size_t n; } mem;
+typedef struct mlist { mem *m; size_t n, cap; } mlist;
+
+static int collect(void *user, const vg_member *m)
+{
+    mlist *l = user;
+    if (m->kind != VG_FILE) return VG_OK;
+    if (l->n == l->cap) {
+        size_t cap = l->cap ? l->cap * 2 : 64;
+        mem *q = realloc(l->m, cap * sizeof *q);
+        if (!q) return VG_STOP;
+        l->m = q;
+        l->cap = cap;
+    }
+    mem *x = &l->m[l->n++];
+    x->path = strdup(m->path);
+    x->size = m->size;
+    x->where = m->where;
+    x->n = m->nextents;
+    x->ex = malloc((m->nextents ? m->nextents : 1) * sizeof *x->ex);
+    if (x->ex && m->nextents) memcpy(x->ex, m->extents, m->nextents * sizeof *x->ex);
+    return VG_OK;
+}
+
+static void free_list(mlist *l)
+{
+    for (size_t i = 0; i < l->n; ++i) { free(l->m[i].path); free(l->m[i].ex); }
+    free(l->m);
+}
+
+static void head_hex(const vg_reader *r, char *out)
+{
+    unsigned char h[16];
+    size_t k = r->size < 16 ? (size_t)r->size : 16;
+    out[0] = 0;
+    if (k && r->read(r->ctx, 0, h, k) == VG_OK) for (size_t i = 0; i < k; ++i) sprintf(out + 2 * i, "%02x", h[i]);
+    if (!k) strcpy(out, "-");
+}
+
+static void probe(const vg_reader *r, const char *path, int depth)
+{
+    char hex[40], why[256], hint[256] = "";
+    head_hex(r, hex);
+    const vg_plugin *took = NULL, *side = NULL;
+    mlist l = { 0 };
+    for (const vg_plugin *const *p = vg_plugins; *p && !took; ++p) {
+        if (!(*p)->recognise || !(*p)->recognise(r)) continue;
+        if ((*p)->nsides) { if (!side) side = *p; continue; }
+        why[0] = 0;
+        if ((*p)->list(r, collect, &l, why, sizeof why) == VG_OK) took = *p;
+        else { free_list(&l); memset(&l, 0, sizeof l); }
+    }
+    int suspect = 0;
+    if (!took) {
+        hints(r, hint, sizeof hint, &suspect);
+        if (!QUIET || suspect)
+            printf("%d\t%s\t%llu\t%s%s\t%s\t%s%s\n", depth, path, (unsigned long long)r->size, side ? "needs-sides:" : "none",
+                   side ? side->name : "", hex, hint, suspect ? " CONTAINER?" : "");
+        return;
+    }
+    printf("%d\t%s\t%llu\t%s %u (%zu files)\t%s\n", depth, path, (unsigned long long)r->size, took->name, took->version, l.n, hex);
+    FILE *ct = NULL;
+    vg_reader content = { 0 };
+    fsrc cf;
+    int have_content = 0;
+    if (took->decode && depth < MAXDEPTH) {
+        if (r->size > MAXDEC) printf("%d\t%s\t-\t(not decoded: over --max-decode)\n", depth, path);
+        else {
+            FILE *rc = tmpfile();
+            ct = tmpfile();
+            vg_writer W = { ct, w_write }, R = { rc, w_write };
+            char err[512] = "";
+            if (ct && rc && took->decode(r, &W, &R, err, sizeof err) == VG_OK) {
+                fflush(ct);
+                fseeko(ct, 0, SEEK_END);
+                cf.f = ct;
+                content = (vg_reader){ &cf, (uint64_t)ftello(ct), f_read };
+                have_content = 1;
+            } else printf("%d\t%s\t-\t(decode refused: %s)\n", depth, path, err);
+            if (rc) fclose(rc);
+        }
+    }
+    if (depth < MAXDEPTH)
+        for (size_t i = 0; i < l.n; ++i) {
+            mem *m = &l.m[i];
+            if (m->where == VG_IN_CONTENT && !have_content) continue;
+            xsrc xs = { m->where == VG_IN_CONTENT ? &content : r, m->ex, m->n };
+            vg_reader sub = { &xs, m->size, x_read };
+            size_t pl = strlen(path) + strlen(took->name) + strlen(m->path) + 4;
+            char *sp = malloc(pl);
+            if (!sp) break;
+            snprintf(sp, pl, "%s#%s:%s", path, took->name, m->path);
+            probe(&sub, sp, depth + 1);
+            free(sp);
+        }
+    if (ct) fclose(ct);
+    free_list(&l);
+}
+
+static void probe_file(const char *path)
+{
+    FILE *f = fopen(path, "rb");
+    if (!f) { printf("0\t%s\t-\t(does not open)\n", path); return; }
+    fseeko(f, 0, SEEK_END);
+    fsrc s = { f };
+    vg_reader r = { &s, (uint64_t)ftello(f), f_read };
+    probe(&r, path, 0);
+    fclose(f);
+}
+
+static void walk(const char *path)
+{
+    struct stat st;
+    if (lstat(path, &st) != 0) { printf("0\t%s\t-\t(does not exist)\n", path); return; }
+    if (S_ISREG(st.st_mode)) { probe_file(path); return; }
+    if (!S_ISDIR(st.st_mode)) return;
+    struct dirent **names;
+    int n = scandir(path, &names, NULL, alphasort);
+    for (int i = 0; i < n; ++i) {
+        if (strcmp(names[i]->d_name, ".") && strcmp(names[i]->d_name, "..")) {
+            size_t pl = strlen(path) + strlen(names[i]->d_name) + 2;
+            char *sp = malloc(pl);
+            if (sp) { snprintf(sp, pl, "%s/%s", path, names[i]->d_name); walk(sp); free(sp); }
+        }
+        free(names[i]);
+    }
+    if (n >= 0) free(names);
+}
+
+int main(int argc, char **argv)
+{
+    int k = 1;
+    for (; k < argc && argv[k][0] == '-' && argv[k][1] == '-'; ++k) {
+        if (!strcmp(argv[k], "--quiet-plain")) QUIET = 1;
+        else if (k + 1 < argc && !strcmp(argv[k], "--depth")) MAXDEPTH = atoi(argv[++k]);
+        else if (k + 1 < argc && !strcmp(argv[k], "--max-decode")) MAXDEC = strtoull(argv[++k], NULL, 10);
+        else if (k + 1 < argc && !strcmp(argv[k], "--scan")) SCAN = strtoull(argv[++k], NULL, 10);
+        else { fprintf(stderr, "plugprobe: unknown option %s\n", argv[k]); return 2; }
+    }
+    if (k >= argc) {
+        fprintf(stderr, "usage: plugprobe [--depth N] [--max-decode BYTES] [--scan BYTES] [--quiet-plain] <file or folder>...\n"
+                        "  each item: depth, path (container#PLUGIN:member), size, the plugin that took it (or none), first 16 bytes, hints\n");
+        return 2;
+    }
+    setvbuf(stdout, NULL, _IOLBF, 0);
+    for (; k < argc; ++k) walk(argv[k]);
+    return 0;
+}
