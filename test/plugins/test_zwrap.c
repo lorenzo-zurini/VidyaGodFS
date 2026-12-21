@@ -255,8 +255,9 @@ static void case_lod(void)
     ptest_buf c2, r2;
     CHECK(do_decode(s.p, s.n, &c2, &r2, err) == VG_ERR && strstr(err, "3001"));
     free(c2.p); free(r2.p);
-    /* a file inside the directory: not this format */
-    p32(s.p + 92 + 16, 100);
+    /* a file inside the directory (the stored one, made 100 bytes at 100): not this format */
+    p32(s.p + 92 + 32 + 16, 100);
+    p32(s.p + 92 + 32 + 20, 100);
     r = ptest_reader(&m, s.p, s.n);
     CHECK(!P->recognise(&r));
     free(s.p);
