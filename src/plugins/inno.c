@@ -91,6 +91,12 @@
  * {tmp} (their scripts inflate and rename them after Inno has installed them): those members are listed as Inno has
  * them, the zlib streams; inflating them is a layer over the member (a zlib format), not this plugin's.
  *
+ * VERSION 2 of INNOEXE decodes and encodes as version 1 (its records are version 1's, and either version reads them), and
+ * lists one more member: "{srcexe}" (Inno's constant for the setup program), the content's first bytes, which are the
+ * setup program's own bytes (its loader, setup header and setup.e32, the data cut out), so that the INNOSETUP plugin
+ * decodes them in turn. A file entry that already takes that path keeps it, and the member is "{srcexe}~2" (or ~3, …).
+ * A data-less setup program still lists nothing (its bytes are all in the record).
+ *
  * Member paths: a file entry's destination as Inno has it, UTF-16 made UTF-8, with '\' and '/' both separating parts
  * (so "{app}\data\a.dat" is "{app}/data/a.dat": Inno's constants stay as the text of the first part); empty and "."
  * parts dropped, ".." made "%2E%2E", control characters %XX, an empty name "%2E". File entries with no data entry (the
@@ -1271,7 +1277,11 @@ static lmem *sset_find(sset *S, const char *p, size_t n)
     return &S->t[i];
 }
 
-static int inno_members(const setup *S, const layout *L, vg_member_fn fn, void *user, char *err, size_t errlen)
+#define LOC_SRCEXE (UINT32_MAX - 1u)   /* (INNOEXE 2) the member of the setup program's own bytes */
+
+/* the members; srcexe > 0 (INNOEXE 2): also "{srcexe}", content [0, srcexe), named after Inno's constant for the setup
+ * program (when a file entry takes that path, "{srcexe}~2", …) */
+static int inno_members(const setup *S, const layout *L, uint64_t srcexe, vg_member_fn fn, void *user, char *err, size_t errlen)
 {
     int rc = VG_ERR;
     char tmp[VG_MAX_PATH + 16];
@@ -1298,7 +1308,7 @@ static int inno_members(const setup *S, const layout *L, vg_member_fn fn, void *
     Set.cap = 64;
     while (Set.cap < 2 * (S->nf + nfold) + 64) Set.cap *= 2;
     Set.t = zalloc_n(Set.cap, sizeof *Set.t);
-    m = zalloc_n(S->nf + nfold, sizeof *m);
+    m = zalloc_n(S->nf + nfold + 1, sizeof *m);
     if (!Set.t || !m) { fail(err, errlen, "out of memory"); goto out; }
     char *P = (char *)pool.p;
     for (uint32_t i = 0; i < S->nf; i++) {
@@ -1330,11 +1340,27 @@ static int inno_members(const setup *S, const layout *L, vg_member_fn fn, void *
             break;
         }
     }
+    if (srcexe) {   /* (INNOEXE 2) after every file entry, so that none is renamed for it */
+        static const char SRCEXE[] = "{srcexe}";
+        lmem *e = sset_find(&Set, SRCEXE, 8);
+        if (!e->p) { e->p = (char *)SRCEXE; e->n = 8; e->loc = LOC_SRCEXE; Set.n++; m[nm++] = *e; }
+        else for (uint32_t k = 2;; k++) {
+            int tn = snprintf(tmp, sizeof tmp, "%s~%u", SRCEXE, k);
+            lmem *f = sset_find(&Set, tmp, (size_t)tn);
+            if (f->p) continue;
+            char *q = malloc((size_t)tn + 1);
+            if (!q) { fail(err, errlen, "out of memory"); goto out; }
+            memcpy(q, tmp, (size_t)tn + 1);
+            buf_put(&names, &q, sizeof q);
+            f->p = q; f->n = (uint32_t)tn; f->loc = LOC_SRCEXE; Set.n++; m[nm++] = *f;
+            break;
+        }
+    }
     if (names.oom || nm > VG_MAX_MEMBERS) { fail(err, errlen, names.oom ? "out of memory" : "more than %u members", VG_MAX_MEMBERS); }
     else {
         qsort(m, nm, sizeof *m, lmem_cmp);
         size_t total = 0;
-        for (size_t i = 0; i < nm; i++) if (m[i].loc != UINT32_MAX && S->d[m[i].loc].size) total++;
+        for (size_t i = 0; i < nm; i++) if (m[i].loc == LOC_SRCEXE || (m[i].loc != UINT32_MAX && S->d[m[i].loc].size)) total++;
         if (total > VG_MAX_EXTENTS) fail(err, errlen, "more than %u extents", VG_MAX_EXTENTS);
         else {
             rc = VG_OK;
@@ -1344,7 +1370,11 @@ static int inno_members(const setup *S, const layout *L, vg_member_fn fn, void *
                 memcpy(tmp, m[i].p, m[i].n); tmp[m[i].n] = 0;
                 M.path = tmp; M.where = VG_IN_CONTENT;
                 if (m[i].loc == UINT32_MAX) M.kind = VG_DIR;
-                else {
+                else if (m[i].loc == LOC_SRCEXE) {
+                    M.kind = VG_FILE; M.size = srcexe;
+                    X.at = 0; X.n = srcexe;
+                    M.nextents = 1; M.extents = &X;
+                } else {
                     const dentry *D = &S->d[m[i].loc];
                     M.kind = VG_FILE; M.size = D->size;
                     X.at = L->c[L->dchunk[m[i].loc]].cstart + D->sub; X.n = D->size;
@@ -1379,7 +1409,18 @@ static int innoexe_list(const vg_reader *container, vg_member_fn fn, void *user,
     if (dataless_parse(container, NULL, 0) == VG_OK) return VG_OK;   /* (no members) */
     setup S; layout L;
     if (open_layout(MODE_EXE, container, NULL, &S, &L, err, errlen)) return VG_ERR;
-    int rc = inno_members(&S, &L, fn, user, err, errlen);
+    int rc = inno_members(&S, &L, 0, fn, user, err, errlen);
+    layout_free(&L); setup_free(&S);
+    return rc;
+}
+
+/* INNOEXE 2: as version 1, and the setup program's own bytes (the content's first L.head bytes) as "{srcexe}" */
+static int innoexe2_list(const vg_reader *container, vg_member_fn fn, void *user, char *err, size_t errlen)
+{
+    if (dataless_parse(container, NULL, 0) == VG_OK) return VG_OK;   /* (no members: its bytes are all in the record) */
+    setup S; layout L;
+    if (open_layout(MODE_EXE, container, NULL, &S, &L, err, errlen)) return VG_ERR;
+    int rc = inno_members(&S, &L, L.head, fn, user, err, errlen);
     layout_free(&L); setup_free(&S);
     return rc;
 }
@@ -1388,7 +1429,7 @@ static int inno_list_sides(const vg_reader *container, const vg_reader *sides, v
 {
     setup S; layout L;
     if (open_layout(MODE_SLICES, container, &sides[0], &S, &L, err, errlen)) return VG_ERR;
-    int rc = inno_members(&S, &L, fn, user, err, errlen);
+    int rc = inno_members(&S, &L, 0, fn, user, err, errlen);
     layout_free(&L); setup_free(&S);
     return rc;
 }
@@ -2266,5 +2307,13 @@ const vg_plugin vg_plugin_innoexe = {
     "Inno Setup 5.5.0-5.6.2 (Unicode) and 6.0-6.3 setup program holding its own data; LZMA2 made again by the LZMA SDK 9.20; "
     "a data-less setup program of any other version (5.1.10's) kept whole in the record",
     innoexe_recognise, innoexe_list, innoexe_decode, innoexe_encoded_size, innoexe_encoder_open, inno_encode, enc_close,
+    0, NULL, NULL, NULL, NULL   /* no side inputs */
+};
+
+const vg_plugin vg_plugin_innoexe2 = {
+    VG_PLUGIN_ABI, "INNOEXE", 2,
+    "Inno Setup setup program holding its own data, as version 1 (the same content and record), and the setup program's "
+    "own bytes (its loader, setup header and setup.e32: INNOSETUP's) listed as the member {srcexe}",
+    innoexe_recognise, innoexe2_list, innoexe_decode, innoexe_encoded_size, innoexe_encoder_open, inno_encode, enc_close,
     0, NULL, NULL, NULL, NULL   /* no side inputs */
 };

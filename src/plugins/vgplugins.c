@@ -171,6 +171,13 @@ extern const vg_plugin vg_plugin_ar;
 extern const vg_plugin vg_plugin_retropak;
 extern const vg_plugin vg_plugin_repak;
 /* (end stage2-archives) */
+/* archives-1221: parked plugins landed, and new archive formats */
+extern const vg_plugin vg_plugin_clpaq;
+extern const vg_plugin vg_plugin_roviolua;
+extern const vg_plugin vg_plugin_peovl;
+extern const vg_plugin vg_plugin_innosetup;
+extern const vg_plugin vg_plugin_innoexe2;
+/* (end archives-1221) */
 const vg_plugin *const vg_plugins[] = {
     &vg_plugin_afs,
     &vg_plugin_akpk,
@@ -334,6 +341,13 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_retropak,
     &vg_plugin_repak,
     /* (end stage2-archives) */
+    /* archives-1221 */
+    &vg_plugin_clpaq,
+    &vg_plugin_roviolua,
+    &vg_plugin_peovl,
+    &vg_plugin_innosetup,
+    &vg_plugin_innoexe2,
+    /* (end archives-1221) */
     NULL
 };
 

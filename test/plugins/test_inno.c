@@ -26,7 +26,7 @@
 #include <time.h>
 #include <unistd.h>
 
-extern const vg_plugin vg_plugin_inno, vg_plugin_innoexe;
+extern const vg_plugin vg_plugin_inno, vg_plugin_innoexe, vg_plugin_innoexe2;
 
 /* ------------------------------------------------------------------------------------------------------------------ */
 /* building blocks                                                                                                      */
@@ -794,6 +794,67 @@ static void test_dataless(void)
     fprintf(stderr, "data-less: 5.1.10 kept whole in the record, made again; 5.5.0 by the general path; data entries, data bytes and damaged records refused\n");
 }
 
+/* INNOEXE 2: version 1's content and record, version 1's members, and the setup program's own bytes as "{srcexe}" (here
+ * "{srcexe}~2": a file entry takes "{srcexe}" first); a data-less program still lists nothing */
+static void test_innoexe2(void)
+{
+    const vg_plugin *P2 = &vg_plugin_innoexe2;
+    CHECK(vg_plugin_find("INNOEXE", 2) == P2 && P2->nsides == 0 && P2->decode && P2->encoder_open);
+    sfile F[16]; sdata D[16];
+    int k = synth(F, D, 0), nf = k / 100, nd = k % 100;
+    F[nf++] = (sfile){ "{srcexe}", 0 };
+    inst I;
+    build(&I, F, nf, D, nd, 0, 0, 4, "Inno Setup Setup Data (5.6.2) (u)");
+    run R1, R2;
+    CHECK(do_decode(&I, &R1) == VG_OK);
+    memset(&R2, 0, sizeof R2);
+    ptest_mem mc;
+    vg_reader c = ptest_reader(&mc, I.exe.p, I.exe.n);
+    vg_writer wc = ptest_writer(&R2.content), wr = ptest_writer(&R2.record);
+    CHECK(P2->recognise(&c) == 1);
+    CHECK(P2->decode(&c, &wc, &wr, R2.err, sizeof R2.err) == VG_OK);
+    CHECK(P2->list(&c, lst_fn, &R2.L, R2.err, sizeof R2.err) == VG_OK);
+    CHECK(R2.content.n == R1.content.n && memcmp(R2.content.p, R1.content.p, R1.content.n) == 0);
+    CHECK(R2.record.n == R1.record.n && memcmp(R2.record.p, R1.record.p, R1.record.n) == 0);
+    CHECK(R2.L.n == R1.L.n + 1);
+    int ok_same = 1;
+    for (int i = 0; i < R1.L.n && i < 64; i++) {
+        int j = lst_find(&R2.L, R1.L.paths[i]);
+        if (j < 0 || R2.L.size[j] != R1.L.size[i] || R2.L.at[j] != R1.L.at[i] || R2.L.kind[j] != R1.L.kind[i]) ok_same = 0;
+    }
+    CHECK(ok_same);
+    CHECK(lst_find(&R2.L, "{srcexe}") >= 0 && member_is(&R2, "{srcexe}", D[0].bytes, D[0].n));   /* the file entry's */
+    const size_t head = I.exe.n - I.data.n;
+    unsigned char *own = malloc(head);
+    memcpy(own, I.exe.p, 0x400); memcpy(own + 0x400, I.exe.p + 0x400 + I.data.n, head - 0x400);
+    CHECK(member_is(&R2, "{srcexe}~2", own, head));
+    int sorted = 1;
+    for (int i = 1; i < R2.L.n && i < 64; i++) if (strcmp(R2.L.paths[i - 1], R2.L.paths[i]) >= 0) sorted = 0;
+    CHECK(sorted);
+    /* version 2's encoder over version 1's record */
+    ptest_mem cm, rm;
+    vg_reader cr = ptest_reader(&cm, R1.content.p, R1.content.n), rr = ptest_reader(&rm, R1.record.p, R1.record.n);
+    char err[256];
+    CHECK(P2->encoded_size(&cr, &rr, err, sizeof err) == I.exe.n);
+    void *E = P2->encoder_open(&cr, &rr, err, sizeof err);
+    unsigned char *o = malloc(I.exe.n);
+    CHECK(E && P2->encode(E, 0, o, I.exe.n, err, sizeof err) == VG_OK && memcmp(o, I.exe.p, I.exe.n) == 0);
+    if (E) P2->encoder_close(E);
+    fprintf(stderr, "INNOEXE 2: %d members (version 1: %d), {srcexe}~2 of %zu bytes\n", R2.L.n, R1.L.n, head);
+    free(o); free(own);
+    free(R1.content.p); free(R1.record.p); free(R2.content.p); free(R2.record.p);
+    free(I.exe.p); free(I.data.p);
+    for (int i = 0; i < nd; i++) free(D[i].bytes);
+    /* data-less: nothing listed */
+    sfile G[1] = { { "{app}\\unins000.exe", -1 } };
+    build(&I, G, 1, NULL, 0, 0, 0, 4, "Inno Setup Setup Data (5.1.10)");
+    lst L;
+    memset(&L, 0, sizeof L);
+    c = ptest_reader(&mc, I.exe.p, I.exe.n);
+    CHECK(P2->list(&c, lst_fn, &L, err, sizeof err) == VG_OK && L.n == 0);
+    free(I.exe.p); free(I.data.p);
+}
+
 /* ------------------------------------------------------------------------------------------------------------------ */
 /* real installers                                                                                                      */
 
@@ -954,6 +1015,7 @@ int main(int argc, char **argv)
     test_synthetic(1, 1);
     test_refusals();
     test_dataless();
+    test_innoexe2();
     test_versions();
     test_refusals6();
     test_structured_fuzz(argc > 1 ? atoi(argv[1]) : 150);
