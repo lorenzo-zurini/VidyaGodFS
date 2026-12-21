@@ -74,6 +74,14 @@ static void case_made(void)
     p32(f.p, g32(f.p) - 1);
     vg_reader cut = ptest_reader(&m, f.p, f.n - 1);
     CHECK(!P->recognise(&cut));
+    {   /* a byte after the index: not recognised */
+        ptest_buf g = { 0 };
+        wbytes(&g, f.p, f.n); w8(&g, 0);
+        ptest_mem gm;
+        vg_reader rg = ptest_reader(&gm, g.p, g.n);
+        CHECK(!P->recognise(&rg));
+        free(g.p);
+    }
     size_t ia = g32(f.p);
     f.p[ia] = 'X';
     CHECK(!P->recognise(&r) && do_list(f.p, f.n, &l, err) == VG_ERR);

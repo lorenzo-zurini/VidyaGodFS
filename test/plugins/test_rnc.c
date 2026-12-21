@@ -80,6 +80,8 @@ static ptest_buf rnc1(const unsigned char *d, size_t n, unsigned per, unsigned m
         wbytes(&w.b, d + at, L);
         at += L;
     } while (k < nm);
+    /* ProPack writes only the bytes its last bits need: the last word cut to its low byte when it ends the stream */
+    if (w.have && w.used <= 8 && w.word + 2 == w.b.n) w.b.n--;
     free(it);
     return w.b;
 }
@@ -101,12 +103,14 @@ static unsigned char D[60000];
 
 static void case_codec(void)
 {
-    static const unsigned per[] = { 65535, 7, 2, 3 };
-    static const unsigned minm[] = { 3, 2, 0, 5 };
+    static const unsigned per[] = { 65535, 7, 2, 3, 65535 };
+    static const unsigned minm[] = { 3, 2, 0, 5, 3 };
+    int cut = 0;
     unsigned char *o = malloc(sizeof D + 1), *wd = malloc(200000), *s2 = malloc(200000);
-    for (int c = 0; c < 4; ++c) {
-        size_t n = c == 2 ? 3000 : 20000;
+    for (int c = 0; c < 5; ++c) {
+        size_t n = c == 2 ? 3000 : c == 4 ? 20001 : 20000;
         ptest_buf s = rnc1(D, n, per[c], minm[c]);
+        cut += (int)(s.n & 1);
         size_t wn = 0, used = 0;
         o[n] = 0xA5;
         int ok = rnc1_split(s.p, s.n, o, n, wd, &wn, &used) == 0 && used == s.n && memcmp(o, D, n) == 0 && o[n] == 0xA5;
@@ -123,6 +127,7 @@ static void case_codec(void)
         CHECK(rnc1_split(s.p, s.n / 2, o, n, wd, &wn, &used) == -1);
         free(s.p);
     }
+    CHECK(cut > 0);   /* (a stream whose last word is cut to one byte was made) */
     /* a table whose codes do not cover what is sent: refused */
     {
         wr w;

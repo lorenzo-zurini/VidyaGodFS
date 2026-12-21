@@ -213,6 +213,16 @@ static void case_refusals(void)
     ptest_mem m;
     vg_reader rd = ptest_reader(&m, v.p, v.n - 1);
     CHECK(!P->recognise(&rd));   /* the walk does not end at the end */
+    {   /* SCI1 headers, one type byte without its top bit: no header kind walks it */
+        vres q[] = { { 0, 3, 0, TEXT, 40, 0, { 0 } }, { 1, 4, 0, TEXT + 40, 40, 0, { 0 } } };
+        ptest_buf v1 = volume(q, 2, 1);
+        ptest_mem m1;
+        vg_reader r1 = ptest_reader(&m1, v1.p, v1.n);
+        CHECK(P->recognise(&r1));
+        v1.p[9 + 40] &= 0x7F;
+        CHECK(!P->recognise(&r1));
+        free(v1.p);
+    }
     v.p[6] = 9;                  /* a method no SCI0 volume has */
     rd = ptest_reader(&m, v.p, v.n);
     CHECK(!P->recognise(&rd));
