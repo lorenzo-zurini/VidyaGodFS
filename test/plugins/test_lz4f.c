@@ -91,6 +91,17 @@ int main(int argc, char **argv)
         one("random (stored blocks)", &f, rnd, 100000, 400);
         free(f.p);
     }
+    /* linked: a stored block, then a block whose matches reach into it (the window after a stored block) */
+    {
+        unsigned char *d = malloc(2 * 65536);
+        memcpy(d, rnd, 65536 < 100000 ? 65536 : 100000);
+        memcpy(d + 65536, d, 65536);
+        ptest_buf f = { 0 };
+        frame(&f, d, 2 * 65536, 1, 0, 1, 0, 0);
+        one("linked: a stored block, then one matching into it", &f, d, 2 * 65536, 66000);
+        free(f.p);
+        free(d);
+    }
     /* a skippable frame, two frames, bytes after */
     {
         ptest_buf f = { 0 };
