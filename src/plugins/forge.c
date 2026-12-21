@@ -128,11 +128,11 @@ static int fopen_(farc *a, const vg_reader *c, int sizes, char *err, size_t errl
         fent *e = &a->e[i];
         unsigned char fh[8 + 8];
         if (e->off < lo || e->off > c->size || c->size - e->off < HDR || e->size > c->size - e->off - HDR) {
-            ffree(a); sr_seterr(err, errlen, "forge: a datafile at %llu overlaps another or runs past the end", (unsigned long long)e->off); return VG_ERR;
+            sr_seterr(err, errlen, "forge: a datafile at %llu overlaps another or runs past the end", (unsigned long long)e->off); ffree(a); return VG_ERR;
         }
         if (sr_rd(c, e->off, fh, 8) != VG_OK || memcmp(fh, "FILEDATA", 8) != 0 || sr_rd(c, e->off + 391, fh, 8) != VG_OK ||
             rd32(fh) != e->id || rd32(fh + 4) != e->size) {
-            ffree(a); sr_seterr(err, errlen, "forge: the datafile at %llu has no header naming it", (unsigned long long)e->off); return VG_ERR;
+            sr_seterr(err, errlen, "forge: the datafile at %llu has no header naming it", (unsigned long long)e->off); ffree(a); return VG_ERR;
         }
         e->data_at = e->off + HDR;
         e->end = e->data_at + e->size;
