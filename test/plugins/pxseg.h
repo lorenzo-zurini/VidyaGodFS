@@ -139,4 +139,26 @@ __attribute__((unused)) static void xdamaged_records(const unsigned char *a, siz
     free(o);
 }
 
+/* random damage (pconsole.h's fuzz), for a listed-only plugin too: list only when it has no decode */
+__attribute__((unused)) static void xfuzz(const unsigned char *a, size_t n, const vg_reader *sides, int rounds)
+{
+    if (P->decode || P->decode_sides) { fuzz(a, n, sides, rounds); return; }
+    unsigned char *b = malloc(n ? n : 1);
+    for (int r = 0; r < rounds; ++r) {
+        memcpy(b, a, n);
+        int hits = 1 + (int)(rnd() % 4);
+        for (int k = 0; k < hits && n; ++k) b[(size_t)(rnd() % (r % 2 ? n : (n < 256 ? n : 256)))] = (unsigned char)rnd();
+        size_t m = r % 7 == 0 && n ? (size_t)(rnd() % n) : n;
+        ptest_mem mm;
+        vg_reader rr = ptest_reader(&mm, b, m);
+        if (!P->nsides) (void)P->recognise(&rr);
+        listing l;
+        char err[256];
+        if (do_list(b, m, sides, &l, err) == VG_OK)
+            for (size_t i = 0; i < l.n; ++i) CHECK(l.m[i].where != VG_IN_CONTAINER || l.m[i].nx == 0 || l.m[i].end <= m);
+        free_listing(&l);
+    }
+    free(b);
+}
+
 #endif /* PXSEG_H */
