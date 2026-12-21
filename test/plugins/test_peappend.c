@@ -118,6 +118,9 @@ static void case_popcap(void)
     CHECK(ps_member_is(&l, "stub.exe", a.p, a.p, E));
     ps_free_listing(&l);
     ps_hostile_container(P, a.p, a.n, a.n, 100);
+    a.p[E + 418 + in.n + 18 + 2] = 1;                        /* a byte after the end marker that is not zero */
+    CHECK(ps_recognise(P, a.p, a.n) == 0);
+    a.p[E + 418 + in.n + 18 + 2] = 0;
     a.p[E + 418 + in.n + 3] = 'X';                           /* the end marker */
     CHECK(ps_recognise(P, a.p, a.n) == 0);
     free(a.p); free(in.p); free(sigb);
