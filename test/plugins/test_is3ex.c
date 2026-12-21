@@ -75,6 +75,9 @@ int main(int argc, char **argv)
     b_u8(&a, 0);
     CHECK(ps_recognise(P, a.p, a.n) == 0);
     a.n--;
+    a.p[1] ^= 1;                                             /* the signature */
+    CHECK(ps_recognise(P, a.p, a.n) == 0);
+    a.p[1] ^= 1;
     p32(a.p + 82, a.p[82] + 1u);                              /* the first stream's offset one on */
     CHECK(ps_recognise(P, a.p, a.n) == 0);
     free(a.p);
