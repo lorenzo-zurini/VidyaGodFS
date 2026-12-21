@@ -100,6 +100,29 @@ static void case_bink(void)
     free(a.p); free(v);
 }
 
+static void case_popcap(void)
+{
+    ptest_buf a, in;
+    size_t E = ppe_make(&a, 2, 1500, NULL);
+    size_t inner = ppe_make(&in, 2, 3000, NULL);
+    unsigned char *sigb = ps_bytes(700, 1);
+    ppe_set_cert(&in, (uint32_t)inner, 700); b_put(&in, sigb, 700);
+    b_put(&a, "!popcapdrmprotect!", 18); b_zeros(&a, 400);
+    b_put(&a, in.p, in.n);
+    b_put(&a, "!popcapdrmprotend!", 18); b_zeros(&a, 4);
+    ppe_set_cert(&a, (uint32_t)a.n, 500); b_put(&a, sigb, 500);
+    listing l;
+    char err[256] = "";
+    CHECK(ps_list(P, a.p, a.n, &l, err) == VG_OK && l.n == 2);
+    CHECK(ps_member_is(&l, "game.exe", a.p, in.p, in.n));
+    CHECK(ps_member_is(&l, "stub.exe", a.p, a.p, E));
+    ps_free_listing(&l);
+    ps_hostile_container(P, a.p, a.n, a.n, 100);
+    a.p[E + 418 + in.n + 3] = 'X';                           /* the end marker */
+    CHECK(ps_recognise(P, a.p, a.n) == 0);
+    free(a.p); free(in.p); free(sigb);
+}
+
 int main(int argc, char **argv)
 {
     P = vg_plugin_find("PEAPPEND", 1);
@@ -111,6 +134,7 @@ int main(int argc, char **argv)
     case_net(6, 1);
     case_ue3();
     case_bink();
+    case_popcap();
     for (int i = 1; i < argc; ++i) {
         size_t n;
         unsigned char *x = ptest_slurp(argv[i], &n);

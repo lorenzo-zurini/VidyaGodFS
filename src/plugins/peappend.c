@@ -20,9 +20,13 @@
  *     4, plus 8), then nothing but zero bytes (and the program's signature, when it has one) to the end. Members:
  *     "movie.bik", "stub.exe".
  *
+ *   - PopCap's DRM wrapper (Bejeweled's WinBej.exe): after the sections "!popcapdrmprotect!", zero bytes, the wrapped
+ *     program (not encrypted: it ends where its own signature ends), "!popcapdrmprotend!", up to 8 zero bytes, then the
+ *     wrapper's signature or the file's end. Members: "game.exe" (the wrapped program), "stub.exe".
+ *
  * RECORD: none (listed only; layout PEAPPEND/1 names this listing, which never changes within this version).
  *
- * Recognised: a PE with one of the three, every offset and size inside the file, at most VG_MAX_MEMBERS files.
+ * Recognised: a PE with one of the four, every offset and size inside the file, at most VG_MAX_MEMBERS files.
  */
 #include "vgplugin.h"
 #include "arcnames.h"
@@ -224,6 +228,28 @@ static int read_ue3(const vg_reader *c, const peh_info *pi, pa *p)
     return add(p, "stub.exe", 8, 0, pi->end);
 }
 
+/* ---- PopCap's DRM wrapper ---- */
+
+static int read_popcap(const vg_reader *c, const peh_info *pi, pa *p)
+{
+    static const char M1[] = "!popcapdrmprotect!", M2[] = "!popcapdrmprotend!";
+    unsigned char b[1024];
+    uint64_t at = pi->end, end = pi->cert_n && pi->cert_at >= pi->end ? pi->cert_at : c->size;
+    if (end - at < sizeof b || peh_rd(c, at, b, sizeof b) != VG_OK || memcmp(b, M1, 18) != 0) return VG_ERR;
+    size_t z = 18;
+    while (z < sizeof b && b[z] == 0) ++z;                                 /* zeros, then the program */
+    if (z + 2 > sizeof b || b[z] != 'M' || b[z + 1] != 'Z') return VG_ERR;
+    uint64_t n;
+    if (pe_len(c, at + z, &n) != VG_OK || n > end - at - z || end - at - z - n < 18) return VG_ERR;
+    uint64_t q = at + z + n;
+    unsigned char t[18 + 8] = { 0 };
+    size_t tn = end - q < sizeof t ? (size_t)(end - q) : sizeof t;
+    if (end - q > sizeof t || peh_rd(c, q, t, tn) != VG_OK || memcmp(t, M2, 18) != 0) return VG_ERR;
+    for (size_t i = 18; i < tn; ++i) if (t[i]) return VG_ERR;
+    if (add(p, "game.exe", 8, at + z, n) != VG_OK) return VG_ERR;
+    return add(p, "stub.exe", 8, 0, pi->end);
+}
+
 /* ---- a Bink video after the sections ---- */
 
 static int read_bink(const vg_reader *c, const peh_info *pi, pa *p)
@@ -256,6 +282,8 @@ static int read_pa(const vg_reader *c, pa *p)
     pa_free(p);
     if (pi->end < c->size && read_bink(c, pi, p) == VG_OK) { rc = VG_OK; goto done; }
     pa_free(p);
+    if (pi->end < c->size && read_popcap(c, pi, p) == VG_OK) { rc = VG_OK; goto done; }
+    pa_free(p);
     if (read_net(c, pi, p) == VG_OK) { rc = VG_OK; goto done; }
     pa_free(p);
 done:
@@ -275,7 +303,7 @@ static int peappend_recognise(const vg_reader *c)
 static int peappend_list(const vg_reader *c, vg_member_fn fn, void *user, char *err, size_t errlen)
 {
     pa p;
-    if (read_pa(c, &p) != VG_OK) { seterr(err, errlen, WHO ": not a program with a .NET bundle, UE3 redistributable parts or a Bink video"); return VG_ERR; }
+    if (read_pa(c, &p) != VG_OK) { seterr(err, errlen, WHO ": not a program with a .NET bundle, UE3 redistributable parts, a Bink video or a PopCap-wrapped program"); return VG_ERR; }
     int rc = vgarc_emit(p.e, p.n, 0, VG_IN_CONTAINER, WHO, fn, user, err, errlen);
     pa_free(&p);
     return rc;
@@ -284,7 +312,7 @@ static int peappend_list(const vg_reader *c, vg_member_fn fn, void *user, char *
 const vg_plugin vg_plugin_peappend = {
     VG_PLUGIN_ABI, "PEAPPEND", 1,
     "Windows program carrying whole files: a .NET single-file bundle's files, Unreal Engine 3's redistributable parts, an "
-    "appended Bink video; the program and each file as ranges of the file",
+    "appended Bink video, the program PopCap's DRM wraps; the program and each file as ranges of the file",
     peappend_recognise, peappend_list, NULL, NULL, NULL, NULL, NULL,
     0, NULL, NULL, NULL, NULL   /* no side inputs */
 };
