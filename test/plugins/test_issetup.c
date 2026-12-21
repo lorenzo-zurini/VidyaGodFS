@@ -65,6 +65,10 @@ int main(int argc, char **argv)
         }
         ps_free_listing(&l);
         ps_hostile_container(P, a.p, a.n, E + 46 + 312 * 2, 200);
+        size_t keep = a.n;
+        b_zeros(&a, 70000);                                  /* more than 64 KiB after the last file */
+        CHECK(ps_recognise(P, a.p, a.n) == 0);
+        a.n = keep;
         p32(a.p + E + 46 + 268, 0x7fffffff);                 /* the first file's size past the end */
         CHECK(ps_recognise(P, a.p, a.n) == 0);
         free(a.p);
