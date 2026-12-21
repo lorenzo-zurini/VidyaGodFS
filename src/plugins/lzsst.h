@@ -51,6 +51,15 @@ size_t lzsst_ok_rel(lzsst *w, const unsigned char *dec, size_t dn, const unsigne
  * (a match reaching before the start, the stream running out). */
 size_t lzsst_ok_rel_decode(const unsigned char *src, size_t n, unsigned char *out, size_t dn);
 
+/* LZSS.C's own stream of dec[0, dn): the ring's first N - F places filled with `fill` (LZSS.C: spaces; Sega's AKLZ:
+ * zeros) and inserted as strings before the start (a match may reach into them), a match stored as its ring place
+ * (absolute: the low 8 bits, then the high 4 bits in the top nibble of the next byte, the length - 3 in its low one),
+ * flag bytes before each 8 items, bit set = a literal, low bit first. Its length; more than cap when it does not fit. */
+size_t lzsst_ok_abs(lzsst *w, const unsigned char *dec, size_t dn, unsigned char fill, unsigned char *out, size_t cap);
+/* its decoder (the ring filled alike, its last F places zeros): exactly dn bytes; the stream's bytes used, SIZE_MAX when
+ * it runs out first */
+size_t lzsst_ok_abs_decode(const unsigned char *src, size_t n, unsigned char fill, unsigned char *out, size_t dn);
+
 /* Total Annihilation's LZSS of dec[0, dn) into out (room: cap bytes), the end marker included. Its length; more than
  * cap when it does not fit. */
 size_t lzsst_nel_ta(lzsst *w, const unsigned char *dec, size_t dn, unsigned char *out, size_t cap);
