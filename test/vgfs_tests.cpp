@@ -12584,9 +12584,10 @@ TEST(stage2_archives_through_the_host) {
 
 // ==========================================================================
 // arc-codecs (12-21; their own tests: test/plugins/test_xrdb.c, test_scivol.c, test_ubihx.c, test_cpacnt.c,
-// test_aklz.c, test_lzhuf.c): an X-Ray .db (an LZHUF file list, a stored file), an SCI0 resource volume (an LZW
-// resource made by scicomp, a stored one), a CPA .cnt (a masked file), an AKLZ file (lzsst_ok_abs) decoded through the
-// host and made again bit for bit by CodedSource; an Hx file listed, its wave object as its RIFF.
+// test_aklz.c, test_lzhuf.c, test_rnc.c): an X-Ray .db (an LZHUF file list, a stored file), an SCI0 resource volume
+// (an LZW resource made by scicomp, a stored one), a CPA .cnt (a masked file), an AKLZ file (lzsst_ok_abs) and an RNC1
+// file (a stream written bit by bit here) decoded through the host and made again bit for bit by CodedSource; an Hx
+// file listed, its wave object as its RIFF.
 // ==========================================================================
 TEST(arc_codecs_through_the_host) {
     std::string Text;
@@ -12650,6 +12651,32 @@ TEST(arc_codecs_through_the_host) {
         A.insert(A.end(), S.begin(), S.end());
         NxCoded X = NxRound("AKLZ", 1, A);
         CHECK(X.Ok && X.C == T && X.Ms.size() == 1 && X.Ms[0].path == "data");
+    }
+    // ---- RNC: "ABCABCABC" as one chunk (a run of 3, a match of 6 at distance 3, a run of 0) by a small bit writer
+    {
+        std::vector<uint8_t> S;
+        size_t Word = 0; unsigned Used = 16;
+        auto Bit = [&](unsigned B) {
+            if (Used == 16) { Word = S.size(); S.push_back(0); S.push_back(0); Used = 0; }
+            if (B) S[Word + (Used >> 3)] |= uint8_t(1u << (Used & 7));
+            ++Used;
+        };
+        auto Bits = [&](unsigned V, unsigned N) { for (unsigned I = 0; I < N; ++I) Bit(V >> I & 1); };
+        Bits(0, 2);
+        Bits(3, 5); Bits(1, 4); Bits(0, 4); Bits(1, 4);          // runs: values 0 and 2 (codes 0, 1)
+        Bits(3, 5); Bits(0, 4); Bits(0, 4); Bits(1, 4);          // distances: value 2 only
+        Bits(4, 5); Bits(0, 4); Bits(0, 4); Bits(0, 4); Bits(1, 4);   // lengths: value 3 only
+        Bits(2, 16);
+        Bit(1); Bit(1);                                          // a run of 3 (2 + 1)
+        for (char C : std::string("ABC")) S.push_back(uint8_t(C));
+        Bit(0); Bit(0);                                          // distance 2 + 1
+        Bit(0); Bits(0, 2);                                      // length 4 + 2
+        Bit(0);                                                  // a run of 0
+        if (Used <= 8 && Word + 2 == S.size()) S.pop_back();    // the last word cut to its low byte
+        std::vector<uint8_t> A = { 'R', 'N', 'C', 1, 0, 0, 0, 9, 0, 0, 0, uint8_t(S.size()), 0, 0, 0, 0, 0, 1 };
+        A.insert(A.end(), S.begin(), S.end());
+        NxCoded X = NxRound("RNC", 1, A);
+        CHECK(X.Ok && X.C.size() == 9 && std::memcmp(X.C.data(), "ABCABCABC", 9) == 0 && X.Ms.size() == 1);
     }
     // ---- UBIHX: listed; the wave object is its RIFF
     {
