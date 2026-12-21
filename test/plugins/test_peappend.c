@@ -77,7 +77,7 @@ static void case_ue3(void)
     ps_free_listing(&l);
     (void)at1;
     ps_hostile_container(P, a.p, a.n, a.n, 150);
-    a.p[z + 30 + 1 + 5 + 46 + 1 + 16] ^= 1;                  /* the central directory's offset: no zip start there */
+    p32(a.p + z + 30 + 1 + 5 + 46 + 1 + 16, (uint32_t)(cd - z - 1));   /* the central directory's offset: no zip start there */
     CHECK(ps_recognise(P, a.p, a.n) == 0);
     free(a.p); free(in.p); free(sigb);
 }
@@ -107,6 +107,7 @@ int main(int argc, char **argv)
     if (!P) return PTEST_DONE();
     case_net(6, 0);
     case_net(1, 0);
+    case_net(2, 0);
     case_net(6, 1);
     case_ue3();
     case_bink();
