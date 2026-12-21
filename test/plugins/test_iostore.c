@@ -260,6 +260,16 @@ static void refused(void)
     CHECK(list_of(X.ucas.p, X.ucas.n, X.utoc.p, X.utoc.n, &l, err) != VG_OK);
     ps_free_listing(&l);
     X.utoc.p[ol] ^= 1;
+    /* a block marked stored whose stored size is not its decoded size: its chunk (y.ubulk, block 2) is listed nowhere */
+    {
+        const size_t be = 144 + 12 * 5 + 10 * 5 + 4 * 2 + 4 + 12 * 2 + 5;   /* (version 8: block 2's stored size) */
+        X.utoc.p[be] ^= 1;
+        CHECK(list_of(X.ucas.p, X.ucas.n, X.utoc.p, X.utoc.n, &l, err) == VG_OK && ps_find(&l, "A/B/y.ubulk") == NULL && ps_find(&l, "A/x.uasset") != NULL);
+        ps_free_listing(&l);
+        CHECK(decode_of(X.ucas.p, X.ucas.n, X.utoc.p, X.utoc.n, &c, &r, err) == VG_OK && c.n == 5300);
+        free(c.p); free(r.p);
+        X.utoc.p[be] ^= 1;
+    }
     /* a .ucas cut short: a block outside it */
     CHECK(list_of(X.ucas.p, X.ucas.n - 2000, X.utoc.p, X.utoc.n, &l, err) != VG_OK);
     ps_free_listing(&l);
@@ -289,6 +299,7 @@ int main(int argc, char **argv)
 {
     synthetic(8, 1);
     synthetic(5, 1);
+    synthetic(4, 1);
     synthetic(3, 0);
     refused();
     hostile();
