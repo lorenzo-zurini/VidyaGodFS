@@ -94,6 +94,7 @@ int main(int argc, char **argv)
         CHECK(b && b->size == 700 && memcmp(x.p + b->at, d[1], 700) == 0);
         CHECK(c && c->size == 20000 && memcmp(x.p + c->at, d[2], 20000) == 0);
         CHECK(u && u->size == 50 && memcmp(x.p + u->at, d[3], 50) == 0);
+        CHECK(find_member(&l, "files/00001") == NULL && find_member(&l, "files/00003") == NULL);   /* (named files are not listed twice) */
         free_listing(&l);
         xfuzz(x.p, x.n, NULL, 300);
         free(x.p);

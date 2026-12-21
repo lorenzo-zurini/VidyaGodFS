@@ -115,12 +115,13 @@ static ptest_buf make_dbpf(const dres *r, int n, int share, int bad)
     const uint32_t dat = (uint32_t)b.n;
     b_put(&b, dir.p, dir.n);
     const uint32_t io = (uint32_t)b.n;
+    int extra = share ? 1 : 0;
+    /* (the shared entry, not in the directory, comes first: the range is QFS because another entry is) */
+    if (share) { b_u32(&ix, 0x12345678); b_u32(&ix, 1); b_u32(&ix, 2); b_u32(&ix, off[0]); b_u32(&ix, sz[0]); }
     for (int k = 0; k < n; ++k) {
         b_u32(&ix, r[k].t); b_u32(&ix, r[k].g); b_u32(&ix, r[k].i);
         b_u32(&ix, off[k] + (bad == 3 && k == 1 ? (uint32_t)-40 : 0)); b_u32(&ix, sz[k] + (bad == 2 && k == n - 1 ? 1000000 : 0));
     }
-    int extra = share ? 1 : 0;
-    if (share) { b_u32(&ix, 0x12345678); b_u32(&ix, 1); b_u32(&ix, 2); b_u32(&ix, off[0]); b_u32(&ix, sz[0]); }
     b_u32(&ix, 0xE86B1EEFu); b_u32(&ix, 0xE86B1EEFu); b_u32(&ix, 0x286B1F03u); b_u32(&ix, dat); b_u32(&ix, (uint32_t)dir.n);
     b_put(&b, ix.p, ix.n);
     p32(b.p + 32, bad == 1 ? 8 : 7); p32(b.p + 36, (uint32_t)(n + extra + 1)); p32(b.p + 40, io); p32(b.p + 44, (uint32_t)ix.n);
