@@ -43,6 +43,18 @@ static void case_new(void)
     CHECK(ps_member_is(&l, "stub.exe", a.p, a.p, E));
     ps_free_listing(&l);
     ps_hostile_container(P, a.p, a.n, a.n, 300);
+    /* signed: zero padding, then the signature */
+    {
+        ptest_buf s2 = { 0 };
+        b_put(&s2, a.p, a.n);
+        b_zeros(&s2, 3);
+        unsigned char *sig = ps_bytes(600, 1);
+        ppe_set_cert(&s2, (uint32_t)s2.n, 600);
+        b_put(&s2, sig, 600);
+        CHECK(ps_list(P, s2.p, s2.n, &l, err) == VG_OK && l.n == 6);
+        ps_free_listing(&l);
+        free(sig); free(s2.p);
+    }
     /* one byte more: the entries no longer end the file */
     b_u8(&a, 0);
     CHECK(ps_recognise(P, a.p, a.n) == 0);
@@ -74,6 +86,18 @@ static void case_old(void)
     /* the cabinet's size does not end the file */
     p32(a.p + E + 4 + 5499 + 8, 8999);
     CHECK(ps_recognise(P, a.p, a.n) == 0);
+    p32(a.p + E + 4 + 5499 + 8, 9000);
+    /* signed (Adobe Reader 4.05 and 5.1): zero padding, then the signature */
+    b_zeros(&a, 6);
+    unsigned char *sig = ps_bytes(800, 1);
+    ppe_set_cert(&a, (uint32_t)a.n, 800);
+    b_put(&a, sig, 800);
+    CHECK(ps_list(P, a.p, a.n, &l, err) == VG_OK && l.n == 3);
+    CHECK(ps_member_is(&l, "package.cab", a.p, cab, 9000));
+    ps_free_listing(&l);
+    a.p[a.n - 800 - 2] = 1;                                   /* a padding byte that is not zero */
+    CHECK(ps_recognise(P, a.p, a.n) == 0);
+    free(sig);
     free(a.p); free(set); free(cab);
 }
 

@@ -97,6 +97,14 @@ static void case_bink(void)
     ps_free_listing(&l);
     a.p[a.n - 3] = 1;
     CHECK(ps_recognise(P, a.p, a.n) == 0);
+    free(a.p);
+    /* a DLS sound bank in the same place */
+    E = ppe_make(&a, 1, 800, NULL);
+    memcpy(v, "RIFF", 4); p32(v + 4, 20000 - 8); memcpy(v + 8, "DLS ", 4);
+    b_put(&a, v, 20000);
+    CHECK(ps_list(P, a.p, a.n, &l, err) == VG_OK && l.n == 2);
+    CHECK(ps_member_is(&l, "data.dls", a.p, v, 20000));
+    ps_free_listing(&l);
     free(a.p); free(v);
 }
 

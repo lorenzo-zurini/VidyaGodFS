@@ -4,14 +4,15 @@
  * side inputs. The files are themselves containers (data1.cab with data1.hdr: ISCAB; engine32.cab and the old kind's
  * cabinet: CAB), read by their own plugins.
  *
- * THE FORMAT. Where the stub's sections end (E), one of two layouts, each running exactly to the file's end:
+ * THE FORMAT. Where the stub's sections end (E), one of two layouts, each running exactly to the end (below):
  *   - InstallShield 11 and later (Fallout 3's G.E.C.K., F.E.A.R.'s public tools and server): entries back to back, each
  *     four NUL-terminated texts, the file's name, its path in the setup ("Disk1\data1.cab"), a version ("0.0.0.0",
  *     "11.50.0.42618") and its size in decimal digits, then that many bytes of the file. Members: each file by its path
  *     ('\' separating folders).
- *   - the older stub32i kind (Contract J.A.C.K's public tools): u32 n, n bytes of the package's settings (kept as they
- *     are: member "settings.bin"), then a Microsoft cabinet ("MSCF", its cbCabinet ending exactly at the file's end:
- *     member "package.cab").
+ *   - the older stub32i kind (Contract J.A.C.K's public tools, Adobe Acrobat Reader 4.05 and 5.1 on game discs): u32 n,
+ *     n bytes of the package's settings (kept as they are: member "settings.bin"), then a Microsoft cabinet ("MSCF": member
+ *     "package.cab").
+ * "The end" is the Authenticode signature when there is one (up to 7 zero bytes may come before it), else the file's end.
  * Every program also has the member "stub.exe": bytes 0 to E.
  *
  * RECORD: none (listed only; layout PFTW/1 names this listing, which never changes within this version).
@@ -43,6 +44,7 @@ static void seterr(char *err, size_t errlen, const char *fmt, ...)
 typedef struct ent { uint64_t at, n; size_t name_at, name_n; } ent;
 typedef struct pf {
     uint64_t stub;
+    uint64_t end;                /* where the files must end: the signature's start, else the file's end */
     int old;
     ent *e;
     size_t ne, cap;
@@ -92,8 +94,14 @@ static int read_new(const vg_reader *c, pf *p)
 {
     unsigned char b[4 * TEXT_MAX + 8];
     uint64_t at = p->stub;
-    while (at < c->size) {
-        size_t k = c->size - at < sizeof b ? (size_t)(c->size - at) : sizeof b, i = 0;
+    while (at < p->end) {
+        if (p->ne && p->end < c->size && p->end - at <= 7) {                /* zero padding before the signature */
+            unsigned char z[8];
+            if (peh_rd(c, at, z, (size_t)(p->end - at)) != VG_OK) return VG_ERR;
+            for (size_t q = 0; q < p->end - at; ++q) if (z[q]) return VG_ERR;
+            break;
+        }
+        size_t k = p->end - at < sizeof b ? (size_t)(p->end - at) : sizeof b, i = 0;
         if (peh_rd(c, at, b, k) != VG_OK) return VG_ERR;
         size_t n0 = i, nl = text(b, k, &i), p0 = i, pl = nl ? text(b, k, &i) : 0, v0 = i, vl = pl ? text(b, k, &i) : 0,
                s0 = i, sl = vl ? text(b, k, &i) : 0;
@@ -106,7 +114,7 @@ static int read_new(const vg_reader *c, pf *p)
             n = n * 10 + (uint64_t)(b[s0 + q] - '0');
         }
         uint64_t data = at + i;
-        if (n > c->size - data || p->ne >= VG_MAX_MEMBERS) return VG_ERR;
+        if (data > p->end || n > p->end - data || p->ne >= VG_MAX_MEMBERS) return VG_ERR;
         if (add(p, data, n, (const char *)b + p0, pl) != VG_OK) return VG_ERR;
         at = data + n;
     }
@@ -119,9 +127,14 @@ static int read_old(const vg_reader *c, pf *p)
     if (c->size - p->stub < 4 + 36 || peh_rd(c, p->stub, h, 4) != VG_OK) return VG_ERR;
     uint64_t n = peh_le32(h), cab = p->stub + 4 + n;
     if (n == 0 || n > c->size - p->stub - 4 - 36 || peh_rd(c, cab, m, 12) != VG_OK || memcmp(m, "MSCF", 4) != 0) return VG_ERR;
-    if (peh_le32(m + 8) != c->size - cab) return VG_ERR;
+    uint64_t cn = peh_le32(m + 8);
+    if (cn < 36 || cn > p->end - cab || p->end - cab - cn > (p->end < c->size ? 7u : 0u)) return VG_ERR;
+    unsigned char z[8];
+    size_t zn = (size_t)(p->end - cab - cn);
+    if (zn && peh_rd(c, cab + cn, z, zn) != VG_OK) return VG_ERR;
+    for (size_t i = 0; i < zn; ++i) if (z[i]) return VG_ERR;
     p->old = 1;
-    if (add(p, cab, c->size - cab, "package.cab", 11) != VG_OK || add(p, p->stub + 4, n, "settings.bin", 12) != VG_OK) return VG_ERR;
+    if (add(p, cab, cn, "package.cab", 11) != VG_OK || add(p, p->stub + 4, n, "settings.bin", 12) != VG_OK) return VG_ERR;
     return VG_OK;
 }
 
@@ -132,12 +145,14 @@ static int read_pf(const vg_reader *c, pf *p)
     if (!pi) return VG_ERR;
     int ok = peh_read(c, pi) == VG_OK && pi->end < c->size;
     p->stub = ok ? pi->end : 0;
+    p->end = ok && pi->cert_n && pi->cert_at >= pi->end ? pi->cert_at : c->size;
     free(pi);
     if (!ok) return VG_ERR;
-    uint64_t stub = p->stub;
+    uint64_t stub = p->stub, end = p->end;
     if (read_new(c, p) == VG_OK) return VG_OK;
     pf_free(p);
     p->stub = stub;
+    p->end = end;
     if (read_old(c, p) == VG_OK) return VG_OK;
     pf_free(p);
     return VG_ERR;
