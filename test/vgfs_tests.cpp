@@ -12579,3 +12579,113 @@ TEST(stage2_archives_through_the_host) {
         CHECK(Ms.size() == 2 && V && V->where == VG_IN_CONTAINER && V->extents.size() == 1 && V->extents[0].at == 4096 && V->size == 100);
     }
 }
+
+// arc-identify (12-21): ZLIBWRAP, IESAV and H3LOD made again through the host; BOF4DAT, ELFGFX, QTRCC, FUZE, PFPK and TTDCAT
+// listed through it
+TEST(arc_identify_formats_through_the_host) {
+    std::string Text;
+    for (int I = 0; Text.size() < 30000; ++I) Text += "AR0100.ARE Heroes LOD entry " + std::to_string(I % 41) + "\r\n";
+    const std::vector<uint8_t> T(Text.begin(), Text.end());
+    auto U32 = [](std::vector<uint8_t> &B, uint32_t V) { for (int I = 0; I < 4; ++I) B.push_back(uint8_t(V >> (8 * I))); };
+    auto Zl = [](const uint8_t *D, size_t N, int Level) {
+        uLongf L = compressBound(uLong(N));
+        std::vector<uint8_t> Z(L);
+        compress2(Z.data(), &L, D, uLong(N), Level);
+        Z.resize(L);
+        return Z;
+    };
+    auto Listed = [](const char *Name, const std::vector<uint8_t> &F, const std::string &Path, const uint8_t *Want, size_t N) {
+        const vg_plugin *P = plugins::Find(Name, 1);
+        CHECK(P != nullptr);
+        if (!P) return;
+        MemByteSource Src(F);
+        std::vector<plugins::Member> Ms; std::string Err;
+        CHECK(plugins::List(*P, Src, Ms, Err));
+        const plugins::Member *M = NxFind(Ms, Path);
+        CHECK(M && M->where == VG_IN_CONTAINER && M->size == N && M->extents.size() == (N ? 1u : 0u));
+        if (M && N && M->extents.size() == 1) CHECK(std::memcmp(F.data() + M->extents[0].at, Want, N) == 0);
+    };
+    // ---- ZLIBWRAP: a MOSC header, then a zlib stream to the end
+    {
+        std::vector<uint8_t> A = { 'M', 'O', 'S', 'C', 'V', '1', ' ', ' ' };
+        U32(A, uint32_t(T.size()));
+        auto Z = Zl(T.data(), T.size(), 9);
+        A.insert(A.end(), Z.begin(), Z.end());
+        NxCoded X = NxRound("ZLIBWRAP", 1, A);
+        CHECK(X.Ok && X.C == T && X.Ms.size() == 1 && X.Ms[0].path == "data");
+    }
+    // ---- IESAV: two entries
+    {
+        std::vector<uint8_t> A = { 'S', 'A', 'V', ' ', 'V', '1', '.', '0' };
+        for (int K = 0; K < 2; ++K) {
+            const std::string N = K ? "AR0100.STO" : "AR0100.ARE";
+            U32(A, uint32_t(N.size() + 1)); A.insert(A.end(), N.begin(), N.end()); A.push_back(0);
+            auto Z = Zl(T.data() + K * 100, 5000, K ? 1 : 9);
+            U32(A, 5000); U32(A, uint32_t(Z.size()));
+            A.insert(A.end(), Z.begin(), Z.end());
+        }
+        NxCoded X = NxRound("IESAV", 1, A);
+        const plugins::Member *M = NxFind(X.Ms, "AR0100.STO");
+        CHECK(X.Ok && M && M->size == 5000 && std::memcmp(X.C.data() + M->extents[0].at, T.data() + 100, 5000) == 0);
+    }
+    // ---- H3LOD: a stored file and a zlib one
+    {
+        auto Z = Zl(T.data(), 8000, 9);
+        std::vector<uint8_t> A = { 'L', 'O', 'D', 0 };
+        U32(A, 500); U32(A, 2); A.resize(92, 0);
+        const uint32_t D0 = 92 + 64;
+        std::string N1 = "a.txt", N2 = "b.pcx"; N1.resize(16, '\0'); N2.resize(16, '\0');
+        A.insert(A.end(), N1.begin(), N1.end()); U32(A, D0); U32(A, 8000); U32(A, 2); U32(A, uint32_t(Z.size()));
+        A.insert(A.end(), N2.begin(), N2.end()); U32(A, D0 + uint32_t(Z.size())); U32(A, 300); U32(A, 16); U32(A, 0);
+        A.insert(A.end(), Z.begin(), Z.end());
+        A.insert(A.end(), T.begin() + 7, T.begin() + 307);
+        NxCoded X = NxRound("H3LOD", 1, A);
+        const plugins::Member *M = NxFind(X.Ms, "a.txt"), *B = NxFind(X.Ms, "b.pcx");
+        CHECK(X.Ok && M && M->size == 8000 && std::memcmp(X.C.data() + M->extents[0].at, T.data(), 8000) == 0);
+        CHECK(B && B->size == 300 && std::memcmp(X.C.data() + B->extents[0].at, T.data() + 7, 300) == 0);
+    }
+    // ---- BOF4DAT: two entries
+    {
+        std::vector<uint8_t> A;
+        U32(A, 32); U32(A, 1000); U32(A, 3); U32(A, 0x46000); U32(A, 1032); U32(A, 500); U32(A, 4); U32(A, 1);
+        A.insert(A.end(), T.begin(), T.begin() + 1500);
+        Listed("BOF4DAT", A, "001.00000004", T.data() + 1000, 500);
+    }
+    // ---- ELFGFX: one record and the end mark
+    {
+        std::vector<uint8_t> A;
+        auto Field = [&](const std::string &S) { std::string F = S; F.resize(256, '\0'); A.insert(A.end(), F.begin(), F.end()); };
+        Field("gfx/ui/x.png"); Field(""); Field("700");
+        A.insert(A.end(), T.begin(), T.begin() + 700);
+        Field("ui/x"); Field("< THIS IS THE END OF A GFX FILE >");
+        Listed("ELFGFX", A, "gfx/ui/x.png", T.data(), 700);
+    }
+    // ---- QTRCC: one stored file under the root
+    {
+        auto BE = [](std::vector<uint8_t> &B, uint32_t V, int N) { for (int I = N - 1; I >= 0; --I) B.push_back(uint8_t(V >> (8 * I))); };
+        std::vector<uint8_t> A = { 'q', 'r', 'e', 's' };
+        BE(A, 3, 4);
+        const uint32_t Data = 24, Names = Data + 4 + 600, Tree = Names + 6 + 10;
+        BE(A, Tree, 4); BE(A, Data, 4); BE(A, Names, 4); BE(A, 0, 4);
+        BE(A, 600, 4); A.insert(A.end(), T.begin(), T.begin() + 600);
+        BE(A, 5, 2); BE(A, 0, 4); for (char C : std::string("a.qml")) BE(A, uint8_t(C), 2);
+        BE(A, 0, 4); BE(A, 2, 2); BE(A, 1, 4); BE(A, 1, 4); BE(A, 0, 4); BE(A, 0, 4);
+        BE(A, 0, 4); BE(A, 0, 2); BE(A, 0, 2); BE(A, 1, 2); BE(A, 0, 4); BE(A, 0, 4); BE(A, 0, 4);
+        Listed("QTRCC", A, "a.qml", T.data(), 600);
+    }
+    // ---- FUZE, PFPK, TTDCAT
+    {
+        std::vector<uint8_t> A = { 'F', 'U', 'Z', 'E' };
+        U32(A, 1); U32(A, 100); A.insert(A.end(), T.begin(), T.begin() + 400);
+        Listed("FUZE", A, "data.xwm", T.data() + 100, 300);
+        std::vector<uint8_t> P = { 'P', 'F', 'P', 'K' };
+        U32(P, 1); P.push_back(7); for (char C : std::string("a/b.ogg")) P.push_back(uint8_t(C));
+        U32(P, 8 + 1 + 7 + 8); U32(P, 900); P.insert(P.end(), T.begin(), T.begin() + 900);
+        Listed("PFPK", P, "a/b.ogg", T.data(), 900);
+        std::vector<uint8_t> C;
+        U32(C, 16); U32(C, 50); U32(C, 16 + 3 + 50); U32(C, 70);
+        C.push_back(2); C.push_back('0'); C.push_back(0); C.insert(C.end(), T.begin(), T.begin() + 50);
+        C.push_back(2); C.push_back('1'); C.push_back(0); C.insert(C.end(), T.begin() + 9, T.begin() + 79);
+        Listed("TTDCAT", C, "001.wav", T.data() + 9, 70);
+    }
+}
