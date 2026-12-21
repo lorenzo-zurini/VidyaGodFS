@@ -9,7 +9,7 @@
  *   SCI1 header (9 bytes): the type | 0x80 (a byte), the number, the stored size + 4, the decoded size, the method:
  *     0 stored, 1 Huffman, 2 LZW1, 3 LZW1 of a view, 4 LZW1 of a picture.
  * A volume is SCI0's or SCI1's when every header of that kind walks it to its very end (SCI1's: every type byte with
- * its top bit set); SCI1's is tried first.
+ * its top bit set) and one resource at least has stored bytes; SCI1's is tried first.
  * The LZW1 of a view or a picture decodes to the resource in its stored layout: the interpreter then reorders it into
  * the size the header states. The member is that stored layout as LZW1 makes it (its own size).
  *
@@ -91,6 +91,11 @@ static int walk(const vg_reader *c, int sci1, svol *v)
         at += hl + x.cs;
     }
     if (n == 0) goto no;
+    {   /* (a few bytes that happen to walk are no volume: one resource of bytes at least) */
+        int any = 0;
+        for (size_t i = 0; i < n; ++i) if (r[i].cs) any = 1;
+        if (!any) goto no;
+    }
     if (v) { v->sci1 = sci1; v->r = r; v->n = n; } else free(r);
     return 1;
 no:
