@@ -15,16 +15,24 @@
  *     info, frame info, image data, sound samples).
  *   MUSIC (.j2b, "MUSE"): "MUSE", a signature, the file's length, a CRC-32, the stream's stored and decoded lengths
  *     (32-bit each), then one zlib stream: the module. MEMBER "module".
+ *   DATA (.j2d, "PLIB"): "PLIB", a signature (0xBEBAADDE), a version (0x100), the file's length, a CRC-32, the file
+ *     table's stored and decoded lengths (32-bit each), the file table as a zlib stream (52 bytes a file: its name in 32
+ *     bytes, NUL-ended, a 32-bit field, its offset from the table's end, a CRC-32, its stored and decoded lengths), then
+ *     the files, each a zlib stream. MEMBERS "table" (the decoded table) and "files/<name>" (a later one of the same
+ *     name "~2").
  * Everything outside the streams (the headers and any padding) is kept in the record. A stream of no bytes is an empty
  * member. RECORD LAYOUT JJ2/1 = vgseg.h's record with magic "VGJJ2V1\0".
  * Recognised: the magic at its place and the streams' stored lengths reaching exactly the file's end (TILE, LEVL,
- * MUSE) or lying inside the file (ALIB).
+ * MUSE), lying inside the file (ALIB), or a PLIB whose table inflates to its stated size.
  */
 #include "vgsegplug.h"
+
+#include <zlib.h>
 
 static const char MAGIC[8] = { 'V', 'G', 'J', 'J', '2', 'V', '1', 0 };
 #define WHO "jj2"
 #define JJ2_SETS_MAX 4096u
+#define JJ2_TABLE_MAX (52u * 65536u)
 
 static int streams4(vgs_parse *P, const unsigned char *sz, uint64_t at, uint64_t size, const char *prefix, char *err, size_t errlen)
 {
@@ -71,8 +79,38 @@ static int parse(const vg_reader *c, vgs_parse *P, char *err, size_t errlen)
             if (streams4(P, a + 12, at + 44, c->size, prefix, err, errlen) != VG_OK) { free(t); goto bad; }
         }
         free(t);
+    } else if (!memcmp(h, "PLIB", 4) && hn >= 28) {
+        const uint32_t cs = le32(h + 20), us = le32(h + 24);
+        if (le32(h + 4) != 0xBEBAADDEu || le32(h + 12) != c->size || cs > c->size - 28 || us % 52 || us > JJ2_TABLE_MAX) {
+            seterr(err, errlen, WHO ": a PLIB header that does not add up");
+            return VG_ERR;
+        }
+        unsigned char *z = malloc(cs ? cs : 1), *t = malloc(us ? us : 1);
+        uLongf tn = us;
+        if (!z || !t || rd(c, 28, z, cs) != VG_OK || uncompress(t, &tn, z, cs) != Z_OK || tn != us) {
+            free(z); free(t);
+            seterr(err, errlen, WHO ": the PLIB file table does not inflate to its stated size");
+            return VG_ERR;
+        }
+        free(z);
+        vgs_add_file(P, "table", 5);
+        vgs_add_piece(P, 28, cs, us, VGS_ZLIB);
+        const uint64_t base = 28ull + cs;
+        for (uint32_t k = 0; k < us / 52; ++k) {
+            const unsigned char *e = t + 52 * (size_t)k;
+            const uint64_t off = le32(e + 36), cn = le32(e + 44), dn = le32(e + 48);
+            if (off > c->size - base || cn > c->size - base - off || dn > VGS_PIECE_MAX) { free(t); seterr(err, errlen, WHO ": PLIB file %u lies outside the data", k); goto bad; }
+            size_t nl = 0;
+            while (nl < 32 && e[nl]) ++nl;
+            char name[40];
+            memcpy(name, "files/", 6);
+            memcpy(name + 6, e, nl);
+            vgs_add_file(P, name, 6 + nl);
+            vgs_add_piece(P, base + off, cn, cn ? dn : 0, VGS_ZLIB);
+        }
+        free(t);
     } else {
-        seterr(err, errlen, WHO ": not a Jazz Jackrabbit 2 data file (TILE, LEVL, ALIB or MUSE)");
+        seterr(err, errlen, WHO ": not a Jazz Jackrabbit 2 data file (TILE, LEVL, ALIB, MUSE or PLIB)");
         return VG_ERR;
     }
     if (P->oom) { seterr(err, errlen, WHO ": out of memory"); goto bad; }
@@ -94,7 +132,7 @@ VGS_PLUGIN_CALLS(jj, parse, MAGIC, WHO, 0)
 
 const vg_plugin vg_plugin_jj2 = {
     VG_PLUGIN_ABI, "JJ2", 1,
-    "Jazz Jackrabbit 2 data (.j2t, .j2l, .j2a, .j2b): the zlib streams after their headers, made again by the zlib family",
+    "Jazz Jackrabbit 2 data (.j2t, .j2l, .j2a, .j2b, .j2d): the zlib streams after their headers, made again by the zlib family",
     jj_recognise, jj_list, jj_decode, jj_encoded_size, jj_encoder_open, vgs_encode, vgs_encoder_close,
     0, NULL, NULL, NULL, NULL   /* no side inputs */
 };

@@ -2,7 +2,7 @@
  *
  * Synthetic files built here as Jazz Jackrabbit 2's are: a tileset (the copyright text, "TILE", the sizes, 4 zlib
  * streams at levels 1, 6, 9 and an empty one), a music file ("MUSE", one stream) and an animation library ("ALIB", two
- * sets of 4 streams each): every stream a member made again by the zlib family; a damaged stream kept RAW; refused:
+ * sets of 4 streams each) and a data file ("PLIB", a zlib file table and two zlib files): every stream a member made again by the zlib family; a damaged stream kept RAW; refused:
  * streams that do not reach the end, a set that is not an ANIM; random damage and damaged records never crash.
  *
  *   vgfs_ptest_jj2                the synthetic tests
@@ -122,6 +122,30 @@ int main(int argc, char **argv)
         memcpy(x.p + 36, "ANIX", 4);
         CHECK(do_list(x.p, x.n, NULL, &l, err) == VG_ERR && strstr(err, "not an ANIM"));
         free_listing(&l); free(x.p);
+    }
+    {   /* PLIB: a zlib file table of 52-byte entries, then two zlib files */
+        ptest_buf z0 = zs(d[0], n[0], 9), z1 = zs(d[1], n[1], 6), t = { 0 }, x = { 0 };
+        const char *names[2] = { "Menu.Palette", "Picture.Title" };
+        const ptest_buf *zz[2] = { &z0, &z1 };
+        uint32_t off = 0;
+        for (int k = 0; k < 2; ++k) {
+            for (int i = 0; i < 32; ++i) w8(&t, i < (int)strlen(names[k]) ? (unsigned)names[k][i] : (i == (int)strlen(names[k]) ? 0 : 0xFF));
+            w32(&t, 0); w32(&t, off); w32(&t, 0x1234); w32(&t, (uint32_t)zz[k]->n); w32(&t, (uint32_t)n[k]);
+            off += (uint32_t)zz[k]->n;
+        }
+        ptest_buf zt = zs(t.p, t.n, 9);
+        ptest_buf_write(&x, "PLIB", 4); w32(&x, 0xBEBAADDE); w32(&x, 0x100); w32(&x, 0); w32(&x, 0); w32(&x, (uint32_t)zt.n); w32(&x, (uint32_t)t.n);
+        ptest_buf_write(&x, zt.p, zt.n); ptest_buf_write(&x, z0.p, z0.n); ptest_buf_write(&x, z1.p, z1.n);
+        p32(x.p + 12, (uint32_t)x.n);
+        CHECK(do_list(x.p, x.n, NULL, &l, err) == VG_OK && l.order_ok && l.parents_ok);
+        CHECK(round_trip("j2d", x.p, x.n, NULL, &cont, &rec, 50));
+        CHECK(member_is(&l, &cont, "files/Menu.Palette", d[0], n[0]) && member_is(&l, &cont, "files/Picture.Title", d[1], n[1]));
+        CHECK(member_is(&l, &cont, "table", t.p, t.n));
+        free_listing(&l); free(cont.p); free(rec.p);
+        p32(x.p + 12, (uint32_t)x.n + 1);   /* (the stated length one more) */
+        CHECK(do_list(x.p, x.n, NULL, &l, err) == VG_ERR && strstr(err, "PLIB header"));
+        free_listing(&l);
+        free(x.p); free(t.p); free(zt.p); free(z0.p); free(z1.p);
     }
     for (int k = 0; k < 4; ++k) free(d[k]);
     return PTEST_DONE();
