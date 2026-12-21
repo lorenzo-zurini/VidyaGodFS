@@ -86,9 +86,17 @@ int main(int argc, char **argv)
     b_u8(&a, 0);
     CHECK(ps_recognise(P, a.p, a.n) == 0);
     a.n--;
-    /* the first stream's size reaching into the tables */
+    /* the last stream's size reaching into the tables (entry 3: raw.bin, the last stream) */
     size_t ft = (size_t)a.p[51] | (size_t)a.p[52] << 8 | (size_t)a.p[53] << 16;
-    p32(a.p + ft + 7, (uint32_t)(fs[0].z.n + fs[1].z.n + fs[2].z.n + fs[3].z.n + 1));
+    size_t e3 = ft;
+    for (int i = 0; i < 3; ++i) e3 += (size_t)a.p[e3 + 23] | (size_t)a.p[e3 + 24] << 8;
+    p32(a.p + e3 + 7, (uint32_t)(fs[3].z.n + 1));
+    CHECK(ps_recognise(P, a.p, a.n) == 0);
+    p32(a.p + e3 + 7, (uint32_t)fs[3].z.n);
+    CHECK(ps_recognise(P, a.p, a.n) == 1);
+    /* bytes in the file table after its last entry */
+    b_zeros(&a, 3);
+    p32(a.p + 55, (uint32_t)(a.n - ft));
     CHECK(ps_recognise(P, a.p, a.n) == 0);
     free(a.p);
     for (int i = 0; i < 4; ++i) free(fs[i].z.p);

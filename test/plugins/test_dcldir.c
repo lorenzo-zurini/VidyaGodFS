@@ -67,7 +67,8 @@ int main(int argc, char **argv)
         /* an empty file's stream is too short for PKWARE's reader (it reads a byte ahead): stored as it is */
         CHECK(ps_member_is(&l, "empty.txt", c.p, fs[3].z.p, fs[3].z.n));
         CHECK(ps_member_is(&l, "raw.bin", c.p, fs[5].z.p, fs[5].z.n));
-        CHECK(r.n < 600 + 50);                                /* (headers, the tail and the stored stream) */
+        fprintf(stderr, "  record %zu bytes\n", r.n);
+        CHECK(r.n < 4 + 29 * 6 + 3 + 50 + 160);              /* (the headers, the tail, the stored stream, segrec's table) */
         ps_hostile_record(P, &c, &r, a.n, r.n, 200);
         free(c.p); free(r.p);
     }

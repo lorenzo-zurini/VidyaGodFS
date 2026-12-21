@@ -96,6 +96,10 @@ int main(int argc, char **argv)
     size_t refs_at = F + moff + 28 + 2 + 8 * 3;
     a.p[refs_at + 5] = 0x7f;                                 /* the first reference's data offset */
     CHECK(ps_recognise(P, a.p, a.n) == 0);
+    a.p[refs_at + 5] = 0;
+    CHECK(ps_recognise(P, a.p, a.n) == 1);
+    a.p[F + 256] = 0x7f;                                     /* the first resource's length past the data area */
+    CHECK(ps_recognise(P, a.p, a.n) == 0);
     free(a.p);
     /* a data fork (a DLS bank) before the resource fork */
     {

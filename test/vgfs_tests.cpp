@@ -12579,3 +12579,192 @@ TEST(stage2_archives_through_the_host) {
         CHECK(Ms.size() == 2 && V && V->where == VG_IN_CONTAINER && V->extents.size() == 1 && V->extents[0].at == 4096 && V->size == 100);
     }
 }
+
+// ==========================================================================
+// The arc-installers plugins through the host (their own tests: test/plugins/test_gmexe.c, test_gmdata.c,
+// test_gm8data.c, test_pftw.c, test_wise.c, test_peappend.c, test_pdbembed.c, test_issetup.c, test_macrsrc.c,
+// test_dcldir.c): a Game Maker 6 game, its substituted game data, a Game Maker 8.1 game's data with its XOR off, a Wise
+// installer, a program with its PDB, an InstallShield Setup.exe with an obfuscated file and a directory of DCL imploded
+// files are decoded through the host and made again bit for bit by CodedSource; a PackageForTheWeb self-extractor, a
+// program with a Bink video and a program with a Mac resource fork list their files as ranges of themselves.
+// ==========================================================================
+namespace {
+std::vector<uint8_t> AiPe(size_t SecN) {
+    std::vector<uint8_t> B(0x400, 0);
+    auto P16 = [&](size_t At, uint32_t V) { B[At] = uint8_t(V); B[At + 1] = uint8_t(V >> 8); };
+    auto P32 = [&](size_t At, uint32_t V) { for (int I = 0; I < 4; ++I) B[At + size_t(I)] = uint8_t(V >> (8 * I)); };
+    B[0] = 'M'; B[1] = 'Z'; P32(60, 64);
+    B[64] = 'P'; B[65] = 'E'; P16(68, 0x14c); P16(70, 1); P16(84, 224); P16(86, 0x102);
+    P16(88, 0x10b); P32(88 + 92, 16);
+    const size_t Raw = (SecN + 0x1ff) & ~size_t(0x1ff);
+    std::memcpy(B.data() + 312, ".text", 5); P32(312 + 8, uint32_t(SecN)); P32(312 + 12, 0x1000); P32(312 + 16, uint32_t(Raw)); P32(312 + 20, 0x400);
+    for (size_t K = 0; K < Raw; ++K) B.push_back(K < SecN ? uint8_t("code"[K % 4] ^ (K >> 5)) : 0);
+    return B;
+}
+void AiU32(std::vector<uint8_t> &B, uint32_t V) { for (int I = 0; I < 4; ++I) B.push_back(uint8_t(V >> (8 * I))); }
+std::vector<uint8_t> AiZlib(const std::vector<uint8_t> &D, int Raw) {
+    z_stream Z{};
+    deflateInit2(&Z, 9, Z_DEFLATED, Raw ? -15 : 15, 8, Z_DEFAULT_STRATEGY);
+    std::vector<uint8_t> O(deflateBound(&Z, uLong(D.size())) + 16);
+    Z.next_in = const_cast<Bytef *>(D.data()); Z.avail_in = uInt(D.size()); Z.next_out = O.data(); Z.avail_out = uInt(O.size());
+    deflate(&Z, Z_FINISH);
+    O.resize(O.size() - Z.avail_out);
+    deflateEnd(&Z);
+    return O;
+}
+} // namespace
+
+TEST(arc_installers_through_the_host) {
+    std::string Text;
+    for (int I = 0; Text.size() < 30000; ++I) Text += "draw_sprite(spr_player, " + std::to_string(I % 41) + ", x, y);\r\n";
+    const std::vector<uint8_t> T(Text.begin(), Text.end());
+    const std::vector<uint8_t> T2(T.begin(), T.begin() + 9000);
+    auto Coded = [](const char *Name, const std::vector<uint8_t> &F, const char *Member, const std::vector<uint8_t> &Want) {
+        NxCoded X = NxRound(Name, 1, F);
+        const plugins::Member *M = NxFind(X.Ms, Member);
+        CHECK(X.Ok && M && M->size == Want.size() && M->extents.size() == 1 &&
+              std::memcmp(X.C.data() + M->extents[0].at, Want.data(), Want.size()) == 0);
+        if (!M) std::cerr << "  " << Name << ": no member " << Member << "\n";
+    };
+    auto Listed = [](const char *Name, const std::vector<uint8_t> &F, const char *Member, const std::vector<uint8_t> &Want) {
+        const vg_plugin *P = plugins::Find(Name, 1);
+        CHECK(P != nullptr);
+        if (!P) return;
+        MemByteSource Src(F);
+        std::vector<plugins::Member> Ms; std::string Err;
+        CHECK(plugins::List(*P, Src, Ms, Err));
+        const plugins::Member *M = NxFind(Ms, Member);
+        CHECK(M && M->where == VG_IN_CONTAINER && M->size == Want.size() && M->extents.size() == 1 &&
+              std::memcmp(F.data() + M->extents[0].at, Want.data(), Want.size()) == 0);
+        if (!M) std::cerr << "  " << Name << ": no member " << Member << " (" << Err << ")\n";
+    };
+    // ---- GMEXE: a Game Maker 6 game
+    {
+        std::vector<uint8_t> F = AiPe(3000);
+        while (F.size() % 4) F.push_back(0x5a);
+        for (int I = 0; I < 1000; ++I) F.push_back(uint8_t(I * 37 + 11));
+        AiU32(F, 1234321); AiU32(F, 600); AiU32(F, 0); AiU32(F, 0); AiU32(F, 0);
+        AiU32(F, 9); for (char C : std::string("D3DX8.dll")) F.push_back(uint8_t(C));
+        auto Z1 = AiZlib(T2, 0); AiU32(F, uint32_t(Z1.size())); F.insert(F.end(), Z1.begin(), Z1.end());
+        AiU32(F, 5); for (char C : std::string("READY")) F.push_back(uint8_t(C));
+        auto Z2 = AiZlib(T, 0); AiU32(F, uint32_t(Z2.size())); F.insert(F.end(), Z2.begin(), Z2.end());
+        Coded("GMEXE", F, "game.gmd", T);
+    }
+    // ---- GMDATA: 6.x game data substituted by its seed's table
+    {
+        const uint32_t Seed = 20881;
+        uint8_t Tab[256];
+        for (int I = 0; I < 256; ++I) Tab[I] = uint8_t(I);
+        for (uint64_t I = 1; I <= 10000; ++I) { uint64_t J = 1 + (I * (6 + Seed % 250) + Seed / 250) % 254; std::swap(Tab[J], Tab[J + 1]); }
+        std::vector<uint8_t> Plain = T;
+        Plain[0] = 0x91; Plain[1] = 0xd5; Plain[2] = 0x12; Plain[3] = 0;   // the game header 1234321
+        std::vector<uint8_t> F;
+        AiU32(F, 1230600); AiU32(F, 2); AiU32(F, 1); AiU32(F, 77); AiU32(F, 88); AiU32(F, Seed); AiU32(F, 99);
+        for (uint8_t B : Plain) F.push_back(Tab[B]);
+        Coded("GMDATA", F, "data", Plain);
+    }
+    // ---- GM8DATA: a Game Maker 8.1 game's data with its XOR off
+    {
+        std::vector<uint8_t> F;
+        AiU32(F, 0xF7000061u); AiU32(F, 0x00140267u); AiU32(F, 438833879u); AiU32(F, 0x1234); AiU32(F, 331);
+        AiU32(F, 0); AiU32(F, 0); AiU32(F, 0); AiU32(F, 800);
+        auto Z1 = AiZlib(T2, 0); AiU32(F, uint32_t(Z1.size())); F.insert(F.end(), Z1.begin(), Z1.end());
+        AiU32(F, 9); for (char C : std::string("D3DX8.dll")) F.push_back(uint8_t(C));
+        auto Z2 = AiZlib(T, 0); AiU32(F, uint32_t(Z2.size())); F.insert(F.end(), Z2.begin(), Z2.end());
+        for (int I = 0; I < 3000; ++I) F.push_back(uint8_t(I * 131 + 7));
+        Coded("GM8DATA", F, "D3DX8.dll", T);
+    }
+    // ---- WISE: a header, two files (raw deflate and its CRC-32)
+    {
+        std::vector<uint8_t> F = AiPe(2000);
+        for (int I = 0; I < 80; ++I) F.push_back(uint8_t(I));
+        for (char C : std::string("MS Sans Serif")) F.push_back(uint8_t(C));
+        F.push_back(0);
+        for (const auto *D : { &T2, &T }) {
+            auto Z = AiZlib(*D, 1);
+            F.insert(F.end(), Z.begin(), Z.end());
+            AiU32(F, uint32_t(crc32(0, D->data(), uInt(D->size()))));
+        }
+        Coded("WISE", F, "0001.bin", T);
+    }
+    // ---- PDBEMBED: the PDB zlib-compressed after the sections, the trailer, padding
+    {
+        std::vector<uint8_t> F = AiPe(2500);
+        auto Z = AiZlib(T, 0);
+        F.insert(F.end(), Z.begin(), Z.end());
+        AiU32(F, uint32_t(T.size())); AiU32(F, 0); AiU32(F, uint32_t(Z.size())); AiU32(F, 0);
+        for (char C : std::string("PDB_EMBED_V1")) F.push_back(uint8_t(C));
+        F.insert(F.end(), 5, 0);
+        Coded("PDBEMBED", F, "program.pdb", T);
+    }
+    // ---- ISSETUP: one file obfuscated by its name
+    {
+        std::vector<uint8_t> F = AiPe(1500);
+        const size_t E = F.size();
+        const char Sig[] = "InstallShield";
+        F.insert(F.end(), Sig, Sig + 14); F.push_back(1); F.push_back(0); F.resize(E + 46, 0);
+        const std::string Name = "0x0409.ini";
+        std::vector<uint8_t> Blk(312, 0);
+        std::memcpy(Blk.data(), Name.data(), Name.size());
+        Blk[260] = 2;
+        for (int I = 0; I < 4; ++I) Blk[268 + size_t(I)] = uint8_t(T2.size() >> (8 * I));
+        F.insert(F.end(), Blk.begin(), Blk.end());
+        const uint8_t M[4] = { 0x13, 0x35, 0x86, 0x07 };
+        for (size_t I = 0; I < T2.size(); ++I) {
+            const size_t J = I % Name.size();
+            const uint8_t K = uint8_t(Name[J] ^ M[J & 3]), V = uint8_t(~T2[I] ^ K);
+            F.push_back(uint8_t(V << 4 | V >> 4));
+        }
+        Coded("ISSETUP", F, "0x0409.ini", T2);
+    }
+    // ---- DCLDIR: one imploded file
+    {
+        dcl *W = dcl_new();
+        size_t Len = 0;
+        dcl_implode(W, T.data(), T.size(), 1, 6, nullptr, 0, &Len);
+        std::vector<uint8_t> Z(Len);
+        dcl_implode(W, T.data(), T.size(), 1, 6, Z.data(), Len, &Len);
+        dcl_free(W);
+        std::vector<uint8_t> F;
+        AiU32(F, 1);
+        const char Nm[13] = "access.exe";
+        F.insert(F.end(), Nm, Nm + 13);
+        AiU32(F, 0); AiU32(F, 0); AiU32(F, 33); AiU32(F, uint32_t(33 + Z.size()));
+        F.insert(F.end(), Z.begin(), Z.end());
+        Coded("DCLDIR", F, "access.exe", T);
+    }
+    // ---- PFTW (listed): two entries of the InstallShield 11 layout
+    {
+        std::vector<uint8_t> F = AiPe(1000);
+        auto Ent = [&](const std::string &Nm, const std::string &Path, const std::vector<uint8_t> &D) {
+            for (const std::string &S : { Nm, Path, std::string("0.0.0.0"), std::to_string(D.size()) }) { F.insert(F.end(), S.begin(), S.end()); F.push_back(0); }
+            F.insert(F.end(), D.begin(), D.end());
+        };
+        Ent("data1.hdr", "Disk1\\data1.hdr", T2);
+        Ent("setup.ini", "Disk1\\setup.ini", T);
+        Listed("PFTW", F, "Disk1/setup.ini", T);
+    }
+    // ---- PEAPPEND (listed): a Bink video after the sections, zeros after it
+    {
+        std::vector<uint8_t> F = AiPe(1000), V = T2;
+        V[0] = 'B'; V[1] = 'I'; V[2] = 'K'; V[3] = 'i';
+        for (int I = 0; I < 4; ++I) V[4 + size_t(I)] = uint8_t((V.size() - 8) >> (8 * I));
+        F.insert(F.end(), V.begin(), V.end());
+        F.insert(F.end(), 100, 0);
+        Listed("PEAPPEND", F, "movie.bik", V);
+    }
+    // ---- MACRSRC (listed): one resource
+    {
+        std::vector<uint8_t> F = AiPe(1000);
+        auto BE32 = [&](uint32_t V) { for (int I = 3; I >= 0; --I) F.push_back(uint8_t(V >> (8 * I))); };
+        auto BE16 = [&](uint32_t V) { F.push_back(uint8_t(V >> 8)); F.push_back(uint8_t(V)); };
+        const uint32_t DataN = uint32_t(4 + T2.size()), MapN = 28 + 2 + 8 + 12;
+        BE32(256); BE32(256 + DataN); BE32(DataN); BE32(MapN);
+        F.insert(F.end(), 240, 0);
+        BE32(uint32_t(T2.size())); F.insert(F.end(), T2.begin(), T2.end());
+        F.insert(F.end(), 24, 0); BE16(28); BE16(MapN);
+        BE16(0); for (char C : std::string("thng")) F.push_back(uint8_t(C)); BE16(0); BE16(10);
+        BE16(128); BE16(0xFFFF); F.push_back(0); F.push_back(0); BE16(0); BE32(0);
+        Listed("MACRSRC", F, "thng/128", T2);
+    }
+}
