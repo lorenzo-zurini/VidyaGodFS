@@ -1,4 +1,4 @@
-/* smallarc.c - eight small listed-only format plugins (vgplugin.h), each version 1: every file is one range of the
+/* smallarc.c - small listed-only format plugins (vgplugin.h), each version 1: every file is one range of the
  * container, so list gives VG_IN_CONTAINER extents and there is no decode and no encoder. None reads side inputs. Names
  * go through arcnames.h's rules (vgarc_emit); a file of no bytes is an empty member.
  *
@@ -39,6 +39,15 @@
  * FORGEDB: an Assassin's Creed .forge DataBlock (the FORGE plugin's member *_DataBlock, its data kept plain): a 16-bit count
  *   N, N pairs of a 32-bit object id and size, then the objects back to back to exactly the end (the first one is the
  *   block's own header object, its name). Members "<index, 4 digits>_<id, 8 hex digits>".
+ *
+ * arc-small2 (12-22):
+ *
+ * BOF4SND: a Breath of Fire IV sound bank (a BOF4DAT member of kind 3): 32 sound definitions of 24 bytes (768 bytes), 8
+ *   bytes, then from byte 776 a slot table of pairs of 32-bit words (an offset from the bank's start and a loop point,
+ *   FFFFFFFF for none; a pair of zeros is an empty slot) running up to the first sound; the sounds, RIFF WAVE files,
+ *   back to back from there to exactly the bank's end, in slot order. Members "<slot, 3 digits>.wav". Recognised: the
+ *   first used slot's offset is a multiple of 8 past the table's start, every used slot's offset is where the sound
+ *   before it ends, each sound is "RIFF" <size> "WAVE" and the last one ends at the bank's end.
  *
  * Hostile input: every count, offset and size is checked against the file before anything is read past it; at most
  * VG_MAX_MEMBERS files, names of at most 4096 bytes, tables and trees of at most 64 MiB.
@@ -471,3 +480,41 @@ LISTED(sdpa, "SDPA", "sdpa", "a Silent Hill 4 sound.pac (\"SDPA\", a table of 12
        "Silent Hill 4 sound.pac (\"SDPA\": offset, size and header size per sound; RIFF WAVE files back to back)")
 LISTED(forgedb, "FORGEDB", "forgedb", "an Assassin's Creed DataBlock (a count, ids and sizes, the objects back to back to the end)", forgedb_walk,
        "Assassin's Creed .forge DataBlock (a 16-bit count, object ids and sizes, the objects back to back)")
+
+/* ---- arc-small2 (12-22) ---- */
+
+/* ---- BOF4SND ------------------------------------------------------------------------------------------------------ */
+
+#define BOF4SND_SLOTS 776u
+
+static int bof4snd_walk(const vg_reader *c, ents *l)
+{
+    if (c->size < BOF4SND_SLOTS + 8 + 12) return 0;
+    uint64_t tn = c->size - BOF4SND_SLOTS < 8 * 4096u ? (c->size - BOF4SND_SLOTS) / 8 * 8 : 8 * 4096u;
+    unsigned char *t = grab(c, BOF4SND_SLOTS, tn);
+    if (!t) return 0;
+    /* the table runs up to the first sound: the first used slot's offset */
+    uint64_t first = 0;
+    for (uint64_t i = 0; i < tn / 8 && !first; ++i) first = le32(t + 8 * i);
+    size_t n = (size_t)((first - BOF4SND_SLOTS) / 8);
+    uint64_t pos = first;
+    int ok = first >= BOF4SND_SLOTS + 8 && (first - BOF4SND_SLOTS) % 8 == 0 && first - BOF4SND_SLOTS <= tn;
+    for (size_t i = 0; i < n && ok; ++i) {
+        uint64_t at = le32(t + 8 * i);
+        if (at == 0) { ok = le32(t + 8 * i + 4) == 0; continue; }   /* (an empty slot) */
+        unsigned char w[12];
+        if (at != pos || c->size - at < 12 || c->read(c->ctx, at, w, 12) != VG_OK || memcmp(w, "RIFF", 4) != 0 ||
+            memcmp(w + 8, "WAVE", 4) != 0 || le32(w + 4) < 4 || le32(w + 4) > c->size - at - 8) { ok = 0; break; }
+        uint64_t sz = 8 + (uint64_t)le32(w + 4);
+        char nm[16];
+        int k = snprintf(nm, sizeof nm, "%03zu.wav", i);
+        if (ents_add(l, nm, (size_t)k, at, sz)) ok = 0;
+        pos = at + sz;
+    }
+    free(t);
+    return ok && l->n > 0 && pos == c->size;
+}
+
+LISTED(bof4snd, "BOF4SND", "bof4snd", "a Breath of Fire IV sound bank (a slot table at 776, then RIFF WAVE files back to back to the end)", bof4snd_walk,
+       "Breath of Fire IV sound bank (a BOF4DAT member of kind 3: sound definitions, a slot table, RIFF WAVE files)")
+
