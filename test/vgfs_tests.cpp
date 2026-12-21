@@ -12583,8 +12583,9 @@ TEST(stage2_archives_through_the_host) {
 
 // ==========================================================================
 // arc-wrappers (12-21): compression wrappers and containers through the host (their own tests: test/plugins/test_fr3.c,
-// ...). FR3: an OpenGOAL .fr3 (an 8-byte decoded size, then a zstd frame at level 1) lists "data", the decoded bytes,
-// and is made again bit for bit.
+// test_yay0.c, ...). FR3: an OpenGOAL .fr3 (an 8-byte decoded size, then a zstd frame at level 1) lists "data", the
+// decoded bytes, and is made again bit for bit. YAY0: a Yay0 file written here (literals, a short and a long match, the
+// last mask word cut short into the link table as Dolphin's fonts have it) likewise.
 // ==========================================================================
 TEST(arc_wrappers_through_the_host) {
     std::string Text;
@@ -12600,5 +12601,20 @@ TEST(arc_wrappers_through_the_host) {
         F.insert(F.end(), Z.begin(), Z.begin() + long(Zn));
         NxCoded X = NxRound("FR3", 1, F);
         CHECK(X.Ok && X.C == T && X.Ms.size() == 1 && X.Ms[0].path == "data");
+    }
+    // ---- YAY0: masks 1110 0..., literals "abc", a match of 3 at distance 3, then a long match (length byte) at distance 6
+    {
+        std::vector<uint8_t> A = { 'Y', 'a', 'y', '0' };
+        auto BE32 = [](std::vector<uint8_t> &B, uint32_t V) { for (int I = 3; I >= 0; --I) B.push_back(uint8_t(V >> (8 * I))); };
+        const uint32_t Dn = 3 + 3 + 40;
+        BE32(A, Dn); BE32(A, 16 + 2); BE32(A, 16 + 2 + 4);   // the link table 2 bytes into the only mask word
+        A.push_back(0xE0); A.push_back(0x00);                   // mask word E0 00 | (its last two bytes are the links')
+        A.push_back(0x10); A.push_back(0x02);                   // link: N 1 (3 bytes), distance 3
+        A.push_back(0x00); A.push_back(0x05);                   // link: N 0 (length byte), distance 6
+        A.push_back('a'); A.push_back('b'); A.push_back('c'); A.push_back(40 - 18);
+        std::vector<uint8_t> D = { 'a', 'b', 'c', 'a', 'b', 'c' };
+        for (int I = 0; I < 40; ++I) D.push_back(D[D.size() - 6]);
+        NxCoded X = NxRound("YAY0", 1, A);
+        CHECK(X.Ok && X.C == D && X.Ms.size() == 1 && X.Ms[0].path == "data");
     }
 }
