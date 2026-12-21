@@ -33,6 +33,7 @@
 #include "lzsst.h"   // (stage2-archives: MOPA and HPI test streams)
 #include "lzhuf.h"   // (arc-codecs: XRDB file lists)
 #include "scicomp.h" // (arc-codecs: SCIVOL streams)
+#include "aes.h"     // (arc-gamekeys: World of Goo files encrypted here)
 #include "relzw.h"   // (REPAK)
 #include "sha256.h"
 #include "idea.h"   // (MOLEBOX: test packages encrypted as MoleBox does)
@@ -13106,5 +13107,44 @@ TEST(arc_codecs_through_the_host) {
         const plugins::Member *M = NxFind(Ms, "CPCWaveFileIdObj/28a08021-83bd6136.wav"), *E = NxFind(Ms, "CEventResData/00000001-00050007");
         CHECK(M && M->where == VG_IN_CONTAINER && M->extents.size() == 1 && M->extents[0].at == Wv + 37 && M->size == 408);
         CHECK(E && E->extents.size() == 1 && E->extents[0].at == Ev && E->size == 82);
+    }
+}
+
+// ==========================================================================
+// arc-gamekeys (12-22; their own tests: test/plugins/test_wogbin.c): a World of Goo PC .bin (AES-192-CBC, the game's key,
+// the XML then the debug heap's guard bytes and zeros) and a Mac one (the rolling XOR) decoded through the host and made
+// again bit for bit by CodedSource; the member is the XML.
+// ==========================================================================
+TEST(arc_gamekeys_through_the_host) {
+    std::string Xml = "<?xml version=\"1.0\"?>\n<strings>\n";
+    for (int I = 0; Xml.size() < 7000; ++I) Xml += "\t<string id=\"GOO_" + std::to_string(I) + "\" text=\"Drool!\"/>\n";
+    Xml += "</strings>\n";
+    // ---- WOGBIN, AES
+    {
+        static const unsigned char Key[24] = { 0x0D, 0x06, 0x07, 0x07, 0x0C, 0x01, 0x08, 0x05, 0x06, 0x09, 0x09, 0x04,
+                                               0x06, 0x0D, 0x03, 0x0F, 0x03, 0x06, 0x0E, 0x01, 0x0E, 0x02, 0x07, 0x0B };
+        std::vector<uint8_t> A(Xml.begin(), Xml.end());
+        const size_t Tail = (16 - A.size() % 16) % 16;
+        for (size_t I = 0; I < Tail; ++I) A.push_back(I < 4 ? 0xFD : 0);
+        vg_aes Ae;
+        vg_aes_init(&Ae, Key, 24);
+        unsigned char Prev[16] = { 0 };
+        for (size_t I = 0; I < A.size(); I += 16) {
+            for (int J = 0; J < 16; ++J) A[I + J] ^= Prev[J];
+            vg_aes_encrypt(&Ae, &A[I], &A[I]);
+            std::memcpy(Prev, &A[I], 16);
+        }
+        NxCoded X = NxRound("WOGBIN", 1, A);
+        CHECK(X.Ok && X.Ms.size() == 1 && X.Ms[0].path == "data.xml" && X.C == std::vector<uint8_t>(Xml.begin(), Xml.end()));
+        CHECK(X.R.size() == 10 + Tail);
+    }
+    // ---- WOGBIN, XOR
+    {
+        std::vector<uint8_t> A;
+        const size_t N = Xml.size();
+        unsigned S = ((((N & 1) << 6) | ((N & 2) << 3) | (N & 4)) ^ 0xAB) & 255;
+        for (char Ch : Xml) { const uint8_t C = uint8_t(uint8_t(Ch) ^ S); A.push_back(C); S = (((S << 1) & 0xFE) | (S >> 7)) ^ C; }
+        NxCoded X = NxRound("WOGBIN", 1, A);
+        CHECK(X.Ok && X.Ms.size() == 1 && X.C == std::vector<uint8_t>(Xml.begin(), Xml.end()) && X.R.size() == 10);
     }
 }

@@ -216,6 +216,9 @@ extern const vg_plugin vg_plugin_aklz;
 extern const vg_plugin vg_plugin_rnc;
 extern const vg_plugin vg_plugin_cpabnm;
 /* (end arc-codecs) */
+/* arc-gamekeys */
+extern const vg_plugin vg_plugin_wogbin;
+/* (end arc-gamekeys) */
 /* (end archives-1221) */
 const vg_plugin *const vg_plugins[] = {
     &vg_plugin_afs,
@@ -425,6 +428,9 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_rnc,
     &vg_plugin_cpabnm,
     /* (end arc-codecs) */
+    /* arc-gamekeys */
+    &vg_plugin_wogbin,
+    /* (end arc-gamekeys) */
     /* (end archives-1221) */
     NULL
 };
