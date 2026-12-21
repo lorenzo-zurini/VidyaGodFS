@@ -12580,8 +12580,8 @@ TEST(stage2_archives_through_the_host) {
     }
 }
 
-// arc-identify (12-21): ZLIBWRAP, IESAV and H3LOD made again through the host; BOF4DAT, ELFGFX, QTRCC, FUZE, PFPK, TTDCAT and
-// SDPA listed through it
+// arc-identify (12-21): ZLIBWRAP, IESAV and H3LOD made again through the host; BOF4DAT, ELFGFX, QTRCC, FUZE, PFPK, TTDCAT,
+// SDPA and FORGEDB listed through it
 TEST(arc_identify_formats_through_the_host) {
     std::string Text;
     for (int I = 0; Text.size() < 30000; ++I) Text += "AR0100.ARE Heroes LOD entry " + std::to_string(I % 41) + "\r\n";
@@ -12691,5 +12691,9 @@ TEST(arc_identify_formats_through_the_host) {
         U32(S, 2); U32(S, 32); U32(S, 100); U32(S, 44); U32(S, 132); U32(S, 60); U32(S, 44);
         S.insert(S.end(), T.begin(), T.begin() + 160);
         Listed("SDPA", S, "001.wav", T.data() + 100, 60);
+        std::vector<uint8_t> G = { 2, 0 };
+        U32(G, 0x90F1A34Cu); U32(G, 90); U32(G, 0x2631BF24u); U32(G, 300);
+        G.insert(G.end(), T.begin(), T.begin() + 390);
+        Listed("FORGEDB", G, "0001_2631BF24", T.data() + 90, 300);
     }
 }

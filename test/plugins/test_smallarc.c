@@ -1,5 +1,5 @@
 /* test_smallarc.c - the listed-only plugins of src/plugins/smallarc.c: BOF4DAT, ELFGFX (both layouts), QTRCC, FUZE, PFPK and
- * TTDCAT and SDPA. Synthetic files of each: members at their ranges (names, sizes, bytes), an empty member, and what each must
+ * TTDCAT, SDPA and FORGEDB. Synthetic files of each: members at their ranges (names, sizes, bytes), an empty member, and what each must
  * refuse (a table that does not chain to the end, a size past the end, a missing end mark, a compressed Qt resource, a
  * file inside the directory, damage anywhere: list refuses or lists ranges inside the file, never crashes). Then real
  * files given on the command line, each to the plugin that recognises it. */
@@ -259,6 +259,24 @@ static void case_sdpa(void)
     free(a.p);
 }
 
+static void case_forgedb(void)
+{
+    P = vg_plugin_find("FORGEDB", 1);
+    CHECK(P && !P->decode);
+    ptest_buf a = { 0 };
+    w16(&a, 3);
+    w32(&a, 0x90F1A34Cu); w32(&a, 90); w32(&a, 0x2631BF24u); w32(&a, 0); w32(&a, 0x2631BF24u); w32(&a, 4000);
+    wbytes(&a, D, 90); wbytes(&a, D + 7, 4000);
+    listed("forgedb", &a, 3);
+    at_range(&a, "0000_90F1A34C", D, 90);
+    at_range(&a, "0001_2631BF24", D, 0);
+    at_range(&a, "0002_2631BF24", D + 7, 4000);
+    damage("forgedb", &a, 300);
+    w8(&a, 1);                       /* (one byte more than the sizes say) */
+    CHECK(refused(&a));
+    free(a.p);
+}
+
 int main(int argc, char **argv)
 {
     for (size_t i = 0; i < sizeof D; ++i) D[i] = (unsigned char)rnd();
@@ -269,14 +287,15 @@ int main(int argc, char **argv)
     fprintf(stderr, "PFPK\n"); case_pfpk();
     fprintf(stderr, "TTDCAT\n"); case_ttdcat();
     fprintf(stderr, "SDPA\n"); case_sdpa();
-    static const char *const names[] = { "BOF4DAT", "ELFGFX", "QTRCC", "FUZE", "PFPK", "TTDCAT", "SDPA" };
+    fprintf(stderr, "FORGEDB\n"); case_forgedb();
+    static const char *const names[] = { "BOF4DAT", "ELFGFX", "QTRCC", "FUZE", "PFPK", "TTDCAT", "SDPA", "FORGEDB" };
     for (int i = 1; i < argc; ++i) {
         size_t n;
         unsigned char *d = ptest_slurp(argv[i], &n);
         ptest_mem m;
         vg_reader r = ptest_reader(&m, d, n);
         P = NULL;
-        for (int k = 0; k < 7 && !P; ++k) {
+        for (int k = 0; k < 8 && !P; ++k) {
             const vg_plugin *q = vg_plugin_find(names[k], 1);
             if (q && q->recognise(&r)) P = q;
         }

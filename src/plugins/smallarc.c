@@ -1,4 +1,4 @@
-/* smallarc.c - seven small listed-only format plugins (vgplugin.h), each version 1: every file is one range of the
+/* smallarc.c - eight small listed-only format plugins (vgplugin.h), each version 1: every file is one range of the
  * container, so list gives VG_IN_CONTAINER extents and there is no decode and no encoder. None reads side inputs. Names
  * go through arcnames.h's rules (vgarc_emit); a file of no bytes is an empty member.
  *
@@ -35,6 +35,10 @@
  * SDPA: Silent Hill 4's sound.pac: "SDPA", the count N, then N entries of 12 bytes (32-bit offset, size and the sound's
  *   header size, mostly 44); the sounds (RIFF WAVE files) back to back from the table's end, the last ending exactly at
  *   the file's end. Members "<index, 3 digits>.wav".
+ *
+ * FORGEDB: an Assassin's Creed .forge DataBlock (the FORGE plugin's member *_DataBlock, its data kept plain): a 16-bit count
+ *   N, N pairs of a 32-bit object id and size, then the objects back to back to exactly the end (the first one is the
+ *   block's own header object, its name). Members "<index, 4 digits>_<id, 8 hex digits>".
  *
  * Hostile input: every count, offset and size is checked against the file before anything is read past it; at most
  * VG_MAX_MEMBERS files, names of at most 4096 bytes, tables and trees of at most 64 MiB.
@@ -417,6 +421,30 @@ static int sdpa_walk(const vg_reader *c, ents *l)
     return ok && pos == c->size;
 }
 
+/* ---- FORGEDB --------------------------------------------------------------------------------------------------------- */
+
+static int forgedb_walk(const vg_reader *c, ents *l)
+{
+    unsigned char h[2];
+    if (c->size < 10 || c->read(c->ctx, 0, h, 2) != VG_OK) return 0;
+    uint64_t n = (uint64_t)h[0] | (uint64_t)h[1] << 8;
+    if (n == 0 || 2 + 8 * n > c->size) return 0;
+    unsigned char *t = grab(c, 2, 8 * n);
+    if (!t) return 0;
+    uint64_t pos = 2 + 8 * n;
+    int ok = 1;
+    for (uint64_t i = 0; i < n && ok; ++i) {
+        uint64_t sz = le32(t + 8 * i + 4);
+        if (sz > c->size - pos) { ok = 0; break; }
+        char nm[32];
+        int k = snprintf(nm, sizeof nm, "%04llu_%08X", (unsigned long long)i, le32(t + 8 * i));
+        if (ents_add(l, nm, (size_t)k, pos, sz)) ok = 0;
+        pos += sz;
+    }
+    free(t);
+    return ok && pos == c->size;
+}
+
 /* ---- the plugins -------------------------------------------------------------------------------------------------- */
 
 #define LISTED(sym, NAME, who, what, walk, summary)                                                                     \
@@ -441,3 +469,5 @@ LISTED(ttdcat, "TTDCAT", "ttdcat", "a Transport Tycoon SAMPLE.CAT (offsets and s
        "Transport Tycoon Deluxe SAMPLE.CAT (offset and size pairs; a name byte, a name, the sound)")
 LISTED(sdpa, "SDPA", "sdpa", "a Silent Hill 4 sound.pac (\"SDPA\", a table of 12-byte entries, the sounds back to back to the end)", sdpa_walk,
        "Silent Hill 4 sound.pac (\"SDPA\": offset, size and header size per sound; RIFF WAVE files back to back)")
+LISTED(forgedb, "FORGEDB", "forgedb", "an Assassin's Creed DataBlock (a count, ids and sizes, the objects back to back to the end)", forgedb_walk,
+       "Assassin's Creed .forge DataBlock (a 16-bit count, object ids and sizes, the objects back to back)")
