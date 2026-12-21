@@ -7,9 +7,11 @@
  */
 #include "psimple.h"
 
+#include "zsengine.h"
+
 #include <zstd.h>
 
-extern const vg_plugin vg_plugin_fr3;
+extern const vg_plugin vg_plugin_fr3, vg_plugin_fr32;
 static const vg_plugin *P = &vg_plugin_fr3;
 
 static ptest_buf fr3_make(const unsigned char *d, size_t n, int level, uint64_t head)
@@ -22,6 +24,46 @@ static ptest_buf fr3_make(const unsigned char *d, size_t n, int level, uint64_t 
     if (!ZSTD_isError(zn)) b_put(&b, z, zn);
     free(z);
     return b;
+}
+
+/* (version 2) a file as OpenGOAL makes it: zstd 1.5.0's ZSTD_compress at level 1 (zs150, the engine version 2 uses) */
+static ptest_buf fr3_make150(const unsigned char *d, size_t n)
+{
+    ptest_buf b = { 0 };
+    for (int i = 0; i < 8; ++i) b_u8(&b, (unsigned)((uint64_t)n >> (8 * i)) & 255);
+    const vgzs_cfg cfg = { 1, VGZS_LOAD, 0, 0, 1, n };
+    size_t cap = ZSTD_compressBound(n);
+    unsigned char *z = malloc(cap);
+    size_t zn = zs150_enc_once(&cfg, NULL, 0, d, n, z, cap);
+    CHECK(zn != 0);
+    b_put(&b, z, zn);
+    free(z);
+    return b;
+}
+
+static void version2(void)
+{
+    const vg_plugin *P2 = &vg_plugin_fr32;
+    unsigned char *t = ps_bytes(400000, 0);
+    for (size_t i = 0; i < 400000; i += 37) t[i] = (unsigned char)ps_rnd();   /* (literals to code, matches of all lengths) */
+    ptest_buf f = fr3_make150(t, 400000), c, r;
+    /* made: the record is the head and the trailer */
+    if (ps_round_trip(P2, "version 2, zstd 1.5.0 level 1", f.p, f.n, &c, &r, 60)) {
+        CHECK(r.n == 8 + 32 && c.n == 400000 && memcmp(c.p, t, 400000) == 0);
+        fprintf(stderr, "  version 2, zstd 1.5.0 level 1: %zu bytes, record %zu\n", f.n, r.n);
+        ps_hostile_record(P2, &c, &r, f.n, r.n, 100);
+        free(c.p); free(r.p);
+    }
+    ps_later_version(P, P2, "versions 1 and 2", f.p, f.n, 2.0);
+    free(f.p);
+    /* a frame zstd 1.5.0 does not make (the system's libzstd at level 19): kept as version 1 keeps it */
+    f = fr3_make(t, 100000, 19, 100000);
+    if (ps_round_trip(P2, "version 2, another encoder's frame", f.p, f.n, &c, &r, 40)) {
+        CHECK(r.n > 8 + 32 && memcmp(r.p + r.n - 32, "VGFR3RC2", 8) == 0 && r.p[r.n - 8] == 0);
+        free(c.p); free(r.p);
+    }
+    free(f.p);
+    free(t);
 }
 
 static void one(const char *label, size_t n, int kind, int level)
@@ -108,6 +150,7 @@ int main(int argc, char **argv)
         CHECK(P->encoded_size(&cr, &rr, err, sizeof err) == UINT64_MAX);
         free(c.p); free(r.p); free(f.p); free(d);
     }
-    for (int i = 1; i < argc; ++i) real(argv[i]);
+    version2();
+    for (int i = 1; i < argc; ++i) { real(argv[i]); P = &vg_plugin_fr32; real(argv[i]); P = &vg_plugin_fr3; }
     return PTEST_DONE();
 }
