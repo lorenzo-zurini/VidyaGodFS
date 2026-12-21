@@ -193,6 +193,20 @@ extern const vg_plugin vg_plugin_forgedb;
 /* arc-safedisc */
 extern const vg_plugin vg_plugin_safedisc;
 /* (end arc-safedisc) */
+/* arc-installers */
+extern const vg_plugin vg_plugin_gmexe;
+extern const vg_plugin vg_plugin_gmdata;
+extern const vg_plugin vg_plugin_gm8data;
+extern const vg_plugin vg_plugin_pftw;
+extern const vg_plugin vg_plugin_wise;
+extern const vg_plugin vg_plugin_peappend;
+extern const vg_plugin vg_plugin_pdbembed;
+extern const vg_plugin vg_plugin_issetup;
+extern const vg_plugin vg_plugin_macrsrc;
+extern const vg_plugin vg_plugin_dcldir;
+extern const vg_plugin vg_plugin_is3z;
+extern const vg_plugin vg_plugin_is3ex;
+/* (end arc-installers) */
 /* (end archives-1221) */
 const vg_plugin *const vg_plugins[] = {
     &vg_plugin_afs,
@@ -379,6 +393,20 @@ const vg_plugin *const vg_plugins[] = {
     /* arc-safedisc */
     &vg_plugin_safedisc,
     /* (end arc-safedisc) */
+    /* arc-installers */
+    &vg_plugin_gmexe,
+    &vg_plugin_gmdata,
+    &vg_plugin_gm8data,
+    &vg_plugin_pftw,
+    &vg_plugin_wise,
+    &vg_plugin_peappend,
+    &vg_plugin_pdbembed,
+    &vg_plugin_issetup,
+    &vg_plugin_macrsrc,
+    &vg_plugin_dcldir,
+    &vg_plugin_is3z,
+    &vg_plugin_is3ex,
+    /* (end arc-installers) */
     /* (end archives-1221) */
     NULL
 };

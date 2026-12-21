@@ -1,0 +1,180 @@
+/* wise.c - the WISE format plugin, version 1 (vgplugin.h): Wise Installation System self-extractors (the "WiseMain"
+ * stub: GameSpy Arcade's installers, GLSetup, Homeworld 2's uninstaller), a Windows program with the installer's files
+ * after its sections. Over the shared engine (vgseg.h). It reads no side inputs.
+ *
+ * THE FORMAT (read from the real files; the header's fields are not interpreted). Where the stub's sections end (E): a
+ * header (a few dozen u32s, then a font size byte and three NUL-terminated texts: the font, the installer's title, the
+ * "Initializing Wise Installation Wizard..." line), then files back to back to the file's end, each a raw deflate stream,
+ * sometimes one zero byte after it (after a stream of stored blocks), then the CRC-32 of the file's bytes. The first file
+ * is the wizard's bitmap, the next ones the installer's script and its DLL, then the files it installs; their names are
+ * in the script (not read here).
+ *
+ * MEMBERS: "stub.exe" (bytes 0 to E), then every file by its place, "0000" to "9999" (more: five digits and on), with an
+ * extension from its first bytes (".exe" MZ, ".cab" MSCF, ".zip", ".gif", ".jpg", ".png", ".htm" "<html", ".dib" a
+ * bitmap's 40-byte info header, else ".bin"). The header is the record's (a gap); each file's range (the stream, the zero
+ * byte, the CRC) is a VGS_DEFLATE piece: the zlib family (zfamily.h) when zlib makes the stream again, else its tokens;
+ * the bytes after the stream are kept as they are. No header states a file's size: list inflates every stream once to
+ * count its bytes (writing nothing but the first few).
+ *
+ * RECORD: layout WISE/1, the shared engine's (vgseg.h) with the magic "VGWISE1\0". It never changes within this version.
+ *
+ * Recognised: a PE whose overlay holds, within its first 4096 bytes, a raw deflate stream followed (directly or after one
+ * zero byte) by the CRC-32 of what it inflates to, and a second such file right after it (or the file's end). List and
+ * decode refuse unless the files reach the file's exact end.
+ */
+#include "vgsegplug.h"
+#include "pehdr.h"
+
+#include <zlib.h>
+
+static const char MAGIC[8] = { 'V', 'G', 'W', 'I', 'S', 'E', '1', 0 };
+#define WHO "wise"
+#define HEADER_MAX 4096u
+#define IN_BUF 65536u
+
+typedef struct wfile { uint64_t at, used, dn; uint32_t pad; char ext[5]; } wfile;
+typedef struct wz {
+    uint64_t stub;
+    wfile *f;
+    size_t n, cap;
+} wz;
+
+/* The raw deflate stream at `at`: how many bytes it takes (*used), what it inflates to (*dn, *crc, its first bytes).
+ * 1 when it ends inside the file, 0 when not, -1 out of memory. */
+static int deflate_at(const vg_reader *c, uint64_t at, uint64_t *used, uint64_t *dn, uint32_t *crc, unsigned char *head)
+{
+    unsigned char *in = malloc(IN_BUF), *out = malloc(IN_BUF);
+    z_stream z;
+    memset(&z, 0, sizeof z);
+    if (!in || !out || inflateInit2(&z, -15) != Z_OK) { free(in); free(out); return -1; }
+    uint64_t pos = 0, total = 0;
+    uint32_t cr = (uint32_t)crc32(0L, Z_NULL, 0);
+    int r = Z_OK;
+    while (r == Z_OK) {
+        if (z.avail_in == 0) {
+            if (at + pos >= c->size) break;
+            /* (small reads first: most tries at a wrong offset fail within a few bytes) */
+            size_t want = pos < 4096 ? 512 : IN_BUF;
+            size_t k = c->size - at - pos < want ? (size_t)(c->size - at - pos) : want;
+            if (rd(c, at + pos, in, k) != VG_OK) break;
+            pos += k; z.next_in = in; z.avail_in = (uInt)k;
+        }
+        z.next_out = out; z.avail_out = IN_BUF;
+        r = inflate(&z, Z_NO_FLUSH);
+        size_t got = IN_BUF - z.avail_out;
+        if (head && total < 4) memcpy(head + total, out, got < 4 - total ? got : (size_t)(4 - total));
+        cr = (uint32_t)crc32(cr, out, (uInt)got);
+        total += got;
+        if (r == Z_BUF_ERROR && z.avail_in == 0) r = Z_OK;
+        if (total > (pos + 1) * 1032 + 1024) break;
+    }
+    int ok = r == Z_STREAM_END;
+    if (ok) { *used = pos - z.avail_in; *dn = total; *crc = cr; }
+    inflateEnd(&z);
+    free(in); free(out);
+    return ok;
+}
+
+/* a file at `at`: its stream, then the CRC right after it or after one zero byte. 1 found, 0 not, -1 out of memory */
+static int file_at(const vg_reader *c, uint64_t at, wfile *w)
+{
+    uint64_t used, dn;
+    uint32_t crc;
+    unsigned char head[4] = { 0 };
+    int r = deflate_at(c, at, &used, &dn, &crc, head);
+    if (r != 1) return r;
+    for (uint32_t pad = 0; pad <= 1; ++pad) {
+        unsigned char b[5];
+        uint64_t q = at + used;
+        if (q > c->size || c->size - q < 4 + pad || rd(c, q, b, 4 + pad) != VG_OK) return 0;
+        if (pad && b[0] != 0) return 0;
+        if (le32(b + pad) == crc) {
+            w->at = at; w->used = used; w->dn = dn; w->pad = pad;
+            const char *e = ".bin";
+            if (dn >= 2 && head[0] == 'M' && head[1] == 'Z') e = ".exe";
+            else if (dn >= 4 && memcmp(head, "MSCF", 4) == 0) e = ".cab";
+            else if (dn >= 4 && memcmp(head, "PK\3\4", 4) == 0) e = ".zip";
+            else if (dn >= 4 && memcmp(head, "GIF8", 4) == 0) e = ".gif";
+            else if (dn >= 3 && head[0] == 0xFF && head[1] == 0xD8 && head[2] == 0xFF) e = ".jpg";
+            else if (dn >= 4 && memcmp(head, "\x89PNG", 4) == 0) e = ".png";
+            else if (dn >= 4 && (memcmp(head, "<htm", 4) == 0 || memcmp(head, "<HTM", 4) == 0)) e = ".htm";
+            else if (dn >= 40 && head[0] == 40 && head[1] == 0 && head[2] == 0 && head[3] == 0) e = ".dib";
+            memcpy(w->ext, e, 5);
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static void wz_free(wz *w) { free(w->f); memset(w, 0, sizeof *w); }
+
+static int read_wise(const vg_reader *c, wz *w, int whole)
+{
+    memset(w, 0, sizeof *w);
+    peh_info *pi = malloc(sizeof *pi);
+    if (!pi) return VG_ERR;
+    int okpe = peh_read(c, pi) == VG_OK && pi->end < c->size;
+    w->stub = okpe ? pi->end : 0;
+    free(pi);
+    if (!okpe) return VG_ERR;
+    wfile f;
+    uint64_t at = w->stub, lim = c->size - w->stub < HEADER_MAX ? c->size : w->stub + HEADER_MAX;
+    int found = 0;
+    for (; at < lim; ++at) {
+        int r = file_at(c, at, &f);
+        if (r < 0) return VG_ERR;
+        if (r == 1) { found = 1; break; }
+    }
+    if (!found) return VG_ERR;
+    for (;;) {
+        if (w->n == w->cap) {
+            size_t k = w->cap ? w->cap * 2 : 64;
+            wfile *q = realloc(w->f, k * sizeof *q);
+            if (!q) { wz_free(w); return VG_ERR; }
+            w->f = q; w->cap = k;
+        }
+        w->f[w->n++] = f;
+        at = f.at + f.used + f.pad + 4;
+        if (at == c->size) return VG_OK;
+        if (!whole && w->n >= 2) return VG_OK;                  /* (recognise: two files are enough) */
+        if (w->n >= VG_MAX_MEMBERS - 1 || file_at(c, at, &f) != 1) { wz_free(w); return VG_ERR; }
+        if (f.dn > VGS_PIECE_MAX) { wz_free(w); return VG_ERR; }
+    }
+}
+
+static int parse(const vg_reader *c, vgs_parse *P, char *err, size_t errlen)
+{
+    memset(P, 0, sizeof *P);
+    wz w;
+    if (read_wise(c, &w, 1) != VG_OK) { seterr(err, errlen, "wise: not a Wise installer (its files do not walk to the end)"); return VG_ERR; }
+    if (w.stub > VGS_PIECE_MAX) { wz_free(&w); seterr(err, errlen, "wise: a stub larger than %llu bytes", (unsigned long long)VGS_PIECE_MAX); return VG_ERR; }
+    vgs_add_file(P, "stub.exe", 8);
+    vgs_add_piece(P, 0, w.stub, w.stub, VGS_STORED);
+    for (size_t i = 0; i < w.n; ++i) {
+        char nm[32];
+        int k = snprintf(nm, sizeof nm, "%04zu%s", i, w.f[i].ext);
+        vgs_add_file(P, nm, (size_t)k);
+        vgs_add_piece(P, w.f[i].at, w.f[i].used + w.f[i].pad + 4, w.f[i].dn, VGS_DEFLATE);
+    }
+    wz_free(&w);
+    if (P->oom) { vgs_parse_free(P); seterr(err, errlen, "wise: out of memory"); return VG_ERR; }
+    return VG_OK;
+}
+
+static int wise_recognise(const vg_reader *c)
+{
+    wz w;
+    if (read_wise(c, &w, 0) != VG_OK) return 0;
+    wz_free(&w);
+    return 1;
+}
+
+VGS_PLUGIN_CALLS(wise, parse, MAGIC, WHO, VGARC_FLAT)
+
+const vg_plugin vg_plugin_wise = {
+    VG_PLUGIN_ABI, "WISE", 1,
+    "Wise Installation System self-extractor: the stub and every file it carries (deflate, each with its CRC-32), by "
+    "its place",
+    wise_recognise, wise_list, wise_decode, wise_encoded_size, wise_encoder_open, vgs_encode, vgs_encoder_close,
+    0, NULL, NULL, NULL, NULL   /* no side inputs */
+};
