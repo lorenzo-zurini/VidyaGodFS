@@ -68,7 +68,7 @@ static void case_versions(void)
     {
         unsigned char *d = plain(n, 600);
         ptest_buf a = { 0 };
-        uint32_t s1 = 37, s2 = 51, seed = 20881;
+        uint32_t s1 = 37, s2 = 51, seed = 1234567;
         b_u32(&a, 1230600); b_u32(&a, s1); b_u32(&a, s2);
         for (uint32_t i = 0; i < s1; ++i) b_u32(&a, (uint32_t)(ps_rnd() % 3000));
         b_u32(&a, seed);
