@@ -12580,8 +12580,8 @@ TEST(stage2_archives_through_the_host) {
     }
 }
 
-// arc-identify (12-21): ZLIBWRAP, IESAV and H3LOD made again through the host; BOF4DAT, ELFGFX, QTRCC, FUZE, PFPK and TTDCAT
-// listed through it
+// arc-identify (12-21): ZLIBWRAP, IESAV and H3LOD made again through the host; BOF4DAT, ELFGFX, QTRCC, FUZE, PFPK, TTDCAT and
+// SDPA listed through it
 TEST(arc_identify_formats_through_the_host) {
     std::string Text;
     for (int I = 0; Text.size() < 30000; ++I) Text += "AR0100.ARE Heroes LOD entry " + std::to_string(I % 41) + "\r\n";
@@ -12687,5 +12687,9 @@ TEST(arc_identify_formats_through_the_host) {
         C.push_back(2); C.push_back('0'); C.push_back(0); C.insert(C.end(), T.begin(), T.begin() + 50);
         C.push_back(2); C.push_back('1'); C.push_back(0); C.insert(C.end(), T.begin() + 9, T.begin() + 79);
         Listed("TTDCAT", C, "001.wav", T.data() + 9, 70);
+        std::vector<uint8_t> S = { 'S', 'D', 'P', 'A' };
+        U32(S, 2); U32(S, 32); U32(S, 100); U32(S, 44); U32(S, 132); U32(S, 60); U32(S, 44);
+        S.insert(S.end(), T.begin(), T.begin() + 160);
+        Listed("SDPA", S, "001.wav", T.data() + 100, 60);
     }
 }

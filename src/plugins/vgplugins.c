@@ -187,6 +187,7 @@ extern const vg_plugin vg_plugin_qtrcc;
 extern const vg_plugin vg_plugin_fuze;
 extern const vg_plugin vg_plugin_pfpk;
 extern const vg_plugin vg_plugin_ttdcat;
+extern const vg_plugin vg_plugin_sdpa;
 /* (end arc-identify) */
 /* (end archives-1221) */
 const vg_plugin *const vg_plugins[] = {
@@ -368,6 +369,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_fuze,
     &vg_plugin_pfpk,
     &vg_plugin_ttdcat,
+    &vg_plugin_sdpa,
     /* (end arc-identify) */
     /* (end archives-1221) */
     NULL

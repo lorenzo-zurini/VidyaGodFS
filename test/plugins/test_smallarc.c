@@ -1,5 +1,5 @@
 /* test_smallarc.c - the listed-only plugins of src/plugins/smallarc.c: BOF4DAT, ELFGFX (both layouts), QTRCC, FUZE, PFPK and
- * TTDCAT. Synthetic files of each: members at their ranges (names, sizes, bytes), an empty member, and what each must
+ * TTDCAT and SDPA. Synthetic files of each: members at their ranges (names, sizes, bytes), an empty member, and what each must
  * refuse (a table that does not chain to the end, a size past the end, a missing end mark, a compressed Qt resource, a
  * file inside the directory, damage anywhere: list refuses or lists ranges inside the file, never crashes). Then real
  * files given on the command line, each to the plugin that recognises it. */
@@ -237,6 +237,28 @@ static void case_ttdcat(void)
     free(a.p);
 }
 
+static void case_sdpa(void)
+{
+    P = vg_plugin_find("SDPA", 1);
+    CHECK(P && !P->decode);
+    ptest_buf a = { 0 };
+    uint32_t sz[3] = { 3000, 0, 444 }, at = 8 + 36;
+    wbytes(&a, "SDPA", 4); w32(&a, 3);
+    for (int i = 0; i < 3; ++i) { w32(&a, at); w32(&a, sz[i]); w32(&a, 44); at += sz[i]; }
+    wbytes(&a, D, 3000); wbytes(&a, D + 1, 444);
+    listed("sdpa", &a, 3);
+    at_range(&a, "000.wav", D, 3000);
+    at_range(&a, "001.wav", D, 0);
+    at_range(&a, "002.wav", D + 1, 444);
+    damage("sdpa", &a, 300);
+    a.n--;                           /* (the last sound past the end) */
+    CHECK(refused(&a));
+    a.n++;
+    p32(a.p + 8 + 12, 8 + 36 + 2999);   /* (not right after the one before) */
+    CHECK(refused(&a));
+    free(a.p);
+}
+
 int main(int argc, char **argv)
 {
     for (size_t i = 0; i < sizeof D; ++i) D[i] = (unsigned char)rnd();
@@ -246,14 +268,15 @@ int main(int argc, char **argv)
     fprintf(stderr, "FUZE\n"); case_fuze();
     fprintf(stderr, "PFPK\n"); case_pfpk();
     fprintf(stderr, "TTDCAT\n"); case_ttdcat();
-    static const char *const names[] = { "BOF4DAT", "ELFGFX", "QTRCC", "FUZE", "PFPK", "TTDCAT" };
+    fprintf(stderr, "SDPA\n"); case_sdpa();
+    static const char *const names[] = { "BOF4DAT", "ELFGFX", "QTRCC", "FUZE", "PFPK", "TTDCAT", "SDPA" };
     for (int i = 1; i < argc; ++i) {
         size_t n;
         unsigned char *d = ptest_slurp(argv[i], &n);
         ptest_mem m;
         vg_reader r = ptest_reader(&m, d, n);
         P = NULL;
-        for (int k = 0; k < 6 && !P; ++k) {
+        for (int k = 0; k < 7 && !P; ++k) {
             const vg_plugin *q = vg_plugin_find(names[k], 1);
             if (q && q->recognise(&r)) P = q;
         }
