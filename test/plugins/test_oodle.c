@@ -46,6 +46,7 @@ static int bsr(uint32_t v) { return 31 - __builtin_clz(v); }
 
 enum { A_RAW, A_RAWLONG, A_HUFF2, A_HUFF4, A_HUFF2NEW, A_HUFF4NEW, A_RLE, A_RLEH, A_REC, A_HUFF2RUNS, A_HUFF4RUNS };
 
+static int pad_bits;   /* a byte between a Kraken chunk's two raw bit streams (they then do not meet) */
 static int long_hdr;   /* headers in their long form (a Kraken chunk's first array: a short header's top bit is a flag there) */
 
 static void arr_header(ptest_buf *o, int type, size_t cs, size_t ds)
@@ -441,6 +442,7 @@ static void kraken_chunk(ptest_buf *o, const unsigned char *d, size_t at, size_t
     } else arr_raw(&body, offp.p, offp.n, 1);   /* (a short header's top bit would be the scale flag) */
     arr_raw(&body, lenp.p, lenp.n, 0);
     put(&body, A.b.p, A.b.n);
+    if (pad_bits) put1(&body, 0);
     for (size_t i = B.b.n; i-- > 0;) put1(&body, B.b.p[i]);
     if (body.n >= n) {   /* stored */
         uint32_t h = 0x800000u | (uint32_t)n;
@@ -622,6 +624,14 @@ static void test_refused(void)
         CHECK(ood_record(s.p, s.n, d, n, &rec, &recn, NULL, err, sizeof err) != 0);
         free(s.p);
     }
+    {   /* raw bit streams that leave a byte between them */
+        kopt K = { 0, 0, A_HUFF2NEW, A_RAW };
+        pad_bits = 1;
+        ptest_buf s = stream(d, n, OOD_KRAKEN, &K, lz, 1);
+        pad_bits = 0;
+        CHECK(ood_decode(s.p, s.n, dec, n, err, sizeof err) != 0 && strstr(err, "meet"));
+        free(s.p);
+    }
     static const int codecs[] = { OOD_LZNA, OOD_MERMAID, OOD_SELKIE, OOD_LEVIATHAN };
     for (int i = 0; i < 4; ++i) {
         kopt K = { 0, 0, A_HUFF2NEW, A_RAW };
@@ -666,7 +676,9 @@ static void test_damage(void)
     /* records */
     unsigned char *rec;
     size_t recn;
-    CHECK(ood_record(s.p, s.n, d, n, &rec, &recn, NULL, err, sizeof err) == 0);
+    int made = ood_record(s.p, s.n, d, n, &rec, &recn, NULL, err, sizeof err) == 0;
+    CHECK(made);
+    if (!made) { free(m); free(d); free(dec); free(back); free(s.p); return; }
     unsigned char *other = malloc(n);
     memcpy(other, d, n); other[n / 2] ^= 1;   /* (one byte: the stream may hold it in a match) */
     unsigned char *r2; size_t r2n;
@@ -689,6 +701,28 @@ static void test_damage(void)
         if (ood_build(rr, recn, d, n, back, s.n * 2, err, sizeof err) != 0 || memcmp(back, s.p, s.n) != 0) bad++;
     }
     CHECK(bad == 200);
+    /* a hole one byte longer and the next gap one shorter: the holes no longer lie on the stream's payloads */
+    {
+        size_t i = 8, v[3 + 2 * 64], nv = 3;
+        for (size_t k = 0; k < nv; ++k) {
+            v[k] = 0; int sh = 0;
+            while (rec[i] & 0x80) { v[k] |= (size_t)(rec[i++] & 0x7f) << sh; sh += 7; }
+            v[k] |= (size_t)rec[i++] << sh;
+            if (k == 2) nv = 3 + 2 * (v[2] < 64 ? v[2] : 64);
+        }
+        CHECK(v[2] >= 1);
+        if (v[2] >= 1 && v[2] <= 64) {
+            /* the first hole one byte longer, the kept byte after it gone: it lies where the payload starts, too long */
+            ptest_buf w = { 0 };
+            put(&w, rec, 8);
+            v[4]++;
+            for (size_t k = 0; k < nv; ++k) { size_t x = v[k]; while (x >= 0x80) { put1(&w, (unsigned)(x | 0x80) & 0xff); x >>= 7; } put1(&w, (unsigned)x); }
+            put(&w, rec + i, v[3]);
+            put(&w, rec + i + v[3] + 1, recn - i - v[3] - 1);
+            CHECK(ood_build(w.p, w.n, d, n, back, s.n * 2, err, sizeof err) != 0);
+            free(w.p);
+        }
+    }
     free(rr); free(rec); free(other); free(m); free(d); free(dec); free(back); free(s.p);
 }
 
