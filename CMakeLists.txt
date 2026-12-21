@@ -211,7 +211,7 @@ if(VGFS_BUILD_TESTS)
         add_executable(vgfs_ptest_${N} ${T})
         set_target_properties(vgfs_ptest_${N} PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON)
         target_include_directories(vgfs_ptest_${N} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/test/plugins)
-        if(N STREQUAL "zstd" OR N STREQUAL "vgdelta")   # zstd: test frames of other settings (and a dictionary); vgdelta: .vgdelta files written by hand
+        if(N STREQUAL "zstd" OR N STREQUAL "vgdelta" OR N STREQUAL "fr3")   # zstd: test frames of other settings (and a dictionary); vgdelta: .vgdelta files written by hand; fr3 (arc-wrappers): OpenGOAL-style level-1 frames
             target_link_libraries(vgfs_ptest_${N} PRIVATE PkgConfig::LIBZSTD)
         endif()
         if(N STREQUAL "xz")   # it makes .xz files with the system's liblzma

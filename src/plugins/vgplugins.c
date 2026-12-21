@@ -177,6 +177,9 @@ extern const vg_plugin vg_plugin_roviolua;
 extern const vg_plugin vg_plugin_peovl;
 extern const vg_plugin vg_plugin_innosetup;
 extern const vg_plugin vg_plugin_innoexe2;
+/* arc-wrappers */
+extern const vg_plugin vg_plugin_fr3;
+/* (end arc-wrappers) */
 /* (end archives-1221) */
 const vg_plugin *const vg_plugins[] = {
     &vg_plugin_afs,
@@ -347,6 +350,9 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_peovl,
     &vg_plugin_innosetup,
     &vg_plugin_innoexe2,
+    /* arc-wrappers */
+    &vg_plugin_fr3,
+    /* (end arc-wrappers) */
     /* (end archives-1221) */
     NULL
 };

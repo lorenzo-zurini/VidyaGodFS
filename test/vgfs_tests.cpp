@@ -12579,3 +12579,26 @@ TEST(stage2_archives_through_the_host) {
         CHECK(Ms.size() == 2 && V && V->where == VG_IN_CONTAINER && V->extents.size() == 1 && V->extents[0].at == 4096 && V->size == 100);
     }
 }
+
+
+// ==========================================================================
+// arc-wrappers (12-21): compression wrappers and containers through the host (their own tests: test/plugins/test_fr3.c,
+// ...). FR3: an OpenGOAL .fr3 (an 8-byte decoded size, then a zstd frame at level 1) lists "data", the decoded bytes,
+// and is made again bit for bit.
+// ==========================================================================
+TEST(arc_wrappers_through_the_host) {
+    std::string Text;
+    for (int I = 0; Text.size() < 40000; ++I) Text += "(define-extern *level-load-list* pair) ;; " + std::to_string(I % 53) + "\n";
+    const std::vector<uint8_t> T(Text.begin(), Text.end());
+    // ---- FR3
+    {
+        std::vector<uint8_t> F(8);
+        for (int I = 0; I < 8; ++I) F[size_t(I)] = uint8_t(uint64_t(T.size()) >> (8 * I));
+        std::vector<uint8_t> Z(ZSTD_compressBound(T.size()));
+        const size_t Zn = ZSTD_compress(Z.data(), Z.size(), T.data(), T.size(), 1);
+        CHECK(!ZSTD_isError(Zn));
+        F.insert(F.end(), Z.begin(), Z.begin() + long(Zn));
+        NxCoded X = NxRound("FR3", 1, F);
+        CHECK(X.Ok && X.C == T && X.Ms.size() == 1 && X.Ms[0].path == "data");
+    }
+}
