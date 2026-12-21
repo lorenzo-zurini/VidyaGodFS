@@ -13,6 +13,14 @@ static ptest_buf make_hx(const obj *o, int no, uint32_t *at)
     w32(&f, 0);
     for (int i = 0; i < no; ++i) {
         at[i] = o[i].n ? (uint32_t)f.n : 0;
+        if (!strcmp(o[i].cls, "CPCWaveFileIdObj")) {
+            /* the object's header, then a RIFF of the rest (when id1 is odd, one whose size runs 4 bytes past the object) */
+            w32(&f, 16); wbytes(&f, o[i].cls, 16); w32(&f, o[i].id1); w32(&f, o[i].id2); w32(&f, 3); w32(&f, 0); w8(&f, 0);
+            size_t rs = o[i].n - 37 - 8 + (o[i].id1 & 1 ? 4 : 0);
+            wbytes(&f, "RIFF", 4); w32(&f, (uint32_t)rs);
+            for (size_t k = 0; k < o[i].n - 37 - 8; ++k) w8(&f, (unsigned)(rnd() & 0xFF));
+            continue;
+        }
         for (size_t k = 0; k < o[i].n; ++k) w8(&f, (unsigned)(rnd() & 0xFF));
     }
     p32(f.p, (uint32_t)f.n);
@@ -37,11 +45,12 @@ static void case_made(void)
         { "CPCWavResData", 3, 0x40002, 58, 1, 0 },
         { "CPCWavResData", 3, 0x40003, 61, 1, 5 },
         { "CPCWaveFileIdObj", 0x5b1d618b, 0xaa93570a, 3000, 0, 0 },
+        { "CPCWaveFileIdObj", 0x5b1d618c, 0xaa93570b, 500, 0, 0 },
         { "CRandomResData", 3, 0x11004e, 66, 2, 0 },
         { "CProgramResData", 1, 0x10, 0, 0, 0 },
     };
-    uint32_t at[6];
-    ptest_buf f = make_hx(o, 6, at);
+    uint32_t at[7];
+    ptest_buf f = make_hx(o, 7, at);
     ptest_mem m;
     vg_reader r = ptest_reader(&m, f.p, f.n);
     CHECK(P->recognise(&r));
@@ -50,12 +59,14 @@ static void case_made(void)
     int lr = do_list(f.p, f.n, &l, err);
     if (lr != VG_OK) fprintf(stderr, "  list: %s\n", err);
     CHECK(lr == VG_OK && l.order_ok && l.parents_ok);
-    const lmember *x = find_member(&l, "CPCWaveFileIdObj/5b1d618b-aa93570a");
+    const lmember *x = find_member(&l, "CPCWaveFileIdObj/5b1d618b-aa93570a");   /* its RIFF runs past it: the whole object */
     CHECK(x && x->where == VG_IN_CONTAINER && x->at == at[3] && x->size == 3000);
+    x = find_member(&l, "CPCWaveFileIdObj/5b1d618c-aa93570b.wav");
+    CHECK(x && x->at == at[4] + 37 && x->size == 500 - 37 && memcmp(f.p + x->at, "RIFF", 4) == 0);
     x = find_member(&l, "CPCWavResData/00000003-00040003");
     CHECK(x && x->at == at[2] && x->size == 61);
     CHECK(find_member(&l, "CProgramResData/00000001-00000010") == NULL);   /* no data: no member */
-    CHECK(l.n == 5 + 4);   /* five objects and four class folders */
+    CHECK(l.n == 6 + 4);   /* six objects and four class folders */
     free_listing(&l);
     /* damaged: not recognised */
     p32(f.p, g32(f.p) + 1);
@@ -74,7 +85,7 @@ static void case_made(void)
     p32(f.p + ia + 12 + 4 + 13 + 8, (uint32_t)ia);   /* the first object's data past the index */
     CHECK(!P->recognise(&r));
     free(f.p);
-    f = make_hx(o, 6, at);
+    f = make_hx(o, 7, at);
     /* bytes flipped and cut: list never reaches outside the file */
     for (int k = 0; k < 300; ++k) {
         unsigned char *g = malloc(f.n);

@@ -12,7 +12,8 @@
  * CPCWaveFileIdObj holds its wave, a RIFF WAVE or the name of a stream file, plain as the game reads it).
  *
  * MEMBERS: every object of data, named "<class>/<id1 8 hex digits>-<id2 8 hex digits>" (the class's objects in one
- * folder), at its data. Recognised: the index found where the first word points, every entry read, the index ending
+ * folder), at its data; a wave object (CPCWaveFileIdObj) whose RIFF lies whole inside it is listed as that RIFF, named
+ * "<class>/<ids>.wav" (its few bytes of object header before the RIFF, and any after it, are no member's). Recognised: the index found where the first word points, every entry read, the index ending
  * at the file's end and every object inside [4, the index).
  */
 #include "arcnames.h"
@@ -113,11 +114,25 @@ static int ubihx_list(const vg_reader *c, vg_member_fn fn, void *user, char *err
     for (size_t i = 0; i < n; ++i) {
         if (!o[i].n) continue;
         char *nm = names + i * (CLASS_MAX + 20);
-        int k = snprintf(nm, CLASS_MAX + 20, "%.*s/%08x-%08x", (int)o[i].name_n, (const char *)(x + o[i].name_at), o[i].id1, o[i].id2);
+        uint64_t at = o[i].at, len = o[i].n;
+        const char *ext = "";
+        if (o[i].name_n == 16 && !memcmp(x + o[i].name_at, "CPCWaveFileIdObj", 16) && len > 12) {
+            /* the RIFF inside: looked for in the object's first 256 bytes */
+            unsigned char h[256 + 8];
+            size_t k = len < sizeof h ? (size_t)len : sizeof h;
+            if (c->read(c->ctx, at, h, k) != VG_OK) { seterr(err, errlen, "ubihx: the file does not read"); goto done; }
+            for (size_t j = 0; j + 8 <= k; ++j)
+                if (!memcmp(h + j, "RIFF", 4)) {
+                    uint64_t rs = (uint64_t)rd32(h + j + 4) + 8;
+                    if (rs <= len - j) { at += j; len = rs; ext = ".wav"; }
+                    break;
+                }
+        }
+        int k = snprintf(nm, CLASS_MAX + 20, "%.*s/%08x-%08x%s", (int)o[i].name_n, (const char *)(x + o[i].name_at), o[i].id1, o[i].id2, ext);
         e[ne].name = (const unsigned char *)nm;
         e[ne].name_n = (size_t)k;
-        e[ne].at = o[i].at;
-        e[ne].n = o[i].n;
+        e[ne].at = at;
+        e[ne].n = len;
         ++ne;
     }
     rc = vgarc_emit(e, ne, 0, VG_IN_CONTAINER, "ubihx", fn, user, err, errlen);
