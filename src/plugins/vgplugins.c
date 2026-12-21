@@ -180,6 +180,7 @@ extern const vg_plugin vg_plugin_innoexe2;
 /* arc-installers */
 extern const vg_plugin vg_plugin_gmexe;
 extern const vg_plugin vg_plugin_gmdata;
+extern const vg_plugin vg_plugin_gm8data;
 /* (end arc-installers) */
 /* (end archives-1221) */
 const vg_plugin *const vg_plugins[] = {
@@ -354,6 +355,7 @@ const vg_plugin *const vg_plugins[] = {
     /* arc-installers */
     &vg_plugin_gmexe,
     &vg_plugin_gmdata,
+    &vg_plugin_gm8data,
     /* (end arc-installers) */
     /* (end archives-1221) */
     NULL

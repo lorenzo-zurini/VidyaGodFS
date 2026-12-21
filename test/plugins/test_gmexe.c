@@ -172,6 +172,30 @@ static void case_gm7(void)
     free(a.p); free(dll); free(game); free(icon);
 }
 
+static void case_gm81(void)
+{
+    ptest_buf a;
+    size_t E = ppe_make(&a, 2, 3000, NULL);
+    filler_to(&a, (E + 4000) & ~(size_t)3);
+    for (int i = 0; i < 300; ++i) b_u32(&a, (uint32_t)(ps_rnd() & 0x7f7f7f7fu));   /* (no F7 byte: never the pattern) */
+    size_t H = a.n;
+    b_u32(&a, 0xF7000061u); b_u32(&a, 0x00140267u);
+    unsigned char *d = ps_bytes(20000, 1);
+    b_put(&a, d, 20000);
+    listing l;
+    char err[256] = "";
+    CHECK(ps_list(P, a.p, a.n, &l, err) == VG_OK && l.n == 2);
+    const lmember *g = ps_find(&l, "game.gmd");
+    CHECK(g && g->size == a.n - H);
+    ptest_buf c, r;
+    if (ps_round_trip(P, "gm81", a.p, a.n, &c, &r, 40)) {
+        CHECK(c.n == E + (a.n - H) && memcmp(c.p + E, a.p + H, a.n - H) == 0);
+        free(c.p); free(r.p);
+    }
+    ps_free_listing(&l);
+    free(a.p); free(d);
+}
+
 static void real(const char *path)
 {
     size_t n;
@@ -198,6 +222,7 @@ int main(int argc, char **argv)
     case_gm5();
     case_gm6();
     case_gm7();
+    case_gm81();
     for (int i = 1; i < argc; ++i) real(argv[i]);
     return PTEST_DONE();
 }

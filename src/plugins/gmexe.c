@@ -1,5 +1,5 @@
-/* gmexe.c - the GMEXE format plugin, version 1 (vgplugin.h): games made with Game Maker 5, 6 and 7 (Mark Overmars'
- * Game Maker, before YoYo Games' 8): the runner program with the game appended after its sections. Over the shared
+/* gmexe.c - the GMEXE format plugin, version 1 (vgplugin.h): games made with Game Maker 5, 6, 7 and 8.1 (Mark Overmars'
+ * Game Maker, and YoYo Games' 8.1): the runner program with the game appended after its sections. Over the shared
  * engine (vgseg.h). It reads no side inputs.
  *
  * THE FORMAT (little-endian; read from Hero Core's gm5 and gm7 builds and Barkley, Shut Up and Jam: Gaiden, a 6.1 game).
@@ -16,6 +16,11 @@
  *        member "icon.bmp" when it inflates to a bitmap, else "icon.dat"), then the DLL as in 6.x, then u32 L and a zlib
  *        stream of L bytes: the game data (member "game.gmd").
  *
+ *   8.1  (Game Maker 8.1: the runner looks from 3,800,004 on) random u32s, then two u32s, the first with the bytes F7 ?? 00
+ *        ?? and the second ?? 00 14 ?? read high to low (F7000000 and 00140067 under the masks FF00FF00 and 00FF00FF),
+ *        then the game data to the end, XOR-ed by a stream its own words key (GMDATA reads it). Member "game.gmd": from
+ *        those two u32s to the end.
+ *
  * Every program has the member "runner.exe": bytes 0 to E. Everything else (the filler, the headers, the settings, what
  * follows the last stream) is the record's (a gap). The zlib streams are the engine's VGS_ZLIB pieces: the zlib family
  * (zfamily.h) when zlib makes them again, else their tokens. No header states a stream's inflated size, so list
@@ -27,7 +32,8 @@
  *
  * Recognised: a PE whose overlay holds, within its first 8 MiB and at an offset of the file that is a multiple of 4, the 5.x header (1230500, a filler length of at most
  * 4096 that fits) or the 6.x / 7.x one (1234321 and a version 600 to 799) and, for 6.x and 7.x, the DLL and the game
- * stream as above, each inside the file. Game Maker 8 (version 800 and later) is not this plugin's.
+ * stream as above, each inside the file, or the 8.1 pair of u32s. A 6.x / 7.x header of version 800 or later is not this
+ * plugin's (Game Maker 8.0 is not read yet).
  */
 #include "vgsegplug.h"
 #include "pehdr.h"
@@ -79,7 +85,7 @@ static int zcount(const vg_reader *c, uint64_t at, uint64_t n, uint64_t *dn, uns
 }
 
 typedef struct gm {
-    int ver;                              /* 5, 6 or 7 */
+    int ver;                              /* 5, 6, 7 or 81 (8.1) */
     uint64_t runner;                      /* E */
     uint64_t hdr;                         /* the header's offset */
     uint64_t icon_at, icon_n, icon_dn;    /* 7.x (icon_n 0: none) */
@@ -153,13 +159,18 @@ static int read_gm(const vg_reader *c, gm *g)
         for (size_t i = 0; i + 8 <= k && i < 65536 && found != VG_OK; ++i) {
             if ((E + off + i) & 3) continue;                  /* (the runners seek round offsets) */
             uint32_t m = le32(buf + i);
-            if (m != GM5_MAGIC && m != GM_MAGIC) continue;
+            int gm81 = (m & 0xFF00FF00u) == 0xF7000000u && (le32(buf + i + 4) & 0x00FF00FFu) == 0x00140067u;
+            if (m != GM5_MAGIC && m != GM_MAGIC && !gm81) continue;
             uint64_t h = E + off + i;
             gm t = *g;
             t.hdr = h;
             unsigned char b[16];
-            if (rd(c, h, b, 16) != VG_OK) continue;
-            if (m == GM5_MAGIC) {
+            if (h > c->size - 64 || rd(c, h, b, 16) != VG_OK) continue;
+            if (gm81) {
+                t.ver = 81;
+                t.game_at = h;
+                t.game_n = t.game_dn = c->size - h;
+            } else if (m == GM5_MAGIC) {
                 uint64_t n = le32(b + 12);
                 if (n > 4096 || n > c->size - h - 16) continue;
                 t.ver = 5;
@@ -216,7 +227,7 @@ static int parse(const vg_reader *c, vgs_parse *P, char *err, size_t errlen)
         vgs_add_piece(P, g.dll_at, g.dll_n, g.dll_dn, VGS_ZLIB);
     }
     vgs_add_file(P, "game.gmd", 8);
-    vgs_add_piece(P, g.game_at, g.game_n, g.game_dn, g.ver == 5 ? VGS_STORED : VGS_ZLIB);
+    vgs_add_piece(P, g.game_at, g.game_n, g.game_dn, g.ver == 5 || g.ver == 81 ? VGS_STORED : VGS_ZLIB);
     if (P->oom) { vgs_parse_free(P); seterr(err, errlen, "gmexe: out of memory"); return VG_ERR; }
     return VG_OK;
 }
@@ -231,7 +242,7 @@ VGS_PLUGIN_CALLS(gmexe, parse, MAGIC, WHO, VGARC_FLAT)
 
 const vg_plugin vg_plugin_gmexe = {
     VG_PLUGIN_ABI, "GMEXE", 1,
-    "Game Maker 5, 6 and 7 games: the runner, the DLL and icon it carries (zlib), and the game data (game.gmd: "
+    "Game Maker 5, 6, 7 and 8.1 games: the runner, the DLL and icon it carries (zlib), and the game data (game.gmd: "
     "inflated, still substituted; the GMDATA plugin reads it)",
     gmexe_recognise, gmexe_list, gmexe_decode, gmexe_encoded_size, gmexe_encoder_open, vgs_encode, vgs_encoder_close,
     0, NULL, NULL, NULL, NULL   /* no side inputs */
