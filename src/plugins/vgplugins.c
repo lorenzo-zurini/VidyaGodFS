@@ -190,6 +190,9 @@ extern const vg_plugin vg_plugin_ttdcat;
 extern const vg_plugin vg_plugin_sdpa;
 extern const vg_plugin vg_plugin_forgedb;
 /* (end arc-identify) */
+/* arc-safedisc */
+extern const vg_plugin vg_plugin_safedisc;
+/* (end arc-safedisc) */
 /* (end archives-1221) */
 const vg_plugin *const vg_plugins[] = {
     &vg_plugin_afs,
@@ -373,6 +376,9 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_sdpa,
     &vg_plugin_forgedb,
     /* (end arc-identify) */
+    /* arc-safedisc */
+    &vg_plugin_safedisc,
+    /* (end arc-safedisc) */
     /* (end archives-1221) */
     NULL
 };
