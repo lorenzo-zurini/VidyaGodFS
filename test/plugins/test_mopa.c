@@ -205,6 +205,15 @@ static void case_rez(void)
     CHECK(rec.n < a.n / 20 + lit.n + 400);   /* the directory, the literal stream, little else */
     free_listing(&l);
     free(c.p); free(rec.p);
+    /* the same past-the-end bytes left by an LZSS file before it, not a stored one: the ring after a decoded file */
+    {
+        rfile g[] = { { "global/a.scr", A, An, C_LZ, NULL, 0 }, { "global/tail.scr", B, Bn, C_LZ, bs.p, bs.n } };
+        ptest_buf x = make_rez(g, 2), c2, r2;
+        char st[256] = "";
+        CHECK(round_trip("rez after lz", x.p, x.n, &c2, &r2, 80, st));
+        if (!strstr(st, "0 stored, 2 LZSS made again (1 with their past-the-end bytes, 0 with their last bytes kept)")) { CHECK(0); fprintf(stderr, "  %s\n", st); }
+        free(c2.p); free(r2.p); free(x.p);
+    }
     fuzz_archive("rez", a.p, a.n, 150);
     fuzz_record("rez", a.p, a.n, 300);
     /* an LZSS file that decodes to fewer bytes than it states: refused */
