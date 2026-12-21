@@ -184,6 +184,7 @@ extern const vg_plugin vg_plugin_gm8data;
 extern const vg_plugin vg_plugin_pftw;
 extern const vg_plugin vg_plugin_wise;
 extern const vg_plugin vg_plugin_peappend;
+extern const vg_plugin vg_plugin_pdbembed;
 /* (end arc-installers) */
 /* (end archives-1221) */
 const vg_plugin *const vg_plugins[] = {
@@ -362,6 +363,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_pftw,
     &vg_plugin_wise,
     &vg_plugin_peappend,
+    &vg_plugin_pdbembed,
     /* (end arc-installers) */
     /* (end archives-1221) */
     NULL
