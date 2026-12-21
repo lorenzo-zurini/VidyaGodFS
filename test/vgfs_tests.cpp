@@ -3547,6 +3547,74 @@ TEST(simple_archive_plugins_list_and_code_through_the_host) {
 }
 
 // ==========================================================================
+// The SAFEDISC plugin through the host (src/plugins/safedisc.c; its own tests: test/plugins/test_safedisc.c): a
+// SafeDisc-protected PE (the stxt774/stxt371 sections and an encrypted payload after them) lists every non-empty
+// section and the overlay as ranges of the file (VG_IN_CONTAINER), and those ranges with the header/padding gaps the
+// converter keeps rebuild the file bit for bit. Nothing is decrypted: the overlay stays an opaque range.
+// ==========================================================================
+TEST(safedisc_lists_sections_and_overlay_as_ranges_through_the_host) {
+    const vg_plugin *P = plugins::Find("SAFEDISC", 1);
+    CHECK(P != nullptr);
+    if (!P) return;
+    CHECK(P->decode == nullptr && P->encoder_open == nullptr && P->nsides == 0);   // listed-only
+    std::vector<uint8_t> A;
+    auto U16 = [&](uint32_t V) { A.push_back(uint8_t(V)); A.push_back(uint8_t(V >> 8)); };
+    auto U32v = [&](uint32_t V) { for (int i = 0; i < 4; ++i) A.push_back(uint8_t(V >> (8 * i))); };
+    // MZ header: e_lfanew = 64
+    A.insert(A.end(), { 'M', 'Z' }); A.resize(58, 0); A.resize(60, 0); U32v(64);
+    // PE signature + COFF header (machine, nsec=3, 12 bytes, SizeOfOptionalHeader=224, characteristics)
+    A.insert(A.end(), { 'P', 'E', 0, 0 }); U16(0x14c); U16(3); A.resize(A.size() + 12, 0); U16(224); U16(0x102);
+    // optional header: PE32 magic + 222 zero bytes
+    U16(0x10b); A.resize(A.size() + 222, 0);
+    // section table: .text, stxt774, stxt371; raw data contiguous from 512
+    const char *names[3] = { ".text", "stxt774", "stxt371" };
+    const uint32_t raw[3] = { 0x1000, 0x800, 0x1000 };
+    uint32_t off = 512, va = 0x1000;
+    for (int i = 0; i < 3; ++i) {
+        for (int k = 0; k < 8; ++k) A.push_back(k < int(std::strlen(names[i])) ? uint8_t(names[i][k]) : 0);
+        U32v(raw[i]); U32v(va); U32v(raw[i]); U32v(off); A.resize(A.size() + 16, 0);
+        off += raw[i]; va += 0x1000;
+    }
+    A.resize(512, 0);                                   // header padding (a gap the converter keeps)
+    for (int i = 0; i < 3; ++i) for (uint32_t k = 0; k < raw[i]; ++k) A.push_back(uint8_t(i * 37 + k * 5 + 1));
+    const size_t overlayAt = A.size();
+    for (uint32_t k = 0; k < 40000; ++k) A.push_back(uint8_t(0xA7 ^ (k * 11)));   // the encrypted payload stand-in
+
+    auto Src = std::make_shared<MemByteSource>(A);
+    std::vector<plugins::Member> Ms; std::string Err;
+    CHECK(plugins::List(*P, *Src, Ms, Err));
+    CHECK(Ms.size() == 4);
+    // every member is an in-bounds VG_IN_CONTAINER range; sections' bytes match; overlay reaches EOF
+    uint64_t covered = 0, secOff = 512;
+    bool sawOverlay = false;
+    for (auto &M : Ms) {
+        CHECK(M.kind == VG_FILE && M.where == VG_IN_CONTAINER && M.extents.size() == 1);
+        if (M.extents.empty()) continue;
+        CHECK(M.extents[0].at + M.extents[0].n <= A.size() && M.extents[0].n == M.size);
+        covered += M.extents[0].n;
+        if (M.path == "overlay") {
+            sawOverlay = true;
+            CHECK(M.extents[0].at == overlayAt && M.extents[0].at + M.extents[0].n == A.size());
+        } else {
+            CHECK(M.extents[0].at == secOff);
+            CHECK(std::memcmp(A.data() + M.extents[0].at, A.data() + secOff, M.size) == 0);
+            secOff += M.size;
+        }
+    }
+    CHECK(sawOverlay);
+    // members tile everything except the 512-byte header gap (no overlap, lossless with the gap)
+    CHECK(covered == A.size() - 512);
+    // a plain PE with no SafeDisc section is not this plugin's. The section table is at e_lfanew(64)+4+20+224 = 312,
+    // entries 40 bytes each; rename stxt774 (entry 1, at 352) and stxt371 (entry 2, at 392) to ordinary names.
+    std::vector<uint8_t> B = A;
+    std::memcpy(B.data() + 352, ".data\0\0\0", 8);
+    std::memcpy(B.data() + 392, ".rsrc\0\0\0", 8);
+    auto Bsrc = std::make_shared<MemByteSource>(B);
+    std::vector<plugins::Member> Bms; std::string Berr;
+    CHECK(!plugins::List(*P, *Bsrc, Bms, Berr));
+}
+
+// ==========================================================================
 // The stream plugins through the host (src/plugins: gzip.c, tar.c, bzip2.c; their own tests: test/plugins/test_<name>.c).
 // A .tar.gz as source packages ship it, its gzip member finished, then a second member left open by a sync flush (as
 // Frostpunk's data files are): GZIP lists one file, its content the tar, CodedSource makes the file again bit for bit
