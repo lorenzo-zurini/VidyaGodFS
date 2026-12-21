@@ -1,0 +1,513 @@
+/* zwrap.c - three format plugins over one deflate segment (vgplugin.h), each version 1, none reading side inputs. Segments,
+ * record and listing: segrec.h; each deflate stream is a UNIT (deflate.h: the zlib family's setting when zlib makes it
+ * again, zfamily.h, else the token or model fallback), so every stream is made again bit for bit.
+ *
+ * ZLIBWRAP: a file that is a HEADER and then ONE deflate stream that ends exactly at the file's end. The header (any bytes:
+ * a signature, the sizes) is kept as it is; the content is the stream's decoded bytes, one member "data". Found from the
+ * bytes, not from a signature list:
+ *   - a zlib stream (RFC 1950: CM 8, a window of at most 32 KiB, the check bits right, no preset dictionary) starting at
+ *     the first offset H below 4096 where one starts that inflates, its Adler-32 right, to exactly the file's end;
+ *   - else a raw deflate stream (RFC 1951) from the file's start to exactly its end, or after an Age of Empires II
+ *     scenario's head (four characters "d.dd", the version, then a 32-bit length L: the stream at 8 + L).
+ * The library's real ones: Infinity Engine "MOSCV1  " and "BAMCV1  " (+ the decoded size), gemrb's PVRZ (the decoded
+ * size), Vampire: The Masquerade - Bloodlines .ttz (no header), git's loose objects, Bloodborne's "ENFL" entry file lists
+ * (16 bytes) and "L2LP" lamp tables, Age of Mythology "l33t" scenarios, World of Goo .binltl images (12 bytes), Crysis
+ * .tmd ("CRY\x96", the level's path), SOMA .alex ("TCID" ... "PCNA"), Claw .wwd levels (a 1524-byte header), Cemu's
+ * "SWPSEED1" pipeline seeds; raw: Age of Empires II's empires2*.dat and its .scx scenarios.
+ *
+ * IESAV: an Infinity Engine saved game, "SAV V1.0" then entries to the end, each a 32-bit name length (with its NUL), the
+ * name, the decoded size and the stored size (32-bit) and that many bytes: a zlib stream (Baldur's Gate's .sav, the
+ * .ARE/.STO files of a save). Members: the entries' names, their decoded bytes.
+ *
+ * H3LOD: a Heroes of Might and Magic III .lod archive, "LOD\0", a 32-bit kind (200, 500), the number of files N, 80 bytes,
+ * then N entries of 32 bytes from offset 92: a 16-byte name (up to its NUL; what follows it is kept), the offset, the
+ * decoded size, a type and the stored size (0: stored as it is, the decoded size of bytes; else a zlib stream). Members:
+ * the names, in the archive's order of offsets.
+ *
+ * SEGMENTS (segrec.h): the bytes no member owns (heads, directories, gaps) RAW; a stored member STORED; a compressed
+ * member one coded segment: kind 3 (a zlib stream: record its 2 header bytes, a varint of its deflate bytes, then the unit
+ * over the rest of the segment: the deflate stream, then its Adler-32 and whatever follows as the unit's tail) or kind 4
+ * (a raw deflate stream: the varint and the unit). A stream the unit does not make again is KEPT (segrec's fallback).
+ * Every decoded size must be what the directory says (IESAV, H3LOD), else the container is refused, as it is when a
+ * stored range runs past the end or overlaps another. Bounds: a segment of at most SR_MAX_SEG bytes (container and
+ * content), H3LOD at most 2^20 entries, IESAV names of at most 4096 bytes.
+ */
+#include "deflate.h"
+#include "segrec.h"
+#include "vgplugin.h"
+#include "zfamily.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <zlib.h>
+
+enum { K_ZLIB = SR_CODED, K_RAWD = SR_CODED + 1 };
+#define SCAN_MAX 4096u
+#define CHUNK (1u << 16)
+#define LOD_MAX (1u << 20)
+#define SAV_NAME_MAX 4096u
+
+static uint32_t rd32(const unsigned char *p) { return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24; }
+
+static int zlib_head_ok(const unsigned char *p) { return (p[0] & 0x0F) == 8 && (p[0] >> 4) <= 7 && ((unsigned)p[0] << 8 | p[1]) % 31 == 0 && !(p[1] & 0x20); }
+
+/* Inflates the stream at `at` (zlib framing, or raw) without keeping its bytes: 1 when it ends (its Adler-32 right) with
+ * *used container bytes (a zlib stream's header and check included) and *out decoded bytes, at most max_out; else 0. */
+static int probe(const vg_reader *c, uint64_t at, int raw, uint64_t max_out, uint64_t *used, uint64_t *out)
+{
+    z_stream z;
+    memset(&z, 0, sizeof z);
+    if (inflateInit2(&z, raw ? -15 : 15) != Z_OK) return 0;
+    unsigned char *in = malloc(CHUNK), *ob = malloc(CHUNK);
+    int ok = 0, r = Z_OK;
+    uint64_t pos = at, made = 0;
+    if (!in || !ob) goto done;
+    while (r != Z_STREAM_END) {
+        if (z.avail_in == 0) {
+            if (pos >= c->size) goto done;
+            size_t k = c->size - pos < CHUNK ? (size_t)(c->size - pos) : CHUNK;
+            if (c->read(c->ctx, pos, in, k) != VG_OK) goto done;
+            z.next_in = in;
+            z.avail_in = (uInt)k;
+            pos += k;
+        }
+        z.next_out = ob;
+        z.avail_out = CHUNK;
+        r = inflate(&z, Z_NO_FLUSH);
+        if (r != Z_OK && r != Z_STREAM_END) goto done;
+        made += CHUNK - z.avail_out;
+        if (made > max_out) goto done;
+    }
+    *used = pos - z.avail_in - at;
+    *out = made;
+    ok = 1;
+done:
+    inflateEnd(&z);
+    free(in);
+    free(ob);
+    return ok;
+}
+
+/* ---- the deflate segment ----------------------------------------------------------------------------------------- */
+
+typedef struct mem { const unsigned char *p; } mem;
+static int mem_read(void *ctx, uint64_t at, void *buf, size_t n) { memcpy(buf, ((mem *)ctx)->p + at, n); return VG_OK; }
+
+typedef struct rbuf { unsigned char *p; size_t n, cap; int oom; } rbuf;
+static void rb_put(rbuf *b, const void *d, size_t n)
+{
+    if (b->oom || !n) return;
+    if (b->n + n > b->cap) {
+        size_t cap = b->cap ? b->cap * 2 : 4096;
+        while (cap < b->n + n) cap *= 2;
+        unsigned char *q = realloc(b->p, cap);
+        if (!q) { b->oom = 1; return; }
+        b->p = q;
+        b->cap = cap;
+    }
+    memcpy(b->p + b->n, d, n);
+    b->n += n;
+}
+static int rb_w(void *ctx, const void *d, size_t n) { rb_put(ctx, d, n); return ((rbuf *)ctx)->oom ? VG_ERR : VG_OK; }
+
+typedef struct gstate { vgu_cursor *uc; } gstate;
+
+static void *g_new(const unsigned char *head, size_t head_n, char *err, size_t errlen)
+{
+    (void)head;
+    if (head_n) { sr_seterr(err, errlen, "zwrap: the record's head does not read"); return NULL; }
+    gstate *g = calloc(1, sizeof *g);
+    if (g) g->uc = vgu_cursor_new();
+    if (!g || !g->uc) { free(g); sr_seterr(err, errlen, "zwrap: out of memory"); return NULL; }
+    return g;
+}
+
+static void g_free(void *s)
+{
+    gstate *g = s;
+    if (!g) return;
+    vgu_cursor_free(g->uc);
+    free(g);
+}
+
+static int g_check(const sr_seg *s, char *err, size_t errlen)
+{
+    if ((s->kind != K_ZLIB && s->kind != K_RAWD) || s->arg || s->r_n < (s->kind == K_ZLIB ? 3u : 1u) || s->n < (s->kind == K_ZLIB ? 2u : 1u)) {
+        sr_seterr(err, errlen, "zwrap: a segment's sizes do not fit its kind");
+        return VG_ERR;
+    }
+    return VG_OK;
+}
+
+static int gen(void *state, sr_src *src, uint64_t i, const sr_seg *s, const unsigned char *content, const unsigned char *rec,
+               unsigned char *out, char *err, size_t errlen)
+{
+    (void)src; (void)i;
+    gstate *g = state;
+    const size_t hn = s->kind == K_ZLIB ? 2 : 0;
+    size_t q = hn;
+    uint64_t used;
+    if (sr_get_v(rec, (size_t)s->r_n, &q, &used) || used > s->n - hn) { sr_seterr(err, errlen, "zwrap: a stream's record does not read"); return VG_ERR; }
+    memcpy(out, rec, hn);
+    mem cm = { content }, rm = { rec };
+    vg_reader cr = { &cm, s->c_n, mem_read }, rr = { &rm, s->r_n, mem_read };
+    vgu_unit u = { q, s->r_n, 0, s->c_n, 0, s->n - hn, used, NULL, 0 };
+    if (vgu_check(g->uc, &rr, q, s->r_n, err, errlen) != VG_OK) return VG_ERR;
+    if (vgu_cursor_open(g->uc, &cr, &rr, &u, err, errlen) != VG_OK) return VG_ERR;
+    return vgu_cursor_read(g->uc, 0, out + hn, (size_t)(s->n - hn), err, errlen);
+}
+
+typedef struct dstats { vgz_search *zs; uint64_t made, kept; } dstats;
+
+/* One compressed piece: the container's bytes [at, at + n) are a zlib stream (zl) or a raw deflate stream, followed by
+ * whatever the piece holds after it; it decodes to exactly dn bytes, else VG_ERR. Put as a coded segment, or kept. */
+static int put_stream(sr_build *b, dstats *x, const vg_reader *c, uint64_t at, uint64_t n, int zl, uint64_t dn, char *err, size_t errlen)
+{
+    if (n > SR_MAX_SEG || dn > SR_MAX_SEG) { sr_seterr(err, errlen, "zwrap: a stream at %llu is over %u bytes", (unsigned long long)at, SR_MAX_SEG); return VG_ERR; }
+    const size_t hn = zl ? 2 : 0;
+    int rc = VG_ERR;
+    unsigned char *src = malloc(n ? (size_t)n : 1);
+    rbuf cw = { 0 }, unit = { 0 }, rec = { 0 };
+    if (!src) { sr_seterr(err, errlen, "zwrap: out of memory"); return VG_ERR; }
+    if (sr_rd(c, at, src, (size_t)n) != VG_OK || n < hn + 1 || (zl && !zlib_head_ok(src))) {
+        sr_seterr(err, errlen, "zwrap: the stream at %llu does not read", (unsigned long long)at);
+        goto done;
+    }
+    mem mm = { src };
+    vg_reader sr = { &mm, n, mem_read };
+    vg_writer W = { &cw, rb_w }, U = { &unit, rb_w };
+    vgu_decode_args ua = { &sr, hn, n - hn, dn, NULL, 0, &W, &U, 0, NULL, NULL, x->zs, NULL, NULL };
+    vgu_decode_result res;
+    char why[256] = "";
+    if (vgu_decode(&ua, &res, why, sizeof why) != VG_OK || cw.n != dn) {
+        sr_seterr(err, errlen, "zwrap: the stream at %llu does not decode to its %llu bytes%s%s", (unsigned long long)at,
+                  (unsigned long long)dn, why[0] ? ": " : "", why);
+        goto done;
+    }
+    unsigned char t[10];
+    rb_put(&rec, src, hn);
+    rb_put(&rec, t, sr_put_v(t, res.used));
+    rb_put(&rec, unit.p, unit.n);
+    if (rec.oom || cw.oom || unit.oom) { sr_seterr(err, errlen, "zwrap: out of memory"); goto done; }
+    const uint32_t kind = zl ? K_ZLIB : K_RAWD;
+    int ok = sr_check(b, sr_build_count(b), kind, 0, src, n, cw.p, dn, rec.p, rec.n, err, errlen);
+    if (ok < 0) goto done;
+    if (ok) { rc = sr_put(b, kind, 0, n, cw.p, dn, rec.p, rec.n, err, errlen); x->made++; }
+    else { rc = sr_keep(b, src, n, cw.p, dn, err, errlen); x->kept++; }
+done:
+    free(src);
+    free(cw.p);
+    free(unit.p);
+    free(rec.p);
+    return rc;
+}
+
+static const sr_plugin SP_WRAP = { "zlibwrap", { 'V', 'G', 'Z', 'W', 'R', 'A', 'P', '1' }, 2, gen, g_new, g_free, g_check };
+static const sr_plugin SP_SAV = { "iesav", { 'V', 'G', 'I', 'E', 'S', 'A', 'V', '1' }, 2, gen, g_new, g_free, g_check };
+static const sr_plugin SP_LOD = { "h3lod", { 'V', 'G', 'H', '3', 'L', 'O', 'D', '1' }, 2, gen, g_new, g_free, g_check };
+
+/* ---- ZLIBWRAP ---------------------------------------------------------------------------------------------------- */
+
+typedef struct wrap { uint64_t h, used, dn; int zl; } wrap;
+
+static int wrap_find(const vg_reader *c, wrap *w)
+{
+    unsigned char hd[SCAN_MAX + 2];
+    if (c->size < 8) return 0;
+    size_t hn = c->size < sizeof hd ? (size_t)c->size : sizeof hd;
+    if (c->read(c->ctx, 0, hd, hn) != VG_OK) return 0;
+    for (size_t h = 0; h + 2 <= hn && h < SCAN_MAX; ++h) {
+        if (!zlib_head_ok(hd + h)) continue;
+        uint64_t used, out;
+        if (probe(c, h, 0, SR_MAX_SEG, &used, &out) && h + used == c->size && out && c->size - h <= SR_MAX_SEG) {
+            w->h = h; w->used = used; w->dn = out; w->zl = 1;
+            return 1;
+        }
+    }
+    uint64_t cand[2] = { 0, UINT64_MAX };
+    if (hn >= 8 && hd[0] >= '0' && hd[0] <= '9' && hd[1] == '.' && hd[2] >= '0' && hd[2] <= '9' && hd[3] >= '0' && hd[3] <= '9' &&
+        (uint64_t)rd32(hd + 4) + 8 < hn) cand[1] = 8 + (uint64_t)rd32(hd + 4);
+    for (int k = 0; k < 2; ++k) {
+        uint64_t used, out;
+        if (cand[k] == UINT64_MAX) continue;
+        if (probe(c, cand[k], 1, SR_MAX_SEG, &used, &out) && cand[k] + used == c->size && out > c->size - cand[k] && c->size - cand[k] <= SR_MAX_SEG) {
+            w->h = cand[k]; w->used = used; w->dn = out; w->zl = 0;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int wrap_recognise(const vg_reader *c) { wrap w; return wrap_find(c, &w); }
+
+static int wrap_list(const vg_reader *c, vg_member_fn fn, void *user, char *err, size_t errlen)
+{
+    wrap w;
+    if (!wrap_find(c, &w)) { sr_seterr(err, errlen, "zlibwrap: not a header and one deflate stream to the end"); return VG_ERR; }
+    sr_list *l = sr_list_new();
+    int rc = VG_ERR;
+    if (!l) { sr_seterr(err, errlen, "zlibwrap: out of memory"); return VG_ERR; }
+    if (sr_list_add(l, (const unsigned char *)"data", 4, 0, w.dn, err, errlen) == VG_OK) rc = sr_list_emit(l, fn, user, err, errlen);
+    sr_list_free(l);
+    return rc;
+}
+
+static int wrap_decode(const vg_reader *c, vg_writer *content, vg_writer *record, char *err, size_t errlen)
+{
+    wrap w;
+    if (!wrap_find(c, &w)) { sr_seterr(err, errlen, "zlibwrap: not a header and one deflate stream to the end"); return VG_ERR; }
+    int rc = VG_ERR;
+    dstats x = { vgz_search_new(), 0, 0 };
+    sr_build *b = sr_build_new(&SP_WRAP, content, record, NULL, 0, err, errlen);
+    if (!b || !x.zs) { if (b) sr_seterr(err, errlen, "zlibwrap: out of memory"); goto done; }
+    if (sr_raw(b, c, 0, w.h, err, errlen) != VG_OK) goto done;
+    if (put_stream(b, &x, c, w.h, c->size - w.h, w.zl, w.dn, err, errlen) != VG_OK) goto done;
+    rc = sr_finish(b, c->size, err, errlen);
+    if (rc == VG_OK)
+        sr_seterr(err, errlen, "zlibwrap: a %llu-byte header, a %s stream of %llu bytes to %llu, %s", (unsigned long long)w.h,
+                  w.zl ? "zlib" : "raw deflate", (unsigned long long)(c->size - w.h), (unsigned long long)w.dn, x.made ? "made again" : "kept");
+done:
+    sr_build_free(b);
+    if (x.zs) vgz_search_free(x.zs);
+    return rc;
+}
+
+/* ---- IESAV ------------------------------------------------------------------------------------------------------- */
+
+typedef struct sent { uint64_t at, hdr, n, dn; uint32_t name, name_n; } sent;
+typedef struct sav { sent *e; size_t ne; unsigned char *names; size_t names_n; } sav;
+
+static void sav_free(sav *s) { free(s->e); free(s->names); memset(s, 0, sizeof *s); }
+
+static int sav_open(const vg_reader *c, sav *s)
+{
+    memset(s, 0, sizeof *s);
+    unsigned char h[8];
+    if (c->size < 8 || c->read(c->ctx, 0, h, 8) != VG_OK || memcmp(h, "SAV V1.0", 8) != 0) return 0;
+    size_t cap = 0, ncap = 0;
+    uint64_t pos = 8;
+    unsigned char nb[SAV_NAME_MAX + 12];
+    while (pos < c->size) {
+        if (c->size - pos < 12 || c->read(c->ctx, pos, nb, 4) != VG_OK) goto bad;
+        uint32_t nl = rd32(nb);
+        if (nl == 0 || nl > SAV_NAME_MAX || c->size - pos - 4 < (uint64_t)nl + 8 || c->read(c->ctx, pos + 4, nb, nl + 8) != VG_OK) goto bad;
+        uint64_t dn = rd32(nb + nl), n = rd32(nb + nl + 4), at = pos + 12 + nl;
+        if (n > c->size - at || s->ne >= VG_MAX_MEMBERS) goto bad;
+        if (s->ne == cap) {
+            sent *q = realloc(s->e, (cap = cap ? cap * 2 : 64) * sizeof *q);
+            if (!q) goto bad;
+            s->e = q;
+        }
+        size_t used_nl = 0;
+        while (used_nl < nl && nb[used_nl]) ++used_nl;
+        if (s->names_n + used_nl > ncap) {
+            size_t nc = ncap ? ncap * 2 : 4096;
+            while (nc < s->names_n + used_nl) nc *= 2;
+            unsigned char *q = realloc(s->names, nc);
+            if (!q) goto bad;
+            s->names = q;
+            ncap = nc;
+        }
+        memcpy(s->names + s->names_n, nb, used_nl);
+        s->e[s->ne] = (sent){ at, pos, n, dn, (uint32_t)s->names_n, (uint32_t)used_nl };
+        s->names_n += used_nl;
+        s->ne++;
+        pos = at + n;
+    }
+    return 1;
+bad:
+    sav_free(s);
+    return 0;
+}
+
+static int sav_recognise(const vg_reader *c) { sav s; int ok = sav_open(c, &s); sav_free(&s); return ok; }
+
+static int sav_list(const vg_reader *c, vg_member_fn fn, void *user, char *err, size_t errlen)
+{
+    sav s;
+    if (!sav_open(c, &s)) { sr_seterr(err, errlen, "iesav: not an Infinity Engine SAV V1.0 (entries to the end)"); return VG_ERR; }
+    sr_list *l = sr_list_new();
+    int rc = VG_ERR;
+    uint64_t at = 0;
+    if (!l) { sr_seterr(err, errlen, "iesav: out of memory"); goto done; }
+    for (size_t i = 0; i < s.ne; ++i) {
+        const sent *e = &s.e[i];
+        uint64_t dn = e->n ? e->dn : 0;
+        if (sr_list_add(l, s.names + e->name, e->name_n, at, dn, err, errlen) != VG_OK) goto done;
+        at += dn;
+    }
+    rc = sr_list_emit(l, fn, user, err, errlen);
+done:
+    sr_list_free(l);
+    sav_free(&s);
+    return rc;
+}
+
+static int sav_decode(const vg_reader *c, vg_writer *content, vg_writer *record, char *err, size_t errlen)
+{
+    sav s;
+    if (!sav_open(c, &s)) { sr_seterr(err, errlen, "iesav: not an Infinity Engine SAV V1.0 (entries to the end)"); return VG_ERR; }
+    int rc = VG_ERR;
+    dstats x = { vgz_search_new(), 0, 0 };
+    sr_build *b = sr_build_new(&SP_SAV, content, record, NULL, 0, err, errlen);
+    if (!b || !x.zs) { if (b) sr_seterr(err, errlen, "iesav: out of memory"); goto done; }
+    uint64_t pos = 0;
+    for (size_t i = 0; i < s.ne; ++i) {
+        const sent *e = &s.e[i];
+        if (!e->n) continue;
+        if (sr_raw(b, c, pos, e->at - pos, err, errlen) != VG_OK) goto done;
+        if (put_stream(b, &x, c, e->at, e->n, 1, e->dn, err, errlen) != VG_OK) goto done;
+        pos = e->at + e->n;
+    }
+    if (sr_raw(b, c, pos, c->size - pos, err, errlen) != VG_OK) goto done;
+    rc = sr_finish(b, c->size, err, errlen);
+    if (rc == VG_OK)
+        sr_seterr(err, errlen, "iesav: %zu entries, %llu streams made again, %llu kept", s.ne, (unsigned long long)x.made, (unsigned long long)x.kept);
+done:
+    sr_build_free(b);
+    if (x.zs) vgz_search_free(x.zs);
+    sav_free(&s);
+    return rc;
+}
+
+/* ---- H3LOD ------------------------------------------------------------------------------------------------------- */
+
+typedef struct lent { uint64_t at, n, dn; uint32_t comp; unsigned char name[16]; size_t name_n; } lent;
+typedef struct lod { lent *e; size_t ne; uint32_t *ord; uint64_t dir_end; } lod;
+
+static void lod_free(lod *a) { free(a->e); free(a->ord); memset(a, 0, sizeof *a); }
+
+static int lod_open(const vg_reader *c, lod *a)
+{
+    memset(a, 0, sizeof *a);
+    unsigned char h[12];
+    if (c->size < 92 || c->read(c->ctx, 0, h, 12) != VG_OK || memcmp(h, "LOD\0", 4) != 0) return 0;
+    uint64_t n = rd32(h + 8);
+    if (n > LOD_MAX || n > (c->size - 92) / 32) return 0;
+    a->ne = (size_t)n;
+    a->dir_end = 92 + 32 * n;
+    a->e = calloc(n ? n : 1, sizeof *a->e);
+    a->ord = malloc((n ? n : 1) * sizeof *a->ord);
+    unsigned char *d = malloc(n ? 32 * n : 1);
+    if (!a->e || !a->ord || !d || (n && c->read(c->ctx, 92, d, 32 * n) != VG_OK)) { free(d); lod_free(a); return 0; }
+    for (size_t i = 0; i < n; ++i) {
+        lent *e = &a->e[i];
+        const unsigned char *p = d + 32 * i;
+        memcpy(e->name, p, 16);
+        e->name_n = 0;
+        while (e->name_n < 16 && p[e->name_n]) ++e->name_n;
+        e->at = rd32(p + 16);
+        e->dn = rd32(p + 20);
+        uint32_t cs = rd32(p + 28);
+        e->comp = cs != 0;
+        e->n = cs ? cs : e->dn;
+        if (e->at > c->size || e->n > c->size - e->at) { free(d); lod_free(a); return 0; }
+        a->ord[i] = (uint32_t)i;
+    }
+    free(d);   /* (a file inside the directory: refused by the walk below, which starts at the directory's end) */
+    /* by place (a merge of sorted runs would do; an insertion sort is fine for the archives' few thousand) */
+    for (size_t k = 1; k < a->ne; ++k) {
+        uint32_t v = a->ord[k];
+        size_t j = k;
+        while (j > 0 && a->e[a->ord[j - 1]].at > a->e[v].at) { a->ord[j] = a->ord[j - 1]; --j; }
+        a->ord[j] = v;
+    }
+    uint64_t end = a->dir_end;
+    for (size_t k = 0; k < a->ne; ++k) {
+        const lent *e = &a->e[a->ord[k]];
+        if (!e->n) continue;
+        if (e->at < end) { lod_free(a); return 0; }
+        end = e->at + e->n;
+    }
+    return 1;
+}
+
+static int lod_recognise(const vg_reader *c) { lod a; int ok = lod_open(c, &a); lod_free(&a); return ok; }
+
+static int lod_list(const vg_reader *c, vg_member_fn fn, void *user, char *err, size_t errlen)
+{
+    lod a;
+    if (!lod_open(c, &a)) { sr_seterr(err, errlen, "h3lod: not a Heroes III LOD archive (its entries within it, none overlapping)"); return VG_ERR; }
+    sr_list *l = sr_list_new();
+    int rc = VG_ERR;
+    uint64_t at = 0;
+    if (!l) { sr_seterr(err, errlen, "h3lod: out of memory"); goto done; }
+    for (size_t k = 0; k < a.ne; ++k) {
+        const lent *e = &a.e[a.ord[k]];
+        uint64_t dn = e->n ? e->dn : 0;
+        if (sr_list_add(l, e->name, e->name_n, at, dn, err, errlen) != VG_OK) goto done;
+        at += dn;
+    }
+    rc = sr_list_emit(l, fn, user, err, errlen);
+done:
+    sr_list_free(l);
+    lod_free(&a);
+    return rc;
+}
+
+static int lod_decode(const vg_reader *c, vg_writer *content, vg_writer *record, char *err, size_t errlen)
+{
+    lod a;
+    if (!lod_open(c, &a)) { sr_seterr(err, errlen, "h3lod: not a Heroes III LOD archive (its entries within it, none overlapping)"); return VG_ERR; }
+    int rc = VG_ERR;
+    uint64_t nst = 0;
+    dstats x = { vgz_search_new(), 0, 0 };
+    sr_build *b = sr_build_new(&SP_LOD, content, record, NULL, 0, err, errlen);
+    if (!b || !x.zs) { if (b) sr_seterr(err, errlen, "h3lod: out of memory"); goto done; }
+    uint64_t pos = 0;
+    for (size_t k = 0; k < a.ne; ++k) {
+        const lent *e = &a.e[a.ord[k]];
+        if (!e->n) continue;
+        if (sr_raw(b, c, pos, e->at - pos, err, errlen) != VG_OK) goto done;
+        if (!e->comp) {
+            if (sr_stored(b, c, e->at, e->n, err, errlen) != VG_OK) goto done;
+            ++nst;
+        } else if (put_stream(b, &x, c, e->at, e->n, 1, e->dn, err, errlen) != VG_OK) goto done;
+        pos = e->at + e->n;
+    }
+    if (sr_raw(b, c, pos, c->size - pos, err, errlen) != VG_OK) goto done;
+    rc = sr_finish(b, c->size, err, errlen);
+    if (rc == VG_OK)
+        sr_seterr(err, errlen, "h3lod: %zu files, %llu stored, %llu zlib made again, %llu kept", a.ne, (unsigned long long)nst,
+                  (unsigned long long)x.made, (unsigned long long)x.kept);
+done:
+    sr_build_free(b);
+    if (x.zs) vgz_search_free(x.zs);
+    lod_free(&a);
+    return rc;
+}
+
+/* ---- the encoders (segrec's) ------------------------------------------------------------------------------------- */
+
+#define ENC_FNS(pfx, SP)                                                                                                       \
+    static uint64_t pfx##_encoded_size(const vg_reader *ct, const vg_reader *rc, char *err, size_t errlen) { return sr_encoded_size(&SP, ct, rc, err, errlen); } \
+    static void *pfx##_encoder_open(const vg_reader *ct, const vg_reader *rc, char *err, size_t errlen) { return sr_enc_open(&SP, ct, rc, err, errlen); } \
+    static int pfx##_encode(void *e, uint64_t at, void *buf, size_t n, char *err, size_t errlen) { return sr_enc_read(e, at, buf, n, err, errlen); } \
+    static void pfx##_encoder_close(void *e) { sr_enc_close(e); }
+
+ENC_FNS(wrap, SP_WRAP)
+ENC_FNS(sav, SP_SAV)
+ENC_FNS(lod, SP_LOD)
+
+/* ---- arc-identify (12-21) ---- */
+const vg_plugin vg_plugin_zlibwrap = {
+    VG_PLUGIN_ABI, "ZLIBWRAP", 1,
+    "a header then one zlib or raw deflate stream to the end (Infinity Engine MOSC/BAMC, PVRZ, Bloodlines .ttz, AoM l33t, AoE II data and scenarios, …): its decoded bytes",
+    wrap_recognise, wrap_list, wrap_decode, wrap_encoded_size, wrap_encoder_open, wrap_encode, wrap_encoder_close,
+    0, NULL, NULL, NULL, NULL   /* no side inputs */
+};
+
+const vg_plugin vg_plugin_iesav = {
+    VG_PLUGIN_ABI, "IESAV", 1,
+    "Infinity Engine saved game (\"SAV V1.0\": Baldur's Gate's .sav): its zlib entries by name",
+    sav_recognise, sav_list, sav_decode, sav_encoded_size, sav_encoder_open, sav_encode, sav_encoder_close,
+    0, NULL, NULL, NULL, NULL   /* no side inputs */
+};
+
+const vg_plugin vg_plugin_h3lod = {
+    VG_PLUGIN_ABI, "H3LOD", 1,
+    "Heroes of Might and Magic III .lod archive (\"LOD\\0\"): its files, stored or zlib",
+    lod_recognise, lod_list, lod_decode, lod_encoded_size, lod_encoder_open, lod_encode, lod_encoder_close,
+    0, NULL, NULL, NULL, NULL   /* no side inputs */
+};

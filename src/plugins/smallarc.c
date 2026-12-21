@@ -1,0 +1,473 @@
+/* smallarc.c - eight small listed-only format plugins (vgplugin.h), each version 1: every file is one range of the
+ * container, so list gives VG_IN_CONTAINER extents and there is no decode and no encoder. None reads side inputs. Names
+ * go through arcnames.h's rules (vgarc_emit); a file of no bytes is an empty member.
+ *
+ * BOF4DAT: Breath of Fire IV's (PC) .DAT files. A table of N entries of 16 bytes at 0, each a 32-bit offset, size, kind
+ *   and attribute word (little-endian), N = the first offset / 16; the entries' data back to back from the table's end,
+ *   the last ending exactly at the file's end. Members "<index, 3 digits>.<kind, 8 hex digits>". Recognised: a first
+ *   offset that is a multiple of 16 (16 to 65536) and entries that chain from it to the end.
+ *
+ * ELFGFX: Elf Bowling's .gfx (Hawaiian Vacation, 7 1/7). Two layouts.
+ *   records: back to back, each a 256-byte path (NUL-padded), a 256-byte field, the data's size in decimal ASCII in a
+ *     256-byte field, the data, a 256-byte short name; then the 256-byte field "< THIS IS THE END OF A GFX FILE >", which
+ *     ends the file. Members: the paths.
+ *   index (comic.gfx): tagged values: 02 and a byte (the count), then per file a string (06, a length byte, the path)
+ *     and its offset (02 and a byte, 03 and 16 bits, or 04 and 32 bits, little-endian) from the index's end; the files
+ *     back to back, the last to the end, offsets ascending. Members: the paths.
+ *
+ * QTRCC: Qt's compiled resource files (.rcc, "qres", versions 1 to 3): the tree (nodes of 14 bytes, 22 from version 2:
+ *   a name offset, flags, then a folder's child count and first child, or a file's locale and data offset; version 2 adds
+ *   a 64-bit time), the names (16-bit length, a hash, UTF-16BE), the data (each a 32-bit big-endian size, then the bytes).
+ *   Members: the files by their paths, at their bytes. A compressed file (flag 1 zlib, 4 zstd) refuses the file: this
+ *   version lists stored files only (every real one in the library is stored).
+ *
+ * FUZE: Skyrim's .fuz voice files: "FUZE", version 1, the lip data's size L, the lip data, then the xWMA sound to the end.
+ *   Members "data.lip" and "data.xwm".
+ *
+ * PFPK: MumboJumbo's .pfp packs (Luxor 5th Passage): "PFPK", the file count, then per file a length byte, its path, its
+ *   offset and size (32-bit); the files stored as they are. Members: the paths.
+ *
+ * TTDCAT: Transport Tycoon Deluxe's SAMPLE.CAT: N pairs of 32-bit offset and size at 0 (N = the first offset / 8); at each
+ *   offset a length byte, that many bytes of name, then the sound (size bytes, mostly a RIFF WAVE), the next entry right
+ *   after it and the last one ending at the file's end. Members "<index, 3 digits>.wav" (the names are single digits:
+ *   kept in the container).
+ *
+ * SDPA: Silent Hill 4's sound.pac: "SDPA", the count N, then N entries of 12 bytes (32-bit offset, size and the sound's
+ *   header size, mostly 44); the sounds (RIFF WAVE files) back to back from the table's end, the last ending exactly at
+ *   the file's end. Members "<index, 3 digits>.wav".
+ *
+ * FORGEDB: an Assassin's Creed .forge DataBlock (the FORGE plugin's member *_DataBlock, its data kept plain): a 16-bit count
+ *   N, N pairs of a 32-bit object id and size, then the objects back to back to exactly the end (the first one is the
+ *   block's own header object, its name). Members "<index, 4 digits>_<id, 8 hex digits>".
+ *
+ * Hostile input: every count, offset and size is checked against the file before anything is read past it; at most
+ * VG_MAX_MEMBERS files, names of at most 4096 bytes, tables and trees of at most 64 MiB.
+ */
+#include "arcnames.h"
+#include "vgplugin.h"
+
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define TABLE_MAX (64u << 20)
+
+static void seterr(char *err, size_t errlen, const char *fmt, ...)
+{
+    if (!err || !errlen) return;
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(err, errlen, fmt, ap);
+    va_end(ap);
+}
+
+static uint32_t le32(const unsigned char *p) { return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24; }
+static uint32_t be32(const unsigned char *p) { return (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3]; }
+static uint16_t be16(const unsigned char *p) { return (uint16_t)(p[0] << 8 | p[1]); }
+
+/* ---- a listing being built: entries and their names in one arena ---------------------------------------------------- */
+
+typedef struct ents {
+    vgarc_entry *e;
+    size_t n, cap;
+    unsigned char *names;
+    size_t names_n, names_cap;
+    size_t *name_at;            /* (the arena moves: names are placed when the listing is done) */
+    int oom;
+} ents;
+
+static void ents_free(ents *l) { free(l->e); free(l->names); free(l->name_at); memset(l, 0, sizeof *l); }
+
+static int ents_add(ents *l, const void *name, size_t name_n, uint64_t at, uint64_t n)
+{
+    if (l->oom || l->n >= VG_MAX_MEMBERS) return -1;
+    if (l->n == l->cap) {
+        size_t cap = l->cap ? l->cap * 2 : 64;
+        vgarc_entry *e = realloc(l->e, cap * sizeof *e);
+        size_t *na = e ? realloc(l->name_at, cap * sizeof *na) : NULL;
+        if (!e || !na) { if (e) l->e = e; l->oom = 1; return -1; }
+        l->e = e;
+        l->name_at = na;
+        l->cap = cap;
+    }
+    if (l->names_n + name_n > l->names_cap) {
+        size_t cap = l->names_cap ? l->names_cap * 2 : 4096;
+        while (cap < l->names_n + name_n) cap *= 2;
+        unsigned char *q = realloc(l->names, cap);
+        if (!q) { l->oom = 1; return -1; }
+        l->names = q;
+        l->names_cap = cap;
+    }
+    memcpy(l->names + l->names_n, name, name_n);
+    memset(&l->e[l->n], 0, sizeof l->e[l->n]);
+    l->name_at[l->n] = l->names_n;
+    l->e[l->n].name_n = name_n;
+    l->e[l->n].at = n ? at : 0;
+    l->e[l->n].n = n;
+    l->e[l->n].kind = VG_FILE;
+    l->names_n += name_n;
+    l->n++;
+    return 0;
+}
+
+static int ents_emit(ents *l, const char *who, vg_member_fn fn, void *user, char *err, size_t errlen)
+{
+    for (size_t i = 0; i < l->n; ++i) l->e[i].name = l->names + l->name_at[i];
+    return vgarc_emit(l->e, l->n, 0, VG_IN_CONTAINER, who, fn, user, err, errlen);
+}
+
+typedef int (*walk_fn)(const vg_reader *c, ents *l);   /* 1: this format's (l filled), 0: not */
+
+static int recognise_with(walk_fn w, const vg_reader *c)
+{
+    ents l;
+    memset(&l, 0, sizeof l);
+    int ok = w(c, &l);
+    ents_free(&l);
+    return ok;
+}
+
+static int list_with(walk_fn w, const char *who, const char *what, const vg_reader *c, vg_member_fn fn, void *user, char *err, size_t errlen)
+{
+    ents l;
+    memset(&l, 0, sizeof l);
+    int rc = VG_ERR;
+    if (!w(c, &l)) seterr(err, errlen, "%s: not %s", who, what);
+    else rc = ents_emit(&l, who, fn, user, err, errlen);
+    ents_free(&l);
+    return rc;
+}
+
+/* reads [at, at + n) into a malloc'd buffer, or NULL */
+static unsigned char *grab(const vg_reader *c, uint64_t at, uint64_t n)
+{
+    if (at > c->size || n > c->size - at || n > TABLE_MAX) return NULL;
+    unsigned char *p = malloc(n ? (size_t)n : 1);
+    if (p && n && c->read(c->ctx, at, p, (size_t)n) != VG_OK) { free(p); return NULL; }
+    return p;
+}
+
+/* ---- BOF4DAT ------------------------------------------------------------------------------------------------------ */
+
+static int bof4_walk(const vg_reader *c, ents *l)
+{
+    unsigned char h[4];
+    if (c->size < 16 || c->read(c->ctx, 0, h, 4) != VG_OK) return 0;
+    uint32_t f0 = le32(h);
+    if (f0 < 16 || f0 > 65536 || f0 % 16 || f0 > c->size) return 0;
+    unsigned char *t = grab(c, 0, f0);
+    if (!t) return 0;
+    size_t n = f0 / 16;
+    uint64_t pos = f0;
+    int ok = 1;
+    for (size_t i = 0; i < n && ok; ++i) {
+        uint64_t at = le32(t + 16 * i), sz = le32(t + 16 * i + 4);
+        if (at != pos || sz > c->size - at) { ok = 0; break; }
+        char nm[32];
+        int k = snprintf(nm, sizeof nm, "%03zu.%08X", i, le32(t + 16 * i + 8));
+        if (ents_add(l, nm, (size_t)k, at, sz)) ok = 0;
+        pos = at + sz;
+    }
+    free(t);
+    return ok && pos == c->size;
+}
+
+/* ---- ELFGFX ------------------------------------------------------------------------------------------------------- */
+
+static const char GFX_END[] = "< THIS IS THE END OF A GFX FILE >";
+
+static size_t field_len(const unsigned char *f) { size_t k = 0; while (k < 256 && f[k]) ++k; return k; }
+
+static int gfx_records(const vg_reader *c, ents *l)
+{
+    unsigned char f[768];
+    uint64_t pos = 0;
+    for (;;) {
+        if (c->size - pos < 256 || c->read(c->ctx, pos, f, 256) != VG_OK) return 0;
+        size_t k = field_len(f);
+        if (k == sizeof GFX_END - 1 && memcmp(f, GFX_END, k) == 0) return pos + 256 == c->size && l->n > 0;
+        if (k == 0 || c->size - pos < 768 || c->read(c->ctx, pos, f, 768) != VG_OK) return 0;
+        size_t sk = field_len(f + 512);
+        uint64_t sz = 0;
+        if (sk == 0 || sk > 12) return 0;
+        for (size_t i = 0; i < sk; ++i) {
+            if (f[512 + i] < '0' || f[512 + i] > '9') return 0;
+            sz = sz * 10 + (uint64_t)(f[512 + i] - '0');
+        }
+        uint64_t at = pos + 768;
+        if (sz > c->size - at || c->size - at - sz < 256) return 0;
+        if (ents_add(l, f, k, at, sz)) return 0;
+        pos = at + sz + 256;   /* (the short name) */
+    }
+}
+
+static int gfx_index(const vg_reader *c, ents *l)
+{
+    uint64_t dn = c->size < 1u << 20 ? c->size : 1u << 20;
+    unsigned char *d = grab(c, 0, dn);
+    if (!d) return 0;
+    size_t p = 0, cnt;
+    int ok = 0;
+    uint64_t *off = NULL;
+    if (dn < 2 || d[0] != 2) goto done;
+    cnt = d[1];
+    p = 2;
+    off = malloc((cnt ? cnt : 1) * sizeof *off);
+    if (!off || cnt == 0) goto done;
+    for (size_t i = 0; i < cnt; ++i) {
+        if (dn - p < 2 || d[p] != 6) goto done;
+        size_t k = d[p + 1];
+        if (k == 0 || dn - p - 2 < k) goto done;
+        size_t name = p + 2;
+        p += 2 + k;
+        if (dn - p < 1) goto done;
+        unsigned t = d[p++], w = t == 2 ? 1 : t == 3 ? 2 : t == 4 ? 4 : 0;
+        if (!w || dn - p < w) goto done;
+        uint64_t v = 0;
+        for (unsigned b = 0; b < w; ++b) v |= (uint64_t)d[p + b] << (8 * b);
+        p += w;
+        off[i] = v;
+        if (i && v <= off[i - 1]) goto done;
+        if (ents_add(l, d + name, k, 0, 0)) goto done;
+    }
+    for (size_t i = 0; i < cnt; ++i) {
+        uint64_t at = p + off[i], end = i + 1 < cnt ? p + off[i + 1] : c->size;
+        if (at > c->size || end > c->size || end < at) goto done;
+        l->e[i].at = end > at ? at : 0;
+        l->e[i].n = end - at;
+    }
+    ok = off[0] == 0;
+done:
+    free(off);
+    free(d);
+    return ok;
+}
+
+static int gfx_walk(const vg_reader *c, ents *l)
+{
+    if (gfx_records(c, l)) return 1;
+    ents_free(l);
+    return gfx_index(c, l);
+}
+
+/* ---- QTRCC -------------------------------------------------------------------------------------------------------- */
+
+typedef struct rcc { const vg_reader *c; unsigned char *tree, *names; uint64_t tree_n, names_n, data; unsigned node; ents *l; } rcc;
+
+/* the name of the node at name offset o as UTF-8 into out (at most cap bytes); its length, or -1 */
+static long rcc_name(const rcc *r, uint64_t o, unsigned char *out, size_t cap)
+{
+    if (o > r->names_n || r->names_n - o < 6) return -1;
+    size_t n = be16(r->names + o), k = 0;
+    if (r->names_n - o - 6 < 2 * (uint64_t)n) return -1;
+    const unsigned char *s = r->names + o + 6;
+    for (size_t i = 0; i < n; ++i) {
+        uint32_t u = be16(s + 2 * i);
+        if (u >= 0xD800 && u < 0xDC00 && i + 1 < n) {
+            uint32_t lo = be16(s + 2 * i + 2);
+            if (lo < 0xDC00 || lo >= 0xE000) return -1;
+            u = 0x10000 + ((u - 0xD800) << 10) + (lo - 0xDC00);
+            ++i;
+        } else if (u >= 0xD800 && u < 0xE000) return -1;
+        if (cap - k < 4) return -1;
+        if (u < 0x80) out[k++] = (unsigned char)u;
+        else if (u < 0x800) { out[k++] = (unsigned char)(0xC0 | u >> 6); out[k++] = (unsigned char)(0x80 | (u & 63)); }
+        else if (u < 0x10000) { out[k++] = (unsigned char)(0xE0 | u >> 12); out[k++] = (unsigned char)(0x80 | ((u >> 6) & 63)); out[k++] = (unsigned char)(0x80 | (u & 63)); }
+        else { out[k++] = (unsigned char)(0xF0 | u >> 18); out[k++] = (unsigned char)(0x80 | ((u >> 12) & 63)); out[k++] = (unsigned char)(0x80 | ((u >> 6) & 63)); out[k++] = (unsigned char)(0x80 | (u & 63)); }
+    }
+    return (long)k;
+}
+
+static int rcc_node(rcc *r, uint64_t i, unsigned char *path, size_t plen, int depth)
+{
+    if (depth > 64 || i >= r->tree_n / r->node) return 0;
+    const unsigned char *n = r->tree + i * r->node;
+    uint16_t flags = be16(n + 4);
+    if (flags & 2) {
+        uint64_t cnt = be32(n + 6), first = be32(n + 10);
+        if (cnt > r->tree_n / r->node || first > r->tree_n / r->node - cnt || (cnt && first <= i)) return 0;
+        for (uint64_t k = 0; k < cnt; ++k) {
+            const unsigned char *ch = r->tree + (first + k) * r->node;
+            long nl = rcc_name(r, be32(ch), path + plen + 1, VG_MAX_PATH - plen - 2);
+            if (nl < 0) return 0;
+            path[plen] = '/';
+            if (!rcc_node(r, first + k, path, plen + 1 + (size_t)nl, depth + 1)) return 0;
+        }
+        return 1;
+    }
+    if (flags & 5) return 0;   /* (zlib or zstd: not this version's) */
+    uint64_t d = r->data + be32(n + 10);
+    unsigned char s[4];
+    if (d > r->c->size || r->c->size - d < 4 || r->c->read(r->c->ctx, d, s, 4) != VG_OK) return 0;
+    uint64_t sz = be32(s);
+    if (sz > r->c->size - d - 4) return 0;
+    return ents_add(r->l, path + 1, plen ? plen - 1 : 0, d + 4, sz) == 0;
+}
+
+static int rcc_walk(const vg_reader *c, ents *l)
+{
+    unsigned char h[24];
+    if (c->size < 20 || c->read(c->ctx, 0, h, c->size < 24 ? 20 : 24) != VG_OK || memcmp(h, "qres", 4) != 0) return 0;
+    uint32_t ver = be32(h + 4);
+    if (ver < 1 || ver > 3) return 0;
+    rcc r = { c, NULL, NULL, 0, 0, be32(h + 12), ver >= 2 ? 22u : 14u, l };
+    uint64_t tree = be32(h + 8), names = be32(h + 16);
+    if (tree > c->size || names > c->size || r.data > c->size) return 0;
+    /* the tree runs to the file's end or to the next of the three areas after it */
+    uint64_t tend = c->size;
+    if (r.data > tree && r.data < tend) tend = r.data;
+    if (names > tree && names < tend) tend = names;
+    uint64_t nend = c->size;
+    if (r.data > names && r.data < nend) nend = r.data;
+    if (tree > names && tree < nend) nend = tree;
+    r.tree_n = tend - tree;
+    r.names_n = nend - names;
+    r.tree = grab(c, tree, r.tree_n);
+    r.names = grab(c, names, r.names_n);
+    unsigned char *path = malloc(VG_MAX_PATH);
+    int ok = r.tree && r.names && path && r.tree_n >= r.node && (be16(r.tree + 4) & 2) && rcc_node(&r, 0, path, 0, 0) && l->n > 0;
+    free(r.tree);
+    free(r.names);
+    free(path);
+    return ok;
+}
+
+/* ---- FUZE --------------------------------------------------------------------------------------------------------- */
+
+static int fuze_walk(const vg_reader *c, ents *l)
+{
+    unsigned char h[12];
+    if (c->size < 12 || c->read(c->ctx, 0, h, 12) != VG_OK || memcmp(h, "FUZE", 4) != 0 || le32(h + 4) != 1) return 0;
+    uint64_t lip = le32(h + 8);
+    if (lip > c->size - 12) return 0;
+    return ents_add(l, "data.lip", 8, 12, lip) == 0 && ents_add(l, "data.xwm", 8, 12 + lip, c->size - 12 - lip) == 0;
+}
+
+/* ---- PFPK --------------------------------------------------------------------------------------------------------- */
+
+static int pfpk_walk(const vg_reader *c, ents *l)
+{
+    unsigned char h[8];
+    if (c->size < 8 || c->read(c->ctx, 0, h, 8) != VG_OK || memcmp(h, "PFPK", 4) != 0) return 0;
+    uint64_t n = le32(h + 4);
+    if (n > VG_MAX_MEMBERS || n > (c->size - 8) / 9) return 0;
+    uint64_t dn = c->size - 8 < TABLE_MAX ? c->size - 8 : TABLE_MAX;
+    unsigned char *d = grab(c, 8, dn);
+    if (!d) return 0;
+    size_t p = 0;
+    int ok = 1;
+    for (uint64_t i = 0; i < n && ok; ++i) {
+        if (dn - p < 1) { ok = 0; break; }
+        size_t k = d[p];
+        if (dn - p - 1 < (uint64_t)k + 8) { ok = 0; break; }
+        uint64_t at = le32(d + p + 1 + k), sz = le32(d + p + 5 + k);
+        if (at > c->size || sz > c->size - at || ents_add(l, d + p + 1, k, at, sz)) { ok = 0; break; }
+        p += 9 + k;
+    }
+    /* (no file inside the directory) */
+    for (size_t i = 0; ok && i < l->n; ++i) if (l->e[i].n && l->e[i].at < 8 + p) ok = 0;
+    free(d);
+    return ok;
+}
+
+/* ---- TTDCAT ------------------------------------------------------------------------------------------------------- */
+
+static int ttdcat_walk(const vg_reader *c, ents *l)
+{
+    unsigned char h[4];
+    if (c->size < 8 || c->read(c->ctx, 0, h, 4) != VG_OK) return 0;
+    uint32_t f0 = le32(h);
+    if (f0 < 8 || f0 % 8 || f0 > 65536 || f0 > c->size) return 0;
+    unsigned char *t = grab(c, 0, f0);
+    if (!t) return 0;
+    size_t n = f0 / 8;
+    uint64_t pos = f0;
+    int ok = 1;
+    for (size_t i = 0; i < n && ok; ++i) {
+        uint64_t at = le32(t + 8 * i), sz = le32(t + 8 * i + 4);
+        unsigned char nl;
+        if (at != pos || at >= c->size || c->read(c->ctx, at, &nl, 1) != VG_OK || c->size - at - 1 < (uint64_t)nl + sz) { ok = 0; break; }
+        char nm[16];
+        int k = snprintf(nm, sizeof nm, "%03zu.wav", i);
+        if (ents_add(l, nm, (size_t)k, at + 1 + nl, sz)) ok = 0;
+        pos = at + 1 + nl + sz;
+    }
+    free(t);
+    return ok && pos == c->size;
+}
+
+/* ---- SDPA ------------------------------------------------------------------------------------------------------------ */
+
+static int sdpa_walk(const vg_reader *c, ents *l)
+{
+    unsigned char h[8];
+    if (c->size < 8 || c->read(c->ctx, 0, h, 8) != VG_OK || memcmp(h, "SDPA", 4) != 0) return 0;
+    uint64_t n = le32(h + 4);
+    if (n == 0 || n > (c->size - 8) / 12) return 0;
+    unsigned char *t = grab(c, 8, 12 * n);
+    if (!t) return 0;
+    uint64_t pos = 8 + 12 * n;
+    int ok = 1;
+    for (uint64_t i = 0; i < n && ok; ++i) {
+        uint64_t at = le32(t + 12 * i), sz = le32(t + 12 * i + 4);
+        if (at != pos || sz > c->size - at) { ok = 0; break; }
+        char nm[24];
+        int k = snprintf(nm, sizeof nm, "%03llu.wav", (unsigned long long)i);
+        if (ents_add(l, nm, (size_t)k, at, sz)) ok = 0;
+        pos = at + sz;
+    }
+    free(t);
+    return ok && pos == c->size;
+}
+
+/* ---- FORGEDB --------------------------------------------------------------------------------------------------------- */
+
+static int forgedb_walk(const vg_reader *c, ents *l)
+{
+    unsigned char h[2];
+    if (c->size < 10 || c->read(c->ctx, 0, h, 2) != VG_OK) return 0;
+    uint64_t n = (uint64_t)h[0] | (uint64_t)h[1] << 8;
+    if (n == 0 || 2 + 8 * n > c->size) return 0;
+    unsigned char *t = grab(c, 2, 8 * n);
+    if (!t) return 0;
+    uint64_t pos = 2 + 8 * n;
+    int ok = 1;
+    for (uint64_t i = 0; i < n && ok; ++i) {
+        uint64_t sz = le32(t + 8 * i + 4);
+        if (sz > c->size - pos) { ok = 0; break; }
+        char nm[32];
+        int k = snprintf(nm, sizeof nm, "%04llu_%08X", (unsigned long long)i, le32(t + 8 * i));
+        if (ents_add(l, nm, (size_t)k, pos, sz)) ok = 0;
+        pos += sz;
+    }
+    free(t);
+    return ok && pos == c->size;
+}
+
+/* ---- the plugins -------------------------------------------------------------------------------------------------- */
+
+#define LISTED(sym, NAME, who, what, walk, summary)                                                                     \
+    static int sym##_recognise(const vg_reader *c) { return recognise_with(walk, c); }                                  \
+    static int sym##_list(const vg_reader *c, vg_member_fn fn, void *user, char *err, size_t errlen)                     \
+    { return list_with(walk, who, what, c, fn, user, err, errlen); }                                                     \
+    const vg_plugin vg_plugin_##sym = { VG_PLUGIN_ABI, NAME, 1, summary, sym##_recognise, sym##_list,                     \
+                                        NULL, NULL, NULL, NULL, NULL, 0, NULL, NULL, NULL, NULL };
+
+/* ---- arc-identify (12-21) ---- */
+LISTED(bof4dat, "BOF4DAT", "bof4dat", "a Breath of Fire IV .DAT (a table of 16-byte entries whose data chains to the end)", bof4_walk,
+       "Breath of Fire IV .DAT (a table of offset, size, kind and attributes; the data back to back)")
+LISTED(elfgfx, "ELFGFX", "elfgfx", "an Elf Bowling .gfx (256-byte path, size and name fields, or a tagged index)", gfx_walk,
+       "Elf Bowling .gfx archive (records of 256-byte path, size and name fields; or comic.gfx's tagged index)")
+LISTED(qtrcc, "QTRCC", "qtrcc", "a Qt .rcc of stored files (\"qres\" 1 to 3)", rcc_walk,
+       "Qt compiled resources (.rcc, \"qres\" versions 1 to 3), stored files")
+LISTED(fuze, "FUZE", "fuze", "a Skyrim .fuz (\"FUZE\" 1, lip data, then the xWMA sound)", fuze_walk,
+       "Skyrim .fuz voice file (\"FUZE\": its lip data and its xWMA sound)")
+LISTED(pfpk, "PFPK", "pfpk", "a MumboJumbo .pfp (\"PFPK\", paths, offsets and sizes)", pfpk_walk,
+       "MumboJumbo .pfp pack (\"PFPK\": Luxor 5th Passage), stored files")
+LISTED(ttdcat, "TTDCAT", "ttdcat", "a Transport Tycoon SAMPLE.CAT (offsets and sizes, then named sounds to the end)", ttdcat_walk,
+       "Transport Tycoon Deluxe SAMPLE.CAT (offset and size pairs; a name byte, a name, the sound)")
+LISTED(sdpa, "SDPA", "sdpa", "a Silent Hill 4 sound.pac (\"SDPA\", a table of 12-byte entries, the sounds back to back to the end)", sdpa_walk,
+       "Silent Hill 4 sound.pac (\"SDPA\": offset, size and header size per sound; RIFF WAVE files back to back)")
+LISTED(forgedb, "FORGEDB", "forgedb", "an Assassin's Creed DataBlock (a count, ids and sizes, the objects back to back to the end)", forgedb_walk,
+       "Assassin's Creed .forge DataBlock (a 16-bit count, object ids and sizes, the objects back to back)")

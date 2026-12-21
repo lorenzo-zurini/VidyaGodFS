@@ -177,6 +177,19 @@ extern const vg_plugin vg_plugin_roviolua;
 extern const vg_plugin vg_plugin_peovl;
 extern const vg_plugin vg_plugin_innosetup;
 extern const vg_plugin vg_plugin_innoexe2;
+/* arc-identify */
+extern const vg_plugin vg_plugin_zlibwrap;
+extern const vg_plugin vg_plugin_iesav;
+extern const vg_plugin vg_plugin_h3lod;
+extern const vg_plugin vg_plugin_bof4dat;
+extern const vg_plugin vg_plugin_elfgfx;
+extern const vg_plugin vg_plugin_qtrcc;
+extern const vg_plugin vg_plugin_fuze;
+extern const vg_plugin vg_plugin_pfpk;
+extern const vg_plugin vg_plugin_ttdcat;
+extern const vg_plugin vg_plugin_sdpa;
+extern const vg_plugin vg_plugin_forgedb;
+/* (end arc-identify) */
 /* (end archives-1221) */
 const vg_plugin *const vg_plugins[] = {
     &vg_plugin_afs,
@@ -347,6 +360,19 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_peovl,
     &vg_plugin_innosetup,
     &vg_plugin_innoexe2,
+    /* arc-identify */
+    &vg_plugin_zlibwrap,
+    &vg_plugin_iesav,
+    &vg_plugin_h3lod,
+    &vg_plugin_bof4dat,
+    &vg_plugin_elfgfx,
+    &vg_plugin_qtrcc,
+    &vg_plugin_fuze,
+    &vg_plugin_pfpk,
+    &vg_plugin_ttdcat,
+    &vg_plugin_sdpa,
+    &vg_plugin_forgedb,
+    /* (end arc-identify) */
     /* (end archives-1221) */
     NULL
 };
