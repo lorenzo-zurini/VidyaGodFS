@@ -10,6 +10,7 @@
 
 #include <lz4frame.h>
 #include <lz4hc.h>
+#include "lz4x.h"
 
 extern const vg_plugin vg_plugin_lz4f;
 static const vg_plugin *P = &vg_plugin_lz4f;
@@ -91,16 +92,20 @@ int main(int argc, char **argv)
         one("random (stored blocks)", &f, rnd, 100000, 400);
         free(f.p);
     }
-    /* linked: a stored block, then a block whose matches reach into it (the window after a stored block) */
+    /* linked, written by hand: a stored block, then a block whose match reaches into it (the window after a stored
+     * block) */
     {
-        unsigned char *d = malloc(2 * 65536);
-        memcpy(d, rnd, 65536 < 100000 ? 65536 : 100000);
-        memcpy(d + 65536, d, 65536);
         ptest_buf f = { 0 };
-        frame(&f, d, 2 * 65536, 1, 0, 1, 0, 0);
-        one("linked: a stored block, then one matching into it", &f, d, 2 * 65536, 66000);
+        b_u32(&f, 0x184D2204u);
+        const unsigned char hd[2] = { 0x40, 0x40 };   /* version 1, linked, no checksums; 64 KiB blocks */
+        b_put(&f, hd, 2);
+        b_u8(&f, (lz4x_xxh32(hd, 2, 0) >> 8) & 0xFF);
+        b_u32(&f, 0x80000000u | 16); b_put(&f, "ABCDEFGHIJKLMNOP", 16);
+        const unsigned char blk[9] = { 0x0C, 0x10, 0x00, 0x50, 'Q', 'R', 'S', 'T', 'U' };   /* 16 bytes 16 back, then 5 literals */
+        b_u32(&f, 9); b_put(&f, blk, 9);
+        b_u32(&f, 0);
+        one("linked: a stored block, then one matching into it", &f, (const unsigned char *)"ABCDEFGHIJKLMNOPABCDEFGHIJKLMNOPQRSTU", 37, 0);
         free(f.p);
-        free(d);
     }
     /* a skippable frame, two frames, bytes after */
     {
