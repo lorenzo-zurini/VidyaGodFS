@@ -1,0 +1,126 @@
+/* test_peappend.c - the PEAPPEND plugin (programs carrying whole files, listed): a .NET single-file bundle (manifest
+ * major 6 and major 1), Unreal Engine 3 redistributable parts (a signed program and a zip archive after "UDK" tags, then
+ * the outer signature) and a Bink video with zeros after it are built here; the members are the files as ranges of the
+ * container; a compressed bundle file, a part with no known file after its tag, a non-zero byte after the video are not
+ * recognised; hostile files never crash.
+ *
+ * Extra arguments are real programs to list (read only).
+ */
+#include "ppe.h"
+
+static const vg_plugin *P;
+static const unsigned char NETSIG[32] = { 0x8b, 0x12, 0x02, 0xb9, 0x6a, 0x61, 0x20, 0x38, 0x72, 0x7b, 0x93, 0x02, 0x14, 0xd7, 0xa0, 0x32,
+                                          0x13, 0xf5, 0xb9, 0xe6, 0xef, 0xae, 0x33, 0x18, 0xee, 0x3b, 0x2d, 0xce, 0x24, 0xb3, 0x6a, 0xae };
+
+static void b_u64(ptest_buf *b, uint64_t v) { b_u32(b, (uint32_t)v); b_u32(b, (uint32_t)(v >> 32)); }
+static void b_str(ptest_buf *b, const char *s) { b_u8(b, (unsigned)strlen(s)); b_put(b, s, strlen(s)); }
+
+static void case_net(int major, int compressed)
+{
+    ptest_buf a;
+    size_t E = ppe_make(&a, 2, 3000, NULL);
+    size_t sig = 0x400 + 100;                               /* in the first section */
+    memcpy(a.p + sig, NETSIG, 32);
+    unsigned char *d1 = ps_bytes(5000, 1), *d2 = ps_bytes(300, 0);
+    size_t o1 = (a.n + 15) & ~(size_t)15;
+    b_zeros(&a, o1 - a.n); b_put(&a, d1, 5000);
+    size_t o2 = a.n; b_put(&a, d2, 300);
+    size_t m = a.n;
+    b_u32(&a, (uint32_t)major); b_u32(&a, 0); b_u32(&a, 2); b_str(&a, "abcDEF123456");
+    if (major >= 2) { b_u64(&a, 0); b_u64(&a, 0); b_u64(&a, o2); b_u64(&a, 300); b_u64(&a, 0); }
+    b_u64(&a, o1); b_u64(&a, 5000); if (major >= 6) b_u64(&a, compressed ? 4000 : 0); b_u8(&a, 1); b_str(&a, "lib\\Game.dll");
+    b_u64(&a, o2); b_u64(&a, 300); if (major >= 6) b_u64(&a, 0); b_u8(&a, 4); b_str(&a, "Game.runtimeconfig.json");
+    p32(a.p + sig - 8, (uint32_t)m); p32(a.p + sig - 4, 0);
+    listing l;
+    char err[256] = "";
+    if (compressed) { CHECK(ps_recognise(P, a.p, a.n) == 0); free(a.p); free(d1); free(d2); return; }
+    CHECK(ps_list(P, a.p, a.n, &l, err) == VG_OK && l.order_ok && l.parents_ok && l.n == 4);
+    CHECK(ps_member_is(&l, "lib/Game.dll", a.p, d1, 5000));
+    CHECK(ps_member_is(&l, "Game.runtimeconfig.json", a.p, d2, 300));
+    CHECK(ps_member_is(&l, "apphost.exe", a.p, a.p, o1));
+    ps_free_listing(&l);
+    ps_hostile_container(P, a.p, a.n, a.n, 150);
+    (void)E;
+    free(a.p); free(d1); free(d2);
+}
+
+static void case_ue3(void)
+{
+    ptest_buf a, in;
+    size_t E = ppe_make(&a, 2, 2000, NULL);
+    size_t inner = ppe_make(&in, 1, 900, NULL);
+    unsigned char *sigb = ps_bytes(300, 1);
+    ppe_set_cert(&in, (uint32_t)inner, 300); b_put(&in, sigb, 300);
+    b_put(&a, "UDKNativ", 8); size_t at1 = a.n; b_put(&a, in.p, in.n);
+    /* a zip: one stored file, its central directory, its end record */
+    b_put(&a, "UDKRedis", 8); size_t z = a.n;
+    unsigned char lh[30] = { 'P', 'K', 3, 4, 20 };
+    p32(lh + 18, 5); p32(lh + 22, 5); lh[26] = 1;
+    b_put(&a, lh, 30); b_u8(&a, 'x'); b_put(&a, "hello", 5);
+    size_t cd = a.n;
+    unsigned char ch[46] = { 'P', 'K', 1, 2, 20, 0, 20 };
+    p32(ch + 20, 5); p32(ch + 24, 5); ch[28] = 1;
+    b_put(&a, ch, 46); b_u8(&a, 'x');
+    unsigned char eo[22] = { 'P', 'K', 5, 6 };
+    eo[8] = eo[10] = 1; p32(eo + 12, 47); p32(eo + 16, (uint32_t)(cd - z));
+    b_put(&a, eo, 22);
+    size_t zn = a.n - z;
+    b_zeros(&a, (8 - a.n % 8) % 8);
+    ppe_set_cert(&a, (uint32_t)a.n, 200);
+    b_put(&a, sigb, 200);
+    listing l;
+    char err[256] = "";
+    CHECK(ps_list(P, a.p, a.n, &l, err) == VG_OK && l.n == 3 && l.order_ok);
+    CHECK(ps_member_is(&l, "UDKNativ.exe", a.p, in.p, in.n));
+    CHECK(ps_member_is(&l, "UDKRedis.zip", a.p, a.p + z, zn));
+    CHECK(ps_member_is(&l, "stub.exe", a.p, a.p, E));
+    ps_free_listing(&l);
+    (void)at1;
+    ps_hostile_container(P, a.p, a.n, a.n, 150);
+    a.p[z + 30 + 1 + 5 + 46 + 1 + 16] ^= 1;                  /* the central directory's offset: no zip start there */
+    CHECK(ps_recognise(P, a.p, a.n) == 0);
+    free(a.p); free(in.p); free(sigb);
+}
+
+static void case_bink(void)
+{
+    ptest_buf a;
+    size_t E = ppe_make(&a, 3, 1000, NULL);
+    unsigned char *v = ps_bytes(20000, 1);
+    memcpy(v, "BIKi", 4); p32(v + 4, 20000 - 8);
+    b_put(&a, v, 20000); b_zeros(&a, 472);
+    listing l;
+    char err[256] = "";
+    CHECK(ps_list(P, a.p, a.n, &l, err) == VG_OK && l.n == 2);
+    CHECK(ps_member_is(&l, "movie.bik", a.p, v, 20000));
+    CHECK(ps_member_is(&l, "stub.exe", a.p, a.p, E));
+    ps_free_listing(&l);
+    a.p[a.n - 3] = 1;
+    CHECK(ps_recognise(P, a.p, a.n) == 0);
+    free(a.p); free(v);
+}
+
+int main(int argc, char **argv)
+{
+    P = vg_plugin_find("PEAPPEND", 1);
+    CHECK(P != NULL);
+    if (!P) return PTEST_DONE();
+    case_net(6, 0);
+    case_net(1, 0);
+    case_net(6, 1);
+    case_ue3();
+    case_bink();
+    for (int i = 1; i < argc; ++i) {
+        size_t n;
+        unsigned char *x = ptest_slurp(argv[i], &n);
+        if (!x) continue;
+        listing l;
+        char err[256] = "";
+        int ok = ps_list(P, x, n, &l, err) == VG_OK;
+        CHECK(ok && l.order_ok);
+        fprintf(stderr, "  %s: %zu members %s\n", argv[i], ok ? l.n : 0, ok ? "" : err);
+        if (ok) ps_free_listing(&l);
+        free(x);
+    }
+    return PTEST_DONE();
+}

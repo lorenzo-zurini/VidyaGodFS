@@ -1,0 +1,290 @@
+/* peappend.c - the PEAPPEND format plugin, version 1 (vgplugin.h): Windows programs that carry whole files after (or,
+ * for .NET, among) their sections, stored as they are. A listed-only format: the program and every file are ranges of
+ * the container (VG_IN_CONTAINER), so there is no decode, no encoder and no record. It reads no side inputs. Three
+ * kinds, each read from the real files:
+ *
+ *   - a .NET single-file bundle (dotnet publish -p:PublishSingleFile; Morrowind's MWLathe.exe, .NET 8): the apphost has
+ *     the bundle signature (32 bytes: 8B 12 02 B9 6A 61 20 38 …) with the manifest's offset (i64) in the 8 bytes before
+ *     it. The manifest: u32 major (1 to 6), u32 minor, i32 the file count, the bundle's id (a string: a 7-bit varint
+ *     length, then UTF-8), from major 2 on the deps.json's and runtimeconfig.json's offsets and sizes (i64 each) and u64
+ *     flags; then per file i64 offset, i64 size, from major 6 on i64 compressed size (0: stored), u8 type, its path (a
+ *     string). Members: each file by its path ('/' or '\' separating folders), and "apphost.exe": bytes 0 to the first
+ *     file. A compressed file (deflate) is not read here: such a bundle is refused.
+ *   - Unreal Engine 3's redistributable installer (UE3Redist.exe: Dishonored's): after the sections, parts back to back,
+ *     each an 8-byte ASCII tag beginning "UDK" ("UDKNativ", "UDKNET35", "UDKRedis") and a file: a program (MZ: it ends
+ *     where its Authenticode signature ends, else where its sections end) or a zip archive (it ends with its end of
+ *     central directory record, whose offset and size put its start right after the tag); then up to 7 zero bytes and
+ *     the outer program's signature, or the file's end. Members: "<tag>.exe" / "<tag>.zip" per part, "stub.exe" (bytes 0
+ *     to the sections' end).
+ *   - a Bink video appended after the sections (Battlefield 2's BFMC.exe): "BIK" and a version letter, its size (u32 at
+ *     4, plus 8), then nothing but zero bytes (and the program's signature, when it has one) to the end. Members:
+ *     "movie.bik", "stub.exe".
+ *
+ * RECORD: none (listed only; layout PEAPPEND/1 names this listing, which never changes within this version).
+ *
+ * Recognised: a PE with one of the three, every offset and size inside the file, at most VG_MAX_MEMBERS files.
+ */
+#include "vgplugin.h"
+#include "arcnames.h"
+#include "pehdr.h"
+
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define WHO "peappend"
+#define SCAN_STEP 65536u
+
+static const unsigned char NETSIG[32] = { 0x8b, 0x12, 0x02, 0xb9, 0x6a, 0x61, 0x20, 0x38, 0x72, 0x7b, 0x93, 0x02, 0x14, 0xd7, 0xa0, 0x32,
+                                          0x13, 0xf5, 0xb9, 0xe6, 0xef, 0xae, 0x33, 0x18, 0xee, 0x3b, 0x2d, 0xce, 0x24, 0xb3, 0x6a, 0xae };
+
+static void seterr(char *err, size_t errlen, const char *fmt, ...)
+{
+    if (!err || !errlen) return;
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(err, errlen, fmt, ap);
+    va_end(ap);
+}
+
+static uint64_t le64(const unsigned char *p) { return (uint64_t)peh_le32(p) | (uint64_t)peh_le32(p + 4) << 32; }
+
+typedef struct pa {
+    vgarc_entry *e;
+    size_t n, cap;
+    char *names;            /* every name, back to back (entries point into it once it is complete) */
+    size_t names_n, names_cap;
+    size_t *name_at;
+} pa;
+
+static void pa_free(pa *p) { free(p->e); free(p->names); free(p->name_at); memset(p, 0, sizeof *p); }
+
+static int add(pa *p, const void *name, size_t nn, uint64_t at, uint64_t n)
+{
+    if (p->n >= VG_MAX_MEMBERS) return VG_ERR;
+    if (p->n == p->cap) {
+        size_t c = p->cap ? p->cap * 2 : 16;
+        vgarc_entry *q = realloc(p->e, c * sizeof *q);
+        if (!q) return VG_ERR;
+        p->e = q;
+        size_t *r = realloc(p->name_at, c * sizeof *r);
+        if (!r) return VG_ERR;
+        p->name_at = r;
+        p->cap = c;
+    }
+    if (p->names_n + nn > p->names_cap) {
+        size_t c = p->names_cap ? p->names_cap * 2 : 1024;
+        while (c < p->names_n + nn) c *= 2;
+        char *q = realloc(p->names, c);
+        if (!q) return VG_ERR;
+        p->names = q; p->names_cap = c;
+    }
+    memcpy(p->names + p->names_n, name, nn);
+    memset(&p->e[p->n], 0, sizeof p->e[p->n]);
+    p->e[p->n].name_n = nn; p->e[p->n].at = at; p->e[p->n].n = n;
+    p->name_at[p->n] = p->names_n;
+    p->names_n += nn;
+    p->n++;
+    return VG_OK;
+}
+
+static void pa_fix(pa *p) { for (size_t i = 0; i < p->n; ++i) p->e[i].name = (const unsigned char *)p->names + p->name_at[i]; }
+
+/* ---- .NET single-file bundle ---- */
+
+/* a bundle string at *at (a 7-bit varint length, then the bytes) into buf (room 4096): its length, or -1 */
+static int bstring(const vg_reader *c, uint64_t *at, char *buf)
+{
+    unsigned char b[5];
+    uint64_t n = 0;
+    int k = 0;
+    for (;; ++k) {
+        if (k == 5 || peh_rd(c, *at + (uint64_t)k, b + k, 1) != VG_OK) return -1;
+        n |= (uint64_t)(b[k] & 0x7f) << (7 * k);
+        if (!(b[k] & 0x80)) break;
+    }
+    if (n == 0 || n > VG_MAX_PATH || peh_rd(c, *at + (uint64_t)k + 1, buf, (size_t)n) != VG_OK) return -1;
+    *at += (uint64_t)k + 1 + n;
+    return (int)n;
+}
+
+static int read_net(const vg_reader *c, const peh_info *pi, pa *p)
+{
+    /* the signature lies in the apphost's sections (its .data): look for it there */
+    unsigned char *buf = malloc(SCAN_STEP + 64);
+    if (!buf) return VG_ERR;
+    uint64_t sig = 0;
+    int found = 0;
+    for (uint64_t at = 0; at < pi->end && !found; at += SCAN_STEP) {
+        size_t k = pi->end - at < SCAN_STEP + 64 ? (size_t)(pi->end - at) : SCAN_STEP + 64;
+        if (peh_rd(c, at, buf, k) != VG_OK) break;
+        for (size_t i = 8; i + 32 <= k && i < SCAN_STEP + 8; ++i)
+            if (buf[i] == 0x8b && memcmp(buf + i, NETSIG, 32) == 0) { sig = at + i; found = 1; break; }
+    }
+    if (!found || peh_rd(c, sig - 8, buf, 8) != VG_OK) { free(buf); return VG_ERR; }
+    uint64_t m = le64(buf);
+    free(buf);
+    unsigned char h[40];
+    if (m == 0 || m >= c->size || peh_rd(c, m, h, 12) != VG_OK) return VG_ERR;
+    uint32_t major = peh_le32(h);
+    uint64_t count = peh_le32(h + 8);
+    if (major < 1 || major > 6 || count == 0 || count >= VG_MAX_MEMBERS) return VG_ERR;
+    uint64_t at = m + 12;
+    char *name = malloc(VG_MAX_PATH + 1);
+    if (!name) return VG_ERR;
+    int rc = VG_ERR;
+    if (bstring(c, &at, name) < 0) goto done;
+    if (major >= 2) at += 40;
+    uint64_t first = UINT64_MAX;
+    for (uint64_t i = 0; i < count; ++i) {
+        size_t fl = major >= 6 ? 25 : 17;
+        if (peh_rd(c, at, h, fl) != VG_OK) goto done;
+        uint64_t off = le64(h), size = le64(h + 8), csize = major >= 6 ? le64(h + 16) : 0;
+        at += fl;
+        int nl = bstring(c, &at, name);
+        if (nl < 0 || csize != 0 || off > c->size || size > c->size - off) goto done;
+        if (add(p, name, (size_t)nl, off, size) != VG_OK) goto done;
+        if (off < first) first = off;
+    }
+    if (first == UINT64_MAX || first > m) goto done;
+    if (add(p, "apphost.exe", 11, 0, first) != VG_OK) goto done;
+    rc = VG_OK;
+done:
+    free(name);
+    return rc;
+}
+
+/* ---- Unreal Engine 3 redistributable ---- */
+
+/* a reader of the file from `at` on */
+typedef struct offr { const vg_reader *r; uint64_t at; } offr;
+static int offr_read(void *ctx, uint64_t at, void *buf, size_t n)
+{
+    offr *o = ctx;
+    return o->r->read(o->r->ctx, o->at + at, buf, n);
+}
+
+/* a program at `at`: where it ends (its signature's end, else its sections' end), inside the file */
+static int pe_len(const vg_reader *c, uint64_t at, uint64_t *n)
+{
+    if (at >= c->size) return VG_ERR;
+    offr o = { c, at };
+    vg_reader r = { &o, c->size - at, offr_read };
+    peh_info *pi = malloc(sizeof *pi);
+    if (!pi) return VG_ERR;
+    int rc = peh_read(&r, pi);
+    if (rc == VG_OK) *n = pi->cert_n && pi->cert_at + pi->cert_n > pi->end ? pi->cert_at + pi->cert_n : pi->end;
+    free(pi);
+    return rc;
+}
+
+/* a zip archive starting at `at`: its end (the end of central directory record's end), the first one whose central
+ * directory's offset and size put the archive's start at `at` */
+static int zip_len(const vg_reader *c, uint64_t at, uint64_t *n)
+{
+    unsigned char *buf = malloc(SCAN_STEP + 22);
+    if (!buf) return VG_ERR;
+    int rc = VG_ERR;
+    for (uint64_t p = at; p < c->size && rc != VG_OK; p += SCAN_STEP) {
+        size_t k = c->size - p < SCAN_STEP + 22 ? (size_t)(c->size - p) : SCAN_STEP + 22;
+        if (peh_rd(c, p, buf, k) != VG_OK) break;
+        for (size_t i = 0; i + 22 <= k && i < SCAN_STEP; ++i) {
+            if (buf[i] != 'P' || memcmp(buf + i, "PK\5\6", 4) != 0) continue;
+            uint64_t e = p + i, cs = peh_le32(buf + i + 12), co = peh_le32(buf + i + 16), cl = peh_le16(buf + i + 20);
+            if (cs + co <= e - at && e - cs - co == at && e + 22 + cl <= c->size) { *n = e + 22 + cl - at; rc = VG_OK; break; }
+        }
+    }
+    free(buf);
+    return rc;
+}
+
+static int read_ue3(const vg_reader *c, const peh_info *pi, pa *p)
+{
+    uint64_t at = pi->end, end = pi->cert_n && pi->cert_at >= pi->end ? pi->cert_at : c->size;
+    unsigned char t[10];
+    int parts = 0;
+    while (at < end) {
+        if (end - at < 8 + 64 || peh_rd(c, at, t, 10) != VG_OK) break;
+        if (memcmp(t, "UDK", 3) != 0) break;
+        for (int i = 3; i < 8; ++i) if (t[i] < 0x21 || t[i] > 0x7e || t[i] == '/' || t[i] == '\\') return VG_ERR;
+        uint64_t n;
+        char nm[16];
+        memcpy(nm, t, 8);
+        if (t[8] == 'M' && t[9] == 'Z') { if (pe_len(c, at + 8, &n) != VG_OK) return VG_ERR; memcpy(nm + 8, ".exe", 4); }
+        else if (t[8] == 'P' && t[9] == 'K') { if (zip_len(c, at + 8, &n) != VG_OK) return VG_ERR; memcpy(nm + 8, ".zip", 4); }
+        else return VG_ERR;
+        if (n > end - at - 8 || add(p, nm, 12, at + 8, n) != VG_OK) return VG_ERR;
+        at += 8 + n;
+        ++parts;
+    }
+    if (!parts || at > end || end - at > 7) return VG_ERR;
+    unsigned char z[8] = { 0 }, q[8];
+    if (end - at && (peh_rd(c, at, q, (size_t)(end - at)) != VG_OK || memcmp(q, z, (size_t)(end - at)) != 0)) return VG_ERR;
+    return add(p, "stub.exe", 8, 0, pi->end);
+}
+
+/* ---- a Bink video after the sections ---- */
+
+static int read_bink(const vg_reader *c, const peh_info *pi, pa *p)
+{
+    unsigned char h[8];
+    if (c->size - pi->end < 64 || peh_rd(c, pi->end, h, 8) != VG_OK || memcmp(h, "BIK", 3) != 0 || h[3] < 'a' || h[3] > 'z') return VG_ERR;
+    uint64_t n = (uint64_t)peh_le32(h + 4) + 8, at = pi->end + n;
+    uint64_t end = pi->cert_n && pi->cert_at >= at ? pi->cert_at : c->size;
+    if (n > c->size - pi->end || at > end) return VG_ERR;
+    unsigned char *b = malloc(SCAN_STEP);
+    if (!b) return VG_ERR;
+    for (uint64_t q = at; q < end; q += SCAN_STEP) {                       /* nothing but zeros up to the end */
+        size_t k = end - q < SCAN_STEP ? (size_t)(end - q) : SCAN_STEP;
+        if (peh_rd(c, q, b, k) != VG_OK) { free(b); return VG_ERR; }
+        for (size_t i = 0; i < k; ++i) if (b[i]) { free(b); return VG_ERR; }
+    }
+    free(b);
+    if (add(p, "movie.bik", 9, pi->end, n) != VG_OK) return VG_ERR;
+    return add(p, "stub.exe", 8, 0, pi->end);
+}
+
+static int read_pa(const vg_reader *c, pa *p)
+{
+    memset(p, 0, sizeof *p);
+    peh_info *pi = malloc(sizeof *pi);
+    if (!pi) return VG_ERR;
+    int rc = VG_ERR;
+    if (peh_read(c, pi) != VG_OK) goto done;
+    if (pi->end < c->size && read_ue3(c, pi, p) == VG_OK) { rc = VG_OK; goto done; }
+    pa_free(p);
+    if (pi->end < c->size && read_bink(c, pi, p) == VG_OK) { rc = VG_OK; goto done; }
+    pa_free(p);
+    if (read_net(c, pi, p) == VG_OK) { rc = VG_OK; goto done; }
+    pa_free(p);
+done:
+    free(pi);
+    if (rc == VG_OK) pa_fix(p);
+    return rc;
+}
+
+static int peappend_recognise(const vg_reader *c)
+{
+    pa p;
+    if (read_pa(c, &p) != VG_OK) return 0;
+    pa_free(&p);
+    return 1;
+}
+
+static int peappend_list(const vg_reader *c, vg_member_fn fn, void *user, char *err, size_t errlen)
+{
+    pa p;
+    if (read_pa(c, &p) != VG_OK) { seterr(err, errlen, WHO ": not a program with a .NET bundle, UE3 redistributable parts or a Bink video"); return VG_ERR; }
+    int rc = vgarc_emit(p.e, p.n, 0, VG_IN_CONTAINER, WHO, fn, user, err, errlen);
+    pa_free(&p);
+    return rc;
+}
+
+const vg_plugin vg_plugin_peappend = {
+    VG_PLUGIN_ABI, "PEAPPEND", 1,
+    "Windows program carrying whole files: a .NET single-file bundle's files, Unreal Engine 3's redistributable parts, an "
+    "appended Bink video; the program and each file as ranges of the file",
+    peappend_recognise, peappend_list, NULL, NULL, NULL, NULL, NULL,
+    0, NULL, NULL, NULL, NULL   /* no side inputs */
+};
