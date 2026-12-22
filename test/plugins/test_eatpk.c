@@ -27,6 +27,9 @@
 #define EA_HH 0x6dd4ca22u
 #define EA_JN 12931
 #define EA_JH 0x64ece69cu
+#define EA_MN 783289
+#define EA_MH 0xfa0e1ed2u
+#define EA_MJ 0xb2d2721du
 
 static void w8(ptest_buf *b, unsigned v) { unsigned char c = (unsigned char)v; ptest_buf_write(b, &c, 1); }
 static void w32(ptest_buf *b, uint32_t v) { for (int i = 0; i < 4; ++i) w8(b, (v >> (8 * i)) & 255); }
@@ -328,6 +331,52 @@ static void ea_known(void)
     free(t); free(o); free(b);
 }
 
+/* many more inputs, one hash over all their streams: small alphabets of equal counts (ties in EA's tree scan), two
+ * stretches of unused byte values one apart in length (the clue's choice, and the scan reading past the counts when the
+ * data ends in a run), runs of every length, the clue's own byte; JDLZ over pieces copied from 1 to 40 bytes back
+ * (long repeats from near and far, 16 back exactly) */
+static void ea_many(void)
+{
+    const size_t N = 60000;
+    unsigned char *t = malloc(N), *o = malloc(2 * N + 4096);
+    uint32_t hh = 2166136261u, hj = 2166136261u;
+    long total = 0;
+    uint64_t s = 11;
+#define RND() (s ^= s << 13, s ^= s >> 7, s ^= s << 17, s)
+    for (int g = 0; g < 40; ++g) {
+        const size_t n = 2000 + (size_t)g * 1400;
+        const unsigned k = 2 + (unsigned)g % 37;
+        for (size_t i = 0; i < n; ++i) {
+            switch (g % 5) {
+            case 0: t[i] = (unsigned char)((i * 7 + i / 3) % k * 3); break;   /* equal counts */
+            case 1: t[i] = (unsigned char)(RND() % k + (i & 1 ? 0 : 0x90)); break;   /* two gaps: 0x00+k..0x90, 0x90+k..0xFF */
+            case 2: { const size_t r = RND() % 9 + 1; for (size_t q = 0; q < r && i < n; ++q) t[i++] = (unsigned char)(RND() % k + 0x40); --i; break; }
+            case 3: t[i] = (unsigned char)((RND() % 100 < 90) ? RND() % k : RND() % 256); break;   /* every byte, mostly few */
+            default: t[i] = (unsigned char)(i < n / 2 ? i % k : 0x40 + i % (k + 1)); break;
+            }
+        }
+        if (g % 4 == 3) memset(t + n - 700, t[n - 701], 700);   /* (the data ending in a run) */
+        long m = eahuff_ea(t, n, o, 2 * N + 4096);
+        if (m < 0) m = 0;
+        for (long i = 0; i < m; ++i) { hh ^= o[i]; hh *= 16777619u; }
+        total += m;
+        size_t p = 0;
+        while (p < n) {
+            const size_t d = 1 + RND() % 40, L = RND() % 6 == 0 ? 35 + RND() % 200 : 3 + RND() % 30;
+            if (p < d || RND() % 4 == 0) { t[p++] = (unsigned char)(0x61 + RND() % 6); continue; }
+            for (size_t q = 0; q < L && p < n; ++q, ++p) t[p] = t[p - d];
+        }
+        m = eajdlz_ea(t, n, (unsigned)g, o, 2 * N + 4096);
+        if (m < 0) m = 0;
+        for (long i = 0; i < m; ++i) { hj ^= o[i]; hj *= 16777619u; }
+        total += m;
+    }
+#undef RND
+    printf("  ea many %ld %08x %08x\n", total, hh, hj);
+    CHECK(total == EA_MN && hh == EA_MH && hj == EA_MJ);
+    free(t); free(o);
+}
+
 /* a pack of four blocks: HUFF and JDLZ made by EA's encoders (a mode byte each, and JDLZ's last literal), HUFF and JDLZ
  * made by this test's own writers (version 2's parameters behind a 1), and one of another tag: all decoded and made
  * again exactly, the record far smaller than version 2's for the same pack */
@@ -340,6 +389,7 @@ static void version3(void)
     CHECK(P != NULL && P->decode != NULL);
     if (!P) { P = P1; XMAGIC = M1; return; }
     ea_known();
+    ea_many();
     unsigned char *tex = malloc(40000), *tex2 = malloc(20000);
     for (size_t i = 0; i < 40000; ++i) tex[i] = (unsigned char)(i % 700 < 300 ? 0x11 : (i * 7 / 5) & 0x7F);
     tex[100] = 0xEE; tex[101] = 0xEE;
