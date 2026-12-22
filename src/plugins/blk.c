@@ -26,8 +26,11 @@
  * MEMBERS: every object as "<package>/<name>" (UTF-16 made UTF-8; arcnames.h's rule: '/' and '\' separate folders, a
  * later object of the same path gets "~2"), its bytes the one range [offset, offset + size). Bytes in no member: the
  * zeros between objects and after the last.
- * Recognised (without the catalog): at least 32 KiB, the first 32 KiB all zeros (no object starts before 32 KiB). A weak
- * signature: the converter offers .blk files only.
+ * Recognised (without the catalog): the first 32 KiB all zeros (no object starts before 32 KiB) and a byte other than 0
+ * in the next 32 KiB (the first object starts at 32 KiB: in all 26 real files the first such byte is at 32,768 to
+ * 50,816; arc-recognise, 12-22: without it CD audio tracks, whose 2-second pregap is 352,800 zero bytes, and files of
+ * zeros were taken; what it lists is unchanged, so the version stays). A weak signature: the converter offers .blk
+ * files only.
  *
  * Bounds (catalogs come from peers): a catalog of at most 64 MiB, read whole; at most 65536 files and VG_MAX_MEMBERS
  * objects in all; a string of at most 1024 characters; every object inside the container.
@@ -163,13 +166,17 @@ static int catalog_pass(const unsigned char *d, size_t n, bfile **files, size_t 
 
 static int blk_recognise(const vg_reader *c)
 {
-    if (c->size < BLK_ALIGN) return 0;
-    unsigned char *b = malloc(BLK_ALIGN);
+    /* the first 32 KiB zeros and (arc-recognise, 12-22) the first object at 32 KiB: a byte other than 0 within the next
+     * 32 KiB (or to the end) */
+    if (c->size <= BLK_ALIGN) return 0;
+    const size_t n = c->size < 2 * BLK_ALIGN ? (size_t)c->size : 2 * BLK_ALIGN;
+    unsigned char *b = malloc(n);
     if (!b) return 0;
-    int ok = c->read(c->ctx, 0, b, BLK_ALIGN) == VG_OK;
+    int ok = c->read(c->ctx, 0, b, n) == VG_OK, any = 0;
     for (size_t i = 0; ok && i < BLK_ALIGN; i++) ok = b[i] == 0;
+    for (size_t i = BLK_ALIGN; ok && !any && i < n; i++) any = b[i] != 0;
     free(b);
-    return ok;
+    return ok && any;
 }
 
 static int blk_list(const vg_reader *c, const vg_reader *sides, vg_member_fn fn, void *user, char *err, size_t errlen)

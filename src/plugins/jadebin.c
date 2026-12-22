@@ -19,8 +19,11 @@
  * then K_END (6): the 0 word and the zeros after it (no content, no record). A chunk whose stream is not made again is
  * SR_KEEP (its bytes kept, its decoded bytes still the content).
  *
- * Recognised: at least one chunk, every LZO1X chunk decoding to exactly D bytes with exactly S bytes, the 0 word and
- * zeros to the end. Bounds: chunks of at most JB_CHUNK decoded bytes; at most SR_MAX_SEG bytes in all (the file is read
+ * Recognised: at least one chunk, every LZO1X chunk decoding to exactly D bytes with exactly S bytes, every stored chunk
+ * of S = D bytes, the 0 word and zeros to the end. (arc-recognise, 12-22: the loader copies S bytes of a stored chunk
+ * whatever S is, and list and decode still take S > D, but every stored chunk of the real files has S = D; without the
+ * rule a "chunk" of 16 decoded bytes stored in any number followed by zeros took 97 Breath of Fire IV .DAT files and
+ * entries. Nothing listed or decoded changes: the version stays.) Bounds: chunks of at most JB_CHUNK decoded bytes; at most SR_MAX_SEG bytes in all (the file is read
  * whole: Jade's .bin are at most a few MB).
  */
 #include "lzmodel.h"
@@ -51,7 +54,7 @@ static unsigned char *slurp(const vg_reader *c)
  * returns the total decoded size, or UINT64_MAX when it is not a JADEBIN file; *end: where the 0 word is */
 typedef int (*chunk_fn)(void *user, uint64_t at, uint32_t D, uint32_t S, const unsigned char *dec, const unsigned char *ops, size_t ops_n);
 
-static uint64_t walk(const unsigned char *f, uint64_t n, unsigned char *out, unsigned char *ops, chunk_fn fn, void *user, uint64_t *end)
+static uint64_t walk(const unsigned char *f, uint64_t n, unsigned char *out, unsigned char *ops, chunk_fn fn, void *user, uint64_t *end, int strict)
 {
     uint64_t pos = 0, total = 0, chunks = 0;
     for (;;) {
@@ -71,6 +74,7 @@ static uint64_t walk(const unsigned char *f, uint64_t n, unsigned char *out, uns
             if (fn && fn(user, pos, D, S, out, ops, opn)) return UINT64_MAX;
             total += D;
         } else {
+            if (strict && S != D) return UINT64_MAX;   /* (recognise: a stored chunk is its D bytes; arc-recognise, 12-22) */
             if (fn && fn(user, pos, D, S, s, NULL, 0)) return UINT64_MAX;
             total += S;
         }
@@ -83,13 +87,13 @@ static uint64_t walk(const unsigned char *f, uint64_t n, unsigned char *out, uns
     return total;
 }
 
-static uint64_t total_of(const vg_reader *c)
+static uint64_t total_of(const vg_reader *c, int strict)
 {
     unsigned char *f = slurp(c), *out = malloc(JB_CHUNK), *ops = malloc(c->size < SR_MAX_SEG ? (size_t)c->size : 1);
     uint64_t t = UINT64_MAX, end;
     /* a quick look first: the first chunk's sizes */
     if (f && out && ops && le32(f) && le32(f) <= JB_CHUNK && le32(f + 4) <= c->size - 8)
-        t = walk(f, c->size, out, ops, NULL, NULL, &end);
+        t = walk(f, c->size, out, ops, NULL, NULL, &end, strict);
     free(f); free(out); free(ops);
     return t;
 }
@@ -199,7 +203,7 @@ static int jb_decode(const vg_reader *c, vg_writer *content, vg_writer *record, 
     if (!s.b) goto done;
     if (!f || !out || !ops) { sr_seterr(err, errlen, TAG ": out of memory or too big"); goto done; }
     uint64_t end;
-    if (walk(f, c->size, out, ops, put_chunk, &s, &end) == UINT64_MAX) {
+    if (walk(f, c->size, out, ops, put_chunk, &s, &end, 0) == UINT64_MAX) {
         if (!s.fail) sr_seterr(err, errlen, TAG ": not a Jade compressed .bin (chunks, a 0 word, zeros)");
         goto done;
     }
@@ -214,11 +218,11 @@ done:
     return rc;
 }
 
-static int jb_recognise(const vg_reader *c) { return total_of(c) != UINT64_MAX; }
+static int jb_recognise(const vg_reader *c) { return total_of(c, 1) != UINT64_MAX; }
 
 static int jb_list(const vg_reader *c, vg_member_fn fn, void *user, char *err, size_t errlen)
 {
-    uint64_t t = total_of(c);
+    uint64_t t = total_of(c, 0);
     if (t == UINT64_MAX) { sr_seterr(err, errlen, TAG ": not a Jade compressed .bin (chunks, a 0 word, zeros)"); return VG_ERR; }
     sr_list *l = sr_list_new();
     if (!l) { sr_seterr(err, errlen, TAG ": out of memory"); return VG_ERR; }

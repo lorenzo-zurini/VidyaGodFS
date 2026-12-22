@@ -251,13 +251,19 @@ static void test_refusals(void)
 
 static void test_recognise(void)
 {
-    unsigned char *z = calloc(40000, 1);
-    CHECK(ps_recognise(P, z, 40000) == 1);
+    unsigned char *z = calloc(70000, 1);
+    CHECK(ps_recognise(P, z, 40000) == 0);   /* (zeros only: no object at 32 KiB) */
     CHECK(ps_recognise(P, z, 32767) == 0);
     z[32767] = 1;
     CHECK(ps_recognise(P, z, 40000) == 0);
     z[32767] = 0; z[32768] = 1;
     CHECK(ps_recognise(P, z, 40000) == 1);
+    CHECK(ps_recognise(P, z, 32769) == 1);   /* (the object's one byte is the file's last) */
+    CHECK(ps_recognise(P, z, 32768) == 0);
+    z[32768] = 0; z[65535] = 1;
+    CHECK(ps_recognise(P, z, 70000) == 1);   /* (the first object's first 32 KiB, its last byte not 0) */
+    z[65535] = 0; z[65536] = 1;
+    CHECK(ps_recognise(P, z, 70000) == 0);   /* (a CD audio track's long pregap: nothing until past 64 KiB) */
     free(z);
 }
 

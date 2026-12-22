@@ -86,7 +86,26 @@ static void case_bof4(void)
     a.n--;
     p32(a.p + 16, 47);               /* (an entry not right after the one before) */
     CHECK(refused(&a));
+    p32(a.p + 16, 48 + 1000);
+    listed("bof4 restored", &a, 3);
+    /* (arc-recognise) the kinds: a type of 0 to 7 in the low byte, a number above it only for type 1 */
+    p32(a.p + 8, 0x08u);             /* (a type past 7) */
+    CHECK(refused(&a));
+    p32(a.p + 8, 0x103u);            /* (type 3 with a number above it) */
+    CHECK(refused(&a));
+    p32(a.p + 8, 0x07u);
+    p32(a.p + 40, 0x101u);           /* (type 1 with its decoded size above it: fine) */
+    listed("bof4 kinds", &a, 3);
     free(a.p);
+    /* a GTA San Andreas RenderWare model whose clump head reads as one entry: offset 16 (the clump's type), its size,
+     * the library's version stamp as the kind */
+    ptest_buf g = { 0 };
+    w32(&g, 0x10); w32(&g, 1000); w32(&g, 0x1803FFFFu); w32(&g, 1);
+    wbytes(&g, D, 1000);
+    CHECK(refused(&g));
+    p32(g.p + 8, 0);
+    listed("bof4 one entry", &g, 1);
+    free(g.p);
 }
 
 static void field(ptest_buf *b, const char *s) { unsigned char f[256] = { 0 }; memcpy(f, s, strlen(s)); wbytes(b, f, 256); }

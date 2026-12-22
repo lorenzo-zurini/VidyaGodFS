@@ -16,6 +16,8 @@
  *   magic "VGRE2B02"; no head): SR_RAW (the table); per entry K_RE2 as above, or SR_KEEP (an entry that is no stream:
  *   kept as it is, its member then its stored bytes); SR_RAW bytes after a stream inside its entry.
  *
+ * Recognised (both RE2BIN versions, arc-recognise 12-22): the table as above and its first entry one whole stream.
+ *
  * Bounds: a stream decodes to at most 64 MiB (SR_MAX_SEG); a table of 16 to 16384 slots.
  */
 #include "re2lz.h"
@@ -190,13 +192,20 @@ static long bin_walk(const vg_reader *c, slot **out, uint64_t *tn)
     return m;
 }
 
+/* (arc-recognise, 12-22) and the first entry one whole stream (re2lz_whole): a table of rising offsets alone took 161
+ * Breath of Fire IV data entries; every entry of the 4 real files is one. The listing is unchanged (the version stays). */
 static int bin_recognise(const vg_reader *c)
 {
     slot *s;
     uint64_t tn;
     long m = bin_walk(c, &s, &tn);
+    int ok = m >= 2 && s[0].n <= DEC_MAX;
+    unsigned char *p = ok ? malloc((size_t)s[0].n) : NULL;
+    ok = ok && p && sr_rd(c, s[0].at, p, (size_t)s[0].n) == VG_OK
+         && re2lz_whole(p, (size_t)s[0].n, s[0].n < (DEC_MAX - 4096) / RATIO ? (size_t)s[0].n * RATIO + 4096 : DEC_MAX);
+    free(p);
     free(s);
-    return m >= 2;
+    return ok;
 }
 
 static int bin_list(const vg_reader *c, vg_member_fn fn, void *user, char *err, size_t errlen)

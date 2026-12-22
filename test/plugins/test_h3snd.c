@@ -97,6 +97,18 @@ static void case_vid(void)
     unsigned char *x = malloc(b.n);
     memcpy(x, b.p, b.n); put32(x + 4 + 40, (uint32_t)b.n + 5);     /* an offset past the end */
     CHECK(ps_list(VID, x, b.n, &L, err) == VG_ERR);
+    /* (arc-recognise) every video must begin as Smacker or Bink: one that does not (Resident Evil 3's R40F.SLD read as a
+     * one-entry table) is refused; "KB2" (Bink 2) and "SMK4" are videos too */
+    memcpy(x, b.p, b.n);
+    memcpy(x + at[1], "RIFF", 4);
+    CHECK(ps_recognise(VID, x, b.n) == 0 && ps_list(VID, x, b.n, &L, err) == VG_ERR);
+    memcpy(x + at[1], "KB2j", 4);
+    memcpy(x + at[2], "SMK4", 4);
+    CHECK(ps_recognise(VID, x, b.n) == 1);
+    memcpy(x + at[0], "SMQ2", 4);
+    CHECK(ps_recognise(VID, x, b.n) == 0);
+    memcpy(x + at[0], "BIK", 3);
+    CHECK(ps_recognise(VID, x, b.n) == 1);
     free(x);
     free(b.p);
     CHECK(ps_recognise(VID, (const unsigned char *)"\0\0\0\0 not an archive, padding padding padding padding", 52) == 0);

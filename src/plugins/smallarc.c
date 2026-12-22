@@ -5,7 +5,10 @@
  * BOF4DAT: Breath of Fire IV's (PC) .DAT files. A table of N entries of 16 bytes at 0, each a 32-bit offset, size, kind
  *   and attribute word (little-endian), N = the first offset / 16; the entries' data back to back from the table's end,
  *   the last ending exactly at the file's end. Members "<index, 3 digits>.<kind, 8 hex digits>". Recognised: a first
- *   offset that is a multiple of 16 (16 to 65536) and entries that chain from it to the end.
+ *   offset that is a multiple of 16 (16 to 65536) and entries that chain from it to the end, every kind a type of 0 to 7
+ *   in its low byte (BOF4.exe's loader switches on it) with nothing above it unless the type is 1 (its decoded size).
+ *   (arc-recognise, 12-22: the chain alone took 6 GTA San Andreas RenderWare models, a clump's 16-byte head read as one
+ *   entry; all 7,769 entries of the 974 real files fit. What it lists is unchanged, so the version stays.)
  *
  * ICODFIN (arc-small5-d, 12-22): the archives inside ICO's DATA.DF (its 68 .DF files once ICODF inflates them: COMMON.DF,
  *   ICON.DF, MOTION1.DF, the STG*.DF stages). Little-endian: a count N, a word (the table's end in 22 of them, another
@@ -147,7 +150,8 @@
  *   offset, the last one's to the end (an offset equal to the next one, or to the file's size, is an empty slot). The
  *   data are Capcom's RE2 PC LZSS streams (images and enemy data), decoded by their own codec. Members "<slot, 4
  *   digits>.bin" for the slots with data. Recognised: a table of 16 to 16384 slots (the real ones: 100 and 3584) and at
- *   least two slots with data (Interstate '76's 888-byte znbe.map, a 2-slot look-alike, is not one).
+ *   least two slots with data (Interstate '76's 888-byte znbe.map, a 2-slot look-alike, is not one), the first of them
+ *   one whole RE2 LZ stream (re2lz.h; arc-recognise 12-22: Breath of Fire IV's own offset tables passed the rest).
  *
  * arc-small2-b (12-22):
  *
@@ -230,6 +234,7 @@
  *   records reaching exactly the end.
  */
 #include "arcnames.h"
+#include "re2lz.h"
 #include "vgplugin.h"
 
 #include <stdarg.h>
@@ -350,9 +355,13 @@ static int bof4_walk(const vg_reader *c, ents *l)
     int ok = 1;
     for (size_t i = 0; i < n && ok; ++i) {
         uint64_t at = le32(t + 16 * i), sz = le32(t + 16 * i + 4);
+        const uint32_t kind = le32(t + 16 * i + 8);
         if (at != pos || sz > c->size - at) { ok = 0; break; }
+        /* (arc-recognise, 12-22) the kind: the loader switches on its low byte, a type of 0 to 7 in every real file, and
+         * only type 1 (a compressed picture) keeps a number above it (its decoded size) */
+        if ((kind & 0xFF) > 7 || ((kind & 0xFF) != 1 && kind >> 8)) { ok = 0; break; }
         char nm[32];
-        int k = snprintf(nm, sizeof nm, "%03zu.%08X", i, le32(t + 16 * i + 8));
+        int k = snprintf(nm, sizeof nm, "%03zu.%08X", i, kind);
         if (ents_add(l, nm, (size_t)k, at, sz)) ok = 0;
         pos = at + sz;
     }
@@ -1043,8 +1052,30 @@ static int re2bin_walk(const vg_reader *c, ents *l)
     return ok && l->n >= 2;   /* (slot 0's offset is the table's size: the data starts right after it) */
 }
 
-LISTED(re2bin, "RE2BIN", "re2bin", "a Resident Evil 2 PC offset-table file (32-bit offsets, the first one the table's size, ascending)", re2bin_walk,
-       "Resident Evil 2 (PC) offset-table file (Common/bin: espdat, itemdata, roomcut): its LZSS-compressed entries")
+/* (arc-recognise, 12-22) Recognised only when the first entry is one whole re2lz stream as well (re2lz_whole): a table
+ * of rising offsets alone took 161 Breath of Fire IV data entries (their own offset tables of models and pictures). All
+ * 1,905 entries of the 4 real files are whole streams. What it lists is unchanged, so the version stays. */
+static int re2bin_recognise(const vg_reader *c)
+{
+    ents l;
+    memset(&l, 0, sizeof l);
+    int ok = re2bin_walk(c, &l);
+    if (ok) {
+        const uint64_t n = l.e[0].n;
+        unsigned char *p = n <= TABLE_MAX ? grab(c, l.e[0].at, n) : NULL;
+        ok = p && re2lz_whole(p, (size_t)n, n < (TABLE_MAX - 4096) / 1100 ? (size_t)n * 1100 + 4096 : TABLE_MAX);
+        free(p);
+    }
+    ents_free(&l);
+    return ok;
+}
+static int re2bin_list(const vg_reader *c, vg_member_fn fn, void *user, char *err, size_t errlen)
+{
+    return list_with(re2bin_walk, "re2bin", "a Resident Evil 2 PC offset-table file (32-bit offsets, the first one the table's size, ascending)", c, fn, user, err, errlen);
+}
+const vg_plugin vg_plugin_re2bin = { VG_PLUGIN_ABI, "RE2BIN", 1,
+                                     "Resident Evil 2 (PC) offset-table file (Common/bin: espdat, itemdata, roomcut): its LZSS-compressed entries",
+                                     re2bin_recognise, re2bin_list, NULL, NULL, NULL, NULL, NULL, 0, NULL, NULL, NULL, NULL };
 
 /* ---- arc-small2-b (12-22) ---- */
 

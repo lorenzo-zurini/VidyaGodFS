@@ -5,6 +5,7 @@
  * ranges inside the file, never crashes). Then real files given on the command line, each to the plugin that recognises
  * it (read through a file, never whole). */
 #include "ppc.h"
+#include "pre2lz.h"
 
 static unsigned char D[300000];
 
@@ -460,17 +461,23 @@ static void case_re2bin(void)
 {
     P = vg_plugin_find("RE2BIN", 1);
     CHECK(P && !P->decode && P->nsides == 0);
-    /* 16 slots: data, empty (0), data, a slot sharing the next one's offset, data, empty, data, the end, 8 empty */
+    /* 16 slots: data, empty (0), data, a slot sharing the next one's offset, data, empty, data, the end, 8 empty; the
+     * first slot's data one whole RE2 LZ stream (recognise wants it: arc-recognise), the others any bytes */
+    static const unsigned char H4[4] = { 0x7F, 0xFE, 0xFB, 0xFF };
+    unsigned char *S0 = malloc(4096);
+    for (int i = 0; i < 700; ++i) S0[2048 + i] = (unsigned char)("RE2 entry "[i % 10] + i / 70);
+    const uint32_t sn = (uint32_t)pre2lz_write(S0 + 2048, 700, 65535, H4, S0);   /* (S0[0, sn): the stream) */
     ptest_buf a = { 0 };
-    const uint32_t T = 64, o0 = T, o2 = T + 500, o4 = o2 + 1200, o6 = o4 + 7, end = o6 + 3000;
+    const uint32_t T = 64, o0 = T, o2 = T + sn, o4 = o2 + 1200, o6 = o4 + 7, end = o6 + 3000;
     w32(&a, o0); w32(&a, 0); w32(&a, o2); w32(&a, o4); w32(&a, o4); w32(&a, 0); w32(&a, o6); w32(&a, end);
     for (int i = 8; i < 16; ++i) w32(&a, 0);
-    wbytes(&a, D, end - T);
+    wbytes(&a, S0, sn);
+    wbytes(&a, D + sn, end - o2);
     listed("re2bin", &a, 4);
-    at_range(&a, "0000.bin", D, 500);
-    at_range(&a, "0002.bin", D + 500, 1200);
-    at_range(&a, "0004.bin", D + 1700, 7);
-    at_range(&a, "0006.bin", D + 1707, 3000);
+    at_range(&a, "0000.bin", S0, sn);
+    at_range(&a, "0002.bin", D + sn, 1200);
+    at_range(&a, "0004.bin", D + sn + 1200, 7);
+    at_range(&a, "0006.bin", D + sn + 1207, 3000);
     damage("re2bin", &a, 300);
     p32(a.p + 12, o2 - 1);                           /* (an offset going down) */
     CHECK(refused(&a));
@@ -485,7 +492,23 @@ static void case_re2bin(void)
     CHECK(refused(&a));
     p32(a.p, T);
     listed("re2bin restored", &a, 4);
+    /* (arc-recognise) the same table whose first entry is no stream: Breath of Fire IV's own offset tables; and one whose
+     * first stream ends a byte early (a byte after it in its entry) */
+    ptest_mem m;
+    a.p[T + 4] ^= 0xFF;   /* (past the 4 bytes the decoder skips) */
+    vg_reader r = ptest_reader(&m, a.p, a.n);
+    CHECK(!P->recognise(&r));
+    a.p[T + 4] ^= 0xFF;
+    r = ptest_reader(&m, a.p, a.n);
+    CHECK(P->recognise(&r));
+    p32(a.p + 8, o2 + 1);
+    r = ptest_reader(&m, a.p, a.n);
+    CHECK(!P->recognise(&r));
+    p32(a.p + 8, o2 - 1);
+    r = ptest_reader(&m, a.p, a.n);
+    CHECK(!P->recognise(&r));
     free(a.p);
+    free(S0);
     /* one slot with data is not enough; nor a table of 2 slots (Interstate '76's znbe.map) */
     ptest_buf b = { 0 };
     w32(&b, 64); for (int i = 1; i < 16; ++i) w32(&b, 0); wbytes(&b, D, 100);

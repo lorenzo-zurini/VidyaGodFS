@@ -9,8 +9,10 @@
  * and the offset; a video runs to the next offset of any entry, the last to the archive's end.
  *
  * Neither has a magic number: recognised only when the whole table reads (1 to 65536 entries, every name printable
- * ASCII up to its NUL and not empty, every member inside the archive and after the table). Refused: a member past the
- * end or inside the table.
+ * ASCII up to its NUL and not empty, every member inside the archive and after the table), and for H3VID every video
+ * begins as a Smacker or Bink file ("SMK", "BIK" or "KB2"; arc-recognise, 12-22: a Resident Evil 3 .SLD passed the
+ * table's checks; all 758 videos of the 7 real .vid files read do; what it lists is unchanged, so the version stays). Refused:
+ * a member past the end or inside the table.
  */
 #include "arcnames.h"
 #include "vgplugin.h"
@@ -61,6 +63,11 @@ static unsigned char *table(const vg_reader *c, size_t stride, uint32_t *n_out)
         const unsigned char *e = t + (size_t)i * stride;
         const uint64_t at = u32(e + 40), sz = stride == 48 ? u32(e + 44) : 0;
         if (!name_len(e) || at < first || at > c->size || sz > c->size - at) { free(t); return NULL; }
+        /* (arc-recognise, 12-22) a .vid's every video begins as a Smacker or Bink file, as all 758 of the real ones do: a
+         * count and one printable name took one of Resident Evil 3's .SLD files */
+        unsigned char m[3];
+        if (stride == 44 && (c->size - at < 3 || rd(c, at, m, 3) != VG_OK
+                             || (memcmp(m, "SMK", 3) && memcmp(m, "BIK", 3) && memcmp(m, "KB2", 3)))) { free(t); return NULL; }
     }
     *n_out = n;
     return t;
