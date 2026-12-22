@@ -33,6 +33,8 @@
 #include "lzsst.h"   // (stage2-archives: MOPA and HPI test streams)
 #include "lzhuf.h"   // (arc-codecs: XRDB file lists)
 #include "scicomp.h" // (arc-codecs: SCIVOL streams)
+#include "aes.h"     // (arc-gamekeys: World of Goo files encrypted here)
+#include "tea.h"     // (arc-gamekeys: Halo shader files encrypted here)
 #include "relzw.h"   // (REPAK)
 #include "sha256.h"
 #include "idea.h"   // (MOLEBOX: test packages encrypted as MoleBox does)
@@ -13907,5 +13909,209 @@ TEST(arc_small2_through_the_host) {
                 CHECK(Ok && Got == D);
             } else std::cerr << "  CodedSource: " << Err << "\n";
         }
+    }
+}
+
+// ==========================================================================
+// arc-gamekeys (12-22; their own tests: test/plugins/test_wogbin.c, test_halotea.c, test_sampsaa.c, test_rofs.c, test_dfpacked.c): a World of Goo PC .bin (AES-192-CBC,
+// the game's key, the XML then the debug heap's guard bytes and zeros), a Mac one (the rolling XOR), a Halo shader file
+// (TEA, an MD5 trailer), an SA-MP archive (chained XTEA, decoy entries) and a Resident Evil 3 volume (the game's XOR
+// stream, a Hi_Comp block and a NotComp one) and a Daggerfall installer pack (DCL chunks) decoded through the host and
+// made again bit for bit by CodedSource.
+// ==========================================================================
+TEST(arc_gamekeys_through_the_host) {
+    std::string Xml = "<?xml version=\"1.0\"?>\n<strings>\n";
+    for (int I = 0; Xml.size() < 7000; ++I) Xml += "\t<string id=\"GOO_" + std::to_string(I) + "\" text=\"Drool!\"/>\n";
+    Xml += "</strings>\n";
+    // ---- WOGBIN, AES
+    {
+        static const unsigned char Key[24] = { 0x0D, 0x06, 0x07, 0x07, 0x0C, 0x01, 0x08, 0x05, 0x06, 0x09, 0x09, 0x04,
+                                               0x06, 0x0D, 0x03, 0x0F, 0x03, 0x06, 0x0E, 0x01, 0x0E, 0x02, 0x07, 0x0B };
+        std::vector<uint8_t> A(Xml.begin(), Xml.end());
+        const size_t Tail = (16 - A.size() % 16) % 16;
+        for (size_t I = 0; I < Tail; ++I) A.push_back(I < 4 ? 0xFD : 0);
+        vg_aes Ae;
+        vg_aes_init(&Ae, Key, 24);
+        unsigned char Prev[16] = { 0 };
+        for (size_t I = 0; I < A.size(); I += 16) {
+            for (int J = 0; J < 16; ++J) A[I + J] ^= Prev[J];
+            vg_aes_encrypt(&Ae, &A[I], &A[I]);
+            std::memcpy(Prev, &A[I], 16);
+        }
+        NxCoded X = NxRound("WOGBIN", 1, A);
+        CHECK(X.Ok && X.Ms.size() == 1 && X.Ms[0].path == "data.xml" && X.C == std::vector<uint8_t>(Xml.begin(), Xml.end()));
+        CHECK(X.R.size() == 10 + Tail);
+    }
+    // ---- WOGBIN, XOR
+    {
+        std::vector<uint8_t> A;
+        const size_t N = Xml.size();
+        unsigned S = ((((N & 1) << 6) | ((N & 2) << 3) | (N & 4)) ^ 0xAB) & 255;
+        for (char Ch : Xml) { const uint8_t C = uint8_t(uint8_t(Ch) ^ S); A.push_back(C); S = (((S << 1) & 0xFE) | (S >> 7)) ^ C; }
+        NxCoded X = NxRound("WOGBIN", 1, A);
+        CHECK(X.Ok && X.Ms.size() == 1 && X.C == std::vector<uint8_t>(Xml.begin(), Xml.end()) && X.R.size() == 10);
+    }
+    // ---- HALOTEA: a body, its MD5 in hex and a NUL, TEA over every whole block, then the last 8 bytes again
+    {
+        static const uint32_t Key[4] = { 0x3FFFFFDDu, 0x00007FC3u, 0x000000E5u, 0x003FFFEFu };
+        std::vector<uint8_t> Body(Xml.begin(), Xml.begin() + 5003), A = Body;
+        uint8_t D[16];
+        vg_md5_of(Body.data(), Body.size(), D);
+        char Hex[33];
+        for (int I = 0; I < 16; ++I) std::snprintf(Hex + 2 * I, 3, "%02x", D[I]);
+        A.insert(A.end(), Hex, Hex + 33);
+        auto Enc = [&](size_t At) {
+            uint32_t V[2];
+            std::memcpy(V, &A[At], 8);
+            vg_tea_encrypt(Key, V);
+            std::memcpy(&A[At], V, 8);
+        };
+        for (size_t I = 0; I + 8 <= A.size(); I += 8) Enc(I);
+        if (A.size() % 8) Enc(A.size() - 8);
+        NxCoded X = NxRound("HALOTEA", 1, A);
+        CHECK(X.Ok && X.Ms.size() == 1 && X.Ms[0].path == "data" && X.C == Body && X.R.size() == 9);
+    }
+    // ---- SAMPSAA: two files (gta.dat in slot 5, then a file of an unknown name in slot 9), 254 decoy entries
+    {
+        auto L2 = [](const std::string &S) {
+            uint32_t A = 0x9E3779B9u, B = A, C = 0x12345678u, Len = uint32_t(S.size()), I = 0;
+            auto Mix = [&]() { A-=B;A-=C;A^=(C>>13);B-=C;B-=A;B^=(A<<8);C-=A;C-=B;C^=(B>>13);A-=B;A-=C;A^=(C>>12);B-=C;B-=A;B^=(A<<16);C-=A;C-=B;C^=(B>>5);A-=B;A-=C;A^=(C>>3);B-=C;B-=A;B^=(A<<10);C-=A;C-=B;C^=(B>>15); };
+            auto K = [&](uint32_t J) { return uint32_t(uint8_t(S[J])); };
+            for (; Len - I >= 12; I += 12) {
+                A += K(I) | K(I + 1) << 8 | K(I + 2) << 16 | K(I + 3) << 24; B += K(I + 4) | K(I + 5) << 8 | K(I + 6) << 16 | K(I + 7) << 24;
+                C += K(I + 8) | K(I + 9) << 8 | K(I + 10) << 16 | K(I + 11) << 24; Mix();
+            }
+            C += Len;
+            static const unsigned Sh[11] = { 0, 8, 16, 24, 0, 8, 16, 24, 8, 16, 24 };
+            for (uint32_t J = 0; I + J < Len; ++J) (J < 4 ? A : J < 8 ? B : C) += K(I + J) << Sh[J];
+            Mix();
+            return C;
+        };
+        auto Obf = [](uint32_t D, uint32_t H) { const uint32_t X = D ^ H; return (((X >> 13) ^ 0x3D3E7u) & 0x7FFFFu) | (((X & 0x1FFFu) << 19) ^ 0xC1000000u); };
+        auto Chain = [](uint32_t K[4], uint8_t *P, size_t N) {
+            for (size_t I = 0; I + 8 <= N; I += 8) {
+                uint32_t V[2]; std::memcpy(V, P + I, 8); vg_xtea_encrypt(K, V); std::memcpy(P + I, V, 8);
+                K[0] ^= V[0]; K[1] ^= V[1]; K[2] ^= V[0]; K[3] ^= V[1];
+            }
+        };
+        std::mt19937 Rg(5);
+        const std::vector<std::pair<std::string, size_t>> Fs = { { "gta.dat", 3000 }, { "my_mod.dat", 2048 } };
+        std::vector<uint8_t> A(256 + 6144 + 2176), Tab(2048);
+        for (auto &B : A) B = uint8_t(Rg());
+        for (auto &B : Tab) B = uint8_t(Rg());
+        const uint32_t Hb = (uint32_t(Rg()) & ~(0xFFu << 5)) | (189u << 5), Ha = (0x83433u | 2u << 20 | 128u << 23) ^ Hb;
+        for (int I = 0; I < 4; ++I) { A[248 + I] = uint8_t(Ha >> (8 * I)); A[252 + I] = uint8_t(Hb >> (8 * I)); }
+        auto Put = [&](unsigned E, uint32_t H, uint32_t D) { const uint32_t W = Obf(D, H); for (int I = 0; I < 4; ++I) { Tab[8 * E + I] = uint8_t(H >> (8 * I)); Tab[8 * E + 4 + I] = uint8_t(W >> (8 * I)); } };
+        for (unsigned E = 0; E < 256; ++E) Put(E, uint32_t(Rg()), uint32_t(Rg() % 0xFFFFFF) << 8 | E);
+        Put(5, L2(Fs[0].first), uint32_t(Fs[0].second) << 8 | 189);
+        Put(9, L2(Fs[1].first), uint32_t(Fs[1].second) << 8 | 5);
+        std::vector<uint8_t> Want;
+        for (size_t F = 0, At = 256; F < 2; ++F) {
+            for (size_t I = 0; I < Fs[F].second; ++I) A[At + I] = uint8_t(Xml[(I * 7 + F) % Xml.size()]);
+            Want.insert(Want.end(), A.begin() + long(At), A.begin() + long(At + Fs[F].second));
+            uint32_t K[4];
+            std::memcpy(K, &Tab[L2(Fs[F].first) % 2032], 16);
+            const size_t Pn = (Fs[F].second + 2047) / 2048 * 2048;
+            Chain(K, &A[At], Pn);
+            At += Pn;
+        }
+        std::memcpy(&A[256 + 6144], Tab.data(), 2048);
+        static const uint8_t Kx[16] = { 0xb9, 0xea, 0x40, 0x0a, 0xa3, 0x1f, 0x01, 0x23, 0xb0, 0xea, 0x46, 0x64, 0x78, 0xaf, 0x50, 0x80 };
+        uint32_t K[4];
+        uint8_t Kb[16];
+        for (int I = 0; I < 16; ++I) Kb[I] = Kx[I] ^ 0xAA;
+        std::memcpy(K, Kb, 16);
+        Chain(K, &A[256 + 6144], 2048);
+        NxCoded X = NxRound("SAMPSAA", 1, A);
+        char Hex[16];
+        std::snprintf(Hex, sizeof Hex, "%08x", unsigned(L2("my_mod.dat")));
+        const plugins::Member *G = NxFind(X.Ms, "gta.dat"), *U = NxFind(X.Ms, Hex);
+        CHECK(X.Ok && X.Ms.size() == 2 && G && U && X.C == Want && G->size == 3000 && U->size == 2048);
+        CHECK(X.R.size() == 10 + 256 + 2048 + 128 + (4096 - 3000 - 2048 + 2048));
+    }
+    // ---- ROFS: a volume of a Hi_Comp file (literals only: "ABCDEFGHIJ", what the model writes too) and a NotComp file
+    {
+        static const uint16_t Runs[64] = { 230, 420, 230, 453, 304, 232, 987, 139, 321, 398, 942, 313, 240, 634, 713, 432, 503, 129, 312, 645,
+            602, 347, 783, 821, 740, 502, 323, 209, 823, 901, 123, 198, 821, 321, 390, 673, 589, 834, 507, 997, 432, 109, 320, 192, 902, 363, 523,
+            154, 577, 222, 350, 858, 603, 340, 104, 744, 801, 113, 432, 562, 729, 611, 356, 656 };
+        auto Xor = [&](uint8_t *B, size_t N, uint32_t K) {
+            uint32_t S = K;
+            auto Step = [&]() { S = S * 0x5D588B65u + 0x8000000Bu; return S >> 24; };
+            unsigned X = Step(), Run = Step() % 63, Cnt = 0;
+            for (size_t I = 0; I < N; ++I) {
+                if (Cnt > Runs[Run]) { Run = Step() % 63; X = Step(); Cnt = 0; }
+                B[I] ^= uint8_t(X); ++Cnt;
+            }
+        };
+        std::vector<uint8_t> V;
+        auto U8 = [&](unsigned X) { V.push_back(uint8_t(X)); };
+        auto U32v = [&](uint32_t X) { for (int I = 0; I < 4; ++I) U8(X >> (8 * I)); };
+        auto Put32 = [&](size_t At, uint32_t X) { for (int I = 0; I < 4; ++I) V[At + size_t(I)] = uint8_t(X >> (8 * I)); };
+        for (uint32_t W : { 3u, 1u, 4u, 0x10100u, 0x400u }) U32v(W);
+        U8(0); for (char C : std::string("DATA")) U8(uint8_t(C)); U8(0);
+        U32v(0x200); const size_t DszAt = V.size(); U32v(0);
+        for (char C : std::string("ETC")) U8(uint8_t(C)); U8(0);
+        V.resize(0x1000, 0);
+        U32v(2); const size_t E0 = V.size(); U32v(0); U32v(0); for (char C : std::string("A.TIM")) U8(uint8_t(C)); U8(0);
+        const size_t E1 = V.size(); U32v(0); U32v(0); for (char C : std::string("B.VB")) U8(uint8_t(C)); U8(0);
+        Put32(DszAt, uint32_t(V.size() - 0x1000));
+        const std::string A = "ABCDEFGHIJ", B = "plain sound bytes";
+        for (int F = 0; F < 2; ++F) {
+            V.resize((V.size() + 2047) / 2048 * 2048, 0);
+            const size_t At = V.size();
+            const std::string &D = F ? B : A;
+            std::vector<uint8_t> Blk;
+            if (F) Blk.assign(D.begin(), D.end());
+            else {                                                   // 9-bit literals, most significant bit first
+                unsigned Acc = 0, N = 0;
+                auto Bits = [&](unsigned X, unsigned C) { while (C--) { Acc = Acc << 1 | ((X >> C) & 1); if (++N == 8) { Blk.push_back(uint8_t(Acc)); Acc = 0; N = 0; } } };
+                for (char C : D) Bits(uint8_t(C), 9);
+                if (N) Bits(0, 8 - N);
+            }
+            const uint32_t Key = F ? 0x1234567u : 0x89ABCDEFu;
+            Xor(Blk.data(), Blk.size(), Key);
+            V.push_back(24); V.push_back(0); V.push_back(1); V.push_back(0); U32v(uint32_t(D.size()));
+            const char *Kind = F ? "NotComp" : "Hi_Comp";
+            for (int J = 0; J < 7; ++J) U8(uint8_t(Kind[J]) ^ (D.size() % 20));
+            U8(D.size() % 20);
+            U32v(Key); U32v(uint32_t(Blk.size()));
+            V.insert(V.end(), Blk.begin(), Blk.end());
+            Put32(F ? E1 : E0, uint32_t(At / 8)); Put32((F ? E1 : E0) + 4, uint32_t(V.size() - At));
+        }
+        V.resize((V.size() + 2047) / 2048 * 2048, 0);
+        NxCoded X = NxRound("ROFS", 1, V);
+        const plugins::Member *Ma = NxFind(X.Ms, "DATA/ETC/A.TIM"), *Mb = NxFind(X.Ms, "DATA/ETC/B.VB");
+        CHECK(X.Ok && Ma && Mb && Ma->size == A.size() && Mb->size == B.size());
+        CHECK(Ma && Mb && std::memcmp(X.C.data() + Ma->extents[0].at, A.data(), A.size()) == 0 && std::memcmp(X.C.data() + Mb->extents[0].at, B.data(), B.size()) == 0);
+    }
+    // ---- DFPACKED: one file of two chunks (256 KiB, then 1000 bytes), each imploded, the directory and folder at the end
+    {
+        std::vector<uint8_t> Body;
+        while (Body.size() < 0x40000 + 1000) Body.insert(Body.end(), Xml.begin(), Xml.end());
+        Body.resize(0x40000 + 1000);
+        std::vector<uint8_t> V(8, 0);
+        auto U32p = [&](uint32_t X) { for (int I = 0; I < 4; ++I) V.push_back(uint8_t(X >> (8 * I))); };
+        dcl *W = dcl_new();
+        for (size_t At = 0; At < Body.size(); At += 0x40000) {
+            const size_t N = std::min<size_t>(0x40000, Body.size() - At);
+            std::vector<uint8_t> Z(2 * N + 64);
+            size_t Len = 0;
+            CHECK(dcl_implode(W, Body.data() + At, N, 0, 6, Z.data(), Z.size(), &Len) == 0);
+            for (uint32_t X : { 0x491038u, 0x4D2038u, uint32_t(N), uint32_t(Len), uint32_t(Len), uint32_t(N), 0x80000u, 0x12345678u, 0x549754u }) U32p(X);
+            V.insert(V.end(), Z.begin(), Z.begin() + long(Len));
+        }
+        dcl_free(W);
+        const uint32_t D = uint32_t(V.size());
+        U32p(uint32_t(Body.size())); U32p(0);
+        const std::string Nm = "ARCH3D.BSA";
+        for (size_t I = 0; I < 13; ++I) V.push_back(I < Nm.size() ? uint8_t(Nm[I]) : 0);
+        U32p(8);
+        const uint32_t F = uint32_t(V.size());
+        for (char C : std::string("ARENA2")) V.push_back(uint8_t(C));
+        V.resize(V.size() + 54, 0);
+        for (int I = 0; I < 4; ++I) { V[size_t(I)] = uint8_t(D >> (8 * I)); V[size_t(4 + I)] = uint8_t(F >> (8 * I)); }
+        NxCoded X = NxRound("DFPACKED", 1, V);
+        const plugins::Member *M = NxFind(X.Ms, "ARENA2/ARCH3D.BSA");
+        CHECK(X.Ok && M && X.C == Body && X.R.size() == 20 + 2 * (36 + 3) + (V.size() - D));
     }
 }
