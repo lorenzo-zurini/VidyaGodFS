@@ -136,6 +136,7 @@ static void case_v2(void)
     for (int be = 0; be < 2; ++be) {
         size_t at[8], an[8];
         listing L1, L2;
+        memset(&L1, 0, sizeof L1); memset(&L2, 0, sizeof L2);   /* (a check that stops early leaves one unfilled) */
         /* blocks in the set's order: version 2 lists exactly what version 1 lists */
         ptest_buf b = make(be, names, 3, -1, -1, -1, at, an);
         CHECK(ps_list(P1, b.p, b.n, &L1, err) == VG_OK && ps_list(P2, b.p, b.n, &L2, err) == VG_OK && same_listing(&L1, &L2) && L2.n == 6);
@@ -179,6 +180,7 @@ static void case_v2(void)
         static const char *const nm2[] = { "NV_Custom_NoActor_StartWater00", "NV_Custom_NoActor_VagrantLaugh00" };
         size_t at[8], an[8];
         listing L1, L2;
+        memset(&L1, 0, sizeof L1); memset(&L2, 0, sizeof L2);   /* (a check that stops early leaves one unfilled) */
         amta_order = 1; amta_lead = '!';
         ptest_buf b = make(0, nm2, 2, -1, -1, -1, at, an);
         amta_order = -1; amta_lead = 0;
