@@ -226,6 +226,7 @@ struct bz2x_dec {
     uint64_t acc;                    /* the next bits, from bit 63 */
     unsigned nacc;
     int state;
+    int nsis;                        /* NSIS's bzip2 (bz2x_dec_start_nsis) */
     unsigned level;
     uint32_t comb;                   /* the combined CRC so far */
     /* the block being output */
@@ -264,6 +265,15 @@ void bz2x_dec_start(bz2x_dec *d, bz2x_in_fn in, void *user)
     d->nacc = 0;
     d->state = S_HEAD;
     d->comb = 0;
+    d->nsis = 0;
+}
+
+void bz2x_dec_start_nsis(bz2x_dec *d, bz2x_in_fn in, void *user, unsigned level, int randbit)
+{
+    bz2x_dec_start(d, in, user);
+    d->nsis = randbit ? 2 : 1;
+    d->level = level >= 1 && level <= 9 ? level : 9;
+    d->state = S_BLOCK;
 }
 
 uint64_t bz2x_dec_used(const bz2x_dec *d) { return d->fetched - d->nacc / 8; }
@@ -347,18 +357,26 @@ static int symbol(bz2x_dec *d, int t)
 static int read_block(bz2x_dec *d)
 {
     unsigned m0 = get(d, 8);
-    if (m0 == 0x17) {
+    if (d->nsis && (m0 == 0x17 || m0 == 0x31)) {
+        if (d->trunc) return -1;
+        if (m0 == 0x17) return 1;
+        d->stored_crc = 0;
+        d->rand = d->nsis == 2 ? (int)get(d, 1) : 0;
+    } else if (d->nsis) return -1;
+    else if (m0 == 0x17) {
         static const uint8_t em[5] = { 0x72, 0x45, 0x38, 0x50, 0x90 };
         for (int i = 0; i < 5; ++i) if (get(d, 8) != em[i] || d->trunc) return -1;
         uint32_t stored = get(d, 32);
         if (d->trunc || stored != d->comb) return -1;
         return 1;
     }
-    if (m0 != 0x31) return -1;
-    static const uint8_t bm[5] = { 0x41, 0x59, 0x26, 0x53, 0x59 };
-    for (int i = 0; i < 5; ++i) if (get(d, 8) != bm[i] || d->trunc) return -1;
-    d->stored_crc = get(d, 32);
-    d->rand = (int)get(d, 1);
+    if (!d->nsis) {
+        if (m0 != 0x31) return -1;
+        static const uint8_t bm[5] = { 0x41, 0x59, 0x26, 0x53, 0x59 };
+        for (int i = 0; i < 5; ++i) if (get(d, 8) != bm[i] || d->trunc) return -1;
+        d->stored_crc = get(d, 32);
+        d->rand = (int)get(d, 1);
+    }
     int32_t optr = (int32_t)get(d, 24);
     if (optr > 10 + 100000 * (int32_t)d->level) return -1;
     /* the used-byte map */
@@ -583,7 +601,7 @@ int bz2x_dec_read(bz2x_dec *d, unsigned char *out, size_t cap, size_t *made)
             int r = output(d, out, cap, &o);
             if (r < 0) { d->state = S_BAD; break; }
             if (r == 0) { *made = o; return BZ2X_MORE; }
-            if (~d->crc != d->stored_crc) { d->state = S_BAD; break; }
+            if (!d->nsis && ~d->crc != d->stored_crc) { d->state = S_BAD; break; }
             d->comb = (d->comb << 1 | d->comb >> 31) ^ ~d->crc;
             d->state = S_BLOCK;
             break;

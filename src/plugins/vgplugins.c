@@ -349,6 +349,12 @@ extern const vg_plugin vg_plugin_ninjadat;
 extern const vg_plugin vg_plugin_rzip;
 extern const vg_plugin vg_plugin_aoecpn;
 /* (end arc-small3) */
+/* arc-installers3 */
+extern const vg_plugin vg_plugin_nsis;
+extern const vg_plugin vg_plugin_qcow2;
+extern const vg_plugin vg_plugin_upx;
+extern const vg_plugin vg_plugin_neolite3;
+/* (end arc-installers3) */
 /* (end archives-1221) */
 const vg_plugin *const vg_plugins[] = {
     &vg_plugin_afs,
@@ -691,6 +697,12 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_rzip,
     &vg_plugin_aoecpn,
     /* (end arc-small3) */
+    /* arc-installers3 */
+    &vg_plugin_nsis,
+    &vg_plugin_qcow2,
+    &vg_plugin_upx,
+    &vg_plugin_neolite3,
+    /* (end arc-installers3) */
     /* (end archives-1221) */
     NULL
 };

@@ -15226,3 +15226,104 @@ TEST(arc_small3_formats_through_the_host) {
         Listed("AOECPN", A, "Alaric 1.scx", 264 + 520, 900);
     }
 }
+
+// ==========================================================================
+// The arc-installers3 plugins through the host (their own tests: test_nsis.c, test_qcow2.c, test_upx.c, test_nrv.c): a
+// non-solid NSIS installer (a zlib header naming a file by SetOutPath and an extract, the file zlib-compressed, a stored
+// one, the CRC), a QCOW2 image (data, unallocated and shared clusters) and a UPX-packed program (an NRV2B stream of
+// literals and a match) are decoded through the host and made again bit for bit by CodedSource; their members are the
+// files, the guest disk and the unpacked program.
+// ==========================================================================
+TEST(arc_installers3_through_the_host) {
+    std::string Text;
+    for (int I = 0; Text.size() < 6000; ++I) Text += "Setup file " + std::to_string(I % 29) + " of the installer\n";
+    const std::vector<uint8_t> T(Text.begin(), Text.end());
+    // ---- NSIS: header (blocks, entries, strings), the file at data offset 0 and a stored one after it
+    {
+        std::vector<uint8_t> S;   // strings: "", "$INSTDIR" (NSIS 2's code 253 + CODE_SHORT 21), "readme.txt"
+        S.push_back(0);
+        const uint32_t SoDir = uint32_t(S.size()); S.push_back(253); S.push_back(0x80 | 21); S.push_back(0x80); S.push_back(0);
+        const uint32_t SoName = uint32_t(S.size()); for (char C : std::string("readme.txt")) S.push_back(uint8_t(C)); S.push_back(0);
+        std::vector<uint8_t> E;
+        const uint32_t Ent[3][7] = { { 11, SoDir, 1, 0, 0, 0, 0 }, { 20, 0, SoName, 0, 0, 0, 0 }, { 1, 0, 0, 0, 0, 0, 0 } };
+        for (auto &En : Ent) for (uint32_t V : En) AiU32(E, V);
+        std::vector<uint8_t> H;
+        const uint32_t HdrN = 4 + 64 + 64, EntAt = HdrN, StrAt = EntAt + uint32_t(E.size()), LangAt = StrAt + uint32_t(S.size());
+        AiU32(H, 0);
+        const uint32_t Bl[8][2] = { { HdrN, 0 }, { HdrN, 0 }, { EntAt, 3 }, { StrAt, 0 }, { LangAt, 0 }, { LangAt, 0 }, { 0, 0 }, { LangAt + 8, 0 } };
+        for (auto &B : Bl) { AiU32(H, B[0]); AiU32(H, B[1]); }
+        H.resize(HdrN, 0);
+        H.insert(H.end(), E.begin(), E.end()); H.insert(H.end(), S.begin(), S.end()); H.resize(H.size() + 8, 0);
+        std::vector<uint8_t> F = AiPe(1500);
+        while (F.size() % 512) F.push_back(0);
+        const auto Hz = AiZlib(H, 1), Fz = AiZlib(T, 1);
+        std::vector<uint8_t> Body;
+        AiU32(Body, 0x80000000u | uint32_t(Hz.size())); Body.insert(Body.end(), Hz.begin(), Hz.end());
+        AiU32(Body, 0x80000000u | uint32_t(Fz.size())); Body.insert(Body.end(), Fz.begin(), Fz.end());
+        AiU32(Body, 100); Body.insert(Body.end(), T.begin(), T.begin() + 100);
+        AiU32(F, 0); AiU32(F, 0xDEADBEEFu); for (char C : std::string("NullsoftInst")) F.push_back(uint8_t(C));
+        AiU32(F, uint32_t(H.size())); AiU32(F, uint32_t(28 + Body.size() + 4));
+        F.insert(F.end(), Body.begin(), Body.end());
+        AiU32(F, uint32_t(crc32(0, F.data(), uInt(F.size()))));
+        NxCoded X = NxRound("NSIS", 1, F);
+        const plugins::Member *M = NxFind(X.Ms, "$INSTDIR/readme.txt"), *Hm = NxFind(X.Ms, "header.bin");
+        CHECK(X.Ok && M && M->size == T.size() && std::memcmp(X.C.data() + M->extents[0].at, T.data(), T.size()) == 0);
+        CHECK(Hm && Hm->size == H.size() && NxFind(X.Ms, "stub.exe"));
+        CHECK(X.R.size() < 1000);
+    }
+    // ---- QCOW2: version 3, 4 KiB clusters; guest cluster 0 data, 1 unallocated, 2 the host cluster of 0
+    {
+        const uint64_t Cs = 4096, Vs = 3 * Cs;
+        std::vector<uint8_t> F(4 * Cs, 0);
+        auto B32 = [&](size_t At, uint32_t V) { for (int I = 0; I < 4; ++I) F[At + size_t(I)] = uint8_t(V >> (8 * (3 - I))); };
+        auto B64 = [&](size_t At, uint64_t V) { for (int I = 0; I < 8; ++I) F[At + size_t(I)] = uint8_t(V >> (8 * (7 - I))); };
+        std::memcpy(F.data(), "QFI\xfb", 4); B32(4, 3); B32(20, 12); B64(24, Vs); B32(36, 1); B64(40, Cs); B64(48, 3 * Cs); B32(56, 1);
+        B32(96, 4); B32(100, 104);
+        B64(Cs, (2 * Cs) | (1ull << 63));
+        B64(2 * Cs, (4 * Cs) | (1ull << 63)); B64(2 * Cs + 16, (4 * Cs) | (1ull << 63));
+        B64(3 * Cs, 0x12345);
+        F.insert(F.end(), T.begin(), T.begin() + Cs);
+        NxCoded X = NxRound("QCOW2", 1, F);
+        const plugins::Member *M = NxFind(X.Ms, "disk.img");
+        CHECK(X.Ok && M && M->size == Vs);
+        if (M) {
+            std::vector<uint8_t> Disk;   // the guest disk from the extents: cluster 0, zeros, cluster 0 again
+            for (auto &E : M->extents) if (E.at + E.n <= X.C.size()) Disk.insert(Disk.end(), X.C.begin() + long(E.at), X.C.begin() + long(E.at + E.n));
+            std::vector<uint8_t> Want(T.begin(), T.begin() + Cs);
+            Want.insert(Want.end(), Cs, 0);
+            Want.insert(Want.end(), T.begin(), T.begin() + Cs);
+            CHECK(Disk == Want);
+        }
+    }
+    // ---- UPX: an NRV2B (32-bit words) stream: 40 literals, a match of 60 bytes 40 back, the END
+    {
+        std::vector<uint8_t> U(T.begin(), T.begin() + 40);
+        for (int K = 0; K < 60; ++K) U.push_back(U[U.size() - 40]);
+        std::vector<uint8_t> St;
+        size_t WAt = 0; uint32_t W = 0; int Wn = 0;
+        auto Bit = [&](unsigned B) {
+            if (Wn == 0) { WAt = St.size(); St.insert(St.end(), 4, 0); W = 0; }
+            W = W << 1 | (B & 1u);
+            if (++Wn == 32) { for (int I = 0; I < 4; ++I) St[WAt + size_t(I)] = uint8_t(W >> (8 * I)); Wn = 0; }
+        };
+        auto Gamma = [&](uint32_t G) { int K = 31; while (!(G >> K)) K--; for (int I = K - 1; I >= 0; --I) { Bit(G >> I); Bit(I == 0); } };
+        for (int K = 0; K < 40; ++K) { Bit(1); St.push_back(U[size_t(K)]); }
+        Bit(0); Gamma((39u >> 8) + 3); St.push_back(39 & 255);     // offset 40: v = 39
+        Bit(0); Bit(0); Gamma(60 - 1 - 2);                          // length 60: m = 59, gamma of m - 2
+        Bit(0); Gamma(0x1000002u); St.push_back(0xff);
+        if (Wn) { W <<= (32 - Wn); for (int I = 0; I < 4; ++I) St[WAt + size_t(I)] = uint8_t(W >> (8 * I)); }
+        std::vector<uint8_t> F = AiPe(0x300);
+        F.resize(0x3e0);
+        for (char C : std::string("UPX!")) F.push_back(uint8_t(C));
+        F.push_back(13); F.push_back(9); F.push_back(2); F.push_back(9);
+        AiU32(F, uint32_t(adler32(adler32(0, nullptr, 0), U.data(), uInt(U.size()))));
+        AiU32(F, uint32_t(adler32(adler32(0, nullptr, 0), St.data(), uInt(St.size()))));
+        AiU32(F, uint32_t(U.size())); AiU32(F, uint32_t(St.size())); AiU32(F, 0x1000);
+        F.push_back(0); F.push_back(0); F.push_back(0); F.push_back(0);
+        F.insert(F.end(), St.begin(), St.end());
+        for (int K = 0; K < 300; ++K) F.push_back(uint8_t(K));
+        NxCoded X = NxRound("UPX", 1, F);
+        const plugins::Member *M = NxFind(X.Ms, "unpacked.bin");
+        CHECK(X.Ok && M && M->size == U.size() && std::memcmp(X.C.data() + M->extents[0].at, U.data(), U.size()) == 0);
+    }
+}

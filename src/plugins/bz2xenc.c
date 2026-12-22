@@ -43,7 +43,8 @@
 #define LESSER_ICOST 0
 #define GREATER_ICOST 15
 #define MAX_LEN 17                    /* the longest code bzip2 1.0.3 and later make (20 before) */
-#define BLOCK_BYTES(nb) ((size_t)(nb) * 17u / 8u + 32768u)   /* the most a block of nb RLE1 bytes writes */
+#define BLOCK_BYTES(nb) ((size_t)(nb) * 20u / 8u + 32768u)   /* the most a block of nb RLE1 bytes writes (20-bit codes:
+                                                                  NSIS's, bz2x_compress_nsis) */
 
 struct bz2x_enc {
     unsigned level_cap;               /* the arrays hold a block of this size */
@@ -67,6 +68,7 @@ struct bz2x_enc {
     int32_t code[NGROUPS][BZ2X_MAX_ALPHA];
     int32_t rfreq[NGROUPS][BZ2X_MAX_ALPHA];
     uint32_t len_pack[BZ2X_MAX_ALPHA][4];
+    int nsis;                         /* NSIS's bzip2 (bz2x_compress_nsis): codes up to 20 bits, its block framing */
 };
 
 bz2x_enc *bz2x_enc_new(void) { return calloc(1, sizeof(bz2x_enc)); }
@@ -328,7 +330,7 @@ static void send_mtf_values(bz2x_enc *e)
             for (int32_t i = gs; i <= ge; i++) e->rfreq[bt][mtfv[i]]++;
             gs = ge + 1;
         }
-        for (int t = 0; t < ngroups; t++) (void)bz2x_code_lengths(e->len[t], e->rfreq[t], alpha, MAX_LEN);   /* 17: always 0 */
+        for (int t = 0; t < ngroups; t++) (void)bz2x_code_lengths(e->len[t], e->rfreq[t], alpha, e->nsis ? 20 : MAX_LEN);   /* always 0 */
     }
     /* the selectors' move-to-front values */
     {
@@ -394,6 +396,15 @@ static void write_block(bz2x_enc *e, uint32_t *crc)
 {
     *crc = ~e->blockcrc;
     int32_t optr = bz2x_sort(e->arr1, e->arr2, e->ftab, e->nblock);
+    if (e->nsis) {
+        /* NSIS: the block's first magic byte alone, no CRC, no randomised bit */
+        bsw(e, 8, 0x31);
+        if (e->nsis == 2) bsw(e, 1, 0);   /* (NSIS 2.0's betas: a randomised bit, never set) */
+        bsw(e, 24, (uint32_t)optr);
+        make_mtf_values(e);
+        send_mtf_values(e);
+        return;
+    }
     static const uint8_t bm[6] = { 0x31, 0x41, 0x59, 0x26, 0x53, 0x59 };
     for (int i = 0; i < 6; i++) bsw(e, 8, bm[i]);
     bs_u32(e, *crc);
@@ -406,6 +417,7 @@ static void write_block(bz2x_enc *e, uint32_t *crc)
 int bz2x_block(bz2x_enc *e, const unsigned char *d, size_t n, unsigned level, const unsigned char **bits, uint64_t *nbits,
                uint32_t *crc)
 {
+    e->nsis = 0;
     if (n == 0 || level < 1 || level > 9) return -1;
     if (ensure_level(e, level) != 0) return -2;
     e->nblockmax = 100000 * (int32_t)level - 19;
@@ -428,13 +440,14 @@ int bz2x_block(bz2x_enc *e, const unsigned char *d, size_t n, unsigned level, co
     return 0;
 }
 
-size_t bz2x_compress(bz2x_enc *e, unsigned char *dst, size_t cap, const unsigned char *src, size_t n, unsigned level)
+static size_t compress_any(bz2x_enc *e, unsigned char *dst, size_t cap, const unsigned char *src, size_t n, unsigned level, int nsis)
 {
     if (level < 1 || level > 9 || ensure_level(e, level) != 0) return SIZE_MAX;
+    e->nsis = nsis;
     e->nblockmax = 100000 * (int32_t)level - 19;
     bs_init(e);
     if (zroom(e, 64) != 0) return SIZE_MAX;
-    bsw(e, 8, 'B'); bsw(e, 8, 'Z'); bsw(e, 8, 'h'); bsw(e, 8, '0' + level);
+    if (!nsis) { bsw(e, 8, 'B'); bsw(e, 8, 'Z'); bsw(e, 8, 'h'); bsw(e, 8, '0' + level); }
     uint32_t comb = 0, crc;
     e->in_ch = 256;
     e->in_len = 0;
@@ -453,10 +466,24 @@ size_t bz2x_compress(bz2x_enc *e, unsigned char *dst, size_t cap, const unsigned
         block_begin(e);
     }
     static const uint8_t em[6] = { 0x17, 0x72, 0x45, 0x38, 0x50, 0x90 };
-    for (int k = 0; k < 6; k++) bsw(e, 8, em[k]);
-    bs_u32(e, comb);
+    if (nsis) bsw(e, 8, em[0]);   /* NSIS: the end magic's first byte alone, no combined CRC */
+    else {
+        for (int k = 0; k < 6; k++) bsw(e, 8, em[k]);
+        bs_u32(e, comb);
+    }
     bs_finish(e);
     if (e->numz > cap) return SIZE_MAX;
     memcpy(dst, e->zb, e->numz);
     return e->numz;
+}
+
+size_t bz2x_compress(bz2x_enc *e, unsigned char *dst, size_t cap, const unsigned char *src, size_t n, unsigned level)
+{
+    return compress_any(e, dst, cap, src, n, level, 0);
+}
+
+size_t bz2x_compress_nsis(bz2x_enc *e, unsigned char *dst, size_t cap, const unsigned char *src, size_t n, unsigned level,
+                          int randbit)
+{
+    return compress_any(e, dst, cap, src, n, level, randbit ? 2 : 1);
 }
