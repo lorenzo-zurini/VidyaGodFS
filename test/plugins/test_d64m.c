@@ -17,6 +17,13 @@ static void round_trip(const char *label, const ptest_buf *s, size_t dn, size_t 
     if (!ok) { fprintf(stderr, "  %s: does not decode\n", label); free(out); free(back); return; }
     CHECK(d64m_encode(D, dn, rec, rn, back, s->n) == 0 && memcmp(back, s->p, s->n) == 0);
     if (max_rec) CHECK(rn <= max_rec);
+    if (max_rec && rec[rn - 1] == 0) {   /* (no corrections: one past the last token must be refused) */
+        unsigned char *r4 = malloc(rn + 4);
+        memcpy(r4, rec, rn);
+        r4[rn - 1] = 1; r4[rn] = 0xff; r4[rn + 1] = 0xff; r4[rn + 2] = 0x7f; r4[rn + 3] = 0;
+        CHECK(d64m_encode(D, dn, r4, rn + 4, back, s->n) != 0);
+        free(r4);
+    }
     fprintf(stderr, "  %s: stream %zu, record %zu\n", label, s->n, rn);
     /* refusals: a stream one byte longer or shorter, other bytes under a match, damaged records */
     CHECK(d64m_encode(D, dn, rec, rn, back, s->n + 1) != 0);
@@ -79,11 +86,24 @@ int main(void)
         else if (i < 81000) D[i] = D[i - 65000];
         else D[i] = (unsigned char)ps_rnd();
     }
+    /* decisions planted in the noise: equal matches at p and p + 1 ("abc" and "bcd" seen before "abcd": the match is
+     * taken); 3-byte matches exactly 16384 back (a literal) and 16383 back (taken) */
+    for (size_t k = 0; k < 20; ++k) {
+        size_t at = 13000 + 600 * k;
+        memcpy(D + at, "\x01\x02\x03", 3); memcpy(D + at + 100, "\x02\x03\x04", 3); memcpy(D + at + 200, "\x01\x02\x03\x04", 4);
+        D[at + 3] ^= 0x55; D[at + 103] ^= 0x55; D[at + 204] = (unsigned char)(D[at + 3] ^ 0xaa);
+    }
+    for (size_t k = 0; k < 10; ++k) {
+        size_t at = 30000 + 900 * k, back = k % 2 ? 16383 : 16384;
+        memcpy(D + at, D + at - back, 3);
+        D[at + 3] = (unsigned char)(D[at - back + 3] ^ 0x77);
+        D[at - 1] = (unsigned char)(D[at - back - 1] ^ 0x33);
+    }
     pcodes LF, DF;
     p_fixed(&LF, &DF);
     /* 1. the model's own tokens in one fixed block: no corrections */
     {
-        size_t n = 12000;
+        size_t n = 40000;
         ptok *t = malloc(sizeof *t * n);
         size_t nt = model_tokens(t, n);
         ptest_buf s = { 0 };
@@ -111,6 +131,7 @@ int main(void)
         t[nt].lit = -2; t[nt].len = 24; t[nt].dist = 24; nt++; p += 24;       /* a short match by 285 */
         t[nt].lit = -1; t[nt].len = 10; t[nt].dist = 24; nt++; p += 10;       /* shorter than the longest */
         t[nt].lit = -1; t[nt].len = 24; t[nt].dist = 48; nt++; p += 24;       /* farther than the nearest */
+        t[nt].lit = -1; t[nt].len = 258; t[nt].dist = 24; nt++; p += 258;     /* 258: code 284, not 285 */
         while (p < 9000) { t[nt].lit = D[p]; nt++; p++; }
         p_tokens(&w, &LD, &DD, t, nt);
         /* stored: 3000 bytes */
