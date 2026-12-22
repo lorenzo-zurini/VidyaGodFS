@@ -35,6 +35,7 @@
 #include "scicomp.h" // (arc-codecs: SCIVOL streams)
 #include "mslz.h"    // (arc-codecs2: SZDD and WinHelp streams)
 #include "re2lz.h"   // (arc-codecs2: Resident Evil 2 streams)
+#include "lzfsex.h"  // (arc-codecs2: Apple asset catalogs)
 #include "relzw.h"   // (REPAK)
 #include "sha256.h"
 #include "idea.h"   // (MOLEBOX: test packages encrypted as MoleBox does)
@@ -13912,7 +13913,7 @@ TEST(arc_small2_through_the_host) {
 // InstallShield's setup.boot listed as its SZDD files; a Windows Help file (a compressed |TOPIC block with its records'
 // heads held out, a compressed |Phrases, a stored bitmap) decoded and made again; an Interstate '76 .zfs with an LZO1Y
 // file made again by ZFS 2; a Resident Evil 2 .adt stream (written by re2lz from a hand-made record) and an offset table
-// of such streams made again by RE2ADT and RE2BIN 2.
+// of such streams made again by RE2ADT and RE2BIN 2; an Apple asset catalog's LZFSE rendition made again by ASSETCAR.
 // ==========================================================================
 TEST(arc_codecs2_through_the_host) {
     std::string Text;
@@ -14056,5 +14057,43 @@ TEST(arc_codecs2_through_the_host) {
         const plugins::Member *M = NxFind(Y.Ms, "0005.bin");
         CHECK(Y.Ok && Y.Ms.size() == 2 && M && M->size == 2500 && M->extents.size() == 1);
         if (Y.Ok && M && M->extents.size() == 1) CHECK(std::memcmp(Y.C.data() + M->extents[0].at, T.data() + 4000, 2500) == 0);
+    }
+    // ---- ASSETCAR: a BOM store of one rendition, two LZFSE chunks
+    {
+        auto BE = [](std::vector<uint8_t> &B, uint32_t V) { for (int I = 3; I >= 0; --I) B.push_back(uint8_t(V >> (8 * I))); };
+        auto PBE = [](std::vector<uint8_t> &B, size_t At, uint32_t V) { for (int I = 0; I < 4; ++I) B[At + I] = uint8_t(V >> (8 * (3 - I))); };
+        std::vector<uint8_t> R = { 'I', 'S', 'T', 'C' };
+        U32(R, 1); U32(R, 0); U32(R, 64); U32(R, 47); U32(R, 100);
+        R.insert(R.end(), { 'B', 'G', 'R', 'A' }); U32(R, 1); U32(R, 0); U16(R, 10); U16(R, 0);
+        const std::string Nm = "Icon_128x128.png";
+        std::vector<uint8_t> Name(128, 0); std::memcpy(Name.data(), Nm.data(), Nm.size());
+        R.insert(R.end(), Name.begin(), Name.end());
+        U32(R, 0); U32(R, 0); U32(R, 0); U32(R, 0);
+        size_t Pay = R.size();
+        R.insert(R.end(), { 'M', 'L', 'E', 'C' }); U32(R, 1); U32(R, 4); U32(R, 2);
+        for (int J = 0; J < 2; ++J) {
+            std::vector<uint8_t> S(12000);
+            S.resize(lzfsex_encode(T.data() + 6000 * J, 6000, S.data(), S.size()));
+            R.insert(R.end(), { 'K', 'C', 'B', 'C' }); U32(R, 0); U32(R, 0); U32(R, 16); U32(R, uint32_t(S.size()));
+            R.insert(R.end(), S.begin(), S.end());
+        }
+        P32(R, 180, uint32_t(R.size() - Pay));
+        std::vector<uint8_t> A = { 'B', 'O', 'M', 'S', 't', 'o', 'r', 'e' };
+        BE(A, 1); BE(A, 4); for (int I = 0; I < 4; ++I) BE(A, 0);
+        A.resize(512, 0);
+        uint32_t Addr[4], Len[4];
+        Addr[1] = uint32_t(A.size()); A.insert(A.end(), { 't', 'r', 'e', 'e' }); BE(A, 1); BE(A, 3); BE(A, 4096); BE(A, 1); A.push_back(0); Len[1] = uint32_t(A.size()) - Addr[1];
+        Addr[2] = uint32_t(A.size()); A.insert(A.end(), R.begin(), R.end()); Len[2] = uint32_t(R.size());
+        Addr[3] = uint32_t(A.size()); A.push_back(0); A.push_back(1); A.push_back(0); A.push_back(1); BE(A, 0); BE(A, 0); BE(A, 2); BE(A, 1); Len[3] = uint32_t(A.size()) - Addr[3];
+        uint32_t Vo = uint32_t(A.size());
+        BE(A, 1); BE(A, 1); A.push_back(10); for (char C : std::string("RENDITIONS")) A.push_back(uint8_t(C));
+        uint32_t Io = uint32_t(A.size());
+        BE(A, 4); BE(A, 0); BE(A, 0); for (int K = 1; K < 4; ++K) { BE(A, Addr[K]); BE(A, Len[K]); }
+        PBE(A, 16, Io); PBE(A, 20, uint32_t(A.size()) - Io); PBE(A, 24, Vo); PBE(A, 28, Io - Vo);
+        NxCoded X = NxRound("ASSETCAR", 1, A);
+        const plugins::Member *M = NxFind(X.Ms, Nm);
+        CHECK(X.Ok && X.Ms.size() == 1 && M && M->size == 12000 && M->extents.size() == 1);
+        if (X.Ok && M && M->extents.size() == 1) CHECK(std::memcmp(X.C.data() + M->extents[0].at, T.data(), 12000) == 0);
+        CHECK(X.R.size() < A.size() - 5000);
     }
 }
