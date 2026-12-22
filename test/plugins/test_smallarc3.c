@@ -41,6 +41,7 @@ static int refused(ptest_buf *a)
     ptest_mem m;
     vg_reader r = ptest_reader(&m, a->p, a->n);
     listing l;
+    memset(&l, 0, sizeof l);   /* (do_list does not run when recognise says yes) */
     char err[256];
     int no = !P->recognise(&r) && do_list(a->p, a->n, &l, err) == VG_ERR;
     free_listing(&l);
@@ -121,9 +122,12 @@ static void case_pstrp(void)
     const uint32_t keep = (uint32_t)(e1[32 + 4] << 24 | e1[32 + 5] << 16 | e1[32 + 6] << 8 | e1[32 + 7]);
     pbe32(e1 + 36, keep - 16);
     CHECK(refused(&a));
-    pbe32(e1 + 36, 64);                               /* (a file inside the table) */
-    CHECK(refused(&a));
     pbe32(e1 + 36, keep);
+    unsigned char *e3 = a.p + 64 + 3 * 64;           /* (the empty file inside the table: overlapping no file) */
+    const uint32_t keep3 = (uint32_t)(e3[36] << 24 | e3[37] << 16 | e3[38] << 8 | e3[39]);
+    pbe32(e3 + 36, 64 + 3 * 64 + 8);
+    CHECK(refused(&a));
+    pbe32(e3 + 36, keep3);
     e1[20] = 'x';                                     /* (bytes after a name's NUL) */
     CHECK(refused(&a));
     e1[20] = 0;
@@ -138,6 +142,10 @@ static void case_pstrp(void)
     damage("trp3", &b, 200);
     pbe32(b.p + 4, 2);                                /* (version 2's header is 64 bytes: the table would start in the SHA-1) */
     CHECK(refused(&b));
+    pbe32(b.p + 4, 4);                                /* (a version after 3) */
+    CHECK(refused(&b));
+    pbe32(b.p + 4, 3);
+    listed("trp3 again", &b, 3);
     free(b.p);
 }
 
