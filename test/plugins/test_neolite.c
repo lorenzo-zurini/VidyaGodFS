@@ -10,6 +10,7 @@
  * Extra arguments are real packed programs: each is decoded and made again bit for bit.
  */
 #include "ppe.h"
+#include "pd64.h"
 #include "segrec.h"
 
 static const vg_plugin *P;
@@ -221,7 +222,10 @@ static void real(const char *path)
     if (ps_round_trip(P, path, a, n, &c, &r, 40)) {
         listing l; char err[256] = "";
         CHECK(ps_list(P, a, n, &l, err) == VG_OK && l.order_ok);
-        fprintf(stderr, "%s: %zu bytes, %zu members, content %zu, record %zu (%.2f%%):", path, n, l.n, c.n, r.n, 100.0 * (double)r.n / (double)n);
+        unsigned cnt[8];
+        CHECK(kinds(&r, cnt) && cnt[SR_KEEP] == 0 && cnt[SR_RAW] <= 3);
+        fprintf(stderr, "%s: %zu bytes, %zu members, content %zu, record %zu (%.2f%%), segments raw %u stored %u kept %u coded %u+%u:", path, n, l.n, c.n, r.n,
+                100.0 * (double)r.n / (double)n, cnt[SR_RAW], cnt[SR_STORED], cnt[SR_KEEP], cnt[SR_CODED], cnt[SR_CODED + 1]);
         for (size_t i = 0; i < l.n; ++i) fprintf(stderr, " %s %llu", l.m[i].path, (unsigned long long)l.m[i].size);
         fprintf(stderr, "\n");
         ps_free_listing(&l);
@@ -230,12 +234,140 @@ static void real(const char *path)
     free(a);
 }
 
+/* ---- version 2: NeoLite 2.x ------------------------------------------------------------------------------------ */
+
+/* a NeoLite 2 program: sections .text (raw pointer 0, as NeoLite leaves it), .rsrc, .neolit (the stub); the overlay:
+ * header, table, blob 0 (a stored block and an LZ block), blob 1 (an LZ block), two Deflate64 sections, 2 bytes after */
+static void make2(ptest_buf *a, const unsigned char *s0, size_t n0, const unsigned char *s1, size_t n1, int damage)
+{
+    memset(a, 0, sizeof *a);
+    const char *names[3] = { ".text", ".rsrc", ".neolit" };
+    b_u8(a, 'M'); b_u8(a, 'Z'); b_zeros(a, 58); b_u32(a, 64);
+    b_put(a, "PE\0\0", 4);
+    b_u16(a, 0x14c); b_u16(a, 3); b_u32(a, 0); b_u32(a, 0); b_u32(a, 0); b_u16(a, 224); b_u16(a, 0x10f);
+    b_u16(a, 0x10b); b_zeros(a, 90); b_u32(a, 16); b_zeros(a, 128);
+    for (int i = 0; i < 3; ++i) {
+        char nm[8] = { 0 }; memcpy(nm, names[i], strlen(names[i])); b_put(a, nm, 8);
+        if (i == 0) { b_u32(a, 0x20000); b_u32(a, 0x1000); b_u32(a, 0x20000); b_u32(a, 0); }
+        else if (i == 1) { b_u32(a, 0x200); b_u32(a, 0x21000); b_u32(a, 0x200); b_u32(a, 0x400); }
+        else { b_u32(a, 0x3000); b_u32(a, 0x22000); b_u32(a, 0x300); b_u32(a, 0x600); }
+        b_zeros(a, 16);
+    }
+    b_zeros(a, 0x400 - a->n);
+    for (int k = 0; k < 0x200; ++k) b_u8(a, (unsigned)(k * 7));            /* .rsrc */
+    for (int k = 0; k < 0x300; ++k) b_u8(a, (unsigned)"stub"[k % 4] ^ 0x5a);   /* .neolit */
+    /* blobs */
+    unsigned char *bl0 = ps_bytes(1500, 0), *bl1 = ps_bytes(700, 0);
+    ptest_buf B0 = { 0 }, B1 = { 0 }, L = { 0 };
+    pnlz *z = calloc(1, sizeof *z);
+    /* blob 0: 100 stored bytes, then an LZ block of the rest (literals and a match) */
+    b_u16(&B0, 99); b_put(&B0, bl0, 100);
+    z->b = &L;
+    pn_nib(z, 15); pn_bit(z, 1); pn_bit(z, 0); pn_byte(z, 255); pn_lits(z, bl0 + 100, 280);
+    memcpy(bl0 + 380, bl0 + 100, 20);
+    pn_nib(z, 15); pn_bit(z, 0); pn_nib(z, 7); pn_bit(z, 0); pn_byte(z, pn_idx(z, 0)); pn_match_done(z, 20);
+    pn_nib(z, 15); pn_bit(z, 1); pn_bit(z, 0); pn_byte(z, 255); pn_lits(z, bl0 + 400, 280);
+    pn_nib(z, 15); pn_bit(z, 1); pn_bit(z, 0); pn_byte(z, 255); pn_lits(z, bl0 + 680, 280);
+    pn_nib(z, 15); pn_bit(z, 1); pn_bit(z, 0); pn_byte(z, 255); pn_lits(z, bl0 + 960, 280);
+    pn_nib(z, 15); pn_bit(z, 1); pn_bit(z, 0); pn_byte(z, 260 - 25); pn_lits(z, bl0 + 1240, 260);
+    pn_end(z);
+    b_u16(&B0, 0x8000 | (unsigned)(L.n + 3)); b_put(&B0, L.p, L.n); b_put(&B0, "abc", 3);   /* (3 bytes after its stream) */
+    free(L.p); memset(&L, 0, sizeof L); memset(z, 0, sizeof *z); z->b = &L;
+    pn_nib(z, 15); pn_bit(z, 1); pn_bit(z, 0); pn_byte(z, 255); pn_lits(z, bl1, 280);
+    pn_nib(z, 15); pn_bit(z, 1); pn_bit(z, 0); pn_byte(z, 255); pn_lits(z, bl1 + 280, 280);
+    pn_nib(z, 14); pn_nib(z, 15); pn_lits(z, bl1 + 560, 24);
+    memcpy(bl1 + 584, bl1 + 3, 116);
+    pn_nib(z, 15); pn_bit(z, 1); pn_bit(z, 1); pn_byte(z, 116 - 29); pn_bit(z, 0); pn_byte(z, pn_idx(z, 3)); pn_match_done(z, 116);
+    pn_end(z);
+    if (damage == 1) L.p[0] ^= 0x0f;   /* (the first opcode changed: the blob no longer decodes as it should) */
+    b_u16(&B1, 0x8000 | (unsigned)L.n); b_put(&B1, L.p, L.n);
+    /* sections: Deflate64 fixed blocks */
+    ptest_buf S0 = { 0 }, S1 = { 0 };
+    pcodes LC, DC; p_fixed(&LC, &DC);
+    ptok *t = malloc(sizeof *t * (n0 + n1 + 10));
+    size_t nt = 0;
+    for (size_t k = 0; k < n0; ++k) { t[nt].lit = s0[k]; nt++; }
+    pbw w = { &S0, 0, 0 }; pbw_put(&w, 1, 1); pbw_put(&w, 1, 2); p_tokens(&w, &LC, &DC, t, nt); pbw_align(&w, 0);
+    nt = 0;
+    for (size_t k = 0; k < 10; ++k) { t[nt].lit = s1[k]; nt++; }
+    t[nt].lit = -1; t[nt].len = (int)n1 - 10; t[nt].dist = 10; nt++;
+    pbw w1 = { &S1, 0, 0 }; pbw_put(&w1, 1, 1); pbw_put(&w1, 1, 2); p_tokens(&w1, &LC, &DC, t, nt); pbw_align(&w1, 0);
+    /* the overlay */
+    b_u32(a, 0x04181996u); b_u32(a, 0x5000); b_u32(a, 0x1970); b_u32(a, damage == 3 ? 1400 : 1500);   /* (3: blocks past it) */ b_u32(a, 0x3000); b_u32(a, 700); b_u32(a, 0);
+    b_u32(a, 2); b_zeros(a, 0x54 - 32);
+    b_u32(a, 0); b_u32(a, 0x60000020); b_u32(a, (uint32_t)n0); b_u32(a, (uint32_t)S0.n);
+    b_u32(a, 1); b_u32(a, 0x40000040); b_u32(a, (uint32_t)n1); b_u32(a, (uint32_t)S1.n + (damage == 2 ? 1 : 0));
+    b_put(a, B0.p, B0.n); b_put(a, B1.p, B1.n); b_put(a, S0.p, S0.n); b_put(a, S1.p, S1.n);
+    b_u8(a, 0xee); b_u8(a, 0x11);
+    free(t); free(B0.p); free(B1.p); free(L.p); free(S0.p); free(S1.p); free(z); free(bl0); free(bl1);
+}
+
+static void case_v2(void)
+{
+    const vg_plugin *P2 = vg_plugin_find("NEOLITE", 2);
+    CHECK(P2 != NULL && P2 != P);
+    if (!P2) return;
+    unsigned char *s0 = ps_bytes(5000, 0), *s1 = malloc(3000);
+    for (int k = 0; k < 3000; ++k) s1[k] = (unsigned char)"0123456789"[k % 10];
+    ptest_buf a, c, r;
+    make2(&a, s0, 5000, s1, 3000, 0);
+    CHECK(ps_recognise(P2, a.p, a.n) == 1 && ps_recognise(P, a.p, a.n) == 0);
+    if (ps_round_trip(P2, "NeoLite 2", a.p, a.n, &c, &r, 80)) {
+        listing l; char err[256] = "";
+        CHECK(ps_list(P2, a.p, a.n, &l, err) == VG_OK && l.order_ok && l.n == 5);
+        CHECK(ps_member_is(&l, "section0.text", c.p, s0, 5000) && ps_member_is(&l, "section1.rsrc", c.p, s1, 3000));
+        const lmember *m = ps_find(&l, "stub.stage2.0.bin");
+        CHECK(m && m->size == 1500 && ps_find(&l, "stub.stage2.1.bin") && ps_find(&l, "stub.stage2.1.bin")->size == 700);
+        CHECK(ps_find(&l, "stub.exe") && ps_find(&l, "stub.exe")->size == 0x900);
+        unsigned cnt[8];
+        CHECK(kinds(&r, cnt) && cnt[SR_KEEP] == 0 && cnt[SR_CODED] == 2 && cnt[SR_CODED + 1] == 2 && cnt[SR_RAW] == 2);
+        fprintf(stderr, "NeoLite 2: %zu bytes, content %zu, record %zu\n", a.n, c.n, r.n);
+        ps_hostile_record(P2, &c, &r, a.n, r.n, 200);
+        /* version 1 cannot open version 2's record; version 2 still reads version 1's files and records */
+        ptest_mem cm, rm; vg_reader cr = ptest_reader(&cm, c.p, c.n), rr = ptest_reader(&rm, r.p, r.n);
+        char e2[256];
+        CHECK(P->encoded_size(&cr, &rr, e2, sizeof e2) == UINT64_MAX);
+        ps_free_listing(&l);
+        free(c.p); free(r.p);
+    }
+    ps_hostile_container(P2, a.p, a.n, a.n, 300);
+    free(a.p);
+    /* a blob that does not decode is kept raw and not listed; a section whose coded size is one more than its stream:
+     * its stream does not end there, so it is kept raw too */
+    for (int dmg = 1; dmg <= 3; ++dmg) {
+        make2(&a, s0, 5000, s1, 3000, dmg);
+        char err[256] = "";
+        listing l;
+        if (dmg != 2) { CHECK(ps_list(P2, a.p, a.n, &l, err) == VG_ERR); }
+        else {
+            CHECK(ps_list(P2, a.p, a.n, &l, err) == VG_OK && l.n == 4 && !ps_find(&l, "section1.rsrc"));
+            ps_free_listing(&l);
+            CHECK(ps_round_trip(P2, "NeoLite 2, a section kept raw", a.p, a.n, &c, &r, 20));
+            free(c.p); free(r.p);
+        }
+        free(a.p);
+    }
+    /* a version 1 file through version 2: the same record as version 1's */
+    {
+        unsigned char *text = ps_bytes(30000, 0), *rel = ps_bytes(700, 0);
+        sec S[2] = { { text, 30000, 0 }, { text + 9, 4000, 1 } };
+        make(&a, S, 2, rel, 700, 0, 0x04181996u, 1);
+        ptest_buf c1, r1, c2, r2;
+        char err[256];
+        CHECK(ps_decode(P, a.p, a.n, &c1, &r1, err) == VG_OK && ps_round_trip(P2, "version 1 through version 2", a.p, a.n, &c2, &r2, 20));
+        CHECK(r1.n == r2.n && memcmp(r1.p, r2.p, r1.n) == 0 && c1.n == c2.n);
+        free(c1.p); free(r1.p); free(c2.p); free(r2.p); free(a.p); free(text); free(rel);
+    }
+    free(s0); free(s1);
+}
+
 int main(int argc, char **argv)
 {
     P = vg_plugin_find("NEOLITE", 1);
     CHECK(P != NULL);
     if (!P) return PTEST_DONE();
-    if (argc == 1) cases();
+    if (argc == 1) { cases(); case_v2(); }
+    if (argc > 1) { P = vg_plugin_find("NEOLITE", 2); CHECK(P != NULL); if (!P) return PTEST_DONE(); }
     for (int i = 1; i < argc; ++i) real(argv[i]);
     return PTEST_DONE();
 }

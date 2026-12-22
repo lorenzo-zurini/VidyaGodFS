@@ -278,7 +278,71 @@ static int read_bink(const vg_reader *c, const peh_info *pi, pa *p)
     return add(p, "stub.exe", 8, 0, pi->end);
 }
 
-static int read_pa(const vg_reader *c, pa *p)
+/* ---- (version 2) a program in an RT_RCDATA resource, to the end of its section (AMD's amdcpusetup.exe: a small stub,
+ * "SIGNSTUB.EXE", whose resource 101 begins a whole program that runs on to the resource section's end; the resource's
+ * own size field says 32) ---- */
+
+static uint64_t rva_file(const peh_info *pi, uint32_t rva, const peh_section **in)
+{
+    for (uint32_t i = 0; i < pi->nsec; ++i) {
+        const peh_section *q = &pi->sec[i];
+        if (rva >= q->va && rva - q->va < q->raw_n) { *in = q; return (uint64_t)q->raw_at + (rva - q->va); }
+    }
+    return UINT64_MAX;
+}
+
+static int read_rcprog(const vg_reader *c, const peh_info *pi, pa *p)
+{
+    unsigned char h[64], o[4];
+    if (peh_rd(c, 0, h, 64) != VG_OK) return VG_ERR;
+    uint64_t pe = peh_le32(h + 60);
+    if (peh_rd(c, pe + 24, o, 2) != VG_OK) return VG_ERR;
+    size_t dd = peh_le16(o) == 0x10b ? 96 : 112;
+    unsigned char t[8];
+    if (peh_rd(c, pe + 24 + dd + 16, t, 8) != VG_OK) return VG_ERR;
+    uint32_t rva = peh_le32(t);
+    const peh_section *rs = NULL;
+    uint64_t base = rva ? rva_file(pi, rva, &rs) : UINT64_MAX;
+    if (base == UINT64_MAX) return VG_ERR;
+    uint64_t lim = (uint64_t)rs->raw_at + rs->raw_n;
+    unsigned char d[16];
+    if (peh_rd(c, base, d, 16) != VG_OK) return VG_ERR;
+    uint32_t nt = peh_le16(d + 12) + peh_le16(d + 14);
+    for (uint32_t i = 0; i < nt && i < 64; ++i) {
+        unsigned char e[8];
+        if (peh_rd(c, base + 16 + 8ull * i, e, 8) != VG_OK) return VG_ERR;
+        if (peh_le32(e) != 10 || !(peh_le32(e + 4) & 0x80000000u)) continue;
+        uint64_t d1 = base + (peh_le32(e + 4) & 0x7fffffffu);
+        if (peh_rd(c, d1, d, 16) != VG_OK) return VG_ERR;
+        uint32_t nn = peh_le16(d + 12) + peh_le16(d + 14);
+        for (uint32_t k = 0; k < nn && k < 64; ++k) {
+            unsigned char f[8], g[8], de[16];
+            if (peh_rd(c, d1 + 16 + 8ull * k, f, 8) != VG_OK || !(peh_le32(f + 4) & 0x80000000u)) continue;
+            uint64_t d2 = base + (peh_le32(f + 4) & 0x7fffffffu);
+            if (peh_rd(c, d2 + 16, g, 8) != VG_OK || (peh_le32(g + 4) & 0x80000000u)) continue;
+            if (peh_rd(c, base + peh_le32(g + 4), de, 16) != VG_OK) continue;
+            const peh_section *q = NULL;
+            uint64_t at = rva_file(pi, peh_le32(de), &q);
+            unsigned char mz[2];
+            if (at == UINT64_MAX || q != rs || peh_rd(c, at, mz, 2) != VG_OK || mz[0] != 'M' || mz[1] != 'Z') continue;
+            uint64_t n;
+            /* the program's own sections must end inside the section; it then runs to the section's end */
+            offr oo = { c, at };
+            vg_reader r = { &oo, lim - at, offr_read };
+            peh_info *ip = malloc(sizeof *ip);
+            if (!ip) return VG_ERR;
+            int ok = peh_read(&r, ip) == VG_OK && ip->end < lim - at;
+            free(ip);
+            if (!ok) continue;
+            n = lim - at;
+            if (add(p, "program.exe", 11, at, n) != VG_OK) return VG_ERR;
+            return add(p, "stub.exe", 8, 0, at);
+        }
+    }
+    return VG_ERR;
+}
+
+static int read_pa_v(const vg_reader *c, pa *p, int v2)
 {
     memset(p, 0, sizeof *p);
     peh_info *pi = malloc(sizeof *pi);
@@ -293,11 +357,15 @@ static int read_pa(const vg_reader *c, pa *p)
     pa_free(p);
     if (read_net(c, pi, p) == VG_OK) { rc = VG_OK; goto done; }
     pa_free(p);
+    if (v2 && read_rcprog(c, pi, p) == VG_OK) { rc = VG_OK; goto done; }
+    pa_free(p);
 done:
     free(pi);
     if (rc == VG_OK) pa_fix(p);
     return rc;
 }
+
+static int read_pa(const vg_reader *c, pa *p) { return read_pa_v(c, p, 0); }
 
 static int peappend_recognise(const vg_reader *c)
 {
@@ -321,5 +389,32 @@ const vg_plugin vg_plugin_peappend = {
     "Windows program carrying whole files: a .NET single-file bundle's files, Unreal Engine 3's redistributable parts, an "
     "appended Bink video or RIFF file, the program PopCap's DRM wraps; the program and each file as ranges of the file",
     peappend_recognise, peappend_list, NULL, NULL, NULL, NULL, NULL,
+    0, NULL, NULL, NULL, NULL   /* no side inputs */
+};
+
+/* VERSION 2 lists as version 1, and a program in an RT_RCDATA resource that runs to the end of its section (the outer
+ * stub's resource size need not say so): members "program.exe" (from the resource's data to the section's end) and
+ * "stub.exe" (bytes 0 to it). Layout PEAPPEND/1 still names the listing's rules; version 2 adds only this kind. */
+static int peappend2_recognise(const vg_reader *c)
+{
+    pa p;
+    if (read_pa_v(c, &p, 1) != VG_OK) return 0;
+    pa_free(&p);
+    return 1;
+}
+static int peappend2_list(const vg_reader *c, vg_member_fn fn, void *user, char *err, size_t errlen)
+{
+    pa p;
+    if (read_pa_v(c, &p, 1) != VG_OK) { seterr(err, errlen, WHO ": not a program carrying whole files"); return VG_ERR; }
+    int rc = vgarc_emit(p.e, p.n, 0, VG_IN_CONTAINER, WHO, fn, user, err, errlen);
+    pa_free(&p);
+    return rc;
+}
+
+const vg_plugin vg_plugin_peappend2 = {
+    VG_PLUGIN_ABI, "PEAPPEND", 2,
+    "Windows program carrying whole files: as version 1, and a whole program in an RCDATA resource running to its "
+    "section's end (AMD's amdcpusetup.exe); the program and each file as ranges of the file",
+    peappend2_recognise, peappend2_list, NULL, NULL, NULL, NULL, NULL,
     0, NULL, NULL, NULL, NULL   /* no side inputs */
 };
