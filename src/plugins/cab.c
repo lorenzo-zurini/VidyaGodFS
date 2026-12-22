@@ -71,8 +71,8 @@
  * the first that no file has), as arcnames.h names duplicates; a file and a folder of one path are still refused.
  *
  * VERSION 8 lists and decodes one cabinet as version 7 does (the same members and content; the same record, layout CAB/6,
- * unless a folder is made by a compressor started anew: below), and also a whole cabinet SET JOINED in one container: its cabinets back to back in their order (NAM's
- * Internet Explorer 4 IE4_1.CAB .. IE4_5.CAB, as the host joins them). The set is found from byte 0: a cabinet that names
+ * unless a folder is made by a compressor started anew: below), and also a whole cabinet SET JOINED in one container:
+ * its cabinets back to back in their order (NAM's Internet Explorer 4 IE4_1.CAB .. IE4_5.CAB, as the host joins them). The set is found from byte 0: a cabinet that names
  * a next one (flag 2) is followed, at its cbCabinet, by the next when that one begins there with MSCF, format 1.x, the
  * same setID and the next iCabinet; a cabinet not followed so runs to the container's end (bytes after its cbCabinet are
  * its own, as for one cabinet). Two cabinets or more are read as ONE: a folder continued from one cabinet into the next
@@ -97,9 +97,9 @@
  * 8). The encoder starts its chain at the last such folder at or before the one it is asked for.
  * A cabinet whose record needs neither a set's parts nor method 7 gets version 7's record (layout CAB/6) byte for byte.
  * RECORD LAYOUT CAB/8 (a set, or a folder of method 7; index magic VGCABIX3, record magic VGCABRC3 for a set and
- * VGCABRC2 for one cabinet): version 7's record, its blocks the set's (a split
- * frame one block; its cbData both payloads, up to 2 x 65535; its size, checksum and reserve fields the first CFDATA's),
- * and after each folder's coff, nblocks and usize its PARTS: their number P (at least 1), then for parts 1..P-1 where the
+ * VGCABRC2 for one cabinet): version 7's record; for a set, its blocks the set's (a split frame one block; its cbData
+ * both payloads, up to 2 x 65535; its size, checksum and reserve fields the first CFDATA's), and after each folder's
+ * coff, nblocks and usize its PARTS: their number P (at least 1), then for parts 1..P-1 where the
  * part's first CFDATA is, the block it begins with, and whether that block is a split frame (its first CFDATA ends the
  * part before); a split frame then gives its first CFDATA's payload size, its second CFDATA's checksum mode (and the
  * checksum when stored) and reserve (unless the folder's reserves are all zero). A folder of a set may hold more than
