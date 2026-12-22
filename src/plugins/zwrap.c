@@ -71,6 +71,19 @@
  *   0x8000, at least one section, each one's stream inflating to its stated size exactly to its end, the last at the
  *   file's end. Bounds: at most 4096 sections.
  *
+ * arc-small3-c (12-22):
+ *
+ * PS3QRC: the PS3 system software's QRC resources (dev_flash vsh/resource/qgl, every .qrc; most are "QRCC", a size and one
+ *   zlib stream of a QRCF file, which ZLIBWRAP opens): "QRCF", version 0x110, then big-endian pairs of offset and size:
+ *   the TREE, the NAMES, the TAGS (NUL-terminated strings: "qrc", "file-table", "file", "src", "id", "size"), two empty
+ *   pairs and the DATA. The tree is nodes back to back: a tag, the attribute count A, parent, previous, next, first and
+ *   last child (32-bit each), then A attributes of a tag, a type and two values. A "file" node's "src" (type 6) is its
+ *   bytes' offset in the data and their size; its "id" (type 7) the offset in the names of a 32-bit word and the name;
+ *   a "size" (type 1) says the bytes are a zlib stream of that many decoded bytes (icontex.qrc: DDS textures), else they
+ *   are stored. Members: the ids, in the data's order. Everything else RAW (the padding between files too), stored files
+ *   STORED, zlib ones coded (kind 3). Recognised: the magic and version, every area inside the file, the tree walking
+ *   exactly to its size, every file node with a src and an id, the files inside the data, none overlapping.
+ *
  * SEGMENTS (segrec.h): the bytes no member owns (heads, directories, gaps) RAW; a stored member STORED; a compressed
  * member one coded segment: kind 3 (a zlib stream: record its 2 header bytes, a varint of its deflate bytes, then the unit
  * over the rest of the segment: the deflate stream, then its Adler-32 and whatever follows as the unit's tail) or kind 4
@@ -257,6 +270,7 @@ static const sr_plugin SP_SOVL = { "sovl", { 'V', 'G', 'S', 'O', 'V', 'L', '0', 
 static const sr_plugin SP_ZIPLOC = { "ziploc", { 'V', 'G', 'Z', 'I', 'P', 'L', 'O', '1' }, 2, gen, g_new, g_free, g_check };
 static const sr_plugin SP_RZIP = { "rzip", { 'V', 'G', 'R', 'Z', 'I', 'P', '0', '1' }, 2, gen, g_new, g_free, g_check };
 static const sr_plugin SP_C4 = { "c4scn", { 'V', 'G', 'C', '4', 'S', 'C', 'N', '1' }, 2, gen, g_new, g_free, g_check };
+static const sr_plugin SP_QRC = { "ps3qrc", { 'V', 'G', 'P', 'S', 'Q', 'R', 'C', '1' }, 2, gen, g_new, g_free, g_check };
 
 /* ---- ZLIBWRAP ---------------------------------------------------------------------------------------------------- */
 
@@ -1011,6 +1025,136 @@ done:
     return rc;
 }
 
+/* ---- PS3QRC (arc-small3-c) --------------------------------------------------------------------------------------- */
+
+#define QRC_MAX 65536u
+
+static uint32_t be32(const unsigned char *p) { return (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3]; }
+
+typedef struct qent { uint64_t at, n, dn; int z; uint32_t name, name_n; } qent;
+typedef struct qrc { qent *e; size_t ne; unsigned char *names; size_t names_n; } qrc;
+
+static void qrc_free(qrc *q) { free(q->e); free(q->names); memset(q, 0, sizeof *q); }
+
+static int qrc_open(const vg_reader *c, qrc *q)
+{
+    memset(q, 0, sizeof *q);
+    unsigned char h[64];
+    if (c->size < 64 || c->read(c->ctx, 0, h, 64) != VG_OK || memcmp(h, "QRCF", 4) != 0 || be32(h + 4) != 0x110) return 0;
+    const uint64_t to = be32(h + 8), ts = be32(h + 12), no = be32(h + 16), ns = be32(h + 20), so = be32(h + 24), ss = be32(h + 28),
+                   da = be32(h + 48), dn = be32(h + 52);
+    if (to < 64 || ts > c->size || to > c->size - ts || ns > c->size || no > c->size - ns || ss > c->size || so > c->size - ss ||
+        dn > c->size || da > c->size - dn || ts > (16u << 20) || ns > (16u << 20) || ss > 65536 || ss == 0) return 0;
+    unsigned char *t = malloc(ts ? (size_t)ts : 1), *nm = malloc(ns ? (size_t)ns : 1), *st = malloc((size_t)ss);
+    size_t cap = 0, ncap = 0;
+    int ok = t && nm && st && sr_rd(c, to, t, (size_t)ts) == VG_OK && sr_rd(c, no, nm, (size_t)ns) == VG_OK && sr_rd(c, so, st, (size_t)ss) == VG_OK &&
+             st[ss - 1] == 0;
+    for (uint64_t p = 0; ok && p < ts;) {
+        if (ts - p < 28) { ok = 0; break; }
+        const uint32_t tag = be32(t + p), na = be32(t + p + 4);
+        if (tag >= ss || na > 64 || ts - p - 28 < 16 * (uint64_t)na) { ok = 0; break; }
+        if (strcmp((const char *)st + tag, "file") == 0) {
+            int has_src = 0, has_id = 0;
+            qent e = { 0, 0, 0, 0, 0, 0 };
+            for (uint32_t i = 0; i < na; ++i) {
+                const unsigned char *a = t + p + 28 + 16 * i;
+                const uint32_t an = be32(a), ty = be32(a + 4), v1 = be32(a + 8), v2 = be32(a + 12);
+                if (an >= ss) { ok = 0; break; }
+                const char *s = (const char *)st + an;
+                if (!strcmp(s, "src") && ty == 6) { e.at = da + v1; e.n = v2; has_src = 1; if (v1 > dn || v2 > dn - v1) ok = 0; }
+                else if (!strcmp(s, "id") && ty == 7) {
+                    size_t k = 0;
+                    if (v1 > ns || ns - v1 < 5) { ok = 0; break; }
+                    while (v1 + 4 + k < ns && nm[v1 + 4 + k]) ++k;
+                    if (v1 + 4 + k >= ns || k == 0) { ok = 0; break; }
+                    if (q->names_n + k > ncap) {
+                        size_t nc = ncap ? ncap * 2 : 4096;
+                        while (nc < q->names_n + k) nc *= 2;
+                        unsigned char *r = realloc(q->names, nc);
+                        if (!r) { ok = 0; break; }
+                        q->names = r; ncap = nc;
+                    }
+                    memcpy(q->names + q->names_n, nm + v1 + 4, k);
+                    e.name = (uint32_t)q->names_n; e.name_n = (uint32_t)k; q->names_n += k;
+                    has_id = 1;
+                } else if (!strcmp(s, "size") && ty == 1) { e.dn = v1; e.z = 1; }
+            }
+            if (!ok || !has_src || !has_id || (e.z && (e.n < 2 || e.dn > SR_MAX_SEG || e.n > SR_MAX_SEG))) { ok = 0; break; }
+            if (!e.z) e.dn = e.n;
+            if (q->ne == cap) {
+                if (cap >= QRC_MAX) { ok = 0; break; }
+                qent *r = realloc(q->e, (cap = cap ? cap * 2 : 64) * sizeof *r);
+                if (!r) { ok = 0; break; }
+                q->e = r;
+            }
+            q->e[q->ne++] = e;
+        }
+        p += 28 + 16 * (uint64_t)na;
+    }
+    free(t); free(nm); free(st);
+    if (ok && q->ne == 0) ok = 0;
+    /* in the data's order, none overlapping */
+    for (size_t k = 1; ok && k < q->ne; ++k) {
+        qent v = q->e[k];
+        size_t j = k;
+        while (j > 0 && q->e[j - 1].at > v.at) { q->e[j] = q->e[j - 1]; --j; }
+        q->e[j] = v;
+    }
+    for (size_t k = 1; ok && k < q->ne; ++k) if (q->e[k].at < q->e[k - 1].at + q->e[k - 1].n) ok = 0;
+    if (!ok) { qrc_free(q); return 0; }
+    return 1;
+}
+
+static int qrc_recognise(const vg_reader *c) { qrc q; int ok = qrc_open(c, &q); qrc_free(&q); return ok; }
+
+static int qrc_list(const vg_reader *c, vg_member_fn fn, void *user, char *err, size_t errlen)
+{
+    qrc q;
+    if (!qrc_open(c, &q)) { sr_seterr(err, errlen, "ps3qrc: not a PS3 QRC resource file (\"QRCF\" 0x110: a tree of file nodes over the data)"); return VG_ERR; }
+    sr_list *l = sr_list_new();
+    int rc = VG_ERR;
+    uint64_t at = 0;
+    if (!l) { sr_seterr(err, errlen, "ps3qrc: out of memory"); goto done; }
+    for (size_t i = 0; i < q.ne; ++i) {
+        if (sr_list_add(l, q.names + q.e[i].name, q.e[i].name_n, at, q.e[i].dn, err, errlen) != VG_OK) goto done;
+        at += q.e[i].dn;
+    }
+    rc = sr_list_emit(l, fn, user, err, errlen);
+done:
+    sr_list_free(l);
+    qrc_free(&q);
+    return rc;
+}
+
+static int qrc_decode(const vg_reader *c, vg_writer *content, vg_writer *record, char *err, size_t errlen)
+{
+    qrc q;
+    if (!qrc_open(c, &q)) { sr_seterr(err, errlen, "ps3qrc: not a PS3 QRC resource file (\"QRCF\" 0x110: a tree of file nodes over the data)"); return VG_ERR; }
+    int rc = VG_ERR;
+    uint64_t nst = 0;
+    dstats x = { vgz_search_new(), 0, 0 };
+    sr_build *b = sr_build_new(&SP_QRC, content, record, NULL, 0, err, errlen);
+    if (!b || !x.zs) { if (b) sr_seterr(err, errlen, "ps3qrc: out of memory"); goto done; }
+    uint64_t pos = 0;
+    for (size_t i = 0; i < q.ne; ++i) {
+        const qent *e = &q.e[i];
+        if (sr_raw(b, c, pos, e->at - pos, err, errlen) != VG_OK) goto done;
+        if (!e->z) { if (e->n && sr_stored(b, c, e->at, e->n, err, errlen) != VG_OK) goto done; ++nst; }
+        else if (put_stream(b, &x, c, e->at, e->n, 1, e->dn, err, errlen) != VG_OK) goto done;
+        pos = e->at + e->n;
+    }
+    if (sr_raw(b, c, pos, c->size - pos, err, errlen) != VG_OK) goto done;
+    rc = sr_finish(b, c->size, err, errlen);
+    if (rc == VG_OK)
+        sr_seterr(err, errlen, "ps3qrc: %zu files, %llu stored, %llu zlib made again, %llu kept", q.ne, (unsigned long long)nst,
+                  (unsigned long long)x.made, (unsigned long long)x.kept);
+done:
+    sr_build_free(b);
+    if (x.zs) vgz_search_free(x.zs);
+    qrc_free(&q);
+    return rc;
+}
+
 /* ---- the encoders (segrec's) ------------------------------------------------------------------------------------- */
 
 #define ENC_FNS(pfx, SP)                                                                                                       \
@@ -1026,6 +1170,7 @@ ENC_FNS(sovl, SP_SOVL)
 ENC_FNS(ziploc, SP_ZIPLOC)
 ENC_FNS(rzip, SP_RZIP)
 ENC_FNS(c4, SP_C4)
+ENC_FNS(qrc, SP_QRC)
 
 /* ---- arc-identify (12-21) ---- */
 const vg_plugin vg_plugin_zlibwrap = {
@@ -1076,5 +1221,13 @@ const vg_plugin vg_plugin_c4scn = {
     VG_PLUGIN_ABI, "C4SCN", 1,
     "Caesar IV scenario and saved game (.scn, .sco: a head, then \"ZLIB\" sections to the end): each section's decoded bytes",
     c4_recognise, c4_list, c4_decode, c4_encoded_size, c4_encoder_open, c4_encode, c4_encoder_close,
+    0, NULL, NULL, NULL, NULL   /* no side inputs */
+};
+
+/* ---- arc-small3-c (12-22) ---- */
+const vg_plugin vg_plugin_ps3qrc = {
+    VG_PLUGIN_ABI, "PS3QRC", 1,
+    "PS3 system software QRC resources (\"QRCF\": a tree of file nodes over the data, stored or zlib): its files by id",
+    qrc_recognise, qrc_list, qrc_decode, qrc_encoded_size, qrc_encoder_open, qrc_encode, qrc_encoder_close,
     0, NULL, NULL, NULL, NULL   /* no side inputs */
 };

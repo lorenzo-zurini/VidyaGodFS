@@ -606,6 +606,87 @@ static void case_c4(void)
     free(e.p);
 }
 
+/* ---- PS3QRC (arc-small3-c) ---- */
+
+static void wbe(ptest_buf *b, uint32_t v) { w8(b, v >> 24); w8(b, (v >> 16) & 255); w8(b, (v >> 8) & 255); w8(b, v & 255); }
+
+/* a QRCF: three files (a stored one, a zlib one, a stored-block zlib one) out of data order; overlap: the second over the
+ * first */
+static ptest_buf make_qrc(int overlap)
+{
+    static const char tags[] = "qrc\0file-table\0file\0src\0id\0size\0";
+    const uint32_t T_QRC = 0, T_FT = 4, T_FILE = 15, T_SRC = 20, T_ID = 24, T_SIZE = 27;
+    ptest_buf names = { 0 }, data = { 0 }, tree = { 0 };
+    uint32_t off[3], cs[3], dn[3] = { 3000, 50000, 2500 }, nmo[3];
+    for (int i = 0; i < 3; ++i) {
+        while (data.n % 16) w8(&data, 0);
+        off[i] = (uint32_t)data.n;
+        if (i == 0) wbytes(&data, RAND, 3000);
+        else if (i == 1) deflate_to(&data, TEXT, 50000, 9, 1);
+        else stored_zlib(&data, RAND + 100, 2500);
+        cs[i] = (uint32_t)(data.n - off[i]);
+        nmo[i] = (uint32_t)names.n;
+        wbe(&names, 56 + 76 * i); char nm[8]; snprintf(nm, sizeof nm, "%dn", i + 1); wbytes(&names, nm, strlen(nm) + 1);
+    }
+    if (overlap) off[1] = off[0] + 8;
+    wbe(&tree, T_QRC); wbe(&tree, 0); wbe(&tree, 0xFFFFFFFF); wbe(&tree, 0xFFFFFFFF); wbe(&tree, 0xFFFFFFFF); wbe(&tree, 28); wbe(&tree, 28);
+    wbe(&tree, T_FT); wbe(&tree, 0); wbe(&tree, 0); wbe(&tree, 0xFFFFFFFF); wbe(&tree, 0xFFFFFFFF); wbe(&tree, 56); wbe(&tree, 208);
+    const int order[3] = { 2, 0, 1 };
+    for (int k = 0; k < 3; ++k) {
+        const int i = order[k];
+        const int z = i != 0;
+        wbe(&tree, T_FILE); wbe(&tree, z ? 3 : 2); wbe(&tree, 28); wbe(&tree, 0xFFFFFFFF); wbe(&tree, 0xFFFFFFFF); wbe(&tree, 0xFFFFFFFF); wbe(&tree, 0xFFFFFFFF);
+        wbe(&tree, T_SRC); wbe(&tree, 6); wbe(&tree, off[i]); wbe(&tree, cs[i]);
+        wbe(&tree, T_ID); wbe(&tree, 7); wbe(&tree, nmo[i]); wbe(&tree, 0);
+        if (z) { wbe(&tree, T_SIZE); wbe(&tree, 1); wbe(&tree, dn[i]); wbe(&tree, 0); }
+    }
+    ptest_buf a = { 0 };
+    const uint32_t to = 64, no = to + (uint32_t)tree.n, so = no + (uint32_t)names.n, da = (so + (uint32_t)sizeof tags + 15) & ~15u;
+    wbytes(&a, "QRCF", 4); wbe(&a, 0x110); wbe(&a, to); wbe(&a, (uint32_t)tree.n); wbe(&a, no); wbe(&a, (uint32_t)names.n);
+    wbe(&a, so); wbe(&a, sizeof tags); wbe(&a, da); wbe(&a, 0); wbe(&a, da); wbe(&a, 0); wbe(&a, da); wbe(&a, (uint32_t)data.n); wbe(&a, 0); wbe(&a, 0);
+    wbytes(&a, tree.p, tree.n); wbytes(&a, names.p, names.n); wbytes(&a, tags, sizeof tags);
+    while (a.n < da) w8(&a, 0);
+    wbytes(&a, data.p, data.n);
+    free(names.p); free(data.p); free(tree.p);
+    return a;
+}
+
+static void case_qrc(void)
+{
+    P = vg_plugin_find("PS3QRC", 1);
+    CHECK(P && !P->nsides && P->decode);
+    ptest_buf a = make_qrc(0);
+    ptest_mem m;
+    vg_reader rd = ptest_reader(&m, a.p, a.n);
+    CHECK(P->recognise(&rd));
+    listing l;
+    char err[256], stats[256] = "";
+    CHECK(do_list(a.p, a.n, &l, err) == VG_OK && l.n == 3);
+    ptest_buf c, rec;
+    CHECK(round_trip("qrc", a.p, a.n, &c, &rec, 60, stats));
+    if (!strstr(stats, "3 files, 1 stored, 2 zlib made again, 0 kept")) { CHECK(0); fprintf(stderr, "  %s\n", stats); }
+    check_member(&l, &c, "2n", TEXT, 50000);
+    check_member(&l, &c, "3n", RAND + 100, 2500);
+    const lmember *s1 = find_member(&l, "1n");
+    CHECK(s1 && s1->size == 3000 && memcmp(c.p + s1->at, RAND, 3000) == 0);
+    free_listing(&l);
+    free(c.p); free(rec.p);
+    fuzz_archive("qrc", a.p, a.n, 60);
+    fuzz_record("qrc", a.p, a.n, 150);
+    a.p[7] = 0x11;                                    /* (another version) */
+    rd = ptest_reader(&m, a.p, a.n);
+    CHECK(!P->recognise(&rd));
+    a.p[7] = 0x10;
+    a.p[64 + 56 + 4 + 3] = 0x41;                      /* (a node with more attributes than the tree holds) */
+    rd = ptest_reader(&m, a.p, a.n);
+    CHECK(!P->recognise(&rd));
+    free(a.p);
+    ptest_buf o = make_qrc(1);                        /* (two files overlapping) */
+    rd = ptest_reader(&m, o.p, o.n);
+    CHECK(!P->recognise(&rd));
+    free(o.p);
+}
+
 int main(int argc, char **argv)
 {
     make_sources();
@@ -623,14 +704,16 @@ int main(int argc, char **argv)
     case_rzip();
     fprintf(stderr, "C4SCN\n");
     case_c4();
-    static const char *const names[] = { "IESAV", "H3LOD", "SOVL", "ZIPLOC", "RZIP", "C4SCN", "ZLIBWRAP" };
+    fprintf(stderr, "PS3QRC\n");
+    case_qrc();
+    static const char *const names[] = { "IESAV", "H3LOD", "SOVL", "ZIPLOC", "RZIP", "C4SCN", "PS3QRC", "ZLIBWRAP" };
     for (int i = 1; i < argc; ++i) {
         size_t n;
         unsigned char *d = ptest_slurp(argv[i], &n);
         ptest_mem m;
         vg_reader r = ptest_reader(&m, d, n);
         P = NULL;
-        for (int k = 0; k < 7 && !P; ++k) {
+        for (int k = 0; k < 8 && !P; ++k) {
             const vg_plugin *q = vg_plugin_find(names[k], 1);
             if (q && q->recognise(&r)) P = q;
         }
