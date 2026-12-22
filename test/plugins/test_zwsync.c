@@ -107,6 +107,16 @@ int main(int argc, char **argv)
     vg_writer wc = ptest_writer(&C), wr = ptest_writer(&R);
     CHECK(P->recognise(&r) == 1 && P->decode(&r, &wc, &wr, err, sizeof err) == VG_ERR && strstr(err, "no zlib setting"));
     free(C.p); free(R.p);
+    /* a second empty stored block after the sync flush: zlib's stream is only a prefix of it, so no setting makes it */
+    n = make(A, sizeof A, SRC, 50000, 9, Z_DEFAULT_STRATEGY, 0);
+    A[n] = 0x00; A[n + 1] = 0x00; A[n + 2] = 0x00; A[n + 3] = 0xFF; A[n + 4] = 0xFF;
+    r = ptest_reader(&m, A, n + 5);
+    {
+        ptest_buf C2 = { 0 }, R2 = { 0 };
+        vg_writer wc2 = ptest_writer(&C2), wr2 = ptest_writer(&R2);
+        CHECK(P->recognise(&r) == 1 && P->decode(&r, &wc2, &wr2, err, sizeof err) == VG_ERR);
+        free(C2.p); free(R2.p);
+    }
     /* random damage */
     n = make(A, sizeof A, SRC, 20000, 9, Z_DEFAULT_STRATEGY, 0);
     uint64_t s = 0x9E3779B97F4A7C15ull;
