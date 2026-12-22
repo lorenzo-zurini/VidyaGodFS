@@ -12587,7 +12587,7 @@ TEST(stage2_archives_through_the_host) {
 // test_aklz.c, test_lzhuf.c, test_rnc.c): an X-Ray .db (an LZHUF file list, a stored file), an SCI0 resource volume
 // (an LZW resource made by scicomp, a stored one), a CPA .cnt (a masked file), an AKLZ file (lzsst_ok_abs) and an RNC1
 // file (a stream written bit by bit here) decoded through the host and made again bit for bit by CodedSource; an Hx
-// file listed, its wave object as its RIFF.
+// file listed, its wave object as its RIFF; a CPA sound bank listed.
 // ==========================================================================
 TEST(arc_codecs_through_the_host) {
     std::string Text;
@@ -12677,6 +12677,31 @@ TEST(arc_codecs_through_the_host) {
         A.insert(A.end(), S.begin(), S.end());
         NxCoded X = NxRound("RNC", 1, A);
         CHECK(X.Ok && X.C.size() == 9 && std::memcmp(X.C.data(), "ABCABCABC", 9) == 0 && X.Ms.size() == 1);
+    }
+    // ---- CPABNM: listed; a PCM sound in the first region, the bank's own ADPCM sound in the third
+    {
+        std::vector<uint8_t> A;
+        const uint32_t Ds = 44 + 32 + 2 * 92, E0 = Ds + 300, E1 = E0, E2 = E1 + 200;
+        U32(A, 0); U32(A, 44); U32(A, 1); U32(A, 44 + 32); U32(A, 2);
+        U32(A, Ds); U32(A, Ds); U32(A, Ds); U32(A, E0); U32(A, E1); U32(A, E2);
+        A.resize(44 + 32, 0);
+        auto Res = [&](uint32_t N, uint32_t Off, const std::string &Name) {
+            const size_t At = A.size(); A.resize(At + 92, 0);
+            for (int I = 0; I < 4; ++I) { A[At + 0x0C + size_t(I)] = uint8_t(N >> (8 * I)); A[At + 0x10 + size_t(I)] = uint8_t(Off >> (8 * I)); }
+            std::memcpy(A.data() + At + 0x48, Name.data(), Name.size());
+        };
+        Res(300, 0, "Pal.WAV"); Res(200, E1, "Bnk_82.bnm");
+        A.insert(A.end(), T.begin(), T.begin() + 500);
+        const vg_plugin *P = plugins::Find("CPABNM", 1);
+        CHECK(P != nullptr);
+        if (P) {
+            std::vector<plugins::Member> Ms; std::string Err;
+            MemByteSource Src(A);
+            CHECK(plugins::List(*P, Src, Ms, Err));
+            const plugins::Member *W = NxFind(Ms, "Pal.WAV"), *B = NxFind(Ms, "Bnk_82.bnm");
+            CHECK(W && W->where == VG_IN_CONTAINER && W->extents.size() == 1 && W->extents[0].at == Ds && W->size == 300);
+            CHECK(B && B->extents.size() == 1 && B->extents[0].at == E1 && B->size == 200);
+        }
     }
     // ---- UBIHX: listed; the wave object is its RIFF
     {
