@@ -111,7 +111,9 @@ static void t_bof4bgm(void)
     memcpy(X, A, n); w32(X + 32 + 12, (uint32_t)sz[2] + 1);   CHECK(recog(P, X, n) == 0);   /* (past the end) */
     memcpy(X, A, n); X[at[1]] = 0x00;                         CHECK(recog(P, X, n) == 0);   /* (no MPEG frame) */
     memcpy(X, A, n); w32(X + 16, 0x22);                       CHECK(recog(P, X, n) == 0);
+    memcpy(X, A, n); w32(X + 16, 0x32);                       CHECK(recog(P, X, n) == 0);
     CHECK(recog(P, A, n - 1) == 0);
+    memcpy(X, A, n); X[n] = 0;                                CHECK(recog(P, X, n + 1) == 0);   /* (a byte after the last) */
     fuzz(P, A, n, 0);
 }
 
