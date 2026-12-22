@@ -581,6 +581,7 @@ static void case_ppmd(const vg_plugin *P3, const vg_plugin *P4)
         make(&a, F, 3, names, 4, 0, enc);
         CHECK(ps_recognise(P4, a.p, a.n) == 1);
         CHECK(ps_decode(P3, a.p, a.n, &c, &rec, err) != VG_OK);   /* (version 3 does not read PPMd) */
+        { listing L3; CHECK(ps_list(P3, a.p, a.n, &L3, err) != VG_OK); ps_free_listing(&L3); }
         free(c.p); free(rec.p);
         if (ps_round_trip(P4, enc ? "version 4: PPMd folders, encoded header" : "version 4: PPMd folders", a.p, a.n, &c, &rec, 40)) {
             listing L;

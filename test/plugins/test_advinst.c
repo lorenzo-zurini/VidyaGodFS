@@ -15,7 +15,8 @@ typedef struct tf { const char *name; uint32_t kind, b, store; size_t n; unsigne
 
 /* a package: the stub (a PE with a security directory when signed), the files, the table, the footer, then (signed)
  * the padding to 8 bytes and a certificate. what: 0 as made; 1 a storage of 3; 2 a gap between two files; 3 the footer's
- * count one short; 4 a footer whose offset field is wrong; 5 a GUID digit that is not hexadecimal */
+ * count one short; 4 a footer whose offset field is wrong; 5 a GUID digit that is not hexadecimal; 6 a byte between the
+ * last file and the table */
 static void package(ptest_buf *b, tf *F, size_t nf, int signed_, int what)
 {
     memset(b, 0, sizeof *b);
@@ -31,6 +32,7 @@ static void package(ptest_buf *b, tf *F, size_t nf, int signed_, int what)
         at[i] = (uint32_t)b->n;
         for (size_t k = 0; k < F[i].n; ++k) b_u8(b, (F[i].store == 2 && k < 512) ? F[i].d[k] ^ 0xFFu : F[i].d[k]);
     }
+    if (what == 6) b_u8(b, 0x66);
     const uint32_t table = (uint32_t)b->n;
     for (size_t i = 0; i < nf; ++i) {
         const size_t nl = strlen(F[i].name);
@@ -94,7 +96,7 @@ static void case_package(int signed_)
     }
     ps_hostile_container(P, a.p, a.n, a.n, 120);
     free(a.p);
-    for (int w = 1; w <= 5; ++w) {
+    for (int w = 1; w <= 6; ++w) {
         package(&a, F, 6, signed_, w);
         CHECK(ps_recognise(P, a.p, a.n) == 0);
         char err[256] = "";
