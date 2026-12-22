@@ -191,6 +191,18 @@ static void case_iexpress(void)
     CHECK(member_is(&l, "CABINET.1033.cab", a.p, cab, 5000) && member_is(&l, "CABINET.1036.cab", a.p, cab2, 700) && covers(&l, a.n));
     free(a.p); free(rs.p);
 
+    /* an IExpress program with a cabinet's header past its resource section's virtual size too: the resource kind
+     * only (the tail is not read when a resource is a cabinet) */
+    {
+        leaf L7[1] = { { 10, "CABINET", 0, 1033, cab, 5000 } };
+        make_rsrc(&rs, L7, 1, &dn);
+        const uint32_t vs = (uint32_t)rs.n;
+        b_zeros(&rs, ((rs.n + 7) & ~(size_t)7) - rs.n);
+        b_put(&rs, cab2, 700);
+        make_pe(&a, &rs, vs, dn);
+        CHECK(list(a.p, a.n, &l, err) == VG_OK && l.n == 2 && member_is(&l, "CABINET.cab", a.p, cab, 5000) && !find(&l, "payload.cab"));
+        free(a.p); free(rs.p);
+    }
     /* a cabinet one byte longer than its resource (and one shorter): no cabinet, not recognised */
     for (int d = -1; d <= 1; d += 2) {
         leaf L3[1] = { { 10, "CABINET", 0, 1033, cab, 5000 } };
