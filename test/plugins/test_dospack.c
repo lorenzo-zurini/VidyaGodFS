@@ -3,10 +3,13 @@
  * round trips (runs past 253, matches at every distance class, segment changes, the end), and what decode refuses. The
  * plugin: programs packed here in 0.91 and 0.90 layouts (relocations, an overlay, segment changes), a stream LZEXE does
  * not make (kept: the per-member fallback), hostile files and records (ppc.h), and what is not this format. Then real
- * files given on the command line. */
+ * files given on the command line. PKLITE (arc-small3-c): the codec's round trips in both models (corrections, a
+ * segment change), programs packed here in the small and the large model (relocations, an overlay), and corrections.
+ */
 #include <zlib.h>
 
 #include "lzexe.h"
+#include "pklite.h"
 #include "ppc.h"
 
 static const unsigned char KAT[] = {
@@ -251,13 +254,157 @@ static void case_lzexe(void)
     free(f.p);
 }
 
+/* ---- PKLITE (arc-small3-c) ---- */
+
+/* a PKLITE program: version ver (0x010F small, 0x310C large extra), the header (2 paragraphs; 0x1E the signature), a
+ * decompressor of the version's length (filler bytes), the stream of img (with fixes), the trailer (relocations, SS, SP,
+ * CS, IP), an overlay */
+static ptest_buf make_pk(unsigned ver, const unsigned char *img, size_t n, const pkl_fix *fx, size_t nfx, const uint32_t *segs, size_t ns,
+                         const uint32_t *rel, size_t nrel, size_t overlay)
+{
+    const unsigned flags = ver == 0x010F ? 0 : PKL_LARGE | PKL_EXTRA, data = ver == 0x010F ? 0x1CD : 0x290;
+    unsigned char *s = malloc(3 * n + 64);
+    size_t sl = pkl_encode(flags, img, n, fx, nfx, segs, ns, s, 3 * n + 64);
+    ptest_buf t = { 0 };
+    if (flags & PKL_LARGE) {
+        uint32_t seg = 0;
+        for (size_t i = 0; i < nrel;) {
+            while ((rel[i] >> 16) != seg) { w16(&t, 0); seg += 0x0FFF; }
+            size_t j = i;
+            while (j < nrel && (rel[j] >> 16) == seg) ++j;
+            w16(&t, (unsigned)(j - i));
+            for (; i < j; ++i) w16(&t, rel[i] & 0xFFFF);
+        }
+        w16(&t, 0xFFFF);
+    } else {
+        for (size_t i = 0; i < nrel; ++i) { w8(&t, 1); w16(&t, rel[i] >> 16); w16(&t, rel[i] & 0xFFFF); }
+        w8(&t, 0);
+    }
+    w16(&t, 0x700); w16(&t, 0x200); w16(&t, 0); w16(&t, 0x100);
+    const size_t load = 32 + data + sl + t.n;
+    ptest_buf a = { 0 };
+    w8(&a, 'M'); w8(&a, 'Z'); w16(&a, (unsigned)(load % 512)); w16(&a, (unsigned)((load + 511) / 512)); w16(&a, 1); w16(&a, 2);
+    w16(&a, 100); w16(&a, 0xFFFF); w16(&a, 0x500); w16(&a, 0x80); w16(&a, 0); w16(&a, 0x100); w16(&a, 0xFFF0); w16(&a, 0x1C); w16(&a, 0);
+    w16(&a, ver); wbytes(&a, "PKLITE Copr.", 12);
+    while (a.n < 32 + data) w8(&a, (unsigned)(a.n * 7));
+    wbytes(&a, s, sl); wbytes(&a, t.p, t.n);
+    for (size_t i = 0; i < overlay; ++i) w8(&a, (unsigned)i);
+    free(s); free(t.p);
+    return a;
+}
+
+static void case_pklite(void)
+{
+    /* known answers of PKLITE's parse: "bcdabXXabcd": at 7 a 2-byte match ("ab"), at 8 a 3-byte one ("bcd"): a literal,
+     * then the 3-byte match (flag word 0xDF00: 8 literals, a match, length code 11, high byte 0); and a 3-byte pattern
+     * repeated 8192 bytes on (one more than PKLITE's window): literals (the stream's length and CRC-32) */
+    {
+        static const unsigned char want[14] = { 0x00, 0xDF, 0x6D, 0x6D, 0x69, 0x6D, 0x69, 0x52, 0x51, 0x69, 0x08, 0x01, 0x00, 0xFF };
+        unsigned char s[20000];
+        CHECK(pkl_encode(PKL_LARGE | PKL_EXTRA, (const unsigned char *)"bcdabXXabcd", 11, NULL, 0, NULL, 0, s, sizeof s) == 14 && memcmp(s, want, 14) == 0);
+        unsigned char *w = calloc(8200, 1);
+        for (int i = 0; i < 8200; ++i) w[i] = (unsigned char)(i * 7 % 251 + (i / 251) % 3);
+        memcpy(w, "QZJ", 3); memcpy(w + 8192, "QZJ", 3);
+        const size_t l = pkl_encode(PKL_LARGE | PKL_EXTRA, w, 8195, NULL, 0, NULL, 0, s, sizeof s);
+        CHECK(l == 402 && crc32(0, s, 402) == 0x25f42200u);
+        free(w);
+        /* a 9-byte and a 10-byte match: the large model's 5-bit length codes (01011: 9; 01100: 10), checked bit by bit
+         * against the decompressor's tables (the first flag word 0xEA00: nine literals, then 1 01 0 1 1) */
+        static const unsigned char want9[31] = { 0x00, 0xEA, 0x4E, 0x4C, 0x4E, 0x48, 0x4E, 0x4C, 0x4E, 0x40, 0x4E, 0x00, 0xD0, 0x09, 0x2C, 0x3E,
+                                                 0x3C, 0x3E, 0x38, 0x3E, 0x3C, 0x3E, 0x30, 0x3E, 0x3C, 0x20, 0xD4, 0x01, 0x0B, 0x29, 0xFF };
+        CHECK(pkl_encode(PKL_LARGE | PKL_EXTRA, (const unsigned char *)"ABCDEFGHIABCDEFGHI#0123456789$0123456789%", 41, NULL, 0, NULL, 0, s, sizeof s) == 31 &&
+              memcmp(s, want9, 31) == 0);
+    }
+    /* the codec: round trips in both models, with corrections that force other items, and segment changes */
+    for (int large = 0; large <= 1; ++large) {
+        const unsigned flags = large ? PKL_LARGE | PKL_EXTRA : 0;
+        const size_t n = 60000;
+        unsigned char *s = malloc(3 * n), *o = malloc(n + 10);
+        pkl_fix fx[3] = { { 5, 0, 0 }, { 100, 0, 0 }, { 0, 0, 0 } };   /* (literals where the predictor takes matches: always valid) */
+        uint32_t segs[1] = { 0 };
+        /* (a segment change between items: the first place the encoder puts one) */
+        while (pkl_encode(flags, D, n, fx, 3, segs, large ? 1u : 0u, s, 3 * n) == SIZE_MAX && segs[0] < n) segs[0] += 1;
+        size_t sl = pkl_encode(flags, D, n, fx, 3, segs, large ? 1u : 0u, s, 3 * n), made, used, ns, nf = 100;
+        uint32_t g[PKL_MAX_SEGS];
+        pkl_fix got[100];
+        CHECK(sl != SIZE_MAX && pkl_decode(flags, s, sl, o, n + 10, &made, &used, g, &ns, got, &nf) == 0 && made == n && used == sl && memcmp(o, D, n) == 0);
+        const size_t re = pkl_encode(flags, o, made, got, nf, g, ns, s, 3 * n);
+        CHECK(ns == (large ? 1u : 0u) && re == sl);
+        if (ns != (large ? 1u : 0u) || re != sl) fprintf(stderr, "  codec %d: ns %zu nf %zu re %zu sl %zu\n", large, ns, nf, re, sl);
+        free(s); free(o);
+    }
+    P = vg_plugin_find("PKLITE", 1);
+    CHECK(P && !P->nsides && P->decode);
+    const uint32_t rel[4] = { 0x0003u, 0x00000012u, 0x0FFF0004u, 0x0FFF0100u };
+    char err[256], stats[256] = "";
+    for (int k = 0; k < 2; ++k) {
+        const unsigned ver = k ? 0x310C : 0x010F;
+        ptest_buf a = make_pk(ver, D, 70000, NULL, 0, NULL, 0, rel, 4, k ? 300 : 0);
+        ptest_mem m;
+        vg_reader rd = ptest_reader(&m, a.p, a.n);
+        CHECK(P->recognise(&rd));
+        listing l;
+        CHECK(do_list(a.p, a.n, &l, err) == VG_OK && l.n == (k ? 2u : 1u));
+        ptest_buf c, rec;
+        CHECK(round_trip(k ? "pk large" : "pk small", a.p, a.n, &c, &rec, 60, stats));
+        if (!strstr(stats, "4 relocations, 0 corrections") || !strstr(stats, "made again")) { CHECK(0); fprintf(stderr, "  %s\n", stats); }
+        const lmember *u = find_member(&l, "unpacked.exe");
+        CHECK(u && u->size == 48 + 70000 && memcmp(c.p + u->at + 48, D, 70000) == 0);   /* (a header of 28 bytes and 4 relocations: 3 paragraphs) */
+        CHECK(u && (c.p[u->at + 0x14] | c.p[u->at + 0x15] << 8) == 0x100 && (c.p[u->at + 0x0E] | c.p[u->at + 0x0F] << 8) == 0x700);
+        CHECK(u && (c.p[u->at + 0x1C + 8] | c.p[u->at + 0x1D + 8] << 8) == 4 && (c.p[u->at + 0x1E + 8] | c.p[u->at + 0x1F + 8] << 8) == 0x0FFF);
+        free_listing(&l);
+        free(c.p); free(rec.p);
+        fuzz_archive(k ? "pk large" : "pk small", a.p, a.n, 40);
+        fuzz_record(k ? "pk large" : "pk small", a.p, a.n, 100);
+        /* another version word, the signature gone, a byte after the trailer inside the load image: not this format */
+        a.p[0x1C] ^= 1;
+        rd = ptest_reader(&m, a.p, a.n);
+        CHECK(!P->recognise(&rd));
+        a.p[0x1C] ^= 1;
+        a.p[0x1E] = 'Q';
+        rd = ptest_reader(&m, a.p, a.n);
+        CHECK(!P->recognise(&rd));
+        a.p[0x1E] = 'P';
+        rd = ptest_reader(&m, a.p, a.n);
+        CHECK(P->recognise(&rd));
+        if (!k) {   /* (a byte after the trailer inside the load image: the header's size one more) */
+            ptest_buf x = { 0 };
+            wbytes(&x, a.p, a.n); w8(&x, 0);
+            const unsigned load = (unsigned)x.n;
+            x.p[2] = (unsigned char)(load % 512); x.p[3] = (unsigned char)((load % 512) >> 8);
+            x.p[4] = (unsigned char)((load + 511) / 512); x.p[5] = (unsigned char)(((load + 511) / 512) >> 8);
+            rd = ptest_reader(&m, x.p, x.n);
+            CHECK(!P->recognise(&rd));
+            free(x.p);
+        }
+        free(a.p);
+    }
+    /* a program whose stream PKLITE's predictor does not give (corrections forced): still made again, its record holding them */
+    pkl_fix fx[2] = { { 10, 0, 0 }, { 3, 0, 0 } };
+    ptest_buf b = make_pk(0x310C, D + 5, 20000, fx, 2, NULL, 0, rel, 1, 0);
+    ptest_buf c, rec;
+    CHECK(round_trip("pk fixes", b.p, b.n, &c, &rec, 30, stats));
+    if (!strstr(stats, "made again")) { CHECK(0); fprintf(stderr, "  %s\n", stats); }
+    free(c.p); free(rec.p); free(b.p);
+}
+
 int main(int argc, char **argv)
 {
     fprintf(stderr, "LZEXE codec\n");
     case_codec();
     fprintf(stderr, "LZEXE\n");
     case_lzexe();
-    P = vg_plugin_find("LZEXE", 1);
-    for (int i = 1; i < argc; ++i) real_file(argv[i], NULL);
+    fprintf(stderr, "PKLITE\n");
+    case_pklite();
+    for (int i = 1; i < argc; ++i) {   /* (real files: each to the plugin that recognises it) */
+        size_t n;
+        unsigned char *d = ptest_slurp(argv[i], &n);
+        ptest_mem m;
+        vg_reader r = ptest_reader(&m, d, n);
+        P = vg_plugin_find("LZEXE", 1);
+        if (!P->recognise(&r)) P = vg_plugin_find("PKLITE", 1);
+        free(d);
+        real_file(argv[i], NULL);
+    }
     return PTEST_DONE();
 }

@@ -381,6 +381,11 @@ extern const vg_plugin vg_plugin_rar3;
 /* arc-installers5 */
 extern const vg_plugin vg_plugin_fead;
 /* (end arc-installers5) */
+/* arc-small3-c */
+extern const vg_plugin vg_plugin_pklite;
+extern const vg_plugin vg_plugin_ps3qrc;
+extern const vg_plugin vg_plugin_sawyer;
+/* (end arc-small3-c) */
 /* (end archives-1221) */
 const vg_plugin *const vg_plugins[] = {
     &vg_plugin_afs,
@@ -755,6 +760,11 @@ const vg_plugin *const vg_plugins[] = {
     /* arc-installers5 */
     &vg_plugin_fead,
     /* (end arc-installers5) */
+    /* arc-small3-c */
+    &vg_plugin_pklite,
+    &vg_plugin_ps3qrc,
+    &vg_plugin_sawyer,
+    /* (end arc-small3-c) */
     /* (end archives-1221) */
     NULL
 };

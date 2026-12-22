@@ -48,6 +48,7 @@
 #include "nnlzw.h"  // (arc-small3: NINJADAT entries)
 #include "lzexe.h"  // (arc-small3-b: LZEXE programs)
 #include "lzhuf.h"  // (arc-small3-b: MAXISPAK entries)
+#include "pklite.h" // (arc-small3-c: PKLITE programs)
 #include "gcjunk.h"   // (arc-leftovers: GCM 2's test disc padded as Nintendo pads)
 #include <nlohmann/json.hpp>
 #include "lz4family.h"
@@ -15717,4 +15718,72 @@ TEST(arc_installers5_through_the_host) {
     const plugins::Member *M = NxFind(X.Ms, "payload.7z"), *S = NxFind(X.Ms, "stub.exe");
     CHECK(X.Ok && M && M->size == Z7.size() && std::memcmp(X.C.data() + M->extents[0].at, Z7.data(), Z7.size()) == 0);
     CHECK(S && S->size == E && NxFind(X.Ms, "trailer.bin"));
+}
+
+
+// ==========================================================================
+// arc-small3-c (12-22): PKLITE, PS3QRC and SAWYER made again through the host (their own tests: test/plugins/
+// test_dospack.c, test_zwrap.c, test_sawyer.c).
+// ==========================================================================
+TEST(arc_small3_c_formats_through_the_host) {
+    std::string Text;
+    for (int I = 0; Text.size() < 30000; ++I) Text += "A.EXE icontex.qrc REVCAR.DAT " + std::to_string(I % 41) + "\r\n";
+    const std::vector<uint8_t> T(Text.begin(), Text.end());
+    auto U16 = [](std::vector<uint8_t> &B, uint32_t V) { B.push_back(uint8_t(V)); B.push_back(uint8_t(V >> 8)); };
+    auto U32 = [](std::vector<uint8_t> &B, uint32_t V) { for (int I = 0; I < 4; ++I) B.push_back(uint8_t(V >> (8 * I))); };
+    auto B32 = [](std::vector<uint8_t> &B, uint32_t V) { for (int I = 3; I >= 0; --I) B.push_back(uint8_t(V >> (8 * I))); };
+    // ---- PKLITE: a 1.15 small-model program, no relocations
+    {
+        std::vector<uint8_t> S(80000);
+        const size_t L = pkl_encode(0, T.data(), 20000, nullptr, 0, nullptr, 0, S.data(), S.size());
+        CHECK(L != SIZE_MAX);
+        const size_t Load = 32 + 0x1CD + L + 1 + 8;
+        std::vector<uint8_t> A = { 'M', 'Z' };
+        U16(A, uint32_t(Load % 512)); U16(A, uint32_t((Load + 511) / 512)); U16(A, 0); U16(A, 2); U16(A, 100); U16(A, 0xFFFF);
+        U16(A, 0x500); U16(A, 0x80); U16(A, 0); U16(A, 0x100); U16(A, 0xFFF0); U16(A, 0x1C); U16(A, 0);
+        U16(A, 0x010F);
+        for (char C : std::string("PKLITE Copr.")) A.push_back(uint8_t(C));
+        A.resize(32 + 0x1CD, 0x90);
+        A.insert(A.end(), S.begin(), S.begin() + L);
+        A.push_back(0); U16(A, 0x700); U16(A, 0x200); U16(A, 0); U16(A, 0x100);
+        NxCoded X = NxRound("PKLITE", 1, A);
+        const plugins::Member *M = NxFind(X.Ms, "unpacked.exe");
+        CHECK(X.Ok && M && M->size == 32 + 20000 && std::memcmp(X.C.data() + M->extents[0].at + 32, T.data(), 20000) == 0);
+    }
+    // ---- PS3QRC: one stored file
+    {
+        std::vector<uint8_t> Tree, Names, A;
+        const std::string Tags("qrc\0file-table\0file\0src\0id\0", 27);
+        for (uint32_t V : { 0u, 0u, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 28u, 28u }) B32(Tree, V);
+        for (uint32_t V : { 15u, 2u, 0u, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 20u, 6u, 0u, 5000u, 24u, 7u, 0u, 0u }) B32(Tree, V);
+        B32(Names, 28); Names.push_back('1'); Names.push_back('n'); Names.push_back(0);
+        const uint32_t To = 64, No = To + uint32_t(Tree.size()), So = No + uint32_t(Names.size()), Da = (So + uint32_t(Tags.size()) + 15) & ~15u;
+        for (char C : std::string("QRCF")) A.push_back(uint8_t(C));
+        for (uint32_t V : { 0x110u, To, uint32_t(Tree.size()), No, uint32_t(Names.size()), So, uint32_t(Tags.size()), Da, 0u, Da, 0u, Da, 5000u, 0u, 0u }) B32(A, V);
+        A.insert(A.end(), Tree.begin(), Tree.end()); A.insert(A.end(), Names.begin(), Names.end()); A.insert(A.end(), Tags.begin(), Tags.end());
+        A.resize(Da, 0);
+        A.insert(A.end(), T.begin(), T.begin() + 5000);
+        NxCoded X = NxRound("PS3QRC", 1, A);
+        const plugins::Member *M = NxFind(X.Ms, "1n");
+        CHECK(X.Ok && M && M->size == 5000 && std::memcmp(X.C.data() + M->extents[0].at, T.data(), 5000) == 0);
+    }
+    // ---- SAWYER: an object of one RLE chunk (literal runs and runs)
+    {
+        std::vector<uint8_t> D(T.begin(), T.begin() + 3000);
+        D.insert(D.end(), 500, 0);
+        std::vector<uint8_t> R;
+        for (size_t I = 0; I < D.size();) {
+            size_t J = I + 1;
+            while (J < D.size() && D[J] == D[I] && J - I < 125) ++J;
+            if (J - I >= 2) { R.push_back(uint8_t(257 - (J - I))); R.push_back(D[I]); I = J; continue; }
+            size_t E = I;
+            while (E < D.size() && E - I < 125 && !(E + 1 < D.size() && D[E + 1] == D[E] && E - I < 124)) ++E;
+            R.push_back(uint8_t(E - I - 1)); R.insert(R.end(), D.begin() + long(I), D.begin() + long(E)); I = E;
+        }
+        std::vector<uint8_t> A;
+        U32(A, 0x0C58B180); for (char C : std::string("REVCAR  ")) A.push_back(uint8_t(C)); U32(A, 0x1234);
+        A.push_back(1); U32(A, uint32_t(R.size())); A.insert(A.end(), R.begin(), R.end());
+        NxCoded X = NxRound("SAWYER", 1, A);
+        CHECK(X.Ok && X.C == D && X.Ms.size() == 1 && X.Ms[0].path == "00.bin");
+    }
 }
