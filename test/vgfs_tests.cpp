@@ -12954,3 +12954,168 @@ TEST(arc_installers_through_the_host) {
         Listed("MACRSRC", F, "thng/128", T2);
     }
 }
+
+// ==========================================================================
+// The arc-small2 plugins through the host (their own tests: test/plugins/test_smallarc2.c, test_zfs.c, test_dunia.c):
+// a Breath of Fire IV sound bank, an Assassin's Creed sound object, a Thief .csc, a Call of Cthulhu .pc.xbd, a Nintendo
+// wave archive and a Resident Evil 2 offset table list their files as ranges of themselves; an Interstate '76 .zfs (a
+// stored, an LZO1X and an LZO1Y file) and a Far Cry 2 .dat with its .fat are decoded through the host and made again
+// bit for bit by CodedSource.
+// ==========================================================================
+TEST(arc_small2_through_the_host) {
+    std::string Text;
+    for (int I = 0; Text.size() < 30000; ++I) Text += "01sbu01.wav TBX FSAR BAO_0x3650543b " + std::to_string(I % 37) + "\r\n";
+    const std::vector<uint8_t> T(Text.begin(), Text.end());
+    auto U32 = [](std::vector<uint8_t> &B, uint32_t V) { for (int I = 0; I < 4; ++I) B.push_back(uint8_t(V >> (8 * I))); };
+    auto Put32 = [](std::vector<uint8_t> &B, size_t At, uint32_t V) { for (int I = 0; I < 4; ++I) B[At + size_t(I)] = uint8_t(V >> (8 * I)); };
+    auto Wav = [&](std::vector<uint8_t> &B, size_t N, size_t From) {
+        for (char C : std::string("RIFF")) B.push_back(uint8_t(C));
+        U32(B, uint32_t(N - 8));
+        for (char C : std::string("WAVEfmt ")) B.push_back(uint8_t(C));
+        B.insert(B.end(), T.begin() + long(From), T.begin() + long(From + N - 16));
+    };
+    auto Listed = [](const char *Name, const std::vector<uint8_t> &F, const std::string &Path, size_t At, size_t N) {
+        const vg_plugin *P = plugins::Find(Name, 1);
+        CHECK(P != nullptr);
+        if (!P) return;
+        MemByteSource Src(F);
+        std::vector<plugins::Member> Ms; std::string Err;
+        CHECK(plugins::List(*P, Src, Ms, Err));
+        const plugins::Member *M = NxFind(Ms, Path);
+        CHECK(M && M->where == VG_IN_CONTAINER && M->size == N && M->extents.size() == 1 && M->extents[0].at == At);
+        if (!M) std::cerr << "  " << Name << ": no " << Path << " (" << Err << ")\n";
+    };
+    // ---- BOF4SND: 32 definitions, the slot table, two sounds
+    {
+        std::vector<uint8_t> A(776, 0);
+        U32(A, 792); U32(A, 0xFFFFFFFFu); U32(A, 792 + 1000); U32(A, 0x40);
+        Wav(A, 1000, 0); Wav(A, 600, 50);
+        Listed("BOF4SND", A, "001.wav", 1792, 600);
+    }
+    // ---- ACBAO: one stream
+    {
+        std::vector<uint8_t> B;
+        U32(B, 0x5D60FF0Bu); U32(B, 0xD8295DCBu); U32(B, 0x3650543Bu); U32(B, 0); B.push_back(0x0F); B.push_back(1); U32(B, 1);
+        U32(B, 1); U32(B, 40 + 900); U32(B, 0x00011B01u); B.insert(B.end(), 36, 0);
+        for (char C : std::string("OggS")) B.push_back(uint8_t(C));
+        B.insert(B.end(), T.begin(), T.begin() + 896);
+        std::vector<uint8_t> A;
+        U32(A, 0xD8295DCBu); U32(A, uint32_t(B.size())); U32(A, 14);
+        for (char C : std::string("BAO_0x3650543b")) A.push_back(uint8_t(C));
+        A.push_back(0);
+        A.insert(A.end(), B.begin(), B.end());
+        Listed("ACBAO", A, "1.ogg", 49 + 48, 900);
+    }
+    // ---- T3CSC: a schema, then two sounds
+    {
+        std::vector<uint8_t> A = { 13, 0, 5, 0 };
+        for (int I = 0; I < 500; ++I) A.push_back(uint8_t("+blame minor "[I % 13]));
+        Wav(A, 700, 3); Wav(A, 300, 9);
+        Listed("T3CSC", A, "00001.wav", 504 + 700, 300);
+    }
+    // ---- COCXBD: two textures, then the level data
+    {
+        std::vector<uint8_t> A;
+        for (int K = 0; K < 2; ++K) {
+            A.push_back(uint8_t(K)); A.push_back(0);
+            for (char C : std::string("DXT5")) A.push_back(uint8_t(C));
+            A.push_back(32); A.push_back(0); A.push_back(32); A.push_back(0); U32(A, 800);
+            for (char C : std::string("DDS ")) A.push_back(uint8_t(C));
+            A.insert(A.end(), T.begin(), T.begin() + 796);
+        }
+        A.insert(A.end(), T.begin() + 1000, T.begin() + 3000);
+        Listed("COCXBD", A, "001.dds", 14 + 800 + 14, 800);
+    }
+    // ---- BFWAR: one wave
+    {
+        std::vector<uint8_t> A;
+        for (char C : std::string("FWAR")) A.push_back(uint8_t(C));
+        A.push_back(0xFF); A.push_back(0xFE); A.push_back(64); A.push_back(0); U32(A, 0x00010000u); U32(A, 0);
+        A.push_back(2); A.push_back(0); A.push_back(0); A.push_back(0);
+        A.push_back(0x00); A.push_back(0x68); A.push_back(0); A.push_back(0); U32(A, 64); U32(A, 8 + 16);
+        A.push_back(0x01); A.push_back(0x68); A.push_back(0); A.push_back(0); U32(A, 96); U32(A, 8 + 32 + 500);
+        A.resize(64, 0);
+        for (char C : std::string("INFO")) A.push_back(uint8_t(C));
+        U32(A, 24); U32(A, 1); A.push_back(0x00); A.push_back(0x1F); A.push_back(0); A.push_back(0); U32(A, 32); U32(A, 500);
+        A.resize(96, 0);
+        for (char C : std::string("FILE")) A.push_back(uint8_t(C));
+        U32(A, 8 + 32 + 500); A.resize(96 + 8 + 32, 0);
+        for (char C : std::string("FWAV")) A.push_back(uint8_t(C));
+        A.insert(A.end(), T.begin(), T.begin() + 496);
+        Put32(A, 12, uint32_t(A.size()));
+        Listed("BFWAR", A, "0000.bfwav", 96 + 8 + 32, 500);
+    }
+    // ---- RE2BIN: 16 slots, two with data
+    {
+        std::vector<uint8_t> A;
+        U32(A, 64); U32(A, 0); U32(A, 64 + 700);
+        A.resize(64, 0);
+        A.insert(A.end(), T.begin(), T.begin() + 1000);
+        Listed("RE2BIN", A, "0002.bin", 764, 300);
+    }
+    // LZO1X/LZO1Y streams of literals only (the two read them alike): a first literal run, then the end marker
+    auto Lzo = [&](size_t From, size_t N) {
+        std::vector<uint8_t> S = { uint8_t(17 + N) };
+        S.insert(S.end(), T.begin() + long(From), T.begin() + long(From + N));
+        S.push_back(0x11); S.push_back(0); S.push_back(0);
+        return S;
+    };
+    // ---- ZFS: a stored, an LZO1X and an LZO1Y file in one directory block of 4
+    {
+        std::vector<uint8_t> A;
+        for (char C : std::string("ZFSF")) A.push_back(uint8_t(C));
+        U32(A, 1); U32(A, 16); U32(A, 4); U32(A, 3); U32(A, 0); U32(A, 28);
+        const size_t Blk = A.size();
+        U32(A, 0); A.resize(Blk + 4 + 4 * 36, 0);
+        const std::vector<uint8_t> F[3] = { std::vector<uint8_t>(T.begin(), T.begin() + 400), Lzo(400, 200), Lzo(600, 150) };
+        const unsigned Method[3] = { 0, 2, 4 };
+        const uint32_t Ds[3] = { 0, 200, 150 };
+        const char *Name[3] = { "a2fnsg16.pix", "01sbu01.wav", "01sgc12.wav" };
+        for (int K = 0; K < 3; ++K) {
+            const size_t E = Blk + 4 + 36 * size_t(K);
+            std::memcpy(A.data() + E, Name[K], std::strlen(Name[K]));
+            Put32(A, E + 16, uint32_t(A.size())); Put32(A, E + 20, uint32_t(K)); Put32(A, E + 24, uint32_t(F[K].size()));
+            Put32(A, E + 32, Method[K] | Ds[K] << 8);
+            A.insert(A.end(), F[K].begin(), F[K].end());
+        }
+        NxCoded X = NxRound("ZFS", 1, A);
+        const plugins::Member *M = NxFind(X.Ms, "01sgc12.wav");
+        CHECK(X.Ok && X.Ms.size() == 3 && M && M->size == 150 && std::memcmp(X.C.data() + M->extents[0].at, T.data() + 600, 150) == 0);
+    }
+    // ---- DUNIA: a .dat of a stored and an LZO1X file, its .fat the side input
+    {
+        const std::vector<uint8_t> Z = Lzo(1000, 220);
+        std::vector<uint8_t> D(T.begin(), T.begin() + 333), F;
+        D.insert(D.end(), Z.begin(), Z.end());
+        U32(F, 0x46415432u); U32(F, 5); U32(F, 0x301); U32(F, 2);
+        U32(F, 0x20C23D45u); U32(F, 220u << 2 | 1); U32(F, uint32_t(Z.size()) | (333u & 3) << 30); U32(F, 333u >> 2);
+        U32(F, 0x50F54D66u); U32(F, 0); U32(F, 333); U32(F, 0);
+        U32(F, 0);
+        const vg_plugin *P = plugins::Find("DUNIA", 1);
+        CHECK(P != nullptr);
+        if (P) {
+            auto Side = std::make_shared<MemByteSource>(F);
+            MemByteSource Src(D);
+            std::vector<plugins::Member> Ms; std::string Err;
+            CHECK(plugins::List(*P, Src, Ms, Err, { Side }));
+            CHECK(!plugins::List(*P, Src, Ms, Err));                          // without its .fat: refused
+            PcW Cw, Rw; vg_writer CW{ &Cw, PcW::Put }, RW{ &Rw, PcW::Put };
+            vg_reader Rd = PcReader(D), Sd = PcReader(F);
+            char E[512] = "";
+            CHECK(P->decode_sides(&Rd, &Sd, &CW, &RW, E, sizeof E) == VG_OK);
+            plugins::List(*P, Src, Ms, Err, { Side });
+            const plugins::Member *M = NxFind(Ms, "20c23d45");
+            CHECK(M && M->where == VG_IN_CONTENT && M->size == 220 && M->extents.size() == 1);
+            if (M && M->extents.size() == 1 && M->extents[0].at + 220 <= Cw.B.size()) CHECK(std::memcmp(Cw.B.data() + M->extents[0].at, T.data() + 1000, 220) == 0);
+            auto Out = plugins::CodedSource(*P, std::make_shared<MemByteSource>(Cw.B), std::make_shared<MemByteSource>(Rw.B), Err, { Side });
+            CHECK(Out != nullptr);
+            if (Out) {
+                CHECK_EQ(Out->size(), uint64_t(D.size()));
+                std::vector<uint8_t> Got(D.size());
+                bool Ok = true;
+                for (size_t At = 0; At < D.size() && Ok; At += 101) Ok = Out->preadAll(Got.data() + At, std::min<size_t>(101, D.size() - At), At);
+                CHECK(Ok && Got == D);
+            } else std::cerr << "  CodedSource: " << Err << "\n";
+        }
+    }
+}
