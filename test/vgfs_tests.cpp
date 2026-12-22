@@ -12692,12 +12692,19 @@ TEST(stage2_archives_through_the_host) {
     }
     // ---- REPAK
     {
+        // (a whole TIM picture, as REPAK's recognise wants since arc-recognise: id 0x10, type 2 (16 bits a pixel, no CLUT),
+        //  one image block of w x 1 pixels holding T's bytes)
+        std::vector<uint8_t> Tim = { 0x10, 0, 0, 0, 2, 0, 0, 0 };
+        const uint32_t Px = uint32_t(T.size() / 2), Bl = 12 + 2 * Px;
+        for (int I = 0; I < 4; ++I) Tim.push_back(uint8_t(Bl >> (8 * I)));
+        Tim.insert(Tim.end(), { 0, 0, 0, 0, uint8_t(Px), uint8_t(Px >> 8), 1, 0 });
+        Tim.insert(Tim.end(), T.begin(), T.begin() + 2 * Px);
         relzw *W = relzw_new();
-        std::vector<uint8_t> S(T.size() * 2);
-        S.resize(relzw_encode(W, T.data(), T.size(), S.data(), S.size()));
+        std::vector<uint8_t> S(Tim.size() * 2);
+        S.resize(relzw_encode(W, Tim.data(), Tim.size(), S.data(), S.size()));
         relzw_free(W);
         NxCoded X = NxRound("REPAK", 1, S);
-        CHECK(X.Ok && X.C == T && X.Ms.size() == 1 && X.Ms[0].path == "data");
+        CHECK(X.Ok && X.C == Tim && X.Ms.size() == 1 && X.Ms[0].path == "data");
     }
     // ---- RETROPAK: one resource, its one block kept as it is (a negative size)
     {
