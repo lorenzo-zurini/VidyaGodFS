@@ -475,6 +475,7 @@ extern const vg_plugin vg_plugin_dmcn;
 /* (end arc-screen1) */
 /* arc-screen2 */
 extern const vg_plugin vg_plugin_ubimap;
+extern const vg_plugin vg_plugin_eaabk2;
 /* (end arc-screen2) */
 /* (end archives-1221) */
 const vg_plugin *const vg_plugins[] = {
@@ -944,6 +945,7 @@ const vg_plugin *const vg_plugins[] = {
     /* (end arc-screen1) */
     /* arc-screen2 */
     &vg_plugin_ubimap,
+    &vg_plugin_eaabk2,
     /* (end arc-screen2) */
     /* (end archives-1221) */
     NULL

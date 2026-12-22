@@ -1,4 +1,4 @@
-/* eaabk.c - the EAABK format plugin, version 1 (vgplugin.h): Electronic Arts' audio banks (.abk, "ABKC"), as Need for
+/* eaabk.c - the EAABK format plugin, versions 1 and 2 (vgplugin.h): Electronic Arts' audio banks (.abk, "ABKC"), as Need for
  * Speed: Underground ships them (Sound/CAR_<n>/ENG_<n>/<name>.abk and Sound/TURBO/<name>.abk: 60 files): an engine module (the bank's
  * sound scripts and its compiled code) with a "BNKl" sound bank inside it. A listed-only format: every sound's data is
  * one range of the file, so list gives VG_IN_CONTAINER extents and there is no decode, no encoder and no record. It reads
@@ -20,7 +20,21 @@
  *
  * Recognised: "ABKC" at 0, the size at 0x14 equal to the file's, "BNKl" at B, the bank inside the file, at least one
  * sound, every sound header read to its FF inside the bank and every data start inside the bank, after the headers. Bounds: at most 4096 slots, 256 tags a header.
+ *
+ * VERSION 2 lists an ABKC module as version 1 does (the same members), and also a file of BARE banks: Harry Potter:
+ * Quidditch World Cup's Audio/banks.dat (57 MB, the game finds its banks by the offsets in banks.fat, packed inside
+ * cats.ccd: not read here). Its ITEMS lie on 128-byte boundaries (zeros between them): a BNKl bank (as above, its data
+ * offsets from the bank's start), or a STREAM TABLE: a count N (1 to 4096), N offsets from the table's start (ascending,
+ * multiples of 128, the first past the offsets), each to an EA SCHl stream (blocks "SC?l" of a tag and a 32-bit size,
+ * header included, from "SCHl" to "SCEl"; easchl.c describes them) ending before the next one begins: the sounds a bank
+ * streams rather than holds. The walk starts with a bank at 0 and goes from each item's end to the next 128-byte
+ * boundary; it stops at the first boundary that holds neither a bank nor a table (banks.dat ends with 64,768 bytes of
+ * neither, which stay in the file) or at the file's end. MEMBERS: "<item offset, 8 hexadecimal digits>/<slot>.snd" for a
+ * bank's sounds (zero-padded to its last slot's width, ranges as above) and "<item offset>/<n>.asf" for a table's
+ * streams (zero-padded to its count's width; each stream from its "SCHl" to its "SCEl"'s end). A bank or a table whose
+ * streams break refuses the file. Bounds: 65536 items, banks of 64 MiB, 2^20 blocks a stream.
  */
+#include "arcnames.h"
 #include "vgplugin.h"
 
 #include <stdarg.h>
@@ -46,19 +60,15 @@ static uint32_t rd32(const unsigned char *p) { return rd16(p) | rd16(p + 2) << 1
 
 typedef struct snd { uint32_t slot; uint64_t at, n; } snd;
 
-/* the sounds (slot, data start, size), sorted by data start; their count, or -1 (why in err) */
-static long walk(const vg_reader *c, snd **out, char *err, size_t errlen)
+/* the sounds (slot, data start, size) of the BNKl bank at B (b: its first 16 bytes, "BNKl" checked), sorted by data
+ * start; their count, or -1 (why in err). *size_out: the bank's size. */
+static long bank_walk(const vg_reader *c, uint64_t B, const unsigned char *b, snd **out, uint64_t *size_out, char *err, size_t errlen)
 {
     *out = NULL;
-    unsigned char h[32];
-    if (c->size < 64 || c->read(c->ctx, 0, h, 32) != VG_OK || memcmp(h, "ABKC", 4) != 0) { seterr(err, errlen, "not an ABKC bank"); return -1; }
-    if (rd32(h + 0x14) != c->size) { seterr(err, errlen, "the header's size %u is not the file's", rd32(h + 0x14)); return -1; }
-    const uint64_t B = rd32(h + 0x18);
-    unsigned char b[16];
-    if (B < 32 || B > c->size - 16 || c->read(c->ctx, B, b, 16) != VG_OK || memcmp(b, "BNKl", 4) != 0) { seterr(err, errlen, "no BNKl bank where the header says"); return -1; }
     const uint32_t n = rd16(b + 6);
     const uint64_t S = rd32(b + 8);
     if (n == 0 || n > ABK_MAX_SLOTS || S < 20 + 4ull * n || S > c->size - B) { seterr(err, errlen, "a bank of %u slots and %llu bytes that does not fit", n, (unsigned long long)S); return -1; }
+    if (size_out) *size_out = S;
     unsigned char *bank = malloc((size_t)S);
     snd *s = calloc(n, sizeof *s);
     long k = -1;
@@ -114,6 +124,148 @@ done:
     return k;
 }
 
+/* an ABKC module's sounds (bank_walk's) */
+static long walk(const vg_reader *c, snd **out, char *err, size_t errlen)
+{
+    *out = NULL;
+    unsigned char h[32];
+    if (c->size < 64 || c->read(c->ctx, 0, h, 32) != VG_OK || memcmp(h, "ABKC", 4) != 0) { seterr(err, errlen, "not an ABKC bank"); return -1; }
+    if (rd32(h + 0x14) != c->size) { seterr(err, errlen, "the header's size %u is not the file's", rd32(h + 0x14)); return -1; }
+    const uint64_t B = rd32(h + 0x18);
+    unsigned char b[16];
+    if (B < 32 || B > c->size - 16 || c->read(c->ctx, B, b, 16) != VG_OK || memcmp(b, "BNKl", 4) != 0) { seterr(err, errlen, "no BNKl bank where the header says"); return -1; }
+    return bank_walk(c, B, b, out, NULL, err, errlen);
+}
+
+/* ---- version 2: files of bare banks and stream tables ---- */
+
+#define SEQ_ALIGN 128u
+#define SEQ_MAX_ITEMS 65536u
+#define SEQ_MAX_STREAMS 4096u
+#define SCHL_MAX_BLOCKS (1u << 20)
+#define SEQ_MAX_BANK (64u << 20)
+
+typedef struct ent { char name[32]; uint64_t at, n; } ent;
+typedef struct entv { ent *v; size_t n, cap; } entv;
+
+static int ent_push(entv *E, const char *name, uint64_t at, uint64_t n)
+{
+    if (E->n == E->cap) {
+        if (E->n >= VG_MAX_MEMBERS) return VG_ERR;
+        size_t cap = E->cap ? E->cap * 2 : 256;
+        ent *v = realloc(E->v, cap * sizeof *v);
+        if (!v) return VG_ERR;
+        E->v = v;
+        E->cap = cap;
+    }
+    ent *e = &E->v[E->n++];
+    snprintf(e->name, sizeof e->name, "%s", name);
+    e->at = at;
+    e->n = n;
+    return VG_OK;
+}
+
+static int width(uint64_t v)
+{
+    int w = 1;
+    for (; v >= 10; v /= 10) ++w;
+    return w;
+}
+
+/* the end of the SCHl stream at p (its "SCEl" block's end), or 0 when its blocks break before it */
+static uint64_t schl_end(const vg_reader *c, uint64_t p)
+{
+    for (uint32_t k = 0; k < SCHL_MAX_BLOCKS; ++k) {
+        unsigned char b[8];
+        if (p > c->size - 8 || c->read(c->ctx, p, b, 8) != VG_OK) return 0;
+        if (b[0] != 'S' || b[1] != 'C' || b[3] != 'l' || (k == 0) != (b[2] == 'H')) return 0;
+        const uint64_t n = rd32(b + 4);
+        if (n < 8 || n > c->size - p) return 0;
+        p += n;
+        if (b[2] == 'E') return p;
+    }
+    return 0;
+}
+
+/* whether a stream table begins at pos: its count and offsets (into *offs, malloc'd), else 0 */
+static uint32_t table_at(const vg_reader *c, uint64_t pos, uint32_t **offs)
+{
+    *offs = NULL;
+    unsigned char h[4];
+    if (pos > c->size - 8 || c->read(c->ctx, pos, h, 4) != VG_OK) return 0;
+    const uint32_t n = rd32(h);
+    if (n == 0 || n > SEQ_MAX_STREAMS || 4ull + 4ull * n > c->size - pos) return 0;
+    unsigned char *t = malloc(4u * n);
+    uint32_t *o = malloc((size_t)n * sizeof *o);
+    if (!t || !o || c->read(c->ctx, pos + 4, t, 4u * n) != VG_OK) { free(t); free(o); return 0; }
+    uint32_t ok = n;
+    for (uint32_t i = 0; i < n && ok; ++i) {
+        o[i] = rd32(t + 4 * i);
+        if (o[i] % SEQ_ALIGN || (i == 0 ? o[i] < 4u + 4u * n : o[i] <= o[i - 1]) || o[i] > c->size - pos) ok = 0;
+    }
+    free(t);
+    unsigned char m[4];
+    if (ok && (pos + o[0] > c->size - 4 || c->read(c->ctx, pos + o[0], m, 4) != VG_OK || memcmp(m, "SCHl", 4) != 0)) ok = 0;
+    if (!ok) { free(o); return 0; }
+    *offs = o;
+    return n;
+}
+
+/* every member of a file of bare banks (version 2) into E. VG_OK, or VG_ERR with err set */
+static int seq_walk(const vg_reader *c, entv *E, char *err, size_t errlen)
+{
+    memset(E, 0, sizeof *E);
+    uint64_t pos = 0;
+    int rc = VG_ERR;
+    for (uint32_t item = 0; pos < c->size; ++item) {
+        if (item >= SEQ_MAX_ITEMS) { seterr(err, errlen, "more than %u banks and tables", SEQ_MAX_ITEMS); goto fail; }
+        unsigned char b[16];
+        uint64_t end;
+        char nm[32];
+        if (c->size - pos >= 16 && c->read(c->ctx, pos, b, 16) == VG_OK && memcmp(b, "BNKl", 4) == 0) {
+            if (rd32(b + 8) > SEQ_MAX_BANK) { seterr(err, errlen, "the bank at %llu is larger than %u bytes", (unsigned long long)pos, SEQ_MAX_BANK); goto fail; }
+            snd *s;
+            uint64_t S = 0;
+            const long k = bank_walk(c, pos, b, &s, &S, err, errlen);
+            if (k <= 0) goto fail;
+            uint32_t last = 0;
+            for (long i = 0; i < k; ++i) if (s[i].slot > last) last = s[i].slot;
+            const int w = width(last);
+            for (long i = 0; i < k; ++i) {
+                snprintf(nm, sizeof nm, "%08llx/%0*u.snd", (unsigned long long)pos, w, s[i].slot);
+                if (ent_push(E, nm, s[i].at, s[i].n) != VG_OK) { free(s); seterr(err, errlen, "too many members, or out of memory"); goto fail; }
+            }
+            free(s);
+            end = pos + S;
+        } else if (item == 0) {
+            seterr(err, errlen, "no BNKl bank at the start");
+            goto fail;
+        } else {
+            uint32_t *o;
+            const uint32_t n = table_at(c, pos, &o);
+            if (n == 0) break;   /* neither: the walk ends, the rest stays in the file */
+            const int w = width(n - 1);
+            end = 0;
+            for (uint32_t i = 0; i < n; ++i) {
+                const uint64_t at = pos + o[i];
+                const uint64_t e = at >= end ? schl_end(c, at) : 0;
+                if (e == 0 || (i + 1 < n && e > pos + o[i + 1])) { free(o); seterr(err, errlen, "the stream table at %llu: stream %u does not run to its end before the next", (unsigned long long)pos, i); goto fail; }
+                snprintf(nm, sizeof nm, "%08llx/%0*u.asf", (unsigned long long)pos, w, i);
+                if (ent_push(E, nm, at, e - at) != VG_OK) { free(o); seterr(err, errlen, "too many members, or out of memory"); goto fail; }
+                end = e;
+            }
+            free(o);
+        }
+        pos = end + (SEQ_ALIGN - end % SEQ_ALIGN) % SEQ_ALIGN;
+    }
+    if (E->n == 0) { seterr(err, errlen, "no sound"); goto fail; }
+    return VG_OK;
+fail:
+    free(E->v);
+    memset(E, 0, sizeof *E);
+    return rc;
+}
+
 static int eaabk_recognise(const vg_reader *c)
 {
     snd *s;
@@ -156,6 +308,54 @@ const vg_plugin vg_plugin_eaabk = {
     "data by its slot, listed",
     eaabk_recognise,
     eaabk_list,
+    NULL,
+    NULL,
+    NULL,
+    NULL,
+    NULL,
+    0, NULL, NULL, NULL, NULL   /* no side inputs */
+};
+
+static int eaabk2_recognise(const vg_reader *c)
+{
+    unsigned char h[4];
+    if (c->size < 20 || c->read(c->ctx, 0, h, 4) != VG_OK) return 0;
+    if (memcmp(h, "ABKC", 4) == 0) return eaabk_recognise(c);
+    if (memcmp(h, "BNKl", 4) != 0) return 0;
+    entv E;
+    if (seq_walk(c, &E, NULL, 0) != VG_OK) return 0;
+    free(E.v);
+    return 1;
+}
+
+static int eaabk2_list(const vg_reader *c, vg_member_fn fn, void *user, char *err, size_t errlen)
+{
+    unsigned char h[4];
+    if (c->size >= 4 && c->read(c->ctx, 0, h, 4) == VG_OK && memcmp(h, "ABKC", 4) == 0) return eaabk_list(c, fn, user, err, errlen);
+    entv E;
+    if (seq_walk(c, &E, err, errlen) != VG_OK) return VG_ERR;
+    vgarc_entry *e = calloc(E.n, sizeof *e);
+    if (!e) { free(E.v); seterr(err, errlen, "out of memory"); return VG_ERR; }
+    for (size_t i = 0; i < E.n; ++i) {
+        e[i].name = (const unsigned char *)E.v[i].name;
+        e[i].name_n = strlen(E.v[i].name);
+        e[i].at = E.v[i].at;
+        e[i].n = E.v[i].n;
+    }
+    int rc = vgarc_emit(e, E.n, 0, VG_IN_CONTAINER, "eaabk", fn, user, err, errlen);
+    free(e);
+    free(E.v);
+    return rc;
+}
+
+const vg_plugin vg_plugin_eaabk2 = {
+    VG_PLUGIN_ABI,
+    "EAABK",
+    2,
+    "Electronic Arts audio banks: an \"ABKC\" module's \"BNKl\" bank as version 1, and files of bare BNKl banks and SCHl "
+    "stream tables on 128-byte boundaries (Harry Potter: Quidditch World Cup's banks.dat): each sound and stream, listed",
+    eaabk2_recognise,
+    eaabk2_list,
     NULL,
     NULL,
     NULL,
