@@ -216,8 +216,18 @@ static void case_lhsad(void)
     p32(a.p + tab + 4 + 640 + 256 + 12, (uint32_t)s2);
     p32(a.p + tab, 3);                                /* (a count the table's size does not hold) */
     CHECK(refused(&a));
+    p32(a.p + tab, 1);                                /* (a count of fewer entries than the table holds) */
+    CHECK(refused(&a));
     p32(a.p + tab, 2);
     listed("sad again", &a, 4);
+    {   /* a last segment stating more bytes than the file holds */
+        ptest_buf b = { 0 };
+        wbytes(&b, a.p, a.n);
+        char nm[32] = "LHAudioWaveNumTable";
+        wbytes(&b, nm, 32); w32(&b, 1000); wbytes(&b, D, 10);
+        CHECK(refused(&b));
+        free(b.p);
+    }
     free(a.p); free(w.p); free(t.p);
 }
 
