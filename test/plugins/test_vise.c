@@ -72,6 +72,15 @@ static void cases(void)
     /* not recognised: the trailer changed; a count the files do not follow (5 files claimed) */
     make(&a, t, 0, 0, 0); CHECK(ps_recognise(P, a.p, a.n) == 0); free(a.p);
     make(&a, t, 1, 1, 0); CHECK(ps_recognise(P, a.p, a.n) == 0); free(a.p);
+    make(&a, t, 0, 1, 0);   /* a name with a control byte: no file chain */
+    {
+        size_t at = 0;
+        for (size_t k = 0; k + 12 < a.n; ++k) if (memcmp(a.p + k, "vise32ex.dll", 12) == 0) { at = k; break; }
+        CHECK(at != 0);
+        a.p[at + 4] = 0x07;
+        CHECK(ps_recognise(P, a.p, a.n) == 0);
+    }
+    free(a.p);
     /* a file that does not inflate: kept raw, not listed, the rest made again */
     make(&a, t, 0, 1, 1);
     {
