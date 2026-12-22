@@ -459,6 +459,15 @@ extern const vg_plugin vg_plugin_cricsb;
 /* (end arc-audit) */
 /* arc-rulings */
 extern const vg_plugin vg_plugin_ampvtc;
+extern const vg_plugin vg_plugin_unityclip;
+extern const vg_plugin vg_plugin_nwnbmu;
+extern const vg_plugin vg_plugin_bof4bgm;
+extern const vg_plugin vg_plugin_i76gpw;
+extern const vg_plugin vg_plugin_rsdogg;
+extern const vg_plugin vg_plugin_uesound;
+extern const vg_plugin vg_plugin_shimsdb;
+extern const vg_plugin vg_plugin_arxtea;
+extern const vg_plugin vg_plugin_mp2agsc;
 /* (end arc-rulings) */
 /* (end archives-1221) */
 const vg_plugin *const vg_plugins[] = {
@@ -912,6 +921,15 @@ const vg_plugin *const vg_plugins[] = {
     /* (end arc-audit) */
     /* arc-rulings */
     &vg_plugin_ampvtc,
+    &vg_plugin_unityclip,
+    &vg_plugin_nwnbmu,
+    &vg_plugin_bof4bgm,
+    &vg_plugin_i76gpw,
+    &vg_plugin_rsdogg,
+    &vg_plugin_uesound,
+    &vg_plugin_shimsdb,
+    &vg_plugin_arxtea,
+    &vg_plugin_mp2agsc,
     /* (end arc-rulings) */
     /* (end archives-1221) */
     NULL

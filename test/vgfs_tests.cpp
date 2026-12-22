@@ -16955,8 +16955,10 @@ TEST(arc_audit_plain_audit_plugins_through_the_host) {
 
 // ==========================================================================
 // arc-rulings (12-22): the coordinator's rulings on the plain audit's section 4, through the host (their own tests:
-// test/plugins/test_ampvtc.c, ...). AMPVTC 1: an Amplify Texture cache (a GUID, an index, one page record of four JPEG
-// files and four zlib planes) lists every part as a range of the container.
+// test/plugins/test_ampvtc.c, test_wholefile.c, test_unityclip.c, ...). AMPVTC 1: an Amplify Texture cache (a GUID, an
+// index, one page record of four JPEG files and four zlib planes) lists every part as a range of the container. Ruling 1,
+// a header around whole files: NWNBMU 1, BOF4BGM 1, I76GPW 1, RSDOGG 1, UNITYCLIP 1, UESOUND 1, ARXTEA 1, MP2AGSC 1 and
+// SHIMSDB 1 each list their inner files.
 // ==========================================================================
 TEST(arc_rulings_whole_files_listed_through_the_host) {
     std::string Err;
@@ -16996,5 +16998,107 @@ TEST(arc_rulings_whole_files_listed_through_the_host) {
         CHECK(ListOf("AMPVTC", 1, A, Ms) && Ms.size() == 8 && (J = NxFind(Ms, "000000_2.jpg")) && J->where == VG_IN_CONTAINER
               && J->extents.size() == 1 && J->extents[0].at == At[2] && J->size == 35
               && (Z = NxFind(Ms, "000000_7.zlib")) && Z->extents[0].at == At[7] && Z->size == A.size() - At[7]);
+    }
+    auto W32 = [](std::vector<uint8_t> &B, uint32_t V) { for (int I = 0; I < 4; ++I) B.push_back(uint8_t(V >> (8 * I))); };
+    auto Wav = [&](std::vector<uint8_t> &B, uint32_t N) { B.insert(B.end(), { 'R', 'I', 'F', 'F' }); W32(B, 4 + N); B.insert(B.end(), { 'W', 'A', 'V', 'E' }); for (uint32_t K = 0; K < N; ++K) B.push_back(uint8_t(K)); };
+    auto Frames = [](std::vector<uint8_t> &B, int K) { for (int F = 0; F < K; ++F) { B.insert(B.end(), { 0xFF, 0xFB, 0x90, 0x44 }); B.resize(B.size() + 413, uint8_t(F)); } };
+    // NWNBMU 1: "BMU V1.0" and an MP3 stream
+    {
+        std::vector<uint8_t> A = { 'B', 'M', 'U', ' ', 'V', '1', '.', '0' };
+        Frames(A, 2);
+        std::vector<plugins::Member> Ms;
+        CHECK(ListOf("NWNBMU", 1, A, Ms) && Ms.size() == 1 && Ms[0].path == "data.mp3" && Ms[0].extents[0].at == 8 && Ms[0].size == A.size() - 8);
+    }
+    // BOF4BGM 1: two tracks
+    {
+        std::vector<uint8_t> A, T1, T2;
+        Frames(T1, 2); Frames(T2, 1);
+        W32(A, 0x31); W32(A, 0x8E6E00); W32(A, 32); W32(A, uint32_t(T1.size()));
+        W32(A, 0x31); W32(A, 0x8E6E01); W32(A, uint32_t(32 + T1.size())); W32(A, uint32_t(T2.size()));
+        A.insert(A.end(), T1.begin(), T1.end()); A.insert(A.end(), T2.begin(), T2.end());
+        std::vector<plugins::Member> Ms;
+        const plugins::Member *M = nullptr;
+        CHECK(ListOf("BOF4BGM", 1, A, Ms) && Ms.size() == 2 && (M = NxFind(Ms, "01_008e6e01.mp3")) && M->extents[0].at == 32 + T1.size());
+    }
+    // I76GPW 1: "GAS0", 24 bytes, a RIFF WAVE file
+    {
+        std::vector<uint8_t> A = { 'G', 'A', 'S', '0' };
+        A.resize(28, 0xFF);
+        Wav(A, 40);
+        std::vector<plugins::Member> Ms;
+        CHECK(ListOf("I76GPW", 1, A, Ms) && Ms.size() == 1 && Ms[0].path == "data.wav" && Ms[0].extents[0].at == 28 && Ms[0].size == 52);
+    }
+    // RSDOGG 1: "RSD6OOGV", a 2,048-byte head, one Ogg page with the end-of-stream flag
+    {
+        std::vector<uint8_t> A = { 'R', 'S', 'D', '6', 'O', 'O', 'G', 'V' };
+        A.resize(2048, 0);
+        A.insert(A.end(), { 'O', 'g', 'g', 'S', 0, 6 });
+        A.resize(A.size() + 20, 0);
+        A.push_back(1); A.push_back(30);
+        A.resize(A.size() + 30, 0x5A);
+        std::vector<plugins::Member> Ms;
+        CHECK(ListOf("RSDOGG", 1, A, Ms) && Ms.size() == 1 && Ms[0].path == "data.ogg" && Ms[0].extents[0].at == 2048 && Ms[0].size == 58);
+    }
+    // UNITYCLIP 1: an AudioClip "title" whose m_AudioData is a RIFF WAVE file
+    {
+        std::vector<uint8_t> A;
+        W32(A, 5); A.insert(A.end(), { 't', 'i', 't', 'l', 'e', 0, 0, 0 });
+        W32(A, 2); W32(A, 20);
+        std::vector<uint8_t> W;
+        Wav(W, 30);
+        W32(A, uint32_t(W.size())); A.insert(A.end(), W.begin(), W.end()); A.resize(A.size() + 2, 0);
+        std::vector<plugins::Member> Ms;
+        CHECK(ListOf("UNITYCLIP", 1, A, Ms) && Ms.size() == 1 && Ms[0].path == "title.wav" && Ms[0].extents[0].at == 24 && Ms[0].size == 42);
+    }
+    // UESOUND 1: an Unreal Gold Sound export: None, the format, a 32-bit position, a compact-index length, a RIFF WAVE file
+    {
+        std::vector<uint8_t> A = { 0x00, 0x01, 0xAD, 0xA7, 0x06, 0x00 };
+        std::vector<uint8_t> W;
+        Wav(W, 88);                                   // (100 bytes: the compact index 0x64 is 0x40 | 0x24, then 0x01)
+        A.push_back(0x40 | (100 & 0x3F)); A.push_back(100 >> 6);
+        A.insert(A.end(), W.begin(), W.end());
+        std::vector<plugins::Member> Ms;
+        CHECK(ListOf("UESOUND", 1, A, Ms) && Ms.size() == 1 && Ms[0].path == "data.wav" && Ms[0].extents[0].at == 8 && Ms[0].size == 100);
+    }
+    // ARXTEA 1: "Theo Animation File", then a key frame's sound: a 256-byte name, its size, a RIFF WAVE file
+    {
+        std::vector<uint8_t> A(300, 0);
+        const std::string Magic = "Theo Animation File";
+        std::copy(Magic.begin(), Magic.end(), A.begin());
+        std::vector<uint8_t> Nm(256, 0);
+        Nm[0] = 'b'; Nm[1] = 'e'; Nm[2] = 'l'; Nm[3] = 'l';
+        A.insert(A.end(), Nm.begin(), Nm.end());
+        std::vector<uint8_t> W;
+        Wav(W, 64);
+        W32(A, uint32_t(W.size()));
+        const size_t At = A.size();
+        A.insert(A.end(), W.begin(), W.end());
+        A.resize(A.size() + 40, 7);
+        std::vector<plugins::Member> Ms;
+        CHECK(ListOf("ARXTEA", 1, A, Ms) && Ms.size() == 1 && Ms[0].path == "00_bell.wav" && Ms[0].extents[0].at == At && Ms[0].size == W.size());
+    }
+    // MP2AGSC 1: version 1, "Gibs", an id, four sizes (big-endian), the parts, padding
+    {
+        auto B32 = [](std::vector<uint8_t> &B, uint32_t V) { for (int I = 3; I >= 0; --I) B.push_back(uint8_t(V >> (8 * I))); };
+        std::vector<uint8_t> A;
+        B32(A, 1); A.insert(A.end(), { 'G', 'i', 'b', 's', 0, 0x02, 0xB7 });
+        B32(A, 16); B32(A, 8); B32(A, 4); B32(A, 64);
+        A.resize(A.size() + 92 + 20, 0x33);
+        std::vector<plugins::Member> Ms;
+        const plugins::Member *M = nullptr;
+        CHECK(ListOf("MP2AGSC", 1, A, Ms) && Ms.size() == 4 && (M = NxFind(Ms, "Gibs.samp")) && M->extents[0].at == 27 + 28 && M->size == 64);
+    }
+    // SHIMSDB 1: "sdbf", a database list holding a 0x700C list (no name) with a compound file in a binary tag
+    {
+        std::vector<uint8_t> A = { 2, 0, 0, 0, 0x41, 0x2A, 0, 0, 's', 'd', 'b', 'f' };
+        std::vector<uint8_t> Cf = { 0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1 };
+        Cf.resize(512, 0x11);
+        std::vector<uint8_t> L = { 0x03, 0x90 };
+        W32(L, uint32_t(Cf.size())); L.insert(L.end(), Cf.begin(), Cf.end());
+        std::vector<uint8_t> D = { 0x0C, 0x70 };
+        W32(D, uint32_t(L.size())); D.insert(D.end(), L.begin(), L.end());
+        A.push_back(0x01); A.push_back(0x70); W32(A, uint32_t(D.size())); A.insert(A.end(), D.begin(), D.end());
+        std::vector<plugins::Member> Ms;
+        CHECK(ListOf("SHIMSDB", 1, A, Ms) && Ms.size() == 1 && Ms[0].path == "00000030.cfb" && Ms[0].extents[0].at == 30 && Ms[0].size == 512);
     }
 }
