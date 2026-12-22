@@ -213,6 +213,10 @@ static void case_lzexe(void)
         }
         free_listing(&l);
         free(c.p); free(rec.p);
+        a.p[0x1F] = v91 ? '2' : '8';                  /* ("LZ92", "LZ08": not LZEXE's) */
+        rd = ptest_reader(&m, a.p, a.n);
+        CHECK(!P->recognise(&rd));
+        a.p[0x1F] = v91 ? '1' : '9';
         fuzz_archive(v91 ? "lz91" : "lz09", a.p, a.n, 60);
         fuzz_record(v91 ? "lz91" : "lz09", a.p, a.n, 150);
         free(a.p);
