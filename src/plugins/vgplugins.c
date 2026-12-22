@@ -450,6 +450,9 @@ extern const vg_plugin vg_plugin_rolbig2;
 extern const vg_plugin vg_plugin_sap;
 extern const vg_plugin vg_plugin_peovl3;
 extern const vg_plugin vg_plugin_zstwrap;
+extern const vg_plugin vg_plugin_eaabk;
+extern const vg_plugin vg_plugin_sh4arc;
+extern const vg_plugin vg_plugin_zbdsnd;
 /* (end arc-audit) */
 /* (end archives-1221) */
 const vg_plugin *const vg_plugins[] = {
@@ -894,6 +897,9 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_sap,
     &vg_plugin_peovl3,
     &vg_plugin_zstwrap,
+    &vg_plugin_eaabk,
+    &vg_plugin_sh4arc,
+    &vg_plugin_zbdsnd,
     /* (end arc-audit) */
     /* (end archives-1221) */
     NULL
