@@ -17,12 +17,17 @@
  *                         not probed
  *     --scan BYTES        how much of an item the signature scan reads (default 16 MiB)
  *     --quiet-plain       print only items a plugin took and items marked CONTAINER?
+ *     --dump DIR PATTERN  also write a copy of every item (any depth) whose path holds PATTERN into DIR ("" for all),
+ *                         streamed, named <count>.<tail of its path>; "#dump" lines name them
+ *     --dump-max N        at most N copies (default 50)
+ *     --dump-head HEX     only copies of items whose first bytes are these (hex)
  *
  * Decoded content goes to unnamed temporary files ($TMPDIR, else /tmp): point TMPDIR at SSD scratch, and run it under
  * a memory limit when it walks real files. Exit 0; 2 on a usage error. */
 #define _GNU_SOURCE
 #include "vgplugin.h"
 
+#include <ctype.h>
 #include <dirent.h>
 #include <math.h>
 #include <stdio.h>
@@ -31,6 +36,9 @@
 #include <sys/stat.h>
 
 static int MAXDEPTH = 8, QUIET = 0;
+static const char *DUMPDIR = NULL, *DUMPPAT = NULL;   /* --dump DIR PATTERN: write items whose path holds PATTERN */
+static unsigned DUMPN = 0, DUMPMAX = 50;
+static unsigned char DUMPHEAD[16]; static size_t DUMPHEADN = 0;   /* --dump-head HEX: only items starting so */
 static uint64_t MAXDEC = 4ull << 30, SCAN = 16u << 20;
 
 /* ---- readers: a file, or extents of another reader ---------------------------------------------------------------- */
@@ -171,9 +179,35 @@ static void head_hex(const vg_reader *r, char *out)
     if (!k) strcpy(out, "-");
 }
 
+static void dump(const vg_reader *r, const char *path)
+{
+    /* (a copy of one item, streamed in 1 MiB pieces, named by its count and the tail of its path) */
+    if (!DUMPDIR || !strstr(path, DUMPPAT) || DUMPN >= DUMPMAX) return;
+    if (DUMPHEADN) {
+        unsigned char h[16];
+        if (r->size < DUMPHEADN || r->read(r->ctx, 0, h, DUMPHEADN) != VG_OK || memcmp(h, DUMPHEAD, DUMPHEADN)) return;
+    }
+    const char *t = path + (strlen(path) > 60 ? strlen(path) - 60 : 0);
+    char fn[4200];
+    int o = snprintf(fn, sizeof fn, "%s/%03u.", DUMPDIR, DUMPN++);
+    for (; *t && o < (int)sizeof fn - 1; ++t) fn[o++] = (isalnum((unsigned char)*t) || *t == '.' || *t == '-') ? *t : '_';
+    fn[o] = 0;
+    FILE *w = fopen(fn, "wb");
+    if (!w) return;
+    unsigned char *b = malloc(1u << 20);
+    for (uint64_t at = 0; b && at < r->size; at += 1u << 20) {
+        size_t k = r->size - at < (1u << 20) ? (size_t)(r->size - at) : (1u << 20);
+        if (r->read(r->ctx, at, b, k) != VG_OK || fwrite(b, 1, k, w) != k) break;
+    }
+    free(b);
+    fclose(w);
+    printf("#dump\t%s\t%s\n", fn, path);
+}
+
 static void probe(const vg_reader *r, const char *path, int depth)
 {
     char hex[40], why[256], hint[256] = "";
+    dump(r, path);
     head_hex(r, hex);
     const vg_plugin *took = NULL, *side = NULL;
     mlist l = { 0 };
@@ -313,10 +347,20 @@ int main(int argc, char **argv)
         else if (k + 1 < argc && !strcmp(argv[k], "--depth")) MAXDEPTH = atoi(argv[++k]);
         else if (k + 1 < argc && !strcmp(argv[k], "--max-decode")) MAXDEC = strtoull(argv[++k], NULL, 10);
         else if (k + 1 < argc && !strcmp(argv[k], "--scan")) SCAN = strtoull(argv[++k], NULL, 10);
+        else if (k + 2 < argc && !strcmp(argv[k], "--dump")) { DUMPDIR = argv[++k]; DUMPPAT = argv[++k]; }
+        else if (k + 1 < argc && !strcmp(argv[k], "--dump-max")) DUMPMAX = (unsigned)atoi(argv[++k]);
+        else if (k + 1 < argc && !strcmp(argv[k], "--dump-head")) {
+            const char *h = argv[++k];
+            for (DUMPHEADN = 0; DUMPHEADN < 16 && h[2 * DUMPHEADN] && h[2 * DUMPHEADN + 1]; ++DUMPHEADN) {
+                unsigned v;
+                if (sscanf(h + 2 * DUMPHEADN, "%2x", &v) != 1) break;
+                DUMPHEAD[DUMPHEADN] = (unsigned char)v;
+            }
+        }
         else { fprintf(stderr, "plugprobe: unknown option %s\n", argv[k]); return 2; }
     }
     if (k >= argc) {
-        fprintf(stderr, "usage: plugprobe [--depth N] [--max-decode BYTES] [--scan BYTES] [--quiet-plain] <file or folder>...\n"
+        fprintf(stderr, "usage: plugprobe [--depth N] [--max-decode BYTES] [--scan BYTES] [--quiet-plain] [--dump DIR PATTERN] [--dump-max N] <file or folder>...\n"
                         "  each item: depth, path (container#PLUGIN:member), size, the plugin that took it (or none), first 16 bytes, hints\n");
         return 2;
     }

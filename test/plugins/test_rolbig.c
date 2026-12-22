@@ -7,8 +7,14 @@
  * not seen, two counts that differ, a file's data outside the archive, a file neither zlib nor stored; random damage and
  * damaged records never crash.
  *
+ * Version 2 (a head with any number of sources: the eye candy cache): an archive with 21 sources and the same object
+ * twice is refused by version 1 and listed by version 2; every archive above lists the same under both; refused by
+ * version 2: counts that differ after the sources, no FF FF 00 after the sources' word, a source path too long, a head
+ * cut short inside the sources.
+ *
  *   vgfs_ptest_rolbig                the synthetic tests
- *   vgfs_ptest_rolbig FILE…          real archives: listed, decoded and made again bit for bit
+ *   vgfs_ptest_rolbig FILE…          real archives: listed, decoded and made again bit for bit (version 2 when
+ *                                    VGFS_ROLBIG_VERSION=2)
  */
 #include "pconsole.h"
 
@@ -21,12 +27,18 @@ static void wstr(ptest_buf *b, const char *s) { w32(b, (uint32_t)strlen(s)); for
 typedef struct rf { const char *path, *type; const unsigned char *d; size_t n; int level; } rf;   /* level -1: stored */
 
 static int g_kind2, g_counts_differ, g_bad_off;
+static int g_sources, g_src_marker_bad;   /* (version 2) kind 0 written with this many sources first (32 before them) */
 
 /* the head and the entries, each file's data at base + the data before it */
 static void write_dir(ptest_buf *d, const rf *f, int nf, int kind, const size_t *zn, size_t base)
 {
     w32(d, 11); w8(d, 1); wstr(d, "WAR-BUILDER");
-    if (kind == 0) { w32(d, g_kind2 ? 2 : 0); w32(d, (uint32_t)nf); w32(d, (uint32_t)nf + (g_counts_differ ? 1 : 0)); }
+    if (kind == 0 && g_sources) {
+        static const char *const src[] = { ".\\art\\terrain\\tilesets\\tilesets.xml", ".\\data\\underlays.xml", ".\\audio\\audio.xml" };
+        w32(d, (uint32_t)g_sources); w32(d, 32); ptest_buf_write(d, g_src_marker_bad ? "\xff\xfe\x00" : "\xff\xff\x00", 3);
+        for (int i = 0; i < g_sources; i++) { wstr(d, src[i % 3]); w32(d, 0x443b01b5u + (uint32_t)i); }
+        w32(d, (uint32_t)nf); w32(d, (uint32_t)nf + (g_counts_differ ? 1 : 0));
+    } else if (kind == 0) { w32(d, g_kind2 ? 2 : 0); w32(d, (uint32_t)nf); w32(d, (uint32_t)nf + (g_counts_differ ? 1 : 0)); }
     else { w32(d, 1); w32(d, 4); ptest_buf_write(d, "\xff\xff\x00", 3); wstr(d, ".\\data\\rules.xml"); w32(d, 0x461bab86); w32(d, 1); w32(d, 1); }
     ptest_buf_write(d, "\xff\xff\x00", 3);
     size_t o = base;
@@ -75,7 +87,12 @@ int main(int argc, char **argv)
     PMAGIC = "VGROLBG1";
     CHECK(P != NULL);
     if (!P) return PTEST_DONE();
-    if (argc > 1 && argv[1][0] != '-') { real_files(argc, argv); return PTEST_DONE(); }
+    if (argc > 1 && argv[1][0] != '-') {
+        const char *v = getenv("VGFS_ROLBIG_VERSION");
+        if (v && atoi(v) == 2) P = vg_plugin_find("ROLBIG", 2);
+        real_files(argc, argv);
+        return PTEST_DONE();
+    }
     unsigned char *a = sample(40000, 1, 0), *b = sample(3000, 2, 1), *c0 = sample(150000, 3, 0), *s = sample(49, 4, 0);
     s[0] = 0x3c; s[1] = 0x3f;   /* "<?": no zlib header */
     const rf files[4] = { { ".\\data\\ammo.xml", "bxml", a, 40000, 6 }, { ".\\art\\buildings\\tower.xml", "", b, 3000, 9 },
@@ -176,6 +193,73 @@ int main(int argc, char **argv)
         x.p[9 + 22 + 12] = 0xfe;   /* (the FF FF 00 after kind 0's counts) */
         CHECK(!P->recognise(&rr));
         free(x.p);
+    }
+    /* VERSION 2 */
+    {
+        const vg_plugin *v1 = P, *v2 = vg_plugin_find("ROLBIG", 2);
+        CHECK(v2 != NULL && v2 != v1);
+        if (!v2) return PTEST_DONE();
+        /* every archive version 1 lists, version 2 lists alike */
+        ptest_buf x = make_big(files, 4, 0);
+        listing l1, l2;
+        P = v1; CHECK(do_list(x.p, x.n, NULL, &l1, err) == VG_OK);
+        P = v2; CHECK(do_list(x.p, x.n, NULL, &l2, err) == VG_OK && l2.n == l1.n);
+        free_listing(&l1); free_listing(&l2); free(x.p);
+        rf one[1] = { { "game_constants", "game_constants", a, 6356, 6 } };
+        x = make_big(one, 1, 1);
+        P = v1; CHECK(do_list(x.p, x.n, NULL, &l1, err) == VG_OK);
+        P = v2; CHECK(do_list(x.p, x.n, NULL, &l2, err) == VG_OK && l2.n == 1 && l1.n == 1);
+        CHECK(round_trip("rolbig2-object", x.p, x.n, NULL, &cont, &rec, 50));
+        CHECK(member_is(&l2, &cont, "game_constants", a, 6356));
+        free_listing(&l1); free_listing(&l2); free(cont.p); free(rec.p); free(x.p);
+        /* the eye candy cache: 21 sources, then the same object twice */
+        g_sources = 21;
+        rf dish[2] = { { "default", "game_eye_candy_dish", c0, 150000, 6 }, { "E3 demo", "game_eye_candy_dish", c0, 150000, 6 } };
+        x = make_big(dish, 2, 0);
+        ptest_mem m;
+        vg_reader rr = ptest_reader(&m, x.p, x.n);
+        CHECK(memmem(x.p, x.n, "d\0e\0f\0a\0u\0l\0t\0", 14) > (void *)(x.p + 1200));   /* (a head past version 1's 1200-byte peek) */
+        CHECK(!v1->recognise(&rr) && v2->recognise(&rr));
+        P = v1; CHECK(do_list(x.p, x.n, NULL, &l1, err) == VG_ERR);
+        free_listing(&l1);
+        P = v2;
+        CHECK(do_list(x.p, x.n, NULL, &l, err) == VG_OK && l.n == 2);
+        CHECK(round_trip("rolbig2-dish", x.p, x.n, NULL, &cont, &rec, 200));
+        CHECK(member_is(&l, &cont, "default", c0, 150000) && member_is(&l, &cont, "E3 demo", c0, 150000));
+        CHECK(rec_stats(&rec).zfamily == 2 && rec_stats(&rec).raw == 0);
+        damaged_records(x.p, x.n, &cont, &rec, NULL);
+        fuzz(x.p, x.n, NULL, 150);
+        free_listing(&l); free(cont.p); free(rec.p);
+        /* refused: a head cut short inside the sources */
+        rr = ptest_reader(&m, x.p, 300);
+        CHECK(!v2->recognise(&rr));
+        CHECK(do_list(x.p, 300, NULL, &l, err) == VG_ERR && strstr(err, "cut short"));
+        free_listing(&l);
+        /* a source path too long */
+        {
+            const size_t at = 9 + 22 + 4 + 4 + 3;   /* (the first source's length) */
+            unsigned char keep[4];
+            memcpy(keep, x.p + at, 4);
+            x.p[at] = 0x01; x.p[at + 1] = 0x08; x.p[at + 2] = 0; x.p[at + 3] = 0;   /* (2049 units) */
+            CHECK(do_list(x.p, x.n, NULL, &l, err) == VG_ERR && strstr(err, "source 0"));
+            free_listing(&l);
+            memcpy(x.p + at, keep, 4);
+            rr = ptest_reader(&m, x.p, x.n);
+            CHECK(v2->recognise(&rr));
+        }
+        free(x.p);
+        g_counts_differ = 1;
+        x = make_big(dish, 2, 0);
+        g_counts_differ = 0;
+        CHECK(do_list(x.p, x.n, NULL, &l, err) == VG_ERR && strstr(err, "differ"));
+        free_listing(&l); free(x.p);
+        g_src_marker_bad = 1;
+        x = make_big(dish, 2, 0);
+        g_src_marker_bad = 0;
+        CHECK(do_list(x.p, x.n, NULL, &l, err) == VG_ERR && strstr(err, "FF FF 00"));
+        free_listing(&l); free(x.p);
+        g_sources = 0;
+        P = v1;
     }
     free(a); free(b); free(c0); free(s);
     return PTEST_DONE();
