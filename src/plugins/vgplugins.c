@@ -473,6 +473,9 @@ extern const vg_plugin vg_plugin_fpdatrawh;
 extern const vg_plugin vg_plugin_sc3bld;
 extern const vg_plugin vg_plugin_dmcn;
 /* (end arc-screen1) */
+/* arc-screen2 */
+extern const vg_plugin vg_plugin_ubimap;
+/* (end arc-screen2) */
 /* (end archives-1221) */
 const vg_plugin *const vg_plugins[] = {
     &vg_plugin_afs,
@@ -939,6 +942,9 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_sc3bld,
     &vg_plugin_dmcn,
     /* (end arc-screen1) */
+    /* arc-screen2 */
+    &vg_plugin_ubimap,
+    /* (end arc-screen2) */
     /* (end archives-1221) */
     NULL
 };
