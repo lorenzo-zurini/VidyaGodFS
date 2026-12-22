@@ -13112,10 +13112,11 @@ TEST(arc_codecs_through_the_host) {
 }
 
 // ==========================================================================
-// arc-gamekeys (12-22; their own tests: test/plugins/test_wogbin.c, test_halotea.c, test_sampsaa.c, test_rofs.c): a World of Goo PC .bin (AES-192-CBC,
+// arc-gamekeys (12-22; their own tests: test/plugins/test_wogbin.c, test_halotea.c, test_sampsaa.c, test_rofs.c, test_dfpacked.c): a World of Goo PC .bin (AES-192-CBC,
 // the game's key, the XML then the debug heap's guard bytes and zeros), a Mac one (the rolling XOR), a Halo shader file
 // (TEA, an MD5 trailer), an SA-MP archive (chained XTEA, decoy entries) and a Resident Evil 3 volume (the game's XOR
-// stream, a Hi_Comp block and a NotComp one) decoded through the host and made again bit for bit by CodedSource.
+// stream, a Hi_Comp block and a NotComp one) and a Daggerfall installer pack (DCL chunks) decoded through the host and
+// made again bit for bit by CodedSource.
 // ==========================================================================
 TEST(arc_gamekeys_through_the_host) {
     std::string Xml = "<?xml version=\"1.0\"?>\n<strings>\n";
@@ -13281,5 +13282,35 @@ TEST(arc_gamekeys_through_the_host) {
         const plugins::Member *Ma = NxFind(X.Ms, "DATA/ETC/A.TIM"), *Mb = NxFind(X.Ms, "DATA/ETC/B.VB");
         CHECK(X.Ok && Ma && Mb && Ma->size == A.size() && Mb->size == B.size());
         CHECK(Ma && Mb && std::memcmp(X.C.data() + Ma->extents[0].at, A.data(), A.size()) == 0 && std::memcmp(X.C.data() + Mb->extents[0].at, B.data(), B.size()) == 0);
+    }
+    // ---- DFPACKED: one file of two chunks (256 KiB, then 1000 bytes), each imploded, the directory and folder at the end
+    {
+        std::vector<uint8_t> Body;
+        while (Body.size() < 0x40000 + 1000) Body.insert(Body.end(), Xml.begin(), Xml.end());
+        Body.resize(0x40000 + 1000);
+        std::vector<uint8_t> V(8, 0);
+        auto U32p = [&](uint32_t X) { for (int I = 0; I < 4; ++I) V.push_back(uint8_t(X >> (8 * I))); };
+        dcl *W = dcl_new();
+        for (size_t At = 0; At < Body.size(); At += 0x40000) {
+            const size_t N = std::min<size_t>(0x40000, Body.size() - At);
+            std::vector<uint8_t> Z(2 * N + 64);
+            size_t Len = 0;
+            CHECK(dcl_implode(W, Body.data() + At, N, 0, 6, Z.data(), Z.size(), &Len) == 0);
+            for (uint32_t X : { 0x491038u, 0x4D2038u, uint32_t(N), uint32_t(Len), uint32_t(Len), uint32_t(N), 0x80000u, 0x12345678u, 0x549754u }) U32p(X);
+            V.insert(V.end(), Z.begin(), Z.begin() + long(Len));
+        }
+        dcl_free(W);
+        const uint32_t D = uint32_t(V.size());
+        U32p(uint32_t(Body.size())); U32p(0);
+        const std::string Nm = "ARCH3D.BSA";
+        for (size_t I = 0; I < 13; ++I) V.push_back(I < Nm.size() ? uint8_t(Nm[I]) : 0);
+        U32p(8);
+        const uint32_t F = uint32_t(V.size());
+        for (char C : std::string("ARENA2")) V.push_back(uint8_t(C));
+        V.resize(V.size() + 54, 0);
+        for (int I = 0; I < 4; ++I) { V[size_t(I)] = uint8_t(D >> (8 * I)); V[size_t(4 + I)] = uint8_t(F >> (8 * I)); }
+        NxCoded X = NxRound("DFPACKED", 1, V);
+        const plugins::Member *M = NxFind(X.Ms, "ARENA2/ARCH3D.BSA");
+        CHECK(X.Ok && M && X.C == Body && X.R.size() == 20 + 2 * (36 + 3) + (V.size() - D));
     }
 }
