@@ -15018,7 +15018,8 @@ TEST(arc_installers2b_through_the_host) {
 
 
 // ==========================================================================
-// arc-small3 (12-22): SOVL, ZIPLOC and NINJADAT made again through the host; PSTRP, BLOXXBIN and XZWRAP listed through it
+// arc-small3 (12-22): SOVL, ZIPLOC, NINJADAT and RZIP made again through the host; PSTRP, BLOXXBIN, XZWRAP and AOECPN listed
+// through it
 // (their own tests: test/plugins/test_zwrap.c, test_smallarc3.c, test_ninjadat.c). XZWRAP's member is decoded by XZ.
 // ==========================================================================
 TEST(arc_small3_formats_through_the_host) {
@@ -15133,5 +15134,28 @@ TEST(arc_small3_formats_through_the_host) {
         Xz.resize(Pos);
         NxCoded X = NxRound("XZ", 1, Xz);
         CHECK(X.Ok && X.C == T);
+    }
+    // ---- RZIP: chunks of 8192 bytes, each a zlib stream
+    {
+        std::vector<uint8_t> A = { '#', 'R', 'Z', 'I', 'P', 'v', 1, '#' };
+        U32(A, 8192); U32(A, uint32_t(T.size())); U32(A, 0);
+        for (size_t At = 0; At < T.size(); At += 8192) {
+            auto Z = Def(T.data() + At, std::min<size_t>(8192, T.size() - At), 15);
+            U32(A, uint32_t(Z.size()));
+            A.insert(A.end(), Z.begin(), Z.end());
+        }
+        NxCoded X = NxRound("RZIP", 1, A);
+        CHECK(X.Ok && X.C == T && X.Ms.size() == 1 && X.Ms[0].path == "data");
+    }
+    // ---- AOECPN: one scenario
+    {
+        std::vector<uint8_t> A = { '1', '.', '0', '0' };
+        A.resize(260, 0); U32(A, 1);
+        U32(A, 900); U32(A, 264 + 520);
+        std::string N = "Alaric"; N.resize(255, '\0');
+        std::string F = "Alaric 1.scx"; F.resize(257, '\0');
+        A.insert(A.end(), N.begin(), N.end()); A.insert(A.end(), F.begin(), F.end());
+        A.insert(A.end(), T.begin(), T.begin() + 900);
+        Listed("AOECPN", A, "Alaric 1.scx", 264 + 520, 900);
     }
 }
