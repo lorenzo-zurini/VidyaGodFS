@@ -18,6 +18,12 @@
  * 1, decoded by version 2 to the files as they were, every interval made again; version 2's record of a CHM without the
  * translation is version 1's; MAKECAB's variant with E8 falls back to RAW intervals, still bit for bit.
  *
+ * Version 3 (test_v3): a CHM cut short inside its compressed stream (zlib's DotZLib.chm lost 2 bytes): refused by versions
+ * 1 and 2; version 3 keeps the section as it is (the content is the CHM unchanged, a record of no stream that version 1
+ * closes too) and lists the section 0 files inside the file and none of section 1; a CHM whose section lies inside the file
+ * decodes to version 2's content and record byte for byte, and one whose stream inside the file does not decode is still
+ * refused.
+ *
  * Real CHMs: every *.chm in the folders named by VGFS_CHM_DIRS (colon-separated; read only), each decoded (by version 2), encoded back
  * whole and in random ranges, and every file 7-Zip extracts from it compared with the member of its name.
  *
@@ -36,6 +42,7 @@
 
 extern const vg_plugin vg_plugin_chm;
 extern const vg_plugin vg_plugin_chm2;
+extern const vg_plugin vg_plugin_chm3;
 static const vg_plugin *P = &vg_plugin_chm;   /* (test_e8 points it at version 2 for a while) */
 #define ITSS_KAT_SIZE 26222u   /* (the ITSS variant's stream of the table data: pinned when it made all 14 CHMs of the library again) */
 #define ITSS_KAT_HASH 0x917803706891f6d2ull
@@ -645,6 +652,14 @@ static void test_e8(void)
     P = &vg_plugin_chm2;
     CHECK(roundtrip(chm.p, chm.n, &C, &R, 0) == VG_OK);
     fprintf(stderr, "  E8 CHM: content %zu, record %zu\n", C.n, R.n);
+    {   /* version 3 the same */
+        ptest_buf C3 = { 0 }, R3 = { 0 };
+        P = &vg_plugin_chm3;
+        CHECK(roundtrip(chm.p, chm.n, &C3, &R3, 0) == VG_OK);
+        CHECK(C3.n == C.n && R3.n == R.n && C.n && memcmp(C3.p, C.p, C.n) == 0 && memcmp(R3.p, R.p, R.n) == 0);
+        P = &vg_plugin_chm2;
+        free(C3.p); free(R3.p);
+    }
     CHECK(R.n < 200 && R.n >= 8 && memcmp(R.p, "VGCHMRC2", 8) == 0);
     {
         ptest_mem m; vg_reader cr = ptest_reader(&m, chm.p, chm.n);
@@ -710,6 +725,84 @@ static void test_e8(void)
     free(chm.p); free(C.p); free(R.p); free(C1.p); free(R1.p);
 }
 
+/* the listing of plugin Q */
+static int list_q(const vg_plugin *Q, const uint8_t *p, size_t n, lst *L, char *err)
+{
+    memset(L, 0, sizeof *L);
+    ptest_mem m; vg_reader cr = ptest_reader(&m, p, n);
+    return Q->list(&cr, on_member, L, err, 256);
+}
+
+static void test_v3(void)
+{
+    static uint8_t html[150000];
+    gen(html, sizeof html, 0);
+    const tfile files[] = { { "/a.htm", 1, html, 100000 }, { "/b/c.htm", 1, html + 100000, 50000 } };
+    const topt o = { 3, Z_ITSS, 2, 16, 2, 4096 };
+    ptest_buf chm = { 0 }, C2 = { 0 }, R2 = { 0 }, C3 = { 0 }, R3 = { 0 };
+    size_t ulen;
+    make_chm(&o, files, 2, &chm, &ulen);
+    CHECK(vg_plugin_find("CHM", 3) == &vg_plugin_chm3);
+    char err[256] = "";
+    lst L2, L3;
+    /* a whole CHM: version 3 is version 2 */
+    P = &vg_plugin_chm2;
+    CHECK(roundtrip(chm.p, chm.n, &C2, &R2, 0) == VG_OK);
+    P = &vg_plugin_chm3;
+    CHECK(roundtrip(chm.p, chm.n, &C3, &R3, 0) == VG_OK);
+    CHECK(C2.n == C3.n && memcmp(C2.p, C3.p, C2.n) == 0 && R2.n == R3.n && memcmp(R2.p, R3.p, R2.n) == 0);
+    CHECK(list_q(&vg_plugin_chm2, chm.p, chm.n, &L2, err) == VG_OK && list_q(&vg_plugin_chm3, chm.p, chm.n, &L3, err) == VG_OK);
+    CHECK(L2.n == L3.n && find(&L3, "a.htm") >= 0);
+    for (int i = 0; i < L2.n && i < L3.n; i++) CHECK(!strcmp(L2.path[i], L3.path[i]) && L2.at[i] == L3.at[i] && L2.size[i] == L3.size[i]);
+    free(C2.p); free(R2.p); free(C3.p); free(R3.p);
+    memset(&C2, 0, sizeof C2); memset(&R2, 0, sizeof R2);
+    /* cut short inside the stream: the stream's last 2 bytes gone, and /sec0.txt after it (777 bytes) */
+    const size_t cutn = chm.n - 777 - 2;
+    const uint8_t *cut = chm.p;
+    P = &vg_plugin_chm;
+    CHECK(roundtrip(cut, cutn, &C2, &R2, 1) == VG_ERR); free(C2.p); free(R2.p); memset(&C2, 0, sizeof C2); memset(&R2, 0, sizeof R2);
+    P = &vg_plugin_chm2;
+    CHECK(roundtrip(cut, cutn, &C2, &R2, 1) == VG_ERR); free(C2.p); free(R2.p); memset(&C2, 0, sizeof C2); memset(&R2, 0, sizeof R2);
+    CHECK(list_q(&vg_plugin_chm2, cut, cutn, &L2, err) == VG_ERR && strstr(err, "past the end"));
+    P = &vg_plugin_chm3;
+    memset(&C3, 0, sizeof C3); memset(&R3, 0, sizeof R3);
+    CHECK(roundtrip(cut, cutn, &C3, &R3, 0) == VG_OK);
+    CHECK(C3.n == cutn && memcmp(C3.p, cut, cutn) == 0);                  /* the content is the CHM as it is */
+    CHECK(R3.n >= 8 && R3.n < 64 && memcmp(R3.p, "VGCHMRC1", 8) == 0);    /* version 1's record of no stream */
+    {
+        ptest_mem m1, m2; vg_reader rc = ptest_reader(&m1, C3.p, C3.n), rr = ptest_reader(&m2, R3.p, R3.n);
+        CHECK(vg_plugin_chm.encoded_size(&rc, &rr, err, sizeof err) == cutn);   /* (version 1 closes it) */
+        void *E = vg_plugin_chm.encoder_open(&rc, &rr, err, sizeof err);
+        uint8_t *got = malloc(cutn);
+        CHECK(E && got && vg_plugin_chm.encode(E, 0, got, cutn, err, sizeof err) == VG_OK && memcmp(got, cut, cutn) == 0);
+        if (E) vg_plugin_chm.encoder_close(E);
+        free(got);
+    }
+    CHECK(list_q(&vg_plugin_chm3, cut, cutn, &L3, err) == VG_OK);
+    CHECK(find(&L3, "a.htm") < 0 && find(&L3, "b/c.htm") < 0 && find(&L3, "sec0.txt") < 0);   /* section 1, and a file past the end */
+    {
+        int rt = find(&L3, "::DataSpace/Storage/MSCompressed/Transform/{7FC28940-9D31-11D0-9B27-00A0C91E9C7C}/InstanceData/ResetTable");
+        int cd = find(&L3, "::DataSpace/Storage/MSCompressed/ControlData");
+        CHECK(rt >= 0 && cd >= 0 && find(&L3, "::DataSpace/Storage/MSCompressed/Content") < 0);
+        CHECK(cd >= 0 && L3.size[cd] == 28 && memcmp(C3.p + L3.at[cd] + 4, "LZXC", 4) == 0);   /* where it is in the CHM */
+    }
+    free(C3.p); free(R3.p);
+    /* a stream inside the file that does not decode: refused as by version 2 */
+    {
+        uint64_t cdat = find_bytes(chm.p, chm.n, "LZXC");
+        const uint64_t z = cdat + 24 + 0x28 + 8 * ((ulen + 32767) / 32768);
+        uint8_t *x = malloc(chm.n);
+        memcpy(x, chm.p, chm.n);
+        memset(x + z + 2, 0xFF, 40);
+        memset(&C3, 0, sizeof C3); memset(&R3, 0, sizeof R3);
+        CHECK(roundtrip(x, chm.n, &C3, &R3, 1) == VG_ERR);
+        free(C3.p); free(R3.p); free(x);
+    }
+    P = &vg_plugin_chm;
+    free(chm.p);
+    fprintf(stderr, "  version 3: a CHM cut inside its stream kept as it is; whole CHMs as version 2\n");
+}
+
 int main(void)
 {
     CHECK(vg_plugin_find("CHM", 1) == P);
@@ -717,5 +810,6 @@ int main(void)
     test_hostile();
     test_real();
     test_e8();   /* (last: the KAT above needs the generator's state as it was) */
+    test_v3();
     return PTEST_DONE();
 }

@@ -44,6 +44,15 @@
  * both) and hands the compressor the translated window. The record then starts VGCHMRC2 and names the size after the
  * variant; a CHM without the translation writes version 1's record (VGCHMRC1), so version 2 changes nothing it did.
  *
+ * VERSION 3 decodes and lists as version 2, and takes a CHM whose compressed section runs past the file's end (the
+ * directory's ::DataSpace/Storage/MSCompressed/Content entry longer than the bytes left): such a CHM was cut or had bytes
+ * taken out of it (zlib's contrib/dotzlib/DotZLib.chm, in Strife's source tarball: 2 bytes short of the size its own
+ * header gives, one byte missing in the LZX frame 3 and one in frame 12, so no reader decodes it). Its section is kept
+ * as it is: the CONTENT is the CHM unchanged, the record version 1's record of a CHM with no stream (VGCHMRC1, stream
+ * length 0; versions 1 and 2 close it the same), and the files of section 0 that lie inside the file are listed (section
+ * 1's files, inside the stream, are not). Every CHM whose section lies inside the file decodes, lists and is refused
+ * exactly as under version 2.
+ *
  * Refused in version 1: LZX with E8 translation (never in a CHM: the readers' handling of it is not settled), control
  * data other than LZXC version 1 or 2, a window other than 2^15..2^21, a reset interval that is not whole frames, LZX
  * data that does not decode, and anything that does not encode back bit for bit. Directory entries whose names are not
@@ -207,7 +216,8 @@ static uint8_t *chm_read0(const vg_reader *r, const chm *c, const chment *e, siz
     return p;
 }
 
-static int chm_parse(const vg_reader *r, chm *c, char *err, size_t errlen)
+/* keep: version 3's rule, a compressed section that runs past the file's end is kept as it is (no stream decoded) */
+static int chm_parse(const vg_reader *r, chm *c, int keep, char *err, size_t errlen)
 {
     uint8_t h[0x60], sp[0x54];
     memset(c, 0, sizeof *c);
@@ -259,8 +269,10 @@ static int chm_parse(const vg_reader *r, chm *c, char *err, size_t errlen)
     /* section 1 */
     const chment *ce = chm_find(c, N_CONTENT);
     if (!ce || ce->len == 0) { c->coded = 0; c->cat = c->size; c->clen = 0; return VG_OK; }
-    if (ce->sec != 0 || ce->off > r->size - c->dataoff || ce->len > r->size - c->dataoff - ce->off)
+    if (ce->sec != 0 || ce->off > r->size - c->dataoff || ce->len > r->size - c->dataoff - ce->off) {
+        if (keep && ce->sec == 0) { c->coded = 0; c->cat = c->size; c->clen = 0; return VG_OK; }   /* (version 3) */
         return fail(err, errlen, "the compressed section past the end");
+    }
     c->coded = 1; c->cat = c->dataoff + ce->off; c->clen = ce->len;
     size_t n;
     uint8_t *cd = chm_read0(r, c, chm_find(c, N_CONTROL), 4096, &n);
@@ -356,10 +368,10 @@ static int lm_add(lmem **v, size_t *n, size_t *cap, char *path, uint32_t kind, u
     return 0;
 }
 
-static int chm_list(const vg_reader *container, vg_member_fn fn, void *user, char *err, size_t errlen)
+static int chm_list_v(const vg_reader *container, int keep, vg_member_fn fn, void *user, char *err, size_t errlen)
 {
     chm c;
-    if (chm_parse(container, &c, err, errlen)) { chm_free(&c); return VG_ERR; }
+    if (chm_parse(container, &c, keep, err, errlen)) { chm_free(&c); return VG_ERR; }
     lmem *v = NULL;
     size_t n = 0, cap = 0;
     int rc = VG_OK;
@@ -410,6 +422,9 @@ static int chm_list(const vg_reader *container, vg_member_fn fn, void *user, cha
     chm_free(&c);
     return rc;
 }
+
+static int chm_list(const vg_reader *container, vg_member_fn fn, void *user, char *err, size_t errlen) { return chm_list_v(container, 0, fn, user, err, errlen); }
+static int chm_list3(const vg_reader *container, vg_member_fn fn, void *user, char *err, size_t errlen) { return chm_list_v(container, 1, fn, user, err, errlen); }
 
 /* ------------------------------------------------------------------------------------------------------------------ */
 /* LZX: the decoder (as libmspack reads a CHM's stream: frames of 32 KiB, each ending on a 16-bit word; a reset at each  */
@@ -962,7 +977,7 @@ static int copy_out(const vg_reader *r, uint64_t at, uint64_t n, vg_writer *w, u
     return VG_OK;
 }
 
-static int chm_decode_v(const vg_reader *container, vg_writer *content, vg_writer *record, int e8ok, char *err, size_t errlen)
+static int chm_decode_v(const vg_reader *container, vg_writer *content, vg_writer *record, int e8ok, int keep, char *err, size_t errlen)
 {
     chm c;
     rec R;
@@ -972,7 +987,7 @@ static int chm_decode_v(const vg_reader *container, vg_writer *content, vg_write
     uint8_t *stream = NULL, *tmp = NULL;
     int rc = VG_ERR;
     memset(&R, 0, sizeof R); memset(&L, 0, sizeof L); memset(&g, 0, sizeof g);
-    if (chm_parse(container, &c, err, errlen)) goto out;
+    if (chm_parse(container, &c, keep, err, errlen)) goto out;
     R.size = c.size; R.cat = c.cat; R.clen = c.clen; R.ulen = c.ulen;
     if (c.coded) {
         stream = malloc((size_t)c.clen);
@@ -1050,12 +1065,17 @@ out:
 
 static int chm_decode(const vg_reader *container, vg_writer *content, vg_writer *record, char *err, size_t errlen)
 {
-    return chm_decode_v(container, content, record, 0, err, errlen);
+    return chm_decode_v(container, content, record, 0, 0, err, errlen);
 }
 
 static int chm_decode2(const vg_reader *container, vg_writer *content, vg_writer *record, char *err, size_t errlen)
 {
-    return chm_decode_v(container, content, record, 1, err, errlen);
+    return chm_decode_v(container, content, record, 1, 0, err, errlen);
+}
+
+static int chm_decode3(const vg_reader *container, vg_writer *content, vg_writer *record, char *err, size_t errlen)
+{
+    return chm_decode_v(container, content, record, 1, 1, err, errlen);
 }
 
 /* ------------------------------------------------------------------------------------------------------------------ */
@@ -1081,5 +1101,13 @@ const vg_plugin vg_plugin_chm2 = {
     "Microsoft Compiled HTML Help (ITSF): as version 1, and LZX with E8 translation (HTML Help 1.0's CHMs) undone into the "
     "files, done again for the compressor",
     chm_recognise, chm_list, chm_decode2, chm_encoded_size, chm_encoder_open, chm_encode, chm_encoder_close,
+    0, NULL, NULL, NULL, NULL   /* no side inputs */
+};
+
+const vg_plugin vg_plugin_chm3 = {
+    VG_PLUGIN_ABI, "CHM", 3,
+    "Microsoft Compiled HTML Help (ITSF): as version 2, and a CHM whose compressed section runs past the file's end (cut "
+    "short or damaged) kept as it is, its section 0 files listed",
+    chm_recognise, chm_list3, chm_decode3, chm_encoded_size, chm_encoder_open, chm_encode, chm_encoder_close,
     0, NULL, NULL, NULL, NULL   /* no side inputs */
 };
