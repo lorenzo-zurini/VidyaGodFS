@@ -102,7 +102,7 @@ static ptest_buf topic(const unsigned char *t, size_t n, unsigned bs, ptest_buf 
         uint32_t nxt = at + take < n ? (uint32_t)(((me + size) / CH) << 14 | (12 + (me + size) % CH)) : 0xFFFFFFFFu;
         w32(&g, (uint32_t)size); w32(&g, (uint32_t)take); w32(&g, (uint32_t)prev); w32(&g, nxt); w32(&g, (uint32_t)d1);
         w8(&g, k % 5 == 0 ? 2 : 0x20);
-        for (size_t i = 21; i < d1; ++i) w8(&g, (unsigned)(rnd() & 0xFF));
+        for (size_t i = 21; i < d1; ++i) w8(&g, (unsigned)("\x80\x02 topic \x01head\x00 of the help file"[(i - 21) % 32]));   /* (the same in every record: a match there unless held out) */
         wbytes(&g, t + at, take);
         for (size_t i = 0; i < size; ++i) w8(&lit, i < 20 || (k % 5 == 0 && i >= 21 && i < d1));
         prev = pos_me;
