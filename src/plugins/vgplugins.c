@@ -355,6 +355,7 @@ extern const vg_plugin vg_plugin_mw2pack;
 extern const vg_plugin vg_plugin_deschog;
 extern const vg_plugin vg_plugin_mjz;
 extern const vg_plugin vg_plugin_nhpack;
+extern const vg_plugin vg_plugin_c4scn;
 /* (end arc-small3-b) */
 /* (end archives-1221) */
 const vg_plugin *const vg_plugins[] = {
@@ -704,6 +705,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_deschog,
     &vg_plugin_mjz,
     &vg_plugin_nhpack,
+    &vg_plugin_c4scn,
     /* (end arc-small3-b) */
     /* (end archives-1221) */
     NULL

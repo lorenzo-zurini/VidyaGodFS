@@ -61,6 +61,16 @@
  *   head and each chunk's size RAW, each stream a coded segment (kind 3). Recognised: the head, the chunks reaching
  *   exactly the end and their number T and S give. Bounds: S at most SR_MAX_SEG, at most 2^20 chunks.
  *
+ * arc-small3-b (12-22):
+ *
+ * C4SCN: Caesar IV's scenarios and saved games (.scn, .sco): a head (a word, 1 and 0x8000, the name and the description
+ *   in UTF-16, the scenario's settings: kept; the first section is the first "ZLIB" tag that reads as one), then
+ *   SECTIONS back to back to exactly the end, each a 32-bit id, the section's size s
+ *   (from its tag on), "ZLIB", the decoded size, 0, and a zlib stream that ends exactly s bytes after the tag. Members "<section, 2 digits>_<id>.bin": the decoded bytes
+ *   (the city map and the game state: plain). The heads RAW, each stream a coded segment (kind 3). Recognised: the head's
+ *   0x8000, at least one section, each one's stream inflating to its stated size exactly to its end, the last at the
+ *   file's end. Bounds: at most 4096 sections.
+ *
  * SEGMENTS (segrec.h): the bytes no member owns (heads, directories, gaps) RAW; a stored member STORED; a compressed
  * member one coded segment: kind 3 (a zlib stream: record its 2 header bytes, a varint of its deflate bytes, then the unit
  * over the rest of the segment: the deflate stream, then its Adler-32 and whatever follows as the unit's tail) or kind 4
@@ -246,6 +256,7 @@ static const sr_plugin SP_LOD = { "h3lod", { 'V', 'G', 'H', '3', 'L', 'O', 'D', 
 static const sr_plugin SP_SOVL = { "sovl", { 'V', 'G', 'S', 'O', 'V', 'L', '0', '1' }, 2, gen, g_new, g_free, g_check };
 static const sr_plugin SP_ZIPLOC = { "ziploc", { 'V', 'G', 'Z', 'I', 'P', 'L', 'O', '1' }, 2, gen, g_new, g_free, g_check };
 static const sr_plugin SP_RZIP = { "rzip", { 'V', 'G', 'R', 'Z', 'I', 'P', '0', '1' }, 2, gen, g_new, g_free, g_check };
+static const sr_plugin SP_C4 = { "c4scn", { 'V', 'G', 'C', '4', 'S', 'C', 'N', '1' }, 2, gen, g_new, g_free, g_check };
 
 /* ---- ZLIBWRAP ---------------------------------------------------------------------------------------------------- */
 
@@ -889,6 +900,117 @@ done:
     return rc;
 }
 
+/* ---- C4SCN (arc-small3-b) ---------------------------------------------------------------------------------------- */
+
+#define C4_MAX 4096u
+
+typedef struct c4sec { uint64_t at, n, dn; uint32_t id; } c4sec;
+typedef struct c4 { c4sec *e; size_t ne; } c4;
+
+static void c4_free(c4 *z) { free(z->e); memset(z, 0, sizeof *z); }
+
+/* every "ZLIB" section: at i, the 32-bit id and the section's size s before it (from i), the decoded size and 0 after
+ * it, a zlib stream from i + 12 inflating to exactly that size and ending exactly at i + s; sections in order, none
+ * overlapping, the last one ending at the file's end */
+static int c4_open(const vg_reader *c, c4 *z)
+{
+    memset(z, 0, sizeof *z);
+    unsigned char h[8];
+    if (c->size < 64 || c->read(c->ctx, 0, h, 8) != VG_OK || h[6] != 0 || h[7] != 0x80) return 0;   /* (the head: a version word, 1, 0x8000) */
+    size_t cap = 0;
+    uint64_t from = 8;
+    unsigned char buf[65536 + 3];
+    for (uint64_t pos = 8; pos < c->size;) {
+        const size_t k = c->size - pos < 65536 + 3 ? (size_t)(c->size - pos) : 65536 + 3;
+        if (k < 4 || c->read(c->ctx, pos, buf, k) != VG_OK) break;
+        size_t j = 0;
+        for (; j + 4 <= k; ++j) {
+            if (memcmp(buf + j, "ZLIB", 4) != 0) continue;
+            const uint64_t i = pos + j;
+            unsigned char t[20];
+            if (i < from + 8 || i + 16 > c->size || c->read(c->ctx, i - 8, t, 20) != VG_OK) { if (z->ne) goto bad; continue; }
+            const uint64_t s = rd32(t + 4), dn = rd32(t + 12);
+            unsigned char zh[2];
+            if (rd32(t + 16) != 0 || s < 14 || s > c->size - i || c->read(c->ctx, i + 12, zh, 2) != VG_OK || !zlib_head_ok(zh)) { if (z->ne) goto bad; continue; }
+            uint64_t used, out;
+            /* (a tag whose head reads as a section's is one: its stream must make its size, or this is not the format) */
+            if (dn > SR_MAX_SEG || s - 12 > SR_MAX_SEG || !probe(c, i + 12, 0, dn, &used, &out) || used != s - 12 || out != dn) goto bad;
+            if (z->ne == cap) {
+                if (cap >= C4_MAX) goto bad;
+                c4sec *q = realloc(z->e, (cap = cap ? cap * 2 : 8) * sizeof *q);
+                if (!q) goto bad;
+                z->e = q;
+            }
+            z->e[z->ne++] = (c4sec){ i + 12, s - 12, dn, rd32(t) };
+            from = i + s;
+            break;
+        }
+        if (j + 4 <= k) {
+            /* (after the first section the next one starts right where it ends, its tag 8 bytes on) */
+            if (from == c->size) break;
+            unsigned char tg[4];
+            if (c->size - from < 8 + 4 || c->read(c->ctx, from + 8, tg, 4) != VG_OK || memcmp(tg, "ZLIB", 4) != 0) goto bad;
+            pos = from + 8;
+            continue;
+        }
+        if (z->ne) goto bad;
+        pos += k - 3;
+    }
+    if (z->ne == 0 || from != c->size) goto bad;
+    return 1;
+bad:
+    c4_free(z);
+    return 0;
+}
+
+static int c4_recognise(const vg_reader *c) { c4 z; int ok = c4_open(c, &z); c4_free(&z); return ok; }
+
+static int c4_list(const vg_reader *c, vg_member_fn fn, void *user, char *err, size_t errlen)
+{
+    c4 z;
+    if (!c4_open(c, &z)) { sr_seterr(err, errlen, "c4scn: not a Caesar IV scenario (\"ZLIB\" sections to the end)"); return VG_ERR; }
+    sr_list *l = sr_list_new();
+    int rc = VG_ERR;
+    uint64_t at = 0;
+    if (!l) { sr_seterr(err, errlen, "c4scn: out of memory"); goto done; }
+    for (size_t i = 0; i < z.ne; ++i) {
+        char nm[32];
+        int k = snprintf(nm, sizeof nm, "%02zu_%u.bin", i, (unsigned)z.e[i].id);
+        if (sr_list_add(l, (const unsigned char *)nm, (size_t)k, at, z.e[i].dn, err, errlen) != VG_OK) goto done;
+        at += z.e[i].dn;
+    }
+    rc = sr_list_emit(l, fn, user, err, errlen);
+done:
+    sr_list_free(l);
+    c4_free(&z);
+    return rc;
+}
+
+static int c4_decode(const vg_reader *c, vg_writer *content, vg_writer *record, char *err, size_t errlen)
+{
+    c4 z;
+    if (!c4_open(c, &z)) { sr_seterr(err, errlen, "c4scn: not a Caesar IV scenario (\"ZLIB\" sections to the end)"); return VG_ERR; }
+    int rc = VG_ERR;
+    dstats x = { vgz_search_new(), 0, 0 };
+    sr_build *b = sr_build_new(&SP_C4, content, record, NULL, 0, err, errlen);
+    if (!b || !x.zs) { if (b) sr_seterr(err, errlen, "c4scn: out of memory"); goto done; }
+    uint64_t pos = 0;
+    for (size_t i = 0; i < z.ne; ++i) {
+        if (sr_raw(b, c, pos, z.e[i].at - pos, err, errlen) != VG_OK) goto done;
+        if (put_stream(b, &x, c, z.e[i].at, z.e[i].n, 1, z.e[i].dn, err, errlen) != VG_OK) goto done;
+        pos = z.e[i].at + z.e[i].n;
+    }
+    if (sr_raw(b, c, pos, c->size - pos, err, errlen) != VG_OK) goto done;
+    rc = sr_finish(b, c->size, err, errlen);
+    if (rc == VG_OK)
+        sr_seterr(err, errlen, "c4scn: %zu sections, %llu made again, %llu kept", z.ne, (unsigned long long)x.made, (unsigned long long)x.kept);
+done:
+    sr_build_free(b);
+    if (x.zs) vgz_search_free(x.zs);
+    c4_free(&z);
+    return rc;
+}
+
 /* ---- the encoders (segrec's) ------------------------------------------------------------------------------------- */
 
 #define ENC_FNS(pfx, SP)                                                                                                       \
@@ -903,6 +1025,7 @@ ENC_FNS(lod, SP_LOD)
 ENC_FNS(sovl, SP_SOVL)
 ENC_FNS(ziploc, SP_ZIPLOC)
 ENC_FNS(rzip, SP_RZIP)
+ENC_FNS(c4, SP_C4)
 
 /* ---- arc-identify (12-21) ---- */
 const vg_plugin vg_plugin_zlibwrap = {
@@ -945,5 +1068,13 @@ const vg_plugin vg_plugin_rzip = {
     VG_PLUGIN_ABI, "RZIP", 1,
     "RetroArch's chunked zlib files (\"#RZIPv\\x01#\": its bitmap fonts, saves and states): the decoded bytes",
     rzip_recognise, rzip_list, rzip_decode, rzip_encoded_size, rzip_encoder_open, rzip_encode, rzip_encoder_close,
+    0, NULL, NULL, NULL, NULL   /* no side inputs */
+};
+
+/* ---- arc-small3-b (12-22) ---- */
+const vg_plugin vg_plugin_c4scn = {
+    VG_PLUGIN_ABI, "C4SCN", 1,
+    "Caesar IV scenario and saved game (.scn, .sco: a head, then \"ZLIB\" sections to the end): each section's decoded bytes",
+    c4_recognise, c4_list, c4_decode, c4_encoded_size, c4_encoder_open, c4_encode, c4_encoder_close,
     0, NULL, NULL, NULL, NULL   /* no side inputs */
 };
