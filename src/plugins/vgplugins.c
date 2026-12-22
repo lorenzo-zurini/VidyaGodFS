@@ -426,6 +426,7 @@ extern const vg_plugin vg_plugin_asar;
 extern const vg_plugin vg_plugin_rctcss;
 extern const vg_plugin vg_plugin_lhsad2;
 extern const vg_plugin vg_plugin_il2cppres;
+extern const vg_plugin vg_plugin_bof4lz;
 /* (end arc-quick6) */
 /* (end archives-1221) */
 const vg_plugin *const vg_plugins[] = {
@@ -846,6 +847,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_rctcss,
     &vg_plugin_lhsad2,
     &vg_plugin_il2cppres,
+    &vg_plugin_bof4lz,
     /* (end arc-quick6) */
     /* (end archives-1221) */
     NULL
