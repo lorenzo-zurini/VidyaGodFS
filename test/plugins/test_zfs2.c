@@ -135,16 +135,26 @@ static void case_v1997(void)
         uint64_t h[2];
         size_t mm[2];
         for (int y = 0; y < 2; ++y) {
-            pc_data(4, d, 60000);
-            lzo999_variant(w, y ? LZO999_1Y : LZO999_1X, LZO999_V1997);
-            mm[y] = lzo999_build(w, d, 60000, NULL, 0, s, 80000);
+            /* every kind of data (two letters: thousands of candidates a key; records: 3-byte matches after runs) */
             h[y] = 0xcbf29ce484222325ull;
-            for (size_t i = 0; i < mm[y]; ++i) h[y] = (h[y] ^ s[i]) * 0x100000001b3ull;
+            mm[y] = 0;
+            lzo999_variant(w, y ? LZO999_1Y : LZO999_1X, LZO999_V1997);
+            for (int kind = 1; kind < 6; ++kind) {
+                pc_data(kind, d, 60000);
+                size_t m = lzo999_build(w, d, 60000, NULL, 0, s, 80000);
+                mm[y] += m;
+                for (size_t i = 0; i < m; ++i) h[y] = (h[y] ^ s[i]) * 0x100000001b3ull;
+                /* and each decodes back */
+                size_t on = 0, used = 0; uint64_t made = 0; char err[200];
+                unsigned char *dd = malloc(60100), *op = malloc(80000);
+                CHECK((y ? lzt_lzo1y_split : lzt_lzo1x_split)(s, m, dd, 0, 60100, op, &on, &made, &used, err, sizeof err) == 0 && made == 60000 && !memcmp(dd, d, 60000));
+                free(dd); free(op);
+            }
         }
-#define KA_X_N 32928
-#define KA_X_H 0x03e7d3da0c13c94dull
-#define KA_Y_N 33340
-#define KA_Y_H 0x3dd2cfe534d3513bull
+#define KA_X_N 79773
+#define KA_X_H 0x7db11d7434f1bf30ull
+#define KA_Y_N 78064
+#define KA_Y_H 0xd5b0648e762ffb75ull
         CHECK(mm[0] == KA_X_N && h[0] == KA_X_H && mm[1] == KA_Y_N && h[1] == KA_Y_H);
         if (mm[0] != KA_X_N || h[0] != KA_X_H || mm[1] != KA_Y_N || h[1] != KA_Y_H)
             fprintf(stderr, "  v1997 known answers: %zu 0x%016llxull %zu 0x%016llxull\n", mm[0], (unsigned long long)h[0], mm[1], (unsigned long long)h[1]);

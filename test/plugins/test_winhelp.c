@@ -323,6 +323,43 @@ static void case_one_block(void)
     free(a.p); free(tdec.p); free(pdec.p);
 }
 
+
+/* WINHELP 2: a |Phrases the Help compiler's own tree made (far and long repeats, where MSLZ_HELP's predictor differs) is
+ * made again with no fix and nothing kept */
+static void case_v2_tree(void)
+{
+    static unsigned char T[20000];
+    pc_data(4, T, sizeof T);
+    hfile f[2];
+    memset(f, 0, sizeof f);
+    f[0].name = "|SYSTEM"; f[0].data = sys_file(33, 4);
+    {
+        ptest_buf o = { 0 };
+        unsigned np = 40;
+        w16(&o, np); w16(&o, 0x0100); w32(&o, (uint32_t)sizeof T);
+        for (unsigned i = 0; i <= np; ++i) w16(&o, (unsigned)(2 * (np + 1) + i * (sizeof T / np)));
+        mslz *w = mslz_new();
+        unsigned char *s = malloc(sizeof T * 2);
+        size_t m = mslz_encode(w, MSLZ_HELP2, T, sizeof T, NULL, 0, s, sizeof T * 2);
+        size_t m1 = mslz_encode(w, MSLZ_HELP, T, sizeof T, NULL, 0, s + sizeof T, sizeof T);
+        CHECK(m != m1 || memcmp(s, s + sizeof T, m) != 0);   /* (the two trees differ on it) */
+        wbytes(&o, s, m);
+        free(s);
+        mslz_free(w);
+        f[1].name = "|Phrases"; f[1].data = o;
+    }
+    ptest_buf a = build(f, 2, 2, 1024, 0, NULL), c, rec;
+    char stats[256] = "";
+    const vg_plugin *P1 = P;
+    P = vg_plugin_find("WINHELP", 2);
+    CHECK(round_trip("winhelp2-tree", a.p, a.n, &c, &rec, 20, stats) && strstr(stats, "1 made again, 0 with fixes, 0 kept"));
+    if (!strstr(stats, "1 made again, 0 with fixes, 0 kept")) fprintf(stderr, "  winhelp2-tree: %s\n", stats);
+    P = P1;
+    free(c.p); free(rec.p);
+    for (int i = 0; i < 2; ++i) free(f[i].data.p);
+    free(a.p);
+}
+
 int main(int argc, char **argv)
 {
     P = vg_plugin_find("WINHELP", 1);
@@ -339,5 +376,6 @@ int main(int argc, char **argv)
     case_v4(4096, 1, 2);
     case_v3();
     case_one_block();
+    case_v2_tree();
     return PTEST_DONE();
 }
