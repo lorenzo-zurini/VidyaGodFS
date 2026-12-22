@@ -4,6 +4,8 @@
  * matches the model would choose otherwise (exceptions in the record), what it must refuse (set bits after the end mark,
  * a byte after it, a size not a whole number of tiles, a cut stream), damage, and hostile records. Then real files given on
  * the command line (each a BOF4DAT kind-1 entry): made again, with their exceptions counted. */
+#include <zlib.h>
+
 #include "ppc.h"
 #include "caplzh.h"
 
@@ -21,6 +23,18 @@ static const unsigned char KA[150] = {
 static void ka_data(unsigned char *d)
 {
     for (int i = 0; i < 2048; i++) d[i] = (unsigned char)(i < 600 ? 0 : i < 1200 ? "BREATH OF FIRE IV "[i % 18] : (i * 7) & 0x3F);
+}
+
+/* the second known answer: 61,440 bytes of noise with 6-byte repeats at every distance (40,985 symbols: the counts are
+ * halved), its stream 46,097 bytes, CRC-32 E70D55C5 (checked against the reference decoder as the first) */
+static void ka2_data(unsigned char *d)
+{
+    uint32_t x = 12345;
+    for (int i = 0; i < 61440;) {
+        x = x * 1103515245u + 12345u;
+        if (i > 4096 && (x >> 16) % 9 == 0) { int dist = 1 + (int)((x >> 4) % 4095); for (int k = 0; k < 6 && i < 61440; k++, i++) d[i] = d[i - dist]; }
+        else d[i++] = (unsigned char)(x >> 24);
+    }
 }
 
 static int recog(const unsigned char *p, size_t n) { ptest_mem m; vg_reader r = ptest_reader(&m, p, n); return P->recognise(&r); }
@@ -45,6 +59,7 @@ static void round_one(const char *label, const unsigned char *s, size_t n, int w
     char stats[256] = "";
     CHECK(recog(s, n));
     int ok = round_trip(label, s, n, &content, &record, 40, stats);
+    CHECK(ok && strstr(stats, "made again") != NULL);
     if (ok && want_exc >= 0) {
         int has = strstr(stats, " 0 exceptions") == NULL;
         CHECK(has == want_exc);
@@ -91,6 +106,15 @@ int main(int argc, char **argv)
     size_t used = 0;
     CHECK(caplzh_decode(w, KA, sizeof KA, back, sizeof back, &used, 1) == 2048 && used == sizeof KA && memcmp(back, d, 2048) == 0);
     round_one("known answer", KA, sizeof KA, 0);
+    {
+        unsigned char *d2 = malloc(61440), *o2 = malloc(1 << 17), *b2 = malloc(61440);
+        ka2_data(d2);
+        size_t n2 = caplzh_encode(w, d2, 61440, NULL, 0, o2, 1 << 17);
+        CHECK(n2 == 46097 && crc32(0, o2, (uInt)n2) == 0xE70D55C5u);
+        CHECK(caplzh_decode(w, o2, n2, b2, 61440, NULL, 1) == 61440 && memcmp(b2, d2, 61440) == 0);
+        round_one("known answer 2", o2, n2, 0);
+        free(d2); free(o2); free(b2);
+    }
     /* textures: one tile, several, past the window, long enough to halve the counts (the root reaches 0x8000) */
     static const size_t sizes[4] = { 2048, 6144, 65536, 262144 };
     for (int k = 0; k < 4; ++k) {
@@ -106,6 +130,8 @@ int main(int argc, char **argv)
             size_t ne = 0;
             for (unsigned q = 0; q < 20; ++q) e[ne++] = (caplzh_exc){ 3 * q + 1, 1, 0 };   /* literals, wherever the model matches */
             memset(t, 0, 4096);   /* (zeros first: the model matches every item after the first) */
+            e[0] = (caplzh_exc){ 0, 1, 0 };   /* (no exception: the model's literal) */
+            e[1] = (caplzh_exc){ 2, 67, 1 };  /* the zeros' match at distance 2, not 1 */
             unsigned char *s2 = malloc(sizes[k] * 2 + 64);
             size_t sn2 = caplzh_encode(w, t, sizes[k], e, ne, s2, sizes[k] * 2 + 64);
             CHECK(sn2 != SIZE_MAX && sn2 <= sizes[k] * 2 + 64);
@@ -115,8 +141,8 @@ int main(int argc, char **argv)
             size_t ng;
             CHECK(caplzh_exceptions(w, s2, sn2, t, sizes[k], &got, &ng) == 0);
             /* (an item the model takes as a literal anyway is no exception: only the ones it would have matched count) */
-            CHECK(ng == 20);
-            if (ng != 20) fprintf(stderr, "  %zu exceptions found\n", ng);
+            CHECK(ng == 19 && got[0].item == 2 && got[0].len == 67 && got[0].pos == 1);
+            if (ng != 19) fprintf(stderr, "  %zu exceptions found\n", ng);
             free(got);
             round_one("texture with exceptions", s2, sn2, ng > 0);
             free(dec2);
