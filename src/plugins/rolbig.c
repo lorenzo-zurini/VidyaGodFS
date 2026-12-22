@@ -26,8 +26,8 @@
  * (_0E0598E095144F8B916E5AB42AA3DA96, 4,421,917 bytes): S = 21 source XML files (.\art\terrain\tilesets\tilesets.xml,
  * .\data\eyecandy\*.xml, .\audio\audio.xml, ... with their 2006 times), then 14 objects of type
  * "game_eye_candy_dish" (default, desert, dark_glass, ..., "E3 demo"), each one zlib stream (level 6) of 2,651,522
- * bytes. And Disk4C~1.cab's _D1A4B666888D4CA29A6E2924053FBF7C (111,505 bytes): S = 2 (.\\audio\\audio.xml and
- * .\\audio\\audio_tracks.xml, the word 4), one object "GameSounds" (the census's probe had taken it for a ZLIBWRAP file).
+ * bytes. And Disk4C~1.cab's _D1A4B666888D4CA29A6E2924053FBF7C (111,505 bytes): S = 2 (.\audio\audio.xml and
+ * .\audio\audio_tracks.xml, the word 4), one object "GameSounds" (the census's probe had taken it for a ZLIBWRAP file).
  * All 44 ROLBIG archives of the four Rise of Legends cabinets list and are made again bit for bit under version 2; version 1
  * refuses these two. Every file version 1 lists, version 2 lists the same way.
  *
