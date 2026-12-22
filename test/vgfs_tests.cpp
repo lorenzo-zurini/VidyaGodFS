@@ -31,6 +31,8 @@
 #include "segs.h"
 #include "nelzss.h"
 #include "lzsst.h"   // (stage2-archives: MOPA and HPI test streams)
+#include "lzhuf.h"   // (arc-codecs: XRDB file lists)
+#include "scicomp.h" // (arc-codecs: SCIVOL streams)
 #include "relzw.h"   // (REPAK)
 #include "sha256.h"
 #include "idea.h"   // (MOLEBOX: test packages encrypted as MoleBox does)
@@ -12952,5 +12954,157 @@ TEST(arc_installers_through_the_host) {
         BE16(0); for (char C : std::string("thng")) F.push_back(uint8_t(C)); BE16(0); BE16(10);
         BE16(128); BE16(0xFFFF); F.push_back(0); F.push_back(0); BE16(0); BE32(0);
         Listed("MACRSRC", F, "thng/128", T2);
+    }
+}
+
+// ==========================================================================
+// arc-codecs (12-21; their own tests: test/plugins/test_xrdb.c, test_scivol.c, test_ubihx.c, test_cpacnt.c,
+// test_aklz.c, test_lzhuf.c, test_rnc.c): an X-Ray .db (an LZHUF file list, a stored file), an SCI0 resource volume
+// (an LZW resource made by scicomp, a stored one), a CPA .cnt (a masked file), an AKLZ file (lzsst_ok_abs) and an RNC1
+// file (a stream written bit by bit here) decoded through the host and made again bit for bit by CodedSource; an Hx
+// file listed, its wave object as its RIFF; a CPA sound bank listed.
+// ==========================================================================
+TEST(arc_codecs_through_the_host) {
+    std::string Text;
+    for (int I = 0; Text.size() < 9000; ++I) Text += "(instance egoActions of Code " + std::to_string(I % 29) + ")\n";
+    const std::vector<uint8_t> T(Text.begin(), Text.end());
+    auto U16 = [](std::vector<uint8_t> &B, unsigned V) { B.push_back(uint8_t(V)); B.push_back(uint8_t(V >> 8)); };
+    auto U32 = [](std::vector<uint8_t> &B, uint32_t V) { for (int I = 0; I < 4; ++I) B.push_back(uint8_t(V >> (8 * I))); };
+    // ---- XRDB: chunk 0 holds one stored file; the list chunk is LZHUF
+    {
+        std::vector<uint8_t> List, A;
+        const std::string Name = "scripts\\xr_logic.script";
+        U16(List, unsigned(16 + Name.size())); U32(List, 3000); U32(List, 3000); U32(List, 0x1234); List.insert(List.end(), Name.begin(), Name.end()); U32(List, 8);
+        std::vector<uint8_t> Lz(List.size() * 2 + 64);
+        lzhuf *W = lzhuf_new();
+        Lz.resize(lzhuf_encode(W, &lzhuf_xray, List.data(), List.size(), Lz.data(), Lz.size()));
+        lzhuf_free(W);
+        U32(A, 0); U32(A, 3000); A.insert(A.end(), T.begin(), T.begin() + 3000);
+        U32(A, 0x80000001u); U32(A, uint32_t(4 + Lz.size())); U32(A, uint32_t(List.size())); A.insert(A.end(), Lz.begin(), Lz.end());
+        NxCoded X = NxRound("XRDB", 1, A);
+        const plugins::Member *M = NxFind(X.Ms, "scripts/xr_logic.script");
+        CHECK(X.Ok && M && M->size == 3000 && std::memcmp(X.C.data() + M->extents[0].at, T.data(), 3000) == 0);
+    }
+    // ---- SCIVOL: SCI0 headers; script.012 LZW (a reset first, as Sierra's tool), text.001 stored
+    {
+        scilzw *W = scilzw_new();
+        scilzw_plan Pl = { 1, 1, 0, 3839, 0, nullptr };
+        std::vector<uint8_t> S(T.size() * 2);
+        S.resize(scilzw_encode(W, SCI_LZW0, T.data(), T.size(), &Pl, S.data(), S.size()));
+        scilzw_free(W);
+        std::vector<uint8_t> V;
+        U16(V, 2u << 11 | 12); U16(V, unsigned(S.size() + 4)); U16(V, unsigned(T.size())); U16(V, 1); V.insert(V.end(), S.begin(), S.end());
+        U16(V, 3u << 11 | 1); U16(V, 504); U16(V, 500); U16(V, 0); V.insert(V.end(), T.begin() + 7, T.begin() + 507);
+        NxCoded X = NxRound("SCIVOL", 1, V);
+        const plugins::Member *M = NxFind(X.Ms, "script.012"), *Tx = NxFind(X.Ms, "text.001");
+        CHECK(X.Ok && M && M->size == T.size() && std::memcmp(X.C.data() + M->extents[0].at, T.data(), T.size()) == 0);
+        CHECK(Tx && Tx->size == 500 && std::memcmp(X.C.data() + Tx->extents[0].at, T.data() + 7, 500) == 0);
+        CHECK(X.R.size() < 200);
+    }
+    // ---- CPACNT: one folder, one masked file of 1001 bytes (its last byte unmasked)
+    {
+        std::vector<uint8_t> A;
+        U32(A, 1); U32(A, 1); A.push_back(1); A.push_back(1); A.push_back(0x9A);
+        const std::string Dir = "Level", File = "Bar.gf";
+        U32(A, uint32_t(Dir.size())); for (char C : Dir) A.push_back(uint8_t(C ^ 0x9A));
+        A.push_back(63);
+        U32(A, 0); U32(A, uint32_t(File.size())); for (char C : File) A.push_back(uint8_t(C ^ 0x9A));
+        const uint32_t Key = 0x8D9A1766u;
+        U32(A, Key); U32(A, 0); U32(A, uint32_t(A.size() + 8)); U32(A, 1001);
+        for (size_t I = 0; I < 1001; ++I) A.push_back(I < 1000 ? uint8_t(T[I] ^ uint8_t(Key >> (8 * (I % 4)))) : T[I]);
+        NxCoded X = NxRound("CPACNT", 1, A);
+        const plugins::Member *M = NxFind(X.Ms, "Level/Bar.gf");
+        CHECK(X.Ok && M && M->size == 1001 && std::memcmp(X.C.data() + M->extents[0].at, T.data(), 1001) == 0);
+    }
+    // ---- AKLZ
+    {
+        std::vector<uint8_t> A = { 'A', 'K', 'L', 'Z', '~', '?', 'Q', 'd', '=', 0xCC, 0xCC, 0xCD, 0, 0, uint8_t(T.size() >> 8), uint8_t(T.size()) };
+        std::vector<uint8_t> S(T.size() * 2);
+        lzsst *W = lzsst_new();
+        S.resize(lzsst_ok_abs(W, T.data(), T.size(), 0, S.data(), S.size()));
+        lzsst_free(W);
+        A.insert(A.end(), S.begin(), S.end());
+        NxCoded X = NxRound("AKLZ", 1, A);
+        CHECK(X.Ok && X.C == T && X.Ms.size() == 1 && X.Ms[0].path == "data");
+    }
+    // ---- RNC: "ABCABCABC" as one chunk (a run of 3, a match of 6 at distance 3, a run of 0) by a small bit writer
+    {
+        std::vector<uint8_t> S;
+        size_t Word = 0; unsigned Used = 16;
+        auto Bit = [&](unsigned B) {
+            if (Used == 16) { Word = S.size(); S.push_back(0); S.push_back(0); Used = 0; }
+            if (B) S[Word + (Used >> 3)] |= uint8_t(1u << (Used & 7));
+            ++Used;
+        };
+        auto Bits = [&](unsigned V, unsigned N) { for (unsigned I = 0; I < N; ++I) Bit(V >> I & 1); };
+        Bits(0, 2);
+        Bits(3, 5); Bits(1, 4); Bits(0, 4); Bits(1, 4);          // runs: values 0 and 2 (codes 0, 1)
+        Bits(3, 5); Bits(0, 4); Bits(0, 4); Bits(1, 4);          // distances: value 2 only
+        Bits(4, 5); Bits(0, 4); Bits(0, 4); Bits(0, 4); Bits(1, 4);   // lengths: value 3 only
+        Bits(2, 16);
+        Bit(1); Bit(1);                                          // a run of 3 (2 + 1)
+        for (char C : std::string("ABC")) S.push_back(uint8_t(C));
+        Bit(0); Bit(0);                                          // distance 2 + 1
+        Bit(0); Bits(0, 2);                                      // length 4 + 2
+        Bit(0);                                                  // a run of 0
+        if (Used <= 8 && Word + 2 == S.size()) S.pop_back();    // the last word cut to its low byte
+        std::vector<uint8_t> A = { 'R', 'N', 'C', 1, 0, 0, 0, 9, 0, 0, 0, uint8_t(S.size()), 0, 0, 0, 0, 0, 1 };
+        A.insert(A.end(), S.begin(), S.end());
+        NxCoded X = NxRound("RNC", 1, A);
+        CHECK(X.Ok && X.C.size() == 9 && std::memcmp(X.C.data(), "ABCABCABC", 9) == 0 && X.Ms.size() == 1);
+    }
+    // ---- CPABNM: listed; a PCM sound in the first region, the bank's own ADPCM sound in the third
+    {
+        std::vector<uint8_t> A;
+        const uint32_t Ds = 44 + 32 + 2 * 92, E0 = Ds + 300, E1 = E0, E2 = E1 + 200;
+        U32(A, 0); U32(A, 44); U32(A, 1); U32(A, 44 + 32); U32(A, 2);
+        U32(A, Ds); U32(A, Ds); U32(A, Ds); U32(A, E0); U32(A, E1); U32(A, E2);
+        A.resize(44 + 32, 0);
+        auto Res = [&](uint32_t N, uint32_t Off, const std::string &Name) {
+            const size_t At = A.size(); A.resize(At + 92, 0);
+            for (int I = 0; I < 4; ++I) { A[At + 0x0C + size_t(I)] = uint8_t(N >> (8 * I)); A[At + 0x10 + size_t(I)] = uint8_t(Off >> (8 * I)); }
+            std::memcpy(A.data() + At + 0x48, Name.data(), Name.size());
+        };
+        Res(300, 0, "Pal.WAV"); Res(200, E1, "Bnk_82.bnm");
+        A.insert(A.end(), T.begin(), T.begin() + 500);
+        const vg_plugin *P = plugins::Find("CPABNM", 1);
+        CHECK(P != nullptr);
+        if (P) {
+            std::vector<plugins::Member> Ms; std::string Err;
+            MemByteSource Src(A);
+            CHECK(plugins::List(*P, Src, Ms, Err));
+            const plugins::Member *W = NxFind(Ms, "Pal.WAV"), *B = NxFind(Ms, "Bnk_82.bnm");
+            CHECK(W && W->where == VG_IN_CONTAINER && W->extents.size() == 1 && W->extents[0].at == Ds && W->size == 300);
+            CHECK(B && B->extents.size() == 1 && B->extents[0].at == E1 && B->size == 200);
+        }
+    }
+    // ---- UBIHX: listed; the wave object is its RIFF
+    {
+        std::vector<uint8_t> A;
+        U32(A, 0);
+        const size_t Ev = A.size();
+        A.insert(A.end(), T.begin(), T.begin() + 82);
+        const size_t Wv = A.size();
+        U32(A, 16); for (char C : std::string("CPCWaveFileIdObj")) A.push_back(uint8_t(C));
+        U32(A, 0x28a08021u); U32(A, 0x83bd6136u); U32(A, 3); U32(A, 0); A.push_back(0);
+        A.insert(A.end(), { 'R', 'I', 'F', 'F' }); U32(A, 400); A.insert(A.end(), T.begin(), T.begin() + 400);
+        const size_t WvN = A.size() - Wv, Idx = A.size();
+        for (int I = 0; I < 4; ++I) A[size_t(I)] = uint8_t(Idx >> (8 * I));
+        A.insert(A.end(), { 'I', 'N', 'D', 'X' }); U32(A, 2); U32(A, 2);
+        auto Ent = [&](const std::string &C, uint32_t I1, uint32_t I2, size_t At, size_t N) {
+            U32(A, uint32_t(C.size())); for (char Ch : C) A.push_back(uint8_t(Ch));
+            U32(A, I1); U32(A, I2); U32(A, uint32_t(At)); U32(A, uint32_t(N)); U32(A, 0); U32(A, 0); U32(A, 0);
+        };
+        Ent("CEventResData", 1, 0x50007, Ev, 82);
+        Ent("CPCWaveFileIdObj", 0x28a08021u, 0x83bd6136u, Wv, WvN);
+        const vg_plugin *P = plugins::Find("UBIHX", 1);
+        CHECK(P != nullptr);
+        if (!P) return;
+        std::vector<plugins::Member> Ms; std::string Err;
+        MemByteSource Src(A);
+        CHECK(plugins::List(*P, Src, Ms, Err));
+        const plugins::Member *M = NxFind(Ms, "CPCWaveFileIdObj/28a08021-83bd6136.wav"), *E = NxFind(Ms, "CEventResData/00000001-00050007");
+        CHECK(M && M->where == VG_IN_CONTAINER && M->extents.size() == 1 && M->extents[0].at == Wv + 37 && M->size == 408);
+        CHECK(E && E->extents.size() == 1 && E->extents[0].at == Ev && E->size == 82);
     }
 }

@@ -207,6 +207,15 @@ extern const vg_plugin vg_plugin_dcldir;
 extern const vg_plugin vg_plugin_is3z;
 extern const vg_plugin vg_plugin_is3ex;
 /* (end arc-installers) */
+/* arc-codecs */
+extern const vg_plugin vg_plugin_xrdb;
+extern const vg_plugin vg_plugin_scivol;
+extern const vg_plugin vg_plugin_ubihx;
+extern const vg_plugin vg_plugin_cpacnt;
+extern const vg_plugin vg_plugin_aklz;
+extern const vg_plugin vg_plugin_rnc;
+extern const vg_plugin vg_plugin_cpabnm;
+/* (end arc-codecs) */
 /* (end archives-1221) */
 const vg_plugin *const vg_plugins[] = {
     &vg_plugin_afs,
@@ -407,6 +416,15 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_is3z,
     &vg_plugin_is3ex,
     /* (end arc-installers) */
+    /* arc-codecs */
+    &vg_plugin_xrdb,
+    &vg_plugin_scivol,
+    &vg_plugin_ubihx,
+    &vg_plugin_cpacnt,
+    &vg_plugin_aklz,
+    &vg_plugin_rnc,
+    &vg_plugin_cpabnm,
+    /* (end arc-codecs) */
     /* (end archives-1221) */
     NULL
 };
