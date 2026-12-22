@@ -234,6 +234,24 @@ extern const vg_plugin vg_plugin_lzip;
 extern const vg_plugin vg_plugin_xar;
 extern const vg_plugin vg_plugin_wim;
 /* (end arc-wrappers) */
+/* arc-classic */
+extern const vg_plugin vg_plugin_rsdk3;
+extern const vg_plugin vg_plugin_wolfvga;
+extern const vg_plugin vg_plugin_wolfvswap;
+extern const vg_plugin vg_plugin_wolfaud;
+extern const vg_plugin vg_plugin_eessa;
+extern const vg_plugin vg_plugin_fodat2;
+extern const vg_plugin vg_plugin_fodat1;
+extern const vg_plugin vg_plugin_mohawk;
+extern const vg_plugin vg_plugin_mw4vbd;
+extern const vg_plugin vg_plugin_eatpk;
+extern const vg_plugin vg_plugin_dk2sdt;
+extern const vg_plugin vg_plugin_dbpf;
+extern const vg_plugin vg_plugin_flutf;
+extern const vg_plugin vg_plugin_jj2;
+extern const vg_plugin vg_plugin_opck;
+extern const vg_plugin vg_plugin_nwn2trn;
+/* (end arc-classic) */
 /* (end archives-1221) */
 const vg_plugin *const vg_plugins[] = {
     &vg_plugin_afs,
@@ -461,6 +479,24 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_xar,
     &vg_plugin_wim,
     /* (end arc-wrappers) */
+    /* arc-classic */
+    &vg_plugin_rsdk3,
+    &vg_plugin_wolfvga,
+    &vg_plugin_wolfvswap,
+    &vg_plugin_wolfaud,
+    &vg_plugin_eessa,
+    &vg_plugin_fodat2,
+    &vg_plugin_fodat1,
+    &vg_plugin_mohawk,
+    &vg_plugin_mw4vbd,
+    &vg_plugin_eatpk,
+    &vg_plugin_dk2sdt,
+    &vg_plugin_dbpf,
+    &vg_plugin_flutf,
+    &vg_plugin_jj2,
+    &vg_plugin_opck,
+    &vg_plugin_nwn2trn,
+    /* (end arc-classic) */
     /* (end archives-1221) */
     NULL
 };
