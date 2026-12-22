@@ -74,6 +74,10 @@ static void copy(nctx *c, uint32_t off, uint32_t len)
         uint8_t *d = c->out + c->dp;
         const uint8_t *s = d - off;
         for (uint32_t i = 0; i < len; ++i) d[i] = s[i];
+    } else {
+        /* the decoded bytes must be the copy (bytes that are not would make another stream's decoding) */
+        const uint8_t *d = c->dec + c->dp;
+        for (uint32_t i = 0; i < len; ++i) if (d[i] != d[(int64_t)i - off]) { c->err = 1; return; }
     }
     c->dp += len;
 }

@@ -41,7 +41,7 @@ int nrv_decode(int kind, int word, const uint8_t *src, size_t n, uint8_t *out, s
                uint8_t *ops, size_t *opsn);
 
 /* The stream again from its ops and decoded bytes dec[0, dn) into out (exactly `used` bytes, the stream's length): 0, or
- * -1 when the ops and bytes do not make a stream of that length that decodes to dec. */
+ * -1 when the ops and bytes do not make a stream of that length that decodes to dec (every match's bytes are checked). */
 int nrv_rebuild(int kind, int word, const uint8_t *ops, size_t opsn, const uint8_t *dec, size_t dn, uint8_t *out, size_t used);
 
 #ifdef __cplusplus
