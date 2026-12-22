@@ -15690,3 +15690,31 @@ TEST(arc_rar_through_the_host) {
         CHECK(P1->decode(&Rd, &CW, &RW, E, sizeof E) == VG_ERR);
     }
 }
+
+// ==========================================================================
+// The arc-installers5 plugin through the host (its own test: test_fead.c): a FEAD package (a PE, a NOS archive under its
+// byte transform, a trailer) is decoded through the host and made again bit for bit by CodedSource; payload.7z is the
+// standard 7z file.
+// ==========================================================================
+TEST(arc_installers5_through_the_host) {
+    std::vector<uint8_t> F = AiPe(700);
+    std::vector<uint8_t> Next(40), Sh(20), Z7 = { '7', 'z', 0xBC, 0xAF, 0x27, 0x1C, 0, 4 };
+    for (int I = 0; I < 40; ++I) Next[size_t(I)] = uint8_t(I * 5 + 3);
+    for (int I = 0; I < 8; ++I) { Sh[size_t(I)] = uint8_t(uint64_t(200) >> (8 * I)); Sh[8 + size_t(I)] = uint8_t(uint64_t(40) >> (8 * I)); }
+    const uint32_t Nc = uint32_t(crc32(0, Next.data(), 40));
+    for (int I = 0; I < 4; ++I) Sh[16 + size_t(I)] = uint8_t(Nc >> (8 * I));
+    AiU32(Z7, uint32_t(crc32(0, Sh.data(), 20)));
+    Z7.insert(Z7.end(), Sh.begin(), Sh.end());
+    for (int I = 0; I < 200; ++I) Z7.push_back(uint8_t(I * 11));
+    Z7.insert(Z7.end(), Next.begin(), Next.end());
+    std::vector<uint8_t> N = { 'N', 'O', 'S', ' ', 'A', 'G', 1, 0, 2, 0xff };
+    N.insert(N.end(), Z7.begin() + 8, Z7.end());
+    for (auto &B : N) { uint8_t R = uint8_t(B << 1 | B >> 7); R = uint8_t(R - 0xB2); B = uint8_t(R << 1 | R >> 7); }
+    const size_t E = F.size();
+    F.insert(F.end(), N.begin(), N.end());
+    for (char C : std::string("trailer")) F.push_back(uint8_t(C));
+    NxCoded X = NxRound("FEAD", 1, F);
+    const plugins::Member *M = NxFind(X.Ms, "payload.7z"), *S = NxFind(X.Ms, "stub.exe");
+    CHECK(X.Ok && M && M->size == Z7.size() && std::memcmp(X.C.data() + M->extents[0].at, Z7.data(), Z7.size()) == 0);
+    CHECK(S && S->size == E && NxFind(X.Ms, "trailer.bin"));
+}
