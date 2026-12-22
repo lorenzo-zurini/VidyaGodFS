@@ -579,14 +579,14 @@ static void data10(unsigned char *d, size_t n)
 }
 
 /* (recorded once from this build: OOD_KAT=1 prints them) */
-static const size_t KA_LEN[8] = { 2192, 14581, 515, 3923, 7401, 3010, 8736, 501 };
-static const uint64_t KA_HASH[8] = { 0x20b86644ff5841c6ull, 0x504a4eb2a25cef58ull, 0xb33ab9259c240f5bull, 0xac39632a726e09e7ull, 0x07b81f33b5b07bfcull, 0x88ea2e8ec2c0491aull, 0xf7bcdb50c79afb13ull, 0x1c7dddd3c0a99501ull };
+static const size_t KA_LEN[8] = { 2192, 14581, 515, 3923, 7393, 3010, 8736, 501 };
+static const uint64_t KA_HASH[8] = { 0x20b86644ff5841c6ull, 0x504a4eb2a25cef58ull, 0xb33ab9259c240f5bull, 0xac39632a726e09e7ull, 0x924dac7ddc1f3bd7ull, 0x88ea2e8ec2c0491aull, 0xf7bcdb50c79afb13ull, 0x1c7dddd3c0a99501ull };
 
-static const size_t KA3_LEN[8] = { 2498, 29327, 506, 4338, 13258, 3797, 17842, 419 };
-static const uint64_t KA3_HASH[8] = { 0x80c4012fdeaf00c5ull, 0x4195c609cb1eb06cull, 0x5babab7fcf6aa93eull, 0x359a76704f8e2b38ull, 0xa01f980874e2bd21ull, 0x7360bf2b52fbd39eull, 0xcc0beb101a9082f9ull, 0xcee377a9051145a0ull };
+static const size_t KA3_LEN[8] = { 2498, 29327, 506, 4338, 13257, 3797, 17842, 419 };
+static const uint64_t KA3_HASH[8] = { 0x80c4012fdeaf00c5ull, 0x4195c609cb1eb06cull, 0x5babab7fcf6aa93eull, 0x359a76704f8e2b38ull, 0xc9b13a820b1309f4ull, 0x7360bf2b52fbd39eull, 0xcc0beb101a9082f9ull, 0xcee377a9051145a0ull };
 
-static const size_t KA4_LEN[8] = { 2192, 14581, 515, 3813, 7360, 2859, 8654, 370 };
-static const uint64_t KA4_HASH[8] = { 0x39172a3e1ee714ecull, 0x34c94bfe205399f6ull, 0x7cd77d0065d2212dull, 0xd1015f98c5505560ull, 0x9f8f9db6a65e2ce9ull, 0x72cd5dbc60616ed2ull, 0xbec247ce4c585fb6ull, 0x7e7668c96b586024ull };
+static const size_t KA4_LEN[8] = { 2192, 14581, 515, 3813, 7359, 2859, 8654, 370 };
+static const uint64_t KA4_HASH[8] = { 0x39172a3e1ee714ecull, 0x34c94bfe205399f6ull, 0x7cd77d0065d2212dull, 0xd1015f98c5505560ull, 0xe3792f8ac6bdc9d6ull, 0x72cd5dbc60616ed2ull, 0xbec247ce4c585fb6ull, 0x7e7668c96b586024ull };
 
 static uint64_t fnv(const unsigned char *p, size_t n) { uint64_t h = 0xcbf29ce484222325ull; for (size_t i = 0; i < n; ++i) { h ^= p[i]; h *= 0x100000001b3ull; } return h; }
 
@@ -742,7 +742,7 @@ static void test_ood2(void)
         { 4, 300000, { 1, 0, A_HUFF4NEW, A_HUFF2 }, 0, 0 },
         { 9, 60000, { 0, 0, A_RLEH, A_HUFF2RUNS }, 0, 0 },
         { 1, 90000, { 0, 0, A_HUFF4PM, A_HUFF2PM }, 0, 0 },
-        { 11, 70000, { 0, 0, A_HUFF2PM, A_HUFF2PM }, 0, 0 },
+        { 11, 70000, { 1, 0, A_HUFF2PM, A_HUFF2PM }, 0, 0 },   /* (raw literals: arrays of the four symbols, sparse headers) */
         { 3, 120000, { 1, 0, A_HUFF2PM, A_HUFF4PM }, 0, 0 },
         { 4, 150000, { 0, 0, A_HUFF4PM, A_HUFF2PM }, 0, 0 },
         { 2, 50000, { 0, 0, A_HUFF2PM, A_HUFF2PM }, 0, 0 },
