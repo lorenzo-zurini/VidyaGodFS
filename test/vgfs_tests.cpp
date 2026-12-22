@@ -17516,3 +17516,55 @@ TEST(arc_screen2_formats_through_the_host) {
         CHECK(Pl && consoleRoundTrip(*Pl, A, C, R, nullptr) && C.size() == 377 && C[300] == 9);
     }
 }
+
+TEST(arc_screen2b_stream_files_through_the_host) {
+    auto U32 = [](std::vector<uint8_t> &B, uint32_t V) { for (int K = 0; K < 4; ++K) B.push_back(uint8_t(V >> (8 * K))); };
+    auto Put32 = [](std::vector<uint8_t> &B, size_t At, uint32_t V) { for (int K = 0; K < 4; ++K) B[At + K] = uint8_t(V >> (8 * K)); };
+    std::string Err;
+    std::vector<plugins::Member> Ms;
+    const plugins::Member *M = nullptr;
+    // UBISTREAM 1: a map of one map whose two external sounds name "Music_X.SS0" (PCM, then Ubi ADPCM after a 2-byte pad)
+    {
+        std::vector<uint8_t> Map;
+        U32(Map, 7); U32(Map, 12); U32(Map, 1);
+        const uint32_t Mo = 12 + 0x30, S2 = 0x24, Ms3 = S2 + 2 * 128 + 20;
+        U32(Map, 0); U32(Map, 0); U32(Map, Mo); U32(Map, Ms3);
+        for (size_t K = 0; K < 32; ++K) Map.push_back(K < 3 ? uint8_t("Lvl"[K]) : 0);
+        U32(Map, 0); U32(Map, 0x24); U32(Map, 0); U32(Map, S2); U32(Map, 2); U32(Map, Ms3 - 20); U32(Map, 1); U32(Map, Ms3 - 20); U32(Map, 0);
+        const uint32_t At[2] = { 0, 42 }, N[2] = { 40, 30 }, Ty[2] = { 1, 2 };
+        for (int I = 0; I < 2; ++I) {
+            const size_t H = Map.size();
+            Map.resize(H + 128, 0);
+            Put32(Map, H + 4, 1); Put32(Map, H + 12, N[I]); Put32(Map, H + 0x14, At[I]); Put32(Map, H + 0x28, 1); Put32(Map, H + 0x4C, Ty[I]);
+            memcpy(&Map[H + 0x50], "Music_X.SS0", 11);
+        }
+        Map.resize(Map.size() + 20, 0);
+        std::vector<uint8_t> Ss(72, 0x5A);
+        const vg_plugin *P = plugins::Find("UBISTREAM", 1);
+        CHECK(P != nullptr && P->nsides == 1);
+        if (P) {
+            std::vector<std::shared_ptr<ByteSource>> S = { std::make_shared<MemByteSource>(Map) };
+            MemByteSource Src(Ss);
+            Ms.clear();
+            CHECK(plugins::List(*P, Src, Ms, Err, S) && Ms.size() == 2 && (M = NxFind(Ms, "0000002a.adp")) && M->extents[0].at == 42 && M->size == 30);
+        }
+    }
+    // UBILAYERS 1: two layered streams, the first padded by 2
+    {
+        std::vector<uint8_t> A;
+        const uint32_t Sz[2] = { 50, 60 };
+        for (int I = 0; I < 2; ++I) {
+            const size_t H = A.size();
+            U32(A, 2); U32(A, 3); U32(A, Sz[I]); U32(A, 20); U32(A, 1104);
+            A.resize(H + Sz[I], uint8_t(I + 1));
+            while (A.size() % 4) A.push_back(0);
+        }
+        const vg_plugin *P = plugins::Find("UBILAYERS", 1);
+        CHECK(P != nullptr);
+        if (P) {
+            MemByteSource Src(A);
+            Ms.clear();
+            CHECK(plugins::List(*P, Src, Ms, Err) && Ms.size() == 2 && (M = NxFind(Ms, "00000034.lyr")) && M->extents[0].at == 52 && M->size == 60);
+        }
+    }
+}
