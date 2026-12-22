@@ -127,6 +127,22 @@ static void case_rctcss(void)
     a.n -= 6;                                 /* the last sound ending at the end */
     listed("css with no tail", &a, 3);
     free(a.p);
+    {   /* 4 bytes between the table and the first sound (the first offset pointing past them): refused; 7 bytes
+         * between two sounds: listed; 8: refused */
+        for (int k = 0; k < 3; ++k) {
+            ptest_buf b = { 0 };
+            w32(&b, 2); w32(&b, 0); w32(&b, 0);
+            if (k == 0) w32(&b, 0);
+            p32(b.p + 4, (uint32_t)b.n);
+            css_head(&b, 100, 1, 22050, 16); wbytes(&b, D, 100);
+            for (int g = 0; g < (k == 2 ? 8 : 7); ++g) w8(&b, 0);
+            p32(b.p + 8, (uint32_t)b.n);
+            css_head(&b, 200, 1, 22050, 16); wbytes(&b, D + 100, 200);
+            if (k == 1) listed("css with 7 bytes between", &b, 2);
+            else CHECK(refused(&b));
+            free(b.p);
+        }
+    }
 }
 
 /* ---- IL2CPPRES ---- */
