@@ -25,10 +25,14 @@
  * (3: the packed stream; arg = the method; record = a flags byte (1: filter 0x26 undone), then S, A (u32 each) and cto
  * when it was, the ops' count (u32) and the ops (nrv.h) as a zlib stream), or SR_KEEP; SR_RAW (the rest).
  *
- * Recognised: "UPX!" in the first 4 KiB of a PE (or anywhere in its first 64 KiB) with a known method and a packed stream
- * whose Adler-32 is the header's. Refused: LZMA-packed programs (method 14) and other formats this version does not read;
- * a stream past SR_MAX_SEG bytes or that unpacks to more.
+ * METHOD 14 (LZMA, UPX 3.x's --lzma): two bytes ((lc + lp) << 3 | pb, lp << 4 | lc), then a raw LZMA stream that ends at
+ * the unpacked size (no end mark). Decoded (the content as above), its stream KEPT (SR_KEEP): its encoder is close to the
+ * LZMA SDK 4.x's at 64 fast bytes but differs from the first few KiB on (a pricing to find).
+ *
+ * Recognised: "UPX!" in the first 64 KiB of a PE with a known method and a packed stream whose Adler-32 is the header's.
+ * Refused: other formats this version does not read; a stream past SR_MAX_SEG bytes or that unpacks to more.
  */
+#include "lzmadec.h"
 #include "nrv.h"
 #include "segrec.h"
 #include "vgplugin.h"
@@ -70,7 +74,7 @@ static int find_upx(const vg_reader *c, upx *U)
         if (memcmp(b + i, "UPX!", 4) != 0) continue;
         const unsigned char *p = b + i;
         int kind, word;
-        if (p[4] < 10 || method_of(p[6], &kind, &word) != VG_OK) continue;
+        if (p[4] < 10 || (method_of(p[6], &kind, &word) != VG_OK && p[6] != 14)) continue;
         uint32_t clen = le32(p + 20), ulen = le32(p + 16);
         if (clen == 0 || clen > SR_MAX_SEG || ulen == 0 || ulen > SR_MAX_SEG || i + 32 + (uint64_t)clen > c->size) continue;
         /* the packed stream's Adler-32 */
@@ -192,13 +196,24 @@ static const sr_plugin SP = { WHO, { 'V', 'G', 'U', 'P', 'X', '0', '0', '1' }, 1
 static int unpack(const vg_reader *c, const upx *U, unsigned char **sp, unsigned char **dec, unsigned char **rec, size_t *rn)
 {
     int kind, word;
-    method_of(U->method, &kind, &word);
+    int lz = U->method == 14;
+    if (!lz) method_of(U->method, &kind, &word);
     unsigned char *s = malloc(U->clen), *d = malloc(U->ulen), *ops = malloc(U->clen), *u = NULL, *f = NULL, *z = NULL;
     uint32_t *pos = NULL, *pos2 = NULL;
-    size_t dn, used, on;
+    size_t dn, used, on = 0;
     int rc = VG_ERR;
     if (!s || !d || !ops || sr_rd(c, U->h + 32, s, U->clen) != VG_OK) goto out;
-    if (nrv_decode(kind, word, s, U->clen, d, U->ulen, &dn, &used, ops, &on) != 0 || dn != U->ulen || used != U->clen) goto out;
+    if (lz) {
+        /* UPX's LZMA: two bytes ((lc + lp) << 3 | pb, lp << 4 | lc), then the stream to exactly the unpacked size (the
+         * whole unpacked size is its window) */
+        if (U->clen < 3 || (s[0] & 7) > 4 || (s[1] & 15) > 8 || (s[1] >> 4) > 4 || (s[0] >> 3) != (s[1] & 15) + (s[1] >> 4)) goto out;
+        uint8_t pr[5];
+        pr[0] = (uint8_t)(((s[0] & 7) * 5 + (s[1] >> 4)) * 9 + (s[1] & 15));
+        uint32_t dict = U->ulen < 4096 ? 4096 : U->ulen;
+        for (int k = 0; k < 4; ++k) pr[1 + k] = (uint8_t)(dict >> (8 * k));
+        int st;
+        if (lzma1_decode_mem(pr, s + 2, U->clen - 2, d, U->ulen, LZ1_EXACT, &dn, &used, &st) != 0 || dn != U->ulen || used != U->clen - 2) goto out;
+    } else if (nrv_decode(kind, word, s, U->clen, d, U->ulen, &dn, &used, ops, &on) != 0 || dn != U->ulen || used != U->clen) goto out;
     if ((uint32_t)adler32(adler32(0L, Z_NULL, 0), d, (uInt)dn) != U->uad) goto out;
     unsigned char head[10] = { 0 };
     size_t hn = 1;
@@ -220,6 +235,11 @@ static int unpack(const vg_reader *c, const upx *U, unsigned char **sp, unsigned
             memcpy(d, u, dn);
             break;
         }
+    }
+    if (lz) {   /* (kept: no LZMA encoder here makes UPX's streams yet) */
+        *rn = 0; *rec = NULL; *dec = d; d = NULL; *sp = s; s = NULL;
+        rc = VG_OK;
+        goto out;
     }
     uLongf zn = compressBound((uLong)on);
     if (!(z = malloc(hn + 4 + zn))) goto out;
@@ -248,7 +268,7 @@ static int upx_decode(const vg_reader *c, vg_writer *content, vg_writer *record,
     if (!b) goto out;
     if (unpack(c, &U, &s, &d, &r, &rn) != VG_OK) { sr_seterr(err, errlen, WHO ": the packed stream does not unpack"); goto out; }
     if (sr_raw(b, c, 0, U.h + 32, err, errlen) != VG_OK) goto out;
-    int ok = sr_check(b, sr_build_count(b), K_NRV, U.method, s, U.clen, d, U.ulen, r, rn, err, errlen);
+    int ok = rn ? sr_check(b, sr_build_count(b), K_NRV, U.method, s, U.clen, d, U.ulen, r, rn, err, errlen) : 0;
     if (ok < 0) goto out;
     if (ok) { if (sr_put(b, K_NRV, U.method, U.clen, d, U.ulen, r, rn, err, errlen) != VG_OK) goto out; }
     else if (sr_keep(b, s, U.clen, d, U.ulen, err, errlen) != VG_OK) goto out;
