@@ -59,7 +59,8 @@ static void compress_with(ptest_buf *o, int how, const unsigned char *d, size_t 
 }
 
 /* a header: 3 extracts (two into $INSTDIR\sub via SetOutPath, one to an absolute $PLUGINSDIR name), the strings in
- * `style` (0 NSIS 2 ANSI, 1 NSIS 3 ANSI, 2 NSIS 3 Unicode); data offsets of the three files given */
+ * `style` (0 NSIS 2 ANSI, 1 NSIS 3 ANSI, 2 NSIS 3 Unicode, 3 NSIS 2 ANSI with no variable: plain C:\Game and C:\Plug,
+ * and a 0xfc byte escaped by NSIS 2's skip code 252); data offsets of the three files given */
 static void make_header(ptest_buf *h, int style, const uint32_t *offs)
 {
     memset(h, 0, sizeof *h);
@@ -68,12 +69,12 @@ static void make_header(ptest_buf *h, int style, const uint32_t *offs)
     /* the strings: "", "$INSTDIR\sub", "a.txt", "b.bin", "$PLUGINSDIR\x.dll", "unused" */
     unsigned var = style == 0 ? 253 : style == 1 ? 3 : 0xE001;
 #define S_CHAR(c) do { if (style == 2) b_u16(&s, (unsigned)(c)); else b_u8(&s, (unsigned)(c)); } while (0)
-#define S_VAR(v) do { S_CHAR(var); if (style == 2) b_u16(&s, 0x8000u | (v)); else { b_u8(&s, ((v) & 0x7f) | 0x80); b_u8(&s, (((v) >> 7) & 0x7f) | 0x80); } } while (0)
+#define S_VAR(v) do { if (style == 3) { S_TEXT((v) == 21 ? "C:\\Game" : "C:\\Plug"); break; } S_CHAR(var); if (style == 2) b_u16(&s, 0x8000u | (v)); else { b_u8(&s, ((v) & 0x7f) | 0x80); b_u8(&s, (((v) >> 7) & 0x7f) | 0x80); } } while (0)
 #define S_TEXT(t) do { for (const char *q = (t); *q; ++q) S_CHAR(*q); } while (0)
 #define S_AT() (style == 2 ? (uint32_t)(s.n / 2) : (uint32_t)s.n)
     so[0] = S_AT(); S_CHAR(0);
     so[1] = S_AT(); S_VAR(21); S_TEXT("\\sub"); S_CHAR(0);
-    so[2] = S_AT(); S_TEXT("a.txt"); S_CHAR(0);
+    so[2] = S_AT(); if (style == 3) S_TEXT("a\xfc\xfc.txt"); else S_TEXT("a.txt"); S_CHAR(0);   /* (NSIS 2: 0xfc escaped by 252) */
     so[3] = S_AT(); S_TEXT("b.bin"); S_CHAR(0);
     so[4] = S_AT(); S_VAR(26); S_TEXT("\\x.dll"); S_CHAR(0);
     so[5] = S_AT(); S_TEXT("unused"); S_CHAR(0);
@@ -208,6 +209,19 @@ static void cases(void)
     check_one("solid zlib", C_ZLIB, 1, 0, 0, 0, 1);
     check_one("all stored", C_STORED_ALL, 0, 0, 0, 0, 1);
 
+    /* NSIS 2's codes when no variable code tells the version: the skip code 252 escapes a byte */
+    {
+        ptest_buf a, c, r;
+        make(&a, C_ZLIB, 0, 3, 0, 0);
+        char err[256] = "";
+        listing l;
+        if (ps_decode(P, a.p, a.n, &c, &r, err) == VG_OK && ps_list(P, a.p, a.n, &l, err) == VG_OK) {
+            CHECK(ps_member_is(&l, "C:/Game/sub/a\xc3\xbc.txt", c.p, F1, sizeof F1));   /* (0xfc in Windows-1252: U+00FC) */
+            CHECK(ps_member_is(&l, "C:/Plug/x.dll", c.p, F3, sizeof F3));
+            ps_free_listing(&l);
+        } else CHECK(0);
+        free(c.p); free(r.p); free(a.p);
+    }
     /* not recognised: the signature damaged, or the firstheader not at a multiple of 512 */
     {
         ptest_buf a;

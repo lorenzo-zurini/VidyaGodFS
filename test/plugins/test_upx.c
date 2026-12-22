@@ -28,6 +28,16 @@ static void code_init(void)
         for (int k = 0; k < 4; ++k) CODE[i + 1 + k] = (unsigned char)(rel >> (8 * k));
     }
     for (size_t i = 16000; i < sizeof CODE; ++i) CODE[i] = (unsigned char)(i * 31 >> 3);
+    /* two calls at the address bound: rel + i = 14999 (converted), 15000 (not) */
+    {
+        size_t at[2] = { 15910, 15960 };
+        for (int k = 0; k < 2; ++k) {
+            uint32_t rel = (uint32_t)(14999 + k) - (uint32_t)(at[k] + 1);
+            CODE[at[k]] = 0xE8;
+            for (int j = 0; j < 4; ++j) CODE[at[k] + 1 + (size_t)j] = (unsigned char)(rel >> (8 * j));
+            CODE[at[k] + 5] = 0x90;
+        }
+    }
 }
 
 /* filter 0x26 as the packer applies it: scan [0, S), convert E8/E9 whose rel + i is below A */

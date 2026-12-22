@@ -49,6 +49,11 @@ int main(void)
         if (i < 6000) d[i] = (unsigned char)("the quick brown fox "[i % 20] ^ (i % 131 == 0));
         else if (i < 9000) d[i] = 0;                                     /* a long run */
         else if (i < 20000) d[i] = (unsigned char)(ps_rnd() & 0x0f);     /* short repeats, offsets everywhere */
+        else if (i < 21000) d[i] = (unsigned char)ps_rnd();               /* (random: the copies below have one source) */
+        else if (i < 21100) d[i] = d[i - 0xD00];                         /* offsets exactly at the far bounds */
+        else if (i < 21200) d[i] = (unsigned char)ps_rnd();
+        else if (i < 21300) d[i] = d[i - 0x500];
+        else if (i < 21400) d[i] = (unsigned char)ps_rnd();
         else d[i] = d[i - 4000 + (i % 7)];                               /* offsets past 0x500 and 0xD00 */
     }
     static const int K[3] = { NRV_2B, NRV_2D, NRV_2E }, W[3] = { 32, 8, 16 };
