@@ -11,7 +11,8 @@
  * THE ENCODER: greedy longest match; a code written, then the new entry added (while the next entry is below 4096); the
  * width grows when the next entry passes 2^width (one later than the decoder's, which adds its entry a code late); when
  * the dictionary is full the encoder writes 256 at the current width and starts again from 9 bits. Then the last
- * string's code and 257; the last partial byte padded with zero bits. The game's tool wrote 3 more bytes after that
+ * string's code and 257 (at the encoder's width: when the decoder's entry for that last code makes its width grow,
+ * the end code is one bit narrower than the decoder's width); the last partial byte padded with zero bits. The game's tool wrote 3 more bytes after that
  * (a flush of its 32-bit buffer: garbage from memory), which a caller keeps as they are. */
 #ifndef VG_MW4LZW_H
 #define VG_MW4LZW_H

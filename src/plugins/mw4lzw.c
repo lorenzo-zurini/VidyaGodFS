@@ -19,10 +19,18 @@ int mw4lzw_decode(const unsigned char *src, size_t n, unsigned char *dst, size_t
     const uint64_t bits = (uint64_t)n * 8;
     uint64_t bp = 0;
     unsigned nbits = 9, nxt = LZ_FIRST;
-    int have_prev = 0;
+    int have_prev = 0, widened = 0;
     unsigned prev = 0;
     size_t out = 0;
     for (;;) {
+        /* the code size just grew with the entry the last code added: the encoder, which adds no entry after its last
+         * code, wrote an end code there one bit narrower (nothing else can read as 257 in those bits) */
+        if (widened && bp + nbits - 1 <= bits) {
+            unsigned c = 0;
+            for (unsigned i = 0; i < nbits - 1; ++i) c |= (unsigned)((src[(bp + i) >> 3] >> ((bp + i) & 7)) & 1) << i;
+            if (c == LZ_END) { bp += nbits - 1; break; }
+        }
+        widened = 0;
         if (bp + nbits > bits) return -1;
         unsigned c = 0;
         for (unsigned i = 0; i < nbits; ++i, ++bp) c |= (unsigned)((src[bp >> 3] >> (bp & 7)) & 1) << i;
@@ -57,7 +65,7 @@ int mw4lzw_decode(const unsigned char *src, size_t n, unsigned char *dst, size_t
             first[nxt] = prev < 256 ? (unsigned char)prev : first[prev];
             len[nxt] = (prev < 256 ? 1 : len[prev]) + 1;
             ++nxt;
-            if (nxt >= (1u << nbits) && nbits < LZ_MAXBITS) ++nbits;
+            if (nxt >= (1u << nbits) && nbits < LZ_MAXBITS) { ++nbits; widened = 1; }
         }
         out += elen;
         prev = c;
