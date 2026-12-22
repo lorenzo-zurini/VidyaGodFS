@@ -58,6 +58,12 @@ int main(int argc, char **argv)
     rd = ptest_reader(&m, a.p, a.n);
     CHECK(!P->recognise(&rd));
     free(a.p);
+    /* an entry of no stream that states bytes: not this format */
+    ptest_buf e = { 0 };
+    w32(&e, 4); wbytes(&e, "NONE.SC2\0\0\0\0\0", 13); w32(&e, 5);
+    rd = ptest_reader(&m, e.p, e.n);
+    CHECK(!P->recognise(&rd));
+    free(e.p);
     /* a decoded size the stream does not make: listed, refused by decode */
     ptest_buf b = { 0 };
     entry(&b, w, "A.SC2", D, 5000, 0, 1);
