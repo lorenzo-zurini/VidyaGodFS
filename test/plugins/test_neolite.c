@@ -98,7 +98,7 @@ static void make(ptest_buf *a, const sec *S, int ns, const unsigned char *rel, s
     st[0] = 0xE9; st[1] = 0xA5; st[2] = st[3] = st[4] = 0;
     p32(st + 5, 0x1001a1f4); p32(st + 9, 0x1001a1f0); p32(st + 13, 0xffffffff); p32(st + 17, (uint32_t)E);
     memcpy(st + 21, sig ? "EXE/DLL Compression/Decompression\r\n" : "EXE/DLL Compressior/Decompression\r\n", 35);
-    b_u32(a, magic); b_u32(a, (uint32_t)ns); b_u32(a, 0x16710); b_u32(a, rel ? (uint32_t)reln : 0);   /* (rel NULL: an EXE, no relocation block) */
+    b_u32(a, magic); b_u32(a, (uint32_t)ns); b_u32(a, 0x16710); b_u32(a, (uint32_t)reln);
     for (int i = 0; i < ns; ++i) { b_u32(a, (uint32_t)i); b_u32(a, 0x60000020); }
     for (int i = 0; i < ns; ++i) {
         uint32_t junk = (uint32_t)ps_rnd();
@@ -106,7 +106,7 @@ static void make(ptest_buf *a, const sec *S, int ns, const unsigned char *rel, s
         else if (S[i].kind == 3) put_twin(a, S[i].d[0], S[i].n, junk);
         else put_block(a, S[i].d, S[i].n, S[i].kind, junk);
     }
-    if (rel) put_block(a, rel, reln, 0, 0x5a5a5a5a);
+    put_block(a, rel, reln, 0, 0x5a5a5a5a);
     for (size_t i = 0; i < tail; ++i) b_u8(a, (unsigned)(i * 7 + 1));
 }
 
@@ -400,113 +400,13 @@ static void case_v3(void)
     free(s0); free(s1);
 }
 
-/* ---- version 4: no relocation block when the header's relocation size is 0 ------------------------------------- */
-
-/* the whole container made again by plugin Q from content and record made by another version */
-static int closes(const vg_plugin *Q, const ptest_buf *c, const ptest_buf *r, const unsigned char *a, size_t n)
-{
-    char err[256] = "";
-    ptest_mem cm, rm;
-    vg_reader cr = ptest_reader(&cm, c->p, c->n), rr = ptest_reader(&rm, r->p, r->n);
-    if (Q->encoded_size(&cr, &rr, err, sizeof err) != n) return 0;
-    void *e = Q->encoder_open(&cr, &rr, err, sizeof err);
-    if (!e) return 0;
-    unsigned char *out = malloc(n);
-    int ok = out && Q->encode(e, 0, out, n, err, sizeof err) == VG_OK && memcmp(out, a, n) == 0;
-    free(out);
-    Q->encoder_close(e);
-    return ok;
-}
-
-static void case_v4(void)
-{
-    const vg_plugin *P1 = vg_plugin_find("NEOLITE", 1), *P2 = vg_plugin_find("NEOLITE", 2), *P3 = vg_plugin_find("NEOLITE", 3),
-                    *P4 = vg_plugin_find("NEOLITE", 4);
-    CHECK(P1 && P2 && P3 && P4 && P4 != P3);
-    if (!P1 || !P2 || !P3 || !P4) return;
-    unsigned char *text = ps_bytes(9000, 0), *rnd = ps_bytes(2000, 1), *rel = ps_bytes(700, 0), z = 0;
-    sec S[3] = { { text, 9000, 0 }, { rnd, 2000, 1 }, { &z, 2048, 2 } };
-    ptest_buf a, c, r;
-    listing l;
-    char err[256] = "";
-    /* an EXE: relocation size 0 and the file ends with the last section's block (MechWarrior 2's netmech.exe) */
-    make(&a, S, 3, NULL, 0, 0, 0x04181996u, 1);
-    CHECK(ps_recognise(P4, a.p, a.n) == 1 && ps_recognise(P1, a.p, a.n) == 1);
-    CHECK(ps_list(P1, a.p, a.n, &l, err) == VG_ERR && strstr(err, "block 3 is past the end"));
-    CHECK(ps_list(P2, a.p, a.n, &l, err) == VG_ERR && ps_list(P3, a.p, a.n, &l, err) == VG_ERR);
-    CHECK(ps_decode(P3, a.p, a.n, &c, &r, err) == VG_ERR);
-    free(c.p); free(r.p);
-    if (ps_round_trip(P4, "an EXE with no relocation block", a.p, a.n, &c, &r, 60)) {
-        CHECK(ps_list(P4, a.p, a.n, &l, err) == VG_OK && l.order_ok && l.n == 4);
-        CHECK(ps_find(&l, "relocations.bin") == NULL && ps_find(&l, "stub.exe") && ps_find(&l, "stub.exe")->size == 0x400 + 4 * 0x400);
-        CHECK(ps_member_is(&l, "section0.text", c.p, text, 9000) && ps_member_is(&l, "section1.rdata", c.p, rnd, 2000));
-        const lmember *m = ps_find(&l, "section2.data");
-        int zeros = m && m->size == 2048;
-        for (size_t k = 0; zeros && k < 2048; ++k) if (c.p[m->at + k]) zeros = 0;
-        CHECK(zeros);
-        CHECK(c.n == 0x400 + 4 * 0x400 + 9000 + 2000 + 2048);
-        unsigned cnt[8];
-        CHECK(kinds(&r, cnt) && cnt[SR_STORED] == 1 && cnt[SR_RAW] == 1 && cnt[SR_CODED] == 2 && cnt[SR_CODED + 1] == 1 && cnt[SR_KEEP] == 0);
-        /* the record is NEOLITE/1's layout: version 1's encoder closes it */
-        CHECK(closes(P1, &c, &r, a.p, a.n) && closes(P3, &c, &r, a.p, a.n));
-        ps_hostile_record(P4, &c, &r, a.n, r.n, 150);
-        ps_free_listing(&l);
-        free(c.p); free(r.p);
-    }
-    ps_hostile_container(P4, a.p, a.n, a.n, 150);
-    /* the same with bytes after the last block: they are the tail, not a relocation block */
-    free(a.p);
-    make(&a, S, 3, NULL, 0, 9, 0x04181996u, 1);
-    if (ps_round_trip(P4, "an EXE with 9 bytes after", a.p, a.n, &c, &r, 20)) {
-        CHECK(ps_list(P4, a.p, a.n, &l, err) == VG_OK && l.n == 4 && !ps_find(&l, "relocations.bin"));
-        unsigned cnt[8];
-        CHECK(kinds(&r, cnt) && cnt[SR_RAW] == 2);
-        ps_free_listing(&l);
-        free(c.p); free(r.p);
-    }
-    free(a.p);
-    /* a DLL: version 4 decodes it to version 3's content and record, byte for byte */
-    make(&a, S, 3, rel, 700, 0, 0x04181996u, 1);
-    {
-        ptest_buf c3, r3;
-        CHECK(ps_decode(P3, a.p, a.n, &c3, &r3, err) == VG_OK);
-        if (ps_round_trip(P4, "a DLL", a.p, a.n, &c, &r, 20)) {
-            CHECK(c.n == c3.n && memcmp(c.p, c3.p, c.n) == 0 && r.n == r3.n && memcmp(r.p, r3.p, r.n) == 0);
-            CHECK(ps_list(P4, a.p, a.n, &l, err) == VG_OK && l.n == 5 && ps_member_is(&l, "relocations.bin", c.p, rel, 700));
-            ps_free_listing(&l);
-            free(c.p); free(r.p);
-        }
-        free(c3.p); free(r3.p);
-    }
-    /* the header's relocation size not the block's: version 3 takes it, version 4 refuses it */
-    {
-        size_t E = 0x400 + 4 * 0x400;
-        CHECK(a.p[E] == 0x96 && a.p[E + 12] == (700 & 255));
-        p32(a.p + E + 12, 699);
-        CHECK(ps_list(P3, a.p, a.n, &l, err) == VG_OK);
-        ps_free_listing(&l);
-        CHECK(ps_list(P4, a.p, a.n, &l, err) == VG_ERR && strstr(err, "the header says 699"));
-        CHECK(ps_decode(P4, a.p, a.n, &c, &r, err) == VG_ERR);
-        free(c.p); free(r.p);
-        p32(a.p + E + 12, 0);   /* 0 with a relocation block there: its bytes are the tail */
-        if (ps_round_trip(P4, "a relocation block the header does not count", a.p, a.n, &c, &r, 20)) {
-            CHECK(ps_list(P4, a.p, a.n, &l, err) == VG_OK && l.n == 4 && !ps_find(&l, "relocations.bin"));
-            ps_free_listing(&l);
-            free(c.p); free(r.p);
-        }
-    }
-    free(a.p);
-    free(text); free(rnd); free(rel);
-    fprintf(stderr, "version 4: an EXE with no relocation block, a DLL as version 3, a relocation size not the block's\n");
-}
-
 int main(int argc, char **argv)
 {
     P = vg_plugin_find("NEOLITE", 1);
     CHECK(P != NULL);
     if (!P) return PTEST_DONE();
-    if (argc == 1) { cases(); case_v2(); case_v3(); case_v4(); }
-    if (argc > 1) { P = vg_plugin_find("NEOLITE", getenv("NEOLITE_VERSION") ? (uint32_t)atoi(getenv("NEOLITE_VERSION")) : 4); CHECK(P != NULL); if (!P) return PTEST_DONE(); }
+    if (argc == 1) { cases(); case_v2(); case_v3(); }
+    if (argc > 1) { P = vg_plugin_find("NEOLITE", getenv("NEOLITE_VERSION") ? (uint32_t)atoi(getenv("NEOLITE_VERSION")) : 3); CHECK(P != NULL); if (!P) return PTEST_DONE(); }
     for (int i = 1; i < argc; ++i) real(argv[i]);
     return PTEST_DONE();
 }

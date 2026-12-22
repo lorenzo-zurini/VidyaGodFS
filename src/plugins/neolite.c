@@ -10,8 +10,7 @@
  * Compression/Decompression"). At that offset: u32 96 19 18 04, u32 ns (the packed sections), u32 the program's entry
  * point (RVA), u32 the relocation stream's size; then ns entries of u32 the section's index in the section table and
  * u32 its characteristics; then ns + 1 BLOCKS back to back: one per packed section, in the table's order, then the
- * relocation stream (NeoLite's own coding of the base relocations, program data). (Version 4, at the end of this file:
- * when the relocation size is 0 there is no relocation block, only the ns section blocks.) A block: u32 n, the decoded size; then
+ * relocation stream (NeoLite's own coding of the base relocations, program data). A block: u32 n, the decoded size; then
  * 32-bit little-endian words read bit by bit from the lowest bit, the first word's lowest 8 bits being the tree's node
  * count t. When t is 0 the block is those 8 bytes and its n bytes are all the first word's second byte. Else the tree:
  * 2 t entries of 9 bits each (node i's child for bit 0, then for bit 1; lowest bit first), a child below 256 a byte (a
@@ -193,7 +192,6 @@ static int block_read(const vg_reader *c, uint64_t at, uint64_t lim, blk *B, uns
 typedef struct neo {
     uint64_t E;                    /* the overlay */
     uint32_t ns, sec[MAX_NS];      /* the packed sections' indexes */
-    uint32_t rs;                   /* the relocation stream's decoded size (the header's u32 at +12; version 4 reads it) */
     char name[MAX_NS][9];
 } neo;
 
@@ -220,7 +218,6 @@ static int read_neo(const vg_reader *c, neo *N)
     unsigned char oh[16];
     if (N->E < s || sr_rd(c, N->E, oh, 16) != VG_OK || le32(oh) != MAGIC_) goto out;
     N->ns = le32(oh + 4);
-    N->rs = le32(oh + 12);
     if (N->ns == 0 || N->ns > MAX_NS) goto out;
     for (uint32_t i = 0; i < N->ns; ++i) {
         unsigned char e[8], sh[40];
@@ -243,9 +240,7 @@ out:
 /* the blocks, one after another: cb per block (i: 0..ns; dec: its decoded bytes) */
 typedef int (*block_fn)(void *u, uint32_t i, const blk *B, const unsigned char *dec);
 
-/* v4: version 4's rule for the relocation block (there is none when the header's size is 0, else it decodes to exactly
- * that size); versions 1 to 3 always read ns + 1 blocks */
-static int walk(const vg_reader *c, const neo *N, int v4, block_fn fn, void *u, uint64_t *end, char *err, size_t errlen)
+static int walk(const vg_reader *c, const neo *N, block_fn fn, void *u, uint64_t *end, char *err, size_t errlen)
 {
     unsigned char *dec = NULL;
     blk *B = malloc(sizeof *B);
@@ -253,11 +248,9 @@ static int walk(const vg_reader *c, const neo *N, int v4, block_fn fn, void *u, 
     int rc = VG_ERR;
     if (!B) { sr_seterr(err, errlen, WHO ": out of memory"); return VG_ERR; }
     uint64_t at = N->E + 16 + 8ull * N->ns;
-    uint32_t nb = v4 && N->rs == 0 ? N->ns : N->ns + 1;
-    for (uint32_t i = 0; i < nb; ++i) {
+    for (uint32_t i = 0; i <= N->ns; ++i) {
         unsigned char h[4];
         if (sr_rd(c, at, h, 4) != VG_OK || le32(h) > SR_MAX_SEG) { sr_seterr(err, errlen, WHO ": block %u is past the end or too big", i); goto out; }
-        if (v4 && i == N->ns && le32(h) != N->rs) { sr_seterr(err, errlen, WHO ": the relocation block decodes to %u bytes, the header says %u", le32(h), N->rs); goto out; }
         size_t need = le32(h) ? le32(h) : 1;
         if (need > cap) { free(dec); cap = need; dec = malloc(cap); if (!dec) { sr_seterr(err, errlen, WHO ": out of memory"); goto out; } }
         if (block_read(c, at, c->size, B, dec) != VG_OK) { sr_seterr(err, errlen, WHO ": block %u does not decode", i); goto out; }
@@ -327,7 +320,7 @@ static int l_block(void *u, uint32_t i, const blk *B, const unsigned char *dec)
     return 0;
 }
 
-static int neolite_list_v(const vg_reader *c, int v4, vg_member_fn fn, void *user, char *err, size_t errlen)
+static int neolite_list(const vg_reader *c, vg_member_fn fn, void *user, char *err, size_t errlen)
 {
     neo *N = malloc(sizeof *N);
     if (!N) { sr_seterr(err, errlen, WHO ": out of memory"); return VG_ERR; }
@@ -338,14 +331,12 @@ static int neolite_list_v(const vg_reader *c, int v4, vg_member_fn fn, void *use
     if (sr_list_add(L.l, (const unsigned char *)"stub.exe", 8, 0, N->E, err, errlen) != VG_OK) goto out;
     L.cat = N->E;
     uint64_t end;
-    if (walk(c, N, v4, l_block, &L, &end, err, errlen) == VG_OK) rc = sr_list_emit(L.l, fn, user, err, errlen);
+    if (walk(c, N, l_block, &L, &end, err, errlen) == VG_OK) rc = sr_list_emit(L.l, fn, user, err, errlen);
 out:
     sr_list_free(L.l);
     free(N);
     return rc;
 }
-
-static int neolite_list(const vg_reader *c, vg_member_fn fn, void *user, char *err, size_t errlen) { return neolite_list_v(c, 0, fn, user, err, errlen); }
 
 /* ---- decode -------------------------------------------------------------------------------------------------------- */
 
@@ -379,7 +370,7 @@ static int d_block(void *u, uint32_t i, const blk *B, const unsigned char *dec)
     return sr_keep(D->b, D->orig, B->len, dec, B->n, D->err, D->errlen) != VG_OK;
 }
 
-static int neolite_decode_v(const vg_reader *c, int v4, vg_writer *content, vg_writer *record, char *err, size_t errlen)
+static int neolite_decode(const vg_reader *c, vg_writer *content, vg_writer *record, char *err, size_t errlen)
 {
     if (err && errlen) err[0] = 0;
     neo *N = malloc(sizeof *N);
@@ -391,7 +382,7 @@ static int neolite_decode_v(const vg_reader *c, int v4, vg_writer *content, vg_w
     if (sr_stored(D.b, c, 0, N->E, err, errlen) != VG_OK) goto out;
     if (sr_raw(D.b, c, N->E, 16 + 8ull * N->ns, err, errlen) != VG_OK) goto out;
     uint64_t end;
-    if (walk(c, N, v4, d_block, &D, &end, err, errlen) != VG_OK) goto out;
+    if (walk(c, N, d_block, &D, &end, err, errlen) != VG_OK) goto out;
     if (end < c->size && sr_raw(D.b, c, end, c->size - end, err, errlen) != VG_OK) goto out;
     rc = sr_finish(D.b, c->size, err, errlen);
 out:
@@ -399,8 +390,6 @@ out:
     free(D.orig); free(D.rec); free(N);
     return rc;
 }
-
-static int neolite_decode(const vg_reader *c, vg_writer *content, vg_writer *record, char *err, size_t errlen) { return neolite_decode_v(c, 0, content, record, err, errlen); }
 
 static int neolite_recognise(const vg_reader *c)
 {
@@ -828,43 +817,5 @@ const vg_plugin vg_plugin_neolite3 = {
     "Windows programs packed by NeoLite: as version 2, every section's Deflate64 made again by a model of NeoLite 2's own "
     "encoder (d64m: its blocks' tables and the few tokens it gets wrong)",
     neolite2_recognise, neolite2_list, neolite3_decode, neolite3_encoded_size, neolite3_encoder_open, neolite_encode, neolite_encoder_close,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
-};
-
-/* ====================================================================================================================
- * VERSION 4 lists, decodes and closes as version 3, and reads the relocation block of an EXE/DLL Compression (version 1)
- * program the way its stub does. The overlay header's u32 at +12 is the relocation stream's decoded size: the stub
- * allocates exactly that and decodes the block only when the module was loaded away from its preferred base. A packed
- * EXE (always loaded at its base) has 0 there and NO relocation block: its file ends with the last section's block
- * (MechWarrior 2's Mw2win.exe and netmech.exe, Mercenaries' mercswin.exe and mercnet.exe). Versions 1 to 3 always read
- * a relocation block and so refuse those programs ("block 3 is past the end"). Version 4: when the size is 0 there is
- * no block and no "relocations.bin"; else the block must decode to exactly that size (it does in all five real DLLs).
- * The record layouts are unchanged (NEOLITE/1, NEOLITE/2, NEOLITE/3): a record holds its segments, not the block count.
- * ==================================================================================================================== */
-
-static int neolite4_list(const vg_reader *c, vg_member_fn fn, void *user, char *err, size_t errlen)
-{
-    neo2 *N = malloc(sizeof *N);
-    if (!N) { sr_seterr(err, errlen, WHO ": out of memory"); return VG_ERR; }
-    int two = read_neo2(c, N) == VG_OK;
-    free(N);
-    return two ? neolite2_list(c, fn, user, err, errlen) : neolite_list_v(c, 1, fn, user, err, errlen);
-}
-
-static int neolite4_decode(const vg_reader *c, vg_writer *content, vg_writer *record, char *err, size_t errlen)
-{
-    neo2 *N = malloc(sizeof *N);
-    if (!N) { sr_seterr(err, errlen, WHO ": out of memory"); return VG_ERR; }
-    int two = read_neo2(c, N) == VG_OK;
-    free(N);
-    if (err && errlen) err[0] = 0;
-    return two ? neolite3_decode(c, content, record, err, errlen) : neolite_decode_v(c, 1, content, record, err, errlen);
-}
-
-const vg_plugin vg_plugin_neolite4 = {
-    VG_PLUGIN_ABI, "NEOLITE", 4,
-    "Windows programs packed by NeoLite: as version 3, and EXE/DLL Compression programs with no relocation block (the "
-    "header's relocation size 0: MechWarrior 2's and Mercenaries' packed EXEs)",
-    neolite2_recognise, neolite4_list, neolite4_decode, neolite3_encoded_size, neolite3_encoder_open, neolite_encode, neolite_encoder_close,
     0, NULL, NULL, NULL, NULL   /* no side inputs */
 };
