@@ -1267,25 +1267,26 @@ int main(int argc, char **argv)
     case_ue3(5);
     fprintf(stderr, "UEPAK 6: Oodle Kraken blocks, OOD/4 records\n");
     case_ue3(6);
-    {   /* UEPAK 4 refuses UEPAK 5's records (layout 4); UEPAK 5 closes UEPAK 4's; each its own Oodle layout */
+    for (int v = 4; v <= 5; ++v) {   /* UEPAK v refuses UEPAK v+1's records; UEPAK v+1 closes UEPAK v's; each its own Oodle layout */
+        static const char *const LAY[7] = { "", "", "", "VGOOD1", "VGOOD2", "VGOOD3", "VGOOD4" };
         ue10file F[] = { { "/", "A.uasset", TEXT, 150000, UM_KRAKEN, 65536, 0, 0, 0, 0, 0 } };
         ue10opt o = { 12, 0, 0, 0, 0 };
         uebuilt U;
         build_ue10(&o, F, 1, &U);
-        const vg_plugin *Q4 = vg_plugin_find("UEPAK", 4), *Q5 = vg_plugin_find("UEPAK", 5);
+        const vg_plugin *Qa = vg_plugin_find("UEPAK", (uint32_t)v), *Qb = vg_plugin_find("UEPAK", (uint32_t)v + 1);
         char err[256];
-        ptest_buf c4, r4, c5, r5;
-        P = Q4; CHECK(do_decode(U.a.p, U.a.n, &c4, &r4, err) == VG_OK);
-        P = Q5; CHECK(do_decode(U.a.p, U.a.n, &c5, &r5, err) == VG_OK);
-        CHECK(memmem(r5.p, r5.n, "VGOOD3", 6) != NULL && memmem(r5.p, r5.n, "VGOOD2", 6) == NULL);
+        ptest_buf ca, ra, cb, rb;
+        P = Qa; CHECK(do_decode(U.a.p, U.a.n, &ca, &ra, err) == VG_OK);
+        P = Qb; CHECK(do_decode(U.a.p, U.a.n, &cb, &rb, err) == VG_OK);
+        CHECK(memmem(rb.p, rb.n, LAY[v + 1], 6) != NULL && memmem(rb.p, rb.n, LAY[v], 6) == NULL);
         ptest_mem m1, m2, m3, m4;
-        vg_reader C4 = ptest_reader(&m1, c4.p, c4.n), R4 = ptest_reader(&m2, r4.p, r4.n), C5 = ptest_reader(&m3, c5.p, c5.n), R5 = ptest_reader(&m4, r5.p, r5.n);
-        CHECK(Q4->encoded_size(&C5, &R5, err, sizeof err) == UINT64_MAX);
-        CHECK(Q5->encoded_size(&C4, &R4, err, sizeof err) == U.a.n);
-        void *e5 = Q5->encoder_open(&C4, &R4, err, sizeof err);
-        CHECK(e5 != NULL);
-        if (e5) { unsigned char *out = malloc(U.a.n); CHECK(Q5->encode(e5, 0, out, U.a.n, err, sizeof err) == VG_OK && memcmp(out, U.a.p, U.a.n) == 0); free(out); Q5->encoder_close(e5); }
-        free(c4.p); free(r4.p); free(c5.p); free(r5.p); free(U.a.p);
+        vg_reader CA = ptest_reader(&m1, ca.p, ca.n), RA = ptest_reader(&m2, ra.p, ra.n), CB = ptest_reader(&m3, cb.p, cb.n), RB = ptest_reader(&m4, rb.p, rb.n);
+        CHECK(Qa->encoded_size(&CB, &RB, err, sizeof err) == UINT64_MAX);
+        CHECK(Qb->encoded_size(&CA, &RA, err, sizeof err) == U.a.n);
+        void *eb = Qb->encoder_open(&CA, &RA, err, sizeof err);
+        CHECK(eb != NULL);
+        if (eb) { unsigned char *out = malloc(U.a.n); CHECK(Qb->encode(eb, 0, out, U.a.n, err, sizeof err) == VG_OK && memcmp(out, U.a.p, U.a.n) == 0); free(out); Qb->encoder_close(eb); }
+        free(ca.p); free(ra.p); free(cb.p); free(rb.p); free(U.a.p);
     }
     {   /* UEPAK 3 refuses UEPAK 4's records (layout 3); UEPAK 4 closes UEPAK 3's */
         ue10file F[] = { { "/", "A.uasset", TEXT, 150000, UM_KRAKEN, 65536, 0, 0, 0, 0, 0 } };
