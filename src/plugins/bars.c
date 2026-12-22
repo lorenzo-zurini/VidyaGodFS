@@ -13,6 +13,16 @@
  * the string in its AMTA block whose CRC-32 is the sound's entry in the table (so no AMTA version's layout is assumed);
  * none: its hash in hex. Two sounds sharing one audio list it twice. Refused: an offset or a block past the file's end,
  * more sounds than the file could hold.
+ *
+ * VERSION 2 reads each AMTA block's size in that block's own byte order (its mark at +4: FE FF big-endian, FF FE
+ * little-endian; any other mark: the set's order, as version 1). Breath of the Wild's Switch voice banks (230 of its 1,957
+ * loose sets: romfs/Voice/<language>/NV_*.bars and Voice/Common) are little-endian sets whose AMTA blocks were kept
+ * big-endian from the Wii U; version 1 read their sizes in the set's order (200 as 0xC8000000) and refused them. And it
+ * finds a sound's name at any start inside a run of printable bytes ending in a NUL (the last 255 bytes of it): in a
+ * big-endian AMTA block the byte before the name is the low byte of the STRG chunk's length, printable for names of 32 to
+ * 126 bytes, so version 1 read that byte as part of the name and named the sound by its hash. Every member's place and
+ * size is version 1's for every set version 1 lists; a sound version 1 named keeps that name (the first string whose
+ * CRC-32 is the table's, as before); only sounds version 1 named by their hash can gain their name.
  */
 #include "arcnames.h"
 #include "vgplugin.h"
@@ -56,7 +66,7 @@ static int bars_recognise(const vg_reader *c)
 
 static int cmp_u64(const void *a, const void *b) { uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b; return x < y ? -1 : x > y; }
 
-static int bars_list(const vg_reader *c, vg_member_fn fn, void *user, char *err, size_t errlen)
+static int bars_list_v(const vg_reader *c, int v2, vg_member_fn fn, void *user, char *err, size_t errlen)
 {
     if (!bars_recognise(c)) { seterr(err, errlen, "bars: not a BARS file"); return VG_ERR; }
     unsigned char h[16];
@@ -86,7 +96,8 @@ static int bars_list(const vg_reader *c, vg_member_fn fn, void *user, char *err,
         const uint32_t a = u32(t + (size_t)n * 4 + (size_t)i * 8, be), w = u32(t + (size_t)n * 4 + (size_t)i * 8 + 4, be);
         unsigned char ah[12];
         if (rd(c, a, ah, 12) != VG_OK || memcmp(ah, "AMTA", 4) != 0) { seterr(err, errlen, "bars: sound %u's AMTA block is not one", i); goto done; }
-        const uint32_t asz = u32(ah + 8, be);
+        const int abe = v2 && ah[4] == 0xFE && ah[5] == 0xFF ? 1 : v2 && ah[4] == 0xFF && ah[5] == 0xFE ? 0 : be;
+        const uint32_t asz = u32(ah + 8, abe);
         if (asz < 12 || asz > c->size - a || asz > (1u << 20)) { seterr(err, errlen, "bars: sound %u's AMTA block runs past the file's end", i); goto done; }
         /* the name: the string of the block whose CRC-32 is the table's */
         free(blk);
@@ -97,7 +108,10 @@ static int bars_list(const vg_reader *c, vg_member_fn fn, void *user, char *err,
         for (uint32_t s = 12; s < asz && !nm[0];) {
             uint32_t k = s;
             while (k < asz && blk[k] >= 0x20 && blk[k] < 0x7F) ++k;
-            if (k < asz && blk[k] == 0 && k - s >= 1 && k - s < 256 && (uint32_t)crc32(0, blk + s, (uInt)(k - s)) == hash) { memcpy(nm, blk + s, k - s); nm[k - s] = 0; }
+            /* version 2: any start in the run (a big-endian STRG chunk's length byte before the name is printable when
+             * the name is 32 to 126 bytes long, and version 1 read it as the name's first character) */
+            for (uint32_t b = v2 && k - s > 255 ? k - 255 : s; k < asz && blk[k] == 0 && b < k && !nm[0] && (v2 || b == s); ++b)
+                if (k - b < 256 && (uint32_t)crc32(0, blk + b, (uInt)(k - b)) == hash) { memcpy(nm, blk + b, k - b); nm[k - b] = 0; }
             s = k + 1;
         }
         if (!nm[0]) snprintf(nm, 256, "%08x", hash);
@@ -121,10 +135,21 @@ done:
     return rc;
 }
 
+static int bars_list(const vg_reader *c, vg_member_fn fn, void *user, char *err, size_t errlen) { return bars_list_v(c, 0, fn, user, err, errlen); }
+static int bars2_list(const vg_reader *c, vg_member_fn fn, void *user, char *err, size_t errlen) { return bars_list_v(c, 1, fn, user, err, errlen); }
+
 const vg_plugin vg_plugin_bars = {
     VG_PLUGIN_ABI, "BARS", 1,
     "Nintendo audio resource set (BARS: Breath of the Wild, Tears of the Kingdom): each sound's AMTA metadata and its "
     "audio (BWAV, FWAV, FSTP) as ranges of the file, named by the strings whose CRC-32 the set's table holds",
     bars_recognise, bars_list, NULL, NULL, NULL, NULL, NULL,
+    0, NULL, NULL, NULL, NULL   /* no side inputs */
+};
+
+const vg_plugin vg_plugin_bars2 = {
+    VG_PLUGIN_ABI, "BARS", 2,
+    "Nintendo audio resource set (BARS): as version 1, each AMTA block's size read in its own byte order (Breath of the "
+    "Wild's Switch voice banks keep big-endian AMTA blocks in a little-endian set)",
+    bars_recognise, bars2_list, NULL, NULL, NULL, NULL, NULL,
     0, NULL, NULL, NULL, NULL   /* no side inputs */
 };

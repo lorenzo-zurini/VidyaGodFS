@@ -502,6 +502,7 @@ extern const vg_plugin vg_plugin_ubilayers;
 /* (end arc-screen2-b) */
 /* arc-refusals3 */
 extern const vg_plugin vg_plugin_neolite4;
+extern const vg_plugin vg_plugin_bars2;
 /* (end arc-refusals3) */
 /* (end archives-1221) */
 const vg_plugin *const vg_plugins[] = {
@@ -998,6 +999,7 @@ const vg_plugin *const vg_plugins[] = {
     /* (end arc-screen2-b) */
     /* arc-refusals3 */
     &vg_plugin_neolite4,
+    &vg_plugin_bars2,
     /* (end arc-refusals3) */
     /* (end archives-1221) */
     NULL
