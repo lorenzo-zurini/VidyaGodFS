@@ -687,6 +687,239 @@ static void case_qrc(void)
     free(o.p);
 }
 
+/* ---- PS3QRC version 2 and PS3RCO (arc-small3-d) ---- */
+
+/* a P3TF (or RAFO) tree: an "info" node with a zlib "preview" (its "previewsize") and a stored "icon"; two "icon" nodes
+ * with ids of the very same zlib bytes; two "bgimage" nodes with stored "hd" bytes and no id. bad: 1 the second
+ * bgimage over the first by 4 bytes */
+static ptest_buf make_p3t(const char *magic, int bad)
+{
+    static const char tags[] = "theme\0info\0preview\0previewsize\0icon\0src\0id\0size\0bgimage\0hd\0";
+    const uint32_t T_THEME = 0, T_INFO = 6, T_PREVIEW = 11, T_PSIZE = 19, T_ICON = 31, T_SRC = 36, T_ID = 40, T_SIZE = 43, T_BG = 48, T_HD = 56;
+    ptest_buf names = { 0 }, data = { 0 }, tree = { 0 };
+    /* data: preview (zlib TEXT 40000), info icon (RAND 900), shared icon (zlib TEXT+7 20000), bg1 (RAND 1000), bg2 (RAND+50 1200) */
+    uint32_t at[5], sz[5];
+    for (int i = 0; i < 5; ++i) {
+        while (data.n % 16) w8(&data, 0);
+        at[i] = (uint32_t)data.n;
+        if (i == 0) deflate_to(&data, TEXT, 40000, 6, 1);
+        else if (i == 1) wbytes(&data, RAND, 900);
+        else if (i == 2) deflate_to(&data, TEXT + 7, 20000, 9, 1);
+        else if (i == 3) wbytes(&data, RAND + 2000, 1000);
+        else wbytes(&data, RAND + 50, 1200);
+        sz[i] = (uint32_t)(data.n - at[i]);
+    }
+    if (bad == 1) at[4] = at[3] + 4;
+    uint32_t id1 = (uint32_t)names.n; wbe(&names, 0); wbytes(&names, "icon_a", 7);
+    uint32_t id2 = (uint32_t)names.n; wbe(&names, 0); wbytes(&names, "icon_b", 7);
+#define NODE(tag, na) do { wbe(&tree, tag); wbe(&tree, na); for (int q_ = 0; q_ < 5; ++q_) wbe(&tree, 0xFFFFFFFF); } while (0)
+#define ATTR(tag, ty, a, b) do { wbe(&tree, tag); wbe(&tree, ty); wbe(&tree, a); wbe(&tree, b); } while (0)
+    NODE(T_THEME, 0);
+    NODE(T_INFO, 3); ATTR(T_PSIZE, 1, 40000, 0); ATTR(T_PREVIEW, 6, at[0], sz[0]); ATTR(T_ICON, 6, at[1], sz[1]);
+    NODE(T_ICON, 3); ATTR(T_SRC, 6, at[2], sz[2]); ATTR(T_ID, 7, id1, 0); ATTR(T_SIZE, 1, 20000, 0);
+    NODE(T_ICON, 3); ATTR(T_ID, 7, id2, 0); ATTR(T_SIZE, 1, 20000, 0); ATTR(T_SRC, 6, at[2], sz[2]);
+    NODE(T_BG, 1); ATTR(T_HD, 6, at[3], sz[3]);
+    NODE(T_BG, 1); ATTR(T_HD, 6, at[4], sz[4]);
+#undef NODE
+#undef ATTR
+    ptest_buf a = { 0 };
+    const uint32_t to = 64, no = to + (uint32_t)tree.n, so = no + (uint32_t)names.n, da = (so + (uint32_t)sizeof tags + 15) & ~15u;
+    wbytes(&a, magic, 4); wbe(&a, 0x110); wbe(&a, to); wbe(&a, (uint32_t)tree.n); wbe(&a, no); wbe(&a, (uint32_t)names.n);
+    wbe(&a, so); wbe(&a, sizeof tags); wbe(&a, da); wbe(&a, 0); wbe(&a, da); wbe(&a, 0); wbe(&a, da); wbe(&a, (uint32_t)data.n); wbe(&a, 0); wbe(&a, 0);
+    wbytes(&a, tree.p, tree.n); wbytes(&a, names.p, names.n); wbytes(&a, tags, sizeof tags);
+    while (a.n < da) w8(&a, 0);
+    wbytes(&a, data.p, data.n);
+    free(names.p); free(data.p); free(tree.p);
+    return a;
+}
+
+static void case_qrc2(void)
+{
+    const vg_plugin *v1 = vg_plugin_find("PS3QRC", 1);
+    P = vg_plugin_find("PS3QRC", 2);
+    CHECK(P && v1 && P->decode);
+    if (!P || !v1) return;
+    for (int k = 0; k < 2; ++k) {
+        ptest_buf a = make_p3t(k ? "RAFO" : "P3TF", 0);
+        ptest_mem m;
+        vg_reader rd = ptest_reader(&m, a.p, a.n);
+        CHECK(P->recognise(&rd));
+        CHECK(!v1->recognise(&rd));                    /* (version 1 reads only QRCF's file nodes) */
+        listing l;
+        char err[256], stats[256] = "";
+        CHECK(do_list(a.p, a.n, &l, err) == VG_OK);
+        ptest_buf c, rec;
+        CHECK(round_trip("p3t", a.p, a.n, &c, &rec, 60, stats));
+        if (!strstr(stats, "6 files, 3 stored, 2 zlib made again, 0 kept")) { CHECK(0); fprintf(stderr, "  %s\n", stats); }
+        check_member(&l, &c, "info.preview", TEXT, 40000);
+        check_member(&l, &c, "info.icon", RAND, 900);
+        check_member(&l, &c, "icon_a", TEXT + 7, 20000);
+        check_member(&l, &c, "icon_b", TEXT + 7, 20000);   /* (the same bytes: one file, two names) */
+        check_member(&l, &c, "bgimage.hd", RAND + 2000, 1000);
+        check_member(&l, &c, "bgimage.hd~2", RAND + 50, 1200);
+        CHECK(c.n == 40000 + 900 + 20000 + 1000 + 1200);   /* (the shared bytes once) */
+        free_listing(&l);
+        free(c.p); free(rec.p);
+        if (!k) { fuzz_archive("p3t", a.p, a.n, 40); fuzz_record("p3t", a.p, a.n, 100); }
+        free(a.p);
+    }
+    /* a QRCF lists as version 1 lists it */
+    {
+        ptest_buf a = make_qrc(0);
+        listing l1, l2;
+        char err[256];
+        CHECK(do_list(a.p, a.n, &l2, err) == VG_OK);
+        P = v1;
+        CHECK(do_list(a.p, a.n, &l1, err) == VG_OK);
+        P = vg_plugin_find("PS3QRC", 2);
+        CHECK(l1.n == l2.n);
+        for (size_t i = 0; i < l1.n && i < l2.n; ++i) CHECK(!strcmp(l1.m[i].path, l2.m[i].path) && l1.m[i].at == l2.m[i].at && l1.m[i].size == l2.m[i].size);
+        free_listing(&l1); free_listing(&l2); free(a.p);
+    }
+    /* refused: two files overlapping but not the same; another magic */
+    {
+        ptest_buf a = make_p3t("P3TF", 1);
+        ptest_mem m;
+        vg_reader rd = ptest_reader(&m, a.p, a.n);
+        CHECK(!P->recognise(&rd));
+        free(a.p);
+        a = make_p3t("P3TG", 0);
+        rd = ptest_reader(&m, a.p, a.n);
+        CHECK(!P->recognise(&rd));
+        free(a.p);
+    }
+}
+
+/* a PS3 RCO: the head, the tree (zlib, or plain), the strings (per language zlib blocks, or one plain block), the images
+ * (a zlib GIM, a stored PNG, a stored-block zlib GIM) and a sound. bad: 1 the second image past the image data, 2 a
+ * text block's stream past the strings, 3 a VSMX table, 4 another compression (0x20), 5 the sound's entry of another
+ * type, 6 an unlabelled image (named by its index) */
+static ptest_buf make_rco(int compressed, int bad)
+{
+    ptest_buf tree = { 0 }, text = { 0 }, img = { 0 }, snd = { 0 };
+    const uint32_t NONE = 0xFFFFFFFFu;
+    /* image data */
+    uint32_t ia[3], is[3];
+    for (int i = 0; i < 3; ++i) {
+        while (img.n % 4) w8(&img, 0);
+        ia[i] = (uint32_t)img.n;
+        if (i == 0) deflate_to(&img, TEXT + 100, 30000, 9, 1);
+        else if (i == 1) wbytes(&img, RAND, 2000);
+        else stored_zlib(&img, RAND + 3000, 2500);
+        is[i] = (uint32_t)(img.n - ia[i]);
+    }
+    wbytes(&snd, RAND + 5000, 1500);
+    /* the strings */
+    if (compressed) {
+        for (int k = 0; k < 2; ++k) {
+            ptest_buf z = { 0 };
+            deflate_to(&z, TEXT + 1000 * k, 9000 + 100 * k, 6, 1);
+            const uint32_t pl = (uint32_t)z.n + (bad == 2 && k == 1 ? 100 : 0), nx = k ? 0 : (16 + (uint32_t)z.n + 3) & ~3u;
+            w8(&text, 0); w8(&text, k); w8(&text, 0); w8(&text, 1); wbe(&text, nx); wbe(&text, pl); wbe(&text, 9000 + 100 * k);
+            wbytes(&text, z.p, z.n);
+            while (text.n % 4) w8(&text, 0);
+            free(z.p);
+        }
+    } else wbytes(&text, TEXT + 50, 3000);
+    /* the tree (offsets from the file's start: it begins at 0xA4) */
+    static const char labels[] = "img_a\0img_b\0img_c\0snd_a\0";
+    const uint32_t T_IMG = 0xA4 + 0x28, C_IMG = T_IMG + 0x28, T_SND = C_IMG + 3 * 0x3c, L = T_SND + 0x28 + 0x28 + 0x14;
+#define ENT(t, id, lab, a, b, ns, nx) do { w8(&tree, t); w8(&tree, id); w8(&tree, 0); w8(&tree, 0); wbe(&tree, lab); wbe(&tree, a); wbe(&tree, b); \
+                                          wbe(&tree, ns); wbe(&tree, nx); wbe(&tree, 0); wbe(&tree, 0); wbe(&tree, 0); wbe(&tree, 0); } while (0)
+    ENT(1, 1, 0, 0, 0x28, 2, 0);
+    ENT(4, 0, NONE, 0, 0x28, 3, T_SND - T_IMG);
+    for (int i = 0; i < 3; ++i) {
+        const int z = i != 1;
+        ENT(4, 1, bad == 6 && i == 2 ? NONE : (uint32_t)(6 * i), 0x28, 0, 0, i < 2 ? 0x3c : 0);
+        w8(&tree, 0); w8(&tree, z ? 5 : 0); w8(&tree, 0); w8(&tree, z ? 1 : 0);
+        wbe(&tree, is[i]); wbe(&tree, ia[i] + (bad == 1 && i == 1 ? 100000 : 0)); wbe(&tree, 1);
+        wbe(&tree, i == 0 ? 30000 : i == 2 ? 2500 : 0);
+    }
+    ENT(6, 0, NONE, 0, 0x28, 1, 0);
+    ENT(bad == 5 ? 4 : 6, 1, 18, 0x28, 0, 0, 0);
+    w8(&tree, 0); w8(&tree, 1); w8(&tree, 1); w8(&tree, 0); wbe(&tree, (uint32_t)snd.n); wbe(&tree, 0); wbe(&tree, (uint32_t)snd.n); wbe(&tree, 0);
+#undef ENT
+    CHECK(0xA4 + tree.n == L);
+    wbytes(&tree, labels, sizeof labels);
+    while (tree.n % 4) w8(&tree, 0);
+    /* the file */
+    ptest_buf a = { 0 }, zt = { 0 };
+    uint32_t pos = 0xA4;
+    if (compressed) { deflate_to(&zt, tree.p, tree.n, 9, 1); pos += 12 + (uint32_t)zt.n; while (pos % 4) ++pos; }
+    else pos += (uint32_t)tree.n;
+    const uint32_t td = pos, ida = (td + (uint32_t)text.n + 15) & ~15u, sda = ida + (uint32_t)img.n;
+    uint32_t H[41];
+    for (int i = 0; i < 41; ++i) H[i] = NONE;
+    H[0] = 0x46525000; H[1] = 0x130; H[2] = 0; H[3] = compressed ? (bad == 4 ? 0x20 : 0x10) : 0;
+    H[4] = 0xA4; H[7] = T_SND; H[9] = T_IMG; H[14] = td; H[15] = (uint32_t)text.n; H[16] = L; H[17] = sizeof labels;
+    if (bad == 3) H[5] = 0xA4;
+    for (int i = 18; i < 32; i += 2) H[i + 1] = 0;
+    H[32] = ida; H[33] = (uint32_t)img.n; H[34] = sda; H[35] = (uint32_t)snd.n; H[37] = 0;
+    for (int i = 0; i < 41; ++i) wbe(&a, H[i]);
+    if (compressed) { wbe(&a, (uint32_t)zt.n); wbe(&a, (uint32_t)tree.n); wbe(&a, 0); wbytes(&a, zt.p, zt.n); }
+    else wbytes(&a, tree.p, tree.n);
+    while (a.n < td) w8(&a, 0);
+    wbytes(&a, text.p, text.n);
+    while (a.n < ida) w8(&a, 0xEE);
+    wbytes(&a, img.p, img.n);
+    wbytes(&a, snd.p, snd.n);
+    w8(&a, 0); w8(&a, 0);                             /* (a tail no entry owns) */
+    free(tree.p); free(text.p); free(img.p); free(snd.p); free(zt.p);
+    return a;
+}
+
+static void case_rco(void)
+{
+    P = vg_plugin_find("PS3RCO", 1);
+    CHECK(P && P->decode);
+    if (!P) return;
+    for (int compressed = 1; compressed >= 0; --compressed) {
+        ptest_buf a = make_rco(compressed, 0);
+        ptest_mem m;
+        vg_reader rd = ptest_reader(&m, a.p, a.n);
+        CHECK(P->recognise(&rd));
+        listing l;
+        char err[256], stats[256] = "";
+        CHECK(do_list(a.p, a.n, &l, err) == VG_OK);
+        ptest_buf c, rec;
+        CHECK(round_trip(compressed ? "rco" : "rco-plain", a.p, a.n, &c, &rec, 60, stats));
+        const char *want = compressed ? "7 files, 2 stored, 5 zlib made again, 0 kept" : "5 files, 3 stored, 2 zlib made again, 0 kept";
+        if (!strstr(stats, want)) { CHECK(0); fprintf(stderr, "  %s\n", stats); }
+        check_member(&l, &c, "images/img_a.gim", TEXT + 100, 30000);
+        check_member(&l, &c, "images/img_b.png", RAND, 2000);
+        check_member(&l, &c, "images/img_c.gim", RAND + 3000, 2500);
+        check_member(&l, &c, "sounds/snd_a.vag", RAND + 5000, 1500);
+        if (compressed) {
+            check_member(&l, &c, "text/ja.bin", TEXT, 9000);
+            check_member(&l, &c, "text/en.bin", TEXT + 1000, 9100);
+            CHECK(find_member(&l, "tree.bin") != NULL);
+        } else {
+            check_member(&l, &c, "text.bin", TEXT + 50, 3000);
+            CHECK(find_member(&l, "tree.bin") == NULL);
+        }
+        free_listing(&l);
+        free(c.p); free(rec.p);
+        if (compressed) { fuzz_archive("rco", a.p, a.n, 40); fuzz_record("rco", a.p, a.n, 120); }
+        free(a.p);
+    }
+    /* an unlabelled image: by its index */
+    {
+        ptest_buf a = make_rco(1, 6);
+        listing l;
+        char err[256];
+        CHECK(do_list(a.p, a.n, &l, err) == VG_OK);
+        CHECK(find_member(&l, "images/2.gim") != NULL);
+        free_listing(&l); free(a.p);
+    }
+    for (int bad = 1; bad <= 5; ++bad) {
+        ptest_buf a = make_rco(1, bad);
+        ptest_mem m;
+        vg_reader rd = ptest_reader(&m, a.p, a.n);
+        if (P->recognise(&rd)) { CHECK(0); fprintf(stderr, "  rco: damage %d recognised\n", bad); }
+        free(a.p);
+    }
+}
+
 int main(int argc, char **argv)
 {
     make_sources();
@@ -706,15 +939,20 @@ int main(int argc, char **argv)
     case_c4();
     fprintf(stderr, "PS3QRC\n");
     case_qrc();
-    static const char *const names[] = { "IESAV", "H3LOD", "SOVL", "ZIPLOC", "RZIP", "C4SCN", "PS3QRC", "ZLIBWRAP" };
+    fprintf(stderr, "PS3QRC 2\n");
+    case_qrc2();
+    fprintf(stderr, "PS3RCO\n");
+    case_rco();
+    static const char *const names[] = { "IESAV", "H3LOD", "SOVL", "ZIPLOC", "RZIP", "C4SCN", "PS3QRC", "PS3RCO", "ZLIBWRAP" };
+    static const int vers[] = { 1, 1, 1, 1, 1, 1, 2, 1, 1 };
     for (int i = 1; i < argc; ++i) {
         size_t n;
         unsigned char *d = ptest_slurp(argv[i], &n);
         ptest_mem m;
         vg_reader r = ptest_reader(&m, d, n);
         P = NULL;
-        for (int k = 0; k < 8 && !P; ++k) {
-            const vg_plugin *q = vg_plugin_find(names[k], 1);
+        for (int k = 0; k < 9 && !P; ++k) {
+            const vg_plugin *q = vg_plugin_find(names[k], vers[k]);
             if (q && q->recognise(&r)) P = q;
         }
         free(d);

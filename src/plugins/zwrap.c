@@ -271,6 +271,7 @@ static const sr_plugin SP_ZIPLOC = { "ziploc", { 'V', 'G', 'Z', 'I', 'P', 'L', '
 static const sr_plugin SP_RZIP = { "rzip", { 'V', 'G', 'R', 'Z', 'I', 'P', '0', '1' }, 2, gen, g_new, g_free, g_check };
 static const sr_plugin SP_C4 = { "c4scn", { 'V', 'G', 'C', '4', 'S', 'C', 'N', '1' }, 2, gen, g_new, g_free, g_check };
 static const sr_plugin SP_QRC = { "ps3qrc", { 'V', 'G', 'P', 'S', 'Q', 'R', 'C', '1' }, 2, gen, g_new, g_free, g_check };
+static const sr_plugin SP_RCO = { "ps3rco", { 'V', 'G', 'P', 'S', 'R', 'C', 'O', '1' }, 2, gen, g_new, g_free, g_check };
 
 /* ---- ZLIBWRAP ---------------------------------------------------------------------------------------------------- */
 
@@ -1031,16 +1032,57 @@ done:
 
 static uint32_t be32(const unsigned char *p) { return (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3]; }
 
-typedef struct qent { uint64_t at, n, dn; int z; uint32_t name, name_n; } qent;
+/* dup: the very bytes of the entry before it (two names of one file: listed at its content, not decoded again) */
+typedef struct qent { uint64_t at, n, dn; int z; uint32_t name, name_n; int dup; } qent;
 typedef struct qrc { qent *e; size_t ne; unsigned char *names; size_t names_n; } qrc;
 
 static void qrc_free(qrc *q) { free(q->e); free(q->names); memset(q, 0, sizeof *q); }
 
-static int qrc_open(const vg_reader *c, qrc *q)
+static int qrc_addname(qrc *q, size_t *ncap, const void *p, size_t k)
+{
+    if (q->names_n + k > *ncap) {
+        size_t nc = *ncap ? *ncap * 2 : 4096;
+        while (nc < q->names_n + k) nc *= 2;
+        unsigned char *r = realloc(q->names, nc);
+        if (!r) return 0;
+        q->names = r;
+        *ncap = nc;
+    }
+    memcpy(q->names + q->names_n, p, k);
+    q->names_n += k;
+    return 1;
+}
+
+/* the entries in the container's order (stable), inside it and none overlapping; with dups, an entry of the very range,
+ * size and coding of the one before it is a dup of it (else refused). 1, or 0 */
+static int ents_order(qrc *q, uint64_t size, int dups)
+{
+    for (size_t k = 1; k < q->ne; ++k) {
+        qent v = q->e[k];
+        size_t j = k;
+        while (j > 0 && q->e[j - 1].at > v.at) { q->e[j] = q->e[j - 1]; --j; }
+        q->e[j] = v;
+    }
+    size_t last = 0;
+    for (size_t k = 0; k < q->ne; ++k) {
+        qent *e = &q->e[k];
+        if (e->at > size || e->n > size - e->at) return 0;
+        if (!k) continue;
+        const qent *p = &q->e[last];
+        if (dups && e->at == p->at && e->n == p->n && e->z == p->z && e->dn == p->dn && e->n) { e->dup = 1; continue; }
+        if (e->at < p->at + p->n) return 0;
+        last = k;
+    }
+    return 1;
+}
+
+/* v1: "QRCF" and its "file" nodes; v2: "QRCF", "P3TF" and "RAFO", every node's src-type attributes */
+static int qrc_open(const vg_reader *c, qrc *q, int v2)
 {
     memset(q, 0, sizeof *q);
     unsigned char h[64];
-    if (c->size < 64 || c->read(c->ctx, 0, h, 64) != VG_OK || memcmp(h, "QRCF", 4) != 0 || be32(h + 4) != 0x110) return 0;
+    if (c->size < 64 || c->read(c->ctx, 0, h, 64) != VG_OK || be32(h + 4) != 0x110) return 0;
+    if (memcmp(h, "QRCF", 4) != 0 && (!v2 || (memcmp(h, "P3TF", 4) != 0 && memcmp(h, "RAFO", 4) != 0))) return 0;
     const uint64_t to = be32(h + 8), ts = be32(h + 12), no = be32(h + 16), ns = be32(h + 20), so = be32(h + 24), ss = be32(h + 28),
                    da = be32(h + 48), dn = be32(h + 52);
     if (to < 64 || ts > c->size || to > c->size - ts || ns > c->size || no > c->size - ns || ss > c->size || so > c->size - ss ||
@@ -1053,34 +1095,56 @@ static int qrc_open(const vg_reader *c, qrc *q)
         if (ts - p < 28) { ok = 0; break; }
         const uint32_t tag = be32(t + p), na = be32(t + p + 4);
         if (tag >= ss || na > 64 || ts - p - 28 < 16 * (uint64_t)na) { ok = 0; break; }
-        if (strcmp((const char *)st + tag, "file") == 0) {
-            int has_src = 0, has_id = 0;
-            qent e = { 0, 0, 0, 0, 0, 0 };
-            for (uint32_t i = 0; i < na; ++i) {
-                const unsigned char *a = t + p + 28 + 16 * i;
-                const uint32_t an = be32(a), ty = be32(a + 4), v1 = be32(a + 8), v2 = be32(a + 12);
-                if (an >= ss) { ok = 0; break; }
-                const char *s = (const char *)st + an;
-                if (!strcmp(s, "src") && ty == 6) { e.at = da + v1; e.n = v2; has_src = 1; if (v1 > dn || v2 > dn - v1) ok = 0; }
-                else if (!strcmp(s, "id") && ty == 7) {
-                    size_t k = 0;
-                    if (v1 > ns || ns - v1 < 5) { ok = 0; break; }
-                    while (v1 + 4 + k < ns && nm[v1 + 4 + k]) ++k;
-                    if (v1 + 4 + k >= ns || k == 0) { ok = 0; break; }
-                    if (q->names_n + k > ncap) {
-                        size_t nc = ncap ? ncap * 2 : 4096;
-                        while (nc < q->names_n + k) nc *= 2;
-                        unsigned char *r = realloc(q->names, nc);
-                        if (!r) { ok = 0; break; }
-                        q->names = r; ncap = nc;
-                    }
-                    memcpy(q->names + q->names_n, nm + v1 + 4, k);
-                    e.name = (uint32_t)q->names_n; e.name_n = (uint32_t)k; q->names_n += k;
-                    has_id = 1;
-                } else if (!strcmp(s, "size") && ty == 1) { e.dn = v1; e.z = 1; }
+        const int is_file = strcmp((const char *)st + tag, "file") == 0;
+        /* the node's id (its name in the names: a 32-bit word, then the name) */
+        uint64_t id_at = 0, id_n = 0;
+        for (uint32_t i = 0; ok && (v2 || is_file) && i < na; ++i) {
+            const unsigned char *a = t + p + 28 + 16 * i;
+            const uint32_t an = be32(a), ty = be32(a + 4), v1 = be32(a + 8);
+            if (an >= ss) { ok = 0; break; }
+            if (strcmp((const char *)st + an, "id") || ty != 7) continue;
+            size_t k = 0;
+            if (v1 > ns || ns - v1 < 5) { ok = 0; break; }
+            while (v1 + 4 + k < ns && nm[v1 + 4 + k]) ++k;
+            if (v1 + 4 + k >= ns || k == 0) { ok = 0; break; }
+            id_at = v1 + 4;
+            id_n = k;
+        }
+        if (!ok) break;
+        if (!v2 && !is_file) { p += 28 + 16 * (uint64_t)na; continue; }
+        int has_src = 0;
+        for (uint32_t i = 0; ok && i < na; ++i) {
+            const unsigned char *a = t + p + 28 + 16 * i;
+            const uint32_t an = be32(a), ty = be32(a + 4), v1 = be32(a + 8), v2s = be32(a + 12);
+            const char *aname = (const char *)st + an;
+            if (ty != 6 || (!v2 && strcmp(aname, "src"))) continue;
+            qent e = { da + v1, v2s, v2s, 0, 0, 0, 0 };
+            if (v1 > dn || v2s > dn - v1) { ok = 0; break; }
+            has_src = 1;
+            /* its decoded size: "size" for "src", "<name>size" for another (a zlib stream of that many bytes) */
+            const size_t al = strlen(aname);
+            for (uint32_t j = 0; j < na; ++j) {
+                const unsigned char *b2 = t + p + 28 + 16 * j;
+                const uint32_t bn = be32(b2);
+                if (bn >= ss || be32(b2 + 4) != 1) continue;
+                const char *bname = (const char *)st + bn;
+                if (!strcmp(aname, "src") ? !strcmp(bname, "size")
+                                          : (v2 && strlen(bname) == al + 4 && !strncmp(bname, aname, al) && !strcmp(bname + al, "size"))) {
+                    e.dn = be32(b2 + 8);
+                    e.z = 1;
+                }
             }
-            if (!ok || !has_src || !has_id || (e.z && (e.n < 2 || e.dn > SR_MAX_SEG || e.n > SR_MAX_SEG))) { ok = 0; break; }
-            if (!e.z) e.dn = e.n;
+            if (e.z && (e.n < 2 || e.dn > SR_MAX_SEG || e.n > SR_MAX_SEG)) { ok = 0; break; }
+            /* its name: the node's id ("<id>.<attribute>" when the node has more than one file), else "<tag>.<attribute>" */
+            int nsrc = 0;
+            for (uint32_t j = 0; j < na; ++j) nsrc += be32(t + p + 28 + 16 * j + 4) == 6;
+            e.name = (uint32_t)q->names_n;
+            if (id_n) ok = qrc_addname(q, &ncap, nm + id_at, (size_t)id_n);
+            else if (v2) ok = qrc_addname(q, &ncap, st + tag, strlen((const char *)st + tag));
+            if (ok && v2 && (!id_n || nsrc > 1)) ok = qrc_addname(q, &ncap, ".", 1) && qrc_addname(q, &ncap, aname, al);
+            if (!ok) break;
+            e.name_n = (uint32_t)(q->names_n - e.name);
+            if (!v2 && !id_n) { ok = 0; break; }
             if (q->ne == cap) {
                 if (cap >= QRC_MAX) { ok = 0; break; }
                 qent *r = realloc(q->e, (cap = cap ? cap * 2 : 64) * sizeof *r);
@@ -1089,55 +1153,53 @@ static int qrc_open(const vg_reader *c, qrc *q)
             }
             q->e[q->ne++] = e;
         }
+        if (ok && !v2 && is_file && !has_src) ok = 0;
         p += 28 + 16 * (uint64_t)na;
     }
     free(t); free(nm); free(st);
     if (ok && q->ne == 0) ok = 0;
-    /* in the data's order, none overlapping */
-    for (size_t k = 1; ok && k < q->ne; ++k) {
-        qent v = q->e[k];
-        size_t j = k;
-        while (j > 0 && q->e[j - 1].at > v.at) { q->e[j] = q->e[j - 1]; --j; }
-        q->e[j] = v;
-    }
-    for (size_t k = 1; ok && k < q->ne; ++k) if (q->e[k].at < q->e[k - 1].at + q->e[k - 1].n) ok = 0;
+    /* in the data's order, none overlapping (v2: two nodes may name the very same bytes) */
+    if (ok) ok = ents_order(q, c->size, v2);
     if (!ok) { qrc_free(q); return 0; }
     return 1;
 }
 
-static int qrc_recognise(const vg_reader *c) { qrc q; int ok = qrc_open(c, &q); qrc_free(&q); return ok; }
+static int qrc_recognise_v(const vg_reader *c, int v2) { qrc q; int ok = qrc_open(c, &q, v2); qrc_free(&q); return ok; }
+static int qrc_recognise(const vg_reader *c) { return qrc_recognise_v(c, 0); }
+static int qrc2_recognise(const vg_reader *c) { return qrc_recognise_v(c, 1); }
 
-static int qrc_list(const vg_reader *c, vg_member_fn fn, void *user, char *err, size_t errlen)
+/* the entries' members, in the data's order (q freed) */
+static int ents_list(qrc *q, const char *who, vg_member_fn fn, void *user, char *err, size_t errlen)
 {
-    qrc q;
-    if (!qrc_open(c, &q)) { sr_seterr(err, errlen, "ps3qrc: not a PS3 QRC resource file (\"QRCF\" 0x110: a tree of file nodes over the data)"); return VG_ERR; }
     sr_list *l = sr_list_new();
     int rc = VG_ERR;
-    uint64_t at = 0;
-    if (!l) { sr_seterr(err, errlen, "ps3qrc: out of memory"); goto done; }
-    for (size_t i = 0; i < q.ne; ++i) {
-        if (sr_list_add(l, q.names + q.e[i].name, q.e[i].name_n, at, q.e[i].dn, err, errlen) != VG_OK) goto done;
-        at += q.e[i].dn;
+    uint64_t at = 0, prev = 0;
+    if (!l) { sr_seterr(err, errlen, "%s: out of memory", who); goto done; }
+    for (size_t i = 0; i < q->ne; ++i) {
+        const uint64_t here = q->e[i].dup ? prev : at;
+        if (sr_list_add(l, q->names + q->e[i].name, q->e[i].name_n, here, q->e[i].dn, err, errlen) != VG_OK) goto done;
+        if (!q->e[i].dup) { prev = at; at += q->e[i].dn; }
     }
     rc = sr_list_emit(l, fn, user, err, errlen);
 done:
     sr_list_free(l);
-    qrc_free(&q);
+    qrc_free(q);
     return rc;
 }
 
-static int qrc_decode(const vg_reader *c, vg_writer *content, vg_writer *record, char *err, size_t errlen)
+/* the container as segments: the bytes between entries RAW, a stored entry STORED, a zlib one a coded segment (q freed) */
+static int ents_decode(const vg_reader *c, qrc *q, const sr_plugin *SP, const char *who, vg_writer *content, vg_writer *record,
+                       char *err, size_t errlen)
 {
-    qrc q;
-    if (!qrc_open(c, &q)) { sr_seterr(err, errlen, "ps3qrc: not a PS3 QRC resource file (\"QRCF\" 0x110: a tree of file nodes over the data)"); return VG_ERR; }
     int rc = VG_ERR;
     uint64_t nst = 0;
     dstats x = { vgz_search_new(), 0, 0 };
-    sr_build *b = sr_build_new(&SP_QRC, content, record, NULL, 0, err, errlen);
-    if (!b || !x.zs) { if (b) sr_seterr(err, errlen, "ps3qrc: out of memory"); goto done; }
+    sr_build *b = sr_build_new(SP, content, record, NULL, 0, err, errlen);
+    if (!b || !x.zs) { if (b) sr_seterr(err, errlen, "%s: out of memory", who); goto done; }
     uint64_t pos = 0;
-    for (size_t i = 0; i < q.ne; ++i) {
-        const qent *e = &q.e[i];
+    for (size_t i = 0; i < q->ne; ++i) {
+        const qent *e = &q->e[i];
+        if (e->dup) continue;
         if (sr_raw(b, c, pos, e->at - pos, err, errlen) != VG_OK) goto done;
         if (!e->z) { if (e->n && sr_stored(b, c, e->at, e->n, err, errlen) != VG_OK) goto done; ++nst; }
         else if (put_stream(b, &x, c, e->at, e->n, 1, e->dn, err, errlen) != VG_OK) goto done;
@@ -1146,13 +1208,189 @@ static int qrc_decode(const vg_reader *c, vg_writer *content, vg_writer *record,
     if (sr_raw(b, c, pos, c->size - pos, err, errlen) != VG_OK) goto done;
     rc = sr_finish(b, c->size, err, errlen);
     if (rc == VG_OK)
-        sr_seterr(err, errlen, "ps3qrc: %zu files, %llu stored, %llu zlib made again, %llu kept", q.ne, (unsigned long long)nst,
+        sr_seterr(err, errlen, "%s: %zu files, %llu stored, %llu zlib made again, %llu kept", who, q->ne, (unsigned long long)nst,
                   (unsigned long long)x.made, (unsigned long long)x.kept);
 done:
     sr_build_free(b);
     if (x.zs) vgz_search_free(x.zs);
-    qrc_free(&q);
+    qrc_free(q);
     return rc;
+}
+
+static const char *qrc_why(int v2)
+{
+    return v2 ? "ps3qrc: not a PS3 QRC, P3T or RAF resource file (\"QRCF\", \"P3TF\" or \"RAFO\" 0x110: a tree of nodes over the data)"
+              : "ps3qrc: not a PS3 QRC resource file (\"QRCF\" 0x110: a tree of file nodes over the data)";
+}
+static int qrc_list_v(const vg_reader *c, int v2, vg_member_fn fn, void *user, char *err, size_t errlen)
+{
+    qrc q;
+    if (!qrc_open(c, &q, v2)) { sr_seterr(err, errlen, "%s", qrc_why(v2)); return VG_ERR; }
+    return ents_list(&q, "ps3qrc", fn, user, err, errlen);
+}
+static int qrc_decode_v(const vg_reader *c, int v2, vg_writer *content, vg_writer *record, char *err, size_t errlen)
+{
+    qrc q;
+    if (!qrc_open(c, &q, v2)) { sr_seterr(err, errlen, "%s", qrc_why(v2)); return VG_ERR; }
+    return ents_decode(c, &q, &SP_QRC, "ps3qrc", content, record, err, errlen);
+}
+
+static int qrc_list(const vg_reader *c, vg_member_fn fn, void *user, char *err, size_t errlen) { return qrc_list_v(c, 0, fn, user, err, errlen); }
+static int qrc2_list(const vg_reader *c, vg_member_fn fn, void *user, char *err, size_t errlen) { return qrc_list_v(c, 1, fn, user, err, errlen); }
+static int qrc_decode(const vg_reader *c, vg_writer *ct, vg_writer *rc, char *err, size_t errlen) { return qrc_decode_v(c, 0, ct, rc, err, errlen); }
+static int qrc2_decode(const vg_reader *c, vg_writer *ct, vg_writer *rc, char *err, size_t errlen) { return qrc_decode_v(c, 1, ct, rc, err, errlen); }
+
+/* ---- PS3RCO (arc-small3-d) --------------------------------------------------------------------------------------- */
+
+#define RCO_NONE 0xFFFFFFFFu
+#define RCO_HEAD 0xA4u
+#define RCO_TREE_MAX (16u << 20)
+#define RCO_TEXT_BLOCKS 4096u
+
+static const char *const RCO_LANG[] = { "ja", "en", "fr", "es", "de", "it", "nl", "pt", "ru", "ko", "zh-t", "zh-s", "fi", "sv",
+                                        "da", "no", "pl", "pt-br", "en-gb", "tr" };
+static const char *const RCO_IMGEXT[] = { "png", "jpg", "tif", "gif", "bmp", "gim" };
+
+static int rco_add(qrc *q, size_t *cap, uint64_t at, uint64_t n, uint64_t dn, int z)
+{
+    if (q->ne == *cap) {
+        if (*cap >= VG_MAX_MEMBERS) return 0;
+        qent *r = realloc(q->e, (*cap = *cap ? *cap * 2 : 64) * sizeof *r);
+        if (!r) return 0;
+        q->e = r;
+    }
+    q->e[q->ne++] = (qent){ at, n, dn, z, (uint32_t)q->names_n, 0, 0 };
+    return 1;
+}
+static int rco_named(qrc *q, size_t *ncap, const char *a, const void *b, size_t bn, const char *c)
+{
+    if (!qrc_addname(q, ncap, a, strlen(a)) || !qrc_addname(q, ncap, b, bn) || !qrc_addname(q, ncap, c, strlen(c))) return 0;
+    q->e[q->ne - 1].name_n = (uint32_t)(q->names_n - q->e[q->ne - 1].name);
+    return 1;
+}
+
+static int rco_open(const vg_reader *c, qrc *q)
+{
+    memset(q, 0, sizeof *q);
+    unsigned char h[RCO_HEAD + 12];
+    uint32_t H[41];
+    if (c->size < RCO_HEAD || c->read(c->ctx, 0, h, RCO_HEAD) != VG_OK || memcmp(h, "FRP\0", 4) != 0) return 0;
+    for (int i = 0; i < 41; ++i) H[i] = be32(h + 4 * i);
+    const uint32_t comp = H[3];
+    if ((comp != 0 && comp != 0x10) || H[5] != RCO_NONE || H[8] != RCO_NONE) return 0;   /* (zlib or none; no VSMX, no models) */
+    size_t cap = 0, ncap = 0;
+    unsigned char *V = NULL;
+    uint64_t vn;
+    int ok = 0;
+    if (comp) {
+        if (c->size < RCO_HEAD + 12 || c->read(c->ctx, RCO_HEAD, h + RCO_HEAD, 12) != VG_OK) return 0;
+        const uint64_t pl = be32(h + RCO_HEAD), ul = be32(h + RCO_HEAD + 4);
+        if (pl < 2 || pl > c->size - RCO_HEAD - 12 || pl > SR_MAX_SEG || ul > RCO_TREE_MAX || ul == 0) return 0;
+        V = malloc((size_t)(RCO_HEAD + ul));
+        unsigned char *src = malloc((size_t)pl);
+        if (V && src && sr_rd(c, RCO_HEAD + 12, src, (size_t)pl) == VG_OK && zlib_head_ok(src)) {
+            z_stream z;
+            memset(&z, 0, sizeof z);
+            if (inflateInit(&z) == Z_OK) {
+                z.next_in = src; z.avail_in = (uInt)pl;
+                z.next_out = V + RCO_HEAD; z.avail_out = (uInt)ul;
+                ok = inflate(&z, Z_FINISH) == Z_STREAM_END && z.avail_in == 0 && z.avail_out == 0;
+                inflateEnd(&z);
+            }
+        }
+        free(src);
+        if (!ok) { free(V); return 0; }
+        memcpy(V, h, RCO_HEAD);
+        vn = RCO_HEAD + ul;
+        ok = rco_add(q, &cap, RCO_HEAD + 12, pl, ul, 1) && rco_named(q, &ncap, "tree.bin", "", 0, "");
+    } else {
+        if (c->size > RCO_TREE_MAX) return 0;
+        vn = c->size;
+        V = malloc((size_t)vn);
+        ok = V && sr_rd(c, 0, V, (size_t)vn) == VG_OK;
+    }
+#define RV(o) ((o) + 4 <= vn ? be32(V + (o)) : (ok = 0, 0u))
+    const uint64_t lab = H[16], labn = H[17];
+    if (ok && lab != RCO_NONE && (lab > vn || labn > vn - lab)) ok = 0;
+    /* images (type 4) and sounds (type 6): each child of the table */
+    for (int k = 0; ok && k < 2; ++k) {
+        const uint32_t tab = k == 0 ? H[9] : H[7], base = k == 0 ? H[32] : H[34], blen = k == 0 ? H[33] : H[35];
+        if (tab == RCO_NONE) continue;
+        if ((uint64_t)tab + 0x28 > vn || V[tab] != (k == 0 ? 4 : 6)) { ok = 0; break; }
+        const uint32_t ns = RV(tab + 16);
+        if (ns && (base == RCO_NONE || base > c->size || blen > c->size - base)) { ok = 0; break; }
+        uint64_t e = (uint64_t)tab + 0x28;
+        for (uint32_t i = 0; ok && i < ns; ++i) {
+            if (e + 0x34 > vn || V[e] != (k == 0 ? 4 : 6) || V[e + 1] != 1) { ok = 0; break; }
+            const uint32_t fmt = (uint32_t)V[e + 0x28] << 8 | V[e + 0x29], cm = (uint32_t)V[e + 0x2a] << 8 | V[e + 0x2b];
+            const uint64_t sp = RV(e + 0x2c), off = RV(e + 0x30), lo = RV(e + 4);
+            uint64_t dn = sp;
+            int z = 0;
+            if (k == 0 && (cm & 0xFF) == 1) { dn = RV(e + 0x38); z = 1; if (sp < 2 || dn > SR_MAX_SEG || sp > SR_MAX_SEG) ok = 0; }
+            else if (k == 0 && (cm & 0xFF) != 0) ok = 0;   /* (another compression: not seen) */
+            if (!ok || off > blen || sp > blen - off) { ok = 0; break; }
+            /* its name: the label (in the labels), the extension its format gives */
+            const unsigned char *ln = NULL;
+            size_t ll = 0;
+            if (lo != RCO_NONE && lab != RCO_NONE && lo < labn) {
+                ln = V + lab + lo;
+                while (lo + ll < labn && ln[ll]) ++ll;
+                if (lo + ll >= labn) ln = NULL, ll = 0;
+            }
+            char idx[16], ext[16];
+            snprintf(idx, sizeof idx, "%u", i);
+            if (k == 0) snprintf(ext, sizeof ext, ".%s", fmt < 6 ? RCO_IMGEXT[fmt] : "bin");
+            else snprintf(ext, sizeof ext, ".%s", fmt == 1 ? "vag" : "bin");
+            ok = rco_add(q, &cap, (uint64_t)base + off, sp, dn, z) &&
+                 rco_named(q, &ncap, k == 0 ? "images/" : "sounds/", ll ? (const void *)ln : idx, ll ? ll : strlen(idx), ext);
+            const uint32_t nx = RV(e + 20);
+            if (i + 1 < ns && nx == 0) ok = 0;
+            e += nx;
+        }
+    }
+    /* the strings: per language a 16-byte head (the language, 1, where the next begins, the stream's size and its decoded
+     * size) and a zlib stream (a compressed tree), else one block */
+    const uint64_t td = H[14], tl = H[15];
+    if (ok && td != RCO_NONE && tl) {
+        if (td > c->size || tl > c->size - td) ok = 0;
+        else if (!comp) ok = rco_add(q, &cap, td, tl, tl, 0) && rco_named(q, &ncap, "text.bin", "", 0, "");
+        else {
+            uint64_t o = td;
+            for (unsigned blk = 0; ok; ++blk) {
+                unsigned char t[16];
+                if (blk >= RCO_TEXT_BLOCKS || td + tl - o < 16 || sr_rd(c, o, t, 16) != VG_OK) { ok = 0; break; }
+                const uint32_t lang = (uint32_t)t[0] << 8 | t[1], nx = be32(t + 4), pl = be32(t + 8), ul = be32(t + 12);
+                if (pl < 2 || pl > td + tl - o - 16 || ul > SR_MAX_SEG || pl > SR_MAX_SEG || (nx && nx < 16 + (uint64_t)pl)) { ok = 0; break; }
+                char nm[24];
+                if (lang < sizeof RCO_LANG / sizeof *RCO_LANG) snprintf(nm, sizeof nm, "%s", RCO_LANG[lang]);
+                else snprintf(nm, sizeof nm, "%u", lang);
+                ok = rco_add(q, &cap, o + 16, pl, ul, 1) && rco_named(q, &ncap, "text/", nm, strlen(nm), ".bin");
+                if (!nx) break;
+                o += nx;
+            }
+        }
+    }
+#undef RV
+    free(V);
+    /* in the file's order, none overlapping (two entries of the very same bytes: one file, two names), all inside it */
+    if (ok) ok = ents_order(q, c->size, 1);
+    if (!ok) { qrc_free(q); return 0; }
+    return 1;
+}
+
+#define RCO_WHY "ps3rco: not a PS3 RCO resource (\"FRP\\0\": a tree of typed entries, zlib or plain, over images, sounds and strings)"
+static int rco_recognise(const vg_reader *c) { qrc q; int ok = rco_open(c, &q); qrc_free(&q); return ok; }
+static int rco_list(const vg_reader *c, vg_member_fn fn, void *user, char *err, size_t errlen)
+{
+    qrc q;
+    if (!rco_open(c, &q)) { sr_seterr(err, errlen, RCO_WHY); return VG_ERR; }
+    return ents_list(&q, "ps3rco", fn, user, err, errlen);
+}
+static int rco_decode(const vg_reader *c, vg_writer *content, vg_writer *record, char *err, size_t errlen)
+{
+    qrc q;
+    if (!rco_open(c, &q)) { sr_seterr(err, errlen, RCO_WHY); return VG_ERR; }
+    return ents_decode(c, &q, &SP_RCO, "ps3rco", content, record, err, errlen);
 }
 
 /* ---- the encoders (segrec's) ------------------------------------------------------------------------------------- */
@@ -1171,6 +1409,7 @@ ENC_FNS(ziploc, SP_ZIPLOC)
 ENC_FNS(rzip, SP_RZIP)
 ENC_FNS(c4, SP_C4)
 ENC_FNS(qrc, SP_QRC)
+ENC_FNS(rco, SP_RCO)
 
 /* ---- arc-identify (12-21) ---- */
 const vg_plugin vg_plugin_zlibwrap = {
@@ -1229,5 +1468,20 @@ const vg_plugin vg_plugin_ps3qrc = {
     VG_PLUGIN_ABI, "PS3QRC", 1,
     "PS3 system software QRC resources (\"QRCF\": a tree of file nodes over the data, stored or zlib): its files by id",
     qrc_recognise, qrc_list, qrc_decode, qrc_encoded_size, qrc_encoder_open, qrc_encode, qrc_encoder_close,
+    0, NULL, NULL, NULL, NULL   /* no side inputs */
+};
+
+/* ---- arc-small3-d (12-22) ---- */
+const vg_plugin vg_plugin_ps3qrc2 = {
+    VG_PLUGIN_ABI, "PS3QRC", 2,
+    "PS3 system software QRC, P3T theme and RAF scene resources (\"QRCF\", \"P3TF\", \"RAFO\": a tree of nodes over the data): every file a node points at, stored or zlib, by id",
+    qrc2_recognise, qrc2_list, qrc2_decode, qrc_encoded_size, qrc_encoder_open, qrc_encode, qrc_encoder_close,
+    0, NULL, NULL, NULL, NULL   /* no side inputs */
+};
+
+const vg_plugin vg_plugin_ps3rco = {
+    VG_PLUGIN_ABI, "PS3RCO", 1,
+    "PS3 system software RCO resources (\"FRP\\0\": a tree of typed entries, zlib or plain): its images and sounds by label, its strings per language and its tree",
+    rco_recognise, rco_list, rco_decode, rco_encoded_size, rco_encoder_open, rco_encode, rco_encoder_close,
     0, NULL, NULL, NULL, NULL   /* no side inputs */
 };

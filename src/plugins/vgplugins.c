@@ -388,6 +388,8 @@ extern const vg_plugin vg_plugin_sawyer;
 /* (end arc-small3-c) */
 /* arc-small3-d */
 extern const vg_plugin vg_plugin_rsdk4;
+extern const vg_plugin vg_plugin_ps3qrc2;
+extern const vg_plugin vg_plugin_ps3rco;
 /* (end arc-small3-d) */
 /* (end archives-1221) */
 const vg_plugin *const vg_plugins[] = {
@@ -770,6 +772,8 @@ const vg_plugin *const vg_plugins[] = {
     /* (end arc-small3-c) */
     /* arc-small3-d */
     &vg_plugin_rsdk4,
+    &vg_plugin_ps3qrc2,
+    &vg_plugin_ps3rco,
     /* (end arc-small3-d) */
     /* (end archives-1221) */
     NULL
