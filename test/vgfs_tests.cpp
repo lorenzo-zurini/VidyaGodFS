@@ -12587,7 +12587,9 @@ TEST(stage2_archives_through_the_host) {
 // decoded bytes, and is made again bit for bit. YAY0: a Yay0 file written here (literals, a short and a long match, the
 // last mask word cut short into the link table as Dolphin's fonts have it) likewise. IOSTORE: a .ucas with its .utoc as
 // the side input lists its stored chunk (by its ID: no directory index), leaves its "Oodle" one unlisted, and is made
-// again bit for bit through the host's side inputs.
+// again bit for bit through the host's side inputs. LZ4F (a liblz4 frame), LZIP (a member the LZMA SDK makes again: no
+// stream in the record), XAR (a stored file in a folder), WIM (an uncompressed file and metadata), CASC (a data file of
+// one zlib BLTE entry and free zeros) and DWARFS (stored sections: a file of one chunk) likewise.
 // ==========================================================================
 TEST(arc_wrappers_through_the_host) {
     std::string Text;
@@ -12659,5 +12661,155 @@ TEST(arc_wrappers_through_the_host) {
         if (!Out) return;
         std::vector<uint8_t> Got(Ucas.size());
         CHECK(Out->size() == Ucas.size() && Out->preadAll(Got.data(), Got.size(), 0) && Got == Ucas);
+    }
+    // ---- LZ4F: a frame of liblz4's, its blocks kept as ops
+    {
+        std::vector<uint8_t> F(LZ4F_compressFrameBound(T.size(), nullptr));
+        F.resize(LZ4F_compressFrame(F.data(), F.size(), T.data(), T.size(), nullptr));
+        NxCoded X = NxRound("LZ4F", 1, F);
+        CHECK(X.Ok && X.C == T && X.Ms.size() == 1 && X.Ms[0].path == "data");
+    }
+    // ---- LZIP: a version 1 member whose stream the LZMA SDK makes again at lzip's settings
+    {
+        std::vector<uint8_t> F = { 'L', 'Z', 'I', 'P', 1, 16 }, Z(T.size() + 4096);
+        uint8_t Props[5];
+        size_t Zn = Z.size();
+        CHECK(lzma_sdk920_encode(T.data(), T.size(), 1u << 16, 3, 0, 2, 36, 1, 1, 4, 1, Props, Z.data(), &Zn) == 0);
+        F.insert(F.end(), Z.begin(), Z.begin() + long(Zn));
+        auto L = [&](uint64_t V, int N) { for (int I = 0; I < N; ++I) F.push_back(uint8_t(V >> (8 * I))); };
+        L(crc32(0, T.data(), uInt(T.size())), 4); L(T.size(), 8); L(F.size() + 8, 8);
+        NxCoded X = NxRound("LZIP", 1, F);
+        CHECK(X.Ok && X.C == T && X.Ms.size() == 1 && X.R.size() < 200);
+    }
+    // ---- XAR: one stored file in a folder
+    {
+        const std::string Toc = "<?xml version=\"1.0\"?><xar><toc><file id=\"1\"><name>d</name><type>directory</type><file id=\"2\">"
+                                "<name>f.txt</name><type>file</type><data><offset>0</offset><length>1000</length><size>1000</size>"
+                                "<encoding style=\"application/octet-stream\"/></data></file></file></toc></xar>";
+        std::vector<uint8_t> Tz(compressBound(uLong(Toc.size())));
+        uLongf Tn = uLongf(Tz.size());
+        compress2(Tz.data(), &Tn, (const Bytef *)Toc.data(), uLong(Toc.size()), 6);
+        std::vector<uint8_t> F = { 'x', 'a', 'r', '!', 0, 28, 0, 1 };
+        auto B = [&](uint64_t V, int N) { for (int I = N - 1; I >= 0; --I) F.push_back(uint8_t(V >> (8 * I))); };
+        B(Tn, 8); B(Toc.size(), 8); B(0, 4);
+        F.insert(F.end(), Tz.begin(), Tz.begin() + long(Tn));
+        F.insert(F.end(), T.begin(), T.begin() + 1000);
+        NxCoded X = NxRound("XAR", 1, F);
+        const plugins::Member *M = NxFind(X.Ms, "d/f.txt");
+        CHECK(X.Ok && M && M->size == 1000 && std::memcmp(X.C.data() + M->extents[0].at, T.data(), 1000) == 0);
+    }
+    // ---- WIM: one uncompressed file, uncompressed metadata
+    {
+        std::vector<uint8_t> F(208, 0), Meta;
+        auto Put = [](std::vector<uint8_t> &V, size_t At, uint64_t X, int N) { for (int I = 0; I < N; ++I) V[At + size_t(I)] = uint8_t(X >> (8 * I)); };
+        auto Res = [&](std::vector<uint8_t> &V, size_t At, uint64_t Size, unsigned Fl, uint64_t Off) { Put(V, At, Size, 7); V[At + 7] = uint8_t(Fl); Put(V, At + 8, Off, 8); Put(V, At + 16, Size, 8); };
+        const size_t FileAt = F.size();
+        F.insert(F.end(), T.begin(), T.begin() + 700);
+        Meta.resize(8, 0); Put(Meta, 0, 8, 4);
+        auto Dentry = [&](const std::string &Name, uint32_t Attr, uint64_t Sub, int Sha) {
+            const size_t At = Meta.size();
+            Meta.resize(At + 0x66 + 2 * Name.size() + 2, 0);
+            Put(Meta, At + 8, Attr, 4); Put(Meta, At + 16, Sub, 8);
+            if (Sha) Meta[At + 0x40] = uint8_t(Sha);
+            Put(Meta, At + 0x64, 2 * Name.size(), 2);
+            for (size_t I = 0; I < Name.size(); ++I) Meta[At + 0x66 + 2 * I] = uint8_t(Name[I]);
+            while ((Meta.size() - At) % 8) Meta.push_back(0);
+            Put(Meta, At, Meta.size() - At, 8);
+            return At;
+        };
+        const size_t Root = Dentry("", 0x10, 0, 0);
+        Put(Meta, Root + 16, Meta.size(), 8);
+        Dentry("w.txt", 0x20, 0, 7);
+        Meta.resize(Meta.size() + 8, 0);
+        const size_t MetaAt = F.size();
+        F.insert(F.end(), Meta.begin(), Meta.end());
+        const size_t LtAt = F.size();
+        F.resize(F.size() + 100, 0);
+        Res(F, LtAt, 700, 0, FileAt); F[LtAt + 24] = 1; F[LtAt + 26] = 1; F[LtAt + 30] = 7;
+        Res(F, LtAt + 50, Meta.size(), 2, MetaAt); F[LtAt + 74] = 1; F[LtAt + 76] = 1; F[LtAt + 80] = 9;
+        std::memcpy(F.data(), "MSWIM\0\0\0", 8);
+        Put(F, 8, 208, 4); Put(F, 12, 0x10D00, 4); Put(F, 20, 32768, 4); Put(F, 40, 1, 2); Put(F, 42, 1, 2); Put(F, 44, 1, 4);
+        Res(F, 48, 100, 2, LtAt);
+        NxCoded X = NxRound("WIM", 1, F);
+        const plugins::Member *M = NxFind(X.Ms, "w.txt");
+        CHECK(X.Ok && M && M->size == 700 && std::memcmp(X.C.data() + M->extents[0].at, T.data(), 700) == 0);
+    }
+    // ---- CASC: a data file of the 16 segment headers and one BLTE entry of a 'Z' chunk, then zeros
+    {
+        std::vector<uint8_t> F;
+        auto L32 = [&](uint32_t V) { for (int I = 0; I < 4; ++I) F.push_back(uint8_t(V >> (8 * I))); };
+        auto B32 = [&](uint32_t V) { for (int I = 3; I >= 0; --I) F.push_back(uint8_t(V >> (8 * I))); };
+        for (int K = 0; K < 16; ++K) { F.resize(F.size() + 16, uint8_t(K)); L32(30); F.push_back(1); F.push_back(0); L32(0); L32(0); }
+        std::vector<uint8_t> Z(compressBound(uLong(T.size())));
+        uLongf Zn = uLongf(Z.size());
+        compress2(Z.data(), &Zn, T.data(), uLong(T.size()), 6);
+        const size_t At = F.size();
+        for (int I = 0; I < 16; ++I) F.push_back(uint8_t(0xA0 + I));
+        L32(uint32_t(30 + 12 + 24 + 1 + Zn)); F.push_back(0); F.push_back(0); L32(0); L32(0);
+        F.insert(F.end(), { 'B', 'L', 'T', 'E' }); B32(12 + 24); F.push_back(0x0F); F.push_back(0); F.push_back(0); F.push_back(1);
+        B32(uint32_t(1 + Zn)); B32(uint32_t(T.size())); F.resize(F.size() + 16, 0x5A);
+        F.push_back('Z'); F.insert(F.end(), Z.begin(), Z.begin() + long(Zn));
+        (void)At;
+        F.resize(F.size() + 8192, 0);
+        NxCoded X = NxRound("CASC", 1, F);
+        const plugins::Member *M = NxFind(X.Ms, "afaeadacabaaa9a8a7a6a5a4a3a2a1a0");
+        CHECK(X.Ok && M && M->size == T.size() && std::memcmp(X.C.data() + M->extents[0].at, T.data(), T.size()) == 0);
+        CHECK(X.R.size() < 2000);   // (the zeros come from the content)
+    }
+    // ---- DWARFS: an image of stored sections (a schema of frozen layouts, metadata laid out by it): one file in one block
+    {
+        auto Vi = [](std::vector<uint8_t> &B, uint64_t V) { while (V >= 0x80) { B.push_back(uint8_t(V | 0x80)); V >>= 7; } B.push_back(uint8_t(V)); };
+        auto Zz = [&](std::vector<uint8_t> &B, int64_t V) { Vi(B, (uint64_t(V) << 1) ^ uint64_t(V >> 63)); };
+        struct Fld { int Id, Lay, Off; };
+        struct Lay { int Size, Bits; std::vector<Fld> F; };
+        // 0 u32, 1 bool, 2 list<u32>, 3 chunk, 4 list<chunk>, 5 dir, 6 list<dir>, 7 inode, 8 list<inode>, 9 dent, 10 list<dent>,
+        // 11 opt list<dent>, 12 string, 13 strtab, 14 opt strtab, 15 root
+        const std::vector<Lay> Ls = {
+            { 0, 32, {} }, { 0, 1, {} }, { 8, 64, { { 1, 0, 0 }, { 2, 0, -32 }, { 3, 0, 0 } } },
+            { 12, 96, { { 1, 0, 0 }, { 2, 0, -32 }, { 3, 0, -64 } } }, { 8, 64, { { 1, 0, 0 }, { 2, 0, -32 }, { 3, 3, 0 } } },
+            { 4, 32, { { 2, 0, 0 } } }, { 8, 64, { { 1, 0, 0 }, { 2, 0, -32 }, { 3, 5, 0 } } },
+            { 4, 32, { { 2, 0, 0 } } }, { 8, 64, { { 1, 0, 0 }, { 2, 0, -32 }, { 3, 7, 0 } } },
+            { 8, 64, { { 1, 0, 0 }, { 2, 0, -32 } } }, { 8, 64, { { 1, 0, 0 }, { 2, 0, -32 }, { 3, 9, 0 } } },
+            { 9, 72, { { 1, 1, 0 }, { 2, 10, 1 } } }, { 8, 64, { { 1, 0, 0 }, { 2, 0, -32 } } },
+            { 17, 136, { { 1, 12, 0 }, { 3, 2, 8 }, { 4, 1, 16 } } }, { 18, 144, { { 1, 1, 0 }, { 2, 13, 1 } } },
+            { 75, 600, { { 1, 4, 0 }, { 2, 6, 8 }, { 3, 8, 16 }, { 4, 2, 24 }, { 6, 2, 32 }, { 9, 2, 40 }, { 19, 11, 48 }, { 24, 14, 57 } } } };
+        std::vector<uint8_t> Sch = { 0x2B };
+        Vi(Sch, Ls.size()); Sch.push_back(0x4C);
+        for (size_t K = 0; K < Ls.size(); ++K) {
+            Zz(Sch, int64_t(K));
+            Sch.push_back(0x15); Zz(Sch, Ls[K].Size); Sch.push_back(0x14); Zz(Sch, Ls[K].Bits);
+            if (!Ls[K].F.empty()) {
+                Sch.push_back(0x1B); Vi(Sch, Ls[K].F.size()); Sch.push_back(0x4C);
+                for (const Fld &Fd : Ls[K].F) { Zz(Sch, Fd.Id); Sch.push_back(0x14); Zz(Sch, Fd.Lay); Sch.push_back(0x14); Zz(Sch, Fd.Off); Sch.push_back(0); }
+            }
+            Sch.push_back(0);
+        }
+        Sch.push_back(0x14); Zz(Sch, 15); Sch.push_back(0);
+        std::vector<uint8_t> M(75, 0);
+        auto P32 = [&](size_t At, uint32_t V) { for (int I = 0; I < 4; ++I) M[At + size_t(I)] = uint8_t(V >> (8 * I)); };
+        auto List = [&](size_t Field, uint32_t Count, size_t Isize) { const size_t At = M.size(); P32(Field, uint32_t(At - Field)); P32(Field + 4, Count); M.resize(At + Count * Isize, 0); return At; };
+        size_t C = List(0, 1, 12); P32(C, 0); P32(C + 4, 0); P32(C + 8, 5000);          // one chunk: block 0 [0, 5000)
+        C = List(8, 2, 4); P32(C, 1); P32(C + 4, 2);                                     // the root's entries: [1, 2)
+        C = List(16, 2, 4); P32(C, 0); P32(C + 4, 1);                                    // inodes: the root, the file
+        C = List(24, 2, 4); P32(C, 0); P32(C + 4, 1);                                    // chunk table
+        List(32, 0, 4);
+        C = List(40, 2, 4); P32(C, 040755); P32(C + 4, 0100644);                          // modes
+        M[48] = 1; C = List(49, 2, 8); P32(C, 0); P32(C + 4, 0); P32(C + 8, 1); P32(C + 12, 1);
+        M[57] = 1; C = List(58, 5, 1); std::memcpy(M.data() + C, "f.bin", 5);
+        C = List(66, 3, 4); P32(C, 0); P32(C + 4, 0); P32(C + 8, 5);
+        std::vector<uint8_t> F;
+        auto Sec = [&](uint32_t Num, unsigned Type, const uint8_t *P, size_t N) {
+            F.insert(F.end(), { 'D', 'W', 'A', 'R', 'F', 'S', 2, 5 }); F.resize(F.size() + 40, 0x33);
+            for (int I = 0; I < 4; ++I) F.push_back(uint8_t(Num >> (8 * I)));
+            F.push_back(uint8_t(Type)); F.push_back(0); F.push_back(0); F.push_back(0);
+            for (int I = 0; I < 8; ++I) F.push_back(uint8_t(uint64_t(N) >> (8 * I)));
+            F.insert(F.end(), P, P + N);
+        };
+        Sec(0, 0, T.data(), 5000);
+        Sec(1, 7, Sch.data(), Sch.size());
+        Sec(2, 8, M.data(), M.size());
+        NxCoded X = NxRound("DWARFS", 1, F);
+        const plugins::Member *Mb = NxFind(X.Ms, "f.bin");
+        CHECK(X.Ok && Mb && Mb->size == 5000 && std::memcmp(X.C.data() + Mb->extents[0].at, T.data(), 5000) == 0);
     }
 }
