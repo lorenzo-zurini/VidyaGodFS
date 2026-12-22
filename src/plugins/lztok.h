@@ -10,7 +10,7 @@
  *              match length bytes; the last sequence has literals only. Matches may reach into the history before the
  *              block (a linked block).
  *   LZO1X      the instruction set lzo1x_decompress reads (as the OZLB plugin documents it), ending with the 3-byte end
- *              marker (16-31 with a distance of 0x4000).
+ *              marker (16-31 with a distance of 0x4000). LZO1Y the same with its own M2 (below).
  *   QuickLZ L3 the body of a QuickLZ 1.5 level 3 chunk (after its 3- or 9-byte header): 32-bit control words whose bits
  *              (from bit 0) say literal (0) or match (1) for what follows, the topmost set bit marking the word's end;
  *              matches of 1 to 4 bytes (length and offset in their low bits); the last 10 decoded bytes are literals
@@ -39,6 +39,13 @@ int lzt_lz4_build(const unsigned char *ops, size_t ops_n, const unsigned char *d
 int lzt_lzo1x_split(const unsigned char *src, size_t n, unsigned char *out, uint64_t at, uint64_t cap, unsigned char *ops,
                     size_t *ops_n, uint64_t *made, size_t *used, char *err, size_t errlen);
 int lzt_lzo1x_build(const unsigned char *ops, size_t ops_n, const unsigned char *dec, uint64_t dn, unsigned char *dst, size_t cs);
+
+/* LZO1Y (arc-codecs2, 12-22: Interstate '76's ZFS method 4): LZO1X's instructions but for M2 (a first byte of 64 or
+ * more): 3 to 14 bytes ((t >> 4) - 1), at most 1024 back (the distance - 1 is the next byte << 2 | (t >> 2) & 3), and
+ * a 3-byte match after a match's literals (a first byte below 16) reaching 1025 to 2048 back rather than 2049 to 3072. */
+int lzt_lzo1y_split(const unsigned char *src, size_t n, unsigned char *out, uint64_t at, uint64_t cap, unsigned char *ops,
+                    size_t *ops_n, uint64_t *made, size_t *used, char *err, size_t errlen);
+int lzt_lzo1y_build(const unsigned char *ops, size_t ops_n, const unsigned char *dec, uint64_t dn, unsigned char *dst, size_t cs);
 
 /* QuickLZ level 3: the chunk's decoded size is known (its header): dn bytes are made exactly (cap - at >= dn) */
 int lzt_qlz3_split(const unsigned char *src, size_t n, unsigned char *out, uint64_t at, uint64_t dn, unsigned char *ops,

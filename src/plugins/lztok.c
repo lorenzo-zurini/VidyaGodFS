@@ -104,10 +104,10 @@ static int lz_ext(lzcur *c, uint64_t base, uint64_t *v)
     return 0;
 }
 
-/* One instruction's bytes from c (never its literals). *state: the literals the last instruction gave (4: a literal run;
+/* One instruction's bytes from c (never its literals), LZO1X's or (y) LZO1Y's. *state: the literals the last instruction gave (4: a literal run;
  * -1: none yet, the stream's start). Gives mlen (0: a literal run) and dist of its match, lit: the literals that follow.
  * 0: read; 1: the end of the stream; -1: it does not read. */
-static int lz_next(lzcur *c, int *state, uint64_t *mlen, uint64_t *dist, uint64_t *lit)
+static int lz_next(lzcur *c, int *state, uint64_t *mlen, uint64_t *dist, uint64_t *lit, int y)
 {
     if (c->i >= c->n) return -1;
     unsigned t = c->p[c->i++];
@@ -128,7 +128,7 @@ static int lz_next(lzcur *c, int *state, uint64_t *mlen, uint64_t *dist, uint64_
         if (c->i >= c->n) return -1;
         unsigned h = c->p[c->i++];
         if (*state < 4) { *dist = ((uint64_t)h << 2) + (t >> 2) + 1; *mlen = 2; }
-        else { *dist = ((uint64_t)h << 2) + (t >> 2) + 2049; *mlen = 3; }
+        else { *dist = ((uint64_t)h << 2) + (t >> 2) + (y ? 1025 : 2049); *mlen = 3; }   /* 1 + M2's farthest */
         *lit = t & 3;
     } else if (t < 32) {
         uint64_t L = t & 7;
@@ -153,16 +153,21 @@ static int lz_next(lzcur *c, int *state, uint64_t *mlen, uint64_t *dist, uint64_
     } else {
         if (c->i >= c->n) return -1;
         unsigned h = c->p[c->i++];
-        *dist = ((uint64_t)h << 3) + ((t >> 2) & 7) + 1;
-        *mlen = t < 128 ? 3 + ((t >> 5) & 1) : 5 + ((t >> 5) & 3);
+        if (y) {   /* LZO1Y's M2: 3 to 14 bytes, at most 1024 back */
+            *dist = ((uint64_t)h << 2) + ((t >> 2) & 3) + 1;
+            *mlen = (t >> 4) - 1;
+        } else {
+            *dist = ((uint64_t)h << 3) + ((t >> 2) & 7) + 1;
+            *mlen = t < 128 ? 3 + ((t >> 5) & 1) : 5 + ((t >> 5) & 3);
+        }
         *lit = t & 3;
     }
     *state = (int)*lit;
     return 0;
 }
 
-int lzt_lzo1x_split(const unsigned char *src, size_t n, unsigned char *out, uint64_t at, uint64_t cap, unsigned char *ops,
-                    size_t *ops_n, uint64_t *made, size_t *used, char *err, size_t errlen)
+static int lzo_split(const unsigned char *src, size_t n, unsigned char *out, uint64_t at, uint64_t cap, unsigned char *ops,
+                     size_t *ops_n, uint64_t *made, size_t *used, char *err, size_t errlen, int y)
 {
     lzcur c = { src, n, 0 };
     int state = -1;
@@ -171,7 +176,7 @@ int lzt_lzo1x_split(const unsigned char *src, size_t n, unsigned char *out, uint
     for (;;) {
         size_t start = c.i;
         uint64_t mlen, dist, lit;
-        int r = lz_next(&c, &state, &mlen, &dist, &lit);
+        int r = lz_next(&c, &state, &mlen, &dist, &lit, y);
         if (r < 0) { sr_seterr(err, errlen, "an LZO1X stream does not read at its byte %zu", start); return -1; }
         memcpy(ops + on, src + start, c.i - start);
         on += c.i - start;
@@ -194,7 +199,7 @@ int lzt_lzo1x_split(const unsigned char *src, size_t n, unsigned char *out, uint
     return 0;
 }
 
-int lzt_lzo1x_build(const unsigned char *ops, size_t ops_n, const unsigned char *dec, uint64_t dn, unsigned char *dst, size_t cs)
+static int lzo_build(const unsigned char *ops, size_t ops_n, const unsigned char *dec, uint64_t dn, unsigned char *dst, size_t cs, int y)
 {
     lzcur c = { ops, ops_n, 0 };
     int state = -1;
@@ -203,7 +208,7 @@ int lzt_lzo1x_build(const unsigned char *ops, size_t ops_n, const unsigned char 
     for (;;) {
         size_t start = c.i;
         uint64_t mlen, dist, lit;
-        int r = lz_next(&c, &state, &mlen, &dist, &lit);
+        int r = lz_next(&c, &state, &mlen, &dist, &lit, y);
         if (r < 0 || c.i - start > cs - w) return -1;
         memcpy(dst + w, ops + start, c.i - start);
         w += c.i - start;
@@ -216,6 +221,28 @@ int lzt_lzo1x_build(const unsigned char *ops, size_t ops_n, const unsigned char 
         o += lit;
     }
     return c.i == ops_n && o == dn && w == cs ? 0 : -1;
+}
+
+int lzt_lzo1x_split(const unsigned char *src, size_t n, unsigned char *out, uint64_t at, uint64_t cap, unsigned char *ops,
+                    size_t *ops_n, uint64_t *made, size_t *used, char *err, size_t errlen)
+{
+    return lzo_split(src, n, out, at, cap, ops, ops_n, made, used, err, errlen, 0);
+}
+
+int lzt_lzo1x_build(const unsigned char *ops, size_t ops_n, const unsigned char *dec, uint64_t dn, unsigned char *dst, size_t cs)
+{
+    return lzo_build(ops, ops_n, dec, dn, dst, cs, 0);
+}
+
+int lzt_lzo1y_split(const unsigned char *src, size_t n, unsigned char *out, uint64_t at, uint64_t cap, unsigned char *ops,
+                    size_t *ops_n, uint64_t *made, size_t *used, char *err, size_t errlen)
+{
+    return lzo_split(src, n, out, at, cap, ops, ops_n, made, used, err, errlen, 1);
+}
+
+int lzt_lzo1y_build(const unsigned char *ops, size_t ops_n, const unsigned char *dec, uint64_t dn, unsigned char *dst, size_t cs)
+{
+    return lzo_build(ops, ops_n, dec, dn, dst, cs, 1);
 }
 
 /* ---- QuickLZ level 3 ------------------------------------------------------------------------------------------------- */
