@@ -17,7 +17,7 @@ int vg_casc_stats(const vg_reader *c, uint64_t out[12], char *err, size_t errlen
 static void be32b(ptest_buf *b, uint32_t v) { b_u8(b, v >> 24); b_u8(b, (v >> 16) & 255); b_u8(b, (v >> 8) & 255); b_u8(b, v & 255); }
 static void p32le(unsigned char *p, uint32_t v) { for (int i = 0; i < 4; ++i) p[i] = (unsigned char)(v >> (8 * i)); }
 
-typedef struct chunk { char mode; const unsigned char *d; size_t n; int level; int lie; } chunk;
+typedef struct chunk { char mode; const unsigned char *d; size_t n; int level; int lie; int shorter; } chunk;
 
 /* an entry of key byte k: its header, then BLTE (table: 0 = one chunk, no table) */
 static void entry(ptest_buf *f, unsigned k, const chunk *ch, int nch, int table)
@@ -38,7 +38,7 @@ static void entry(ptest_buf *f, unsigned k, const chunk *ch, int nch, int table)
             b_put(&one, z, zn);
             free(z);
         } else b_put(&one, ch[i].d, ch[i].n);
-        be32b(&tab, (uint32_t)one.n); be32b(&tab, (uint32_t)ch[i].n + (uint32_t)ch[i].lie);
+        be32b(&tab, (uint32_t)(one.n - (size_t)ch[i].shorter)); be32b(&tab, (uint32_t)(ch[i].n + (size_t)ch[i].lie - (size_t)ch[i].shorter));
         for (int j = 0; j < 16; ++j) b_u8(&tab, (unsigned)(i * 13 + j));   /* (an MD5: kept as it is) */
         b_put(&body, one.p, one.n);
         free(one.p);
@@ -61,19 +61,21 @@ static ptest_buf data_file(const unsigned char *t, const unsigned char *rnd)
         b_zeros(&f, 7); b_u8(&f, 0xBC); b_u8(&f, 0x0C); b_u8(&f, 3); b_u8(&f, (unsigned)i); b_zeros(&f, 5);
         b_u32(&f, 30); b_u16(&f, 1); b_u32(&f, 0xABCD0000u + (unsigned)i); b_u32(&f, 0);
     }
-    chunk a[1] = { { 'N', t, 700, 0, 0 } };
+    chunk a[1] = { { 'N', t, 700, 0, 0, 0 } };
     entry(&f, 1, a, 1, 0);
-    chunk b[3] = { { 'Z', t, 20000, 6, 0 }, { 'N', rnd, 3000, 0, 0 }, { 'Z', t + 20000, 30000, 9, 0 } };
+    chunk b[3] = { { 'Z', t, 20000, 6, 0, 0 }, { 'N', rnd, 3000, 0, 0, 0 }, { 'Z', t + 20000, 30000, 9, 0, 0 } };
     entry(&f, 2, b, 3, 1);
-    chunk e[2] = { { 'Z', t, 5000, 6, 0 }, { 'E', rnd, 900, 0, 0 } };
+    chunk e[2] = { { 'Z', t, 5000, 6, 0, 0 }, { 'E', rnd, 900, 0, 0, 0 } };
     entry(&f, 3, e, 2, 1);
     b_zeros(&f, 9000);                                      /* free space: zeros */
     b_put(&f, rnd + 100, 333);                              /* free space: old bytes */
     b_zeros(&f, 100);                                       /* (a run too short to be a piece) */
-    chunk d[1] = { { 'Z', t + 1000, 12000, 6, 0 } };
+    chunk d[1] = { { 'Z', t + 1000, 12000, 6, 0, 0 } };
     entry(&f, 4, d, 1, 1);
-    chunk g[1] = { { 'Z', t, 4000, 6, 1 } };                /* a table that says one byte more than the stream makes */
+    chunk g[1] = { { 'Z', t, 4000, 6, 1, 0 } };                /* a table that says one byte more than the stream makes */
     entry(&f, 5, g, 1, 1);
+    chunk h[1] = { { 'N', t, 600, 0, 0, 1 } };              /* a table whose sizes add up to one byte less than the entry */
+    entry(&f, 6, h, 1, 1);
     b_zeros(&f, 5000);                                      /* zeros to the end */
     return f;
 }
@@ -135,6 +137,8 @@ int main(int argc, char **argv)
         CHECK(vg_casc_stats(&rr, st, err, sizeof err) == VG_OK);
         name_of(5, nm);
         CHECK(ps_find(&l, nm) == NULL);
+        name_of(6, nm);
+        CHECK(ps_find(&l, nm) == NULL);   /* (not an entry: its bytes are free space) */
         CHECK(st[0] == 16 + 5 && st[1] == 3 && st[2] == 2 && st[3] == 16 && st[4] == 2 && st[5] == 14000 && st[11] == 1);
         fprintf(stderr, "  a data file: %zu bytes, content %zu, record %zu\n", f.n, c.n, r.n);
         ps_hostile_record(P, &c, &r, f.n, r.n, 300);
