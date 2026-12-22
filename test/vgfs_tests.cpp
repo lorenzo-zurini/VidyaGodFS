@@ -16770,7 +16770,8 @@ TEST(arc_refusals2_cab_set_joined_through_the_host) {
 // test_sap.c, test_peovl.c, test_zstwrap.c). ROLBIG 2: a Rise of Legends .big whose head lists two source files (version
 // 1 refuses it) made again bit for bit by CodedSource from content + record. SAP 1: a Resident Evil 2 sound archive (an
 // 8-byte head, then two RIFF WAVE files) listed. PEOVL 3: a program with a cabinet appended after its sections listed as
-// archive.cab and stub.exe. ZSTWRAP 1: a 32-byte "AUPC" head and a zstd frame listed as data.zst.
+// archive.cab and stub.exe. ZSTWRAP 1: a 32-byte "AUPC" head and a zstd frame listed as data.zst. SH4ARC 1, ZBDSND 1 and
+// EAABK 1: a Silent Hill 4 archive, a Zipper sound archive and an EA audio bank, each listed.
 // ==========================================================================
 TEST(arc_audit_plain_audit_plugins_through_the_host) {
     auto U16 = [](std::vector<uint8_t> &B, uint32_t V) { B.push_back(uint8_t(V)); B.push_back(uint8_t(V >> 8)); };
@@ -16848,5 +16849,56 @@ TEST(arc_audit_plain_audit_plugins_through_the_host) {
         MemByteSource Zs(W); std::vector<plugins::Member> Ms;
         CHECK(plugins::List(*Zp, Zs, Ms, Err) && Ms.size() == 1 && Ms[0].path == "data.zst" && Ms[0].extents.size() == 1
               && Ms[0].extents[0].at == 32 && Ms[0].size == W.size() - 32);
+    }
+    auto ListOf = [&](const char *Name, const std::vector<uint8_t> &F, std::vector<plugins::Member> &Ms) {
+        const vg_plugin *Pl = plugins::Find(Name, 1);
+        CHECK(Pl != nullptr);
+        if (!Pl) return false;
+        MemByteSource Src(F);
+        return plugins::List(*Pl, Src, Ms, Err);
+    };
+    // SH4ARC 1: "SH4", 2 files at 2048-byte boundaries
+    {
+        std::vector<uint8_t> A = { 'S', 'H', '4', 0 };
+        U32(A, 2); U32(A, 2048); U32(A, 100); U32(A, 4096); U32(A, 300);
+        A.resize(4096 + 2048, 0x33);
+        std::vector<plugins::Member> Ms;
+        CHECK(ListOf("SH4ARC", A, Ms) && Ms.size() == 2 && NxFind(Ms, "0001.bin") && NxFind(Ms, "0001.bin")->extents[0].at == 4096
+              && NxFind(Ms, "0001.bin")->size == 300);
+    }
+    // ZBDSND 1: two RIFF WAVE files, a directory of 148-byte entries, 1 and 2
+    {
+        std::vector<uint8_t> A;
+        uint32_t Off[2], Len[2], At = 0;
+        for (int I = 0; I < 2; ++I) {
+            Off[I] = At; Len[I] = 12 + 50 * (I + 1);
+            A.insert(A.end(), { 'R', 'I', 'F', 'F' }); U32(A, Len[I] - 8); A.insert(A.end(), { 'W', 'A', 'V', 'E' });
+            A.resize(At + Len[I], uint8_t(I + 1)); At += Len[I];
+        }
+        for (int I = 0; I < 2; ++I) {
+            std::vector<uint8_t> E(148, 0);
+            for (int K = 0; K < 4; ++K) { E[K] = uint8_t(Off[I] >> (8 * K)); E[4 + K] = uint8_t(Len[I] >> (8 * K)); }
+            const std::string Nm = I ? "b.wav" : "a.wav";
+            std::copy(Nm.begin(), Nm.end(), E.begin() + 8);
+            A.insert(A.end(), E.begin(), E.end());
+        }
+        U32(A, 1); U32(A, 2);
+        std::vector<plugins::Member> Ms;
+        CHECK(ListOf("ZBDSND", A, Ms) && Ms.size() == 2 && NxFind(Ms, "b.wav") && NxFind(Ms, "b.wav")->extents[0].at == Len[0]);
+    }
+    // EAABK 1: an ABKC module, then a BNKl bank (slot table from 20, slot 1 a PT header naming data at 64)
+    {
+        std::vector<uint8_t> A = { 'A', 'B', 'K', 'C', 1, 1 };
+        A.resize(0x40, 0);
+        std::vector<uint8_t> B = { 'B', 'N', 'K', 'l', 5, 0, 2, 0 };
+        U32(B, 200); U32(B, 0); U32(B, 0); U32(B, 0); U32(B, 4);   // (slots at 20: 0, then 4 from offset 24: the header at 28)
+        B.insert(B.end(), { 'P', 'T', 0, 0, 0x80, 1, 2, 0x88, 4, 0, 0, 0, 64, 0xFF });
+        B.resize(200, 0x44);
+        const uint32_t Bat = uint32_t(A.size());
+        A.insert(A.end(), B.begin(), B.end());
+        auto Put = [&](size_t At, uint32_t V) { for (int K = 0; K < 4; ++K) A[At + K] = uint8_t(V >> (8 * K)); };
+        Put(0x18, Bat); Put(0x14, uint32_t(A.size()));
+        std::vector<plugins::Member> Ms;
+        CHECK(ListOf("EAABK", A, Ms) && Ms.size() == 1 && Ms[0].path == "1.snd" && Ms[0].extents[0].at == Bat + 64 && Ms[0].size == 136);
     }
 }
