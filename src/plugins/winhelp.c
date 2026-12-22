@@ -4,7 +4,7 @@
  *
  * THE FORMAT (as Pete Davis's and Manfred Winterhoff's descriptions of the Help file format give it). A 16-byte header:
  * the magic 0x00035F3F, the directory's offset, the first free block's (or -1) and the file's size (all 32-bit
- * little-endian). Every internal file, the directory too, is a 9-byte FILEHEADER (its reserved space, the header
+ * little-endian; a file may be longer than it says: Claw's CLAW.HLP has 72 bytes more, kept as they are). Every internal file, the directory too, is a 9-byte FILEHEADER (its reserved space, the header
  * included; its used bytes; a flags byte) and its bytes, then unused space up to the reserved size. The directory is a
  * B+ tree ("z4": 0x293B, flags, a page size, the structure, the root page, the number of pages and levels and entries,
  * 38 bytes, then the pages): its leaf pages (an unused count, an entry count, the previous and the next leaf) hold each
@@ -34,7 +34,7 @@
  * is kept whole as SR_STORED, its member the bytes as they are.
  *
  * Bounds: at most VG_MAX_MEMBERS files, a directory of at most 64 MiB, an LZ77 stream's decoded bytes at most 16 times
- * its block size (|TOPIC) or SR_MAX_SEG (|Phrases). Recognised: the magic, the size equal to the file's, a directory
+ * its block size (|TOPIC) or SR_MAX_SEG (|Phrases). Recognised: the magic, a stated size of at most the file's, a directory
  * whose B+ tree magic reads.
  */
 #include "mslz.h"
@@ -300,7 +300,7 @@ static int parse(const vg_reader *c, wparse *P, char *err, size_t errlen)
 {
     memset(P, 0, sizeof *P);
     unsigned char h[16];
-    if (c->size < 16 || sr_rd(c, 0, h, 16) != VG_OK || le32(h) != 0x00035F3Fu || le32(h + 12) != c->size) {
+    if (c->size < 16 || sr_rd(c, 0, h, 16) != VG_OK || le32(h) != 0x00035F3Fu || le32(h + 12) > c->size || le32(h + 12) < 16) {
         sr_seterr(err, errlen, "winhelp: not a Windows Help file (its magic and size)");
         return VG_ERR;
     }
@@ -417,7 +417,7 @@ static const sr_plugin SP = { "winhelp", { 'V', 'G', 'W', 'H', 'L', 'P', '0', '1
 static int winhelp_recognise(const vg_reader *c)
 {
     unsigned char h[16], b[2];
-    if (c->size < 16 + 9 + 38 || sr_rd(c, 0, h, 16) != VG_OK || le32(h) != 0x00035F3Fu || le32(h + 12) != c->size) return 0;
+    if (c->size < 16 + 9 + 38 || sr_rd(c, 0, h, 16) != VG_OK || le32(h) != 0x00035F3Fu || le32(h + 12) > c->size || le32(h + 12) < 16) return 0;
     uint64_t d = le32(h + 4);
     return d <= c->size - 9 - 38 && sr_rd(c, d + 9, b, 2) == VG_OK && le16(b) == 0x293B;
 }

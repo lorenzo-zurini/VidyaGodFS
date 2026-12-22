@@ -13,7 +13,7 @@
 
 #define WIN 49151u
 #define MAXL 2048u
-#define CHAIN 2048
+#define CHAIN 2048         /* (LZO1999_V9's; lzo999_variant sets another) */
 #define RING 65536u
 
 typedef struct tk { uint32_t pos, lit, len, dist; uint32_t dp; uint8_t kind; } tk;   /* a literal run, then a match */
@@ -35,9 +35,29 @@ struct lzo999 {
     size_t n, ins;
     tk *t;                       /* tokens */
     size_t nt, tcap;
+    /* the variant (lzo999_variant): LZO1Y's codes, the candidates a search looks at, the shorter-code rule, and LZO
+     * 1's refusal of a 3-byte match of a 3-byte code after 4 literals or more */
+    int y, old;
+    size_t chain;
 };
 
-lzo999 *lzo999_new(void) { return calloc(1, sizeof(lzo999)); }
+lzo999 *lzo999_new(void)
+{
+    lzo999 *w = calloc(1, sizeof(lzo999));
+    if (w) w->chain = CHAIN;
+    return w;
+}
+
+int lzo999_variant(lzo999 *w, int fmt, int variant)
+{
+    if ((fmt != LZO999_1X && fmt != LZO999_1Y) || (variant != LZO999_V9 && variant != LZO999_V1997)) return -1;
+    if (fmt == LZO999_1Y && variant == LZO999_V9) return -1;   /* (not one met: no oracle checked it) */
+    w->y = fmt == LZO999_1Y;
+    w->old = variant == LZO999_V1997;
+    w->chain = w->old ? 1024 : CHAIN;
+    w->c_at = SIZE_MAX;   /* (the kept search was another variant's) */
+    return 0;
+}
 void lzo999_free(lzo999 *w)
 {
     if (!w) return;
@@ -176,7 +196,7 @@ static uint32_t find_(lzo999 *w, size_t i, uint32_t *d2)
     const uint32_t *o3 = w->ord3;
     const size_t r = w->rank3[i - w->base];
     /* the lowest index of the candidates: CHAIN back, the key's first entry, the window's start (binary searches) */
-    size_t lo = r > CHAIN ? r - CHAIN : 0;
+    size_t lo = r > w->chain ? r - w->chain : 0;
     {
         size_t a = lo, b = r;   /* first index in [a, b) with the same 3 bytes */
         while (a < b) { size_t mid = a + (b - a) / 2; const unsigned char *x = d + o3[mid]; if (x[0] == d[i] && x[1] == d[i + 1] && x[2] == d[i + 2]) b = mid; else a = mid + 1; }
@@ -222,11 +242,12 @@ static uint32_t find_(lzo999 *w, size_t i, uint32_t *d2)
 
 /* ---- costs and codes --------------------------------------------------------------------------------------------- */
 
-static long mcost(uint32_t len, uint32_t dist, size_t run)
+/* LZO1Y's codes (y): its 2-byte M2 holds 3 to 14 bytes up to 1,024 back, its 3-byte M1 after a run 1,025 to 2,048 */
+static long mcost(int y, uint32_t len, uint32_t dist, size_t run)
 {
     if (len == 2) return 2;
-    if (len == 3 && run >= 4 && dist > 2048 && dist <= 3072) return 2;
-    if (len <= 8 && dist <= 2048) return 2;
+    if (len == 3 && run >= 4 && dist > (y ? 1024u : 2048u) && dist <= (y ? 2048u : 3072u)) return 2;
+    if (len <= (y ? 14u : 8u) && dist <= (y ? 1024u : 2048u)) return 2;
     if (dist <= 16384) return 3 + (len - 2 > 31);
     return 3 + (len - 2 > 7);
 }
@@ -234,11 +255,11 @@ static long mcost(uint32_t len, uint32_t dist, size_t run)
 static long icost(size_t r) { return r == 0 ? 0 : r <= 3 ? 0 : r <= 18 ? 1 : 2; }
 static long litcost(size_t run, size_t k) { return (long)k + icost(run + k) - icost(run); }
 
-static uint8_t kind_of(uint32_t len, uint32_t dist, size_t run)
+static uint8_t kind_of(int y, uint32_t len, uint32_t dist, size_t run)
 {
     if (len == 2) return 1;
-    if (len == 3 && run >= 4 && dist > 2048 && dist <= 3072) return 1;
-    if (len <= 8 && dist <= 2048) return 2;
+    if (len == 3 && run >= 4 && dist > (y ? 1024u : 2048u) && dist <= (y ? 2048u : 3072u)) return 1;
+    if (len <= (y ? 14u : 8u) && dist <= (y ? 1024u : 2048u)) return 2;
     return dist <= 16384 ? 3 : 4;
 }
 
@@ -248,6 +269,7 @@ typedef struct act { uint32_t L, D; } act;
 
 static void shorter(lzo999 *w, uint32_t *L, uint32_t *D)
 {
+    if (w->old) return;   /* (LZO 1's 999 had no such rule) */
     if (*L >= 4 && *L <= 9 && *D > 2048 && w->best[*L - 1] <= 2048) { *L -= 1; *D = w->best[*L]; }
 }
 
@@ -256,8 +278,9 @@ static act predict(lzo999 *w, size_t i, size_t run, int first)
     act a = { 0, 0 };
     uint32_t d2, L = find(w, i, &d2), D = L ? w->best[L] : 0;
     if (L) shorter(w, &L, &D);
+    if (w->old && L == 3 && run >= 4 && mcost(w->y, L, D, run) >= 3) L = 0;   /* (LZO 1: no gain, after a run) */
     long g0;
-    if (L) { a.L = L; a.D = D; g0 = (long)L - mcost(L, D, run); }
+    if (L) { a.L = L; a.D = D; g0 = (long)L - mcost(w->y, L, D, run); }
     else if (run >= 1 && run <= 3 && d2 && !first) { a.L = 2; a.D = d2; g0 = 0; }
     else return a;
     if (i + 1 < w->n) {
@@ -265,8 +288,9 @@ static act predict(lzo999 *w, size_t i, size_t run, int first)
         if (L1) {
             uint32_t D1 = w->best[L1];
             shorter(w, &L1, &D1);
-            long v1 = (long)L1 - mcost(L1, D1, run + 1) - litcost(run, 1);
-            if (v1 >= g0) { a.L = 0; a.D = 0; }
+            if (w->old && L1 == 3 && run + 1 >= 4 && mcost(w->y, L1, D1, run + 1) >= 3) L1 = 0;
+            long v1 = (long)L1 - mcost(w->y, L1, D1, run + 1) - litcost(run, 1);
+            if (L1 && v1 >= g0) { a.L = 0; a.D = 0; }
         }
     }
     return a;
@@ -315,7 +339,7 @@ typedef struct ob { unsigned char *o; size_t n, cap; } ob;
 static void put(ob *b, unsigned v) { if (b->n < b->cap) b->o[b->n] = (unsigned char)v; b->n++; }
 static void putext(ob *b, uint32_t v) { while (v > 255) { put(b, 0); v -= 255; } put(b, v); }
 
-static size_t encode(const tk *t, size_t nt, const unsigned char *d, unsigned char *out, size_t cap)
+static size_t encode(int y, const tk *t, size_t nt, const unsigned char *d, unsigned char *out, size_t cap)
 {
     ob b = { out, 0, cap };
     size_t tl = SIZE_MAX;
@@ -333,9 +357,11 @@ static size_t encode(const tk *t, size_t nt, const unsigned char *d, unsigned ch
         switch (t[k].kind) {
         case 1:
             if (len == 2) { uint32_t q = dist - 1; tl = b.n; put(&b, (q & 3) << 2); put(&b, q >> 2); }
-            else { uint32_t q = dist - 2049; tl = b.n; put(&b, (q & 3) << 2); put(&b, q >> 2); }
+            else { uint32_t q = dist - (y ? 1025 : 2049); tl = b.n; put(&b, (q & 3) << 2); put(&b, q >> 2); }
             break;
-        case 2: { uint32_t q = dist - 1; tl = b.n; put(&b, (len - 1) << 5 | (q & 7) << 2); put(&b, q >> 3); break; }
+        case 2: { uint32_t q = dist - 1; tl = b.n;
+                  if (y) { put(&b, (len + 1) << 4 | (q & 3) << 2); put(&b, q >> 2); } else { put(&b, (len - 1) << 5 | (q & 7) << 2); put(&b, q >> 3); }
+                  break; }
         case 3: { uint32_t q = dist - 1; if (len - 2 <= 31) put(&b, 32 | (len - 2)); else { put(&b, 32); putext(&b, len - 33); }
                   tl = b.n; put(&b, (q << 2) & 0xFF); put(&b, (q >> 6) & 0xFF); break; }
         default: { uint32_t q = dist - 16384; if (len - 2 <= 7) put(&b, 16 | ((q >> 11) & 8) | (len - 2)); else { put(&b, 16 | ((q >> 11) & 8)); putext(&b, len - 9); }
@@ -396,13 +422,13 @@ size_t lzo999_build(lzo999 *w, const unsigned char *dec, size_t dn, const unsign
         } else a = predict(w, i, i - lit, first);
         ++dp;
         if (!a.L) { ++i; continue; }
-        if (push(w, (uint32_t)lit, (uint32_t)(i - lit), a.L, a.D, 0, kind_of(a.L, a.D, i - lit))) return SIZE_MAX;
+        if (push(w, (uint32_t)lit, (uint32_t)(i - lit), a.L, a.D, 0, kind_of(w->y, a.L, a.D, i - lit))) return SIZE_MAX;
         i += a.L; lit = i; first = 0;
     }
     if (ci != cn || next != UINT64_MAX || w->oom) return SIZE_MAX;
     if (push(w, (uint32_t)lit, (uint32_t)(dn - lit), 0, 0, 0, 0)) return SIZE_MAX;
     size_t nt = optimize(w->t, 0, w->nt);
-    return encode(w->t, nt, dec, out, cap);
+    return encode(w->y, w->t, nt, dec, out, cap);
 }
 
 /* ---- corrections ------------------------------------------------------------------------------------------------- */
@@ -420,7 +446,7 @@ static uint64_t ins_dp_of(const lzo999 *w, size_t from, uint64_t at)
 }
 
 /* the tokens of an LZO1X stream src[0, n) over dn decoded bytes; -1 when it does not read */
-static int parse(const unsigned char *s, size_t n, size_t dn, tk **out, size_t *nout)
+static int parse(int y, const unsigned char *s, size_t n, size_t dn, tk **out, size_t *nout)
 {
     size_t cap = 1024, nt = 0, i = 0;
     tk *t = malloc(cap * sizeof *t);
@@ -441,9 +467,14 @@ static int parse(const unsigned char *s, size_t n, size_t dn, tk **out, size_t *
             if (state == 0) { uint64_t L; if (b) L = b + 3u; else { EXT(15, L); L += 3; } NEED(L); i += L; o += L; lit += L; state = 4; continue; }
             NEED(1);
             if (state < 4) { dist = 1 + (b >> 2) + ((uint64_t)s[i++] << 2); len = 2; }
-            else { dist = 2049 + (b >> 2) + ((uint64_t)s[i++] << 2); len = 3; }
+            else { dist = (y ? 1025u : 2049u) + (b >> 2) + ((uint64_t)s[i++] << 2); len = 3; }
             tl = b & 3; kind = 1;
-        } else if (b >= 64) { NEED(1); len = (b >> 5) + 1; dist = ((b >> 2) & 7) + ((uint64_t)s[i++] << 3) + 1; tl = b & 3; kind = 2; }
+        } else if (b >= 64) {
+            NEED(1);
+            if (y) { len = (b >> 4) - 1; dist = ((b >> 2) & 3) + ((uint64_t)s[i++] << 2) + 1; }
+            else { len = (b >> 5) + 1; dist = ((b >> 2) & 7) + ((uint64_t)s[i++] << 3) + 1; }
+            tl = b & 3; kind = 2;
+        }
         else if (b >= 32) { if (b & 31) len = (b & 31) + 2u; else { EXT(31, len); len += 2; } NEED(2); unsigned v = s[i] | s[i + 1] << 8; i += 2; dist = (v >> 2) + 1; tl = v & 3; kind = 3; }
         else {
             if (b & 7) len = (b & 7) + 2u; else { EXT(7, len); len += 2; }
@@ -479,13 +510,13 @@ int lzo999_corrections(lzo999 *w, const unsigned char *src, size_t n, const unsi
     tk *F = NULL;
     size_t nf = 0;
     *corr = NULL; *cn = 0;
-    if (dn > (1u << 30) || parse(src, n, dn, &F, &nf)) return -1;
+    if (dn > (1u << 30) || parse(w->y, src, n, dn, &F, &nf)) return -1;
     /* the stream must be in this encoder's shape: its tokens' kinds the shortest codes, and its bytes these tokens' */
-    for (size_t k = 0; k < nf; ++k) if (F[k].kind && F[k].kind != kind_of(F[k].len, F[k].dist, F[k].lit)) { free(F); return -1; }
+    for (size_t k = 0; k < nf; ++k) if (F[k].kind && F[k].kind != kind_of(w->y, F[k].len, F[k].dist, F[k].lit)) { free(F); return -1; }
     {
         unsigned char *chk = malloc(n + 16);
         if (!chk) { free(F); return -1; }
-        size_t m = encode(F, nf, dec, chk, n + 16);
+        size_t m = encode(w->y, F, nf, dec, chk, n + 16);
         int same = m == n && !memcmp(chk, src, n);
         free(chk);
         if (!same) { free(F); return -1; }
@@ -521,7 +552,7 @@ int lzo999_corrections(lzo999 *w, const unsigned char *src, size_t n, const unsi
                         if (putv(&cb, have ? dp - lastc - 1 : dp) || putv(&cb, F[fk].len - 1) || putv(&cb, F[fk].dist)) goto done;
                         lastc = dp; have = 1;
                     }
-                    if (push(w, (uint32_t)run_at, (uint32_t)(i - run_at), F[fk].len, F[fk].dist, (uint32_t)dp, kind_of(F[fk].len, F[fk].dist, i - run_at))) goto done;
+                    if (push(w, (uint32_t)run_at, (uint32_t)(i - run_at), F[fk].len, F[fk].dist, (uint32_t)dp, kind_of(w->y, F[fk].len, F[fk].dist, i - run_at))) goto done;
                     ++dp;
                     i += F[fk].len; first = 0;
                     break;
@@ -534,19 +565,19 @@ int lzo999_corrections(lzo999 *w, const unsigned char *src, size_t n, const unsi
                         if (putv(&cb, have ? dp - lastc - 1 : dp) || putv(&cb, ins_L - 1) || putv(&cb, ins_D)) goto done;
                         lastc = dp; have = 1;
                     }
-                    if (push(w, (uint32_t)run_at, (uint32_t)(i - run_at), ins_L, ins_D, (uint32_t)dp, kind_of(ins_L, ins_D, i - run_at))) goto done;
+                    if (push(w, (uint32_t)run_at, (uint32_t)(i - run_at), ins_L, ins_D, (uint32_t)dp, kind_of(w->y, ins_L, ins_D, i - run_at))) goto done;
                     ++dp;
                     i += ins_L; run_at = i; first = 0;
                     continue;
                 }
-                if (a.L && (a.L > 3 || a.L > e - i || (kind_of(a.L, a.D, i - run_at) == 1 && a.L == 3))) force = 1;
+                if (a.L && (a.L > 3 || a.L > e - i || (kind_of(w->y, a.L, a.D, i - run_at) == 1 && a.L == 3))) force = 1;
                 if (force && a.L) {
                     if (putv(&cb, have ? dp - lastc - 1 : dp) || putv(&cb, 0)) goto done;
                     lastc = dp; have = 1;
                     a.L = 0;
                 }
                 if (!a.L) { ++dp; ++i; continue; }
-                if (push(w, (uint32_t)run_at, (uint32_t)(i - run_at), a.L, a.D, (uint32_t)dp, kind_of(a.L, a.D, i - run_at))) goto done;
+                if (push(w, (uint32_t)run_at, (uint32_t)(i - run_at), a.L, a.D, (uint32_t)dp, kind_of(w->y, a.L, a.D, i - run_at))) goto done;
                 ++dp;
                 i += a.L; run_at = i; first = 0;
             }

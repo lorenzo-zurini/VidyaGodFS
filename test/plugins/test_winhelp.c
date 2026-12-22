@@ -236,6 +236,18 @@ static void case_v3(void)
     member_is(&l, &c, "|Phrases", &f[2].data);
     free_listing(&l);
     free(c.p); free(rec.p);
+    /* bytes past the size the header states (Claw's CLAW.HLP: 72): kept; a size past the file's end: refused */
+    {
+        ptest_buf x = { 0 };
+        wbytes(&x, a.p, a.n);
+        for (int i = 0; i < 72; ++i) w8(&x, (unsigned)(i * 13));
+        CHECK(round_trip("winhelp-longer", x.p, x.n, &c, &rec, 20, stats));
+        free(c.p); free(rec.p);
+        p32(x.p + 12, (uint32_t)x.n + 1);
+        CHECK(do_list(x.p, x.n, &l, err) == VG_ERR);
+        free_listing(&l);
+        free(x.p);
+    }
     /* two names of one file */
     {
         size_t *at;
