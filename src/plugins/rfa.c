@@ -124,7 +124,7 @@ static int ropen(rarc *a, const vg_reader *c, char *err, size_t errlen)
             continue;
         }
         if (f->off < end || f->off > a->dir_at || f->cs > a->dir_at - f->off) {
-            free(ix); rfree(a); sr_seterr(err, errlen, "rfa: a file's data at %llu overlaps another's, the header or the directory", (unsigned long long)f->off); return VG_ERR;
+            sr_seterr(err, errlen, "rfa: a file's data at %llu overlaps another's, the header or the directory", (unsigned long long)f->off); free(ix); rfree(a); return VG_ERR;
         }
         rpiece *q = &a->p[a->np];
         q->off = f->off; q->cs = f->cs; q->us = f->us; q->content_at = cat;

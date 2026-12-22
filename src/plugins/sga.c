@@ -109,13 +109,13 @@ static int sread(const vg_reader *c, sarc *a, char *err, size_t errlen)
         f->n = rd32(e + 9);
         f->dec = rd32(e + 13);
         f->piece = UINT32_MAX;
-        if (f->flags == 0 && f->n != f->dec) { sfree(a); seterr(err, errlen, "sga: stored file %u states %llu decoded bytes of %llu", i, (unsigned long long)f->dec, (unsigned long long)f->n); return 0; }
-        if (f->flags != 0 && f->flags != 16 && f->flags != 32) { sfree(a); seterr(err, errlen, "sga: file %u has flags %u", i, f->flags); return 0; }
+        if (f->flags == 0 && f->n != f->dec) { seterr(err, errlen, "sga: stored file %u states %llu decoded bytes of %llu", i, (unsigned long long)f->dec, (unsigned long long)f->n); sfree(a); return 0; }
+        if (f->flags != 0 && f->flags != 16 && f->flags != 32) { seterr(err, errlen, "sga: file %u has flags %u", i, f->flags); sfree(a); return 0; }
         if (f->n && (f->at > c->size || f->n > c->size - f->at)) { sfree(a); seterr(err, errlen, "sga: file %u lies outside the archive", i); return 0; }
         if (f->n) {
             spiece q = { f->at, f->n, f->dec, 0, i };
             a->p[a->np++] = q;
-        } else if (f->dec) { sfree(a); seterr(err, errlen, "sga: file %u has no bytes but states %llu", i, (unsigned long long)f->dec); return 0; }
+        } else if (f->dec) { seterr(err, errlen, "sga: file %u has no bytes but states %llu", i, (unsigned long long)f->dec); sfree(a); return 0; }
     }
     qsort(a->p, a->np, sizeof *a->p, by_range);
     uint32_t k = 0;

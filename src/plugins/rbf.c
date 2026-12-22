@@ -82,9 +82,9 @@ static int rread(const vg_reader *c, rarc *a, char *err, size_t errlen)
         if (f->name_n > 4096 || f->name_at > c->size || f->name_n + 1 + f->n > c->size - f->name_at) {
             free(t); rfree(a); seterr(err, errlen, "rbf: file %u lies outside the archive", i); return 0;
         }
-        if (f->comp > 1 || (f->comp == 0 && f->n != f->dec)) { free(t); rfree(a); seterr(err, errlen, "rbf: file %u has compression %u (%llu bytes of %llu)", i, f->comp, (unsigned long long)f->n, (unsigned long long)f->dec); return 0; }
+        if (f->comp > 1 || (f->comp == 0 && f->n != f->dec)) { seterr(err, errlen, "rbf: file %u has compression %u (%llu bytes of %llu)", i, f->comp, (unsigned long long)f->n, (unsigned long long)f->dec); free(t); rfree(a); return 0; }
         if (f->n) { rpiece q = { f->at, f->n, f->dec, 0, i }; a->p[a->np++] = q; }
-        else if (f->dec) { free(t); rfree(a); seterr(err, errlen, "rbf: file %u has no bytes but states %llu", i, (unsigned long long)f->dec); return 0; }
+        else if (f->dec) { seterr(err, errlen, "rbf: file %u has no bytes but states %llu", i, (unsigned long long)f->dec); free(t); rfree(a); return 0; }
     }
     free(t);
     qsort(a->p, a->np, sizeof *a->p, by_range);

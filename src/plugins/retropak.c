@@ -90,9 +90,9 @@ static int ropen(rpak *a, const vg_reader *c, char *err, size_t errlen)
         r->id = be32(d + p + 8);
         r->n = be32(d + p + 12);
         r->at = be32(d + p + 16);
-        if (r->comp > 1) { free(d); rfree(a); sr_seterr(err, errlen, "retropak: resource %zu's compression flag is %u", i, r->comp); return VG_ERR; }
+        if (r->comp > 1) { sr_seterr(err, errlen, "retropak: resource %zu's compression flag is %u", i, r->comp); free(d); rfree(a); return VG_ERR; }
         if (r->at > c->size || r->n > c->size - r->at) { free(d); rfree(a); sr_seterr(err, errlen, "retropak: resource %zu lies past the end", i); return VG_ERR; }
-        if (r->comp && (r->n > SR_MAX_SEG || r->n < 4)) { free(d); rfree(a); sr_seterr(err, errlen, "retropak: compressed resource %zu is %llu bytes", i, (unsigned long long)r->n); return VG_ERR; }
+        if (r->comp && (r->n > SR_MAX_SEG || r->n < 4)) { sr_seterr(err, errlen, "retropak: compressed resource %zu is %llu bytes", i, (unsigned long long)r->n); free(d); rfree(a); return VG_ERR; }
         r->dn = r->n;
         if (r->comp) {
             unsigned char s[4];
@@ -122,7 +122,7 @@ static int ropen(rpak *a, const vg_reader *c, char *err, size_t errlen)
             r->content_at = prev->content_at;
             continue;
         }
-        if (r->at < end) { rfree(a); sr_seterr(err, errlen, "retropak: a resource at %llu overlaps another or the directory", (unsigned long long)r->at); return VG_ERR; }
+        if (r->at < end) { sr_seterr(err, errlen, "retropak: a resource at %llu overlaps another or the directory", (unsigned long long)r->at); rfree(a); return VG_ERR; }
         r->piece = (uint32_t)k;
         r->content_at = cat;
         cat += r->dn;
