@@ -120,6 +120,36 @@
  *   the header's size H (32, 80 or 100: the larger ones carry a path), the rest of the header, then a whole DDS file
  *   from H to the end (checked on 100 real ones: the DDS's own sizes end exactly there). Member "data.dds".
  *
+ * arc-small3 (12-22):
+ *
+ * PSTRP: a PlayStation trophy file (PS3 TROPDIR/<id>/TROPHY.TRP, PS4 sce_sys/trophy/trophy00.trp): the magic DC A2 4D 00,
+ *   then big-endian: the version (1 to 3), the file's size (64-bit), the entry count N, the entry size (64), a flag; the
+ *   header is 64 bytes (96 from version 3: it adds a SHA-1 of the file and more, kept). Then N entries of 64 bytes: a
+ *   32-byte name (NUL-padded), the 64-bit offset and size of its file, a 32-bit flag (1 or 3: an SFM file, 3 encrypted
+ *   with the console's key: an ESFM, listed as it is, never decrypted) and 12 bytes. The files (TROPCONF.SFM, TROP.SFM,
+ *   TROP_<language>.SFM: XML; ICON0.PNG, TROP<nnn>.PNG) follow the table, 16-byte aligned (the padding stays in the
+ *   container). Members: the names. Recognised: the magic, a version of 1 to 3, the stated size the file's, entries of 64
+ *   bytes, every name 1 to 31 bytes then NULs, every file inside the file after the table, none overlapping.
+ *
+ * BLOXXBIN: Tower Bloxx Deluxe's resource .bin (Resources/Texts/default/r1.bin), all big-endian: the file's size, the
+ *   count N, N offsets of the files (from the file's start), the first one right after the table (8 + 4N), none going
+ *   down; a file runs to the next one's offset, the last one's to the end. Members "<index, 3 digits>.png" (a file that
+ *   starts with the PNG signature: both in the real one) or ".bin". Recognised: the stated size the file's, 1 to 65536
+ *   files, the first offset the table's end, the offsets ascending and inside the file.
+ *
+ * XZWRAP: a head of 1 to 4095 bytes, then one .xz stream to exactly the file's end: OpenTTD's saves and its title game
+ *   (baseset/opntitle.dat: "OTTX", the 32-bit savegame version, then the stream; the game's other kinds are "OTTZ", a
+ *   zlib stream (ZLIBWRAP's), "OTTN" plain and "OTTD" LZO). Member "data.xz": the stream, an .xz file the XZ plugin
+ *   decodes. Recognised: the first offset H from 1 on where an .xz stream header begins (the magic FD "7zXZ" 00, its
+ *   flags, their CRC-32 right), the file's last 12 bytes the stream's footer (its CRC-32 right, the same flags, "YZ"),
+ *   and the index the footer sizes starting with 00 after the header. (An .xz file from its first byte is XZ's.)
+ *
+ * AOECPN: an Age of Empires II campaign (.cpn; .cpx for The Conquerors and the Forgotten Empires mod): "1.00", the
+ *   campaign's name (256 bytes), the scenario count N (32-bit), then N entries of 520 bytes (the scenario's size and
+ *   offset, its name in 255 bytes, its file name in 257), then the scenarios (.scn, .scx: ZLIBWRAP decodes them). Members:
+ *   the file names. Recognised: "1.00", 1 to 4096 scenarios, every file name 1 to 256 bytes, every scenario after the
+ *   table and inside the file.
+ *
  * Hostile input: every count, offset and size is checked against the file before anything is read past it; at most
  * VG_MAX_MEMBERS files, names of at most 4096 bytes, tables and trees of at most 64 MiB.
  */
@@ -130,6 +160,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <zlib.h>
 
 #define TABLE_MAX (64u << 20)
 
@@ -1013,3 +1044,133 @@ static int dunxbt_walk(const vg_reader *c, ents *l)
 
 LISTED(dunxbt, "DUNXBT", "dunxbt", "a Far Cry 2 texture (\"TBX\", version 11, a header, then a DDS file to the end)", dunxbt_walk,
        "Far Cry 2 (Dunia) texture (.xbt, \"TBX\"): its DDS file")
+
+/* ---- arc-small3 (12-22) ---- */
+
+/* ---- PSTRP -------------------------------------------------------------------------------------------------------- */
+
+static uint64_t be64(const unsigned char *p) { return (uint64_t)be32(p) << 32 | be32(p + 4); }
+
+static int pstrp_walk(const vg_reader *c, ents *l)
+{
+    unsigned char h[28];
+    if (c->size < 0x60 || c->read(c->ctx, 0, h, 28) != VG_OK || memcmp(h, "\xDC\xA2\x4D\x00", 4) != 0) return 0;
+    const uint32_t ver = be32(h + 4), n = be32(h + 16), es = be32(h + 20);
+    const uint64_t hs = ver >= 3 ? 0x60 : 0x40;
+    if (ver < 1 || ver > 3 || be64(h + 8) != c->size || es != 64 || n == 0 || n > 65536 || hs + 64 * (uint64_t)n > c->size) return 0;
+    unsigned char *t = grab(c, hs, 64 * (uint64_t)n);
+    if (!t) return 0;
+    const uint64_t end = hs + 64 * (uint64_t)n;
+    uint64_t *rg = malloc(2 * sizeof *rg * n);
+    int ok = rg != NULL;
+    for (uint32_t i = 0; i < n && ok; ++i) {
+        const unsigned char *e = t + 64 * i;
+        size_t k = 0;
+        while (k < 32 && e[k]) ++k;
+        const uint64_t at = be64(e + 32), sz = be64(e + 40);
+        if (k == 0 || k == 32 || at < end || at > c->size || sz > c->size - at) { ok = 0; break; }
+        for (size_t j = k; j < 32; ++j) if (e[j]) ok = 0;   /* (a name, then NULs) */
+        rg[2 * i] = at; rg[2 * i + 1] = sz;
+        if (ok && ents_add(l, e, k, at, sz)) ok = 0;
+    }
+    /* no two files overlapping (an insertion sort of the ranges: a few dozen in a real one) */
+    for (uint32_t i = 1; i < n && ok; ++i) {
+        uint64_t a = rg[2 * i], b = rg[2 * i + 1];
+        uint32_t j = i;
+        while (j > 0 && rg[2 * (j - 1)] > a) { rg[2 * j] = rg[2 * (j - 1)]; rg[2 * j + 1] = rg[2 * (j - 1) + 1]; --j; }
+        rg[2 * j] = a; rg[2 * j + 1] = b;
+    }
+    for (uint32_t i = 1; i < n && ok; ++i)
+        if (rg[2 * i] < rg[2 * (i - 1)] + rg[2 * (i - 1) + 1]) ok = 0;
+    free(rg);
+    free(t);
+    return ok;
+}
+
+LISTED(pstrp, "PSTRP", "pstrp", "a PlayStation trophy file (DC A2 4D 00, versions 1 to 3, 64-byte named entries inside the file)", pstrp_walk,
+       "PlayStation 3 / 4 trophy file (TROPHY.TRP, trophy00.trp: DC A2 4D 00): its named files (SFM, ESFM, PNG)")
+
+/* ---- BLOXXBIN ----------------------------------------------------------------------------------------------------- */
+
+static int bloxx_walk(const vg_reader *c, ents *l)
+{
+    unsigned char h[8];
+    if (c->size < 12 || c->read(c->ctx, 0, h, 8) != VG_OK || be32(h) != c->size) return 0;
+    const uint64_t n = be32(h + 4);
+    if (n == 0 || n > 65536 || 8 + 4 * n > c->size) return 0;
+    unsigned char *t = grab(c, 8, 4 * n);
+    if (!t) return 0;
+    int ok = be32(t) == 8 + 4 * n;
+    for (uint64_t i = 0; i < n && ok; ++i) {
+        const uint64_t at = be32(t + 4 * i), next = i + 1 < n ? be32(t + 4 * i + 4) : c->size;
+        if (next < at || next > c->size) { ok = 0; break; }
+        unsigned char m[8] = { 0 };
+        const char *ext = "bin";
+        if (next - at >= 8 && c->read(c->ctx, at, m, 8) != VG_OK) { ok = 0; break; }
+        if (next - at >= 8 && memcmp(m, "\x89PNG\r\n\x1a\n", 8) == 0) ext = "png";
+        char nm[24];
+        int k = snprintf(nm, sizeof nm, "%03u.%s", (unsigned)i, ext);
+        if (ents_add(l, nm, (size_t)k, at, next - at)) ok = 0;
+    }
+    free(t);
+    return ok;
+}
+
+LISTED(bloxxbin, "BLOXXBIN", "bloxxbin", "a Tower Bloxx resource .bin (big-endian: the file's size, a count, offsets from the table's end, ascending)", bloxx_walk,
+       "Tower Bloxx Deluxe resource .bin (big-endian size, count and offsets): its files (PNG images)")
+
+/* ---- XZWRAP ------------------------------------------------------------------------------------------------------- */
+
+#define XZW_SCAN 4096u
+
+/* the head before an .xz stream that runs to the file's end: its stream header (magic, flags, their CRC-32) at H, 1 to
+ * 4095, and its stream footer the file's last 12 bytes (its CRC-32, the index's size, the same flags, "YZ") */
+static int xzwrap_walk(const vg_reader *c, ents *l)
+{
+    unsigned char h[XZW_SCAN + 12], f[12];
+    if (c->size < 1 + 12 + 12 || c->read(c->ctx, c->size - 12, f, 12) != VG_OK || f[10] != 'Y' || f[11] != 'Z') return 0;
+    if (crc32(0, f + 4, 6) != le32(f)) return 0;
+    const size_t hn = c->size - 12 < sizeof h ? (size_t)(c->size - 12) : sizeof h;
+    if (c->read(c->ctx, 0, h, hn) != VG_OK) return 0;
+    for (size_t at = 1; at < XZW_SCAN && at + 12 <= hn; ++at) {
+        if (memcmp(h + at, "\xFD" "7zXZ\0", 6) != 0 || h[at + 6] != 0 || h[at + 7] & 0xF0 || crc32(0, h + at + 6, 2) != le32(h + at + 8)) continue;
+        if (f[8] != h[at + 6] || f[9] != h[at + 7]) return 0;
+        /* the index (its size in the footer) ends at the footer, inside the stream after its header */
+        const uint64_t isz = ((uint64_t)le32(f + 4) + 1) * 4;
+        if (isz > c->size - 12 - at - 12) return 0;
+        unsigned char ix = 0xFF;
+        if (c->read(c->ctx, c->size - 12 - isz, &ix, 1) != VG_OK || ix != 0) return 0;   /* (an index starts with 00) */
+        return ents_add(l, "data.xz", 7, at, c->size - at) == 0;
+    }
+    return 0;
+}
+
+LISTED(xzwrap, "XZWRAP", "xzwrap", "a head, then an .xz stream to the end (OpenTTD's \"OTTX\" files)", xzwrap_walk,
+       "a head of up to 4095 bytes, then one .xz stream to the end (OpenTTD's \"OTTX\" saves and title game): the stream as data.xz")
+
+/* ---- AOECPN ------------------------------------------------------------------------------------------------------- */
+
+static int aoecpn_walk(const vg_reader *c, ents *l)
+{
+    unsigned char h[264];
+    if (c->size < 264 || c->read(c->ctx, 0, h, 264) != VG_OK || memcmp(h, "1.00", 4) != 0) return 0;
+    const uint64_t n = le32(h + 260);
+    if (n == 0 || n > 4096 || 264 + 520 * n > c->size) return 0;
+    unsigned char *t = grab(c, 264, 520 * n);
+    if (!t) return 0;
+    const uint64_t end = 264 + 520 * n;
+    int ok = 1;
+    for (uint64_t i = 0; i < n && ok; ++i) {
+        const unsigned char *e = t + 520 * i;
+        const uint64_t sz = le32(e), at = le32(e + 4);
+        size_t k = 0;
+        while (k < 257 && e[263 + k]) ++k;   /* the file name (the scenario's name before it stays in the container) */
+        if (k == 0 || k == 257 || at < end || at > c->size || sz > c->size - at) { ok = 0; break; }
+        if (ents_add(l, e + 263, k, at, sz)) ok = 0;
+    }
+    free(t);
+    return ok;
+}
+
+LISTED(aoecpn, "AOECPN", "aoecpn", "an Age of Empires II campaign (\"1.00\", a name, a count, 520-byte entries of size, offset and names)", aoecpn_walk,
+       "Age of Empires II campaign (.cpn, .cpx: \"1.00\"): its scenarios (.scn, .scx)")

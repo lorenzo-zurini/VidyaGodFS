@@ -339,6 +339,16 @@ extern const vg_plugin vg_plugin_xrdb2;
 extern const vg_plugin vg_plugin_rnc2;
 extern const vg_plugin vg_plugin_cpamask;
 /* (end arc-codecs-b) */
+/* arc-small3 */
+extern const vg_plugin vg_plugin_sovl;
+extern const vg_plugin vg_plugin_pstrp;
+extern const vg_plugin vg_plugin_bloxxbin;
+extern const vg_plugin vg_plugin_xzwrap;
+extern const vg_plugin vg_plugin_ziploc;
+extern const vg_plugin vg_plugin_ninjadat;
+extern const vg_plugin vg_plugin_rzip;
+extern const vg_plugin vg_plugin_aoecpn;
+/* (end arc-small3) */
 /* (end archives-1221) */
 const vg_plugin *const vg_plugins[] = {
     &vg_plugin_afs,
@@ -671,6 +681,16 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_rnc2,
     &vg_plugin_cpamask,
     /* (end arc-codecs-b) */
+    /* arc-small3 */
+    &vg_plugin_sovl,
+    &vg_plugin_pstrp,
+    &vg_plugin_bloxxbin,
+    &vg_plugin_xzwrap,
+    &vg_plugin_ziploc,
+    &vg_plugin_ninjadat,
+    &vg_plugin_rzip,
+    &vg_plugin_aoecpn,
+    /* (end arc-small3) */
     /* (end archives-1221) */
     NULL
 };

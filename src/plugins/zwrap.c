@@ -24,6 +24,43 @@
  * decoded size, a type and the stored size (0: stored as it is, the decoded size of bytes; else a zlib stream). Members:
  * the names, in the archive's order of offsets.
  *
+ * arc-small3 (12-22):
+ *
+ * SOVL: a StarForce-protected game's protection program (Vivisector's viviprot.exe) carrying its resources in an
+ *   OVERLAY after the program: zlib streams back to back, then the DIRECTORY (one more zlib stream), then a 20-byte
+ *   trailer: the overlay's size S (32-bit; the overlay is the file's last S bytes, trailer included), the directory
+ *   stream's size and its decoded size, the version (1) and "SOVL". The decoded directory: a count N, then N pairs of
+ *   32-bit offsets (from the directory's start) of a NAME (a 16-bit length in UTF-16 code units, the UTF-16LE text) and
+ *   a NODE (a count K, then K pairs of a 32-bit key and the offset of a LEAF); a leaf is five 32-bit words: 1, a word
+ *   kept (0x7FFFFFFF in every real one), the stream's offset from the overlay's start, its decoded size and its size.
+ *   The key names the processor a resource is for (Windows' PROCESSOR_ARCHITECTURE: 0 x86, 9 x64; 0x7FFFFFFF any).
+ *   Members: "stub.exe" (the program, bytes 0 to the overlay, stored), and each leaf's decoded bytes as "x86/<name>",
+ *   "x64/<name>", "<key>/<name>" for another key, or "<name>" for any processor (the drivers SfDrv01Sys, SfHlp02Sys and
+ *   SfSync03Sys are an 8-byte FILETIME and then the .sys program; KernelCode and UserCode are the protection's code as
+ *   it stores it: only the zlib layer is undone here, nothing is decrypted). The directory stream and the trailer stay
+ *   in the record (RAW), as do any bytes between streams. Recognised: "MZ" at 0, the trailer, the directory inflating
+ *   to its stated size exactly to the trailer, every leaf's stream inside the overlay before the directory and no two
+ *   overlapping. Bounds: a directory of at most 1 MiB decoded, at most 4096 names and 65536 leaves.
+ *
+ * ZIPLOC: a HEAD (any bytes, fewer than 4096) and then a zip archive's LOCAL ENTRIES back to back to exactly the file's
+ *   end, with no central directory (the ZIP plugin reads an archive from its end record: this one has none). The real
+ *   one: Dwango's client installer on the Deathkings of the Dark Citadel CD, DWANGO/DW203.001 ("CP2", a 32-bit word and
+ *   a byte 1 (an install volume's head, kept), then 7 deflated programs and texts: what DWANGO/INSTALL.EXE unpacks).
+ *   An entry: "PK\3\4", the version needed, the flags, the method, time, date, CRC-32, the stored and decoded sizes, the
+ *   name's and the extra field's lengths, the name, the extra field, the data. Members: the names (a folder entry, a
+ *   name ending in '/' with no bytes, is not one), their decoded bytes in file order; each entry's local header RAW, a
+ *   stored file STORED, a deflated one a coded segment (kind 4, raw deflate) to its stated decoded size. Recognised: the
+ *   first "PK\3\4" from which the walk reaches exactly the end, every entry stored (its two sizes equal) or deflated,
+ *   none encrypted (flag bits 0 and 6) or with a data descriptor (bit 3: its sizes are not in its header), names of 1
+ *   to 65535 bytes. Bounds: at most 2^20 entries.
+ *
+ * RZIP: RetroArch's chunked zlib file (its rzip_stream: the RGUI bitmap fonts bitmap10x10_chn/jpn/kor.bin in its assets,
+ *   and the saves and states it writes compressed): "#RZIPv", the version 1, "#", the chunk size S (32-bit), the decoded
+ *   size T (64-bit), then ceil(T / S) chunks back to back to exactly the end, each a 32-bit size and that many bytes of a
+ *   zlib stream decoding to S bytes (the last one to what is left of T). Member "data": the decoded bytes. The 20-byte
+ *   head and each chunk's size RAW, each stream a coded segment (kind 3). Recognised: the head, the chunks reaching
+ *   exactly the end and their number T and S give. Bounds: S at most SR_MAX_SEG, at most 2^20 chunks.
+ *
  * SEGMENTS (segrec.h): the bytes no member owns (heads, directories, gaps) RAW; a stored member STORED; a compressed
  * member one coded segment: kind 3 (a zlib stream: record its 2 header bytes, a varint of its deflate bytes, then the unit
  * over the rest of the segment: the deflate stream, then its Adler-32 and whatever follows as the unit's tail) or kind 4
@@ -206,6 +243,9 @@ done:
 static const sr_plugin SP_WRAP = { "zlibwrap", { 'V', 'G', 'Z', 'W', 'R', 'A', 'P', '1' }, 2, gen, g_new, g_free, g_check };
 static const sr_plugin SP_SAV = { "iesav", { 'V', 'G', 'I', 'E', 'S', 'A', 'V', '1' }, 2, gen, g_new, g_free, g_check };
 static const sr_plugin SP_LOD = { "h3lod", { 'V', 'G', 'H', '3', 'L', 'O', 'D', '1' }, 2, gen, g_new, g_free, g_check };
+static const sr_plugin SP_SOVL = { "sovl", { 'V', 'G', 'S', 'O', 'V', 'L', '0', '1' }, 2, gen, g_new, g_free, g_check };
+static const sr_plugin SP_ZIPLOC = { "ziploc", { 'V', 'G', 'Z', 'I', 'P', 'L', 'O', '1' }, 2, gen, g_new, g_free, g_check };
+static const sr_plugin SP_RZIP = { "rzip", { 'V', 'G', 'R', 'Z', 'I', 'P', '0', '1' }, 2, gen, g_new, g_free, g_check };
 
 /* ---- ZLIBWRAP ---------------------------------------------------------------------------------------------------- */
 
@@ -478,6 +518,377 @@ done:
     return rc;
 }
 
+/* ---- SOVL (arc-small3) ------------------------------------------------------------------------------------------- */
+
+#define SOVL_DIR_MAX (1u << 20)
+#define SOVL_NAMES_MAX 4096u
+#define SOVL_LEAVES_MAX 65536u
+
+typedef struct oleaf { uint64_t at, n, dn; uint32_t name, name_n; } oleaf;
+typedef struct sovl { uint64_t ovl, dir_at; oleaf *e; size_t ne; unsigned char *names; size_t names_n; } sovl;
+
+static void sovl_free(sovl *s) { free(s->e); free(s->names); memset(s, 0, sizeof *s); }
+static uint32_t rd16(const unsigned char *p) { return (uint32_t)p[0] | (uint32_t)p[1] << 8; }
+
+/* inflates the zlib stream c[at, at + n) to exactly dn bytes into out, the stream ending exactly at at + n: 0 or -1 */
+static int inflate_exact(const vg_reader *c, uint64_t at, uint64_t n, unsigned char *out, uint64_t dn)
+{
+    unsigned char *in = malloc(n ? (size_t)n : 1);
+    if (!in || sr_rd(c, at, in, (size_t)n) != VG_OK) { free(in); return -1; }
+    z_stream z;
+    memset(&z, 0, sizeof z);
+    int ok = -1;
+    if (inflateInit2(&z, 15) != Z_OK) { free(in); return -1; }
+    z.next_in = in; z.avail_in = (uInt)n;
+    unsigned char spare;
+    z.next_out = dn ? out : &spare; z.avail_out = (uInt)dn;
+    if (inflate(&z, Z_FINISH) == Z_STREAM_END && z.avail_in == 0 && z.total_out == dn) ok = 0;
+    inflateEnd(&z);
+    free(in);
+    return ok;
+}
+
+/* a name of the directory (UTF-16LE, u units at p) appended to the arena as UTF-8 after a key's folder: 0 or -1 */
+static int sovl_name(sovl *s, size_t *cap, uint32_t key, const unsigned char *p, uint32_t u, oleaf *e)
+{
+    char pre[16] = "";
+    if (key == 0) strcpy(pre, "x86/");
+    else if (key == 9) strcpy(pre, "x64/");
+    else if (key != 0x7FFFFFFFu) snprintf(pre, sizeof pre, "%u/", (unsigned)key);
+    const size_t need = strlen(pre) + 3 * (size_t)u;
+    if (s->names_n + need > *cap) {
+        size_t nc = *cap ? *cap * 2 : 1024;
+        while (nc < s->names_n + need) nc *= 2;
+        unsigned char *q = realloc(s->names, nc);
+        if (!q) return -1;
+        s->names = q;
+        *cap = nc;
+    }
+    e->name = (uint32_t)s->names_n;
+    memcpy(s->names + s->names_n, pre, strlen(pre));
+    s->names_n += strlen(pre);
+    for (uint32_t i = 0; i < u; ++i) {
+        uint32_t ch = rd16(p + 2 * i);
+        unsigned char *o = s->names + s->names_n;
+        if (ch == 0 || (ch >= 0xD800 && ch <= 0xDFFF)) return -1;   /* (no NUL, no surrogates: none in a real one) */
+        if (ch < 0x80) { o[0] = (unsigned char)ch; s->names_n += 1; }
+        else if (ch < 0x800) { o[0] = (unsigned char)(0xC0 | ch >> 6); o[1] = (unsigned char)(0x80 | (ch & 63)); s->names_n += 2; }
+        else { o[0] = (unsigned char)(0xE0 | ch >> 12); o[1] = (unsigned char)(0x80 | (ch >> 6 & 63)); o[2] = (unsigned char)(0x80 | (ch & 63)); s->names_n += 3; }
+    }
+    e->name_n = (uint32_t)(s->names_n - e->name);
+    return 0;
+}
+
+static int sovl_open(const vg_reader *c, sovl *s)
+{
+    memset(s, 0, sizeof *s);
+    unsigned char t[20], mz[2];
+    if (c->size < 64 || c->read(c->ctx, 0, mz, 2) != VG_OK || mz[0] != 'M' || mz[1] != 'Z' ||
+        c->read(c->ctx, c->size - 20, t, 20) != VG_OK || memcmp(t + 16, "SOVL", 4) != 0 || rd32(t + 12) != 1) return 0;
+    const uint64_t S = rd32(t), dcn = rd32(t + 4), ddn = rd32(t + 8);
+    if (S > c->size - 2 || S < 20 + dcn || dcn < 2 || ddn < 4 || ddn > SOVL_DIR_MAX) return 0;
+    s->ovl = c->size - S;
+    s->dir_at = c->size - 20 - dcn;
+    unsigned char *d = malloc((size_t)ddn);
+    size_t cap = 0, ecap = 0;
+    if (!d || inflate_exact(c, s->dir_at, dcn, d, ddn) != 0) goto bad;
+    const uint64_t nn = rd32(d);
+    if (nn > SOVL_NAMES_MAX || 4 + 8 * nn > ddn) goto bad;
+    for (uint64_t i = 0; i < nn; ++i) {
+        const uint64_t no = rd32(d + 4 + 8 * i), ro = rd32(d + 8 + 8 * i);
+        if (no + 2 > ddn || ro + 4 > ddn) goto bad;
+        const uint64_t u = rd16(d + no), k = rd32(d + ro);
+        if (no + 2 + 2 * u > ddn || k > 256 || ro + 4 + 8 * k > ddn) goto bad;
+        for (uint64_t j = 0; j < k; ++j) {
+            const uint32_t key = rd32(d + ro + 4 + 8 * j);
+            const uint64_t lo = rd32(d + ro + 8 + 8 * j);
+            if (lo + 20 > ddn || rd32(d + lo) != 1) goto bad;
+            if (s->ne == ecap) {
+                if (ecap >= SOVL_LEAVES_MAX) goto bad;
+                oleaf *q = realloc(s->e, (ecap = ecap ? ecap * 2 : 32) * sizeof *q);
+                if (!q) goto bad;
+                s->e = q;
+            }
+            oleaf *e = &s->e[s->ne];
+            e->at = s->ovl + rd32(d + lo + 8);
+            e->dn = rd32(d + lo + 12);
+            e->n = rd32(d + lo + 16);
+            if (e->n < 2 || e->at > s->dir_at || e->n > s->dir_at - e->at) goto bad;
+            if (sovl_name(s, &cap, key, d + no + 2, (uint32_t)u, e) != 0) goto bad;
+            s->ne++;
+        }
+    }
+    /* in the file's order (insertion: a real one holds a dozen), none overlapping */
+    for (size_t k = 1; k < s->ne; ++k) {
+        oleaf v = s->e[k];
+        size_t j = k;
+        while (j > 0 && s->e[j - 1].at > v.at) { s->e[j] = s->e[j - 1]; --j; }
+        s->e[j] = v;
+    }
+    for (size_t k = 1; k < s->ne; ++k)
+        if (s->e[k].at < s->e[k - 1].at + s->e[k - 1].n) goto bad;
+    free(d);
+    return 1;
+bad:
+    free(d);
+    sovl_free(s);
+    return 0;
+}
+
+static int sovl_recognise(const vg_reader *c) { sovl s; int ok = sovl_open(c, &s); sovl_free(&s); return ok; }
+
+static int sovl_list(const vg_reader *c, vg_member_fn fn, void *user, char *err, size_t errlen)
+{
+    sovl s;
+    if (!sovl_open(c, &s)) { sr_seterr(err, errlen, "sovl: not a program with a StarForce \"SOVL\" overlay (a directory naming its zlib streams)"); return VG_ERR; }
+    sr_list *l = sr_list_new();
+    int rc = VG_ERR;
+    if (!l) { sr_seterr(err, errlen, "sovl: out of memory"); goto done; }
+    if (sr_list_add(l, (const unsigned char *)"stub.exe", 8, 0, s.ovl, err, errlen) != VG_OK) goto done;
+    uint64_t at = s.ovl;
+    for (size_t i = 0; i < s.ne; ++i) {
+        if (sr_list_add(l, s.names + s.e[i].name, s.e[i].name_n, at, s.e[i].dn, err, errlen) != VG_OK) goto done;
+        at += s.e[i].dn;
+    }
+    rc = sr_list_emit(l, fn, user, err, errlen);
+done:
+    sr_list_free(l);
+    sovl_free(&s);
+    return rc;
+}
+
+static int sovl_decode(const vg_reader *c, vg_writer *content, vg_writer *record, char *err, size_t errlen)
+{
+    sovl s;
+    if (!sovl_open(c, &s)) { sr_seterr(err, errlen, "sovl: not a program with a StarForce \"SOVL\" overlay (a directory naming its zlib streams)"); return VG_ERR; }
+    int rc = VG_ERR;
+    dstats x = { vgz_search_new(), 0, 0 };
+    sr_build *b = sr_build_new(&SP_SOVL, content, record, NULL, 0, err, errlen);
+    if (!b || !x.zs) { if (b) sr_seterr(err, errlen, "sovl: out of memory"); goto done; }
+    if (sr_stored(b, c, 0, s.ovl, err, errlen) != VG_OK) goto done;
+    uint64_t pos = s.ovl;
+    for (size_t i = 0; i < s.ne; ++i) {
+        const oleaf *e = &s.e[i];
+        if (sr_raw(b, c, pos, e->at - pos, err, errlen) != VG_OK) goto done;
+        if (put_stream(b, &x, c, e->at, e->n, 1, e->dn, err, errlen) != VG_OK) goto done;
+        pos = e->at + e->n;
+    }
+    if (sr_raw(b, c, pos, c->size - pos, err, errlen) != VG_OK) goto done;
+    rc = sr_finish(b, c->size, err, errlen);
+    if (rc == VG_OK)
+        sr_seterr(err, errlen, "sovl: a %llu-byte program, %zu streams, %llu made again, %llu kept", (unsigned long long)s.ovl, s.ne,
+                  (unsigned long long)x.made, (unsigned long long)x.kept);
+done:
+    sr_build_free(b);
+    if (x.zs) vgz_search_free(x.zs);
+    sovl_free(&s);
+    return rc;
+}
+
+/* ---- ZIPLOC (arc-small3) ----------------------------------------------------------------------------------------- */
+
+#define ZL_SCAN 4096u
+#define ZL_MAX (1u << 20)
+
+typedef struct zlent { uint64_t hdr, at, n, dn; uint32_t name, name_n; int deflated, dir; } zlent;
+typedef struct ziploc { zlent *e; size_t ne; unsigned char *names; size_t names_n; uint64_t head; } ziploc;
+
+static void ziploc_free(ziploc *z) { free(z->e); free(z->names); memset(z, 0, sizeof *z); }
+
+/* the local entries from h to exactly the file's end: 1, or 0 (z left empty) */
+static int ziploc_walk(const vg_reader *c, uint64_t h, ziploc *z)
+{
+    memset(z, 0, sizeof *z);
+    z->head = h;
+    size_t cap = 0, ncap = 0;
+    uint64_t pos = h;
+    unsigned char lh[30];
+    while (pos < c->size) {
+        if (c->size - pos < 30 || c->read(c->ctx, pos, lh, 30) != VG_OK || memcmp(lh, "PK\3\4", 4) != 0) goto bad;
+        const uint32_t flags = rd16(lh + 6), method = rd16(lh + 8);
+        const uint64_t n = rd32(lh + 18), dn = rd32(lh + 22), nl = rd16(lh + 26), xl = rd16(lh + 28);
+        if (flags & (1u | 8u | 0x40u) || (method != 0 && method != 8) || (method == 0 && n != dn) || (method == 8 && n < 2) || nl == 0 ||
+            c->size - pos - 30 < nl + xl || n > c->size - pos - 30 - nl - xl || z->ne >= ZL_MAX) goto bad;
+        if (z->ne == cap) {
+            zlent *q = realloc(z->e, (cap = cap ? cap * 2 : 32) * sizeof *q);
+            if (!q) goto bad;
+            z->e = q;
+        }
+        if (z->names_n + nl > ncap) {
+            size_t nc = ncap ? ncap * 2 : 4096;
+            while (nc < z->names_n + nl) nc *= 2;
+            unsigned char *q = realloc(z->names, nc);
+            if (!q) goto bad;
+            z->names = q;
+            ncap = nc;
+        }
+        if (c->read(c->ctx, pos + 30, z->names + z->names_n, (size_t)nl) != VG_OK) goto bad;
+        zlent *e = &z->e[z->ne++];
+        e->hdr = pos;
+        e->at = pos + 30 + nl + xl;
+        e->n = n;
+        e->dn = dn;
+        e->deflated = method == 8;
+        e->dir = dn == 0 && z->names[z->names_n + nl - 1] == '/';
+        e->name = (uint32_t)z->names_n;
+        e->name_n = (uint32_t)nl;
+        z->names_n += nl;
+        pos = e->at + n;
+    }
+    if (z->ne) return 1;
+bad:
+    ziploc_free(z);
+    return 0;
+}
+
+static int ziploc_open(const vg_reader *c, ziploc *z)
+{
+    unsigned char hd[ZL_SCAN + 3];
+    memset(z, 0, sizeof *z);
+    if (c->size < 30) return 0;
+    const size_t hn = c->size < sizeof hd ? (size_t)c->size : sizeof hd;
+    if (c->read(c->ctx, 0, hd, hn) != VG_OK) return 0;
+    for (size_t h = 0; h < ZL_SCAN && h + 4 <= hn; ++h)
+        if (hd[h] == 'P' && hd[h + 1] == 'K' && hd[h + 2] == 3 && hd[h + 3] == 4 && ziploc_walk(c, h, z)) return 1;
+    return 0;
+}
+
+static int ziploc_recognise(const vg_reader *c) { ziploc z; int ok = ziploc_open(c, &z); ziploc_free(&z); return ok; }
+
+static int ziploc_list(const vg_reader *c, vg_member_fn fn, void *user, char *err, size_t errlen)
+{
+    ziploc z;
+    if (!ziploc_open(c, &z)) { sr_seterr(err, errlen, "ziploc: not a head and zip local entries to the end (no central directory)"); return VG_ERR; }
+    sr_list *l = sr_list_new();
+    int rc = VG_ERR;
+    uint64_t at = 0;
+    if (!l) { sr_seterr(err, errlen, "ziploc: out of memory"); goto done; }
+    for (size_t i = 0; i < z.ne; ++i) {
+        const zlent *e = &z.e[i];
+        if (e->dir) continue;
+        if (sr_list_add(l, z.names + e->name, e->name_n, at, e->dn, err, errlen) != VG_OK) goto done;
+        at += e->dn;
+    }
+    rc = sr_list_emit(l, fn, user, err, errlen);
+done:
+    sr_list_free(l);
+    ziploc_free(&z);
+    return rc;
+}
+
+static int ziploc_decode(const vg_reader *c, vg_writer *content, vg_writer *record, char *err, size_t errlen)
+{
+    ziploc z;
+    if (!ziploc_open(c, &z)) { sr_seterr(err, errlen, "ziploc: not a head and zip local entries to the end (no central directory)"); return VG_ERR; }
+    int rc = VG_ERR;
+    uint64_t nst = 0;
+    dstats x = { vgz_search_new(), 0, 0 };
+    sr_build *b = sr_build_new(&SP_ZIPLOC, content, record, NULL, 0, err, errlen);
+    if (!b || !x.zs) { if (b) sr_seterr(err, errlen, "ziploc: out of memory"); goto done; }
+    uint64_t pos = 0;
+    for (size_t i = 0; i < z.ne; ++i) {
+        const zlent *e = &z.e[i];
+        if (e->dir) continue;
+        if (sr_raw(b, c, pos, e->at - pos, err, errlen) != VG_OK) goto done;
+        if (!e->deflated) {
+            if (sr_stored(b, c, e->at, e->n, err, errlen) != VG_OK) goto done;
+            ++nst;
+        } else if (put_stream(b, &x, c, e->at, e->n, 0, e->dn, err, errlen) != VG_OK) goto done;
+        pos = e->at + e->n;
+    }
+    if (sr_raw(b, c, pos, c->size - pos, err, errlen) != VG_OK) goto done;
+    rc = sr_finish(b, c->size, err, errlen);
+    if (rc == VG_OK)
+        sr_seterr(err, errlen, "ziploc: a %llu-byte head, %zu entries, %llu stored, %llu deflated made again, %llu kept", (unsigned long long)z.head,
+                  z.ne, (unsigned long long)nst, (unsigned long long)x.made, (unsigned long long)x.kept);
+done:
+    sr_build_free(b);
+    if (x.zs) vgz_search_free(x.zs);
+    ziploc_free(&z);
+    return rc;
+}
+
+/* ---- RZIP (arc-small3) ------------------------------------------------------------------------------------------- */
+
+#define RZ_MAX_CHUNKS (1u << 20)
+
+typedef struct rzip { uint64_t total, chunk; uint64_t *at; uint32_t *n; size_t ne; } rzip;
+
+static void rzip_free(rzip *z) { free(z->at); free(z->n); memset(z, 0, sizeof *z); }
+
+static int rzip_open(const vg_reader *c, rzip *z)
+{
+    memset(z, 0, sizeof *z);
+    unsigned char h[20];
+    if (c->size < 20 || c->read(c->ctx, 0, h, 20) != VG_OK || memcmp(h, "#RZIPv\x01#", 8) != 0) return 0;
+    z->chunk = rd32(h + 8);
+    z->total = (uint64_t)rd32(h + 12) | (uint64_t)rd32(h + 16) << 32;
+    if (z->chunk == 0 || z->chunk > SR_MAX_SEG) return 0;
+    const uint64_t want = z->total / z->chunk + (z->total % z->chunk != 0);
+    if (want > RZ_MAX_CHUNKS) return 0;   /* (the walk below wants exactly that many chunks) */
+    z->at = malloc((want ? want : 1) * sizeof *z->at);
+    z->n = malloc((want ? want : 1) * sizeof *z->n);
+    if (!z->at || !z->n) goto bad;
+    uint64_t pos = 20;
+    while (pos < c->size) {
+        unsigned char b[4];
+        if (z->ne >= want || c->size - pos < 4 + 2 || c->read(c->ctx, pos, b, 4) != VG_OK) goto bad;
+        const uint64_t n = rd32(b);
+        if (n < 2 || n > c->size - pos - 4) goto bad;
+        z->at[z->ne] = pos + 4;
+        z->n[z->ne++] = (uint32_t)n;
+        pos += 4 + n;
+    }
+    if (z->ne != want) goto bad;
+    return 1;
+bad:
+    rzip_free(z);
+    return 0;
+}
+
+/* chunk i's decoded size: the chunk size, the last one what is left of the total */
+static uint64_t rzip_dn(const rzip *z, size_t i) { return i + 1 < z->ne ? z->chunk : z->total - z->chunk * (z->ne - 1); }
+
+static int rzip_recognise(const vg_reader *c) { rzip z; int ok = rzip_open(c, &z); rzip_free(&z); return ok; }
+
+static int rzip_list(const vg_reader *c, vg_member_fn fn, void *user, char *err, size_t errlen)
+{
+    rzip z;
+    if (!rzip_open(c, &z)) { sr_seterr(err, errlen, "rzip: not a RetroArch \"#RZIPv\\x01#\" file (sized zlib chunks to the end)"); return VG_ERR; }
+    sr_list *l = sr_list_new();
+    int rc = VG_ERR;
+    if (!l) sr_seterr(err, errlen, "rzip: out of memory");
+    else if (sr_list_add(l, (const unsigned char *)"data", 4, 0, z.total, err, errlen) == VG_OK) rc = sr_list_emit(l, fn, user, err, errlen);
+    sr_list_free(l);
+    rzip_free(&z);
+    return rc;
+}
+
+static int rzip_decode(const vg_reader *c, vg_writer *content, vg_writer *record, char *err, size_t errlen)
+{
+    rzip z;
+    if (!rzip_open(c, &z)) { sr_seterr(err, errlen, "rzip: not a RetroArch \"#RZIPv\\x01#\" file (sized zlib chunks to the end)"); return VG_ERR; }
+    int rc = VG_ERR;
+    dstats x = { vgz_search_new(), 0, 0 };
+    sr_build *b = sr_build_new(&SP_RZIP, content, record, NULL, 0, err, errlen);
+    if (!b || !x.zs) { if (b) sr_seterr(err, errlen, "rzip: out of memory"); goto done; }
+    uint64_t pos = 0;
+    for (size_t i = 0; i < z.ne; ++i) {
+        if (sr_raw(b, c, pos, z.at[i] - pos, err, errlen) != VG_OK) goto done;
+        if (put_stream(b, &x, c, z.at[i], z.n[i], 1, rzip_dn(&z, i), err, errlen) != VG_OK) goto done;
+        pos = z.at[i] + z.n[i];
+    }
+    rc = sr_finish(b, c->size, err, errlen);
+    if (rc == VG_OK)
+        sr_seterr(err, errlen, "rzip: %zu chunks of %llu bytes, %llu made again, %llu kept", z.ne, (unsigned long long)z.chunk,
+                  (unsigned long long)x.made, (unsigned long long)x.kept);
+done:
+    sr_build_free(b);
+    if (x.zs) vgz_search_free(x.zs);
+    rzip_free(&z);
+    return rc;
+}
+
 /* ---- the encoders (segrec's) ------------------------------------------------------------------------------------- */
 
 #define ENC_FNS(pfx, SP)                                                                                                       \
@@ -489,6 +900,9 @@ done:
 ENC_FNS(wrap, SP_WRAP)
 ENC_FNS(sav, SP_SAV)
 ENC_FNS(lod, SP_LOD)
+ENC_FNS(sovl, SP_SOVL)
+ENC_FNS(ziploc, SP_ZIPLOC)
+ENC_FNS(rzip, SP_RZIP)
 
 /* ---- arc-identify (12-21) ---- */
 const vg_plugin vg_plugin_zlibwrap = {
@@ -509,5 +923,27 @@ const vg_plugin vg_plugin_h3lod = {
     VG_PLUGIN_ABI, "H3LOD", 1,
     "Heroes of Might and Magic III .lod archive (\"LOD\\0\"): its files, stored or zlib",
     lod_recognise, lod_list, lod_decode, lod_encoded_size, lod_encoder_open, lod_encode, lod_encoder_close,
+    0, NULL, NULL, NULL, NULL   /* no side inputs */
+};
+
+/* ---- arc-small3 (12-22) ---- */
+const vg_plugin vg_plugin_sovl = {
+    VG_PLUGIN_ABI, "SOVL", 1,
+    "a StarForce protection program with a \"SOVL\" overlay (Vivisector's viviprot.exe): the program and its zlib resources by name",
+    sovl_recognise, sovl_list, sovl_decode, sovl_encoded_size, sovl_encoder_open, sovl_encode, sovl_encoder_close,
+    0, NULL, NULL, NULL, NULL   /* no side inputs */
+};
+
+const vg_plugin vg_plugin_ziploc = {
+    VG_PLUGIN_ABI, "ZIPLOC", 1,
+    "a head, then zip local entries back to back to the end with no central directory (Dwango's DW203.001: \"CP2\"): its files, stored or deflated",
+    ziploc_recognise, ziploc_list, ziploc_decode, ziploc_encoded_size, ziploc_encoder_open, ziploc_encode, ziploc_encoder_close,
+    0, NULL, NULL, NULL, NULL   /* no side inputs */
+};
+
+const vg_plugin vg_plugin_rzip = {
+    VG_PLUGIN_ABI, "RZIP", 1,
+    "RetroArch's chunked zlib files (\"#RZIPv\\x01#\": its bitmap fonts, saves and states): the decoded bytes",
+    rzip_recognise, rzip_list, rzip_decode, rzip_encoded_size, rzip_encoder_open, rzip_encode, rzip_encoder_close,
     0, NULL, NULL, NULL, NULL   /* no side inputs */
 };

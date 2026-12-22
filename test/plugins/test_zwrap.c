@@ -4,7 +4,8 @@
  * unit), and what it must refuse (bytes after the stream, a wrong Adler-32, no stream within 4096 bytes); IESAV's entries
  * (and a stated size that the stream does not make, entries that do not reach the end); H3LOD's stored and zlib files out
  * of offset order after a gap (and overlapping files, a stated size not made, a file inside the directory). Hostile
- * containers and records (ppc.h). Then real files given on the command line, each to the plugin that recognises it. */
+ * containers and records (ppc.h). SOVL (arc-small3): a program, four resources (x86, x64, any processor and another key;
+ * a stored-block stream the zlib family does not make), gaps, and what it refuses. Then real files given on the command line, each to the plugin that recognises it. */
 #include <zlib.h>
 
 #include "ppc.h"
@@ -263,6 +264,277 @@ static void case_lod(void)
     free(s.p);
 }
 
+/* ---- SOVL (arc-small3) ---- */
+
+typedef struct sres { const char *name; uint32_t key; const unsigned char *d; size_t n; int level; } sres;   /* level -1: stored blocks */
+
+/* a program (stub bytes), then the resources' streams (gap bytes after each), the directory, the trailer. bad: 1 the
+ * second stream moved back 4 bytes (overlapping), 2 the trailer's version 2, 3 a leaf's first word 2, 4 the directory's
+ * decoded size one more than it is, 5 a name with a NUL */
+static ptest_buf make_sovl(const sres *r, int nr, size_t stub, size_t gap, int bad)
+{
+    ptest_buf a = { 0 }, ov = { 0 }, dir = { 0 };
+    wbytes(&a, "MZ", 2);
+    for (size_t i = 2; i < stub; ++i) w8(&a, (unsigned)(i * 7));
+    uint32_t at[16], cs[16];
+    for (int i = 0; i < nr; ++i) {
+        at[i] = (uint32_t)ov.n;
+        if (r[i].level < 0) stored_zlib(&ov, r[i].d, r[i].n);
+        else deflate_to(&ov, r[i].d, r[i].n, r[i].level, 1);
+        cs[i] = (uint32_t)(ov.n - at[i]);
+        for (size_t k = 0; k < gap; ++k) w8(&ov, 0xA5);
+    }
+    if (bad == 1 && nr > 1) at[1] -= 4;
+    /* the directory: one name per resource (a real one groups keys under a name: two here share "Drv") */
+    const uint32_t n = (uint32_t)nr, names_at = 4 + 8 * n, nodes_at = names_at + 64 * n, leaves_at = nodes_at + 12 * n;
+    w32(&dir, n);
+    for (uint32_t i = 0; i < n; ++i) { w32(&dir, names_at + 64 * i); w32(&dir, nodes_at + 12 * i); }
+    for (uint32_t i = 0; i < n; ++i) {
+        size_t l = strlen(r[i].name);
+        w16(&dir, (unsigned)l);
+        for (size_t k = 0; k < l; ++k) w16(&dir, bad == 5 && k == 1 ? 0 : (unsigned char)r[i].name[k]);
+        for (size_t k = 2 + 2 * l; k < 64; ++k) w8(&dir, 0);
+    }
+    for (uint32_t i = 0; i < n; ++i) { w32(&dir, 1); w32(&dir, r[i].key); w32(&dir, leaves_at + 20 * i); }
+    for (uint32_t i = 0; i < n; ++i) { w32(&dir, bad == 3 && i == 0 ? 2 : 1); w32(&dir, 0x7FFFFFFF); w32(&dir, at[i]); w32(&dir, (uint32_t)r[i].n); w32(&dir, cs[i]); }
+    const size_t dstart = ov.n;
+    deflate_to(&ov, dir.p, dir.n, 9, 1);
+    const uint32_t dcs = (uint32_t)(ov.n - dstart);
+    w32(&ov, (uint32_t)ov.n + 20); w32(&ov, dcs); w32(&ov, (uint32_t)dir.n + (bad == 4)); w32(&ov, bad == 2 ? 2 : 1); wbytes(&ov, "SOVL", 4);
+    wbytes(&a, ov.p, ov.n);
+    free(ov.p); free(dir.p);
+    return a;
+}
+
+static void case_sovl(void)
+{
+    P = vg_plugin_find("SOVL", 1);
+    CHECK(P && !P->nsides && P->decode);
+    sres r[] = {
+        { "KernelCode", 0, TEXT, 60000, 9 },
+        { "KernelCode", 9, TEXT + 500, 50000, 6 },
+        { "Strings.msg", 0x7FFFFFFF, RAND, 3000, -1 },
+        { "Drv\xc3\xa9", 5, TEXT + 9, 7000, 1 },   /* (an é: UTF-16 0xC3 0xA9 as two units, made UTF-8 again) */
+    };
+    ptest_buf a = make_sovl(r, 4, 3000, 3, 0);
+    ptest_mem m;
+    vg_reader rd = ptest_reader(&m, a.p, a.n);
+    CHECK(P->recognise(&rd));
+    listing l;
+    char err[256], stats[256] = "";
+    CHECK(do_list(a.p, a.n, &l, err) == VG_OK && l.order_ok && l.parents_ok);
+    ptest_buf c, rec;
+    CHECK(round_trip("sovl", a.p, a.n, &c, &rec, 60, stats));
+    if (!strstr(stats, "a 3000-byte program, 4 streams, 4 made again, 0 kept")) { CHECK(0); fprintf(stderr, "  %s\n", stats); }
+    check_member(&l, &c, "x86/KernelCode", TEXT, 60000);
+    check_member(&l, &c, "x64/KernelCode", TEXT + 500, 50000);
+    check_member(&l, &c, "Strings.msg", RAND, 3000);
+    check_member(&l, &c, "5/Drv\xc3\x83\xc2\xa9", TEXT + 9, 7000);
+    check_member(&l, &c, "stub.exe", a.p, 3000);
+    CHECK(l.n == 8);   /* (and the folders 5, x64, x86) */
+    free_listing(&l);
+    free(c.p); free(rec.p);
+    fuzz_archive("sovl", a.p, a.n, 90);
+    fuzz_record("sovl", a.p, a.n, 200);
+    free(a.p);
+    /* overlapping streams, another version, a leaf of another kind, a NUL in a name: not this format */
+    for (int bad = 1; bad <= 5; ++bad) {
+        if (bad == 4) continue;
+        ptest_buf b = make_sovl(r, 4, 3000, 3, bad);
+        rd = ptest_reader(&m, b.p, b.n);
+        CHECK(!P->recognise(&rd));
+        CHECK(do_list(b.p, b.n, &l, err) == VG_ERR);
+        free_listing(&l);
+        free(b.p);
+    }
+    /* the directory's stated size not what it inflates to: not this format */
+    ptest_buf d = make_sovl(r, 4, 3000, 0, 4);
+    rd = ptest_reader(&m, d.p, d.n);
+    CHECK(!P->recognise(&rd));
+    free(d.p);
+    /* a leaf's stated decoded size wrong: listed, but refused by decode (the stream does not make it) */
+    ptest_buf e = make_sovl(r, 2, 100, 0, 0);
+    rd = ptest_reader(&m, e.p, e.n);
+    CHECK(P->recognise(&rd));
+    /* no "MZ": not this format */
+    e.p[0] = 'X';
+    rd = ptest_reader(&m, e.p, e.n);
+    CHECK(!P->recognise(&rd));
+    free(e.p);
+}
+
+/* ---- ZIPLOC (arc-small3) ---- */
+
+typedef struct zf { const char *name; const unsigned char *d; size_t n; int level; } zf;   /* level -2: stored; -1: stored blocks (zlib does not make) */
+
+/* "CP2" and 5 bytes, then local entries; flags: the flag word of entry 1; lie: entry 0's decoded size one more */
+static ptest_buf make_ziploc(const zf *f, int nf, unsigned flags, int lie)
+{
+    ptest_buf a = { 0 };
+    wbytes(&a, "CP2\xca\x9f\x06\x00\x01", 8);
+    for (int i = 0; i < nf; ++i) {
+        ptest_buf d = { 0 };
+        if (f[i].level == -2) wbytes(&d, f[i].d, f[i].n);
+        else if (f[i].level == -1) {   /* raw stored blocks of 700 bytes */
+            for (size_t at = 0; at < f[i].n || at == 0; at += 700) {
+                size_t k = f[i].n - at < 700 ? f[i].n - at : 700;
+                w8(&d, at + k >= f[i].n ? 1 : 0); w16(&d, (unsigned)k); w16(&d, (unsigned)(~k & 0xFFFF)); wbytes(&d, f[i].d + at, k);
+                if (at + k >= f[i].n) break;
+            }
+        } else deflate_to(&d, f[i].d, f[i].n, f[i].level, 0);
+        w32(&a, 0x04034B50); w16(&a, 20); w16(&a, i == 1 ? flags : 2); w16(&a, f[i].level == -2 ? 0 : 8); w16(&a, 0x7678); w16(&a, 0x204E);
+        w32(&a, (uint32_t)crc32(0, f[i].d, (uInt)f[i].n)); w32(&a, (uint32_t)d.n); w32(&a, (uint32_t)f[i].n + (uint32_t)(i == 0 && lie));
+        w16(&a, (unsigned)strlen(f[i].name)); w16(&a, i == 2 ? 4 : 0);
+        wbytes(&a, f[i].name, strlen(f[i].name));
+        if (i == 2) w32(&a, 0xDEADBEEF);   /* (an extra field: kept) */
+        wbytes(&a, d.p, d.n);
+        free(d.p);
+    }
+    return a;
+}
+
+static void case_ziploc(void)
+{
+    P = vg_plugin_find("ZIPLOC", 1);
+    CHECK(P && !P->nsides && P->decode);
+    zf f[] = {
+        { "DAPI203.EXE", TEXT, 12059, 9 },
+        { "DWANGO.DOC", TEXT + 40, 18633, 6 },
+        { "STORED.TXT", RAND, 2000, -2 },
+        { "SUB/", TEXT, 0, -2 },
+        { "SUB/BLOCKS.BIN", RAND + 100, 3000, -1 },
+        { "EMPTY.TXT", TEXT, 0, 9 },
+    };
+    ptest_buf a = make_ziploc(f, 6, 2, 0);
+    ptest_mem m;
+    vg_reader rd = ptest_reader(&m, a.p, a.n);
+    CHECK(P->recognise(&rd));
+    listing l;
+    char err[256], stats[256] = "";
+    CHECK(do_list(a.p, a.n, &l, err) == VG_OK && l.order_ok && l.parents_ok && l.n == 6);   /* (5 files and the folder SUB) */
+    ptest_buf c, rec;
+    CHECK(round_trip("ziploc", a.p, a.n, &c, &rec, 60, stats));
+    if (!strstr(stats, "8-byte head, 6 entries, 1 stored, 4 deflated made again, 0 kept")) { CHECK(0); fprintf(stderr, "  %s\n", stats); }
+    for (int i = 0; i < 6; ++i) if (i != 3 && f[i].level != -2) check_member(&l, &c, f[i].name, f[i].d, f[i].n);
+    const lmember *s = find_member(&l, "STORED.TXT");
+    CHECK(s && s->size == 2000 && memcmp(c.p + s->at, RAND, 2000) == 0);
+    free_listing(&l);
+    free(c.p); free(rec.p);
+    fuzz_archive("ziploc", a.p, a.n, 90);
+    fuzz_record("ziploc", a.p, a.n, 200);
+    /* a central directory after the entries (an end record): the ZIP plugin's, not this one's */
+    ptest_buf z = { 0 };
+    wbytes(&z, a.p, a.n);
+    w32(&z, 0x06054B50); for (int i = 0; i < 18; ++i) w8(&z, 0);
+    rd = ptest_reader(&m, z.p, z.n);
+    CHECK(!P->recognise(&rd));
+    free(z.p);
+    /* the entries cut short of the end: not this format */
+    rd = ptest_reader(&m, a.p, a.n - 1);
+    CHECK(!P->recognise(&rd));
+    free(a.p);
+    /* a data descriptor (bit 3), encryption (bit 0, bit 6): not this format */
+    const unsigned bad[] = { 2 | 8, 1, 0x40 };
+    for (int k = 0; k < 3; ++k) {
+        ptest_buf b = make_ziploc(f, 6, bad[k], 0);
+        rd = ptest_reader(&m, b.p, b.n);
+        CHECK(!P->recognise(&rd));
+        free(b.p);
+    }
+    /* a stored entry whose two sizes differ: not this format */
+    zf g[] = { { "A.TXT", TEXT, 100, 9 }, { "B.TXT", RAND, 50, -2 } };
+    ptest_buf b = make_ziploc(g, 2, 2, 0);
+    b.p[8 + 30 + 5 + (g32(b.p + 8 + 18)) + 22] ^= 1;   /* (B.TXT's decoded size) */
+    rd = ptest_reader(&m, b.p, b.n);
+    CHECK(!P->recognise(&rd));
+    free(b.p);
+    /* a deflated entry's stated size not what it inflates to: listed, refused by decode */
+    ptest_buf e = make_ziploc(g, 2, 2, 1);
+    rd = ptest_reader(&m, e.p, e.n);
+    CHECK(P->recognise(&rd));
+    ptest_buf c2, r2;
+    CHECK(do_decode(e.p, e.n, &c2, &r2, err) == VG_ERR && strstr(err, "101"));
+    free(c2.p); free(r2.p);
+    free(e.p);
+    /* no head at all (the entries from 0) is this format too */
+    ptest_buf h = make_ziploc(g, 2, 2, 0);
+    rd = ptest_reader(&m, h.p + 8, h.n - 8);
+    CHECK(P->recognise(&rd));
+    free(h.p);
+}
+
+/* ---- RZIP (arc-small3) ---- */
+
+/* "#RZIPv\x01#", chunk size cs, total n, then the chunks (level per chunk; stored_last: the last chunk as stored blocks) */
+static ptest_buf make_rzip(const unsigned char *d, size_t n, uint32_t cs, int stored_last)
+{
+    ptest_buf a = { 0 };
+    wbytes(&a, "#RZIPv\x01#", 8); w32(&a, cs); w32(&a, (uint32_t)n); w32(&a, (uint32_t)((uint64_t)n >> 32));
+    for (size_t at = 0, k = 0; at < n; at += cs, ++k) {
+        const size_t m = n - at < cs ? n - at : cs;
+        ptest_buf z = { 0 };
+        if (stored_last && at + m >= n) stored_zlib(&z, d + at, m);
+        else deflate_to(&z, d + at, m, (int)(k % 3) * 4 + 1, 1);
+        w32(&a, (uint32_t)z.n); wbytes(&a, z.p, z.n);
+        free(z.p);
+    }
+    return a;
+}
+
+static void case_rzip(void)
+{
+    P = vg_plugin_find("RZIP", 1);
+    CHECK(P && !P->nsides && P->decode);
+    ptest_buf a = make_rzip(TEXT, 70000, 16384, 1);
+    ptest_mem m;
+    vg_reader rd = ptest_reader(&m, a.p, a.n);
+    CHECK(P->recognise(&rd));
+    listing l;
+    char err[256], stats[256] = "";
+    CHECK(do_list(a.p, a.n, &l, err) == VG_OK && l.n == 1);
+    ptest_buf c, rec;
+    CHECK(round_trip("rzip", a.p, a.n, &c, &rec, 60, stats));
+    if (!strstr(stats, "5 chunks of 16384 bytes, 5 made again, 0 kept")) { CHECK(0); fprintf(stderr, "  %s\n", stats); }
+    check_member(&l, &c, "data", TEXT, 70000);
+    free_listing(&l);
+    free(c.p); free(rec.p);
+    fuzz_archive("rzip", a.p, a.n, 90);
+    fuzz_record("rzip", a.p, a.n, 200);
+    /* a chunk short (the total one more than the chunks hold: a sixth chunk wanted), bytes after the last chunk, another
+     * version: not this format */
+    p32(a.p + 12, 70000 + 16384);
+    rd = ptest_reader(&m, a.p, a.n);
+    CHECK(!P->recognise(&rd));
+    p32(a.p + 12, 70000);
+    ptest_buf b = { 0 };
+    wbytes(&b, a.p, a.n); w32(&b, 0);
+    rd = ptest_reader(&m, b.p, b.n);
+    CHECK(!P->recognise(&rd));
+    free(b.p);
+    a.p[6] = 2;
+    rd = ptest_reader(&m, a.p, a.n);
+    CHECK(!P->recognise(&rd));
+    a.p[6] = 1;
+    p32(a.p + 16, 1);                                 /* (a total of 2^32 more: the chunks are too few) */
+    rd = ptest_reader(&m, a.p, a.n);
+    CHECK(!P->recognise(&rd));
+    p32(a.p + 16, 0);
+    /* a total one byte less than the chunks make: listed, refused by decode (the last chunk does not decode to its size) */
+    p32(a.p + 12, 69999);
+    rd = ptest_reader(&m, a.p, a.n);
+    CHECK(P->recognise(&rd));
+    ptest_buf c2, r2;
+    CHECK(do_decode(a.p, a.n, &c2, &r2, err) == VG_ERR);
+    free(c2.p); free(r2.p);
+    free(a.p);
+    /* nothing at all: the 20-byte head alone */
+    ptest_buf e = make_rzip(TEXT, 0, 4096, 0);
+    CHECK(e.n == 20);
+    rd = ptest_reader(&m, e.p, e.n);
+    CHECK(P->recognise(&rd));
+    free(e.p);
+}
+
 int main(int argc, char **argv)
 {
     make_sources();
@@ -272,14 +544,20 @@ int main(int argc, char **argv)
     case_sav();
     fprintf(stderr, "H3LOD\n");
     case_lod();
-    static const char *const names[] = { "IESAV", "H3LOD", "ZLIBWRAP" };
+    fprintf(stderr, "SOVL\n");
+    case_sovl();
+    fprintf(stderr, "ZIPLOC\n");
+    case_ziploc();
+    fprintf(stderr, "RZIP\n");
+    case_rzip();
+    static const char *const names[] = { "IESAV", "H3LOD", "SOVL", "ZIPLOC", "RZIP", "ZLIBWRAP" };
     for (int i = 1; i < argc; ++i) {
         size_t n;
         unsigned char *d = ptest_slurp(argv[i], &n);
         ptest_mem m;
         vg_reader r = ptest_reader(&m, d, n);
         P = NULL;
-        for (int k = 0; k < 3 && !P; ++k) {
+        for (int k = 0; k < 6 && !P; ++k) {
             const vg_plugin *q = vg_plugin_find(names[k], 1);
             if (q && q->recognise(&r)) P = q;
         }
