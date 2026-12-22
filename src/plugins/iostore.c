@@ -454,7 +454,7 @@ static int plan2_make(const vg_reader *c, const vg_reader *side, plan2 *Q, char 
     if (dir_names(T, Q->byc, err, errlen) != VG_OK) goto fail;
     /* which method index is Oodle */
     const uint32_t mlen = le32(T->t + 40);
-    const unsigned char *names = T->blocks + 12ull * T->nblocks;
+    const unsigned char *mnames = T->blocks + 12ull * T->nblocks;
     for (uint32_t b = 0; b < T->nblocks; ++b) {
         const unsigned char *e = T->blocks + 12ull * b;
         blk2 *x = &Q->b[b];
@@ -462,7 +462,7 @@ static int plan2_make(const vg_reader *c, const vg_reader *side, plan2 *Q, char 
         if (x->at > c->size || x->cs > c->size - x->at) { seterr(err, errlen, WHO ": block %u lies outside the .ucas", b); goto fail; }
         if (x->method > (int)T->nmethods) { seterr(err, errlen, WHO ": block %u names compression method %d of %u", b, x->method, T->nmethods); goto fail; }
         if (x->method) {
-            const unsigned char *nm = names + (uint64_t)mlen * (unsigned)(x->method - 1);
+            const unsigned char *nm = mnames + (uint64_t)mlen * (unsigned)(x->method - 1);
             x->oodle = mlen >= 5 && !memcmp(nm, "Oodle", 5) && (mlen == 5 || nm[5] == 0);
         }
     }
