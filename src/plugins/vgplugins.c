@@ -191,7 +191,6 @@ extern const vg_plugin vg_plugin_sdpa;
 extern const vg_plugin vg_plugin_forgedb;
 /* (end arc-identify) */
 /* arc-safedisc */
-extern const vg_plugin vg_plugin_safedisc;
 /* (end arc-safedisc) */
 /* arc-installers */
 extern const vg_plugin vg_plugin_gmexe;
@@ -289,7 +288,6 @@ extern const vg_plugin vg_plugin_dwarfs2;
 extern const vg_plugin vg_plugin_cab7;
 extern const vg_plugin vg_plugin_pecab;
 extern const vg_plugin vg_plugin_starkit;
-extern const vg_plugin vg_plugin_neolite;
 /* (end arc-installers2) */
 /* arc-small2-c */
 extern const vg_plugin vg_plugin_dunilv;
@@ -328,7 +326,6 @@ extern const vg_plugin vg_plugin_uechunk5;
 extern const vg_plugin vg_plugin_eatpk3;
 /* (end arc-classic-c) */
 /* arc-installers2-b */
-extern const vg_plugin vg_plugin_neolite2;
 extern const vg_plugin vg_plugin_vise;
 extern const vg_plugin vg_plugin_isioux;
 extern const vg_plugin vg_plugin_wise2;
@@ -352,15 +349,12 @@ extern const vg_plugin vg_plugin_aoecpn;
 /* arc-installers3 */
 extern const vg_plugin vg_plugin_nsis;
 extern const vg_plugin vg_plugin_qcow2;
-extern const vg_plugin vg_plugin_upx;
-extern const vg_plugin vg_plugin_neolite3;
 /* (end arc-installers3) */
 /* arc-codecs2-b */
 extern const vg_plugin vg_plugin_zfs3;
 extern const vg_plugin vg_plugin_winhelp2;
 /* (end arc-codecs2-b) */
 /* arc-small3-b */
-extern const vg_plugin vg_plugin_lzexe;
 extern const vg_plugin vg_plugin_mw2pack;
 extern const vg_plugin vg_plugin_deschog;
 extern const vg_plugin vg_plugin_mjz;
@@ -371,7 +365,6 @@ extern const vg_plugin vg_plugin_lhsad;
 /* (end arc-small3-b) */
 /* arc-installers4 */
 extern const vg_plugin vg_plugin_fatx;
-extern const vg_plugin vg_plugin_petite;
 /* (end arc-installers4) */
 /* arc-rar */
 extern const vg_plugin vg_plugin_rar;
@@ -382,7 +375,6 @@ extern const vg_plugin vg_plugin_rar3;
 extern const vg_plugin vg_plugin_fead;
 /* (end arc-installers5) */
 /* arc-small3-c */
-extern const vg_plugin vg_plugin_pklite;
 extern const vg_plugin vg_plugin_ps3qrc;
 extern const vg_plugin vg_plugin_sawyer;
 /* (end arc-small3-c) */
@@ -684,7 +676,6 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_forgedb,
     /* (end arc-identify) */
     /* arc-safedisc */
-    &vg_plugin_safedisc,
     /* (end arc-safedisc) */
     /* arc-installers */
     &vg_plugin_gmexe,
@@ -782,7 +773,6 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_cab7,
     &vg_plugin_pecab,
     &vg_plugin_starkit,
-    &vg_plugin_neolite,
     /* (end arc-installers2) */
     /* arc-small2-c */
     &vg_plugin_dunilv,
@@ -821,7 +811,6 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_eatpk3,
     /* (end arc-classic-c) */
     /* arc-installers2-b */
-    &vg_plugin_neolite2,
     &vg_plugin_vise,
     &vg_plugin_isioux,
     &vg_plugin_wise2,
@@ -845,15 +834,12 @@ const vg_plugin *const vg_plugins[] = {
     /* arc-installers3 */
     &vg_plugin_nsis,
     &vg_plugin_qcow2,
-    &vg_plugin_upx,
-    &vg_plugin_neolite3,
     /* (end arc-installers3) */
     /* arc-codecs2-b */
     &vg_plugin_zfs3,
     &vg_plugin_winhelp2,
     /* (end arc-codecs2-b) */
     /* arc-small3-b */
-    &vg_plugin_lzexe,
     &vg_plugin_mw2pack,
     &vg_plugin_deschog,
     &vg_plugin_mjz,
@@ -864,7 +850,6 @@ const vg_plugin *const vg_plugins[] = {
     /* (end arc-small3-b) */
     /* arc-installers4 */
     &vg_plugin_fatx,
-    &vg_plugin_petite,
     /* (end arc-installers4) */
     /* arc-rar */
     &vg_plugin_rar,
@@ -875,7 +860,6 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_fead,
     /* (end arc-installers5) */
     /* arc-small3-c */
-    &vg_plugin_pklite,
     &vg_plugin_ps3qrc,
     &vg_plugin_sawyer,
     /* (end arc-small3-c) */

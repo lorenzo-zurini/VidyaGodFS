@@ -1,4 +1,4 @@
-/* test_d64.c - the codec modules d64.c (Deflate64 as bytes + token record) and nlz.c (NeoLite 2's block LZ as bytes +
+/* test_d64.c - the codec modules d64.c (Deflate64 as bytes + token record) (
  * ops). Deflate64 streams are written here (pd64.h): a stored block with padding bits that are not zero, fixed blocks
  * with literals, a match reaching 49,000 back (distance code 31), length code 285 with its 16 extra bits (length 3 + 40,000
  * and a short length sent the long way), a dynamic block declaring 32 distance codes with 16/17/18 runs, final padding
@@ -10,7 +10,6 @@
  * Random damage never crashes either module. */
 #include "pd64.h"
 #include "../../src/plugins/d64.h"
-#include "../../src/plugins/nlz.h"
 
 #include <zlib.h>
 
@@ -106,97 +105,9 @@ static void case_d64(void)
     free(t); free(s.p); free(d); free(r);
 }
 
-/* ---- NeoLite LZ ---------------------------------------------------------------------------------------------------- */
-
-static void case_nlz(void)
-{
-    unsigned char *src = ps_bytes(40000, 0), *want = malloc(40000);
-    ptest_buf b = { 0 };
-    pnlz *z = calloc(1, sizeof *z); z->b = &b;
-    size_t o = 0;
-#define LIT(n) do { pn_lits(z, src + o, (n)); memcpy(want + o, src + o, (n)); o += (n); } while (0)
-#define MATCH(p, n) do { for (unsigned k_ = 0; k_ < (n); ++k_) want[o + k_] = want[(p) + k_]; pn_match_done(z, (n)); o += (n); } while (0)
-    size_t nlit = 0;
-#define OP14(n) do { pn_nib(z, 14); pn_nib(z, (n) - 9); LIT(n); nlit += (n); } while (0)
-    OP14(24);                                                       /* op 14 */
-    pn_nib(z, 10); LIT(1); nlit += 1;                               /* op 10 */
-    pn_nib(z, 11); LIT(2); nlit += 2;                               /* op 11 */
-    pn_nib(z, 12); pn_bit(z, 1); LIT(4); nlit += 4;                 /* op 12 with its 4th */
-    pn_nib(z, 13); pn_bit(z, 1); pn_bit(z, 0); LIT(7); nlit += 7;   /* op 13: 5 + 2 */
-    pn_nib(z, 15); pn_bit(z, 1); pn_bit(z, 0); pn_byte(z, 30 - 25); LIT(30); nlit += 30;   /* op 15: 30 literals */
-    pn_nib(z, 0); pn_byte(z, pn_idx(z, 2)); MATCH(2, 3);            /* op 0: 3 bytes from the token at 2 */
-    pn_nib(z, 1); pn_byte(z, pn_idx(z, 5)); MATCH(5, 4);            /* op 1 */
-    pn_nib(z, 2); pn_byte(z, pn_idx(z, 7)); MATCH(7, 5);            /* op 2 */
-    pn_nib(z, 4); pn_nib(z, 1); MATCH(o - 5, 4);                    /* op 4, n = 1: 4 bytes from the latest token */
-    pn_nib(z, 4); pn_nib(z, 0); MATCH(o - 4, 3);                    /* op 4, n = 0 */
-    OP14(24); OP14(16);
-    pn_nib(z, 15); pn_bit(z, 1); pn_bit(z, 0); pn_byte(z, 250 - 25); LIT(250); nlit += 250;
-    unsigned ix = pn_idx(z, 3);
-    CHECK(ix >= 256 && ix < 512);
-    pn_nib(z, 3); pn_byte(z, ix - 256); MATCH(3, 3);                /* op 3: an index past 255 */
-    pn_nib(z, 15); pn_bit(z, 1); pn_bit(z, 0); pn_byte(z, 280 - 25); LIT(280); nlit += 280;
-    ix = pn_idx(z, 4);
-    CHECK(ix >= 512 && ix < 4096);
-    pn_nib(z, 4); pn_nib(z, ix >> 8); pn_byte(z, ix & 255); MATCH(4, 3);   /* op 4, n >= 2: its high part */
-    pn_nib(z, 5); pn_index(z, pn_idx(z, 6), 1); MATCH(6, 4);        /* op 5 */
-    pn_nib(z, 6); pn_index(z, pn_idx(z, 8), 1); MATCH(8, 5);        /* op 6 */
-    pn_nib(z, 7); pn_bit(z, 1); pn_index(z, pn_idx(z, 9), 1); MATCH(9, 6);   /* op 7, wide */
-    pn_nib(z, 7); pn_bit(z, 0); pn_byte(z, pn_idx(z, o - 60)); MATCH(o - 60, 6);   /* op 7, narrow */
-    pn_nib(z, 8); pn_bit(z, 1); pn_bit(z, 0); pn_byte(z, pn_idx(z, o - 70)); MATCH(o - 70, 8);   /* op 8: 8 */
-    pn_nib(z, 10); LIT(1); nlit += 1;
-    pn_nib(z, 9); pn_bit(z, 1); pn_bit(z, 1); pn_bit(z, 0); pn_byte(z, 0); MATCH(o - 1, 12);   /* op 9: a run (distance 1) */
-    pn_nib(z, 15); pn_bit(z, 0); pn_nib(z, 5); pn_bit(z, 0); pn_byte(z, pn_idx(z, o - 100)); MATCH(o - 100, 18);
-    pn_nib(z, 15); pn_bit(z, 1); pn_bit(z, 1); pn_byte(z, 100 - 29); pn_bit(z, 1); pn_index(z, pn_idx(z, 11), 1); MATCH(11, 100);
-#undef OP14
-    pn_end(z);
-    unsigned char *out = malloc(NLZ_MAX_OUT), *ops = malloc(b.n), *again = malloc(b.n + 16);
-    size_t outn, used, opsn, an, du;
-    int ok = nlz_decode(b.p, b.n, out, &outn, &used, ops, &opsn) == 0;
-    CHECK(ok && outn == o && used == b.n && memcmp(out, want, o) == 0);
-    CHECK(ok && opsn == b.n - nlit);   /* the ops: the block without its literals */
-    CHECK(ok && nlz_encode(want, o, ops, opsn, again, b.n + 16, &an, &du) == 0 && an == b.n && du == o && memcmp(again, b.p, b.n) == 0);
-    fprintf(stderr, "NeoLite LZ: %zu bytes -> %zu, ops %zu\n", b.n, o, opsn);
-    /* an index past 4095: its high part sent as 0 and then 16 + the nibble */
-    {
-        ptest_buf q = { 0 }; pnlz *y = calloc(1, sizeof *y); y->b = &q;
-        unsigned char *big = ps_bytes(4300, 1), *w2 = malloc(4400);
-        size_t at = 0;
-        for (int k = 0; k < 15; ++k) { pn_nib(y, 15); pn_bit(y, 1); pn_bit(y, 0); pn_byte(y, 255); pn_lits(y, big + at, 280); at += 280; }
-        memcpy(w2, big, at);
-        unsigned ixb = pn_idx(y, 1);
-        CHECK(ixb >= 4096);
-        pn_nib(y, 5); pn_index(y, ixb, 1); pn_match_done(y, 4); memcpy(w2 + at, w2 + 1, 4); at += 4;
-        pn_end(y);
-        size_t on2, u2, opn2;
-        unsigned char *o2 = malloc(NLZ_MAX_OUT);
-        CHECK(nlz_decode(q.p, q.n, o2, &on2, &u2, NULL, &opn2) == 0 && on2 == at && memcmp(o2, w2, at) == 0);
-        free(o2); free(q.p); free(y); free(big); free(w2);
-    }
-    /* refused: a distance-1 copy by op 0 (a pair copy); a block with no end */
-    {
-        ptest_buf q = { 0 }; pnlz *y = calloc(1, sizeof *y); y->b = &q;
-        pn_nib(y, 10); pn_lits(y, src, 1); pn_nib(y, 0); pn_byte(y, 0); pn_match_done(y, 3); pn_end(y);
-        CHECK(nlz_decode(q.p, q.n, out, &outn, &used, NULL, NULL) != 0);
-        free(q.p); free(y);
-        CHECK(nlz_decode(b.p, b.n - 3, out, &outn, &used, NULL, NULL) != 0);
-    }
-    /* random damage */
-    unsigned char *x = malloc(b.n);
-    for (int k = 0; k < 500; ++k) {
-        memcpy(x, b.p, b.n);
-        for (int f = 0; f < 2; ++f) x[ps_rnd() % b.n] ^= (unsigned char)ps_rnd();
-        (void)nlz_decode(x, b.n, out, &outn, &used, ops, &opsn);
-        (void)nlz_encode(want, o, x, b.n, again, b.n + 16, &an, &du);
-    }
-    free(x); free(out); free(ops); free(again); free(b.p); free(z); free(src); free(want);
-#undef LIT
-#undef MATCH
-}
-
 int main(void)
 {
     (void)ptest_slurp;
     case_d64();
-    case_nlz();
     return PTEST_DONE();
 }

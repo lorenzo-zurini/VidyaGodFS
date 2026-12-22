@@ -49,9 +49,7 @@
 #include "idea.h"   // (MOLEBOX: test packages encrypted as MoleBox does)
 #include "md5.h"
 #include "nnlzw.h"  // (arc-small3: NINJADAT entries)
-#include "lzexe.h"  // (arc-small3-b: LZEXE programs)
 #include "lzhuf.h"  // (arc-small3-b: MAXISPAK entries)
-#include "pklite.h" // (arc-small3-c: PKLITE programs)
 #include "gcjunk.h"   // (arc-leftovers: GCM 2's test disc padded as Nintendo pads)
 #include <nlohmann/json.hpp>
 #include "lz4family.h"
@@ -3562,74 +3560,6 @@ TEST(simple_archive_plugins_list_and_code_through_the_host) {
     for (auto &M : Lumps)
         if (M.path == "THINGS~2") CHECK(M.where == VG_IN_CONTAINER && M.extents.size() == 1 && M.extents[0].at == 18 && M.extents[0].n == 4);
     CHECK(std::any_of(Lumps.begin(), Lumps.end(), [](const plugins::Member &M) { return M.path == "THINGS~2"; }));
-}
-
-// ==========================================================================
-// The SAFEDISC plugin through the host (src/plugins/safedisc.c; its own tests: test/plugins/test_safedisc.c): a
-// SafeDisc-protected PE (the stxt774/stxt371 sections and an encrypted payload after them) lists every non-empty
-// section and the overlay as ranges of the file (VG_IN_CONTAINER), and those ranges with the header/padding gaps the
-// converter keeps rebuild the file bit for bit. Nothing is decrypted: the overlay stays an opaque range.
-// ==========================================================================
-TEST(safedisc_lists_sections_and_overlay_as_ranges_through_the_host) {
-    const vg_plugin *P = plugins::Find("SAFEDISC", 1);
-    CHECK(P != nullptr);
-    if (!P) return;
-    CHECK(P->decode == nullptr && P->encoder_open == nullptr && P->nsides == 0);   // listed-only
-    std::vector<uint8_t> A;
-    auto U16 = [&](uint32_t V) { A.push_back(uint8_t(V)); A.push_back(uint8_t(V >> 8)); };
-    auto U32v = [&](uint32_t V) { for (int i = 0; i < 4; ++i) A.push_back(uint8_t(V >> (8 * i))); };
-    // MZ header: e_lfanew = 64
-    A.insert(A.end(), { 'M', 'Z' }); A.resize(58, 0); A.resize(60, 0); U32v(64);
-    // PE signature + COFF header (machine, nsec=3, 12 bytes, SizeOfOptionalHeader=224, characteristics)
-    A.insert(A.end(), { 'P', 'E', 0, 0 }); U16(0x14c); U16(3); A.resize(A.size() + 12, 0); U16(224); U16(0x102);
-    // optional header: PE32 magic + 222 zero bytes
-    U16(0x10b); A.resize(A.size() + 222, 0);
-    // section table: .text, stxt774, stxt371; raw data contiguous from 512
-    const char *names[3] = { ".text", "stxt774", "stxt371" };
-    const uint32_t raw[3] = { 0x1000, 0x800, 0x1000 };
-    uint32_t off = 512, va = 0x1000;
-    for (int i = 0; i < 3; ++i) {
-        for (int k = 0; k < 8; ++k) A.push_back(k < int(std::strlen(names[i])) ? uint8_t(names[i][k]) : 0);
-        U32v(raw[i]); U32v(va); U32v(raw[i]); U32v(off); A.resize(A.size() + 16, 0);
-        off += raw[i]; va += 0x1000;
-    }
-    A.resize(512, 0);                                   // header padding (a gap the converter keeps)
-    for (int i = 0; i < 3; ++i) for (uint32_t k = 0; k < raw[i]; ++k) A.push_back(uint8_t(i * 37 + k * 5 + 1));
-    const size_t overlayAt = A.size();
-    for (uint32_t k = 0; k < 40000; ++k) A.push_back(uint8_t(0xA7 ^ (k * 11)));   // the encrypted payload stand-in
-
-    auto Src = std::make_shared<MemByteSource>(A);
-    std::vector<plugins::Member> Ms; std::string Err;
-    CHECK(plugins::List(*P, *Src, Ms, Err));
-    CHECK(Ms.size() == 4);
-    // every member is an in-bounds VG_IN_CONTAINER range; sections' bytes match; overlay reaches EOF
-    uint64_t covered = 0, secOff = 512;
-    bool sawOverlay = false;
-    for (auto &M : Ms) {
-        CHECK(M.kind == VG_FILE && M.where == VG_IN_CONTAINER && M.extents.size() == 1);
-        if (M.extents.empty()) continue;
-        CHECK(M.extents[0].at + M.extents[0].n <= A.size() && M.extents[0].n == M.size);
-        covered += M.extents[0].n;
-        if (M.path == "overlay") {
-            sawOverlay = true;
-            CHECK(M.extents[0].at == overlayAt && M.extents[0].at + M.extents[0].n == A.size());
-        } else {
-            CHECK(M.extents[0].at == secOff);
-            CHECK(std::memcmp(A.data() + M.extents[0].at, A.data() + secOff, M.size) == 0);
-            secOff += M.size;
-        }
-    }
-    CHECK(sawOverlay);
-    // members tile everything except the 512-byte header gap (no overlap, lossless with the gap)
-    CHECK(covered == A.size() - 512);
-    // a plain PE with no SafeDisc section is not this plugin's. The section table is at e_lfanew(64)+4+20+224 = 312,
-    // entries 40 bytes each; rename stxt774 (entry 1, at 352) and stxt371 (entry 2, at 392) to ordinary names.
-    std::vector<uint8_t> B = A;
-    std::memcpy(B.data() + 352, ".data\0\0\0", 8);
-    std::memcpy(B.data() + 392, ".rsrc\0\0\0", 8);
-    auto Bsrc = std::make_shared<MemByteSource>(B);
-    std::vector<plugins::Member> Bms; std::string Berr;
-    CHECK(!plugins::List(*P, *Bsrc, Bms, Berr));
 }
 
 // ==========================================================================
@@ -14474,31 +14404,6 @@ TEST(arc_installers2_through_the_host) {
         CHECK(X.Ok && M && M->size == 200 && std::memcmp(X.C.data() + M->extents[0].at, F2.data(), 200) == 0);
     }
     // ---- NEOLITE: a packed program of one Huffman block (two byte values, one bit each) and a fill block
-    {
-        std::vector<uint8_t> F = AiPe(600);
-        const uint32_t E = uint32_t(F.size());
-        uint8_t *St = F.data() + 0x400;
-        const char Sig[] = "EXE/DLL Compression/Decompression";
-        St[0] = 0xE9; St[1] = 0xA5; St[17] = uint8_t(E); St[18] = uint8_t(E >> 8); St[19] = 0; St[20] = 0;
-        std::memcpy(St + 21, Sig, sizeof Sig - 1);
-        AiU32(F, 0x04181996u); AiU32(F, 1); AiU32(F, 0x1000); AiU32(F, 64);
-        AiU32(F, 0); AiU32(F, 0x60000020);
-        std::vector<uint8_t> Dec;
-        for (int I = 0; I < 120; ++I) Dec.push_back(I % 3 ? 'a' : 'b');
-        AiU32(F, uint32_t(Dec.size()));
-        std::vector<int> Bits;
-        for (int I = 0; I < 8; ++I) Bits.push_back((1 >> I) & 1);
-        for (int I = 0; I < 9; ++I) Bits.push_back(('a' >> I) & 1);
-        for (int I = 0; I < 9; ++I) Bits.push_back(('b' >> I) & 1);
-        for (uint8_t C : Dec) Bits.push_back(C == 'b');
-        while (Bits.size() % 32) Bits.push_back(1);                                     // (the packer's leftover bits)
-        for (size_t W = 0; W < Bits.size(); W += 32) { uint32_t V = 0; for (int I = 0; I < 32; ++I) V |= uint32_t(Bits[W + size_t(I)]) << I; AiU32(F, V); }
-        AiU32(F, 64); AiU32(F, 0x00002000);                                             // relocations: 64 bytes of 0x20
-        NxCoded X = NxRound("NEOLITE", 1, F);
-        const plugins::Member *M = NxFind(X.Ms, "section0.text"), *R = NxFind(X.Ms, "relocations.bin");
-        CHECK(X.Ok && M && M->size == Dec.size() && std::memcmp(X.C.data() + M->extents[0].at, Dec.data(), Dec.size()) == 0);
-        CHECK(R && R->size == 64 && X.C[R->extents[0].at] == 0x20);
-    }
 }
 
 // arc-small2-c (12-22): a Far Cry 2 interleaved streamed sound (DUNILV) listed through the host, each stream a member of
@@ -14954,26 +14859,6 @@ TEST(arc_installers2b_through_the_host) {
     const std::vector<uint8_t> T(Text.begin(), Text.end());
     auto P16 = [](std::vector<uint8_t> &B, uint32_t V) { B.push_back(uint8_t(V)); B.push_back(uint8_t(V >> 8)); };
     // ---- NEOLITE 2
-    {
-        std::vector<uint8_t> F(0x400, 0);
-        auto Put32 = [&](size_t At, uint32_t V) { for (int I = 0; I < 4; ++I) F[At + size_t(I)] = uint8_t(V >> (8 * I)); };
-        F[0] = 'M'; F[1] = 'Z'; Put32(60, 64); F[64] = 'P'; F[65] = 'E'; F[68] = 0x4c; F[69] = 1; F[70] = 2; F[84] = 224; F[88] = 0x0b; F[89] = 1;
-        Put32(88 + 92, 16);
-        std::memcpy(F.data() + 312, ".text", 5); Put32(312 + 8, 0x10000); Put32(312 + 12, 0x1000); Put32(312 + 16, 0x10000); Put32(312 + 20, 0);
-        std::memcpy(F.data() + 352, ".neolit", 7); Put32(352 + 8, 0x1000); Put32(352 + 12, 0x11000); Put32(352 + 16, 0x200); Put32(352 + 20, 0x400);
-        for (int K = 0; K < 0x200; ++K) F.push_back(uint8_t(K * 3));
-        AiU32(F, 0x04181996u); AiU32(F, 0); AiU32(F, 0x1970); AiU32(F, 100); AiU32(F, 0x3000); AiU32(F, 50); AiU32(F, 0); AiU32(F, 1);
-        F.resize(0x600 + 0x54, 0);
-        AiU32(F, 0); AiU32(F, 0x60000020); AiU32(F, 2000); AiU32(F, 2000 + 5);
-        P16(F, 99); F.insert(F.end(), T.begin(), T.begin() + 100);
-        P16(F, 49); F.insert(F.end(), T.begin() + 200, T.begin() + 250);
-        F.push_back(1); P16(F, 2000); P16(F, uint32_t(~2000u & 0xffff)); F.insert(F.end(), T.begin() + 300, T.begin() + 2300);
-        F.push_back(0xee); F.push_back(0x11);
-        NxCoded X = NxRound("NEOLITE", 2, F);
-        const plugins::Member *M = NxFind(X.Ms, "section0.text"), *B = NxFind(X.Ms, "stub.stage2.1.bin");
-        CHECK(X.Ok && M && M->size == 2000 && std::memcmp(X.C.data() + M->extents[0].at, T.data() + 300, 2000) == 0);
-        CHECK(B && B->size == 50);
-    }
     // ---- VISE: one file, raw deflate with its bytes swapped in pairs
     {
         std::vector<uint8_t> F = AiPe(700);
@@ -15308,36 +15193,6 @@ TEST(arc_installers3_through_the_host) {
         }
     }
     // ---- UPX: an NRV2B (32-bit words) stream: 40 literals, a match of 60 bytes 40 back, the END
-    {
-        std::vector<uint8_t> U(T.begin(), T.begin() + 40);
-        for (int K = 0; K < 60; ++K) U.push_back(U[U.size() - 40]);
-        std::vector<uint8_t> St;
-        size_t WAt = 0; uint32_t W = 0; int Wn = 0;
-        auto Bit = [&](unsigned B) {
-            if (Wn == 0) { WAt = St.size(); St.insert(St.end(), 4, 0); W = 0; }
-            W = W << 1 | (B & 1u);
-            if (++Wn == 32) { for (int I = 0; I < 4; ++I) St[WAt + size_t(I)] = uint8_t(W >> (8 * I)); Wn = 0; }
-        };
-        auto Gamma = [&](uint32_t G) { int K = 31; while (!(G >> K)) K--; for (int I = K - 1; I >= 0; --I) { Bit(G >> I); Bit(I == 0); } };
-        for (int K = 0; K < 40; ++K) { Bit(1); St.push_back(U[size_t(K)]); }
-        Bit(0); Gamma((39u >> 8) + 3); St.push_back(39 & 255);     // offset 40: v = 39
-        Bit(0); Bit(0); Gamma(60 - 1 - 2);                          // length 60: m = 59, gamma of m - 2
-        Bit(0); Gamma(0x1000002u); St.push_back(0xff);
-        if (Wn) { W <<= (32 - Wn); for (int I = 0; I < 4; ++I) St[WAt + size_t(I)] = uint8_t(W >> (8 * I)); }
-        std::vector<uint8_t> F = AiPe(0x300);
-        F.resize(0x3e0);
-        for (char C : std::string("UPX!")) F.push_back(uint8_t(C));
-        F.push_back(13); F.push_back(9); F.push_back(2); F.push_back(9);
-        AiU32(F, uint32_t(adler32(adler32(0, nullptr, 0), U.data(), uInt(U.size()))));
-        AiU32(F, uint32_t(adler32(adler32(0, nullptr, 0), St.data(), uInt(St.size()))));
-        AiU32(F, uint32_t(U.size())); AiU32(F, uint32_t(St.size())); AiU32(F, 0x1000);
-        F.push_back(0); F.push_back(0); F.push_back(0); F.push_back(0);
-        F.insert(F.end(), St.begin(), St.end());
-        for (int K = 0; K < 300; ++K) F.push_back(uint8_t(K));
-        NxCoded X = NxRound("UPX", 1, F);
-        const plugins::Member *M = NxFind(X.Ms, "unpacked.bin");
-        CHECK(X.Ok && M && M->size == U.size() && std::memcmp(X.C.data() + M->extents[0].at, U.data(), U.size()) == 0);
-    }
 }
 
 // ==========================================================================
@@ -15433,24 +15288,6 @@ TEST(arc_small3_b_formats_through_the_host) {
         CHECK(M && M->where == VG_IN_CONTAINER && M->size == N && M->extents.size() == 1 && M->extents[0].at == At);
     };
     // ---- LZEXE: a 0.91 program of 20000 bytes, no relocations
-    {
-        std::vector<uint8_t> S(60000);
-        const size_t L = lzexe_encode(T.data(), 20000, nullptr, 0, S.data(), S.size());
-        CHECK(L != SIZE_MAX);
-        const size_t Para = (L + 15) / 16, Load = 32 + Para * 16 + 0x158 + 3;
-        std::vector<uint8_t> A = { 'M', 'Z' };
-        U16(A, uint32_t(Load % 512)); U16(A, uint32_t((Load + 511) / 512)); U16(A, 0); U16(A, 2); U16(A, 100); U16(A, 0xFFFF);
-        U16(A, 0x500); U16(A, 0x80); U16(A, 0); U16(A, 0x0E); U16(A, uint32_t(Para)); U16(A, 0x1C); U16(A, 0);
-        for (char C : std::string("LZ91")) A.push_back(uint8_t(C));
-        A.insert(A.end(), S.begin(), S.begin() + L);
-        while (A.size() % 16) A.push_back(0);
-        U16(A, 0x100); U16(A, 0); U16(A, 0x200); U16(A, 0x700); U16(A, uint32_t(Para)); U16(A, 0x150); U16(A, 0x15B); U16(A, 0xE06);
-        A.resize(A.size() + 0x158 - 16, 0x90);
-        A.push_back(0); U16(A, 1);   // (no relocations)
-        NxCoded X = NxRound("LZEXE", 1, A);
-        const plugins::Member *M = NxFind(X.Ms, "unpacked.exe");
-        CHECK(X.Ok && M && M->size == 32 + 20000 && std::memcmp(X.C.data() + M->extents[0].at + 32, T.data(), 20000) == 0);
-    }
     // ---- MW2PACK: one entry of literals only
     {
         std::vector<uint8_t> A;
@@ -15541,7 +15378,7 @@ TEST(arc_small3_b_formats_through_the_host) {
 }
 
 // ==========================================================================
-// The arc-installers4 plugins through the host (their own tests: test_fatx.c, test_petite.c): a FATX partition with a
+// The arc-installers4 plugins through the host (its own test: test_fatx.c): a FATX partition with a
 // folder and a file is listed through plugins::List (its file a range of the image); a Petite 2 program (a block of
 // literals) is decoded and made again bit for bit by CodedSource, its member the block.
 // ==========================================================================
@@ -15578,47 +15415,6 @@ TEST(arc_installers4_through_the_host) {
         }
     }
     // ---- PETITE: a stub with Petite 2's first-stage shape, one block of literals (bit 0 each, XOR the bytes left)
-    {
-        const size_t N = 600;
-        std::vector<uint8_t> St;
-        St.push_back(uint8_t(T[0] ^ (N & 0xff)));
-        uint32_t W = 0; int Wn = 0; size_t WAt = 0;
-        for (size_t I = 1; I < N; ++I) {
-            if (Wn == 0) { WAt = St.size(); St.insert(St.end(), 4, 0); W = 0; }
-            W <<= 1; if (++Wn == 32) { Put32(St, WAt, W); Wn = 0; }
-            St.push_back(uint8_t(T[I] ^ ((N - I) & 0xff)));
-        }
-        if (Wn) Put32(St, WAt, W << (32 - Wn));
-        while (St.size() % 4) St.push_back(0);
-        std::vector<uint8_t> F(0x400, 0);
-        F[0] = 'M'; F[1] = 'Z'; Put32(F, 60, 64);
-        F[64] = 'P'; F[65] = 'E'; F[68] = 0x4c; F[69] = 1; F[70] = 3; F[84] = 224; F[88] = 0x0b; F[89] = 1;
-        Put32(F, 88 + 16, 0x41000); Put32(F, 88 + 28, 0x10000000); Put32(F, 88 + 92, 16);
-        const char *Nm[3] = { "", ".petite", "" };
-        const uint32_t Va[3] = { 0x1000, 0x40000, 0x41000 }, Rs[3] = { 0x400, 0, 0x200 }, Rp[3] = { 0x400, 0, 0x800 };
-        for (int I = 0; I < 3; ++I) {
-            size_t At = 312 + 40 * size_t(I);
-            std::memcpy(F.data() + At, Nm[I], std::strlen(Nm[I]));
-            Put32(F, At + 8, 0x1000); Put32(F, At + 12, Va[I]); Put32(F, At + 16, Rs[I]); Put32(F, At + 20, Rp[I]);
-        }
-        std::vector<uint8_t> Data = St;
-        Data.resize(0x400, 0);
-        F.insert(F.end(), Data.begin(), Data.end());
-        std::vector<uint8_t> Stub = { 0xB8, 0x00, 0x10, 0x04, 0x10, 0x8D, 0x90, 0x00, 0x01, 0x00, 0x00, 0x8B, 0x0A, 0x85, 0xC9 };
-        const uint8_t Consts[] = { 0x81, 0xFB, 0x50, 0xC3, 0x00, 0x00, 0x73, 0x0E, 0x6A, 0x05, 0x68, 0x60, 0xC0, 0xFF, 0xFF, 0x68, 0x60,
-                                   0xFC, 0xFF, 0xFF, 0xEB, 0x0C, 0x6A, 0x08, 0x68, 0x00, 0x83, 0xFF, 0xFF, 0x68, 0x00, 0xFB, 0xFF, 0xFF,
-                                   0x6A, 0xFF, 0x33, 0xD2, 0x33, 0xC9, 0xA4, 0x30, 0x5F, 0xFF, 0x4B, 0x7E };
-        Stub.insert(Stub.end(), Consts, Consts + sizeof Consts);
-        Stub.resize(0x100, 0x90);
-        std::vector<uint8_t> Tab(40, 0);
-        Put32(Tab, 0, 0x1000); Put32(Tab, 4, uint32_t(N)); Put32(Tab, 8, 0x40000); Put32(Tab, 16, uint32_t(St.size() / 4));
-        Stub.insert(Stub.end(), Tab.begin(), Tab.end());
-        Stub.resize(0x200, 0);
-        F.insert(F.end(), Stub.begin(), Stub.end());
-        NxCoded X = NxRound("PETITE", 1, F);
-        const plugins::Member *M = NxFind(X.Ms, "rva_00040000.bin");
-        CHECK(X.Ok && M && M->size == N && std::memcmp(X.C.data() + M->extents[0].at, T.data(), N) == 0);
-    }
 }
 
 // ---- arc-rar: RAR 1, 2 and 3 (src/plugins/rar.c, rar3.c, rar3ppm.c; test/plugins/test_rar.c) -------------------------
@@ -15795,23 +15591,6 @@ TEST(arc_small3_c_formats_through_the_host) {
     auto U32 = [](std::vector<uint8_t> &B, uint32_t V) { for (int I = 0; I < 4; ++I) B.push_back(uint8_t(V >> (8 * I))); };
     auto B32 = [](std::vector<uint8_t> &B, uint32_t V) { for (int I = 3; I >= 0; --I) B.push_back(uint8_t(V >> (8 * I))); };
     // ---- PKLITE: a 1.15 small-model program, no relocations
-    {
-        std::vector<uint8_t> S(80000);
-        const size_t L = pkl_encode(0, T.data(), 20000, nullptr, 0, nullptr, 0, S.data(), S.size());
-        CHECK(L != SIZE_MAX);
-        const size_t Load = 32 + 0x1CD + L + 1 + 8;
-        std::vector<uint8_t> A = { 'M', 'Z' };
-        U16(A, uint32_t(Load % 512)); U16(A, uint32_t((Load + 511) / 512)); U16(A, 0); U16(A, 2); U16(A, 100); U16(A, 0xFFFF);
-        U16(A, 0x500); U16(A, 0x80); U16(A, 0); U16(A, 0x100); U16(A, 0xFFF0); U16(A, 0x1C); U16(A, 0);
-        U16(A, 0x010F);
-        for (char C : std::string("PKLITE Copr.")) A.push_back(uint8_t(C));
-        A.resize(32 + 0x1CD, 0x90);
-        A.insert(A.end(), S.begin(), S.begin() + L);
-        A.push_back(0); U16(A, 0x700); U16(A, 0x200); U16(A, 0); U16(A, 0x100);
-        NxCoded X = NxRound("PKLITE", 1, A);
-        const plugins::Member *M = NxFind(X.Ms, "unpacked.exe");
-        CHECK(X.Ok && M && M->size == 32 + 20000 && std::memcmp(X.C.data() + M->extents[0].at + 32, T.data(), 20000) == 0);
-    }
     // ---- PS3QRC: one stored file
     {
         std::vector<uint8_t> Tree, Names, A;
