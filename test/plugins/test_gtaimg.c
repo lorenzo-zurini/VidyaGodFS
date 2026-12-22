@@ -33,18 +33,21 @@ static void case_v2(void)
 {
     ptest_buf v = { 0 };
     b_put(&v, "VER2", 4);
-    b_u32(&v, 5);
+    b_u32(&v, 6);
     ent(&v, 1, 2, 0, "infernus.dff", 1);
     ent(&v, 3, 1, 0, "infernus.txd", 1);
     ent(&v, 4, 0, 1, "abcdefghijklmnopqrstuvwx", 1);    /* 24 characters, and the size in the second field */
     ent(&v, 6, 1, 0, "infernus.dff", 1);                /* (a second of one name; sector 5 is no file's) */
     ent(&v, 0, 0, 0, "empty.col", 1);
+    ent(&v, 5, 1, 3, "both.col", 1);                    /* both sizes: the first counts */
     b_zeros(&v, 7 * 2048 - v.n);
     for (size_t i = 2048; i < v.n; ++i) v.p[i] = (unsigned char)(i / 2048);
     CHECK(ps_recognise(P2, v.p, v.n) == 1);
     listing L;
     char err[256] = "";
-    CHECK(ps_list(P2, v.p, v.n, &L, err) == VG_OK && L.n == 5 && L.order_ok);
+    CHECK(ps_list(P2, v.p, v.n, &L, err) == VG_OK && L.n == 6 && L.order_ok);
+    const lmember *bo = ps_find(&L, "both.col");
+    CHECK(bo && bo->at == 5 * 2048 && bo->size == 2048);
     const lmember *a = ps_find(&L, "infernus.dff"), *b = ps_find(&L, "infernus.dff~2"), *c = ps_find(&L, "abcdefghijklmnopqrstuvwx"), *e = ps_find(&L, "empty.col");
     CHECK(a && a->at == 2048 && a->size == 4096 && a->where == VG_IN_CONTAINER);
     CHECK(b && b->at == 6 * 2048 && b->size == 2048);
@@ -95,6 +98,18 @@ static void case_v1(void)
     ps_free_listing(&L);
     CHECK(list1(img, 4 * 2048, d.p, d.n, &L, err) == VG_ERR && strstr(err, "outside"));           /* the last past the end */
     ps_free_listing(&L);
+    /* a file of more than 65535 sectors (the .dir's sizes are 32-bit); the .img is never read to list */
+    {
+        ptest_buf big = { 0 };
+        ent(&big, 0, 70000, 0, "huge.ifp", 0);
+        ptest_mem bm, bt;
+        vg_reader br = ptest_reader(&bm, NULL, 70000ull * 2048), bs = ptest_reader(&bt, big.p, big.n);
+        memset(&L, 0, sizeof L);
+        L.order_ok = L.parents_ok = 1;
+        CHECK(P1->list_sides(&br, &bs, ps_collect, &L, err, sizeof err) == VG_OK && L.n == 1 && L.m[0].size == 70000ull * 2048);
+        ps_free_listing(&L);
+        free(big.p);
+    }
     /* damaged .dirs never crash */
     unsigned char *x = malloc(d.n);
     for (int k = 0; k < 400; ++k) {
