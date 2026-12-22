@@ -236,6 +236,7 @@ extern const vg_plugin vg_plugin_wim;
 /* (end arc-wrappers) */
 /* arc-wrappers-b */
 extern const vg_plugin vg_plugin_iostore2;
+extern const vg_plugin vg_plugin_yay02;
 /* (end arc-wrappers-b) */
 /* (end archives-1221) */
 const vg_plugin *const vg_plugins[] = {
@@ -466,6 +467,7 @@ const vg_plugin *const vg_plugins[] = {
     /* (end arc-wrappers) */
     /* arc-wrappers-b */
     &vg_plugin_iostore2,
+    &vg_plugin_yay02,
     /* (end arc-wrappers-b) */
     /* (end archives-1221) */
     NULL
