@@ -129,6 +129,26 @@ static void case_v1997(void)
     size_t m7 = lzo999_build(w, d, 50000, NULL, 0, b, 80000);
     CHECK(m9 != m7 || memcmp(s, b, m9) != 0);
     CHECK(lzo999_variant(w, LZO999_1Y, LZO999_V9) == -1 && lzo999_variant(w, 7, LZO999_V1997) == -1);
+    /* known answers: V1997's own streams, both codes (recorded once they made I76.ZFS's files with 0.2 and 0.55% of
+     * corrections) */
+    {
+        uint64_t h[2];
+        size_t mm[2];
+        for (int y = 0; y < 2; ++y) {
+            pc_data(4, d, 60000);
+            lzo999_variant(w, y ? LZO999_1Y : LZO999_1X, LZO999_V1997);
+            mm[y] = lzo999_build(w, d, 60000, NULL, 0, s, 80000);
+            h[y] = 0xcbf29ce484222325ull;
+            for (size_t i = 0; i < mm[y]; ++i) h[y] = (h[y] ^ s[i]) * 0x100000001b3ull;
+        }
+#define KA_X_N 32928
+#define KA_X_H 0x03e7d3da0c13c94dull
+#define KA_Y_N 33340
+#define KA_Y_H 0x3dd2cfe534d3513bull
+        CHECK(mm[0] == KA_X_N && h[0] == KA_X_H && mm[1] == KA_Y_N && h[1] == KA_Y_H);
+        if (mm[0] != KA_X_N || h[0] != KA_X_H || mm[1] != KA_Y_N || h[1] != KA_Y_H)
+            fprintf(stderr, "  v1997 known answers: %zu 0x%016llxull %zu 0x%016llxull\n", mm[0], (unsigned long long)h[0], mm[1], (unsigned long long)h[1]);
+    }
     free(d); free(s); free(o); free(ops); free(b);
     lzo999_free(w);
 }
