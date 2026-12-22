@@ -100,7 +100,8 @@
  *   never go down, the first one is the table's end; a slot's data runs from its offset to the next slot's larger
  *   offset, the last one's to the end (an offset equal to the next one, or to the file's size, is an empty slot). The
  *   data are Capcom's RE2 PC LZSS streams (images and enemy data), decoded by their own codec. Members "<slot, 4
- *   digits>.bin" for the slots with data. Recognised: a table of 8 bytes to 64 KiB and at least two slots with data.
+ *   digits>.bin" for the slots with data. Recognised: a table of 16 to 16384 slots (the real ones: 100 and 3584) and at
+ *   least two slots with data (Interstate '76's 888-byte znbe.map, a 2-slot look-alike, is not one).
  *
  * Hostile input: every count, offset and size is checked against the file before anything is read past it; at most
  * VG_MAX_MEMBERS files, names of at most 4096 bytes, tables and trees of at most 64 MiB.
@@ -897,7 +898,7 @@ static int re2bin_walk(const vg_reader *c, ents *l)
     unsigned char h[4];
     if (c->size < 16 || c->read(c->ctx, 0, h, 4) != VG_OK) return 0;
     uint64_t tn = le32(h);
-    if (tn < 8 || tn > 65536 || tn % 4 || tn >= c->size) return 0;
+    if (tn < 64 || tn > 65536 || tn % 4 || tn >= c->size) return 0;
     unsigned char *t = grab(c, 0, tn);
     if (!t) return 0;
     size_t n = (size_t)(tn / 4);

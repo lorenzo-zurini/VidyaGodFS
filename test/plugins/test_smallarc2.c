@@ -452,10 +452,11 @@ static void case_re2bin(void)
 {
     P = vg_plugin_find("RE2BIN", 1);
     CHECK(P && !P->decode && P->nsides == 0);
-    /* 8 slots: data, empty (0), data, a slot sharing the next one's offset, data, empty, data, the end */
+    /* 16 slots: data, empty (0), data, a slot sharing the next one's offset, data, empty, data, the end, 8 empty */
     ptest_buf a = { 0 };
-    const uint32_t T = 32, o0 = T, o2 = T + 500, o4 = o2 + 1200, o6 = o4 + 7, end = o6 + 3000;
+    const uint32_t T = 64, o0 = T, o2 = T + 500, o4 = o2 + 1200, o6 = o4 + 7, end = o6 + 3000;
     w32(&a, o0); w32(&a, 0); w32(&a, o2); w32(&a, o4); w32(&a, o4); w32(&a, 0); w32(&a, o6); w32(&a, end);
+    for (int i = 8; i < 16; ++i) w32(&a, 0);
     wbytes(&a, D, end - T);
     listed("re2bin", &a, 4);
     at_range(&a, "0000.bin", D, 500);
@@ -469,6 +470,9 @@ static void case_re2bin(void)
     p32(a.p + 28, end + 1);                          /* (an offset past the end) */
     CHECK(refused(&a));
     p32(a.p + 28, end);
+    p32(a.p + 60, 9);                                /* (an offset inside the table after the empty slots) */
+    CHECK(refused(&a));
+    p32(a.p + 60, 0);
     p32(a.p, T + 4); p32(a.p + 8, T + 4);            /* (the first data not right after the table) */
     CHECK(refused(&a));
     p32(a.p, T); p32(a.p + 8, o2);
@@ -477,9 +481,11 @@ static void case_re2bin(void)
     p32(a.p, T);
     listed("re2bin restored", &a, 4);
     free(a.p);
-    /* one slot with data is not enough */
+    /* one slot with data is not enough; nor a table of 2 slots (Interstate '76's znbe.map) */
     ptest_buf b = { 0 };
-    w32(&b, 8); w32(&b, 0); wbytes(&b, D, 100);
+    w32(&b, 64); for (int i = 1; i < 16; ++i) w32(&b, 0); wbytes(&b, D, 100);
+    CHECK(refused(&b));
+    b.n = 0; w32(&b, 8); w32(&b, 110); wbytes(&b, D, 880);
     CHECK(refused(&b));
     free(b.p);
 }
