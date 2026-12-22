@@ -15905,7 +15905,8 @@ TEST(arc_small3_d_formats_through_the_host) {
 }
 
 // ==========================================================================
-// arc-small5 (12-22): PS3RLZ made again through the host (its own test: test/plugins/test_ps3rlz.c)
+// arc-small5 (12-22): PS3RLZ and GTAADF made again, T17DIR listed, through the host (their own tests:
+// test/plugins/test_ps3rlz.c, test_gtaadf.c, test_smallarc5.c)
 // ==========================================================================
 namespace {
 struct RlzFeed { rlz_pred *P; int Every; long K; };
@@ -15917,6 +15918,7 @@ int RlzNext(void *U, uint64_t Pos, rlz_item *It) {
 }
 } // namespace
 TEST(arc_small5_formats_through_the_host) {
+    auto U32Le = [](std::vector<uint8_t> &B, uint32_t V) { for (int I = 0; I < 4; ++I) B.push_back(uint8_t(V >> (8 * I))); };
     std::string Text;
     for (int I = 0; Text.size() < 40000; ++I) Text += "CapFont_MARU.cbf CapSound.pcm 2RLZ " + std::to_string(I % 41) + "\r\n";
     const std::vector<uint8_t> T(Text.begin(), Text.end());
@@ -15940,4 +15942,40 @@ TEST(arc_small5_formats_through_the_host) {
     const plugins::Member *M = NxFind(X.Ms, "data");
     CHECK(X.Ok && M && M->size == 36000 && X.C.size() == 36000 && std::memcmp(X.C.data(), T.data(), 36000) == 0);
     CHECK(X.R.size() > 64 && X.R.size() < 2000);
+    // ---- GTAADF: MPEG 1 layer III frames (128 kbit/s, 44.1 kHz: 417 bytes each) masked with 0x22
+    {
+        std::vector<uint8_t> Mp3, A;
+        for (int F = 0; F < 12; ++F) {
+            const uint8_t H[4] = { 0xFF, 0xFB, 0x90, 0x44 };
+            Mp3.insert(Mp3.end(), H, H + 4);
+            Mp3.insert(Mp3.end(), T.begin() + F * 413, T.begin() + F * 413 + 413);
+        }
+        for (uint8_t B : Mp3) A.push_back(uint8_t(B ^ 0x22));
+        NxCoded Y = NxRound("GTAADF", 1, A);
+        const plugins::Member *D = NxFind(Y.Ms, "data");
+        CHECK(Y.Ok && D && D->size == Mp3.size() && Y.C == Mp3 && Y.R.size() == 16);
+    }
+    // ---- T17DIR: listed, a file in a folder by its range
+    {
+        std::vector<uint8_t> A = { 'D', 'I', 'R', 0x1a };
+        U32Le(A, 0); U32Le(A, 0);
+        A.insert(A.end(), T.begin(), T.begin() + 600);
+        const uint32_t Dir = uint32_t(A.size());
+        U32Le(A, 10);
+        for (uint32_t B = 0; B < 1024; ++B) U32Le(A, B == 91 ? 4100u : 0u);
+        U32Le(A, 0); U32Le(A, 12); U32Le(A, 600);
+        for (char C : std::string("layer\\layer.spr")) A.push_back(uint8_t(C));
+        A.push_back(0);
+        while ((A.size() - Dir) % 4) A.push_back(0);
+        for (int I = 0; I < 4; ++I) { A[4 + I] = uint8_t(A.size() >> (8 * I)); A[8 + I] = uint8_t(Dir >> (8 * I)); }
+        const vg_plugin *P = plugins::Find("T17DIR", 1);
+        CHECK(P != nullptr);
+        if (P) {
+            MemByteSource Src(A);
+            std::vector<plugins::Member> Ms; std::string Err;
+            CHECK(plugins::List(*P, Src, Ms, Err));
+            const plugins::Member *M = NxFind(Ms, "layer/layer.spr");
+            CHECK(M && M->where == VG_IN_CONTAINER && M->size == 600 && M->extents.size() == 1 && M->extents[0].at == 12);
+        }
+    }
 }
