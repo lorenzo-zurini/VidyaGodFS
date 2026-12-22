@@ -11,7 +11,7 @@
  *   vgfs_ptest_mw4vbd -2 FILE…       real resource files: decoded and made again bit for bit (version 2)
  *
  * Version 2: the same layout with files compressed by the game's LZW (mw4lzw.h, 60,000 bytes of text filling the
- * dictionary several times, and noise) and 3 bytes after each stream: every file decoded under its own path, made
+ * dictionary several times; noise, which LZW makes larger, is stored) and 3 bytes after each stream: every file decoded under its own path, made
  * again exactly; a stream with a damaged end kept RAW.
  */
 #include "pxseg.h"
@@ -66,7 +66,7 @@ static void version2(void)
     size_t used;
     CHECK(mw4lzw_decode(z1, n1, back, 60000, &used) == 0 && used == n1 - 3 && memcmp(back, text, 60000) == 0);
     const vf files[4] = { { "resource\\missions\\factory.mw4", text, 25, 25 }, { "missions\\factory\\factory.lights", z1, n1, 60000 },
-                          { "audio\\noise.bin", z2, n2, 3000 }, { "missions\\factory\\empty.txt", text, 0, 0 } };
+                          { "audio\\noise.bin", noise, 3000, 3000 }, { "missions\\factory\\empty.txt", text, 0, 0 } };
     ptest_buf cont, rec;
     listing l;
     char err[256];
@@ -78,7 +78,7 @@ static void version2(void)
     CHECK(member_is(&l, &cont, "resource/missions/factory.mw4", text, 25));
     CHECK(find_member(&l, "missions/factory/factory.lights.vbdz") == NULL);
     xs_stats st = xrec_stats(&rec);
-    CHECK(st.coded == 2 && st.stored == 1 && st.raw == 0);
+    CHECK(st.coded == 1 && st.stored == 2 && st.raw == 0);
     CHECK(rec.n < 400);
     xdamaged_records(x.p, x.n, &cont, &rec, NULL);
     fuzz(x.p, x.n, NULL, 100);
