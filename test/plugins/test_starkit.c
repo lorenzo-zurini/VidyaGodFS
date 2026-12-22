@@ -2,7 +2,8 @@
  * are written here as Metakit 2.4 lays them out (a small writer: header, columns, the dirs and files subviews, the
  * TOC, the tail), after a program built in memory: directories in a tree, files stored and zlib-compressed (by zlib, at
  * levels 9 and 1, and one stream zlib does not make: a stored block), one file's contents a MEMO (out of line), an
- * empty file, an empty directory, ints at 8, 16, 32 and 4 bits, BitRock's 48-byte tag after the database or none. Each
+ * empty file, an empty directory, ints at 8, 16, 32 and 4 bits (three rows of 4 bits in 2 bytes: Metakit's table of small
+ * widths), two memos in one column, BitRock's 48-byte tag after the database or none. Each
  * decodes and is made again bit for bit (whole, in pieces, at random places), its members are the files as they really
  * are. Refused: another description, a parent cycle, a name without its NUL, a file whose stored contents do not
  * decode; hostile files and records never crash.
@@ -172,12 +173,12 @@ static void case_main(int opts)
 {
     unsigned char *txt = ps_bytes(70000, 0), *rnd = ps_bytes(3000, 1);
     tdir dirs[6] = { { "<root>", -1 }, { "lib", 0 }, { "tcl8.5", 1 }, { "empty", 0 }, { "images", 0 }, { "tiny", 1 } };
-    tfile files[9] = { { 5, "five", txt + 9, 5, 0, 0 }, { 5, "nine", txt + 3, 9, 0, 0 },
+    tfile files[10] = { { 5, "five", txt + 9, 5, 0, (opts & 8) ? 1 : 0 }, { 5, "nine", txt + 3, 9, 0, (opts & 8) ? 1 : 0 }, { 5, "one", txt + 1, 1, 0, 0 },
         { 0, "boot.tcl", txt, 5000, 1, 0 }, { 0, "headsize", (const unsigned char *)"981518", 6, 0, 0 },
         { 2, "init.tcl", txt + 100, 40000, 2, (opts & 8) ? 1 : 0 }, { 2, "zero", txt, 0, 0, 0 },
         { 4, "logo.png", rnd, 3000, 0, 0 }, { 1, "big.tcl", txt, 70000, 1, 1 }, { 4, "raw.dat", txt + 7, 900, 3, 0 } };
     ptest_buf a, c, r;
-    make(&a, dirs, 6, files, 9, opts, DESC);
+    make(&a, dirs, 6, files, 10, opts, DESC);
     char label[64]; snprintf(label, sizeof label, "starpack (options %d)", opts);
     CHECK(ps_recognise(P, a.p, a.n) == 1);
     if (ps_round_trip(P, label, a.p, a.n, &c, &r, 60)) {
@@ -188,9 +189,9 @@ static void case_main(int opts)
         CHECK(has(&l, "images/logo.png", &c, rnd, 3000) && has(&l, "lib/big.tcl", &c, txt, 70000) && has(&l, "images/raw.dat", &c, txt + 7, 900));
         CHECK(ps_find(&l, "stub.exe") && ps_find(&l, "stub.exe")->size == 0x400 + 2 * 1536);
         size_t files_n = 0; for (size_t i = 0; i < l.n; ++i) if (l.m[i].kind == VG_FILE) files_n++;
-        CHECK(files_n == 10 && has(&l, "lib/tiny/five", &c, txt + 9, 5) && has(&l, "lib/tiny/nine", &c, txt + 3, 9));
+        CHECK(files_n == 11 && has(&l, "lib/tiny/one", &c, txt + 1, 1) && has(&l, "lib/tiny/five", &c, txt + 9, 5) && has(&l, "lib/tiny/nine", &c, txt + 3, 9));
         vgs_stats st; ptest_mem rm; vg_reader rr = ptest_reader(&rm, r.p, r.n);
-        CHECK(vgs_record_stats("VGSTARK1", &rr, &st, err, sizeof err) == VG_OK && st.zfamily + st.ztokens + st.zmodel + st.z7 == 4 && st.zfamily >= 3 && st.stored == 5 && st.raw == 0);
+        CHECK(vgs_record_stats("VGSTARK1", &rr, &st, err, sizeof err) == VG_OK && st.zfamily + st.ztokens + st.zmodel + st.z7 == 4 && st.zfamily >= 3 && st.stored == 6 && st.raw == 0);
         fprintf(stderr, "%s: %zu bytes, content %zu, record %zu; zlib family %llu, tokens %llu, model %llu, 7-Zip %llu, stored %llu\n", label, a.n, c.n, r.n,
                 (unsigned long long)st.zfamily, (unsigned long long)st.ztokens, (unsigned long long)st.zmodel, (unsigned long long)st.z7, (unsigned long long)st.stored);
         if (opts == 1) { ps_hostile_container(P, a.p, a.n, a.n, 300); ps_hostile_record(P, &c, &r, a.n, r.n, 200); }
