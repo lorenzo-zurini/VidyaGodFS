@@ -28,6 +28,9 @@
  * FORMATS (each one's ops as its plugin makes them):
  *   LZM_LZO1X    lztok.h's LZO1X ops (the instruction bytes, the end marker included). Matches of 2 bytes (after 1 to 3
  *                literals, at most 1024 back) and of 3 or more (at most 49151 back).
+ *   LZM_LZO1Y    lztok.h's LZO1Y ops (arc-codecs2, 12-22: Interstate '76's ZFS method 4): LZO1X's, but its 2-byte M2
+ *                code holds 3 to 14 bytes at most 1024 back, and the 3-byte match after a literal run reaches 1025 to
+ *                2048 back. A format added beside the others: no body of another format changes.
  *   LZM_REFPACK  EA RefPack's ops: its head (2 + sizes), then the opcodes. Matches of 3 (at most 1024 back), 4 (16384)
  *                and 5 to 1028 bytes (131072).
  *   LZM_YAZ0     Yaz0's ops (vgseg.h): its 16-byte header, then the flag bytes and the match codes. Matches of 3 to 273
@@ -63,7 +66,7 @@ extern "C" {
 #define LZM_VERSION 1
 #define LZM_MAX (256u << 20)               /* a stream's decoded bytes (history included), at most */
 
-enum { LZM_LZO1X = 1, LZM_REFPACK = 2, LZM_YAZ0 = 3, LZM_QLZ3 = 4 };
+enum { LZM_LZO1X = 1, LZM_REFPACK = 2, LZM_YAZ0 = 3, LZM_QLZ3 = 4, LZM_LZO1Y = 5 };
 
 typedef struct lzm_params {
     uint8_t finder;                        /* 0: a hash chain (the depth nearest candidates, the longest); 1: one slot

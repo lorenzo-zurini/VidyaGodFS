@@ -35,6 +35,9 @@
 #include "scicomp.h" // (arc-codecs: SCIVOL streams)
 #include "aes.h"     // (arc-gamekeys: World of Goo files encrypted here)
 #include "tea.h"     // (arc-gamekeys: Halo shader files encrypted here)
+#include "mslz.h"    // (arc-codecs2: SZDD and WinHelp streams)
+#include "re2lz.h"   // (arc-codecs2: Resident Evil 2 streams)
+#include "lzfsex.h"  // (arc-codecs2: Apple asset catalogs)
 #include "relzw.h"   // (REPAK)
 #include "sha256.h"
 #include "idea.h"   // (MOLEBOX: test packages encrypted as MoleBox does)
@@ -14539,5 +14542,195 @@ TEST(arc_classic_b_eatpk2_nwn2tex_j2samp_through_the_host) {
         for (auto *S : { &S0, &S1 }) { AcLe(F, S->size() + 4, 4); F.insert(F.end(), S->begin(), S->end()); }
         auto Ms = AcList("J2SAMP", F);
         CHECK(AcAt(Ms, "0000.as", F, S0) && AcAt(Ms, "0001.as", F, S1));
+    }
+}
+
+// ==========================================================================
+// arc-codecs2 (12-22) through the host: an SZDD file (COMPRESS.EXE's parse, mslz) made again with no record bytes;
+// InstallShield's setup.boot listed as its SZDD files; a Windows Help file (a compressed |TOPIC block with its records'
+// heads held out, a compressed |Phrases, a stored bitmap) decoded and made again; an Interstate '76 .zfs with an LZO1Y
+// file made again by ZFS 2; a Resident Evil 2 .adt stream (written by re2lz from a hand-made record) and an offset table
+// of such streams made again by RE2ADT and RE2BIN 2; an Apple asset catalog's LZFSE rendition made again by ASSETCAR.
+// ==========================================================================
+TEST(arc_codecs2_through_the_host) {
+    std::string Text;
+    for (int I = 0; Text.size() < 12000; ++I) Text += "Setup will now install MechWarrior " + std::to_string(I % 37) + ".\r\n";
+    const std::vector<uint8_t> T(Text.begin(), Text.end());
+    auto U16 = [](std::vector<uint8_t> &B, unsigned V) { B.push_back(uint8_t(V)); B.push_back(uint8_t(V >> 8)); };
+    auto U32 = [](std::vector<uint8_t> &B, uint32_t V) { for (int I = 0; I < 4; ++I) B.push_back(uint8_t(V >> (8 * I))); };
+    auto P32 = [](std::vector<uint8_t> &B, size_t At, uint32_t V) { for (int I = 0; I < 4; ++I) B[At + I] = uint8_t(V >> (8 * I)); };
+    // ---- SZDD, and a setup.boot of two
+    std::vector<uint8_t> Sz;
+    {
+        Sz = { 'S', 'Z', 'D', 'D', 0x88, 0xF0, 0x27, 0x33, 'A', 'l' };
+        U32(Sz, uint32_t(T.size()));
+        std::vector<uint8_t> S(T.size() * 2);
+        mslz *W = mslz_new();
+        S.resize(mslz_encode(W, MSLZ_SZDD, T.data(), T.size(), nullptr, 0, S.data(), S.size()));
+        mslz_free(W);
+        Sz.insert(Sz.end(), S.begin(), S.end());
+        NxCoded X = NxRound("SZDD", 1, Sz);
+        CHECK(X.Ok && X.C == T && X.Ms.size() == 1 && X.Ms[0].path == "data" && X.R.size() < 120);
+    }
+    {
+        std::vector<uint8_t> B;
+        for (int K = 0; K < 2; ++K) {
+            const std::string Names = std::string(K ? "isrt.dl_" : "setup.dl_") + '\0' + (K ? "ISRT.dll" : "Setup.dll") + '\0' + "7.1.100.1248" + '\0' + std::to_string(Sz.size()) + '\0';
+            B.insert(B.end(), Names.begin(), Names.end());
+            B.insert(B.end(), Sz.begin(), Sz.end());
+        }
+        const vg_plugin *P = plugins::Find("ISBOOT", 1);
+        CHECK(P != nullptr);
+        if (P) {
+            MemByteSource Src(B);
+            std::vector<plugins::Member> Ms; std::string Err;
+            CHECK(plugins::List(*P, Src, Ms, Err));
+            const plugins::Member *M = NxFind(Ms, "isrt.dl_");
+            CHECK(Ms.size() == 2 && M && M->where == VG_IN_CONTAINER && M->size == Sz.size() && M->extents.size() == 1);
+            if (M && M->extents.size() == 1) CHECK(std::memcmp(B.data() + M->extents[0].at, Sz.data(), Sz.size()) == 0);
+        }
+    }
+    // ---- WINHELP: |SYSTEM (minor 33, flags 4), |TOPIC (one block: a record whose head is held out), |Phrases, |bm0
+    {
+        mslz *W = mslz_new();
+        std::vector<uint8_t> Dec;   // one TOPICLINK record: its 21-byte head, then the text
+        U32(Dec, uint32_t(21 + 3000)); U32(Dec, 3000); U32(Dec, 0xFFFFFFFFu); U32(Dec, 0xFFFFFFFFu); U32(Dec, 21); Dec.push_back(0x20);
+        Dec.insert(Dec.end(), T.begin(), T.begin() + 3000);
+        std::vector<uint8_t> Lit(Dec.size(), 0);
+        for (int I = 0; I < 20; ++I) Lit[I] = 1;
+        std::vector<uint8_t> S(Dec.size() * 2);
+        S.resize(mslz_encode_lit(W, MSLZ_HELP, Dec.data(), Lit.data(), Dec.size(), nullptr, 0, S.data(), S.size()));
+        std::vector<uint8_t> Topic;
+        U32(Topic, 0xFFFFFFFFu); U32(Topic, 12); U32(Topic, 0);
+        Topic.insert(Topic.end(), S.begin(), S.end());
+        std::vector<uint8_t> Ph;
+        U16(Ph, 2); U16(Ph, 0x0100); U32(Ph, 400); U16(Ph, 6); U16(Ph, 206); U16(Ph, 406);
+        std::vector<uint8_t> PS(800);
+        PS.resize(mslz_encode(W, MSLZ_HELP, T.data() + 50, 400, nullptr, 0, PS.data(), PS.size()));
+        Ph.insert(Ph.end(), PS.begin(), PS.end());
+        mslz_free(W);
+        std::vector<uint8_t> Sys;
+        U16(Sys, 0x036C); U16(Sys, 33); U16(Sys, 1); U32(Sys, 0); U16(Sys, 4);
+        std::vector<uint8_t> Bm(T.begin() + 100, T.begin() + 900);
+        const std::vector<std::pair<std::string, std::vector<uint8_t> *>> Files = { { "|Phrases", &Ph }, { "|SYSTEM", &Sys }, { "|TOPIC", &Topic }, { "|bm0", &Bm } };
+        std::vector<uint8_t> H;
+        U32(H, 0x00035F3Fu); U32(H, 0); U32(H, 0xFFFFFFFFu); U32(H, 0);
+        std::vector<size_t> At;
+        for (auto &F : Files) { At.push_back(H.size()); U32(H, uint32_t(9 + F.second->size())); U32(H, uint32_t(F.second->size())); H.push_back(0); H.insert(H.end(), F.second->begin(), F.second->end()); }
+        const size_t Dir = H.size(), Ps = 256;
+        U32(H, uint32_t(9 + 38 + Ps)); U32(H, uint32_t(38 + Ps)); H.push_back(4);
+        U16(H, 0x293B); U16(H, 0x0402); U16(H, Ps); H.push_back('z'); H.push_back('4'); for (int I = 0; I < 14; ++I) H.push_back(0);
+        U16(H, 0); U16(H, 0); U16(H, 0); U16(H, 0xFFFF); U16(H, 1); U16(H, 1); U32(H, uint32_t(Files.size()));
+        size_t Pg = H.size();
+        U16(H, 0); U16(H, uint32_t(Files.size())); U16(H, 0xFFFF); U16(H, 0xFFFF);
+        for (size_t I = 0; I < Files.size(); ++I) { H.insert(H.end(), Files[I].first.begin(), Files[I].first.end()); H.push_back(0); U32(H, uint32_t(At[I])); }
+        H.resize(Pg + Ps, 0);
+        P32(H, 4, uint32_t(Dir)); P32(H, 12, uint32_t(H.size()));
+        NxCoded X = NxRound("WINHELP", 1, H);
+        const plugins::Member *Tm = NxFind(X.Ms, "|TOPIC"), *Pm = NxFind(X.Ms, "|Phrases"), *Bmm = NxFind(X.Ms, "|bm0");
+        CHECK(X.Ok && Tm && Pm && Bmm && Tm->size == 12 + Dec.size() && Pm->size == 14 + 400 && Bmm->size == Bm.size());
+        if (X.Ok && Tm && Tm->extents.size() == 1) CHECK(std::memcmp(X.C.data() + Tm->extents[0].at + 12, Dec.data(), Dec.size()) == 0);
+        if (X.Ok && Pm && Pm->extents.size() == 1) CHECK(std::memcmp(X.C.data() + Pm->extents[0].at + 14, T.data() + 50, 400) == 0);
+        CHECK(X.R.size() < 1000);   // (the held-out head is the predictor's: no fix)
+    }
+    // ---- ZFS 2: one LZO1Y file (a first run of 8, an M2 match of 8 at distance 8, the end), one stored
+    {
+        const std::string Lit8 = "RIFFWAVE";
+        std::vector<uint8_t> S = { uint8_t(17 + 8) };
+        S.insert(S.end(), Lit8.begin(), Lit8.end());
+        S.push_back(uint8_t((8 + 1) << 4 | (7 & 3) << 2)); S.push_back(uint8_t(7 >> 2));   // (LZO1Y M2: 8 bytes, 8 back)
+        S.push_back(0x11); S.push_back(0); S.push_back(0);
+        std::vector<uint8_t> A = { 'Z', 'F', 'S', 'F' };
+        U32(A, 1); U32(A, 16); U32(A, 2); U32(A, 2); U32(A, 0); U32(A, 28);
+        size_t Blk = A.size();
+        U32(A, 0); A.resize(A.size() + 2 * 36, 0);
+        auto Ent = [&](int I, const char *Name, uint32_t Method, const std::vector<uint8_t> &Data, uint32_t Ds) {
+            size_t E = Blk + 4 + size_t(I) * 36;
+            std::memcpy(A.data() + E, Name, std::strlen(Name));
+            P32(A, E + 16, uint32_t(A.size())); P32(A, E + 20, uint32_t(I)); P32(A, E + 24, uint32_t(Data.size())); P32(A, E + 28, 0); P32(A, E + 32, Method | Ds << 8);
+            A.insert(A.end(), Data.begin(), Data.end());
+        };
+        Ent(0, "01sgc12.wav", 4, S, 16);
+        std::vector<uint8_t> Stored(T.begin(), T.begin() + 700);
+        Ent(1, "a2fnsg16.pix", 0, Stored, 0);
+        NxCoded X = NxRound("ZFS", 2, A);
+        const plugins::Member *M = NxFind(X.Ms, "01sgc12.wav");
+        CHECK(X.Ok && M && M->size == 16 && M->extents.size() == 1);
+        if (X.Ok && M && M->extents.size() == 1) CHECK(std::memcmp(X.C.data() + M->extents[0].at, "RIFFWAVERIFFWAVE", 16) == 0);
+    }
+    // ---- RE2ADT and RE2BIN 2: a stream written by re2lz_encode from a record by hand (flat codes: main 9 bits, distance
+    // 4 bits), with no fix (the predictor's own parse)
+    {
+        std::vector<uint8_t> Hb; unsigned Cur = 0, Fill = 0; size_t Nb = 0;
+        auto Bit = [&](unsigned B) { Cur = Cur << 1 | (B & 1); ++Nb; if (++Fill == 8) { Hb.push_back(uint8_t(Cur)); Cur = Fill = 0; } };
+        auto Gamma = [&](unsigned V) { unsigned Z = 0; while ((V >> (Z + 1)) > 0) ++Z; for (unsigned I = 0; I < Z; ++I) Bit(0); for (int I = int(Z); I >= 0; --I) Bit(V >> I); };
+        for (unsigned I = 0; I < 16; ++I) { if (I == 9 || I == 10) { Bit(1); Gamma(1); } else Bit(0); }
+        Bit(1); Gamma(1); Bit(0); Gamma(511);
+        Bit(1); Gamma(4); for (unsigned I = 1; I < 16; ++I) Bit(0);
+        if (Fill) Hb.push_back(uint8_t(Cur << (8 - Fill)));
+        auto Stream = [&](const uint8_t *D, size_t N) {
+            // the item count: the predictor's items (literals and matches) are not known here; a first pass with a
+            // large count tells re2lz_encode nothing, so count them: decode-free, by making the stream with each count
+            for (unsigned Cnt = 1; Cnt < 65536; ++Cnt) {
+                std::vector<uint8_t> Rec = { 0x7F, 0xFE, 0xFB, 0xFF, 1 };
+                auto V = [&](uint64_t X) { do { uint8_t B = X & 0x7F; X >>= 7; Rec.push_back(B | (X ? 0x80 : 0)); } while (X); };
+                V(Cnt); V(Nb); Rec.insert(Rec.end(), Hb.begin(), Hb.end()); V(0); V(0);
+                std::vector<uint8_t> Out(N * 2 + 64);
+                size_t M = re2lz_encode(D, N, Rec.data(), Rec.size(), Out.data(), Out.size());
+                if (M != SIZE_MAX && M <= Out.size()) { Out.resize(M); return Out; }
+            }
+            return std::vector<uint8_t>();
+        };
+        std::vector<uint8_t> Adt = Stream(T.data(), 3000);
+        CHECK(!Adt.empty());
+        NxCoded X = NxRound("RE2ADT", 1, Adt);
+        CHECK(X.Ok && X.C.size() == 3000 && std::memcmp(X.C.data(), T.data(), 3000) == 0);
+        std::vector<uint8_t> E2 = Stream(T.data() + 4000, 2500);
+        std::vector<uint8_t> Bin;
+        for (int I = 0; I < 16; ++I) U32(Bin, I == 0 ? 64 : I == 5 ? uint32_t(64 + Adt.size()) : 0);
+        Bin.insert(Bin.end(), Adt.begin(), Adt.end());
+        Bin.insert(Bin.end(), E2.begin(), E2.end());
+        NxCoded Y = NxRound("RE2BIN", 2, Bin);
+        const plugins::Member *M = NxFind(Y.Ms, "0005.bin");
+        CHECK(Y.Ok && Y.Ms.size() == 2 && M && M->size == 2500 && M->extents.size() == 1);
+        if (Y.Ok && M && M->extents.size() == 1) CHECK(std::memcmp(Y.C.data() + M->extents[0].at, T.data() + 4000, 2500) == 0);
+    }
+    // ---- ASSETCAR: a BOM store of one rendition, two LZFSE chunks
+    {
+        auto BE = [](std::vector<uint8_t> &B, uint32_t V) { for (int I = 3; I >= 0; --I) B.push_back(uint8_t(V >> (8 * I))); };
+        auto PBE = [](std::vector<uint8_t> &B, size_t At, uint32_t V) { for (int I = 0; I < 4; ++I) B[At + I] = uint8_t(V >> (8 * (3 - I))); };
+        std::vector<uint8_t> R = { 'I', 'S', 'T', 'C' };
+        U32(R, 1); U32(R, 0); U32(R, 64); U32(R, 47); U32(R, 100);
+        R.insert(R.end(), { 'B', 'G', 'R', 'A' }); U32(R, 1); U32(R, 0); U16(R, 10); U16(R, 0);
+        const std::string Nm = "Icon_128x128.png";
+        std::vector<uint8_t> Name(128, 0); std::memcpy(Name.data(), Nm.data(), Nm.size());
+        R.insert(R.end(), Name.begin(), Name.end());
+        U32(R, 0); U32(R, 0); U32(R, 0); U32(R, 0);
+        size_t Pay = R.size();
+        R.insert(R.end(), { 'M', 'L', 'E', 'C' }); U32(R, 1); U32(R, 4); U32(R, 2);
+        for (int J = 0; J < 2; ++J) {
+            std::vector<uint8_t> S(12000);
+            S.resize(lzfsex_encode(T.data() + 6000 * J, 6000, S.data(), S.size()));
+            R.insert(R.end(), { 'K', 'C', 'B', 'C' }); U32(R, 0); U32(R, 0); U32(R, 16); U32(R, uint32_t(S.size()));
+            R.insert(R.end(), S.begin(), S.end());
+        }
+        P32(R, 180, uint32_t(R.size() - Pay));
+        std::vector<uint8_t> A = { 'B', 'O', 'M', 'S', 't', 'o', 'r', 'e' };
+        BE(A, 1); BE(A, 4); for (int I = 0; I < 4; ++I) BE(A, 0);
+        A.resize(512, 0);
+        uint32_t Addr[4], Len[4];
+        Addr[1] = uint32_t(A.size()); A.insert(A.end(), { 't', 'r', 'e', 'e' }); BE(A, 1); BE(A, 3); BE(A, 4096); BE(A, 1); A.push_back(0); Len[1] = uint32_t(A.size()) - Addr[1];
+        Addr[2] = uint32_t(A.size()); A.insert(A.end(), R.begin(), R.end()); Len[2] = uint32_t(R.size());
+        Addr[3] = uint32_t(A.size()); A.push_back(0); A.push_back(1); A.push_back(0); A.push_back(1); BE(A, 0); BE(A, 0); BE(A, 2); BE(A, 1); Len[3] = uint32_t(A.size()) - Addr[3];
+        uint32_t Vo = uint32_t(A.size());
+        BE(A, 1); BE(A, 1); A.push_back(10); for (char C : std::string("RENDITIONS")) A.push_back(uint8_t(C));
+        uint32_t Io = uint32_t(A.size());
+        BE(A, 4); BE(A, 0); BE(A, 0); for (int K = 1; K < 4; ++K) { BE(A, Addr[K]); BE(A, Len[K]); }
+        PBE(A, 16, Io); PBE(A, 20, uint32_t(A.size()) - Io); PBE(A, 24, Vo); PBE(A, 28, Io - Vo);
+        NxCoded X = NxRound("ASSETCAR", 1, A);
+        const plugins::Member *M = NxFind(X.Ms, Nm);
+        CHECK(X.Ok && X.Ms.size() == 1 && M && M->size == 12000 && M->extents.size() == 1);
+        if (X.Ok && M && M->extents.size() == 1) CHECK(std::memcmp(X.C.data() + M->extents[0].at, T.data(), 12000) == 0);
+        CHECK(X.R.size() < A.size() - 5000);
     }
 }

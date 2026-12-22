@@ -1,0 +1,312 @@
+/* test_winhelp.c - the WINHELP plugin (src/plugins/winhelp.c). Help files written here: WinHelp 4 style (|SYSTEM minor
+ * 33, compressed |TOPIC in 4096- or 2048-byte blocks padded with zeros, a compressed |Phrases, stored bitmaps, unused
+ * space after files, freed blocks between them, the directory in the middle, a one-level and a two-level B+ tree),
+ * WinHelp 3.0 style (minor 15: nothing compressed), a |TOPIC block that does not decode (|TOPIC kept as it is), two
+ * names of one file; members checked against the decoded bytes; refusals (magic, size, overlapping files, a directory
+ * that leads nowhere) and damaged files and records. With file arguments: each real file is made again. */
+#include "mslz.h"
+
+#include "pcodec.h"
+#include "ppc.h"
+
+typedef struct hfile { const char *name; ptest_buf data; size_t slack, gap; } hfile;
+
+static void put32(ptest_buf *b, size_t at, uint32_t v) { p32(b->p + at, v); }
+
+/* the help file of files f[0, n) (in that order), the directory after file dir_after (n: at the end), pages of psize
+ * bytes, two levels when two_level */
+static ptest_buf build(hfile *f, size_t n, size_t dir_after, unsigned psize, int two_level, size_t **at_out)
+{
+    ptest_buf o = { 0 };
+    static size_t at[64];
+    w32(&o, 0x00035F3F); w32(&o, 0); w32(&o, 0xFFFFFFFF); w32(&o, 0);
+    size_t dir_at = 0;
+    for (size_t i = 0; i <= n; ++i) {
+        if (i == dir_after || (i == n && dir_after >= n)) {
+            /* the directory: a placeholder, filled below */
+            dir_at = o.n;
+            size_t npages = two_level ? 3 : 1, used = 38 + npages * psize;
+            w32(&o, (uint32_t)(9 + used + 5)); w32(&o, (uint32_t)used); w8(&o, 4);
+            for (size_t k = 0; k < used + 5; ++k) w8(&o, 0);
+        }
+        if (i == n) break;
+        for (size_t k = 0; k < f[i].gap; ++k) w8(&o, 0xEE);   /* a freed block */
+        at[i] = o.n;
+        w32(&o, (uint32_t)(9 + f[i].data.n + f[i].slack)); w32(&o, (uint32_t)f[i].data.n); w8(&o, 0);
+        wbytes(&o, f[i].data.p, f[i].data.n);
+        for (size_t k = 0; k < f[i].slack; ++k) w8(&o, 0);
+    }
+    put32(&o, 4, (uint32_t)dir_at);
+    put32(&o, 12, (uint32_t)o.n);
+    unsigned char *b = o.p + dir_at + 9;
+    size_t npages = two_level ? 3 : 1;
+    b[0] = 0x3B; b[1] = 0x29; b[2] = 0x02; b[3] = 0x04; b[4] = (unsigned char)psize; b[5] = (unsigned char)(psize >> 8);
+    memcpy(b + 6, "z4", 2);
+    b[26] = 0; b[27] = 0;                        /* root page 0 */
+    b[28] = 0xFF; b[29] = 0xFF;
+    b[30] = (unsigned char)npages; b[32] = two_level ? 2 : 1;
+    p32(b + 34, (uint32_t)n);
+    unsigned char *pages = b + 38;
+    if (!two_level) {
+        unsigned char *q = pages;
+        q[2] = (unsigned char)n; q[4] = 0xFF; q[5] = 0xFF; q[6] = 0xFF; q[7] = 0xFF;
+        size_t p = 8;
+        for (size_t i = 0; i < n; ++i) { size_t L = strlen(f[i].name); memcpy(q + p, f[i].name, L + 1); p32(q + p + L + 1, (uint32_t)at[i]); p += L + 5; }
+    } else {
+        /* page 0: the index (first child: page 1); leaves 1 and 2 */
+        unsigned char *q = pages;
+        q[2] = 1; q[4] = 1; q[5] = 0;
+        memcpy(q + 6, "|m", 3); q[9] = 2; q[10] = 0;
+        size_t half = n / 2;
+        for (int pg = 1; pg <= 2; ++pg) {
+            q = pages + (size_t)pg * psize;
+            size_t from = pg == 1 ? 0 : half, to = pg == 1 ? half : n;
+            q[2] = (unsigned char)(to - from);
+            q[4] = pg == 1 ? 0xFF : 1; q[5] = pg == 1 ? 0xFF : 0;
+            q[6] = pg == 1 ? 2 : 0xFF; q[7] = pg == 1 ? 0 : 0xFF;
+            size_t p = 8;
+            for (size_t i = from; i < to; ++i) { size_t L = strlen(f[i].name); memcpy(q + p, f[i].name, L + 1); p32(q + p + L + 1, (uint32_t)at[i]); p += L + 5; }
+        }
+    }
+    if (at_out) *at_out = at;
+    return o;
+}
+
+static ptest_buf sys_file(unsigned minor, unsigned flags)
+{
+    ptest_buf s = { 0 };
+    w16(&s, 0x036C); w16(&s, minor); w16(&s, 1); w32(&s, 0x34567890); w16(&s, flags);
+    wbytes(&s, "\x01\0\x0bHelp title\0", 14);
+    return s;
+}
+
+/* |TOPIC of the decoded text t[0, n) in blocks of bs bytes (each block's stream padded with zeros to the block's end
+ * but the last); *dec: what each block decodes to, headers included, back to back (the member) */
+/* |TOPIC: TOPICLINK records (a 21-byte head: the record's size, the second data's size, the previous and the next
+ * record's places, the first data's size, the type; every fifth a topic header, type 2, with its 28-byte TOPICHEADER)
+ * around the text t[0, n), cut into blocks of CH decoded bytes; each block's stream is the predictor's with the heads
+ * (and topic headers) held out, as the Help compiler wrote them, then zeros to the block's end but the last. *dec: what
+ * each block decodes to, headers included, back to back (the member). */
+#define CH 3000u
+static ptest_buf topic(const unsigned char *t, size_t n, unsigned bs, ptest_buf *dec, int break_block)
+{
+    ptest_buf o = { 0 }, g = { 0 }, lit = { 0 };
+    memset(dec, 0, sizeof *dec);
+    /* the records back to back, and which bytes are held out */
+    size_t at = 0, prev = 0xFFFFFFFFu;
+    for (int k = 0; at < n; ++k) {
+        size_t take = 40 + (size_t)(rnd() % 400), d1 = k % 5 == 0 ? 21 + 28 : 21 + 8;
+        if (take > n - at) take = n - at;
+        size_t me = g.n, size = d1 + take;
+        uint32_t pos_me = (uint32_t)((me / CH) << 14 | (12 + me % CH));
+        uint32_t nxt = at + take < n ? (uint32_t)(((me + size) / CH) << 14 | (12 + (me + size) % CH)) : 0xFFFFFFFFu;
+        w32(&g, (uint32_t)size); w32(&g, (uint32_t)take); w32(&g, (uint32_t)prev); w32(&g, nxt); w32(&g, (uint32_t)d1);
+        w8(&g, k % 5 == 0 ? 2 : 0x20);
+        for (size_t i = 21; i < d1; ++i) w8(&g, (unsigned)("\x80\x02 topic \x01head\x00 of the help file"[(i - 21) % 32]));   /* (the same in every record: a match there unless held out) */
+        wbytes(&g, t + at, take);
+        for (size_t i = 0; i < size; ++i) w8(&lit, i < 20 || (k % 5 == 0 && i >= 21 && i < d1));
+        prev = pos_me;
+        at += take;
+    }
+    mslz *w = mslz_new();
+    unsigned char *s = malloc(70000), *d = malloc(70000);
+    size_t nb = (g.n + CH - 1) / CH;
+    for (size_t blk = 0; blk < nb; ++blk) {
+        size_t from = blk * CH, cn = g.n - from < CH ? g.n - from : CH;
+        /* the first record that begins in the block */
+        uint32_t first = 0xFFFFFFFFu;
+        for (size_t r = 0; r < g.n;) { if (r >= from && r < from + cn) { first = (uint32_t)(blk << 14 | (12 + r - from)); break; } r += g32(g.p + r); }
+        unsigned char h[12];
+        p32(h, 0); p32(h + 4, first); p32(h + 8, 0);
+        wbytes(&o, h, 12);
+        wbytes(dec, h, 12);
+        size_t m = mslz_encode_lit(w, MSLZ_HELP, g.p + from, lit.p + from, cn, NULL, 0, s, 70000);
+        CHECK(m <= bs - 12);
+        size_t sn = m;
+        if (blk + 1 < nb) { memset(s + m, 0, bs - 12 - m); sn = bs - 12; }   /* padding: zeros (eight literal zeros a byte) */
+        if ((int)blk == break_block) { s[0] |= 1; s[1] = 0x40; s[2] = 0x00; }   /* a match reaching before the start */
+        wbytes(&o, s, sn);
+        size_t dn = 0;
+        if (mslz_decode_all(MSLZ_HELP, s, sn, d, 70000, &dn) != SIZE_MAX) wbytes(dec, d, dn);
+    }
+    free(s); free(d); free(g.p); free(lit.p);
+    mslz_free(w);
+    return o;
+}
+
+static ptest_buf phrases(const unsigned char *t, size_t n, ptest_buf *dec)
+{
+    ptest_buf o = { 0 };
+    memset(dec, 0, sizeof *dec);
+    unsigned np = 40;
+    w16(&o, np); w16(&o, 0x0100); w32(&o, (uint32_t)n);
+    for (unsigned i = 0; i <= np; ++i) w16(&o, (unsigned)(2 * (np + 1) + i * (n / np)));
+    wbytes(dec, o.p, o.n);
+    mslz *w = mslz_new();
+    unsigned char *s = malloc(n * 2 + 64);
+    size_t m = mslz_encode(w, MSLZ_HELP, t, n, NULL, 0, s, n * 2 + 64);
+    wbytes(&o, s, m);
+    wbytes(dec, t, n);
+    free(s);
+    mslz_free(w);
+    return o;
+}
+
+static ptest_buf blob(int kind, size_t n) { ptest_buf b = { 0 }; unsigned char *p = malloc(n ? n : 1); pc_data(kind, p, n); wbytes(&b, p, n); free(p); return b; }
+
+static void member_is(const listing *l, const ptest_buf *c, const char *name, const ptest_buf *want)
+{
+    check_member(l, c, name, want->p, want->n);
+}
+
+static void case_v4(unsigned bs, int two_level, int break_block)
+{
+    char label[64], err[256], stats[256];
+    snprintf(label, sizeof label, "winhelp-v4-%u%s%s", bs, two_level ? "-2lev" : "", break_block >= 0 ? "-broken" : "");
+    static unsigned char T[60000];
+    pc_data(1, T, sizeof T);
+    ptest_buf tdec, pdec;
+    hfile f[6];
+    memset(f, 0, sizeof f);
+    f[0].name = "|Phrases"; f[0].data = phrases(T + 100, 7000, &pdec); f[0].slack = 0;
+    f[1].name = "|SYSTEM"; f[1].data = sys_file(33, bs == 2048 ? 8 : 4); f[1].slack = 9; f[1].gap = 300;
+    f[2].name = "|TOPIC"; f[2].data = topic(T, sizeof T, bs, &tdec, break_block); f[2].slack = 9;
+    f[3].name = "|FONT"; f[3].data = blob(3, 344);
+    f[4].name = "|bm0"; f[4].data = blob(0, 13333); f[4].gap = 1490;
+    f[5].name = "|bm1"; f[5].data = blob(2, 0);
+    ptest_buf a = build(f, 6, 3, 1024, two_level, NULL), c, rec;
+    ptest_mem m;
+    vg_reader r = ptest_reader(&m, a.p, a.n);
+    CHECK(P->recognise(&r));
+    listing l;
+    CHECK(do_list(a.p, a.n, &l, err) == VG_OK && l.n == 6);
+    CHECK(round_trip(label, a.p, a.n, &c, &rec, 60, stats));
+    fprintf(stderr, "  %s: %zu bytes, record %zu: %s\n", label, a.n, rec.n, stats);
+    member_is(&l, &c, "|Phrases", &pdec);
+    if (break_block < 0) { member_is(&l, &c, "|TOPIC", &tdec); CHECK(strstr(stats, "made again") && strstr(stats, ", 0 kept")); }
+    else { member_is(&l, &c, "|TOPIC", &f[2].data); }
+    member_is(&l, &c, "|SYSTEM", &f[1].data);
+    member_is(&l, &c, "|bm0", &f[4].data);
+    member_is(&l, &c, "|bm1", &f[5].data);
+    /* the predictor's own streams: no fixes but the padding's (a run each): the record is the freed blocks, the
+     * directory and the headers, and a few bytes a block (its segments, its padding's run) */
+    if (break_block < 0) CHECK(rec.n < 1790 + 38 + (two_level ? 3 : 1) * 1024 + 400 + 30 * (f[2].data.n / bs + 1));
+    free_listing(&l);
+    free(c.p); free(rec.p);
+    if (!two_level && bs == 4096 && break_block < 0) {
+        fuzz_archive(label, a.p, a.n, 60);
+        fuzz_record(label, a.p, a.n, 150);
+        /* refusals */
+        unsigned char *x = malloc(a.n);
+        memcpy(x, a.p, a.n); x[0] ^= 1;
+        CHECK(do_list(x, a.n, &l, err) == VG_ERR); free_listing(&l);
+        vg_reader rx = ptest_reader(&m, x, a.n);
+        CHECK(!P->recognise(&rx));
+        memcpy(x, a.p, a.n); p32(x + 12, (uint32_t)a.n + 1);
+        rx = ptest_reader(&m, x, a.n);
+        CHECK(!P->recognise(&rx) && do_list(x, a.n, &l, err) == VG_ERR); free_listing(&l);
+        /* a file reaching into the next */
+        size_t *at;
+        ptest_buf a2 = build(f, 6, 3, 1024, 0, &at);
+        p32(a2.p + at[3], g32(a2.p + at[3]) + 20000);
+        CHECK(do_list(a2.p, a2.n, &l, err) == VG_ERR && strstr(err, "winhelp"));
+        free_listing(&l);
+        free(a2.p);
+        free(x);
+    }
+    for (int i = 0; i < 6; ++i) free(f[i].data.p);
+    free(a.p); free(tdec.p); free(pdec.p);
+}
+
+static void case_v3(void)
+{
+    char err[256], stats[256];
+    static unsigned char T[20000];
+    pc_data(1, T, sizeof T);
+    hfile f[3];
+    memset(f, 0, sizeof f);
+    f[0].name = "|SYSTEM"; f[0].data = sys_file(15, 0);
+    f[1].name = "|TOPIC"; f[1].data = blob(1, 9000);
+    f[2].name = "|Phrases"; f[2].data = blob(1, 3000);
+    ptest_buf a = build(f, 3, 0, 2048, 0, NULL), c, rec;
+    listing l;
+    CHECK(do_list(a.p, a.n, &l, err) == VG_OK && l.n == 3);
+    CHECK(round_trip("winhelp-v3", a.p, a.n, &c, &rec, 30, stats) && strstr(stats, "0 made again, 0 with fixes, 0 kept"));
+    member_is(&l, &c, "|TOPIC", &f[1].data);
+    member_is(&l, &c, "|Phrases", &f[2].data);
+    free_listing(&l);
+    free(c.p); free(rec.p);
+    /* two names of one file */
+    {
+        size_t *at;
+        ptest_buf a2 = build(f, 3, 0, 2048, 0, &at);
+        /* point |Phrases at |TOPIC's header */
+        unsigned char *dir = a2.p + g32(a2.p + 4) + 9 + 38;
+        size_t p = 8;
+        for (int i = 0; i < 3; ++i) { size_t L = strlen((char *)dir + p); if (i == 2) p32(dir + p + L + 1, (uint32_t)at[1]); p += L + 5; }
+        /* (the old |Phrases is now a freed block) */
+        CHECK(do_list(a2.p, a2.n, &l, err) == VG_OK && l.n == 3);
+        const lmember *x = find_member(&l, "|Phrases"), *y = find_member(&l, "|TOPIC");
+        CHECK(x && y && x->at == y->at && x->size == 9000);
+        free_listing(&l);
+        CHECK(round_trip("winhelp-twonames", a2.p, a2.n, &c, &rec, 20, stats));
+        free(c.p); free(rec.p);
+        free(a2.p);
+    }
+    for (int i = 0; i < 3; ++i) free(f[i].data.p);
+    free(a.p);
+}
+
+
+/* one |TOPIC block (no padding) of records and topic headers written with their heads held out as the Help compiler
+ * did: every stream made again with no fix */
+static void case_one_block(void)
+{
+    static unsigned char T[2400];
+    pc_data(1, T, sizeof T);
+    ptest_buf tdec, pdec, c, rec;
+    hfile f[5];
+    memset(f, 0, sizeof f);
+    f[0].name = "|Phrases"; f[0].data = phrases(T + 100, 900, &pdec);
+    f[1].name = "|SYSTEM"; f[1].data = sys_file(33, 4);
+    f[2].name = "|TOPIC"; f[2].data = topic(T, sizeof T, 4096, &tdec, -1);
+    CHECK(f[2].data.n <= 4096);
+    /* Hall compression: |PhrIndex's header states |PhrImage's decoded and stored sizes */
+    {
+        mslz *w = mslz_new();
+        unsigned char s[3000];
+        size_t m = mslz_encode(w, MSLZ_HELP, T + 300, 1500, NULL, 0, s, sizeof s);
+        mslz_free(w);
+        f[3].name = "|PhrImage"; wbytes(&f[3].data, s, m);
+        f[4].name = "|PhrIndex"; w32(&f[4].data, 1); w32(&f[4].data, 40); w32(&f[4].data, 30); w32(&f[4].data, 1500); w32(&f[4].data, (uint32_t)m); w32(&f[4].data, 0);
+        for (int i = 0; i < 30; ++i) w8(&f[4].data, (unsigned)(i * 7));
+    }
+    ptest_buf a = build(f, 5, 3, 1024, 0, NULL);
+    char stats[256] = "";
+    CHECK(round_trip("winhelp-one-block", a.p, a.n, &c, &rec, 20, stats) && strstr(stats, "3 made again, 0 with fixes, 0 kept"));
+    if (!strstr(stats, "3 made again, 0 with fixes")) fprintf(stderr, "  one block: %s\n", stats);
+    listing l;
+    char err[256];
+    CHECK(do_list(a.p, a.n, &l, err) == VG_OK);
+    member_is(&l, &c, "|TOPIC", &tdec);
+    check_member(&l, &c, "|PhrImage", T + 300, 1500);
+    free_listing(&l);
+    free(c.p); free(rec.p);
+    for (int i = 0; i < 5; ++i) free(f[i].data.p);
+    free(a.p); free(tdec.p); free(pdec.p);
+}
+
+int main(int argc, char **argv)
+{
+    P = vg_plugin_find("WINHELP", 1);
+    CHECK(P != NULL);
+    if (!P) return PTEST_DONE();
+    if (argc > 1) { for (int i = 1; i < argc; ++i) real_file(argv[i], NULL); return PTEST_DONE(); }
+    fprintf(stderr, "WINHELP\n");
+    case_v4(4096, 0, -1);
+    case_v4(2048, 1, -1);
+    case_v4(4096, 1, 2);
+    case_v3();
+    case_one_block();
+    return PTEST_DONE();
+}

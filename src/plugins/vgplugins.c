@@ -305,6 +305,15 @@ extern const vg_plugin vg_plugin_j2samp;
 extern const vg_plugin vg_plugin_uepak5;
 extern const vg_plugin vg_plugin_uepak6;
 /* (end arc-oodle-c) */
+/* arc-codecs2 */
+extern const vg_plugin vg_plugin_szdd;
+extern const vg_plugin vg_plugin_isboot;
+extern const vg_plugin vg_plugin_winhelp;
+extern const vg_plugin vg_plugin_zfs2;
+extern const vg_plugin vg_plugin_re2adt;
+extern const vg_plugin vg_plugin_re2bin2;
+extern const vg_plugin vg_plugin_assetcar;
+/* (end arc-codecs2) */
 /* (end archives-1221) */
 const vg_plugin *const vg_plugins[] = {
     &vg_plugin_afs,
@@ -603,6 +612,15 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_uepak5,
     &vg_plugin_uepak6,
     /* (end arc-oodle-c) */
+    /* arc-codecs2 */
+    &vg_plugin_szdd,
+    &vg_plugin_isboot,
+    &vg_plugin_winhelp,
+    &vg_plugin_zfs2,
+    &vg_plugin_re2adt,
+    &vg_plugin_re2bin2,
+    &vg_plugin_assetcar,
+    /* (end arc-codecs2) */
     /* (end archives-1221) */
     NULL
 };

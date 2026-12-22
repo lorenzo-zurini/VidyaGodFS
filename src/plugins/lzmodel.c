@@ -187,8 +187,10 @@ static uint32_t rc_gamma(rcoder *c, gam *g, uint32_t v)
 typedef struct tk { uint32_t pos, len, dist; } tk;
 
 typedef struct fmtinfo { uint32_t lmin, lmax, dmax; } fmtinfo;
-static const fmtinfo FI[5] = { { 0, 0, 0 }, { 2, 1u << 30, 49151 }, { 3, 1028, 131072 }, { 3, 273, 4096 }, { 2, 258, 131071 } };
-#define FMT_MAX LZM_QLZ3
+static const fmtinfo FI[6] = { { 0, 0, 0 }, { 2, 1u << 30, 49151 }, { 3, 1028, 131072 }, { 3, 273, 4096 }, { 2, 258, 131071 },
+                                { 2, 1u << 30, 49151 } };
+#define FMT_MAX LZM_LZO1Y
+#define IS_LZO(f) ((f) == LZM_LZO1X || (f) == LZM_LZO1Y)
 
 #define LZO_D2 1024u      /* an LZO1X 2-byte match, at most this far back */
 
@@ -197,7 +199,8 @@ static inline int allowed(int fmt, uint32_t L, uint32_t D, uint32_t run)
 {
     if (D == 0) return 0;
     switch (fmt) {
-    case LZM_LZO1X: return L == 2 ? run >= 1 && run <= 3 && D <= LZO_D2 : L >= 3 && D <= 49151;
+    case LZM_LZO1X:
+    case LZM_LZO1Y: return L == 2 ? run >= 1 && run <= 3 && D <= LZO_D2 : L >= 3 && D <= 49151;
     case LZM_REFPACK: return L >= 3 && L <= 1028 && (L == 3 ? D <= 1024 : L == 4 ? D <= 16384 : D <= 131072);
     case LZM_YAZ0: return L >= 3 && L <= 273 && D <= 4096;
     case LZM_QLZ3: return L >= 2 && L <= 258 && D <= 131071 && (L >= 3 || D >= 1);
@@ -268,7 +271,7 @@ static int lz_ext(lzcur *c, uint64_t base, uint64_t *v)
 }
 
 /* one instruction from c (lztok.c's reading): 0 read, 1 the end, -1 not an instruction */
-static int lz_next(lzcur *c, int *state, uint64_t *mlen, uint64_t *dist, uint64_t *lit)
+static int lz_next(lzcur *c, int *state, uint64_t *mlen, uint64_t *dist, uint64_t *lit, int y)
 {
     if (c->i >= c->n) return -1;
     unsigned t = c->p[c->i++];
@@ -289,7 +292,7 @@ static int lz_next(lzcur *c, int *state, uint64_t *mlen, uint64_t *dist, uint64_
         if (c->i >= c->n) return -1;
         unsigned h = c->p[c->i++];
         if (*state < 4) { *dist = ((uint64_t)h << 2) + (t >> 2) + 1; *mlen = 2; }
-        else { *dist = ((uint64_t)h << 2) + (t >> 2) + 2049; *mlen = 3; }
+        else { *dist = ((uint64_t)h << 2) + (t >> 2) + (y ? 1025 : 2049); *mlen = 3; }
         *lit = t & 3;
     } else if (t < 32) {
         uint64_t L = t & 7;
@@ -314,15 +317,15 @@ static int lz_next(lzcur *c, int *state, uint64_t *mlen, uint64_t *dist, uint64_
     } else {
         if (c->i >= c->n) return -1;
         unsigned h = c->p[c->i++];
-        *dist = ((uint64_t)h << 3) + ((t >> 2) & 7) + 1;
-        *mlen = t < 128 ? 3 + ((t >> 5) & 1) : 5 + ((t >> 5) & 3);
+        if (y) { *dist = ((uint64_t)h << 2) + ((t >> 2) & 3) + 1; *mlen = (t >> 4) - 1; }   /* LZO1Y's M2 */
+        else { *dist = ((uint64_t)h << 3) + ((t >> 2) & 7) + 1; *mlen = t < 128 ? 3 + ((t >> 5) & 1) : 5 + ((t >> 5) & 3); }
         *lit = t & 3;
     }
     *state = (int)*lit;
     return 0;
 }
 
-static int lzo_parse(const unsigned char *ops, size_t n, uint64_t H, uint64_t dn, parsed *P)
+static int lzo_parse(const unsigned char *ops, size_t n, uint64_t H, uint64_t dn, parsed *P, int y)
 {
     lzcur c = { ops, n, 0 };
     int state = -1;
@@ -332,7 +335,7 @@ static int lzo_parse(const unsigned char *ops, size_t n, uint64_t H, uint64_t dn
     for (;;) {
         size_t start = c.i;
         uint64_t mlen, dist, lit;
-        int r = lz_next(&c, &state, &mlen, &dist, &lit);
+        int r = lz_next(&c, &state, &mlen, &dist, &lit, y);
         if (r < 0) return -1;
         if (r == 1) break;
         if (mlen) {
@@ -373,19 +376,23 @@ static void lzo_ext(bbuf *o, uint32_t t) { while (t > 255) { t -= 255; bb_put(o,
 
 /* syn bit 0 clear: a 3-byte match 2049 to 3072 back after a literal run is sent in 2 bytes (lzo1x_999); set: in 4
  * (lzo1x_1). Bit 2: every match of 3 bytes or more in 3 or more (16-63), none in 2 (an encoder of one kind of match). */
-static void lzo_match(bbuf *o, int st, uint32_t L, uint32_t D, uint32_t lb, int syn)
+static void lzo_match(bbuf *o, int st, uint32_t L, uint32_t D, uint32_t lb, int syn, int y)
 {
     if (st < 0) st = 0;
     if (L == 2) {
         uint32_t off = D - 1;
         bb_put(o, ((off & 3) << 2) | lb);
         bb_put(o, off >> 2);
-    } else if (L <= 8 && D <= 2048 && !(syn & 4)) {
+    } else if (y && L <= 14 && D <= 1024 && !(syn & 4)) {   /* LZO1Y's M2 */
+        uint32_t off = D - 1;
+        bb_put(o, ((L + 1) << 4) | ((off & 3) << 2) | lb);
+        bb_put(o, off >> 2);
+    } else if (!y && L <= 8 && D <= 2048 && !(syn & 4)) {
         uint32_t off = D - 1;
         bb_put(o, ((L - 1) << 5) | ((off & 7) << 2) | lb);
         bb_put(o, off >> 3);
-    } else if (!(syn & 5) && L == 3 && D <= 3072 && st == 4) {
-        uint32_t off = D - 2049;
+    } else if (!(syn & 5) && L == 3 && D > (y ? 1024u : 2048u) && D <= (y ? 2048u : 3072u) && st == 4) {
+        uint32_t off = D - (y ? 1025 : 2049);
         bb_put(o, ((off & 3) << 2) | lb);
         bb_put(o, off >> 2);
     } else if (D <= 16384) {
@@ -671,7 +678,7 @@ static void qz_match(bbuf *o, uint32_t L, uint32_t D)
 static void emit_seg(int fmt, int syn, fstate *fs, const tk *T, size_t M, size_t k, uint64_t H, uint64_t end, uint32_t pad,
                      int npad, bbuf *o)
 {
-    if (fmt == LZM_LZO1X) {
+    if (IS_LZO(fmt)) {
         if (k == 0) {
             uint32_t R = (uint32_t)((M ? T[0].pos : end) - H);
             if (R) {
@@ -682,7 +689,7 @@ static void emit_seg(int fmt, int syn, fstate *fs, const tk *T, size_t M, size_t
         } else {
             const tk *m = &T[k - 1];
             uint32_t R = (uint32_t)((k < M ? T[k].pos : end) - (m->pos + m->len));
-            lzo_match(o, fs->st, m->len, m->dist, R <= 3 ? R : 0, syn);
+            lzo_match(o, fs->st, m->len, m->dist, R <= 3 ? R : 0, syn, fmt == LZM_LZO1Y);
             if (R > 3) { lzo_lits(o, R); fs->st = 4; }
             else fs->st = (int)R;
         }
@@ -728,11 +735,11 @@ static void emit_seg(int fmt, int syn, fstate *fs, const tk *T, size_t M, size_t
 static void state_after(int fmt, fstate *fs, const tk *T, size_t M, size_t k, uint64_t H, uint64_t end, const unsigned char *s,
                         size_t n)
 {
-    if (fmt == LZM_LZO1X) {
+    if (IS_LZO(fmt)) {
         lzcur c = { s, n, 0 };
         while (c.i < n) {
             uint64_t a, b, l;
-            if (lz_next(&c, &fs->st, &a, &b, &l)) break;
+            if (lz_next(&c, &fs->st, &a, &b, &l, fmt == LZM_LZO1Y)) break;
         }
     } else if (fmt == LZM_YAZ0 || fmt == LZM_QLZ3) {
         /* items are the stream's whatever its bytes: count them */
@@ -1209,7 +1216,7 @@ static lzm_params default_params(int fmt)
     lzm_params p;
     memset(&p, 0, sizeof p);
     p.finder = 0;
-    p.minm = fmt == LZM_LZO1X ? 2 : 3;
+    p.minm = IS_LZO(fmt) ? 2 : 3;
     p.hbits = 14;
     p.depth = 4;
     return p;
@@ -1268,7 +1275,7 @@ static void model_start(model *m, int fmt, const lzm_params *P, const unsigned c
     m->hb = hb;
     if (!P->finder) memset(m->head, 0, sizeof(uint32_t) << hb);
     memset(m->head3, 0, sizeof(uint32_t) << hb);
-    m->use2 = fmt == LZM_LZO1X && P->minm <= 2 && !P->finder;
+    m->use2 = IS_LZO(fmt) && P->minm <= 2 && !P->finder;
     if (m->use2) memset(m->head2, 0, sizeof(uint16_t) << 16);
     if (P->finder) memset(m->slot, 0, sizeof(uint32_t) << P->hbits);
     m->next_search = m->lit0 = (uint32_t)H;
@@ -1456,6 +1463,7 @@ int lzm_build(lzm_ctx *x, int fmt, const unsigned char *body, size_t nbody, cons
     if (!rc) {
         const unsigned char *dec = W + hist;
         int r = fmt == LZM_LZO1X ? lzt_lzo1x_build(x->ops.p, x->ops.n, dec, dn, dst, cs)
+                : fmt == LZM_LZO1Y ? lzt_lzo1y_build(x->ops.p, x->ops.n, dec, dn, dst, cs)
                 : fmt == LZM_REFPACK ? rp_build(x->ops.p, x->ops.n, dec, dn, dst, cs)
                 : fmt == LZM_YAZ0 ? yz_build(x->ops.p, x->ops.n, dec, dn, dst, cs) : lzt_qlz3_build(x->ops.p, x->ops.n, dec, dn, dst, cs);
         if (r) { seterr(err, errlen, "lzmodel: the ops do not make a stream of %zu bytes", cs); rc = -1; }
@@ -1482,7 +1490,7 @@ static size_t code_with(model *m, rcoder *c, int fmt, const lzm_params *P, const
 /* The syntax that sends the most boundaries as the stream has them (LZO1X: its two choices; the others have one). */
 static int syn_choice(int fmt, const parsed *P, const unsigned char *ops, uint64_t H, uint64_t end, uint64_t *mis)
 {
-    int best = 0, nsyn = fmt == LZM_LZO1X ? 8 : 1;
+    int best = 0, nsyn = IS_LZO(fmt) ? 8 : 1;
     uint64_t bmis = UINT64_MAX;
     bbuf o = { 0 };
     for (int syn = 0; syn < nsyn; syn++) {
@@ -1532,7 +1540,7 @@ static int candidates(int fmt, lzm_params *out)
 {
     int n = 0;
     lzm_params p = default_params(fmt);
-    if (fmt == LZM_LZO1X) {
+    if (IS_LZO(fmt)) {
         lzm_params q = p;
         q.finder = 1; q.minm = 3; q.start = 4; q.margin = 13;
         q.hbits = 15; out[n++] = q;                                 /* LZO 1's lzo1x_1 (and LZO Professional's) */
@@ -1545,7 +1553,7 @@ static int candidates(int fmt, lzm_params *out)
     for (uint8_t d = 1; d <= DEPTH_MAX; d *= 2) { p.depth = d; out[n++] = p; }
     p.depth = 4;
     p.far = 1; out[n++] = p;                                        /* ... of equal ones the farthest */
-    if (fmt == LZM_LZO1X) { p.far = 0; p.minm = 3; out[n++] = p; }  /* ... with no 2-byte matches */
+    if (IS_LZO(fmt)) { p.far = 0; p.minm = 3; out[n++] = p; }  /* ... with no 2-byte matches */
     return n;
 }
 
@@ -1591,7 +1599,7 @@ int lzm_make(lzm_ctx *x, int fmt, const unsigned char *ops, size_t ops_n, const 
     lzm_ctx *own = x ? NULL : lzm_ctx_new();
     if (!x && !(x = own)) { seterr(err, errlen, "lzmodel: out of memory"); return -1; }
     model *mp = &x->m;
-    int r = fmt == LZM_LZO1X ? lzo_parse(ops, ops_n, hist, dn, &P) : fmt == LZM_REFPACK ? rp_parse(ops, ops_n, hist, dn, &P)
+    int r = IS_LZO(fmt) ? lzo_parse(ops, ops_n, hist, dn, &P, fmt == LZM_LZO1Y) : fmt == LZM_REFPACK ? rp_parse(ops, ops_n, hist, dn, &P)
                                                                                    : fmt == LZM_YAZ0 ? yz_parse(ops, ops_n, hist, dn, &P)
                                                                                    : qz_parse(ops, ops_n, hist, dn, &P);
     if (r == -2) { rc = -1; goto done; }
