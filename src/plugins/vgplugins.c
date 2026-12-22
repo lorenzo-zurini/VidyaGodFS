@@ -184,6 +184,7 @@ extern const vg_plugin vg_plugin_ubihx;
 extern const vg_plugin vg_plugin_cpacnt;
 extern const vg_plugin vg_plugin_aklz;
 extern const vg_plugin vg_plugin_rnc;
+extern const vg_plugin vg_plugin_cpabnm;
 /* (end arc-codecs) */
 /* (end archives-1221) */
 const vg_plugin *const vg_plugins[] = {
@@ -362,6 +363,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_cpacnt,
     &vg_plugin_aklz,
     &vg_plugin_rnc,
+    &vg_plugin_cpabnm,
     /* (end arc-codecs) */
     /* (end archives-1221) */
     NULL
