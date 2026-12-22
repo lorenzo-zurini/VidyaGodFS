@@ -726,6 +726,9 @@ long eajdlz_ea(const unsigned char *dec, size_t dn, unsigned extra, unsigned cha
         long best = 2;
         while (s >= 0 && best < 0x1002) {
             const size_t q = (size_t)nptr[s];
+            /* (a candidate whose byte at the best length differs is not longer than the best: EA's walk takes only a
+             * longer one, so it is passed over without measuring) */
+            if (best >= mx || b[q + (size_t)best] != b[p + (size_t)best]) { s = nnext[s]; continue; }
             long l = 0;
             while (l < mx && b[q + (size_t)l] == b[p + (size_t)l]) ++l;
             if (l > best && (l <= 0x22 || (long)p - npos[s] < 0x10 || best <= 0x22)) { best = l; bn = s; }
