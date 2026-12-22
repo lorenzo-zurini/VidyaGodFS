@@ -61,11 +61,11 @@ static int make_codes(const tree *T, codes *C)
 {
     memset(C, 0, sizeof *C);
     if (T->t == 0 || T->t > 255) return VG_ERR;
-    /* depth-first from the root, each node at most once (a cycle or a shared node is refused) */
-    unsigned char seen[256] = { 0 }, path[256];
+    /* depth-first from the root (a cycle or a shared node is refused) */
+    unsigned char path[256];
     uint32_t stack_node[256];
     int stack_bit[256], depth = 0;
-    stack_node[0] = T->t - 1; stack_bit[0] = 0; seen[T->t - 1] = 1;
+    stack_node[0] = T->t - 1; stack_bit[0] = 0;
     while (depth >= 0) {
         uint32_t node = stack_node[depth];
         int b = stack_bit[depth];
@@ -79,8 +79,7 @@ static int make_codes(const tree *T, codes *C)
             for (int k = 0; k <= depth; ++k) if (path[k]) C->bits[v][k / 8] |= (unsigned char)(1u << (k % 8));
         } else {
             uint32_t c = v - 256;
-            if (c >= T->t || seen[c] || depth + 1 >= 255) return VG_ERR;
-            seen[c] = 1;
+            if (c >= T->t || depth + 1 >= 255) return VG_ERR;   /* (a cycle runs into the depth; a shared node gives a byte two leaves) */
             depth++;
             stack_node[depth] = c; stack_bit[depth] = 0;
         }

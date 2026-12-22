@@ -109,6 +109,26 @@ static void make(ptest_buf *a, const sec *S, int ns, const unsigned char *rel, s
     for (size_t i = 0; i < tail; ++i) b_u8(a, (unsigned)(i * 7 + 1));
 }
 
+/* the record's segments by kind (segrec.h's table: kind, arg, n, then c_n and r_n as the kind has them) */
+static int kinds(const ptest_buf *r, unsigned cnt[8])
+{
+    memset(cnt, 0, 8 * sizeof cnt[0]);
+    if (r->n < SR_TRAILER) return 0;
+    const unsigned char *t = r->p + r->n - SR_TRAILER;
+    uint64_t ns = 0, at = 0, len = 0;
+    for (int i = 7; i >= 0; --i) { ns = ns << 8 | t[24 + i]; at = at << 8 | t[32 + i]; len = len << 8 | t[40 + i]; }
+    if (at + len > r->n) return 0;
+    size_t i = 0;
+    for (uint64_t k = 0; k < ns; ++k) {
+        uint64_t kind, v;
+        if (sr_get_v(r->p + at, (size_t)len, &i, &kind) || sr_get_v(r->p + at, (size_t)len, &i, &v) || sr_get_v(r->p + at, (size_t)len, &i, &v)) return 0;
+        if (kind >= SR_KEEP && sr_get_v(r->p + at, (size_t)len, &i, &v)) return 0;
+        if (kind >= SR_CODED && sr_get_v(r->p + at, (size_t)len, &i, &v)) return 0;
+        cnt[kind < 8 ? kind : 7]++;
+    }
+    return 1;
+}
+
 static void check(const char *label, const ptest_buf *a, const sec *S, int ns, const unsigned char *rel, size_t reln, int kept)
 {
     ptest_buf c, r;
@@ -132,7 +152,8 @@ static void check(const char *label, const ptest_buf *a, const sec *S, int ns, c
     }
     CHECK(l.n == (size_t)ns + 2);
     fprintf(stderr, "%s: %zu bytes, content %zu, record %zu\n", label, a->n, c.n, r.n);
-    CHECK(kept ? r.n > 300 : r.n < 4000);
+    unsigned cnt[8];
+    CHECK(kinds(&r, cnt) && cnt[SR_KEEP] == (unsigned)kept && cnt[SR_STORED] == 1 && cnt[SR_CODED] + cnt[SR_CODED + 1] + cnt[SR_KEEP] == (unsigned)ns + 1);
     ps_hostile_record(P, &c, &r, a->n, r.n, 150);
     ps_free_listing(&l);
     free(c.p); free(r.p);
