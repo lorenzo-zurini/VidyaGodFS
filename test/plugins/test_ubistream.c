@@ -76,7 +76,7 @@ static size_t mkmap(const hd *h1, size_t n1, const hd *h2, size_t n2)
 static const hd H1[] = {
     { 1, 1, 0, 100, 1, "Music_A.LS0" },
     { 1, 1, 102, 197, 2, "Music_A.LS0" },
-    { 1, 0, 0, 5000, 1, "inside.wav" },       /* (internal: ignored) */
+    { 1, 0, 0, 5000, 1, "Music_A.LS0" },      /* (internal, though it names the file: ignored) */
     { 10, 1, 0, 9999, 1, "Music_A.LS0" },     /* (not a sound header: ignored) */
     { 1, 1, 0, 64, 1, "other.ls0" },
     { 1, 1, 64, 64, 1, "other.ls0" },
