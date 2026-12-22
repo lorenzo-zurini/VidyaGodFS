@@ -652,6 +652,14 @@ static void test_e8(void)
     P = &vg_plugin_chm2;
     CHECK(roundtrip(chm.p, chm.n, &C, &R, 0) == VG_OK);
     fprintf(stderr, "  E8 CHM: content %zu, record %zu\n", C.n, R.n);
+    {   /* version 3 the same */
+        ptest_buf C3 = { 0 }, R3 = { 0 };
+        P = &vg_plugin_chm3;
+        CHECK(roundtrip(chm.p, chm.n, &C3, &R3, 0) == VG_OK);
+        CHECK(C3.n == C.n && R3.n == R.n && C.n && memcmp(C3.p, C.p, C.n) == 0 && memcmp(R3.p, R.p, R.n) == 0);
+        P = &vg_plugin_chm2;
+        free(C3.p); free(R3.p);
+    }
     CHECK(R.n < 200 && R.n >= 8 && memcmp(R.p, "VGCHMRC2", 8) == 0);
     {
         ptest_mem m; vg_reader cr = ptest_reader(&m, chm.p, chm.n);
