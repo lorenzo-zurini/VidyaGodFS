@@ -410,6 +410,10 @@ extern const vg_plugin vg_plugin_elfgfx2;
 extern const vg_plugin vg_plugin_c2twt;
 extern const vg_plugin vg_plugin_jadebf;
 /* (end arc-small5) */
+/* arc-small5-b */
+extern const vg_plugin vg_plugin_jadebin;
+extern const vg_plugin vg_plugin_jadesnd;
+/* (end arc-small5-b) */
 /* (end archives-1221) */
 const vg_plugin *const vg_plugins[] = {
     &vg_plugin_afs,
@@ -813,6 +817,10 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_c2twt,
     &vg_plugin_jadebf,
     /* (end arc-small5) */
+    /* arc-small5-b */
+    &vg_plugin_jadebin,
+    &vg_plugin_jadesnd,
+    /* (end arc-small5-b) */
     /* (end archives-1221) */
     NULL
 };

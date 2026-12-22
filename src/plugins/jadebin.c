@@ -1,0 +1,242 @@
+/* jadebin.c - the JADEBIN format plugin, version 1 (vgplugin.h): the Jade engine's compressed .bin files (Beyond Good &
+ * Evil's .bin files in ROOT/Bin inside sally_clean.bf: 2,331 of its 2,430 .bin, the worlds and objects as the loader reads
+ * them). A compression wrapper around one file. Segments and record: segrec.h; the LZO1X streams: lztok.h (ops) and
+ * lzmodel.h (the model that makes them again from the decoded bytes and a small body). It reads no side inputs.
+ *
+ * THE FORMAT, as BGE.exe's loader reads it (the Steamless-unwrapped executable the package holds: the chunk loop at
+ * 0x4047A0 calls an LZO1X decompressor at 0x405250): CHUNKS, each a 32-bit decoded size D (0 ends the file) and a 32-bit
+ * stored size S, then S bytes: when S < D an LZO1X stream decoding to exactly D bytes (the loader checks it), else the
+ * bytes as they are (S of them copied). After the 0 word, zeros to the file's end (BigFile files are padded so that the
+ * file and its size word fill whole 2,048-byte sectors). Every chunk is its own stream (no history across chunks); D is
+ * at most 512,000 in every real file (here: at most JB_CHUNK).
+ *
+ * CONTENT: the chunks' decoded bytes back to back. MEMBERS: one, "data".
+ *
+ * RECORD LAYOUT JADEBIN/1 (segrec, trailer magic "VGJADEB1"; no head). Per chunk one segment of its 8 + S bytes:
+ *   K_LZM (3): an LZO1X chunk made again by lzm_build from the record's lzmodel body (format LZM_LZO1X, no history);
+ *   K_OPS (4): an LZO1X chunk made again by lzt_lzo1x_build from the record's ops (when no body is smaller);
+ *   K_STORED (5): a stored chunk, its content the S bytes, its record D (a varint);
+ * then K_END (6): the 0 word and the zeros after it (no content, no record). A chunk whose stream is not made again is
+ * SR_KEEP (its bytes kept, its decoded bytes still the content).
+ *
+ * Recognised: at least one chunk, every LZO1X chunk decoding to exactly D bytes with exactly S bytes, the 0 word and
+ * zeros to the end. Bounds: chunks of at most JB_CHUNK decoded bytes; at most SR_MAX_SEG bytes in all (the file is read
+ * whole: Jade's .bin are at most a few MB).
+ */
+#include "lzmodel.h"
+#include "lztok.h"
+#include "segrec.h"
+#include "vgplugin.h"
+
+#include <stdlib.h>
+#include <string.h>
+
+#define TAG "jadebin"
+#define JB_CHUNK (4u << 20)
+enum { K_LZM = SR_CODED, K_OPS = SR_CODED + 1, K_STORED = SR_CODED + 2, K_END = SR_CODED + 3 };
+
+static uint32_t le32(const unsigned char *p) { return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24; }
+static void wr32(unsigned char *p, uint32_t v) { for (int i = 0; i < 4; ++i) p[i] = (unsigned char)(v >> (8 * i)); }
+
+/* the file whole (NULL: not readable or too big) */
+static unsigned char *slurp(const vg_reader *c)
+{
+    if (c->size < 12 || c->size > SR_MAX_SEG) return NULL;
+    unsigned char *f = malloc((size_t)c->size);
+    if (f && sr_rd(c, 0, f, (size_t)c->size) != VG_OK) { free(f); return NULL; }
+    return f;
+}
+
+/* the walk: for each chunk fn(user, at, D, S, decoded bytes) (out: JB_CHUNK bytes of room, ops: the stream's ops or NULL);
+ * returns the total decoded size, or UINT64_MAX when it is not a JADEBIN file; *end: where the 0 word is */
+typedef int (*chunk_fn)(void *user, uint64_t at, uint32_t D, uint32_t S, const unsigned char *dec, const unsigned char *ops, size_t ops_n);
+
+static uint64_t walk(const unsigned char *f, uint64_t n, unsigned char *out, unsigned char *ops, chunk_fn fn, void *user, uint64_t *end)
+{
+    uint64_t pos = 0, total = 0, chunks = 0;
+    for (;;) {
+        if (n - pos < 4) return UINT64_MAX;
+        uint32_t D = le32(f + pos);
+        if (D == 0) break;
+        if (n - pos < 8) return UINT64_MAX;
+        uint32_t S = le32(f + pos + 4);
+        if (D > JB_CHUNK || S > n - pos - 8) return UINT64_MAX;
+        const unsigned char *s = f + pos + 8;
+        if (S < D) {
+            size_t opn = 0, used = 0;
+            uint64_t made = 0;
+            char err[64];
+            if (lzt_lzo1x_split(s, S, out, 0, D, ops, &opn, &made, &used, err, sizeof err) != 0 || made != D || used != S)
+                return UINT64_MAX;
+            if (fn && fn(user, pos, D, S, out, ops, opn)) return UINT64_MAX;
+            total += D;
+        } else {
+            if (fn && fn(user, pos, D, S, s, NULL, 0)) return UINT64_MAX;
+            total += S;
+        }
+        pos += 8 + (uint64_t)S;
+        chunks++;
+    }
+    for (uint64_t i = pos + 4; i < n; ++i) if (f[i]) return UINT64_MAX;
+    if (!chunks) return UINT64_MAX;
+    *end = pos;
+    return total;
+}
+
+static uint64_t total_of(const vg_reader *c)
+{
+    unsigned char *f = slurp(c), *out = malloc(JB_CHUNK), *ops = malloc(c->size < SR_MAX_SEG ? (size_t)c->size : 1);
+    uint64_t t = UINT64_MAX, end;
+    /* a quick look first: the first chunk's sizes */
+    if (f && out && ops && le32(f) && le32(f) <= JB_CHUNK && le32(f + 4) <= c->size - 8)
+        t = walk(f, c->size, out, ops, NULL, NULL, &end);
+    free(f); free(out); free(ops);
+    return t;
+}
+
+/* ---- segments ----------------------------------------------------------------------------------------------------- */
+
+static int g_check(const sr_seg *s, char *err, size_t errlen)
+{
+    int ok = 0;
+    if (s->kind == K_LZM || s->kind == K_OPS) ok = s->n > 8 && s->n - 8 < s->c_n && s->c_n <= JB_CHUNK && s->r_n > 0;
+    if (s->kind == K_STORED) ok = s->n >= 8 && s->c_n == s->n - 8 && s->r_n > 0 && s->r_n <= 10;
+    if (s->kind == K_END) ok = s->n >= 4 && s->c_n == 0 && s->r_n == 0;
+    if (!ok) sr_seterr(err, errlen, TAG ": a segment's sizes do not fit its kind");
+    return ok ? VG_OK : VG_ERR;
+}
+
+static int gen(void *state, sr_src *src, uint64_t i, const sr_seg *s, const unsigned char *content, const unsigned char *rec,
+               unsigned char *out, char *err, size_t errlen)
+{
+    (void)src; (void)i;
+    if (s->kind == K_END) { memset(out, 0, (size_t)s->n); return VG_OK; }
+    uint64_t S = s->n - 8;
+    if (s->kind == K_STORED) {
+        size_t at = 0;
+        uint64_t D;
+        if (sr_get_v(rec, (size_t)s->r_n, &at, &D) != VG_OK || at != s->r_n || D == 0 || D > S || D > JB_CHUNK) {
+            sr_seterr(err, errlen, TAG ": a stored chunk's record does not read");
+            return VG_ERR;
+        }
+        wr32(out, (uint32_t)D);
+        wr32(out + 4, (uint32_t)S);
+        memcpy(out + 8, content, (size_t)S);
+        return VG_OK;
+    }
+    wr32(out, (uint32_t)s->c_n);
+    wr32(out + 4, (uint32_t)S);
+    int r = s->kind == K_LZM ? lzm_build(state, LZM_LZO1X, rec, (size_t)s->r_n, content, 0, s->c_n, out + 8, (size_t)S, err, errlen)
+                             : lzt_lzo1x_build(rec, (size_t)s->r_n, content, s->c_n, out + 8, (size_t)S);
+    if (r != 0) { sr_seterr(err, errlen, TAG ": a chunk is not made again"); return VG_ERR; }
+    return VG_OK;
+}
+
+static void *g_new(const unsigned char *h, size_t hn, char *err, size_t errlen)
+{
+    (void)h;
+    if (hn) { sr_seterr(err, errlen, TAG ": the record's head does not read"); return NULL; }
+    lzm_ctx *x = lzm_ctx_new();
+    if (!x) sr_seterr(err, errlen, TAG ": out of memory");
+    return x;
+}
+
+static void g_free(void *s) { lzm_ctx_free(s); }
+
+static const sr_plugin SP = { TAG, { 'V', 'G', 'J', 'A', 'D', 'E', 'B', '1' }, 4, gen, g_new, g_free, g_check };
+
+/* ---- decode ------------------------------------------------------------------------------------------------------- */
+
+typedef struct {
+    sr_build *b;
+    const unsigned char *f;
+    lzm_memory mem;
+    uint64_t lzm, ops, stored, kept;
+    char *err;
+    size_t errlen;
+    int fail;
+} dstate;
+
+static int put_chunk(void *user, uint64_t at, uint32_t D, uint32_t S, const unsigned char *dec, const unsigned char *ops, size_t ops_n)
+{
+    dstate *s = user;
+    const unsigned char *orig = s->f + at;
+    if (!ops) {                                    /* stored */
+        unsigned char v[10];
+        size_t vn = sr_put_v(v, D);
+        if (sr_put(s->b, K_STORED, 0, 8 + (uint64_t)S, dec, S, v, vn, s->err, s->errlen) != VG_OK) { s->fail = 1; return 1; }
+        s->stored++;
+        return 0;
+    }
+    unsigned char *body = NULL;
+    size_t nb = 0;
+    char why[128];
+    int m = lzm_make(sr_build_state(s->b), LZM_LZO1X, ops, ops_n, dec, 0, D, &s->mem, &body, &nb, why, sizeof why);
+    if (m < 0) { sr_seterr(s->err, s->errlen, TAG ": out of memory"); s->fail = 1; return 1; }
+    uint32_t kind = m == 1 && nb < ops_n ? K_LZM : K_OPS;
+    const unsigned char *rec = kind == K_LZM ? body : ops;
+    size_t rn = kind == K_LZM ? nb : ops_n;
+    int r = sr_check(s->b, sr_build_count(s->b), kind, 0, orig, 8 + (uint64_t)S, dec, D, rec, rn, s->err, s->errlen);
+    if (r < 0) { free(body); s->fail = 1; return 1; }
+    int rc = r ? sr_put(s->b, kind, 0, 8 + (uint64_t)S, dec, D, rec, rn, s->err, s->errlen)
+               : sr_keep(s->b, orig, 8 + (uint64_t)S, dec, D, s->err, s->errlen);
+    free(body);
+    if (rc != VG_OK) { s->fail = 1; return 1; }
+    if (!r) s->kept++;
+    else if (kind == K_LZM) s->lzm++;
+    else s->ops++;
+    return 0;
+}
+
+static int jb_decode(const vg_reader *c, vg_writer *content, vg_writer *record, char *err, size_t errlen)
+{
+    unsigned char *f = slurp(c), *out = malloc(JB_CHUNK), *ops = malloc(c->size < SR_MAX_SEG ? (size_t)c->size : 1);
+    int rc = VG_ERR;
+    dstate s;
+    memset(&s, 0, sizeof s);
+    s.f = f; s.err = err; s.errlen = errlen;
+    s.b = sr_build_new(&SP, content, record, NULL, 0, err, errlen);
+    if (!s.b) goto done;
+    if (!f || !out || !ops) { sr_seterr(err, errlen, TAG ": out of memory or too big"); goto done; }
+    uint64_t end;
+    if (walk(f, c->size, out, ops, put_chunk, &s, &end) == UINT64_MAX) {
+        if (!s.fail) sr_seterr(err, errlen, TAG ": not a Jade compressed .bin (chunks, a 0 word, zeros)");
+        goto done;
+    }
+    if (sr_put(s.b, K_END, 0, c->size - end, NULL, 0, NULL, 0, err, errlen) != VG_OK) goto done;
+    rc = sr_finish(s.b, c->size, err, errlen);
+    if (rc == VG_OK)
+        sr_seterr(err, errlen, TAG ": %llu chunks by the model, %llu by their ops, %llu stored, %llu kept",
+                  (unsigned long long)s.lzm, (unsigned long long)s.ops, (unsigned long long)s.stored, (unsigned long long)s.kept);
+done:
+    sr_build_free(s.b);
+    free(f); free(out); free(ops);
+    return rc;
+}
+
+static int jb_recognise(const vg_reader *c) { return total_of(c) != UINT64_MAX; }
+
+static int jb_list(const vg_reader *c, vg_member_fn fn, void *user, char *err, size_t errlen)
+{
+    uint64_t t = total_of(c);
+    if (t == UINT64_MAX) { sr_seterr(err, errlen, TAG ": not a Jade compressed .bin (chunks, a 0 word, zeros)"); return VG_ERR; }
+    sr_list *l = sr_list_new();
+    if (!l) { sr_seterr(err, errlen, TAG ": out of memory"); return VG_ERR; }
+    int rc = sr_list_add(l, (const unsigned char *)"data", 4, 0, t, err, errlen);
+    if (rc == VG_OK) rc = sr_list_emit(l, fn, user, err, errlen);
+    sr_list_free(l);
+    return rc;
+}
+
+static uint64_t jb_encoded_size(const vg_reader *content, const vg_reader *record, char *err, size_t errlen) { return sr_encoded_size(&SP, content, record, err, errlen); }
+static void *jb_encoder_open(const vg_reader *content, const vg_reader *record, char *err, size_t errlen) { return sr_enc_open(&SP, content, record, err, errlen); }
+static int jb_encode(void *e, uint64_t at, void *buf, size_t n, char *err, size_t errlen) { return sr_enc_read(e, at, buf, n, err, errlen); }
+static void jb_encoder_close(void *e) { sr_enc_close(e); }
+
+/* ---- arc-small5-b (12-22): Beyond Good & Evil's compressed .bin ---- */
+const vg_plugin vg_plugin_jadebin = {
+    VG_PLUGIN_ABI, "JADEBIN", 1,
+    "Jade engine compressed .bin (Beyond Good & Evil: LZO1X chunks): decoded, each chunk made again by the LZ model; record JADEBIN/1",
+    jb_recognise, jb_list, jb_decode, jb_encoded_size, jb_encoder_open, jb_encode, jb_encoder_close,
+    0, NULL, NULL, NULL, NULL   /* no side inputs */
+};
