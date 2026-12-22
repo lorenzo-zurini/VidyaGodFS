@@ -208,6 +208,8 @@ static int topic_pieces(const vg_reader *c, wparse *P, uint64_t at, uint64_t use
         first[b] = le32(blk + 4);
         if (mslz_decode_all(MSLZ_HELP, blk + 12, n - 12, out, (size_t)bsize * HELP_RATIO, &dn[b]) == SIZE_MAX) { rc = 1; break; }
         u[b] = mslz_decode(MSLZ_HELP, blk + 12, n - 12, out, dn[b]);   /* (stops before a last flag byte with no item) */
+        unsigned char *fit = realloc(out, dn[b] ? dn[b] : 1);   /* (only what it holds is kept) */
+        if (fit) dec[b] = fit;
         total += dn[b];
         if (total > TOPIC_DEC_MAX) { rc = 1; break; }
     }
