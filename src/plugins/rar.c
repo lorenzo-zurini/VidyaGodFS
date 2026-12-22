@@ -103,7 +103,8 @@ typedef struct rrinfo {         /* a recovery record's data (versions 4 and 5 co
     int kind;                  /* 4: RAR 3.x's (512-byte sectors, CRCs, XOR parity) */
     uint64_t data_at, data_n;  /* its data in the container */
     uint64_t prot_at, prot_n;  /* the bytes it protects: its volume's, up to its header */
-    uint64_t rec, tot;         /* parity sectors, sectors */
+    uint64_t rec, tot;         /* kind 4: parity sectors, sectors; kind 5: parity shards, data shards */
+    uint64_t shard;            /* kind 5: the shard size */
 } rrinfo;
 
 typedef struct rarc {
@@ -327,7 +328,7 @@ static int walk4(const vg_reader *c, rarc *a, uint64_t at, uint64_t *next, int *
                         if (!qq) goto oom;
                         a->rr = qq; a->crr = cc;
                     }
-                    a->rr[a->nrr++] = (rrinfo){ 4, p + hs, add, at, prot, rec, tot };
+                    a->rr[a->nrr++] = (rrinfo){ 4, p + hs, add, at, prot, rec, tot, 0 };
                 }
             }
         }
@@ -440,6 +441,33 @@ static int walk5(const vg_reader *c, rarc *a, uint64_t at, uint64_t *next, int *
             } else if (add_piece(a, p + total, dn, UINT32_MAX)) goto oom;
         } else {
             if (add_piece(a, p, total + dn, UINT32_MAX)) goto oom;
+            /* a RAR5 recovery record ("RR" service): blocks "{RB}" of its parity shards' 64 KiB lines (rar.c: K_RR5) */
+            uint64_t sff, sunp, sattr, sci, shos, snl;
+            size_t si = i;
+            if (type == 3 && dn >= 64 && !vint(h, total, &si, &sff) && !vint(h, total, &si, &sunp) && !vint(h, total, &si, &sattr)) {
+                if (sff & 2) si += 4;
+                if (sff & 4) si += 4;
+                if (si <= total && !vint(h, total, &si, &sci) && !vint(h, total, &si, &shos) && !vint(h, total, &si, &snl) && snl == 2 && si + 2 <= total &&
+                    !memcmp(h + si, "RR", 2)) {
+                    unsigned char bh[64];
+                    if (sr_rd(c, p + total, bh, 64) == VG_OK && !memcmp(bh, "{RB}", 4)) {
+                        uint64_t nd = rd16(bh + 58), nr = rd16(bh + 60), prot = p - at, hdr = rd32(bh + 16);
+                        uint64_t S = nd ? (prot + nd - 1) / nd : 0;
+                        S += S & 1;
+                        uint64_t nb = (S + 65535) / 65536;
+                        uint64_t got = (uint64_t)rd32(bh + 34) | (uint64_t)rd32(bh + 38) << 32;
+                        if (nd && nr && nd + nr <= 65535 && hdr == 72 + 8 * nd && got == prot && dn == nr * (nb * hdr + S)) {
+                            if (a->nrr == a->crr) {
+                                size_t cc = a->crr ? a->crr * 2 : 4;
+                                rrinfo *qq = realloc(a->rr, cc * sizeof *qq);
+                                if (!qq) goto oom;
+                                a->rr = qq; a->crr = cc;
+                            }
+                            a->rr[a->nrr++] = (rrinfo){ 5, p + total, dn, at, prot, nr, nd, S };
+                        }
+                    }
+                }
+            }
         }
         p += total + dn;
         if (type == 5) {
@@ -589,7 +617,14 @@ static void rar_encoder_close(void *enc) { sr_enc_close(enc); }
 
 /* coded kinds: (versions 2 to 5) an LZ unit; a PPM block that starts a model (rar3.h's R3PPM/1); (versions 4 and 5) a
  * RAR 2.0 file (rar20.h's R20/1) */
-enum { K_LZ = SR_CODED, K_PPM = SR_CODED + 1, K_R20 = SR_CODED + 2, K_PPMC = SR_CODED + 3, K_RR4 = SR_CODED + 4 };
+enum { K_LZ = SR_CODED, K_PPM = SR_CODED + 1, K_R20 = SR_CODED + 2, K_PPMC = SR_CODED + 3, K_RR4 = SR_CODED + 4, K_RR5 = SR_CODED + 5 };
+/* K_RR5 (versions 4 and 5): blocks of a RAR5 recovery record, their parity computed. The record: the protected bytes cut
+ * into ND data shards of S bytes (S the protected size over ND rounded up, then up to even; the last shard filled with
+ * zeros), NR parity shards over GF(2^16) (x^16 + x^12 + x^3 + x + 1), 16-bit little-endian words, parity shard r's word t
+ * the sum over d of D_d[t] / ((ND + r) XOR d) (a Cauchy code); each parity shard stored as ceil(S / 65536) BLOCKS, one per
+ * 64 KiB line: a header of 72 + 8 ND bytes ("{RB}", ...: kept as it is) and the line. A segment's record bytes: varints
+ * (where the protected bytes begin, how many, ND, NR, the first block and the block after the last, counting blocks over
+ * every parity shard in order), then each of its blocks' headers */
 /* K_RR4 (versions 4 and 5): a RAR 3.x recovery record's data, computed from the container bytes it protects: its record
  * bytes varints (where the protected bytes begin, how many, the parity sectors, the sectors), no content */
 /* K_PPMC (versions 4 and 5): a PPM block that goes on with the model the PPM blocks before it left: its record bytes a
@@ -646,6 +681,8 @@ typedef struct g3state {
     unsigned char *pw; size_t pwcap;
     r3ppm *pm;                     /* (versions 4 and 5) the PPM model, as the PPM segment pm_at left it */
     uint64_t pm_at;
+    unsigned char *rr5;            /* (versions 4 and 5) a RAR5 recovery record's parity shards, and what they were made for */
+    uint64_t rr5_at, rr5_prot, rr5_nd, rr5_nr;
 } g3state;
 
 static void *g3_new(const unsigned char *head, size_t n, char *err, size_t errlen)
@@ -656,7 +693,7 @@ static void *g3_new(const unsigned char *head, size_t n, char *err, size_t errle
     else { g->cache_i = UINT64_MAX; g->pm_at = UINT64_MAX; }
     return g;
 }
-static void g3_free(void *st) { g3state *g = st; if (g) { free(g->cache); free(g->pw); if (g->pm) r3ppm_free(g->pm); free(g); } }
+static void g3_free(void *st) { g3state *g = st; if (g) { free(g->cache); free(g->pw); if (g->pm) r3ppm_free(g->pm); free(g->rr5); free(g); } }
 
 static int spec_len(const unsigned char *rec, size_t rn, size_t *at, uint64_t *parts, uint64_t *back, uint64_t *nb, size_t maxp)
 {
@@ -783,6 +820,82 @@ static int gen_rr4(sr_src *src, uint64_t i, const sr_seg *s, const unsigned char
     return VG_OK;
 }
 
+/* the parity shards of a RAR5 recovery record, computed over the protected bytes (kept in the state for its segments) */
+static int rr5_parity(g3state *g, sr_src *src, uint64_t i, uint64_t at, uint64_t prot, uint64_t nd, uint64_t nr, uint64_t S, char *err, size_t errlen)
+{
+    if (g->rr5 && g->rr5_at == at && g->rr5_prot == prot && g->rr5_nd == nd && g->rr5_nr == nr) return VG_OK;
+    free(g->rr5);
+    g->rr5 = NULL;
+    if (nr * S > ((uint64_t)1 << 32)) { sr_seterr(err, errlen, "rar: a recovery record too large to compute"); return VG_ERR; }
+    uint16_t *gexp = malloc(2 * 65536 * sizeof *gexp), *glog = malloc(65536 * sizeof *glog), *tab = malloc(nr * 512 * sizeof *tab);
+    uint16_t *par = calloc((size_t)(nr * S / 2) + 1, sizeof *par);
+    unsigned char *buf = malloc((1u << 20) + 2);
+    int rc = VG_ERR;
+    if (!gexp || !glog || !tab || !par || !buf) { sr_seterr(err, errlen, "rar: out of memory"); goto done; }
+    uint32_t x = 1;
+    for (uint32_t k = 0; k < 65535; ++k) { gexp[k] = (uint16_t)x; glog[x] = (uint16_t)k; x <<= 1; if (x & 0x10000) x ^= 0x1100B; }
+    for (uint32_t k = 65535; k < 2 * 65536; ++k) gexp[k] = gexp[k - 65535];
+#define GMUL(a, b) ((a) && (b) ? gexp[(uint32_t)glog[a] + glog[b]] : 0)
+    for (uint64_t d = 0; d < nd; ++d) {
+        for (uint64_t r = 0; r < nr; ++r) {
+            uint32_t xv = (uint32_t)((nd + r) ^ d);
+            uint16_t c = gexp[65535 - glog[xv]];   /* 1 / x */
+            for (uint32_t v = 0; v < 256; ++v) { tab[r * 512 + v] = GMUL(c, v); tab[r * 512 + 256 + v] = GMUL(c, (uint16_t)(v << 8)); }
+        }
+        uint64_t d0 = d * S, have = d0 < prot ? (prot - d0 < S ? prot - d0 : S) : 0;
+        for (uint64_t t = 0; t < have;) {
+            size_t m = have - t < (1u << 20) ? (size_t)(have - t) : (1u << 20);
+            if (sr_container(src, i, at + d0 + t, buf, m, err, errlen) != VG_OK) goto done;
+            buf[m] = 0;
+            size_t words = (m + 1) / 2;
+            for (uint64_t r = 0; r < nr; ++r) {
+                const uint16_t *lo = tab + r * 512, *hi = lo + 256;
+                uint16_t *pp = par + (r * S + t) / 2;
+                for (size_t w = 0; w < words; ++w) pp[w] ^= lo[buf[2 * w]] ^ hi[buf[2 * w + 1]];
+            }
+            t += m;
+        }
+    }
+#undef GMUL
+    g->rr5 = (unsigned char *)par;
+    par = NULL;
+    g->rr5_at = at; g->rr5_prot = prot; g->rr5_nd = nd; g->rr5_nr = nr;
+    rc = VG_OK;
+done:
+    free(gexp); free(glog); free(tab); free(par); free(buf);
+    return rc;
+}
+
+static int gen_rr5(void *state, sr_src *src, uint64_t i, const sr_seg *s, const unsigned char *rec, unsigned char *out, char *err, size_t errlen)
+{
+    g3state *g = state;
+    size_t k = 0;
+    uint64_t at, prot, nd, nr, b0, b1;
+    if (sr_get_v(rec, (size_t)s->r_n, &k, &at) != VG_OK || sr_get_v(rec, (size_t)s->r_n, &k, &prot) != VG_OK || sr_get_v(rec, (size_t)s->r_n, &k, &nd) != VG_OK ||
+        sr_get_v(rec, (size_t)s->r_n, &k, &nr) != VG_OK || sr_get_v(rec, (size_t)s->r_n, &k, &b0) != VG_OK || sr_get_v(rec, (size_t)s->r_n, &k, &b1) != VG_OK ||
+        !nd || !nr || nd + nr > 65535 || prot > ((uint64_t)1 << 48)) goto bad;
+    uint64_t S = (prot + nd - 1) / nd;
+    S += S & 1;
+    uint64_t nb = (S + 65535) / 65536, hdr = 72 + 8 * nd;
+    if (b0 >= b1 || b1 > nr * nb || (b1 - b0) * hdr != s->r_n - k) goto bad;
+    uint64_t n = 0;
+    for (uint64_t b = b0; b < b1; ++b) { uint64_t line = b % nb; n += hdr + (line + 1 < nb ? 65536 : S - line * 65536); }
+    if (n != s->n) goto bad;
+    if (rr5_parity(g, src, i, at, prot, nd, nr, S, err, errlen) != VG_OK) return VG_ERR;
+    unsigned char *o = out;
+    for (uint64_t b = b0; b < b1; ++b) {
+        uint64_t r = b / nb, line = b % nb, len = line + 1 < nb ? 65536 : S - line * 65536;
+        memcpy(o, rec + k + (b - b0) * hdr, (size_t)hdr);
+        o += hdr;
+        memcpy(o, g->rr5 + r * S + line * 65536, (size_t)len);
+        o += len;
+    }
+    return VG_OK;
+bad:
+    sr_seterr(err, errlen, "rar: a RAR5 recovery record's segment does not read");
+    return VG_ERR;
+}
+
 /* a PPM segment's R3PPM record (after a K_PPMC's link) and its link (0: none) */
 static int ppm_rec(const sr_seg *s, const unsigned char *rec, const unsigned char **r, size_t *rn, uint64_t *back)
 {
@@ -849,6 +962,7 @@ static int gen_ext(void *state, sr_src *src, uint64_t i, const sr_seg *s, const 
     if (s->kind == K_R20) return r20_build(rec, (size_t)s->r_n, content, (size_t)s->c_n, out, (size_t)s->n, err, errlen) == 0 ? VG_OK : VG_ERR;
     if (s->kind == K_PPM || s->kind == K_PPMC) return gen_ppm(state, src, i, s, content, rec, out, err, errlen);
     if (s->kind == K_RR4) return gen_rr4(src, i, s, rec, out, err, errlen);
+    if (s->kind == K_RR5) return gen_rr5(state, src, i, s, rec, out, err, errlen);
     return v3 ? gen3(state, src, i, s, content, rec, out, err, errlen) : gen2(state, src, i, s, content, rec, out, err, errlen);
 }
 static int gen4(void *st, sr_src *src, uint64_t i, const sr_seg *s, const unsigned char *c, const unsigned char *r, unsigned char *o, char *e, size_t el) { return gen_ext(st, src, i, s, c, r, o, e, el, 0); }
@@ -858,12 +972,52 @@ static int check_ext(const sr_seg *s, char *err, size_t errlen, int v3)
     if (s->kind == K_R20 && s->arg == 0 && s->r_n >= 4 && s->c_n <= SR_MAX_SEG) return VG_OK;
     if (s->kind == K_PPMC && s->arg == 0 && s->r_n >= 8 && s->c_n <= SR_MAX_SEG) return VG_OK;
     if (s->kind == K_RR4 && s->arg == 0 && s->r_n >= 4 && s->c_n == 0) return VG_OK;
+    if (s->kind == K_RR5 && s->arg == 0 && s->r_n >= 6 && s->c_n == 0) return VG_OK;
     return v3 ? check3(s, err, errlen) : check2(s, err, errlen);
 }
 static int check4(const sr_seg *s, char *err, size_t errlen) { return check_ext(s, err, errlen, 0); }
 static int check5(const sr_seg *s, char *err, size_t errlen) { return check_ext(s, err, errlen, 1); }
-static const sr_plugin SP4 = { "rar", { 'V', 'G', 'R', 'A', 'R', '0', '0', '4' }, 5, gen4, g3_new, g3_free, check4 };
-static const sr_plugin SP5 = { "rar", { 'V', 'G', 'R', 'A', 'R', '0', '0', '5' }, 5, gen5, g3_new, g3_free, check5 };
+static const sr_plugin SP4 = { "rar", { 'V', 'G', 'R', 'A', 'R', '0', '0', '4' }, 6, gen4, g3_new, g3_free, check4 };
+static const sr_plugin SP5 = { "rar", { 'V', 'G', 'R', 'A', 'R', '0', '0', '5' }, 6, gen5, g3_new, g3_free, check5 };
+
+/* a RAR5 recovery record's blocks as segments of at most RR5_SEG bytes, each computed when its generator gives it back */
+#define RR5_SEG (32u << 20)
+static int emit_rr5(sr_build *b, const vg_reader *c, const rrinfo *r, char *err, size_t errlen)
+{
+    uint64_t nd = r->tot, nr = r->rec, S = r->shard, nb = (S + 65535) / 65536, hdr = 72 + 8 * nd, nblocks = nr * nb, at = r->data_at;
+    unsigned char *orig = malloc(RR5_SEG + 65536 + hdr), *rec = malloc(64 + (RR5_SEG / 65536 + 2) * hdr);
+    if (!orig || !rec) { free(orig); free(rec); sr_seterr(err, errlen, "rar: out of memory"); return VG_ERR; }
+    int rc = VG_ERR;
+    for (uint64_t b0 = 0; b0 < nblocks;) {
+        uint64_t b1 = b0, n = 0;
+        while (b1 < nblocks) {
+            uint64_t line = b1 % nb, len = hdr + (line + 1 < nb ? 65536 : S - line * 65536);
+            if (n && n + len > RR5_SEG) break;
+            n += len;
+            b1++;
+        }
+        if (sr_rd(c, at, orig, (size_t)n) != VG_OK) { sr_seterr(err, errlen, "rar: a recovery record does not read"); goto done; }
+        size_t k = 0;
+        k += sr_put_v(rec + k, r->prot_at); k += sr_put_v(rec + k, r->prot_n); k += sr_put_v(rec + k, nd); k += sr_put_v(rec + k, nr);
+        k += sr_put_v(rec + k, b0); k += sr_put_v(rec + k, b1);
+        uint64_t o = 0;
+        for (uint64_t bb = b0; bb < b1; ++bb) {
+            uint64_t line = bb % nb, len = line + 1 < nb ? 65536 : S - line * 65536;
+            memcpy(rec + k, orig + o, (size_t)hdr);
+            k += (size_t)hdr;
+            o += hdr + len;
+        }
+        int ck = sr_check(b, sr_build_count(b), K_RR5, 0, orig, n, NULL, 0, rec, k, err, errlen);
+        if (ck < 0) goto done;
+        if (ck ? sr_put(b, K_RR5, 0, n, NULL, 0, rec, k, err, errlen) != VG_OK : sr_raw(b, c, at, n, err, errlen) != VG_OK) goto done;
+        at += n;
+        b0 = b1;
+    }
+    rc = VG_OK;
+done:
+    free(orig); free(rec);
+    return rc;
+}
 
 /* bytes [at, at + n) of the container that are no file's: raw, but (versions 4 and 5) a recovery record's data inside
  * them computed when its generator gives it back */
@@ -871,7 +1025,14 @@ static int emit_raw(sr_build *b, const vg_reader *c, const rarc *a, int ext, uin
 {
     for (size_t k = 0; ext && k < a->nrr && n; ++k) {
         const rrinfo *r = &a->rr[k];
-        if (r->kind != 4 || r->data_at < at || r->data_at + r->data_n > at + n || r->data_n > SR_MAX_SEG) continue;
+        if (r->data_at < at || r->data_at + r->data_n > at + n || (r->kind == 4 && r->data_n > SR_MAX_SEG)) continue;
+        if (r->kind == 5) {
+            if (r->data_at > at && sr_raw(b, c, at, r->data_at - at, err, errlen) != VG_OK) return VG_ERR;
+            if (emit_rr5(b, c, r, err, errlen) != VG_OK) return VG_ERR;
+            n -= r->data_at + r->data_n - at;
+            at = r->data_at + r->data_n;
+            continue;
+        }
         if (r->data_at > at && sr_raw(b, c, at, r->data_at - at, err, errlen) != VG_OK) return VG_ERR;
         n -= r->data_at - at;
         at = r->data_at;

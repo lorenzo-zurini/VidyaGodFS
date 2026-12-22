@@ -613,6 +613,72 @@ static void case_rr4(void)
     free(b.p); free(w.b.p); free(w.out);
 }
 
+/* a RAR5 recovery record made here by the rule found in the real ones (rar.c, K_RR5): versions 4 and 5 compute its
+ * parity, keeping only its blocks' headers */
+static uint16_t g16[2][65536 * 2];
+static uint16_t gmul(uint16_t a, uint16_t b) { return a && b ? g16[0][(uint32_t)g16[1][a] + g16[1][b]] : 0; }
+static void put_rr5(ptest_buf *b, unsigned nd, unsigned nr)
+{
+    uint32_t x = 1;
+    for (uint32_t k = 0; k < 65535; ++k) { g16[0][k] = (uint16_t)x; g16[1][x] = (uint16_t)k; x <<= 1; if (x & 0x10000) x ^= 0x1100B; }
+    for (uint32_t k = 65535; k < 2 * 65536; ++k) g16[0][k] = g16[0][k - 65535];
+    size_t prot = b->n, S = (prot + nd - 1) / nd;
+    S += S & 1;
+    size_t nb = (S + 65535) / 65536, hdr = 72 + 8 * (size_t)nd;
+    unsigned char *d = calloc(nd * S + 2, 1);
+    uint16_t *par = calloc(nr * S / 2 + 1, 2);
+    memcpy(d, b->p, prot);
+    for (unsigned r = 0; r < nr; ++r)
+        for (unsigned k = 0; k < nd; ++k) {
+            uint16_t c = g16[0][65535 - g16[1][(nd + r) ^ k]];
+            for (size_t w = 0; w < S / 2; ++w) par[(r * S) / 2 + w] ^= gmul(c, (uint16_t)(d[k * S + 2 * w] | d[k * S + 2 * w + 1] << 8));
+        }
+    ptest_buf data = { 0 };
+    for (unsigned r = 0; r < nr; ++r)
+        for (size_t line = 0; line < nb; ++line) {
+            size_t len = line + 1 < nb ? 65536 : S - line * 65536;
+            unsigned char hd[72 + 8 * 255] = { 0 };
+            memcpy(hd, "{RB}", 4);
+            p32(hd + 12, (uint32_t)(hdr + len)); p32(hd + 16, (uint32_t)hdr); hd[20] = 1; hd[21] = 1; p32(hd + 24, (uint32_t)line);
+            p32(hd + 34, (uint32_t)prot); hd[58] = (unsigned char)nd; hd[60] = (unsigned char)nr; hd[62] = (unsigned char)r;
+            for (size_t k = 64; k < hdr; ++k) hd[k] = (unsigned char)(k * 7 + line);
+            b_put(&data, hd, hdr);
+            b_put(&data, (unsigned char *)par + r * S + line * 65536, len);
+        }
+    const unsigned char ex[] = { 0x02, 0x07, 0x03 };   /* service data: 3 (percent) */
+    r5_file(b, 3, 0, 0, data.n, 0, "RR", ex, sizeof ex, data.p, data.n);
+    free(data.p); free(d); free(par);
+}
+
+static void case_rr5(void)
+{
+    ptest_buf b = { 0 };
+    unsigned char *d1 = bytes(300000, 41), *d2 = bytes(77777, 42);
+    r5_sig(&b); r5_main(&b, 0, 0);
+    r5_file(&b, 2, 0, 0, 300000, 0, "game.nsp", NULL, 0, d1, 300000);
+    r5_file(&b, 2, 0, 0, 77777, 0, "update.nsp", NULL, 0, d2, 77777);
+    size_t before = b.n;
+    put_rr5(&b, 20, 3);
+    size_t rrn = b.n - before;
+    r5_end(&b, 0);
+    const char *paths[] = { "game.nsp", "update.nsp" };
+    const unsigned char *want[] = { d1, d2 };
+    size_t wn[] = { 300000, 77777 };
+    ptest_buf rr[6];
+    char err[256];
+    for (int v = 1; v <= 5; ++v) {
+        P = v == 1 ? P1 : v == 2 ? P2 : v == 3 ? P3 : v == 4 ? P4 : P5;
+        check_listing(v < 4 ? "RAR5 archive with a recovery record (kept)" : "RAR5 archive with a recovery record (computed)", b.p, b.n, 2, paths, want, wn);
+        ptest_buf c;
+        CHECK(ps_decode(P, b.p, b.n, &c, &rr[v], err) == VG_OK);
+        free(c.p);
+    }
+    fprintf(stderr, "  recovery record of %zu bytes: records %zu (version 1), %zu (version 4)\n", rrn, rr[1].n, rr[4].n);
+    CHECK(rr[4].n + rrn / 2 < rr[1].n && rr[5].n + rrn / 2 < rr[3].n);
+    for (int v = 1; v <= 5; ++v) free(rr[v].p);
+    free(b.p); free(d1); free(d2);
+}
+
 static void case_v2_refused(void)
 {
     r3w w = { 0 };
@@ -752,5 +818,6 @@ int main(int argc, char **argv)
     case_rar20_audio();
     fprintf(stderr, "versions 2-5, a recovery record\n");
     case_rr4();
+    case_rr5();
     return PTEST_DONE();
 }
