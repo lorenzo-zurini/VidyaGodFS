@@ -69,7 +69,22 @@ static void case_pak(void)
         b_u32(&x, 9 * 20 + 1); b_u32(&x, 20); b_zeros(&x, 20);
         CHECK(ps_recognise(P, x.p, x.n) == 0);
         x.p[0] = 9 * 20;
-        CHECK(ps_recognise(P, x.p, x.n) == 1);
+        CHECK(ps_recognise(P, x.p, x.n) == 0);   /* (arc-classic-b: 28 bytes, and a first token not a literal: no longer) */
+        free(x.p);
+        /* (arc-classic-b) 28 bytes of a stream that opens with a literal and decodes: too small; 34 bytes of a stream
+         * that decodes but opens with a match: not recognised */
+        x = (ptest_buf){ 0 };
+        b_u32(&x, 8); b_u32(&x, 20); b_u8(&x, 0xFF); for (int i = 0; i < 8; ++i) b_u8(&x, 'a' + (unsigned)i); b_u8(&x, 0xFF); for (int i = 0; i < 10; ++i) b_u8(&x, 'k');
+        x.p[0] = 16;
+        CHECK(ps_recognise(P, x.p, x.n) == 0);
+        free(x.p);
+        x = (ptest_buf){ 0 };
+        b_u32(&x, 32); b_u32(&x, 26); b_u8(&x, 0x00); for (int i = 0; i < 8; ++i) { b_u8(&x, 0xEE); b_u8(&x, 0xF0); }
+        b_u8(&x, 0xFF); for (int i = 0; i < 8; ++i) b_u8(&x, 'a' + (unsigned)i);
+        CHECK(x.n == 34 && ps_recognise(P, x.p, x.n) == 0);
+        free(x.p);
+        x = (ptest_buf){ 0 };
+        b_u32(&x, 9 * 20 + 1); b_u32(&x, 20); b_zeros(&x, 20);
         x.p[0] = 15;   /* (fewer than 8/9 of the stream less 2: no LZSS.C stream of 20 bytes decodes to so few) */
         CHECK(ps_recognise(P, x.p, x.n) == 0);
         free(x.p);

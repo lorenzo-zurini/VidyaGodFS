@@ -17,7 +17,7 @@ static const vg_plugin *P;
 static unsigned char *image(size_t n, int seed)
 {
     unsigned char *d = ps_bytes(n, 0);
-    d[0] = 0x10; d[1] = d[2] = d[3] = 0; d[4] = (unsigned char)(8 + seed);
+    d[0] = 0x10; d[1] = d[2] = d[3] = 0; d[4] = (unsigned char)(8 + seed); d[5] = d[6] = d[7] = 0;   /* (a TIM: 10 00 00 00, its type, zeros) */
     for (size_t i = 20; i < n; i += 37) d[i] = (unsigned char)(seed * 31 + i);
     return d;
 }
@@ -81,6 +81,17 @@ static void case_cmp(void)
     CHECK(ps_recognise(P, b.p, b.n) == 0);
     p32(b.p + 12, 16928);
     CHECK(ps_recognise(P, b.p, b.n) == 1);
+    {   /* (arc-classic-b) a first image that is no TIM: not recognised; list is unchanged */
+        ptest_buf y = { 0 };
+        unsigned char *bad = ps_bytes(576, 0);
+        bad[0] = 0x10; bad[1] = bad[2] = bad[3] = 0; bad[4] = 5;   /* (TIM's magic, but a type no TIM has) */
+        const size_t one = 576;
+        make_cmp(&y, (const unsigned char *const *)&bad, &one, 1, 0, 0, 0);
+        CHECK(ps_recognise(P, y.p, y.n) == 0);
+        CHECK(ps_list(P, y.p, y.n, &l, err) == VG_OK);
+        ps_free_listing(&l);
+        free(y.p); free(bad);
+    }
     b.p[16] &= 0x7f;   /* (the stream's first token a match) */
     CHECK(ps_recognise(P, b.p, b.n) == 0);
     b.p[16] |= 0x80;

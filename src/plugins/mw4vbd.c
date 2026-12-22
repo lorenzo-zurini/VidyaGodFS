@@ -118,3 +118,105 @@ const vg_plugin vg_plugin_mw4vbd = {
     vbd_recognise, vbd_list, NULL, NULL, NULL, NULL, NULL,
     0, NULL, NULL, NULL, NULL   /* no side inputs */
 };
+
+/* ---- MW4VBD 2: the compressed files decoded -------------------------------------------------------------------------
+ *
+ * Version 2 lists the same files under their own paths (no ".vbdz"), every one decoded: a compressed file is the game's
+ * LZW (mw4lzw.h), made again exactly by its encoder; what follows the stream's end code (3 bytes in every file of the
+ * games: the tool's buffer flush) is kept as the piece's parameters. Over the shared engine xseg.h; a stream that does
+ * not decode, or that the encoder does not make again, is kept RAW (its decoded bytes still the member's when it
+ * decoded). RECORD LAYOUT MW4VBD/2 = XSEG/1 with magic "VGMW4VB2": the header and directory are the gaps; a compressed
+ * file's parameters are the bytes after its stream. Version 1 stays as it was.
+ */
+#include "mw4lzw.h"
+#include "xseg.h"
+
+static const char MAGIC2[8] = { 'V', 'G', 'M', 'W', '4', 'V', 'B', '2' };
+
+static int z_decode(void *ctx, const unsigned char *src, uint64_t n, unsigned char *dec, uint64_t dn, unsigned char **par, size_t *pn)
+{
+    (void)ctx;
+    size_t used;
+    if (mw4lzw_decode(src, (size_t)n, dec, (size_t)dn, &used) != 0 || used > n) return VG_ERR;
+    *pn = (size_t)(n - used);
+    *par = malloc(*pn ? *pn : 1);
+    if (!*par) return VG_ERR;
+    memcpy(*par, src + used, *pn);
+    return VG_OK;
+}
+
+static int z_make(void *ctx, const unsigned char *dec, uint64_t dn, const unsigned char *par, size_t pn, unsigned char *out, uint64_t n)
+{
+    (void)ctx;
+    if (pn > n) return VG_ERR;
+    const size_t m = mw4lzw_encode(dec, (size_t)dn, out, (size_t)(n - pn));
+    if (m != n - pn) return VG_ERR;
+    memcpy(out + m, par, pn);
+    return VG_OK;
+}
+static const xs_codec CODECS2[2] = { { NULL, NULL }, { z_decode, z_make } };
+
+static int parse2(const vg_reader *c, xs_parse *P, char *err, size_t errlen)
+{
+    memset(P, 0, sizeof *P);
+    unsigned char h[20];
+    if (c->size < 20 || rd(c, 0, h, 20) != VG_OK || memcmp(h, "#VBD", 4) != 0 || le32(h + 4) != 4) {
+        seterr(err, errlen, WHO ": not a MechWarrior 4 resource file (\"#VBD\", version 4)");
+        return VG_ERR;
+    }
+    const uint32_t base = le32(h + 12), n = le16(h + 16);
+    if (le16(h + 18) != n || base < 20 || base > c->size || base > VBD_DIR_MAX || (uint64_t)n * 23 > base - 20) {
+        seterr(err, errlen, WHO ": its header does not add up");
+        return VG_ERR;
+    }
+    unsigned char *d = malloc(base - 20 + 1);
+    int rc = VG_ERR;
+    if (!d || rd(c, 20, d, base - 20) != VG_OK) { seterr(err, errlen, WHO ": the directory does not read"); goto done; }
+    size_t i = 0;
+    const size_t dl = base - 20;
+    for (uint32_t k = 0; k < n; ++k) {
+        if (dl - i < 23 || dl - i - 23 < d[i + 22]) { seterr(err, errlen, WHO ": the directory ends inside an entry"); goto done; }
+        const uint32_t us = le32(d + i + 8), cs = le32(d + i + 12), off = le32(d + i + 16), l = d[i + 22];
+        if ((uint64_t)off + cs > c->size - base) { seterr(err, errlen, WHO ": file %u lies outside the data", k); goto done; }
+        if (cs > us) { seterr(err, errlen, WHO ": file %u is stored larger than it is", k); goto done; }
+        if (cs != us && us > XS_PIECE_MAX) { seterr(err, errlen, WHO ": file %u decodes to %u bytes", k, us); goto done; }
+        xs_add(P, d + i + 23, l, base + (uint64_t)off, cs, cs == us ? cs : us, cs == us ? 0 : 1);
+        i += 23 + (size_t)l;
+    }
+    if (i != dl) { seterr(err, errlen, WHO ": %zu bytes between the directory and the data", dl - i); goto done; }
+    if (P->oom) { seterr(err, errlen, WHO ": out of memory"); goto done; }
+    rc = VG_OK;
+done:
+    free(d);
+    if (rc != VG_OK) xs_parse_free(P);
+    return rc;
+}
+
+static int vbd2_list(const vg_reader *c, vg_member_fn fn, void *user, char *err, size_t errlen)
+{
+    xs_parse P;
+    if (parse2(c, &P, err, errlen) != VG_OK) return VG_ERR;
+    int rc = xs_list(&P, c->size, 0, WHO, fn, user, err, errlen);
+    xs_parse_free(&P);
+    return rc;
+}
+static int vbd2_decode(const vg_reader *c, vg_writer *content, vg_writer *record, char *err, size_t errlen)
+{
+    xs_parse P;
+    if (parse2(c, &P, err, errlen) != VG_OK) return VG_ERR;
+    int rc = xs_decode(c, &P, MAGIC2, WHO, CODECS2, 2, NULL, content, record, NULL, err, errlen);
+    xs_parse_free(&P);
+    return rc;
+}
+static uint64_t vbd2_encoded_size(const vg_reader *c, const vg_reader *r, char *e, size_t el) { return xs_encoded_size(MAGIC2, WHO, c, r, e, el); }
+static void *vbd2_encoder_open(const vg_reader *c, const vg_reader *r, char *e, size_t el)
+{
+    return xs_encoder_open(MAGIC2, WHO, CODECS2, 2, NULL, NULL, c, r, e, el);
+}
+
+const vg_plugin vg_plugin_mw4vbd2 = {
+    VG_PLUGIN_ABI, "MW4VBD", 2,
+    "MechWarrior 4 resource file (.mw4, \"#VBD\"): every file decoded, the game's LZW made again exactly",
+    vbd_recognise, vbd2_list, vbd2_decode, vbd2_encoded_size, vbd2_encoder_open, xs_encode, xs_encoder_close,
+    0, NULL, NULL, NULL, NULL   /* no side inputs */
+};

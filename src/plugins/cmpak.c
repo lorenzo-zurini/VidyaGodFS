@@ -49,7 +49,16 @@ static int cm_head(const vg_reader *c, uint64_t *dec, uint64_t *comp)
 static int cm_recognise(const vg_reader *c)
 {
     uint64_t d, n;
-    return cm_head(c, &d, &n);
+    if (!cm_head(c, &d, &n)) return 0;
+    /* (arc-classic-b, 12-22) two sizes are a weak signature (a 12-byte NWN2 packet passed them): the file must also hold
+     * at least 32 bytes and its stream must open with a literal and decode its first bytes in full */
+    if (c->size < 32) return 0;
+    unsigned char s[64], o[64];
+    const size_t k = n < sizeof s ? (size_t)n : sizeof s;
+    size_t used = 0;
+    if (c->read(c->ctx, 8, s, k) != VG_OK || !(s[0] & 1)) return 0;
+    const uint64_t want = d < 32 ? d : 32;
+    return vgsc_olzss_decode(s, k, o, want, &used) == want;
 }
 
 static int cm_list(const vg_reader *c, vg_member_fn fn, void *user, char *err, size_t errlen)
