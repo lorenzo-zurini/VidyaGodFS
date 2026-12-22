@@ -2,9 +2,12 @@
  * two known answers made by an independent reference (a Python model of the format, checked against all 92 entries of
  * the real NINJA.DAT): the stream the game's tool makes of a 934-byte input (runs, 0x90 bytes, a run of 0x90) and a
  * FOREIGN stream of the same input (no runs coded: it decodes the same, our encoder does not make it); then round trips
- * of runs over 255, every byte value, and random data past 4096 dictionary entries; and what decode refuses. The plugin:
+ * of runs over 255, every byte value, and random data past 4096 dictionary entries; a literal 0x90 then a run of it, and
+ * the reference's stream of 30000 bytes that fills the dictionary (its length and CRC-32); and what decode refuses. The plugin:
  * synthetic files (entries made by the codec, one entry with the foreign stream: kept, the per-member fallback), their
  * members, hostile files and records (ppc.h), and what is not this format. Then real files given on the command line. */
+#include <zlib.h>
+
 #include "nnlzw.h"
 #include "ppc.h"
 
@@ -122,7 +125,17 @@ static void case_codec(void)
     unsigned char bad[8] = { 0x41, 0xFE, 0xFF, 0x03, 0, 0, 0, 0 };   /* 'A' then code 511 with 257 the next entry */
     CHECK(nnlzw_decode(bad, sizeof bad, o, 10, &used) == -1);
     unsigned char run0[4] = { 0x90, 0x08, 0x00, 0x00 };              /* a run (0x90, 4) before any byte */
-    CHECK(nnlzw_decode(run0, sizeof run0, o, 10, &used) == -1);
+    CHECK(nnlzw_decode(run0, sizeof run0, o, 3, &used) == -1);
+    /* a literal 0x90 (0x90 0x00) and then a run of it (0x90 5): the reference's stream of those RLE bytes */
+    static const unsigned char esc[6] = { 0x41, 0x20, 0x01, 0x80, 0x54, 0x00 };
+    CHECK(nnlzw_decode(esc, sizeof esc, o, 6, &used) == 0 && used == 6 && memcmp(o, "A\x90\x90\x90\x90\x90", 6) == 0);
+    /* the dictionary full (4096 entries) and frozen: the reference's stream of 30000 bytes, by its length and CRC-32 */
+    unsigned char *fx = malloc(30000), *fs = malloc(40000), *fo = malloc(30000);
+    for (uint32_t i = 0; i < 30000; ++i) fx[i] = (unsigned char)(((uint32_t)(i * 2654435761u) >> 24) % 64);
+    const size_t fl = nnlzw_encode(fx, 30000, fs, 40000);
+    CHECK(fl == 5948 && crc32(0, fs, 5948) == 0x503d4bffu);
+    CHECK(nnlzw_decode(fs, fl, fo, 30000, &used) == 0 && used == 5948 && memcmp(fo, fx, 30000) == 0);
+    free(fx); free(fs); free(fo);
     /* round trips: a long run (over 255), every byte value, random bytes (the dictionary fills at 4096), empty */
     unsigned char *big = malloc(200000);
     memset(big, 7, 1000);
