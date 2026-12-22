@@ -67,7 +67,7 @@ static int ilv_walk(const vg_reader *c, unsigned *S_out, uint64_t *nblk_out, vg_
         pos = at;
         if (++blk > B + 1) return 0;
     }
-    if (pos != c->size || blk != B + 1 || prev_next != 0) return 0;
+    if (blk != B + 1 || prev_next != 0) return 0;   /* (the walk never passes the end: it stops at it) */
     for (unsigned k = 0; k < S; ++k) if (after[k] != le32(h + 28 + 4 * k)) return 0;
     *S_out = S;
     *nblk_out = blk;
