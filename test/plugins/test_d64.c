@@ -156,6 +156,22 @@ static void case_nlz(void)
     CHECK(ok && opsn == b.n - nlit);   /* the ops: the block without its literals */
     CHECK(ok && nlz_encode(want, o, ops, opsn, again, b.n + 16, &an, &du) == 0 && an == b.n && du == o && memcmp(again, b.p, b.n) == 0);
     fprintf(stderr, "NeoLite LZ: %zu bytes -> %zu, ops %zu\n", b.n, o, opsn);
+    /* an index past 4095: its high part sent as 0 and then 16 + the nibble */
+    {
+        ptest_buf q = { 0 }; pnlz *y = calloc(1, sizeof *y); y->b = &q;
+        unsigned char *big = ps_bytes(4300, 1), *w2 = malloc(4400);
+        size_t at = 0;
+        for (int k = 0; k < 15; ++k) { pn_nib(y, 15); pn_bit(y, 1); pn_bit(y, 0); pn_byte(y, 255); pn_lits(y, big + at, 280); at += 280; }
+        memcpy(w2, big, at);
+        unsigned ixb = pn_idx(y, 1);
+        CHECK(ixb >= 4096);
+        pn_nib(y, 5); pn_index(y, ixb, 1); pn_match_done(y, 4); memcpy(w2 + at, w2 + 1, 4); at += 4;
+        pn_end(y);
+        size_t on2, u2, opn2;
+        unsigned char *o2 = malloc(NLZ_MAX_OUT);
+        CHECK(nlz_decode(q.p, q.n, o2, &on2, &u2, NULL, &opn2) == 0 && on2 == at && memcmp(o2, w2, at) == 0);
+        free(o2); free(q.p); free(y); free(big); free(w2);
+    }
     /* refused: a distance-1 copy by op 0 (a pair copy); a block with no end */
     {
         ptest_buf q = { 0 }; pnlz *y = calloc(1, sizeof *y); y->b = &q;
