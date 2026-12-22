@@ -37,6 +37,7 @@
 #include "sha256.h"
 #include "idea.h"   // (MOLEBOX: test packages encrypted as MoleBox does)
 #include "md5.h"
+#include "gcjunk.h"   // (arc-leftovers: GCM 2's test disc padded as Nintendo pads)
 #include <nlohmann/json.hpp>
 #include "lz4family.h"
 #include "lzxmakecab.h"
@@ -13192,4 +13193,30 @@ TEST(arc_codecs_through_the_host) {
         CHECK(M && M->where == VG_IN_CONTAINER && M->extents.size() == 1 && M->extents[0].at == Wv + 37 && M->size == 408);
         CHECK(E && E->extents.size() == 1 && E->extents[0].at == Ev && E->size == 82);
     }
+}
+
+// ==========================================================================
+// (arc-leftovers) GCM 2 through the host (src/plugins/gcm.c, gcjunk.c; its own tests: test/plugins/test_gcm.c): a
+// GameCube disc whose unused space is Nintendo's padding for its ID decodes to its files' bytes and a record of a few
+// dozen bytes, and CodedSource makes the image again bit for bit.
+// ==========================================================================
+TEST(gcm2_padding_made_again_through_the_host) {
+    const vg_plugin *P = plugins::Find("GCM", 2);
+    CHECK(P != nullptr && P->decode != nullptr);
+    if (!P) return;
+    std::vector<uint8_t> G(0x30000, 0);
+    std::memcpy(G.data(), "GMSE01", 6);
+    DiscBe(G, 0x1C, 0xC2339F3Du, 4);
+    DiscBe(G, 0x2454, 0x40, 4); DiscBe(G, 0x2458, 0x10, 4);
+    DiscBe(G, 0x420, 0x2500, 4);
+    DiscBe(G, 0x424, 0x2600, 4); DiscBe(G, 0x428, 24 + 6, 4);
+    G[0x2600] = 1; DiscBe(G, 0x2608, 2, 4);
+    DiscBe(G, 0x260C, 0, 4); DiscBe(G, 0x2610, 0x21000, 4); DiscBe(G, 0x2614, 5, 4);
+    std::memcpy(G.data() + 0x2618, "a.txt", 6);
+    std::memcpy(G.data() + 0x21000, "hello", 5);
+    gcjunk_fill(reinterpret_cast<const unsigned char *>("GMSE"), 0, 0x3000, G.data() + 0x3000, 0x21000 - 0x3000);
+    gcjunk_fill(reinterpret_cast<const unsigned char *>("GMSE"), 0, 0x21005, G.data() + 0x21005, G.size() - 0x21005);
+    DiscRoundTrip(P, G, "files/a.txt", { 'h', 'e', 'l', 'l', 'o' });
+    NxCoded X = NxRound("GCM", 2, G);
+    CHECK(X.Ok && X.R.size() < 200);
 }
