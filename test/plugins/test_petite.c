@@ -112,7 +112,15 @@ static void cases(void)
     for (size_t i = 0; i < sizeof B1; ++i) B1[i] = (unsigned char)("Pitch shift, tempo: "[i % 20] ^ (i % 97 == 0));
     for (size_t i = 0; i < sizeof B2; ++i) B2[i] = (unsigned char)(i < 20000 ? ps_rnd() & 0x1f : i < 40000 ? B2[i - 0x4000 - (i % 3)] : B2[i - 0x900 + (i % 5)]);
     for (size_t i = 0; i < sizeof B3; ++i) B3[i] = (unsigned char)(i % 3 ? 0x90 : 0xE8);
-    /* the codec */
+    /* the codec; a block of exactly 50000 bytes takes 8 offset bits */
+    for (size_t n50 = 49999; n50 <= 50000; ++n50) {
+        ptest_buf s;
+        pw_encode(&s, B2 + 5000, n50);
+        unsigned char *d = malloc(n50);
+        size_t used;
+        CHECK(petlz_decode(s.p, s.n, d, n50, &used, NULL, NULL) == 0 && memcmp(d, B2 + 5000, n50) == 0);
+        free(d); free(s.p);
+    }
     {
         ptest_buf s;
         pw_encode(&s, B2, sizeof B2);
@@ -121,6 +129,10 @@ static void cases(void)
         CHECK(petlz_decode(s.p, s.n, d, sizeof B2, &used, ops, &on) == 0 && used <= s.n && memcmp(d, B2, sizeof B2) == 0);
         CHECK(petlz_rebuild(ops, on, B2, sizeof B2, back, used) == 0 && memcmp(back, s.p, used) == 0);
         CHECK(petlz_rebuild(ops, on - 1, B2, sizeof B2, back, used) != 0 && petlz_rebuild(ops, on, B2, sizeof B2 - 1, back, used) != 0);
+        unsigned char *o2 = malloc(on + 4);
+        memcpy(o2, ops, on); memset(o2 + on, 0, 4);
+        CHECK(petlz_rebuild(o2, on + 4, B2, sizeof B2, back, used) != 0);   /* (an op word left over) */
+        free(o2);
         unsigned char *b2 = malloc(sizeof B2);
         memcpy(b2, B2, sizeof B2); b2[sizeof B2 - 1] ^= 1;
         if (petlz_rebuild(ops, on, b2, sizeof B2, back, used) == 0) CHECK(memcmp(back, s.p, used) != 0);

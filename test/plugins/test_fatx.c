@@ -185,7 +185,7 @@ static void cases(void)
     for (size_t i = 0; i < sizeof F1; ++i) F1[i] = (unsigned char)("Xbox save "[i % 10]);
     for (size_t i = 0; i < sizeof F2; ++i) F2[i] = (unsigned char)(ps_rnd());
     check_part("a partition, 16-bit FAT", 64ull << 20);
-    check_part("a partition, 32-bit FAT", 0xFFF0ull * 16384 + 4096 + 16384 * 5);
+    check_part("a partition, 32-bit FAT (exactly 0xFFF0 clusters)", 0xFFF0ull * 16384 + 4096);
     /* a whole hard disk: C and E formatted at their places, X unformatted, nothing else */
     {
         size_t uc, ue;
