@@ -16001,6 +16001,32 @@ TEST(arc_installers6_through_the_host) {
 }
 
 // ==========================================================================
+// arc-quick6 (12-22): ASAR listed through the host (its own test: test/plugins/test_asar.c)
+// ==========================================================================
+TEST(arc_quick6_asar_through_the_host) {
+    auto U32Le = [](std::vector<uint8_t> &B, uint32_t V) { for (int I = 0; I < 4; ++I) B.push_back(uint8_t(V >> (8 * I))); };
+    const std::string J = "{\"files\":{\"dist\":{\"files\":{\"main.js\":{\"size\":300,\"offset\":\"100\"},"
+                          "\"x.node\":{\"size\":9,\"unpacked\":true}}},\"a.png\":{\"size\":100,\"offset\":\"0\"}}}";
+    const uint32_t Pl = 4 + (uint32_t(J.size()) + 3) / 4 * 4;
+    std::vector<uint8_t> A;
+    U32Le(A, 4); U32Le(A, Pl + 4); U32Le(A, Pl); U32Le(A, uint32_t(J.size()));
+    A.insert(A.end(), J.begin(), J.end());
+    while (A.size() % 4) A.push_back(0);
+    const size_t Base = A.size();
+    for (uint32_t I = 0; I < 400; ++I) A.push_back(uint8_t(I * 7));
+    const vg_plugin *P = plugins::Find("ASAR", 1);
+    CHECK(P != nullptr);
+    if (P) {
+        MemByteSource Src(A);
+        std::vector<plugins::Member> Ms; std::string Err;
+        CHECK(plugins::List(*P, Src, Ms, Err));
+        const plugins::Member *M = NxFind(Ms, "dist/main.js");
+        CHECK(M && M->where == VG_IN_CONTAINER && M->size == 300 && M->extents.size() == 1 && M->extents[0].at == Base + 100);
+        CHECK(NxFind(Ms, "a.png") && !NxFind(Ms, "dist/x.node"));
+    }
+}
+
+// ==========================================================================
 // arc-small5-d (12-22): ICODFIN listed through the host (its own test: test/plugins/test_smallarc5d.c)
 // ==========================================================================
 TEST(arc_small5_d_ico_inner_df_through_the_host) {

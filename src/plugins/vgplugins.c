@@ -421,6 +421,9 @@ extern const vg_plugin vg_plugin_icodf;
 /* arc-small5-d */
 extern const vg_plugin vg_plugin_icodfin;
 /* (end arc-small5-d) */
+/* arc-quick6 */
+extern const vg_plugin vg_plugin_asar;
+/* (end arc-quick6) */
 /* (end archives-1221) */
 const vg_plugin *const vg_plugins[] = {
     &vg_plugin_afs,
@@ -835,6 +838,9 @@ const vg_plugin *const vg_plugins[] = {
     /* arc-small5-d */
     &vg_plugin_icodfin,
     /* (end arc-small5-d) */
+    /* arc-quick6 */
+    &vg_plugin_asar,
+    /* (end arc-quick6) */
     /* (end archives-1221) */
     NULL
 };
