@@ -893,6 +893,18 @@ static void w5_tables(w5 *w)
     for (int i = 0; i < 20; ++i) w5_bits(w, i == 4 || i == 6 || i == 9 ? 2 : 0, 4);
     for (int i = 0; i < 430; ++i) w5_bits(w, i < 306 ? 2 : i < 370 ? 1 : i < 386 ? 0 : 1, 2);   /* 9, 6, 4, 6 */
 }
+/* the same lengths sent with every repeat code: 16 and 17 (the length before, 3-10 and 11-138 times), 18 and 19 (zeros,
+ * 3-10 and 11-138), the distance slots past 39 and the repeat length slots past 39 left out (no code) */
+static void w5_tables2(w5 *w)
+{
+    for (int i = 0; i < 20; ++i) w5_bits(w, i == 4 || i == 6 || i == 9 || i >= 16 ? 3 : 0, 4);
+    /* codes: 4 0, 6 1, 9 2, 16 3, 17 4, 18 5, 19 6 (three bits each) */
+    w5_bits(w, 2, 3); w5_bits(w, 4, 3); w5_bits(w, 127, 7); w5_bits(w, 4, 3); w5_bits(w, 127, 7);
+    w5_bits(w, 3, 3); w5_bits(w, 7, 3); w5_bits(w, 3, 3); w5_bits(w, 7, 3); w5_bits(w, 3, 3); w5_bits(w, 6, 3);   /* 306 of 9 */
+    w5_bits(w, 1, 3); w5_bits(w, 4, 3); w5_bits(w, 28, 7); w5_bits(w, 6, 3); w5_bits(w, 13, 7);                    /* 40 of 6, 24 zeros */
+    w5_bits(w, 0, 3); w5_bits(w, 3, 3); w5_bits(w, 7, 3); w5_bits(w, 3, 3); w5_bits(w, 2, 3);                      /* 16 of 4 */
+    w5_bits(w, 1, 3); w5_bits(w, 4, 3); w5_bits(w, 28, 7); w5_bits(w, 5, 3); w5_bits(w, 1, 3);                     /* 40 of 6, 4 zeros */
+}
 /* the block written so far, its header before it; tables: they open the block (written at its start by the caller) */
 static void w5_flush(w5 *w, int tables, int last)
 {
@@ -1031,7 +1043,7 @@ static void w5_stream(w5 *w, unsigned seed, int filters)
         else if (r == 14 && w->lastlen) w5_again(w);
         else w5_match(w, 300 + (x >> 12) % 3000, 1 + (x >> 5) % 64);
         if (i == 1500) { w5_flush(w, 1, 0); }                      /* the next block uses the same tables */
-        if (i == 3000) { w5_flush(w, 0, 0); w5_tables(w); }       /* the next one new tables */
+        if (i == 3000) { w5_flush(w, 0, 0); w5_tables2(w); }      /* the next one new tables, sent with repeat codes */
     }
     w5_flush(w, 1, 1);
 }
