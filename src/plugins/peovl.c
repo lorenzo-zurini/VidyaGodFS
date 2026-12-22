@@ -1,4 +1,4 @@
-/* peovl.c - the PEOVL format plugin, version 1 (vgplugin.h): Windows programs that carry archives after their last
+/* peovl.c - the PEOVL format plugin, versions 1 to 3 (vgplugin.h): Windows programs that carry archives after their last
  * section (an OVERLAY), as self-extracting installers do. It is a listed-only format: the program and each archive are
  * ranges of the file, so list gives VG_IN_CONTAINER extents and there is no decode and no encoder; each archive is then
  * read by its own plugin (CAB, SEVENZIP). It reads no side inputs.
@@ -31,6 +31,14 @@
  *     ZIP plugin recognising the bytes before the padding (its stub is the archive's leading data, which ZIP keeps).
  *     Member: "archive.zip" (bytes 0 to the end record's end); the padding is in no member. (Without padding the ZIP
  *     plugin takes the file itself.)
+ *
+ * VERSION 3 lists as version 2, and also:
+ *   - a CABINET APPENDED after the sections (WiX DTF's self-extracting managed custom actions, MakeSfxCA over SfxCA.dll:
+ *     the Paradox launcher installers' Binary.GameInstallerAdditions, which carries its .NET assembly, its
+ *     CustomAction.config and Microsoft.Deployment.WindowsInstaller.dll in a 71,429-byte cabinet; its stale
+ *     Authenticode directory entry, left from SfxCA.dll, is not read): the overlay begins with a cabinet header
+ *     ("MSCF" 0 0 0 0) whose cabinet size fits in the file and which the CAB plugin recognises. Members: "archive.cab"
+ *     (the cabinet) and "stub.exe" (bytes 0 to the overlay). Bytes after the cabinet are in no member.
  *
  * Anything else is not this plugin's (recognise says 0): an overlay of another kind, a Burn header that does not read,
  * containers that do not fit the file. Members are listed in bytewise path order ("archive.7z" < "stub.exe";
@@ -70,7 +78,7 @@ static int rd(const vg_reader *r, uint64_t at, void *buf, size_t n)
     return n ? r->read(r->ctx, at, buf, n) : VG_OK;
 }
 
-enum { K_NONE = 0, K_BURN = 1, K_7Z = 2, K_RAR = 3, K_ZIP = 4 };   /* (K_RAR, K_ZIP: version 2) */
+enum { K_NONE = 0, K_BURN = 1, K_7Z = 2, K_RAR = 3, K_ZIP = 4, K_CAB = 5 };   /* (K_RAR, K_ZIP: version 2; K_CAB: 3) */
 
 typedef struct ovl {
     int kind;
@@ -215,8 +223,24 @@ static int read_zipsfx(const vg_reader *c, ovl *o)
     return VG_OK;
 }
 
-static int read_ovl(const vg_reader *c, ovl *o, int v2)
+/* (version 3) a cabinet right after the sections */
+static int read_cab(const vg_reader *c, uint64_t e, ovl *o)
 {
+    unsigned char h[12];
+    if (e > c->size || c->size - e < 36 || rd(c, e, h, 12) || memcmp(h, "MSCF\0\0\0\0", 8) != 0) return VG_ERR;
+    const uint64_t n = le32(h + 8);
+    if (n < 36 || n > c->size - e || !other_takes("CAB", c, e, n)) return VG_ERR;
+    o->kind = K_CAB;
+    o->stub = e;
+    o->n = 1;
+    o->at[0] = e;
+    o->size[0] = n;
+    return VG_OK;
+}
+
+static int read_ovl(const vg_reader *c, ovl *o, int v)
+{
+    const int v2 = v >= 2;
     uint64_t e;
     memset(o, 0, sizeof *o);
     if (pe_layout(c, &e, NULL, NULL, NULL) || e >= c->size) return v2 && read_zipsfx(c, o) == VG_OK ? VG_OK : VG_ERR;
@@ -224,6 +248,7 @@ static int read_ovl(const vg_reader *c, ovl *o, int v2)
     if (read_7z(c, e, o) == VG_OK) return VG_OK;
     if (v2 && read_rar(c, e, o) == VG_OK) return VG_OK;
     if (v2 && read_zipsfx(c, o) == VG_OK) return VG_OK;
+    if (v >= 3 && read_cab(c, e, o) == VG_OK) return VG_OK;
     return VG_ERR;
 }
 
@@ -236,7 +261,8 @@ static int recognise_v(const vg_reader *c, int v2)
     return r;
 }
 static int peovl_recognise(const vg_reader *c) { return recognise_v(c, 0); }
-static int peovl_recognise2(const vg_reader *c) { return recognise_v(c, 1); }
+static int peovl_recognise2(const vg_reader *c) { return recognise_v(c, 2); }
+static int peovl_recognise3(const vg_reader *c) { return recognise_v(c, 3); }
 
 static int emit(vg_member_fn fn, void *user, const char *path, uint64_t at, uint64_t n)
 {
@@ -251,8 +277,8 @@ static int list_v(const vg_reader *c, int v2, vg_member_fn fn, void *user, char 
     if (!o) { seterr(err, errlen, "peovl: out of memory"); return VG_ERR; }
     if (read_ovl(c, o, v2) != VG_OK) { free(o); seterr(err, errlen, "peovl: not a Windows program with a Burn bundle or a 7z archive after its sections"); return VG_ERR; }
     int r = VG_OK;
-    if (o->kind == K_7Z || o->kind == K_RAR) {
-        r = emit(fn, user, o->kind == K_7Z ? "archive.7z" : "archive.rar", o->at[0], o->size[0]);
+    if (o->kind == K_7Z || o->kind == K_RAR || o->kind == K_CAB) {
+        r = emit(fn, user, o->kind == K_7Z ? "archive.7z" : o->kind == K_RAR ? "archive.rar" : "archive.cab", o->at[0], o->size[0]);
         if (r == VG_OK) r = emit(fn, user, "stub.exe", 0, o->stub);
     } else if (o->kind == K_ZIP) {
         r = emit(fn, user, "archive.zip", o->at[0], o->size[0]);
@@ -274,7 +300,8 @@ static int list_v(const vg_reader *c, int v2, vg_member_fn fn, void *user, char 
 }
 
 static int peovl_list(const vg_reader *c, vg_member_fn fn, void *user, char *err, size_t errlen) { return list_v(c, 0, fn, user, err, errlen); }
-static int peovl_list2(const vg_reader *c, vg_member_fn fn, void *user, char *err, size_t errlen) { return list_v(c, 1, fn, user, err, errlen); }
+static int peovl_list2(const vg_reader *c, vg_member_fn fn, void *user, char *err, size_t errlen) { return list_v(c, 2, fn, user, err, errlen); }
+static int peovl_list3(const vg_reader *c, vg_member_fn fn, void *user, char *err, size_t errlen) { return list_v(c, 3, fn, user, err, errlen); }
 
 const vg_plugin vg_plugin_peovl = {
     VG_PLUGIN_ABI, "PEOVL", 1,
@@ -289,5 +316,13 @@ const vg_plugin vg_plugin_peovl2 = {
     "Windows program with archives after its sections, as version 1, and a WinRAR self-extractor's RAR archive and a "
     "zero-padded ZIP self-extractor's archive (WinZip's, NE or PE); the program and each archive as ranges of the file",
     peovl_recognise2, peovl_list2, NULL, NULL, NULL, NULL, NULL,
+    0, NULL, NULL, NULL, NULL   /* no side inputs */
+};
+
+const vg_plugin vg_plugin_peovl3 = {
+    VG_PLUGIN_ABI, "PEOVL", 3,
+    "Windows program with archives after its sections, as version 2, and a cabinet appended after the sections (WiX "
+    "DTF's self-extracting custom actions); the program and each archive as ranges of the file",
+    peovl_recognise3, peovl_list3, NULL, NULL, NULL, NULL, NULL,
     0, NULL, NULL, NULL, NULL   /* no side inputs */
 };

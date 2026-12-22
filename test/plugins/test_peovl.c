@@ -9,7 +9,12 @@
  * bytes (PE or a 16-bit stub: "archive.zip", from byte 0 to the end record's end); version 1 lists neither. A damaged
  * RAR main header, a padding byte that is not zero, and a ZIP without padding (the ZIP plugin's) are not version 2's.
  *
- * Extra arguments are real files to list (read only, with version 2): their members are printed.
+ * Version 3 passes version 2's cases, and lists a cabinet appended after the sections (WiX DTF's self-extracting custom
+ * actions: "archive.cab" and "stub.exe"; bytes after the cabinet in no member); versions 1 and 2 list none. A cabinet
+ * that runs past the file's end, one the CAB plugin does not recognise (another major version), and a cabinet that does
+ * not begin right where the sections end are not version 3's.
+ *
+ * Extra arguments are real files to list (read only, with version 3): their members are printed.
  */
 #include "psimple.h"
 
@@ -321,12 +326,56 @@ static int show(void *u, const vg_member *m)
     return VG_OK;
 }
 
+/* (version 3) a cabinet header the CAB plugin recognises (format 1.3, its size, its files' table at 44), n bytes */
+static void realcab(ptest_buf *b, size_t n, unsigned major)
+{
+    b_put(b, "MSCF", 4); b_u32(b, 0); b_u32(b, (uint32_t)n); b_u32(b, 0); b_u32(b, 44); b_u32(b, 0);
+    b_u8(b, 3); b_u8(b, major); b_u16(b, 1); b_u16(b, 1); b_u16(b, 0); b_u16(b, 0x1234); b_u16(b, 0);
+    for (size_t k = 36; k < n; ++k) b_u8(b, (unsigned)(k * 11));
+}
+
+static void case_v3(const vg_plugin *P1, const vg_plugin *P2, const vg_plugin *P3)
+{
+    for (int pe64 = 0; pe64 < 2; ++pe64) {
+        ptest_buf b = { 0 };
+        program(&b, pe64, NULL, 0);
+        const size_t stub = b.n;
+        realcab(&b, 5000, 1);
+        listing l;
+        char err[256];
+        CHECK(ps_recognise(P1, b.p, b.n) == 0 && ps_recognise(P2, b.p, b.n) == 0);
+        CHECK(ps_recognise(P3, b.p, b.n) == 1);
+        P = P3;
+        CHECK(ps_list(P3, b.p, b.n, &l, err) == VG_OK && l.n == 2 && l.order_ok);
+        CHECK(member_at(&l, "archive.cab", stub, 5000) && member_at(&l, "stub.exe", 0, stub));
+        ps_free_listing(&l);
+        /* bytes after the cabinet: in no member */
+        for (int k = 0; k < 300; ++k) b_u8(&b, 0x5A);
+        CHECK(ps_list(P3, b.p, b.n, &l, err) == VG_OK && l.n == 2 && member_at(&l, "archive.cab", stub, 5000));
+        ps_free_listing(&l);
+        /* a cabinet past the end; another major version; not where the sections end */
+        CHECK(ps_recognise(P3, b.p, stub + 4999) == 0 && ps_list(P3, b.p, stub + 4999, &l, err) == VG_ERR);
+        ps_free_listing(&l);
+        b.p[stub + 25] = 2;
+        CHECK(ps_recognise(P3, b.p, b.n) == 0);
+        b.p[stub + 25] = 1;
+        CHECK(ps_recognise(P3, b.p, b.n) == 1);
+        ptest_buf c = { 0 };
+        program(&c, pe64, NULL, 0);
+        b_u8(&c, 0);
+        realcab(&c, 5000, 1);
+        CHECK(ps_recognise(P3, c.p, c.n) == 0);
+        free(c.p);
+        free(b.p);
+    }
+}
+
 int main(int argc, char **argv)
 {
-    const vg_plugin *P1 = vg_plugin_find("PEOVL", 1), *P2 = vg_plugin_find("PEOVL", 2);
-    P = argc > 1 ? P2 : P1;
-    CHECK(P1 != NULL && P2 != NULL);
-    if (!P1 || !P2) return PTEST_DONE();
+    const vg_plugin *P1 = vg_plugin_find("PEOVL", 1), *P2 = vg_plugin_find("PEOVL", 2), *P3 = vg_plugin_find("PEOVL", 3);
+    P = argc > 1 ? P3 : P1;
+    CHECK(P1 != NULL && P2 != NULL && P3 != NULL);
+    if (!P1 || !P2 || !P3) return PTEST_DONE();
     CHECK(P2->nsides == 0 && !P2->decode && !P2->encoder_open);
     CHECK(P->nsides == 0 && !P->decode && !P->encoder_open);
     if (argc > 1) {
@@ -358,5 +407,10 @@ int main(int argc, char **argv)
     case_burn(); case_burn_refused(); case_7z(); case_other();
     fprintf(stderr, "version 2: RAR and ZIP self-extractors\n");
     case_v2(P1, P2);
+    P = P3;
+    fprintf(stderr, "version 3 on version 1's cases\n");
+    case_burn(); case_burn_refused(); case_7z(); case_other();
+    fprintf(stderr, "version 3: a cabinet appended\n");
+    case_v3(P1, P2, P3);
     return PTEST_DONE();
 }
