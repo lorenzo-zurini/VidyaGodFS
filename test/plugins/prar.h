@@ -179,8 +179,9 @@ static inline int rr_real(const vg_plugin *P, const char *spec)
     char err[256] = "", path[4096];
     const char *tmp = getenv("TMPDIR");
     snprintf(path, sizeof path, "%s/prar-content-%d", tmp ? tmp : "/tmp", (int)getpid());
-    rr_file cf = { open(path, O_RDWR | O_CREAT | O_TRUNC, 0600), 0 };
-    unlink(path);
+    const char *keep = getenv("PRAR_KEEP");   /* (a path: the content is left there, for a members census) */
+    rr_file cf = { open(keep ? keep : path, O_RDWR | O_CREAT | O_TRUNC, 0600), 0 };
+    if (!keep) unlink(path);
     ptest_buf rec = { 0 };
     vg_writer cw = { &cf, rr_file_write }, rw = ptest_writer(&rec);
     int ok = P->recognise(&c) == 1;
