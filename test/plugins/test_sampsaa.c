@@ -172,6 +172,12 @@ static void case_made(void)
             rr[8] = 1;
             rd = ptest_reader(&rm, rr, r.n - 1);
             CHECK(P->encoded_size(&cr, &rd, err, sizeof err) == UINT64_MAX);
+            unsigned char *rl = malloc(r.n + 1);                 /* one byte too many */
+            memcpy(rl, r.p, r.n);
+            rl[r.n] = 0;
+            rd = ptest_reader(&rm, rl, r.n + 1);
+            CHECK(P->encoded_size(&cr, &rd, err, sizeof err) == UINT64_MAX);
+            free(rl);
             rd = ptest_reader(&rm, rr, r.n);
             cr = ptest_reader(&cm, c.p, c.n - 1);
             CHECK(P->encoder_open(&cr, &rd, err, sizeof err) == NULL);
