@@ -16268,7 +16268,7 @@ TEST(arc_small5_formats_through_the_host) {
 // test/plugins/test_cab.c test_set8). Two cabinets of one set, back to back: a stored folder continued from the first
 // into the second, its last block split between them, a file across the cut. CAB 8 lists every file once (the one
 // across the cut whole) and CodedSource makes the joined set again bit for bit; CAB 7 lists only the first cabinet's
-// whole file.
+// whole file. And DRS 1 (test/plugins/test_drs.c): a Genie engine resource archive listed through the host.
 // ==========================================================================
 TEST(arc_refusals2_cab_set_joined_through_the_host) {
     auto U16 = [](std::vector<uint8_t> &B, uint32_t V) { B.push_back(uint8_t(V)); B.push_back(uint8_t(V >> 8)); };
@@ -16318,4 +16318,27 @@ TEST(arc_refusals2_cab_set_joined_through_the_host) {
     std::vector<plugins::Member> Ms; std::string Err;
     MemByteSource Src(Set);
     if (C7) CHECK(plugins::List(*C7, Src, Ms, Err) && Ms.size() == 1 && Ms[0].path == "one.bin");
+    // DRS (a member of those cabinets the census had not seen): Age of Empires II's resource archive, listed: two tables
+    // (slp, wav; their types stored reversed), each file a range of the archive
+    std::vector<uint8_t> D(64, 0);
+    const std::string Copy = "Copyright (c) 1997 Ensemble Studios.\x1a";
+    std::copy(Copy.begin(), Copy.end(), D.begin());
+    std::memcpy(D.data() + 40, "1.00tribe", 9);
+    D[56] = 2; D[60] = uint8_t(64 + 24 + 36);
+    const uint32_t First = 64 + 24 + 36;
+    auto T = [&](const char *Ty, uint32_t At, uint32_t N) { D.insert(D.end(), Ty, Ty + 4); U32(D, At); U32(D, N); };
+    T(" pls", 64 + 24, 2); T(" vaw", 64 + 24 + 24, 1);
+    auto E = [&](uint32_t Id, uint32_t At, uint32_t N) { U32(D, Id); U32(D, At); U32(D, N); };
+    E(50500, First, 700); E(50501, First + 700, 300); E(5001, First + 1000, 1200);
+    for (int I = 0; I < 2200; ++I) D.push_back(uint8_t(Rn()));
+    const vg_plugin *Dp = plugins::Find("DRS", 1);
+    CHECK(Dp != nullptr);
+    if (Dp) {
+        MemByteSource DSrc(D);
+        std::vector<plugins::Member> Dm;
+        CHECK(plugins::List(*Dp, DSrc, Dm, Err) && Dm.size() == 3);
+        const plugins::Member *S1 = NxFind(Dm, "50501.slp"), *W = NxFind(Dm, "5001.wav");
+        CHECK(S1 && S1->where == VG_IN_CONTAINER && S1->size == 300 && S1->extents.size() == 1 && S1->extents[0].at == First + 700);
+        CHECK(W && W->size == 1200 && W->extents[0].at == First + 1000);
+    }
 }
