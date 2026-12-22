@@ -221,6 +221,39 @@ static void case_damage(void)
     mslz_free(w);
 }
 
+
+/* held-out bytes (mslz_encode_lit): each is a literal, no match starts at, runs through or copies from one; the fixes of
+ * such a stream against the same mask are none, against no mask some */
+static void case_held_out(void)
+{
+    mslz *w = mslz_new();
+    enum { N = 20000 };
+    unsigned char *d = malloc(N), *lit = calloc(N, 1), *s = malloc(N * 2), *fix = NULL;
+    pc_data(1, d, N);
+    for (size_t r = 100; r + 48 < N; r += 300 + r % 97) for (size_t i = 0; i < (r % 3 ? 20u : 48u); ++i) lit[r + i] = 1;
+    memcpy(d + 5000, d + 4000, 600);   /* (long matches across held-out bytes would be there to take) */
+    size_t m = mslz_encode_lit(w, MSLZ_HELP, d, lit, N, NULL, 0, s, N * 2), nfix = 0, used = 0;
+    int ok = 1;
+    size_t p = 0, k = 0;
+    while (k < N && ok) {
+        unsigned fl = s[p++];
+        for (int bit = 0; bit < 8 && k < N; ++bit) {
+            if (!(fl >> bit & 1)) { ++p; ++k; continue; }
+            unsigned code = s[p] | (unsigned)s[p + 1] << 8, L = (code >> 12) + 3, D = (code & 0xFFF) + 1;
+            p += 2;
+            for (unsigned j = 0; j < L && k + j < N; ++j) if (lit[k + j] || lit[k + j - D]) ok = 0;
+            k += L;
+        }
+    }
+    CHECK(ok);
+    CHECK(mslz_fixes_lit(w, MSLZ_HELP, s, m, d, lit, N, &fix, &nfix, &used) == 0 && used == m && nfix == 2);
+    free(fix);
+    CHECK(mslz_fixes(w, MSLZ_HELP, s, m, d, N, &fix, &nfix, &used) == 0 && nfix > 20);
+    free(fix);
+    free(d); free(lit); free(s);
+    mslz_free(w);
+}
+
 int main(void)
 {
     fprintf(stderr, "mslz\n");
@@ -228,5 +261,6 @@ int main(void)
     case_known();
     case_other_encoders();
     case_damage();
+    case_held_out();
     return PTEST_DONE();
 }

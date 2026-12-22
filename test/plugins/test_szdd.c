@@ -192,11 +192,28 @@ static void case_isboot(void)
         x.p[x.n - f1.n] = 'S';
         rx = ptest_reader(&m, x.p, x.n);
         CHECK(P->recognise(&rx));
+        /* a control byte in a name: refused */
+        x.p[3] = 0x01;
+        rx = ptest_reader(&m, x.p, x.n);
+        CHECK(!P->recognise(&rx));
+        x.p[3] = 'u';
         size_t digits = x.n - f1.n - 2;   /* the size's last digit */
         x.p[digits] = 'a';
         rx = ptest_reader(&m, x.p, x.n);
         CHECK(!P->recognise(&rx));
         free(x.p);
+    }
+    /* a size that is no number: one character whose code is 48 + the size refused (not read as that number) */
+    {
+        ptest_buf small = szdd(D, 30, NULL, 0, 'x');
+        CHECK(small.n > 14 && small.n < 200);
+        ptest_buf x = { 0 };
+        wbytes(&x, "a.tx_", 6); wbytes(&x, "a.txt", 6); wbytes(&x, "1", 2);
+        w8(&x, (unsigned)('0' + small.n)); w8(&x, 0);
+        wbytes(&x, small.p, small.n);
+        vg_reader rx = ptest_reader(&m, x.p, x.n);
+        CHECK(!P->recognise(&rx));
+        free(x.p); free(small.p);
     }
     /* damaged boots list only ranges inside the file */
     int inside = 1;
