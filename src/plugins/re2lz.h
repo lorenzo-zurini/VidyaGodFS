@@ -16,9 +16,10 @@
  *
  * MAKING IT AGAIN. The parse and the code lengths are the encoder's decisions; a stream is made again from its decoded
  * bytes and a RECORD of them: the 4 skipped bytes; per block its count and its code-length bits as they are (a few dozen
- * bytes: the codes are made again from them); the items as FIXES against a predictor (mslz.h's idea: the longest match
- * 3 to 258 bytes within the window, the nearest of equal ones, a literal when the next position's longest match is
- * longer: LHA's lazy rule); the last byte's unused bits. Any stream of the layout is made again exactly whatever made it.
+ * bytes: the codes are made again from them); the items as FIXES against a predictor (mslz.h's idea: LHA's match finder
+ * and lazy rule: hash chains over 3 bytes, ((b0 << 5 ^ b1) << 5 ^ b2) mod 2^15, the 256 newest candidates looked at,
+ * the longest match of 3 to 258 bytes within the window, the nearest of equal ones, a literal when the next position's
+ * longest match is longer; Capcom's streams need no or few fixes with it); the last byte's unused bits. Any stream of the layout is made again exactly whatever made it.
  * RECORD LAYOUT (varints, unsigned LEB128): the 4 bytes; the block count B; B times the item count, the code-length bit
  * count and those bits (bytes, highest bit first); the fix count E and E times the items since the previous fix and the
  * item (0 a literal, 1 + ((length - 3) << 14 | (distance - 1)) a match, or RE2LZ_RUN0 + R - 1: R literals in a row); the

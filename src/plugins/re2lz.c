@@ -9,7 +9,7 @@
 #define NMAIN 512
 #define NSMALL 16
 #define MAXMATCH 258
-#define CHAIN_MAX 4096u
+#define CHAIN_MAX 256u      /* the candidates a search looks at: LHA's limit (every real stream met needs no or few fixes with it) */
 #define HBITS 15
 
 /* ---- bits ------------------------------------------------------------------------------------------------------------ */
