@@ -16027,6 +16027,124 @@ TEST(arc_small5_d_ico_inner_df_through_the_host) {
 }
 
 // ==========================================================================
+// arc-re6 (12-22; their own tests: test/plugins/test_dk2tex.c, test_mtadiff.c, test_assetcar.c): Dungeon Keeper 2's
+// texture cache listed with its .dir (a side input), every texture a range of the .dat named by the .dir; MTA's
+// gta_sa_diff.dat (a RAR archive XORed with GTA San Andreas's PakFiles.dat) made again bit for bit, its content the
+// archive; an asset catalog's gzip rendition and raw data rendition decoded by ASSETCAR 2 (version 1 refuses the store).
+// ==========================================================================
+TEST(arc_re6_through_the_host) {
+    auto L32 = [](std::vector<uint8_t> &B, uint32_t V) { for (int I = 0; I < 4; ++I) B.push_back(uint8_t(V >> (8 * I))); };
+    auto P32 = [](std::vector<uint8_t> &B, size_t At, uint32_t V) { for (int I = 0; I < 4; ++I) B[At + size_t(I)] = uint8_t(V >> (8 * I)); };
+    auto B32 = [](std::vector<uint8_t> &B, uint32_t V) { for (int I = 3; I >= 0; --I) B.push_back(uint8_t(V >> (8 * I))); };
+    std::string Text;
+    for (int I = 0; Text.size() < 30000; ++I) Text += "Keeper texture GUI\\C-Spells " + std::to_string(I % 61) + "\n";
+    const std::vector<uint8_t> T(Text.begin(), Text.end());
+    // ---- DK2TEX: two textures, the .dir in descending offset order
+    {
+        std::vector<uint8_t> Dat, Dir = { 'T', 'C', 'H', 'C' };
+        auto Tex = [&](uint32_t W, uint32_t H, uint32_t N) {
+            L32(Dat, W); L32(Dat, H); L32(Dat, N + 8);
+            Dat.push_back(uint8_t(W)); Dat.push_back(uint8_t(W >> 8)); Dat.push_back(uint8_t(H)); Dat.push_back(uint8_t(H >> 8)); L32(Dat, 0x75);
+            Dat.insert(Dat.end(), T.begin(), T.begin() + N);
+        };
+        Tex(64, 64, 300);
+        Tex(32, 32, 90);
+        L32(Dir, 0); L32(Dir, 4); L32(Dir, 2);
+        for (const char *C = "GUI\\Wall MM1"; *C; ++C) Dir.push_back(uint8_t(*C));
+        Dir.push_back(0); L32(Dir, 320);
+        for (const char *C = "GUI\\Wall MM0"; *C; ++C) Dir.push_back(uint8_t(*C));
+        Dir.push_back(0); L32(Dir, 0);
+        for (int I = 0; I < 4; ++I) Dir[4 + size_t(I)] = uint8_t(Dir.size() >> (8 * I));
+        const vg_plugin *P = plugins::Find("DK2TEX", 1);
+        CHECK(P != nullptr && P->nsides == 1);
+        if (P) {
+            std::vector<plugins::Member> Ms; std::string Err;
+            MemByteSource Src(Dat);
+            CHECK(plugins::List(*P, Src, Ms, Err, { std::make_shared<MemByteSource>(Dir) }));
+            const plugins::Member *A = NxFind(Ms, "GUI/Wall MM0"), *B = NxFind(Ms, "GUI/Wall MM1");
+            CHECK(A && A->where == VG_IN_CONTAINER && A->extents.size() == 1 && A->extents[0].at == 12 && A->size == 308);
+            CHECK(B && B->extents.size() == 1 && B->extents[0].at == 320 + 12 && B->size == 98);
+            Ms.clear();
+            Dir[8] = 5;
+            CHECK(!plugins::List(*P, Src, Ms, Err, { std::make_shared<MemByteSource>(Dir) }));
+        }
+    }
+    // ---- MTADIFF: a RAR 5 signature and bytes, XORed with PakFiles.dat
+    {
+        std::vector<uint8_t> K(468, 0);
+        const char *Paks[9] = { "FEET", "GENRL", "PAIN_A", "SCRIPT", "SPC_EA", "SPC_FA", "SPC_GA", "SPC_NA", "SPC_PA" };
+        for (int I = 0; I < 9; ++I) {
+            const size_t N = std::strlen(Paks[I]);
+            std::memcpy(K.data() + 52 * I, Paks[I], N);
+            for (size_t J = N + 1; J < 12; ++J) K[52 * size_t(I) + J] = 0xCD;
+        }
+        std::vector<uint8_t> Rar = { 'R', 'a', 'r', '!', 0x1A, 7, 1, 0 };
+        Rar.insert(Rar.end(), T.begin(), T.begin() + 5000);
+        std::vector<uint8_t> F(Rar.size());
+        for (size_t I = 0; I < F.size(); ++I) F[I] = Rar[I] ^ K[I % 468];
+        NxCoded X = NxRound("MTADIFF", 1, F);
+        const plugins::Member *M = NxFind(X.Ms, "archive.rar");
+        CHECK(X.Ok && X.Ms.size() == 1 && M && M->size == F.size() && X.C == Rar && X.R.size() == 12 + 468);
+    }
+    // ---- ASSETCAR 2: a store of a gzip rendition and a raw data rendition
+    {
+        auto PBE = [](std::vector<uint8_t> &B, size_t At, uint32_t V) { for (int I = 0; I < 4; ++I) B[At + size_t(I)] = uint8_t(V >> (8 * (3 - I))); };
+        auto Rend = [&](const std::string &Nm) {
+            std::vector<uint8_t> R = { 'I', 'S', 'T', 'C' };
+            L32(R, 1); L32(R, 0); L32(R, 64); L32(R, 47); L32(R, 100);
+            R.insert(R.end(), { 'B', 'G', 'R', 'A' }); L32(R, 1); L32(R, 0); L32(R, 10);
+            std::vector<uint8_t> Name(128, 0); std::memcpy(Name.data(), Nm.data(), Nm.size());
+            R.insert(R.end(), Name.begin(), Name.end());
+            L32(R, 0); L32(R, 0); L32(R, 0); L32(R, 0);
+            return R;
+        };
+        std::vector<uint8_t> G = Rend("icon.png");
+        {
+            std::vector<uint8_t> S(30000);
+            z_stream Z{};
+            deflateInit2(&Z, 6, Z_DEFLATED, -15, 8, Z_DEFAULT_STRATEGY);
+            Z.next_in = const_cast<uint8_t *>(T.data()); Z.avail_in = 20000; Z.next_out = S.data(); Z.avail_out = uInt(S.size());
+            deflate(&Z, Z_FINISH);
+            S.resize(Z.total_out);
+            deflateEnd(&Z);
+            G.insert(G.end(), { 'M', 'L', 'E', 'C' }); L32(G, 0); L32(G, 2); L32(G, uint32_t(S.size() + 18));
+            G.insert(G.end(), { 0x1F, 0x8B, 8, 0, 0, 0, 0, 0, 0, 3 });
+            G.insert(G.end(), S.begin(), S.end());
+            L32(G, uint32_t(crc32(0, T.data(), 20000))); L32(G, 20000);
+            P32(G, 180, uint32_t(G.size() - 184));
+        }
+        std::vector<uint8_t> D = Rend("doc.pdf");
+        D.insert(D.end(), { 'D', 'W', 'A', 'R' }); L32(D, 0); L32(D, 700);
+        D.insert(D.end(), T.begin() + 20000, T.begin() + 20700);
+        P32(D, 180, uint32_t(D.size() - 184));
+        std::vector<uint8_t> A = { 'B', 'O', 'M', 'S', 't', 'o', 'r', 'e' };
+        B32(A, 1); B32(A, 5); for (int I = 0; I < 4; ++I) B32(A, 0);
+        A.resize(512, 0);
+        uint32_t Addr[5], Len[5];
+        Addr[1] = uint32_t(A.size()); A.insert(A.end(), { 't', 'r', 'e', 'e' }); B32(A, 1); B32(A, 4); B32(A, 4096); B32(A, 2); A.push_back(0); Len[1] = uint32_t(A.size()) - Addr[1];
+        Addr[2] = uint32_t(A.size()); A.insert(A.end(), G.begin(), G.end()); Len[2] = uint32_t(G.size());
+        Addr[3] = uint32_t(A.size()); A.insert(A.end(), D.begin(), D.end()); Len[3] = uint32_t(D.size());
+        Addr[4] = uint32_t(A.size()); A.push_back(0); A.push_back(1); A.push_back(0); A.push_back(2); B32(A, 0); B32(A, 0); B32(A, 2); B32(A, 1); B32(A, 3); B32(A, 1); Len[4] = uint32_t(A.size()) - Addr[4];
+        uint32_t Vo = uint32_t(A.size());
+        B32(A, 1); B32(A, 1); A.push_back(10); for (char C : std::string("RENDITIONS")) A.push_back(uint8_t(C));
+        uint32_t Io = uint32_t(A.size());
+        B32(A, 5); B32(A, 0); B32(A, 0); for (int K = 1; K < 5; ++K) { B32(A, Addr[K]); B32(A, Len[K]); }
+        PBE(A, 16, Io); PBE(A, 20, uint32_t(A.size()) - Io); PBE(A, 24, Vo); PBE(A, 28, Io - Vo);
+        NxCoded X = NxRound("ASSETCAR", 2, A);
+        const plugins::Member *Mg = NxFind(X.Ms, "icon.png"), *Md = NxFind(X.Ms, "doc.pdf");
+        CHECK(X.Ok && X.Ms.size() == 2 && Mg && Mg->size == 20000 && Md && Md->size == 700);
+        if (X.Ok && Mg && Md && Mg->extents.size() == 1 && Md->extents.size() == 1) {
+            CHECK(std::memcmp(X.C.data() + Mg->extents[0].at, T.data(), 20000) == 0);
+            CHECK(std::memcmp(X.C.data() + Md->extents[0].at, T.data() + 20000, 700) == 0);
+        }
+        CHECK(X.R.size() < 1500);
+        const vg_plugin *P1 = plugins::Find("ASSETCAR", 1);
+        vg_reader Rd = PcReader(A);
+        CHECK(P1 && P1->recognise(&Rd) == 0);
+    }
+}
+
+// ==========================================================================
 // arc-small5-c (12-22): JAUDIOAA listed and ICODF made again through the host (their own tests:
 // test/plugins/test_smallarc5c.c, test_icodf.c)
 // ==========================================================================
