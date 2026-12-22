@@ -92,11 +92,13 @@ static size_t make(const char *topname)
 {
     ADX[0] = 0x80; ADX[1] = 0; for (int i = 2; i < 300; ++i) ADX[i] = (unsigned char)(i * 7);
     memcpy(HCA, "HCA\0", 4); for (int i = 4; i < 200; ++i) HCA[i] = (unsigned char)(i * 3);
-    const col sec[3] = { { 0x5A, "name" }, { 0x50, "fmt" }, { 0x5B, "data" } };
-    const val ser[3][4] = { { { "boss_hover", 0, 0, 0 }, { 0, 0, 0, 2 }, { 0, ADX, 300, 0 } },
-                            { { "boss_fire", 0, 0, 0 }, { 0, 0, 0, 8 }, { 0, HCA, 200, 0 } },
-                            { { "silent", 0, 0, 0 }, { 0, 0, 0, 0 }, { 0, 0, 0, 0 } } };
-    const size_t sen = table(SE, "SOUND_ELEMENT", sec, 3, ser, 3, NULL);
+    /* (a constant 32-bit column before the per-row ones: its value sits in the column table) */
+    const col sec[4] = { { 0x5A, "name" }, { 0x34, "sfreq" }, { 0x50, "fmt" }, { 0x5B, "data" } };
+    const val ser[3][4] = { { { "boss_hover", 0, 0, 0 }, { 0 }, { 0, 0, 0, 2 }, { 0, ADX, 300, 0 } },
+                            { { "boss_fire", 0, 0, 0 }, { 0 }, { 0, 0, 0, 8 }, { 0, HCA, 200, 0 } },
+                            { { "silent", 0, 0, 0 }, { 0 }, { 0, 0, 0, 0 }, { 0, 0, 0, 0 } } };
+    const val sconst[4] = { { 0 }, { 0, 0, 0, 48000 }, { 0 }, { 0 } };
+    const size_t sen = table(SE, "SOUND_ELEMENT", sec, 4, ser, 3, sconst);
     const col cuc[2] = { { 0x5A, "name" }, { 0x54, "id" } };
     const val cur[1][4] = { { { "boss_hover", 0, 0, 0 }, { 0, 0, 0, 7 } } };
     const size_t cun = table(CUE, "TBLCUE", cuc, 2, cur, 1, NULL);
