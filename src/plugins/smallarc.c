@@ -116,6 +116,10 @@
  *   "<entry, 4 digits>.ogg" / ".raw" at the sound of each sound data object (class 0x30 or 0x50); the descriptors, ids
  *   and headers stay in the container.
  *
+ * DUNXBT: a Far Cry 2 texture (.xbt, "TBX\0", the most common file of worlds.dat and the DLC's .dat): the version (11),
+ *   the header's size H (32, 80 or 100: the larger ones carry a path), the rest of the header, then a whole DDS file
+ *   from H to the end (checked on 100 real ones: the DDS's own sizes end exactly there). Member "data.dds".
+ *
  * Hostile input: every count, offset and size is checked against the file before anything is read past it; at most
  * VG_MAX_MEMBERS files, names of at most 4096 bytes, tables and trees of at most 64 MiB.
  */
@@ -994,3 +998,17 @@ LISTED(dunsnd, "DUNSND", "dunsnd", "a Far Cry 2 sound object (021F0010, a 40-byt
        "Far Cry 2 (Dunia) sound object: a 40-byte header, then the sound (an Ogg Vorbis file)")
 LISTED(dunspk, "DUNSPK", "dunspk", "a Far Cry 2 sound pack (\"\\x01KPS\", ids, then sized sound objects to the end)", dunspk_walk,
        "Far Cry 2 (Dunia) sound pack (\"\\x01KPS\"): its sound objects' Ogg Vorbis files")
+
+/* ---- DUNXBT ------------------------------------------------------------------------------------------------------- */
+
+static int dunxbt_walk(const vg_reader *c, ents *l)
+{
+    unsigned char h[12], m[4];
+    if (c->size < 12 + 128 || c->read(c->ctx, 0, h, 12) != VG_OK || memcmp(h, "TBX\0", 4) != 0 || le32(h + 4) != 11) return 0;
+    uint64_t hs = le32(h + 8);
+    if (hs < 12 || hs > 4096 || hs > c->size - 128 || c->read(c->ctx, hs, m, 4) != VG_OK || memcmp(m, "DDS ", 4) != 0) return 0;
+    return ents_add(l, "data.dds", 8, hs, c->size - hs) == 0;
+}
+
+LISTED(dunxbt, "DUNXBT", "dunxbt", "a Far Cry 2 texture (\"TBX\", version 11, a header, then a DDS file to the end)", dunxbt_walk,
+       "Far Cry 2 (Dunia) texture (.xbt, \"TBX\"): its DDS file")

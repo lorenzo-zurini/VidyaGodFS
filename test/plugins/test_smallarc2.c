@@ -1,5 +1,5 @@
 /* test_smallarc2.c - the arc-small2 listed-only plugins of src/plugins/smallarc.c: BOF4SND, ACBAO, T3CSC, COCXBD, BFSAR, BFGRP and BFWAR
- * (little- and big-endian), RE2BIN, and (arc-small2-b) DUNSND and DUNSPK. Synthetic files of each:
+ * (little- and big-endian), RE2BIN, and (arc-small2-b) DUNSND, DUNSPK and DUNXBT. Synthetic files of each:
  * members at their ranges (names, sizes, bytes), an empty slot, and what each must refuse (a sound not where the one
  * before it ends, a sound that is not RIFF WAVE, bytes after the last sound, damage anywhere: list refuses or lists
  * ranges inside the file, never crashes). Then real files given on the command line, each to the plugin that recognises
@@ -554,6 +554,24 @@ static void case_dun(void)
     a.p[data[0] - 40] = 0x02;
     listed("dunspk restored", &a, 2);
     free(a.p);
+    /* DUNXBT: a 32-byte header, then a DDS file */
+    P = vg_plugin_find("DUNXBT", 1);
+    CHECK(P && !P->decode && P->nsides == 0);
+    ptest_buf t = { 0 };
+    wbytes(&t, "TBX", 4); w32(&t, 11); w32(&t, 32); w32(&t, 0x101); wbytes(&t, D, 16);
+    wbytes(&t, "DDS ", 4); w32(&t, 124); wbytes(&t, D + 50, 124 - 4 + 2048);
+    listed("dunxbt", &t, 1);
+    at_range(&t, "data.dds", t.p + 32, t.n - 32);
+    damage("dunxbt", &t, 200);
+    p32(t.p + 8, 36);                                /* (a header size not where the DDS begins) */
+    CHECK(refused(&t));
+    p32(t.p + 8, 32);
+    p32(t.p + 4, 12);                                /* (another version) */
+    CHECK(refused(&t));
+    p32(t.p + 4, 11);
+    p32(t.p + 8, (uint32_t)t.n);                     /* (a header past the end) */
+    CHECK(refused(&t));
+    free(t.p);
 }
 
 /* ---- real files: read through a FILE, never whole ------------------------------------------------------------------ */
@@ -583,8 +601,8 @@ int main(int argc, char **argv)
     fprintf(stderr, "COCXBD\n"); case_cocxbd();
     fprintf(stderr, "BFSAR, BFGRP, BFWAR\n"); case_nw4f();
     fprintf(stderr, "RE2BIN\n"); case_re2bin();
-    fprintf(stderr, "DUNSND, DUNSPK\n"); case_dun();
-    static const char *const names[] = { "BOF4SND", "ACBAO", "T3CSC", "COCXBD", "BFSAR", "BFGRP", "BFWAR", "RE2BIN", "DUNSND", "DUNSPK" };
+    fprintf(stderr, "DUNSND, DUNSPK, DUNXBT\n"); case_dun();
+    static const char *const names[] = { "BOF4SND", "ACBAO", "T3CSC", "COCXBD", "BFSAR", "BFGRP", "BFWAR", "RE2BIN", "DUNSND", "DUNSPK", "DUNXBT" };
     const size_t nn = sizeof names / sizeof names[0];
     for (int i = 1; i < argc; ++i) {
         fsrc fs = { fopen(argv[i], "rb") };
