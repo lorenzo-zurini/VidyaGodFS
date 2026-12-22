@@ -1658,7 +1658,7 @@ static int dfin_walk(const vg_reader *c, ents *l)
     if (c->size < 16 + DFIN_ENT || c->read(c->ctx, 0, h, 16) != VG_OK) return 0;
     for (int i = 8; i < 16; ++i) if (h[i] != 0xDD) return 0;
     const uint64_t n = le32(h);
-    if (n == 0 || n > DFIN_MAX || 16 + DFIN_ENT * n > c->size) return 0;
+    if (n > DFIN_MAX || 16 + DFIN_ENT * n > c->size) return 0;   /* (no entries: the walk ends at 16, never the end) */
     unsigned char *t = grab(c, 16, DFIN_ENT * n);
     if (!t) return 0;
     uint64_t pos = 16 + DFIN_ENT * n;
@@ -1666,8 +1666,8 @@ static int dfin_walk(const vg_reader *c, ents *l)
     for (uint64_t i = 0; i < n && ok; ++i) {
         const unsigned char *e = t + DFIN_ENT * i, *nm = e + 16, *z = memchr(nm, 0, DFIN_ENT - 16);
         const uint64_t sz = le32(e + 12);
-        if (!z || z == nm || sz > c->size - pos || ents_add(l, nm, (size_t)(z - nm), pos, sz)) { ok = 0; break; }
-        pos += sz;
+        if (!z || z == nm || ents_add(l, nm, (size_t)(z - nm), pos, sz)) { ok = 0; break; }
+        pos += sz;                                   /* (64-bit: never wraps; a file past the end fails the end check) */
     }
     free(t);
     return ok && pos == c->size;
