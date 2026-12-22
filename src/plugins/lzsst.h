@@ -60,6 +60,12 @@ size_t lzsst_ok_abs(lzsst *w, const unsigned char *dec, size_t dn, unsigned char
  * it runs out first */
 size_t lzsst_ok_abs_decode(const unsigned char *src, size_t n, unsigned char fill, unsigned char *out, size_t dn);
 
+/* What LZSS.C's tree (as lzsst_ok_abs runs it, the ring filled alike) gives at every place of dec[0, dn): mpos[p] the
+ * ring place of the match it finds for an item starting at p, mlen[p] its length (at most what is left of dec; 2 or
+ * less: LZSS.C writes a literal there). The tree holds every place whatever items a stream took, so this is the
+ * prediction for any stream over the same bytes (MW2PACK's predicted record). */
+void lzsst_ok_abs_predict(lzsst *w, const unsigned char *dec, size_t dn, unsigned char fill, uint16_t *mpos, uint8_t *mlen);
+
 /* Total Annihilation's LZSS of dec[0, dn) into out (room: cap bytes), the end marker included. Its length; more than
  * cap when it does not fit. */
 size_t lzsst_nel_ta(lzsst *w, const unsigned char *dec, size_t dn, unsigned char *out, size_t cap);

@@ -2,6 +2,7 @@
  * into the ring's zeros and 4096 back, every length), their members, the stream made again from the record's ops,
  * hostile files and records (ppc.h), and what is not this format. Then real files given on the command line. */
 #include "ppc.h"
+#include "lzsst.h"
 
 /* a stream of d[0, n): greedy longest match in the ring (decoder's view: zeros not yet written), 3 to 18 bytes; lits:
  * every item a literal */
@@ -44,7 +45,36 @@ static void pack(ptest_buf *o, const unsigned char *d, size_t n, int lits)
 
 static unsigned char D[60000];
 
-static ptest_buf make_set(const size_t *sizes, int n, int lits_entry)
+/* LZSS.C's own stream of d[0, n) (lzsst_ok_abs, the ring zeros) in this format's layout: each match's second byte with
+ * its nibbles the other way round; pad: bits set in the last flag byte's unused bits */
+static void pack_okumura(ptest_buf *o, const unsigned char *d, size_t n, unsigned pad)
+{
+    lzsst *w = lzsst_new();
+    unsigned char *s = malloc(2 * n + 64);
+    size_t sn = lzsst_ok_abs(w, d, n, 0, s, 2 * n + 64);
+    lzsst_free(w);
+    size_t k = 0, out = 0, fpos = 0;
+    unsigned fl = 0, used = 0;
+    while (out < n) {
+        fl >>= 1;
+        if (!(fl & 0x100)) { fpos = k; fl = s[k++] | 0xFF00u; used = 0; }
+        ++used;
+        if (fl & 1) { ++k; ++out; }
+        else {
+            const unsigned pos = s[k] | (s[k + 1] & 0xF0u) << 4, len = (s[k + 1] & 15u) + 3;
+            s[k + 1] = (unsigned char)((len - 3) << 4 | pos >> 8);
+            k += 2;
+            out += len;
+        }
+    }
+    CHECK(k == sn);
+    if (used < 8) s[fpos] |= (unsigned char)(pad & (0xFFu << used));
+    wbytes(o, s, sn);
+    free(s);
+}
+
+/* lits_entry: that entry all literals; okumura: every entry LZSS.C's stream (pad: its last flag byte's unused bits) */
+static ptest_buf make_set_v(const size_t *sizes, int n, int lits_entry, int okumura, unsigned pad)
 {
     ptest_buf a = { 0 }, body = { 0 };
     uint32_t offs[8];
@@ -53,7 +83,8 @@ static ptest_buf make_set(const size_t *sizes, int n, int lits_entry)
     for (int i = 0; i < n; ++i) {
         offs[i] = te + (uint32_t)body.n;
         w32(&body, (uint32_t)sizes[i]);
-        pack(&body, D + from, sizes[i], i == lits_entry);
+        if (okumura) pack_okumura(&body, D + from, sizes[i], pad);
+        else pack(&body, D + from, sizes[i], i == lits_entry);
         from += 1000;
     }
     w32(&a, (uint32_t)n);
@@ -61,6 +92,66 @@ static ptest_buf make_set(const size_t *sizes, int n, int lits_entry)
     wbytes(&a, body.p, body.n);
     free(body.p);
     return a;
+}
+
+static ptest_buf make_set(const size_t *sizes, int n, int lits_entry) { return make_set_v(sizes, n, lits_entry, 0, 0); }
+
+/* version 2: the predicted record (LZSS.C's tree and corrections) */
+static void case_v2(void)
+{
+    const vg_plugin *v1 = vg_plugin_find("MW2PACK", 1);
+    P = vg_plugin_find("MW2PACK", 2);
+    CHECK(P && v1 && P->decode);
+    if (!P || !v1) return;
+    const size_t sizes[3] = { 9000, 5000, 3001 };
+    /* LZSS.C's own streams: no corrections, a record of a few bytes per stream; one with its last flag byte's unused bits
+     * set (kept in the pad byte) */
+    for (int k = 0; k < 2; ++k) {
+        ptest_buf a = make_set_v(sizes, 3, -1, 1, k ? 0xA0 : 0);
+        listing l;
+        char err[256], stats[256] = "";
+        CHECK(do_list(a.p, a.n, &l, err) == VG_OK && l.n == 3);
+        ptest_buf c, rec;
+        CHECK(round_trip("mw2-okumura", a.p, a.n, &c, &rec, 60, stats));
+        if (!strstr(stats, "3 entries, 3 predicted")) { CHECK(0); fprintf(stderr, "  %s\n", stats); }
+        CHECK(rec.n < 200);
+        check_member(&l, &c, "00.pcx", D, 9000);
+        check_member(&l, &c, "02.bin", D + 2000, 3001);
+        free_listing(&l); free(c.p); free(rec.p);
+        if (!k) fuzz_record("mw2-okumura", a.p, a.n, 200);
+        free(a.p);
+    }
+    /* another encoder's streams (greedy over the whole ring): corrections, each stream the smaller of its records */
+    {
+        ptest_buf a = make_set(sizes, 3, 2);
+        char stats[256] = "";
+        ptest_buf c, rec, c1, rec1;
+        CHECK(round_trip("mw2-v2-greedy", a.p, a.n, &c, &rec, 60, stats));
+        if (!strstr(stats, "3 entries")) { CHECK(0); fprintf(stderr, "  %s\n", stats); }
+        /* version 1's record of the same set: version 2 makes the set again from it */
+        const vg_plugin *v2 = P;
+        P = v1;
+        CHECK(round_trip("mw2-v1", a.p, a.n, &c1, &rec1, 10, stats));
+        P = v2;
+        CHECK(rec.n <= rec1.n);
+        ptest_mem cm, rm;
+        vg_reader cr = ptest_reader(&cm, c1.p, c1.n), rr = ptest_reader(&rm, rec1.p, rec1.n);
+        char err[256];
+        CHECK(P->encoded_size(&cr, &rr, err, sizeof err) == a.n);
+        void *e = P->encoder_open(&cr, &rr, err, sizeof err);
+        CHECK(e != NULL);
+        if (e) {
+            unsigned char *o = malloc(a.n);
+            CHECK(P->encode(e, 0, o, a.n, err, sizeof err) == VG_OK && memcmp(o, a.p, a.n) == 0);
+            free(o);
+            P->encoder_close(e);
+        }
+        /* and version 1 does not read version 2's records */
+        cr = ptest_reader(&cm, c.p, c.n); rr = ptest_reader(&rm, rec.p, rec.n);
+        CHECK(v1->encoded_size(&cr, &rr, err, sizeof err) == UINT64_MAX);
+        fuzz_record("mw2-v2-greedy", a.p, a.n, 200);
+        free(c.p); free(rec.p); free(c1.p); free(rec1.p); free(a.p);
+    }
 }
 
 int main(int argc, char **argv)
@@ -122,6 +213,8 @@ int main(int argc, char **argv)
     CHECK(!P->recognise(&rd));
     free(g.p);
     free(a.p);
+    fprintf(stderr, "MW2PACK 2\n");
+    case_v2();
     for (int i = 1; i < argc; ++i) real_file(argv[i], NULL);
     return PTEST_DONE();
 }

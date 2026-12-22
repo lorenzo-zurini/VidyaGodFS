@@ -1,4 +1,4 @@
-/* mw2pack.c - the MW2PACK format plugin, version 1 (vgplugin.h): MechWarrior 2: Mercenaries' packed picture sets
+/* mw2pack.c - the MW2PACK format plugin, versions 1 and 2 (vgplugin.h): MechWarrior 2: Mercenaries' packed picture sets
  * (SHELLFIX.MW2: five 640 x 480 PCX pictures). A coded format over segrec.h; it reads no side inputs.
  *
  * THE FORMAT (found from the file; little-endian): the count N, N offsets of the entries (the first right after the
@@ -17,7 +17,19 @@
  * offset table RAW, each entry's 4-byte size RAW, each stream one coded segment (kind SR_CODED: its record the ops).
  * Recognised: N of 1 to 4096, the table within the file, offsets ascending from its end, every entry's stream making
  * exactly its stated size (at most 64 MiB) and ending exactly at the entry's end.
+ *
+ * VERSION 2 (arc-small3-d, 12-22): the same members; RECORD LAYOUT MW2PACK/2: segrec's, trailer magic "VGMW2PK2", each
+ * stream one coded segment of kind SR_CODED (its ops, as layout 1) or SR_CODED + 1, a PREDICTED record, whichever is the
+ * smaller (and makes the stream again). The prediction: the item Okumura's LZSS.C tree gives at each place of the
+ * decoded bytes (lzsst_ok_abs_predict, the ring zeros; 2 bytes or less a literal). The record: a varint count of
+ * CORRECTIONS, then per correction a varint of the items before it that agree with the prediction, and the item: a varint
+ * 0 (a literal), or its length - 2 and a varint of its ring place; then one byte, the last flag byte's unused bits.
+ * Version 2 reads layout 1's records too (its encoder tries layout 2, then 1). On SHELLFIX.MW2 85.1% of the 261,145
+ * items agree; most corrections (24,483) are a match of the predicted length at another place (the tool's choice among
+ * equal matches follows no rule found: nearest, farthest and LZSS.C's last-met all fail), then literals where the tree
+ * matched (5,758), matches one byte shorter (2,093) and matches where the tree has a literal (2,265).
  */
+#include "lzsst.h"
 #include "segrec.h"
 #include "vgplugin.h"
 
@@ -88,6 +100,129 @@ static int mw_build(const unsigned char *ops, size_t ops_n, const unsigned char 
         }
     }
     return k == ops_n && w == n ? 0 : -1;
+}
+
+/* ---- version 2: the predicted record ------------------------------------------------------------------------------ */
+
+typedef struct mwitem { uint16_t pos; uint8_t len; } mwitem;   /* len 0: a literal */
+
+/* the stream's items, from its ops and the decoded bytes (as mw_build walks them); *pad the last flag byte's unused bits.
+ * The count, or SIZE_MAX when the ops do not walk */
+static size_t mw_items(const unsigned char *ops, size_t ops_n, size_t dn, mwitem *it, unsigned *pad)
+{
+    size_t k = 0, o = 0, ni = 0;
+    unsigned fl = 0, used = 0, last = 0;
+    while (o < dn) {
+        fl >>= 1;
+        if (!(fl & 0x100)) {
+            if (k >= ops_n) return SIZE_MAX;
+            last = ops[k];
+            fl = ops[k++] | 0xFF00u;
+            used = 0;
+        }
+        ++used;
+        if (fl & 1) { it[ni++] = (mwitem){ 0, 0 }; ++o; }
+        else {
+            if (k + 2 > ops_n) return SIZE_MAX;
+            const unsigned l = (ops[k + 1] >> 4) + 3;
+            if (l > dn - o) return SIZE_MAX;
+            it[ni++] = (mwitem){ (uint16_t)(ops[k] | (ops[k + 1] & 15u) << 8), (uint8_t)l };
+            k += 2;
+            o += l;
+        }
+    }
+    if (k != ops_n) return SIZE_MAX;
+    *pad = used ? last & (0xFFu << used) & 0xFFu : 0;
+    return ni;
+}
+
+typedef struct mwpred { uint16_t *pos; uint8_t *len; } mwpred;
+
+static int mw_predict(const unsigned char *dec, size_t dn, mwpred *P)
+{
+    P->pos = malloc(dn * sizeof *P->pos);
+    P->len = malloc(dn);
+    lzsst *w = lzsst_new();
+    if (!P->pos || !P->len || !w) { lzsst_free(w); free(P->pos); free(P->len); P->pos = NULL; P->len = NULL; return -1; }
+    lzsst_ok_abs_predict(w, dec, dn, 0, P->pos, P->len);
+    lzsst_free(w);
+    return 0;
+}
+
+/* the item LZSS.C's tree gives at o */
+static mwitem mw_guess(const mwpred *P, size_t o)
+{
+    return P->len[o] <= 2 ? (mwitem){ 0, 0 } : (mwitem){ P->pos[o], P->len[o] };
+}
+
+/* the predicted record of items it[0, ni) over dec: the corrections (a varint count, then per correction the items
+ * that agree before it, and the item: 0 a literal, else its length - 2 and its place), then the pad byte. malloc'd */
+static unsigned char *mw_pred_record(const mwpred *P, const mwitem *it, size_t ni, unsigned pad, size_t *rn)
+{
+    size_t nc = 0, o = 0;
+    for (size_t i = 0; i < ni; ++i) {
+        const mwitem g = mw_guess(P, o);
+        if (g.len != it[i].len || (g.len && g.pos != it[i].pos)) ++nc;
+        o += it[i].len ? it[i].len : 1;
+    }
+    unsigned char *r = malloc(10 + nc * 30 + 1);
+    if (!r) return NULL;
+    size_t w = sr_put_v(r, nc), gap = 0;
+    o = 0;
+    for (size_t i = 0; i < ni; ++i) {
+        const mwitem g = mw_guess(P, o);
+        if (g.len != it[i].len || (g.len && g.pos != it[i].pos)) {
+            w += sr_put_v(r + w, gap);
+            w += sr_put_v(r + w, it[i].len ? it[i].len - 2u : 0u);
+            if (it[i].len) w += sr_put_v(r + w, it[i].pos);
+            gap = 0;
+        } else ++gap;
+        o += it[i].len ? it[i].len : 1;
+    }
+    r[w++] = (unsigned char)pad;
+    *rn = w;
+    return r;
+}
+
+/* the stream (exactly n bytes) from the decoded bytes and a predicted record: 0, or -1 */
+static int mw_pred_build(const unsigned char *rec, size_t rn, const unsigned char *dec, size_t dn, unsigned char *out, size_t n)
+{
+    mwpred P;
+    if (!rn || mw_predict(dec, dn, &P) != 0) return -1;
+    size_t q = 0, o = 0, w = 0, fpos = 0, gap = 0;
+    uint64_t nc, ci = 0, cgap = 0, cv = 0, cp = 0;
+    unsigned bit = 8;
+    int rc = -1;
+    if (sr_get_v(rec, rn - 1, &q, &nc)) goto done;
+    if (nc && (sr_get_v(rec, rn - 1, &q, &cgap) || sr_get_v(rec, rn - 1, &q, &cv) || cv > 16 || (cv && sr_get_v(rec, rn - 1, &q, &cp)) || cp > 4095)) goto done;
+    while (o < dn) {
+        mwitem it;
+        if (ci < nc && cgap == gap) {
+            it = cv ? (mwitem){ (uint16_t)cp, (uint8_t)(cv + 2) } : (mwitem){ 0, 0 };
+            gap = 0;
+            if (++ci < nc && (sr_get_v(rec, rn - 1, &q, &cgap) || sr_get_v(rec, rn - 1, &q, &cv) || cv > 16 || (cv && sr_get_v(rec, rn - 1, &q, &cp)) || cp > 4095)) goto done;
+        } else { it = mw_guess(&P, o); ++gap; }
+        if (it.len && (it.len < 3 || it.len > dn - o)) goto done;
+        if (bit == 8) { if (w >= n) goto done; fpos = w; out[w++] = 0; bit = 0; }
+        if (!it.len) {
+            if (w >= n) goto done;
+            out[fpos] |= (unsigned char)(1u << bit);
+            out[w++] = dec[o++];
+        } else {
+            if (w + 2 > n) goto done;
+            out[w++] = (unsigned char)it.pos;
+            out[w++] = (unsigned char)((it.len - 3u) << 4 | it.pos >> 8);
+            o += it.len;
+        }
+        ++bit;
+    }
+    if (ci != nc || q != rn - 1 || w != n || (rec[rn - 1] & ~(0xFFu << bit) & 0xFFu)) goto done;
+    if (bit) out[fpos] |= rec[rn - 1];
+    rc = 0;
+done:
+    free(P.pos);
+    free(P.len);
+    return rc;
 }
 
 typedef struct mwent { uint64_t at, n, dn; } mwent;
@@ -163,7 +298,8 @@ static int gen(void *state, sr_src *src, uint64_t i, const sr_seg *s, const unsi
                unsigned char *out, char *err, size_t errlen)
 {
     (void)state; (void)src; (void)i;
-    if (mw_build(rec, (size_t)s->r_n, content, (size_t)s->c_n, out, (size_t)s->n) != 0) {
+    if ((s->kind == SR_CODED + 1 ? mw_pred_build(rec, (size_t)s->r_n, content, (size_t)s->c_n, out, (size_t)s->n)
+                                 : mw_build(rec, (size_t)s->r_n, content, (size_t)s->c_n, out, (size_t)s->n)) != 0) {
         sr_seterr(err, errlen, "mw2pack: a stream's ops do not make it");
         return VG_ERR;
     }
@@ -178,16 +314,26 @@ static int seg_check(const sr_seg *s, char *err, size_t errlen)
     }
     return VG_OK;
 }
+static int seg_check2(const sr_seg *s, char *err, size_t errlen)
+{
+    if (s->kind == SR_CODED) return seg_check(s, err, errlen);
+    if (s->kind != SR_CODED + 1 || s->arg || s->r_n < 2 || s->c_n < 1) {
+        sr_seterr(err, errlen, "mw2pack: a segment's sizes do not fit its kind");
+        return VG_ERR;
+    }
+    return VG_OK;
+}
 
 static const sr_plugin SP_MW = { "mw2pack", { 'V', 'G', 'M', 'W', '2', 'P', 'K', '1' }, 1, gen, NULL, NULL, seg_check };
+static const sr_plugin SP_MW2 = { "mw2pack", { 'V', 'G', 'M', 'W', '2', 'P', 'K', '2' }, 2, gen, NULL, NULL, seg_check2 };
 
-static int mwp_decode(const vg_reader *c, vg_writer *content, vg_writer *record, char *err, size_t errlen)
+static int mwp_decode_v(const vg_reader *c, int v2, vg_writer *content, vg_writer *record, char *err, size_t errlen)
 {
     mwp z;
     if (!mwp_open(c, &z, 0)) { sr_seterr(err, errlen, "mw2pack: not a MechWarrior 2 packed set (a table of entries, each a size and an LZSS stream)"); return VG_ERR; }
     int rc = VG_ERR;
-    uint64_t opsum = 0;
-    sr_build *b = sr_build_new(&SP_MW, content, record, NULL, 0, err, errlen);
+    uint64_t opsum = 0, npred = 0;
+    sr_build *b = sr_build_new(v2 ? &SP_MW2 : &SP_MW, content, record, NULL, 0, err, errlen);
     if (!b) goto done;
     if (sr_raw(b, c, 0, z.table_end, err, errlen) != VG_OK) goto done;
     for (size_t i = 0; i < z.ne; ++i) {
@@ -196,6 +342,30 @@ static int mwp_decode(const vg_reader *c, vg_writer *content, vg_writer *record,
         size_t on = 0;
         int ok = s && d && ops && sr_raw(b, c, e->at - 4, 4, err, errlen) == VG_OK && sr_rd(c, e->at, s, (size_t)e->n) == VG_OK;
         if (ok && mw_decode(s, (size_t)e->n, d, (size_t)e->dn, ops, &on) != 0) { sr_seterr(err, errlen, "mw2pack: entry %zu does not decode to its %llu bytes", i, (unsigned long long)e->dn); ok = 0; }
+        /* version 2: the predicted record when it is the smaller and makes the stream again */
+        unsigned char *pr = NULL;
+        size_t prn = 0;
+        if (ok && v2) {
+            mwitem *it = malloc((size_t)e->dn * sizeof *it);
+            mwpred P = { NULL, NULL };
+            unsigned pad = 0;
+            size_t ni = it ? mw_items(ops, on, (size_t)e->dn, it, &pad) : SIZE_MAX;
+            if (ni != SIZE_MAX && mw_predict(d, (size_t)e->dn, &P) == 0) pr = mw_pred_record(&P, it, ni, pad, &prn);
+            free(it); free(P.pos); free(P.len);
+            if (pr && prn < on) {
+                const int chk = sr_check(b, sr_build_count(b), SR_CODED + 1, 0, s, e->n, d, e->dn, pr, prn, err, errlen);
+                if (chk < 0) ok = 0;
+                else if (chk > 0) {
+                    ok = sr_put(b, SR_CODED + 1, 0, e->n, d, e->dn, pr, prn, err, errlen) == VG_OK;
+                    opsum += prn;
+                    ++npred;
+                    free(pr); free(s); free(d); free(ops);
+                    if (!ok) goto done;
+                    continue;
+                }
+            }
+        }
+        free(pr);
         if (ok) {
             int chk = sr_check(b, sr_build_count(b), SR_CODED, 0, s, e->n, d, e->dn, ops, on, err, errlen);
             ok = chk > 0 && sr_put(b, SR_CODED, 0, e->n, d, e->dn, ops, on, err, errlen) == VG_OK;
@@ -205,21 +375,44 @@ static int mwp_decode(const vg_reader *c, vg_writer *content, vg_writer *record,
         if (!ok) goto done;
     }
     rc = sr_finish(b, c->size, err, errlen);
-    if (rc == VG_OK) sr_seterr(err, errlen, "mw2pack: %zu entries, ops %llu bytes", z.ne, (unsigned long long)opsum);
+    if (rc == VG_OK) sr_seterr(err, errlen, "mw2pack: %zu entries, %llu predicted, records %llu bytes", z.ne, (unsigned long long)npred, (unsigned long long)opsum);
 done:
     sr_build_free(b);
     mwp_free(&z);
     return rc;
 }
 
+static int mwp_decode(const vg_reader *c, vg_writer *ct, vg_writer *rc, char *err, size_t errlen) { return mwp_decode_v(c, 0, ct, rc, err, errlen); }
+static int mwp2_decode(const vg_reader *c, vg_writer *ct, vg_writer *rc, char *err, size_t errlen) { return mwp_decode_v(c, 1, ct, rc, err, errlen); }
+
 static uint64_t mwp_encoded_size(const vg_reader *ct, const vg_reader *rc, char *err, size_t errlen) { return sr_encoded_size(&SP_MW, ct, rc, err, errlen); }
 static void *mwp_encoder_open(const vg_reader *ct, const vg_reader *rc, char *err, size_t errlen) { return sr_enc_open(&SP_MW, ct, rc, err, errlen); }
 static int mwp_encode(void *e, uint64_t at, void *buf, size_t n, char *err, size_t errlen) { return sr_enc_read(e, at, buf, n, err, errlen); }
 static void mwp_encoder_close(void *e) { sr_enc_close(e); }
+/* version 2 reads its own records (MW2PACK/2) and version 1's (MW2PACK/1) */
+static uint64_t mwp2_encoded_size(const vg_reader *ct, const vg_reader *rc, char *err, size_t errlen)
+{
+    const uint64_t n = sr_encoded_size(&SP_MW2, ct, rc, err, errlen);
+    return n != UINT64_MAX ? n : sr_encoded_size(&SP_MW, ct, rc, err, errlen);
+}
+static void *mwp2_encoder_open(const vg_reader *ct, const vg_reader *rc, char *err, size_t errlen)
+{
+    void *e = sr_enc_open(&SP_MW2, ct, rc, err, errlen);
+    return e ? e : sr_enc_open(&SP_MW, ct, rc, err, errlen);
+}
 
 const vg_plugin vg_plugin_mw2pack = {
     VG_PLUGIN_ABI, "MW2PACK", 1,
     "MechWarrior 2: Mercenaries' packed picture set (SHELLFIX.MW2: a table, each entry a size and an LZSS stream): its pictures",
     mwp_recognise, mwp_list, mwp_decode, mwp_encoded_size, mwp_encoder_open, mwp_encode, mwp_encoder_close,
+    0, NULL, NULL, NULL, NULL   /* no side inputs */
+};
+
+/* ---- arc-small3-d (12-22) ---- */
+const vg_plugin vg_plugin_mw2pack2 = {
+    VG_PLUGIN_ABI, "MW2PACK", 2,
+    "MechWarrior 2: Mercenaries' packed picture set (SHELLFIX.MW2), as version 1, each stream's record LZSS.C's tree's "
+    "prediction and its corrections (layout MW2PACK/2); reads version 1's records too",
+    mwp_recognise, mwp_list, mwp2_decode, mwp2_encoded_size, mwp2_encoder_open, mwp_encode, mwp_encoder_close,
     0, NULL, NULL, NULL, NULL   /* no side inputs */
 };

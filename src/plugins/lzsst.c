@@ -235,6 +235,39 @@ size_t lzsst_ok_abs(lzsst *t, const unsigned char *dec, size_t dn, unsigned char
     return w;
 }
 
+void lzsst_ok_abs_predict(lzsst *t, const unsigned char *dec, size_t dn, unsigned char fill, uint16_t *mpos, uint8_t *mlen)
+{
+    for (int i = N + 1; i <= (int)N + 256; i++) t->rson[i] = OK_NIL;
+    for (int i = 0; i < (int)N; i++) t->dad[i] = OK_NIL;
+    memset(t->tb, 0, sizeof t->tb);
+    int s = 0, r = N - OKF, len;
+    for (int i = s; i < r; i++) t->tb[i] = fill;
+    size_t src = 0;
+    for (len = 0; len < (int)OKF && src < dn; len++) t->tb[r + len] = dec[src++];
+    if (len == 0) return;
+    for (int i = 1; i <= (int)OKF; i++) ok_insert(t, r - i);
+    ok_insert(t, r);
+    /* (as lzsst_ok_abs, one byte at a time: the tree holds every place whatever items a stream took) */
+    for (size_t p = 0; p < dn; ++p) {
+        mpos[p] = (uint16_t)t->mpos;
+        mlen[p] = (uint8_t)(t->mlen > len ? len : t->mlen);
+        if (src < dn) {
+            unsigned char c = dec[src++];
+            ok_delete(t, s);
+            t->tb[s] = c;
+            if (s < (int)OKF - 1) t->tb[s + N] = c;
+            s = (s + 1) & (N - 1);
+            r = (r + 1) & (N - 1);
+            ok_insert(t, r);
+        } else {
+            ok_delete(t, s);
+            s = (s + 1) & (N - 1);
+            r = (r + 1) & (N - 1);
+            if (--len) ok_insert(t, r);
+        }
+    }
+}
+
 size_t lzsst_ok_abs_decode(const unsigned char *src, size_t n, unsigned char fill, unsigned char *out, size_t dn)
 {
     unsigned char ring[N];
