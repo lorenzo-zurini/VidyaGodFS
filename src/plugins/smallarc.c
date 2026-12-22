@@ -120,6 +120,17 @@
  *   the header's size H (32, 80 or 100: the larger ones carry a path), the rest of the header, then a whole DDS file
  *   from H to the end (checked on 100 real ones: the DDS's own sizes end exactly there). Member "data.dds".
  *
+ * arc-small3 (12-22):
+ *
+ * PSTRP: a PlayStation trophy file (PS3 TROPDIR/<id>/TROPHY.TRP, PS4 sce_sys/trophy/trophy00.trp): the magic DC A2 4D 00,
+ *   then big-endian: the version (1 to 3), the file's size (64-bit), the entry count N, the entry size (64), a flag; the
+ *   header is 64 bytes (96 from version 3: it adds a SHA-1 of the file and more, kept). Then N entries of 64 bytes: a
+ *   32-byte name (NUL-padded), the 64-bit offset and size of its file, a 32-bit flag (1 or 3: an SFM file, 3 encrypted
+ *   with the console's key: an ESFM, listed as it is, never decrypted) and 12 bytes. The files (TROPCONF.SFM, TROP.SFM,
+ *   TROP_<language>.SFM: XML; ICON0.PNG, TROP<nnn>.PNG) follow the table, 16-byte aligned (the padding stays in the
+ *   container). Members: the names. Recognised: the magic, a version of 1 to 3, the stated size the file's, entries of 64
+ *   bytes, every name 1 to 31 bytes then NULs, every file inside the file after the table, none overlapping.
+ *
  * Hostile input: every count, offset and size is checked against the file before anything is read past it; at most
  * VG_MAX_MEMBERS files, names of at most 4096 bytes, tables and trees of at most 64 MiB.
  */
@@ -1013,3 +1024,48 @@ static int dunxbt_walk(const vg_reader *c, ents *l)
 
 LISTED(dunxbt, "DUNXBT", "dunxbt", "a Far Cry 2 texture (\"TBX\", version 11, a header, then a DDS file to the end)", dunxbt_walk,
        "Far Cry 2 (Dunia) texture (.xbt, \"TBX\"): its DDS file")
+
+/* ---- arc-small3 (12-22) ---- */
+
+/* ---- PSTRP -------------------------------------------------------------------------------------------------------- */
+
+static uint64_t be64(const unsigned char *p) { return (uint64_t)be32(p) << 32 | be32(p + 4); }
+
+static int pstrp_walk(const vg_reader *c, ents *l)
+{
+    unsigned char h[28];
+    if (c->size < 0x60 || c->read(c->ctx, 0, h, 28) != VG_OK || memcmp(h, "\xDC\xA2\x4D\x00", 4) != 0) return 0;
+    const uint32_t ver = be32(h + 4), n = be32(h + 16), es = be32(h + 20);
+    const uint64_t hs = ver >= 3 ? 0x60 : 0x40;
+    if (ver < 1 || ver > 3 || be64(h + 8) != c->size || es != 64 || n == 0 || n > 65536 || hs + 64 * (uint64_t)n > c->size) return 0;
+    unsigned char *t = grab(c, hs, 64 * (uint64_t)n);
+    if (!t) return 0;
+    const uint64_t end = hs + 64 * (uint64_t)n;
+    uint64_t *rg = malloc(2 * sizeof *rg * n);
+    int ok = rg != NULL;
+    for (uint32_t i = 0; i < n && ok; ++i) {
+        const unsigned char *e = t + 64 * i;
+        size_t k = 0;
+        while (k < 32 && e[k]) ++k;
+        const uint64_t at = be64(e + 32), sz = be64(e + 40);
+        if (k == 0 || k == 32 || at < end || at > c->size || sz > c->size - at) { ok = 0; break; }
+        for (size_t j = k; j < 32; ++j) if (e[j]) ok = 0;   /* (a name, then NULs) */
+        rg[2 * i] = at; rg[2 * i + 1] = sz;
+        if (ok && ents_add(l, e, k, at, sz)) ok = 0;
+    }
+    /* no two files overlapping (an insertion sort of the ranges: a few dozen in a real one) */
+    for (uint32_t i = 1; i < n && ok; ++i) {
+        uint64_t a = rg[2 * i], b = rg[2 * i + 1];
+        uint32_t j = i;
+        while (j > 0 && rg[2 * (j - 1)] > a) { rg[2 * j] = rg[2 * (j - 1)]; rg[2 * j + 1] = rg[2 * (j - 1) + 1]; --j; }
+        rg[2 * j] = a; rg[2 * j + 1] = b;
+    }
+    for (uint32_t i = 1; i < n && ok; ++i)
+        if (rg[2 * i] < rg[2 * (i - 1)] + rg[2 * (i - 1) + 1]) ok = 0;
+    free(rg);
+    free(t);
+    return ok;
+}
+
+LISTED(pstrp, "PSTRP", "pstrp", "a PlayStation trophy file (DC A2 4D 00, versions 1 to 3, 64-byte named entries inside the file)", pstrp_walk,
+       "PlayStation 3 / 4 trophy file (TROPHY.TRP, trophy00.trp: DC A2 4D 00): its named files (SFM, ESFM, PNG)")

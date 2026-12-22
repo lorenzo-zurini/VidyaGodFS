@@ -336,6 +336,7 @@ extern const vg_plugin vg_plugin_peappend2;
 /* (end arc-installers2-b) */
 /* arc-small3 */
 extern const vg_plugin vg_plugin_sovl;
+extern const vg_plugin vg_plugin_pstrp;
 /* (end arc-small3) */
 /* (end archives-1221) */
 const vg_plugin *const vg_plugins[] = {
@@ -666,6 +667,7 @@ const vg_plugin *const vg_plugins[] = {
     /* (end arc-installers2-b) */
     /* arc-small3 */
     &vg_plugin_sovl,
+    &vg_plugin_pstrp,
     /* (end arc-small3) */
     /* (end archives-1221) */
     NULL
