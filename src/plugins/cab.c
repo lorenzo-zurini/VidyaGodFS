@@ -1517,7 +1517,15 @@ static int enc_frame(enc *E, uint32_t f, uint64_t g, char *err, size_t errlen)
     if (E->fr[g]) return VG_OK;
     const efold *F = &E->X.f[f];
     int behind = E->ch_f > (int64_t)f || (E->ch_f == (int64_t)f && E->ch_made > g - F->first);
-    if (behind) { chain_free(&E->ch); E->ch_f = -1; E->ch_flushed = 0; }
+    if (behind) {
+        /* (the chain starts over: the frames kept are dropped first, so the ones it makes on its way to g are the ones
+         * kept; else a reader going backwards past the kept window, which keeps the oldest-indexed frames least, made
+         * the chain start over for every frame: a 94 MB folder read backwards took hours. Only speed changes: the
+         * frames, and so the bytes, are the same.) */
+        chain_free(&E->ch); E->ch_f = -1; E->ch_flushed = 0;
+        for (uint64_t q = 0; q < E->X.nb; q++) if (E->fr[q]) { free(E->fr[q]); E->fr[q] = NULL; }
+        E->kept = 0; E->lo = UINT64_MAX;
+    }
     while (!E->fr[g]) {
         if (E->ch_f < 0 || E->ch_flushed) {
             int64_t nf = E->ch_f + 1;
