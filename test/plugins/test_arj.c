@@ -235,18 +235,24 @@ static void case_codec(int v)
 }
 
 /* version 2 over a text parsed as ARJ parses it: at each place the longest match (3 to 256 bytes, at most 26,624 back),
- * nearest on ties (among the first 64 earlier places with the same three bytes): every match predicted, so version 2's
- * record is far smaller than version 1's; each refuses the other's record */
+ * nearest on ties. The text is words of a 300-word vocabulary, so no 3-byte prefix is in the window 64 times (the chain
+ * the prediction walks) and every match is predicted: version 2 keeps one bit per match where version 1 keeps 13 or
+ * more; each refuses the other's record */
 static void case_predicted(void)
 {
-    const char *words[] = { "ARJ ", "packed ", "this ", "file ", "for ", "DOS ", "in ", "1993", "\r\n" };
+    char words[300][10];
+    uint32_t x = 7;
+    for (int i = 0; i < 300; ++i) {
+        int l = 4 + i % 5;
+        for (int j = 0; j < l; ++j) { x = x * 1103515245u + 12345u; words[i][j] = (char)('a' + (x >> 16) % 26); }
+        words[i][l] = ' '; words[i][l + 1] = 0;
+    }
     size_t tn = 40000;
     unsigned char *t = malloc(tn);
     size_t k = 0;
-    uint32_t x = 7;
     while (k < tn) {
         x = x * 1103515245u + 12345u;
-        for (const char *q = words[(x >> 16) % 9]; *q && k < tn; ++q) t[k++] = (unsigned char)*q;
+        for (const char *q = words[(x >> 16) % 300]; *q && k < tn; ++q) t[k++] = (unsigned char)*q;
     }
     /* the parse: tokens (0: a literal; else length << 16 | distance - 1) */
     uint32_t *tok = malloc(tn * sizeof *tok);
@@ -254,13 +260,14 @@ static void case_predicted(void)
     while (pos < tn) {
         uint32_t best = 0, bd = 0;
         unsigned seen = 0;
-        for (size_t q = pos; q-- > 0 && pos - q <= 26624 && seen < 64 && pos + 3 <= tn;) {
+        for (size_t q = pos; q-- > 0 && pos - q <= 26624 && pos + 3 <= tn;) {
             if (memcmp(t + q, t + pos, 3)) continue;
             ++seen;
             uint32_t m = 0;
             while (m < 256 && pos + m < tn && t[q + m] == t[pos + m]) ++m;
             if (m > best) { best = m; bd = (uint32_t)(pos - q); }
         }
+        CHECK(seen < 48);   /* (the text as meant: the chain is never cut short) */
         if (best >= 3) { tok[nt++] = best << 16 | (bd - 1); pos += best; ++nm; }
         else { tok[nt++] = 0; ++pos; }
     }
@@ -288,10 +295,10 @@ static void case_predicted(void)
         char err[256];
         CHECK(arjlz_decode(w.b.p, w.b.n, d, w.on, &r1, &n1, err, sizeof err) == 0 && arjlz_decode2(w.b.p, w.b.n, d, w.on, &r2, &n2, err, sizeof err) == 0);
         fprintf(stderr, "  codec records: ARJLZ/1 %zu, ARJLZ/2 %zu bytes\n", n1, n2);
-        CHECK(n1 > n2 + nm);   /* (each match: 13 bits or more kept in ARJLZ/1, one bit in ARJLZ/2, nearly all predicted) */
+        CHECK((n1 - n2) * 8 >= nm * 12);   /* (each match: 13 bits or more kept in ARJLZ/1, one bit in ARJLZ/2) */
         free(d); free(r1); free(r2);
     }
-    ps_later_version(vg_plugin_find("ARJ", 1), vg_plugin_find("ARJ", 2), "ARJ 2 against ARJ 1", b.p, b.n, 1.8);
+    ps_later_version(vg_plugin_find("ARJ", 1), vg_plugin_find("ARJ", 2), "ARJ 2 against ARJ 1", b.p, b.n, 5.0);
     free(b.p); free(tok); free(t); free(w.b.p); free(w.out);
 }
 
