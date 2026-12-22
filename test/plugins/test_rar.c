@@ -500,8 +500,10 @@ static void case_v2_rar20(void)
     w_copy(&w, 30, 1600);
     w_bits(&w, 261 + 2, 9); w_bits(&w, 5, 3);         /* a short match: slot 2 (base 8, 3 bits): distance 8 + 5 + 1 = 14 */
     w_copy(&w, 2, 14);
-    w_bits(&w, 256, 9);                                /* the last match again */
+    w_bits(&w, 256, 9);                                /* the last match again (it is pushed as the newest distance) */
     w_copy(&w, 2, 14);
+    w_bits(&w, 258, 9); w_bits(&w, 12, 5); w_bits(&w, 1, 2);   /* the 2nd last distance (14, pushed again), length 16 + 2 + 1 */
+    w_copy(&w, 19, 14);
     for (int k = 0; k < 5; ++k) for (const char *q = t; *q; ++q) { w_bits(&w, (unsigned char)*q, 9); w_out(&w, (unsigned char)*q); }
     w_end(&w);
     ptest_buf b = { 0 };
@@ -587,7 +589,7 @@ static void put_rr4(ptest_buf *b, unsigned rec)
 static void case_rr4(void)
 {
     r3w w = { 0 };
-    stream_mix(&w, 200000, 91, 1, 1);
+    stream_mix(&w, 8000000, 91, 1, 1);   /* (its packed bytes, over 1 MiB, run over the generator's 1 MiB reads) */
     ptest_buf b = { 0 };
     r4_marker(&b); r4_main(&b, 0x40);
     put_coded(&b, "packed.bin", &w, 0, 0);

@@ -187,9 +187,23 @@ static void case_archives(void)
     b_put(&b, w1.b.p, w1.b.n);
     a_endhdr(&b);
     refused("data whose CRC-32 does not hold", b.p, b.n);
-    size_t at = 4 + 30 + 2;   /* the main header's first name byte: its CRC no longer holds */
-    b.p[at] ^= 1;
+    free(b.p); b = (ptest_buf){ 0 };
+    a_header(&b, 0, 0, 2, 0, 0, 0, "X", 0);
+    a_header(&b, 0, 1, 0, (uint32_t)w1.b.n, (uint32_t)w1.on, (uint32_t)crc32(0, w1.out, (uInt)w1.on), "GOOD.BIN", 0);
+    size_t fat = b.n;
+    b_put(&b, w1.b.p, w1.b.n);
+    a_endhdr(&b);
+    {
+        ptest_buf c, r;
+        char err[256];
+        CHECK(ps_decode(P, b.p, b.n, &c, &r, err) == VG_OK);   /* (sound: it reads) */
+        free(c.p); free(r.p);
+    }
+    b.p[4 + 30 + 2] ^= 1;   /* the main header's first name byte: its CRC no longer holds */
     refused("a main header whose CRC does not hold", b.p, b.n);
+    b.p[4 + 30 + 2] ^= 1;
+    b.p[fat - 6 - 4 - 3] ^= 1;   /* the file header's comment terminator region: its CRC no longer holds */
+    refused("a file header whose CRC does not hold", b.p, b.n);
     free(b.p);
     CHECK(ps_recognise(P, (const unsigned char *)"MZ not an archive at all, really", 32) == 0);
     free(st); free(w1.b.p); free(w1.out); free(w2.b.p); free(w2.out);
@@ -203,7 +217,9 @@ static void case_codec(void)
     unsigned char *d = malloc(w.on), *o = malloc(w.b.n), *rec = NULL;
     size_t rn = 0;
     char err[256];
-    CHECK(arjlz_decode(w.b.p, w.b.n, d, w.on, &rec, &rn, err, sizeof err) == 0);
+    int dec = arjlz_decode(w.b.p, w.b.n, d, w.on, &rec, &rn, err, sizeof err) == 0;
+    CHECK(dec);
+    if (!dec || !rn) { free(rec); free(d); free(o); free(w.b.p); free(w.out); return; }
     CHECK(memcmp(d, w.out, w.on) == 0);
     CHECK(arjlz_build(rec, rn, d, w.on, o, w.b.n, err, sizeof err) == 0 && memcmp(o, w.b.p, w.b.n) == 0);
     fprintf(stderr, "  codec: %zu bytes to %zu, record %zu\n", w.b.n, w.on, rn);
