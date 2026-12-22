@@ -244,6 +244,10 @@ static void case_xzwrap(void)
     a.p[17] ^= 1;                                     /* (the stream header's CRC-32 wrong: no stream found) */
     CHECK(refused(&a));
     a.p[17] ^= 1;
+    const size_t ix = a.n - 12 - (size_t)(g32(a.p + a.n - 8) + 1) * 4;
+    a.p[ix] = 1;                                      /* (what the footer sizes as the index does not start with 00) */
+    CHECK(refused(&a));
+    a.p[ix] = 0;
     listed("ottx again", &a, 1);
     /* an .xz file from its first byte: XZ's, not this one's */
     ptest_buf x = { 0 };
