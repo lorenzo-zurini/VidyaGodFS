@@ -337,6 +337,9 @@ static void t_musyxsamp(void)
     CHECK(list2(P, RS, 128, X, 1024, &L, err) == VG_ERR);                                       /* (version 1: no .info) */
     n = sdir(SA, 0);
     CHECK(list2(P2, RS, 128, SA, n, &L, err) == VG_OK && L.n == 3);                              /* (a plain .sdir still) */
+    X[1] = 0x41;                                                                                 /* (a first section not at 256: no .info) */
+    CHECK(list2(P2, RS, 128, X, 1024, &L, err) == VG_ERR);
+    X[1] = 0x40;
     /* three sections (a fourth offset of 0): the directory runs to the side's end */
     X[6] = 0; X[7] = 0;
     CHECK(list2(P2, RS, 128, X, 1024, &L, err) == VG_OK && L.n == 3);
