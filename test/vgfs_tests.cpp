@@ -16001,6 +16001,62 @@ TEST(arc_installers6_through_the_host) {
 }
 
 // ==========================================================================
+// arc-small5-c (12-22): JAUDIOAA listed and ICODF made again through the host (their own tests:
+// test/plugins/test_smallarc5c.c, test_icodf.c)
+// ==========================================================================
+TEST(arc_small5_c_jaudio_and_ico_through_the_host) {
+    auto U32Le = [](std::vector<uint8_t> &B, uint32_t V) { for (int I = 0; I < 4; ++I) B.push_back(uint8_t(V >> (8 * I))); };
+    auto U32Be = [](std::vector<uint8_t> &B, uint32_t V) { for (int I = 3; I >= 0; --I) B.push_back(uint8_t(V >> (8 * I))); };
+    std::string Text;
+    for (int I = 0; Text.size() < 40000; ++I) Text += "Z2Sound.baa DATA.DF COMMON.DF yorda " + std::to_string(I % 47) + "\n";
+    const std::vector<uint8_t> T(Text.begin(), Text.end());
+    // ---- JAUDIOAA: a sound table and a WSYS by their offsets
+    {
+        std::vector<uint8_t> A = { 'A', 'A', '_', '<' };
+        const uint32_t Bst = 4 + 12 + 16 + 4, Ws = Bst + 100;
+        for (char C : std::string("bst ")) A.push_back(uint8_t(C));
+        U32Be(A, Bst); U32Be(A, Ws);
+        for (char C : std::string("ws  ")) A.push_back(uint8_t(C));
+        U32Be(A, 0); U32Be(A, Ws); U32Be(A, 0);
+        for (char C : std::string(">_AA")) A.push_back(uint8_t(C));
+        A.insert(A.end(), T.begin(), T.begin() + 100);
+        for (char C : std::string("WSYS")) A.push_back(uint8_t(C));
+        U32Be(A, 600); A.insert(A.end(), T.begin() + 100, T.begin() + 692);
+        const vg_plugin *P = plugins::Find("JAUDIOAA", 1);
+        CHECK(P != nullptr);
+        if (P) {
+            MemByteSource Src(A);
+            std::vector<plugins::Member> Ms; std::string Err;
+            CHECK(plugins::List(*P, Src, Ms, Err));
+            const plugins::Member *W = NxFind(Ms, "wave_system_0.wsys"), *B = NxFind(Ms, "sound_table.bst");
+            CHECK(W && W->size == 600 && W->extents.size() == 1 && W->extents[0].at == Ws);
+            CHECK(B && B->size == 100 && B->extents[0].at == Bst);
+        }
+    }
+    // ---- ICODF: a raw deflate .DF and a stored file
+    {
+        std::vector<uint8_t> Df(60000);
+        z_stream Z{};
+        deflateInit2(&Z, 9, Z_DEFLATED, -15, 8, Z_DEFAULT_STRATEGY);
+        Z.next_in = const_cast<uint8_t *>(T.data()); Z.avail_in = 30000; Z.next_out = Df.data(); Z.avail_out = uInt(Df.size());
+        deflate(&Z, Z_FINISH);
+        Df.resize(Z.total_out);
+        deflateEnd(&Z);
+        std::vector<uint8_t> A;
+        U32Le(A, 2);
+        const uint32_t O1 = 2048, O2 = uint32_t((O1 + Df.size() + 2047) & ~size_t(2047));
+        auto Ent = [&](const char *N, uint32_t O, uint32_t S) { size_t At = A.size(); A.resize(At + 32, 0); std::memcpy(A.data() + At, N, std::strlen(N)); U32Le(A, O); U32Le(A, S); };
+        Ent("COMMON.DF", O1, uint32_t(Df.size()));
+        Ent("00.int", O2, 500);
+        A.resize(O1, 0); A.insert(A.end(), Df.begin(), Df.end());
+        A.resize(O2, 0); A.insert(A.end(), T.begin() + 30000, T.begin() + 30500);
+        NxCoded X = NxRound("ICODF", 1, A);
+        const plugins::Member *M = NxFind(X.Ms, "COMMON.DF");
+        CHECK(X.Ok && M && M->size == 30000 && std::memcmp(X.C.data() + M->extents[0].at, T.data(), 30000) == 0);
+    }
+}
+
+// ==========================================================================
 // arc-small5-b (12-22): JADEBIN made again and JADESND listed through the host (their own tests:
 // test/plugins/test_jadebin.c, test_jadesnd.c)
 // ==========================================================================
