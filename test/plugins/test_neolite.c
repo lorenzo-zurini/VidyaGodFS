@@ -361,13 +361,52 @@ static void case_v2(void)
     free(s0); free(s1);
 }
 
+/* version 3: the sections by the model of NeoLite 2's encoder (d64m.h) when it is the smaller record */
+static void case_v3(void)
+{
+    const vg_plugin *P2 = vg_plugin_find("NEOLITE", 2), *P3 = vg_plugin_find("NEOLITE", 3);
+    CHECK(P2 != NULL && P3 != NULL);
+    if (!P2 || !P3) return;
+    unsigned char *s0 = ps_bytes(5000, 1), *s1 = malloc(3000);   /* (noise: all literals, as the model predicts) */
+    for (int k = 0; k < 3000; ++k) s1[k] = (unsigned char)"0123456789"[k % 10];
+    ptest_buf a, c, r, c2, r2;
+    make2(&a, s0, 5000, s1, 3000, 0);
+    CHECK(ps_recognise(P3, a.p, a.n) == 1);
+    char err[256] = "";
+    if (ps_round_trip(P3, "NeoLite 2 through version 3", a.p, a.n, &c, &r, 60) && ps_decode(P2, a.p, a.n, &c2, &r2, err) == VG_OK) {
+        unsigned cnt[8];
+        /* both sections' streams by the model (their tokens are the model's: literals, then the longest match) */
+        CHECK(kinds(&r, cnt) && cnt[SR_CODED + 2] == 2 && cnt[SR_CODED + 1] == 0 && cnt[SR_CODED] == 2);
+        CHECK(r.n + 300 < r2.n && c.n == c2.n && memcmp(c.p, c2.p, c.n) == 0);
+        fprintf(stderr, "NeoLite 2 through version 3: record %zu (version 2: %zu)\n", r.n, r2.n);
+        ps_hostile_record(P3, &c, &r, a.n, r.n, 200);
+        /* version 2 cannot open version 3's record; version 3 reads version 2's */
+        ptest_mem cm, rm, rm2; vg_reader cr = ptest_reader(&cm, c.p, c.n), rr = ptest_reader(&rm, r.p, r.n), rr2 = ptest_reader(&rm2, r2.p, r2.n);
+        char e2[256];
+        CHECK(P2->encoded_size(&cr, &rr, e2, sizeof e2) == UINT64_MAX);
+        CHECK(P3->encoded_size(&cr, &rr2, e2, sizeof e2) == a.n);
+        free(c.p); free(r.p); free(c2.p); free(r2.p);
+    }
+    free(a.p);
+    /* a section's stream that the model gets mostly wrong (another encoder's: a match where the model sees a literal):
+     * still made again exactly, by its tokens or its corrections */
+    {
+        unsigned char *s2 = malloc(6000);
+        for (int k = 0; k < 6000; ++k) s2[k] = (unsigned char)(k < 3000 ? "abcdefghij"[k % 7] : s2[k - 2999]);
+        make2(&a, s2, 6000, s1, 3000, 0);
+        CHECK(ps_round_trip(P3, "another encoder's sections", a.p, a.n, &c, &r, 30));
+        free(c.p); free(r.p); free(a.p); free(s2);
+    }
+    free(s0); free(s1);
+}
+
 int main(int argc, char **argv)
 {
     P = vg_plugin_find("NEOLITE", 1);
     CHECK(P != NULL);
     if (!P) return PTEST_DONE();
-    if (argc == 1) { cases(); case_v2(); }
-    if (argc > 1) { P = vg_plugin_find("NEOLITE", 2); CHECK(P != NULL); if (!P) return PTEST_DONE(); }
+    if (argc == 1) { cases(); case_v2(); case_v3(); }
+    if (argc > 1) { P = vg_plugin_find("NEOLITE", getenv("NEOLITE_VERSION") ? (uint32_t)atoi(getenv("NEOLITE_VERSION")) : 3); CHECK(P != NULL); if (!P) return PTEST_DONE(); }
     for (int i = 1; i < argc; ++i) real(argv[i]);
     return PTEST_DONE();
 }

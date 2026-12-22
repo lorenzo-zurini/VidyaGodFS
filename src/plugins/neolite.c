@@ -709,13 +709,98 @@ static int neolite2_recognise(const vg_reader *c)
     return ok || neolite_recognise(c);
 }
 
-/* a record of either layout: its trailer's magic says which */
+/* ==================================================================================================================
+ * VERSION 3 lists and decodes as version 2, and keeps a section's Deflate64 stream by the MODEL of NeoLite 2's encoder
+ * (d64m.h: its tokens predicted, the record its blocks' own bits and the tokens the model gets wrong) when that makes it
+ * again and its record is the smaller, else by its tokens as version 2 does. RECORD LAYOUT NEOLITE/3 (magic "VGNEOL03"): version 2's segments, and
+ * K_D64M (5: d64m.h's record). A version 1 program's record stays NEOLITE/1. RollerCoaster Tycoon's sections: records
+ * 2 to 10 per cent of their streams (version 2: about 65).
+ * ==================================================================================================================== */
+#include "d64m.h"
+
+enum { K_D64M = SR_CODED + 2 };
+
+static int g3_check(const sr_seg *s, char *err, size_t errlen)
+{
+    if (s->kind == K_D64M) {
+        if (s->c_n > SR_MAX_SEG || s->r_n > SR_MAX_SEG) { sr_seterr(err, errlen, WHO ": a segment's sizes do not fit its kind"); return VG_ERR; }
+        return VG_OK;
+    }
+    return g2_check(s, err, errlen);
+}
+static int gen3(void *state, sr_src *src, uint64_t i, const sr_seg *s, const unsigned char *content, const unsigned char *rec,
+                unsigned char *out, char *err, size_t errlen)
+{
+    if (s->kind != K_D64M) return gen2(state, src, i, s, content, rec, out, err, errlen);
+    if (d64m_encode(content, (size_t)s->c_n, rec, (size_t)s->r_n, out, (size_t)s->n) != 0) {
+        sr_seterr(err, errlen, WHO ": a Deflate64 stream is not made again by its model");
+        return VG_ERR;
+    }
+    return VG_OK;
+}
+
+static const sr_plugin SP3 = { WHO, { 'V', 'G', 'N', 'E', 'O', 'L', '0', '3' }, 3, gen3, g_new, g_free, g3_check };
+
+static int d3_piece(void *u, int kind, uint32_t i, uint64_t at, uint64_t len, int ok, const gbuf *dec, const gbuf *rec)
+{
+    dst2 *D = u;
+    if (kind == K_D64 && ok && len <= SR_MAX_SEG) {
+        unsigned char *o = realloc(D->orig, len ? (size_t)len : 1);
+        if (!o) { sr_seterr(D->err, D->errlen, WHO ": out of memory"); return 1; }
+        D->orig = o;
+        if (sr_rd(D->c, at, D->orig, (size_t)len) != VG_OK) { sr_seterr(D->err, D->errlen, WHO ": a piece does not read"); return 1; }
+        unsigned char *mo = malloc(dec->n + 1), *mr = NULL;
+        size_t used = 0, on = 0, mn = 0;
+        int r = 0;
+        if (mo && d64m_decode(D->orig, (size_t)len, &used, mo, dec->n + 1, &on, &mr, &mn) == 0 && used == len && on == dec->n &&
+            memcmp(mo, dec->p, on) == 0 && mn < rec->n) {   /* (the model's record when it is the smaller) */
+            r = sr_check(D->b, sr_build_count(D->b), K_D64M, 0, D->orig, len, dec->p, dec->n, mr, mn, D->err, D->errlen);
+            if (r > 0) r = sr_put(D->b, K_D64M, 0, len, dec->p, dec->n, mr, mn, D->err, D->errlen) == VG_OK ? 1 : -1;
+        }
+        free(mo); free(mr);
+        if (r < 0) return 1;
+        if (r) return 0;
+    }
+    return d2_piece(u, kind, i, at, len, ok, dec, rec);
+}
+
+static int neolite3_decode(const vg_reader *c, vg_writer *content, vg_writer *record, char *err, size_t errlen)
+{
+    if (err && errlen) err[0] = 0;
+    neo2 *N = malloc(sizeof *N);
+    if (!N) { sr_seterr(err, errlen, WHO ": out of memory"); return VG_ERR; }
+    if (read_neo2(c, N) != VG_OK) { free(N); return neolite_decode(c, content, record, err, errlen); }
+    dst2 D = { sr_build_new(&SP3, content, record, NULL, 0, err, errlen), c, NULL, err, errlen };
+    int rc = VG_ERR;
+    if (!D.b) goto out;
+    if (sr_stored(D.b, c, 0, N->E, err, errlen) != VG_OK) goto out;
+    if (sr_raw(D.b, c, N->E, 0x54 + 16ull * N->ns, err, errlen) != VG_OK) goto out;
+    uint64_t end;
+    if (walk2(c, N, d3_piece, &D, &end, err, errlen) != VG_OK) goto out;
+    if (end < c->size && sr_raw(D.b, c, end, c->size - end, err, errlen) != VG_OK) goto out;
+    rc = sr_finish(D.b, c->size, err, errlen);
+out:
+    sr_build_free(D.b);
+    free(D.orig); free(N);
+    return rc;
+}
+
+/* a record of any layout: its trailer's magic says which */
 static const sr_plugin *which(const vg_reader *record)
 {
     unsigned char m[8];
     if (record->size < SR_TRAILER || sr_rd(record, record->size - SR_TRAILER, m, 8) != VG_OK) return &SP2;
     return memcmp(m, SP.magic, 8) == 0 ? &SP : &SP2;
 }
+/* version 3: its own layout too */
+static const sr_plugin *which3(const vg_reader *record)
+{
+    unsigned char m[8];
+    if (record->size >= SR_TRAILER && sr_rd(record, record->size - SR_TRAILER, m, 8) == VG_OK && memcmp(m, SP3.magic, 8) == 0) return &SP3;
+    return which(record);
+}
+static uint64_t neolite3_encoded_size(const vg_reader *content, const vg_reader *record, char *err, size_t errlen) { return sr_encoded_size(which3(record), content, record, err, errlen); }
+static void *neolite3_encoder_open(const vg_reader *content, const vg_reader *record, char *err, size_t errlen) { return sr_enc_open(which3(record), content, record, err, errlen); }
 static uint64_t neolite2_encoded_size(const vg_reader *content, const vg_reader *record, char *err, size_t errlen) { return sr_encoded_size(which(record), content, record, err, errlen); }
 static void *neolite2_encoder_open(const vg_reader *content, const vg_reader *record, char *err, size_t errlen) { return sr_enc_open(which(record), content, record, err, errlen); }
 
@@ -724,5 +809,13 @@ const vg_plugin vg_plugin_neolite2 = {
     "Windows programs packed by NeoLite: as version 1, and NeoLite 2.x (StratusBurg's ExeLock core: RollerCoaster Tycoon 1 "
     "and 2): the stub's second stage (NeoLite's LZ, kept as ops) and every section (Deflate64, kept as tokens)",
     neolite2_recognise, neolite2_list, neolite2_decode, neolite2_encoded_size, neolite2_encoder_open, neolite_encode, neolite_encoder_close,
+    0, NULL, NULL, NULL, NULL   /* no side inputs */
+};
+
+const vg_plugin vg_plugin_neolite3 = {
+    VG_PLUGIN_ABI, "NEOLITE", 3,
+    "Windows programs packed by NeoLite: as version 2, every section's Deflate64 made again by a model of NeoLite 2's own "
+    "encoder (d64m: its blocks' tables and the few tokens it gets wrong)",
+    neolite2_recognise, neolite2_list, neolite3_decode, neolite3_encoded_size, neolite3_encoder_open, neolite_encode, neolite_encoder_close,
     0, NULL, NULL, NULL, NULL   /* no side inputs */
 };

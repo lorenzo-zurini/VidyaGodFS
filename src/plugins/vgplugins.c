@@ -338,6 +338,7 @@ extern const vg_plugin vg_plugin_peappend2;
 extern const vg_plugin vg_plugin_nsis;
 extern const vg_plugin vg_plugin_qcow2;
 extern const vg_plugin vg_plugin_upx;
+extern const vg_plugin vg_plugin_neolite3;
 /* (end arc-installers3) */
 /* (end archives-1221) */
 const vg_plugin *const vg_plugins[] = {
@@ -670,6 +671,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_nsis,
     &vg_plugin_qcow2,
     &vg_plugin_upx,
+    &vg_plugin_neolite3,
     /* (end arc-installers3) */
     /* (end archives-1221) */
     NULL
