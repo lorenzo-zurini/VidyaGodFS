@@ -34,6 +34,7 @@
 #include "lzhuf.h"   // (arc-codecs: XRDB file lists)
 #include "scicomp.h" // (arc-codecs: SCIVOL streams)
 #include "lzo999.h"  // (arc-codecs-b: XRDB 2 streams)
+#include "propack.h"  // (arc-codecs-b: RNC 2 streams)
 #include "relzw.h"   // (REPAK)
 #include "sha256.h"
 #include "idea.h"   // (MOLEBOX: test packages encrypted as MoleBox does)
@@ -13139,4 +13140,38 @@ TEST(arc_codecs_b_through_the_host) {
     const plugins::Member *M = NxFind(X.Ms, "scripts/xr_logic.script");
     CHECK(X.Ok && M && M->size == T.size() && std::memcmp(X.C.data() + M->extents[0].at, T.data(), T.size()) == 0);
     CHECK(X.R.size() < 400);   // the chunk heads, the list, a few bytes of corrections
+    // RNC 2: a Dungeon Keeper-like map file as ProPack's first packer packs it, one decision steered
+    std::vector<uint8_t> Map(40000);
+    for (size_t I = 0; I < Map.size(); ++I) Map[I] = uint8_t(I % 64 < 40 ? (I / 64) % 7 : (I * 2654435761u) >> 29);
+    propack *P = propack_new();
+    std::vector<uint8_t> St(Map.size() + 1000);
+    const unsigned char Steer[] = { 20, 0 };
+    St.resize(propack_build(P, PROPACK_FIRST, 0, nullptr, 0, Map.data(), Map.size(), Steer, sizeof Steer, St.data(), St.size()));
+    propack_free(P);
+    std::vector<uint8_t> F = { 'R', 'N', 'C', 1 };
+    for (int I = 3; I >= 0; --I) F.push_back(uint8_t(Map.size() >> (8 * I)));
+    for (int I = 3; I >= 0; --I) F.push_back(uint8_t(St.size() >> (8 * I)));
+    F.insert(F.end(), { 0x12, 0x34, 0x56, 0x78, 0, 2 });
+    F.insert(F.end(), St.begin(), St.end());
+    NxCoded Y = NxRound("RNC", 2, F);
+    const plugins::Member *Data = NxFind(Y.Ms, "data");
+    CHECK(Y.Ok && Data && Data->size == Map.size() && std::memcmp(Y.C.data() + Data->extents[0].at, Map.data(), Map.size()) == 0);
+    CHECK(Y.R.size() < 200);   // the header, a few bytes of record
+    // CPAMASK: a Rayman 2 .sna (blocks under the number mask, its seed first)
+    std::vector<uint8_t> Sna, Plain;
+    for (unsigned K = 0; K < 6; ++K) {
+        Plain.insert(Plain.end(), { uint8_t(K), 0, 1 });
+        if (K == 2) { U32(Plain, 0xffffffffu); continue; }   // (a base of -1: no sizes)
+        U32(Plain, 0x01000000u + K);
+        U32(Plain, 1); U32(Plain, 2); U32(Plain, 3);
+        U32(Plain, 500 * K);
+        for (unsigned I = 0; I < 500 * K; ++I) Plain.push_back(uint8_t(I % 3 ? 0 : I));
+    }
+    U32(Sna, 0x6AB5CC79u);
+    uint32_t Mk = 0x6AB5CC79u;
+    for (uint8_t B : Plain) { Sna.push_back(uint8_t(B ^ (Mk >> 8))); uint32_t X = Mk ^ 0x075BD924u; Mk = 16807u * X - 0x7FFFFFFFu * (X / 127773u); }
+    NxCoded Z = NxRound("CPAMASK", 1, Sna);
+    const plugins::Member *Lv = NxFind(Z.Ms, "data");
+    CHECK(Z.Ok && Lv && Lv->size == Plain.size() && std::memcmp(Z.C.data() + Lv->extents[0].at, Plain.data(), Plain.size()) == 0);
+    CHECK(Z.R.size() < 200);
 }

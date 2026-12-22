@@ -1,6 +1,7 @@
 /* rnc.c - RNC1 streams split into their words and made again from them (rnc.h). Our own code. */
 #include "rnc.h"
 
+#include <stdlib.h>
 #include <string.h>
 
 typedef struct hent { uint32_t code; unsigned len, value; } hent;
@@ -20,7 +21,23 @@ typedef struct rp {
     unsigned char *out;          /* split: the decoded bytes */
     size_t dn, o;
     uint32_t acc; unsigned cnt;
+    /* items (rnc1_items) */
+    rnc1_item *it; size_t ni, icap; unsigned lead; int keep_items;
 } rp;
+
+static int item(rp *r, uint32_t run, uint32_t dist, uint32_t len, uint32_t first)
+{
+    if (!r->keep_items) return 0;
+    if (r->ni == r->icap) {
+        size_t c = r->icap ? r->icap * 2 : 1024;
+        rnc1_item *t = realloc(r->it, c * sizeof *t);
+        if (!t) return -1;
+        r->it = t; r->icap = c;
+    }
+    rnc1_item x = { run, dist, len, first };
+    r->it[r->ni++] = x;
+    return 0;
+}
 
 static int fetch(rp *r)
 {
@@ -30,8 +47,10 @@ static int fetch(rp *r)
         size_t k = r->n - r->q < 2 ? r->n - r->q : 2;
         if (k == 0) return -1;
         b0 = r->src[r->q]; b1 = k == 2 ? r->src[r->q + 1] : 0;
-        r->words[r->wn++] = (unsigned char)b0;
-        if (k == 2) r->words[r->wn++] = (unsigned char)b1;
+        if (r->words) {
+            r->words[r->wn++] = (unsigned char)b0;
+            if (k == 2) r->words[r->wn++] = (unsigned char)b1;
+        }
         r->q += k;
     } else {
         size_t k = r->wcount - r->wq < 2 ? r->wcount - r->wq : 2;
@@ -140,19 +159,21 @@ static int run(rp *r)
 {
     uint32_t x;
     if (take(r, 2, &x)) return -1;
+    r->lead = x;
     while (r->o < r->dn) {
         htab tr, td, tl;
         uint32_t items;
         if (read_table(r, &tr) || read_table(r, &td) || read_table(r, &tl) || take(r, 16, &items) || items == 0) return -1;
-        for (;;) {
+        for (uint32_t first = 1;; first = 0) {
             uint32_t L;
             if (read_value(r, &tr, &L) || raw(r, L)) return -1;
-            if (--items == 0) break;
+            if (--items == 0) { if (item(r, L, 0, 0, first)) return -1; break; }
             uint32_t d, m;
             if (read_value(r, &td, &d) || read_value(r, &tl, &m)) return -1;
             d += 1;
             m += 2;
             if (d > r->o || m > r->dn - r->o) return -1;
+            if (item(r, L, d, m, first)) return -1;
             if (!r->build) for (uint32_t k = 0; k < m; ++k, ++r->o) r->out[r->o] = r->out[r->o - d];
             else r->o += m;
         }
@@ -182,5 +203,19 @@ int rnc1_build(const unsigned char *words, size_t wn, const unsigned char *dec, 
     size_t rest = wn - r.wq;
     if (rest != cs - r.dq) return -1;
     memcpy(dst + r.dq, words + r.wq, rest);
+    return 0;
+}
+
+int rnc1_items(const unsigned char *src, size_t n, unsigned char *out, size_t dn, unsigned *lead, rnc1_item **items, size_t *ni,
+               size_t *used)
+{
+    rp r;
+    memset(&r, 0, sizeof r);
+    r.src = src; r.n = n; r.out = out; r.dn = dn; r.keep_items = 1;
+    if (run(&r)) { free(r.it); return -1; }
+    *lead = r.lead;
+    *items = r.it;
+    *ni = r.ni;
+    *used = r.q;
     return 0;
 }

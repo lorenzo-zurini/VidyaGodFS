@@ -11,8 +11,9 @@
  * its distance - 1 (second table) and its length - 2 (third table). A table's symbol v codes the value v when below 2,
  * else 2^(v-1) plus v - 1 more bits. Chunks follow one another until the stated decoded size is made.
  *
- * Rob Northen's packer is closed: no encoder here makes its decisions. A stream is kept instead as its WORDS (every
- * word in order, the raw bytes taken out: they come back from the decoded bytes) and made again exactly from them.
+ * Rob Northen's packer is closed; propack.h makes streams as its two packers met do, from a few corrections. A stream
+ * no packer there made is kept instead as its WORDS (every word in order, the raw bytes taken out: they come back from
+ * the decoded bytes) and made again exactly from them.
  *
  * Plain C, no global state, any thread. */
 #ifndef VG_RNC_H
@@ -34,6 +35,15 @@ int rnc1_split(const unsigned char *src, size_t n, unsigned char *out, size_t dn
  * after the stream's end), the raw bytes from dec[0, dn): exactly cs bytes into dst. 0, or -1 when they do not make
  * exactly that. */
 int rnc1_build(const unsigned char *words, size_t wn, const unsigned char *dec, size_t dn, unsigned char *dst, size_t cs);
+
+/* A stream's ITEMS, in order: per item its literal run, then its match (distance, length), or none (dist 0: a chunk's
+ * last item); first is 1 for a chunk's first item. */
+typedef struct rnc1_item { uint32_t run, dist, len, first; } rnc1_item;
+
+/* src[0, n) decoded into out (exactly dn bytes); its 2 lead bits into *lead, its items (malloc'd) into *items, *ni, and
+ * *used as rnc1_split's. 0, or -1 as rnc1_split (or out of memory). */
+int rnc1_items(const unsigned char *src, size_t n, unsigned char *out, size_t dn, unsigned *lead, rnc1_item **items, size_t *ni,
+               size_t *used);
 
 #ifdef __cplusplus
 }

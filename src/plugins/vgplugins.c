@@ -218,6 +218,8 @@ extern const vg_plugin vg_plugin_cpabnm;
 /* (end arc-codecs) */
 /* arc-codecs-b */
 extern const vg_plugin vg_plugin_xrdb2;
+extern const vg_plugin vg_plugin_rnc2;
+extern const vg_plugin vg_plugin_cpamask;
 /* (end arc-codecs-b) */
 /* (end archives-1221) */
 const vg_plugin *const vg_plugins[] = {
@@ -430,6 +432,8 @@ const vg_plugin *const vg_plugins[] = {
     /* (end arc-codecs) */
     /* arc-codecs-b */
     &vg_plugin_xrdb2,
+    &vg_plugin_rnc2,
+    &vg_plugin_cpamask,
     /* (end arc-codecs-b) */
     /* (end archives-1221) */
     NULL
