@@ -362,6 +362,7 @@ extern const vg_plugin vg_plugin_lhsad;
 /* arc-small3-c */
 extern const vg_plugin vg_plugin_pklite;
 extern const vg_plugin vg_plugin_ps3qrc;
+extern const vg_plugin vg_plugin_sawyer;
 /* (end arc-small3-c) */
 /* (end archives-1221) */
 const vg_plugin *const vg_plugins[] = {
@@ -718,6 +719,7 @@ const vg_plugin *const vg_plugins[] = {
     /* arc-small3-c */
     &vg_plugin_pklite,
     &vg_plugin_ps3qrc,
+    &vg_plugin_sawyer,
     /* (end arc-small3-c) */
     /* (end archives-1221) */
     NULL
