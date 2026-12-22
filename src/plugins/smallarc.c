@@ -7,6 +7,15 @@
  *   the last ending exactly at the file's end. Members "<index, 3 digits>.<kind, 8 hex digits>". Recognised: a first
  *   offset that is a multiple of 16 (16 to 65536) and entries that chain from it to the end.
  *
+ * T17DIR (arc-small5, 12-22): Team17's DIR archives (Worms Armageddon's DATA/Gfx/Gfx*.dir, DATA/Level/<theme>/Level.dir,
+ *   DATA/Custom/<theme>/Level.dir, DATA/Water/<colour>/Water.dir). Little-endian: "DIR\x1a", the archive's size, the
+ *   DIRECTORY's offset; the files from byte 12, each on a 4-byte boundary; the directory to exactly the end: a 32-bit word
+ *   (10 in every real one), 1,024 hash-bucket heads (offsets from the directory's start, 0 empty), then the entries, each
+ *   the offset of the next in its bucket (0: the last), the file's offset and size, its name (NUL-terminated, '\'
+ *   separating folders: "layer\layer.spr"), padded to 4. Members: the names, at their ranges. Recognised: the magic, the
+ *   size as the file's, every bucket chain walking over entries inside the directory, each met once, every file inside
+ *   [12, the directory). The buckets' hash is not checked (listing does not need it).
+ *
  * ELFGFX: Elf Bowling's .gfx (Hawaiian Vacation, 7 1/7). Two layouts.
  *   records: back to back, each a 256-byte path (NUL-padded), a 256-byte field, the data's size in decimal ASCII in a
  *     256-byte field, the data, a 256-byte short name; then the 256-byte field "< THIS IS THE END OF A GFX FILE >", which
@@ -1366,3 +1375,40 @@ static int ebpak_walk(const vg_reader *c, ents *l)
 
 LISTED(ebpak, "EBPAK", "ebpak", "a Phase Distorter asset pack (\"EBCDATA1\", the ROM's size, a count, its SHA-256 in hex, then ranges of the ROM to the end)", ebpak_walk,
        "Phase Distorter .ebpak asset pack (EarthBound, Mother 2): the ROM ranges it holds, each by its ROM offset")
+
+/* ---- arc-small5 (12-22) ---- */
+
+/* ---- T17DIR ------------------------------------------------------------------------------------------------------- */
+
+#define T17_HEADS 1024u
+#define T17_TABLE (4u + 4u * T17_HEADS)
+
+static int t17dir_walk(const vg_reader *c, ents *l)
+{
+    unsigned char h[12];
+    if (c->size < 12 + T17_TABLE || c->read(c->ctx, 0, h, 12) != VG_OK || memcmp(h, "DIR\x1a", 4) != 0) return 0;
+    const uint64_t size = le32(h + 4), at = le32(h + 8);
+    if (size != c->size || at < 12 || at > size || size - at < T17_TABLE) return 0;
+    const uint64_t dn = size - at;
+    unsigned char *d = grab(c, at, dn), *met = calloc((size_t)(dn / 4 + 1), 1);
+    int ok = d && met;
+    uint64_t seen = 0, max = (dn - T17_TABLE) / 13;
+    for (uint32_t b = 0; b < T17_HEADS && ok; ++b) {
+        uint64_t e = le32(d + 4 + 4 * b);
+        while (e && ok) {
+            /* an entry: on a 4-byte boundary past the bucket table, met once, with room for its 12 bytes and a name */
+            if (e < T17_TABLE || e % 4 || e > dn - 13 || met[e / 4] || ++seen > max) { ok = 0; break; }
+            met[e / 4] = 1;
+            const unsigned char *p = d + e, *nm = p + 12, *z = memchr(nm, 0, (size_t)(dn - e - 12));
+            const uint64_t off = le32(p + 4), sz = le32(p + 8);
+            if (!z || z == nm || off < 12 || off > at || sz > at - off || ents_add(l, nm, (size_t)(z - nm), off, sz)) { ok = 0; break; }
+            e = le32(p);
+        }
+    }
+    free(d);
+    free(met);
+    return ok && seen > 0;
+}
+
+LISTED(t17dir, "T17DIR", "t17dir", "a Team17 DIR archive (\"DIR\\x1a\", its size, the directory's offset; the files; 1,024 hash buckets of named entries)", t17dir_walk,
+       "Team17 DIR archive (Worms Armageddon's .dir: sprites, images, palettes, level graphics), stored files")

@@ -395,6 +395,8 @@ extern const vg_plugin vg_plugin_mw2pack2;
 /* (end arc-small3-d) */
 /* arc-small5 */
 extern const vg_plugin vg_plugin_ps3rlz;
+extern const vg_plugin vg_plugin_gtaadf;
+extern const vg_plugin vg_plugin_t17dir;
 /* (end arc-small5) */
 /* (end archives-1221) */
 const vg_plugin *const vg_plugins[] = {
@@ -784,6 +786,8 @@ const vg_plugin *const vg_plugins[] = {
     /* (end arc-small3-d) */
     /* arc-small5 */
     &vg_plugin_ps3rlz,
+    &vg_plugin_gtaadf,
+    &vg_plugin_t17dir,
     /* (end arc-small5) */
     /* (end archives-1221) */
     NULL

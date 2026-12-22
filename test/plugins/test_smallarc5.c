@@ -1,0 +1,171 @@
+/* test_smallarc5.c - the arc-small5 listed-only plugin of src/plugins/smallarc.c: T17DIR (Team17's DIR archives).
+ * Synthetic archives: members at their ranges (names with '\' folders, a file of no bytes, two entries chained in one
+ * bucket), and what it must refuse (the size field not the file's, a directory past the end or under its bucket table, a
+ * chain that loops, an entry off its 4-byte boundary, a file past the directory, no entries, another magic); damage
+ * anywhere (list refuses or lists ranges inside the file, never crashes). Then real files given on the command line. */
+#include "ppc.h"
+
+static unsigned char D[300000];
+
+static void listed(const char *label, ptest_buf *a, size_t want_n)
+{
+    ptest_mem m;
+    vg_reader r = ptest_reader(&m, a->p, a->n);
+    CHECK(P->recognise(&r));
+    listing l;
+    char err[256];
+    int rc = do_list(a->p, a->n, &l, err);
+    CHECK(rc == VG_OK && l.order_ok && l.parents_ok && l.n == want_n);
+    if (rc != VG_OK || l.n != want_n) fprintf(stderr, "  %s: %s, %zu members\n", label, rc == VG_OK ? "listed" : err, l.n);
+    free_listing(&l);
+}
+
+static void at_range(ptest_buf *a, const char *path, const unsigned char *want, size_t n)
+{
+    listing l;
+    char err[256];
+    CHECK(do_list(a->p, a->n, &l, err) == VG_OK);
+    const lmember *m = find_member(&l, path);
+    CHECK(m != NULL);
+    if (!m) fprintf(stderr, "  no member %s\n", path);
+    else {
+        CHECK(m->kind == VG_FILE && m->where == VG_IN_CONTAINER && m->size == n);
+        CHECK(n == 0 || (m->at <= a->n && n <= a->n - m->at && memcmp(a->p + m->at, want, n) == 0));
+    }
+    free_listing(&l);
+}
+
+static int refused(ptest_buf *a)
+{
+    ptest_mem m;
+    vg_reader r = ptest_reader(&m, a->p, a->n);
+    listing l;
+    memset(&l, 0, sizeof l);
+    char err[256];
+    int no = !P->recognise(&r) && do_list(a->p, a->n, &l, err) == VG_ERR;
+    free_listing(&l);
+    return no;
+}
+
+static void damage(const char *label, ptest_buf *a, int rounds)
+{
+    int still = 0;
+    for (int k = 0; k < rounds; ++k) {
+        ptest_buf b = { 0 };
+        wbytes(&b, a->p, a->n);
+        if (k % 3 == 2) b.n = (size_t)(rnd() % b.n);
+        else for (int j = 0; j < 4; ++j) b.p[rnd() % b.n] ^= (unsigned char)(1 + rnd() % 255);
+        listing l;
+        char err[256];
+        if (do_list(b.p, b.n, &l, err) == VG_OK) {
+            ++still;
+            for (size_t i = 0; i < l.n; ++i) CHECK(l.m[i].size == 0 || (l.m[i].at <= b.n && l.m[i].size <= b.n - l.m[i].at));
+        }
+        free_listing(&l);
+        free(b.p);
+    }
+    fprintf(stderr, "  %s: %d of %d damaged files still listed\n", label, still, rounds);
+}
+
+/* ---- T17DIR ---- */
+
+typedef struct { const char *name; uint32_t from, n, bucket; } t17f;
+
+/* files t[0..k) (bytes D[from, from + n)), each into its bucket (a bucket's entries chained in order). bad: 1 the size
+ * field one more, 2 the directory's offset past the end, 3 a chain looping onto its own entry, 4 an entry one byte off
+ * its boundary, 5 a file reaching into the directory, 6 every bucket empty, 7 another magic, 8 two buckets heading the
+ * same entry, 9 a file starting inside the 12-byte head */
+static ptest_buf make_t17(const t17f *t, int k, int bad)
+{
+    ptest_buf a = { 0 };
+    uint32_t off[16];
+    wbytes(&a, "DIR\x1a", 4);
+    w32(&a, 0); w32(&a, 0);
+    for (int i = 0; i < k; ++i) {
+        while (a.n % 4) w8(&a, 0);
+        off[i] = (uint32_t)a.n;
+        wbytes(&a, D + t[i].from, t[i].n);
+    }
+    while (a.n % 4) w8(&a, 0);
+    const uint32_t dir = (uint32_t)a.n;
+    /* the entries' places: after the bucket table, each 12 bytes and the name, padded to 4 */
+    uint32_t ent[16], at = 4100;
+    for (int i = 0; i < k; ++i) { ent[i] = at; at += (uint32_t)((12 + strlen(t[i].name) + 1 + 3) & ~3u); }
+    w32(&a, 10);
+    for (uint32_t b = 0; b < 1024; ++b) {
+        uint32_t head = 0;
+        if (bad != 6) for (int i = 0; i < k; ++i) if (t[i].bucket == b) { head = ent[i]; break; }
+        if (bad == 8 && b == 5) head = ent[0];
+        w32(&a, head);
+    }
+    for (int i = 0; i < k; ++i) {
+        uint32_t next = 0;
+        for (int j = i + 1; j < k; ++j) if (t[j].bucket == t[i].bucket) { next = ent[j]; break; }
+        if (bad == 3 && i == k - 1) next = ent[i];
+        if (bad == 4 && next) next += 1;
+        w32(&a, next);
+        w32(&a, bad == 9 && i == 0 ? 4u : off[i]);
+        w32(&a, t[i].n + (bad == 5 && i == k - 1 ? 8u : 0u));
+        wbytes(&a, t[i].name, strlen(t[i].name) + 1);
+        while ((a.n - dir) % 4) w8(&a, 0);
+    }
+    p32(a.p + 4, (uint32_t)a.n + (bad == 1));
+    p32(a.p + 8, bad == 2 ? (uint32_t)a.n + 4 : dir);
+    if (bad == 7) a.p[3] = 0x1b;
+    return a;
+}
+
+static void case_t17dir(void)
+{
+    P = vg_plugin_find("T17DIR", 1);
+    CHECK(P && !P->decode && P->nsides == 0);
+    if (!P) return;
+    static const t17f t[5] = {
+        { "cdrom.spr", 0, 1301, 736 }, { "layer\\layer.spr", 2000, 7, 91 }, { "fill.img", 3000, 0, 494 },
+        { "bubble1.spr", 4000, 309, 91 }, { "Palette.pal", 9000, 768, 1023 } };
+    ptest_buf a = make_t17(t, 5, 0);
+    listed("t17dir", &a, 6);   /* five files and the folder "layer" */
+    at_range(&a, "cdrom.spr", D, 1301);
+    at_range(&a, "layer/layer.spr", D + 2000, 7);
+    at_range(&a, "fill.img", D, 0);
+    at_range(&a, "bubble1.spr", D + 4000, 309);
+    at_range(&a, "Palette.pal", D + 9000, 768);
+    damage("t17dir", &a, 300);
+    free(a.p);
+    for (int bad = 1; bad <= 9; ++bad) {
+        ptest_buf b = make_t17(t, 5, bad);
+        CHECK(refused(&b));
+        if (!refused(&b)) fprintf(stderr, "  t17dir: bad %d not refused\n", bad);
+        free(b.p);
+    }
+    ptest_buf s = make_t17(t, 1, 0);
+    s.n = 4000;   /* shorter than its bucket table */
+    CHECK(refused(&s));
+    free(s.p);
+}
+
+int main(int argc, char **argv)
+{
+    for (size_t i = 0; i < sizeof D; ++i) D[i] = (unsigned char)(rnd() >> 24);
+    if (argc > 1) {
+        P = vg_plugin_find("T17DIR", 1);
+        for (int i = 1; i < argc; ++i) {
+            size_t n = 0;
+            unsigned char *a = ptest_slurp(argv[i], &n);
+            listing l;
+            char err[256] = "";
+            int rc = a ? do_list(a, n, &l, err) : VG_ERR;
+            uint64_t in = 0;
+            if (rc == VG_OK) for (size_t k = 0; k < l.n; ++k) in += l.m[k].size;
+            fprintf(stderr, "  %s: %s, %zu members, %llu of %zu bytes in members\n", argv[i], rc == VG_OK ? "listed" : err,
+                    rc == VG_OK ? l.n : 0, (unsigned long long)in, n);
+            CHECK(rc == VG_OK);
+            if (rc == VG_OK) free_listing(&l);
+            free(a);
+        }
+        return PTEST_DONE();
+    }
+    fprintf(stderr, "T17DIR\n");
+    case_t17dir();
+    return PTEST_DONE();
+}
