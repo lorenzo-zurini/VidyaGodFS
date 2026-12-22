@@ -217,6 +217,7 @@ extern const vg_plugin vg_plugin_bfgrp;
 extern const vg_plugin vg_plugin_bfwar;
 extern const vg_plugin vg_plugin_re2bin;
 extern const vg_plugin vg_plugin_zfs;
+extern const vg_plugin vg_plugin_dunia;
 /* (end arc-small2) */
 /* (end archives-1221) */
 const vg_plugin *const vg_plugins[] = {
@@ -428,6 +429,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_bfwar,
     &vg_plugin_re2bin,
     &vg_plugin_zfs,
+    &vg_plugin_dunia,
     /* (end arc-small2) */
     /* (end archives-1221) */
     NULL
