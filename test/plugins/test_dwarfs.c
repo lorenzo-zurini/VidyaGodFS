@@ -15,6 +15,7 @@
 extern const vg_plugin vg_plugin_dwarfs, vg_plugin_dwarfs2;
 static const vg_plugin *P = &vg_plugin_dwarfs;
 static int mk22;   /* (version 2's tests) zstd sections made by zs157 at level 22: 1 without, 2 with a checksum */
+static const unsigned char *extra; static size_t nextra;   /* (version 2's tests) a third block, of no file's */
 
 /* ---- Thrift compact ---------------------------------------------------------------------------------------------- */
 static void t_varint(ptest_buf *b, uint64_t v) { while (v >= 0x80) { b_u8(b, (unsigned)(v & 0x7F) | 0x80); v >>= 7; } b_u8(b, (unsigned)v); }
@@ -193,6 +194,7 @@ static ptest_buf image(int elf, int packed, unsigned block1_comp)
     for (int i = 0; i < 50; ++i) b1[i] = (unsigned char)('A' + i % 26);
     if (block1_comp == 0) section(&img, 1, 0, 0, b1, 50);
     else section(&img, 1, 0, block1_comp, b1, 50);
+    if (extra) zsection(&img, 9, 0, extra, nextra, 3);
     ptest_buf s = schema_bytes(), m = metadata_bytes(packed);
     section(&img, 2, 7, 0, s.p, s.n);
     zsection(&img, 3, 8, m.p, m.n, 3);
@@ -237,20 +239,38 @@ static void one(const char *label, int elf, int packed)
 static void version2(void)
 {
     const vg_plugin *P2 = &vg_plugin_dwarfs2;
+    /* a third block of 200 KB whose level-22 frame is not level 19's: long copies (300 to 3300 bytes) from anywhere
+     * before, between runs of letters (level 19 stops looking at a match of 256 bytes, level 22 at 999) */
+    const size_t NB = 200000;
+    unsigned char *big = malloc(NB);
+    for (size_t i = 0; i < NB;) {
+        const size_t L = 300 + (size_t)(ps_rnd() % 3000);
+        if (i < 4096 || ps_rnd() % 5 == 0) for (size_t k = 0; k < L && i < NB; ++k) big[i++] = (unsigned char)('a' + ps_rnd() % 26);
+        else { const size_t back = 1 + (size_t)(ps_rnd() % i); for (size_t k = 0; k < L && i < NB; ++k, ++i) big[i] = big[i - back]; }
+    }
+    extra = big; nextra = NB;
+    {   /* (check the premise: level 19 makes another frame of it) */
+        const vgzs_cfg c19 = { 19, VGZS_LOAD, 0, 0, 1, nextra }, c22 = { 22, VGZS_LOAD, 0, 0, 1, nextra };
+        unsigned char *a = malloc(300000), *b = malloc(300000);
+        const size_t an = zs157_enc_once(&c19, NULL, 0, big, nextra, a, 300000), bn = zs157_enc_once(&c22, NULL, 0, big, nextra, b, 300000);
+        CHECK(an && bn && (an != bn || memcmp(a, b, an) != 0));
+        free(a); free(b);
+    }
     mk22 = 2;
     ptest_buf img = image(1, 0, 0), c, r;
     mk22 = 0;
+    extra = NULL;
     if (ps_round_trip(P2, "version 2, level 22", img.p, img.n, &c, &r, 60)) {
         /* the index: 5 sections of 40 bytes before the 48-byte trailer; kinds 1 (block 0) and 2 (the metadata) */
-        const unsigned char *ix = r.p + r.n - 48 - 5 * 40;
-        CHECK(ix[32] == 1 && ix[40 + 32] == 0 && ix[3 * 40 + 32] == 2 && ix[4 * 40 + 32] == 0);
-        CHECK(r.n == 128 + 5 * 64 + 5 * 40 + 48);   /* the runtime, the headers, the index, the trailer: no zstd record */
+        const unsigned char *ix = r.p + r.n - 48 - 6 * 40;
+        CHECK(ix[32] == 1 && ix[40 + 32] == 0 && ix[2 * 40 + 32] == 1 && ix[4 * 40 + 32] == 2 && ix[5 * 40 + 32] == 0);
+        CHECK(r.n == 128 + 6 * 64 + 6 * 40 + 48);   /* the runtime, the headers, the index, the trailer: no zstd record */
         fprintf(stderr, "  version 2, level 22: %zu bytes, record %zu\n", img.n, r.n);
         ps_hostile_record(P2, &c, &r, img.n, r.n, 150);
         /* a made section relabelled with the other checksum form: refused when it is read */
         unsigned char *x = malloc(r.n);
         memcpy(x, r.p, r.n);
-        x[r.n - 48 - 5 * 40 + 32] = 2;
+        x[r.n - 48 - 6 * 40 + 32] = 2;
         ptest_mem cm, xm;
         char err[256];
         vg_reader cr = ptest_reader(&cm, c.p, c.n), xr = ptest_reader(&xm, x, r.n);
@@ -258,11 +278,14 @@ static void version2(void)
         unsigned char *o = malloc(img.n);
         CHECK(!e || P2->encode(e, 0, o, img.n, err, sizeof err) != VG_OK);
         if (e) P2->encoder_close(e);
+        x[r.n - 48 - 6 * 40 + 32] = 3;   /* a kind that does not exist: refused when opened */
+        CHECK(P2->encoder_open(&cr, &xr, err, sizeof err) == NULL);
         free(o); free(x);
         free(c.p); free(r.p);
     }
     ps_later_version(P, P2, "versions 1 and 2", img.p, img.n, 1.05);
     free(img.p);
+    free(big);
     ptest_buf other = image(0, 0, 0);
     if (ps_round_trip(P2, "version 2, libzstd's frames", other.p, other.n, &c, &r, 30)) {
         /* (tiny frames: libzstd's at levels 19 and 3 may well be level 22's too; what matters is the round trip) */
