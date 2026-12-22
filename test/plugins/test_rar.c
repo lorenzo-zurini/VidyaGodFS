@@ -10,6 +10,7 @@
 #include "prar.h"
 #include "rar3.h"
 #include "rar3ppm.h"
+#include "segrec.h"
 
 static const vg_plugin *P, *P1, *P2, *P3;
 
@@ -19,6 +20,30 @@ static unsigned char *bytes(size_t n, unsigned seed)
     uint32_t x = seed * 2654435761u + 1;
     for (size_t i = 0; i < n; ++i) { x = x * 1103515245u + 12345u; p[i] = (unsigned char)(x >> 16); }
     return p;
+}
+
+/* the number of SR_KEEP segments a segrec record's table lists (-1: it does not read) */
+static long kept_segments(const ptest_buf *r)
+{
+    if (r->n < 64) return -1;
+    const unsigned char *t = r->p + r->n - 64;
+    uint64_t f[7];
+    for (int i = 0; i < 7; ++i) { f[i] = 0; for (int k = 0; k < 8; ++k) f[i] |= (uint64_t)t[8 + 8 * i + k] << (8 * k); }
+    uint64_t ns = f[2], at = f[3], tn = f[4];
+    if (at > r->n || tn > r->n - at) return -1;
+    size_t i = (size_t)at, e = (size_t)(at + tn);
+    long kept = 0;
+    for (uint64_t q = 0; q < ns; ++q) {
+        uint64_t v[5] = { 0 };
+        int nv = 3;
+        for (int j = 0; j < nv; ++j) {
+            unsigned sh = 0;
+            for (;;) { if (i >= e) return -1; unsigned c = r->p[i++]; v[j] |= (uint64_t)(c & 0x7f) << sh; sh += 7; if (!(c & 0x80)) break; }
+            if (j == 0) nv = v[0] == SR_KEEP ? 4 : v[0] >= SR_CODED ? 5 : 3;
+        }
+        if (v[0] == SR_KEEP) ++kept;
+    }
+    return kept;
 }
 
 static void refused(const char *label, const unsigned char *a, size_t n);
@@ -40,8 +65,12 @@ static void check_listing(const char *label, const unsigned char *a, size_t n, i
         if (!ok) fprintf(stderr, "  %s: %s\n", label, paths[i]);
     }
     fprintf(stderr, "  %s: %zu bytes, %d files, record %zu\n", label, n, files, r.n);
-    /* (a coded archive's units are made again, not kept: its record is smaller than it) */
-    if (P != P1 && !strstr(label, "kept") && !strstr(label, "stored")) CHECK(r.n < n);
+    /* (a coded archive's units are made again: no segment of it is kept) */
+    if (!strstr(label, "kept")) {
+        long k = kept_segments(&r);
+        CHECK(k == 0);
+        if (k) fprintf(stderr, "  %s: %ld kept segments\n", label, k);
+    }
     ps_free_listing(&L);
     ps_hostile_record(P, &c, &r, n, r.n, 100);
     free(c.p); free(r.p);
@@ -411,7 +440,7 @@ static void case_v2_ppm(void)
     const char *paths[] = { "text.txt" };
     const unsigned char *want[] = { w.out };
     size_t wn[] = { w.on };
-    check_listing("RAR4 file of PPM blocks (a new model, then one going on) and an LZ block", b.p, b.n, 1, paths, want, wn);
+    check_listing("RAR4 file of PPM blocks (a new model, then one going on: kept) and an LZ block", b.p, b.n, 1, paths, want, wn);
     /* the first block is coded again (a few bytes of record), the second kept: the record holds the LZ block's parse,
      * the second PPM block, and of the first not even half */
     ptest_buf c, r;
