@@ -73,7 +73,6 @@
 
 #include <zlib.h>
 
-#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -912,16 +911,6 @@ static int cf_put(cfile *F, const r3_unit *u, const unsigned char *rec)
                 free(sr);
             }
         }
-        if (!done && u->kind == R3_UNIT_LZ && rec && getenv("VGRAR_DEBUG")) {
-            char e2[256] = "";
-            unsigned char *ob = malloc((size_t)n + 1);
-            int r = ob ? r3_build(rec, u->rec_n, content, (size_t)u->out_n, ob, (size_t)n, e2, sizeof e2) : -1;
-            size_t at0 = 0;
-            if (!r) while (at0 < n && ob[at0] == F->pk[at0]) ++at0;
-            fprintf(stderr, "    rar: unit [%llu, +%llu) out %llu+%llu kept: %s (first difference at %zu)\n", (unsigned long long)u->in_at, (unsigned long long)u->in_n,
-                    (unsigned long long)u->out_at, (unsigned long long)u->out_n, r ? e2 : "made, but differs", at0);
-            free(ob);
-        }
         if (!done) {
             if (sr_keep(F->b, F->pk, n, content, cleft, F->err, F->errlen) != VG_OK) return -1;
             F->kept_units++;
@@ -1050,14 +1039,6 @@ static int decode_vn(const vg_reader *c, int v3, vg_writer *content, vg_writer *
         decoded_before = 1;
         if (f->hascrc && F.crc != f->crc) { sr_seterr(err, errlen, "rar: a decoded file's CRC-32 does not hold (%08x, its header %08x)", F.crc, f->crc); goto fail_file; }
         if (F.nq || F.cbn || F.next != F.p1) { sr_seterr(err, errlen, "rar: a compressed file's units do not cover it"); goto fail_file; }
-        if (getenv("VGRAR_DEBUG")) {
-            const r3_stats *S = r3_stats_of(d);
-            fprintf(stderr, "    rar: %.*s: packed %llu unp %llu: units coded %llu kept %llu; so far lit %llu match %llu tables %llu filters %llu ppm %llu (%llu bytes); bits: lit %llu tok %llu; runs %llu B; recs %llu B; xlits %llu\n",
-                    (int)f->namen, f->name, (unsigned long long)f->data, (unsigned long long)f->unp, (unsigned long long)F.coded_units, (unsigned long long)F.kept_units,
-                    (unsigned long long)S->literals, (unsigned long long)S->matches, (unsigned long long)S->tables, (unsigned long long)S->filters,
-                    (unsigned long long)S->ppm_blocks, (unsigned long long)S->ppm_bytes, (unsigned long long)S->lit_bits, (unsigned long long)S->tok_bits,
-                    (unsigned long long)S->run_bytes, (unsigned long long)S->rec_bytes, (unsigned long long)S->xlits);
-        }
         free(F.off); free(F.cb); free(F.q); free(F.qrec); free(F.pk); free(F.chk); free(F.wbuf);
         i = last + 1;
         continue;
