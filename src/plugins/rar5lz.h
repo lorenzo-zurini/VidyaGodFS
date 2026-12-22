@@ -22,14 +22,21 @@
  * count; then the KEPT bits: every bit of the stream except the literals' codes (block headers with the alignment before
  * them, tables, every non-literal symbol with its extra bits, the bits after the last block), with before each
  * non-literal symbol, each block header and the end the number of literals since the one before, as an adaptive Rice
- * code (as rar3.h's R3LZ/2). The rebuild turns the file's bytes back into the window with each filter's inverse, then
- * makes each literal's code again from the window's byte and the block's main table.
+ * code (as rar3.h's R3LZ/2). The rebuild turns each filter's region of the file's bytes back into the window's (the exact
+ * inverse of the decoder's filter; the decoder checks it before it makes a record), then makes each literal's code again
+ * from the window's byte and the block's main table.
  *
- * THE RECORD (layout R5LZ/2, RAR 6's): as R5LZ/1 with 2 for the 1, and one bit before each non-literal symbol (after
- * its run): 1, a match of symbol 262 or more that is the LONGEST the window has at its place, nearest on ties, as the chain of 3-byte
- * prefixes finds it within R5_PSTEPS places (lengths counted as the symbol counts them: less the one, two or three
- * bytes far distances add; at most 4,097), and nothing more is kept (its symbol, length bits, distance slot and bits are
- * made again); 0, the symbol is kept as in R5LZ/1.
+ * THE RECORD (layout R5LZ/2, RAR 6's): as R5LZ/1 with 2 for the 1, and:
+ * - before each non-literal symbol (after its run) one bit: 1, a new match (symbol 262 or more) that is the LONGEST the
+ *   window has at its place, nearest on ties, its length counted as the symbol counts it (the bytes less the one, two or
+ *   three far distances add; 2 to 4,097): looked for among R5_PSTEPS (16) places of the chain of earlier places with the
+ *   same first 3 bytes, and, when that finds nothing longer than 2, the nearest place within 256 bytes whose first 2
+ *   bytes are equal. Nothing more is kept for it (its symbol, length bits, distance slot and bits are made again). 0, the
+ *   symbol is kept as in R5LZ/1, except:
+ * - a new match not predicted has, after its symbol and length bits, one more bit: 1, its distance is the NEAREST place
+ *   where a match of its counted length is (looked for byte by byte within 256 bytes, then among R5_NSTEPS (64) places
+ *   of the chain), and its distance bits are made again; 0, they follow.
+ * The chains index the 3 bytes themselves (no hash) and hold every earlier place of the file.
  */
 #ifndef VG_RAR5LZ_H
 #define VG_RAR5LZ_H

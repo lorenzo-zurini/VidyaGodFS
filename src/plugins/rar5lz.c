@@ -15,9 +15,7 @@
 #define BC5 20
 #define FSIZE 0x1000000u
 #define MAXLEN 4097u
-#ifndef R5_PSTEPS
-#define R5_PSTEPS 16
-#endif
+#define R5_PSTEPS 16   /* (part of layout R5LZ/2: never changed) */
 #define RICE_ESC 24
 #define MAXFILT (1u << 20)
 
@@ -354,9 +352,7 @@ static uint32_t pred_best(pred *P, size_t pos, uint64_t *dist)
     return best;
 }
 
-#ifndef R5_NSTEPS
-#define R5_NSTEPS 64
-#endif
+#define R5_NSTEPS 64   /* (part of layout R5LZ/2: never changed) */
 /* the nearest place where a match counted as l is (its bytes at least l + the far distances' addition): within 256
  * bytes by looking, then along the chain within R5_NSTEPS places; 0 if none */
 static uint64_t pred_near(pred *P, size_t pos, uint32_t l)
