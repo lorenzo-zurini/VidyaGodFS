@@ -28,7 +28,9 @@
  * units (zlib family / tokens), RAW bytes, record size, decode and rebuild speed. Run it under ASan (VGFS_SANITIZE=ON)
  * for the fuzz loops to mean something.
  */
+#define _GNU_SOURCE   /* (memmem) */
 #include "ptest.h"
+#include "lzopro.h"
 
 #include <zlib.h>
 
@@ -38,7 +40,7 @@
 #include <time.h>
 #include <unistd.h>
 
-static const vg_plugin *UP, *EC, *AK, *P, *UP1, *EC1, *UP2, *EC2, *UP3, *EC3, *EC4;
+static const vg_plugin *UP, *EC, *AK, *P, *UP1, *EC1, *UP2, *EC2, *UP3, *EC3, *EC4, *UP4, *EC5;
 static int VER = 1;   /* the version UP and EC are */
 
 static uint64_t rs = 0x9E3779B97F4A7C15ull;
@@ -152,7 +154,7 @@ static int getv(const unsigned char *p, size_t n, size_t *i, uint64_t *v)
     for (int s = 0; s < 64; s += 7) { if (*i >= n) return -1; unsigned b = p[(*i)++]; *v |= (uint64_t)(b & 0x7f) << s; if (!(b & 0x80)) return 0; }
     return -1;
 }
-typedef struct rstats { uint64_t raw, gapz, pieces, segs, fam, tok, vcopy, lzot, lzot_ops, lzot_n, rawseg, lzom, lzom_body; } rstats;
+typedef struct rstats { uint64_t raw, gapz, pieces, segs, fam, tok, vcopy, lzot, lzot_ops, lzot_n, rawseg, lzom, lzom_body, lzop; } rstats;
 static void record_stats(const ptest_buf *r, rstats *s)
 {
     memset(s, 0, sizeof *s);
@@ -180,6 +182,7 @@ static void record_stats(const ptest_buf *r, rstats *s)
         else if (rat >= r->n) break;
         else if (kind == 3) { getv(p, ixn, &i, &x); getv(p, ixn, &i, &vn); getv(p, ixn, &i, &rn); s->lzot++; s->lzot_ops += rn; s->lzot_n += n; rat += rn; }
         else if (kind == 4) { getv(p, ixn, &i, &x); getv(p, ixn, &i, &vn); getv(p, ixn, &i, &rn); s->lzom++; s->lzom_body += rn; s->lzot_n += n; rat += rn; }
+        else if (kind == 5) { getv(p, ixn, &i, &x); getv(p, ixn, &i, &vn); getv(p, ixn, &i, &rn); s->lzop++; rat += rn; }
         else {
             getv(p, ixn, &i, &x); getv(p, ixn, &i, &vn); getv(p, ixn, &i, &rn); getv(p, ixn, &i, &used);
             if (r->p[rat] == 2) s->fam++; else s->tok++;
@@ -226,7 +229,8 @@ static size_t lzo_ext(unsigned char *o, size_t len)   /* the zero bytes and the 
 enum { K_FIRST = 1, K_FIRST_LONG = 2, K_RUN = 4, K_RUN_LONG = 8, K_M1A = 16, K_M1B = 32, K_M2 = 64, K_M3 = 128, K_M3_LONG = 256,
        K_M4 = 512, K_M4_LONG = 1024, K_S = 2048, K_ALL = 4095 };
 static unsigned lzo_kinds;
-static size_t lzo_blocks, lzo_pad;   /* lzo_pad: a byte after the end marker of every lzo_pad-th block made (0: none) */
+static size_t lzo_blocks, lzo_pad;
+static int lzo_pro = -1;   /* >= 0: LZO blocks by LZO Professional's compressor (lzopro.h), buffer offset lzo_pro + 16 x (block % 3) */   /* lzo_pad: a byte after the end marker of every lzo_pad-th block made (0: none) */
 /* Encodes src: literal runs and matches found by a simple search (distances up to 49151), so that M1 (both kinds),
  * M2, M3 and M4 all occur in varied data. */
 static size_t lzo_encode(const unsigned char *src, size_t n, unsigned char *o)
@@ -526,7 +530,8 @@ static void ue3_chunk_make(bb *o, const unsigned char *src, size_t n, uint32_t b
     unsigned char *z = malloc(2 * bs + 1024);
     for (size_t i = 0; i < nb; ++i) {
         size_t m = n - i * bs < bs ? n - i * bs : bs, zn;
-        if (method == 2 || (method == 4 && i % 2)) zn = lzo_encode(src + i * bs, m, z);
+        if ((method == 2 || (method == 4 && i % 2)) && lzo_pro >= 0) { zn = lzopro_compress(src + i * bs, m, (uint32_t)lzo_pro + 16u * (uint32_t)(i % 3), z, 2 * bs + 1024); lzo_blocks++; }
+        else if (method == 2 || (method == 4 && i % 2)) zn = lzo_encode(src + i * bs, m, z);
         else if (method == 3 && i == 2) zn = zlib_stored(src + i * bs, m, z);
         else { uLongf q = 2 * bs + 1024; compress2(z, &q, src + i * bs, (uLong)m, 6); zn = q; }
         put(&data, z, zn);
@@ -550,7 +555,8 @@ static void ue4_chunk_make(bb *o, const unsigned char *src, size_t n, uint32_t b
     unsigned char *z = malloc(2 * bs + 1024);
     for (size_t i = 0; i < nb; ++i) {
         size_t m = n - i * bs < bs ? n - i * bs : bs, zn;
-        if (method == 2) zn = lzo_encode(src + i * bs, m, z);
+        if (method == 2 && lzo_pro >= 0) { zn = lzopro_compress(src + i * bs, m, (uint32_t)lzo_pro + 16u * (uint32_t)(i % 3), z, 2 * bs + 1024); lzo_blocks++; }
+        else if (method == 2) zn = lzo_encode(src + i * bs, m, z);
         else if (method == 3 && i == 2) zn = zlib_stored(src + i * bs, m, z);
         else { uLongf q = 2 * bs + 1024; compress2(z, &q, src + i * bs, (uLong)m, 9); zn = q; }
         put(&data, z, zn);
@@ -957,6 +963,129 @@ static int foreign_refused(const vg_plugin *Q, const ptest_buf *content, const p
     return !e && Q->encoded_size(&c, &r, err, 256) == UINT64_MAX;
 }
 
+/* UPKG 4, UECHUNK 5: LZO blocks LZO Professional's compressor made (lzopro.h; buffer offsets 0, 16, 32 and 48, 64,
+ * 80) are LZOP segments of two record bytes each, the same content as version 3; blocks another encoder made (the test's
+ * own) are LZOM or LZOT as in version 3; UECHUNK 5 reads UE4's wide headers too; each version refuses the other's records */
+static void test_lzop(void)
+{
+    char err[512];
+    for (int pro = 0; pro <= 48; pro += 48) {
+        lzo_pro = pro;
+        lzo_blocks = 0;
+        bb a = make_package(V_UE3_75, 2);
+        size_t nblk = lzo_blocks;
+        bb f = { 0 }, w = { 0 };
+        unsigned char *src = malloc(70000);
+        for (size_t k = 0; k < 70000; ++k) src[k] = (unsigned char)(k % 7 ? "texel mip "[k % 10] : rnd());
+        size_t f0 = lzo_blocks;
+        ue3_chunk_make(&f, src, 70000, 16384, 2);
+        size_t fblk = lzo_blocks - f0;
+        f0 = lzo_blocks;
+        ue4_chunk_make(&w, src, 70000, 16384, 2);
+        size_t wblk = lzo_blocks - f0;
+        free(src);
+        lzo_pro = -1;
+        const unsigned char *x[3] = { a.p, f.p, w.p };
+        size_t xn[3] = { a.n, f.n, w.n }, xb[3] = { nblk, fblk, wblk };
+        for (int which = 0; which < 3; ++which) {
+            const vg_plugin *Q4 = which ? EC5 : UP4, *Q3 = which == 2 ? EC4 : which ? EC3 : UP3;
+            ptest_buf c3, r3, c4, r4;
+            rstats s3, s4;
+            P = Q3;
+            CHECK(round_trip(x[which], xn[which], &c3, &r3, err));
+            P = Q4;
+            int ok = round_trip(x[which], xn[which], &c4, &r4, err);
+            CHECK(ok);
+            if (!ok) fprintf(stderr, "  LZOP %d: %s\n", which, err);
+            record_stats(&r3, &s3);
+            record_stats(&r4, &s4);
+            CHECK(xb[which] > 0 && s4.lzop == xb[which] && s4.lzom == 0 && s4.lzot == 0 && s3.lzop == 0);
+            CHECK(c3.n == c4.n && memcmp(c3.p, c4.p, c3.n) == 0 && r4.n < r3.n);
+            CHECK(foreign_refused(Q3, &c4, &r4));
+            fprintf(stderr, "  LZOP, buffer offsets from %d, %s: %zu LZO blocks, record %zu (version 3: %zu)\n", pro,
+                    which == 0 ? "package" : which == 1 ? "texture cache" : "UE4 chunks", xb[which], r4.n, r3.n);
+            if (which == 1 && pro == 0) fuzz(x[which], xn[which], &r4, &c4, 60);
+            free(c3.p); free(r3.p); free(c4.p); free(r4.p);
+        }
+        free(a.p); free(f.p); free(w.p);
+    }
+    {   /* a block only buffer offset 944 makes: zeros (few dictionary entries written), then at 64592 "XYZ1", and 40
+         * bytes on "XYZ2" (another hash entry, never written: the empty entry gives the distance (944 + position) mod
+         * 65536 = 40): its record's two bytes are B0 03, the high byte read too; and a record under an older magic (UPKG
+         * 3, UECHUNK 4) with LZOP segments is refused */
+        size_t n = 70000;
+        unsigned char *src = calloc(n, 1);
+        memcpy(src + 64592, "XYZ1", 4);
+        memcpy(src + 64632, "XYZ2", 4);
+        for (size_t k = 66000; k < n; ++k) src[k] = (unsigned char)(k % 5 ? 'w' : (k * 7) & 0xff);
+        bb f = { 0 };
+        lzo_pro = 944;
+        ue3_chunk_make(&f, src, n, 131072, 2);
+        lzo_pro = -1;
+        ptest_buf c5, r5;
+        rstats s5;
+        P = EC5;
+        CHECK(round_trip(f.p, f.n, &c5, &r5, err));
+        record_stats(&r5, &s5);
+        CHECK(s5.lzop == 1);
+        CHECK(memmem(r5.p, r5.n, "\xb0\x03", 2) != NULL);
+        /* the same record under UECHUNK 4's magic: refused (LZOP segments are UECHUNK 5's) */
+        unsigned char *mg = memmem(r5.p, r5.n, "VGUECH05", 8);
+        CHECK(mg != NULL);
+        if (mg) {
+            mg[7] = '4';
+            ptest_mem cm, rm;
+            vg_reader cr = ptest_reader(&cm, c5.p, c5.n), rr = ptest_reader(&rm, r5.p, r5.n);
+            CHECK(EC4->encoder_open(&cr, &rr, err, sizeof err) == NULL);
+        }
+        free(c5.p); free(r5.p); free(f.p); free(src);
+        lzo_blocks = 0;
+        bb a = make_package(V_UE3_75, 2);   /* (the test's own LZO blocks: a package to forge a UPKG 3 magic on) */
+        lzo_pro = 0; lzo_blocks = 0;
+        bb a2 = make_package(V_UE3_75, 2);
+        lzo_pro = -1;
+        ptest_buf c4, r4;
+        P = UP4;
+        CHECK(round_trip(a2.p, a2.n, &c4, &r4, err));
+        unsigned char *mp = memmem(r4.p, r4.n, "VGUPKG04", 8);
+        CHECK(mp != NULL);
+        if (mp) {
+            mp[7] = '3';
+            ptest_mem cm, rm;
+            vg_reader cr = ptest_reader(&cm, c4.p, c4.n), rr = ptest_reader(&rm, r4.p, r4.n);
+            CHECK(UP3->encoder_open(&cr, &rr, err, sizeof err) == NULL);
+        }
+        free(c4.p); free(r4.p); free(a.p); free(a2.p);
+    }
+    {   /* the test's own LZO encoder: not LZO Professional's, so no LZOP segment */
+        lzo_blocks = 0;
+        bb a = make_package(V_UE3_75, 2);
+        ptest_buf c4, r4;
+        rstats s4;
+        P = UP4;
+        CHECK(round_trip(a.p, a.n, &c4, &r4, err));
+        record_stats(&r4, &s4);
+        CHECK(s4.lzop == 0 && s4.lzom + s4.lzot == lzo_blocks);
+        free(c4.p); free(r4.p); free(a.p);
+    }
+    /* the compressor itself: deterministic, its output decodes to its input (by version 1's own decoder through UPKG),
+     * and lzopro_find gives back an offset that makes the very bytes */
+    {
+        unsigned char *in = malloc(150000), *o1 = malloc(LZOPRO_BOUND(150000)), *o2 = malloc(LZOPRO_BOUND(150000));
+        for (size_t k = 0; k < 150000; ++k) in[k] = (unsigned char)(k % 11 ? "abcdefgh"[(k * 7) % 8] : rnd());
+        size_t n1 = lzopro_compress(in, 150000, 32, o1, LZOPRO_BOUND(150000)), n2 = lzopro_compress(in, 150000, 32, o2, LZOPRO_BOUND(150000));
+        CHECK(n1 > 0 && n1 == n2 && memcmp(o1, o2, n1) == 0);
+        uint32_t A = 9999;
+        CHECK(lzopro_find(in, 150000, o1, n1, &A) == 1 && A <= 32);
+        size_t n3 = lzopro_compress(in, 150000, A, o2, LZOPRO_BOUND(150000));
+        CHECK(n3 == n1 && memcmp(o1, o2, n1) == 0);
+        o1[n1 / 2] ^= 1;
+        CHECK(lzopro_find(in, 150000, o1, n1, &A) == 0);
+        CHECK(lzopro_compress(in, 150000, 0, o2, 100) == 0);   /* no room: nothing */
+        free(in); free(o1); free(o2);
+    }
+}
+
 static void test_lzot(void)
 {
     char err[256] = "";
@@ -1240,6 +1369,10 @@ int main(int argc, char **argv)
     EC2 = vg_plugin_find("UECHUNK", 2);
     UP3 = vg_plugin_find("UPKG", 3);
     EC3 = vg_plugin_find("UECHUNK", 3);
+    UP4 = vg_plugin_find("UPKG", 4);
+    EC5 = vg_plugin_find("UECHUNK", 5);
+    CHECK(UP4 && EC5);
+    if (!UP4 || !EC5) return PTEST_DONE();
     EC4 = vg_plugin_find("UECHUNK", 4);
     CHECK(UP3 && EC3 && EC4);
     if (!UP3 || !EC3 || !EC4) return PTEST_DONE();
@@ -1247,9 +1380,9 @@ int main(int argc, char **argv)
     CHECK(UP1 && EC1 && UP2 && EC2 && AK);
     if (!UP1 || !EC1 || !UP2 || !EC2 || !AK) return PTEST_DONE();
     VER = getenv("UNREAL_VERSION") ? atoi(getenv("UNREAL_VERSION")) : 2;
-    if (VER < 1 || VER > 3) VER = 2;
-    UP = VER == 1 ? UP1 : VER == 3 ? UP3 : UP2;   /* (3: real files with the LZ model's LZOM segments) */
-    EC = VER == 1 ? EC1 : VER == 3 ? EC3 : EC2;
+    if (VER < 1 || VER > 4) VER = 2;
+    UP = VER == 1 ? UP1 : VER == 4 ? UP4 : VER == 3 ? UP3 : UP2;   /* (3: the LZ model's LZOM segments; 4: LZOP, UPKG 4 and UECHUNK 5) */
+    EC = VER == 1 ? EC1 : VER == 4 ? EC5 : VER == 3 ? EC3 : EC2;
     char err[256] = "";
 
     /* ---- real files ---------------------------------------------------------------------------------------------- */
@@ -1288,9 +1421,10 @@ int main(int argc, char **argv)
         CHECK(same);
         rstats s;
         record_stats(&record, &s);
-        fprintf(stderr, "  %-40.40s %-7s %u %s %6zu members  content %10zu  record %9zu (%5.1f%%)  RAW %9llu  LZOT %6llu ops %9llu  LZOM %6llu body %9llu  units %llu fam / %llu tok  decode %6.1f MB/s  rebuild %6.1f MB/s%s%s\n",
+        fprintf(stderr, "  %-40.40s %-7s %u %s %6zu members  content %10zu  record %9zu (%5.1f%%)  RAW %9llu  LZOT %6llu ops %9llu  LZOM %6llu body %9llu  LZOP %6llu  units %llu fam / %llu tok  decode %6.1f MB/s  rebuild %6.1f MB/s%s%s\n",
                 base, P->name, P->version, same ? "OK  " : "FAIL", files, content.n, record.n, 100.0 * (double)record.n / (double)(n ? n : 1),
                 (unsigned long long)s.rawseg, (unsigned long long)s.lzot, (unsigned long long)s.lzot_ops, (unsigned long long)s.lzom, (unsigned long long)s.lzom_body,
+                (unsigned long long)s.lzop,
                 (unsigned long long)s.fam, (unsigned long long)s.tok,
                 (double)n / 1e6 / (dt > 1e-6 ? dt : 1e-6), (double)n / 1e6 / (et > 1e-6 ? et : 1e-6), er == VG_OK ? "" : "  ", er == VG_OK ? "" : err);
         free(b);
@@ -1309,6 +1443,7 @@ int main(int argc, char **argv)
         test_chunks(rounds);
     }
     test_lzot();
+    test_lzop();
     test_wide(rounds);
     test_akpk(rounds);
     for (size_t i = 0; i < NX; ++i) free(XDATA[i]);

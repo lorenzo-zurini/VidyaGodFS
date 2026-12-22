@@ -320,6 +320,10 @@ extern const vg_plugin vg_plugin_gtaimg1;
 extern const vg_plugin vg_plugin_rofs2;
 extern const vg_plugin vg_plugin_re3sld;
 /* (end arc-gamekeys-b) */
+/* arc-oodle-d */
+extern const vg_plugin vg_plugin_upkg4;
+extern const vg_plugin vg_plugin_uechunk5;
+/* (end arc-oodle-d) */
 /* (end archives-1221) */
 const vg_plugin *const vg_plugins[] = {
     &vg_plugin_afs,
@@ -633,6 +637,10 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_rofs2,
     &vg_plugin_re3sld,
     /* (end arc-gamekeys-b) */
+    /* arc-oodle-d */
+    &vg_plugin_upkg4,
+    &vg_plugin_uechunk5,
+    /* (end arc-oodle-d) */
     /* (end archives-1221) */
     NULL
 };
