@@ -36,7 +36,11 @@
 extern "C" {
 #endif
 
-enum { MSLZ_SZDD = 1, MSLZ_HELP = 2 };
+enum { MSLZ_SZDD = 1, MSLZ_HELP = 2, MSLZ_HELP2 = 3 };
+/* MSLZ_HELP2 (arc-codecs2-b, 12-22): MSLZ_HELP's layout with the Help compiler's own tree: a window of 4,096 back (a
+ * ring of 8,192), and a string of 18 equal bytes put beside its older twin rather than replacing it (so of equal
+ * matches the older, farther one stays first); the |TOPIC streams' fixes halve. MSLZ_HELP's predictor is unchanged
+ * (WINHELP 1's records). */
 
 typedef struct mslz mslz;
 mslz *mslz_new(void);

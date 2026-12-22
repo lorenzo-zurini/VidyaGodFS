@@ -351,6 +351,7 @@ extern const vg_plugin vg_plugin_aoecpn;
 /* (end arc-small3) */
 /* arc-codecs2-b */
 extern const vg_plugin vg_plugin_zfs3;
+extern const vg_plugin vg_plugin_winhelp2;
 /* (end arc-codecs2-b) */
 /* (end archives-1221) */
 const vg_plugin *const vg_plugins[] = {
@@ -696,6 +697,7 @@ const vg_plugin *const vg_plugins[] = {
     /* (end arc-small3) */
     /* arc-codecs2-b */
     &vg_plugin_zfs3,
+    &vg_plugin_winhelp2,
     /* (end arc-codecs2-b) */
     /* (end archives-1221) */
     NULL

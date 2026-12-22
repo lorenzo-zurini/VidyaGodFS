@@ -313,7 +313,11 @@ int main(int argc, char **argv)
     P = vg_plugin_find("WINHELP", 1);
     CHECK(P != NULL);
     if (!P) return PTEST_DONE();
-    if (argc > 1) { for (int i = 1; i < argc; ++i) real_file(argv[i], NULL); return PTEST_DONE(); }
+    if (argc > 1) {
+        const vg_plugin *P2 = vg_plugin_find("WINHELP", 2);
+        for (int i = 1; i < argc; ++i) { P = P2; real_file(argv[i], NULL); }
+        return PTEST_DONE();
+    }
     fprintf(stderr, "WINHELP\n");
     case_v4(4096, 0, -1);
     case_v4(2048, 1, -1);

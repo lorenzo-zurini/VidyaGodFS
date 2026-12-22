@@ -6,17 +6,19 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define N 4096
+#define N 4096                 /* the layouts' window */
+#define RMAX 8192              /* the predictor's largest ring */
 #define FMAX 18
-#define NIL N
+#define NIL RMAX
 
 struct mslz {
-    uint16_t tb[N + FMAX - 1];        /* the ring, its first F - 1 places mirrored past its end; a byte kept out of the
+    uint16_t tb[RMAX + FMAX - 1];     /* the ring, its first F - 1 places mirrored past its end; a byte kept out of the
                                          dictionary (lit) is 256 + its position mod 32768: it equals nothing */
-    int lson[N + 1], rson[N + 257], dad[N + 1];
+    int lson[RMAX + 1], rson[RMAX + 257], dad[RMAX + 1];
     int mpos, mlen;
-    /* the predictor's walk */
-    int F, r, s, len;
+    /* the predictor's walk: its ring (rn places), the age at which a string leaves it (lag), whether a string of F
+     * equal bytes replaces its older twin (repl: LZSS.C) or goes beside it (the Help compiler's) */
+    int F, r, s, len, rn, lag, repl;
     const unsigned char *dec, *lit;
     size_t dn, src, cur;          /* cur: the position the predictor is at */
 };
@@ -29,7 +31,7 @@ static void ins(mslz *t, int r)
     int i, p, cmp = 1;
     const uint16_t *key = &t->tb[r];
     if (key[0] > 255) { t->mlen = 0; return; }   /* (a byte kept out of the dictionary starts no string) */
-    p = N + 1 + key[0];
+    p = NIL + 1 + key[0];
     t->rson[r] = t->lson[r] = NIL;
     t->mlen = 0;
     for (;;) {
@@ -44,8 +46,9 @@ static void ins(mslz *t, int r)
             if ((cmp = key[i] - t->tb[p + i]) != 0) break;
         if (i > t->mlen) {
             t->mpos = p;
-            if ((t->mlen = i) >= t->F) break;
+            t->mlen = i;
         }
+        if (i >= t->F && t->repl) break;   /* (else it goes on: cmp is 0, to the right) */
     }
     /* a string of F equal bytes: the newer one replaces the node */
     t->dad[r] = t->dad[p];
@@ -88,8 +91,11 @@ static uint16_t sym(const mslz *t, size_t i) { return t->lit && t->lit[i] ? (uin
 static int pred_init(mslz *t, int fmt, const unsigned char *dec, const unsigned char *lit, size_t dn)
 {
     t->F = fmt == MSLZ_SZDD ? 16 : 18;
-    for (int i = N + 1; i <= N + 256; i++) t->rson[i] = NIL;
-    for (int i = 0; i < N; i++) t->dad[i] = NIL;
+    t->rn = fmt == MSLZ_HELP2 ? RMAX : N;
+    t->lag = fmt == MSLZ_HELP2 ? N : N - t->F;   /* (LZSS.C: the slot the next byte goes to; the Help compiler: 4,096 back) */
+    t->repl = fmt != MSLZ_HELP2;
+    for (int i = NIL + 1; i <= NIL + 256; i++) t->rson[i] = NIL;
+    for (int i = 0; i < RMAX; i++) t->dad[i] = NIL;
     memset(t->tb, 0, sizeof t->tb);   /* as LZSS.C's static buffer: zeros, then the fill before the start */
     if (fmt == MSLZ_SZDD) for (int i = 0; i < N - t->F; i++) t->tb[i] = ' ';
     t->dec = dec;
@@ -98,7 +104,7 @@ static int pred_init(mslz *t, int fmt, const unsigned char *dec, const unsigned 
     t->src = 0;
     t->cur = 0;
     t->s = 0;
-    t->r = N - t->F;
+    t->r = t->rn - t->F;
     for (t->len = 0; t->len < t->F && t->src < dn; t->len++) t->tb[t->r + t->len] = sym(t, t->src++);
     if (t->len == 0) return 0;
     if (fmt == MSLZ_SZDD)   /* LZSS.C: the F strings of spaces before the start (a match may reach them) */
@@ -110,18 +116,19 @@ static int pred_init(mslz *t, int fmt, const unsigned char *dec, const unsigned 
 /* one position on */
 static void pred_step(mslz *t)
 {
-    del(t, t->s);
+    const int m = t->rn - 1;
+    del(t, (t->r - t->lag) & m);   /* (LZSS.C's: s, the slot the next byte goes to) */
     t->cur++;
     if (t->src < t->dn) {
         uint16_t c = sym(t, t->src++);
         t->tb[t->s] = c;
-        if (t->s < t->F - 1) t->tb[t->s + N] = c;
-        t->s = (t->s + 1) & (N - 1);
-        t->r = (t->r + 1) & (N - 1);
+        if (t->s < t->F - 1) t->tb[t->s + t->rn] = c;
+        t->s = (t->s + 1) & m;
+        t->r = (t->r + 1) & m;
         ins(t, t->r);
     } else {
-        t->s = (t->s + 1) & (N - 1);
-        t->r = (t->r + 1) & (N - 1);
+        t->s = (t->s + 1) & m;
+        t->r = (t->r + 1) & m;
         if (--t->len) ins(t, t->r);
     }
 }
@@ -133,13 +140,13 @@ static unsigned pred_item(const mslz *t, int fmt)
     if (ml <= 2 || (t->lit && t->lit[t->cur])) return 0;
     if (fmt == MSLZ_SZDD)
         return 1 + (((unsigned)t->mpos & 0xFF) | ((((unsigned)t->mpos >> 4) & 0xF0) | (unsigned)(ml - 3)) << 8);
-    unsigned dist = (unsigned)(t->r - t->mpos) & (N - 1);
+    unsigned dist = (unsigned)(t->r - t->mpos) & (unsigned)(t->rn - 1);
     return 1 + ((dist - 1) | (unsigned)(ml - 3) << 12);
 }
 
 static unsigned code_len(int fmt, unsigned code) { return fmt == MSLZ_SZDD ? (code >> 8 & 15) + 3 : (code >> 12) + 3; }
 static int is_match(int fmt, unsigned flags, int bit) { return ((flags >> bit) & 1) == (fmt == MSLZ_SZDD ? 0u : 1u); }
-static unsigned match_bit(int fmt, int bit, int match) { return (unsigned)(match == (fmt == MSLZ_HELP)) << bit; }
+static unsigned match_bit(int fmt, int bit, int match) { return (unsigned)(match == (fmt != MSLZ_SZDD)) << bit; }
 
 size_t mslz_decode(int fmt, const unsigned char *src, size_t n, unsigned char *out, size_t dn)
 {
