@@ -178,7 +178,10 @@ static void case_rcprog(void)
     CHECK(ps_find(&l, "stub.exe") && ps_find(&l, "stub.exe")->size == r0 + dat);
     ps_free_listing(&l);
     ps_hostile_container(P2, a.p, a.n, a.n, 150);
-    /* a resource that is not a program: not this kind */
+    /* MZ but no PE header behind it, then no MZ at all: not this kind */
+    a.p[r0 + dat + 64] = 'Q';
+    CHECK(ps_recognise(P2, a.p, a.n) == 0);
+    a.p[r0 + dat + 64] = 'P';
     a.p[r0 + dat] = 'X';
     CHECK(ps_recognise(P2, a.p, a.n) == 0);
     free(a.p); free(inner.p);
