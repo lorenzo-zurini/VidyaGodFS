@@ -40,7 +40,7 @@ static ptest_buf make_df(int bad)
     uint32_t off[4], at = 8192;
     for (int i = 0; i < 4; ++i) { off[i] = at; at = (uint32_t)((at + bn[i] + 2047) & ~2047u); }
     if (bad == 1) off[2] = off[1] + 10;
-    if (bad == 3) off[1] = 20;
+    if (bad == 3) off[3] = 20;          /* the small last file inside the table, overlapping no other file */
     for (int i = 0; i < 4; ++i) {
         unsigned char nm[32];
         memset(nm, 0x7f, sizeof nm);                      /* old bytes after the NUL */
@@ -51,7 +51,7 @@ static ptest_buf make_df(int bad)
     for (int i = 0; i < 4; ++i) {
         while (a.n < off[i]) w8(&a, (unsigned char)(a.n * 7));   /* padding with old bytes */
         if (bad == 1 && i == 2) a.n = off[2];
-        if (bad == 3 && i == 1) continue;
+        if (bad == 3 && i == 3) continue;
         wbytes(&a, body[i], bn[i]);
     }
     if (bad == 4) for (int i = 0; i < 3000; ++i) w8(&a, 0);

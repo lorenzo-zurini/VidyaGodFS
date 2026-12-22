@@ -1616,9 +1616,7 @@ static int jaa_walk(const vg_reader *c, ents *l)
         unsigned char m[8];
         if (!memcmp(h, "bst ", 4) || !memcmp(h, "bstn", 4) || !memcmp(h, "bsc ", 4)) {
             at = be32(h + 4);
-            uint64_t end = be32(h + 8);
-            if (end < at) return 0;
-            n = end - at;
+            n = (uint64_t)be32(h + 8) - at;                  /* (an end before the start wraps: refused below) */
             snprintf(nm, sizeof nm, "%s.%s", !memcmp(h, "bst ", 4) ? "sound_table" : !memcmp(h, "bstn", 4) ? "sound_names" : "sequences", !memcmp(h, "bsc ", 4) ? "bsc" : !memcmp(h, "bstn", 4) ? "bstn" : "bst");
         } else if (!memcmp(h, "ws  ", 4) || !memcmp(h, "bnk ", 4) || !memcmp(h, "bfca", 4)) {
             at = be32(h + (!memcmp(h, "bfca", 4) ? 4 : 8));
