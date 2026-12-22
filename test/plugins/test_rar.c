@@ -1199,6 +1199,28 @@ static void case_r5_predicted(void)
         CHECK(crc32(0, r1, (uInt)n1) == 0xe810ac43u && crc32(0, r2, (uInt)n2) == 0x67edd5c8u);   /* (decision 33: these exact records) */
     }
     free(r1); free(r2); free(d); free(t); w5_free(&w);
+    /* a match shorter than the longest at its place, 256 back (the farthest the nearest-place rule looks byte by byte):
+     * its distance made again, the record pinned */
+    {
+        w5 v;
+        memset(&v, 0, sizeof v);
+        w5_tables(&v);
+        unsigned char *rb = bytes(700, 41);
+        for (int i = 0; i < 700; ++i) w5_lit(&v, rb[i]);
+        w5_match(&v, 3, 256);
+        w5_lit(&v, v.win[v.on - 256]);   /* (the place 256 back goes on: a longer match is there) */
+        for (int i = 0; i < 60; ++i) w5_lit(&v, rb[i * 7 % 700] ^ 0x5a);
+        w5_flush(&v, 1, 1);
+        unsigned char *dd = malloc(v.on), *rr = NULL, *oo = malloc(v.b.n);
+        size_t rn = 0;
+        CHECK(r5lz_decode(v.b.p, v.b.n, dd, v.on, 2, &rr, &rn, err, sizeof err) == 0 && memcmp(dd, v.win, v.on) == 0);
+        if (rr) {
+            CHECK(r5lz_build(rr, rn, dd, v.on, oo, v.b.n, err, sizeof err) == 0 && memcmp(oo, v.b.p, v.b.n) == 0);
+            fprintf(stderr, "  a match 256 back, not the longest: R5LZ/2 record %zu bytes (CRC-32 %08x)\n", rn, (unsigned)crc32(0, rr, (uInt)rn));
+            CHECK(crc32(0, rr, (uInt)rn) == 0xd1c3a37eu);   /* (decision 33: this exact record) */
+        }
+        free(rb); free(dd); free(rr); free(oo); w5_free(&v);
+    }
 }
 int main(int argc, char **argv)
 {
