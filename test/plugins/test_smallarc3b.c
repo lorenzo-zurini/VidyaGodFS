@@ -1,4 +1,4 @@
-/* test_smallarc3b.c - the arc-small3-b listed-only plugins of src/plugins/smallarc.c: DESCHOG, MJZ and NHPACK. Synthetic
+/* test_smallarc3b.c - the arc-small3-b listed-only plugins of src/plugins/smallarc.c: DESCHOG, MJZ, NHPACK and LHSAD. Synthetic
  * files of each: members at their ranges (names, sizes, bytes), and what each must refuse (a stated size not the file's,
  * another version, entries of another size, overlapping files, a file inside the table, a name without its NULs, damage
  * anywhere: list refuses or lists ranges inside the file, never crashes). Then real files given on the command line,
@@ -169,6 +169,58 @@ static void case_nhpack(void)
     free(a.p);
 }
 
+/* ---- LHSAD ---- */
+
+static void seg(ptest_buf *a, const char *name, const void *d, size_t n)
+{
+    char nm[32] = { 0 };
+    memcpy(nm, name, strlen(name));
+    wbytes(a, nm, 32); w32(a, (uint32_t)n); wbytes(a, d, n);
+}
+
+static void case_lhsad(void)
+{
+    P = vg_plugin_find("LHSAD", 1);
+    CHECK(P && !P->decode && P->nsides == 0);
+    ptest_buf w = { 0 }, t = { 0 };
+    const size_t s1 = 900, s2 = 1300;
+    wbytes(&w, "RIFF", 4); w32(&w, (uint32_t)s1 - 8); wbytes(&w, D, s1 - 8);
+    wbytes(&w, "RIFF", 4); w32(&w, (uint32_t)s2 - 8); wbytes(&w, D + 50, s2 - 8);
+    w32(&t, 2);
+    static const char *const path[2] = { "S:\\Black and White\\Dialogue\\HELP_A.wav", "" };
+    for (int i = 0; i < 2; ++i) {
+        unsigned char e[640] = { 0 };
+        memcpy(e, path[i], strlen(path[i]));
+        p32(e + 256 + 4, (uint32_t)i + 1); p32(e + 256 + 8, (uint32_t)i + 1);
+        p32(e + 256 + 12, (uint32_t)(i ? s2 : s1)); p32(e + 256 + 16, (uint32_t)(i ? s1 : 0));
+        wbytes(&t, e, 640);
+    }
+    ptest_buf a = { 0 };
+    wbytes(&a, "LiOnHeAd", 8);
+    seg(&a, "LHFileSegmentBankInfo", D, 532);
+    const size_t wd = a.n + 36;
+    seg(&a, "LHAudioWaveData", w.p, w.n);
+    seg(&a, "LHAudioBankSampleTable", t.p, t.n);
+    seg(&a, "LHAudioListViewText", D, 77);
+    listed("sad", &a, 4);   /* (the two sounds and the folders Black and White, its Dialogue) */
+    at_range(&a, "Black and White/Dialogue/HELP_A.wav", w.p, s1);
+    at_range(&a, "0001.wav", w.p + s1, s2);
+    (void)wd;
+    damage("sad", &a, 300);
+    w8(&a, 0);                                        /* (a byte after the last segment) */
+    CHECK(refused(&a));
+    a.n--;
+    const size_t tab = 8 + 36 + 532 + 36 + w.n + 36;  /* (a sound past the wave data) */
+    p32(a.p + tab + 4 + 640 + 256 + 12, (uint32_t)s2 + 1);
+    CHECK(refused(&a));
+    p32(a.p + tab + 4 + 640 + 256 + 12, (uint32_t)s2);
+    p32(a.p + tab, 3);                                /* (a count the table's size does not hold) */
+    CHECK(refused(&a));
+    p32(a.p + tab, 2);
+    listed("sad again", &a, 4);
+    free(a.p); free(w.p); free(t.p);
+}
+
 /* ---- real files: read through a FILE, never whole ------------------------------------------------------------------ */
 
 typedef struct fsrc { FILE *f; } fsrc;
@@ -193,7 +245,8 @@ int main(int argc, char **argv)
     fprintf(stderr, "DESCHOG\n"); case_deschog();
     fprintf(stderr, "MJZ\n"); case_mjz();
     fprintf(stderr, "NHPACK\n"); case_nhpack();
-    static const char *const names[] = { "DESCHOG", "MJZ", "NHPACK" };
+    fprintf(stderr, "LHSAD\n"); case_lhsad();
+    static const char *const names[] = { "DESCHOG", "MJZ", "NHPACK", "LHSAD" };
     const size_t nn = sizeof names / sizeof names[0];
     for (int i = 1; i < argc; ++i) {
         fsrc fs = { fopen(argv[i], "rb") };

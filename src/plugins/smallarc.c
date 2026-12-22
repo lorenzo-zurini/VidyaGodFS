@@ -165,6 +165,12 @@
  *   offset and the size (32-bit), then "DictionaryEnd" ending the file. Members: the names. Recognised: every marker
  *   where it belongs, every file inside the lump data.
  *
+ * LHSAD: Lionhead's sound banks (Black & White: Creature Isle's .sad): "LiOnHeAd", then segments back to back to exactly
+ *   the end, each a 32-byte name (NUL-padded) and a 32-bit size: LHFileSegmentBankInfo, LHAudioWaveData (the sounds,
+ *   RIFF WAVE files, back to back), LHAudioBankSampleTable (a count, then 640-byte entries: a 256-byte path, then words,
+ *   the fourth the sound's size and the fifth its offset in the wave data) and others (animation, list view texts:
+ *   kept). Members: the sounds by their paths, the drive ("S:\") dropped, else "<index, 4 digits>.wav".
+ *
  * Hostile input: every count, offset and size is checked against the file before anything is read past it; at most
  * VG_MAX_MEMBERS files, names of at most 4096 bytes, tables and trees of at most 64 MiB.
  */
@@ -1279,3 +1285,45 @@ static int nhpack_walk(const vg_reader *c, ents *l)
 
 LISTED(nhpack, "NHPACK", "nhpack", "a Nova Hack pack (\"NovaHackPack\", the lump data, then a dictionary of names, offsets and sizes)", nhpack_walk,
        "MumboJumbo / Nova Hack .nhp pack (\"NovaHackPack\": Luxor 3's data.nhp), stored files")
+
+/* ---- LHSAD -------------------------------------------------------------------------------------------------------- */
+
+static int lhsad_walk(const vg_reader *c, ents *l)
+{
+    unsigned char h[36];
+    if (c->size < 8 + 36 || c->read(c->ctx, 0, h, 8) != VG_OK || memcmp(h, "LiOnHeAd", 8) != 0) return 0;
+    uint64_t wd = 0, wn = 0, t = 0, tn = 0, pos = 8;
+    int nseg = 0;
+    while (pos < c->size) {
+        if (c->size - pos < 36 || c->read(c->ctx, pos, h, 36) != VG_OK || ++nseg > 64) return 0;
+        size_t k = 0;
+        while (k < 32 && h[k]) { if (h[k] < 0x20 || h[k] > 0x7E) return 0; ++k; }
+        const uint64_t sz = le32(h + 32);
+        if (k == 0 || k == 32 || sz > c->size - pos - 36) return 0;
+        if (k == 15 && memcmp(h, "LHAudioWaveData", 15) == 0) { wd = pos + 36; wn = sz; }
+        if (k == 22 && memcmp(h, "LHAudioBankSampleTable", 22) == 0) { t = pos + 36; tn = sz; }
+        pos += 36 + sz;
+    }
+    if (!wd || !t || tn < 4) return 0;
+    unsigned char *tab = grab(c, t, tn);
+    if (!tab) return 0;
+    const uint64_t n = le32(tab);
+    int ok = n >= 1 && tn == 4 + 640 * n;
+    for (uint64_t i = 0; i < n && ok; ++i) {
+        const unsigned char *e = tab + 4 + 640 * i;
+        size_t k = 0;
+        while (k < 256 && e[k]) ++k;
+        const uint64_t sz = le32(e + 256 + 12), off = le32(e + 256 + 16);
+        if (k == 256 || off > wn || sz > wn - off) { ok = 0; break; }
+        /* the name: the sound's path as the tools wrote it ("S:\Black and White\..."), its drive dropped */
+        size_t from = k >= 3 && e[1] == ':' && e[2] == '\\' ? 3 : 0;
+        char nm[24];
+        if (k > from) { if (ents_add(l, e + from, k - from, wd + off, sz)) ok = 0; }
+        else { int m = snprintf(nm, sizeof nm, "%04u.wav", (unsigned)i); if (ents_add(l, nm, (size_t)m, wd + off, sz)) ok = 0; }
+    }
+    free(tab);
+    return ok;
+}
+
+LISTED(lhsad, "LHSAD", "lhsad", "a Lionhead sound bank (\"LiOnHeAd\" segments: LHAudioWaveData and its sample table of 640-byte entries)", lhsad_walk,
+       "Lionhead sound bank (Black & White .sad: \"LiOnHeAd\", named segments): its sounds by their paths")

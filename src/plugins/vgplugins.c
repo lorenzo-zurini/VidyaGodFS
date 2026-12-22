@@ -357,6 +357,7 @@ extern const vg_plugin vg_plugin_mjz;
 extern const vg_plugin vg_plugin_nhpack;
 extern const vg_plugin vg_plugin_c4scn;
 extern const vg_plugin vg_plugin_maxispak;
+extern const vg_plugin vg_plugin_lhsad;
 /* (end arc-small3-b) */
 /* (end archives-1221) */
 const vg_plugin *const vg_plugins[] = {
@@ -708,6 +709,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_nhpack,
     &vg_plugin_c4scn,
     &vg_plugin_maxispak,
+    &vg_plugin_lhsad,
     /* (end arc-small3-b) */
     /* (end archives-1221) */
     NULL
