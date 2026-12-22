@@ -173,7 +173,47 @@ size_t mslz_decode(int fmt, const unsigned char *src, size_t n, unsigned char *o
     return p;
 }
 
+size_t mslz_decode_all(int fmt, const unsigned char *src, size_t n, unsigned char *out, size_t cap, size_t *dn)
+{
+    unsigned char ring[N];
+    memset(ring, ' ', sizeof ring);
+    size_t p = 0, o = 0;
+    unsigned r = N - 16;
+    while (p < n) {
+        unsigned flags = src[p++];
+        for (int bit = 0; bit < 8 && p < n; ++bit) {
+            if (!is_match(fmt, flags, bit)) {
+                if (o >= cap) return SIZE_MAX;
+                out[o] = src[p++];
+                if (fmt == MSLZ_SZDD) { ring[r] = out[o]; r = (r + 1) & (N - 1); }
+                o++;
+                continue;
+            }
+            if (n - p < 2) return SIZE_MAX;
+            unsigned code = src[p] | (unsigned)src[p + 1] << 8, l = code_len(fmt, code);
+            p += 2;
+            if (l > cap - o) return SIZE_MAX;
+            if (fmt == MSLZ_SZDD) {
+                unsigned at = (code & 0xFF) | (code >> 4 & 0xF00);
+                for (unsigned k = 0; k < l; ++k) {
+                    unsigned char c = ring[(at + k) & (N - 1)];
+                    out[o++] = ring[r] = c;
+                    r = (r + 1) & (N - 1);
+                }
+            } else {
+                size_t dist = (code & 0xFFF) + 1;
+                if (dist > o) return SIZE_MAX;
+                for (unsigned k = 0; k < l; ++k, ++o) out[o] = out[o - dist];
+            }
+        }
+    }
+    *dn = o;
+    return n;
+}
+
 /* ---- fixes --------------------------------------------------------------------------------------------------------- */
+
+#define RUN0 0x10000u   /* an item above it: a run of (item - RUN0 + 1) literals */
 
 typedef struct vbuf { unsigned char *p; size_t n, cap; int oom; } vbuf;
 
@@ -213,8 +253,11 @@ int mslz_fixes(mslz *w, int fmt, const unsigned char *src, size_t n, const unsig
     free(chk);
     if (!same) return -1;
     *used = u;
-    vbuf items = { 0 };   /* (gap, item) pairs */
-    uint64_t nfixes = 0, gap = 0;
+    typedef struct fx { uint64_t gap; unsigned item; } fx;
+    fx *fl = NULL;
+    size_t nfl = 0, cfl = 0;
+    int oom = 0;
+    uint64_t gap = 0;
     unsigned lastflag = 0, myflag = 0;
     if (dn && pred_init(w, fmt, dec, dn)) {
         size_t p = 0, k = 0;
@@ -232,9 +275,14 @@ int mslz_fixes(mslz *w, int fmt, const unsigned char *src, size_t n, const unsig
             myflag |= match_bit(fmt, bit, m);
             bit++;
             if (item != pred_item(w, fmt)) {
-                vput(&items, gap);
-                vput(&items, item);
-                ++nfixes;
+                if (nfl == cfl) {
+                    size_t c = cfl ? cfl * 2 : 256;
+                    fx *q = realloc(fl, c * sizeof *q);
+                    if (!q) { oom = 1; break; }
+                    fl = q;
+                    cfl = c;
+                }
+                fl[nfl++] = (fx){ gap, item };
                 gap = 0;
             } else ++gap;
             if (adv > dn - k) adv = (unsigned)(dn - k);
@@ -242,7 +290,21 @@ int mslz_fixes(mslz *w, int fmt, const unsigned char *src, size_t n, const unsig
             k += adv;
         }
     }
+    /* literal fixes one after another: one run */
+    vbuf items = { 0 };
+    uint64_t nfixes = 0;
+    for (size_t i = 0; i < nfl && !oom;) {
+        size_t R = 1;
+        if (fl[i].item == 0)
+            while (i + R < nfl && fl[i + R].gap == 0 && fl[i + R].item == 0 && R < (1u << 30)) ++R;
+        vput(&items, fl[i].gap);
+        vput(&items, R > 1 ? RUN0 + R - 1 : fl[i].item);
+        ++nfixes;
+        i += R;
+    }
+    free(fl);
     vbuf out = { 0 };
+    out.oom = oom;
     vput(&out, nfixes);
     if (items.n && !out.oom) {
         if (out.n + items.n + 10 > out.cap) {
@@ -253,8 +315,9 @@ int mslz_fixes(mslz *w, int fmt, const unsigned char *src, size_t n, const unsig
         if (!out.oom) { memcpy(out.p + out.n, items.p, items.n); out.n += items.n; }
     }
     vput(&out, (lastflag ^ myflag) & 0xFF);
+    int bad = out.oom || items.oom;
     free(items.p);
-    if (out.oom || items.oom) { free(out.p); return -2; }
+    if (bad) { free(out.p); return -2; }
     *fix = out.p;
     *nfix = out.n;
     return 0;
@@ -266,10 +329,10 @@ size_t mslz_encode(mslz *w, int fmt, const unsigned char *dec, size_t dn, const 
     static const unsigned char none[2] = { 0, 0 };
     if (!fix) { fix = none; nfix = 2; }
     size_t fi = 0;
-    uint64_t nfixes, gap = UINT64_MAX, fitem = 0, endx;
+    uint64_t nfixes, gap = UINT64_MAX, fitem = 0, endx, run = 0;
     if (vget(fix, nfix, &fi, &nfixes) || nfixes > nfix) return SIZE_MAX;
     if (nfixes) {
-        if (vget(fix, nfix, &fi, &gap) || vget(fix, nfix, &fi, &fitem) || fitem > 0x10000) return SIZE_MAX;
+        if (vget(fix, nfix, &fi, &gap) || vget(fix, nfix, &fi, &fitem) || fitem > RUN0 + (1u << 30)) return SIZE_MAX;
         --nfixes;
     }
     size_t o = 0;
@@ -286,9 +349,12 @@ size_t mslz_encode(mslz *w, int fmt, const unsigned char *dec, size_t dn, const 
             }
             unsigned item;
             if (gap == 0) {
-                item = (unsigned)fitem;
-                if (nfixes) {
-                    if (vget(fix, nfix, &fi, &gap) || vget(fix, nfix, &fi, &fitem) || fitem > 0x10000) return SIZE_MAX;
+                if (fitem > RUN0 && run == 0) run = fitem - RUN0 + 1;   /* a run of literals */
+                item = run ? 0 : (unsigned)fitem;
+                if (run && --run) {
+                    /* (more of the run to come) */
+                } else if (nfixes) {
+                    if (vget(fix, nfix, &fi, &gap) || vget(fix, nfix, &fi, &fitem) || fitem > RUN0 + (1u << 30)) return SIZE_MAX;
                     --nfixes;
                 } else gap = UINT64_MAX;
             } else {

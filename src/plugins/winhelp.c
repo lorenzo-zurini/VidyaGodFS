@@ -1,0 +1,392 @@
+/* winhelp.c - the WINHELP format plugin, version 1 (vgplugin.h): Windows Help files (.HLP, WinHelp 3.0, 3.1 and 4),
+ * their internal file system decoded to its internal files, the LZ77-compressed ones (|TOPIC, |Phrases) decoded. It
+ * reads no side inputs.
+ *
+ * THE FORMAT (as Pete Davis's and Manfred Winterhoff's descriptions of the Help file format give it). A 16-byte header:
+ * the magic 0x00035F3F, the directory's offset, the first free block's (or -1) and the file's size (all 32-bit
+ * little-endian). Every internal file, the directory too, is a 9-byte FILEHEADER (its reserved space, the header
+ * included; its used bytes; a flags byte) and its bytes, then unused space up to the reserved size. The directory is a
+ * B+ tree ("z4": 0x293B, flags, a page size, the structure, the root page, the number of pages and levels and entries,
+ * 38 bytes, then the pages): its leaf pages (an unused count, an entry count, the previous and the next leaf) hold each
+ * file's name (NUL-terminated: "|SYSTEM", "|TOPIC", "|Phrases", "|bm0", ...) and the offset of its FILEHEADER; its index
+ * pages lead to the first leaf. Bytes no file reserves (freed blocks) lie between them.
+ *
+ * COMPRESSION. |SYSTEM's header (0x036C, minor, major, a date, flags) says whether the help compiler compressed it: minor
+ * above 16 and flags 4 (blocks of 4096 bytes) or 8 (2048). Then |TOPIC is blocks of that size (the last one shorter),
+ * each a 12-byte header (the last and first topic links and the last topic header, as decoded positions) and an LZ77
+ * stream to the block's end (mslz.h: MSLZ_HELP; the stream states no decoded size: it is all the block's bytes, padding
+ * included), and |Phrases (minor above 16) is its phrase count, 0x0100, the phrases' decoded size, the count + 1
+ * offsets (16-bit), then one LZ77 stream of that size. Other internal files are kept as they are (bitmaps, |FONT, the
+ * keyword trees: images and indexes, plain under the 12-18 line).
+ *
+ * CONTENT: every internal file's bytes in the container's order, |TOPIC as its blocks' headers and decoded streams,
+ * |Phrases as its header, offsets and decoded phrases. MEMBERS: each directory name (VG_IN_CONTENT), "|" kept: "|TOPIC",
+ * "|bm12". Listing decodes |TOPIC's blocks to learn their sizes (no header states them; a block decodes in microseconds).
+ *
+ * RECORD LAYOUT WINHELP/1 (segrec.h: blobs, table, head, trailer magic "VGWHLP01"; no head). Segments in the container's
+ * order: SR_RAW (the file header, every FILEHEADER, the directory whole, unused space, free blocks, a byte after a
+ * block's last item); SR_STORED (an internal file's bytes, a |TOPIC block's header, |Phrases' header and offsets);
+ * K_HELP (3): an LZ77 stream made again by mslz_encode from its decoded bytes and its fixes (the segment's record bytes:
+ * mslz.h; the help compiler's parse is not LZSS.C's, so most streams carry some), arg 0; SR_KEEP: a stream whose fixes
+ * would be no smaller than it, kept. A |TOPIC with a block that does not decode (a cut item, a match before the start)
+ * is kept whole as SR_STORED, its member the bytes as they are.
+ *
+ * Bounds: at most VG_MAX_MEMBERS files, a directory of at most 64 MiB, an LZ77 stream's decoded bytes at most 16 times
+ * its block size (|TOPIC) or SR_MAX_SEG (|Phrases). Recognised: the magic, the size equal to the file's, a directory
+ * whose B+ tree magic reads.
+ */
+#include "mslz.h"
+#include "segrec.h"
+#include "vgplugin.h"
+
+#include <stdlib.h>
+#include <string.h>
+
+enum { K_HELP = SR_CODED };
+enum { P_RAW = 0, P_STORED = 1, P_HELP = 2 };
+
+typedef struct wpiece { uint64_t at, n, dn; uint32_t kind; } wpiece;   /* dn: content bytes (STORED n, HELP decoded) */
+typedef struct wfile { uint64_t at, reserved, used; size_t name_at, name_n; } wfile;
+typedef struct wparse {
+    wpiece *p;
+    size_t np, capp;
+    wfile *f;
+    size_t nf;
+    unsigned char *names;
+    uint64_t *member_at;        /* each file's place in the content (file order), and its size */
+    uint64_t *member_n;
+    int oom;
+} wparse;
+
+static uint16_t le16(const unsigned char *p) { return (uint16_t)(p[0] | p[1] << 8); }
+static uint32_t le32(const unsigned char *p) { return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24; }
+
+static void wp_free(wparse *P)
+{
+    free(P->p); free(P->f); free(P->names); free(P->member_at); free(P->member_n);
+    memset(P, 0, sizeof *P);
+}
+
+static void piece(wparse *P, uint64_t at, uint64_t n, uint64_t dn, uint32_t kind)
+{
+    if (!n || P->oom) return;
+    if (P->np == P->capp) {
+        size_t c = P->capp ? P->capp * 2 : 64;
+        wpiece *q = realloc(P->p, c * sizeof *q);
+        if (!q) { P->oom = 1; return; }
+        P->p = q;
+        P->capp = c;
+    }
+    P->p[P->np++] = (wpiece){ at, n, dn, kind };
+}
+
+static int by_at(const void *a, const void *b)
+{
+    const wfile *x = a, *y = b;
+    return x->at < y->at ? -1 : x->at > y->at ? 1 : 0;
+}
+
+#define DIR_MAX (64u << 20)
+#define HELP_RATIO 16u
+
+/* the directory's files; VG_OK or VG_ERR with err set */
+static int read_dir(const vg_reader *c, uint64_t dir_at, wparse *P, uint64_t *dir_res, char *err, size_t errlen)
+{
+    unsigned char fh[9 + 38];
+    if (dir_at > c->size || c->size - dir_at < sizeof fh || sr_rd(c, dir_at, fh, sizeof fh) != VG_OK) { sr_seterr(err, errlen, "winhelp: the directory does not read"); return VG_ERR; }
+    uint64_t res = le32(fh), used = le32(fh + 4);
+    const unsigned char *b = fh + 9;
+    unsigned psize = le16(b + 4), root = le16(b + 26), npages = le16(b + 30), nlev = le16(b + 32);
+    uint32_t nent = le32(b + 34);
+    if (le16(b) != 0x293B || res < 9 + used || res > c->size - dir_at || used > DIR_MAX || used < 38 || psize < 16 ||
+        nlev < 1 || nlev > 16 || root >= npages || (uint64_t)npages * psize > used - 38 || nent > VG_MAX_MEMBERS) {
+        sr_seterr(err, errlen, "winhelp: the directory's B+ tree header does not read");
+        return VG_ERR;
+    }
+    *dir_res = res;
+    unsigned char *d = malloc((size_t)used);
+    if (!d) { sr_seterr(err, errlen, "winhelp: out of memory"); return VG_ERR; }
+    int rc = VG_ERR;
+    if (sr_rd(c, dir_at + 9, d, (size_t)used) != VG_OK) { sr_seterr(err, errlen, "winhelp: the directory does not read"); goto done; }
+    const unsigned char *pages = d + 38;
+    /* down to the first leaf */
+    unsigned pg = root;
+    for (unsigned l = 1; l < nlev; ++l) {
+        const unsigned char *q = pages + (size_t)pg * psize;
+        int16_t first = (int16_t)le16(q + 4);
+        if (first < 0 || (unsigned)first >= npages) { sr_seterr(err, errlen, "winhelp: an index page leads nowhere"); goto done; }
+        pg = (unsigned)first;
+    }
+    P->f = calloc(nent ? nent : 1, sizeof *P->f);
+    P->names = malloc((size_t)used);
+    if (!P->f || !P->names) { sr_seterr(err, errlen, "winhelp: out of memory"); goto done; }
+    size_t names_n = 0;
+    for (unsigned seen = 0; seen < npages; ++seen) {
+        const unsigned char *q = pages + (size_t)pg * psize;
+        unsigned cnt = le16(q + 2);
+        int16_t next = (int16_t)le16(q + 6);
+        size_t p = 8;
+        for (unsigned i = 0; i < cnt; ++i) {
+            size_t e = p;
+            while (e < psize && q[e]) ++e;
+            if (e + 5 > psize || e == p || P->nf >= nent) { sr_seterr(err, errlen, "winhelp: a directory entry does not read"); goto done; }
+            memcpy(P->names + names_n, q + p, e - p);
+            P->f[P->nf].name_at = names_n;
+            P->f[P->nf].name_n = e - p;
+            P->f[P->nf].at = le32(q + e + 1);
+            names_n += e - p;
+            P->nf++;
+            p = e + 5;
+        }
+        if (next < 0) break;
+        if ((unsigned)next >= npages) { sr_seterr(err, errlen, "winhelp: a leaf page leads nowhere"); goto done; }
+        pg = (unsigned)next;
+    }
+    if (P->nf != nent) { sr_seterr(err, errlen, "winhelp: the directory holds %zu files, its header says %u", P->nf, (unsigned)nent); goto done; }
+    rc = VG_OK;
+done:
+    free(d);
+    return rc;
+}
+
+static const wfile *find_file(const wparse *P, const char *name)
+{
+    size_t L = strlen(name);
+    for (size_t i = 0; i < P->nf; ++i)
+        if (P->f[i].name_n == L && memcmp(P->names + P->f[i].name_at, name, L) == 0) return &P->f[i];
+    return NULL;
+}
+
+/* |TOPIC's blocks as pieces (0), or 1 when one does not decode (the caller keeps the file as it is); -1 out of memory */
+static int topic_pieces(const vg_reader *c, wparse *P, uint64_t at, uint64_t used, unsigned bsize)
+{
+    unsigned char *blk = malloc(bsize), *out = malloc((size_t)bsize * HELP_RATIO);
+    if (!blk || !out) { free(blk); free(out); return -1; }
+    size_t np0 = P->np;
+    int rc = 0;
+    for (uint64_t o = 0; o < used && !rc; o += bsize) {
+        size_t n = used - o < bsize ? (size_t)(used - o) : bsize, dn = 0;
+        if (n <= 12 || sr_rd(c, at + o, blk, n) != VG_OK) { rc = 1; break; }
+        if (mslz_decode_all(MSLZ_HELP, blk + 12, n - 12, out, (size_t)bsize * HELP_RATIO, &dn) == SIZE_MAX) { rc = 1; break; }
+        size_t u = mslz_decode(MSLZ_HELP, blk + 12, n - 12, out, dn);   /* (stops before a last flag byte with no item) */
+        piece(P, at + o, 12, 12, P_STORED);
+        piece(P, at + o + 12, u, dn, P_HELP);
+        piece(P, at + o + 12 + u, n - 12 - u, 0, P_RAW);
+    }
+    free(blk); free(out);
+    if (rc) P->np = np0;
+    return P->oom ? -1 : rc;
+}
+
+/* |Phrases' pieces (0), or 1 when it is not an LZ77 one that decodes */
+static int phrase_pieces(const vg_reader *c, wparse *P, uint64_t at, uint64_t used)
+{
+    unsigned char h[8];
+    if (used < 8 || sr_rd(c, at, h, 8) != VG_OK || le16(h + 2) != 0x0100) return 1;
+    uint64_t head = 8 + 2 * ((uint64_t)le16(h) + 1), dn = le32(h + 4);
+    if (head >= used || dn > SR_MAX_SEG || used - head > SR_MAX_SEG) return 1;
+    size_t n = (size_t)(used - head);
+    unsigned char *s = malloc(n), *out = malloc(dn ? (size_t)dn : 1);
+    size_t u = SIZE_MAX;
+    if (s && out && sr_rd(c, at + head, s, n) == VG_OK) u = mslz_decode(MSLZ_HELP, s, n, out, (size_t)dn);
+    free(s); free(out);
+    if (u == SIZE_MAX || (dn && !u)) return 1;
+    piece(P, at, head, head, P_STORED);
+    piece(P, at + head, u, dn, P_HELP);
+    piece(P, at + head + u, n - u, 0, P_RAW);
+    return P->oom ? -1 : 0;
+}
+
+static int parse(const vg_reader *c, wparse *P, char *err, size_t errlen)
+{
+    memset(P, 0, sizeof *P);
+    unsigned char h[16];
+    if (c->size < 16 || sr_rd(c, 0, h, 16) != VG_OK || le32(h) != 0x00035F3Fu || le32(h + 12) != c->size) {
+        sr_seterr(err, errlen, "winhelp: not a Windows Help file (its magic and size)");
+        return VG_ERR;
+    }
+    uint64_t dir_at = le32(h + 4), dir_res = 0;
+    if (read_dir(c, dir_at, P, &dir_res, err, errlen) != VG_OK) { wp_free(P); return VG_ERR; }
+    /* every file's header; sorted by place, none overlapping another or the directory */
+    for (size_t i = 0; i < P->nf; ++i) {
+        unsigned char fh[9];
+        wfile *f = &P->f[i];
+        if (f->at > c->size || c->size - f->at < 9 || sr_rd(c, f->at, fh, 9) != VG_OK) { sr_seterr(err, errlen, "winhelp: an internal file's header does not read"); wp_free(P); return VG_ERR; }
+        f->reserved = le32(fh);
+        f->used = le32(fh + 4);
+        if (f->reserved < 9 || f->used > f->reserved - 9 || f->reserved > c->size - f->at) { sr_seterr(err, errlen, "winhelp: an internal file does not fit its space"); wp_free(P); return VG_ERR; }
+    }
+    qsort(P->f, P->nf, sizeof *P->f, by_at);
+    /* |SYSTEM: compressed? */
+    int minor = 0, sflags = 0;
+    const wfile *sy = find_file(P, "|SYSTEM");
+    if (sy && sy->used >= 12) {
+        unsigned char s[12];
+        if (sr_rd(c, sy->at + 9, s, 12) == VG_OK && le16(s) == 0x036C) { minor = le16(s + 2); sflags = le16(s + 10); }
+    }
+    int compressed = minor > 16 && (sflags == 4 || sflags == 8);
+    unsigned bsize = sflags == 8 ? 2048 : 4096;
+    P->member_at = malloc((P->nf ? P->nf : 1) * sizeof *P->member_at);
+    P->member_n = malloc((P->nf ? P->nf : 1) * sizeof *P->member_n);
+    if (!P->member_at || !P->member_n) { sr_seterr(err, errlen, "winhelp: out of memory"); wp_free(P); return VG_ERR; }
+    uint64_t pos = 0, content = 0;
+    int dir_done = 0;
+    piece(P, 0, 16, 0, P_RAW);
+    pos = 16;
+    for (size_t i = 0; i <= P->nf; ++i) {
+        /* the directory, where it lies among the files */
+        if (!dir_done && (i == P->nf || P->f[i].at > dir_at)) {
+            if (dir_at < pos) break;
+            piece(P, pos, dir_at - pos, 0, P_RAW);
+            piece(P, dir_at, dir_res, 0, P_RAW);
+            pos = dir_at + dir_res;
+            dir_done = 1;
+        }
+        if (i == P->nf) break;
+        wfile *f = &P->f[i];
+        if (f->at < pos) {
+            /* two names of one file: the same bytes */
+            if (i && f->at == P->f[i - 1].at) { P->member_at[i] = P->member_at[i - 1]; P->member_n[i] = P->member_n[i - 1]; continue; }
+            break;
+        }
+        piece(P, pos, f->at - pos, 0, P_RAW);
+        piece(P, f->at, 9, 0, P_RAW);
+        uint64_t d = f->at + 9;
+        size_t np0 = P->np;
+        int r = 1;
+        if (compressed && f->name_n == 6 && memcmp(P->names + f->name_at, "|TOPIC", 6) == 0) r = topic_pieces(c, P, d, f->used, bsize);
+        else if (minor > 16 && f->name_n == 8 && memcmp(P->names + f->name_at, "|Phrases", 8) == 0) r = phrase_pieces(c, P, d, f->used);
+        if (r < 0) P->oom = 1;
+        if (r) piece(P, d, f->used, f->used, P_STORED);
+        uint64_t mn = 0;
+        for (size_t k = np0; k < P->np; ++k) mn += P->p[k].kind == P_RAW ? 0 : P->p[k].dn;
+        P->member_at[i] = content;
+        P->member_n[i] = mn;
+        content += mn;
+        piece(P, d + f->used, f->reserved - 9 - f->used, 0, P_RAW);
+        pos = f->at + f->reserved;
+    }
+    if (!dir_done || pos > c->size) { sr_seterr(err, errlen, "winhelp: internal files overlap"); wp_free(P); return VG_ERR; }
+    piece(P, pos, c->size - pos, 0, P_RAW);
+    if (P->oom) { sr_seterr(err, errlen, "winhelp: out of memory"); wp_free(P); return VG_ERR; }
+    return VG_OK;
+}
+
+/* ---- segments ------------------------------------------------------------------------------------------------------ */
+
+static int g_check(const sr_seg *s, char *err, size_t errlen)
+{
+    if (s->kind != K_HELP || s->arg != 0) { sr_seterr(err, errlen, "winhelp: a segment's kind or arg is not WINHELP/1's"); return VG_ERR; }
+    return VG_OK;
+}
+
+static int gen(void *state, sr_src *src, uint64_t i, const sr_seg *s, const unsigned char *content, const unsigned char *rec,
+               unsigned char *out, char *err, size_t errlen)
+{
+    (void)src; (void)i;
+    if (mslz_encode(state, MSLZ_HELP, content, (size_t)s->c_n, s->r_n ? rec : NULL, (size_t)s->r_n, out, (size_t)s->n) != s->n) {
+        sr_seterr(err, errlen, "winhelp: an LZ77 stream is not made again");
+        return VG_ERR;
+    }
+    return VG_OK;
+}
+
+static void *g_new(const unsigned char *h, size_t hn, char *err, size_t errlen)
+{
+    (void)h;
+    if (hn) { sr_seterr(err, errlen, "winhelp: the record's head does not read"); return NULL; }
+    mslz *w = mslz_new();
+    if (!w) sr_seterr(err, errlen, "winhelp: out of memory");
+    return w;
+}
+
+static void g_free(void *s) { mslz_free(s); }
+
+static const sr_plugin SP = { "winhelp", { 'V', 'G', 'W', 'H', 'L', 'P', '0', '1' }, 1, gen, g_new, g_free, g_check };
+
+static int winhelp_recognise(const vg_reader *c)
+{
+    unsigned char h[16], b[2];
+    if (c->size < 16 + 9 + 38 || sr_rd(c, 0, h, 16) != VG_OK || le32(h) != 0x00035F3Fu || le32(h + 12) != c->size) return 0;
+    uint64_t d = le32(h + 4);
+    return d <= c->size - 9 - 38 && sr_rd(c, d + 9, b, 2) == VG_OK && le16(b) == 0x293B;
+}
+
+static int winhelp_list(const vg_reader *c, vg_member_fn fn, void *user, char *err, size_t errlen)
+{
+    wparse P;
+    if (parse(c, &P, err, errlen) != VG_OK) return VG_ERR;
+    sr_list *l = sr_list_new();
+    int rc = VG_ERR;
+    if (!l) { sr_seterr(err, errlen, "winhelp: out of memory"); goto done; }
+    for (size_t i = 0; i < P.nf; ++i)
+        if (sr_list_add(l, P.names + P.f[i].name_at, P.f[i].name_n, P.member_at[i], P.member_n[i], err, errlen) != VG_OK) goto done;
+    rc = sr_list_emit(l, fn, user, err, errlen);
+done:
+    sr_list_free(l);
+    wp_free(&P);
+    return rc;
+}
+
+static int winhelp_decode(const vg_reader *c, vg_writer *content, vg_writer *record, char *err, size_t errlen)
+{
+    wparse P;
+    if (parse(c, &P, err, errlen) != VG_OK) return VG_ERR;
+    int rc = VG_ERR;
+    uint64_t made = 0, fixed = 0, kept = 0;
+    unsigned char *src = NULL, *dec = NULL;
+    sr_build *b = sr_build_new(&SP, content, record, NULL, 0, err, errlen);
+    if (!b) goto done;
+    for (size_t i = 0; i < P.np; ++i) {
+        const wpiece *p = &P.p[i];
+        if (p->kind == P_RAW) { if (sr_raw(b, c, p->at, p->n, err, errlen) != VG_OK) goto done; continue; }
+        if (p->kind == P_STORED) { if (sr_stored(b, c, p->at, p->n, err, errlen) != VG_OK) goto done; continue; }
+        free(src); free(dec);
+        src = malloc((size_t)p->n);
+        dec = malloc(p->dn ? (size_t)p->dn : 1);
+        if (!src || !dec) { sr_seterr(err, errlen, "winhelp: out of memory"); goto done; }
+        if (sr_rd(c, p->at, src, (size_t)p->n) != VG_OK || mslz_decode(MSLZ_HELP, src, (size_t)p->n, dec, (size_t)p->dn) != p->n) {
+            sr_seterr(err, errlen, "winhelp: an LZ77 stream no longer decodes");
+            goto done;
+        }
+        unsigned char *fix = NULL;
+        size_t nfix = 0, used = 0;
+        int f = mslz_fixes(sr_build_state(b), MSLZ_HELP, src, (size_t)p->n, dec, (size_t)p->dn, &fix, &nfix, &used);
+        if (f == -2) { sr_seterr(err, errlen, "winhelp: out of memory"); goto done; }
+        int none = f == 0 && nfix == 2 && fix[0] == 0 && fix[1] == 0, r = 0;
+        if (f == 0 && used == p->n && nfix < p->n) {
+            r = sr_check(b, sr_build_count(b), K_HELP, 0, src, p->n, dec, p->dn, none ? NULL : fix, none ? 0 : nfix, err, errlen);
+            if (r < 0) { free(fix); goto done; }
+        }
+        if (r) {
+            if (sr_put(b, K_HELP, 0, p->n, dec, p->dn, none ? NULL : fix, none ? 0 : nfix, err, errlen) != VG_OK) { free(fix); goto done; }
+            if (none) ++made; else ++fixed;
+        } else {
+            if (sr_keep(b, src, p->n, dec, p->dn, err, errlen) != VG_OK) { free(fix); goto done; }
+            ++kept;
+        }
+        free(fix);
+    }
+    rc = sr_finish(b, c->size, err, errlen);
+    if (rc == VG_OK)
+        sr_seterr(err, errlen, "winhelp: %zu files; LZ77 streams: %llu made again, %llu with fixes, %llu kept", P.nf,
+                  (unsigned long long)made, (unsigned long long)fixed, (unsigned long long)kept);
+done:
+    free(src); free(dec);
+    sr_build_free(b);
+    wp_free(&P);
+    return rc;
+}
+
+static uint64_t winhelp_encoded_size(const vg_reader *content, const vg_reader *record, char *err, size_t errlen) { return sr_encoded_size(&SP, content, record, err, errlen); }
+static void *winhelp_encoder_open(const vg_reader *content, const vg_reader *record, char *err, size_t errlen) { return sr_enc_open(&SP, content, record, err, errlen); }
+static int winhelp_encode(void *e, uint64_t at, void *buf, size_t n, char *err, size_t errlen) { return sr_enc_read(e, at, buf, n, err, errlen); }
+static void winhelp_encoder_close(void *e) { sr_enc_close(e); }
+
+/* ---- arc-codecs2 (12-22): Windows Help files ---- */
+const vg_plugin vg_plugin_winhelp = {
+    VG_PLUGIN_ABI, "WINHELP", 1,
+    "Windows Help file (.HLP): its internal files, |TOPIC and |Phrases LZ77-decoded and made again from fixes; record WINHELP/1",
+    winhelp_recognise, winhelp_list, winhelp_decode, winhelp_encoded_size, winhelp_encoder_open, winhelp_encode, winhelp_encoder_close,
+    0, NULL, NULL, NULL, NULL   /* no side inputs */
+};

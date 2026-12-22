@@ -56,7 +56,7 @@ static void case_szdd(void)
         /* literals only: flag bytes of 0xFF */
         while (k < 20000) { s[o++] = 0xFF; for (int b = 0; b < 8 && k < 20000; ++b) s[o++] = D[k++]; }
         ptest_buf b = szdd(D, 20000, s, o, 'X');
-        CHECK(round_trip("szdd-literals", b.p, b.n, &c, &rec, 30, stats) && strcmp(stats, "szdd: kept") == 0 && rec.n > 22500);
+        CHECK(round_trip("szdd-literals", b.p, b.n, &c, &rec, 30, stats) && strcmp(stats, "szdd: made again with fixes") == 0 && rec.n < 1500);
         CHECK(c.n == 20000 && memcmp(c.p, D, 20000) == 0);
         fprintf(stderr, "  literal-only stream of %zu bytes: record %zu\n", o, rec.n);
         free(c.p); free(rec.p);
@@ -93,6 +93,29 @@ static void case_szdd(void)
         CHECK(c.n == 20000 && memcmp(c.p, D, 20000) == 0 && rec.n < 120);
         free(c.p); free(rec.p); free(b.p); free(s);
         mslz_free(w);
+    }
+    /* matches of 3 at random distances over "abab...": fixes bigger than the stream itself, so it is kept */
+    {
+        static unsigned char ab[30000];
+        unsigned char *s = malloc(40000);
+        for (size_t i = 0; i < sizeof ab; ++i) ab[i] = (unsigned char)("ab"[i & 1]);
+        size_t k = 0, o = 0, fl = 0;
+        int bit = 8;
+        while (k < sizeof ab) {
+            if (bit == 8) { fl = o++; s[fl] = 0; bit = 0; }
+            if (k < 64 || sizeof ab - k < 3) { s[fl] |= (unsigned char)(1u << bit); s[o++] = ab[k++]; }
+            else {
+                unsigned dist = 2 * (1 + (unsigned)(rnd() % 30)), place = (4080u + (unsigned)k - dist) & 4095u;
+                s[o++] = (unsigned char)place;
+                s[o++] = (unsigned char)((place >> 4 & 0xF0) | 0);
+                k += 3;
+            }
+            ++bit;
+        }
+        ptest_buf b = szdd(ab, sizeof ab, s, o, 'Y');
+        CHECK(round_trip("szdd-kept", b.p, b.n, &c, &rec, 30, stats) && strcmp(stats, "szdd: kept") == 0 && rec.n > o);
+        CHECK(c.n == sizeof ab && memcmp(c.p, ab, sizeof ab) == 0);
+        free(c.p); free(rec.p); free(b.p); free(s);
     }
     /* an empty file */
     {

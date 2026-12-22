@@ -210,6 +210,7 @@ extern const vg_plugin vg_plugin_is3ex;
 /* arc-codecs2 */
 extern const vg_plugin vg_plugin_szdd;
 extern const vg_plugin vg_plugin_isboot;
+extern const vg_plugin vg_plugin_winhelp;
 /* (end arc-codecs2) */
 /* (end archives-1221) */
 const vg_plugin *const vg_plugins[] = {
@@ -414,6 +415,7 @@ const vg_plugin *const vg_plugins[] = {
     /* arc-codecs2 */
     &vg_plugin_szdd,
     &vg_plugin_isboot,
+    &vg_plugin_winhelp,
     /* (end arc-codecs2) */
     /* (end archives-1221) */
     NULL

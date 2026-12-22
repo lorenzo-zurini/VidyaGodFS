@@ -20,8 +20,9 @@
  *
  * FIXES: what the stream does where the predictor guesses otherwise, so any stream of the layout is made again
  * whatever wrote it. Unsigned LEB128 varints: the number of fixes E; E times the items since the previous fix (the
- * items the predictor gives right) and the item: 0 a literal, else 1 + the match's 16-bit code as stored (b0 | b1 << 8;
- * a match that runs past the decoded end is cut there, as the decoders cut it); then the last flag byte XOR the
+ * items the predictor gives right) and the item: 0 a literal, 1 + the match's 16-bit code as stored (b0 | b1 << 8; a
+ * match that runs past the decoded end is cut there, as the decoders cut it), or 0x10000 + R - 1: R literals in a row
+ * (R at least 2: each one a fix, none between them); then the last flag byte XOR the
  * predictor's (bits past the stream's last item: zero as LZSS.C leaves them). No fixes at all: the two bytes 0, 0.
  *
  * Plain C, no global state, any thread; a work area of about 70 KiB per mslz. */
@@ -44,6 +45,11 @@ void mslz_free(mslz *w);
 /* The stream src[0, n) decoded to exactly dn bytes into out: the stream's bytes used (up to its last item's end), or
  * SIZE_MAX when it runs out first or a match reaches before the start (MSLZ_HELP). */
 size_t mslz_decode(int fmt, const unsigned char *src, size_t n, unsigned char *out, size_t dn);
+
+/* The stream src[0, n) decoded to its very end (the Help compiler's |TOPIC blocks state no decoded size: a block's
+ * stream is all its bytes) into out (room: cap): the decoded size in *dn and n, or SIZE_MAX when its last item is cut,
+ * a match reaches before the start or more than cap bytes come out. */
+size_t mslz_decode_all(int fmt, const unsigned char *src, size_t n, unsigned char *out, size_t cap, size_t *dn);
 
 /* The fixes of the stream src[0, n) whose decoded bytes are dec[0, dn) (malloc'd into *fix, *nfix; the stream's bytes
  * in *used). 0; -1 when src does not decode to dec; -2 out of memory. */
