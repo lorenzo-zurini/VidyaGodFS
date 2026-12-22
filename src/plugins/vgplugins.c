@@ -468,6 +468,11 @@ extern const vg_plugin vg_plugin_uesound;
 extern const vg_plugin vg_plugin_shimsdb;
 extern const vg_plugin vg_plugin_arxtea;
 extern const vg_plugin vg_plugin_mp2agsc;
+extern const vg_plugin vg_plugin_unityress;
+extern const vg_plugin vg_plugin_p3dpng;
+extern const vg_plugin vg_plugin_zlibwrap2;
+extern const vg_plugin vg_plugin_peappend3;
+extern const vg_plugin vg_plugin_jawave;
 /* (end arc-rulings) */
 /* (end archives-1221) */
 const vg_plugin *const vg_plugins[] = {
@@ -930,6 +935,11 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_shimsdb,
     &vg_plugin_arxtea,
     &vg_plugin_mp2agsc,
+    &vg_plugin_unityress,
+    &vg_plugin_p3dpng,
+    &vg_plugin_zlibwrap2,
+    &vg_plugin_peappend3,
+    &vg_plugin_jawave,
     /* (end arc-rulings) */
     /* (end archives-1221) */
     NULL

@@ -16958,7 +16958,9 @@ TEST(arc_audit_plain_audit_plugins_through_the_host) {
 // test/plugins/test_ampvtc.c, test_wholefile.c, test_unityclip.c, ...). AMPVTC 1: an Amplify Texture cache (a GUID, an
 // index, one page record of four JPEG files and four zlib planes) lists every part as a range of the container. Ruling 1,
 // a header around whole files: NWNBMU 1, BOF4BGM 1, I76GPW 1, RSDOGG 1, UNITYCLIP 1, UESOUND 1, ARXTEA 1, MP2AGSC 1 and
-// SHIMSDB 1 each list their inner files.
+// SHIMSDB 1 each list their inner files. Ruling 2: UNITYRESS 1 lists a .resS by its serialized file (side 1). Ruling 3:
+// P3DPNG 1 lists a Pure3D file's PNG. ZLIBWRAP 2: a "CWS" file whose zlib stream ends in a sync flush, made again bit for
+// bit by CodedSource (PEAPPEND 3 is covered by test/plugins/test_peappend.c's synthetic resource program).
 // ==========================================================================
 TEST(arc_rulings_whole_files_listed_through_the_host) {
     std::string Err;
@@ -17100,5 +17102,65 @@ TEST(arc_rulings_whole_files_listed_through_the_host) {
         A.push_back(0x01); A.push_back(0x70); W32(A, uint32_t(D.size())); A.insert(A.end(), D.begin(), D.end());
         std::vector<plugins::Member> Ms;
         CHECK(ListOf("SHIMSDB", 1, A, Ms) && Ms.size() == 1 && Ms[0].path == "00000030.cfb" && Ms[0].extents[0].at == 30 && Ms[0].size == 512);
+    }
+    // UNITYRESS 1: a .resS of two textures, its serialized file (format 22, "2020.2.3f1") naming them (side 1)
+    {
+        std::vector<uint8_t> Res(3000);
+        for (size_t I = 0; I < Res.size(); ++I) Res[I] = uint8_t(I * 5);
+        std::vector<uint8_t> Sa(48, 0);
+        Sa[11] = 22;
+        const std::string Ver = "2020.2.3f1";
+        Sa.insert(Sa.end(), Ver.begin(), Ver.end()); Sa.push_back(0);
+        Sa.resize(200, 0);
+        const std::string Path = "sharedassets3.assets.resS";
+        for (uint32_t K = 0; K < 2; ++K) {
+            W32(Sa, 7); Sa.insert(Sa.end(), { 't', 'e', 'x', 't', 'u', 'r', 'e', 0 });
+            W32(Sa, K ? 1000 : 0); W32(Sa, 0); W32(Sa, K ? 2000 : 1000);
+            W32(Sa, uint32_t(Path.size())); Sa.insert(Sa.end(), Path.begin(), Path.end()); Sa.resize((Sa.size() + 3) & ~size_t(3), 0);
+        }
+        const vg_plugin *P = plugins::Find("UNITYRESS", 1);
+        CHECK(P != nullptr && P->nsides == 1);
+        if (P) {
+            std::vector<plugins::Member> Ms;
+            MemByteSource Src(Res);
+            CHECK(plugins::List(*P, Src, Ms, Err, { std::make_shared<MemByteSource>(Sa) }) && Ms.size() == 2);
+            const plugins::Member *B = NxFind(Ms, "000000001000.bin");
+            CHECK(B && B->where == VG_IN_CONTAINER && B->extents.size() == 1 && B->extents[0].at == 1000 && B->size == 2000);
+        }
+    }
+    // P3DPNG 1: a Pure3D file, an image chunk named "a" holding an image data chunk with a PNG
+    {
+        std::vector<uint8_t> Png = { 0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n' };
+        Png.resize(100, 0x42);
+        std::vector<uint8_t> D;
+        W32(D, 0x19002); W32(D, uint32_t(16 + Png.size())); W32(D, uint32_t(16 + Png.size())); W32(D, uint32_t(Png.size()));
+        D.insert(D.end(), Png.begin(), Png.end());
+        std::vector<uint8_t> A;
+        W32(A, 0xFF443350); W32(A, 12); W32(A, uint32_t(12 + 14 + D.size()));
+        W32(A, 0x19001); W32(A, 14); W32(A, uint32_t(14 + D.size())); A.push_back(1); A.push_back('a');
+        A.insert(A.end(), D.begin(), D.end());
+        std::vector<plugins::Member> Ms;
+        CHECK(ListOf("P3DPNG", 1, A, Ms) && Ms.size() == 1 && Ms[0].path == "0000_a.png" && Ms[0].extents[0].at == 12 + 14 + 16 && Ms[0].size == 100);
+    }
+    // ZLIBWRAP 2: "CWS" and a zlib stream ending in a sync flush, made again bit for bit; version 1 does not take it
+    {
+        std::string Body;
+        while (Body.size() < 30000) Body += "<swf tag=\"DefineShape\" frame=\"1\"/>";
+        std::vector<uint8_t> Z(compressBound(uLong(Body.size())) + 64);
+        z_stream S{};
+        deflateInit2(&S, 9, Z_DEFLATED, 15, 8, Z_DEFAULT_STRATEGY);
+        S.next_in = reinterpret_cast<Bytef *>(Body.data()); S.avail_in = uInt(Body.size());
+        S.next_out = Z.data(); S.avail_out = uInt(Z.size());
+        deflate(&S, Z_NO_FLUSH); deflate(&S, Z_SYNC_FLUSH);
+        Z.resize(S.total_out);
+        deflateEnd(&S);
+        std::vector<uint8_t> A = { 'C', 'W', 'S', 7 };
+        W32(A, uint32_t(Body.size() + 8));
+        A.insert(A.end(), Z.begin(), Z.end());
+        const vg_plugin *Z1 = plugins::Find("ZLIBWRAP", 1);
+        vg_reader Ar = PcReader(A);
+        CHECK(Z1 && Z1->recognise(&Ar) == 0);
+        NxCoded X = NxRound("ZLIBWRAP", 2, A);
+        CHECK(X.Ok && X.Ms.size() == 1 && X.Ms[0].path == "data" && X.Ms[0].size == Body.size());
     }
 }

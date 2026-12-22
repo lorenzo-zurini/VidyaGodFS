@@ -1,0 +1,201 @@
+/* test_pools.c - the pool plugins (src/plugins/pools.c): pools indexed by another file (side input 1), listed.
+ *
+ * UNITYRESS: synthetic serialized files (format 21 with "2019.4.1f1": 32-bit offsets; format 22 with "2020.2.3f1":
+ * 64-bit) whose objects end StreamingInfos naming the .resS: every range listed once (a range named twice once), in
+ * offset order. Refused: a side that is no serialized file, two .resS paths, a range past the .resS's end, two ranges
+ * overlapping, no range. Never recognised (paired by name). Random damage to the side never crashes it.
+ * Extra arguments: "<PLUGIN> <pool> <index> ..." real pairs, each must list; the members and the bytes covered are
+ * printed. */
+#include "ptest.h"
+
+#include <fcntl.h>
+#include <unistd.h>
+
+extern const vg_plugin vg_plugin_unityress, vg_plugin_jawave;
+
+static void w32(unsigned char *p, uint32_t v) { p[0] = (unsigned char)v; p[1] = (unsigned char)(v >> 8); p[2] = (unsigned char)(v >> 16); p[3] = (unsigned char)(v >> 24); }
+static void wbe(unsigned char *p, uint32_t v) { p[0] = (unsigned char)(v >> 24); p[1] = (unsigned char)(v >> 16); p[2] = (unsigned char)(v >> 8); p[3] = (unsigned char)v; }
+
+typedef struct mem { char path[64]; uint64_t size, at; } mem;
+typedef struct lst { mem m[64]; size_t n; } lst;
+static int on_member(void *u, const vg_member *m)
+{
+    lst *L = u;
+    if (m->kind != VG_FILE || L->n >= 64) return VG_OK;
+    mem *x = &L->m[L->n++];
+    snprintf(x->path, sizeof x->path, "%s", m->path);
+    x->size = m->size; x->at = m->nextents ? m->extents[0].at : 0;
+    return VG_OK;
+}
+static int list2(const vg_plugin *P, const unsigned char *c, size_t cn, const unsigned char *s, size_t sn, lst *L, char *err)
+{
+    ptest_mem m1, m2;
+    vg_reader r = ptest_reader(&m1, c, cn), sd[1] = { ptest_reader(&m2, s, sn) };
+    memset(L, 0, sizeof *L);
+    err[0] = 0;
+    return P->list_sides(&r, sd, on_member, L, err, 256);
+}
+
+static unsigned char RS[4096], SA[8192], X[8192];
+
+/* a serialized file: its header (format f), the version, then objects ending StreamingInfos (offset, size) on path */
+static size_t assets(unsigned char *p, uint32_t f, const char *ver, int wide, const uint64_t *off, const uint32_t *sz, int n, const char *path)
+{
+    memset(p, 0, 8192);
+    wbe(p + 8, f);
+    size_t q = f >= 22 ? 48 : 20;
+    memcpy(p + q, ver, strlen(ver) + 1);
+    q += 200;
+    for (int i = 0; i < n; ++i) {
+        w32(p + q, 7); memcpy(p + q + 4, "texture", 7); q += 12;    /* (an object's name and fields) */
+        w32(p + q, 0x40 + i); q += 4;
+        if (wide) { w32(p + q, (uint32_t)off[i]); w32(p + q + 4, (uint32_t)(off[i] >> 32)); q += 8; }
+        else { w32(p + q, (uint32_t)off[i]); q += 4; }
+        w32(p + q, sz[i]); q += 4;
+        size_t k = strlen(path);
+        w32(p + q, (uint32_t)k); memcpy(p + q + 4, path, k); q += 4 + ((k + 3) & ~(size_t)3);
+    }
+    return q + 64;
+}
+
+static void t_unityress(void)
+{
+    const vg_plugin *P = &vg_plugin_unityress;
+    lst L;
+    char err[256];
+    for (size_t i = 0; i < sizeof RS; ++i) RS[i] = (unsigned char)(i * 7);
+    const uint64_t off[4] = { 0, 1040, 2000, 1040 };
+    const uint32_t sz[4] = { 1000, 900, 2000, 900 };        /* (the fourth names the second's data again) */
+    ptest_mem m;
+    vg_reader r = ptest_reader(&m, RS, 4000);
+    CHECK(P->recognise(&r) == 0 && P->nsides == 1);
+    for (int wide = 0; wide < 2; ++wide) {
+        size_t n = assets(SA, wide ? 22 : 21, wide ? "2020.2.3f1" : "2019.4.1f1", wide, off, sz, 4, "sharedassets3.assets.resS");
+        CHECK(list2(P, RS, 4000, SA, n, &L, err) == VG_OK && L.n == 3);
+        CHECK(L.n == 3 && !strcmp(L.m[0].path, "000000000000.bin") && L.m[0].at == 0 && L.m[0].size == 1000);
+        CHECK(L.n == 3 && !strcmp(L.m[1].path, "000000001040.bin") && L.m[1].at == 1040 && L.m[1].size == 900);
+        CHECK(L.n == 3 && !strcmp(L.m[2].path, "000000002000.bin") && L.m[2].size == 2000);
+        CHECK(list2(P, RS, 3999, SA, n, &L, err) == VG_ERR && strstr(err, "past the .resS"));
+    }
+    /* the width follows the version: a 2019 file read as 2020 would see other offsets */
+    size_t n = assets(SA, 21, "2019.4.1f1", 0, off, sz, 3, "archive:/CAB-0123/CAB-0123.resS");
+    CHECK(list2(P, RS, 4000, SA, n, &L, err) == VG_OK && L.n == 3);
+    memcpy(X, SA, n); memcpy(X + 20, "2020", 4);
+    CHECK(list2(P, RS, 4000, X, n, &L, err) == VG_ERR || L.n != 3 || L.m[1].at != 1040);
+    /* overlapping */
+    const uint64_t o2[2] = { 0, 500 };
+    const uint32_t s2[2] = { 1000, 100 };
+    n = assets(SA, 21, "2019.4.1f1", 0, o2, s2, 2, "a.assets.resS");
+    CHECK(list2(P, RS, 4000, SA, n, &L, err) == VG_ERR && strstr(err, "overlap"));
+    /* two paths */
+    n = assets(SA, 21, "2019.4.1f1", 0, off, sz, 2, "a.assets.resS");
+    size_t n2 = assets(X, 21, "2019.4.1f1", 0, off + 2, sz + 2, 1, "b.assets.resS");
+    memcpy(SA + n - 64, X + 220, n2 - 220 - 64);
+    CHECK(list2(P, RS, 4000, SA, n + n2 - 220 - 64, &L, err) == VG_ERR && strstr(err, "two .resS paths"));
+    /* no range; not a serialized file */
+    n = assets(SA, 21, "2019.4.1f1", 0, off, sz, 0, "a.assets.resS");
+    CHECK(list2(P, RS, 4000, SA, n, &L, err) == VG_ERR && strstr(err, "names no data"));
+    n = assets(SA, 7, "2019.4.1f1", 0, off, sz, 2, "a.assets.resS");
+    CHECK(list2(P, RS, 4000, SA, n, &L, err) == VG_ERR && strstr(err, "no Unity serialized file"));
+    /* random damage to the side */
+    n = assets(SA, 22, "2020.2.3f1", 1, off, sz, 4, "sharedassets3.assets.resS");
+    uint64_t s = 0x9E3779B97F4A7C15ull;
+    int ok = 0, bad = 0;
+    for (int it = 0; it < 3000; ++it) {
+        memcpy(X, SA, n);
+        for (int j = 0; j < 1 + it % 4; ++j) { s ^= s << 13; s ^= s >> 7; s ^= s << 17; X[(s >> 8) % n] ^= (unsigned char)(1u << (s % 8)); }
+        if (list2(P, RS, 4000, X, n, &L, err) == VG_OK) ok++; else bad++;
+    }
+    fprintf(stderr, "  UNITYRESS random damage: %d listed, %d refused (no crash)\n", ok, bad);
+}
+
+/* a side holding a wave system: 64 bytes of something else, then "WSYS" with two groups: "b.aw" (waves at 0 and 96,
+ * sizes 90 and 200: 296 -> an archive of 320) and "c.aw" (one wave, 1000 bytes) */
+static size_t wsys(unsigned char *p, uint32_t second_size)
+{
+    memset(p, 0, 2048);
+    memcpy(p, "AA_<junkjunk", 12);
+    unsigned char *w = p + 64;
+    memcpy(w, "WSYS", 4); wbe(w + 4, 1024); wbe(w + 8, 0); wbe(w + 16, 0x20);
+    memcpy(w + 0x20, "WINF", 4); wbe(w + 0x24, 2); wbe(w + 0x28, 0x40); wbe(w + 0x2C, 0x200);
+    /* group b.aw at 0x40: name, 2 waves at 0x100, 0x120 */
+    memcpy(w + 0x40, "b.aw", 4); wbe(w + 0x40 + 0x70, 2); wbe(w + 0x40 + 0x74, 0x100); wbe(w + 0x40 + 0x78, 0x120);
+    w[0x101] = 0; wbe(w + 0x108, 0); wbe(w + 0x10C, 90);
+    w[0x121] = 3; wbe(w + 0x128, 96); wbe(w + 0x12C, second_size);
+    memcpy(w + 0x200, "c.aw", 4); wbe(w + 0x200 + 0x70, 1); wbe(w + 0x200 + 0x74, 0x300);
+    wbe(w + 0x308, 0); wbe(w + 0x30C, 1000);
+    return 64 + 1024;
+}
+
+static void t_jawave(void)
+{
+    const vg_plugin *P = &vg_plugin_jawave;
+    lst L;
+    char err[256];
+    ptest_mem m;
+    vg_reader r = ptest_reader(&m, RS, 320);
+    CHECK(P->recognise(&r) == 0 && P->nsides == 1);
+    size_t n = wsys(SA, 200);
+    CHECK(list2(P, RS, 320, SA, n, &L, err) == VG_OK && L.n == 2);
+    CHECK(L.n == 2 && !strcmp(L.m[0].path, "0000.adpcm4") && L.m[0].at == 0 && L.m[0].size == 90);
+    CHECK(L.n == 2 && !strcmp(L.m[1].path, "0001.pcm16") && L.m[1].at == 96 && L.m[1].size == 200);
+    CHECK(list2(P, RS, 1000, SA, n, &L, err) == VG_OK && L.n == 1 && L.m[0].size == 1000);   /* (c.aw's group) */
+    CHECK(list2(P, RS, 296 + 40, SA, n, &L, err) == VG_ERR && strstr(err, "no wave group"));   /* (32 or more after) */
+    CHECK(list2(P, RS, 290, SA, n, &L, err) == VG_ERR);                                      /* (a wave past the end) */
+    n = wsys(SA, 200); wbe(SA + 64 + 0x128, 80);                                             /* (the second overlaps the first) */
+    CHECK(list2(P, RS, 300, SA, n, &L, err) == VG_ERR && strstr(err, "overlap"));
+    memset(X, 0, 2048);
+    CHECK(list2(P, RS, 320, X, 2048, &L, err) == VG_ERR && strstr(err, "no wave system"));
+    n = wsys(SA, 200);
+    uint64_t s = 0x9E3779B97F4A7C15ull;
+    int ok = 0, bad = 0;
+    for (int it = 0; it < 3000; ++it) {
+        memcpy(X, SA, n);
+        for (int j = 0; j < 1 + it % 4; ++j) { s ^= s << 13; s ^= s >> 7; s ^= s << 17; X[64 + (s >> 8) % (n - 64)] ^= (unsigned char)(1u << (s % 8)); }
+        if (list2(P, RS, 320, X, n, &L, err) == VG_OK) ok++; else bad++;
+    }
+    fprintf(stderr, "  JAWAVE random damage: %d listed, %d refused (no crash)\n", ok, bad);
+}
+
+/* ---- real pairs ---- */
+typedef struct { int fd; } fctx;
+static int fread_at(void *ctx, uint64_t at, void *buf, size_t n)
+{
+    size_t got = 0;
+    while (got < n) { ssize_t r = pread(((fctx *)ctx)->fd, (char *)buf + got, n - got, (off_t)(at + got)); if (r <= 0) return VG_ERR; got += (size_t)r; }
+    return VG_OK;
+}
+typedef struct { size_t n; uint64_t bytes; int verbose; } tally;
+static int on_count(void *u, const vg_member *m)
+{
+    tally *t = u;
+    if (m->kind != VG_FILE) return VG_OK;
+    t->n++; t->bytes += m->size;
+    if (t->verbose) fprintf(stderr, "    %s %llu at %llu\n", m->path, (unsigned long long)m->size, m->nextents ? (unsigned long long)m->extents[0].at : 0ull);
+    return VG_OK;
+}
+
+int main(int argc, char **argv)
+{
+    if (argc > 3) {
+        const vg_plugin *P = vg_plugin_find(argv[1], 1);
+        CHECK(P != NULL);
+        for (int i = 2; P && i + 1 < argc; i += 2) {
+            fctx a = { open(argv[i], O_RDONLY) }, b = { open(argv[i + 1], O_RDONLY) };
+            CHECK(a.fd >= 0 && b.fd >= 0);
+            if (a.fd < 0 || b.fd < 0) continue;
+            vg_reader c = { &a, (uint64_t)lseek(a.fd, 0, SEEK_END), fread_at }, sd[1] = { { &b, (uint64_t)lseek(b.fd, 0, SEEK_END), fread_at } };
+            char err[256] = "";
+            tally t = { 0, 0, getenv("VERBOSE") != NULL };
+            int ok = P->list_sides(&c, sd, on_count, &t, err, sizeof err) == VG_OK;
+            CHECK(ok);
+            fprintf(stderr, "  %s: %s %zu members, %llu of %llu bytes (%.1f%%) %s\n", argv[i], ok ? "ok" : "FAILED", t.n,
+                    (unsigned long long)t.bytes, (unsigned long long)c.size, c.size ? 100.0 * (double)t.bytes / (double)c.size : 0.0, err);
+            close(a.fd); close(b.fd);
+        }
+        return PTEST_DONE();
+    }
+    t_unityress();
+    t_jawave();
+    return PTEST_DONE();
+}

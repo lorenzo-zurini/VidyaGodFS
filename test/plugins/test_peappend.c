@@ -187,6 +187,71 @@ static void case_rcprog(void)
     free(a.p); free(inner.p);
 }
 
+/* version 3 (arc-rulings): the same stub, its resource NAMED "HELPER_EXE" and (sized) its size field the inner program's
+ * size (Inno Setup's setup.e32): version 3 lists it at that size by its name, version 2 still to the section's end; not
+ * sized (32, AMD's case), version 3 lists as version 2 */
+static void case_rcprog3(int sized)
+{
+    const vg_plugin *P2 = vg_plugin_find("PEAPPEND", 2), *P3 = vg_plugin_find("PEAPPEND", 3);
+    CHECK(P2 != NULL && P3 != NULL);
+    if (!P2 || !P3) return;
+    ptest_buf inner;
+    ppe_make(&inner, 2, 900, NULL);
+    for (int k = 0; k < 3000; ++k) b_u8(&inner, (unsigned)(k * 13 + 5));   /* (the inner program's own overlay) */
+    /* the stub: .text, then .rsrc at RVA 0x2000 (raw 0x600): root -> type 10 -> id 101 -> lang 1033 -> data */
+    ptest_buf a = { 0 };
+    const size_t rsraw = 0x600, dat = 0x80, rsn = (dat + inner.n + 0x1ff) & ~(size_t)0x1ff;
+    b_u8(&a, 'M'); b_u8(&a, 'Z'); b_zeros(&a, 58); b_u32(&a, 64);
+    b_put(&a, "PE\0\0", 4);
+    b_u16(&a, 0x14c); b_u16(&a, 2); b_u32(&a, 0); b_u32(&a, 0); b_u32(&a, 0); b_u16(&a, 224); b_u16(&a, 0x102);
+    b_u16(&a, 0x10b); b_zeros(&a, 90); b_u32(&a, 16);
+    for (int i = 0; i < 16; ++i) {
+        if (i == 2) { b_u32(&a, 0x2000); b_u32(&a, 0x80); }
+        else if (i == 4) { b_u32(&a, (uint32_t)(rsraw + rsn)); b_u32(&a, 64); }
+        else { b_u32(&a, 0); b_u32(&a, 0); }
+    }
+    b_put(&a, ".text\0\0\0", 8); b_u32(&a, 0x100); b_u32(&a, 0x1000); b_u32(&a, 0x200); b_u32(&a, 0x400); b_zeros(&a, 16);
+    b_put(&a, ".rsrc\0\0\0", 8); b_u32(&a, (uint32_t)(dat + 32)); b_u32(&a, 0x2000); b_u32(&a, (uint32_t)rsn); b_u32(&a, (uint32_t)rsraw); b_zeros(&a, 16);
+    b_zeros(&a, 0x400 - a.n);
+    for (int k = 0; k < 0x200; ++k) b_u8(&a, (unsigned)"stub"[k % 4]);
+    size_t r0 = a.n;
+    /* root at 0: 1 id entry (10) -> dir at 0x18; there 1 id entry (101) -> dir at 0x30; there 1 (1033) -> data entry at 0x48 */
+    b_zeros(&a, 12); b_u16(&a, 0); b_u16(&a, 1); b_u32(&a, 10); b_u32(&a, 0x80000018u);
+    b_zeros(&a, 12); b_u16(&a, 1); b_u16(&a, 0); b_u32(&a, 0x80000058u); b_u32(&a, 0x80000030u);
+    b_zeros(&a, 12); b_u16(&a, 0); b_u16(&a, 1); b_u32(&a, 1033); b_u32(&a, 0x48);
+    b_u32(&a, (uint32_t)(0x2000 + dat)); b_u32(&a, sized ? (uint32_t)inner.n : 32u); b_u32(&a, 0); b_u32(&a, 0);
+    b_u16(&a, 10); for (const char *q = "HELPER_EXE"; *q; ++q) b_u16(&a, (unsigned)*q);
+    b_zeros(&a, r0 + dat - a.n);
+    b_put(&a, inner.p, inner.n);
+    b_zeros(&a, r0 + rsn - a.n);
+    b_put(&a, "SIGNATURE-BYTES-SIGNATURE-BYTES-SIGNATURE-BYTES-SIGNATURE-BYTES!", 64);
+    CHECK(ps_recognise(P, a.p, a.n) == 0 && ps_recognise(P2, a.p, a.n) == 1 && ps_recognise(P3, a.p, a.n) == 1);
+    listing l; char err[256] = "";
+    CHECK(ps_list(P2, a.p, a.n, &l, err) == VG_OK && l.n == 2 && ps_find(&l, "program.exe") && ps_find(&l, "program.exe")->size == rsn - dat);
+    ps_free_listing(&l);
+    CHECK(ps_list(P3, a.p, a.n, &l, err) == VG_OK && l.n == 2);
+    const lmember *m = ps_find(&l, sized ? "HELPER_EXE.exe" : "program.exe");
+    CHECK(m && m->at == r0 + dat && m->size == (sized ? inner.n : rsn - dat) && memcmp(a.p + m->at, inner.p, inner.n) == 0);
+    CHECK(ps_find(&l, "stub.exe") && ps_find(&l, "stub.exe")->size == r0 + dat);
+    ps_free_listing(&l);
+    if (sized) {
+        /* a size short of the program's own sections: not sized by its resource, so to the section's end */
+        size_t at = r0 + 0x48 + 4;
+        a.p[at] = 0x20; a.p[at + 1] = 0; a.p[at + 2] = 0; a.p[at + 3] = 0;
+        CHECK(ps_list(P3, a.p, a.n, &l, err) == VG_OK && ps_find(&l, "program.exe") && !ps_find(&l, "HELPER_EXE.exe"));
+        ps_free_listing(&l);
+        a.p[at] = (unsigned char)inner.n; a.p[at + 1] = (unsigned char)(inner.n >> 8); a.p[at + 2] = (unsigned char)(inner.n >> 16);
+        ps_hostile_container(P3, a.p, a.n, a.n, 150);
+    }
+    /* MZ but no PE header behind it, then no MZ at all: not this kind */
+    a.p[r0 + dat + 64] = 'Q';
+    CHECK(ps_recognise(P2, a.p, a.n) == 0 && ps_recognise(P3, a.p, a.n) == 0);
+    a.p[r0 + dat + 64] = 'P';
+    a.p[r0 + dat] = 'X';
+    CHECK(ps_recognise(P2, a.p, a.n) == 0 && ps_recognise(P3, a.p, a.n) == 0);
+    free(a.p); free(inner.p);
+}
+
 int main(int argc, char **argv)
 {
     P = vg_plugin_find("PEAPPEND", 1);
@@ -195,6 +260,8 @@ int main(int argc, char **argv)
     case_net(6, 0);
     case_net(1, 0);
     case_rcprog();
+    case_rcprog3(1);
+    case_rcprog3(0);
     case_net(2, 0);
     case_net(6, 1);
     case_ue3();
