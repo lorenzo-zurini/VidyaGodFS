@@ -4592,7 +4592,8 @@ static size_t lzfse_encode_scratch_size() {
 
 static size_t lzfse_encode_buffer_with_scratch(uint8_t *__restrict dst_buffer, 
                        size_t dst_size, const uint8_t *__restrict src_buffer,
-                       size_t src_size, void *__restrict scratch_buffer) {
+                       size_t src_size, void *__restrict scratch_buffer,
+                       uint64_t win_first, uint64_t win_step) {
   const size_t original_size = src_size;
 
   // If input is really really small, go directly to uncompressed buffer
@@ -4639,6 +4640,21 @@ static size_t lzfse_encode_buffer_with_scratch(uint8_t *__restrict dst_buffer,
     state->src = src_buffer;
     state->src_encode_i = 0;
 
+    if (win_first && win_step && src_size > win_first && src_size < 0xffffffffU) {
+      //  (lzfsex) Xcode's newer encoder, as its streams show: the input in WINDOWS, the first ending at win_first and
+      //  each next win_step further, the last at the input's end; each window is a call of the base encoder, so a
+      //  match stops 8 bytes before its window's end. No translation (the offsets stay well within 32 bits).
+      const lzfse_offset total = (lzfse_offset)src_size;
+      state->src_end = (lzfse_offset)win_first;
+      if (lzfse_encode_base(state) != LZFSE_STATUS_OK)
+        goto try_uncompressed;
+      while (state->src_end + (lzfse_offset)win_step < total) {
+        state->src_end += (lzfse_offset)win_step;
+        if (lzfse_encode_base(state) != LZFSE_STATUS_OK)
+          goto try_uncompressed;
+      }
+      state->src_end = total;
+    } else
     if (src_size >= 0xffffffffU) {
       //  lzfse only uses 32 bits for offsets internally, so if the input
       //  buffer is really huge, we need to process it in smaller chunks.
@@ -4716,7 +4732,7 @@ static size_t lzfse_encode_buffer(uint8_t *__restrict dst_buffer, size_t dst_siz
     return 0;
   ret = lzfse_encode_buffer_with_scratch(dst_buffer, 
                         dst_size, src_buffer, 
-                        src_size, scratch_buffer);
+                        src_size, scratch_buffer, 0, 0);
   if (has_malloc)
     free(scratch_buffer);
   return ret;
@@ -4745,7 +4761,16 @@ size_t lzfsex_encode(const unsigned char *src, size_t n, unsigned char *out, siz
 {
     void *scratch = malloc(lzfse_encode_scratch_size() + 1);
     if (!scratch) return SIZE_MAX;
-    size_t r = lzfse_encode_buffer_with_scratch(out, cap, src, n, scratch);
+    size_t r = lzfse_encode_buffer_with_scratch(out, cap, src, n, scratch, 0, 0);
+    free(scratch);
+    return r ? r : SIZE_MAX;
+}
+
+size_t lzfsex_encode_win(const unsigned char *src, size_t n, unsigned char *out, size_t cap, uint64_t first, uint64_t step)
+{
+    void *scratch = malloc(lzfse_encode_scratch_size() + 1);
+    if (!scratch) return SIZE_MAX;
+    size_t r = lzfse_encode_buffer_with_scratch(out, cap, src, n, scratch, first, step);
     free(scratch);
     return r ? r : SIZE_MAX;
 }

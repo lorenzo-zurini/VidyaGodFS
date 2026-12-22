@@ -424,6 +424,7 @@ extern const vg_plugin vg_plugin_icodfin;
 /* arc-re6 */
 extern const vg_plugin vg_plugin_dk2tex;
 extern const vg_plugin vg_plugin_mtadiff;
+extern const vg_plugin vg_plugin_assetcar2;
 /* (end arc-re6) */
 /* (end archives-1221) */
 const vg_plugin *const vg_plugins[] = {
@@ -842,6 +843,7 @@ const vg_plugin *const vg_plugins[] = {
     /* arc-re6 */
     &vg_plugin_dk2tex,
     &vg_plugin_mtadiff,
+    &vg_plugin_assetcar2,
     /* (end arc-re6) */
     /* (end archives-1221) */
     NULL
