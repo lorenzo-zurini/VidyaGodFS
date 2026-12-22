@@ -17440,3 +17440,57 @@ TEST(arc_rulings_whole_files_listed_through_the_host) {
         CHECK(X.Ok && X.Ms.size() == 1 && X.Ms[0].path == "data" && X.Ms[0].size == Body.size());
     }
 }
+
+// ==========================================================================
+// arc-rulings-b (12-23): the second versions of the pool plugins through the host (their own tests: test/plugins/
+// test_pools.c). JAWAVE 2: a Nebula port .aw listed by an "NSND" side's NWBK bank. UNITYRESS 2: a Unity 4 .resS listed by
+// its serialized file's streamed AudioClip (no path). MUSYXSAMP 2: a Skies of Arcadia .samp listed by its .info.
+// ==========================================================================
+TEST(arc_rulings_b_pools_through_the_host) {
+    std::string Err;
+    auto L32v = [](std::vector<uint8_t> &B, size_t At, uint32_t V) { for (int I = 0; I < 4; ++I) B[At + size_t(I)] = uint8_t(V >> (8 * I)); };
+    auto B32v = [](std::vector<uint8_t> &B, size_t At, uint32_t V) { for (int I = 0; I < 4; ++I) B[At + size_t(I)] = uint8_t(V >> (24 - 8 * I)); };
+    auto Sides = [&](const char *Name, uint32_t V, const std::vector<uint8_t> &C, const std::vector<uint8_t> &S, std::vector<plugins::Member> &Ms) {
+        const vg_plugin *P = plugins::Find(Name, V);
+        CHECK(P != nullptr && P->nsides == 1);
+        if (!P) return false;
+        MemByteSource Src(C);
+        return plugins::List(*P, Src, Ms, Err, { std::make_shared<MemByteSource>(S) });
+    };
+    // JAWAVE 2: "NSND", one NWBK bank of one archive: waves of 100 and 60 bytes
+    {
+        std::vector<uint8_t> S(64 + 48 + 72, 0), Aw(160, 0x21);
+        S[0] = 'N'; S[1] = 'S'; S[2] = 'N'; S[3] = 'D';
+        const size_t K = 64;
+        S[K] = 'N'; S[K + 1] = 'W'; S[K + 2] = 'B'; S[K + 3] = 'K';
+        L32v(S, K + 4, 1); L32v(S, K + 12, 1); L32v(S, K + 16, 2); L32v(S, K + 40, 2);
+        L32v(S, K + 48 + 8, 0); L32v(S, K + 48 + 12, 100); L32v(S, K + 48 + 36 + 8, 100); L32v(S, K + 48 + 36 + 12, 60);
+        std::vector<plugins::Member> Ms;
+        CHECK(Sides("JAWAVE", 2, Aw, S, Ms) && Ms.size() == 2 && NxFind(Ms, "0001.pcm16") && NxFind(Ms, "0001.pcm16")->extents[0].at == 100);
+    }
+    // UNITYRESS 2: format 9, types stripped, one class 83 object "clip_a" streaming 300 bytes from 0
+    {
+        std::vector<uint8_t> S(256 + 36, 0), R(300, 0x52);
+        B32v(S, 8, 9); B32v(S, 12, 256);
+        const std::string V = "4.0.1f2";
+        std::copy(V.begin(), V.end(), S.begin() + 20);
+        size_t Q = 28;
+        L32v(S, Q, 5); Q += 12; L32v(S, Q, 1); Q += 4;
+        L32v(S, Q, 1); L32v(S, Q + 4, 0); L32v(S, Q + 8, 36); L32v(S, Q + 12, 83); S[Q + 16] = 83; Q += 20;
+        B32v(S, 0, uint32_t(Q - 20)); B32v(S, 4, uint32_t(S.size()));
+        L32v(S, 256, 6); std::copy_n("clip_a", 6, S.begin() + 260);
+        L32v(S, 268, 2); L32v(S, 272, 20); L32v(S, 280, 2); L32v(S, 284, 300); L32v(S, 288, 0);
+        R[0] = 'R'; R[1] = 'I'; R[2] = 'F'; R[3] = 'F';
+        std::vector<plugins::Member> Ms;
+        CHECK(Sides("UNITYRESS", 2, R, S, Ms) && Ms.size() == 1 && Ms[0].path == "000000000000.wav" && Ms[0].size == 300);
+    }
+    // MUSYXSAMP 2: an .info of four sections (256, 320, 384, 448): the third a sample directory of one sound (28 samples)
+    {
+        std::vector<uint8_t> S(512, 0x11), P(16, 0x33);
+        S[0] = 0; S[1] = 0x40; S[2] = 0; S[3] = 0x50; S[4] = 0; S[5] = 0x60; S[6] = 0; S[7] = 0x70;
+        std::fill(S.begin() + 384, S.begin() + 448, 0);
+        S[384 + 1] = 5; B32v(S, 384 + 4, 0); B32v(S, 384 + 16, 28); S[384 + 32] = 0xFF; S[384 + 33] = 0xFF;
+        std::vector<plugins::Member> Ms;
+        CHECK(Sides("MUSYXSAMP", 2, P, S, Ms) && Ms.size() == 1 && Ms[0].path == "00005.dspadpcm" && Ms[0].size == 16);
+    }
+}
