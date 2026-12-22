@@ -7,12 +7,19 @@
  * Version 2 runs the same cases, and archives of folders of a branch converter (x86, ARM, SPARC) and LZMA or LZMA2, in
  * both coder orders (7-Zip writes the coder first), one of them kept; its folder entries are folders, not empty files.
  *
- * Extra arguments are real .7z files (or path:offset:size ranges) to code too (read only, with version 2).
+ * Version 4 (PPMd folders): 7-Zip's own PPMd streams (a short one byte for byte, a long one whose model's memory fills
+ * and restarts many times by its size and CRC-32, both made by 7-Zip 26.06 from the inputs below) are made again by our
+ * encoder; archives of PPMd folders, alone and after a BCJ filter, are made again from records of a few bytes; a PPMd
+ * stream our encoder does not make (a byte past its end) is kept; version 3 refuses them; damage is refused.
+ *
+ * Extra arguments are real .7z files (or path:offset:size ranges) to code too (read only, with version 2; with
+ * SEVENZIP_VERSION=3 or 4, that version).
  */
 #include "plist.h"
 #include "bcj.h"
 #include "bcj2.h"
 #include "lzmaenc.h"
+#include "rar3ppm.h"
 
 #include <zlib.h>
 
@@ -67,6 +74,7 @@ typedef struct fold {
 static void coder(ptest_buf *h, const fold *F)
 {
     if (F->coder == 0) { b_u8(h, 0x01); b_u8(h, 0x00); }
+    else if (F->coder == 3) { b_u8(h, 0x23); b_put(h, "\x03\x04\x01", 3); num(h, 5); b_put(h, F->props, 5); }   /* PPMd */
     else if (F->coder == 2) { b_u8(h, 0x21); b_u8(h, 0x21); num(h, 1); b_u8(h, F->props[0]); }
     else { b_u8(h, 0x23); b_u8(h, 3); b_u8(h, 1); b_u8(h, 1); num(h, 5); b_put(h, F->props, 5); }
 }
@@ -472,6 +480,120 @@ static void case_bcj2(const vg_plugin *P2, const vg_plugin *P3, int how)
     free(o.main_); free(o.call); free(o.jump); free(o.rc); free(in);
 }
 
+/* (version 4) words drawn from a small vocabulary, a line break now and then (the inputs 7-Zip coded below) */
+static unsigned char *ppm_text(size_t n, uint64_t seed)
+{
+    static const char *const W[] = { "the", "sims", "world", "patch", "release", "crack", "group", "date", "of", "and", "notes",
+                                     "install", "copy", "files", "over", "game", "folder", "enjoy", "support", "buy", "it" };
+    unsigned char *p = malloc(n + 16);
+    rs_ = seed;
+    size_t i = 0;
+    while (i < n) {
+        const char *w = W[rnd_() % 21];
+        while (*w && i < n) p[i++] = (unsigned char)*w++;
+        if (i < n) p[i++] = rnd_() % 11 ? ' ' : '\n';
+    }
+    return p;
+}
+
+static void pput(void *a, uint8_t c) { b_u8((ptest_buf *)a, c); }
+/* our PPMd encoder's stream of d[0, n) at order and memory; its 5 property bytes */
+static void ppmd(ptest_buf *o, unsigned char props[5], const unsigned char *d, size_t n, unsigned order, uint32_t mem)
+{
+    r3ppm *m = r3ppm_new();
+    CHECK(m && r3ppm_enc_start7z(m, order, mem, pput, o) == 0);
+    for (size_t i = 0; i < n; ++i) CHECK(r3ppm_enc_char(m, d[i]) == 0);
+    r3ppm_enc_flush(m);
+    r3ppm_free(m);
+    props[0] = (unsigned char)order;
+    for (int i = 0; i < 4; ++i) props[1 + i] = (unsigned char)(mem >> (8 * i));
+}
+
+typedef struct pget_ { const unsigned char *p; size_t n, i; } pget_;
+static int pget(void *a) { pget_ *g = a; return g->i < g->n ? g->p[g->i++] : -1; }
+
+/* (version 4) PPMd folders */
+static void case_ppmd(const vg_plugin *P3, const vg_plugin *P4)
+{
+    /* 7-Zip 26.06, -m0=PPMd:o=6:mem=16m, of ppm_text(400, 7): its packed stream */
+    static const char K1[] =
+        "006f0900cf56699f3951918f7e6e95d566a07128cd19666329e1a874a8d00de0c6565a609c529a75a7aede5021abf5580d18d2cd27381e86"
+        "482c9b6054d73fe90f87706dfa10926eac404847198d453692c414ebb8e03fa8af1530c3242d64f349c133051a0fb3f769ec76631342cc79"
+        "fde52849335f7a46e476371116e75d7c3507e38293d13645f08a1ccf46bb00a209d200";
+    unsigned char k1[147];
+    for (size_t i = 0; i < sizeof k1; ++i) { unsigned v; sscanf(K1 + 2 * i, "%2x", &v); k1[i] = (unsigned char)v; }
+    unsigned char *t1 = ppm_text(400, 7), *t2 = ppm_text(300000, 9);
+    unsigned char pr[5];
+    ptest_buf s1 = { 0 }, s2 = { 0 };
+    ppmd(&s1, pr, t1, 400, 6, 16u << 20);
+    CHECK(s1.n == sizeof k1 && memcmp(s1.p, k1, sizeof k1) == 0);
+    /* 7-Zip's -m0=PPMd:o=8:mem=64k of ppm_text(300000, 9): 50,898 bytes, CRC-32 bd75b606 (the model restarts often) */
+    ppmd(&s2, pr, t2, 300000, 8, 64u << 10);
+    CHECK(s2.n == 50898 && (uint32_t)crc32(0, s2.p, (uInt)s2.n) == 0xbd75b606u);
+    /* and our decoder reads 7-Zip's stream back */
+    {
+        r3ppm *m = r3ppm_new();
+        pget_ g = { k1, sizeof k1, 0 };
+        int ok = m && r3ppm_start7z(m, 6, 16u << 20, pget, &g) == 0;
+        for (size_t i = 0; ok && i < 400; ++i) ok = r3ppm_char(m) == t1[i];
+        CHECK(ok);
+        r3ppm_free(m);
+        unsigned char bad[sizeof k1];
+        memcpy(bad, k1, sizeof k1); bad[0] = 1;   /* the coder's first byte is always 0 */
+        m = r3ppm_new(); g.p = bad; g.i = 0;
+        CHECK(m && r3ppm_start7z(m, 6, 16u << 20, pget, &g) != 0);
+        g.i = 0; g.p = k1;
+        CHECK(r3ppm_start7z(m, 1, 16u << 20, pget, &g) != 0 && (g.i = 0, r3ppm_start7z(m, 65, 16u << 20, pget, &g) != 0));
+        r3ppm_free(m);
+    }
+    /* an archive: folder 0 PPMd (7-Zip's stream, two files), folder 1 BCJ x86 + PPMd (ours), folder 2 PPMd whose stream
+     * has a byte past its end (no encoder writes it: kept) */
+    unsigned char *x86 = malloc(60000);
+    for (size_t i = 0; i < 60000; ++i) x86[i] = (unsigned char)(ps_rnd() % 9 == 0 ? 0xE8 : "\x55\x8b\xec\x83\xc4\x50\x53\x00\xff"[ps_rnd() % 9]);
+    unsigned char *f1 = malloc(60000);
+    memcpy(f1, x86, 60000); vgbcj_buffer(VGBCJ_X86, 0, 1, f1, 60000);
+    fold F[3];
+    memset(F, 0, sizeof F);
+    F[0].coder = 3; F[0].nprops = 5; ppmd(&F[0].pack, F[0].props, t2, 300000, 8, 64u << 10); F[0].unpack = 300000; F[0].nsub = 2; F[0].sub[0] = 123456;
+    F[1].coder = 3; F[1].nprops = 5; ppmd(&F[1].pack, F[1].props, f1, 60000, 4, 1u << 20); F[1].unpack = 60000; F[1].nsub = 1; F[1].filter = VGBCJ_X86; F[1].order = 1;
+    F[2].coder = 3; F[2].nprops = 5; ppmd(&F[2].pack, F[2].props, t1, 400, 6, 16u << 20); b_u8(&F[2].pack, 0x5A); F[2].unpack = 400; F[2].nsub = 1;
+    const char *names[] = { "notes/a.txt", "notes/b.txt", "game.exe", "readme.txt" };
+    ptest_buf a, c, rec;
+    char err[256] = "";
+    for (int enc = 0; enc < 2; ++enc) {
+        make(&a, F, 3, names, 4, 0, enc);
+        CHECK(ps_recognise(P4, a.p, a.n) == 1);
+        CHECK(ps_decode(P3, a.p, a.n, &c, &rec, err) != VG_OK);   /* (version 3 does not read PPMd) */
+        free(c.p); free(rec.p);
+        if (ps_round_trip(P4, enc ? "version 4: PPMd folders, encoded header" : "version 4: PPMd folders", a.p, a.n, &c, &rec, 40)) {
+            listing L;
+            CHECK(ps_list(P4, a.p, a.n, &L, err) == VG_OK && L.n >= 4 && L.order_ok && L.parents_ok);
+            CHECK(ps_member_is(&L, "notes/a.txt", c.p, t2, 123456) && ps_member_is(&L, "notes/b.txt", c.p, t2 + 123456, 300000 - 123456));
+            CHECK(ps_member_is(&L, "game.exe", c.p, x86, 60000) && ps_member_is(&L, "readme.txt", c.p, t1, 400));
+            ps_free_listing(&L);
+            /* the record: the header, folder 2's stream (kept), a few bytes for each made folder */
+            fprintf(stderr, "  %zu bytes, content %zu, record %zu\n", a.n, c.n, rec.n);
+            CHECK(rec.n > F[2].pack.n && rec.n < F[2].pack.n + 700);
+            if (!enc) ps_hostile_record(P4, &c, &rec, a.n, rec.n, 60);
+            /* a K_PPMD segment's properties changed: the stream no longer comes out the same */
+            unsigned char *q = NULL;
+            for (size_t i = 0; i + 5 <= rec.n && !q; ++i) if (!memcmp(rec.p + i, F[0].props, 5)) q = rec.p + i;
+            CHECK(q != NULL);
+            if (q) { CHECK(enc_all(P4, &c, &rec, a.p, a.n) == 1); q[0] = 7; CHECK(enc_all(P4, &c, &rec, a.p, a.n) != 1); q[0] = F[0].props[0]; }
+            free(c.p); free(rec.p);
+        }
+        if (!enc) ps_hostile_container(P4, a.p, a.n, a.n, 40);
+        free(a.p);
+    }
+    /* damage: folder 0's stream's first byte not 0: refused */
+    make(&a, F, 3, names, 4, 0, 0);
+    a.p[32] = 1;
+    CHECK(ps_decode(P4, a.p, a.n, &c, &rec, err) != VG_OK);
+    free(c.p); free(rec.p); free(a.p);
+    for (int i = 0; i < 3; ++i) free(F[i].pack.p);
+    free(s1.p); free(s2.p); free(t1); free(t2); free(x86); free(f1);
+}
+
 static void real(const char *spec)
 {
     size_t n;
@@ -485,10 +607,12 @@ static void real(const char *spec)
 int main(int argc, char **argv)
 {
     const vg_plugin *P1 = vg_plugin_find("SEVENZIP", 1), *P2 = vg_plugin_find("SEVENZIP", 2), *P3 = vg_plugin_find("SEVENZIP", 3);
-    CHECK(P1 != NULL && P2 != NULL && P3 != NULL);
-    if (!P1 || !P2 || !P3) return PTEST_DONE();
+    const vg_plugin *P4 = vg_plugin_find("SEVENZIP", 4);
+    CHECK(P1 != NULL && P2 != NULL && P3 != NULL && P4 != NULL);
+    if (!P1 || !P2 || !P3 || !P4) return PTEST_DONE();
     CHECK(P1->nsides == 0 && P1->decode && P1->encoder_open && P2->nsides == 0 && P2->decode && P2->encoder_open);
-    P = argc > 1 ? (getenv("SEVENZIP_VERSION") && atoi(getenv("SEVENZIP_VERSION")) == 3 ? P3 : P2) : P1;
+    const int ev = getenv("SEVENZIP_VERSION") ? atoi(getenv("SEVENZIP_VERSION")) : 2;
+    P = argc > 1 ? (ev == 4 ? P4 : ev == 3 ? P3 : P2) : P1;
     for (int i = 1; i < argc; ++i) real(argv[i]);
     if (argc > 1) return PTEST_DONE();
     for (int v = 1; v <= 2; ++v) {
@@ -504,5 +628,12 @@ int main(int argc, char **argv)
     fprintf(stderr, "version 3: old headers, BCJ2\n");
     case_v3(P2, P3);
     for (int how = 0; how < 5; ++how) case_bcj2(P2, P3, how);
+    for (int v = 1; v <= 2; ++v) { P = P4; fprintf(stderr, "version 4 on version %d's archives\n", v); case_archive(v - 1); }
+    P = P4;
+    fprintf(stderr, "version 4 on version 3's\n");
+    case_v3(P2, P4);
+    case_bcj2(P2, P4, 1);
+    fprintf(stderr, "version 4: PPMd\n");
+    case_ppmd(P3, P4);
     return PTEST_DONE();
 }
