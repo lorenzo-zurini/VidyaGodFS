@@ -173,6 +173,15 @@
  *
  * Hostile input: every count, offset and size is checked against the file before anything is read past it; at most
  * VG_MAX_MEMBERS files, names of at most 4096 bytes, tables and trees of at most 64 MiB.
+ *
+ * arc-small3-d (12-22):
+ *
+ * EBPAK: Phase Distorter's asset pack (earthbound.ebpak: what its --import-rom makes from the EarthBound or Mother 2
+ *   cartridge): "EBCDATA1", the ROM's size (32-bit, 0x300000), the count N (32-bit), the ROM's SHA-256 in 64 lowercase
+ *   hex digits, then N records back to back to exactly the end, each a 32-bit ROM offset, a 32-bit size and that many
+ *   bytes: the ROM's bytes at that offset, as they are (all 114 of EarthBound's pack, 2,883,542 bytes). Members
+ *   "<ROM offset, 6 hex digits>.bin". Recognised: the magic, the hex digits, every record inside the ROM's size and the
+ *   records reaching exactly the end.
  */
 #include "arcnames.h"
 #include "vgplugin.h"
@@ -1327,3 +1336,33 @@ static int lhsad_walk(const vg_reader *c, ents *l)
 
 LISTED(lhsad, "LHSAD", "lhsad", "a Lionhead sound bank (\"LiOnHeAd\" segments: LHAudioWaveData and its sample table of 640-byte entries)", lhsad_walk,
        "Lionhead sound bank (Black & White .sad: \"LiOnHeAd\", named segments): its sounds by their paths")
+
+/* ---- arc-small3-d (12-22) ---- */
+
+/* ---- EBPAK -------------------------------------------------------------------------------------------------------- */
+
+#define EBPAK_MAX 65536u
+
+static int ebpak_walk(const vg_reader *c, ents *l)
+{
+    unsigned char h[0x50];
+    if (c->size < 0x50 || c->read(c->ctx, 0, h, 0x50) != VG_OK || memcmp(h, "EBCDATA1", 8) != 0) return 0;
+    const uint64_t rom = le32(h + 8), n = le32(h + 12);
+    if (n == 0 || n > EBPAK_MAX) return 0;
+    for (int i = 0x10; i < 0x50; ++i) if (!((h[i] >= '0' && h[i] <= '9') || (h[i] >= 'a' && h[i] <= 'f'))) return 0;
+    uint64_t pos = 0x50;
+    for (uint64_t i = 0; i < n; ++i) {
+        unsigned char e[8];
+        if (c->size - pos < 8 || c->read(c->ctx, pos, e, 8) != VG_OK) return 0;
+        const uint64_t at = le32(e), sz = le32(e + 4);
+        if (at > rom || sz > rom - at || sz > c->size - pos - 8) return 0;
+        char nm[24];
+        const int k = snprintf(nm, sizeof nm, "%06llX.bin", (unsigned long long)at);
+        if (ents_add(l, nm, (size_t)k, pos + 8, sz)) return 0;
+        pos += 8 + sz;
+    }
+    return pos == c->size;
+}
+
+LISTED(ebpak, "EBPAK", "ebpak", "a Phase Distorter asset pack (\"EBCDATA1\", the ROM's size, a count, its SHA-256 in hex, then ranges of the ROM to the end)", ebpak_walk,
+       "Phase Distorter .ebpak asset pack (EarthBound, Mother 2): the ROM ranges it holds, each by its ROM offset")

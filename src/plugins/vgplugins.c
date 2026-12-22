@@ -390,6 +390,7 @@ extern const vg_plugin vg_plugin_sawyer;
 extern const vg_plugin vg_plugin_rsdk4;
 extern const vg_plugin vg_plugin_ps3qrc2;
 extern const vg_plugin vg_plugin_ps3rco;
+extern const vg_plugin vg_plugin_ebpak;
 /* (end arc-small3-d) */
 /* (end archives-1221) */
 const vg_plugin *const vg_plugins[] = {
@@ -774,6 +775,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_rsdk4,
     &vg_plugin_ps3qrc2,
     &vg_plugin_ps3rco,
+    &vg_plugin_ebpak,
     /* (end arc-small3-d) */
     /* (end archives-1221) */
     NULL
