@@ -537,7 +537,7 @@ static void case_rzip(void)
 
 /* ---- C4SCN (arc-small3-b) ---- */
 
-static ptest_buf make_c4(int nsec, int trailing, int lie)
+static ptest_buf make_c4g(int nsec, int trailing, int lie, int gap)
 {
     ptest_buf a = { 0 };
     w32(&a, 0x742ca); w32(&a, 0x80000001u);
@@ -551,9 +551,15 @@ static ptest_buf make_c4(int nsec, int trailing, int lie)
         w32(&a, 4 + (uint32_t)k); w32(&a, (uint32_t)(12 + z.n)); wbytes(&a, "ZLIB", 4); w32(&a, (uint32_t)dn + (k == 0 && lie)); w32(&a, 0);
         wbytes(&a, z.p, z.n);
         free(z.p);
+        if (gap && k == 0) w32(&a, 0x11223344);
     }
     if (trailing) w8(&a, 0);
     return a;
+}
+
+static ptest_buf make_c4(int nsec, int trailing, int lie)
+{
+    return make_c4g(nsec, trailing, lie, 0);
 }
 
 static void case_c4(void)
@@ -587,6 +593,10 @@ static void case_c4(void)
     rd = ptest_reader(&m, d.p, d.n);
     CHECK(!P->recognise(&rd));
     free(d.p);
+    ptest_buf g = make_c4g(2, 0, 0, 1);                /* (four bytes between two sections) */
+    rd = ptest_reader(&m, g.p, g.n);
+    CHECK(!P->recognise(&rd));
+    free(g.p);
     ptest_buf e = make_c4(1, 0, 0);
     rd = ptest_reader(&m, e.p, e.n);
     CHECK(P->recognise(&rd));
