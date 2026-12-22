@@ -42,6 +42,7 @@
 #include "lzo999.h"  // (arc-codecs-b: XRDB 2 streams)
 #include "propack.h"  // (arc-codecs-b: RNC 2 streams)
 #include "relzw.h"   // (REPAK)
+#include "rlz.h"     // (arc-small5: PS3RLZ streams)
 #include "sha256.h"
 #include "idea.h"   // (MOLEBOX: test packages encrypted as MoleBox does)
 #include "md5.h"
@@ -15901,4 +15902,42 @@ TEST(arc_small3_d_formats_through_the_host) {
         NxCoded X = NxRound("MW2PACK", 2, A);
         CHECK(X.Ok && X.C.size() == 20000 && std::memcmp(X.C.data(), T.data(), 20000) == 0 && X.R.size() < 200);
     }
+}
+
+// ==========================================================================
+// arc-small5 (12-22): PS3RLZ made again through the host (its own test: test/plugins/test_ps3rlz.c)
+// ==========================================================================
+namespace {
+struct RlzFeed { rlz_pred *P; int Every; long K; };
+int RlzNext(void *U, uint64_t Pos, rlz_item *It) {
+    RlzFeed *F = static_cast<RlzFeed *>(U);
+    *It = rlz_predict_at(F->P, Pos);
+    if (F->Every && ++F->K % F->Every == 0) { It->len = 1; It->dist = 0; }
+    return 0;
+}
+} // namespace
+TEST(arc_small5_formats_through_the_host) {
+    std::string Text;
+    for (int I = 0; Text.size() < 40000; ++I) Text += "CapFont_MARU.cbf CapSound.pcm 2RLZ " + std::to_string(I % 41) + "\r\n";
+    const std::vector<uint8_t> T(Text.begin(), Text.end());
+    // ---- PS3RLZ: "2RLZ", a coded stream with Sony's encoder's choices, one with corrections, a stored one
+    std::vector<uint8_t> A = { '2', 'R', 'L', 'Z' };
+    std::vector<uint8_t> S(60000);
+    const size_t Cut[2] = { 15000, 20000 };
+    size_t At = 0;
+    for (int K = 0; K < 2; ++K) {
+        RlzFeed F{ rlz_pred_new(T.data() + At, Cut[K]), K == 1 ? 9 : 0, 0 };
+        size_t M = rlz_encode(T.data() + At, Cut[K], 6 + K, RlzNext, &F, S.data(), S.size());
+        rlz_pred_free(F.P);
+        CHECK(M < S.size());
+        A.insert(A.end(), S.begin(), S.begin() + long(M));
+        At += Cut[K];
+    }
+    A.push_back(0x80); A.push_back(0); A.push_back(0); A.push_back(0x03); A.push_back(0xE8);
+    A.insert(A.end(), T.begin() + long(At), T.begin() + long(At) + 1000);
+    A.push_back(0);
+    NxCoded X = NxRound("PS3RLZ", 1, A);
+    const plugins::Member *M = NxFind(X.Ms, "data");
+    CHECK(X.Ok && M && M->size == 36000 && X.C.size() == 36000 && std::memcmp(X.C.data(), T.data(), 36000) == 0);
+    CHECK(X.R.size() > 64 && X.R.size() < 2000);
 }
