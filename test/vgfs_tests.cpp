@@ -15529,3 +15529,84 @@ TEST(arc_small3_b_formats_through_the_host) {
         Listed("LHSAD", A, "BW/a.wav", 8 + 36, 100);
     }
 }
+
+// ==========================================================================
+// The arc-installers4 plugins through the host (their own tests: test_fatx.c, test_petite.c): a FATX partition with a
+// folder and a file is listed through plugins::List (its file a range of the image); a Petite 2 program (a block of
+// literals) is decoded and made again bit for bit by CodedSource, its member the block.
+// ==========================================================================
+TEST(arc_installers4_through_the_host) {
+    std::string Text;
+    for (int I = 0; Text.size() < 5000; ++I) Text += "Saved game slot " + std::to_string(I % 17) + "\n";
+    const std::vector<uint8_t> T(Text.begin(), Text.end());
+    auto Put32 = [](std::vector<uint8_t> &B, size_t At, uint32_t V) { for (int I = 0; I < 4; ++I) B[At + size_t(I)] = uint8_t(V >> (8 * I)); };
+    // ---- FATX: 1 MiB partition, 16 KiB clusters: root (cluster 1) holds "UDATA" (cluster 2) holding "save.dat" (3)
+    {
+        const size_t Size = 1 << 20, Cs = 16384, Ncl = (Size - 4096) / Cs, Fat = ((Ncl + 1) * 2 + 4095) / 4096 * 4096, Data = 4096 + Fat;
+        std::vector<uint8_t> F(Size, 0);
+        std::memcpy(F.data(), "FATX", 4); Put32(F, 8, 32); Put32(F, 12, 1);
+        auto Fat16 = [&](size_t Cl, unsigned V) { F[4096 + 2 * Cl] = uint8_t(V); F[4097 + 2 * Cl] = uint8_t(V >> 8); };
+        Fat16(0, 0xFFF8); Fat16(1, 0xFFFF); Fat16(2, 0xFFFF); Fat16(3, 0xFFFF);
+        auto Ent = [&](size_t At, const char *Nm, unsigned Attr, uint32_t Cl, uint32_t Sz) {
+            std::memset(F.data() + At, 0xff, 64); F[At] = uint8_t(std::strlen(Nm)); F[At + 1] = uint8_t(Attr);
+            std::memcpy(F.data() + At + 2, Nm, std::strlen(Nm)); Put32(F, At + 44, Cl); Put32(F, At + 48, Sz);
+        };
+        std::memset(F.data() + Data, 0xff, 2 * Cs);
+        Ent(Data, "UDATA", 0x10, 2, 0);
+        Ent(Data + Cs, "save.dat", 0, 3, uint32_t(T.size()));
+        std::memcpy(F.data() + Data + 2 * Cs, T.data(), T.size());
+        const vg_plugin *P = plugins::Find("FATX", 1);
+        CHECK(P != nullptr);
+        if (P) {
+            std::vector<plugins::Member> Ms;
+            std::string Err;
+            MemByteSource Src(F);
+            CHECK(plugins::List(*P, Src, Ms, Err));
+            const plugins::Member *M = NxFind(Ms, "UDATA/save.dat");
+            CHECK(M && M->size == T.size() && M->extents.size() == 1 && std::memcmp(F.data() + M->extents[0].at, T.data(), T.size()) == 0);
+            CHECK(NxFind(Ms, "UDATA") != nullptr && Ms.size() == 2);
+        }
+    }
+    // ---- PETITE: a stub with Petite 2's first-stage shape, one block of literals (bit 0 each, XOR the bytes left)
+    {
+        const size_t N = 600;
+        std::vector<uint8_t> St;
+        St.push_back(uint8_t(T[0] ^ (N & 0xff)));
+        uint32_t W = 0; int Wn = 0; size_t WAt = 0;
+        for (size_t I = 1; I < N; ++I) {
+            if (Wn == 0) { WAt = St.size(); St.insert(St.end(), 4, 0); W = 0; }
+            W <<= 1; if (++Wn == 32) { Put32(St, WAt, W); Wn = 0; }
+            St.push_back(uint8_t(T[I] ^ ((N - I) & 0xff)));
+        }
+        if (Wn) Put32(St, WAt, W << (32 - Wn));
+        while (St.size() % 4) St.push_back(0);
+        std::vector<uint8_t> F(0x400, 0);
+        F[0] = 'M'; F[1] = 'Z'; Put32(F, 60, 64);
+        F[64] = 'P'; F[65] = 'E'; F[68] = 0x4c; F[69] = 1; F[70] = 3; F[84] = 224; F[88] = 0x0b; F[89] = 1;
+        Put32(F, 88 + 16, 0x41000); Put32(F, 88 + 28, 0x10000000); Put32(F, 88 + 92, 16);
+        const char *Nm[3] = { "", ".petite", "" };
+        const uint32_t Va[3] = { 0x1000, 0x40000, 0x41000 }, Rs[3] = { 0x400, 0, 0x200 }, Rp[3] = { 0x400, 0, 0x800 };
+        for (int I = 0; I < 3; ++I) {
+            size_t At = 312 + 40 * size_t(I);
+            std::memcpy(F.data() + At, Nm[I], std::strlen(Nm[I]));
+            Put32(F, At + 8, 0x1000); Put32(F, At + 12, Va[I]); Put32(F, At + 16, Rs[I]); Put32(F, At + 20, Rp[I]);
+        }
+        std::vector<uint8_t> Data = St;
+        Data.resize(0x400, 0);
+        F.insert(F.end(), Data.begin(), Data.end());
+        std::vector<uint8_t> Stub = { 0xB8, 0x00, 0x10, 0x04, 0x10, 0x8D, 0x90, 0x00, 0x01, 0x00, 0x00, 0x8B, 0x0A, 0x85, 0xC9 };
+        const uint8_t Consts[] = { 0x81, 0xFB, 0x50, 0xC3, 0x00, 0x00, 0x73, 0x0E, 0x6A, 0x05, 0x68, 0x60, 0xC0, 0xFF, 0xFF, 0x68, 0x60,
+                                   0xFC, 0xFF, 0xFF, 0xEB, 0x0C, 0x6A, 0x08, 0x68, 0x00, 0x83, 0xFF, 0xFF, 0x68, 0x00, 0xFB, 0xFF, 0xFF,
+                                   0x6A, 0xFF, 0x33, 0xD2, 0x33, 0xC9, 0xA4, 0x30, 0x5F, 0xFF, 0x4B, 0x7E };
+        Stub.insert(Stub.end(), Consts, Consts + sizeof Consts);
+        Stub.resize(0x100, 0x90);
+        std::vector<uint8_t> Tab(40, 0);
+        Put32(Tab, 0, 0x1000); Put32(Tab, 4, uint32_t(N)); Put32(Tab, 8, 0x40000); Put32(Tab, 16, uint32_t(St.size() / 4));
+        Stub.insert(Stub.end(), Tab.begin(), Tab.end());
+        Stub.resize(0x200, 0);
+        F.insert(F.end(), Stub.begin(), Stub.end());
+        NxCoded X = NxRound("PETITE", 1, F);
+        const plugins::Member *M = NxFind(X.Ms, "rva_00040000.bin");
+        CHECK(X.Ok && M && M->size == N && std::memcmp(X.C.data() + M->extents[0].at, T.data(), N) == 0);
+    }
+}
