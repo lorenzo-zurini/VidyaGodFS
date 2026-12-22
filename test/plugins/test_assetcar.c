@@ -178,6 +178,15 @@ static void case_car(void)
     r = ptest_reader(&m, x, a.n);
     CHECK(!P->recognise(&r));
     free(x);
+    /* a catalog with no compressed rendition: nothing to decode, refused */
+    {
+        const int val1[1] = { 5 }, key1[1] = { 7 };
+        ptest_buf e = store(b, 7, order, 1, val1, key1);
+        vg_reader re = ptest_reader(&m, e.p, e.n);
+        CHECK(!P->recognise(&re) && do_list(e.p, e.n, &l, err) == VG_ERR && strstr(err, "no compressed rendition"));
+        free_listing(&l);
+        free(e.p);
+    }
     for (int i = 0; i < 8; ++i) free(b[i].b.p);
     free(a.p);
 }

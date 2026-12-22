@@ -25,6 +25,9 @@
  * length: a stream that fell back to a raw block); no record bytes. SR_KEEP: a stream neither makes (kept, its decoded
  * bytes still the content).
  *
+ * Recognised: a BOM store with a RENDITIONS tree holding one chunked LZFSE or LZVN rendition at least (a catalog with
+ * none, as Strife: Veteran Edition's, holds nothing to decode and is left as it is).
+ *
  * Bounds: at most 2^20 blocks and 2^20 renditions; a stream and its decoded bytes of at most SR_MAX_SEG each.
  */
 #include "lzfsex.h"
@@ -172,6 +175,7 @@ static int parse(const vg_reader *c, carp *P, int sizes, char *err, size_t errle
         P->p[w++] = P->p[i];
     }
     P->np = w;
+    if (!P->np) { sr_seterr(err, errlen, "assetcar: no compressed rendition (nothing to decode: the catalog stays as it is)"); goto done; }
     rc = VG_OK;
 done:
     free(ix); free(vs); free(seen);
