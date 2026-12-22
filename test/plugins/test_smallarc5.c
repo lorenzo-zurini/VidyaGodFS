@@ -347,8 +347,8 @@ static void case_c2twt(void)
 /* ---- JADEBF ---- */
 
 /* 3 files in 3 folders (ROOT, ROOT/Sub1, ROOT/Sub1/Sub2), a table of 4 entries. bad: 1 a size word not its record's,
- * 2 a next table, 3 two tables, 4 a folder's parent past the folders, 5 a folder loop, 6 a file past the end, 7 a file
- * inside the table, 8 an empty file name */
+ * 2 a next table, 3 two tables, 4 a folder's parent past the folders, 5 a folder loop, 6 a file past the end (its record
+ * and size word agreeing), 7 a file inside the table (on a word equal to its size), 8 an empty file name */
 static ptest_buf make_jbf(int bad)
 {
     enum { MAX = 4, NF = 3, ND = 3 };
@@ -364,12 +364,13 @@ static ptest_buf make_jbf(int bad)
     const uint32_t data0 = 0x44 + 176 * MAX;
     uint32_t off[NF], at = data0;
     for (int i = 0; i < NF; ++i) { off[i] = at; at += 4 + fsz[i]; }
-    for (int i = 0; i < MAX; ++i) { w32(&a, i < NF ? (bad == 7 && i == 1 ? 0x50u : off[i]) : 0); w32(&a, i < NF ? 0x71000000u + (uint32_t)i : 0); }
+    /* (bad 7: file 0 at 0x64, its own record's size word: 300, as a file's size word would be) */
+    for (int i = 0; i < MAX; ++i) { w32(&a, i < NF ? (bad == 7 && i == 0 ? 0x64u : off[i]) : 0); w32(&a, i < NF ? 0x71000000u + (uint32_t)i : 0); }
     for (int i = 0; i < MAX; ++i) {
         unsigned char nm[64];
         memset(nm, 0, sizeof nm);
         if (i < NF && !(bad == 8 && i == 2)) memcpy(nm, fname[i], strlen(fname[i]));
-        w32(&a, i < NF ? fsz[i] : 0); w32(&a, 0); w32(&a, 0xFFFFFFFFu); w32(&a, i < NF ? fdir[i] : 0); w32(&a, 0x5D8CD431u);
+        w32(&a, i < NF ? fsz[i] + (bad == 6 && i == 1 ? 100u : 0u) : 0); w32(&a, 0); w32(&a, 0xFFFFFFFFu); w32(&a, i < NF ? fdir[i] : 0); w32(&a, 0x5D8CD431u);
         wbytes(&a, nm, 64);
     }
     for (int i = 0; i < MAX; ++i) {
@@ -384,11 +385,10 @@ static ptest_buf make_jbf(int bad)
     }
     uint32_t from = 0;
     for (int i = 0; i < NF; ++i) {
-        w32(&a, fsz[i] + (bad == 1 && i == 1 ? 1u : 0u));
+        w32(&a, fsz[i] + (bad == 1 && i == 1 ? 1u : 0u) + (bad == 6 && i == 1 ? 100u : 0u));
         wbytes(&a, D + from, fsz[i]);
         from += fsz[i];
     }
-    if (bad == 6) a.n -= 10;
     return a;
 }
 
