@@ -10,8 +10,11 @@
 
 #include <zstd.h>
 
-extern const vg_plugin vg_plugin_dwarfs;
+#include "zsengine.h"
+
+extern const vg_plugin vg_plugin_dwarfs, vg_plugin_dwarfs2;
 static const vg_plugin *P = &vg_plugin_dwarfs;
+static int mk22;   /* (version 2's tests) zstd sections made by zs157 at level 22: 1 without, 2 with a checksum */
 
 /* ---- Thrift compact ---------------------------------------------------------------------------------------------- */
 static void t_varint(ptest_buf *b, uint64_t v) { while (v >= 0x80) { b_u8(b, (unsigned)(v & 0x7F) | 0x80); v >>= 7; } b_u8(b, (unsigned)v); }
@@ -165,7 +168,9 @@ static void zsection(ptest_buf *img, uint32_t num, unsigned type, const unsigned
 {
     size_t cap = ZSTD_compressBound(n);
     unsigned char *z = malloc(cap);
-    size_t zn = ZSTD_compress(z, cap, p, n, level);
+    size_t zn;
+    if (mk22) { const vgzs_cfg cfg = { 22, VGZS_LOAD, mk22 == 2 && type == 8, 0, 1, n }; zn = zs157_enc_once(&cfg, NULL, 0, p, n, z, cap); }
+    else zn = ZSTD_compress(z, cap, p, n, level);
     section(img, num, type, 2, z, zn);
     free(z);
 }
@@ -227,6 +232,45 @@ static void one(const char *label, int elf, int packed)
     free(img.p);
 }
 
+/* version 2: sections zs157 makes at level 22 (the block without a checksum, the metadata with one) keep nothing; the
+ * system's libzstd's frames are kept as version 1 keeps them */
+static void version2(void)
+{
+    const vg_plugin *P2 = &vg_plugin_dwarfs2;
+    mk22 = 2;
+    ptest_buf img = image(1, 0, 0), c, r;
+    mk22 = 0;
+    if (ps_round_trip(P2, "version 2, level 22", img.p, img.n, &c, &r, 60)) {
+        /* the index: 5 sections of 40 bytes before the 48-byte trailer; kinds 1 (block 0) and 2 (the metadata) */
+        const unsigned char *ix = r.p + r.n - 48 - 5 * 40;
+        CHECK(ix[32] == 1 && ix[40 + 32] == 0 && ix[3 * 40 + 32] == 2 && ix[4 * 40 + 32] == 0);
+        CHECK(r.n == 128 + 5 * 64 + 5 * 40 + 48);   /* the runtime, the headers, the index, the trailer: no zstd record */
+        fprintf(stderr, "  version 2, level 22: %zu bytes, record %zu\n", img.n, r.n);
+        ps_hostile_record(P2, &c, &r, img.n, r.n, 150);
+        /* a made section relabelled with the other checksum form: refused when it is read */
+        unsigned char *x = malloc(r.n);
+        memcpy(x, r.p, r.n);
+        x[r.n - 48 - 5 * 40 + 32] = 2;
+        ptest_mem cm, xm;
+        char err[256];
+        vg_reader cr = ptest_reader(&cm, c.p, c.n), xr = ptest_reader(&xm, x, r.n);
+        void *e = P2->encoder_open(&cr, &xr, err, sizeof err);
+        unsigned char *o = malloc(img.n);
+        CHECK(!e || P2->encode(e, 0, o, img.n, err, sizeof err) != VG_OK);
+        if (e) P2->encoder_close(e);
+        free(o); free(x);
+        free(c.p); free(r.p);
+    }
+    ps_later_version(P, P2, "versions 1 and 2", img.p, img.n, 1.05);
+    free(img.p);
+    ptest_buf other = image(0, 0, 0);
+    if (ps_round_trip(P2, "version 2, libzstd's frames", other.p, other.n, &c, &r, 30)) {
+        /* (tiny frames: libzstd's at levels 19 and 3 may well be level 22's too; what matters is the round trip) */
+        free(c.p); free(r.p);
+    }
+    free(other.p);
+}
+
 static void real(const char *path)
 {
     size_t n = 0;
@@ -268,6 +312,7 @@ int main(int argc, char **argv)
         CHECK(ps_recognise(P, img.p, img.n) == 0);
         free(img.p);
     }
+    version2();
     for (int i = 1; i < argc; ++i) real(argv[i]);
     return PTEST_DONE();
 }
