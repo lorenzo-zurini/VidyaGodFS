@@ -103,6 +103,19 @@
  *   digits>.bin" for the slots with data. Recognised: a table of 16 to 16384 slots (the real ones: 100 and 3584) and at
  *   least two slots with data (Interstate '76's 888-byte znbe.map, a 2-slot look-alike, is not one).
  *
+ * arc-small2-b (12-22):
+ *
+ * DUNSND: a Far Cry 2 (Dunia) sound object, as sound_<language>.dat holds them one a file: the type 021F0010, the
+ *   header's size (40), a 16-byte id, 8 zero bytes, a class word (its top byte 0x30: sound data, 0x50: streamed sound
+ *   data; 0x10 and 0x20 are descriptors, no sound) and 2, then the sound to the object's end: an Ogg Vorbis file (every
+ *   real one), else raw. Member "data.ogg" (the data starting "OggS"), else "data.raw".
+ *
+ * DUNSPK: a Far Cry 2 sound pack ("\x01KPS", every file of worlds_<language>.dat): a count N and N 32-bit ids, then
+ *   entries back to back to exactly the end, each a count K, K ids, the object's size and the object (a DUNSND object
+ *   of any class), then up to 3 bytes to the next multiple of 4 (the game leaves whatever was there: not zeros). Members
+ *   "<entry, 4 digits>.ogg" / ".raw" at the sound of each sound data object (class 0x30 or 0x50); the descriptors, ids
+ *   and headers stay in the container.
+ *
  * Hostile input: every count, offset and size is checked against the file before anything is read past it; at most
  * VG_MAX_MEMBERS files, names of at most 4096 bytes, tables and trees of at most 64 MiB.
  */
@@ -921,3 +934,63 @@ static int re2bin_walk(const vg_reader *c, ents *l)
 
 LISTED(re2bin, "RE2BIN", "re2bin", "a Resident Evil 2 PC offset-table file (32-bit offsets, the first one the table's size, ascending)", re2bin_walk,
        "Resident Evil 2 (PC) offset-table file (Common/bin: espdat, itemdata, roomcut): its LZSS-compressed entries")
+
+/* ---- arc-small2-b (12-22) ---- */
+
+/* ---- DUNSND, DUNSPK ----------------------------------------------------------------------------------------------- */
+
+/* a Dunia sound object at [at, at + n): 1 and *data (the sound's offset, 0 for a descriptor) when it is one */
+static int dun_object(const vg_reader *c, uint64_t at, uint64_t n, uint64_t *data, int *ogg)
+{
+    unsigned char h[44];
+    if (n < 40 || c->read(c->ctx, at, h, 40) != VG_OK || le32(h) != 0x10001F02u || le32(h + 4) != 40 || le32(h + 24) || le32(h + 28) ||
+        le32(h + 36) != 2) return 0;
+    unsigned cls = h[35];
+    if (h[32] || h[33] || h[34] || (cls != 0x10 && cls != 0x20 && cls != 0x30 && cls != 0x50)) return 0;
+    *data = 0;
+    *ogg = 0;
+    if (cls == 0x30 || cls == 0x50) {
+        *data = at + 40;
+        *ogg = n >= 44 && c->read(c->ctx, at + 40, h + 40, 4) == VG_OK && memcmp(h + 40, "OggS", 4) == 0;
+    }
+    return 1;
+}
+
+static int dunsnd_walk(const vg_reader *c, ents *l)
+{
+    uint64_t data;
+    int ogg;
+    if (!dun_object(c, 0, c->size, &data, &ogg) || !data) return 0;
+    return ents_add(l, ogg ? "data.ogg" : "data.raw", 8, data, c->size - data) == 0;
+}
+
+static int dunspk_walk(const vg_reader *c, ents *l)
+{
+    unsigned char h[8];
+    if (c->size < 8 || c->read(c->ctx, 0, h, 8) != VG_OK || memcmp(h, "\x01KPS", 4) != 0) return 0;
+    uint64_t n = le32(h + 4);
+    if (n > (c->size - 8) / 4) return 0;
+    uint64_t pos = 8 + 4 * n;
+    for (size_t i = 0; pos < c->size; ++i) {
+        if (c->size - pos < 4 || c->read(c->ctx, pos, h, 4) != VG_OK) return 0;
+        uint64_t k = le32(h);
+        if (k > (c->size - pos - 4) / 4 || c->size - pos - 4 - 4 * k < 4 || c->read(c->ctx, pos + 4 + 4 * k, h, 4) != VG_OK) return 0;
+        uint64_t at = pos + 8 + 4 * k, sz = le32(h), data;
+        int ogg;
+        if (sz > c->size - at || !dun_object(c, at, sz, &data, &ogg)) return 0;
+        if (data) {
+            char nm[24];
+            int m = snprintf(nm, sizeof nm, "%04zu.%s", i, ogg ? "ogg" : "raw");
+            if (ents_add(l, nm, (size_t)m, data, at + sz - data)) return 0;
+        }
+        pos = at + sz;
+        pos += (4 - pos % 4) % 4;   /* (the next entry at a multiple of 4) */
+        if (pos > c->size) return 0;
+    }
+    return pos == c->size;
+}
+
+LISTED(dunsnd, "DUNSND", "dunsnd", "a Far Cry 2 sound object (021F0010, a 40-byte header of a sound data class, then the sound)", dunsnd_walk,
+       "Far Cry 2 (Dunia) sound object: a 40-byte header, then the sound (an Ogg Vorbis file)")
+LISTED(dunspk, "DUNSPK", "dunspk", "a Far Cry 2 sound pack (\"\\x01KPS\", ids, then sized sound objects to the end)", dunspk_walk,
+       "Far Cry 2 (Dunia) sound pack (\"\\x01KPS\"): its sound objects' Ogg Vorbis files")

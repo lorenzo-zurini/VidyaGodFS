@@ -264,6 +264,10 @@ extern const vg_plugin vg_plugin_re2bin;
 extern const vg_plugin vg_plugin_zfs;
 extern const vg_plugin vg_plugin_dunia;
 /* (end arc-small2) */
+/* arc-small2-b */
+extern const vg_plugin vg_plugin_dunsnd;
+extern const vg_plugin vg_plugin_dunspk;
+/* (end arc-small2-b) */
 /* (end archives-1221) */
 const vg_plugin *const vg_plugins[] = {
     &vg_plugin_afs,
@@ -521,6 +525,10 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_zfs,
     &vg_plugin_dunia,
     /* (end arc-small2) */
+    /* arc-small2-b */
+    &vg_plugin_dunsnd,
+    &vg_plugin_dunspk,
+    /* (end arc-small2-b) */
     /* (end archives-1221) */
     NULL
 };
