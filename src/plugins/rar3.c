@@ -493,6 +493,7 @@ struct r3_dec {
     int last_item_lit;
     uint8_t last_lit;
     uint8_t *rec; size_t nrec, crec;
+    uint8_t *rec2; size_t nrec2, crec2;
 };
 
 const r3_stats *r3_stats_of(const r3_dec *d) { return &d->st; }
@@ -522,7 +523,7 @@ void r3_free(r3_dec *d)
 {
     if (!d) return;
     free(d->win); free(d->fbuf); free(d->ftmp); free(d->fi);
-    free(d->kept.p); free(d->runs); free(d->xl); free(d->uf); free(d->rec);
+    free(d->kept.p); free(d->runs); free(d->xl); free(d->uf); free(d->rec); free(d->rec2);
     if (d->ppm) r3ppm_free(d->ppm);
     free(d);
 }
@@ -893,7 +894,7 @@ static int unit_end(r3_dec *d, uint64_t in_end, uint64_t out_end, int ppm_next, 
     d->st.run_bytes += d->nruns;
     d->st.rec_bytes += k;
     d->st.xlits += d->nxl;
-    r3_unit u = { R3_UNIT_LZ, d->u_in_at, in_end - d->u_in_at, d->us.out, out_end - d->us.out, d->rec, d->nrec };
+    r3_unit u = { R3_UNIT_LZ, d->u_in_at, in_end - d->u_in_at, d->us.out, out_end - d->us.out, d->rec, d->nrec, NULL, 0 };
     if (d->sink->unit && d->sink->unit(d->sink->ctx, &u)) { seterr(err, errlen, "rar3: the unit does not write"); return -1; }
     return 0;
 }
@@ -1214,7 +1215,7 @@ static int r3_ppm_unit(r3_dec *d, bitr *b, int *eof, char *err, size_t errlen)
     if (r3ppm_start(d->ppm, flags, ppm_getc, b, &d->esc, &maxmb)) { seterr(err, errlen, "rar3: a PPM block's header does not read"); return -1; }
     d->st.ppm_blocks++;
     /* the record (a block that starts a model) */
-    int rec = d->record && (flags & 0x20);
+    int rec = d->record;   /* (a block that goes on with the model too: its record needs the blocks before it) */
     uint64_t plain = 0, nev = 0;
     uint8_t *evs = NULL;
     if (rec) {
@@ -1277,8 +1278,8 @@ static int r3_ppm_unit(r3_dec *d, bitr *b, int *eof, char *err, size_t errlen)
     uint64_t in1 = br_pos(b) >> 3;
     d->st.ppm_bytes += in1 - in0;
     if (d->record) {
-        const uint8_t *R = NULL;
-        size_t rn = 0;
+        const uint8_t *R = NULL, *R2 = NULL;
+        size_t rn = 0, rn2 = 0;
         if (rec && in1 - in0 >= 4 + 1) {
             /* the head before the events, the tail after them */
             size_t evn = d->nrec;
@@ -1300,11 +1301,57 @@ static int r3_ppm_unit(r3_dec *d, bitr *b, int *eof, char *err, size_t errlen)
             memcpy(d->rec + d->nrec, b->buf + b->at - 4, 4);
             d->nrec += 4;
             R = d->rec; rn = d->nrec;
+            /* layout 2: the same with the filter TRANSFORMS inside the block's output (the window's bytes made from the
+             * content's) and PATCHES (the window's bytes as they are, where another filter's block overlaps the output) */
+            if (flush(d, 0, err, errlen)) goto oom;
+            uint64_t c0 = out0 + d->file_start, c1 = d->pos;
+            size_t nt = 0, np = 0;
+            int ok2 = c1 - c0 + 0x1000 < d->wsize;
+            uint8_t *isx = calloc(d->nuf ? d->nuf : 1, 1);   /* 1: a transform, 2: a patch */
+            if (!isx) goto oom;
+            for (size_t k = 0; k < d->nuf; ++k) {
+                const finst *f = &d->uf[k];
+                if (f->start + f->len <= c0 || f->start >= c1) continue;
+                int tr = f->start >= c0 && f->start + f->len <= c1 && f->invertible && f->start + f->len <= d->flushed;
+                for (size_t j = 0; j < d->nuf && tr; ++j)
+                    if (j != k && d->uf[j].start < f->start + f->len && f->start < d->uf[j].start + d->uf[j].len &&
+                        (d->uf[j].start != f->start || d->uf[j].len != f->len)) tr = 0;
+                isx[k] = tr ? 1 : 2;
+            }
+            for (size_t k = 0; k < d->nuf; ++k)   /* an instance on the block of one that is a patch is one too */
+                for (size_t j = 0; j < d->nuf; ++j)
+                    if (isx[k] == 1 && isx[j] == 2 && d->uf[j].start == d->uf[k].start && d->uf[j].len == d->uf[k].len) isx[k] = 2;
+            for (size_t k = 0; k < d->nuf; ++k) { nt += isx[k] == 1; np += isx[k] == 2; }
+            d->nrec2 = 0;
+            if (ok2 && !grow(&d->rec2, &d->crec2, rn + 32 + 50 * nt + 20 * np + (size_t)(np ? c1 - c0 : 0))) {
+                memcpy(d->rec2, d->rec, 6);
+                d->rec2[2] = 2;
+                d->nrec2 = 6;
+                put_v(&d->rec2, &d->nrec2, &d->crec2, nt);
+                for (size_t k = 0; k < d->nuf; ++k) {
+                    const finst *f = &d->uf[k];
+                    if (isx[k] != 1) continue;
+                    put_v(&d->rec2, &d->nrec2, &d->crec2, (uint64_t)f->kind); put_v(&d->rec2, &d->nrec2, &d->crec2, f->start - c0);
+                    put_v(&d->rec2, &d->nrec2, &d->crec2, f->len); put_v(&d->rec2, &d->nrec2, &d->crec2, f->p0); put_v(&d->rec2, &d->nrec2, &d->crec2, f->p1);
+                }
+                put_v(&d->rec2, &d->nrec2, &d->crec2, np);
+                for (size_t k = 0; k < d->nuf; ++k) {
+                    const finst *f = &d->uf[k];
+                    if (isx[k] != 2) continue;
+                    uint64_t a0 = f->start > c0 ? f->start : c0, a1 = f->start + f->len < c1 ? f->start + f->len : c1;
+                    put_v(&d->rec2, &d->nrec2, &d->crec2, a0 - c0); put_v(&d->rec2, &d->nrec2, &d->crec2, a1 - a0);
+                    for (uint64_t x = a0; x < a1; ++x) d->rec2[d->nrec2++] = d->win[x & d->wmask];
+                }
+                memcpy(d->rec2 + d->nrec2, d->rec + 6, rn - 6);
+                d->nrec2 += rn - 6;
+                R2 = d->rec2; rn2 = d->nrec2;
+            }
+            free(isx);
         }
 skip:
         free(evs);
         evs = NULL;
-        r3_unit u = { R3_UNIT_PPM, in0, in1 - in0, out0, d->pos - d->file_start - out0, R, rn };
+        r3_unit u = { R3_UNIT_PPM, in0, in1 - in0, out0, d->pos - d->file_start - out0, R, rn, R2, rn2 };
         if (d->sink->unit && d->sink->unit(d->sink->ctx, &u)) { seterr(err, errlen, "rar3: the unit does not write"); return -1; }
         snap s;
         snap_now(d, &s, b);
@@ -1328,21 +1375,63 @@ static void pb_putc(void *ctx, uint8_t c)
 }
 
 static int get_v(const uint8_t *p, size_t n, size_t *i, uint64_t *v);
+typedef struct gtr { uint8_t kind; uint64_t off, len; uint32_t p0, p1; } gtr;
 
 int r3_build_ppm(const uint8_t *rec, size_t rn, const uint8_t *content, size_t cn, uint8_t *out, size_t n, char *err, size_t errlen)
 {
     if (rn < 7 || rec[0] != 'P' || rec[1] != '3' || rec[2] != 1) { seterr(err, errlen, "rar3: not an R3PPM/1 record"); return -1; }
-    int flags = rec[3], maxmb = rec[4], esc = rec[5];
-    if (!(flags & 0x80) || !(flags & 0x20)) { seterr(err, errlen, "rar3: a PPM record of a block that starts no model"); return -1; }
+    if (!(rec[3] & 0x80) || !(rec[3] & 0x20)) { seterr(err, errlen, "rar3: a PPM record of a block that starts no model"); return -1; }
     r3ppm *m = r3ppm_new();
+    if (!m) { seterr(err, errlen, "rar3: out of memory"); return -1; }
+    int rc = r3_build_ppm_with(m, rec, rn, content, cn, out, n, err, errlen);
+    r3ppm_free(m);
+    return rc;
+}
+
+int r3_build_ppm_with(r3ppm *m, const uint8_t *rec, size_t rn, const uint8_t *content, size_t cn, uint8_t *out, size_t n, char *err, size_t errlen)
+{
+    if (rn < 7 || rec[0] != 'P' || rec[1] != '3' || (rec[2] != 1 && rec[2] != 2)) { seterr(err, errlen, "rar3: not an R3PPM record"); return -1; }
+    int flags = rec[3], maxmb = rec[4], esc = rec[5];
+    if (!(flags & 0x80)) { seterr(err, errlen, "rar3: not a PPM block's record"); return -1; }
     pbuf o = { 0 };
     int rc = -1;
-    if (!m) goto oom;
+    size_t i = 6;
+    uint8_t *wbuf = NULL;
+    if (rec[2] == 2) {   /* the transforms: the window's bytes from the content's */
+        uint64_t nt;
+        if (get_v(rec, rn, &i, &nt) || nt > 4096) goto bad;
+        if (nt) {
+            if (!(wbuf = malloc(cn ? cn : 1))) goto oom;
+            memcpy(wbuf, content, cn);
+            gtr *tr = malloc(nt * sizeof *tr);
+            if (!tr) goto oom;
+            int okt = 1;
+            for (uint64_t t = 0; t < nt && okt; ++t) {
+                uint64_t k, off, len, p0, p1;
+                if (get_v(rec, rn, &i, &k) || get_v(rec, rn, &i, &off) || get_v(rec, rn, &i, &len) || get_v(rec, rn, &i, &p0) || get_v(rec, rn, &i, &p1) ||
+                    k < R3F_E8 || k > R3F_AUDIO || off > cn || len > cn - off || len > VM_MEMSIZE || p0 > 0xffffffffu || p1 > 0xffffffffu) okt = 0;
+                else tr[t] = (gtr){ (uint8_t)k, off, len, (uint32_t)p0, (uint32_t)p1 };
+            }
+            for (uint64_t t = nt; okt && t-- > 0;) okt = run_filter(tr[t].kind, wbuf + tr[t].off, (size_t)tr[t].len, tr[t].p0, tr[t].p1, 1) == 0;
+            free(tr);
+            if (!okt) goto bad;
+            content = wbuf;
+        }
+        uint64_t np;
+        if (get_v(rec, rn, &i, &np) || np > 4096) goto bad;
+        if (np && !wbuf) { if (!(wbuf = malloc(cn ? cn : 1))) goto oom; memcpy(wbuf, content, cn); content = wbuf; }
+        for (uint64_t t = 0; t < np; ++t) {   /* the patches: the window's bytes as they are */
+            uint64_t off, len;
+            if (get_v(rec, rn, &i, &off) || get_v(rec, rn, &i, &len) || off > cn || len > cn - off || len > rn - i) goto bad;
+            memcpy(wbuf + off, rec + i, (size_t)len);
+            i += (size_t)len;
+        }
+    }
     pb_putc(&o, (uint8_t)flags);
-    pb_putc(&o, (uint8_t)maxmb);
+    if (flags & 0x20) pb_putc(&o, (uint8_t)maxmb);
     if (flags & 0x40) pb_putc(&o, (uint8_t)esc);
     if (r3ppm_enc_start(m, flags, maxmb, pb_putc, &o)) goto oom;
-    size_t i = 6, pos = 0;
+    size_t pos = 0;
     uint64_t nev;
     if (get_v(rec, rn, &i, &nev)) goto bad;
 #define ENC(ch) do { if (r3ppm_enc_char(m, (ch))) goto bad; } while (0)
@@ -1396,8 +1485,7 @@ int r3_build_ppm(const uint8_t *rec, size_t rn, const uint8_t *content, size_t c
     r3ppm_enc_flush(m);
     if (o.fail) goto oom;
     if (o.n != n) { seterr(err, errlen, "rar3: the PPM block is made in %zu bytes, not %zu", o.n, n); goto done; }
-    memcpy(out, o.p, n - 4);
-    memcpy(out + n - 4, rec + i, 4);
+    if (out) { memcpy(out, o.p, n - 4); memcpy(out + n - 4, rec + i, 4); }
     rc = 0;
     goto done;
 oom:
@@ -1406,8 +1494,8 @@ oom:
 bad:
     seterr(err, errlen, "rar3: the PPM record does not read");
 done:
-    r3ppm_free(m);
     free(o.p);
+    free(wbuf);
     return rc;
 }
 
@@ -1425,7 +1513,6 @@ static int get_v(const uint8_t *p, size_t n, size_t *i, uint64_t *v)
     return -1;
 }
 
-typedef struct gtr { uint8_t kind; uint64_t off, len; uint32_t p0, p1; } gtr;
 
 /* a unit record's head (both layouts) */
 typedef struct rhead {

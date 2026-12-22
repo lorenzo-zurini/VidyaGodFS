@@ -441,7 +441,8 @@ static void case_v2_ppm(void)
     const char *paths[] = { "text.txt" };
     const unsigned char *want[] = { w.out };
     size_t wn[] = { w.on };
-    check_listing("RAR4 file of PPM blocks (a new model, then one going on: kept) and an LZ block", b.p, b.n, 1, paths, want, wn);
+    check_listing(P == P2 || P == P3 ? "RAR4 file of PPM blocks (a new model, then one going on: kept) and an LZ block"
+                                     : "RAR4 file of PPM blocks (a new model, then one going on: coded) and an LZ block", b.p, b.n, 1, paths, want, wn);
     /* the first block is coded again (a few bytes of record), the second kept: the record holds the LZ block's parse,
      * the second PPM block, and of the first not even half */
     ptest_buf c, r;
@@ -449,6 +450,7 @@ static void case_v2_ppm(void)
     if (ps_decode(P, b.p, b.n, &c, &r, err) == VG_OK) {
         fprintf(stderr, "  PPM blocks of %zu and %zu bytes: record %zu\n", ppm1, pb2.n, r.n);
         CHECK(r.n < (w.b.n - ppm1 - pb2.n) + pb2.n + ppm1 / 2 + 1000);
+        if (P == P4 || P == P5) CHECK(r.n < (w.b.n - ppm1 - pb2.n) + pb2.n / 2 + ppm1 / 2 + 1000);
         free(c.p); free(r.p);
     } else CHECK(0);
     free(pb.p); free(pb2.p); free(b.p); free(w.b.p); free(w.out);

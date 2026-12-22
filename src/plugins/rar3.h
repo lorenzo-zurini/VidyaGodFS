@@ -58,6 +58,9 @@ typedef struct r3_unit {
     uint64_t in_at, in_n, out_at, out_n;
     const uint8_t *rec;
     size_t rec_n;
+    const uint8_t *rec2;         /* (a PPM unit) its R3PPM/2 record: /1 with the filter transforms inside its output (none:
+                                    a filter's block runs over its ends) */
+    size_t rec2_n;
 } r3_unit;
 
 typedef struct r3_sink {
@@ -112,6 +115,11 @@ int r3_build2(const uint8_t *rec, size_t rn, const uint8_t *content, size_t cn, 
 /* a PPM unit's n packed bytes from its content and its R3PPM/1 record (r3_unit's rec for a PPM block that starts a
  * model; rar3.c documents the layout) */
 int r3_build_ppm(const uint8_t *rec, size_t rn, const uint8_t *content, size_t cn, uint8_t *out, size_t n, char *err, size_t errlen);
+/* the same over a model kept by the caller (rar3ppm.h): a block that starts a model starts it in m, one that goes on
+ * goes on with m as the blocks before it left it (the caller runs them first, in order); out NULL: only the model moves.
+ * Records of blocks that go on: flags without 0x20, the memory byte 0. */
+typedef struct r3ppm r3ppm;
+int r3_build_ppm_with(r3ppm *m, const uint8_t *rec, size_t rn, const uint8_t *content, size_t cn, uint8_t *out, size_t n, char *err, size_t errlen);
 
 /* the standard filters (exposed for tests): the decoder's transform of data[0, n) in place (kind R3F_*, p0, p1: channels,
  * width, the R position or the file offset) and its inverse. 0, or -1 when the parameters do not fit. */

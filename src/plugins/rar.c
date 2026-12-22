@@ -68,6 +68,7 @@
  */
 #include "rar20.h"
 #include "rar3.h"
+#include "rar3ppm.h"
 #include "segrec.h"
 #include "vgplugin.h"
 
@@ -565,7 +566,9 @@ static void rar_encoder_close(void *enc) { sr_enc_close(enc); }
 
 /* coded kinds: (versions 2 to 5) an LZ unit; a PPM block that starts a model (rar3.h's R3PPM/1); (versions 4 and 5) a
  * RAR 2.0 file (rar20.h's R20/1) */
-enum { K_LZ = SR_CODED, K_PPM = SR_CODED + 1, K_R20 = SR_CODED + 2 };
+enum { K_LZ = SR_CODED, K_PPM = SR_CODED + 1, K_R20 = SR_CODED + 2, K_PPMC = SR_CODED + 3 };
+/* K_PPMC (versions 4 and 5): a PPM block that goes on with the model the PPM blocks before it left: its record bytes a
+ * varint (how many segments back the PPM block before it is, itself K_PPM or K_PPMC) then its R3PPM/1 record */
 
 /* ---- version 2: RAR 2.9 compressed files ---------------------------------------------------------------------------- */
 
@@ -616,6 +619,8 @@ typedef struct g3state {
     uint64_t cache_i;              /* (encode) the window bytes of the last segment made, and its index */
     unsigned char *cache; size_t cache_n;
     unsigned char *pw; size_t pwcap;
+    r3ppm *pm;                     /* (versions 4 and 5) the PPM model, as the PPM segment pm_at left it */
+    uint64_t pm_at;
 } g3state;
 
 static void *g3_new(const unsigned char *head, size_t n, char *err, size_t errlen)
@@ -623,10 +628,10 @@ static void *g3_new(const unsigned char *head, size_t n, char *err, size_t errle
     (void)head; (void)n;
     g3state *g = calloc(1, sizeof *g);
     if (!g) sr_seterr(err, errlen, "rar: out of memory");
-    else g->cache_i = UINT64_MAX;
+    else { g->cache_i = UINT64_MAX; g->pm_at = UINT64_MAX; }
     return g;
 }
-static void g3_free(void *st) { g3state *g = st; if (g) { free(g->cache); free(g->pw); free(g); } }
+static void g3_free(void *st) { g3state *g = st; if (g) { free(g->cache); free(g->pw); if (g->pm) r3ppm_free(g->pm); free(g); } }
 
 static int spec_len(const unsigned char *rec, size_t rn, size_t *at, uint64_t *parts, uint64_t *back, uint64_t *nb, size_t maxp)
 {
@@ -674,7 +679,7 @@ static int gen3(void *state, sr_src *src, uint64_t i, const sr_seg *s, const uns
                 const unsigned char *cj, *rj;
                 if (sr_fetch(src, j, &sj, &cj, &rj, err, errlen) != VG_OK) goto done;
                 if (nb[k] > sj->c_n) goto bad;
-                if (sj->kind == SR_KEEP || sj->kind == K_PPM) memcpy(g->pw + w, cj + sj->c_n - nb[k], (size_t)nb[k]);
+                if (sj->kind == SR_KEEP || sj->kind == K_PPM || sj->kind == K_PPMC) memcpy(g->pw + w, cj + sj->c_n - nb[k], (size_t)nb[k]);
                 else {
                     uint64_t m2, b2[1], n2[1];
                     size_t at2 = 0;
@@ -723,10 +728,71 @@ static const sr_plugin SP3 = { "rar", { 'V', 'G', 'R', 'A', 'R', '0', '0', '3' }
 
 /* ---- versions 4 and 5: versions 2 and 3 with more coded kinds ------------------------------------------------------- */
 
+/* a PPM segment's R3PPM record (after a K_PPMC's link) and its link (0: none) */
+static int ppm_rec(const sr_seg *s, const unsigned char *rec, const unsigned char **r, size_t *rn, uint64_t *back)
+{
+    size_t at = 0;
+    *back = 0;
+    if (s->kind == K_PPMC && (sr_get_v(rec, (size_t)s->r_n, &at, back) != VG_OK || !*back)) return -1;
+    *r = rec + at;
+    *rn = (size_t)s->r_n - at;
+    return 0;
+}
+
+/* a PPM segment over the state's model: the blocks before it in its chain run first when the model is not where it ends */
+static int gen_ppm(void *state, sr_src *src, uint64_t i, const sr_seg *s, const unsigned char *content, const unsigned char *rec,
+                   unsigned char *out, char *err, size_t errlen)
+{
+    g3state *g = state;
+    const unsigned char *r;
+    size_t rn;
+    uint64_t back;
+    if (ppm_rec(s, rec, &r, &rn, &back)) { sr_seterr(err, errlen, "rar: a PPM segment's link does not read"); return VG_ERR; }
+    if (!g->pm && !(g->pm = r3ppm_new())) { sr_seterr(err, errlen, "rar: out of memory"); return VG_ERR; }
+    if (s->kind == K_PPMC && (back > i || g->pm_at != i - back)) {
+        /* replay: the chain back to the block that started the model, then forward */
+        if (g->dec_pw || src == NULL) { g->pm_at = UINT64_MAX; sr_seterr(err, errlen, "rar: a PPM block's model is not at hand"); return VG_ERR; }
+        uint64_t *chain = NULL, j = i - back;
+        size_t nch = 0, cap = 0;
+        int rc = VG_ERR;
+        for (;;) {
+            const sr_seg *sj;
+            const unsigned char *cj, *rj;
+            if (sr_fetch(src, j, &sj, &cj, &rj, err, errlen) != VG_OK) goto out;
+            if (sj->kind != K_PPM && sj->kind != K_PPMC) { sr_seterr(err, errlen, "rar: a PPM chain names a segment that is not one"); goto out; }
+            if (nch == cap) { cap = cap ? cap * 2 : 64; uint64_t *q = realloc(chain, cap * sizeof *q); if (!q) { sr_seterr(err, errlen, "rar: out of memory"); goto out; } chain = q; }
+            chain[nch++] = j;
+            if (sj->kind == K_PPM) break;
+            const unsigned char *x;
+            size_t xn;
+            uint64_t b2;
+            if (ppm_rec(sj, rj, &x, &xn, &b2) || b2 > j) { sr_seterr(err, errlen, "rar: a PPM chain does not read"); goto out; }
+            j -= b2;
+        }
+        for (size_t k = nch; k-- > 0;) {
+            const sr_seg *sj;
+            const unsigned char *cj, *rj, *x;
+            size_t xn;
+            uint64_t b2;
+            if (sr_fetch(src, chain[k], &sj, &cj, &rj, err, errlen) != VG_OK || ppm_rec(sj, rj, &x, &xn, &b2)) goto out;
+            if (r3_build_ppm_with(g->pm, x, xn, cj, (size_t)sj->c_n, NULL, (size_t)sj->n, err, errlen)) { g->pm_at = UINT64_MAX; goto out; }
+        }
+        g->pm_at = i - back;
+        rc = VG_OK;
+out:
+        free(chain);
+        if (rc != VG_OK) return rc;
+    }
+    if (r3_build_ppm_with(g->pm, r, rn, content, (size_t)s->c_n, out, (size_t)s->n, err, errlen)) { g->pm_at = UINT64_MAX; return VG_ERR; }
+    g->pm_at = i;
+    return VG_OK;
+}
+
 static int gen_ext(void *state, sr_src *src, uint64_t i, const sr_seg *s, const unsigned char *content, const unsigned char *rec,
                    unsigned char *out, char *err, size_t errlen, int v3)
 {
     if (s->kind == K_R20) return r20_build(rec, (size_t)s->r_n, content, (size_t)s->c_n, out, (size_t)s->n, err, errlen) == 0 ? VG_OK : VG_ERR;
+    if (s->kind == K_PPM || s->kind == K_PPMC) return gen_ppm(state, src, i, s, content, rec, out, err, errlen);
     return v3 ? gen3(state, src, i, s, content, rec, out, err, errlen) : gen2(state, src, i, s, content, rec, out, err, errlen);
 }
 static int gen4(void *st, sr_src *src, uint64_t i, const sr_seg *s, const unsigned char *c, const unsigned char *r, unsigned char *o, char *e, size_t el) { return gen_ext(st, src, i, s, c, r, o, e, el, 0); }
@@ -734,12 +800,13 @@ static int gen5(void *st, sr_src *src, uint64_t i, const sr_seg *s, const unsign
 static int check_ext(const sr_seg *s, char *err, size_t errlen, int v3)
 {
     if (s->kind == K_R20 && s->arg == 0 && s->r_n >= 4 && s->c_n <= SR_MAX_SEG) return VG_OK;
+    if (s->kind == K_PPMC && s->arg == 0 && s->r_n >= 8 && s->c_n <= SR_MAX_SEG) return VG_OK;
     return v3 ? check3(s, err, errlen) : check2(s, err, errlen);
 }
 static int check4(const sr_seg *s, char *err, size_t errlen) { return check_ext(s, err, errlen, 0); }
 static int check5(const sr_seg *s, char *err, size_t errlen) { return check_ext(s, err, errlen, 1); }
-static const sr_plugin SP4 = { "rar", { 'V', 'G', 'R', 'A', 'R', '0', '0', '4' }, 3, gen4, NULL, NULL, check4 };
-static const sr_plugin SP5 = { "rar", { 'V', 'G', 'R', 'A', 'R', '0', '0', '5' }, 3, gen5, g3_new, g3_free, check5 };
+static const sr_plugin SP4 = { "rar", { 'V', 'G', 'R', 'A', 'R', '0', '0', '4' }, 4, gen4, g3_new, g3_free, check4 };
+static const sr_plugin SP5 = { "rar", { 'V', 'G', 'R', 'A', 'R', '0', '0', '5' }, 4, gen5, g3_new, g3_free, check5 };
 
 /* (version 3, decode) the window of the group being decoded: its last bytes, and which segments gave them */
 typedef struct gwin {
@@ -788,10 +855,13 @@ typedef struct cfile {
     uint64_t *off;            /* per data piece (in p0..p1 order): its first packed offset */
     size_t rd_piece; uint64_t rd_at;   /* the input's place */
     unsigned char *cb; size_t cbn, cbcap; uint64_t cb_at;   /* decoded bytes not yet in a segment (file offsets) */
-    r3_unit *q; unsigned char **qrec; size_t nq, cq;        /* units waiting for their content */
+    r3_unit *q; unsigned char **qrec, **qrec2; size_t nq, cq;   /* units waiting for their content */
     unsigned char *pk, *chk; size_t pkcap;
     uint32_t crc;
     int v3;                   /* version 3: units are R3LZ/2, the window kept in gw */
+    int ext;                  /* versions 4 and 5 */
+    uint64_t *ppm_last;       /* (versions 4 and 5) the last PPM segment, and whether it is coded (the archive's) */
+    int *ppm_ok;
     gwin *gw;
     unsigned char *wbuf; size_t wcap;
     uint64_t kept_units, coded_units;
@@ -850,7 +920,7 @@ static int cf_upto(cfile *F, size_t pi)
 }
 
 /* a unit whose content is here: into the record (coded when the rebuild makes it, else kept) */
-static int cf_put(cfile *F, const r3_unit *u, const unsigned char *rec)
+static int cf_put(cfile *F, const r3_unit *u, const unsigned char *rec, const unsigned char *rec2)
 {
     if (u->out_at < F->cb_at || u->out_at + u->out_n > F->cb_at + F->cbn) return -1;
     const unsigned char *content = F->cb + (u->out_at - F->cb_at);
@@ -885,7 +955,39 @@ static int cf_put(cfile *F, const r3_unit *u, const unsigned char *rec)
         if (sr_rd(F->c, cat, F->pk, (size_t)n) != VG_OK) return -1;
         int done = 0;
         uint64_t segi = sr_build_count(F->b);
-        if (u->kind == R3_UNIT_PPM && rec && n == left) {
+        if (u->kind == R3_UNIT_PPM && rec2 && n == left && F->ext) {
+            /* (versions 4 and 5) a block that starts a model, or goes on from the PPM segment before it when that one is
+             * coded: its R3PPM/2 record */
+            int reset = u->rec2_n > 3 && (rec2[3] & 0x20);
+            g3state *gs = sr_build_state(F->b);
+            unsigned kind = reset ? K_PPM : K_PPMC;
+            unsigned char *pr = NULL;
+            size_t prn = 0;
+            if (reset || (*F->ppm_ok && gs->pm_at == *F->ppm_last)) {
+                prn = u->rec2_n + 10;
+                pr = malloc(prn);
+                if (!pr) return -1;
+                size_t k2 = reset ? 0 : sr_put_v(pr, segi - *F->ppm_last);
+                memcpy(pr + k2, rec2, u->rec2_n);
+                prn = k2 + u->rec2_n;
+                int r = sr_check(F->b, segi, kind, 0, F->pk, n, content, u->out_n, pr, prn, F->err, F->errlen);
+                if (r < 0) { free(pr); return -1; }
+                if (r) {
+                    if (sr_put(F->b, kind, 0, n, content, u->out_n, pr, prn, F->err, F->errlen) != VG_OK) { free(pr); return -1; }
+                    done = 1;
+                    F->coded_units++;
+                    if (F->v3 && gw_add(F->gw, segi, content, (size_t)cleft)) { free(pr); return -1; }
+                }
+                free(pr);
+            }
+            *F->ppm_ok = done;
+            *F->ppm_last = segi;
+            if (!done) gs->pm_at = UINT64_MAX;
+        } else if (u->kind == R3_UNIT_PPM && F->ext) {
+            *F->ppm_ok = 0;
+            g3state *gs = sr_build_state(F->b);
+            gs->pm_at = UINT64_MAX;
+        } else if (u->kind == R3_UNIT_PPM && rec && n == left && u->rec_n > 3 && (rec[3] & 0x20)) {
             int r = sr_check(F->b, segi, K_PPM, 0, F->pk, n, content, u->out_n, rec, u->rec_n, F->err, F->errlen);
             if (r < 0) return -1;
             if (r) {
@@ -963,26 +1065,32 @@ static int cf_unit(void *ctx, const r3_unit *u)
         r3_unit *q = realloc(F->q, c * sizeof *q);
         unsigned char **qr = q ? realloc(F->qrec, c * sizeof *qr) : NULL;
         if (q) F->q = q;
-        if (!q || !qr) return -1;
-        F->qrec = qr; F->cq = c;
+        if (qr) F->qrec = qr;
+        unsigned char **qr2 = qr ? realloc(F->qrec2, c * sizeof *qr2) : NULL;
+        if (!q || !qr || !qr2) return -1;
+        F->qrec2 = qr2; F->cq = c;
     }
     if (!empty) {
-        unsigned char *r = NULL;
+        unsigned char *r = NULL, *r2 = NULL;
         if (u->rec_n) { r = malloc(u->rec_n); if (!r) return -1; memcpy(r, u->rec, u->rec_n); }
+        if (u->rec2_n) { r2 = malloc(u->rec2_n); if (!r2) { free(r); return -1; } memcpy(r2, u->rec2, u->rec2_n); }
         F->q[F->nq] = *u;
         F->qrec[F->nq] = r;
+        F->qrec2[F->nq] = r2;
         F->nq++;
     }
     /* the units whose content is all here */
     size_t k = 0;
     while (k < F->nq && F->q[k].out_at + F->q[k].out_n <= F->cb_at + F->cbn) {
-        if (cf_put(F, &F->q[k], F->qrec[k])) { F->failed = 1; return -1; }
+        if (cf_put(F, &F->q[k], F->qrec[k], F->qrec2[k])) { F->failed = 1; return -1; }
         free(F->qrec[k]);
+        free(F->qrec2[k]);
         ++k;
     }
     if (k && F->nq > k) {
         memmove(F->q, F->q + k, (F->nq - k) * sizeof *F->q);
         memmove(F->qrec, F->qrec + k, (F->nq - k) * sizeof *F->qrec);
+        memmove(F->qrec2, F->qrec2 + k, (F->nq - k) * sizeof *F->qrec2);
     }
     F->nq -= k;
     return 0;
@@ -1004,7 +1112,8 @@ static int decode_vn(const vg_reader *c, int v, vg_writer *content, vg_writer *r
     uint64_t *cuts = NULL;
     if (check_v2(&a, err, errlen) != VG_OK) goto done;
     if (!(b = sr_build_new(v == 2 ? &SP2 : v == 3 ? &SP3 : v == 4 ? &SP4 : &SP5, content, record, NULL, 0, err, errlen))) goto done;
-    int decoded_before = 0, decoded20 = 0;
+    int decoded_before = 0, decoded20 = 0, ppm_ok = 0;
+    uint64_t ppm_last = 0;
     for (size_t i = 0; i < a.np;) {
         const rpiece *p = &a.p[i];
         if (p->file == UINT32_MAX) { if (sr_raw(b, c, p->at, p->n, err, errlen) != VG_OK) goto done; ++i; continue; }
@@ -1019,7 +1128,7 @@ static int decode_vn(const vg_reader *c, int v, vg_writer *content, vg_writer *r
         memset(&F, 0, sizeof F);
         F.c = c; F.a = &a; F.b = b; F.p0 = i; F.p1 = last + 1; F.next = i; F.rd_piece = i;
         F.err = err; F.errlen = errlen;
-        F.v3 = v3; F.gw = &gw;
+        F.v3 = v3; F.gw = &gw; F.ext = ext; F.ppm_last = &ppm_last; F.ppm_ok = &ppm_ok;
         F.off = malloc(ndata * sizeof *F.off);
         free(cuts);
         cuts = malloc(ndata * sizeof *cuts);
@@ -1082,12 +1191,12 @@ static int decode_vn(const vg_reader *c, int v, vg_writer *content, vg_writer *r
         decoded_before = 1;
         if (f->hascrc && F.crc != f->crc) { sr_seterr(err, errlen, "rar: a decoded file's CRC-32 does not hold (%08x, its header %08x)", F.crc, f->crc); goto fail_file; }
         if (F.nq || F.cbn || F.next != F.p1) { sr_seterr(err, errlen, "rar: a compressed file's units do not cover it"); goto fail_file; }
-        free(F.off); free(F.cb); free(F.q); free(F.qrec); free(F.pk); free(F.chk); free(F.wbuf);
+        free(F.off); free(F.cb); free(F.q); free(F.qrec); free(F.qrec2); free(F.pk); free(F.chk); free(F.wbuf);
         i = last + 1;
         continue;
 fail_file:
-        for (size_t q = 0; q < F.nq; ++q) free(F.qrec[q]);
-        free(F.off); free(F.cb); free(F.q); free(F.qrec); free(F.pk); free(F.chk); free(F.wbuf);
+        for (size_t q = 0; q < F.nq; ++q) { free(F.qrec[q]); free(F.qrec2[q]); }
+        free(F.off); free(F.cb); free(F.q); free(F.qrec); free(F.qrec2); free(F.pk); free(F.chk); free(F.wbuf);
         goto done;
     }
     rc = sr_finish(b, c->size, err, errlen);
