@@ -277,6 +277,7 @@ extern const vg_plugin vg_plugin_dfpacked;
 /* arc-gamekeys-b */
 extern const vg_plugin vg_plugin_gtaimg2;
 extern const vg_plugin vg_plugin_gtaimg1;
+extern const vg_plugin vg_plugin_rofs2;
 /* (end arc-gamekeys-b) */
 /* (end archives-1221) */
 const vg_plugin *const vg_plugins[] = {
@@ -548,6 +549,7 @@ const vg_plugin *const vg_plugins[] = {
     /* arc-gamekeys-b */
     &vg_plugin_gtaimg2,
     &vg_plugin_gtaimg1,
+    &vg_plugin_rofs2,
     /* (end arc-gamekeys-b) */
     /* (end archives-1221) */
     NULL

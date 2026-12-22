@@ -21,6 +21,10 @@
  * Hi_Comp blocks are made again by hicomp's model encoder, with the places the real block chose otherwise kept as
  * EXCEPTIONS (Capcom's own encoder is not known: the model gets most of every block; the exceptions are what is left).
  *
+ * VERSION 2 (layout ROFS/2) is the same record with "VGROFS2\0" and its exceptions and ranks taken against hicomp's model
+ * 2 (a used place first among equal matches: see hicomp.h), which Capcom's blocks follow more closely; version 1 stays
+ * as it was for the records it made.
+ *
  * RECORD (layout ROFS/1, stable): "VGROFS1\0", the volume's size (64-bit), the size H of its head (the directory's end,
  * 32-bit) and the head's bytes; then each file of nonzero size's header bytes, in directory order; then for each
  * Hi_Comp block, in order: the last byte's unused low bits (one byte, as they sit in that byte), the number of
@@ -42,7 +46,14 @@
 #define MAXDIR (16u << 20)
 #define MAXBLOCKS 65536u
 
-static const unsigned char MAGIC[8] = { 'V', 'G', 'R', 'O', 'F', 'S', '1', 0 };
+static const unsigned char MAGIC1[8] = { 'V', 'G', 'R', 'O', 'F', 'S', '1', 0 };
+static const unsigned char MAGIC2[8] = { 'V', 'G', 'R', 'O', 'F', 'S', '2', 0 };
+static const unsigned char *magic_of(int ver) { return ver == 2 ? MAGIC2 : MAGIC1; }
+
+/* the model of a version: 1 hicomp's model 1, 2 its model 2 (the same stream; fewer exceptions) */
+static hicomp_item v_choose(int ver, const hicomp_model *m, const unsigned char *d, size_t n) { return ver == 2 ? hicomp_model2_choose(m, d, n) : hicomp_model_choose(m, d, n); }
+static int v_rank(int ver, const hicomp_model *m, hicomp_item it, const unsigned char *d, size_t n) { return ver == 2 ? hicomp_rank2(m, it, d, n) : hicomp_rank(m, it, d, n); }
+static hicomp_item v_by_rank(int ver, const hicomp_model *m, unsigned len, unsigned rank, const unsigned char *d, size_t n) { return ver == 2 ? hicomp_by_rank2(m, len, rank, d, n) : hicomp_by_rank(m, len, rank, d, n); }
 static const unsigned char HEAD5[20] = { 3, 0, 0, 0, 1, 0, 0, 0, 4, 0, 0, 0, 0, 1, 1, 0, 0, 4, 0, 0 };
 
 /* the run lengths of the XOR stream (the game builds this table on its stack) */
@@ -320,7 +331,7 @@ typedef struct exc { uint64_t item; unsigned len, rank; } exc;
 typedef int (*exc_next_fn)(void *u, exc *e);       /* 1: one more; 0: none left; -1: damaged */
 
 /* make block `data` (n bytes) as a stream of exactly `len` bytes, its last byte's unused bits `pad`; 0 on failure */
-static int make_block(hicomp_model *m, const unsigned char *data, size_t n, unsigned char *out, size_t len, unsigned pad, exc_next_fn next, void *u)
+static int make_block(int ver, hicomp_model *m, const unsigned char *data, size_t n, unsigned char *out, size_t len, unsigned pad, exc_next_fn next, void *u)
 {
     hicomp_model_init(m);
     hicomp_bits w = { out, len, 0, 0, 0 };
@@ -333,13 +344,13 @@ static int make_block(hicomp_model *m, const unsigned char *data, size_t n, unsi
         if (have && e.item == idx) {
             if (e.len == 1) { it.place = 0; it.len = 1; }
             else {
-                it = hicomp_by_rank(m, e.len, e.rank, data + pos, n - pos);
+                it = v_by_rank(ver, m, e.len, e.rank, data + pos, n - pos);
                 if (!it.len) return 0;
             }
             have = next(u, &e);
             if (have < 0 || (have && e.item <= idx)) return 0;
         } else
-            it = hicomp_model_choose(m, data + pos, n - pos);
+            it = v_choose(ver, m, data + pos, n - pos);
         if (hicomp_put_item(&w, it, data[pos]) != 0) return 0;
         hicomp_model_apply(m, it, data + pos);
         pos += it.len;
@@ -402,7 +413,7 @@ static int push_item(void *u, hicomp_item it)
     return 0;
 }
 
-static int rf_decode(const vg_reader *c, vg_writer *content, vg_writer *record, char *err, size_t errlen)
+static int rf_decode_v(int ver, const vg_reader *c, vg_writer *content, vg_writer *record, char *err, size_t errlen)
 {
     rlay L;
     if (!parse(c, &L, err, errlen)) return VG_ERR;
@@ -416,7 +427,7 @@ static int rf_decode(const vg_reader *c, vg_writer *content, vg_writer *record, 
     memset(zeros, 0, sizeof zeros);
     if (!src || !dst || !again || !fh || !m) { seterr(err, errlen, "rofs: out of memory"); goto done; }
     unsigned char h[20];
-    memcpy(h, MAGIC, 8);
+    memcpy(h, magic_of(ver), 8);
     for (int i = 0; i < 8; ++i) h[8 + i] = (unsigned char)(L.size >> (8 * i));
     for (int i = 0; i < 4; ++i) h[16 + i] = (unsigned char)(L.headn >> (8 * i));
     if (!put(&rec, h, 20) || !put(&rec, L.head, L.headn)) { seterr(err, errlen, "rofs: out of memory"); goto done; }
@@ -461,9 +472,9 @@ static int rf_decode(const vg_reader *c, vg_writer *content, vg_writer *record, 
             hicomp_model_init(m);
             size_t pos = 0;
             for (size_t k = 0; k < I.n; ++k) {
-                hicomp_item want = I.v[k], got = hicomp_model_choose(m, dst + pos, b->out - pos);
+                hicomp_item want = I.v[k], got = v_choose(ver, m, dst + pos, b->out - pos);
                 if (got.len != want.len || (want.len > 1 && got.place != want.place)) {
-                    int r = want.len > 1 ? hicomp_rank(m, want, dst + pos, b->out - pos) : 0;
+                    int r = want.len > 1 ? v_rank(ver, m, want, dst + pos, b->out - pos) : 0;
                     if (r < 0) { seterr(err, errlen, "rofs: %s: block %u has a match that does not match", f->name, j); goto done; }
                     if (nex == excap) {
                         size_t cap = excap ? excap * 2 : 1024;
@@ -482,7 +493,7 @@ static int rf_decode(const vg_reader *c, vg_writer *content, vg_writer *record, 
             }
             /* made again from the decoded bytes and the exceptions: the same stream, or refused */
             exlist l = { ex, nex, 0 };
-            if (!make_block(m, dst, b->out, again, b->len, pad, exlist_next, &l) || memcmp(again, src, b->len) != 0) {
+            if (!make_block(ver, m, dst, b->out, again, b->len, pad, exlist_next, &l) || memcmp(again, src, b->len) != 0) {
                 seterr(err, errlen, "rofs: %s: block %u is not made again", f->name, j);
                 goto done;
             }
@@ -515,6 +526,7 @@ done:
 
 /* ---- encode ---- */
 typedef struct enc {
+    int ver;
     const vg_reader *content, *record;
     rlay L;
     uint64_t *hdrat;            /* each file's header in the record (0: none) */
@@ -554,10 +566,10 @@ static int skel_read(void *ctx, uint64_t at, void *b, size_t n)
     return VG_OK;
 }
 
-static enc *enc_open(const vg_reader *content, const vg_reader *record, char *err, size_t errlen)
+static enc *enc_open(int ver, const vg_reader *content, const vg_reader *record, char *err, size_t errlen)
 {
     unsigned char h[20];
-    if (record->size < 20 || record->read(record->ctx, 0, h, 20) != VG_OK || memcmp(h, MAGIC, 8) != 0) { seterr(err, errlen, "rofs: not its record"); return NULL; }
+    if (record->size < 20 || record->read(record->ctx, 0, h, 20) != VG_OK || memcmp(h, magic_of(ver), 8) != 0) { seterr(err, errlen, "rofs: not its record"); return NULL; }
     uint64_t size = 0;
     for (int i = 0; i < 8; ++i) size |= (uint64_t)h[8 + i] << (8 * i);
     uint32_t headn = rd32(h + 16);
@@ -567,6 +579,7 @@ static enc *enc_open(const vg_reader *content, const vg_reader *record, char *er
     e->content = content;
     e->record = record;
     e->cached = -1;
+    e->ver = ver;
     /* pass 1: the directory from the record's head, to find the file headers' places */
     unsigned char *head = malloc(headn);
     skel s = { record, size, headn, NULL, NULL, NULL, 0 };
@@ -649,19 +662,21 @@ bad:
     return NULL;
 }
 
-static uint64_t rf_encoded_size(const vg_reader *content, const vg_reader *record, char *err, size_t errlen)
+static uint64_t rf_encoded_size_v(int ver, const vg_reader *content, const vg_reader *record, char *err, size_t errlen)
 {
-    enc *e = enc_open(content, record, err, errlen);
+    enc *e = enc_open(ver, content, record, err, errlen);
     if (!e) return UINT64_MAX;
     uint64_t n = e->L.size;
     enc_free(e);
     return n;
 }
 
-static void *rf_encoder_open(const vg_reader *content, const vg_reader *record, char *err, size_t errlen)
-{
-    return enc_open(content, record, err, errlen);
-}
+static int rf_decode(const vg_reader *c, vg_writer *content, vg_writer *record, char *err, size_t errlen) { return rf_decode_v(1, c, content, record, err, errlen); }
+static int rf_decode2(const vg_reader *c, vg_writer *content, vg_writer *record, char *err, size_t errlen) { return rf_decode_v(2, c, content, record, err, errlen); }
+static uint64_t rf_encoded_size(const vg_reader *content, const vg_reader *record, char *err, size_t errlen) { return rf_encoded_size_v(1, content, record, err, errlen); }
+static uint64_t rf_encoded_size2(const vg_reader *content, const vg_reader *record, char *err, size_t errlen) { return rf_encoded_size_v(2, content, record, err, errlen); }
+static void *rf_encoder_open(const vg_reader *content, const vg_reader *record, char *err, size_t errlen) { return enc_open(1, content, record, err, errlen); }
+static void *rf_encoder_open2(const vg_reader *content, const vg_reader *record, char *err, size_t errlen) { return enc_open(2, content, record, err, errlen); }
 
 /* block k (encrypted) into e->blk */
 static int make(enc *e, unsigned fi, unsigned k)
@@ -677,7 +692,7 @@ static int make(enc *e, unsigned fi, unsigned k)
         if (e->record->read(e->record->ctx, at, &pad, 1) != VG_OK) return 0;
         exrec x = { e->record, at + 1, 0, 0, 1 };
         if (!get_leb(e->record, &x.at, &x.left)) return 0;
-        if (!make_block(&e->m, e->data, b->out, e->blk, b->len, pad, exrec_next, &x)) return 0;
+        if (!make_block(e->ver, &e->m, e->data, b->out, e->blk, b->len, pad, exrec_next, &x)) return 0;
     }
     xor_block(e->blk, b->len, b->key);
     e->cached = (long)k;
@@ -723,6 +738,22 @@ const vg_plugin vg_plugin_rofs = {
     rf_decode,
     rf_encoded_size,
     rf_encoder_open,
+    rf_encode,
+    rf_encoder_close,
+    0, NULL, NULL, NULL, NULL   /* no side inputs */
+};
+
+/* ---- arc-gamekeys-b (12-22): version 2, hicomp's model 2 (layout ROFS/2: ROFS/1's with "VGROFS2\0" and model 2's ranks) ---- */
+const vg_plugin vg_plugin_rofs2 = {
+    VG_PLUGIN_ABI,
+    "ROFS",
+    2,
+    "Resident Evil 3 PC's rofs*.dat volumes: as version 1, with a closer model of Capcom's Hi_Comp encoder (fewer exceptions in the record)",
+    rf_recognise,
+    rf_list,
+    rf_decode2,
+    rf_encoded_size2,
+    rf_encoder_open2,
     rf_encode,
     rf_encoder_close,
     0, NULL, NULL, NULL, NULL   /* no side inputs */

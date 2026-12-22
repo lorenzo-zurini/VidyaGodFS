@@ -124,8 +124,94 @@ hicomp_item hicomp_by_rank(const hicomp_model *m, unsigned len, unsigned rank, c
     return it;
 }
 
+static int is_used(const hicomp_model *m, unsigned q) { return q < HICOMP_RING && (m->used[q / 64] >> (q % 64) & 1); }
+static void set_used(hicomp_model *m, unsigned q, int on)
+{
+    if (q >= HICOMP_RING) return;
+    if (on) m->used[q / 64] |= 1ull << (q % 64);
+    else m->used[q / 64] &= ~(1ull << (q % 64));
+}
+
+typedef struct ch2 { const hicomp_model *m; const unsigned char *data; size_t n; unsigned want, best, first, firstused; int haveused; } ch2;
+
+static int ch2_fn(void *u, unsigned q)
+{
+    ch2 *s = u;
+    unsigned l = hicomp_match_len(s->m, q, s->data, s->n);
+    int used = is_used(s->m, q);
+    if (l > s->best) {
+        s->best = l;
+        s->first = q;
+        s->haveused = used;
+        s->firstused = q;
+    } else if (l == s->best && used && !s->haveused) {
+        s->haveused = 1;
+        s->firstused = q;
+    }
+    return s->best == s->want && s->haveused;     /* (nothing can beat a used place of the longest length) */
+}
+
+hicomp_item hicomp_model2_choose(const hicomp_model *m, const unsigned char *data, size_t n)
+{
+    hicomp_item it = { 0, 1 };
+    if (n < 2) return it;
+    ch2 s = { m, data, n, n < HICOMP_MAXLEN ? (unsigned)n : HICOMP_MAXLEN, 1, 0, 0, 0 };
+    each_place(m, data[0], ch2_fn, &s);
+    if (s.best >= 2) {
+        it.place = (uint16_t)(s.haveused ? s.firstused : s.first);
+        it.len = (uint8_t)s.best;
+    }
+    return it;
+}
+
+/* model 2's order: pass 0 the used places, pass 1 the others, each oldest first */
+typedef struct rank2st { const hicomp_model *m; const unsigned char *data; size_t n; unsigned len, place, rank, count, pass; int found; } rank2st;
+
+static int rank2_fn(void *u, unsigned q)
+{
+    rank2st *s = u;
+    if (is_used(s->m, q) != (s->pass == 0)) return 0;
+    if (q == s->place) { s->found = 1; return 1; }
+    if (hicomp_match_len(s->m, q, s->data, s->n) >= s->len) ++s->count;
+    return 0;
+}
+
+int hicomp_rank2(const hicomp_model *m, hicomp_item it, const unsigned char *data, size_t n)
+{
+    if (it.len < 2 || it.len > n || it.place >= HICOMP_RING || hicomp_match_len(m, it.place, data, n) < it.len) return -1;
+    rank2st s = { m, data, n, it.len, it.place, 0, 0, 0, 0 };
+    for (s.pass = 0; s.pass < 2 && !s.found; ++s.pass) each_place(m, data[0], rank2_fn, &s);
+    return s.found ? (int)s.count : -1;
+}
+
+static int byrank2_fn(void *u, unsigned q)
+{
+    rank2st *s = u;
+    if (is_used(s->m, q) != (s->pass == 0)) return 0;
+    if (hicomp_match_len(s->m, q, s->data, s->n) >= s->len) {
+        if (s->count == s->rank) { s->place = q; s->found = 1; return 1; }
+        ++s->count;
+    }
+    return 0;
+}
+
+hicomp_item hicomp_by_rank2(const hicomp_model *m, unsigned len, unsigned rank, const unsigned char *data, size_t n)
+{
+    hicomp_item it = { 0, 0 };
+    if (len < 2 || len > HICOMP_MAXLEN || len > n) return it;
+    rank2st s = { m, data, n, len, 0, rank, 0, 0, 0 };
+    for (s.pass = 0; s.pass < 2 && !s.found; ++s.pass) each_place(m, data[0], byrank2_fn, &s);
+    if (s.found) {
+        it.place = (uint16_t)s.place;
+        it.len = (uint8_t)len;
+    }
+    return it;
+}
+
 void hicomp_model_apply(hicomp_model *m, hicomp_item it, const unsigned char *data)
 {
+    for (unsigned i = 0; i < it.len; ++i) set_used(m, m->p + i, 0);
+    set_used(m, it.len == 1 ? m->p : it.place, 1);
     for (unsigned i = 0; i < it.len; ++i) setbyte(m, m->p + i, data[i]);
     m->p += it.len;
     if (m->p >= HICOMP_RING) m->p = 0;
