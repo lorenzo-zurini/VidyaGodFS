@@ -308,6 +308,12 @@ static void case_pklite(void)
         const size_t l = pkl_encode(PKL_LARGE | PKL_EXTRA, w, 8195, NULL, 0, NULL, 0, s, sizeof s);
         CHECK(l == 402 && crc32(0, s, 402) == 0x25f42200u);
         free(w);
+        /* a 9-byte and a 10-byte match: the large model's 5-bit length codes (01011: 9; 01100: 10), checked bit by bit
+         * against the decompressor's tables (the first flag word 0xEA00: nine literals, then 1 01 0 1 1) */
+        static const unsigned char want9[31] = { 0x00, 0xEA, 0x4E, 0x4C, 0x4E, 0x48, 0x4E, 0x4C, 0x4E, 0x40, 0x4E, 0x00, 0xD0, 0x09, 0x2C, 0x3E,
+                                                 0x3C, 0x3E, 0x38, 0x3E, 0x3C, 0x3E, 0x30, 0x3E, 0x3C, 0x20, 0xD4, 0x01, 0x0B, 0x29, 0xFF };
+        CHECK(pkl_encode(PKL_LARGE | PKL_EXTRA, (const unsigned char *)"ABCDEFGHIABCDEFGHI#0123456789$0123456789%", 41, NULL, 0, NULL, 0, s, sizeof s) == 31 &&
+              memcmp(s, want9, 31) == 0);
     }
     /* the codec: round trips in both models, with corrections that force other items, and segment changes */
     for (int large = 0; large <= 1; ++large) {
