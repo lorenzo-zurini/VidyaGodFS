@@ -31,10 +31,13 @@
 #include "segs.h"
 #include "nelzss.h"
 #include "lzsst.h"   // (stage2-archives: MOPA and HPI test streams)
+#include "lzhuf.h"   // (arc-codecs: XRDB file lists)
+#include "scicomp.h" // (arc-codecs: SCIVOL streams)
 #include "relzw.h"   // (REPAK)
 #include "sha256.h"
 #include "idea.h"   // (MOLEBOX: test packages encrypted as MoleBox does)
 #include "md5.h"
+#include "gcjunk.h"   // (arc-leftovers: GCM 2's test disc padded as Nintendo pads)
 #include <nlohmann/json.hpp>
 #include "lz4family.h"
 #include "lzxmakecab.h"
@@ -4019,6 +4022,91 @@ TEST(ue4pkg_and_uepak2_list_and_code_through_the_host) {
         }
         CHECK_EQ(Found, size_t(2));
     }
+}
+
+// UEPAK 3 through the host (arc-oodle: src/plugins/pak.c over src/plugins/oodle.c; its own tests: test/plugins/test_pak.c
+// case_ue3 and test/plugins/test_oodle.c): a version 11 pak of two entries compressed with the method named "Oodle", one
+// Kraken block each (a stored quantum; one byte repeated), lists both as members with their decoded bytes in the
+// content, and CodedSource makes the pak again bit for bit; UEPAK 2 lists neither (opaque).
+TEST(uepak3_decodes_oodle_kraken_entries_through_the_host) {
+    auto U32 = [](std::vector<uint8_t> &B, uint32_t V) { for (int i = 0; i < 4; ++i) B.push_back(uint8_t(V >> (8 * i))); };
+    auto U64 = [&](std::vector<uint8_t> &B, uint64_t V) { U32(B, uint32_t(V)); U32(B, uint32_t(V >> 32)); };
+    auto Str = [&](std::vector<uint8_t> &B, const std::string &S) { U32(B, uint32_t(S.size() + 1)); B.insert(B.end(), S.begin(), S.end()); B.push_back(0); };
+    struct W { std::vector<uint8_t> B; static int Put(void *Ctx, const void *Bytes, size_t Len) { auto *w = static_cast<W *>(Ctx); w->B.insert(w->B.end(), (const uint8_t *)Bytes, (const uint8_t *)Bytes + Len); return VG_OK; } };
+    std::mt19937 R(21);
+    std::string Mesh, Fill(5000, 'Z');
+    for (int i = 0; i < 4000; ++i) Mesh += char(i % 3 ? 'a' + R() % 7 : R() & 0xFF);
+    auto Kraken = [](const std::string &D) {   // one Kraken block: one byte repeated, else a stored quantum
+        std::vector<uint8_t> Z = { 0x8C, 0x06 };
+        if (D.find_first_not_of(D[0]) == std::string::npos) { Z.insert(Z.end(), { 0x07, 0xFF, 0xFF, uint8_t(D[0]) }); return Z; }
+        const uint32_t Q = uint32_t(D.size() - 1);
+        Z.insert(Z.end(), { uint8_t(Q >> 16), uint8_t(Q >> 8), uint8_t(Q) });
+        Z.insert(Z.end(), D.begin(), D.end());
+        return Z;
+    };
+    std::vector<uint8_t> K, Enc;
+    std::vector<uint32_t> Loc;
+    for (const std::string *F : { &Mesh, &Fill }) {
+        const uint64_t Off = K.size();
+        const std::vector<uint8_t> Z = Kraken(*F);
+        // the header before the data (the legacy form: kept in the record, an encoded entry has no hash in the index)
+        U64(K, 0); U64(K, Z.size()); U64(K, F->size()); U32(K, 1); K.insert(K.end(), 20, 0x5A);
+        U32(K, 1); U64(K, 73); U64(K, 73 + Z.size()); K.push_back(0); U32(K, uint32_t(F->size()));
+        K.insert(K.end(), Z.begin(), Z.end());
+        Loc.push_back(uint32_t(Enc.size()));
+        U32(Enc, 1u << 6 | 1u << 23 | 7u << 29); U32(Enc, uint32_t(Off)); U32(Enc, uint32_t(F->size())); U32(Enc, uint32_t(Z.size()));
+    }
+    const uint64_t Io = K.size();
+    std::vector<uint8_t> Pi, Ph, Fd;
+    Str(Pi, "../../../"); U32(Pi, 2); U64(Pi, 0x1234);
+    U32(Pi, 1); const size_t PhAt = Pi.size(); U64(Pi, 0); U64(Pi, 0); Pi.insert(Pi.end(), 20, 1);
+    U32(Pi, 1); const size_t FdAt = Pi.size(); U64(Pi, 0); U64(Pi, 0); Pi.insert(Pi.end(), 20, 2);
+    U32(Pi, uint32_t(Enc.size())); Pi.insert(Pi.end(), Enc.begin(), Enc.end()); U32(Pi, 0);
+    U32(Ph, 0); U32(Ph, 0);
+    U32(Fd, 1);
+    Str(Fd, "Weltall/Content/"); U32(Fd, 2); Str(Fd, "Mesh.uasset"); U32(Fd, Loc[0]); Str(Fd, "Fill.ubulk"); U32(Fd, Loc[1]);
+    const uint64_t PhOff = Io + Pi.size(), FdOff = PhOff + Ph.size();
+    for (int i = 0; i < 8; ++i) { Pi[PhAt + i] = uint8_t(PhOff >> (8 * i)); Pi[PhAt + 8 + i] = uint8_t(uint64_t(Ph.size()) >> (8 * i)); Pi[FdAt + i] = uint8_t(FdOff >> (8 * i)); Pi[FdAt + 8 + i] = uint8_t(uint64_t(Fd.size()) >> (8 * i)); }
+    const uint64_t Isz = Pi.size();
+    K.insert(K.end(), Pi.begin(), Pi.end()); K.insert(K.end(), Ph.begin(), Ph.end()); K.insert(K.end(), Fd.begin(), Fd.end());
+    K.insert(K.end(), 16, 0); K.push_back(0);
+    U32(K, 0x5A6F12E1u); U32(K, 11); U64(K, Io); U64(K, Isz); K.insert(K.end(), 20, 0x11);
+    { const char *Mn[5] = { "Oodle", "", "", "", "" }; for (auto *N : Mn) { char Nm[32] = {}; std::memcpy(Nm, N, std::strlen(N)); K.insert(K.end(), Nm, Nm + 32); } }
+    const vg_plugin *P2 = plugins::Find("UEPAK", 2), *P3 = plugins::Find("UEPAK", 3);
+    CHECK(P2 != nullptr && P3 != nullptr);
+    if (!P2 || !P3) return;
+    auto Src = std::make_shared<MemByteSource>(K);
+    std::string Err;
+    std::vector<plugins::Member> M2, Ms;
+    CHECK(plugins::List(*P2, *Src, M2, Err));
+    for (auto &M : M2) CHECK(M.path.find("Mesh") == std::string::npos && M.path.find("Fill") == std::string::npos);
+    CHECK(plugins::List(*P3, *Src, Ms, Err));
+    W Cw, Rw;
+    vg_writer CW{ &Cw, W::Put }, RW{ &Rw, W::Put };
+    vg_reader Rd{ &K, K.size(), [](void *C, uint64_t At, void *Buf, size_t N) { std::memcpy(Buf, static_cast<std::vector<uint8_t> *>(C)->data() + At, N); return VG_OK; } };
+    char E[512] = "";
+    CHECK(P3->recognise(&Rd) == 1);
+    CHECK(P3->decode(&Rd, &CW, &RW, E, sizeof E) == VG_OK);
+    if (E[0]) std::cerr << "  decode: " << E << "\n";
+    size_t Found = 0;
+    for (auto &M : Ms) {
+        const std::string *Want = M.path == "Weltall/Content/Mesh.uasset" ? &Mesh : M.path == "Weltall/Content/Fill.ubulk" ? &Fill : nullptr;
+        if (!Want) continue;
+        ++Found;
+        CHECK(M.where == VG_IN_CONTENT && M.size == Want->size() && M.extents.size() == 1);
+        if (M.extents.size() == 1 && M.extents[0].at + M.extents[0].n <= Cw.B.size())
+            CHECK(std::memcmp(Cw.B.data() + M.extents[0].at, Want->data(), Want->size()) == 0);
+    }
+    CHECK_EQ(Found, size_t(2));
+    CHECK(Rw.B.size() < K.size() - Mesh.size());   // the stored quantum's bytes are not in the record
+    auto Out = plugins::CodedSource(*P3, std::make_shared<MemByteSource>(Cw.B), std::make_shared<MemByteSource>(Rw.B), Err);
+    CHECK(Out != nullptr);
+    if (!Out) { std::cerr << "  CodedSource: " << Err << "\n"; return; }
+    CHECK_EQ(Out->size(), uint64_t(K.size()));
+    std::vector<uint8_t> Got(K.size());
+    bool Ok = true;
+    for (size_t At = 0; At < K.size() && Ok; At += 1001) Ok = Out->preadAll(Got.data() + At, std::min<size_t>(1001, K.size() - At), At);
+    CHECK(Ok && Got == K);
 }
 
 // The console plugins through the host (src/plugins/vgseg.c and dcx.c, binder.c, …; their own tests:
@@ -12952,5 +13040,867 @@ TEST(arc_installers_through_the_host) {
         BE16(0); for (char C : std::string("thng")) F.push_back(uint8_t(C)); BE16(0); BE16(10);
         BE16(128); BE16(0xFFFF); F.push_back(0); F.push_back(0); BE16(0); BE32(0);
         Listed("MACRSRC", F, "thng/128", T2);
+    }
+}
+
+// ==========================================================================
+// arc-codecs (12-21; their own tests: test/plugins/test_xrdb.c, test_scivol.c, test_ubihx.c, test_cpacnt.c,
+// test_aklz.c, test_lzhuf.c, test_rnc.c): an X-Ray .db (an LZHUF file list, a stored file), an SCI0 resource volume
+// (an LZW resource made by scicomp, a stored one), a CPA .cnt (a masked file), an AKLZ file (lzsst_ok_abs) and an RNC1
+// file (a stream written bit by bit here) decoded through the host and made again bit for bit by CodedSource; an Hx
+// file listed, its wave object as its RIFF; a CPA sound bank listed.
+// ==========================================================================
+TEST(arc_codecs_through_the_host) {
+    std::string Text;
+    for (int I = 0; Text.size() < 9000; ++I) Text += "(instance egoActions of Code " + std::to_string(I % 29) + ")\n";
+    const std::vector<uint8_t> T(Text.begin(), Text.end());
+    auto U16 = [](std::vector<uint8_t> &B, unsigned V) { B.push_back(uint8_t(V)); B.push_back(uint8_t(V >> 8)); };
+    auto U32 = [](std::vector<uint8_t> &B, uint32_t V) { for (int I = 0; I < 4; ++I) B.push_back(uint8_t(V >> (8 * I))); };
+    // ---- XRDB: chunk 0 holds one stored file; the list chunk is LZHUF
+    {
+        std::vector<uint8_t> List, A;
+        const std::string Name = "scripts\\xr_logic.script";
+        U16(List, unsigned(16 + Name.size())); U32(List, 3000); U32(List, 3000); U32(List, 0x1234); List.insert(List.end(), Name.begin(), Name.end()); U32(List, 8);
+        std::vector<uint8_t> Lz(List.size() * 2 + 64);
+        lzhuf *W = lzhuf_new();
+        Lz.resize(lzhuf_encode(W, &lzhuf_xray, List.data(), List.size(), Lz.data(), Lz.size()));
+        lzhuf_free(W);
+        U32(A, 0); U32(A, 3000); A.insert(A.end(), T.begin(), T.begin() + 3000);
+        U32(A, 0x80000001u); U32(A, uint32_t(4 + Lz.size())); U32(A, uint32_t(List.size())); A.insert(A.end(), Lz.begin(), Lz.end());
+        NxCoded X = NxRound("XRDB", 1, A);
+        const plugins::Member *M = NxFind(X.Ms, "scripts/xr_logic.script");
+        CHECK(X.Ok && M && M->size == 3000 && std::memcmp(X.C.data() + M->extents[0].at, T.data(), 3000) == 0);
+    }
+    // ---- SCIVOL: SCI0 headers; script.012 LZW (a reset first, as Sierra's tool), text.001 stored
+    {
+        scilzw *W = scilzw_new();
+        scilzw_plan Pl = { 1, 1, 0, 3839, 0, nullptr };
+        std::vector<uint8_t> S(T.size() * 2);
+        S.resize(scilzw_encode(W, SCI_LZW0, T.data(), T.size(), &Pl, S.data(), S.size()));
+        scilzw_free(W);
+        std::vector<uint8_t> V;
+        U16(V, 2u << 11 | 12); U16(V, unsigned(S.size() + 4)); U16(V, unsigned(T.size())); U16(V, 1); V.insert(V.end(), S.begin(), S.end());
+        U16(V, 3u << 11 | 1); U16(V, 504); U16(V, 500); U16(V, 0); V.insert(V.end(), T.begin() + 7, T.begin() + 507);
+        NxCoded X = NxRound("SCIVOL", 1, V);
+        const plugins::Member *M = NxFind(X.Ms, "script.012"), *Tx = NxFind(X.Ms, "text.001");
+        CHECK(X.Ok && M && M->size == T.size() && std::memcmp(X.C.data() + M->extents[0].at, T.data(), T.size()) == 0);
+        CHECK(Tx && Tx->size == 500 && std::memcmp(X.C.data() + Tx->extents[0].at, T.data() + 7, 500) == 0);
+        CHECK(X.R.size() < 200);
+    }
+    // ---- CPACNT: one folder, one masked file of 1001 bytes (its last byte unmasked)
+    {
+        std::vector<uint8_t> A;
+        U32(A, 1); U32(A, 1); A.push_back(1); A.push_back(1); A.push_back(0x9A);
+        const std::string Dir = "Level", File = "Bar.gf";
+        U32(A, uint32_t(Dir.size())); for (char C : Dir) A.push_back(uint8_t(C ^ 0x9A));
+        A.push_back(63);
+        U32(A, 0); U32(A, uint32_t(File.size())); for (char C : File) A.push_back(uint8_t(C ^ 0x9A));
+        const uint32_t Key = 0x8D9A1766u;
+        U32(A, Key); U32(A, 0); U32(A, uint32_t(A.size() + 8)); U32(A, 1001);
+        for (size_t I = 0; I < 1001; ++I) A.push_back(I < 1000 ? uint8_t(T[I] ^ uint8_t(Key >> (8 * (I % 4)))) : T[I]);
+        NxCoded X = NxRound("CPACNT", 1, A);
+        const plugins::Member *M = NxFind(X.Ms, "Level/Bar.gf");
+        CHECK(X.Ok && M && M->size == 1001 && std::memcmp(X.C.data() + M->extents[0].at, T.data(), 1001) == 0);
+    }
+    // ---- AKLZ
+    {
+        std::vector<uint8_t> A = { 'A', 'K', 'L', 'Z', '~', '?', 'Q', 'd', '=', 0xCC, 0xCC, 0xCD, 0, 0, uint8_t(T.size() >> 8), uint8_t(T.size()) };
+        std::vector<uint8_t> S(T.size() * 2);
+        lzsst *W = lzsst_new();
+        S.resize(lzsst_ok_abs(W, T.data(), T.size(), 0, S.data(), S.size()));
+        lzsst_free(W);
+        A.insert(A.end(), S.begin(), S.end());
+        NxCoded X = NxRound("AKLZ", 1, A);
+        CHECK(X.Ok && X.C == T && X.Ms.size() == 1 && X.Ms[0].path == "data");
+    }
+    // ---- RNC: "ABCABCABC" as one chunk (a run of 3, a match of 6 at distance 3, a run of 0) by a small bit writer
+    {
+        std::vector<uint8_t> S;
+        size_t Word = 0; unsigned Used = 16;
+        auto Bit = [&](unsigned B) {
+            if (Used == 16) { Word = S.size(); S.push_back(0); S.push_back(0); Used = 0; }
+            if (B) S[Word + (Used >> 3)] |= uint8_t(1u << (Used & 7));
+            ++Used;
+        };
+        auto Bits = [&](unsigned V, unsigned N) { for (unsigned I = 0; I < N; ++I) Bit(V >> I & 1); };
+        Bits(0, 2);
+        Bits(3, 5); Bits(1, 4); Bits(0, 4); Bits(1, 4);          // runs: values 0 and 2 (codes 0, 1)
+        Bits(3, 5); Bits(0, 4); Bits(0, 4); Bits(1, 4);          // distances: value 2 only
+        Bits(4, 5); Bits(0, 4); Bits(0, 4); Bits(0, 4); Bits(1, 4);   // lengths: value 3 only
+        Bits(2, 16);
+        Bit(1); Bit(1);                                          // a run of 3 (2 + 1)
+        for (char C : std::string("ABC")) S.push_back(uint8_t(C));
+        Bit(0); Bit(0);                                          // distance 2 + 1
+        Bit(0); Bits(0, 2);                                      // length 4 + 2
+        Bit(0);                                                  // a run of 0
+        if (Used <= 8 && Word + 2 == S.size()) S.pop_back();    // the last word cut to its low byte
+        std::vector<uint8_t> A = { 'R', 'N', 'C', 1, 0, 0, 0, 9, 0, 0, 0, uint8_t(S.size()), 0, 0, 0, 0, 0, 1 };
+        A.insert(A.end(), S.begin(), S.end());
+        NxCoded X = NxRound("RNC", 1, A);
+        CHECK(X.Ok && X.C.size() == 9 && std::memcmp(X.C.data(), "ABCABCABC", 9) == 0 && X.Ms.size() == 1);
+    }
+    // ---- CPABNM: listed; a PCM sound in the first region, the bank's own ADPCM sound in the third
+    {
+        std::vector<uint8_t> A;
+        const uint32_t Ds = 44 + 32 + 2 * 92, E0 = Ds + 300, E1 = E0, E2 = E1 + 200;
+        U32(A, 0); U32(A, 44); U32(A, 1); U32(A, 44 + 32); U32(A, 2);
+        U32(A, Ds); U32(A, Ds); U32(A, Ds); U32(A, E0); U32(A, E1); U32(A, E2);
+        A.resize(44 + 32, 0);
+        auto Res = [&](uint32_t N, uint32_t Off, const std::string &Name) {
+            const size_t At = A.size(); A.resize(At + 92, 0);
+            for (int I = 0; I < 4; ++I) { A[At + 0x0C + size_t(I)] = uint8_t(N >> (8 * I)); A[At + 0x10 + size_t(I)] = uint8_t(Off >> (8 * I)); }
+            std::memcpy(A.data() + At + 0x48, Name.data(), Name.size());
+        };
+        Res(300, 0, "Pal.WAV"); Res(200, E1, "Bnk_82.bnm");
+        A.insert(A.end(), T.begin(), T.begin() + 500);
+        const vg_plugin *P = plugins::Find("CPABNM", 1);
+        CHECK(P != nullptr);
+        if (P) {
+            std::vector<plugins::Member> Ms; std::string Err;
+            MemByteSource Src(A);
+            CHECK(plugins::List(*P, Src, Ms, Err));
+            const plugins::Member *W = NxFind(Ms, "Pal.WAV"), *B = NxFind(Ms, "Bnk_82.bnm");
+            CHECK(W && W->where == VG_IN_CONTAINER && W->extents.size() == 1 && W->extents[0].at == Ds && W->size == 300);
+            CHECK(B && B->extents.size() == 1 && B->extents[0].at == E1 && B->size == 200);
+        }
+    }
+    // ---- UBIHX: listed; the wave object is its RIFF
+    {
+        std::vector<uint8_t> A;
+        U32(A, 0);
+        const size_t Ev = A.size();
+        A.insert(A.end(), T.begin(), T.begin() + 82);
+        const size_t Wv = A.size();
+        U32(A, 16); for (char C : std::string("CPCWaveFileIdObj")) A.push_back(uint8_t(C));
+        U32(A, 0x28a08021u); U32(A, 0x83bd6136u); U32(A, 3); U32(A, 0); A.push_back(0);
+        A.insert(A.end(), { 'R', 'I', 'F', 'F' }); U32(A, 400); A.insert(A.end(), T.begin(), T.begin() + 400);
+        const size_t WvN = A.size() - Wv, Idx = A.size();
+        for (int I = 0; I < 4; ++I) A[size_t(I)] = uint8_t(Idx >> (8 * I));
+        A.insert(A.end(), { 'I', 'N', 'D', 'X' }); U32(A, 2); U32(A, 2);
+        auto Ent = [&](const std::string &C, uint32_t I1, uint32_t I2, size_t At, size_t N) {
+            U32(A, uint32_t(C.size())); for (char Ch : C) A.push_back(uint8_t(Ch));
+            U32(A, I1); U32(A, I2); U32(A, uint32_t(At)); U32(A, uint32_t(N)); U32(A, 0); U32(A, 0); U32(A, 0);
+        };
+        Ent("CEventResData", 1, 0x50007, Ev, 82);
+        Ent("CPCWaveFileIdObj", 0x28a08021u, 0x83bd6136u, Wv, WvN);
+        const vg_plugin *P = plugins::Find("UBIHX", 1);
+        CHECK(P != nullptr);
+        if (!P) return;
+        std::vector<plugins::Member> Ms; std::string Err;
+        MemByteSource Src(A);
+        CHECK(plugins::List(*P, Src, Ms, Err));
+        const plugins::Member *M = NxFind(Ms, "CPCWaveFileIdObj/28a08021-83bd6136.wav"), *E = NxFind(Ms, "CEventResData/00000001-00050007");
+        CHECK(M && M->where == VG_IN_CONTAINER && M->extents.size() == 1 && M->extents[0].at == Wv + 37 && M->size == 408);
+        CHECK(E && E->extents.size() == 1 && E->extents[0].at == Ev && E->size == 82);
+    }
+}
+
+// ==========================================================================
+// (arc-leftovers) GCM 2 through the host (src/plugins/gcm.c, gcjunk.c; its own tests: test/plugins/test_gcm.c): a
+// GameCube disc whose unused space is Nintendo's padding for its ID decodes to its files' bytes and a record of a few
+// dozen bytes, and CodedSource makes the image again bit for bit.
+// ==========================================================================
+TEST(gcm2_padding_made_again_through_the_host) {
+    const vg_plugin *P = plugins::Find("GCM", 2);
+    CHECK(P != nullptr && P->decode != nullptr);
+    if (!P) return;
+    std::vector<uint8_t> G(0x30000, 0);
+    std::memcpy(G.data(), "GMSE01", 6);
+    DiscBe(G, 0x1C, 0xC2339F3Du, 4);
+    DiscBe(G, 0x2454, 0x40, 4); DiscBe(G, 0x2458, 0x10, 4);
+    DiscBe(G, 0x420, 0x2500, 4);
+    DiscBe(G, 0x424, 0x2600, 4); DiscBe(G, 0x428, 24 + 6, 4);
+    G[0x2600] = 1; DiscBe(G, 0x2608, 2, 4);
+    DiscBe(G, 0x260C, 0, 4); DiscBe(G, 0x2610, 0x21000, 4); DiscBe(G, 0x2614, 5, 4);
+    std::memcpy(G.data() + 0x2618, "a.txt", 6);
+    std::memcpy(G.data() + 0x21000, "hello", 5);
+    gcjunk_fill(reinterpret_cast<const unsigned char *>("GMSE"), 0, 0x3000, G.data() + 0x3000, 0x21000 - 0x3000);
+    gcjunk_fill(reinterpret_cast<const unsigned char *>("GMSE"), 0, 0x21005, G.data() + 0x21005, G.size() - 0x21005);
+    DiscRoundTrip(P, G, "files/a.txt", { 'h', 'e', 'l', 'l', 'o' });
+    NxCoded X = NxRound("GCM", 2, G);
+    CHECK(X.Ok && X.R.size() < 200);
+}
+
+
+// ==========================================================================
+// arc-wrappers (12-21): compression wrappers and containers through the host (their own tests: test/plugins/test_fr3.c,
+// test_yay0.c, test_iostore.c, ...). FR3: an OpenGOAL .fr3 (an 8-byte decoded size, then a zstd frame at level 1) lists "data", the
+// decoded bytes, and is made again bit for bit. YAY0: a Yay0 file written here (literals, a short and a long match, the
+// last mask word cut short into the link table as Dolphin's fonts have it) likewise. IOSTORE: a .ucas with its .utoc as
+// the side input lists its stored chunk (by its ID: no directory index), leaves its "Oodle" one unlisted, and is made
+// again bit for bit through the host's side inputs. LZ4F (a liblz4 frame), LZIP (a member the LZMA SDK makes again: no
+// stream in the record), XAR (a stored file in a folder), WIM (an uncompressed file and metadata), CASC (a data file of
+// one zlib BLTE entry and free zeros) and DWARFS (stored sections: a file of one chunk) likewise.
+// ==========================================================================
+TEST(arc_wrappers_through_the_host) {
+    std::string Text;
+    for (int I = 0; Text.size() < 40000; ++I) Text += "(define-extern *level-load-list* pair) ;; " + std::to_string(I % 53) + "\n";
+    const std::vector<uint8_t> T(Text.begin(), Text.end());
+    // ---- FR3
+    {
+        std::vector<uint8_t> F(8);
+        for (int I = 0; I < 8; ++I) F[size_t(I)] = uint8_t(uint64_t(T.size()) >> (8 * I));
+        std::vector<uint8_t> Z(ZSTD_compressBound(T.size()));
+        const size_t Zn = ZSTD_compress(Z.data(), Z.size(), T.data(), T.size(), 1);
+        CHECK(!ZSTD_isError(Zn));
+        F.insert(F.end(), Z.begin(), Z.begin() + long(Zn));
+        NxCoded X = NxRound("FR3", 1, F);
+        CHECK(X.Ok && X.C == T && X.Ms.size() == 1 && X.Ms[0].path == "data");
+    }
+    // ---- YAY0: masks 1110 0..., literals "abc", a match of 3 at distance 3, then a long match (length byte) at distance 6
+    {
+        std::vector<uint8_t> A = { 'Y', 'a', 'y', '0' };
+        auto BE32 = [](std::vector<uint8_t> &B, uint32_t V) { for (int I = 3; I >= 0; --I) B.push_back(uint8_t(V >> (8 * I))); };
+        const uint32_t Dn = 3 + 3 + 40;
+        BE32(A, Dn); BE32(A, 16 + 2); BE32(A, 16 + 2 + 4);   // the link table 2 bytes into the only mask word
+        A.push_back(0xE0); A.push_back(0x00);                   // mask word E0 00 | (its last two bytes are the links')
+        A.push_back(0x10); A.push_back(0x02);                   // link: N 1 (3 bytes), distance 3
+        A.push_back(0x00); A.push_back(0x05);                   // link: N 0 (length byte), distance 6
+        A.push_back('a'); A.push_back('b'); A.push_back('c'); A.push_back(40 - 18);
+        std::vector<uint8_t> D = { 'a', 'b', 'c', 'a', 'b', 'c' };
+        for (int I = 0; I < 40; ++I) D.push_back(D[D.size() - 6]);
+        NxCoded X = NxRound("YAY0", 1, A);
+        CHECK(X.Ok && X.C == D && X.Ms.size() == 1 && X.Ms[0].path == "data");
+    }
+    // ---- IOSTORE: a .ucas of one stored block and one "Oodle" one, its .utoc (version 8, no index) the side input
+    {
+        std::vector<uint8_t> Ucas(T.begin(), T.begin() + 3000), Toc;
+        Ucas.resize(3008, 0);                                   // (fill to 16)
+        for (int I = 0; I < 500; ++I) Ucas.push_back(uint8_t(I * 37 + 11));
+        auto L = [](std::vector<uint8_t> &B, uint64_t V, int N) { for (int I = 0; I < N; ++I) B.push_back(uint8_t(V >> (8 * I))); };
+        auto B40 = [](std::vector<uint8_t> &B, uint64_t V) { for (int I = 4; I >= 0; --I) B.push_back(uint8_t(V >> (8 * I))); };
+        const char *Magic = "-==--==--==--==-";
+        Toc.insert(Toc.end(), Magic, Magic + 16);
+        L(Toc, 8, 4); L(Toc, 144, 4); L(Toc, 2, 4); L(Toc, 2, 4); L(Toc, 12, 4); L(Toc, 1, 4); L(Toc, 32, 4); L(Toc, 65536, 4);
+        L(Toc, 0, 4); L(Toc, 1, 4); L(Toc, 7, 8); Toc.resize(Toc.size() + 16, 0); L(Toc, 1, 4); L(Toc, 0, 4);
+        L(Toc, ~0ull, 8); L(Toc, 0, 4); L(Toc, 0, 4); Toc.resize(144, 0);
+        L(Toc, 0x55, 8); L(Toc, 0, 3); Toc.push_back(2);          // chunk 0: BulkData, stored
+        L(Toc, 0x66, 8); L(Toc, 0, 3); Toc.push_back(2);          // chunk 1: BulkData, "Oodle"
+        B40(Toc, 0); B40(Toc, 3000); B40(Toc, 65536); B40(Toc, 4000);
+        L(Toc, 0, 5); L(Toc, 3000, 3); L(Toc, 3000, 3); Toc.push_back(0);
+        L(Toc, 3008, 5); L(Toc, 500, 3); L(Toc, 4000, 3); Toc.push_back(1);
+        const char *Oodle = "Oodle";
+        Toc.insert(Toc.end(), Oodle, Oodle + 5); Toc.resize(Toc.size() + 27, 0);
+        Toc.resize(Toc.size() + 48, 0);
+        const vg_plugin *P = plugins::Find("IOSTORE", 1);
+        CHECK(P != nullptr && P->nsides == 1);
+        if (!P) return;
+        std::vector<std::shared_ptr<ByteSource>> Sides = { std::make_shared<MemByteSource>(Toc) };
+        MemByteSource USrc(Ucas);
+        std::vector<plugins::Member> Ms;
+        std::string Err;
+        CHECK(plugins::List(*P, USrc, Ms, Err, Sides));
+        const plugins::Member *M = NxFind(Ms, "_chunks/BulkData/550000000000000000000002");
+        CHECK(M && M->size == 3000 && Ms.size() == 3);
+        vg_reader Rd = PcReader(Ucas), Sd = PcReader(Toc);
+        PcW Cw, Rw; vg_writer CW{ &Cw, PcW::Put }, RW{ &Rw, PcW::Put };
+        char E[512] = "";
+        CHECK(P->decode_sides(&Rd, &Sd, &CW, &RW, E, sizeof E) == VG_OK);
+        CHECK(Cw.B.size() == 3000 && std::memcmp(Cw.B.data(), T.data(), 3000) == 0);
+        auto Out = plugins::CodedSource(*P, std::make_shared<MemByteSource>(Cw.B), std::make_shared<MemByteSource>(Rw.B), Err, Sides);
+        CHECK(Out != nullptr);
+        if (!Out) return;
+        std::vector<uint8_t> Got(Ucas.size());
+        CHECK(Out->size() == Ucas.size() && Out->preadAll(Got.data(), Got.size(), 0) && Got == Ucas);
+    }
+    // ---- LZ4F: a frame of liblz4's, its blocks kept as ops
+    {
+        std::vector<uint8_t> F(LZ4F_compressFrameBound(T.size(), nullptr));
+        F.resize(LZ4F_compressFrame(F.data(), F.size(), T.data(), T.size(), nullptr));
+        NxCoded X = NxRound("LZ4F", 1, F);
+        CHECK(X.Ok && X.C == T && X.Ms.size() == 1 && X.Ms[0].path == "data");
+    }
+    // ---- LZIP: a version 1 member whose stream the LZMA SDK makes again at lzip's settings
+    {
+        std::vector<uint8_t> F = { 'L', 'Z', 'I', 'P', 1, 16 }, Z(T.size() + 4096);
+        uint8_t Props[5];
+        size_t Zn = Z.size();
+        CHECK(lzma_sdk920_encode(T.data(), T.size(), 1u << 16, 3, 0, 2, 36, 1, 1, 4, 1, Props, Z.data(), &Zn) == 0);
+        F.insert(F.end(), Z.begin(), Z.begin() + long(Zn));
+        auto L = [&](uint64_t V, int N) { for (int I = 0; I < N; ++I) F.push_back(uint8_t(V >> (8 * I))); };
+        L(crc32(0, T.data(), uInt(T.size())), 4); L(T.size(), 8); L(F.size() + 8, 8);
+        NxCoded X = NxRound("LZIP", 1, F);
+        CHECK(X.Ok && X.C == T && X.Ms.size() == 1 && X.R.size() < 200);
+    }
+    // ---- XAR: one stored file in a folder
+    {
+        const std::string Toc = "<?xml version=\"1.0\"?><xar><toc><file id=\"1\"><name>d</name><type>directory</type><file id=\"2\">"
+                                "<name>f.txt</name><type>file</type><data><offset>0</offset><length>1000</length><size>1000</size>"
+                                "<encoding style=\"application/octet-stream\"/></data></file></file></toc></xar>";
+        std::vector<uint8_t> Tz(compressBound(uLong(Toc.size())));
+        uLongf Tn = uLongf(Tz.size());
+        compress2(Tz.data(), &Tn, (const Bytef *)Toc.data(), uLong(Toc.size()), 6);
+        std::vector<uint8_t> F = { 'x', 'a', 'r', '!', 0, 28, 0, 1 };
+        auto B = [&](uint64_t V, int N) { for (int I = N - 1; I >= 0; --I) F.push_back(uint8_t(V >> (8 * I))); };
+        B(Tn, 8); B(Toc.size(), 8); B(0, 4);
+        F.insert(F.end(), Tz.begin(), Tz.begin() + long(Tn));
+        F.insert(F.end(), T.begin(), T.begin() + 1000);
+        NxCoded X = NxRound("XAR", 1, F);
+        const plugins::Member *M = NxFind(X.Ms, "d/f.txt");
+        CHECK(X.Ok && M && M->size == 1000 && std::memcmp(X.C.data() + M->extents[0].at, T.data(), 1000) == 0);
+    }
+    // ---- WIM: one uncompressed file, uncompressed metadata
+    {
+        std::vector<uint8_t> F(208, 0), Meta;
+        auto Put = [](std::vector<uint8_t> &V, size_t At, uint64_t X, int N) { for (int I = 0; I < N; ++I) V[At + size_t(I)] = uint8_t(X >> (8 * I)); };
+        auto Res = [&](std::vector<uint8_t> &V, size_t At, uint64_t Size, unsigned Fl, uint64_t Off) { Put(V, At, Size, 7); V[At + 7] = uint8_t(Fl); Put(V, At + 8, Off, 8); Put(V, At + 16, Size, 8); };
+        const size_t FileAt = F.size();
+        F.insert(F.end(), T.begin(), T.begin() + 700);
+        Meta.resize(8, 0); Put(Meta, 0, 8, 4);
+        auto Dentry = [&](const std::string &Name, uint32_t Attr, uint64_t Sub, int Sha) {
+            const size_t At = Meta.size();
+            Meta.resize(At + 0x66 + 2 * Name.size() + 2, 0);
+            Put(Meta, At + 8, Attr, 4); Put(Meta, At + 16, Sub, 8);
+            if (Sha) Meta[At + 0x40] = uint8_t(Sha);
+            Put(Meta, At + 0x64, 2 * Name.size(), 2);
+            for (size_t I = 0; I < Name.size(); ++I) Meta[At + 0x66 + 2 * I] = uint8_t(Name[I]);
+            while ((Meta.size() - At) % 8) Meta.push_back(0);
+            Put(Meta, At, Meta.size() - At, 8);
+            return At;
+        };
+        const size_t Root = Dentry("", 0x10, 0, 0);
+        Put(Meta, Root + 16, Meta.size(), 8);
+        Dentry("w.txt", 0x20, 0, 7);
+        Meta.resize(Meta.size() + 8, 0);
+        const size_t MetaAt = F.size();
+        F.insert(F.end(), Meta.begin(), Meta.end());
+        const size_t LtAt = F.size();
+        F.resize(F.size() + 100, 0);
+        Res(F, LtAt, 700, 0, FileAt); F[LtAt + 24] = 1; F[LtAt + 26] = 1; F[LtAt + 30] = 7;
+        Res(F, LtAt + 50, Meta.size(), 2, MetaAt); F[LtAt + 74] = 1; F[LtAt + 76] = 1; F[LtAt + 80] = 9;
+        std::memcpy(F.data(), "MSWIM\0\0\0", 8);
+        Put(F, 8, 208, 4); Put(F, 12, 0x10D00, 4); Put(F, 20, 32768, 4); Put(F, 40, 1, 2); Put(F, 42, 1, 2); Put(F, 44, 1, 4);
+        Res(F, 48, 100, 2, LtAt);
+        NxCoded X = NxRound("WIM", 1, F);
+        const plugins::Member *M = NxFind(X.Ms, "w.txt");
+        CHECK(X.Ok && M && M->size == 700 && std::memcmp(X.C.data() + M->extents[0].at, T.data(), 700) == 0);
+    }
+    // ---- CASC: a data file of the 16 segment headers and one BLTE entry of a 'Z' chunk, then zeros
+    {
+        std::vector<uint8_t> F;
+        auto L32 = [&](uint32_t V) { for (int I = 0; I < 4; ++I) F.push_back(uint8_t(V >> (8 * I))); };
+        auto B32 = [&](uint32_t V) { for (int I = 3; I >= 0; --I) F.push_back(uint8_t(V >> (8 * I))); };
+        for (int K = 0; K < 16; ++K) { F.resize(F.size() + 16, uint8_t(K)); L32(30); F.push_back(1); F.push_back(0); L32(0); L32(0); }
+        std::vector<uint8_t> Z(compressBound(uLong(T.size())));
+        uLongf Zn = uLongf(Z.size());
+        compress2(Z.data(), &Zn, T.data(), uLong(T.size()), 6);
+        const size_t At = F.size();
+        for (int I = 0; I < 16; ++I) F.push_back(uint8_t(0xA0 + I));
+        L32(uint32_t(30 + 12 + 24 + 1 + Zn)); F.push_back(0); F.push_back(0); L32(0); L32(0);
+        F.insert(F.end(), { 'B', 'L', 'T', 'E' }); B32(12 + 24); F.push_back(0x0F); F.push_back(0); F.push_back(0); F.push_back(1);
+        B32(uint32_t(1 + Zn)); B32(uint32_t(T.size())); F.resize(F.size() + 16, 0x5A);
+        F.push_back('Z'); F.insert(F.end(), Z.begin(), Z.begin() + long(Zn));
+        (void)At;
+        F.resize(F.size() + 8192, 0);
+        NxCoded X = NxRound("CASC", 1, F);
+        const plugins::Member *M = NxFind(X.Ms, "afaeadacabaaa9a8a7a6a5a4a3a2a1a0");
+        CHECK(X.Ok && M && M->size == T.size() && std::memcmp(X.C.data() + M->extents[0].at, T.data(), T.size()) == 0);
+        CHECK(X.R.size() < 2000);   // (the zeros come from the content)
+    }
+    // ---- DWARFS: an image of stored sections (a schema of frozen layouts, metadata laid out by it): one file in one block
+    {
+        auto Vi = [](std::vector<uint8_t> &B, uint64_t V) { while (V >= 0x80) { B.push_back(uint8_t(V | 0x80)); V >>= 7; } B.push_back(uint8_t(V)); };
+        auto Zz = [&](std::vector<uint8_t> &B, int64_t V) { Vi(B, (uint64_t(V) << 1) ^ uint64_t(V >> 63)); };
+        struct Fld { int Id, Lay, Off; };
+        struct Lay { int Size, Bits; std::vector<Fld> F; };
+        // 0 u32, 1 bool, 2 list<u32>, 3 chunk, 4 list<chunk>, 5 dir, 6 list<dir>, 7 inode, 8 list<inode>, 9 dent, 10 list<dent>,
+        // 11 opt list<dent>, 12 string, 13 strtab, 14 opt strtab, 15 root
+        const std::vector<Lay> Ls = {
+            { 0, 32, {} }, { 0, 1, {} }, { 8, 64, { { 1, 0, 0 }, { 2, 0, -32 }, { 3, 0, 0 } } },
+            { 12, 96, { { 1, 0, 0 }, { 2, 0, -32 }, { 3, 0, -64 } } }, { 8, 64, { { 1, 0, 0 }, { 2, 0, -32 }, { 3, 3, 0 } } },
+            { 4, 32, { { 2, 0, 0 } } }, { 8, 64, { { 1, 0, 0 }, { 2, 0, -32 }, { 3, 5, 0 } } },
+            { 4, 32, { { 2, 0, 0 } } }, { 8, 64, { { 1, 0, 0 }, { 2, 0, -32 }, { 3, 7, 0 } } },
+            { 8, 64, { { 1, 0, 0 }, { 2, 0, -32 } } }, { 8, 64, { { 1, 0, 0 }, { 2, 0, -32 }, { 3, 9, 0 } } },
+            { 9, 72, { { 1, 1, 0 }, { 2, 10, 1 } } }, { 8, 64, { { 1, 0, 0 }, { 2, 0, -32 } } },
+            { 17, 136, { { 1, 12, 0 }, { 3, 2, 8 }, { 4, 1, 16 } } }, { 18, 144, { { 1, 1, 0 }, { 2, 13, 1 } } },
+            { 75, 600, { { 1, 4, 0 }, { 2, 6, 8 }, { 3, 8, 16 }, { 4, 2, 24 }, { 6, 2, 32 }, { 9, 2, 40 }, { 19, 11, 48 }, { 24, 14, 57 } } } };
+        std::vector<uint8_t> Sch = { 0x2B };
+        Vi(Sch, Ls.size()); Sch.push_back(0x4C);
+        for (size_t K = 0; K < Ls.size(); ++K) {
+            Zz(Sch, int64_t(K));
+            Sch.push_back(0x15); Zz(Sch, Ls[K].Size); Sch.push_back(0x14); Zz(Sch, Ls[K].Bits);
+            if (!Ls[K].F.empty()) {
+                Sch.push_back(0x1B); Vi(Sch, Ls[K].F.size()); Sch.push_back(0x4C);
+                for (const Fld &Fd : Ls[K].F) { Zz(Sch, Fd.Id); Sch.push_back(0x14); Zz(Sch, Fd.Lay); Sch.push_back(0x14); Zz(Sch, Fd.Off); Sch.push_back(0); }
+            }
+            Sch.push_back(0);
+        }
+        Sch.push_back(0x14); Zz(Sch, 15); Sch.push_back(0);
+        std::vector<uint8_t> M(75, 0);
+        auto P32 = [&](size_t At, uint32_t V) { for (int I = 0; I < 4; ++I) M[At + size_t(I)] = uint8_t(V >> (8 * I)); };
+        auto List = [&](size_t Field, uint32_t Count, size_t Isize) { const size_t At = M.size(); P32(Field, uint32_t(At - Field)); P32(Field + 4, Count); M.resize(At + Count * Isize, 0); return At; };
+        size_t C = List(0, 1, 12); P32(C, 0); P32(C + 4, 0); P32(C + 8, 5000);          // one chunk: block 0 [0, 5000)
+        C = List(8, 2, 4); P32(C, 1); P32(C + 4, 2);                                     // the root's entries: [1, 2)
+        C = List(16, 2, 4); P32(C, 0); P32(C + 4, 1);                                    // inodes: the root, the file
+        C = List(24, 2, 4); P32(C, 0); P32(C + 4, 1);                                    // chunk table
+        List(32, 0, 4);
+        C = List(40, 2, 4); P32(C, 040755); P32(C + 4, 0100644);                          // modes
+        M[48] = 1; C = List(49, 2, 8); P32(C, 0); P32(C + 4, 0); P32(C + 8, 1); P32(C + 12, 1);
+        M[57] = 1; C = List(58, 5, 1); std::memcpy(M.data() + C, "f.bin", 5);
+        C = List(66, 3, 4); P32(C, 0); P32(C + 4, 0); P32(C + 8, 5);
+        std::vector<uint8_t> F;
+        auto Sec = [&](uint32_t Num, unsigned Type, const uint8_t *P, size_t N) {
+            F.insert(F.end(), { 'D', 'W', 'A', 'R', 'F', 'S', 2, 5 }); F.resize(F.size() + 40, 0x33);
+            for (int I = 0; I < 4; ++I) F.push_back(uint8_t(Num >> (8 * I)));
+            F.push_back(uint8_t(Type)); F.push_back(0); F.push_back(0); F.push_back(0);
+            for (int I = 0; I < 8; ++I) F.push_back(uint8_t(uint64_t(N) >> (8 * I)));
+            F.insert(F.end(), P, P + N);
+        };
+        Sec(0, 0, T.data(), 5000);
+        Sec(1, 7, Sch.data(), Sch.size());
+        Sec(2, 8, M.data(), M.size());
+        NxCoded X = NxRound("DWARFS", 1, F);
+        const plugins::Member *Mb = NxFind(X.Ms, "f.bin");
+        CHECK(X.Ok && Mb && Mb->size == 5000 && std::memcmp(X.C.data() + Mb->extents[0].at, T.data(), 5000) == 0);
+    }
+}
+
+// ==========================================================================
+// arc-classic's plugins through the host (src/plugins/rsdk.c, wolf.c, eessa.c, fodat.c (FODAT2, FODAT1), mohawk.c, mw4vbd.c, eatpk.c,
+// dk2sdt.c, dbpf.c, flutf.c, jj2.c, opck.c, nwn2trn.c; their own tests: test/plugins/test_<name>.c). Each case builds a small
+// container as the game lays it out: a coded one decodes through the host and CodedSource makes it again bit for bit
+// (its members its decoded bytes); a listed one lists its members as ranges of the container at their bytes.
+// ==========================================================================
+extern "C" void rsdk3_obfuscate(const unsigned char *src, uint64_t n, unsigned char *dst);
+namespace {
+void AcLe(std::vector<uint8_t> &B, uint64_t V, int N) { for (int I = 0; I < N; ++I) B.push_back(uint8_t(V >> (8 * I))); }
+void AcBe(std::vector<uint8_t> &B, uint64_t V, int N) { for (int I = N - 1; I >= 0; --I) B.push_back(uint8_t(V >> (8 * I))); }
+void AcStr(std::vector<uint8_t> &B, const std::string &S) { B.insert(B.end(), S.begin(), S.end()); }
+std::vector<uint8_t> AcText(size_t N, int Seed) { std::vector<uint8_t> V(N); for (size_t I = 0; I < N; ++I) V[I] = uint8_t("level tile sprite sound pack "[(I * 3 + size_t(Seed) + I / 50) % 29]); return V; }
+std::vector<plugins::Member> AcList(const char *Name, const std::vector<uint8_t> &B, const std::vector<std::shared_ptr<ByteSource>> &Sides = {}) {
+    std::vector<plugins::Member> Ms;
+    const vg_plugin *P = plugins::Find(Name, 1);
+    CHECK(P != nullptr);
+    if (!P) return Ms;
+    if (Sides.empty()) { vg_reader Rd = PcReader(B); CHECK(P->recognise(&Rd) == 1); }
+    MemByteSource Src(B);
+    std::string Err;
+    CHECK(plugins::List(*P, Src, Ms, Err, Sides));
+    if (!Err.empty()) std::cerr << "  " << Name << ": " << Err << "\n";
+    return Ms;
+}
+bool AcAt(const std::vector<plugins::Member> &Ms, const std::string &Path, const std::vector<uint8_t> &Base, const std::vector<uint8_t> &Want) {
+    const plugins::Member *M = NxFind(Ms, Path);
+    if (!M || M->size != Want.size() || M->extents.size() != (Want.empty() ? 0u : 1u)) { std::cerr << "  member " << Path << "\n"; return false; }
+    return Want.empty() || (M->extents[0].at + M->size <= Base.size() && std::memcmp(Base.data() + M->extents[0].at, Want.data(), Want.size()) == 0);
+}
+} // namespace
+
+TEST(arc_classic_rsdk3_through_the_host) {
+    const auto A = AcText(5000, 1), Bv = AcText(777, 2);
+    std::vector<uint8_t> F;
+    const std::string D = "Data/Game/";
+    AcLe(F, 6 + 5 + D.size(), 4); AcLe(F, 1, 2);
+    F.push_back(uint8_t(D.size())); for (char C : D) F.push_back(uint8_t(C ^ (0xFF - D.size()))); AcLe(F, 0, 4);
+    for (auto [Name, V] : { std::pair<std::string, const std::vector<uint8_t> *>{ "GameConfig.bin", &A }, { "Credits.txt", &Bv } }) {
+        F.push_back(uint8_t(Name.size())); for (char C : Name) F.push_back(uint8_t(C ^ 0xFF)); AcLe(F, V->size(), 4);
+        std::vector<uint8_t> O(V->size()); rsdk3_obfuscate(V->data(), V->size(), O.data()); F.insert(F.end(), O.begin(), O.end());
+    }
+    NxCoded X = NxRound("RSDK3", 1, F);
+    CHECK(X.Ok && NxFind(X.Ms, "Data/Game/GameConfig.bin") && AcAt(X.Ms, "Data/Game/Credits.txt", X.C, Bv));
+    CHECK(X.C.size() == A.size() + Bv.size() && X.R.size() < 200);
+}
+
+TEST(arc_classic_wolf_through_the_host) {
+    // a balanced tree: nodes 0..127 pair the bytes, the levels above pair the nodes, the root is node 254
+    std::vector<uint8_t> Dict;
+    std::vector<std::pair<int, int>> N(255);
+    for (int K = 0; K < 128; ++K) N[K] = { 2 * K, 2 * K + 1 };
+    for (int L = 128, Prev = 0, W = 64; W >= 1; Prev += W * 2, L += W, W /= 2)
+        for (int J = 0; J < W; ++J) N[L + J] = { 256 + Prev + 2 * J, 256 + Prev + 2 * J + 1 };
+    for (auto &[A0, A1] : N) { AcLe(Dict, A0, 2); AcLe(Dict, A1, 2); }
+    AcLe(Dict, 0, 4);
+    std::vector<std::vector<int>> Code(256);
+    std::function<void(int, std::vector<int>)> Walk = [&](int Node, std::vector<int> P) {
+        for (int B = 0; B < 2; ++B) { int V = B ? N[Node].second : N[Node].first; auto Q = P; Q.push_back(B); if (V < 256) Code[V] = Q; else Walk(V - 256, Q); }
+    };
+    Walk(254, {});
+    const auto C0 = AcText(3000, 3), C1 = AcText(500, 4);
+    std::vector<uint8_t> G, Head;
+    for (auto *C : { &C0, &C1 }) {
+        AcLe(Head, G.size(), 3);
+        AcLe(G, C->size(), 4);
+        std::vector<int> Bits; for (uint8_t Byte : *C) for (int B : Code[Byte]) Bits.push_back(B);
+        for (size_t I = 0; I < Bits.size(); I += 8) { uint8_t V = 0; for (size_t K = 0; K < 8 && I + K < Bits.size(); ++K) V |= uint8_t(Bits[I + K] << K); G.push_back(V); }
+    }
+    AcLe(Head, G.size(), 3);
+    const vg_plugin *P = plugins::Find("WOLFVGA", 1);
+    CHECK(P != nullptr && P->nsides == 2);
+    if (!P) return;
+    std::vector<std::shared_ptr<ByteSource>> Sides = { std::make_shared<MemByteSource>(Head), std::make_shared<MemByteSource>(Dict) };
+    auto Ms = AcList("WOLFVGA", G, Sides);
+    CHECK(Ms.size() == 2 && NxFind(Ms, "0000") && NxFind(Ms, "0001") && NxFind(Ms, "0001")->size == 500);
+    PcW Cw, Rw; vg_writer CW{ &Cw, PcW::Put }, RW{ &Rw, PcW::Put };
+    vg_reader Rd = PcReader(G), S[2] = { PcReader(Head), PcReader(Dict) };
+    char E[512] = "";
+    CHECK(P->decode_sides(&Rd, S, &CW, &RW, E, sizeof E) == VG_OK);
+    CHECK(Cw.B.size() == 3500 && std::memcmp(Cw.B.data(), C0.data(), 3000) == 0);
+    std::string Err;
+    auto Out = plugins::CodedSource(*P, std::make_shared<MemByteSource>(Cw.B), std::make_shared<MemByteSource>(Rw.B), Err, Sides);
+    CHECK(Out != nullptr);
+    std::vector<uint8_t> Got(G.size());
+    CHECK(Out && Out->size() == G.size() && Out->preadAll(Got.data(), Got.size(), 0) && Got == G);
+    // VSWAP: 1 wall, 1 sprite, 1 sound; AUDIOT by AUDIOHED
+    std::vector<uint8_t> V;
+    AcLe(V, 3, 2); AcLe(V, 1, 2); AcLe(V, 2, 2);
+    const uint32_t At = 6 + 18;
+    AcLe(V, At, 4); AcLe(V, At + 4096, 4); AcLe(V, At + 4096 + 100, 4); AcLe(V, 4096, 2); AcLe(V, 100, 2); AcLe(V, 7, 2);
+    const auto Pages = AcText(4096 + 107, 5);
+    V.insert(V.end(), Pages.begin(), Pages.end());
+    auto Vs = AcList("WOLFVSWAP", V);
+    CHECK(AcAt(Vs, "walls/0000", V, std::vector<uint8_t>(Pages.begin(), Pages.begin() + 4096)) && AcAt(Vs, "sounds/0000", V, std::vector<uint8_t>(Pages.end() - 7, Pages.end())));
+    std::vector<uint8_t> Hed; AcLe(Hed, 0, 4); AcLe(Hed, 60, 4); AcLe(Hed, 100, 4);
+    auto As = AcList("WOLFAUD", AcText(100, 6), { std::make_shared<MemByteSource>(Hed) });
+    CHECK(As.size() == 2 && NxFind(As, "0001") && NxFind(As, "0001")->extents[0].at == 60);
+}
+
+TEST(arc_classic_eessa_through_the_host) {
+    const auto A = AcText(9000, 7), Bv = AcText(300, 8);
+    dcl *W = dcl_new();
+    std::vector<uint8_t> Z(20000); size_t Zn = 0;
+    CHECK(dcl_implode(W, A.data(), A.size(), 0, 6, Z.data(), Z.size(), &Zn) == 0);
+    dcl_free(W);
+    std::vector<uint8_t> F1; AcStr(F1, "PK01"); AcLe(F1, A.size(), 4); AcLe(F1, 0, 4); F1.insert(F1.end(), Z.begin(), Z.begin() + long(Zn));
+    const std::string N1 = "civilizations\\a.civ", N2 = "scenarios\\b.jpg";
+    const uint32_t Dl = uint32_t(16 * 2 + N1.size() + 1 + N2.size() + 1), At1 = 16 + Dl, At2 = At1 + uint32_t(F1.size());
+    std::vector<uint8_t> F; AcStr(F, "rass"); AcLe(F, 1, 4); AcLe(F, 0, 4); AcLe(F, Dl, 4);
+    AcLe(F, N1.size() + 1, 4); AcStr(F, N1); F.push_back(0); AcLe(F, At1, 4); AcLe(F, At2 - 1, 4); AcLe(F, F1.size(), 4);
+    AcLe(F, N2.size() + 1, 4); AcStr(F, N2); F.push_back(0); AcLe(F, At2, 4); AcLe(F, At2 + Bv.size() - 1, 4); AcLe(F, Bv.size(), 4);
+    F.insert(F.end(), F1.begin(), F1.end()); F.insert(F.end(), Bv.begin(), Bv.end());
+    NxCoded X = NxRound("EESSA", 1, F);
+    CHECK(X.Ok && AcAt(X.Ms, "civilizations/a.civ", X.C, A) && AcAt(X.Ms, "scenarios/b.jpg", X.C, Bv) && X.R.size() < 300);
+}
+
+TEST(arc_classic_fodat2_through_the_host) {
+    const auto A = AcText(20000, 9), Bv = AcText(400, 10);
+    uLongf Zn = compressBound(uLong(A.size())); std::vector<uint8_t> Z(Zn);
+    compress2(Z.data(), &Zn, A.data(), uLong(A.size()), 9);
+    std::vector<uint8_t> F(Z.begin(), Z.begin() + long(Zn)), D;
+    F.insert(F.end(), Bv.begin(), Bv.end());
+    AcLe(D, 2, 4);
+    for (auto [Name, Type, Real, Packed, Off] : { std::tuple<std::string, int, size_t, size_t, size_t>{ "art\\a.frm", 1, A.size(), size_t(Zn), 0 }, { "text\\b.msg", 0, Bv.size(), Bv.size(), size_t(Zn) } }) {
+        AcLe(D, Name.size(), 4); AcStr(D, Name); D.push_back(uint8_t(Type)); AcLe(D, Real, 4); AcLe(D, Packed, 4); AcLe(D, Off, 4);
+    }
+    F.insert(F.end(), D.begin(), D.end()); AcLe(F, D.size(), 4); AcLe(F, F.size() + 4, 4);
+    NxCoded X = NxRound("FODAT2", 1, F);
+    CHECK(X.Ok && AcAt(X.Ms, "art/a.frm", X.C, A) && AcAt(X.Ms, "text/b.msg", X.C, Bv) && X.R.size() < 400);
+}
+
+TEST(arc_classic_listed_formats_through_the_host) {
+    // MOHAWK: one PICT resource, the directory after the file
+    {
+        const auto A = AcText(600, 11);
+        std::vector<uint8_t> Dir;
+        AcBe(Dir, 20, 2); AcBe(Dir, 1, 2); AcStr(Dir, "PICT"); AcBe(Dir, 12, 2); AcBe(Dir, 18, 2);
+        AcBe(Dir, 1, 2); AcBe(Dir, 100, 2); AcBe(Dir, 1, 2);   // (resource table at 12: one, id 100, file 1)
+        AcBe(Dir, 0, 2);                                       // (the name table at 18: none; the strings at 20: none)
+        const uint32_t Fto = uint32_t(Dir.size());
+        AcBe(Dir, 1, 4); AcBe(Dir, 28, 4); AcBe(Dir, 600, 2); Dir.push_back(0); Dir.push_back(0); AcBe(Dir, 0, 2);
+        const uint32_t Total = 28 + 600 + uint32_t(Dir.size());
+        std::vector<uint8_t> F; AcStr(F, "MHWK"); AcBe(F, Total - 8, 4); AcStr(F, "RSRC"); AcBe(F, 0x100, 2); AcBe(F, 1, 2);
+        AcBe(F, Total, 4); AcBe(F, 28 + 600, 4); AcBe(F, Fto, 2); AcBe(F, 14, 2);
+        F.insert(F.end(), A.begin(), A.end()); F.insert(F.end(), Dir.begin(), Dir.end());
+        auto Ms = AcList("MOHAWK", F);
+        CHECK(AcAt(Ms, "PICT/00100", F, A));
+    }
+    // MW4VBD: a stored file and a compressed one kept whole as ".vbdz"
+    {
+        const auto A = AcText(300, 12), Z = AcText(50, 13);
+        std::vector<uint8_t> Dir;
+        for (auto [Name, Us, Cs, Off] : { std::tuple<std::string, uint32_t, uint32_t, uint32_t>{ "audio\\a.wav", 300, 300, 0 }, { "missions\\b.lights", 900, 50, 300 } }) {
+            AcLe(Dir, 0x01c268c66c68c6cbull, 8); AcLe(Dir, Us, 4); AcLe(Dir, Cs, 4); AcLe(Dir, Off, 4); AcLe(Dir, 0, 2); Dir.push_back(uint8_t(Name.size())); AcStr(Dir, Name);
+        }
+        std::vector<uint8_t> F; AcStr(F, "#VBD"); AcLe(F, 4, 4); AcLe(F, 0x3f, 4); AcLe(F, 20 + Dir.size(), 4); AcLe(F, 2, 2); AcLe(F, 2, 2);
+        F.insert(F.end(), Dir.begin(), Dir.end()); F.insert(F.end(), A.begin(), A.end()); F.insert(F.end(), Z.begin(), Z.end());
+        auto Ms = AcList("MW4VBD", F);
+        CHECK(AcAt(Ms, "audio/a.wav", F, A) && AcAt(Ms, "missions/b.lights.vbdz", F, Z));
+    }
+    // DK2SDT: two clips
+    {
+        const auto A = AcText(200, 14), Bv = AcText(90, 15);
+        std::vector<uint8_t> F; AcLe(F, 2, 4); AcLe(F, 12, 4); AcLe(F, 12 + 40 + 200, 4);
+        for (auto [Name, V] : { std::pair<std::string, const std::vector<uint8_t> *>{ "door.mp2", &A }, { "puff.mp2", &Bv } }) {
+            AcLe(F, 40, 4); AcLe(F, V->size(), 4); AcStr(F, Name); for (size_t I = Name.size(); I < 16; ++I) F.push_back(0);
+            AcLe(F, 0x24105622, 4); AcLe(F, 0, 4); AcLe(F, V->size() * 5, 4); AcLe(F, 0, 4); F.insert(F.end(), V->begin(), V->end());
+        }
+        auto Ms = AcList("DK2SDT", F);
+        CHECK(AcAt(Ms, "door.mp2", F, A) && AcAt(Ms, "puff.mp2", F, Bv));
+    }
+    // OPCK: two files
+    {
+        const auto A = AcText(120, 16), Bv = AcText(33, 17);
+        const std::string N1 = "data/a.json", N2 = "data/shader/b.png";
+        const uint32_t Dl = uint32_t(20 + N1.size() + N2.size()), At = 20 + Dl;
+        std::vector<uint8_t> F; AcStr(F, "OPCK"); AcLe(F, 3, 4); AcLe(F, 0x24020201, 4); AcLe(F, Dl, 4); AcLe(F, 2, 4);
+        AcLe(F, N1.size(), 2); AcStr(F, N1); AcLe(F, At, 4); AcLe(F, 120, 4);
+        AcLe(F, N2.size(), 2); AcStr(F, N2); AcLe(F, At + 120, 4); AcLe(F, 33, 4);
+        F.insert(F.end(), A.begin(), A.end()); F.insert(F.end(), Bv.begin(), Bv.end());
+        auto Ms = AcList("OPCK", F);
+        CHECK(AcAt(Ms, "data/a.json", F, A) && AcAt(Ms, "data/shader/b.png", F, Bv));
+    }
+    // FLUTF: the root, a folder, one data node
+    {
+        const auto A = AcText(64, 18);
+        const std::string Names = std::string("\\\0Audio\0clip", 13);
+        std::vector<uint8_t> F; AcStr(F, "UTF "); AcLe(F, 0x101, 4); AcLe(F, 56, 4); AcLe(F, 3 * 44, 4); AcLe(F, 0, 4); AcLe(F, 44, 4);
+        AcLe(F, 56 + 3 * 44, 4); AcLe(F, Names.size(), 4); AcLe(F, Names.size(), 4); AcLe(F, 56 + 3 * 44 + Names.size(), 4); AcLe(F, 0, 16);
+        const uint32_t Nd[3][5] = { { 0, 0, 0x10, 44, 0 }, { 0, 2, 0x10, 88, 0 }, { 0, 8, 0x80, 0, 64 } };
+        for (auto &R : Nd) { AcLe(F, R[0], 4); AcLe(F, R[1], 4); AcLe(F, R[2], 4); AcLe(F, 0, 4); AcLe(F, R[3], 4); AcLe(F, R[4], 4); AcLe(F, R[4], 4); AcLe(F, R[4], 4); AcLe(F, 0, 12); }
+        AcStr(F, Names); F.insert(F.end(), A.begin(), A.end());
+        auto Ms = AcList("FLUTF", F);
+        CHECK(AcAt(Ms, "Audio/clip", F, A));
+    }
+    // EATPK: one pack, one HUFF block
+    {
+        std::vector<uint8_t> F;
+        AcLe(F, 0xB3300000u, 4); AcLe(F, 0, 4);
+        const size_t H = F.size();
+        AcLe(F, 0xB3310000u, 4); AcLe(F, 8 + 124 + 8 + 24, 4);
+        AcLe(F, 0x33310001u, 4); AcLe(F, 124, 4); AcLe(F, 5, 4); AcStr(F, "CARTEXTURES"); for (int I = 11; I < 120; ++I) F.push_back(0);
+        AcLe(F, 0x33310003u, 4); AcLe(F, 24, 4);
+        const size_t Tab = F.size();
+        AcLe(F, 0, 24);
+        AcLe(F, 0xB3320000u, 4); AcLe(F, 8 + 40, 4); AcLe(F, 0x33320002u, 4); AcLe(F, 40, 4);
+        const size_t Blk = F.size();
+        AcStr(F, "HUFF"); const auto A = AcText(36, 19); F.insert(F.end(), A.begin(), A.end());
+        auto P32 = [&](size_t At, uint32_t V) { for (int I = 0; I < 4; ++I) F[At + size_t(I)] = uint8_t(V >> (8 * I)); };
+        P32(4, uint32_t(F.size() - 8)); P32(Tab, 0xC0FFEE01u); P32(Tab + 4, uint32_t(Blk)); P32(Tab + 8, 40); P32(Tab + 12, 4096);
+        (void)H;
+        auto Ms = AcList("EATPK", F);
+        const plugins::Member *M = NxFind(Ms, "CARTEXTURES/c0ffee01.huff");
+        CHECK(M && M->size == 40 && M->extents.size() == 1 && M->extents[0].at == Blk);
+    }
+}
+
+TEST(arc_classic_coded_dbpf_and_jj2_through_the_host) {
+    // DBPF: one stored resource and one QFS resource (a RefPack stream of literal runs and the end)
+    {
+        const auto A = AcText(64, 20), Bv = AcText(17, 21);
+        std::vector<uint8_t> Q = { 0x10, 0xFB, 0, 0, 64, 0xEF };   // (64 literals: 0xEF is a run of (0xEF-0xE0+1)*4 = 64)
+        Q.insert(Q.end(), A.begin(), A.end()); Q.push_back(0xFC);
+        std::vector<uint8_t> F; AcStr(F, "DBPF"); AcLe(F, 1, 4); AcLe(F, 0, 4); AcLe(F, 0, 84);
+        const uint32_t O1 = uint32_t(F.size());
+        AcLe(F, Q.size() + 4, 4); F.insert(F.end(), Q.begin(), Q.end());
+        const uint32_t S1 = uint32_t(F.size()) - O1, O2 = uint32_t(F.size());
+        F.insert(F.end(), Bv.begin(), Bv.end());
+        const uint32_t Od = uint32_t(F.size());
+        AcLe(F, 0x6534284A, 4); AcLe(F, 1, 4); AcLe(F, 2, 4); AcLe(F, 64, 4);
+        const uint32_t Io = uint32_t(F.size());
+        for (auto [T, G, I, O, S] : { std::tuple<uint32_t, uint32_t, uint32_t, uint32_t, uint32_t>{ 0x6534284A, 1, 2, O1, S1 }, { 0xCA63E2A3, 3, 4, O2, 17 }, { 0xE86B1EEF, 0xE86B1EEF, 0x286B1F03, Od, 16 } }) {
+            AcLe(F, T, 4); AcLe(F, G, 4); AcLe(F, I, 4); AcLe(F, O, 4); AcLe(F, S, 4);
+        }
+        auto P32 = [&](size_t At, uint32_t V) { for (int K = 0; K < 4; ++K) F[At + size_t(K)] = uint8_t(V >> (8 * K)); };
+        P32(32, 7); P32(36, 3); P32(40, Io); P32(44, 60);
+        NxCoded X = NxRound("DBPF", 1, F);
+        CHECK(X.Ok && AcAt(X.Ms, "6534284A-00000001-00000002", X.C, A) && AcAt(X.Ms, "CA63E2A3-00000003-00000004", X.C, Bv));
+    }
+    // JJ2: a MUSE file, one zlib stream
+    {
+        const auto A = AcText(30000, 22);
+        uLongf Zn = compressBound(uLong(A.size())); std::vector<uint8_t> Z(Zn);
+        compress2(Z.data(), &Zn, A.data(), uLong(A.size()), 9);
+        std::vector<uint8_t> F; AcStr(F, "MUSE"); AcLe(F, 0xAFBEADDE, 4); AcLe(F, 24 + Zn, 4); AcLe(F, 0, 4); AcLe(F, Zn, 4); AcLe(F, A.size(), 4);
+        F.insert(F.end(), Z.begin(), Z.begin() + long(Zn));
+        NxCoded X = NxRound("JJ2", 1, F);
+        CHECK(X.Ok && AcAt(X.Ms, "module", X.C, A) && X.R.size() < 200);
+    }
+}
+
+TEST(arc_classic_nwn2trn_and_fodat1_through_the_host) {
+    // NWN2TRN: a TRWH packet and an ASWM packet whose data is "COMP", its sizes and a zlib stream
+    {
+        const auto A = AcText(20000, 23);
+        uLongf Zn = compressBound(uLong(A.size())); std::vector<uint8_t> Z(Zn);
+        compress2(Z.data(), &Zn, A.data(), uLong(A.size()), 6);
+        std::vector<uint8_t> F; AcStr(F, "NWN2"); AcLe(F, 2, 2); AcLe(F, 3, 2); AcLe(F, 2, 4);
+        AcStr(F, "TRWH"); AcLe(F, 28, 4); AcStr(F, "ASWM"); AcLe(F, 28 + 8 + 12, 4);
+        AcStr(F, "TRWH"); AcLe(F, 12, 4); AcLe(F, 12, 4); AcLe(F, 11, 4); AcLe(F, 1478, 4);
+        AcStr(F, "ASWM"); AcLe(F, 12 + Zn, 4); AcStr(F, "COMP"); AcLe(F, Zn, 4); AcLe(F, A.size(), 4);
+        F.insert(F.end(), Z.begin(), Z.begin() + long(Zn));
+        NxCoded X = NxRound("NWN2TRN", 1, F);
+        CHECK(X.Ok && AcAt(X.Ms, "001.ASWM", X.C, A) && NxFind(X.Ms, "000.TRWH") && X.R.size() < 300);
+    }
+    // FODAT1: one folder, a stored file and an LZSS file of one block made by Okumura's LZSS
+    {
+        const auto A = AcText(3000, 24), Bv = AcText(200, 25);
+        std::vector<uint8_t> Z(8000);
+        const size_t Zn = vgsc_olzss_encode(A.data(), A.size(), Z.data(), Z.size());
+        std::vector<uint8_t> F; AcBe(F, 1, 4); AcBe(F, 0, 4); AcBe(F, 0, 4); AcBe(F, 0, 4);
+        F.push_back(3); AcStr(F, "ART");
+        AcBe(F, 2, 4); AcBe(F, 0, 4); AcBe(F, 16, 4); AcBe(F, 0, 4);
+        const size_t E1 = F.size();
+        F.push_back(5); AcStr(F, "A.FRM"); AcBe(F, 0x40, 4); AcBe(F, 0, 4); AcBe(F, A.size(), 4); AcBe(F, Zn + 2, 4);
+        const size_t E2 = F.size();
+        F.push_back(5); AcStr(F, "B.MSG"); AcBe(F, 0x20, 4); AcBe(F, 0, 4); AcBe(F, Bv.size(), 4); AcBe(F, 0, 4);
+        auto PB = [&](size_t At, uint32_t V) { for (int I = 0; I < 4; ++I) F[At + size_t(I)] = uint8_t(V >> (8 * (3 - I))); };
+        PB(E1 + 10, uint32_t(F.size())); AcBe(F, Zn, 2); F.insert(F.end(), Z.begin(), Z.begin() + long(Zn));
+        PB(E2 + 10, uint32_t(F.size())); F.insert(F.end(), Bv.begin(), Bv.end());
+        NxCoded X = NxRound("FODAT1", 1, F);
+        CHECK(X.Ok && AcAt(X.Ms, "ART/A.FRM", X.C, A) && AcAt(X.Ms, "ART/B.MSG", X.C, Bv));
+    }
+}
+
+// ==========================================================================
+// The arc-small2 plugins through the host (their own tests: test/plugins/test_smallarc2.c, test_zfs.c, test_dunia.c):
+// a Breath of Fire IV sound bank, an Assassin's Creed sound object, a Thief .csc, a Call of Cthulhu .pc.xbd, a Nintendo
+// wave archive and a Resident Evil 2 offset table list their files as ranges of themselves; an Interstate '76 .zfs (a
+// stored, an LZO1X and an LZO1Y file) and a Far Cry 2 .dat with its .fat are decoded through the host and made again
+// bit for bit by CodedSource.
+// ==========================================================================
+TEST(arc_small2_through_the_host) {
+    std::string Text;
+    for (int I = 0; Text.size() < 30000; ++I) Text += "01sbu01.wav TBX FSAR BAO_0x3650543b " + std::to_string(I % 37) + "\r\n";
+    const std::vector<uint8_t> T(Text.begin(), Text.end());
+    auto U32 = [](std::vector<uint8_t> &B, uint32_t V) { for (int I = 0; I < 4; ++I) B.push_back(uint8_t(V >> (8 * I))); };
+    auto Put32 = [](std::vector<uint8_t> &B, size_t At, uint32_t V) { for (int I = 0; I < 4; ++I) B[At + size_t(I)] = uint8_t(V >> (8 * I)); };
+    auto Wav = [&](std::vector<uint8_t> &B, size_t N, size_t From) {
+        for (char C : std::string("RIFF")) B.push_back(uint8_t(C));
+        U32(B, uint32_t(N - 8));
+        for (char C : std::string("WAVEfmt ")) B.push_back(uint8_t(C));
+        B.insert(B.end(), T.begin() + long(From), T.begin() + long(From + N - 16));
+    };
+    auto Listed = [](const char *Name, const std::vector<uint8_t> &F, const std::string &Path, size_t At, size_t N) {
+        const vg_plugin *P = plugins::Find(Name, 1);
+        CHECK(P != nullptr);
+        if (!P) return;
+        MemByteSource Src(F);
+        std::vector<plugins::Member> Ms; std::string Err;
+        CHECK(plugins::List(*P, Src, Ms, Err));
+        const plugins::Member *M = NxFind(Ms, Path);
+        CHECK(M && M->where == VG_IN_CONTAINER && M->size == N && M->extents.size() == 1 && M->extents[0].at == At);
+        if (!M) std::cerr << "  " << Name << ": no " << Path << " (" << Err << ")\n";
+    };
+    // ---- BOF4SND: 32 definitions, the slot table, two sounds
+    {
+        std::vector<uint8_t> A(776, 0);
+        U32(A, 792); U32(A, 0xFFFFFFFFu); U32(A, 792 + 1000); U32(A, 0x40);
+        Wav(A, 1000, 0); Wav(A, 600, 50);
+        Listed("BOF4SND", A, "001.wav", 1792, 600);
+    }
+    // ---- ACBAO: one stream
+    {
+        std::vector<uint8_t> B;
+        U32(B, 0x5D60FF0Bu); U32(B, 0xD8295DCBu); U32(B, 0x3650543Bu); U32(B, 0); B.push_back(0x0F); B.push_back(1); U32(B, 1);
+        U32(B, 1); U32(B, 40 + 900); U32(B, 0x00011B01u); B.insert(B.end(), 36, 0);
+        for (char C : std::string("OggS")) B.push_back(uint8_t(C));
+        B.insert(B.end(), T.begin(), T.begin() + 896);
+        std::vector<uint8_t> A;
+        U32(A, 0xD8295DCBu); U32(A, uint32_t(B.size())); U32(A, 14);
+        for (char C : std::string("BAO_0x3650543b")) A.push_back(uint8_t(C));
+        A.push_back(0);
+        A.insert(A.end(), B.begin(), B.end());
+        Listed("ACBAO", A, "1.ogg", 49 + 48, 900);
+    }
+    // ---- T3CSC: a schema, then two sounds
+    {
+        std::vector<uint8_t> A = { 13, 0, 5, 0 };
+        for (int I = 0; I < 500; ++I) A.push_back(uint8_t("+blame minor "[I % 13]));
+        Wav(A, 700, 3); Wav(A, 300, 9);
+        Listed("T3CSC", A, "00001.wav", 504 + 700, 300);
+    }
+    // ---- COCXBD: two textures, then the level data
+    {
+        std::vector<uint8_t> A;
+        for (int K = 0; K < 2; ++K) {
+            A.push_back(uint8_t(K)); A.push_back(0);
+            for (char C : std::string("DXT5")) A.push_back(uint8_t(C));
+            A.push_back(32); A.push_back(0); A.push_back(32); A.push_back(0); U32(A, 800);
+            for (char C : std::string("DDS ")) A.push_back(uint8_t(C));
+            A.insert(A.end(), T.begin(), T.begin() + 796);
+        }
+        A.insert(A.end(), T.begin() + 1000, T.begin() + 3000);
+        Listed("COCXBD", A, "001.dds", 14 + 800 + 14, 800);
+    }
+    // ---- BFWAR: one wave
+    {
+        std::vector<uint8_t> A;
+        for (char C : std::string("FWAR")) A.push_back(uint8_t(C));
+        A.push_back(0xFF); A.push_back(0xFE); A.push_back(64); A.push_back(0); U32(A, 0x00010000u); U32(A, 0);
+        A.push_back(2); A.push_back(0); A.push_back(0); A.push_back(0);
+        A.push_back(0x00); A.push_back(0x68); A.push_back(0); A.push_back(0); U32(A, 64); U32(A, 8 + 16);
+        A.push_back(0x01); A.push_back(0x68); A.push_back(0); A.push_back(0); U32(A, 96); U32(A, 8 + 32 + 500);
+        A.resize(64, 0);
+        for (char C : std::string("INFO")) A.push_back(uint8_t(C));
+        U32(A, 24); U32(A, 1); A.push_back(0x00); A.push_back(0x1F); A.push_back(0); A.push_back(0); U32(A, 32); U32(A, 500);
+        A.resize(96, 0);
+        for (char C : std::string("FILE")) A.push_back(uint8_t(C));
+        U32(A, 8 + 32 + 500); A.resize(96 + 8 + 32, 0);
+        for (char C : std::string("FWAV")) A.push_back(uint8_t(C));
+        A.insert(A.end(), T.begin(), T.begin() + 496);
+        Put32(A, 12, uint32_t(A.size()));
+        Listed("BFWAR", A, "0000.bfwav", 96 + 8 + 32, 500);
+    }
+    // ---- RE2BIN: 16 slots, two with data
+    {
+        std::vector<uint8_t> A;
+        U32(A, 64); U32(A, 0); U32(A, 64 + 700);
+        A.resize(64, 0);
+        A.insert(A.end(), T.begin(), T.begin() + 1000);
+        Listed("RE2BIN", A, "0002.bin", 764, 300);
+    }
+    // LZO1X/LZO1Y streams of literals only (the two read them alike): a first literal run, then the end marker
+    auto Lzo = [&](size_t From, size_t N) {
+        std::vector<uint8_t> S = { uint8_t(17 + N) };
+        S.insert(S.end(), T.begin() + long(From), T.begin() + long(From + N));
+        S.push_back(0x11); S.push_back(0); S.push_back(0);
+        return S;
+    };
+    // ---- ZFS: a stored, an LZO1X and an LZO1Y file in one directory block of 4
+    {
+        std::vector<uint8_t> A;
+        for (char C : std::string("ZFSF")) A.push_back(uint8_t(C));
+        U32(A, 1); U32(A, 16); U32(A, 4); U32(A, 3); U32(A, 0); U32(A, 28);
+        const size_t Blk = A.size();
+        U32(A, 0); A.resize(Blk + 4 + 4 * 36, 0);
+        const std::vector<uint8_t> F[3] = { std::vector<uint8_t>(T.begin(), T.begin() + 400), Lzo(400, 200), Lzo(600, 150) };
+        const unsigned Method[3] = { 0, 2, 4 };
+        const uint32_t Ds[3] = { 0, 200, 150 };
+        const char *Name[3] = { "a2fnsg16.pix", "01sbu01.wav", "01sgc12.wav" };
+        for (int K = 0; K < 3; ++K) {
+            const size_t E = Blk + 4 + 36 * size_t(K);
+            std::memcpy(A.data() + E, Name[K], std::strlen(Name[K]));
+            Put32(A, E + 16, uint32_t(A.size())); Put32(A, E + 20, uint32_t(K)); Put32(A, E + 24, uint32_t(F[K].size()));
+            Put32(A, E + 32, Method[K] | Ds[K] << 8);
+            A.insert(A.end(), F[K].begin(), F[K].end());
+        }
+        NxCoded X = NxRound("ZFS", 1, A);
+        const plugins::Member *M = NxFind(X.Ms, "01sgc12.wav");
+        CHECK(X.Ok && X.Ms.size() == 3 && M && M->size == 150 && std::memcmp(X.C.data() + M->extents[0].at, T.data() + 600, 150) == 0);
+    }
+    // ---- DUNIA: a .dat of a stored and an LZO1X file, its .fat the side input
+    {
+        const std::vector<uint8_t> Z = Lzo(1000, 220);
+        std::vector<uint8_t> D(T.begin(), T.begin() + 333), F;
+        D.insert(D.end(), Z.begin(), Z.end());
+        U32(F, 0x46415432u); U32(F, 5); U32(F, 0x301); U32(F, 2);
+        U32(F, 0x20C23D45u); U32(F, 220u << 2 | 1); U32(F, uint32_t(Z.size()) | (333u & 3) << 30); U32(F, 333u >> 2);
+        U32(F, 0x50F54D66u); U32(F, 0); U32(F, 333); U32(F, 0);
+        U32(F, 0);
+        const vg_plugin *P = plugins::Find("DUNIA", 1);
+        CHECK(P != nullptr);
+        if (P) {
+            auto Side = std::make_shared<MemByteSource>(F);
+            MemByteSource Src(D);
+            std::vector<plugins::Member> Ms; std::string Err;
+            CHECK(plugins::List(*P, Src, Ms, Err, { Side }));
+            CHECK(!plugins::List(*P, Src, Ms, Err));                          // without its .fat: refused
+            PcW Cw, Rw; vg_writer CW{ &Cw, PcW::Put }, RW{ &Rw, PcW::Put };
+            vg_reader Rd = PcReader(D), Sd = PcReader(F);
+            char E[512] = "";
+            CHECK(P->decode_sides(&Rd, &Sd, &CW, &RW, E, sizeof E) == VG_OK);
+            plugins::List(*P, Src, Ms, Err, { Side });
+            const plugins::Member *M = NxFind(Ms, "20c23d45");
+            CHECK(M && M->where == VG_IN_CONTENT && M->size == 220 && M->extents.size() == 1);
+            if (M && M->extents.size() == 1 && M->extents[0].at + 220 <= Cw.B.size()) CHECK(std::memcmp(Cw.B.data() + M->extents[0].at, T.data() + 1000, 220) == 0);
+            auto Out = plugins::CodedSource(*P, std::make_shared<MemByteSource>(Cw.B), std::make_shared<MemByteSource>(Rw.B), Err, { Side });
+            CHECK(Out != nullptr);
+            if (Out) {
+                CHECK_EQ(Out->size(), uint64_t(D.size()));
+                std::vector<uint8_t> Got(D.size());
+                bool Ok = true;
+                for (size_t At = 0; At < D.size() && Ok; At += 101) Ok = Out->preadAll(Got.data() + At, std::min<size_t>(101, D.size() - At), At);
+                CHECK(Ok && Got == D);
+            } else std::cerr << "  CodedSource: " << Err << "\n";
+        }
     }
 }

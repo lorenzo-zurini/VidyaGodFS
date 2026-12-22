@@ -11,6 +11,9 @@
  *              block (a linked block).
  *   LZO1X      the instruction set lzo1x_decompress reads (as the OZLB plugin documents it), ending with the 3-byte end
  *              marker (16-31 with a distance of 0x4000).
+ *   LZO1Y      as LZO1X (lzo1x_d.ch built for LZO1Y), but a 2-byte code of 64 and up holds a match of (t >> 4) - 1 bytes
+ *              at most 1024 back ((t >> 2) & 3, then 8 bits), and a 3-byte match after a literal run reaches 1025 + its
+ *              10 bits back (LZO1X: 2049).
  *   QuickLZ L3 the body of a QuickLZ 1.5 level 3 chunk (after its 3- or 9-byte header): 32-bit control words whose bits
  *              (from bit 0) say literal (0) or match (1) for what follows, the topmost set bit marking the word's end;
  *              matches of 1 to 4 bytes (length and offset in their low bits); the last 10 decoded bytes are literals
@@ -39,6 +42,10 @@ int lzt_lz4_build(const unsigned char *ops, size_t ops_n, const unsigned char *d
 int lzt_lzo1x_split(const unsigned char *src, size_t n, unsigned char *out, uint64_t at, uint64_t cap, unsigned char *ops,
                     size_t *ops_n, uint64_t *made, size_t *used, char *err, size_t errlen);
 int lzt_lzo1x_build(const unsigned char *ops, size_t ops_n, const unsigned char *dec, uint64_t dn, unsigned char *dst, size_t cs);
+
+int lzt_lzo1y_split(const unsigned char *src, size_t n, unsigned char *out, uint64_t at, uint64_t cap, unsigned char *ops,
+                    size_t *ops_n, uint64_t *made, size_t *used, char *err, size_t errlen);
+int lzt_lzo1y_build(const unsigned char *ops, size_t ops_n, const unsigned char *dec, uint64_t dn, unsigned char *dst, size_t cs);
 
 /* QuickLZ level 3: the chunk's decoded size is known (its header): dn bytes are made exactly (cap - at >= dn) */
 int lzt_qlz3_split(const unsigned char *src, size_t n, unsigned char *out, uint64_t at, uint64_t dn, unsigned char *ops,

@@ -1,4 +1,4 @@
-/* smallarc.c - eight small listed-only format plugins (vgplugin.h), each version 1: every file is one range of the
+/* smallarc.c - small listed-only format plugins (vgplugin.h), each version 1: every file is one range of the
  * container, so list gives VG_IN_CONTAINER extents and there is no decode and no encoder. None reads side inputs. Names
  * go through arcnames.h's rules (vgarc_emit); a file of no bytes is an empty member.
  *
@@ -39,6 +39,69 @@
  * FORGEDB: an Assassin's Creed .forge DataBlock (the FORGE plugin's member *_DataBlock, its data kept plain): a 16-bit count
  *   N, N pairs of a 32-bit object id and size, then the objects back to back to exactly the end (the first one is the
  *   block's own header object, its name). Members "<index, 4 digits>_<id, 8 hex digits>".
+ *
+ * arc-small2 (12-22):
+ *
+ * BOF4SND: a Breath of Fire IV sound bank (a BOF4DAT member of kind 3): 32 sound definitions of 24 bytes (768 bytes), 8
+ *   bytes, then from byte 776 a slot table of pairs of 32-bit words (an offset from the bank's start and a loop point,
+ *   FFFFFFFF for none; a pair of zeros is an empty slot) running up to the first sound; the sounds, RIFF WAVE files,
+ *   back to back from there to exactly the bank's end, in slot order. Members "<slot, 3 digits>.wav". Recognised: the
+ *   first used slot's offset is a multiple of 8 past the table's start, every used slot's offset is where the sound
+ *   before it ends, each sound is "RIFF" <size> "WAVE" and the last one ends at the bank's end.
+ *
+ * ACBAO: an Assassin's Creed sound object (a FORGEDB member of type D8295DCB holding a BAO): the type (32-bit), the size of
+ *   what follows the name and its NUL, the name's length L, the name ("BAO_0x<8 hex digits>"), a NUL, the object's id,
+ *   the type again, the BAO's id, 32-bit 0, two bytes, the stream count N (32-bit); then N streams back to back to
+ *   exactly the end, each its number (1 to N in order), the size S of the rest, a 40-byte BAO stream header (01 1B 01 00
+ *   first) and S - 40 bytes of audio: an Ogg Vorbis stream, whole when the sound is short, else its first block (the rest
+ *   streams from DataPC_StreamedSounds<language>.forge; dialogue objects carry five, one per language). Members
+ *   "<number>.ogg" (audio starting "OggS"), else "<number>.raw", at the audio.
+ *
+ * T3CSC: Thief: Deadly Shadows' sound schema files (the .csc files in Content/T3/Sounds). SchemaMetafile_HardDrive.csc is the schema
+ *   database (records of sound names, hashes, offsets, sizes and subtitles; no sound signature inside it) and then the
+ *   sounds; SchemaMetafile_DVD1-3.csc are the sounds alone. The sounds run back to back to exactly the end: each a RIFF
+ *   WAVE file ("RIFF", its size, "WAVEfmt ") or an Ogg file (its pages, one serial, from a first page to a last one),
+ *   and after it, in the DVD files, its lip sync block (01, a length byte n, a name of n bytes ending in NUL, the
+ *   animation data) up to the next sound (the next "RIFF....WAVEfmt ", or "OggS" starting a first page whose CRC is
+ *   right) or the end. The sounds start at the file's first sound; a file starts with one, or with the schema's
+ *   version words (16-bit 13 and 5). Members "<index, 5 digits>.wav" or ".ogg", and
+ *   "<index>.lip" for a sound's lip block; the schema stays in the container. Recognised: the walk reaches the end
+ *   exactly, with a schema before the first sound, or at least two sounds or a lip block (one lone Ogg or WAV file is
+ *   not this format's).
+ *
+ * COCXBD: Call of Cthulhu: Dark Corners of the Earth's PC level resources (the .pc.xbd files in Resources/Xbox): texture records back
+ *   to back from 0, each a 16-bit index (0, 1, 2, ... in order), the format (4 ASCII bytes, "DXT5"), the 16-bit width and
+ *   height, a 32-bit size and that many bytes: a whole DDS file ("DDS "); then, from the first bytes that are not such a
+ *   record, the level's own data (geometry and the rest) to the end, kept in the container. Members "<index, 3
+ *   digits>.dds". Recognised: a first record at 0.
+ *
+ * BFSAR, BFGRP, BFWAR: Nintendo's NW4F sound files (Wii U and Switch), little- or big-endian by their byte order mark.
+ *   Every one is a header (the magic, FF FE or FE FF, the header's size, a version, the file's size, the block count, then
+ *   per block a 16-bit type, 2 bytes, its 32-bit offset and size) and blocks; a reference is a 16-bit type, 2 bytes and a
+ *   32-bit offset from a base the block defines.
+ *   BFSAR ("FSAR", a sound archive): the INFO block (type 2001) starts with 8 references (from its body, after its 8-byte
+ *     head), the one of type 2106 to the file table: a count, then per file a reference (from the table) to its info,
+ *     itself a reference (2 bytes 220C: inside the archive) to its location: a reference whose offset is from the FILE
+ *     block's body (type 2002) and a 32-bit size; offset -1 is a file not in the archive (inside a group, or outside).
+ *     Members "<file index, 4 digits>.<kind>" (bfseq, bfbnk, bfwar, bfwsd, bfgrp, bfstm, bfwav by its magic, else bin).
+ *     A file that is itself an NW4F file and states a size larger than the table's (one of Switch's controller.bfsar
+ *     groups is listed 4 bytes short of its own size, its last block's end) is the size it states, when that stays inside
+ *     the FILE block (BFGRP's files likewise).
+ *   BFGRP ("FGRP", a group): its INFO block (7800): a count, then per file a reference (from the table) to the file's
+ *     id (32-bit), a reference from the FILE block's body (7801) and a size (offset -1: not embedded). Members "<file
+ *     id, 4 digits>.<kind>".
+ *   BFWAR ("FWAR", a wave archive): its INFO block (6800): a count, then per wave a reference from the FILE block's body
+ *     (6801) and a size. Members "<index, 4 digits>.bfwav".
+ *   Recognised: the magic, a byte order mark, the file's size, every block inside the file and every listed file inside
+ *   its FILE block.
+ *
+ * RE2BIN: Resident Evil 2 (PC) offset-table files (Common/bin: espdat1.bin, espdat2.bin, itemdata.bin, roomcut.bin): a
+ *   table of N 32-bit offsets at 0, N = the first offset / 4 (the table's size); 0 is an empty slot; the other offsets
+ *   never go down, the first one is the table's end; a slot's data runs from its offset to the next slot's larger
+ *   offset, the last one's to the end (an offset equal to the next one, or to the file's size, is an empty slot). The
+ *   data are Capcom's RE2 PC LZSS streams (images and enemy data), decoded by their own codec. Members "<slot, 4
+ *   digits>.bin" for the slots with data. Recognised: a table of 16 to 16384 slots (the real ones: 100 and 3584) and at
+ *   least two slots with data (Interstate '76's 888-byte znbe.map, a 2-slot look-alike, is not one).
  *
  * Hostile input: every count, offset and size is checked against the file before anything is read past it; at most
  * VG_MAX_MEMBERS files, names of at most 4096 bytes, tables and trees of at most 64 MiB.
@@ -471,3 +534,390 @@ LISTED(sdpa, "SDPA", "sdpa", "a Silent Hill 4 sound.pac (\"SDPA\", a table of 12
        "Silent Hill 4 sound.pac (\"SDPA\": offset, size and header size per sound; RIFF WAVE files back to back)")
 LISTED(forgedb, "FORGEDB", "forgedb", "an Assassin's Creed DataBlock (a count, ids and sizes, the objects back to back to the end)", forgedb_walk,
        "Assassin's Creed .forge DataBlock (a 16-bit count, object ids and sizes, the objects back to back)")
+
+/* ---- arc-small2 (12-22) ---- */
+
+/* ---- BOF4SND ------------------------------------------------------------------------------------------------------ */
+
+#define BOF4SND_SLOTS 776u
+
+static int bof4snd_walk(const vg_reader *c, ents *l)
+{
+    if (c->size < BOF4SND_SLOTS + 8 + 12) return 0;
+    uint64_t tn = c->size - BOF4SND_SLOTS < 8 * 4096u ? (c->size - BOF4SND_SLOTS) / 8 * 8 : 8 * 4096u;
+    unsigned char *t = grab(c, BOF4SND_SLOTS, tn);
+    if (!t) return 0;
+    /* the table runs up to the first sound: the first used slot's offset */
+    uint64_t first = 0;
+    for (uint64_t i = 0; i < tn / 8 && !first; ++i) first = le32(t + 8 * i);
+    size_t n = (size_t)((first - BOF4SND_SLOTS) / 8);
+    uint64_t pos = first;
+    int ok = first >= BOF4SND_SLOTS + 8 && (first - BOF4SND_SLOTS) % 8 == 0 && first - BOF4SND_SLOTS <= tn;
+    for (size_t i = 0; i < n && ok; ++i) {
+        uint64_t at = le32(t + 8 * i);
+        if (at == 0) { ok = le32(t + 8 * i + 4) == 0; continue; }   /* (an empty slot) */
+        unsigned char w[12];
+        if (at != pos || c->size - at < 12 || c->read(c->ctx, at, w, 12) != VG_OK || memcmp(w, "RIFF", 4) != 0 ||
+            memcmp(w + 8, "WAVE", 4) != 0 || le32(w + 4) < 4 || le32(w + 4) > c->size - at - 8) { ok = 0; break; }
+        uint64_t sz = 8 + (uint64_t)le32(w + 4);
+        char nm[16];
+        int k = snprintf(nm, sizeof nm, "%03zu.wav", i);
+        if (ents_add(l, nm, (size_t)k, at, sz)) ok = 0;
+        pos = at + sz;
+    }
+    free(t);
+    return ok && l->n > 0 && pos == c->size;
+}
+
+LISTED(bof4snd, "BOF4SND", "bof4snd", "a Breath of Fire IV sound bank (a slot table at 776, then RIFF WAVE files back to back to the end)", bof4snd_walk,
+       "Breath of Fire IV sound bank (a BOF4DAT member of kind 3: sound definitions, a slot table, RIFF WAVE files)")
+
+/* ---- ACBAO -------------------------------------------------------------------------------------------------------- */
+
+#define ACBAO_TYPE 0xD8295DCBu
+
+static int acbao_walk(const vg_reader *c, ents *l)
+{
+    unsigned char h[12 + 64 + 23];
+    if (c->size < 12 + 23 || c->read(c->ctx, 0, h, 12) != VG_OK || le32(h) != ACBAO_TYPE) return 0;
+    uint64_t nl = le32(h + 8);
+    if (nl < 1 || nl > 64 || c->size < 12 + nl + 23 || c->read(c->ctx, 12, h + 12, (size_t)nl + 23) != VG_OK) return 0;
+    const unsigned char *t = h + 12 + nl;
+    if (t[0] != 0 || le32(t + 5) != ACBAO_TYPE || le32(h + 4) != c->size - 13 - nl || memcmp(h + 12, "BAO_", 4) != 0) return 0;
+    uint64_t n = le32(t + 19), pos = 12 + nl + 23;
+    if (n == 0 || n > 4096) return 0;
+    for (uint64_t i = 0; i < n; ++i) {
+        unsigned char e[16];
+        if (c->size - pos < 48 || c->read(c->ctx, pos, e, 16) != VG_OK || le32(e) != i + 1 || le32(e + 8) != 0x00011B01u) return 0;
+        uint64_t sz = le32(e + 4);
+        if (sz < 40 || sz > c->size - pos - 8) return 0;
+        uint64_t at = pos + 48, an = sz - 40;
+        unsigned char m[4] = { 0 };
+        if (an >= 4 && c->read(c->ctx, at, m, 4) != VG_OK) return 0;
+        char nm[24];
+        int k = snprintf(nm, sizeof nm, "%llu.%s", (unsigned long long)(i + 1), memcmp(m, "OggS", 4) == 0 ? "ogg" : "raw");
+        if (ents_add(l, nm, (size_t)k, at, an)) return 0;
+        pos += 8 + sz;
+    }
+    return pos == c->size;
+}
+
+LISTED(acbao, "ACBAO", "acbao", "an Assassin's Creed sound object (\"BAO_\" name, a stream count, numbered streams to the end)", acbao_walk,
+       "Assassin's Creed sound object (a FORGEDB member: a BAO header, then numbered streams of Ogg Vorbis audio, one per language)")
+
+/* ---- T3CSC -------------------------------------------------------------------------------------------------------- */
+
+#define CSC_CHUNK 65536u
+
+static uint32_t ogg_crc(const unsigned char *p, size_t n)
+{
+    uint32_t c = 0;
+    for (size_t i = 0; i < n; ++i) {
+        c ^= (uint32_t)p[i] << 24;
+        for (int k = 0; k < 8; ++k) c = c & 0x80000000u ? c << 1 ^ 0x04C11DB7u : c << 1;
+    }
+    return c;
+}
+
+/* an Ogg page at `at`: its length (header, segment table and body), or 0 when there is none there. head: its 27 bytes */
+static uint64_t ogg_page(const vg_reader *c, uint64_t at, unsigned char *head)
+{
+    unsigned char seg[255];
+    if (c->size - at < 27 || c->read(c->ctx, at, head, 27) != VG_OK || memcmp(head, "OggS", 4) != 0 || head[4] != 0) return 0;
+    unsigned ns = head[26];
+    if (c->size - at - 27 < ns || (ns && c->read(c->ctx, at + 27, seg, ns) != VG_OK)) return 0;
+    uint64_t body = 0;
+    for (unsigned i = 0; i < ns; ++i) body += seg[i];
+    if (c->size - at - 27 - ns < body) return 0;
+    return 27 + ns + body;
+}
+
+/* whether a first Ogg page with a right CRC starts at `at` */
+static int ogg_first_page(const vg_reader *c, uint64_t at)
+{
+    unsigned char head[27];
+    uint64_t n = ogg_page(c, at, head);
+    if (!n || !(head[5] & 2)) return 0;
+    unsigned char *pg = malloc((size_t)n);
+    int ok = pg && c->read(c->ctx, at, pg, (size_t)n) == VG_OK;
+    if (ok) {
+        uint32_t want = le32(pg + 22);
+        memset(pg + 22, 0, 4);
+        ok = ogg_crc(pg, (size_t)n) == want;
+    }
+    free(pg);
+    return ok;
+}
+
+static int wav_at(const vg_reader *c, uint64_t at)
+{
+    unsigned char h[16];
+    return c->size - at >= 16 && c->read(c->ctx, at, h, 16) == VG_OK && memcmp(h, "RIFF", 4) == 0 && memcmp(h + 8, "WAVEfmt ", 8) == 0;
+}
+
+/* the next sound at or after `at` (c->size: none) */
+static uint64_t csc_next_sound(const vg_reader *c, uint64_t at)
+{
+    unsigned char *b = malloc(CSC_CHUNK);
+    uint64_t found = c->size;
+    if (!b) return c->size;   /* (the walk then fails to reach the sounds' end and refuses) */
+    while (at < c->size && found == c->size) {
+        size_t n = c->size - at < CSC_CHUNK ? (size_t)(c->size - at) : CSC_CHUNK;
+        if (c->read(c->ctx, at, b, n) != VG_OK) break;
+        for (size_t i = 0; i + 4 <= n; ++i) {
+            if ((b[i] == 'O' && memcmp(b + i, "OggS", 4) == 0 && ogg_first_page(c, at + i)) ||
+                (b[i] == 'R' && memcmp(b + i, "RIFF", 4) == 0 && wav_at(c, at + i))) { found = at + i; break; }
+        }
+        if (n < 4) break;
+        at += n - 3;
+        if (n < CSC_CHUNK) break;
+    }
+    free(b);
+    return found;
+}
+
+static int t3csc_walk(const vg_reader *c, ents *l)
+{
+    unsigned char h4[4];
+    if (c->size < 16 || c->read(c->ctx, 0, h4, 4) != VG_OK) return 0;
+    if (memcmp(h4, "OggS", 4) != 0 && memcmp(h4, "RIFF", 4) != 0 && memcmp(h4, "\x0D\x00\x05\x00", 4) != 0) return 0;
+    uint64_t pos = csc_next_sound(c, 0);
+    if (pos >= c->size) return 0;
+    int schema = pos > 0, lips = 0;
+    size_t i = 0;
+    while (pos < c->size) {
+        char nm[24];
+        uint64_t at = pos, n;
+        const char *ext;
+        if (wav_at(c, pos)) {
+            unsigned char h[8];
+            if (c->read(c->ctx, pos, h, 8) != VG_OK || le32(h + 4) > c->size - pos - 8) return 0;
+            n = 8 + (uint64_t)le32(h + 4);
+            ext = "wav";
+        } else {
+            unsigned char head[27], serial[4];
+            uint64_t p = pos, k;
+            if (!(k = ogg_page(c, p, head)) || !(head[5] & 2)) return 0;
+            memcpy(serial, head + 14, 4);
+            for (;;) {
+                p += k;
+                if (head[5] & 4) break;
+                if (!(k = ogg_page(c, p, head)) || memcmp(head + 14, serial, 4) != 0 || (head[5] & 2)) return 0;
+            }
+            n = p - pos;
+            ext = "ogg";
+        }
+        int kk = snprintf(nm, sizeof nm, "%05zu.%s", i, ext);
+        if (ents_add(l, nm, (size_t)kk, at, n)) return 0;
+        pos += n;
+        unsigned char lh[2];
+        if (pos < c->size && c->read(c->ctx, pos, lh, 1) == VG_OK && lh[0] == 1) {
+            /* a lip sync block: 01, a name length, the name ending in NUL, up to the next sound */
+            unsigned char nmb[256];
+            if (c->size - pos < 2 || c->read(c->ctx, pos, lh, 2) != VG_OK || lh[1] < 2 || c->size - pos - 2 < lh[1] ||
+                c->read(c->ctx, pos + 2, nmb, lh[1]) != VG_OK || nmb[lh[1] - 1] != 0) return 0;
+            uint64_t next = csc_next_sound(c, pos + 2 + lh[1]);
+            kk = snprintf(nm, sizeof nm, "%05zu.lip", i);
+            if (ents_add(l, nm, (size_t)kk, pos, next - pos)) return 0;
+            pos = next;
+            lips = 1;
+        }
+        if (++i > VG_MAX_MEMBERS / 2) return 0;
+    }
+    return pos == c->size && (schema || lips || i >= 2);
+}
+
+LISTED(t3csc, "T3CSC", "t3csc", "a Thief: Deadly Shadows .csc (a schema, then RIFF WAVE and Ogg sounds with lip blocks back to back to the end)", t3csc_walk,
+       "Thief: Deadly Shadows sound schema (.csc): the sounds (RIFF WAVE, Ogg Vorbis) and their lip sync blocks after the schema")
+
+/* ---- COCXBD ------------------------------------------------------------------------------------------------------- */
+
+static int cocxbd_walk(const vg_reader *c, ents *l)
+{
+    uint64_t pos = 0;
+    for (size_t i = 0; i < 65536; ++i) {
+        unsigned char r[18];
+        if (c->size - pos < 18 || c->read(c->ctx, pos, r, 18) != VG_OK) break;
+        uint64_t sz = le32(r + 10);
+        int fmt_ok = 1;
+        for (int k = 2; k < 6; ++k) if (!((r[k] >= '0' && r[k] <= '9') || (r[k] >= 'A' && r[k] <= 'Z'))) fmt_ok = 0;
+        if ((size_t)(r[0] | r[1] << 8) != i || !fmt_ok || memcmp(r + 14, "DDS ", 4) != 0 || sz < 4 || sz > c->size - pos - 14) break;
+        char nm[16];
+        int k = snprintf(nm, sizeof nm, "%03zu.dds", i);
+        if (ents_add(l, nm, (size_t)k, pos + 14, sz)) return 0;
+        pos += 14 + sz;
+    }
+    return l->n > 0;
+}
+
+LISTED(cocxbd, "COCXBD", "cocxbd", "a Call of Cthulhu .pc.xbd (texture records with whole DDS files from 0, then the level data)", cocxbd_walk,
+       "Call of Cthulhu: Dark Corners of the Earth PC level resources (.pc.xbd): its DDS textures; the level data stays")
+
+/* ---- BFSAR, BFGRP, BFWAR ------------------------------------------------------------------------------------------ */
+
+typedef struct nw { const vg_reader *c; int be; uint64_t at[16], n[16]; unsigned type[16], nb; } nw;
+
+static uint32_t nw32(const nw *f, const unsigned char *p) { return f->be ? be32(p) : le32(p); }
+static unsigned nw16(const nw *f, const unsigned char *p) { return f->be ? be16(p) : (unsigned)(p[0] | p[1] << 8); }
+
+static int nw_head(nw *f, const vg_reader *c, const char *magic)
+{
+    unsigned char h[20 + 12 * 16];
+    memset(f, 0, sizeof *f);
+    f->c = c;
+    if (c->size < 20 || c->read(c->ctx, 0, h, 20) != VG_OK || memcmp(h, magic, 4) != 0) return 0;
+    if (h[4] == 0xFE && h[5] == 0xFF) f->be = 1;
+    else if (!(h[4] == 0xFF && h[5] == 0xFE)) return 0;
+    f->nb = nw16(f, h + 16);
+    if (nw32(f, h + 12) != c->size || f->nb == 0 || f->nb > 16 || c->size < 20 + 12 * (uint64_t)f->nb ||
+        c->read(c->ctx, 20, h + 20, 12 * f->nb) != VG_OK) return 0;
+    for (unsigned i = 0; i < f->nb; ++i) {
+        const unsigned char *b = h + 20 + 12 * i;
+        f->type[i] = nw16(f, b);
+        f->at[i] = nw32(f, b + 4);
+        f->n[i] = nw32(f, b + 8);
+        if (f->at[i] > c->size || f->n[i] > c->size - f->at[i] || f->n[i] < 8) return 0;
+    }
+    return 1;
+}
+
+/* the block of a type: its index, or -1 */
+static int nw_block(const nw *f, unsigned type)
+{
+    for (unsigned i = 0; i < f->nb; ++i) if (f->type[i] == type) return (int)i;
+    return -1;
+}
+
+/* reads n bytes at `at` inside block b (relative to the block's start): 0 when they are not all inside it */
+static int nw_read(const nw *f, int b, uint64_t at, unsigned char *p, size_t n)
+{
+    return b >= 0 && at <= f->n[b] && n <= f->n[b] - at && f->c->read(f->c->ctx, f->at[b] + at, p, n) == VG_OK;
+}
+
+static const char *nw_kind(const vg_reader *c, uint64_t at, uint64_t n)
+{
+    static const char *const mag[][2] = { { "FSEQ", "bfseq" }, { "FBNK", "bfbnk" }, { "FWAR", "bfwar" }, { "FWSD", "bfwsd" },
+                                          { "FGRP", "bfgrp" }, { "FSTM", "bfstm" }, { "FWAV", "bfwav" }, { "FSAR", "bfsar" } };
+    unsigned char m[4];
+    if (n < 4 || c->read(c->ctx, at, m, 4) != VG_OK) return "bin";
+    for (size_t i = 0; i < sizeof mag / sizeof mag[0]; ++i) if (memcmp(m, mag[i][0], 4) == 0) return mag[i][1];
+    return "bin";
+}
+
+/* a file at offset `off` (from the FILE block's body) of n bytes: adds it as a member named <num>.<kind>; 0: not inside */
+static int nw_file(const nw *f, int fb, uint32_t off, uint32_t n, unsigned long num, ents *l)
+{
+    if (fb < 0 || f->n[fb] < 8 || (uint64_t)off > f->n[fb] - 8 || (uint64_t)n > f->n[fb] - 8 - off) return 0;
+    uint64_t at = f->at[fb] + 8 + off, room = f->n[fb] - 8 - off;
+    unsigned char h[16];
+    if (n >= 16 && f->c->read(f->c->ctx, at, h, 16) == VG_OK && h[0] == 'F' && ((h[4] == 0xFF && h[5] == 0xFE) || (h[4] == 0xFE && h[5] == 0xFF))) {
+        /* an NW4F file whose own size is larger than the table says (Switch's controller.bfsar states its first group 4
+           bytes short): the member is the whole file, as its header states, when that is inside the FILE block */
+        uint64_t own = h[4] == 0xFE ? be32(h + 12) : le32(h + 12);
+        if (own > n && own <= room) n = (uint32_t)own;
+    }
+    char nm[32];
+    int k = snprintf(nm, sizeof nm, "%04lu.%s", num, nw_kind(f->c, at, n));
+    return ents_add(l, nm, (size_t)k, at, n) == 0;
+}
+
+static int bfsar_walk(const vg_reader *c, ents *l)
+{
+    nw f;
+    if (!nw_head(&f, c, "FSAR")) return 0;
+    int ib = nw_block(&f, 0x2001), fb = nw_block(&f, 0x2002);
+    unsigned char r[8 * 8];
+    if (ib < 0 || fb < 0 || !nw_read(&f, ib, 8, r, sizeof r)) return 0;
+    int64_t tab = -1;
+    for (int k = 0; k < 8; ++k) if (nw16(&f, r + 8 * k) == 0x2106) tab = 8 + (int64_t)nw32(&f, r + 8 * k + 4);
+    unsigned char h[12];
+    if (tab < 0 || !nw_read(&f, ib, (uint64_t)tab, h, 4)) return 0;
+    uint32_t n = nw32(&f, h);
+    if (n > VG_MAX_MEMBERS || (uint64_t)n * 8 > f.n[ib]) return 0;
+    for (uint32_t i = 0; i < n; ++i) {
+        if (!nw_read(&f, ib, (uint64_t)tab + 4 + 8 * (uint64_t)i, h, 8)) return 0;
+        uint64_t e = (uint64_t)tab + nw32(&f, h + 4);
+        if (!nw_read(&f, ib, e, h, 8)) return 0;
+        if (nw16(&f, h) != 0x220C) continue;            /* (a file outside the archive) */
+        uint64_t loc = e + nw32(&f, h + 4);
+        if (!nw_read(&f, ib, loc, h, 12)) return 0;
+        uint32_t off = nw32(&f, h + 4), sz = nw32(&f, h + 8);
+        if (off == 0xFFFFFFFFu || sz == 0xFFFFFFFFu) continue;   /* (in a group, not in the archive's FILE block) */
+        if (!nw_file(&f, fb, off, sz, i, l)) return 0;
+    }
+    return 1;
+}
+
+static int bfgrp_walk(const vg_reader *c, ents *l)
+{
+    nw f;
+    if (!nw_head(&f, c, "FGRP")) return 0;
+    int ib = nw_block(&f, 0x7800), fb = nw_block(&f, 0x7801);
+    unsigned char h[16];
+    if (ib < 0 || fb < 0 || !nw_read(&f, ib, 8, h, 4)) return 0;
+    uint32_t n = nw32(&f, h);
+    if (n > VG_MAX_MEMBERS || (uint64_t)n * 8 > f.n[ib]) return 0;
+    for (uint32_t i = 0; i < n; ++i) {
+        if (!nw_read(&f, ib, 12 + 8 * (uint64_t)i, h, 8)) return 0;
+        uint64_t e = 8 + (uint64_t)nw32(&f, h + 4);
+        if (!nw_read(&f, ib, e, h, 16)) return 0;
+        uint32_t id = nw32(&f, h), off = nw32(&f, h + 8), sz = nw32(&f, h + 12);
+        if (off == 0xFFFFFFFFu || sz == 0xFFFFFFFFu) continue;   /* (not embedded) */
+        if (!nw_file(&f, fb, off, sz, id & 0xFFFFFFu, l)) return 0;
+    }
+    return 1;
+}
+
+static int bfwar_walk(const vg_reader *c, ents *l)
+{
+    nw f;
+    if (!nw_head(&f, c, "FWAR")) return 0;
+    int ib = nw_block(&f, 0x6800), fb = nw_block(&f, 0x6801);
+    unsigned char h[12];
+    if (ib < 0 || fb < 0 || !nw_read(&f, ib, 8, h, 4)) return 0;
+    uint32_t n = nw32(&f, h);
+    if (n > VG_MAX_MEMBERS || (uint64_t)n * 12 > f.n[ib]) return 0;
+    for (uint32_t i = 0; i < n; ++i) {
+        if (!nw_read(&f, ib, 12 + 12 * (uint64_t)i, h, 12)) return 0;
+        if (!nw_file(&f, fb, nw32(&f, h + 4), nw32(&f, h + 8), i, l)) return 0;
+    }
+    return 1;
+}
+
+LISTED(bfsar, "BFSAR", "bfsar", "a Nintendo sound archive (\"FSAR\": STRG, INFO and FILE blocks)", bfsar_walk,
+       "Nintendo NW4F sound archive (.bfsar, Wii U and Switch): the files its INFO block places in its FILE block")
+LISTED(bfgrp, "BFGRP", "bfgrp", "a Nintendo sound group (\"FGRP\": INFO and FILE blocks)", bfgrp_walk,
+       "Nintendo NW4F sound group (.bfgrp, inside a .bfsar): its embedded files by id")
+LISTED(bfwar, "BFWAR", "bfwar", "a Nintendo wave archive (\"FWAR\": INFO and FILE blocks)", bfwar_walk,
+       "Nintendo NW4F wave archive (.bfwar): its .bfwav waves")
+
+/* ---- RE2BIN ------------------------------------------------------------------------------------------------------- */
+
+static int re2bin_walk(const vg_reader *c, ents *l)
+{
+    unsigned char h[4];
+    if (c->size < 16 || c->read(c->ctx, 0, h, 4) != VG_OK) return 0;
+    uint64_t tn = le32(h);
+    if (tn < 64 || tn > 65536 || tn % 4 || tn >= c->size) return 0;
+    unsigned char *t = grab(c, 0, tn);
+    if (!t) return 0;
+    size_t n = (size_t)(tn / 4);
+    int ok = 1;
+    for (size_t i = 0; i < n && ok; ++i) {
+        uint64_t at = le32(t + 4 * i);
+        if (!at) continue;
+        if (at > c->size) { ok = 0; break; }
+        uint64_t end = c->size;   /* the next slot's offset (one going down refuses the file below) */
+        for (size_t k = i + 1; k < n; ++k) { uint64_t o = le32(t + 4 * k); if (o) { end = o; break; } }
+        if (end > c->size || end < at) { ok = 0; break; }
+        if (end == at) continue;
+        char nm[16];
+        int k = snprintf(nm, sizeof nm, "%04zu.bin", i);
+        if (ents_add(l, nm, (size_t)k, at, end - at)) ok = 0;
+    }
+    free(t);
+    return ok && l->n >= 2;   /* (slot 0's offset is the table's size: the data starts right after it) */
+}
+
+LISTED(re2bin, "RE2BIN", "re2bin", "a Resident Evil 2 PC offset-table file (32-bit offsets, the first one the table's size, ascending)", re2bin_walk,
+       "Resident Evil 2 (PC) offset-table file (Common/bin: espdat, itemdata, roomcut): its LZSS-compressed entries")

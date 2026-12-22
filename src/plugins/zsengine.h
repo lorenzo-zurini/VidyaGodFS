@@ -38,6 +38,8 @@ void *zs145_enc_open(const vgzs_cfg *c, const void *dict, size_t ndict);
 void *zs137_enc_open(const vgzs_cfg *c, const void *dict, size_t ndict);
 void *zs157_enc_open(const vgzs_cfg *c, const void *dict, size_t ndict);
 void *zs152_enc_open(const vgzs_cfg *c, const void *dict, size_t ndict);   /* (1.5.2: zstd152/zs152.c, Dolphin's RVZ) */
+/* (arc-wrappers) 1.5.0's level 1 (zstd150/zs150.c, OpenGOAL's .fr3): zs150_enc_once at level 1 with VGZS_LOAD */
+size_t zs150_enc_once(const vgzs_cfg *c, const void *dict, size_t ndict, const void *src, size_t n, void *dst, size_t cap);
 /* one call of the streaming compressor: takes *used of in[0, nin) and makes *made bytes into out[0, cap). end: in is the
  * content's last piece (called again, with what was not taken, until it returns 1). 1: the frame is done; 0: call again
  * (with more input, or more room); -1: refused. */

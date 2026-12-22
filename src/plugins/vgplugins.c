@@ -207,6 +207,63 @@ extern const vg_plugin vg_plugin_dcldir;
 extern const vg_plugin vg_plugin_is3z;
 extern const vg_plugin vg_plugin_is3ex;
 /* (end arc-installers) */
+/* arc-codecs */
+extern const vg_plugin vg_plugin_xrdb;
+extern const vg_plugin vg_plugin_scivol;
+extern const vg_plugin vg_plugin_ubihx;
+extern const vg_plugin vg_plugin_cpacnt;
+extern const vg_plugin vg_plugin_aklz;
+extern const vg_plugin vg_plugin_rnc;
+extern const vg_plugin vg_plugin_cpabnm;
+/* (end arc-codecs) */
+/* arc-oodle */
+extern const vg_plugin vg_plugin_uepak3;
+/* (end arc-oodle) */
+/* arc-leftovers */
+extern const vg_plugin vg_plugin_gcm2;
+/* (end arc-leftovers) */
+/* arc-wrappers */
+extern const vg_plugin vg_plugin_fr3;
+extern const vg_plugin vg_plugin_fr32;
+extern const vg_plugin vg_plugin_yay0;
+extern const vg_plugin vg_plugin_iostore;
+extern const vg_plugin vg_plugin_dwarfs;
+extern const vg_plugin vg_plugin_lz4f;
+extern const vg_plugin vg_plugin_casc;
+extern const vg_plugin vg_plugin_lzip;
+extern const vg_plugin vg_plugin_xar;
+extern const vg_plugin vg_plugin_wim;
+/* (end arc-wrappers) */
+/* arc-classic */
+extern const vg_plugin vg_plugin_rsdk3;
+extern const vg_plugin vg_plugin_wolfvga;
+extern const vg_plugin vg_plugin_wolfvswap;
+extern const vg_plugin vg_plugin_wolfaud;
+extern const vg_plugin vg_plugin_eessa;
+extern const vg_plugin vg_plugin_fodat2;
+extern const vg_plugin vg_plugin_fodat1;
+extern const vg_plugin vg_plugin_mohawk;
+extern const vg_plugin vg_plugin_mw4vbd;
+extern const vg_plugin vg_plugin_eatpk;
+extern const vg_plugin vg_plugin_dk2sdt;
+extern const vg_plugin vg_plugin_dbpf;
+extern const vg_plugin vg_plugin_flutf;
+extern const vg_plugin vg_plugin_jj2;
+extern const vg_plugin vg_plugin_opck;
+extern const vg_plugin vg_plugin_nwn2trn;
+/* (end arc-classic) */
+/* arc-small2 */
+extern const vg_plugin vg_plugin_bof4snd;
+extern const vg_plugin vg_plugin_acbao;
+extern const vg_plugin vg_plugin_t3csc;
+extern const vg_plugin vg_plugin_cocxbd;
+extern const vg_plugin vg_plugin_bfsar;
+extern const vg_plugin vg_plugin_bfgrp;
+extern const vg_plugin vg_plugin_bfwar;
+extern const vg_plugin vg_plugin_re2bin;
+extern const vg_plugin vg_plugin_zfs;
+extern const vg_plugin vg_plugin_dunia;
+/* (end arc-small2) */
 /* arc-codecs2 */
 extern const vg_plugin vg_plugin_szdd;
 extern const vg_plugin vg_plugin_isboot;
@@ -412,6 +469,63 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_is3z,
     &vg_plugin_is3ex,
     /* (end arc-installers) */
+    /* arc-codecs */
+    &vg_plugin_xrdb,
+    &vg_plugin_scivol,
+    &vg_plugin_ubihx,
+    &vg_plugin_cpacnt,
+    &vg_plugin_aklz,
+    &vg_plugin_rnc,
+    &vg_plugin_cpabnm,
+    /* (end arc-codecs) */
+    /* arc-oodle */
+    &vg_plugin_uepak3,
+    /* (end arc-oodle) */
+    /* arc-leftovers */
+    &vg_plugin_gcm2,
+    /* (end arc-leftovers) */
+    /* arc-wrappers */
+    &vg_plugin_fr3,
+    &vg_plugin_fr32,
+    &vg_plugin_yay0,
+    &vg_plugin_iostore,
+    &vg_plugin_dwarfs,
+    &vg_plugin_lz4f,
+    &vg_plugin_casc,
+    &vg_plugin_lzip,
+    &vg_plugin_xar,
+    &vg_plugin_wim,
+    /* (end arc-wrappers) */
+    /* arc-classic */
+    &vg_plugin_rsdk3,
+    &vg_plugin_wolfvga,
+    &vg_plugin_wolfvswap,
+    &vg_plugin_wolfaud,
+    &vg_plugin_eessa,
+    &vg_plugin_fodat2,
+    &vg_plugin_fodat1,
+    &vg_plugin_mohawk,
+    &vg_plugin_mw4vbd,
+    &vg_plugin_eatpk,
+    &vg_plugin_dk2sdt,
+    &vg_plugin_dbpf,
+    &vg_plugin_flutf,
+    &vg_plugin_jj2,
+    &vg_plugin_opck,
+    &vg_plugin_nwn2trn,
+    /* (end arc-classic) */
+    /* arc-small2 */
+    &vg_plugin_bof4snd,
+    &vg_plugin_acbao,
+    &vg_plugin_t3csc,
+    &vg_plugin_cocxbd,
+    &vg_plugin_bfsar,
+    &vg_plugin_bfgrp,
+    &vg_plugin_bfwar,
+    &vg_plugin_re2bin,
+    &vg_plugin_zfs,
+    &vg_plugin_dunia,
+    /* (end arc-small2) */
     /* arc-codecs2 */
     &vg_plugin_szdd,
     &vg_plugin_isboot,

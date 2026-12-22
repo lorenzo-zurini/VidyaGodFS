@@ -171,8 +171,8 @@ size_t zsd_read_ncount(const unsigned char *src, size_t n, short *norm, unsigned
 
 int zsd_fse_build(zsd_fse *t, const short *norm, unsigned max_sym, unsigned log)
 {
+    if (log > 9) return -1;   /* (before the shift: a damaged table's log can be anything) */
     unsigned size = 1u << log, mask = size - 1, high = size - 1;
-    if (log > 9) return -1;
     uint16_t next[256];
     int32_t sum = 0;
     t->ok = 0;

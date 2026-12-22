@@ -5,8 +5,14 @@
  * whose range escapes its parent, a name past the table, a file past the image, a bad flag) are refused, and random
  * damage never crashes.
  *
+ * GCM 2 (coded): the padding generator against bytes of two real discs (Super Mario Sunshine's and The Wind Waker's,
+ * known answers); a disc made here whose gaps hold Nintendo's padding, zeros and raw bytes: the content is the members' merged ranges, the members the same paths and sizes as version 1's as ranges of
+ * it, the record a few hundred bytes, the image made again bit for bit (whole, in pieces, at random places); a disc of
+ * another ID's padding keeps it raw; a damaged record is refused or read without a crash; random damage never crashes.
+ *
  * Extra arguments are real images to list (read whole: small ones only). */
 #include "psimple.h"
+#include "gcjunk.h"
 
 static const vg_plugin *P;
 static unsigned SHIFT;   /* 0: a GameCube disc; 2: a Wii partition's decrypted data (WIIPART) */
@@ -143,8 +149,138 @@ static void case_disc(void)
     free(a);
 }
 
+/* ---- GCM 2 ---- */
+
+static int hexeq(const unsigned char *p, const char *hex)
+{
+    for (size_t i = 0; hex[2 * i]; ++i) { unsigned v; sscanf(hex + 2 * i, "%2x", &v); if (p[i] != v) return 0; }
+    return 1;
+}
+
+static void case_junk_known(void)
+{
+    unsigned char b[16];
+    gcjunk_fill((const unsigned char *)"GMSE", 0, 4266336, b, 16);          /* Super Mario Sunshine, after its last system file */
+    CHECK(hexeq(b, "dd6b893e82ac9b2137e6da6217c3e412"));
+    gcjunk_fill((const unsigned char *)"GMSE", 0, 0x440000, b, 8);          /* a block's first bytes */
+    CHECK(hexeq(b, "7014f03d2ab7cd9e"));
+    gcjunk_fill((const unsigned char *)"GMSE", 0, 0x447FF0, b, 16);         /* a block's last bytes (15 forwards in) */
+    CHECK(hexeq(b, "a9700115ee93c74393fddada1a845e6d"));
+    gcjunk_fill((const unsigned char *)"GZLE", 0, 0x3E0100, b, 16);         /* The Wind Waker */
+    CHECK(hexeq(b, "30213b1fa6b2c5ae38259f111d6d1ee2"));
+    /* one call over a block's end is two calls' bytes */
+    unsigned char x[100], y[100];
+    gcjunk_fill((const unsigned char *)"GMSE", 0, 0x447FD0, x, 100);
+    gcjunk_fill((const unsigned char *)"GMSE", 0, 0x447FD0, y, 48);
+    gcjunk_fill((const unsigned char *)"GMSE", 0, 0x448000, y + 48, 52);
+    CHECK(memcmp(x, y, 100) == 0);
+    /* the disc number counts */
+    gcjunk_fill((const unsigned char *)"GMSE", 1, 0x440000, b, 8);
+    CHECK(!hexeq(b, "7014f03d2ab7cd9e"));
+}
+
+/* a disc whose files lie far apart: version 1's image, its gaps then filled with padding (of `id`), zeros and raw bytes */
+static unsigned char *make_padded(const char *id, unsigned disc, size_t *n, size_t *raw)
+{
+    static const fent F[] = {
+        { 0, "a.bin", 0, 0, "first file's bytes" },
+        { 0, "b.bin", 0, 0, "second" },
+        { 0, "c.bin", 0, 0, "third file" },
+        { 0, "d.bin", 0, 0, "fourth" },
+    };
+    uint32_t fat[5] = { 0 };
+    size_t n1 = 0;
+    unsigned char *a1 = make_gcm(F, 4, &n1, fat);
+    const size_t N = 0x60000;
+    unsigned char *a = calloc(N, 1);
+    memcpy(a, a1, n1);
+    memcpy(a, "GMSE01", 6);
+    a[6] = (unsigned char)disc;   /* the disc number */
+    /* b.bin and c.bin moved far out */
+    const uint32_t fst = (uint32_t)a[0x424] << 24 | (uint32_t)a[0x425] << 16 | (uint32_t)a[0x426] << 8 | a[0x427];
+    const uint32_t bat = 0x2A000, cat = 0x51234, dat = cat + 10 + 17 + 20;
+    memset(a + fat[1], 0, 6); memset(a + fat[2], 0, 10); memset(a + fat[3], 0, 6);
+    memcpy(a + bat, "second", 6);
+    be32(a + fst + 12 * 2 + 4, bat);
+    memcpy(a + cat, "third file", 10);
+    be32(a + fst + 12 * 3 + 4, cat);
+    memcpy(a + dat, "fourth", 6);
+    be32(a + fst + 12 * 4 + 4, dat);
+    /* gaps: padding from a.bin's end to 0x20000, zeros to 0x22000, padding to b.bin, then 300 raw bytes, padding to
+     * c.bin, 17 raw bytes after c.bin, 20 bytes of padding (a run shorter than 32 that ends its gap) to d.bin, then
+     * padding to the end */
+    size_t end0 = fat[0] + 18;
+    gcjunk_fill((const unsigned char *)id, disc, end0, a + end0, 0x20000 - end0);
+    gcjunk_fill((const unsigned char *)id, disc, 0x22000, a + 0x22000, bat - 0x22000);
+    for (size_t i = 0; i < 300; ++i) a[bat + 6 + i] = (unsigned char)(i * 37 + 1);
+    gcjunk_fill((const unsigned char *)id, disc, bat + 306, a + bat + 306, cat - bat - 306);
+    for (size_t i = 0; i < 17; ++i) a[cat + 10 + i] = (unsigned char)(0xA0 + i);
+    gcjunk_fill((const unsigned char *)id, disc, cat + 27, a + cat + 27, 20);
+    gcjunk_fill((const unsigned char *)id, disc, dat + 6, a + dat + 6, N - dat - 6);
+    free(a1);
+    *n = N;
+    *raw = 300 + 17;
+    return a;
+}
+
+static void case_gcm2(void)
+{
+    const vg_plugin *P1 = vg_plugin_find("GCM", 1), *P2 = vg_plugin_find("GCM", 2);
+    CHECK(P2 != NULL && P2->decode != NULL && P2->nsides == 0);
+    if (!P2) return;
+    size_t n = 0, raw = 0;
+    unsigned char *a = make_padded("GMSE", 1, &n, &raw);
+    listing l1, l2;
+    char err[256] = "";
+    CHECK(ps_recognise(P2, a, n) == 1);
+    CHECK(ps_list(P1, a, n, &l1, err) == VG_OK);
+    CHECK(ps_list(P2, a, n, &l2, err) == VG_OK);
+    CHECK(l2.order_ok && l2.parents_ok && l1.n == l2.n);
+    for (size_t i = 0; i < l1.n && i < l2.n; ++i)
+        CHECK(strcmp(l1.m[i].path, l2.m[i].path) == 0 && l1.m[i].size == l2.m[i].size && l1.m[i].kind == l2.m[i].kind &&
+              (l2.m[i].kind != VG_FILE || !l2.m[i].size || l2.m[i].where == VG_IN_CONTENT));
+    ptest_buf c, r;
+    CHECK(ps_round_trip(P2, "padded disc", a, n, &c, &r, 200));
+    /* the content: the members' merged ranges, each member its own bytes in it */
+    CHECK(ps_member_is(&l2, "files/a.bin", c.p, "first file's bytes", 18));
+    CHECK(ps_member_is(&l2, "files/b.bin", c.p, "second", 6));
+    CHECK(ps_member_is(&l2, "files/c.bin", c.p, "third file", 10));
+    const lmember *mb = ps_find(&l2, "files/b.bin"), *mc = ps_find(&l2, "files/c.bin"), *ma = ps_find(&l2, "files/a.bin");
+    CHECK(mb && mc && ma && mc->at == mb->at + 6 && mb->at == ma->at + 18);   /* back to back, in image order */
+    uint64_t sum = 0;
+    for (size_t i = 0; i < l1.n; ++i) if (l1.m[i].kind == VG_FILE) sum += l1.m[i].size;
+    CHECK(c.n == sum);   /* (no two members share bytes here: the content is all of them) */
+    /* the record: the raw bytes and a small index */
+    CHECK(r.n >= raw + 24 && r.n < raw + 200 && (unsigned char)r.p[r.n - 24 + 8] == (raw & 255) && (unsigned char)r.p[r.n - 24 + 9] == raw >> 8);   /* (the trailer's raw size) */
+    fprintf(stderr, "  padded disc of %zu bytes: content %zu, record %zu (%zu raw)\n", n, c.n, r.n, raw);
+    ps_hostile_record(P2, &c, &r, n, r.n, 400);
+    /* version 1's listing does not read version 2's record, and a record cut short is refused */
+    ptest_mem cm, rm;
+    vg_reader cr = ptest_reader(&cm, c.p, c.n), rr = ptest_reader(&rm, r.p, r.n - 1);
+    CHECK(P2->encoded_size(&cr, &rr, err, sizeof err) == UINT64_MAX);
+    /* a content one byte short does not open */
+    vg_reader cr2 = ptest_reader(&cm, c.p, c.n - 1), rr2 = ptest_reader(&rm, r.p, r.n);
+    CHECK(P2->encoder_open(&cr2, &rr2, err, sizeof err) == NULL);
+    free(c.p); free(r.p);
+    ps_free_listing(&l1); ps_free_listing(&l2);
+    free(a);
+    /* another disc's padding (its ID not the header's): kept raw, still bit for bit */
+    a = make_padded("GZLE", 1, &n, &raw);
+    CHECK(ps_round_trip(P2, "another ID's padding", a, n, &c, &r, 50));
+    CHECK(r.n > n / 2);
+    free(c.p); free(r.p);
+    free(a);
+    a = make_padded("GMSE", 1, &n, &raw);
+    ps_hostile_container(P2, a, n, 0x3000, 300);
+    free(a);
+}
+
 int main(int argc, char **argv)
 {
+    fprintf(stderr, "Nintendo's padding\n");
+    case_junk_known();
+    fprintf(stderr, "GCM 2: a padded disc\n");
+    case_gcm2();
     P = vg_plugin_find("GCM", 1);
     CHECK(P != NULL);
     if (!P) return PTEST_DONE();

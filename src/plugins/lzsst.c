@@ -175,6 +175,97 @@ size_t lzsst_ok_rel_decode(const unsigned char *src, size_t n, unsigned char *ou
     return p;
 }
 
+/* ---- Okumura, as LZSS.C writes its streams ------------------------------------------------------------------------ */
+
+size_t lzsst_ok_abs(lzsst *t, const unsigned char *dec, size_t dn, unsigned char fill, unsigned char *out, size_t cap)
+{
+    for (int i = N + 1; i <= (int)N + 256; i++) t->rson[i] = OK_NIL;
+    for (int i = 0; i < (int)N; i++) t->dad[i] = OK_NIL;
+    memset(t->tb, 0, sizeof t->tb);
+    unsigned char cb[17];
+    size_t w = 0, cbp = 1;
+    unsigned mask = 1;
+    cb[0] = 0;
+    int s = 0, r = N - OKF, len;
+    for (int i = s; i < r; i++) t->tb[i] = fill;
+    size_t src = 0;
+    for (len = 0; len < (int)OKF && src < dn; len++) t->tb[r + len] = dec[src++];
+    if (len == 0) return 0;
+    for (int i = 1; i <= (int)OKF; i++) ok_insert(t, r - i);
+    ok_insert(t, r);
+    do {
+        if (t->mlen > len) t->mlen = len;
+        if (t->mlen <= 2) {
+            t->mlen = 1;
+            cb[0] |= (unsigned char)mask;
+            cb[cbp++] = t->tb[r];
+        } else {
+            cb[cbp++] = (unsigned char)t->mpos;
+            cb[cbp++] = (unsigned char)(((unsigned)t->mpos >> 4 & 0xF0) | (unsigned)(t->mlen - 3));
+        }
+        if ((mask = (mask << 1) & 0xFF) == 0) {
+            if (w > cap || cbp > cap - w) return cap + 1;
+            memcpy(out + w, cb, cbp);
+            w += cbp;
+            cb[0] = 0;
+            cbp = mask = 1;
+        }
+        int last = t->mlen, i;
+        for (i = 0; i < last && src < dn; i++) {
+            unsigned char c = dec[src++];
+            ok_delete(t, s);
+            t->tb[s] = c;
+            if (s < (int)OKF - 1) t->tb[s + N] = c;
+            s = (s + 1) & (N - 1);
+            r = (r + 1) & (N - 1);
+            ok_insert(t, r);
+        }
+        while (i++ < last) {
+            ok_delete(t, s);
+            s = (s + 1) & (N - 1);
+            r = (r + 1) & (N - 1);
+            if (--len) ok_insert(t, r);
+        }
+    } while (len > 0);
+    if (cbp > 1) {
+        if (w > cap || cbp > cap - w) return cap + 1;
+        memcpy(out + w, cb, cbp);
+        w += cbp;
+    }
+    return w;
+}
+
+size_t lzsst_ok_abs_decode(const unsigned char *src, size_t n, unsigned char fill, unsigned char *out, size_t dn)
+{
+    unsigned char ring[N];
+    memset(ring, fill, N - OKF);
+    memset(ring + N - OKF, 0, OKF);
+    size_t p = 0, o = 0;
+    unsigned r = N - OKF, flags = 0;
+    while (o < dn) {
+        flags >>= 1;
+        if (!(flags & 0x100)) {
+            if (p >= n) return SIZE_MAX;
+            flags = src[p++] | 0xFF00u;
+        }
+        if (flags & 1) {
+            if (p >= n) return SIZE_MAX;
+            out[o++] = ring[r] = src[p++];
+            r = (r + 1) & (N - 1);
+        } else {
+            if (n - p < 2) return SIZE_MAX;
+            unsigned at = src[p] | (unsigned)(src[p + 1] & 0xF0) << 4, l = (unsigned)(src[p + 1] & 0x0F) + 3;
+            p += 2;
+            for (unsigned k = 0; k < l && o < dn; ++k) {
+                unsigned char c = ring[(at + k) & (N - 1)];
+                out[o++] = ring[r] = c;
+                r = (r + 1) & (N - 1);
+            }
+        }
+    }
+    return p;
+}
+
 /* ---- Nelson (Total Annihilation) ----------------------------------------------------------------------------------- */
 
 #define MODW(a) ((a) & (N - 1))

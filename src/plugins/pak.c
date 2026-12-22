@@ -1,4 +1,4 @@
-/* pak.c - the PAK format plugins, version 1 (UEPAK also 2): archives named .pak that are not zips. One engine, four formats:
+/* pak.c - the PAK format plugins, version 1 (UEPAK also 2 and 3): archives named .pak that are not zips. One engine, four formats:
  *
  *   UEPAK       Unreal Engine 4's pak, versions 1 to 9 (the index of entries every version up to 4.24 writes; version 9 only
  *               when its index is not frozen). Members stored or zlib-compressed in blocks; an encrypted entry, or one in
@@ -8,6 +8,11 @@
  *               4.25 to 5.x: the paths from the full directory index, each entry encoded in a few bytes; the header before
  *               an encoded entry's data holds its SHA-1, which the index does not, so it is kept in the record). A pak
  *               with only the path hash index (no full directory index) is refused: its paths are only hashes.
+ *               UEPAK 3 (arc-oodle) reads everything UEPAK 2 does, and an entry compressed with the method named "Oodle"
+ *               (version 8 and later) as blocks like zlib's: each block an Oodle stream (oodle.h: our own Kraken decoder)
+ *               of the entry's block size, decoded into the content, made again from a record of the encoder's
+ *               decisions; a block oodle.h does not read (another Oodle codec, a damaged one) is RAW. Its records are
+ *               layout 2; it closes UEPAK 2's (layout 1) as UEPAK 2 does, and UEPAK 1 and 2 refuse layout 2.
  *   IDPAK       id Software's PACK (Quake, Quake II, Half-Life): a 12-byte header, 64-byte directory entries.
  *               Recognised only with at least one entry, each named and inside the file (id_plausible: 12-14).
  *   CHROMEPAK   Chromium's resource pack (grit), versions 4 and 5 (Paradox's pdx_browser, CEF): resources by id.
@@ -44,7 +49,10 @@
  * offset field is the piece's own offset, 3 the gap after its last block kept, bits 4-5 the kind: 0 directory, 1 stored,
  * 2 zlib, 3 opaque) and, for a zlib piece, per block its flags (0 its gap kept, 1 RAW, 2 its zlib header kept, 3 the
  * bytes after the stream kept, 4 zeros after its inflated bytes) with the unit's length, the kept bytes' count and the
- * zeros' count as the flags say; then the final gap's flag. Every place and size is derived from the directory, which
+ * zeros' count as the flags say; then the final gap's flag. LAYOUT 2 (UEPAK 3) is the same, an Oodle entry's region of
+ * kind 2 too: its blocks' flags (0 its gap kept, 1 RAW) and, unless RAW, the length of its body, an OOD/1 record
+ * (oodle.h) that makes the block's stream again from its decoded bytes (the block's place, stored and decoded sizes
+ * come from the directory, which says the entry is Oodle's). The trailer's layout word is 1 or 2. Every place and size is derived from the directory, which
  * the encoder parses with the same code decode did.
  * TRAILER: "VGPAKRC1", the format and version (4 bytes each), the container's size, the content's size, where the
  * directory begins in the record, its compressed size, its own size, the index's compressed size.
@@ -59,6 +67,7 @@
  * entries, VG_MAX_EXTENTS blocks, a directory of at most PAK_MAX_DIR bytes.
  */
 #include "deflate.h"
+#include "oodle.h"
 #include "vgplugin.h"
 #include "zfamily.h"
 
@@ -78,6 +87,8 @@ static const unsigned char MAGIC[8] = { 'V', 'G', 'P', 'A', 'K', 'R', 'C', '1' }
 enum { FMT_UE = 1, FMT_ID = 2, FMT_CR = 3, FMT_TT = 4 };
 /* the plugin's version rides above the format in the entry points' `fmt` (UEPAK 2: FMT_UE2); records keep the format */
 #define FMT_UE2 (FMT_UE | 2 << 8)
+#define FMT_UE3 (FMT_UE | 3 << 8)
+#define OOD_MAX_BLOCK (16u << 20)   /* an Oodle block's stored or decoded bytes, at most (UE writes 64 KiB) */
 #define FMT_OF(f) ((f) & 0xFF)
 #define PV_OF(f) ((f) >> 8 ? (f) >> 8 : 1)
 enum { K_DIR = 0, K_STORED = 1, K_ZLIB = 2, K_OPAQUE = 3 };
@@ -137,6 +148,7 @@ typedef struct pblk {
     uint64_t gap_at;               /* where the gap before it begins */
     uint64_t unit_n, tail_n, pad;  /* the unit's record bytes; the bytes after its stream; zeros after its bytes */
     uint64_t content_at;
+    uint8_t oodle;                 /* UEPAK 3: an Oodle block (oodle.h), not a zlib one */
 } pblk;
 
 typedef struct region {
@@ -151,6 +163,7 @@ typedef struct pak {
     int fmt;
     int pv;                        /* the plugin's version (UEPAK 2 reads UE 10 to 12) */
     uint32_t ver, variant;         /* UE 8: variant 1 is 4.22's (a 1-byte method, 4 method names) */
+    uint32_t ometh;                /* UEPAK 3: Oodle's method number (0: none) */
     uint64_t size;
     unsigned char *dir;
     uint64_t dir_n;
@@ -388,7 +401,8 @@ static int ue_legacy(pak *a, cur *cp, pent *e, uint32_t i, uint32_t zmeth, char 
     }
     /* its kind: stored, zlib in blocks that fit its data, or opaque */
     int zl = ver >= 8 ? (meth != 0 && meth == zmeth) : (meth & 0x0F) == 1 && !(meth & ~0x3Fu);
-    if ((flags & 1) || (meth && !zl) || (ver < 3 && meth)) e->kind = K_OPAQUE;
+    int oo = !zl && ver >= 8 && meth && meth == a->ometh;
+    if ((flags & 1) || (meth && !zl && !oo) || (ver < 3 && meth)) e->kind = K_OPAQUE;
     else if (!meth) e->kind = size == usize ? K_STORED : K_OPAQUE;
     else {
         e->kind = K_OPAQUE;
@@ -399,9 +413,10 @@ static int ue_legacy(pak *a, cur *cp, pent *e, uint32_t i, uint32_t zmeth, char 
             uint64_t s0 = rd64(d + blk_at + 16 * (uint64_t)k), s1 = rd64(d + blk_at + 16 * (uint64_t)k + 8);
             if (ver >= 5) { if (s0 > UINT64_MAX - off || s1 > UINT64_MAX - off) { ok = 0; break; } s0 += off; s1 += off; }
             uint64_t exp = bsize && left > bsize ? bsize : left;
-            if (s0 < pos || s1 < s0 || s1 > de || s1 - s0 < 7 || exp == 0) { ok = 0; break; }
+            if (s0 < pos || s1 < s0 || s1 > de || s1 - s0 < (oo ? 2u : 7u) || exp == 0) { ok = 0; break; }
             if (add_block(a, s0, s1 - s0, exp)) { seterr(err, errlen, "uepak: more than %u blocks", VG_MAX_EXTENTS); return -2; }
             a->b[a->nb - 1].gap_at = pos;
+            a->b[a->nb - 1].oodle = (uint8_t)oo;
             pos = s1;
             left -= exp;
         }
@@ -445,7 +460,8 @@ static int ue_encoded(pak *a, const unsigned char *p, uint64_t n, pent *e, uint3
     e->deleted = 0;
     if (off > a->size || e->hdr_n > a->size - off || size > a->size - off - e->hdr_n) { seterr(err, errlen, "uepak: entry %u's data runs past the archive's end", i); return -2; }
     int zl = meth != 0 && meth == zmeth;
-    if (encr || (meth && !zl)) e->kind = K_OPAQUE;
+    int oo = !zl && meth && meth == a->ometh;
+    if (encr || (meth && !zl && !oo)) e->kind = K_OPAQUE;
     else if (!meth) e->kind = size == usize ? K_STORED : K_OPAQUE;
     else {
         e->kind = K_OPAQUE;
@@ -454,9 +470,10 @@ static int ue_encoded(pak *a, const unsigned char *p, uint64_t n, pent *e, uint3
         int ok = nblk == need;
         for (uint32_t k = 0; ok && k < nblk; ++k) {
             uint64_t len = bs ? rd32(bs + 4 * (uint64_t)k) : size, exp = bsize && left > bsize ? bsize : left;
-            if (len > de - pos || len < 7 || exp == 0) { ok = 0; break; }
+            if (len > de - pos || len < (oo ? 2u : 7u) || exp == 0) { ok = 0; break; }
             if (add_block(a, pos, len, exp)) { seterr(err, errlen, "uepak: more than %u blocks", VG_MAX_EXTENTS); return -2; }
             a->b[a->nb - 1].gap_at = pos;
+            a->b[a->nb - 1].oodle = (uint8_t)oo;
             pos += len;
             left -= exp;
         }
@@ -612,6 +629,8 @@ static int ue_parse(pak *a, char *err, size_t errlen)
         unsigned k = variant ? 4 : 5;
         zmeth = 0;
         for (unsigned i = 0; i < k && !zmeth; ++i) if (ascii_ieq(names + 32 * i, 32, "zlib")) zmeth = i + 1;
+        a->ometh = 0;
+        for (unsigned i = 0; a->pv >= 3 && i < k && !a->ometh; ++i) if (ascii_ieq(names + 32 * i, 32, "oodle")) a->ometh = i + 1;
     }
     if (ver >= 10) return ue_parse10(a, isz, fs, zmeth, err, errlen);
     cur c = { d, isz, 0 };
@@ -882,6 +901,7 @@ static int recognise_fmt(int fmt, const vg_reader *c)
 
 static int ue_recognise(const vg_reader *c) { return recognise_fmt(FMT_UE, c); }
 static int ue2_recognise(const vg_reader *c) { return recognise_fmt(FMT_UE2, c); }
+static int ue3_recognise(const vg_reader *c) { return recognise_fmt(FMT_UE3, c); }
 static int id_recognise(const vg_reader *c) { return recognise_fmt(FMT_ID, c); }
 static int tt_recognise(const vg_reader *c) { return recognise_fmt(FMT_TT, c); }
 static int cr_recognise(const vg_reader *c) { return recognise_fmt(FMT_CR, c); }
@@ -1196,13 +1216,14 @@ done:
 
 static int ue_list(const vg_reader *c, vg_member_fn fn, void *u, char *e, size_t n) { return list_fmt(FMT_UE, c, fn, u, e, n); }
 static int ue2_list(const vg_reader *c, vg_member_fn fn, void *u, char *e, size_t n) { return list_fmt(FMT_UE2, c, fn, u, e, n); }
+static int ue3_list(const vg_reader *c, vg_member_fn fn, void *u, char *e, size_t n) { return list_fmt(FMT_UE3, c, fn, u, e, n); }
 static int id_list(const vg_reader *c, vg_member_fn fn, void *u, char *e, size_t n) { return list_fmt(FMT_ID, c, fn, u, e, n); }
 static int tt_list(const vg_reader *c, vg_member_fn fn, void *u, char *e, size_t n) { return list_fmt(FMT_TT, c, fn, u, e, n); }
 static int cr_list(const vg_reader *c, vg_member_fn fn, void *u, char *e, size_t n) { return list_fmt(FMT_CR, c, fn, u, e, n); }
 
 /* ---- the layout: every byte of the container and where it comes from ------------------------------------------- */
 
-enum { S_ZERO, S_REC, S_DIR, S_HDR, S_CON, S_ZHDR, S_UNIT, S_ADLER };
+enum { S_ZERO, S_REC, S_DIR, S_HDR, S_CON, S_ZHDR, S_UNIT, S_ADLER, S_OOD };
 typedef struct seg { uint64_t at, n, src; uint32_t kind, x; } seg;   /* x: an entry (S_HDR) or a block (S_UNIT, S_ADLER) */
 
 typedef struct segs { seg *s; size_t n, cap; int oom; } segs;
@@ -1260,6 +1281,11 @@ static int layout(const pak *a, segs *S, uint64_t *rec_n)
                     if (b->flags & ~(B_RAW | B_GAPK)) return VG_ERR;
                     sg_add(S, b->at, b->n, S_REC, rat, 0);
                     rat += b->n;
+                } else if (b->oodle) {
+                    /* an Oodle block: made whole from its record (oodle.h) and its decoded bytes */
+                    if ((b->flags & ~B_GAPK) || b->unit_n == 0 || b->n > OOD_MAX_BLOCK || b->exp > OOD_MAX_BLOCK) return VG_ERR;
+                    sg_add(S, b->at, b->n, S_OOD, rat, (uint32_t)(e->blk + k));
+                    rat += b->unit_n;
                 } else {
                     if (b->unit_n == 0 || b->tail_n > b->n - 2 || b->n - 2 - b->tail_n == 0 || b->pad > b->exp) return VG_ERR;
                     if (b->flags & B_ZHDR) { sg_add(S, b->at, 2, S_REC, rat, 0); rat += 2; }
@@ -1420,7 +1446,10 @@ static int zpre(const vg_reader *c, uint64_t at, uint64_t n, uint64_t max, uint6
     return ok;
 }
 
-typedef struct stats { uint64_t stored, zlib, opaque, zfam, ztok, raw; } stats;
+typedef struct stats { uint64_t stored, zlib, opaque, zfam, ztok, raw, oodle; } stats;
+
+/* the record layouts a plugin version closes: 1 (every version), 2 (UEPAK 3: Oodle blocks as units) */
+static int layout_ok(int pv, uint32_t lay) { return lay == 1 || (lay == 2 && pv >= 3); }
 
 static void put_index(vbuf *x, const pak *a)
 {
@@ -1441,6 +1470,7 @@ static void put_index(vbuf *x, const pak *a)
             vb_v(x, b->flags);
             if (b->flags & B_RAW) continue;
             vb_v(x, b->unit_n);
+            if (b->oodle) continue;
             if (b->flags & B_TAIL) vb_v(x, b->tail_n);
             if (b->flags & B_PAD) vb_v(x, b->pad);
         }
@@ -1472,9 +1502,10 @@ static int load_layout(int fmt, const vg_reader *record, uint64_t content_size, 
     unsigned char t[TRAILER];
     int pv = PV_OF(fmt);
     fmt = FMT_OF(fmt);
-    if (record->size < TRAILER || rd(record, record->size - TRAILER, t, TRAILER) != VG_OK || memcmp(t, MAGIC, 8) != 0 || rd32(t + 8) != (uint32_t)fmt || rd32(t + 12) != 1) {
+    if (record->size < TRAILER || rd(record, record->size - TRAILER, t, TRAILER) != VG_OK || memcmp(t, MAGIC, 8) != 0 || rd32(t + 8) != (uint32_t)fmt || !layout_ok(pv, rd32(t + 12))) {
         seterr(err, errlen, "pak: the record is not a record of this plugin"); return VG_ERR;
     }
+    if (rd32(t + 12) == 1 && pv >= 3) pv = 2;   /* UEPAK 3 closes layout 1 (UEPAK 2's) as UEPAK 2 does */
     L->container_size = rd64(t + 16); L->content_size = rd64(t + 24); L->dir_at = rd64(t + 32); L->dir_zn = rd64(t + 40);
     uint64_t dir_n = rd64(t + 48);
     L->index_n = rd64(t + 56);
@@ -1531,6 +1562,7 @@ static int load_layout(int fmt, const vg_reader *record, uint64_t content_size, 
             b->unit_n = b->tail_n = b->pad = 0;
             if (f & B_RAW) continue;
             if (iv(x, n, &i, &b->unit_n)) { bad = 1; break; }
+            if (b->oodle) continue;
             if (f & B_TAIL) { if (iv(x, n, &i, &b->tail_n)) bad = 1; }
             else b->tail_n = 4;
             if (!bad && (f & B_PAD) && (iv(x, n, &i, &b->pad) || b->pad == 0)) bad = 1;
@@ -1574,7 +1606,7 @@ static int decode_fmt(int fmt, const vg_reader *c, vg_writer *content_out, vg_wr
     vg_writer *content = &content_w, *record = &record_w;
     int rc = VG_ERR;
     size_t bufn = 1u << 20;
-    unsigned char *buf = malloc(bufn), *ob = malloc(bufn), *dz = NULL, *xz = NULL;
+    unsigned char *buf = malloc(bufn), *ob = malloc(bufn), *dz = NULL, *xz = NULL, *oz_s = NULL, *oz_d = NULL;
     vgz_search *zs = vgz_search_new();
     vbuf ix = { 0 }, tail = { 0 };
     segs S = { 0 };
@@ -1586,7 +1618,7 @@ static int decode_fmt(int fmt, const vg_reader *c, vg_writer *content_out, vg_wr
     a.zhdr = 0x789C;
     for (uint64_t i = 0; i < a.nb; ++i) {
         unsigned char h2[2];
-        if (rd(c, a.b[i].at, h2, 2) == VG_OK) { a.zhdr = (uint32_t)h2[0] << 8 | h2[1]; break; }
+        if (!a.b[i].oodle && rd(c, a.b[i].at, h2, 2) == VG_OK) { a.zhdr = (uint32_t)h2[0] << 8 | h2[1]; break; }
     }
     uint64_t pos = 0;
     for (uint64_t i = 0; i < a.nr; ++i) {
@@ -1638,6 +1670,33 @@ static int decode_fmt(int fmt, const vg_reader *c, vg_writer *content_out, vg_wr
             if (bg < 0) { seterr(err, errlen, "pak: a gap does not read or write"); goto done; }
             if (bg) b->flags |= B_GAPK;
             p = b->at + b->n;
+            if (b->oodle) {
+                /* an Oodle block: its decoded bytes, and a record that makes it again (else RAW) */
+                int okb = 0;
+                if (b->n <= OOD_MAX_BLOCK && b->exp <= OOD_MAX_BLOCK) {
+                    if (!oz_s) { oz_s = malloc(OOD_MAX_BLOCK); oz_d = malloc(OOD_MAX_BLOCK); }
+                    if (!oz_s || !oz_d) { seterr(err, errlen, "pak: out of memory"); goto done; }
+                    unsigned char *orec = NULL;
+                    size_t orecn = 0;
+                    char why[256];
+                    okb = rd(c, b->at, oz_s, (size_t)b->n) == VG_OK && ood_decode(oz_s, (size_t)b->n, oz_d, (size_t)b->exp, why, sizeof why) == 0 &&
+                          ood_record(oz_s, (size_t)b->n, oz_d, (size_t)b->exp, &orec, &orecn, NULL, why, sizeof why) == 0;
+                    if (okb) {
+                        if (content->write(content->ctx, oz_d, (size_t)b->exp) != VG_OK || record->write(record->ctx, orec, orecn) != VG_OK) {
+                            free(orec); seterr(err, errlen, "pak: the record or content cannot be written"); goto done;
+                        }
+                        b->unit_n = orecn;
+                        st.oodle++;
+                    }
+                    free(orec);
+                }
+                if (!okb) {
+                    b->flags |= B_RAW;
+                    st.raw++;
+                    if (copy_range(c, b->at, b->n, record, buf, bufn) != VG_OK || write_zeros(content, b->exp) != VG_OK) { seterr(err, errlen, "pak: the record or content cannot be written"); goto done; }
+                }
+                continue;
+            }
             unsigned char h2[2];
             uint64_t used = 0, made = 0;
             uint32_t ad = 0;
@@ -1705,7 +1764,7 @@ static int decode_fmt(int fmt, const vg_reader *c, vg_writer *content_out, vg_wr
     uint64_t index_n = tail.n - zn;
     unsigned char t[TRAILER];
     memcpy(t, MAGIC, 8);
-    wr32(t + 8, (uint32_t)FMT_OF(fmt)); wr32(t + 12, 1);
+    wr32(t + 8, (uint32_t)FMT_OF(fmt)); wr32(t + 12, PV_OF(fmt) >= 3 ? 2 : 1);
     wr64(t + 16, a.size); wr64(t + 24, a.content_size); wr64(t + 32, dir_at); wr64(t + 40, zn); wr64(t + 48, a.dir_n); wr64(t + 56, index_n);
     vb_put(&tail, t, TRAILER);
     if (tail.oom) { seterr(err, errlen, "pak: out of memory"); goto done; }
@@ -1726,6 +1785,8 @@ static int decode_fmt(int fmt, const vg_reader *c, vg_writer *content_out, vg_wr
 done:
     free(buf);
     free(ob);
+    free(oz_s);
+    free(oz_d);
     free(dz);
     free(xz);
     free(ix.p);
@@ -1739,6 +1800,7 @@ done:
 
 static int ue_decode(const vg_reader *c, vg_writer *w, vg_writer *r, char *e, size_t n) { return decode_fmt(FMT_UE, c, w, r, e, n); }
 static int ue2_decode(const vg_reader *c, vg_writer *w, vg_writer *r, char *e, size_t n) { return decode_fmt(FMT_UE2, c, w, r, e, n); }
+static int ue3_decode(const vg_reader *c, vg_writer *w, vg_writer *r, char *e, size_t n) { return decode_fmt(FMT_UE3, c, w, r, e, n); }
 static int id_decode(const vg_reader *c, vg_writer *w, vg_writer *r, char *e, size_t n) { return decode_fmt(FMT_ID, c, w, r, e, n); }
 static int tt_decode(const vg_reader *c, vg_writer *w, vg_writer *r, char *e, size_t n) { return decode_fmt(FMT_TT, c, w, r, e, n); }
 static int cr_decode(const vg_reader *c, vg_writer *w, vg_writer *r, char *e, size_t n) { return decode_fmt(FMT_CR, c, w, r, e, n); }
@@ -1748,7 +1810,7 @@ static int cr_decode(const vg_reader *c, vg_writer *w, vg_writer *r, char *e, si
 static uint64_t encoded_size_fmt(int fmt, const vg_reader *content, const vg_reader *record, char *err, size_t errlen)
 {
     unsigned char t[TRAILER];
-    if (record->size < TRAILER || rd(record, record->size - TRAILER, t, TRAILER) != VG_OK || memcmp(t, MAGIC, 8) != 0 || rd32(t + 8) != (uint32_t)FMT_OF(fmt) || rd32(t + 12) != 1) {
+    if (record->size < TRAILER || rd(record, record->size - TRAILER, t, TRAILER) != VG_OK || memcmp(t, MAGIC, 8) != 0 || rd32(t + 8) != (uint32_t)FMT_OF(fmt) || !layout_ok(PV_OF(fmt), rd32(t + 12))) {
         seterr(err, errlen, "pak: the record is not a record of this plugin"); return UINT64_MAX;
     }
     if (rd64(t + 24) != content->size) { seterr(err, errlen, "pak: the content is not the size its record says"); return UINT64_MAX; }
@@ -1757,6 +1819,7 @@ static uint64_t encoded_size_fmt(int fmt, const vg_reader *content, const vg_rea
 
 static uint64_t ue_encoded_size(const vg_reader *c, const vg_reader *r, char *e, size_t n) { return encoded_size_fmt(FMT_UE, c, r, e, n); }
 static uint64_t ue2_encoded_size(const vg_reader *c, const vg_reader *r, char *e, size_t n) { return encoded_size_fmt(FMT_UE2, c, r, e, n); }
+static uint64_t ue3_encoded_size(const vg_reader *c, const vg_reader *r, char *e, size_t n) { return encoded_size_fmt(FMT_UE3, c, r, e, n); }
 static uint64_t id_encoded_size(const vg_reader *c, const vg_reader *r, char *e, size_t n) { return encoded_size_fmt(FMT_ID, c, r, e, n); }
 static uint64_t tt_encoded_size(const vg_reader *c, const vg_reader *r, char *e, size_t n) { return encoded_size_fmt(FMT_TT, c, r, e, n); }
 static uint64_t cr_encoded_size(const vg_reader *c, const vg_reader *r, char *e, size_t n) { return encoded_size_fmt(FMT_CR, c, r, e, n); }
@@ -1768,6 +1831,8 @@ typedef struct penc {
     uint64_t cur_blk;              /* the block the unit cursor is open on, or UINT64_MAX */
     uint64_t ad_blk;               /* the block whose Adler-32 ad is, or UINT64_MAX */
     uint32_t ad;
+    uint64_t ood_blk;              /* the Oodle block made whole in ood (UINT64_MAX: none) */
+    unsigned char *ood, *ood_rec, *ood_dec;
 } penc;
 
 static void pak_encoder_close(void *h)
@@ -1776,6 +1841,7 @@ static void pak_encoder_close(void *h)
     if (!e) return;
     free_lay(&e->L);
     vgu_cursor_free(e->cur);
+    free(e->ood); free(e->ood_rec); free(e->ood_dec);
     free(e);
 }
 
@@ -1785,13 +1851,26 @@ static void *encoder_open_fmt(int fmt, const vg_reader *content, const vg_reader
     if (!e) { seterr(err, errlen, "pak: out of memory"); return NULL; }
     e->content = content;
     e->record = record;
-    e->cur_blk = e->ad_blk = UINT64_MAX;
+    e->cur_blk = e->ad_blk = e->ood_blk = UINT64_MAX;
     if (load_layout(fmt, record, content->size, &e->L, err, errlen) != VG_OK) { pak_encoder_close(e); return NULL; }
     e->cur = vgu_cursor_new();
     if (!e->cur) { pak_encoder_close(e); seterr(err, errlen, "pak: out of memory"); return NULL; }
     /* every unit's checks now (a family unit's zlib among them): a record this build cannot make is refused here */
     for (size_t k = 0; k < e->L.S.n; ++k) {
         const seg *g = &e->L.S.s[k];
+        if (g->kind == S_OOD) {
+            /* an Oodle unit states its sizes: they must be the block's */
+            const pblk *b = &e->L.a.b[g->x];
+            unsigned char h[40];
+            size_t hn = b->unit_n < sizeof h ? (size_t)b->unit_n : sizeof h;
+            uint64_t on, odn;
+            if (rd(record, g->src, h, hn) != VG_OK || ood_record_sizes(h, hn, &on, &odn) != 0 || on != b->n || odn != b->exp) {
+                seterr(err, errlen, "pak: the Oodle block at byte %llu: its record is not one for it", (unsigned long long)b->at);
+                pak_encoder_close(e);
+                return NULL;
+            }
+            continue;
+        }
         if (g->kind != S_UNIT) continue;
         const pblk *b = &e->L.a.b[g->x];
         char why[512];
@@ -1806,6 +1885,7 @@ static void *encoder_open_fmt(int fmt, const vg_reader *content, const vg_reader
 
 static void *ue_encoder_open(const vg_reader *c, const vg_reader *r, char *e, size_t n) { return encoder_open_fmt(FMT_UE, c, r, e, n); }
 static void *ue2_encoder_open(const vg_reader *c, const vg_reader *r, char *e, size_t n) { return encoder_open_fmt(FMT_UE2, c, r, e, n); }
+static void *ue3_encoder_open(const vg_reader *c, const vg_reader *r, char *e, size_t n) { return encoder_open_fmt(FMT_UE3, c, r, e, n); }
 static void *id_encoder_open(const vg_reader *c, const vg_reader *r, char *e, size_t n) { return encoder_open_fmt(FMT_ID, c, r, e, n); }
 static void *tt_encoder_open(const vg_reader *c, const vg_reader *r, char *e, size_t n) { return encoder_open_fmt(FMT_TT, c, r, e, n); }
 static void *cr_encoder_open(const vg_reader *c, const vg_reader *r, char *e, size_t n) { return encoder_open_fmt(FMT_CR, c, r, e, n); }
@@ -1844,6 +1924,20 @@ static int seg_read(penc *e, const seg *g, uint64_t off, unsigned char *o, size_
             e->cur_blk = g->x;
         }
         if (vgu_cursor_read(e->cur, off, o, k, err, errlen) != VG_OK) { e->cur_blk = UINT64_MAX; return VG_ERR; }
+        return VG_OK;
+    }
+    case S_OOD: {
+        const pblk *b = &a->b[g->x];
+        if (e->ood_blk != g->x) {
+            e->ood_blk = UINT64_MAX;
+            if (!e->ood) { e->ood = malloc(OOD_MAX_BLOCK); e->ood_rec = malloc(OOD_MAX_BLOCK + 64); e->ood_dec = malloc(OOD_MAX_BLOCK); }
+            if (!e->ood || !e->ood_rec || !e->ood_dec) { seterr(err, errlen, "pak: out of memory"); return VG_ERR; }
+            if (b->unit_n > OOD_MAX_BLOCK + 64 || rd(e->record, g->src, e->ood_rec, (size_t)b->unit_n) != VG_OK ||
+                rd(e->content, b->content_at, e->ood_dec, (size_t)b->exp) != VG_OK) { seterr(err, errlen, "pak: an Oodle block's record or content does not read"); return VG_ERR; }
+            if (ood_build(e->ood_rec, (size_t)b->unit_n, e->ood_dec, (size_t)b->exp, e->ood, (size_t)b->n, err, errlen) != 0) return VG_ERR;
+            e->ood_blk = g->x;
+        }
+        memcpy(o, e->ood + off, k);
         return VG_OK;
     }
     case S_ADLER: {
@@ -1906,6 +2000,14 @@ const vg_plugin vg_plugin_uepak2 = {
     VG_PLUGIN_ABI, "UEPAK", 2,
     "Unreal Engine 4 and 5 pak, versions 1-12 (as UEPAK 1; 10-12: the full directory index's paths, encoded entries' headers kept)",
     ue2_recognise, ue2_list, ue2_decode, ue2_encoded_size, ue2_encoder_open, pak_encode, pak_encoder_close,
+    0, NULL, NULL, NULL, NULL
+};
+
+/* arc-oodle */
+const vg_plugin vg_plugin_uepak3 = {
+    VG_PLUGIN_ABI, "UEPAK", 3,
+    "Unreal Engine 4 and 5 pak, versions 1-12 (as UEPAK 2; also Oodle Kraken blocks decoded and made again from a record of the encoder's decisions: oodle.h)",
+    ue3_recognise, ue3_list, ue3_decode, ue3_encoded_size, ue3_encoder_open, pak_encode, pak_encoder_close,
     0, NULL, NULL, NULL, NULL
 };
 
