@@ -835,6 +835,36 @@ static void case_v5_predicted(void)
     free(b.p); free(w.b.p); free(w.out);
 }
 
+/* version 5 over matches more than 256 KiB back (their lengths counted two bytes short): each the longest at its place,
+ * so each predicted, the record much smaller than version 3's */
+static void case_v5_far(void)
+{
+    r3w w = { 0 };
+    w_tables(&w);
+    unsigned char *d = bytes(300000, 31);
+    for (size_t i = 0; i < 300000; ++i) w_lit(&w, d[i]);
+    for (uint32_t k = 0; k < 500; ++k) {
+        size_t src = (size_t)k * 200;
+        w_match(&w, 200, (uint32_t)(w.on - src));
+        w_lit(&w, d[src + 200] ^ 0xff);   /* (so the match goes no further) */
+    }
+    w_eof(&w, 0);
+    w_end(&w);
+    ptest_buf b = { 0 };
+    r4_marker(&b); r4_main(&b, 0);
+    put_coded(&b, "far.bin", &w, 0, 0x80);
+    r4_end(&b, 0);
+    ps_later_version(P3, P5, "version 5 against version 3 (far matches)", b.p, b.n, 1.0);
+    ptest_buf c3, r3, c5, r5;
+    char err[256];
+    if (ps_decode(P3, b.p, b.n, &c3, &r3, err) == VG_OK && ps_decode(P5, b.p, b.n, &c5, &r5, err) == VG_OK) {
+        fprintf(stderr, "  500 matches 300,000 bytes back: record version 3 %zu, version 5 %zu bytes\n", r3.n, r5.n);
+        CHECK(r5.n + 500 < r3.n);
+        free(c3.p); free(r3.p); free(c5.p); free(r5.p);
+    } else CHECK(0);
+    free(b.p); free(w.b.p); free(w.out); free(d);
+}
+
 int main(int argc, char **argv)
 {
     int v = 1, ai = 1;
@@ -874,6 +904,7 @@ int main(int argc, char **argv)
     }
     case_v3_smaller();
     case_v5_predicted();
+    case_v5_far();
     P = P4;
     fprintf(stderr, "version 4, RAR 2.0 audio\n");
     case_rar20_audio();
