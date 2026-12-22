@@ -107,7 +107,46 @@ static int spans_emit(spans *v, const char *who, vg_member_fn fn, void *user, ch
 #define RESS_CHUNK 65536u
 #define RESS_PATH 255u
 
-static int ress_list(const vg_reader *c, const vg_reader *sides, vg_member_fn fn, void *user, char *err, size_t errlen)
+/* (version 2) a Unity 3.5-4 serialized file (format 9 to 13, type trees stripped) whose AudioClips stream from the
+ * .resS with no path: every class 83 object whose m_Stream is 2, its size and offset; 1 when the walk read the table */
+#define U4_OBJECTS (1u << 22)
+static uint32_t le32y(const unsigned char *p) { return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24; }
+static int u4_clips(const vg_reader *c, const vg_reader *a, uint32_t format, spans *v, char *err, size_t errlen)
+{
+    unsigned char h[32];
+    if (format < 9 || format > 13 || !rd(a, 0, h, 20) || h[16] != 0) { seterr(err, errlen, "unityress: no path names a .resS, and the serialized file is not a little-endian Unity 3.5-4 one (format 9 to 13)"); return 0; }
+    const uint64_t msize = be32(h), data = be32(h + 12);
+    uint64_t p = 20;
+    unsigned char ch;
+    for (unsigned k = 0; k < 64; ++k, ++p) { if (!rd(a, p, &ch, 1)) return 0; if (!ch) break; }
+    p++;
+    if (!rd(a, p, h, 8) || le32y(h + 4) != 0) { seterr(err, errlen, "unityress: the serialized file keeps its type trees (not read here)"); return 0; }
+    p += 8;
+    if (format >= 7 && format <= 13) p += 4;       /* (the "big ids" word) */
+    if (!rd(a, p, h, 4)) return 0;
+    const uint32_t n = le32y(h);
+    p += 4;
+    if (n > U4_OBJECTS || 20ull * n > msize || p + 20ull * n > 20 + msize) { seterr(err, errlen, "unityress: an object table past the metadata"); return 0; }
+    for (uint32_t i = 0; i < n; ++i, p += 20) {
+        unsigned char e[20], o[64 + 8];
+        if (!rd(a, p, e, 20)) return 0;
+        if ((e[16] | e[17] << 8) != 83) continue;
+        const uint64_t at = data + le32y(e + 4), sz = le32y(e + 8);
+        if (sz < 4 + 16 + 8 || sz > 4 + 1028 + 16 + 8 || !rd(a, at, o, 4)) continue;
+        const uint64_t nl = le32y(o), q = 4 + ((nl + 3) & ~3ull);
+        if (nl > 1024 || q + 24 != sz || !rd(a, at + q, o, 24) || le32y(o + 12) != 2) continue;   /* (m_Stream 2: streamed) */
+        const uint64_t ssz = le32y(o + 16), soff = le32y(o + 20);
+        if (soff > c->size || ssz > c->size - soff) { seterr(err, errlen, "unityress: a clip's %llu bytes at %llu past the .resS's end", (unsigned long long)ssz, (unsigned long long)soff); return -1; }
+        char nm[48];
+        unsigned char m[12] = { 0 };
+        if (ssz >= 12) rd(c, soff, m, 12);
+        snprintf(nm, sizeof nm, "%012llu.%s", (unsigned long long)soff, !memcmp(m, "RIFF", 4) ? "wav" : !memcmp(m, "OggS", 4) ? "ogg" : !memcmp(m, "FSB", 3) ? "fsb" : !memcmp(m, "FORM", 4) ? "aif" : (m[0] == 0xFF && (m[1] & 0xE0) == 0xE0) || !memcmp(m, "ID3", 3) ? "mp3" : "bin");
+        if (ssz && spans_add(v, soff, ssz, nm)) return -1;
+    }
+    return 1;
+}
+
+static int ress_list_v(const vg_reader *c, const vg_reader *sides, vg_member_fn fn, void *user, char *err, size_t errlen, int v2)
 {
     const vg_reader *a = &sides[0];
     unsigned char h[64];
@@ -167,6 +206,7 @@ static int ress_list(const vg_reader *c, const vg_reader *sides, vg_member_fn fn
         if (from >= a->size) break;
         from -= 4;                           /* (".resS" across the chunk's end is found in the next) */
     }
+    if (!v.n && v2 && u4_clips(c, a, format, &v, err, errlen) <= 0) goto done;
     if (!v.n) { seterr(err, errlen, "unityress: the serialized file names no data in a .resS"); goto done; }
     rc = spans_emit(&v, "unityress", fn, user, err, errlen);
 done:
@@ -174,6 +214,18 @@ done:
     free(v.s);
     return rc;
 }
+
+static int ress_list(const vg_reader *c, const vg_reader *sides, vg_member_fn fn, void *user, char *err, size_t errlen)
+{ return ress_list_v(c, sides, fn, user, err, errlen, 0); }
+static int ress_list2(const vg_reader *c, const vg_reader *sides, vg_member_fn fn, void *user, char *err, size_t errlen)
+{ return ress_list_v(c, sides, fn, user, err, errlen, 1); }
+
+const vg_plugin vg_plugin_unityress2 = {
+    VG_PLUGIN_ABI, "UNITYRESS", 2,
+    "Unity resource stream (.resS; side 1: its serialized file), as version 1, and Unity 3.5-4's streamed AudioClips (no path): every object's streamed data",
+    never, NULL, NULL, NULL, NULL, NULL, NULL,
+    1, ress_list2, NULL, NULL, NULL
+};
 
 const vg_plugin vg_plugin_unityress = {
     VG_PLUGIN_ABI, "UNITYRESS", 1,

@@ -493,6 +493,7 @@ extern const vg_plugin vg_plugin_musyxsamp;
 /* (end arc-rulings) */
 /* arc-rulings-b */
 extern const vg_plugin vg_plugin_jawave2;
+extern const vg_plugin vg_plugin_unityress2;
 /* (end arc-rulings-b) */
 /* (end archives-1221) */
 const vg_plugin *const vg_plugins[] = {
@@ -980,6 +981,7 @@ const vg_plugin *const vg_plugins[] = {
     /* (end arc-rulings) */
     /* arc-rulings-b */
     &vg_plugin_jawave2,
+    &vg_plugin_unityress2,
     /* (end arc-rulings-b) */
     /* (end archives-1221) */
     NULL

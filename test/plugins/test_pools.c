@@ -11,7 +11,7 @@
 #include <fcntl.h>
 #include <unistd.h>
 
-extern const vg_plugin vg_plugin_unityress, vg_plugin_jawave, vg_plugin_jawave2, vg_plugin_musyxsamp;
+extern const vg_plugin vg_plugin_unityress, vg_plugin_unityress2, vg_plugin_jawave, vg_plugin_jawave2, vg_plugin_musyxsamp;
 
 static void w32(unsigned char *p, uint32_t v) { p[0] = (unsigned char)v; p[1] = (unsigned char)(v >> 8); p[2] = (unsigned char)(v >> 16); p[3] = (unsigned char)(v >> 24); }
 static void wbe(unsigned char *p, uint32_t v) { p[0] = (unsigned char)(v >> 24); p[1] = (unsigned char)(v >> 16); p[2] = (unsigned char)(v >> 8); p[3] = (unsigned char)v; }
@@ -107,6 +107,58 @@ static void t_unityress(void)
         if (list2(P, RS, 4000, X, n, &L, err) == VG_OK) ok++; else bad++;
     }
     fprintf(stderr, "  UNITYRESS random damage: %d listed, %d refused (no crash)\n", ok, bad);
+}
+
+/* a Unity 4 serialized file (format 9, types stripped): a Texture2D, two streamed AudioClips (1000 bytes at 0, 2000 at
+ * 1000) and one in memory; data at 512 */
+static size_t u4(unsigned char *p, uint32_t clip2_off, uint32_t stream2)
+{
+    memset(p, 0, 4096);
+    size_t q = 20;
+    memcpy(p + q, "4.0.1f2", 8); q += 8;
+    w32(p + q, 5); w32(p + q + 4, 0); w32(p + q + 8, 0); q += 12;     /* (platform, no types, big ids off) */
+    w32(p + q, 4); q += 4;
+    const uint32_t st[4] = { 0, 64, 112, 160 }, sz[4] = { 64, 36, 36, 60 }, cl[4] = { 28, 83, 83, 83 };
+    for (int i = 0; i < 4; ++i) { w32(p + q, (uint32_t)i + 1); w32(p + q + 4, st[i]); w32(p + q + 8, sz[i]); w32(p + q + 12, cl[i]); p[q + 16] = (unsigned char)cl[i]; q += 20; }
+    wbe(p, (uint32_t)(q - 20)); wbe(p + 4, 512 + 220); wbe(p + 8, 9); wbe(p + 12, 512);
+    for (int k = 1; k < 4; ++k) {
+        unsigned char *o = p + 512 + st[k];
+        w32(o, 6); memcpy(o + 4, k == 3 ? "inmemo" : "clip_a", 6);
+        w32(o + 12, 2); w32(o + 16, 20); w32(o + 20, 0); w32(o + 24, k == 3 ? 1 : (k == 2 ? stream2 : 2));
+        w32(o + 28, k == 1 ? 1000 : k == 2 ? 2000 : 28); w32(o + 32, k == 1 ? 0 : k == 2 ? clip2_off : 0x46464952);
+    }
+    return 512 + 220;
+}
+
+static void t_unityress2(void)
+{
+    const vg_plugin *P = &vg_plugin_unityress2, *P1 = &vg_plugin_unityress;
+    lst L;
+    char err[256];
+    size_t n = u4(SA, 1000, 2);
+    memcpy(RS, "RIFF", 4); memcpy(RS + 1000, "OggS", 4);
+    CHECK(list2(P, RS, 3000, SA, n, &L, err) == VG_OK && L.n == 2);
+    CHECK(L.n == 2 && !strcmp(L.m[0].path, "000000000000.wav") && L.m[0].size == 1000);
+    CHECK(L.n == 2 && !strcmp(L.m[1].path, "000000001000.ogg") && L.m[1].at == 1000 && L.m[1].size == 2000);
+    CHECK(list2(P1, RS, 3000, SA, n, &L, err) == VG_ERR);                                 /* (version 1 reads no table) */
+    CHECK(list2(P, RS, 2999, SA, n, &L, err) == VG_ERR && strstr(err, "past the .resS"));
+    n = u4(SA, 900, 2);
+    CHECK(list2(P, RS, 3000, SA, n, &L, err) == VG_ERR && strstr(err, "overlap"));
+    n = u4(SA, 1000, 1);                                                                   /* (the second in memory) */
+    CHECK(list2(P, RS, 3000, SA, n, &L, err) == VG_OK && L.n == 1);
+    n = u4(SA, 1000, 2); w32(SA + 20 + 8 + 4, 3);                                          /* (type trees kept) */
+    CHECK(list2(P, RS, 3000, SA, n, &L, err) == VG_ERR && strstr(err, "type trees"));
+    n = u4(SA, 1000, 2); wbe(SA + 8, 15);                                                  /* (format 15) */
+    CHECK(list2(P, RS, 3000, SA, n, &L, err) == VG_ERR);
+    uint64_t s = 0x9E3779B97F4A7C15ull;
+    n = u4(SA, 1000, 2);
+    int ok = 0, bad = 0;
+    for (int it = 0; it < 3000; ++it) {
+        memcpy(X, SA, n);
+        for (int j = 0; j < 1 + it % 4; ++j) { s ^= s << 13; s ^= s >> 7; s ^= s << 17; X[(s >> 8) % n] ^= (unsigned char)(1u << (s % 8)); }
+        if (list2(P, RS, 3000, X, n, &L, err) == VG_OK) ok++; else bad++;
+    }
+    fprintf(stderr, "  UNITYRESS 2 random damage: %d listed, %d refused (no crash)\n", ok, bad);
 }
 
 /* a side holding a wave system: 64 bytes of something else, then "WSYS" with two groups: "b.aw" (waves at 0 and 96,
@@ -315,6 +367,7 @@ int main(int argc, char **argv)
         return PTEST_DONE();
     }
     t_unityress();
+    t_unityress2();
     t_jawave();
     t_jawave2();
     t_musyxsamp();
