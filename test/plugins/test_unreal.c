@@ -28,6 +28,7 @@
  * units (zlib family / tokens), RAW bytes, record size, decode and rebuild speed. Run it under ASan (VGFS_SANITIZE=ON)
  * for the fuzz loops to mean something.
  */
+#define _GNU_SOURCE   /* (memmem) */
 #include "ptest.h"
 #include "lzopro.h"
 
@@ -1007,6 +1008,54 @@ static void test_lzop(void)
             free(c3.p); free(r3.p); free(c4.p); free(r4.p);
         }
         free(a.p); free(f.p); free(w.p);
+    }
+    {   /* a block only buffer offset 944 makes: zeros (few dictionary entries written), then at 64592 "XYZ1", and 40
+         * bytes on "XYZ2" (another hash entry, never written: the empty entry gives the distance (944 + position) mod
+         * 65536 = 40): its record's two bytes are B0 03, the high byte read too; and a record under an older magic (UPKG
+         * 3, UECHUNK 4) with LZOP segments is refused */
+        size_t n = 70000;
+        unsigned char *src = calloc(n, 1);
+        memcpy(src + 64592, "XYZ1", 4);
+        memcpy(src + 64632, "XYZ2", 4);
+        for (size_t k = 66000; k < n; ++k) src[k] = (unsigned char)(k % 5 ? 'w' : (k * 7) & 0xff);
+        bb f = { 0 };
+        lzo_pro = 944;
+        ue3_chunk_make(&f, src, n, 131072, 2);
+        lzo_pro = -1;
+        ptest_buf c5, r5;
+        rstats s5;
+        P = EC5;
+        CHECK(round_trip(f.p, f.n, &c5, &r5, err));
+        record_stats(&r5, &s5);
+        CHECK(s5.lzop == 1);
+        CHECK(memmem(r5.p, r5.n, "\xb0\x03", 2) != NULL);
+        /* the same record under UECHUNK 4's magic: refused (LZOP segments are UECHUNK 5's) */
+        unsigned char *mg = memmem(r5.p, r5.n, "VGUECH05", 8);
+        CHECK(mg != NULL);
+        if (mg) {
+            mg[7] = '4';
+            ptest_mem cm, rm;
+            vg_reader cr = ptest_reader(&cm, c5.p, c5.n), rr = ptest_reader(&rm, r5.p, r5.n);
+            CHECK(EC4->encoder_open(&cr, &rr, err, sizeof err) == NULL);
+        }
+        free(c5.p); free(r5.p); free(f.p); free(src);
+        lzo_blocks = 0;
+        bb a = make_package(V_UE3_75, 2);   /* (the test's own LZO blocks: a package to forge a UPKG 3 magic on) */
+        lzo_pro = 0; lzo_blocks = 0;
+        bb a2 = make_package(V_UE3_75, 2);
+        lzo_pro = -1;
+        ptest_buf c4, r4;
+        P = UP4;
+        CHECK(round_trip(a2.p, a2.n, &c4, &r4, err));
+        unsigned char *mp = memmem(r4.p, r4.n, "VGUPKG04", 8);
+        CHECK(mp != NULL);
+        if (mp) {
+            mp[7] = '3';
+            ptest_mem cm, rm;
+            vg_reader cr = ptest_reader(&cm, c4.p, c4.n), rr = ptest_reader(&rm, r4.p, r4.n);
+            CHECK(UP3->encoder_open(&cr, &rr, err, sizeof err) == NULL);
+        }
+        free(c4.p); free(r4.p); free(a.p); free(a2.p);
     }
     {   /* the test's own LZO encoder: not LZO Professional's, so no LZOP segment */
         lzo_blocks = 0;

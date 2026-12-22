@@ -3,6 +3,7 @@
 // directly, VfsState::Init, then drive Resolve / CollectChildren / the VfsOps surface. No mounting, no
 // HostIO mocking — the POSIX shim is exercised for real. Fixtures are torn down per test.
 
+#include "lzopro.h"   // (arc-oodle-d: the UECHUNK 5 case builds its blocks with it)
 #include "test_guard.h"
 #include <random>
 #include <sys/wait.h>
@@ -4114,6 +4115,62 @@ TEST(uepak3_decodes_oodle_kraken_entries_through_the_host) {   // UEPAK 3, 4 and
     for (size_t At = 0; At < K.size() && Ok; At += 1001) Ok = Out->preadAll(Got.data() + At, std::min<size_t>(1001, K.size() - At), At);
     CHECK(Ok && Got == K);
     }
+}
+
+// UECHUNK 5 through the host (arc-oodle-d: src/plugins/unreal.c over src/plugins/lzopro.c; their own tests:
+// test/plugins/test_unreal.c test_lzop, test_lzopro.c): a UE3 compressed chunk (a texture cache's) whose LZO blocks LZO
+// Professional's compressor made (buffer offsets 0 and 32) lists its decoded bytes, keeps each block as two record
+// bytes, and CodedSource makes the file again bit for bit; UECHUNK 4 makes the same content with a larger record.
+TEST(uechunk5_makes_lzo_professional_blocks_again_through_the_host) {
+    struct W { std::vector<uint8_t> B; static int Put(void *Ctx, const void *Bytes, size_t Len) { auto *w = static_cast<W *>(Ctx); w->B.insert(w->B.end(), (const uint8_t *)Bytes, (const uint8_t *)Bytes + Len); return VG_OK; } };
+    auto U32 = [](std::vector<uint8_t> &B, uint32_t V) { for (int i = 0; i < 4; ++i) B.push_back(uint8_t(V >> (8 * i))); };
+    std::mt19937 R(5);
+    std::vector<uint8_t> Data(90000);
+    for (size_t i = 0; i < Data.size(); ++i) Data[i] = uint8_t(i % 7 ? "mipmap texel "[i % 13] : R() & 0xFF);
+    const uint32_t Bs = 32768, Nb = (uint32_t)((Data.size() + Bs - 1) / Bs);
+    std::vector<uint8_t> F, Body;
+    U32(F, 0x9E2A83C1u); U32(F, Bs); const size_t AtSum = F.size(); U32(F, 0); U32(F, (uint32_t)Data.size());
+    const size_t AtTab = F.size();
+    for (uint32_t i = 0; i < Nb; ++i) { U32(F, 0); U32(F, 0); }
+    for (uint32_t i = 0; i < Nb; ++i) {
+        const size_t At = (size_t)i * Bs, M = std::min<size_t>(Bs, Data.size() - At);
+        std::vector<uint8_t> Z(LZOPRO_BOUND(M));
+        const size_t Zn = lzopro_compress(Data.data() + At, M, i % 2 ? 32u : 0u, Z.data(), Z.size());
+        CHECK(Zn > 0);
+        Body.insert(Body.end(), Z.begin(), Z.begin() + (ptrdiff_t)Zn);
+        for (int k = 0; k < 4; ++k) { F[AtTab + 8 * i + k] = uint8_t(Zn >> (8 * k)); F[AtTab + 8 * i + 4 + k] = uint8_t(M >> (8 * k)); }
+    }
+    for (int k = 0; k < 4; ++k) F[AtSum + k] = uint8_t(Body.size() >> (8 * k));
+    F.insert(F.end(), Body.begin(), Body.end());
+    const vg_plugin *P4 = plugins::Find("UECHUNK", 4), *P5 = plugins::Find("UECHUNK", 5);
+    CHECK(P4 != nullptr && P5 != nullptr);
+    if (!P4 || !P5) return;
+    vg_reader Rd{ &F, F.size(), [](void *C, uint64_t At, void *Buf, size_t N) { std::memcpy(Buf, static_cast<std::vector<uint8_t> *>(C)->data() + At, N); return VG_OK; } };
+    CHECK(P5->recognise(&Rd) == 1);
+    std::string Err;
+    std::vector<plugins::Member> Ms;
+    auto Src = std::make_shared<MemByteSource>(F);
+    CHECK(plugins::List(*P5, *Src, Ms, Err));
+    W C4, R4, C5, R5;
+    vg_writer Cw4{ &C4, W::Put }, Rw4{ &R4, W::Put }, Cw5{ &C5, W::Put }, Rw5{ &R5, W::Put };
+    char E[512] = "";
+    CHECK(P4->decode(&Rd, &Cw4, &Rw4, E, sizeof E) == VG_OK);
+    CHECK(P5->decode(&Rd, &Cw5, &Rw5, E, sizeof E) == VG_OK);
+    if (E[0]) std::cerr << "  decode: " << E << "\n";
+    CHECK(C5.B == C4.B && R5.B.size() < R4.B.size());
+    size_t Found = 0;
+    for (auto &M : Ms)
+        if (M.size == Data.size() && M.extents.size() == 1 && M.extents[0].at + M.extents[0].n <= C5.B.size() &&
+            std::memcmp(C5.B.data() + M.extents[0].at, Data.data(), Data.size()) == 0) ++Found;
+    CHECK_EQ(Found, size_t(1));
+    auto Out = plugins::CodedSource(*P5, std::make_shared<MemByteSource>(C5.B), std::make_shared<MemByteSource>(R5.B), Err);
+    CHECK(Out != nullptr);
+    if (!Out) { std::cerr << "  CodedSource: " << Err << "\n"; return; }
+    CHECK_EQ(Out->size(), uint64_t(F.size()));
+    std::vector<uint8_t> Got(F.size());
+    bool Ok = true;
+    for (size_t At = 0; At < F.size() && Ok; At += 3001) Ok = Out->preadAll(Got.data() + At, std::min<size_t>(3001, F.size() - At), At);
+    CHECK(Ok && Got == F);
 }
 
 // The console plugins through the host (src/plugins/vgseg.c and dcx.c, binder.c, …; their own tests:
