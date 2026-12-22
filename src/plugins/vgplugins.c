@@ -393,6 +393,12 @@ extern const vg_plugin vg_plugin_ps3rco;
 extern const vg_plugin vg_plugin_ebpak;
 extern const vg_plugin vg_plugin_mw2pack2;
 /* (end arc-small3-d) */
+/* arc-rar-b */
+extern const vg_plugin vg_plugin_arj;
+extern const vg_plugin vg_plugin_arj2;
+extern const vg_plugin vg_plugin_rar4;
+extern const vg_plugin vg_plugin_rar5;
+/* (end arc-rar-b) */
 /* (end archives-1221) */
 const vg_plugin *const vg_plugins[] = {
     &vg_plugin_afs,
@@ -779,6 +785,12 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_ebpak,
     &vg_plugin_mw2pack2,
     /* (end arc-small3-d) */
+    /* arc-rar-b */
+    &vg_plugin_arj,
+    &vg_plugin_arj2,
+    &vg_plugin_rar4,
+    &vg_plugin_rar5,
+    /* (end arc-rar-b) */
     /* (end archives-1221) */
     NULL
 };

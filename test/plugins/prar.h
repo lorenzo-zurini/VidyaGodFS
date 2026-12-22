@@ -211,6 +211,8 @@ static inline int rr_real(const vg_plugin *P, const char *spec)
         free(a); free(b);
         if (e) P->encoder_close(e);
     }
+    const char *rp = getenv("PRAR_RECORD");   /* (a path: the record is written there, for a look at its segments) */
+    if (rp) { FILE *rf = fopen(rp, "wb"); if (rf) { fwrite(rec.p, 1, rec.n, rf); fclose(rf); } }
     fprintf(stderr, "  %s %s: %llu bytes, %zu members, content %llu, record %zu (%.3f%%), decode %.1f MB/s, rebuild %.1f MB/s%s%s\n",
             ok ? "BIT FOR BIT" : "FAILED", spec, (unsigned long long)c.size, members, (unsigned long long)cf.n, rec.n,
             c.size ? 100.0 * (double)rec.n / (double)c.size : 0.0, (double)c.size / 1e6 / (t1 - t0 + 1e-9),

@@ -153,6 +153,7 @@ struct sr_build {
     unsigned char *chk;     /* sr_check's output */
     size_t chk_cap;
     sr_src src;
+    const vg_reader *cont;  /* (sr_container) the container being decoded */
 };
 
 sr_build *sr_build_new(const sr_plugin *P, vg_writer *content, vg_writer *record, const unsigned char *head,
@@ -320,6 +321,10 @@ struct sr_enc {
     sr_src src;
     uint64_t cache_i;              /* the segment in out (UINT64_MAX: none) */
     unsigned char *out, *cbuf, *rbuf, *fc, *fr;
+    /* (sr_container) segments made again for a generator that reads the container before it: their own buffers */
+    uint64_t ncache_i;
+    unsigned char *nout, *ncbuf, *nrbuf;
+    int depth;
 };
 
 typedef struct trailer { uint64_t container, content, ns, table_at, table_n, head_at, head_n; } trailer;
@@ -364,6 +369,9 @@ void sr_enc_close(sr_enc *e)
     free(e->rbuf);
     free(e->fc);
     free(e->fr);
+    free(e->nout);
+    free(e->ncbuf);
+    free(e->nrbuf);
     free(e);
 }
 
@@ -378,6 +386,7 @@ sr_enc *sr_enc_open(const sr_plugin *P, const vg_reader *content, const vg_reade
     e->content = content;
     e->record = record;
     e->cache_i = UINT64_MAX;
+    e->ncache_i = UINT64_MAX;
     e->src.encoder = 1;
     e->src.e = e;
     if (sr_rd(record, T.table_at, tab, (size_t)T.table_n) != VG_OK) { free(tab); sr_enc_close(e); sr_seterr(err, errlen, "%s: the record does not read", P->tag); return NULL; }
@@ -437,6 +446,58 @@ static int make(sr_enc *e, uint64_t i, char *err, size_t errlen)
     }
     if (e->P->gen(e->state, &e->src, i, g, e->cbuf, e->rbuf, e->out, err, errlen) != VG_OK) return VG_ERR;
     e->cache_i = i;
+    return VG_OK;
+}
+
+void sr_build_container(sr_build *b, const vg_reader *c) { b->cont = c; }
+
+int sr_container(sr_src *src, uint64_t i, uint64_t at, void *buf, size_t n, char *err, size_t errlen)
+{
+    if (!src->encoder) {
+        sr_build *b = src->b;
+        if (!b->cont) { sr_seterr(err, errlen, "%s: the container is not at hand", b->P->tag); return VG_ERR; }
+        if (i != b->ns || at > b->at || n > b->at - at) { sr_seterr(err, errlen, "%s: a read of the container past what is before the segment", b->P->tag); return VG_ERR; }
+        return sr_rd(b->cont, at, buf, n);
+    }
+    sr_enc *e = src->e;
+    if (i >= e->L.ns || at > e->L.s[i].at || n > e->L.s[i].at - at) { sr_seterr(err, errlen, "%s: a read of the container past what is before the segment", e->P->tag); return VG_ERR; }
+    if (e->depth) { sr_seterr(err, errlen, "%s: a segment made for another reads the container", e->P->tag); return VG_ERR; }
+    if (grow(&e->nout, e->L.max_n) || grow(&e->ncbuf, e->L.max_c) || grow(&e->nrbuf, e->L.max_r)) { sr_seterr(err, errlen, "%s: out of memory", e->P->tag); return VG_ERR; }
+    unsigned char *o = buf;
+    while (n) {
+        uint64_t lo = 0, hi = i;
+        while (lo < hi) {
+            uint64_t mid = lo + (hi - lo) / 2;
+            if (e->L.s[mid].at + e->L.s[mid].n <= at) lo = mid + 1; else hi = mid;
+        }
+        if (lo >= i) { sr_seterr(err, errlen, "%s: no segment at byte %llu", e->P->tag, (unsigned long long)at); return VG_ERR; }
+        const sr_seg *g = &e->L.s[lo];
+        if (at < g->at || at - g->at >= g->n) { sr_seterr(err, errlen, "%s: no segment holds byte %llu", e->P->tag, (unsigned long long)at); return VG_ERR; }
+        uint64_t off = at - g->at;
+        size_t k = g->n - off < n ? (size_t)(g->n - off) : n;
+        int rc = VG_OK;
+        if (g->kind == SR_RAW || g->kind == SR_KEEP) rc = sr_rd(e->record, g->r_at + off, o, k);
+        else if (g->kind == SR_STORED) rc = sr_rd(e->content, g->c_at + off, o, k);
+        else if (e->cache_i == lo) memcpy(o, e->out + off, k);
+        else {
+            if (e->ncache_i != lo) {
+                e->ncache_i = UINT64_MAX;
+                if (sr_rd(e->content, g->c_at, e->ncbuf, (size_t)g->c_n) != VG_OK || sr_rd(e->record, g->r_at, e->nrbuf, (size_t)g->r_n) != VG_OK) {
+                    sr_seterr(err, errlen, "%s: segment %llu's bytes do not read", e->P->tag, (unsigned long long)lo); return VG_ERR;
+                }
+                e->depth++;
+                rc = e->P->gen(e->state, &e->src, lo, g, e->ncbuf, e->nrbuf, e->nout, err, errlen);
+                e->depth--;
+                if (rc != VG_OK) return VG_ERR;
+                e->ncache_i = lo;
+            }
+            memcpy(o, e->nout + off, k);
+        }
+        if (rc != VG_OK) { sr_seterr(err, errlen, "%s: segment %llu does not read", e->P->tag, (unsigned long long)lo); return VG_ERR; }
+        o += k;
+        at += k;
+        n -= k;
+    }
     return VG_OK;
 }
 

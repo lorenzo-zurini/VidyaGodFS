@@ -10,9 +10,10 @@
 #include "prar.h"
 #include "rar3.h"
 #include "rar3ppm.h"
+#include "rar20.h"
 #include "segrec.h"
 
-static const vg_plugin *P, *P1, *P2, *P3;
+static const vg_plugin *P, *P1, *P2, *P3, *P4, *P5;
 
 static unsigned char *bytes(size_t n, unsigned seed)
 {
@@ -440,7 +441,8 @@ static void case_v2_ppm(void)
     const char *paths[] = { "text.txt" };
     const unsigned char *want[] = { w.out };
     size_t wn[] = { w.on };
-    check_listing("RAR4 file of PPM blocks (a new model, then one going on: kept) and an LZ block", b.p, b.n, 1, paths, want, wn);
+    check_listing(P == P2 || P == P3 ? "RAR4 file of PPM blocks (a new model, then one going on: kept) and an LZ block"
+                                     : "RAR4 file of PPM blocks (a new model, then one going on: coded) and an LZ block", b.p, b.n, 1, paths, want, wn);
     /* the first block is coded again (a few bytes of record), the second kept: the record holds the LZ block's parse,
      * the second PPM block, and of the first not even half */
     ptest_buf c, r;
@@ -448,6 +450,7 @@ static void case_v2_ppm(void)
     if (ps_decode(P, b.p, b.n, &c, &r, err) == VG_OK) {
         fprintf(stderr, "  PPM blocks of %zu and %zu bytes: record %zu\n", ppm1, pb2.n, r.n);
         CHECK(r.n < (w.b.n - ppm1 - pb2.n) + pb2.n + ppm1 / 2 + 1000);
+        if (P == P4 || P == P5) CHECK(r.n < (w.b.n - ppm1 - pb2.n) + pb2.n / 2 + ppm1 / 2 + 1000);
         free(c.p); free(r.p);
     } else CHECK(0);
     free(pb.p); free(pb2.p); free(b.p); free(w.b.p); free(w.out);
@@ -497,8 +500,10 @@ static void case_v2_rar20(void)
     w_copy(&w, 30, 1600);
     w_bits(&w, 261 + 2, 9); w_bits(&w, 5, 3);         /* a short match: slot 2 (base 8, 3 bits): distance 8 + 5 + 1 = 14 */
     w_copy(&w, 2, 14);
-    w_bits(&w, 256, 9);                                /* the last match again */
+    w_bits(&w, 256, 9);                                /* the last match again (it is pushed as the newest distance) */
     w_copy(&w, 2, 14);
+    w_bits(&w, 258, 9); w_bits(&w, 12, 5); w_bits(&w, 1, 2);   /* the 2nd last distance (14, pushed again), length 16 + 2 + 1 */
+    w_copy(&w, 19, 14);
     for (int k = 0; k < 5; ++k) for (const char *q = t; *q; ++q) { w_bits(&w, (unsigned char)*q, 9); w_out(&w, (unsigned char)*q); }
     w_end(&w);
     ptest_buf b = { 0 };
@@ -514,8 +519,177 @@ static void case_v2_rar20(void)
     const char *paths[] = { "LOADER.EXE" };
     const unsigned char *want[] = { w.out };
     size_t wn[] = { w.on };
-    check_listing("RAR4 file of RAR 2.0 compression (kept)", b.p, b.n, 1, paths, want, wn);
+    check_listing(P == P2 || P == P3 ? "RAR4 file of RAR 2.0 compression (kept)" : "RAR4 file of RAR 2.0 compression (coded)", b.p, b.n, 1, paths, want, wn);
     free(b.p); free(w.b.p); free(w.out);
+}
+
+/* a RAR 2.0 audio block of two channels (every difference symbol 9 bits), new tables part way, then an LZ block: the
+ * bytes come from our decoder (no other reader of RAR 2.0 audio is at hand); the rebuild predicts each audio byte again */
+static void case_rar20_audio(void)
+{
+    r3w w = { 0 };
+    uint32_t x = 77;
+    for (int blk = 0; blk < 2; ++blk) {
+        w_bits(&w, 1, 1); w_bits(&w, 0, 1); w_bits(&w, 1, 2);   /* audio, a new table, two channels */
+        for (int i = 0; i < 19; ++i) w_bits(&w, 5, 4);
+        for (int i = 0; i < 2 * 257; ++i) w_bits(&w, 9, 5);
+        for (int k = 0; k < 6000; ++k) { x = x * 1103515245u + 12345u; w_bits(&w, (x >> 16) % 40 < 30 ? (x >> 20) % 7 : (x >> 18) & 255, 9); }
+        if (!blk) w_bits(&w, 256, 9);                         /* the channel's table symbol 256: new tables */
+    }
+    w_bits(&w, 256, 9);
+    w_bits(&w, 0, 2);                                          /* an LZ block */
+    for (int i = 0; i < 19; ++i) w_bits(&w, 5, 4);
+    for (int i = 0; i < 298 + 48 + 28; ++i) w_bits(&w, i < 298 ? 9 : i < 346 ? 6 : 5, 5);
+    for (int k = 0; k < 500; ++k) w_bits(&w, 'a' + k % 26, 9);
+    w_end(&w);
+    size_t unp = 12000 + 500;
+    unsigned char *out = malloc(unp);
+    r20 *d = r20_new();
+    CHECK(r20_file(d, w.b.p, w.b.n, unp, 0, out, NULL, NULL) == 0);
+    r20_free(d);
+    ptest_buf b = { 0 };
+    r4_marker(&b); r4_main(&b, 0);
+    {
+        ptest_buf h = { 0 };
+        b_u32(&h, (uint32_t)w.b.n); b_u32(&h, (uint32_t)unp); b_u8(&h, 2); b_u32(&h, (uint32_t)crc32(0, out, (uInt)unp)); b_u32(&h, 0);
+        b_u8(&h, 20); b_u8(&h, 0x35); b_u16(&h, 9); b_u32(&h, 0x20); b_put(&h, "SOUND.WAV", 9);
+        r4_block(&b, 0x74, 0x8000, h.p, h.n, w.b.p, w.b.n);
+        free(h.p);
+    }
+    r4_end(&b, 0);
+    const char *paths[] = { "SOUND.WAV" };
+    const unsigned char *want[] = { out };
+    size_t wn[] = { unp };
+    check_listing("RAR4 file of RAR 2.0 audio blocks (coded)", b.p, b.n, 1, paths, want, wn);
+    free(b.p); free(out); free(w.b.p); free(w.out);
+}
+
+/* a RAR 3.x recovery record (made here by its rule: a CRC per 512-byte sector, parity sectors of XORs): versions 4 and
+ * 5 compute it, so their records are smaller than versions 2 and 3's by about its size */
+static void put_rr4(ptest_buf *b, unsigned rec)
+{
+    size_t prot = b->n, tot = (prot + 511) / 512;
+    unsigned char *d = calloc(tot * 512, 1), *par = calloc(rec * 512, 1);
+    memcpy(d, b->p, prot);
+    ptest_buf data = { 0 };
+    for (size_t i = 0; i < tot; ++i) {
+        uint32_t c = ~(uint32_t)crc32(0, d + 512 * i, 512);
+        b_u16(&data, c & 0xffff);
+        for (int k = 0; k < 512; ++k) par[512 * (i % rec) + k] ^= d[512 * i + k];
+    }
+    b_put(&data, par, rec * 512);
+    ptest_buf h = { 0 };
+    b_u32(&h, (uint32_t)data.n); b_u32(&h, (uint32_t)data.n); b_u8(&h, 2); b_u32(&h, 0); b_u32(&h, 0);
+    b_u8(&h, 29); b_u8(&h, 0x30); b_u16(&h, 2); b_u32(&h, 0); b_put(&h, "RR", 2);
+    b_put(&h, "Protect+", 8); b_u32(&h, rec); b_u32(&h, (uint32_t)tot); b_u32(&h, 0);
+    r4_block(b, 0x7A, 0xC000, h.p, h.n, data.p, data.n);
+    free(h.p); free(data.p); free(d); free(par);
+}
+
+static void case_rr4(void)
+{
+    r3w w = { 0 };
+    stream_mix(&w, 8000000, 91, 1, 1);   /* (its packed bytes, over 1 MiB, run over the generator's 1 MiB reads) */
+    ptest_buf b = { 0 };
+    r4_marker(&b); r4_main(&b, 0x40);
+    put_coded(&b, "packed.bin", &w, 0, 0);
+    size_t before = b.n;
+    put_rr4(&b, 37);
+    size_t rrn = b.n - before;
+    r4_end(&b, 0);
+    const char *paths[] = { "packed.bin" };
+    const unsigned char *want[] = { w.out };
+    size_t wn[] = { w.on };
+    /* the same archive without the record, to measure each version's record against */
+    ptest_buf nb = { 0 };
+    r4_marker(&nb); r4_main(&nb, 0x40);
+    put_coded(&nb, "packed.bin", &w, 0, 0);
+    r4_end(&nb, 0);
+    ptest_buf rr[6], nr[6];
+    char err[256];
+    for (int v = 2; v <= 5; ++v) {
+        P = v == 2 ? P2 : v == 3 ? P3 : v == 4 ? P4 : P5;
+        check_listing(v < 4 ? "RAR4 archive with a recovery record (kept)" : "RAR4 archive with a recovery record (computed)", b.p, b.n, 1, paths, want, wn);
+        ptest_buf c;
+        CHECK(ps_decode(P, b.p, b.n, &c, &rr[v], err) == VG_OK);
+        free(c.p);
+        CHECK(ps_decode(P, nb.p, nb.n, &c, &nr[v], err) == VG_OK);
+        free(c.p);
+        /* versions 2, 3: the record grows by the recovery record; 4, 5: by its header and a segment's entry */
+        if (v < 4) CHECK(rr[v].n + 200 > nr[v].n + rrn);
+        else CHECK(rr[v].n < nr[v].n + 300);
+    }
+    fprintf(stderr, "  recovery record of %zu bytes: records %zu, %zu, %zu, %zu (without it %zu, %zu, %zu, %zu)\n", rrn, rr[2].n, rr[3].n, rr[4].n, rr[5].n,
+            nr[2].n, nr[3].n, nr[4].n, nr[5].n);
+    for (int v = 2; v <= 5; ++v) { free(rr[v].p); free(nr[v].p); }
+    free(nb.p);
+    free(b.p); free(w.b.p); free(w.out);
+}
+
+/* a RAR5 recovery record made here by the rule found in the real ones (rar.c, K_RR5): versions 4 and 5 compute its
+ * parity, keeping only its blocks' headers */
+static uint16_t g16[2][65536 * 2];
+static uint16_t gmul(uint16_t a, uint16_t b) { return a && b ? g16[0][(uint32_t)g16[1][a] + g16[1][b]] : 0; }
+static void put_rr5(ptest_buf *b, unsigned nd, unsigned nr)
+{
+    uint32_t x = 1;
+    for (uint32_t k = 0; k < 65535; ++k) { g16[0][k] = (uint16_t)x; g16[1][x] = (uint16_t)k; x <<= 1; if (x & 0x10000) x ^= 0x1100B; }
+    for (uint32_t k = 65535; k < 2 * 65536; ++k) g16[0][k] = g16[0][k - 65535];
+    size_t prot = b->n, S = (prot + nd - 1) / nd;
+    S += S & 1;
+    size_t nb = (S + 65535) / 65536, hdr = 72 + 8 * (size_t)nd;
+    unsigned char *d = calloc(nd * S + 2, 1);
+    uint16_t *par = calloc(nr * S / 2 + 1, 2);
+    memcpy(d, b->p, prot);
+    for (unsigned r = 0; r < nr; ++r)
+        for (unsigned k = 0; k < nd; ++k) {
+            uint16_t c = g16[0][65535 - g16[1][(nd + r) ^ k]];
+            for (size_t w = 0; w < S / 2; ++w) par[(r * S) / 2 + w] ^= gmul(c, (uint16_t)(d[k * S + 2 * w] | d[k * S + 2 * w + 1] << 8));
+        }
+    ptest_buf data = { 0 };
+    for (unsigned r = 0; r < nr; ++r)
+        for (size_t line = 0; line < nb; ++line) {
+            size_t len = line + 1 < nb ? 65536 : S - line * 65536;
+            unsigned char hd[72 + 8 * 255] = { 0 };
+            memcpy(hd, "{RB}", 4);
+            p32(hd + 12, (uint32_t)(hdr + len)); p32(hd + 16, (uint32_t)hdr); hd[20] = 1; hd[21] = 1; p32(hd + 24, (uint32_t)line);
+            p32(hd + 34, (uint32_t)prot); hd[58] = (unsigned char)nd; hd[60] = (unsigned char)nr; hd[62] = (unsigned char)r;
+            for (size_t k = 64; k < hdr; ++k) hd[k] = (unsigned char)(k * 7 + line);
+            b_put(&data, hd, hdr);
+            b_put(&data, (unsigned char *)par + r * S + line * 65536, len);
+        }
+    const unsigned char ex[] = { 0x02, 0x07, 0x03 };   /* service data: 3 (percent) */
+    r5_file(b, 3, 0, 0, data.n, 0, "RR", ex, sizeof ex, data.p, data.n);
+    free(data.p); free(d); free(par);
+}
+
+static void case_rr5(void)
+{
+    ptest_buf b = { 0 };
+    unsigned char *d1 = bytes(300000, 41), *d2 = bytes(77777, 42);
+    r5_sig(&b); r5_main(&b, 0, 0);
+    r5_file(&b, 2, 0, 0, 300000, 0, "game.nsp", NULL, 0, d1, 300000);
+    r5_file(&b, 2, 0, 0, 77777, 0, "update.nsp", NULL, 0, d2, 77777);
+    size_t before = b.n;
+    put_rr5(&b, 20, 3);
+    size_t rrn = b.n - before;
+    r5_end(&b, 0);
+    const char *paths[] = { "game.nsp", "update.nsp" };
+    const unsigned char *want[] = { d1, d2 };
+    size_t wn[] = { 300000, 77777 };
+    ptest_buf rr[6];
+    char err[256];
+    for (int v = 1; v <= 5; ++v) {
+        P = v == 1 ? P1 : v == 2 ? P2 : v == 3 ? P3 : v == 4 ? P4 : P5;
+        check_listing(v < 4 ? "RAR5 archive with a recovery record (kept)" : "RAR5 archive with a recovery record (computed)", b.p, b.n, 2, paths, want, wn);
+        ptest_buf c;
+        CHECK(ps_decode(P, b.p, b.n, &c, &rr[v], err) == VG_OK);
+        free(c.p);
+    }
+    fprintf(stderr, "  recovery record of %zu bytes: records %zu (version 1), %zu (version 4)\n", rrn, rr[1].n, rr[4].n);
+    CHECK(rr[4].n + rrn / 2 < rr[1].n && rr[5].n + rrn / 2 < rr[3].n);
+    for (int v = 1; v <= 5; ++v) free(rr[v].p);
+    free(b.p); free(d1); free(d2);
 }
 
 static void case_v2_refused(void)
@@ -614,6 +788,86 @@ static void case_v3_smaller(void)
     free(b.p); free(w.b.p); free(w.out);
 }
 
+/* version 5 over a stream parsed as WinRAR mostly parses: at each place the longest match, nearest on ties (among the
+ * first 8 earlier places with the same three bytes): its matches are predicted, so its record is much smaller than
+ * version 3's, and the stream comes back bit for bit */
+static void case_v5_predicted(void)
+{
+    const char *words[] = { "alpha ", "beta ", "gamma ", "delta ", "epsilon ", "zeta ", "eta ", "theta ", "iota\n" };
+    unsigned char t[7800];
+    size_t tn = 0;
+    uint32_t x = 11;
+    while (tn < sizeof t - 16) {
+        x = x * 1103515245u + 12345u;
+        for (const char *q = words[(x >> 16) % 9]; *q; ++q) t[tn++] = (unsigned char)*q;
+    }
+    r3w w = { 0 };
+    w_tables(&w);
+    size_t pos = 0, predicted = 0;
+    while (pos < tn) {
+        uint32_t best = 0, bd = 0;
+        unsigned seen = 0;
+        for (size_t q = pos; q-- > 0 && pos - q <= 0x1fff && seen < 8 && pos + 3 <= tn;) {
+            if (memcmp(t + q, t + pos, 3)) continue;
+            ++seen;
+            uint32_t m = 0;
+            while (m < 255 && pos + m < tn && t[q + m] == t[pos + m]) ++m;
+            if (m > best) { best = m; bd = (uint32_t)(pos - q); }
+        }
+        if (best >= 3) { w_match(&w, best, bd); pos += best; ++predicted; }
+        else w_lit(&w, t[pos++]);
+    }
+    CHECK(w.on == tn && !memcmp(w.out, t, tn));
+    w_eof(&w, 0);
+    w_end(&w);
+    ptest_buf b = { 0 };
+    r4_marker(&b); r4_main(&b, 0);
+    put_coded(&b, "words.txt", &w, 0, 0);
+    r4_end(&b, 0);
+    ps_later_version(P3, P5, "version 5 against version 3", b.p, b.n, 1.0);
+    ptest_buf c3, r3, c5, r5;
+    char err[256];
+    if (ps_decode(P3, b.p, b.n, &c3, &r3, err) == VG_OK && ps_decode(P5, b.p, b.n, &c5, &r5, err) == VG_OK) {
+        fprintf(stderr, "  %zu longest-nearest matches: record version 3 %zu, version 5 %zu bytes (stream %zu; CRC-32 %08x, %08x)\n", predicted, r3.n, r5.n, w.b.n,
+                (unsigned)crc32(0, r3.p, (uInt)r3.n), (unsigned)crc32(0, r5.p, (uInt)r5.n));
+        CHECK(r5.n * 3 < r3.n * 2);
+        /* the layouts pinned (decision 33: a version's records never change): these exact records */
+        CHECK(crc32(0, r3.p, (uInt)r3.n) == 0xe740ba07u && crc32(0, r5.p, (uInt)r5.n) == 0x5c861fd6u);
+        free(c3.p); free(r3.p); free(c5.p); free(r5.p);
+    } else CHECK(0);
+    free(b.p); free(w.b.p); free(w.out);
+}
+
+/* version 5 over matches more than 256 KiB back (their lengths counted two bytes short): each the longest at its place,
+ * so each predicted, the record much smaller than version 3's */
+static void case_v5_far(void)
+{
+    r3w w = { 0 };
+    w_tables(&w);
+    unsigned char *d = bytes(300000, 31);
+    for (size_t i = 0; i < 300000; ++i) w_lit(&w, d[i]);
+    for (uint32_t k = 0; k < 500; ++k) {
+        size_t src = (size_t)k * 200;
+        w_match(&w, 200, (uint32_t)(w.on - src));
+        w_lit(&w, d[src + 200] ^ 0xff);   /* (so the match goes no further) */
+    }
+    w_eof(&w, 0);
+    w_end(&w);
+    ptest_buf b = { 0 };
+    r4_marker(&b); r4_main(&b, 0);
+    put_coded(&b, "far.bin", &w, 0, 0x80);
+    r4_end(&b, 0);
+    ps_later_version(P3, P5, "version 5 against version 3 (far matches)", b.p, b.n, 1.0);
+    ptest_buf c3, r3, c5, r5;
+    char err[256];
+    if (ps_decode(P3, b.p, b.n, &c3, &r3, err) == VG_OK && ps_decode(P5, b.p, b.n, &c5, &r5, err) == VG_OK) {
+        fprintf(stderr, "  500 matches 300,000 bytes back: record version 3 %zu, version 5 %zu bytes\n", r3.n, r5.n);
+        CHECK(r5.n + 500 < r3.n);
+        free(c3.p); free(r3.p); free(c5.p); free(r5.p);
+    } else CHECK(0);
+    free(b.p); free(w.b.p); free(w.out); free(d);
+}
+
 int main(int argc, char **argv)
 {
     int v = 1, ai = 1;
@@ -621,8 +875,10 @@ int main(int argc, char **argv)
     P = P1 = vg_plugin_find("RAR", 1);
     P2 = vg_plugin_find("RAR", 2);
     P3 = vg_plugin_find("RAR", 3);
-    CHECK(P1 != NULL && P2 != NULL && P3 != NULL);
-    if (!P1 || !P2 || !P3) return PTEST_DONE();
+    P4 = vg_plugin_find("RAR", 4);
+    P5 = vg_plugin_find("RAR", 5);
+    CHECK(P1 != NULL && P2 != NULL && P3 != NULL && P4 != NULL && P5 != NULL);
+    if (!P1 || !P2 || !P3 || !P4 || !P5) return PTEST_DONE();
     if (ai < argc) {
         const vg_plugin *Q = vg_plugin_find("RAR", (uint32_t)v);
         CHECK(Q != NULL);
@@ -638,8 +894,8 @@ int main(int argc, char **argv)
         case_refused();
     }
     case_filters();
-    for (int v = 2; v <= 3; ++v) {   /* version 3 decodes as version 2; its records are R3LZ/2 */
-        P = v == 2 ? P2 : P3;
+    for (int v = 2; v <= 5; ++v) {   /* versions 3-5 decode as version 2; 3 and 5 keep R3LZ/2, 4 and 5 more kinds */
+        P = v == 2 ? P2 : v == 3 ? P3 : v == 4 ? P4 : P5;
         fprintf(stderr, "version %d\n", v);
         case_v2_lz();
         case_v2_solid();
@@ -650,5 +906,13 @@ int main(int argc, char **argv)
         case_v2_refused();
     }
     case_v3_smaller();
+    case_v5_predicted();
+    case_v5_far();
+    P = P4;
+    fprintf(stderr, "version 4, RAR 2.0 audio\n");
+    case_rar20_audio();
+    fprintf(stderr, "versions 2-5, a recovery record\n");
+    case_rr4();
+    case_rr5();
     return PTEST_DONE();
 }
