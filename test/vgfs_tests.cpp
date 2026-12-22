@@ -15226,3 +15226,73 @@ TEST(arc_small3_formats_through_the_host) {
         Listed("AOECPN", A, "Alaric 1.scx", 264 + 520, 900);
     }
 }
+
+// ==========================================================================
+// arc-codecs2-b (12-22) through the host: an Interstate '76 .zfs whose LZO1X and LZO1Y files LZO 1.0x's 999 made (lzo999's
+// V1997 variant) made again by ZFS 3 with no correction; a Windows Help file (a compressed |Phrases) by WINHELP 2.
+// ==========================================================================
+TEST(arc_codecs2_b_through_the_host) {
+    std::string Text;
+    for (int I = 0; Text.size() < 20000; ++I) Text += "Interstate '76: Groove Champion, Taurus, Jade " + std::to_string(I % 41) + "\n";
+    const std::vector<uint8_t> T(Text.begin(), Text.end());
+    auto U16 = [](std::vector<uint8_t> &B, unsigned V) { B.push_back(uint8_t(V)); B.push_back(uint8_t(V >> 8)); };
+    auto U32 = [](std::vector<uint8_t> &B, uint32_t V) { for (int I = 0; I < 4; ++I) B.push_back(uint8_t(V >> (8 * I))); };
+    auto P32 = [](std::vector<uint8_t> &B, size_t At, uint32_t V) { for (int I = 0; I < 4; ++I) B[At + I] = uint8_t(V >> (8 * I)); };
+    // ---- ZFS 3
+    {
+        lzo999 *W = lzo999_new();
+        std::vector<uint8_t> Sx(30000), Sy(30000);
+        lzo999_variant(W, LZO999_1X, LZO999_V1997);
+        Sx.resize(lzo999_build(W, T.data(), 9000, nullptr, 0, Sx.data(), Sx.size()));
+        lzo999_variant(W, LZO999_1Y, LZO999_V1997);
+        Sy.resize(lzo999_build(W, T.data() + 9000, 9000, nullptr, 0, Sy.data(), Sy.size()));
+        lzo999_free(W);
+        std::vector<uint8_t> A = { 'Z', 'F', 'S', 'F' };
+        U32(A, 1); U32(A, 16); U32(A, 2); U32(A, 2); U32(A, 0); U32(A, 28);
+        size_t Blk = A.size();
+        U32(A, 0); A.resize(A.size() + 2 * 36, 0);
+        auto Ent = [&](int I, const char *Name, uint32_t Method, const std::vector<uint8_t> &Data, uint32_t Ds) {
+            size_t E = Blk + 4 + size_t(I) * 36;
+            std::memcpy(A.data() + E, Name, std::strlen(Name));
+            P32(A, E + 16, uint32_t(A.size())); P32(A, E + 20, uint32_t(I)); P32(A, E + 24, uint32_t(Data.size())); P32(A, E + 28, 0); P32(A, E + 32, Method | Ds << 8);
+            A.insert(A.end(), Data.begin(), Data.end());
+        };
+        Ent(0, "01sbu01.wav", 2, Sx, 9000);
+        Ent(1, "01sgc12.wav", 4, Sy, 9000);
+        NxCoded X = NxRound("ZFS", 3, A);
+        const plugins::Member *M = NxFind(X.Ms, "01sgc12.wav");
+        CHECK(X.Ok && X.Ms.size() == 2 && M && M->size == 9000 && M->extents.size() == 1);
+        if (X.Ok && M && M->extents.size() == 1) CHECK(std::memcmp(X.C.data() + M->extents[0].at, T.data() + 9000, 9000) == 0);
+        CHECK(X.R.size() < 300);   // (no correction: the segments' frame only)
+    }
+    // ---- WINHELP 2: |SYSTEM (minor 33), a compressed |Phrases
+    {
+        mslz *W = mslz_new();
+        std::vector<uint8_t> Ph;
+        U16(Ph, 2); U16(Ph, 0x0100); U32(Ph, 3000); U16(Ph, 6); U16(Ph, 1506); U16(Ph, 3006);
+        std::vector<uint8_t> PS(6000);
+        PS.resize(mslz_encode(W, MSLZ_HELP2, T.data(), 3000, nullptr, 0, PS.data(), PS.size()));
+        mslz_free(W);
+        Ph.insert(Ph.end(), PS.begin(), PS.end());
+        std::vector<uint8_t> Sys;
+        U16(Sys, 0x036C); U16(Sys, 33); U16(Sys, 1); U32(Sys, 0); U16(Sys, 4);
+        const std::vector<std::pair<std::string, std::vector<uint8_t> *>> Files = { { "|Phrases", &Ph }, { "|SYSTEM", &Sys } };
+        std::vector<uint8_t> H;
+        U32(H, 0x00035F3Fu); U32(H, 0); U32(H, 0xFFFFFFFFu); U32(H, 0);
+        std::vector<size_t> At;
+        for (auto &F : Files) { At.push_back(H.size()); U32(H, uint32_t(9 + F.second->size())); U32(H, uint32_t(F.second->size())); H.push_back(0); H.insert(H.end(), F.second->begin(), F.second->end()); }
+        const size_t Dir = H.size(), Ps = 128;
+        U32(H, uint32_t(9 + 38 + Ps)); U32(H, uint32_t(38 + Ps)); H.push_back(4);
+        U16(H, 0x293B); U16(H, 0x0402); U16(H, Ps); H.push_back('z'); H.push_back('4'); for (int I = 0; I < 14; ++I) H.push_back(0);
+        U16(H, 0); U16(H, 0); U16(H, 0); U16(H, 0xFFFF); U16(H, 1); U16(H, 1); U32(H, uint32_t(Files.size()));
+        size_t Pg = H.size();
+        U16(H, 0); U16(H, uint32_t(Files.size())); U16(H, 0xFFFF); U16(H, 0xFFFF);
+        for (size_t I = 0; I < Files.size(); ++I) { H.insert(H.end(), Files[I].first.begin(), Files[I].first.end()); H.push_back(0); U32(H, uint32_t(At[I])); }
+        H.resize(Pg + Ps, 0);
+        P32(H, 4, uint32_t(Dir)); P32(H, 12, uint32_t(H.size()));
+        NxCoded X = NxRound("WINHELP", 2, H);
+        const plugins::Member *Pm = NxFind(X.Ms, "|Phrases");
+        CHECK(X.Ok && Pm && Pm->size == 14 + 3000 && Pm->extents.size() == 1);
+        if (X.Ok && Pm && Pm->extents.size() == 1) CHECK(std::memcmp(X.C.data() + Pm->extents[0].at + 14, T.data(), 3000) == 0);
+    }
+}

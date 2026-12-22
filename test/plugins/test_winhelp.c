@@ -182,6 +182,21 @@ static void case_v4(unsigned bs, int two_level, int break_block)
     CHECK(do_list(a.p, a.n, &l, err) == VG_OK && l.n == 6);
     CHECK(round_trip(label, a.p, a.n, &c, &rec, 60, stats));
     fprintf(stderr, "  %s: %zu bytes, record %zu: %s\n", label, a.n, rec.n, stats);
+    /* WINHELP 2 over the same file: made again too; each version refuses the other's record */
+    {
+        const vg_plugin *P1 = P, *P2 = vg_plugin_find("WINHELP", 2);
+        ptest_buf c2, rec2;
+        char st2[256] = "";
+        P = P2;
+        CHECK(P2 && round_trip(label, a.p, a.n, &c2, &rec2, 30, st2) && c2.n == c.n && memcmp(c2.p, c.p, c.n) == 0 && (break_block >= 0 || strstr(st2, ", 0 kept")));
+        ptest_mem cm, rm;
+        vg_reader cr = ptest_reader(&cm, c.p, c.n), rr = ptest_reader(&rm, rec.p, rec.n);
+        CHECK(do_size(&cr, &rr, err) == UINT64_MAX);   /* (version 1's record under version 2) */
+        P = P1;
+        vg_reader rr2 = ptest_reader(&rm, rec2.p, rec2.n);
+        CHECK(do_size(&cr, &rr2, err) == UINT64_MAX);
+        free(c2.p); free(rec2.p);
+    }
     member_is(&l, &c, "|Phrases", &pdec);
     if (break_block < 0) { member_is(&l, &c, "|TOPIC", &tdec); CHECK(strstr(stats, "made again") && strstr(stats, ", 0 kept")); }
     else { member_is(&l, &c, "|TOPIC", &f[2].data); }
