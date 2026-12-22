@@ -16684,3 +16684,83 @@ TEST(arc_installers7_peovl2_through_the_host) {
     std::vector<plugins::Member> Zs;
     CHECK(plugins::List(*Z, ZSrc, Zs, Err) && NxFind(Zs, "readme.txt") && NxFind(Zs, "readme.txt")->size == Data.size());
 }
+
+// ==========================================================================
+// arc-refusals2 (12-22): CAB 8 reads a whole cabinet set joined in one container through the host (its own test:
+// test/plugins/test_cab.c test_set8). Two cabinets of one set, back to back: a stored folder continued from the first
+// into the second, its last block split between them, a file across the cut. CAB 8 lists every file once (the one
+// across the cut whole) and CodedSource makes the joined set again bit for bit; CAB 7 lists only the first cabinet's
+// whole file. And DRS 1 (test/plugins/test_drs.c): a Genie engine resource archive listed through the host.
+// ==========================================================================
+TEST(arc_refusals2_cab_set_joined_through_the_host) {
+    auto U16 = [](std::vector<uint8_t> &B, uint32_t V) { B.push_back(uint8_t(V)); B.push_back(uint8_t(V >> 8)); };
+    auto U32 = [&](std::vector<uint8_t> &B, uint32_t V) { U16(B, V & 0xFFFF); U16(B, V >> 16); };
+    std::mt19937 Rn(1222);
+    std::vector<uint8_t> All(3000 + 2500 + 2000 + 1200);
+    for (auto &C : All) C = uint8_t(Rn());
+    struct Blk { size_t At, N; uint16_t Un; };
+    struct Fo { std::vector<Blk> B; };
+    struct Fi { std::string N; uint16_t Folder; uint32_t Off, Size; };
+    auto Cab = [&](uint16_t Flags, uint16_t ICab, const std::vector<Fo> &Fos, const std::vector<Fi> &Files) {
+        const std::string Pn = "set_1.cab", Pd = "Disk 1", Nn = "set_2.cab", Nd = "Disk 2";
+        size_t Hdr = 36, Fsz = 0, Total;
+        if (Flags & 1) Hdr += Pn.size() + 1 + Pd.size() + 1;
+        if (Flags & 2) Hdr += Nn.size() + 1 + Nd.size() + 1;
+        for (auto &F : Files) Fsz += 16 + F.N.size() + 1;
+        const size_t Dat = Hdr + 8 * Fos.size() + Fsz;
+        Total = Dat;
+        for (auto &F : Fos) for (auto &B : F.B) Total += 8 + B.N;
+        std::vector<uint8_t> C = { 'M', 'S', 'C', 'F' };
+        U32(C, 0); U32(C, uint32_t(Total)); U32(C, 0); U32(C, uint32_t(Hdr + 8 * Fos.size())); U32(C, 0);
+        C.push_back(3); C.push_back(1); U16(C, uint32_t(Fos.size())); U16(C, uint32_t(Files.size())); U16(C, Flags); U16(C, 77); U16(C, ICab);
+        if (Flags & 1) for (auto *S : { &Pn, &Pd }) { C.insert(C.end(), S->begin(), S->end()); C.push_back(0); }
+        if (Flags & 2) for (auto *S : { &Nn, &Nd }) { C.insert(C.end(), S->begin(), S->end()); C.push_back(0); }
+        size_t At = Dat;
+        for (auto &F : Fos) { U32(C, uint32_t(At)); U16(C, uint32_t(F.B.size())); U16(C, 0); for (auto &B : F.B) At += 8 + B.N; }
+        for (auto &F : Files) { U32(C, F.Size); U32(C, F.Off); U16(C, F.Folder); U16(C, 0x2731); U16(C, 0x5B8E); U16(C, 0x20); C.insert(C.end(), F.N.begin(), F.N.end()); C.push_back(0); }
+        for (auto &F : Fos) for (auto &B : F.B) { U32(C, 0); U16(C, uint32_t(B.N)); U16(C, B.Un); C.insert(C.end(), All.begin() + B.At, All.begin() + B.At + B.N); }
+        CHECK(C.size() == Total);
+        return C;
+    };
+    // the folder's bytes: one.bin (3000), span.bin (2500: 1000 in the first cabinet, 1500 in the second), two.bin (2000)
+    const std::vector<uint8_t> A = Cab(2, 0, { { { { 0, 3000, 3000 }, { 3000, 1000, 0 } } } },
+                                      { { "one.bin", 0, 0, 3000 }, { "span.bin", 0xFFFE, 3000, 2500 } });
+    const std::vector<uint8_t> B = Cab(1, 1, { { { { 4000, 1500, 2500 }, { 5500, 2000, 2000 } } }, { { { 7500, 1200, 1200 } } } },
+                                      { { "span.bin", 0xFFFD, 3000, 2500 }, { "two.bin", 0, 5500, 2000 }, { "three.bin", 1, 0, 1200 } });
+    std::vector<uint8_t> Set = A;
+    Set.insert(Set.end(), B.begin(), B.end());
+    NxCoded X = NxRound("CAB", 8, Set);
+    CHECK(X.Ok && X.Ms.size() == 4 && NxFind(X.Ms, "one.bin") && NxFind(X.Ms, "span.bin") && NxFind(X.Ms, "two.bin") && NxFind(X.Ms, "three.bin"));
+    if (auto *M = NxFind(X.Ms, "span.bin"))
+        CHECK(M->size == 2500 && M->extents.size() == 1 && M->extents[0].at + 2500 <= X.C.size()
+              && std::equal(All.begin() + 3000, All.begin() + 5500, X.C.begin() + M->extents[0].at));
+    CHECK(X.R.size() > 16 && std::equal(X.R.begin(), X.R.begin() + 8, "VGCABRC3"));
+    const vg_plugin *C7 = plugins::Find("CAB", 7);
+    CHECK(C7 != nullptr);
+    std::vector<plugins::Member> Ms; std::string Err;
+    MemByteSource Src(Set);
+    if (C7) CHECK(plugins::List(*C7, Src, Ms, Err) && Ms.size() == 1 && Ms[0].path == "one.bin");
+    // DRS (a member of those cabinets the census had not seen): Age of Empires II's resource archive, listed: two tables
+    // (slp, wav; their types stored reversed), each file a range of the archive
+    std::vector<uint8_t> D(64, 0);
+    const std::string Copy = "Copyright (c) 1997 Ensemble Studios.\x1a";
+    std::copy(Copy.begin(), Copy.end(), D.begin());
+    std::memcpy(D.data() + 40, "1.00tribe", 9);
+    D[56] = 2; D[60] = uint8_t(64 + 24 + 36);
+    const uint32_t First = 64 + 24 + 36;
+    auto T = [&](const char *Ty, uint32_t At, uint32_t N) { D.insert(D.end(), Ty, Ty + 4); U32(D, At); U32(D, N); };
+    T(" pls", 64 + 24, 2); T(" vaw", 64 + 24 + 24, 1);
+    auto E = [&](uint32_t Id, uint32_t At, uint32_t N) { U32(D, Id); U32(D, At); U32(D, N); };
+    E(50500, First, 700); E(50501, First + 700, 300); E(5001, First + 1000, 1200);
+    for (int I = 0; I < 2200; ++I) D.push_back(uint8_t(Rn()));
+    const vg_plugin *Dp = plugins::Find("DRS", 1);
+    CHECK(Dp != nullptr);
+    if (Dp) {
+        MemByteSource DSrc(D);
+        std::vector<plugins::Member> Dm;
+        CHECK(plugins::List(*Dp, DSrc, Dm, Err) && Dm.size() == 3);
+        const plugins::Member *S1 = NxFind(Dm, "50501.slp"), *W = NxFind(Dm, "5001.wav");
+        CHECK(S1 && S1->where == VG_IN_CONTAINER && S1->size == 300 && S1->extents.size() == 1 && S1->extents[0].at == First + 700);
+        CHECK(W && W->size == 1200 && W->extents[0].at == First + 1000);
+    }
+}

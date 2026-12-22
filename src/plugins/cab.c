@@ -70,6 +70,42 @@
  * both "./././UiInfo.xml" and "././././UiInfo.xml") are listed, the later in the cabinet's order as "<path>~2" (~3, ...:
  * the first that no file has), as arcnames.h names duplicates; a file and a folder of one path are still refused.
  *
+ * VERSION 8 lists and decodes one cabinet as version 7 does (the same members and content; the same record, layout CAB/6,
+ * unless a folder is made by a compressor started anew: below), and also a whole cabinet SET JOINED in one container:
+ * its cabinets back to back in their order (NAM's Internet Explorer 4 IE4_1.CAB .. IE4_5.CAB, as the host joins them). The set is found from byte 0: a cabinet that names
+ * a next one (flag 2) is followed, at its cbCabinet, by the next when that one begins there with MSCF, format 1.x, the
+ * same setID and the next iCabinet; a cabinet not followed so runs to the container's end (bytes after its cbCabinet are
+ * its own, as for one cabinet). Two cabinets or more are read as ONE: a folder continued from one cabinet into the next
+ * (the next has files continued from it, 0xFFFD or 0xFFFF, and the one before files continued into it, 0xFFFE or
+ * 0xFFFF: both or neither) is one folder, its CFDATA blocks the parts' in order, and a frame split over the two (the
+ * first cabinet's last block of no uncompressed bytes, then the next cabinet's first block) is one block whose payload
+ * is both payloads; so the coder's state runs on over the cabinets, and the folder is made again (or recorded) as one,
+ * as version 7 does a folder. Each file is listed once, from the cabinet where it begins (its offset is in its whole
+ * folder); a file continued from the cabinet before must be that cabinet's file continued into it (name, size, offset,
+ * in order). REFUSED as a set: a first cabinet that names one before it or a last that names one after it (a set not
+ * whole), cabinets whose CFDATA reserves differ, a folder continued into a folder of another compression, a frame
+ * split over three cabinets or left split at the set's end, files continued that do not match, and anything version 7
+ * refuses in one of its cabinets.
+ * CONTENT (a set): every byte of the container outside the CFDATA blocks, in the container's order (every cabinet's
+ * header, tables and gaps), then each folder of the set (continued folders once) in order.
+ * Version 8 also tries an LZX folder that the compressor carried on from the folder before does not make again (or that
+ * follows a folder no compressor made) with a compressor STARTED ANEW for it, of the cabinet's variant, then of the other
+ * (MAKECAB 1.00's or ITSS's, lzxmakecab.h): when one makes every frame the folder is method 7 (M_LZX_FRESH: fields as
+ * method 2's, then the variant, 0 MAKECAB or 1 ITSS), and the folders after it are tried with that compressor carried
+ * on. Rise of Legends' and Thrones & Patriots' cabinets: every folder is made by a new ITSS compressor, few by one
+ * carried on, so version 7 kept them as tokens or payloads (Rise of Legends' Disk1: record 10.1 MB, 5 KB under version
+ * 8). The encoder starts its chain at the last such folder at or before the one it is asked for.
+ * A cabinet whose record needs neither a set's parts nor method 7 gets version 7's record (layout CAB/6) byte for byte.
+ * RECORD LAYOUT CAB/8 (a set, or a folder of method 7; index magic VGCABIX3, record magic VGCABRC3 for a set and
+ * VGCABRC2 for one cabinet): version 7's record; for a set, its blocks the set's (a split frame one block; its cbData
+ * both payloads, up to 2 x 65535; its size, checksum and reserve fields the first CFDATA's), and after each folder's
+ * coff, nblocks and usize its PARTS: their number P (at least 1), then for parts 1..P-1 where the
+ * part's first CFDATA is, the block it begins with, and whether that block is a split frame (its first CFDATA ends the
+ * part before); a split frame then gives its first CFDATA's payload size, its second CFDATA's checksum mode (and the
+ * checksum when stored) and reserve (unless the folder's reserves are all zero). A folder of a set may hold more than
+ * 65535 blocks; method 7 as above (one cabinet's carried folders, methods 2 and 5, are of the variant of the folder made
+ * anew before them, or all of one variant). Versions 1-7 refuse a CAB/8 record; version 8 reads CAB/6 records too.
+ *
  * Refused in version 1: Quantum folders, folders continued from or into another cabinet of a set (iFolder 0xFFFD..0xFFFF
  * or a CFDATA block of no uncompressed bytes), LZX folders whose CFDATA blocks are not one LZX frame each (every
  * cabinet MAKECAB or CABARC made has one frame per block), and anything that does not encode back bit for bit.
@@ -100,8 +136,11 @@
 #define CAB_MAX_INDEX (1u << 28)         /* a record's index, and an LZX folder's trees section */
 #define CAB_SECOND_PARTITION 0x10000u    /* what MAKECAB 1.00 passes its LZX compressor */
 #define CAB_MAX_CFDATA (8u + 255u + 65535u)
+#define CAB_MAX_CFDATA2 (8u + 255u + 2u * 65535u)   /* (version 8) a frame split over two cabinets: both payloads */
+#define CAB_MAX_SET 4096u                /* (version 8) cabinets joined in one container */
 
-enum { M_STORED = 0, M_MSZIP = 1, M_LZX_SAME = 2, M_LZX_TOKENS = 3, M_RAW = 4, M_LZX_ITSS = 5, M_KEPT = 6 };   /* M_RAW: version 3, the payloads
+enum { M_STORED = 0, M_MSZIP = 1, M_LZX_SAME = 2, M_LZX_TOKENS = 3, M_RAW = 4, M_LZX_ITSS = 5, M_KEPT = 6, M_LZX_FRESH = 7 };   /* M_LZX_FRESH:
+       version 8, LZX made again by a compressor started anew for the folder (its variant recorded) */   /* M_RAW: version 3, the payloads
                                                                                       kept; M_LZX_ITSS: version 4, LZX made again
                                                                                       by the ITSS compressor; M_KEPT:
                                                                                       version 6, payloads kept with no content */
@@ -111,6 +150,9 @@ enum { FF_STD_SIZES = 1, FF_ZERO_RESERVE = 2, FF_DATA_IS_UNCOMP = 4, FF_ALL_COMP
 /* (the record's layout: 2 since MSZIP blocks are deflate.h's units; the plugin is still version 1, which had not shipped) */
 static const char REC_MAGIC[8] = { 'V', 'G', 'C', 'A', 'B', 'R', 'C', '2' };
 static const char IDX_MAGIC[8] = { 'V', 'G', 'C', 'A', 'B', 'I', 'X', '2' };
+/* (version 8) a joined set's record: layout CAB/8 */
+static const char REC_MAGIC3[8] = { 'V', 'G', 'C', 'A', 'B', 'R', 'C', '3' };
+static const char IDX_MAGIC3[8] = { 'V', 'G', 'C', 'A', 'B', 'I', 'X', '3' };
 
 /* ------------------------------------------------------------------------------------------------------------------ */
 /* small helpers                                                                                                        */
@@ -197,7 +239,9 @@ static const uint8_t *cur_take(cur *c, uint64_t n)
 /* ------------------------------------------------------------------------------------------------------------------ */
 /* the cabinet's headers                                                                                                */
 
-typedef struct cblock { uint64_t at; uint32_t csum, cbData, cbUncomp; } cblock;   /* at: where its CFDATA starts */
+typedef struct cblock { uint64_t at; uint32_t csum, cbData, cbUncomp; uint64_t at2; uint32_t cb1, csum2; } cblock;   /* at: where
+       its CFDATA starts; (version 8) a frame split over two cabinets of a joined set: at2 where its second CFDATA starts (0:
+       not split), cb1 the first CFDATA's payload bytes (cbData is both payloads'), csum2 the second's checksum */
 typedef struct cfolder {
     uint64_t coff, end;        /* its run of CFDATA blocks in the cabinet */
     uint64_t first;            /* its first block in cab.b */
@@ -205,7 +249,8 @@ typedef struct cfolder {
     uint32_t nblocks, type, method, wbits;
     int kept;                  /* (version 6) its payloads kept, no content: continued from another cabinet, or a split last block */
 } cfolder;
-typedef struct cfile { uint32_t cb, uoff, ifolder, attribs; size_t name, namelen; uint32_t vf; } cfile;   /* vf: its folder in
+typedef struct cfile { uint32_t cb, uoff, ifolder, attribs; size_t name, namelen; uint32_t vf, orig; } cfile;   /* orig: its
+                                                                   iFolder as the cabinet has it */   /* vf: its folder in
                                                                    cab.f, UINT32_MAX when it is not listed (version 6) */
 typedef struct cab {
     uint64_t size, hdr_end, ftab_end, files_at, files_end, headlen, usize, nb;
@@ -214,11 +259,13 @@ typedef struct cab {
     uint32_t nruns;
     cfile *files; uint8_t *names; size_t namesn;
     uint8_t *hc;               /* (version 6, while parsing) the folders continued from the previous cabinet */
+    uint32_t set;              /* (version 8) the cabinets of a joined set, 0 for one cabinet */
+    uint64_t *ph; uint32_t nph;   /* (version 8, a set) the physical runs of CFDATA blocks: start, end, in the container's order */
 } cab;
 
 static void cab_free(cab *c)
 {
-    free(c->f); free(c->b); free(c->order); free(c->files); free(c->names); free(c->hc);
+    free(c->f); free(c->b); free(c->order); free(c->files); free(c->names); free(c->hc); free(c->ph);
     memset(c, 0, sizeof *c);
 }
 
@@ -280,6 +327,7 @@ static int cab_virtual(cab *c, const uint8_t *head_cont, char *err, size_t errle
 static int cab_parse_q(const vg_reader *r, cab *c, int quantum, char *err, size_t errlen)
 {
     const int cont = quantum >= 2;   /* (version 6) folders continued from or into another cabinet */
+    const int member = quantum == 3; /* (version 8) a cabinet of a joined set: its continued folders left as they are */
     uint8_t h[40], t[CAB_MAX_NAME + 1];
     memset(c, 0, sizeof *c);
     c->size = r->size;
@@ -359,7 +407,7 @@ static int cab_parse_q(const vg_reader *r, cab *c, int quantum, char *err, size_
         cfile *Fi = &c->files[i];
         size_t l;
         if (at > c->size || c->size - at < 16 || rread(r, at, h, 16)) { buf_free(&nm); return fail(err, errlen, "file %u's entry is past the end", i); }
-        Fi->cb = le32(h); Fi->uoff = le32(h + 4); Fi->ifolder = le16(h + 8); Fi->attribs = le16(h + 14);
+        Fi->cb = le32(h); Fi->uoff = le32(h + 4); Fi->ifolder = le16(h + 8); Fi->attribs = le16(h + 14); Fi->orig = Fi->ifolder;
         if (read_cstr(r, at + 16, CAB_MAX_NAME + 1, t, &l)) { buf_free(&nm); return fail(err, errlen, "file %u's name is unterminated, longer than %u bytes or past the end", i, CAB_MAX_NAME); }
         Fi->vf = Fi->ifolder;
         if (Fi->ifolder >= 0xFFFD && cont) {
@@ -386,7 +434,7 @@ static int cab_parse_q(const vg_reader *r, cab *c, int quantum, char *err, size_
     if (nm.oom) { buf_free(&nm); return fail(err, errlen, "out of memory"); }
     c->names = nm.p; c->namesn = nm.n;
     c->files_end = at;
-    if (cont) {
+    if (cont && !member) {
         /* (version 6) a file of folder 0 past its data in a continued folder 0: so it was continued all the same */
         int any = c->hc != NULL;
         for (uint32_t i = 0; i < c->nfolders && !any; i++) if (c->f[i].nblocks && c->b[c->f[i].first + c->f[i].nblocks - 1].cbUncomp == 0) any = 1;
@@ -424,6 +472,189 @@ static int cab_parse_q(const vg_reader *r, cab *c, int quantum, char *err, size_
     if (c->usize > 1024 * c->size + (64u << 20))
         return fail(err, errlen, "%llu bytes of data from a cabinet of %llu: refused as a decompression bomb", (unsigned long long)c->usize, (unsigned long long)c->size);
     return VG_OK;
+}
+
+/* ------------------------------------------------------------------------------------------------------------------ */
+/* (version 8) a joined set: its cabinets back to back in one container, read as one                                   */
+
+/* a reader over the bytes of another from `base` on, `size` of them */
+typedef struct subr { const vg_reader *r; uint64_t base; } subr;
+static int subr_read(void *ctx, uint64_t at, void *b, size_t n) { const subr *s = ctx; return s->r->read(s->r->ctx, s->base + at, b, n); }
+
+/* Where the cabinets of a joined set start (st[0..n], st[n] the container's size): from byte 0, each cabinet is followed
+ * at its cbCabinet by the next only when it names a next cabinet (flag 2) and that one starts there with MSCF, format
+ * 1.x, the same setID and the next iCabinet; otherwise the cabinet runs to the container's end (bytes after its
+ * cbCabinet are its own, as they are for one cabinet). n: how many, 1 for a single cabinet. */
+static int cab_set_walk(const vg_reader *r, uint64_t *st, uint32_t *n)
+{
+    uint8_t h[36];
+    uint64_t at = 0;
+    uint32_t k = 0;
+    if (r->size < 36 || rread(r, 0, h, 36) || memcmp(h, "MSCF", 4) || h[25] != 1) return VG_ERR;
+    for (;;) {
+        st[k++] = at;
+        const uint64_t cb = le32(h + 8);
+        const uint32_t flags = le16(h + 30), setid = le16(h + 32), icab = le16(h + 34);
+        uint8_t g[36];
+        if (k >= CAB_MAX_SET || !(flags & 2) || cb < 36 || cb >= r->size - at || r->size - at - cb < 36 || rread(r, at + cb, g, 36)
+            || memcmp(g, "MSCF", 4) || g[25] != 1 || le16(g + 32) != setid || le16(g + 34) != icab + 1)
+            break;
+        at += cb;
+        memcpy(h, g, 36);
+    }
+    st[k] = r->size;
+    *n = k;
+    return VG_OK;
+}
+
+/* the cabinets st[0..n) parsed and joined into c: one folder for every run of folders continued from one cabinet into the
+ * next, a frame split over two cabinets one block, every file once (where it begins) */
+static int cab_parse_set(const vg_reader *r, cab *c, const uint64_t *st, uint32_t n, char *err, size_t errlen)
+{
+    cab *S = calloc(n, sizeof *S);
+    subr *sr = calloc(n, sizeof *sr);
+    vg_reader *rr = calloc(n, sizeof *rr);
+    uint32_t **map = calloc(n, sizeof *map);
+    int rc = VG_ERR;
+    memset(c, 0, sizeof *c);
+    c->size = r->size; c->set = n;
+    if (!S || !sr || !rr || !map) { fail(err, errlen, "out of memory"); goto out; }
+    uint64_t nf = 0, nb = 0, nfiles = 0, nnames = 0, nph = 0;
+    for (uint32_t k = 0; k < n; k++) {
+        sr[k].r = r; sr[k].base = st[k];
+        rr[k].ctx = &sr[k]; rr[k].size = st[k + 1] - st[k]; rr[k].read = subr_read;
+        char why[256];
+        if (cab_parse_q(&rr[k], &S[k], 3, why, sizeof why)) { fail(err, errlen, "cabinet %u of the set: %s", k, why); goto out; }
+        if (S[k].resD != S[0].resD) { fail(err, errlen, "cabinet %u of the set has another CFDATA reserve", k); goto out; }
+        nf += S[k].nfolders; nb += S[k].nb; nfiles += S[k].nfiles; nnames += S[k].namesn; nph += S[k].nruns;
+        if (!(map[k] = calloc(S[k].nfolders + 1u, sizeof **map))) { fail(err, errlen, "out of memory"); goto out; }
+    }
+    if (S[0].flags & 1) { fail(err, errlen, "the set's first cabinet names a cabinet before it: the set is not whole"); goto out; }
+    if (S[n - 1].flags & 2) { fail(err, errlen, "the set's last cabinet names a cabinet after it: the set is not whole"); goto out; }
+    if (nb > CAB_MAX_BLOCKS || nfiles > VG_MAX_MEMBERS) { fail(err, errlen, "too many blocks or files in the set"); goto out; }
+    c->resD = S[0].resD;
+    c->f = calloc(nf ? (size_t)nf : 1, sizeof *c->f); c->b = calloc(nb ? (size_t)nb : 1, sizeof *c->b);
+    c->files = calloc(nfiles ? (size_t)nfiles : 1, sizeof *c->files); c->names = malloc(nnames ? (size_t)nnames : 1);
+    c->ph = malloc((nph ? (size_t)nph : 1) * 2 * sizeof *c->ph);
+    if (!c->f || !c->b || !c->files || !c->names || !c->ph) { fail(err, errlen, "out of memory"); goto out; }
+    /* the folders and their blocks */
+    uint32_t L = 0;
+    uint64_t g = 0;
+    for (uint32_t k = 0; k < n; k++) {
+        const cab *K = &S[k];
+        int cont = 0;   /* this cabinet's first folder continues the last folder before it */
+        if (k > 0) {
+            const cab *P = &S[k - 1];
+            int split = P->nfolders && P->f[P->nfolders - 1].nblocks && P->b[P->f[P->nfolders - 1].first + P->f[P->nfolders - 1].nblocks - 1].cbUncomp == 0;
+            int from = 0, into = 0;
+            for (uint32_t i = 0; i < K->nfiles; i++) if (K->files[i].orig == 0xFFFD || K->files[i].orig == 0xFFFF) from = 1;
+            for (uint32_t i = 0; i < P->nfiles; i++) if (P->files[i].orig == 0xFFFE || P->files[i].orig == 0xFFFF) into = 1;
+            if (from != into || (split && !from)) { fail(err, errlen, "cabinets %u and %u of the set do not agree on a folder continued from one into the other", k - 1, k); goto out; }
+            cont = from;
+            if (cont && (!K->nfolders || !P->nfolders || K->f[0].type != P->f[P->nfolders - 1].type)) {
+                fail(err, errlen, "cabinet %u's first folder does not continue the folder before it", k); goto out;
+            }
+        }
+        for (uint32_t i = 0; i < K->nfolders; i++) {
+            const cfolder *F = &K->f[i];
+            if (i == 0 && cont) {
+                cfolder *G = &c->f[L - 1];
+                for (uint32_t j = 0; j < F->nblocks; j++) {
+                    const cblock *B = &K->b[F->first + j];
+                    if (j == 0 && G->nblocks && c->b[g - 1].cbUncomp == 0) {
+                        cblock *A = &c->b[g - 1];   /* the frame the cabinet before began */
+                        if (B->cbUncomp == 0) { fail(err, errlen, "cabinet %u: a frame split over three cabinets", k); goto out; }
+                        A->at2 = st[k] + B->at; A->cb1 = A->cbData; A->csum2 = B->csum;
+                        A->cbData += B->cbData; A->cbUncomp = B->cbUncomp;
+                        G->usize += B->cbUncomp;
+                        continue;
+                    }
+                    c->b[g] = *B; c->b[g].at += st[k];
+                    G->usize += B->cbUncomp; G->nblocks++; g++;
+                }
+                map[k][i] = L - 1;
+                continue;
+            }
+            cfolder *G = &c->f[L];
+            *G = *F;
+            G->first = g; G->coff = st[k] + F->coff; G->end = st[k] + F->end;
+            for (uint32_t j = 0; j < F->nblocks; j++) { c->b[g] = K->b[F->first + j]; c->b[g].at += st[k]; g++; }
+            map[k][i] = L++;
+        }
+    }
+    c->nfolders = L; c->nb = g;
+    if (L > 65535) { fail(err, errlen, "%u folders in the set (at most 65535)", L); goto out; }
+    for (uint64_t q = 0; q < g; q++) if (c->b[q].cbUncomp == 0) { fail(err, errlen, "the set ends inside a frame"); goto out; }
+    /* the files: each where it begins (a file continued from a cabinet before is that cabinet's file again) */
+    uint32_t nfi = 0;
+    size_t nn = 0;
+    for (uint32_t k = 0; k < n; k++) {
+        const cab *K = &S[k];
+        uint32_t q = 0;   /* the cabinet before's files continued into this one, matched in order */
+        for (uint32_t i = 0; i < K->nfiles; i++) {
+            const cfile *Fi = &K->files[i];
+            cfile *D = &c->files[nfi++];
+            *D = *Fi;
+            D->name = nn + Fi->name;
+            D->ifolder = map[k][Fi->ifolder];
+            D->vf = D->ifolder;
+            if (Fi->orig == 0xFFFD || Fi->orig == 0xFFFF) {
+                const cab *P = &S[k - 1];
+                while (q < P->nfiles && P->files[q].orig != 0xFFFE && P->files[q].orig != 0xFFFF) q++;
+                const cfile *A = q < P->nfiles ? &P->files[q++] : NULL;
+                if (!A || A->cb != Fi->cb || A->uoff != Fi->uoff || A->namelen != Fi->namelen || memcmp(P->names + A->name, K->names + Fi->name, Fi->namelen)) {
+                    fail(err, errlen, "cabinet %u's file %u is continued from a file the cabinet before does not continue", k, i); goto out;
+                }
+                D->vf = UINT32_MAX;
+            }
+        }
+        if (k > 0) {
+            const cab *P = &S[k - 1];
+            while (q < P->nfiles && P->files[q].orig != 0xFFFE && P->files[q].orig != 0xFFFF) q++;
+            if (q < P->nfiles) { fail(err, errlen, "cabinet %u continues a file cabinet %u does not", k - 1, k); goto out; }
+        }
+        memcpy(c->names + nn, K->names, K->namesn);
+        nn += K->namesn;
+    }
+    c->nfiles = nfi; c->namesn = nn;
+    /* the physical runs, in the container's order (each cabinet's are, and the cabinets follow each other) */
+    uint32_t p = 0;
+    uint64_t data = 0;
+    for (uint32_t k = 0; k < n; k++)
+        for (uint32_t q = 0; q < S[k].nruns; q++) {
+            const cfolder *F = &S[k].f[S[k].order[q]];
+            c->ph[2 * p] = st[k] + F->coff; c->ph[2 * p + 1] = st[k] + F->end; p++;
+            data += F->end - F->coff;
+        }
+    c->nph = p;
+    c->headlen = c->size - data;
+    uint64_t u = c->headlen;
+    for (uint32_t i = 0; i < c->nfolders; i++) { c->f[i].ustart = u; u += c->f[i].usize; }
+    c->usize = u - c->headlen;
+    for (uint32_t i = 0; i < c->nfiles; i++) {
+        const cfile *Fi = &c->files[i];
+        if (Fi->vf != UINT32_MAX && (uint64_t)Fi->uoff + Fi->cb > c->f[Fi->vf].usize) { fail(err, errlen, "file %u of the set reaches past its folder's data", i); goto out; }
+    }
+    if (c->usize > 1024 * c->size + (64u << 20))
+        { fail(err, errlen, "%llu bytes of data from a set of %llu: refused as a decompression bomb", (unsigned long long)c->usize, (unsigned long long)c->size); goto out; }
+    rc = VG_OK;
+out:
+    for (uint32_t k = 0; S && k < n; k++) cab_free(&S[k]);
+    for (uint32_t k = 0; map && k < n; k++) free(map[k]);
+    free(S); free(sr); free(rr); free(map);
+    return rc;
+}
+
+/* (version 8) a set when the container joins two cabinets or more, else one cabinet as version 7 reads it */
+static int cab_parse_any(const vg_reader *r, cab *c, int quantum, char *err, size_t errlen)
+{
+    if (quantum < 4) return cab_parse_q(r, c, quantum, err, errlen);
+    uint64_t *st = malloc((CAB_MAX_SET + 1) * sizeof *st);
+    uint32_t n = 0;
+    if (!st) { memset(c, 0, sizeof *c); return fail(err, errlen, "out of memory"); }
+    int rc = cab_set_walk(r, st, &n) == VG_OK && n > 1 ? cab_parse_set(r, c, st, n, err, errlen) : cab_parse_q(r, c, 2, err, errlen);
+    free(st);
+    return rc;
 }
 
 /* ------------------------------------------------------------------------------------------------------------------ */
@@ -580,7 +811,7 @@ static int cab_dedup(const cab *C, buf *P, size_t *pat, char *err, size_t errlen
 static int cab_list_q(const vg_reader *container, int quantum, int lead, vg_member_fn fn, void *user, char *err, size_t errlen)
 {
     cab C;
-    if (cab_parse_q(container, &C, quantum, err, errlen)) { cab_free(&C); return VG_ERR; }
+    if (cab_parse_any(container, &C, quantum, err, errlen)) { cab_free(&C); return VG_ERR; }
     int rc = VG_ERR;
     char *paths = NULL; lmem *m = NULL; size_t *pat = NULL;
     char tmp[VG_MAX_PATH + 1];
@@ -654,6 +885,7 @@ static int cab_list(const vg_reader *c, vg_member_fn fn, void *user, char *err, 
 static int cab_list5(const vg_reader *c, vg_member_fn fn, void *user, char *err, size_t errlen) { return cab_list_q(c, 1, 0, fn, user, err, errlen); }
 static int cab_list6(const vg_reader *c, vg_member_fn fn, void *user, char *err, size_t errlen) { return cab_list_q(c, 2, 0, fn, user, err, errlen); }
 static int cab_list7(const vg_reader *c, vg_member_fn fn, void *user, char *err, size_t errlen) { return cab_list_q(c, 2, 1, fn, user, err, errlen); }
+static int cab_list8(const vg_reader *c, vg_member_fn fn, void *user, char *err, size_t errlen) { return cab_list_q(c, 4, 1, fn, user, err, errlen); }
 
 /* ------------------------------------------------------------------------------------------------------------------ */
 /* checksums                                                                                                            */
@@ -1288,30 +1520,35 @@ static int chain_start(chain *ch, uint32_t wbits, uint32_t second, uint64_t usiz
 /* ------------------------------------------------------------------------------------------------------------------ */
 /* the record's index                                                                                                   */
 
-typedef struct eblk { uint64_t at, uoff, seg_at; uint32_t seg_n, cbData, cbUncomp, csum, res, tail; uint8_t mode; } eblk;   /* res: offset in the index, UINT32_MAX: zeros; tail: an MSZIP payload's bytes after its stream */
+typedef struct eblk { uint64_t at, uoff, seg_at, at2; uint32_t seg_n, cbData, cbUncomp, csum, res, tail, cb1, csum2, res2; uint8_t mode, mode2; } eblk;   /* res: offset in the index, UINT32_MAX: zeros; tail: an MSZIP payload's bytes after its stream */
 typedef struct efold {
-    uint8_t method, wbits, e8flag, flags;
+    uint8_t method, wbits, e8flag, flags, variant;   /* variant: (version 8) a M_LZX_FRESH folder's compressor */
     uint32_t e8size, second;
     uint64_t coff, end, first, nblocks, usize, ustart, pay_at, trees_at, trees_n;
 } efold;
-typedef struct piece { uint64_t at, n, from; uint64_t blk; } piece;   /* blk: UINT64_MAX for content bytes at `from` */
+typedef struct piece { uint64_t at, n, from; uint64_t blk; } piece;   /* blk: UINT64_MAX for content bytes at `from`; else
+                                                                       (version 8) from is 1 for a split frame's second CFDATA */
 typedef struct eidx {
     uint64_t size, headlen, csize, nb, recsize;
     uint32_t resD, nfolders;
+    int set;                   /* (version 8) a joined set's index: folders in parts, frames split over two cabinets */
+    int l8;                    /* (version 8) layout CAB/8: a set's, or folders made by a compressor started anew (method 7) */
     efold *f; eblk *b; piece *pc; size_t npc;
     uint8_t *ix; size_t ixn;
+    uint64_t *pk, *pco; uint8_t *psp; size_t pcap;   /* (version 8, while parsing) a folder's parts */
 } eidx;
 
-static void eidx_free(eidx *X) { free(X->f); free(X->b); free(X->pc); free(X->ix); memset(X, 0, sizeof *X); }
+static void eidx_free(eidx *X) { free(X->f); free(X->b); free(X->pc); free(X->ix); free(X->pk); free(X->pco); free(X->psp); memset(X, 0, sizeof *X); }
 
 static int pc_cmp(const void *a, const void *b) { const piece *x = a, *y = b; return x->at < y->at ? -1 : x->at > y->at; }
 
 /* The index as the encoder reads it, checked whole: every block, folder and the layout of the cabinet (runs disjoint,
  * the rest the content's head, the content exactly as long as the head and the folders). ix is taken over. */
-static int eidx_parse(eidx *X, uint8_t *ix, size_t ixn, uint64_t recsize, uint64_t content_size, char *err, size_t errlen)
+static int eidx_parse(eidx *X, uint8_t *ix, size_t ixn, uint64_t recsize, uint64_t content_size, int l8, int set, char *err, size_t errlen)
 {
     memset(X, 0, sizeof *X);
-    X->ix = ix; X->ixn = ixn; X->recsize = recsize;
+    X->ix = ix; X->ixn = ixn; X->recsize = recsize; X->set = set; X->l8 = l8 || set;
+    int cv = -1;   /* the compressor variant the reproduced folders carry on with (one at a time) */
     cur c = { ix, ixn, 0, 0 };
     X->size = cur_v(&c); X->headlen = cur_v(&c);
     uint64_t resD = cur_v(&c), nf = cur_v(&c);
@@ -1326,7 +1563,8 @@ static int eidx_parse(eidx *X, uint8_t *ix, size_t ixn, uint64_t recsize, uint64
         efold *F = &X->f[i];
         F->method = (uint8_t)cur_u8(&c); F->flags = (uint8_t)cur_u8(&c);
         F->coff = cur_v(&c); F->nblocks = cur_v(&c); F->usize = cur_v(&c);
-        if (c.bad || F->method > 6 || (F->flags & ~31u) || F->nblocks > 65535 || total + F->nblocks > CAB_MAX_BLOCKS || F->usize > (uint64_t)F->nblocks * CAB_FRAME)
+        if (c.bad || F->method > (X->l8 ? 7 : 6) || (F->flags & ~31u) || F->nblocks > (set ? CAB_MAX_BLOCKS : 65535u) || total + F->nblocks > CAB_MAX_BLOCKS
+            || F->usize > (uint64_t)F->nblocks * CAB_FRAME || (set && F->method == M_KEPT))
             return fail(err, errlen, "the CAB record's folder %u does not read", i);
         if (total + F->nblocks > bcap) {
             size_t nc = bcap ? bcap : 64;
@@ -1339,6 +1577,42 @@ static int eidx_parse(eidx *X, uint8_t *ix, size_t ixn, uint64_t recsize, uint64
         eblk *B = X->b + total;
         memset(B, 0, (size_t)F->nblocks * sizeof *B);
         total += F->nblocks;
+        /* (version 8) its parts: part 0 starts at coff with block 0; part p at pco[p] with block pk[p], or with that block's
+         * second CFDATA when psp[p] (its first is part p-1's last); every part holds one CFDATA at least */
+        uint64_t np = 1;
+        if (set) {
+            np = cur_v(&c);
+            /* (every part after the first takes 3 bytes of the index at least: a count past that is refused before anything
+             * is allocated for it) */
+            if (c.bad || np < 1 || np > 2 * F->nblocks + 1 || np > c.n - c.i + 1 || (!F->nblocks && np != 1)) return fail(err, errlen, "the CAB record's folder %u's parts do not read", i);
+            if (np > X->pcap) {
+                uint64_t *a = realloc(X->pk, np * sizeof *a), *b2 = a ? realloc(X->pco, np * sizeof *b2) : NULL;
+                if (a) X->pk = a;
+                if (b2) X->pco = b2;
+                uint8_t *s2 = a && b2 ? realloc(X->psp, (size_t)np) : NULL;
+                if (!s2) return fail(err, errlen, "out of memory");
+                X->psp = s2; X->pcap = (size_t)np;
+            }
+            X->pk[0] = 0; X->pco[0] = F->coff; X->psp[0] = 0;
+            uint64_t start = 0;
+            for (uint64_t p = 1; p < np && !c.bad; p++) {
+                X->pco[p] = cur_v(&c); X->pk[p] = cur_v(&c); X->psp[p] = (uint8_t)cur_u8(&c);
+                if (c.bad || X->psp[p] > 1 || X->pk[p] < start || X->pk[p] >= F->nblocks || X->psp[p - 1] + (X->pk[p] - start) + X->psp[p] < 1) { c.bad = 1; break; }
+                if (X->psp[p]) {
+                    eblk *Q = &B[X->pk[p]];
+                    uint64_t v = cur_v(&c);
+                    if (v > 65535) c.bad = 1;
+                    Q->cb1 = (uint32_t)v; Q->at2 = 1;   /* (its place below) */
+                    Q->mode2 = (uint8_t)cur_u8(&c);
+                    if (Q->mode2 > 3) c.bad = 1;
+                    if (Q->mode2 == CS_STORED) { const uint8_t *q = cur_take(&c, 4); Q->csum2 = q ? le32(q) : 0; }
+                    if (F->flags & FF_ZERO_RESERVE) Q->res2 = UINT32_MAX;
+                    else { Q->res2 = (uint32_t)c.i; cur_take(&c, X->resD); }
+                }
+                start = X->pk[p] + X->psp[p];
+            }
+            if (c.bad || (F->nblocks && X->psp[np - 1] + (F->nblocks - start) < 1)) return fail(err, errlen, "the CAB record's folder %u's parts do not read", i);
+        }
         uint64_t sum = 0;
         for (uint64_t k = 0; k < F->nblocks; k++) {
             uint64_t v;
@@ -1353,7 +1627,8 @@ static int eidx_parse(eidx *X, uint8_t *ix, size_t ixn, uint64_t recsize, uint64
         if (c.bad || sum != F->usize) return fail(err, errlen, "the CAB record's folder %u has inconsistent sizes", i);
         for (uint64_t k = 0; k < F->nblocks; k++) {
             if (F->flags & FF_DATA_IS_UNCOMP) B[k].cbData = B[k].cbUncomp;
-            else { uint64_t v = cur_v(&c); if (v > 65535) c.bad = 1; B[k].cbData = (uint32_t)v; }
+            else { uint64_t v = cur_v(&c); if (v > (B[k].at2 ? 2u * 65535u : 65535u)) c.bad = 1; B[k].cbData = (uint32_t)v; }
+            if (B[k].at2 && (B[k].cb1 > B[k].cbData || B[k].cbData - B[k].cb1 > 65535)) c.bad = 1;
         }
         for (uint64_t k = 0; k < F->nblocks; k++) {
             if (F->flags & FF_ALL_COMPUTED) B[k].mode = CS_COMPUTED;
@@ -1389,17 +1664,23 @@ static int eidx_parse(eidx *X, uint8_t *ix, size_t ixn, uint64_t recsize, uint64
                 B[k].seg_at = at; B[k].seg_n = B[k].cbData; at += B[k].cbData;
             }
         }
-        if (F->method == M_LZX_SAME || F->method == M_LZX_ITSS || F->method == M_LZX_TOKENS) {
+        if (F->method == M_LZX_SAME || F->method == M_LZX_ITSS || F->method == M_LZX_TOKENS || F->method == M_LZX_FRESH) {
             F->wbits = (uint8_t)cur_u8(&c);
             if (F->wbits < 15 || F->wbits > 21) c.bad = 1;
             for (uint64_t k = 0; k + 1 < F->nblocks; k++) if (B[k].cbUncomp != CAB_FRAME) c.bad = 1;
         }
-        if (F->method == M_LZX_SAME || F->method == M_LZX_ITSS) {
-            /* (one cabinet's reproduced folders are all one compressor's) */
-            for (uint32_t j = 0; j < i; j++) if ((X->f[j].method == M_LZX_SAME || X->f[j].method == M_LZX_ITSS) && X->f[j].method != F->method) c.bad = 1;
+        if (F->method == M_LZX_SAME || F->method == M_LZX_ITSS || F->method == M_LZX_FRESH) {
+            /* (the reproduced folders carry one compressor on: all of one variant, or (version 8) the variant of the
+             * folder made anew before them) */
             uint64_t e8 = cur_v(&c), sp = cur_v(&c);
             if (e8 > UINT32_MAX || sp > (1u << 20)) c.bad = 1;
             F->e8size = (uint32_t)e8; F->second = (uint32_t)sp;
+            if (F->method == M_LZX_FRESH) { F->variant = (uint8_t)cur_u8(&c); if (F->variant > 1) c.bad = 1; cv = F->variant; }
+            else {
+                const int v = F->method == M_LZX_ITSS;
+                if (cv >= 0 && cv != v) c.bad = 1;
+                cv = v; F->variant = (uint8_t)v;
+            }
         }
         if (F->method == M_LZX_TOKENS) {
             F->e8flag = (uint8_t)cur_u8(&c);
@@ -1409,10 +1690,22 @@ static int eidx_parse(eidx *X, uint8_t *ix, size_t ixn, uint64_t recsize, uint64
             F->e8size = (uint32_t)e8;
         }
         if (c.bad) return fail(err, errlen, "the CAB record's folder %u does not read", i);
-        uint64_t run = 0;
-        for (uint64_t k = 0; k < F->nblocks; k++) { B[k].at = F->coff + run; run += 8 + X->resD + B[k].cbData; }
-        F->end = F->coff + run;
-        if (F->nblocks && (F->coff > X->size || run > X->size - F->coff)) return fail(err, errlen, "the CAB record's folder %u is past the cabinet's end", i);
+        if (set) {
+            for (uint64_t p = 0; p < np; p++) {
+                uint64_t at = X->pco[p], k = X->pk[p];
+                const uint64_t to = p + 1 < np ? X->pk[p + 1] : F->nblocks;
+                if (X->psp[p]) { B[k].at2 = at; at += 8 + X->resD + (B[k].cbData - B[k].cb1); k++; }
+                for (; k < to; k++) { B[k].at = at; at += 8 + X->resD + B[k].cbData; }
+                if (p + 1 < np && X->psp[p + 1]) { B[to].at = at; at += 8 + X->resD + B[to].cb1; }
+                if (F->nblocks && (X->pco[p] > X->size || at > X->size)) return fail(err, errlen, "the CAB record's folder %u is past the set's end", i);
+            }
+            F->end = 0;   /* (a set's folder has no one run) */
+        } else {
+            uint64_t run = 0;
+            for (uint64_t k = 0; k < F->nblocks; k++) { B[k].at = F->coff + run; run += 8 + X->resD + B[k].cbData; }
+            F->end = F->coff + run;
+            if (F->nblocks && (F->coff > X->size || run > X->size - F->coff)) return fail(err, errlen, "the CAB record's folder %u is past the cabinet's end", i);
+        }
         if (F->method == M_KEPT) F->usize = 0;   /* (version 6: its blocks' sizes summed, but none of it is content) */
         F->ustart = ustart; ustart += F->usize;
     }
@@ -1421,13 +1714,14 @@ static int eidx_parse(eidx *X, uint8_t *ix, size_t ixn, uint64_t recsize, uint64
     X->csize = ustart;
     if (X->csize != content_size) return fail(err, errlen, "the CAB content is %llu bytes, its record says %llu", (unsigned long long)content_size, (unsigned long long)X->csize);
     /* the layout: the blocks where the runs are, the content's head everywhere else */
-    X->pc = malloc(((size_t)total + X->nfolders + 1) * sizeof *X->pc);
+    X->pc = malloc(((size_t)total * (set ? 4 : 1) + X->nfolders + 2) * sizeof *X->pc);
     if (!X->pc) return fail(err, errlen, "out of memory");
     size_t np = 0;
     for (uint32_t i = 0; i < X->nfolders; i++)
         for (uint64_t k = 0; k < X->f[i].nblocks; k++) {
             const eblk *B = &X->b[X->f[i].first + k];
-            X->pc[np].at = B->at; X->pc[np].n = 8 + X->resD + B->cbData; X->pc[np].blk = X->f[i].first + k; X->pc[np].from = 0; np++;
+            X->pc[np].at = B->at; X->pc[np].n = 8 + X->resD + (B->at2 ? B->cb1 : B->cbData); X->pc[np].blk = X->f[i].first + k; X->pc[np].from = 0; np++;
+            if (B->at2) { X->pc[np].at = B->at2; X->pc[np].n = 8 + X->resD + B->cbData - B->cb1; X->pc[np].blk = X->f[i].first + k; X->pc[np].from = 1; np++; }
         }
     qsort(X->pc, np, sizeof *X->pc, pc_cmp);
     size_t nb0 = np;
@@ -1446,18 +1740,21 @@ static int eidx_parse(eidx *X, uint8_t *ix, size_t ixn, uint64_t recsize, uint64
 }
 
 /* the record's footer, then its index read and parsed */
-static int eidx_read(eidx *X, const vg_reader *record, uint64_t content_size, char *err, size_t errlen)
+static int eidx_read(eidx *X, const vg_reader *record, uint64_t content_size, int allow_set, char *err, size_t errlen)
 {
     uint8_t ft[24], mg[8];
     memset(X, 0, sizeof *X);
-    if (record->size < 32 || rread(record, 0, mg, 8) || memcmp(mg, REC_MAGIC, 8) || rread(record, record->size - 24, ft, 24) || memcmp(ft + 16, IDX_MAGIC, 8))
-        return fail(err, errlen, "not a CAB record (version 1)");
+    if (record->size < 32 || rread(record, 0, mg, 8) || rread(record, record->size - 24, ft, 24)) return fail(err, errlen, "not a CAB record (version 1)");
+    /* layout CAB/6: VGCABRC2 ... VGCABIX2; (version 8) layout CAB/8: VGCABRC3 (a set) or VGCABRC2 (one cabinet) ... VGCABIX3 */
+    const int lead2 = memcmp(mg, REC_MAGIC, 8) == 0, lead3 = memcmp(mg, REC_MAGIC3, 8) == 0;
+    const int l8 = allow_set && (lead2 || lead3) && memcmp(ft + 16, IDX_MAGIC3, 8) == 0, set = l8 && lead3;
+    if (!l8 && !(lead2 && memcmp(ft + 16, IDX_MAGIC, 8) == 0)) return fail(err, errlen, "not a CAB record (version 1)");
     uint64_t at = (uint64_t)le32(ft) | (uint64_t)le32(ft + 4) << 32, n = (uint64_t)le32(ft + 8) | (uint64_t)le32(ft + 12) << 32;
     if (n > CAB_MAX_INDEX || at < 8 || at > record->size - 24 || n != record->size - 24 - at) return fail(err, errlen, "the CAB record's index is out of place");
     uint8_t *ix = malloc(n ? (size_t)n : 1);
     if (!ix) return fail(err, errlen, "out of memory");
     if (rread(record, at, ix, (size_t)n)) { free(ix); return fail(err, errlen, "the CAB record's index does not read"); }
-    if (eidx_parse(X, ix, (size_t)n, record->size, content_size, err, errlen)) { eidx_free(X); return VG_ERR; }
+    if (eidx_parse(X, ix, (size_t)n, record->size, content_size, l8, set, err, errlen)) { eidx_free(X); return VG_ERR; }
     return VG_OK;
 }
 
@@ -1476,6 +1773,7 @@ typedef struct enc {
     chain ch; int64_t ch_f; uint64_t ch_fed, ch_made; int ch_flushed;
     uint8_t **fr; uint32_t *frn; uint64_t kept, lo;
     vgu_cursor *uc;                                /* MSZIP blocks: their units */
+    uint8_t *pbuf; uint64_t pb_g; int pb_p;        /* (version 8) one CFDATA of a split frame, built: its frame and which */
 } enc;
 
 static void enc_close(void *p)
@@ -1485,7 +1783,7 @@ static void enc_close(void *p)
     if (E->fr) { for (uint64_t g = 0; g < E->X.nb; g++) free(E->fr[g]); }
     free(E->fr); free(E->frn); chain_free(&E->ch);
     lzxe_free(&E->lz); free(E->trees);
-    buf_free(&E->tmp); buf_free(&E->seg); free(E->blk);
+    buf_free(&E->tmp); buf_free(&E->seg); free(E->blk); free(E->pbuf);
     vgu_cursor_free(E->uc);
     eidx_free(&E->X);
     free(E);
@@ -1529,10 +1827,16 @@ static int enc_frame(enc *E, uint32_t f, uint64_t g, char *err, size_t errlen)
     while (!E->fr[g]) {
         if (E->ch_f < 0 || E->ch_flushed) {
             int64_t nf = E->ch_f + 1;
-            while (nf < (int64_t)E->X.nfolders && E->X.f[nf].method != M_LZX_SAME && E->X.f[nf].method != M_LZX_ITSS) nf++;
+            /* (version 8) on from the last folder at or before f made by a compressor started anew, when the chain is
+             * before it: nothing before that folder makes its frames */
+            for (int64_t q = f; q > E->ch_f && q >= 0; q--) if (E->X.f[q].method == M_LZX_FRESH) { nf = q; break; }
+            #define REPRO(m) ((m) == M_LZX_SAME || (m) == M_LZX_ITSS || (m) == M_LZX_FRESH)
+            while (nf < (int64_t)E->X.nfolders && !REPRO(E->X.f[nf].method)) nf++;
+            #undef REPRO
             if (nf >= (int64_t)E->X.nfolders || nf > (int64_t)f) return fail(err, errlen, "the MAKECAB chain does not reach folder %u", f);
             const efold *G = &E->X.f[nf];
-            if (chain_start(&E->ch, G->wbits, G->second, G->usize, G->method == M_LZX_ITSS ? LZXMK_VARIANT_ITSS : LZXMK_VARIANT_MAKECAB))
+            if (G->method == M_LZX_FRESH) chain_free(&E->ch);   /* (version 8) a compressor started anew */
+            if (chain_start(&E->ch, G->wbits, G->second, G->usize, G->variant ? LZXMK_VARIANT_ITSS : LZXMK_VARIANT_MAKECAB))
                 return fail(err, errlen, "the MAKECAB compressor does not start");
             E->ch_f = nf; E->ch_fed = 0; E->ch_made = 0; E->ch_flushed = 0;
             continue;
@@ -1592,6 +1896,7 @@ static int enc_block(enc *E, uint64_t g, char *err, size_t errlen)
         break;
     case M_LZX_SAME:
     case M_LZX_ITSS:
+    case M_LZX_FRESH:
         if (enc_frame(E, f, g, err, errlen)) return VG_ERR;
         if (E->frn[g] != B->cbData) return fail(err, errlen, "folder %u block %llu: the MAKECAB frame is %u bytes, the record says %u", f, (unsigned long long)k, E->frn[g], B->cbData);
         memcpy(pl, E->fr[g], B->cbData);
@@ -1618,15 +1923,32 @@ static int enc_block(enc *E, uint64_t g, char *err, size_t errlen)
     return VG_OK;
 }
 
-static void *cab_encoder_open(const vg_reader *content, const vg_reader *record, char *err, size_t errlen)
+/* (version 8) the CFDATA of split frame g's first (part 0) or second (part 1) cabinet into E->pbuf, from its frame in E->blk */
+static void enc_part(enc *E, uint64_t g, int part)
+{
+    if (E->pb_g == g && E->pb_p == part) return;
+    const eidx *X = &E->X;
+    const eblk *B = &X->b[g];
+    const uint8_t *pl = E->blk + 8 + X->resD;
+    if (!part) {
+        memcpy(E->pbuf + 8 + X->resD, pl, B->cb1);
+        assemble(E->pbuf, X->resD, B->res == UINT32_MAX ? NULL : X->ix + B->res, B->cb1, 0, B->mode, B->csum);
+    } else {
+        memcpy(E->pbuf + 8 + X->resD, pl + B->cb1, B->cbData - B->cb1);
+        assemble(E->pbuf, X->resD, B->res2 == UINT32_MAX ? NULL : X->ix + B->res2, B->cbData - B->cb1, B->cbUncomp, B->mode2, B->csum2);
+    }
+    E->pb_g = g; E->pb_p = part;
+}
+
+static void *cab_encoder_open_x(const vg_reader *content, const vg_reader *record, int allow_set, char *err, size_t errlen)
 {
     enc *E = calloc(1, sizeof *E);
     if (!E) { fail(err, errlen, "out of memory"); return NULL; }
-    E->content = content; E->record = record; E->blk_g = UINT64_MAX; E->ch_f = -1;
-    if (eidx_read(&E->X, record, content->size, err, errlen)) { enc_close(E); return NULL; }
-    E->blk = malloc(CAB_MAX_CFDATA);
+    E->content = content; E->record = record; E->blk_g = UINT64_MAX; E->ch_f = -1; E->pb_g = UINT64_MAX;
+    if (eidx_read(&E->X, record, content->size, allow_set, err, errlen)) { enc_close(E); return NULL; }
+    E->blk = malloc(CAB_MAX_CFDATA2); E->pbuf = malloc(CAB_MAX_CFDATA);
     E->uc = vgu_cursor_new();
-    if (!E->blk || !E->uc) { enc_close(E); fail(err, errlen, "out of memory"); return NULL; }
+    if (!E->blk || !E->pbuf || !E->uc) { enc_close(E); fail(err, errlen, "out of memory"); return NULL; }
     /* every MSZIP unit's checks now (a family unit's zlib among them): a record this build cannot make is refused here */
     for (uint32_t i = 0; i < E->X.nfolders; i++) {
         const efold *F = &E->X.f[i];
@@ -1661,26 +1983,32 @@ static int cab_encode(void *p, uint64_t at, void *bufp, size_t n, char *err, siz
             if (rread(E->content, P->from + in, o, take)) return fail(err, errlen, "the CAB content does not read");
         } else {
             if (enc_block(E, P->blk, err, errlen)) return VG_ERR;
-            memcpy(o, E->blk + in, take);
+            const uint8_t *src = E->blk;
+            if (X->b[P->blk].at2) { enc_part(E, P->blk, (int)P->from); src = E->pbuf; }   /* (version 8) a split frame's */
+            memcpy(o, src + in, take);
         }
         o += take; at += take; n -= take;
     }
     return VG_OK;
 }
 
-static uint64_t cab_encoded_size(const vg_reader *content, const vg_reader *record, char *err, size_t errlen)
+static uint64_t cab_encoded_size_x(const vg_reader *content, const vg_reader *record, int allow_set, char *err, size_t errlen)
 {
     eidx X;
-    if (eidx_read(&X, record, content->size, err, errlen)) return UINT64_MAX;
+    if (eidx_read(&X, record, content->size, allow_set, err, errlen)) return UINT64_MAX;
     uint64_t s = X.size;
     eidx_free(&X);
     return s;
 }
+static void *cab_encoder_open(const vg_reader *content, const vg_reader *record, char *err, size_t errlen) { return cab_encoder_open_x(content, record, 0, err, errlen); }
+static void *cab_encoder_open8(const vg_reader *content, const vg_reader *record, char *err, size_t errlen) { return cab_encoder_open_x(content, record, 1, err, errlen); }
+static uint64_t cab_encoded_size(const vg_reader *content, const vg_reader *record, char *err, size_t errlen) { return cab_encoded_size_x(content, record, 0, err, errlen); }
+static uint64_t cab_encoded_size8(const vg_reader *content, const vg_reader *record, char *err, size_t errlen) { return cab_encoded_size_x(content, record, 1, err, errlen); }
 
 /* ------------------------------------------------------------------------------------------------------------------ */
 /* decode                                                                                                               */
 
-typedef struct dfold { uint8_t method, flags, wbits, e8flag; uint32_t e8size, second; uint64_t pay_at, trees_at, trees_n; } dfold;
+typedef struct dfold { uint8_t method, flags, wbits, e8flag, fvariant; uint32_t e8size, second; uint64_t pay_at, trees_at, trees_n; } dfold;
 
 typedef struct dec {
     const vg_reader *r; vg_writer *content, *record;
@@ -1689,6 +2017,8 @@ typedef struct dec {
     buf tc, tr; int tee;               /* copies of content and record for the whole-cabinet check, while they fit */
     char *err; size_t errlen;
     uint8_t *orig, *blk;               /* one CFDATA as found, and as built again */
+    uint8_t *orig2, *pbuf, *mode2;     /* (version 8) a split frame's second CFDATA's header as found, one CFDATA built, the
+                                          second CFDATAs' checksum modes */
     buf tmp, seg, trees;
     dfold *fi; uint8_t *mode; uint32_t *seglen, *tail;
     vgz_search *zs;                    /* the zlib family's search over the cabinet's MSZIP blocks */
@@ -1697,6 +2027,8 @@ typedef struct dec {
     int v3;                            /* version 3: a folder whose tokens cost more than its payloads keeps the payloads */
     int v4;                            /* version 4: LZX folders MAKECAB does not make again tried with the ITSS compressor */
     int v5;                            /* version 5: Quantum folders decoded (their payloads kept: method 4) */
+    int v8;                            /* version 8: an LZX folder the carried compressor does not make tried with a new one */
+    uint64_t nfresh;                   /* (version 8) folders made by a compressor started anew (method 7) */
     int variant, made_again;           /* the chain's compressor; folders it made so far */
     buf hold;                          /* (version 3) an LZX folder's token segments until they are known to be smaller */
     uint64_t nraw;                     /* folders kept as their payloads */
@@ -1727,11 +2059,59 @@ static int dw_record(void *ctx, const void *p, size_t n) { return dec_record(ctx
 typedef struct memr { const uint8_t *p; } memr;
 static int memr_read(void *ctx, uint64_t at, void *b, size_t n) { memcpy(b, ((memr *)ctx)->p + at, n); return VG_OK; }
 
-/* block g as found: D->orig, its payload at orig + 8 + resD */
+/* block g as found: D->orig, its payload at orig + 8 + resD (version 8: a frame split over two cabinets is its first
+ * CFDATA whole, then the second's payload; the second's header and reserve in D->orig2) */
 static int dec_read_block(dec *D, uint64_t g)
 {
     const cblock *B = &D->C.b[g];
-    if (rread(D->r, B->at, D->orig, 8 + D->C.resD + B->cbData)) return fail(D->err, D->errlen, "a CFDATA block does not read");
+    const uint32_t resD = D->C.resD;
+    if (B->at2) {
+        if (rread(D->r, B->at, D->orig, 8 + resD + B->cb1) || rread(D->r, B->at2, D->orig2, 8 + resD)
+            || rread(D->r, B->at2 + 8 + resD, D->orig + 8 + resD + B->cb1, B->cbData - B->cb1))
+            return fail(D->err, D->errlen, "a CFDATA block does not read");
+        return VG_OK;
+    }
+    if (rread(D->r, B->at, D->orig, 8 + resD + B->cbData)) return fail(D->err, D->errlen, "a CFDATA block does not read");
+    return VG_OK;
+}
+
+/* block g's payload as found (both CFDATA's of a split frame) */
+static int dec_payload(dec *D, const cblock *B, uint8_t *t)
+{
+    const uint32_t resD = D->C.resD;
+    if (!B->at2) return rread(D->r, B->at + 8 + resD, t, B->cbData);
+    return rread(D->r, B->at + 8 + resD, t, B->cb1) || rread(D->r, B->at2 + 8 + resD, t + B->cb1, B->cbData - B->cb1) ? VG_ERR : VG_OK;
+}
+
+/* a CFDATA's checksum mode: its header and reserve at blk, its payload after them */
+static int csum_mode(const uint8_t *blk, uint32_t resD, uint32_t cbData, uint32_t csum)
+{
+    if (csum == block_csum(blk, resD, cbData, 0)) return CS_COMPUTED;
+    if (csum == 0) return CS_ZERO;
+    if (resD && csum == block_csum(blk, resD, cbData, 1)) return CS_WITH_RESERVE;
+    return CS_STORED;
+}
+
+/* (version 8) a split frame's two CFDATA built again from its payload at blk + 8 + resD, against the ones found */
+static int dec_check_split(dec *D, uint32_t f, uint64_t g)
+{
+    const cblock *B = &D->C.b[g];
+    const uint32_t resD = D->C.resD;
+    for (int part = 0; part < 2; part++) {
+        uint8_t *t = D->pbuf;
+        const uint8_t *found = part ? D->orig2 : D->orig;
+        const uint32_t n = part ? B->cbData - B->cb1 : B->cb1, un = part ? B->cbUncomp : 0, cs = part ? B->csum2 : B->csum;
+        const uint8_t *fpl = D->orig + 8 + resD + (part ? B->cb1 : 0);
+        memcpy(t + 8, found + 8, resD);
+        memcpy(t + 8 + resD, D->blk + 8 + resD + (part ? B->cb1 : 0), n);
+        st16(t + 4, n); st16(t + 6, un);
+        int m = csum_mode(t, resD, n, cs), zero = 1;
+        (part ? D->mode2 : D->mode)[g] = (uint8_t)m;
+        for (uint32_t i = 0; i < resD; i++) if (found[8 + i]) zero = 0;
+        assemble(t, resD, zero ? NULL : found + 8, n, un, m, cs);
+        if (memcmp(t, found, 8 + resD) != 0 || memcmp(t + 8 + resD, fpl, n) != 0)
+            return fail(D->err, D->errlen, "folder %u block %llu (split over two cabinets) does not encode back to itself", f, (unsigned long long)(g - D->C.f[f].first));
+    }
     return VG_OK;
 }
 
@@ -1741,13 +2121,10 @@ static int dec_check_block(dec *D, uint32_t f, uint64_t g)
 {
     const cblock *B = &D->C.b[g];
     const uint32_t resD = D->C.resD;
+    if (B->at2) return dec_check_split(D, f, g);
     memcpy(D->blk + 8, D->orig + 8, resD);
     st16(D->blk + 4, B->cbData); st16(D->blk + 6, B->cbUncomp);
-    int m;
-    if (B->csum == block_csum(D->blk, resD, B->cbData, 0)) m = CS_COMPUTED;
-    else if (B->csum == 0) m = CS_ZERO;
-    else if (resD && B->csum == block_csum(D->blk, resD, B->cbData, 1)) m = CS_WITH_RESERVE;
-    else m = CS_STORED;
+    int m = csum_mode(D->blk, resD, B->cbData, B->csum);
     D->mode[g] = (uint8_t)m;
     int zero = 1;
     for (uint32_t i = 0; i < resD; i++) if (D->orig[8 + i]) zero = 0;
@@ -1767,7 +2144,7 @@ static int dec_sink(void *arg, const uint8_t *p, uint32_t n, uint32_t un)
     const cblock *B = &D->C.b[F->first + S->made];
     if (n != B->cbData || un != B->cbUncomp) { S->bad = 1; return 1; }
     uint8_t *t = malloc(n ? n : 1);
-    int same = t && rread(D->r, B->at + 8 + D->C.resD, t, n) == VG_OK && memcmp(t, p, n) == 0;
+    int same = t && dec_payload(D, B, t) == VG_OK && memcmp(t, p, n) == 0;
     free(t);
     if (!same) { S->bad = 1; return 1; }
     S->made++;
@@ -1983,8 +2360,10 @@ static int dec_folder(dec *D, uint32_t f)
     /* LZX: MAKECAB 1.00 first (while every LZX folder before this one was made again by it), the tokens otherwise */
     uint64_t written = 0;
     if (F->nblocks == 0) return VG_OK;
+    int fresh_tried[2] = { 0, 0 };   /* (version 8) the variants a compressor started anew has already been tried with */
     if (D->chain_ok) {
         dsink S = { D, f, 0, 0 };
+        if (!D->ch.m) fresh_tried[D->variant] = 1;
         if (chain_start(&D->ch, F->wbits, CAB_SECOND_PARTITION, F->usize, D->variant)) S.bad = 1;
         else if (dec_lzx_pass(D, f, 0, &S, 0, &written, 0, NULL)) return VG_ERR;
         if (S.bad && D->v4 && !D->made_again && D->variant == LZXMK_VARIANT_MAKECAB) {
@@ -1992,6 +2371,7 @@ static int dec_folder(dec *D, uint32_t f)
             dsink S2 = { D, f, 0, 0 };
             chain_free(&D->ch);
             uint64_t w2 = written;
+            fresh_tried[LZXMK_VARIANT_ITSS] = 1;
             if (chain_start(&D->ch, F->wbits, CAB_SECOND_PARTITION, F->usize, LZXMK_VARIANT_ITSS)) S2.bad = 1;
             else if (dec_lzx_pass(D, f, written, &S2, 0, &w2, 0, NULL)) return VG_ERR;
             written = w2 > written ? w2 : written;
@@ -1999,6 +2379,26 @@ static int dec_folder(dec *D, uint32_t f)
         }
         if (!S.bad) { I->method = D->variant == LZXMK_VARIANT_ITSS ? M_LZX_ITSS : M_LZX_SAME; I->second = CAB_SECOND_PARTITION; D->made_again++; return VG_OK; }
         D->chain_ok = 0; chain_free(&D->ch);
+    }
+    if (D->v8) {
+        /* (version 8) a compressor started anew for this folder: the cabinet's variant first, then the other (Rise of
+         * Legends' cabinets: every folder is made by a new ITSS compressor, few by the one carried from the folder before) */
+        const int vs[2] = { D->variant, D->variant == LZXMK_VARIANT_ITSS ? LZXMK_VARIANT_MAKECAB : LZXMK_VARIANT_ITSS };
+        for (int q = 0; q < 2; q++) {
+            if (fresh_tried[vs[q]]) continue;
+            dsink S = { D, f, 0, 0 };
+            uint64_t w2 = written;
+            chain_free(&D->ch);
+            if (chain_start(&D->ch, F->wbits, CAB_SECOND_PARTITION, F->usize, vs[q])) S.bad = 1;
+            else if (dec_lzx_pass(D, f, written, &S, 0, &w2, 0, NULL)) return VG_ERR;
+            written = w2 > written ? w2 : written;
+            if (!S.bad) {
+                I->method = M_LZX_FRESH; I->fvariant = (uint8_t)vs[q]; I->second = CAB_SECOND_PARTITION;
+                D->variant = vs[q]; D->chain_ok = 1; D->made_again++; D->nfresh++;
+                return VG_OK;
+            }
+        }
+        chain_free(&D->ch);
     }
     I->method = M_LZX_TOKENS;
     I->pay_at = D->recn;
@@ -2049,6 +2449,10 @@ static void dec_index(dec *D, buf *ix)
             for (uint32_t k = 0; t && k < F->nblocks && zero; k++) {
                 if (rread(D->r, B[k].at + 8, t, C->resD)) { zero = 0; break; }
                 for (uint32_t q = 0; q < C->resD; q++) if (t[q]) zero = 0;
+                if (B[k].at2) {   /* (version 8) a split frame's second CFDATA's too */
+                    if (rread(D->r, B[k].at2 + 8, t, C->resD)) { zero = 0; break; }
+                    for (uint32_t q = 0; q < C->resD; q++) if (t[q]) zero = 0;
+                }
             }
             if (!t) ix->oom = 1;
             free(t);
@@ -2057,6 +2461,30 @@ static void dec_index(dec *D, buf *ix)
         I->flags = (uint8_t)fl;
         buf_u8(ix, I->method); buf_u8(ix, fl);
         buf_v(ix, F->coff); buf_v(ix, F->nblocks); buf_v(ix, usize);
+        if (C->set) {
+            /* (version 8) the folder's parts: a new one where a block is not right after the one before, and where a frame
+             * is split (its second CFDATA, in the next cabinet), with the second CFDATA's size, checksum and reserve */
+            buf pt = { 0 };
+            uint64_t np = 1, expect = F->coff;
+            const uint8_t *M2 = D->mode2 + F->first;
+            for (uint32_t k = 0; k < F->nblocks; k++) {
+                if (k > 0 && B[k].at != expect) { buf_v(&pt, B[k].at); buf_v(&pt, k); buf_u8(&pt, 0); np++; }
+                if (B[k].at2) {
+                    buf_v(&pt, B[k].at2); buf_v(&pt, k); buf_u8(&pt, 1); np++;
+                    buf_v(&pt, B[k].cb1); buf_u8(&pt, M2[k]);
+                    if (M2[k] == CS_STORED) { uint8_t t[4]; st32(t, B[k].csum2); buf_put(&pt, t, 4); }
+                    if (!zero) {
+                        uint8_t t[255];
+                        if (rread(D->r, B[k].at2 + 8, t, C->resD)) pt.oom = 1;
+                        buf_put(&pt, t, C->resD);
+                    }
+                    expect = B[k].at2 + 8 + C->resD + B[k].cbData - B[k].cb1;
+                } else expect = B[k].at + 8 + C->resD + B[k].cbData;
+            }
+            buf_v(ix, np); buf_put(ix, pt.p, pt.n);
+            if (pt.oom) ix->oom = 1;
+            buf_free(&pt);
+        }
         if (!(fl & FF_STD_SIZES)) for (uint32_t k = 0; k < F->nblocks; k++) buf_v(ix, B[k].cbUncomp);
         if (!(fl & FF_DATA_IS_UNCOMP)) for (uint32_t k = 0; k < F->nblocks; k++) buf_v(ix, B[k].cbData);
         if (!(fl & (FF_ALL_COMPUTED | FF_ALL_ZERO)))
@@ -2075,8 +2503,9 @@ static void dec_index(dec *D, buf *ix)
                 if (I->method == M_MSZIP) buf_v(ix, D->tail[F->first + k]);
             }
         }
-        if (I->method == M_LZX_SAME || I->method == M_LZX_ITSS || I->method == M_LZX_TOKENS) buf_u8(ix, I->wbits);
-        if (I->method == M_LZX_SAME || I->method == M_LZX_ITSS) { buf_v(ix, I->e8flag ? I->e8size : 0); buf_v(ix, I->second); }
+        if (I->method == M_LZX_SAME || I->method == M_LZX_ITSS || I->method == M_LZX_TOKENS || I->method == M_LZX_FRESH) buf_u8(ix, I->wbits);
+        if (I->method == M_LZX_SAME || I->method == M_LZX_ITSS || I->method == M_LZX_FRESH) { buf_v(ix, I->e8flag ? I->e8size : 0); buf_v(ix, I->second); }
+        if (I->method == M_LZX_FRESH) buf_u8(ix, I->fvariant);
         if (I->method == M_LZX_TOKENS) { buf_u8(ix, I->e8flag); buf_v(ix, I->e8size); buf_v(ix, I->trees_at); buf_v(ix, I->trees_n); }
     }
 }
@@ -2089,7 +2518,7 @@ static int dec_check_index(dec *D, const buf *ix, uint64_t recsize)
     if (!copy) return fail(D->err, D->errlen, "out of memory");
     memcpy(copy, ix->p, ix->n);
     char why[256];
-    if (eidx_parse(&X, copy, ix->n, recsize, D->conn, why, sizeof why)) { eidx_free(&X); return fail(D->err, D->errlen, "the index does not read back: %s", why); }
+    if (eidx_parse(&X, copy, ix->n, recsize, D->conn, D->C.set || D->nfresh, D->C.set != 0, why, sizeof why)) { eidx_free(&X); return fail(D->err, D->errlen, "the index does not read back: %s", why); }
     const cab *C = &D->C;
     int ok = X.size == C->size && X.headlen == C->headlen && X.nb == C->nb && X.nfolders == C->nfolders && X.resD == C->resD;
     for (uint32_t i = 0; ok && i < C->nfolders; i++) {
@@ -2097,12 +2526,14 @@ static int dec_check_index(dec *D, const buf *ix, uint64_t recsize)
         ok = F->method == I->method && F->coff == C->f[i].coff && F->usize == C->f[i].usize && F->ustart == C->f[i].ustart && F->nblocks == C->f[i].nblocks;
         if (ok && I->method != M_STORED && I->method != M_MSZIP && I->method != M_RAW && I->method != M_KEPT) ok = F->wbits == I->wbits;
         if (ok && (I->method == M_RAW || I->method == M_KEPT)) ok = F->pay_at == I->pay_at;
+        if (ok && I->method == M_LZX_FRESH) ok = F->variant == I->fvariant;
         if (ok && I->method == M_LZX_TOKENS) ok = F->trees_at == I->trees_at && F->trees_n == I->trees_n && F->e8flag == I->e8flag && F->e8size == I->e8size;
     }
     for (uint32_t f = 0; ok && f < C->nfolders; f++)
         for (uint64_t g = C->f[f].first; ok && g < C->f[f].first + C->f[f].nblocks; g++) {
             const eblk *B = &X.b[g]; const cblock *Q = &C->b[g];
             ok = B->at == Q->at && B->cbData == Q->cbData && B->cbUncomp == Q->cbUncomp && B->mode == D->mode[g] && (B->mode != CS_STORED || B->csum == Q->csum);
+            if (ok) ok = B->at2 == Q->at2 && (!Q->at2 || (B->cb1 == Q->cb1 && B->mode2 == D->mode2[g] && (B->mode2 != CS_STORED || B->csum2 == Q->csum2)));
             if (ok && (D->fi[f].method == M_MSZIP || D->fi[f].method == M_LZX_TOKENS || D->fi[f].method == M_RAW || D->fi[f].method == M_KEPT)) ok = B->seg_n == D->seglen[g];
             if (ok && D->fi[f].method == M_MSZIP) ok = B->tail == D->tail[g];
         }
@@ -2118,12 +2549,12 @@ static int dec_check_whole(dec *D)
     vg_reader rc = { &mc, D->tc.n, memr_read }, rr = { &mr, D->tr.n, memr_read };
     char why[256];
     uint8_t *a = malloc(1 << 16), *b = malloc(1 << 16);
-    void *E = a && b ? cab_encoder_open(&rc, &rr, why, sizeof why) : NULL;
+    void *E = a && b ? cab_encoder_open_x(&rc, &rr, D->v8, why, sizeof why) : NULL;
     int rc2 = VG_ERR;
     if (!a || !b) fail(D->err, D->errlen, "out of memory");
     else if (!E) fail(D->err, D->errlen, "the record does not open: %s", why);
     else {
-        if (cab_encoded_size(&rc, &rr, why, sizeof why) != D->C.size) { fail(D->err, D->errlen, "the encoded size differs"); goto out; }
+        if (cab_encoded_size_x(&rc, &rr, D->v8, why, sizeof why) != D->C.size) { fail(D->err, D->errlen, "the encoded size differs"); goto out; }
         for (uint64_t at = 0; at < D->C.size;) {
             size_t n = (size_t)min64(1 << 16, D->C.size - at);
             if (cab_encode(E, at, a, n, why, sizeof why)) { fail(D->err, D->errlen, "the cabinet does not encode: %s", why); goto out; }
@@ -2144,19 +2575,30 @@ static int cab_decode_v(const vg_reader *container, vg_writer *content, vg_write
     int rc = VG_ERR;
     buf ix = { 0 };
     D->r = container; D->content = content; D->record = record; D->err = err; D->errlen = errlen; D->tee = 1; D->chain_ok = 1;
-    D->v3 = v3; D->v4 = v4; D->v5 = v5;
-    if (cab_parse_q(container, &D->C, v5, err, errlen)) goto out;   /* (v5: 1 for version 5, 2 for version 6) */
+    D->v3 = v3; D->v4 = v4; D->v5 = v5; D->v8 = v5 == 4;
+    if (cab_parse_any(container, &D->C, v5, err, errlen)) goto out;   /* (v5: 1 for version 5, 2 for version 6, 4 for version 8) */
     const cab *C = &D->C;
-    D->orig = malloc(CAB_MAX_CFDATA); D->blk = malloc(CAB_MAX_CFDATA);
+    D->orig = malloc(CAB_MAX_CFDATA2); D->blk = malloc(CAB_MAX_CFDATA2);
+    D->orig2 = malloc(CAB_MAX_CFDATA); D->pbuf = malloc(CAB_MAX_CFDATA); D->mode2 = calloc(C->nb ? (size_t)C->nb : 1, 1);
     D->fi = calloc(C->nfolders ? C->nfolders : 1, sizeof *D->fi);
     D->mode = calloc(C->nb ? (size_t)C->nb : 1, 1); D->seglen = calloc(C->nb ? (size_t)C->nb : 1, sizeof *D->seglen);
     D->tail = calloc(C->nb ? (size_t)C->nb : 1, sizeof *D->tail);
     D->zs = vgz_search_new();
-    if (!D->orig || !D->blk || !D->fi || !D->mode || !D->seglen || !D->tail || !D->zs) { fail(err, errlen, "out of memory"); goto out; }
-    if (dec_record(D, REC_MAGIC, 8)) goto out;
-    /* the head: every byte outside the runs, in the cabinet's order */
+    if (!D->orig || !D->blk || !D->fi || !D->mode || !D->seglen || !D->tail || !D->zs || !D->orig2 || !D->pbuf || !D->mode2) { fail(err, errlen, "out of memory"); goto out; }
+    if (dec_record(D, C->set ? REC_MAGIC3 : REC_MAGIC, 8)) goto out;
+    /* the head: every byte outside the runs, in the cabinet's order (version 8: a set's physical runs, in its order) */
     uint64_t at = 0;
-    for (uint32_t q = 0; q <= C->nruns; q++) {
+    for (uint32_t q = 0; C->set && q <= C->nph; q++) {
+        uint64_t to = q < C->nph ? C->ph[2 * q] : C->size;
+        if (to < at) { fail(err, errlen, "the set's runs overlap"); goto out; }
+        while (at < to) {
+            size_t n = (size_t)min64(CAB_FRAME, to - at);
+            if (rread(container, at, D->frame, n) || dec_content(D, D->frame, n)) { fail(err, errlen, "the set does not read"); goto out; }
+            at += n;
+        }
+        if (q < C->nph) at = C->ph[2 * q + 1];
+    }
+    for (uint32_t q = 0; !C->set && q <= C->nruns; q++) {
         uint64_t to = q < C->nruns ? C->f[C->order[q]].coff : C->size;
         while (at < to) {
             size_t n = (size_t)min64(CAB_FRAME, to - at);
@@ -2175,7 +2617,7 @@ static int cab_decode_v(const vg_reader *container, vg_writer *content, vg_write
         uint8_t ft[24];
         const uint64_t ixat = D->recn;
         st32(ft, (uint32_t)ixat); st32(ft + 4, (uint32_t)(ixat >> 32)); st32(ft + 8, (uint32_t)ix.n); st32(ft + 12, 0);
-        memcpy(ft + 16, IDX_MAGIC, 8);
+        memcpy(ft + 16, C->set || D->nfresh ? IDX_MAGIC3 : IDX_MAGIC, 8);
         if (dec_check_index(D, &ix, ixat + ix.n + 24)) goto out;
         if (dec_record(D, ix.p, ix.n) || dec_record(D, ft, 24)) goto out;
     }
@@ -2186,7 +2628,7 @@ out:
     if (D) {
         chain_free(&D->ch);
         buf_free(&D->tc); buf_free(&D->tr); buf_free(&D->tmp); buf_free(&D->seg); buf_free(&D->trees); buf_free(&D->hold);
-        free(D->orig); free(D->blk); free(D->fi); free(D->mode); free(D->seglen); free(D->tail);
+        free(D->orig); free(D->blk); free(D->fi); free(D->mode); free(D->seglen); free(D->tail); free(D->orig2); free(D->pbuf); free(D->mode2);
         vgz_search_free(D->zs);
         cab_free(&D->C);
         free(D);
@@ -2217,6 +2659,11 @@ static int cab_decode5(const vg_reader *container, vg_writer *content, vg_writer
 static int cab_decode6(const vg_reader *container, vg_writer *content, vg_writer *record, char *err, size_t errlen)
 {
     return cab_decode_v(container, content, record, 1, err, errlen, 1, 2);
+}
+
+static int cab_decode8(const vg_reader *container, vg_writer *content, vg_writer *record, char *err, size_t errlen)
+{
+    return cab_decode_v(container, content, record, 1, err, errlen, 1, 4);
 }
 
 /* ------------------------------------------------------------------------------------------------------------------ */
@@ -2274,5 +2721,15 @@ const vg_plugin vg_plugin_cab7 = {
     "older cabinets: Contract J.A.C.K, Adobe Acrobat Reader 4.05 and 5.1) listed without it, \".\" parts dropped (the VS 2008 "
     "self-extractor's \".\\install.exe\"); content and record as version 6's",
     cab_recognise, cab_list7, cab_decode6, cab_encoded_size, cab_encoder_open, cab_encode, enc_close,
+    0, NULL, NULL, NULL, NULL   /* no side inputs */
+};
+
+const vg_plugin vg_plugin_cab8 = {
+    VG_PLUGIN_ABI, "CAB", 8,
+    "Microsoft Cabinet (MSCF): as version 7, and a whole cabinet SET joined in one container (its cabinets back to back, "
+    "in order: NAM's Internet Explorer 4 IE4_1..5.CAB) read as one: folders continued from one cabinet into the next "
+    "decoded as one folder, a frame split over two cabinets as one frame, every file listed once; record layout CAB/8 "
+    "for a set; and an LZX folder the carried compressor does not make tried with a new one (method 7, layout CAB/8)",
+    cab_recognise, cab_list8, cab_decode8, cab_encoded_size8, cab_encoder_open8, cab_encode, enc_close,
     0, NULL, NULL, NULL, NULL   /* no side inputs */
 };
