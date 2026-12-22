@@ -254,6 +254,7 @@ extern const vg_plugin vg_plugin_nwn2trn;
 /* (end arc-classic) */
 /* arc-classic-b */
 extern const vg_plugin vg_plugin_mw4vbd2;
+extern const vg_plugin vg_plugin_eatpk2;
 /* (end arc-classic-b) */
 /* (end archives-1221) */
 const vg_plugin *const vg_plugins[] = {
@@ -502,6 +503,7 @@ const vg_plugin *const vg_plugins[] = {
     /* (end arc-classic) */
     /* arc-classic-b */
     &vg_plugin_mw4vbd2,
+    &vg_plugin_eatpk2,
     /* (end arc-classic-b) */
     /* (end archives-1221) */
     NULL

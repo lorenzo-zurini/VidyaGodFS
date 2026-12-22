@@ -183,3 +183,152 @@ const vg_plugin vg_plugin_eatpk = {
     tpk_recognise, tpk_list, NULL, NULL, NULL, NULL, NULL,
     0, NULL, NULL, NULL, NULL   /* no side inputs */
 };
+
+/* ---- EATPK 2: the blocks decoded ------------------------------------------------------------------------------------
+ *
+ * Version 2 lists every texture as "<pack>/<hash>" (8 hex digits), its bytes its block decoded: a HUFF block ("HUFF",
+ * 01 10 00 00, the decoded and the stream's sizes, then a 0x30FB stream) or a JDLZ block, both made again exactly by
+ * eacodec.h (HUFF from the table's lengths and the few tokens its encoder chose otherwise; JDLZ from its ops). Over the
+ * shared engine xseg.h; a block that does not decode, or does not come back, is kept RAW. A block of another tag is
+ * stored as it is. RECORD LAYOUT EATPK/2 = XSEG/1 with magic "VGEATPK2": the gaps are everything outside the blocks; a
+ * HUFF block's parameters are its 16-byte header and eacodec's description, a JDLZ block's its ops. Version 1 stays.
+ */
+#include "eacodec.h"
+#include "xseg.h"
+
+static const char MAGIC2[8] = { 'V', 'G', 'E', 'A', 'T', 'P', 'K', '2' };
+#define TPK_BLOCK_MAX (64u << 20)
+
+static int h_decode(void *ctx, const unsigned char *src, uint64_t n, unsigned char *dec, uint64_t dn, unsigned char **par, size_t *pn)
+{
+    (void)ctx;
+    if (n < 16 || memcmp(src, "HUFF", 4) != 0 || le32(src + 8) != dn) return VG_ERR;
+    unsigned char *d = NULL;
+    size_t dl = 0;
+    if (eahuff_decode(src + 16, (size_t)n - 16, dec, (size_t)dn, &d, &dl) != 0) return VG_ERR;
+    *par = malloc(16 + dl);
+    if (!*par) { free(d); return VG_ERR; }
+    memcpy(*par, src, 16);
+    memcpy(*par + 16, d, dl);
+    *pn = 16 + dl;
+    free(d);
+    return VG_OK;
+}
+static int h_make(void *ctx, const unsigned char *dec, uint64_t dn, const unsigned char *par, size_t pn, unsigned char *out, uint64_t n)
+{
+    (void)ctx;
+    if (pn < 16 || n < 16) return VG_ERR;
+    memcpy(out, par, 16);
+    return eahuff_make(dec, (size_t)dn, par + 16, pn - 16, out + 16, (size_t)n - 16) == 0 ? VG_OK : VG_ERR;
+}
+static int j_decode(void *ctx, const unsigned char *src, uint64_t n, unsigned char *dec, uint64_t dn, unsigned char **par, size_t *pn)
+{
+    (void)ctx;
+    return eajdlz_decode(src, (size_t)n, dec, (size_t)dn, par, pn) == 0 ? VG_OK : VG_ERR;
+}
+static int j_make(void *ctx, const unsigned char *dec, uint64_t dn, const unsigned char *par, size_t pn, unsigned char *out, uint64_t n)
+{
+    (void)ctx;
+    return eajdlz_make(dec, (size_t)dn, par, pn, out, (size_t)n) == 0 ? VG_OK : VG_ERR;
+}
+static const xs_codec CODECS2[3] = { { NULL, NULL }, { h_decode, h_make }, { j_decode, j_make } };
+
+static int pack2(const vg_reader *c, uint64_t start, uint64_t a, uint64_t b, unsigned *packs, xs_parse *P, char *err, size_t errlen)
+{
+    uint64_t hat, hn, dat, dn, nat, nn, tat, tn, d2at, d2n;
+    if (!child(c, a, b, 0xB3310000u, &hat, &hn) || !child(c, a, b, 0xB3320000u, &dat, &dn) ||
+        !child(c, hat, hat + hn, 0x33310003u, &tat, &tn) || !child(c, dat, dat + dn, 0x33320002u, &d2at, &d2n)) {
+        seterr(err, errlen, WHO ": a texture pack without its header, block table or data");
+        return VG_ERR;
+    }
+    char name[29] = "pack";
+    unsigned char nb[32];
+    if (child(c, hat, hat + hn, 0x33310001u, &nat, &nn) && nn >= 32 && rd(c, nat, nb, 32) == VG_OK) {
+        size_t k = 0;
+        while (k < 28 && nb[4 + k] >= 0x20 && nb[4 + k] < 0x7F && nb[4 + k] != '/' && nb[4 + k] != '\\') { name[k] = (char)nb[4 + k]; ++k; }
+        name[k] = 0;
+        if (!k) strcpy(name, "pack");
+    }
+    if ((*packs)++) { size_t l = strlen(name); snprintf(name + (l > 20 ? 20 : l), 9, "~%u", *packs); }
+    if (tn % 24 || tn > TPK_TABLE_MAX) { seterr(err, errlen, WHO ": a block table of %llu bytes (24 a texture)", (unsigned long long)tn); return VG_ERR; }
+    unsigned char *t = malloc(tn ? (size_t)tn : 1);
+    if (!t || rd(c, tat, t, (size_t)tn) != VG_OK) { free(t); seterr(err, errlen, WHO ": the block table does not read"); return VG_ERR; }
+    int rc = VG_OK;
+    for (size_t i = 0; i < tn / 24 && rc == VG_OK; ++i) {
+        const unsigned char *e = t + 24 * i;
+        const uint64_t at = start + le32(e + 4), n = le32(e + 8);
+        if (at < d2at || n > d2at + d2n - at || at > d2at + d2n) { seterr(err, errlen, WHO ": texture %zu's block lies outside the pack's data", i); rc = VG_ERR; break; }
+        unsigned char h[12] = { 0 };
+        if (n >= 12 && rd(c, at, h, 12) != VG_OK) { rc = VG_ERR; break; }
+        uint32_t kind = 0;
+        uint64_t dec = n;
+        if (n >= 16 && !memcmp(h, "HUFF", 4) && le32(h + 8) <= TPK_BLOCK_MAX) { kind = 1; dec = le32(h + 8); }
+        else if (n >= 16 && !memcmp(h, "JDLZ", 4) && le32(h + 8) <= TPK_BLOCK_MAX) { kind = 2; dec = le32(h + 8); }
+        char path[64];
+        const int pl = snprintf(path, sizeof path, "%s/%08x", name, le32(e));
+        xs_add(P, path, (size_t)pl, at, n, dec, kind);
+    }
+    free(t);
+    return rc;
+}
+
+static int walk2(const vg_reader *c, uint64_t a, uint64_t b, int depth, unsigned *packs, xs_parse *P, char *err, size_t errlen)
+{
+    unsigned char h[8];
+    while (a < b) {
+        if (b - a < 8 || rd(c, a, h, 8) != VG_OK) { seterr(err, errlen, WHO ": a chunk's header runs past its parent"); return VG_ERR; }
+        const uint32_t id = le32(h);
+        const uint64_t sz = le32(h + 4);
+        if (sz > b - a - 8) { seterr(err, errlen, WHO ": a chunk runs past its parent"); return VG_ERR; }
+        if (id == 0xB3300000u) {
+            if (pack2(c, a, a + 8, a + 8 + sz, packs, P, err, errlen) != VG_OK) return VG_ERR;
+        } else if ((id & 0x80000000u) && depth < TPK_DEPTH) {
+            if (walk2(c, a + 8, a + 8 + sz, depth + 1, packs, P, err, errlen) != VG_OK) return VG_ERR;
+        }
+        a += 8 + sz;
+    }
+    return VG_OK;
+}
+
+static int parse2(const vg_reader *c, xs_parse *P, char *err, size_t errlen)
+{
+    memset(P, 0, sizeof *P);
+    unsigned char h[4];
+    unsigned packs = 0;
+    if (c->size < 8 || rd(c, 0, h, 4) != VG_OK || le32(h) != 0xB3300000u) { seterr(err, errlen, WHO ": not a bChunk file starting with a texture pack"); return VG_ERR; }
+    if (walk2(c, 0, c->size, 0, &packs, P, err, errlen) != VG_OK || P->oom) {
+        if (P->oom) seterr(err, errlen, WHO ": out of memory");
+        xs_parse_free(P);
+        return VG_ERR;
+    }
+    return VG_OK;
+}
+
+static int tpk2_list(const vg_reader *c, vg_member_fn fn, void *user, char *err, size_t errlen)
+{
+    xs_parse P;
+    if (parse2(c, &P, err, errlen) != VG_OK) return VG_ERR;
+    int rc = xs_list(&P, c->size, 0, WHO, fn, user, err, errlen);
+    xs_parse_free(&P);
+    return rc;
+}
+static int tpk2_decode(const vg_reader *c, vg_writer *content, vg_writer *record, char *err, size_t errlen)
+{
+    xs_parse P;
+    if (parse2(c, &P, err, errlen) != VG_OK) return VG_ERR;
+    int rc = xs_decode(c, &P, MAGIC2, WHO, CODECS2, 3, NULL, content, record, NULL, err, errlen);
+    xs_parse_free(&P);
+    return rc;
+}
+static uint64_t tpk2_encoded_size(const vg_reader *c, const vg_reader *r, char *e, size_t el) { return xs_encoded_size(MAGIC2, WHO, c, r, e, el); }
+static void *tpk2_encoder_open(const vg_reader *c, const vg_reader *r, char *e, size_t el)
+{
+    return xs_encoder_open(MAGIC2, WHO, CODECS2, 3, NULL, NULL, c, r, e, el);
+}
+
+const vg_plugin vg_plugin_eatpk2 = {
+    VG_PLUGIN_ABI, "EATPK", 2,
+    "EA bChunk texture pack (NFS Underground 2 / Most Wanted): every texture's HUFF or JDLZ block decoded and made again exactly",
+    tpk_recognise, tpk2_list, tpk2_decode, tpk2_encoded_size, tpk2_encoder_open, xs_encode, xs_encoder_close,
+    0, NULL, NULL, NULL, NULL   /* no side inputs */
+};

@@ -49,6 +49,7 @@ static void put_pack(ptest_buf *b, const char *name, int bad)
 
 int main(int argc, char **argv)
 {
+    if (argc > 2 && !strcmp(argv[1], "-2")) { P = vg_plugin_find("EATPK", 2); XMAGIC = "VGEATPK2"; xreal_files(argc - 1, argv + 1); return PTEST_DONE(); }
     P = vg_plugin_find("EATPK", 1);
     CHECK(P != NULL && P->decode == NULL);
     if (!P) return PTEST_DONE();
