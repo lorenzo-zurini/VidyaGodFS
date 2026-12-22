@@ -21,6 +21,8 @@
  *                         streamed, named <count>.<tail of its path>; "#dump" lines name them
  *     --dump-max N        at most N copies (default 50)
  *     --dump-head HEX     only copies of items whose first bytes are these (hex)
+ *     --only PATH         probe only the members on the way to PATH and under it (PATH as this tool prints it; compared
+ *                         from its first '#'), so one deep member is reached without walking the rest
  *
  * Decoded content goes to unnamed temporary files ($TMPDIR, else /tmp): point TMPDIR at SSD scratch, and run it under
  * a memory limit when it walks real files. Exit 0; 2 on a usage error. */
@@ -39,6 +41,7 @@ static int MAXDEPTH = 8, QUIET = 0;
 static const char *DUMPDIR = NULL, *DUMPPAT = NULL;   /* --dump DIR PATTERN: write items whose path holds PATTERN */
 static unsigned DUMPN = 0, DUMPMAX = 50;
 static unsigned char DUMPHEAD[16]; static size_t DUMPHEADN = 0;   /* --dump-head HEX: only items starting so */
+static const char *ONLY = NULL;    /* --only PATH: probe only the members on the way to this path (and under it) */
 static uint64_t MAXDEC = 4ull << 30, SCAN = 16u << 20;
 
 /* ---- readers: a file, or extents of another reader ---------------------------------------------------------------- */
@@ -279,6 +282,10 @@ static void probe(const vg_reader *r, const char *path, int depth)
             char *sp = malloc(pl);
             if (!sp) break;
             snprintf(sp, pl, "%s#%s:%s", path, took->name, m->path);
+            /* (--only: a member neither on the way to that path nor under it is skipped; paths compared from the first
+             * '#', so the top file's own name does not matter) */
+            const char *a = strchr(sp, '#'), *b = ONLY ? strchr(ONLY, '#') : NULL;
+            if (ONLY && a && b && strncmp(a, b, strlen(a) < strlen(b) ? strlen(a) : strlen(b)) != 0) { free(sp); continue; }
             probe(&sub, sp, depth + 1);
             free(sp);
         }
@@ -349,6 +356,7 @@ int main(int argc, char **argv)
         else if (k + 1 < argc && !strcmp(argv[k], "--scan")) SCAN = strtoull(argv[++k], NULL, 10);
         else if (k + 2 < argc && !strcmp(argv[k], "--dump")) { DUMPDIR = argv[++k]; DUMPPAT = argv[++k]; }
         else if (k + 1 < argc && !strcmp(argv[k], "--dump-max")) DUMPMAX = (unsigned)atoi(argv[++k]);
+        else if (k + 1 < argc && !strcmp(argv[k], "--only")) ONLY = argv[++k];
         else if (k + 1 < argc && !strcmp(argv[k], "--dump-head")) {
             const char *h = argv[++k];
             for (DUMPHEADN = 0; DUMPHEADN < 16 && h[2 * DUMPHEADN] && h[2 * DUMPHEADN + 1]; ++DUMPHEADN) {
