@@ -222,6 +222,18 @@ extern const vg_plugin vg_plugin_uepak3;
 /* arc-leftovers */
 extern const vg_plugin vg_plugin_gcm2;
 /* (end arc-leftovers) */
+/* arc-wrappers */
+extern const vg_plugin vg_plugin_fr3;
+extern const vg_plugin vg_plugin_fr32;
+extern const vg_plugin vg_plugin_yay0;
+extern const vg_plugin vg_plugin_iostore;
+extern const vg_plugin vg_plugin_dwarfs;
+extern const vg_plugin vg_plugin_lz4f;
+extern const vg_plugin vg_plugin_casc;
+extern const vg_plugin vg_plugin_lzip;
+extern const vg_plugin vg_plugin_xar;
+extern const vg_plugin vg_plugin_wim;
+/* (end arc-wrappers) */
 /* (end archives-1221) */
 const vg_plugin *const vg_plugins[] = {
     &vg_plugin_afs,
@@ -437,6 +449,18 @@ const vg_plugin *const vg_plugins[] = {
     /* arc-leftovers */
     &vg_plugin_gcm2,
     /* (end arc-leftovers) */
+    /* arc-wrappers */
+    &vg_plugin_fr3,
+    &vg_plugin_fr32,
+    &vg_plugin_yay0,
+    &vg_plugin_iostore,
+    &vg_plugin_dwarfs,
+    &vg_plugin_lz4f,
+    &vg_plugin_casc,
+    &vg_plugin_lzip,
+    &vg_plugin_xar,
+    &vg_plugin_wim,
+    /* (end arc-wrappers) */
     /* (end archives-1221) */
     NULL
 };

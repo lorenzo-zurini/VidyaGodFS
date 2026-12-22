@@ -85,7 +85,7 @@ endif()
 # ZSTD and ZSTDDICT make Tears of the Kingdom's frames again with level-19 encoders adapted from zstd 1.4.5, 1.3.7 and 1.5.7
 # (src/plugins/zstd145/zs145.c and the others: one file each, BSD, their notice kept): compiled as libzstd is, without
 # the plugins' warnings
-set_source_files_properties(src/plugins/zstd145/zs145.c src/plugins/zstd137/zs137.c src/plugins/zstd157/zs157.c src/plugins/zstd152/zs152.c PROPERTIES COMPILE_OPTIONS "-w")
+set_source_files_properties(src/plugins/zstd145/zs145.c src/plugins/zstd137/zs137.c src/plugins/zstd157/zs157.c src/plugins/zstd152/zs152.c src/plugins/zstd150/zs150.c PROPERTIES COMPILE_OPTIONS "-w")
 # FLAC (flacx*.c: frames decoded, and libFLAC 1.5.0's encoder decisions for the FLAC family, adapted from libFLAC (BSD)
 # and Arm's optimized-routines (MIT)): its float sums are the reference build's only when no multiply and add are fused
 # behind its back (it writes the fused ones as fma()): never contract, never fast-math, at any optimisation level
@@ -219,8 +219,12 @@ if(VGFS_BUILD_TESTS)
         add_executable(vgfs_ptest_${N} ${T})
         set_target_properties(vgfs_ptest_${N} PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON)
         target_include_directories(vgfs_ptest_${N} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/test/plugins)
-        if(N STREQUAL "zstd" OR N STREQUAL "vgdelta")   # zstd: test frames of other settings (and a dictionary); vgdelta: .vgdelta files written by hand
+        if(N STREQUAL "zstd" OR N STREQUAL "vgdelta" OR N STREQUAL "fr3" OR N STREQUAL "dwarfs")   # zstd: test frames of other settings (and a dictionary); vgdelta: .vgdelta files written by hand; fr3, dwarfs (arc-wrappers): OpenGOAL-style level-1 frames, DwarFS sections
             target_link_libraries(vgfs_ptest_${N} PRIVATE PkgConfig::LIBZSTD)
+        endif()
+        if(N STREQUAL "lz4f")   # (arc-wrappers) it makes .lz4 frames with the system's liblz4
+            pkg_check_modules(TEST_LZ4 REQUIRED IMPORTED_TARGET liblz4)
+            target_link_libraries(vgfs_ptest_${N} PRIVATE PkgConfig::TEST_LZ4)
         endif()
         if(N STREQUAL "xz")   # it makes .xz files with the system's liblzma
             target_link_libraries(vgfs_ptest_${N} PRIVATE PkgConfig::TEST_LZMA)
