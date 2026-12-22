@@ -16958,9 +16958,10 @@ TEST(arc_audit_plain_audit_plugins_through_the_host) {
 // test/plugins/test_ampvtc.c, test_wholefile.c, test_unityclip.c, ...). AMPVTC 1: an Amplify Texture cache (a GUID, an
 // index, one page record of four JPEG files and four zlib planes) lists every part as a range of the container. Ruling 1,
 // a header around whole files: NWNBMU 1, BOF4BGM 1, I76GPW 1, RSDOGG 1, UNITYCLIP 1, UESOUND 1, ARXTEA 1, MP2AGSC 1 and
-// SHIMSDB 1 each list their inner files. Ruling 2: UNITYRESS 1 lists a .resS by its serialized file (side 1). Ruling 3:
+// SHIMSDB 1 each list their inner files. Ruling 2: UNITYRESS 1 lists a .resS by its serialized file (side 1), JAWAVE 1 a JAudio .aw by its wave system. Ruling 3:
 // P3DPNG 1 lists a Pure3D file's PNG. ZLIBWRAP 2: a "CWS" file whose zlib stream ends in a sync flush, made again bit for
-// bit by CodedSource (PEAPPEND 3 is covered by test/plugins/test_peappend.c's synthetic resource program).
+// bit by CodedSource PEAPPEND 3: a stub's
+// named RCDATA program listed at its resource's size (version 2: to the section's end).
 // ==========================================================================
 TEST(arc_rulings_whole_files_listed_through_the_host) {
     std::string Err;
@@ -17127,6 +17128,72 @@ TEST(arc_rulings_whole_files_listed_through_the_host) {
             const plugins::Member *B = NxFind(Ms, "000000001000.bin");
             CHECK(B && B->where == VG_IN_CONTAINER && B->extents.size() == 1 && B->extents[0].at == 1000 && B->size == 2000);
         }
+    }
+    // JAWAVE 1: a 320-byte .aw, its wave system (side 1): "WSYS", a WINF of one group of two waves (at 0 and 96)
+    {
+        auto B32 = [](std::vector<uint8_t> &B, size_t At, uint32_t V) { for (int I = 0; I < 4; ++I) B[At + size_t(I)] = uint8_t(V >> (24 - 8 * I)); };
+        std::vector<uint8_t> Aw(320, 0x5A), Ws(1024, 0);
+        Ws[0] = 'W'; Ws[1] = 'S'; Ws[2] = 'Y'; Ws[3] = 'S'; B32(Ws, 4, 1024); B32(Ws, 16, 0x20);
+        Ws[0x20] = 'W'; Ws[0x21] = 'I'; Ws[0x22] = 'N'; Ws[0x23] = 'F'; B32(Ws, 0x24, 1); B32(Ws, 0x28, 0x40);
+        B32(Ws, 0x40 + 0x70, 2); B32(Ws, 0x40 + 0x74, 0x100); B32(Ws, 0x40 + 0x78, 0x120);
+        B32(Ws, 0x108, 0); B32(Ws, 0x10C, 90); Ws[0x121] = 3; B32(Ws, 0x128, 96); B32(Ws, 0x12C, 200);
+        const vg_plugin *P = plugins::Find("JAWAVE", 1);
+        CHECK(P != nullptr && P->nsides == 1);
+        if (P) {
+            std::vector<plugins::Member> Ms;
+            MemByteSource Src(Aw);
+            CHECK(plugins::List(*P, Src, Ms, Err, { std::make_shared<MemByteSource>(Ws) }) && Ms.size() == 2);
+            const plugins::Member *B = NxFind(Ms, "0001.pcm16");
+            CHECK(B && B->where == VG_IN_CONTAINER && B->extents.size() == 1 && B->extents[0].at == 96 && B->size == 200);
+        }
+    }
+    // PEAPPEND 3: a stub whose .rsrc holds one RCDATA resource "HELPER" (an inner program of 0x600 bytes, its size field
+    // saying so) followed by more resource bytes: version 3 lists it at its size by name, version 2 to the section's end
+    {
+        auto Pe = [&](std::vector<uint8_t> &B, int NSec, size_t SecN) {
+            const size_t Raw = (SecN + 0x1ff) & ~size_t(0x1ff);
+            B.assign(64, 0); B[0] = 'M'; B[1] = 'Z'; B[60] = 64;
+            B.insert(B.end(), { 'P', 'E', 0, 0, 0x4c, 0x01 }); B.push_back(uint8_t(NSec)); B.push_back(0);
+            B.resize(B.size() + 12, 0); B.push_back(224); B.push_back(0); B.push_back(0x02); B.push_back(0x01);
+            B.push_back(0x0b); B.push_back(0x01); B.resize(B.size() + 90, 0); W32(B, 16); B.resize(B.size() + 128, 0);
+            for (int I = 0; I < NSec; ++I) {
+                B.insert(B.end(), { '.', 's', 'e', 'c', uint8_t('0' + I), 0, 0, 0 });
+                W32(B, uint32_t(SecN)); W32(B, 0x1000u * uint32_t(I + 1)); W32(B, uint32_t(Raw)); W32(B, uint32_t(0x400 + Raw * size_t(I)));
+                B.resize(B.size() + 16, 0);
+            }
+            B.resize(0x400, 0);
+            B.resize(0x400 + Raw * size_t(NSec), 0x77);
+        };
+        std::vector<uint8_t> In;
+        Pe(In, 1, 0x200);                               // (0x600 bytes: its section ends at its end)
+        std::vector<uint8_t> A;
+        Pe(A, 1, 0x100);                                // (.text; then .rsrc appended by hand below)
+        A[70] = 2;                                      // two sections
+        const size_t Dir2 = 64 + 24 + 96 + 2 * 8;       // the resource directory entry
+        const uint32_t RsVa = 0x2000, Dat = 0x80, RsN = uint32_t((Dat + In.size() + 0x100 + 0x1ff) & ~size_t(0x1ff));
+        for (int I = 0; I < 4; ++I) { A[Dir2 + size_t(I)] = uint8_t(RsVa >> (8 * I)); A[Dir2 + 4 + size_t(I)] = uint8_t(0x80 >> (8 * I)); }
+        const size_t Sh = 64 + 24 + 224 + 40;          // the second section header
+        const std::vector<uint8_t> Rs = { '.', 'r', 's', 'r', 'c', 0, 0, 0 };
+        std::copy(Rs.begin(), Rs.end(), A.begin() + Sh);
+        auto Put32 = [&](size_t At, uint32_t V) { for (int I = 0; I < 4; ++I) A[At + size_t(I)] = uint8_t(V >> (8 * I)); };
+        Put32(Sh + 8, RsN); Put32(Sh + 12, RsVa); Put32(Sh + 16, RsN); Put32(Sh + 20, uint32_t(A.size()));
+        const size_t R0 = A.size();
+        A.resize(R0 + RsN, 0);
+        auto Dir = [&](size_t At, uint16_t Named, uint16_t Ids, uint32_t Name, uint32_t Off) {
+            A[At + 12] = uint8_t(Named); A[At + 14] = uint8_t(Ids); Put32(At + 16, Name); Put32(At + 20, Off);
+        };
+        Dir(R0, 0, 1, 10, 0x80000018u);
+        Dir(R0 + 0x18, 1, 0, 0x80000058u, 0x80000030u);
+        Dir(R0 + 0x30, 0, 1, 1033, 0x48);
+        Put32(R0 + 0x48, RsVa + Dat); Put32(R0 + 0x4c, uint32_t(In.size()));
+        const std::string Nm = "HELPER";
+        A[R0 + 0x58] = uint8_t(Nm.size());
+        for (size_t I = 0; I < Nm.size(); ++I) A[R0 + 0x5a + 2 * I] = uint8_t(Nm[I]);
+        std::copy(In.begin(), In.end(), A.begin() + long(R0 + Dat));
+        std::vector<plugins::Member> M3, M2;
+        CHECK(ListOf("PEAPPEND", 3, A, M3) && M3.size() == 2 && NxFind(M3, "HELPER.exe") && NxFind(M3, "HELPER.exe")->size == In.size()
+              && NxFind(M3, "HELPER.exe")->extents[0].at == R0 + Dat && NxFind(M3, "stub.exe") && NxFind(M3, "stub.exe")->size == R0 + Dat);
+        CHECK(ListOf("PEAPPEND", 2, A, M2) && NxFind(M2, "program.exe") && NxFind(M2, "program.exe")->size == RsN - Dat);
     }
     // P3DPNG 1: a Pure3D file, an image chunk named "a" holding an image data chunk with a PNG
     {
