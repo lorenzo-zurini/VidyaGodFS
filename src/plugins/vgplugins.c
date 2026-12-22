@@ -252,6 +252,9 @@ extern const vg_plugin vg_plugin_jj2;
 extern const vg_plugin vg_plugin_opck;
 extern const vg_plugin vg_plugin_nwn2trn;
 /* (end arc-classic) */
+/* arc-classic-b */
+extern const vg_plugin vg_plugin_mw4vbd2;
+/* (end arc-classic-b) */
 /* (end archives-1221) */
 const vg_plugin *const vg_plugins[] = {
     &vg_plugin_afs,
@@ -497,6 +500,9 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_opck,
     &vg_plugin_nwn2trn,
     /* (end arc-classic) */
+    /* arc-classic-b */
+    &vg_plugin_mw4vbd2,
+    /* (end arc-classic-b) */
     /* (end archives-1221) */
     NULL
 };

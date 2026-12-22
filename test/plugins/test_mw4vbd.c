@@ -7,9 +7,15 @@
  * crashes it.
  *
  *   vgfs_ptest_mw4vbd                the synthetic tests
- *   vgfs_ptest_mw4vbd FILE…          real resource files: listed
+ *   vgfs_ptest_mw4vbd FILE…          real resource files: listed (version 1)
+ *   vgfs_ptest_mw4vbd -2 FILE…       real resource files: decoded and made again bit for bit (version 2)
+ *
+ * Version 2: the same layout with files compressed by the game's LZW (mw4lzw.h, 60,000 bytes of text filling the
+ * dictionary several times, and noise) and 3 bytes after each stream: every file decoded under its own path, made
+ * again exactly; a stream with a damaged end kept RAW.
  */
 #include "pxseg.h"
+#include "mw4lzw.h"
 
 static void w8(ptest_buf *b, unsigned v) { unsigned char c = (unsigned char)v; ptest_buf_write(b, &c, 1); }
 static void w16(ptest_buf *b, unsigned v) { w8(b, v & 255); w8(b, (v >> 8) & 255); }
@@ -40,8 +46,54 @@ static ptest_buf make_vbd(const vf *f, int n, int bad)
     return b;
 }
 
+/* version 2: files compressed with the game's LZW (and 3 bytes after each stream) decoded */
+static void version2(void)
+{
+    P = vg_plugin_find("MW4VBD", 2);
+    XMAGIC = "VGMW4VB2";
+    CHECK(P != NULL && P->decode != NULL);
+    if (!P) return;
+    unsigned char text[60000], noise[3000], *z1 = malloc(70000), *z2 = malloc(5000);
+    for (int i = 0; i < 60000; ++i) text[i] = (unsigned char)("missions\\factory\\factory.lights dropzone nav "[(i * 7 + i / 333) % 46]);
+    uint64_t s = 99;
+    for (int i = 0; i < 3000; ++i) { s ^= s << 13; s ^= s >> 7; s ^= s << 17; noise[i] = (unsigned char)s; }
+    /* (60,000 bytes of text fill the 4,096-entry dictionary several times: the clears) */
+    size_t n1 = mw4lzw_encode(text, 60000, z1, 70000), n2 = mw4lzw_encode(noise, 3000, z2, 5000);
+    CHECK(n1 < 30000 && n2 > 3000 && n2 < 5000);
+    memcpy(z1 + n1, "\0--", 3); n1 += 3;
+    memcpy(z2 + n2, "\0\0\0", 3); n2 += 3;
+    unsigned char back[60000];
+    size_t used;
+    CHECK(mw4lzw_decode(z1, n1, back, 60000, &used) == 0 && used == n1 - 3 && memcmp(back, text, 60000) == 0);
+    const vf files[4] = { { "resource\\missions\\factory.mw4", text, 25, 25 }, { "missions\\factory\\factory.lights", z1, n1, 60000 },
+                          { "audio\\noise.bin", z2, n2, 3000 }, { "missions\\factory\\empty.txt", text, 0, 0 } };
+    ptest_buf cont, rec;
+    listing l;
+    char err[256];
+    ptest_buf x = make_vbd(files, 4, 0);
+    CHECK(do_list(x.p, x.n, NULL, &l, err) == VG_OK && l.order_ok && l.parents_ok);
+    CHECK(round_trip("mw4vbd2", x.p, x.n, NULL, &cont, &rec, 150));
+    CHECK(member_is(&l, &cont, "missions/factory/factory.lights", text, 60000));
+    CHECK(member_is(&l, &cont, "audio/noise.bin", noise, 3000));
+    CHECK(member_is(&l, &cont, "resource/missions/factory.mw4", text, 25));
+    CHECK(find_member(&l, "missions/factory/factory.lights.vbdz") == NULL);
+    xs_stats st = xrec_stats(&rec);
+    CHECK(st.coded == 2 && st.stored == 1 && st.raw == 0);
+    CHECK(rec.n < 400);
+    xdamaged_records(x.p, x.n, &cont, &rec, NULL);
+    fuzz(x.p, x.n, NULL, 100);
+    free_listing(&l); free(cont.p); free(rec.p);
+    /* a stream with its end code damaged: RAW, still made again */
+    const uint32_t base = (uint32_t)x.p[12] | (uint32_t)x.p[13] << 8 | (uint32_t)x.p[14] << 16 | (uint32_t)x.p[15] << 24;
+    x.p[base + 25 + n1 - 4] ^= 0x55;   /* (the stream's last byte: its end code) */
+    CHECK(round_trip("mw4vbd2-damaged", x.p, x.n, NULL, &cont, &rec, 30));
+    CHECK(xrec_stats(&rec).raw == 1);
+    free(cont.p); free(rec.p); free(x.p); free(z1); free(z2);
+}
+
 int main(int argc, char **argv)
 {
+    if (argc > 2 && !strcmp(argv[1], "-2")) { P = vg_plugin_find("MW4VBD", 2); XMAGIC = "VGMW4VB2"; xreal_files(argc - 1, argv + 1); return PTEST_DONE(); }
     P = vg_plugin_find("MW4VBD", 1);
     CHECK(P != NULL && P->decode == NULL);
     if (!P) return PTEST_DONE();
@@ -80,5 +132,6 @@ int main(int argc, char **argv)
         CHECK(do_list(x.p, x.n, NULL, &l, err) == VG_ERR && strstr(err, why[bad]));
         free_listing(&l); free(x.p);
     }
+    version2();
     return PTEST_DONE();
 }
