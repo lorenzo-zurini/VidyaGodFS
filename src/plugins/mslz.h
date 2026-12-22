@@ -62,6 +62,14 @@ int mslz_fixes(mslz *w, int fmt, const unsigned char *src, size_t n, const unsig
 size_t mslz_encode(mslz *w, int fmt, const unsigned char *dec, size_t dn, const unsigned char *fix, size_t nfix,
                    unsigned char *out, size_t cap);
 
+/* The same with some positions held out (lit: dn bytes, or NULL; nonzero = that byte): the predictor writes each of them
+ * as a literal and keeps them out of its dictionary (no string starts at one, no match runs through one). The Help
+ * compiler wrote each |TOPIC record's first 20 bytes and a topic header's 28 that way: it filled them in afterwards. */
+int mslz_fixes_lit(mslz *w, int fmt, const unsigned char *src, size_t n, const unsigned char *dec, const unsigned char *lit,
+                   size_t dn, unsigned char **fix, size_t *nfix, size_t *used);
+size_t mslz_encode_lit(mslz *w, int fmt, const unsigned char *dec, const unsigned char *lit, size_t dn, const unsigned char *fix,
+                       size_t nfix, unsigned char *out, size_t cap);
+
 #ifdef __cplusplus
 }
 #endif

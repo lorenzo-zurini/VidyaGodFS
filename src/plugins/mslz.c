@@ -11,13 +11,14 @@
 #define NIL N
 
 struct mslz {
-    unsigned char tb[N + FMAX - 1];   /* the ring, its first F - 1 places mirrored past its end */
+    uint16_t tb[N + FMAX - 1];        /* the ring, its first F - 1 places mirrored past its end; a byte kept out of the
+                                         dictionary (lit) is 256 + its position mod 32768: it equals nothing */
     int lson[N + 1], rson[N + 257], dad[N + 1];
     int mpos, mlen;
     /* the predictor's walk */
     int F, r, s, len;
-    const unsigned char *dec;
-    size_t dn, src;
+    const unsigned char *dec, *lit;
+    size_t dn, src, cur;          /* cur: the position the predictor is at */
 };
 
 mslz *mslz_new(void) { return calloc(1, sizeof(mslz)); }
@@ -26,7 +27,8 @@ void mslz_free(mslz *w) { free(w); }
 static void ins(mslz *t, int r)
 {
     int i, p, cmp = 1;
-    const unsigned char *key = &t->tb[r];
+    const uint16_t *key = &t->tb[r];
+    if (key[0] > 255) { t->mlen = 0; return; }   /* (a byte kept out of the dictionary starts no string) */
     p = N + 1 + key[0];
     t->rson[r] = t->lson[r] = NIL;
     t->mlen = 0;
@@ -81,19 +83,23 @@ static void del(mslz *t, int p)
 }
 
 /* the predictor at the stream's first position (0: nothing to code) */
-static int pred_init(mslz *t, int fmt, const unsigned char *dec, size_t dn)
+static uint16_t sym(const mslz *t, size_t i) { return t->lit && t->lit[i] ? (uint16_t)(256 + (i & 0x7FFF)) : t->dec[i]; }
+
+static int pred_init(mslz *t, int fmt, const unsigned char *dec, const unsigned char *lit, size_t dn)
 {
     t->F = fmt == MSLZ_SZDD ? 16 : 18;
     for (int i = N + 1; i <= N + 256; i++) t->rson[i] = NIL;
     for (int i = 0; i < N; i++) t->dad[i] = NIL;
     memset(t->tb, 0, sizeof t->tb);   /* as LZSS.C's static buffer: zeros, then the fill before the start */
-    if (fmt == MSLZ_SZDD) memset(t->tb, ' ', N - (size_t)t->F);
+    if (fmt == MSLZ_SZDD) for (int i = 0; i < N - t->F; i++) t->tb[i] = ' ';
     t->dec = dec;
+    t->lit = lit;
     t->dn = dn;
     t->src = 0;
+    t->cur = 0;
     t->s = 0;
     t->r = N - t->F;
-    for (t->len = 0; t->len < t->F && t->src < dn; t->len++) t->tb[t->r + t->len] = dec[t->src++];
+    for (t->len = 0; t->len < t->F && t->src < dn; t->len++) t->tb[t->r + t->len] = sym(t, t->src++);
     if (t->len == 0) return 0;
     if (fmt == MSLZ_SZDD)   /* LZSS.C: the F strings of spaces before the start (a match may reach them) */
         for (int i = 1; i <= t->F; i++) ins(t, t->r - i);
@@ -105,8 +111,9 @@ static int pred_init(mslz *t, int fmt, const unsigned char *dec, size_t dn)
 static void pred_step(mslz *t)
 {
     del(t, t->s);
+    t->cur++;
     if (t->src < t->dn) {
-        unsigned char c = t->dec[t->src++];
+        uint16_t c = sym(t, t->src++);
         t->tb[t->s] = c;
         if (t->s < t->F - 1) t->tb[t->s + N] = c;
         t->s = (t->s + 1) & (N - 1);
@@ -123,7 +130,7 @@ static void pred_step(mslz *t)
 static unsigned pred_item(const mslz *t, int fmt)
 {
     int ml = t->mlen > t->len ? t->len : t->mlen;
-    if (ml <= 2) return 0;
+    if (ml <= 2 || (t->lit && t->lit[t->cur])) return 0;
     if (fmt == MSLZ_SZDD)
         return 1 + (((unsigned)t->mpos & 0xFF) | ((((unsigned)t->mpos >> 4) & 0xF0) | (unsigned)(ml - 3)) << 8);
     unsigned dist = (unsigned)(t->r - t->mpos) & (N - 1);
@@ -241,8 +248,8 @@ static int vget(const unsigned char *p, size_t n, size_t *i, uint64_t *v)
     return -1;
 }
 
-int mslz_fixes(mslz *w, int fmt, const unsigned char *src, size_t n, const unsigned char *dec, size_t dn, unsigned char **fix,
-               size_t *nfix, size_t *used)
+int mslz_fixes_lit(mslz *w, int fmt, const unsigned char *src, size_t n, const unsigned char *dec, const unsigned char *lit,
+                   size_t dn, unsigned char **fix, size_t *nfix, size_t *used)
 {
     *fix = NULL;
     *nfix = 0;
@@ -259,7 +266,7 @@ int mslz_fixes(mslz *w, int fmt, const unsigned char *src, size_t n, const unsig
     int oom = 0;
     uint64_t gap = 0;
     unsigned lastflag = 0, myflag = 0;
-    if (dn && pred_init(w, fmt, dec, dn)) {
+    if (dn && pred_init(w, fmt, dec, lit, dn)) {
         size_t p = 0, k = 0;
         unsigned flags = 0;
         int bit = 8;
@@ -323,8 +330,8 @@ int mslz_fixes(mslz *w, int fmt, const unsigned char *src, size_t n, const unsig
     return 0;
 }
 
-size_t mslz_encode(mslz *w, int fmt, const unsigned char *dec, size_t dn, const unsigned char *fix, size_t nfix,
-                   unsigned char *out, size_t cap)
+size_t mslz_encode_lit(mslz *w, int fmt, const unsigned char *dec, const unsigned char *lit, size_t dn, const unsigned char *fix,
+                       size_t nfix, unsigned char *out, size_t cap)
 {
     static const unsigned char none[2] = { 0, 0 };
     if (!fix) { fix = none; nfix = 2; }
@@ -340,7 +347,7 @@ size_t mslz_encode(mslz *w, int fmt, const unsigned char *dec, size_t dn, const 
     int bit = 8;
     unsigned char grp[17];
     size_t gn = 0;
-    if (dn && pred_init(w, fmt, dec, dn)) {
+    if (dn && pred_init(w, fmt, dec, lit, dn)) {
         size_t k = 0;
         while (k < dn) {
             if (bit == 8) {
@@ -383,4 +390,16 @@ size_t mslz_encode(mslz *w, int fmt, const unsigned char *dec, size_t dn, const 
         o += gn;
     } else if (endx) return SIZE_MAX;
     return o;
+}
+
+int mslz_fixes(mslz *w, int fmt, const unsigned char *src, size_t n, const unsigned char *dec, size_t dn, unsigned char **fix,
+               size_t *nfix, size_t *used)
+{
+    return mslz_fixes_lit(w, fmt, src, n, dec, NULL, dn, fix, nfix, used);
+}
+
+size_t mslz_encode(mslz *w, int fmt, const unsigned char *dec, size_t dn, const unsigned char *fix, size_t nfix,
+                   unsigned char *out, size_t cap)
+{
+    return mslz_encode_lit(w, fmt, dec, NULL, dn, fix, nfix, out, cap);
 }

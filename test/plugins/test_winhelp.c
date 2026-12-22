@@ -82,34 +82,54 @@ static ptest_buf sys_file(unsigned minor, unsigned flags)
 
 /* |TOPIC of the decoded text t[0, n) in blocks of bs bytes (each block's stream padded with zeros to the block's end
  * but the last); *dec: what each block decodes to, headers included, back to back (the member) */
+/* |TOPIC: TOPICLINK records (a 21-byte head: the record's size, the second data's size, the previous and the next
+ * record's places, the first data's size, the type; every fifth a topic header, type 2, with its 28-byte TOPICHEADER)
+ * around the text t[0, n), cut into blocks of CH decoded bytes; each block's stream is the predictor's with the heads
+ * (and topic headers) held out, as the Help compiler wrote them, then zeros to the block's end but the last. *dec: what
+ * each block decodes to, headers included, back to back (the member). */
+#define CH 3000u
 static ptest_buf topic(const unsigned char *t, size_t n, unsigned bs, ptest_buf *dec, int break_block)
 {
-    ptest_buf o = { 0 };
+    ptest_buf o = { 0 }, g = { 0 }, lit = { 0 };
     memset(dec, 0, sizeof *dec);
+    /* the records back to back, and which bytes are held out */
+    size_t at = 0, prev = 0xFFFFFFFFu;
+    for (int k = 0; at < n; ++k) {
+        size_t take = 40 + (size_t)(rnd() % 400), d1 = k % 5 == 0 ? 21 + 28 : 21 + 8;
+        if (take > n - at) take = n - at;
+        size_t me = g.n, size = d1 + take;
+        uint32_t pos_me = (uint32_t)((me / CH) << 14 | (12 + me % CH));
+        uint32_t nxt = at + take < n ? (uint32_t)(((me + size) / CH) << 14 | (12 + (me + size) % CH)) : 0xFFFFFFFFu;
+        w32(&g, (uint32_t)size); w32(&g, (uint32_t)take); w32(&g, (uint32_t)prev); w32(&g, nxt); w32(&g, (uint32_t)d1);
+        w8(&g, k % 5 == 0 ? 2 : 0x20);
+        for (size_t i = 21; i < d1; ++i) w8(&g, (unsigned)(rnd() & 0xFF));
+        wbytes(&g, t + at, take);
+        for (size_t i = 0; i < size; ++i) w8(&lit, i < 20 || (k % 5 == 0 && i >= 21 && i < d1));
+        prev = pos_me;
+        at += take;
+    }
     mslz *w = mslz_new();
     unsigned char *s = malloc(70000), *d = malloc(70000);
-    size_t at = 0;
-    for (int blk = 0; at < n; ++blk) {
-        /* as much text as fits in the block */
-        size_t take = n - at, m;
-        for (;;) {
-            m = mslz_encode(w, MSLZ_HELP, t + at, take, NULL, 0, s, 70000);
-            if (m <= bs - 12) break;
-            take = take * 9 / 10;
-        }
+    size_t nb = (g.n + CH - 1) / CH;
+    for (size_t blk = 0; blk < nb; ++blk) {
+        size_t from = blk * CH, cn = g.n - from < CH ? g.n - from : CH;
+        /* the first record that begins in the block */
+        uint32_t first = 0xFFFFFFFFu;
+        for (size_t r = 0; r < g.n;) { if (r >= from && r < from + cn) { first = (uint32_t)(blk << 14 | (12 + r - from)); break; } r += g32(g.p + r); }
         unsigned char h[12];
-        p32(h, (uint32_t)(blk * 16384)); p32(h + 4, (uint32_t)(blk * 16384 + 12)); p32(h + 8, 0);
+        p32(h, 0); p32(h + 4, first); p32(h + 8, 0);
         wbytes(&o, h, 12);
         wbytes(dec, h, 12);
+        size_t m = mslz_encode_lit(w, MSLZ_HELP, g.p + from, lit.p + from, cn, NULL, 0, s, 70000);
+        CHECK(m <= bs - 12);
         size_t sn = m;
-        at += take;
-        if (at < n) { memset(s + m, 0, bs - 12 - m); sn = bs - 12; }   /* padding: zeros (eight literal zeros a byte) */
-        if (blk == break_block) { s[0] |= 1; s[1] = 0x40; s[2] = 0x00; }   /* a match reaching before the start */
+        if (blk + 1 < nb) { memset(s + m, 0, bs - 12 - m); sn = bs - 12; }   /* padding: zeros (eight literal zeros a byte) */
+        if ((int)blk == break_block) { s[0] |= 1; s[1] = 0x40; s[2] = 0x00; }   /* a match reaching before the start */
         wbytes(&o, s, sn);
         size_t dn = 0;
         if (mslz_decode_all(MSLZ_HELP, s, sn, d, 70000, &dn) != SIZE_MAX) wbytes(dec, d, dn);
     }
-    free(s); free(d);
+    free(s); free(d); free(g.p); free(lit.p);
     mslz_free(w);
     return o;
 }
@@ -169,8 +189,8 @@ static void case_v4(unsigned bs, int two_level, int break_block)
     member_is(&l, &c, "|bm0", &f[4].data);
     member_is(&l, &c, "|bm1", &f[5].data);
     /* the predictor's own streams: no fixes but the padding's (a run each): the record is the freed blocks, the
-     * directory and the headers, and a few bytes a stream */
-    if (break_block < 0) CHECK(rec.n < 1790 + 38 + (two_level ? 3 : 1) * 1024 + 400);
+     * directory and the headers, and a few bytes a block (its segments, its padding's run) */
+    if (break_block < 0) CHECK(rec.n < 1790 + 38 + (two_level ? 3 : 1) * 1024 + 400 + 30 * (f[2].data.n / bs + 1));
     free_listing(&l);
     free(c.p); free(rec.p);
     if (!two_level && bs == 4096 && break_block < 0) {

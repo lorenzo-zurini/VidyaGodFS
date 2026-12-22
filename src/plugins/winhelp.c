@@ -26,8 +26,8 @@
  * RECORD LAYOUT WINHELP/1 (segrec.h: blobs, table, head, trailer magic "VGWHLP01"; no head). Segments in the container's
  * order: SR_RAW (the file header, every FILEHEADER, the directory whole, unused space, free blocks, a byte after a
  * block's last item); SR_STORED (an internal file's bytes, a |TOPIC block's header, |Phrases' header and offsets);
- * K_HELP (3): an LZ77 stream made again by mslz_encode from its decoded bytes and its fixes (the segment's record bytes:
- * mslz.h; the help compiler's parse is not LZSS.C's, so most streams carry some), arg 0; SR_KEEP: a stream whose fixes
+ * K_HELP (3): an LZ77 stream made again by mslz_encode_lit from its decoded bytes and its fixes (the segment's record
+ * bytes: mslz.h), its arg where a |TOPIC block's held-out bytes are (below; 0 for |Phrases: none); SR_KEEP: a stream whose fixes
  * would be no smaller than it, kept. A |TOPIC with a block that does not decode (a cut item, a match before the start)
  * is kept whole as SR_STORED, its member the bytes as they are.
  *
@@ -45,7 +45,7 @@
 enum { K_HELP = SR_CODED };
 enum { P_RAW = 0, P_STORED = 1, P_HELP = 2 };
 
-typedef struct wpiece { uint64_t at, n, dn; uint32_t kind; } wpiece;   /* dn: content bytes (STORED n, HELP decoded) */
+typedef struct wpiece { uint64_t at, n, dn; uint32_t kind, arg; } wpiece;   /* dn: content bytes (STORED n, HELP decoded); arg: K_HELP's */
 typedef struct wfile { uint64_t at, reserved, used; size_t name_at, name_n; } wfile;
 typedef struct wparse {
     wpiece *p;
@@ -67,7 +67,7 @@ static void wp_free(wparse *P)
     memset(P, 0, sizeof *P);
 }
 
-static void piece(wparse *P, uint64_t at, uint64_t n, uint64_t dn, uint32_t kind)
+static void piece_a(wparse *P, uint64_t at, uint64_t n, uint64_t dn, uint32_t kind, uint32_t arg)
 {
     if (!n || P->oom) return;
     if (P->np == P->capp) {
@@ -77,8 +77,10 @@ static void piece(wparse *P, uint64_t at, uint64_t n, uint64_t dn, uint32_t kind
         P->p = q;
         P->capp = c;
     }
-    P->p[P->np++] = (wpiece){ at, n, dn, kind };
+    P->p[P->np++] = (wpiece){ at, n, dn, kind, arg };
 }
+
+static void piece(wparse *P, uint64_t at, uint64_t n, uint64_t dn, uint32_t kind) { piece_a(P, at, n, dn, kind, 0); }
 
 static int by_at(const void *a, const void *b)
 {
@@ -157,23 +159,103 @@ static const wfile *find_file(const wparse *P, const char *name)
     return NULL;
 }
 
+/* ---- the Help compiler's held-out bytes ----------------------------------------------------------------------------
+ * It wrote each |TOPIC record's TOPICLINK head (its first 20 bytes: the record's size, the second data's size, the
+ * previous and the next record, the first data's size) and a topic header record's (type 2) TOPICHEADER (the rest of
+ * its first data: the browse sequence, the topic number, the scroll regions, the next topic) as literals, kept out of
+ * its dictionary: it filled them in afterwards. A block's arg says where they are: bits 0-6 the held-out bytes at the
+ * block's start (a record begun in an earlier block), bits 7 and up 1 + the place of the first record that begins in
+ * the block (0: none); from there the records follow one another by their sizes. Only the record bytes depend on it:
+ * a wrong guess costs fixes, never exactness. */
+#define ARG_PREFIX_MAX 127u
+#define TOPIC_DEC_MAX (256u << 20)
+
+static void help_mask(const unsigned char *dec, size_t dn, uint32_t arg, unsigned char *lit)
+{
+    memset(lit, 0, dn);
+    size_t pre = arg & ARG_PREFIX_MAX;
+    for (size_t i = 0; i < pre && i < dn; ++i) lit[i] = 1;
+    if (!(arg >> 7)) return;
+    size_t r = (arg >> 7) - 1;
+    for (unsigned guard = 0; r < dn && guard < 1u << 20; ++guard) {
+        for (size_t i = r; i < r + 20 && i < dn; ++i) lit[i] = 1;
+        if (r + 21 > dn) break;
+        uint32_t bs = le32(dec + r), dl1 = le32(dec + r + 16);
+        if (dec[r + 20] == 2 && dl1 > 21 && dl1 < 0x10000)
+            for (size_t i = r + 21; i < r + dl1 && i < dn; ++i) lit[i] = 1;
+        if (bs < 21 || bs > dn) break;
+        r += bs;
+    }
+}
+
 /* |TOPIC's blocks as pieces (0), or 1 when one does not decode (the caller keeps the file as it is); -1 out of memory */
 static int topic_pieces(const vg_reader *c, wparse *P, uint64_t at, uint64_t used, unsigned bsize)
 {
-    unsigned char *blk = malloc(bsize), *out = malloc((size_t)bsize * HELP_RATIO);
-    if (!blk || !out) { free(blk); free(out); return -1; }
-    size_t np0 = P->np;
+    size_t nb = (size_t)((used + bsize - 1) / bsize);
+    unsigned char *blk = malloc(bsize), **dec = calloc(nb ? nb : 1, sizeof *dec), *gl = NULL;
+    size_t *dn = calloc(nb ? nb : 1, sizeof *dn), *u = calloc(nb ? nb : 1, sizeof *u), *base = calloc(nb + 1, sizeof *base);
+    uint32_t *first = calloc(nb ? nb : 1, sizeof *first);
     int rc = 0;
-    for (uint64_t o = 0; o < used && !rc; o += bsize) {
-        size_t n = used - o < bsize ? (size_t)(used - o) : bsize, dn = 0;
+    if (!blk || !dec || !dn || !u || !base || !first) rc = -1;
+    uint64_t total = 0;
+    for (size_t b = 0; b < nb && !rc; ++b) {
+        uint64_t o = (uint64_t)b * bsize;
+        size_t n = used - o < bsize ? (size_t)(used - o) : bsize;
+        unsigned char *out = malloc((size_t)bsize * HELP_RATIO);
+        if (!out) { rc = -1; break; }
+        dec[b] = out;
         if (n <= 12 || sr_rd(c, at + o, blk, n) != VG_OK) { rc = 1; break; }
-        if (mslz_decode_all(MSLZ_HELP, blk + 12, n - 12, out, (size_t)bsize * HELP_RATIO, &dn) == SIZE_MAX) { rc = 1; break; }
-        size_t u = mslz_decode(MSLZ_HELP, blk + 12, n - 12, out, dn);   /* (stops before a last flag byte with no item) */
-        piece(P, at + o, 12, 12, P_STORED);
-        piece(P, at + o + 12, u, dn, P_HELP);
-        piece(P, at + o + 12 + u, n - 12 - u, 0, P_RAW);
+        first[b] = le32(blk + 4);
+        if (mslz_decode_all(MSLZ_HELP, blk + 12, n - 12, out, (size_t)bsize * HELP_RATIO, &dn[b]) == SIZE_MAX) { rc = 1; break; }
+        u[b] = mslz_decode(MSLZ_HELP, blk + 12, n - 12, out, dn[b]);   /* (stops before a last flag byte with no item) */
+        total += dn[b];
+        if (total > TOPIC_DEC_MAX) { rc = 1; break; }
     }
-    free(blk); free(out);
+    /* the held-out bytes: the records followed from block 0's first one by their next-record places (block << 14 |
+     * 12 + offset), each head possibly running on into the next block */
+    if (!rc) {
+        for (size_t b = 0; b < nb; ++b) base[b + 1] = base[b] + dn[b];
+        gl = calloc(base[nb] ? base[nb] : 1, 1);
+        if (!gl) rc = -1;
+    }
+    if (!rc && nb) {
+        uint32_t pos = first[0];
+        for (unsigned guard = 0; guard < (1u << 22); ++guard) {
+            size_t b = pos >> 14, x = (pos & 0x3FFF);
+            if (b >= nb || x < 12 || x - 12 >= dn[b]) break;
+            size_t g = base[b] + x - 12;   /* its place in the blocks' bytes back to back */
+            if (g + 21 > base[nb]) break;
+            unsigned char h[21];
+            for (int i = 0; i < 21; ++i) h[i] = 0;
+            for (size_t i = 0; i < 21; ++i) {
+                size_t q = g + i, bb = b;
+                while (bb < nb && q >= base[bb + 1]) ++bb;
+                h[i] = dec[bb][q - base[bb]];
+            }
+            for (size_t i = 0; i < 20; ++i) gl[g + i] = 1;
+            uint32_t dl1 = le32(h + 16), nxt = le32(h + 12);
+            if (h[20] == 2 && dl1 > 21 && dl1 < 0x10000)
+                for (size_t i = 21; i < dl1 && g + i < base[nb]; ++i) gl[g + i] = 1;
+            if (nxt == 0xFFFFFFFFu || nxt <= pos) break;
+            pos = nxt;
+        }
+    }
+    size_t np0 = P->np;
+    for (size_t b = 0; b < nb && !rc; ++b) {
+        uint64_t o = (uint64_t)b * bsize;
+        size_t n = used - o < bsize ? (size_t)(used - o) : bsize;
+        /* the arg: the held-out bytes at the start, the first record beginning in the block (its place by the walk) */
+        size_t pre = 0;
+        while (pre < dn[b] && pre < ARG_PREFIX_MAX && gl[base[b] + pre]) ++pre;
+        uint32_t arg = (uint32_t)pre;
+        uint32_t f = first[b];
+        if (f != 0xFFFFFFFFu && (f >> 14) == b && (f & 0x3FFF) >= 12 && (f & 0x3FFF) - 12 < dn[b]) arg |= ((f & 0x3FFF) - 12 + 1) << 7;
+        piece(P, at + o, 12, 12, P_STORED);
+        piece_a(P, at + o + 12, u[b], dn[b], P_HELP, arg);
+        piece(P, at + o + 12 + u[b], n - 12 - u[b], 0, P_RAW);
+    }
+    for (size_t b = 0; b < nb; ++b) free(dec ? dec[b] : NULL);
+    free(blk); free(dec); free(dn); free(u); free(base); free(first); free(gl);
     if (rc) P->np = np0;
     return P->oom ? -1 : rc;
 }
@@ -276,7 +358,7 @@ static int parse(const vg_reader *c, wparse *P, char *err, size_t errlen)
 
 static int g_check(const sr_seg *s, char *err, size_t errlen)
 {
-    if (s->kind != K_HELP || s->arg != 0) { sr_seterr(err, errlen, "winhelp: a segment's kind or arg is not WINHELP/1's"); return VG_ERR; }
+    if (s->kind != K_HELP || (s->arg >> 7) > 0x4000) { sr_seterr(err, errlen, "winhelp: a segment's kind or arg is not WINHELP/1's"); return VG_ERR; }
     return VG_OK;
 }
 
@@ -284,10 +366,12 @@ static int gen(void *state, sr_src *src, uint64_t i, const sr_seg *s, const unsi
                unsigned char *out, char *err, size_t errlen)
 {
     (void)src; (void)i;
-    if (mslz_encode(state, MSLZ_HELP, content, (size_t)s->c_n, s->r_n ? rec : NULL, (size_t)s->r_n, out, (size_t)s->n) != s->n) {
-        sr_seterr(err, errlen, "winhelp: an LZ77 stream is not made again");
-        return VG_ERR;
-    }
+    unsigned char *lit = NULL;
+    if (s->arg && !(lit = malloc(s->c_n ? (size_t)s->c_n : 1))) { sr_seterr(err, errlen, "winhelp: out of memory"); return VG_ERR; }
+    if (lit) help_mask(content, (size_t)s->c_n, s->arg, lit);
+    size_t m = mslz_encode_lit(state, MSLZ_HELP, content, lit, (size_t)s->c_n, s->r_n ? rec : NULL, (size_t)s->r_n, out, (size_t)s->n);
+    free(lit);
+    if (m != s->n) { sr_seterr(err, errlen, "winhelp: an LZ77 stream is not made again"); return VG_ERR; }
     return VG_OK;
 }
 
@@ -349,17 +433,22 @@ static int winhelp_decode(const vg_reader *c, vg_writer *content, vg_writer *rec
             sr_seterr(err, errlen, "winhelp: an LZ77 stream no longer decodes");
             goto done;
         }
-        unsigned char *fix = NULL;
+        unsigned char *fix = NULL, *lit = NULL;
         size_t nfix = 0, used = 0;
-        int f = mslz_fixes(sr_build_state(b), MSLZ_HELP, src, (size_t)p->n, dec, (size_t)p->dn, &fix, &nfix, &used);
+        if (p->arg) {
+            if (!(lit = malloc(p->dn ? (size_t)p->dn : 1))) { sr_seterr(err, errlen, "winhelp: out of memory"); goto done; }
+            help_mask(dec, (size_t)p->dn, p->arg, lit);
+        }
+        int f = mslz_fixes_lit(sr_build_state(b), MSLZ_HELP, src, (size_t)p->n, dec, lit, (size_t)p->dn, &fix, &nfix, &used);
+        free(lit);
         if (f == -2) { sr_seterr(err, errlen, "winhelp: out of memory"); goto done; }
         int none = f == 0 && nfix == 2 && fix[0] == 0 && fix[1] == 0, r = 0;
         if (f == 0 && used == p->n && nfix < p->n) {
-            r = sr_check(b, sr_build_count(b), K_HELP, 0, src, p->n, dec, p->dn, none ? NULL : fix, none ? 0 : nfix, err, errlen);
+            r = sr_check(b, sr_build_count(b), K_HELP, p->arg, src, p->n, dec, p->dn, none ? NULL : fix, none ? 0 : nfix, err, errlen);
             if (r < 0) { free(fix); goto done; }
         }
         if (r) {
-            if (sr_put(b, K_HELP, 0, p->n, dec, p->dn, none ? NULL : fix, none ? 0 : nfix, err, errlen) != VG_OK) { free(fix); goto done; }
+            if (sr_put(b, K_HELP, p->arg, p->n, dec, p->dn, none ? NULL : fix, none ? 0 : nfix, err, errlen) != VG_OK) { free(fix); goto done; }
             if (none) ++made; else ++fixed;
         } else {
             if (sr_keep(b, src, p->n, dec, p->dn, err, errlen) != VG_OK) { free(fix); goto done; }
