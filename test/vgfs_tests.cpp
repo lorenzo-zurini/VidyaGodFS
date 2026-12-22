@@ -16700,16 +16700,21 @@ TEST(arc_recognise_look_alikes_refused_through_the_host) {
         std::vector<plugins::Member> Ms; std::string Err;
         CHECK(plugins::List(*plugins::Find("RE2BIN", 1), Src, Ms, Err) && Ms.size() == 3);   // (what it lists is unchanged)
     }
-    // ---- JADEBIN: a "chunk" of 16 decoded bytes stored in 270,324, then zeros (a Breath of Fire IV .DAT)
+    // ---- JADEBIN: a "chunk" of 16 decoded bytes stored in 270,316, then zeros (a Breath of Fire IV .DAT's shape, here
+    //      padded to whole sectors); Battlefield Vietnam's pathfinding maps (a 16-byte stored chunk, zeros to 4,104 bytes)
     {
         std::vector<uint8_t> B;
-        Le(B, 16, 4); Le(B, 0x41FF4, 4); Le(B, 3, 4); Le(B, 2, 4);
-        while (B.size() < 8 + 0x41FF4) B.push_back(T[B.size() % T.size()]);
+        Le(B, 16, 4); Le(B, 0x41FEC, 4); Le(B, 3, 4); Le(B, 2, 4);
+        while (B.size() < 8 + 0x41FEC) B.push_back(T[B.size() % T.size()]);
         B.resize(B.size() + 8, 0);
         CHECK(Rec("JADEBIN", 1, B) == 0);
         std::vector<uint8_t> S;
         Le(S, 300, 4); Le(S, 300, 4); S.insert(S.end(), T.begin(), T.begin() + 300); Le(S, 0, 4);
+        S.resize(2044, 0);   // (with the BigFile's size word: one 2,048-byte sector)
         CHECK(Rec("JADEBIN", 1, S) == 1);
+        std::vector<uint8_t> V;
+        Le(V, 16, 4); Le(V, 16, 4); V.insert(V.end(), T.begin(), T.begin() + 16); V.resize(4104, 0);
+        CHECK(Rec("JADEBIN", 1, V) == 0);
     }
     // ---- H3VID: a count and one printable name whose "video" is no Smacker or Bink file (Resident Evil 3's R40F.SLD)
     {
@@ -16730,5 +16735,53 @@ TEST(arc_recognise_look_alikes_refused_through_the_host) {
         CHECK(Rec("BOF4DAT", 1, B) == 0);
         B[8] = 3; B[9] = B[10] = B[11] = 0;   // (kind 3: a sound bank's)
         CHECK(Rec("BOF4DAT", 1, B) == 1);
+    }
+    // ---- found by the probe of 12,224 real files of 625 packages (every plugin's recognise on every item):
+    // XRDB: an X-Ray level file (build.lights, level.hom): chunks that add up, a chunk 0 and a chunk 1 that is no file list
+    for (uint32_t Id : { 1u, 0x80000001u }) {
+        std::vector<uint8_t> B;
+        Le(B, 0, 4); Le(B, 24, 4); B.insert(B.end(), T.begin(), T.begin() + 24);
+        Le(B, Id, 4); Le(B, 40, 4); Le(B, 400, 4); B.insert(B.end(), T.begin() + 100, T.begin() + 136);
+        CHECK(Rec("XRDB", 1, B) == 0 && Rec("XRDB", 2, B) == 0);
+    }
+    // FORGEDB: a WinHelp |CTXOMAP (a count of 1, one empty object); one object of 40 bytes is a DataBlock
+    {
+        std::vector<uint8_t> B;
+        Le(B, 1, 2); Le(B, 1, 4); Le(B, 0, 4);
+        CHECK(Rec("FORGEDB", 1, B) == 0);
+        B.resize(6); Le(B, 40, 4); B.insert(B.end(), T.begin(), T.begin() + 40);
+        CHECK(Rec("FORGEDB", 1, B) == 1);
+    }
+    // XCOMPCK: Far Cry's RGBA layer images (a 4-byte "sprite" a pixel); an X-COM sprite drawn down past row 32 is one
+    {
+        std::vector<uint8_t> B;
+        for (int I = 0; I < 1024; ++I) { B.push_back(uint8_t(10 + I % 20)); B.push_back(12); B.push_back(9); B.push_back(0xFF); }
+        CHECK(Rec("XCOMPCK", 1, B) == 0);
+        std::vector<uint8_t> S = { 30, 0xFE, 40, 0x11, 0x12, 0x13, 0xFE, 20, 0x14, 0xFF };   // (960 + 40 + 3 + 20 + 1 = 1,024)
+        CHECK(Rec("XCOMPCK", 1, S) == 0);
+        S[2] = 41;                                                                         // (1,025)
+        CHECK(Rec("XCOMPCK", 1, S) == 1);
+    }
+    // REPAK: SimCity 4's 8-byte records whose codes walk to an LZW end code (no TIM picture inside)
+    {
+        const std::vector<uint8_t> B = { 0x02, 0x00, 0x00, 0x10, 0x32, 0x00, 0xaa, 0x00 };
+        CHECK(Rec("REPAK", 1, B) == 0);
+    }
+    // SAWYER: a 21-byte Unreal export read as an object (a 16-byte head, an empty stored chunk); with a name and a chunk
+    {
+        std::vector<uint8_t> B;
+        Le(B, 3, 4); Le(B, 0, 4); Le(B, 1, 4); Le(B, 0, 4); B.push_back(0); Le(B, 0, 4);
+        CHECK(Rec("SAWYER", 1, B) == 0);
+        std::vector<uint8_t> O;
+        Le(O, 0x0C58B180, 4); for (char C : std::string("REVCAR  ")) O.push_back(uint8_t(C)); Le(O, 0x1234, 4);
+        O.push_back(0); Le(O, 100, 4); O.insert(O.end(), T.begin(), T.begin() + 100);
+        CHECK(Rec("SAWYER", 1, O) == 1);
+    }
+    // BLK: an ISO 9660 image (32 KiB of system area, then its primary volume descriptor)
+    {
+        std::vector<uint8_t> B(32768 + 4096, 0);
+        const char Pvd[] = "\001CD001\001";
+        std::memcpy(B.data() + 32768, Pvd, 7);
+        CHECK(Rec("BLK", 1, B) == 0);
     }
 }

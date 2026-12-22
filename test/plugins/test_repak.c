@@ -116,6 +116,47 @@ static void case_picture(void)
     free(o.p); free(t.p); free(back); free(d);
 }
 
+/* (arc-recognise) recognised only when the stream decodes to one whole PlayStation TIM */
+static int recognised(const unsigned char *p, size_t n)
+{
+    ptest_mem m;
+    vg_reader r = ptest_reader(&m, p, n);
+    return P->recognise(&r);
+}
+
+static void case_tim(void)
+{
+    /* a TIM: 10 00 00 00, 8 bits a pixel with a CLUT (9), a CLUT block of 256 x 1 words, an image block of 64 x 40 words */
+    ptest_buf t = { 0 };
+    w32(&t, 0x10); w32(&t, 9);
+    w32(&t, 12 + 512); w16(&t, 0); w16(&t, 480); w16(&t, 256); w16(&t, 1);
+    for (int i = 0; i < 256; ++i) w16(&t, (unsigned)(i * 37));
+    w32(&t, 12 + 5120); w16(&t, 320); w16(&t, 0); w16(&t, 64); w16(&t, 40);
+    for (int i = 0; i < 5120; ++i) w8(&t, (unsigned)((i / 64) ^ (i % 13)));
+    relzw *z = relzw_new();
+    unsigned char *o = malloc(2 * t.n + 64);
+    size_t on = relzw_encode(z, t.p, t.n, o, 2 * t.n + 64);
+    CHECK(recognised(o, on));
+    /* the image block 2 bytes short of the picture's end: no whole TIM */
+    p32(t.p + 8 + 524, 12 + 5118);
+    on = relzw_encode(z, t.p, t.n, o, 2 * t.n + 64);
+    CHECK(!recognised(o, on));
+    p32(t.p + 8 + 524, 12 + 5120);
+    t.p[4] = 10;   /* (16 bits a pixel with a CLUT: no TIM has it) */
+    on = relzw_encode(z, t.p, t.n, o, 2 * t.n + 64);
+    CHECK(!recognised(o, on));
+    t.p[4] = 9;
+    on = relzw_encode(z, t.p, t.n, o, 2 * t.n + 64);
+    CHECK(recognised(o, on));
+    /* a stream of other bytes ("ABABA"), and SimCity 4's 8-byte records that walk to an end code */
+    on = relzw_encode(z, (const unsigned char *)"ABABA", 5, o, 64);
+    CHECK(!recognised(o, on));
+    static const unsigned char sc4[8] = { 0x02, 0x00, 0x00, 0x10, 0x32, 0x00, 0xaa, 0x00 };
+    CHECK(!recognised(sc4, sizeof sc4));
+    relzw_free(z);
+    free(o); free(t.p);
+}
+
 int main(int argc, char **argv)
 {
     P = vg_plugin_find("REPAK", 1);
@@ -125,6 +166,7 @@ int main(int argc, char **argv)
     fprintf(stderr, "Resident Evil PC paks\n");
     case_hand();
     case_picture();
+    case_tim();
     for (int i = 1; i < argc; ++i) real_file(argv[i], NULL);
     return PTEST_DONE();
 }

@@ -84,6 +84,23 @@ int main(int argc, char **argv)
         check_member(&l, &c, "00.bin", D, 40000);
         free_listing(&l); free(c.p); free(rec.p);
         if (e == 1) { fuzz_archive("object", a.p, a.n, 40); fuzz_record("object", a.p, a.n, 100); }
+        /* (arc-recognise) a name not of 8 printable characters: listed, not recognised */
+        ptest_mem mo;
+        vg_reader ro = ptest_reader(&mo, a.p, a.n);
+        a.p[4 + e] = (unsigned char)(e == 2 ? 0x7F : 0x1F);
+        CHECK(!P->recognise(&ro));
+        a.p[4 + e] = (unsigned char)"REVCAR  "[e];
+        CHECK(P->recognise(&ro));
+        free(a.p);
+    }
+    /* (arc-recognise) an object of an empty chunk (a 21-byte Unreal export, a WAD's REJECT lump had this shape) */
+    {
+        ptest_buf a = { 0 };
+        w32(&a, 3); wbytes(&a, "REVCAR  ", 8); w32(&a, 1);
+        w8(&a, 0); w32(&a, 0);
+        ptest_mem mo;
+        vg_reader ro = ptest_reader(&mo, a.p, a.n);
+        CHECK(!P->recognise(&ro));
         free(a.p);
     }
     /* a scenario: four chunks and the sum */

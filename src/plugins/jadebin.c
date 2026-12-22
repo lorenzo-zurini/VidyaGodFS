@@ -20,10 +20,12 @@
  * SR_KEEP (its bytes kept, its decoded bytes still the content).
  *
  * Recognised: at least one chunk, every LZO1X chunk decoding to exactly D bytes with exactly S bytes, every stored chunk
- * of S = D bytes, the 0 word and zeros to the end. (arc-recognise, 12-22: the loader copies S bytes of a stored chunk
- * whatever S is, and list and decode still take S > D, but every stored chunk of the real files has S = D; without the
- * rule a "chunk" of 16 decoded bytes stored in any number followed by zeros took 97 Breath of Fire IV .DAT files and
- * entries. Nothing listed or decoded changes: the version stays.) Bounds: chunks of at most JB_CHUNK decoded bytes; at most SR_MAX_SEG bytes in all (the file is read
+ * of S = D bytes, the 0 word and zeros to the end, the file and the BigFile's size word before it whole 2,048-byte
+ * sectors. (arc-recognise, 12-22: the loader copies S bytes of a stored chunk whatever S is, and list and decode still
+ * take S > D and any size, but every stored chunk of the 2,341 real files has S = D and every one is padded so; without
+ * the two rules a "chunk" of 16 decoded bytes stored in any number followed by zeros took 97 Breath of Fire IV .DAT
+ * files and entries, Resident Evil 3 .SLD files and a GTA model, and a 16-byte stored chunk then zeros Battlefield
+ * Vietnam's pathfinding maps. Nothing listed or decoded changes: the version stays.) Bounds: chunks of at most JB_CHUNK decoded bytes; at most SR_MAX_SEG bytes in all (the file is read
  * whole: Jade's .bin are at most a few MB).
  */
 #include "lzmodel.h"
@@ -218,7 +220,9 @@ done:
     return rc;
 }
 
-static int jb_recognise(const vg_reader *c) { return total_of(c, 1) != UINT64_MAX; }
+/* (arc-recognise, 12-22) and the file with its BigFile size word a whole number of 2,048-byte sectors, as all 2,341 real
+ * files are: a 16-byte "stored chunk" then zeros took Battlefield Vietnam's 4,104-byte pathfinding maps */
+static int jb_recognise(const vg_reader *c) { return (c->size + 4) % 2048 == 0 && total_of(c, 1) != UINT64_MAX; }
 
 static int jb_list(const vg_reader *c, vg_member_fn fn, void *user, char *err, size_t errlen)
 {

@@ -16,8 +16,12 @@
  * each one an X-COM sprite's size: fewer than 64 empty rows at its top and at most 64 rows of 32 pixels in all (its
  * empty rows, pixels and empty runs; X-COM's are 32 x 40, BIGOBS 32 x 48). Without the size any file whose every 0xFF
  * is followed by neither 0xFF nor 0xFE and that ends in one was taken for a pack (12-14: 17 of Bloodborne's BC1
- * textures inside its TPFs). A listing needs the index: 16-bit places when they read as the pack's (the first 0, rising, every sprite ending in its
- * 0xFF exactly where the next begins), else 32-bit ones read so; else refused.
+ * textures inside its TPFs). And (arc-recognise, 12-22) every sprite drawn down past its 32nd row: X-COM's frames are
+ * anchored at their bottom (a unit's feet, a tile's floor), so the 1,734 sprites of the 76 packs it took before (the
+ * X-COM demo: TERRAIN, UNITS, UFOGRAPH) all end between pixel 1,025 and 1,534; Far Cry's 64 KiB layer images (RGBA,
+ * alpha 0xFF: a "sprite" every 4 bytes) and hundreds of small files of other games passed the rest. What it lists is
+ * unchanged, so the version stays. A listing needs the index: 16-bit places when they read as the pack's (the first 0,
+ * rising, every sprite ending in its 0xFF exactly where the next begins), else 32-bit ones read so; else refused.
  */
 #include "vgplugin.h"
 
@@ -29,6 +33,7 @@
 #define PACK_MAX (256u << 20)     /* a pack (and its index) of at most this many bytes */
 #define SPRITE_W 32u              /* every X-COM sprite is 32 pixels wide */
 #define SPRITE_ROWS 64u           /* and fewer rows than this (48 at most) */
+#define SPRITE_LOW 32u            /* and every sprite drawn down past this row (bottom-anchored 32 x 40 or 48 frames) */
 
 static void seterr(char *err, size_t errlen, const char *fmt, ...)
 {
@@ -73,7 +78,7 @@ static int xcompck_recognise(const vg_reader *c)
             if (p[i] == 0xFE) { px += i + 1 < n ? p[i + 1] : 0; i += 2; }
             else { ++px; ++i; }
         }
-        if (i >= n || px > (size_t)SPRITE_W * SPRITE_ROWS) { ok = 0; break; }
+        if (i >= n || px > (size_t)SPRITE_W * SPRITE_ROWS || px <= (size_t)SPRITE_W * SPRITE_LOW) { ok = 0; break; }
         s = i + 1;
     }
     free(p);

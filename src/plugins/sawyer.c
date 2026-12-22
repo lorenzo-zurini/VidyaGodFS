@@ -18,7 +18,7 @@
  * MEMBERS: "<chunk, 2 digits>.bin" (an object's one chunk, a scenario's chunks), "track.bin". RECORD (layout SAWYER/1):
  * segrec's, trailer magic "VGSAWYR1": heads, chunk heads and checksums RAW, a stored chunk STORED, a coded one a coded
  * segment (arg: its coding; no record bytes), KEPT when the encoder does not make it. Recognised: an object whose chunk
- * ends exactly at the end, a scenario whose chunks end 4 bytes before the end and whose sum is right (at least two
+ * ends exactly at the end (and, arc-recognise 12-22, whose name is 8 printable characters and whose chunk is not empty), a scenario whose chunks end 4 bytes before the end and whose sum is right (at least two
  * chunks), a track whose checksum is right; every chunk decoding. Bounds: at most 256 chunks, a chunk of at most 64 MiB.
  */
 #include "segrec.h"
@@ -244,7 +244,21 @@ static int sw_open(const vg_reader *c, swf *f)
     return 1;
 }
 
-static int sw_recognise(const vg_reader *c) { swf *f = malloc(sizeof *f); int ok = f && sw_open(c, f); free(f); return ok; }
+/* (arc-recognise, 12-22) an object also wants its name: 8 printable characters (space-padded), and a chunk of one byte
+ * or more, as all 12,732 objects of RollerCoaster Tycoon 2's files have: a 16-byte head and an empty chunk took 21-byte
+ * Unreal exports, a WAD's REJECT lump and a help file's map. Listing and decoding are unchanged (the version stays). */
+static int sw_recognise(const vg_reader *c)
+{
+    swf *f = malloc(sizeof *f);
+    int ok = f && sw_open(c, f);
+    if (ok && f->kind == SW_OBJECT) {
+        unsigned char nm[8];
+        ok = f->c[0].n > 0 && c->read(c->ctx, 4, nm, 8) == VG_OK;
+        for (int i = 0; ok && i < 8; ++i) ok = nm[i] >= 0x20 && nm[i] < 0x7F;
+    }
+    free(f);
+    return ok;
+}
 
 static int sw_list(const vg_reader *c, vg_member_fn fn, void *user, char *err, size_t errlen)
 {

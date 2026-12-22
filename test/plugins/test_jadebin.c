@@ -100,11 +100,21 @@ int main(int argc, char **argv)
         CHECK(recognised(&b));
         free(b.p);
         ptest_buf f = { 0 };
-        w32(&f, 16); w32(&f, 0x41FF4); w32(&f, 3); w32(&f, 2);
-        while (f.n < 16 + 0x41FF4 - 8) w8(&f, (unsigned char)rnd());
+        w32(&f, 16); w32(&f, 0x41FEC); w32(&f, 3); w32(&f, 2);   /* (8 + 0x41FEC + 8 + 4: whole sectors) */
+        while (f.n < 8 + 0x41FEC) w8(&f, (unsigned char)rnd());
         for (int i = 0; i < 8; ++i) w8(&f, 0);
-        CHECK(!recognised(&f));
+        CHECK((f.n + 4) % 2048 == 0 && !recognised(&f));
         free(f.p);
+        /* Battlefield Vietnam's pathfinding maps: a 16-byte stored chunk, the 0 word, zeros to 4,104 bytes: not whole
+         * sectors with the size word; the same padded to 4,092 bytes is a .bin */
+        ptest_buf v = { 0 };
+        w32(&v, 16); w32(&v, 16);
+        for (int i = 0; i < 16; ++i) w8(&v, (unsigned char)(i * 7 + 1));
+        while (v.n < 4104) w8(&v, 0);
+        CHECK(!recognised(&v));
+        v.n = 4092;
+        CHECK(recognised(&v));
+        free(v.p);
     }
     /* a tiny chunk (12 random bytes four times): a few ops, smaller than any model body: kept as ops */
     {

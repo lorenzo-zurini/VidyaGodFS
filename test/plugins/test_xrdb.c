@@ -210,6 +210,26 @@ static void case_refusals(void)
     x.p[0] = 0x9B;   /* a first chunk neither the header nor the data */
     CHECK(!P->recognise(&rr));
     free(x.p);
+    /* (arc-recognise) an X-Ray level file: chunks that add up, a chunk 0 and a chunk 1, but chunk 1 no file list (plain or
+     * LZHUF): not recognised (the chunk walk alone took build.lights, level.hom) */
+    for (int comp = 0; comp < 2; ++comp) {
+        ptest_buf y = { 0 };
+        w32(&y, 0); w32(&y, 24); wbytes(&y, TEXT, 24);
+        w32(&y, comp ? 0x80000001u : 1u); w32(&y, 40); w32(&y, 400); wbytes(&y, TEXT + 100, 36);
+        vg_reader ry = ptest_reader(&m, y.p, y.n);
+        CHECK(!P->recognise(&ry));
+        CHECK(do_list(y.p, y.n, &l, err) == VG_ERR);
+        free_listing(&l);
+        free(y.p);
+    }
+    /* and an archive whose LZHUF file list claims another decoded size: the chunks add up, the list does not read */
+    x = make_db(h, 2, 0, 0);
+    rr = ptest_reader(&m, x.p, x.n);
+    CHECK(P->recognise(&rr));
+    const size_t dn_at = 8 + (size_t)x.p[4] + ((size_t)x.p[5] << 8) + ((size_t)x.p[6] << 16) + 8;
+    x.p[dn_at] ^= 0x01;
+    CHECK(!P->recognise(&rr));
+    free(x.p);
 }
 
 int main(int argc, char **argv)

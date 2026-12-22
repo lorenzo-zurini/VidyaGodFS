@@ -87,7 +87,10 @@
  *
  * FORGEDB: an Assassin's Creed .forge DataBlock (the FORGE plugin's member *_DataBlock, its data kept plain): a 16-bit count
  *   N, N pairs of a 32-bit object id and size, then the objects back to back to exactly the end (the first one is the
- *   block's own header object, its name). Members "<index, 4 digits>_<id, 8 hex digits>".
+ *   block's own header object, its name). Members "<index, 4 digits>_<id, 8 hex digits>". Recognised only when every
+ *   object holds at least 8 bytes (its 32-bit type and a size come first; arc-recognise, 12-22: a 10-byte WinHelp
+ *   |CTXOMAP read as one empty object; the 470 objects of the 23 real blocks read are 38 bytes or more); the listing is
+ *   unchanged (an empty object is still listed), so the version stays.
  *
  * arc-small2 (12-22):
  *
@@ -665,8 +668,24 @@ LISTED(ttdcat, "TTDCAT", "ttdcat", "a Transport Tycoon SAMPLE.CAT (offsets and s
        "Transport Tycoon Deluxe SAMPLE.CAT (offset and size pairs; a name byte, a name, the sound)")
 LISTED(sdpa, "SDPA", "sdpa", "a Silent Hill 4 sound.pac (\"SDPA\", a table of 12-byte entries, the sounds back to back to the end)", sdpa_walk,
        "Silent Hill 4 sound.pac (\"SDPA\": offset, size and header size per sound; RIFF WAVE files back to back)")
-LISTED(forgedb, "FORGEDB", "forgedb", "an Assassin's Creed DataBlock (a count, ids and sizes, the objects back to back to the end)", forgedb_walk,
-       "Assassin's Creed .forge DataBlock (a 16-bit count, object ids and sizes, the objects back to back)")
+/* (arc-recognise, 12-22) recognised only when every object holds at least its 8-byte head (its 32-bit type and a size);
+ * listed as before, empty objects too */
+static int forgedb_recognise(const vg_reader *c)
+{
+    ents l;
+    memset(&l, 0, sizeof l);
+    int ok = forgedb_walk(c, &l);
+    for (size_t i = 0; ok && i < l.n; ++i) ok = l.e[i].n >= 8;
+    ents_free(&l);
+    return ok;
+}
+static int forgedb_list(const vg_reader *c, vg_member_fn fn, void *user, char *err, size_t errlen)
+{
+    return list_with(forgedb_walk, "forgedb", "an Assassin's Creed DataBlock (a count, ids and sizes, the objects back to back to the end)", c, fn, user, err, errlen);
+}
+const vg_plugin vg_plugin_forgedb = { VG_PLUGIN_ABI, "FORGEDB", 1,
+                                      "Assassin's Creed .forge DataBlock (a 16-bit count, object ids and sizes, the objects back to back)",
+                                      forgedb_recognise, forgedb_list, NULL, NULL, NULL, NULL, NULL, 0, NULL, NULL, NULL, NULL };
 
 /* ---- arc-small2 (12-22) ---- */
 

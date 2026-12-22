@@ -281,6 +281,13 @@ static void case_sdpa(void)
     free(a.p);
 }
 
+static int forgedb_recognised(const ptest_buf *a)
+{
+    ptest_mem m;
+    vg_reader r = ptest_reader(&m, a->p, a->n);
+    return P->recognise(&r);
+}
+
 static void case_forgedb(void)
 {
     P = vg_plugin_find("FORGEDB", 1);
@@ -289,7 +296,12 @@ static void case_forgedb(void)
     w16(&a, 3);
     w32(&a, 0x90F1A34Cu); w32(&a, 90); w32(&a, 0x2631BF24u); w32(&a, 0); w32(&a, 0x2631BF24u); w32(&a, 4000);
     wbytes(&a, D, 90); wbytes(&a, D + 7, 4000);
-    listed("forgedb", &a, 3);
+    /* (arc-recognise) an empty object (no 8-byte head of type and size) is listed but not recognised */
+    CHECK(!forgedb_recognised(&a));
+    listing l;
+    char err[256];
+    CHECK(do_list(a.p, a.n, &l, err) == VG_OK && l.n == 3);
+    free_listing(&l);
     at_range(&a, "0000_90F1A34C", D, 90);
     at_range(&a, "0001_2631BF24", D, 0);
     at_range(&a, "0002_2631BF24", D + 7, 4000);
@@ -297,6 +309,21 @@ static void case_forgedb(void)
     w8(&a, 1);                       /* (one byte more than the sizes say) */
     CHECK(refused(&a));
     free(a.p);
+    /* every object 8 bytes or more: recognised; one of 7: not */
+    for (uint32_t s2 = 8; s2 >= 7; --s2) {
+        ptest_buf b = { 0 };
+        w16(&b, 3);
+        w32(&b, 0x90F1A34Cu); w32(&b, 90); w32(&b, 0x2631BF24u); w32(&b, s2); w32(&b, 0x2631BF24u); w32(&b, 4000);
+        wbytes(&b, D, 90); wbytes(&b, D + 90, s2); wbytes(&b, D + 7, 4000);
+        if (s2 == 8) listed("forgedb", &b, 3);
+        else CHECK(!forgedb_recognised(&b));
+        free(b.p);
+    }
+    /* a WinHelp |CTXOMAP: a count of 1 and one empty object */
+    ptest_buf c = { 0 };
+    w16(&c, 1); w32(&c, 1); w32(&c, 0);
+    CHECK(!forgedb_recognised(&c));
+    free(c.p);
 }
 
 int main(int argc, char **argv)

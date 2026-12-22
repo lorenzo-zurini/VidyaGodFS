@@ -36,7 +36,7 @@ static void case_pack(unsigned w)
     for (unsigned k = 0; k < 12; ++k) {
         at[k] = (uint32_t)b.n;
         if (w == 2) b_u16(&t, at[k]); else b_u32(&t, at[k]);
-        sprite(&b, k % 5, k * 13 + 1, k == 4);
+        sprite(&b, 32 + k % 5, k * 13 + 1, k == 4);   /* (drawn down past row 32, as X-COM's bottom-anchored frames) */
     }
     CHECK(ps_recognise(P, b.p, b.n) == 1);
     listing L;
@@ -93,7 +93,7 @@ static void case_not_pack(void)
     /* sprites no X-COM pack holds (Bloodborne's BC1 textures were taken for packs, 12-14): 64 empty rows or more at a
      * sprite's top; more than 64 rows of 32 pixels in all (empty rows, pixels, empty runs). 63 rows and 32 pixels, the
      * most a sprite may make, is one */
-    const unsigned char tall[] = { 0x04, 0x21, 0x20, 0x00, 0xFF, 0x55, 0x56, 0x1C, 0xFF, 0x00, 0x00, 0x00, 0xFF };
+    const unsigned char tall[] = { 0x24, 0x21, 0x20, 0x00, 0xFF, 0x55, 0x56, 0x1C, 0xFF, 0x00, 0x00, 0x00, 0xFF };
     CHECK(ps_recognise(P, tall, sizeof tall) == 0);
     CHECK(ps_recognise(P, tall, 5) == 1);
     ptest_buf b = { 0 };
@@ -111,6 +111,15 @@ static void case_not_pack(void)
     CHECK(ps_recognise(P, most, sizeof most) == 1);
     most[0] = 64;
     CHECK(ps_recognise(P, most, sizeof most) == 0);
+    /* (arc-recognise) a sprite that ends by row 32 is no X-COM frame's (they are drawn from their bottom): 1,024 pixels
+     * refused, 1,025 recognised; Far Cry's RGBA layer images, a 4-byte "sprite" a pixel, refused */
+    const unsigned char low[] = { 32, 0xFF }, low1[] = { 32, 0x10, 0xFF }, low2[] = { 31, 0xFE, 33, 0xFF };   /* (992 + 33) */
+    CHECK(ps_recognise(P, low, sizeof low) == 0);
+    CHECK(ps_recognise(P, low1, sizeof low1) == 1);
+    CHECK(ps_recognise(P, low2, sizeof low2) == 1);
+    unsigned char rgba[4096];
+    for (int k = 0; k < 4096; k += 4) { rgba[k] = rgba[k + 1] = rgba[k + 2] = (unsigned char)(10 + k % 20); rgba[k + 3] = 0xFF; }
+    CHECK(ps_recognise(P, rgba, sizeof rgba) == 0);
     const unsigned char empty63[] = { 63, 0xFF }, empty64[] = { 64, 0xFF };   /* (empty rows alone: 2016 and 2048 pixels) */
     CHECK(ps_recognise(P, empty63, sizeof empty63) == 1);
     CHECK(ps_recognise(P, empty64, sizeof empty64) == 0);
