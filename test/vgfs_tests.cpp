@@ -11814,7 +11814,13 @@ TEST(pcarch_formats_through_the_host) {
         CHECK(X.Ok && PcaIn(X, "data/ammo.xml", A) && PcaIn(X, "art/fx.xml", Bs) && X.R.size() < 400);
     }
     {   // Wipeout .cmp: two images and one 13-bit Nelson LZSS stream of them
-        const std::string Im = std::string("\x10\0\0\0\x08\0\0\0", 8) + Bs, All = Im + A;   // (a TIM head: id 0x10, type 8, as WOCMP's recognise wants)
+        // (a whole TIM, as WOCMP's recognise wants: id 0x10, type 8 (a CLUT, 4 bits a pixel), a CLUT block of 16 x 1 words,
+        //  an image block of Bs.size() / 2 x 1 words holding Bs)
+        auto Le = [](std::string &S, uint32_t V, int N) { for (int I = 0; I < N; ++I) S.push_back(char(V >> (8 * I))); };
+        std::string Im = std::string("\x10\0\0\0\x08\0\0\0", 8);
+        Le(Im, 44, 4); Le(Im, 0, 4); Le(Im, 16, 2); Le(Im, 1, 2); Im += std::string(32, '\x11');
+        Le(Im, uint32_t(12 + Bs.size()), 4); Le(Im, 0, 4); Le(Im, uint32_t(Bs.size() / 2), 2); Le(Im, 1, 2); Im += Bs;
+        const std::string All = Im + A;
         nelz *Z = nelz_new(13);
         std::vector<uint8_t> S(All.size() * 2 + 64);
         const size_t Sn = nelz_encode(Z, reinterpret_cast<const unsigned char *>(All.data()), All.size(), S.data(), S.size());
@@ -17566,5 +17572,153 @@ TEST(arc_screen2b_stream_files_through_the_host) {
             Ms.clear();
             CHECK(plugins::List(*P, Src, Ms, Err) && Ms.size() == 2 && (M = NxFind(Ms, "00000034.lyr")) && M->extents[0].at == 52 && M->size == 60);
         }
+    }
+}
+
+// ==========================================================================
+// arc-recognise (12-22): recognise says yes only to a plugin's own format. Each plugin below took files that were not its
+// own in the probes of real files (their own tests: test/plugins/test_dunia.c, test_gtaimg.c, test_blk.c, test_wocmp.c,
+// test_smallarc.c, test_smallarc2.c, test_re2adt.c, test_jadebin.c, test_h3snd.c); here the look-alikes through the host:
+// each refused by recognise, and the real-shaped file beside it still recognised.
+// ==========================================================================
+TEST(arc_recognise_look_alikes_refused_through_the_host) {
+    auto Le = [](std::vector<uint8_t> &B, uint64_t V, int N) { for (int I = 0; I < N; ++I) B.push_back(uint8_t(V >> (8 * I))); };
+    auto Rec = [](const char *Name, uint32_t V, const std::vector<uint8_t> &B) {
+        const vg_plugin *P = plugins::Find(Name, V);
+        CHECK(P != nullptr);
+        if (!P) return -1;
+        vg_reader Rd = PcReader(B);
+        return P->recognise(&Rd);
+    };
+    std::vector<uint8_t> T(70000);
+    for (size_t I = 0; I < T.size(); ++I) T[I] = uint8_t((I * 7 + I / 300) * 13);
+    // ---- DUNIA and GTAIMG1: never by their bytes alone (the converter names them: *.dat beside a .fat, *.img beside a .dir)
+    {
+        std::vector<uint8_t> S(T.begin(), T.begin() + 4096);
+        CHECK(Rec("DUNIA", 1, S) == 0 && Rec("GTAIMG1", 1, S) == 0);
+    }
+    // ---- BLK: the first object at 32 KiB; zeros only, or a CD audio track's 352,800-byte pregap, are not bulk content
+    {
+        std::vector<uint8_t> B(32768 + 20000, 0);
+        CHECK(Rec("BLK", 1, B) == 0);
+        std::copy(T.begin(), T.begin() + 20000, B.begin() + 32768);
+        CHECK(Rec("BLK", 1, B) == 1);
+        std::vector<uint8_t> Cd(352800 + 2352 * 10, 0);
+        std::copy(T.begin(), T.begin() + 2352 * 10, Cd.begin() + 352800);
+        CHECK(Rec("BLK", 1, Cd) == 0);
+    }
+    // ---- WOCMP: a first image with a TIM's head but not a whole TIM (Breath of Fire IV's 888-byte entries) is refused
+    {
+        auto Cmp = [&](const std::vector<uint8_t> &Img) {
+            nelz *Z = nelz_new(13);
+            std::vector<uint8_t> S(Img.size() * 2 + 64), F;
+            const size_t Sn = nelz_encode(Z, Img.data(), Img.size(), S.data(), S.size());
+            nelz_free(Z);
+            Le(F, 1, 4); Le(F, Img.size(), 4); F.insert(F.end(), S.begin(), S.begin() + long(Sn));
+            return F;
+        };
+        std::vector<uint8_t> Tim = { 0x10, 0, 0, 0, 9, 0, 0, 0 };
+        Le(Tim, 12 + 512, 4); Le(Tim, 0, 4); Le(Tim, 256, 2); Le(Tim, 1, 2); Tim.insert(Tim.end(), T.begin(), T.begin() + 512);
+        Le(Tim, 12 + 800, 4); Le(Tim, 0, 4); Le(Tim, 40, 2); Le(Tim, 10, 2); Tim.insert(Tim.end(), T.begin() + 1000, T.begin() + 1800);
+        CHECK(Rec("WOCMP", 1, Cmp(Tim)) == 1);
+        std::vector<uint8_t> Head(Tim.begin(), Tim.begin() + 8);
+        Head.insert(Head.end(), T.begin(), T.begin() + 880);
+        CHECK(Rec("WOCMP", 1, Cmp(Head)) == 0);
+        Tim.push_back(0);   // (a byte past the image block)
+        CHECK(Rec("WOCMP", 1, Cmp(Tim)) == 0);
+    }
+    // ---- RE2BIN 1 and 2: an offset table whose first entry is no RE2 LZ stream (Breath of Fire IV's own tables)
+    {
+        std::vector<uint8_t> B;
+        for (int I = 0; I < 16; ++I) Le(B, I == 0 ? 64 : I == 1 ? 64 + 300 : I == 2 ? 64 + 900 : 0, 4);
+        B.insert(B.end(), T.begin(), T.begin() + 1500);
+        CHECK(Rec("RE2BIN", 1, B) == 0 && Rec("RE2BIN", 2, B) == 0);
+        MemByteSource Src(B);
+        std::vector<plugins::Member> Ms; std::string Err;
+        CHECK(plugins::List(*plugins::Find("RE2BIN", 1), Src, Ms, Err) && Ms.size() == 3);   // (what it lists is unchanged)
+    }
+    // ---- JADEBIN: a "chunk" of 16 decoded bytes stored in 270,316, then zeros (a Breath of Fire IV .DAT's shape, here
+    //      padded to whole sectors); Battlefield Vietnam's pathfinding maps (a 16-byte stored chunk, zeros to 4,104 bytes)
+    {
+        std::vector<uint8_t> B;
+        Le(B, 16, 4); Le(B, 0x41FEC, 4); Le(B, 3, 4); Le(B, 2, 4);
+        while (B.size() < 8 + 0x41FEC) B.push_back(T[B.size() % T.size()]);
+        B.resize(B.size() + 8, 0);
+        CHECK(Rec("JADEBIN", 1, B) == 0);
+        std::vector<uint8_t> S;
+        Le(S, 300, 4); Le(S, 300, 4); S.insert(S.end(), T.begin(), T.begin() + 300); Le(S, 0, 4);
+        S.resize(2044, 0);   // (with the BigFile's size word: one 2,048-byte sector)
+        CHECK(Rec("JADEBIN", 1, S) == 1);
+        std::vector<uint8_t> V;
+        Le(V, 16, 4); Le(V, 16, 4); V.insert(V.end(), T.begin(), T.begin() + 16); V.resize(4104, 0);
+        CHECK(Rec("JADEBIN", 1, V) == 0);
+    }
+    // ---- H3VID: a count and one printable name whose "video" is no Smacker or Bink file (Resident Evil 3's R40F.SLD)
+    {
+        std::vector<uint8_t> B;
+        Le(B, 1, 4);
+        const std::string N = "Birth.bik";
+        B.insert(B.end(), N.begin(), N.end()); B.resize(4 + 40, 0); Le(B, 48, 4);
+        B.insert(B.end(), T.begin(), T.begin() + 2000);
+        CHECK(Rec("H3VID", 1, B) == 0);
+        std::memcpy(B.data() + 48, "BIKi", 4);
+        CHECK(Rec("H3VID", 1, B) == 1);
+    }
+    // ---- BOF4DAT: a RenderWare clump read as one entry (offset 16, its size, the library's version stamp as the kind)
+    {
+        std::vector<uint8_t> B;
+        Le(B, 16, 4); Le(B, 1000, 4); Le(B, 0x1803FFFF, 4); Le(B, 1, 4);
+        B.insert(B.end(), T.begin(), T.begin() + 1000);
+        CHECK(Rec("BOF4DAT", 1, B) == 0);
+        B[8] = 3; B[9] = B[10] = B[11] = 0;   // (kind 3: a sound bank's)
+        CHECK(Rec("BOF4DAT", 1, B) == 1);
+    }
+    // ---- found by the probe of 12,224 real files of 625 packages (every plugin's recognise on every item):
+    // XRDB: an X-Ray level file (build.lights, level.hom): chunks that add up, a chunk 0 and a chunk 1 that is no file list
+    for (uint32_t Id : { 1u, 0x80000001u }) {
+        std::vector<uint8_t> B;
+        Le(B, 0, 4); Le(B, 24, 4); B.insert(B.end(), T.begin(), T.begin() + 24);
+        Le(B, Id, 4); Le(B, 40, 4); Le(B, 400, 4); B.insert(B.end(), T.begin() + 100, T.begin() + 136);
+        CHECK(Rec("XRDB", 1, B) == 0 && Rec("XRDB", 2, B) == 0);
+    }
+    // FORGEDB: a WinHelp |CTXOMAP (a count of 1, one empty object); one object of 40 bytes is a DataBlock
+    {
+        std::vector<uint8_t> B;
+        Le(B, 1, 2); Le(B, 1, 4); Le(B, 0, 4);
+        CHECK(Rec("FORGEDB", 1, B) == 0);
+        B.resize(6); Le(B, 40, 4); B.insert(B.end(), T.begin(), T.begin() + 40);
+        CHECK(Rec("FORGEDB", 1, B) == 1);
+    }
+    // XCOMPCK: Far Cry's RGBA layer images (a 4-byte "sprite" a pixel); an X-COM sprite drawn down past row 32 is one
+    {
+        std::vector<uint8_t> B;
+        for (int I = 0; I < 1024; ++I) { B.push_back(uint8_t(10 + I % 20)); B.push_back(12); B.push_back(9); B.push_back(0xFF); }
+        CHECK(Rec("XCOMPCK", 1, B) == 0);
+        std::vector<uint8_t> S = { 30, 0xFE, 40, 0x11, 0x12, 0x13, 0xFE, 20, 0x14, 0xFF };   // (960 + 40 + 3 + 20 + 1 = 1,024)
+        CHECK(Rec("XCOMPCK", 1, S) == 0);
+        S[2] = 41;                                                                         // (1,025)
+        CHECK(Rec("XCOMPCK", 1, S) == 1);
+    }
+    // REPAK: SimCity 4's 8-byte records whose codes walk to an LZW end code (no TIM picture inside)
+    {
+        const std::vector<uint8_t> B = { 0x02, 0x00, 0x00, 0x10, 0x32, 0x00, 0xaa, 0x00 };
+        CHECK(Rec("REPAK", 1, B) == 0);
+    }
+    // SAWYER: a 21-byte Unreal export read as an object (a 16-byte head, an empty stored chunk); with a name and a chunk
+    {
+        std::vector<uint8_t> B;
+        Le(B, 3, 4); Le(B, 0, 4); Le(B, 1, 4); Le(B, 0, 4); B.push_back(0); Le(B, 0, 4);
+        CHECK(Rec("SAWYER", 1, B) == 0);
+        std::vector<uint8_t> O;
+        Le(O, 0x0C58B180, 4); for (char C : std::string("REVCAR  ")) O.push_back(uint8_t(C)); Le(O, 0x1234, 4);
+        O.push_back(0); Le(O, 100, 4); O.insert(O.end(), T.begin(), T.begin() + 100);
+        CHECK(Rec("SAWYER", 1, O) == 1);
+    }
+    // BLK: an ISO 9660 image (32 KiB of system area, then its primary volume descriptor)
+    {
+        std::vector<uint8_t> B(32768 + 4096, 0);
+        const char Pvd[] = "\001CD001\001";
+        std::memcpy(B.data() + 32768, Pvd, 7);
+        CHECK(Rec("BLK", 1, B) == 0);
     }
 }

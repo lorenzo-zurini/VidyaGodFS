@@ -206,6 +206,28 @@ static void case_bin(void)
     ptest_mem mm;
     vg_reader r = ptest_reader(&mm, x, 40);
     CHECK(!P->recognise(&r));
+    /* (arc-recognise) recognised only when the first entry is one whole stream: the same table with its first entry made
+     * 40 bytes of no stream (Breath of Fire IV's own offset tables) is listed (that entry kept) but not recognised */
+    r = ptest_reader(&mm, a.p, a.n);
+    CHECK(P->recognise(&r));
+    ptest_buf y = { 0 };
+    for (int i = 0; i < NS; ++i) w32(&y, g32(a.p + 4 * i) ? g32(a.p + 4 * i) - (uint32_t)e[0].n + 40 : 0);
+    p32(y.p, (uint32_t)tn);
+    wbytes(&y, D[0], 40);
+    wbytes(&y, a.p + tn + e[0].n, a.n - tn - e[0].n);
+    r = ptest_reader(&mm, y.p, y.n);
+    CHECK(!P->recognise(&r));
+    CHECK(do_list(y.p, y.n, &l, err) == VG_OK && l.n == 19); free_listing(&l);
+    free(y.p);
+    /* the first entry its stream and one byte more: not one whole stream */
+    ptest_buf z = { 0 };
+    for (int i = 0; i < NS; ++i) w32(&z, i == 0 ? (uint32_t)tn : g32(a.p + 4 * i) ? g32(a.p + 4 * i) + 1 : 0);
+    wbytes(&z, a.p + tn, e[0].n);
+    w8(&z, 0x5A);
+    wbytes(&z, a.p + tn + e[0].n, a.n - tn - e[0].n);
+    r = ptest_reader(&mm, z.p, z.n);
+    CHECK(!P->recognise(&r));
+    free(z.p);
     free(x);
     for (int i = 0; i < NS; ++i) free(e[i].p);
     free(a.p);

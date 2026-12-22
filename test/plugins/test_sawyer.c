@@ -84,6 +84,39 @@ int main(int argc, char **argv)
         check_member(&l, &c, "00.bin", D, 40000);
         free_listing(&l); free(c.p); free(rec.p);
         if (e == 1) { fuzz_archive("object", a.p, a.n, 40); fuzz_record("object", a.p, a.n, 100); }
+        /* (arc-recognise) a name not of 8 printable characters: listed, not recognised */
+        ptest_mem mo;
+        vg_reader ro = ptest_reader(&mo, a.p, a.n);
+        a.p[4 + e] = (unsigned char)(e == 2 ? 0x7F : 0x1F);
+        CHECK(!P->recognise(&ro));
+        a.p[4 + e] = (unsigned char)"REVCAR  "[e];
+        CHECK(P->recognise(&ro));
+        free(a.p);
+    }
+    /* (arc-recognise) a "scenario" of 5 empty stored chunks and a sum of 0 (29 zero bytes: HeXen's REJECT lump); with
+     * one byte in each chunk and its sum it is one */
+    {
+        unsigned char z[29] = { 0 };
+        ptest_mem mz;
+        vg_reader rz = ptest_reader(&mz, z, sizeof z);
+        CHECK(!P->recognise(&rz));
+        ptest_buf q = { 0 };
+        for (int i = 0; i < 5; ++i) { w8(&q, 0); w32(&q, 1); w8(&q, (unsigned)(i + 1)); }
+        uint32_t qs = 0;
+        for (size_t i = 0; i < q.n; ++i) qs += q.p[i];
+        w32(&q, qs);
+        rz = ptest_reader(&mz, q.p, q.n);
+        CHECK(P->recognise(&rz));
+        free(q.p);
+    }
+    /* (arc-recognise) an object of an empty chunk (a 21-byte Unreal export, a WAD's REJECT lump had this shape) */
+    {
+        ptest_buf a = { 0 };
+        w32(&a, 3); wbytes(&a, "REVCAR  ", 8); w32(&a, 1);
+        w8(&a, 0); w32(&a, 0);
+        ptest_mem mo;
+        vg_reader ro = ptest_reader(&mo, a.p, a.n);
+        CHECK(!P->recognise(&ro));
         free(a.p);
     }
     /* a scenario: four chunks and the sum */

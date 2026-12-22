@@ -20,9 +20,11 @@
  * CONTENT: the files' decoded bytes in the .dat's order. MEMBERS: every file, named by its hash as 8 lowercase hex digits,
  * at its decoded bytes. Arguments are 0. No compressor is vendored (LZO is GPL).
  *
- * Recognised (the .dat alone, which has no header: the converter offers it only files named *.dat with a *.fat beside
- * them): any file of at least one byte. A listing needs the .fat: refused unless it is a version 5 FAT2 whose files lie
- * inside the .dat without overlapping and the last ends at the .dat's end. Schemes 2 and 3 (another codec in later
+ * Recognised: never by its bytes alone (arc-recognise, 12-22: the .dat has no header, its first file is stored or LZO1X,
+ * so "any file of one byte or more" took every file every probe saw, 175,000 items of the census among them); the
+ * converter offers it the files named *.dat with a *.fat of the same name beside them (GOWPAK's and WOLFVGA's way). A
+ * listing needs the .fat: refused unless it is a version 5 FAT2 whose files lie inside the .dat without overlapping and
+ * the last ends at the .dat's end; what it lists and decodes is unchanged, so the version stays. Schemes 2 and 3 (another codec in later
  * Dunia games) are refused: none is in Far Cry 2.
  */
 #include "lzmodel.h"
@@ -133,7 +135,7 @@ static const sr_plugin SP = { "dunia", { 'V', 'G', 'D', 'U', 'N', 'I', 'A', '1' 
 
 /* ---- the calls ------------------------------------------------------------------------------------------------------- */
 
-static int dunia_recognise(const vg_reader *c) { return c->size > 0; }
+static int dunia_recognise(const vg_reader *c) { (void)c; return 0; }   /* (never by its bytes alone: see the top) */
 
 static int dunia_list(const vg_reader *c, const vg_reader *sides, vg_member_fn fn, void *user, char *err, size_t errlen)
 {

@@ -1,5 +1,5 @@
 /* test_wocmp.c - the WOCMP plugin, version 1: Wipeout's .cmp image sets (a count, sizes, one 13-bit Nelson LZSS stream).
- * A set made here (three TIM-like images) lists "0000.tim"…, decodes to the images and is made again bit for bit with
+ * A set made here (three TIM images) lists "0000.tim"…, decodes to the images and is made again bit for bit with
  * nothing of the stream in its record; a stream Nelson's encoder does not make (literals only) is kept, its images still
  * decoded; a stream cut short is kept, its missing bytes zeros; bytes after the end code are kept; not recognised: a
  * count of 0, an image of no bytes, sizes past 8 times the stream, a head past the file, a first token not a literal;
@@ -14,11 +14,18 @@
 
 static const vg_plugin *P;
 
-static unsigned char *image(size_t n, int seed)
+static void le32w(unsigned char *p, uint32_t v) { for (int i = 0; i < 4; ++i) p[i] = (unsigned char)(v >> (8 * i)); }
+
+/* a PlayStation TIM of n bytes (n >= 64): 10 00 00 00, its type (8 + seed: a CLUT, 4 or 8 bits a pixel), a CLUT block of
+ * 16 x 1 words (44 bytes), then an image block of the rest, its width x height words filling it but for spare bytes */
+static unsigned char *image(size_t n, int seed, int spare)
 {
     unsigned char *d = ps_bytes(n, 0);
-    d[0] = 0x10; d[1] = d[2] = d[3] = 0; d[4] = (unsigned char)(8 + seed); d[5] = d[6] = d[7] = 0;   /* (a TIM: 10 00 00 00, its type, zeros) */
-    for (size_t i = 20; i < n; i += 37) d[i] = (unsigned char)(seed * 31 + i);
+    d[0] = 0x10; d[1] = d[2] = d[3] = 0; d[4] = (unsigned char)(8 + seed); d[5] = d[6] = d[7] = 0;
+    le32w(d + 8, 44); d[16] = 16; d[17] = 0; d[18] = 1; d[19] = 0;
+    const uint32_t b = (uint32_t)(n - 52), w = (b - 12 - (uint32_t)spare) / 2;
+    le32w(d + 52, b); d[60] = (unsigned char)w; d[61] = (unsigned char)(w >> 8); d[62] = 1; d[63] = 0;
+    for (size_t i = 64; i < n; i += 37) d[i] = (unsigned char)(seed * 31 + i);
     return d;
 }
 
@@ -52,7 +59,7 @@ static void make_cmp(ptest_buf *b, const unsigned char *const *img, const size_t
 
 static void case_cmp(void)
 {
-    unsigned char *im[3] = { image(576, 0), image(2080, 1), image(16928, 2) };
+    unsigned char *im[3] = { image(576, 0, 0), image(2080, 1, 2), image(16928, 2, 0) };
     const size_t sz[3] = { 576, 2080, 16928 };
     ptest_buf b, c, r;
     listing l;
@@ -91,6 +98,52 @@ static void case_cmp(void)
         CHECK(ps_list(P, y.p, y.n, &l, err) == VG_OK);
         ps_free_listing(&l);
         free(y.p); free(bad);
+    }
+    {   /* (arc-recognise) a first image whose TIM blocks do not end at its size, or claim more words than they hold: not
+         * recognised (Breath of Fire IV entries, Resident Evil 3 .SLD files, WinHelp's |PhrIndex began as a TIM); list
+         * is unchanged */
+        const size_t one = 576;
+        unsigned char *t = image(576, 1, 0);
+        for (int k = 0; k < 4; ++k) {
+            ptest_buf y = { 0 };
+            if (k == 0) le32w(t + 52, 576 - 52 - 2);   /* (the image block ends 2 bytes early) */
+            if (k == 1) { le32w(t + 52, 576 - 52); t[60] += 1; }   /* (one word more than the block holds) */
+            if (k == 2) { t[60] -= 1; le32w(t + 8, 46); }      /* (the CLUT block 2 bytes longer: the image block past the end) */
+            if (k == 3) le32w(t + 8, 44);                      /* (restored: a TIM again) */
+            make_cmp(&y, (const unsigned char *const *)&t, &one, 1, 0, 0, 0);
+            CHECK(ps_recognise(P, y.p, y.n) == (k == 3));
+            CHECK(ps_list(P, y.p, y.n, &l, err) == VG_OK);
+            ps_free_listing(&l);
+            free(y.p);
+        }
+        free(t);
+        /* a whole TIM of flags 10 (16 bits a pixel with a CLUT: no TIM has it) */
+        {
+            const size_t one2 = 576;
+            unsigned char *u = image(576, 2, 0);
+            ptest_buf y2 = { 0 };
+            make_cmp(&y2, (const unsigned char *const *)&u, &one2, 1, 0, 0, 0);
+            CHECK(ps_recognise(P, y2.p, y2.n) == 0);
+            free(y2.p);
+            u[4] = 9;
+            make_cmp(&y2, (const unsigned char *const *)&u, &one2, 1, 0, 0, 0);
+            CHECK(ps_recognise(P, y2.p, y2.n) == 1);
+            free(y2.p);
+            free(u);
+        }
+        /* a whole TIM with 2 bytes after it in its image: the blocks end before the image's size */
+        const size_t two = 578;
+        t = image(578, 1, 0);
+        le32w(t + 52, 524); t[60] = 0; t[61] = 1;   /* (256 x 1 words: the block 524 bytes, ending at 576) */
+        ptest_buf y = { 0 };
+        make_cmp(&y, (const unsigned char *const *)&t, &two, 1, 0, 0, 0);
+        CHECK(ps_recognise(P, y.p, y.n) == 0);
+        free(y.p);
+        le32w(t + 52, 526);                          /* (the block to the image's end: a TIM again) */
+        make_cmp(&y, (const unsigned char *const *)&t, &two, 1, 0, 0, 0);
+        CHECK(ps_recognise(P, y.p, y.n) == 1);
+        free(y.p);
+        free(t);
     }
     b.p[16] &= 0x7f;   /* (the stream's first token a match) */
     CHECK(ps_recognise(P, b.p, b.n) == 0);

@@ -251,13 +251,29 @@ static void test_refusals(void)
 
 static void test_recognise(void)
 {
-    unsigned char *z = calloc(40000, 1);
-    CHECK(ps_recognise(P, z, 40000) == 1);
+    unsigned char *z = calloc(70000, 1);
+    CHECK(ps_recognise(P, z, 40000) == 0);   /* (zeros only: no object at 32 KiB) */
     CHECK(ps_recognise(P, z, 32767) == 0);
     z[32767] = 1;
     CHECK(ps_recognise(P, z, 40000) == 0);
     z[32767] = 0; z[32768] = 1;
     CHECK(ps_recognise(P, z, 40000) == 1);
+    CHECK(ps_recognise(P, z, 32769) == 1);   /* (the object's one byte is the file's last) */
+    CHECK(ps_recognise(P, z, 32768) == 0);
+    z[32768] = 0; z[65535] = 1;
+    CHECK(ps_recognise(P, z, 70000) == 1);   /* (the first object's first 32 KiB, its last byte not 0) */
+    z[65535] = 0; z[65536] = 1;
+    CHECK(ps_recognise(P, z, 70000) == 0);   /* (a CD audio track's long pregap: nothing until past 64 KiB) */
+    /* an ISO 9660 image: its system area's 32 KiB of zeros, then the primary volume descriptor; High Sierra's and UDF's */
+    memcpy(z + 32768, "\001CD001\001", 7);
+    CHECK(ps_recognise(P, z, 70000) == 0);
+    memcpy(z + 32768, "\001CD002\001", 7);
+    CHECK(ps_recognise(P, z, 70000) == 1);   /* (no such identifier: bulk data) */
+    memcpy(z + 32768, "\0BEA01\001", 7);
+    CHECK(ps_recognise(P, z, 70000) == 0);
+    memset(z + 32768, 0, 16);
+    memcpy(z + 32768, "\0\0\0\020\0\0\0\0\001CDROM\001", 15);
+    CHECK(ps_recognise(P, z, 70000) == 0);
     free(z);
 }
 

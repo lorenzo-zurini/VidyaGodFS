@@ -31,7 +31,7 @@ static void expect(const char *label, const ptest_buf *dat, const ptest_buf *fat
     char err[256];
     ptest_mem m;
     vg_reader r = ptest_reader(&m, dat->p, dat->n);
-    CHECK(P->recognise(&r));
+    CHECK(P->recognise(&r) == 0);   /* (never by its bytes alone: the converter offers it *.dat beside a .fat) */
     CHECK(do_list(dat->p, dat->n, &l, err) == VG_OK && l.order_ok && l.n == (size_t)nf);
     ptest_buf c, rec;
     char stats[256] = "";

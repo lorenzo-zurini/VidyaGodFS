@@ -89,7 +89,32 @@ int main(int argc, char **argv)
         ptest_buf b = jbin(s2, k2, 2, 0);
         CHECK(round_trip("jadebin-stored", b.p, b.n, &c, &rec, 20, stats) && strstr(stats, "1 stored"));
         CHECK(c.n == 11000 && memcmp(c.p, D, 11000) == 0);
+        /* (arc-recognise) listed and decoded, but not recognised: every real stored chunk has S = D, and a "chunk" of 16
+         * bytes stored in 270,324 then zeros is a Breath of Fire IV .DAT */
+        CHECK(!recognised(&b));
+        CHECK(do_list(b.p, b.n, &l, err) == VG_OK && l.n == 1); free_listing(&l);
         free(c.p); free(rec.p); free(b.p);
+        static const size_t s3[2] = { 7000, 4000 };
+        static const int k3[2] = { 0, 1 };
+        b = jbin(s3, k3, 2, 0);
+        CHECK(recognised(&b));
+        free(b.p);
+        ptest_buf f = { 0 };
+        w32(&f, 16); w32(&f, 0x41FEC); w32(&f, 3); w32(&f, 2);   /* (8 + 0x41FEC + 8 + 4: whole sectors) */
+        while (f.n < 8 + 0x41FEC) w8(&f, (unsigned char)rnd());
+        for (int i = 0; i < 8; ++i) w8(&f, 0);
+        CHECK((f.n + 4) % 2048 == 0 && !recognised(&f));
+        free(f.p);
+        /* Battlefield Vietnam's pathfinding maps: a 16-byte stored chunk, the 0 word, zeros to 4,104 bytes: not whole
+         * sectors with the size word; the same padded to 4,092 bytes is a .bin */
+        ptest_buf v = { 0 };
+        w32(&v, 16); w32(&v, 16);
+        for (int i = 0; i < 16; ++i) w8(&v, (unsigned char)(i * 7 + 1));
+        while (v.n < 4104) w8(&v, 0);
+        CHECK(!recognised(&v));
+        v.n = 4092;
+        CHECK(recognised(&v));
+        free(v.p);
     }
     /* a tiny chunk (12 random bytes four times): a few ops, smaller than any model body: kept as ops */
     {

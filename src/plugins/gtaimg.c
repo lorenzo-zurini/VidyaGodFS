@@ -11,9 +11,11 @@
  *
  * GTAIMG1 (GTA III and Vice City: models/gta3.img, anim/cuts.img): SIDE INPUT 1 is the .dir beside the .img (gta3.dir,
  * cuts.dir): 32 bytes an entry: the first sector (32-bit), the size in sectors (32-bit), the name in 24 bytes. The .img
- * holds only the files' sectors. Recognised (the .img alone; the converter offers it only *.img files with a .dir of the
- * same name beside them): a whole number of sectors, at least one. A listing needs the .dir: refused unless its size is a
- * whole number of entries and every entry lies inside the .img.
+ * holds only the files' sectors. Recognised: never by its bytes alone (arc-recognise, 12-22: "a whole number of
+ * sectors" took every such file a probe saw, disc images, God of War's PAKs, TotK's files among them); the converter
+ * offers it the *.img files with a .dir of the same name beside them (GOWPAK's way). A listing needs the .dir and a whole
+ * number of sectors, at least one: refused unless the .dir's size is a whole number of entries and every entry lies
+ * inside the .img. What it lists is unchanged, so the version stays.
  *
  * MEMBERS: every entry, named by its name as one path part (arcnames.h, VGARC_FLAT; a second file of one name gets "~2");
  * a member is all of its entry's sectors (the archive keeps no byte size: what the last sector holds past the file is
@@ -97,12 +99,13 @@ static int v2_list(const vg_reader *c, vg_member_fn fn, void *user, char *err, s
 }
 
 /* ---- VER1: the directory is the side input ---- */
-static int v1_recognise(const vg_reader *c) { return c->size >= SECTOR && c->size % SECTOR == 0; }
+static int v1_sectors(const vg_reader *c) { return c->size >= SECTOR && c->size % SECTOR == 0; }
+static int v1_recognise(const vg_reader *c) { (void)c; return 0; }   /* (never by its bytes alone: see the top) */
 
 static int v1_list(const vg_reader *c, const vg_reader *sides, vg_member_fn fn, void *user, char *err, size_t errlen)
 {
     const vg_reader *t = &sides[0];
-    if (!v1_recognise(c)) { seterr(err, errlen, "gtaimg1: not an .img (a whole number of 2048-byte sectors)"); return VG_ERR; }
+    if (!v1_sectors(c)) { seterr(err, errlen, "gtaimg1: not an .img (a whole number of 2048-byte sectors)"); return VG_ERR; }
     if (!t->size || t->size % ENTRY || t->size > DIR_MAX || t->size / ENTRY > VG_MAX_MEMBERS) {
         seterr(err, errlen, "gtaimg1: the side input is not an .img's .dir (%llu bytes, not whole 32-byte entries)", (unsigned long long)t->size);
         return VG_ERR;

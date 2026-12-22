@@ -7,7 +7,10 @@
  *
  * Recognised (the file has no magic; the converter offers it only .pak files): at most 64 MiB, and its codes walked
  * without decoding them (every one a byte, a control code or an entry the dictionary has) end in the end code within
- * its last byte, the bits after it zero.
+ * its last byte, the bits after it zero; and (arc-recognise, 12-22) the decoded bytes one whole PlayStation TIM, its
+ * CLUT and image blocks ending exactly at the decoded size (8-byte records of SimCity 4, Splinter Cell and Myst passed
+ * the walk; all 1,112 real .pak files are such TIMs, 596 of them 320 x 240 backgrounds whose block length counts only
+ * the pixels, not the block's 12-byte head). What it lists and decodes is unchanged, so the version stays.
  */
 #include "relzw.h"
 #include "segrec.h"
@@ -54,6 +57,29 @@ static size_t walk(const unsigned char *s, size_t n, uint64_t *out_n)
     return 0;
 }
 
+static uint32_t rd32le(const unsigned char *p) { return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24; }
+
+/* (arc-recognise, 12-22) the size of the PlayStation TIM at d[0, n) from its blocks (0: not a TIM): 10 00 00 00, flags
+ * 0-3 (4, 8, 16, 24 bits a pixel) or 8-9 (4 or 8 with a CLUT), the CLUT block when there is one and the image block,
+ * each its length (its 12-byte head counted), x, y, width (16-bit units) and height, and at least width x height words */
+static uint64_t tim_size(const unsigned char *d, uint64_t n)
+{
+    const uint32_t fl = n < 20 ? 0xFF : rd32le(d + 4);
+    if (n < 20 || rd32le(d) != 0x10 || !(fl <= 3 || fl == 8 || fl == 9)) return 0;
+    uint64_t at = 8;
+    for (int blk = (fl & 8) ? 0 : 1; blk < 2; ++blk) {
+        if (n - at < 12) return 0;
+        const uint64_t b = rd32le(d + at), w = (uint64_t)d[at + 8] | (uint64_t)d[at + 9] << 8;
+        const uint64_t h = (uint64_t)d[at + 10] | (uint64_t)d[at + 11] << 8;
+        /* (the length counts the block's 12-byte head; the RE1 tool that made the 320 x 240 backgrounds wrote only the
+         * pixels' 2 x width x height: such a block is that and its head) */
+        const uint64_t step = b == 2 * w * h ? b + 12 : b;
+        if (step < 12 + 2 * w * h || step > n - at) return 0;
+        at += step;
+    }
+    return at;
+}
+
 static int repak_recognise(const vg_reader *c)
 {
     if (c->size < 3 || c->size > MAXIN) return 0;
@@ -63,6 +89,16 @@ static int repak_recognise(const vg_reader *c)
     if (!s) return 0;
     uint64_t dn = 0;
     int ok = sr_rd(c, 0, s, (size_t)c->size) == VG_OK && walk(s, (size_t)c->size, &dn) == c->size && dn > 0 && dn <= SR_MAX_SEG;
+    /* (arc-recognise, 12-22) and the stream one whole TIM picture: a stream that walks to its end code took 8-byte
+     * records of SimCity 4, Splinter Cell and Myst */
+    if (ok) {
+        relzw *w = relzw_new();
+        unsigned char *d = malloc((size_t)dn ? (size_t)dn : 1);
+        size_t got = 0;
+        ok = w && d && relzw_decode(w, s, (size_t)c->size, d, (size_t)dn, &got) != SIZE_MAX && got == dn && tim_size(d, dn) == dn;
+        free(d);
+        relzw_free(w);
+    }
     free(s);
     return ok;
 }

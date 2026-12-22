@@ -11,7 +11,7 @@
  * "CONTAINER?" when it holds other formats' signatures, or is dense (7.5 bits a byte or more) and big, unless it starts as a
  * media file (Ogg, RIFF, PNG, JPEG, MP3, MP4, Bink, Smacker, DDS, FLAC, Matroska).
  *
- *   plugprobe [--depth N] [--max-decode BYTES] [--scan BYTES] [--quiet-plain] <file or folder>...
+ *   plugprobe [--depth N] [--max-decode BYTES] [--scan BYTES] [--quiet-plain] [--every] <file or folder>...
  *     --depth N           recurse at most N levels (default 8)
  *     --max-decode BYTES  do not decode a coded container larger than this (default 4 GiB): its members are listed,
  *                         not probed
@@ -23,6 +23,9 @@
  *     --dump-head HEX     only copies of items whose first bytes are these (hex)
  *     --only PATH         probe only the members on the way to PATH and under it (PATH as this tool prints it; compared
  *                         from its first '#'), so one deep member is reached without walking the rest
+ *     --every             also name, on each item's line, every other plugin that recognises it ("every=NAME v:L" when
+ *                         it lists it, ":R" refuses it, ":S" reads side inputs): a file two formats take shows a
+ *                         recognise that is too loose
  *
  * Decoded content goes to unnamed temporary files ($TMPDIR, else /tmp): point TMPDIR at SSD scratch, and run it under
  * a memory limit when it walks real files. Exit 0; 2 on a usage error. */
@@ -37,7 +40,7 @@
 #include <string.h>
 #include <sys/stat.h>
 
-static int MAXDEPTH = 8, QUIET = 0;
+static int MAXDEPTH = 8, QUIET = 0, EVERY = 0;
 static const char *DUMPDIR = NULL, *DUMPPAT = NULL;   /* --dump DIR PATTERN: write items whose path holds PATTERN */
 static unsigned DUMPN = 0, DUMPMAX = 50;
 static unsigned char DUMPHEAD[16]; static size_t DUMPHEADN = 0;   /* --dump-head HEX: only items starting so */
@@ -242,15 +245,30 @@ static void probe(const vg_reader *r, const char *path, int depth)
         else free_list(&l2);
     }
     for (char *c = refused; *c; ++c) if (*c == '\t' || *c == '\n' || *c == '\r') *c = ' ';
+    /* (--every) every other plugin whose recognise is true, with what its list says: "NAME v:L" (lists it), ":R" (refuses
+     * it), ":S" (reads side inputs, not run): two formats that both take one file means one of them is too loose */
+    char every[1200] = "";
+    for (const vg_plugin *const *p = vg_plugins; EVERY && *p; ++p) {
+        if (*p == took || !(*p)->recognise || !(*p)->recognise(r)) continue;
+        char st = 'S';
+        if (!(*p)->nsides) {
+            mlist l2 = { 0 };
+            st = (*p)->list(r, collect, &l2, why, sizeof why) == VG_OK ? 'L' : 'R';
+            free_list(&l2);
+        }
+        size_t o = strlen(every);
+        if (o + 32 < sizeof every) snprintf(every + o, sizeof every - o, "%s%s %u:%c", o ? "," : "every=", (*p)->name, (*p)->version, st);
+    }
     int suspect = 0;
     if (!took) {
         hints(r, hint, sizeof hint, &suspect);
-        if (!QUIET || suspect || depth == 0 || refused[0])
-            printf("%d\t%s\t%llu\t%s%s\t%s\t%s%s\t%s\n", depth, path, (unsigned long long)r->size, side ? "needs-sides:" : "none",
-                   side ? sides : "", hex, hint, suspect ? " CONTAINER?" : "", refused);
+        if (!QUIET || suspect || depth == 0 || refused[0] || every[0])
+            printf("%d\t%s\t%llu\t%s%s\t%s\t%s%s\t%s%s%s\n", depth, path, (unsigned long long)r->size, side ? "needs-sides:" : "none",
+                   side ? sides : "", hex, hint, suspect ? " CONTAINER?" : "", refused, every[0] ? "\t" : "", every);
         return;
     }
-    printf("%d\t%s\t%llu\t%s %u (%zu files)\t%s\n", depth, path, (unsigned long long)r->size, took->name, took->version, l.n, hex);
+    printf("%d\t%s\t%llu\t%s %u (%zu files)\t%s%s%s\n", depth, path, (unsigned long long)r->size, took->name, took->version, l.n, hex,
+           every[0] ? "\t" : "", every);
     FILE *ct = NULL;
     vg_reader content = { 0 };
     fsrc cf;
@@ -352,6 +370,7 @@ int main(int argc, char **argv)
     int k = 1;
     for (; k < argc && argv[k][0] == '-' && argv[k][1] == '-'; ++k) {
         if (!strcmp(argv[k], "--quiet-plain")) QUIET = 1;
+        else if (!strcmp(argv[k], "--every")) EVERY = 1;
         else if (k + 1 < argc && !strcmp(argv[k], "--depth")) MAXDEPTH = atoi(argv[++k]);
         else if (k + 1 < argc && !strcmp(argv[k], "--max-decode")) MAXDEC = strtoull(argv[++k], NULL, 10);
         else if (k + 1 < argc && !strcmp(argv[k], "--scan")) SCAN = strtoull(argv[++k], NULL, 10);
@@ -369,7 +388,7 @@ int main(int argc, char **argv)
         else { fprintf(stderr, "plugprobe: unknown option %s\n", argv[k]); return 2; }
     }
     if (k >= argc) {
-        fprintf(stderr, "usage: plugprobe [--depth N] [--max-decode BYTES] [--scan BYTES] [--quiet-plain] [--dump DIR PATTERN] [--dump-max N] <file or folder>...\n"
+        fprintf(stderr, "usage: plugprobe [--depth N] [--max-decode BYTES] [--scan BYTES] [--quiet-plain] [--every] [--dump DIR PATTERN] [--dump-max N] <file or folder>...\n"
                         "  each item: depth, path (container#PLUGIN:member), size, the plugin that took it (or none), first 16 bytes, hints\n");
         return 2;
     }

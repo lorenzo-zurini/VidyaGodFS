@@ -45,6 +45,10 @@ extern "C" {
  * than cap bytes, the stream running out). */
 size_t re2lz_decode(const unsigned char *src, size_t n, unsigned char *out, size_t cap, size_t *dn);
 
+/* Whether src[0, n) is exactly one stream: it decodes (to at most cap bytes, one or more) and its end block's last bit is
+ * in its last byte. 1 or 0 (also 0 when the room cannot be had). A format with no magic checks its streams with it. */
+int re2lz_whole(const unsigned char *src, size_t n, size_t cap);
+
 /* The record of the stream src[0, n) (the bytes re2lz_decode used) whose decoded bytes are dec[0, dn): malloc'd into
  * *rec, *nrec. 0; -1 when src does not decode to dec; -2 out of memory. */
 int re2lz_record(const unsigned char *src, size_t n, const unsigned char *dec, size_t dn, unsigned char **rec, size_t *nrec);

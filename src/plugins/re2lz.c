@@ -209,6 +209,16 @@ size_t re2lz_decode(const unsigned char *src, size_t n, unsigned char *out, size
     return decode_cb(src, n, out, cap, dn, NULL, NULL);
 }
 
+int re2lz_whole(const unsigned char *src, size_t n, size_t cap)
+{
+    if (n < 8 || cap == 0) return 0;
+    unsigned char *out = malloc(cap);
+    size_t dn = 0;
+    const int ok = out && re2lz_decode(src, n, out, cap, &dn) == n && dn > 0;
+    free(out);
+    return ok;
+}
+
 /* ---- the predictor ----------------------------------------------------------------------------------------------- */
 
 typedef struct pred { uint32_t *len, *dist; } pred;   /* the longest match at each position (0: none) */

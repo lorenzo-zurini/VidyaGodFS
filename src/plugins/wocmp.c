@@ -16,7 +16,11 @@
  * first token (a TIM's first byte: a match there could only copy the window's zeros). A weak signature (one of 20,000
  * system files passed it before the last rule): the converter keeps it to .cmp files. Recognise also wants the first
  * image to begin as a TIM (10 00 00 00, a type of 0-3 or 8-9; arc-classic-b, 12-22: SimCity 4 records and UE5 shader
- * chunks passed the rest); list and decode are unchanged, so the version stays.
+ * chunks passed the rest), and (arc-recognise, 12-22) the first image to be one whole TIM of at most 4 MiB: flags
+ * of 0-3 or 8-9, its CLUT block (when bit 3 is set) and image block each at least its 12-byte head and its width x
+ * height words, the two ending exactly at the image's size (every one of the 2,686 images of the 44 real sets does;
+ * a TIM's first 8 bytes alone passed 16 Breath of Fire IV entries, Resident Evil 3 .SLD files and WinHelp's |PhrIndex).
+ * List and decode are unchanged, so the version stays.
  */
 #include "nelzss.h"
 #include "segrec.h"
@@ -97,19 +101,45 @@ static const sr_plugin SP = { "wocmp", { 'V', 'G', 'W', 'O', 'C', 'M', 'P', '1' 
 
 /* ---- the calls ------------------------------------------------------------------------------------------------------- */
 
+/* the size of the PlayStation TIM at d[0, n) from its blocks (0: not a TIM): 10 00 00 00, flags (4, 8, 16 or 24 bits a
+ * pixel: 0-3, or 8-9 for 4 and 8 bits with a CLUT), then the CLUT block when there is one and the image block, each its
+ * length (counting its 12-byte head), x, y, width (16-bit units) and height, then at least width x height 16-bit words */
+static uint64_t tim_size(const unsigned char *d, uint64_t n)
+{
+    const uint32_t fl = n < 20 ? 0xFF : rd32(d + 4);
+    if (n < 20 || rd32(d) != 0x10 || !(fl <= 3 || fl == 8 || fl == 9)) return 0;
+    uint64_t at = 8;
+    for (int blk = (rd32(d + 4) & 8) ? 0 : 1; blk < 2; ++blk) {
+        if (n - at < 12) return 0;
+        const uint64_t b = rd32(d + at), w = (uint64_t)d[at + 8] | (uint64_t)d[at + 9] << 8;
+        const uint64_t h = (uint64_t)d[at + 10] | (uint64_t)d[at + 11] << 8;
+        if (b < 12 + 2 * w * h || b > n - at) return 0;
+        at += b;
+    }
+    return at;
+}
+
+#define WC_TIM_MAX (4u << 20)   /* a first image of at most this many bytes is looked at (PlayStation VRAM is 1 MiB) */
+
 static int wc_recognise(const vg_reader *c)
 {
-    uint32_t n;
+    uint32_t n, *sizes;
     uint64_t sum;
-    if (!wc_head(c, &n, NULL, &sum)) return 0;
-    /* (arc-classic-b) the first image must begin as a PlayStation TIM: 10 00 00 00 and a type of 0-3 or 8-9 with zeros
-     * after it; without this, SimCity 4 records and UE5 shader chunks passed the head's checks */
-    const uint64_t at = 4 + 4 * (uint64_t)n;
-    unsigned char s[64], d[8];
-    const size_t k = c->size - at < sizeof s ? (size_t)(c->size - at) : sizeof s;
+    if (!wc_head(c, &n, &sizes, &sum)) return 0;
+    /* (arc-classic-b) the first image must begin as a PlayStation TIM; (arc-recognise, 12-22) and be one whole TIM: its
+     * CLUT and image blocks end exactly at its size, as all 2,686 images of the 44 real sets do (a TIM's head alone
+     * passed Breath of Fire IV data, Resident Evil 3 .SLD files and WinHelp's |PhrIndex) */
+    const uint64_t at = 4 + 4 * (uint64_t)n, first = sizes[0];
+    free(sizes);
+    if (first < 20 || first > WC_TIM_MAX) return 0;
+    const uint64_t want = first + first / 8 + 64, k = c->size - at < want ? c->size - at : want;
+    unsigned char *s = malloc((size_t)k), *d = malloc((size_t)first);
     size_t used;
-    if (sr_rd(c, at, s, k) != VG_OK || nelz_decode(WC_BITS, s, k, d, 8, &used) != 8) return 0;
-    return d[0] == 0x10 && !d[1] && !d[2] && !d[3] && (d[4] <= 3 || d[4] == 8 || d[4] == 9) && !d[5] && !d[6] && !d[7];
+    int ok = s && d && sr_rd(c, at, s, (size_t)k) == VG_OK && nelz_decode(WC_BITS, s, (size_t)k, d, first, &used) == first
+             && tim_size(d, first) == first;
+    free(s);
+    free(d);
+    return ok;
 }
 
 static int wc_list(const vg_reader *c, vg_member_fn fn, void *user, char *err, size_t errlen)

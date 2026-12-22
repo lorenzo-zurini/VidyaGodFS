@@ -32,6 +32,9 @@
  * lzo999.h (lzo1x_999 + optimize, clean room): its record is lzo999's corrections; arg the predictor's version (1).
  * Decode takes K_L9 where lzo999 makes the stream again, else what version 1 takes. Version 1 is unchanged.
  *
+ * Recognised: the chunks adding up with one chunk 0 and one file list chunk, and the file list read as the listing reads
+ * it (arc-recognise, 12-22: the chunk walk alone took X-Ray's level files, chunk files with a chunk 1 of their own).
+ *
  * Bounds: a file list of at most 256 MiB decoded and 64 MiB stored; a compressed file of at most SR_MAX_SEG bytes stored
  * and decoded (a larger one refuses the archive).
  */
@@ -341,11 +344,19 @@ static const sr_plugin SP2 = { "xrdb", { 'V', 'G', 'X', 'R', 'D', 'B', '0', '2' 
 
 /* ---- the calls ------------------------------------------------------------------------------------------------------- */
 
+/* (arc-recognise, 12-22) recognised only when the file list reads as the listing reads it (xopen: LZHUF, plain or masked
+ * by a known key, every entry inside the list and every file inside chunk 0): X-Ray's level files (build.lights,
+ * level.hom, level.ps_static inside the .db archives) are chunk files with a chunk 1 too, which the chunk walk alone took
+ * and the listing then refused (a "refused container" for a plain file). What it lists is unchanged: the versions stay. */
 static int xrdb_recognise(const vg_reader *c)
 {
     uint64_t a, b, d, e;
     uint32_t id;
-    return c->size >= 16 && walk(c, &a, &b, &d, &e, &id) && (id == 1 || id == 0x80000001u);
+    if (c->size < 16 || !walk(c, &a, &b, &d, &e, &id) || (id != 1 && id != 0x80000001u)) return 0;
+    xarc x;
+    const int ok = xopen(&x, c, NULL, 0) == VG_OK;
+    xfree(&x);
+    return ok;
 }
 
 static int xrdb_list(const vg_reader *c, vg_member_fn fn, void *user, char *err, size_t errlen)

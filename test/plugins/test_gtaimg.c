@@ -87,9 +87,18 @@ static void case_v1(void)
     CHECK(P1->recognise != NULL);
     ptest_mem m;
     vg_reader r = ptest_reader(&m, img, 5 * 2048);
-    CHECK(P1->recognise(&r) == 1);
-    r = ptest_reader(&m, img, 5 * 2048 - 1);
-    CHECK(P1->recognise(&r) == 0);
+    CHECK(P1->recognise(&r) == 0);   /* (never by its bytes alone: the converter offers it *.img beside a .dir) */
+    CHECK(list1(img, 5 * 2048 - 1, d.p, d.n, &L, err) == VG_ERR);   /* (not a whole number of sectors) */
+    ps_free_listing(&L);
+    {   /* a part sector after entries that all fit: refused for the part sector alone */
+        ptest_buf d2 = { 0 };
+        ent(&d2, 0, 2, 0, "radar00.txd", 0);
+        CHECK(list1(img, 4 * 2048 + 100, d2.p, d2.n, &L, err) == VG_ERR);
+        ps_free_listing(&L);
+        CHECK(list1(img, 4 * 2048, d2.p, d2.n, &L, err) == VG_OK && L.n == 1);
+        ps_free_listing(&L);
+        free(d2.p);
+    }
     CHECK(list1(img, 5 * 2048, d.p, d.n, &L, err) == VG_OK && L.n == 5 && L.order_ok);
     const lmember *a = ps_find(&L, "radar00.txd"), *b = ps_find(&L, "radar00.txd~2"), *c = ps_find(&L, "BET.ifp"), *z = ps_find(&L, "nothing.dff");
     CHECK(a && a->at == 0 && a->size == 4096 && b && b->at == 4 * 2048 && c && c->at == 4096 && z && z->size == 0);
@@ -159,7 +168,7 @@ static void real(const char *spec)
         unsigned char *t = ptest_slurp(dir, &tn);
         ptest_mem mt;
         vg_reader side = ptest_reader(&mt, t, tn);
-        CHECK(P1->recognise(&r) == 1);
+        CHECK(P1->recognise(&r) == 0);
         ok = t && P1->list_sides(&r, &side, ps_collect, &L, err, sizeof err) == VG_OK;
         free(t);
     } else {
