@@ -117,17 +117,24 @@ static size_t u4(unsigned char *p, uint32_t clip2_off, uint32_t stream2)
     size_t q = 20;
     memcpy(p + q, "4.0.1f2", 8); q += 8;
     w32(p + q, 5); w32(p + q + 4, 0); w32(p + q + 8, 0); q += 12;     /* (platform, no types, big ids off) */
-    w32(p + q, 4); q += 4;
-    const uint32_t st[4] = { 0, 64, 112, 160 }, sz[4] = { 64, 36, 36, 60 }, cl[4] = { 28, 83, 83, 83 };
-    for (int i = 0; i < 4; ++i) { w32(p + q, (uint32_t)i + 1); w32(p + q + 4, st[i]); w32(p + q + 8, sz[i]); w32(p + q + 12, cl[i]); p[q + 16] = (unsigned char)cl[i]; q += 20; }
-    wbe(p, (uint32_t)(q - 20)); wbe(p + 4, 512 + 220); wbe(p + 8, 9); wbe(p + 12, 512);
+    w32(p + q, 5); q += 4;
+    /* (object 0, a texture, and object 4, a clip with one word more, are shaped as streamed clips over [500, 3000):
+     * neither is one, so neither is read) */
+    const uint32_t st[5] = { 0, 64, 112, 160, 224 }, sz[5] = { 36, 36, 36, 60, 40 }, cl[5] = { 28, 83, 83, 83, 83 };
+    for (int i = 0; i < 5; ++i) { w32(p + q, (uint32_t)i + 1); w32(p + q + 4, st[i]); w32(p + q + 8, sz[i]); w32(p + q + 12, cl[i]); p[q + 16] = (unsigned char)cl[i]; q += 20; }
+    wbe(p, (uint32_t)(q - 20)); wbe(p + 4, 512 + 300); wbe(p + 8, 9); wbe(p + 12, 512);
+    for (int k = 0; k < 5; k += 4) {
+        unsigned char *o = p + 512 + st[k];
+        w32(o, 6); memcpy(o + 4, "decoy_", 6);
+        w32(o + 12, 2); w32(o + 16, 20); w32(o + 20, 0); w32(o + 24, 2); w32(o + 28, 2500); w32(o + 32, 500);
+    }
     for (int k = 1; k < 4; ++k) {
         unsigned char *o = p + 512 + st[k];
         w32(o, 6); memcpy(o + 4, k == 3 ? "inmemo" : "clip_a", 6);
         w32(o + 12, 2); w32(o + 16, 20); w32(o + 20, 0); w32(o + 24, k == 3 ? 1 : (k == 2 ? stream2 : 2));
         w32(o + 28, k == 1 ? 1000 : k == 2 ? 2000 : 28); w32(o + 32, k == 1 ? 0 : k == 2 ? clip2_off : 0x46464952);
     }
-    return 512 + 220;
+    return 512 + 300;
 }
 
 static void t_unityress2(void)
