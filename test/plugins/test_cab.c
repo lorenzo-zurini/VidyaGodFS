@@ -331,7 +331,7 @@ static int explicit_csums;   /* blocks whose checksum the last record keeps (nei
 static int msz_blocks, msz_family;   /* the last record's MSZIP blocks, and those of them that are zlib family units */
 static int rec_parts, rec_splits;    /* (version 8) a set's record: its folders' parts, and the frames split over two cabinets */
 static size_t msz_family_at;         /* (where the last family unit is, for the refusal test) */
-static void rec_methods(const uint8_t *r, size_t rn, int cnt[7])
+static void rec_methods(const uint8_t *r, size_t rn, int cnt[8])
 {
     explicit_csums = 0;
     msz_blocks = msz_family = 0;
@@ -373,11 +373,12 @@ static void rec_methods(const uint8_t *r, size_t rn, int cnt[7])
                 u += sn;
             }
         }
-        if (m == 2 || m == 3 || m == 5) i++;
-        if (m == 2 || m == 5) { gv(p, n, &i); gv(p, n, &i); }
+        if (m == 2 || m == 3 || m == 5 || m == 7) i++;
+        if (m == 2 || m == 5 || m == 7) { gv(p, n, &i); gv(p, n, &i); }
+        if (m == 7) i++;   /* (version 8: a compressor started anew, its variant) */
         if (m == 3) { i++; gv(p, n, &i); gv(p, n, &i); gv(p, n, &i); }
         if (m == 4 || m == 6) gv(p, n, &i);   /* (version 3: the payloads kept; version 6: a KEPT folder's) */
-        if (m >= 0 && m < 7) cnt[m]++;
+        if (m >= 0 && m < 8) cnt[m]++;
     }
 }
 
@@ -401,7 +402,7 @@ static const mem *lst_find(const lst *L, const char *p) { for (size_t i = 0; i <
 static char tmpdir[4096];
 static int have_cabextract;
 
-typedef struct rt { size_t record, content; int methods[7], explicit, mblocks, mfamily; int ok; lst L; ptest_buf c, r; } rt;
+typedef struct rt { size_t record, content; int methods[8], explicit, mblocks, mfamily; int ok; lst L; ptest_buf c, r; } rt;
 
 static int encode_all(const ptest_buf *c, const ptest_buf *r, const uint8_t *cab, size_t n, int backwards)
 {
@@ -650,6 +651,7 @@ typedef struct sfold { unsigned type; int nb; uint8_t **pay; uint32_t *n, *un; }
 typedef struct sfile { const char *name; unsigned ifolder; uint32_t off, n; } sfile;
 
 static int set_icab = -1;   /* (version 8's tests) the cabinet's iCabinet, else 1 when it names a previous cabinet, 0 when not */
+static int set_csum0;       /* (version 8's tests) every CFDATA's checksum 0 (not computed) */
 
 /* an MSCF of these folders and files; flags 1: a previous cabinet named, 2: a next one */
 static uint8_t *set_cab(unsigned flags, const sfold *fo, int nf, const sfile *fi, int nfi, size_t *outn)
@@ -680,7 +682,7 @@ static uint8_t *set_cab(unsigned flags, const sfold *fo, int nf, const sfile *fi
             w16(hd + 4, fo[f].n[k]); w16(hd + 6, fo[f].un[k]);
             uint32_t s = csum(fo[f].pay[k], fo[f].n[k], 0);
             s = csum(hd + 4, 4, s);
-            w32(hd, s);
+            w32(hd, set_csum0 ? 0 : s);
             bput(&h, hd, 8); bput(&h, fo[f].pay[k], fo[f].n[k]);
         }
     CHECK(h.n == total);
@@ -859,6 +861,18 @@ static void test_set8(void)
     CHECK(R.content == n - set_data(A, 2) - set_data(B, 2) + 2 * NS + NL);
     CHECK(R.record < 300);
     fprintf(stderr, "set of two, joined: %zu bytes, content %zu, record %zu\n", n, R.content, R.record);
+    /* the second cabinet's checksums all zero: the split frame's two CFDATA keep their own checksum modes */
+    {
+        size_t zn[2] = { cn[0], 0 }, sz;
+        uint8_t *z[2] = { cc[0], NULL };
+        set_csum0 = 1; z[1] = set_cab(1, B, 2, fb, 3, &zn[1]); set_csum0 = 0;
+        uint8_t *sz0 = join((const uint8_t *const *)z, zn, 2, &sz);
+        rt RZ;
+        CHECK(roundtrip(sz0, sz, "set of two, the second's checksums zero (v8)", 0, 16, &RZ));
+        CHECK(member_is(&RZ, "span.dll", code + sp_at, sp_n) && RZ.L.n == 8 && rec_splits == 1 && RZ.explicit == 0);
+        rt_free(&RZ);
+        free(sz0); free(z[1]);
+    }
     /* versions 1-7 refuse a CAB/8 record */
     {
         ptest_mem mc, mr;
@@ -1271,7 +1285,30 @@ int main(void)
         CHECK(roundtrip(cab, n, "LZX by MAKECAB then ITSS, version 4", 0, 16, &R4));
         CHECK(R4.methods[2] == 1 && R4.methods[5] == 0 && R4.methods[3] + R4.methods[4] == 2);
         fprintf(stderr, "MAKECAB then ITSS: methods %d %d %d %d %d %d\n", R4.methods[0], R4.methods[1], R4.methods[2], R4.methods[3], R4.methods[4], R4.methods[5]);
+        const size_t rec4 = R4.record;
         rt_free(&R4);
+        /* version 8: a later folder's compressor started anew (method 7, here the third's: the second is made by the
+         * MAKECAB compressor carried on as well): every folder made again; version 7 refuses the record; random reads
+         * start the chain at the new one */
+        const vg_plugin *Pv = P;
+        P = vg_plugin_find("CAB", 8);
+        CHECK(roundtrip(cab, n, "LZX by MAKECAB then ITSS, version 8", have_cabextract, 48, &R4));
+        CHECK(R4.methods[2] >= 1 && R4.methods[7] >= 1 && R4.methods[2] + R4.methods[5] + R4.methods[7] == 3 && R4.methods[3] + R4.methods[4] == 0);
+        CHECK(R4.record < 400 && R4.record < rec4);
+        CHECK(member_is(&R4, "code.exe", code, N2) && member_is(&R4, "text.txt", text, N2) && member_is(&R4, "mix.bin", mix, N4));
+        fprintf(stderr, "MAKECAB then ITSS, version 8: record %zu (version 4: %zu), methods %d %d %d %d %d %d %d %d\n", R4.record, rec4, R4.methods[0], R4.methods[1], R4.methods[2], R4.methods[3], R4.methods[4], R4.methods[5], R4.methods[6], R4.methods[7]);
+        {
+            ptest_mem mc, mr;
+            vg_reader rc = ptest_reader(&mc, R4.c.p, R4.c.n), rr = ptest_reader(&mr, R4.r.p, R4.r.n);
+            char e7[512];
+            const vg_plugin *Q7 = vg_plugin_find("CAB", 7);
+            void *E7 = Q7->encoder_open(&rc, &rr, e7, sizeof e7);
+            CHECK(E7 == NULL);
+            if (E7) Q7->encoder_close(E7);
+        }
+        if (fuzz) fuzz_cab(cab, n, fuzz / 5, "LZX MAKECAB then ITSS version 8");
+        rt_free(&R4);
+        P = Pv;
         free(cab);
         P = P2;
     }
