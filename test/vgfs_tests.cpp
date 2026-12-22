@@ -11808,7 +11808,7 @@ TEST(pcarch_formats_through_the_host) {
         CHECK(X.Ok && PcaIn(X, "data/ammo.xml", A) && PcaIn(X, "art/fx.xml", Bs) && X.R.size() < 400);
     }
     {   // Wipeout .cmp: two images and one 13-bit Nelson LZSS stream of them
-        const std::string Im = std::string("\x10\0\0\0", 4) + Bs, All = Im + A;
+        const std::string Im = std::string("\x10\0\0\0\x08\0\0\0", 8) + Bs, All = Im + A;   // (a TIM head: id 0x10, type 8, as WOCMP's recognise wants)
         nelz *Z = nelz_new(13);
         std::vector<uint8_t> S(All.size() * 2 + 64);
         const size_t Sn = nelz_encode(Z, reinterpret_cast<const unsigned char *>(All.data()), All.size(), S.data(), S.size());
