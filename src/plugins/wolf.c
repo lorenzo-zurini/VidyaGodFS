@@ -25,7 +25,8 @@
  * VSWAP, as id's PM_Startup reads it: the number of chunks, the first sprite's and the first sound's (16-bit
  * little-endian each), a 32-bit offset per chunk (0: no bytes), a 16-bit length per chunk, then the pages.
  * MEMBERS: "walls/NNNN", "sprites/NNNN", "sounds/NNNN" (numbers within each part, four digits), each one range of the
- * file. Recognised: a header that fits, the parts in order, every chunk inside the file and none overlapping.
+ * file. Recognised: a header that fits, walls first (at least one), the sounds' list last, every chunk inside the file
+ * and none overlapping, and the last page ending at the file's end.
  *
  * AUDIOT, as id's CA_CacheAudioChunk reads it: AUDIOHED (the side) holds 32-bit little-endian offsets, one per chunk
  * and the end; a chunk runs to the next offset. MEMBERS: every chunk with bytes, "NNNN", one range of the file.
@@ -299,17 +300,18 @@ static int vswap_parse(const vg_reader *c, vgarc_entry **out, size_t *nout, char
     if (c->size < 6 || rd(c, 0, h, 6) != VG_OK) { seterr(err, errlen, "wolfvswap: not a VSWAP file"); return VG_ERR; }
     const uint32_t n = le16(h), spr = le16(h + 2), snd = le16(h + 4);
     const uint64_t hl = 6 + 6ull * n;
-    if (!n || spr > snd || snd > n || hl > c->size) { seterr(err, errlen, "wolfvswap: not a VSWAP file (its header)"); return VG_ERR; }
+    if (!n || !spr || spr > snd || snd >= n || hl > c->size) { seterr(err, errlen, "wolfvswap: not a VSWAP file (its header)"); return VG_ERR; }
     unsigned char *d = malloc((size_t)hl);
     vgarc_entry *e = calloc(n, sizeof *e);
     char *nm = malloc((size_t)n * 16);
     int rc = VG_ERR;
     if (!d || !e || !nm) { seterr(err, errlen, "wolfvswap: out of memory"); goto done; }
     if (rd(c, 0, d, (size_t)hl) != VG_OK) { seterr(err, errlen, "wolfvswap: the header does not read"); goto done; }
-    uint64_t end = hl;
+    uint64_t end = hl, last = 0;
     for (uint32_t i = 0; i < n; ++i) {
         const uint64_t o = le32(d + 6 + 4 * i), l = le16(d + 6 + 4ull * n + 2 * i);
         if (o && (o < end || l > c->size - o || o > c->size)) { seterr(err, errlen, "wolfvswap: chunk %u is outside the file or overlaps", i); goto done; }
+        if (o && o + l > last) last = o + l;
         if (o) end = o + l;
         const char *part = i < spr ? "walls" : i < snd ? "sprites" : "sounds";
         const uint32_t k = i < spr ? i : i < snd ? i - spr : i - snd;
@@ -318,6 +320,7 @@ static int vswap_parse(const vg_reader *c, vgarc_entry **out, size_t *nout, char
         e[i].at = o && l ? o : 0;
         e[i].n = o ? l : 0;
     }
+    if (last != c->size) { seterr(err, errlen, "wolfvswap: its last page does not end at the file's end"); goto done; }
     *out = e;
     *nout = n;
     *names = nm;

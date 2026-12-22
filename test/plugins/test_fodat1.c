@@ -117,6 +117,14 @@ int main(int argc, char **argv)
         if (!strstr(err, why[bad])) fprintf(stderr, "  bad %d: %s\n", bad, err);
         free_listing(&l); free(x.p);
     }
+    /* a TGA's header (00 00 02 00, zeros, sizes) is not a Fallout data file */
+    {
+        unsigned char tga[200] = { 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 1, 0x20, 8 };
+        for (int i = 18; i < 200; ++i) tga[i] = (unsigned char)(i * 37);
+        ptest_mem m;
+        vg_reader rr = ptest_reader(&m, tga, sizeof tga);
+        CHECK(!P->recognise(&rr));
+    }
     free(a); free(b); free(c0);
     return PTEST_DONE();
 }

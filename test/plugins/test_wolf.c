@@ -6,7 +6,7 @@
  * member, decoded, made again bit for bit; a tree in which one byte has two leaves (a chunk coded with the second one
  * is kept RAW, its decoded bytes still the member's); refused: a dictionary that is not a tree, offsets out of order.
  * WOLFVSWAP: a page file with walls, sprites (one left out) and sounds; refused: pages that overlap or run past the
- * end. WOLFAUD: chunks by AUDIOHED's offsets; refused: offsets past the end. Random damage never crashes any of them.
+ * end, a header with no walls (a small file of zeros); WOLFAUD: chunks by AUDIOHED's offsets; refused: offsets past the end. Random damage never crashes any of them.
  *
  *   vgfs_ptest_wolf                                   the synthetic tests
  *   vgfs_ptest_wolf NAME FILE[=SIDE1,SIDE2]…          real files through plugin NAME (WOLFVGA, WOLFVSWAP, WOLFAUD)
@@ -225,6 +225,11 @@ int main(int argc, char **argv)
         rr.size = v.n;
         v.p[2] = 5;   /* (the first sprite after the first sound) */
         CHECK(!P->recognise(&rr));
+        /* a small file of a count of 1 and zeros (Sonic CD's StageConfig.bin) is not a page file */
+        static const unsigned char cfg[24] = { 1, 0 };
+        ptest_mem cm;
+        vg_reader cr = ptest_reader(&cm, cfg, sizeof cfg);
+        CHECK(!P->recognise(&cr));
         free(v.p); free(pages);
     }
 

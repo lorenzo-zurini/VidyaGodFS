@@ -101,7 +101,8 @@ const vg_plugin vg_plugin_fodat2 = {
  * LAYOUT FODAT1/1 = segs.h's record with magic "VGFODAT1": the header, the directory, each block's header and the
  * bytes between files RAW; stored files and blocks COPY; LZSS blocks OLZSS. A file whose blocks do not add up to its size
  * keeps the rest of its bytes RAW and zeros for what is missing.
- * Recognised: a header and directory that read whole, files inside the file and not overlapping.
+ * Recognised: a header whose third word is 0, a directory that reads whole with names of printable ASCII and at least
+ * one file, files inside the file and not overlapping.
  */
 #include "segs.h"
 
@@ -122,6 +123,12 @@ static int cmp_f1(const void *x, const void *y)
     return a < b ? -1 : a > b;
 }
 
+static int printable(const unsigned char *s, size_t n)
+{
+    for (size_t i = 0; i < n; ++i) if (s[i] < 0x20 || s[i] >= 0x7F) return 0;
+    return 1;
+}
+
 static void a1free(a1 *a) { free(a->f); free(a->names); memset(a, 0, sizeof *a); }
 
 /* the directory read from its first dn64 bytes; *cut: it runs past them */
@@ -132,7 +139,7 @@ static int a1read_n(const vg_reader *c, a1 *a, uint64_t dn64, int *cut, char *er
     unsigned char h[16];
     if (c->size < 16 || c->size > UINT32_MAX || rd(c, 0, h, 16) != VG_OK) { seterr(err, errlen, WHO1 ": not a Fallout data file"); return VG_ERR; }
     const uint32_t nd = be32v(h);
-    if (!nd || nd > 65536 || 16ull + 17ull * nd > c->size) { seterr(err, errlen, WHO1 ": %u folders do not fit", nd); return VG_ERR; }
+    if (!nd || nd > 65536 || 16ull + 17ull * nd > c->size || be32v(h + 8) != 0) { seterr(err, errlen, WHO1 ": not a Fallout data file (its header)"); return VG_ERR; }
     unsigned char *d = malloc((size_t)dn64);
     char **dname = calloc(nd, sizeof *dname);
     size_t cap = 0, nf = 0, nn = 0, ncap = 0;
@@ -147,6 +154,7 @@ static int a1read_n(const vg_reader *c, a1 *a, uint64_t dn64, int *cut, char *er
         if (p >= dn64 || dn64 - p < 1u + d[p]) goto cut;
         dname[i] = malloc(d[p] + 1u);
         if (!dname[i]) { seterr(err, errlen, WHO1 ": out of memory"); goto done; }
+        if (!d[p] || !printable(d + p + 1, d[p])) { seterr(err, errlen, WHO1 ": a folder name that is not text"); goto done; }
         memcpy(dname[i], d + p + 1, d[p]);
         dname[i][d[p]] = 0;
         p += 1u + d[p];
@@ -161,6 +169,7 @@ static int a1read_n(const vg_reader *c, a1 *a, uint64_t dn64, int *cut, char *er
             if (p >= dn64 || dn64 - p < 17u + d[p]) goto cut;
             const unsigned l = d[p];
             const unsigned char *e = d + p + 1 + l;
+            if (!l || !printable(d + p + 1, l)) { seterr(err, errlen, WHO1 ": a file name that is not text"); goto done; }
             if (nf == cap) {
                 cap = cap ? cap * 2 : 1024;
                 f1 *q = realloc(F, cap * sizeof *q);
@@ -193,6 +202,7 @@ static int a1read_n(const vg_reader *c, a1 *a, uint64_t dn64, int *cut, char *er
             p += 17u + l;
         }
     }
+    if (!nf) { seterr(err, errlen, WHO1 ": no files"); goto done; }
     dir_end = p;
     ord = malloc((nf ? nf : 1) * sizeof *ord);
     if (!ord) { seterr(err, errlen, WHO1 ": out of memory"); goto done; }
