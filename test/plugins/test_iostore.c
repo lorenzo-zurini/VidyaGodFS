@@ -283,7 +283,7 @@ static void refused(void)
 
 /* a block as the test writes it: stored (method 0), an Oodle (Kraken) stream of one quantum filled with one byte, one
  * stored quantum, or an Oodle "stream" of codec 7 (not decoded: kept raw, its chunk unlisted) */
-enum { B_STORED, B_FILL, B_SQUANT, B_BAD };
+enum { B_STORED, B_FILL, B_SQUANT, B_BAD, B_OTHER };   /* (B_OTHER: an Oodle fill quantum under the method "Zlib")*/
 typedef struct bspec { int kind; size_t us; unsigned char byte; } bspec;
 
 static void oodle_block(ptest_buf *u, const bspec *b, const unsigned char *d)
@@ -315,7 +315,12 @@ static pair make2(const bspec *const *bs, const size_t *nbs, int nchunks, unsign
             B[nb].at = X.ucas.n;
             B[nb].us = (uint32_t)b->us;
             if (b->kind == B_STORED) { b_put(&X.ucas, src, b->us); B[nb].m = 0; memcpy(dec[c] + decn[c], src, b->us); }
-            else {
+            else if (b->kind == B_OTHER) {
+                const bspec f = { B_FILL, b->us, b->byte };
+                oodle_block(&X.ucas, &f, src);
+                B[nb].m = 2;
+                memset(dec[c] + decn[c], b->byte, b->us);
+            } else {
                 oodle_block(&X.ucas, b, src);
                 B[nb].m = 1;
                 if (b->kind == B_FILL) memset(dec[c] + decn[c], b->byte, b->us);
@@ -353,11 +358,12 @@ static void version2(void)
     const bspec c1[2] = { { B_FILL, BS, 'Q' }, { B_SQUANT, 500, 0 } };
     const bspec c2[1] = { { B_BAD, BS, 0 } };
     const bspec c3[2] = { { B_STORED, BS, 0 }, { B_FILL, 2000, 'Z' } };
-    const bspec *const bs[4] = { c0, c1, c2, c3 };
-    const size_t nbs[4] = { 2, 2, 1, 2 };
-    unsigned char *dec[4];
-    size_t decn[4];
-    pair X = make2(bs, nbs, 4, dec, decn);
+    const bspec c4[1] = { { B_OTHER, BS, 'W' } };
+    const bspec *const bs[5] = { c0, c1, c2, c3, c4 };
+    const size_t nbs[5] = { 2, 2, 1, 2, 1 };
+    unsigned char *dec[5];
+    size_t decn[5];
+    pair X = make2(bs, nbs, 5, dec, decn);
     listing l;
     char err[256] = "";
     ptest_mem m, sm;
@@ -396,9 +402,10 @@ static void version2(void)
     CHECK(ps_member_is(&l, "_chunks/BulkData/030000770000000000000002", c.p, dec[3], decn[3]));
     CHECK(ps_member_is(&l, "_chunks/BulkData/000000770000000000000002", c.p, dec[0], decn[0]));
     CHECK(ps_find(&l, "_chunks/BulkData/020000770000000000000002") == NULL);
+    CHECK(ps_find(&l, "_chunks/BulkData/040000770000000000000002") == NULL);   /* (an Oodle stream, but its method is not Oodle) */
     uint64_t cnt[6], by[6];
     CHECK(vg_iostore2_record_stats(&rr, cnt, by, err, sizeof err) == VG_OK);
-    CHECK(cnt[2] == 3 && cnt[3] == 3 && cnt[4] == 0 && cnt[5] == 1 && cnt[1] >= 1 && by[5] == 42);
+    CHECK(cnt[2] == 3 && cnt[3] == 3 && cnt[4] == 0 && cnt[5] == 2 && cnt[1] >= 1 && by[5] == 42 + 6);
     /* the record holds no Oodle literal: the stored quantum's 500 bytes come from the content */
     CHECK(by[3] < 200);
     fprintf(stderr, "  version 2: %zu bytes, content %zu, record %zu (Oodle records %llu bytes)\n", X.ucas.n, c.n, rec.n, (unsigned long long)by[3]);
@@ -451,7 +458,7 @@ static void version2(void)
     free(x); free(o);
     ps_free_listing(&l);
     free(c.p); free(rec.p);
-    for (int k = 0; k < 4; ++k) free(dec[k]);
+    for (int k = 0; k < 5; ++k) free(dec[k]);
     pair_free(&X);
 }
 
