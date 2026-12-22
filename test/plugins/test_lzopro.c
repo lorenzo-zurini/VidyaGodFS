@@ -23,8 +23,9 @@ static int decodes(const unsigned char *c, size_t cn, const unsigned char *in, s
     return ok;
 }
 
-static const size_t KA_LEN[6] = { 41613, 56088, 68176, 3442, 5024, 145 };
-static const uint64_t KA_HASH[6] = { 0xed9beda011964c92ull, 0x1852ebd682b61031ull, 0xf5a7de6ed8dc8ef0ull, 0x0a4705280515a73aull, 0xd7d86bbf8a07d2d4ull, 0x40c5c7865050b0a5ull };
+static const uint64_t EDGES_HASH = 0x5483ae107fa98ad0ull;
+static const size_t KA_LEN[7] = { 41613, 56088, 68176, 3442, 5024, 145, 128912 };
+static const uint64_t KA_HASH[7] = { 0xed9beda011964c92ull, 0x1852ebd682b61031ull, 0xf5a7de6ed8dc8ef0ull, 0x0a4705280515a73aull, 0xd7d86bbf8a07d2d4ull, 0x40c5c7865050b0a5ull, 0xb307117e8ddffa92ull };
 
 static const struct { int kind; size_t n; uint32_t A; size_t len; uint64_t hash; } KA[] = {
     { 1, 131072, 0, 0, 0 },     /* words: matches of every kind */
@@ -33,6 +34,7 @@ static const struct { int kind; size_t n; uint32_t A; size_t len; uint64_t hash;
     { 2, 131072, 16, 0, 0 },    /* runs (long lengths) */
     { 0, 5000, 0, 0, 0 },       /* random: literals */
     { 1, 200, 0, 0, 0 },        /* small: a literal run of 17 + n */
+    { 9, 131072, 0, 0, 0 },     /* random, a few repeats after long literal runs: the skipping decides which are found */
 };
 
 int main(int argc, char **argv)
@@ -40,7 +42,11 @@ int main(int argc, char **argv)
     int kat = argc > 1 && strcmp(argv[1], "--kat") == 0;
     for (size_t i = 0; i < sizeof KA / sizeof KA[0]; ++i) {
         unsigned char *in = malloc(KA[i].n), *c = malloc(LZOPRO_BOUND(KA[i].n));
-        pc_data(KA[i].kind, in, KA[i].n);
+        if (KA[i].kind == 9) {   /* random bytes; every 20 to 99 bytes, 4 to 11 bytes again from up to 4000 back */
+            pc_data(0, in, KA[i].n);
+            pc_state = 77;
+            for (size_t k = 5000; k + 16 < KA[i].n; k += 20 + pc_rnd() % 80) { size_t from = k - 1 - pc_rnd() % 4000, l = 4 + pc_rnd() % 8; memcpy(in + k, in + from, l); }
+        } else pc_data(KA[i].kind, in, KA[i].n);
         size_t cn = lzopro_compress(in, KA[i].n, KA[i].A, c, LZOPRO_BOUND(KA[i].n));
         CHECK(cn > 0 && decodes(c, cn, in, KA[i].n));
         if (kat) printf("    { %d, %zu, %u, %zu, 0x%016llxull },\n", KA[i].kind, KA[i].n, KA[i].A, cn, (unsigned long long)fnv(c, cn));
@@ -52,6 +58,20 @@ int main(int argc, char **argv)
         if (cn > 8) { c[cn / 2] ^= 0x20; CHECK(lzopro_find(in, KA[i].n, c, cn, &A) == 0); }
         CHECK(lzopro_compress(in, KA[i].n, KA[i].A, c2, cn / 2) == 0);   /* too small a room: nothing */
         free(in); free(c); free(c2);
+    }
+    /* blocks of every size from 0 to 299 bytes, with matches up to their end: one known hash of all their outputs */
+    {
+        uint64_t h = 0xcbf29ce484222325ull;
+        unsigned char in[300], c[LZOPRO_BOUND(300)];
+        pc_state = 5;
+        for (size_t k = 0; k < sizeof in; ++k) in[k] = (unsigned char)(k % 9 < 5 ? "match"[k % 9] : pc_rnd() % 4);
+        for (size_t n = 0; n < sizeof in; ++n) {
+            size_t cn = lzopro_compress(in, n, 0, c, sizeof c);
+            CHECK(cn >= 3 && decodes(c, cn, in, n));
+            for (size_t k = 0; k < cn; ++k) { h ^= c[k]; h *= 0x100000001b3ull; }
+        }
+        if (kat) printf("    edges 0x%016llxull\n", (unsigned long long)h);
+        else CHECK(h == EDGES_HASH);
     }
     /* the sizes at the edges: nothing looked at under 14 bytes (all literals), then the first matches */
     for (size_t n = 0; n < 40; ++n) {
