@@ -30,7 +30,7 @@ static void mask_win(unsigned char *p, size_t n)
 }
 
 /* blocks: Rayman 2's (tt 0) or Tonic Trouble's (tt 1) */
-static void blocks(ptest_buf *b, int tt, unsigned nb)
+static void blocks(ptest_buf *b, int tt, unsigned nb, int noisy)
 {
     for (unsigned k = 0; k < nb; ++k) {
         w8(b, k % 7); w8(b, k);
@@ -41,7 +41,7 @@ static void blocks(ptest_buf *b, int tt, unsigned nb)
         uint32_t size = k % 3 == 0 ? 0 : (uint32_t)(rnd() % 3000);
         w32(b, size);
         if (tt) w8(b, k & 1);
-        for (uint32_t i = 0; i < size; ++i) w8(b, i % 5 ? 0 : (unsigned)rnd());
+        for (uint32_t i = 0; i < size; ++i) w8(b, i % 5 && !noisy ? 0 : (unsigned)rnd());
     }
 }
 
@@ -49,18 +49,18 @@ static ptest_buf r2_sna(int schrage)
 {
     ptest_buf b = { 0 };
     w32(&b, 0x6AB5CC79u);
-    blocks(&b, 0, 23);
+    blocks(&b, 0, 23, 0);
     mask_num(b.p + 4, b.n - 4, 0x6AB5CC79u, schrage);
     return b;
 }
 
-static ptest_buf tt_sna(void)
+static ptest_buf tt_sna(int noisy)
 {
     ptest_buf b = { 0 };
     const char *path = "GameData\\World\\Levels\\bar\\bar.sna";
     w8(&b, (unsigned)strlen(path));
     for (const char *q = path; *q; ++q) w8(&b, (unsigned char)*q ^ 0xA5);
-    blocks(&b, 1, 17);
+    blocks(&b, 1, 17, noisy);
     mask_win(b.p, b.n);
     return b;
 }
@@ -189,9 +189,10 @@ int main(int argc, char **argv)
     if (!P) return PTEST_DONE();
     if (argc > 1) { for (int i = 1; i < argc; ++i) real_file(argv[i], NULL); return PTEST_DONE(); }
     fprintf(stderr, "CPA masks\n");
-    ptest_buf a = r2_sna(0), b = tt_sna(), c = tt_level(5000), d = tt_level(16777210u + 977);
+    ptest_buf a = r2_sna(0), b = tt_sna(0), b2 = tt_sna(1), c = tt_level(5000), d = tt_level(16777210u + 977);
     one("Rayman 2 .sna", &a, 4, "number mask");
     one("Tonic Trouble .sna", &b, 0, "window mask");
+    one("Tonic Trouble .sna, few zeros", &b2, 0, "window mask");   /* (only its path and blocks tell) */
     one("Tonic Trouble level file", &c, 0, "window mask");
     ptest_buf t = tt_rtb();
     one("Tonic Trouble .rtb", &t, 0, "window mask");
@@ -240,6 +241,14 @@ int main(int argc, char **argv)
     for (size_t i = 0; i < sizeof rb; ++i) rb[i] = i % 3 ? 0 : (unsigned char)(rnd() % 9);
     r = ptest_reader(&m, rb, sizeof rb);
     CHECK(!P->recognise(&r));
+    /* zero-rich both ways (a file of period 20: ten bytes that cancel the key, ten zeros): not recognised */
+    {
+        unsigned char z[20000];
+        for (size_t i = 0; i < sizeof z; ++i) z[i] = i % 20 < 10 ? (unsigned char)(256 - K0[i % 10]) : 0;
+        vg_reader rz = ptest_reader(&m, z, sizeof z);
+        CHECK(!P->recognise(&rz));
+    }
+    free(b2.p);
     free(a.p); free(b.p); free(c.p); free(d.p); free(e.p); free(g.p); free(t.p);
     return PTEST_DONE();
 }
