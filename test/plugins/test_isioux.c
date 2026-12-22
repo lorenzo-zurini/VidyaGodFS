@@ -33,7 +33,7 @@ static void make(ptest_buf *a, unsigned char **parts, size_t *pn, unsigned char 
     b_zeros(a, 20); b_u32(a, 1); b_u32(a, 1); b_u32(a, 4);
     put_file(a, parts[1], pn[1], 0x7d);   /* a program */
     put_file(a, parts[2], pn[2], 0x7d);   /* music */
-    put_file(a, parts[3], pn[3], 0x7a);   /* no known kind: structure */
+    put_file(a, parts[3], pn[3], 0x7d);   /* no known kind under its key: structure */
     /* the icon */
     uLongf cap = compressBound(iconn) + 16;
     compress2(z, &cap, icon, iconn, 9); *zn = cap;
@@ -48,7 +48,7 @@ static void make(ptest_buf *a, unsigned char **parts, size_t *pn, unsigned char 
 static void cases(void)
 {
     unsigned char *swf = ps_bytes(9000, 1), *dll = ps_bytes(5000, 0), *mp3 = ps_bytes(4000, 1), *odd = ps_bytes(600, 1), *icon = ps_bytes(3000, 0);
-    memcpy(swf, "CWS\x0a", 4); memcpy(dll, "MZ\x90\x00", 4); memcpy(mp3, "ID3\x03", 4); memcpy(odd, "XYZW", 4);
+    memcpy(swf, "CWS\x0a", 4); memcpy(dll, "MZ\x90\x00", 4); memcpy(mp3, "ID3\x03", 4); memcpy(odd, "CWS\x08", 4);   /* (a movie under the programs' key: not a file of this format) */
     unsigned char *parts[4] = { swf, dll, mp3, odd };
     size_t pn[4] = { 9000, 5000, 4000, 600 }, zn;
     unsigned char *z = malloc(compressBound(3000) + 16);
