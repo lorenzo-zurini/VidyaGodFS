@@ -73,6 +73,16 @@ int main(int argc, char **argv)
         ptest_buf m = mp3(30, 3, 9, 0), a = masked(&m);
         fuzz_archive("gtaadf", a.p, a.n, 60);
         fuzz_record("gtaadf", a.p, a.n, 120);
+        {   /* a record whose size is not its content's: refused */
+            ptest_buf c, rec;
+            char err[256];
+            CHECK(do_decode(a.p, a.n, &c, &rec, err) == VG_OK && rec.n == 16);
+            rec.p[8] ^= 1;
+            ptest_mem cm, rm;
+            vg_reader cr = ptest_reader(&cm, c.p, c.n), rr = ptest_reader(&rm, rec.p, rec.n);
+            CHECK(do_size(&cr, &rr, err) == UINT64_MAX && do_open(&cr, &rr, err) == NULL);
+            free(c.p); free(rec.p);
+        }
         CHECK(!recognised(&m));                 /* a plain MP3 */
         ptest_buf b = masked(&m);
         b.p[417 + 1] ^= 0x10;                   /* the second frame's header: another version */

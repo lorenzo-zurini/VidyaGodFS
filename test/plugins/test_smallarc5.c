@@ -74,7 +74,8 @@ typedef struct { const char *name; uint32_t from, n, bucket; } t17f;
 /* files t[0..k) (bytes D[from, from + n)), each into its bucket (a bucket's entries chained in order). bad: 1 the size
  * field one more, 2 the directory's offset past the end, 3 a chain looping onto its own entry, 4 an entry one byte off
  * its boundary, 5 a file reaching into the directory, 6 every bucket empty, 7 another magic, 8 two buckets heading the
- * same entry, 9 a file starting inside the 12-byte head */
+ * same entry, 9 a file starting inside the 12-byte head, 10 a byte after the directory (the size field as it was), 11 the
+ * entries packed with no padding (off their 4-byte boundaries) */
 static ptest_buf make_t17(const t17f *t, int k, int bad)
 {
     ptest_buf a = { 0 };
@@ -90,7 +91,7 @@ static ptest_buf make_t17(const t17f *t, int k, int bad)
     const uint32_t dir = (uint32_t)a.n;
     /* the entries' places: after the bucket table, each 12 bytes and the name, padded to 4 */
     uint32_t ent[16], at = 4100;
-    for (int i = 0; i < k; ++i) { ent[i] = at; at += (uint32_t)((12 + strlen(t[i].name) + 1 + 3) & ~3u); }
+    for (int i = 0; i < k; ++i) { ent[i] = at; at += (uint32_t)(bad == 11 ? 12 + strlen(t[i].name) + 1 : (12 + strlen(t[i].name) + 1 + 3) & ~3u); }
     w32(&a, 10);
     for (uint32_t b = 0; b < 1024; ++b) {
         uint32_t head = 0;
@@ -107,11 +108,12 @@ static ptest_buf make_t17(const t17f *t, int k, int bad)
         w32(&a, bad == 9 && i == 0 ? 4u : off[i]);
         w32(&a, t[i].n + (bad == 5 && i == k - 1 ? 8u : 0u));
         wbytes(&a, t[i].name, strlen(t[i].name) + 1);
-        while ((a.n - dir) % 4) w8(&a, 0);
+        while (bad != 11 && (a.n - dir) % 4) w8(&a, 0);
     }
     p32(a.p + 4, (uint32_t)a.n + (bad == 1));
     p32(a.p + 8, bad == 2 ? (uint32_t)a.n + 4 : dir);
     if (bad == 7) a.p[3] = 0x1b;
+    if (bad == 10) w8(&a, 0);
     return a;
 }
 
@@ -132,7 +134,7 @@ static void case_t17dir(void)
     at_range(&a, "Palette.pal", D + 9000, 768);
     damage("t17dir", &a, 300);
     free(a.p);
-    for (int bad = 1; bad <= 9; ++bad) {
+    for (int bad = 1; bad <= 11; ++bad) {
         ptest_buf b = make_t17(t, 5, bad);
         CHECK(refused(&b));
         if (!refused(&b)) fprintf(stderr, "  t17dir: bad %d not refused\n", bad);
