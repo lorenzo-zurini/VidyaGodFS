@@ -19,11 +19,12 @@
  * bytes: the codes are made again from them); the items as FIXES against a predictor (mslz.h's idea: LHA's match finder
  * and lazy rule: hash chains over 3 bytes, ((b0 << 5 ^ b1) << 5 ^ b2) mod 2^15, the 256 newest candidates looked at,
  * the longest match of 3 to 258 bytes within the window, the nearest of equal ones, a literal when the next position's
- * longest match is longer; Capcom's streams need no or few fixes with it); the last byte's unused bits. Any stream of the layout is made again exactly whatever made it.
+ * longest match is longer; Capcom's streams need no or few fixes with it); the last byte's unused bits. Any stream of
+ * the layout is made again exactly whatever made it.
  * RECORD LAYOUT (varints, unsigned LEB128): the 4 bytes; the block count B; B times the item count, the code-length bit
  * count and those bits (bytes, highest bit first); the fix count E and E times the items since the previous fix and the
  * item (0 a literal, 1 + ((length - 3) << 14 | (distance - 1)) a match, or RE2LZ_RUN0 + R - 1: R literals in a row); the
- * last byte's unused bits as stored (0 to 255) and their number.
+ * last byte's unused bits as stored (their number follows from the stream).
  *
  * Plain C, no global state, any thread. */
 #ifndef VG_RE2LZ_H
