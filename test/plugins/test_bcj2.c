@@ -50,11 +50,12 @@ static void reference(const unsigned char *in, size_t n, const bcj2_rule *r, con
         if (i + 4 <= n) {
             uint32_t u = (uint32_t)in[i] | (uint32_t)in[i + 1] << 8 | (uint32_t)in[i + 2] << 16 | (uint32_t)in[i + 3] << 24;
             int64_t to = (int64_t)(i + 4) + (int32_t)u;
-            if ((u >> 24 == 0 || u >> 24 == 0xFF) && to >= 0) {
-                if (r->kind == BCJ2_RULE_LIMIT) conv = (uint64_t)to < r->limit;
+            if (u >> 24 == 0 || u >> 24 == 0xFF) {
+                if (r->kind == BCJ2_RULE_LIMIT) conv = to >= 0 && (uint64_t)to < r->limit;
                 else {
                     while (fi < r->nends && r->ends[fi] <= i) ++fi;
-                    conv = fi < r->nends && (uint64_t)to >= (fi ? r->ends[fi - 1] : 0) && (uint64_t)to < r->ends[fi];
+                    if (r->kind == BCJ2_RULE_FIRST && fi == 0) conv = 1;   /* (the first file: anywhere) */
+                    else conv = fi < r->nends && to >= 0 && (uint64_t)to >= (fi ? r->ends[fi - 1] : 0) && (uint64_t)to < r->ends[fi];
                 }
             }
         }
@@ -158,13 +159,98 @@ static void case_small(void)
     CHECK(bcj2_encode(lim, sizeof lim, &L, NULL, 0, &o) == 0 && o.calln == 0 && o.mainn == 11);
     lim[1] = 5;
     CHECK(bcj2_encode(lim, sizeof lim, &L, NULL, 0, &o) == 0 && o.calln == 4 && o.call[3] == 10);
+    /* the files rule: an address at the file's end is out of it, one before it in */
+    unsigned char fe[12] = { 'a', 0xE8, 0, 0, 0, 0, 'b', 'c', 'd', 'e', 'f', 'g' };
+    uint64_t fend[2] = { 12, 20 };
+    bcj2_rule RF = { BCJ2_RULE_FILES, 0, fend, 2 };
+    fe[2] = 12 - 6;
+    CHECK(bcj2_encode(fe, sizeof fe, &RF, NULL, 0, &o) == 0 && o.calln == 0);
+    fe[2] = 11 - 6;
+    CHECK(bcj2_encode(fe, sizeof fe, &RF, NULL, 0, &o) == 0 && o.calln == 4 && o.call[3] == 11);
+    /* the first-file rule: in the first file an address past it (and before 0) converts; in the second, not */
+    bcj2_rule RF1 = { BCJ2_RULE_FIRST, 0, fend, 2 };
+    fe[2] = 40 - 6;
+    CHECK(bcj2_encode(fe, sizeof fe, &RF1, NULL, 0, &o) == 0 && o.calln == 4 && o.call[3] == 40);
+    CHECK(bcj2_encode(fe, sizeof fe, &RF, NULL, 0, &o) == 0 && o.calln == 0);
+    fe[2] = 0xF0; fe[3] = 0xFF; fe[4] = 0xFF; fe[5] = 0xFF;   /* (to 6 - 16: before the input) */
+    CHECK(bcj2_encode(fe, sizeof fe, &RF1, NULL, 0, &o) == 0 && o.calln == 4 && o.call[0] == 0xFF);
+    CHECK(bcj2_encode(fe, sizeof fe, &RF, NULL, 0, &o) == 0 && o.calln == 0);
+    fe[3] = fe[4] = fe[5] = 0;
     /* an empty input: the coder's 5 bytes */
     CHECK(bcj2_encode(in, 0, &R, NULL, 0, &o) == 0 && o.rcn == 5 && o.mainn == 0);
     outs_free(&o);
 }
 
+/* the range coder written again: the bits of the reference's decisions (and, trail, a 0 for an opcode that is the last
+ * byte), probabilities as bcj2.h says; its bytes into out, their count returned */
+static size_t ref_rc(const unsigned char *in, size_t n, const bcj2_rule *r, int trail, unsigned char *out)
+{
+    uint16_t p[258];
+    for (int k = 0; k < 258; ++k) p[k] = 1024;
+    uint64_t low = 0;
+    uint32_t range = 0xFFFFFFFFu;
+    unsigned char cache = 0;
+    size_t csize = 1, on = 0;
+    ptest_buf c = { 0 }, j = { 0 }, m = { 0 };
+    uint64_t nd;
+    reference(in, n, r, NULL, 0, &c, &j, &m, &nd);
+    /* walk the input again for the bits in order: an opcode is converted iff its address is the next in its stream */
+    size_t ci = 0, ji = 0;
+    unsigned char prev = 0;
+#define SHIFT() do { if ((uint32_t)low < 0xFF000000u || (low >> 32)) { unsigned char t = cache; do { out[on++] = (unsigned char)(t + (low >> 32)); t = 0xFF; } while (--csize); cache = (unsigned char)(low >> 24); } csize++; low = (low & 0xFFFFFF) << 8; } while (0)
+    for (size_t i = 0; i < n;) {
+        unsigned char b = in[i++];
+        int op = b == 0xE8 || b == 0xE9 || (prev == 0x0F && (b & 0xF0) == 0x80);
+        uint16_t *pr = b == 0xE8 ? &p[2 + (i >= 2 ? in[i - 2] : 0)] : b == 0xE9 ? &p[0] : &p[1];
+        prev = b;
+        if (!op) continue;
+        int bit = 0;
+        if (i < n && i + 4 <= n) {
+            uint32_t to = ((uint32_t)in[i] | (uint32_t)in[i + 1] << 8 | (uint32_t)in[i + 2] << 16 | (uint32_t)in[i + 3] << 24) + (uint32_t)(i + 4);
+            ptest_buf *d = b == 0xE8 ? &c : &j;
+            size_t *di = b == 0xE8 ? &ci : &ji;
+            if (*di + 4 <= d->n && d->p[*di] == (to >> 24) && d->p[*di + 1] == ((to >> 16) & 255) && d->p[*di + 2] == ((to >> 8) & 255) && d->p[*di + 3] == (to & 255)) bit = 1;
+            if (bit) *di += 4;
+        }
+        if (i == n && !trail) break;
+        uint32_t bound = (range >> 11) * *pr;
+        if (!bit) { range = bound; *pr = (uint16_t)(*pr + ((2048 - *pr) >> 5)); }
+        else { low += bound; range -= bound; *pr = (uint16_t)(*pr - (*pr >> 5)); }
+        while (range < (1u << 24)) { range <<= 8; SHIFT(); }
+        if (i == n) break;
+        if (bit) { prev = in[i + 3]; i += 4; }
+    }
+    for (int k = 0; k < 5; ++k) SHIFT();
+#undef SHIFT
+    free(c.p); free(j.p); free(m.p);
+    return on;
+}
+
+static void case_trailing(void)
+{
+    fprintf(stderr, "the range coder against one written here, inputs that end with an opcode\n");
+    int differs = 0;
+    for (size_t n = 3000; n < 3100; ++n) {
+        unsigned char *in = code(n);
+        in[n - 1] = 0xE8;
+        uint64_t ends[1] = { n };
+        bcj2_rule R = { BCJ2_RULE_FILES, 0, ends, 1 };
+        bcj2_out o;
+        outs(&o, n);
+        unsigned char *w = malloc(n + 16), *w0 = malloc(n + 16);
+        CHECK(bcj2_encode(in, n, &R, NULL, 0, &o) == 0);
+        size_t wn = ref_rc(in, n, &R, 1, w), w0n = ref_rc(in, n, &R, 0, w0);
+        CHECK(o.rcn == wn && memcmp(o.rc, w, wn) == 0);
+        if (w0n != wn || memcmp(w0, w, wn)) differs++;
+        free(w); free(w0); free(in);
+        outs_free(&o);
+    }
+    CHECK(differs > 0);   /* (the trailing 0 changes some of them: the case has teeth) */
+}
+
 int main(void)
 {
+    case_trailing();
     case_small();
     size_t n = 300000;
     unsigned char *in = code(n);
@@ -173,6 +259,8 @@ int main(void)
     case_rule("files rule, no exceptions", in, n, &F, NULL, 0);
     bcj2_rule L = { BCJ2_RULE_LIMIT, 1u << 17, NULL, 0 };
     case_rule("limit rule, no exceptions", in, n, &L, NULL, 0);
+    bcj2_rule F1 = { BCJ2_RULE_FIRST, 0, ends, 3 };
+    case_rule("first-file rule, no exceptions", in, n, &F1, NULL, 0);
     /* exceptions: decisions turned both ways (the reference counts the decisions; flips only where 4 bytes follow) */
     ptest_buf c = { 0 }, j = { 0 }, m = { 0 };
     uint64_t nd = 0, flip[500];

@@ -81,10 +81,11 @@ static int rule_says(const uint8_t *in, size_t i, const bcj2_rule *r, size_t *f)
     if (hi != 0 && hi != 0xFF) return 0;
     int32_t rel = (int32_t)((uint32_t)in[i] | (uint32_t)in[i + 1] << 8 | (uint32_t)in[i + 2] << 16 | (uint32_t)hi << 24);
     int64_t to = (int64_t)(i + 4) + rel;
-    if (to < 0) return 0;
-    if (r->kind == BCJ2_RULE_LIMIT) return (uint64_t)to < r->limit;
+    if (r->kind == BCJ2_RULE_LIMIT) return to >= 0 && (uint64_t)to < r->limit;
     while (*f < r->nends && r->ends[*f] <= i) ++*f;
     if (*f >= r->nends) return 0;
+    if (r->kind == BCJ2_RULE_FIRST && *f == 0) return 1;
+    if (to < 0) return 0;
     uint64_t start = *f ? r->ends[*f - 1] : 0;
     return (uint64_t)to >= start && (uint64_t)to < r->ends[*f];
 }

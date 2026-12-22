@@ -25,15 +25,17 @@ int bcj2_decode(const uint8_t *main_, size_t mainn, const uint8_t *call, size_t 
  * encoder also codes a 0 for an opcode that is the input's last byte (the decoder never reads it), as 7-Zip's do.
  * Under every rule an opcode is converted only with at least 4 bytes after it and a relative address whose high byte
  * is 0x00 or 0xFF; the address it reaches is (the position after the 4 bytes) + the relative address, signed.
- *   BCJ2_RULE_LIMIT: and that address is in [0, limit): 7-Zip 9.20's encoder (limit: the input's size, or 2^24).
+ *   BCJ2_RULE_LIMIT: and that address is in [0, limit) (an encoder that knows only the input's size).
  *   BCJ2_RULE_FILES: and that address is inside the file the 4 bytes start in (the input is the files back to back,
- *     ends[] their ends, ascending; a position past the last end converts nothing): 7-Zip 3.x's encoder.
+ *     ends[] their ends, ascending; a position past the last end converts nothing): 7-Zip 3.x's to 9.x's encoders (and 4.x's).
+ *   BCJ2_RULE_FIRST: as BCJ2_RULE_FILES, but in the first file wherever the address reaches (the encoder does not know
+ *     that file's size): 7-Zip 9.x's later encoders (BioShock Infinite's cracks).
  * The outputs: main, call and jump at most n bytes each, rc at most n + 16. */
-enum { BCJ2_RULE_LIMIT = 0, BCJ2_RULE_FILES = 1 };
+enum { BCJ2_RULE_LIMIT = 0, BCJ2_RULE_FILES = 1, BCJ2_RULE_FIRST = 2 };
 typedef struct bcj2_rule {
     int kind;
     uint64_t limit;          /* BCJ2_RULE_LIMIT */
-    const uint64_t *ends;    /* BCJ2_RULE_FILES */
+    const uint64_t *ends;    /* BCJ2_RULE_FILES, BCJ2_RULE_FIRST */
     size_t nends;
 } bcj2_rule;
 typedef struct bcj2_out {

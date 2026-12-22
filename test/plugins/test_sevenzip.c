@@ -353,6 +353,22 @@ static void case_v3(const vg_plugin *P2, const vg_plugin *P3)
     free(a.p); free(h.p); free(names.p);
 }
 
+/* the container from a content and a record: 1 its bytes are want's, 0 they differ, -1 refused */
+static int enc_all(const vg_plugin *Pv, const ptest_buf *c, const ptest_buf *r, const unsigned char *want, size_t wn)
+{
+    ptest_mem cm, rm;
+    vg_reader cr = ptest_reader(&cm, c->p, c->n), rr = ptest_reader(&rm, r->p, r->n);
+    char err[256] = "";
+    if (Pv->encoded_size(&cr, &rr, err, sizeof err) != wn) return -1;
+    void *e = Pv->encoder_open(&cr, &rr, err, sizeof err);
+    if (!e) return -1;
+    unsigned char *out = malloc(wn + 1);
+    int rc = Pv->encode(e, 0, out, wn, err, sizeof err) == VG_OK ? (memcmp(out, want, wn) == 0 ? 1 : 0) : -1;
+    Pv->encoder_close(e);
+    free(out);
+    return rc;
+}
+
 /* an LZMA stream of d[0, n) (lc lp pb, dict, fb, BT4 or BT2, 9.20 or 4.x pricing), its 5 property bytes */
 static void lzma1x(ptest_buf *o, unsigned char props[5], const unsigned char *d, size_t n, int lc, int lp, int fb, int hash, int sdk4)
 {
@@ -366,7 +382,7 @@ static void lzma1x(ptest_buf *o, unsigned char props[5], const unsigned char *d,
 /* A BCJ2 folder as 7-Zip writes one (a plain header): three LZMA coders (main; call and jump at lc0 lp2) and BCJ2, its
  * packed streams main, call, jump, range coder; two files. how: 0 7-Zip 9.x's settings; 1 an exception (a decision
  * BCJ2's rule does not make); 2 the main stream at a setting no list has (kept in the record); 3 7-Zip 4.x's (SDK 4.x
- * pricing, BT2 for call and jump). Version 3 makes it again from its output, with a record of a few hundred bytes
+ * pricing, BT2 for call and jump); 4 the first-file rule (bcj2.h). Version 3 makes it again from its output, with a record of a few hundred bytes
  * (how 2: the main stream's size more); version 2 refuses it. */
 static void case_bcj2(const vg_plugin *P2, const vg_plugin *P3, int how)
 {
@@ -381,16 +397,18 @@ static void case_bcj2(const vg_plugin *P2, const vg_plugin *P3, int how)
         int32_t rel = (int32_t)(rnd_() % 60000) - 30000;
         for (int b = 0; b < 4; ++b) in[at + 1 + b] = (unsigned char)((uint32_t)rel >> (8 * b));
     }
-    uint64_t ends[2] = { n1, n }, exc = 5;
-    bcj2_rule R = { BCJ2_RULE_FILES, 0, ends, 2 };
+    uint64_t ends[2] = { n1, n }, exc[3] = { 5, 6, 40 };
+    bcj2_rule R = { how == 4 ? BCJ2_RULE_FIRST : BCJ2_RULE_FILES, 0, ends, 2 };
     bcj2_out o = { malloc(n), malloc(n), malloc(n), malloc(n + 16), 0, 0, 0, 0 };
-    CHECK(bcj2_encode(in, n, &R, &exc, how == 1 ? 1 : 0, &o) == 0);
+    CHECK(bcj2_encode(in, n, &R, exc, how == 1 ? 3 : 0, &o) == 0);
     ptest_buf pm = { 0 }, pc = { 0 }, pj = { 0 };
     unsigned char prm[5], prc[5], prj[5];
     int s4 = how == 3;
     lzma1x(&pm, prm, o.main_, o.mainn, 3, 0, how == 2 ? 100 : 64, 4, s4);
-    lzma1x(&pc, prc, o.call, o.calln, 0, 2, s4 ? 64 : 128, s4 ? 2 : 4, s4);
-    lzma1x(&pj, prj, o.jump, o.jumpn, 0, 2, s4 ? 64 : 128, s4 ? 2 : 4, s4);
+    /* (call and jump: 9.x at fb 128 BT4; 4.x at fb 64 BT2; how 4: 9.x at fb 64 BT2, lc3 lp0 as 7-Zip 9.x writes them too) */
+    const int cfb = s4 || how == 4 ? 64 : 128, chb = s4 || how == 4 ? 2 : 4, clc = how == 4 ? 3 : 0, clp = how == 4 ? 0 : 2;
+    lzma1x(&pc, prc, o.call, o.calln, clc, clp, cfb, chb, s4);
+    lzma1x(&pj, prj, o.jump, o.jumpn, clc, clp, cfb, chb, s4);
     ptest_buf a = { 0 };
     b_put(&a, "7z\xBC\xAF\x27\x1C", 6); b_zeros(&a, 26);
     b_put(&a, pm.p, pm.n); b_put(&a, pc.p, pc.n); b_put(&a, pj.p, pj.n); b_put(&a, o.rc, o.rcn);
@@ -421,7 +439,7 @@ static void case_bcj2(const vg_plugin *P2, const vg_plugin *P3, int how)
     CHECK(ps_decode(P2, a.p, a.n, &c, &r, err) != VG_OK);
     free(c.p); free(r.p);
     char what[96];
-    snprintf(what, sizeof what, "version 3: a BCJ2 folder (%s)", how == 0 ? "7-Zip 9.x" : how == 1 ? "an exception" : how == 2 ? "a stream kept" : "7-Zip 4.x");
+    snprintf(what, sizeof what, "version 3: a BCJ2 folder (%s)", how == 0 ? "7-Zip 9.x" : how == 1 ? "an exception" : how == 2 ? "a stream kept" : how == 3 ? "7-Zip 4.x" : "the first file's size unknown");
     if (ps_round_trip(P3, what, a.p, a.n, &c, &r, 20)) {
         CHECK(c.n == n && memcmp(c.p, in, n) == 0);
         fprintf(stderr, "  %zu bytes, record %zu (main stream %zu)\n", a.n, r.n, pm.n);
@@ -432,6 +450,21 @@ static void case_bcj2(const vg_plugin *P2, const vg_plugin *P3, int how)
         CHECK(ps_member_is(&l, "game.exe", c.p, in, n1) && ps_member_is(&l, "lib/x.dll", c.p, in + n1, n - n1));
         ps_free_listing(&l);
         if (how == 1) ps_hostile_record(P3, &c, &r, a.n, r.n, 60);
+        if (how == 4) CHECK(r.n > 34 && r.p[32] == 2);   /* (the first-file rule chosen) */
+        if (how <= 1 && r.n > 48 && r.p[32] == 1 && r.p[33] == 2) {
+            /* the K_BCJ2 record after the signature header's 32 bytes: rule, 2 files (90000, 60000: 3 bytes each),
+             * the exceptions (how 1: 3, gaps 5 0 33), the number of streams, then the first stream's input */
+            const size_t js = 32 + 9 + (how == 1 ? 3 : 0) + 1;
+            CHECK(r.p[js - 1] == 4 && r.p[js] == 0);
+            CHECK(enc_all(P3, &c, &r, a.p, a.n) == 1);
+            r.p[32 + 5] ^= 1;   /* the second file's size: the sizes no longer add up to the output */
+            CHECK(enc_all(P3, &c, &r, a.p, a.n) == -1);
+            r.p[32 + 5] ^= 1;
+            r.p[js] = 5;        /* an input BCJ2 does not have */
+            CHECK(enc_all(P3, &c, &r, a.p, a.n) == -1);
+            r.p[js] = 0;
+            CHECK(enc_all(P3, &c, &r, a.p, a.n) == 1);
+        }
         free(c.p); free(r.p);
     }
     if (how == 0) ps_hostile_container(P3, a.p, a.n, a.n, 60);
@@ -470,6 +503,6 @@ int main(int argc, char **argv)
     for (int v = 1; v <= 2; ++v) { P = P3; fprintf(stderr, "version 3 on version %d's archives\n", v); case_archive(v - 1); }
     fprintf(stderr, "version 3: old headers, BCJ2\n");
     case_v3(P2, P3);
-    for (int how = 0; how < 4; ++how) case_bcj2(P2, P3, how);
+    for (int how = 0; how < 5; ++how) case_bcj2(P2, P3, how);
     return PTEST_DONE();
 }

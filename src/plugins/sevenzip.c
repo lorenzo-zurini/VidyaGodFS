@@ -61,9 +61,10 @@ static const setting SETTINGS[] = {
 };
 #define NSETTINGS (sizeof SETTINGS / sizeof SETTINGS[0])
 /* (version 3) a BCJ2 folder's streams: the settings above, then 7-Zip's for BCJ2's call and jump streams (9.x: fb 128,
- * BT4; 4.x: BT2), then 7-Zip 4.x's (the SDK 4.x pricing). A K_BCJ2 record names the setting it uses whole. */
+ * BT4, or fb 64, BT2; 4.x: BT2), then 7-Zip 4.x's (the SDK 4.x pricing). A K_BCJ2 record names the setting it uses whole. */
 static const setting BSETTINGS[] = {
     { 128, 1, 1, 4, 1, 0 },
+    { 64, 1, 1, 2, 1, 0 },
     { 128, 1, 1, 2, 1, 1 },
     { 64, 1, 1, 2, 1, 1 },
     { 64, 1, 1, 4, 1, 1 },
@@ -676,7 +677,7 @@ static int bcj2_rec_encode(const unsigned char *r, size_t rn, size_t *i, const u
     uint64_t *ends = NULL, *exc = NULL;
     int rc = -1;
     memset(bo, 0, sizeof *bo);
-    if (sr_get_v(r, rn, i, &rule) || rule != BCJ2_RULE_FILES || sr_get_v(r, rn, i, &nf) || nf > rn - *i || nf > VG_MAX_MEMBERS) return -1;
+    if (sr_get_v(r, rn, i, &rule) || (rule != BCJ2_RULE_FILES && rule != BCJ2_RULE_FIRST) || sr_get_v(r, rn, i, &nf) || nf > rn - *i || nf > VG_MAX_MEMBERS) return -1;
     ends = malloc((size_t)(nf ? nf : 1) * sizeof *ends);
     if (!ends) return -1;
     uint64_t e = 0;
@@ -693,7 +694,7 @@ static int bcj2_rec_encode(const unsigned char *r, size_t rn, size_t *i, const u
     }
     bo->main_ = malloc(dn + 1); bo->call = malloc(dn + 1); bo->jump = malloc(dn + 1); bo->rc = malloc(dn + 16);
     if (!bo->main_ || !bo->call || !bo->jump || !bo->rc) goto out;
-    bcj2_rule R = { BCJ2_RULE_FILES, 0, ends, (size_t)nf };
+    bcj2_rule R = { (int)rule, 0, ends, (size_t)nf };
     rc = bcj2_encode(d, dn, &R, exc, (size_t)ne, bo);
 out:
     free(ends); free(exc);
@@ -767,21 +768,22 @@ static unsigned char *bcj2_record(const folder *F, const unsigned char *pk, cons
     memset(&bo, 0, sizeof bo);
     for (uint64_t k = 0; k < F->npk; ++k) all += pn[k];
     if (bcj2_inputs(F, pk, pn, co, in, inn) != 0) goto fail;
-    bcj2_rule R = { BCJ2_RULE_FILES, 0, ends, nends };
-    size_t cap = 4096;
-    for (;;) {
-        free(exc);
-        if (!(exc = malloc(cap * sizeof *exc))) goto fail;
-        ne = bcj2_exceptions(dec, dn, &R, in[3], inn[3], exc, cap);
-        if (ne == (size_t)-1) goto fail;
-        if (ne <= cap) break;
-        cap = ne;
-    }
+    /* the rule with the fewer exceptions (7-Zip's two: every file's size known, or not the first one's) */
+    int rule = BCJ2_RULE_FILES;
+    bcj2_rule R1 = { BCJ2_RULE_FILES, 0, ends, nends }, R2 = { BCJ2_RULE_FIRST, 0, ends, nends };
+    size_t n1 = bcj2_exceptions(dec, dn, &R1, in[3], inn[3], NULL, 0), n2 = bcj2_exceptions(dec, dn, &R2, in[3], inn[3], NULL, 0);
+    if (n1 == (size_t)-1) goto fail;
+    if (n2 < n1) rule = BCJ2_RULE_FIRST;
+    bcj2_rule R = { rule, 0, ends, nends };
+    size_t cap = (rule == BCJ2_RULE_FIRST ? n2 : n1) + 1;
+    if (!(exc = malloc(cap * sizeof *exc))) goto fail;
+    ne = bcj2_exceptions(dec, dn, &R, in[3], inn[3], exc, cap);
+    if (ne == (size_t)-1 || ne >= cap) goto fail;
     /* the layout: rule, the files' sizes, the exceptions, the packed streams */
     size_t room = 1 + 10 + 10 * nends + 10 + 10 * ne + 1 + (size_t)F->npk * 32 + (size_t)all;
     if (room > SR_MAX_SEG || !(r = malloc(room)) || !(chk = malloc((size_t)all + 1))) goto fail;
     size_t i = 0;
-    i += sr_put_v(r + i, BCJ2_RULE_FILES);
+    i += sr_put_v(r + i, (uint64_t)rule);
     i += sr_put_v(r + i, nends);
     for (size_t k = 0; k < nends; ++k) i += sr_put_v(r + i, ends[k] - (k ? ends[k - 1] : 0));
     i += sr_put_v(r + i, ne);
@@ -1077,7 +1079,7 @@ const vg_plugin vg_plugin_sevenzip2 = {
  * packed stream, and packed streams of its own, its range coder's mostly). Its record ("VGSEVZ03") is version 2's with
  * one more coded kind, K_BCJ2 (SEVENZIP 3/BCJ2): a BCJ2 folder's packed streams, back to back, made from its output (the
  * content) by BCJ2's encoder and then each stream's coder. Its record bytes:
- *   varint rule (1: bcj2.h's BCJ2_RULE_FILES, the only one), varint the folder's number of files, varint each file's
+ *   varint rule (bcj2.h's: 1 BCJ2_RULE_FILES, 2 BCJ2_RULE_FIRST), varint the folder's number of files, varint each file's
  *   size (they add up to the output); varint the number of exceptions, varint each one (the first one's ordinal, then
  *   each one's gap after the one before less 1);
  *   u8 the number of packed streams, then per packed stream in the folder's packed order: u8 the BCJ2 input it makes (0
