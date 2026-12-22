@@ -1,4 +1,4 @@
-/* arj.c - the ARJ format plugin, version 1 (vgplugin.h): ARJ archives (Robert Jung's ARJ, 1990s DOS) and ARJ
+/* arj.c - the ARJ format plugin, versions 1 and 2 (vgplugin.h): ARJ archives (Robert Jung's ARJ, 1990s DOS) and ARJ
  * SELF-EXTRACTORS (a DOS program with the archive after it). Coded, no side inputs.
  *
  * THE FORMAT. Headers begin 0x60 0xEA, then a 16-bit size (0: the end of the archive), the header (FIRST_HDR_SIZE, the
@@ -19,6 +19,8 @@
  * RECORD (layout ARJ/1): segrec.h, trailer magic "VGARJ001". SR_RAW: everything that is not file data (the program
  * before the archive, the headers, bytes after the end); SR_STORED: a stored file's data; coded kind 3: a method 1-3
  * file's data, its record bytes an ARJLZ/1 record; SR_KEEP the fallback.
+ * VERSION 2 (layout ARJ/2, trailer magic "VGARJ002"): the same with ARJLZ/2 records (arjlz.h: the matches ARJ's encoder
+ * takes at the longest nearest place cost one bit each). Smaller records; decoding reads each stream twice.
  *
  * Refused: method 4 ("fastest", in no archive of the library), garbled (encrypted) files, multi-volume archives, a header
  * whose CRC does not hold, a file larger than SR_MAX_SEG, a file that does not decode to its CRC-32.
@@ -173,14 +175,22 @@ static int check(const sr_seg *s, char *err, size_t errlen)
     return VG_OK;
 }
 static const sr_plugin SP = { "arj", { 'V', 'G', 'A', 'R', 'J', '0', '0', '1' }, 1, gen, NULL, NULL, check };
+static int gen2(void *state, sr_src *src, uint64_t i, const sr_seg *s, const unsigned char *content, const unsigned char *rec,
+                unsigned char *out, char *err, size_t errlen)
+{
+    (void)state; (void)src; (void)i;
+    if (rec[2] != 2) { sr_seterr(err, errlen, "arj: version 2 reads ARJLZ/2 records"); return VG_ERR; }
+    return arjlz_build(rec, (size_t)s->r_n, content, (size_t)s->c_n, out, (size_t)s->n, err, errlen) == 0 ? VG_OK : VG_ERR;
+}
+static const sr_plugin SP2 = { "arj", { 'V', 'G', 'A', 'R', 'J', '0', '0', '2' }, 1, gen2, NULL, NULL, check };
 
-static int arj_decode(const vg_reader *c, vg_writer *content, vg_writer *record, char *err, size_t errlen)
+static int decode_v(const vg_reader *c, vg_writer *content, vg_writer *record, char *err, size_t errlen, int v)
 {
     aarc a;
     if (parse(c, &a, err, errlen) != VG_OK) return VG_ERR;
     int rc = VG_ERR;
     unsigned char *pk = NULL, *dec = NULL, *rec = NULL;
-    sr_build *b = sr_build_new(&SP, content, record, NULL, 0, err, errlen);
+    sr_build *b = sr_build_new(v == 2 ? &SP2 : &SP, content, record, NULL, 0, err, errlen);
     if (!b) goto done;
     uint64_t at = 0;
     for (size_t i = 0; i < a.nf; ++i) {
@@ -196,7 +206,7 @@ static int arj_decode(const vg_reader *c, vg_writer *content, vg_writer *record,
         if (!pk || !dec) { sr_seterr(err, errlen, "arj: out of memory"); goto done; }
         size_t rn = 0;
         char e2[256];
-        if (sr_rd(c, f->data, pk, (size_t)f->csize) != VG_OK || arjlz_decode(pk, (size_t)f->csize, dec, (size_t)f->osize, &rec, &rn, e2, sizeof e2) != 0) {
+        if (sr_rd(c, f->data, pk, (size_t)f->csize) != VG_OK || (v == 2 ? arjlz_decode2 : arjlz_decode)(pk, (size_t)f->csize, dec, (size_t)f->osize, &rec, &rn, e2, sizeof e2) != 0) {
             sr_seterr(err, errlen, "arj: %s does not decode (%s)", f->name, e2); goto done;
         }
         if ((uint32_t)crc32(0, dec, (uInt)f->osize) != f->crc) { sr_seterr(err, errlen, "arj: %s does not decode to its CRC-32", f->name); goto done; }
@@ -214,8 +224,12 @@ done:
     return rc;
 }
 
+static int arj_decode(const vg_reader *c, vg_writer *content, vg_writer *record, char *err, size_t errlen) { return decode_v(c, content, record, err, errlen, 1); }
+static int arj_decode2(const vg_reader *c, vg_writer *content, vg_writer *record, char *err, size_t errlen) { return decode_v(c, content, record, err, errlen, 2); }
 static uint64_t arj_encoded_size(const vg_reader *ct, const vg_reader *r, char *e, size_t el) { return sr_encoded_size(&SP, ct, r, e, el); }
 static void *arj_encoder_open(const vg_reader *ct, const vg_reader *r, char *e, size_t el) { return sr_enc_open(&SP, ct, r, e, el); }
+static uint64_t arj_encoded_size2(const vg_reader *ct, const vg_reader *r, char *e, size_t el) { return sr_encoded_size(&SP2, ct, r, e, el); }
+static void *arj_encoder_open2(const vg_reader *ct, const vg_reader *r, char *e, size_t el) { return sr_enc_open(&SP2, ct, r, e, el); }
 static int arj_encode(void *enc, uint64_t at, void *buf, size_t n, char *e, size_t el) { return sr_enc_read(enc, at, buf, n, e, el); }
 static void arj_encoder_close(void *enc) { sr_enc_close(enc); }
 
@@ -229,6 +243,21 @@ const vg_plugin vg_plugin_arj = {
     arj_decode,
     arj_encoded_size,
     arj_encoder_open,
+    arj_encode,
+    arj_encoder_close,
+    0, NULL, NULL, NULL, NULL   /* no side inputs */
+};
+
+const vg_plugin vg_plugin_arj2 = {
+    VG_PLUGIN_ABI,
+    "ARJ",
+    2,
+    "ARJ archive or self-extractor (methods 0-3: stored, and LZ made again from its kept parse, matches at the longest nearest place predicted): headers kept",
+    arj_recognise,
+    arj_list,
+    arj_decode2,
+    arj_encoded_size2,
+    arj_encoder_open2,
     arj_encode,
     arj_encoder_close,
     0, NULL, NULL, NULL, NULL   /* no side inputs */

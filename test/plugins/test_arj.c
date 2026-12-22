@@ -1,9 +1,10 @@
-/* test_arj.c - the ARJ plugin, version 1: ARJ archives and self-extractors built here (a stored file, method 1 files of
+/* test_arj.c - the ARJ plugin, versions 1 and 2: ARJ archives and self-extractors built here (a stored file, method 1 files of
  * one and of several Huffman blocks with every kind of match, a file of no bytes, a folder entry, extended headers, a
  * program before the archive) list every file and are made again bit for bit; method 4, garbled files, multi-volume
  * archives, damaged headers and data that does not decode to its CRC-32 are refused; damaged archives never crash.
+ * Version 2 over a stream parsed as ARJ parses (the longest match, nearest on ties): a much smaller record.
  *
- * Arguments (read only): real archives or self-extractors, coded while streaming (prar.h).
+ * Arguments (read only): [-v version] real archives or self-extractors, coded while streaming (prar.h).
  */
 #include "prar.h"
 #include "arjlz.h"
@@ -210,19 +211,20 @@ static void case_archives(void)
 }
 
 /* the codec alone: a stream made again from its record; a damaged record is refused, never crashes */
-static void case_codec(void)
+static void case_codec(int v)
 {
     aw w = { 0 };
     a_stream(&w, 3, 3000, 9);
     unsigned char *d = malloc(w.on), *o = malloc(w.b.n), *rec = NULL;
     size_t rn = 0;
     char err[256];
-    int dec = arjlz_decode(w.b.p, w.b.n, d, w.on, &rec, &rn, err, sizeof err) == 0;
+    int dec = (v == 2 ? arjlz_decode2 : arjlz_decode)(w.b.p, w.b.n, d, w.on, &rec, &rn, err, sizeof err) == 0;
     CHECK(dec);
     if (!dec || !rn) { free(rec); free(d); free(o); free(w.b.p); free(w.out); return; }
+    CHECK(rec[2] == v);
     CHECK(memcmp(d, w.out, w.on) == 0);
     CHECK(arjlz_build(rec, rn, d, w.on, o, w.b.n, err, sizeof err) == 0 && memcmp(o, w.b.p, w.b.n) == 0);
-    fprintf(stderr, "  codec: %zu bytes to %zu, record %zu\n", w.b.n, w.on, rn);
+    fprintf(stderr, "  codec (ARJLZ/%d): %zu bytes to %zu, record %zu\n", v, w.b.n, w.on, rn);
     unsigned char *x = malloc(rn);
     for (int k = 0; k < 2000; ++k) {
         memcpy(x, rec, rn);
@@ -232,13 +234,81 @@ static void case_codec(void)
     free(x); free(rec); free(d); free(o); free(w.b.p); free(w.out);
 }
 
+/* version 2 over a text parsed as ARJ parses it: at each place the longest match (3 to 256 bytes, at most 26,624 back),
+ * nearest on ties (among the first 64 earlier places with the same three bytes): every match predicted, so version 2's
+ * record is far smaller than version 1's; each refuses the other's record */
+static void case_predicted(void)
+{
+    const char *words[] = { "ARJ ", "packed ", "this ", "file ", "for ", "DOS ", "in ", "1993", "\r\n" };
+    size_t tn = 40000;
+    unsigned char *t = malloc(tn);
+    size_t k = 0;
+    uint32_t x = 7;
+    while (k < tn) {
+        x = x * 1103515245u + 12345u;
+        for (const char *q = words[(x >> 16) % 9]; *q && k < tn; ++q) t[k++] = (unsigned char)*q;
+    }
+    /* the parse: tokens (0: a literal; else length << 16 | distance - 1) */
+    uint32_t *tok = malloc(tn * sizeof *tok);
+    size_t nt = 0, pos = 0, nm = 0;
+    while (pos < tn) {
+        uint32_t best = 0, bd = 0;
+        unsigned seen = 0;
+        for (size_t q = pos; q-- > 0 && pos - q <= 26624 && seen < 64 && pos + 3 <= tn;) {
+            if (memcmp(t + q, t + pos, 3)) continue;
+            ++seen;
+            uint32_t m = 0;
+            while (m < 256 && pos + m < tn && t[q + m] == t[pos + m]) ++m;
+            if (m > best) { best = m; bd = (uint32_t)(pos - q); }
+        }
+        if (best >= 3) { tok[nt++] = best << 16 | (bd - 1); pos += best; ++nm; }
+        else { tok[nt++] = 0; ++pos; }
+    }
+    aw w = { 0 };
+    for (size_t i = 0; i < nt;) {
+        size_t per = nt - i < 60000 ? nt - i : 60000;
+        a_block(&w, (unsigned)per);
+        for (size_t e = i + per; i < e; ++i) {
+            if (tok[i]) a_match(&w, tok[i] >> 16, (tok[i] & 0xffff) + 1);
+            else a_lit(&w, t[w.on]);
+        }
+    }
+    a_end(&w);
+    CHECK(w.on == tn && memcmp(w.out, t, tn) == 0);
+    ptest_buf b = { 0 };
+    a_header(&b, 0x10, 0, 2, 0, 0, 0, "PARSED.ARJ", 0);
+    a_header(&b, 0x10, 1, 0, (uint32_t)w.b.n, (uint32_t)w.on, (uint32_t)crc32(0, w.out, (uInt)w.on), "WORDS.TXT", 0);
+    b_put(&b, w.b.p, w.b.n);
+    a_endhdr(&b);
+    fprintf(stderr, "  %zu matches at the longest nearest place, stream %zu bytes\n", nm, w.b.n);
+    {
+        /* the codec alone: one bit per match (and the runs, the tables) */
+        unsigned char *d = malloc(w.on), *r1 = NULL, *r2 = NULL;
+        size_t n1 = 0, n2 = 0;
+        char err[256];
+        CHECK(arjlz_decode(w.b.p, w.b.n, d, w.on, &r1, &n1, err, sizeof err) == 0 && arjlz_decode2(w.b.p, w.b.n, d, w.on, &r2, &n2, err, sizeof err) == 0);
+        fprintf(stderr, "  codec records: ARJLZ/1 %zu, ARJLZ/2 %zu bytes\n", n1, n2);
+        CHECK(n1 > n2 + nm);   /* (each match: 13 bits or more kept in ARJLZ/1, one bit in ARJLZ/2, nearly all predicted) */
+        free(d); free(r1); free(r2);
+    }
+    ps_later_version(vg_plugin_find("ARJ", 1), vg_plugin_find("ARJ", 2), "ARJ 2 against ARJ 1", b.p, b.n, 1.8);
+    free(b.p); free(tok); free(t); free(w.b.p); free(w.out);
+}
+
 int main(int argc, char **argv)
 {
-    P = vg_plugin_find("ARJ", 1);
-    CHECK(P != NULL);
+    int v = 1, ai = 1;
+    if (argc > 2 && !strcmp(argv[1], "-v")) { v = atoi(argv[2]); ai = 3; }
+    P = vg_plugin_find("ARJ", (uint32_t)v);
+    CHECK(P != NULL && vg_plugin_find("ARJ", 1) != NULL && vg_plugin_find("ARJ", 2) != NULL);
     if (!P) return PTEST_DONE();
-    if (argc > 1) { for (int i = 1; i < argc; ++i) rr_real(P, argv[i]); return PTEST_DONE(); }
-    case_codec();
-    case_archives();
+    if (argc > ai) { for (int i = ai; i < argc; ++i) rr_real(P, argv[i]); return PTEST_DONE(); }
+    for (v = 1; v <= 2; ++v) {
+        P = vg_plugin_find("ARJ", (uint32_t)v);
+        fprintf(stderr, "version %d\n", v);
+        case_codec(v);
+        case_archives();
+    }
+    case_predicted();
     return PTEST_DONE();
 }

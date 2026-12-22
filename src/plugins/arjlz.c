@@ -217,14 +217,77 @@ static int pos_bits(br *r, const hf *hp, uint32_t *d)
     return 0;
 }
 
+/* ---- the parse predictor (layout 2): the longest match at a place, nearest on ties ------------------------------------ */
+
+#define ASTEPS 64
+#define AHASH 16
+typedef struct apred { const uint8_t *w; size_t n, ins; uint32_t head[1u << AHASH], prev[32768]; } apred;
+static inline uint32_t ah(const uint8_t *p) { return ((uint32_t)p[0] << 16 | (uint32_t)p[1] << 8 | p[2]) * 2654435761u >> (32 - AHASH); }
+/* the longest match at pos (3 to MAXMATCH bytes, at most DICSIZ back, within ASTEPS places of the chain of 3-byte
+ * prefixes, nearest on ties); 0 if none, its distance in *dist */
+static uint32_t ap_best(apred *P, size_t pos, uint32_t *dist)
+{
+    *dist = 0;
+    if (pos + 3 > P->n) return 0;
+    for (; P->ins < pos && P->ins + 3 <= P->n; ++P->ins) {
+        uint32_t h = ah(P->w + P->ins);
+        P->prev[P->ins & 32767] = P->head[h];
+        P->head[h] = (uint32_t)P->ins + 1;
+    }
+    size_t lim = P->n - pos < MAXMATCH ? P->n - pos : MAXMATCH;
+    uint32_t q1 = P->head[ah(P->w + pos)], best = 0;
+    for (unsigned steps = 0; q1 && steps < ASTEPS; ++steps) {
+        size_t q = q1 - 1;
+        if (q >= pos || pos - q > DICSIZ) break;
+        if (P->w[q + best] == P->w[pos + best] || best == 0) {
+            uint32_t m = 0;
+            while (m < lim && P->w[q + m] == P->w[pos + m]) ++m;
+            if (m >= THRESHOLD && m > best) { best = m; *dist = (uint32_t)(pos - q); if (m == lim) break; }
+        }
+        uint32_t nx = P->prev[q & 32767];
+        if (nx && nx - 1 >= q) break;
+        q1 = nx;
+    }
+    return best;
+}
+
+/* a match's position code and bits for distance less one d */
+static int put_pos(bw *o, const hf *hp, uint32_t d)
+{
+    unsigned j = 0;
+    while (j < 16 && (d >> j) > 1) ++j;   /* d in [2^j, 2^(j+1)): symbol j + 1, j bits */
+    unsigned sym = d ? j + 1 : 0;
+    if (sym >= NP) return -1;
+    if (hp->single >= 0) { if ((unsigned)hp->single != sym) return -1; }
+    else { if (!hp->len[sym]) return -1; bw_put(o, hp->code[sym], hp->len[sym]); }
+    if (sym > 1) bw_put(o, d - (1u << j), j);
+    return 0;
+}
+
+static int decode_l(const uint8_t *in, size_t n, uint8_t *out, size_t osize, uint8_t **rec, size_t *recn, int layout, char *err, size_t errlen);
+
 int arjlz_decode(const uint8_t *in, size_t n, uint8_t *out, size_t osize, uint8_t **rec, size_t *recn, char *err, size_t errlen)
+{
+    return decode_l(in, n, out, osize, rec, recn, 1, err, errlen);
+}
+
+int arjlz_decode2(const uint8_t *in, size_t n, uint8_t *out, size_t osize, uint8_t **rec, size_t *recn, char *err, size_t errlen)
+{
+    /* the prediction looks past each match, so the bytes are decoded first, then again with the record made */
+    if (decode_l(in, n, out, osize, NULL, NULL, 1, err, errlen)) return -1;
+    return rec ? decode_l(in, n, out, osize, rec, recn, 2, err, errlen) : 0;
+}
+
+static int decode_l(const uint8_t *in, size_t n, uint8_t *out, size_t osize, uint8_t **rec, size_t *recn, int layout, char *err, size_t errlen)
 {
     tabs *t = malloc(sizeof *t);
     uint8_t *win = calloc(DICSIZ, 1);
+    apred *P = layout == 2 ? calloc(1, sizeof *P) : NULL;
     bw kept;
     memset(&kept, 0, sizeof kept);
     int rc = -1;
-    if (!t || !win) { seterr(err, errlen, "arjlz: out of memory"); goto done; }
+    if (!t || !win || (layout == 2 && !P)) { seterr(err, errlen, "arjlz: out of memory"); goto done; }
+    if (P) { P->w = out; P->n = osize; }
     br R = { in, n, 0, (uint64_t)n * 8, rec ? &kept : NULL, 0 };
     uint32_t blocksize = 0, mean = 8, r = 0;
     uint64_t count = 0, run = 0, syms = 0;
@@ -248,16 +311,29 @@ int arjlz_decode(const uint8_t *in, size_t n, uint8_t *out, size_t osize, uint8_
             R.copy = rec ? &kept : NULL;
             continue;
         }
-        if (rec) {
-            /* the symbol's own bits were consumed uncopied: put them in, after the run */
-            rice_put(&kept, run, mean); mean = rice_next(mean, run); run = 0;
-            unsigned l = t->hc.single >= 0 ? 0 : t->hc.len[c];
-            bw_put(&kept, t->hc.code[c], l);
-            R.copy = &kept;
-        }
         uint32_t len = (uint32_t)c - (256 - THRESHOLD), d;
+        uint64_t b0 = R.bit;
         if (pos_bits(&R, &t->hp, &d)) { seterr(err, errlen, "arjlz: a position code past the table"); goto done; }
         if (d >= DICSIZ) { seterr(err, errlen, "arjlz: a position past the window"); goto done; }
+        if (rec) {
+            /* after the run: (layout 2) a bit, 1 for the predicted match (nothing more kept); then the symbol's own bits
+             * and the position's (both read uncopied) */
+            rice_put(&kept, run, mean); mean = rice_next(mean, run); run = 0;
+            int pred = 0;
+            if (P) {
+                uint32_t bd, bl = ap_best(P, (size_t)count, &bd);
+                pred = bl == len && bd == d + 1;
+                bw_put(&kept, (uint32_t)pred, 1);
+            }
+            if (!pred) {
+                unsigned l = t->hc.single >= 0 ? 0 : t->hc.len[c];
+                bw_put(&kept, t->hc.code[c], l);
+                br T = R;
+                T.bit = b0; T.copy = &kept;
+                while (T.bit < R.bit) { uint64_t k = R.bit - T.bit; skip(&T, k > 16 ? 16 : (unsigned)k); }
+            }
+            R.copy = &kept;
+        }
         uint32_t i = r >= d + 1 ? r - d - 1 : r + DICSIZ - d - 1;
         for (uint32_t k = 0; k < len; ++k) {
             uint8_t b = win[i];
@@ -280,7 +356,7 @@ int arjlz_decode(const uint8_t *in, size_t n, uint8_t *out, size_t osize, uint8_
         uint8_t *o = malloc(kept.n + 40);
         if (!o) { seterr(err, errlen, "arjlz: out of memory"); goto done; }
         size_t k = 0;
-        o[k++] = 'A'; o[k++] = 'J'; o[k++] = 1;
+        o[k++] = 'A'; o[k++] = 'J'; o[k++] = (uint8_t)layout;
 #define V(x) do { uint64_t v_ = (uint64_t)(x); while (v_ >= 0x80) { o[k++] = (uint8_t)(v_ | 0x80); v_ >>= 7; } o[k++] = (uint8_t)v_; } while (0)
         V(n); V(syms); V(kb);
 #undef V
@@ -291,7 +367,7 @@ int arjlz_decode(const uint8_t *in, size_t n, uint8_t *out, size_t osize, uint8_
     }
     rc = 0;
 done:
-    free(t); free(win); free(kept.p);
+    free(t); free(win); free(P); free(kept.p);
     return rc;
 }
 
@@ -311,13 +387,16 @@ int arjlz_build(const uint8_t *rec, size_t rn, const uint8_t *content, size_t cn
 {
     size_t i = 3;
     uint64_t pn, syms, kb;
-    if (rn < 3 || rec[0] != 'A' || rec[1] != 'J' || rec[2] != 1 || get_v(rec, rn, &i, &pn) || get_v(rec, rn, &i, &syms) || get_v(rec, rn, &i, &kb) ||
-        pn != n || (kb + 7) / 8 != rn - i) { seterr(err, errlen, "arjlz: not an ARJLZ/1 record of this stream"); return -1; }
+    if (rn < 3 || rec[0] != 'A' || rec[1] != 'J' || (rec[2] != 1 && rec[2] != 2) || get_v(rec, rn, &i, &pn) || get_v(rec, rn, &i, &syms) || get_v(rec, rn, &i, &kb) ||
+        pn != n || (kb + 7) / 8 != rn - i) { seterr(err, errlen, "arjlz: not an ARJLZ/1 or /2 record of this stream"); return -1; }
+    int layout = rec[2];
     tabs *t = malloc(sizeof *t);
+    apred *P = layout == 2 ? calloc(1, sizeof *P) : NULL;
     bw o;
     memset(&o, 0, sizeof o);
     int rc = -1;
-    if (!t) { seterr(err, errlen, "arjlz: out of memory"); return -1; }
+    if (!t || (layout == 2 && !P)) { free(t); seterr(err, errlen, "arjlz: out of memory"); return -1; }
+    if (P) { P->w = content; P->n = cn; }
     br K = { rec + i, rn - i, 0, kb, &o, 0 };
     uint32_t blocksize = 0, mean = 8;
     uint64_t pos = 0, run, left = syms;
@@ -335,6 +414,21 @@ int arjlz_build(const uint8_t *rec, size_t rn, const uint8_t *content, size_t cn
         if (!blocksize) { if (block_head(&K, t, &blocksize)) goto bad; continue; }
         if (!left) goto bad;
         blocksize--; left--;
+        if (P) {
+            K.copy = NULL;
+            uint32_t f = getb(&K, 1);
+            K.copy = &o;
+            if (f) {   /* the predicted match: its symbol, position code and bits made again */
+                uint32_t bd, bl = ap_best(P, (size_t)pos, &bd);
+                if (!bl) goto bad;
+                unsigned c = bl + (256 - THRESHOLD);
+                if (t->hc.single >= 0) { if ((unsigned)t->hc.single != c) goto bad; }
+                else { if (!t->hc.len[c]) goto bad; bw_put(&o, t->hc.code[c], t->hc.len[c]); }
+                if (put_pos(&o, &t->hp, bd - 1)) goto bad;
+                pos += bl;
+                continue;
+            }
+        }
         int c = hf_get(&t->hc, &K);
         if (c < 256) goto bad;
         uint32_t d;
@@ -352,6 +446,6 @@ int arjlz_build(const uint8_t *rec, size_t rn, const uint8_t *content, size_t cn
 bad:
     seterr(err, errlen, "arjlz: the record does not read");
 done:
-    free(t); free(o.p);
+    free(t); free(P); free(o.p);
     return rc;
 }
