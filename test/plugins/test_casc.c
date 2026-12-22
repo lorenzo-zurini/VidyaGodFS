@@ -202,7 +202,8 @@ static void version2(const unsigned char *t)
     CHECK(ps_find(&l1, rkn) != NULL && ps_find(&l1, skn) != NULL);
     ps_free_listing(&l1);
     /* refused: a configuration without a vfs-root; data files without the root's TVFS */
-    vg_reader bad[3] = { ptest_reader(&cfm, "root = 00\n", 10), sides[1], sides[2] };
+    ptest_mem badm;   /* (its own: sides[0] keeps reading cfm) */
+    vg_reader bad[3] = { ptest_reader(&badm, "root = 00\n", 10), sides[1], sides[2] };
     memset(&l1, 0, sizeof l1);
     CHECK(P2->list_sides(&c, bad, ps_collect, &l1, err, sizeof err) != VG_OK);
     ps_free_listing(&l1);
