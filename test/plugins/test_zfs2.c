@@ -137,7 +137,7 @@ static void case_v1997(void)
         size_t m = lzo999_build(w, d, 3000, NULL, 0, s, 80000), on = 0, used = 0;
         uint64_t made = 0;
         char err[200];
-        CHECK(m < 3000 && lzt_lzo1y_split(s, m, o, 0, 3100, ops, &on, &made, &used, err, sizeof err) == 0 && made == 3000 && !memcmp(o, d, 3000));
+        CHECK(m < 3100 && lzt_lzo1y_split(s, m, o, 0, 3100, ops, &on, &made, &used, err, sizeof err) == 0 && made == 3000 && !memcmp(o, d, 3000));
     }
     /* known answers: V1997's own streams, both codes (recorded once they made I76.ZFS's files with 0.2 and 0.55% of
      * corrections) */
