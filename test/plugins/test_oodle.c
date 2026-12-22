@@ -47,6 +47,7 @@ static int bsr(uint32_t v) { return 31 - __builtin_clz(v); }
 enum { A_RAW, A_RAWLONG, A_HUFF2, A_HUFF4, A_HUFF2NEW, A_HUFF4NEW, A_RLE, A_RLEH, A_REC, A_HUFF2RUNS, A_HUFF4RUNS };
 
 static int pad_bits;   /* a byte between a Kraken chunk's two raw bit streams (they then do not meet) */
+static int dirty_pad;  /* the stream's first chunk: its forward raw bit stream padded with ones (decoders ignore them) */
 static int long_hdr;   /* headers in their long form (a Kraken chunk's first array: a short header's top bit is a flag there) */
 
 static void arr_header(ptest_buf *o, int type, size_t cs, size_t ds)
@@ -426,7 +427,9 @@ static void kraken_chunk(ptest_buf *o, const unsigned char *d, size_t at, size_t
         }
     }
     for (size_t i = 0; i < nbig; ++i) write_len_big(i & 1 ? &B : &A, big[i]);
+    int padb = (8 - A.cnt) % 8;
     mw_end(&A); mw_end(&B);
+    if (dirty_pad && at == 0 && padb && A.b.n) A.b.p[A.b.n - 1] |= (unsigned char)((1u << padb) - 1);
     long_hdr = 1;
     ptest_buf la = { 0 };
     arr_any(&la, lit.p, lit.n, K->lit);
@@ -522,6 +525,20 @@ static void data(int kind, unsigned char *d, size_t n)
 
 /* (scratch: a hook that sees every stream made here, e.g. to give it to another decoder) */
 static void (*on_stream)(const unsigned char *s, size_t n, const unsigned char *d, size_t dn);
+
+/* kind 10: a random byte, then 6 bytes from 8 back, over and over: every command one literal and a match of 6 (the
+ * length array empty) */
+static void data10(unsigned char *d, size_t n)
+{
+    pc_state = 99;
+    for (size_t i = 0; i < n; ++i) d[i] = i < 8 || (i - 8) % 7 == 0 ? (unsigned char)pc_rnd() : d[i - 8];
+}
+
+/* (recorded once from this build: OOD_KAT=1 prints them) */
+static const size_t KA_LEN[3] = { 2192, 14581, 515 };
+static const uint64_t KA_HASH[3] = { 0x20b86644ff5841c6ull, 0x504a4eb2a25cef58ull, 0xb33ab9259c240f5bull };
+
+static uint64_t fnv(const unsigned char *p, size_t n) { uint64_t h = 0xcbf29ce484222325ull; for (size_t i = 0; i < n; ++i) { h ^= p[i]; h *= 0x100000001b3ull; } return h; }
 
 /* ---- checks ------------------------------------------------------------------------------------------------------ */
 
@@ -630,6 +647,59 @@ static void test_kraken(void)
     case_kraken(1, 3, K, lz, 1, 0);
     int fill[1] = { Q_FILL };
     case_kraken(2, 1000, K, fill, 1, 0);
+}
+
+/* OOD/2's records are the format: known answers (the record's size and hash) for streams of this writer, so a change
+ * to the model is a new layout, never a quiet one; an empty length array before the raw bits (a hole where an empty
+ * payload is); a chunk the model refuses (its raw bits padded with ones) keeps its parse and the next chunk is modeled
+ * from the probabilities as they were before it */
+static void test_ood2(void)
+{
+    static const struct { int kind; size_t n; kopt K; size_t len; uint64_t hash; } KA[] = {
+        { 1, 50000, { 0, 0, A_HUFF2NEW, A_RAW }, 0, 0 },
+        { 4, 300000, { 1, 0, A_HUFF4NEW, A_HUFF2 }, 0, 0 },
+        { 9, 60000, { 0, 0, A_RLEH, A_HUFF2RUNS }, 0, 0 },
+    };
+    int lz[1] = { Q_LZ };
+    char err[256];
+    for (size_t i = 0; i < sizeof KA / sizeof KA[0]; ++i) {
+        unsigned char *d = malloc(KA[i].n);
+        data(KA[i].kind, d, KA[i].n);
+        ptest_buf s = stream(d, KA[i].n, OOD_KRAKEN, &KA[i].K, lz, 1);
+        unsigned char *r; size_t rn;
+        CHECK(ood_record2(s.p, s.n, d, KA[i].n, &r, &rn, NULL, err, sizeof err) == 0);
+        if (getenv("OOD_KAT")) printf("        { %d, %zu, ... }, %zu, 0x%016llxull\n", KA[i].kind, KA[i].n, rn, (unsigned long long)fnv(r, rn));
+        else CHECK(rn == KA_LEN[i] && fnv(r, rn) == KA_HASH[i]);
+        free(r); free(d); free(s.p);
+    }
+    {   /* the length array empty */
+        size_t n = 40000;
+        unsigned char *d = malloc(n);
+        data10(d, n);
+        kopt K = { 0, 0, A_HUFF2NEW, A_RAW };
+        ptest_buf s = stream(d, n, OOD_KRAKEN, &K, lz, 1);
+        size_t recn;
+        ood_stats st;
+        memset(&st, 0, sizeof st);
+        CHECK(roundtrip(s.p, s.n, d, n, &st, &recn, 0));
+        CHECK(last_model == 1 && last_rec2 * 4 < recn);
+        free(d); free(s.p);
+    }
+    {   /* two chunks, the first refused by the model */
+        size_t n = 200000;
+        unsigned char *d = malloc(n);
+        data(1, d, n);
+        kopt K = { 0, 0, A_HUFF2NEW, A_HUFF2 };
+        dirty_pad = 1;
+        ptest_buf s = stream(d, n, OOD_KRAKEN, &K, lz, 1);
+        dirty_pad = 0;
+        size_t recn;
+        ood_stats st;
+        memset(&st, 0, sizeof st);
+        CHECK(roundtrip(s.p, s.n, d, n, &st, &recn, 0));
+        CHECK(last_model == 1);
+        free(d); free(s.p);
+    }
 }
 
 /* what this decoder does not read is refused, never misread: the scaled offset coding, other codecs */
@@ -800,6 +870,7 @@ static void real_file(const char *path)
 int main(int argc, char **argv)
 {
     test_kraken();
+    test_ood2();
     test_refused();
     test_damage();
     for (int i = 1; i < argc; ++i) real_file(argv[i]);
