@@ -331,6 +331,7 @@ static void walk(const char *path)
     struct stat st;
     if (strstr(path, "@@") && lstat(path, &st) != 0) { probe_range(path); return; }
     if (lstat(path, &st) != 0) { printf("0\t%s\t-\t(does not exist)\n", path); return; }
+    if (S_ISLNK(st.st_mode) && stat(path, &st) == 0 && S_ISREG(st.st_mode)) { probe_file(path); return; }   /* (a link to a file: its file) */
     if (S_ISREG(st.st_mode)) { probe_file(path); return; }
     if (!S_ISDIR(st.st_mode)) return;
     struct dirent **names;
