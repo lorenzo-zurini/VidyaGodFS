@@ -1,4 +1,4 @@
-/* test_smallarc3.c - the arc-small3 listed-only plugins of src/plugins/smallarc.c: PSTRP (versions 1 and 3). Synthetic
+/* test_smallarc3.c - the arc-small3 listed-only plugins of src/plugins/smallarc.c: PSTRP (versions 1 and 3), BLOXXBIN. Synthetic
  * files of each: members at their ranges (names, sizes, bytes), and what each must refuse (a stated size not the file's,
  * another version, entries of another size, overlapping files, a file inside the table, a name without its NULs, damage
  * anywhere: list refuses or lists ranges inside the file, never crashes). Then real files given on the command line,
@@ -149,6 +149,39 @@ static void case_pstrp(void)
     free(b.p);
 }
 
+/* ---- BLOXXBIN ----------------------------------------------------------------------------------------------------- */
+
+static void case_bloxxbin(void)
+{
+    P = vg_plugin_find("BLOXXBIN", 1);
+    CHECK(P && !P->decode && P->nsides == 0);
+    const size_t n0 = 5000, n1 = 0, n2 = 7001;
+    ptest_buf a = { 0 };
+    wbe32(&a, (uint32_t)(8 + 12 + 8 + n0 + n1 + n2)); wbe32(&a, 3);
+    wbe32(&a, 20); wbe32(&a, (uint32_t)(20 + 8 + n0)); wbe32(&a, (uint32_t)(20 + 8 + n0 + n1));
+    wbytes(&a, "\x89PNG\r\n\x1a\n", 8); wbytes(&a, D, n0);
+    wbytes(&a, D + 9, n2);
+    listed("bloxx", &a, 3);
+    at_range(&a, "000.png", a.p + 20, 8 + n0);
+    at_range(&a, "001.bin", D, 0);
+    at_range(&a, "002.bin", D + 9, n2);
+    damage("bloxx", &a, 300);
+    pbe32(a.p, (uint32_t)a.n - 1);                    /* (a stated size not the file's) */
+    CHECK(refused(&a));
+    pbe32(a.p, (uint32_t)a.n);
+    pbe32(a.p + 8, 24);                               /* (the first file not at the table's end) */
+    CHECK(refused(&a));
+    pbe32(a.p + 8, 20);
+    pbe32(a.p + 16, (uint32_t)(20 + 8 + n0 - 1));     /* (an offset going down) */
+    CHECK(refused(&a));
+    pbe32(a.p + 16, (uint32_t)(20 + 8 + n0));
+    pbe32(a.p + 4, 0);                                /* (no files) */
+    CHECK(refused(&a));
+    pbe32(a.p + 4, 3);
+    listed("bloxx again", &a, 3);
+    free(a.p);
+}
+
 /* ---- real files: read through a FILE, never whole ------------------------------------------------------------------ */
 
 typedef struct fsrc { FILE *f; } fsrc;
@@ -171,7 +204,8 @@ int main(int argc, char **argv)
 {
     for (size_t i = 0; i < sizeof D; ++i) D[i] = (unsigned char)rnd();
     fprintf(stderr, "PSTRP\n"); case_pstrp();
-    static const char *const names[] = { "PSTRP" };
+    fprintf(stderr, "BLOXXBIN\n"); case_bloxxbin();
+    static const char *const names[] = { "PSTRP", "BLOXXBIN" };
     const size_t nn = sizeof names / sizeof names[0];
     for (int i = 1; i < argc; ++i) {
         fsrc fs = { fopen(argv[i], "rb") };

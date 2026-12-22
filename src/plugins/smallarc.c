@@ -131,6 +131,12 @@
  *   container). Members: the names. Recognised: the magic, a version of 1 to 3, the stated size the file's, entries of 64
  *   bytes, every name 1 to 31 bytes then NULs, every file inside the file after the table, none overlapping.
  *
+ * BLOXXBIN: Tower Bloxx Deluxe's resource .bin (Resources/Texts/default/r1.bin), all big-endian: the file's size, the
+ *   count N, N offsets of the files (from the file's start), the first one right after the table (8 + 4N), none going
+ *   down; a file runs to the next one's offset, the last one's to the end. Members "<index, 3 digits>.png" (a file that
+ *   starts with the PNG signature: both in the real one) or ".bin". Recognised: the stated size the file's, 1 to 65536
+ *   files, the first offset the table's end, the offsets ascending and inside the file.
+ *
  * Hostile input: every count, offset and size is checked against the file before anything is read past it; at most
  * VG_MAX_MEMBERS files, names of at most 4096 bytes, tables and trees of at most 64 MiB.
  */
@@ -1069,3 +1075,32 @@ static int pstrp_walk(const vg_reader *c, ents *l)
 
 LISTED(pstrp, "PSTRP", "pstrp", "a PlayStation trophy file (DC A2 4D 00, versions 1 to 3, 64-byte named entries inside the file)", pstrp_walk,
        "PlayStation 3 / 4 trophy file (TROPHY.TRP, trophy00.trp: DC A2 4D 00): its named files (SFM, ESFM, PNG)")
+
+/* ---- BLOXXBIN ----------------------------------------------------------------------------------------------------- */
+
+static int bloxx_walk(const vg_reader *c, ents *l)
+{
+    unsigned char h[8];
+    if (c->size < 12 || c->read(c->ctx, 0, h, 8) != VG_OK || be32(h) != c->size) return 0;
+    const uint64_t n = be32(h + 4);
+    if (n == 0 || n > 65536 || 8 + 4 * n > c->size) return 0;
+    unsigned char *t = grab(c, 8, 4 * n);
+    if (!t) return 0;
+    int ok = be32(t) == 8 + 4 * n;
+    for (uint64_t i = 0; i < n && ok; ++i) {
+        const uint64_t at = be32(t + 4 * i), next = i + 1 < n ? be32(t + 4 * i + 4) : c->size;
+        if (next < at || next > c->size) { ok = 0; break; }
+        unsigned char m[8] = { 0 };
+        const char *ext = "bin";
+        if (next - at >= 8 && c->read(c->ctx, at, m, 8) != VG_OK) { ok = 0; break; }
+        if (next - at >= 8 && memcmp(m, "\x89PNG\r\n\x1a\n", 8) == 0) ext = "png";
+        char nm[24];
+        int k = snprintf(nm, sizeof nm, "%03u.%s", (unsigned)i, ext);
+        if (ents_add(l, nm, (size_t)k, at, next - at)) ok = 0;
+    }
+    free(t);
+    return ok;
+}
+
+LISTED(bloxxbin, "BLOXXBIN", "bloxxbin", "a Tower Bloxx resource .bin (big-endian: the file's size, a count, offsets from the table's end, ascending)", bloxx_walk,
+       "Tower Bloxx Deluxe resource .bin (big-endian size, count and offsets): its files (PNG images)")
