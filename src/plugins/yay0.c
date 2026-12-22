@@ -46,6 +46,9 @@ static uint32_t be32(const unsigned char *p) { return (uint32_t)p[0] << 24 | (ui
 static uint64_t rd64(const unsigned char *p) { uint64_t v = 0; for (int i = 7; i >= 0; --i) v = v << 8 | p[i]; return v; }
 static void wr64(unsigned char *p, uint64_t v) { for (int i = 0; i < 8; ++i) p[i] = (unsigned char)(v >> (8 * i)); }
 
+/* a write of n bytes (none when n is 0: a writer is never called with nothing) */
+static int put(vg_writer *w, const void *p, size_t n) { return n ? w->write(w->ctx, p, n) : VG_OK; }
+
 static int rdall(const vg_reader *r, uint64_t at, unsigned char *buf, uint64_t n)
 {
     while (n) {
@@ -158,9 +161,8 @@ static int yay0_decode(const vg_reader *c, vg_writer *content, vg_writer *record
     memcpy(t, MAGIC, 8);
     wr64(t + 8, n);
     wr64(t + 16, nl);
-    if (content->write(content->ctx, dec, h.dn) != VG_OK || record->write(record->ctx, f, h.bytes) != VG_OK
-        || record->write(record->ctx, len, (size_t)nl) != VG_OK || record->write(record->ctx, f + end, (size_t)(n - end)) != VG_OK
-        || record->write(record->ctx, t, TRAILER) != VG_OK) { seterr(err, errlen, "yay0: a writer failed"); goto out; }
+    if (put(content, dec, h.dn) != VG_OK || put(record, f, h.bytes) != VG_OK || put(record, len, (size_t)nl) != VG_OK
+        || put(record, f + end, (size_t)(n - end)) != VG_OK || put(record, t, TRAILER) != VG_OK) { seterr(err, errlen, "yay0: a writer failed"); goto out; }
     rc = VG_OK;
 out:
     free(f); free(dec); free(len); free(again);

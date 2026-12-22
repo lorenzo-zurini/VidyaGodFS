@@ -89,8 +89,7 @@ static size_t m_list_from(meta *M, size_t field, size_t base, uint32_t count, si
 }
 static size_t m_list(meta *M, size_t field, uint32_t count, size_t isize) { return m_list_from(M, field, field, count, isize); }
 
-static const unsigned char *BLOCK0 = (const unsigned char *)"0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghij|tail of the first block, 30!!";
-/* (BLOCK0: 100 bytes of a.txt's first chunk, then 30 bytes of b.bin) */
+static unsigned char BLOCK0[130];   /* 100 bytes of a.txt's first chunk, then 30 bytes of b.bin (made in main) */
 
 static ptest_buf metadata_bytes(int packed)
 {
@@ -248,6 +247,7 @@ static void real(const char *path)
 
 int main(int argc, char **argv)
 {
+    for (int i = 0; i < 130; ++i) BLOCK0[i] = (unsigned char)(i < 100 ? "0123456789abcdefghijklmnopqrstuvwxyz"[i % 36] : 'A' + (i * 7) % 26);
     one("bare image", 0, 0);
     one("AppImage (an ELF runtime first)", 1, 0);
     one("packed name index", 0, 1);

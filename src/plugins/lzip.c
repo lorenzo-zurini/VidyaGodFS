@@ -56,6 +56,9 @@ static int rd(const vg_reader *r, uint64_t at, void *buf, size_t n)
     return n ? r->read(r->ctx, at, buf, n) : VG_OK;
 }
 
+/* a write of n bytes (none when n is 0: a writer is never called with nothing) */
+static int put(vg_writer *w, const void *p, size_t n) { return n ? w->write(w->ctx, p, n) : VG_OK; }
+
 static uint32_t dict_of(unsigned b)
 {
     const unsigned e = b & 31;
@@ -148,7 +151,7 @@ static int walk_file(const vg_reader *c, walk *W, vg_writer *content, vg_writer 
         }
         W->made[W->n] = 0;
         if (content) {
-            if (content->write(content->ctx, dec, (size_t)m.dlen) != VG_OK) goto wfail;
+            if (put(content, dec, (size_t)m.dlen) != VG_OK) goto wfail;
             /* the unit: tried at each setting, compared whole */
             const size_t cap = (size_t)m.slen + 64;
             free(again);
@@ -162,7 +165,7 @@ static int walk_file(const vg_reader *c, walk *W, vg_writer *content, vg_writer 
             }
             unsigned char h[6], t[20];
             if (rd(c, at, h, 6) != VG_OK || rd(c, at + 6 + m.slen, t, m.tn) != VG_OK || record->write(record->ctx, h, 6) != VG_OK
-                || (!W->made[W->n] && record->write(record->ctx, src, (size_t)m.slen) != VG_OK) || record->write(record->ctx, t, m.tn) != VG_OK) goto wfail;
+                || (!W->made[W->n] && put(record, src, (size_t)m.slen) != VG_OK) || record->write(record->ctx, t, m.tn) != VG_OK) goto wfail;
         }
         W->m[W->n++] = m;
         W->content += m.dlen;
