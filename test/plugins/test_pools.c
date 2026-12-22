@@ -157,11 +157,11 @@ static void t_jawave(void)
     fprintf(stderr, "  JAWAVE random damage: %d listed, %d refused (no crash)\n", ok, bad);
 }
 
-/* a sample directory of three sounds (ids 7, 2, 9: 100, 14 and 1 samples, at 0, 64 and 96) and its end */
+/* a sample directory of three sounds (ids 0x107, 2, 0xFF09: 100, 14 and 1 samples, at 0, 64 and 96) and its end */
 static size_t sdir(unsigned char *p, int fmt9)
 {
     memset(p, 0, 256);
-    const uint16_t id[3] = { 7, 2, 9 };
+    const uint16_t id[3] = { 0x107, 2, 0xFF09 };
     const uint32_t at[3] = { 0, 64, 96 }, ns[3] = { 100, 14, 1 };
     for (int i = 0; i < 3; ++i) {
         unsigned char *e = p + 32 * i;
@@ -181,8 +181,8 @@ static void t_musyxsamp(void)
     CHECK(P->nsides == 1);
     CHECK(list2(P, RS, 128, SA, n, &L, err) == VG_OK && L.n == 3);
     CHECK(L.n == 3 && !strcmp(L.m[0].path, "00002.dspadpcm") && L.m[0].at == 64 && L.m[0].size == 8);
-    CHECK(L.n == 3 && !strcmp(L.m[1].path, "00007.dspadpcm") && L.m[1].at == 0 && L.m[1].size == 64);
-    CHECK(L.n == 3 && !strcmp(L.m[2].path, "00009.dspadpcm") && L.m[2].at == 96 && L.m[2].size == 8);
+    CHECK(L.n == 3 && !strcmp(L.m[1].path, "00263.dspadpcm") && L.m[1].at == 0 && L.m[1].size == 64);
+    CHECK(L.n == 3 && !strcmp(L.m[2].path, "65289.dspadpcm") && L.m[2].at == 96 && L.m[2].size == 8);
     CHECK(list2(P, RS, 104, SA, n, &L, err) == VG_OK);                                        /* (no padding) */
     CHECK(list2(P, RS, 136, SA, n, &L, err) == VG_ERR && strstr(err, "after the last"));       /* (32 bytes after) */
     CHECK(list2(P, RS, 100, SA, n, &L, err) == VG_ERR && strstr(err, "past the pool"));
