@@ -297,8 +297,9 @@ static void t_arxtea(void)
     const mem *m;
     CHECK((m = find(&L, "00_wooddoorclose.wav")) && m->at == at[0] && m->size == wl[0]);
     CHECK((m = find(&L, "01_bell_ring.wav")) && m->at == at[1] && m->size == wl[1]);
-    memcpy(X, A, n); w32(X + at[1] - 4, (uint32_t)wl[1] + 2);   /* (the size word disagrees: that sound is not one) */
-    CHECK(list(P, X, n, &L) == VG_OK && L.n == 1);
+    memcpy(X, A, n); w32(X + at[1] - 4, (uint32_t)wl[1] + 2);   /* (the size word disagrees: that sound is not one; the
+                                                                   * whole RIFF file inside its bytes then is) */
+    CHECK(list(P, X, n, &L) == VG_OK && L.n == 2 && !find(&L, "01_bell_ring.wav") && L.m[1].at == at[1] + 104 && L.m[1].size == 32);
     memcpy(X, A, n); X[0] = 't';                                CHECK(recog(P, X, n) == 0);
     memcpy(X, A, n); memcpy(X + 5, "Model", 5);                 CHECK(recog(P, X, n) == 0);   /* ("Theo Model File...") */
     CHECK(recog(P, A, at[0] + 20) == 0);                         /* (no whole sound) */
