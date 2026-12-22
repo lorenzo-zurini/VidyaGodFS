@@ -496,6 +496,10 @@ extern const vg_plugin vg_plugin_ubimap;
 extern const vg_plugin vg_plugin_eaabk2;
 extern const vg_plugin vg_plugin_mk8ghost;
 /* (end arc-screen2) */
+/* arc-screen2-b */
+extern const vg_plugin vg_plugin_ubistream;
+extern const vg_plugin vg_plugin_ubilayers;
+/* (end arc-screen2-b) */
 /* (end archives-1221) */
 const vg_plugin *const vg_plugins[] = {
     &vg_plugin_afs,
@@ -985,6 +989,10 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_eaabk2,
     &vg_plugin_mk8ghost,
     /* (end arc-screen2) */
+    /* arc-screen2-b */
+    &vg_plugin_ubistream,
+    &vg_plugin_ubilayers,
+    /* (end arc-screen2-b) */
     /* (end archives-1221) */
     NULL
 };
