@@ -15905,8 +15905,8 @@ TEST(arc_small3_d_formats_through_the_host) {
 }
 
 // ==========================================================================
-// arc-small5 (12-22): PS3RLZ and GTAADF made again, T17DIR listed, through the host (their own tests:
-// test/plugins/test_ps3rlz.c, test_gtaadf.c, test_smallarc5.c)
+// arc-small5 (12-22): PS3RLZ and GTAADF made again; T17DIR, ELFGFX 2, C2TWT and JADEBF listed; through the host (their
+// own tests: test/plugins/test_ps3rlz.c, test_gtaadf.c, test_smallarc5.c)
 // ==========================================================================
 namespace {
 struct RlzFeed { rlz_pred *P; int Every; long K; };
@@ -15977,5 +15977,61 @@ TEST(arc_small5_formats_through_the_host) {
             const plugins::Member *M = NxFind(Ms, "layer/layer.spr");
             CHECK(M && M->where == VG_IN_CONTAINER && M->size == 600 && M->extents.size() == 1 && M->extents[0].at == 12);
         }
+    }
+    // a listed plugin's member: its range of the archive
+    auto Listed = [&](const char *Name, uint32_t V, const std::vector<uint8_t> &A, const std::string &Path, uint64_t At, uint64_t Size) {
+        const vg_plugin *P = plugins::Find(Name, V);
+        CHECK(P != nullptr);
+        if (!P) return;
+        MemByteSource Src(A);
+        std::vector<plugins::Member> Ms; std::string Err;
+        CHECK(plugins::List(*P, Src, Ms, Err));
+        const plugins::Member *M = NxFind(Ms, Path);
+        CHECK(M && M->where == VG_IN_CONTAINER && M->size == Size && (Size == 0 || (M->extents.size() == 1 && M->extents[0].at == At)));
+        if (!M) std::cerr << "  " << Name << ": no " << Path << " (" << Err << ")\n";
+    };
+    auto Field = [](std::vector<uint8_t> &B, const std::string &S) { size_t At = B.size(); B.resize(At + 256, 0); std::memcpy(B.data() + At, S.data(), S.size()); };
+    // ---- ELFGFX 2: a record with its alpha image, then a bare record
+    {
+        std::vector<uint8_t> A;
+        Field(A, "gfx/effects/combo.jpg"); Field(A, "gfx/effects/combo_a.jpg"); Field(A, "700");
+        A.insert(A.end(), T.begin(), T.begin() + 700);
+        Field(A, "90");
+        const uint64_t AlphaAt = A.size();
+        A.insert(A.end(), T.begin() + 700, T.begin() + 790);
+        Field(A, "effects/combo");
+        Field(A, "gfx/models/elf/elf.x"); Field(A, "");
+        Field(A, "< THIS IS THE END OF A GFX FILE >");
+        Listed("ELFGFX", 2, A, "gfx/effects/combo.jpg", 768, 700);
+        Listed("ELFGFX", 2, A, "gfx/effects/combo_a.jpg", AlphaAt, 90);
+    }
+    // ---- C2TWT: two files, the second on a 4-byte boundary
+    {
+        std::vector<uint8_t> A;
+        U32Le(A, 0); U32Le(A, 2);
+        for (const char *N : { "SIMPLE.LIT", "PIC.P16" }) {
+            U32Le(A, std::string(N) == "PIC.P16" ? 500u : 146u);
+            size_t At = A.size(); A.resize(At + 52, 0xCD); std::memcpy(A.data() + At, N, std::strlen(N) + 1);
+        }
+        A.insert(A.end(), T.begin(), T.begin() + 146);
+        while (A.size() % 4) A.push_back(0xCD);
+        A.insert(A.end(), T.begin() + 146, T.begin() + 646);
+        for (int I = 0; I < 4; ++I) A[I] = uint8_t(A.size() >> (8 * I));
+        Listed("C2TWT", 1, A, "PIC.P16", 8 + 2 * 56 + 148, 500);
+    }
+    // ---- JADEBF: one file in ROOT/Sub
+    {
+        std::vector<uint8_t> A = { 'B', 'I', 'G', 0 };
+        for (uint32_t V : { 0x22u, 1u, 2u, 0u, 0u, 0xFFFFFFFFu, 0xFFFFFFFFu, 2u, 1u, 0x71003FF9u, 1u, 2u, 0x44u, 0xFFFFFFFFu, 0u, 1u }) U32Le(A, V);
+        const uint32_t Data = 0x44 + 176 * 2;
+        U32Le(A, Data); U32Le(A, 0x71000000u); U32Le(A, 0); U32Le(A, 0);
+        auto Rec = [&](std::initializer_list<uint32_t> W, const char *N) { for (uint32_t V : W) U32Le(A, V); size_t At = A.size(); A.resize(At + 64, 0); std::memcpy(A.data() + At, N, std::strlen(N)); };
+        Rec({ 800u, 0u, 0xFFFFFFFFu, 1u, 0u }, "wow.bin");
+        Rec({ 0u, 0u, 0u, 0u, 0u }, "");
+        Rec({ 0u, 1u, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu }, "ROOT");
+        Rec({ 0u, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0u }, "Sub");
+        U32Le(A, 800);
+        A.insert(A.end(), T.begin(), T.begin() + 800);
+        Listed("JADEBF", 1, A, "ROOT/Sub/wow.bin", Data + 4, 800);
     }
 }
