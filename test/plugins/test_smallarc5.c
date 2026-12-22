@@ -1,4 +1,5 @@
-/* test_smallarc5.c - the arc-small5 listed-only plugin of src/plugins/smallarc.c: T17DIR (Team17's DIR archives).
+/* test_smallarc5.c - the arc-small5 listed-only plugins of src/plugins/smallarc.c: T17DIR (Team17's DIR archives),
+ * ELFGFX version 2 (alpha images and bare records) and C2TWT (Carmageddon 2's .twt). For T17DIR:
  * Synthetic archives: members at their ranges (names with '\' folders, a file of no bytes, two entries chained in one
  * bucket), and what it must refuse (the size field not the file's, a directory past the end or under its bucket table, a
  * chain that loops, an entry off its 4-byte boundary, a file past the directory, no entries, another magic); damage
@@ -146,12 +147,186 @@ static void case_t17dir(void)
     free(s.p);
 }
 
+/* ---- ELFGFX 2 ---- */
+
+static void gfx_field(ptest_buf *a, const char *s)
+{
+    unsigned char f[256];
+    memset(f, 0, sizeof f);
+    if (s) memcpy(f, s, strlen(s));
+    wbytes(a, f, 256);
+}
+
+/* a record: path, alpha path (or none), size, data, [alpha size, alpha data], short name */
+static void gfx_rec(ptest_buf *a, const char *path, const char *alpha, const unsigned char *d, size_t n, const unsigned char *ad, size_t an)
+{
+    char num[32];
+    gfx_field(a, path);
+    gfx_field(a, alpha);
+    snprintf(num, sizeof num, "%zu", n);
+    gfx_field(a, num);
+    wbytes(a, d, n);
+    if (alpha) { snprintf(num, sizeof num, "%zu", an); gfx_field(a, num); wbytes(a, ad, an); }
+    gfx_field(a, "short/name");
+}
+
+static void gfx_bare(ptest_buf *a, const char *path) { gfx_field(a, path); gfx_field(a, NULL); }
+static void gfx_end(ptest_buf *a) { gfx_field(a, "< THIS IS THE END OF A GFX FILE >"); }
+
+static void case_elfgfx2(void)
+{
+    const vg_plugin *v1 = vg_plugin_find("ELFGFX", 1);
+    P = vg_plugin_find("ELFGFX", 2);
+    CHECK(P && v1 && !P->decode && P->nsides == 0);
+    if (!P || !v1) return;
+    /* version 1's records: the same listing from both */
+    ptest_buf a = { 0 };
+    gfx_rec(&a, "gfx/ui/a.png", NULL, D, 1000, NULL, 0);
+    gfx_rec(&a, "gfx/ui/b.jpg", NULL, D + 5000, 37, NULL, 0);
+    gfx_end(&a);
+    listed("elfgfx2-plain", &a, 4);   /* gfx, gfx/ui and two files */
+    at_range(&a, "gfx/ui/b.jpg", D + 5000, 37);
+    {
+        const vg_plugin *keep = P;
+        P = v1;
+        listed("elfgfx1-plain", &a, 4);
+        at_range(&a, "gfx/ui/b.jpg", D + 5000, 37);
+        P = keep;
+    }
+    free(a.p);
+    /* an alpha image and bare records (between records and before the end): version 2 only */
+    a = (ptest_buf){ 0 };
+    gfx_rec(&a, "gfx/effects/MagnetWave.png", NULL, D, 4045, NULL, 0);
+    gfx_bare(&a, "gfx/models/items/ball_blue.x");
+    gfx_rec(&a, "gfx/effects/comboblow.15.jpg", "gfx/effects/comboblow_a.15.jpg", D + 10000, 12456, D + 30000, 1320);
+    gfx_bare(&a, "gfx/effects/comboblow_a.15.jpg");
+    gfx_rec(&a, "gfx/effects/drop1.png", NULL, D + 50000, 0, NULL, 0);
+    gfx_bare(&a, "gfx/models/elf/elf.x");
+    gfx_end(&a);
+    listed("elfgfx2", &a, 6);         /* gfx, gfx/effects and four files */
+    at_range(&a, "gfx/effects/comboblow.15.jpg", D + 10000, 12456);
+    at_range(&a, "gfx/effects/comboblow_a.15.jpg", D + 30000, 1320);
+    at_range(&a, "gfx/effects/drop1.png", D, 0);
+    {
+        const vg_plugin *keep = P;
+        P = v1;
+        CHECK(refused(&a));
+        P = keep;
+    }
+    damage("elfgfx2", &a, 300);
+    /* refused: a byte after the end marker; the end marker missing; an alpha size that is not a number, or past the end */
+    {
+        ptest_buf b = { 0 };
+        wbytes(&b, a.p, a.n);
+        w8(&b, 0);
+        CHECK(refused(&b));
+        b.n = a.n - 256;
+        CHECK(refused(&b));
+        free(b.p);
+        b = (ptest_buf){ 0 };
+        gfx_rec(&b, "a.jpg", "a_a.jpg", D, 100, D, 10);
+        gfx_end(&b);
+        listed("elfgfx2-small", &b, 2);
+        b.p[768 + 100] = 'x';        /* the alpha size field */
+        CHECK(refused(&b));
+        b.p[768 + 100] = '9'; b.p[768 + 101] = '9'; b.p[768 + 102] = '9'; b.p[768 + 103] = '9';
+        CHECK(refused(&b));
+        free(b.p);
+    }
+    /* only bare records: a file with no members */
+    {
+        ptest_buf b = { 0 };
+        gfx_bare(&b, "gfx/models/bonus/medalka.x");
+        gfx_end(&b);
+        listed("elfgfx2-bare", &b, 0);
+        free(b.p);
+    }
+    free(a.p);
+}
+
+/* ---- C2TWT ---- */
+
+/* files sizes sz[0..n) with names; bad: 1 the size field one less, 2 a name empty, 3 the middle padding missing, 4 a
+ * byte after the end, 5 a count of 0, 6 the last file padded (good), 7 a file past the end */
+static ptest_buf make_twt(const uint32_t *sz, int n, int bad)
+{
+    ptest_buf a = { 0 };
+    w32(&a, 0);
+    w32(&a, bad == 5 ? 0u : (uint32_t)n);
+    for (int i = 0; i < n; ++i) {
+        unsigned char e[52];
+        memset(e, 0xCD, sizeof e);
+        char nm[52];
+        int k = snprintf(nm, sizeof nm, "FILE%02d.P16", i);
+        memcpy(e, nm, (size_t)k);
+        e[k] = 0;
+        if (bad == 2 && i == 1) e[0] = 0;
+        w32(&a, sz[i] + (bad == 7 && i == n - 1 ? 100u : 0u));
+        wbytes(&a, e, 52);
+    }
+    uint32_t from = 0;
+    for (int i = 0; i < n; ++i) {
+        wbytes(&a, D + from, sz[i]);
+        from += sz[i];
+        if ((i + 1 < n && !(bad == 3 && i == 0)) || bad == 6) while (a.n % 4) w8(&a, 0xCD);
+    }
+    if (bad == 4) w8(&a, 0xCD);
+    p32(a.p, (uint32_t)a.n - (bad == 1));
+    return a;
+}
+
+static void case_c2twt(void)
+{
+    P = vg_plugin_find("C2TWT", 1);
+    CHECK(P && !P->decode && P->nsides == 0);
+    if (!P) return;
+    static const uint32_t sz[4] = { 146, 4097, 0, 33 };
+    ptest_buf a = make_twt(sz, 4, 0);
+    listed("c2twt", &a, 4);
+    /* the files: at 8 + 4 * 56 = 232, then each on a 4-byte boundary */
+    at_range(&a, "FILE00.P16", D, 146);
+    at_range(&a, "FILE01.P16", D + 146, 4097);
+    at_range(&a, "FILE02.P16", D, 0);
+    at_range(&a, "FILE03.P16", D + 146 + 4097, 33);
+    {
+        listing l;
+        char err[256];
+        CHECK(do_list(a.p, a.n, &l, err) == VG_OK);
+        const lmember *m = find_member(&l, "FILE01.P16");
+        CHECK(m && m->at == 232 + 148);
+        free_listing(&l);
+    }
+    damage("c2twt", &a, 300);
+    free(a.p);
+    ptest_buf b = make_twt(sz, 4, 6);
+    listed("c2twt-padded", &b, 4);
+    free(b.p);
+    for (int bad = 1; bad <= 7; ++bad) {
+        if (bad == 6) continue;
+        b = make_twt(sz, 4, bad);
+        CHECK(refused(&b));
+        if (!refused(&b)) fprintf(stderr, "  c2twt: bad %d not refused\n", bad);
+        free(b.p);
+    }
+}
+
 int main(int argc, char **argv)
 {
     for (size_t i = 0; i < sizeof D; ++i) D[i] = (unsigned char)(rnd() >> 24);
     if (argc > 1) {
-        P = vg_plugin_find("T17DIR", 1);
         for (int i = 1; i < argc; ++i) {
+            size_t pn = 0;
+            unsigned char *pa = ptest_slurp(argv[i], &pn);
+            ptest_mem pm;
+            vg_reader pr = ptest_reader(&pm, pa, pa ? pn : 0);
+            static const char *names[] = { "C2TWT", "ELFGFX", "T17DIR" };
+            P = NULL;
+            for (int k = 0; k < 3 && pa && !P; ++k) {
+                const vg_plugin *q = vg_plugin_find(names[k], k == 1 ? 2 : 1);
+                if (q && q->recognise(&pr)) P = q;
+            }
+            free(pa);
+            if (!P) { fprintf(stderr, "  %s: no plugin of this test takes it\n", argv[i]); CHECK(0); continue; }
             size_t n = 0;
             unsigned char *a = ptest_slurp(argv[i], &n);
             listing l;
@@ -167,7 +342,9 @@ int main(int argc, char **argv)
         }
         return PTEST_DONE();
     }
-    fprintf(stderr, "T17DIR\n");
+    fprintf(stderr, "T17DIR, ELFGFX 2, C2TWT\n");
     case_t17dir();
+    case_elfgfx2();
+    case_c2twt();
     return PTEST_DONE();
 }

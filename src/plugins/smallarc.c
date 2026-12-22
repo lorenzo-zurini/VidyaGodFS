@@ -7,6 +7,19 @@
  *   the last ending exactly at the file's end. Members "<index, 3 digits>.<kind, 8 hex digits>". Recognised: a first
  *   offset that is a multiple of 16 (16 to 65536) and entries that chain from it to the end.
  *
+ * ELFGFX version 2 (arc-small5, 12-22): version 1's two layouts, and in the records layout two more kinds of record that
+ *   eleven of Hawaiian Vacation's files and Elf Bowling 7's hold (models-*.gfx, effects.gfx, ui-gamescreen.gfx): a record
+ *   whose second 256-byte field names an ALPHA image ("gfx/effects/comboblow_a.15.jpg") has, after its data, a 256-byte
+ *   decimal size field and the alpha image's bytes, then the short name; a BARE record is a path and an empty field
+ *   and nothing more (512 bytes: the third field is no size), anywhere before the end marker. Members: the paths and
+ *   the alpha images' paths; a bare record names nothing listed. Version 1 lists every file it took exactly as before.
+ *
+ * C2TWT (arc-small5, 12-22): Carmageddon 2's .twt archives (the .TWT files under data, DATA.TWT). Little-endian: its size,
+ *   the file count N, then N entries of a 32-bit size and a 52-byte name (NUL-terminated, the rest 0xCD); the files back
+ *   to back after the table, each after another starting on a 4-byte boundary (0xCD padding), the last one padded to 4
+ *   or not. Members: the names. Recognised: the size as the file's, 1 to 65536 entries, every file inside, the walk
+ *   ending at the end.
+ *
  * T17DIR (arc-small5, 12-22): Team17's DIR archives (Worms Armageddon's DATA/Gfx/Gfx*.dir, DATA/Level/<theme>/Level.dir,
  *   DATA/Custom/<theme>/Level.dir, DATA/Water/<colour>/Water.dir). Little-endian: "DIR\x1a", the archive's size, the
  *   DIRECTORY's offset; the files from byte 12, each on a 4-byte boundary; the directory to exactly the end: a 32-bit word
@@ -1412,3 +1425,93 @@ static int t17dir_walk(const vg_reader *c, ents *l)
 
 LISTED(t17dir, "T17DIR", "t17dir", "a Team17 DIR archive (\"DIR\\x1a\", its size, the directory's offset; the files; 1,024 hash buckets of named entries)", t17dir_walk,
        "Team17 DIR archive (Worms Armageddon's .dir: sprites, images, palettes, level graphics), stored files")
+
+/* ---- ELFGFX 2 ----------------------------------------------------------------------------------------------------- */
+
+/* a 256-byte field holding a decimal size (1 to 12 digits, then NULs or anything after the first NUL): its value, or -1 */
+static int64_t gfx_size(const unsigned char *f)
+{
+    size_t k = field_len(f);
+    if (k == 0 || k > 12) return -1;
+    int64_t v = 0;
+    for (size_t i = 0; i < k; ++i) {
+        if (f[i] < '0' || f[i] > '9') return -1;
+        v = v * 10 + (f[i] - '0');
+    }
+    return v;
+}
+
+static int gfx2_records(const vg_reader *c, ents *l)
+{
+    unsigned char f[768];
+    uint64_t pos = 0, recs = 0;
+    for (;;) {
+        if (c->size - pos < 256 || c->read(c->ctx, pos, f, 256) != VG_OK) return 0;
+        size_t k = field_len(f);
+        if (k == sizeof GFX_END - 1 && memcmp(f, GFX_END, k) == 0) return pos + 256 == c->size && recs > 0;
+        if (k == 0 || c->size - pos < 768 || c->read(c->ctx, pos, f, 768) != VG_OK) return 0;
+        recs++;
+        int64_t sz = gfx_size(f + 512);
+        if (sz < 0) { pos += 512; continue; }                /* a bare record: a name and an empty field, no data */
+        uint64_t at = pos + 768;
+        if ((uint64_t)sz > c->size - at) return 0;
+        if (ents_add(l, f, k, at, (uint64_t)sz)) return 0;
+        at += (uint64_t)sz;
+        size_t ak = field_len(f + 256);
+        if (ak) {                                            /* its alpha image: a size field, the bytes */
+            unsigned char g[256];
+            if (c->size - at < 256 || c->read(c->ctx, at, g, 256) != VG_OK) return 0;
+            int64_t s2 = gfx_size(g);
+            if (s2 < 0 || (uint64_t)s2 > c->size - at - 256) return 0;
+            if (ents_add(l, f + 256, ak, at + 256, (uint64_t)s2)) return 0;
+            at += 256 + (uint64_t)s2;
+        }
+        if (c->size - at < 256) return 0;
+        pos = at + 256;                                      /* (the short name) */
+    }
+}
+
+static int gfx2_walk(const vg_reader *c, ents *l)
+{
+    if (gfx2_records(c, l)) return 1;
+    ents_free(l);
+    return gfx_index(c, l);
+}
+
+static int elfgfx2_recognise(const vg_reader *c) { return recognise_with(gfx2_walk, c); }
+static int elfgfx2_list(const vg_reader *c, vg_member_fn fn, void *user, char *err, size_t errlen)
+{
+    return list_with(gfx2_walk, "elfgfx", "an Elf Bowling .gfx (256-byte path, alpha path, size and name fields; or a tagged index)", c, fn, user, err, errlen);
+}
+const vg_plugin vg_plugin_elfgfx2 = { VG_PLUGIN_ABI, "ELFGFX", 2,
+    "Elf Bowling .gfx archive (records with their alpha images and bare names; or comic.gfx's tagged index)",
+    elfgfx2_recognise, elfgfx2_list, NULL, NULL, NULL, NULL, NULL, 0, NULL, NULL, NULL, NULL };
+
+/* ---- C2TWT -------------------------------------------------------------------------------------------------------- */
+
+#define TWT_MAX 65536u
+
+static int twt_walk(const vg_reader *c, ents *l)
+{
+    unsigned char h[8];
+    if (c->size < 64 || c->read(c->ctx, 0, h, 8) != VG_OK) return 0;
+    const uint64_t size = le32(h), n = le32(h + 4);
+    if (size != c->size || n == 0 || n > TWT_MAX || 8 + 56 * n > size) return 0;
+    unsigned char *t = grab(c, 8, 56 * n);
+    if (!t) return 0;
+    uint64_t pos = 8 + 56 * n;
+    int ok = 1;
+    for (uint64_t i = 0; i < n && ok; ++i) {
+        const unsigned char *e = t + 56 * i, *z = memchr(e + 4, 0, 52);
+        const uint64_t sz = le32(e);
+        if (!z || z == e + 4 || sz > size - pos || ents_add(l, e + 4, (size_t)(z - (e + 4)), pos, sz)) { ok = 0; break; }
+        pos += sz;
+        if (i + 1 < n) pos = (pos + 3) & ~(uint64_t)3;   /* each file after another on a 4-byte boundary */
+        if (pos > size) ok = 0;
+    }
+    free(t);
+    return ok && (pos == size || ((pos + 3) & ~(uint64_t)3) == size);   /* the last one padded or not */
+}
+
+LISTED(c2twt, "C2TWT", "c2twt", "a Carmageddon 2 .twt (its size, a count, then 32-bit sizes and 52-byte names; the files on 4-byte boundaries)", twt_walk,
+       "Carmageddon 2 .twt archive (sizes and 52-byte names; the files stored, 4-byte aligned)")
