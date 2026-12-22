@@ -79,7 +79,7 @@ static size_t record(unsigned char *p, uint32_t num, int seed, int nj, size_t ja
 }
 
 static unsigned char A[8192];
-static size_t R[3], RJ[3][8], RN[3][8], STALE_AT, STALE_N, BROKEN_AT;
+static size_t R[3], RJ[3][8], RN[3][8], STALE_AT, STALE_N, BROKEN_AT, NOSCAN_AT;
 static size_t make(void)
 {
     memset(A, 0xFF, sizeof A);
@@ -94,6 +94,10 @@ static size_t make(void)
     size_t bn = jpeg(A + p, 9); p += bn - 12;                       /* (cut inside its scan) */
     STALE_AT = p; STALE_N = jpeg(A + p, 5); p += STALE_N;
     for (int k = 0; k < 13; ++k) A[p++] = (unsigned char)(0x2B * k + 1);
+    /* a JFIF head and an EOI with no scan between: no JPEG file */
+    static const unsigned char noscan[] = { 0xFF, 0xD8, 0xFF, 0xE0, 0, 16, 'J', 'F', 'I', 'F', 0, 1, 1, 0, 0, 1, 0, 1, 0, 0, 0xFF, 0xD9 };
+    NOSCAN_AT = p; memcpy(A + p, noscan, sizeof noscan); p += sizeof noscan;
+    for (int k = 0; k < 5; ++k) A[p++] = (unsigned char)(0x13 * k + 2);
     R[2] = p; p += record(A + p, 0x9A1, 3, 5, RJ[2], RN[2]);   /* (five JPEG files, three planes) */
     return p;
 }
@@ -189,6 +193,8 @@ int main(int argc, char **argv)
     snprintf(nm, sizeof nm, "stale/%012zu.jpg", STALE_AT);
     CHECK((m = find(&L, nm)) && m->at == STALE_AT && m->size == STALE_N);
     snprintf(nm, sizeof nm, "stale/%012zu.jpg", BROKEN_AT);
+    CHECK(find(&L, nm) == NULL);
+    snprintf(nm, sizeof nm, "stale/%012zu.jpg", NOSCAN_AT);
     CHECK(find(&L, nm) == NULL);
     /* the last record ending at the file's end, or a record after it: both recognised; a file cut inside it is not */
     CHECK(recog(A, R[2]) == 1);
