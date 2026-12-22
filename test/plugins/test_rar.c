@@ -1,0 +1,512 @@
+/* test_rar.c - the RAR plugin. Version 1: RAR4 and RAR5 archives of stored files built here (a Unicode name, a file in a
+ * folder, a file of no bytes, a folder entry, a comment and a quick-open service block, bytes after the end) and volume
+ * sets (a file split over three RAR4 volumes, over two RAR5 volumes) list every file at its bytes in the content and are
+ * made again bit for bit; a compressed or encrypted file, encrypted headers, a damaged header and a set whose next volume
+ * is missing are refused; damaged archives are refused or made again, never crash.
+ *
+ * Arguments (read only): real archives or sets ("a.rar+a.r00+a.r01") coded while streaming (prar.h), "-v N" first to
+ * code them with version N.
+ */
+#include "prar.h"
+#include "rar3.h"
+#include "rar3ppm.h"
+
+static const vg_plugin *P, *P1, *P2;
+
+static unsigned char *bytes(size_t n, unsigned seed)
+{
+    unsigned char *p = malloc(n ? n : 1);
+    uint32_t x = seed * 2654435761u + 1;
+    for (size_t i = 0; i < n; ++i) { x = x * 1103515245u + 12345u; p[i] = (unsigned char)(x >> 16); }
+    return p;
+}
+
+static void refused(const char *label, const unsigned char *a, size_t n);
+static void check_listing(const char *label, const unsigned char *a, size_t n, int nfiles, const char **paths, const unsigned char **want, const size_t *wn)
+{
+    ptest_buf c, r;
+    char err[256] = "";
+    CHECK(ps_recognise(P, a, n) == 1);
+    if (!ps_round_trip(P, label, a, n, &c, &r, 60)) return;
+    listing L;
+    CHECK(ps_list(P, a, n, &L, err) == VG_OK);
+    CHECK(L.order_ok && L.parents_ok);
+    int files = 0;
+    for (size_t i = 0; i < L.n; ++i) if (L.m[i].kind == VG_FILE) { ++files; CHECK(L.m[i].where == VG_IN_CONTENT); }
+    CHECK(files == nfiles);
+    for (int i = 0; i < nfiles; ++i) {
+        int ok = ps_member_is(&L, paths[i], c.p, want[i], wn[i]);
+        CHECK(ok);
+        if (!ok) fprintf(stderr, "  %s: %s\n", label, paths[i]);
+    }
+    fprintf(stderr, "  %s: %zu bytes, %d files, record %zu\n", label, n, files, r.n);
+    ps_free_listing(&L);
+    ps_hostile_record(P, &c, &r, n, r.n, 100);
+    free(c.p); free(r.p);
+}
+
+static void refused_by(const vg_plugin *Q, const char *label, const unsigned char *a, size_t n)
+{
+    const vg_plugin *keep = P;
+    P = Q;
+    refused(label, a, n);
+    P = keep;
+}
+
+static void refused(const char *label, const unsigned char *a, size_t n)
+{
+    ptest_buf c, r;
+    char err[256] = "";
+    listing L;
+    int rec = ps_recognise(P, a, n);
+    int d = rec == 1 ? ps_decode(P, a, n, &c, &r, err) : VG_ERR;
+    CHECK(d == VG_ERR);
+    if (rec == 1) {
+        char e2[256];
+        int l = ps_list(P, a, n, &L, e2);
+        /* (version 2 lists a compressed file without decoding it: only its decode refuses bad data) */
+        if (P != P2 || !strstr(label, "ompressed") && !strstr(label, "CRC-32") && !strstr(label, "cut short")) CHECK(l == VG_ERR);
+        ps_free_listing(&L); free(c.p); free(r.p);
+    }
+    fprintf(stderr, "  %s: refused (%s)\n", label, err[0] ? err : "not recognised");
+}
+
+/* "naïve.txt" as RAR's Unicode name coding: the plain name "nave.txt"? Here: plain "na?ve.txt", then units */
+static size_t unicode_tail(unsigned char *o)
+{
+    /* high byte 0; flags 0b00 00 00 00 for 4 units (each a low byte with high 0), then again: n a ï v e . t x t */
+    const unsigned units[] = { 'n', 'a', 0xEF, 'v', 'e', '.', 't', 'x', 't' };
+    size_t k = 0;
+    o[k++] = 0;   /* the high byte */
+    for (size_t i = 0; i < 9; ++i) {
+        if (i % 4 == 0) o[k++] = 0;   /* four 0-flags: a byte each */
+        o[k++] = (unsigned char)units[i];
+    }
+    return k;
+}
+
+static void case_rar4(void)
+{
+    ptest_buf b = { 0 };
+    size_t n1 = 5000, n2 = 70000;
+    unsigned char *d1 = bytes(n1, 1), *d2 = bytes(n2, 2), un[32];
+    size_t unn = unicode_tail(un);
+    r4_marker(&b); r4_main(&b, 0);
+    r4_sub(&b, "CMT", "a comment", 9);
+    r4_file(&b, "dir", NULL, 0, 0x30, 0xE0, NULL, 0, 0, 0);
+    r4_file(&b, "dir\\one.bin", NULL, 0, 0x30, 0, d1, n1, (uint32_t)n1, (uint32_t)crc32(0, d1, (uInt)n1));
+    r4_file(&b, "na?ve.txt", un, unn, 0x30, 0, d2, n2, (uint32_t)n2, (uint32_t)crc32(0, d2, (uInt)n2));
+    r4_file(&b, "empty", NULL, 0, 0x30, 0, NULL, 0, 0, 0);
+    r4_end(&b, 0);
+    b_put(&b, "trailing", 8);
+    const char *paths[] = { "dir/one.bin", "na\xC3\xAFve.txt", "empty" };
+    const unsigned char *want[] = { d1, d2, (const unsigned char *)"" };
+    size_t wn[] = { n1, n2, 0 };
+    check_listing("RAR4 archive", b.p, b.n, 3, paths, want, wn);
+    ps_hostile_container(P, b.p, b.n, 300, 400);
+    free(b.p); free(d1); free(d2);
+}
+
+static void case_rar5(void)
+{
+    ptest_buf b = { 0 };
+    size_t n1 = 300, n2 = 100000;
+    unsigned char *d1 = bytes(n1, 3), *d2 = bytes(n2, 4);
+    const unsigned char tx[] = { 0x0a, 0x03, 0x02, 1, 2, 3, 4, 5, 6, 7, 8 };   /* a time record */
+    r5_sig(&b); r5_main(&b, 0, 0);
+    r5_file(&b, 2, 0, 0, n1, 0, "folder/a.txt", tx, sizeof tx, d1, n1);
+    r5_file(&b, 2, 0, 0, n2, 0x2000, "b.dat", NULL, 0, d2, n2);
+    r5_file(&b, 2, 0, 1, 0, 0, "folder", NULL, 0, NULL, 0);
+    r5_file(&b, 3, 0, 0, 40, 0, "QO", NULL, 0, "0123456789012345678901234567890123456789", 40);
+    r5_end(&b, 0);
+    const char *paths[] = { "folder/a.txt", "b.dat" };
+    const unsigned char *want[] = { d1, d2 };
+    size_t wn[] = { n1, n2 };
+    check_listing("RAR5 archive", b.p, b.n, 2, paths, want, wn);
+    ps_hostile_container(P, b.p, b.n, 300, 400);
+    free(b.p); free(d1); free(d2);
+}
+
+static void case_sets(void)
+{
+    /* RAR4: one file over three volumes (old naming), a small file after it in the last */
+    size_t n = 50000, k1 = 20000, k2 = 20000;
+    unsigned char *d = bytes(n, 5), *e = bytes(777, 6);
+    uint32_t crc = (uint32_t)crc32(0, d, (uInt)n);
+    ptest_buf b = { 0 };
+    size_t v1end;
+    r4_marker(&b); r4_main(&b, 0x101);
+    r4_file(&b, "big.iso", NULL, 0, 0x30, 0x02, d, k1, (uint32_t)n, (uint32_t)crc32(0, d, (uInt)k1));
+    r4_end(&b, 0x01);
+    v1end = b.n;
+    r4_marker(&b); r4_main(&b, 0x01);
+    r4_file(&b, "big.iso", NULL, 0, 0x30, 0x03, d + k1, k2, (uint32_t)n, 0);
+    r4_end(&b, 0x01);
+    r4_marker(&b); r4_main(&b, 0x01);
+    r4_file(&b, "big.iso", NULL, 0, 0x30, 0x01, d + k1 + k2, n - k1 - k2, (uint32_t)n, crc);
+    r4_file(&b, "small.nfo", NULL, 0, 0x30, 0, e, 777, 777, (uint32_t)crc32(0, e, 777));
+    r4_end(&b, 0);
+    const char *paths[] = { "big.iso", "small.nfo" };
+    const unsigned char *want[] = { d, e };
+    size_t wn[] = { n, 777 };
+    check_listing("RAR4 set of three volumes", b.p, b.n, 2, paths, want, wn);
+    refused("RAR4 set without its later volumes", b.p, v1end);
+    /* the middle volume missing */
+    ptest_buf m = { 0 };
+    b_put(&m, b.p, v1end);
+    r4_marker(&m); r4_main(&m, 0x01);
+    r4_file(&m, "big.iso", NULL, 0, 0x30, 0x01, d + k1 + k2, n - k1 - k2, (uint32_t)n, crc);
+    r4_end(&m, 0);
+    CHECK(ps_recognise(P, m.p, m.n) == 1);
+    ptest_buf c, r;
+    char err[256] = "";
+    int ok = ps_decode(P, m.p, m.n, &c, &r, err) == VG_OK;
+    if (ok) { free(c.p); free(r.p); }
+    /* the pieces follow one another, so it reads: its size is not the stated one (version 1 refuses that) */
+    CHECK(!ok);
+    free(m.p);
+    free(b.p);
+
+    /* RAR5: one file over two volumes */
+    ptest_buf b5 = { 0 };
+    r5_sig(&b5); r5_main(&b5, 1, 0);
+    r5_file(&b5, 2, 0x10, 0, n, 0, "dir/big.bin", NULL, 0, d, k1);
+    r5_end(&b5, 1);
+    r5_sig(&b5); r5_main(&b5, 3, 1);
+    r5_file(&b5, 2, 0x08, 0, n, 0, "dir/big.bin", NULL, 0, d + k1, n - k1);
+    r5_end(&b5, 0);
+    const char *p5[] = { "dir/big.bin" };
+    const unsigned char *w5[] = { d };
+    size_t n5[] = { n };
+    check_listing("RAR5 set of two volumes", b5.p, b5.n, 1, p5, w5, n5);
+    ps_hostile_container(P, b5.p, b5.n, b5.n, 300);
+    free(b5.p);
+    free(d); free(e);
+}
+
+static void case_refused(void)
+{
+    unsigned char *d = bytes(1000, 7);
+    ptest_buf b = { 0 };
+    r4_marker(&b); r4_main(&b, 0);
+    r4_file(&b, "packed.bin", NULL, 0, 0x33, 0, d, 600, 1000, 0);
+    r4_end(&b, 0);
+    refused("RAR4 compressed file (version 1)", b.p, b.n);
+    free(b.p);
+    b = (ptest_buf){ 0 };
+    r4_marker(&b); r4_main(&b, 0);
+    r4_file(&b, "secret.bin", NULL, 0, 0x30, 0x04, d, 1000, 1000, 0);
+    r4_end(&b, 0);
+    refused("RAR4 encrypted file", b.p, b.n);
+    free(b.p);
+    b = (ptest_buf){ 0 };
+    r4_marker(&b); r4_main(&b, 0x80);
+    r4_end(&b, 0);
+    refused("RAR4 encrypted headers", b.p, b.n);
+    free(b.p);
+    b = (ptest_buf){ 0 };
+    r4_marker(&b); r4_main(&b, 0);
+    r4_file(&b, "x.bin", NULL, 0, 0x30, 0, d, 1000, 1000, 0);
+    b.p[7 + 13 + 9] ^= 1;   /* the file header's bytes, under its CRC */
+    r4_end(&b, 0);
+    refused("RAR4 file header with a wrong CRC", b.p, b.n);
+    free(b.p);
+    b = (ptest_buf){ 0 };
+    r5_sig(&b); r5_main(&b, 0, 0);
+    r5_file(&b, 2, 0, 0, 1000, 3u << 7, "packed.bin", NULL, 0, d, 500);
+    r5_end(&b, 0);
+    refused("RAR5 compressed file (version 1)", b.p, b.n);
+    free(b.p);
+    b = (ptest_buf){ 0 };
+    const unsigned char enc[] = { 0x02, 0x01, 0x00 };
+    r5_sig(&b); r5_main(&b, 0, 0);
+    r5_file(&b, 2, 0, 0, 1000, 0, "secret.bin", enc, sizeof enc, d, 1000);
+    r5_end(&b, 0);
+    refused("RAR5 encrypted file", b.p, b.n);
+    free(b.p);
+    CHECK(ps_recognise(P, (const unsigned char *)"Rar!\x1a\x07\x00", 7) == 0);
+    CHECK(ps_recognise(P, (const unsigned char *)"PK\x03\x04 not a rar at all....", 28) == 0);
+    free(d);
+}
+
+
+/* ---- version 2 ------------------------------------------------------------------------------------------------------ */
+
+/* a stream of every token kind: tables, literals, short, long (with low distance repeats), old distances, the repeat,
+ * new tables part way, the end-of-file mark */
+static void stream_mix(r3w *w, size_t n, unsigned seed, int newtables, int eof)
+{
+    w_tables(w);
+    w_mix(w, n / 2, seed);
+    if (newtables) w_newtables(w);
+    w->use_rep16 = 1;
+    w_mix(w, n - n / 2, seed + 1);
+    w->use_rep16 = 0;
+    if (eof) w_eof(w, 0);
+    w_end(w);
+}
+
+static void put_coded(ptest_buf *b, const char *name, r3w *w, size_t from, unsigned flags)
+{
+    uint32_t n = (uint32_t)(w->on - from);
+    r4_file(b, name, NULL, 0, 0x33, flags, w->b.p, w->b.n, n, (uint32_t)crc32(0, w->out + from, n));
+}
+
+static void case_v2_lz(void)
+{
+    r3w w = { 0 };
+    stream_mix(&w, 400000, 11, 1, 1);
+    ptest_buf b = { 0 };
+    unsigned char *d = bytes(5000, 12);
+    r4_marker(&b); r4_main(&b, 0);
+    r4_file(&b, "stored.bin", NULL, 0, 0x30, 0, d, 5000, 5000, (uint32_t)crc32(0, d, 5000));
+    put_coded(&b, "dir\\coded.txt", &w, 0, 0);
+    r4_end(&b, 0);
+    const char *paths[] = { "stored.bin", "dir/coded.txt" };
+    const unsigned char *want[] = { d, w.out };
+    size_t wn[] = { 5000, w.on };
+    check_listing("RAR4 archive of an LZ stream of every token", b.p, b.n, 2, paths, want, wn);
+    /* version 1 refuses it */
+    refused_by(P1, "the same archive, version 1", b.p, b.n);
+    ps_hostile_container(P, b.p, b.n, b.n, 150);
+    free(b.p); free(d); free(w.b.p); free(w.out);
+}
+
+static void case_v2_solid(void)
+{
+    /* two files, the second continuing the first's window and tables (no tables of its own) */
+    r3w w = { 0 };
+    w_tables(&w);
+    w_mix(&w, 100000, 21);
+    w_eof(&w, 0);
+    w_end(&w);
+    ptest_buf s1 = w.b;
+    size_t n1 = w.on;
+    w.b = (ptest_buf){ 0 }; w.na = 0; w.acc = 0;
+    w_mix(&w, 150000, 22);
+    w_match(&w, 200, 120000);   /* far back, into the first file */
+    w_eof(&w, 1);
+    w_end(&w);
+    /* a third file after new tables were asked for */
+    ptest_buf s2 = w.b;
+    size_t n2 = w.on - n1;
+    w.b = (ptest_buf){ 0 }; w.na = 0; w.acc = 0;
+    w_tables(&w);
+    w_mix(&w, 30000, 23);
+    w_eof(&w, 0);
+    w_end(&w);
+    size_t n3 = w.on - n1 - n2;
+    ptest_buf b = { 0 };
+    r4_marker(&b); r4_main(&b, 0x08);
+    r4_file(&b, "one", NULL, 0, 0x33, 0, s1.p, s1.n, (uint32_t)n1, (uint32_t)crc32(0, w.out, (uInt)n1));
+    r4_file(&b, "two", NULL, 0, 0x33, 0x10, s2.p, s2.n, (uint32_t)n2, (uint32_t)crc32(0, w.out + n1, (uInt)n2));
+    r4_file(&b, "three", NULL, 0, 0x33, 0x10, w.b.p, w.b.n, (uint32_t)n3, (uint32_t)crc32(0, w.out + n1 + n2, (uInt)n3));
+    r4_end(&b, 0);
+    const char *paths[] = { "one", "two", "three" };
+    const unsigned char *want[] = { w.out, w.out + n1, w.out + n1 + n2 };
+    size_t wn[] = { n1, n2, n3 };
+    check_listing("RAR4 solid archive of three files", b.p, b.n, 3, paths, want, wn);
+    free(b.p); free(s1.p); free(s2.p); free(w.b.p); free(w.out);
+}
+
+/* one coded file over four volumes, cut at many places (inside tokens, inside tables) */
+static void case_v2_volumes(void)
+{
+    r3w w = { 0 };
+    stream_mix(&w, 300000, 31, 1, 1);
+    {
+        ptest_buf b = { 0 };
+        r4_marker(&b); r4_main(&b, 0);
+        put_coded(&b, "big.bin", &w, 0, 0);
+        r4_end(&b, 0);
+        const char *paths[] = { "big.bin" };
+        const unsigned char *want[] = { w.out };
+        size_t wn[] = { w.on };
+        check_listing("RAR4 archive of the stream the volumes split", b.p, b.n, 1, paths, want, wn);
+        free(b.p);
+    }
+    for (int variant = 0; variant < 6; ++variant) {
+        size_t cut[3];
+        cut[0] = 1 + (size_t)(ps_rnd() % (w.b.n / 3));
+        cut[1] = cut[0] + 1 + (size_t)(ps_rnd() % (w.b.n / 3));
+        cut[2] = cut[1] + 1 + (size_t)(ps_rnd() % (w.b.n / 4));
+        if (variant == 0) { cut[0] = 1; cut[1] = 2; cut[2] = 3; }               /* inside the first table */
+        if (variant == 1) { cut[0] = w.b.n - 3; cut[1] = w.b.n - 2; cut[2] = w.b.n - 1; }
+        ptest_buf b = { 0 };
+        size_t at = 0;
+        for (int v = 0; v < 4; ++v) {
+            size_t e = v < 3 ? cut[v] : w.b.n;
+            r4_marker(&b); r4_main(&b, v == 0 ? 0x101 : 0x01);
+            unsigned fl = (v ? 0x01 : 0) | (v < 3 ? 0x02 : 0);
+            r4_file(&b, "big.bin", NULL, 0, 0x33, fl, w.b.p + at, e - at, (uint32_t)w.on, v < 3 ? 0 : (uint32_t)crc32(0, w.out, (uInt)w.on));
+            r4_end(&b, v < 3 ? 1 : 0);
+            at = e;
+        }
+        const char *paths[] = { "big.bin" };
+        const unsigned char *want[] = { w.out };
+        size_t wn[] = { w.on };
+        char label[96];
+        snprintf(label, sizeof label, "RAR4 set of four volumes, a coded file cut at %zu, %zu, %zu", cut[0], cut[1], cut[2]);
+        check_listing(label, b.p, b.n, 1, paths, want, wn);
+        free(b.p);
+    }
+    free(w.b.p); free(w.out);
+}
+
+/* a PPM block (made by this codec's PPMd encoder), then LZ; the PPM block is kept, the LZ unit coded */
+static void ppm_putc(void *ctx, uint8_t c) { b_u8((ptest_buf *)ctx, c); }
+static void case_v2_ppm(void)
+{
+    r3w w = { 0 };
+    r3ppm *m = r3ppm_new();
+    ptest_buf pb = { 0 };
+    int flags = 0x80 | 0x40 | 0x20 | 5;   /* PPM, an escape character, a new model of order 6 */
+    b_u8(&pb, (unsigned)flags); b_u8(&pb, 7); b_u8(&pb, 3);   /* 8 MB, escape 3 */
+    CHECK(r3ppm_enc_start(m, flags, 7, ppm_putc, &pb) == 0);
+    const char *text = "PPMd variant H, as RAR codes its text blocks: the quick brown fox jumps over the lazy dog. ";
+    for (int i = 0; i < 3000; ++i) {
+        unsigned char c = (unsigned char)text[i % (int)strlen(text)];
+        if (i % 97 == 0) c = 3;   /* the escape character itself: escape, 1 */
+        if (c == 3) { CHECK(r3ppm_enc_char(m, 3) == 0); CHECK(r3ppm_enc_char(m, 1) == 0); }
+        else CHECK(r3ppm_enc_char(m, c) == 0);
+        w_out(&w, c);
+    }
+    CHECK(r3ppm_enc_char(m, 3) == 0); CHECK(r3ppm_enc_char(m, 0) == 0);   /* the end of the PPM block */
+    r3ppm_enc_flush(m);
+    r3ppm_free(m);
+    b_put(&w.b, pb.p, pb.n);
+    w_tables(&w);   /* (byte aligned after the PPM block) */
+    w_mix(&w, 20000, 41);
+    w_eof(&w, 0);
+    w_end(&w);
+    ptest_buf b = { 0 };
+    r4_marker(&b); r4_main(&b, 0);
+    put_coded(&b, "text.txt", &w, 0, 0);
+    r4_end(&b, 0);
+    const char *paths[] = { "text.txt" };
+    const unsigned char *want[] = { w.out };
+    size_t wn[] = { w.on };
+    check_listing("RAR4 file of a PPM block then an LZ block", b.p, b.n, 1, paths, want, wn);
+    free(pb.p); free(b.p); free(w.b.p); free(w.out);
+}
+
+/* a code past the table's end (decoders read it as the table's first symbol): the rebuild does not make it, so the
+ * unit is kept whole; the archive still decodes and is made again */
+static void case_v2_kept_unit(void)
+{
+    r3w w = { 0 };
+    w_tables(&w);
+    w_mix(&w, 5000, 51);
+    w_bits(&w, 0x7fff, 15);   /* 15 one bits: past every 9-bit code, read as symbol 0 (a literal 0) */
+    w_out(&w, 0);
+    w_mix(&w, 5000, 52);
+    w_eof(&w, 0);
+    w_end(&w);
+    ptest_buf b = { 0 };
+    r4_marker(&b); r4_main(&b, 0);
+    put_coded(&b, "odd.bin", &w, 0, 0);
+    r4_end(&b, 0);
+    const char *paths[] = { "odd.bin" };
+    const unsigned char *want[] = { w.out };
+    size_t wn[] = { w.on };
+    check_listing("RAR4 file with a unit the rebuild does not make (kept)", b.p, b.n, 1, paths, want, wn);
+    /* its record holds the stream's bytes */
+    ptest_buf c, r;
+    char err[256];
+    if (ps_decode(P, b.p, b.n, &c, &r, err) == VG_OK) { CHECK(r.n > w.b.n); free(c.p); free(r.p); }
+    free(b.p); free(w.b.p); free(w.out);
+}
+
+static void case_v2_refused(void)
+{
+    r3w w = { 0 };
+    stream_mix(&w, 20000, 61, 0, 1);
+    /* RAR 2.0 compression (UNP_VER 20) */
+    ptest_buf b = { 0 };
+    r4_marker(&b); r4_main(&b, 0);
+    {
+        ptest_buf h = { 0 };
+        b_u32(&h, (uint32_t)w.b.n); b_u32(&h, (uint32_t)w.on); b_u8(&h, 2); b_u32(&h, 0); b_u32(&h, 0);
+        b_u8(&h, 20); b_u8(&h, 0x33); b_u16(&h, 1); b_u32(&h, 0x20); b_put(&h, "x", 1);
+        r4_block(&b, 0x74, 0x8000, h.p, h.n, w.b.p, w.b.n);
+        free(h.p);
+    }
+    r4_end(&b, 0);
+    refused("RAR 2.0 compression (version 2)", b.p, b.n);
+    free(b.p);
+    /* a wrong CRC-32 */
+    b = (ptest_buf){ 0 };
+    r4_marker(&b); r4_main(&b, 0);
+    r4_file(&b, "bad.crc", NULL, 0, 0x33, 0, w.b.p, w.b.n, (uint32_t)w.on, (uint32_t)crc32(0, w.out, (uInt)w.on) ^ 1);
+    r4_end(&b, 0);
+    refused("a coded file whose CRC-32 does not hold", b.p, b.n);
+    free(b.p);
+    /* a stream cut short: too few bytes */
+    b = (ptest_buf){ 0 };
+    r4_marker(&b); r4_main(&b, 0);
+    r4_file(&b, "short", NULL, 0, 0x33, 0, w.b.p, w.b.n / 2, (uint32_t)w.on, 0);
+    r4_end(&b, 0);
+    refused("a coded file whose stream is cut short", b.p, b.n);
+    free(b.p);
+    free(w.b.p); free(w.out);
+}
+
+/* the standard filters undo exactly: random blocks and parameters */
+static void case_filters(void)
+{
+    int ok = 1;
+    for (int k = 0; k < 600 && ok; ++k) {
+        int kind = R3F_E8 + k % 6;
+        size_t n = 21 + (size_t)(ps_rnd() % 70000);
+        unsigned char *a = bytes(n, (unsigned)k), *c = malloc(n);
+        for (size_t i = 0; i < n; i += 1 + ps_rnd() % 9) a[i] = (k & 1) ? 0xE8 : 0xE9;
+        uint32_t p0 = kind <= R3F_ITANIUM ? (uint32_t)ps_rnd() : (uint32_t)(1 + ps_rnd() % 7), p1 = (uint32_t)(ps_rnd() % 3);
+        if (kind == R3F_RGB) p0 = (uint32_t)(3 + 3 * (1 + ps_rnd() % 300));
+        if (kind == R3F_E8 || kind == R3F_E8E9) p0 &= 0xffffff;
+        memcpy(c, a, n);
+        int f = r3_filter(kind, c, n, p0, p1);
+        if (f == 0) {
+            ok = r3_unfilter(kind, c, n, p0, p1) == 0 && memcmp(a, c, n) == 0;
+            if (!ok) fprintf(stderr, "  filter %d (n %zu, %u, %u) does not undo\n", kind, n, p0, p1);
+        }
+        free(a); free(c);
+    }
+    CHECK(ok);
+    unsigned char z[8] = { 0 };
+    CHECK(r3_filter(R3F_DELTA, z, 8, 0, 0) != 0);
+    CHECK(r3_filter(R3F_RGB, z, 8, 3, 3) != 0);
+}
+
+int main(int argc, char **argv)
+{
+    int v = 1, ai = 1;
+    if (argc > 2 && !strcmp(argv[1], "-v")) { v = atoi(argv[2]); ai = 3; }
+    P = P1 = vg_plugin_find("RAR", 1);
+    P2 = vg_plugin_find("RAR", 2);
+    CHECK(P1 != NULL && P2 != NULL);
+    if (!P1 || !P2) return PTEST_DONE();
+    if (ai < argc) {
+        const vg_plugin *Q = vg_plugin_find("RAR", (uint32_t)v);
+        CHECK(Q != NULL);
+        for (int i = ai; Q && i < argc; ++i) rr_real(Q, argv[i]);
+        return PTEST_DONE();
+    }
+    for (int v = 1; v <= 2; ++v) {   /* version 2 lists and makes every stored archive as version 1 does */
+        P = v == 1 ? P1 : P2;
+        fprintf(stderr, "version %d, stored archives\n", v);
+        case_rar4();
+        case_rar5();
+        case_sets();
+        case_refused();
+    }
+    P = P2;
+    fprintf(stderr, "version 2\n");
+    case_filters();
+    case_v2_lz();
+    case_v2_solid();
+    case_v2_volumes();
+    case_v2_ppm();
+    case_v2_kept_unit();
+    case_v2_refused();
+    return PTEST_DONE();
+}

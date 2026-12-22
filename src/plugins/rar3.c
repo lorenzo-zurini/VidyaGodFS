@@ -1,0 +1,1438 @@
+/* rar3.c - the RAR 2.9 codec (rar3.h): decoder, recorder and exact rebuild of LZ units. Our own code, written from the
+ * format as libarchive's RAR reader (archive_read_support_format_rar.c, BSD 2-clause, Copyright (c) 2003-2007 Tim Kientzle,
+ * 2011 Andres Mejia) and the public descriptions of RAR 2.9 read it: the symbol layout, the length and distance tables, the
+ * table coding, the filter program header and the standard filters. No code of RARLAB's unrar is used or adapted (its
+ * licence forbids using it to make a RAR compressor again, which is what the rebuild does).
+ *
+ * libarchive's licence (its notice, as the files this follows carry it):
+ *   Redistribution and use in source and binary forms, with or without modification, are permitted provided that the
+ *   following conditions are met: 1. Redistributions of source code must retain the above copyright notice, this list of
+ *   conditions and the following disclaimer. 2. Redistributions in binary form must reproduce the above copyright notice,
+ *   this list of conditions and the following disclaimer in the documentation and/or other materials provided with the
+ *   distribution. THIS SOFTWARE IS PROVIDED BY THE AUTHOR(S) ``AS IS'' AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING,
+ *   BUT NOT LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE DISCLAIMED. IN
+ *   NO EVENT SHALL THE AUTHOR(S) BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+ *   DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR
+ *   BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+ *   (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
+ *   POSSIBILITY OF SUCH DAMAGE.
+ */
+#include "rar3.h"
+#include "rar3ppm.h"
+
+#include <zlib.h>
+
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define NC 299
+#define DC 60
+#define LDC 17
+#define RC 28
+#define BC 20
+#define HT (NC + DC + LDC + RC)
+#define LOW_DIST_REP 16
+#define MAX_FILTERS 1024
+#define VM_MEMSIZE 0x40000u
+#define VM_GLOBALSIZE 0x2000u
+#define VM_FIXEDGLOBALSIZE 0x40u
+#define NEAR_CUT_BITS (1u << 22)   /* token boundaries this close before a forced cut are remembered */
+
+static void seterr(char *err, size_t errlen, const char *fmt, ...)
+{
+    if (!err || !errlen) return;
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(err, errlen, fmt, ap);
+    va_end(ap);
+}
+
+static const uint8_t LBITS[28] = { 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5 };
+static const uint16_t LBASE[28] = { 0, 1, 2, 3, 4, 5, 6, 7, 8, 10, 12, 14, 16, 20, 24, 28, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224 };
+static const uint8_t SBITS[8] = { 2, 2, 3, 4, 5, 6, 6, 6 };
+static const uint16_t SBASE[8] = { 0, 4, 8, 16, 32, 64, 128, 192 };
+/* 4 slots of 0 bits, then 2 of each of 1..15 bits, 14 of 16 bits and 12 of 18 bits: distances up to 4 MiB */
+static const uint32_t DBASE[DC] = {
+    0, 1, 2, 3, 4, 6, 8, 12, 16, 24, 32, 48, 64, 96, 128, 192, 256, 384, 512, 768, 1024, 1536, 2048, 3072, 4096, 6144, 8192,
+    12288, 16384, 24576, 32768, 49152, 65536, 98304, 131072, 196608, 262144, 327680, 393216, 458752, 524288, 589824, 655360,
+    720896, 786432, 851968, 917504, 983040, 1048576, 1310720, 1572864, 1835008, 2097152, 2359296, 2621440, 2883584, 3145728,
+    3407872, 3670016, 3932160 };
+static const uint8_t DBITS[DC] = {
+    0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13, 14, 14, 15, 15, 16,
+    16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 18, 18, 18, 18, 18, 18, 18, 18, 18, 18, 18, 18 };
+
+/* ---- Huffman ------------------------------------------------------------------------------------------------------- */
+
+#define QBITS 10
+typedef struct huff {
+    uint32_t lim[16];        /* lim[L]: left-aligned (16-bit) upper limit of the codes of length <= L */
+    uint16_t pos[16];        /* the first index in sym[] of the codes of length L */
+    uint16_t sym[NC];
+    uint16_t n;
+    uint16_t quick[1 << QBITS];   /* length << 12 | symbol; 0: longer than QBITS */
+    uint16_t code[NC];       /* each symbol's code (the encoder's) */
+    uint8_t len[NC];
+} huff;
+
+static void huff_make(huff *h, const uint8_t *lens, unsigned n)
+{
+    unsigned cnt[16] = { 0 }, tmp[16], next[16];
+    h->n = (uint16_t)n;
+    memset(h->sym, 0, sizeof h->sym);
+    for (unsigned i = 0; i < n; ++i) { h->len[i] = lens[i] & 15; cnt[h->len[i]]++; }
+    cnt[0] = 0;
+    uint32_t upper = 0;
+    h->lim[0] = 0; h->pos[0] = 0; tmp[0] = 0;
+    for (unsigned i = 1; i < 16; ++i) {
+        upper += cnt[i];
+        uint32_t la = upper << (16 - i);
+        upper *= 2;
+        h->lim[i] = la;
+        h->pos[i] = (uint16_t)(h->pos[i - 1] + cnt[i - 1]);
+        tmp[i] = h->pos[i];
+    }
+    for (unsigned i = 0; i < n; ++i) if (h->len[i]) h->sym[tmp[h->len[i]]++] = (uint16_t)i;
+    uint32_t c = 0;
+    for (unsigned l = 1; l < 16; ++l) { next[l] = c; c = (c + cnt[l]) << 1; }
+    for (unsigned i = 0; i < n; ++i) h->code[i] = h->len[i] ? (uint16_t)next[h->len[i]]++ : 0;
+    for (unsigned q = 0; q < (1u << QBITS); ++q) {
+        uint32_t bf = (uint32_t)q << (16 - QBITS);
+        unsigned l = 1;
+        while (l < 15 && bf >= h->lim[l]) ++l;
+        if (l > QBITS) { h->quick[q] = 0; continue; }
+        uint32_t idx = h->pos[l] + ((bf - h->lim[l - 1]) >> (16 - l));
+        h->quick[q] = (uint16_t)(l << 12 | (idx < n ? h->sym[idx] : h->sym[0]));
+    }
+}
+
+/* the symbol the 16 bits bf (high first) begin with; its code's length in *l (as RAR's decoder reads: a code past the
+ * table's end reads as the table's first symbol) */
+static inline unsigned huff_get(const huff *h, uint32_t bf, unsigned *l)
+{
+    bf &= 0xfffe;
+    uint16_t q = h->quick[bf >> (16 - QBITS)];
+    if (q) { *l = q >> 12; return q & 0xfff; }
+    unsigned b = QBITS + 1;
+    while (b < 15 && bf >= h->lim[b]) ++b;
+    *l = b;
+    uint32_t idx = h->pos[b] + ((bf - h->lim[b - 1]) >> (16 - b));
+    return h->sym[idx < h->n ? idx : 0];
+}
+
+/* ---- bits ---------------------------------------------------------------------------------------------------------- */
+
+typedef struct bitw { uint8_t *p; size_t n, cap; uint64_t acc; unsigned na; int fail; } bitw;
+
+static void bw_spill(bitw *w)
+{
+    while (w->na >= 8) {
+        if (w->n == w->cap) {
+            size_t c = w->cap ? w->cap * 2 : 4096;
+            uint8_t *q = realloc(w->p, c);
+            if (!q) { w->fail = 1; w->na = 0; w->n = 0; return; }
+            w->p = q; w->cap = c;
+        }
+        w->p[w->n++] = (uint8_t)(w->acc >> (w->na - 8));
+        w->na -= 8;
+    }
+}
+static inline void bw_put(bitw *w, uint32_t v, unsigned n)
+{
+    if (!n) return;
+    w->acc = (w->acc << n) | (v & (n >= 32 ? 0xffffffffu : ((1u << n) - 1)));
+    w->na += n;
+    if (w->na >= 40) bw_spill(w);
+}
+static uint64_t bw_bits(const bitw *w) { return (uint64_t)w->n * 8 + w->na; }
+static void bw_pad(bitw *w) { bw_spill(w); if (w->na) bw_put(w, 0, 8 - w->na); bw_spill(w); }
+static void bw_reset(bitw *w) { w->n = 0; w->na = 0; w->acc = 0; w->fail = 0; }
+
+/* the decoder's bit reader over a file's packed bytes */
+typedef struct bitr {
+    r3_input *in;
+    uint64_t left;           /* packed bytes not yet in buf */
+    uint8_t *buf;
+    size_t cap, len, at;     /* buf[0, len) holds bytes; past len: zeros; at: the next bit's byte */
+    unsigned bit;
+    uint64_t base;           /* buf[0]'s offset in the file's packed bytes */
+    int fail;
+    bitw *keep;              /* when set, every consumed bit is copied here */
+} bitr;
+
+static void br_fill(bitr *b)
+{
+    if (b->len - b->at >= 64 || !b->left) return;
+    size_t keep = b->len - b->at;
+    memmove(b->buf, b->buf + b->at, keep);
+    b->base += b->at;
+    b->len = keep;
+    b->at = 0;
+    size_t want = b->cap - 16 - keep;
+    if (want > b->left) want = (size_t)b->left;
+    if (want && b->in->read(b->in->ctx, b->buf + keep, want) != 0) { b->fail = 1; want = 0; b->left = 0; }
+    b->len += want;
+    b->left -= want;
+    memset(b->buf + b->len, 0, 16);
+}
+
+static inline uint32_t br_peek16(bitr *b)
+{
+    if (b->len - b->at < 4) br_fill(b);
+    const uint8_t *p = b->buf + b->at;
+    uint32_t v = (uint32_t)p[0] << 16 | (uint32_t)p[1] << 8 | p[2];
+    return (v >> (8 - b->bit)) & 0xffff;
+}
+
+static inline void br_skip(bitr *b, unsigned n)   /* n <= 16 */
+{
+    if (b->keep && n) bw_put(b->keep, br_peek16(b) >> (16 - n), n);
+    b->bit += n;
+    b->at += b->bit >> 3;
+    b->bit &= 7;
+}
+static inline uint32_t br_get(bitr *b, unsigned n) { uint32_t v = br_peek16(b) >> (16 - n); br_skip(b, n); return v; }
+static inline uint64_t br_pos(const bitr *b) { return (b->base + b->at) * 8 + b->bit; }
+static inline int br_byte(bitr *b)   /* PPM's byte reader: the next whole byte (the reader is byte aligned) */
+{
+    if (b->len - b->at < 4) br_fill(b);
+    if (b->keep) bw_put(b->keep, b->buf[b->at], 8);
+    return b->buf[b->at++];
+}
+
+/* the rebuild's reader over kept bits */
+typedef struct kbr { const uint8_t *p; size_t n; uint64_t bit, end; } kbr;
+static inline uint32_t kb_peek16(const kbr *r)
+{
+    size_t at = (size_t)(r->bit >> 3);
+    uint32_t v = 0;
+    if (at + 3 <= r->n) v = (uint32_t)r->p[at] << 16 | (uint32_t)r->p[at + 1] << 8 | r->p[at + 2];
+    else for (int i = 0; i < 3; ++i) v = v << 8 | (at + (size_t)i < r->n ? r->p[at + i] : 0);
+    return (v >> (8 - (r->bit & 7))) & 0xffff;
+}
+
+/* ---- filters ------------------------------------------------------------------------------------------------------- */
+
+static int filter_e8(uint8_t *d, size_t n, uint32_t off, int e9, int inverse)
+{
+    if (n < 4 || n > VM_MEMSIZE) return -1;
+    const uint32_t fsize = 0x1000000;
+    const uint8_t cmp2 = e9 ? 0xe9 : 0xe8;
+    for (uint32_t cur = 0; cur < n - 4;) {
+        uint8_t c = d[cur++];
+        if (c != 0xe8 && c != cmp2) continue;
+        uint32_t o = cur + off;
+        uint8_t *a = d + cur;
+        uint32_t addr = (uint32_t)a[0] | (uint32_t)a[1] << 8 | (uint32_t)a[2] << 16 | (uint32_t)a[3] << 24, na = addr;
+        if (!inverse) {
+            if (addr & 0x80000000u) { if (!((addr + o) & 0x80000000u)) na = addr + fsize; }
+            else if ((addr - fsize) & 0x80000000u) na = addr - o;
+        } else {
+            /* the decoder's map is one to one: the value it maps to addr */
+            uint32_t c1 = addr + o, c2 = addr - fsize;
+            if (!(c1 & 0x80000000u) && ((c1 - fsize) & 0x80000000u)) na = c1;
+            else if ((c2 & 0x80000000u) && !((c2 + o) & 0x80000000u)) na = c2;
+            uint32_t f = na;
+            if (na & 0x80000000u) { if (!((na + o) & 0x80000000u)) f = na + fsize; }
+            else if ((na - fsize) & 0x80000000u) f = na - o;
+            if (f != addr) return -1;
+        }
+        a[0] = (uint8_t)na; a[1] = (uint8_t)(na >> 8); a[2] = (uint8_t)(na >> 16); a[3] = (uint8_t)(na >> 24);
+        cur += 4;
+    }
+    return 0;
+}
+
+static uint32_t it_get(const uint8_t *d, unsigned pos, unsigned n)
+{
+    unsigned in = pos >> 3, sh = pos & 7;
+    uint32_t v = (uint32_t)d[in] | (uint32_t)d[in + 1] << 8 | (uint32_t)d[in + 2] << 16 | (uint32_t)d[in + 3] << 24;
+    return (v >> sh) & (0xffffffffu >> (32 - n));
+}
+static void it_set(uint8_t *d, uint32_t bits, unsigned pos, unsigned n)
+{
+    unsigned in = pos >> 3, sh = pos & 7;
+    uint32_t keep = ~((0xffffffffu >> (32 - n)) << sh);
+    bits <<= sh;
+    for (unsigned i = 0; i < 4; ++i) { d[in + i] = (uint8_t)((d[in + i] & keep) | bits); keep = keep >> 8 | 0xff000000u; bits >>= 8; }
+}
+
+static int filter_itanium(uint8_t *d, size_t n, uint32_t off, int inverse)
+{
+    static const uint8_t masks[16] = { 4, 4, 6, 6, 0, 0, 7, 7, 4, 4, 0, 0, 4, 4, 0, 0 };
+    if (n < 21 || n > VM_MEMSIZE) return -1;
+    off >>= 4;
+    for (size_t cur = 0; cur < n - 21; cur += 16, d += 16, ++off) {
+        int b = (d[0] & 0x1f) - 0x10;
+        if (b < 0) continue;
+        uint8_t m = masks[b];
+        for (unsigned i = 0; i <= 2; ++i)
+            if (m & (1u << i)) {
+                unsigned sp = i * 41 + 5;
+                if (it_get(d, sp + 37, 4) == 5) {
+                    uint32_t o = it_get(d, sp + 13, 20);
+                    it_set(d, (inverse ? o + off : o - off) & 0xfffff, sp + 13, 20);
+                }
+            }
+    }
+    return 0;
+}
+
+static int filter_delta(uint8_t *d, size_t n, uint32_t ch, int inverse)
+{
+    if (!ch || n > VM_MEMSIZE / 2) return -1;
+    uint8_t *t = malloc(n ? n : 1);
+    if (!t) return -1;
+    size_t src = 0;
+    for (uint32_t c = 0; c < ch; ++c) {
+        uint8_t prev = 0;
+        for (size_t i = c; i < n; i += ch) {
+            if (!inverse) { prev = (uint8_t)(prev - d[src++]); t[i] = prev; }
+            else { t[src++] = (uint8_t)(prev - d[i]); prev = d[i]; }
+        }
+    }
+    memcpy(d, t, n);
+    free(t);
+    return 0;
+}
+
+static int filter_rgb(uint8_t *d, size_t n, uint32_t w0, uint32_t posr, int inverse)
+{
+    if (n > VM_MEMSIZE / 2 || n < 3 || w0 < 3 || w0 - 3 > n || posr > 2) return -1;
+    uint32_t width = w0 - 3;
+    uint8_t *dst = malloc(n);
+    if (!dst) return -1;
+    if (inverse) {
+        memcpy(dst, d, n);
+        for (size_t i = posr; i + 2 < n; i += 3) { uint8_t g = dst[i + 1]; dst[i] = (uint8_t)(dst[i] - g); dst[i + 2] = (uint8_t)(dst[i + 2] - g); }
+    }
+    size_t src = 0;
+    uint8_t *srcd = inverse ? d : NULL;
+    uint8_t *tmp = NULL;
+    if (!inverse) { tmp = malloc(n); if (!tmp) { free(dst); return -1; } memcpy(tmp, d, n); srcd = tmp; }
+    for (unsigned c = 0; c < 3; ++c) {
+        unsigned prev = 0;
+        for (size_t i = c; i < n; i += 3) {
+            unsigned pred;
+            if (i >= width + 3) {
+                unsigned up = dst[i - width], ul = dst[i - width - 3];
+                pred = prev + up - ul;
+                int pa = abs((int)(pred - prev)), pb = abs((int)(pred - up)), pc = abs((int)(pred - ul));
+                if (pa <= pb && pa <= pc) pred = prev;
+                else if (pb <= pc) pred = up;
+                else pred = ul;
+            } else pred = prev;
+            if (!inverse) { dst[i] = (uint8_t)(pred - srcd[src++]); prev = dst[i]; }
+            else { srcd[src++] = (uint8_t)(pred - dst[i]); prev = dst[i]; }
+        }
+    }
+    if (!inverse) {
+        for (size_t i = posr; i + 2 < n; i += 3) { uint8_t g = dst[i + 1]; dst[i] = (uint8_t)(dst[i] + g); dst[i + 2] = (uint8_t)(dst[i + 2] + g); }
+        memcpy(d, dst, n);
+    }
+    free(tmp);
+    free(dst);
+    return 0;
+}
+
+static int filter_audio(uint8_t *d, size_t n, uint32_t ch, int inverse)
+{
+    if (!ch || ch > 128 || n > VM_MEMSIZE / 2) return -1;
+    uint8_t *t = malloc(n ? n : 1);
+    if (!t) return -1;
+    size_t src = 0;
+    for (uint32_t c = 0; c < ch; ++c) {
+        unsigned prevb = 0, dif[7] = { 0 };
+        int prevd = 0, d1 = 0, d2 = 0, d3, k1 = 0, k2 = 0, k3 = 0;
+        for (size_t i = c, cnt = 0; i < n; i += ch, ++cnt) {
+            d3 = d2; d2 = prevd - d1; d1 = prevd;
+            unsigned pred = 8 * prevb + (unsigned)(k1 * d1 + k2 * d2 + k3 * d3);
+            pred = (pred >> 3) & 0xff;
+            unsigned cur, out;
+            if (!inverse) { cur = d[src++]; out = (pred - cur) & 0xff; t[i] = (uint8_t)out; }
+            else { out = d[i]; cur = (pred - out) & 0xff; t[src++] = (uint8_t)cur; }
+            prevd = (signed char)(out - prevb);
+            prevb = out;
+            int dd = ((signed char)cur) * 8;
+            dif[0] += (unsigned)abs(dd); dif[1] += (unsigned)abs(dd - d1); dif[2] += (unsigned)abs(dd + d1); dif[3] += (unsigned)abs(dd - d2);
+            dif[4] += (unsigned)abs(dd + d2); dif[5] += (unsigned)abs(dd - d3); dif[6] += (unsigned)abs(dd + d3);
+            if (!(cnt & 0x1f)) {
+                unsigned mind = dif[0], num = 0;
+                dif[0] = 0;
+                for (unsigned j = 1; j < 7; ++j) { if (dif[j] < mind) { mind = dif[j]; num = j; } dif[j] = 0; }
+                switch (num) {
+                case 1: if (k1 >= -16) k1--; break;
+                case 2: if (k1 < 16) k1++; break;
+                case 3: if (k2 >= -16) k2--; break;
+                case 4: if (k2 < 16) k2++; break;
+                case 5: if (k3 >= -16) k3--; break;
+                case 6: if (k3 < 16) k3++; break;
+                }
+            }
+        }
+    }
+    memcpy(d, t, n);
+    free(t);
+    return 0;
+}
+
+static int run_filter(int kind, uint8_t *d, size_t n, uint32_t p0, uint32_t p1, int inverse)
+{
+    switch (kind) {
+    case R3F_E8: return filter_e8(d, n, p0, 0, inverse);
+    case R3F_E8E9: return filter_e8(d, n, p0, 1, inverse);
+    case R3F_ITANIUM: return filter_itanium(d, n, p0, inverse);
+    case R3F_DELTA: return filter_delta(d, n, p0, inverse);
+    case R3F_RGB: return filter_rgb(d, n, p0, p1, inverse);
+    case R3F_AUDIO: return filter_audio(d, n, p0, inverse);
+    }
+    return -1;
+}
+
+int r3_filter(int kind, uint8_t *data, size_t n, uint32_t p0, uint32_t p1) { return run_filter(kind, data, n, p0, p1, 0); }
+int r3_unfilter(int kind, uint8_t *data, size_t n, uint32_t p0, uint32_t p1) { return run_filter(kind, data, n, p0, p1, 1); }
+
+/* the standard programs, by their code's length and CRC-32 */
+static int std_filter(const uint8_t *code, size_t n)
+{
+    static const struct { uint32_t len, crc; int kind; } L[] = {
+        { 53, 0xad576887u, R3F_E8 }, { 57, 0x3cd7e57eu, R3F_E8E9 }, { 120, 0x3769893fu, R3F_ITANIUM },
+        { 29, 0x0e06077du, R3F_DELTA }, { 149, 0x1c2c5dc8u, R3F_RGB }, { 216, 0xbc85e701u, R3F_AUDIO },
+    };
+    uint32_t crc = (uint32_t)crc32(0, code, (uInt)n);
+    for (size_t i = 0; i < sizeof L / sizeof L[0]; ++i) if (L[i].len == n && L[i].crc == crc) return L[i].kind;
+    return 0;
+}
+
+/* a filter definition's reader (high bits first; past its end: zeros) */
+typedef struct vmr { const uint8_t *p; size_t n; size_t bit; } vmr;
+static uint32_t vm_peek16(const vmr *r)
+{
+    size_t at = r->bit >> 3;
+    uint32_t v = 0;
+    for (int i = 0; i < 3; ++i) v = v << 8 | (at + (size_t)i < r->n ? r->p[at + i] : 0);
+    return (v >> (8 - (r->bit & 7))) & 0xffff;
+}
+static uint32_t vm_data(vmr *r)
+{
+    uint32_t d = vm_peek16(r);
+    switch (d & 0xc000) {
+    case 0: r->bit += 6; return (d >> 10) & 0xf;
+    case 0x4000:
+        if (!(d & 0x3c00)) { r->bit += 14; return 0xffffff00u | ((d >> 2) & 0xff); }
+        r->bit += 10; return (d >> 6) & 0xff;
+    case 0x8000: r->bit += 2; d = vm_peek16(r); r->bit += 16; return d;
+    default: {
+        r->bit += 2;
+        uint32_t hi = vm_peek16(r);
+        r->bit += 16;
+        uint32_t lo = vm_peek16(r);
+        r->bit += 16;
+        return hi << 16 | lo;
+    }
+    }
+}
+
+/* ---- the decoder --------------------------------------------------------------------------------------------------- */
+
+typedef struct fdef { int kind; uint32_t lastlen, execs; } fdef;
+typedef struct finst {         /* a filter over a block of the window */
+    uint64_t start, len;       /* in the group's output */
+    int kind;
+    uint32_t p0, p1;           /* parameters (E8, E8E9, Itanium: the file offset) */
+    int invertible, transform;
+} finst;
+
+typedef struct snap {          /* the state a unit begins from */
+    uint64_t bit;              /* its first bit in the file's packed stream */
+    uint64_t out;              /* its output position in the file */
+    uint32_t lastlen, prevlow, lowrep;
+    int tables_pending;
+    uint32_t tgen;             /* the tables' generation */
+    uint8_t carry;             /* the packed byte's bits before `bit` (bit & 7 of them, low) */
+} snap;
+
+typedef struct xlit { uint64_t ord, out; uint8_t v; } xlit;
+
+struct r3_dec {
+    uint32_t dict;
+    uint8_t *win;
+    size_t wsize, wmask;
+    uint64_t pos, flushed, file_start, file_unp;
+    r3_sink *sink;
+    uint8_t tables[HT], prev_tables[HT];
+    uint32_t tgen;
+    int tables_read, started, ppm_mode;
+    huff hmain, hdist, hlow, hlen, hbc;
+    uint32_t olddist[4], lastdist, lastlen, prevlow, lowrep;
+    fdef fd[MAX_FILTERS + 1]; size_t nfd;
+    uint32_t lastfilter;
+    finst *fi; size_t nfi, cfi;          /* instances not yet run, by start */
+    uint8_t *fbuf, *ftmp;
+    r3ppm *ppm;
+    int esc;
+    bitr *br;
+    /* recording */
+    int record;
+    uint64_t target;
+    r3_stats st;
+    snap us, last_ok;
+    uint8_t us_tables[HT];
+    uint64_t u_in_at;
+    uint32_t u_skip;
+    bitw kept;
+    uint8_t *runs; size_t nruns, cruns;
+    uint64_t run, ntok, lits;
+    xlit *xl; size_t nxl, cxl;
+    finst *uf; size_t nuf, cuf;
+    int have_ok;
+    uint64_t tok_kept_at;              /* the kept bits' length when the last item began */
+    int last_item_lit;
+    uint8_t last_lit;
+    uint8_t *rec; size_t nrec, crec;
+};
+
+const r3_stats *r3_stats_of(const r3_dec *d) { return &d->st; }
+
+r3_dec *r3_new(uint32_t dict, int record, uint64_t unit_target)
+{
+    if (dict < (64u << 10)) dict = 64u << 10;
+    if (dict > (4u << 20)) return NULL;
+    r3_dec *d = calloc(1, sizeof *d);
+    if (!d) return NULL;
+    d->dict = dict;
+    size_t w = 1;
+    while (w < (size_t)dict + 4 * VM_MEMSIZE) w <<= 1;
+    d->wsize = w;
+    d->wmask = w - 1;
+    d->win = calloc(w, 1);
+    d->fbuf = malloc(VM_MEMSIZE + 64);
+    d->ftmp = malloc(VM_MEMSIZE + 64);
+    d->record = record;
+    d->target = unit_target ? unit_target : (8u << 20);
+    if (d->target > R3_MAX_UNIT / 2) d->target = R3_MAX_UNIT / 2;
+    if (!d->win || !d->fbuf || !d->ftmp) { r3_free(d); return NULL; }
+    return d;
+}
+
+void r3_free(r3_dec *d)
+{
+    if (!d) return;
+    free(d->win); free(d->fbuf); free(d->ftmp); free(d->fi);
+    free(d->kept.p); free(d->runs); free(d->xl); free(d->uf); free(d->rec);
+    if (d->ppm) r3ppm_free(d->ppm);
+    free(d);
+}
+
+static void make_tables(r3_dec *d)
+{
+    huff_make(&d->hmain, d->tables, NC);
+    huff_make(&d->hdist, d->tables + NC, DC);
+    huff_make(&d->hlow, d->tables + NC + DC, LDC);
+    huff_make(&d->hlen, d->tables + NC + DC + LDC, RC);
+}
+
+/* RAR's table coding, over any bit source: align, then (unless a PPM block begins: return 1) the tables. 0: read, -1: not */
+#define READ_TABLES(PEEK, SKIP, ALIGN, FAILED, STOP, tables, hbc, ret)                                                           \
+    do {                                                                                                                     \
+        ALIGN;                                                                                                               \
+        if (STOP) { ret = 1; break; }                                                                                        \
+        uint32_t bf_ = PEEK;                                                                                                 \
+        if (bf_ & 0x8000) { ret = 1; break; }                                                                                \
+        if (!(bf_ & 0x4000)) memset(tables, 0, HT);                                                                          \
+        SKIP(2);                                                                                                             \
+        uint8_t bl_[BC];                                                                                                     \
+        for (unsigned i_ = 0; i_ < BC;) {                                                                                    \
+            unsigned l_ = PEEK >> 12; SKIP(4);                                                                               \
+            if (l_ == 15) {                                                                                                  \
+                unsigned z_ = PEEK >> 12; SKIP(4);                                                                           \
+                if (!z_) bl_[i_++] = 15;                                                                                     \
+                else { z_ += 2; while (z_-- > 0 && i_ < BC) bl_[i_++] = 0; }                                                 \
+            } else bl_[i_++] = (uint8_t)l_;                                                                                  \
+        }                                                                                                                    \
+        huff_make(hbc, bl_, BC);                                                                                             \
+        uint8_t t_[HT];                                                                                                      \
+        ret = 0;                                                                                                             \
+        for (unsigned i_ = 0; i_ < HT;) {                                                                                    \
+            unsigned l_, s_ = huff_get(hbc, PEEK, &l_);                                                                      \
+            SKIP(l_);                                                                                                        \
+            if (s_ < 16) { t_[i_] = (uint8_t)((s_ + tables[i_]) & 0xf); ++i_; }                                              \
+            else if (s_ < 18) {                                                                                              \
+                unsigned n_;                                                                                                 \
+                if (s_ == 16) { n_ = (PEEK >> 13) + 3; SKIP(3); } else { n_ = (PEEK >> 9) + 11; SKIP(7); }                   \
+                if (!i_) { ret = -1; break; }                                                                                \
+                while (n_-- > 0 && i_ < HT) { t_[i_] = t_[i_ - 1]; ++i_; }                                                   \
+            } else {                                                                                                         \
+                unsigned n_;                                                                                                 \
+                if (s_ == 18) { n_ = (PEEK >> 13) + 3; SKIP(3); } else { n_ = (PEEK >> 9) + 11; SKIP(7); }                   \
+                while (n_-- > 0 && i_ < HT) t_[i_++] = 0;                                                                    \
+            }                                                                                                                \
+            if (FAILED) { ret = -1; break; }                                                                                 \
+        }                                                                                                                    \
+        if (!ret) memcpy(tables, t_, HT);                                                                                    \
+    } while (0)
+
+static int dec_tables(r3_dec *d, bitr *b)
+{
+    int ret;
+    memcpy(d->prev_tables, d->tables, HT);
+#define DPEEK br_peek16(b)
+#define DSKIP(n) br_skip(b, (n))
+#define DALIGN br_skip(b, (8 - b->bit) & 7)
+    READ_TABLES(DPEEK, DSKIP, DALIGN, b->fail, 0, d->tables, &d->hbc, ret);
+#undef DPEEK
+#undef DSKIP
+#undef DALIGN
+    if (ret == 0) {
+        d->tgen++; d->tables_read = 1; d->st.tables++; make_tables(d);
+        d->prevlow = 0; d->lowrep = 0;   /* a table read starts the low distances again */
+    }
+    return ret;
+}
+
+static int out_file(r3_dec *d, const uint8_t *p, size_t n, uint64_t at)
+{
+    uint64_t fs = d->file_start, fe = d->file_start + d->file_unp;
+    if (at + n <= fs || at >= fe) return 0;
+    if (at < fs) { p += fs - at; n -= (size_t)(fs - at); at = fs; }
+    if (at + n > fe) n = (size_t)(fe - at);
+    return n ? d->sink->out(d->sink->ctx, p, n) : 0;
+}
+
+/* writes the output up to the first filter block not run yet, and runs every block that is whole (all: the file ends) */
+static int flush(r3_dec *d, int all, char *err, size_t errlen)
+{
+    for (;;) {
+        uint64_t upto = d->pos;
+        if (d->nfi && d->fi[0].start < upto) upto = d->fi[0].start;
+        while (d->flushed < upto) {
+            size_t o = (size_t)(d->flushed & d->wmask), n = d->wsize - o;
+            if (n > upto - d->flushed) n = (size_t)(upto - d->flushed);
+            if (out_file(d, d->win + o, n, d->flushed)) { seterr(err, errlen, "rar3: the output does not write"); return -1; }
+            d->flushed += n;
+        }
+        if (!d->nfi) return 0;
+        finst *f = &d->fi[0];
+        if (f->start + f->len > d->pos) {
+            if (!all) return 0;
+            /* the file ends inside a block: it is not run (its bytes go out as they are) */
+            memmove(d->fi, d->fi + 1, (d->nfi - 1) * sizeof *d->fi);
+            d->nfi--;
+            continue;
+        }
+        if (f->start < d->flushed) { seterr(err, errlen, "rar3: a filter's block begins before what is written"); return -1; }
+        size_t n = (size_t)f->len, k = 0;
+        for (size_t i = 0; i < n; ++i) d->fbuf[i] = d->win[(f->start + i) & d->wmask];
+        while (k < d->nfi && d->fi[k].start == f->start && d->fi[k].len == f->len) {
+            if (run_filter(d->fi[k].kind, d->fbuf, n, d->fi[k].p0, d->fi[k].p1, 0)) { seterr(err, errlen, "rar3: a filter's parameters do not fit"); return -1; }
+            ++k;
+        }
+        if (d->record) {   /* invertible: the inverses (last first) give the window's bytes back */
+            memcpy(d->ftmp, d->fbuf, n);
+            int ok = 1;
+            for (size_t j = k; j-- > 0 && ok;) ok = run_filter(d->fi[j].kind, d->ftmp, n, d->fi[j].p0, d->fi[j].p1, 1) == 0;
+            for (size_t i = 0; ok && i < n; ++i) ok = d->ftmp[i] == d->win[(f->start + i) & d->wmask];
+            for (size_t j = 0; j < d->nuf; ++j)
+                if (d->uf[j].start == f->start && d->uf[j].len == f->len) d->uf[j].invertible = ok;
+        }
+        if (out_file(d, d->fbuf, n, f->start)) { seterr(err, errlen, "rar3: the output does not write"); return -1; }
+        d->flushed = f->start + n;
+        memmove(d->fi, d->fi + k, (d->nfi - k) * sizeof *d->fi);
+        d->nfi -= k;
+        d->st.filters += k;
+    }
+}
+
+static inline void put_byte(r3_dec *d, uint8_t c) { d->win[d->pos & d->wmask] = c; d->pos++; }
+
+static inline void copy_match(r3_dec *d, uint32_t len, uint32_t dist)
+{
+    uint64_t src = d->pos - dist;
+    if (dist > d->pos) {   /* before the group's start: the window's zeros */
+        for (uint32_t i = 0; i < len; ++i) { d->win[d->pos & d->wmask] = (src + i) >= ((uint64_t)1 << 63) ? 0 : d->win[(src + i) & d->wmask]; d->pos++; }
+        return;
+    }
+    size_t s = (size_t)(src & d->wmask), t = (size_t)(d->pos & d->wmask);
+    if (dist >= len && s + len <= d->wsize && t + len <= d->wsize) memcpy(d->win + t, d->win + s, len);
+    else for (uint32_t i = 0; i < len; ++i) d->win[(t + i) & d->wmask] = d->win[(s + i) & d->wmask];
+    d->pos += len;
+}
+
+/* a filter definition: its first byte and code; at: the output position where it is read */
+static int add_filter(r3_dec *d, unsigned first, const uint8_t *code, size_t n, char *err, size_t errlen)
+{
+    vmr r = { code, n, 0 };
+    uint32_t fpos;
+    if (first & 0x80) {
+        fpos = vm_data(&r);
+        if (fpos == 0) { d->nfd = 0; d->nfi = 0; } else fpos--;
+    } else fpos = d->lastfilter;
+    if (fpos > d->nfd || fpos >= MAX_FILTERS) { seterr(err, errlen, "rar3: a filter number past the defined ones"); return -1; }
+    d->lastfilter = fpos;
+    int isnew = fpos == d->nfd;
+    if (isnew) { d->fd[fpos].kind = 0; d->fd[fpos].lastlen = 0; d->fd[fpos].execs = 0; d->nfd++; }
+    else d->fd[fpos].execs++;
+    uint32_t bstart = vm_data(&r);
+    if (first & 0x40) bstart += 258;
+    uint32_t blen;
+    if (first & 0x20) { blen = vm_data(&r); d->fd[fpos].lastlen = blen; }
+    else blen = d->fd[fpos].lastlen;
+    uint32_t R[7] = { 0, 0, 0, 0, 0, 0, 0 };
+    R[4] = blen; R[5] = d->fd[fpos].execs;
+    if (first & 0x10) {
+        uint32_t mask = vm_peek16(&r) >> 9;
+        r.bit += 7;
+        for (int i = 0; i < 7; ++i) if (mask & (1u << i)) R[i] = vm_data(&r);
+    }
+    if (isnew) {
+        uint32_t csize = vm_data(&r);
+        if (csize == 0 || csize >= 0x10000 || r.bit / 8 + csize > n + 3) { seterr(err, errlen, "rar3: a filter's program does not read"); return -1; }
+        uint8_t *c = malloc(csize);
+        if (!c) { seterr(err, errlen, "rar3: out of memory"); return -1; }
+        for (uint32_t i = 0; i < csize; ++i) { c[i] = (uint8_t)(vm_peek16(&r) >> 8); r.bit += 8; }
+        uint8_t x = 0;
+        for (uint32_t i = 1; i < csize; ++i) x ^= c[i];
+        d->fd[fpos].kind = x == c[0] ? std_filter(c, csize) : 0;
+        free(c);
+    }
+    if (first & 0x08) {   /* data for the program: the standard ones read none */
+        uint32_t dsize = vm_data(&r);
+        if (dsize > VM_GLOBALSIZE - VM_FIXEDGLOBALSIZE) { seterr(err, errlen, "rar3: a filter's data does not fit"); return -1; }
+    }
+    int kind = d->fd[fpos].kind;
+    if (!kind) { seterr(err, errlen, "rar3: a filter program that is not one of the standard ones"); return -1; }
+    if (blen > VM_MEMSIZE || (kind >= R3F_DELTA && blen > VM_MEMSIZE / 2)) { seterr(err, errlen, "rar3: a filter's block is too long"); return -1; }
+    finst f;
+    memset(&f, 0, sizeof f);
+    f.start = d->pos + bstart;
+    f.len = blen;
+    f.kind = kind;
+    f.invertible = 1;
+    f.p0 = (kind == R3F_E8 || kind == R3F_E8E9 || kind == R3F_ITANIUM) ? (uint32_t)(f.start - d->file_start) : R[0];
+    f.p1 = R[1];
+    if (d->nfi == d->cfi) {
+        size_t c = d->cfi ? d->cfi * 2 : 16;
+        finst *q = realloc(d->fi, c * sizeof *q);
+        if (!q) { seterr(err, errlen, "rar3: out of memory"); return -1; }
+        d->fi = q; d->cfi = c;
+    }
+    if (d->nfi >= 8192) { seterr(err, errlen, "rar3: too many filters waiting"); return -1; }
+    /* in order of start (a later instance with the same block runs after) */
+    size_t i = d->nfi;
+    while (i > 0 && d->fi[i - 1].start > f.start) { d->fi[i] = d->fi[i - 1]; --i; }
+    d->fi[i] = f;
+    d->nfi++;
+    if (f.start < d->flushed) { seterr(err, errlen, "rar3: a filter's block begins before what is written"); return -1; }
+    if (d->record) {
+        if (d->nuf == d->cuf) {
+            size_t c = d->cuf ? d->cuf * 2 : 16;
+            finst *q = realloc(d->uf, c * sizeof *q);
+            if (!q) { seterr(err, errlen, "rar3: out of memory"); return -1; }
+            d->uf = q; d->cuf = c;
+        }
+        d->uf[d->nuf++] = f;
+    }
+    return 0;
+}
+
+/* ---- recording ----------------------------------------------------------------------------------------------------- */
+
+static int grow(uint8_t **p, size_t *cap, size_t need)
+{
+    if (need <= *cap) return 0;
+    size_t c = *cap ? *cap : 4096;
+    while (c < need) c *= 2;
+    uint8_t *q = realloc(*p, c);
+    if (!q) return -1;
+    *p = q; *cap = c;
+    return 0;
+}
+
+static inline int put_v(uint8_t **p, size_t *n, size_t *cap, uint64_t v)
+{
+    if (*cap - *n < 10 && grow(p, cap, *n + 10)) return -1;
+    while (v >= 0x80) { (*p)[(*n)++] = (uint8_t)(v | 0x80); v >>= 7; }
+    (*p)[(*n)++] = (uint8_t)v;
+    return 0;
+}
+
+static void snap_now(r3_dec *d, snap *s, bitr *b)
+{
+    s->bit = br_pos(b);
+    s->out = d->pos - d->file_start;
+    s->lastlen = d->lastlen; s->prevlow = d->prevlow; s->lowrep = d->lowrep;
+    s->tables_pending = !d->tables_read;
+    s->tgen = d->tgen;
+    if (b->len - b->at < 4) br_fill(b);
+    s->carry = b->bit ? (uint8_t)(b->buf[b->at] >> (8 - b->bit)) : 0;
+}
+
+static void unit_begin(r3_dec *d, const snap *s, const uint8_t *tables, uint64_t in_at)
+{
+    d->us = *s;
+    memcpy(d->us_tables, tables, HT);
+    d->u_in_at = in_at;
+    d->u_skip = (uint32_t)(in_at - s->bit / 8);
+    bw_reset(&d->kept);
+    d->nruns = 0; d->run = 0; d->ntok = 0; d->lits = 0; d->nxl = 0;
+    /* the instances not run yet touch this unit too */
+    d->nuf = 0;
+    if (d->nfi > d->cuf) {
+        finst *q = realloc(d->uf, d->nfi * sizeof *q);
+        if (!q) { d->kept.fail = 1; return; }
+        d->uf = q; d->cuf = d->nfi;
+    }
+    if (d->nfi) memcpy(d->uf, d->fi, d->nfi * sizeof *d->fi);
+    d->nuf = d->nfi;
+    d->have_ok = 0;
+}
+
+static inline void rec_literal(r3_dec *d, uint8_t c)
+{
+    d->run++;
+    d->lits++;
+    for (size_t i = 0; i < d->nuf; ++i)
+        if (d->pos >= d->uf[i].start && d->pos < d->uf[i].start + d->uf[i].len) {
+            if (d->nxl == d->cxl) {
+                size_t c2 = d->cxl ? d->cxl * 2 : 1024;
+                xlit *q = realloc(d->xl, c2 * sizeof *q);
+                if (!q) { d->kept.fail = 1; return; }
+                d->xl = q; d->cxl = c2;
+            }
+            d->xl[d->nxl++] = (xlit){ d->lits - 1, d->pos, c };
+            break;
+        }
+}
+
+static inline void rec_token(r3_dec *d, bitr *b)
+{
+    if (put_v(&d->runs, &d->nruns, &d->cruns, d->run)) d->kept.fail = 1;
+    d->run = 0;
+    d->ntok++;
+    b->keep = &d->kept;
+}
+
+/* the unit ends: in_end its packed end (exclusive), out_end its content's end (file offsets); flags bit 2: it ends in
+ * the alignment before a PPM block. The record is given to the sink with the unit. */
+static int unit_end(r3_dec *d, uint64_t in_end, uint64_t out_end, int ppm_next, char *err, size_t errlen)
+{
+    if (d->kept.fail) { seterr(err, errlen, "rar3: out of memory"); return -1; }
+    if (out_end - d->us.out > R3_MAX_UNIT || in_end - d->u_in_at > R3_MAX_UNIT) { seterr(err, errlen, "rar3: a unit larger than %u bytes", R3_MAX_UNIT); return -1; }
+    uint64_t c0 = d->us.out + d->file_start, c1 = out_end + d->file_start;
+    size_t nt = 0;
+    for (size_t i = 0; i < d->nuf; ++i) {
+        finst *f = &d->uf[i];
+        /* a transform: inside the content, run (so checked) and invertible, alone on its block or with the same block */
+        f->transform = f->start >= c0 && f->start + f->len <= c1 && f->invertible && f->start + f->len <= d->flushed;
+        for (size_t j = 0; j < d->nuf && f->transform; ++j)
+            if (j != i && d->uf[j].start < f->start + f->len && f->start < d->uf[j].start + d->uf[j].len &&
+                (d->uf[j].start != f->start || d->uf[j].len != f->len)) f->transform = 0;
+        nt += f->transform;
+    }
+    for (size_t i = 0; i < d->nuf; ++i)   /* an instance on the same block as one that is not a transform is not one */
+        for (size_t j = 0; j < d->nuf; ++j)
+            if (d->uf[i].transform && !d->uf[j].transform && d->uf[j].start == d->uf[i].start && d->uf[j].len == d->uf[i].len) { d->uf[i].transform = 0; nt--; }
+    /* explicit literals: in a block that is not a transform */
+    size_t nx = 0;
+    for (size_t i = 0; i < d->nxl; ++i) {
+        int keep = 1;
+        for (size_t j = 0; j < d->nuf && keep; ++j)
+            if (d->uf[j].transform && d->xl[i].out >= d->uf[j].start && d->xl[i].out < d->uf[j].start + d->uf[j].len) keep = 0;
+        /* a literal past the content (it begins the next unit) is explicit whatever block it is in */
+        if (d->xl[i].out >= c1) keep = 1;
+        if (keep) d->xl[nx++] = d->xl[i];
+    }
+    d->nxl = nx;
+    uint64_t kbits = bw_bits(&d->kept);
+    bw_pad(&d->kept);
+    if (d->kept.fail) { seterr(err, errlen, "rar3: out of memory"); return -1; }
+    d->nrec = 0;
+    int fail = grow(&d->rec, &d->crec, 64 + HT + d->nruns + d->kept.n + 24 * (nt + d->nxl));
+    if (fail) { seterr(err, errlen, "rar3: out of memory"); return -1; }
+    uint8_t *R = d->rec;
+    size_t k = 0;
+#define V(x) do { uint64_t v_ = (uint64_t)(x); while (v_ >= 0x80) { R[k++] = (uint8_t)(v_ | 0x80); v_ >>= 7; } R[k++] = (uint8_t)v_; } while (0)
+    R[k++] = 'R'; R[k++] = '3'; R[k++] = 1;
+    V((d->us.tables_pending ? 1 : 0) | 2 | (ppm_next ? 4 : 0));
+    V(d->us.bit & 7);
+    R[k++] = d->us.carry;
+    V(d->u_skip);
+    V(d->us.lastlen); V(d->us.prevlow); V(d->us.lowrep);
+    for (unsigned i = 0; i < HT; i += 2) R[k++] = (uint8_t)(d->us_tables[i] | (i + 1 < HT ? d->us_tables[i + 1] << 4 : 0));
+    V(nt);
+    for (size_t i = 0; i < d->nuf; ++i) {
+        const finst *f = &d->uf[i];
+        if (!f->transform) continue;
+        V(f->kind); V(f->start - c0); V(f->len); V(f->p0); V(f->p1);
+    }
+    V(d->nxl);
+    uint64_t prev = 0;
+    for (size_t i = 0; i < d->nxl; ++i) { V(d->xl[i].ord - prev); R[k++] = d->xl[i].v; prev = d->xl[i].ord; }
+    V(d->ntok); V(d->run); V(kbits);
+    memcpy(R + k, d->runs, d->nruns); k += d->nruns;
+    memcpy(R + k, d->kept.p, d->kept.n); k += d->kept.n;
+#undef V
+    d->nrec = k;
+    d->st.units++;
+    d->st.tok_bits += kbits;
+    d->st.run_bytes += d->nruns;
+    d->st.rec_bytes += k;
+    d->st.xlits += d->nxl;
+    r3_unit u = { R3_UNIT_LZ, d->u_in_at, in_end - d->u_in_at, d->us.out, out_end - d->us.out, d->rec, d->nrec };
+    if (d->sink->unit && d->sink->unit(d->sink->ctx, &u)) { seterr(err, errlen, "rar3: the unit does not write"); return -1; }
+    return 0;
+}
+
+/* ---- the decode loop ----------------------------------------------------------------------------------------------- */
+
+static int ppm_getc(void *ctx) { return br_byte((bitr *)ctx); }
+
+static int r3_ppm_unit(r3_dec *d, bitr *b, int cont, int *eof, char *err, size_t errlen);
+
+int r3_file(r3_dec *d, r3_input *in, uint64_t packed_n, uint64_t unp, int solid, const uint64_t *cuts, size_t ncuts,
+            r3_sink *sink, char *err, size_t errlen)
+{
+    bitr B;
+    memset(&B, 0, sizeof B);
+    B.in = in; B.left = packed_n; B.cap = 1u << 20;
+    B.buf = malloc(B.cap + 16);
+    if (!B.buf) { seterr(err, errlen, "rar3: out of memory"); return -1; }
+    memset(B.buf, 0, 16);
+    bitr *b = &B;
+    d->br = b;
+    d->sink = sink;
+    int rc = -1;
+    if (!solid || !d->started) {
+        /* a new group: everything starts again (the window keeps its bytes, as unrar's does) */
+        d->tables_read = 0;
+        memset(d->tables, 0, HT);
+        d->tgen++;
+        memset(d->olddist, 0, sizeof d->olddist);
+        d->lastdist = d->lastlen = 0;
+        d->prevlow = d->lowrep = 0;
+        d->nfd = 0; d->lastfilter = 0; d->nfi = 0;
+        d->ppm_mode = 0;
+        d->esc = 2;
+        d->flushed = d->pos;
+        make_tables(d);
+    }
+    /* a solid file may go on in PPM mode: the range decoder reads on into this file's bytes */
+    int ppm_cont = d->ppm_mode;
+    d->started = 1;
+    d->file_start = d->pos;
+    d->file_unp = unp;
+    d->flushed = d->pos;
+    if (d->nfi) { seterr(err, errlen, "rar3: filters of the previous file still waiting"); goto done; }
+    size_t ci = 0;
+    if (d->record) {
+        snap s;
+        snap_now(d, &s, b);
+        unit_begin(d, &s, d->tables, 0);
+    }
+    uint64_t end_bits = packed_n * 8;
+    int eof = 0;
+    for (;;) {
+        /* ---- a token boundary ---- */
+        uint64_t bp = br_pos(b);
+        if (d->record) {
+            while (ci < ncuts && cuts[ci] * 8 <= bp) {
+                /* a forced cut at byte C: the unit ends there; the next begins at the last boundary at or before it */
+                uint64_t C = cuts[ci++];
+                if (C <= d->u_in_at) continue;   /* (inside a PPM block before this unit: the plugin cuts those) */
+                if (C * 8 == bp || (!d->ntok && !d->lits)) {
+                    snap s;
+                    snap_now(d, &s, b);
+                    if (unit_end(d, C, d->pos - d->file_start, 0, err, errlen)) goto done;
+                    unit_begin(d, &s, d->tables, C);
+                    continue;
+                }
+                if (!d->have_ok) { seterr(err, errlen, "rar3: a token longer than %u bits over a volume boundary", NEAR_CUT_BITS); goto done; }
+                /* the item before this boundary runs over C: it is in this unit, and again in the next */
+                snap s = d->last_ok;
+                if (d->last_item_lit) {   /* its byte is the next unit's: explicit here */
+                    if (d->nxl == d->cxl) {
+                        size_t c2 = d->cxl ? d->cxl * 2 : 1024;
+                        xlit *q = realloc(d->xl, c2 * sizeof *q);
+                        if (!q) { seterr(err, errlen, "rar3: out of memory"); goto done; }
+                        d->xl = q; d->cxl = c2;
+                    }
+                    if (!d->nxl || d->xl[d->nxl - 1].ord != d->lits - 1) d->xl[d->nxl++] = (xlit){ d->lits - 1, d->pos - 1, d->last_lit };
+                }
+                /* the straddling token's kept bits */
+                uint64_t tk0 = d->tok_kept_at, tk1 = bw_bits(&d->kept);
+                uint8_t *tb = NULL;
+                size_t tbits = (size_t)(tk1 - tk0);
+                if (!d->last_item_lit) {
+                    bw_spill(&d->kept);
+                    tb = malloc(tbits / 8 + 8);
+                    if (!tb) { seterr(err, errlen, "rar3: out of memory"); goto done; }
+                    /* copy bits [tk0, tk1) of the kept stream (bytes so far, then the accumulator) */
+                    memset(tb, 0, tbits / 8 + 8);
+                    for (size_t i = 0; i < tbits; ++i) {
+                        uint64_t at = tk0 + i, byte = at >> 3;
+                        unsigned bit;
+                        if (byte < d->kept.n) bit = d->kept.p[byte] >> (7 - (at & 7)) & 1;
+                        else { uint64_t rel = at - (uint64_t)d->kept.n * 8; bit = (unsigned)(d->kept.acc >> (d->kept.na - 1 - rel)) & 1; }
+                        tb[i >> 3] |= (uint8_t)(bit << (7 - (i & 7)));
+                    }
+                }
+                const uint8_t *ok_tables = s.tgen == d->tgen ? d->tables : d->prev_tables;
+                uint64_t out_before = s.out;
+                if (unit_end(d, C, out_before, 0, err, errlen)) { free(tb); goto done; }
+                unit_begin(d, &s, ok_tables, C);
+                if (d->last_item_lit) {
+                    d->run = 1; d->lits = 1;
+                    uint64_t at = s.out + d->file_start;
+                    for (size_t i = 0; i < d->nuf; ++i)
+                        if (at >= d->uf[i].start && at < d->uf[i].start + d->uf[i].len) {
+                            if (d->nxl == d->cxl) {
+                                size_t c2 = d->cxl ? d->cxl * 2 : 1024;
+                                xlit *q = realloc(d->xl, c2 * sizeof *q);
+                                if (!q) { seterr(err, errlen, "rar3: out of memory"); goto done; }
+                                d->xl = q; d->cxl = c2;
+                            }
+                            d->xl[d->nxl++] = (xlit){ 0, at, d->last_lit };
+                            break;
+                        }
+                } else {
+                    if (put_v(&d->runs, &d->nruns, &d->cruns, 0)) { free(tb); seterr(err, errlen, "rar3: out of memory"); goto done; }
+                    d->ntok = 1;
+                    for (size_t i = 0; i < tbits; ++i) bw_put(&d->kept, tb[i >> 3] >> (7 - (i & 7)) & 1, 1);
+                    free(tb);
+                    d->tok_kept_at = 0;
+                    /* a filter that token defined is already among the unit's instances (unit_begin took d->fi) */
+                }
+                /* the same token may run over the next cut too: the same boundary stays the one before it */
+                d->last_ok = s;
+                d->have_ok = 1;
+            }
+            /* a cut of our own: far enough, no filter waiting */
+            if (!d->nfi && d->pos - d->file_start - d->us.out >= d->target && (bp >> 3) > d->u_in_at && !d->ppm_mode) {
+                snap s;
+                snap_now(d, &s, b);
+                if (unit_end(d, bp >> 3, d->pos - d->file_start, 0, err, errlen)) goto done;
+                unit_begin(d, &s, d->tables, bp >> 3);
+            }
+            if (ci < ncuts && cuts[ci] * 8 > bp && cuts[ci] * 8 - bp <= NEAR_CUT_BITS) {
+                snap_now(d, &d->last_ok, b);
+                d->have_ok = 1;
+            }
+            d->tok_kept_at = bw_bits(&d->kept);
+        }
+        if (eof || bp >= end_bits || b->fail) break;
+        if (d->pos - d->flushed >= (1u << 16) || (d->nfi && d->pos >= d->fi[0].start + d->fi[0].len)) {
+            if (flush(d, 0, err, errlen)) goto done;
+        }
+        if (d->pos - d->flushed > d->wsize - d->dict - 0x1000) { seterr(err, errlen, "rar3: a filter's block waits too long"); goto done; }
+        if (d->ppm_mode) {
+            if (r3_ppm_unit(d, b, ppm_cont, &eof, err, errlen)) goto done;
+            ppm_cont = 0;
+            continue;
+        }
+        if (!d->tables_read) {
+            if (d->record) rec_token(d, b);
+            d->last_item_lit = 0;
+            int r = dec_tables(d, b);
+            b->keep = NULL;
+            if (r < 0) { seterr(err, errlen, "rar3: the tables do not read"); goto done; }
+            if (r == 1) {
+                if (d->record) {
+                    snap s;
+                    snap_now(d, &s, b);
+                    if (unit_end(d, br_pos(b) >> 3, d->pos - d->file_start, 1, err, errlen)) goto done;
+                    unit_begin(d, &s, d->tables, br_pos(b) >> 3);
+                }
+                d->ppm_mode = 1;
+            }
+            continue;
+        }
+        unsigned l, sym = huff_get(&d->hmain, br_peek16(b), &l);
+        if (d->pos - d->file_start >= unp && (sym != 256 || ((br_peek16(b) << l) & 0x8000))) break;   /* whole: the rest is the tail */
+        if (sym < 256) {
+            if (d->record) { rec_literal(d, (uint8_t)sym); d->last_item_lit = 1; d->last_lit = (uint8_t)sym; }
+            br_skip(b, l);
+            put_byte(d, (uint8_t)sym);
+            d->st.literals++;
+            d->st.lit_bits += l;
+            continue;
+        }
+        if (d->record) { rec_token(d, b); d->last_item_lit = 0; }
+        br_skip(b, l);
+        if (sym == 256) {
+            if (br_get(b, 1)) {   /* new tables */
+                int r = dec_tables(d, b);
+                b->keep = NULL;
+                if (r < 0) { seterr(err, errlen, "rar3: the tables do not read"); goto done; }
+                if (r == 1) {
+                    if (d->record) {
+                        snap s;
+                        snap_now(d, &s, b);
+                        if (unit_end(d, br_pos(b) >> 3, d->pos - d->file_start, 1, err, errlen)) goto done;
+                        unit_begin(d, &s, d->tables, br_pos(b) >> 3);
+                    }
+                    d->ppm_mode = 1;
+                }
+                continue;
+            }
+            d->tables_read = !br_get(b, 1) ? 1 : 0;   /* the end of the file; the next reads tables when this is set */
+            b->keep = NULL;
+            eof = 1;
+            continue;
+        }
+        if (sym == 257) {
+            unsigned first = br_get(b, 8), len = (first & 7) + 1;
+            if (len == 7) len = br_get(b, 8) + 7;
+            else if (len == 8) len = br_get(b, 16);
+            uint8_t code[0x10000 + 8];
+            for (unsigned i = 0; i < len; ++i) code[i] = (uint8_t)br_get(b, 8);
+            b->keep = NULL;
+            if (add_filter(d, first, code, len, err, errlen)) goto done;
+            continue;
+        }
+        uint32_t len, dist;
+        if (sym == 258) {
+            b->keep = NULL;
+            if (!d->lastlen) continue;
+            len = d->lastlen; dist = d->lastdist;
+        } else if (sym < 263) {
+            unsigned k = sym - 259;
+            dist = d->olddist[k];
+            for (; k > 0; --k) d->olddist[k] = d->olddist[k - 1];
+            d->olddist[0] = dist;
+            unsigned ls = huff_get(&d->hlen, br_peek16(b), &l);
+            br_skip(b, l);
+            if (ls >= RC) { seterr(err, errlen, "rar3: a bad length"); goto done; }
+            len = LBASE[ls] + 2;
+            if (LBITS[ls]) len += br_get(b, LBITS[ls]);
+            b->keep = NULL;
+            d->lastlen = len; d->lastdist = dist;
+        } else if (sym < 271) {
+            unsigned k = sym - 263;
+            dist = SBASE[k] + 1 + br_get(b, SBITS[k]);
+            b->keep = NULL;
+            len = 2;
+            d->olddist[3] = d->olddist[2]; d->olddist[2] = d->olddist[1]; d->olddist[1] = d->olddist[0]; d->olddist[0] = dist;
+            d->lastlen = 2; d->lastdist = dist;
+        } else {
+            unsigned k = sym - 271;
+            if (k >= 28) { seterr(err, errlen, "rar3: a bad symbol"); goto done; }
+            len = LBASE[k] + 3;
+            if (LBITS[k]) len += br_get(b, LBITS[k]);
+            unsigned ds = huff_get(&d->hdist, br_peek16(b), &l);
+            br_skip(b, l);
+            if (ds >= DC) { seterr(err, errlen, "rar3: a bad distance"); goto done; }
+            dist = DBASE[ds] + 1;
+            unsigned bits = DBITS[ds];
+            if (bits) {
+                if (ds > 9) {
+                    if (bits > 4) dist += br_get(b, bits - 4) << 4;
+                    if (d->lowrep > 0) { d->lowrep--; dist += d->prevlow; }
+                    else {
+                        unsigned lo = huff_get(&d->hlow, br_peek16(b), &l);
+                        br_skip(b, l);
+                        if (lo == 16) { d->lowrep = LOW_DIST_REP - 1; dist += d->prevlow; }
+                        else { dist += lo; d->prevlow = lo; }
+                    }
+                } else dist += br_get(b, bits);
+            }
+            b->keep = NULL;
+            if (dist >= 0x2000) { len++; if (dist >= 0x40000) len++; }
+            d->olddist[3] = d->olddist[2]; d->olddist[2] = d->olddist[1]; d->olddist[1] = d->olddist[0]; d->olddist[0] = dist;
+            d->lastlen = len; d->lastdist = dist;
+        }
+        if (dist > d->dict + 0u && dist > d->pos) { seterr(err, errlen, "rar3: a distance past the window"); goto done; }
+        copy_match(d, len, dist);
+        d->st.matches++;
+    }
+    if (b->fail) { seterr(err, errlen, "rar3: the packed data does not read"); goto done; }
+    if (flush(d, 1, err, errlen)) goto done;
+    if (d->pos - d->file_start < unp) { seterr(err, errlen, "rar3: the file decodes to %llu of its %llu bytes", (unsigned long long)(d->pos - d->file_start), (unsigned long long)unp); goto done; }
+    if (d->record) {
+        /* the tail: the bits after the last token, up to the packed end */
+        uint64_t bp = br_pos(b);
+        if (bp < end_bits) {
+            b->keep = &d->kept;
+            while (br_pos(b) < end_bits) { uint64_t r = end_bits - br_pos(b); br_skip(b, r > 16 ? 16 : (unsigned)r); }
+            b->keep = NULL;
+        }
+        if (bp <= end_bits) {
+            if (unit_end(d, packed_n, d->pos - d->file_start, 0, err, errlen)) goto done;
+        } else {
+            /* the decoder read past the packed end (zeros): the last unit's bits go past it; the generator cuts them */
+            if (unit_end(d, packed_n, d->pos - d->file_start, 0, err, errlen)) goto done;
+        }
+    }
+    /* the output past unp is not the file's (unrar drops it too); the next file of the group starts after it */
+    rc = 0;
+done:
+    free(B.buf);
+    d->br = NULL;
+    return rc;
+}
+
+/* a PPM block, as a unit kept whole (its packed bytes and its output) */
+static int r3_ppm_unit(r3_dec *d, bitr *b, int cont, int *eof, char *err, size_t errlen)
+{
+    uint64_t in0 = br_pos(b) >> 3, out0 = d->pos - d->file_start;
+    if (!d->ppm) d->ppm = r3ppm_new();
+    if (!d->ppm) { seterr(err, errlen, "rar3: out of memory"); return -1; }
+    if (cont) r3ppm_set_input(d->ppm, ppm_getc, b);
+    else {
+        int flags = br_byte(b);
+        if (r3ppm_start(d->ppm, flags, ppm_getc, b, &d->esc)) { seterr(err, errlen, "rar3: a PPM block's header does not read"); return -1; }
+    }
+    d->st.ppm_blocks++;
+    for (;;) {
+        int c = r3ppm_char(d->ppm);
+        if (c < 0) { seterr(err, errlen, "rar3: a PPM block does not decode"); return -1; }
+        if (c == d->esc) {
+            int nc = r3ppm_char(d->ppm);
+            if (nc < 0) { seterr(err, errlen, "rar3: a PPM block does not decode"); return -1; }
+            if (nc == 0) { d->ppm_mode = 0; d->tables_read = 0; break; }
+            if (nc == 2) { *eof = 1; break; }
+            if (nc == 3) {
+                int first = r3ppm_char(d->ppm);
+                if (first < 0) return -1;
+                int len = (first & 7) + 1;
+                if (len == 7) { int b1 = r3ppm_char(d->ppm); if (b1 < 0) return -1; len = b1 + 7; }
+                else if (len == 8) { int b1 = r3ppm_char(d->ppm), b2 = r3ppm_char(d->ppm); if (b1 < 0 || b2 < 0) return -1; len = b1 * 256 + b2; }
+                uint8_t code[0x10000 + 8];
+                for (int i = 0; i < len; ++i) { int ch = r3ppm_char(d->ppm); if (ch < 0) return -1; code[i] = (uint8_t)ch; }
+                if (add_filter(d, (unsigned)first, code, (size_t)len, err, errlen)) return -1;
+                continue;
+            }
+            if (nc == 4) {
+                uint32_t dist = 0, len = 0;
+                for (int i = 0; i < 4; ++i) {
+                    int ch = r3ppm_char(d->ppm);
+                    if (ch < 0) return -1;
+                    if (i == 3) len = (uint32_t)ch; else dist = (dist << 8) + (uint32_t)ch;
+                }
+                copy_match(d, len + 32, dist + 2);
+                continue;
+            }
+            if (nc == 5) {
+                int len = r3ppm_char(d->ppm);
+                if (len < 0) return -1;
+                copy_match(d, (uint32_t)len + 4, 1);
+                continue;
+            }
+        }
+        put_byte(d, (uint8_t)c);
+        if (d->pos - d->flushed >= (1u << 16)) { if (flush(d, 0, err, errlen)) return -1; }
+    }
+    uint64_t in1 = br_pos(b) >> 3;
+    d->st.ppm_bytes += in1 - in0;
+    if (d->record) {
+        r3_unit u = { R3_UNIT_PPM, in0, in1 - in0, out0, d->pos - d->file_start - out0, NULL, 0 };
+        if (d->sink->unit && d->sink->unit(d->sink->ctx, &u)) { seterr(err, errlen, "rar3: the unit does not write"); return -1; }
+        snap s;
+        snap_now(d, &s, b);
+        unit_begin(d, &s, d->tables, in1);
+    }
+    return 0;
+}
+
+/* ---- the rebuild of an LZ unit ------------------------------------------------------------------------------------- */
+
+static int get_v(const uint8_t *p, size_t n, size_t *i, uint64_t *v)
+{
+    uint64_t r = 0;
+    for (unsigned s = 0; s < 64; s += 7) {
+        if (*i >= n) return -1;
+        unsigned c = p[(*i)++];
+        r |= (uint64_t)(c & 0x7f) << s;
+        if (!(c & 0x80)) { *v = r; return 0; }
+    }
+    return -1;
+}
+
+typedef struct gtr { uint8_t kind; uint64_t off, len; uint32_t p0, p1; } gtr;
+
+int r3_build(const uint8_t *rec, size_t rn, const uint8_t *content, size_t cn, uint8_t *out, size_t n, char *err, size_t errlen)
+{
+    size_t i = 3;
+    uint64_t flags, cbits, skip, lastlen, prevlow, lowrep, nt, nx, ntok, frun, kbits;
+    uint8_t carry;
+    int rc = -1;
+    uint8_t *win = NULL;
+    gtr *tr = NULL;
+    bitw w;
+    memset(&w, 0, sizeof w);
+    huff *H = NULL;
+    if (rn < 3 || rec[0] != 'R' || rec[1] != '3' || rec[2] != 1) { seterr(err, errlen, "rar3: not an R3LZ/1 record"); return -1; }
+    if (get_v(rec, rn, &i, &flags) || get_v(rec, rn, &i, &cbits) || cbits > 7 || i >= rn) goto bad;
+    carry = rec[i++];
+    if (get_v(rec, rn, &i, &skip) || get_v(rec, rn, &i, &lastlen) || get_v(rec, rn, &i, &prevlow) || get_v(rec, rn, &i, &lowrep)) goto bad;
+    if (prevlow > 15 || lowrep > 15 || skip > 64) goto bad;
+    uint8_t tables[HT];
+    if (!(flags & 2) || rn - i < (HT + 1) / 2) goto bad;
+    for (unsigned t = 0; t < HT; t += 2) { tables[t] = rec[i] & 15; if (t + 1 < HT) tables[t + 1] = rec[i] >> 4; ++i; }
+    if (get_v(rec, rn, &i, &nt) || nt > 4096) goto bad;
+    tr = malloc((nt ? nt : 1) * sizeof *tr);
+    if (!tr) goto oom;
+    for (uint64_t t = 0; t < nt; ++t) {
+        uint64_t k, off, len, p0, p1;
+        if (get_v(rec, rn, &i, &k) || get_v(rec, rn, &i, &off) || get_v(rec, rn, &i, &len) || get_v(rec, rn, &i, &p0) || get_v(rec, rn, &i, &p1)) goto bad;
+        if (k < R3F_E8 || k > R3F_AUDIO || off > cn || len > cn - off || len > VM_MEMSIZE || p0 > 0xffffffffu || p1 > 0xffffffffu) goto bad;
+        tr[t] = (gtr){ (uint8_t)k, off, len, (uint32_t)p0, (uint32_t)p1 };
+    }
+    if (get_v(rec, rn, &i, &nx)) goto bad;
+    size_t xat = i;   /* the explicit literals: (gap, byte) pairs from here */
+    for (uint64_t t = 0; t < nx; ++t) { uint64_t g; if (get_v(rec, rn, &i, &g) || i >= rn) goto bad; ++i; }
+    if (get_v(rec, rn, &i, &ntok) || get_v(rec, rn, &i, &frun) || get_v(rec, rn, &i, &kbits)) goto bad;
+    size_t runs_at = i;
+    for (uint64_t t = 0; t < ntok; ++t) { uint64_t r; if (get_v(rec, rn, &i, &r)) goto bad; }
+    if ((kbits + 7) / 8 != rn - i) goto bad;
+    kbr K = { rec + i, rn - i, 0, kbits };
+    /* the window's bytes: the content, each transform's block made back into the window's (last first) */
+    const uint8_t *W = content;
+    if (nt) {
+        win = malloc(cn ? cn : 1);
+        if (!win) goto oom;
+        memcpy(win, content, cn);
+        for (uint64_t t = nt; t-- > 0;)
+            if (run_filter(tr[t].kind, win + tr[t].off, (size_t)tr[t].len, tr[t].p0, tr[t].p1, 1)) { seterr(err, errlen, "rar3: a transform does not undo"); goto fail; }
+        W = win;
+    }
+    H = malloc(5 * sizeof *H);
+    if (!H) goto oom;
+    huff *hm = &H[0], *hd = &H[1], *hl = &H[2], *hr = &H[3], *hb = &H[4];
+    huff_make(hm, tables, NC); huff_make(hd, tables + NC, DC); huff_make(hl, tables + NC + DC, LDC); huff_make(hr, tables + NC + DC + LDC, RC);
+    bw_put(&w, carry, (unsigned)cbits);
+    uint64_t pos = 0, lit = 0;
+    size_t xi = xat;
+    uint64_t xnext = UINT64_MAX, xleft = nx;
+    uint8_t xval = 0;
+    if (xleft) { uint64_t g; get_v(rec, rn, &xi, &g); xnext = g; xval = rec[xi++]; xleft--; }
+    size_t ri = runs_at;
+    int pending = (flags & 1) != 0;
+    /* copies n kept bits (n <= 16) */
+#define KPEEK kb_peek16(&K)
+#define KSKIP(nb) do { unsigned nb_ = (nb); if (K.bit + nb_ > K.end) goto bad; bw_put(&w, kb_peek16(&K) >> (16 - nb_), nb_); K.bit += nb_; } while (0)
+#define KALIGN do { unsigned pad_ = (unsigned)((8 - (bw_bits(&w) & 7)) & 7); KSKIP(pad_); } while (0)
+    for (uint64_t t = 0; t <= ntok; ++t) {
+        uint64_t run;
+        if (t < ntok) { if (get_v(rec, rn, &ri, &run)) goto bad; }
+        else run = frun;
+        for (uint64_t r = 0; r < run; ++r, ++lit, ++pos) {
+            uint8_t c;
+            if (lit == xnext) {
+                c = xval;
+                if (xleft) { uint64_t g; get_v(rec, rn, &xi, &g); xnext += g; xval = rec[xi++]; xleft--; } else xnext = UINT64_MAX;
+            } else {
+                if (pos >= cn) { seterr(err, errlen, "rar3: a literal past the unit's content"); goto fail; }
+                c = W[pos];
+            }
+            if (!hm->len[c]) { seterr(err, errlen, "rar3: a literal the tables have no code for"); goto fail; }
+            bw_put(&w, hm->code[c], hm->len[c]);
+        }
+        if (t == ntok) break;
+        /* a kept token */
+        if (pending) {
+            pending = 0;
+            int ret;
+            READ_TABLES(KPEEK, KSKIP, KALIGN, 0, (t + 1 == ntok && (flags & 4)), tables, hb, ret);
+            if (ret == 1) { if (t + 1 == ntok && (flags & 4)) continue; goto bad; }
+            if (ret < 0) goto bad;
+            prevlow = lowrep = 0;
+            huff_make(hm, tables, NC); huff_make(hd, tables + NC, DC); huff_make(hl, tables + NC + DC, LDC); huff_make(hr, tables + NC + DC + LDC, RC);
+            continue;
+        }
+        unsigned l, sym = huff_get(hm, KPEEK, &l);
+        KSKIP(l);
+        if (sym < 256) goto bad;
+        if (sym == 256) {
+            unsigned f = KPEEK >> 15;
+            KSKIP(1);
+            if (f) {
+                int ret;
+                READ_TABLES(KPEEK, KSKIP, KALIGN, 0, (t + 1 == ntok && (flags & 4)), tables, hb, ret);
+                if (ret == 1) { if (t + 1 == ntok && (flags & 4)) continue; goto bad; }
+                if (ret < 0) goto bad;
+                prevlow = lowrep = 0;
+                huff_make(hm, tables, NC); huff_make(hd, tables + NC, DC); huff_make(hl, tables + NC + DC, LDC); huff_make(hr, tables + NC + DC + LDC, RC);
+                continue;
+            }
+            KSKIP(1);
+            continue;
+        }
+        if (sym == 257) {
+            unsigned first = KPEEK >> 8, len;
+            KSKIP(8);
+            len = (first & 7) + 1;
+            if (len == 7) { len = (KPEEK >> 8) + 7; KSKIP(8); }
+            else if (len == 8) { len = KPEEK; KSKIP(16); }
+            for (unsigned k = 0; k < len; ++k) KSKIP(8);
+            continue;
+        }
+        uint32_t len;
+        if (sym == 258) { len = (uint32_t)lastlen; if (!len) continue; }
+        else if (sym < 263) {
+            unsigned ls = huff_get(hr, KPEEK, &l);
+            KSKIP(l);
+            if (ls >= RC) goto bad;
+            len = LBASE[ls] + 2;
+            if (LBITS[ls]) { len += KPEEK >> (16 - LBITS[ls]); KSKIP(LBITS[ls]); }
+            lastlen = len;
+        } else if (sym < 271) {
+            KSKIP(SBITS[sym - 263]);
+            len = 2;
+            lastlen = 2;
+        } else {
+            unsigned k = sym - 271;
+            if (k >= 28) goto bad;
+            len = LBASE[k] + 3;
+            if (LBITS[k]) { len += KPEEK >> (16 - LBITS[k]); KSKIP(LBITS[k]); }
+            unsigned ds = huff_get(hd, KPEEK, &l);
+            KSKIP(l);
+            if (ds >= DC) goto bad;
+            uint32_t dist = DBASE[ds] + 1;
+            unsigned bits = DBITS[ds];
+            if (bits) {
+                if (ds > 9) {
+                    if (bits > 4) { dist += (KPEEK >> (20 - bits)) << 4; KSKIP(bits - 4); }
+                    if (lowrep > 0) { lowrep--; dist += (uint32_t)prevlow; }
+                    else {
+                        unsigned lo = huff_get(hl, KPEEK, &l);
+                        KSKIP(l);
+                        if (lo == 16) { lowrep = LOW_DIST_REP - 1; dist += (uint32_t)prevlow; }
+                        else { dist += lo; prevlow = lo; }
+                    }
+                } else { dist += KPEEK >> (16 - bits); KSKIP(bits); }
+            }
+            if (dist >= 0x2000) { len++; if (dist >= 0x40000) len++; }
+            lastlen = len;
+        }
+        pos += len;
+    }
+    /* the tail */
+    while (K.bit < K.end) { uint64_t r = K.end - K.bit; unsigned nb = r > 16 ? 16 : (unsigned)r; bw_put(&w, kb_peek16(&K) >> (16 - nb), nb); K.bit += nb; }
+#undef KPEEK
+#undef KSKIP
+#undef KALIGN
+    if (pos < cn) { seterr(err, errlen, "rar3: the unit's tokens make %llu of its %zu bytes", (unsigned long long)pos, cn); goto fail; }
+    bw_spill(&w);
+    if (w.fail) goto oom;
+    if ((uint64_t)w.n * 8 + w.na < (skip + n) * 8) {
+        /* the stream stops inside a byte (the unit's end): the rest of that byte is zeros, as the packed data's are */
+        bw_pad(&w);
+    }
+    if (w.fail) goto oom;
+    if (w.n < skip + n) { seterr(err, errlen, "rar3: the unit makes %zu of its %zu bytes", w.n > skip ? w.n - (size_t)skip : 0, n); goto fail; }
+    memcpy(out, w.p + skip, n);
+    rc = 0;
+    goto fail;
+oom:
+    seterr(err, errlen, "rar3: out of memory");
+    goto fail;
+bad:
+    seterr(err, errlen, "rar3: the record does not read");
+fail:
+    free(w.p);
+    free(win);
+    free(tr);
+    free(H);
+    return rc;
+}
