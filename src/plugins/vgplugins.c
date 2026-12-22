@@ -349,6 +349,9 @@ extern const vg_plugin vg_plugin_ninjadat;
 extern const vg_plugin vg_plugin_rzip;
 extern const vg_plugin vg_plugin_aoecpn;
 /* (end arc-small3) */
+/* arc-small3-b */
+extern const vg_plugin vg_plugin_lzexe;
+/* (end arc-small3-b) */
 /* (end archives-1221) */
 const vg_plugin *const vg_plugins[] = {
     &vg_plugin_afs,
@@ -691,6 +694,9 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_rzip,
     &vg_plugin_aoecpn,
     /* (end arc-small3) */
+    /* arc-small3-b */
+    &vg_plugin_lzexe,
+    /* (end arc-small3-b) */
     /* (end archives-1221) */
     NULL
 };
