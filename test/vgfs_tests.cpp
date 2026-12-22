@@ -16001,6 +16001,55 @@ TEST(arc_installers6_through_the_host) {
 }
 
 // ==========================================================================
+// arc-small5-b (12-22): JADEBIN made again and JADESND listed through the host (their own tests:
+// test/plugins/test_jadebin.c, test_jadesnd.c)
+// ==========================================================================
+TEST(arc_small5_b_jade_bins_through_the_host) {
+    auto U32Le = [](std::vector<uint8_t> &B, uint32_t V) { for (int I = 0; I < 4; ++I) B.push_back(uint8_t(V >> (8 * I))); };
+    std::string Text;
+    for (int I = 0; Text.size() < 60000; ++I) Text += "OBJ_Grp world.wol sally_clean.bf " + std::to_string(I % 53) + "\r\n";
+    const std::vector<uint8_t> T(Text.begin(), Text.end());
+    // ---- JADEBIN: an LZO1X chunk, a stored one, the 0 word and sector padding
+    {
+        std::vector<uint8_t> A, S(LZOPRO_BOUND(50000));
+        size_t M = lzopro_compress(T.data(), 50000, 0, S.data(), S.size());
+        U32Le(A, 50000); U32Le(A, uint32_t(M)); A.insert(A.end(), S.begin(), S.begin() + long(M));
+        U32Le(A, 300); U32Le(A, 300); A.insert(A.end(), T.begin() + 50000, T.begin() + 50300);
+        U32Le(A, 0);
+        while ((A.size() + 4) % 2048) A.push_back(0);
+        NxCoded X = NxRound("JADEBIN", 1, A);
+        const plugins::Member *D = NxFind(X.Ms, "data");
+        CHECK(X.Ok && D && D->size == 50300 && X.C.size() == 50300 && std::memcmp(X.C.data(), T.data(), 50300) == 0);
+    }
+    // ---- JADESND: two sounds, the first's samples here (a WAV of two extents), the second's elsewhere
+    {
+        std::vector<uint8_t> A;
+        U32Le(A, 2); U32Le(A, 0x9E003ED2u); U32Le(A, 0); U32Le(A, 0x87000999u); U32Le(A, 8);
+        for (uint32_t Ds : { 600u, 9000u }) {
+            for (char C : std::string("RIFF")) A.push_back(uint8_t(C));
+            U32Le(A, 38 + Ds);
+            for (char C : std::string("WAVEfmt ")) A.push_back(uint8_t(C));
+            U32Le(A, 18); for (int I = 0; I < 18; ++I) A.push_back(uint8_t(I == 0 ? 2 : I == 2 ? 1 : 0));
+            for (char C : std::string("data")) A.push_back(uint8_t(C));
+            U32Le(A, Ds);
+        }
+        A.insert(A.end(), T.begin(), T.begin() + 600);
+        A.resize(A.size() + 100, 0);
+        const vg_plugin *P = plugins::Find("JADESND", 1);
+        CHECK(P != nullptr);
+        if (P) {
+            MemByteSource Src(A);
+            std::vector<plugins::Member> Ms; std::string Err;
+            CHECK(plugins::List(*P, Src, Ms, Err));
+            const plugins::Member *W = NxFind(Ms, "9E003ED2.wav"), *H = NxFind(Ms, "87000999.wavhead");
+            CHECK(W && W->where == VG_IN_CONTAINER && W->size == 46 + 600 && W->extents.size() == 2 && W->extents[0].at == 20 &&
+                  W->extents[1].at == 20 + 46 * 2);
+            CHECK(H && H->size == 46 && H->extents.size() == 1 && H->extents[0].at == 20 + 46);
+        }
+    }
+}
+
+// ==========================================================================
 // arc-small5 (12-22): PS3RLZ and GTAADF made again; T17DIR, ELFGFX 2, C2TWT and JADEBF listed; through the host (their
 // own tests: test/plugins/test_ps3rlz.c, test_gtaadf.c, test_smallarc5.c)
 // ==========================================================================
