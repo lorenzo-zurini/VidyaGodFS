@@ -24,7 +24,7 @@ static void dds(ptest_buf *b, size_t n, int seed)
 static ptest_buf trrn(uint32_t v, uint32_t t, int bad)
 {
     ptest_buf b = { 0 };
-    const char *name = bad == 2 ? "tile\x01" : "0020161202_willow_ext00x00y";
+    const char *name = bad == 2 ? "tile\x01" : bad == 3 ? "" : "0020161202_willow_ext00x00y";
     for (int i = 0; i < 128; ++i) w8(&b, i < (int)strlen(name) ? (unsigned char)name[i] : 0);
     for (int i = 0; i < 192 + 72; ++i) w8(&b, (unsigned)i);
     w32(&b, v + (bad == 1)); w32(&b, t);
@@ -32,6 +32,7 @@ static ptest_buf trrn(uint32_t v, uint32_t t, int bad)
     dds(&b, 2000, 1);
     dds(&b, 3000, 2);
     w32(&b, 0);
+    if (bad == 4) b.p[400 + 44 * v + 6 * t + 4 + 4] = 125;   /* (the first DDS header's size not 124) */
     return b;
 }
 
@@ -66,7 +67,7 @@ int main(int argc, char **argv)
         free_listing(&l);
         xfuzz(x.p, x.n, NULL, 300);
         free(x.p);
-        for (int bad = 1; bad <= 2; ++bad) {
+        for (int bad = 1; bad <= 4; ++bad) {
             x = trrn(25, 32, bad);
             rr = ptest_reader(&m, x.p, x.n);
             CHECK(!P->recognise(&rr));

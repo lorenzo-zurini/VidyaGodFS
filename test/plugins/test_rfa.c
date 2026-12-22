@@ -140,6 +140,13 @@ static int recognised(const vg_plugin *Q, const ptest_buf *a)
 
 static void case_lookalike(void)
 {
+    {   /* (arc-classic-b) a directory of no files right after the header: not recognised */
+        ptest_buf e = { 0 };
+        w32(&e, 8); w32(&e, 0); w32(&e, 0); w32(&e, 0);
+        const vg_plugin *R1 = vg_plugin_find("RFA", 1);
+        CHECK(R1 && recognised(R1, &e) == 0);
+        free(e.p);
+    }
     const vg_plugin *Q[2] = { vg_plugin_find("RFA", 1), vg_plugin_find("RFA", 2) };
     char err[256];
     listing l;

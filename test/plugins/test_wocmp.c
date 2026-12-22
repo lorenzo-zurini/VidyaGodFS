@@ -84,6 +84,7 @@ static void case_cmp(void)
     {   /* (arc-classic-b) a first image that is no TIM: not recognised; list is unchanged */
         ptest_buf y = { 0 };
         unsigned char *bad = ps_bytes(576, 0);
+        bad[0] = 0x10; bad[1] = bad[2] = bad[3] = 0; bad[4] = 5;   /* (TIM's magic, but a type no TIM has) */
         const size_t one = 576;
         make_cmp(&y, (const unsigned char *const *)&bad, &one, 1, 0, 0, 0);
         CHECK(ps_recognise(P, y.p, y.n) == 0);
