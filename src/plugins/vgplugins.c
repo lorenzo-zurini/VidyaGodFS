@@ -359,6 +359,16 @@ extern const vg_plugin vg_plugin_neolite3;
 extern const vg_plugin vg_plugin_zfs3;
 extern const vg_plugin vg_plugin_winhelp2;
 /* (end arc-codecs2-b) */
+/* arc-small3-b */
+extern const vg_plugin vg_plugin_lzexe;
+extern const vg_plugin vg_plugin_mw2pack;
+extern const vg_plugin vg_plugin_deschog;
+extern const vg_plugin vg_plugin_mjz;
+extern const vg_plugin vg_plugin_nhpack;
+extern const vg_plugin vg_plugin_c4scn;
+extern const vg_plugin vg_plugin_maxispak;
+extern const vg_plugin vg_plugin_lhsad;
+/* (end arc-small3-b) */
 /* (end archives-1221) */
 const vg_plugin *const vg_plugins[] = {
     &vg_plugin_afs,
@@ -711,6 +721,16 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_zfs3,
     &vg_plugin_winhelp2,
     /* (end arc-codecs2-b) */
+    /* arc-small3-b */
+    &vg_plugin_lzexe,
+    &vg_plugin_mw2pack,
+    &vg_plugin_deschog,
+    &vg_plugin_mjz,
+    &vg_plugin_nhpack,
+    &vg_plugin_c4scn,
+    &vg_plugin_maxispak,
+    &vg_plugin_lhsad,
+    /* (end arc-small3-b) */
     /* (end archives-1221) */
     NULL
 };

@@ -46,6 +46,8 @@
 #include "idea.h"   // (MOLEBOX: test packages encrypted as MoleBox does)
 #include "md5.h"
 #include "nnlzw.h"  // (arc-small3: NINJADAT entries)
+#include "lzexe.h"  // (arc-small3-b: LZEXE programs)
+#include "lzhuf.h"  // (arc-small3-b: MAXISPAK entries)
 #include "gcjunk.h"   // (arc-leftovers: GCM 2's test disc padded as Nintendo pads)
 #include <nlohmann/json.hpp>
 #include "lz4family.h"
@@ -15395,5 +15397,135 @@ TEST(arc_codecs2_b_through_the_host) {
         const plugins::Member *Pm = NxFind(X.Ms, "|Phrases");
         CHECK(X.Ok && Pm && Pm->size == 14 + 3000 && Pm->extents.size() == 1);
         if (X.Ok && Pm && Pm->extents.size() == 1) CHECK(std::memcmp(X.C.data() + Pm->extents[0].at + 14, T.data(), 3000) == 0);
+    }
+}
+
+
+// ==========================================================================
+// arc-small3-b (12-22): LZEXE, MW2PACK, C4SCN and MAXISPAK made again through the host; DESCHOG, MJZ, NHPACK and LHSAD
+// listed through it (their own tests: test/plugins/test_dospack.c, test_mw2pack.c, test_zwrap.c, test_maxispak.c,
+// test_smallarc3b.c).
+// ==========================================================================
+TEST(arc_small3_b_formats_through_the_host) {
+    std::string Text;
+    for (int I = 0; Text.size() < 40000; ++I) Text += "WOLF3D.EXE BARCELON.SC2 descent.txb " + std::to_string(I % 53) + "\r\n";
+    const std::vector<uint8_t> T(Text.begin(), Text.end());
+    auto U16 = [](std::vector<uint8_t> &B, uint32_t V) { B.push_back(uint8_t(V)); B.push_back(uint8_t(V >> 8)); };
+    auto U32 = [](std::vector<uint8_t> &B, uint32_t V) { for (int I = 0; I < 4; ++I) B.push_back(uint8_t(V >> (8 * I))); };
+    auto Listed = [](const char *Name, const std::vector<uint8_t> &F, const std::string &Path, size_t At, size_t N) {
+        const vg_plugin *P = plugins::Find(Name, 1);
+        CHECK(P != nullptr);
+        if (!P) return;
+        MemByteSource Src(F);
+        std::vector<plugins::Member> Ms; std::string Err;
+        CHECK(plugins::List(*P, Src, Ms, Err));
+        const plugins::Member *M = NxFind(Ms, Path);
+        CHECK(M && M->where == VG_IN_CONTAINER && M->size == N && M->extents.size() == 1 && M->extents[0].at == At);
+    };
+    // ---- LZEXE: a 0.91 program of 20000 bytes, no relocations
+    {
+        std::vector<uint8_t> S(60000);
+        const size_t L = lzexe_encode(T.data(), 20000, nullptr, 0, S.data(), S.size());
+        CHECK(L != SIZE_MAX);
+        const size_t Para = (L + 15) / 16, Load = 32 + Para * 16 + 0x158 + 3;
+        std::vector<uint8_t> A = { 'M', 'Z' };
+        U16(A, uint32_t(Load % 512)); U16(A, uint32_t((Load + 511) / 512)); U16(A, 0); U16(A, 2); U16(A, 100); U16(A, 0xFFFF);
+        U16(A, 0x500); U16(A, 0x80); U16(A, 0); U16(A, 0x0E); U16(A, uint32_t(Para)); U16(A, 0x1C); U16(A, 0);
+        for (char C : std::string("LZ91")) A.push_back(uint8_t(C));
+        A.insert(A.end(), S.begin(), S.begin() + L);
+        while (A.size() % 16) A.push_back(0);
+        U16(A, 0x100); U16(A, 0); U16(A, 0x200); U16(A, 0x700); U16(A, uint32_t(Para)); U16(A, 0x150); U16(A, 0x15B); U16(A, 0xE06);
+        A.resize(A.size() + 0x158 - 16, 0x90);
+        A.push_back(0); U16(A, 1);   // (no relocations)
+        NxCoded X = NxRound("LZEXE", 1, A);
+        const plugins::Member *M = NxFind(X.Ms, "unpacked.exe");
+        CHECK(X.Ok && M && M->size == 32 + 20000 && std::memcmp(X.C.data() + M->extents[0].at + 32, T.data(), 20000) == 0);
+    }
+    // ---- MW2PACK: one entry of literals only
+    {
+        std::vector<uint8_t> A;
+        U32(A, 1); U32(A, 8); U32(A, 800);
+        for (size_t I = 0; I < 800; I += 8) { A.push_back(0xFF); A.insert(A.end(), T.begin() + I, T.begin() + I + 8); }
+        NxCoded X = NxRound("MW2PACK", 1, A);
+        CHECK(X.Ok && X.C.size() == 800 && std::memcmp(X.C.data(), T.data(), 800) == 0);
+    }
+    // ---- C4SCN: a head, one ZLIB section
+    {
+        std::vector<uint8_t> A;
+        U32(A, 0x742CA); U32(A, 0x80000001u);
+        A.resize(200, 0x11);
+        uLongf ZL = compressBound(30000);
+        std::vector<uint8_t> Z(ZL);
+        compress2(Z.data(), &ZL, T.data(), 30000, 9);
+        Z.resize(ZL);
+        U32(A, 4); U32(A, uint32_t(12 + Z.size()));
+        for (char C : std::string("ZLIB")) A.push_back(uint8_t(C));
+        U32(A, 30000); U32(A, 0);
+        A.insert(A.end(), Z.begin(), Z.end());
+        NxCoded X = NxRound("C4SCN", 1, A);
+        CHECK(X.Ok && X.C.size() == 30000 && X.Ms.size() == 1 && X.Ms[0].path == "00_4.bin");
+    }
+    // ---- MAXISPAK: two entries of LZHUF.C streams
+    {
+        std::vector<uint8_t> A;
+        lzhuf *W = lzhuf_new();
+        for (int K = 0; K < 2; ++K) {
+            std::vector<uint8_t> S(40000);
+            const size_t L = lzhuf_encode(W, &lzhuf_okumura, T.data() + 1000 * K, 15000, S.data(), S.size());
+            U32(A, uint32_t(L + 4));
+            std::string N = K ? "BAYVIEW.SC2" : "BARCELON.SC2"; N.resize(13, '\0');
+            A.insert(A.end(), N.begin(), N.end());
+            U32(A, 15000);
+            A.insert(A.end(), S.begin(), S.begin() + L);
+        }
+        lzhuf_free(W);
+        NxCoded X = NxRound("MAXISPAK", 1, A);
+        const plugins::Member *M = NxFind(X.Ms, "BAYVIEW.SC2");
+        CHECK(X.Ok && M && M->size == 15000 && std::memcmp(X.C.data() + M->extents[0].at, T.data() + 1000, 15000) == 0);
+    }
+    // ---- DESCHOG, MJZ, NHPACK, LHSAD: listed
+    {
+        std::vector<uint8_t> A = { 'D', 'H', 'F' };
+        std::string N = "level01.rdl"; N.resize(13, '\0');
+        A.insert(A.end(), N.begin(), N.end()); U32(A, 500); A.insert(A.end(), T.begin(), T.begin() + 500);
+        Listed("DESCHOG", A, "level01.rdl", 20, 500);
+    }
+    {
+        std::vector<uint8_t> A = { 'M', 'J', 'Z', '0' };
+        U32(A, 0); U32(A, 1); U32(A, 0);
+        std::string N = "data/a.tga"; N.resize(128, '\0');
+        A.insert(A.end(), N.begin(), N.end()); U32(A, 0); U32(A, 160); U32(A, 300); U32(A, 300);
+        A.insert(A.end(), T.begin(), T.begin() + 300);
+        Listed("MJZ", A, "data/a.tga", 160, 300);
+    }
+    {
+        std::vector<uint8_t> A;
+        for (char C : std::string("NovaHackPack")) A.push_back(uint8_t(C));
+        U32(A, 29 + 400 + 11);
+        for (char C : std::string("LumpDataBegin")) A.push_back(uint8_t(C));
+        A.insert(A.end(), T.begin(), T.begin() + 400);
+        for (char C : std::string("LumpDataEndDictionaryBegin")) A.push_back(uint8_t(C));
+        U32(A, 1); U16(A, 5); for (char C : std::string("a.txt")) A.push_back(uint8_t(C)); U32(A, 29); U32(A, 400);
+        for (char C : std::string("DictionaryEnd")) A.push_back(uint8_t(C));
+        Listed("NHPACK", A, "a.txt", 29, 400);
+    }
+    {
+        std::vector<uint8_t> A;
+        for (char C : std::string("LiOnHeAd")) A.push_back(uint8_t(C));
+        auto Seg = [&](const std::string &Nm, const std::vector<uint8_t> &D) {
+            std::string N = Nm; N.resize(32, '\0');
+            A.insert(A.end(), N.begin(), N.end()); U32(A, uint32_t(D.size())); A.insert(A.end(), D.begin(), D.end());
+        };
+        std::vector<uint8_t> Wv = { 'R', 'I', 'F', 'F' };
+        U32(Wv, 92); Wv.insert(Wv.end(), T.begin(), T.begin() + 92);
+        std::vector<uint8_t> Tb;
+        U32(Tb, 1);
+        std::string P = "S:\\BW\\a.wav"; P.resize(256, '\0');
+        Tb.insert(Tb.end(), P.begin(), P.end());
+        U32(Tb, 0); U32(Tb, 1); U32(Tb, 1); U32(Tb, 100); U32(Tb, 0);
+        Tb.resize(4 + 640, 0);
+        Seg("LHAudioWaveData", Wv);
+        Seg("LHAudioBankSampleTable", Tb);
+        Listed("LHSAD", A, "BW/a.wav", 8 + 36, 100);
     }
 }

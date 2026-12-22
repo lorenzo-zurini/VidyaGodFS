@@ -535,6 +535,77 @@ static void case_rzip(void)
     free(e.p);
 }
 
+/* ---- C4SCN (arc-small3-b) ---- */
+
+static ptest_buf make_c4g(int nsec, int trailing, int lie, int gap)
+{
+    ptest_buf a = { 0 };
+    w32(&a, 0x742ca); w32(&a, 0x80000001u);
+    for (int i = 0; i < 300; ++i) w8(&a, (unsigned)(i * 3));   /* (the head's names and settings: "ZLIB" never in them) */
+    for (int k = 0; k < nsec; ++k) {
+        ptest_buf z = { 0 };
+        const size_t n = k == 0 ? 120000 : 3000 + 1000 * (size_t)k;
+        if (k == 1) stored_zlib(&z, RAND, n < RAND_N ? n : RAND_N);
+        else deflate_to(&z, TEXT + 7 * k, n, k == 2 ? 1 : 9, 1);
+        const size_t dn = k == 1 ? (n < RAND_N ? n : RAND_N) : n;
+        w32(&a, 4 + (uint32_t)k); w32(&a, (uint32_t)(12 + z.n)); wbytes(&a, "ZLIB", 4); w32(&a, (uint32_t)dn + (k == 0 && lie)); w32(&a, 0);
+        wbytes(&a, z.p, z.n);
+        free(z.p);
+        if (gap && k == 0) w32(&a, 0x11223344);
+    }
+    if (trailing) w8(&a, 0);
+    return a;
+}
+
+static ptest_buf make_c4(int nsec, int trailing, int lie)
+{
+    return make_c4g(nsec, trailing, lie, 0);
+}
+
+static void case_c4(void)
+{
+    P = vg_plugin_find("C4SCN", 1);
+    CHECK(P && !P->nsides && P->decode);
+    ptest_buf a = make_c4(3, 0, 0);
+    ptest_mem m;
+    vg_reader rd = ptest_reader(&m, a.p, a.n);
+    CHECK(P->recognise(&rd));
+    listing l;
+    char err[256], stats[256] = "";
+    CHECK(do_list(a.p, a.n, &l, err) == VG_OK && l.n == 3);
+    ptest_buf c, rec;
+    CHECK(round_trip("c4", a.p, a.n, &c, &rec, 60, stats));
+    if (!strstr(stats, "3 sections, 3 made again, 0 kept")) { CHECK(0); fprintf(stderr, "  %s\n", stats); }
+    check_member(&l, &c, "00_4.bin", TEXT, 120000);
+    check_member(&l, &c, "01_5.bin", RAND, 4000);
+    check_member(&l, &c, "02_6.bin", TEXT + 14, 5000);
+    free_listing(&l);
+    free(c.p); free(rec.p);
+    fuzz_archive("c4", a.p, a.n, 60);
+    fuzz_record("c4", a.p, a.n, 150);
+    free(a.p);
+    /* a byte after the last section, a stated size not made, a head without 0x8000: not this format */
+    ptest_buf b = make_c4(2, 1, 0);
+    rd = ptest_reader(&m, b.p, b.n);
+    CHECK(!P->recognise(&rd));
+    free(b.p);
+    ptest_buf d = make_c4(2, 0, 1);
+    rd = ptest_reader(&m, d.p, d.n);
+    CHECK(!P->recognise(&rd));
+    free(d.p);
+    ptest_buf g = make_c4g(2, 0, 0, 1);                /* (four bytes between two sections) */
+    rd = ptest_reader(&m, g.p, g.n);
+    CHECK(!P->recognise(&rd));
+    free(g.p);
+    ptest_buf e = make_c4(1, 0, 0);
+    rd = ptest_reader(&m, e.p, e.n);
+    CHECK(P->recognise(&rd));
+    e.p[7] = 0;
+    rd = ptest_reader(&m, e.p, e.n);
+    CHECK(!P->recognise(&rd));
+    free(e.p);
+}
+
 int main(int argc, char **argv)
 {
     make_sources();
@@ -550,14 +621,16 @@ int main(int argc, char **argv)
     case_ziploc();
     fprintf(stderr, "RZIP\n");
     case_rzip();
-    static const char *const names[] = { "IESAV", "H3LOD", "SOVL", "ZIPLOC", "RZIP", "ZLIBWRAP" };
+    fprintf(stderr, "C4SCN\n");
+    case_c4();
+    static const char *const names[] = { "IESAV", "H3LOD", "SOVL", "ZIPLOC", "RZIP", "C4SCN", "ZLIBWRAP" };
     for (int i = 1; i < argc; ++i) {
         size_t n;
         unsigned char *d = ptest_slurp(argv[i], &n);
         ptest_mem m;
         vg_reader r = ptest_reader(&m, d, n);
         P = NULL;
-        for (int k = 0; k < 6 && !P; ++k) {
+        for (int k = 0; k < 7 && !P; ++k) {
             const vg_plugin *q = vg_plugin_find(names[k], 1);
             if (q && q->recognise(&r)) P = q;
         }
