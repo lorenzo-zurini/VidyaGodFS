@@ -15787,3 +15787,118 @@ TEST(arc_small3_c_formats_through_the_host) {
         CHECK(X.Ok && X.C == D && X.Ms.size() == 1 && X.Ms[0].path == "00.bin");
     }
 }
+
+
+// ==========================================================================
+// arc-small3-d (12-22): RSDK4, PS3QRC 2 (P3T), PS3RCO, EBPAK and MW2PACK 2 made again (or listed) through the host
+// (their own tests: test/plugins/test_rsdk4.c, test_zwrap.c, test_smallarc3d.c, test_mw2pack.c).
+// ==========================================================================
+extern "C" void rsdk4_encrypt(const unsigned char *src, uint64_t n, unsigned char *dst);
+extern "C" void vg_md5_of(const void *p, size_t n, uint8_t out[16]);
+TEST(arc_small3_d_formats_through_the_host) {
+    std::string Text;
+    for (int I = 0; Text.size() < 30000; ++I) Text += "Zone01 data.rsdk earthbound.ebpak SHELLFIX.MW2 " + std::to_string(I % 37) + "\r\n";
+    const std::vector<uint8_t> T(Text.begin(), Text.end());
+    auto U32 = [](std::vector<uint8_t> &B, uint32_t V) { for (int I = 0; I < 4; ++I) B.push_back(uint8_t(V >> (8 * I))); };
+    auto B32 = [](std::vector<uint8_t> &B, uint32_t V) { for (int I = 3; I >= 0; --I) B.push_back(uint8_t(V >> (8 * I))); };
+    // ---- RSDK4: GameConfig.bin names a stage folder; the stage's Act1.bin is found again by its path's MD5
+    {
+        const std::string Gc = std::string("\x07Game\0Zone01\0", 13) + std::string(T.begin(), T.begin() + 2000);
+        const std::vector<std::pair<std::string, std::vector<uint8_t>>> F = {
+            { "data/game/gameconfig.bin", std::vector<uint8_t>(Gc.begin(), Gc.end()) },
+            { "data/stages/zone01/act1.bin", std::vector<uint8_t>(T.begin() + 3000, T.begin() + 7000) } };
+        std::vector<uint8_t> A = { 'R', 'S', 'D', 'K', 'v', 'B', 2, 0 };
+        uint32_t At = 8 + 24 * 2;
+        for (auto &E : F) {
+            uint8_t D[16];
+            vg_md5_of(E.first.data(), E.first.size(), D);
+            for (int K = 0; K < 16; K += 4) { A.push_back(D[K + 3]); A.push_back(D[K + 2]); A.push_back(D[K + 1]); A.push_back(D[K]); }
+            U32(A, At); U32(A, uint32_t(E.second.size()) | 0x80000000u);
+            At += uint32_t(E.second.size());
+        }
+        for (auto &E : F) { std::vector<uint8_t> O(E.second.size()); rsdk4_encrypt(E.second.data(), O.size(), O.data()); A.insert(A.end(), O.begin(), O.end()); }
+        NxCoded X = NxRound("RSDK4", 1, A);
+        const plugins::Member *M = NxFind(X.Ms, "Data/Stages/Zone01/Act1.bin");
+        CHECK(X.Ok && M && M->size == 4000 && std::memcmp(X.C.data() + M->extents[0].at, T.data() + 3000, 4000) == 0);
+        CHECK(NxFind(X.Ms, "Data/Game/GameConfig.bin") != nullptr);
+    }
+    // ---- PS3QRC 2: a P3T theme's info node (its preview, stored: no previewsize)
+    {
+        std::vector<uint8_t> Tree, A;
+        const std::string Tags("theme\0info\0preview\0", 19);
+        for (uint32_t V : { 0u, 0u, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu }) B32(Tree, V);
+        for (uint32_t V : { 6u, 1u, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 11u, 6u, 0u, 5000u }) B32(Tree, V);
+        const uint32_t To = 64, No = To + uint32_t(Tree.size()), So = No, Da = (So + uint32_t(Tags.size()) + 15) & ~15u;
+        for (char C : std::string("P3TF")) A.push_back(uint8_t(C));
+        for (uint32_t V : { 0x110u, To, uint32_t(Tree.size()), No, 0u, So, uint32_t(Tags.size()), Da, 0u, Da, 0u, Da, 5000u, 0u, 0u }) B32(A, V);
+        A.insert(A.end(), Tree.begin(), Tree.end()); A.insert(A.end(), Tags.begin(), Tags.end());
+        A.resize(Da, 0);
+        A.insert(A.end(), T.begin(), T.begin() + 5000);
+        NxCoded X = NxRound("PS3QRC", 2, A);
+        const plugins::Member *M = NxFind(X.Ms, "info.preview");
+        CHECK(X.Ok && M && M->size == 5000 && std::memcmp(X.C.data() + M->extents[0].at, T.data(), 5000) == 0);
+    }
+    // ---- PS3RCO: a plain RCO (no zlib tree) with one stored PNG image
+    {
+        std::vector<uint8_t> A;
+        const uint32_t TImg = 0xA4 + 0x28, L = TImg + 0x28 + 0x38, Ida = (L + 8 + 15) & ~15u;
+        std::vector<uint32_t> H(41, 0xFFFFFFFFu);
+        H[0] = 0x46525000; H[1] = 0x130; H[2] = 0; H[3] = 0; H[4] = 0xA4; H[9] = TImg; H[14] = 0xFFFFFFFFu; H[15] = 0;
+        H[16] = L; H[17] = 8; for (int I = 18; I < 32; I += 2) H[I + 1] = 0; H[32] = Ida; H[33] = 3000; H[35] = 0; H[37] = 0;
+        for (uint32_t V : H) B32(A, V);
+        auto Ent = [&](uint8_t Ty, uint8_t Id, uint32_t Lab, uint32_t W2, uint32_t W3, uint32_t Ns) {
+            A.push_back(Ty); A.push_back(Id); A.push_back(0); A.push_back(0);
+            for (uint32_t V : { Lab, W2, W3, Ns, 0u, 0u, 0u, 0u, 0u }) B32(A, V);
+        };
+        Ent(1, 1, 0, 0, 0x28, 1);
+        Ent(4, 0, 0xFFFFFFFFu, 0, 0x28, 1);
+        Ent(4, 1, 0, 0x28, 0, 0);
+        B32(A, 0x00000000u); B32(A, 3000); B32(A, 0); B32(A, 0);
+        for (char C : std::string("tex_a\0\0\0", 8)) A.push_back(uint8_t(C));
+        A.resize(Ida, 0);
+        A.insert(A.end(), T.begin() + 100, T.begin() + 3100);
+        NxCoded X = NxRound("PS3RCO", 1, A);
+        const plugins::Member *M = NxFind(X.Ms, "images/tex_a.png");
+        CHECK(X.Ok && M && M->size == 3000 && std::memcmp(X.C.data() + M->extents[0].at, T.data() + 100, 3000) == 0);
+    }
+    // ---- EBPAK: listed, a ROM range by its offset
+    {
+        std::vector<uint8_t> A;
+        for (char C : std::string("EBCDATA1")) A.push_back(uint8_t(C));
+        U32(A, 0x300000); U32(A, 1);
+        for (int I = 0; I < 64; ++I) A.push_back(uint8_t("0123456789abcdef"[I % 16]));
+        U32(A, 0x6E02); U32(A, 700); A.insert(A.end(), T.begin(), T.begin() + 700);
+        const vg_plugin *P = plugins::Find("EBPAK", 1);
+        CHECK(P != nullptr);
+        if (P) {
+            MemByteSource Src(A);
+            std::vector<plugins::Member> Ms; std::string Err;
+            CHECK(plugins::List(*P, Src, Ms, Err));
+            const plugins::Member *M = NxFind(Ms, "006E02.bin");
+            CHECK(M && M->where == VG_IN_CONTAINER && M->size == 700 && M->extents.size() == 1 && M->extents[0].at == 0x50 + 8);
+        }
+    }
+    // ---- MW2PACK 2: one entry, LZSS.C's own stream (nibbles the other way round): a predicted record
+    {
+        std::vector<uint8_t> S(40000);
+        lzsst *W = lzsst_new();
+        const size_t L = lzsst_ok_abs(W, T.data(), 20000, 0, S.data(), S.size());
+        lzsst_free(W);
+        size_t K = 0, O = 0;
+        unsigned Fl = 0;
+        while (O < 20000) {
+            Fl >>= 1;
+            if (!(Fl & 0x100)) Fl = S[K++] | 0xFF00u;
+            if (Fl & 1) { ++K; ++O; continue; }
+            const unsigned Pos = S[K] | (S[K + 1] & 0xF0u) << 4, Len = (S[K + 1] & 15u) + 3;
+            S[K + 1] = uint8_t((Len - 3) << 4 | Pos >> 8);
+            K += 2; O += Len;
+        }
+        CHECK(K == L);
+        std::vector<uint8_t> A;
+        U32(A, 1); U32(A, 8); U32(A, 20000);
+        A.insert(A.end(), S.begin(), S.begin() + long(L));
+        NxCoded X = NxRound("MW2PACK", 2, A);
+        CHECK(X.Ok && X.C.size() == 20000 && std::memcmp(X.C.data(), T.data(), 20000) == 0 && X.R.size() < 200);
+    }
+}

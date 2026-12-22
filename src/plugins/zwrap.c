@@ -84,6 +84,26 @@
  *   STORED, zlib ones coded (kind 3). Recognised: the magic and version, every area inside the file, the tree walking
  *   exactly to its size, every file node with a src and an id, the files inside the data, none overlapping.
  *
+ * arc-small3-d (12-22):
+ *
+ * PS3QRC version 2: as version 1 (layout PS3QRC/1), and beside "QRCF" the PS3's P3T themes ("P3TF") and RAF scenes
+ *   ("RAFO", inside a .raf's ZLIBWRAP), every node's src-type (6) attribute a file: its zlib size "size" (for "src") or
+ *   "<name>size" ("previewsize"), else stored; named by the node's id, "<id>.<attribute>" when a node has several, or
+ *   "<tag>.<attribute>" without an id. Two nodes may name the very same bytes (one file, two names, decoded once).
+ *
+ * PS3RCO: the PS3 system software's RCO resources (vsh/resource/*.rco), big-endian "FRP\0": a 0xA4-byte head of 41
+ *   words (version, compression 0 or 0x10, the tables' places, the sections' places and sizes); with compression 0x10 a
+ *   12-byte head (the tree's stream size and decoded size, the longest text) and a zlib stream of the TREE (the space
+ *   from 0xA4 on), else the tree plain in the file. The tree's entries are 0x28-byte heads (type, id, label, sizes, the
+ *   child count, the next sibling's offset) and extras: an image (type 4, id 1) its format (0 png, 1 jpg, 2 tif, 3 gif,
+ *   4 bmp, 5 gim), compression (low byte 1: zlib), size, offset in the image data and (zlib) decoded size; a sound
+ *   (type 6 on the PS3) its format (1 VAG), channels, size and offset in the sound data. The strings: per language a
+ *   16-byte head (the language, 1, where the next begins, the stream's size and decoded size) and a zlib stream, or one
+ *   plain block. Members "tree.bin" (a compressed tree), "text/<ja, en, ...>.bin" or "text.bin",
+ *   "images/<label>.<ext>", "sounds/<label>.vag" (no label: the entry's index). Record layout PS3RCO/1: segrec's with
+ *   magic "VGPSRCO1", the bytes no member owns RAW. Refused: a VSMX or model table (none in the library), another
+ *   compression (0x20 is Sony's RLZ), entries of another type, ranges outside their section, overlaps.
+ *
  * SEGMENTS (segrec.h): the bytes no member owns (heads, directories, gaps) RAW; a stored member STORED; a compressed
  * member one coded segment: kind 3 (a zlib stream: record its 2 header bytes, a varint of its deflate bytes, then the unit
  * over the rest of the segment: the deflate stream, then its Adler-32 and whatever follows as the unit's tail) or kind 4
