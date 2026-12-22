@@ -330,6 +330,7 @@ static uint64_t gv(const uint8_t *p, size_t n, size_t *i) { uint64_t v = 0; for 
 static int explicit_csums;   /* blocks whose checksum the last record keeps (neither computed nor zero) */
 static int msz_blocks, msz_family;   /* the last record's MSZIP blocks, and those of them that are zlib family units */
 static int rec_parts, rec_splits;    /* (version 8) a set's record: its folders' parts, and the frames split over two cabinets */
+static int rec_fresh_itss;           /* (version 8) folders made by a new compressor of the ITSS variant */
 static size_t msz_family_at;         /* (where the last family unit is, for the refusal test) */
 static void rec_methods(const uint8_t *r, size_t rn, int cnt[8])
 {
@@ -343,7 +344,7 @@ static void rec_methods(const uint8_t *r, size_t rn, int cnt[8])
     const int set = !memcmp(r, "VGCABRC3", 8);   /* (version 8) a joined set's: folders in parts */
     gv(p, n, &i); gv(p, n, &i);
     uint64_t resD = gv(p, n, &i), nf = gv(p, n, &i);
-    rec_parts = rec_splits = 0;
+    rec_parts = rec_splits = rec_fresh_itss = 0;
     for (uint64_t f = 0; f < nf && i < n; f++) {
         int m = p[i++], fl = p[i++];
         gv(p, n, &i);
@@ -375,7 +376,7 @@ static void rec_methods(const uint8_t *r, size_t rn, int cnt[8])
         }
         if (m == 2 || m == 3 || m == 5 || m == 7) i++;
         if (m == 2 || m == 5 || m == 7) { gv(p, n, &i); gv(p, n, &i); }
-        if (m == 7) i++;   /* (version 8: a compressor started anew, its variant) */
+        if (m == 7) { if (i < n && p[i] == 1) rec_fresh_itss++; i++; }   /* (version 8: a compressor started anew, its variant) */
         if (m == 3) { i++; gv(p, n, &i); gv(p, n, &i); gv(p, n, &i); }
         if (m == 4 || m == 6) gv(p, n, &i);   /* (version 3: the payloads kept; version 6: a KEPT folder's) */
         if (m >= 0 && m < 8) cnt[m]++;
@@ -1308,6 +1309,20 @@ int main(void)
         }
         if (fuzz) fuzz_cab(cab, n, fuzz / 5, "LZX MAKECAB then ITSS version 8");
         rt_free(&R4);
+        /* and a folder only a NEW ITSS compressor makes (code: ITSS's choices differ from MAKECAB's there), after text by
+         * MAKECAB's: method 7 of the ITSS variant; the folder after it carried on */
+        {
+            tfolder fo8[3] = { { T_LZX, 17, text, N2, 0, 0, 0, 0 }, { T_LZX, 17, code, N2, 0, 0, 0, 0 }, { T_LZX, 21, mix, N4, 0, 0, 0, 0 } };
+            tfile fi8[3] = { { "text.txt", 0, 0, N2, 0 }, { "code.exe", 1, 0, N2, 0 }, { "mix.bin", 2, 0, N4, 0 } };
+            size_t n8;
+            uint8_t *c8 = make_cab(fo8, 3, fi8, 3, &o3, &n8);
+            CHECK(roundtrip(c8, n8, "LZX: a folder only a new ITSS compressor makes, version 8", 0, 48, &R4));
+            CHECK(R4.methods[7] == 1 && rec_fresh_itss == 1 && R4.methods[2] == 1 && R4.methods[3] + R4.methods[4] == 0 && R4.record < 400);
+            CHECK(member_is(&R4, "code.exe", code, N2) && member_is(&R4, "mix.bin", mix, N4));
+            fprintf(stderr, "a folder only a new ITSS compressor makes, version 8: record %zu, methods 2:%d 5:%d 7:%d\n", R4.record, R4.methods[2], R4.methods[5], R4.methods[7]);
+            rt_free(&R4);
+            free(c8);
+        }
         P = Pv;
         free(cab);
         P = P2;
