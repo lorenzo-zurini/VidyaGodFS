@@ -182,6 +182,21 @@ static void case_v4(unsigned bs, int two_level, int break_block)
     CHECK(do_list(a.p, a.n, &l, err) == VG_OK && l.n == 6);
     CHECK(round_trip(label, a.p, a.n, &c, &rec, 60, stats));
     fprintf(stderr, "  %s: %zu bytes, record %zu: %s\n", label, a.n, rec.n, stats);
+    /* WINHELP 2 over the same file: made again too; each version refuses the other's record */
+    {
+        const vg_plugin *P1 = P, *P2 = vg_plugin_find("WINHELP", 2);
+        ptest_buf c2, rec2;
+        char st2[256] = "";
+        P = P2;
+        CHECK(P2 && round_trip(label, a.p, a.n, &c2, &rec2, 30, st2) && c2.n == c.n && memcmp(c2.p, c.p, c.n) == 0 && (break_block >= 0 || strstr(st2, ", 0 kept")));
+        ptest_mem cm, rm;
+        vg_reader cr = ptest_reader(&cm, c.p, c.n), rr = ptest_reader(&rm, rec.p, rec.n);
+        CHECK(do_size(&cr, &rr, err) == UINT64_MAX);   /* (version 1's record under version 2) */
+        P = P1;
+        vg_reader rr2 = ptest_reader(&rm, rec2.p, rec2.n);
+        CHECK(do_size(&cr, &rr2, err) == UINT64_MAX);
+        free(c2.p); free(rec2.p);
+    }
     member_is(&l, &c, "|Phrases", &pdec);
     if (break_block < 0) { member_is(&l, &c, "|TOPIC", &tdec); CHECK(strstr(stats, "made again") && strstr(stats, ", 0 kept")); }
     else { member_is(&l, &c, "|TOPIC", &f[2].data); }
@@ -236,6 +251,18 @@ static void case_v3(void)
     member_is(&l, &c, "|Phrases", &f[2].data);
     free_listing(&l);
     free(c.p); free(rec.p);
+    /* bytes past the size the header states (Claw's CLAW.HLP: 72): kept; a size past the file's end: refused */
+    {
+        ptest_buf x = { 0 };
+        wbytes(&x, a.p, a.n);
+        for (int i = 0; i < 72; ++i) w8(&x, (unsigned)(i * 13));
+        CHECK(round_trip("winhelp-longer", x.p, x.n, &c, &rec, 20, stats));
+        free(c.p); free(rec.p);
+        p32(x.p + 12, (uint32_t)x.n + 1);
+        CHECK(do_list(x.p, x.n, &l, err) == VG_ERR);
+        free_listing(&l);
+        free(x.p);
+    }
     /* two names of one file */
     {
         size_t *at;
@@ -296,17 +323,59 @@ static void case_one_block(void)
     free(a.p); free(tdec.p); free(pdec.p);
 }
 
+
+/* WINHELP 2: a |Phrases the Help compiler's own tree made (far and long repeats, where MSLZ_HELP's predictor differs) is
+ * made again with no fix and nothing kept */
+static void case_v2_tree(void)
+{
+    static unsigned char T[20000];
+    pc_data(4, T, sizeof T);
+    hfile f[2];
+    memset(f, 0, sizeof f);
+    f[0].name = "|SYSTEM"; f[0].data = sys_file(33, 4);
+    {
+        ptest_buf o = { 0 };
+        unsigned np = 40;
+        w16(&o, np); w16(&o, 0x0100); w32(&o, (uint32_t)sizeof T);
+        for (unsigned i = 0; i <= np; ++i) w16(&o, (unsigned)(2 * (np + 1) + i * (sizeof T / np)));
+        mslz *w = mslz_new();
+        unsigned char *s = malloc(sizeof T * 2);
+        size_t m = mslz_encode(w, MSLZ_HELP2, T, sizeof T, NULL, 0, s, sizeof T * 2);
+        size_t m1 = mslz_encode(w, MSLZ_HELP, T, sizeof T, NULL, 0, s + sizeof T, sizeof T);
+        CHECK(m != m1 || memcmp(s, s + sizeof T, m) != 0);   /* (the two trees differ on it) */
+        wbytes(&o, s, m);
+        free(s);
+        mslz_free(w);
+        f[1].name = "|Phrases"; f[1].data = o;
+    }
+    ptest_buf a = build(f, 2, 2, 1024, 0, NULL), c, rec;
+    char stats[256] = "";
+    const vg_plugin *P1 = P;
+    P = vg_plugin_find("WINHELP", 2);
+    CHECK(round_trip("winhelp2-tree", a.p, a.n, &c, &rec, 20, stats) && strstr(stats, "1 made again, 0 with fixes, 0 kept"));
+    if (!strstr(stats, "1 made again, 0 with fixes, 0 kept")) fprintf(stderr, "  winhelp2-tree: %s\n", stats);
+    P = P1;
+    free(c.p); free(rec.p);
+    for (int i = 0; i < 2; ++i) free(f[i].data.p);
+    free(a.p);
+}
+
 int main(int argc, char **argv)
 {
     P = vg_plugin_find("WINHELP", 1);
     CHECK(P != NULL);
     if (!P) return PTEST_DONE();
-    if (argc > 1) { for (int i = 1; i < argc; ++i) real_file(argv[i], NULL); return PTEST_DONE(); }
+    if (argc > 1) {
+        const vg_plugin *P2 = vg_plugin_find("WINHELP", 2);
+        for (int i = 1; i < argc; ++i) { P = P2; real_file(argv[i], NULL); }
+        return PTEST_DONE();
+    }
     fprintf(stderr, "WINHELP\n");
     case_v4(4096, 0, -1);
     case_v4(2048, 1, -1);
     case_v4(4096, 1, 2);
     case_v3();
     case_one_block();
+    case_v2_tree();
     return PTEST_DONE();
 }

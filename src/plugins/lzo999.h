@@ -41,6 +41,17 @@ typedef struct lzo999 lzo999;     /* a work area (about 2 MiB) */
 lzo999 *lzo999_new(void);
 void lzo999_free(lzo999 *w);
 
+/* VARIANTS (arc-codecs2-b, 12-22). A work area starts as LZO1X and LZO999_V9 (the predictor above: LZO 2's level 9).
+ * LZO999_V1997: LZO 1.0x's 999 as Interstate '76's ZFS files (1997) were packed with, in LZO1X or LZO1Y, found the same
+ * clean-room way (the streams' own choices; no LZO source): 1,024 candidates rather than 2,048, no shorter-code rule,
+ * and a 3-byte match whose code takes 3 bytes refused after a literal run of 4 or more. LZO1Y's codes: M2 holds 3 to 14
+ * bytes at most 1,024 back, the 3-byte M1 after a run reaches 1,025 to 2,048 back. I76's streams need 0.2% (LZO1X) and
+ * 0.55% (LZO1Y) of their bytes in corrections with it. 0, or -1 for a pairing not made (LZO1Y with V9). The variant is
+ * not in the corrections: the caller states it (its record layout). */
+enum { LZO999_1X = 0, LZO999_1Y = 1 };
+enum { LZO999_V9 = 0, LZO999_V1997 = 1 };
+int lzo999_variant(lzo999 *w, int fmt, int variant);
+
 /* The stream for dec[0, dn) steered by corrections corr[0, cn): into out (room: cap); its length, more than cap when it
  * does not fit, or SIZE_MAX when the corrections do not read or name a match that cannot be. */
 size_t lzo999_build(lzo999 *w, const unsigned char *dec, size_t dn, const unsigned char *corr, size_t cn,

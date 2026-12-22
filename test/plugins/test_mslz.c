@@ -130,7 +130,7 @@ static void case_roundtrips(void)
 static void case_known(void)
 {
     mslz *w = mslz_new();
-    unsigned char *d = malloc(60000), *s = malloc(80000);
+    unsigned char *d = malloc(60000), *s = malloc(80000), *o3 = malloc(80000);
     pc_data(4, d, 60000);
     size_t m1 = mslz_encode(w, MSLZ_SZDD, d, 60000, NULL, 0, s, 80000);
     uint64_t h1 = fnv(s, m1);
@@ -138,9 +138,18 @@ static void case_known(void)
     size_t m2 = mslz_encode(w, MSLZ_HELP, d, 50000, NULL, 0, s, 80000);
     uint64_t h2 = fnv(s, m2);
     CHECK(m1 == KA_SZ_N && h1 == KA_SZ_H && m2 == KA_HL_N && h2 == KA_HL_H);
+    /* MSLZ_HELP2: the Help compiler's tree (other matches than MSLZ_HELP's on data with long repeats and far twins) */
+    pc_data(4, d, 50000);
+    size_t m3 = mslz_encode(w, MSLZ_HELP2, d, 50000, NULL, 0, s, 80000), m4 = mslz_encode(w, MSLZ_HELP, d, 50000, NULL, 0, o3, 80000);
+    uint64_t h3 = fnv(s, m3);
+#define KA_H2_N 34396
+#define KA_H2_H 0x5fbcd9f083551427ull
+    CHECK(m3 == KA_H2_N && h3 == KA_H2_H && (m3 != m4 || memcmp(s, o3, m3)));
+    if (m3 != KA_H2_N || h3 != KA_H2_H) fprintf(stderr, "  HELP2 known answer: %zu 0x%016llxull\n", m3, (unsigned long long)h3);
+    { size_t dn3 = 0; unsigned char *chk = malloc(50000); CHECK(mslz_decode(MSLZ_HELP2, s, m3, chk, 50000) == m3 && !memcmp(chk, d, 50000)); (void)dn3; free(chk); }
     if (m1 != KA_SZ_N || h1 != KA_SZ_H || m2 != KA_HL_N || h2 != KA_HL_H)
         fprintf(stderr, "  known answers: %zu 0x%016llxull %zu 0x%016llxull\n", m1, (unsigned long long)h1, m2, (unsigned long long)h2);
-    free(d); free(s);
+    free(d); free(s); free(o3);
     mslz_free(w);
 }
 

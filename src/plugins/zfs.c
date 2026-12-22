@@ -19,8 +19,14 @@
  * VERSION 2 (arc-codecs2, 12-22; RECORD LAYOUT ZFS/2, trailer magic VGZFS002): version 1's, and an LZO1Y file is kind
  * LZO1YM (6: its record the LZ model's body, lzmodel.h's LZM_LZO1Y) when the model makes the stream and is smaller than
  * its ops, else kind LZO1Y as before. Version 1 reads only its own records, version 2 only its own.
+ *
+ * VERSION 3 (arc-codecs2-b, 12-22; RECORD LAYOUT ZFS/3, trailer magic VGZFS003): version 2's kinds, and kinds X97 (7)
+ * and Y97 (8): an LZO1X or LZO1Y file made again as LZO 1.0x's 999 made it in 1997 (lzo999.h: LZO999_V1997), its record
+ * the predictor's corrections (a fraction of a percent of the stream: I76's are 0.2% for LZO1X, 0.55% for LZO1Y). A file
+ * whose corrections are none it takes, or not smaller than its ops, falls back to version 2's kinds.
  */
 #include "lzmodel.h"
+#include "lzo999.h"
 #include "lztok.h"
 #include "segrec.h"
 #include "vgplugin.h"
@@ -28,7 +34,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-enum { K_LZO1X = SR_CODED, K_LZO1XM = SR_CODED + 1, K_LZO1Y = SR_CODED + 2, K_LZO1YM = SR_CODED + 3 };
+enum { K_LZO1X = SR_CODED, K_LZO1XM = SR_CODED + 1, K_LZO1Y = SR_CODED + 2, K_LZO1YM = SR_CODED + 3, K_X97 = SR_CODED + 4, K_Y97 = SR_CODED + 5 };
 #define ZFS_MAX_FILE (16u << 20)   /* a file's decoded size is 24 bits */
 
 static uint32_t rd32(const unsigned char *p) { return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24; }
@@ -170,6 +176,42 @@ static void g_free(void *state) { lzm_ctx_free(state); }
 static const sr_plugin SP = { "zfs", { 'V', 'G', 'Z', 'F', 'S', '0', '0', '1' }, 3, gen, g_new, g_free, g_check };
 static const sr_plugin SP2 = { "zfs", { 'V', 'G', 'Z', 'F', 'S', '0', '0', '2' }, 4, gen, g_new, g_free, g_check2 };
 
+/* version 3: the model's context and lzo999's work area */
+typedef struct z3 { lzm_ctx *x; lzo999 *w; } z3;
+
+static int g_check3(const sr_seg *s, char *err, size_t errlen)
+{
+    int ok = s->kind >= K_LZO1X && s->kind <= K_Y97 && s->arg == 0 && s->n <= 2u * ZFS_MAX_FILE && s->c_n <= ZFS_MAX_FILE && s->r_n <= SR_MAX_SEG;
+    if (!ok) sr_seterr(err, errlen, "zfs: a segment's sizes do not fit its kind");
+    return ok ? VG_OK : VG_ERR;
+}
+
+static int gen3(void *state, sr_src *src, uint64_t i, const sr_seg *s, const unsigned char *content, const unsigned char *rec,
+                unsigned char *out, char *err, size_t errlen)
+{
+    z3 *z = state;
+    if (s->kind < K_X97) return gen(z->x, src, i, s, content, rec, out, err, errlen);
+    int y = s->kind == K_Y97;
+    if (lzo999_variant(z->w, y ? LZO999_1Y : LZO999_1X, LZO999_V1997) ||
+        lzo999_build(z->w, content, (size_t)s->c_n, s->r_n ? rec : NULL, (size_t)s->r_n, out, (size_t)s->n) != s->n) {
+        sr_seterr(err, errlen, "zfs: an LZO1%c file is not made again by its corrections", y ? 'Y' : 'X'); return VG_ERR;
+    }
+    return VG_OK;
+}
+
+static void *g_new3(const unsigned char *head, size_t head_n, char *err, size_t errlen)
+{
+    (void)head; (void)head_n;
+    z3 *z = calloc(1, sizeof *z);
+    if (z) { z->x = lzm_ctx_new(); z->w = lzo999_new(); }
+    if (!z || !z->x || !z->w) { if (z) { lzm_ctx_free(z->x); lzo999_free(z->w); free(z); } sr_seterr(err, errlen, "zfs: out of memory"); return NULL; }
+    return z;
+}
+
+static void g_free3(void *state) { z3 *z = state; if (z) { lzm_ctx_free(z->x); lzo999_free(z->w); free(z); } }
+
+static const sr_plugin SP3 = { "zfs", { 'V', 'G', 'Z', 'F', 'S', '0', '0', '3' }, 6, gen3, g_new3, g_free3, g_check3 };
+
 /* ---- the calls ------------------------------------------------------------------------------------------------------- */
 
 static int zfs_recognise(const vg_reader *c)
@@ -206,11 +248,11 @@ static int raw_to(sr_build *b, const vg_reader *c, uint64_t *pos, uint64_t to, c
 
 static int zfs_decode_v(const sr_plugin *SPv, const vg_reader *c, vg_writer *content, vg_writer *record, char *err, size_t errlen)
 {
-    const int v2 = SPv == &SP2;
+    const int v3 = SPv == &SP3, v2 = SPv == &SP2 || v3;
     zarc a;
     if (zopen(&a, c, err, errlen) != VG_OK) return VG_ERR;
     int rc = VG_ERR;
-    uint64_t nsto = 0, nx = 0, nxm = 0, ny = 0, nym = 0, nkeep = 0, maxs = 1, maxd = 1;
+    uint64_t nsto = 0, nx = 0, nxm = 0, ny = 0, nym = 0, nx97 = 0, ny97 = 0, nkeep = 0, maxs = 1, maxd = 1;
     for (size_t i = 0; i < a.ne; ++i) {
         if (a.e[i].ss > maxs) maxs = a.e[i].ss;
         if (a.e[i].ds > maxd) maxd = a.e[i].ds;
@@ -243,11 +285,24 @@ static int zfs_decode_v(const sr_plugin *SPv, const vg_reader *c, vg_writer *con
             sr_seterr(err, errlen, "zfs: file %s does not decode to its %llu bytes %s", z->name, (unsigned long long)z->ds, e2); goto done;
         }
         int r = 0;
-        if (used == z->ss && (!y || v2)) {
+        if (v3 && used == z->ss) {   /* (1997's 999 and its corrections, when smaller than the ops) */
+            lzo999 *w9 = ((z3 *)sr_build_state(b))->w;
+            unsigned char *corr = NULL;
+            size_t cn = 0;
+            if (!lzo999_variant(w9, y ? LZO999_1Y : LZO999_1X, LZO999_V1997) && !lzo999_corrections(w9, src, (size_t)z->ss, dec, (size_t)z->ds, &corr, &cn) && cn < on) {
+                uint32_t k9 = y ? K_Y97 : K_X97;
+                r = sr_check(b, sr_build_count(b), k9, 0, src, z->ss, dec, z->ds, cn ? corr : NULL, cn, err, errlen);
+                if (r > 0 && sr_put(b, k9, 0, z->ss, dec, z->ds, cn ? corr : NULL, cn, err, errlen) != VG_OK) r = -1;
+                if (r > 0) { if (y) ++ny97; else ++nx97; }
+            }
+            free(corr);
+            if (r < 0) goto done;
+        }
+        if (!r && used == z->ss && (!y || v2)) {
             unsigned char *body = NULL;
             size_t nbody = 0;
             uint32_t km = y ? K_LZO1YM : K_LZO1XM;
-            int m = lzm_make(sr_build_state(b), y ? LZM_LZO1Y : LZM_LZO1X, ops, on, dec, 0, z->ds, y ? &memy : &mem, &body, &nbody, e2, sizeof e2);
+            int m = lzm_make(v3 ? ((z3 *)sr_build_state(b))->x : sr_build_state(b), y ? LZM_LZO1Y : LZM_LZO1X, ops, on, dec, 0, z->ds, y ? &memy : &mem, &body, &nbody, e2, sizeof e2);
             if (m < 0) { sr_seterr(err, errlen, "zfs: out of memory"); goto done; }
             if (m && nbody < on) {
                 r = sr_check(b, sr_build_count(b), km, 0, src, z->ss, dec, z->ds, body, nbody, err, errlen);
@@ -273,9 +328,14 @@ static int zfs_decode_v(const sr_plugin *SPv, const vg_reader *c, vg_writer *con
     if (raw_to(b, c, &pos, c->size, err, errlen) != VG_OK) goto done;
     rc = sr_finish(b, c->size, err, errlen);
     if (rc == VG_OK)
-        sr_seterr(err, errlen, "zfs: %llu stored files, %llu LZO1X by the model, %llu LZO1X by ops, %llu LZO1Y by the model, %llu LZO1Y by ops, %llu kept",
-                  (unsigned long long)nsto, (unsigned long long)nxm, (unsigned long long)nx, (unsigned long long)nym, (unsigned long long)ny,
-                  (unsigned long long)nkeep);
+    {
+        if (v3) sr_seterr(err, errlen, "zfs: %llu stored files, %llu LZO1X by 1997's 999, %llu by the model, %llu by ops, %llu LZO1Y by 1997's 999, %llu by the model, %llu by ops, %llu kept",
+                          (unsigned long long)nsto, (unsigned long long)nx97, (unsigned long long)nxm, (unsigned long long)nx, (unsigned long long)ny97,
+                          (unsigned long long)nym, (unsigned long long)ny, (unsigned long long)nkeep);
+        else sr_seterr(err, errlen, "zfs: %llu stored files, %llu LZO1X by the model, %llu LZO1X by ops, %llu LZO1Y by the model, %llu LZO1Y by ops, %llu kept",
+                       (unsigned long long)nsto, (unsigned long long)nxm, (unsigned long long)nx, (unsigned long long)nym, (unsigned long long)ny,
+                       (unsigned long long)nkeep);
+    }
 done:
     sr_build_free(b);
     free(src); free(dec); free(ops);
@@ -284,6 +344,9 @@ done:
 }
 
 static int zfs_decode(const vg_reader *c, vg_writer *content, vg_writer *record, char *err, size_t errlen) { return zfs_decode_v(&SP, c, content, record, err, errlen); }
+static int zfs3_decode(const vg_reader *c, vg_writer *content, vg_writer *record, char *err, size_t errlen) { return zfs_decode_v(&SP3, c, content, record, err, errlen); }
+static uint64_t zfs3_encoded_size(const vg_reader *content, const vg_reader *record, char *err, size_t errlen) { return sr_encoded_size(&SP3, content, record, err, errlen); }
+static void *zfs3_encoder_open(const vg_reader *content, const vg_reader *record, char *err, size_t errlen) { return sr_enc_open(&SP3, content, record, err, errlen); }
 static int zfs2_decode(const vg_reader *c, vg_writer *content, vg_writer *record, char *err, size_t errlen) { return zfs_decode_v(&SP2, c, content, record, err, errlen); }
 static uint64_t zfs2_encoded_size(const vg_reader *content, const vg_reader *record, char *err, size_t errlen) { return sr_encoded_size(&SP2, content, record, err, errlen); }
 static void *zfs2_encoder_open(const vg_reader *content, const vg_reader *record, char *err, size_t errlen) { return sr_enc_open(&SP2, content, record, err, errlen); }
@@ -305,5 +368,13 @@ const vg_plugin vg_plugin_zfs2 = {
     VG_PLUGIN_ABI, "ZFS", 2,
     "Interstate '76 .zfs archive (\"ZFSF\"): stored files, LZO1X and LZO1Y files by the LZ model or their ops; record ZFS/2",
     zfs_recognise, zfs_list, zfs2_decode, zfs2_encoded_size, zfs2_encoder_open, zfs_encode, zfs_encoder_close,
+    0, NULL, NULL, NULL, NULL   /* no side inputs */
+};
+
+/* ---- arc-codecs2-b (12-22): ZFS 3, LZO 1.0x's 999 made again from its corrections ---- */
+const vg_plugin vg_plugin_zfs3 = {
+    VG_PLUGIN_ABI, "ZFS", 3,
+    "Interstate '76 .zfs archive (\"ZFSF\"): stored files, LZO1X and LZO1Y files as 1997's lzo 999 made them (corrections), else the LZ model or their ops; record ZFS/3",
+    zfs_recognise, zfs_list, zfs3_decode, zfs3_encoded_size, zfs3_encoder_open, zfs_encode, zfs_encoder_close,
     0, NULL, NULL, NULL, NULL   /* no side inputs */
 };
