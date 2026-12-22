@@ -43,6 +43,7 @@
 #include "sha256.h"
 #include "idea.h"   // (MOLEBOX: test packages encrypted as MoleBox does)
 #include "md5.h"
+#include "nnlzw.h"  // (arc-small3: NINJADAT entries)
 #include "gcjunk.h"   // (arc-leftovers: GCM 2's test disc padded as Nintendo pads)
 #include <nlohmann/json.hpp>
 #include "lz4family.h"
@@ -15012,5 +15013,125 @@ TEST(arc_installers2b_through_the_host) {
         NxCoded X = NxRound("WISE", 2, F);
         const plugins::Member *M = NxFind(X.Ms, "0001.bin");
         CHECK(X.Ok && M && M->size == T.size() && std::memcmp(X.C.data() + M->extents[0].at, T.data(), T.size()) == 0);
+    }
+}
+
+
+// ==========================================================================
+// arc-small3 (12-22): SOVL, ZIPLOC and NINJADAT made again through the host; PSTRP, BLOXXBIN and XZWRAP listed through it
+// (their own tests: test/plugins/test_zwrap.c, test_smallarc3.c, test_ninjadat.c). XZWRAP's member is decoded by XZ.
+// ==========================================================================
+TEST(arc_small3_formats_through_the_host) {
+    std::string Text;
+    for (int I = 0; Text.size() < 20000; ++I) Text += "KernelCode SfDrv01Sys DAPI203.EXE NINJAWALK " + std::to_string(I % 37) + "\n";
+    const std::vector<uint8_t> T(Text.begin(), Text.end());
+    auto U16 = [](std::vector<uint8_t> &B, uint32_t V) { B.push_back(uint8_t(V)); B.push_back(uint8_t(V >> 8)); };
+    auto U32 = [](std::vector<uint8_t> &B, uint32_t V) { for (int I = 0; I < 4; ++I) B.push_back(uint8_t(V >> (8 * I))); };
+    auto B32 = [](std::vector<uint8_t> &B, uint32_t V) { for (int I = 3; I >= 0; --I) B.push_back(uint8_t(V >> (8 * I))); };
+    auto Def = [](const uint8_t *D, size_t N, int Bits) {
+        z_stream Z{};
+        deflateInit2(&Z, 9, Z_DEFLATED, Bits, 8, Z_DEFAULT_STRATEGY);
+        std::vector<uint8_t> O(deflateBound(&Z, uLong(N)) + 16);
+        Z.next_in = const_cast<uint8_t *>(D); Z.avail_in = uInt(N); Z.next_out = O.data(); Z.avail_out = uInt(O.size());
+        deflate(&Z, Z_FINISH);
+        O.resize(O.size() - Z.avail_out);
+        deflateEnd(&Z);
+        return O;
+    };
+    auto Listed = [](const char *Name, const std::vector<uint8_t> &F, const std::string &Path, size_t At, size_t N) {
+        const vg_plugin *P = plugins::Find(Name, 1);
+        CHECK(P != nullptr);
+        if (!P) return;
+        MemByteSource Src(F);
+        std::vector<plugins::Member> Ms; std::string Err;
+        CHECK(plugins::List(*P, Src, Ms, Err));
+        const plugins::Member *M = NxFind(Ms, Path);
+        CHECK(M && M->where == VG_IN_CONTAINER && M->size == N && M->extents.size() == 1 && M->extents[0].at == At);
+    };
+    // ---- SOVL: a program, one x64 resource, the directory, the trailer
+    {
+        std::vector<uint8_t> A = { 'M', 'Z' };
+        A.resize(1000, 0x11);
+        const size_t Ovl = A.size();
+        auto Z = Def(T.data(), T.size(), 15);
+        A.insert(A.end(), Z.begin(), Z.end());
+        std::vector<uint8_t> D;
+        U32(D, 1); U32(D, 12); U32(D, 24);                       // one name (at 12), its node (at 24)
+        U16(D, 4); for (char C : std::string("Code")) U16(D, uint8_t(C)); U16(D, 0);   // (12: the name; to 24)
+        U32(D, 1); U32(D, 9); U32(D, 36);                        // the node: key 9 (x64), its leaf at 36
+        U32(D, 1); U32(D, 0x7FFFFFFF); U32(D, 0); U32(D, uint32_t(T.size())); U32(D, uint32_t(Z.size()));
+        auto DZ = Def(D.data(), D.size(), 15);
+        A.insert(A.end(), DZ.begin(), DZ.end());
+        U32(A, uint32_t(A.size() + 20 - Ovl)); U32(A, uint32_t(DZ.size())); U32(A, uint32_t(D.size())); U32(A, 1);
+        for (char C : std::string("SOVL")) A.push_back(uint8_t(C));
+        NxCoded X = NxRound("SOVL", 1, A);
+        const plugins::Member *M = NxFind(X.Ms, "x64/Code"), *S = NxFind(X.Ms, "stub.exe");
+        CHECK(X.Ok && M && M->size == T.size() && std::memcmp(X.C.data() + M->extents[0].at, T.data(), T.size()) == 0);
+        CHECK(S && S->size == Ovl);
+    }
+    // ---- ZIPLOC: "CP2" and 5 bytes, one deflated entry, no central directory
+    {
+        std::vector<uint8_t> A = { 'C', 'P', '2', 0xCA, 0x9F, 0x06, 0x00, 0x01 };
+        auto Z = Def(T.data(), 9000, -15);
+        U32(A, 0x04034B50); U16(A, 20); U16(A, 2); U16(A, 8); U16(A, 0); U16(A, 0);
+        U32(A, uint32_t(crc32(0, T.data(), 9000))); U32(A, uint32_t(Z.size())); U32(A, 9000); U16(A, 10); U16(A, 0);
+        for (char C : std::string("DWANGO.DOC")) A.push_back(uint8_t(C));
+        A.insert(A.end(), Z.begin(), Z.end());
+        NxCoded X = NxRound("ZIPLOC", 1, A);
+        const plugins::Member *M = NxFind(X.Ms, "DWANGO.DOC");
+        CHECK(X.Ok && M && M->size == 9000 && std::memcmp(X.C.data() + M->extents[0].at, T.data(), 9000) == 0);
+    }
+    // ---- NINJADAT: two entries, their data made by the NNLZW codec
+    {
+        std::vector<uint8_t> A;
+        for (int K = 0; K < 2; ++K) {
+            std::vector<uint8_t> S(8000);
+            const size_t L = nnlzw_encode(T.data() + 100 * K, 3000, S.data(), S.size());
+            CHECK(L != SIZE_MAX);
+            A.push_back(K ? 0x81 : 0x86); A.push_back(0); U16(A, uint32_t(L));
+            std::string N = K ? "NINJAWALK12" : "Palette1"; N.resize(13, '\0');
+            A.insert(A.end(), N.begin(), N.end());
+            A.resize(A.size() + 18, 0xEA);
+            U16(A, 3000);
+            A.insert(A.end(), S.begin(), S.begin() + L);
+        }
+        NxCoded X = NxRound("NINJADAT", 1, A);
+        const plugins::Member *M = NxFind(X.Ms, "NINJAWALK12.81");
+        CHECK(X.Ok && M && M->size == 3000 && std::memcmp(X.C.data() + M->extents[0].at, T.data() + 100, 3000) == 0);
+    }
+    // ---- PSTRP: version 1, two files
+    {
+        std::vector<uint8_t> A = { 0xDC, 0xA2, 0x4D, 0x00 };
+        B32(A, 1); B32(A, 0); B32(A, 3216); B32(A, 2); B32(A, 64); B32(A, 0);
+        A.resize(64, 0);
+        for (int K = 0; K < 2; ++K) {
+            std::string N = K ? "ICON0.PNG" : "TROP.SFM"; N.resize(32, '\0');
+            A.insert(A.end(), N.begin(), N.end());
+            B32(A, 0); B32(A, K ? 3200 : 192); B32(A, 0); B32(A, K ? 16 : 3000); B32(A, K ? 0 : 1);
+            A.resize(A.size() + 12, 0);
+        }
+        A.insert(A.end(), T.begin(), T.begin() + 3000);
+        A.resize(3200, 0);
+        A.insert(A.end(), T.begin() + 5, T.begin() + 21);
+        Listed("PSTRP", A, "ICON0.PNG", 3200, 16);
+    }
+    // ---- BLOXXBIN: two files
+    {
+        std::vector<uint8_t> A;
+        B32(A, 16 + 500 + 700); B32(A, 2); B32(A, 16); B32(A, 516);
+        A.insert(A.end(), T.begin(), T.begin() + 1200);
+        Listed("BLOXXBIN", A, "001.bin", 516, 700);
+    }
+    // ---- XZWRAP: OpenTTD's head, then an .xz stream (liblzma's); XZ decodes the member
+    {
+        std::vector<uint8_t> A = { 'O', 'T', 'T', 'X', 0x01, 0x5C, 0, 0 };
+        std::vector<uint8_t> Xz(T.size() + 1024);
+        size_t Pos = 0;
+        CHECK(lzma_easy_buffer_encode(6, LZMA_CHECK_CRC32, nullptr, T.data(), T.size(), Xz.data(), &Pos, Xz.size()) == LZMA_OK);
+        A.insert(A.end(), Xz.begin(), Xz.begin() + Pos);
+        Listed("XZWRAP", A, "data.xz", 8, Pos);
+        Xz.resize(Pos);
+        NxCoded X = NxRound("XZ", 1, Xz);
+        CHECK(X.Ok && X.C == T);
     }
 }
