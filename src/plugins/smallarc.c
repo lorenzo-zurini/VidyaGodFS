@@ -144,6 +144,12 @@
  *   flags, their CRC-32 right), the file's last 12 bytes the stream's footer (its CRC-32 right, the same flags, "YZ"),
  *   and the index the footer sizes starting with 00 after the header. (An .xz file from its first byte is XZ's.)
  *
+ * AOECPN: an Age of Empires II campaign (.cpn; .cpx for The Conquerors and the Forgotten Empires mod): "1.00", the
+ *   campaign's name (256 bytes), the scenario count N (32-bit), then N entries of 520 bytes (the scenario's size and
+ *   offset, its name in 255 bytes, its file name in 257), then the scenarios (.scn, .scx: ZLIBWRAP decodes them). Members:
+ *   the file names. Recognised: "1.00", 1 to 4096 scenarios, every file name 1 to 256 bytes, every scenario after the
+ *   table and inside the file.
+ *
  * Hostile input: every count, offset and size is checked against the file before anything is read past it; at most
  * VG_MAX_MEMBERS files, names of at most 4096 bytes, tables and trees of at most 64 MiB.
  */
@@ -1141,3 +1147,30 @@ static int xzwrap_walk(const vg_reader *c, ents *l)
 
 LISTED(xzwrap, "XZWRAP", "xzwrap", "a head, then an .xz stream to the end (OpenTTD's \"OTTX\" files)", xzwrap_walk,
        "a head of up to 4095 bytes, then one .xz stream to the end (OpenTTD's \"OTTX\" saves and title game): the stream as data.xz")
+
+/* ---- AOECPN ------------------------------------------------------------------------------------------------------- */
+
+static int aoecpn_walk(const vg_reader *c, ents *l)
+{
+    unsigned char h[264];
+    if (c->size < 264 || c->read(c->ctx, 0, h, 264) != VG_OK || memcmp(h, "1.00", 4) != 0) return 0;
+    const uint64_t n = le32(h + 260);
+    if (n == 0 || n > 4096 || 264 + 520 * n > c->size) return 0;
+    unsigned char *t = grab(c, 264, 520 * n);
+    if (!t) return 0;
+    const uint64_t end = 264 + 520 * n;
+    int ok = 1;
+    for (uint64_t i = 0; i < n && ok; ++i) {
+        const unsigned char *e = t + 520 * i;
+        const uint64_t sz = le32(e), at = le32(e + 4);
+        size_t k = 0;
+        while (k < 257 && e[263 + k]) ++k;   /* the file name (the scenario's name before it stays in the container) */
+        if (k == 0 || k == 257 || at < end || at > c->size || sz > c->size - at) { ok = 0; break; }
+        if (ents_add(l, e + 263, k, at, sz)) ok = 0;
+    }
+    free(t);
+    return ok;
+}
+
+LISTED(aoecpn, "AOECPN", "aoecpn", "an Age of Empires II campaign (\"1.00\", a name, a count, 520-byte entries of size, offset and names)", aoecpn_walk,
+       "Age of Empires II campaign (.cpn, .cpx: \"1.00\"): its scenarios (.scn, .scx)")

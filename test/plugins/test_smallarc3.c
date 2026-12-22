@@ -1,5 +1,5 @@
 /* test_smallarc3.c - the arc-small3 listed-only plugins of src/plugins/smallarc.c: PSTRP (versions 1 and 3), BLOXXBIN, XZWRAP
- * (its member decoded by XZ). Synthetic
+ * (its member decoded by XZ), AOECPN. Synthetic
  * files of each: members at their ranges (names, sizes, bytes), and what each must refuse (a stated size not the file's,
  * another version, entries of another size, overlapping files, a file inside the table, a name without its NULs, damage
  * anywhere: list refuses or lists ranges inside the file, never crashes). Then real files given on the command line,
@@ -264,6 +264,49 @@ static void case_xzwrap(void)
     free(a.p); free(x.p); free(f.p);
 }
 
+/* ---- AOECPN ------------------------------------------------------------------------------------------------------- */
+
+static void case_aoecpn(void)
+{
+    P = vg_plugin_find("AOECPN", 1);
+    CHECK(P && !P->decode && P->nsides == 0);
+    static const char *const fn[3] = { "September 408.scx", "Legionnaires.scx", "Rome.scx" };
+    const size_t sz[3] = { 5000, 3000, 7001 };
+    ptest_buf a = { 0 };
+    wbytes(&a, "1.00", 4);
+    char nm[256] = "AoFE - Alaric";
+    wbytes(&a, nm, 256); w32(&a, 3);
+    uint32_t at = 264 + 3 * 520;
+    for (int i = 0; i < 3; ++i) {
+        char n1[255] = { 0 }, n2[257] = { 0 };
+        memcpy(n1, fn[i], strlen(fn[i]) - 4);
+        memcpy(n2, fn[i], strlen(fn[i]));
+        w32(&a, (uint32_t)sz[i]); w32(&a, at); wbytes(&a, n1, 255); wbytes(&a, n2, 257);
+        at += (uint32_t)sz[i];
+    }
+    for (int i = 0; i < 3; ++i) wbytes(&a, D + 100 * i, sz[i]);
+    listed("cpx", &a, 3);
+    at_range(&a, "Rome.scx", D + 200, 7001);
+    at_range(&a, "September 408.scx", D, 5000);
+    damage("cpx", &a, 300);
+    a.p[3] = '1';                                     /* (another version) */
+    CHECK(refused(&a));
+    a.p[3] = '0';
+    p32(a.p + 260, 0);                                /* (no scenarios) */
+    CHECK(refused(&a));
+    p32(a.p + 260, 3);
+    unsigned char *e2 = a.p + 264 + 2 * 520;
+    p32(e2 + 4, 264 + 520);                           /* (a scenario inside the table) */
+    CHECK(refused(&a));
+    p32(e2 + 4, (uint32_t)(a.n - 7001));
+    p32(e2, 7002);                                    /* (a scenario past the end) */
+    CHECK(refused(&a));
+    p32(e2, 7001);
+    memset(e2 + 263, 'x', 257);                       /* (a file name without its NUL) */
+    CHECK(refused(&a));
+    free(a.p);
+}
+
 /* ---- real files: read through a FILE, never whole ------------------------------------------------------------------ */
 
 typedef struct fsrc { FILE *f; } fsrc;
@@ -288,7 +331,8 @@ int main(int argc, char **argv)
     fprintf(stderr, "PSTRP\n"); case_pstrp();
     fprintf(stderr, "BLOXXBIN\n"); case_bloxxbin();
     fprintf(stderr, "XZWRAP\n"); case_xzwrap();
-    static const char *const names[] = { "PSTRP", "BLOXXBIN", "XZWRAP" };
+    fprintf(stderr, "AOECPN\n"); case_aoecpn();
+    static const char *const names[] = { "PSTRP", "BLOXXBIN", "XZWRAP", "AOECPN" };
     const size_t nn = sizeof names / sizeof names[0];
     for (int i = 1; i < argc; ++i) {
         fsrc fs = { fopen(argv[i], "rb") };

@@ -342,6 +342,7 @@ extern const vg_plugin vg_plugin_xzwrap;
 extern const vg_plugin vg_plugin_ziploc;
 extern const vg_plugin vg_plugin_ninjadat;
 extern const vg_plugin vg_plugin_rzip;
+extern const vg_plugin vg_plugin_aoecpn;
 /* (end arc-small3) */
 /* (end archives-1221) */
 const vg_plugin *const vg_plugins[] = {
@@ -678,6 +679,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_ziploc,
     &vg_plugin_ninjadat,
     &vg_plugin_rzip,
+    &vg_plugin_aoecpn,
     /* (end arc-small3) */
     /* (end archives-1221) */
     NULL
