@@ -22,7 +22,7 @@
  * (S), not a kind. S = 0 is version 1's kind 0 (the two counts follow at once); S >= 1 is followed by a 32-bit word
  * (4 for one source, 32 in the cache below: not interpreted, kept in the record), FF FF 00, S sources (a path string
  * and its time each), and then the two counts (equal), FF FF 00 and the entries as above. Version 1's kind 1 is S = 1
- * with counts 1 and 1. The one archive version 1 refuses is Rise of Legends' eye candy cache in Disk4C~1.cab
+ * with counts 1 and 1. One archive version 1 refuses is Rise of Legends' eye candy cache in Disk4C~1.cab
  * (_0E0598E095144F8B916E5AB42AA3DA96, 4,421,917 bytes): S = 21 source XML files (.\art\terrain\tilesets\tilesets.xml,
  * .\data\eyecandy\*.xml, .\audio\audio.xml, ... with their 2006 times), then 14 objects of type
  * "game_eye_candy_dish" (default, desert, dark_glass, ..., "E3 demo"), each one zlib stream (level 6) of 2,651,522

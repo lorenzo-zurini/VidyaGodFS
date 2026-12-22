@@ -16764,3 +16764,89 @@ TEST(arc_refusals2_cab_set_joined_through_the_host) {
         CHECK(W && W->size == 1200 && W->extents[0].at == First + 1000);
     }
 }
+
+// ==========================================================================
+// arc-audit (12-22): the plain audit's plugins through the host (their own tests: test/plugins/test_rolbig.c,
+// test_sap.c, test_peovl.c, test_zstwrap.c). ROLBIG 2: a Rise of Legends .big whose head lists two source files (version
+// 1 refuses it) made again bit for bit by CodedSource from content + record. SAP 1: a Resident Evil 2 sound archive (an
+// 8-byte head, then two RIFF WAVE files) listed. PEOVL 3: a program with a cabinet appended after its sections listed as
+// archive.cab and stub.exe. ZSTWRAP 1: a 32-byte "AUPC" head and a zstd frame listed as data.zst.
+// ==========================================================================
+TEST(arc_audit_plain_audit_plugins_through_the_host) {
+    auto U16 = [](std::vector<uint8_t> &B, uint32_t V) { B.push_back(uint8_t(V)); B.push_back(uint8_t(V >> 8)); };
+    auto U32 = [&](std::vector<uint8_t> &B, uint32_t V) { U16(B, V & 0xFFFF); U16(B, V >> 16); };
+    auto Str = [&](std::vector<uint8_t> &B, const std::string &S) { U32(B, uint32_t(S.size())); for (char C : S) U16(B, uint8_t(C)); };
+    std::string Err;
+    // ROLBIG 2: 11, 1, "WAR-BUILDER", 2 sources (4, FF FF 00, path and time each), counts 1 and 1, FF FF 00, one entry
+    std::string Obj;
+    while (Obj.size() < 20000) Obj += "<sound name=\"ambient\" volume=\"0.8\"/>\n";
+    uLongf Zn = compressBound(uLong(Obj.size())); std::vector<uint8_t> Z(Zn);
+    compress2(Z.data(), &Zn, reinterpret_cast<const Bytef *>(Obj.data()), uLong(Obj.size()), 6);
+    Z.resize(Zn);
+    auto Big = [&](size_t DataAt) {
+        std::vector<uint8_t> B;
+        U32(B, 11); B.push_back(1); Str(B, "WAR-BUILDER");
+        U32(B, 2); U32(B, 4); B.insert(B.end(), { 0xFF, 0xFF, 0 });
+        Str(B, ".\\audio\\audio.xml"); U32(B, 0x443b01b5); Str(B, ".\\audio\\audio_tracks.xml"); U32(B, 0x443b01b6);
+        U32(B, 1); U32(B, 1); B.insert(B.end(), { 0xFF, 0xFF, 0 });
+        Str(B, "GameSounds"); U32(B, 0); U32(B, 0); U32(B, uint32_t(DataAt)); U32(B, uint32_t(Obj.size())); U32(B, 0); U32(B, 0xFFFFFFFFu);
+        Str(B, "GameSounds"); B.push_back(4); B.push_back(1);
+        return B;
+    };
+    std::vector<uint8_t> Rb = Big(0);
+    Rb = Big(Rb.size());
+    U32(Rb, uint32_t(Z.size())); Rb.insert(Rb.end(), Z.begin(), Z.end());
+    NxCoded X = NxRound("ROLBIG", 2, Rb);
+    CHECK(X.Ok && X.Ms.size() == 1 && NxFind(X.Ms, "GameSounds") && NxFind(X.Ms, "GameSounds")->size == Obj.size());
+    const vg_plugin *R1 = plugins::Find("ROLBIG", 1);
+    vg_reader Rr = PcReader(Rb);
+    CHECK(R1 && R1->recognise(&Rr) == 0);
+    // SAP 1
+    std::vector<uint8_t> S = { 1, 0, 0, 0, 0x1c, 0, 0, 0 };
+    for (uint32_t N : { 100u, 37u }) { S.insert(S.end(), { 'R', 'I', 'F', 'F' }); U32(S, 4 + N); S.insert(S.end(), { 'W', 'A', 'V', 'E' }); for (uint32_t K = 0; K < N; ++K) S.push_back(uint8_t(K)); }
+    const vg_plugin *Sp = plugins::Find("SAP", 1);
+    CHECK(Sp != nullptr);
+    if (Sp) {
+        MemByteSource Ss(S); std::vector<plugins::Member> Ms;
+        CHECK(plugins::List(*Sp, Ss, Ms, Err) && Ms.size() == 2);
+        const plugins::Member *A = NxFind(Ms, "0000.wav"), *B = NxFind(Ms, "0001.wav");
+        CHECK(A && A->where == VG_IN_CONTAINER && A->size == 112 && A->extents.size() == 1 && A->extents[0].at == 8);
+        CHECK(B && B->size == 49 && B->extents[0].at == 120);
+    }
+    // PEOVL 3: a PE32 with one 512-byte section, then a cabinet header (format 1.3) of 600 bytes
+    std::vector<uint8_t> Pe(1024, 0);
+    Pe[0] = 'M'; Pe[1] = 'Z'; Pe[60] = 64;
+    std::memcpy(Pe.data() + 64, "PE\0\0", 4);
+    Pe[68] = 0x4c; Pe[69] = 0x01; Pe[70] = 1; Pe[84] = 224; Pe[88] = 0x0b; Pe[89] = 0x01;
+    const size_t St = 88 + 224;
+    std::memcpy(Pe.data() + St, ".text", 5);
+    Pe[St + 16 + 1] = 2; Pe[St + 20 + 1] = 2;   // (SizeOfRawData 512, PointerToRawData 512)
+    std::vector<uint8_t> Cab = { 'M', 'S', 'C', 'F', 0, 0, 0, 0 };
+    U32(Cab, 600); U32(Cab, 0); U32(Cab, 44); U32(Cab, 0); Cab.push_back(3); Cab.push_back(1);
+    while (Cab.size() < 600) Cab.push_back(uint8_t(Cab.size() * 7));
+    Pe.insert(Pe.end(), Cab.begin(), Cab.end());
+    const vg_plugin *P3 = plugins::Find("PEOVL", 3), *P2 = plugins::Find("PEOVL", 2);
+    CHECK(P3 != nullptr && P2 != nullptr);
+    if (P3 && P2) {
+        vg_reader Pr = PcReader(Pe);
+        CHECK(P2->recognise(&Pr) == 0 && P3->recognise(&Pr) == 1);
+        MemByteSource Ps(Pe); std::vector<plugins::Member> Ms;
+        CHECK(plugins::List(*P3, Ps, Ms, Err) && Ms.size() == 2);
+        const plugins::Member *A = NxFind(Ms, "archive.cab"), *B = NxFind(Ms, "stub.exe");
+        CHECK(A && A->size == 600 && A->extents.size() == 1 && A->extents[0].at == 1024 && B && B->size == 1024);
+    }
+    // ZSTWRAP 1: "AUPC" + 28 bytes, then a zstd frame (single segment, one raw last block of 40 bytes)
+    std::vector<uint8_t> W = { 'A', 'U', 'P', 'C', 2, 0, 0, 0 };
+    W.resize(32, 0);
+    W.insert(W.end(), { 0x28, 0xB5, 0x2F, 0xFD, 0x20, 40 });
+    const uint32_t Bh = (40u << 3) | 1u;
+    W.push_back(uint8_t(Bh)); W.push_back(uint8_t(Bh >> 8)); W.push_back(uint8_t(Bh >> 16));
+    for (int K = 0; K < 40; ++K) W.push_back(uint8_t('a' + K % 26));
+    const vg_plugin *Zp = plugins::Find("ZSTWRAP", 1);
+    CHECK(Zp != nullptr);
+    if (Zp) {
+        MemByteSource Zs(W); std::vector<plugins::Member> Ms;
+        CHECK(plugins::List(*Zp, Zs, Ms, Err) && Ms.size() == 1 && Ms[0].path == "data.zst" && Ms[0].extents.size() == 1
+              && Ms[0].extents[0].at == 32 && Ms[0].size == W.size() - 32);
+    }
+}
