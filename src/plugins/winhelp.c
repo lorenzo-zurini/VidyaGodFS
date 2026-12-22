@@ -443,7 +443,7 @@ static int winhelp_decode(const vg_reader *c, vg_writer *content, vg_writer *rec
     wparse P;
     if (parse(c, &P, err, errlen) != VG_OK) return VG_ERR;
     int rc = VG_ERR;
-    uint64_t made = 0, fixed = 0, kept = 0;
+    uint64_t made = 0, fixed = 0, kept = 0, fixbytes = 0;
     unsigned char *src = NULL, *dec = NULL;
     sr_build *b = sr_build_new(&SP, content, record, NULL, 0, err, errlen);
     if (!b) goto done;
@@ -475,7 +475,7 @@ static int winhelp_decode(const vg_reader *c, vg_writer *content, vg_writer *rec
         }
         if (r) {
             if (sr_put(b, K_HELP, p->arg, p->n, dec, p->dn, none ? NULL : fix, none ? 0 : nfix, err, errlen) != VG_OK) { free(fix); goto done; }
-            if (none) ++made; else ++fixed;
+            if (none) ++made; else { ++fixed; fixbytes += nfix; }
         } else {
             if (sr_keep(b, src, p->n, dec, p->dn, err, errlen) != VG_OK) { free(fix); goto done; }
             ++kept;
@@ -484,8 +484,8 @@ static int winhelp_decode(const vg_reader *c, vg_writer *content, vg_writer *rec
     }
     rc = sr_finish(b, c->size, err, errlen);
     if (rc == VG_OK)
-        sr_seterr(err, errlen, "winhelp: %zu files; LZ77 streams: %llu made again, %llu with fixes, %llu kept", P.nf,
-                  (unsigned long long)made, (unsigned long long)fixed, (unsigned long long)kept);
+        sr_seterr(err, errlen, "winhelp: %zu files; LZ77 streams: %llu made again, %llu with fixes, %llu kept; fixes %llu bytes", P.nf,
+                  (unsigned long long)made, (unsigned long long)fixed, (unsigned long long)kept, (unsigned long long)fixbytes);
 done:
     free(src); free(dec);
     sr_build_free(b);
