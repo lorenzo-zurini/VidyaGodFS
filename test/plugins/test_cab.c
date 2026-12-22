@@ -450,7 +450,13 @@ static int against_cabextract(const uint8_t *cab, size_t n, const rt *R, const c
         char p[8500]; snprintf(p, sizeof p, "%s/%s", d, m->path);
         size_t fn = 0;
         unsigned char *x = ptest_slurp(p, &fn);
-        if (!x) { if (m->size) { fprintf(stderr, "  cabextract made no %s\n", m->path); ok = 0; } continue; }
+        if (!x) {
+            /* (version 7's "~2": a second file of one path, which cabextract writes over the first) */
+            const char *t = strrchr(m->path, '~');
+            int dup = t && t[1] && strspn(t + 1, "0123456789") == strlen(t + 1);
+            if (m->size && !dup) { fprintf(stderr, "  cabextract made no %s\n", m->path); ok = 0; }
+            continue;
+        }
         seen++;
         if (fn != m->size || (m->size && (m->at + m->size > R->c.n || memcmp(x, R->c.p + m->at, fn)))) { fprintf(stderr, "  %s: %s differs from cabextract's\n", label, m->path); ok = 0; }
         free(x);
@@ -807,16 +813,37 @@ static void test_lead(uint8_t *text, uint32_t n1)
     CHECK(member_is(&R7, "install.exe", text + 2200, 300) && member_is(&R7, "Disk1/x.res.dll", text + 2500, 200));
     CHECK(R6.r.n == R7.r.n && !memcmp(R6.r.p, R7.r.p, R6.r.n) && R6.c.n == R7.c.n && !memcmp(R6.c.p, R7.c.p, R6.c.n));
     rt_free(&R6); rt_free(&R7); free(cab);
-    /* two backslashes: still an empty part; "\\a" beside "a": two files of one name; a lone backslash: empty */
-    /* ".\\a.txt" beside "a.txt": two files; ".\\.": nothing but "." parts; "d\\.\\\\a.txt": an empty part still */
-    static const char *bad[6][2] = { { "\\\\a.txt", "b.txt" }, { "\\a.txt", "a.txt" }, { "\\", "b.txt" },
-                                     { ".\\a.txt", "a.txt" }, { ".\\.", "b.txt" }, { "d\\.\\\\a.txt", "b.txt" } };
-    static const char *why[6] = { "empty part", "two files", "empty part", "two files", "part only", "empty part" };
-    for (int k = 0; k < 6; k++) {
+    /* "\\\\a.txt": still an empty part; "\\": empty; ".\\.": nothing but "." parts; "d\\.\\\\a.txt": an empty part */
+    static const char *bad[4][2] = { { "\\\\a.txt", "b.txt" }, { "\\", "b.txt" }, { ".\\.", "b.txt" }, { "d\\.\\\\a.txt", "b.txt" } };
+    static const char *why[4] = { "empty part", "empty part", "part only", "empty part" };
+    for (int k = 0; k < 4; k++) {
         tfile fb[2] = { { bad[k][0], 0, 0, 10, 0 }, { bad[k][1], 0, 10, 10, 0 } };
         cab = make_cab(fo, 1, fb, 2, &o, &n);
         ptest_mem mm; vg_reader rr = ptest_reader(&mm, cab, n); lst L = { 0 };
         CHECK(P->list(&rr, on_member, &L, err, sizeof err) == VG_ERR && strstr(err, why[k]));
+        lst_free(&L); free(cab);
+    }
+    /* two files of one path once "\\" and "." parts go: the later gets "~2" (and "~3" when a file is called "a.txt~2"
+     * already); a file and a folder of one path are still refused */
+    {
+        tfile fb[5] = { { "a.txt", 0, 0, 10, 0 }, { ".\\.\\a.txt", 0, 10, 20, 0 }, { "\\a.txt", 0, 30, 30, 0 }, { "a.txt~2", 0, 60, 40, 0 }, { "b\\c", 0, 100, 5, 0 } };
+        cab = make_cab(fo, 1, fb, 5, &o, &n);
+        ptest_mem mm; vg_reader rr = ptest_reader(&mm, cab, n); lst L = { 0 };
+        CHECK(P->list(&rr, on_member, &L, err, sizeof err) == VG_OK && L.n == 6);
+        const mem *x0 = lst_find(&L, "a.txt"), *x2 = lst_find(&L, "a.txt~2"), *x3 = lst_find(&L, "a.txt~3"), *x4 = lst_find(&L, "a.txt~4");
+        CHECK(x0 && x0->size == 10 && x2 && x2->size == 40 && x3 && x3->size == 20 && x4 && x4->size == 30);
+        lst_free(&L); free(cab);
+        P = vg_plugin_find("CAB", 6);
+        tfile fc[2] = { { "a.txt", 0, 0, 10, 0 }, { "a.txt", 0, 10, 20, 0 } };   /* (version 6: refused, as before) */
+        cab = make_cab(fo, 1, fc, 2, &o, &n);
+        rr = ptest_reader(&mm, cab, n);
+        CHECK(P->list(&rr, on_member, &L, err, sizeof err) == VG_ERR && strstr(err, "two files"));
+        lst_free(&L); free(cab);
+        P = vg_plugin_find("CAB", 7);
+        tfile fd[2] = { { "b\\c", 0, 0, 10, 0 }, { ".\\b", 0, 10, 20, 0 } };
+        cab = make_cab(fo, 1, fd, 2, &o, &n);
+        rr = ptest_reader(&mm, cab, n);
+        CHECK(P->list(&rr, on_member, &L, err, sizeof err) == VG_ERR && strstr(err, "both a file and a folder"));
         lst_free(&L); free(cab);
     }
     P = P0;
