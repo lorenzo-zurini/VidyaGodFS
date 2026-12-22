@@ -59,7 +59,12 @@ static size_t hiw(const unsigned char *data, size_t n, unsigned char *out, int w
         unsigned len = 1, place = 0;
         if (best >= 2 && !(wild && ps_rnd() % 23 == 0)) {
             len = best;
-            place = wild ? cands[ps_rnd() % nc] : cands[0];
+            if (wild) place = cands[ps_rnd() % nc];
+            else {                                                  /* the oldest: the first at or after P going round */
+                place = cands[0];
+                for (unsigned k = 1; k < nc; ++k)
+                    if (((cands[k] - p) & 4095) < ((place - p) & 4095)) place = cands[k];
+            }
             if (wild && len > 2 && ps_rnd() % 9 == 0) --len;       /* (a shorter match than the longest, now and then) */
         }
         if (len == 1) bput(&w, data[pos], 9);
@@ -174,6 +179,8 @@ static void case_stream(void)
     CHECK(hicomp_decode(s, w.n, big, 3, NULL, NULL) == -1);             /* a match past the decoded size */
 }
 
+static size_t rd_dsz(const unsigned char *a) { return a[0x1c + 4] | a[0x1c + 5] << 8 | (size_t)a[0x1c + 6] << 16; }
+
 static void case_made(void)
 {
     tf fs[] = { { "PL000.TIM", 70000, 1, 0 }, { "PL001.EMD", 1, 1, 0 }, { "SOUND.VB", 40000, 0, 0 }, { "R31709.JPG", 0, 0, 1 },
@@ -216,6 +223,17 @@ static void case_made(void)
             cr = ptest_reader(&cm, c.p, c.n - 1);                 /* content one byte short */
             rd = ptest_reader(&rm, r.p, r.n);
             CHECK(P->encoder_open(&cr, &rd, err, sizeof err) == NULL);
+        }
+        if (ok && !wild) {                                         /* the model's own choices: no exception at all */
+            size_t want = 20 + 0x1000 + rd_dsz(a), blocks = 0;
+            for (unsigned i = 0; i < nf; ++i)
+                if (!fs[i].alias) {
+                    size_t nk = (fs[i].size + 0x7FFF) / 0x8000;
+                    want += 16 + 8 * nk;
+                    if (fs[i].comp) blocks += nk;
+                }
+            want += 2 * blocks;                                     /* (each Hi_Comp block: its pad byte, 0 exceptions) */
+            CHECK(r.n == want);
         }
         if (ok) fprintf(stderr, "  %s: volume %zu bytes, content %zu, record %zu\n", wild ? "wild" : "model", n, c.n, r.n);
         ps_free_listing(&L);
