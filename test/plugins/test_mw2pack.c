@@ -112,6 +112,15 @@ int main(int argc, char **argv)
     rd = ptest_reader(&m, b.p, b.n);
     CHECK(P->recognise(&rd));
     free(b.p);
+    /* four bytes between the table and the first entry (every offset moved on by 4): not this format */
+    ptest_buf g = { 0 };
+    wbytes(&g, a.p, 16);
+    for (int i = 0; i < 3; ++i) p32(g.p + 4 + 4 * i, g32(a.p + 4 + 4 * i) + 4);
+    w32(&g, 0);
+    wbytes(&g, a.p + 16, a.n - 16);
+    rd = ptest_reader(&m, g.p, g.n);
+    CHECK(!P->recognise(&rd));
+    free(g.p);
     free(a.p);
     for (int i = 1; i < argc; ++i) real_file(argv[i], NULL);
     return PTEST_DONE();
