@@ -16001,6 +16001,84 @@ TEST(arc_installers6_through_the_host) {
 }
 
 // ==========================================================================
+// arc-quick6 (12-22): RCTCSS, IL2CPPRES and LHSAD 2 listed through the host (their own test: test/plugins/test_quickarc.c)
+// ==========================================================================
+TEST(arc_quick6_rctcss_il2cppres_and_lhsad2_through_the_host) {
+    auto U32Le = [](std::vector<uint8_t> &B, uint32_t V) { for (int I = 0; I < 4; ++I) B.push_back(uint8_t(V >> (8 * I))); };
+    auto U16Le = [](std::vector<uint8_t> &B, uint32_t V) { B.push_back(uint8_t(V)); B.push_back(uint8_t(V >> 8)); };
+    {   // RCTCSS: two sounds of 22,050 Hz mono 16-bit PCM
+        std::vector<uint8_t> A;
+        U32Le(A, 2); U32Le(A, 12); U32Le(A, 12 + 22 + 400 + 6);
+        for (int K = 0; K < 2; ++K) {
+            U32Le(A, K ? 300 : 400);
+            U16Le(A, 1); U16Le(A, 1); U32Le(A, 22050); U32Le(A, 44100); U16Le(A, 2); U16Le(A, 16); U16Le(A, 0);
+            for (uint32_t I = 0; I < (K ? 300u : 400u); ++I) A.push_back(uint8_t(I * 3 + K));
+            for (int I = 0; I < 6; ++I) A.push_back(0);
+        }
+        const vg_plugin *P = plugins::Find("RCTCSS", 1);
+        CHECK(P != nullptr);
+        if (P) {
+            MemByteSource Src(A);
+            std::vector<plugins::Member> Ms; std::string Err;
+            CHECK(plugins::List(*P, Src, Ms, Err));
+            const plugins::Member *M = NxFind(Ms, "01.pcm");
+            CHECK(M && M->where == VG_IN_CONTAINER && M->size == 300 && M->extents.size() == 1 && M->extents[0].at == 12 + 22 + 400 + 6 + 22);
+        }
+    }
+    {   // IL2CPPRES: two resources, the second after the first
+        std::vector<uint8_t> A;
+        const std::string N1 = "go-previous.png", N2 = "FxResources.SR.resources";
+        U32Le(A, uint32_t(4 + 16 + N1.size() + N2.size()));
+        U32Le(A, 2);
+        U32Le(A, 70); U32Le(A, uint32_t(N1.size())); A.insert(A.end(), N1.begin(), N1.end());
+        U32Le(A, 30); U32Le(A, uint32_t(N2.size())); A.insert(A.end(), N2.begin(), N2.end());
+        const size_t Data = A.size();
+        for (uint32_t I = 0; I < 100; ++I) A.push_back(uint8_t(I * 5));
+        const vg_plugin *P = plugins::Find("IL2CPPRES", 1);
+        CHECK(P != nullptr);
+        if (P) {
+            MemByteSource Src(A);
+            std::vector<plugins::Member> Ms; std::string Err;
+            CHECK(plugins::List(*P, Src, Ms, Err));
+            const plugins::Member *M = NxFind(Ms, "FxResources.SR.resources");
+            CHECK(M && M->size == 30 && M->extents.size() == 1 && M->extents[0].at == Data + 70);
+        }
+    }
+    {   // LHSAD 2: a Black & White 2 bank, one sound named twice (the repeat is no member)
+        auto Seg = [&](std::vector<uint8_t> &B, const char *Name, const std::vector<uint8_t> &D) {
+            size_t At = B.size(); B.resize(At + 32, 0); std::memcpy(B.data() + At, Name, std::strlen(Name));
+            U32Le(B, uint32_t(D.size())); B.insert(B.end(), D.begin(), D.end());
+        };
+        std::vector<uint8_t> W = { 'R', 'I', 'F', 'F' };
+        U32Le(W, 92);
+        for (int I = 0; I < 92; ++I) W.push_back(uint8_t(I));
+        std::vector<uint8_t> T;
+        U16Le(T, 2); U16Le(T, 0);
+        for (int K = 0; K < 2; ++K) {
+            size_t At = T.size(); T.resize(At + 652, 0);
+            const char *Path = "V:\\English\\22\\Hello.wav";
+            std::memcpy(T.data() + At, Path, std::strlen(Path));
+            T[At + 256 + 12] = 100;
+        }
+        std::vector<uint8_t> A = { 'L', 'i', 'O', 'n', 'H', 'e', 'A', 'd' };
+        Seg(A, "LHFileSegmentBankInfo", std::vector<uint8_t>(520, 1));
+        const size_t Wd = A.size() + 36;
+        Seg(A, "LHAudioWaveData", W);
+        Seg(A, "LHAudioBankSampleTable", T);
+        const vg_plugin *P = plugins::Find("LHSAD", 2);
+        CHECK(P != nullptr);
+        if (P) {
+            MemByteSource Src(A);
+            std::vector<plugins::Member> Ms; std::string Err;
+            CHECK(plugins::List(*P, Src, Ms, Err));
+            const plugins::Member *M = NxFind(Ms, "English/22/Hello.wav");
+            CHECK(M && M->size == 100 && M->extents.size() == 1 && M->extents[0].at == Wd);
+            CHECK(!NxFind(Ms, "English/22/Hello.wav~2"));
+        }
+    }
+}
+
+// ==========================================================================
 // arc-quick6 (12-22): ASAR listed through the host (its own test: test/plugins/test_asar.c)
 // ==========================================================================
 TEST(arc_quick6_asar_through_the_host) {
