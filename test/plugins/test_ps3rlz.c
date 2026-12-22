@@ -6,6 +6,7 @@
  * predicted items (no corrections), one with items the prediction does not give (corrections), one whose last byte
  * another coder would write (kept), damaged files and records; then real files given on the command line. */
 #include "rlz.h"
+#include "segrec.h"
 
 #include "ppc.h"
 
@@ -133,6 +134,37 @@ static ptest_buf one_stream(const unsigned char *d, size_t n, long at, rlz_item 
     return o;
 }
 
+/* a PS3RLZ record made by hand (segrec's builder, the plugin's magic): "2RLZ" raw, then one coded stream of n bytes over
+ * content d[0, dn) with the corrections given */
+static int tp_gen(void *st, sr_src *src, uint64_t i, const sr_seg *s, const unsigned char *c, const unsigned char *r, unsigned char *o, char *err, size_t errlen)
+{ (void)st; (void)src; (void)i; (void)s; (void)c; (void)r; (void)o; (void)err; (void)errlen; return VG_ERR; }
+static int tp_check(const sr_seg *s, char *err, size_t errlen) { (void)s; (void)err; (void)errlen; return VG_OK; }
+static const sr_plugin TP = { "ps3rlz", { 'V', 'G', 'P', 'S', '3', 'R', 'Z', '1' }, 2, tp_gen, NULL, NULL, tp_check };
+
+static int encode_with(const unsigned char *file, size_t n, const unsigned char *d, size_t dn, const unsigned char *corr, size_t cn)
+{
+    ptest_buf c = { 0 }, r = { 0 };
+    vg_writer cw = ptest_writer(&c), rw = ptest_writer(&r);
+    char err[256] = "";
+    sr_build *b = sr_build_new(&TP, &cw, &rw, NULL, 0, err, sizeof err);
+    int ok = b && sr_raw_mem(b, "2RLZ", 4, err, sizeof err) == VG_OK && sr_put(b, 3, 6, n - 4, d, dn, corr, cn, err, sizeof err) == VG_OK &&
+             sr_finish(b, n, err, sizeof err) == VG_OK;
+    sr_build_free(b);
+    CHECK(ok);
+    int made = 0;
+    if (ok) {
+        ptest_mem cm, rm;
+        vg_reader cr = ptest_reader(&cm, c.p, c.n), rr = ptest_reader(&rm, r.p, r.n);
+        void *e = do_open(&cr, &rr, err);
+        unsigned char *out = malloc(n);
+        made = e && P->encode(e, 0, out, n, err, sizeof err) == VG_OK && memcmp(out, file, n) == 0;
+        if (e) P->encoder_close(e);
+        free(out);
+    }
+    free(c.p); free(r.p);
+    return made;
+}
+
 static void case_records(void)
 {
     static const unsigned char abc[] = "abcabcabcabcx";
@@ -157,6 +189,10 @@ static void case_records(void)
         CHECK(e == NULL || P->encode(e, 0, out, a.n, err, sizeof err) == VG_ERR);
         if (e) P->encoder_close(e);
     }
+    /* the same corrections by hand make it; with one more correction after them, never reached: refused */
+    static const unsigned char good[] = { 1, 3, 1 }, extra[] = { 2, 3, 1, 0x7F, 1 };
+    CHECK(encode_with(a.p, a.n, abc, 13, good, sizeof good));
+    CHECK(!encode_with(a.p, a.n, abc, 13, extra, sizeof extra));
     free(c.p); free(rec.p); free(a.p);
 }
 
