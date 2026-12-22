@@ -926,7 +926,7 @@ static int cf_put(cfile *F, const r3_unit *u, const unsigned char *rec)
     }
     /* the content before the unit's end is in the record now */
     uint64_t drop = u->out_at + u->out_n - F->cb_at;
-    memmove(F->cb, F->cb + drop, F->cbn - (size_t)drop);
+    if (F->cbn > drop) memmove(F->cb, F->cb + drop, F->cbn - (size_t)drop);
     F->cbn -= (size_t)drop;
     F->cb_at += drop;
     return 0;
@@ -958,8 +958,10 @@ static int cf_unit(void *ctx, const r3_unit *u)
         free(F->qrec[k]);
         ++k;
     }
-    memmove(F->q, F->q + k, (F->nq - k) * sizeof *F->q);
-    memmove(F->qrec, F->qrec + k, (F->nq - k) * sizeof *F->qrec);
+    if (k && F->nq > k) {
+        memmove(F->q, F->q + k, (F->nq - k) * sizeof *F->q);
+        memmove(F->qrec, F->qrec + k, (F->nq - k) * sizeof *F->qrec);
+    }
     F->nq -= k;
     return 0;
 }

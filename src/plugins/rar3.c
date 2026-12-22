@@ -619,7 +619,7 @@ static int flush(r3_dec *d, int all, char *err, size_t errlen)
         if (f->start + f->len > d->pos) {
             if (!all) return 0;
             /* the file ends inside a block: it is not run (its bytes go out as they are) */
-            memmove(d->fi, d->fi + 1, (d->nfi - 1) * sizeof *d->fi);
+            if (d->nfi > 1) memmove(d->fi, d->fi + 1, (d->nfi - 1) * sizeof *d->fi);
             d->nfi--;
             continue;
         }
@@ -640,7 +640,7 @@ static int flush(r3_dec *d, int all, char *err, size_t errlen)
         }
         if (out_file(d, d->fbuf, n, f->start)) { seterr(err, errlen, "rar3: the output does not write"); return -1; }
         d->flushed = f->start + n;
-        memmove(d->fi, d->fi + k, (d->nfi - k) * sizeof *d->fi);
+        if (d->nfi > k) memmove(d->fi, d->fi + k, (d->nfi - k) * sizeof *d->fi);
         d->nfi -= k;
         d->st.filters += k;
     }
@@ -882,8 +882,10 @@ static int unit_end(r3_dec *d, uint64_t in_end, uint64_t out_end, int ppm_next, 
     uint64_t prev = 0;
     for (size_t i = 0; i < d->nxl; ++i) { V(d->xl[i].ord - prev); R[k++] = d->xl[i].v; prev = d->xl[i].ord; }
     V(d->ntok); V(d->run); V(kbits);
-    memcpy(R + k, d->runs, d->nruns); k += d->nruns;
-    memcpy(R + k, d->kept.p, d->kept.n); k += d->kept.n;
+    if (d->nruns) memcpy(R + k, d->runs, d->nruns);
+    k += d->nruns;
+    if (d->kept.n) memcpy(R + k, d->kept.p, d->kept.n);
+    k += d->kept.n;
 #undef V
     d->nrec = k;
     d->st.units++;
@@ -1196,7 +1198,7 @@ static int ppm_ev(r3_dec *d, int rec, uint64_t *plain, unsigned kind, const uint
     if (put_v(&d->rec, &d->nrec, &d->crec, *plain)) return -1;
     d->rec[d->nrec++] = (uint8_t)kind;
     if (kind == 3 && put_v(&d->rec, &d->nrec, &d->crec, n)) return -1;
-    memcpy(d->rec + d->nrec, data, n);
+    if (n) memcpy(d->rec + d->nrec, data, n);
     d->nrec += n;
     *plain = 0;
     d->st.xlits += 0;
@@ -1282,14 +1284,14 @@ static int r3_ppm_unit(r3_dec *d, bitr *b, int *eof, char *err, size_t errlen)
             size_t evn = d->nrec;
             evs = malloc(evn ? evn : 1);
             if (!evs) goto oom;
-            memcpy(evs, d->rec, evn);
+            if (evn) memcpy(evs, d->rec, evn);
             d->nrec = 0;
             if (grow(&d->rec, &d->crec, evn + 64)) goto oom;
             d->rec[0] = 'P'; d->rec[1] = '3'; d->rec[2] = 1; d->rec[3] = (uint8_t)flags; d->nrec = 4;
             d->rec[d->nrec++] = (uint8_t)maxmb;
             d->rec[d->nrec++] = (uint8_t)d->esc;
             if (put_v(&d->rec, &d->nrec, &d->crec, nev)) goto oom;
-            memcpy(d->rec + d->nrec, evs, evn);
+            if (evn) memcpy(d->rec + d->nrec, evs, evn);
             d->nrec += evn;
             if (put_v(&d->rec, &d->nrec, &d->crec, plain)) goto oom;
             d->rec[d->nrec++] = (uint8_t)endk;
@@ -1480,7 +1482,7 @@ bad:
 /* the window's bytes of a unit: its content, each transform's block made back into the window's (last first) */
 static int unit_window(const rhead *h, const uint8_t *content, size_t cn, uint8_t *out)
 {
-    memcpy(out, content, cn);
+    if (cn) memcpy(out, content, cn);
     for (uint64_t t = h->nt; t-- > 0;)
         if (run_filter(h->tr[t].kind, out + h->tr[t].off, (size_t)h->tr[t].len, h->tr[t].p0, h->tr[t].p1, 1)) return -1;
     return 0;
@@ -1948,7 +1950,7 @@ int r3_convert2(const uint8_t *rec, size_t rn, const uint8_t *content, size_t cn
     pred P;
     memset(&P, 0, sizeof P);
     if (!W || pred_init(&P, W, pwn + cn, dict)) { seterr(err, errlen, "rar3: out of memory"); goto done; }
-    memcpy(W, pw, pwn);
+    if (pwn) memcpy(W, pw, pwn);
     if (unit_window(&h, content, cn, W + pwn)) { seterr(err, errlen, "rar3: a transform does not undo"); goto done; }
     if (walk(WALK_CONVERT, rec, rn, &h, W + pwn, cn, &P, pwn, NULL, &k2, err, errlen)) goto done;
     uint64_t kbits = bw_bits(&k2);
@@ -1968,7 +1970,7 @@ int r3_convert2(const uint8_t *rec, size_t rn, const uint8_t *content, size_t cn
 #define V(x) do { uint64_t v_ = (uint64_t)(x); while (v_ >= 0x80) { R[k++] = (uint8_t)(v_ | 0x80); v_ >>= 7; } R[k++] = (uint8_t)v_; } while (0)
     V(dict); V(h.ntok); V(kbits);
 #undef V
-    memcpy(R + k, k2.p, k2.n);
+    if (k2.n) memcpy(R + k, k2.p, k2.n);
     k += k2.n;
     *out = R;
     *outn = k;
