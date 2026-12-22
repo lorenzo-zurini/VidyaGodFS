@@ -1,5 +1,5 @@
 /* test_smallarc2.c - the arc-small2 listed-only plugins of src/plugins/smallarc.c: BOF4SND, ACBAO, T3CSC, COCXBD, BFSAR, BFGRP and BFWAR
- * (little- and big-endian). Synthetic files of each:
+ * (little- and big-endian) and RE2BIN. Synthetic files of each:
  * members at their ranges (names, sizes, bytes), an empty slot, and what each must refuse (a sound not where the one
  * before it ends, a sound that is not RIFF WAVE, bytes after the last sound, damage anywhere: list refuses or lists
  * ranges inside the file, never crashes). Then real files given on the command line, each to the plugin that recognises
@@ -446,6 +446,44 @@ static void case_nw4f(void)
     BE = 0;
 }
 
+/* ---- RE2BIN ------------------------------------------------------------------------------------------------------- */
+
+static void case_re2bin(void)
+{
+    P = vg_plugin_find("RE2BIN", 1);
+    CHECK(P && !P->decode && P->nsides == 0);
+    /* 8 slots: data, empty (0), data, a slot sharing the next one's offset, data, empty, data, the end */
+    ptest_buf a = { 0 };
+    const uint32_t T = 32, o0 = T, o2 = T + 500, o4 = o2 + 1200, o6 = o4 + 7, end = o6 + 3000;
+    w32(&a, o0); w32(&a, 0); w32(&a, o2); w32(&a, o4); w32(&a, o4); w32(&a, 0); w32(&a, o6); w32(&a, end);
+    wbytes(&a, D, end - T);
+    listed("re2bin", &a, 4);
+    at_range(&a, "0000.bin", D, 500);
+    at_range(&a, "0002.bin", D + 500, 1200);
+    at_range(&a, "0004.bin", D + 1700, 7);
+    at_range(&a, "0006.bin", D + 1707, 3000);
+    damage("re2bin", &a, 300);
+    p32(a.p + 12, o2 - 1);                           /* (an offset going down) */
+    CHECK(refused(&a));
+    p32(a.p + 12, o4);
+    p32(a.p + 28, end + 1);                          /* (an offset past the end) */
+    CHECK(refused(&a));
+    p32(a.p + 28, end);
+    p32(a.p, T + 4); p32(a.p + 8, T + 4);            /* (the first data not right after the table) */
+    CHECK(refused(&a));
+    p32(a.p, T); p32(a.p + 8, o2);
+    p32(a.p, 30);                                    /* (a table size not a whole number of offsets) */
+    CHECK(refused(&a));
+    p32(a.p, T);
+    listed("re2bin restored", &a, 4);
+    free(a.p);
+    /* one slot with data is not enough */
+    ptest_buf b = { 0 };
+    w32(&b, 8); w32(&b, 0); wbytes(&b, D, 100);
+    CHECK(refused(&b));
+    free(b.p);
+}
+
 /* ---- real files: read through a FILE, never whole ------------------------------------------------------------------ */
 
 typedef struct fsrc { FILE *f; } fsrc;
@@ -472,7 +510,8 @@ int main(int argc, char **argv)
     fprintf(stderr, "T3CSC\n"); case_t3csc();
     fprintf(stderr, "COCXBD\n"); case_cocxbd();
     fprintf(stderr, "BFSAR, BFGRP, BFWAR\n"); case_nw4f();
-    static const char *const names[] = { "BOF4SND", "ACBAO", "T3CSC", "COCXBD", "BFSAR", "BFGRP", "BFWAR" };
+    fprintf(stderr, "RE2BIN\n"); case_re2bin();
+    static const char *const names[] = { "BOF4SND", "ACBAO", "T3CSC", "COCXBD", "BFSAR", "BFGRP", "BFWAR", "RE2BIN" };
     const size_t nn = sizeof names / sizeof names[0];
     for (int i = 1; i < argc; ++i) {
         fsrc fs = { fopen(argv[i], "rb") };

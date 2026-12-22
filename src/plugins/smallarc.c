@@ -95,6 +95,13 @@
  *   Recognised: the magic, a byte order mark, the file's size, every block inside the file and every listed file inside
  *   its FILE block.
  *
+ * RE2BIN: Resident Evil 2 (PC) offset-table files (Common/bin: espdat1.bin, espdat2.bin, itemdata.bin, roomcut.bin): a
+ *   table of N 32-bit offsets at 0, N = the first offset / 4 (the table's size); 0 is an empty slot; the other offsets
+ *   never go down, the first one is the table's end; a slot's data runs from its offset to the next slot's larger
+ *   offset, the last one's to the end (an offset equal to the next one, or to the file's size, is an empty slot). The
+ *   data are Capcom's RE2 PC LZSS streams (images and enemy data), decoded by their own codec. Members "<slot, 4
+ *   digits>.bin" for the slots with data. Recognised: a table of 8 bytes to 64 KiB and at least two slots with data.
+ *
  * Hostile input: every count, offset and size is checked against the file before anything is read past it; at most
  * VG_MAX_MEMBERS files, names of at most 4096 bytes, tables and trees of at most 64 MiB.
  */
@@ -882,3 +889,36 @@ LISTED(bfgrp, "BFGRP", "bfgrp", "a Nintendo sound group (\"FGRP\": INFO and FILE
        "Nintendo NW4F sound group (.bfgrp, inside a .bfsar): its embedded files by id")
 LISTED(bfwar, "BFWAR", "bfwar", "a Nintendo wave archive (\"FWAR\": INFO and FILE blocks)", bfwar_walk,
        "Nintendo NW4F wave archive (.bfwar): its .bfwav waves")
+
+/* ---- RE2BIN ------------------------------------------------------------------------------------------------------- */
+
+static int re2bin_walk(const vg_reader *c, ents *l)
+{
+    unsigned char h[4];
+    if (c->size < 16 || c->read(c->ctx, 0, h, 4) != VG_OK) return 0;
+    uint64_t tn = le32(h);
+    if (tn < 8 || tn > 65536 || tn % 4 || tn >= c->size) return 0;
+    unsigned char *t = grab(c, 0, tn);
+    if (!t) return 0;
+    size_t n = (size_t)(tn / 4);
+    uint64_t last = tn;
+    int ok = 1;
+    for (size_t i = 0; i < n && ok; ++i) {
+        uint64_t at = le32(t + 4 * i);
+        if (!at) continue;
+        if (at < last || at > c->size) { ok = 0; break; }
+        last = at;
+        uint64_t end = c->size;   /* the next slot's larger offset */
+        for (size_t k = i + 1; k < n; ++k) { uint64_t o = le32(t + 4 * k); if (o) { end = o; break; } }
+        if (end > c->size || end < at) { ok = 0; break; }
+        if (end == at) continue;
+        char nm[16];
+        int k = snprintf(nm, sizeof nm, "%04zu.bin", i);
+        if (ents_add(l, nm, (size_t)k, at, end - at)) ok = 0;
+    }
+    free(t);
+    return ok && l->n >= 2 && l->e[0].at == tn;
+}
+
+LISTED(re2bin, "RE2BIN", "re2bin", "a Resident Evil 2 PC offset-table file (32-bit offsets, the first one the table's size, ascending)", re2bin_walk,
+       "Resident Evil 2 (PC) offset-table file (Common/bin: espdat, itemdata, roomcut): its LZSS-compressed entries")
