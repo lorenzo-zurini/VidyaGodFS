@@ -454,6 +454,7 @@ extern const vg_plugin vg_plugin_eaabk;
 extern const vg_plugin vg_plugin_sh4arc;
 extern const vg_plugin vg_plugin_zbdsnd;
 extern const vg_plugin vg_plugin_dsnd;
+extern const vg_plugin vg_plugin_easchl2;
 /* (end arc-audit) */
 /* (end archives-1221) */
 const vg_plugin *const vg_plugins[] = {
@@ -902,6 +903,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_sh4arc,
     &vg_plugin_zbdsnd,
     &vg_plugin_dsnd,
+    &vg_plugin_easchl2,
     /* (end arc-audit) */
     /* (end archives-1221) */
     NULL

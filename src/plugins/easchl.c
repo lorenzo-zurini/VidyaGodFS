@@ -1,4 +1,4 @@
-/* easchl.c - the EASCHL format plugin, version 1 (vgplugin.h): Electronic Arts' banks of SCHl audio streams, named
+/* easchl.c - the EASCHL format plugin, versions 1 and 2 (vgplugin.h): Electronic Arts' banks of SCHl audio streams, named
  * .big though they are no BIG archive (Need for Speed: Most Wanted's SOUND/SPEECH/copspeech.big and
  * SOUND/STREAMS/NISAudio.big, Underground 2's speech/UG2_Speech.big and speech/nisaudio.big inside SDATA/sdat.viv). A
  * listed-only format: every stream is one range of the bank (VG_IN_CONTAINER), so there is no decode and no encoder. It
@@ -17,6 +17,8 @@
  * before its "SCEl" (a tag not "SC?l", a size under 8 or past the bank's end) refuses the bank.
  * Recognised: a stream at byte 0 whose blocks run to its "SCEl", and a second stream's "SCHl" within 64 KiB after it (a
  * lone stream is an audio file, not a bank).
+ *
+ * VERSION 2: also a first stream after a head of fewer than 64 KiB (the first "SCHl" there); the head stays in the bank.
  */
 #include "arcnames.h"
 #include "vgplugin.h"
@@ -77,20 +79,37 @@ static uint64_t next_schl(const vg_reader *c, uint64_t from, uint64_t look, unsi
     return c->size;
 }
 
-static int ea_recognise(const vg_reader *c)
+/* (version 2) where the first stream begins: 0, or the first "SCHl" within EA_GAP_LOOK bytes (a head before it, as
+ * Need for Speed: Most Wanted's SOUND/PFDATA/MW_Music.mus has: FA CE A5 8C and zeros, 256 bytes). c->size when none. */
+static uint64_t first_stream(const vg_reader *c, int v2, unsigned char *buf)
 {
     uint64_t end, bad;
-    if (c->size < 16 || stream_at(c, 0, &end, &bad) != 1 || end >= c->size) return 0;
+    if (stream_at(c, 0, &end, &bad) == 1 || !v2) return 0;
+    const uint64_t at = next_schl(c, 0, EA_GAP_LOOK, buf);
+    return at < c->size && stream_at(c, at, &end, &bad) == 1 ? at : c->size;
+}
+
+static int ea_recognise_v(const vg_reader *c, int v2)
+{
+    uint64_t end, bad;
+    if (c->size < 16) return 0;
+    unsigned char *b0 = malloc(EA_CHUNK + 3);
+    if (!b0) return 0;
+    const uint64_t at = first_stream(c, v2, b0);
+    free(b0);
+    if (at >= c->size || stream_at(c, at, &end, &bad) != 1 || end >= c->size) return 0;
     unsigned char *buf = malloc(EA_CHUNK + 3);
     if (!buf) return 0;
     const uint64_t nx = next_schl(c, end, EA_GAP_LOOK, buf);
     free(buf);
     return nx < c->size;
 }
+static int ea_recognise(const vg_reader *c) { return ea_recognise_v(c, 0); }
+static int ea_recognise2(const vg_reader *c) { return ea_recognise_v(c, 1); }
 
 typedef struct eastream { uint64_t at, n; } eastream;
 
-static int ea_list(const vg_reader *c, vg_member_fn fn, void *user, char *err, size_t errlen)
+static int ea_list_v(const vg_reader *c, int v2, vg_member_fn fn, void *user, char *err, size_t errlen)
 {
     unsigned char *buf = malloc(EA_CHUNK + 3);
     eastream *s = NULL;
@@ -99,12 +118,13 @@ static int ea_list(const vg_reader *c, vg_member_fn fn, void *user, char *err, s
     size_t ns = 0, cap = 0;
     int rc = VG_ERR;
     if (!buf) { seterr(err, errlen, "easchl: out of memory"); goto done; }
-    for (uint64_t p = 0; p < c->size;) {
+    const uint64_t first = c->size < 16 ? 0 : first_stream(c, v2, buf);
+    for (uint64_t p = first < c->size ? first : 0; p < c->size;) {
         uint64_t end, bad;
         const int r = stream_at(c, p, &end, &bad);
         if (r < 0) { seterr(err, errlen, "easchl: the bank does not read"); goto done; }
         if (r == 0) {
-            if (p == 0) { seterr(err, errlen, "easchl: no SCHl stream at the bank's start"); goto done; }
+            if (p == first || p == 0) { seterr(err, errlen, "easchl: no SCHl stream at the bank's start"); goto done; }
             seterr(err, errlen, "easchl: the stream at %llu breaks at %llu before its SCEl", (unsigned long long)p, (unsigned long long)bad);
             goto done;
         }
@@ -137,9 +157,21 @@ done:
     return rc;
 }
 
+static int ea_list(const vg_reader *c, vg_member_fn fn, void *user, char *err, size_t errlen) { return ea_list_v(c, 0, fn, user, err, errlen); }
+static int ea_list2(const vg_reader *c, vg_member_fn fn, void *user, char *err, size_t errlen) { return ea_list_v(c, 1, fn, user, err, errlen); }
+
 const vg_plugin vg_plugin_easchl = {
     VG_PLUGIN_ABI, "EASCHL", 1,
     "EA SCHl audio streams back to back (Need for Speed's speech and NIS .big banks), every stream listed by its offset",
     ea_recognise, ea_list, NULL, NULL, NULL, NULL, NULL,
+    0, NULL, NULL, NULL, NULL   /* no side inputs */
+};
+
+/* VERSION 2 (arc-audit, 12-22) lists as version 1, and a bank whose first stream follows a head of fewer than 64 KiB
+ * (Need for Speed: Most Wanted's MW_Music.mus: a 256-byte head, then 534 MB of streams). The head is in no member. */
+const vg_plugin vg_plugin_easchl2 = {
+    VG_PLUGIN_ABI, "EASCHL", 2,
+    "EA SCHl audio streams back to back, as version 1, and after a head (Need for Speed: Most Wanted's interactive music)",
+    ea_recognise2, ea_list2, NULL, NULL, NULL, NULL, NULL,
     0, NULL, NULL, NULL, NULL   /* no side inputs */
 };

@@ -4,6 +4,9 @@
  * stream (an audio file), a first block that is not SCHl, a first stream whose blocks break, a second stream too far
  * after the first; listing refuses a later stream whose blocks break before its SCEl; damaged banks never crash it.
  *
+ * Version 2 passes the same cases, and lists a bank whose first stream follows a 256-byte head (version 1 refuses it);
+ * a head of 64 KiB or more, or a first stream that breaks, is not version 2's.
+ *
  *   vgfs_ptest_easchl            the synthetic tests
  *   vgfs_ptest_easchl FILE…      real banks: listed, every member inside
  */
@@ -75,7 +78,7 @@ static void case_bank(void)
     b.p[8 + 18] = 'S';
     /* a first block that is not SCHl */
     b.p[2] = 'D';
-    CHECK(ps_recognise(P, b.p, b.n) == 0);
+    CHECK(ps_recognise(P, b.p, b.n) == (P->version == 1 ? 0 : 1));   /* (version 2: the bytes before the next SCHl are a head) */
     b.p[2] = 'H';
     CHECK(ps_recognise(P, b.p, b.n) == 1);
     /* a lone stream: an audio file, no bank */
@@ -99,12 +102,55 @@ static void case_bank(void)
     free(pcm);
 }
 
+/* (version 2) a head before the first stream: version 1 refuses, version 2 lists the streams and leaves the head out */
+static void case_head(void)
+{
+    const vg_plugin *P1 = vg_plugin_find("EASCHL", 1), *P2 = vg_plugin_find("EASCHL", 2);
+    CHECK(P2 != NULL && P2->decode == NULL && P2->nsides == 0);
+    if (!P1 || !P2) return;
+    unsigned char *pcm = ps_bytes(4000, 2);
+    ptest_buf b = { 0 };
+    b_put(&b, "\xfa\xce\xa5\x8c", 4);
+    b_zeros(&b, 252);   /* (MW_Music.mus's 256-byte head) */
+    size_t at[2], len[2];
+    stream(&b, pcm, 2, &at[0], &len[0]);
+    pad(&b, 0);
+    stream(&b, pcm + 5, 3, &at[1], &len[1]);
+    listing l;
+    char err[256] = "";
+    CHECK(ps_recognise(P1, b.p, b.n) == 0 && ps_list(P1, b.p, b.n, &l, err) == VG_ERR);
+    ps_free_listing(&l);
+    CHECK(ps_recognise(P2, b.p, b.n) == 1);
+    CHECK(ps_list(P2, b.p, b.n, &l, err) == VG_OK && l.n == 2);
+    char nm[32];
+    for (int i = 0; i < 2; ++i) { snprintf(nm, sizeof nm, "%08zx.asf", at[i]); CHECK(ps_member_is(&l, nm, b.p, b.p + at[i], len[i])); }
+    ps_free_listing(&l);
+    /* a head of 64 KiB or more: not version 2's */
+    ptest_buf f = { 0 };
+    b_zeros(&f, 70000);
+    size_t a0, l0, a1, l1;
+    stream(&f, pcm, 2, &a0, &l0);
+    stream(&f, pcm, 2, &a1, &l1);
+    CHECK(ps_recognise(P2, f.p, f.n) == 0 && ps_list(P2, f.p, f.n, &l, err) == VG_ERR);
+    ps_free_listing(&l);
+    /* a head whose first SCHl breaks: not version 2's */
+    b.p[at[0] + 8 + 18] = 'X';
+    CHECK(ps_recognise(P2, b.p, b.n) == 0);
+    ps_hostile_container(P2, f.p, f.n, 300, 1000);
+    free(f.p);
+    free(b.p);
+    free(pcm);
+}
+
 int main(int argc, char **argv)
 {
     P = vg_plugin_find("EASCHL", 1);
     CHECK(P != NULL && P->decode == NULL && P->nsides == 0);
     if (!P) return PTEST_DONE();
     case_bank();
+    P = vg_plugin_find("EASCHL", 2);
+    if (P) case_bank();   /* (version 2 on version 1's cases) */
+    case_head();
     for (int i = 1; i < argc; ++i) pl_real(P, argv[i]);
     return PTEST_DONE();
 }
