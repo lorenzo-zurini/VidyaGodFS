@@ -177,12 +177,23 @@ static void probe(const vg_reader *r, const char *path, int depth)
     head_hex(r, hex);
     const vg_plugin *took = NULL, *side = NULL;
     mlist l = { 0 };
+    char sides[300] = "";
+    char refused[600] = "";   /* (census2, local: the plugins that recognised it and refused to list it, and why) */
     for (const vg_plugin *const *p = vg_plugins; *p && !took; ++p) {
         if (!(*p)->recognise || !(*p)->recognise(r)) continue;
-        if ((*p)->nsides) { if (!side) side = *p; continue; }
+        if ((*p)->nsides) {
+            if (!side) side = *p;
+            size_t o = strlen(sides);
+            if (o + 24 < sizeof sides) snprintf(sides + o, sizeof sides - o, "%s%s", o ? "," : "", (*p)->name);
+            continue;
+        }
         why[0] = 0;
         if ((*p)->list(r, collect, &l, why, sizeof why) == VG_OK) took = *p;
-        else { free_list(&l); memset(&l, 0, sizeof l); }
+        else {
+            size_t o = strlen(refused);
+            if (o + 8 < sizeof refused) snprintf(refused + o, sizeof refused - o, "%s%s %u: %s", o ? " | " : "", (*p)->name, (*p)->version, why);
+            free_list(&l); memset(&l, 0, sizeof l);
+        }
     }
     /* the highest version of the same format that also takes it (the converter uses the newest: ZIP 4 decrypts what
      * ZIP 3 lists as .vgencrypted, SEVENZIP 3 reads what SEVENZIP 1 lists as nothing) */
@@ -193,12 +204,13 @@ static void probe(const vg_reader *r, const char *path, int depth)
         if ((*p)->list(r, collect, &l2, why, sizeof why) == VG_OK) { free_list(&l); l = l2; took = *p; }
         else free_list(&l2);
     }
+    for (char *c = refused; *c; ++c) if (*c == '\t' || *c == '\n' || *c == '\r') *c = ' ';
     int suspect = 0;
     if (!took) {
         hints(r, hint, sizeof hint, &suspect);
-        if (!QUIET || suspect)
-            printf("%d\t%s\t%llu\t%s%s\t%s\t%s%s\n", depth, path, (unsigned long long)r->size, side ? "needs-sides:" : "none",
-                   side ? side->name : "", hex, hint, suspect ? " CONTAINER?" : "");
+        if (!QUIET || suspect || depth == 0 || refused[0])
+            printf("%d\t%s\t%llu\t%s%s\t%s\t%s%s\t%s\n", depth, path, (unsigned long long)r->size, side ? "needs-sides:" : "none",
+                   side ? sides : "", hex, hint, suspect ? " CONTAINER?" : "", refused);
         return;
     }
     printf("%d\t%s\t%llu\t%s %u (%zu files)\t%s\n", depth, path, (unsigned long long)r->size, took->name, took->version, l.n, hex);
@@ -251,9 +263,32 @@ static void probe_file(const char *path)
     fclose(f);
 }
 
+static void probe_range(const char *arg)
+{
+    /* (census2, local) <file>@@<offset>:<length>: that stretch of the file, read where it lies */
+    const char *at = strstr(arg, "@@");
+    char *fn = strndup(arg, (size_t)(at - arg));
+    unsigned long long off = 0, len = 0;
+    if (!fn || sscanf(at + 2, "%llu:%llu", &off, &len) != 2) { printf("0\t%s\t-\t(bad range)\n", arg); free(fn); return; }
+    FILE *f = fopen(fn, "rb");
+    free(fn);
+    if (!f) { printf("0\t%s\t-\t(does not open)\n", arg); return; }
+    fsrc s = { f };
+    vg_reader whole = { &s, 0, f_read };
+    fseeko(f, 0, SEEK_END);
+    whole.size = (uint64_t)ftello(f);
+    if (off + len > whole.size) { printf("0\t%s\t-\t(range past the end)\n", arg); fclose(f); return; }
+    vg_extent ex = { off, len };
+    xsrc xs = { &whole, &ex, 1 };
+    vg_reader r = { &xs, len, x_read };
+    probe(&r, arg, 0);
+    fclose(f);
+}
+
 static void walk(const char *path)
 {
     struct stat st;
+    if (strstr(path, "@@") && lstat(path, &st) != 0) { probe_range(path); return; }
     if (lstat(path, &st) != 0) { printf("0\t%s\t-\t(does not exist)\n", path); return; }
     if (S_ISREG(st.st_mode)) { probe_file(path); return; }
     if (!S_ISDIR(st.st_mode)) return;
