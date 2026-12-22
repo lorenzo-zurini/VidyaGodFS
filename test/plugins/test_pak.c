@@ -1265,6 +1265,8 @@ int main(int argc, char **argv)
     case_ue3(4);
     fprintf(stderr, "UEPAK 5: Oodle Kraken blocks, OOD/3 records\n");
     case_ue3(5);
+    fprintf(stderr, "UEPAK 6: Oodle Kraken blocks, OOD/4 records\n");
+    case_ue3(6);
     {   /* UEPAK 4 refuses UEPAK 5's records (layout 4); UEPAK 5 closes UEPAK 4's; each its own Oodle layout */
         ue10file F[] = { { "/", "A.uasset", TEXT, 150000, UM_KRAKEN, 65536, 0, 0, 0, 0, 0 } };
         ue10opt o = { 12, 0, 0, 0, 0 };

@@ -16,13 +16,15 @@
 #include <string.h>
 
 enum { W_DECODE = 0, W_MAKE = 1, W_BUILD = 2 };
-enum { P_RAW = 1, P_HUFF = 2, P_RLE = 3, P_RLEF = 4 };
+enum { P_RAW = 1, P_HUFF = 2, P_RLE = 3, P_RLEF = 4, P_HUFFH = 5 };
 
 #define CHUNK 0x20000u
 
 static const unsigned char RMAGIC[8] = { 'V', 'G', 'O', 'O', 'D', '1', 0, 0 };
 static const unsigned char RMAGIC2[8] = { 'V', 'G', 'O', 'O', 'D', '2', 0, 0 };
 static const unsigned char RMAGIC3[8] = { 'V', 'G', 'O', 'O', 'D', '3', 0, 0 };
+static const unsigned char RMAGIC4[8] = { 'V', 'G', 'O', 'O', 'D', '4', 0, 0 };
+static const unsigned char *const RMAGICS[5] = { NULL, RMAGIC, RMAGIC2, RMAGIC3, RMAGIC4 };
 
 typedef struct hole { size_t at, n; } hole;
 
@@ -36,6 +38,7 @@ typedef struct pend {          /* BUILD: a hole to fill once its symbols are kno
     size_t at, n;
     size_t ce;                 /* P_RLE: the end of its commands (they run from at + n up to it); P_RLEF: from at */
     unsigned char *front;      /* P_RLEF: where its data bytes go (n of them; owned) */
+    size_t hlen;               /* P_HUFFH: its code lengths header's bytes (at), then the payload (at + hlen, n bytes) */
     int htype;                 /* P_HUFF: 1 one set of three streams, 2 two halves */
     hcode hc;
 } pend;
@@ -52,7 +55,8 @@ typedef struct octx {
     unsigned char *enc; size_t encap;  /* MAKE: an encoder's output */
     char *err; size_t errlen;
     int model;                         /* MAKE: the parse model over each LZ chunk (OOD/2, OOD/3) */
-    int layout;                        /* the record's layout (1, 2 or 3) */
+    int layout;                        /* the record's layout (1 to 4) */
+    int hdrs;                          /* Huffman code length headers predicted (layouts 3 and 4) */
     struct km *M;                      /* its finder and probabilities (made when first needed) */
     size_t lzord;                      /* the LZ chunks met so far */
     struct kbody { size_t ord; const unsigned char *p; size_t n; unsigned char *own; } *b;
@@ -420,6 +424,129 @@ static int huff_payload_decode(int type, const hlut *T, const unsigned char *src
     return huff3_decode(src + mid + 2, n - mid - 2, sr, out + half, cnt - half, T);
 }
 
+/* ---- Huffman code lengths predicted, and Kraken's header for them ------------------------------------------------
+ *
+ * Kraken's code lengths are the optimal ones limited to 11 bits for the array's symbol counts on 80 per cent of the
+ * library's arrays: PACKAGE-MERGE, the symbols in order of count then value, a list's leaves before its packages on
+ * equal weight. Its header is then fixed by the lengths (all of the library's): up to 4 symbols the older sparse header
+ * (symbols in order, each length in as few bits as the longest needs), else the newer header with the fewest forced
+ * low bits (0 to 3) that make it shortest. A header made this way that is the very bytes of the stream is a hole. */
+
+typedef struct pmitem { uint64_t w; int16_t leaf; int16_t a; } pmitem;   /* a leaf (its symbol), or a package (a, a+1 below) */
+
+static void pm_count(pmitem *const *lv, int k, int i, uint8_t *len)
+{
+    if (lv[k][i].leaf >= 0) { len[lv[k][i].leaf]++; return; }
+    pm_count(lv, k - 1, lv[k][i].a, len);
+    pm_count(lv, k - 1, lv[k][i].a + 1, len);
+}
+
+/* lengths for counts cnt[256] (symbols of count 0 get none); -1 when fewer than 2 symbols */
+static int pm_lengths(const uint32_t *cnt, uint8_t *len)
+{
+    int sym[256], n = 0;
+    for (int x = 0; x < 256; ++x) if (cnt[x]) sym[n++] = x;
+    memset(len, 0, 256);
+    if (n < 2) return -1;
+    for (int i = 1; i < n; ++i) for (int j = i; j > 0 && cnt[sym[j]] < cnt[sym[j - 1]]; --j) { int t = sym[j]; sym[j] = sym[j - 1]; sym[j - 1] = t; }
+    pmitem buf[11][512], *lv[11];
+    int ln[11];
+    for (int i = 0; i < n; ++i) { buf[0][i].w = cnt[sym[i]]; buf[0][i].leaf = (int16_t)sym[i]; buf[0][i].a = -1; }
+    lv[0] = buf[0]; ln[0] = n;
+    for (int k = 1; k < 11; ++k) {
+        int np = ln[k - 1] / 2, a = 0, b = 0, m = 0;
+        lv[k] = buf[k];
+        while (a < n || b < np) {
+            uint64_t pw = b < np ? lv[k - 1][2 * b].w + lv[k - 1][2 * b + 1].w : 0;
+            if (a < n && (b >= np || buf[0][a].w <= pw)) buf[k][m++] = buf[0][a++];
+            else { buf[k][m].w = pw; buf[k][m].leaf = -1; buf[k][m].a = (int16_t)(2 * b); m++; b++; }
+        }
+        ln[k] = m;
+    }
+    for (int i = 0; i < 2 * n - 2 && i < ln[10]; ++i) pm_count(lv, 10, i, len);
+    return 0;
+}
+
+typedef struct hbits { unsigned char b[600]; size_t n; } hbits;   /* MSB-first */
+static void hb_put(hbits *h, uint32_t v, int nb) { for (int i = nb - 1; i >= 0; --i) { if (h->n < 8 * sizeof h->b) { if ((v >> i) & 1) h->b[h->n >> 3] |= (unsigned char)(0x80 >> (h->n & 7)); } h->n++; } }
+
+static void hdr_sparse(const uint8_t *len, hbits *h)
+{
+    int num = 0, mx = 0;
+    for (int x = 0; x < 256; ++x) if (len[x]) { num++; if (len[x] > mx) mx = len[x]; }
+    int clb = mx > 1 ? 32 - (int)clz32((uint32_t)(mx - 1)) : 0;
+    hb_put(h, 0, 2); hb_put(h, (uint32_t)num, 8); hb_put(h, (uint32_t)clb, 3);
+    for (int x = 0; x < 256; ++x) if (len[x]) { hb_put(h, (uint32_t)x, 8); hb_put(h, len[x] - 1u, clb); }
+}
+
+static void hdr_new(const uint8_t *len, int forced, hbits *h)
+{
+    int num = 0, rs[256], rn[256], nr = 0;
+    for (int x = 0; x < 256; ++x) {
+        if (!len[x]) continue;
+        num++;
+        if (nr && rs[nr - 1] + rn[nr - 1] == x) rn[nr - 1]++;
+        else { rs[nr] = x; rn[nr] = 1; nr++; }
+    }
+    int wv[600], nw = 0, fb[600];
+    uint32_t fv[600];
+    int P = 2 * (nr - 1) + (rs[0] > 0);
+    if (rs[0] > 0) { int v = 31 - (int)clz32((uint32_t)rs[0] + 1) - 1; wv[nw] = v; fv[nw] = (uint32_t)rs[0] + 1 - (1u << (v + 1)); fb[nw++] = v + 1; }
+    for (int i = 0; i + 1 < nr; ++i) {
+        int v = 31 - (int)clz32((uint32_t)rn[i]); wv[nw] = v; fv[nw] = (uint32_t)rn[i] - (1u << v); fb[nw++] = v;
+        int space = rs[i + 1] - rs[i] - rn[i];
+        v = 31 - (int)clz32((uint32_t)space + 1) - 1; wv[nw] = v; fv[nw] = (uint32_t)space + 1 - (1u << (v + 1)); fb[nw++] = v + 1;
+    }
+    hb_put(h, 1, 1); hb_put(h, 0, 1);
+    hb_put(h, (uint32_t)forced, 2); hb_put(h, (uint32_t)(num - 1), 8);
+    if (num != 256) {
+        int x = 257 - num; if (x > num) x = num; x *= 2;
+        int y = 32 - (int)clz32((uint32_t)(x - 1));
+        uint32_t z = (1u << y) - (uint32_t)x;
+        if ((uint32_t)P < z) hb_put(h, (uint32_t)P, y - 1); else hb_put(h, (uint32_t)P + z, y);
+    }
+    uint32_t cv[256];
+    int k = 0;
+    uint32_t run = 0x1e;
+    for (int x = 0; x < 256; ++x) {
+        if (!len[x]) continue;
+        int d = len[x] - (int)(run >> 2) - 1;
+        cv[k++] = d >= 0 ? (uint32_t)(2 * d) : (uint32_t)(-2 * d - 1);
+        run += (uint32_t)d;
+    }
+    for (int i = 0; i < num; ++i) { hb_put(h, 0, (int)(cv[i] >> forced)); hb_put(h, 1, 1); }
+    for (int i = 0; i < nw; ++i) { hb_put(h, 0, wv[i]); hb_put(h, 1, 1); }
+    for (int i = 0; i < num; ++i) hb_put(h, cv[i] & ((1u << forced) - 1), forced);
+    for (int i = 0; i < nw; ++i) hb_put(h, fv[i], fb[i]);
+}
+
+/* Kraken's header for lengths len (as it chooses): into h (bytes ceil(n / 8), zeros after); -1 when too long */
+static int hdr_make(const uint8_t *len, hbits *h)
+{
+    int num = 0;
+    for (int x = 0; x < 256; ++x) num += len[x] != 0;
+    memset(h, 0, sizeof *h);
+    if (num <= 4) hdr_sparse(len, h);
+    else {
+        size_t best = SIZE_MAX; int bf = 0;
+        for (int f = 0; f < 4; ++f) { hbits t; memset(&t, 0, sizeof t); hdr_new(len, f, &t); if (t.n < best) { best = t.n; bf = f; } }
+        hdr_new(len, bf, h);
+    }
+    return h->n <= 8 * sizeof h->b ? 0 : -1;
+}
+
+/* the lengths package-merge gives sym[0, n) as a header set and canonical codes; -1 when it gives none */
+static int hpredict(const unsigned char *sym, size_t n, uint8_t *len, hcode *hc)
+{
+    uint32_t cnt[256] = { 0 };
+    for (size_t i = 0; i < n; ++i) cnt[sym[i]]++;
+    if (pm_lengths(cnt, len)) return -1;
+    hset H;
+    memset(&H, 0, sizeof H);
+    for (int L = 1; L <= 11; ++L) for (int x = 0; x < 256; ++x) if (len[x] == L && hset_push(&H, x, L)) return -1;
+    return hset_codes(&H, hc);
+}
+
 /* ---- holes and pending fills ------------------------------------------------------------------------------------ */
 
 static int hole_add(octx *c, size_t at, size_t n)
@@ -485,6 +612,17 @@ static int pend_fill(octx *c)
         } else if (q->kind == P_RAW) {
             if (q->nsym != q->n) r = fail(c, "oodle: a raw hole does not match its symbols");
             else memcpy(c->s + q->at, q->sym, q->n);
+        } else if (q->kind == P_HUFFH) {
+            uint8_t len[256];
+            hcode hc;
+            hbits h;
+            if (hpredict(q->sym, q->nsym, len, &hc) || hdr_make(len, &h) || (h.n + 7) / 8 != q->hlen)
+                r = fail(c, "oodle: a predicted Huffman header is not made again at its size");
+            else {
+                memcpy(c->s + q->at, h.b, q->hlen);
+                long k = huff_payload_encode(q->htype, &hc, q->sym, q->nsym, c->s + q->at + q->hlen, q->n);
+                if (k != (long)q->n) r = fail(c, "oodle: a Huffman hole is not made again at its size");
+            }
         } else if (q->kind == P_HUFF) {
             long k = huff_payload_encode(q->htype, &q->hc, q->sym, q->nsym, c->s + q->at, q->n);
             if (k != (long)q->n) r = fail(c, "oodle: a Huffman hole is not made again at its size");
@@ -641,6 +779,15 @@ static long arr(octx *c, size_t at, size_t end, unsigned char *out, size_t cap, 
     *outn = dsz;
     switch (type) {
     case 2: case 4: {
+        if (c->mode == W_BUILD && c->hdrs && c->hi + 1 < c->nh && c->h[c->hi].at == p && c->h[c->hi].at + c->h[c->hi].n == c->h[c->hi + 1].at &&
+            c->h[c->hi + 1].at + c->h[c->hi + 1].n == pe) {
+            /* its header and its payload holes: both from its symbols */
+            pend *x = pend_add(c);
+            if (!x) return fail(c, "oodle: out of memory");
+            x->kind = P_HUFFH; x->sym = out; x->nsym = dsz; x->at = p; x->hlen = c->h[c->hi].n; x->n = c->h[c->hi + 1].n; x->htype = type >> 1;
+            c->hi += 2;
+            return (long)(hl + src_size);
+        }
         mbr b = { c->s + p, src_size, 0, 0 };
         hset H;
         memset(&H, 0, sizeof H);
@@ -677,7 +824,19 @@ static long arr(octx *c, size_t at, size_t end, unsigned char *out, size_t cap, 
         if (c->mode == W_MAKE && lit) {
             if (ensure_enc(c, pe - q + 64)) return fail(c, "oodle: out of memory");
             long k = huff_payload_encode(htype, &hc, out, dsz, c->enc, pe - q + 64);
-            if (k == (long)(pe - q) && memcmp(c->enc, c->s + q, pe - q) == 0) { if (hole_add(c, q, pe - q)) return -1; }
+            if (k == (long)(pe - q) && memcmp(c->enc, c->s + q, pe - q) == 0) {
+                if (c->hdrs) {
+                    /* the header too, when the predicted lengths and Kraken's writer give its very bytes */
+                    uint8_t plen[256];
+                    hcode phc;
+                    hbits h;
+                    int same = hpredict(out, dsz, plen, &phc) == 0 && hdr_make(plen, &h) == 0 && (h.n + 7) / 8 == q - p &&
+                               memcmp(h.b, c->s + p, q - p) == 0;
+                    for (int x = 0; same && x < 256; ++x) same = plen[x] == hc.len[x];
+                    if (same) { if (hole_add(c, p, q - p)) return -1; if (c->st) c->st->hdr_holes++; }
+                }
+                if (hole_add(c, q, pe - q)) return -1;
+            }
             else if (c->st && lit == 1) c->st->kept_lit++;
         }
         return (long)(hl + src_size);
@@ -914,7 +1073,7 @@ static km *km_new(size_t dn, int layout)
     if (dn > KM_MAXN) return NULL;
     km *M = calloc(1, sizeof *M);
     if (!M) return NULL;
-    if (layout == 3) { M->c4 = KM3_C4; M->c8 = KM3_C8; M->d4 = KM3_D4; M->d8 = KM3_D8; }
+    if (layout == 3) { M->c4 = KM3_C4; M->c8 = KM3_C8; M->d4 = KM3_D4; M->d8 = KM3_D8; }   /* (OOD/2 and OOD/4: full) */
     else { M->c4 = M->c8 = M->d4 = M->d8 = KM_DEPTH; }
     M->head = malloc(sizeof(int32_t) << KM_HBITS);
     M->prev = malloc((dn ? dn : 1) * sizeof(int32_t));
@@ -1604,7 +1763,8 @@ static int rec_make(const unsigned char *src, size_t n, const unsigned char *dec
     if (!d) return fail(&c, "oodle: out of memory");
     c.mode = W_MAKE; c.s = (unsigned char *)(uintptr_t)src; c.n = n; c.d = d; c.dn = dn; c.st = st; c.err = err; c.errlen = errlen;
     c.layout = layout;
-    if (layout >= 2 && model) {
+    c.hdrs = layout >= 3;
+    if (layout >= 2 && layout <= 4 && model) {
         c.M = km_new(dn, layout);
         c.k2 = malloc(14 * (size_t)CHUNK);
         c.model = c.M && c.k2;
@@ -1622,7 +1782,7 @@ static int rec_make(const unsigned char *src, size_t n, const unsigned char *dec
         if (!out) r = fail(&c, "oodle: out of memory");
         else {
             size_t k = 0;
-            memcpy(out, layout == 3 ? RMAGIC3 : layout == 2 ? RMAGIC2 : RMAGIC, 8); k = 8;
+            memcpy(out, RMAGICS[layout], 8); k = 8;
             k += put_varint(out + k, n);
             k += put_varint(out + k, dn);
             k += put_varint(out + k, c.nh);
@@ -1685,17 +1845,25 @@ int ood_record2(const unsigned char *src, size_t n, const unsigned char *dec, si
     return rec_make(src, n, dec, dn, 2, 0, rec, recn, st, err, errlen);
 }
 
-int ood_record3(const unsigned char *src, size_t n, const unsigned char *dec, size_t dn, unsigned char **rec, size_t *recn,
-                ood_stats *st, char *err, size_t errlen)
+/* layouts 3 and 4: the model (shallow, full) and the predicted headers; a model record that does not check is
+ * made again without bodies */
+static int rec_layout(int layout, const unsigned char *src, size_t n, const unsigned char *dec, size_t dn, unsigned char **rec, size_t *recn,
+                      ood_stats *st, char *err, size_t errlen)
 {
     ood_stats s1;
     memset(&s1, 0, sizeof s1);
-    if (rec_make(src, n, dec, dn, 3, 1, rec, recn, &s1, err, errlen) == 0) {
-        if (st) { st->holes += s1.holes; st->hole_bytes += s1.hole_bytes; st->model_chunks += s1.model_chunks; st->body_bytes += s1.body_bytes; }
+    if (rec_make(src, n, dec, dn, layout, 1, rec, recn, &s1, err, errlen) == 0) {
+        if (st) { st->holes += s1.holes; st->hole_bytes += s1.hole_bytes; st->model_chunks += s1.model_chunks; st->body_bytes += s1.body_bytes; st->hdr_holes += s1.hdr_holes; }
         return 0;
     }
-    return rec_make(src, n, dec, dn, 3, 0, rec, recn, st, err, errlen);
+    return rec_make(src, n, dec, dn, layout, 0, rec, recn, st, err, errlen);
 }
+
+int ood_record3(const unsigned char *src, size_t n, const unsigned char *dec, size_t dn, unsigned char **rec, size_t *recn,
+                ood_stats *st, char *err, size_t errlen) { return rec_layout(3, src, n, dec, dn, rec, recn, st, err, errlen); }
+int ood_record4(const unsigned char *src, size_t n, const unsigned char *dec, size_t dn, unsigned char **rec, size_t *recn,
+                ood_stats *st, char *err, size_t errlen) { return rec_layout(4, src, n, dec, dn, rec, recn, st, err, errlen); }
+
 
 /* a record's header: its sizes, layout, holes' count and where they begin */
 static int parse_rec(const unsigned char *rec, size_t recn, uint64_t *n, uint64_t *dn, uint64_t *nh, size_t *hp, int *layout)
@@ -1704,6 +1872,7 @@ static int parse_rec(const unsigned char *rec, size_t recn, uint64_t *n, uint64_
     if (!memcmp(rec, RMAGIC, 8)) *layout = 1;
     else if (!memcmp(rec, RMAGIC2, 8)) *layout = 2;
     else if (!memcmp(rec, RMAGIC3, 8)) *layout = 3;
+    else if (!memcmp(rec, RMAGIC4, 8)) *layout = 4;
     else return -1;
     size_t i = 8;
     if (get_varint(rec, recn, &i, n) || get_varint(rec, recn, &i, dn) || get_varint(rec, recn, &i, nh)) return -1;
@@ -1730,8 +1899,9 @@ int ood_build(const unsigned char *rec, size_t recn, const unsigned char *dec, s
     uint64_t n, rdn, nh;
     size_t i;
     int layout;
-    if (parse_rec(rec, recn, &n, &rdn, &nh, &i, &layout)) return fail(&c, "oodle: not an OOD/1, OOD/2 or OOD/3 record");
+    if (parse_rec(rec, recn, &n, &rdn, &nh, &i, &layout)) return fail(&c, "oodle: not an OOD/1 to OOD/4 record");
     c.layout = layout;
+    c.hdrs = layout >= 3;
     if (rdn != dn) return fail(&c, "oodle: the record is for %llu decoded bytes, not %zu", (unsigned long long)rdn, dn);
     if (n > cap) return fail(&c, "oodle: no room for the stream");
     c.h = malloc((nh ? nh : 1) * sizeof *c.h);

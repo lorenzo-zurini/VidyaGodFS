@@ -269,6 +269,7 @@ extern const vg_plugin vg_plugin_uepak4;
 /* (end arc-oodle-b) */
 /* arc-oodle-c */
 extern const vg_plugin vg_plugin_uepak5;
+extern const vg_plugin vg_plugin_uepak6;
 /* (end arc-oodle-c) */
 /* (end archives-1221) */
 const vg_plugin *const vg_plugins[] = {
@@ -532,6 +533,7 @@ const vg_plugin *const vg_plugins[] = {
     /* (end arc-oodle-b) */
     /* arc-oodle-c */
     &vg_plugin_uepak5,
+    &vg_plugin_uepak6,
     /* (end arc-oodle-c) */
     /* (end archives-1221) */
     NULL

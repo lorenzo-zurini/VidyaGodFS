@@ -4075,7 +4075,7 @@ TEST(uepak3_decodes_oodle_kraken_entries_through_the_host) {   // UEPAK 3, 4 and
     const vg_plugin *P2 = plugins::Find("UEPAK", 2);
     CHECK(P2 != nullptr);
     if (!P2) return;
-    for (uint32_t Ver : { 3u, 4u, 5u }) {   // (arc-oodle-b: UEPAK 4, the same with OOD/2 records; arc-oodle-c: UEPAK 5, OOD/3)
+    for (uint32_t Ver : { 3u, 4u, 5u, 6u }) {   // (arc-oodle-b: UEPAK 4, OOD/2 records; arc-oodle-c: UEPAK 5 and 6, OOD/3 and OOD/4)
     const vg_plugin *P3 = plugins::Find("UEPAK", Ver);
     CHECK(P3 != nullptr);
     if (!P3) return;

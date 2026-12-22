@@ -62,13 +62,18 @@
  * LZ chunk's number in the stream counted from the previous body's plus one, its length); the kept bytes; the bodies'
  * bytes in order. ood_build makes the stream from records of any layout.
  * RECORD LAYOUT "OOD/3": OOD/2's, magic "VGOOD3\0\0", the model with a shallow finder (the context looks 2 positions
- * deep along the 4-byte chain and 1 along the 8-byte one, the candidates 4 and 2), so a stream is made again about twice
- * as fast as from OOD/2 for a little more record.
+ * deep along the 4-byte chain and 1 along the 8-byte one, the candidates 4 and 2), and PREDICTED HEADERS: a Huffman
+ * array whose payload is a hole and whose code lengths are the ones package-merge gives its symbols' counts (limited to
+ * 11 bits; symbols by count then value; a list's leaves before its packages on equal weight: 80 per cent of the
+ * library's arrays) has its header a hole too, written again as Kraken writes it (up to 4 symbols the sparse header,
+ * each length in as few bits as the longest needs; else the newer header with the fewest forced bits that make it
+ * shortest: every header of the library). RECORD LAYOUT "OOD/4": magic "VGOOD4\0\0", the full model (OOD/2's) and the
+ * predicted headers: the smallest records.
  *
  * SPEED AND SIZE (the library's streams, one thread, decoded MB/s to make a stream again; the record against the
  * compressed bytes), for a converter to choose:
- *   Weltall-Linux.ucas (334 blocks): OOD/1 441 MB/s 17.17%; OOD/3 about 50 MB/s 4.97%; OOD/2 32 MB/s 4.86%.
- *   Weltall-Linux.pak (663 blocks): OOD/1 309 MB/s 36.33%; OOD/3 about 47 MB/s 8.96%; OOD/2 24 MB/s 7.51%.
+ *   Weltall-Linux.ucas (334 blocks): OOD/1 392 MB/s 17.17%; OOD/3 41 MB/s 4.51%; OOD/2 31 MB/s 4.86%; OOD/4 31 MB/s 4.41%.
+ *   Weltall-Linux.pak (663 blocks):  OOD/1 331 MB/s 36.33%; OOD/3 39 MB/s 7.99%; OOD/2 21 MB/s 7.51%; OOD/4 20 MB/s 6.54%.
  * Blocks are independent: a container that makes several at once multiplies these.
  */
 #ifndef VG_OODLE_H
@@ -101,6 +106,7 @@ typedef struct ood_stats {
     uint64_t arrays[8];               /* arrays seen by type */
     uint64_t huff_old, huff_new;      /* Huffman arrays by header */
     uint64_t model_chunks, body_bytes; /* OOD/2: LZ chunks whose parse the model makes, and its bodies' bytes */
+    uint64_t hdr_holes;               /* OOD/3, OOD/4: Huffman headers made again from predicted lengths */
     uint64_t chunks_lz, chunks_ent, chunks_raw, quanta_raw, quanta_fill;
 } ood_stats;
 
@@ -118,6 +124,10 @@ int ood_record2(const unsigned char *src, size_t n, const unsigned char *dec, si
 /* As ood_record2, a record of layout OOD/3: the same model with a shallower finder (its chains looked at only a few
  * positions deep), made again several times faster for a little more record. */
 int ood_record3(const unsigned char *src, size_t n, const unsigned char *dec, size_t dn, unsigned char **rec, size_t *recn,
+                ood_stats *st, char *err, size_t errlen);
+
+/* Layout OOD/4: the full model (as OOD/2) and predicted Huffman headers (as OOD/3): the smallest records. */
+int ood_record4(const unsigned char *src, size_t n, const unsigned char *dec, size_t dn, unsigned char **rec, size_t *recn,
                 ood_stats *st, char *err, size_t errlen);
 
 /* The stream's compressed and decoded sizes as a record states them. 0, or -1 when it is not an OOD/1 or OOD/2 record. */
