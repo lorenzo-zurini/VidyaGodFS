@@ -471,6 +471,7 @@ extern const vg_plugin vg_plugin_wavseq;
 extern const vg_plugin vg_plugin_fpdath;
 extern const vg_plugin vg_plugin_fpdatrawh;
 extern const vg_plugin vg_plugin_sc3bld;
+extern const vg_plugin vg_plugin_dmcn;
 /* (end arc-screen1) */
 /* (end archives-1221) */
 const vg_plugin *const vg_plugins[] = {
@@ -936,6 +937,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_fpdath,
     &vg_plugin_fpdatrawh,
     &vg_plugin_sc3bld,
+    &vg_plugin_dmcn,
     /* (end arc-screen1) */
     /* (end archives-1221) */
     NULL
