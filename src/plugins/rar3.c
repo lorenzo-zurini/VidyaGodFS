@@ -1528,7 +1528,7 @@ static int parse_head(const uint8_t *rec, size_t rn, size_t cn, rhead *h, char *
 {
     size_t i = 3;
     memset(h, 0, sizeof *h);
-    if (rn < 3 || rec[0] != 'R' || rec[1] != '3' || (rec[2] != 1 && rec[2] != 2)) { seterr(err, errlen, "rar3: not an R3LZ record"); return -1; }
+    if (rn < 3 || rec[0] != 'R' || rec[1] != '3' || rec[2] < 1 || rec[2] > 3) { seterr(err, errlen, "rar3: not an R3LZ record"); return -1; }
     h->layout = rec[2];
     if (get_v(rec, rn, &i, &h->flags) || get_v(rec, rn, &i, &h->cbits) || h->cbits > 7 || i >= rn) goto bad;
     h->carry = rec[i++];
@@ -1641,6 +1641,36 @@ static uint32_t pred_long(pred *P, size_t pos, uint32_t l0)
     }
     return 0;
 }
+/* (layout 3) the longest match within PBEST_STEPS of the chain, nearest on ties, its length counted as a long match's
+ * symbol counts it (less the one or two bytes far distances add); its distance in *dist; 0: none of 3 bytes or more */
+#define PBEST_STEPS 16
+static uint32_t pred_best(pred *P, size_t pos, uint32_t *dist)
+{
+    *dist = 0;
+    if (pos + 3 > P->n) return 0;
+    pred_to(P, pos);
+    uint32_t q1 = P->head[ph(P->w + pos)], best = 0;
+    for (unsigned steps = 0; q1 && steps < PBEST_STEPS; ++steps) {
+        size_t q = q1 - 1, d = pos - q;
+        if (q >= pos || d > P->dict) break;
+        uint32_t m = 0;
+        while (m < 260 && pos + m < P->n && P->w[q + m] == P->w[pos + m]) ++m;
+        uint32_t adj = (d >= 0x2000) + (d >= 0x40000);
+        if (m >= 3 + adj && m - adj > best) { best = m - adj; *dist = (uint32_t)d; }
+        uint32_t nx = P->prev[q & P->pmask];
+        if (nx && nx - 1 >= q) break;
+        q1 = nx;
+    }
+    return best;
+}
+
+static void bw_append(bitw *d, bitw *s)
+{
+    bw_spill(s);
+    for (size_t i = 0; i < s->n; ++i) bw_put(d, s->p[i], 8);
+    if (s->na) bw_put(d, (uint32_t)(s->acc & ((1u << s->na) - 1)), s->na);
+}
+
 static uint32_t pred_short(const pred *P, size_t pos)
 {
     if (pos + 2 > P->n) return 0;
@@ -1681,9 +1711,13 @@ static inline unsigned rice_k(uint32_t mean8) { uint32_t m = mean8 >> 3; unsigne
 
 typedef struct gamma_r { const uint8_t *p; size_t n; uint64_t bit, end; } gamma_r;
 
-static int walk(int mode, const uint8_t *rec, size_t rn, const rhead *h, const uint8_t *W, size_t cn, pred *P, size_t pbase,
+static int walk(int mode, int target, const uint8_t *rec, size_t rn, const rhead *h, const uint8_t *W, size_t cn, pred *P, size_t pbase,
                 bitw *o, bitw *k2, char *err, size_t errlen)
 {
+    bitw tk;                                    /* (convert) the token's kept bits, put after its flag (layout 3) */
+    memset(&tk, 0, sizeof tk);
+    bitw *kw = mode == WALK_CONVERT ? &tk : NULL;
+    int tok_open = 0, tok_flag = 0;
     huff *H = malloc(5 * sizeof *H);
     if (!H) { seterr(err, errlen, "rar3: out of memory"); return -1; }
     huff *hm = &H[0], *hd = &H[1], *hl = &H[2], *hr = &H[3], *hb = &H[4];
@@ -1693,7 +1727,7 @@ static int walk(int mode, const uint8_t *rec, size_t rn, const rhead *h, const u
     uint64_t lastlen = h->lastlen, prevlow = h->prevlow, lowrep = h->lowrep, ntok = h->ntok;
     kbr K = { rec + h->kept_at, rn - h->kept_at, 0, h->kbits };
     uint64_t obits = h->cbits;                  /* (convert) the bits the unit's stream has made so far */
-    int in2 = h->layout == 2;
+    int in2 = h->layout >= 2, in3 = h->layout == 3;
     int rc = -1;
     if (mode == WALK_BUILD) bw_put(o, h->carry, (unsigned)h->cbits);
     uint64_t pos = 0, lit = 0;
@@ -1706,12 +1740,14 @@ static int walk(int mode, const uint8_t *rec, size_t rn, const rhead *h, const u
     /* OUT: bits that go to the stream (build: written; convert: counted, and copied to k2 unless dropped) */
 #define OUTB(v, nb) do { unsigned nb2_ = (nb); if (mode == WALK_BUILD) bw_put(o, (v), nb2_); obits += nb2_; } while (0)
 #define KPEEK kb_peek16(&K)
-#define KSKIP(nb) do { unsigned nb_ = (nb); if (K.bit + nb_ > K.end) goto bad; uint32_t v_ = kb_peek16(&K) >> (16 - nb_); OUTB(v_, nb_); if (mode == WALK_CONVERT) bw_put(k2, v_, nb_); K.bit += nb_; } while (0)
+#define KSKIP(nb) do { unsigned nb_ = (nb); if (K.bit + nb_ > K.end) goto bad; uint32_t v_ = kb_peek16(&K) >> (16 - nb_); OUTB(v_, nb_); if (mode == WALK_CONVERT) bw_put(kw, v_, nb_); K.bit += nb_; } while (0)
 #define KREAD(nb, var) do { unsigned nb_ = (nb); if (K.bit + nb_ > K.end) goto bad; var = kb_peek16(&K) >> (16 - nb_); K.bit += nb_; } while (0)
 #define KALIGN do { unsigned pad_ = (unsigned)((8 - (obits & 7)) & 7); KSKIP(pad_); } while (0)
 #define REMAKE do { huff_make(hm, tables, NC); huff_make(hd, tables + NC, DC); huff_make(hl, tables + NC + DC, LDC); huff_make(hr, tables + NC + DC + LDC, RC); prevlow = lowrep = 0; } while (0)
+#define TOKFLUSH do { if (mode == WALK_CONVERT && tok_open) { if (target == 3) bw_put(k2, (uint32_t)tok_flag, 1); bw_append(k2, &tk); tk.n = 0; tk.na = 0; tk.acc = 0; tok_open = 0; tok_flag = 0; } } while (0)
     for (uint64_t t = 0; t <= ntok; ++t) {
         uint64_t run;
+        TOKFLUSH;
         if (!in2) {
             if (t < ntok) { if (get_v(rec, rn, &ri, &run)) goto bad; }
             else run = h->frun;
@@ -1761,6 +1797,32 @@ static int walk(int mode, const uint8_t *rec, size_t rn, const rhead *h, const u
             OUTB(hm->code[c], hm->len[c]);
         }
         if (t == ntok) break;
+        tok_open = 1;
+        if (in3 && mode == WALK_BUILD) {
+            uint32_t f3;
+            KREAD(1, f3);
+            if (f3) {   /* a long match at the longest nearest place: its symbol, length bits and distance made again */
+                uint32_t bd, bl = pred_best(P, pbase + pos, &bd);
+                if (bl < 3 || bl > 258) { seterr(err, errlen, "rar3: a predicted match that is not found"); goto fail; }
+                int k = 27;
+                while (LBASE[k] + 3u > bl) --k;
+                uint32_t ex = bl - 3 - LBASE[k];
+                if (ex >= (1u << LBITS[k]) || !hm->len[271 + k]) { seterr(err, errlen, "rar3: a predicted match the tables do not code"); goto fail; }
+                OUTB(hm->code[271 + k], hm->len[271 + k]);
+                OUTB(ex, LBITS[k]);
+                unsigned ds = DC - 1;
+                while (DBASE[ds] > bd - 1) --ds;
+                int use16 = 0;
+                if (ds > 9 && DBITS[ds] && lowrep == 0 && ((bd - 1 - DBASE[ds]) & 15) == prevlow) KREAD(1, use16);
+                uint64_t before = bw_bits(o);
+                if (put_dist(o, hd, hl, bd, &prevlow, &lowrep, use16)) { seterr(err, errlen, "rar3: a predicted distance the tables do not code"); goto fail; }
+                obits += bw_bits(o) - before;
+                uint32_t len = bl + (bd >= 0x2000) + (bd >= 0x40000);
+                lastlen = len;
+                pos += len;
+                continue;
+            }
+        }
         if (pending) {
             pending = 0;
             int ret;
@@ -1817,8 +1879,8 @@ static int walk(int mode, const uint8_t *rec, size_t rn, const rhead *h, const u
                     uint32_t dist = SBASE[sym - 263] + 1 + ex;
                     uint32_t pd = pred_short(P, pbase + pos);
                     flag = pd == dist;
-                    bw_put(k2, flag, 1);
-                    if (!flag) bw_put(k2, ex, bits);
+                    bw_put(kw, flag, 1);
+                    if (!flag) bw_put(kw, ex, bits);
                     obits += bits;
                 } else {
                     KREAD(1, flag);
@@ -1883,20 +1945,33 @@ static int walk(int mode, const uint8_t *rec, size_t rn, const rhead *h, const u
                     free(tw.p);
                     flag = ok;
                 }
-                bw_put(k2, (uint32_t)flag, 1);
+                bw_put(kw, (uint32_t)flag, 1);
                 if (!flag) {
                     /* the bits as they were */
                     kbr K2 = K;
                     K2.bit = b0;
-                    for (uint64_t q = b0; q < b1;) { unsigned m = b1 - q > 16 ? 16 : (unsigned)(b1 - q); bw_put(k2, kb_peek16(&K2) >> (16 - m), m); K2.bit += m; q += m; }
+                    for (uint64_t q = b0; q < b1;) { unsigned m = b1 - q > 16 ? 16 : (unsigned)(b1 - q); bw_put(kw, kb_peek16(&K2) >> (16 - m), m); K2.bit += m; q += m; }
                 }
                 if (flag && lowfree) {
                     /* the choice bit, only where both codings were open: a low part equal to the last one, no repeat running */
                     unsigned ds2 = DC - 1;
                     while (DBASE[ds2] > dist - 1) --ds2;
-                    if (((dist - 1 - DBASE[ds2]) & 15) == prevlow) bw_put(k2, (uint32_t)used16, 1);
+                    if (((dist - 1 - DBASE[ds2]) & 15) == prevlow) bw_put(kw, (uint32_t)used16, 1);
                 }
                 obits += b1 - b0;
+                if (target == 3) {
+                    /* the longest nearest match: the token is its flag (and the low distance's choice bit) alone */
+                    uint32_t bd, bl = pred_best(P, pbase + pos, &bd);
+                    if (flag && bl == l0 && bd == dist) {
+                        tk.n = 0; tk.na = 0; tk.acc = 0;
+                        if (lowfree) {
+                            unsigned ds2 = DC - 1;
+                            while (DBASE[ds2] > dist - 1) --ds2;
+                            if (((dist - 1 - DBASE[ds2]) & 15) == prevlow) bw_put(kw, (uint32_t)used16, 1);
+                        }
+                        tok_flag = 1;
+                    }
+                }
                 /* the state after the distance */
                 if (bits && ds > 9) {
                     if (lowrep > 0) lowrep--;
@@ -1961,6 +2036,8 @@ static int walk(int mode, const uint8_t *rec, size_t rn, const rhead *h, const u
         pos += len;
     }
     /* the tail */
+    TOKFLUSH;
+    if (mode == WALK_CONVERT) kw = k2;
     while (K.bit < K.end) { uint64_t r = K.end - K.bit; KSKIP(r > 16 ? 16 : (unsigned)r); }
     if (pos < cn) { seterr(err, errlen, "rar3: the unit's tokens make %llu of its %zu bytes", (unsigned long long)pos, cn); goto fail; }
     rc = 0;
@@ -1974,7 +2051,9 @@ fail:
 #undef KREAD
 #undef KALIGN
 #undef REMAKE
+#undef TOKFLUSH
     free(H);
+    free(tk.p);
     return rc;
 }
 
@@ -1989,13 +2068,13 @@ static int build_any(const uint8_t *rec, size_t rn, const uint8_t *content, size
     memset(&w, 0, sizeof w);
     pred P;
     memset(&P, 0, sizeof P);
-    size_t base = h.layout == 2 ? pwn : 0;
+    size_t base = h.layout >= 2 ? pwn : 0;
     W = malloc(base + cn + 1);
     if (!W) { seterr(err, errlen, "rar3: out of memory"); goto done; }
     if (base) memcpy(W, pw, pwn);
     if (unit_window(&h, content, cn, W + base)) { seterr(err, errlen, "rar3: a transform does not undo"); goto done; }
-    if (h.layout == 2 && pred_init(&P, W, base + cn, (uint32_t)h.dict)) { seterr(err, errlen, "rar3: out of memory"); goto done; }
-    if (walk(WALK_BUILD, rec, rn, &h, W + base, cn, &P, base, &w, NULL, err, errlen)) goto done;
+    if (h.layout >= 2 && pred_init(&P, W, base + cn, (uint32_t)h.dict)) { seterr(err, errlen, "rar3: out of memory"); goto done; }
+    if (walk(WALK_BUILD, 0, rec, rn, &h, W + base, cn, &P, base, &w, NULL, err, errlen)) goto done;
     bw_spill(&w);
     if ((uint64_t)w.n * 8 + w.na < (h.skip + n) * 8) bw_pad(&w);
     if (w.fail) { seterr(err, errlen, "rar3: out of memory"); goto done; }
@@ -2019,12 +2098,24 @@ int r3_build(const uint8_t *rec, size_t rn, const uint8_t *content, size_t cn, u
 int r3_build2(const uint8_t *rec, size_t rn, const uint8_t *content, size_t cn, const uint8_t *pw, size_t pwn, uint8_t *out, size_t n,
               char *err, size_t errlen)
 {
-    if (rn >= 3 && rec[2] != 2) { seterr(err, errlen, "rar3: not an R3LZ/2 record"); return -1; }
+    if (rn >= 3 && rec[2] != 2 && rec[2] != 3) { seterr(err, errlen, "rar3: not an R3LZ/2 or /3 record"); return -1; }
     return build_any(rec, rn, content, cn, pw, pwn, out, n, err, errlen);
 }
 
+static int convert_to(int target, const uint8_t *rec, size_t rn, const uint8_t *content, size_t cn, const uint8_t *pw, size_t pwn, uint32_t dict,
+                      uint8_t **out, size_t *outn, char *err, size_t errlen);
 int r3_convert2(const uint8_t *rec, size_t rn, const uint8_t *content, size_t cn, const uint8_t *pw, size_t pwn, uint32_t dict,
                 uint8_t **out, size_t *outn, char *err, size_t errlen)
+{
+    return convert_to(2, rec, rn, content, cn, pw, pwn, dict, out, outn, err, errlen);
+}
+int r3_convert3(const uint8_t *rec, size_t rn, const uint8_t *content, size_t cn, const uint8_t *pw, size_t pwn, uint32_t dict,
+                uint8_t **out, size_t *outn, char *err, size_t errlen)
+{
+    return convert_to(3, rec, rn, content, cn, pw, pwn, dict, out, outn, err, errlen);
+}
+static int convert_to(int target, const uint8_t *rec, size_t rn, const uint8_t *content, size_t cn, const uint8_t *pw, size_t pwn, uint32_t dict,
+                      uint8_t **out, size_t *outn, char *err, size_t errlen)
 {
     rhead h;
     *out = NULL;
@@ -2039,7 +2130,7 @@ int r3_convert2(const uint8_t *rec, size_t rn, const uint8_t *content, size_t cn
     if (!W || pred_init(&P, W, pwn + cn, dict)) { seterr(err, errlen, "rar3: out of memory"); goto done; }
     if (pwn) memcpy(W, pw, pwn);
     if (unit_window(&h, content, cn, W + pwn)) { seterr(err, errlen, "rar3: a transform does not undo"); goto done; }
-    if (walk(WALK_CONVERT, rec, rn, &h, W + pwn, cn, &P, pwn, NULL, &k2, err, errlen)) goto done;
+    if (walk(WALK_CONVERT, target, rec, rn, &h, W + pwn, cn, &P, pwn, NULL, &k2, err, errlen)) goto done;
     uint64_t kbits = bw_bits(&k2);
     bw_pad(&k2);
     if (k2.fail) { seterr(err, errlen, "rar3: out of memory"); goto done; }
@@ -2052,7 +2143,7 @@ int r3_convert2(const uint8_t *rec, size_t rn, const uint8_t *content, size_t cn
     uint8_t *R = malloc(headn + 40 + k2.n);
     if (!R) { seterr(err, errlen, "rar3: out of memory"); goto done; }
     memcpy(R, rec, headn);
-    R[2] = 2;
+    R[2] = (uint8_t)target;
     size_t k = headn;
 #define V(x) do { uint64_t v_ = (uint64_t)(x); while (v_ >= 0x80) { R[k++] = (uint8_t)(v_ | 0x80); v_ >>= 7; } R[k++] = (uint8_t)v_; } while (0)
     V(dict); V(h.ntok); V(kbits);

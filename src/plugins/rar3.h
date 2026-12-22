@@ -103,12 +103,19 @@ int r3_build(const uint8_t *rec, size_t rn, const uint8_t *content, size_t cn, u
  * distance's low part equals the last one, one bit: 1 for symbol 16 (repeat), 0 for the value; 0: its distance bits
  * follow). The predictor looks over the WINDOW: the bytes before the unit (the caller gives them: up to the dictionary,
  * each earlier unit's window bytes, made by r3_window) and the unit's own window bytes. */
+/* THE PARSE LAYOUT (R3LZ/3, RAR 5's): R3LZ/2 (version byte 3), each token (after its run of literals) preceded by one bit:
+ * 1, a long match whose length and distance are the LONGEST match the window has at its place, nearest on ties, as the
+ * chain of 3-byte prefixes finds it within 16 steps (a match's length counted as its symbol counts it, less the one or two
+ * bytes far distances add; then, where the low distance could be sent either way, the choice bit as R3LZ/2's): nothing more
+ * is kept, its symbol, length bits and distance bits are made again from the match found; 0, the token as R3LZ/2 keeps it. */
+int r3_convert3(const uint8_t *rec, size_t rn, const uint8_t *content, size_t cn, const uint8_t *pw, size_t pwn, uint32_t dict,
+                uint8_t **out, size_t *outn, char *err, size_t errlen);
 /* the window bytes of a coded unit (its content with each transform undone): cn bytes into out */
 int r3_window(const uint8_t *rec, size_t rn, const uint8_t *content, size_t cn, uint8_t *out, char *err, size_t errlen);
 /* a layout 1 unit record as layout 2, over the window pw[0, pwn) before it and the dictionary; *out malloc'd */
 int r3_convert2(const uint8_t *rec, size_t rn, const uint8_t *content, size_t cn, const uint8_t *pw, size_t pwn, uint32_t dict,
                 uint8_t **out, size_t *outn, char *err, size_t errlen);
-/* a layout 2 unit's n packed bytes (pw: the window before it, as when it was made) */
+/* a layout 2 or 3 unit's n packed bytes (pw: the window before it, as when it was made) */
 int r3_build2(const uint8_t *rec, size_t rn, const uint8_t *content, size_t cn, const uint8_t *pw, size_t pwn, uint8_t *out, size_t n,
               char *err, size_t errlen);
 

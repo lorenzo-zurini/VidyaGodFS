@@ -600,7 +600,12 @@ static void case_rr4(void)
     const char *paths[] = { "packed.bin" };
     const unsigned char *want[] = { w.out };
     size_t wn[] = { w.on };
-    ptest_buf rr[6];
+    /* the same archive without the record, to measure each version's record against */
+    ptest_buf nb = { 0 };
+    r4_marker(&nb); r4_main(&nb, 0x40);
+    put_coded(&nb, "packed.bin", &w, 0, 0);
+    r4_end(&nb, 0);
+    ptest_buf rr[6], nr[6];
     char err[256];
     for (int v = 2; v <= 5; ++v) {
         P = v == 2 ? P2 : v == 3 ? P3 : v == 4 ? P4 : P5;
@@ -608,10 +613,16 @@ static void case_rr4(void)
         ptest_buf c;
         CHECK(ps_decode(P, b.p, b.n, &c, &rr[v], err) == VG_OK);
         free(c.p);
+        CHECK(ps_decode(P, nb.p, nb.n, &c, &nr[v], err) == VG_OK);
+        free(c.p);
+        /* versions 2, 3: the record grows by the recovery record; 4, 5: by its header and a segment's entry */
+        if (v < 4) CHECK(rr[v].n + 200 > nr[v].n + rrn);
+        else CHECK(rr[v].n < nr[v].n + 300);
     }
-    fprintf(stderr, "  recovery record of %zu bytes: records %zu, %zu, %zu, %zu\n", rrn, rr[2].n, rr[3].n, rr[4].n, rr[5].n);
-    CHECK(rr[4].n + rrn - 200 < rr[2].n && rr[5].n + rrn - 200 < rr[3].n);
-    for (int v = 2; v <= 5; ++v) free(rr[v].p);
+    fprintf(stderr, "  recovery record of %zu bytes: records %zu, %zu, %zu, %zu (without it %zu, %zu, %zu, %zu)\n", rrn, rr[2].n, rr[3].n, rr[4].n, rr[5].n,
+            nr[2].n, nr[3].n, nr[4].n, nr[5].n);
+    for (int v = 2; v <= 5; ++v) { free(rr[v].p); free(nr[v].p); }
+    free(nb.p);
     free(b.p); free(w.b.p); free(w.out);
 }
 
@@ -777,6 +788,53 @@ static void case_v3_smaller(void)
     free(b.p); free(w.b.p); free(w.out);
 }
 
+/* version 5 over a stream parsed as WinRAR mostly parses: at each place the longest match, nearest on ties (among the
+ * first 8 earlier places with the same three bytes): its matches are predicted, so its record is much smaller than
+ * version 3's, and the stream comes back bit for bit */
+static void case_v5_predicted(void)
+{
+    const char *words[] = { "alpha ", "beta ", "gamma ", "delta ", "epsilon ", "zeta ", "eta ", "theta ", "iota\n" };
+    unsigned char t[7800];
+    size_t tn = 0;
+    uint32_t x = 11;
+    while (tn < sizeof t - 16) {
+        x = x * 1103515245u + 12345u;
+        for (const char *q = words[(x >> 16) % 9]; *q; ++q) t[tn++] = (unsigned char)*q;
+    }
+    r3w w = { 0 };
+    w_tables(&w);
+    size_t pos = 0, predicted = 0;
+    while (pos < tn) {
+        uint32_t best = 0, bd = 0;
+        unsigned seen = 0;
+        for (size_t q = pos; q-- > 0 && pos - q <= 0x1fff && seen < 8 && pos + 3 <= tn;) {
+            if (memcmp(t + q, t + pos, 3)) continue;
+            ++seen;
+            uint32_t m = 0;
+            while (m < 255 && pos + m < tn && t[q + m] == t[pos + m]) ++m;
+            if (m > best) { best = m; bd = (uint32_t)(pos - q); }
+        }
+        if (best >= 3) { w_match(&w, best, bd); pos += best; ++predicted; }
+        else w_lit(&w, t[pos++]);
+    }
+    CHECK(w.on == tn && !memcmp(w.out, t, tn));
+    w_eof(&w, 0);
+    w_end(&w);
+    ptest_buf b = { 0 };
+    r4_marker(&b); r4_main(&b, 0);
+    put_coded(&b, "words.txt", &w, 0, 0);
+    r4_end(&b, 0);
+    ps_later_version(P3, P5, "version 5 against version 3", b.p, b.n, 1.0);
+    ptest_buf c3, r3, c5, r5;
+    char err[256];
+    if (ps_decode(P3, b.p, b.n, &c3, &r3, err) == VG_OK && ps_decode(P5, b.p, b.n, &c5, &r5, err) == VG_OK) {
+        fprintf(stderr, "  %zu longest-nearest matches: record version 3 %zu, version 5 %zu bytes (stream %zu)\n", predicted, r3.n, r5.n, w.b.n);
+        CHECK(r5.n * 3 < r3.n * 2);
+        free(c3.p); free(r3.p); free(c5.p); free(r5.p);
+    } else CHECK(0);
+    free(b.p); free(w.b.p); free(w.out);
+}
+
 int main(int argc, char **argv)
 {
     int v = 1, ai = 1;
@@ -815,6 +873,7 @@ int main(int argc, char **argv)
         case_v2_refused();
     }
     case_v3_smaller();
+    case_v5_predicted();
     P = P4;
     fprintf(stderr, "version 4, RAR 2.0 audio\n");
     case_rar20_audio();

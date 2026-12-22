@@ -1254,7 +1254,7 @@ static int cf_put(cfile *F, const r3_unit *u, const unsigned char *rec, const un
             unsigned char *r2 = NULL;
             size_t r2n = 0;
             char e2[256];
-            if (r3_convert2(rec, u->rec_n, content, (size_t)u->out_n, g->b, g->n, g->dict, &r2, &r2n, e2, sizeof e2) == 0) {
+            if ((F->ext ? r3_convert3 : r3_convert2)(rec, u->rec_n, content, (size_t)u->out_n, g->b, g->n, g->dict, &r2, &r2n, e2, sizeof e2) == 0) {
                 size_t specmax = 10 + 20 * g->np;
                 unsigned char *sr = malloc(specmax + r2n);
                 if (!sr) { free(r2); return -1; }
