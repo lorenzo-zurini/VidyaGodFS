@@ -13904,3 +13904,48 @@ TEST(arc_small2_through_the_host) {
         }
     }
 }
+
+// arc-small2-b (12-22): Far Cry 2's sound objects, sound packs and textures listed through the host
+TEST(arc_small2b_through_the_host) {
+    std::string Text;
+    for (int I = 0; Text.size() < 20000; ++I) Text += "worlds_english.dat \x01KPS TBX " + std::to_string(I % 29) + "\r\n";
+    const std::vector<uint8_t> T(Text.begin(), Text.end());
+    auto U32 = [](std::vector<uint8_t> &B, uint32_t V) { for (int I = 0; I < 4; ++I) B.push_back(uint8_t(V >> (8 * I))); };
+    auto Obj = [&](std::vector<uint8_t> &B, uint32_t Cls, size_t N, size_t From) {
+        U32(B, 0x10001F02u); U32(B, 40); B.insert(B.end(), T.begin(), T.begin() + 16); U32(B, 0); U32(B, 0); U32(B, Cls << 24); U32(B, 2);
+        for (char C : std::string("OggS")) B.push_back(uint8_t(C));
+        B.insert(B.end(), T.begin() + long(From), T.begin() + long(From + N - 4));
+    };
+    auto Listed = [](const char *Name, const std::vector<uint8_t> &F, const std::string &Path, size_t At, size_t N) {
+        const vg_plugin *P = plugins::Find(Name, 1);
+        CHECK(P != nullptr);
+        if (!P) return;
+        MemByteSource Src(F);
+        std::vector<plugins::Member> Ms; std::string Err;
+        CHECK(plugins::List(*P, Src, Ms, Err));
+        const plugins::Member *M = NxFind(Ms, Path);
+        CHECK(M && M->where == VG_IN_CONTAINER && M->size == N && M->extents.size() == 1 && M->extents[0].at == At);
+        if (!M) std::cerr << "  " << Name << ": no " << Path << " (" << Err << ")\n";
+    };
+    {
+        std::vector<uint8_t> A;
+        Obj(A, 0x50, 900, 100);
+        Listed("DUNSND", A, "data.ogg", 40, 900);
+    }
+    {
+        std::vector<uint8_t> A = { 1, 'K', 'P', 'S' };
+        U32(A, 1); U32(A, 0x4EEC3B);
+        U32(A, 1); U32(A, 0x4EEC3C); U32(A, 40 + 128); Obj(A, 0x20, 128, 0);
+        const size_t At = A.size() + 12 + 40;
+        U32(A, 1); U32(A, 0x4EEC3D); U32(A, 40 + 701); Obj(A, 0x30, 701, 300);
+        while (A.size() % 4) A.push_back(7);
+        Listed("DUNSPK", A, "0001.ogg", At, 701);
+    }
+    {
+        std::vector<uint8_t> A = { 'T', 'B', 'X', 0 };
+        U32(A, 11); U32(A, 32); A.resize(32, 0);
+        for (char C : std::string("DDS ")) A.push_back(uint8_t(C));
+        U32(A, 124); A.insert(A.end(), T.begin(), T.begin() + 2000);
+        Listed("DUNXBT", A, "data.dds", 32, A.size() - 32);
+    }
+}
