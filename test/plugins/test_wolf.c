@@ -225,6 +225,24 @@ int main(int argc, char **argv)
         rr.size = v.n;
         v.p[2] = 5;   /* (the first sprite after the first sound) */
         CHECK(!P->recognise(&rr));
+        v.p[2] = 2;
+        CHECK(P->recognise(&rr));
+        {   /* a byte past the last page; no walls; the sounds' list not last */
+            ptest_buf w = { 0 };
+            ptest_buf_write(&w, v.p, v.n); w8(&w, 0);
+            ptest_mem wm;
+            vg_reader wr = ptest_reader(&wm, w.p, w.n);
+            CHECK(!P->recognise(&wr));
+            CHECK(do_list(w.p, w.n, NULL, &l, err) == VG_ERR && strstr(err, "end at the file's end"));
+            free_listing(&l);
+            v.p[2] = 0;
+            CHECK(!P->recognise(&rr));
+            v.p[2] = 2; v.p[4] = 6;
+            CHECK(!P->recognise(&rr));
+            v.p[4] = 4;
+            CHECK(P->recognise(&rr));
+            free(w.p);
+        }
         /* a small file of a count of 1 and zeros (Sonic CD's StageConfig.bin) is not a page file */
         static const unsigned char cfg[24] = { 1, 0 };
         ptest_mem cm;

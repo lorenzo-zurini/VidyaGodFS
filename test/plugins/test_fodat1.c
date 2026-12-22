@@ -117,6 +117,20 @@ int main(int argc, char **argv)
         if (!strstr(err, why[bad])) fprintf(stderr, "  bad %d: %s\n", bad, err);
         free_listing(&l); free(x.p);
     }
+    /* a control byte in a file's name; a folder with no files */
+    {
+        ff1 g[3] = { files[0], files[1], files[2] };
+        g[1].name = "MISC\x01.MSG";
+        ptest_buf x = make_dat1(g, 3, 0);
+        CHECK(do_list(x.p, x.n, NULL, &l, err) == VG_ERR && strstr(err, "not text"));
+        free_listing(&l); free(x.p);
+        ptest_buf y = { 0 };
+        wb32(&y, 1); wb32(&y, 10); wb32(&y, 0); wb32(&y, 0); w8(&y, 3); ptest_buf_write(&y, "ART", 3);
+        wb32(&y, 0); wb32(&y, 0); wb32(&y, 16); wb32(&y, 0);
+        for (int i = 0; i < 40; ++i) w8(&y, 0);
+        CHECK(do_list(y.p, y.n, NULL, &l, err) == VG_ERR && strstr(err, "no files"));
+        free_listing(&l); free(y.p);
+    }
     /* a TGA's header (00 00 02 00, zeros, sizes) is not a Fallout data file */
     {
         unsigned char tga[200] = { 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 1, 0x20, 8 };
