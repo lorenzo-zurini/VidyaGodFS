@@ -93,6 +93,22 @@ int main(int argc, char **argv)
         CHECK(P->recognise(&ro));
         free(a.p);
     }
+    /* (arc-recognise) a "scenario" of 5 empty stored chunks and a sum of 0 (29 zero bytes: HeXen's REJECT lump); with
+     * one byte in each chunk and its sum it is one */
+    {
+        unsigned char z[29] = { 0 };
+        ptest_mem mz;
+        vg_reader rz = ptest_reader(&mz, z, sizeof z);
+        CHECK(!P->recognise(&rz));
+        ptest_buf q = { 0 };
+        for (int i = 0; i < 5; ++i) { w8(&q, 0); w32(&q, 1); w8(&q, (unsigned)(i + 1)); }
+        uint32_t qs = 0;
+        for (size_t i = 0; i < q.n; ++i) qs += q.p[i];
+        w32(&q, qs);
+        rz = ptest_reader(&mz, q.p, q.n);
+        CHECK(P->recognise(&rz));
+        free(q.p);
+    }
     /* (arc-recognise) an object of an empty chunk (a 21-byte Unreal export, a WAD's REJECT lump had this shape) */
     {
         ptest_buf a = { 0 };
