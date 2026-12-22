@@ -7,12 +7,26 @@
  * Version 2 runs the same cases, and archives of folders of a branch converter (x86, ARM, SPARC) and LZMA or LZMA2, in
  * both coder orders (7-Zip writes the coder first), one of them kept; its folder entries are folders, not empty files.
  *
- * Extra arguments are real .7z files (or path:offset:size ranges) to code too (read only, with version 2).
+ * Version 4 (two-thread LZMA): an input made so that the LZMA SDK's two-thread match finder and its one-thread one
+ * report different matches (a string whose 4-byte hash bucket holds 60 other strings, inserted so that it lies 60 deep
+ * in the bucket's binary tree, past the finder's cut: the one-thread finder still finds it through its 3-byte hash and
+ * measures it, the two-thread one reports 3 bytes) is coded with the two-thread finder as 7-Zip 9.x and 4.x ran it: a
+ * plain LZMA folder (9.20 pricing), a BCJ + LZMA folder (SDK 4.x pricing), a BCJ2 folder's main stream (SDK 4.x) and an
+ * LZMA2 folder at fb 128 on two threads; version 3 keeps each of these streams, version 4 makes each again.
+ *
+ * Version 4 (PPMd folders): 7-Zip's own PPMd streams (a short one byte for byte, a long one whose model's memory fills
+ * and restarts many times by its size and CRC-32, both made by 7-Zip 26.06 from the inputs below) are made again by our
+ * encoder; archives of PPMd folders, alone and after a BCJ filter, are made again from records of a few bytes; a PPMd
+ * stream our encoder does not make (a byte past its end) is kept; version 3 refuses them; damage is refused.
+ *
+ * Extra arguments are real .7z files (or path:offset:size ranges) to code too (read only, with version 2; with
+ * SEVENZIP_VERSION=3 or 4, that version).
  */
 #include "plist.h"
 #include "bcj.h"
 #include "bcj2.h"
 #include "lzmaenc.h"
+#include "rar3ppm.h"
 
 #include <zlib.h>
 
@@ -67,6 +81,7 @@ typedef struct fold {
 static void coder(ptest_buf *h, const fold *F)
 {
     if (F->coder == 0) { b_u8(h, 0x01); b_u8(h, 0x00); }
+    else if (F->coder == 3) { b_u8(h, 0x23); b_put(h, "\x03\x04\x01", 3); num(h, 5); b_put(h, F->props, 5); }   /* PPMd */
     else if (F->coder == 2) { b_u8(h, 0x21); b_u8(h, 0x21); num(h, 1); b_u8(h, F->props[0]); }
     else { b_u8(h, 0x23); b_u8(h, 3); b_u8(h, 1); b_u8(h, 1); num(h, 5); b_put(h, F->props, 5); }
 }
@@ -384,13 +399,17 @@ static void lzma1x(ptest_buf *o, unsigned char props[5], const unsigned char *d,
  * BCJ2's rule does not make); 2 the main stream at a setting no list has (kept in the record); 3 7-Zip 4.x's (SDK 4.x
  * pricing, BT2 for call and jump); 4 the first-file rule (bcj2.h). Version 3 makes it again from its output, with a record of a few hundred bytes
  * (how 2: the main stream's size more); version 2 refuses it. */
+static size_t mt_input(unsigned char *d);
+static void lzma1mt(ptest_buf *o, unsigned char props[5], const unsigned char *d, size_t n, uint32_t dict, int fb, int sdk4, int mt);
 static void case_bcj2(const vg_plugin *P2, const vg_plugin *P3, int how)
 {
     rs_ = 0x51ED270B1234567ull + (uint64_t)how;
     size_t n1 = 90000, n = 150000;
     unsigned char *in = malloc(n);
     for (size_t i = 0; i < n; ++i) in[i] = rnd_() % 3 ? (unsigned char)"\x8B\x45\x08\x50\x6A\x00\xC3\x55"[rnd_() % 8] : (unsigned char)rnd_();
-    for (size_t i = 0; i + 8 < n; i += 3 + rnd_() % 29) {
+    size_t mn = 0;
+    if (how == 5) { unsigned char *mb = malloc(8000); mn = mt_input(mb); memcpy(in + n - mn, mb, mn); free(mb); }
+    for (size_t i = 0; i + 8 < n - mn; i += 3 + rnd_() % 29) {   /* (how 5: the two finders' input left as it is) */
         size_t at = i;
         unsigned k = rnd_() % 4;
         if (k == 0) in[at] = 0xE9; else if (k == 1) { in[at] = 0x0F; in[++at] = 0x84; } else in[at] = 0xE8;
@@ -403,8 +422,9 @@ static void case_bcj2(const vg_plugin *P2, const vg_plugin *P3, int how)
     CHECK(bcj2_encode(in, n, &R, exc, how == 1 ? 3 : 0, &o) == 0);
     ptest_buf pm = { 0 }, pc = { 0 }, pj = { 0 };
     unsigned char prm[5], prc[5], prj[5];
-    int s4 = how == 3;
-    lzma1x(&pm, prm, o.main_, o.mainn, 3, 0, how == 2 ? 100 : 64, 4, s4);
+    int s4 = how == 3 || how == 5;
+    if (how == 5) lzma1mt(&pm, prm, o.main_, o.mainn, 1u << 16, 64, 1, 2);   /* (7-Zip 4.x's main stream on two finder threads) */
+    else lzma1x(&pm, prm, o.main_, o.mainn, 3, 0, how == 2 ? 100 : 64, 4, s4);
     /* (call and jump: 9.x at fb 128 BT4; 4.x at fb 64 BT2; how 4: 9.x at fb 64 BT2, lc3 lp0 as 7-Zip 9.x writes them too) */
     const int cfb = s4 || how == 4 ? 64 : 128, chb = s4 || how == 4 ? 2 : 4, clc = how == 4 ? 3 : 0, clp = how == 4 ? 0 : 2;
     lzma1x(&pc, prc, o.call, o.calln, clc, clp, cfb, chb, s4);
@@ -439,7 +459,12 @@ static void case_bcj2(const vg_plugin *P2, const vg_plugin *P3, int how)
     CHECK(ps_decode(P2, a.p, a.n, &c, &r, err) != VG_OK);
     free(c.p); free(r.p);
     char what[96];
-    snprintf(what, sizeof what, "version 3: a BCJ2 folder (%s)", how == 0 ? "7-Zip 9.x" : how == 1 ? "an exception" : how == 2 ? "a stream kept" : how == 3 ? "7-Zip 4.x" : "the first file's size unknown");
+    snprintf(what, sizeof what, "version %d: a BCJ2 folder (%s)", how == 5 ? 4 : 3, how == 0 ? "7-Zip 9.x" : how == 1 ? "an exception" : how == 2 ? "a stream kept" : how == 3 ? "7-Zip 4.x" : how == 5 ? "7-Zip 4.x, its main stream on two finder threads" : "the first file's size unknown");
+    if (how == 5) {   /* version 3 keeps the main stream */
+        CHECK(ps_decode(P3, a.p, a.n, &c, &r, err) == VG_OK && r.n > pm.n);
+        free(c.p); free(r.p);
+        P3 = vg_plugin_find("SEVENZIP", 4);
+    }
     if (ps_round_trip(P3, what, a.p, a.n, &c, &r, 20)) {
         CHECK(c.n == n && memcmp(c.p, in, n) == 0);
         fprintf(stderr, "  %zu bytes, record %zu (main stream %zu)\n", a.n, r.n, pm.n);
@@ -472,6 +497,230 @@ static void case_bcj2(const vg_plugin *P2, const vg_plugin *P3, int how)
     free(o.main_); free(o.call); free(o.jump); free(o.rc); free(in);
 }
 
+/* (version 4) words drawn from a small vocabulary, a line break now and then (the inputs 7-Zip coded below) */
+static unsigned char *ppm_text(size_t n, uint64_t seed)
+{
+    static const char *const W[] = { "the", "sims", "world", "patch", "release", "crack", "group", "date", "of", "and", "notes",
+                                     "install", "copy", "files", "over", "game", "folder", "enjoy", "support", "buy", "it" };
+    unsigned char *p = malloc(n + 16);
+    rs_ = seed;
+    size_t i = 0;
+    while (i < n) {
+        const char *w = W[rnd_() % 21];
+        while (*w && i < n) p[i++] = (unsigned char)*w++;
+        if (i < n) p[i++] = rnd_() % 11 ? ' ' : '\n';
+    }
+    return p;
+}
+
+static void pput(void *a, uint8_t c) { b_u8((ptest_buf *)a, c); }
+/* our PPMd encoder's stream of d[0, n) at order and memory; its 5 property bytes */
+static void ppmd(ptest_buf *o, unsigned char props[5], const unsigned char *d, size_t n, unsigned order, uint32_t mem)
+{
+    r3ppm *m = r3ppm_new();
+    CHECK(m && r3ppm_enc_start7z(m, order, mem, pput, o) == 0);
+    for (size_t i = 0; i < n; ++i) CHECK(r3ppm_enc_char(m, d[i]) == 0);
+    r3ppm_enc_flush(m);
+    r3ppm_free(m);
+    props[0] = (unsigned char)order;
+    for (int i = 0; i < 4; ++i) props[1 + i] = (unsigned char)(mem >> (8 * i));
+}
+
+typedef struct pget_ { const unsigned char *p; size_t n, i; } pget_;
+static int pget(void *a) { pget_ *g = a; return g->i < g->n ? g->p[g->i++] : -1; }
+
+/* (version 4) PPMd folders */
+static void case_ppmd(const vg_plugin *P3, const vg_plugin *P4)
+{
+    /* 7-Zip 26.06, -m0=PPMd:o=6:mem=16m, of ppm_text(400, 7): its packed stream */
+    static const char K1[] =
+        "006f0900cf56699f3951918f7e6e95d566a07128cd19666329e1a874a8d00de0c6565a609c529a75a7aede5021abf5580d18d2cd27381e86"
+        "482c9b6054d73fe90f87706dfa10926eac404847198d453692c414ebb8e03fa8af1530c3242d64f349c133051a0fb3f769ec76631342cc79"
+        "fde52849335f7a46e476371116e75d7c3507e38293d13645f08a1ccf46bb00a209d200";
+    unsigned char k1[147];
+    for (size_t i = 0; i < sizeof k1; ++i) { unsigned v; sscanf(K1 + 2 * i, "%2x", &v); k1[i] = (unsigned char)v; }
+    unsigned char *t1 = ppm_text(400, 7), *t2 = ppm_text(300000, 9);
+    unsigned char pr[5];
+    ptest_buf s1 = { 0 }, s2 = { 0 };
+    ppmd(&s1, pr, t1, 400, 6, 16u << 20);
+    CHECK(s1.n == sizeof k1 && memcmp(s1.p, k1, sizeof k1) == 0);
+    /* 7-Zip's -m0=PPMd:o=8:mem=64k of ppm_text(300000, 9): 50,898 bytes, CRC-32 bd75b606 (the model restarts often) */
+    ppmd(&s2, pr, t2, 300000, 8, 64u << 10);
+    CHECK(s2.n == 50898 && (uint32_t)crc32(0, s2.p, (uInt)s2.n) == 0xbd75b606u);
+    /* and our decoder reads 7-Zip's stream back */
+    {
+        r3ppm *m = r3ppm_new();
+        pget_ g = { k1, sizeof k1, 0 };
+        int ok = m && r3ppm_start7z(m, 6, 16u << 20, pget, &g) == 0;
+        for (size_t i = 0; ok && i < 400; ++i) ok = r3ppm_char(m) == t1[i];
+        CHECK(ok);
+        r3ppm_free(m);
+        unsigned char bad[sizeof k1];
+        memcpy(bad, k1, sizeof k1); bad[0] = 1;   /* the coder's first byte is always 0 */
+        m = r3ppm_new(); g.p = bad; g.i = 0;
+        CHECK(m && r3ppm_start7z(m, 6, 16u << 20, pget, &g) != 0);
+        g.i = 0; g.p = k1;
+        CHECK(r3ppm_start7z(m, 1, 16u << 20, pget, &g) != 0 && (g.i = 0, r3ppm_start7z(m, 65, 16u << 20, pget, &g) != 0));
+        r3ppm_free(m);
+    }
+    /* an archive: folder 0 PPMd (7-Zip's stream, two files), folder 1 BCJ x86 + PPMd (ours), folder 2 PPMd whose stream
+     * has a byte past its end (no encoder writes it: kept) */
+    unsigned char *x86 = malloc(60000);
+    for (size_t i = 0; i < 60000; ++i) x86[i] = (unsigned char)(ps_rnd() % 9 == 0 ? 0xE8 : "\x55\x8b\xec\x83\xc4\x50\x53\x00\xff"[ps_rnd() % 9]);
+    unsigned char *f1 = malloc(60000);
+    memcpy(f1, x86, 60000); vgbcj_buffer(VGBCJ_X86, 0, 1, f1, 60000);
+    fold F[3];
+    memset(F, 0, sizeof F);
+    F[0].coder = 3; F[0].nprops = 5; ppmd(&F[0].pack, F[0].props, t2, 300000, 8, 64u << 10); F[0].unpack = 300000; F[0].nsub = 2; F[0].sub[0] = 123456;
+    F[1].coder = 3; F[1].nprops = 5; ppmd(&F[1].pack, F[1].props, f1, 60000, 4, 1u << 20); F[1].unpack = 60000; F[1].nsub = 1; F[1].filter = VGBCJ_X86; F[1].order = 1;
+    F[2].coder = 3; F[2].nprops = 5; ppmd(&F[2].pack, F[2].props, t1, 400, 6, 16u << 20); b_u8(&F[2].pack, 0x5A); F[2].unpack = 400; F[2].nsub = 1;
+    const char *names[] = { "notes/a.txt", "notes/b.txt", "game.exe", "readme.txt" };
+    ptest_buf a, c, rec;
+    char err[256] = "";
+    for (int enc = 0; enc < 2; ++enc) {
+        make(&a, F, 3, names, 4, 0, enc);
+        CHECK(ps_recognise(P4, a.p, a.n) == 1);
+        CHECK(ps_decode(P3, a.p, a.n, &c, &rec, err) != VG_OK);   /* (version 3 does not read PPMd) */
+        { listing L3; CHECK(ps_list(P3, a.p, a.n, &L3, err) != VG_OK); ps_free_listing(&L3); }
+        free(c.p); free(rec.p);
+        if (ps_round_trip(P4, enc ? "version 4: PPMd folders, encoded header" : "version 4: PPMd folders", a.p, a.n, &c, &rec, 40)) {
+            listing L;
+            CHECK(ps_list(P4, a.p, a.n, &L, err) == VG_OK && L.n >= 4 && L.order_ok && L.parents_ok);
+            CHECK(ps_member_is(&L, "notes/a.txt", c.p, t2, 123456) && ps_member_is(&L, "notes/b.txt", c.p, t2 + 123456, 300000 - 123456));
+            CHECK(ps_member_is(&L, "game.exe", c.p, x86, 60000) && ps_member_is(&L, "readme.txt", c.p, t1, 400));
+            ps_free_listing(&L);
+            /* the record: the header, folder 2's stream (kept), a few bytes for each made folder */
+            fprintf(stderr, "  %zu bytes, content %zu, record %zu\n", a.n, c.n, rec.n);
+            CHECK(rec.n > F[2].pack.n && rec.n < F[2].pack.n + 700);
+            if (!enc) ps_hostile_record(P4, &c, &rec, a.n, rec.n, 60);
+            /* a K_PPMD segment's properties changed: the stream no longer comes out the same */
+            unsigned char *q = NULL;
+            for (size_t i = 0; i + 5 <= rec.n && !q; ++i) if (!memcmp(rec.p + i, F[0].props, 5)) q = rec.p + i;
+            CHECK(q != NULL);
+            if (q) { CHECK(enc_all(P4, &c, &rec, a.p, a.n) == 1); q[0] = 7; CHECK(enc_all(P4, &c, &rec, a.p, a.n) != 1); q[0] = F[0].props[0]; }
+            free(c.p); free(rec.p);
+        }
+        if (!enc) ps_hostile_container(P4, a.p, a.n, a.n, 40);
+        free(a.p);
+    }
+    /* damage: folder 0's stream's first byte not 0: refused */
+    make(&a, F, 3, names, 4, 0, 0);
+    a.p[32] = 1;
+    CHECK(ps_decode(P4, a.p, a.n, &c, &rec, err) != VG_OK);
+    free(c.p); free(rec.p); free(a.p);
+    for (int i = 0; i < 3; ++i) free(F[i].pack.p);
+    free(s1.p); free(s2.p); free(t1); free(t2); free(x86); free(f1);
+}
+
+/* (version 4) the input above: filler, the string, 60 strings of its 4-byte hash bucket (none starting "ab", none with
+ * its 3-byte hash), closest below it first, then the string again, filler; n bytes from d (room for 8000) */
+static size_t mt_input(unsigned char *d)
+{
+    static uint32_t crc[256];
+    for (uint32_t i = 0; i < 256; ++i) { uint32_t r = i; for (int j = 0; j < 8; ++j) r = (r >> 1) ^ (0xEDB88320u & (0u - (r & 1))); crc[i] = r; }
+    const unsigned char S[16] = "abcdefghijklmnop";
+    const unsigned t = (crc[S[0]] ^ S[1] ^ ((uint32_t)S[2] << 8) ^ (crc[S[3]] << 5)) & 0xFFFF;   /* (the mask of a 64 KiB dictionary) */
+    /* the bucket's strings just below S's first 4 bytes, closest first: p0 below 'a', then by p1, p2, p3 */
+    unsigned char keys[60][4];
+    int nk = 0;
+    for (int p0 = 'a' - 1; p0 >= 0 && nk < 60; --p0) {
+        unsigned char b[256][4];
+        int nb = 0;
+        for (int p3 = 0; p3 < 256; ++p3) {
+            if (p3 == 'd') continue;
+            const unsigned x = (t ^ crc[p0] ^ (crc[p3] << 5)) & 0xFFFF;
+            b[nb][0] = (unsigned char)p0; b[nb][1] = (unsigned char)(x & 255); b[nb][2] = (unsigned char)(x >> 8); b[nb][3] = (unsigned char)p3; nb++;
+        }
+        for (int i = 0; i < nb; ++i) for (int j = i + 1; j < nb; ++j) if (memcmp(b[j], b[i], 4) > 0) { unsigned char tt[4]; memcpy(tt, b[i], 4); memcpy(b[i], b[j], 4); memcpy(b[j], tt, 4); }
+        for (int i = 0; i < nb && nk < 60; ++i) memcpy(keys[nk++], b[i], 4);
+    }
+    size_t n = 0;
+    uint64_t r = 88172645463325252ull;
+#define MT_FILL(m) for (int q = 0; q < (m); ++q) { r ^= r << 13; r ^= r >> 7; r ^= r << 17; d[n++] = (unsigned char)('A' + (r >> 20) % 26); }
+    MT_FILL(3000);
+    memcpy(d + n, S, 16); n += 16;
+    MT_FILL(40);
+    for (int i = 0; i < 60; ++i) { memcpy(d + n, keys[i], 4); n += 4; MT_FILL(20); }
+    memcpy(d + n, S, 16); n += 16;
+    MT_FILL(3000);
+#undef MT_FILL
+    return n;
+}
+
+/* an LZMA stream of d[0, n) (lc3 lp0 pb2, dict, fb, BT4) on mt finder threads, priced as SDK 9.20 or 4.x */
+static void lzma1mt(ptest_buf *o, unsigned char props[5], const unsigned char *d, size_t n, uint32_t dict, int fb, int sdk4, int mt)
+{
+    src_ s = { d, n };
+    Lzma1Step *e = Lzma1StepNew2(sdk4, dict, 3, 0, 2, fb, 1, 1, 4, mt, 0, rdf, &s, n);
+    CHECK(e != NULL);
+    int end = 0;
+    while (e && !end) { const uint8_t *q; size_t k; if (Lzma1StepNext(e, &q, &k, &end)) break; b_put(o, q, k); }
+    Lzma1StepFree(e);
+    props[0] = 0x5D;
+    for (int i = 0; i < 4; ++i) props[1 + i] = (unsigned char)(dict >> (8 * i));
+}
+
+/* (version 4) streams of 7-Zip's two-thread finder: plain LZMA (9.20), BCJ + LZMA (4.x), LZMA2 at fb 128 */
+static void case_mt(const vg_plugin *P3, const vg_plugin *P4)
+{
+    unsigned char *m = malloc(8000);
+    const size_t mn = mt_input(m);
+    /* the two finders' streams differ (else this case has no teeth) */
+    {
+        unsigned char pr[5];
+        ptest_buf a1 = { 0 }, a2 = { 0 }, b1 = { 0 }, b2 = { 0 };
+        lzma1mt(&a1, pr, m, mn, 1u << 16, 64, 0, 1); lzma1mt(&a2, pr, m, mn, 1u << 16, 64, 0, 2);
+        lzma1mt(&b1, pr, m, mn, 1u << 16, 32, 1, 1); lzma1mt(&b2, pr, m, mn, 1u << 16, 32, 1, 2);
+        CHECK(a1.n != a2.n || memcmp(a1.p, a2.p, a1.n));
+        CHECK(b1.n != b2.n || memcmp(b1.p, b2.p, b1.n));
+        free(a1.p); free(a2.p); free(b1.p); free(b2.p);
+    }
+    /* an LZMA2 input with long repeats (fb 128 and fb 64 parse it apart), then the input above */
+    const size_t ln = 200000;
+    unsigned char *l2 = ps_bytes(ln, 0);
+    for (size_t i = 50000; i + 300 < ln; i += 997) memcpy(l2 + i, l2 + i - 40000 + (i % 7), 300);
+    memcpy(l2 + ln - mn, m, mn);
+    /* x86 code with calls, and the input above (for the BCJ folder) */
+    const size_t xn = 40000 + mn;
+    unsigned char *x = malloc(xn), *xf = malloc(xn);
+    for (size_t i = 0; i < 40000; ++i) x[i] = (unsigned char)(ps_rnd() % 9 == 0 ? 0xE8 : "\x55\x8b\xec\x83\xc4\x50\x53\x00\xff"[ps_rnd() % 9]);
+    memcpy(x + 40000, m, mn);
+    memcpy(xf, x, xn); vgbcj_buffer(VGBCJ_X86, 0, 1, xf, xn);
+    fold F[3];
+    memset(F, 0, sizeof F);
+    F[0].coder = 1; F[0].nprops = 5; lzma1mt(&F[0].pack, F[0].props, m, mn, 1u << 16, 64, 0, 2); F[0].unpack = mn; F[0].nsub = 1;
+    F[1].coder = 1; F[1].nprops = 5; lzma1mt(&F[1].pack, F[1].props, xf, xn, 1u << 16, 32, 1, 2); F[1].unpack = xn; F[1].nsub = 1;
+    F[1].filter = VGBCJ_X86; F[1].order = 1;
+    F[2].coder = 2; F[2].props[0] = 16; F[2].nprops = 1; lzma2(&F[2].pack, l2, ln, 16, 128, 2); F[2].unpack = ln; F[2].nsub = 1;
+    {   /* (and LZMA2 at fb 128 is not what fb 64 or fb 273 make of it) */
+        ptest_buf q = { 0 }, q2 = { 0 };
+        lzma2(&q, l2, ln, 16, 64, 2); lzma2(&q2, l2, ln, 16, 273, 2);
+        CHECK((q.n != F[2].pack.n || memcmp(q.p, F[2].pack.p, q.n)) && (q2.n != F[2].pack.n || memcmp(q2.p, F[2].pack.p, q2.n)));
+        free(q.p); free(q2.p);
+    }
+    const char *names[] = { "text.txt", "game.exe", "data.bin" };
+    ptest_buf a, c, rec;
+    char err[256] = "";
+    make(&a, F, 3, names, 3, 0, 1);
+    size_t all = F[0].pack.n + F[1].pack.n + F[2].pack.n;
+    CHECK(ps_decode(P3, a.p, a.n, &c, &rec, err) == VG_OK && rec.n > all);   /* (version 3: the three streams kept) */
+    fprintf(stderr, "  version 3: %zu bytes, record %zu (streams %zu)\n", a.n, rec.n, all);
+    free(c.p); free(rec.p);
+    if (ps_round_trip(P4, "version 4: two-thread LZMA and LZMA2 at fb 128", a.p, a.n, &c, &rec, 30)) {
+        fprintf(stderr, "  version 4: record %zu\n", rec.n);
+        CHECK(rec.n < 600);
+        listing L;
+        CHECK(ps_list(P4, a.p, a.n, &L, err) == VG_OK);
+        CHECK(ps_member_is(&L, "text.txt", c.p, m, mn) && ps_member_is(&L, "game.exe", c.p, x, xn) && ps_member_is(&L, "data.bin", c.p, l2, ln));
+        ps_free_listing(&L);
+        ps_hostile_record(P4, &c, &rec, a.n, rec.n, 40);
+        free(c.p); free(rec.p);
+    }
+    free(a.p);
+    for (int i = 0; i < 3; ++i) free(F[i].pack.p);
+    free(m); free(l2); free(x); free(xf);
+}
+
 static void real(const char *spec)
 {
     size_t n;
@@ -485,10 +734,12 @@ static void real(const char *spec)
 int main(int argc, char **argv)
 {
     const vg_plugin *P1 = vg_plugin_find("SEVENZIP", 1), *P2 = vg_plugin_find("SEVENZIP", 2), *P3 = vg_plugin_find("SEVENZIP", 3);
-    CHECK(P1 != NULL && P2 != NULL && P3 != NULL);
-    if (!P1 || !P2 || !P3) return PTEST_DONE();
+    const vg_plugin *P4 = vg_plugin_find("SEVENZIP", 4);
+    CHECK(P1 != NULL && P2 != NULL && P3 != NULL && P4 != NULL);
+    if (!P1 || !P2 || !P3 || !P4) return PTEST_DONE();
     CHECK(P1->nsides == 0 && P1->decode && P1->encoder_open && P2->nsides == 0 && P2->decode && P2->encoder_open);
-    P = argc > 1 ? (getenv("SEVENZIP_VERSION") && atoi(getenv("SEVENZIP_VERSION")) == 3 ? P3 : P2) : P1;
+    const int ev = getenv("SEVENZIP_VERSION") ? atoi(getenv("SEVENZIP_VERSION")) : 2;
+    P = argc > 1 ? (ev == 4 ? P4 : ev == 3 ? P3 : P2) : P1;
     for (int i = 1; i < argc; ++i) real(argv[i]);
     if (argc > 1) return PTEST_DONE();
     for (int v = 1; v <= 2; ++v) {
@@ -504,5 +755,15 @@ int main(int argc, char **argv)
     fprintf(stderr, "version 3: old headers, BCJ2\n");
     case_v3(P2, P3);
     for (int how = 0; how < 5; ++how) case_bcj2(P2, P3, how);
+    fprintf(stderr, "version 4: two-thread LZMA\n");
+    case_bcj2(P2, P3, 5);
+    case_mt(P3, P4);
+    for (int v = 1; v <= 2; ++v) { P = P4; fprintf(stderr, "version 4 on version %d's archives\n", v); case_archive(v - 1); }
+    P = P4;
+    fprintf(stderr, "version 4 on version 3's\n");
+    case_v3(P2, P4);
+    case_bcj2(P2, P4, 1);
+    fprintf(stderr, "version 4: PPMd\n");
+    case_ppmd(P3, P4);
     return PTEST_DONE();
 }

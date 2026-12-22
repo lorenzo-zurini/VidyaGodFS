@@ -36,6 +36,7 @@
 #include "bcj2.h"
 #include "lzmadec.h"
 #include "lzmaenc.h"
+#include "rar3ppm.h"
 #include "segrec.h"
 #include "vgplugin.h"
 
@@ -46,8 +47,9 @@
 #define SZ_HEADER_MAX (64u << 20)
 #define SZ_MAX_FOLDERS (1u << 20)
 enum { K_LZMA2 = SR_CODED, K_LZMA = SR_CODED + 1, K_LZMA2_F = SR_CODED + 2, K_LZMA_F = SR_CODED + 3,   /* _F: version 2, after a BCJ filter */
-       K_BCJ2 = SR_CODED + 4 };   /* version 3: a BCJ2 folder's packed streams */
-enum { C_COPY = 0, C_LZMA = 1, C_LZMA2 = 2 };
+       K_BCJ2 = SR_CODED + 4,     /* version 3: a BCJ2 folder's packed streams */
+       K_PPMD = SR_CODED + 5, K_PPMD_F = SR_CODED + 6 };   /* version 4: a PPMd folder (_F: after a BCJ filter) */
+enum { C_COPY = 0, C_LZMA = 1, C_LZMA2 = 2, C_PPMD = 3 };
 
 /* 7-Zip's settings of the LZMA SDK encoder (its levels; the match finder's threads), in the order decode tries them */
 typedef struct setting { int fb, algo, bt, hash, mt, sdk4; } setting;   /* sdk4: priced as the LZMA SDK 4.x (lzmaenc.h) */
@@ -73,6 +75,29 @@ static const setting BSETTINGS[] = {
     { 273, 1, 1, 4, 1, 1 },
 };
 #define NBSETTINGS (sizeof BSETTINGS / sizeof BSETTINGS[0])
+/* (version 4) its settings for every LZMA and LZMA2 stream: version 3's, whose finder threads now apply to LZMA as to
+ * LZMA2 (7-Zip 4.x and 9.x ran the two-thread finder for both whenever they had two threads: lzmaenc.h's Lzma1StepNew2),
+ * then LZMA2 at fb 128 on two threads, and 7-Zip 4.x's (the SDK 4.x pricing) on two threads and on one; a BCJ2 stream
+ * then tries BSETTINGS too. A segment's arg names an entry of this list. */
+static const setting SETTINGS4[] = {
+    { 64, 1, 1, 4, 2, 0 },
+    { 32, 1, 1, 4, 2, 0 },
+    { 64, 1, 1, 4, 1, 0 },
+    { 32, 1, 1, 4, 1, 0 },
+    { 32, 0, 0, 4, 1, 0 },
+    { 273, 1, 1, 4, 2, 0 },
+    { 128, 1, 1, 4, 2, 0 },  /* LZMA2 -mfb=128 (BioShock Infinite's cracks' BCJ2 main stream) */
+    { 64, 1, 1, 4, 2, 1 },   /* 7-Zip 4.x, -mx7 and -mx9, two finder threads (its BCJ2 main streams) */
+    { 32, 1, 1, 4, 2, 1 },   /* 7-Zip 4.x, -mx5, two finder threads */
+    { 64, 1, 1, 4, 1, 1 },
+    { 32, 1, 1, 4, 1, 1 },
+};
+#define NSETTINGS4 (sizeof SETTINGS4 / sizeof SETTINGS4[0])
+/* the settings a version tries: a plain or filtered folder's (a, the segment's arg names one), a BCJ2 stream's (a, then
+ * b), and whether a setting's finder threads apply to LZMA (version 4) or only to LZMA2 (versions 1 to 3) */
+typedef struct slist { const setting *a; size_t na; const setting *b; size_t nb; int lmt; } slist;
+static const slist L3 = { SETTINGS, NSETTINGS, BSETTINGS, NBSETTINGS, 0 };
+static const slist L4 = { SETTINGS4, NSETTINGS4, BSETTINGS, NBSETTINGS, 1 };
 
 static uint32_t rd32(const unsigned char *p) { return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24; }
 static uint64_t rd64(const unsigned char *p) { return (uint64_t)rd32(p) | (uint64_t)rd32(p + 4) << 32; }
@@ -166,6 +191,7 @@ static int coder_of(const unsigned char *id, size_t n)
     if (n == 1 && id[0] == 0x00) return C_COPY;
     if (n == 1 && id[0] == 0x21) return C_LZMA2;
     if (n == 3 && id[0] == 0x03 && id[1] == 0x01 && id[2] == 0x01) return C_LZMA;
+    if (n == 3 && id[0] == 0x03 && id[1] == 0x04 && id[2] == 0x01) return C_PPMD;   /* (version 4) */
     return -1;
 }
 
@@ -198,7 +224,7 @@ static int bcj2_folder(cur *c, folder *F, uint64_t ncoders)
             F->bpos = k;
         } else {
             int kind = coder_of(id, idn);
-            if (kind < 0 || ni != 1 || no != 1 || (kind == C_LZMA && pn != 5) || (kind == C_LZMA2 && pn != 1)) return -1;
+            if (kind < 0 || kind == C_PPMD || ni != 1 || no != 1 || (kind == C_LZMA && pn != 5) || (kind == C_LZMA2 && pn != 1)) return -1;
             F->sc_kind[k] = kind; memcpy(F->sc_props[k], pr, pn); F->sc_nprops[k] = pn;
         }
         nin += (int)ni; nout += (int)no;
@@ -291,6 +317,7 @@ static int streams(cur *c, sz *a, int v2)
                 c->i += (size_t)pn;
             }
             if ((a->f[i].coder == C_LZMA && a->f[i].nprops != 5) || (a->f[i].coder == C_LZMA2 && a->f[i].nprops != 1)) return -1;
+            if (a->f[i].coder == C_PPMD && (v2 < 3 || a->f[i].nprops != 5)) return -1;   /* (version 4) PPMd: order, memory */
             if (ncoders == 2 && v2 && fpos < 0) {   /* the filter second */
                 unsigned fl1 = c_u8(c);
                 size_t idn1 = fl1 & 15;
@@ -383,9 +410,56 @@ static int folder_decode(const folder *f, const unsigned char *in, size_t n, uns
     return 0;
 }
 
+/* (version 4) PPMd's bytes in and out */
+typedef struct pbuf { const unsigned char *p; size_t n, i; unsigned char *o; size_t cap, at; int over; } pbuf;
+static int p_getc(void *a) { pbuf *b = a; return b->i < b->n ? b->p[b->i++] : -1; }
+static void p_putc(void *a, uint8_t c) { pbuf *b = a; if (b->at < b->cap) b->o[b->at++] = c; else b->over = 1; }
+
+/* (version 4) a PPMd stream (props: order, then memory, 32 bits) of `un` bytes from in[0, n) */
+static int ppmd_decode(const unsigned char *props, const unsigned char *in, size_t n, unsigned char *out, uint64_t un)
+{
+    r3ppm *m = r3ppm_new();
+    pbuf b = { in, n, 0, NULL, 0, 0, 0 };
+    int rc = -1;
+    if (m && r3ppm_start7z(m, props[0], rd32(props + 1), p_getc, &b) == 0) {
+        uint64_t k = 0;
+        for (; k < un; ++k) { int c = r3ppm_char(m); if (c < 0) break; out[k] = (unsigned char)c; }
+        rc = k == un && b.i <= n ? 0 : -1;
+    }
+    r3ppm_free(m);
+    return rc;
+}
+
+/* (version 4) the PPMd stream of d[0, dn) into out (cap bytes): its length, or (size_t)-1. With want (the original, wn
+ * bytes): -1 at the first byte that differs from it. As 7-Zip's encoder writes it: every byte, then the coder's flush. */
+static size_t ppmd_encode(const unsigned char *props, const unsigned char *d, size_t dn, unsigned char *out, size_t cap,
+                          const unsigned char *want, size_t wn)
+{
+    r3ppm *m = r3ppm_new();
+    pbuf b = { NULL, 0, 0, out, cap, 0, 0 };
+    size_t r = (size_t)-1;
+    if (m && r3ppm_enc_start7z(m, props[0], rd32(props + 1), p_putc, &b) == 0) {
+        size_t k = 0, chk = 0;
+        for (; k < dn && !b.over; ++k) {
+            if (r3ppm_enc_char(m, d[k]) != 0) break;
+            if (want && (k & 4095) == 4095) {   /* stopped early at a difference */
+                if (b.at > wn || memcmp(out + chk, want + chk, b.at - chk)) break;
+                chk = b.at;
+            }
+        }
+        if (k == dn) {
+            r3ppm_enc_flush(m);
+            if (!b.over && (!want || (b.at == wn && memcmp(out, want, wn) == 0))) r = b.at;
+        }
+    }
+    r3ppm_free(m);
+    return r;
+}
+
 static int coder_decode(const folder *f, const unsigned char *in, size_t n, unsigned char *out)
 {
     if (f->coder == C_COPY) { if (n != f->unpack) return -1; memcpy(out, in, n); return 0; }
+    if (f->coder == C_PPMD) return ppmd_decode(f->props, in, n, out, f->unpack);
     if (f->coder == C_LZMA) {
         size_t ol = 0, used = 0;
         int st = 0;
@@ -595,25 +669,27 @@ static size_t g_read(void *a, uint64_t off, uint8_t *buf, size_t n)
 
 /* the pack stream of output d[0, dn) at setting st into out (cap bytes); its length, or (size_t)-1. With want (the
  * original, wn bytes), stops at the first byte that differs from it. */
-static size_t encode1(int kind, const unsigned char *props, const setting *S, const unsigned char *d, size_t dn, unsigned char *out,
-                      size_t cap, const unsigned char *want, size_t wn);
-/* (version 2: a filtered kind's output is converted by its filter first: filter, a bcj.h kind, else 0) */
-static size_t encode(int kind, int filter, const unsigned char *props, const setting *S, const unsigned char *d, size_t dn,
+static size_t encode1(int kind, const unsigned char *props, const setting *S, int lmt, const unsigned char *d, size_t dn,
+                      unsigned char *out, size_t cap, const unsigned char *want, size_t wn);
+/* (version 2: a filtered kind's output is converted by its filter first: filter, a bcj.h kind, else 0; lmt: version 4,
+ * the setting's finder threads apply to LZMA too) */
+static size_t encode(int kind, int filter, const unsigned char *props, const setting *S, int lmt, const unsigned char *d, size_t dn,
                      unsigned char *out, size_t cap, const unsigned char *want, size_t wn)
 {
-    if (!filter) return encode1(kind, props, S, d, dn, out, cap, want, wn);
+    if (!filter) return encode1(kind, props, S, lmt, d, dn, out, cap, want, wn);
     unsigned char *t = malloc(dn ? dn : 1);
     if (!t) return (size_t)-1;
     memcpy(t, d, dn);
     vgbcj_buffer(filter, 0, 1, t, dn);
-    size_t r = encode1(kind, props, S, t, dn, out, cap, want, wn);
+    size_t r = encode1(kind, props, S, lmt, t, dn, out, cap, want, wn);
     free(t);
     return r;
 }
 
-static size_t encode1(int kind, const unsigned char *props, const setting *S, const unsigned char *d, size_t dn, unsigned char *out,
-                      size_t cap, const unsigned char *want, size_t wn)
+static size_t encode1(int kind, const unsigned char *props, const setting *S, int lmt, const unsigned char *d, size_t dn,
+                      unsigned char *out, size_t cap, const unsigned char *want, size_t wn)
 {
+    if (kind == K_PPMD) return ppmd_encode(props, d, dn, out, cap, want, wn);
     if (kind == K_LZMA2) {
         unsigned p = props[0];
         if (S->sdk4) return (size_t)-1;
@@ -638,7 +714,8 @@ static size_t encode1(int kind, const unsigned char *props, const setting *S, co
     uint32_t dict = rd32(props + 1);
     unsigned char pp[5];
     size_t ol = cap;
-    if (want) {
+    const int lt = lmt ? S->mt : 1;   /* (version 4: the finder's threads for LZMA too) */
+    if (want || lt != 1) {
         /* a piece at a time, stopped at the first byte that differs (the same stream: lzmaenc.h); the properties the
          * settings write, from an empty input */
         unsigned char e[16];
@@ -646,19 +723,19 @@ static size_t encode1(int kind, const unsigned char *props, const setting *S, co
         if ((S->sdk4 ? lzma_sdk4_encode : lzma_sdk920_encode)(d, 0, dict, (int)(pr % 9), (int)(pr / 9 % 5), (int)(pr / 45), S->fb, S->algo, S->bt, S->hash, 0, pp, e, &en) != 0 ||
             memcmp(pp, props, 5)) return (size_t)-1;
         gsrc s = { d, dn };
-        Lzma1Step *st = Lzma1StepNew(S->sdk4, dict, (int)(pr % 9), (int)(pr / 9 % 5), (int)(pr / 45), S->fb, S->algo, S->bt, S->hash, 0, g_read, &s, dn);
+        Lzma1Step *st = Lzma1StepNew2(S->sdk4, dict, (int)(pr % 9), (int)(pr / 9 % 5), (int)(pr / 45), S->fb, S->algo, S->bt, S->hash, lt, 0, g_read, &s, dn);
         if (!st) return (size_t)-1;
         size_t at = 0;
         int end = 0;
         while (!end) {
             const uint8_t *o;
             size_t n;
-            if (Lzma1StepNext(st, &o, &n, &end) || n > cap - at || at + n > wn || memcmp(want + at, o, n)) { at = (size_t)-1; break; }
+            if (Lzma1StepNext(st, &o, &n, &end) || n > cap - at || (want && (at + n > wn || memcmp(want + at, o, n)))) { at = (size_t)-1; break; }
             memcpy(out + at, o, n);
             at += n;
         }
         Lzma1StepFree(st);
-        return at == wn ? at : (size_t)-1;
+        return !want || at == wn ? at : (size_t)-1;
     }
     if ((S->sdk4 ? lzma_sdk4_encode : lzma_sdk920_encode)(d, dn, dict, (int)(pr % 9), (int)(pr / 9 % 5), (int)(pr / 45), S->fb, S->algo, S->bt, S->hash, 0, pp, out, &ol) != 0) return (size_t)-1;
     if (memcmp(pp, props, 5) || (want && (ol != wn || memcmp(out, want, ol)))) return (size_t)-1;
@@ -703,7 +780,7 @@ out:
 
 static void bcj2_out_free(bcj2_out *bo) { free(bo->main_); free(bo->call); free(bo->jump); free(bo->rc); }
 
-static int gen_bcj2(const sr_seg *s, const unsigned char *content, const unsigned char *r, unsigned char *out, char *err, size_t errlen)
+static int gen_bcj2(const sr_seg *s, const unsigned char *content, const unsigned char *r, int lmt, unsigned char *out, char *err, size_t errlen)
 {
     size_t rn = (size_t)s->r_n, i = 0, at = 0;
     bcj2_out bo;
@@ -734,7 +811,7 @@ static int gen_bcj2(const sr_seg *s, const unsigned char *content, const unsigne
             unsigned np = r[i++];
             if ((kind != C_LZMA || np != 5) && (kind != C_LZMA2 || np != 1)) goto bad;
             if (rn - i < np) goto bad;
-            m = encode1(kind == C_LZMA ? K_LZMA : K_LZMA2, r + i, &S, in[j], inn[j], out + at, room, NULL, 0);
+            m = encode1(kind == C_LZMA ? K_LZMA : K_LZMA2, r + i, &S, lmt, in[j], inn[j], out + at, room, NULL, 0);
             i += np;
             if (m == (size_t)-1) { sr_seterr(err, errlen, "sevenzip: the LZMA family does not make a folder again"); goto out; }
         } else if (how == B_KEPT) {
@@ -758,7 +835,7 @@ out:
  * files' ends): BCJ2's rule and exceptions, then per packed stream how it is made. NULL (and nothing to free) when
  * BCJ2's encoder does not make it again; -1 in *fail: out of memory. */
 static unsigned char *bcj2_record(const folder *F, const unsigned char *pk, const uint64_t *pn, const unsigned char *dec, size_t dn,
-                                  const uint64_t *ends, size_t nends, int *bpref, size_t *rn)
+                                  const uint64_t *ends, size_t nends, const slist *L, int *bpref, size_t *rn)
 {
     unsigned char *co[4], *r = NULL, *chk = NULL;
     const unsigned char *in[4];
@@ -802,11 +879,11 @@ static unsigned char *bcj2_record(const folder *F, const unsigned char *pk, cons
         r[i++] = (unsigned char)(j < 0 ? 0 : j);
         if (same && (q < 0 || F->sc_kind[q] == C_COPY)) { r[i++] = B_RAW; continue; }
         if (same && q >= 0) {
-            for (size_t t = 0; t < NSETTINGS + NBSETTINGS && !made; ++t) {
-                size_t st = ((size_t)*bpref + t) % (NSETTINGS + NBSETTINGS);
-                const setting *S = st < NSETTINGS ? &SETTINGS[st] : &BSETTINGS[st - NSETTINGS];
+            for (size_t t = 0; t < L->na + L->nb && !made; ++t) {
+                size_t st = ((size_t)*bpref + t) % (L->na + L->nb);
+                const setting *S = st < L->na ? &L->a[st] : &L->b[st - L->na];
                 int kind = F->sc_kind[q] == C_LZMA ? K_LZMA : K_LZMA2;
-                if (encode1(kind, F->sc_props[q], S, mk[j], mkn[j], chk, (size_t)pn[k], pk + off, (size_t)pn[k]) != pn[k]) continue;
+                if (encode1(kind, F->sc_props[q], S, L->lmt, mk[j], mkn[j], chk, (size_t)pn[k], pk + off, (size_t)pn[k]) != pn[k]) continue;
                 r[i++] = B_CODED; r[i++] = (unsigned char)F->sc_kind[q];
                 r[i++] = (unsigned char)S->sdk4; r[i++] = (unsigned char)S->algo; r[i++] = (unsigned char)S->bt; r[i++] = (unsigned char)S->hash;
                 r[i++] = (unsigned char)S->mt; i += sr_put_v(r + i, (uint64_t)S->fb);
@@ -861,27 +938,57 @@ static int g_check3(const sr_seg *s, char *err, size_t errlen)
     return g_check2(s, err, errlen);
 }
 
-static int gen(void *state, sr_src *src, uint64_t i, const sr_seg *s, const unsigned char *content, const unsigned char *rec,
-               unsigned char *out, char *err, size_t errlen)
+static int gen_v(const slist *L, const sr_seg *s, const unsigned char *content, const unsigned char *rec, unsigned char *out, char *err,
+                 size_t errlen)
 {
-    (void)state; (void)src; (void)i;
-    if (s->kind == K_BCJ2) return gen_bcj2(s, content, rec, out, err, errlen);
+    if (s->kind == K_BCJ2) return gen_bcj2(s, content, rec, L->lmt, out, err, errlen);
     int kind = (int)s->kind, filter = 0;
-    if (kind == K_LZMA2_F || kind == K_LZMA_F) {   /* (version 2) the filter after the properties */
+    if (kind == K_LZMA2_F || kind == K_LZMA_F || kind == K_PPMD_F) {   /* (version 2) the filter after the properties */
         filter = rec[s->r_n - 1];
         if (filter < VGBCJ_X86 || filter > VGBCJ_ARM64) { sr_seterr(err, errlen, "sevenzip: a segment's filter is not one this version has"); return VG_ERR; }
-        kind = kind == K_LZMA2_F ? K_LZMA2 : K_LZMA;
+        kind = kind == K_LZMA2_F ? K_LZMA2 : kind == K_LZMA_F ? K_LZMA : K_PPMD;
     }
-    if (encode(kind, filter, rec, &SETTINGS[s->arg], content, (size_t)s->c_n, out, (size_t)s->n, NULL, 0) != s->n) {
+    if (s->arg >= L->na) { sr_seterr(err, errlen, "sevenzip: a segment's setting is not one this version has"); return VG_ERR; }
+    if (encode(kind, filter, rec, &L->a[s->arg], L->lmt, content, (size_t)s->c_n, out, (size_t)s->n, NULL, 0) != s->n) {
         sr_seterr(err, errlen, "sevenzip: the LZMA family does not make a folder again");
         return VG_ERR;
     }
     return VG_OK;
 }
 
+/* versions 1 to 3, and version 4 (its settings: SETTINGS4, the finder's threads for LZMA too) */
+static int gen(void *state, sr_src *src, uint64_t i, const sr_seg *s, const unsigned char *content, const unsigned char *rec,
+               unsigned char *out, char *err, size_t errlen)
+{
+    (void)state; (void)src; (void)i;
+    return gen_v(&L3, s, content, rec, out, err, errlen);
+}
+static int gen4(void *state, sr_src *src, uint64_t i, const sr_seg *s, const unsigned char *content, const unsigned char *rec,
+                unsigned char *out, char *err, size_t errlen)
+{
+    (void)state; (void)src; (void)i;
+    return gen_v(&L4, s, content, rec, out, err, errlen);
+}
+
+/* (version 4) and the PPMd kinds: the coder's five properties (and the filter); an LZMA kind's arg names SETTINGS4 */
+static int g_check4(const sr_seg *s, char *err, size_t errlen)
+{
+    int ok;
+    switch (s->kind) {
+    case K_PPMD: case K_PPMD_F: ok = s->arg == 0 && s->r_n == (s->kind == K_PPMD ? 5u : 6u); break;
+    case K_BCJ2: ok = s->arg == 0 && s->r_n >= 4; break;
+    case K_LZMA2: case K_LZMA: ok = s->arg < NSETTINGS4 && s->r_n == (s->kind == K_LZMA2 ? 1u : 5u); break;
+    case K_LZMA2_F: case K_LZMA_F: ok = s->arg < NSETTINGS4 && s->r_n == (s->kind == K_LZMA2_F ? 2u : 6u); break;
+    default: ok = 0;
+    }
+    if (!ok) { sr_seterr(err, errlen, "sevenzip: a segment's sizes do not fit its kind"); return VG_ERR; }
+    return VG_OK;
+}
+
 static const sr_plugin SP = { "sevenzip", { 'V', 'G', 'S', 'E', 'V', 'Z', '0', '1' }, 2, gen, NULL, NULL, g_check };
 static const sr_plugin SP2 = { "sevenzip", { 'V', 'G', 'S', 'E', 'V', 'Z', '0', '2' }, 4, gen, NULL, NULL, g_check2 };
 static const sr_plugin SP3 = { "sevenzip", { 'V', 'G', 'S', 'E', 'V', 'Z', '0', '3' }, 5, gen, NULL, NULL, g_check3 };
+static const sr_plugin SP4 = { "sevenzip", { 'V', 'G', 'S', 'E', 'V', 'Z', '0', '4' }, 7, gen4, NULL, NULL, g_check4 };
 
 /* ---- the calls ------------------------------------------------------------------------------------------------------- */
 
@@ -947,7 +1054,8 @@ static int decode_v(const vg_reader *c, int v2, vg_writer *content, vg_writer *r
     if (parse(c, &a, v2, err, errlen) != VG_OK) return VG_ERR;
     int rc = VG_ERR, pref = 0, bpref = 0;
     unsigned char *pk = NULL, *dec = NULL, *chk = NULL;
-    sr_build *b = sr_build_new(v2 >= 2 ? &SP3 : v2 ? &SP2 : &SP, content, record, NULL, 0, err, errlen);
+    const slist *L = v2 >= 3 ? &L4 : &L3;
+    sr_build *b = sr_build_new(v2 >= 3 ? &SP4 : v2 >= 2 ? &SP3 : v2 ? &SP2 : &SP, content, record, NULL, 0, err, errlen);
     if (!b) goto done;
     uint64_t at = 32 + a.packpos;
     if (sr_raw(b, c, 0, at, err, errlen) != VG_OK) goto done;
@@ -972,7 +1080,7 @@ static int decode_v(const vg_reader *c, int v2, vg_writer *content, vg_writer *r
                 uint64_t e = 0;
                 for (uint64_t k = 0; k < f->nsub; ++k) { e += a.subsize[sub0 + k]; ends[k] = e; }
                 size_t rn = 0;
-                unsigned char *rb = e == dn ? bcj2_record(f, pk, a.packsize + pi, dec, dn, ends, (size_t)f->nsub, &bpref, &rn) : NULL;
+                unsigned char *rb = e == dn ? bcj2_record(f, pk, a.packsize + pi, dec, dn, ends, (size_t)f->nsub, L, &bpref, &rn) : NULL;
                 free(ends);
                 if (rb) {
                     int r = sr_check(b, sr_build_count(b), K_BCJ2, 0, pk, all, dec, dn, rb, rn, err, errlen);
@@ -997,6 +1105,21 @@ static int decode_v(const vg_reader *c, int v2, vg_writer *content, vg_writer *r
         if (sr_rd(c, at, pk, pn) != VG_OK || folder_decode(f, pk, pn, dec) != 0) {
             sr_seterr(err, errlen, "sevenzip: folder %llu does not decode", (unsigned long long)i); goto done;
         }
+        if (f->coder == C_PPMD) {
+            /* (version 4) a PPMd folder: made again by our PPMd encoder at its properties (one way only: no settings) */
+            unsigned char rb[6];
+            size_t rn = 5;
+            memcpy(rb, f->props, 5);
+            if (f->filter) rb[rn++] = (unsigned char)f->filter;
+            const uint32_t pkind = f->filter ? K_PPMD_F : K_PPMD;
+            int r = encode(K_PPMD, f->filter, f->props, &SETTINGS[0], 0, dec, dn, chk, pn, pk, pn) == pn
+                    ? sr_check(b, sr_build_count(b), pkind, 0, pk, pn, dec, dn, rb, rn, err, errlen) : 0;
+            if (r < 0) goto done;
+            if (r) { if (sr_put(b, pkind, 0, pn, dec, dn, rb, rn, err, errlen) != VG_OK) goto done; }
+            else if (sr_keep(b, pk, pn, dec, dn, err, errlen) != VG_OK) goto done;
+            at += pn;
+            continue;
+        }
         int kind = f->coder == C_LZMA2 ? K_LZMA2 : K_LZMA, made = 0;
         /* the segment's record bytes: the properties (version 2, a filtered folder: and its filter) */
         unsigned char rb[6];
@@ -1004,10 +1127,10 @@ static int decode_v(const vg_reader *c, int v2, vg_writer *content, vg_writer *r
         memcpy(rb, f->props, f->nprops);
         if (f->filter) { rb[rn++] = (unsigned char)f->filter; }
         const int skind = f->filter ? (kind == K_LZMA2 ? K_LZMA2_F : K_LZMA_F) : kind;
-        for (size_t k = 0; k < NSETTINGS && !made; ++k) {
-            uint32_t st = (uint32_t)((pref + k) % NSETTINGS);
+        for (size_t k = 0; k < L->na && !made; ++k) {
+            uint32_t st = (uint32_t)((pref + k) % L->na);
             /* the setting's stream, stopped at its first difference; then checked as an encoder makes it */
-            if (encode(kind, f->filter, f->props, &SETTINGS[st], dec, dn, chk, pn, pk, pn) != pn) continue;
+            if (encode(kind, f->filter, f->props, &L->a[st], L->lmt, dec, dn, chk, pn, pk, pn) != pn) continue;
             int r = sr_check(b, sr_build_count(b), (uint32_t)skind, st, pk, pn, dec, dn, rb, rn, err, errlen);
             if (r < 0) goto done;
             if (r) {
@@ -1041,6 +1164,10 @@ static int sz_list3(const vg_reader *c, vg_member_fn fn, void *user, char *err, 
 static int sz_decode3(const vg_reader *c, vg_writer *content, vg_writer *record, char *err, size_t errlen) { return decode_v(c, 2, content, record, err, errlen); }
 static uint64_t sz_encoded_size3(const vg_reader *ct, const vg_reader *r, char *e, size_t el) { return sr_encoded_size(&SP3, ct, r, e, el); }
 static void *sz_encoder_open3(const vg_reader *ct, const vg_reader *r, char *e, size_t el) { return sr_enc_open(&SP3, ct, r, e, el); }
+static int sz_list4(const vg_reader *c, vg_member_fn fn, void *user, char *err, size_t errlen) { return list_v(c, 3, fn, user, err, errlen); }
+static int sz_decode4(const vg_reader *c, vg_writer *content, vg_writer *record, char *err, size_t errlen) { return decode_v(c, 3, content, record, err, errlen); }
+static uint64_t sz_encoded_size4(const vg_reader *ct, const vg_reader *r, char *e, size_t el) { return sr_encoded_size(&SP4, ct, r, e, el); }
+static void *sz_encoder_open4(const vg_reader *ct, const vg_reader *r, char *e, size_t el) { return sr_enc_open(&SP4, ct, r, e, el); }
 
 const vg_plugin vg_plugin_sevenzip = {
     VG_PLUGIN_ABI,
@@ -1100,6 +1227,37 @@ const vg_plugin vg_plugin_sevenzip3 = {
     sz_decode3,
     sz_encoded_size3,
     sz_encoder_open3,
+    sz_encode,
+    sz_encoder_close,
+    0, NULL, NULL, NULL, NULL   /* no side inputs */
+};
+
+/* VERSION 4 lists and decodes as version 3, and also takes PPMd folders (coder 030401: PPMd variant H with 7z's range
+ * coder, rar3ppm.h; properties: the model's order, then its memory in bytes, 32 bits little-endian), alone or after a BCJ
+ * filter as version 2's filters; and it makes again LZMA streams that 7-Zip coded with its two-thread match finder (7-Zip
+ * 4.x and 9.x ran it for LZMA as for LZMA2 whenever they had two threads: the BCJ2 main streams of 12 crack and no-CD
+ * archives, a BCJ + LZMA folder), and 7-Zip 4.x's streams in plain folders.
+ * Its record ("VGSEVZ04", layout SEVENZIP/4) is version 3's with these changes:
+ *   - an LZMA, LZMA2, or filtered segment's arg names an entry of SETTINGS4 (version 3's six, then five more), and an
+ *     entry's finder threads (2) apply to LZMA too (Lzma1StepNew2), where versions 1 to 3 run LZMA on one thread whatever
+ *     the entry says;
+ *   - a K_BCJ2 coded stream's "finder threads" byte likewise applies to LZMA too;
+ *   - two more coded kinds: K_PPMD (record bytes: the five properties) and K_PPMD_F (the five properties, then the
+ *     filter's bcj.h kind), arg 0: the stream made again by our PPMd encoder from the folder's output, every byte coded
+ *     and then the coder flushed (7-Zip's encoder writes no end mark in a .7z). A PPMd stream it does not make again is
+ *     kept (SR_KEEP).
+ * Version 4 decodes every archive version 3 decodes, to the same content; its records differ where a stream is now made
+ * on two threads or by another setting's index. */
+const vg_plugin vg_plugin_sevenzip4 = {
+    VG_PLUGIN_ABI,
+    "SEVENZIP",
+    4,
+    "7-Zip archive (.7z) as version 3, and PPMd folders (PPMd variant H, made again by our own encoder)",
+    sz_recognise,
+    sz_list4,
+    sz_decode4,
+    sz_encoded_size4,
+    sz_encoder_open4,
     sz_encode,
     sz_encoder_close,
     0, NULL, NULL, NULL, NULL   /* no side inputs */

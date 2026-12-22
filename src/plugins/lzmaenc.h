@@ -70,6 +70,11 @@ int lzma_sdk4_encode(const uint8_t *src, size_t n, uint32_t dict, int lc, int lp
 typedef struct Lzma1Step Lzma1Step;
 Lzma1Step *Lzma1StepNew(int sdk4, uint32_t dict, int lc, int lp, int pb, int fb, int algo, int bt, int hashBytes, int endMark,
                         Lzma2StepRead read, void *arg, uint64_t size);
+/* The same with the SDK's match finder of mfThreads threads (1, or 2: its two-thread finder as Lzma2StepNew2 has it, which
+ * 7-Zip 4.x and 9.x ran for LZMA too whenever it had more than one thread: binary trees, normal mode). The LZMA SDK 4.x's
+ * two-thread finder gives the same matches: 7-Zip 4.x's .7z streams (SDK 4.x pricing) are made so bit for bit. */
+Lzma1Step *Lzma1StepNew2(int sdk4, uint32_t dict, int lc, int lp, int pb, int fb, int algo, int bt, int hashBytes, int mfThreads,
+                         int endMark, Lzma2StepRead read, void *arg, uint64_t size);
 /* The stream's next bytes (*n of them at *out, valid until the next call; *n may be 0 while the input lasts), *end 1 once
  * every byte is out (the end mark and the coder's last bytes included). 0: ok; nonzero: the input did not read, or out
  * of memory. */

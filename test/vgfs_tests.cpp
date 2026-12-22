@@ -45,6 +45,7 @@
 #include "rlz.h"     // (arc-small5: PS3RLZ streams)
 #include "sha256.h"
 #include "bcj2.h"    // (arc-installers6: a BCJ2 folder built with its encoder)
+#include "rar3ppm.h" // (arc-installers7: a PPMd folder built with its 7z encoder)
 #include "idea.h"   // (MOLEBOX: test packages encrypted as MoleBox does)
 #include "md5.h"
 #include "nnlzw.h"  // (arc-small3: NINJADAT entries)
@@ -16261,4 +16262,125 @@ TEST(arc_small5_formats_through_the_host) {
         A.insert(A.end(), T.begin(), T.begin() + 800);
         Listed("JADEBF", 1, A, "ROOT/Sub/wow.bin", Data + 4, 800);
     }
+}
+
+// arc-installers7: SEVENZIP 4 through the host. A 7z archive of one PPMd folder (order 6, 64 KiB of model memory, so
+// the model restarts; two files), its stream made by rar3ppm.h's 7z encoder as 7-Zip writes it, listed through
+// plugins::List and made again through CodedSource with a record of the header and the coder's five properties;
+// SEVENZIP 3 refuses it.
+TEST(arc_installers7_through_the_host) {
+    std::vector<uint8_t> In;
+    std::mt19937 R(2027);
+    static const char *const W[] = { "copy", "the", "files", "over", "game", "folder", "patch", "notes" };
+    while (In.size() < 120000) { for (const char *S = W[R() % 8]; *S; ++S) In.push_back(uint8_t(*S)); In.push_back(R() % 9 ? ' ' : '\n'); }
+    In.resize(120000);
+    std::vector<uint8_t> Pk;
+    r3ppm *M = r3ppm_new();
+    CHECK(M && r3ppm_enc_start7z(M, 6, 64u << 10, [](void *C, uint8_t B) { static_cast<std::vector<uint8_t> *>(C)->push_back(B); }, &Pk) == 0);
+    for (uint8_t B : In) CHECK(r3ppm_enc_char(M, B) == 0);
+    r3ppm_enc_flush(M);
+    r3ppm_free(M);
+    auto Num = [](std::vector<uint8_t> &H, uint64_t V) {
+        if (V < 0x80) H.push_back(uint8_t(V));
+        else if (V < 0x4000) { H.push_back(uint8_t(0x80 | V >> 8)); H.push_back(uint8_t(V)); }
+        else { H.push_back(uint8_t(0xC0 | V >> 16)); H.push_back(uint8_t(V)); H.push_back(uint8_t(V >> 8)); }
+    };
+    std::vector<uint8_t> A = { '7', 'z', 0xBC, 0xAF, 0x27, 0x1C, 0, 4 };
+    A.resize(32);
+    A.insert(A.end(), Pk.begin(), Pk.end());
+    std::vector<uint8_t> H = { 0x01, 0x04, 0x06, 0x00, 0x01, 0x09 };
+    Num(H, Pk.size()); H.push_back(0x00);
+    // one folder, one coder: PPMd (03 04 01) with its properties (order 6, memory 0x10000)
+    H.insert(H.end(), { 0x07, 0x0B, 0x01, 0x00, 0x01, 0x23, 0x03, 0x04, 0x01, 0x05, 0x06, 0x00, 0x00, 0x01, 0x00, 0x0C });
+    Num(H, In.size()); H.push_back(0x00);
+    H.insert(H.end(), { 0x08, 0x0D, 0x02, 0x09 }); Num(H, 50000); H.insert(H.end(), { 0x00, 0x00, 0x05, 0x02, 0x11 });
+    std::vector<uint8_t> Nm = { 0 };
+    for (const char *S : { "notes.txt", "more.txt" }) { for (; *S; ++S) { Nm.push_back(uint8_t(*S)); Nm.push_back(0); } Nm.push_back(0); Nm.push_back(0); }
+    Num(H, Nm.size()); H.insert(H.end(), Nm.begin(), Nm.end()); H.push_back(0x00); H.push_back(0x00);
+    std::vector<uint8_t> Sh;
+    const uint64_t Off = A.size() - 32;
+    for (int I = 0; I < 8; ++I) Sh.push_back(uint8_t(Off >> (8 * I)));
+    for (int I = 0; I < 8; ++I) Sh.push_back(uint8_t(uint64_t(H.size()) >> (8 * I)));
+    AiU32(Sh, uint32_t(crc32(0, H.data(), uInt(H.size()))));
+    std::vector<uint8_t> Sc;
+    AiU32(Sc, uint32_t(crc32(0, Sh.data(), 20)));
+    std::copy(Sc.begin(), Sc.end(), A.begin() + 8);
+    std::copy(Sh.begin(), Sh.end(), A.begin() + 12);
+    A.insert(A.end(), H.begin(), H.end());
+    NxCoded X = NxRound("SEVENZIP", 4, A);
+    const plugins::Member *Ma = NxFind(X.Ms, "notes.txt"), *Mbb = NxFind(X.Ms, "more.txt");
+    CHECK(X.Ok && Ma && Mbb && Ma->size == 50000 && Mbb->size == 70000);
+    CHECK(X.C.size() == In.size() && std::memcmp(X.C.data(), In.data(), In.size()) == 0);
+    CHECK(X.R.size() < 200 + H.size());
+    const vg_plugin *P3 = plugins::Find("SEVENZIP", 3);
+    vg_reader Rd = PcReader(A);
+    PcW Cw, Rw; vg_writer CW{ &Cw, PcW::Put }, RW{ &Rw, PcW::Put };
+    char E[256] = "";
+    CHECK(P3 && P3->decode(&Rd, &CW, &RW, E, sizeof E) != VG_OK);
+}
+
+// arc-installers7: ADVINST 1 through the host. An Advanced Installer package made here (a stub, a DLL stored as it is,
+// a payload under the 512-byte XOR, the file table and the footer ending "ADVINSTSFX"), listed through plugins::List
+// with the XOR undone in the content, and made again through CodedSource from a record of the table and footer.
+TEST(arc_installers7_advinst_through_the_host) {
+    std::vector<uint8_t> A = { 'M', 'Z' };
+    A.resize(900, 0x90);
+    const uint32_t First = uint32_t(A.size());
+    std::mt19937 R(77);
+    std::vector<uint8_t> Dll(1500), Pay(4000);
+    for (auto &B : Dll) B = uint8_t(R());
+    for (auto &B : Pay) B = uint8_t(R() % 7);
+    A.insert(A.end(), Dll.begin(), Dll.end());
+    for (size_t K = 0; K < Pay.size(); ++K) A.push_back(K < 512 ? uint8_t(Pay[K] ^ 0xFF) : Pay[K]);
+    const uint32_t Table = uint32_t(A.size());
+    auto U32 = [&](uint32_t V) { AiU32(A, V); };
+    auto Entry = [&](uint32_t Kind, uint32_t Store, uint32_t Size, uint32_t At, const char *Name) {
+        U32(Kind); U32(6); U32(Store); U32(Size); U32(At); U32(uint32_t(std::strlen(Name)));
+        for (const char *Q = Name; *Q; ++Q) { A.push_back(uint8_t(*Q)); A.push_back(0); }
+    };
+    Entry(5, 0, uint32_t(Dll.size()), First, "1033.dll");
+    Entry(8, 2, uint32_t(Pay.size()), First + uint32_t(Dll.size()), "ABCDEF0\\FILES.7z");
+    const uint32_t Fo = uint32_t(A.size());
+    U32(0); U32(Fo); U32(2); U32(100); U32(Fo); U32(Table); U32(First);
+    for (const char *Q = "0123456789ABCDEF0123456789ABCDEF"; *Q; ++Q) A.push_back(uint8_t(*Q));
+    U32(0x21A);
+    for (const char *Q = "ADVINSTSFX"; *Q; ++Q) A.push_back(uint8_t(*Q));
+    NxCoded X = NxRound("ADVINST", 1, A);
+    const plugins::Member *Md = NxFind(X.Ms, "1033.dll"), *Mp = NxFind(X.Ms, "ABCDEF0/FILES.7z"), *Ms = NxFind(X.Ms, "stub.exe");
+    CHECK(X.Ok && Md && Mp && Ms && Md->size == Dll.size() && Mp->size == Pay.size() && Ms->size == First);
+    if (Mp && Mp->where == VG_IN_CONTENT && Mp->extents.size() == 1)
+        CHECK(std::memcmp(X.C.data() + Mp->extents[0].at, Pay.data(), Pay.size()) == 0);
+    CHECK(X.R.size() < 400);
+}
+
+// arc-installers7: PEOVL 2 through the host. A 16-bit stub followed by a stored ZIP and 100 zero bytes of padding (a
+// WinZip self-extractor's layout): PEOVL 2 lists "archive.zip" (bytes 0 to the end record's end), which the ZIP plugin
+// then lists; PEOVL 1 and ZIP refuse the whole file.
+TEST(arc_installers7_peovl2_through_the_host) {
+    std::vector<uint8_t> A = { 'M', 'Z' };
+    A.resize(700, 0x11);
+    auto U16 = [&](uint32_t V) { A.push_back(uint8_t(V)); A.push_back(uint8_t(V >> 8)); };
+    const std::string Name = "readme.txt", Data = "hello from a self-extractor";
+    const uint32_t Crc = uint32_t(crc32(0, reinterpret_cast<const Bytef *>(Data.data()), uInt(Data.size()))), Lh = uint32_t(A.size());
+    AiU32(A, 0x04034b50); U16(10); U16(0); U16(0); AiU32(A, 0); AiU32(A, Crc); AiU32(A, uint32_t(Data.size())); AiU32(A, uint32_t(Data.size()));
+    U16(uint32_t(Name.size())); U16(0); A.insert(A.end(), Name.begin(), Name.end()); A.insert(A.end(), Data.begin(), Data.end());
+    const uint32_t Cd = uint32_t(A.size());
+    AiU32(A, 0x02014b50); U16(20); U16(10); U16(0); U16(0); AiU32(A, 0); AiU32(A, Crc); AiU32(A, uint32_t(Data.size())); AiU32(A, uint32_t(Data.size()));
+    U16(uint32_t(Name.size())); U16(0); U16(0); U16(0); U16(0); AiU32(A, 0); AiU32(A, Lh); A.insert(A.end(), Name.begin(), Name.end());
+    const uint32_t Cds = uint32_t(A.size()) - Cd;
+    AiU32(A, 0x06054b50); U16(0); U16(0); U16(1); U16(1); AiU32(A, Cds); AiU32(A, Cd); U16(0);
+    const uint64_t End = A.size();
+    A.resize(A.size() + 100, 0);
+    const vg_plugin *P2 = plugins::Find("PEOVL", 2), *P1 = plugins::Find("PEOVL", 1), *Z = plugins::Find("ZIP", 1);
+    CHECK(P1 && P2 && Z);
+    if (!P1 || !P2 || !Z) return;
+    vg_reader Rd = PcReader(A);
+    CHECK(P2->recognise(&Rd) == 1 && P1->recognise(&Rd) == 0 && Z->recognise(&Rd) == 0);
+    MemByteSource Src(A);
+    std::vector<plugins::Member> Ms; std::string Err;
+    CHECK(plugins::List(*P2, Src, Ms, Err) && Ms.size() == 1 && Ms[0].path == "archive.zip" && Ms[0].size == End);
+    std::vector<uint8_t> Zb(A.begin(), A.begin() + long(End));
+    MemByteSource ZSrc(Zb);
+    std::vector<plugins::Member> Zs;
+    CHECK(plugins::List(*Z, ZSrc, Zs, Err) && NxFind(Zs, "readme.txt") && NxFind(Zs, "readme.txt")->size == Data.size());
 }

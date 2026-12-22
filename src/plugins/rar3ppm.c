@@ -1,8 +1,11 @@
-/* rar3ppm.c - PPMd variant H as RAR 2.9 codes it (rar3ppm.h). Our own code, written from the model Dmitry Shkarin put in
- * the public domain (PPMd var.H, 2001: the context tree, the SEE contexts, the binary contexts, the sub-allocator with its
- * units and free lists) as the public-domain PPMd7 of the LZMA SDK (Igor Pavlov) lays it out over a byte arena with 32-bit
- * references, and the carry-less range coder of RAR's PPM blocks (Dmitry Subbotin's: TOP 2^24, BOT 2^15). Both directions
- * are here: the decoder, and the encoder that makes a block's bytes again from its symbols.
+/* rar3ppm.c - PPMd variant H as RAR 2.9 codes it, and as 7-Zip's .7z archives code it (rar3ppm.h). Our own code, written
+ * from the model Dmitry Shkarin put in the public domain (PPMd var.H, 2001: the context tree, the SEE contexts, the binary
+ * contexts, the sub-allocator with its units and free lists) as the public-domain PPMd7 of the LZMA SDK (Igor Pavlov) lays
+ * it out over a byte arena with 32-bit references, and two range coders: the carry-less one of RAR's PPM blocks (Dmitry
+ * Subbotin's: TOP 2^24, BOT 2^15) and 7z's (the LZMA SDK's public-domain Ppmd7z range coder: a 64-bit low with a cache byte
+ * for the carry, as LZMA's, normalised whenever the range falls under 2^24; its binary symbols split the range as
+ * (range >> 14) * probability for the first symbol and the rest for the second). Both directions are here: the decoder,
+ * and the encoder that makes a stream's bytes again from its symbols.
  */
 #include "rar3ppm.h"
 
@@ -54,6 +57,10 @@ struct r3ppm {
     r3ppm_getc getc; void *gctx;
     r3ppm_putc putc; void *pctx;
     int encoding;
+    /* (7z's coder) the encoder's 64-bit low and its cache; the decoder keeps low at 0 and takes from code */
+    int rc7z;
+    uint64_t low64, cache_n;
+    uint8_t cache;
 };
 
 #define CTX(r) ((ctx *)(p->base + (r)))
@@ -547,6 +554,14 @@ static uint16_t *bin_summ(r3ppm *p)
 
 static inline void dec_norm(r3ppm *p)
 {
+    if (p->rc7z) {
+        while (p->range < TOP) {
+            int c = p->getc(p->gctx);
+            p->code = (p->code << 8) | (uint32_t)(c < 0 ? 0 : c);
+            p->range <<= 8;
+        }
+        return;
+    }
     while ((p->low ^ (p->low + p->range)) < TOP || (p->range < BOT && ((p->range = (0u - p->low) & (BOT - 1)), 1))) {
         int c = p->getc(p->gctx);
         p->code = (p->code << 8) | (uint32_t)(c < 0 ? 0 : c);
@@ -555,10 +570,32 @@ static inline void dec_norm(r3ppm *p)
     }
 }
 static inline uint32_t dec_count(r3ppm *p, uint32_t scale) { return (p->code - p->low) / (p->range /= scale); }
-static inline void dec_decode(r3ppm *p, uint32_t lo, uint32_t hi) { p->low += p->range * lo; p->range *= hi - lo; dec_norm(p); }
+static inline void dec_decode(r3ppm *p, uint32_t lo, uint32_t hi)
+{
+    if (p->rc7z) p->code -= p->range * lo;   /* (7z's coder: low stays 0) */
+    else p->low += p->range * lo;
+    p->range *= hi - lo;
+    dec_norm(p);
+}
+
+/* (7z's coder) the top byte of low out, through the cache (a carry may still reach it) */
+static void shift_low7(r3ppm *p)
+{
+    if ((uint32_t)p->low64 < 0xFF000000u || (p->low64 >> 32) != 0) {
+        uint8_t t = p->cache;
+        do { p->putc(p->pctx, (uint8_t)(t + (uint8_t)(p->low64 >> 32))); t = 0xFF; } while (--p->cache_n != 0);
+        p->cache = (uint8_t)((uint32_t)p->low64 >> 24);
+    }
+    p->cache_n++;
+    p->low64 = (uint32_t)((uint32_t)p->low64 << 8);
+}
 
 static inline void enc_norm(r3ppm *p)
 {
+    if (p->rc7z) {
+        while (p->range < TOP) { p->range <<= 8; shift_low7(p); }
+        return;
+    }
     while ((p->low ^ (p->low + p->range)) < TOP || (p->range < BOT && ((p->range = (0u - p->low) & (BOT - 1)), 1))) {
         p->putc(p->pctx, (uint8_t)(p->low >> 24));
         p->range <<= 8;
@@ -567,12 +604,21 @@ static inline void enc_norm(r3ppm *p)
 }
 static inline void enc_encode(r3ppm *p, uint32_t lo, uint32_t hi, uint32_t scale)
 {
-    p->low += lo * (p->range /= scale);
+    if (p->rc7z) p->low64 += (uint64_t)lo * (p->range /= scale);
+    else p->low += lo * (p->range /= scale);
     p->range *= hi - lo;
     enc_norm(p);
 }
+/* a binary context's symbol: (0, prob) the first, (prob, BIN_SCALE) the second */
 static inline void enc_encode_shift(r3ppm *p, uint32_t lo, uint32_t hi)
 {
+    if (p->rc7z && lo) {   /* (7z's coder) the second symbol takes the rest of the range */
+        uint32_t bound = (p->range >> TOT_BITS) * lo;
+        p->low64 += bound;
+        p->range -= bound;
+        enc_norm(p);
+        return;
+    }
     p->low += lo * (p->range >>= TOT_BITS);
     p->range *= hi - lo;
     enc_norm(p);
@@ -607,7 +653,7 @@ static int block_model(r3ppm *p, int flags, int maxmb)
 int r3ppm_start(r3ppm *p, int flags, r3ppm_getc getc, void *gctx, int *esc, int *maxmbp)
 {
     int maxmb = 0;
-    p->getc = getc; p->gctx = gctx; p->encoding = 0;
+    p->getc = getc; p->gctx = gctx; p->encoding = 0; p->rc7z = 0;
     if (flags & 0x20) { maxmb = getc(gctx); if (maxmb < 0) return -1; *maxmbp = maxmb; }
     if (flags & 0x40) { int e = getc(gctx); if (e < 0) return -1; *esc = e; }
     p->low = p->code = 0;
@@ -654,6 +700,7 @@ int r3ppm_char(r3ppm *p)
         do { mask[(--s)->sym] = 0; } while (--i);
     } else {
         uint16_t *prob = bin_summ(p);
+        const uint32_t r0 = p->range;
         uint32_t c = (p->code - p->low) / (p->range >>= TOT_BITS);
         if (c < *prob) {
             p->low += 0;
@@ -665,8 +712,14 @@ int r3ppm_char(r3ppm *p)
             update_bin(p);
             return sym;
         }
-        p->low += p->range * *prob;
-        p->range *= BIN_SCALE - *prob;
+        if (p->rc7z) {   /* (7z's coder) the rest of the range */
+            uint32_t bound = p->range * *prob;
+            p->code -= bound;
+            p->range = r0 - bound;
+        } else {
+            p->low += p->range * *prob;
+            p->range *= BIN_SCALE - *prob;
+        }
         dec_norm(p);
         *prob = (uint16_t)(*prob - ((*prob + (1 << (PERIOD_BITS - 2))) >> PERIOD_BITS));
         p->init_esc = EXP_ESCAPE[*prob >> 10];
@@ -720,7 +773,7 @@ int r3ppm_char(r3ppm *p)
 
 int r3ppm_enc_start(r3ppm *p, int flags, int maxmb, r3ppm_putc putc, void *pctx)
 {
-    p->putc = putc; p->pctx = pctx; p->encoding = 1;
+    p->putc = putc; p->pctx = pctx; p->encoding = 1; p->rc7z = 0;
     p->low = 0;
     p->range = 0xffffffffu;
     return block_model(p, flags, maxmb);
@@ -814,5 +867,44 @@ int r3ppm_enc_char(r3ppm *p, int c)
 
 void r3ppm_enc_flush(r3ppm *p)
 {
+    if (p->rc7z) { for (int i = 0; i < 5; i++) shift_low7(p); return; }
     for (int i = 0; i < 4; i++) { p->putc(p->pctx, (uint8_t)(p->low >> 24)); p->low <<= 8; }
+}
+
+/* ---- 7z's PPMd (coder 030401) -------------------------------------------------------------------------------------- */
+
+/* the model of order `order` over an arena of `mem` bytes (the coder's five property bytes) */
+static int model7z(r3ppm *p, unsigned order, uint32_t mem)
+{
+    if (order < R3PPM_7Z_MIN_ORDER || order > R3PPM_7Z_MAX_ORDER || mem < R3PPM_7Z_MIN_MEM || mem > R3PPM_7Z_MAX_MEM) return -1;
+    if (!p->base || p->size != mem) {
+        free(p->base);
+        p->size = mem;
+        p->align = 4 - (mem & 3);
+        p->base = malloc((size_t)p->align + mem + UNIT_SIZE);
+        if (!p->base) { p->started = 0; return -1; }
+    }
+    p->max_order = order;
+    restart_model(p);
+    p->started = 1;
+    return 0;
+}
+
+int r3ppm_start7z(r3ppm *p, unsigned order, uint32_t mem, r3ppm_getc getc, void *gctx)
+{
+    p->getc = getc; p->gctx = gctx; p->encoding = 0; p->rc7z = 1;
+    p->low = p->code = 0;
+    p->range = 0xffffffffu;
+    if (getc(gctx) != 0) return -1;   /* the coder's first byte is always 0 */
+    for (int i = 0; i < 4; i++) { int c = getc(gctx); if (c < 0) return -1; p->code = (p->code << 8) | (uint32_t)c; }
+    if (p->code == 0xffffffffu) return -1;
+    return model7z(p, order, mem);
+}
+
+int r3ppm_enc_start7z(r3ppm *p, unsigned order, uint32_t mem, r3ppm_putc putc, void *pctx)
+{
+    p->putc = putc; p->pctx = pctx; p->encoding = 1; p->rc7z = 1;
+    p->low = 0; p->low64 = 0; p->cache = 0; p->cache_n = 1;
+    p->range = 0xffffffffu;
+    return model7z(p, order, mem);
 }
