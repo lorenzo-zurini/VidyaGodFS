@@ -156,6 +156,15 @@ static void case_refused(void)
     a[8 + 9] ^= 0x04;
     a[8] = 2;                                                /* a flag other than 0 and 1 */
     CHECK(ps_recognise(P, a, n) == 0);
+    unsigned char e0[16] = { 1, 0, 0, 0, 16, 0, 0, 0, 2, 0, 0, 0, 0x80, 0x81, 'A', 0 };   /* a run of no bytes (the game's loop would never end) */
+    CHECK(ps_list(P, e0, 16, &L, err) == VG_ERR);
+    ps_free_listing(&L);
+    e0[8] = 1;
+    e0[12] = 0x81;
+    e0[13] = 'A';
+    e0[14] = 0;
+    CHECK(ps_list(P, e0, 16, &L, err) == VG_OK && L.n == 1);   /* (one literal and 2 bytes of padding: taken) */
+    ps_free_listing(&L);
     unsigned char z[24] = { 0 };                             /* empty entries only */
     CHECK(ps_recognise(P, z, 24) == 0);
     free(imgs[1]);
