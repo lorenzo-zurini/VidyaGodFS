@@ -828,8 +828,11 @@ static void case_v5_predicted(void)
     ptest_buf c3, r3, c5, r5;
     char err[256];
     if (ps_decode(P3, b.p, b.n, &c3, &r3, err) == VG_OK && ps_decode(P5, b.p, b.n, &c5, &r5, err) == VG_OK) {
-        fprintf(stderr, "  %zu longest-nearest matches: record version 3 %zu, version 5 %zu bytes (stream %zu)\n", predicted, r3.n, r5.n, w.b.n);
+        fprintf(stderr, "  %zu longest-nearest matches: record version 3 %zu, version 5 %zu bytes (stream %zu; CRC-32 %08x, %08x)\n", predicted, r3.n, r5.n, w.b.n,
+                (unsigned)crc32(0, r3.p, (uInt)r3.n), (unsigned)crc32(0, r5.p, (uInt)r5.n));
         CHECK(r5.n * 3 < r3.n * 2);
+        /* the layouts pinned (decision 33: a version's records never change): these exact records */
+        CHECK(crc32(0, r3.p, (uInt)r3.n) == 0xe740ba07u && crc32(0, r5.p, (uInt)r5.n) == 0x5c861fd6u);
         free(c3.p); free(r3.p); free(c5.p); free(r5.p);
     } else CHECK(0);
     free(b.p); free(w.b.p); free(w.out);

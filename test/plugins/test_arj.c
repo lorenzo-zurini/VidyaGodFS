@@ -296,8 +296,10 @@ static void case_predicted(void)
         CHECK(arjlz_decode(w.b.p, w.b.n, d, w.on, &r1, &n1, err, sizeof err) == 0);
         memset(d, 0, w.on);   /* (version 2 decodes into a buffer of nothing yet) */
         CHECK(arjlz_decode2(w.b.p, w.b.n, d, w.on, &r2, &n2, err, sizeof err) == 0 && memcmp(d, w.out, w.on) == 0);
-        fprintf(stderr, "  codec records: ARJLZ/1 %zu, ARJLZ/2 %zu bytes\n", n1, n2);
-        CHECK(n2 < n1 && (n1 - n2) * 8 >= nm * 12);   /* (each match: 13 bits or more kept in ARJLZ/1, one bit in ARJLZ/2) */
+        fprintf(stderr, "  codec records: ARJLZ/1 %zu, ARJLZ/2 %zu bytes (CRC-32 %08x, %08x)\n", n1, n2, (unsigned)crc32(0, r1, (uInt)n1), (unsigned)crc32(0, r2, (uInt)n2));
+        CHECK(n2 < n1 && (n1 - n2) * 8 >= nm * 12);
+        /* the layouts pinned (decision 33: a version's records never change): these exact records */
+        CHECK(crc32(0, r1, (uInt)n1) == 0xd664b3f2u && crc32(0, r2, (uInt)n2) == 0x273c4f31u);   /* (each match: 13 bits or more kept in ARJLZ/1, one bit in ARJLZ/2) */
         free(d); free(r1); free(r2);
     }
     ps_later_version(vg_plugin_find("ARJ", 1), vg_plugin_find("ARJ", 2), "ARJ 2 against ARJ 1", b.p, b.n, 5.0);
