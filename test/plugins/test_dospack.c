@@ -4,6 +4,8 @@
  * plugin: programs packed here in 0.91 and 0.90 layouts (relocations, an overlay, segment changes), a stream LZEXE does
  * not make (kept: the per-member fallback), hostile files and records (ppc.h), and what is not this format. Then real
  * files given on the command line. */
+#include <zlib.h>
+
 #include "lzexe.h"
 #include "ppc.h"
 
@@ -74,6 +76,22 @@ static void case_codec(void)
     CHECK(lzexe_decode(KAT, sizeof KAT, o, n - 1, &made, &used, NULL, &ns) == -1);
     const unsigned char before[6] = { 0x00, 0x00, 0xFF, 0, 0, 0 };   /* a short match first: nothing to copy from */
     CHECK(lzexe_decode(before, sizeof before, o, sizeof o, &made, &used, NULL, &ns) == -1);
+    /* a second known answer (its length and CRC-32): 9000 bytes where a 12-byte pattern repeats 8000 bytes back (past
+     * LZEXE's 7939: literals) and the last two bytes match both 50 and 1000 bytes back, the far one going on into what
+     * the ring holds past the end (the bytes 8192 before): LZEXE takes the far one, cut to 2 bytes more than 255 back,
+     * so two literals */
+    {
+        unsigned char *y = malloc(9000), *z = malloc(12000);
+        uint32_t st = 1;
+        for (int i = 0; i < 9000; ++i) { st = st * 1103515245u + 12345u; y[i] = (unsigned char)((st >> 16) % 64); }
+        for (int i = 0; i < 12; ++i) y[300 + i] = y[8300 + i] = (unsigned char)(200 + i);
+        y[8998] = 250; y[8999] = 251;
+        y[8948] = 250; y[8949] = 251; y[8950] = (unsigned char)((y[808] + 1) % 64 ? (y[808] + 1) % 64 : 1);
+        y[7998] = 250; y[7999] = 251; memcpy(y + 8000, y + 808, 10);
+        const size_t zl = lzexe_encode(y, 9000, NULL, 0, z, 12000);
+        CHECK(zl == 9611 && crc32(0, z, 9611) == 0xd349abdau);
+        free(y); free(z);
+    }
     /* round trips */
     for (size_t i = 0; i < sizeof D; ++i) D[i] = (unsigned char)(i % 9000 < 3000 ? (i / 7) & 3 : rnd() % 50);
     memset(D + 1000, 0x5A, 2000);   /* (a run past 253) */
@@ -214,7 +232,10 @@ static void case_lzexe(void)
     f.p[0x1F] = '2';
     vg_reader rd = ptest_reader(&m, f.p, f.n);
     CHECK(!P->recognise(&rd));
-    f.p[0x1F] = '1';
+    f.p[0x1E] = '0'; f.p[0x1F] = '8';                 /* ("LZ08") */
+    rd = ptest_reader(&m, f.p, f.n);
+    CHECK(!P->recognise(&rd));
+    f.p[0x1E] = '9'; f.p[0x1F] = '1';
     f.p[0x16] ^= 0x40;
     rd = ptest_reader(&m, f.p, f.n);
     CHECK(!P->recognise(&rd));
