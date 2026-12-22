@@ -184,6 +184,15 @@ static void probe(const vg_reader *r, const char *path, int depth)
         if ((*p)->list(r, collect, &l, why, sizeof why) == VG_OK) took = *p;
         else { free_list(&l); memset(&l, 0, sizeof l); }
     }
+    /* the highest version of the same format that also takes it (the converter uses the newest: ZIP 4 decrypts what
+     * ZIP 3 lists as .vgencrypted, SEVENZIP 3 reads what SEVENZIP 1 lists as nothing) */
+    for (const vg_plugin *const *p = vg_plugins; took && *p; ++p) {
+        if (*p == took || strcmp((*p)->name, took->name) != 0 || (*p)->version <= took->version || (*p)->nsides) continue;
+        if (!(*p)->recognise || !(*p)->recognise(r)) continue;
+        mlist l2 = { 0 };
+        if ((*p)->list(r, collect, &l2, why, sizeof why) == VG_OK) { free_list(&l); l = l2; took = *p; }
+        else free_list(&l2);
+    }
     int suspect = 0;
     if (!took) {
         hints(r, hint, sizeof hint, &suspect);
