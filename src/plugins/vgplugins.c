@@ -279,6 +279,9 @@ extern const vg_plugin vg_plugin_dunsnd;
 extern const vg_plugin vg_plugin_dunspk;
 extern const vg_plugin vg_plugin_dunxbt;
 /* (end arc-small2-b) */
+/* arc-small2-c */
+extern const vg_plugin vg_plugin_dunilv;
+/* (end arc-small2-c) */
 /* (end archives-1221) */
 const vg_plugin *const vg_plugins[] = {
     &vg_plugin_afs,
@@ -551,6 +554,9 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_dunspk,
     &vg_plugin_dunxbt,
     /* (end arc-small2-b) */
+    /* arc-small2-c */
+    &vg_plugin_dunilv,
+    /* (end arc-small2-c) */
     /* (end archives-1221) */
     NULL
 };
