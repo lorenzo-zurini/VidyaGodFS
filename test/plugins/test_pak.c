@@ -229,7 +229,7 @@ static void b8(buf *b, unsigned v) { unsigned char c = (unsigned char)v; bput(b,
 static void b32(buf *b, uint32_t v) { unsigned char t[4]; for (int i = 0; i < 4; ++i) t[i] = (unsigned char)(v >> (8 * i)); bput(b, t, 4); }
 static void b64(buf *b, uint64_t v) { b32(b, (uint32_t)v); b32(b, (uint32_t)(v >> 32)); }
 
-enum { UM_NONE = 0, UM_ZLIB = 1, UM_OODLE = 2 };
+enum { UM_NONE = 0, UM_ZLIB = 1, UM_OODLE = 2, UM_KRAKEN = 3 };   /* (UM_OODLE: random bytes; UM_KRAKEN: Oodle Kraken) */
 typedef struct uefile {
     const char *name;          /* ASCII (or, with utf16, ASCII stored as UTF-16) */
     const unsigned char *data;
@@ -516,6 +516,18 @@ typedef struct ue10file {
 
 typedef struct ue10opt { uint32_t ver; int no_fdi; int count_off; int bad_loc; int enc_index; } ue10opt;
 
+/* An Oodle Kraken stream of d[0, n) (n <= 256 KiB) as a block of the k-th kind: one byte repeated (when it is), a
+ * stored quantum, or a stored block; into z, its length */
+static uLongf kraken_block(const unsigned char *d, size_t n, uint32_t k, unsigned char *z)
+{
+    size_t same = 0;
+    while (same < n && d[same] == d[0]) same++;
+    z[0] = 0x8C; z[1] = 0x06;
+    if (same == n) { z[2] = 0x07; z[3] = 0xFF; z[4] = 0xFF; z[5] = d[0]; return 6; }
+    if (k % 2 == 0) { z[2] = (unsigned char)((n - 1) >> 16); z[3] = (unsigned char)((n - 1) >> 8); z[4] = (unsigned char)(n - 1); memcpy(z + 5, d, n); return (uLongf)(n + 5); }
+    z[0] = 0xCC; memcpy(z + 2, d, n); return (uLongf)(n + 2);
+}
+
 static void fdi_str(buf *b, uint32_t ver, const char *s, int utf16)
 {
     if (ver >= 12 && !utf16) { b32(b, (uint32_t)strlen(s)); bput(b, s, strlen(s)); return; }   /* UTF-8, no NUL */
@@ -537,7 +549,7 @@ static void build_ue10(const ue10opt *o, const ue10file *f, size_t nf, uebuilt *
         uint64_t off = A->n;
         unsigned char hash[20];
         for (int k = 0; k < 20; ++k) hash[k] = (unsigned char)rnd();
-        uint32_t meth = F->method == UM_ZLIB ? 1 : F->method == UM_OODLE ? 2 : 0;
+        uint32_t meth = F->method == UM_ZLIB ? 1 : F->method == UM_OODLE || F->method == UM_KRAKEN ? 2 : 0;
         uint32_t nb = 0, bs = F->bsize;
         uint64_t (*blk)[2] = NULL;
         uint32_t *bsz = NULL;
@@ -549,7 +561,8 @@ static void build_ue10(const ue10opt *o, const ue10file *f, size_t nf, uebuilt *
                 size_t s0 = (size_t)k * bs, sn = bs && F->n - s0 > bs ? bs : F->n - s0;
                 uLongf zn = compressBound((uLong)sn);
                 unsigned char *z = malloc(zn);
-                if (meth == 2) { zn = sn / 2 + 3; for (size_t q = 0; q < zn; ++q) z[q] = (unsigned char)rnd(); }
+                if (F->method == UM_KRAKEN) zn = kraken_block(F->data + s0, sn, k, z);
+                else if (meth == 2) { zn = sn / 2 + 3; for (size_t q = 0; q < zn; ++q) z[q] = (unsigned char)rnd(); }
                 else compress2(z, &zn, F->data + s0, (uLong)sn, 6);
                 blk[k][0] = data.n; bput(&data, z, zn); blk[k][1] = data.n; bsz[k] = (uint32_t)zn;
                 if (F->encrypted) while (data.n % 16) b8(&data, 0);
@@ -633,6 +646,96 @@ static void build_ue10(const ue10opt *o, const ue10file *f, size_t nf, uebuilt *
     static const char *names[5] = { "Zlib", "Oodle", "", "", "" };
     for (int q = 0; q < 5; ++q) { unsigned char nm[32] = { 0 }; memcpy(nm, names[q], strlen(names[q])); bput(A, nm, 32); }
     free(enc.p); free(leg.p); free(pi.p); free(ph.p); free(fd.p); free(loc);
+}
+
+/* UEPAK 3: Oodle Kraken entries decoded (members, their bytes in the content, made again from records); Oodle
+ * entries that do not decode keep their blocks RAW; UEPAK 2's records are closed by UEPAK 3 too */
+static void case_ue3(void)
+{
+    const vg_plugin *P2 = vg_plugin_find("UEPAK", 2), *P3 = vg_plugin_find("UEPAK", 3);
+    CHECK(P3 != NULL && P3->decode && P3->encoder_open);
+    if (!P3) return;
+    unsigned char *zeros = calloc(70000, 1);
+    for (uint32_t ver = 11; ver <= 12; ++ver) {
+        ue10file F[] = {
+            { "/", "Atlas.uproject", TEXT, 3000, 0, 0, 0, 0, 0, 0, 0 },
+            { "Atlas/Content/", "Text.uexp", TEXT + 5, 200000, UM_KRAKEN, 65536, 0, 0, 0, 0, 0 },  /* 4 Kraken blocks */
+            { "Atlas/Content/", "Zero.ubulk", zeros, 70000, UM_KRAKEN, 65536, 0, 0, 0, 0, 0 },     /* one byte repeated */
+            { "Atlas/Content/", "One.uasset", MIXED + 9, 30000, UM_KRAKEN, 65536, 0, 0, 0, 0, 0 }, /* one block */
+            { "Atlas/Content/", "Z.uasset", MIXED + 3, 90000, UM_ZLIB, 65536, 0, 0, 0, 0, 0 },     /* zlib beside them */
+            { "Engine/", "Noise.bin", RAND, 20000, UM_OODLE, 65536, 0, 0, 0, 0, 0 },               /* not a stream: RAW */
+            { "Engine/", "Secret.bin", TEXT, 20000, UM_KRAKEN, 65536, 1, 0, 0, 0, 0 },             /* encrypted: opaque */
+        };
+        size_t nf = sizeof F / sizeof *F;
+        ue10opt o = { ver, 0, 0, 0, 0 };
+        uebuilt U;
+        build_ue10(&o, F, nf, &U);
+        char label[32];
+        snprintf(label, sizeof label, "UEPAK 3 v%u", ver);
+        ptest_mem m;
+        vg_reader r = ptest_reader(&m, U.a.p, U.a.n);
+        CHECK(P3->recognise(&r) == 1);
+        P = P3;
+        ptest_buf content, record;
+        char err[256] = "";
+        int ok = round_trip(label, U.a.p, U.a.n, &content, &record, 300);
+        listing l;
+        CHECK(do_list(U.a.p, U.a.n, &l, err) == VG_OK);
+        CHECK(nfiles(&l) == nf - 1);                             /* only the encrypted one is not a member */
+        if (ok) {
+            for (size_t i = 0; i < nf; ++i) {
+                if (F[i].encrypted || F[i].method == UM_OODLE) continue;
+                char path[256];
+                snprintf(path, sizeof path, "%s%s", strcmp(F[i].dir, "/") ? F[i].dir : "", F[i].name);
+                CHECK(member_is(&l, &content, path, F[i].data, F[i].n));
+            }
+            const lmember *nz = find_member(&l, "Engine/Noise.bin");
+            CHECK(nz != NULL && nz->size == 20000);              /* RAW: its content zeros, its bytes in the record */
+            CHECK(find_member(&l, "Engine/Secret.bin") == NULL);
+            /* the Kraken entries' stored bytes are not in the record (a stored quantum's bytes are a hole) */
+            CHECK(record.n + 200000 < U.a.n);
+        }
+        /* UEPAK 2 keeps them opaque; its record is closed by UEPAK 3 as UEPAK 2 closes it, and not the other way */
+        P = P2;
+        ptest_buf c2, r2;
+        CHECK(do_decode(U.a.p, U.a.n, &c2, &r2, err) == VG_OK);
+        ptest_mem cm, rm, cm3, rm3;
+        vg_reader cr2 = ptest_reader(&cm, c2.p, c2.n), rr2 = ptest_reader(&rm, r2.p, r2.n);
+        CHECK(P3->encoded_size(&cr2, &rr2, err, sizeof err) == U.a.n);
+        void *e3 = P3->encoder_open(&cr2, &rr2, err, sizeof err);
+        CHECK(e3 != NULL);
+        if (e3) {
+            unsigned char *out = malloc(U.a.n);
+            CHECK(P3->encode(e3, 0, out, U.a.n, err, sizeof err) == VG_OK && memcmp(out, U.a.p, U.a.n) == 0);
+            free(out);
+            P3->encoder_close(e3);
+        }
+        if (ok) {
+            vg_reader cr3 = ptest_reader(&cm3, content.p, content.n), rr3 = ptest_reader(&rm3, record.p, record.n);
+            CHECK(P2->encoded_size(&cr3, &rr3, err, sizeof err) == UINT64_MAX);
+            CHECK(P2->encoder_open(&cr3, &rr3, err, sizeof err) == NULL);
+            /* a record whose Oodle unit is for other sizes is refused when the encoder opens */
+            if (content.n > 10) {
+                ptest_buf other = { 0 };
+                ptest_buf_write(&other, content.p, content.n);
+                other.p[3000 + 100] ^= 0x40;   /* a byte of Text.uexp's first (stored) block: its stream differs */
+                vg_reader cro = ptest_reader(&cm3, other.p, other.n);
+                void *eo = P3->encoder_open(&cro, &rr3, err, sizeof err);
+                CHECK(eo != NULL);
+                if (eo) {
+                    unsigned char *out = malloc(U.a.n);
+                    CHECK(P3->encode(eo, 0, out, U.a.n, err, sizeof err) != VG_OK || memcmp(out, U.a.p, U.a.n) != 0);
+                    free(out);
+                    P3->encoder_close(eo);
+                }
+                free(other.p);
+            }
+        }
+        fprintf(stderr, "  %s: %zu bytes, %zu members, record %zu\n", label, U.a.n, nfiles(&l), record.n);
+        free_listing(&l);
+        free(content.p); free(record.p); free(c2.p); free(r2.p); free(U.a.p);
+    }
+    free(zeros);
 }
 
 static void case_ue10(void)
@@ -1071,8 +1174,8 @@ static void real_pak(const char *path)
     if (!in.f) { fprintf(stderr, "  %s: cannot open\n", path); CHECK(0); return; }
     vg_reader cr = { &in, fsize(in.f), ff_read };
     P = NULL;
-    {   /* UEPAK 2 first: it reads every version UEPAK 1 does, and 10 to 12 */
-        const vg_plugin *Q = vg_plugin_find("UEPAK", 2);
+    {   /* UEPAK 3 first (or 2 with PAK_UEPAK2 set): they read every version UEPAK 1 does, and 10 to 12 */
+        const vg_plugin *Q = vg_plugin_find("UEPAK", getenv("PAK_UEPAK2") ? 2 : 3);
         if (Q && Q->recognise(&cr)) P = Q;
     }
     for (int i = 0; i < 4 && !P; ++i) { const vg_plugin *Q = vg_plugin_find(names[i], 1); if (Q->recognise(&cr)) P = Q; }
@@ -1155,6 +1258,8 @@ int main(int argc, char **argv)
     case_ue_refused();
     fprintf(stderr, "UEPAK 2: versions 10 to 12\n");
     case_ue10();
+    fprintf(stderr, "UEPAK 3: Oodle Kraken blocks\n");
+    case_ue3();
     fprintf(stderr, "UEPAK 2: versions 1 to 9 as UEPAK 1\n");
     case_ue2_same();
     fprintf(stderr, "IDPAK\n");

@@ -216,6 +216,9 @@ extern const vg_plugin vg_plugin_aklz;
 extern const vg_plugin vg_plugin_rnc;
 extern const vg_plugin vg_plugin_cpabnm;
 /* (end arc-codecs) */
+/* arc-oodle */
+extern const vg_plugin vg_plugin_uepak3;
+/* (end arc-oodle) */
 /* (end archives-1221) */
 const vg_plugin *const vg_plugins[] = {
     &vg_plugin_afs,
@@ -425,6 +428,9 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_rnc,
     &vg_plugin_cpabnm,
     /* (end arc-codecs) */
+    /* arc-oodle */
+    &vg_plugin_uepak3,
+    /* (end arc-oodle) */
     /* (end archives-1221) */
     NULL
 };
