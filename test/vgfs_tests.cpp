@@ -43,6 +43,7 @@
 #include "propack.h"  // (arc-codecs-b: RNC 2 streams)
 #include "relzw.h"   // (REPAK)
 #include "sha256.h"
+#include "bcj2.h"    // (arc-installers6: a BCJ2 folder built with its encoder)
 #include "idea.h"   // (MOLEBOX: test packages encrypted as MoleBox does)
 #include "md5.h"
 #include "nnlzw.h"  // (arc-small3: NINJADAT entries)
@@ -15717,4 +15718,60 @@ TEST(arc_installers5_through_the_host) {
     const plugins::Member *M = NxFind(X.Ms, "payload.7z"), *S = NxFind(X.Ms, "stub.exe");
     CHECK(X.Ok && M && M->size == Z7.size() && std::memcmp(X.C.data() + M->extents[0].at, Z7.data(), Z7.size()) == 0);
     CHECK(S && S->size == E && NxFind(X.Ms, "trailer.bin"));
+}
+
+// arc-installers6: SEVENZIP 3 through the host: a 7z archive of one BCJ2 folder (three stored coders and BCJ2, its
+// packed streams main, call, jump, range coder), two files, made by bcj2.h's encoder under 7-Zip's per-file rule with
+// one exception; it lists both files and is made again with only the files' sizes, the exception and the stream plan
+// in its record; SEVENZIP 2 does not read it.
+TEST(arc_installers6_through_the_host) {
+    std::vector<uint8_t> In;
+    std::mt19937 R(2026);
+    for (int I = 0; I < 6000; ++I) In.push_back(uint8_t(R() % 3 ? "\x8B\x45\x08\x50\x6A\x00"[R() % 6] : R()));
+    for (size_t I = 0; I + 8 < In.size(); I += 5 + R() % 40) {
+        In[I] = R() % 2 ? 0xE8 : 0xE9;
+        const int32_t Rel = int32_t(R() % 4000) - 2000;
+        for (int B = 0; B < 4; ++B) In[I + 1 + size_t(B)] = uint8_t(uint32_t(Rel) >> (8 * B));
+    }
+    const uint64_t Ends[2] = { 2500, 6000 }, Exc = 3;
+    bcj2_rule Rule = { BCJ2_RULE_FILES, 0, Ends, 2 };
+    std::vector<uint8_t> Mb(6000), Cb(6000), Jb(6000), Rb(6016);
+    bcj2_out O = { Mb.data(), Cb.data(), Jb.data(), Rb.data(), 0, 0, 0, 0 };
+    CHECK(bcj2_encode(In.data(), In.size(), &Rule, &Exc, 1, &O) == 0);
+    auto Num = [](std::vector<uint8_t> &H, uint64_t V) { if (V < 0x80) H.push_back(uint8_t(V)); else { H.push_back(uint8_t(0x80 | V >> 8)); H.push_back(uint8_t(V)); } };
+    std::vector<uint8_t> A = { '7', 'z', 0xBC, 0xAF, 0x27, 0x1C, 0, 4 };
+    A.resize(32);
+    A.insert(A.end(), Mb.begin(), Mb.begin() + long(O.mainn));
+    A.insert(A.end(), Cb.begin(), Cb.begin() + long(O.calln));
+    A.insert(A.end(), Jb.begin(), Jb.begin() + long(O.jumpn));
+    A.insert(A.end(), Rb.begin(), Rb.begin() + long(O.rcn));
+    std::vector<uint8_t> H = { 0x01, 0x04, 0x06, 0x00 };
+    Num(H, 4); H.push_back(0x09); Num(H, O.mainn); Num(H, O.calln); Num(H, O.jumpn); Num(H, O.rcn); H.push_back(0x00);
+    H.insert(H.end(), { 0x07, 0x0B, 0x01, 0x00, 0x04, 0x01, 0x00, 0x01, 0x00, 0x01, 0x00, 0x14, 0x03, 0x03, 0x01, 0x1b, 0x04, 0x01 });
+    H.insert(H.end(), { 0x03, 0x00, 0x04, 0x01, 0x05, 0x02, 0x00, 0x01, 0x02, 0x06, 0x0C });
+    Num(H, O.mainn); Num(H, O.calln); Num(H, O.jumpn); Num(H, In.size()); H.push_back(0x00);
+    H.insert(H.end(), { 0x08, 0x0D, 0x02, 0x09 }); Num(H, 2500); H.insert(H.end(), { 0x00, 0x00, 0x05, 0x02, 0x11 });
+    std::vector<uint8_t> Nm = { 0 };
+    for (const char *S : { "a.exe", "b.dll" }) { for (; *S; ++S) { Nm.push_back(uint8_t(*S)); Nm.push_back(0); } Nm.push_back(0); Nm.push_back(0); }
+    Num(H, Nm.size()); H.insert(H.end(), Nm.begin(), Nm.end()); H.push_back(0x00); H.push_back(0x00);
+    std::vector<uint8_t> Sh;
+    const uint64_t Off = A.size() - 32;
+    for (int I = 0; I < 8; ++I) Sh.push_back(uint8_t(Off >> (8 * I)));
+    for (int I = 0; I < 8; ++I) Sh.push_back(uint8_t(uint64_t(H.size()) >> (8 * I)));
+    AiU32(Sh, uint32_t(crc32(0, H.data(), uInt(H.size()))));
+    std::vector<uint8_t> Sc;
+    AiU32(Sc, uint32_t(crc32(0, Sh.data(), 20)));
+    std::copy(Sc.begin(), Sc.end(), A.begin() + 8);
+    std::copy(Sh.begin(), Sh.end(), A.begin() + 12);
+    A.insert(A.end(), H.begin(), H.end());
+    NxCoded X = NxRound("SEVENZIP", 3, A);
+    const plugins::Member *Ma = NxFind(X.Ms, "a.exe"), *Mbb = NxFind(X.Ms, "b.dll");
+    CHECK(X.Ok && Ma && Mbb && Ma->size == 2500 && Mbb->size == 3500);
+    CHECK(X.C.size() == In.size() && std::memcmp(X.C.data(), In.data(), In.size()) == 0);
+    CHECK(X.R.size() < 200 + H.size());
+    const vg_plugin *P2 = plugins::Find("SEVENZIP", 2);
+    vg_reader Rd = PcReader(A);
+    PcW Cw, Rw; vg_writer CW{ &Cw, PcW::Put }, RW{ &Rw, PcW::Put };
+    char E[256] = "";
+    CHECK(P2 && P2->decode(&Rd, &CW, &RW, E, sizeof E) != VG_OK);
 }
