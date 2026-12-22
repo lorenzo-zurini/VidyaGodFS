@@ -16002,6 +16002,135 @@ TEST(arc_installers6_through_the_host) {
 }
 
 // ==========================================================================
+// arc-quick6 (12-22): BOF4LZ made again through the host (its own test: test/plugins/test_bof4lz.c): Capcom's LZHUF
+// stream of a 2048-byte texture (the codec's known answer)
+// ==========================================================================
+TEST(arc_quick6_bof4lz_through_the_host) {
+    static const uint8_t Ka[150] = {
+    0xfd, 0xfa, 0x1d, 0xe8, 0x3d, 0xd0, 0x3d, 0xd0, 0x3b, 0xd0, 0x1e, 0xe8, 0x0e, 0x74, 0x07, 0xba, 0x03, 0xed, 0x0e, 0xcc,
+    0x3b, 0x7b, 0xa4, 0xb5, 0xf9, 0xf8, 0x85, 0xc3, 0xb5, 0xa6, 0x2b, 0xf5, 0x03, 0x8d, 0x0d, 0xfb, 0x2f, 0x1d, 0xcb, 0x8f,
+    0xf2, 0xa3, 0xfc, 0x28, 0x3f, 0x2a, 0x8f, 0xca, 0xa3, 0xf2, 0xa8, 0x3e, 0x6a, 0xf8, 0x68, 0xdc, 0xd4, 0x39, 0x8b, 0x57,
+    0x6d, 0xdc, 0xd1, 0x7f, 0xd8, 0xd8, 0x29, 0xb3, 0x17, 0xad, 0xdc, 0xb0, 0xbd, 0x6f, 0xe8, 0x98, 0xc9, 0xb3, 0x16, 0xae,
+    0x58, 0xbf, 0x6d, 0xef, 0x90, 0xd1, 0x93, 0x66, 0x2e, 0x58, 0xbe, 0x6e, 0xeb, 0x9e, 0xc1, 0xa3, 0x26, 0xce, 0x98, 0xbf,
+    0x6c, 0xed, 0x96, 0xdd, 0x83, 0x46, 0x4e, 0x98, 0x6e, 0x2e, 0x5d, 0xb3, 0x79, 0xd7, 0xc0, 0x11, 0xe3, 0xa7, 0xcd, 0x5d,
+    0xb2, 0x7a, 0xd3, 0xce, 0x01, 0xc3, 0xe5, 0xbf, 0xfc, 0x97, 0xff, 0xf2, 0x5f, 0xfe, 0xcb, 0x7f, 0xfd, 0xaf, 0xff, 0xf5,
+    0xbf, 0xfe, 0xd7, 0xff, 0x1b, 0xff, 0x6f, 0x06, 0xf8, 0x01,
+};
+    const std::vector<uint8_t> A(Ka, Ka + sizeof Ka);
+    NxCoded X = NxRound("BOF4LZ", 1, A);
+    const plugins::Member *M = NxFind(X.Ms, "data");
+    CHECK(X.Ok && M && M->size == 2048 && X.C.size() == 2048);
+    bool Same = X.C.size() == 2048;
+    for (size_t I = 0; I < X.C.size() && Same; ++I)
+        Same = X.C[I] == uint8_t(I < 600 ? 0 : I < 1200 ? "BREATH OF FIRE IV "[I % 18] : (I * 7) & 0x3F);
+    CHECK(Same);
+}
+
+// ==========================================================================
+// arc-quick6 (12-22): RCTCSS, IL2CPPRES and LHSAD 2 listed through the host (their own test: test/plugins/test_quickarc.c)
+// ==========================================================================
+TEST(arc_quick6_rctcss_il2cppres_and_lhsad2_through_the_host) {
+    auto U32Le = [](std::vector<uint8_t> &B, uint32_t V) { for (int I = 0; I < 4; ++I) B.push_back(uint8_t(V >> (8 * I))); };
+    auto U16Le = [](std::vector<uint8_t> &B, uint32_t V) { B.push_back(uint8_t(V)); B.push_back(uint8_t(V >> 8)); };
+    {   // RCTCSS: two sounds of 22,050 Hz mono 16-bit PCM
+        std::vector<uint8_t> A;
+        U32Le(A, 2); U32Le(A, 12); U32Le(A, 12 + 22 + 400 + 6);
+        for (int K = 0; K < 2; ++K) {
+            U32Le(A, K ? 300 : 400);
+            U16Le(A, 1); U16Le(A, 1); U32Le(A, 22050); U32Le(A, 44100); U16Le(A, 2); U16Le(A, 16); U16Le(A, 0);
+            for (uint32_t I = 0; I < (K ? 300u : 400u); ++I) A.push_back(uint8_t(I * 3 + K));
+            for (int I = 0; I < 6; ++I) A.push_back(0);
+        }
+        const vg_plugin *P = plugins::Find("RCTCSS", 1);
+        CHECK(P != nullptr);
+        if (P) {
+            MemByteSource Src(A);
+            std::vector<plugins::Member> Ms; std::string Err;
+            CHECK(plugins::List(*P, Src, Ms, Err));
+            const plugins::Member *M = NxFind(Ms, "01.pcm");
+            CHECK(M && M->where == VG_IN_CONTAINER && M->size == 300 && M->extents.size() == 1 && M->extents[0].at == 12 + 22 + 400 + 6 + 22);
+        }
+    }
+    {   // IL2CPPRES: two resources, the second after the first
+        std::vector<uint8_t> A;
+        const std::string N1 = "go-previous.png", N2 = "FxResources.SR.resources";
+        U32Le(A, uint32_t(4 + 16 + N1.size() + N2.size()));
+        U32Le(A, 2);
+        U32Le(A, 70); U32Le(A, uint32_t(N1.size())); A.insert(A.end(), N1.begin(), N1.end());
+        U32Le(A, 30); U32Le(A, uint32_t(N2.size())); A.insert(A.end(), N2.begin(), N2.end());
+        const size_t Data = A.size();
+        for (uint32_t I = 0; I < 100; ++I) A.push_back(uint8_t(I * 5));
+        const vg_plugin *P = plugins::Find("IL2CPPRES", 1);
+        CHECK(P != nullptr);
+        if (P) {
+            MemByteSource Src(A);
+            std::vector<plugins::Member> Ms; std::string Err;
+            CHECK(plugins::List(*P, Src, Ms, Err));
+            const plugins::Member *M = NxFind(Ms, "FxResources.SR.resources");
+            CHECK(M && M->size == 30 && M->extents.size() == 1 && M->extents[0].at == Data + 70);
+        }
+    }
+    {   // LHSAD 2: a Black & White 2 bank, one sound named twice (the repeat is no member)
+        auto Seg = [&](std::vector<uint8_t> &B, const char *Name, const std::vector<uint8_t> &D) {
+            size_t At = B.size(); B.resize(At + 32, 0); std::memcpy(B.data() + At, Name, std::strlen(Name));
+            U32Le(B, uint32_t(D.size())); B.insert(B.end(), D.begin(), D.end());
+        };
+        std::vector<uint8_t> W = { 'R', 'I', 'F', 'F' };
+        U32Le(W, 92);
+        for (int I = 0; I < 92; ++I) W.push_back(uint8_t(I));
+        std::vector<uint8_t> T;
+        U16Le(T, 2); U16Le(T, 0);
+        for (int K = 0; K < 2; ++K) {
+            size_t At = T.size(); T.resize(At + 652, 0);
+            const char *Path = "V:\\English\\22\\Hello.wav";
+            std::memcpy(T.data() + At, Path, std::strlen(Path));
+            T[At + 256 + 12] = 100;
+        }
+        std::vector<uint8_t> A = { 'L', 'i', 'O', 'n', 'H', 'e', 'A', 'd' };
+        Seg(A, "LHFileSegmentBankInfo", std::vector<uint8_t>(520, 1));
+        const size_t Wd = A.size() + 36;
+        Seg(A, "LHAudioWaveData", W);
+        Seg(A, "LHAudioBankSampleTable", T);
+        const vg_plugin *P = plugins::Find("LHSAD", 2);
+        CHECK(P != nullptr);
+        if (P) {
+            MemByteSource Src(A);
+            std::vector<plugins::Member> Ms; std::string Err;
+            CHECK(plugins::List(*P, Src, Ms, Err));
+            const plugins::Member *M = NxFind(Ms, "English/22/Hello.wav");
+            CHECK(M && M->size == 100 && M->extents.size() == 1 && M->extents[0].at == Wd);
+            CHECK(!NxFind(Ms, "English/22/Hello.wav~2"));
+        }
+    }
+}
+
+// ==========================================================================
+// arc-quick6 (12-22): ASAR listed through the host (its own test: test/plugins/test_asar.c)
+// ==========================================================================
+TEST(arc_quick6_asar_through_the_host) {
+    auto U32Le = [](std::vector<uint8_t> &B, uint32_t V) { for (int I = 0; I < 4; ++I) B.push_back(uint8_t(V >> (8 * I))); };
+    const std::string J = "{\"files\":{\"dist\":{\"files\":{\"main.js\":{\"size\":300,\"offset\":\"100\"},"
+                          "\"x.node\":{\"size\":9,\"unpacked\":true}}},\"a.png\":{\"size\":100,\"offset\":\"0\"}}}";
+    const uint32_t Pl = 4 + (uint32_t(J.size()) + 3) / 4 * 4;
+    std::vector<uint8_t> A;
+    U32Le(A, 4); U32Le(A, Pl + 4); U32Le(A, Pl); U32Le(A, uint32_t(J.size()));
+    A.insert(A.end(), J.begin(), J.end());
+    while (A.size() % 4) A.push_back(0);
+    const size_t Base = A.size();
+    for (uint32_t I = 0; I < 400; ++I) A.push_back(uint8_t(I * 7));
+    const vg_plugin *P = plugins::Find("ASAR", 1);
+    CHECK(P != nullptr);
+    if (P) {
+        MemByteSource Src(A);
+        std::vector<plugins::Member> Ms; std::string Err;
+        CHECK(plugins::List(*P, Src, Ms, Err));
+        const plugins::Member *M = NxFind(Ms, "dist/main.js");
+        CHECK(M && M->where == VG_IN_CONTAINER && M->size == 300 && M->extents.size() == 1 && M->extents[0].at == Base + 100);
+        CHECK(NxFind(Ms, "a.png") && !NxFind(Ms, "dist/x.node"));
+    }
+}
+
+// ==========================================================================
 // arc-small5-d (12-22): ICODFIN listed through the host (its own test: test/plugins/test_smallarc5d.c)
 // ==========================================================================
 TEST(arc_small5_d_ico_inner_df_through_the_host) {
