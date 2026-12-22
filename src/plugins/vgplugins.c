@@ -431,6 +431,9 @@ extern const vg_plugin vg_plugin_dk2tex;
 extern const vg_plugin vg_plugin_mtadiff;
 extern const vg_plugin vg_plugin_assetcar2;
 /* (end arc-re6) */
+/* arc-rar-c */
+extern const vg_plugin vg_plugin_rar6;
+/* (end arc-rar-c) */
 /* (end archives-1221) */
 const vg_plugin *const vg_plugins[] = {
     &vg_plugin_afs,
@@ -855,6 +858,9 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_mtadiff,
     &vg_plugin_assetcar2,
     /* (end arc-re6) */
+    /* arc-rar-c */
+    &vg_plugin_rar6,
+    /* (end arc-rar-c) */
     /* (end archives-1221) */
     NULL
 };

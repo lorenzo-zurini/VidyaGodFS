@@ -64,11 +64,20 @@
  * "VGRAR003". Version 3's records are smaller and its rebuild slower (the window is hashed again for each unit made):
  * version 2 is the fast layout.
  *
+ * VERSION 6 decodes as version 5 and also reads RAR5 files compressed by RAR 5.0's own method (methods 1-5, format
+ * version 0; rar5lz.h): each such file, not solid and at most SR_MAX_SEG bytes packed and unpacked, decoded whole and
+ * made again from its R5LZ/2 record (its parse kept, matches at the longest nearest place and distances at the nearest
+ * place of their length predicted): a coded segment of kind 9 when its data is one piece, else kept (one kept segment per
+ * volume piece, the decoded bytes with the first). RECORD (layout RAR/6): as version 5's with trailer magic "VGRAR006".
+ * Refused: a solid file compressed by RAR 5.0, format version 1 (RAR 7's larger dictionaries), a file larger than
+ * SR_MAX_SEG.
+ *
  * Bounds: at most VG_MAX_MEMBERS files, a header of at most 2 MiB; every size is checked against the container's.
  */
 #include "rar20.h"
 #include "rar3.h"
 #include "rar3ppm.h"
+#include "rar5lz.h"
 #include "segrec.h"
 #include "vgplugin.h"
 
@@ -556,7 +565,7 @@ static int rar_recognise(const vg_reader *c)
     return crc32(0, h + 4, (uInt)(i - 4 + hsz)) == rd32(h);
 }
 
-static int check_v2(const rarc *a, char *err, size_t errlen);
+static int check_vx(const rarc *a, int v6, char *err, size_t errlen);
 
 static int list_v(const vg_reader *c, int v, vg_member_fn fn, void *user, char *err, size_t errlen)
 {
@@ -564,7 +573,7 @@ static int list_v(const vg_reader *c, int v, vg_member_fn fn, void *user, char *
     if (parse(c, &a, err, errlen) != VG_OK) return VG_ERR;
     int rc = VG_ERR;
     sr_list *l = NULL;
-    if ((v == 1 ? check_v1(&a, err, errlen) : check_v2(&a, err, errlen)) != VG_OK) goto done;
+    if ((v == 1 ? check_v1(&a, err, errlen) : check_vx(&a, v == 6, err, errlen)) != VG_OK) goto done;
     if (!(l = sr_list_new())) { sr_seterr(err, errlen, "rar: out of memory"); goto done; }
     /* every file's data is in the content in piece order: a file's start is where its first piece's data lands */
     uint64_t *start = malloc((a.nf ? a.nf : 1) * sizeof *start);
@@ -588,6 +597,7 @@ done:
 
 static int rar_list(const vg_reader *c, vg_member_fn fn, void *user, char *err, size_t errlen) { return list_v(c, 1, fn, user, err, errlen); }
 static int rar_list2(const vg_reader *c, vg_member_fn fn, void *user, char *err, size_t errlen) { return list_v(c, 2, fn, user, err, errlen); }
+static int rar_list6(const vg_reader *c, vg_member_fn fn, void *user, char *err, size_t errlen) { return list_v(c, 6, fn, user, err, errlen); }
 
 static const sr_plugin SP1 = { "rar", { 'V', 'G', 'R', 'A', 'R', '0', '0', '1' }, 0, NULL, NULL, NULL, NULL };
 
@@ -617,7 +627,8 @@ static void rar_encoder_close(void *enc) { sr_enc_close(enc); }
 
 /* coded kinds: (versions 2 to 5) an LZ unit; a PPM block that starts a model (rar3.h's R3PPM/1); (versions 4 and 5) a
  * RAR 2.0 file (rar20.h's R20/1) */
-enum { K_LZ = SR_CODED, K_PPM = SR_CODED + 1, K_R20 = SR_CODED + 2, K_PPMC = SR_CODED + 3, K_RR4 = SR_CODED + 4, K_RR5 = SR_CODED + 5 };
+enum { K_LZ = SR_CODED, K_PPM = SR_CODED + 1, K_R20 = SR_CODED + 2, K_PPMC = SR_CODED + 3, K_RR4 = SR_CODED + 4, K_RR5 = SR_CODED + 5,
+       K_R5 = SR_CODED + 6 };   /* K_R5 (version 6): a RAR 5.0-compressed file made from its R5LZ/2 record */
 /* K_RR5 (versions 4 and 5): blocks of a RAR5 recovery record, their parity computed. The record: the protected bytes cut
  * into ND data shards of S bytes (S the protected size over ND rounded up, then up to even; the last shard filled with
  * zeros), NR parity shards over GF(2^16) (x^16 + x^12 + x^3 + x + 1), 16-bit little-endian words, parity shard r's word t
@@ -635,14 +646,23 @@ enum { K_LZ = SR_CODED, K_PPM = SR_CODED + 1, K_R20 = SR_CODED + 2, K_PPMC = SR_
 static int coded29(const rfile *f) { return !f->rar5 && (f->ver == 29 || f->ver == 36) && f->method >= 0x31 && f->method <= 0x35; }
 static int coded20(const rfile *f) { return !f->rar5 && (f->ver == 20 || f->ver == 26) && f->method >= 0x31 && f->method <= 0x35; }
 
-static int check_v2(const rarc *a, char *err, size_t errlen)
+static int coded50(const rfile *f) { return f->rar5 && f->method >= 1 && f->method <= 5; }
+
+static int check_vx(const rarc *a, int v6, char *err, size_t errlen)
 {
     for (size_t i = 0; i < a->nf; ++i) {
         const rfile *f = &a->f[i];
         if (stored(f)) {
             if (f->data != f->unp) { sr_seterr(err, errlen, "rar: a stored file's data is not its stated size"); return VG_ERR; }
+        } else if (v6 && coded50(f)) {
+            if (f->ver != 0) { sr_seterr(err, errlen, "rar: a file compressed by RAR 5 format version %u (version 6 reads version 0)", f->ver); return VG_ERR; }
+            if (f->solid) { sr_seterr(err, errlen, "rar: a solid file compressed by RAR 5.0 (version 6 reads files that are not solid)"); return VG_ERR; }
+            if (f->data > SR_MAX_SEG || f->unp > SR_MAX_SEG) { sr_seterr(err, errlen, "rar: a RAR 5.0-compressed file larger than %u bytes", SR_MAX_SEG); return VG_ERR; }
         } else if (!coded29(f) && !coded20(f)) {
-            sr_seterr(err, errlen, "rar: a file compressed by RAR %u.%u method %u (version 2 reads RAR 2.9 compression)", f->ver / 10, f->ver % 10, f->rar5 ? f->method : f->method - 0x30);
+            if (f->rar5) sr_seterr(err, errlen, "rar: a file compressed by RAR 5.0 method %u (version %s)", f->method,
+                                   v6 ? "6 reads RAR 2.9 and RAR 5.0 compression" : "2 reads RAR 2.9 compression; version 6 reads RAR 5.0's");
+            else sr_seterr(err, errlen, "rar: a file compressed by RAR %u.%u method %u (version %s)", f->ver / 10, f->ver % 10, f->method - 0x30,
+                           v6 ? "6 reads RAR 2.9 and RAR 5.0 compression" : "2 reads RAR 2.9 compression; version 6 reads RAR 5.0's");
             return VG_ERR;
         }
     }
@@ -979,6 +999,22 @@ static int check4(const sr_seg *s, char *err, size_t errlen) { return check_ext(
 static int check5(const sr_seg *s, char *err, size_t errlen) { return check_ext(s, err, errlen, 1); }
 static const sr_plugin SP4 = { "rar", { 'V', 'G', 'R', 'A', 'R', '0', '0', '4' }, 6, gen4, g3_new, g3_free, check4 };
 static const sr_plugin SP5 = { "rar", { 'V', 'G', 'R', 'A', 'R', '0', '0', '5' }, 6, gen5, g3_new, g3_free, check5 };
+/* version 6: version 5's kinds, and K_R5 */
+static int gen6(void *st, sr_src *src, uint64_t i, const sr_seg *s, const unsigned char *c, const unsigned char *r, unsigned char *o, char *e, size_t el)
+{
+    if (s->kind == K_R5) return r5lz_build(r, (size_t)s->r_n, c, (size_t)s->c_n, o, (size_t)s->n, e, el) == 0 ? VG_OK : VG_ERR;
+    return gen5(st, src, i, s, c, r, o, e, el);
+}
+static int check6(const sr_seg *s, char *err, size_t errlen)
+{
+    if (s->kind == K_R5) {
+        if (s->arg == 0 && s->r_n >= 6 && s->c_n <= SR_MAX_SEG && s->n <= SR_MAX_SEG) return VG_OK;
+        sr_seterr(err, errlen, "rar: a segment's sizes do not fit its kind");
+        return VG_ERR;
+    }
+    return check5(s, err, errlen);
+}
+static const sr_plugin SP6 = { "rar", { 'V', 'G', 'R', 'A', 'R', '0', '0', '6' }, 7, gen6, g3_new, g3_free, check6 };
 
 /* a RAR5 recovery record's blocks as segments of at most RR5_SEG bytes, each computed when its generator gives it back */
 #define RR5_SEG (32u << 20)
@@ -1342,7 +1378,7 @@ static int cf_unit(void *ctx, const r3_unit *u)
 
 static int decode_vn(const vg_reader *c, int v, vg_writer *content, vg_writer *record, char *err, size_t errlen)
 {
-    int v3 = v == 3 || v == 5, ext = v >= 4;   /* v3: R3LZ/2 units over a kept window; ext: versions 4 and 5's kinds */
+    int v3 = v == 3 || v >= 5, ext = v >= 4;   /* v3: R3LZ/2 units over a kept window; ext: versions 4 to 6's kinds */
     gwin gw;
     memset(&gw, 0, sizeof gw);
     r20 *d20 = NULL;
@@ -1354,8 +1390,8 @@ static int decode_vn(const vg_reader *c, int v, vg_writer *content, vg_writer *r
     cfile F;
     memset(&F, 0, sizeof F);
     uint64_t *cuts = NULL;
-    if (check_v2(&a, err, errlen) != VG_OK) goto done;
-    if (!(b = sr_build_new(v == 2 ? &SP2 : v == 3 ? &SP3 : v == 4 ? &SP4 : &SP5, content, record, NULL, 0, err, errlen))) goto done;
+    if (check_vx(&a, v == 6, err, errlen) != VG_OK) goto done;
+    if (!(b = sr_build_new(v == 2 ? &SP2 : v == 3 ? &SP3 : v == 4 ? &SP4 : v == 5 ? &SP5 : &SP6, content, record, NULL, 0, err, errlen))) goto done;
     sr_build_container(b, c);
     int decoded_before = 0, decoded20 = 0, ppm_ok = 0;
     uint64_t ppm_last = 0;
@@ -1381,6 +1417,34 @@ static int decode_vn(const vg_reader *c, int v, vg_writer *content, vg_writer *r
         uint64_t o = 0;
         size_t k = 0;
         for (size_t q = i; q <= last; ++q) if (a.p[q].file != UINT32_MAX) { F.off[k] = o; o += a.p[q].n; if (k) cuts[k - 1] = F.off[k]; ++k; }
+        if (coded50(f)) {
+            /* (version 6) RAR 5.0 compression: decoded whole, made again from its R5LZ/2 record when its data is one piece */
+            unsigned char *pk = malloc(f->data ? (size_t)f->data : 1), *dec = malloc(f->unp ? (size_t)f->unp : 1), *r5rec = NULL;
+            size_t r5n = 0;
+            char e2[256] = "";
+            if (!pk || !dec || cf_read(&F, pk, (size_t)f->data)) { free(pk); free(dec); sr_seterr(err, errlen, "rar: out of memory or a read error"); goto fail_file; }
+            if (r5lz_decode(pk, (size_t)f->data, dec, (size_t)f->unp, 2, ndata == 1 ? &r5rec : NULL, &r5n, e2, sizeof e2) != 0) {
+                free(pk); free(dec); sr_seterr(err, errlen, "rar: a RAR 5.0-compressed file does not decode (%s)", e2); goto fail_file;
+            }
+            if (f->hascrc && (uint32_t)crc32(0, dec, (uInt)f->unp) != f->crc) { free(pk); free(dec); free(r5rec); sr_seterr(err, errlen, "rar: a RAR 5.0-compressed file does not decode to its CRC-32"); goto fail_file; }
+            uint64_t at = 0, cgive = f->unp;
+            int bad = 0;
+            for (size_t q = i; q <= last && !bad; ++q) {
+                const rpiece *pq = &a.p[q];
+                if (pq->file == UINT32_MAX) { bad = emit_raw(b, c, &a, ext, pq->at, pq->n, err, errlen) != VG_OK; continue; }
+                int r = r5rec ? sr_check(b, sr_build_count(b), K_R5, 0, pk, pq->n, dec, f->unp, r5rec, r5n, err, errlen) : 0;
+                if (r < 0) bad = 1;
+                else if (r) bad = sr_put(b, K_R5, 0, pq->n, dec, f->unp, r5rec, r5n, err, errlen) != VG_OK;
+                else bad = sr_keep(b, pk + at, pq->n, dec, cgive, err, errlen) != VG_OK;
+                at += pq->n;
+                cgive = 0;
+            }
+            free(pk); free(dec); free(r5rec);
+            if (bad) goto fail_file;
+            free(F.off);
+            i = last + 1;
+            continue;
+        }
         if (coded20(f)) {
             /* RAR 2.0 compression: decoded whole, its packed bytes kept (one kept segment per volume piece) */
             if (f->data > SR_MAX_SEG || f->unp > SR_MAX_SEG) { sr_seterr(err, errlen, "rar: a RAR 2.0 file larger than %u bytes", SR_MAX_SEG); goto fail_file; }
@@ -1462,6 +1526,9 @@ static int decode_v5(const vg_reader *c, vg_writer *content, vg_writer *record, 
 static uint64_t rar_encoded_size4(const vg_reader *ct, const vg_reader *r, char *e, size_t el) { return sr_encoded_size(&SP4, ct, r, e, el); }
 static void *rar_encoder_open4(const vg_reader *ct, const vg_reader *r, char *e, size_t el) { return sr_enc_open(&SP4, ct, r, e, el); }
 static uint64_t rar_encoded_size5(const vg_reader *ct, const vg_reader *r, char *e, size_t el) { return sr_encoded_size(&SP5, ct, r, e, el); }
+static int decode_v6(const vg_reader *c, vg_writer *content, vg_writer *record, char *err, size_t errlen) { return decode_vn(c, 6, content, record, err, errlen); }
+static uint64_t rar_encoded_size6(const vg_reader *ct, const vg_reader *r, char *e, size_t el) { return sr_encoded_size(&SP6, ct, r, e, el); }
+static void *rar_encoder_open6(const vg_reader *ct, const vg_reader *r, char *e, size_t el) { return sr_enc_open(&SP6, ct, r, e, el); }
 static void *rar_encoder_open5(const vg_reader *ct, const vg_reader *r, char *e, size_t el) { return sr_enc_open(&SP5, ct, r, e, el); }
 static uint64_t rar_encoded_size3(const vg_reader *ct, const vg_reader *r, char *e, size_t el) { return sr_encoded_size(&SP3, ct, r, e, el); }
 static void *rar_encoder_open3(const vg_reader *ct, const vg_reader *r, char *e, size_t el) { return sr_enc_open(&SP3, ct, r, e, el); }
@@ -1541,6 +1608,22 @@ const vg_plugin vg_plugin_rar5 = {
     decode_v5,
     rar_encoded_size5,
     rar_encoder_open5,
+    rar_encode,
+    rar_encoder_close,
+    0, NULL, NULL, NULL, NULL   /* no side inputs: a set's volumes are the container */
+};
+
+const vg_plugin vg_plugin_rar6 = {
+    VG_PLUGIN_ABI,
+    "RAR",
+    6,
+    "RAR archive or volume set as version 5, and RAR5 files compressed by RAR 5.0's own method (LZ, Huffman and its "
+    "filters) made again from their kept parse, the matches a model of WinRAR 5's finder gives predicted",
+    rar_recognise,
+    rar_list6,
+    decode_v6,
+    rar_encoded_size6,
+    rar_encoder_open6,
     rar_encode,
     rar_encoder_close,
     0, NULL, NULL, NULL, NULL   /* no side inputs: a set's volumes are the container */

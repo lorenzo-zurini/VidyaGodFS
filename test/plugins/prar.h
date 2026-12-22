@@ -111,6 +111,19 @@ static inline void r5_file(ptest_buf *b, unsigned type, unsigned hflags, unsigne
     free(h.p);
 }
 
+/* a file block whose data is compressed: unp bytes whose CRC-32 is crc, compression info ci */
+static inline void r5_filec(ptest_buf *b, unsigned hflags, uint64_t unp, uint32_t crc, unsigned ci, const char *name, const void *d, size_t dn)
+{
+    ptest_buf h = { 0 };
+    r5_vint(&h, 2); r5_vint(&h, hflags | 2);
+    r5_vint(&h, dn);
+    r5_vint(&h, 4); r5_vint(&h, unp); r5_vint(&h, 0x20);
+    b_u32(&h, crc);
+    r5_vint(&h, ci); r5_vint(&h, 0); r5_vint(&h, strlen(name)); b_put(&h, name, strlen(name));
+    r5_block(b, &h, d, dn);
+    free(h.p);
+}
+
 /* ---- real files, streaming ------------------------------------------------------------------------------------------ */
 
 /* a set of files read as one: their bytes back to back */
