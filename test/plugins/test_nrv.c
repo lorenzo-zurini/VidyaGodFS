@@ -20,6 +20,7 @@ static void one(int kind, int word, const unsigned char *d, size_t n, const char
     CHECK(nrv_decode(kind, word, s.p, s.n - 1, out, n + 16, &on, &used, NULL, NULL) != 0);
     if (n > 1) CHECK(nrv_decode(kind, word, s.p, s.n, out, n - 1, &on, &used, NULL, NULL) != 0);
     CHECK(nrv_rebuild(kind, word, ops, opsn - 1, d, n, back, s.n) != 0);
+    CHECK(nrv_rebuild(kind, word, ops, opsn + 1, d, n, back, s.n) != 0);   /* (an op left over) */
     CHECK(nrv_rebuild(kind, word, ops, opsn, d, n, back, s.n + 1) != 0);
     if (n > 8) {
         unsigned char *d2 = malloc(n);

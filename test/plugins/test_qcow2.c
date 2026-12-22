@@ -49,7 +49,10 @@ static void make_img(ptest_buf *a, int ver, unsigned cb, uint64_t vs, unsigned c
         if (t == 'D' && first_d == UINT64_MAX) first_d = k;
         for (uint64_t i = k << cb; i < ((k + 1) << cb) && i < vs; ++i) {
             if (t == 'D') disk[i] = (unsigned char)(i * 3 % 251 + k);
-            else if (t == 'C') disk[i] = (unsigned char)("compressible text "[(i + k) % 18]);
+            else if (t == 'C') {   /* half text, half noise: streams of several sectors, of either parity */
+                uint64_t o = i & (cs - 1);
+                disk[i] = o < cs / 2 ? (unsigned char)("compressible text "[(i + k) % 18]) : (unsigned char)((o * 2654435761u + k * 97) >> 13);
+            }
         }
     }
     for (uint64_t k = 0; k < ncl; ++k)
