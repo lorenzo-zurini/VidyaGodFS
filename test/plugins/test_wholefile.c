@@ -269,6 +269,8 @@ static void t_shimsdb(void)
     memcpy(X, A, n); X[8] = 'S';                        CHECK(recog(P, X, n) == 0);
     memcpy(X, A, n); w32(X + 14, (uint32_t)dn + 1);     CHECK(recog(P, X, n) == 0);   /* (the database past the end) */
     CHECK(recog(P, A, n - 1) == 0);
+    memcpy(X, A, n); X[db_at + 6 + cfat + 5] = 0;       /* (D0 CF 11 E0 but not the rest of the magic: no file) */
+    CHECK(list(P, X, n, &L) == VG_OK && L.n == 1 && find(&L, "shim.dll"));
     memcpy(X, A, n); X[db_at + 6 + cfat] = 0;           /* (no compound file: the program alone) */
     CHECK(list(P, X, n, &L) == VG_OK && L.n == 1 && find(&L, "shim.dll"));
     fuzz(P, A, n, 0);
@@ -286,6 +288,8 @@ static void t_arxtea(void)
         memset(A + n, 0, 256); memcpy(A + n, nm[i], strlen(nm[i])); n += 256;
         size_t k = wav(A + n + 4, 300 + 50 * i, i);
         memcpy(A + n + 4 + 40, "RIFF", 4);              /* (a "RIFF" inside the sound's own bytes) */
+        /* and a whole RIFF WAVE file inside it with its own size before it: part of the sound, never a sound of its own */
+        w32(A + n + 4 + 100, 12 + 20); memcpy(A + n + 4 + 104, "RIFF", 4); w32(A + n + 4 + 108, 4 + 20); memcpy(A + n + 4 + 112, "WAVE", 4);
         w32(A + n, (uint32_t)k); at[i] = n + 4; wl[i] = k; n += 4 + k;
         for (int j = 0; j < 77; ++j) A[n++] = (unsigned char)(j * 3);
     }
@@ -296,6 +300,7 @@ static void t_arxtea(void)
     memcpy(X, A, n); w32(X + at[1] - 4, (uint32_t)wl[1] + 2);   /* (the size word disagrees: that sound is not one) */
     CHECK(list(P, X, n, &L) == VG_OK && L.n == 1);
     memcpy(X, A, n); X[0] = 't';                                CHECK(recog(P, X, n) == 0);
+    memcpy(X, A, n); memcpy(X + 5, "Model", 5);                 CHECK(recog(P, X, n) == 0);   /* ("Theo Model File...") */
     CHECK(recog(P, A, at[0] + 20) == 0);                         /* (no whole sound) */
     fuzz(P, A, n, 0);
 }
@@ -321,6 +326,9 @@ static void t_mp2agsc(void)
     CHECK(recog(P, A, n + 3) == 0 && recog(P, A, 27 + 839) == 0);
     memcpy(X, A, n); X[3] = 2;                CHECK(recog(P, X, n) == 0);
     memcpy(X, A, n); X[6] = 0x07;             CHECK(recog(P, X, n) == 0 && list(P, X, n, &L) == VG_ERR);
+    /* no name: version 1, an empty name, the id and sizes moved up by 4 */
+    memcpy(X, A, 4); X[4] = 0; memcpy(X + 5, A + 9, n - 9);
+    CHECK(recog(P, X, n - 4) == 0);
     fuzz(P, A, n, 0);
 }
 
