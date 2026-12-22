@@ -43,6 +43,7 @@ static int refused(ptest_buf *a)
     ptest_mem m;
     vg_reader r = ptest_reader(&m, a->p, a->n);
     listing l;
+    memset(&l, 0, sizeof l);   /* (recognised: do_list is not called, nothing to free) */
     char err[256];
     int no = !P->recognise(&r) && do_list(a->p, a->n, &l, err) == VG_ERR;
     free_listing(&l);
