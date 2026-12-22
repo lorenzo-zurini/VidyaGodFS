@@ -466,6 +466,7 @@ extern const vg_plugin vg_plugin_zbdarc;
 extern const vg_plugin vg_plugin_zbdtex;
 extern const vg_plugin vg_plugin_zbdgw;
 extern const vg_plugin vg_plugin_csrof;
+extern const vg_plugin vg_plugin_bfsnd;
 /* (end arc-screen1) */
 /* (end archives-1221) */
 const vg_plugin *const vg_plugins[] = {
@@ -926,6 +927,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_zbdtex,
     &vg_plugin_zbdgw,
     &vg_plugin_csrof,
+    &vg_plugin_bfsnd,
     /* (end arc-screen1) */
     /* (end archives-1221) */
     NULL
