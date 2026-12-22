@@ -112,6 +112,21 @@ int main(int argc, char **argv)
     rd = ptest_reader(&m, t.p, t.n);
     CHECK(!P->recognise(&rd));
     free(t.p); free(o);
+    /* RLE's edge: 124 bytes with no two equal, then a pair: the literal takes the pair's first byte as its 125th */
+    {
+        unsigned char e[300];
+        for (int i = 0; i < 124; ++i) e[i] = (unsigned char)i;
+        e[124] = e[125] = 0xEE;
+        for (int i = 126; i < 300; ++i) e[i] = (unsigned char)(i * 13);
+        ptest_buf g = { 0 };
+        w32(&g, 0x0C58B180); wbytes(&g, "EDGE    ", 8); w32(&g, 0);
+        unsigned char o[600];
+        const size_t k = t_rle(e, 300, o);
+        CHECK(o[0] == 124 && o[126] != 0xFF);   /* (125 literals, then the 0xEE that is left as a literal) */
+        w8(&g, 1); w32(&g, (uint32_t)k); wbytes(&g, o, k);
+        sawyer_case("edge", &g, 1, "1 chunks, 1 made again, 0 kept");
+        free(g.p);
+    }
     /* a chunk an encoder does not make (a literal run of one byte before a run of the same: RLE allows it): kept */
     ptest_buf f = { 0 };
     w32(&f, 0x0C58B180); wbytes(&f, "ODD     ", 8); w32(&f, 0);
