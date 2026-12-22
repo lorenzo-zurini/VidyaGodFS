@@ -46,7 +46,7 @@ static size_t png(unsigned char *p, size_t n, int seed)
     return n;
 }
 
-static size_t PNG_AT[2], PNG_N[2];
+static size_t PNG_AT[3], PNG_N[3], LASTKID;
 
 static size_t image(unsigned char *out, const char *name, size_t pn, int seed, size_t base, int k)
 {
@@ -70,11 +70,16 @@ static size_t make(void)
     memset(A, 0, sizeof A);
     w32(A, 0xFF443350); w32(A + 4, 12);
     n += image(A + n, "tex1.bmp", 300, 1, n, 0);
-    /* a mesh: own data, two children of its own */
-    unsigned char kids[200], own[20];
+    /* a mesh: own data (its first byte 0x22: no name, it is no image chunk), three children of its own: two chunks and
+     * an image data chunk with a PNG (listed with no name) */
+    unsigned char kids[600], own[20], pd[300];
     memset(own, 0x22, sizeof own);
     size_t kn = chunk(kids, 0x10003, own, 20, NULL, 0);
     kn += chunk(kids + kn, 0x10004, own, 8, NULL, 0);
+    w32(pd, 150); png(pd + 4, 150, 7);
+    PNG_AT[2] = n + 12 + 20 + kn + 16; PNG_N[2] = 150;
+    kn += chunk(kids + kn, 0x19002, pd, 154, NULL, 0);
+    LASTKID = n + 12 + 20 + 12 + 20;                  /* (the mesh's second child) */
     n += chunk(A + n, 0x10000, own, 20, kids, kn);
     n += image(A + n, "", 200, 2, n, 1);
     /* an image data chunk with no PNG */
@@ -106,18 +111,23 @@ int main(int argc, char **argv)
     }
     size_t n = make();
     lst L;
-    CHECK(recog(A, n) == 1 && list(A, n, &L) == VG_OK && L.n == 2);
+    CHECK(recog(A, n) == 1 && list(A, n, &L) == VG_OK && L.n == 3);
     const mem *m;
     CHECK((m = find(&L, "0000_tex1.bmp.png")) && m->at == PNG_AT[0] && m->size == PNG_N[0]);
-    CHECK((m = find(&L, "0001.png")) && m->at == PNG_AT[1] && m->size == PNG_N[1]);
+    CHECK((m = find(&L, "0001.png")) && m->at == PNG_AT[2] && m->size == PNG_N[2]);
+    CHECK((m = find(&L, "0002.png")) && m->at == PNG_AT[1] && m->size == PNG_N[1]);
+    memcpy(X, A, n); w32(X + 8, (uint32_t)n - 1);        CHECK(recog(X, n) == 0);    /* (the total not the file's) */
+    /* the mesh's second child longer by 4 own bytes: it runs past its parent (into the PNG chunk after it) */
+    memcpy(X, A, n); w32(X + LASTKID + 4, 12 + 8 + 4); w32(X + LASTKID + 8, 12 + 8 + 4);
+    CHECK(recog(X, n) == 0);
     memcpy(X, A, n); X[0] = 0x51;                         CHECK(recog(X, n) == 0 && list(X, n, &L) == VG_ERR);
     CHECK(recog(A, n - 1) == 0);
     memcpy(X, A, n); w32(X + 8, (uint32_t)n + 4);         CHECK(recog(X, n + 4) == 0);
     memcpy(X, A, n); w32(X + 12 + 8, 5000);               CHECK(recog(X, n) == 0);    /* (the texture past the file) */
-    memcpy(X, A, n); X[PNG_AT[0] + 1] = 'Q';              CHECK(list(X, n, &L) == VG_OK && L.n == 1 && find(&L, "0000.png"));
+    memcpy(X, A, n); X[PNG_AT[0] + 1] = 'Q';              CHECK(list(X, n, &L) == VG_OK && L.n == 2 && find(&L, "0000.png"));
     memcpy(X, A, n); w32(X + PNG_AT[0] - 4, (uint32_t)PNG_N[0] - 1);   /* (the size word not the chunk's) */
-    CHECK(list(X, n, &L) == VG_OK && L.n == 1);
-    memcpy(X, A, n); X[PNG_AT[0] + 1] = 'Q'; X[PNG_AT[1] + 1] = 'Q';   CHECK(recog(X, n) == 0);
+    CHECK(list(X, n, &L) == VG_OK && L.n == 2);
+    memcpy(X, A, n); X[PNG_AT[0] + 1] = 'Q'; X[PNG_AT[1] + 1] = 'Q'; X[PNG_AT[2] + 1] = 'Q';   CHECK(recog(X, n) == 0);
     uint64_t s = 0x9E3779B97F4A7C15ull;
     int ok = 0, bad = 0;
     for (int it = 0; it < 3000; it++) {
