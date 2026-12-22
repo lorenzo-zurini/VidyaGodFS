@@ -109,6 +109,57 @@ static void case_codec(void)
     free(s); free(o);
 }
 
+/* items: the prediction, except item number `at` (from 0) replaced by `it` */
+typedef struct { rlz_pred *p; long k, at; rlz_item it; } ofeed;
+static int nx_over(void *u, uint64_t pos, rlz_item *it)
+{
+    ofeed *f = u;
+    *it = rlz_predict_at(f->p, pos);
+    if (f->k++ == f->at) *it = f->it;
+    return 0;
+}
+
+/* a 2RLZ file of one stream over d[0, n) with one item replaced */
+static ptest_buf one_stream(const unsigned char *d, size_t n, long at, rlz_item it)
+{
+    ptest_buf o = { 0 };
+    unsigned char s[256];
+    wbytes(&o, "2RLZ", 4);
+    ofeed f = { rlz_pred_new(d, n), 0, at, it };
+    size_t m = rlz_encode(d, n, 6, nx_over, &f, s, sizeof s);
+    rlz_pred_free(f.p);
+    CHECK(m < sizeof s);
+    wbytes(&o, s, m);
+    return o;
+}
+
+static void case_records(void)
+{
+    static const unsigned char abc[] = "abcabcabcabcx";
+    ptest_buf c, rec;
+    char stats[256] = "";
+    /* the match at place 3 (9 bytes at distance 3) made 5 bytes long: one correction with its distance */
+    ptest_buf a = one_stream(abc, 13, 3, (rlz_item){ 5, 3 });
+    CHECK(round_trip("ps3rlz-shorter", a.p, a.n, &c, &rec, 10, stats) && strstr(stats, "1 streams made again (1 corrections), 0 kept"));
+    CHECK(rec.n > 8 && memcmp(rec.p, "2RLZ\x01\x03\x05\x03", 8) == 0);
+    free(c.p); free(rec.p); free(a.p);
+    /* a literal there instead: the record's correction moved past the stream's last item is never used: refused */
+    a = one_stream(abc, 13, 3, (rlz_item){ 1, 0 });
+    CHECK(round_trip("ps3rlz-literal", a.p, a.n, &c, &rec, 10, stats) && strstr(stats, "(1 corrections), 0 kept"));
+    CHECK(rec.n > 7 && memcmp(rec.p, "2RLZ\x01\x03\x01", 7) == 0);
+    if (rec.n > 7) {
+        rec.p[5] = 0x7F;
+        ptest_mem cm, rm;
+        vg_reader cr = ptest_reader(&cm, c.p, c.n), rr = ptest_reader(&rm, rec.p, rec.n);
+        char err[256] = "";
+        void *e = do_open(&cr, &rr, err);
+        unsigned char out[64];
+        CHECK(e == NULL || P->encode(e, 0, out, a.n, err, sizeof err) == VG_ERR);
+        if (e) P->encoder_close(e);
+    }
+    free(c.p); free(rec.p); free(a.p);
+}
+
 /* the prediction at place p of a buffer holding a pattern at p - d (and noise elsewhere) */
 static rlz_item pred_with(size_t d, size_t len, size_t extra_near)
 {
@@ -266,6 +317,7 @@ int main(int argc, char **argv)
     fprintf(stderr, "PS3RLZ\n");
     case_codec();
     case_predict();
+    case_records();
     case_plugin();
     return PTEST_DONE();
 }
