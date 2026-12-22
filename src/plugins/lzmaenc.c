@@ -1786,12 +1786,21 @@ struct Lzma1Step {
 Lzma1Step *Lzma1StepNew(int sdk4, uint32_t dict, int lc, int lp, int pb, int fb, int algo, int bt, int hashBytes, int endMark,
                         Lzma2StepRead read, void *arg, uint64_t size)
 {
+    return Lzma1StepNew2(sdk4, dict, lc, lp, pb, fb, algo, bt, hashBytes, 1, endMark, read, arg, size);
+}
+
+Lzma1Step *Lzma1StepNew2(int sdk4, uint32_t dict, int lc, int lp, int pb, int fb, int algo, int bt, int hashBytes, int mfThreads,
+                         int endMark, Lzma2StepRead read, void *arg, uint64_t size)
+{
     uint32_t mc;
     int hb = hashBytes;
+    if (mfThreads != 1 && mfThreads != 2) return NULL;
     if (sdk_settings(&dict, lc, lp, pb, &fb, algo, bt, &hb, &mc)) return NULL;
+    /* (the two-thread finder, as LzmaEnc runs it for a binary tree in normal mode; the window as the one-thread one's) */
+    const int mt = mfThreads > 1 && algo != 0 && bt;
     Lzma1Step *s = (Lzma1Step *)calloc(1, sizeof *s);
     if (!s) return NULL;
-    s->e = lze_make(FLAVOR_SDK, dict, (unsigned)lc, (unsigned)lp, (unsigned)pb, (uint32_t)fb, algo == 0, sdk_mfkind(bt, hb), hb, mc, 0,
+    s->e = lze_make(FLAVOR_SDK, dict, (unsigned)lc, (unsigned)lp, (unsigned)pb, (uint32_t)fb, algo == 0, sdk_mfkind(bt, hb), hb, mc, mt,
                     WIN_PULL, OPTS, MATCH_MAX);
     if (!s->e) { free(s); return NULL; }
     price_table(s->e, sdk4 ? PM_SDK4 : PM_920);
