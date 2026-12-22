@@ -9,7 +9,8 @@
  * without decoding them (every one a byte, a control code or an entry the dictionary has) end in the end code within
  * its last byte, the bits after it zero; and (arc-recognise, 12-22) the decoded bytes one whole PlayStation TIM, its
  * CLUT and image blocks ending exactly at the decoded size (8-byte records of SimCity 4, Splinter Cell and Myst passed
- * the walk). What it lists and decodes is unchanged, so the version stays.
+ * the walk; all 1,112 real .pak files are such TIMs, 596 of them 320 x 240 backgrounds whose block length counts only
+ * the pixels, not the block's 12-byte head). What it lists and decodes is unchanged, so the version stays.
  */
 #include "relzw.h"
 #include "segrec.h"
@@ -70,8 +71,11 @@ static uint64_t tim_size(const unsigned char *d, uint64_t n)
         if (n - at < 12) return 0;
         const uint64_t b = rd32le(d + at), w = (uint64_t)d[at + 8] | (uint64_t)d[at + 9] << 8;
         const uint64_t h = (uint64_t)d[at + 10] | (uint64_t)d[at + 11] << 8;
-        if (b < 12 + 2 * w * h || b > n - at) return 0;
-        at += b;
+        /* (the length counts the block's 12-byte head; the RE1 tool that made the 320 x 240 backgrounds wrote only the
+         * pixels' 2 x width x height: such a block is that and its head) */
+        const uint64_t step = b == 2 * w * h ? b + 12 : b;
+        if (step < 12 + 2 * w * h || step > n - at) return 0;
+        at += step;
     }
     return at;
 }

@@ -148,6 +148,14 @@ static void case_tim(void)
     t.p[4] = 9;
     on = relzw_encode(z, t.p, t.n, o, 2 * t.n + 64);
     CHECK(recognised(o, on));
+    /* the image block's length the pixels' alone (5,120: Resident Evil's backgrounds), and one byte off that */
+    p32(t.p + 8 + 524, 5120);
+    on = relzw_encode(z, t.p, t.n, o, 2 * t.n + 64);
+    CHECK(recognised(o, on));
+    p32(t.p + 8 + 524, 5119);
+    on = relzw_encode(z, t.p, t.n, o, 2 * t.n + 64);
+    CHECK(!recognised(o, on));
+    p32(t.p + 8 + 524, 12 + 5120);
     /* a stream of other bytes ("ABABA"), and SimCity 4's 8-byte records that walk to an end code */
     on = relzw_encode(z, (const unsigned char *)"ABABA", 5, o, 64);
     CHECK(!recognised(o, on));
