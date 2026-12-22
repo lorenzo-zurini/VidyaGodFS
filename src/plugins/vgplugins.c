@@ -423,6 +423,7 @@ extern const vg_plugin vg_plugin_icodfin;
 /* (end arc-small5-d) */
 /* arc-refusals2 */
 extern const vg_plugin vg_plugin_cab8;
+extern const vg_plugin vg_plugin_drs;
 /* (end arc-refusals2) */
 /* (end archives-1221) */
 const vg_plugin *const vg_plugins[] = {
@@ -840,6 +841,7 @@ const vg_plugin *const vg_plugins[] = {
     /* (end arc-small5-d) */
     /* arc-refusals2 */
     &vg_plugin_cab8,
+    &vg_plugin_drs,
     /* (end arc-refusals2) */
     /* (end archives-1221) */
     NULL
