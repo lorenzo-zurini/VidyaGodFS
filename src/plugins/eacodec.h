@@ -40,6 +40,20 @@ int eahuff_decode(const unsigned char *src, size_t n, unsigned char *dst, size_t
 int eahuff_make(const unsigned char *dec, size_t dn, const unsigned char *desc, size_t descn, unsigned char *out, size_t n);
 
 /* JDLZ: the whole block src[0, n) ("JDLZ" header included) into dst (exactly dn bytes) and its ops. 0, or -1 */
+/* EA's own encoders, as Most Wanted's speed.exe has them (its HUFF compressor at 0x64EFD0 and 0x64FA00, called with
+ * flags 0x39 and codes of at most 15 bits; its JDLZ compressor at 0x65AFF0). HUFF: the stream (from its type on) for
+ * d[0, n) into out; its length, or -1 (cap too small). Its choices: two counting passes (bytes, with runs counted apart;
+ * then the tokens the first pass's code lengths choose), the clue at the start of the longest stretch of unused byte
+ * values (a later one on a tie; none: the rarest byte), EA's own Huffman tree (its two-least scan, ties to the lower
+ * slot) and its length limit; a run (at most 30000, the byte after it read with it) costed as 20 bits from 252 on;
+ * the end, a bit 0 and zero bits to the byte.
+ * JDLZ: the whole block ("JDLZ" header on) for dec[0, dn) into out; its length, or -1. Greedy over hash chains of the
+ * last 2064 positions (EA's hash of 3 bytes, 8192 heads, newest first; a longer match wins, a match longer than 34 bytes
+ * from 16 or more back only while the best is at most 34 bytes long, then cut to 34), every position inserted; after
+ * the last byte one more literal, the byte after the source in memory (extra), which the decoder never reaches. */
+long eahuff_ea(const unsigned char *d, size_t n, unsigned char *out, size_t cap);
+long eajdlz_ea(const unsigned char *dec, size_t dn, unsigned extra, unsigned char *out, size_t cap);
+
 int eajdlz_decode(const unsigned char *src, size_t n, unsigned char *dst, size_t dn, unsigned char **ops, size_t *opsn);
 int eajdlz_make(const unsigned char *dec, size_t dn, const unsigned char *ops, size_t opsn, unsigned char *out, size_t n);
 

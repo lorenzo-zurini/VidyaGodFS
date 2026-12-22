@@ -6,6 +6,10 @@
  * the data chunk, a block table not of 24-byte entries, a chunk running past its parent, a file not starting with a
  * pack; random damage never crashes it.
  *
+ * Version 3: EA's own encoders' known answers on synthetic data; a pack of blocks made by them (a mode byte each) and by
+ * this test's writers (version 2's parameters behind it), all made again exactly, the record far below version 2's;
+ * an EA block with a byte after its stream falls back.
+ *
  * Version 2: a pack whose HUFF block (an EA Huffman stream written here: 8-bit codes, runs, the clue as a literal) and
  * JDLZ block (a greedy writer here) decode and are made again exactly, a block of another tag stored; a HUFF stream
  * damaged at its end kept RAW.
@@ -13,9 +17,16 @@
  *   vgfs_ptest_eatpk                the synthetic tests
  *   vgfs_ptest_eatpk FILE…          real TEXTURES.BIN / VINYLS.BIN files: listed (version 1)
  *   vgfs_ptest_eatpk -2 FILE…       the same, decoded and made again bit for bit (version 2)
+ *   vgfs_ptest_eatpk -3 FILE…       the same with version 3 (EA's own encoders)
  */
 #include "pxseg.h"
 #include "eacodec.h"
+
+/* (the known answers of ea_known below) */
+#define EA_HN 21363
+#define EA_HH 0x6dd4ca22u
+#define EA_JN 12931
+#define EA_JH 0x64ece69cu
 
 static void w8(ptest_buf *b, unsigned v) { unsigned char c = (unsigned char)v; ptest_buf_write(b, &c, 1); }
 static void w32(ptest_buf *b, uint32_t v) { for (int i = 0; i < 4; ++i) w8(b, (v >> (8 * i)) & 255); }
@@ -225,9 +236,168 @@ static void version2(void)
     P = P1;
 }
 
+/* ---- version 3: blocks made by EA's own encoders (eahuff_ea, eajdlz_ea) ------------------------------------------- */
+
+static uint32_t fnv32(const unsigned char *p, size_t n) { uint32_t h = 2166136261u; for (size_t i = 0; i < n; ++i) { h ^= p[i]; h *= 16777619u; } return h; }
+
+/* a pack of nb blocks (16 bytes of 0x11 before the first, 7 between), each texture's decoded size dec[i] */
+static ptest_buf pack_of(const ptest_buf *blk, const size_t *dec, int nb)
+{
+    ptest_buf x = { 0 };
+    w32(&x, 0xB3300000u); w32(&x, 0);
+    w32(&x, 0xB3310000u); w32(&x, 8 + 124 + 8 + 24 * (uint32_t)nb);
+    w32(&x, 0x33310001u); w32(&x, 124); w32(&x, 5);
+    for (int i = 0; i < 120; ++i) w8(&x, i < 6 ? (unsigned)"VINYLS"[i] : 0);
+    w32(&x, 0x33310003u); w32(&x, 24 * (uint32_t)nb);
+    const size_t tab = x.n;
+    for (int i = 0; i < 24 * nb; ++i) w8(&x, 0);
+    const size_t d = x.n;
+    w32(&x, 0xB3320000u); w32(&x, 0); w32(&x, 0x33320002u); w32(&x, 0);
+    for (int i = 0; i < 16; ++i) w8(&x, 0x11);
+    for (int k = 0; k < nb; ++k) {
+        if (k) for (int i = 0; i < 7; ++i) w8(&x, 0x11);
+        p32(x.p + tab + 24 * k, 0xA0000001u + (uint32_t)k); p32(x.p + tab + 24 * k + 4, (uint32_t)x.n);
+        p32(x.p + tab + 24 * k + 8, (uint32_t)blk[k].n); p32(x.p + tab + 24 * k + 12, (uint32_t)dec[k]);
+        ptest_buf_write(&x, blk[k].p, blk[k].n);
+    }
+    p32(x.p + d + 12, (uint32_t)(x.n - d - 16)); p32(x.p + d + 4, (uint32_t)(x.n - d - 8)); p32(x.p + 4, (uint32_t)(x.n - 8));
+    return x;
+}
+static ptest_buf ea_huff_block(const unsigned char *d, size_t n)
+{
+    ptest_buf b = { 0 };
+    unsigned char *s = malloc(n * 2 + 4096);
+    const long sn = eahuff_ea(d, n, s, n * 2 + 4096);
+    if (sn < 0) { free(s); return b; }
+    ptest_buf_write(&b, "HUFF\x01\x10\0\0", 8);
+    p32_(&b, (uint32_t)n); p32_(&b, (uint32_t)sn);
+    ptest_buf_write(&b, s, (size_t)sn);
+    free(s);
+    return b;
+}
+static ptest_buf ea_jdlz_block(const unsigned char *d, size_t n, unsigned extra)
+{
+    ptest_buf b = { 0 };
+    unsigned char *s = malloc(n * 2 + 4096);
+    const long sn = eajdlz_ea(d, n, extra, s, n * 2 + 4096);
+    if (sn > 0) ptest_buf_write(&b, s, (size_t)sn);
+    free(s);
+    return b;
+}
+
+/* known answers of EA's two encoders (their choices pinned on the games' 11,163 blocks, all made again exactly by this
+ * code): texture-like bytes with runs of every length (past 252, and one of 40,000: past the 30,000 limit), every byte
+ * value used (no unused stretch: the rarest byte is the clue, and the clue's own byte a literal), and bytes whose
+ * counts climb like Fibonacci numbers (a Huffman tree deeper than 15: the length limit); JDLZ over text with near and
+ * far repeats longer than 34 bytes, runs, and the byte after the source */
+static void ea_known(void)
+{
+    const size_t N = 200000;
+    unsigned char *t = malloc(N), *o = malloc(2 * N + 4096), *b = malloc(N);
+    uint64_t s = 5;
+    size_t p = 0;
+    for (unsigned v = 0; v < 256 && p < N; ++v) t[p++] = (unsigned char)v;
+    for (unsigned r = 1; p < 100000; ++r) {
+        s ^= s << 13; s ^= s >> 7; s ^= s << 17;
+        const size_t run = r % 9 == 0 ? 300 + r : (s >> 20) % 6 + 1;
+        const unsigned v = (unsigned)((s >> 8) % 23) * 11;
+        for (size_t k = 0; k < run && p < 100000; ++k) t[p++] = (unsigned char)v;
+    }
+    memset(t + p, 0x42, 40000); p += 40000;
+    {   /* Fibonacci counts: bytes 0xC0.. */
+        size_t f0 = 1, f1 = 1;
+        for (unsigned v = 0xC0; v < 0xD8 && p < N; ++v) { for (size_t k = 0; k < f1 && p < N; ++k) t[p++] = (unsigned char)(k & 1 ? 0x42 : v); const size_t f2 = f0 + f1; f0 = f1; f1 = f2; }
+    }
+    while (p < N) t[p] = (unsigned char)(p * 31 >> 3), ++p;
+    const long hn = eahuff_ea(t, N, o, 2 * N + 4096);
+    unsigned char *desc = NULL;
+    size_t dl = 0;
+    CHECK(hn > 0 && eahuff_decode(o, (size_t)hn, b, N, &desc, &dl) == 0 && memcmp(b, t, N) == 0);
+    printf("  ea huff %ld %08x\n", hn, fnv32(o, hn > 0 ? (size_t)hn : 0));
+    CHECK(hn == EA_HN && fnv32(o, (size_t)hn) == EA_HH);
+    free(desc);
+    for (size_t i = 0; i < N; ++i) t[i] = (unsigned char)("vinyl decal carbon kit hood "[(i * 3 + i / 61 + (i / 4999) * 5) % 28]);
+    memset(t + 70000, 'z', 9000);
+    for (size_t i = 120000; i < 120400; ++i) t[i] = t[i - 40];   /* (a repeat of 400 bytes from 40 back) */
+    const long jn = eajdlz_ea(t, N, 0x5A, o, 2 * N + 4096);
+    CHECK(jn > 0 && eajdlz_decode(o, (size_t)jn, b, N, &desc, &dl) == 0 && memcmp(b, t, N) == 0);
+    printf("  ea jdlz %ld %08x\n", jn, fnv32(o, jn > 0 ? (size_t)jn : 0));
+    CHECK(jn == EA_JN && fnv32(o, (size_t)jn) == EA_JH);
+    free(desc);
+    CHECK(eajdlz_ea(t, N, 0x5A, o, (size_t)jn - 1) < 0 && eahuff_ea(t, N, o, 100) < 0);   /* (no room: -1) */
+    free(t); free(o); free(b);
+}
+
+/* a pack of four blocks: HUFF and JDLZ made by EA's encoders (a mode byte each, and JDLZ's last literal), HUFF and JDLZ
+ * made by this test's own writers (version 2's parameters behind a 1), and one of another tag: all decoded and made
+ * again exactly, the record far smaller than version 2's for the same pack */
+static void version3(void)
+{
+    const vg_plugin *P1 = P;
+    const char *M1 = XMAGIC;
+    P = vg_plugin_find("EATPK", 3);
+    XMAGIC = "VGEATPK3";
+    CHECK(P != NULL && P->decode != NULL);
+    if (!P) { P = P1; XMAGIC = M1; return; }
+    ea_known();
+    unsigned char *tex = malloc(40000), *tex2 = malloc(20000);
+    for (size_t i = 0; i < 40000; ++i) tex[i] = (unsigned char)(i % 700 < 300 ? 0x11 : (i * 7 / 5) & 0x7F);
+    tex[100] = 0xEE; tex[101] = 0xEE;
+    for (size_t i = 0; i < 20000; ++i) tex2[i] = (unsigned char)("texture vinyl decal carbon "[(i * 3 + i / 50) % 27]);
+    ptest_buf blk[5] = { ea_huff_block(tex, 40000), ea_jdlz_block(tex2, 20000, 0xC3), huff_block(tex, 40000, 0xEE), jdlz_block(tex2, 20000), { 0 } };
+    ptest_buf_write(&blk[4], "RAWB....", 8);
+    const size_t dec[5] = { 40000, 20000, 40000, 20000, 8 };
+    CHECK(blk[0].n > 16 && blk[1].n > 16);
+    ptest_buf x = pack_of(blk, dec, 5), cont, rec, cont2, rec2;
+    listing l;
+    char err[256];
+    CHECK(do_list(x.p, x.n, NULL, &l, err) == VG_OK && l.order_ok && l.parents_ok);
+    CHECK(round_trip("eatpk3", x.p, x.n, NULL, &cont, &rec, 150));
+    CHECK(member_is(&l, &cont, "VINYLS/a0000001", tex, 40000) && member_is(&l, &cont, "VINYLS/a0000002", tex2, 20000));
+    CHECK(member_is(&l, &cont, "VINYLS/a0000003", tex, 40000) && member_is(&l, &cont, "VINYLS/a0000004", tex2, 20000));
+    xs_stats st = xrec_stats(&rec);
+    CHECK(st.coded == 4 && st.stored == 1 && st.raw == 0);
+    {   /* the same pack under version 2: its record holds every block's description or ops */
+        P = vg_plugin_find("EATPK", 2);
+        XMAGIC = "VGEATPK2";
+        CHECK(round_trip("eatpk2-same", x.p, x.n, NULL, &cont2, &rec2, 30));
+        const size_t gaps = 16 + 4 * 7 + (x.n - 16 - 4 * 7 - blk[0].n - blk[1].n - blk[2].n - blk[3].n - 8);
+        printf("  version 3 record %zu, version 2's %zu (bytes outside the blocks %zu)\n", rec.n, rec2.n, gaps);
+        CHECK(rec.n + 1000 < rec2.n);
+        free(cont2.p); free(rec2.p);
+        P = vg_plugin_find("EATPK", 3);
+        XMAGIC = "VGEATPK3";
+    }
+    xdamaged_records(x.p, x.n, &cont, &rec, NULL);
+    fuzz(x.p, x.n, NULL, 60);
+    free_listing(&l); free(cont.p); free(rec.p); free(x.p);
+    {   /* only EA-made blocks: the record is the bytes outside them and the pieces' table, a few bytes a block */
+        ptest_buf only = pack_of(blk, dec, 2);
+        CHECK(round_trip("eatpk3-ea-only", only.p, only.n, NULL, &cont, &rec, 30));
+        printf("  EA blocks only: record %zu\n", rec.n);
+        CHECK(rec.n < 16 + 7 + 400);
+        free(cont.p); free(rec.p);
+        free(only.p);
+        /* EA's HUFF block with a byte after its stream: no longer EA's own block, so version 2's description (coded) */
+        ptest_buf more = { 0 };
+        ptest_buf_write(&more, blk[0].p, blk[0].n);
+        w8(&more, 0x77);
+        ptest_buf one = pack_of(&more, dec, 1);
+        CHECK(round_trip("eatpk3-fallback", one.p, one.n, NULL, &cont, &rec, 30));
+        st = xrec_stats(&rec);
+        CHECK(st.coded == 1 && st.raw == 0 && rec.n > 16 + 100);
+        free(cont.p); free(rec.p); free(one.p); free(more.p);
+    }
+    for (int i = 0; i < 5; ++i) free(blk[i].p);
+    free(tex); free(tex2);
+    P = P1;
+    XMAGIC = M1;
+}
+
 int main(int argc, char **argv)
 {
     if (argc > 2 && !strcmp(argv[1], "-2")) { P = vg_plugin_find("EATPK", 2); XMAGIC = "VGEATPK2"; xreal_files(argc - 1, argv + 1); return PTEST_DONE(); }
+    if (argc > 2 && !strcmp(argv[1], "-3")) { P = vg_plugin_find("EATPK", 3); XMAGIC = "VGEATPK3"; xreal_files(argc - 1, argv + 1); return PTEST_DONE(); }
     P = vg_plugin_find("EATPK", 1);
     CHECK(P != NULL && P->decode == NULL);
     if (!P) return PTEST_DONE();
@@ -257,6 +427,7 @@ int main(int argc, char **argv)
         free(x.p);
     }
     version2();
+    version3();
     for (int bad = 1; bad <= 2; ++bad) {
         ptest_buf x = { 0 };
         put_pack(&x, "VINYLS", bad);

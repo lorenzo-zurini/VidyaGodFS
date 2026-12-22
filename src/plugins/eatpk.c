@@ -332,3 +332,97 @@ const vg_plugin vg_plugin_eatpk2 = {
     tpk_recognise, tpk2_list, tpk2_decode, tpk2_encoded_size, tpk2_encoder_open, xs_encode, xs_encoder_close,
     0, NULL, NULL, NULL, NULL   /* no side inputs */
 };
+
+/* ---- EATPK 3: the blocks made again by EA's own encoders -----------------------------------------------------------
+ *
+ * Version 3 lists and decodes as version 2 does. A block that EA's own encoder makes again (eacodec.h's eahuff_ea and
+ * eajdlz_ea, read from Most Wanted's compressor) needs nothing but a mode byte; any other falls back to version 2's
+ * parameters. RECORD LAYOUT EATPK/3 = XSEG/1 with magic "VGEATPK3": a HUFF block's parameters are 0 (the block is
+ * "HUFF", 01 10 00 00, the decoded size, the stream's size, then EA's stream for the decoded bytes) or 1 and version 2's
+ * (the 16-byte header and the description); a JDLZ block's are 0 and the one byte EA's encoder wrote past the source
+ * (its last literal, which the decoder never reaches), or 1 and version 2's ops. Versions 1 and 2 stay. */
+
+static const char MAGIC3[8] = { 'V', 'G', 'E', 'A', 'T', 'P', 'K', '3' };
+
+/* the fallback's parameters behind a 1 */
+static int behind1(unsigned char **par, size_t *pn)
+{
+    unsigned char *q = malloc(*pn + 1);
+    if (!q) { free(*par); *par = NULL; return VG_ERR; }
+    q[0] = 1;
+    memcpy(q + 1, *par, *pn);
+    free(*par);
+    *par = q;
+    *pn += 1;
+    return VG_OK;
+}
+static int h3_exact(const unsigned char *dec, uint64_t dn, unsigned char *out, uint64_t n)
+{
+    if (n < 16 || dn > TPK_BLOCK_MAX) return 0;
+    const uint64_t sn = n - 16;
+    memcpy(out, "HUFF\x01\x10\0\0", 8);
+    for (int i = 0; i < 4; ++i) { out[8 + i] = (unsigned char)(dn >> (8 * i)); out[12 + i] = (unsigned char)(sn >> (8 * i)); }
+    return eahuff_ea(dec, (size_t)dn, out + 16, (size_t)sn) == (long)sn;
+}
+static int h3_decode(void *ctx, const unsigned char *src, uint64_t n, unsigned char *dec, uint64_t dn, unsigned char **par, size_t *pn)
+{
+    if (h_decode(ctx, src, n, dec, dn, par, pn) != VG_OK) return VG_ERR;
+    unsigned char *t = malloc((size_t)n);
+    const int ok = t && h3_exact(dec, dn, t, n) && !memcmp(t, src, (size_t)n);
+    free(t);
+    if (ok) { free(*par); *par = malloc(1); if (!*par) return VG_ERR; (*par)[0] = 0; *pn = 1; return VG_OK; }
+    return behind1(par, pn);
+}
+static int h3_make(void *ctx, const unsigned char *dec, uint64_t dn, const unsigned char *par, size_t pn, unsigned char *out, uint64_t n)
+{
+    if (pn < 1) return VG_ERR;
+    if (par[0] == 0) return pn == 1 && h3_exact(dec, dn, out, n) ? VG_OK : VG_ERR;
+    return par[0] == 1 ? h_make(ctx, dec, dn, par + 1, pn - 1, out, n) : VG_ERR;
+}
+static int j3_exact(const unsigned char *dec, uint64_t dn, unsigned extra, unsigned char *out, uint64_t n)
+{
+    return dn <= TPK_BLOCK_MAX && eajdlz_ea(dec, (size_t)dn, extra, out, (size_t)n) == (long)n;
+}
+static int j3_decode(void *ctx, const unsigned char *src, uint64_t n, unsigned char *dec, uint64_t dn, unsigned char **par, size_t *pn)
+{
+    if (j_decode(ctx, src, n, dec, dn, par, pn) != VG_OK) return VG_ERR;
+    unsigned char *t = malloc((size_t)n + 1);
+    int extra = -1;
+    if (t && j3_exact(dec, dn, 0, t, n)) {
+        size_t nd = 0, at = 0;
+        for (size_t i = 0; i < n; ++i) if (t[i] != src[i]) { ++nd; at = i; }
+        if (nd == 0) extra = 0;
+        else if (nd == 1 && j3_exact(dec, dn, src[at], t, n) && !memcmp(t, src, (size_t)n)) extra = src[at];
+    }
+    free(t);
+    if (extra >= 0) { free(*par); *par = malloc(2); if (!*par) return VG_ERR; (*par)[0] = 0; (*par)[1] = (unsigned char)extra; *pn = 2; return VG_OK; }
+    return behind1(par, pn);
+}
+static int j3_make(void *ctx, const unsigned char *dec, uint64_t dn, const unsigned char *par, size_t pn, unsigned char *out, uint64_t n)
+{
+    if (pn < 1) return VG_ERR;
+    if (par[0] == 0) return pn == 2 && j3_exact(dec, dn, par[1], out, n) ? VG_OK : VG_ERR;
+    return par[0] == 1 ? j_make(ctx, dec, dn, par + 1, pn - 1, out, n) : VG_ERR;
+}
+static const xs_codec CODECS3[3] = { { NULL, NULL }, { h3_decode, h3_make }, { j3_decode, j3_make } };
+
+static int tpk3_decode(const vg_reader *c, vg_writer *content, vg_writer *record, char *err, size_t errlen)
+{
+    xs_parse P;
+    if (parse2(c, &P, err, errlen) != VG_OK) return VG_ERR;
+    int rc = xs_decode(c, &P, MAGIC3, WHO, CODECS3, 3, NULL, content, record, NULL, err, errlen);
+    xs_parse_free(&P);
+    return rc;
+}
+static uint64_t tpk3_encoded_size(const vg_reader *c, const vg_reader *r, char *e, size_t el) { return xs_encoded_size(MAGIC3, WHO, c, r, e, el); }
+static void *tpk3_encoder_open(const vg_reader *c, const vg_reader *r, char *e, size_t el)
+{
+    return xs_encoder_open(MAGIC3, WHO, CODECS3, 3, NULL, NULL, c, r, e, el);
+}
+
+const vg_plugin vg_plugin_eatpk3 = {
+    VG_PLUGIN_ABI, "EATPK", 3,
+    "EA bChunk texture pack (NFS Underground 2 / Most Wanted): every texture's HUFF or JDLZ block decoded, made again by EA's own encoders",
+    tpk_recognise, tpk2_list, tpk3_decode, tpk3_encoded_size, tpk3_encoder_open, xs_encode, xs_encoder_close,
+    0, NULL, NULL, NULL, NULL   /* no side inputs */
+};
