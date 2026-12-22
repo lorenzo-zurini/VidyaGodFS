@@ -90,7 +90,20 @@ int main(int argc, char **argv)
     /* a byte after the last file */
     b_u8(&a, 0x55);
     CHECK(ps_list(P, a.p, a.n, &l, err) != VG_OK);
+    /* version 2: zero padding after the last file is the record's; a non-zero byte still refused */
+    {
+        const vg_plugin *P2 = vg_plugin_find("WISE", 2);
+        CHECK(P2 != NULL);
+        a.p[a.n - 1] = 0; b_zeros(&a, 85);
+        CHECK(ps_list(P, a.p, a.n, &l, err) != VG_OK);
+        CHECK(P2 && ps_list(P2, a.p, a.n, &l, err) == VG_OK && l.n == 5);
+        ps_free_listing(&l);
+        if (P2 && ps_round_trip(P2, "wise 2, zero padding", a.p, a.n, &c, &r, 40)) { free(c.p); free(r.p); }
+        a.p[a.n - 10] = 1;
+        CHECK(P2 && ps_list(P2, a.p, a.n, &l, err) != VG_OK);
+    }
     free(a.p); free(bmp); free(gif); free(prog);
+    P = vg_plugin_find("WISE", 2);
     for (int i = 1; i < argc; ++i) {
         size_t n;
         unsigned char *x = ptest_slurp(argv[i], &n);

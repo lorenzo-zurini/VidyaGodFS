@@ -108,7 +108,22 @@ static int file_at(const vg_reader *c, uint64_t at, wfile *w)
 
 static void wz_free(wz *w) { free(w->f); memset(w, 0, sizeof *w); }
 
-static int read_wise(const vg_reader *c, wz *w, int whole)
+/* (version 2) bytes [at, size) are at most ZEROS_MAX zero bytes */
+#define ZEROS_MAX 65536u
+static int all_zero(const vg_reader *c, uint64_t at)
+{
+    if (at >= c->size || c->size - at > ZEROS_MAX) return 0;
+    unsigned char b[4096];
+    for (uint64_t p = at; p < c->size;) {
+        size_t k = c->size - p < sizeof b ? (size_t)(c->size - p) : sizeof b;
+        if (rd(c, p, b, k) != VG_OK) return 0;
+        for (size_t i = 0; i < k; ++i) if (b[i]) return 0;
+        p += k;
+    }
+    return 1;
+}
+
+static int read_wise(const vg_reader *c, wz *w, int whole, int zeros)
 {
     memset(w, 0, sizeof *w);
     peh_info *pi = malloc(sizeof *pi);
@@ -136,17 +151,18 @@ static int read_wise(const vg_reader *c, wz *w, int whole)
         w->f[w->n++] = f;
         at = f.at + f.used + f.pad + 4;
         if (at == c->size) return VG_OK;
-        if (!whole && w->n >= 2) return VG_OK;                  /* (recognise: two files are enough) */
+        if (!whole && w->n >= 2) return VG_OK;
+        if (zeros && all_zero(c, at)) return VG_OK;   /* (version 2: zero padding after the last file) */                  /* (recognise: two files are enough) */
         if (w->n >= VG_MAX_MEMBERS - 1 || file_at(c, at, &f) != 1) { wz_free(w); return VG_ERR; }
         if (f.dn > VGS_PIECE_MAX) { wz_free(w); return VG_ERR; }
     }
 }
 
-static int parse(const vg_reader *c, vgs_parse *P, char *err, size_t errlen)
+static int parse_v(const vg_reader *c, vgs_parse *P, char *err, size_t errlen, int zeros)
 {
     memset(P, 0, sizeof *P);
     wz w;
-    if (read_wise(c, &w, 1) != VG_OK) { seterr(err, errlen, "wise: not a Wise installer (its files do not walk to the end)"); return VG_ERR; }
+    if (read_wise(c, &w, 1, zeros) != VG_OK) { seterr(err, errlen, "wise: not a Wise installer (its files do not walk to the end)"); return VG_ERR; }
     if (w.stub > VGS_PIECE_MAX) { wz_free(&w); seterr(err, errlen, "wise: a stub larger than %llu bytes", (unsigned long long)VGS_PIECE_MAX); return VG_ERR; }
     vgs_add_file(P, "stub.exe", 8);
     vgs_add_piece(P, 0, w.stub, w.stub, VGS_STORED);
@@ -161,20 +177,34 @@ static int parse(const vg_reader *c, vgs_parse *P, char *err, size_t errlen)
     return VG_OK;
 }
 
+static int parse(const vg_reader *c, vgs_parse *P, char *err, size_t errlen) { return parse_v(c, P, err, errlen, 0); }
+static int parse2(const vg_reader *c, vgs_parse *P, char *err, size_t errlen) { return parse_v(c, P, err, errlen, 1); }
+
 static int wise_recognise(const vg_reader *c)
 {
     wz w;
-    if (read_wise(c, &w, 0) != VG_OK) return 0;
+    if (read_wise(c, &w, 0, 0) != VG_OK) return 0;
     wz_free(&w);
     return 1;
 }
 
 VGS_PLUGIN_CALLS(wise, parse, MAGIC, WHO, VGARC_FLAT)
+VGS_PLUGIN_CALLS(wise2, parse2, MAGIC, WHO, VGARC_FLAT)
 
 const vg_plugin vg_plugin_wise = {
     VG_PLUGIN_ABI, "WISE", 1,
     "Wise Installation System self-extractor: the stub and every file it carries (deflate, each with its CRC-32), by "
     "its place",
     wise_recognise, wise_list, wise_decode, wise_encoded_size, wise_encoder_open, vgs_encode, vgs_encoder_close,
+    0, NULL, NULL, NULL, NULL   /* no side inputs */
+};
+
+/* VERSION 2 lists and decodes as version 1, and takes a Wise installer whose last file is followed by up to 64 KiB of
+ * zero bytes to the file's end (AMD's amdcpusetup.exe in Dishonored carries such an installer, its outer section's
+ * padding after it): the zeros are the record's (a final gap). The record layout stays WISE/1 (magic "VGWISE1\0"). */
+const vg_plugin vg_plugin_wise2 = {
+    VG_PLUGIN_ABI, "WISE", 2,
+    "Wise Installation System self-extractor: as version 1, and zero padding after the last file",
+    wise_recognise, wise2_list, wise2_decode, wise2_encoded_size, wise2_encoder_open, vgs_encode, vgs_encoder_close,
     0, NULL, NULL, NULL, NULL   /* no side inputs */
 };
