@@ -219,7 +219,7 @@ if(VGFS_BUILD_TESTS)
         add_executable(vgfs_ptest_${N} ${T})
         set_target_properties(vgfs_ptest_${N} PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON)
         target_include_directories(vgfs_ptest_${N} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/test/plugins)
-        if(N STREQUAL "zstd" OR N STREQUAL "vgdelta" OR N STREQUAL "fr3")   # zstd: test frames of other settings (and a dictionary); vgdelta: .vgdelta files written by hand; fr3 (arc-wrappers): OpenGOAL-style level-1 frames
+        if(N STREQUAL "zstd" OR N STREQUAL "vgdelta" OR N STREQUAL "fr3" OR N STREQUAL "dwarfs")   # zstd: test frames of other settings (and a dictionary); vgdelta: .vgdelta files written by hand; fr3, dwarfs (arc-wrappers): OpenGOAL-style level-1 frames, DwarFS sections
             target_link_libraries(vgfs_ptest_${N} PRIVATE PkgConfig::LIBZSTD)
         endif()
         if(N STREQUAL "lz4f")   # (arc-wrappers) it makes .lz4 frames with the system's liblz4

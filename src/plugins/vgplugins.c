@@ -182,6 +182,7 @@ extern const vg_plugin vg_plugin_fr3;
 extern const vg_plugin vg_plugin_fr32;
 extern const vg_plugin vg_plugin_yay0;
 extern const vg_plugin vg_plugin_iostore;
+extern const vg_plugin vg_plugin_dwarfs;
 extern const vg_plugin vg_plugin_lz4f;
 extern const vg_plugin vg_plugin_lzip;
 extern const vg_plugin vg_plugin_xar;
@@ -362,6 +363,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_fr32,
     &vg_plugin_yay0,
     &vg_plugin_iostore,
+    &vg_plugin_dwarfs,
     &vg_plugin_lz4f,
     &vg_plugin_lzip,
     &vg_plugin_xar,
