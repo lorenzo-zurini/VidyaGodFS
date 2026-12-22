@@ -25,7 +25,8 @@ static void make_clip(ptest_buf *b, const char *name, int fields, const unsigned
 
 static void case_clip(void)
 {
-    unsigned char *ogg = ps_bytes(5000, 1), *wav = ps_bytes(3001, 1), *mp3 = ps_bytes(777, 1);
+    unsigned char *ogg = ps_bytes(5000, 1), *wav = ps_bytes(3001, 1), *mp3 = ps_bytes(777, 1), *aif = ps_bytes(2222, 1);
+    memcpy(aif, "FORM", 4); memcpy(aif + 8, "AIFF", 4);
     memcpy(ogg, "OggS", 4);
     memcpy(wav, "RIFF", 4);
     mp3[0] = 0xff; mp3[1] = 0xfb; mp3[2] = 0x90;
@@ -38,6 +39,7 @@ static void case_clip(void)
         { "track 1 drums lowered reverse", 5, mp3, 777, 3, "track 1 drums lowered reverse.mp3", 4 + 32 + 20 + 4 },
         { "", 4, ogg, 5000, 0, "sound.ogg", 4 + 16 + 4 },
         { "sfx/hit", 4, ogg, 5000, 0, "sfx%2Fhit.ogg", 4 + 8 + 16 + 4 },
+        { "couple4", 4, aif, 2222, 2, "couple4.aif", 4 + 8 + 16 + 4 },   /* (KSP's AIFF clips, arc-rulings) */
     };
     for (size_t i = 0; i < sizeof C / sizeof *C; ++i) {
         make_clip(&b, C[i].name, C[i].fields, C[i].s, C[i].n, C[i].align);
@@ -79,6 +81,11 @@ static void case_clip(void)
     make_clip(&b, "far", 20, ogg, 5000, 0);              /* the sound more than 64 bytes after the name */
     CHECK(ps_recognise(P, b.p, b.n) == 0);
     free(b.p);
+    aif[9] = 'X';                                        /* FORM of another kind: no sound file */
+    make_clip(&b, "couple4", 4, aif, 2222, 2);
+    CHECK(ps_recognise(P, b.p, b.n) == 0);
+    free(b.p);
+    free(aif);
     free(ogg);
     free(wav);
     free(mp3);
