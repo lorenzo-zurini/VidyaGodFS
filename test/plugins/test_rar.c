@@ -1221,6 +1221,38 @@ static void case_r5_predicted(void)
         }
         free(rb); free(dd); free(rr); free(oo); w5_free(&v);
     }
+    /* a match whose nearest place of its length is the 64th down its chain (63 places of the same 3 bytes nearer): its
+     * distance made again (the depth the nearest-place rule walks), the record pinned */
+    {
+        w5 v;
+        memset(&v, 0, sizeof v);
+        w5_tables(&v);
+        uint32_t y = 77;
+#define RLIT() do { y = y * 1103515245u + 12345u; w5_lit(&v, (unsigned char)('a' + (y >> 16) % 20)); } while (0)
+        for (int i = 0; i < 50; ++i) RLIT();
+        size_t src = v.on;
+        const char *ph = "XYZabcdefgh";
+        for (const char *q = ph; *q; ++q) w5_lit(&v, (unsigned char)*q);
+        for (int k = 0; k < 63; ++k) {
+            for (int i = 0; i < 10; ++i) RLIT();
+            w5_lit(&v, 'X'); w5_lit(&v, 'Y'); w5_lit(&v, 'Z'); w5_lit(&v, 'Q');
+        }
+        for (int i = 0; i < 300; ++i) RLIT();
+        w5_match(&v, 7, v.on - src);   /* "XYZabcd": 6 as the symbol counts it */
+        w5_lit(&v, '#');
+        for (int i = 0; i < 20; ++i) RLIT();
+#undef RLIT
+        w5_flush(&v, 1, 1);
+        unsigned char *dd = malloc(v.on), *rr = NULL, *oo = malloc(v.b.n);
+        size_t rn = 0;
+        CHECK(r5lz_decode(v.b.p, v.b.n, dd, v.on, 2, &rr, &rn, err, sizeof err) == 0 && memcmp(dd, v.win, v.on) == 0);
+        if (rr) {
+            CHECK(r5lz_build(rr, rn, dd, v.on, oo, v.b.n, err, sizeof err) == 0 && memcmp(oo, v.b.p, v.b.n) == 0);
+            fprintf(stderr, "  a match 64 places down its chain: R5LZ/2 record %zu bytes (CRC-32 %08x)\n", rn, (unsigned)crc32(0, rr, (uInt)rn));
+            CHECK(crc32(0, rr, (uInt)rn) == 0x78a79b37u);   /* (decision 33: this exact record) */
+        }
+        free(dd); free(rr); free(oo); w5_free(&v);
+    }
 }
 int main(int argc, char **argv)
 {
