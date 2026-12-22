@@ -306,6 +306,18 @@ static void case_car2(void)
 #define KW_H3 0xd76b6c8d62015108ull
     CHECK(m2 == KW_N2 && h2 == KW_H2 && m3 == KW_N3 && h3 == KW_H3);
     if (m2 != KW_N2 || h2 != KW_H2 || m3 != KW_N3 || h3 != KW_H3) fprintf(stderr, "  windowed known answers: %zu 0x%016llxull %zu 0x%016llxull (reference %zu)\n", m2, (unsigned long long)h2, m3, (unsigned long long)h3, mr);
+    {   /* a window that ends 4 bytes before the input does is still a window of its own (pinned: no real stream shows it) */
+        const size_t E = LZFSEX_XCODE_FIRST + LZFSEX_XCODE_STEP + 4;
+        unsigned char *Y = malloc(E), *t = malloc(E * 2 + 4096);
+        runs(Y, E, 99);
+        size_t me = lzfsex_encode_win(Y, E, t, E * 2 + 4096, LZFSEX_XCODE_FIRST, LZFSEX_XCODE_STEP);
+        uint64_t he = fnv(t, me);
+#define KW_NE 21284
+#define KW_HE 0x6a9c303cba333aa2ull
+        CHECK(me == KW_NE && he == KW_HE);
+        if (me != KW_NE || he != KW_HE) fprintf(stderr, "  edge known answer: %zu 0x%016llxull\n", me, (unsigned long long)he);
+        free(Y); free(t);
+    }
     {   /* below the first window: the reference's bytes */
         size_t a = lzfsex_encode(W, 700000, s, 1404096);
         uint64_t ha = fnv(s, a);
