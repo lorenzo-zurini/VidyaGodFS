@@ -269,3 +269,42 @@ const vg_plugin vg_plugin_jawave = {
     never, NULL, NULL, NULL, NULL, NULL, NULL,
     1, ja_list, NULL, NULL, NULL
 };
+
+/* ---- MUSYXSAMP ------------------------------------------------------------------------------------------------------ */
+
+#define MX_ENTRIES 65536u
+
+static int mx_list(const vg_reader *c, const vg_reader *sides, vg_member_fn fn, void *user, char *err, size_t errlen)
+{
+    const vg_reader *d = &sides[0];
+    spans v = { 0 };
+    uint64_t end = 0;
+    int rc = VG_ERR;
+    for (uint64_t q = 0;; q += 32) {
+        unsigned char e[32];
+        if (q / 32 >= MX_ENTRIES || !rd(d, q, e, 2)) { seterr(err, errlen, "musyxsamp: the sample directory has no end (an id of 0xFFFF)"); goto done; }
+        if (e[0] == 0xFF && e[1] == 0xFF) break;
+        if (!rd(d, q, e, 32)) { seterr(err, errlen, "musyxsamp: a sample directory entry cut short"); goto done; }
+        const uint64_t at = be32(e + 4), ns = be32(e + 16);
+        if (ns >> 24) { seterr(err, errlen, "musyxsamp: sound %u has format %u (only DSP ADPCM, 0, is read)", (unsigned)(e[0] << 8 | e[1]), (unsigned)(ns >> 24)); goto done; }
+        const uint64_t n = ((ns & 0xFFFFFFu) + 13) / 14 * 8;
+        if (at > c->size || n > c->size - at) { seterr(err, errlen, "musyxsamp: sound %u past the pool's end", (unsigned)(e[0] << 8 | e[1])); goto done; }
+        char nm[24];
+        snprintf(nm, sizeof nm, "%05u.dspadpcm", (unsigned)(e[0] << 8 | e[1]));
+        if (n && spans_add(&v, at, n, nm)) { seterr(err, errlen, "musyxsamp: out of memory"); goto done; }
+        if (at + n > end) end = at + n;
+    }
+    if (!v.n) { seterr(err, errlen, "musyxsamp: the sample directory names no sound"); goto done; }
+    if (c->size - end >= 32) { seterr(err, errlen, "musyxsamp: %llu bytes after the last sound", (unsigned long long)(c->size - end)); goto done; }
+    rc = spans_emit(&v, "musyxsamp", fn, user, err, errlen);
+done:
+    free(v.s);
+    return rc;
+}
+
+const vg_plugin vg_plugin_musyxsamp = {
+    VG_PLUGIN_ABI, "MUSYXSAMP", 1,
+    "MusyX sample pool (.samp; side 1: its sample directory, the .sdir of the same name): every sound's DSP ADPCM data",
+    never, NULL, NULL, NULL, NULL, NULL, NULL,
+    1, mx_list, NULL, NULL, NULL
+};

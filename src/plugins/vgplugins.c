@@ -473,6 +473,7 @@ extern const vg_plugin vg_plugin_p3dpng;
 extern const vg_plugin vg_plugin_zlibwrap2;
 extern const vg_plugin vg_plugin_peappend3;
 extern const vg_plugin vg_plugin_jawave;
+extern const vg_plugin vg_plugin_musyxsamp;
 /* (end arc-rulings) */
 /* (end archives-1221) */
 const vg_plugin *const vg_plugins[] = {
@@ -940,6 +941,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_zlibwrap2,
     &vg_plugin_peappend3,
     &vg_plugin_jawave,
+    &vg_plugin_musyxsamp,
     /* (end arc-rulings) */
     /* (end archives-1221) */
     NULL

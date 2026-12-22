@@ -16958,7 +16958,8 @@ TEST(arc_audit_plain_audit_plugins_through_the_host) {
 // test/plugins/test_ampvtc.c, test_wholefile.c, test_unityclip.c, ...). AMPVTC 1: an Amplify Texture cache (a GUID, an
 // index, one page record of four JPEG files and four zlib planes) lists every part as a range of the container. Ruling 1,
 // a header around whole files: NWNBMU 1, BOF4BGM 1, I76GPW 1, RSDOGG 1, UNITYCLIP 1, UESOUND 1, ARXTEA 1, MP2AGSC 1 and
-// SHIMSDB 1 each list their inner files. Ruling 2: UNITYRESS 1 lists a .resS by its serialized file (side 1), JAWAVE 1 a JAudio .aw by its wave system. Ruling 3:
+// SHIMSDB 1 each list their inner files. Ruling 2: UNITYRESS 1 lists a .resS by its serialized file (side 1), JAWAVE 1 a JAudio .aw by its wave system, MUSYXSAMP 1 a
+// MusyX .samp by its .sdir. Ruling 3:
 // P3DPNG 1 lists a Pure3D file's PNG. ZLIBWRAP 2: a "CWS" file whose zlib stream ends in a sync flush, made again bit for
 // bit by CodedSource PEAPPEND 3: a stub's
 // named RCDATA program listed at its resource's size (version 2: to the section's end).
@@ -17194,6 +17195,23 @@ TEST(arc_rulings_whole_files_listed_through_the_host) {
         CHECK(ListOf("PEAPPEND", 3, A, M3) && M3.size() == 2 && NxFind(M3, "HELPER.exe") && NxFind(M3, "HELPER.exe")->size == In.size()
               && NxFind(M3, "HELPER.exe")->extents[0].at == R0 + Dat && NxFind(M3, "stub.exe") && NxFind(M3, "stub.exe")->size == R0 + Dat);
         CHECK(ListOf("PEAPPEND", 2, A, M2) && NxFind(M2, "program.exe") && NxFind(M2, "program.exe")->size == RsN - Dat);
+    }
+    // MUSYXSAMP 1: a 72-byte pool, its sample directory (side 1): sound 7 (100 samples at 0), sound 2 (1 sample at 64)
+    {
+        std::vector<uint8_t> Pool(72, 0x3C), Dir(96, 0);
+        auto B32 = [&](size_t At, uint32_t V) { for (int I = 0; I < 4; ++I) Dir[At + size_t(I)] = uint8_t(V >> (24 - 8 * I)); };
+        Dir[1] = 7; B32(4, 0); B32(16, 100);
+        Dir[32 + 1] = 2; B32(32 + 4, 64); B32(32 + 16, 1);
+        Dir[64] = 0xFF; Dir[65] = 0xFF;
+        const vg_plugin *P = plugins::Find("MUSYXSAMP", 1);
+        CHECK(P != nullptr && P->nsides == 1);
+        if (P) {
+            std::vector<plugins::Member> Ms;
+            MemByteSource Src(Pool);
+            CHECK(plugins::List(*P, Src, Ms, Err, { std::make_shared<MemByteSource>(Dir) }) && Ms.size() == 2);
+            const plugins::Member *M = NxFind(Ms, "00007.dspadpcm");
+            CHECK(M && M->where == VG_IN_CONTAINER && M->extents[0].at == 0 && M->size == 64);
+        }
     }
     // P3DPNG 1: a Pure3D file, an image chunk named "a" holding an image data chunk with a PNG
     {

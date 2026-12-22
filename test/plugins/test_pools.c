@@ -11,7 +11,7 @@
 #include <fcntl.h>
 #include <unistd.h>
 
-extern const vg_plugin vg_plugin_unityress, vg_plugin_jawave;
+extern const vg_plugin vg_plugin_unityress, vg_plugin_jawave, vg_plugin_musyxsamp;
 
 static void w32(unsigned char *p, uint32_t v) { p[0] = (unsigned char)v; p[1] = (unsigned char)(v >> 8); p[2] = (unsigned char)(v >> 16); p[3] = (unsigned char)(v >> 24); }
 static void wbe(unsigned char *p, uint32_t v) { p[0] = (unsigned char)(v >> 24); p[1] = (unsigned char)(v >> 16); p[2] = (unsigned char)(v >> 8); p[3] = (unsigned char)v; }
@@ -157,6 +157,45 @@ static void t_jawave(void)
     fprintf(stderr, "  JAWAVE random damage: %d listed, %d refused (no crash)\n", ok, bad);
 }
 
+/* a sample directory of three sounds (ids 7, 2, 9: 100, 14 and 1 samples, at 0, 64 and 96) and its end */
+static size_t sdir(unsigned char *p, int fmt9)
+{
+    memset(p, 0, 256);
+    const uint16_t id[3] = { 7, 2, 9 };
+    const uint32_t at[3] = { 0, 64, 96 }, ns[3] = { 100, 14, 1 };
+    for (int i = 0; i < 3; ++i) {
+        unsigned char *e = p + 32 * i;
+        e[0] = (unsigned char)(id[i] >> 8); e[1] = (unsigned char)id[i];
+        wbe(e + 4, at[i]); wbe(e + 16, ns[i] | (i == 2 && fmt9 ? 0x01000000u : 0u));
+    }
+    p[96] = 0xFF; p[97] = 0xFF;
+    return 128;
+}
+
+static void t_musyxsamp(void)
+{
+    const vg_plugin *P = &vg_plugin_musyxsamp;
+    lst L;
+    char err[256];
+    size_t n = sdir(SA, 0);
+    CHECK(P->nsides == 1);
+    CHECK(list2(P, RS, 128, SA, n, &L, err) == VG_OK && L.n == 3);
+    CHECK(L.n == 3 && !strcmp(L.m[0].path, "00002.dspadpcm") && L.m[0].at == 64 && L.m[0].size == 8);
+    CHECK(L.n == 3 && !strcmp(L.m[1].path, "00007.dspadpcm") && L.m[1].at == 0 && L.m[1].size == 64);
+    CHECK(L.n == 3 && !strcmp(L.m[2].path, "00009.dspadpcm") && L.m[2].at == 96 && L.m[2].size == 8);
+    CHECK(list2(P, RS, 104, SA, n, &L, err) == VG_OK);                                        /* (no padding) */
+    CHECK(list2(P, RS, 136, SA, n, &L, err) == VG_ERR && strstr(err, "after the last"));       /* (32 bytes after) */
+    CHECK(list2(P, RS, 100, SA, n, &L, err) == VG_ERR && strstr(err, "past the pool"));
+    n = sdir(SA, 1);
+    CHECK(list2(P, RS, 128, SA, n, &L, err) == VG_ERR && strstr(err, "format"));
+    n = sdir(SA, 0); wbe(SA + 32 + 4, 40);                                                     /* (the second overlaps the first) */
+    CHECK(list2(P, RS, 128, SA, n, &L, err) == VG_ERR && strstr(err, "overlap"));
+    n = sdir(SA, 0); SA[96] = 0;                                                               /* (no end) */
+    CHECK(list2(P, RS, 128, SA, n, &L, err) == VG_ERR);
+    memset(X, 0, 64); X[0] = 0xFF; X[1] = 0xFF;
+    CHECK(list2(P, RS, 128, X, 64, &L, err) == VG_ERR && strstr(err, "no sound"));
+}
+
 /* ---- real pairs ---- */
 typedef struct { int fd; } fctx;
 static int fread_at(void *ctx, uint64_t at, void *buf, size_t n)
@@ -197,5 +236,6 @@ int main(int argc, char **argv)
     }
     t_unityress();
     t_jawave();
+    t_musyxsamp();
     return PTEST_DONE();
 }
