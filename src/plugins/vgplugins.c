@@ -274,6 +274,11 @@ extern const vg_plugin vg_plugin_sampsaa;
 extern const vg_plugin vg_plugin_rofs;
 extern const vg_plugin vg_plugin_dfpacked;
 /* (end arc-gamekeys) */
+/* arc-small2-b */
+extern const vg_plugin vg_plugin_dunsnd;
+extern const vg_plugin vg_plugin_dunspk;
+extern const vg_plugin vg_plugin_dunxbt;
+/* (end arc-small2-b) */
 /* (end archives-1221) */
 const vg_plugin *const vg_plugins[] = {
     &vg_plugin_afs,
@@ -541,6 +546,11 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_rofs,
     &vg_plugin_dfpacked,
     /* (end arc-gamekeys) */
+    /* arc-small2-b */
+    &vg_plugin_dunsnd,
+    &vg_plugin_dunspk,
+    &vg_plugin_dunxbt,
+    /* (end arc-small2-b) */
     /* (end archives-1221) */
     NULL
 };

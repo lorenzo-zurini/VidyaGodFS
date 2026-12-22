@@ -1,5 +1,5 @@
 /* test_smallarc2.c - the arc-small2 listed-only plugins of src/plugins/smallarc.c: BOF4SND, ACBAO, T3CSC, COCXBD, BFSAR, BFGRP and BFWAR
- * (little- and big-endian) and RE2BIN. Synthetic files of each:
+ * (little- and big-endian), RE2BIN, and (arc-small2-b) DUNSND, DUNSPK and DUNXBT. Synthetic files of each:
  * members at their ranges (names, sizes, bytes), an empty slot, and what each must refuse (a sound not where the one
  * before it ends, a sound that is not RIFF WAVE, bytes after the last sound, damage anywhere: list refuses or lists
  * ranges inside the file, never crashes). Then real files given on the command line, each to the plugin that recognises
@@ -495,6 +495,88 @@ static void case_re2bin(void)
     free(b.p);
 }
 
+/* ---- DUNSND, DUNSPK ----------------------------------------------------------------------------------------------- */
+
+/* a Dunia sound object of class cls: the 40-byte header, then n bytes (an Ogg page head first when ogg) */
+static void dobj(ptest_buf *b, unsigned cls, size_t n, int ogg, size_t seed)
+{
+    w32(b, 0x10001F02u); w32(b, 40); wbytes(b, D + seed, 16); w32(b, 0); w32(b, 0); w32(b, (uint32_t)cls << 24); w32(b, 2);
+    if (ogg && n >= 4) { wbytes(b, "OggS", 4); wbytes(b, D + seed + 16, n - 4); }
+    else wbytes(b, D + seed + 16, n);
+}
+
+static void case_dun(void)
+{
+    P = vg_plugin_find("DUNSND", 1);
+    CHECK(P && !P->decode && P->nsides == 0);
+    ptest_buf o = { 0 };
+    dobj(&o, 0x50, 3000, 1, 0);
+    listed("dunsnd", &o, 1);
+    at_range(&o, "data.ogg", o.p + 40, 3000);
+    damage("dunsnd", &o, 200);
+    o.p[35] = 0x20;                                  /* (a descriptor: no sound) */
+    CHECK(refused(&o));
+    o.p[35] = 0x40;                                  /* (an unknown class) */
+    CHECK(refused(&o));
+    o.p[35] = 0x30;
+    o.p[40] = 'X';                                   /* (a sound that is not Ogg: raw) */
+    listed("dunsnd raw", &o, 1);
+    at_range(&o, "data.raw", o.p + 40, 3000);
+    p32(o.p + 4, 44);                                /* (another header size) */
+    CHECK(refused(&o));
+    free(o.p);
+    P = vg_plugin_find("DUNSPK", 1);
+    CHECK(P && !P->decode && P->nsides == 0);
+    /* three ids; a descriptor (168), a sound (Ogg, odd size: 3 bytes of junk after it), a descriptor, a raw sound */
+    ptest_buf a = { 0 };
+    wbytes(&a, "\x01KPS", 4); w32(&a, 3); w32(&a, 0x4EEC3B); w32(&a, 0x4EEC3C); w32(&a, 0x4EEC3D);
+    const unsigned cls[4] = { 0x20, 0x30, 0x10, 0x30 };
+    const size_t n[4] = { 128, 28843, 68, 501 };
+    size_t data[4];
+    for (int i = 0; i < 4; ++i) {
+        w32(&a, 2); w32(&a, 0x4EEC3D + (uint32_t)i); w32(&a, 0x4EEC3E + (uint32_t)i); w32(&a, (uint32_t)(40 + n[i]));
+        data[i] = a.n + 40;
+        dobj(&a, cls[i], n[i], i == 1, 100 * (size_t)i);
+        while (a.n % 4) w8(&a, 0x03);
+    }
+    listed("dunspk", &a, 2);
+    at_range(&a, "0001.ogg", a.p + data[1], n[1]);
+    at_range(&a, "0003.raw", a.p + data[3], n[3]);
+    damage("dunspk", &a, 300);
+    w8(&a, 0);                                       /* (a byte after the last entry) */
+    CHECK(refused(&a));
+    a.n--;
+    p32(a.p + data[2] - 40 - 4, (uint32_t)(40 + n[2] + 4));   /* (an object size past where the next entry begins) */
+    CHECK(refused(&a));
+    p32(a.p + data[2] - 40 - 4, (uint32_t)(40 + n[2]));
+    a.p[data[0] - 40] = 0x03;                        /* (an object of another type) */
+    CHECK(refused(&a));
+    a.p[data[0] - 40] = 0x02;
+    a.p[data[2] - 40 + 35] = 0x40;                   /* (an object of an unknown class) */
+    CHECK(refused(&a));
+    a.p[data[2] - 40 + 35] = 0x10;
+    listed("dunspk restored", &a, 2);
+    free(a.p);
+    /* DUNXBT: a 32-byte header, then a DDS file */
+    P = vg_plugin_find("DUNXBT", 1);
+    CHECK(P && !P->decode && P->nsides == 0);
+    ptest_buf t = { 0 };
+    wbytes(&t, "TBX", 4); w32(&t, 11); w32(&t, 32); w32(&t, 0x101); wbytes(&t, D, 16);
+    wbytes(&t, "DDS ", 4); w32(&t, 124); wbytes(&t, D + 50, 124 - 4 + 2048);
+    listed("dunxbt", &t, 1);
+    at_range(&t, "data.dds", t.p + 32, t.n - 32);
+    damage("dunxbt", &t, 200);
+    p32(t.p + 8, 36);                                /* (a header size not where the DDS begins) */
+    CHECK(refused(&t));
+    p32(t.p + 8, 32);
+    p32(t.p + 4, 12);                                /* (another version) */
+    CHECK(refused(&t));
+    p32(t.p + 4, 11);
+    p32(t.p + 8, (uint32_t)t.n);                     /* (a header past the end) */
+    CHECK(refused(&t));
+    free(t.p);
+}
+
 /* ---- real files: read through a FILE, never whole ------------------------------------------------------------------ */
 
 typedef struct fsrc { FILE *f; } fsrc;
@@ -522,7 +604,8 @@ int main(int argc, char **argv)
     fprintf(stderr, "COCXBD\n"); case_cocxbd();
     fprintf(stderr, "BFSAR, BFGRP, BFWAR\n"); case_nw4f();
     fprintf(stderr, "RE2BIN\n"); case_re2bin();
-    static const char *const names[] = { "BOF4SND", "ACBAO", "T3CSC", "COCXBD", "BFSAR", "BFGRP", "BFWAR", "RE2BIN" };
+    fprintf(stderr, "DUNSND, DUNSPK, DUNXBT\n"); case_dun();
+    static const char *const names[] = { "BOF4SND", "ACBAO", "T3CSC", "COCXBD", "BFSAR", "BFGRP", "BFWAR", "RE2BIN", "DUNSND", "DUNSPK", "DUNXBT" };
     const size_t nn = sizeof names / sizeof names[0];
     for (int i = 1; i < argc; ++i) {
         fsrc fs = { fopen(argv[i], "rb") };
