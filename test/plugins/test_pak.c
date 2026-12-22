@@ -18,6 +18,7 @@
  * random pieces and compared, with members, fallbacks, record size and speeds reported.
  * Run it under ASan (VGFS_SANITIZE=ON) for the fuzz loops to mean something.
  */
+#define _GNU_SOURCE   /* (memmem) */
 #include "ptest.h"
 
 #include <zlib.h>
@@ -650,9 +651,9 @@ static void build_ue10(const ue10opt *o, const ue10file *f, size_t nf, uebuilt *
 
 /* UEPAK 3: Oodle Kraken entries decoded (members, their bytes in the content, made again from records); Oodle
  * entries that do not decode keep their blocks RAW; UEPAK 2's records are closed by UEPAK 3 too */
-static void case_ue3(void)
+static void case_ue3(int pv)
 {
-    const vg_plugin *P2 = vg_plugin_find("UEPAK", 2), *P3 = vg_plugin_find("UEPAK", 3);
+    const vg_plugin *P2 = vg_plugin_find("UEPAK", 2), *P3 = vg_plugin_find("UEPAK", (uint32_t)pv);
     CHECK(P3 != NULL && P3->decode && P3->encoder_open);
     if (!P3) return;
     unsigned char *zeros = calloc(70000, 1);
@@ -671,7 +672,7 @@ static void case_ue3(void)
         uebuilt U;
         build_ue10(&o, F, nf, &U);
         char label[32];
-        snprintf(label, sizeof label, "UEPAK 3 v%u", ver);
+        snprintf(label, sizeof label, "UEPAK %d v%u", pv, ver);
         ptest_mem m;
         vg_reader r = ptest_reader(&m, U.a.p, U.a.n);
         CHECK(P3->recognise(&r) == 1);
@@ -1174,8 +1175,8 @@ static void real_pak(const char *path)
     if (!in.f) { fprintf(stderr, "  %s: cannot open\n", path); CHECK(0); return; }
     vg_reader cr = { &in, fsize(in.f), ff_read };
     P = NULL;
-    {   /* UEPAK 3 first (or 2 with PAK_UEPAK2 set): they read every version UEPAK 1 does, and 10 to 12 */
-        const vg_plugin *Q = vg_plugin_find("UEPAK", getenv("PAK_UEPAK2") ? 2 : 3);
+    {   /* UEPAK 4 first (or the version PAK_UEPAK names): they read every version UEPAK 1 does, and 10 to 12 */
+        const vg_plugin *Q = vg_plugin_find("UEPAK", getenv("PAK_UEPAK") ? (uint32_t)atoi(getenv("PAK_UEPAK")) : 4);
         if (Q && Q->recognise(&cr)) P = Q;
     }
     for (int i = 0; i < 4 && !P; ++i) { const vg_plugin *Q = vg_plugin_find(names[i], 1); if (Q->recognise(&cr)) P = Q; }
@@ -1259,7 +1260,31 @@ int main(int argc, char **argv)
     fprintf(stderr, "UEPAK 2: versions 10 to 12\n");
     case_ue10();
     fprintf(stderr, "UEPAK 3: Oodle Kraken blocks\n");
-    case_ue3();
+    case_ue3(3);
+    fprintf(stderr, "UEPAK 4: Oodle Kraken blocks, OOD/2 records\n");
+    case_ue3(4);
+    {   /* UEPAK 3 refuses UEPAK 4's records (layout 3); UEPAK 4 closes UEPAK 3's */
+        ue10file F[] = { { "/", "A.uasset", TEXT, 150000, UM_KRAKEN, 65536, 0, 0, 0, 0, 0 } };
+        ue10opt o = { 12, 0, 0, 0, 0 };
+        uebuilt U;
+        build_ue10(&o, F, 1, &U);
+        const vg_plugin *Q3 = vg_plugin_find("UEPAK", 3), *Q4 = vg_plugin_find("UEPAK", 4);
+        char err[256];
+        ptest_buf c3, r3, c4, r4;
+        P = Q3; CHECK(do_decode(U.a.p, U.a.n, &c3, &r3, err) == VG_OK);
+        P = Q4; CHECK(do_decode(U.a.p, U.a.n, &c4, &r4, err) == VG_OK);
+        ptest_mem m1, m2, m3, m4;
+        vg_reader C3 = ptest_reader(&m1, c3.p, c3.n), R3 = ptest_reader(&m2, r3.p, r3.n), C4 = ptest_reader(&m3, c4.p, c4.n), R4 = ptest_reader(&m4, r4.p, r4.n);
+        /* each writes its own Oodle record layout */
+        CHECK(memmem(r3.p, r3.n, "VGOOD1", 6) != NULL && memmem(r3.p, r3.n, "VGOOD2", 6) == NULL);
+        CHECK(memmem(r4.p, r4.n, "VGOOD2", 6) != NULL && memmem(r4.p, r4.n, "VGOOD1", 6) == NULL);
+        CHECK(Q3->encoded_size(&C4, &R4, err, sizeof err) == UINT64_MAX);
+        CHECK(Q4->encoded_size(&C3, &R3, err, sizeof err) == U.a.n);
+        void *e4 = Q4->encoder_open(&C3, &R3, err, sizeof err);
+        CHECK(e4 != NULL);
+        if (e4) { unsigned char *out = malloc(U.a.n); CHECK(Q4->encode(e4, 0, out, U.a.n, err, sizeof err) == VG_OK && memcmp(out, U.a.p, U.a.n) == 0); free(out); Q4->encoder_close(e4); }
+        free(c3.p); free(r3.p); free(c4.p); free(r4.p); free(U.a.p);
+    }
     fprintf(stderr, "UEPAK 2: versions 1 to 9 as UEPAK 1\n");
     case_ue2_same();
     fprintf(stderr, "IDPAK\n");
