@@ -426,6 +426,11 @@ extern const vg_plugin vg_plugin_sevenzip4;
 extern const vg_plugin vg_plugin_advinst;
 extern const vg_plugin vg_plugin_peovl2;
 /* (end arc-installers7) */
+/* arc-re6 */
+extern const vg_plugin vg_plugin_dk2tex;
+extern const vg_plugin vg_plugin_mtadiff;
+extern const vg_plugin vg_plugin_assetcar2;
+/* (end arc-re6) */
 /* (end archives-1221) */
 const vg_plugin *const vg_plugins[] = {
     &vg_plugin_afs,
@@ -845,6 +850,11 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_advinst,
     &vg_plugin_peovl2,
     /* (end arc-installers7) */
+    /* arc-re6 */
+    &vg_plugin_dk2tex,
+    &vg_plugin_mtadiff,
+    &vg_plugin_assetcar2,
+    /* (end arc-re6) */
     /* (end archives-1221) */
     NULL
 };

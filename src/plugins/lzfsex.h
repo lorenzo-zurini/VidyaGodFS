@@ -19,6 +19,15 @@ size_t lzfsex_decode(const unsigned char *src, size_t n, unsigned char *out, siz
  * choice: a stream that does not fit falls back to a raw block when that fits): its length, SIZE_MAX when nothing fits. */
 size_t lzfsex_encode(const unsigned char *src, size_t n, unsigned char *out, size_t cap);
 
+/* As lzfsex_encode, but the input encoded in WINDOWS as Xcode's newer encoder (libcompression, as Riven's ScummVM tvOS
+ * catalog shows it) does: the first window ends at `first`, each next one `step` bytes further, the last at the input's
+ * end; a match stops 8 bytes before its window's end. first 0 (or an input of at most `first` bytes): lzfsex_encode.
+ * The schedule its streams were found with: windows every 523,888 bytes (512 KiB less 400) from 786,432, or the same
+ * sequence from its second window (1,310,320); which one a stream took is not known from its bytes alone. */
+#define LZFSEX_XCODE_FIRST 786432u
+#define LZFSEX_XCODE_STEP 523888u
+size_t lzfsex_encode_win(const unsigned char *src, size_t n, unsigned char *out, size_t cap, uint64_t first, uint64_t step);
+
 #ifdef __cplusplus
 }
 #endif
