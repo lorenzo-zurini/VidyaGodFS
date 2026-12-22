@@ -293,7 +293,9 @@ static void case_predicted(void)
         unsigned char *d = malloc(w.on), *r1 = NULL, *r2 = NULL;
         size_t n1 = 0, n2 = 0;
         char err[256];
-        CHECK(arjlz_decode(w.b.p, w.b.n, d, w.on, &r1, &n1, err, sizeof err) == 0 && arjlz_decode2(w.b.p, w.b.n, d, w.on, &r2, &n2, err, sizeof err) == 0);
+        CHECK(arjlz_decode(w.b.p, w.b.n, d, w.on, &r1, &n1, err, sizeof err) == 0);
+        memset(d, 0, w.on);   /* (version 2 decodes into a buffer of nothing yet) */
+        CHECK(arjlz_decode2(w.b.p, w.b.n, d, w.on, &r2, &n2, err, sizeof err) == 0 && memcmp(d, w.out, w.on) == 0);
         fprintf(stderr, "  codec records: ARJLZ/1 %zu, ARJLZ/2 %zu bytes\n", n1, n2);
         CHECK((n1 - n2) * 8 >= nm * 12);   /* (each match: 13 bits or more kept in ARJLZ/1, one bit in ARJLZ/2) */
         free(d); free(r1); free(r2);
