@@ -184,6 +184,22 @@ static void test_fpdat(void)
         memcpy(d2, DAT.p, DAT.n); d2[RS[0].at + RS[0].comp] = 0;
         COPY(); CHECK(list_s(P, d2, DAT.n, &ix2, &st2, &l, err) == VG_ERR && strstr(err, "no record")); DONE();
     }
+    {   /* a finished gzip member with a file name after the last record: GZIP 1 reads it, the walk does not (not
+         * Frostpunk's open members): decode refuses, the content no longer the records' */
+        ptest_buf g = { 0 };
+        b_put(&g, DAT.p, DAT.n);
+        static const unsigned char GH[10] = { 0x1f, 0x8b, 8, 8, 0, 0, 0, 0, 0, 3 };
+        b_put(&g, GH, 10); b_put(&g, "x.txt", 6);
+        z_stream z; memset(&z, 0, sizeof z); deflateInit2(&z, 6, Z_DEFLATED, -15, 8, Z_DEFAULT_STRATEGY);
+        unsigned char o[256], in[100]; memset(in, 'q', sizeof in);
+        z.next_in = in; z.avail_in = sizeof in; z.next_out = o; z.avail_out = sizeof o; deflate(&z, Z_FINISH);
+        b_put(&g, o, (size_t)(z.next_out - o)); deflateEnd(&z);
+        const uint32_t crc = (uint32_t)crc32(0, in, sizeof in);
+        b_u32(&g, crc); b_u32(&g, sizeof in);
+        ptest_buf c3, r3;
+        CHECK(decode_s(g.p, g.n, &IDX, &STR, &c3, &r3, err) == VG_ERR && strstr(err, "GZIP's content"));
+        free(c3.p); free(r3.p); free(g.p);
+    }
     {   /* a .str with bytes after its names */
         COPY(); st2.p[st2.n++] = 'x'; CHECK(list_s(P, DAT.p, DAT.n, &ix2, &st2, &l, err) == VG_ERR && strstr(err, "after its names")); DONE();
     }

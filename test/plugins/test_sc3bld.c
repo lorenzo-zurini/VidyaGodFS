@@ -2,8 +2,7 @@
  *
  * A synthetic package as the Building Architect Tool's: the magic, 8 slots of 20 bytes (three used, out of place
  * order, five empty), the resources back to back. Every resource by its type, group and instance at its range. Not
- * recognised: another magic, slot 0 not ending the index, a resource past the end, two overlapping, the index's end no
- * resource's place. Random damage never crashes it. */
+ * recognised: another magic, slot 0 not ending the index, a resource past the end, two overlapping. Random damage never crashes it. */
 #include "psimple.h"
 
 extern const vg_plugin vg_plugin_sc3bld;

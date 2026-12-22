@@ -62,7 +62,7 @@ static size_t slots(const vg_reader *c, sbe **out, char *err, size_t errlen)
     }
     qsort(e, n, sizeof *e, by_at);
     for (size_t k = 1; k < n; ++k) if (e[k].at < e[k - 1].at + e[k - 1].n) { seterr(err, errlen, "two resources overlap at %llu", (unsigned long long)e[k].at); goto bad; }
-    if (!n || e[0].at != first) { seterr(err, errlen, "the index's end is no resource's place"); goto bad; }
+    if (!n) { seterr(err, errlen, "no resources"); goto bad; }   /* (never: slot 0 is used; its resource ends the index) */
     free(t);
     *out = e;
     return n;

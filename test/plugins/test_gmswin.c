@@ -88,6 +88,7 @@ static made make(unsigned stride, unsigned sond_stride, int audio_group)
     return M;
 }
 
+static uint32_t g32le(const unsigned char *p) { return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24; }
 static int lst(const unsigned char *a, size_t n, listing *l, char *err) { return ps_list(P, a, n, l, err); }
 
 static void check_made(const made *M, int named, int audio_group)
@@ -151,6 +152,12 @@ int main(int argc, char **argv)
     RESET(); x[A.png_at[0] + 1] = 'X';                            CHECK(ps_recognise(P, x, n) == 0 && lst(x, n, &l, err) == VG_ERR && strstr(err, "PNG")); ps_free_listing(&l);
     RESET(); p32(x + A.audo_at + 8, (uint32_t)(A.snd_at[0] - 4 + 8));  /* sound 1 inside sound 0 */
     CHECK(ps_recognise(P, x, n) == 0 && lst(x, n, &l, err) == VG_ERR); ps_free_listing(&l);
+    {   /* texture 1's entry pointing at texture 0's PNG: two members of one range */
+        size_t te = 0;
+        for (size_t k = 0; k + 4 <= n; ++k) if (g32le(x + k) == (uint32_t)A.png_at[1]) { te = k; break; }
+        RESET(); p32(x + te, (uint32_t)A.png_at[0]);
+        CHECK(te && ps_recognise(P, x, n) == 0 && ps_list(P, x, n, &l, err) == VG_ERR && strstr(err, "overlap")); ps_free_listing(&l);
+    }
     RESET(); p32(x + A.audo_at, 3);                                CHECK(ps_recognise(P, x, n) == 0); ps_free_listing(&l);
     /* random damage: refused or read, never a crash */
     int ok = 0, bad = 0;
