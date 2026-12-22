@@ -17568,3 +17568,72 @@ TEST(arc_screen2b_stream_files_through_the_host) {
         }
     }
 }
+
+// arc-refusals3: BARS 2 (a little-endian set of big-endian AMTA blocks, a printable byte before the name) and CHM 3 (a CHM whose compressed section runs past the file's end), each refused
+// by the version before it
+TEST(arc_refusals3_plugins_through_the_host) {
+    auto P32 = [](std::vector<uint8_t> &B, size_t At, uint32_t V) { for (int I = 0; I < 4; ++I) B[At + I] = uint8_t(V >> (8 * I)); };
+    auto U32 = [](std::vector<uint8_t> &B, uint32_t V) { for (int I = 0; I < 4; ++I) B.push_back(uint8_t(V >> (8 * I))); };
+    std::vector<plugins::Member> Ms;
+    std::string Err;
+    // BARS: one sound, its AMTA block big-endian in a little-endian set, its name after a printable byte
+    {
+        const std::string Name = "NV_Custom_NoActor_StartWater00";
+        std::vector<uint8_t> B = { 'B', 'A', 'R', 'S' };
+        U32(B, 0); B.push_back(0xFF); B.push_back(0xFE); B.push_back(0x02); B.push_back(0x01); U32(B, 1);
+        U32(B, uint32_t(crc32(0, reinterpret_cast<const Bytef *>(Name.data()), uInt(Name.size()))));
+        U32(B, 32); U32(B, 0);
+        const size_t A = B.size();
+        B.insert(B.end(), { 'A', 'M', 'T', 'A', 0xFE, 0xFF, 0x04, 0x00, 0, 0, 0, 0 });
+        B.insert(B.end(), { 'S', 'T', 'R', 'G', 0, 0, 0, uint8_t(Name.size() + 3) });   // ('!': the length's low byte)
+        B.insert(B.end(), Name.begin(), Name.end()); B.push_back(0);
+        while (B.size() % 4) B.push_back(0);
+        const uint32_t Asz = uint32_t(B.size() - A);
+        B[A + 8] = uint8_t(Asz >> 24); B[A + 9] = uint8_t(Asz >> 16); B[A + 10] = uint8_t(Asz >> 8); B[A + 11] = uint8_t(Asz);
+        while (B.size() % 32) B.push_back(0);
+        const uint32_t W = uint32_t(B.size());
+        B.insert(B.end(), { 'F', 'W', 'A', 'V' }); B.resize(B.size() + 300, 0x33);
+        P32(B, 16 + 4, uint32_t(A)); P32(B, 16 + 8, W); P32(B, 4, uint32_t(B.size()));
+        const vg_plugin *B1 = plugins::Find("BARS", 1), *B2 = plugins::Find("BARS", 2);
+        CHECK(B1 != nullptr && B2 != nullptr);
+        MemByteSource Src(B);
+        if (B1) { Ms.clear(); CHECK(!plugins::List(*B1, Src, Ms, Err)); }
+        if (B2) {
+            Ms.clear();
+            CHECK(plugins::List(*B2, Src, Ms, Err) && Ms.size() == 2);
+            const plugins::Member *M = NxFind(Ms, Name + ".amta");
+            CHECK(M && M->size == Asz && M->extents[0].at == A);
+            M = NxFind(Ms, Name + ".bfwav");
+            CHECK(M && M->size == 304 && M->extents[0].at == W);
+        }
+    }
+    // CHM: version 3 header, one PMGL chunk naming /a.txt and the Content of section 0 (100 bytes, 40 of them in the file)
+    {
+        std::vector<uint8_t> C(0x60 + 0x18, 0);
+        std::memcpy(C.data(), "ITSF", 4); C[4] = 3; C[8] = 0x60; C[12] = 1;
+        const uint32_t Chunk = 256, Dir = 0x78, DirLen = 0x54 + Chunk;
+        P32(C, 0x38, 0x60); P32(C, 0x40, 0x18); P32(C, 0x48, Dir); P32(C, 0x50, DirLen); P32(C, 0x58, Dir + DirLen);
+        std::vector<uint8_t> Sp(0x54, 0);
+        std::memcpy(Sp.data(), "ITSP", 4); Sp[4] = 1; Sp[8] = 0x54; Sp[0x10] = uint8_t(Chunk & 255); Sp[0x11] = uint8_t(Chunk >> 8); Sp[0x2c] = 1;
+        C.insert(C.end(), Sp.begin(), Sp.end());
+        std::vector<uint8_t> Ck = { 'P', 'M', 'G', 'L', 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+        auto Ent = [&](const std::string &Nm, uint8_t Off, uint8_t Len) { Ck.push_back(uint8_t(Nm.size())); Ck.insert(Ck.end(), Nm.begin(), Nm.end()); Ck.push_back(0); Ck.push_back(Off); Ck.push_back(Len); };
+        Ent("/a.txt", 0, 10);
+        Ent("::DataSpace/Storage/MSCompressed/Content", 10, 100);
+        const uint32_t Used = uint32_t(Ck.size());
+        Ck.resize(Chunk, 0);
+        P32(Ck, 4, Chunk - Used);
+        C.insert(C.end(), Ck.begin(), Ck.end());
+        for (int I = 0; I < 10; ++I) C.push_back(uint8_t('a' + I));
+        for (int I = 0; I < 40; ++I) C.push_back(uint8_t(0xC0 + I));
+        const vg_plugin *C2 = plugins::Find("CHM", 2);
+        CHECK(C2 != nullptr);
+        MemByteSource Src(C);
+        if (C2) { Ms.clear(); CHECK(!plugins::List(*C2, Src, Ms, Err) && Err.find("past the end") != std::string::npos); }
+        NxCoded X = NxRound("CHM", 3, C);
+        CHECK(X.Ok && X.C == C && X.R.size() < 40 && std::equal(X.R.begin(), X.R.begin() + 8, "VGCHMRC1"));
+        const plugins::Member *M = NxFind(X.Ms, "a.txt");
+        CHECK(M && M->size == 10 && M->extents[0].at == Dir + DirLen && X.C[M->extents[0].at] == 'a');
+        CHECK(!NxFind(X.Ms, "::DataSpace/Storage/MSCompressed/Content"));
+    }
+}
