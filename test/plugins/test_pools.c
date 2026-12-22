@@ -207,6 +207,19 @@ static void t_jawave2(void)
     memcpy(SA, "NSND\1\0\0\0", 8);
     n = 64; n += nwbk(SA + n, 1, 0, 0); n += nwbk(SA + n, 1, 0, 61);    /* (the second's second wave 61 bytes: 161) */
     CHECK(list2(P, RS, 170, SA, n, &L, err) == VG_ERR && strstr(err, "two wave groups"));
+    /* the same two banks 70 KiB apart (past the side's first 64 KiB read): still both looked at */
+    {
+        static unsigned char Big[80000];
+        memset(Big, 0, sizeof Big);
+        memcpy(Big, "NSND\1\0\0\0", 8);
+        nwbk(Big + 64, 1, 0, 0);
+        size_t bn = 72000 + nwbk(Big + 72000, 1, 0, 61);
+        CHECK(list2(P, RS, 170, Big, bn, &L, err) == VG_ERR && strstr(err, "two wave groups"));
+    }
+    /* a bank of another version is not read */
+    memcpy(SA, "NSND\1\0\0\0", 8);
+    n = 64; n += nwbk(SA + n, 1, 0, 0); w32(SA + 64 + 4, 2);
+    CHECK(list2(P, RS, 160, SA, n, &L, err) == VG_ERR);
     uint64_t s = 0x9E3779B97F4A7C15ull;
     memcpy(SA, "NSND\1\0\0\0", 8);
     n = 64; n += nwbk(SA + n, 1, 0, 0); n += nwbk(SA + n, 0, 0, 0);
