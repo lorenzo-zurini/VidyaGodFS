@@ -20,6 +20,37 @@ extern "C" {
 int bcj2_decode(const uint8_t *main_, size_t mainn, const uint8_t *call, size_t calln, const uint8_t *jump, size_t jumpn,
                 const uint8_t *rc, size_t rcn, uint8_t *out, size_t outn);
 
+/* THE ENCODER. Which branches it converts: a RULE (an encoder's own), then the EXCEPTIONS (the ordinals, ascending,
+ * of the decisions that go the other way). A decision is made at every opcode the decoder decodes a bit for; the
+ * encoder also codes a 0 for an opcode that is the input's last byte (the decoder never reads it), as 7-Zip's do.
+ * Under every rule an opcode is converted only with at least 4 bytes after it and a relative address whose high byte
+ * is 0x00 or 0xFF; the address it reaches is (the position after the 4 bytes) + the relative address, signed.
+ *   BCJ2_RULE_LIMIT: and that address is in [0, limit): 7-Zip 9.20's encoder (limit: the input's size, or 2^24).
+ *   BCJ2_RULE_FILES: and that address is inside the file the 4 bytes start in (the input is the files back to back,
+ *     ends[] their ends, ascending; a position past the last end converts nothing): 7-Zip 3.x's encoder.
+ * The outputs: main, call and jump at most n bytes each, rc at most n + 16. */
+enum { BCJ2_RULE_LIMIT = 0, BCJ2_RULE_FILES = 1 };
+typedef struct bcj2_rule {
+    int kind;
+    uint64_t limit;          /* BCJ2_RULE_LIMIT */
+    const uint64_t *ends;    /* BCJ2_RULE_FILES */
+    size_t nends;
+} bcj2_rule;
+typedef struct bcj2_out {
+    uint8_t *main_, *call, *jump, *rc;   /* the caller's buffers */
+    size_t mainn, calln, jumpn, rcn;     /* what was written */
+} bcj2_out;
+
+/* 0, or -1 when an exception names a decision that cannot be made (a conversion with fewer than 4 bytes left) or the
+ * exceptions are not ascending or not all used. */
+int bcj2_encode(const uint8_t *in, size_t n, const bcj2_rule *rule, const uint64_t *exc, size_t nexc, bcj2_out *o);
+
+/* The decisions the rule gets wrong: given the range coder stream of the four that decode to in[0, n), the ordinals
+ * (ascending) where its bit differs from the rule's, into exc (at most cap of them; the count is returned even past
+ * cap), or (size_t)-1 when the stream does not decode or converts what cannot be converted. */
+size_t bcj2_exceptions(const uint8_t *in, size_t n, const bcj2_rule *rule, const uint8_t *rc, size_t rcn, uint64_t *exc,
+                       size_t cap);
+
 #ifdef __cplusplus
 }
 #endif

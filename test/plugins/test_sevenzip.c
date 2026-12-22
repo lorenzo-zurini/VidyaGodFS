@@ -11,11 +11,14 @@
  */
 #include "plist.h"
 #include "bcj.h"
+#include "bcj2.h"
 #include "lzmaenc.h"
 
 #include <zlib.h>
 
 static const vg_plugin *P;
+static uint64_t rs_ = 1;
+static uint32_t rnd_(void) { rs_ ^= rs_ << 13; rs_ ^= rs_ >> 7; rs_ ^= rs_ << 17; return (uint32_t)(rs_ >> 16); }
 
 static void num(ptest_buf *b, uint64_t v)   /* 7z's NUMBER */
 {
@@ -350,6 +353,92 @@ static void case_v3(const vg_plugin *P2, const vg_plugin *P3)
     free(a.p); free(h.p); free(names.p);
 }
 
+/* an LZMA stream of d[0, n) (lc lp pb, dict, fb, BT4 or BT2, 9.20 or 4.x pricing), its 5 property bytes */
+static void lzma1x(ptest_buf *o, unsigned char props[5], const unsigned char *d, size_t n, int lc, int lp, int fb, int hash, int sdk4)
+{
+    size_t cap = n + n / 2 + 1024, ol = cap;
+    unsigned char *t = malloc(cap);
+    CHECK((sdk4 ? lzma_sdk4_encode : lzma_sdk920_encode)(d, n, 1u << 20, lc, lp, 2, fb, 1, 1, hash, 0, props, t, &ol) == 0);
+    b_put(o, t, ol);
+    free(t);
+}
+
+/* A BCJ2 folder as 7-Zip writes one (a plain header): three LZMA coders (main; call and jump at lc0 lp2) and BCJ2, its
+ * packed streams main, call, jump, range coder; two files. how: 0 7-Zip 9.x's settings; 1 an exception (a decision
+ * BCJ2's rule does not make); 2 the main stream at a setting no list has (kept in the record); 3 7-Zip 4.x's (SDK 4.x
+ * pricing, BT2 for call and jump). Version 3 makes it again from its output, with a record of a few hundred bytes
+ * (how 2: the main stream's size more); version 2 refuses it. */
+static void case_bcj2(const vg_plugin *P2, const vg_plugin *P3, int how)
+{
+    rs_ = 0x51ED270B1234567ull + (uint64_t)how;
+    size_t n1 = 90000, n = 150000;
+    unsigned char *in = malloc(n);
+    for (size_t i = 0; i < n; ++i) in[i] = rnd_() % 3 ? (unsigned char)"\x8B\x45\x08\x50\x6A\x00\xC3\x55"[rnd_() % 8] : (unsigned char)rnd_();
+    for (size_t i = 0; i + 8 < n; i += 3 + rnd_() % 29) {
+        size_t at = i;
+        unsigned k = rnd_() % 4;
+        if (k == 0) in[at] = 0xE9; else if (k == 1) { in[at] = 0x0F; in[++at] = 0x84; } else in[at] = 0xE8;
+        int32_t rel = (int32_t)(rnd_() % 60000) - 30000;
+        for (int b = 0; b < 4; ++b) in[at + 1 + b] = (unsigned char)((uint32_t)rel >> (8 * b));
+    }
+    uint64_t ends[2] = { n1, n }, exc = 5;
+    bcj2_rule R = { BCJ2_RULE_FILES, 0, ends, 2 };
+    bcj2_out o = { malloc(n), malloc(n), malloc(n), malloc(n + 16), 0, 0, 0, 0 };
+    CHECK(bcj2_encode(in, n, &R, &exc, how == 1 ? 1 : 0, &o) == 0);
+    ptest_buf pm = { 0 }, pc = { 0 }, pj = { 0 };
+    unsigned char prm[5], prc[5], prj[5];
+    int s4 = how == 3;
+    lzma1x(&pm, prm, o.main_, o.mainn, 3, 0, how == 2 ? 100 : 64, 4, s4);
+    lzma1x(&pc, prc, o.call, o.calln, 0, 2, s4 ? 64 : 128, s4 ? 2 : 4, s4);
+    lzma1x(&pj, prj, o.jump, o.jumpn, 0, 2, s4 ? 64 : 128, s4 ? 2 : 4, s4);
+    ptest_buf a = { 0 };
+    b_put(&a, "7z\xBC\xAF\x27\x1C", 6); b_zeros(&a, 26);
+    b_put(&a, pm.p, pm.n); b_put(&a, pc.p, pc.n); b_put(&a, pj.p, pj.n); b_put(&a, o.rc, o.rcn);
+    ptest_buf h = { 0 };
+    b_u8(&h, 0x01); b_u8(&h, 0x04);
+    b_u8(&h, 0x06); num(&h, 0); num(&h, 4); b_u8(&h, 0x09); num(&h, pm.n); num(&h, pc.n); num(&h, pj.n); num(&h, o.rcn); b_u8(&h, 0x00);
+    b_u8(&h, 0x07); b_u8(&h, 0x0B); num(&h, 1); b_u8(&h, 0x00);
+    num(&h, 4);
+    const unsigned char *pr[3] = { prm, prc, prj };
+    for (int k = 0; k < 3; ++k) { b_u8(&h, 0x23); b_put(&h, "\x03\x01\x01", 3); num(&h, 5); b_put(&h, pr[k], 5); }
+    b_u8(&h, 0x14); b_put(&h, "\x03\x03\x01\x1b", 4); num(&h, 4); num(&h, 1);
+    num(&h, 3); num(&h, 0); num(&h, 4); num(&h, 1); num(&h, 5); num(&h, 2);
+    num(&h, 0); num(&h, 1); num(&h, 2); num(&h, 6);
+    b_u8(&h, 0x0C); num(&h, o.mainn); num(&h, o.calln); num(&h, o.jumpn); num(&h, n); b_u8(&h, 0x00);
+    b_u8(&h, 0x08); b_u8(&h, 0x0D); num(&h, 2); b_u8(&h, 0x09); num(&h, n1); b_u8(&h, 0x00);
+    b_u8(&h, 0x00);
+    b_u8(&h, 0x05); num(&h, 2);
+    ptest_buf nm = { 0 };
+    b_u8(&nm, 0);
+    const char *names[2] = { "game.exe", "lib/x.dll" };
+    for (int f = 0; f < 2; ++f) { for (const char *s = names[f]; *s; ++s) { b_u8(&nm, (unsigned char)*s); b_u8(&nm, 0); } b_u8(&nm, 0); b_u8(&nm, 0); }
+    b_u8(&h, 0x11); num(&h, nm.n); b_put(&h, nm.p, nm.n);
+    b_u8(&h, 0x00); b_u8(&h, 0x00);
+    sig(&a, a.n - 32, &h);
+    b_put(&a, h.p, h.n);
+    ptest_buf c, r;
+    char err[256] = "";
+    CHECK(ps_decode(P2, a.p, a.n, &c, &r, err) != VG_OK);
+    free(c.p); free(r.p);
+    char what[96];
+    snprintf(what, sizeof what, "version 3: a BCJ2 folder (%s)", how == 0 ? "7-Zip 9.x" : how == 1 ? "an exception" : how == 2 ? "a stream kept" : "7-Zip 4.x");
+    if (ps_round_trip(P3, what, a.p, a.n, &c, &r, 20)) {
+        CHECK(c.n == n && memcmp(c.p, in, n) == 0);
+        fprintf(stderr, "  %zu bytes, record %zu (main stream %zu)\n", a.n, r.n, pm.n);
+        if (how == 2) CHECK(r.n > pm.n && r.n < pm.n + 1000);
+        else CHECK(r.n < 1000 + h.n);
+        listing l;
+        CHECK(ps_list(P3, a.p, a.n, &l, err) == VG_OK && l.n >= 2);
+        CHECK(ps_member_is(&l, "game.exe", c.p, in, n1) && ps_member_is(&l, "lib/x.dll", c.p, in + n1, n - n1));
+        ps_free_listing(&l);
+        if (how == 1) ps_hostile_record(P3, &c, &r, a.n, r.n, 60);
+        free(c.p); free(r.p);
+    }
+    if (how == 0) ps_hostile_container(P3, a.p, a.n, a.n, 60);
+    free(a.p); free(h.p); free(nm.p); free(pm.p); free(pc.p); free(pj.p);
+    free(o.main_); free(o.call); free(o.jump); free(o.rc); free(in);
+}
+
 static void real(const char *spec)
 {
     size_t n;
@@ -381,5 +470,6 @@ int main(int argc, char **argv)
     for (int v = 1; v <= 2; ++v) { P = P3; fprintf(stderr, "version 3 on version %d's archives\n", v); case_archive(v - 1); }
     fprintf(stderr, "version 3: old headers, BCJ2\n");
     case_v3(P2, P3);
+    for (int how = 0; how < 4; ++how) case_bcj2(P2, P3, how);
     return PTEST_DONE();
 }
