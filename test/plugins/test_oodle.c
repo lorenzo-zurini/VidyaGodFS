@@ -44,7 +44,7 @@ static int bsr(uint32_t v) { return 31 - __builtin_clz(v); }
 
 /* ---- entropy arrays ---------------------------------------------------------------------------------------------- */
 
-enum { A_RAW, A_RAWLONG, A_HUFF2, A_HUFF4, A_HUFF2NEW, A_HUFF4NEW, A_RLE, A_RLEH, A_REC, A_HUFF2RUNS, A_HUFF4RUNS };
+enum { A_RAW, A_RAWLONG, A_HUFF2, A_HUFF4, A_HUFF2NEW, A_HUFF4NEW, A_RLE, A_RLEH, A_REC, A_HUFF2RUNS, A_HUFF4RUNS, A_HUFF2PM, A_HUFF4PM };
 
 static int pad_bits;   /* a byte between a Kraken chunk's two raw bit streams (they then do not meet) */
 static int dirty_pad;  /* the stream's first chunk: its forward raw bit stream padded with ones (decoders ignore them) */
@@ -90,6 +90,35 @@ static int huff_lengths(const unsigned char *p, size_t n, uint8_t len[256])
         len[sym[k - 1]] = len[sym[k - 2]];
         if (k == 12) len[sym[10]] = len[sym[11]] = 11;
     }
+    return k;
+}
+
+/* package-merge lengths limited to 11 bits, as Kraken's arrays have them (the test's own: every item keeps its leaves'
+ * counts of each symbol; leaves sorted by count then value, a list's leaves before its packages on equal weight) */
+typedef struct pmx { uint64_t w; uint8_t c[256]; } pmx;
+static int pm_lengths_test(const unsigned char *p, size_t n, uint8_t len[256])
+{
+    uint64_t cnt[256] = { 0 };
+    for (size_t i = 0; i < n; ++i) cnt[p[i]]++;
+    int sym[256], k = 0;
+    for (int x = 0; x < 256; ++x) if (cnt[x]) sym[k++] = x;
+    memset(len, 0, 256);
+    if (k < 2) return k;
+    for (int i = 1; i < k; ++i) for (int j = i; j > 0 && cnt[sym[j]] < cnt[sym[j - 1]]; --j) { int t = sym[j]; sym[j] = sym[j - 1]; sym[j - 1] = t; }
+    pmx *leaves = calloc((size_t)k, sizeof *leaves), *cur = calloc(2 * (size_t)k, sizeof *cur), *nx = calloc(2 * (size_t)k, sizeof *nx);
+    for (int i = 0; i < k; ++i) { leaves[i].w = cnt[sym[i]]; leaves[i].c[sym[i]] = 1; cur[i] = leaves[i]; }
+    int nc = k;
+    for (int it = 0; it < 10; ++it) {
+        int np = nc / 2, a = 0, b = 0, m = 0;
+        while (a < k || b < np) {
+            uint64_t pw = b < np ? cur[2 * b].w + cur[2 * b + 1].w : 0;
+            if (a < k && (b >= np || leaves[a].w <= pw)) nx[m++] = leaves[a++];
+            else { nx[m].w = pw; for (int x = 0; x < 256; ++x) nx[m].c[x] = (uint8_t)(cur[2 * b].c[x] + cur[2 * b + 1].c[x]); m++; b++; }
+        }
+        pmx *t = cur; cur = nx; nx = t; nc = m;
+    }
+    for (int i = 0; i < 2 * k - 2; ++i) for (int x = 0; x < 256; ++x) len[x] = (uint8_t)(len[x] + cur[i].c[x]);
+    free(leaves); free(cur); free(nx);
     return k;
 }
 
@@ -151,13 +180,14 @@ static void huff_header(mw *h, const uint8_t len[256], int newer, int forced)
         }
         return;
     }
-    if (!newer) {
-        int num = 0;
-        for (int s = 0; s < 256; ++s) num += len[s] != 0;
+    if (!newer || newer == 3) {   /* sparse: lengths in 4 bits (0), or in as few as the longest needs (3, Kraken's) */
+        int num = 0, mx = 0;
+        for (int s = 0; s < 256; ++s) if (len[s]) { num++; if (len[s] > mx) mx = len[s]; }
+        int clb = newer == 3 ? (mx > 1 ? bsr((uint32_t)(mx - 1)) + 1 : 0) : 4;
         mw_put(h, 0, 1); mw_put(h, 0, 1);
         mw_put(h, (uint32_t)num, 8);
-        mw_put(h, 4, 3);
-        for (int s = 0; s < 256; ++s) if (len[s]) { mw_put(h, (uint32_t)s, 8); mw_put(h, len[s] - 1u, 4); }
+        mw_put(h, (uint32_t)clb, 3);
+        for (int s = 0; s < 256; ++s) if (len[s]) { mw_put(h, (uint32_t)s, 8); mw_put(h, len[s] - 1u, clb); }
         return;
     }
     mw_put(h, 1, 1); mw_put(h, 0, 1);
@@ -209,7 +239,7 @@ static void arr_huff(ptest_buf *o, const unsigned char *p, size_t n, int type, i
 {
     uint8_t len[256];
     uint32_t code[256];
-    int k = huff_lengths(p, n, len);
+    int k = newer == 4 ? pm_lengths_test(p, n, len) : huff_lengths(p, n, len);
     if (k == 1 && n > 8) {   /* one symbol: the header alone (sparse, one entry) */
         unsigned char x[3] = { 0, 1, p[0] };   /* bits 0 0, count 1, the symbol */
         mw h1;
@@ -224,7 +254,14 @@ static void arr_huff(ptest_buf *o, const unsigned char *p, size_t n, int type, i
     huff_codes(len, code);
     mw h;
     memset(&h, 0, sizeof h);
-    huff_header(&h, len, newer, newer ? (int)(n % 3) : 0);   /* (forced bits 0 to 2) */
+    if (newer == 4) {   /* Kraken's choice: sparse up to 4 symbols, else the newer header with the shortest forced bits */
+        if (k <= 4) huff_header(&h, len, 3, 0);
+        else {
+            int bestf = 0; size_t bestn = SIZE_MAX;
+            for (int f = 0; f < 4; ++f) { mw t; memset(&t, 0, sizeof t); huff_header(&t, len, 1, f); size_t nb = t.b.n * 8 + (size_t)t.cnt; if (nb < bestn) { bestn = nb; bestf = f; } free(t.b.p); }
+            huff_header(&h, len, 1, bestf);
+        }
+    } else huff_header(&h, len, newer, newer ? (int)(n % 3) : 0);   /* (forced bits 0 to 2) */
     mw_end(&h);
     ptest_buf pay = { 0 };
     put(&pay, h.b.p, h.b.n);
@@ -328,6 +365,8 @@ static int arr_any(ptest_buf *o, const unsigned char *p, size_t n, int how)
     case A_REC: arr_rec(o, p, n); break;
     case A_HUFF2RUNS: arr_huff(o, p, n, 2, 2); break;
     case A_HUFF4RUNS: arr_huff(o, p, n, 4, 2); break;
+    case A_HUFF2PM: arr_huff(o, p, n, 2, 4); break;
+    case A_HUFF4PM: arr_huff(o, p, n, 4, 4); break;
     }
     return 0;
 }
@@ -480,7 +519,7 @@ static ptest_buf stream(const unsigned char *d, size_t n, int codec, const kopt 
                 if (kind == Q_ENTROPY || (c == 0 && cn < 16)) {
                     ptest_buf a = { 0 };
                     long_hdr = 1;
-                    arr_huff(&a, d + c, cn, 2, 1);
+                    arr_huff(&a, d + c, cn, 2, K->lit == A_HUFF2PM || K->lit == A_HUFF4PM ? 4 : 1);
                     long_hdr = 0;
                     if (a.n >= 5 && a.p[0] < 0x80 && ((a.p[0] >> 4) & 7)) put(&q, a.p, a.n);
                     else { uint32_t h = 0x800000u | (uint32_t)cn; put1(&q, h >> 16); put1(&q, (h >> 8) & 0xff); put1(&q, h & 0xff); put(&q, d + c, cn); }
@@ -510,6 +549,11 @@ static ptest_buf stream(const unsigned char *d, size_t n, int codec, const kopt 
 /* literal-heavy bytes: a skewed alphabet, with some repeated stretches (kind 9 of the cases here) */
 static void data(int kind, unsigned char *d, size_t n)
 {
+    if (kind == 11) {   /* four symbols, runs and repeats: Huffman arrays of 4 symbols or fewer (sparse headers) */
+        pc_state = 0x4444ull ^ n;
+        for (size_t i = 0; i < n; ++i) d[i] = i > 64 && pc_rnd() % 3 == 0 ? d[i - 1 - pc_rnd() % 64] : (unsigned char)("acgt"[pc_rnd() % 4]);
+        return;
+    }
     if (kind != 9) { pc_data(kind, d, n); return; }
     pc_state = 0x1234567ull ^ n;
     for (size_t i = 0; i < n; ++i) {
@@ -535,8 +579,14 @@ static void data10(unsigned char *d, size_t n)
 }
 
 /* (recorded once from this build: OOD_KAT=1 prints them) */
-static const size_t KA_LEN[3] = { 2192, 14581, 515 };
-static const uint64_t KA_HASH[3] = { 0x20b86644ff5841c6ull, 0x504a4eb2a25cef58ull, 0xb33ab9259c240f5bull };
+static const size_t KA_LEN[8] = { 2192, 14581, 515, 3923, 7393, 3010, 8736, 501 };
+static const uint64_t KA_HASH[8] = { 0x20b86644ff5841c6ull, 0x504a4eb2a25cef58ull, 0xb33ab9259c240f5bull, 0xac39632a726e09e7ull, 0x924dac7ddc1f3bd7ull, 0x88ea2e8ec2c0491aull, 0xf7bcdb50c79afb13ull, 0x1c7dddd3c0a99501ull };
+
+static const size_t KA3_LEN[8] = { 2498, 29327, 506, 4338, 13257, 3797, 17842, 419 };
+static const uint64_t KA3_HASH[8] = { 0x80c4012fdeaf00c5ull, 0x4195c609cb1eb06cull, 0x5babab7fcf6aa93eull, 0x359a76704f8e2b38ull, 0xc9b13a820b1309f4ull, 0x7360bf2b52fbd39eull, 0xcc0beb101a9082f9ull, 0xcee377a9051145a0ull };
+
+static const size_t KA4_LEN[8] = { 2192, 14581, 515, 3813, 7359, 2859, 8654, 370 };
+static const uint64_t KA4_HASH[8] = { 0x39172a3e1ee714ecull, 0x34c94bfe205399f6ull, 0x7cd77d0065d2212dull, 0xd1015f98c5505560ull, 0xe3792f8ac6bdc9d6ull, 0x72cd5dbc60616ed2ull, 0xbec247ce4c585fb6ull, 0x7e7668c96b586024ull };
 
 static uint64_t fnv(const unsigned char *p, size_t n) { uint64_t h = 0xcbf29ce484222325ull; for (size_t i = 0; i < n; ++i) { h ^= p[i]; h *= 0x100000001b3ull; } return h; }
 
@@ -544,6 +594,8 @@ static uint64_t fnv(const unsigned char *p, size_t n) { uint64_t h = 0xcbf29ce48
 
 static size_t last_rec2;            /* the OOD/2 record's size of the last round trip */
 static uint64_t last_model;         /* and the LZ chunks its model made */
+static size_t last_rec3;            /* the OOD/3 record's size */
+static uint64_t last_hdr;           /* Huffman headers predicted (OOD/4), counted over every round trip */
 
 static int roundtrip(const unsigned char *s, size_t n, const unsigned char *d, size_t dn, ood_stats *st, size_t *recn_out, int quiet)
 {
@@ -581,6 +633,36 @@ static int roundtrip(const unsigned char *s, size_t n, const unsigned char *d, s
         }
         free(rec2);
     }
+    if (ok) {
+        /* OOD/3: the model with a shallow finder; made again bit for bit, never larger than OOD/1 by more than its list */
+        unsigned char *rec3 = NULL;
+        size_t rec3n = 0;
+        ok = ood_record3(s, n, d, dn, &rec3, &rec3n, NULL, err, sizeof err) == 0;
+        if (!ok && !quiet) fprintf(stderr, "  record3: %s\n", err);
+        if (ok) {
+            memset(back, 0, n);
+            ok = ood_build(rec3, rec3n, d, dn, back, n, err, sizeof err) == 0 && memcmp(back, s, n) == 0 && rec3n <= recn + 16 && rec3[5] == '3';
+            if (!ok && !quiet) fprintf(stderr, "  build3: %s\n", err);
+            last_rec3 = rec3n;
+        }
+        free(rec3);
+    }
+    if (ok) {
+        /* OOD/4: the full model and the predicted headers: never larger than OOD/2 by more than a few bytes */
+        unsigned char *rec4 = NULL;
+        size_t rec4n = 0;
+        ood_stats s4;
+        memset(&s4, 0, sizeof s4);
+        ok = ood_record4(s, n, d, dn, &rec4, &rec4n, &s4, err, sizeof err) == 0;
+        if (!ok && !quiet) fprintf(stderr, "  record4: %s\n", err);
+        if (ok) {
+            memset(back, 0, n);
+            ok = ood_build(rec4, rec4n, d, dn, back, n, err, sizeof err) == 0 && memcmp(back, s, n) == 0 && rec4n <= last_rec2 + 8 && rec4[5] == '4';
+            if (!ok && !quiet) fprintf(stderr, "  build4: %s\n", err);
+            last_hdr += s4.hdr_holes;
+        }
+        free(rec4);
+    }
     if (recn_out) *recn_out = recn;
     free(dec); free(rec); free(back);
     return ok;
@@ -612,7 +694,7 @@ static void case_kraken(int kind, size_t n, kopt K, const int *qk, int nq, doubl
 static void test_kraken(void)
 {
     int lz[1] = { Q_LZ };
-    static const int lits[] = { A_RAW, A_RAWLONG, A_HUFF2, A_HUFF4, A_HUFF2NEW, A_HUFF4NEW, A_RLE, A_RLEH, A_REC, A_HUFF2RUNS, A_HUFF4RUNS };
+    static const int lits[] = { A_RAW, A_RAWLONG, A_HUFF2, A_HUFF4, A_HUFF2NEW, A_HUFF4NEW, A_RLE, A_RLEH, A_REC, A_HUFF2RUNS, A_HUFF4RUNS, A_HUFF2PM, A_HUFF4PM };
     for (size_t li = 0; li < sizeof lits / sizeof lits[0]; ++li)
         for (int mode = 0; mode < 2; ++mode) {
             kopt K = { mode, 0, lits[li], A_RAW };
@@ -659,6 +741,11 @@ static void test_ood2(void)
         { 1, 50000, { 0, 0, A_HUFF2NEW, A_RAW }, 0, 0 },
         { 4, 300000, { 1, 0, A_HUFF4NEW, A_HUFF2 }, 0, 0 },
         { 9, 60000, { 0, 0, A_RLEH, A_HUFF2RUNS }, 0, 0 },
+        { 1, 90000, { 0, 0, A_HUFF4PM, A_HUFF2PM }, 0, 0 },
+        { 11, 70000, { 1, 0, A_HUFF2PM, A_HUFF2PM }, 0, 0 },   /* (raw literals: arrays of the four symbols, sparse headers) */
+        { 3, 120000, { 1, 0, A_HUFF2PM, A_HUFF4PM }, 0, 0 },
+        { 4, 150000, { 0, 0, A_HUFF4PM, A_HUFF2PM }, 0, 0 },
+        { 2, 50000, { 0, 0, A_HUFF2PM, A_HUFF2PM }, 0, 0 },
     };
     int lz[1] = { Q_LZ };
     char err[256];
@@ -670,7 +757,66 @@ static void test_ood2(void)
         CHECK(ood_record2(s.p, s.n, d, KA[i].n, &r, &rn, NULL, err, sizeof err) == 0);
         if (getenv("OOD_KAT")) printf("        { %d, %zu, ... }, %zu, 0x%016llxull\n", KA[i].kind, KA[i].n, rn, (unsigned long long)fnv(r, rn));
         else CHECK(rn == KA_LEN[i] && fnv(r, rn) == KA_HASH[i]);
+        free(r);
+        CHECK(ood_record3(s.p, s.n, d, KA[i].n, &r, &rn, NULL, err, sizeof err) == 0);
+        if (getenv("OOD_KAT")) printf("        OOD/3 %zu, 0x%016llxull\n", rn, (unsigned long long)fnv(r, rn));
+        else CHECK(rn == KA3_LEN[i] && fnv(r, rn) == KA3_HASH[i]);
+        free(r);
+        CHECK(ood_record4(s.p, s.n, d, KA[i].n, &r, &rn, NULL, err, sizeof err) == 0);
+        if (getenv("OOD_KAT")) printf("        OOD/4 %zu, 0x%016llxull\n", rn, (unsigned long long)fnv(r, rn));
+        else CHECK(rn == KA4_LEN[i] && fnv(r, rn) == KA4_HASH[i]);
         free(r); free(d); free(s.p);
+    }
+    {   /* Kraken's own lengths and headers (package-merge, its header choice): OOD/4 makes them again from the symbols */
+        size_t n = 80000;
+        unsigned char *d = malloc(n);
+        data(1, d, n);
+        kopt K = { 0, 0, A_HUFF2PM, A_HUFF4PM };
+        ptest_buf s = stream(d, n, OOD_KRAKEN, &K, lz, 1);
+        size_t recn;
+        ood_stats st;
+        memset(&st, 0, sizeof st);
+        uint64_t h0 = last_hdr;
+        CHECK(roundtrip(s.p, s.n, d, n, &st, &recn, 0));
+        CHECK(last_hdr - h0 >= 2);
+        free(d); free(s.p);
+    }
+    {   /* a header whose shortest forced bits tie (Kraken takes the fewest): an entropy-only chunk of such bytes */
+        size_t n = 6000;
+        unsigned char *d = malloc(n);
+        int found = 0;
+        for (uint64_t seed = 1; seed < 20000 && !found; ++seed) {
+            /* symbols 0..nsym-1 by a power law of random steepness (a few attempts find lengths whose forced bits tie) */
+            pc_state = seed * 0x9E3779B97F4A7C15ull;
+            int nsym = 5 + (int)(pc_rnd() % 120), steep = 1 + (int)(pc_rnd() % 4);
+            for (size_t i = 0; i < n; ++i) {
+                uint32_t r = pc_rnd() % 4096, v = r;
+                for (int k = 1; k < steep; ++k) v = v * r / 4096;
+                d[i] = (unsigned char)(v * (uint32_t)nsym / 4096);
+            }
+            uint8_t len[256];
+            if (pm_lengths_test(d, n, len) < 5) continue;
+            size_t nb[4];
+            for (int f = 0; f < 4; ++f) { mw t; memset(&t, 0, sizeof t); huff_header(&t, len, 1, f); nb[f] = t.b.n * 8 + (size_t)t.cnt; free(t.b.p); }
+            size_t mn = nb[0]; for (int f = 1; f < 4; ++f) if (nb[f] < mn) mn = nb[f];
+            int ties = 0; for (int f = 0; f < 4; ++f) ties += nb[f] == mn;
+            found = ties >= 2;
+        }
+        CHECK(found);
+        if (getenv("OOD_KAT")) printf("tie found: %d\n", found);
+        if (found) {
+            kopt K = { 0, 0, A_HUFF2PM, A_RAW };
+            int ent[1] = { Q_ENTROPY };
+            ptest_buf s = stream(d, n, OOD_KRAKEN, &K, ent, 1);
+            size_t recn;
+            ood_stats st;
+            memset(&st, 0, sizeof st);
+            uint64_t h0 = last_hdr;
+            CHECK(roundtrip(s.p, s.n, d, n, &st, &recn, 0));
+            CHECK(last_hdr - h0 == 1);
+            free(s.p);
+        }
+        free(d);
     }
     {   /* the length array empty */
         size_t n = 40000;

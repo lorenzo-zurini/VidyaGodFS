@@ -16,17 +16,20 @@
 #include <string.h>
 
 enum { W_DECODE = 0, W_MAKE = 1, W_BUILD = 2 };
-enum { P_RAW = 1, P_HUFF = 2, P_RLE = 3, P_RLEF = 4 };
+enum { P_RAW = 1, P_HUFF = 2, P_RLE = 3, P_RLEF = 4, P_HUFFH = 5 };
 
 #define CHUNK 0x20000u
 
 static const unsigned char RMAGIC[8] = { 'V', 'G', 'O', 'O', 'D', '1', 0, 0 };
 static const unsigned char RMAGIC2[8] = { 'V', 'G', 'O', 'O', 'D', '2', 0, 0 };
+static const unsigned char RMAGIC3[8] = { 'V', 'G', 'O', 'O', 'D', '3', 0, 0 };
+static const unsigned char RMAGIC4[8] = { 'V', 'G', 'O', 'O', 'D', '4', 0, 0 };
+static const unsigned char *const RMAGICS[5] = { NULL, RMAGIC, RMAGIC2, RMAGIC3, RMAGIC4 };
 
 typedef struct hole { size_t at, n; } hole;
 
 /* a canonical Huffman code: per symbol its code (MSB-first) and length (0: absent) */
-typedef struct hcode { uint16_t code[256]; uint8_t len[256]; } hcode;
+typedef struct hcode { uint16_t code[256]; uint8_t len[256]; uint16_t rcode[256]; } hcode;   /* rcode: the code bit-reversed (as written) */
 
 typedef struct pend {          /* BUILD: a hole to fill once its symbols are known */
     int kind;                  /* P_RAW, P_HUFF, P_RLE */
@@ -35,6 +38,7 @@ typedef struct pend {          /* BUILD: a hole to fill once its symbols are kno
     size_t at, n;
     size_t ce;                 /* P_RLE: the end of its commands (they run from at + n up to it); P_RLEF: from at */
     unsigned char *front;      /* P_RLEF: where its data bytes go (n of them; owned) */
+    size_t hlen;               /* P_HUFFH: its code lengths header's bytes (at), then the payload (at + hlen, n bytes) */
     int htype;                 /* P_HUFF: 1 one set of three streams, 2 two halves */
     hcode hc;
 } pend;
@@ -50,7 +54,9 @@ typedef struct octx {
     ood_stats *st;
     unsigned char *enc; size_t encap;  /* MAKE: an encoder's output */
     char *err; size_t errlen;
-    int model;                         /* MAKE: the parse model over each LZ chunk (OOD/2) */
+    int model;                         /* MAKE: the parse model over each LZ chunk (OOD/2, OOD/3) */
+    int layout;                        /* the record's layout (1 to 4) */
+    int hdrs;                          /* Huffman code length headers predicted (layouts 3 and 4) */
     struct km *M;                      /* its finder and probabilities (made when first needed) */
     size_t lzord;                      /* the LZ chunks met so far */
     struct kbody { size_t ord; const unsigned char *p; size_t n; unsigned char *own; } *b;
@@ -261,6 +267,9 @@ static int hset_codes(const hset *H, hcode *hc)
             if (hc->len[s]) return -1;
             hc->len[s] = (uint8_t)L;
             hc->code[s] = (uint16_t)next++;
+            uint32_t r = 0, cc = hc->code[s];
+            for (int b = 0; b < L; ++b) { r = r << 1 | (cc & 1); cc >>= 1; }
+            hc->rcode[s] = (uint16_t)r;
             slots += 1u << (11 - L);
         }
         next <<= 1;
@@ -359,7 +368,7 @@ static long huff3_encode(const hcode *hc, const unsigned char *sym, size_t cnt, 
     for (size_t i = 0; i < cnt; ++i) {
         int s = sym[i], L = hc->len[s];
         if (!L) { free(buf); return -1; }
-        if (lbw_put(&w[ORD3[i % 3]], rev(hc->code[s], L), L)) { free(buf); return -1; }
+        if (lbw_put(&w[ORD3[i % 3]], hc->rcode[s], L)) { free(buf); return -1; }
     }
     for (int k = 0; k < 3; ++k) if (lbw_end(&w[k])) { free(buf); return -1; }
     size_t tot = w[0].n + w[1].n + w[2].n;
@@ -413,6 +422,129 @@ static int huff_payload_decode(int type, const hlut *T, const unsigned char *src
     if (huff3_decode(src + 2, mid - 2, sl, out, half, T)) return -1;
     size_t sr = (size_t)src[mid] | (size_t)src[mid + 1] << 8;
     return huff3_decode(src + mid + 2, n - mid - 2, sr, out + half, cnt - half, T);
+}
+
+/* ---- Huffman code lengths predicted, and Kraken's header for them ------------------------------------------------
+ *
+ * Kraken's code lengths are the optimal ones limited to 11 bits for the array's symbol counts on 80 per cent of the
+ * library's arrays: PACKAGE-MERGE, the symbols in order of count then value, a list's leaves before its packages on
+ * equal weight. Its header is then fixed by the lengths (all of the library's): up to 4 symbols the older sparse header
+ * (symbols in order, each length in as few bits as the longest needs), else the newer header with the fewest forced
+ * low bits (0 to 3) that make it shortest. A header made this way that is the very bytes of the stream is a hole. */
+
+typedef struct pmitem { uint64_t w; int16_t leaf; int16_t a; } pmitem;   /* a leaf (its symbol), or a package (a, a+1 below) */
+
+static void pm_count(pmitem *const *lv, int k, int i, uint8_t *len)
+{
+    if (lv[k][i].leaf >= 0) { len[lv[k][i].leaf]++; return; }
+    pm_count(lv, k - 1, lv[k][i].a, len);
+    pm_count(lv, k - 1, lv[k][i].a + 1, len);
+}
+
+/* lengths for counts cnt[256] (symbols of count 0 get none); -1 when fewer than 2 symbols */
+static int pm_lengths(const uint32_t *cnt, uint8_t *len)
+{
+    int sym[256], n = 0;
+    for (int x = 0; x < 256; ++x) if (cnt[x]) sym[n++] = x;
+    memset(len, 0, 256);
+    if (n < 2) return -1;
+    for (int i = 1; i < n; ++i) for (int j = i; j > 0 && cnt[sym[j]] < cnt[sym[j - 1]]; --j) { int t = sym[j]; sym[j] = sym[j - 1]; sym[j - 1] = t; }
+    pmitem buf[11][512], *lv[11];
+    int ln[11];
+    for (int i = 0; i < n; ++i) { buf[0][i].w = cnt[sym[i]]; buf[0][i].leaf = (int16_t)sym[i]; buf[0][i].a = -1; }
+    lv[0] = buf[0]; ln[0] = n;
+    for (int k = 1; k < 11; ++k) {
+        int np = ln[k - 1] / 2, a = 0, b = 0, m = 0;
+        lv[k] = buf[k];
+        while (a < n || b < np) {
+            uint64_t pw = b < np ? lv[k - 1][2 * b].w + lv[k - 1][2 * b + 1].w : 0;
+            if (a < n && (b >= np || buf[0][a].w <= pw)) buf[k][m++] = buf[0][a++];
+            else { buf[k][m].w = pw; buf[k][m].leaf = -1; buf[k][m].a = (int16_t)(2 * b); m++; b++; }
+        }
+        ln[k] = m;
+    }
+    for (int i = 0; i < 2 * n - 2 && i < ln[10]; ++i) pm_count(lv, 10, i, len);
+    return 0;
+}
+
+typedef struct hbits { unsigned char b[600]; size_t n; } hbits;   /* MSB-first */
+static void hb_put(hbits *h, uint32_t v, int nb) { for (int i = nb - 1; i >= 0; --i) { if (h->n < 8 * sizeof h->b) { if ((v >> i) & 1) h->b[h->n >> 3] |= (unsigned char)(0x80 >> (h->n & 7)); } h->n++; } }
+
+static void hdr_sparse(const uint8_t *len, hbits *h)
+{
+    int num = 0, mx = 0;
+    for (int x = 0; x < 256; ++x) if (len[x]) { num++; if (len[x] > mx) mx = len[x]; }
+    int clb = mx > 1 ? 32 - (int)clz32((uint32_t)(mx - 1)) : 0;
+    hb_put(h, 0, 2); hb_put(h, (uint32_t)num, 8); hb_put(h, (uint32_t)clb, 3);
+    for (int x = 0; x < 256; ++x) if (len[x]) { hb_put(h, (uint32_t)x, 8); hb_put(h, len[x] - 1u, clb); }
+}
+
+static void hdr_new(const uint8_t *len, int forced, hbits *h)
+{
+    int num = 0, rs[256], rn[256], nr = 0;
+    for (int x = 0; x < 256; ++x) {
+        if (!len[x]) continue;
+        num++;
+        if (nr && rs[nr - 1] + rn[nr - 1] == x) rn[nr - 1]++;
+        else { rs[nr] = x; rn[nr] = 1; nr++; }
+    }
+    int wv[600], nw = 0, fb[600];
+    uint32_t fv[600];
+    int P = 2 * (nr - 1) + (rs[0] > 0);
+    if (rs[0] > 0) { int v = 31 - (int)clz32((uint32_t)rs[0] + 1) - 1; wv[nw] = v; fv[nw] = (uint32_t)rs[0] + 1 - (1u << (v + 1)); fb[nw++] = v + 1; }
+    for (int i = 0; i + 1 < nr; ++i) {
+        int v = 31 - (int)clz32((uint32_t)rn[i]); wv[nw] = v; fv[nw] = (uint32_t)rn[i] - (1u << v); fb[nw++] = v;
+        int space = rs[i + 1] - rs[i] - rn[i];
+        v = 31 - (int)clz32((uint32_t)space + 1) - 1; wv[nw] = v; fv[nw] = (uint32_t)space + 1 - (1u << (v + 1)); fb[nw++] = v + 1;
+    }
+    hb_put(h, 1, 1); hb_put(h, 0, 1);
+    hb_put(h, (uint32_t)forced, 2); hb_put(h, (uint32_t)(num - 1), 8);
+    if (num != 256) {
+        int x = 257 - num; if (x > num) x = num; x *= 2;
+        int y = 32 - (int)clz32((uint32_t)(x - 1));
+        uint32_t z = (1u << y) - (uint32_t)x;
+        if ((uint32_t)P < z) hb_put(h, (uint32_t)P, y - 1); else hb_put(h, (uint32_t)P + z, y);
+    }
+    uint32_t cv[256];
+    int k = 0;
+    uint32_t run = 0x1e;
+    for (int x = 0; x < 256; ++x) {
+        if (!len[x]) continue;
+        int d = len[x] - (int)(run >> 2) - 1;
+        cv[k++] = d >= 0 ? (uint32_t)(2 * d) : (uint32_t)(-2 * d - 1);
+        run += (uint32_t)d;
+    }
+    for (int i = 0; i < num; ++i) { hb_put(h, 0, (int)(cv[i] >> forced)); hb_put(h, 1, 1); }
+    for (int i = 0; i < nw; ++i) { hb_put(h, 0, wv[i]); hb_put(h, 1, 1); }
+    for (int i = 0; i < num; ++i) hb_put(h, cv[i] & ((1u << forced) - 1), forced);
+    for (int i = 0; i < nw; ++i) hb_put(h, fv[i], fb[i]);
+}
+
+/* Kraken's header for lengths len (as it chooses): into h (bytes ceil(n / 8), zeros after); -1 when too long */
+static int hdr_make(const uint8_t *len, hbits *h)
+{
+    int num = 0;
+    for (int x = 0; x < 256; ++x) num += len[x] != 0;
+    memset(h, 0, sizeof *h);
+    if (num <= 4) hdr_sparse(len, h);
+    else {
+        size_t best = SIZE_MAX; int bf = 0;
+        for (int f = 0; f < 4; ++f) { hbits t; memset(&t, 0, sizeof t); hdr_new(len, f, &t); if (t.n < best) { best = t.n; bf = f; } }
+        hdr_new(len, bf, h);
+    }
+    return h->n <= 8 * sizeof h->b ? 0 : -1;
+}
+
+/* the lengths package-merge gives sym[0, n) as a header set and canonical codes; -1 when it gives none */
+static int hpredict(const unsigned char *sym, size_t n, uint8_t *len, hcode *hc)
+{
+    uint32_t cnt[256] = { 0 };
+    for (size_t i = 0; i < n; ++i) cnt[sym[i]]++;
+    if (pm_lengths(cnt, len)) return -1;
+    hset H;
+    memset(&H, 0, sizeof H);
+    for (int L = 1; L <= 11; ++L) for (int x = 0; x < 256; ++x) if (len[x] == L && hset_push(&H, x, L)) return -1;
+    return hset_codes(&H, hc);
 }
 
 /* ---- holes and pending fills ------------------------------------------------------------------------------------ */
@@ -480,6 +612,17 @@ static int pend_fill(octx *c)
         } else if (q->kind == P_RAW) {
             if (q->nsym != q->n) r = fail(c, "oodle: a raw hole does not match its symbols");
             else memcpy(c->s + q->at, q->sym, q->n);
+        } else if (q->kind == P_HUFFH) {
+            uint8_t len[256];
+            hcode hc;
+            hbits h;
+            if (hpredict(q->sym, q->nsym, len, &hc) || hdr_make(len, &h) || (h.n + 7) / 8 != q->hlen)
+                r = fail(c, "oodle: a predicted Huffman header is not made again at its size");
+            else {
+                memcpy(c->s + q->at, h.b, q->hlen);
+                long k = huff_payload_encode(q->htype, &hc, q->sym, q->nsym, c->s + q->at + q->hlen, q->n);
+                if (k != (long)q->n) r = fail(c, "oodle: a Huffman hole is not made again at its size");
+            }
         } else if (q->kind == P_HUFF) {
             long k = huff_payload_encode(q->htype, &q->hc, q->sym, q->nsym, c->s + q->at, q->n);
             if (k != (long)q->n) r = fail(c, "oodle: a Huffman hole is not made again at its size");
@@ -636,6 +779,15 @@ static long arr(octx *c, size_t at, size_t end, unsigned char *out, size_t cap, 
     *outn = dsz;
     switch (type) {
     case 2: case 4: {
+        if (c->mode == W_BUILD && c->hdrs && c->hi + 1 < c->nh && c->h[c->hi].at == p && c->h[c->hi].at + c->h[c->hi].n == c->h[c->hi + 1].at &&
+            c->h[c->hi + 1].at + c->h[c->hi + 1].n == pe) {
+            /* its header and its payload holes: both from its symbols */
+            pend *x = pend_add(c);
+            if (!x) return fail(c, "oodle: out of memory");
+            x->kind = P_HUFFH; x->sym = out; x->nsym = dsz; x->at = p; x->hlen = c->h[c->hi].n; x->n = c->h[c->hi + 1].n; x->htype = type >> 1;
+            c->hi += 2;
+            return (long)(hl + src_size);
+        }
         mbr b = { c->s + p, src_size, 0, 0 };
         hset H;
         memset(&H, 0, sizeof H);
@@ -672,7 +824,19 @@ static long arr(octx *c, size_t at, size_t end, unsigned char *out, size_t cap, 
         if (c->mode == W_MAKE && lit) {
             if (ensure_enc(c, pe - q + 64)) return fail(c, "oodle: out of memory");
             long k = huff_payload_encode(htype, &hc, out, dsz, c->enc, pe - q + 64);
-            if (k == (long)(pe - q) && memcmp(c->enc, c->s + q, pe - q) == 0) { if (hole_add(c, q, pe - q)) return -1; }
+            if (k == (long)(pe - q) && memcmp(c->enc, c->s + q, pe - q) == 0) {
+                if (c->hdrs) {
+                    /* the header too, when the predicted lengths and Kraken's writer give its very bytes */
+                    uint8_t plen[256];
+                    hcode phc;
+                    hbits h;
+                    int same = hpredict(out, dsz, plen, &phc) == 0 && hdr_make(plen, &h) == 0 && (h.n + 7) / 8 == q - p &&
+                               memcmp(h.b, c->s + p, q - p) == 0;
+                    for (int x = 0; same && x < 256; ++x) same = plen[x] == hc.len[x];
+                    if (same) { if (hole_add(c, p, q - p)) return -1; if (c->st) c->st->hdr_holes++; }
+                }
+                if (hole_add(c, q, pe - q)) return -1;
+            }
             else if (c->st && lit == 1) c->st->kept_lit++;
         }
         return (long)(hl + src_size);
@@ -895,15 +1059,22 @@ typedef struct km {
     int32_t *head, *prev;          /* positions by their 4 bytes (chains) */
     int32_t *head8, *prev8;        /* and by their 8 bytes (long matches far back) */
     size_t hp;
+    int c4, c8, d4, d8;            /* how deep the context's and the candidates' looks go along each chain (the layout's) */
 } km;
 
 static void kprob_init(kprob *P) { uint16_t *q = (uint16_t *)(void *)P; for (size_t i = 0; i < sizeof *P / 2; ++i) q[i] = 1024; }
 
-static km *km_new(size_t dn)
+/* the chains' depths of each layout (the context's look along the 4-byte and the 8-byte chain, then the candidates'):
+ * OOD/2 32 everywhere; OOD/3 2, 1, 4, 2 (measured on the library's streams: about twice OOD/2's speed, most of its
+ * size gain kept) */
+enum { KM3_C4 = 2, KM3_C8 = 1, KM3_D4 = 4, KM3_D8 = 2 };
+static km *km_new(size_t dn, int layout)
 {
     if (dn > KM_MAXN) return NULL;
     km *M = calloc(1, sizeof *M);
     if (!M) return NULL;
+    if (layout == 3) { M->c4 = KM3_C4; M->c8 = KM3_C8; M->d4 = KM3_D4; M->d8 = KM3_D8; }   /* (OOD/2 and OOD/4: full) */
+    else { M->c4 = M->c8 = M->d4 = M->d8 = KM_DEPTH; }
     M->head = malloc(sizeof(int32_t) << KM_HBITS);
     M->prev = malloc((dn ? dn : 1) * sizeof(int32_t));
     M->head8 = malloc(sizeof(int32_t) << KM_HBITS);
@@ -916,11 +1087,12 @@ static km *km_new(size_t dn)
 }
 static void km_free(km *M) { if (M) { free(M->head); free(M->prev); free(M->head8); free(M->prev8); free(M); } }
 
+static inline int km_le(void) { const uint16_t one = 1; unsigned char b; memcpy(&b, &one, 1); return b == 1; }
 static inline unsigned km_hash(const unsigned char *p) { return (uint32_t)((uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24) * 2654435761u >> (32 - KM_HBITS); }
 static inline unsigned km_hash8(const unsigned char *p)
 {
-    uint64_t v = 0;
-    for (int i = 7; i >= 0; --i) v = v << 8 | p[i];
+    uint64_t v = (uint64_t)p[0] | (uint64_t)p[1] << 8 | (uint64_t)p[2] << 16 | (uint64_t)p[3] << 24 | (uint64_t)p[4] << 32 |
+                 (uint64_t)p[5] << 40 | (uint64_t)p[6] << 48 | (uint64_t)p[7] << 56;
     return (unsigned)((v * 0x9E3779B97F4A7C15ull) >> (64 - KM_HBITS));
 }
 
@@ -928,6 +1100,22 @@ static inline unsigned km_hash8(const unsigned char *p)
  * same bytes: the next chunk's are not decoded yet when a record is made) */
 static void km_insert_to(km *M, const unsigned char *d, size_t lim, size_t q)
 {
+    /* (both hashes from one load while 8 bytes are there: the same values as km_hash and km_hash8) */
+    if (!M->c8 && !M->d8) {   /* (no 8-byte chain: the 4-byte one alone) */
+        for (; M->hp < q; M->hp++) {
+            if (M->hp + 4 <= lim) { unsigned h = km_hash(d + M->hp); M->prev[M->hp] = M->head[h]; M->head[h] = (int32_t)M->hp; }
+            else M->prev[M->hp] = -1;
+        }
+        return;
+    }
+    for (; M->hp < q && M->hp + 8 <= lim; M->hp++) {
+        uint64_t v;
+        memcpy(&v, d + M->hp, 8);
+        if (!km_le()) v = __builtin_bswap64(v);
+        unsigned h4 = (uint32_t)v * 2654435761u >> (32 - KM_HBITS), h8 = (unsigned)((v * 0x9E3779B97F4A7C15ull) >> (64 - KM_HBITS));
+        M->prev[M->hp] = M->head[h4]; M->head[h4] = (int32_t)M->hp;
+        M->prev8[M->hp] = M->head8[h8]; M->head8[h8] = (int32_t)M->hp;
+    }
     for (; M->hp < q; M->hp++) {
         if (M->hp + 4 <= lim) { unsigned h = km_hash(d + M->hp); M->prev[M->hp] = M->head[h]; M->head[h] = (int32_t)M->hp; }
         else M->prev[M->hp] = -1;
@@ -936,14 +1124,37 @@ static void km_insert_to(km *M, const unsigned char *d, size_t lim, size_t q)
     }
 }
 
+/* the length of the match at q from `from`, up to end: eight bytes at a time, the first differing byte found from
+ * their XOR */
 static inline size_t km_len(const unsigned char *d, size_t from, size_t q, size_t end)
 {
-    size_t k = 0;
-    while (q + k < end && d[from + k] == d[q + k]) k++;
+    size_t k = 0, lim = end - q;
+    while (k + 8 <= lim) {
+        uint64_t a, b;
+        memcpy(&a, d + from + k, 8); memcpy(&b, d + q + k, 8);
+        uint64_t x = a ^ b;
+        if (x) return k + (size_t)(km_le() ? __builtin_ctzll(x) : __builtin_clzll(x)) / 8;
+        k += 8;
+    }
+    while (k < lim && d[from + k] == d[q + k]) k++;
     return k;
 }
 
 typedef struct kcand { uint32_t dist, len; } kcand;
+
+static inline uint32_t km_rd32(const unsigned char *p) { uint32_t v; memcpy(&v, p, 4); return v; }
+static inline uint64_t km_rd64(const unsigned char *p) { uint64_t v; memcpy(&v, p, 8); return v; }
+
+/* a match's length at q from `from`, at most `cap` (and the chunk's end) */
+static inline size_t km_len_cap(const unsigned char *d, size_t from, size_t q, size_t end, size_t cap)
+{
+    return km_len(d, from, q, end - q < cap ? end : q + cap);
+}
+
+/* The context at q, quickly: the longest match the candidates give and the longest a recent distance gives, each only
+ * up to 16 (the contexts do not tell longer ones apart), as km_cands finds them (the same candidates, the same rules):
+ * a position with no match needs nothing more. */
+static void km_ctx(const struct km *M, const unsigned char *d, size_t q, size_t dend, const uint32_t R[3], size_t *best, size_t *rbest);
 
 /* the candidates at q (chunk end dend): their count; *best the longest, *brec whether a recent distance gives it */
 static int km_cands(const km *M, const unsigned char *d, size_t q, size_t dend, const uint32_t R[3], kcand *cl, size_t *best, size_t *rbest)
@@ -963,7 +1174,7 @@ static int km_cands(const km *M, const unsigned char *d, size_t q, size_t dend, 
     }
     if (q + 4 <= dend) {
         int32_t cand = M->head[km_hash(d + q)];
-        for (int dep = 0; cand >= 0 && dep < KM_DEPTH; ++dep, cand = M->prev[cand]) {
+        for (int dep = 0; cand >= 0 && dep < M->d4; ++dep, cand = M->prev[cand]) {
             uint32_t dist = (uint32_t)(q - (size_t)cand);
             int dup = 0;
             for (int j = 0; j < n; ++j) dup |= cl[j].dist == dist;
@@ -976,7 +1187,7 @@ static int km_cands(const km *M, const unsigned char *d, size_t q, size_t dend, 
     }
     if (q + 8 <= dend) {
         int32_t cand = M->head8[km_hash8(d + q)];
-        for (int dep = 0; cand >= 0 && dep < KM_DEPTH; ++dep, cand = M->prev8[cand]) {
+        for (int dep = 0; cand >= 0 && dep < M->d8; ++dep, cand = M->prev8[cand]) {
             uint32_t dist = (uint32_t)(q - (size_t)cand);
             int dup = 0;
             for (int j = 0; j < n; ++j) dup |= cl[j].dist == dist;
@@ -988,6 +1199,40 @@ static int km_cands(const km *M, const unsigned char *d, size_t q, size_t dend, 
         }
     }
     return n;
+}
+
+static void km_ctx(const km *M, const unsigned char *d, size_t q, size_t dend, const uint32_t R[3], size_t *best, size_t *rbest)
+{
+    size_t b = 0, rb = 0;
+    for (int k = 0; k < 3; ++k) {
+        uint32_t dist = R[k];
+        if (dist > q || q + 2 > dend || d[q - dist] != d[q] || d[q + 1 - dist] != d[q + 1]) continue;
+        size_t L = km_len_cap(d, q - dist, q, dend, 16);
+        if (L > rb) rb = L;
+    }
+    if (q + 4 <= dend) {
+        uint32_t w = km_rd32(d + q);
+        int32_t cand = M->head[km_hash(d + q)];
+        for (int dep = 0; cand >= 0 && dep < M->c4; ++dep, cand = M->prev[cand]) {
+            if (km_rd32(d + cand) != w) continue;
+            uint32_t dist = (uint32_t)(q - (size_t)cand);
+            if (dist == R[0] || dist == R[1] || dist == R[2]) continue;   /* (a recent distance: counted there) */
+            size_t L = km_len_cap(d, (size_t)cand, q, dend, 16);
+            if (L > b) { b = L; if (b >= 16) break; }
+        }
+    }
+    if (b < 16 && q + 8 <= dend) {
+        uint64_t w = km_rd64(d + q);
+        int32_t cand = M->head8[km_hash8(d + q)];
+        for (int dep = 0; cand >= 0 && dep < M->c8; ++dep, cand = M->prev8[cand]) {
+            if (km_rd64(d + cand) != w) continue;
+            uint32_t dist = (uint32_t)(q - (size_t)cand);
+            if (dist == R[0] || dist == R[1] || dist == R[2]) continue;
+            size_t L = km_len_cap(d, (size_t)cand, q, dend, 16);
+            if (L > b) { b = L; if (b >= 16) break; }
+        }
+    }
+    *best = b; *rbest = rb;
 }
 
 typedef struct kcmd { uint32_t ll, ml, dist; uint8_t idx; } kcmd;
@@ -1004,7 +1249,7 @@ static int km_run(km *M, const unsigned char *d, size_t from, size_t dend, rcenc
     while (q < dend) {
         km_insert_to(M, d, dend, q);
         size_t best, rbest;
-        int nc = km_cands(M, d, q, dend, R, cl, &best, &rbest);
+        km_ctx(M, d, q, dend, R, &best, &rbest);
         static const uint8_t BK[17] = { 0, 0, 1, 2, 3, 4, 4, 5, 5, 6, 6, 6, 6, 7, 7, 7, 7 };
         int b = BK[best > 16 ? 16 : best], rb = BK[rbest > 16 ? 16 : rbest], lb = ll == 0 ? 0 : ll < 3 ? 1 : 2;
         uint16_t *pm = &P->m[(b * 8 + rb) * 3 + lb];
@@ -1012,6 +1257,8 @@ static int km_run(km *M, const unsigned char *d, size_t from, size_t dend, rcenc
         if (E) { ism = q == mstart; rce_bit(E, pm, ism); }
         else ism = rcd_bit(D, pm);
         if (!ism) { q++; ll++; continue; }
+        size_t b2, rb2;
+        int nc = km_cands(M, d, q, dend, R, cl, &b2, &rb2);
         /* the distance: a prefix maximum (from the longest), another candidate, or whole */
         int pmi[2 * KM_DEPTH + 4], npm = 0;
         uint32_t mx = 0;
@@ -1205,7 +1452,7 @@ static int kraken_chunk(octx *c, kbuf *K, size_t at, size_t end, size_t dpos, si
     if (c->mode == W_BUILD && c->bi < c->nb && c->b[c->bi].ord == ord) {
         /* the parse from the model's body, then its arrays and raw bits from it */
         struct kbody *bd = &c->b[c->bi++];
-        if (!c->M && !(c->M = km_new(c->dn))) return fail(c, "oodle: no parse model for this stream (out of memory, or over %zu bytes)", (size_t)KM_MAXN);
+        if (!c->M && !(c->M = km_new(c->dn, c->layout))) return fail(c, "oodle: no parse model for this stream (out of memory, or over %zu bytes)", (size_t)KM_MAXN);
         if (c->cmcap < dcount) { struct kcmd *q = realloc(c->cm, dcount * sizeof *q); if (!q) return fail(c, "oodle: out of memory"); c->cm = q; c->cmcap = dcount; }
         rcdec D;
         size_t ncm = 0, no2, nl2;
@@ -1515,8 +1762,10 @@ static int rec_make(const unsigned char *src, size_t n, const unsigned char *dec
     unsigned char *d = malloc(dn ? dn : 1);
     if (!d) return fail(&c, "oodle: out of memory");
     c.mode = W_MAKE; c.s = (unsigned char *)(uintptr_t)src; c.n = n; c.d = d; c.dn = dn; c.st = st; c.err = err; c.errlen = errlen;
-    if (layout == 2 && model) {
-        c.M = km_new(dn);
+    c.layout = layout;
+    c.hdrs = layout >= 3;
+    if (layout >= 2 && layout <= 4 && model) {
+        c.M = km_new(dn, layout);
         c.k2 = malloc(14 * (size_t)CHUNK);
         c.model = c.M && c.k2;
     }
@@ -1533,7 +1782,7 @@ static int rec_make(const unsigned char *src, size_t n, const unsigned char *dec
         if (!out) r = fail(&c, "oodle: out of memory");
         else {
             size_t k = 0;
-            memcpy(out, layout == 2 ? RMAGIC2 : RMAGIC, 8); k = 8;
+            memcpy(out, RMAGICS[layout], 8); k = 8;
             k += put_varint(out + k, n);
             k += put_varint(out + k, dn);
             k += put_varint(out + k, c.nh);
@@ -1543,7 +1792,7 @@ static int rec_make(const unsigned char *src, size_t n, const unsigned char *dec
                 k += put_varint(out + k, c.h[i].n);
                 prev = c.h[i].at + c.h[i].n;
             }
-            if (layout == 2) {
+            if (layout >= 2) {
                 k += put_varint(out + k, c.nb);
                 size_t po = 0;
                 for (size_t i = 0; i < c.nb; ++i) { k += put_varint(out + k, c.b[i].ord - po); k += put_varint(out + k, c.b[i].n); po = c.b[i].ord + 1; }
@@ -1596,12 +1845,34 @@ int ood_record2(const unsigned char *src, size_t n, const unsigned char *dec, si
     return rec_make(src, n, dec, dn, 2, 0, rec, recn, st, err, errlen);
 }
 
+/* layouts 3 and 4: the model (shallow, full) and the predicted headers; a model record that does not check is
+ * made again without bodies */
+static int rec_layout(int layout, const unsigned char *src, size_t n, const unsigned char *dec, size_t dn, unsigned char **rec, size_t *recn,
+                      ood_stats *st, char *err, size_t errlen)
+{
+    ood_stats s1;
+    memset(&s1, 0, sizeof s1);
+    if (rec_make(src, n, dec, dn, layout, 1, rec, recn, &s1, err, errlen) == 0) {
+        if (st) { st->holes += s1.holes; st->hole_bytes += s1.hole_bytes; st->model_chunks += s1.model_chunks; st->body_bytes += s1.body_bytes; st->hdr_holes += s1.hdr_holes; }
+        return 0;
+    }
+    return rec_make(src, n, dec, dn, layout, 0, rec, recn, st, err, errlen);
+}
+
+int ood_record3(const unsigned char *src, size_t n, const unsigned char *dec, size_t dn, unsigned char **rec, size_t *recn,
+                ood_stats *st, char *err, size_t errlen) { return rec_layout(3, src, n, dec, dn, rec, recn, st, err, errlen); }
+int ood_record4(const unsigned char *src, size_t n, const unsigned char *dec, size_t dn, unsigned char **rec, size_t *recn,
+                ood_stats *st, char *err, size_t errlen) { return rec_layout(4, src, n, dec, dn, rec, recn, st, err, errlen); }
+
+
 /* a record's header: its sizes, layout, holes' count and where they begin */
 static int parse_rec(const unsigned char *rec, size_t recn, uint64_t *n, uint64_t *dn, uint64_t *nh, size_t *hp, int *layout)
 {
     if (!rec || recn < 8) return -1;
     if (!memcmp(rec, RMAGIC, 8)) *layout = 1;
     else if (!memcmp(rec, RMAGIC2, 8)) *layout = 2;
+    else if (!memcmp(rec, RMAGIC3, 8)) *layout = 3;
+    else if (!memcmp(rec, RMAGIC4, 8)) *layout = 4;
     else return -1;
     size_t i = 8;
     if (get_varint(rec, recn, &i, n) || get_varint(rec, recn, &i, dn) || get_varint(rec, recn, &i, nh)) return -1;
@@ -1628,7 +1899,9 @@ int ood_build(const unsigned char *rec, size_t recn, const unsigned char *dec, s
     uint64_t n, rdn, nh;
     size_t i;
     int layout;
-    if (parse_rec(rec, recn, &n, &rdn, &nh, &i, &layout)) return fail(&c, "oodle: not an OOD/1 or OOD/2 record");
+    if (parse_rec(rec, recn, &n, &rdn, &nh, &i, &layout)) return fail(&c, "oodle: not an OOD/1 to OOD/4 record");
+    c.layout = layout;
+    c.hdrs = layout >= 3;
     if (rdn != dn) return fail(&c, "oodle: the record is for %llu decoded bytes, not %zu", (unsigned long long)rdn, dn);
     if (n > cap) return fail(&c, "oodle: no room for the stream");
     c.h = malloc((nh ? nh : 1) * sizeof *c.h);
@@ -1644,7 +1917,7 @@ int ood_build(const unsigned char *rec, size_t recn, const unsigned char *dec, s
         prev = prev + gap + len;
     }
     uint64_t total_b = 0;
-    if (layout == 2) {
+    if (layout >= 2) {
         uint64_t nbd;
         if (get_varint(rec, recn, &i, &nbd) || nbd > recn) { ctx_free(&c); return fail(&c, "oodle: the record's bodies do not read"); }
         c.b = calloc(nbd ? (size_t)nbd : 1, sizeof *c.b);

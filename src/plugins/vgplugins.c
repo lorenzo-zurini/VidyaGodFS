@@ -301,6 +301,10 @@ extern const vg_plugin vg_plugin_deaz;
 extern const vg_plugin vg_plugin_nwn2tex;
 extern const vg_plugin vg_plugin_j2samp;
 /* (end arc-classic-b) */
+/* arc-oodle-c */
+extern const vg_plugin vg_plugin_uepak5;
+extern const vg_plugin vg_plugin_uepak6;
+/* (end arc-oodle-c) */
 /* (end archives-1221) */
 const vg_plugin *const vg_plugins[] = {
     &vg_plugin_afs,
@@ -595,6 +599,10 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_nwn2tex,
     &vg_plugin_j2samp,
     /* (end arc-classic-b) */
+    /* arc-oodle-c */
+    &vg_plugin_uepak5,
+    &vg_plugin_uepak6,
+    /* (end arc-oodle-c) */
     /* (end archives-1221) */
     NULL
 };
