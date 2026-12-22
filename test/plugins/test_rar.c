@@ -40,6 +40,8 @@ static void check_listing(const char *label, const unsigned char *a, size_t n, i
         if (!ok) fprintf(stderr, "  %s: %s\n", label, paths[i]);
     }
     fprintf(stderr, "  %s: %zu bytes, %d files, record %zu\n", label, n, files, r.n);
+    /* (a coded archive's units are made again, not kept: its record is smaller than it) */
+    if (P != P1 && !strstr(label, "kept") && !strstr(label, "stored")) CHECK(r.n < n);
     ps_free_listing(&L);
     ps_hostile_record(P, &c, &r, n, r.n, 100);
     free(c.p); free(r.p);
@@ -207,7 +209,7 @@ static void case_refused(void)
     b = (ptest_buf){ 0 };
     r4_marker(&b); r4_main(&b, 0);
     r4_file(&b, "x.bin", NULL, 0, 0x30, 0, d, 1000, 1000, 0);
-    b.p[7 + 13 + 9] ^= 1;   /* the file header's bytes, under its CRC */
+    b.p[7 + 13 + 7 + 13] ^= 1;   /* the file header's time, under its CRC (nothing else reads it) */
     r4_end(&b, 0);
     refused("RAR4 file header with a wrong CRC", b.p, b.n);
     free(b.p);
@@ -393,7 +395,7 @@ static void case_v2_ppm(void)
     w_tables(&w);   /* (byte aligned after the PPM block) */
     w_mix(&w, 20000, 41);
     /* new tables: a PPM block that goes on with the model (no 0x20), the escape character kept */
-    w_bits(&w, 256, 9); w_bits(&w, 1, 1); w_align(&w);
+    w_sym(&w, 256); w_bits(&w, 1, 1); w_align(&w);
     ptest_buf pb2 = { 0 };
     b_u8(&pb2, 0x80);
     CHECK(r3ppm_enc_start(m, 0x80, 0, ppm_putc, &pb2) == 0);
@@ -429,8 +431,9 @@ static void case_v2_kept_unit(void)
     r3w w = { 0 };
     w_tables(&w);
     w_mix(&w, 5000, 51);
-    w_bits(&w, 0x7fff, 15);   /* 15 one bits: past every 9-bit code, read as symbol 0 (a literal 0) */
-    w_out(&w, 0);
+    w_bits(&w, 0x7fff, 15);   /* 15 one bits: past every code (the main table is not complete), read as the first
+                                 symbol of the shortest codes ('a', 7 bits) */
+    w_out(&w, 'a');
     w_mix(&w, 5000, 52);
     w_eof(&w, 0);
     w_end(&w);
@@ -556,6 +559,7 @@ static void case_v3_smaller(void)
     const char *words[] = { "alpha ", "beta ", "gamma ", "delta ", "epsilon ", "zeta ", "eta ", "theta " };
     uint32_t x = 5;
     for (int i = 0; i < 2000; ++i) { x = x * 1103515245u + 12345u; const char *t = words[(x >> 16) % 8]; for (const char *q = t; *q; ++q) w_lit(&w, (unsigned char)*q); }
+    w.use_rep16 = 1;   /* (low distance repeats: the choice bit is read only where both codings were open) */
     for (int i = 0; i < 20000; ++i) {
         x = x * 1103515245u + 12345u;
         size_t at = 200 + (x >> 8) % (w.on - 300);

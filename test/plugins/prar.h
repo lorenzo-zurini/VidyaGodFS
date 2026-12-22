@@ -228,6 +228,7 @@ typedef struct r3w {
     unsigned char *out; size_t on, ocap;          /* what the stream decodes to */
     uint32_t olddist[4], lastlen, lastdist, prevlow, lowrep;
     int use_rep16;                               /* send low distance symbol 16 when it fits */
+    uint8_t mlen[299]; uint16_t mcode[299];       /* the main table's code lengths and canonical codes */
 } r3w;
 
 static const uint8_t W_LBITS[28] = { 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5 };
@@ -250,21 +251,28 @@ static inline void w_out(r3w *w, unsigned char c)
     w->out[w->on++] = c;
 }
 
-/* the fixed tables (lens of main symbols: 9; mainlen 0 for some literals with `holes`) */
+/* the tables: main symbols 9 bits but 'a'-'p' 7 and 200-255 10 (canonical codes: shorter first, by symbol within a
+ * length), distances 6, low distances and lengths 5 */
 static inline void w_tables(r3w *w)
 {
     w_align(w);
     w_bits(w, 0, 1);          /* LZ */
     w_bits(w, 0, 1);          /* the old table is not kept: deltas from zeros */
     for (int i = 0; i < 20; ++i) w_bits(w, 5, 4);   /* bit lengths: every one 5 (codes 0..19) */
+    for (int i = 0; i < 299; ++i) w->mlen[i] = (uint8_t)(i >= 'a' && i <= 'p' ? 7 : i >= 200 && i <= 255 ? 10 : 9);
+    unsigned cnt[16] = { 0 }, next[16], c = 0;
+    for (int i = 0; i < 299; ++i) cnt[w->mlen[i]]++;
+    for (unsigned l = 1; l < 16; ++l) { next[l] = c; c = (c + cnt[l]) << 1; }
+    for (int i = 0; i < 299; ++i) w->mcode[i] = (uint16_t)next[w->mlen[i]]++;
     for (int i = 0; i < 404; ++i) {
-        unsigned l = i < 299 ? 9 : i < 359 ? 6 : 5;
+        unsigned l = i < 299 ? w->mlen[i] : i < 359 ? 6 : 5;
         w_bits(w, l, 5);
     }
     w->prevlow = w->lowrep = 0;
 }
+static inline void w_sym(r3w *w, unsigned sym) { w_bits(w, w->mcode[sym], w->mlen[sym]); }
 
-static inline void w_lit(r3w *w, unsigned char c) { w_bits(w, c, 9); w_out(w, c); }
+static inline void w_lit(r3w *w, unsigned char c) { w_sym(w, c); w_out(w, c); }
 static inline void w_copy(r3w *w, uint32_t len, uint32_t dist) { for (uint32_t i = 0; i < len; ++i) w_out(w, w->out[w->on - dist]); }
 static inline void w_push(r3w *w, uint32_t dist) { w->olddist[3] = w->olddist[2]; w->olddist[2] = w->olddist[1]; w->olddist[1] = w->olddist[0]; w->olddist[0] = dist; }
 
@@ -274,7 +282,7 @@ static inline void w_match(r3w *w, uint32_t len, uint32_t dist)
     if (len == 2 && dist <= 256) {
         int k = 7;
         while (W_SBASE[k] > dist - 1) --k;
-        w_bits(w, 263 + (unsigned)k, 9);
+        w_sym(w, 263 + (unsigned)k);
         w_bits(w, dist - 1 - W_SBASE[k], W_SBITS[k]);
     } else {
         /* the distance slot (and, while low distances repeat, the distance moved to the repeated low bits) */
@@ -290,7 +298,7 @@ static inline void w_match(r3w *w, uint32_t len, uint32_t dist)
         uint32_t l = len - adj;
         int k = 27;
         while (W_LBASE[k] + 3u > l) --k;
-        w_bits(w, 271 + (unsigned)k, 9);
+        w_sym(w, 271 + (unsigned)k);
         w_bits(w, l - 3 - W_LBASE[k], W_LBITS[k]);
         w_bits(w, (unsigned)slot, 6);
         if (bits) {
@@ -313,7 +321,7 @@ static inline void w_rep(r3w *w, unsigned k, uint32_t len)
     uint32_t dist = w->olddist[k];
     for (unsigned i = k; i > 0; --i) w->olddist[i] = w->olddist[i - 1];
     w->olddist[0] = dist;
-    w_bits(w, 259 + k, 9);
+    w_sym(w, 259 + k);
     int s = 27;
     while (W_LBASE[s] + 2u > len) --s;
     w_bits(w, (unsigned)s, 5);
@@ -321,9 +329,9 @@ static inline void w_rep(r3w *w, unsigned k, uint32_t len)
     w->lastlen = len; w->lastdist = dist;
     w_copy(w, len, dist);
 }
-static inline void w_again(r3w *w) { w_bits(w, 258, 9); w_copy(w, w->lastlen, w->lastdist); }
-static inline void w_newtables(r3w *w) { w_bits(w, 256, 9); w_bits(w, 1, 1); w_tables(w); }
-static inline void w_eof(r3w *w, int newtables) { w_bits(w, 256, 9); w_bits(w, 0, 1); w_bits(w, newtables ? 1 : 0, 1); }
+static inline void w_again(r3w *w) { w_sym(w, 258); w_copy(w, w->lastlen, w->lastdist); }
+static inline void w_newtables(r3w *w) { w_sym(w, 256); w_bits(w, 1, 1); w_tables(w); }
+static inline void w_eof(r3w *w, int newtables) { w_sym(w, 256); w_bits(w, 0, 1); w_bits(w, newtables ? 1 : 0, 1); }
 
 /* a mix of every token over text-like bytes, n bytes of output more */
 static inline void w_mix(r3w *w, size_t n, unsigned seed)
