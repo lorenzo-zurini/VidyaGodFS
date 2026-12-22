@@ -13,7 +13,7 @@
  * Cup's banks.dat (a bank at 0 ending off a 128-byte boundary, a stream table of two SCHl streams on the next boundary,
  * a second bank, then bytes that are neither): every sound by "<bank offset>/<slot>.snd", every stream by
  * "<table offset>/<n>.asf" from its SCHl to its SCEl's end; the walk ends at the bytes that are neither. Refused: no bank
- * at 0, a stream whose blocks break, a stream running into the next, a damaged bank after the first. A table whose offsets
+ * at 0, a stream whose blocks break, a stream running over the next one's start, a damaged bank after the first. A table whose offsets
  * are not on 128-byte boundaries is no table (the walk ends there). Random damage: refused or listed, never a crash. */
 #include "ptest.h"
 
@@ -150,6 +150,8 @@ static void test_v2(void)
     CHECK(recog2(Q, n) == 0 && list2(Q, n, &L, err, sizeof err) == VG_ERR && strstr(err, "stream 0"));
     n = make2(); memcpy(Q + 2048 + 128 + 16, "SCHl", 4);
     CHECK(recog2(Q, n) == 0 && list2(Q, n, &L, err, sizeof err) == VG_ERR && strstr(err, "stream 0"));   /* (a second header block) */
+    n = make2(); w32(Q + 2048 + 156 + 4, 300); memcpy(Q + 2048 + 456, "SCEl", 4); w32(Q + 2048 + 460, 8);   /* (stream 0 runs over stream 1's start) */
+    CHECK(recog2(Q, n) == 0 && list2(Q, n, &L, err, sizeof err) == VG_ERR && strstr(err, "stream 0 does not run"));
     n = make2(); Q[2560 + 80] = 'Q';
     CHECK(recog2(Q, n) == 0 && list2(Q, n, &L, err, sizeof err) == VG_ERR && strstr(err, "PT patch"));
     n = make2(); Q[0] = 'b';
