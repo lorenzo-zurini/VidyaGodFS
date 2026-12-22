@@ -14,7 +14,9 @@
  * Recognised, since there is no magic: a count of 1 to 65536, every size at least 1, their sum at most 64 MiB, the head
  * within the file, a sum the stream can decode to (at most 8 times the stream's bytes), and a literal as the stream's
  * first token (a TIM's first byte: a match there could only copy the window's zeros). A weak signature (one of 20,000
- * system files passed it before the last rule): the converter keeps it to .cmp files.
+ * system files passed it before the last rule): the converter keeps it to .cmp files. Recognise also wants the first
+ * image to begin as a TIM (10 00 00 00, a type of 0-3 or 8-9; arc-classic-b, 12-22: SimCity 4 records and UE5 shader
+ * chunks passed the rest); list and decode are unchanged, so the version stays.
  */
 #include "nelzss.h"
 #include "segrec.h"
@@ -99,7 +101,15 @@ static int wc_recognise(const vg_reader *c)
 {
     uint32_t n;
     uint64_t sum;
-    return wc_head(c, &n, NULL, &sum);
+    if (!wc_head(c, &n, NULL, &sum)) return 0;
+    /* (arc-classic-b) the first image must begin as a PlayStation TIM: 10 00 00 00 and a type of 0-3 or 8-9 with zeros
+     * after it; without this, SimCity 4 records and UE5 shader chunks passed the head's checks */
+    const uint64_t at = 4 + 4 * (uint64_t)n;
+    unsigned char s[64], d[8];
+    const size_t k = c->size - at < sizeof s ? (size_t)(c->size - at) : sizeof s;
+    size_t used;
+    if (sr_rd(c, at, s, k) != VG_OK || nelz_decode(WC_BITS, s, k, d, 8, &used) != 8) return 0;
+    return d[0] == 0x10 && !d[1] && !d[2] && !d[3] && (d[4] <= 3 || d[4] == 8 || d[4] == 9) && !d[5] && !d[6] && !d[7];
 }
 
 static int wc_list(const vg_reader *c, vg_member_fn fn, void *user, char *err, size_t errlen)

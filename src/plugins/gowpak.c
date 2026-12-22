@@ -18,8 +18,9 @@
  * MEMBERS: every entry of this PAK, named by its name as one path part (arcnames.h, VGARC_FLAT); the copies of one name,
  * in index order, get "~2", "~3", … A file of no bytes is an empty member.
  *
- * Recognised (the PAK alone; the converter offers it only files named PART<n>.PAK): a whole number of sectors, at least
- * one. A listing needs the index: refused unless exactly one PAK number's entries end at the container's size (rounded
+ * Recognised: never by its bytes alone (arc-classic-b, 12-22: a whole number of sectors took other files); the converter
+ * offers it only files named PART<n>.PAK, with the index. A listing wants a whole number of sectors, at least one, and the
+ * index: refused unless exactly one PAK number's entries end at the container's size (rounded
  * up to a sector) and every one of them lies inside it.
  */
 #include "arcnames.h"
@@ -45,9 +46,17 @@ static void seterr(char *err, size_t errlen, const char *fmt, ...)
 
 static uint32_t rd32(const unsigned char *p) { return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24; }
 
-static int gowpak_recognise(const vg_reader *c)
+static int whole_sectors(const vg_reader *c)
 {
     return c->size >= SECTOR && c->size % SECTOR == 0;
+}
+
+/* (arc-classic-b, 12-22) never by its bytes alone: a whole number of sectors is no signature (the members census found
+ * it taking NWN2 packets and other sector-sized files); the converter names PART<n>.PAK with its GODOFWAR.TOC */
+static int gowpak_recognise(const vg_reader *c)
+{
+    (void)c;
+    return 0;
 }
 
 /* the number of entries before the end (an entry whose name begins with a NUL, or the index's end) */
@@ -61,7 +70,7 @@ static size_t entries(const unsigned char *t, size_t tn)
 static int gowpak_list(const vg_reader *c, const vg_reader *sides, vg_member_fn fn, void *user, char *err, size_t errlen)
 {
     const vg_reader *t = &sides[0];
-    if (!gowpak_recognise(c)) { seterr(err, errlen, "gowpak: not a PAK (a whole number of 2048-byte sectors)"); return VG_ERR; }
+    if (!whole_sectors(c)) { seterr(err, errlen, "gowpak: not a PAK (a whole number of 2048-byte sectors)"); return VG_ERR; }
     if (t->size < ENTRY || t->size > TOC_MAX) { seterr(err, errlen, "gowpak: the index is not GODOFWAR.TOC (%llu bytes)", (unsigned long long)t->size); return VG_ERR; }
     unsigned char *toc = malloc((size_t)t->size);
     vgarc_entry *e = NULL;

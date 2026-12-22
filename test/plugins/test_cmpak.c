@@ -69,7 +69,7 @@ static void case_pak(void)
         b_u32(&x, 9 * 20 + 1); b_u32(&x, 20); b_zeros(&x, 20);
         CHECK(ps_recognise(P, x.p, x.n) == 0);
         x.p[0] = 9 * 20;
-        CHECK(ps_recognise(P, x.p, x.n) == 1);
+        CHECK(ps_recognise(P, x.p, x.n) == 0);   /* (arc-classic-b: 28 bytes, and a first token not a literal: no longer) */
         x.p[0] = 15;   /* (fewer than 8/9 of the stream less 2: no LZSS.C stream of 20 bytes decodes to so few) */
         CHECK(ps_recognise(P, x.p, x.n) == 0);
         free(x.p);

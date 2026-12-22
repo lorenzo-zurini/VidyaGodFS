@@ -2,7 +2,7 @@
  * made here (a name of 12 characters with no NUL, three copies of one file in one PAK, a file of no bytes, the US disc's
  * 12 zero bytes at the end) lists each PAK's own files at their sectors, the copies "~2" and "~3"; an index none of whose
  * PAKs ends at the container's size, an entry past the end, a PAK number other than 0 and 1, and an index that is not
- * one are refused; a container that is not whole sectors is not recognised; damaged indexes never crash.
+ * one are refused; a container is never recognised by its bytes alone, one that is not whole sectors is refused; damaged indexes never crash.
  *
  * Extra arguments are real pairs "PART2.PAK:GODOFWAR.TOC" (read only).
  */
@@ -47,7 +47,7 @@ static void case_paks(void)
 {
     ptest_buf t = toc();
     unsigned char *p1 = ps_bytes(11 * 2048, 1), *p2 = ps_bytes(7 * 2048, 2);
-    CHECK(ps_recognise(P, p1, 11 * 2048) == 1);
+    CHECK(ps_recognise(P, p1, 11 * 2048) == 0);   /* (never by its bytes alone) */
     CHECK(ps_recognise(P, p1, 11 * 2048 - 1) == 0);
     CHECK(ps_recognise(P, p1, 0) == 0);
     listing L;

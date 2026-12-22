@@ -160,6 +160,7 @@ static void case_lookalike(void)
         { "none stored, compressed", 1, 40, no_stored, 1, 0 },
         { "in the header", 0, 40, in_header, 1, 0 }, { "past the directory", 0, 40, past_dir, 1, 0 },
         { "a Unity name list", 1, 100, unity, 1, 0 },
+        { "no files", 0, 40, good, 0, 0 },
         { "two good files", 0, 40, good, 2, 1 }, { "a later file bad", 0, 40, later_bad, 2, 1 }, { "an empty first file", 0, 40, empty_first, 2, 1 },
     };
     for (size_t i = 0; i < sizeof C / sizeof C[0]; ++i)
@@ -171,7 +172,7 @@ static void case_lookalike(void)
             /* what list does is unchanged: a look-alike and a later bad file are refused, the good ones listed */
             P = Q[q];
             int lr = do_list(a.p, a.n, &l, err);
-            CHECK((lr == VG_OK) == (C[i].want && C[i].e != later_bad));
+            CHECK((lr == VG_OK) == ((C[i].want && C[i].e != later_bad) || C[i].n == 0));
             if (lr == VG_OK) free_listing(&l);
             free(a.p);
         }
