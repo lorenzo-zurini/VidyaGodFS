@@ -4,7 +4,8 @@
  * unit), and what it must refuse (bytes after the stream, a wrong Adler-32, no stream within 4096 bytes); IESAV's entries
  * (and a stated size that the stream does not make, entries that do not reach the end); H3LOD's stored and zlib files out
  * of offset order after a gap (and overlapping files, a stated size not made, a file inside the directory). Hostile
- * containers and records (ppc.h). Then real files given on the command line, each to the plugin that recognises it. */
+ * containers and records (ppc.h). SOVL (arc-small3): a program, four resources (x86, x64, any processor and another key;
+ * a stored-block stream the zlib family does not make), gaps, and what it refuses. Then real files given on the command line, each to the plugin that recognises it. */
 #include <zlib.h>
 
 #include "ppc.h"
@@ -263,6 +264,105 @@ static void case_lod(void)
     free(s.p);
 }
 
+/* ---- SOVL (arc-small3) ---- */
+
+typedef struct sres { const char *name; uint32_t key; const unsigned char *d; size_t n; int level; } sres;   /* level -1: stored blocks */
+
+/* a program (stub bytes), then the resources' streams (gap bytes after each), the directory, the trailer. bad: 1 the
+ * second stream moved back 4 bytes (overlapping), 2 the trailer's version 2, 3 a leaf's first word 2, 4 the directory's
+ * decoded size one more than it is, 5 a name with a NUL */
+static ptest_buf make_sovl(const sres *r, int nr, size_t stub, size_t gap, int bad)
+{
+    ptest_buf a = { 0 }, ov = { 0 }, dir = { 0 };
+    wbytes(&a, "MZ", 2);
+    for (size_t i = 2; i < stub; ++i) w8(&a, (unsigned)(i * 7));
+    uint32_t at[16], cs[16];
+    for (int i = 0; i < nr; ++i) {
+        at[i] = (uint32_t)ov.n;
+        if (r[i].level < 0) stored_zlib(&ov, r[i].d, r[i].n);
+        else deflate_to(&ov, r[i].d, r[i].n, r[i].level, 1);
+        cs[i] = (uint32_t)(ov.n - at[i]);
+        for (size_t k = 0; k < gap; ++k) w8(&ov, 0xA5);
+    }
+    if (bad == 1 && nr > 1) at[1] -= 4;
+    /* the directory: one name per resource (a real one groups keys under a name: two here share "Drv") */
+    const uint32_t n = (uint32_t)nr, names_at = 4 + 8 * n, nodes_at = names_at + 64 * n, leaves_at = nodes_at + 12 * n;
+    w32(&dir, n);
+    for (uint32_t i = 0; i < n; ++i) { w32(&dir, names_at + 64 * i); w32(&dir, nodes_at + 12 * i); }
+    for (uint32_t i = 0; i < n; ++i) {
+        size_t l = strlen(r[i].name);
+        w16(&dir, (unsigned)l);
+        for (size_t k = 0; k < l; ++k) w16(&dir, bad == 5 && k == 1 ? 0 : (unsigned char)r[i].name[k]);
+        for (size_t k = 2 + 2 * l; k < 64; ++k) w8(&dir, 0);
+    }
+    for (uint32_t i = 0; i < n; ++i) { w32(&dir, 1); w32(&dir, r[i].key); w32(&dir, leaves_at + 20 * i); }
+    for (uint32_t i = 0; i < n; ++i) { w32(&dir, bad == 3 && i == 0 ? 2 : 1); w32(&dir, 0x7FFFFFFF); w32(&dir, at[i]); w32(&dir, (uint32_t)r[i].n); w32(&dir, cs[i]); }
+    const size_t dstart = ov.n;
+    deflate_to(&ov, dir.p, dir.n, 9, 1);
+    const uint32_t dcs = (uint32_t)(ov.n - dstart);
+    w32(&ov, (uint32_t)ov.n + 20); w32(&ov, dcs); w32(&ov, (uint32_t)dir.n + (bad == 4)); w32(&ov, bad == 2 ? 2 : 1); wbytes(&ov, "SOVL", 4);
+    wbytes(&a, ov.p, ov.n);
+    free(ov.p); free(dir.p);
+    return a;
+}
+
+static void case_sovl(void)
+{
+    P = vg_plugin_find("SOVL", 1);
+    CHECK(P && !P->nsides && P->decode);
+    sres r[] = {
+        { "KernelCode", 0, TEXT, 60000, 9 },
+        { "KernelCode", 9, TEXT + 500, 50000, 6 },
+        { "Strings.msg", 0x7FFFFFFF, RAND, 3000, -1 },
+        { "Drv\xc3\xa9", 5, TEXT + 9, 7000, 1 },   /* (an é: UTF-16 0xC3 0xA9 as two units, made UTF-8 again) */
+    };
+    ptest_buf a = make_sovl(r, 4, 3000, 3, 0);
+    ptest_mem m;
+    vg_reader rd = ptest_reader(&m, a.p, a.n);
+    CHECK(P->recognise(&rd));
+    listing l;
+    char err[256], stats[256] = "";
+    CHECK(do_list(a.p, a.n, &l, err) == VG_OK && l.order_ok && l.parents_ok);
+    ptest_buf c, rec;
+    CHECK(round_trip("sovl", a.p, a.n, &c, &rec, 60, stats));
+    if (!strstr(stats, "a 3000-byte program, 4 streams, 4 made again, 0 kept")) { CHECK(0); fprintf(stderr, "  %s\n", stats); }
+    check_member(&l, &c, "x86/KernelCode", TEXT, 60000);
+    check_member(&l, &c, "x64/KernelCode", TEXT + 500, 50000);
+    check_member(&l, &c, "Strings.msg", RAND, 3000);
+    check_member(&l, &c, "5/Drv\xc3\x83\xc2\xa9", TEXT + 9, 7000);
+    check_member(&l, &c, "stub.exe", a.p, 3000);
+    CHECK(l.n == 8);   /* (and the folders 5, x64, x86) */
+    free_listing(&l);
+    free(c.p); free(rec.p);
+    fuzz_archive("sovl", a.p, a.n, 90);
+    fuzz_record("sovl", a.p, a.n, 200);
+    free(a.p);
+    /* overlapping streams, another version, a leaf of another kind, a NUL in a name: not this format */
+    for (int bad = 1; bad <= 5; ++bad) {
+        if (bad == 4) continue;
+        ptest_buf b = make_sovl(r, 4, 3000, 3, bad);
+        rd = ptest_reader(&m, b.p, b.n);
+        CHECK(!P->recognise(&rd));
+        CHECK(do_list(b.p, b.n, &l, err) == VG_ERR);
+        free_listing(&l);
+        free(b.p);
+    }
+    /* the directory's stated size not what it inflates to: not this format */
+    ptest_buf d = make_sovl(r, 4, 3000, 0, 4);
+    rd = ptest_reader(&m, d.p, d.n);
+    CHECK(!P->recognise(&rd));
+    free(d.p);
+    /* a leaf's stated decoded size wrong: listed, but refused by decode (the stream does not make it) */
+    ptest_buf e = make_sovl(r, 2, 100, 0, 0);
+    rd = ptest_reader(&m, e.p, e.n);
+    CHECK(P->recognise(&rd));
+    /* no "MZ": not this format */
+    e.p[0] = 'X';
+    rd = ptest_reader(&m, e.p, e.n);
+    CHECK(!P->recognise(&rd));
+    free(e.p);
+}
+
 int main(int argc, char **argv)
 {
     make_sources();
@@ -272,14 +372,16 @@ int main(int argc, char **argv)
     case_sav();
     fprintf(stderr, "H3LOD\n");
     case_lod();
-    static const char *const names[] = { "IESAV", "H3LOD", "ZLIBWRAP" };
+    fprintf(stderr, "SOVL\n");
+    case_sovl();
+    static const char *const names[] = { "IESAV", "H3LOD", "SOVL", "ZLIBWRAP" };
     for (int i = 1; i < argc; ++i) {
         size_t n;
         unsigned char *d = ptest_slurp(argv[i], &n);
         ptest_mem m;
         vg_reader r = ptest_reader(&m, d, n);
         P = NULL;
-        for (int k = 0; k < 3 && !P; ++k) {
+        for (int k = 0; k < 4 && !P; ++k) {
             const vg_plugin *q = vg_plugin_find(names[k], 1);
             if (q && q->recognise(&r)) P = q;
         }

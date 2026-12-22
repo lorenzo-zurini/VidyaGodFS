@@ -334,6 +334,9 @@ extern const vg_plugin vg_plugin_isioux;
 extern const vg_plugin vg_plugin_wise2;
 extern const vg_plugin vg_plugin_peappend2;
 /* (end arc-installers2-b) */
+/* arc-small3 */
+extern const vg_plugin vg_plugin_sovl;
+/* (end arc-small3) */
 /* (end archives-1221) */
 const vg_plugin *const vg_plugins[] = {
     &vg_plugin_afs,
@@ -661,6 +664,9 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_wise2,
     &vg_plugin_peappend2,
     /* (end arc-installers2-b) */
+    /* arc-small3 */
+    &vg_plugin_sovl,
+    /* (end arc-small3) */
     /* (end archives-1221) */
     NULL
 };
