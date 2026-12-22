@@ -1,4 +1,4 @@
-/* test_smallarc2.c - the arc-small2 listed-only plugins of src/plugins/smallarc.c: BOF4SND, ACBAO and T3CSC. Synthetic files of each:
+/* test_smallarc2.c - the arc-small2 listed-only plugins of src/plugins/smallarc.c: BOF4SND, ACBAO, T3CSC and COCXBD. Synthetic files of each:
  * members at their ranges (names, sizes, bytes), an empty slot, and what each must refuse (a sound not where the one
  * before it ends, a sound that is not RIFF WAVE, bytes after the last sound, damage anywhere: list refuses or lists
  * ranges inside the file, never crashes). Then real files given on the command line, each to the plugin that recognises
@@ -290,6 +290,48 @@ static void case_t3csc(void)
     free(g.p);
 }
 
+/* ---- COCXBD ------------------------------------------------------------------------------------------------------- */
+
+static void tex(ptest_buf *b, unsigned i, const char *fmt, size_t n, size_t seed)
+{
+    w16(b, i); wbytes(b, fmt, 4); w16(b, 32); w16(b, 32); w32(b, (uint32_t)n); wbytes(b, "DDS ", 4); wbytes(b, D + seed, n - 4);
+}
+
+static void case_cocxbd(void)
+{
+    P = vg_plugin_find("COCXBD", 1);
+    CHECK(P && !P->decode && P->nsides == 0);
+    ptest_buf a = { 0 };
+    tex(&a, 0, "DXT5", 1520, 0); tex(&a, 1, "DXT1", 4000, 9); tex(&a, 2, "DXT5", 128, 3);
+    size_t lv = a.n;
+    w16(&a, 0x26); w16(&a, 0x10); wbytes(&a, D + 500, 3000);    /* (the level data) */
+    listed("cocxbd", &a, 3);
+    at_range(&a, "000.dds", a.p + 14, 1520);
+    at_range(&a, "001.dds", a.p + 14 + 1520 + 14, 4000);
+    at_range(&a, "002.dds", a.p + lv - 128, 128);
+    damage("cocxbd", &a, 300);
+    /* an index out of order ends the textures there */
+    a.p[14 + 1520] = 5;
+    listed("cocxbd index", &a, 1);
+    a.p[14 + 1520] = 1;
+    a.p[14 + 1520 + 14 + 1] = 'X';                   /* (the second texture not a DDS file) */
+    listed("cocxbd not dds", &a, 1);
+    a.p[14 + 1520 + 14 + 1] = 'D';
+    p32(a.p + 14 + 1520 + 10, (uint32_t)a.n);        /* (a size past the end) */
+    listed("cocxbd past end", &a, 1);
+    p32(a.p + 14 + 1520 + 10, 4000);
+    a.p[2] = 'd';                                    /* (a format not of capitals and digits: no first record) */
+    CHECK(refused(&a));
+    a.p[2] = 'D';
+    a.p[0] = 1;                                      /* (a first index not 0) */
+    CHECK(refused(&a));
+    free(a.p);
+    ptest_buf k = { 0 };
+    wbytes(&k, "KNHC", 4); w32(&k, 1); w32(&k, 6); wbytes(&k, D, 3000);
+    CHECK(refused(&k));
+    free(k.p);
+}
+
 /* ---- real files: read through a FILE, never whole ------------------------------------------------------------------ */
 
 typedef struct fsrc { FILE *f; } fsrc;
@@ -314,7 +356,8 @@ int main(int argc, char **argv)
     fprintf(stderr, "BOF4SND\n"); case_bof4snd();
     fprintf(stderr, "ACBAO\n"); case_acbao();
     fprintf(stderr, "T3CSC\n"); case_t3csc();
-    static const char *const names[] = { "BOF4SND", "ACBAO", "T3CSC" };
+    fprintf(stderr, "COCXBD\n"); case_cocxbd();
+    static const char *const names[] = { "BOF4SND", "ACBAO", "T3CSC", "COCXBD" };
     const size_t nn = sizeof names / sizeof names[0];
     for (int i = 1; i < argc; ++i) {
         fsrc fs = { fopen(argv[i], "rb") };

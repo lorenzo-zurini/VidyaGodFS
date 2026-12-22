@@ -69,6 +69,12 @@
  *   exactly, with a schema before the first sound, or at least two sounds or a lip block (one lone Ogg or WAV file is
  *   not this format's).
  *
+ * COCXBD: Call of Cthulhu: Dark Corners of the Earth's PC level resources (Resources/Xbox/*.pc.xbd): texture records back
+ *   to back from 0, each a 16-bit index (0, 1, 2, ... in order), the format (4 ASCII bytes, "DXT5"), the 16-bit width and
+ *   height, a 32-bit size and that many bytes: a whole DDS file ("DDS "); then, from the first bytes that are not such a
+ *   record, the level's own data (geometry and the rest) to the end, kept in the container. Members "<index, 3
+ *   digits>.dds". Recognised: a first record at 0.
+ *
  * Hostile input: every count, offset and size is checked against the file before anything is read past it; at most
  * VG_MAX_MEMBERS files, names of at most 4096 bytes, tables and trees of at most 64 MiB.
  */
@@ -695,3 +701,26 @@ static int t3csc_walk(const vg_reader *c, ents *l)
 
 LISTED(t3csc, "T3CSC", "t3csc", "a Thief: Deadly Shadows .csc (a schema, then RIFF WAVE and Ogg sounds with lip blocks back to back to the end)", t3csc_walk,
        "Thief: Deadly Shadows sound schema (.csc): the sounds (RIFF WAVE, Ogg Vorbis) and their lip sync blocks after the schema")
+
+/* ---- COCXBD ------------------------------------------------------------------------------------------------------- */
+
+static int cocxbd_walk(const vg_reader *c, ents *l)
+{
+    uint64_t pos = 0;
+    for (size_t i = 0; i < 65536; ++i) {
+        unsigned char r[18];
+        if (c->size - pos < 18 || c->read(c->ctx, pos, r, 18) != VG_OK) break;
+        uint64_t sz = le32(r + 10);
+        int fmt_ok = 1;
+        for (int k = 2; k < 6; ++k) if (!((r[k] >= '0' && r[k] <= '9') || (r[k] >= 'A' && r[k] <= 'Z'))) fmt_ok = 0;
+        if ((size_t)(r[0] | r[1] << 8) != i || !fmt_ok || memcmp(r + 14, "DDS ", 4) != 0 || sz < 4 || sz > c->size - pos - 14) break;
+        char nm[16];
+        int k = snprintf(nm, sizeof nm, "%03zu.dds", i);
+        if (ents_add(l, nm, (size_t)k, pos + 14, sz)) return 0;
+        pos += 14 + sz;
+    }
+    return l->n > 0;
+}
+
+LISTED(cocxbd, "COCXBD", "cocxbd", "a Call of Cthulhu .pc.xbd (texture records with whole DDS files from 0, then the level data)", cocxbd_walk,
+       "Call of Cthulhu: Dark Corners of the Earth PC level resources (.pc.xbd): its DDS textures; the level data stays")
