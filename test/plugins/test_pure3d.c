@@ -117,8 +117,11 @@ int main(int argc, char **argv)
     CHECK((m = find(&L, "0001.png")) && m->at == PNG_AT[2] && m->size == PNG_N[2]);
     CHECK((m = find(&L, "0002.png")) && m->at == PNG_AT[1] && m->size == PNG_N[1]);
     memcpy(X, A, n); w32(X + 8, (uint32_t)n - 1);        CHECK(recog(X, n) == 0);    /* (the total not the file's) */
-    /* the mesh's second child longer by 4 own bytes: it runs past its parent (into the PNG chunk after it) */
+    /* the mesh's second child longer by 4 own bytes: it runs into the PNG chunk after it */
     memcpy(X, A, n); w32(X + LASTKID + 4, 12 + 8 + 4); w32(X + LASTKID + 8, 12 + 8 + 4);
+    CHECK(recog(X, n) == 0);
+    /* the mesh's last child (the PNG chunk) 4 bytes longer: it runs past its parent's end */
+    memcpy(X, A, n); w32(X + PNG_AT[2] - 16 + 8, 12 + 154 + 4);
     CHECK(recog(X, n) == 0);
     memcpy(X, A, n); X[0] = 0x51;                         CHECK(recog(X, n) == 0 && list(X, n, &L) == VG_ERR);
     CHECK(recog(A, n - 1) == 0);
