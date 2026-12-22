@@ -34,6 +34,7 @@
 #include "lzhuf.h"   // (arc-codecs: XRDB file lists)
 #include "scicomp.h" // (arc-codecs: SCIVOL streams)
 #include "aes.h"     // (arc-gamekeys: World of Goo files encrypted here)
+#include "tea.h"     // (arc-gamekeys: Halo shader files encrypted here)
 #include "relzw.h"   // (REPAK)
 #include "sha256.h"
 #include "idea.h"   // (MOLEBOX: test packages encrypted as MoleBox does)
@@ -13111,9 +13112,9 @@ TEST(arc_codecs_through_the_host) {
 }
 
 // ==========================================================================
-// arc-gamekeys (12-22; their own tests: test/plugins/test_wogbin.c): a World of Goo PC .bin (AES-192-CBC, the game's key,
-// the XML then the debug heap's guard bytes and zeros) and a Mac one (the rolling XOR) decoded through the host and made
-// again bit for bit by CodedSource; the member is the XML.
+// arc-gamekeys (12-22; their own tests: test/plugins/test_wogbin.c, test_halotea.c): a World of Goo PC .bin (AES-192-CBC,
+// the game's key, the XML then the debug heap's guard bytes and zeros), a Mac one (the rolling XOR) and a Halo shader file
+// (TEA, an MD5 trailer) decoded through the host and made again bit for bit by CodedSource.
 // ==========================================================================
 TEST(arc_gamekeys_through_the_host) {
     std::string Xml = "<?xml version=\"1.0\"?>\n<strings>\n";
@@ -13146,5 +13147,25 @@ TEST(arc_gamekeys_through_the_host) {
         for (char Ch : Xml) { const uint8_t C = uint8_t(uint8_t(Ch) ^ S); A.push_back(C); S = (((S << 1) & 0xFE) | (S >> 7)) ^ C; }
         NxCoded X = NxRound("WOGBIN", 1, A);
         CHECK(X.Ok && X.Ms.size() == 1 && X.C == std::vector<uint8_t>(Xml.begin(), Xml.end()) && X.R.size() == 10);
+    }
+    // ---- HALOTEA: a body, its MD5 in hex and a NUL, TEA over every whole block, then the last 8 bytes again
+    {
+        static const uint32_t Key[4] = { 0x3FFFFFDDu, 0x00007FC3u, 0x000000E5u, 0x003FFFEFu };
+        std::vector<uint8_t> Body(Xml.begin(), Xml.begin() + 5003), A = Body;
+        uint8_t D[16];
+        vg_md5_of(Body.data(), Body.size(), D);
+        char Hex[33];
+        for (int I = 0; I < 16; ++I) std::snprintf(Hex + 2 * I, 3, "%02x", D[I]);
+        A.insert(A.end(), Hex, Hex + 33);
+        auto Enc = [&](size_t At) {
+            uint32_t V[2];
+            std::memcpy(V, &A[At], 8);
+            vg_tea_encrypt(Key, V);
+            std::memcpy(&A[At], V, 8);
+        };
+        for (size_t I = 0; I + 8 <= A.size(); I += 8) Enc(I);
+        if (A.size() % 8) Enc(A.size() - 8);
+        NxCoded X = NxRound("HALOTEA", 1, A);
+        CHECK(X.Ok && X.Ms.size() == 1 && X.Ms[0].path == "data" && X.C == Body && X.R.size() == 9);
     }
 }
