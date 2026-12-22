@@ -538,12 +538,16 @@ static void data10(unsigned char *d, size_t n)
 static const size_t KA_LEN[3] = { 2192, 14581, 515 };
 static const uint64_t KA_HASH[3] = { 0x20b86644ff5841c6ull, 0x504a4eb2a25cef58ull, 0xb33ab9259c240f5bull };
 
+static const size_t KA3_LEN[3] = { 2498, 29327, 506 };
+static const uint64_t KA3_HASH[3] = { 0x80c4012fdeaf00c5ull, 0x4195c609cb1eb06cull, 0x5babab7fcf6aa93eull };
+
 static uint64_t fnv(const unsigned char *p, size_t n) { uint64_t h = 0xcbf29ce484222325ull; for (size_t i = 0; i < n; ++i) { h ^= p[i]; h *= 0x100000001b3ull; } return h; }
 
 /* ---- checks ------------------------------------------------------------------------------------------------------ */
 
 static size_t last_rec2;            /* the OOD/2 record's size of the last round trip */
 static uint64_t last_model;         /* and the LZ chunks its model made */
+static size_t last_rec3;            /* the OOD/3 record's size */
 
 static int roundtrip(const unsigned char *s, size_t n, const unsigned char *d, size_t dn, ood_stats *st, size_t *recn_out, int quiet)
 {
@@ -580,6 +584,20 @@ static int roundtrip(const unsigned char *s, size_t n, const unsigned char *d, s
             if (st) { st->model_chunks += s2.model_chunks; st->body_bytes += s2.body_bytes; }
         }
         free(rec2);
+    }
+    if (ok) {
+        /* OOD/3: the model with a shallow finder; made again bit for bit, never larger than OOD/1 by more than its list */
+        unsigned char *rec3 = NULL;
+        size_t rec3n = 0;
+        ok = ood_record3(s, n, d, dn, &rec3, &rec3n, NULL, err, sizeof err) == 0;
+        if (!ok && !quiet) fprintf(stderr, "  record3: %s\n", err);
+        if (ok) {
+            memset(back, 0, n);
+            ok = ood_build(rec3, rec3n, d, dn, back, n, err, sizeof err) == 0 && memcmp(back, s, n) == 0 && rec3n <= recn + 16 && rec3[5] == '3';
+            if (!ok && !quiet) fprintf(stderr, "  build3: %s\n", err);
+            last_rec3 = rec3n;
+        }
+        free(rec3);
     }
     if (recn_out) *recn_out = recn;
     free(dec); free(rec); free(back);
@@ -670,6 +688,10 @@ static void test_ood2(void)
         CHECK(ood_record2(s.p, s.n, d, KA[i].n, &r, &rn, NULL, err, sizeof err) == 0);
         if (getenv("OOD_KAT")) printf("        { %d, %zu, ... }, %zu, 0x%016llxull\n", KA[i].kind, KA[i].n, rn, (unsigned long long)fnv(r, rn));
         else CHECK(rn == KA_LEN[i] && fnv(r, rn) == KA_HASH[i]);
+        free(r);
+        CHECK(ood_record3(s.p, s.n, d, KA[i].n, &r, &rn, NULL, err, sizeof err) == 0);
+        if (getenv("OOD_KAT")) printf("        OOD/3 %zu, 0x%016llxull\n", rn, (unsigned long long)fnv(r, rn));
+        else CHECK(rn == KA3_LEN[i] && fnv(r, rn) == KA3_HASH[i]);
         free(r); free(d); free(s.p);
     }
     {   /* the length array empty */

@@ -60,7 +60,16 @@
  * not guess costs more bits, never fails; a chunk whose arrays the parse does not give back keeps them.
  * RECORD LAYOUT "OOD/2": "VGOOD2\0\0"; varints as OOD/1 (sizes, holes), then the number of BODIES and each body as (its
  * LZ chunk's number in the stream counted from the previous body's plus one, its length); the kept bytes; the bodies'
- * bytes in order. ood_build makes the stream from records of either layout.
+ * bytes in order. ood_build makes the stream from records of any layout.
+ * RECORD LAYOUT "OOD/3": OOD/2's, magic "VGOOD3\0\0", the model with a shallow finder (the context looks 2 positions
+ * deep along the 4-byte chain and 1 along the 8-byte one, the candidates 4 and 2), so a stream is made again about twice
+ * as fast as from OOD/2 for a little more record.
+ *
+ * SPEED AND SIZE (the library's streams, one thread, decoded MB/s to make a stream again; the record against the
+ * compressed bytes), for a converter to choose:
+ *   Weltall-Linux.ucas (334 blocks): OOD/1 441 MB/s 17.17%; OOD/3 about 50 MB/s 4.97%; OOD/2 32 MB/s 4.86%.
+ *   Weltall-Linux.pak (663 blocks): OOD/1 309 MB/s 36.33%; OOD/3 about 47 MB/s 8.96%; OOD/2 24 MB/s 7.51%.
+ * Blocks are independent: a container that makes several at once multiplies these.
  */
 #ifndef VG_OODLE_H
 #define VG_OODLE_H
@@ -104,6 +113,11 @@ int ood_record(const unsigned char *src, size_t n, const unsigned char *dec, siz
  * predictions (see THE PARSE MODEL), and its command, offset and length arrays and raw bits are holes. A stream whose
  * parse the model does not make gives an OOD/2 record without bodies (the parse kept as it is). */
 int ood_record2(const unsigned char *src, size_t n, const unsigned char *dec, size_t dn, unsigned char **rec, size_t *recn,
+                ood_stats *st, char *err, size_t errlen);
+
+/* As ood_record2, a record of layout OOD/3: the same model with a shallower finder (its chains looked at only a few
+ * positions deep), made again several times faster for a little more record. */
+int ood_record3(const unsigned char *src, size_t n, const unsigned char *dec, size_t dn, unsigned char **rec, size_t *recn,
                 ood_stats *st, char *err, size_t errlen);
 
 /* The stream's compressed and decoded sizes as a record states them. 0, or -1 when it is not an OOD/1 or OOD/2 record. */

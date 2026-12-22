@@ -4028,7 +4028,7 @@ TEST(ue4pkg_and_uepak2_list_and_code_through_the_host) {
 // case_ue3 and test/plugins/test_oodle.c): a version 11 pak of two entries compressed with the method named "Oodle", one
 // Kraken block each (a stored quantum; one byte repeated), lists both as members with their decoded bytes in the
 // content, and CodedSource makes the pak again bit for bit; UEPAK 2 lists neither (opaque).
-TEST(uepak3_decodes_oodle_kraken_entries_through_the_host) {   // UEPAK 3 and 4
+TEST(uepak3_decodes_oodle_kraken_entries_through_the_host) {   // UEPAK 3, 4 and 5
     auto U32 = [](std::vector<uint8_t> &B, uint32_t V) { for (int i = 0; i < 4; ++i) B.push_back(uint8_t(V >> (8 * i))); };
     auto U64 = [&](std::vector<uint8_t> &B, uint64_t V) { U32(B, uint32_t(V)); U32(B, uint32_t(V >> 32)); };
     auto Str = [&](std::vector<uint8_t> &B, const std::string &S) { U32(B, uint32_t(S.size() + 1)); B.insert(B.end(), S.begin(), S.end()); B.push_back(0); };
@@ -4075,7 +4075,7 @@ TEST(uepak3_decodes_oodle_kraken_entries_through_the_host) {   // UEPAK 3 and 4
     const vg_plugin *P2 = plugins::Find("UEPAK", 2);
     CHECK(P2 != nullptr);
     if (!P2) return;
-    for (uint32_t Ver : { 3u, 4u }) {   // (arc-oodle-b: UEPAK 4, the same with OOD/2 records)
+    for (uint32_t Ver : { 3u, 4u, 5u }) {   // (arc-oodle-b: UEPAK 4, the same with OOD/2 records; arc-oodle-c: UEPAK 5, OOD/3)
     const vg_plugin *P3 = plugins::Find("UEPAK", Ver);
     CHECK(P3 != nullptr);
     if (!P3) return;

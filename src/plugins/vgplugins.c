@@ -267,6 +267,9 @@ extern const vg_plugin vg_plugin_dunia;
 /* arc-oodle-b */
 extern const vg_plugin vg_plugin_uepak4;
 /* (end arc-oodle-b) */
+/* arc-oodle-c */
+extern const vg_plugin vg_plugin_uepak5;
+/* (end arc-oodle-c) */
 /* (end archives-1221) */
 const vg_plugin *const vg_plugins[] = {
     &vg_plugin_afs,
@@ -527,6 +530,9 @@ const vg_plugin *const vg_plugins[] = {
     /* arc-oodle-b */
     &vg_plugin_uepak4,
     /* (end arc-oodle-b) */
+    /* arc-oodle-c */
+    &vg_plugin_uepak5,
+    /* (end arc-oodle-c) */
     /* (end archives-1221) */
     NULL
 };
