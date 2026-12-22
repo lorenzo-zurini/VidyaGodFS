@@ -33,6 +33,7 @@
 #include "lzsst.h"   // (stage2-archives: MOPA and HPI test streams)
 #include "lzhuf.h"   // (arc-codecs: XRDB file lists)
 #include "scicomp.h" // (arc-codecs: SCIVOL streams)
+#include "lzo999.h"  // (arc-codecs-b: XRDB 2 streams)
 #include "relzw.h"   // (REPAK)
 #include "sha256.h"
 #include "idea.h"   // (MOLEBOX: test packages encrypted as MoleBox does)
@@ -13107,4 +13108,35 @@ TEST(arc_codecs_through_the_host) {
         CHECK(M && M->where == VG_IN_CONTAINER && M->extents.size() == 1 && M->extents[0].at == Wv + 37 && M->size == 408);
         CHECK(E && E->extents.size() == 1 && E->extents[0].at == Ev && E->size == 82);
     }
+}
+
+// ==========================================================================
+// arc-codecs-b (12-22; its own tests: test/plugins/test_lzo999.c, test_xrdb.c): an X-Ray .db whose file is an LZO1X
+// stream as lzo1x_999 + optimize make it (lzo999 with one correction) decoded by XRDB 2 through the host and made again
+// bit for bit by CodedSource.
+// ==========================================================================
+TEST(arc_codecs_b_through_the_host) {
+    std::string Text;
+    for (int I = 0; Text.size() < 12000; ++I) Text += "[logic]\r\nactive = walker@sr_idle_" + std::to_string(I % 23) + "\r\n";
+    const std::vector<uint8_t> T(Text.begin(), Text.end());
+    auto U16 = [](std::vector<uint8_t> &B, unsigned V) { B.push_back(uint8_t(V)); B.push_back(uint8_t(V >> 8)); };
+    auto U32 = [](std::vector<uint8_t> &B, uint32_t V) { for (int I = 0; I < 4; ++I) B.push_back(uint8_t(V >> (8 * I))); };
+    lzo999 *W = lzo999_new();
+    std::vector<uint8_t> S(T.size() * 2 + 64);
+    const unsigned char Corr[] = { 5, 0 };   // the sixth decision a literal
+    S.resize(lzo999_build(W, T.data(), T.size(), Corr, sizeof Corr, S.data(), S.size()));
+    lzo999_free(W);
+    std::vector<uint8_t> List, A;
+    const std::string Name = "scripts\\xr_logic.script";
+    U16(List, unsigned(16 + Name.size())); U32(List, uint32_t(T.size())); U32(List, uint32_t(S.size())); U32(List, 0x1234); List.insert(List.end(), Name.begin(), Name.end()); U32(List, 8);
+    std::vector<uint8_t> Lz(List.size() * 2 + 64);
+    lzhuf *H = lzhuf_new();
+    Lz.resize(lzhuf_encode(H, &lzhuf_xray, List.data(), List.size(), Lz.data(), Lz.size()));
+    lzhuf_free(H);
+    U32(A, 0); U32(A, uint32_t(S.size())); A.insert(A.end(), S.begin(), S.end());
+    U32(A, 0x80000001u); U32(A, uint32_t(4 + Lz.size())); U32(A, uint32_t(List.size())); A.insert(A.end(), Lz.begin(), Lz.end());
+    NxCoded X = NxRound("XRDB", 2, A);
+    const plugins::Member *M = NxFind(X.Ms, "scripts/xr_logic.script");
+    CHECK(X.Ok && M && M->size == T.size() && std::memcmp(X.C.data() + M->extents[0].at, T.data(), T.size()) == 0);
+    CHECK(X.R.size() < 400);   // the chunk heads, the list, a few bytes of corrections
 }

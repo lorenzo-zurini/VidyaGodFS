@@ -1,4 +1,4 @@
-/* xrdb.c - the XRDB format plugin, version 1 (vgplugin.h): the archives of GSC Game World's X-Ray engine
+/* xrdb.c - the XRDB format plugin, versions 1 and 2 (vgplugin.h): the archives of GSC Game World's X-Ray engine
  * (S.T.A.L.K.E.R.: Shadow of Chernobyl's gamedata.db0 ... .dbp, Clear Sky's and Call of Pripyat's resources.db0 ... and
  * localization .db files, and the mods built with their tools, Anomaly's db/<kind>/<name>.db0 ...). Segments, record
  * and listing: segrec.h. It reads no side inputs.
@@ -13,7 +13,8 @@
  * "russian" 2048, 20091958, 20031955). The decoded list is one entry per file or folder: a 16-bit length L, then L
  * bytes: the decoded size, the stored size and a CRC-32 of the decoded bytes (32-bit each), the name (L - 16 bytes,
  * '\' between folders, a folder's ending with '\'), and the data's offset in the archive. A file is compressed when its
- * two sizes differ: then its data is one LZO1X stream (rtc_compress: LZO's lzo1x_1). Files may share one range.
+ * two sizes differ: then its data is one LZO1X stream (xrCompress: LZO's lzo1x_999 at level 9, then lzo1x_optimize;
+ * proven against liblzo2 used as a scratch oracle). Files may share one range.
  *
  * PIECES: the files' data ranges (two files naming the very same range share one), not overlapping, inside chunk 0.
  * Everything else (the chunk heads, the header, the file list as the archive keeps it, any gap) is kept RAW: the list
@@ -27,11 +28,16 @@
  *   K_LZO (4): an LZO1X file by its ops: its record is the stream's ops (lztok.h).
  * arg is 0 for every kind.
  *
+ * RECORD LAYOUT XRDB/2 (version 2; trailer magic "VGXRDB02"): XRDB/1's kinds and K_L9 (5): an LZO1X file made by
+ * lzo999.h (lzo1x_999 + optimize, clean room): its record is lzo999's corrections; arg the predictor's version (1).
+ * Decode takes K_L9 where lzo999 makes the stream again, else what version 1 takes. Version 1 is unchanged.
+ *
  * Bounds: a file list of at most 256 MiB decoded and 64 MiB stored; a compressed file of at most SR_MAX_SEG bytes stored
  * and decoded (a larger one refuses the archive).
  */
 #include "lzhuf.h"
 #include "lzmodel.h"
+#include "lzo999.h"
 #include "lztok.h"
 #include "segrec.h"
 #include "vgplugin.h"
@@ -42,7 +48,7 @@
 #define LIST_MAX (256u << 20)
 #define LISTC_MAX (64u << 20)
 #define MAX_CHUNKS 64u
-enum { K_LZM = SR_CODED, K_LZO = SR_CODED + 1 };
+enum { K_LZM = SR_CODED, K_LZO = SR_CODED + 1, K_L9 = SR_CODED + 2 };
 
 static uint32_t rd32(const unsigned char *p) { return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24; }
 
@@ -289,6 +295,50 @@ static void g_free(void *state) { lzm_ctx_free(state); }
 
 static const sr_plugin SP = { "xrdb", { 'V', 'G', 'X', 'R', 'D', 'B', '0', '1' }, 2, gen, g_new, g_free, g_check };
 
+/* version 2: both work areas */
+typedef struct g2 { lzm_ctx *m; lzo999 *l9; } g2;
+
+static int g2_check(const sr_seg *s, char *err, size_t errlen)
+{
+    if (s->kind == K_L9) {
+        if (s->arg != 1 || s->n > SR_MAX_SEG || s->c_n > SR_MAX_SEG || s->r_n > SR_MAX_SEG) { sr_seterr(err, errlen, "xrdb: a segment's sizes do not fit its kind"); return VG_ERR; }
+        return VG_OK;
+    }
+    return g_check(s, err, errlen);
+}
+
+static int gen2(void *state, sr_src *src, uint64_t i, const sr_seg *s, const unsigned char *content, const unsigned char *rec,
+                unsigned char *out, char *err, size_t errlen)
+{
+    g2 *g = state;
+    if (s->kind == K_L9) {
+        if (lzo999_build(g->l9, content, (size_t)s->c_n, rec, (size_t)s->r_n, out, (size_t)s->n) != s->n) {
+            sr_seterr(err, errlen, "xrdb: an LZO1X file is not made again by lzo999");
+            return VG_ERR;
+        }
+        return VG_OK;
+    }
+    return gen(g->m, src, i, s, content, rec, out, err, errlen);
+}
+
+static void *g2_new(const unsigned char *head, size_t head_n, char *err, size_t errlen)
+{
+    (void)head;
+    if (head_n) { sr_seterr(err, errlen, "xrdb: the record's head does not read"); return NULL; }
+    g2 *g = calloc(1, sizeof *g);
+    if (g) { g->m = lzm_ctx_new(); g->l9 = lzo999_new(); }
+    if (!g || !g->m || !g->l9) { if (g) { lzm_ctx_free(g->m); lzo999_free(g->l9); free(g); } sr_seterr(err, errlen, "xrdb: out of memory"); return NULL; }
+    return g;
+}
+
+static void g2_free(void *state)
+{
+    g2 *g = state;
+    if (g) { lzm_ctx_free(g->m); lzo999_free(g->l9); free(g); }
+}
+
+static const sr_plugin SP2 = { "xrdb", { 'V', 'G', 'X', 'R', 'D', 'B', '0', '2' }, 3, gen2, g2_new, g2_free, g2_check };
+
 /* ---- the calls ------------------------------------------------------------------------------------------------------- */
 
 static int xrdb_recognise(const vg_reader *c)
@@ -317,19 +367,20 @@ done:
     return rc;
 }
 
-static int xrdb_decode(const vg_reader *c, vg_writer *content, vg_writer *record, char *err, size_t errlen)
+static int xrdb_decode_v(const vg_reader *c, int v2, vg_writer *content, vg_writer *record, char *err, size_t errlen)
 {
     xarc a;
     if (xopen(&a, c, err, errlen) != VG_OK) return VG_ERR;
     int rc = VG_ERR;
-    uint64_t nst = 0, nlzm = 0, nlzo = 0, nkeep = 0, mbytes = 0, obytes = 0, mops = 0;
+    uint64_t nst = 0, nlzm = 0, nlzo = 0, nkeep = 0, mbytes = 0, obytes = 0, mops = 0, nl9 = 0, l9bytes = 0;
     unsigned char *src = NULL, *dec = NULL, *ops = NULL;
     size_t scap = 0, dcap = 0;
     lzm_memory mem;
     memset(&mem, 0, sizeof mem);
     mem.trust = 1;   /* each body is checked as its segment (sr_check) */
-    sr_build *b = sr_build_new(&SP, content, record, NULL, 0, err, errlen);
+    sr_build *b = sr_build_new(v2 ? &SP2 : &SP, content, record, NULL, 0, err, errlen);
     if (!b) goto done;
+    lzm_ctx *mctx = v2 ? ((g2 *)sr_build_state(b))->m : sr_build_state(b);
     uint64_t pos = 0;
     for (size_t i = 0; i < a.np; ++i) {
         const xpiece *q = &a.p[i];
@@ -358,9 +409,22 @@ static int xrdb_decode(const vg_reader *c, vg_writer *content, vg_writer *record
             goto done;
         }
         int r = 0;
+        if (v2) {
+            /* lzo999's corrections, when it makes the stream again */
+            unsigned char *corr = NULL;
+            size_t cn = 0;
+            if (lzo999_corrections(((g2 *)sr_build_state(b))->l9, src, (size_t)q->cs, dec, (size_t)q->us, &corr, &cn) == 0) {
+                r = sr_check(b, sr_build_count(b), K_L9, 1, src, q->cs, dec, q->us, corr, cn, err, errlen);
+                if (r > 0 && sr_put(b, K_L9, 1, q->cs, dec, q->us, corr, cn, err, errlen) != VG_OK) r = -1;
+                if (r > 0) { ++nl9; l9bytes += cn; }
+            }
+            free(corr);
+            if (r < 0) goto done;
+            if (r) continue;
+        }
         unsigned char *body = NULL;
         size_t nb = 0;
-        int m = lzm_make(sr_build_state(b), LZM_LZO1X, ops, on, dec, 0, q->us, &mem, &body, &nb, e2, sizeof e2);
+        int m = lzm_make(mctx, LZM_LZO1X, ops, on, dec, 0, q->us, &mem, &body, &nb, e2, sizeof e2);
         if (m < 0) { sr_seterr(err, errlen, "xrdb: out of memory"); goto done; }
         if (m && nb < on) {
             r = sr_check(b, sr_build_count(b), K_LZM, 0, src, q->cs, dec, q->us, body, nb, err, errlen);
@@ -382,7 +446,11 @@ static int xrdb_decode(const vg_reader *c, vg_writer *content, vg_writer *record
     }
     if (sr_raw(b, c, pos, c->size - pos, err, errlen) != VG_OK) goto done;
     rc = sr_finish(b, c->size, err, errlen);
-    if (rc == VG_OK)
+    if (rc == VG_OK && v2)
+        sr_seterr(err, errlen, "xrdb: %llu stored, %llu LZO1X by lzo999 (%llu bytes of corrections), %llu by the model (%llu bytes), %llu by ops (%llu bytes), %llu kept",
+                  (unsigned long long)nst, (unsigned long long)nl9, (unsigned long long)l9bytes, (unsigned long long)nlzm, (unsigned long long)mbytes,
+                  (unsigned long long)nlzo, (unsigned long long)obytes, (unsigned long long)nkeep);
+    else if (rc == VG_OK)
         sr_seterr(err, errlen, "xrdb: %llu stored, %llu LZO1X by the model (%llu bytes for %llu of ops), %llu by ops (%llu bytes), %llu kept",
                   (unsigned long long)nst, (unsigned long long)nlzm, (unsigned long long)mbytes, (unsigned long long)mops, (unsigned long long)nlzo,
                   (unsigned long long)obytes, (unsigned long long)nkeep);
@@ -393,6 +461,10 @@ done:
     return rc;
 }
 
+static int xrdb_decode(const vg_reader *c, vg_writer *content, vg_writer *record, char *err, size_t errlen) { return xrdb_decode_v(c, 0, content, record, err, errlen); }
+static int xrdb2_decode(const vg_reader *c, vg_writer *content, vg_writer *record, char *err, size_t errlen) { return xrdb_decode_v(c, 1, content, record, err, errlen); }
+static uint64_t xrdb2_encoded_size(const vg_reader *content, const vg_reader *record, char *err, size_t errlen) { return sr_encoded_size(&SP2, content, record, err, errlen); }
+static void *xrdb2_encoder_open(const vg_reader *content, const vg_reader *record, char *err, size_t errlen) { return sr_enc_open(&SP2, content, record, err, errlen); }
 static uint64_t xrdb_encoded_size(const vg_reader *content, const vg_reader *record, char *err, size_t errlen) { return sr_encoded_size(&SP, content, record, err, errlen); }
 static void *xrdb_encoder_open(const vg_reader *content, const vg_reader *record, char *err, size_t errlen) { return sr_enc_open(&SP, content, record, err, errlen); }
 static int xrdb_encode(void *e, uint64_t at, void *buf, size_t n, char *err, size_t errlen) { return sr_enc_read(e, at, buf, n, err, errlen); }
@@ -403,5 +475,13 @@ const vg_plugin vg_plugin_xrdb = {
     VG_PLUGIN_ABI, "XRDB", 1,
     "X-Ray engine archive (S.T.A.L.K.E.R. .db, .db0-.dbp): its LZO1X files made again by the LZ model, else their ops; record XRDB/1",
     xrdb_recognise, xrdb_list, xrdb_decode, xrdb_encoded_size, xrdb_encoder_open, xrdb_encode, xrdb_encoder_close,
+    0, NULL, NULL, NULL, NULL   /* no side inputs */
+};
+
+/* ---- arc-codecs-b (12-22): Anomaly's LZO1X files by the clean-room lzo1x_999 + optimize ---- */
+const vg_plugin vg_plugin_xrdb2 = {
+    VG_PLUGIN_ABI, "XRDB", 2,
+    "X-Ray engine archive (S.T.A.L.K.E.R. .db): its LZO1X files made again as lzo1x_999 + optimize make them (lzo999, clean room), else as version 1; record XRDB/2",
+    xrdb_recognise, xrdb_list, xrdb2_decode, xrdb2_encoded_size, xrdb2_encoder_open, xrdb_encode, xrdb_encoder_close,
     0, NULL, NULL, NULL, NULL   /* no side inputs */
 };
