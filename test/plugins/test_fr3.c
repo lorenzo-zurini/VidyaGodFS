@@ -12,8 +12,8 @@
 #include <zlib.h>
 #include <zstd.h>
 
-#define ZS150_KAT_SIZE 22046u
-#define ZS150_KAT_CRC 0x0fa53073u
+#define ZS150_KAT_SIZE 32094u
+#define ZS150_KAT_CRC 0x4eb1cb5fu
 
 extern const vg_plugin vg_plugin_fr3, vg_plugin_fr32;
 static const vg_plugin *P = &vg_plugin_fr3;
@@ -51,6 +51,7 @@ static void version2(void)
     ps_rs = 0x5EED0F0F5EED0F0Full;   /* (the known answer's input: its own random sequence) */
     unsigned char *t = ps_bytes(400000, 0);
     for (size_t i = 0; i < 400000; i += 37) t[i] = (unsigned char)ps_rnd();   /* (literals to code, matches of all lengths) */
+    for (size_t i = 200000; i < 210000; ++i) t[i] = (unsigned char)ps_rnd();   /* (and a long run of literals: the step grows) */
     ptest_buf f = fr3_make150(t, 400000), c, r;
     /* made: the record is the head and the trailer */
     if (ps_round_trip(P2, "version 2, zstd 1.5.0 level 1", f.p, f.n, &c, &r, 60)) {
@@ -96,6 +97,12 @@ static void version2(void)
     f = fr3_make(t, 100000, 19, 100000);
     if (ps_round_trip(P2, "version 2, another encoder's frame", f.p, f.n, &c, &r, 40)) {
         CHECK(r.n > 8 + 32 && memcmp(r.p + r.n - 32, "VGFR3RC2", 8) == 0 && r.p[r.n - 8] == 0);
+        /* that record called kind 1 (made, so no inner record): refused, its inner record is not empty */
+        r.p[r.n - 8] = 1;
+        char err[256] = "";
+        ptest_mem cm, rm;
+        vg_reader cr = ptest_reader(&cm, c.p, c.n), rr = ptest_reader(&rm, r.p, r.n);
+        CHECK(P2->encoded_size(&cr, &rr, err, sizeof err) == UINT64_MAX && P2->encoder_open(&cr, &rr, err, sizeof err) == NULL);
         free(c.p); free(r.p);
     }
     free(f.p);
