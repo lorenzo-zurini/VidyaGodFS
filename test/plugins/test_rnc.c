@@ -1,9 +1,12 @@
-/* test_rnc.c - the RNC plugin (src/plugins/rncpk.c) and RNC1 streams as their words (src/plugins/rnc.c). Streams are
+/* test_rnc.c - the RNC plugin (src/plugins/rncpk.c) and RNC1 streams as their words (src/plugins/rnc.c); version 2:
+ * files whose streams ProPack's packers made (propack.c, here making them too), steered by corrections or not, and a
+ * file no packer made (kept as its words). Streams are
  * made here by a small RNC1 writer (greedy matches, tables of fixed code lengths, words placed where a reader first
  * needs them, raw runs between them): one chunk and several, runs that start while a word is half read and right
  * after one is used up, a stream with bytes after its end, a file with bytes after the stream; each decodes, splits
  * into words and is made again bit for bit; streams cut short and with a code no table has are refused; damaged files
  * and records; then real files given on the command line. */
+#include "propack.h"
 #include "rnc.h"
 
 #include "ppc.h"
@@ -172,15 +175,57 @@ static void case_plugin(void)
     free(f.p); free(s.p);
 }
 
+static const vg_plugin *P2;
+
+/* a file of D[0, dn) as packer `model` makes it with lead bits `lead`, steered by corrections corr[0, cn) */
+static ptest_buf packed(int model, unsigned lead, size_t dn, const unsigned char *corr, size_t cn)
+{
+    propack *w = propack_new();
+    ptest_buf s = { 0 };
+    s.p = malloc(dn + 1000); s.cap = dn + 1000;
+    s.n = propack_build(w, model, lead == 1 ? lead | PROPACK_WHOLE : lead, NULL, 0, D, dn, corr, cn, s.p, s.cap);   /* (lead 1: the last word whole) */
+    CHECK(s.n + 1 <= s.cap);
+    if (lead == 2) s.p[s.n++] = 0x5A;   /* (a byte after the stream's end, inside its packed size) */
+    propack_free(w);
+    ptest_buf f = file(&s, dn, NULL, 0);
+    free(s.p);
+    return f;
+}
+
+static void case_v2(void)
+{
+    static const unsigned char corr[] = { 10, 0, 172, 2, 0 };   /* a literal at decision 10, another at 311 (the gap a 2-byte varint) */
+    ptest_buf f1 = packed(PROPACK_FIRST, 0, 30000, NULL, 0), f2 = packed(PROPACK_SECOND, 2, 20000, NULL, 0);
+    ptest_buf f3 = packed(PROPACK_FIRST, 1, 25000, corr, sizeof corr);
+    later_version("rnc v2, the first packer", P2, f1.p, f1.n, "ProPack's first packer", 20.0);
+    later_version("rnc v2, the second packer", P2, f2.p, f2.n, "ProPack's second packer", 20.0);
+    later_version("rnc v2, corrected", P2, f3.p, f3.n, "ProPack's first packer", 20.0);
+    /* a stream no packer made (this file's writer: fixed tables): its words, as version 1 */
+    ptest_buf s = rnc1(D, 30000, 9, 3);
+    ptest_buf f4 = file(&s, 30000, (const unsigned char *)"\0\0", 2);
+    const vg_plugin *P1 = P;
+    P = P2;
+    ptest_buf c, rec;
+    char stats[256] = "";
+    CHECK(round_trip("rnc v2, words", f4.p, f4.n, &c, &rec, 40, stats) && strstr(stats, "bytes of words"));
+    fprintf(stderr, "  rnc v2, words: %s\n", stats);
+    free(c.p); free(rec.p);
+    P = P1;
+    free(f1.p); free(f2.p); free(f3.p); free(f4.p); free(s.p);
+}
+
 int main(int argc, char **argv)
 {
     P = vg_plugin_find("RNC", 1);
+    P2 = vg_plugin_find("RNC", 2);
+    CHECK(P2 != NULL);
     CHECK(P != NULL);
     if (!P) return PTEST_DONE();
     for (size_t i = 0; i < sizeof D; ++i) D[i] = (unsigned char)(i % 5 == 0 ? rnd() : i > 64 && rnd() % 3 ? D[i - 1 - rnd() % 60] : 'a' + rnd() % 4);
-    if (argc > 1) { for (int i = 1; i < argc; ++i) real_file(argv[i], NULL); return PTEST_DONE(); }
+    if (argc > 1) { if (getenv("RNC_VERSION") && atoi(getenv("RNC_VERSION")) == 2) P = P2; for (int i = 1; i < argc; ++i) real_file(argv[i], NULL); return PTEST_DONE(); }
     fprintf(stderr, "RNC ProPack\n");
     case_codec();
     case_plugin();
+    case_v2();
     return PTEST_DONE();
 }

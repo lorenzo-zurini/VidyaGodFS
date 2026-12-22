@@ -4,6 +4,7 @@
  * of Chernobyl's (no header, the list masked by the worldwide key, and by the russian one); damaged archives and
  * records; an LZO1X file that does not decode to its size; then real archives given on the command line. */
 #include "lzhuf.h"
+#include "lzo999.h"
 
 #include "ppc.h"
 
@@ -33,7 +34,7 @@ static void xr_mask(uint32_t it, uint32_t ts, uint32_t es, unsigned char *p, siz
     for (size_t i = 0; i < n; ++i) p[i] = a[p[i]] ^ (unsigned char)(xr_rand(&s, 256) & 0xFF);
 }
 
-enum { C_STORED = 0, C_LZO = 1, C_SHARE = 2, C_BADLZO = 3 };
+enum { C_STORED = 0, C_LZO = 1, C_SHARE = 2, C_BADLZO = 3, C_L9 = 4, C_L9X = 5 };
 typedef struct xf { const char *name; const unsigned char *d; size_t n; int coding; } xf;
 
 /* an archive of files f[0, nf); key: 0 none, 1 worldwide, 2 russian; header: whether it has the 0x29A chunk */
@@ -48,7 +49,21 @@ static ptest_buf make_db(const xf *f, int nf, int header, int key)
         off[i] = (uint32_t)(data_at + data.n);
         us[i] = (uint32_t)f[i].n;
         if (f[i].coding == C_STORED) wbytes(&data, f[i].d, f[i].n);
-        else {
+        else if (f[i].coding == C_L9 || f[i].coding == C_L9X) {
+            /* a stream as lzo1x_999 + optimize makes it (lzo999 with no corrections); C_L9X: with one correction, a
+             * literal where the predictor would take its first match */
+            lzo999 *w = lzo999_new();
+            unsigned char *o = malloc(f[i].n * 2 + 64), corr[2] = { 0, 0 };
+            size_t m = lzo999_build(w, f[i].d, f[i].n, NULL, 0, o, f[i].n * 2 + 64);
+            if (f[i].coding == C_L9X) {
+                /* the decision of the stream's first match, made a literal */
+                size_t k;
+                for (k = 1; k < 200; ++k) { corr[0] = (unsigned char)k; size_t m2 = lzo999_build(w, f[i].d, f[i].n, corr, 2, o, f[i].n * 2 + 64); if (m2 != m && m2 < f[i].n * 2) { m = m2; break; } }
+            }
+            wbytes(&data, o, m);
+            free(o);
+            lzo999_free(w);
+        } else {
             ptest_buf s = { 0 };
             lzo1x(&s, f[i].d, f[i].n);
             if (f[i].coding == C_BADLZO) us[i] += 5;
@@ -120,6 +135,23 @@ static void case_cop(void)
     free(a.p);
 }
 
+/* version 2 over an archive of lzo1x_999-shaped streams: the same content, a far smaller record */
+static void case_v2(void)
+{
+    xf f[] = {
+        { "scripts\\a.script", TEXT, 30000, C_L9 },
+        { "scripts\\b.script", TEXT + 400, 20000, C_L9X },
+        { "config\\c.ltx", TEXT + 99, 3000, C_STORED },
+        { "config\\d.ltx", TEXT + 7, 9000, C_LZO },
+    };
+    ptest_buf a = make_db(f, 4, 1, 0);
+    const vg_plugin *P2 = vg_plugin_find("XRDB", 2);
+    CHECK(P2 != NULL);
+    if (!P2) { free(a.p); return; }
+    later_version("xrdb v2", P2, a.p, a.n, "2 LZO1X by lzo999", 3.0);
+    free(a.p);
+}
+
 static void case_soc(void)
 {
     xf f[] = {
@@ -187,9 +219,11 @@ int main(int argc, char **argv)
     if (!P) return PTEST_DONE();
     CHECK(P->nsides == 0 && P->decode && P->encoder_open);
     make_sources();
+    if (getenv("XRDB_VERSION")) P = vg_plugin_find("XRDB", (uint32_t)atoi(getenv("XRDB_VERSION")));
     if (argc > 1) { for (int i = 1; i < argc; ++i) real_file(argv[i], NULL); free(TEXT); return PTEST_DONE(); }
     fprintf(stderr, "X-Ray archives\n");
     case_cop();
+    case_v2();
     case_soc();
     case_refusals();
     free(TEXT);

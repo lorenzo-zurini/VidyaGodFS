@@ -1,4 +1,4 @@
-/* rncpk.c - the RNC format plugin, version 1 (vgplugin.h): files packed by Rob Northen's ProPack, method 1 ("RNC\1":
+/* rncpk.c - the RNC format plugin, versions 1 and 2 (vgplugin.h): files packed by Rob Northen's ProPack, method 1 ("RNC\1":
  * Dungeon Keeper's DATA folder .DAT and .RAW files, and many 1990s games). A compression wrapper around one file. Segments, record
  * and listing: segrec.h. It reads no side inputs.
  *
@@ -13,8 +13,15 @@
  * its record the words then the stream's bytes past its last word (arg 0); or SR_KEEP. ProPack's packer is closed:
  * the words are what the record keeps of its decisions (the raw literal bytes come back from the content).
  *
+ * RECORD LAYOUT RNC/2 (segrec.h; trailer magic "VGRNC002"; no head). Segments: SR_RAW as in RNC/1; K_PACK (4): the
+ * stream made again by ProPack's packer (propack.h) from the decoded bytes, arg the packer (1 the first, 2 the second),
+ * its record: a byte (the 2 lead bits, plus 4 when the stream's last word was written whole), a varint count of chunk sizes then each size as a varint (the second packer;
+ * the last chunk is what is left), a varint length of the corrections then the corrections, then the stream's bytes
+ * past its last word; else K_WORDS (3) as in RNC/1; or SR_KEEP. Version 1 stays as it was.
+ *
  * Bounds: a decoded and a packed size of at most SR_MAX_SEG bytes.
  */
+#include "propack.h"
 #include "rnc.h"
 #include "segrec.h"
 #include "vgplugin.h"
@@ -22,7 +29,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-enum { K_WORDS = SR_CODED };
+enum { K_WORDS = SR_CODED, K_PACK = SR_CODED + 1 };
 
 static uint32_t be32(const unsigned char *p) { return (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3]; }
 
@@ -51,6 +58,104 @@ static int gen(void *state, sr_src *src, uint64_t i, const sr_seg *s, const unsi
 
 static const sr_plugin SP = { "rnc", { 'V', 'G', 'R', 'N', 'C', '0', '0', '1' }, 1, gen, NULL, NULL, g_check };
 
+/* version 2 */
+
+static int g2_check(const sr_seg *s, char *err, size_t errlen)
+{
+    if (s->kind == K_PACK) {
+        if ((s->arg != PROPACK_FIRST && s->arg != PROPACK_SECOND) || s->r_n < 2) { sr_seterr(err, errlen, "rnc: a segment's sizes do not fit its kind"); return VG_ERR; }
+        return VG_OK;
+    }
+    return g_check(s, err, errlen);
+}
+
+static int rd_v(const unsigned char *p, size_t n, size_t *q, uint64_t *v)
+{
+    uint64_t x = 0;
+    for (unsigned sh = 0; sh < 64; sh += 7) {
+        if (*q >= n) return -1;
+        unsigned char c = p[(*q)++];
+        x |= (uint64_t)(c & 127) << sh;
+        if (!(c & 128)) { *v = x; return 0; }
+    }
+    return -1;
+}
+
+static void wr_v(unsigned char *p, size_t *n, uint64_t v)
+{
+    while (v >= 128) { p[(*n)++] = (unsigned char)(v | 128); v >>= 7; }
+    p[(*n)++] = (unsigned char)v;
+}
+
+static int gen2(void *state, sr_src *src, uint64_t i, const sr_seg *s, const unsigned char *content, const unsigned char *rec,
+                unsigned char *out, char *err, size_t errlen)
+{
+    if (s->kind != K_PACK) return gen(NULL, src, i, s, content, rec, out, err, errlen);
+    size_t rn = (size_t)s->r_n, q = 1;
+    uint64_t nch, cn;
+    uint32_t *ch = NULL;
+    int rc = VG_ERR;
+    if (rd_v(rec, rn, &q, &nch) || nch > rn) goto bad;
+    ch = malloc((size_t)(nch ? nch : 1) * sizeof *ch);
+    if (!ch) { sr_seterr(err, errlen, "rnc: out of memory"); return VG_ERR; }
+    for (uint64_t k = 0; k < nch; ++k) {
+        uint64_t v;
+        if (rd_v(rec, rn, &q, &v) || v > 0xffffffffu) goto bad;
+        ch[k] = (uint32_t)v;
+    }
+    if (rd_v(rec, rn, &q, &cn) || cn > rn - q) goto bad;
+    const unsigned char *corr = rec + q, *tail = rec + q + cn;
+    size_t tn = rn - q - (size_t)cn;
+    if (tn > s->n) goto bad;
+    size_t m = propack_build(state, (int)s->arg, rec[0], ch, (size_t)nch, content, (size_t)s->c_n, corr, (size_t)cn, out, (size_t)s->n);
+    if (m != s->n - tn) goto bad;
+    memcpy(out + m, tail, tn);
+    rc = VG_OK;
+    goto done;
+bad:
+    sr_seterr(err, errlen, "rnc: the stream is not made again by ProPack's packer from its record");
+done:
+    free(ch);
+    return rc;
+}
+
+static void *g2_new(const unsigned char *head, size_t head_n, char *err, size_t errlen)
+{
+    (void)head;
+    if (head_n) { sr_seterr(err, errlen, "rnc: the record's head does not read"); return NULL; }
+    propack *w = propack_new();
+    if (!w) sr_seterr(err, errlen, "rnc: out of memory");
+    return w;
+}
+
+static void g2_free(void *state) { propack_free(state); }
+
+static const sr_plugin SP2 = { "rnc", { 'V', 'G', 'R', 'N', 'C', '0', '0', '2' }, 2, gen2, g2_new, g2_free, g2_check };
+
+/* the K_PACK record for packer `model` (malloc'd), or NULL when its shape does not fit */
+static unsigned char *pack_record(propack *w, int model, const unsigned char *src, size_t pn, size_t used, const unsigned char *dec,
+                                  size_t dn, size_t *rn)
+{
+    unsigned lead;
+    uint32_t *ch;
+    size_t nch, cn;
+    unsigned char *corr;
+    if (propack_corrections(w, model, src, pn, dec, dn, &lead, &ch, &nch, &corr, &cn)) return NULL;
+    unsigned char *r = malloc(1 + 10 + nch * 5 + 10 + cn + (pn - used));
+    if (r) {
+        size_t n = 0;
+        r[n++] = (unsigned char)lead;
+        wr_v(r, &n, nch);
+        for (size_t k = 0; k < nch; ++k) wr_v(r, &n, ch[k]);
+        wr_v(r, &n, cn);
+        memcpy(r + n, corr, cn); n += cn;
+        memcpy(r + n, src + used, pn - used); n += pn - used;
+        *rn = n;
+    }
+    free(ch); free(corr);
+    return r;
+}
+
 static int rnc_recognise(const vg_reader *c)
 {
     uint64_t dn, pn;
@@ -69,13 +174,17 @@ static int rnc_list(const vg_reader *c, vg_member_fn fn, void *user, char *err, 
     return rc;
 }
 
-static int rnc_decode(const vg_reader *c, vg_writer *content, vg_writer *record, char *err, size_t errlen)
+static int rnc_decode_v(const vg_reader *c, int v2, vg_writer *content, vg_writer *record, char *err, size_t errlen)
 {
     uint64_t dn, pn;
     if (!head(c, &dn, &pn)) { sr_seterr(err, errlen, "rnc: not a ProPack method 1 file (its header and sizes)"); return VG_ERR; }
     int rc = VG_ERR;
     unsigned char *src = malloc((size_t)pn), *dec = malloc(dn ? (size_t)dn : 1), *words = malloc((size_t)pn);
-    sr_build *b = sr_build_new(&SP, content, record, NULL, 0, err, errlen);
+    unsigned char *pr[2] = { NULL, NULL };
+    size_t prn[2] = { 0, 0 };
+    int how = 0;   /* 1, 2: by packer 1, 2; 3: by words; 0: kept */
+    propack *w = NULL;
+    sr_build *b = sr_build_new(v2 ? &SP2 : &SP, content, record, NULL, 0, err, errlen);
     if (!b) goto done;
     if (!src || !dec || !words) { sr_seterr(err, errlen, "rnc: out of memory"); goto done; }
     if (sr_rd(c, 18, src, (size_t)pn) != VG_OK) { sr_seterr(err, errlen, "rnc: the file does not read"); goto done; }
@@ -84,18 +193,44 @@ static int rnc_decode(const vg_reader *c, vg_writer *content, vg_writer *record,
     memcpy(words + wn, src + used, (size_t)pn - used);   /* (the stream's bytes past its last word) */
     wn += (size_t)pn - used;
     if (sr_raw(b, c, 0, 18, err, errlen) != VG_OK) goto done;
-    int r = sr_check(b, sr_build_count(b), K_WORDS, 0, src, pn, dec, dn, words, wn, err, errlen);
-    if (r < 0) goto done;
-    if (r && sr_put(b, K_WORDS, 0, pn, dec, dn, words, wn, err, errlen) != VG_OK) goto done;
-    if (!r && sr_keep(b, src, pn, dec, dn, err, errlen) != VG_OK) goto done;
+    if (v2) {
+        /* the first packer, else the second */
+        w = propack_new();
+        if (!w) { sr_seterr(err, errlen, "rnc: out of memory"); goto done; }
+        for (int m = 0; m < 2 && !how; ++m) {
+            pr[m] = pack_record(w, m + 1, src, (size_t)pn, used, dec, (size_t)dn, &prn[m]);
+            if (!pr[m]) continue;
+            int r = sr_check(b, sr_build_count(b), K_PACK, (uint32_t)(m + 1), src, pn, dec, dn, pr[m], prn[m], err, errlen);
+            if (r < 0) goto done;
+            if (r) {
+                if (sr_put(b, K_PACK, (uint32_t)(m + 1), pn, dec, dn, pr[m], prn[m], err, errlen) != VG_OK) goto done;
+                how = m + 1;
+            }
+        }
+    }
+    if (!how) {
+        int r = sr_check(b, sr_build_count(b), K_WORDS, 0, src, pn, dec, dn, words, wn, err, errlen);
+        if (r < 0) goto done;
+        if (r && sr_put(b, K_WORDS, 0, pn, dec, dn, words, wn, err, errlen) != VG_OK) goto done;
+        if (!r && sr_keep(b, src, pn, dec, dn, err, errlen) != VG_OK) goto done;
+        how = r ? 3 : 0;
+    }
     if (sr_raw(b, c, 18 + pn, c->size - 18 - pn, err, errlen) != VG_OK) goto done;
     rc = sr_finish(b, c->size, err, errlen);
-    if (rc == VG_OK) sr_seterr(err, errlen, r ? "rnc: made again from %llu bytes of words" : "rnc: kept", (unsigned long long)wn);
+    if (rc == VG_OK) {
+        if (how == 1 || how == 2) sr_seterr(err, errlen, "rnc: made again by ProPack's %s packer from %llu bytes of record", how == 1 ? "first" : "second", (unsigned long long)prn[how - 1]);
+        else sr_seterr(err, errlen, how ? "rnc: made again from %llu bytes of words" : "rnc: kept", (unsigned long long)wn);
+    }
 done:
     sr_build_free(b);
+    propack_free(w);
+    free(pr[0]); free(pr[1]);
     free(src); free(dec); free(words);
     return rc;
 }
+
+static int rnc_decode(const vg_reader *c, vg_writer *content, vg_writer *record, char *err, size_t errlen) { return rnc_decode_v(c, 0, content, record, err, errlen); }
+static int rnc2_decode(const vg_reader *c, vg_writer *content, vg_writer *record, char *err, size_t errlen) { return rnc_decode_v(c, 1, content, record, err, errlen); }
 
 static uint64_t rnc_encoded_size(const vg_reader *content, const vg_reader *record, char *err, size_t errlen) { return sr_encoded_size(&SP, content, record, err, errlen); }
 static void *rnc_encoder_open(const vg_reader *content, const vg_reader *record, char *err, size_t errlen) { return sr_enc_open(&SP, content, record, err, errlen); }
@@ -107,5 +242,16 @@ const vg_plugin vg_plugin_rnc = {
     VG_PLUGIN_ABI, "RNC", 1,
     "Rob Northen ProPack method 1 (\"RNC\\1\": Dungeon Keeper .dat .raw): the stream made again from its bit words (the packer is closed); record RNC/1",
     rnc_recognise, rnc_list, rnc_decode, rnc_encoded_size, rnc_encoder_open, rnc_encode, rnc_encoder_close,
+    0, NULL, NULL, NULL, NULL   /* no side inputs */
+};
+
+static uint64_t rnc2_encoded_size(const vg_reader *content, const vg_reader *record, char *err, size_t errlen) { return sr_encoded_size(&SP2, content, record, err, errlen); }
+static void *rnc2_encoder_open(const vg_reader *content, const vg_reader *record, char *err, size_t errlen) { return sr_enc_open(&SP2, content, record, err, errlen); }
+
+/* ---- arc-codecs-b (12-22): ProPack's packers ---- */
+const vg_plugin vg_plugin_rnc2 = {
+    VG_PLUGIN_ABI, "RNC", 2,
+    "Rob Northen ProPack method 1 (\"RNC\\1\": Dungeon Keeper .dat .raw): the stream made again as ProPack's packer makes it (two packers inferred), steered by a few corrections; else from its bit words; record RNC/2",
+    rnc_recognise, rnc_list, rnc2_decode, rnc2_encoded_size, rnc2_encoder_open, rnc_encode, rnc_encoder_close,
     0, NULL, NULL, NULL, NULL   /* no side inputs */
 };
