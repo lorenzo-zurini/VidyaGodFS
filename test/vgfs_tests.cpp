@@ -14115,3 +14115,78 @@ TEST(arc_gamekeys_through_the_host) {
         CHECK(X.Ok && M && X.C == Body && X.R.size() == 20 + 2 * (36 + 3) + (V.size() - D));
     }
 }
+
+// ==========================================================================
+// arc-gamekeys-b (12-22; their own tests: test/plugins/test_gtaimg.c, test_rofs.c): a VER2 .img and a VER1 .img with its
+// .dir (a side input) listed through the host, every file a range of the .img; a Resident Evil 3 volume made again bit
+// for bit by ROFS version 2 (hicomp's model 2).
+// ==========================================================================
+TEST(arc_gamekeys_b_through_the_host) {
+    auto U32 = [](std::vector<uint8_t> &B, uint32_t V) { for (int I = 0; I < 4; ++I) B.push_back(uint8_t(V >> (8 * I))); };
+    auto Name = [](std::vector<uint8_t> &B, const std::string &N) { for (size_t I = 0; I < 24; ++I) B.push_back(I < N.size() ? uint8_t(N[I]) : 0); };
+    // ---- GTAIMG2: two files after the directory
+    {
+        std::vector<uint8_t> A = { 'V', 'E', 'R', '2' };
+        U32(A, 2);
+        U32(A, 1); A.push_back(2); A.push_back(0); A.push_back(0); A.push_back(0); Name(A, "infernus.dff");
+        U32(A, 3); A.push_back(1); A.push_back(0); A.push_back(0); A.push_back(0); Name(A, "infernus.txd");
+        A.resize(4 * 2048, 0x5A);
+        const vg_plugin *P = plugins::Find("GTAIMG2", 1);
+        CHECK(P != nullptr);
+        if (!P) return;
+        std::vector<plugins::Member> Ms; std::string Err;
+        MemByteSource Src(A);
+        CHECK(plugins::List(*P, Src, Ms, Err));
+        const plugins::Member *D = NxFind(Ms, "infernus.dff"), *T = NxFind(Ms, "infernus.txd");
+        CHECK(D && D->where == VG_IN_CONTAINER && D->extents.size() == 1 && D->extents[0].at == 2048 && D->size == 4096);
+        CHECK(T && T->extents[0].at == 3 * 2048 && T->size == 2048);
+    }
+    // ---- GTAIMG1: the directory is the side input
+    {
+        std::vector<uint8_t> Dir, Img(3 * 2048, 0x33);
+        U32(Dir, 0); U32(Dir, 2); Name(Dir, "radar00.txd");
+        U32(Dir, 2); U32(Dir, 1); Name(Dir, "BET.ifp");
+        const vg_plugin *P = plugins::Find("GTAIMG1", 1);
+        CHECK(P != nullptr && P->nsides == 1);
+        if (!P) return;
+        std::vector<plugins::Member> Ms; std::string Err;
+        MemByteSource Src(Img);
+        CHECK(plugins::List(*P, Src, Ms, Err, { std::make_shared<MemByteSource>(Dir) }));
+        const plugins::Member *R = NxFind(Ms, "radar00.txd"), *B = NxFind(Ms, "BET.ifp");
+        CHECK(R && R->extents[0].at == 0 && R->size == 4096 && B && B->extents[0].at == 4096 && B->size == 2048);
+        Ms.clear();
+        CHECK(!plugins::List(*P, Src, Ms, Err, { std::make_shared<MemByteSource>(std::vector<uint8_t>(Dir.begin(), Dir.end() - 1)) }));
+    }
+    // ---- ROFS 2: one NotComp file (the version's model only shapes Hi_Comp records; the volume is made again)
+    {
+        std::vector<uint8_t> V;
+        for (uint32_t W : { 3u, 1u, 4u, 0x10100u, 0x400u }) U32(V, W);
+        V.push_back(0); for (char C : std::string("DATA")) V.push_back(uint8_t(C)); V.push_back(0);
+        U32(V, 0x200); const size_t DszAt = V.size(); U32(V, 0);
+        for (char C : std::string("ETC")) V.push_back(uint8_t(C)); V.push_back(0);
+        V.resize(0x1000, 0);
+        U32(V, 1); const size_t E0 = V.size(); U32(V, 0); U32(V, 0); for (char C : std::string("B.VB")) V.push_back(uint8_t(C)); V.push_back(0);
+        for (int I = 0; I < 4; ++I) V[DszAt + size_t(I)] = uint8_t(uint32_t(V.size() - 0x1000) >> (8 * I));
+        V.resize(0x1800, 0);
+        const std::string B = "plain sound bytes, not compressed";
+        V.push_back(24); V.push_back(0); V.push_back(1); V.push_back(0); U32(V, uint32_t(B.size()));
+        for (int J = 0; J < 7; ++J) V.push_back(uint8_t("NotComp"[J] ^ (B.size() % 20)));
+        V.push_back(B.size() % 20);
+        U32(V, 0); U32(V, uint32_t(B.size()));
+        // the game's XOR stream for key 0, applied here as the game removes it
+        std::vector<uint8_t> Blk(B.begin(), B.end());
+        static const uint16_t Runs[64] = { 230, 420, 230, 453, 304, 232, 987, 139, 321, 398, 942, 313, 240, 634, 713, 432, 503, 129, 312, 645,
+            602, 347, 783, 821, 740, 502, 323, 209, 823, 901, 123, 198, 821, 321, 390, 673, 589, 834, 507, 997, 432, 109, 320, 192, 902, 363, 523,
+            154, 577, 222, 350, 858, 603, 340, 104, 744, 801, 113, 432, 562, 729, 611, 356, 656 };
+        uint32_t S = 0;
+        auto Step = [&]() { S = S * 0x5D588B65u + 0x8000000Bu; return S >> 24; };
+        unsigned X = Step(), Run = Step() % 63, Cnt = 0;
+        for (auto &C : Blk) { if (Cnt > Runs[Run]) { Run = Step() % 63; X = Step(); Cnt = 0; } C ^= uint8_t(X); ++Cnt; }
+        V.insert(V.end(), Blk.begin(), Blk.end());
+        for (int I = 0; I < 4; ++I) { V[E0 + size_t(I)] = uint8_t(uint32_t(0x1800 / 8) >> (8 * I)); V[E0 + 4 + size_t(I)] = uint8_t(uint32_t(V.size() - 0x1800) >> (8 * I)); }
+        V.resize((V.size() + 2047) / 2048 * 2048, 0);
+        NxCoded Xc = NxRound("ROFS", 2, V);
+        const plugins::Member *M = NxFind(Xc.Ms, "DATA/ETC/B.VB");
+        CHECK(Xc.Ok && M && M->size == B.size() && Xc.R.size() > 8 && std::memcmp(Xc.R.data(), "VGROFS2", 7) == 0);
+    }
+}
