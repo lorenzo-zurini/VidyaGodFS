@@ -16952,3 +16952,49 @@ TEST(arc_audit_plain_audit_plugins_through_the_host) {
               && M->extents.size() == 1 && M->extents[0].at == 8 + DataAt);
     }
 }
+
+// ==========================================================================
+// arc-rulings (12-22): the coordinator's rulings on the plain audit's section 4, through the host (their own tests:
+// test/plugins/test_ampvtc.c, ...). AMPVTC 1: an Amplify Texture cache (a GUID, an index, one page record of four JPEG
+// files and four zlib planes) lists every part as a range of the container.
+// ==========================================================================
+TEST(arc_rulings_whole_files_listed_through_the_host) {
+    std::string Err;
+    auto ListOf = [&](const char *Name, uint32_t V, const std::vector<uint8_t> &F, std::vector<plugins::Member> &Ms) {
+        const vg_plugin *Pl = plugins::Find(Name, V);
+        CHECK(Pl != nullptr);
+        if (!Pl) return false;
+        MemByteSource Src(F);
+        return plugins::List(*Pl, Src, Ms, Err);
+    };
+    // AMPVTC 1: GUID, a 1,024-byte index the record's head covers the last 8 bytes of, one record (4 JPEG, 4 zlib)
+    {
+        std::vector<uint8_t> A(16 + 1024 - 8, 0xFF);
+        const size_t Rec = A.size();
+        A.insert(A.end(), { 0x35, 0x05, 0, 0 });
+        A.resize(Rec + 36, 0);
+        std::vector<size_t> At;
+        for (int K = 0; K < 8; ++K) {
+            std::vector<uint8_t> Part;
+            if (K < 4) {
+                Part = { 0xFF, 0xD8, 0xFF, 0xE0, 0, 16, 'J', 'F', 'I', 'F', 0, 1, 1, 0, 0, 1, 0, 1, 0, 0,
+                         0xFF, 0xDA, 0, 8, 1, 1, 0, 0, 0x3F, 0, uint8_t(K), 0x12, 0x34, 0xFF, 0xD9 };
+            } else {
+                std::vector<uint8_t> Plane(500, uint8_t(0x80 + K));
+                uLongf Zn = compressBound(uLong(Plane.size()));
+                Part.resize(Zn);
+                compress2(Part.data(), &Zn, Plane.data(), uLong(Plane.size()), 1);
+                Part.resize(Zn);
+            }
+            const uint32_t N = uint32_t(Part.size());
+            for (int I = 0; I < 4; ++I) A[Rec + 4 + 4 * K + I] = uint8_t(N >> (24 - 8 * I));
+            At.push_back(A.size());
+            A.insert(A.end(), Part.begin(), Part.end());
+        }
+        std::vector<plugins::Member> Ms;
+        const plugins::Member *J = nullptr, *Z = nullptr;
+        CHECK(ListOf("AMPVTC", 1, A, Ms) && Ms.size() == 8 && (J = NxFind(Ms, "000000_2.jpg")) && J->where == VG_IN_CONTAINER
+              && J->extents.size() == 1 && J->extents[0].at == At[2] && J->size == 35
+              && (Z = NxFind(Ms, "000000_7.zlib")) && Z->extents[0].at == At[7] && Z->size == A.size() - At[7]);
+    }
+}

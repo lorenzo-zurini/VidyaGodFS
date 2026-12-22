@@ -457,6 +457,9 @@ extern const vg_plugin vg_plugin_dsnd;
 extern const vg_plugin vg_plugin_easchl2;
 extern const vg_plugin vg_plugin_cricsb;
 /* (end arc-audit) */
+/* arc-rulings */
+extern const vg_plugin vg_plugin_ampvtc;
+/* (end arc-rulings) */
 /* (end archives-1221) */
 const vg_plugin *const vg_plugins[] = {
     &vg_plugin_afs,
@@ -907,6 +910,9 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_easchl2,
     &vg_plugin_cricsb,
     /* (end arc-audit) */
+    /* arc-rulings */
+    &vg_plugin_ampvtc,
+    /* (end arc-rulings) */
     /* (end archives-1221) */
     NULL
 };
