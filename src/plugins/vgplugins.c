@@ -293,6 +293,7 @@ extern const vg_plugin vg_plugin_neolite;
 /* (end arc-installers2) */
 /* arc-installers2-b */
 extern const vg_plugin vg_plugin_neolite2;
+extern const vg_plugin vg_plugin_vise;
 /* (end arc-installers2-b) */
 /* (end archives-1221) */
 const vg_plugin *const vg_plugins[] = {
@@ -580,6 +581,7 @@ const vg_plugin *const vg_plugins[] = {
     /* (end arc-installers2) */
     /* arc-installers2-b */
     &vg_plugin_neolite2,
+    &vg_plugin_vise,
     /* (end arc-installers2-b) */
     /* (end archives-1221) */
     NULL
