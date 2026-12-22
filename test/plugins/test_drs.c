@@ -135,6 +135,11 @@ int main(void)
     /* damaged */
     unsigned char *x = malloc(sizeof A);
     memcpy(x, A, sizeof A); w32(x + 64 + 12 * 2 + 8, 1000);                     CHECK(list(x, n, &L, err, sizeof err) == VG_ERR && strstr(err, "do not fit"));
+    {   /* the last table's entries one past the end (fewer than the archive's whole size would hold) */
+        const uint32_t at = r32(A + 64 + 12 * 2 + 4);
+        memcpy(x, A, sizeof A); w32(x + 64 + 12 * 2 + 8, (uint32_t)((n - at) / 12 + 1));
+        CHECK(list(x, n, &L, err, sizeof err) == VG_ERR && strstr(err, "do not fit"));
+    }
     memcpy(x, A, sizeof A); w32(x + 64 + 36 + 12 * 1 + 8, 5000);                CHECK(list(x, n, &L, err, sizeof err) == VG_ERR && strstr(err, "outside"));
     memcpy(x, A, sizeof A); w32(x + 64 + 36 + 12 * 1 + 4, 64);                  CHECK(list(x, n, &L, err, sizeof err) == VG_ERR && strstr(err, "outside"));
     memcpy(x, A, sizeof A); w32(x + 64 + 36 + 4, (uint32_t)n - 99);             CHECK(list(x, n, &L, err, sizeof err) == VG_ERR && strstr(err, "outside"));
