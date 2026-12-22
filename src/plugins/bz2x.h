@@ -80,6 +80,12 @@ typedef struct bz2x_dec bz2x_dec;
 bz2x_dec *bz2x_dec_new(void);
 void bz2x_dec_free(bz2x_dec *d);
 void bz2x_dec_start(bz2x_dec *d, bz2x_in_fn in, void *user);
+/* NSIS's bzip2 (the NSIS installers' own fork of bzip2 1.0.0): no "BZh" header (the block size is NSIS's build setting:
+ * `level`), each block's magic is its first byte 0x31 alone with no CRC and no randomised bit, then the 24-bit original
+ * pointer and the block as bzip2's; the stream ends with the byte 0x17 alone (no combined CRC), then zero bits to a
+ * byte. Code lengths go to 20 (bzip2 1.0.0's). Nothing is checked by a CRC: the caller checks what it decodes. randbit:
+ * NSIS 2.0's betas still write the randomised bit after the 0x31 (always 0 from their compressor; a set one decodes). */
+void bz2x_dec_start_nsis(bz2x_dec *d, bz2x_in_fn in, void *user, unsigned level, int randbit);
 int bz2x_dec_read(bz2x_dec *d, unsigned char *out, size_t cap, size_t *made);
 uint64_t bz2x_dec_used(const bz2x_dec *d);   /* after BZ2X_END: the stream's bytes */
 
@@ -103,6 +109,11 @@ int bz2x_block(bz2x_enc *e, const unsigned char *d, size_t n, unsigned level, co
  * size `level` into dst: its length, or SIZE_MAX when it does not fit cap bytes (BZ2X_BOUND(n) always fits) or out of
  * memory. */
 size_t bz2x_compress(bz2x_enc *e, unsigned char *dst, size_t cap, const unsigned char *src, size_t n, unsigned level);
+/* The stream NSIS's bzip2 (bz2x_dec_start_nsis) makes of src[0, n) at block size `level`: bzip2 1.0.0's compressor (code
+ * lengths capped at 20, not 17), its blocks framed as NSIS frames them (randbit: NSIS 2.0 beta's framing). As
+ * bz2x_compress otherwise. */
+size_t bz2x_compress_nsis(bz2x_enc *e, unsigned char *dst, size_t cap, const unsigned char *src, size_t n, unsigned level,
+                          int randbit);
 
 #ifdef __cplusplus
 }
