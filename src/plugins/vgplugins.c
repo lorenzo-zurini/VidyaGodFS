@@ -351,6 +351,7 @@ extern const vg_plugin vg_plugin_aoecpn;
 /* (end arc-small3) */
 /* arc-small3-b */
 extern const vg_plugin vg_plugin_lzexe;
+extern const vg_plugin vg_plugin_mw2pack;
 /* (end arc-small3-b) */
 /* (end archives-1221) */
 const vg_plugin *const vg_plugins[] = {
@@ -696,6 +697,7 @@ const vg_plugin *const vg_plugins[] = {
     /* (end arc-small3) */
     /* arc-small3-b */
     &vg_plugin_lzexe,
+    &vg_plugin_mw2pack,
     /* (end arc-small3-b) */
     /* (end archives-1221) */
     NULL
