@@ -457,6 +457,10 @@ extern const vg_plugin vg_plugin_dsnd;
 extern const vg_plugin vg_plugin_easchl2;
 extern const vg_plugin vg_plugin_cricsb;
 /* (end arc-audit) */
+/* arc-screen1 */
+extern const vg_plugin vg_plugin_fpdat;
+extern const vg_plugin vg_plugin_fpdatraw;
+/* (end arc-screen1) */
 /* (end archives-1221) */
 const vg_plugin *const vg_plugins[] = {
     &vg_plugin_afs,
@@ -907,6 +911,10 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_easchl2,
     &vg_plugin_cricsb,
     /* (end arc-audit) */
+    /* arc-screen1 */
+    &vg_plugin_fpdat,
+    &vg_plugin_fpdatraw,
+    /* (end arc-screen1) */
     /* (end archives-1221) */
     NULL
 };
