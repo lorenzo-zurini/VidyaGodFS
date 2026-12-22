@@ -295,6 +295,20 @@ static ptest_buf make_pk(unsigned ver, const unsigned char *img, size_t n, const
 
 static void case_pklite(void)
 {
+    /* known answers of PKLITE's parse: "bcdabXXabcd": at 7 a 2-byte match ("ab"), at 8 a 3-byte one ("bcd"): a literal,
+     * then the 3-byte match (flag word 0xDF00: 8 literals, a match, length code 11, high byte 0); and a 3-byte pattern
+     * repeated 8192 bytes on (one more than PKLITE's window): literals (the stream's length and CRC-32) */
+    {
+        static const unsigned char want[14] = { 0x00, 0xDF, 0x6D, 0x6D, 0x69, 0x6D, 0x69, 0x52, 0x51, 0x69, 0x08, 0x01, 0x00, 0xFF };
+        unsigned char s[20000];
+        CHECK(pkl_encode(PKL_LARGE | PKL_EXTRA, (const unsigned char *)"bcdabXXabcd", 11, NULL, 0, NULL, 0, s, sizeof s) == 14 && memcmp(s, want, 14) == 0);
+        unsigned char *w = calloc(8200, 1);
+        for (int i = 0; i < 8200; ++i) w[i] = (unsigned char)(i * 7 % 251 + (i / 251) % 3);
+        memcpy(w, "QZJ", 3); memcpy(w + 8192, "QZJ", 3);
+        const size_t l = pkl_encode(PKL_LARGE | PKL_EXTRA, w, 8195, NULL, 0, NULL, 0, s, sizeof s);
+        CHECK(l == 402 && crc32(0, s, 402) == 0x25f42200u);
+        free(w);
+    }
     /* the codec: round trips in both models, with corrections that force other items, and segment changes */
     for (int large = 0; large <= 1; ++large) {
         const unsigned flags = large ? PKL_LARGE | PKL_EXTRA : 0;
