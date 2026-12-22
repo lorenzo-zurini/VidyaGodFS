@@ -16001,6 +16001,32 @@ TEST(arc_installers6_through_the_host) {
 }
 
 // ==========================================================================
+// arc-small5-d (12-22): ICODFIN listed through the host (its own test: test/plugins/test_smallarc5d.c)
+// ==========================================================================
+TEST(arc_small5_d_ico_inner_df_through_the_host) {
+    auto U32Le = [](std::vector<uint8_t> &B, uint32_t V) { for (int I = 0; I < 4; ++I) B.push_back(uint8_t(V >> (8 * I))); };
+    std::vector<uint8_t> A;
+    U32Le(A, 2); U32Le(A, 16 + 548 * 2);
+    for (int I = 0; I < 8; ++I) A.push_back(0xDD);
+    const char *Names[2] = { "sound/ICO_SE/com_amb.bd", "icon/icon.sys" };
+    const uint32_t Sizes[2] = { 700, 300 };
+    for (int K = 0; K < 2; ++K) {
+        U32Le(A, uint32_t(K + 1)); U32Le(A, 11); U32Le(A, 1); U32Le(A, Sizes[K]);
+        size_t At = A.size(); A.resize(At + 532, 0xFF); std::memcpy(A.data() + At, Names[K], std::strlen(Names[K]) + 1);
+    }
+    for (uint32_t I = 0; I < 1000; ++I) A.push_back(uint8_t(I * 13));
+    const vg_plugin *P = plugins::Find("ICODFIN", 1);
+    CHECK(P != nullptr);
+    if (P) {
+        MemByteSource Src(A);
+        std::vector<plugins::Member> Ms; std::string Err;
+        CHECK(plugins::List(*P, Src, Ms, Err));
+        const plugins::Member *M = NxFind(Ms, "icon/icon.sys");
+        CHECK(M && M->where == VG_IN_CONTAINER && M->size == 300 && M->extents.size() == 1 && M->extents[0].at == 16 + 548 * 2 + 700);
+    }
+}
+
+// ==========================================================================
 // arc-small5-c (12-22): JAUDIOAA listed and ICODF made again through the host (their own tests:
 // test/plugins/test_smallarc5c.c, test_icodf.c)
 // ==========================================================================
