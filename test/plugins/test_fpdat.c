@@ -15,7 +15,7 @@
 
 #include <zlib.h>
 
-extern const vg_plugin vg_plugin_fpdat, vg_plugin_fpdatraw, vg_plugin_gzip;
+extern const vg_plugin vg_plugin_fpdat, vg_plugin_fpdatraw, vg_plugin_gzip, vg_plugin_fpdath, vg_plugin_fpdatrawh;
 static const vg_plugin *P = &vg_plugin_fpdat, *R = &vg_plugin_fpdatraw;
 
 static void b_u64(ptest_buf *b, uint64_t v) { b_u32(b, (uint32_t)v); b_u32(b, (uint32_t)(v >> 32)); }
@@ -83,6 +83,15 @@ static int list_s(const vg_plugin *X, const unsigned char *d, size_t dn, const p
     l->order_ok = l->parents_ok = 1;
     return X->list_sides(&c, s, ps_collect, l, err, 256);
 }
+/* the .idx-only forms (FPDATH, FPDATRAWH): one side */
+static int list_h(const vg_plugin *X, const unsigned char *d, size_t dn, const ptest_buf *ix, listing *l, char *err)
+{
+    ptest_mem m, a;
+    vg_reader c = ptest_reader(&m, d, dn), s[1] = { ptest_reader(&a, ix->p, ix->n) };
+    memset(l, 0, sizeof *l);
+    l->order_ok = l->parents_ok = 1;
+    return X->list_sides(&c, s, ps_collect, l, err, 256);
+}
 static int decode_s(const unsigned char *d, size_t dn, const ptest_buf *ix, const ptest_buf *st, ptest_buf *co, ptest_buf *rec, char *err)
 {
     ptest_mem m, a, b;
@@ -138,6 +147,19 @@ static void test_fpdat(void)
     }
     ps_free_listing(&l);
     free(gc.p); free(gr.p);
+    {   /* FPDATH: the .idx alone, every resource by its hash, the same places, the same content and record */
+        const vg_plugin *H = &vg_plugin_fpdath;
+        CHECK(H->nsides == 1 && H->recognise(&c) == 1);
+        CHECK(list_h(H, DAT.p, DAT.n, &IDX, &l, err) == VG_OK && l.n == 5);
+        const lmember *y = ps_find(&l, "06a7bdeb");
+        CHECK(y && y->at == x->at && y->size == 9000);
+        CHECK(ps_find(&l, "0398d60d") && ps_find(&l, "20000000"));
+        ps_free_listing(&l);
+        ptest_mem q, qa; vg_reader dc = ptest_reader(&q, DAT.p, DAT.n), si[1] = { ptest_reader(&qa, IDX.p, IDX.n) };
+        ptest_buf c2 = { 0 }, r2 = { 0 }; vg_writer cw2 = ptest_writer(&c2), rw2 = ptest_writer(&r2);
+        CHECK(H->decode_sides(&dc, si, &cw2, &rw2, err, sizeof err) == VG_OK && c2.n == co.n && !memcmp(c2.p, co.p, co.n) && r2.n == rec.n && !memcmp(r2.p, rec.p, rec.n));
+        free(c2.p); free(r2.p);
+    }
 
     /* refusals */
     ptest_buf ix2, st2;
@@ -229,6 +251,8 @@ static void test_raw(void)
     CHECK(R->recognise(&c) == 1 && R->nsides == 2 && R->decode_sides == NULL && R->encoded_size_sides == NULL);
     CHECK(list_s(R, d.p, d.n, &ix, &st, &l, err) == VG_OK && l.n == 7 && l.order_ok && l.parents_ok);
     for (int i = 0; i < 4; ++i) { const lmember *x = ps_find(&l, nm[i]); CHECK(x && x->where == VG_IN_CONTAINER && x->at == at[i] && x->size == n[i]); }
+    ps_free_listing(&l);
+    CHECK(vg_plugin_fpdatrawh.nsides == 1 && list_h(&vg_plugin_fpdatrawh, d.p, d.n, &ix, &l, err) == VG_OK && l.n == 4 && ps_find(&l, "00000030") && ps_find(&l, "00000030")->at == at[2]);
     ps_free_listing(&l);
     /* a stored record whose bytes and size differ */
     p32(ix.p + 11 + 1 * 29 + 12, 334);

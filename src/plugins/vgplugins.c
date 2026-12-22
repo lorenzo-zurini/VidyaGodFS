@@ -468,6 +468,8 @@ extern const vg_plugin vg_plugin_zbdgw;
 extern const vg_plugin vg_plugin_csrof;
 extern const vg_plugin vg_plugin_bfsnd;
 extern const vg_plugin vg_plugin_wavseq;
+extern const vg_plugin vg_plugin_fpdath;
+extern const vg_plugin vg_plugin_fpdatrawh;
 /* (end arc-screen1) */
 /* (end archives-1221) */
 const vg_plugin *const vg_plugins[] = {
@@ -930,6 +932,8 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_csrof,
     &vg_plugin_bfsnd,
     &vg_plugin_wavseq,
+    &vg_plugin_fpdath,
+    &vg_plugin_fpdatrawh,
     /* (end arc-screen1) */
     /* (end archives-1221) */
     NULL
