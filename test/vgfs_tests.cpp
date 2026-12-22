@@ -16771,7 +16771,8 @@ TEST(arc_refusals2_cab_set_joined_through_the_host) {
 // 1 refuses it) made again bit for bit by CodedSource from content + record. SAP 1: a Resident Evil 2 sound archive (an
 // 8-byte head, then two RIFF WAVE files) listed. PEOVL 3: a program with a cabinet appended after its sections listed as
 // archive.cab and stub.exe. ZSTWRAP 1: a 32-byte "AUPC" head and a zstd frame listed as data.zst. SH4ARC 1, ZBDSND 1 and
-// EAABK 1: a Silent Hill 4 archive, a Zipper sound archive and an EA audio bank, each listed.
+// EAABK 1: a Silent Hill 4 archive, a Zipper sound archive and an EA audio bank, each listed. DSND 1: a Descent II
+// sound pack. EASCHL 2: SCHl streams after a 256-byte head (version 1 does not recognise it).
 // ==========================================================================
 TEST(arc_audit_plain_audit_plugins_through_the_host) {
     auto U16 = [](std::vector<uint8_t> &B, uint32_t V) { B.push_back(uint8_t(V)); B.push_back(uint8_t(V >> 8)); };
@@ -16900,5 +16901,31 @@ TEST(arc_audit_plain_audit_plugins_through_the_host) {
         Put(0x18, Bat); Put(0x14, uint32_t(A.size()));
         std::vector<plugins::Member> Ms;
         CHECK(ListOf("EAABK", A, Ms) && Ms.size() == 1 && Ms[0].path == "1.snd" && Ms[0].extents[0].at == Bat + 64 && Ms[0].size == 136);
+    }
+    // DSND 1: "DSND", 1, two named entries, their bytes after the table
+    {
+        std::vector<uint8_t> A = { 'D', 'S', 'N', 'D' };
+        U32(A, 1); U32(A, 2);
+        auto Ent = [&](const char *Nm, uint32_t Len, uint32_t Off) { std::vector<uint8_t> E(8, 0); std::memcpy(E.data(), Nm, std::strlen(Nm)); A.insert(A.end(), E.begin(), E.end()); U32(A, Len); U32(A, Len); U32(A, Off); };
+        Ent("laser", 30, 0); Ent("explode1", 50, 30);
+        A.resize(A.size() + 80, 0x80);
+        std::vector<plugins::Member> Ms;
+        CHECK(ListOf("DSND", A, Ms) && Ms.size() == 2 && NxFind(Ms, "explode1.raw") && NxFind(Ms, "explode1.raw")->extents[0].at == 12 + 40 + 30);
+    }
+    // EASCHL 2: a 256-byte head, then two SCHl streams
+    {
+        std::vector<uint8_t> A = { 0xFA, 0xCE, 0xA5, 0x8C };
+        A.resize(256, 0);
+        auto Blk = [&](const char *Tag, size_t N) { A.insert(A.end(), Tag, Tag + 4); U32(A, uint32_t(8 + N)); A.resize(A.size() + N, 0x11); };
+        for (int I = 0; I < 2; ++I) { Blk("SCHl", 16); Blk("SCDl", 40); Blk("SCEl", 0); }
+        const vg_plugin *E1 = plugins::Find("EASCHL", 1);
+        vg_reader Er = PcReader(A);
+        CHECK(E1 && E1->recognise(&Er) == 0);
+        const vg_plugin *E2 = plugins::Find("EASCHL", 2);
+        CHECK(E2 != nullptr);
+        if (E2) {
+            MemByteSource Src(A); std::vector<plugins::Member> Ms;
+            CHECK(plugins::List(*E2, Src, Ms, Err) && Ms.size() == 2 && NxFind(Ms, "00000100.asf") && NxFind(Ms, "00000100.asf")->size == 80);
+        }
     }
 }
