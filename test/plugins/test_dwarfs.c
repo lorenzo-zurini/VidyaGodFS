@@ -58,7 +58,7 @@ static const tlayout LAYOUTS[NLAYOUTS] = {
     [STRING] = { 8, 64, { { 1, U32, 0 }, { 2, U32, -32 } }, 2 },
     [STRTAB] = { 17, 136, { { 1, STRING, 0 }, { 3, LIST_U32, 8 }, { 4, BOOL, 16 } }, 3 },
     [OPT_STRTAB] = { 18, 144, { { 1, BOOL, 0 }, { 2, STRTAB, 1 } }, 2 },
-    [ROOT] = { 102, 816, { { 1, LIST_CHUNK, 0 }, { 2, LIST_DIR, 8 }, { 3, LIST_INODE, 16 }, { 4, LIST_U32, 24 }, { 6, LIST_U32, 32 },
+    [ROOT] = { 102, 816, { { 1, LIST_CHUNK, 0 }, { 2, LIST_DIR, -64 }, { 3, LIST_INODE, 16 }, { 4, LIST_U32, 24 }, { 6, LIST_U32, 32 },
                            { 9, LIST_U32, 40 }, { 19, OPT_LIST_DENT, 48 }, { 20, OPT_LIST_U32, 57 }, { 24, OPT_STRTAB, 66 },
                            { 25, OPT_STRTAB, 84 } }, 10 },
 };
@@ -79,14 +79,15 @@ static ptest_buf schema_bytes(void)
 typedef struct meta { unsigned char m[4096]; size_t n; } meta;
 static void m32(meta *M, size_t at, uint32_t v) { for (int i = 0; i < 4; ++i) M->m[at + (size_t)i] = (unsigned char)(v >> (8 * i)); }
 /* a list at byte `field` (its distance and count), items of isize bytes appended: where they go */
-static size_t m_list(meta *M, size_t field, uint32_t count, size_t isize)
+static size_t m_list_from(meta *M, size_t field, size_t base, uint32_t count, size_t isize)
 {
     const size_t at = M->n;
-    m32(M, field, (uint32_t)(at - field));
+    m32(M, field, (uint32_t)(at - base));
     m32(M, field + 4, count);
     M->n += count * isize;
     return at;
 }
+static size_t m_list(meta *M, size_t field, uint32_t count, size_t isize) { return m_list_from(M, field, field, count, isize); }
 
 static const unsigned char *BLOCK0 = (const unsigned char *)"0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789abcdefghij|tail of the first block, 30!!";
 /* (BLOCK0: 100 bytes of a.txt's first chunk, then 30 bytes of b.bin) */
@@ -97,13 +98,13 @@ static ptest_buf metadata_bytes(int packed)
     memset(&M, 0, sizeof M);
     M.n = 102;
     /* chunks: a.txt = block 0 [0, 100) + block 1 [0, 50); b.bin = block 0 [100, 130) */
-    /* (and "hard": a shared file, its group 0's chunks after the unique files': block 0 [0, 100) + block 1 [0, 50) again) */
+    /* (and "hard": a shared file, its group 0's chunks after the unique files': block 1 [0, 50) + block 0 [100, 130)) */
     size_t c = m_list(&M, 0, 5, 12);
-    const uint32_t ch[5][3] = { { 0, 0, 100 }, { 1, 0, 50 }, { 0, 100, 30 }, { 0, 0, 100 }, { 1, 0, 50 } };
+    const uint32_t ch[5][3] = { { 0, 0, 100 }, { 1, 0, 50 }, { 0, 100, 30 }, { 1, 0, 50 }, { 0, 100, 30 } };
     for (int i = 0; i < 5; ++i) for (int k = 0; k < 3; ++k) m32(&M, c + 12 * (size_t)i + 4 * (size_t)k, ch[i][k]);
     /* inodes: 0 root, 1 sub (folders), 2 link, 3 a.txt, 4 b.bin, 5 hard (shared: a.txt) */
     /* directories: first entries 1 (root), 4 (sub), 6 (the end) */
-    c = m_list(&M, 8, 3, 4);
+    c = m_list_from(&M, 8, 0, 3, 4);   /* (a field at a bit offset: its distance counts from the root's byte) */
     m32(&M, c, 1); m32(&M, c + 4, 4); m32(&M, c + 8, 6);
     c = m_list(&M, 16, 6, 4);
     const uint32_t mi[6] = { 0, 0, 1, 2, 2, 2 };
@@ -214,7 +215,7 @@ static void one(const char *label, int elf, int packed)
         for (int i = 0; i < 50; ++i) want[100 + i] = (unsigned char)('A' + i % 26);
         const lmember *a = ps_find(&l, "a.txt"), *h = ps_find(&l, "hard"), *b = ps_find(&l, "sub/b.bin"), *k = ps_find(&l, "sub/link"), *d = ps_find(&l, "sub");
         CHECK(a && a->size == 150 && a->nx == 2 && a->where == VG_IN_CONTENT && memcmp(c.p + a->at, want, 100) == 0 && memcmp(c.p + 130, want + 100, 50) == 0);
-        CHECK(h && h->size == 150 && h->at == 0);
+        CHECK(h && h->size == 80 && h->nx == 2 && h->at == 130 && memcmp(c.p + 130, want + 100, 50) == 0);   /* (block 1 is at 130) */
         CHECK(b && b->size == 30 && b->nx == 1 && memcmp(c.p + b->at, BLOCK0 + 100, 30) == 0);
         CHECK(k && k->kind == VG_LINK);
         CHECK(d && d->kind == VG_DIR);
