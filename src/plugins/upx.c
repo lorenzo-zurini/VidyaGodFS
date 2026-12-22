@@ -11,7 +11,9 @@
  * PE), the method (2 NRV2B, 5 NRV2D, 8 NRV2E with a 32-bit bit buffer; 3, 6, 9 with an 8-bit one; 4, 7, 10 with 16-bit
  * words), the level, the Adler-32 of the unpacked bytes, the Adler-32 of the packed stream, their lengths (u32 each),
  * the original file's size, the filter, its parameter (cto), a count, and a checksum byte. The packed stream follows
- * the pack header directly (in a PE: at the end of the header page, or at the start of the section UPX1). The rest of
+ * the pack header directly (in a PE: at the end of the header page, or at the start of the section UPX1). NetOpSystems'
+ * FEAD Optimizer stubs (Adobe Reader 6.0's self-extractor) are UPX 1.23 with the magic renamed "NOS " and the sections
+ * "NOS0" and "NOS1": read alike (the Adler-32 check holds them to the format). The rest of
  * the program (its headers, the stub, the import table it rebuilds from, the resources it keeps) is around them.
  * FILTER 0x26 (and 0x24, 0x16 alike: the stub's code is the same loop): before packing, each E8 or E9 byte whose 32-bit
  * operand at i, taken as rel + i, gives an address below the code's length A, in a scan of the first S bytes (after a
@@ -71,7 +73,7 @@ static int find_upx(const vg_reader *c, upx *U)
     if (!b || sr_rd(c, 0, b, n) != VG_OK) { free(b); return VG_ERR; }
     int rc = VG_ERR;
     for (size_t i = 0; i + 32 <= n && rc != VG_OK; ++i) {
-        if (memcmp(b + i, "UPX!", 4) != 0) continue;
+        if (memcmp(b + i, "UPX!", 4) != 0 && memcmp(b + i, "NOS ", 4) != 0) continue;   /* (NetOpSystems renamed it) */
         const unsigned char *p = b + i;
         int kind, word;
         if (p[4] < 10 || (method_of(p[6], &kind, &word) != VG_OK && p[6] != 14)) continue;
