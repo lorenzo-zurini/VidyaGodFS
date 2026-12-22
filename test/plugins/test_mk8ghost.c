@@ -1,0 +1,190 @@
+/* test_mk8ghost.c - the MK8GHOST plugin (src/plugins/mk8ghost.c): Mario Kart 8 Deluxe's time-trial ghosts.
+ *
+ * A synthetic ghost laid out as the game's: a 3 KiB head (its section's offset 0xC00, 0x200000, the file's size, a
+ * player's bytes), the replay section (its head's size H, the section's size, the decoded size, N marks, K stream
+ * offsets, more head bytes), then K Yaz0 streams on 64-byte boundaries with zeros after each: two of 32 KiB decoded made
+ * by Nintendo's Switch encoder (yaz0nx.h: kept with no ops), one made by a greedy encoder (kept by the LZ model or its
+ * ops), one of literals only, the last one short. Checked: one member "replay", every stream's decoded bytes back to back;
+ * the record's pieces by kind; a round trip bit for bit (whole, in pieces, at random places). A stream that does not
+ * decode is kept RAW and still made again. Refused: a size at 8 that is not the file's, a section size that is not the
+ * rest, no streams or too many, a first offset that is not H, a stream that is no Yaz0, decoded sizes that do not add up.
+ * Random damage and damaged records: never a crash, never wrong bytes without an error. Extra arguments: real ghosts
+ * (each must round-trip; the record's pieces printed). */
+#include "pconsole.h"
+#include "yaz0nx.h"
+
+static void w32(unsigned char *p, uint32_t v) { p[0] = (unsigned char)v; p[1] = (unsigned char)(v >> 8); p[2] = (unsigned char)(v >> 16); p[3] = (unsigned char)(v >> 24); }
+
+/* a greedy Yaz0 encoder (the longest match in the last 4096 bytes, at least 3), or literals only */
+static ptest_buf greedy(const unsigned char *d, size_t n, int literals_only)
+{
+    ptest_buf b = { 0 };
+    unsigned char h[16] = { 'Y', 'a', 'z', '0', (unsigned char)(n >> 24), (unsigned char)(n >> 16), (unsigned char)(n >> 8), (unsigned char)n };
+    ptest_buf_write(&b, h, 16);
+    size_t i = 0;
+    while (i < n) {
+        size_t code_at = b.n;
+        unsigned char code = 0;
+        ptest_buf_write(&b, &code, 1);
+        for (int k = 0; k < 8 && i < n; ++k) {
+            size_t best = 0, dist = 0;
+            if (!literals_only)
+                for (size_t j = i > 4096 ? i - 4096 : 0; j < i; ++j) {
+                    size_t L = 0;
+                    while (L < 0x111 && i + L < n && d[j + L] == d[i + L]) ++L;
+                    if (L > best) { best = L; dist = i - j; }
+                }
+            if (best >= 3) {
+                size_t dd = dist - 1;
+                if (best >= 0x12) { unsigned char m[3] = { (unsigned char)(dd >> 8), (unsigned char)dd, (unsigned char)(best - 0x12) }; ptest_buf_write(&b, m, 3); }
+                else { unsigned char m[2] = { (unsigned char)(((best - 2) << 4) | (dd >> 8)), (unsigned char)dd }; ptest_buf_write(&b, m, 2); }
+                i += best;
+            } else {
+                code |= (unsigned char)(0x80 >> k);
+                ptest_buf_write(&b, &d[i], 1);
+                ++i;
+            }
+        }
+        b.p[code_at] = code;
+    }
+    return b;
+}
+
+static ptest_buf nx(const unsigned char *d, size_t n)
+{
+    unsigned char h[16] = { 'Y', 'a', 'z', '0', (unsigned char)(n >> 24), (unsigned char)(n >> 16), (unsigned char)(n >> 8), (unsigned char)n };
+    ptest_buf b = { 0 };
+    b.cap = n + n / 8 + 64;
+    b.p = malloc(b.cap);
+    b.n = yaz0nx_encode(h, d, n, b.p, b.cap, NULL);
+    CHECK(b.n != SIZE_MAX);
+    return b;
+}
+
+/* the replay: input frames (a few bytes changing slowly, runs, now and then noise) */
+static unsigned char *replay(size_t n)
+{
+    unsigned char *d = malloc(n);
+    uint64_t s = 777;
+    unsigned char frame[12] = { 0 };
+    for (size_t i = 0; i < n; i += 12) {
+        s ^= s << 13; s ^= s >> 7; s ^= s << 17;
+        if (s % 7 == 0) frame[s % 12] = (unsigned char)(s >> 20);
+        if (s % 97 == 0) for (int k = 0; k < 12; ++k) frame[k] = (unsigned char)(s >> (k * 5));
+        for (int k = 0; k < 12 && i + k < n; ++k) d[i + k] = frame[k];
+    }
+    return d;
+}
+
+#define S0 0xC00u
+#define NMARKS 30u
+#define NSTREAMS 5u
+static const size_t DN[NSTREAMS] = { 32768, 32768, 32768, 32768, 9001 };
+static unsigned char *G;
+static size_t GN, H, AT[NSTREAMS], END[NSTREAMS];
+static unsigned char *DEC;
+static size_t DECN;
+
+static void make(void)
+{
+    DECN = 0;
+    for (unsigned i = 0; i < NSTREAMS; ++i) DECN += DN[i];
+    DEC = replay(DECN);
+    ptest_buf st[NSTREAMS];
+    size_t off = 0;
+    for (unsigned i = 0; i < NSTREAMS; ++i) {
+        st[i] = i < 2 ? nx(DEC + off, DN[i]) : greedy(DEC + off, DN[i], i == 3);
+        off += DN[i];
+    }
+    H = 0x48 + 4 * (NMARKS + NSTREAMS) + 0x500;    /* (more head bytes after the tables) */
+    H = (H + 63) / 64 * 64;
+    size_t at = S0 + H, total = 0;
+    for (unsigned i = 0; i < NSTREAMS; ++i) { AT[i] = at; END[i] = (at + st[i].n + 63) / 64 * 64; at = END[i]; total += st[i].n; }
+    GN = at;
+    G = calloc(GN, 1);
+    w32(G, S0); w32(G + 4, 0x200000); w32(G + 8, (uint32_t)GN);
+    for (size_t k = 12; k < 0x400; ++k) G[k] = (unsigned char)(k * 31 + 7);   /* (the player, the Mii) */
+    unsigned char *s = G + S0;
+    w32(s, 0x9917288B); w32(s + 4, (uint32_t)H); w32(s + 0x34, (uint32_t)(GN - S0)); w32(s + 0x38, (uint32_t)(H + DECN));
+    w32(s + 0x3C, NMARKS); w32(s + 0x40, 0x14ED); w32(s + 0x44, NSTREAMS);
+    for (unsigned k = 0; k < NMARKS; ++k) w32(s + 0x48 + 4 * k, (uint32_t)(H + k * 1000));
+    for (unsigned i = 0; i < NSTREAMS; ++i) w32(s + 0x48 + 4 * NMARKS + 4 * i, (uint32_t)(AT[i] - S0));
+    for (size_t k = 0x48 + 4 * (NMARKS + NSTREAMS); k < H; ++k) s[k] = (unsigned char)(k * 13 + 1);
+    for (unsigned i = 0; i < NSTREAMS; ++i) { memcpy(G + AT[i], st[i].p, st[i].n); free(st[i].p); }
+    (void)total;
+}
+
+int main(int argc, char **argv)
+{
+    P = vg_plugin_find("MK8GHOST", 1);
+    PMAGIC = "VGMK8GH1";
+    CHECK(P != NULL);
+    if (!P) return PTEST_DONE();
+    if (argc > 1) { real_files(argc, argv); return PTEST_DONE(); }
+    make();
+    ptest_buf c, r;
+    listing l;
+    char err[256] = "";
+    {
+        ptest_mem m;
+        vg_reader rr = ptest_reader(&m, G, GN);
+        CHECK(P->recognise(&rr) == 1);
+    }
+    CHECK(do_list(G, GN, NULL, &l, err) == VG_OK && l.n == 1 && l.order_ok);
+    CHECK(round_trip("ghost", G, GN, NULL, &c, &r, 200));
+    CHECK(member_is(&l, &c, "replay", DEC, DECN));
+    vgs_stats st = rec_stats(&r);
+    fprintf(stderr, "  ghost %zu bytes: content %zu, record %zu; pieces %llu, Switch encoder's %llu, model %llu, raw %llu\n", GN, c.n, r.n,
+            (unsigned long long)st.pieces, (unsigned long long)st.yaz0_nx, (unsigned long long)st.yaz0_model, (unsigned long long)st.raw);
+    CHECK(st.pieces == NSTREAMS && st.yaz0_nx == 2 && st.raw == 0);
+    CHECK(r.n < GN / 2);
+    damaged_records(G, GN, &c, &r, NULL);
+    free_listing(&l);
+    free(c.p); free(r.p);
+
+    /* a damaged stream (a match reaching before the stream's start): kept RAW, the container still made again */
+    {
+        unsigned char *b = malloc(GN);
+        memcpy(b, G, GN);
+        b[AT[3] + 17] = 0x0F; b[AT[3] + 16] = 0x00;   /* (the literal-only stream's first flag byte cleared: a match first) */
+        CHECK(round_trip("damaged stream", b, GN, NULL, &c, &r, 50));
+        st = rec_stats(&r);
+        CHECK(st.raw == 1);
+        free(c.p); free(r.p);
+        free(b);
+    }
+    /* refused */
+    {
+        unsigned char *b = malloc(GN);
+        struct { size_t at; uint32_t v; const char *why; } bad[] = {
+            { 8, 0, "size at 8" },
+            { S0 + 0x34, 1, "rest of the file" },
+            { S0 + 0x44, 0, "do not fit" },
+            { S0 + 0x44, 5000, "do not fit" },
+            { S0 + 0x3C, 70000, "do not fit" },
+            { S0 + 0x48 + 4 * NMARKS, 0, "stream 0" },
+            { S0 + 0x48 + 4 * NMARKS + 8, 0, "stream 2" },
+            { S0 + 0x38, 1, "add up" },
+        };
+        for (size_t k = 0; k < sizeof bad / sizeof *bad; ++k) {
+            memcpy(b, G, GN);
+            if (bad[k].v == 1) w32(b + bad[k].at, (uint32_t)(b[bad[k].at] | b[bad[k].at + 1] << 8 | b[bad[k].at + 2] << 16 | (uint32_t)b[bad[k].at + 3] << 24) + 1);
+            else if (bad[k].at == S0 + 0x48 + 4 * NMARKS + 8) w32(b + bad[k].at, (uint32_t)(AT[2] - S0 + 64));
+            else if (bad[k].at == S0 + 0x48 + 4 * NMARKS) w32(b + bad[k].at, (uint32_t)(H + 64));
+            else w32(b + bad[k].at, bad[k].v);
+            ptest_mem m;
+            vg_reader rr = ptest_reader(&m, b, GN);
+            int ok = P->recognise(&rr) == 0 && do_list(b, GN, NULL, &l, err) == VG_ERR && strstr(err, bad[k].why);
+            CHECK(ok);
+            if (!ok) fprintf(stderr, "  case %zu: %s\n", k, err);
+            free_listing(&l);
+        }
+        memcpy(b, G, GN); memcpy(b + AT[2], "Yaz1", 4);
+        CHECK(do_list(b, GN, NULL, &l, err) == VG_ERR && strstr(err, "stream 2")); free_listing(&l);
+        free(b);
+    }
+    fuzz(G, GN, NULL, 300);
+    free(G);
+    free(DEC);
+    return PTEST_DONE();
+}
