@@ -11,7 +11,7 @@
 #include <fcntl.h>
 #include <unistd.h>
 
-extern const vg_plugin vg_plugin_unityress, vg_plugin_unityress2, vg_plugin_jawave, vg_plugin_jawave2, vg_plugin_musyxsamp;
+extern const vg_plugin vg_plugin_unityress, vg_plugin_unityress2, vg_plugin_jawave, vg_plugin_jawave2, vg_plugin_musyxsamp, vg_plugin_musyxsamp2;
 
 static void w32(unsigned char *p, uint32_t v) { p[0] = (unsigned char)v; p[1] = (unsigned char)(v >> 8); p[2] = (unsigned char)(v >> 16); p[3] = (unsigned char)(v >> 24); }
 static void wbe(unsigned char *p, uint32_t v) { p[0] = (unsigned char)(v >> 24); p[1] = (unsigned char)(v >> 16); p[2] = (unsigned char)(v >> 8); p[3] = (unsigned char)v; }
@@ -328,6 +328,21 @@ static void t_musyxsamp(void)
     CHECK(list2(P, RS, 128, SA, n, &L, err) == VG_ERR);
     memset(X, 0, 64); X[0] = 0xFF; X[1] = 0xFF;
     CHECK(list2(P, RS, 128, X, 64, &L, err) == VG_ERR && strstr(err, "no sound"));
+    /* version 2: a Skies .info whose third section (from 512 to 640) is the directory */
+    const vg_plugin *P2 = &vg_plugin_musyxsamp2;
+    memset(X, 0x11, 1024);
+    X[0] = 0; X[1] = 0x40; X[2] = 0; X[3] = 0x50; X[4] = 0; X[5] = 0x80; X[6] = 0; X[7] = 0xA0;   /* (256, 320, 512, 640) */
+    sdir(X + 512, 0);
+    CHECK(list2(P2, RS, 128, X, 1024, &L, err) == VG_OK && L.n == 3 && L.m[1].at == 0 && L.m[1].size == 64);
+    CHECK(list2(P, RS, 128, X, 1024, &L, err) == VG_ERR);                                       /* (version 1: no .info) */
+    n = sdir(SA, 0);
+    CHECK(list2(P2, RS, 128, SA, n, &L, err) == VG_OK && L.n == 3);                              /* (a plain .sdir still) */
+    /* three sections (a fourth offset of 0): the directory runs to the side's end */
+    X[6] = 0; X[7] = 0;
+    CHECK(list2(P2, RS, 128, X, 1024, &L, err) == VG_OK && L.n == 3);
+    X[6] = 0; X[7] = 0xA0;
+    X[7] = 0x98;                                                                                 /* (the section ends at 608: the end mark is past it) */
+    CHECK(list2(P2, RS, 128, X, 1024, &L, err) == VG_ERR);
 }
 
 /* ---- real pairs ---- */

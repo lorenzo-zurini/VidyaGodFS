@@ -391,17 +391,32 @@ const vg_plugin vg_plugin_jawave2 = {
 
 #define MX_ENTRIES 65536u
 
-static int mx_list(const vg_reader *c, const vg_reader *sides, vg_member_fn fn, void *user, char *err, size_t errlen)
+/* (version 2) a Skies of Arcadia .info: big-endian 16-bit section offsets (times 4) from byte 0, the first 256; the
+ * sample directory is the third section. Its start and end, 1; else 0 (the side is a plain .sdir) */
+static int mx_info(const vg_reader *d, uint64_t *a, uint64_t *b)
+{
+    unsigned char h[8];
+    if (!rd(d, 0, h, 8)) return 0;
+    const uint64_t s0 = (uint64_t)(h[0] << 8 | h[1]) * 4, s1 = (uint64_t)(h[2] << 8 | h[3]) * 4, s2 = (uint64_t)(h[4] << 8 | h[5]) * 4,
+                   s3 = h[6] || h[7] ? (uint64_t)(h[6] << 8 | h[7]) * 4 : d->size;   /* (three sections: to the end) */
+    if (s0 != 256 || s1 < s0 || s2 < s1 || s3 < s2 || s3 > d->size) return 0;
+    *a = s2;
+    *b = s3;
+    return 1;
+}
+
+static int mx_list_v(const vg_reader *c, const vg_reader *sides, vg_member_fn fn, void *user, char *err, size_t errlen, int v2)
 {
     const vg_reader *d = &sides[0];
     spans v = { 0 };
-    uint64_t end = 0;
+    uint64_t end = 0, dir = 0, dend = d->size;
     int rc = VG_ERR;
-    for (uint64_t q = 0;; q += 32) {
+    if (v2) mx_info(d, &dir, &dend);
+    for (uint64_t q = dir;; q += 32) {
         unsigned char e[32];
-        if (q / 32 >= MX_ENTRIES || !rd(d, q, e, 2)) { seterr(err, errlen, "musyxsamp: the sample directory has no end (an id of 0xFFFF)"); goto done; }
+        if ((q - dir) / 32 >= MX_ENTRIES || q + 2 > dend || !rd(d, q, e, 2)) { seterr(err, errlen, "musyxsamp: the sample directory has no end (an id of 0xFFFF)"); goto done; }
         if (e[0] == 0xFF && e[1] == 0xFF) break;
-        if (!rd(d, q, e, 32)) { seterr(err, errlen, "musyxsamp: a sample directory entry cut short"); goto done; }
+        if (q + 32 > dend || !rd(d, q, e, 32)) { seterr(err, errlen, "musyxsamp: a sample directory entry cut short"); goto done; }
         const uint64_t at = be32(e + 4), ns = be32(e + 16);
         if (ns >> 24) { seterr(err, errlen, "musyxsamp: sound %u has format %u (only DSP ADPCM, 0, is read)", (unsigned)(e[0] << 8 | e[1]), (unsigned)(ns >> 24)); goto done; }
         const uint64_t n = ((ns & 0xFFFFFFu) + 13) / 14 * 8;
@@ -418,6 +433,18 @@ done:
     free(v.s);
     return rc;
 }
+
+static int mx_list(const vg_reader *c, const vg_reader *sides, vg_member_fn fn, void *user, char *err, size_t errlen)
+{ return mx_list_v(c, sides, fn, user, err, errlen, 0); }
+static int mx_list2(const vg_reader *c, const vg_reader *sides, vg_member_fn fn, void *user, char *err, size_t errlen)
+{ return mx_list_v(c, sides, fn, user, err, errlen, 1); }
+
+const vg_plugin vg_plugin_musyxsamp2 = {
+    VG_PLUGIN_ABI, "MUSYXSAMP", 2,
+    "MusyX sample pool (.samp; side 1: its .sdir, or Skies of Arcadia's .info holding one): every sound's DSP ADPCM data",
+    never, NULL, NULL, NULL, NULL, NULL, NULL,
+    1, mx_list2, NULL, NULL, NULL
+};
 
 const vg_plugin vg_plugin_musyxsamp = {
     VG_PLUGIN_ABI, "MUSYXSAMP", 1,
