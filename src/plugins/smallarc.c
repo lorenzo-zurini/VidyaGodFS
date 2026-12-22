@@ -150,6 +150,21 @@
  *   the file names. Recognised: "1.00", 1 to 4096 scenarios, every file name 1 to 256 bytes, every scenario after the
  *   table and inside the file.
  *
+ * arc-small3-b (12-22):
+ *
+ * DESCHOG: Descent's .hog: "DHF", then files back to back to exactly the end, each a 13-byte name (up to its NUL; what
+ *   follows the NUL is kept), a 32-bit size and the bytes. Members: the names. Recognised: printable names of 1 to 12
+ *   bytes, the walk reaching the end exactly.
+ *
+ * MJZ: MumboJumbo's .mjz (Chainz): "MJZ0", 0, the entry count N, a word kept; N entries of 144 bytes: a 128-byte path
+ *   (NUL-padded), a kind (1 a folder: offset and sizes 0; 0 a file), the offset, the size and the size again (stored);
+ *   the files after the table. Members: the files' paths.
+ *
+ * NHPACK: a Nova Hack pack (Luxor 3's data.nhp): "NovaHackPack", the dictionary's offset D (32-bit), "LumpDataBegin",
+ *   the files, "LumpDataEnd" (ending at D), "DictionaryBegin", the count, per file a 16-bit name length, the name, the
+ *   offset and the size (32-bit), then "DictionaryEnd" ending the file. Members: the names. Recognised: every marker
+ *   where it belongs, every file inside the lump data.
+ *
  * Hostile input: every count, offset and size is checked against the file before anything is read past it; at most
  * VG_MAX_MEMBERS files, names of at most 4096 bytes, tables and trees of at most 64 MiB.
  */
@@ -1174,3 +1189,93 @@ static int aoecpn_walk(const vg_reader *c, ents *l)
 
 LISTED(aoecpn, "AOECPN", "aoecpn", "an Age of Empires II campaign (\"1.00\", a name, a count, 520-byte entries of size, offset and names)", aoecpn_walk,
        "Age of Empires II campaign (.cpn, .cpx: \"1.00\"): its scenarios (.scn, .scx)")
+
+/* ---- arc-small3-b (12-22) ---- */
+
+/* ---- DESCHOG ------------------------------------------------------------------------------------------------------ */
+
+static int deschog_walk(const vg_reader *c, ents *l)
+{
+    unsigned char h[17];
+    if (c->size < 3 + 17 || c->read(c->ctx, 0, h, 3) != VG_OK || memcmp(h, "DHF", 3) != 0) return 0;
+    uint64_t pos = 3;
+    while (pos < c->size) {
+        if (c->size - pos < 17 || c->read(c->ctx, pos, h, 17) != VG_OK) return 0;
+        size_t k = 0;
+        while (k < 13 && h[k]) {
+            if (h[k] < 0x20 || h[k] > 0x7E) return 0;
+            ++k;
+        }
+        const uint64_t sz = le32(h + 13);
+        if (k == 0 || k == 13 || sz > c->size - pos - 17) return 0;
+        if (ents_add(l, h, k, pos + 17, sz)) return 0;
+        pos += 17 + sz;
+    }
+    return 1;
+}
+
+LISTED(deschog, "DESCHOG", "deschog", "a Descent .hog (\"DHF\", then 13-byte names, sizes and the files back to back to the end)", deschog_walk,
+       "Descent .hog archive (\"DHF\": DESCENT.HOG, its levels, briefings and pictures), stored files")
+
+/* ---- MJZ ---------------------------------------------------------------------------------------------------------- */
+
+static int mjz_walk(const vg_reader *c, ents *l)
+{
+    unsigned char h[16];
+    if (c->size < 16 || c->read(c->ctx, 0, h, 16) != VG_OK || memcmp(h, "MJZ0", 4) != 0 || le32(h + 4) != 0) return 0;
+    const uint64_t n = le32(h + 8);
+    if (n == 0 || n > 1000000 || 16 + 144 * n > c->size) return 0;
+    unsigned char *t = grab(c, 16, 144 * n);
+    if (!t) return 0;
+    const uint64_t end = 16 + 144 * n;
+    int ok = 1;
+    for (uint64_t i = 0; i < n && ok; ++i) {
+        const unsigned char *e = t + 144 * i;
+        size_t k = 0;
+        while (k < 128 && e[k]) ++k;
+        const uint32_t kind = le32(e + 128);
+        const uint64_t at = le32(e + 132), sz = le32(e + 136), sz2 = le32(e + 140);
+        if (k == 0 || k == 128 || kind > 1) { ok = 0; break; }
+        if (kind == 1) { if (at || sz || sz2) ok = 0; continue; }   /* (a folder: implied by the paths) */
+        if (sz != sz2 || at < end || at > c->size || sz > c->size - at) { ok = 0; break; }
+        if (ents_add(l, e, k, at, sz)) ok = 0;
+    }
+    free(t);
+    return ok;
+}
+
+LISTED(mjz, "MJZ", "mjz", "a MumboJumbo .mjz (\"MJZ0\", 144-byte entries of a path, a kind, offset and sizes)", mjz_walk,
+       "MumboJumbo .mjz archive (\"MJZ0\": Chainz's data.mjz), stored files")
+
+/* ---- NHPACK ------------------------------------------------------------------------------------------------------- */
+
+static int nhpack_walk(const vg_reader *c, ents *l)
+{
+    unsigned char h[29];
+    if (c->size < 29 + 11 + 15 + 4 + 13 || c->read(c->ctx, 0, h, 29) != VG_OK || memcmp(h, "NovaHackPack", 12) != 0 ||
+        memcmp(h + 16, "LumpDataBegin", 13) != 0) return 0;
+    const uint64_t d = le32(h + 12);
+    unsigned char m[30];
+    if (d < 29 + 11 || d > c->size - 15 - 4 - 13 || c->read(c->ctx, d - 11, m, 30) != VG_OK || memcmp(m, "LumpDataEnd", 11) != 0 ||
+        memcmp(m + 11, "DictionaryBegin", 15) != 0) return 0;
+    const uint64_t n = le32(m + 26);
+    unsigned char *t = grab(c, d + 19, c->size - d - 19);
+    if (!t) return 0;
+    const size_t tn = (size_t)(c->size - d - 19);
+    size_t p = 0;
+    int ok = n <= VG_MAX_MEMBERS;
+    for (uint64_t i = 0; i < n && ok; ++i) {
+        if (tn - p < 2) { ok = 0; break; }
+        const size_t k = t[p] | (size_t)t[p + 1] << 8;
+        if (k == 0 || tn - p - 2 < k + 8) { ok = 0; break; }
+        const uint64_t at = le32(t + p + 2 + k), sz = le32(t + p + 6 + k);
+        if (at < 29 || at > d - 11 || sz > d - 11 - at || ents_add(l, t + p + 2, k, at, sz)) { ok = 0; break; }
+        p += 2 + k + 8;
+    }
+    if (ok && (tn - p != 13 || memcmp(t + p, "DictionaryEnd", 13) != 0)) ok = 0;
+    free(t);
+    return ok;
+}
+
+LISTED(nhpack, "NHPACK", "nhpack", "a Nova Hack pack (\"NovaHackPack\", the lump data, then a dictionary of names, offsets and sizes)", nhpack_walk,
+       "MumboJumbo / Nova Hack .nhp pack (\"NovaHackPack\": Luxor 3's data.nhp), stored files")
