@@ -293,7 +293,7 @@ static void make2(ptest_buf *a, const unsigned char *s0, size_t n0, const unsign
     t[nt].lit = -1; t[nt].len = (int)n1 - 10; t[nt].dist = 10; nt++;
     pbw w1 = { &S1, 0, 0 }; pbw_put(&w1, 1, 1); pbw_put(&w1, 1, 2); p_tokens(&w1, &LC, &DC, t, nt); pbw_align(&w1, 0);
     /* the overlay */
-    b_u32(a, 0x04181996u); b_u32(a, 0x5000); b_u32(a, 0x1970); b_u32(a, 1500); b_u32(a, 0x3000); b_u32(a, 700); b_u32(a, 0);
+    b_u32(a, 0x04181996u); b_u32(a, 0x5000); b_u32(a, 0x1970); b_u32(a, damage == 3 ? 1400 : 1500);   /* (3: blocks past it) */ b_u32(a, 0x3000); b_u32(a, 700); b_u32(a, 0);
     b_u32(a, 2); b_zeros(a, 0x54 - 32);
     b_u32(a, 0); b_u32(a, 0x60000020); b_u32(a, (uint32_t)n0); b_u32(a, (uint32_t)S0.n);
     b_u32(a, 1); b_u32(a, 0x40000040); b_u32(a, (uint32_t)n1); b_u32(a, (uint32_t)S1.n + (damage == 2 ? 1 : 0));
@@ -334,11 +334,11 @@ static void case_v2(void)
     free(a.p);
     /* a blob that does not decode is kept raw and not listed; a section whose coded size is one more than its stream:
      * its stream does not end there, so it is kept raw too */
-    for (int dmg = 1; dmg <= 2; ++dmg) {
+    for (int dmg = 1; dmg <= 3; ++dmg) {
         make2(&a, s0, 5000, s1, 3000, dmg);
         char err[256] = "";
         listing l;
-        if (dmg == 1) { CHECK(ps_list(P2, a.p, a.n, &l, err) == VG_ERR); }
+        if (dmg != 2) { CHECK(ps_list(P2, a.p, a.n, &l, err) == VG_ERR); }
         else {
             CHECK(ps_list(P2, a.p, a.n, &l, err) == VG_OK && l.n == 4 && !ps_find(&l, "section1.rsrc"));
             ps_free_listing(&l);
