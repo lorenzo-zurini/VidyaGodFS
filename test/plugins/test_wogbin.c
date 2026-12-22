@@ -1,5 +1,5 @@
 /* test_wogbin.c - the WOGBIN plugin, version 1: a 32-byte AES file encrypted by another implementation (Python's
- * pycryptodome, World of Goo's key) and a 15-byte Mac file masked by a separate script decode to their XML and are made
+ * pycryptodome, World of Goo's key) and a 21-byte Mac file masked by a separate script decode to their XML and are made
  * again; files made here in both layers, of sizes that leave every tail length (0 to 16 bytes, guard bytes, zeros or
  * leftovers after the XML) and long enough for several checkpoints, round-trip (whole, in odd pieces, at random places,
  * which go back and forth over the checkpoints); a file under neither layer, an AES file of the wrong size and a damaged
@@ -72,10 +72,11 @@ static void case_known(void)
     free(c.p);
     free(r.p);
 
-    static const unsigned char mac[15] = { 0xc3, 0x5e, 0x18, 0x39, 0xf0, 0xb0, 0x37, 0x7e, 0x23, 0xd4, 0x9f, 0xf7, 0x24, 0x96, 0xcd };
-    CHECK(ps_recognise(P, mac, 15) == 1);
-    CHECK(ps_round_trip(P, "known XOR", mac, 15, &c, &r, 50));
-    CHECK(c.n == 15 && memcmp(c.p, "<b>mac goo</b>\n", 15) == 0);
+    static const unsigned char mac[21] = { 0xd3, 0x6e, 0x48, 0xc9, 0xe1, 0x83, 0x62, 0x81, 0x23, 0xd4, 0x8f, 0xe8, 0x4b, 0x89, 0xca, 0x07,
+        0x45, 0x98, 0x95, 0x44, 0xba };
+    CHECK(ps_recognise(P, mac, 21) == 1);
+    CHECK(ps_round_trip(P, "known XOR", mac, 21, &c, &r, 50));
+    CHECK(c.n == 21 && memcmp(c.p, "<b>mac goo, 2008</b>\n", 21) == 0);
     CHECK(r.n == 10 && r.p[8] == 1 && r.p[9] == 0);
     free(c.p);
     free(r.p);
@@ -84,7 +85,7 @@ static void case_known(void)
 static void case_made(void)
 {
     /* AES: every place the XML can end in its last block, with guard bytes then zeros or leftovers */
-    size_t sizes[] = { 1, 5, 12, 13, 15, 16, 17, 31, 32, 4096 * 16 - 3, 4096 * 16, 4096 * 16 * 3 + 7 };
+    size_t sizes[] = { 1, 5, 12, 13, 15, 16, 17, 31, 32, 4096 * 16 - 3, 4096 * 16, 4096 * 16 * 3 + 7 };   /* (XML of 1 to 15 bytes: one block) */
     for (size_t s = 0; s < sizeof sizes / sizeof *sizes; ++s)
         for (int junk = 0; junk < 2; ++junk) {
             size_t n = sizes[s], t = (16 - n % 16) % 16;
@@ -139,7 +140,7 @@ static void case_made(void)
         free(xml);
     }
     /* XOR */
-    size_t xs[] = { 1, 2, 3, 4, 5, 7, 8, 16, 4095, 4096, 4097, 4096 * 5 + 1234 };
+    size_t xs[] = { 16, 17, 31, 32, 100, 4095, 4096, 4097, 4096 * 5 + 1234 };
     for (size_t s = 0; s < sizeof xs / sizeof *xs; ++s) {
         size_t n = xs[s];
         unsigned char *xml = xml_text(n, (int)(s % 2)), *x = xor_file(xml, n);
@@ -193,9 +194,15 @@ static void case_refused(void)
     x = xor_file(xml, 1000);
     CHECK(ps_recognise(P, x, 1000) == 1);
     CHECK(ps_recognise(P, x, 999) == 0);          /* (the mask starts from the size: another size, another start) */
+    CHECK(ps_recognise(P, x, 15) == 0);           /* too short */
     x[0] ^= 0x40;                                  /* no '<' */
     CHECK(ps_recognise(P, x, 1000) == 0);
     free(x);
+    xml[7] = 0xC3;                                 /* a byte past ASCII in the first 16: not taken (sound data passed so) */
+    x = xor_file(xml, 1000);
+    CHECK(ps_recognise(P, x, 1000) == 0);
+    free(x);
+    xml[7] = 'a';
     free(xml);
     free(p);
 }

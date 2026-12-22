@@ -61,7 +61,7 @@ static void seterr(char *err, size_t errlen, const char *fmt, ...)
 static unsigned char xor_salt0(uint64_t n) { return (unsigned char)((((n & 1) << 6) | ((n & 2) << 3) | (n & 4)) ^ 0xAB); }
 static unsigned char rotl8(unsigned char s) { return (unsigned char)((s << 1) | (s >> 7)); }
 
-/* the start of a text file: '<' after an optional byte order mark and white space; no control byte but white space
+/* the start of a text file: '<' after an optional byte order mark and white space, then printable ASCII or white space
  * (up to the first 0xFD, where an AES file's XML ends and its tail starts, when `guard`) */
 static int texty(const unsigned char *p, size_t n, int guard)
 {
@@ -70,7 +70,7 @@ static int texty(const unsigned char *p, size_t n, int guard)
     while (i < n && (p[i] == ' ' || p[i] == '\t' || p[i] == '\r' || p[i] == '\n')) ++i;
     if (i >= n || p[i] != '<') return 0;
     for (; i < n && !(guard && p[i] == 0xFD); ++i)
-        if ((p[i] < 0x20 && p[i] != '\t' && p[i] != '\r' && p[i] != '\n') || p[i] == 0x7F) return 0;
+        if ((p[i] < 0x20 && p[i] != '\t' && p[i] != '\r' && p[i] != '\n') || p[i] >= 0x7F) return 0;
     return 1;
 }
 
@@ -78,8 +78,8 @@ static int texty(const unsigned char *p, size_t n, int guard)
 static int which_layer(const vg_reader *c)
 {
     unsigned char b[16], p[16];
-    size_t k = c->size < 16 ? (size_t)c->size : 16;
-    if (!k || c->read(c->ctx, 0, b, k) != VG_OK) return -1;
+    const size_t k = 16;
+    if (c->size < 16 || c->read(c->ctx, 0, b, k) != VG_OK) return -1;
     if (c->size % 16 == 0) {
         vg_aes a;
         vg_aes_init(&a, KEY, 24);
