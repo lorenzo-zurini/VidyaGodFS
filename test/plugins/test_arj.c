@@ -1,0 +1,208 @@
+/* test_arj.c - the ARJ plugin, version 1: ARJ archives and self-extractors built here (a stored file, method 1 files of
+ * one and of several Huffman blocks with every kind of match, a file of no bytes, a folder entry, extended headers, a
+ * program before the archive) list every file and are made again bit for bit; method 4, garbled files, multi-volume
+ * archives, damaged headers and data that does not decode to its CRC-32 are refused; damaged archives never crash.
+ *
+ * Arguments (read only): real archives or self-extractors, coded while streaming (prar.h).
+ */
+#include "prar.h"
+#include "arjlz.h"
+
+static const vg_plugin *P;
+
+/* ---- method 1 streams written here: complete fixed codes -----------------------------------------------------------
+ * literal and length symbols: 0 and 1 eight bits, the other 508 nine bits; positions: 0-14 four bits, 15 and 16 five */
+typedef struct aw { ptest_buf b; uint64_t acc; unsigned na; unsigned char *out; size_t on, cap; } aw;
+static void a_bits(aw *w, uint32_t v, unsigned n)
+{
+    for (unsigned i = n; i-- > 0;) {
+        w->acc = w->acc << 1 | ((v >> i) & 1);
+        if (++w->na == 8) { b_u8(&w->b, (unsigned)w->acc & 255); w->na = 0; w->acc = 0; }
+    }
+}
+static void a_out(aw *w, unsigned char c) { if (w->on == w->cap) { w->cap = w->cap ? 2 * w->cap : 4096; w->out = realloc(w->out, w->cap); } w->out[w->on++] = c; }
+static void a_block(aw *w, unsigned nsyms)
+{
+    a_bits(w, nsyms, 16);
+    /* the code-length code: symbols 10 and 11 one bit each (lengths 8 and 9) */
+    a_bits(w, 12, 5);
+    a_bits(w, 0, 3); a_bits(w, 0, 3); a_bits(w, 0, 3);
+    a_bits(w, 3, 2);                                    /* (after the third: three more zeros) */
+    for (int i = 6; i < 10; ++i) a_bits(w, 0, 3);
+    a_bits(w, 1, 3); a_bits(w, 1, 3);
+    /* the literal and length code */
+    a_bits(w, 510, 9);
+    for (int i = 0; i < 510; ++i) a_bits(w, i < 2 ? 0 : 1, 1);
+    /* the position code */
+    a_bits(w, 17, 5);
+    for (int i = 0; i < 17; ++i) a_bits(w, i < 15 ? 4 : 5, 3);
+}
+static void a_sym(aw *w, unsigned s) { if (s < 2) a_bits(w, s, 8); else a_bits(w, 4 + (s - 2), 9); }
+static void a_lit(aw *w, unsigned char c) { a_sym(w, c); a_out(w, c); }
+static void a_match(aw *w, unsigned len, unsigned dist)
+{
+    a_sym(w, len + 253);
+    unsigned d = dist - 1, j = 0;
+    while ((d >> j) > 0) ++j;                           /* d = 0: symbol 0; else 1 + floor(log2 d) */
+    if (j < 15) a_bits(w, j, 4); else a_bits(w, 30 + (j - 15), 5);
+    if (j > 1) a_bits(w, d - (1u << (j - 1)), j - 1);
+    for (unsigned i = 0; i < len; ++i) a_out(w, w->out[w->on - dist]);
+}
+static void a_end(aw *w) { while (w->na) a_bits(w, 0, 1); }
+
+/* a stream of nb blocks of per symbols each: literals, near and far matches */
+static void a_stream(aw *w, int nb, unsigned per, unsigned seed)
+{
+    uint32_t x = seed * 2654435761u + 3;
+    for (int k = 0; k < nb; ++k) {
+        a_block(w, per);
+        for (unsigned s = 0; s < per; ++s) {
+            x = x * 1103515245u + 12345u;
+            unsigned r = (x >> 16) % 10;
+            if (w->on < 50 || r < 5) a_lit(w, (unsigned char)("ARJ packed this file: "[(x >> 8) % 22] ^ (r == 0 ? 0x80 : 0)));
+            else {
+                unsigned maxd = w->on < 26000 ? (unsigned)w->on : 26000;
+                a_match(w, 3 + (x >> 4) % 254, 1 + (x >> 9) % maxd);
+            }
+        }
+    }
+    a_end(w);
+}
+
+/* ---- archives ---------------------------------------------------------------------------------------------------- */
+
+static void a_header(ptest_buf *b, unsigned flags, unsigned method, unsigned type, uint32_t csize, uint32_t osize, uint32_t crc,
+                     const char *name, int ext)
+{
+    ptest_buf h = { 0 };
+    b_u8(&h, 30); b_u8(&h, 7); b_u8(&h, 1); b_u8(&h, 0); b_u8(&h, flags); b_u8(&h, method); b_u8(&h, type); b_u8(&h, 0);
+    b_u32(&h, 0x2A5B1234u); b_u32(&h, csize); b_u32(&h, osize); b_u32(&h, crc); b_u16(&h, 0); b_u16(&h, 0x20); b_u16(&h, 0);
+    b_put(&h, name, strlen(name) + 1);
+    b_put(&h, "", 1);   /* the comment */
+    b_u8(b, 0x60); b_u8(b, 0xEA); b_u16(b, (unsigned)h.n);
+    b_put(b, h.p, h.n);
+    b_u32(b, (uint32_t)crc32(0, h.p, (uInt)h.n));
+    if (ext) { b_u16(b, 5); b_put(b, "extra", 5); b_u32(b, (uint32_t)crc32(0, (const unsigned char *)"extra", 5)); }
+    b_u16(b, 0);
+    free(h.p);
+}
+static void a_endhdr(ptest_buf *b) { b_u8(b, 0x60); b_u8(b, 0xEA); b_u16(b, 0); }
+
+static void check_listing(const char *label, const unsigned char *a, size_t n, int nfiles, const char **paths, const unsigned char **want, const size_t *wn)
+{
+    ptest_buf c, r;
+    char err[256] = "";
+    CHECK(ps_recognise(P, a, n) == 1);
+    if (!ps_round_trip(P, label, a, n, &c, &r, 60)) return;
+    listing L;
+    CHECK(ps_list(P, a, n, &L, err) == VG_OK);
+    CHECK(L.order_ok && L.parents_ok);
+    int files = 0;
+    for (size_t i = 0; i < L.n; ++i) if (L.m[i].kind == VG_FILE) ++files;
+    CHECK(files == nfiles);
+    for (int i = 0; i < nfiles; ++i) { int ok = ps_member_is(&L, paths[i], c.p, want[i], wn[i]); CHECK(ok); if (!ok) fprintf(stderr, "  %s: %s\n", label, paths[i]); }
+    fprintf(stderr, "  %s: %zu bytes, %d files, record %zu\n", label, n, files, r.n);
+    ps_free_listing(&L);
+    ps_hostile_record(P, &c, &r, n, r.n, 100);
+    free(c.p); free(r.p);
+}
+
+static void refused(const char *label, const unsigned char *a, size_t n)
+{
+    ptest_buf c, r;
+    char err[256] = "";
+    int rec = ps_recognise(P, a, n);
+    CHECK(rec != 1 || ps_decode(P, a, n, &c, &r, err) == VG_ERR);
+    if (rec == 1) { free(c.p); free(r.p); }
+    fprintf(stderr, "  %s: refused (%s)\n", label, err[0] ? err : "not recognised");
+}
+
+static void case_archives(void)
+{
+    aw w1 = { 0 }, w2 = { 0 };
+    a_stream(&w1, 1, 4000, 1);
+    a_stream(&w2, 5, 1500, 2);
+    unsigned char *st = ps_bytes(3000, 0);
+    for (int sfx = 0; sfx < 2; ++sfx) {
+        ptest_buf b = { 0 };
+        if (sfx) { b_put(&b, "MZ", 2); for (int i = 0; i < 3000; ++i) b_u8(&b, (unsigned)(i * 37 + (i >> 3)) & 0xff); b_put(&b, "\x60\xEA\x10\x00", 4); }
+        a_header(&b, 0x10, 0, 2, 0, 0, 0, "PATCH.EXE", 0);
+        a_header(&b, 0x10, 0, 0, 3000, 3000, (uint32_t)crc32(0, st, 3000), "README.TXT", 1);
+        b_put(&b, st, 3000);
+        a_header(&b, 0x10, 1, 0, (uint32_t)w1.b.n, (uint32_t)w1.on, (uint32_t)crc32(0, w1.out, (uInt)w1.on), "DLL/ONE.DLL", 0);
+        b_put(&b, w1.b.p, w1.b.n);
+        a_header(&b, 0x10, 0, 3, 0, 0, 0, "GIDDI", 0);
+        a_header(&b, 0x10, 1, 0, (uint32_t)w2.b.n, (uint32_t)w2.on, (uint32_t)crc32(0, w2.out, (uInt)w2.on), "GIDDI/TWO.DLL", 0);
+        b_put(&b, w2.b.p, w2.b.n);
+        a_header(&b, 0x10, 0, 0, 0, 0, 0, "EMPTY", 0);
+        a_endhdr(&b);
+        if (sfx) b_put(&b, "after", 5);
+        const char *paths[] = { "README.TXT", "DLL/ONE.DLL", "GIDDI/TWO.DLL", "EMPTY" };
+        const unsigned char *want[] = { st, w1.out, w2.out, (const unsigned char *)"" };
+        size_t wn[] = { 3000, w1.on, w2.on, 0 };
+        check_listing(sfx ? "ARJ self-extractor" : "ARJ archive", b.p, b.n, 4, paths, want, wn);
+        ps_hostile_container(P, b.p, b.n, b.n, 300);
+        free(b.p);
+    }
+    /* refusals */
+    ptest_buf b = { 0 };
+    a_header(&b, 0, 0, 2, 0, 0, 0, "X", 0);
+    a_header(&b, 0, 4, 0, (uint32_t)w1.b.n, (uint32_t)w1.on, 0, "FAST.BIN", 0);
+    b_put(&b, w1.b.p, w1.b.n);
+    a_endhdr(&b);
+    refused("method 4", b.p, b.n);
+    free(b.p); b = (ptest_buf){ 0 };
+    a_header(&b, 0, 0, 2, 0, 0, 0, "X", 0);
+    a_header(&b, 0x01, 1, 0, (uint32_t)w1.b.n, (uint32_t)w1.on, 0, "SECRET.BIN", 0);
+    b_put(&b, w1.b.p, w1.b.n);
+    a_endhdr(&b);
+    refused("a garbled file", b.p, b.n);
+    free(b.p); b = (ptest_buf){ 0 };
+    a_header(&b, 0x04, 0, 2, 0, 0, 0, "X", 0);
+    a_endhdr(&b);
+    refused("a multi-volume archive", b.p, b.n);
+    free(b.p); b = (ptest_buf){ 0 };
+    a_header(&b, 0, 0, 2, 0, 0, 0, "X", 0);
+    a_header(&b, 0, 1, 0, (uint32_t)w1.b.n, (uint32_t)w1.on, (uint32_t)crc32(0, w1.out, (uInt)w1.on) ^ 1, "BAD.CRC", 0);
+    b_put(&b, w1.b.p, w1.b.n);
+    a_endhdr(&b);
+    refused("data whose CRC-32 does not hold", b.p, b.n);
+    size_t at = 4 + 30 + 2;   /* the main header's first name byte: its CRC no longer holds */
+    b.p[at] ^= 1;
+    refused("a main header whose CRC does not hold", b.p, b.n);
+    free(b.p);
+    CHECK(ps_recognise(P, (const unsigned char *)"MZ not an archive at all, really", 32) == 0);
+    free(st); free(w1.b.p); free(w1.out); free(w2.b.p); free(w2.out);
+}
+
+/* the codec alone: a stream made again from its record; a damaged record is refused, never crashes */
+static void case_codec(void)
+{
+    aw w = { 0 };
+    a_stream(&w, 3, 3000, 9);
+    unsigned char *d = malloc(w.on), *o = malloc(w.b.n), *rec = NULL;
+    size_t rn = 0;
+    char err[256];
+    CHECK(arjlz_decode(w.b.p, w.b.n, d, w.on, &rec, &rn, err, sizeof err) == 0);
+    CHECK(memcmp(d, w.out, w.on) == 0);
+    CHECK(arjlz_build(rec, rn, d, w.on, o, w.b.n, err, sizeof err) == 0 && memcmp(o, w.b.p, w.b.n) == 0);
+    fprintf(stderr, "  codec: %zu bytes to %zu, record %zu\n", w.b.n, w.on, rn);
+    unsigned char *x = malloc(rn);
+    for (int k = 0; k < 2000; ++k) {
+        memcpy(x, rec, rn);
+        x[ps_rnd() % rn] ^= (unsigned char)(1u << (ps_rnd() % 8));
+        (void)arjlz_build(x, rn, d, w.on, o, w.b.n, err, sizeof err);
+    }
+    free(x); free(rec); free(d); free(o); free(w.b.p); free(w.out);
+}
+
+int main(int argc, char **argv)
+{
+    P = vg_plugin_find("ARJ", 1);
+    CHECK(P != NULL);
+    if (!P) return PTEST_DONE();
+    if (argc > 1) { for (int i = 1; i < argc; ++i) rr_real(P, argv[i]); return PTEST_DONE(); }
+    case_codec();
+    case_archives();
+    return PTEST_DONE();
+}
