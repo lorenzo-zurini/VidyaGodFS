@@ -1,9 +1,10 @@
-/* test_zfs2.c - ZFS 2 (src/plugins/zfs.c): Interstate '76 .zfs archives whose LZO1Y files the LZ model keeps
+/* test_zfs2.c - ZFS 2 and ZFS 3 (src/plugins/zfs.c, lzo999.h's 1997 variant): Interstate '76 .zfs archives whose LZO1Y files the LZ model keeps
  * (lzmodel.h's LZM_LZO1Y). A synthetic archive of LZO1Y files (plzo1y.h's greedy writer: the model's own kind of parse),
  * an LZO1X file, a stored one and an empty one: made again bit for bit, LZO1Y files by the model, the record a fraction
  * of ZFS 1's; each version refusing the other's record; damaged archives and records. With file arguments: each real
  * archive made again by ZFS 2, and its record against ZFS 1's. */
 #include "lzmodel.h"
+#include "lzo999.h"
 #include "lztok.h"
 
 #include "pcodec.h"
@@ -81,17 +82,112 @@ static void case_zfs2(void)
     free(a.p);
 }
 
+
+/* ---- ZFS 3 and lzo999's 1997 variant ---------------------------------------------------------------------------- */
+
+static const vg_plugin *P3;
+
+/* lzo999 in LZO1X and LZO1Y, LZO999_V1997: its own streams decode to the data and need no correction; another parse's
+ * stream (the plzo1y.h writer's: not in 999's shape) has none; LZO1Y with V9 is refused */
+static void case_v1997(void)
+{
+    lzo999 *w = lzo999_new();
+    unsigned char *d = malloc(60000), *s = malloc(80000), *o = malloc(60100), *ops = malloc(80000), *b = malloc(80000);
+    int bad = 0;
+    for (int y = 0; y < 2; ++y)
+        for (int kind = 1; kind < 6; ++kind) {
+            size_t n = 3000 + (size_t)kind * 9000;
+            pc_data(kind, d, n);
+            CHECK(lzo999_variant(w, y ? LZO999_1Y : LZO999_1X, LZO999_V1997) == 0);
+            size_t m = lzo999_build(w, d, n, NULL, 0, s, 80000), on = 0, used = 0;
+            uint64_t made = 0;
+            char err[200];
+            int ok0 = 0, ok1 = 0, ok2 = 0;
+            int ok = m < 80000 && (y ? lzt_lzo1y_split : lzt_lzo1x_split)(s, m, o, 0, 60100, ops, &on, &made, &used, err, sizeof err) == 0 && made == n && used == m && !memcmp(o, d, n);
+            unsigned char *c = NULL;
+            size_t cn = 99;
+            ok0 = ok;
+            ok = ok && lzo999_corrections(w, s, m, d, n, &c, &cn) == 0 && cn == 0;
+            ok1 = ok;
+            free(c);
+            /* another parse: the 1Y writer (LZO1Y only) */
+            if (ok && y) {
+                size_t m2 = lzo1y_write(d, n, s);
+                int rc2 = lzo999_corrections(w, s, m2, d, n, &c, &cn);
+                ok2 = rc2;
+                ok = rc2 == -1;   /* (not a stream in 999's shape: codes and runs it never leaves; ZFS 3 keeps it another way) */
+                free(c);
+            }
+            if (!ok) { ++bad; fprintf(stderr, "  v1997: y %d kind %d (%d %d %d)\n", y, kind, ok0, ok1, ok2); }
+        }
+    CHECK(bad == 0);
+    /* V1997 is not V9: the same data, other streams (the shorter-code rule, the chain, the 3-byte rule) */
+    pc_data(1, d, 50000);
+    CHECK(lzo999_variant(w, LZO999_1X, LZO999_V9) == 0);
+    size_t m9 = lzo999_build(w, d, 50000, NULL, 0, s, 80000);
+    CHECK(lzo999_variant(w, LZO999_1X, LZO999_V1997) == 0);
+    size_t m7 = lzo999_build(w, d, 50000, NULL, 0, b, 80000);
+    CHECK(m9 != m7 || memcmp(s, b, m9) != 0);
+    CHECK(lzo999_variant(w, LZO999_1Y, LZO999_V9) == -1 && lzo999_variant(w, 7, LZO999_V1997) == -1);
+    free(d); free(s); free(o); free(ops); free(b);
+    lzo999_free(w);
+}
+
+static void case_zfs3(void)
+{
+    enum { NF = 6 };
+    static unsigned char D[NF][30000];
+    zf f[NF];
+    static const char *names[NF] = { "01sbu01.wav", "a2fnsg16.pix", "01sgc12.wav", "m1.map", "m2.map", "zz.wav" };
+    lzo999 *w = lzo999_new();
+    unsigned char *s = malloc(60000);
+    for (int i = 0; i < NF; ++i) {
+        memset(&f[i], 0, sizeof f[i]);
+        f[i].name = names[i];
+        f[i].ds = 4000 + (size_t)i * 4000;
+        pc_data(1 + i % 5, D[i], f[i].ds);
+        f[i].method = i == 1 ? 0 : (i % 2 && i != 5) ? 2 : 4;
+        if (!f[i].method) { wbytes(&f[i].data, D[i], f[i].ds); continue; }
+        lzo999_variant(w, f[i].method == 4 ? LZO999_1Y : LZO999_1X, LZO999_V1997);
+        size_t m = i == 5 ? lzo1y_write(D[i], f[i].ds, s) : lzo999_build(w, D[i], f[i].ds, NULL, 0, s, 60000);
+        wbytes(&f[i].data, s, m);
+    }
+    free(s);
+    lzo999_free(w);
+    ptest_buf a = make_zfs(f, NF, 4), c, rec;
+    char stats[300] = "", err[256];
+    P = P3;
+    CHECK(round_trip("zfs3", a.p, a.n, &c, &rec, 60, stats));
+    fprintf(stderr, "  zfs3: %zu bytes, record %zu: %s\n", a.n, rec.n, stats);
+    CHECK(strstr(stats, "1 stored files, 1 LZO1X by 1997's 999, 0 by the model, 0 by ops, 3 LZO1Y by 1997's 999, 1 by the model") != NULL);
+    listing l;
+    CHECK(do_list(a.p, a.n, &l, err) == VG_OK && l.n == NF);
+    for (int i = 0; i < NF; ++i) check_member(&l, &c, f[i].name, D[i], f[i].ds);
+    free_listing(&l);
+    free(c.p); free(rec.p);
+    P = P2;
+    later_version("zfs3-later", P3, a.p, a.n, "by 1997's 999", 2.5);
+    P = P3;
+    fuzz_archive("zfs3", a.p, a.n, 60);
+    fuzz_record("zfs3", a.p, a.n, 150);
+    for (int i = 0; i < NF; ++i) free(f[i].data.p);
+    free(a.p);
+}
+
 int main(int argc, char **argv)
 {
     P1 = vg_plugin_find("ZFS", 1);
     P2 = vg_plugin_find("ZFS", 2);
-    CHECK(P1 && P2);
-    if (!P1 || !P2) return PTEST_DONE();
+    P3 = vg_plugin_find("ZFS", 3);
+    CHECK(P1 && P2 && P3);
+    if (!P1 || !P2 || !P3) return PTEST_DONE();
     if (argc > 1) {
-        for (int i = 1; i < argc; ++i) { P = P2; real_file(argv[i], NULL); }
+        for (int i = 1; i < argc; ++i) { P = P3; real_file(argv[i], NULL); }
         return PTEST_DONE();
     }
     fprintf(stderr, "ZFS 2\n");
     case_zfs2();
+    case_v1997();
+    case_zfs3();
     return PTEST_DONE();
 }
