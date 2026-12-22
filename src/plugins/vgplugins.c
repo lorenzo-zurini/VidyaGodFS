@@ -305,6 +305,10 @@ extern const vg_plugin vg_plugin_j2samp;
 extern const vg_plugin vg_plugin_uepak5;
 extern const vg_plugin vg_plugin_uepak6;
 /* (end arc-oodle-c) */
+/* arc-oodle-d */
+extern const vg_plugin vg_plugin_upkg4;
+extern const vg_plugin vg_plugin_uechunk5;
+/* (end arc-oodle-d) */
 /* (end archives-1221) */
 const vg_plugin *const vg_plugins[] = {
     &vg_plugin_afs,
@@ -603,6 +607,10 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_uepak5,
     &vg_plugin_uepak6,
     /* (end arc-oodle-c) */
+    /* arc-oodle-d */
+    &vg_plugin_upkg4,
+    &vg_plugin_uechunk5,
+    /* (end arc-oodle-d) */
     /* (end archives-1221) */
     NULL
 };
