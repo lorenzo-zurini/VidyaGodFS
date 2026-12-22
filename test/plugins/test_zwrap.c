@@ -515,6 +515,10 @@ static void case_rzip(void)
     rd = ptest_reader(&m, a.p, a.n);
     CHECK(!P->recognise(&rd));
     a.p[6] = 1;
+    p32(a.p + 16, 1);                                 /* (a total of 2^32 more: the chunks are too few) */
+    rd = ptest_reader(&m, a.p, a.n);
+    CHECK(!P->recognise(&rd));
+    p32(a.p + 16, 0);
     /* a total one byte less than the chunks make: listed, refused by decode (the last chunk does not decode to its size) */
     p32(a.p + 12, 69999);
     rd = ptest_reader(&m, a.p, a.n);

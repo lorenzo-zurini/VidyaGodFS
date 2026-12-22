@@ -825,7 +825,7 @@ static int rzip_open(const vg_reader *c, rzip *z)
     z->total = (uint64_t)rd32(h + 12) | (uint64_t)rd32(h + 16) << 32;
     if (z->chunk == 0 || z->chunk > SR_MAX_SEG) return 0;
     const uint64_t want = z->total / z->chunk + (z->total % z->chunk != 0);
-    if (want > RZ_MAX_CHUNKS || (want == 0) != (c->size == 20)) return 0;
+    if (want > RZ_MAX_CHUNKS) return 0;   /* (the walk below wants exactly that many chunks) */
     z->at = malloc((want ? want : 1) * sizeof *z->at);
     z->n = malloc((want ? want : 1) * sizeof *z->n);
     if (!z->at || !z->n) goto bad;
