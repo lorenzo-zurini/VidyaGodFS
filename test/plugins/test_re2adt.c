@@ -127,6 +127,7 @@ static void case_adt(void)
     unsigned char *s = malloc(120000);
     size_t m = pre2lz_write_x(D, sizeof D, 2000, HEAD, s, 1);
     ptest_buf c, rec;
+    ptest_mem mm;
     char stats[256] = "", err[256];
     CHECK(round_trip("re2adt", s, m, &c, &rec, 60, stats) && strcmp(stats, "re2adt: made again") == 0);
     CHECK(c.n == sizeof D && memcmp(c.p, D, sizeof D) == 0 && rec.n < m / 3);
@@ -135,16 +136,20 @@ static void case_adt(void)
     check_member(&l, &c, "data", D, sizeof D);
     free_listing(&l);
     free(c.p); free(rec.p);
-    /* bytes after the stream: kept */
+    /* bytes after the stream: not an .adt (the whole file is one stream), nor an empty stream (any 6 bytes whose
+     * fifth and sixth are zero would be one) */
     s[m] = 0x55; s[m + 1] = 0xAA;
-    CHECK(round_trip("re2adt-tail", s, m + 2, &c, &rec, 20, stats));
-    free(c.p); free(rec.p);
+    vg_reader rt = ptest_reader(&mm, s, m + 2);
+    CHECK(!P->recognise(&rt) && do_list(s, m + 2, &l, err) == VG_ERR);
+    free_listing(&l);
+    unsigned char e6[8] = { 1, 2, 3, 4, 0, 0, 0x55, 0x55 };
+    rt = ptest_reader(&mm, e6, 8);
+    CHECK(!P->recognise(&rt));
     fuzz_archive("re2adt", s, m, 60);
     fuzz_record("re2adt", s, m, 150);
     /* not a stream */
     unsigned char junk[64];
     for (int i = 0; i < 64; ++i) junk[i] = (unsigned char)(i * 37);
-    ptest_mem mm;
     vg_reader r = ptest_reader(&mm, junk, sizeof junk);
     CHECK(!P->recognise(&r) && do_list(junk, sizeof junk, &l, err) == VG_ERR);
     free_listing(&l);

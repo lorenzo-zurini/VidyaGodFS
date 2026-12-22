@@ -265,23 +265,34 @@ static void case_one_block(void)
     static unsigned char T[2400];
     pc_data(1, T, sizeof T);
     ptest_buf tdec, pdec, c, rec;
-    hfile f[3];
+    hfile f[5];
     memset(f, 0, sizeof f);
     f[0].name = "|Phrases"; f[0].data = phrases(T + 100, 900, &pdec);
     f[1].name = "|SYSTEM"; f[1].data = sys_file(33, 4);
     f[2].name = "|TOPIC"; f[2].data = topic(T, sizeof T, 4096, &tdec, -1);
     CHECK(f[2].data.n <= 4096);
-    ptest_buf a = build(f, 3, 3, 1024, 0, NULL);
+    /* Hall compression: |PhrIndex's header states |PhrImage's decoded and stored sizes */
+    {
+        mslz *w = mslz_new();
+        unsigned char s[3000];
+        size_t m = mslz_encode(w, MSLZ_HELP, T + 300, 1500, NULL, 0, s, sizeof s);
+        mslz_free(w);
+        f[3].name = "|PhrImage"; wbytes(&f[3].data, s, m);
+        f[4].name = "|PhrIndex"; w32(&f[4].data, 1); w32(&f[4].data, 40); w32(&f[4].data, 30); w32(&f[4].data, 1500); w32(&f[4].data, (uint32_t)m); w32(&f[4].data, 0);
+        for (int i = 0; i < 30; ++i) w8(&f[4].data, (unsigned)(i * 7));
+    }
+    ptest_buf a = build(f, 5, 3, 1024, 0, NULL);
     char stats[256] = "";
-    CHECK(round_trip("winhelp-one-block", a.p, a.n, &c, &rec, 20, stats) && strstr(stats, "2 made again, 0 with fixes, 0 kept"));
-    if (!strstr(stats, "2 made again, 0 with fixes")) fprintf(stderr, "  one block: %s\n", stats);
+    CHECK(round_trip("winhelp-one-block", a.p, a.n, &c, &rec, 20, stats) && strstr(stats, "3 made again, 0 with fixes, 0 kept"));
+    if (!strstr(stats, "3 made again, 0 with fixes")) fprintf(stderr, "  one block: %s\n", stats);
     listing l;
     char err[256];
     CHECK(do_list(a.p, a.n, &l, err) == VG_OK);
     member_is(&l, &c, "|TOPIC", &tdec);
+    check_member(&l, &c, "|PhrImage", T + 300, 1500);
     free_listing(&l);
     free(c.p); free(rec.p);
-    for (int i = 0; i < 3; ++i) free(f[i].data.p);
+    for (int i = 0; i < 5; ++i) free(f[i].data.p);
     free(a.p); free(tdec.p); free(pdec.p);
 }
 

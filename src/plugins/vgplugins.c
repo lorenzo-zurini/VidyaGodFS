@@ -271,6 +271,7 @@ extern const vg_plugin vg_plugin_winhelp;
 extern const vg_plugin vg_plugin_zfs2;
 extern const vg_plugin vg_plugin_re2adt;
 extern const vg_plugin vg_plugin_re2bin2;
+extern const vg_plugin vg_plugin_assetcar;
 /* (end arc-codecs2) */
 /* (end archives-1221) */
 const vg_plugin *const vg_plugins[] = {
@@ -536,6 +537,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_zfs2,
     &vg_plugin_re2adt,
     &vg_plugin_re2bin2,
+    &vg_plugin_assetcar,
     /* (end arc-codecs2) */
     /* (end archives-1221) */
     NULL

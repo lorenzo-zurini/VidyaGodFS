@@ -16,11 +16,13 @@
  * each a 12-byte header (the last and first topic links and the last topic header, as decoded positions) and an LZ77
  * stream to the block's end (mslz.h: MSLZ_HELP; the stream states no decoded size: it is all the block's bytes, padding
  * included), and |Phrases (minor above 16) is its phrase count, 0x0100, the phrases' decoded size, the count + 1
- * offsets (16-bit), then one LZ77 stream of that size. Other internal files are kept as they are (bitmaps, |FONT, the
+ * offsets (16-bit), then one LZ77 stream of that size. WinHelp 4's Hall compression keeps the phrases in |PhrImage
+ * instead, one LZ77 stream when |PhrIndex's header (1, the phrase count, its own size, |PhrImage's decoded size and its
+ * stored size) states a stored size smaller than the decoded one. Other internal files are kept as they are (bitmaps, |FONT, the
  * keyword trees: images and indexes, plain under the 12-18 line).
  *
  * CONTENT: every internal file's bytes in the container's order, |TOPIC as its blocks' headers and decoded streams,
- * |Phrases as its header, offsets and decoded phrases. MEMBERS: each directory name (VG_IN_CONTENT), "|" kept: "|TOPIC",
+ * |Phrases as its header, offsets and decoded phrases, a compressed |PhrImage as its decoded phrases. MEMBERS: each directory name (VG_IN_CONTENT), "|" kept: "|TOPIC",
  * "|bm12". Listing decodes |TOPIC's blocks to learn their sizes (no header states them; a block decodes in microseconds).
  *
  * RECORD LAYOUT WINHELP/1 (segrec.h: blobs, table, head, trailer magic "VGWHLP01"; no head). Segments in the container's
@@ -281,6 +283,19 @@ static int phrase_pieces(const vg_reader *c, wparse *P, uint64_t at, uint64_t us
     return P->oom ? -1 : 0;
 }
 
+/* |PhrImage's pieces (Hall compression): one LZ77 stream of dn bytes (0), or 1 when it does not decode to them */
+static int image_pieces(const vg_reader *c, wparse *P, uint64_t at, uint64_t used, uint64_t dn)
+{
+    unsigned char *s = malloc((size_t)used), *out = malloc((size_t)dn);
+    size_t u = SIZE_MAX;
+    if (s && out && sr_rd(c, at, s, (size_t)used) == VG_OK) u = mslz_decode(MSLZ_HELP, s, (size_t)used, out, (size_t)dn);
+    free(s); free(out);
+    if (u == SIZE_MAX || !u) return 1;
+    piece(P, at, u, dn, P_HELP);
+    piece(P, at + u, used - u, 0, P_RAW);
+    return P->oom ? -1 : 0;
+}
+
 static int parse(const vg_reader *c, wparse *P, char *err, size_t errlen)
 {
     memset(P, 0, sizeof *P);
@@ -309,6 +324,13 @@ static int parse(const vg_reader *c, wparse *P, char *err, size_t errlen)
         if (sr_rd(c, sy->at + 9, s, 12) == VG_OK && le16(s) == 0x036C) { minor = le16(s + 2); sflags = le16(s + 10); }
     }
     int compressed = minor > 16 && (sflags == 4 || sflags == 8);
+    /* Hall compression (WinHelp 4): |PhrIndex states |PhrImage's decoded and stored sizes; stored smaller: LZ77 */
+    uint64_t phr_dn = 0, phr_n = 0;
+    const wfile *pi = find_file(P, "|PhrIndex");
+    if (pi && pi->used >= 24) {
+        unsigned char s[24];
+        if (sr_rd(c, pi->at + 9, s, 24) == VG_OK && le32(s) == 1) { phr_dn = le32(s + 12); phr_n = le32(s + 16); }
+    }
     unsigned bsize = sflags == 8 ? 2048 : 4096;
     P->member_at = malloc((P->nf ? P->nf : 1) * sizeof *P->member_at);
     P->member_n = malloc((P->nf ? P->nf : 1) * sizeof *P->member_n);
@@ -340,6 +362,8 @@ static int parse(const vg_reader *c, wparse *P, char *err, size_t errlen)
         int r = 1;
         if (compressed && f->name_n == 6 && memcmp(P->names + f->name_at, "|TOPIC", 6) == 0) r = topic_pieces(c, P, d, f->used, bsize);
         else if (minor > 16 && f->name_n == 8 && memcmp(P->names + f->name_at, "|Phrases", 8) == 0) r = phrase_pieces(c, P, d, f->used);
+        else if (f->name_n == 9 && memcmp(P->names + f->name_at, "|PhrImage", 9) == 0 && phr_n == f->used && phr_n < phr_dn && phr_dn <= SR_MAX_SEG)
+            r = image_pieces(c, P, d, f->used, phr_dn);
         if (r < 0) P->oom = 1;
         if (r) piece(P, d, f->used, f->used, P_STORED);
         uint64_t mn = 0;

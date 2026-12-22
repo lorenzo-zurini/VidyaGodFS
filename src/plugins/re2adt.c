@@ -6,7 +6,8 @@
  *   RECORD LAYOUT RE2ADT/1 (trailer magic "VGRE2A01"; no head): K_RE2 (3): the stream, made again by re2lz_encode from
  *   the content and the segment's record bytes (re2lz.h's record: the 4 skipped bytes, each block's code-length bits,
  *   the parse's fixes against the lazy longest-match predictor), arg 0; SR_KEEP: a stream not made again (kept); SR_RAW:
- *   the bytes after the stream. Recognised: the stream decodes to its end within 64 MiB.
+ *   the bytes after the stream (none can be: recognised only when the stream decodes to one byte or more and ends at
+ *   the file's last byte, within 64 MiB; any 6 bytes whose fifth and sixth are zero would otherwise be an empty one).
  *
  * RE2BIN 2: Common/bin's offset tables (espdat1.bin, espdat2.bin, itemdata.bin, roomcut.bin), RE2BIN 1's layout
  *   (smallarc.c: a table of 32-bit offsets at 0, the first one the table's size, 0 an empty slot, the others never going
@@ -110,15 +111,24 @@ static uint64_t stream_size(const vg_reader *c, uint64_t at, uint64_t n)
 
 /* ---- RE2ADT ------------------------------------------------------------------------------------------------------ */
 
-static int adt_recognise(const vg_reader *c)
+/* the stream's decoded size when the whole file is one stream of one byte or more (UINT64_MAX: not an .adt) */
+static uint64_t adt_size(const vg_reader *c)
 {
-    if (c->size < 8 || c->size > DEC_MAX) return 0;
-    return stream_size(c, 0, c->size) != UINT64_MAX;
+    if (c->size < 8 || c->size > DEC_MAX) return UINT64_MAX;
+    unsigned char *src = malloc((size_t)c->size);
+    size_t n = (size_t)c->size, cap = n < (DEC_MAX - 4096) / RATIO ? n * RATIO + 4096 : DEC_MAX, dn = 0;
+    unsigned char *dec = malloc(cap);
+    uint64_t r = UINT64_MAX;
+    if (src && dec && sr_rd(c, 0, src, n) == VG_OK && re2lz_decode(src, n, dec, cap, &dn) == n && dn) r = dn;
+    free(src); free(dec);
+    return r;
 }
+
+static int adt_recognise(const vg_reader *c) { return adt_size(c) != UINT64_MAX; }
 
 static int adt_list(const vg_reader *c, vg_member_fn fn, void *user, char *err, size_t errlen)
 {
-    uint64_t dn = c->size >= 8 && c->size <= DEC_MAX ? stream_size(c, 0, c->size) : UINT64_MAX;
+    uint64_t dn = adt_size(c);
     if (dn == UINT64_MAX) { sr_seterr(err, errlen, "re2adt: not a Resident Evil 2 .adt stream"); return VG_ERR; }
     sr_list *l = sr_list_new();
     if (!l) { sr_seterr(err, errlen, "re2adt: out of memory"); return VG_ERR; }
