@@ -525,6 +525,9 @@ static void (*on_stream)(const unsigned char *s, size_t n, const unsigned char *
 
 /* ---- checks ------------------------------------------------------------------------------------------------------ */
 
+static size_t last_rec2;            /* the OOD/2 record's size of the last round trip */
+static uint64_t last_model;         /* and the LZ chunks its model made */
+
 static int roundtrip(const unsigned char *s, size_t n, const unsigned char *d, size_t dn, ood_stats *st, size_t *recn_out, int quiet)
 {
     if (on_stream) on_stream(s, n, d, dn);
@@ -542,6 +545,24 @@ static int roundtrip(const unsigned char *s, size_t n, const unsigned char *d, s
         if (!ok && !quiet) fprintf(stderr, "  build: %s\n", err);
         uint64_t rn, rdn;
         ok = ok && ood_record_sizes(rec, recn, &rn, &rdn) == 0 && rn == n && rdn == dn;
+    }
+    if (ok) {
+        /* OOD/2: the parse by the model; made again bit for bit, never larger than OOD/1 by more than its body list */
+        unsigned char *rec2 = NULL;
+        size_t rec2n = 0;
+        ood_stats s2;
+        memset(&s2, 0, sizeof s2);
+        ok = ood_record2(s, n, d, dn, &rec2, &rec2n, &s2, err, sizeof err) == 0;
+        if (!ok && !quiet) fprintf(stderr, "  record2: %s\n", err);
+        if (ok) {
+            memset(back, 0, n);
+            ok = ood_build(rec2, rec2n, d, dn, back, n, err, sizeof err) == 0 && memcmp(back, s, n) == 0;
+            if (!ok && !quiet) fprintf(stderr, "  build2: %s\n", err);
+            ok = ok && rec2n <= recn + 16 && rec2[5] == '2';
+            last_rec2 = rec2n; last_model = s2.model_chunks;
+            if (st) { st->model_chunks += s2.model_chunks; st->body_bytes += s2.body_bytes; }
+        }
+        free(rec2);
     }
     if (recn_out) *recn_out = recn;
     free(dec); free(rec); free(back);
@@ -562,8 +583,11 @@ static void case_kraken(int kind, size_t n, kopt K, const int *qk, int nq, doubl
     CHECK(ok);
     CHECK(ood_codec(s.p, s.n) == OOD_KRAKEN);
     if (maxshare > 0) CHECK((double)recn < maxshare * (double)s.n);
-    if (!ok || (maxshare > 0 && (double)recn >= maxshare * (double)s.n))
-        fprintf(stderr, "  kraken kind %d n %zu mode %d scale %d lit %d: stream %zu record %zu\n", kind, n, K.mode, K.scale, K.lit, s.n, recn);
+    /* an LZ stream of these kinds: the model makes every LZ chunk's parse, and the record shrinks by most of the parse */
+    int lzonly = nq == 1 && qk[0] == Q_LZ && kind != 0 && n > 1000;
+    if (lzonly) CHECK(last_model >= 1 && last_rec2 < recn);
+    if (!ok || (maxshare > 0 && (double)recn >= maxshare * (double)s.n) || (lzonly && !(last_model >= 1 && last_rec2 < recn)))
+        fprintf(stderr, "  kraken kind %d n %zu mode %d scale %d lit %d: stream %zu record %zu, OOD/2 %zu (%llu chunks modeled)\n", kind, n, K.mode, K.scale, K.lit, s.n, recn, last_rec2, (unsigned long long)last_model);
     free(d); free(s.p);
 }
 
@@ -723,6 +747,32 @@ static void test_damage(void)
             free(w.p);
         }
     }
+    /* OOD/2: flipped bodies or holes are refused or build other bytes; cut, it is refused */
+    {
+        unsigned char *r2; size_t r2n2;
+        CHECK(ood_record2(s.p, s.n, d, n, &r2, &r2n2, NULL, err, sizeof err) == 0);
+        if (r2) {
+            CHECK(ood_build(r2, r2n2 - 1, d, n, back, s.n * 2, err, sizeof err) != 0);
+            unsigned char *rq = malloc(r2n2);
+            int bad2 = 0;
+            for (int t = 0; t < 200; ++t) {
+                memcpy(rq, r2, r2n2);
+                size_t at = 8 + pc_rnd() % (r2n2 - 8);
+                rq[at] ^= (unsigned char)(1u << (pc_rnd() % 8));
+                if (ood_build(rq, r2n2, d, n, back, s.n * 2, err, sizeof err) != 0 || memcmp(back, s.p, s.n) != 0) bad2++;
+            }
+            CHECK(bad2 == 200);
+            /* the last 40 bytes are the end of a body: flipped there, the parse differs or does not decode */
+            int badb = 0;
+            for (int t = 0; t < 40; ++t) {
+                memcpy(rq, r2, r2n2);
+                rq[r2n2 - 1 - (size_t)t] ^= 0x10;
+                if (ood_build(rq, r2n2, d, n, back, s.n * 2, err, sizeof err) != 0 || memcmp(back, s.p, s.n) != 0) badb++;
+            }
+            CHECK(badb >= 30);
+            free(rq); free(r2);
+        }
+    }
     free(rr); free(rec); free(other); free(m); free(d); free(dec); free(back); free(s.p);
 }
 
@@ -741,8 +791,9 @@ static void real_file(const char *path)
     size_t recn = 0;
     int ok = roundtrip(f + 8, n - 8, d, (size_t)dn, &st, &recn, 0);
     CHECK(ok);
-    printf("%s: %zu bytes, %llu decoded, record %zu (%.1f%%), holes %llu, literal arrays kept %llu\n", path, n - 8,
-           (unsigned long long)dn, recn, 100.0 * (double)recn / (double)(n - 8), (unsigned long long)st.holes, (unsigned long long)st.kept_lit);
+    printf("%s: %zu bytes, %llu decoded, record %zu (%.1f%%), OOD/2 %zu (%.1f%%; %llu chunks modeled), holes %llu, literal arrays kept %llu\n", path, n - 8,
+           (unsigned long long)dn, recn, 100.0 * (double)recn / (double)(n - 8), last_rec2, 100.0 * (double)last_rec2 / (double)(n - 8),
+           (unsigned long long)last_model, (unsigned long long)st.holes, (unsigned long long)st.kept_lit);
     free(d); free(f);
 }
 

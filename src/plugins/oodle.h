@@ -51,6 +51,16 @@
  * RECORD LAYOUT "OOD/1" (stable; a new layout is a new number, this one kept): the 8 bytes "VGOOD1\0\0"; varints: the
  * stream's compressed size, its decoded size, the number of holes, each hole as (the gap from the previous hole's end,
  * its length); then the stream's bytes outside the holes, in order. Integers only: every build makes the same bytes.
+ *
+ * THE PARSE MODEL (layout OOD/2). What is left in an OOD/1 record is mostly the parse: the command, offset and length
+ * arrays and the raw bits of each LZ chunk, as Oodle coded them. OOD/2 codes each chunk's parse against a match finder
+ * over the decoded bytes (oodle.c, the model's section: hash chains over 4 and over 8 bytes, the three recent distances)
+ * with an adaptive binary range coder, and the chunk's command, offset and length arrays (their payloads, the code
+ * lengths kept) and raw bit streams become holes made again from the parse. The model only predicts: a parse it does
+ * not guess costs more bits, never fails; a chunk whose arrays the parse does not give back keeps them.
+ * RECORD LAYOUT "OOD/2": "VGOOD2\0\0"; varints as OOD/1 (sizes, holes), then the number of BODIES and each body as (its
+ * LZ chunk's number in the stream counted from the previous body's plus one, its length); the kept bytes; the bodies'
+ * bytes in order. ood_build makes the stream from records of either layout.
  */
 #ifndef VG_OODLE_H
 #define VG_OODLE_H
@@ -81,6 +91,7 @@ typedef struct ood_stats {
     uint64_t kept_lit;                /* literal payloads the encoder here does not give back (kept) */
     uint64_t arrays[8];               /* arrays seen by type */
     uint64_t huff_old, huff_new;      /* Huffman arrays by header */
+    uint64_t model_chunks, body_bytes; /* OOD/2: LZ chunks whose parse the model makes, and its bodies' bytes */
     uint64_t chunks_lz, chunks_ent, chunks_raw, quanta_raw, quanta_fill;
 } ood_stats;
 
@@ -89,7 +100,13 @@ typedef struct ood_stats {
 int ood_record(const unsigned char *src, size_t n, const unsigned char *dec, size_t dn, unsigned char **rec, size_t *recn,
                ood_stats *st, char *err, size_t errlen);
 
-/* The stream's compressed and decoded sizes as a record states them. 0, or -1 when it is not an OOD/1 record. */
+/* As ood_record, a record of layout OOD/2: the parse of each Kraken LZ chunk is also coded against the model's
+ * predictions (see THE PARSE MODEL), and its command, offset and length arrays and raw bits are holes. A stream whose
+ * parse the model does not make gives an OOD/2 record without bodies (the parse kept as it is). */
+int ood_record2(const unsigned char *src, size_t n, const unsigned char *dec, size_t dn, unsigned char **rec, size_t *recn,
+                ood_stats *st, char *err, size_t errlen);
+
+/* The stream's compressed and decoded sizes as a record states them. 0, or -1 when it is not an OOD/1 or OOD/2 record. */
 int ood_record_sizes(const unsigned char *rec, size_t recn, uint64_t *n, uint64_t *dn);
 
 /* The stream again from its record and its decoded bytes: exactly the record's compressed size into dst (room cap).
