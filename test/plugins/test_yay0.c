@@ -122,7 +122,13 @@ static ptest_buf nintendo(const unsigned char *d, size_t n)
 static void version2(const unsigned char *t, const unsigned char *z)
 {
     const vg_plugin *P2 = &vg_plugin_yay02;
+    /* a small alphabet (equally long matches at several distances: the nearest wins), and a run repeated exactly 4096
+     * bytes back (the window's far edge) */
+    unsigned char *abc = malloc(8000), *far = malloc(9000);
+    for (size_t i = 0; i < 8000; ++i) abc[i] = (unsigned char)('a' + ps_rnd() % 3);
+    for (size_t i = 0; i < 9000; ++i) far[i] = i >= 4096 ? far[i - 4096] : (unsigned char)ps_rnd();
     struct { const char *label; const unsigned char *d; size_t n; } K[] = {
+        { "Nintendo's: three letters", abc, 8000 }, { "Nintendo's: a repeat 4096 back", far, 9000 },
         { "Nintendo's: text", t, 20000 }, { "Nintendo's: zeros (matches to the last byte but one)", z, 9000 },
         { "Nintendo's: five bytes", t, 5 }, { "Nintendo's: 17 bytes", t, 17 },
     };
@@ -132,10 +138,19 @@ static void version2(const unsigned char *t, const unsigned char *z)
             CHECK(r.n == 16 + 24 && c.n == K[k].n && memcmp(c.p, K[k].d, K[k].n) == 0);
             fprintf(stderr, "  version 2, %s: %zu bytes, record %zu\n", K[k].label, f.n, r.n);
             ps_hostile_record(P2, &c, &r, f.n, r.n, 100);
+            /* a made record with a byte more: refused */
+            unsigned char *x = malloc(r.n + 1);
+            memcpy(x, r.p, 16); x[16] = 0; memcpy(x + 17, r.p + 16, r.n - 16);
+            char err[256];
+            ptest_mem cm, rm;
+            vg_reader cr = ptest_reader(&cm, c.p, c.n), xr = ptest_reader(&rm, x, r.n + 1);
+            CHECK(P2->encoder_open(&cr, &xr, err, sizeof err) == NULL);
+            free(x);
             free(c.p); free(r.p);
         }
         free(f.p);
     }
+    free(abc); free(far);
     /* the greedy encoder's (the farthest of equal matches, to the last byte): kept as version 1 keeps it */
     ptest_buf g = yay0_make(t, 5000, 0, 0, 0), c, r;
     if (ps_round_trip(P2, "version 2, another encoder's", g.p, g.n, &c, &r, 40)) {

@@ -271,19 +271,19 @@ static const unsigned char MAGIC2[8] = { 'V', 'G', 'Y', 'A', 'Y', '0', 'R', '2' 
  * chains over 3-byte prefixes, newest first (the nearest of equally long matches wins), within the window. */
 static unsigned char *nin_make(const unsigned char *d, size_t n, size_t *fn)
 {
-    uint32_t *head = malloc(65536 * sizeof *head), *prev = malloc((n ? n : 1) * sizeof *prev);
+    uint32_t *hh = malloc(65536 * sizeof *hh), *prev = malloc((n ? n : 1) * sizeof *prev);
     unsigned char *mask = calloc(n / 8 + 2, 1), *link = malloc(n * 2 / 3 + 4), *bytes = malloc(n + 4), *f = NULL;
-    if (!head || !prev || !mask || !link || !bytes) goto out;
-    for (int i = 0; i < 65536; ++i) head[i] = UINT32_MAX;
+    if (!hh || !prev || !mask || !link || !bytes) goto out;
+    for (int i = 0; i < 65536; ++i) hh[i] = UINT32_MAX;
     size_t nops = 0, nl = 0, nb = 0, pos = 0, ins = 0;
     while (pos < n) {
-        for (; ins < pos && ins + 3 <= n; ++ins) { const uint32_t h = NH(d + ins); prev[ins] = head[h]; head[h] = (uint32_t)ins; }
+        for (; ins < pos && ins + 3 <= n; ++ins) { const uint32_t h = NH(d + ins); prev[ins] = hh[h]; hh[h] = (uint32_t)ins; }
         size_t best = 0, mp = 0;
         /* never to the last byte: a match ends at n - 1 at most */
         const size_t lim = n - pos > 1 ? (n - pos - 1 < NIN_MAX ? n - pos - 1 : NIN_MAX) : 0;
         if (lim >= 3) {
             const size_t start = pos > NIN_WINDOW ? pos - NIN_WINDOW : 0;
-            for (uint32_t c = head[NH(d + pos)]; c != UINT32_MAX && c >= start; c = prev[c]) {
+            for (uint32_t c = hh[NH(d + pos)]; c != UINT32_MAX && c >= start; c = prev[c]) {
                 const unsigned char *a = d + c, *b = d + pos;
                 if (best && a[best] != b[best]) continue;
                 size_t L = 0;
@@ -313,7 +313,7 @@ static unsigned char *nin_make(const unsigned char *d, size_t n, size_t *fn)
     memcpy(f + 16 + nm, link, nl);
     memcpy(f + 16 + nm + nl, bytes, nb);
 out:
-    free(head); free(prev); free(mask); free(link); free(bytes);
+    free(hh); free(prev); free(mask); free(link); free(bytes);
     return f;
 }
 
