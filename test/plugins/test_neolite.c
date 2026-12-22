@@ -189,6 +189,10 @@ static void cases(void)
         make(&b, S, 4, rel, 700, 0, 0x04181997u, 1);
         CHECK(ps_recognise(P, b.p, b.n) == 0);
         free(b.p);
+        make(&b, S, 4, rel, 700, 0, 0x04181996u, 1);
+        b.p[0x400] = 0x90;   /* no jump to the decoder before the stub's head */
+        CHECK(ps_recognise(P, b.p, b.n) == 0);
+        free(b.p);
     }
     free(a.p);
     /* a twin-leaf block (kept as it is) and bytes after the last block */
