@@ -552,6 +552,9 @@ static void case_dun(void)
     a.p[data[0] - 40] = 0x03;                        /* (an object of another type) */
     CHECK(refused(&a));
     a.p[data[0] - 40] = 0x02;
+    a.p[data[2] - 40 + 35] = 0x40;                   /* (an object of an unknown class) */
+    CHECK(refused(&a));
+    a.p[data[2] - 40 + 35] = 0x10;
     listed("dunspk restored", &a, 2);
     free(a.p);
     /* DUNXBT: a 32-byte header, then a DDS file */

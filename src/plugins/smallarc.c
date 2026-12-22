@@ -1006,7 +1006,8 @@ static int dunxbt_walk(const vg_reader *c, ents *l)
     unsigned char h[12], m[4];
     if (c->size < 12 + 128 || c->read(c->ctx, 0, h, 12) != VG_OK || memcmp(h, "TBX\0", 4) != 0 || le32(h + 4) != 11) return 0;
     uint64_t hs = le32(h + 8);
-    if (hs < 12 || hs > 4096 || hs > c->size - 128 || c->read(c->ctx, hs, m, 4) != VG_OK || memcmp(m, "DDS ", 4) != 0) return 0;
+    if (hs > 4096 ||   /* (below 12 the DDS magic would have to be the header's own bytes) */
+        hs > c->size - 128 || c->read(c->ctx, hs, m, 4) != VG_OK || memcmp(m, "DDS ", 4) != 0) return 0;
     return ents_add(l, "data.dds", 8, hs, c->size - hs) == 0;
 }
 
