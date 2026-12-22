@@ -124,9 +124,9 @@ static void case_mjz(void)
     p32(a.p + 16 + 144 + 140, 901);                   /* (the two sizes differ: compressed, not read here) */
     CHECK(refused(&a));
     p32(a.p + 16 + 144 + 140, 900);
-    p32(a.p + 16 + 128, 2);                           /* (another kind) */
+    p32(a.p + 16 + 144 + 128, 2);                     /* (another kind, on a file) */
     CHECK(refused(&a));
-    p32(a.p + 16 + 128, 1);
+    p32(a.p + 16 + 144 + 128, 0);
     p32(a.p + 16 + 144 + 132, 16);                    /* (a file inside the table) */
     CHECK(refused(&a));
     free(a.p);
@@ -151,6 +151,10 @@ static void case_nhpack(void)
     listed("nhp", &a, 4);   /* (two files, and the folders data, data/effects) */
     at_range(&a, "data/effects/aether_01.effect", D + 1000, 2000);
     damage("nhp", &a, 300);
+    const size_t le = g32(a.p + 12) - 11;            /* (no "LumpDataEnd") */
+    a.p[le] = 'l';
+    CHECK(refused(&a));
+    a.p[le] = 'L';
     a.p[a.n - 1] = 'x';                               /* (no "DictionaryEnd") */
     CHECK(refused(&a));
     a.p[a.n - 1] = 'd';
