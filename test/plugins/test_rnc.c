@@ -183,7 +183,7 @@ static ptest_buf packed(int model, unsigned lead, size_t dn, const unsigned char
     propack *w = propack_new();
     ptest_buf s = { 0 };
     s.p = malloc(dn + 1000); s.cap = dn + 1000;
-    s.n = propack_build(w, model, lead, NULL, 0, D, dn, corr, cn, s.p, s.cap);
+    s.n = propack_build(w, model, lead == 1 ? lead | PROPACK_WHOLE : lead, NULL, 0, D, dn, corr, cn, s.p, s.cap);   /* (lead 1: the last word whole) */
     CHECK(s.n + 1 <= s.cap);
     if (lead == 2) s.p[s.n++] = 0x5A;   /* (a byte after the stream's end, inside its packed size) */
     propack_free(w);

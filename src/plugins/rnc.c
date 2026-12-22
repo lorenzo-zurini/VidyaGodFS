@@ -23,6 +23,7 @@ typedef struct rp {
     uint32_t acc; unsigned cnt;
     /* items (rnc1_items) */
     rnc1_item *it; size_t ni, icap; unsigned lead; int keep_items;
+    size_t last_end; unsigned last_k;   /* the last word fetched: where it ends, its bytes */
 } rp;
 
 static int item(rp *r, uint32_t run, uint32_t dist, uint32_t len, uint32_t first)
@@ -52,6 +53,7 @@ static int fetch(rp *r)
             if (k == 2) r->words[r->wn++] = (unsigned char)b1;
         }
         r->q += k;
+        r->last_end = r->q; r->last_k = (unsigned)k;
     } else {
         size_t k = r->wcount - r->wq < 2 ? r->wcount - r->wq : 2;
         if (k == 0 || r->cs - r->dq < k) return -1;
@@ -207,13 +209,14 @@ int rnc1_build(const unsigned char *words, size_t wn, const unsigned char *dec, 
 }
 
 int rnc1_items(const unsigned char *src, size_t n, unsigned char *out, size_t dn, unsigned *lead, rnc1_item **items, size_t *ni,
-               size_t *used)
+               size_t *used, int *whole)
 {
     rp r;
     memset(&r, 0, sizeof r);
     r.src = src; r.n = n; r.out = out; r.dn = dn; r.keep_items = 1;
     if (run(&r)) { free(r.it); return -1; }
     *lead = r.lead;
+    *whole = r.last_k == 2 && r.cnt >= 8 && r.last_end == r.q;
     *items = r.it;
     *ni = r.ni;
     *used = r.q;

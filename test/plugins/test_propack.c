@@ -193,6 +193,7 @@ static ptest_buf t_pack(int model, unsigned lead, const unsigned char *d, size_t
 
 static unsigned char D1[70000], D2[40000], D3[30000];
 static propack *W;
+static int whole_seen;
 
 static void one(const char *what, int model, unsigned lead, const unsigned char *d, size_t dn, unsigned every, unsigned from)
 {
@@ -215,6 +216,20 @@ static void one(const char *what, int model, unsigned lead, const unsigned char 
     if (!same) { size_t k = 0; while (k < m && k < s.n && o[k] == s.p[k]) ++k; fprintf(stderr, "  %s: built %zu, wanted %zu, first difference at %zu\n", what, m, s.n, k); }
     /* too little room: the length still */
     if (s.n > 4) CHECK(propack_build(W, model, lead, ch2, nch2, d, dn, corr, cn, o, s.n / 2) == s.n);
+    /* the same stream with its cut last word written whole: the flag found, the stream made again */
+    if (s.n && propack_build(W, model, lead | PROPACK_WHOLE, ch2, nch2, d, dn, corr, cn, o, s.n + 16) == s.n + 1) {
+        ptest_buf s2 = { 0 };
+        wbytes(&s2, s.p, s.n);
+        w8(&s2, 0);
+        unsigned l3 = 0;
+        uint32_t *c3 = NULL;
+        size_t n3 = 0, k3 = 0;
+        unsigned char *r3 = NULL;
+        CHECK(propack_corrections(W, model, s2.p, s2.n, d, dn, &l3, &c3, &n3, &r3, &k3) == 0 && l3 == (lead | PROPACK_WHOLE));
+        CHECK(propack_build(W, model, l3, c3, n3, d, dn, r3, k3, o, s.n + 16) == s2.n && memcmp(o, s2.p, s2.n) == 0);
+        whole_seen++;
+        free(c3); free(r3); free(s2.p);
+    }
     /* the stream decodes to d */
     unsigned char *dec = malloc(dn + 1), *words = malloc(s.n + 1);
     size_t wn, used;
@@ -259,6 +274,7 @@ int main(void)
     one("second, words", 2, 1, D3, sizeof D3, 0, 0);
     one("second, forced", 2, 0, D1, 40000, 89, 3);
     one("second, tiny", 2, 0, D3 + 5, 50, 0, 0);
+    CHECK(whole_seen >= 3);   /* (streams whose last word was cut, then written whole) */
     /* the second packer's stream of more than one chunk is not the first's */
     {
         uint32_t ch[64];

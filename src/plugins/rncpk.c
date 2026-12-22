@@ -15,7 +15,7 @@
  *
  * RECORD LAYOUT RNC/2 (segrec.h; trailer magic "VGRNC002"; no head). Segments: SR_RAW as in RNC/1; K_PACK (4): the
  * stream made again by ProPack's packer (propack.h) from the decoded bytes, arg the packer (1 the first, 2 the second),
- * its record: a byte (the 2 lead bits), a varint count of chunk sizes then each size as a varint (the second packer;
+ * its record: a byte (the 2 lead bits, plus 4 when the stream's last word was written whole), a varint count of chunk sizes then each size as a varint (the second packer;
  * the last chunk is what is left), a varint length of the corrections then the corrections, then the stream's bytes
  * past its last word; else K_WORDS (3) as in RNC/1; or SR_KEEP. Version 1 stays as it was.
  *

@@ -417,7 +417,7 @@ size_t propack_build(propack *w, int model, unsigned lead, const uint32_t *chunk
     }
     if (c.have || (model == PROPACK_SECOND && ch < nchunks)) return SIZE_MAX;   /* corrections or chunks never used */
     if (w->open) { w->o[w->slot] = (unsigned char)w->word; w->o[w->slot + 1] = (unsigned char)(w->word >> 8); }
-    if (w->open && w->used <= 8 && w->slot + 2 == w->on) w->on--;
+    if (w->open && w->used <= 8 && w->slot + 2 == w->on && !(lead & PROPACK_WHOLE)) w->on--;
     if (w->oom) return SIZE_MAX;
     if (w->on <= cap) memcpy(out, w->o, w->on);
     return w->on;
@@ -432,7 +432,9 @@ int propack_corrections(propack *w, int model, const unsigned char *src, size_t 
     rnc1_item *it = NULL;
     size_t ni = 0, used = 0;
     if (!out) return -1;
-    int rc = rnc1_items(src, n, out, dn, lead, &it, &ni, &used);
+    int whole = 0;
+    int rc = rnc1_items(src, n, out, dn, lead, &it, &ni, &used, &whole);
+    if (whole) *lead |= PROPACK_WHOLE;
     if (rc == 0 && memcmp(out, dec, dn)) rc = -1;
     free(out);
     if (rc) { free(it); return -1; }

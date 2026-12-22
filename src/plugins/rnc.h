@@ -41,9 +41,10 @@ int rnc1_build(const unsigned char *words, size_t wn, const unsigned char *dec, 
 typedef struct rnc1_item { uint32_t run, dist, len, first; } rnc1_item;
 
 /* src[0, n) decoded into out (exactly dn bytes); its 2 lead bits into *lead, its items (malloc'd) into *items, *ni, and
- * *used as rnc1_split's. 0, or -1 as rnc1_split (or out of memory). */
+ * *used as rnc1_split's; *whole 1 when the stream ends with a word of 8 or fewer bits read written whole (a packer
+ * that does not cut it to its low byte). 0, or -1 as rnc1_split (or out of memory). */
 int rnc1_items(const unsigned char *src, size_t n, unsigned char *out, size_t dn, unsigned *lead, rnc1_item **items, size_t *ni,
-               size_t *used);
+               size_t *used, int *whole);
 
 #ifdef __cplusplus
 }
