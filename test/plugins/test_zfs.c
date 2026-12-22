@@ -10,8 +10,9 @@
 
 static unsigned char TEXT[60000], RAND[3000];
 
-/* an LZO1Y stream of 1100 literals, a 3-byte match 1025 back after them (and 1 literal), a 3-byte match 6 back by a
- * 2-byte code (LZO1Y: (t >> 4) - 1 bytes, (h << 2) + ((t >> 2) & 3) + 1 back), the end; *dec its decoded bytes */
+/* an LZO1Y stream of 1100 literals, a 3-byte match 1025 back after them (and 1 literal), a 3-byte match 6 back and a
+ * 7-byte one 14 back by 2-byte codes (LZO1Y: (t >> 4) - 1 bytes, (h << 2) + ((t >> 2) & 3) + 1 back), the end; *dec its
+ * decoded bytes */
 static void lzo1y_stream(ptest_buf *o, ptest_buf *dec)
 {
     w8(o, 0); lzo_ext(o, 1100 - 18); wbytes(o, RAND, 1100); wbytes(dec, RAND, 1100);
@@ -20,6 +21,9 @@ static void lzo1y_stream(ptest_buf *o, ptest_buf *dec)
     w8(o, 'Q'); w8(dec, 'Q');
     w8(o, 0x40 | (1 << 2)); w8(o, 1);                /* (3 bytes, (1 << 2) + 1 + 1 = 6 back, no literals) */
     for (int k = 0; k < 3; ++k) w8(dec, dec->p[dec->n - 6]);
+    w8(o, 0x80 | (1 << 2) | 2); w8(o, 3);            /* (7 bytes, (3 << 2) + 1 + 1 = 14 back, 2 literals: LZO1X reads 5) */
+    for (int k = 0; k < 7; ++k) w8(dec, dec->p[dec->n - 14]);
+    w8(o, 'Z'); w8(dec, 'Z'); w8(o, 'z'); w8(dec, 'z');
     w8(o, 0x11); w8(o, 0); w8(o, 0);
 }
 

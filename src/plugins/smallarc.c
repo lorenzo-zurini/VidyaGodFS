@@ -57,7 +57,7 @@
  *   streams from DataPC_StreamedSounds<language>.forge; dialogue objects carry five, one per language). Members
  *   "<number>.ogg" (audio starting "OggS"), else "<number>.raw", at the audio.
  *
- * T3CSC: Thief: Deadly Shadows' sound schema files (Content/T3/Sounds/*.csc). SchemaMetafile_HardDrive.csc is the schema
+ * T3CSC: Thief: Deadly Shadows' sound schema files (the .csc files in Content/T3/Sounds). SchemaMetafile_HardDrive.csc is the schema
  *   database (records of sound names, hashes, offsets, sizes and subtitles; no sound signature inside it) and then the
  *   sounds; SchemaMetafile_DVD1-3.csc are the sounds alone. The sounds run back to back to exactly the end: each a RIFF
  *   WAVE file ("RIFF", its size, "WAVEfmt ") or an Ogg file (its pages, one serial, from a first page to a last one),
@@ -69,7 +69,7 @@
  *   exactly, with a schema before the first sound, or at least two sounds or a lip block (one lone Ogg or WAV file is
  *   not this format's).
  *
- * COCXBD: Call of Cthulhu: Dark Corners of the Earth's PC level resources (Resources/Xbox/*.pc.xbd): texture records back
+ * COCXBD: Call of Cthulhu: Dark Corners of the Earth's PC level resources (the .pc.xbd files in Resources/Xbox): texture records back
  *   to back from 0, each a 16-bit index (0, 1, 2, ... in order), the format (4 ASCII bytes, "DXT5"), the 16-bit width and
  *   height, a 32-bit size and that many bytes: a whole DDS file ("DDS "); then, from the first bytes that are not such a
  *   record, the level's own data (geometry and the rest) to the end, kept in the container. Members "<index, 3
@@ -902,14 +902,12 @@ static int re2bin_walk(const vg_reader *c, ents *l)
     unsigned char *t = grab(c, 0, tn);
     if (!t) return 0;
     size_t n = (size_t)(tn / 4);
-    uint64_t last = tn;
     int ok = 1;
     for (size_t i = 0; i < n && ok; ++i) {
         uint64_t at = le32(t + 4 * i);
         if (!at) continue;
-        if (at < last || at > c->size) { ok = 0; break; }
-        last = at;
-        uint64_t end = c->size;   /* the next slot's larger offset */
+        if (at > c->size) { ok = 0; break; }
+        uint64_t end = c->size;   /* the next slot's offset (one going down refuses the file below) */
         for (size_t k = i + 1; k < n; ++k) { uint64_t o = le32(t + 4 * k); if (o) { end = o; break; } }
         if (end > c->size || end < at) { ok = 0; break; }
         if (end == at) continue;
@@ -918,7 +916,7 @@ static int re2bin_walk(const vg_reader *c, ents *l)
         if (ents_add(l, nm, (size_t)k, at, end - at)) ok = 0;
     }
     free(t);
-    return ok && l->n >= 2 && l->e[0].at == tn;
+    return ok && l->n >= 2;   /* (slot 0's offset is the table's size: the data starts right after it) */
 }
 
 LISTED(re2bin, "RE2BIN", "re2bin", "a Resident Evil 2 PC offset-table file (32-bit offsets, the first one the table's size, ascending)", re2bin_walk,

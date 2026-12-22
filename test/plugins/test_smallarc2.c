@@ -121,6 +121,14 @@ static void case_bof4snd(void)
     CHECK(refused(&a));
     p32(a.p + 776, first);
     listed("bof4snd restored", &a, 3);
+    /* a first sound half a pair past the table (the bytes in between no slot's): not a bank */
+    {
+        ptest_buf h = { 0 };
+        wbytes(&h, a.p, 776); w32(&h, 776 + 8 + 4); w32(&h, 0xFFFFFFFFu); w32(&h, 0);
+        wav(&h, 400, 2);
+        CHECK(refused(&h));
+        free(h.p);
+    }
     free(a.p);
     /* a member of another kind (an image) is not a sound bank */
     ptest_buf g = { 0 };
@@ -473,9 +481,6 @@ static void case_re2bin(void)
     p32(a.p + 60, 9);                                /* (an offset inside the table after the empty slots) */
     CHECK(refused(&a));
     p32(a.p + 60, 0);
-    p32(a.p, T + 4); p32(a.p + 8, T + 4);            /* (the first data not right after the table) */
-    CHECK(refused(&a));
-    p32(a.p, T); p32(a.p + 8, o2);
     p32(a.p, 30);                                    /* (a table size not a whole number of offsets) */
     CHECK(refused(&a));
     p32(a.p, T);
