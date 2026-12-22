@@ -219,6 +219,15 @@ static void case_bin(void)
     CHECK(!P->recognise(&r));
     CHECK(do_list(y.p, y.n, &l, err) == VG_OK && l.n == 19); free_listing(&l);
     free(y.p);
+    /* the first entry its stream and one byte more: not one whole stream */
+    ptest_buf z = { 0 };
+    for (int i = 0; i < NS; ++i) w32(&z, i == 0 ? (uint32_t)tn : g32(a.p + 4 * i) ? g32(a.p + 4 * i) + 1 : 0);
+    wbytes(&z, a.p + tn, e[0].n);
+    w8(&z, 0x5A);
+    wbytes(&z, a.p + tn + e[0].n, a.n - tn - e[0].n);
+    r = ptest_reader(&mm, z.p, z.n);
+    CHECK(!P->recognise(&r));
+    free(z.p);
     free(x);
     for (int i = 0; i < NS; ++i) free(e[i].p);
     free(a.p);

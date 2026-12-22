@@ -117,6 +117,20 @@ static void case_cmp(void)
             free(y.p);
         }
         free(t);
+        /* a whole TIM of flags 10 (16 bits a pixel with a CLUT: no TIM has it) */
+        {
+            const size_t one2 = 576;
+            unsigned char *u = image(576, 2, 0);
+            ptest_buf y2 = { 0 };
+            make_cmp(&y2, (const unsigned char *const *)&u, &one2, 1, 0, 0, 0);
+            CHECK(ps_recognise(P, y2.p, y2.n) == 0);
+            free(y2.p);
+            u[4] = 9;
+            make_cmp(&y2, (const unsigned char *const *)&u, &one2, 1, 0, 0, 0);
+            CHECK(ps_recognise(P, y2.p, y2.n) == 1);
+            free(y2.p);
+            free(u);
+        }
         /* a whole TIM with 2 bytes after it in its image: the blocks end before the image's size */
         const size_t two = 578;
         t = image(578, 1, 0);

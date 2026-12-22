@@ -148,6 +148,14 @@ static void case_tim(void)
     t.p[4] = 9;
     on = relzw_encode(z, t.p, t.n, o, 2 * t.n + 64);
     CHECK(recognised(o, on));
+    /* a whole TIM and 2 bytes after it: not one whole TIM */
+    {
+        ptest_buf t2 = { 0 };
+        wbytes(&t2, t.p, t.n); w8(&t2, 0); w8(&t2, 0);
+        on = relzw_encode(z, t2.p, t2.n, o, 2 * t2.n + 64);
+        CHECK(!recognised(o, on));
+        free(t2.p);
+    }
     /* the image block's length the pixels' alone (5,120: Resident Evil's backgrounds), and one byte off that */
     p32(t.p + 8 + 524, 5120);
     on = relzw_encode(z, t.p, t.n, o, 2 * t.n + 64);
