@@ -62,9 +62,11 @@
  * VERSION 7 decodes as version 6 (the same content and record: layout CAB/6, magic VGCABRC2), and lists a file whose
  * name begins with one backslash ("\Disk1\data1.cab": the cabinets InstallShield's PackageForTheWeb stub32i appended to
  * Contract J.A.C.K's public tools and to Adobe Acrobat Reader 4.05 and 5.1) under the name without it ("Disk1/data1.cab").
- * The name's bytes stay in the content as they are, so nothing else changes. Versions 1-6 refuse such a name ("an empty
- * part"), in listing; two leading backslashes are still an empty part, and a name that only loses its backslash to meet
- * another file's is two files of one name.
+ * It also drops every "." part of a name (".\install.exe": the Visual Studio 2008 self-extractor's cabinets, in the
+ * Visual C++ 2008 redistributables and Unreal Engine 3's UDKNET35.exe) instead of refusing it. The name's bytes stay in
+ * the content as they are, so nothing else changes. Versions 1-6 refuse such names (an empty part, a "." part), in
+ * listing; two leading backslashes are still an empty part, a name of nothing but "." parts is refused, and a name that
+ * only loses a backslash or a "." part to meet another file's is two files of one name.
  *
  * Refused in version 1: Quantum folders, folders continued from or into another cabinet of a set (iFolder 0xFFFD..0xFFFF
  * or a CFDATA block of no uncompressed bytes), LZX folders whose CFDATA blocks are not one LZX frame each (every
@@ -474,6 +476,21 @@ static const char *cab_path(const uint8_t *raw, size_t n, int utf, int lead, cha
         }
     if (o > VG_MAX_PATH) return "is too long";
     out[o] = 0;
+    if (lead) {   /* (version 7) "." parts dropped: ".\\install.exe" is install.exe */
+        size_t w = 0, a = 0;
+        int any = 0;
+        for (size_t i = 0; i <= o; i++) {
+            if (i < o && out[i] != '\\' && out[i] != '/') continue;
+            if (!(i - a == 1 && out[a] == '.')) {   /* (an empty part stays one: refused below) */
+                if (any) out[w++] = '/';
+                memmove(out + w, out + a, i - a); w += i - a;
+                any = 1;
+            }
+            a = i + 1;
+        }
+        if (!any) return "has a \".\" part only";
+        o = w; out[o] = 0;
+    }
     size_t part = 0;
     for (size_t i = 0; i <= o; i++) {
         char ch = i < o ? out[i] : '/';
@@ -2189,7 +2206,8 @@ const vg_plugin vg_plugin_cab6 = {
 const vg_plugin vg_plugin_cab7 = {
     VG_PLUGIN_ABI, "CAB", 7,
     "Microsoft Cabinet (MSCF): as version 6, and a file name beginning with one backslash (InstallShield PackageForTheWeb's "
-    "older cabinets: Contract J.A.C.K, Adobe Acrobat Reader 4.05 and 5.1) listed without it; content and record as version 6's",
+    "older cabinets: Contract J.A.C.K, Adobe Acrobat Reader 4.05 and 5.1) listed without it, \".\" parts dropped (the VS 2008 "
+    "self-extractor's \".\\install.exe\"); content and record as version 6's",
     cab_recognise, cab_list7, cab_decode6, cab_encoded_size, cab_encoder_open, cab_encode, enc_close,
     0, NULL, NULL, NULL, NULL   /* no side inputs */
 };

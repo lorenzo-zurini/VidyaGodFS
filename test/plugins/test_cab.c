@@ -779,16 +779,17 @@ static void test_set(void)
 }
 
 /* Version 7: names beginning with one backslash (PackageForTheWeb's older cabinets: "\\Disk1\\data1.cab") are listed
- * without it; content and record are version 6's byte for byte; version 6 refuses the listing; two backslashes, and a
+ * without it, "." parts dropped (".\\install.exe": the VS 2008 self-extractor's); content and record are version 6's byte for byte; version 6 refuses the listing; two backslashes, and a
  * name that meets another once its backslash goes, are still refused. */
 static void test_lead(uint8_t *text, uint32_t n1)
 {
     const vg_plugin *P0 = P;
     tfolder fo[1] = { { T_STORED, 0, text, n1, 0, 0, 0, 0 } };
-    tfile fi[3] = { { "\\Disk1\\data1.cab", 0, 0, 1000, 0 }, { "\\setup.ini", 0, 1000, 500, 0 }, { "plain.txt", 0, 1500, 700, 0 } };
+    tfile fi[5] = { { "\\Disk1\\data1.cab", 0, 0, 1000, 0 }, { "\\setup.ini", 0, 1000, 500, 0 }, { "plain.txt", 0, 1500, 700, 0 },
+                    { ".\\install.exe", 0, 2200, 300, 0 }, { "Disk1\\.\\x.res.dll", 0, 2500, 200, 0 } };
     topts o = { 0 };
     size_t n;
-    uint8_t *cab = make_cab(fo, 1, fi, 3, &o, &n);
+    uint8_t *cab = make_cab(fo, 1, fi, 5, &o, &n);
     char err[512];
     P = vg_plugin_find("CAB", 6);
     {
@@ -802,13 +803,16 @@ static void test_lead(uint8_t *text, uint32_t n1)
     CHECK(P != NULL && P->version == 7);
     CHECK(roundtrip(cab, n, "leading backslash, version 7", 0, 16, &R7));
     CHECK(member_is(&R7, "Disk1/data1.cab", text, 1000) && member_is(&R7, "setup.ini", text + 1000, 500) && member_is(&R7, "plain.txt", text + 1500, 700));
-    CHECK(lst_find(&R7.L, "Disk1") && lst_find(&R7.L, "Disk1")->kind == VG_DIR && R7.L.n == 4);
+    CHECK(lst_find(&R7.L, "Disk1") && lst_find(&R7.L, "Disk1")->kind == VG_DIR && R7.L.n == 6);
+    CHECK(member_is(&R7, "install.exe", text + 2200, 300) && member_is(&R7, "Disk1/x.res.dll", text + 2500, 200));
     CHECK(R6.r.n == R7.r.n && !memcmp(R6.r.p, R7.r.p, R6.r.n) && R6.c.n == R7.c.n && !memcmp(R6.c.p, R7.c.p, R6.c.n));
     rt_free(&R6); rt_free(&R7); free(cab);
     /* two backslashes: still an empty part; "\\a" beside "a": two files of one name; a lone backslash: empty */
-    static const char *bad[3][2] = { { "\\\\a.txt", "b.txt" }, { "\\a.txt", "a.txt" }, { "\\", "b.txt" } };
-    static const char *why[3] = { "empty part", "two files", "empty part" };
-    for (int k = 0; k < 3; k++) {
+    /* ".\\a.txt" beside "a.txt": two files; ".\\.": nothing but "." parts; "d\\.\\\\a.txt": an empty part still */
+    static const char *bad[6][2] = { { "\\\\a.txt", "b.txt" }, { "\\a.txt", "a.txt" }, { "\\", "b.txt" },
+                                     { ".\\a.txt", "a.txt" }, { ".\\.", "b.txt" }, { "d\\.\\\\a.txt", "b.txt" } };
+    static const char *why[6] = { "empty part", "two files", "empty part", "two files", "part only", "empty part" };
+    for (int k = 0; k < 6; k++) {
         tfile fb[2] = { { bad[k][0], 0, 0, 10, 0 }, { bad[k][1], 0, 10, 10, 0 } };
         cab = make_cab(fo, 1, fb, 2, &o, &n);
         ptest_mem mm; vg_reader rr = ptest_reader(&mm, cab, n); lst L = { 0 };
