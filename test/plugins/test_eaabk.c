@@ -5,7 +5,8 @@
  * after the headers; bytes after the bank): every sound by its slot, its range from its data to the next sound's (or the
  * bank's end), in slot order even when the data lie in another order. Refused: a size at 0x14 that is not the file's, no
  * "BNKl" at the header's offset, a bank past the file's end, a header that is no PT patch or runs past the bank, a sound
- * with no data tag, data before the headers or past the bank, two sounds at one place, a bank of no sounds. Random damage:
+ * with no data tag, data before the headers or past the bank, a bank of no sounds. Two slots naming the same data share
+ * one range. Random damage:
  * refused or listed, never a crash. Extra arguments: real files (each must list; its members printed). */
 #include "ptest.h"
 
@@ -109,7 +110,11 @@ int main(int argc, char **argv)
     n = make(208, 700, 1500, 1);                                     CHECK(recog(A, n) == 0 && list(A, n, &L, err, sizeof err) == VG_ERR && strstr(err, "no data"));
     n = make(100, 700, 1500, 0);                                     CHECK(recog(A, n) == 0 && list(A, n, &L, err, sizeof err) == VG_ERR && strstr(err, "after the headers"));
     n = make(208, 700, 2048, 0);                                     CHECK(recog(A, n) == 0);
-    n = make(208, 700, 700, 0);                                      CHECK(recog(A, n) == 0 && list(A, n, &L, err, sizeof err) == VG_ERR && strstr(err, "its own"));
+    n = make(208, 700, 700, 0);                                      /* (two slots sharing one sound's data: the same range) */
+    CHECK(recog(A, n) == 1 && list(A, n, &L, err, sizeof err) == VG_OK && L.n == 3 && L.m[1].at == B0 + 700 && L.m[2].at == B0 + 700
+          && L.m[1].size == 2048 - 700 && L.m[2].size == 2048 - 700 && L.m[0].size == 492);
+    n = make(700, 208, 700, 0);
+    CHECK(list(A, n, &L, err, sizeof err) == VG_OK && L.m[0].size == 2048 - 700 && L.m[1].size == 492 && L.m[2].size == 2048 - 700);
     n = make(208, 700, 1500, 0); A[B0 + 120 + 24] = 0x00; A[B0 + 120 + 25] = 0x10;   /* (the last tag's FF gone: runs into the data) */
     CHECK(list(A, n, &L, err, sizeof err) == VG_OK || strstr(err, "past the bank") || strstr(err, "tag"));
     n = make(208, 700, 1500, 0); memset(A + B0 + 20, 0, 20);        CHECK(recog(A, n) == 0 && list(A, n, &L, err, sizeof err) == VG_ERR && strstr(err, "no sound"));

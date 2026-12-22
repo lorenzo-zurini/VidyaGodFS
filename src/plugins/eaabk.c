@@ -13,13 +13,13 @@
  * value; FC, FD and FE open sub-patches and carry no length). Tag 0x88 is where the sound's data begins, from B.
  *
  * MEMBERS: every sound's data, named by its slot, "<slot>.snd" (zero-padded to the width of the last slot), its range
- * from its data's start to the next sound's data start in bank order (or the bank's end, B + S): the bytes the game
+ * from its data's start to the next other data start in bank order (or the bank's end, B + S; two slots naming the same
+ * data, as NFSU2's and NFSMW's engine banks do, get the same range): the bytes the game
  * plays (16-bit PCM in the files seen, codec tag 0xA0 = 8), with the padding to the next sound. The module, the bank's
  * header and slot table, the sound headers and anything after the bank stay in the container.
  *
  * Recognised: "ABKC" at 0, the size at 0x14 equal to the file's, "BNKl" at B, the bank inside the file, at least one
- * sound, every sound header read to its FF inside the bank and every data start inside the bank, after the headers and
- * no two equal. Bounds: at most 4096 slots, 256 tags a header.
+ * sound, every sound header read to its FF inside the bank and every data start inside the bank, after the headers. Bounds: at most 4096 slots, 256 tags a header.
  */
 #include "vgplugin.h"
 
@@ -97,9 +97,11 @@ static long walk(const vg_reader *c, snd **out, char *err, size_t errlen)
     /* (sort by data start; slots are few) */
     for (long i = 1; i < m; ++i) for (long j = i; j > 0 && s[j - 1].at > s[j].at; --j) { snd t = s[j]; s[j] = s[j - 1]; s[j - 1] = t; }
     for (long i = 0; i < m; ++i)
-        if (s[i].at < hdr_end || s[i].at >= S || (i && s[i].at == s[i - 1].at)) { seterr(err, errlen, "slot %u's data at %llu is not after the headers, inside the bank and its own", s[i].slot, (unsigned long long)s[i].at); goto done; }
+        if (s[i].at < hdr_end || s[i].at >= S) { seterr(err, errlen, "slot %u's data at %llu is not after the headers and inside the bank", s[i].slot, (unsigned long long)s[i].at); goto done; }
     for (long i = 0; i < m; ++i) {
-        const uint64_t end = i + 1 < m ? s[i + 1].at : S;
+        long j = i + 1;
+        while (j < m && s[j].at == s[i].at) ++j;   /* (slots that share one sound's data: the same range) */
+        const uint64_t end = j < m ? s[j].at : S;
         s[i].n = end - s[i].at;
     }
     for (long i = 0; i < m; ++i) s[i].at += B;
