@@ -8,7 +8,7 @@
  */
 #include "psimple.h"
 
-extern const vg_plugin vg_plugin_yay0;
+extern const vg_plugin vg_plugin_yay0, vg_plugin_yay02;
 static const vg_plugin *P = &vg_plugin_yay0;
 
 static void be32p(unsigned char *p, uint32_t v) { p[0] = (unsigned char)(v >> 24); p[1] = (unsigned char)(v >> 16); p[2] = (unsigned char)(v >> 8); p[3] = (unsigned char)v; }
@@ -84,6 +84,97 @@ static void one(const char *label, const unsigned char *d, size_t n, int literal
     free(f.p);
 }
 
+static uint32_t be32(const unsigned char *p) { return (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3]; }
+
+/* (version 2) Nintendo's encoder as the GameCube fonts show it, written here plainly (no hash chains: every position
+ * of the window, nearest first): the longest match of 3 to 273 within 4096 bytes back, never reaching the last byte; the
+ * mask bits as ceil(ops / 8) bytes */
+static ptest_buf nintendo(const unsigned char *d, size_t n)
+{
+    ptest_buf m = { 0 }, l = { 0 }, b = { 0 };
+    size_t ops = 0, pos = 0;
+    unsigned char cur = 0;
+    while (pos < n) {
+        size_t best = 0, dist = 0;
+        const size_t lim = n - pos > 1 ? (n - pos - 1 < 273 ? n - pos - 1 : 273) : 0;
+        for (size_t back = 1; back <= 4096 && back <= pos && lim >= 3; ++back) {
+            size_t L = 0;
+            while (L < lim && d[pos - back + L] == d[pos + L]) ++L;
+            if (L > best) { best = L; dist = back; if (L == lim) break; }
+        }
+        if (best >= 3) {
+            const unsigned dd = (unsigned)(dist - 1);
+            if (best >= 18) { b_u8(&l, dd >> 8); b_u8(&l, dd & 255); b_u8(&b, (unsigned)(best - 18)); }
+            else { b_u8(&l, (unsigned)((best - 2) << 4) | (dd >> 8)); b_u8(&l, dd & 255); }
+            pos += best;
+        } else { cur |= (unsigned char)(0x80u >> (ops % 8)); b_u8(&b, d[pos++]); }
+        if (++ops % 8 == 0) { b_u8(&m, cur); cur = 0; }
+    }
+    if (ops % 8) b_u8(&m, cur);
+    ptest_buf f = { 0 };
+    unsigned char h[16] = { 'Y', 'a', 'y', '0' };
+    be32p(h + 4, (uint32_t)n); be32p(h + 8, (uint32_t)(16 + m.n)); be32p(h + 12, (uint32_t)(16 + m.n + l.n));
+    b_put(&f, h, 16); b_put(&f, m.p, m.n); b_put(&f, l.p, l.n); b_put(&f, b.p, b.n);
+    free(m.p); free(l.p); free(b.p);
+    return f;
+}
+
+static void version2(const unsigned char *t, const unsigned char *z)
+{
+    const vg_plugin *P2 = &vg_plugin_yay02;
+    /* a small alphabet (equally long matches at several distances: the nearest wins), and a run repeated exactly 4096
+     * bytes back (the window's far edge) */
+    unsigned char *abc = malloc(8000), *far = malloc(9000);
+    for (size_t i = 0; i < 8000; ++i) abc[i] = (unsigned char)('a' + ps_rnd() % 3);
+    for (size_t i = 0; i < 9000; ++i) far[i] = i >= 4096 ? far[i - 4096] : (unsigned char)ps_rnd();
+    struct { const char *label; const unsigned char *d; size_t n; } K[] = {
+        { "Nintendo's: three letters", abc, 8000 }, { "Nintendo's: a repeat 4096 back", far, 9000 },
+        { "Nintendo's: text", t, 20000 }, { "Nintendo's: zeros (matches to the last byte but one)", z, 9000 },
+        { "Nintendo's: five bytes", t, 5 }, { "Nintendo's: 17 bytes", t, 17 },
+    };
+    for (size_t k = 0; k < sizeof K / sizeof *K; ++k) {
+        ptest_buf f = nintendo(K[k].d, K[k].n), c, r;
+        if (ps_round_trip(P2, K[k].label, f.p, f.n, &c, &r, 40)) {
+            CHECK(r.n == 16 + 24 && c.n == K[k].n && memcmp(c.p, K[k].d, K[k].n) == 0);
+            fprintf(stderr, "  version 2, %s: %zu bytes, record %zu\n", K[k].label, f.n, r.n);
+            ps_hostile_record(P2, &c, &r, f.n, r.n, 100);
+            /* a made record with a byte more: refused */
+            unsigned char *x = malloc(r.n + 1);
+            memcpy(x, r.p, 16); x[16] = 0; memcpy(x + 17, r.p + 16, r.n - 16);
+            char err[256];
+            ptest_mem cm, rm;
+            vg_reader cr = ptest_reader(&cm, c.p, c.n), xr = ptest_reader(&rm, x, r.n + 1);
+            CHECK(P2->encoder_open(&cr, &xr, err, sizeof err) == NULL);
+            free(x);
+            free(c.p); free(r.p);
+        }
+        free(f.p);
+    }
+    free(abc); free(far);
+    /* the greedy encoder's (the farthest of equal matches, to the last byte): kept as version 1 keeps it */
+    ptest_buf g = yay0_make(t, 5000, 0, 0, 0), c, r;
+    if (ps_round_trip(P2, "version 2, another encoder's", g.p, g.n, &c, &r, 40)) {
+        CHECK(r.n > 16 + 24 && r.p[r.n - 8] == 0);
+        /* that record called kind 1: refused (the file is not Nintendo's) */
+        r.p[r.n - 8] = 1;
+        char err[256];
+        ptest_mem cm, rm;
+        vg_reader cr = ptest_reader(&cm, c.p, c.n), rr = ptest_reader(&rm, r.p, r.n);
+        CHECK(P2->encoded_size(&cr, &rr, err, sizeof err) == UINT64_MAX);
+        free(c.p); free(r.p);
+    }
+    free(g.p);
+    ptest_buf nf = nintendo(t, 20000);
+    ps_later_version(P, P2, "versions 1 and 2", nf.p, nf.n, 4.0);
+    free(nf.p);
+    /* a Nintendo file with one mask byte's unused bits set: not Nintendo's, kept */
+    ptest_buf f = nintendo(t, 1001);
+    const size_t last_mask = be32(f.p + 8) - 1;
+    f.p[last_mask] |= 1;
+    if (ps_round_trip(P2, "version 2, unused mask bits set", f.p, f.n, &c, &r, 20)) { CHECK(r.p[r.n - 8] == 0); free(c.p); free(r.p); }
+    free(f.p);
+}
+
 static void real(const char *path)
 {
     size_t n = 0;
@@ -150,7 +241,8 @@ int main(int argc, char **argv)
         CHECK(P->encoder_open(&cr, &rr, err, sizeof err) == NULL);
         free(c.p); free(r.p); free(x); free(f.p);
     }
-    for (int i = 1; i < argc; ++i) real(argv[i]);
+    version2(t, z);
+    for (int i = 1; i < argc; ++i) { real(argv[i]); P = &vg_plugin_yay02; real(argv[i]); P = &vg_plugin_yay0; }
     free(t); free(rnd); free(z);
     return PTEST_DONE();
 }

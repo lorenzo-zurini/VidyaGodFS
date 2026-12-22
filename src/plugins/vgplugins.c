@@ -279,6 +279,12 @@ extern const vg_plugin vg_plugin_dunsnd;
 extern const vg_plugin vg_plugin_dunspk;
 extern const vg_plugin vg_plugin_dunxbt;
 /* (end arc-small2-b) */
+/* arc-wrappers-b */
+extern const vg_plugin vg_plugin_iostore2;
+extern const vg_plugin vg_plugin_yay02;
+extern const vg_plugin vg_plugin_casc2;
+extern const vg_plugin vg_plugin_dwarfs2;
+/* (end arc-wrappers-b) */
 /* (end archives-1221) */
 const vg_plugin *const vg_plugins[] = {
     &vg_plugin_afs,
@@ -551,6 +557,12 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_dunspk,
     &vg_plugin_dunxbt,
     /* (end arc-small2-b) */
+    /* arc-wrappers-b */
+    &vg_plugin_iostore2,
+    &vg_plugin_yay02,
+    &vg_plugin_casc2,
+    &vg_plugin_dwarfs2,
+    /* (end arc-wrappers-b) */
     /* (end archives-1221) */
     NULL
 };

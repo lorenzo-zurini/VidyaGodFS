@@ -1,4 +1,4 @@
-/* dwarfs.c - the DWARFS format plugin, version 1 (vgplugin.h): DwarFS file system images (format 2.x), bare (".dwarfs")
+/* dwarfs.c - the DWARFS format plugin, versions 1 and 2 (vgplugin.h): DwarFS file system images (format 2.x), bare (".dwarfs")
  * or after an ELF program (an AppImage whose runtime mounts DwarFS: Eden's official Linux AppImage). It reads no side
  * inputs.
  *
@@ -35,12 +35,22 @@
  * ZSTD record (0: stored); then a 48-byte trailer: "VGDWRFS1", the container's size, the content's size, the image's
  * start, the number of sections and the index's place in the record.
  *
+ * VERSION 2 makes a zstd section again as mkdwarfs made it when it can: zstd 1.5.7's one-shot compressor at level 22
+ * (zstd157/zs157.c, its btultra2 strategy at level 22's parameters; the frame's flags as the header states them: the
+ * content size, a checksum or not), so that such a section keeps nothing in the record (Eden's five blocks and its
+ * metadata: all of them); any other is kept as version 1 keeps it. A made section is made whole in memory when it is
+ * read (at most MADE_MAX bytes each way). RECORD LAYOUT DWARFS/2: as DWARFS/1, with an index entry of 40 bytes (a fifth
+ * 64-bit field: 0 kept as version 1, 1 made at level 22, 2 made at level 22 with the frame's checksum; a made section has
+ * no record bytes) and the magic "VGDWRFS2".
+ * Version 1 is unchanged.
+ *
  * Bounds: at most DW_SECTIONS sections; the schema and the metadata decoded at most DW_META_MAX bytes each; folders at
  * most DW_DEPTH deep; at most VG_MAX_MEMBERS members and VG_MAX_EXTENTS extents.
  */
 #include "arcnames.h"
 #include "vgplugin.h"
 #include "zsdec.h"
+#include "zsengine.h"
 
 #include <stdarg.h>
 #include <stdio.h>
@@ -56,6 +66,10 @@ extern const vg_plugin vg_plugin_zstd;
 #define TRAILER 48u
 #define IDX 32u
 static const unsigned char MAGIC[8] = { 'V', 'G', 'D', 'W', 'R', 'F', 'S', '1' };
+static const unsigned char MAGIC2[8] = { 'V', 'G', 'D', 'W', 'R', 'F', 'S', '2' };
+#define IDX2 40u
+#define MADE_MAX (256u << 20)   /* a section made in memory (version 2), at most */
+#define ZBOUND(n) ((size_t)(n) + (size_t)(n) / 128 + 4096)
 
 static void seterr(char *err, size_t errlen, const char *fmt, ...)
 {
@@ -902,14 +916,43 @@ static int copy_range(const vg_reader *c, uint64_t at, uint64_t n, vg_writer *w)
     return VG_OK;
 }
 
-static int dwarfs_decode(const vg_reader *c, vg_writer *content, vg_writer *record, char *err, size_t errlen)
+/* (version 2) the zstd section at [at, at + len) of decoded size dlen made again by zs157 at level 22: its decoded bytes
+ * (malloc'd) when it is, else NULL */
+static unsigned char *made22(const vg_reader *c, uint64_t at, uint64_t len, uint64_t dlen, int *checksum)
 {
+    if (dlen > MADE_MAX || len > MADE_MAX) return NULL;
+    unsigned char *src = malloc((size_t)len ? (size_t)len : 1);
+    mbuf b = { 0 };
+    unsigned char *z = NULL;
+    if (!src || rd(c, at, src, (size_t)len) != VG_OK) goto no;
+    zsd_head h;
+    if (zsd_head_read(src, len < 18 ? (size_t)len : 18, &h) != 0 || !h.has_size || h.dict_id || h.size != dlen) goto no;
+    uint64_t used = 0, made = 0;
+    char e[128];
+    b.p = malloc((size_t)dlen ? (size_t)dlen : 1);
+    b.cap = (size_t)dlen;
+    if (!b.p || zsd_frame(reader_fn, (void *)c, at, len, NULL, mbuf_sink, &b, &used, &made, e, sizeof e) != 0 || used != len || made != dlen) goto no;
+    const vgzs_cfg cfg = { 22, VGZS_LOAD, h.checksum, 0, 1, dlen };
+    const size_t zcap = ZBOUND(dlen);   /* (the compressor wants room for its worst case, whatever it then writes) */
+    z = malloc(zcap);
+    if (!z || zs157_enc_once(&cfg, NULL, 0, b.p, (size_t)dlen, z, zcap) != len || memcmp(z, src, (size_t)len) != 0) goto no;
+    free(src); free(z);
+    *checksum = h.checksum;
+    return b.p;
+no:
+    free(src); free(z); free(b.p);
+    return NULL;
+}
+
+static int decode_common(const vg_reader *c, vg_writer *content, vg_writer *record, int v2, char *err, size_t errlen)
+{
+    const size_t IX = v2 ? IDX2 : IDX;
     image I;
     if (sections_of(c, &I, err, errlen) != VG_OK) return VG_ERR;
     mlist L;
     if (members_of(c, &I, &L, err, errlen) != VG_OK) { free(I.s); return VG_ERR; }   /* (the metadata must read) */
     mlist_free(&L);
-    unsigned char *idx = malloc(I.ns * IDX + TRAILER);
+    unsigned char *idx = malloc(I.ns * IX + TRAILER);
     int rc = VG_ERR;
     counting cc = { content, 0 }, rc_ = { record, 0 };
     vg_writer cw = { &cc, counting_write }, rw = { &rc_, counting_write };
@@ -919,7 +962,15 @@ static int dwarfs_decode(const vg_reader *c, vg_writer *content, vg_writer *reco
         const section *s = &I.s[i];
         if (copy_range(c, s->at, 64, &rw) != VG_OK) { seterr(err, errlen, WHO ": a writer failed"); goto out; }
         const uint64_t c0 = cc.n, r0 = rc_.n;
-        if (s->comp == 0) {
+        int kind = 0;
+        int ck = 0;
+        unsigned char *mk = v2 && s->comp == 2 ? made22(c, s->at + 64, s->len, s->dlen, &ck) : NULL;
+        if (mk) {
+            const int ok = cw.write(cw.ctx, mk, (size_t)s->dlen) == VG_OK;
+            free(mk);
+            if (!ok) { seterr(err, errlen, WHO ": a writer failed"); goto out; }
+            kind = 1 + ck;
+        } else if (s->comp == 0) {
             if (copy_range(c, s->at + 64, s->len, &cw) != VG_OK) { seterr(err, errlen, WHO ": a writer failed"); goto out; }
         } else {
             sub sb;
@@ -927,24 +978,25 @@ static int dwarfs_decode(const vg_reader *c, vg_writer *content, vg_writer *reco
             if (vg_plugin_zstd.decode(&in, &cw, &rw, err, errlen) != VG_OK) goto out;
         }
         if (cc.n - c0 != s->dlen) { seterr(err, errlen, WHO ": section %zu decodes to %llu bytes, its frame says %llu", i, (unsigned long long)(cc.n - c0), (unsigned long long)s->dlen); goto out; }
-        unsigned char *e = idx + i * IDX;
+        unsigned char *e = idx + i * IX;
         wr64(e, s->at);
         wr64(e + 8, s->len);
         wr64(e + 16, s->dlen);
-        wr64(e + 24, s->comp == 0 ? 0 : rc_.n - r0);
-        if (s->comp != 0 && rc_.n == r0) { seterr(err, errlen, WHO ": an empty zstd record"); goto out; }
+        wr64(e + 24, s->comp == 0 || kind ? 0 : rc_.n - r0);
+        if (v2) wr64(e + 32, (uint64_t)kind);
+        if (s->comp != 0 && !kind && rc_.n == r0) { seterr(err, errlen, WHO ": an empty zstd record"); goto out; }
     }
     if (copy_range(c, I.end, c->size - I.end, &rw) != VG_OK) { seterr(err, errlen, WHO ": a writer failed"); goto out; }
     {
         const uint64_t where = rc_.n;
-        unsigned char *t = idx + I.ns * IDX;
-        memcpy(t, MAGIC, 8);
+        unsigned char *t = idx + I.ns * IX;
+        memcpy(t, v2 ? MAGIC2 : MAGIC, 8);
         wr64(t + 8, c->size);
         wr64(t + 16, cc.n);
         wr64(t + 24, I.start);
         wr64(t + 32, I.ns);
         wr64(t + 40, where);
-        if (rw.write(rw.ctx, idx, I.ns * IDX + TRAILER) != VG_OK) { seterr(err, errlen, WHO ": a writer failed"); goto out; }
+        if (rw.write(rw.ctx, idx, I.ns * IX + TRAILER) != VG_OK) { seterr(err, errlen, WHO ": a writer failed"); goto out; }
     }
     rc = VG_OK;
 out:
@@ -953,8 +1005,11 @@ out:
     return rc;
 }
 
+static int dwarfs_decode(const vg_reader *c, vg_writer *content, vg_writer *record, char *err, size_t errlen) { return decode_common(c, content, record, 0, err, errlen); }
+static int dwarfs2_decode(const vg_reader *c, vg_writer *content, vg_writer *record, char *err, size_t errlen) { return decode_common(c, content, record, 1, err, errlen); }
+
 /* the record read back: per section its place in the container, the record and the content */
-typedef struct rsec { uint64_t at, len, dlen, zrec, hdr_rec, zrec_at, content_at; } rsec;
+typedef struct rsec { uint64_t at, len, dlen, zrec, hdr_rec, zrec_at, content_at, kind; } rsec;
 typedef struct dwenc {
     const vg_reader *content, *record;
     uint64_t size, start, end;
@@ -966,21 +1021,26 @@ typedef struct dwenc {
     void *z;
     sub zs;
     vg_reader zr;
+    /* (version 2) the made section kept whole */
+    size_t made_open;
+    unsigned char *made;
 } dwenc;
 
 static void enc_free(dwenc *e)
 {
     if (!e) return;
     if (e->z) vg_plugin_zstd.encoder_close(e->z);
+    free(e->made);
     free(e->s);
     free(e);
 }
 
-static dwenc *enc_read(const vg_reader *content, const vg_reader *record, char *err, size_t errlen)
+static dwenc *enc_read(const vg_reader *content, const vg_reader *record, int v2, char *err, size_t errlen)
 {
+    const size_t IX = v2 ? IDX2 : IDX;
     unsigned char t[TRAILER];
-    if (record->size < TRAILER || rd(record, record->size - TRAILER, t, TRAILER) != VG_OK || memcmp(t, MAGIC, 8) != 0) {
-        seterr(err, errlen, WHO ": not a DWARFS/1 record");
+    if (record->size < TRAILER || rd(record, record->size - TRAILER, t, TRAILER) != VG_OK || memcmp(t, v2 ? MAGIC2 : MAGIC, 8) != 0) {
+        seterr(err, errlen, v2 ? WHO ": not a DWARFS/2 record" : WHO ": not a DWARFS/1 record");
         return NULL;
     }
     dwenc *e = calloc(1, sizeof *e);
@@ -988,28 +1048,31 @@ static dwenc *enc_read(const vg_reader *content, const vg_reader *record, char *
     e->content = content;
     e->record = record;
     e->open = SIZE_MAX;
+    e->made_open = SIZE_MAX;
     e->size = le64(t + 8);
     const uint64_t csize = le64(t + 16), ns = le64(t + 32), where = le64(t + 40);
     e->start = le64(t + 24);
-    if (csize != content->size || ns == 0 || ns > DW_SECTIONS || where > record->size - TRAILER || (record->size - TRAILER - where) != ns * IDX
+    if (csize != content->size || ns == 0 || ns > DW_SECTIONS || where > record->size - TRAILER || (record->size - TRAILER - where) != ns * IX
         || e->start > e->size) { seterr(err, errlen, WHO ": the record's trailer does not fit its content"); goto fail; }
     e->ns = (size_t)ns;
     e->s = calloc(e->ns, sizeof *e->s);
-    unsigned char *ix = malloc(e->ns * IDX);
+    unsigned char *ix = malloc(e->ns * IX);
     if (!e->s || !ix) { free(ix); seterr(err, errlen, WHO ": out of memory"); goto fail; }
-    if (rd(record, where, ix, e->ns * IDX) != VG_OK) { free(ix); seterr(err, errlen, WHO ": the record does not read"); goto fail; }
+    if (rd(record, where, ix, e->ns * IX) != VG_OK) { free(ix); seterr(err, errlen, WHO ": the record does not read"); goto fail; }
     uint64_t at = e->start, rat = e->start, cat = 0;
     for (size_t i = 0; i < e->ns; ++i) {
         rsec *s = &e->s[i];
-        s->at = le64(ix + i * IDX);
-        s->len = le64(ix + i * IDX + 8);
-        s->dlen = le64(ix + i * IDX + 16);
-        s->zrec = le64(ix + i * IDX + 24);
+        s->at = le64(ix + i * IX);
+        s->len = le64(ix + i * IX + 8);
+        s->dlen = le64(ix + i * IX + 16);
+        s->zrec = le64(ix + i * IX + 24);
+        s->kind = v2 ? le64(ix + i * IX + 32) : 0;
+        if (s->kind > 2 || (s->kind && (s->zrec || s->dlen > MADE_MAX || s->len > MADE_MAX))) { free(ix); seterr(err, errlen, WHO ": the record's sections do not fit"); goto fail; }
         if (s->at != at || s->len > e->size - at || 64 > e->size - at - s->len) { free(ix); seterr(err, errlen, WHO ": the record's sections do not fit"); goto fail; }
         s->hdr_rec = rat;
         s->zrec_at = rat + 64;
         s->content_at = cat;
-        if (s->zrec > where || rat + 64 > where - s->zrec || s->dlen > csize - cat || (!s->zrec && s->dlen != s->len)) { free(ix); seterr(err, errlen, WHO ": the record's sections do not fit"); goto fail; }
+        if (s->zrec > where || rat + 64 > where - s->zrec || s->dlen > csize - cat || (!s->zrec && !s->kind && s->dlen != s->len)) { free(ix); seterr(err, errlen, WHO ": the record's sections do not fit"); goto fail; }
         rat += 64 + s->zrec;
         cat += s->dlen;
         at += 64 + s->len;
@@ -1026,9 +1089,9 @@ fail:
 
 typedef struct dwe { dwenc *e; sub cs; vg_reader cr; } dwe;   /* an encoder: the record read, the open section's content view */
 
-static uint64_t dwarfs_encoded_size(const vg_reader *content, const vg_reader *record, char *err, size_t errlen)
+static uint64_t size_common(const vg_reader *content, const vg_reader *record, int v2, char *err, size_t errlen)
 {
-    dwenc *e = enc_read(content, record, err, errlen);
+    dwenc *e = enc_read(content, record, v2, err, errlen);
     if (!e) return UINT64_MAX;
     uint64_t n = e->size;
     /* every zstd section's record must give its length */
@@ -1046,14 +1109,19 @@ static uint64_t dwarfs_encoded_size(const vg_reader *content, const vg_reader *r
     return n;
 }
 
-static void *dwarfs_encoder_open(const vg_reader *content, const vg_reader *record, char *err, size_t errlen)
+static void *open_common(const vg_reader *content, const vg_reader *record, int v2, char *err, size_t errlen)
 {
     dwe *x = calloc(1, sizeof *x);
     if (!x) { seterr(err, errlen, WHO ": out of memory"); return NULL; }
-    x->e = enc_read(content, record, err, errlen);
+    x->e = enc_read(content, record, v2, err, errlen);
     if (!x->e) { free(x); return NULL; }
     return x;
 }
+
+static uint64_t dwarfs_encoded_size(const vg_reader *c, const vg_reader *r, char *err, size_t errlen) { return size_common(c, r, 0, err, errlen); }
+static uint64_t dwarfs2_encoded_size(const vg_reader *c, const vg_reader *r, char *err, size_t errlen) { return size_common(c, r, 1, err, errlen); }
+static void *dwarfs_encoder_open(const vg_reader *c, const vg_reader *r, char *err, size_t errlen) { return open_common(c, r, 0, err, errlen); }
+static void *dwarfs2_encoder_open(const vg_reader *c, const vg_reader *r, char *err, size_t errlen) { return open_common(c, r, 1, err, errlen); }
 
 static int dwarfs_encode(void *encoder, uint64_t at, void *buf, size_t n, char *err, size_t errlen)
 {
@@ -1081,7 +1149,26 @@ static int dwarfs_encode(void *encoder, uint64_t at, void *buf, size_t n, char *
             } else {
                 const uint64_t po = o - 64;
                 k = (size_t)(s->len - po) < n ? (size_t)(s->len - po) : n;
-                if (!s->zrec) {
+                if (s->kind) {
+                    if (e->made_open != lo) {
+                        free(e->made);
+                        e->made = NULL;
+                        e->made_open = SIZE_MAX;
+                        unsigned char *dec = malloc(s->dlen ? (size_t)s->dlen : 1), *z = malloc(ZBOUND(s->dlen));
+                        unsigned char fh[18];
+                        zsd_head zh;
+                        int ok = dec && z && rd(e->content, s->content_at, dec, (size_t)s->dlen) == VG_OK;
+                        const vgzs_cfg cfg = { 22, VGZS_LOAD, s->kind == 2, 0, 1, s->dlen };
+                        const size_t on = ok ? zs157_enc_once(&cfg, NULL, 0, dec, (size_t)s->dlen, z, ZBOUND(s->dlen)) : 0;
+                        ok = ok && on == s->len && zsd_head_read(z, on < 18 ? on : 18, &zh) == 0;
+                        (void)fh;
+                        free(dec);
+                        if (!ok) { free(z); seterr(err, errlen, WHO ": a section is not made again at level 22"); return VG_ERR; }
+                        e->made = z;
+                        e->made_open = lo;
+                    }
+                    memcpy(b, e->made + po, k);
+                } else if (!s->zrec) {
                     if (rd(e->content, s->content_at + po, b, k) != VG_OK) goto bad;
                 } else {
                     if (e->open != lo) {
@@ -1117,5 +1204,13 @@ const vg_plugin vg_plugin_dwarfs = {
     "DwarFS image (bare, or an AppImage: an ELF runtime, then the image): its files by path, ranges of its blocks' decoded "
     "bytes; zstd sections as ZSTD 1 keeps them, uncompressed ones as they are",
     dwarfs_recognise, dwarfs_list, dwarfs_decode, dwarfs_encoded_size, dwarfs_encoder_open, dwarfs_encode, dwarfs_encoder_close,
+    0, NULL, NULL, NULL, NULL   /* no side inputs */
+};
+
+const vg_plugin vg_plugin_dwarfs2 = {
+    VG_PLUGIN_ABI, "DWARFS", 2,
+    "DwarFS image (bare, or an AppImage): its files by path; zstd sections made again by zstd 1.5.7 at level 22 as mkdwarfs "
+    "made them (else as ZSTD 1 keeps them), uncompressed ones as they are",
+    dwarfs_recognise, dwarfs_list, dwarfs2_decode, dwarfs2_encoded_size, dwarfs2_encoder_open, dwarfs_encode, dwarfs_encoder_close,
     0, NULL, NULL, NULL, NULL   /* no side inputs */
 };

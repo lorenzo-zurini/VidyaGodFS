@@ -14160,3 +14160,138 @@ TEST(arc_small2b_through_the_host) {
         Listed("DUNXBT", A, "data.dds", 32, A.size() - 32);
     }
 }
+
+
+// ==========================================================================
+// arc-wrappers-b (12-22): the later versions through the host (their own tests: test_yay0.c, test_iostore.c,
+// test_casc.c, test_dwarfs.c). YAY0 2: a Yay0 file as Nintendo's encoder makes it (the nearest longest match, never to
+// the last byte, mask bits as bytes) keeps a record of its head and a trailer. IOSTORE 2: a .ucas whose one block is an
+// Oodle Kraken fill quantum lists its chunk with the decoded bytes. CASC 2: a data file whose entry a TVFS table (in the
+// other data file, named by the build configuration) names "war3.mpq/x.txt". DWARFS 2 is covered by DWARFS 1's case
+// plus its own tests (a zstd 1.5.7 level-22 frame needs the plugin library's encoder, not the host's).
+// ==========================================================================
+TEST(arc_wrappers_b_through_the_host) {
+    std::string Text;
+    for (int I = 0; Text.size() < 20000; ++I) Text += "(tvfs) war3.mpq:units/human/footman/footman.mdx " + std::to_string(I % 41) + "\n";
+    const std::vector<uint8_t> T(Text.begin(), Text.end());
+    // ---- YAY0 2: Nintendo's encoder, plainly
+    {
+        const size_t N = 5000;
+        std::vector<uint8_t> M, L, B;
+        size_t Ops = 0, Pos = 0;
+        uint8_t Cur = 0;
+        while (Pos < N) {
+            size_t Best = 0, Dist = 0;
+            const size_t Lim = N - Pos > 1 ? std::min<size_t>(N - Pos - 1, 273) : 0;
+            for (size_t Back = 1; Back <= 4096 && Back <= Pos && Lim >= 3; ++Back) {
+                size_t K = 0;
+                while (K < Lim && T[Pos - Back + K] == T[Pos + K]) ++K;
+                if (K > Best) { Best = K; Dist = Back; if (K == Lim) break; }
+            }
+            if (Best >= 3) {
+                const unsigned D = unsigned(Dist - 1);
+                if (Best >= 18) { L.push_back(uint8_t(D >> 8)); L.push_back(uint8_t(D)); B.push_back(uint8_t(Best - 18)); }
+                else { L.push_back(uint8_t(((Best - 2) << 4) | (D >> 8))); L.push_back(uint8_t(D)); }
+                Pos += Best;
+            } else { Cur |= uint8_t(0x80u >> (Ops % 8)); B.push_back(T[Pos++]); }
+            if (++Ops % 8 == 0) { M.push_back(Cur); Cur = 0; }
+        }
+        if (Ops % 8) M.push_back(Cur);
+        std::vector<uint8_t> F = { 'Y', 'a', 'y', '0' };
+        auto BE = [&](uint32_t V) { for (int I = 3; I >= 0; --I) F.push_back(uint8_t(V >> (8 * I))); };
+        BE(uint32_t(N)); BE(uint32_t(16 + M.size())); BE(uint32_t(16 + M.size() + L.size()));
+        F.insert(F.end(), M.begin(), M.end()); F.insert(F.end(), L.begin(), L.end()); F.insert(F.end(), B.begin(), B.end());
+        NxCoded X = NxRound("YAY0", 2, F);
+        CHECK(X.Ok && X.C.size() == N && std::memcmp(X.C.data(), T.data(), N) == 0 && X.R.size() == 16 + 24);
+    }
+    // ---- IOSTORE 2: one chunk of one Oodle block (a Kraken quantum of one byte repeated)
+    {
+        std::vector<uint8_t> Ucas = { 0x8C, 6, 0x07, 0xFF, 0xFF, 'Q' }, Toc;
+        auto L = [](std::vector<uint8_t> &B, uint64_t V, int N) { for (int I = 0; I < N; ++I) B.push_back(uint8_t(V >> (8 * I))); };
+        auto B40 = [](std::vector<uint8_t> &B, uint64_t V) { for (int I = 4; I >= 0; --I) B.push_back(uint8_t(V >> (8 * I))); };
+        const char *Magic = "-==--==--==--==-";
+        Toc.insert(Toc.end(), Magic, Magic + 16);
+        L(Toc, 8, 4); L(Toc, 144, 4); L(Toc, 1, 4); L(Toc, 1, 4); L(Toc, 12, 4); L(Toc, 1, 4); L(Toc, 32, 4); L(Toc, 65536, 4);
+        L(Toc, 0, 4); L(Toc, 1, 4); L(Toc, 7, 8); Toc.resize(Toc.size() + 16, 0); L(Toc, 1, 4); L(Toc, 0, 4);
+        L(Toc, ~0ull, 8); L(Toc, 0, 4); L(Toc, 0, 4); Toc.resize(144, 0);
+        L(Toc, 0x99, 8); L(Toc, 0, 3); Toc.push_back(2);
+        B40(Toc, 0); B40(Toc, 3000);
+        L(Toc, 0, 5); L(Toc, 6, 3); L(Toc, 3000, 3); Toc.push_back(1);
+        const char *Oodle = "Oodle";
+        Toc.insert(Toc.end(), Oodle, Oodle + 5); Toc.resize(Toc.size() + 27, 0);
+        Toc.resize(Toc.size() + 24, 0);
+        const vg_plugin *P = plugins::Find("IOSTORE", 2);
+        CHECK(P != nullptr);
+        if (!P) return;
+        std::vector<std::shared_ptr<ByteSource>> Sides = { std::make_shared<MemByteSource>(Toc) };
+        MemByteSource USrc(Ucas);
+        std::vector<plugins::Member> Ms;
+        std::string Err;
+        CHECK(plugins::List(*P, USrc, Ms, Err, Sides));
+        const plugins::Member *M = NxFind(Ms, "_chunks/BulkData/990000000000000000000002");
+        CHECK(M && M->size == 3000);
+        vg_reader Rd = PcReader(Ucas), Sd = PcReader(Toc);
+        PcW Cw, Rw; vg_writer CW{ &Cw, PcW::Put }, RW{ &Rw, PcW::Put };
+        char E[512] = "";
+        CHECK(P->decode_sides(&Rd, &Sd, &CW, &RW, E, sizeof E) == VG_OK);
+        CHECK(Cw.B == std::vector<uint8_t>(3000, 'Q'));
+        auto Out = plugins::CodedSource(*P, std::make_shared<MemByteSource>(Cw.B), std::make_shared<MemByteSource>(Rw.B), Err, Sides);
+        std::vector<uint8_t> Got(Ucas.size());
+        CHECK(Out && Out->size() == Ucas.size() && Out->preadAll(Got.data(), Got.size(), 0) && Got == Ucas);
+    }
+    // ---- CASC 2: data.000 holds the file, data.001 the TVFS root naming it
+    {
+        auto L32 = [](std::vector<uint8_t> &F, uint32_t V) { for (int I = 0; I < 4; ++I) F.push_back(uint8_t(V >> (8 * I))); };
+        auto B32 = [](std::vector<uint8_t> &F, uint32_t V) { for (int I = 3; I >= 0; --I) F.push_back(uint8_t(V >> (8 * I))); };
+        auto Seg = [&](std::vector<uint8_t> &F) { for (int K = 0; K < 16; ++K) { F.resize(F.size() + 16, 0); L32(F, 30); F.push_back(1); F.push_back(0); L32(F, 0); L32(F, 0); } };
+        auto Entry = [&](std::vector<uint8_t> &F, const uint8_t K9[9], const std::vector<uint8_t> &D) {
+            const size_t At = F.size();
+            uint8_t Key[16] = { 0 };
+            for (int I = 0; I < 9; ++I) Key[15 - I] = K9[I];
+            F.insert(F.end(), Key, Key + 16); L32(F, 0); F.push_back(0); F.push_back(0); L32(F, 0); L32(F, 0);
+            F.insert(F.end(), { 'B', 'L', 'T', 'E' }); B32(F, 36); F.push_back(0x0F); F.push_back(0); F.push_back(0); F.push_back(1);
+            B32(F, uint32_t(D.size() + 1)); B32(F, uint32_t(D.size())); F.resize(F.size() + 16, 0);
+            F.push_back('N'); F.insert(F.end(), D.begin(), D.end());
+            const uint32_t Sz = uint32_t(F.size() - At);
+            for (int I = 0; I < 4; ++I) F[At + 16 + size_t(I)] = uint8_t(Sz >> (8 * I));
+        };
+        const uint8_t KF[9] = { 0x10, 1, 1, 1, 1, 1, 1, 1, 1 }, KR[9] = { 0x20, 2, 2, 2, 2, 2, 2, 2, 2 };
+        // the TVFS root: one file "war3.mpq:x.txt" (written as a folder "war3.mpq/" holding "x.txt"), one span, its key KF
+        std::vector<uint8_t> Pt = { 8, 'w', 'a', 'r', '3', '.', 'm', 'p', 'q', 0, 0xFF, 0x80, 0, 0, 0 };
+        Pt.push_back(5); Pt.insert(Pt.end(), { 'x', '.', 't', 'x', 't' }); Pt.push_back(0xFF); B32(Pt, 0);
+        Pt[14] = uint8_t(4 + 6 + 5);   // the folder's size from its value on: its value (4) and "x.txt"'s node (6 + 5)
+        std::vector<uint8_t> Vfs = { 1 }, Cft(KF, KF + 9);
+        B32(Vfs, 0); B32(Vfs, 1000); Vfs.push_back(0);
+        B32(Cft, 1000); B32(Cft, 1000);
+        std::vector<uint8_t> Tv = { 'T', 'V', 'F', 'S', 1, 38, 9, 9 };
+        B32(Tv, 0); B32(Tv, 38); B32(Tv, uint32_t(Pt.size())); B32(Tv, uint32_t(38 + Pt.size())); B32(Tv, uint32_t(Vfs.size()));
+        B32(Tv, uint32_t(38 + Pt.size() + Vfs.size())); B32(Tv, uint32_t(Cft.size())); Tv.push_back(0); Tv.push_back(2);
+        Tv.insert(Tv.end(), Pt.begin(), Pt.end()); Tv.insert(Tv.end(), Vfs.begin(), Vfs.end()); Tv.insert(Tv.end(), Cft.begin(), Cft.end());
+        std::vector<uint8_t> D0, D1;
+        Seg(D0); Entry(D0, KF, std::vector<uint8_t>(T.begin(), T.begin() + 1000));
+        Seg(D1); Entry(D1, KR, Tv);
+        const std::string Cfg = "vfs-root = 00000000000000000000000000000000 202020202020202020ffffffffffffff\n";
+        std::vector<uint8_t> CfgB(Cfg.begin(), Cfg.end());
+        for (int I = 0; I < 9; ++I) { static const char *H = "0123456789abcdef"; CfgB[44 + 2 * I] = uint8_t(H[KR[I] >> 4]); CfgB[45 + 2 * I] = uint8_t(H[KR[I] & 15]); }
+        const vg_plugin *P = plugins::Find("CASC", 2);
+        CHECK(P != nullptr && P->nsides == 3);
+        if (!P) return;
+        std::vector<std::shared_ptr<ByteSource>> Sides = { std::make_shared<MemByteSource>(CfgB), std::make_shared<MemByteSource>(D0), std::make_shared<MemByteSource>(D1) };
+        MemByteSource Src(D0);
+        std::vector<plugins::Member> Ms;
+        std::string Err;
+        CHECK(plugins::List(*P, Src, Ms, Err, Sides));
+        if (!Err.empty()) std::cerr << "  CASC 2: " << Err << "\n";
+        const plugins::Member *M = NxFind(Ms, "war3.mpq/x.txt");
+        CHECK(M && M->size == 1000);
+        vg_reader Rd = PcReader(D0);
+        std::vector<vg_reader> SR = { PcReader(CfgB), PcReader(D0), PcReader(D1) };
+        PcW Cw, Rw; vg_writer CW{ &Cw, PcW::Put }, RW{ &Rw, PcW::Put };
+        char E[512] = "";
+        CHECK(P->decode_sides(&Rd, SR.data(), &CW, &RW, E, sizeof E) == VG_OK);
+        CHECK(M && std::memcmp(Cw.B.data() + M->extents[0].at, T.data(), 1000) == 0);
+        auto Out = plugins::CodedSource(*P, std::make_shared<MemByteSource>(Cw.B), std::make_shared<MemByteSource>(Rw.B), Err, Sides);
+        std::vector<uint8_t> Got(D0.size());
+        CHECK(Out && Out->size() == D0.size() && Out->preadAll(Got.data(), Got.size(), 0) && Got == D0);
+    }
+}
