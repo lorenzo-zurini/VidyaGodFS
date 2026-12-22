@@ -137,6 +137,13 @@
  *   starts with the PNG signature: both in the real one) or ".bin". Recognised: the stated size the file's, 1 to 65536
  *   files, the first offset the table's end, the offsets ascending and inside the file.
  *
+ * XZWRAP: a head of 1 to 4095 bytes, then one .xz stream to exactly the file's end: OpenTTD's saves and its title game
+ *   (baseset/opntitle.dat: "OTTX", the 32-bit savegame version, then the stream; the game's other kinds are "OTTZ", a
+ *   zlib stream (ZLIBWRAP's), "OTTN" plain and "OTTD" LZO). Member "data.xz": the stream, an .xz file the XZ plugin
+ *   decodes. Recognised: the first offset H from 1 on where an .xz stream header begins (the magic FD "7zXZ" 00, its
+ *   flags, their CRC-32 right), the file's last 12 bytes the stream's footer (its CRC-32 right, the same flags, "YZ"),
+ *   and the index the footer sizes starting with 00 after the header. (An .xz file from its first byte is XZ's.)
+ *
  * Hostile input: every count, offset and size is checked against the file before anything is read past it; at most
  * VG_MAX_MEMBERS files, names of at most 4096 bytes, tables and trees of at most 64 MiB.
  */
@@ -147,6 +154,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <zlib.h>
 
 #define TABLE_MAX (64u << 20)
 
@@ -1104,3 +1112,32 @@ static int bloxx_walk(const vg_reader *c, ents *l)
 
 LISTED(bloxxbin, "BLOXXBIN", "bloxxbin", "a Tower Bloxx resource .bin (big-endian: the file's size, a count, offsets from the table's end, ascending)", bloxx_walk,
        "Tower Bloxx Deluxe resource .bin (big-endian size, count and offsets): its files (PNG images)")
+
+/* ---- XZWRAP ------------------------------------------------------------------------------------------------------- */
+
+#define XZW_SCAN 4096u
+
+/* the head before an .xz stream that runs to the file's end: its stream header (magic, flags, their CRC-32) at H, 1 to
+ * 4095, and its stream footer the file's last 12 bytes (its CRC-32, the index's size, the same flags, "YZ") */
+static int xzwrap_walk(const vg_reader *c, ents *l)
+{
+    unsigned char h[XZW_SCAN + 12], f[12];
+    if (c->size < 1 + 12 + 12 || c->read(c->ctx, c->size - 12, f, 12) != VG_OK || f[10] != 'Y' || f[11] != 'Z') return 0;
+    if (crc32(0, f + 4, 6) != le32(f)) return 0;
+    const size_t hn = c->size - 12 < sizeof h ? (size_t)(c->size - 12) : sizeof h;
+    if (c->read(c->ctx, 0, h, hn) != VG_OK) return 0;
+    for (size_t at = 1; at < XZW_SCAN && at + 12 <= hn; ++at) {
+        if (memcmp(h + at, "\xFD" "7zXZ\0", 6) != 0 || h[at + 6] != 0 || h[at + 7] & 0xF0 || crc32(0, h + at + 6, 2) != le32(h + at + 8)) continue;
+        if (f[8] != h[at + 6] || f[9] != h[at + 7]) return 0;
+        /* the index (its size in the footer) ends at the footer, inside the stream after its header */
+        const uint64_t isz = ((uint64_t)le32(f + 4) + 1) * 4;
+        if (isz > c->size - 12 - at - 12) return 0;
+        unsigned char ix = 0xFF;
+        if (c->read(c->ctx, c->size - 12 - isz, &ix, 1) != VG_OK || ix != 0) return 0;   /* (an index starts with 00) */
+        return ents_add(l, "data.xz", 7, at, c->size - at) == 0;
+    }
+    return 0;
+}
+
+LISTED(xzwrap, "XZWRAP", "xzwrap", "a head, then an .xz stream to the end (OpenTTD's \"OTTX\" files)", xzwrap_walk,
+       "a head of up to 4095 bytes, then one .xz stream to the end (OpenTTD's \"OTTX\" saves and title game): the stream as data.xz")

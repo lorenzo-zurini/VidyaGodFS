@@ -1,8 +1,11 @@
-/* test_smallarc3.c - the arc-small3 listed-only plugins of src/plugins/smallarc.c: PSTRP (versions 1 and 3), BLOXXBIN. Synthetic
+/* test_smallarc3.c - the arc-small3 listed-only plugins of src/plugins/smallarc.c: PSTRP (versions 1 and 3), BLOXXBIN, XZWRAP
+ * (its member decoded by XZ). Synthetic
  * files of each: members at their ranges (names, sizes, bytes), and what each must refuse (a stated size not the file's,
  * another version, entries of another size, overlapping files, a file inside the table, a name without its NULs, damage
  * anywhere: list refuses or lists ranges inside the file, never crashes). Then real files given on the command line,
  * each to the plugin that recognises it (read through a file, never whole). */
+#include <zlib.h>
+
 #include "ppc.h"
 
 static unsigned char D[300000];
@@ -182,6 +185,81 @@ static void case_bloxxbin(void)
     free(a.p);
 }
 
+/* ---- XZWRAP ------------------------------------------------------------------------------------------------------- */
+
+static void wvli(ptest_buf *b, uint64_t v) { while (v >= 0x80) { w8(b, (unsigned)(v & 0x7F) | 0x80); v >>= 7; } w8(b, (unsigned)v); }
+static void wcrc(ptest_buf *b, size_t from) { w32(b, (uint32_t)crc32(0, b->p + from, (uInt)(b->n - from))); }
+
+/* an .xz stream of one block (an LZMA2 stored chunk of d[0, n), n at most 65536; no check) into b */
+static void make_xz(ptest_buf *b, const unsigned char *d, size_t n)
+{
+    size_t s0 = b->n;
+    wbytes(b, "\xFD" "7zXZ\0", 6); w8(b, 0); w8(b, 0); wcrc(b, s0 + 6);
+    const size_t bh = b->n;
+    w8(b, 2); w8(b, 0); w8(b, 0x21); w8(b, 1); w8(b, 0); w8(b, 0); w8(b, 0); w8(b, 0); wcrc(b, bh);
+    w8(b, 1); w8(b, (unsigned)((n - 1) >> 8)); w8(b, (unsigned)((n - 1) & 255)); wbytes(b, d, n); w8(b, 0);
+    const size_t unpadded = b->n - bh;
+    while ((b->n - s0) % 4) w8(b, 0);
+    const size_t ix = b->n;
+    w8(b, 0); wvli(b, 1); wvli(b, unpadded); wvli(b, n);
+    while ((b->n - ix) % 4) w8(b, 0);
+    wcrc(b, ix);
+    const size_t isz = b->n - ix, ft = b->n;
+    w32(b, 0); w32(b, (uint32_t)(isz / 4 - 1)); w8(b, 0); w8(b, 0); wbytes(b, "YZ", 2);
+    p32(b->p + ft, (uint32_t)crc32(0, b->p + ft + 4, 6));
+}
+
+static void case_xzwrap(void)
+{
+    P = vg_plugin_find("XZWRAP", 1);
+    CHECK(P && !P->decode && P->nsides == 0);
+    ptest_buf a = { 0 };
+    wbytes(&a, "OTTX", 4); w8(&a, 1); w8(&a, 0x5C); w8(&a, 0); w8(&a, 0);
+    make_xz(&a, D, 30000);
+    listed("ottx", &a, 1);
+    at_range(&a, "data.xz", a.p + 8, a.n - 8);
+    /* the member is an .xz file: XZ decodes it to the bytes */
+    const vg_plugin *X = vg_plugin_find("XZ", 1);
+    ptest_mem m;
+    vg_reader r = ptest_reader(&m, a.p + 8, a.n - 8);
+    CHECK(X && X->recognise(&r));
+    ptest_buf c = { 0 }, rec = { 0 };
+    vg_writer cw = ptest_writer(&c), rw = ptest_writer(&rec);
+    char err[256] = "";
+    CHECK(X && X->decode(&r, &cw, &rw, err, sizeof err) == VG_OK && c.n == 30000 && memcmp(c.p, D, 30000) == 0);
+    free(c.p); free(rec.p);
+    damage("ottx", &a, 300);
+    a.p[a.n - 1] = 'X';                               /* (no footer magic) */
+    CHECK(refused(&a));
+    a.p[a.n - 2] = 'Y';
+    a.p[a.n - 1] = 'Z';
+    a.p[a.n - 4] ^= 1;                                /* (the footer's flags not the header's: its CRC-32 made right) */
+    p32(a.p + a.n - 12, (uint32_t)crc32(0, a.p + a.n - 8, 6));
+    CHECK(refused(&a));
+    a.p[a.n - 4] ^= 1;
+    p32(a.p + a.n - 12, (uint32_t)crc32(0, a.p + a.n - 8, 6));
+    a.p[a.n - 12] ^= 1;                               /* (a footer CRC-32 wrong) */
+    CHECK(refused(&a));
+    a.p[a.n - 12] ^= 1;
+    a.p[17] ^= 1;                                     /* (the stream header's CRC-32 wrong: no stream found) */
+    CHECK(refused(&a));
+    a.p[17] ^= 1;
+    listed("ottx again", &a, 1);
+    /* an .xz file from its first byte: XZ's, not this one's */
+    ptest_buf x = { 0 };
+    make_xz(&x, D + 5, 1000);
+    CHECK(refused(&x));
+    /* a stream after 4096 bytes of head: not found */
+    ptest_buf f = { 0 };
+    for (int i = 0; i < 4100; ++i) w8(&f, 0x41);
+    make_xz(&f, D, 1000);
+    CHECK(refused(&f));
+    /* bytes after the stream: not this format */
+    w32(&a, 0);
+    CHECK(refused(&a));
+    free(a.p); free(x.p); free(f.p);
+}
+
 /* ---- real files: read through a FILE, never whole ------------------------------------------------------------------ */
 
 typedef struct fsrc { FILE *f; } fsrc;
@@ -205,7 +283,8 @@ int main(int argc, char **argv)
     for (size_t i = 0; i < sizeof D; ++i) D[i] = (unsigned char)rnd();
     fprintf(stderr, "PSTRP\n"); case_pstrp();
     fprintf(stderr, "BLOXXBIN\n"); case_bloxxbin();
-    static const char *const names[] = { "PSTRP", "BLOXXBIN" };
+    fprintf(stderr, "XZWRAP\n"); case_xzwrap();
+    static const char *const names[] = { "PSTRP", "BLOXXBIN", "XZWRAP" };
     const size_t nn = sizeof names / sizeof names[0];
     for (int i = 1; i < argc; ++i) {
         fsrc fs = { fopen(argv[i], "rb") };
