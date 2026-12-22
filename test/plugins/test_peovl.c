@@ -4,7 +4,12 @@
  * list the program and each archive as ranges of the file, in path order. Programs with other overlays, damaged Burn
  * headers, containers past the end and cut files are not this plugin's; random damage never crashes it.
  *
- * Extra arguments are real files to list (read only): their members are printed.
+ * Version 2 passes the same cases, and lists a WinRAR self-extractor (a RAR 4 archive after the sections, its main
+ * header's CRC right: "archive.rar" and "stub.exe"; a RAR 5 signature too) and a WinZip self-extractor padded with zero
+ * bytes (PE or a 16-bit stub: "archive.zip", from byte 0 to the end record's end); version 1 lists neither. A damaged
+ * RAR main header, a padding byte that is not zero, and a ZIP without padding (the ZIP plugin's) are not version 2's.
+ *
+ * Extra arguments are real files to list (read only, with version 2): their members are printed.
  */
 #include "psimple.h"
 
@@ -223,6 +228,92 @@ static void case_other(void)
     free(b.p);
 }
 
+/* a RAR 4 archive: the marker, a main header (CRC-16 right), an end block (rar5: RAR 5's signature instead) */
+static void rar4(ptest_buf *b, int rar5)
+{
+    if (rar5) {
+        /* signature, then a main archive header: CRC32, size 3 (vint), type 1, flags 0, archive flags 0 */
+        b_put(b, "Rar!\x1A\x07\x01\x00", 8);
+        unsigned char h[4] = { 3, 1, 0, 0 };
+        b_u32(b, (uint32_t)crc32(0, h, 4)); b_put(b, h, 4);
+        for (int k = 0; k < 40; ++k) b_u8(b, (unsigned)(k * 7));
+        return;
+    }
+    b_put(b, "Rar!\x1A\x07\x00", 7);
+    unsigned char m[13] = { 0, 0, 0x73, 0, 0, 13, 0, 0, 0, 0, 0, 0, 0 };
+    const uint32_t c = (uint32_t)crc32(0, m + 2, 11) & 0xFFFF;
+    m[0] = (unsigned char)c; m[1] = (unsigned char)(c >> 8);
+    b_put(b, m, 13);
+    unsigned char e[7] = { 0, 0, 0x7B, 0x00, 0x40, 7, 0 };
+    const uint32_t ce = (uint32_t)crc32(0, e + 2, 5) & 0xFFFF;
+    e[0] = (unsigned char)ce; e[1] = (unsigned char)(ce >> 8);
+    b_put(b, e, 7);
+}
+
+/* a stored ZIP of one file after the bytes already in b (offsets from the file's start), then `pad` bytes of `pv` */
+static void zipsfx(ptest_buf *b, size_t pad, unsigned pv)
+{
+    const char *name = "driver.inf";
+    const unsigned char data[] = "[Version]\r\nSignature=\"$CHICAGO$\"\r\n";
+    const size_t dn = sizeof data - 1, nl = strlen(name);
+    const uint32_t crc = (uint32_t)crc32(0, data, (uInt)dn), lh = (uint32_t)b->n;
+    b_u32(b, 0x04034b50); b_u16(b, 10); b_u16(b, 0); b_u16(b, 0); b_u32(b, 0); b_u32(b, crc); b_u32(b, (uint32_t)dn); b_u32(b, (uint32_t)dn);
+    b_u16(b, (unsigned)nl); b_u16(b, 0); b_put(b, name, nl); b_put(b, data, dn);
+    const uint32_t cd = (uint32_t)b->n;
+    b_u32(b, 0x02014b50); b_u16(b, 20); b_u16(b, 10); b_u16(b, 0); b_u16(b, 0); b_u32(b, 0); b_u32(b, crc); b_u32(b, (uint32_t)dn); b_u32(b, (uint32_t)dn);
+    b_u16(b, (unsigned)nl); b_u16(b, 0); b_u16(b, 0); b_u16(b, 0); b_u16(b, 0); b_u32(b, 0); b_u32(b, lh); b_put(b, name, nl);
+    const uint32_t cds = (uint32_t)b->n - cd;
+    b_u32(b, 0x06054b50); b_u16(b, 0); b_u16(b, 0); b_u16(b, 1); b_u16(b, 1); b_u32(b, cds); b_u32(b, cd); b_u16(b, 0);
+    for (size_t k = 0; k < pad; ++k) b_u8(b, k + 1 == pad ? pv : 0);
+}
+
+static void case_v2(const vg_plugin *P1, const vg_plugin *P2)
+{
+    listing l;
+    char err[256];
+    for (int r5 = 0; r5 < 2; ++r5) {
+        ptest_buf b = { 0 };
+        program(&b, r5, NULL, 0);
+        const size_t ovl = b.n;
+        rar4(&b, r5);
+        CHECK(ps_recognise(P1, b.p, b.n) == 0);
+        CHECK(ps_recognise(P2, b.p, b.n) == 1);
+        CHECK(ps_list(P2, b.p, b.n, &l, err) == VG_OK && l.n == 2 && l.order_ok);
+        CHECK(member_at(&l, "archive.rar", ovl, b.n - ovl) && member_at(&l, "stub.exe", 0, ovl));
+        ps_free_listing(&l);
+        ps_hostile_container(P2, b.p, b.n, b.n, 200);
+        if (!r5) { b.p[ovl + 7 + 5] ^= 1; CHECK(ps_recognise(P2, b.p, b.n) == 0); }   /* the main header's size: its CRC fails */
+        else { b.p[ovl + 6] = 2; CHECK(ps_recognise(P2, b.p, b.n) == 0); }           /* not a RAR signature */
+        free(b.p);
+    }
+    for (int ne = 0; ne < 2; ++ne) {
+        ptest_buf b = { 0 };
+        if (ne) { b_put(&b, "MZ", 2); b_zeros(&b, 58); b_u32(&b, 64); b_put(&b, "NE", 2); for (int k = 0; k < 1000; ++k) b_u8(&b, (unsigned)(k * 3)); }
+        else program(&b, 0, NULL, 0);
+        ptest_buf z = { 0 };
+        b_put(&z, b.p, b.n);
+        zipsfx(&b, 300, 0);
+        const size_t end = b.n - 300;
+        CHECK(ps_recognise(P1, b.p, b.n) == 0);
+        CHECK(ps_recognise(P2, b.p, b.n) == 1);
+        CHECK(ps_list(P2, b.p, b.n, &l, err) == VG_OK && l.n == 1 && member_at(&l, "archive.zip", 0, end));
+        ps_free_listing(&l);
+        const vg_plugin *Z = vg_plugin_find("ZIP", 1);
+        CHECK(Z && ps_recognise(Z, b.p, b.n) == 0 && ps_recognise(Z, b.p, end) == 1);   /* (the padding is why ZIP refuses it) */
+        ps_hostile_container(P2, b.p, b.n, b.n, 200);
+        CHECK(ps_recognise(P2, b.p, end) == 0);   /* no padding: the ZIP plugin's */
+        b.p[b.n - 1] = 1;                          /* a padding byte not zero */
+        CHECK(ps_recognise(P2, b.p, b.n) == 0);
+        b.p[b.n - 1] = 0;
+        b.p[end - 22 + 16] ^= 0x40;                /* the central directory's offset: ZIP refuses the archive */
+        CHECK(ps_recognise(P2, b.p, b.n) == 0);
+        zipsfx(&z, 1, 0);                          /* one byte of padding */
+        CHECK(ps_recognise(P2, z.p, z.n) == 1);
+        free(z.p);
+        free(b.p);
+    }
+}
+
 static int show(void *u, const vg_member *m)
 {
     (void)u;
@@ -232,9 +323,11 @@ static int show(void *u, const vg_member *m)
 
 int main(int argc, char **argv)
 {
-    P = vg_plugin_find("PEOVL", 1);
-    CHECK(P != NULL);
-    if (!P) return PTEST_DONE();
+    const vg_plugin *P1 = vg_plugin_find("PEOVL", 1), *P2 = vg_plugin_find("PEOVL", 2);
+    P = argc > 1 ? P2 : P1;
+    CHECK(P1 != NULL && P2 != NULL);
+    if (!P1 || !P2) return PTEST_DONE();
+    CHECK(P2->nsides == 0 && !P2->decode && !P2->encoder_open);
     CHECK(P->nsides == 0 && !P->decode && !P->encoder_open);
     if (argc > 1) {
         for (int i = 1; i < argc; ++i) {
@@ -260,5 +353,10 @@ int main(int argc, char **argv)
     case_7z();
     fprintf(stderr, "other programs\n");
     case_other();
+    P = P2;
+    fprintf(stderr, "version 2 on version 1's cases\n");
+    case_burn(); case_burn_refused(); case_7z(); case_other();
+    fprintf(stderr, "version 2: RAR and ZIP self-extractors\n");
+    case_v2(P1, P2);
     return PTEST_DONE();
 }

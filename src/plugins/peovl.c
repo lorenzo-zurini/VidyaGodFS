@@ -21,6 +21,17 @@
  *     ends where its next header ends (32 bytes, then the next header's offset and size), inside the file. Members:
  *     "stub.exe" (bytes 0 to the overlay) and "archive.7z" (the archive). Bytes after the archive are in no member.
  *
+ * VERSION 2 lists as version 1, and also:
+ *   - a RAR SELF-EXTRACTOR (WinRAR's SFX modules: Jazz Jackrabbit 3's installer): the overlay begins with a RAR
+ *     signature ("Rar!\x1A\x07\x00", or RAR 5's "Rar!\x1A\x07\x01\x00") that the RAR plugin recognises, and the
+ *     archive runs to the file's end. Members: "archive.rar" (the overlay) and "stub.exe" (bytes 0 to the overlay).
+ *   - a ZIP SELF-EXTRACTOR padded with zero bytes (WinZip's self-extractors, 16-bit NE or PE: the 3dfx drivers on Sub
+ *     Culture's, Starsiege Tribes', Need for Speed Porsche Unleashed's and Grand Theft Auto 2's discs): any "MZ" program
+ *     whose file ends with a ZIP end of central directory record (and its comment) followed by 1 to 65535 zero bytes, the
+ *     ZIP plugin recognising the bytes before the padding (its stub is the archive's leading data, which ZIP keeps).
+ *     Member: "archive.zip" (bytes 0 to the end record's end); the padding is in no member. (Without padding the ZIP
+ *     plugin takes the file itself.)
+ *
  * Anything else is not this plugin's (recognise says 0): an overlay of another kind, a Burn header that does not read,
  * containers that do not fit the file. Members are listed in bytewise path order ("archive.7z" < "stub.exe";
  * "container0.cab" < … < "stub.exe": container names are compared as bytes, so container10.cab comes before
@@ -59,7 +70,7 @@ static int rd(const vg_reader *r, uint64_t at, void *buf, size_t n)
     return n ? r->read(r->ctx, at, buf, n) : VG_OK;
 }
 
-enum { K_NONE = 0, K_BURN = 1, K_7Z = 2 };
+enum { K_NONE = 0, K_BURN = 1, K_7Z = 2, K_RAR = 3, K_ZIP = 4 };   /* (K_RAR, K_ZIP: version 2) */
 
 typedef struct ovl {
     int kind;
@@ -149,24 +160,83 @@ static int read_7z(const vg_reader *c, uint64_t e, ovl *o)
     return VG_OK;
 }
 
-static int read_ovl(const vg_reader *c, ovl *o)
+/* (version 2) bytes [base, base + size) of a container, as a container of their own */
+typedef struct sub { const vg_reader *p; uint64_t base; } sub;
+static int sub_read(void *ctx, uint64_t at, void *buf, size_t n) { const sub *s = ctx; return rd(s->p, s->base + at, buf, n); }
+static int other_takes(const char *name, const vg_reader *c, uint64_t at, uint64_t n)
+{
+    sub s = { c, at };
+    vg_reader r = { &s, n, sub_read };
+    for (uint32_t v = 1; v < 64; ++v) {
+        const vg_plugin *P = vg_plugin_find(name, v);
+        if (!P) break;
+        if (P->recognise && P->recognise(&r)) return 1;
+    }
+    return 0;
+}
+
+static int read_rar(const vg_reader *c, uint64_t e, ovl *o)
+{
+    unsigned char h[8];
+    if (e > c->size || c->size - e < 20 || rd(c, e, h, 8) || memcmp(h, "Rar!\x1A\x07", 6) != 0 || (h[6] != 0 && !(h[6] == 1 && h[7] == 0))) return VG_ERR;
+    if (!other_takes("RAR", c, e, c->size - e)) return VG_ERR;
+    o->kind = K_RAR;
+    o->stub = e;
+    o->n = 1;
+    o->at[0] = e;
+    o->size[0] = c->size - e;
+    return VG_OK;
+}
+
+static int read_zipsfx(const vg_reader *c, ovl *o)
+{
+    unsigned char h[2];
+    if (c->size < 64 || rd(c, 0, h, 2) || h[0] != 'M' || h[1] != 'Z') return VG_ERR;
+    /* the last end record whose comment is followed by zero bytes only, at least one */
+    const uint64_t tail = c->size < 22 + 65535 + 65535 ? c->size : 22 + 65535 + 65535;
+    unsigned char *b = malloc((size_t)tail);
+    if (!b || rd(c, c->size - tail, b, (size_t)tail)) { free(b); return VG_ERR; }
+    uint64_t z = tail;   /* b[z, tail) is all zero */
+    while (z > 0 && b[z - 1] == 0) --z;
+    int found = 0;
+    uint64_t end = 0;
+    for (uint64_t i = tail - 22 + 1; i-- > 0 && !found;) {
+        if (b[i] != 'P' || b[i + 1] != 'K' || b[i + 2] != 5 || b[i + 3] != 6) continue;
+        const uint64_t ce = i + 22 + le16(b + i + 20);
+        if (ce < tail && ce >= z) { found = 1; end = c->size - tail + ce; }
+    }
+    free(b);
+    if (!found || !other_takes("ZIP", c, 0, end)) return VG_ERR;
+    o->kind = K_ZIP;
+    o->stub = 0;
+    o->n = 1;
+    o->at[0] = 0;
+    o->size[0] = end;
+    return VG_OK;
+}
+
+static int read_ovl(const vg_reader *c, ovl *o, int v2)
 {
     uint64_t e;
     memset(o, 0, sizeof *o);
-    if (pe_layout(c, &e, NULL, NULL, NULL) || e >= c->size) return VG_ERR;
+    if (pe_layout(c, &e, NULL, NULL, NULL) || e >= c->size) return v2 && read_zipsfx(c, o) == VG_OK ? VG_OK : VG_ERR;
     if (read_burn(c, e, o) == VG_OK) return VG_OK;
     if (read_7z(c, e, o) == VG_OK) return VG_OK;
+    if (v2 && read_rar(c, e, o) == VG_OK) return VG_OK;
+    if (v2 && read_zipsfx(c, o) == VG_OK) return VG_OK;
     return VG_ERR;
 }
 
-static int peovl_recognise(const vg_reader *c)
+static int recognise_v(const vg_reader *c, int v2)
 {
     ovl *o = malloc(sizeof *o);
     if (!o) return 0;
-    int r = read_ovl(c, o) == VG_OK;
+    int r = read_ovl(c, o, v2) == VG_OK;
     free(o);
     return r;
 }
+static int peovl_recognise(const vg_reader *c) { return recognise_v(c, 0); }
+static int peovl_recognise2(const vg_reader *c) { return recognise_v(c, 1); }
 
 static int emit(vg_member_fn fn, void *user, const char *path, uint64_t at, uint64_t n)
 {
@@ -175,15 +245,17 @@ static int emit(vg_member_fn fn, void *user, const char *path, uint64_t at, uint
     return fn(user, &m);
 }
 
-static int peovl_list(const vg_reader *c, vg_member_fn fn, void *user, char *err, size_t errlen)
+static int list_v(const vg_reader *c, int v2, vg_member_fn fn, void *user, char *err, size_t errlen)
 {
     ovl *o = malloc(sizeof *o);
     if (!o) { seterr(err, errlen, "peovl: out of memory"); return VG_ERR; }
-    if (read_ovl(c, o) != VG_OK) { free(o); seterr(err, errlen, "peovl: not a Windows program with a Burn bundle or a 7z archive after its sections"); return VG_ERR; }
+    if (read_ovl(c, o, v2) != VG_OK) { free(o); seterr(err, errlen, "peovl: not a Windows program with a Burn bundle or a 7z archive after its sections"); return VG_ERR; }
     int r = VG_OK;
-    if (o->kind == K_7Z) {
-        r = emit(fn, user, "archive.7z", o->at[0], o->size[0]);
+    if (o->kind == K_7Z || o->kind == K_RAR) {
+        r = emit(fn, user, o->kind == K_7Z ? "archive.7z" : "archive.rar", o->at[0], o->size[0]);
         if (r == VG_OK) r = emit(fn, user, "stub.exe", 0, o->stub);
+    } else if (o->kind == K_ZIP) {
+        r = emit(fn, user, "archive.zip", o->at[0], o->size[0]);
     } else {
         /* bytewise order of "container<i>.cab": by the decimal digits as text */
         uint32_t *ord = malloc(sizeof *ord * o->n);
@@ -201,10 +273,21 @@ static int peovl_list(const vg_reader *c, vg_member_fn fn, void *user, char *err
     return r == VG_STOP ? VG_OK : r;
 }
 
+static int peovl_list(const vg_reader *c, vg_member_fn fn, void *user, char *err, size_t errlen) { return list_v(c, 0, fn, user, err, errlen); }
+static int peovl_list2(const vg_reader *c, vg_member_fn fn, void *user, char *err, size_t errlen) { return list_v(c, 1, fn, user, err, errlen); }
+
 const vg_plugin vg_plugin_peovl = {
     VG_PLUGIN_ABI, "PEOVL", 1,
     "Windows program with archives after its sections: a WiX Burn bundle's cabinet containers, a 7-Zip self-extractor's "
     "7z archive; the program and each archive as ranges of the file",
     peovl_recognise, peovl_list, NULL, NULL, NULL, NULL, NULL,
+    0, NULL, NULL, NULL, NULL   /* no side inputs */
+};
+
+const vg_plugin vg_plugin_peovl2 = {
+    VG_PLUGIN_ABI, "PEOVL", 2,
+    "Windows program with archives after its sections, as version 1, and a WinRAR self-extractor's RAR archive and a "
+    "zero-padded ZIP self-extractor's archive (WinZip's, NE or PE); the program and each archive as ranges of the file",
+    peovl_recognise2, peovl_list2, NULL, NULL, NULL, NULL, NULL,
     0, NULL, NULL, NULL, NULL   /* no side inputs */
 };

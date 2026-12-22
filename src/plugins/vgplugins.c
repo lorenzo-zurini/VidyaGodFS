@@ -404,6 +404,8 @@ extern const vg_plugin vg_plugin_sevenzip3;
 /* (end arc-installers6) */
 /* arc-installers7 */
 extern const vg_plugin vg_plugin_sevenzip4;
+extern const vg_plugin vg_plugin_advinst;
+extern const vg_plugin vg_plugin_peovl2;
 /* (end arc-installers7) */
 /* (end archives-1221) */
 const vg_plugin *const vg_plugins[] = {
@@ -802,6 +804,8 @@ const vg_plugin *const vg_plugins[] = {
     /* (end arc-installers6) */
     /* arc-installers7 */
     &vg_plugin_sevenzip4,
+    &vg_plugin_advinst,
+    &vg_plugin_peovl2,
     /* (end arc-installers7) */
     /* (end archives-1221) */
     NULL
