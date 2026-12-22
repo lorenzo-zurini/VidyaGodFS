@@ -367,6 +367,16 @@ static void case_pklite(void)
         a.p[0x1E] = 'P';
         rd = ptest_reader(&m, a.p, a.n);
         CHECK(P->recognise(&rd));
+        if (!k) {   /* (a byte after the trailer inside the load image: the header's size one more) */
+            ptest_buf x = { 0 };
+            wbytes(&x, a.p, a.n); w8(&x, 0);
+            const unsigned load = (unsigned)x.n;
+            x.p[2] = (unsigned char)(load % 512); x.p[3] = (unsigned char)((load % 512) >> 8);
+            x.p[4] = (unsigned char)((load + 511) / 512); x.p[5] = (unsigned char)(((load + 511) / 512) >> 8);
+            rd = ptest_reader(&m, x.p, x.n);
+            CHECK(!P->recognise(&rd));
+            free(x.p);
+        }
         free(a.p);
     }
     /* a program whose stream PKLITE's predictor does not give (corrections forced): still made again, its record holding them */
