@@ -7,6 +7,12 @@
  *   the last ending exactly at the file's end. Members "<index, 3 digits>.<kind, 8 hex digits>". Recognised: a first
  *   offset that is a multiple of 16 (16 to 65536) and entries that chain from it to the end.
  *
+ * ICODFIN (arc-small5-d, 12-22): the archives inside ICO's DATA.DF (its 68 .DF files once ICODF inflates them: COMMON.DF,
+ *   ICON.DF, MOTION1.DF, the STG*.DF stages). Little-endian: a count N, a word (the table's end in 22 of them, another
+ *   size in the rest: not needed to list), eight 0xDD bytes, N entries of 548 bytes (an id, a type, a flag, the file's
+ *   size, a 532-byte name: a path up to its NUL, 0xFF after it), then the files back to back in entry order to exactly
+ *   the end. Members: the paths ("sound/ICO_SE/com_amb.bd"; a path met again, as boy_blk.ico three times, gets "~2").
+ *
  * JAUDIOAA (arc-small5-c, 12-22): Nintendo JAudio's .baa archives (Twilight Princess's Audiores/Z2Sound.baa). Big-endian:
  *   "AA_<", then typed parts to ">_AA": "bst ", "bstn", "bsc " (a start and an end: the sound table, its names, the
  *   sequence collection), "ws  " (an id, an offset, a word: a "WSYS" wave system whose size is its own word 4), "bnk "
@@ -1638,3 +1644,34 @@ static int jaa_walk(const vg_reader *c, ents *l)
 
 LISTED(jaudioaa, "JAUDIOAA", "jaudioaa", "a JAudio .baa (\"AA_<\", typed parts with their offsets, \">_AA\")", jaa_walk,
        "Nintendo JAudio .baa archive (Twilight Princess's Z2Sound.baa: sound tables, wave systems, banks, sequences)")
+
+/* ---- arc-small5-d (12-22) ---- */
+
+/* ---- ICODFIN ------------------------------------------------------------------------------------------------------ */
+
+#define DFIN_MAX (1u << 20)
+#define DFIN_ENT 548u
+
+static int dfin_walk(const vg_reader *c, ents *l)
+{
+    unsigned char h[16];
+    if (c->size < 16 + DFIN_ENT || c->read(c->ctx, 0, h, 16) != VG_OK) return 0;
+    for (int i = 8; i < 16; ++i) if (h[i] != 0xDD) return 0;
+    const uint64_t n = le32(h);
+    if (n == 0 || n > DFIN_MAX || 16 + DFIN_ENT * n > c->size) return 0;
+    unsigned char *t = grab(c, 16, DFIN_ENT * n);
+    if (!t) return 0;
+    uint64_t pos = 16 + DFIN_ENT * n;
+    int ok = 1;
+    for (uint64_t i = 0; i < n && ok; ++i) {
+        const unsigned char *e = t + DFIN_ENT * i, *nm = e + 16, *z = memchr(nm, 0, DFIN_ENT - 16);
+        const uint64_t sz = le32(e + 12);
+        if (!z || z == nm || sz > c->size - pos || ents_add(l, nm, (size_t)(z - nm), pos, sz)) { ok = 0; break; }
+        pos += sz;
+    }
+    free(t);
+    return ok && pos == c->size;
+}
+
+LISTED(icodfin, "ICODFIN", "icodfin", "an ICO .DF archive (a count, a word, eight 0xDD bytes, 548-byte named entries, the files to the end)", dfin_walk,
+       "ICO (PS2) .DF archive (the inflated files of DATA.DF: models, TIM2 textures, motions, sounds by path), stored files")
