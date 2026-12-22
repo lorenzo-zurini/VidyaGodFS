@@ -291,8 +291,34 @@ static uint64_t rva_file(const peh_info *pi, uint32_t rva, const peh_section **i
     return UINT64_MAX;
 }
 
-static int read_rcprog(const vg_reader *c, const peh_info *pi, pa *p)
+/* version 3's members found so far (a program sized by its resource: its own sections end inside the resource) */
+typedef struct rcfound { uint64_t at, n; char name[72]; } rcfound;
+
+/* a resource directory entry's name (a UTF-16 string at base + offset) as a file name, or its id */
+static void rc_name(const vg_reader *c, uint64_t base, uint32_t ent, char *out, size_t cap)
 {
+    unsigned char h[2], u[128];
+    if (ent & 0x80000000u) {
+        uint64_t at = base + (ent & 0x7fffffffu);
+        if (peh_rd(c, at, h, 2) == VG_OK) {
+            size_t n = peh_le16(h), o = 0;
+            if (n && n <= 60 && peh_rd(c, at + 2, u, 2 * n) == VG_OK) {
+                for (size_t i = 0; i < n && o + 1 < cap; ++i) {
+                    unsigned ch = peh_le16(u + 2 * i);
+                    out[o++] = (ch < 0x20 || ch >= 0x7F || ch == '/' || ch == '\\') ? '_' : (char)ch;
+                }
+                out[o] = 0;
+                return;
+            }
+        }
+    }
+    snprintf(out, cap, "%u", (unsigned)(ent & 0xffffu));
+}
+
+static int read_rcprog_v(const vg_reader *c, const peh_info *pi, pa *p, int v3)
+{
+    rcfound found[16];
+    size_t nfound = 0;
     unsigned char h[64], o[4];
     if (peh_rd(c, 0, h, 64) != VG_OK) return VG_ERR;
     uint64_t pe = peh_le32(h + 60);
@@ -332,17 +358,45 @@ static int read_rcprog(const vg_reader *c, const peh_info *pi, pa *p)
             peh_info *ip = malloc(sizeof *ip);
             if (!ip) return VG_ERR;
             int ok = peh_read(&r, ip) == VG_OK && ip->end < lim - at;
+            const uint64_t pend = ip->end, rsz = peh_le32(de + 4);
             free(ip);
             if (!ok) continue;
+            /* version 3: the resource's own size when the program's sections end inside it (Inno Setup's setup.e32:
+             * HELPER_EXE_AMD64, SHFOLDERDLL); each such program a member named by its resource */
+            if (v3 && rsz >= pend && rsz <= lim - at) {
+                if (nfound < sizeof found / sizeof *found) {
+                    unsigned char ch[2], pe4[4];
+                    uint32_t lfa = 0;
+                    if (peh_rd(c, at + 60, pe4, 4) == VG_OK) lfa = peh_le32(pe4);
+                    int dll = lfa && peh_rd(c, at + lfa + 22, ch, 2) == VG_OK && (peh_le16(ch) & 0x2000);
+                    char nm[64];
+                    rc_name(c, base, peh_le32(f), nm, sizeof nm);
+                    found[nfound].at = at;
+                    found[nfound].n = rsz;
+                    snprintf(found[nfound].name, sizeof found[nfound].name, "%s.%s", nm, dll ? "dll" : "exe");
+                    nfound++;
+                }
+                continue;
+            }
+            if (nfound) continue;
             n = lim - at;
             if (add(p, "program.exe", 11, at, n) != VG_OK) return VG_ERR;
             return add(p, "stub.exe", 8, 0, at);
         }
     }
-    return VG_ERR;
+    if (!nfound) return VG_ERR;
+    uint64_t first = UINT64_MAX;
+    for (size_t i = 0; i < nfound; ++i) {
+        for (size_t j = 0; j < nfound; ++j)    /* (two resources of one program, or overlapping ones: refused) */
+            if (i != j && found[i].at < found[j].at + found[j].n && found[j].at < found[i].at + found[i].n) return VG_ERR;
+        if (add(p, found[i].name, strlen(found[i].name), found[i].at, found[i].n) != VG_OK) return VG_ERR;
+        if (found[i].at < first) first = found[i].at;
+    }
+    return add(p, "stub.exe", 8, 0, first);
 }
 
-static int read_pa_v(const vg_reader *c, pa *p, int v2)
+
+static int read_pa_v(const vg_reader *c, pa *p, int v2)  /* v2: 1 version 2, 3 version 3 */
 {
     memset(p, 0, sizeof *p);
     peh_info *pi = malloc(sizeof *pi);
@@ -357,7 +411,7 @@ static int read_pa_v(const vg_reader *c, pa *p, int v2)
     pa_free(p);
     if (read_net(c, pi, p) == VG_OK) { rc = VG_OK; goto done; }
     pa_free(p);
-    if (v2 && read_rcprog(c, pi, p) == VG_OK) { rc = VG_OK; goto done; }
+    if (v2 && read_rcprog_v(c, pi, p, v2 == 3) == VG_OK) { rc = VG_OK; goto done; }
     pa_free(p);
 done:
     free(pi);
@@ -416,5 +470,35 @@ const vg_plugin vg_plugin_peappend2 = {
     "Windows program carrying whole files: as version 1, and a whole program in an RCDATA resource running to its "
     "section's end (AMD's amdcpusetup.exe); the program and each file as ranges of the file",
     peappend2_recognise, peappend2_list, NULL, NULL, NULL, NULL, NULL,
+    0, NULL, NULL, NULL, NULL   /* no side inputs */
+};
+
+/* VERSION 3 (arc-rulings, 12-22) lists as version 2, but a program in an RT_RCDATA resource whose own sections end
+ * inside the resource's stated size is that size, not the run to its section's end: every such resource is a member,
+ * named by its resource name (or id) and ".exe", or ".dll" for a DLL: Inno Setup's setup.e32 gives "HELPER_EXE_AMD64.exe"
+ * (6,144 bytes) and "SHFOLDERDLL.dll" (23,312) where version 2 gave one "program.exe" running on over the outer
+ * program's resources; "stub.exe" is bytes 0 to the first of them. A program that runs past its resource's size (AMD's
+ * amdcpusetup.exe) is listed as version 2 lists it. Layout PEAPPEND/1 still names the listing's rules. */
+static int peappend3_recognise(const vg_reader *c)
+{
+    pa p;
+    if (read_pa_v(c, &p, 3) != VG_OK) return 0;
+    pa_free(&p);
+    return 1;
+}
+static int peappend3_list(const vg_reader *c, vg_member_fn fn, void *user, char *err, size_t errlen)
+{
+    pa p;
+    if (read_pa_v(c, &p, 3) != VG_OK) { seterr(err, errlen, WHO ": not a program carrying whole files"); return VG_ERR; }
+    int rc = vgarc_emit(p.e, p.n, 0, VG_IN_CONTAINER, WHO, fn, user, err, errlen);
+    pa_free(&p);
+    return rc;
+}
+
+const vg_plugin vg_plugin_peappend3 = {
+    VG_PLUGIN_ABI, "PEAPPEND", 3,
+    "Windows program carrying whole files: as version 2, and programs in RCDATA resources sized by their resource "
+    "(Inno Setup's setup.e32: HELPER_EXE_AMD64, SHFOLDERDLL), named by it; the program and each file as ranges of the file",
+    peappend3_recognise, peappend3_list, NULL, NULL, NULL, NULL, NULL,
     0, NULL, NULL, NULL, NULL   /* no side inputs */
 };
