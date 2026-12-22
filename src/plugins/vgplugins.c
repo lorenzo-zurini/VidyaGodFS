@@ -252,6 +252,18 @@ extern const vg_plugin vg_plugin_jj2;
 extern const vg_plugin vg_plugin_opck;
 extern const vg_plugin vg_plugin_nwn2trn;
 /* (end arc-classic) */
+/* arc-small2 */
+extern const vg_plugin vg_plugin_bof4snd;
+extern const vg_plugin vg_plugin_acbao;
+extern const vg_plugin vg_plugin_t3csc;
+extern const vg_plugin vg_plugin_cocxbd;
+extern const vg_plugin vg_plugin_bfsar;
+extern const vg_plugin vg_plugin_bfgrp;
+extern const vg_plugin vg_plugin_bfwar;
+extern const vg_plugin vg_plugin_re2bin;
+extern const vg_plugin vg_plugin_zfs;
+extern const vg_plugin vg_plugin_dunia;
+/* (end arc-small2) */
 /* (end archives-1221) */
 const vg_plugin *const vg_plugins[] = {
     &vg_plugin_afs,
@@ -497,6 +509,18 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_opck,
     &vg_plugin_nwn2trn,
     /* (end arc-classic) */
+    /* arc-small2 */
+    &vg_plugin_bof4snd,
+    &vg_plugin_acbao,
+    &vg_plugin_t3csc,
+    &vg_plugin_cocxbd,
+    &vg_plugin_bfsar,
+    &vg_plugin_bfgrp,
+    &vg_plugin_bfwar,
+    &vg_plugin_re2bin,
+    &vg_plugin_zfs,
+    &vg_plugin_dunia,
+    /* (end arc-small2) */
     /* (end archives-1221) */
     NULL
 };

@@ -1,4 +1,4 @@
-/* lztok.c - LZ streams as their ops (lztok.h): LZ4 blocks, LZO1X streams and QuickLZ level 3 chunks. */
+/* lztok.c - LZ streams as their ops (lztok.h): LZ4 blocks, LZO1X and LZO1Y streams and QuickLZ level 3 chunks. */
 #include "lztok.h"
 #include "segrec.h"
 
@@ -92,7 +92,7 @@ int lzt_lz4_build(const unsigned char *ops, size_t ops_n, const unsigned char *d
 
 /* ---- LZO1X ----------------------------------------------------------------------------------------------------------- */
 
-typedef struct lzcur { const unsigned char *p; size_t n, i; } lzcur;
+typedef struct lzcur { const unsigned char *p; size_t n, i; int y; } lzcur;   /* y: LZO1Y's codes */
 
 /* a length's extension: zero bytes of 255 each, then a byte, added to base. -1 when it runs out. */
 static int lz_ext(lzcur *c, uint64_t base, uint64_t *v)
@@ -128,7 +128,7 @@ static int lz_next(lzcur *c, int *state, uint64_t *mlen, uint64_t *dist, uint64_
         if (c->i >= c->n) return -1;
         unsigned h = c->p[c->i++];
         if (*state < 4) { *dist = ((uint64_t)h << 2) + (t >> 2) + 1; *mlen = 2; }
-        else { *dist = ((uint64_t)h << 2) + (t >> 2) + 2049; *mlen = 3; }
+        else { *dist = ((uint64_t)h << 2) + (t >> 2) + (c->y ? 1025 : 2049); *mlen = 3; }
         *lit = t & 3;
     } else if (t < 32) {
         uint64_t L = t & 7;
@@ -153,18 +153,23 @@ static int lz_next(lzcur *c, int *state, uint64_t *mlen, uint64_t *dist, uint64_
     } else {
         if (c->i >= c->n) return -1;
         unsigned h = c->p[c->i++];
-        *dist = ((uint64_t)h << 3) + ((t >> 2) & 7) + 1;
-        *mlen = t < 128 ? 3 + ((t >> 5) & 1) : 5 + ((t >> 5) & 3);
+        if (c->y) {
+            *dist = ((uint64_t)h << 2) + ((t >> 2) & 3) + 1;
+            *mlen = (t >> 4) - 1;
+        } else {
+            *dist = ((uint64_t)h << 3) + ((t >> 2) & 7) + 1;
+            *mlen = t < 128 ? 3 + ((t >> 5) & 1) : 5 + ((t >> 5) & 3);
+        }
         *lit = t & 3;
     }
     *state = (int)*lit;
     return 0;
 }
 
-int lzt_lzo1x_split(const unsigned char *src, size_t n, unsigned char *out, uint64_t at, uint64_t cap, unsigned char *ops,
-                    size_t *ops_n, uint64_t *made, size_t *used, char *err, size_t errlen)
+static int lzo1_split(int y, const unsigned char *src, size_t n, unsigned char *out, uint64_t at, uint64_t cap, unsigned char *ops,
+                      size_t *ops_n, uint64_t *made, size_t *used, char *err, size_t errlen)
 {
-    lzcur c = { src, n, 0 };
+    lzcur c = { src, n, 0, y };
     int state = -1;
     uint64_t o = at;
     size_t on = *ops_n;
@@ -172,18 +177,18 @@ int lzt_lzo1x_split(const unsigned char *src, size_t n, unsigned char *out, uint
         size_t start = c.i;
         uint64_t mlen, dist, lit;
         int r = lz_next(&c, &state, &mlen, &dist, &lit);
-        if (r < 0) { sr_seterr(err, errlen, "an LZO1X stream does not read at its byte %zu", start); return -1; }
+        if (r < 0) { sr_seterr(err, errlen, "an LZO1%c stream does not read at its byte %zu", y ? 'Y' : 'X', start); return -1; }
         memcpy(ops + on, src + start, c.i - start);
         on += c.i - start;
         if (r == 1) break;
         if (mlen) {
-            if (dist > o) { sr_seterr(err, errlen, "an LZO1X match reaches before its stream's first byte"); return -1; }
-            if (mlen > cap - o) { sr_seterr(err, errlen, "an LZO1X stream decodes to more than it may"); return -1; }
+            if (dist > o) { sr_seterr(err, errlen, "an LZO1%c match reaches before its stream's first byte", y ? 'Y' : 'X'); return -1; }
+            if (mlen > cap - o) { sr_seterr(err, errlen, "an LZO1%c stream decodes to more than it may", y ? 'Y' : 'X'); return -1; }
             for (uint64_t k = 0; k < mlen; ++k) out[o + k] = out[o - dist + k];
             o += mlen;
         }
-        if (lit > n - c.i) { sr_seterr(err, errlen, "an LZO1X stream's literals run past its end"); return -1; }
-        if (lit > cap - o) { sr_seterr(err, errlen, "an LZO1X stream decodes to more than it may"); return -1; }
+        if (lit > n - c.i) { sr_seterr(err, errlen, "an LZO1%c stream's literals run past its end", y ? 'Y' : 'X'); return -1; }
+        if (lit > cap - o) { sr_seterr(err, errlen, "an LZO1%c stream decodes to more than it may", y ? 'Y' : 'X'); return -1; }
         memcpy(out + o, src + c.i, (size_t)lit);
         c.i += (size_t)lit;
         o += lit;
@@ -194,9 +199,9 @@ int lzt_lzo1x_split(const unsigned char *src, size_t n, unsigned char *out, uint
     return 0;
 }
 
-int lzt_lzo1x_build(const unsigned char *ops, size_t ops_n, const unsigned char *dec, uint64_t dn, unsigned char *dst, size_t cs)
+static int lzo1_build(int y, const unsigned char *ops, size_t ops_n, const unsigned char *dec, uint64_t dn, unsigned char *dst, size_t cs)
 {
-    lzcur c = { ops, ops_n, 0 };
+    lzcur c = { ops, ops_n, 0, y };
     int state = -1;
     uint64_t o = 0;
     size_t w = 0;
@@ -216,6 +221,28 @@ int lzt_lzo1x_build(const unsigned char *ops, size_t ops_n, const unsigned char 
         o += lit;
     }
     return c.i == ops_n && o == dn && w == cs ? 0 : -1;
+}
+
+int lzt_lzo1x_split(const unsigned char *src, size_t n, unsigned char *out, uint64_t at, uint64_t cap, unsigned char *ops,
+                    size_t *ops_n, uint64_t *made, size_t *used, char *err, size_t errlen)
+{
+    return lzo1_split(0, src, n, out, at, cap, ops, ops_n, made, used, err, errlen);
+}
+
+int lzt_lzo1x_build(const unsigned char *ops, size_t ops_n, const unsigned char *dec, uint64_t dn, unsigned char *dst, size_t cs)
+{
+    return lzo1_build(0, ops, ops_n, dec, dn, dst, cs);
+}
+
+int lzt_lzo1y_split(const unsigned char *src, size_t n, unsigned char *out, uint64_t at, uint64_t cap, unsigned char *ops,
+                    size_t *ops_n, uint64_t *made, size_t *used, char *err, size_t errlen)
+{
+    return lzo1_split(1, src, n, out, at, cap, ops, ops_n, made, used, err, errlen);
+}
+
+int lzt_lzo1y_build(const unsigned char *ops, size_t ops_n, const unsigned char *dec, uint64_t dn, unsigned char *dst, size_t cs)
+{
+    return lzo1_build(1, ops, ops_n, dec, dn, dst, cs);
 }
 
 /* ---- QuickLZ level 3 ------------------------------------------------------------------------------------------------- */
