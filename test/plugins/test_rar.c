@@ -8,12 +8,13 @@
  * code them with version N.
  */
 #include "prar.h"
+#include "rar5lz.h"
 #include "rar3.h"
 #include "rar3ppm.h"
 #include "rar20.h"
 #include "segrec.h"
 
-static const vg_plugin *P, *P1, *P2, *P3, *P4, *P5;
+static const vg_plugin *P, *P1, *P2, *P3, *P4, *P5, *P6;
 
 static unsigned char *bytes(size_t n, unsigned seed)
 {
@@ -450,7 +451,7 @@ static void case_v2_ppm(void)
     if (ps_decode(P, b.p, b.n, &c, &r, err) == VG_OK) {
         fprintf(stderr, "  PPM blocks of %zu and %zu bytes: record %zu\n", ppm1, pb2.n, r.n);
         CHECK(r.n < (w.b.n - ppm1 - pb2.n) + pb2.n + ppm1 / 2 + 1000);
-        if (P == P4 || P == P5) CHECK(r.n < (w.b.n - ppm1 - pb2.n) + pb2.n / 2 + ppm1 / 2 + 1000);
+        if (P == P4 || P == P5 || P == P6) CHECK(r.n < (w.b.n - ppm1 - pb2.n) + pb2.n / 2 + ppm1 / 2 + 1000);
         free(c.p); free(r.p);
     } else CHECK(0);
     free(pb.p); free(pb2.p); free(b.p); free(w.b.p); free(w.out);
@@ -868,6 +869,391 @@ static void case_v5_far(void)
     free(b.p); free(w.b.p); free(w.out); free(d);
 }
 
+/* ---- RAR 5.0 compression (version 6) --------------------------------------------------------------------------------
+ * Streams written here with fixed code lengths: main symbols 9 bits (the code is the symbol), distance slots 6, low
+ * distances 4, repeat length slots 6, each table's lengths sent through a bit length code of symbols 4, 6 and 9 (two
+ * bits each). The filters' bytes are made here from the window the format's way (written apart from rar5lz.c). */
+typedef struct w5 {
+    ptest_buf b; uint64_t acc; unsigned na;     /* the stream */
+    ptest_buf blk; uint64_t bacc; unsigned bna;  /* the block being written */
+    unsigned char *win; size_t on, cap;          /* the window */
+    uint64_t old[4]; uint32_t lastlen;
+    struct { size_t start, len; unsigned type, ch; } f[64]; int nf;
+} w5;
+static void w5_bits(w5 *w, uint32_t v, unsigned n)
+{
+    for (unsigned i = n; i-- > 0;) {
+        w->bacc = w->bacc << 1 | ((v >> i) & 1);
+        if (++w->bna == 8) { b_u8(&w->blk, (unsigned)w->bacc & 255); w->bna = 0; w->bacc = 0; }
+    }
+}
+static void w5_out(w5 *w, unsigned char c) { if (w->on == w->cap) { w->cap = w->cap ? 2 * w->cap : 65536; w->win = realloc(w->win, w->cap); } w->win[w->on++] = c; }
+static void w5_tables(w5 *w)
+{
+    for (int i = 0; i < 20; ++i) w5_bits(w, i == 4 || i == 6 || i == 9 ? 2 : 0, 4);
+    for (int i = 0; i < 430; ++i) w5_bits(w, i < 306 ? 2 : i < 370 ? 1 : i < 386 ? 0 : 1, 2);   /* 9, 6, 4, 6 */
+}
+/* the same lengths sent with every repeat code: 16 and 17 (the length before, 3-10 and 11-138 times), 18 and 19 (zeros,
+ * 3-10 and 11-138), the distance slots past 39 and the repeat length slots past 39 left out (no code) */
+static void w5_tables2(w5 *w)
+{
+    for (int i = 0; i < 20; ++i) w5_bits(w, i == 4 || i == 6 || i == 9 || i >= 16 ? 3 : 0, 4);
+    /* codes: 4 0, 6 1, 9 2, 16 3, 17 4, 18 5, 19 6 (three bits each) */
+    w5_bits(w, 2, 3); w5_bits(w, 4, 3); w5_bits(w, 127, 7); w5_bits(w, 4, 3); w5_bits(w, 127, 7);
+    w5_bits(w, 3, 3); w5_bits(w, 7, 3); w5_bits(w, 3, 3); w5_bits(w, 7, 3); w5_bits(w, 3, 3); w5_bits(w, 6, 3);   /* 306 of 9 */
+    w5_bits(w, 1, 3); w5_bits(w, 4, 3); w5_bits(w, 28, 7); w5_bits(w, 6, 3); w5_bits(w, 13, 7);                    /* 40 of 6, 24 zeros */
+    w5_bits(w, 0, 3); w5_bits(w, 3, 3); w5_bits(w, 7, 3); w5_bits(w, 3, 3); w5_bits(w, 2, 3);                      /* 16 of 4 */
+    w5_bits(w, 1, 3); w5_bits(w, 4, 3); w5_bits(w, 28, 7); w5_bits(w, 5, 3); w5_bits(w, 1, 3);                     /* 40 of 6, 4 zeros */
+}
+/* the block written so far, its header before it; tables: they open the block (written at its start by the caller) */
+static void w5_flush(w5 *w, int tables, int last)
+{
+    unsigned bits = w->bna ? w->bna : 8;
+    if (w->bna) { b_u8(&w->blk, (unsigned)(w->bacc << (8 - w->bna)) & 255); w->bna = 0; w->bacc = 0; }
+    uint32_t sz = (uint32_t)w->blk.n;
+    unsigned nb = sz < 256 ? 1 : sz < 65536 ? 2 : 3;
+    unsigned fl = (bits - 1) | ((nb - 1) << 3) | (last ? 0x40 : 0) | (tables ? 0x80 : 0), ck = 0x5a ^ fl;
+    for (unsigned i = 0; i < nb; ++i) ck ^= (sz >> (8 * i)) & 255;
+    b_u8(&w->b, fl); b_u8(&w->b, ck & 255);
+    for (unsigned i = 0; i < nb; ++i) b_u8(&w->b, (sz >> (8 * i)) & 255);
+    b_put(&w->b, w->blk.p, w->blk.n);
+    w->blk.n = 0;
+}
+static void w5_lit(w5 *w, unsigned char c) { w5_bits(w, c, 9); w5_out(w, c); }
+static unsigned w5_adj(uint64_t d) { return (d > 0x100) + (d > 0x2000) + (d > 0x40000); }
+static void w5_lenbits(uint32_t l, unsigned *slot)   /* l >= 2: its slot in *slot, its extra bits written after */
+{
+    uint32_t x = l - 2;
+    if (x < 8) { *slot = x; return; }
+    unsigned b = 1;
+    while ((x >> (b + 3)) != 0) ++b;
+    *slot = (b + 1) * 4 + ((x >> b) & 3);
+}
+static void w5_lenextra(w5 *w, uint32_t l, unsigned slot) { if (slot >= 8) { unsigned b = slot / 4 - 1; w5_bits(w, (l - 2) & ((1u << b) - 1), b); } }
+static void w5_copy(w5 *w, uint32_t len, uint64_t dist) { for (uint32_t i = 0; i < len; ++i) w5_out(w, w->win[w->on - dist]); }
+/* a match of len bytes dist back (len as the bytes copied: the symbol counts the far distances' addition off) */
+static void w5_match(w5 *w, uint32_t len, uint64_t dist)
+{
+    uint32_t l = len - w5_adj(dist);
+    unsigned slot;
+    w5_lenbits(l, &slot);
+    w5_bits(w, 262 + slot, 9);
+    w5_lenextra(w, l, slot);
+    uint64_t d = dist - 1;
+    unsigned ds, db = 0;
+    if (d < 4) ds = (unsigned)d;
+    else { unsigned b = 0; while ((d >> (b + 2)) != 0) ++b; db = b; ds = 2 * (b + 1) + (unsigned)((d >> b) & 1); }
+    w5_bits(w, ds, 6);
+    if (db) {
+        uint64_t low = d - ((uint64_t)(2 | (ds & 1)) << db);
+        if (db >= 4) { if (db > 4) w5_bits(w, (uint32_t)(low >> 4), db - 4); w5_bits(w, (uint32_t)(low & 15), 4); }
+        else w5_bits(w, (uint32_t)low, db);
+    }
+    w->old[3] = w->old[2]; w->old[2] = w->old[1]; w->old[1] = w->old[0]; w->old[0] = dist;
+    w->lastlen = len;
+    w5_copy(w, len, dist);
+}
+static void w5_rep(w5 *w, unsigned k, uint32_t len)
+{
+    uint64_t dist = w->old[k];
+    for (unsigned i = k; i > 0; --i) w->old[i] = w->old[i - 1];
+    w->old[0] = dist;
+    w5_bits(w, 258 + k, 9);
+    unsigned slot;
+    w5_lenbits(len, &slot);
+    w5_bits(w, slot, 6);
+    w5_lenextra(w, len, slot);
+    w->lastlen = len;
+    w5_copy(w, len, dist);
+}
+static void w5_again(w5 *w) { w5_bits(w, 257, 9); w5_copy(w, w->lastlen, w->old[0]); }
+static void w5_num(w5 *w, uint32_t v) { unsigned k = v < 256 ? 1 : v < 65536 ? 2 : v < (1u << 24) ? 3 : 4; w5_bits(w, k - 1, 2); for (unsigned i = 0; i < k; ++i) w5_bits(w, (v >> (8 * i)) & 255, 8); }
+static void w5_filter(w5 *w, uint32_t off, uint32_t len, unsigned type, unsigned ch)
+{
+    w5_bits(w, 256, 9);
+    w5_num(w, off); w5_num(w, len); w5_bits(w, type, 3);
+    if (type == 0) w5_bits(w, ch - 1, 5);
+    w->f[w->nf].start = w->on + off; w->f[w->nf].len = len; w->f[w->nf].type = type; w->f[w->nf].ch = ch; w->nf++;
+}
+/* the file's bytes: the window with each filter's region as the format makes it */
+static unsigned char *w5_content(const w5 *w)
+{
+    unsigned char *c = malloc(w->on + 1);
+    memcpy(c, w->win, w->on);
+    for (int k = 0; k < w->nf; ++k) {
+        size_t s0 = w->f[k].start, n = w->f[k].len;
+        const unsigned char *src = w->win + s0;
+        unsigned char *dst = c + s0;
+        if (w->f[k].type == 0) {
+            size_t q = 0;
+            for (unsigned ch = 0; ch < w->f[k].ch; ++ch) { unsigned char prev = 0; for (size_t i = ch; i < n; i += w->f[k].ch) { prev = (unsigned char)(prev - src[q++]); dst[i] = prev; } }
+        } else if (w->f[k].type == 3) {
+            for (size_t i = 0; i + 3 < n; i += 4) if (src[i + 3] == 0xeb) {
+                uint32_t v = (src[i] | src[i + 1] << 8 | (uint32_t)src[i + 2] << 16) - (uint32_t)((s0 + i) / 4);
+                dst[i] = v & 255; dst[i + 1] = (v >> 8) & 255; dst[i + 2] = (v >> 16) & 255;
+            }
+        } else {
+            for (size_t i = 0; i + 4 < n;) {
+                unsigned char op = src[i++];
+                if (op != 0xe8 && !(w->f[k].type == 2 && op == 0xe9)) continue;
+                int64_t a = (int32_t)(src[i] | src[i + 1] << 8 | src[i + 2] << 16 | (uint32_t)src[i + 3] << 24), off = (int64_t)((s0 + i) % 0x1000000);
+                int64_t o = a;
+                if (a < 0) { if (a + off >= 0) o = a + 0x1000000; }
+                else if (a < 0x1000000) o = a - off;
+                uint32_t u = (uint32_t)o;
+                dst[i] = u & 255; dst[i + 1] = (u >> 8) & 255; dst[i + 2] = (u >> 16) & 255; dst[i + 3] = u >> 24;
+                i += 4;
+            }
+        }
+    }
+    return c;
+}
+static void w5_free(w5 *w) { free(w->b.p); free(w->blk.p); free(w->win); }
+
+/* a stream of every token kind over three blocks (the second without tables), with every filter type */
+static void w5_stream(w5 *w, unsigned seed, int filters)
+{
+    uint32_t x = seed * 2654435761u + 7;
+    w5_tables(w);
+    for (int i = 0; i < 3000; ++i) { x = x * 1103515245u + 12345u; w5_lit(w, (unsigned char)("RAR 5.0 compression "[(x >> 16) % 20])); }
+    if (filters) {
+        /* an E8 region: calls whose targets go near both ends of the 16 MiB file size */
+        w5_filter(w, 10, 400, 1, 0);
+        for (int i = 0; i < 10; ++i) w5_lit(w, 'p');
+        for (int i = 0; i < 400; ++i) {
+            x = x * 1103515245u + 12345u;
+            if (i % 9 == 0 && i + 5 < 400) {
+                uint32_t t = (x >> 3) & 3, v = t == 0 ? 0xfffffff0u : t == 1 ? 0x00fffff0u : t == 2 ? 0x1234u : 0x7f000000u;
+                w5_lit(w, 0xe8); w5_lit(w, v & 255); w5_lit(w, (v >> 8) & 255); w5_lit(w, (v >> 16) & 255); w5_lit(w, v >> 24); i += 4;
+            } else w5_lit(w, (unsigned char)(x >> 16));
+        }
+        w5_filter(w, 0, 300, 2, 0);   /* E8E9 */
+        for (int i = 0; i < 300; ++i) { x = x * 1103515245u + 12345u; w5_lit(w, (unsigned char)(i % 7 == 0 ? 0xe9 : (x >> 16))); }
+        w5_filter(w, 0, 256, 3, 0);   /* ARM */
+        for (int i = 0; i < 256; ++i) { x = x * 1103515245u + 12345u; w5_lit(w, (unsigned char)(i % 4 == 3 && (x & 0x100) ? 0xeb : (x >> 16))); }
+        w5_filter(w, 4, 300, 0, 3);   /* DELTA, three channels */
+        for (int i = 0; i < 304; ++i) { x = x * 1103515245u + 12345u; w5_lit(w, (unsigned char)(x >> 20)); }
+    }
+    for (int i = 0; i < 4000; ++i) {
+        x = x * 1103515245u + 12345u;
+        unsigned r = (x >> 16) % 16;
+        if (r < 6) w5_lit(w, (unsigned char)(x >> 8));
+        else if (r < 11) { uint64_t dm = w->on < 0x50000 ? w->on : 0x50000; w5_match(w, 2 + w5_adj(1 + (x >> 4) % dm) + (x >> 9) % 40, 1 + (x >> 4) % dm); }
+        else if (r < 14 && w->old[3]) w5_rep(w, (x >> 7) & 3, 2 + (x >> 10) % 300);
+        else if (r == 14 && w->lastlen) w5_again(w);
+        else w5_match(w, 300 + (x >> 12) % 3000, 1 + (x >> 5) % 64);
+        if (i == 1500) { w5_flush(w, 1, 0); }                      /* the next block uses the same tables */
+        if (i == 3000) { w5_flush(w, 0, 0); w5_tables2(w); }      /* the next one new tables, sent with repeat codes */
+    }
+    w5_flush(w, 1, 1);
+}
+/* the blocks written: the first with tables (w5_stream puts them), flags by position */
+
+static unsigned r5ci(unsigned dictexp) { return (5u << 7) | (dictexp << 10); }
+
+/* the codec alone: streams with and without filters decoded to their bytes and made again from records of both layouts;
+ * damaged records are refused, never crash */
+static void case_r5_codec(void)
+{
+    for (int filters = 0; filters < 2; ++filters) {
+        w5 w;
+        memset(&w, 0, sizeof w);
+        w5_stream(&w, 3 + (unsigned)filters, filters);
+        unsigned char *c = w5_content(&w), *d = malloc(w.on + 1), *o = malloc(w.b.n + 1);
+        for (int layout = 1; layout <= 2; ++layout) {
+            unsigned char *rec = NULL;
+            size_t rn = 0;
+            char err[256] = "";
+            memset(d, 0, w.on);
+            int ok = r5lz_decode(w.b.p, w.b.n, d, w.on, layout, &rec, &rn, err, sizeof err) == 0;
+            CHECK(ok);
+            if (!ok) { fprintf(stderr, "  %s\n", err); continue; }
+            CHECK(memcmp(d, c, w.on) == 0 && rec[2] == layout);
+            CHECK(r5lz_build(rec, rn, d, w.on, o, w.b.n, err, sizeof err) == 0 && memcmp(o, w.b.p, w.b.n) == 0);
+            fprintf(stderr, "  RAR 5.0 codec (%s filters, R5LZ/%d): %zu bytes to %zu, record %zu\n", filters ? "with" : "no", layout, w.b.n, w.on, rn);
+            unsigned char *x = malloc(rn);
+            for (int k = 0; k < 400; ++k) {
+                memcpy(x, rec, rn);
+                x[ps_rnd() % rn] ^= (unsigned char)(1u << (ps_rnd() % 8));
+                if (r5lz_build(x, rn, d, w.on, o, w.b.n, err, sizeof err) == 0) CHECK(memcmp(x, rec, rn) != 0);
+            }
+            free(x); free(rec);
+        }
+        /* the stream cut short, or a byte of it changed: an error or other bytes, never a crash */
+        char err[256];
+        for (int k = 0; k < 300; ++k) {
+            unsigned char *y = malloc(w.b.n);
+            memcpy(y, w.b.p, w.b.n);
+            y[ps_rnd() % w.b.n] ^= (unsigned char)(1u << (ps_rnd() % 8));
+            (void)r5lz_decode(y, k % 3 ? w.b.n : w.b.n / 2, d, w.on, 2, NULL, NULL, err, sizeof err);
+            free(y);
+        }
+        free(c); free(d); free(o); w5_free(&w);
+    }
+}
+
+/* RAR5 archives with RAR 5.0-compressed files: version 6 lists and makes them (none kept), version 5 refuses them; a
+ * compressed file over two volumes is kept; solid files, format version 1 and damaged streams are refused */
+static void case_r5_archives(void)
+{
+    w5 w1, w2;
+    memset(&w1, 0, sizeof w1); memset(&w2, 0, sizeof w2);
+    w5_stream(&w1, 11, 1);
+    w5_stream(&w2, 12, 0);
+    unsigned char *c1 = w5_content(&w1), *c2 = w5_content(&w2), *st = bytes(2000, 13);
+    uint32_t k1 = (uint32_t)crc32(0, c1, (uInt)w1.on), k2 = (uint32_t)crc32(0, c2, (uInt)w2.on);
+    ptest_buf b = { 0 };
+    r5_sig(&b); r5_main(&b, 0, 0);
+    r5_filec(&b, 0, w1.on, k1, r5ci(4), "bin/filtered.exe", w1.b.p, w1.b.n);
+    r5_file(&b, 2, 0, 0, 2000, 0, "stored.txt", NULL, 0, st, 2000);
+    r5_filec(&b, 0, w2.on, k2, r5ci(0), "plain.dat", w2.b.p, w2.b.n);
+    r5_end(&b, 0);
+    const char *paths[] = { "bin/filtered.exe", "stored.txt", "plain.dat" };
+    const unsigned char *want[] = { c1, st, c2 };
+    size_t wn[] = { w1.on, 2000, w2.on };
+    P = P6;
+    check_listing("RAR5 archive of RAR 5.0-compressed files", b.p, b.n, 3, paths, want, wn);
+    ps_hostile_container(P, b.p, b.n, b.n, 300);
+    P = P5;
+    refused("RAR5 archive of RAR 5.0-compressed files (version 5)", b.p, b.n);
+    P = P6;
+    /* over two volumes: kept (one kept segment per piece) */
+    {
+        ptest_buf v = { 0 };
+        size_t cut = w2.b.n / 3;
+        r5_sig(&v); r5_main(&v, 1, 0);
+        r5_filec(&v, 0x10, w2.on, 0, r5ci(0), "plain.dat", w2.b.p, cut);
+        r5_end(&v, 1);
+        r5_sig(&v); r5_main(&v, 3, 1);
+        r5_filec(&v, 0x08, w2.on, k2, r5ci(0), "plain.dat", w2.b.p + cut, w2.b.n - cut);
+        r5_end(&v, 0);
+        const char *p1[] = { "plain.dat" };
+        const unsigned char *q1[] = { c2 };
+        size_t n1[] = { w2.on };
+        check_listing("RAR5 set of two volumes, a RAR 5.0-compressed file over both (kept)", v.p, v.n, 1, p1, q1, n1);
+        free(v.p);
+    }
+    /* refusals */
+    const struct { const char *label; unsigned ci; uint32_t crc; int damage; } bad[] = {
+        { "a solid RAR 5.0-compressed file", r5ci(0) | 0x40, k2, 0 },
+        { "RAR 5 format version 1 (RAR 7)", r5ci(0) | 1, k2, 0 },
+        { "a RAR 5.0-compressed file whose CRC-32 does not hold", r5ci(0), k2 ^ 1, 0 },
+        { "a RAR 5.0 stream that does not decode (its first block's check byte wrong)", r5ci(0), k2, 1 },
+    };
+    for (size_t i = 0; i < sizeof bad / sizeof bad[0]; ++i) {
+        ptest_buf x = { 0 };
+        unsigned char *s2 = malloc(w2.b.n);
+        memcpy(s2, w2.b.p, w2.b.n);
+        if (bad[i].damage) s2[1] ^= 0x10;
+        r5_sig(&x); r5_main(&x, 0, 0);
+        r5_filec(&x, 0, w2.on, bad[i].crc, bad[i].ci, "plain.dat", s2, w2.b.n);
+        r5_end(&x, 0);
+        refused(bad[i].label, x.p, x.n);
+        free(x.p); free(s2);
+    }
+    free(b.p); free(c1); free(c2); free(st); w5_free(&w1); w5_free(&w2);
+}
+
+/* version 6 over a text parsed as WinRAR 5 mostly parses (the longest match, nearest on ties): most matches predicted, so
+ * R5LZ/2's record is far smaller than R5LZ/1's; the layouts pinned by their records' CRC-32 */
+static void case_r5_predicted(void)
+{
+    char words[300][10];
+    uint32_t x = 9;
+    for (int i = 0; i < 300; ++i) {
+        int l = 4 + i % 5;
+        for (int j = 0; j < l; ++j) { x = x * 1103515245u + 12345u; words[i][j] = (char)('a' + (x >> 16) % 26); }
+        words[i][l] = ' '; words[i][l + 1] = 0;
+    }
+    size_t tn = 60000, k = 0;
+    unsigned char *t = malloc(tn);
+    while (k < tn) { x = x * 1103515245u + 12345u; for (const char *q = words[(x >> 16) % 300]; *q && k < tn; ++q) t[k++] = (unsigned char)*q; }
+    w5 w;
+    memset(&w, 0, sizeof w);
+    w5_tables(&w);
+    size_t pos = 0, nm = 0;
+    while (pos < tn) {
+        uint32_t best = 0;
+        size_t bd = 0;
+        for (size_t q = pos; q-- > 0 && pos + 3 <= tn;) {
+            if (memcmp(t + q, t + pos, 3)) continue;
+            uint32_t m = 0, a = (uint32_t)w5_adj(pos - q);
+            while (m < 4000 && pos + m < tn && t[q + m] == t[pos + m]) ++m;
+            if (m >= 3 + a && m - a > best) { best = m - a; bd = pos - q; }
+        }
+        if (best >= 3) { w5_match(&w, best + w5_adj(bd), bd); pos += best + w5_adj(bd); ++nm; }
+        else w5_lit(&w, t[pos++]);
+    }
+    w5_flush(&w, 1, 1);
+    CHECK(w.on == tn && memcmp(w.win, t, tn) == 0);
+    unsigned char *d = malloc(tn), *r1 = NULL, *r2 = NULL;
+    size_t n1 = 0, n2 = 0;
+    char err[256];
+    CHECK(r5lz_decode(w.b.p, w.b.n, d, tn, 1, &r1, &n1, err, sizeof err) == 0);
+    memset(d, 0, tn);
+    CHECK(r5lz_decode(w.b.p, w.b.n, d, tn, 2, &r2, &n2, err, sizeof err) == 0 && memcmp(d, t, tn) == 0);
+    if (r1 && r2) {
+        fprintf(stderr, "  %zu longest-nearest matches: R5LZ/1 %zu, R5LZ/2 %zu bytes (stream %zu; CRC-32 %08x, %08x)\n", nm, n1, n2, w.b.n,
+                (unsigned)crc32(0, r1, (uInt)n1), (unsigned)crc32(0, r2, (uInt)n2));
+        CHECK(n2 * 3 < n1);
+        CHECK(crc32(0, r1, (uInt)n1) == 0xe810ac43u && crc32(0, r2, (uInt)n2) == 0x67edd5c8u);   /* (decision 33: these exact records) */
+    }
+    free(r1); free(r2); free(d); free(t); w5_free(&w);
+    /* a match shorter than the longest at its place, 256 back (the farthest the nearest-place rule looks byte by byte):
+     * its distance made again, the record pinned */
+    {
+        w5 v;
+        memset(&v, 0, sizeof v);
+        w5_tables(&v);
+        unsigned char *rb = bytes(700, 41);
+        for (int i = 0; i < 700; ++i) w5_lit(&v, rb[i]);
+        w5_match(&v, 3, 256);
+        w5_lit(&v, v.win[v.on - 256]);   /* (the place 256 back goes on: a longer match is there) */
+        for (int i = 0; i < 60; ++i) w5_lit(&v, rb[i * 7 % 700] ^ 0x5a);
+        w5_flush(&v, 1, 1);
+        unsigned char *dd = malloc(v.on), *rr = NULL, *oo = malloc(v.b.n);
+        size_t rn = 0;
+        CHECK(r5lz_decode(v.b.p, v.b.n, dd, v.on, 2, &rr, &rn, err, sizeof err) == 0 && memcmp(dd, v.win, v.on) == 0);
+        if (rr) {
+            CHECK(r5lz_build(rr, rn, dd, v.on, oo, v.b.n, err, sizeof err) == 0 && memcmp(oo, v.b.p, v.b.n) == 0);
+            fprintf(stderr, "  a match 256 back, not the longest: R5LZ/2 record %zu bytes (CRC-32 %08x)\n", rn, (unsigned)crc32(0, rr, (uInt)rn));
+            CHECK(crc32(0, rr, (uInt)rn) == 0xd1c3a37eu);   /* (decision 33: this exact record) */
+        }
+        free(rb); free(dd); free(rr); free(oo); w5_free(&v);
+    }
+    /* a match whose nearest place of its length is the 64th down its chain (63 places of the same 3 bytes nearer): its
+     * distance made again (the depth the nearest-place rule walks), the record pinned */
+    {
+        w5 v;
+        memset(&v, 0, sizeof v);
+        w5_tables(&v);
+        uint32_t y = 77;
+#define RLIT() do { y = y * 1103515245u + 12345u; w5_lit(&v, (unsigned char)('a' + (y >> 16) % 20)); } while (0)
+        for (int i = 0; i < 50; ++i) RLIT();
+        size_t src = v.on;
+        const char *ph = "XYZabcdefgh";
+        for (const char *q = ph; *q; ++q) w5_lit(&v, (unsigned char)*q);
+        for (int k = 0; k < 63; ++k) {
+            for (int i = 0; i < 10; ++i) RLIT();
+            w5_lit(&v, 'X'); w5_lit(&v, 'Y'); w5_lit(&v, 'Z'); w5_lit(&v, 'Q');
+        }
+        for (int i = 0; i < 300; ++i) RLIT();
+        w5_match(&v, 7, v.on - src);   /* "XYZabcd": 6 as the symbol counts it */
+        w5_lit(&v, '#');
+        for (int i = 0; i < 20; ++i) RLIT();
+#undef RLIT
+        w5_flush(&v, 1, 1);
+        unsigned char *dd = malloc(v.on), *rr = NULL, *oo = malloc(v.b.n);
+        size_t rn = 0;
+        CHECK(r5lz_decode(v.b.p, v.b.n, dd, v.on, 2, &rr, &rn, err, sizeof err) == 0 && memcmp(dd, v.win, v.on) == 0);
+        if (rr) {
+            CHECK(r5lz_build(rr, rn, dd, v.on, oo, v.b.n, err, sizeof err) == 0 && memcmp(oo, v.b.p, v.b.n) == 0);
+            fprintf(stderr, "  a match 64 places down its chain: R5LZ/2 record %zu bytes (CRC-32 %08x)\n", rn, (unsigned)crc32(0, rr, (uInt)rn));
+            CHECK(crc32(0, rr, (uInt)rn) == 0x78a79b37u);   /* (decision 33: this exact record) */
+        }
+        free(dd); free(rr); free(oo); w5_free(&v);
+    }
+}
 int main(int argc, char **argv)
 {
     int v = 1, ai = 1;
@@ -877,8 +1263,9 @@ int main(int argc, char **argv)
     P3 = vg_plugin_find("RAR", 3);
     P4 = vg_plugin_find("RAR", 4);
     P5 = vg_plugin_find("RAR", 5);
-    CHECK(P1 != NULL && P2 != NULL && P3 != NULL && P4 != NULL && P5 != NULL);
-    if (!P1 || !P2 || !P3 || !P4 || !P5) return PTEST_DONE();
+    P6 = vg_plugin_find("RAR", 6);
+    CHECK(P1 != NULL && P2 != NULL && P3 != NULL && P4 != NULL && P5 != NULL && P6 != NULL);
+    if (!P1 || !P2 || !P3 || !P4 || !P5 || !P6) return PTEST_DONE();
     if (ai < argc) {
         const vg_plugin *Q = vg_plugin_find("RAR", (uint32_t)v);
         CHECK(Q != NULL);
@@ -894,8 +1281,8 @@ int main(int argc, char **argv)
         case_refused();
     }
     case_filters();
-    for (int v = 2; v <= 5; ++v) {   /* versions 3-5 decode as version 2; 3 and 5 keep R3LZ/2, 4 and 5 more kinds */
-        P = v == 2 ? P2 : v == 3 ? P3 : v == 4 ? P4 : P5;
+    for (int v = 2; v <= 6; ++v) {   /* versions 3-6 decode as version 2; 3, 5 and 6 keep R3LZ/2, 4 to 6 more kinds */
+        P = v == 2 ? P2 : v == 3 ? P3 : v == 4 ? P4 : v == 5 ? P5 : P6;
         fprintf(stderr, "version %d\n", v);
         case_v2_lz();
         case_v2_solid();
@@ -914,5 +1301,9 @@ int main(int argc, char **argv)
     fprintf(stderr, "versions 2-5, a recovery record\n");
     case_rr4();
     case_rr5();
+    fprintf(stderr, "version 6, RAR 5.0 compression\n");
+    case_r5_codec();
+    case_r5_archives();
+    case_r5_predicted();
     return PTEST_DONE();
 }

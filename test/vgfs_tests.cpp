@@ -15696,6 +15696,59 @@ TEST(arc_rar_through_the_host) {
 }
 
 // ==========================================================================
+// arc-rar-c: RAR version 6 through the host (its own test: test_rar.c): a RAR5 archive whose file is compressed by
+// RAR 5.0's own method (one block: tables, A as literals, then 400 bytes again from 3000 back) is decoded through the
+// host and made again bit for bit by CodedSource; version 5 refuses it.
+// ==========================================================================
+TEST(arc_rar_c_rar5_compression_through_the_host) {
+    auto U32 = [](std::vector<uint8_t> &B, uint32_t V) { for (int I = 0; I < 4; ++I) B.push_back(uint8_t(V >> (8 * I))); };
+    auto Vint = [](std::vector<uint8_t> &B, uint64_t V) { while (V >= 0x80) { B.push_back(uint8_t(V | 0x80)); V >>= 7; } B.push_back(uint8_t(V)); };
+    const auto A = AcText(3000, 81);
+    std::vector<uint8_t> Blk, Out;
+    uint64_t Acc = 0; unsigned Na = 0;
+    auto Bits = [&](uint32_t V, unsigned N) { for (unsigned I = N; I-- > 0;) { Acc = Acc << 1 | ((V >> I) & 1); if (++Na == 8) { Blk.push_back(uint8_t(Acc)); Na = 0; Acc = 0; } } };
+    // the tables: bit length symbols 4, 6 and 9 of 2 bits (codes 0, 1, 2); main symbols 9 bits, distance slots 6, low
+    // distances 4, repeat length slots 6: each symbol's code is its number
+    for (int I = 0; I < 20; ++I) Bits(I == 4 || I == 6 || I == 9 ? 2 : 0, 4);
+    for (int I = 0; I < 430; ++I) Bits(I < 306 ? 2 : I < 370 ? 1 : I < 386 ? 0 : 1, 2);
+    for (uint8_t C : A) { Bits(C, 9); Out.push_back(C); }
+    // 400 bytes from 3000 back: 399 as the symbol counts it (one more beyond 256 back): slot 30, 6 bits of 13; distance
+    // 3000: slot 22, 6 high bits of 59, low 7
+    Bits(262 + 30, 9); Bits(13, 6); Bits(22, 6); Bits(59, 6); Bits(7, 4);
+    for (int I = 0; I < 400; ++I) Out.push_back(Out[Out.size() - 3000]);
+    const unsigned Used = Na ? Na : 8;
+    if (Na) { Blk.push_back(uint8_t(Acc << (8 - Na))); Na = 0; }
+    std::vector<uint8_t> S;
+    const uint32_t Sz = uint32_t(Blk.size());
+    const unsigned Fl = (Used - 1) | (1u << 3) | 0x40 | 0x80;   // two size bytes, the last block, tables
+    S.push_back(uint8_t(Fl)); S.push_back(uint8_t(0x5a ^ Fl ^ (Sz & 255) ^ (Sz >> 8))); S.push_back(uint8_t(Sz)); S.push_back(uint8_t(Sz >> 8));
+    S.insert(S.end(), Blk.begin(), Blk.end());
+    std::vector<uint8_t> F = { 'R', 'a', 'r', '!', 0x1A, 0x07, 0x01, 0x00 };
+    auto Block = [&](const std::vector<uint8_t> &H, const std::vector<uint8_t> &D) {
+        std::vector<uint8_t> X; Vint(X, H.size()); X.insert(X.end(), H.begin(), H.end());
+        U32(F, uint32_t(crc32(0, X.data(), uInt(X.size())))); F.insert(F.end(), X.begin(), X.end()); F.insert(F.end(), D.begin(), D.end());
+    };
+    Block({ 1, 0, 0 }, {});
+    {
+        const std::string Name = "dir/packed.txt";
+        std::vector<uint8_t> H; Vint(H, 2); Vint(H, 2); Vint(H, S.size()); Vint(H, 4); Vint(H, Out.size()); Vint(H, 0x20);
+        U32(H, uint32_t(crc32(0, Out.data(), uInt(Out.size())))); Vint(H, 5u << 7); Vint(H, 0); Vint(H, Name.size()); AcStr(H, Name);
+        Block(H, S);
+    }
+    Block({ 5, 0, 0 }, {});
+    NxCoded X = NxRound("RAR", 6, F);
+    CHECK(X.Ok && AcAt(X.Ms, "dir/packed.txt", X.C, Out));
+    const vg_plugin *P5 = plugins::Find("RAR", 5);   // version 5 reads no RAR 5.0 compression
+    CHECK(P5 != nullptr);
+    if (P5) {
+        PcW Cw, Rw; vg_writer CW{ &Cw, PcW::Put }, RW{ &Rw, PcW::Put };
+        vg_reader Rd = PcReader(F);
+        char E[256] = "";
+        CHECK(P5->decode(&Rd, &CW, &RW, E, sizeof E) == VG_ERR);
+    }
+}
+
+// ==========================================================================
 // The arc-installers5 plugin through the host (its own test: test_fead.c): a FEAD package (a PE, a NOS archive under its
 // byte transform, a trailer) is decoded through the host and made again bit for bit by CodedSource; payload.7z is the
 // standard 7z file.

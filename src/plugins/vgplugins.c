@@ -438,6 +438,9 @@ extern const vg_plugin vg_plugin_lhsad2;
 extern const vg_plugin vg_plugin_il2cppres;
 extern const vg_plugin vg_plugin_bof4lz;
 /* (end arc-quick6) */
+/* arc-rar-c */
+extern const vg_plugin vg_plugin_rar6;
+/* (end arc-rar-c) */
 /* (end archives-1221) */
 const vg_plugin *const vg_plugins[] = {
     &vg_plugin_afs,
@@ -869,6 +872,9 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_il2cppres,
     &vg_plugin_bof4lz,
     /* (end arc-quick6) */
+    /* arc-rar-c */
+    &vg_plugin_rar6,
+    /* (end arc-rar-c) */
     /* (end archives-1221) */
     NULL
 };
