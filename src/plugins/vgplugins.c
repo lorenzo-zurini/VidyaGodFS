@@ -212,6 +212,9 @@ extern const vg_plugin vg_plugin_bof4snd;
 extern const vg_plugin vg_plugin_acbao;
 extern const vg_plugin vg_plugin_t3csc;
 extern const vg_plugin vg_plugin_cocxbd;
+extern const vg_plugin vg_plugin_bfsar;
+extern const vg_plugin vg_plugin_bfgrp;
+extern const vg_plugin vg_plugin_bfwar;
 /* (end arc-small2) */
 /* (end archives-1221) */
 const vg_plugin *const vg_plugins[] = {
@@ -418,6 +421,9 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_acbao,
     &vg_plugin_t3csc,
     &vg_plugin_cocxbd,
+    &vg_plugin_bfsar,
+    &vg_plugin_bfgrp,
+    &vg_plugin_bfwar,
     /* (end arc-small2) */
     /* (end archives-1221) */
     NULL

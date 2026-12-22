@@ -75,6 +75,26 @@
  *   record, the level's own data (geometry and the rest) to the end, kept in the container. Members "<index, 3
  *   digits>.dds". Recognised: a first record at 0.
  *
+ * BFSAR, BFGRP, BFWAR: Nintendo's NW4F sound files (Wii U and Switch), little- or big-endian by their byte order mark.
+ *   Every one is a header (the magic, FF FE or FE FF, the header's size, a version, the file's size, the block count, then
+ *   per block a 16-bit type, 2 bytes, its 32-bit offset and size) and blocks; a reference is a 16-bit type, 2 bytes and a
+ *   32-bit offset from a base the block defines.
+ *   BFSAR ("FSAR", a sound archive): the INFO block (type 2001) starts with 8 references (from its body, after its 8-byte
+ *     head), the one of type 2106 to the file table: a count, then per file a reference (from the table) to its info,
+ *     itself a reference (2 bytes 220C: inside the archive) to its location: a reference whose offset is from the FILE
+ *     block's body (type 2002) and a 32-bit size; offset -1 is a file not in the archive (inside a group, or outside).
+ *     Members "<file index, 4 digits>.<kind>" (bfseq, bfbnk, bfwar, bfwsd, bfgrp, bfstm, bfwav by its magic, else bin).
+ *     A file that is itself an NW4F file and states a size larger than the table's (one of Switch's controller.bfsar
+ *     groups is listed 4 bytes short of its own size, its last block's end) is the size it states, when that stays inside
+ *     the FILE block (BFGRP's files likewise).
+ *   BFGRP ("FGRP", a group): its INFO block (7800): a count, then per file a reference (from the table) to the file's
+ *     id (32-bit), a reference from the FILE block's body (7801) and a size (offset -1: not embedded). Members "<file
+ *     id, 4 digits>.<kind>".
+ *   BFWAR ("FWAR", a wave archive): its INFO block (6800): a count, then per wave a reference from the FILE block's body
+ *     (6801) and a size. Members "<index, 4 digits>.bfwav".
+ *   Recognised: the magic, a byte order mark, the file's size, every block inside the file and every listed file inside
+ *   its FILE block.
+ *
  * Hostile input: every count, offset and size is checked against the file before anything is read past it; at most
  * VG_MAX_MEMBERS files, names of at most 4096 bytes, tables and trees of at most 64 MiB.
  */
@@ -724,3 +744,141 @@ static int cocxbd_walk(const vg_reader *c, ents *l)
 
 LISTED(cocxbd, "COCXBD", "cocxbd", "a Call of Cthulhu .pc.xbd (texture records with whole DDS files from 0, then the level data)", cocxbd_walk,
        "Call of Cthulhu: Dark Corners of the Earth PC level resources (.pc.xbd): its DDS textures; the level data stays")
+
+/* ---- BFSAR, BFGRP, BFWAR ------------------------------------------------------------------------------------------ */
+
+typedef struct nw { const vg_reader *c; int be; uint64_t at[16], n[16]; unsigned type[16], nb; } nw;
+
+static uint32_t nw32(const nw *f, const unsigned char *p) { return f->be ? be32(p) : le32(p); }
+static unsigned nw16(const nw *f, const unsigned char *p) { return f->be ? be16(p) : (unsigned)(p[0] | p[1] << 8); }
+
+static int nw_head(nw *f, const vg_reader *c, const char *magic)
+{
+    unsigned char h[20 + 12 * 16];
+    memset(f, 0, sizeof *f);
+    f->c = c;
+    if (c->size < 20 || c->read(c->ctx, 0, h, 20) != VG_OK || memcmp(h, magic, 4) != 0) return 0;
+    if (h[4] == 0xFE && h[5] == 0xFF) f->be = 1;
+    else if (!(h[4] == 0xFF && h[5] == 0xFE)) return 0;
+    f->nb = nw16(f, h + 16);
+    if (nw32(f, h + 12) != c->size || f->nb == 0 || f->nb > 16 || c->size < 20 + 12 * (uint64_t)f->nb ||
+        c->read(c->ctx, 20, h + 20, 12 * f->nb) != VG_OK) return 0;
+    for (unsigned i = 0; i < f->nb; ++i) {
+        const unsigned char *b = h + 20 + 12 * i;
+        f->type[i] = nw16(f, b);
+        f->at[i] = nw32(f, b + 4);
+        f->n[i] = nw32(f, b + 8);
+        if (f->at[i] > c->size || f->n[i] > c->size - f->at[i] || f->n[i] < 8) return 0;
+    }
+    return 1;
+}
+
+/* the block of a type: its index, or -1 */
+static int nw_block(const nw *f, unsigned type)
+{
+    for (unsigned i = 0; i < f->nb; ++i) if (f->type[i] == type) return (int)i;
+    return -1;
+}
+
+/* reads n bytes at `at` inside block b (relative to the block's start): 0 when they are not all inside it */
+static int nw_read(const nw *f, int b, uint64_t at, unsigned char *p, size_t n)
+{
+    return b >= 0 && at <= f->n[b] && n <= f->n[b] - at && f->c->read(f->c->ctx, f->at[b] + at, p, n) == VG_OK;
+}
+
+static const char *nw_kind(const vg_reader *c, uint64_t at, uint64_t n)
+{
+    static const char *const mag[][2] = { { "FSEQ", "bfseq" }, { "FBNK", "bfbnk" }, { "FWAR", "bfwar" }, { "FWSD", "bfwsd" },
+                                          { "FGRP", "bfgrp" }, { "FSTM", "bfstm" }, { "FWAV", "bfwav" }, { "FSAR", "bfsar" } };
+    unsigned char m[4];
+    if (n < 4 || c->read(c->ctx, at, m, 4) != VG_OK) return "bin";
+    for (size_t i = 0; i < sizeof mag / sizeof mag[0]; ++i) if (memcmp(m, mag[i][0], 4) == 0) return mag[i][1];
+    return "bin";
+}
+
+/* a file at offset `off` (from the FILE block's body) of n bytes: adds it as a member named <num>.<kind>; 0: not inside */
+static int nw_file(const nw *f, int fb, uint32_t off, uint32_t n, unsigned long num, ents *l)
+{
+    if (fb < 0 || f->n[fb] < 8 || (uint64_t)off > f->n[fb] - 8 || (uint64_t)n > f->n[fb] - 8 - off) return 0;
+    uint64_t at = f->at[fb] + 8 + off, room = f->n[fb] - 8 - off;
+    unsigned char h[16];
+    if (n >= 16 && f->c->read(f->c->ctx, at, h, 16) == VG_OK && h[0] == 'F' && ((h[4] == 0xFF && h[5] == 0xFE) || (h[4] == 0xFE && h[5] == 0xFF))) {
+        /* an NW4F file whose own size is larger than the table says (Switch's controller.bfsar states its first group 4
+           bytes short): the member is the whole file, as its header states, when that is inside the FILE block */
+        uint64_t own = h[4] == 0xFE ? be32(h + 12) : le32(h + 12);
+        if (own > n && own <= room) n = (uint32_t)own;
+    }
+    char nm[32];
+    int k = snprintf(nm, sizeof nm, "%04lu.%s", num, nw_kind(f->c, at, n));
+    return ents_add(l, nm, (size_t)k, at, n) == 0;
+}
+
+static int bfsar_walk(const vg_reader *c, ents *l)
+{
+    nw f;
+    if (!nw_head(&f, c, "FSAR")) return 0;
+    int ib = nw_block(&f, 0x2001), fb = nw_block(&f, 0x2002);
+    unsigned char r[8 * 8];
+    if (ib < 0 || fb < 0 || !nw_read(&f, ib, 8, r, sizeof r)) return 0;
+    int64_t tab = -1;
+    for (int k = 0; k < 8; ++k) if (nw16(&f, r + 8 * k) == 0x2106) tab = 8 + (int64_t)nw32(&f, r + 8 * k + 4);
+    unsigned char h[12];
+    if (tab < 0 || !nw_read(&f, ib, (uint64_t)tab, h, 4)) return 0;
+    uint32_t n = nw32(&f, h);
+    if (n > VG_MAX_MEMBERS || (uint64_t)n * 8 > f.n[ib]) return 0;
+    for (uint32_t i = 0; i < n; ++i) {
+        if (!nw_read(&f, ib, (uint64_t)tab + 4 + 8 * (uint64_t)i, h, 8)) return 0;
+        uint64_t e = (uint64_t)tab + nw32(&f, h + 4);
+        if (!nw_read(&f, ib, e, h, 8)) return 0;
+        if (nw16(&f, h) != 0x220C) continue;            /* (a file outside the archive) */
+        uint64_t loc = e + nw32(&f, h + 4);
+        if (!nw_read(&f, ib, loc, h, 12)) return 0;
+        uint32_t off = nw32(&f, h + 4), sz = nw32(&f, h + 8);
+        if (off == 0xFFFFFFFFu || sz == 0xFFFFFFFFu) continue;   /* (in a group, not in the archive's FILE block) */
+        if (!nw_file(&f, fb, off, sz, i, l)) return 0;
+    }
+    return 1;
+}
+
+static int bfgrp_walk(const vg_reader *c, ents *l)
+{
+    nw f;
+    if (!nw_head(&f, c, "FGRP")) return 0;
+    int ib = nw_block(&f, 0x7800), fb = nw_block(&f, 0x7801);
+    unsigned char h[16];
+    if (ib < 0 || fb < 0 || !nw_read(&f, ib, 8, h, 4)) return 0;
+    uint32_t n = nw32(&f, h);
+    if (n > VG_MAX_MEMBERS || (uint64_t)n * 8 > f.n[ib]) return 0;
+    for (uint32_t i = 0; i < n; ++i) {
+        if (!nw_read(&f, ib, 12 + 8 * (uint64_t)i, h, 8)) return 0;
+        uint64_t e = 8 + (uint64_t)nw32(&f, h + 4);
+        if (!nw_read(&f, ib, e, h, 16)) return 0;
+        uint32_t id = nw32(&f, h), off = nw32(&f, h + 8), sz = nw32(&f, h + 12);
+        if (off == 0xFFFFFFFFu || sz == 0xFFFFFFFFu) continue;   /* (not embedded) */
+        if (!nw_file(&f, fb, off, sz, id & 0xFFFFFFu, l)) return 0;
+    }
+    return 1;
+}
+
+static int bfwar_walk(const vg_reader *c, ents *l)
+{
+    nw f;
+    if (!nw_head(&f, c, "FWAR")) return 0;
+    int ib = nw_block(&f, 0x6800), fb = nw_block(&f, 0x6801);
+    unsigned char h[12];
+    if (ib < 0 || fb < 0 || !nw_read(&f, ib, 8, h, 4)) return 0;
+    uint32_t n = nw32(&f, h);
+    if (n > VG_MAX_MEMBERS || (uint64_t)n * 12 > f.n[ib]) return 0;
+    for (uint32_t i = 0; i < n; ++i) {
+        if (!nw_read(&f, ib, 12 + 12 * (uint64_t)i, h, 12)) return 0;
+        if (!nw_file(&f, fb, nw32(&f, h + 4), nw32(&f, h + 8), i, l)) return 0;
+    }
+    return 1;
+}
+
+LISTED(bfsar, "BFSAR", "bfsar", "a Nintendo sound archive (\"FSAR\": STRG, INFO and FILE blocks)", bfsar_walk,
+       "Nintendo NW4F sound archive (.bfsar, Wii U and Switch): the files its INFO block places in its FILE block")
+LISTED(bfgrp, "BFGRP", "bfgrp", "a Nintendo sound group (\"FGRP\": INFO and FILE blocks)", bfgrp_walk,
+       "Nintendo NW4F sound group (.bfgrp, inside a .bfsar): its embedded files by id")
+LISTED(bfwar, "BFWAR", "bfwar", "a Nintendo wave archive (\"FWAR\": INFO and FILE blocks)", bfwar_walk,
+       "Nintendo NW4F wave archive (.bfwar): its .bfwav waves")

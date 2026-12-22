@@ -1,4 +1,5 @@
-/* test_smallarc2.c - the arc-small2 listed-only plugins of src/plugins/smallarc.c: BOF4SND, ACBAO, T3CSC and COCXBD. Synthetic files of each:
+/* test_smallarc2.c - the arc-small2 listed-only plugins of src/plugins/smallarc.c: BOF4SND, ACBAO, T3CSC, COCXBD, BFSAR, BFGRP and BFWAR
+ * (little- and big-endian). Synthetic files of each:
  * members at their ranges (names, sizes, bytes), an empty slot, and what each must refuse (a sound not where the one
  * before it ends, a sound that is not RIFF WAVE, bytes after the last sound, damage anywhere: list refuses or lists
  * ranges inside the file, never crashes). Then real files given on the command line, each to the plugin that recognises
@@ -332,6 +333,119 @@ static void case_cocxbd(void)
     free(k.p);
 }
 
+/* ---- BFSAR, BFGRP, BFWAR ------------------------------------------------------------------------------------------ */
+
+static int BE;   /* the NW4F files being built: big-endian */
+static void n16(ptest_buf *b, unsigned v) { if (BE) { w8(b, v >> 8 & 0xFF); w8(b, v & 0xFF); } else w16(b, v); }
+static void n32(ptest_buf *b, uint32_t v) { if (BE) { n16(b, v >> 16); n16(b, v & 0xFFFF); } else w32(b, v); }
+static void n32at(ptest_buf *b, size_t at, uint32_t v) { for (int i = 0; i < 4; ++i) b->p[at + (size_t)i] = (unsigned char)(BE ? v >> (24 - 8 * i) : v >> (8 * i)); }
+static void pad32(ptest_buf *b) { while (b->n % 32) w8(b, 0); }
+
+/* an NW4F file: magic, the INFO block's body and the FILE block's body (types it and ft) */
+static void nwfile(ptest_buf *out, const char *magic, unsigned it, const ptest_buf *info, unsigned ft, const ptest_buf *file)
+{
+    const size_t hs = 64, ia = hs, in = 8 + info->n, fa = ia + ((in + 31) / 32) * 32, fn = 8 + file->n;
+    ptest_buf b = { 0 };
+    wbytes(&b, magic, 4); n16(&b, 0xFEFF); n16(&b, (unsigned)hs); n32(&b, 0x00010000u); n32(&b, (uint32_t)(fa + fn)); n16(&b, 2); n16(&b, 0);
+    n16(&b, it); n16(&b, 0); n32(&b, (uint32_t)ia); n32(&b, (uint32_t)in);
+    n16(&b, ft); n16(&b, 0); n32(&b, (uint32_t)fa); n32(&b, (uint32_t)fn);
+    while (b.n < hs) w8(&b, 0);
+    wbytes(&b, "INFO", 4); n32(&b, (uint32_t)in); wbytes(&b, info->p, info->n);
+    while (b.n < fa) w8(&b, 0);
+    wbytes(&b, "FILE", 4); n32(&b, (uint32_t)fn); wbytes(&b, file->p, file->n);
+    wbytes(out, b.p, b.n);
+    free(b.p);
+}
+
+static void fwav(ptest_buf *b, size_t n, size_t seed) { wbytes(b, "FWAV", 4); wbytes(b, D + seed, n - 4); }
+
+/* a wave archive of two waves */
+static void fwar(ptest_buf *out, size_t *w0, size_t *w1)
+{
+    ptest_buf info = { 0 }, file = { 0 };
+    pad32(&file); size_t a0 = file.n; fwav(&file, 700, 1);
+    pad32(&file); size_t a1 = file.n; fwav(&file, 333, 2);
+    n32(&info, 2); n16(&info, 0x1F00); n16(&info, 0); n32(&info, (uint32_t)a0); n32(&info, 700);
+    n16(&info, 0x1F00); n16(&info, 0); n32(&info, (uint32_t)a1); n32(&info, 333);
+    size_t at = out->n;
+    nwfile(out, "FWAR", 0x6800, &info, 0x6801, &file);
+    size_t fa = g32(out->p + at + 20 + 12 + 4);
+    if (BE) fa = (size_t)out->p[at + 36] << 24 | (size_t)out->p[at + 37] << 16 | (size_t)out->p[at + 38] << 8 | out->p[at + 39];
+    *w0 = at + fa + 8 + a0; *w1 = at + fa + 8 + a1;
+    free(info.p); free(file.p);
+}
+
+static void case_nw4f(void)
+{
+    for (BE = 0; BE < 2; ++BE) {
+        /* BFWAR */
+        P = vg_plugin_find("BFWAR", 1);
+        CHECK(P && !P->decode && P->nsides == 0);
+        ptest_buf w = { 0 };
+        size_t w0, w1;
+        fwar(&w, &w0, &w1);
+        listed("bfwar", &w, 2);
+        at_range(&w, "0000.bfwav", w.p + w0, 700);
+        at_range(&w, "0001.bfwav", w.p + w1, 333);
+        damage("bfwar", &w, 200);
+        n32at(&w, 12, (uint32_t)w.n + 1);            /* (the size not the file's) */
+        CHECK(refused(&w));
+        n32at(&w, 12, (uint32_t)w.n);
+        n32at(&w, 64 + 8 + 4 + 8, 100000);           /* (the second wave past its FILE block) */
+        CHECK(refused(&w));
+        free(w.p);
+        /* BFGRP: a wave archive (id 7), a sequence (id 0), a file not embedded (id 3) */
+        P = vg_plugin_find("BFGRP", 1);
+        CHECK(P && !P->decode);
+        ptest_buf ginfo = { 0 }, gfile = { 0 };
+        pad32(&gfile); size_t ga = gfile.n; fwar(&gfile, &w0, &w1);
+        pad32(&gfile); size_t gs = gfile.n; wbytes(&gfile, "FSEQ", 4); wbytes(&gfile, D + 40, 188);
+        n32(&ginfo, 3); for (int k = 0; k < 3; ++k) { n16(&ginfo, 0x7900); n16(&ginfo, 0); n32(&ginfo, (uint32_t)(4 + 24 + 16 * k)); }
+        n32(&ginfo, 7); n16(&ginfo, 0x1F00); n16(&ginfo, 0); n32(&ginfo, (uint32_t)ga); n32(&ginfo, (uint32_t)(gs - ga - (gs - ga) % 1));
+        n32(&ginfo, 0); n16(&ginfo, 0x1F00); n16(&ginfo, 0); n32(&ginfo, (uint32_t)gs); n32(&ginfo, 192);
+        n32(&ginfo, 3); n16(&ginfo, 0); n16(&ginfo, 0); n32(&ginfo, 0xFFFFFFFFu); n32(&ginfo, 0xFFFFFFFFu);
+        ptest_buf g = { 0 };
+        nwfile(&g, "FGRP", 0x7800, &ginfo, 0x7801, &gfile);
+        listed("bfgrp", &g, 2);
+        const size_t gf = 64 + ((8 + ginfo.n + 31) / 32) * 32 + 8;
+        at_range(&g, "0000.bfseq", g.p + gf + gs, 192);
+        at_range(&g, "0007.bfwar", g.p + gf + ga, gs - ga);
+        damage("bfgrp", &g, 200);
+        /* BFSAR: the group, the sequence again, a file in the group only, a file outside the archive */
+        P = vg_plugin_find("BFSAR", 1);
+        CHECK(P && !P->decode);
+        ptest_buf sinfo = { 0 }, sfile = { 0 };
+        pad32(&sfile); size_t sg = sfile.n; wbytes(&sfile, g.p, g.n);
+        pad32(&sfile); size_t ss = sfile.n; wbytes(&sfile, "FSEQ", 4); wbytes(&sfile, D + 40, 188);
+        const size_t tab = 64;   /* (the file table, from the INFO body) */
+        for (int k = 0; k < 8; ++k) { n16(&sinfo, k == 6 ? 0x2106 : 0x2100 + (unsigned)k); n16(&sinfo, 0); n32(&sinfo, k == 6 ? (uint32_t)tab : 0); }
+        n32(&sinfo, 4);
+        for (int k = 0; k < 4; ++k) { n16(&sinfo, 0x220A); n16(&sinfo, 0); n32(&sinfo, (uint32_t)(4 + 32 + 24 * k)); }
+        /* entry: a reference to its location (8 bytes on), then the location: a reference and a size */
+        const uint32_t loc[4][3] = { { 0x220C, (uint32_t)ss, 192 }, { 0x220C, 0xFFFFFFFFu, 0xFFFFFFFFu }, { 0x220D, 0, 0 }, { 0x220C, (uint32_t)sg, (uint32_t)g.n } };
+        for (int k = 0; k < 4; ++k) { n16(&sinfo, loc[k][0]); n16(&sinfo, 0); n32(&sinfo, 8); n16(&sinfo, 0x1F00); n16(&sinfo, 0); n32(&sinfo, loc[k][1]); n32(&sinfo, loc[k][2]); w32(&sinfo, 0); }
+        ptest_buf a = { 0 };
+        nwfile(&a, "FSAR", 0x2001, &sinfo, 0x2002, &sfile);
+        listed("bfsar", &a, 2);
+        const size_t sf = 64 + ((8 + sinfo.n + 31) / 32) * 32 + 8;
+        at_range(&a, "0000.bfseq", a.p + sf + ss, 192);
+        at_range(&a, "0003.bfgrp", g.p, g.n);
+        damage("bfsar", &a, 300);
+        /* the table stating the group 4 bytes short: the member is the group as its header states */
+        n32at(&a, 64 + 8 + tab + 4 + 32 + 24 * 3 + 8 + 8, (uint32_t)g.n - 4);
+        at_range(&a, "0003.bfgrp", g.p, g.n);
+        n32at(&a, 64 + 8 + tab + 4 + 32 + 24 * 3 + 8 + 8, (uint32_t)g.n);
+        n32at(&a, 64 + 8 + 8 * 6 + 4, 99999);        /* (the file table past the INFO block) */
+        CHECK(refused(&a));
+        n32at(&a, 64 + 8 + 8 * 6 + 4, (uint32_t)tab);
+        listed("bfsar restored", &a, 2);
+        a.p[4] = 0x12;                               /* (no byte order mark) */
+        CHECK(refused(&a));
+        free(a.p); free(sinfo.p); free(sfile.p); free(g.p); free(ginfo.p); free(gfile.p);
+    }
+    BE = 0;
+}
+
 /* ---- real files: read through a FILE, never whole ------------------------------------------------------------------ */
 
 typedef struct fsrc { FILE *f; } fsrc;
@@ -357,7 +471,8 @@ int main(int argc, char **argv)
     fprintf(stderr, "ACBAO\n"); case_acbao();
     fprintf(stderr, "T3CSC\n"); case_t3csc();
     fprintf(stderr, "COCXBD\n"); case_cocxbd();
-    static const char *const names[] = { "BOF4SND", "ACBAO", "T3CSC", "COCXBD" };
+    fprintf(stderr, "BFSAR, BFGRP, BFWAR\n"); case_nw4f();
+    static const char *const names[] = { "BOF4SND", "ACBAO", "T3CSC", "COCXBD", "BFSAR", "BFGRP", "BFWAR" };
     const size_t nn = sizeof names / sizeof names[0];
     for (int i = 1; i < argc; ++i) {
         fsrc fs = { fopen(argv[i], "rb") };
