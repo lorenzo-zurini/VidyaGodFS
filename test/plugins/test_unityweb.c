@@ -122,13 +122,14 @@ static void case_refusals(void)
     CHECK(ps_recognise(P, x, n) == 0);
     free(x);
     /* a stored bundle whose file table puts a file past the data */
-    unsigned char *r = make_bundle(1, 0, 0, 0, 0, &n, &d, &dn);
+    size_t rn, rdn;
+    unsigned char *rd, *r = make_bundle(1, 0, 0, 0, 0, &rn, &rd, &rdn);
     const size_t hr = (size_t)r[9 + 4 + 6 + 8 + 4 + 3] | (size_t)r[9 + 4 + 6 + 8 + 4 + 2] << 8;
     pbe(r + hr + 4 + 50 + 1 + 4, 0x7FFFFFF0u);
-    CHECK(ps_recognise(P, r, n) == 1);
-    CHECK(ps_list(P, r, n, &L, err) != VG_OK);
-    ps_hostile_container(P, a, n, 120, 200);
-    free(r); free(a); free(d);
+    CHECK(ps_recognise(P, r, rn) == 1);
+    CHECK(ps_list(P, r, rn, &L, err) != VG_OK);
+    ps_hostile_container(P, a, n, 120, 200);   /* (a's own size: the stored bundle above has its own) */
+    free(r); free(rd); free(a); free(d);
 }
 
 /* version 2: a stream that stops at its stated size, its coder's last bytes making symbols past it (made here until one
