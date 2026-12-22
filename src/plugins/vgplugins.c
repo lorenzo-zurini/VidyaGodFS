@@ -207,6 +207,10 @@ extern const vg_plugin vg_plugin_dcldir;
 extern const vg_plugin vg_plugin_is3z;
 extern const vg_plugin vg_plugin_is3ex;
 /* (end arc-installers) */
+/* arc-codecs2 */
+extern const vg_plugin vg_plugin_szdd;
+extern const vg_plugin vg_plugin_isboot;
+/* (end arc-codecs2) */
 /* (end archives-1221) */
 const vg_plugin *const vg_plugins[] = {
     &vg_plugin_afs,
@@ -407,6 +411,10 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_is3z,
     &vg_plugin_is3ex,
     /* (end arc-installers) */
+    /* arc-codecs2 */
+    &vg_plugin_szdd,
+    &vg_plugin_isboot,
+    /* (end arc-codecs2) */
     /* (end archives-1221) */
     NULL
 };
