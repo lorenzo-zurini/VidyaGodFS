@@ -72,6 +72,11 @@ typedef struct sr_plugin {
 /* Segment i's entry, content and record bytes (valid until the next fetch through src). VG_OK or VG_ERR. */
 int sr_fetch(sr_src *src, uint64_t i, const sr_seg **s, const unsigned char **content, const unsigned char **rec,
              char *err, size_t errlen);
+/* Bytes [at, at + n) of the CONTAINER, all of them before segment i's start, for the generator of segment i (a part
+ * computed over the bytes before it: a recovery record). Decode: read from the container sr_build_container gave (i must
+ * be the segment being checked); encode: the segments before i made again (coded ones into buffers of their own, so the
+ * segment being made is not disturbed; a generator they run may not itself call this). VG_OK or VG_ERR. */
+int sr_container(sr_src *src, uint64_t i, uint64_t at, void *buf, size_t n, char *err, size_t errlen);
 /* the number of segments src holds (an encoder: all of them; a decode: those put so far) */
 uint64_t sr_count(const sr_src *src);
 
@@ -82,6 +87,8 @@ typedef struct sr_build sr_build;
 sr_build *sr_build_new(const sr_plugin *P, vg_writer *content, vg_writer *record, const unsigned char *head,
                        size_t head_n, char *err, size_t errlen);
 void sr_build_free(sr_build *b);
+/* the container being decoded, for generators that read the bytes before their segment (sr_container) */
+void sr_build_container(sr_build *b, const vg_reader *c);
 /* the source a generator sees during decode: decode checks segments in order, so a generator runs on from its state and
  * never fetches (sr_fetch through it is refused) */
 sr_src *sr_build_src(sr_build *b);

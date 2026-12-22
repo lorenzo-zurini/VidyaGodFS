@@ -562,6 +562,57 @@ static void case_rar20_audio(void)
     free(b.p); free(out); free(w.b.p); free(w.out);
 }
 
+/* a RAR 3.x recovery record (made here by its rule: a CRC per 512-byte sector, parity sectors of XORs): versions 4 and
+ * 5 compute it, so their records are smaller than versions 2 and 3's by about its size */
+static void put_rr4(ptest_buf *b, unsigned rec)
+{
+    size_t prot = b->n, tot = (prot + 511) / 512;
+    unsigned char *d = calloc(tot * 512, 1), *par = calloc(rec * 512, 1);
+    memcpy(d, b->p, prot);
+    ptest_buf data = { 0 };
+    for (size_t i = 0; i < tot; ++i) {
+        uint32_t c = ~(uint32_t)crc32(0, d + 512 * i, 512);
+        b_u16(&data, c & 0xffff);
+        for (int k = 0; k < 512; ++k) par[512 * (i % rec) + k] ^= d[512 * i + k];
+    }
+    b_put(&data, par, rec * 512);
+    ptest_buf h = { 0 };
+    b_u32(&h, (uint32_t)data.n); b_u32(&h, (uint32_t)data.n); b_u8(&h, 2); b_u32(&h, 0); b_u32(&h, 0);
+    b_u8(&h, 29); b_u8(&h, 0x30); b_u16(&h, 2); b_u32(&h, 0); b_put(&h, "RR", 2);
+    b_put(&h, "Protect+", 8); b_u32(&h, rec); b_u32(&h, (uint32_t)tot); b_u32(&h, 0);
+    r4_block(b, 0x7A, 0xC000, h.p, h.n, data.p, data.n);
+    free(h.p); free(data.p); free(d); free(par);
+}
+
+static void case_rr4(void)
+{
+    r3w w = { 0 };
+    stream_mix(&w, 200000, 91, 1, 1);
+    ptest_buf b = { 0 };
+    r4_marker(&b); r4_main(&b, 0x40);
+    put_coded(&b, "packed.bin", &w, 0, 0);
+    size_t before = b.n;
+    put_rr4(&b, 37);
+    size_t rrn = b.n - before;
+    r4_end(&b, 0);
+    const char *paths[] = { "packed.bin" };
+    const unsigned char *want[] = { w.out };
+    size_t wn[] = { w.on };
+    ptest_buf rr[6];
+    char err[256];
+    for (int v = 2; v <= 5; ++v) {
+        P = v == 2 ? P2 : v == 3 ? P3 : v == 4 ? P4 : P5;
+        check_listing(v < 4 ? "RAR4 archive with a recovery record (kept)" : "RAR4 archive with a recovery record (computed)", b.p, b.n, 1, paths, want, wn);
+        ptest_buf c;
+        CHECK(ps_decode(P, b.p, b.n, &c, &rr[v], err) == VG_OK);
+        free(c.p);
+    }
+    fprintf(stderr, "  recovery record of %zu bytes: records %zu, %zu, %zu, %zu\n", rrn, rr[2].n, rr[3].n, rr[4].n, rr[5].n);
+    CHECK(rr[4].n + rrn - 200 < rr[2].n && rr[5].n + rrn - 200 < rr[3].n);
+    for (int v = 2; v <= 5; ++v) free(rr[v].p);
+    free(b.p); free(w.b.p); free(w.out);
+}
+
 static void case_v2_refused(void)
 {
     r3w w = { 0 };
@@ -699,5 +750,7 @@ int main(int argc, char **argv)
     P = P4;
     fprintf(stderr, "version 4, RAR 2.0 audio\n");
     case_rar20_audio();
+    fprintf(stderr, "versions 2-5, a recovery record\n");
+    case_rr4();
     return PTEST_DONE();
 }
