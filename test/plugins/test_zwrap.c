@@ -463,6 +463,74 @@ static void case_ziploc(void)
     free(h.p);
 }
 
+/* ---- RZIP (arc-small3) ---- */
+
+/* "#RZIPv\x01#", chunk size cs, total n, then the chunks (level per chunk; stored_last: the last chunk as stored blocks) */
+static ptest_buf make_rzip(const unsigned char *d, size_t n, uint32_t cs, int stored_last)
+{
+    ptest_buf a = { 0 };
+    wbytes(&a, "#RZIPv\x01#", 8); w32(&a, cs); w32(&a, (uint32_t)n); w32(&a, (uint32_t)((uint64_t)n >> 32));
+    for (size_t at = 0, k = 0; at < n; at += cs, ++k) {
+        const size_t m = n - at < cs ? n - at : cs;
+        ptest_buf z = { 0 };
+        if (stored_last && at + m >= n) stored_zlib(&z, d + at, m);
+        else deflate_to(&z, d + at, m, (int)(k % 3) * 4 + 1, 1);
+        w32(&a, (uint32_t)z.n); wbytes(&a, z.p, z.n);
+        free(z.p);
+    }
+    return a;
+}
+
+static void case_rzip(void)
+{
+    P = vg_plugin_find("RZIP", 1);
+    CHECK(P && !P->nsides && P->decode);
+    ptest_buf a = make_rzip(TEXT, 70000, 16384, 1);
+    ptest_mem m;
+    vg_reader rd = ptest_reader(&m, a.p, a.n);
+    CHECK(P->recognise(&rd));
+    listing l;
+    char err[256], stats[256] = "";
+    CHECK(do_list(a.p, a.n, &l, err) == VG_OK && l.n == 1);
+    ptest_buf c, rec;
+    CHECK(round_trip("rzip", a.p, a.n, &c, &rec, 60, stats));
+    if (!strstr(stats, "5 chunks of 16384 bytes, 5 made again, 0 kept")) { CHECK(0); fprintf(stderr, "  %s\n", stats); }
+    check_member(&l, &c, "data", TEXT, 70000);
+    free_listing(&l);
+    free(c.p); free(rec.p);
+    fuzz_archive("rzip", a.p, a.n, 90);
+    fuzz_record("rzip", a.p, a.n, 200);
+    /* a chunk short (the total one more than the chunks hold: a sixth chunk wanted), bytes after the last chunk, another
+     * version: not this format */
+    p32(a.p + 12, 70000 + 16384);
+    rd = ptest_reader(&m, a.p, a.n);
+    CHECK(!P->recognise(&rd));
+    p32(a.p + 12, 70000);
+    ptest_buf b = { 0 };
+    wbytes(&b, a.p, a.n); w32(&b, 0);
+    rd = ptest_reader(&m, b.p, b.n);
+    CHECK(!P->recognise(&rd));
+    free(b.p);
+    a.p[6] = 2;
+    rd = ptest_reader(&m, a.p, a.n);
+    CHECK(!P->recognise(&rd));
+    a.p[6] = 1;
+    /* a total one byte less than the chunks make: listed, refused by decode (the last chunk does not decode to its size) */
+    p32(a.p + 12, 69999);
+    rd = ptest_reader(&m, a.p, a.n);
+    CHECK(P->recognise(&rd));
+    ptest_buf c2, r2;
+    CHECK(do_decode(a.p, a.n, &c2, &r2, err) == VG_ERR);
+    free(c2.p); free(r2.p);
+    free(a.p);
+    /* nothing at all: the 20-byte head alone */
+    ptest_buf e = make_rzip(TEXT, 0, 4096, 0);
+    CHECK(e.n == 20);
+    rd = ptest_reader(&m, e.p, e.n);
+    CHECK(P->recognise(&rd));
+    free(e.p);
+}
+
 int main(int argc, char **argv)
 {
     make_sources();
@@ -476,14 +544,16 @@ int main(int argc, char **argv)
     case_sovl();
     fprintf(stderr, "ZIPLOC\n");
     case_ziploc();
-    static const char *const names[] = { "IESAV", "H3LOD", "SOVL", "ZIPLOC", "ZLIBWRAP" };
+    fprintf(stderr, "RZIP\n");
+    case_rzip();
+    static const char *const names[] = { "IESAV", "H3LOD", "SOVL", "ZIPLOC", "RZIP", "ZLIBWRAP" };
     for (int i = 1; i < argc; ++i) {
         size_t n;
         unsigned char *d = ptest_slurp(argv[i], &n);
         ptest_mem m;
         vg_reader r = ptest_reader(&m, d, n);
         P = NULL;
-        for (int k = 0; k < 5 && !P; ++k) {
+        for (int k = 0; k < 6 && !P; ++k) {
             const vg_plugin *q = vg_plugin_find(names[k], 1);
             if (q && q->recognise(&r)) P = q;
         }

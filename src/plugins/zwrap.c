@@ -54,6 +54,13 @@
  *   none encrypted (flag bits 0 and 6) or with a data descriptor (bit 3: its sizes are not in its header), names of 1
  *   to 65535 bytes. Bounds: at most 2^20 entries.
  *
+ * RZIP: RetroArch's chunked zlib file (its rzip_stream: the RGUI bitmap fonts bitmap10x10_chn/jpn/kor.bin in its assets,
+ *   and the saves and states it writes compressed): "#RZIPv", the version 1, "#", the chunk size S (32-bit), the decoded
+ *   size T (64-bit), then ceil(T / S) chunks back to back to exactly the end, each a 32-bit size and that many bytes of a
+ *   zlib stream decoding to S bytes (the last one to what is left of T). Member "data": the decoded bytes. The 20-byte
+ *   head and each chunk's size RAW, each stream a coded segment (kind 3). Recognised: the head, the chunks reaching
+ *   exactly the end and their number T and S give. Bounds: S at most SR_MAX_SEG, at most 2^20 chunks.
+ *
  * SEGMENTS (segrec.h): the bytes no member owns (heads, directories, gaps) RAW; a stored member STORED; a compressed
  * member one coded segment: kind 3 (a zlib stream: record its 2 header bytes, a varint of its deflate bytes, then the unit
  * over the rest of the segment: the deflate stream, then its Adler-32 and whatever follows as the unit's tail) or kind 4
@@ -238,6 +245,7 @@ static const sr_plugin SP_SAV = { "iesav", { 'V', 'G', 'I', 'E', 'S', 'A', 'V', 
 static const sr_plugin SP_LOD = { "h3lod", { 'V', 'G', 'H', '3', 'L', 'O', 'D', '1' }, 2, gen, g_new, g_free, g_check };
 static const sr_plugin SP_SOVL = { "sovl", { 'V', 'G', 'S', 'O', 'V', 'L', '0', '1' }, 2, gen, g_new, g_free, g_check };
 static const sr_plugin SP_ZIPLOC = { "ziploc", { 'V', 'G', 'Z', 'I', 'P', 'L', 'O', '1' }, 2, gen, g_new, g_free, g_check };
+static const sr_plugin SP_RZIP = { "rzip", { 'V', 'G', 'R', 'Z', 'I', 'P', '0', '1' }, 2, gen, g_new, g_free, g_check };
 
 /* ---- ZLIBWRAP ---------------------------------------------------------------------------------------------------- */
 
@@ -800,6 +808,87 @@ done:
     return rc;
 }
 
+/* ---- RZIP (arc-small3) ------------------------------------------------------------------------------------------- */
+
+#define RZ_MAX_CHUNKS (1u << 20)
+
+typedef struct rzip { uint64_t total, chunk; uint64_t *at; uint32_t *n; size_t ne; } rzip;
+
+static void rzip_free(rzip *z) { free(z->at); free(z->n); memset(z, 0, sizeof *z); }
+
+static int rzip_open(const vg_reader *c, rzip *z)
+{
+    memset(z, 0, sizeof *z);
+    unsigned char h[20];
+    if (c->size < 20 || c->read(c->ctx, 0, h, 20) != VG_OK || memcmp(h, "#RZIPv\x01#", 8) != 0) return 0;
+    z->chunk = rd32(h + 8);
+    z->total = (uint64_t)rd32(h + 12) | (uint64_t)rd32(h + 16) << 32;
+    if (z->chunk == 0 || z->chunk > SR_MAX_SEG) return 0;
+    const uint64_t want = z->total / z->chunk + (z->total % z->chunk != 0);
+    if (want > RZ_MAX_CHUNKS || (want == 0) != (c->size == 20)) return 0;
+    z->at = malloc((want ? want : 1) * sizeof *z->at);
+    z->n = malloc((want ? want : 1) * sizeof *z->n);
+    if (!z->at || !z->n) goto bad;
+    uint64_t pos = 20;
+    while (pos < c->size) {
+        unsigned char b[4];
+        if (z->ne >= want || c->size - pos < 4 + 2 || c->read(c->ctx, pos, b, 4) != VG_OK) goto bad;
+        const uint64_t n = rd32(b);
+        if (n < 2 || n > c->size - pos - 4) goto bad;
+        z->at[z->ne] = pos + 4;
+        z->n[z->ne++] = (uint32_t)n;
+        pos += 4 + n;
+    }
+    if (z->ne != want) goto bad;
+    return 1;
+bad:
+    rzip_free(z);
+    return 0;
+}
+
+/* chunk i's decoded size: the chunk size, the last one what is left of the total */
+static uint64_t rzip_dn(const rzip *z, size_t i) { return i + 1 < z->ne ? z->chunk : z->total - z->chunk * (z->ne - 1); }
+
+static int rzip_recognise(const vg_reader *c) { rzip z; int ok = rzip_open(c, &z); rzip_free(&z); return ok; }
+
+static int rzip_list(const vg_reader *c, vg_member_fn fn, void *user, char *err, size_t errlen)
+{
+    rzip z;
+    if (!rzip_open(c, &z)) { sr_seterr(err, errlen, "rzip: not a RetroArch \"#RZIPv\\x01#\" file (sized zlib chunks to the end)"); return VG_ERR; }
+    sr_list *l = sr_list_new();
+    int rc = VG_ERR;
+    if (!l) sr_seterr(err, errlen, "rzip: out of memory");
+    else if (sr_list_add(l, (const unsigned char *)"data", 4, 0, z.total, err, errlen) == VG_OK) rc = sr_list_emit(l, fn, user, err, errlen);
+    sr_list_free(l);
+    rzip_free(&z);
+    return rc;
+}
+
+static int rzip_decode(const vg_reader *c, vg_writer *content, vg_writer *record, char *err, size_t errlen)
+{
+    rzip z;
+    if (!rzip_open(c, &z)) { sr_seterr(err, errlen, "rzip: not a RetroArch \"#RZIPv\\x01#\" file (sized zlib chunks to the end)"); return VG_ERR; }
+    int rc = VG_ERR;
+    dstats x = { vgz_search_new(), 0, 0 };
+    sr_build *b = sr_build_new(&SP_RZIP, content, record, NULL, 0, err, errlen);
+    if (!b || !x.zs) { if (b) sr_seterr(err, errlen, "rzip: out of memory"); goto done; }
+    uint64_t pos = 0;
+    for (size_t i = 0; i < z.ne; ++i) {
+        if (sr_raw(b, c, pos, z.at[i] - pos, err, errlen) != VG_OK) goto done;
+        if (put_stream(b, &x, c, z.at[i], z.n[i], 1, rzip_dn(&z, i), err, errlen) != VG_OK) goto done;
+        pos = z.at[i] + z.n[i];
+    }
+    rc = sr_finish(b, c->size, err, errlen);
+    if (rc == VG_OK)
+        sr_seterr(err, errlen, "rzip: %zu chunks of %llu bytes, %llu made again, %llu kept", z.ne, (unsigned long long)z.chunk,
+                  (unsigned long long)x.made, (unsigned long long)x.kept);
+done:
+    sr_build_free(b);
+    if (x.zs) vgz_search_free(x.zs);
+    rzip_free(&z);
+    return rc;
+}
+
 /* ---- the encoders (segrec's) ------------------------------------------------------------------------------------- */
 
 #define ENC_FNS(pfx, SP)                                                                                                       \
@@ -813,6 +902,7 @@ ENC_FNS(sav, SP_SAV)
 ENC_FNS(lod, SP_LOD)
 ENC_FNS(sovl, SP_SOVL)
 ENC_FNS(ziploc, SP_ZIPLOC)
+ENC_FNS(rzip, SP_RZIP)
 
 /* ---- arc-identify (12-21) ---- */
 const vg_plugin vg_plugin_zlibwrap = {
@@ -848,5 +938,12 @@ const vg_plugin vg_plugin_ziploc = {
     VG_PLUGIN_ABI, "ZIPLOC", 1,
     "a head, then zip local entries back to back to the end with no central directory (Dwango's DW203.001: \"CP2\"): its files, stored or deflated",
     ziploc_recognise, ziploc_list, ziploc_decode, ziploc_encoded_size, ziploc_encoder_open, ziploc_encode, ziploc_encoder_close,
+    0, NULL, NULL, NULL, NULL   /* no side inputs */
+};
+
+const vg_plugin vg_plugin_rzip = {
+    VG_PLUGIN_ABI, "RZIP", 1,
+    "RetroArch's chunked zlib files (\"#RZIPv\\x01#\": its bitmap fonts, saves and states): the decoded bytes",
+    rzip_recognise, rzip_list, rzip_decode, rzip_encoded_size, rzip_encoder_open, rzip_encode, rzip_encoder_close,
     0, NULL, NULL, NULL, NULL   /* no side inputs */
 };
