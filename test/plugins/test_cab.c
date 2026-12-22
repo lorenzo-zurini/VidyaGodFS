@@ -329,6 +329,7 @@ static uint8_t *make_cab(const tfolder *fo, int nf, const tfile *fi, int nfi, co
 static uint64_t gv(const uint8_t *p, size_t n, size_t *i) { uint64_t v = 0; for (int s = 0; *i < n && s < 64; s += 7) { uint8_t b = p[(*i)++]; v |= (uint64_t)(b & 127) << s; if (!(b & 128)) break; } return v; }
 static int explicit_csums;   /* blocks whose checksum the last record keeps (neither computed nor zero) */
 static int msz_blocks, msz_family;   /* the last record's MSZIP blocks, and those of them that are zlib family units */
+static int rec_parts, rec_splits;    /* (version 8) a set's record: its folders' parts, and the frames split over two cabinets */
 static size_t msz_family_at;         /* (where the last family unit is, for the refusal test) */
 static void rec_methods(const uint8_t *r, size_t rn, int cnt[7])
 {
@@ -339,13 +340,23 @@ static void rec_methods(const uint8_t *r, size_t rn, int cnt[7])
     size_t at = (size_t)((uint64_t)r32(ft) | (uint64_t)r32(ft + 4) << 32), n = r32(ft + 8);
     const uint8_t *p = r + at;
     size_t i = 0;
+    const int set = !memcmp(r, "VGCABRC3", 8);   /* (version 8) a joined set's: folders in parts */
     gv(p, n, &i); gv(p, n, &i);
     uint64_t resD = gv(p, n, &i), nf = gv(p, n, &i);
+    rec_parts = rec_splits = 0;
     for (uint64_t f = 0; f < nf && i < n; f++) {
         int m = p[i++], fl = p[i++];
         gv(p, n, &i);
         uint64_t nb = gv(p, n, &i);
         gv(p, n, &i);
+        if (set) {
+            uint64_t np = gv(p, n, &i);
+            rec_parts += (int)np;
+            for (uint64_t q = 1; q < np && i < n; q++) {
+                gv(p, n, &i); gv(p, n, &i);
+                if (p[i++]) { rec_splits++; gv(p, n, &i); if (p[i++] == 2) i += 4; if (!(fl & 2)) i += (size_t)resD; }
+            }
+        }
         if (!(fl & 1)) for (uint64_t k = 0; k < nb; k++) gv(p, n, &i);
         if (!(fl & 4)) for (uint64_t k = 0; k < nb; k++) gv(p, n, &i);
         if (!(fl & 24)) for (uint64_t k = 0; k < nb; k++) { if (p[i++] == 2) { i += 4; explicit_csums++; } }
@@ -638,6 +649,8 @@ static void real_cabinets(int fuzz_small)
 typedef struct sfold { unsigned type; int nb; uint8_t **pay; uint32_t *n, *un; } sfold;   /* type as CFFOLDER has it */
 typedef struct sfile { const char *name; unsigned ifolder; uint32_t off, n; } sfile;
 
+static int set_icab = -1;   /* (version 8's tests) the cabinet's iCabinet, else 1 when it names a previous cabinet, 0 when not */
+
 /* an MSCF of these folders and files; flags 1: a previous cabinet named, 2: a next one */
 static uint8_t *set_cab(unsigned flags, const sfold *fo, int nf, const sfile *fi, int nfi, size_t *outn)
 {
@@ -652,7 +665,7 @@ static uint8_t *set_cab(unsigned flags, const sfold *fo, int nf, const sfile *fi
     total = dat;
     for (int f = 0; f < nf; f++) for (int k = 0; k < fo[f].nb; k++) total += 8 + fo[f].n[k];
     bput(&h, "MSCF", 4); bu32(&h, 0); bu32(&h, (uint32_t)total); bu32(&h, 0); bu32(&h, (uint32_t)(hdr + (size_t)nf * 8)); bu32(&h, 0);
-    bu8(&h, 3); bu8(&h, 1); bu16(&h, (unsigned)nf); bu16(&h, (unsigned)nfi); bu16(&h, flags); bu16(&h, 19418); bu16(&h, flags & 1 ? 1 : 0);
+    bu8(&h, 3); bu8(&h, 1); bu16(&h, (unsigned)nf); bu16(&h, (unsigned)nfi); bu16(&h, flags); bu16(&h, 19418); bu16(&h, set_icab >= 0 ? (unsigned)set_icab : flags & 1 ? 1 : 0);
     if (flags & 1) { bput(&h, names[0], strlen(names[0]) + 1); bput(&h, names[1], strlen(names[1]) + 1); }
     if (flags & 2) { bput(&h, names[2], strlen(names[2]) + 1); bput(&h, names[3], strlen(names[3]) + 1); }
     size_t at = dat;
@@ -781,6 +794,192 @@ static void test_set(void)
     fuzz_cab(cb, bn, 150, "set, last cabinet (v6)");
     for (int k = 0; k < H.count; k++) free(H.pay[k]);
     free(ca); free(cb); free(code); free(small); free(small2);
+    P = P0;
+}
+
+
+/* Version 8: a whole set joined in one container (its cabinets back to back) read as one: the folder continued from one
+ * cabinet into the next one folder, a frame split over two one block, every file listed once (record layout CAB/8); one
+ * cabinet alone as version 7 reads it (the same content and record); sets that are not whole or do not agree refused. */
+static uint8_t *join(const uint8_t *const *c, const size_t *cn, int k, size_t *n)
+{
+    size_t t = 0;
+    for (int i = 0; i < k; i++) t += cn[i];
+    uint8_t *x = malloc(t), *o = x;
+    for (int i = 0; i < k; i++) { memcpy(o, c[i], cn[i]); o += cn[i]; }
+    *n = t;
+    return x;
+}
+static size_t set_data(const sfold *fo, int nf) { size_t t = 0; for (int f = 0; f < nf; f++) for (int k = 0; k < fo[f].nb; k++) t += 8 + fo[f].n[k]; return t; }
+
+static void test_set8(void)
+{
+    const vg_plugin *P0 = P;
+    const vg_plugin *P7 = vg_plugin_find("CAB", 7), *P8 = vg_plugin_find("CAB", 8);
+    CHECK(P7 != NULL && P8 != NULL);
+    if (!P7 || !P8) return;
+    const uint32_t NL = 7 * 32768 + 1234, NS = 20000;
+    uint8_t *code = malloc(NL), *small = malloc(NS), *small2 = malloc(NS);
+    gen(code, NL, 1); gen(small, NS, 0); gen(small2, NS, 2);
+    hframes H = { 0 };
+    LzxMakecab *m = LzxMakecabNew(17, 0x10000);
+    for (uint32_t s = 0; s < NL; s += 32768) LzxMakecabCompress(m, code + s, NL - s < 32768 ? NL - s : 32768, 12000000, 1, lzx_sink, &H);
+    LzxMakecabFlush(m, lzx_sink, &H);
+    LzxMakecabFree(m);
+    CHECK(H.count == 8);
+    uint8_t *spa[1] = { small }, *spb[1] = { small2 };
+    uint32_t sn[1] = { NS }, su[1] = { NS };
+    const unsigned LZ = 3 | 17 << 8;
+    const uint32_t w1 = 50000, w2 = 70000, sp_at = 3 * 32768 + 5000, sp_n = 2 * 32768, af_at = sp_at + sp_n, af_n = 9000;
+    /* 1. two cabinets, the LZX folder cut inside its frame 4 (as test_set) */
+    const int K = 4;
+    const uint32_t cut = H.n[K] / 2;
+    uint8_t *pa[8], *pb[8]; uint32_t na[8], ua[8], nb_[8], ub[8];
+    for (int k = 0; k < K; k++) { pa[k] = H.pay[k]; na[k] = H.n[k]; ua[k] = H.un[k]; }
+    pa[K] = H.pay[K]; na[K] = cut; ua[K] = 0;
+    pb[0] = H.pay[K] + cut; nb_[0] = H.n[K] - cut; ub[0] = H.un[K];
+    for (int k = K + 1; k < H.count; k++) { pb[k - K] = H.pay[k]; nb_[k - K] = H.n[k]; ub[k - K] = H.un[k]; }
+    sfold A[2] = { { 0, 1, spa, sn, su }, { LZ, K + 1, pa, na, ua } };
+    sfold B[2] = { { LZ, H.count - K, pb, nb_, ub }, { 0, 1, spb, sn, su } };
+    sfile fa[4] = { { "small\\a.txt", 0, 0, NS }, { "bin\\w1.dll", 1, 0, w1 }, { "bin\\w2.dll", 1, w1, w2 }, { "span.dll", 0xFFFE, sp_at, sp_n } };
+    sfile fb[3] = { { "span.dll", 0xFFFD, sp_at, sp_n }, { "after.dll", 0, af_at, af_n }, { "small\\b.txt", 1, 0, NS } };
+    size_t cn[3];
+    uint8_t *cc[3];
+    cc[0] = set_cab(2, A, 2, fa, 4, &cn[0]); cc[1] = set_cab(1, B, 2, fb, 3, &cn[1]);
+    size_t n;
+    uint8_t *set = join((const uint8_t *const *)cc, cn, 2, &n);
+    rt R;
+    P = P8;
+    CHECK(roundtrip(set, n, "set of two, joined (v8)", 0, 64, &R));
+    CHECK(member_is(&R, "small/a.txt", small, NS) && member_is(&R, "bin/w1.dll", code, w1) && member_is(&R, "bin/w2.dll", code + w1, w2));
+    CHECK(member_is(&R, "span.dll", code + sp_at, sp_n) && member_is(&R, "after.dll", code + af_at, af_n) && member_is(&R, "small/b.txt", small2, NS));
+    CHECK(R.L.n == 8);
+    CHECK(R.methods[2] == 1 && R.methods[0] == 2 && R.methods[6] == 0 && R.methods[3] == 0 && R.methods[4] == 0);   /* MAKECAB's folder made again, whole */
+    CHECK(rec_parts == 4 && rec_splits == 1);
+    CHECK(R.content == n - set_data(A, 2) - set_data(B, 2) + 2 * NS + NL);
+    CHECK(R.record < 300);
+    fprintf(stderr, "set of two, joined: %zu bytes, content %zu, record %zu\n", n, R.content, R.record);
+    /* versions 1-7 refuse a CAB/8 record */
+    {
+        ptest_mem mc, mr;
+        vg_reader rc = ptest_reader(&mc, R.c.p, R.c.n), rr = ptest_reader(&mr, R.r.p, R.r.n);
+        char err[512] = "";
+        void *E = P7->encoder_open(&rc, &rr, err, sizeof err);
+        CHECK(E == NULL && P7->encoded_size(&rc, &rr, err, sizeof err) == UINT64_MAX);
+        if (E) P7->encoder_close(E);
+    }
+    /* a damaged record (one bit of its index): refused, or other bytes; never a crash */
+    int nsame = 0;
+    for (int t = 0; t < 40; t++) {
+        uint8_t *y = malloc(R.r.n);
+        memcpy(y, R.r.p, R.r.n);
+        size_t ixat = (size_t)r32(y + R.r.n - 24), ixn = R.r.n - 24 - ixat;
+        y[ixat + rnd() % ixn] ^= (uint8_t)(1u << (rnd() % 8));
+        ptest_mem mc, mr;
+        vg_reader rc = ptest_reader(&mc, R.c.p, R.c.n), rr = ptest_reader(&mr, y, R.r.n);
+        char err[512];
+        void *E = P8->encoder_open(&rc, &rr, err, sizeof err);
+        if (E) {
+            uint64_t es = P8->encoded_size(&rc, &rr, err, sizeof err);
+            uint8_t *got = malloc(n);
+            int same = es == n && P8->encode(E, 0, got, n, err, sizeof err) == VG_OK && memcmp(got, set, n) == 0;
+            nsame += same;
+            free(got);
+            P8->encoder_close(E);
+        }
+        free(y);
+    }
+    fprintf(stderr, "  40 damaged set records: %d still made the set\n", nsame);
+    rt_free(&R);
+    /* one cabinet alone: version 7's content and record, byte for byte */
+    for (int i = 0; i < 2; i++) {
+        rt R7, R8;
+        P = P7; CHECK(roundtrip(cc[i], cn[i], "one cabinet of the set (v7)", 0, 8, &R7));
+        P = P8; CHECK(roundtrip(cc[i], cn[i], "one cabinet of the set (v8)", 0, 8, &R8));
+        CHECK(R7.r.n == R8.r.n && !memcmp(R7.r.p, R8.r.p, R7.r.n) && R7.c.n == R8.c.n && !memcmp(R7.c.p, R8.c.p, R7.c.n) && R7.L.n == R8.L.n);
+        rt_free(&R7); rt_free(&R8);
+    }
+    /* version 7 reads the joined container as its first cabinet (the rest bytes after it), as before */
+    P = P7;
+    CHECK(roundtrip(set, n, "set of two, joined (v7)", 0, 8, &R));
+    CHECK(R.L.n == 5 && R.methods[6] == 1);
+    rt_free(&R);
+    P = P8;
+    if (getenv("CAB_FUZZ") == NULL || atoi(getenv("CAB_FUZZ"))) fuzz_cab(set, n, 200, "set of two, joined (v8)");
+    /* 2. cut on a frame's end: the folder continued, no frame split */
+    {
+        sfold A2[2] = { { 0, 1, spa, sn, su }, { LZ, K, pa, na, ua } };
+        sfold B2[2] = { { LZ, H.count - K, H.pay + K, H.n + K, H.un + K }, { 0, 1, spb, sn, su } };
+        size_t c2n[2]; uint8_t *c2[2];
+        c2[0] = set_cab(2, A2, 2, fa, 4, &c2n[0]); c2[1] = set_cab(1, B2, 2, fb, 3, &c2n[1]);
+        size_t n2; uint8_t *s2 = join((const uint8_t *const *)c2, c2n, 2, &n2);
+        CHECK(roundtrip(s2, n2, "set cut on a frame's end (v8)", 0, 32, &R));
+        CHECK(member_is(&R, "span.dll", code + sp_at, sp_n) && member_is(&R, "after.dll", code + af_at, af_n) && R.L.n == 8);
+        CHECK(R.methods[2] == 1 && rec_parts == 4 && rec_splits == 0);
+        rt_free(&R);
+        free(s2); free(c2[0]); free(c2[1]);
+    }
+    /* 3. three cabinets: the folder over all three, split in frames 2 and 5, a file continued through the middle one */
+    {
+        const uint32_t c1 = H.n[2] / 3, c2 = H.n[5] - 7;
+        uint8_t *p1[3] = { H.pay[0], H.pay[1], H.pay[2] }, *p2[4] = { H.pay[2] + c1, H.pay[3], H.pay[4], H.pay[5] }, *p3[3] = { H.pay[5] + c2, H.pay[6], H.pay[7] };
+        uint32_t n1[3] = { H.n[0], H.n[1], c1 }, u1[3] = { H.un[0], H.un[1], 0 };
+        uint32_t n2_[4] = { H.n[2] - c1, H.n[3], H.n[4], c2 }, u2[4] = { H.un[2], H.un[3], H.un[4], 0 };
+        uint32_t n3[3] = { H.n[5] - c2, H.n[6], H.n[7] }, u3[3] = { H.un[5], H.un[6], H.un[7] };
+        sfold X1[2] = { { 0, 1, spa, sn, su }, { LZ, 3, p1, n1, u1 } }, X2[1] = { { LZ, 4, p2, n2_, u2 } }, X3[2] = { { LZ, 3, p3, n3, u3 }, { 0, 1, spb, sn, su } };
+        const uint32_t lg_at = 32768 + 100, lg_n = 5 * 32768, t_at = lg_at + lg_n, t_n = NL - t_at;
+        sfile f1[3] = { { "a.txt", 0, 0, NS }, { "first.bin", 1, 0, lg_at }, { "long.dll", 0xFFFE, lg_at, lg_n } };
+        sfile f2[1] = { { "long.dll", 0xFFFF, lg_at, lg_n } };
+        sfile f3[3] = { { "long.dll", 0xFFFD, lg_at, lg_n }, { "tail.bin", 0, t_at, t_n }, { "b.txt", 1, 0, NS } };
+        size_t c3n[3]; uint8_t *c3[3];
+        set_icab = 0; c3[0] = set_cab(2, X1, 2, f1, 3, &c3n[0]);
+        set_icab = 1; c3[1] = set_cab(3, X2, 1, f2, 1, &c3n[1]);
+        set_icab = 2; c3[2] = set_cab(1, X3, 2, f3, 3, &c3n[2]);
+        set_icab = -1;
+        size_t n3s; uint8_t *s3 = join((const uint8_t *const *)c3, c3n, 3, &n3s);
+        CHECK(roundtrip(s3, n3s, "set of three, joined (v8)", 0, 64, &R));
+        CHECK(member_is(&R, "long.dll", code + lg_at, lg_n) && member_is(&R, "first.bin", code, lg_at) && member_is(&R, "tail.bin", code + t_at, t_n));
+        CHECK(member_is(&R, "a.txt", small, NS) && member_is(&R, "b.txt", small2, NS) && R.L.n == 5);
+        CHECK(R.methods[2] == 1 && rec_parts == 5 && rec_splits == 2);
+        fprintf(stderr, "set of three, joined: %zu bytes, content %zu, record %zu\n", n3s, R.content, R.record);
+        rt_free(&R);
+        /* the middle cabinet's file not the first's continued: refused */
+        sfile f2b[1] = { { "long.dlx", 0xFFFF, lg_at, lg_n } };
+        free(c3[1]); set_icab = 1; c3[1] = set_cab(3, X2, 1, f2b, 1, &c3n[1]); set_icab = -1;
+        free(s3); s3 = join((const uint8_t *const *)c3, c3n, 3, &n3s);
+        CHECK(decode_refused(s3, n3s, "does not continue"));
+        free(s3); for (int i = 0; i < 3; i++) free(c3[i]);
+    }
+    /* 4. sets refused */
+    {
+        size_t xn[2] = { cn[0], 0 }, sn2;
+        uint8_t *x[2] = { cc[0], NULL }, *s2;
+        /* the last cabinet names one after it */
+        set_icab = 1; x[1] = set_cab(3, B, 2, fb, 3, &xn[1]); set_icab = -1;
+        s2 = join((const uint8_t *const *)x, xn, 2, &sn2);
+        CHECK(decode_refused(s2, sn2, "not whole"));
+        free(s2); free(x[1]);
+        /* a continued file of another size */
+        sfile fbx[3] = { { "span.dll", 0xFFFD, sp_at, sp_n - 1 }, { "after.dll", 0, af_at, af_n }, { "small\\b.txt", 1, 0, NS } };
+        x[1] = set_cab(1, B, 2, fbx, 3, &xn[1]);
+        s2 = join((const uint8_t *const *)x, xn, 2, &sn2);
+        CHECK(decode_refused(s2, sn2, "does not continue"));
+        free(s2); free(x[1]);
+        /* the next cabinet continues no file, though the first continues one into it */
+        sfile fby[2] = { { "after.dll", 0, af_at, af_n }, { "small\\b.txt", 1, 0, NS } };
+        x[1] = set_cab(1, B, 2, fby, 2, &xn[1]);
+        s2 = join((const uint8_t *const *)x, xn, 2, &sn2);
+        CHECK(decode_refused(s2, sn2, "do not agree"));
+        free(s2); free(x[1]);
+        /* the continued folder of another window */
+        sfold Bw[2] = { B[0], B[1] }; Bw[0].type = 3 | 18 << 8;
+        x[1] = set_cab(1, Bw, 2, fb, 3, &xn[1]);
+        s2 = join((const uint8_t *const *)x, xn, 2, &sn2);
+        CHECK(decode_refused(s2, sn2, "does not continue the folder"));
+        free(s2); free(x[1]);
+    }
+    for (int k = 0; k < H.count; k++) free(H.pay[k]);
+    free(set); free(cc[0]); free(cc[1]); free(code); free(small); free(small2);
     P = P0;
 }
 
@@ -1183,6 +1382,7 @@ int main(void)
     char cmd[4200]; snprintf(cmd, sizeof cmd, "rm -rf '%s'", tmpdir);
     if (system(cmd)) {}
     test_set();
+    test_set8();
     {
         uint8_t *t = malloc(4000); gen(t, 4000, 0);
         test_lead(t, 4000);
