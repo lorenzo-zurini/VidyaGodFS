@@ -10,7 +10,7 @@
 
 #include <zlib.h>
 
-extern const vg_plugin vg_plugin_casc;
+extern const vg_plugin vg_plugin_casc, vg_plugin_casc2;
 static const vg_plugin *P = &vg_plugin_casc;
 int vg_casc_stats(const vg_reader *c, uint64_t out[12], char *err, size_t errlen);
 
@@ -87,6 +87,147 @@ static void name_of(unsigned k, char *out)
     out[32] = 0;
 }
 
+/* ---- version 2: names from TVFS ---------------------------------------------------------------------------------- */
+
+/* an entry whose key's first 9 bytes (as the tables spell them) are k9, its one 'Z' chunk of d[0, n) */
+static void entry9(ptest_buf *f, const unsigned char k9[9], const unsigned char *d, size_t n)
+{
+    const size_t start = f->n;
+    unsigned char key[16] = { 0 };
+    for (int i = 0; i < 9; ++i) key[15 - i] = k9[i];
+    b_put(f, key, 16);
+    b_u32(f, 0); b_u16(f, 0); b_u32(f, 1); b_u32(f, 2);
+    uLongf zn = compressBound((uLong)n);
+    unsigned char *z = malloc(zn + 1);
+    z[0] = 'Z';
+    compress2(z + 1, &zn, d, (uLong)n, 6);
+    b_put(f, "BLTE", 4);
+    be32b(f, 12 + 24); b_u8(f, 0x0F); b_u8(f, 0); b_u8(f, 0); b_u8(f, 1);
+    be32b(f, (uint32_t)zn + 1); be32b(f, (uint32_t)n); b_zeros(f, 16);
+    b_put(f, z, zn + 1);
+    free(z);
+    p32le(f->p + start + 16, (uint32_t)(f->n - start));
+}
+
+static void segheads(ptest_buf *f) { for (int i = 0; i < 16; ++i) { b_zeros(f, 16); b_u32(f, 30); b_u16(f, 1); b_u32(f, 0); b_u32(f, 0); } }
+
+/* a TVFS file: its path table bytes, and its files' keys (one span each: VFS entry i names CFT entry i) */
+static ptest_buf tvfs(const unsigned char *pt, size_t ptn, const unsigned char (*keys)[9], int nk)
+{
+    ptest_buf vfs = { 0 }, cft = { 0 }, t = { 0 };
+    for (int i = 0; i < nk; ++i) {   /* (CFT under 256 bytes: offsets of 1 byte) */
+        b_u8(&vfs, 1); be32b(&vfs, 0); be32b(&vfs, 100); b_u8(&vfs, (unsigned)(17 * i));
+        b_put(&cft, keys[i], 9); be32b(&cft, 120); be32b(&cft, 100);
+    }
+    b_put(&t, "TVFS", 4); b_u8(&t, 1); b_u8(&t, 38); b_u8(&t, 9); b_u8(&t, 9); be32b(&t, 0);
+    be32b(&t, 38); be32b(&t, (uint32_t)ptn);
+    be32b(&t, (uint32_t)(38 + ptn)); be32b(&t, (uint32_t)vfs.n);
+    be32b(&t, (uint32_t)(38 + ptn + vfs.n)); be32b(&t, (uint32_t)cft.n);
+    b_u8(&t, 0); b_u8(&t, 4);
+    b_put(&t, pt, ptn); b_put(&t, vfs.p, vfs.n); b_put(&t, cft.p, cft.n);
+    free(vfs.p); free(cft.p);
+    return t;
+}
+
+static void frag(ptest_buf *b, const char *s) { b_u8(b, (unsigned)strlen(s)); b_put(b, s, strlen(s)); }
+static void node(ptest_buf *b, uint32_t v) { b_u8(b, 0xFF); be32b(b, v); }
+
+static void hex9(const unsigned char k[9], char *out) { static const char hx[] = "0123456789abcdef"; for (int i = 0; i < 9; ++i) { out[2 * i] = hx[k[i] >> 4]; out[2 * i + 1] = hx[k[i] & 15]; } out[18] = 0; }
+
+static void version2(const unsigned char *t)
+{
+    const vg_plugin *P2 = &vg_plugin_casc2;
+    static const unsigned char K1[9] = { 0x11, 1, 2, 3, 4, 5, 6, 7, 8 }, K2[9] = { 0x22, 1, 2, 3, 4, 5, 6, 7, 8 },
+                               K3[9] = { 0x33, 1, 2, 3, 4, 5, 6, 7, 8 }, KS[9] = { 0x5A, 9, 9, 9, 9, 9, 9, 9, 9 },
+                               KR[9] = { 0x7E, 9, 9, 9, 9, 9, 9, 9, 9 }, KO[9] = { 0x44, 1, 1, 1, 1, 1, 1, 1, 1 };
+    /* the mounted TVFS: units/human/footman.mdx (K1: a folder "units/", then two fragments), a.txt and b.txt (both K2),
+     * and "other/" mounting a TVFS that is not the build's (KO: no TVFS of it is known: a plain file) */
+    ptest_buf pt = { 0 }, kids = { 0 };
+    frag(&kids, "human"); frag(&kids, "footman.mdx"); node(&kids, 0);
+    frag(&pt, "units"); b_u8(&pt, 0); node(&pt, 0x80000000u | (uint32_t)(kids.n + 4)); b_put(&pt, kids.p, kids.n);
+    frag(&pt, "a.txt"); node(&pt, 10);
+    frag(&pt, "b.txt"); node(&pt, 10);
+    frag(&pt, "o.bin"); node(&pt, 20);
+    const unsigned char ks[3][9] = { { 0x11, 1, 2, 3, 4, 5, 6, 7, 8 }, { 0x22, 1, 2, 3, 4, 5, 6, 7, 8 }, { 0x44, 1, 1, 1, 1, 1, 1, 1, 1 } };
+    ptest_buf sub = tvfs(pt.p, pt.n, ks, 3);
+    /* the root: war3.mpq mounting the TVFS above */
+    ptest_buf rpt = { 0 };
+    frag(&rpt, "war3.mpq"); node(&rpt, 0);
+    const unsigned char rk[1][9] = { { 0x5A, 9, 9, 9, 9, 9, 9, 9, 9 } };
+    ptest_buf root = tvfs(rpt.p, rpt.n, rk, 1);
+    /* data.000: K1, K2, K3 (no name); data.001: the two TVFS files and KO */
+    ptest_buf d0 = { 0 }, d1 = { 0 };
+    segheads(&d0); entry9(&d0, K1, t, 3000); entry9(&d0, K2, t + 100, 700); entry9(&d0, K3, t + 7, 900);
+    segheads(&d1); entry9(&d1, KS, sub.p, sub.n); entry9(&d1, KR, root.p, root.n); entry9(&d1, KO, t + 50, 222);
+    char cfg[512], h1[19], h2[19];
+    hex9(KR, h1); hex9(KS, h2);
+    snprintf(cfg, sizeof cfg, "# Build Configuration\n\nroot = 00\nvfs-root = 0123456789abcdef0123456789abcdef %s00112233445566\nvfs-root-size = 1 2\nvfs-1 = 0123456789abcdef0123456789abcdef %s00112233445566\n", h1, h2);
+    ptest_mem cm, m0, m1, cfm;
+    vg_reader sides[3] = { ptest_reader(&cfm, cfg, strlen(cfg)), ptest_reader(&m0, d0.p, d0.n), ptest_reader(&m1, d1.p, d1.n) };
+    vg_reader c = ptest_reader(&cm, d0.p, d0.n);
+    listing l;
+    char err[256] = "";
+    memset(&l, 0, sizeof l);
+    l.order_ok = l.parents_ok = 1;
+    CHECK(P2->list_sides(&c, sides, ps_collect, &l, err, sizeof err) == VG_OK);
+    if (*err) fprintf(stderr, "  version 2: %s\n", err);
+    CHECK(l.order_ok && l.parents_ok);
+    ptest_buf co = { 0 }, rec = { 0 };
+    vg_writer cw = ptest_writer(&co), rw = ptest_writer(&rec);
+    CHECK(P2->decode_sides(&c, sides, &cw, &rw, err, sizeof err) == VG_OK);
+    CHECK(ps_member_is(&l, "war3.mpq/units/human/footman.mdx", co.p, t, 3000));
+    CHECK(ps_member_is(&l, "war3.mpq/a.txt", co.p, t + 100, 700));
+    CHECK(ps_member_is(&l, "war3.mpq/b.txt", co.p, t + 100, 700));
+    CHECK(ps_find(&l, "_keys/330102030405060708000000000000") == NULL);   /* (32 digits: see below) */
+    CHECK(ps_member_is(&l, "_keys/33010203040506070800000000000000", co.p, t + 7, 900));
+    CHECK(l.n == 4 + 4);   /* the files above, and the folders _keys, war3.mpq, war3.mpq/units, war3.mpq/units/human */
+    /* made again bit for bit; version 1's record is not version 2's */
+    ptest_mem crm, rrm;
+    vg_reader cr = ptest_reader(&crm, co.p, co.n), rr = ptest_reader(&rrm, rec.p, rec.n);
+    CHECK(P2->encoded_size_sides(&cr, &rr, sides, err, sizeof err) == d0.n);
+    void *e = P2->encoder_open_sides(&cr, &rr, sides, err, sizeof err);
+    unsigned char *o = malloc(d0.n);
+    CHECK(e && P2->encode(e, 0, o, d0.n, err, sizeof err) == VG_OK && memcmp(o, d0.p, d0.n) == 0);
+    if (e) P2->encoder_close(e);
+    CHECK(P->encoded_size(&cr, &rr, err, sizeof err) == UINT64_MAX);
+    /* the other data file lists under its keys and names too: the TVFS files are _keys, KO is a plain file */
+    listing l1;
+    memset(&l1, 0, sizeof l1);
+    vg_reader c1 = ptest_reader(&cm, d1.p, d1.n);
+    CHECK(P2->list_sides(&c1, sides, ps_collect, &l1, err, sizeof err) == VG_OK);
+    CHECK(ps_find(&l1, "war3.mpq/o.bin") != NULL && ps_find(&l1, "_keys/7e09090909090909090000000000000000") == NULL);
+    char rkn[64], skn[64];
+    snprintf(rkn, sizeof rkn, "_keys/%s00000000000000", h1);
+    snprintf(skn, sizeof skn, "_keys/%s00000000000000", h2);
+    CHECK(ps_find(&l1, rkn) != NULL && ps_find(&l1, skn) != NULL);
+    ps_free_listing(&l1);
+    /* refused: a configuration without a vfs-root; data files without the root's TVFS */
+    vg_reader bad[3] = { ptest_reader(&cfm, "root = 00\n", 10), sides[1], sides[2] };
+    memset(&l1, 0, sizeof l1);
+    CHECK(P2->list_sides(&c, bad, ps_collect, &l1, err, sizeof err) != VG_OK);
+    ps_free_listing(&l1);
+    vg_reader bad2[3] = { sides[0], sides[1], sides[1] };
+    memset(&l1, 0, sizeof l1);
+    CHECK(P2->list_sides(&c, bad2, ps_collect, &l1, err, sizeof err) != VG_OK);
+    ps_free_listing(&l1);
+    /* damaged TVFS files and configurations: refused or listed, never a crash */
+    for (int k = 0; k < 400; ++k) {
+        unsigned char *x = malloc(d1.n);
+        memcpy(x, d1.p, d1.n);
+        x[30 * 16 + (size_t)(ps_rnd() % (d1.n - 30 * 16))] ^= (unsigned char)(1u << (ps_rnd() % 8));
+        ptest_mem xm;
+        vg_reader xs[3] = { sides[0], sides[1], ptest_reader(&xm, x, d1.n) };
+        memset(&l1, 0, sizeof l1);
+        (void)P2->list_sides(&c, xs, ps_collect, &l1, err, sizeof err);
+        ps_free_listing(&l1);
+        free(x);
+    }
+    fprintf(stderr, "  version 2: %zu members, record %zu\n", l.n, rec.n);
+    free(o);
+    ps_free_listing(&l);
+    free(co.p); free(rec.p); free(pt.p); free(kids.p); free(sub.p); free(rpt.p); free(root.p); free(d0.p); free(d1.p);
+}
+
 static void real(const char *path)
 {
     size_t n = 0;
@@ -150,6 +291,7 @@ int main(int argc, char **argv)
     f.p[16] = 0xFF; f.p[17] = 0xFF; f.p[18] = 0xFF;
     CHECK(ps_recognise(P, f.p, f.n) == 0);
     free(f.p);
+    version2(t);
     for (int i = 1; i < argc; ++i) real(argv[i]);
     free(t); free(rnd);
     return PTEST_DONE();

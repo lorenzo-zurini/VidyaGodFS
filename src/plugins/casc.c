@@ -1,4 +1,4 @@
-/* casc.c - the CASC format plugin, version 1 (vgplugin.h): the data files of Blizzard's CASC local storage (Data/data/
+/* casc.c - the CASC format plugin, versions 1 and 2 (vgplugin.h): the data files of Blizzard's CASC local storage (Data/data/
  * data.000, data.001, ...: Warcraft III 1.29 to 1.31 and Reforged, and the other CASC games), each on its own. It reads
  * no side inputs.
  *
@@ -29,6 +29,25 @@
  *
  * Bounds: chunks of at most VGS_PIECE_MAX bytes each way; at most VG_MAX_MEMBERS entries; at most VG_MAX_EXTENTS
  * pieces. Recognised: two header-only entries of 30 bytes first, or a first BLTE entry whose header has the shape above.
+ *
+ * VERSION 2 names the members by their game paths, read from the storage's own name tables. SIDE INPUTS (nsides = 3):
+ * 1 the build configuration (Data/config/xx/yy/<the Build Key .build.info names>: text, its "vfs-root = <ckey> <ekey>"
+ * and "vfs-<n> = ..." lines), 2 and 3 the storage's two data files (data.000 and data.001, in either order; the
+ * container is one of them). The names are in TVFS files (entries of those data files, found there by their encoding
+ * key's first 9 bytes, BLTE-decoded): a TVFS file is "TVFS", its version, header size, key sizes, flags, then the
+ * places and sizes of its PATH table, VFS table and CFT table (big-endian). The path table is a tree of name fragments:
+ * a 0 byte is a separator, a length byte and that many bytes a fragment (two fragments in a row have a separator between
+ * them), 0xFF and 4 bytes a node value: a folder (top bit set; the low bits its size from the value on, its children
+ * follow, appended to the path without a separator) or a file (its VFS table offset: spans, each a content offset and
+ * length and a CFT table offset; the CFT entry holds the span's encoding key). A file whose one span names another TVFS
+ * file of the build is a mounted folder: that TVFS's paths go under it (WC3: "war3.mpq", "enus-war3local.mpq", ...).
+ * A member's path is its TVFS path, the mount's ':' as a folder ("war3.mpq/units/human/footman/footman.mdx"); an entry
+ * several paths name is a member under each (one range of the content for all); an entry no path names keeps its key
+ * ("_keys/<32 hex digits>": the TVFS files themselves, the encoding table, leftovers). Paths of more than one span are
+ * not named (none occurs in the library).
+ *
+ * RECORD LAYOUT CASC/2: version 1's record exactly, with the magic "VGCASC02": the names come from the side inputs, the
+ * content and the record are version 1's (the encoder reads no side input).
  */
 #include "vgsegplug.h"
 
@@ -292,4 +311,358 @@ const vg_plugin vg_plugin_casc = {
     "its encoding key; encrypted and other entries kept as they are, unlisted; free space's zeros from the content",
     casc_recognise, casc_list, casc_decode, casc_encoded_size, casc_encoder_open, vgs_encode, vgs_encoder_close,
     0, NULL, NULL, NULL, NULL   /* no side inputs */
+};
+
+/* ---- version 2: paths from the storage's TVFS files ---------------------------------------------------------- */
+
+static const char MAGIC2[8] = { 'V', 'G', 'C', 'A', 'S', 'C', '0', '2' };
+#define TVFS_MAX (64u << 20)
+#define TVFS_DEPTH 8
+#define CFG_MAX (4u << 20)
+
+static uint32_t be32v(const unsigned char *p) { return (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3]; }
+
+/* a key's first 9 bytes in the order the storage's tables spell them (a data file header holds them reversed) */
+typedef struct k9 { unsigned char b[9]; } k9;
+static k9 key9_of(const unsigned char key[16]) { k9 k; for (int i = 0; i < 9; ++i) k.b[i] = key[15 - i]; return k; }
+static int k9cmp(const void *a, const void *b) { return memcmp(a, b, 9); }
+
+/* the entries of the side data files, by key */
+typedef struct sentry { k9 key; uint32_t side; uint64_t at; } sentry;
+static int sentry_cmp(const void *a, const void *b) { return memcmp(((const sentry *)a)->key.b, ((const sentry *)b)->key.b, 9); }
+
+typedef struct sidx { sentry *e; size_t n, cap; int oom; } sidx;
+
+static void sidx_walk(const vg_reader *c, uint32_t side, sidx *X, unsigned char *tab, size_t tabcap, unsigned char *buf)
+{
+    entry e;
+    uint64_t p = 0;
+    while (p < c->size) {
+        if (!entry_at(c, p, 1, &e, tab, tabcap)) { p = resync(c, p, buf, tab, tabcap); continue; }
+        if (e.size > 30) {
+            if (X->n == X->cap) {
+                const size_t c2 = X->cap ? X->cap * 2 : 4096;
+                sentry *ne = c2 > VG_MAX_MEMBERS * 4u ? NULL : realloc(X->e, c2 * sizeof *ne);
+                if (!ne) { X->oom = 1; return; }
+                X->e = ne; X->cap = c2;
+            }
+            X->e[X->n++] = (sentry){ key9_of(e.key), side, e.at };
+        }
+        p = e.at + e.size;
+    }
+}
+
+/* an entry's decoded bytes ('N' and 'Z' chunks only), malloc'd; NULL when it does not decode within TVFS_MAX */
+static unsigned char *blte_read(const vg_reader *c, uint64_t at, size_t *outn, unsigned char *tab, size_t tabcap)
+{
+    entry e;
+    if (!entry_at(c, at, 0, &e, tab, tabcap) || !e.nchunks) return NULL;
+    uint64_t total = 0;
+    for (uint32_t i = 0; i < e.nchunks; ++i) total += be32(tab + 24 * i + 4);
+    if (total > TVFS_MAX) return NULL;
+    unsigned char *out = malloc(total ? (size_t)total : 1), *in = NULL;
+    size_t o = 0;
+    uint64_t q = e.chunks_at;
+    for (uint32_t i = 0; i < e.nchunks; ++i) {
+        const uint64_t cs = be32(tab + 24 * i), ds = be32(tab + 24 * i + 4);
+        if (!out || !cs || cs > TVFS_MAX) goto bad;
+        free(in);
+        in = malloc((size_t)cs);
+        if (!in || rd(c, q, in, (size_t)cs) != VG_OK) goto bad;
+        if (in[0] == 'N') { if (cs - 1 != ds) goto bad; memcpy(out + o, in + 1, (size_t)ds); }
+        else if (in[0] == 'Z') { uLongf dn = (uLongf)ds; if (uncompress(out + o, &dn, in + 1, (uLong)(cs - 1)) != Z_OK || dn != ds) goto bad; }
+        else goto bad;
+        o += (size_t)ds;
+        q += cs;
+    }
+    free(in);
+    *outn = o;
+    return out;
+bad:
+    free(in); free(out);
+    return NULL;
+}
+
+/* the names found: (key, path) pairs */
+typedef struct nentry { k9 key; char *path; } nentry;
+typedef struct names2 { nentry *e; size_t n, cap; int oom; } names2;
+static int nentry_cmp(const void *a, const void *b)
+{
+    const nentry *x = a, *y = b;
+    const int c = memcmp(x->key.b, y->key.b, 9);
+    return c ? c : strcmp(x->path, y->path);
+}
+
+typedef struct tvctx {
+    const vg_reader *sides;     /* [1] and [2]: the data files */
+    sidx *X;
+    const k9 *vfs; size_t nvfs; /* the build's TVFS keys, sorted */
+    names2 *N;
+    unsigned char *tab; size_t tabcap; unsigned char *buf;
+    char *path;
+    int bad;
+} tvctx;
+
+static unsigned char *tvfs_load(tvctx *T, const k9 *key, size_t *n)
+{
+    sentry probe = { *key, 0, 0 };
+    const sentry *s = bsearch(&probe, T->X->e, T->X->n, sizeof *T->X->e, sentry_cmp);
+    if (!s) return NULL;
+    unsigned char *t = blte_read(&T->sides[s->side], s->at, n, T->tab, T->tabcap);
+    if (t && (*n < 38 || memcmp(t, "TVFS", 4) != 0)) { free(t); return NULL; }
+    return t;
+}
+
+static void name_add(tvctx *T, const unsigned char *key, const char *path, size_t pl)
+{
+    names2 *N = T->N;
+    if (N->n == N->cap) {
+        const size_t c2 = N->cap ? N->cap * 2 : 4096;
+        nentry *ne = c2 > VG_MAX_MEMBERS * 4u ? NULL : realloc(N->e, c2 * sizeof *ne);
+        if (!ne) { N->oom = 1; return; }
+        N->e = ne; N->cap = c2;
+    }
+    nentry *e = &N->e[N->n];
+    memcpy(e->key.b, key, 9);
+    e->path = malloc(pl + 1);
+    if (!e->path) { N->oom = 1; return; }
+    memcpy(e->path, path, pl);
+    e->path[pl] = 0;
+    ++N->n;
+}
+
+static void tvfs_parse(tvctx *T, const unsigned char *t, size_t n, size_t base, int depth);
+
+/* the path table [p, end) of TVFS t, its paths after path[0, base) */
+static void tvfs_walk(tvctx *T, const unsigned char *t, size_t n, size_t p, size_t end, size_t base, int depth, int level)
+{
+    const uint32_t eks = t[6];
+    const uint64_t vo = be32v(t + 20), vs = be32v(t + 24), co = be32v(t + 28), cs = be32v(t + 32);
+    const unsigned cftsz = cs <= 0xFF ? 1 : cs <= 0xFFFF ? 2 : cs <= 0xFFFFFF ? 3 : 4;
+    if (level > 512 || end > n || vo > n || vs > n - vo || co > n || cs > n - co || eks < 9) { T->bad = 1; return; }
+    size_t cur = base;
+    int prev = 0;
+    while (p < end && !T->bad && !T->N->oom) {
+        if (t[p] == 0) { if (cur + 1 > VG_MAX_PATH) { T->bad = 1; return; } T->path[cur++] = '/'; ++p; prev = 0; }
+        if (p < end && t[p] != 0xFF) {
+            const size_t L = t[p];
+            if (L > end - p - 1 || cur + L + 2 > VG_MAX_PATH) { T->bad = 1; return; }
+            if (prev) T->path[cur++] = '/';
+            memcpy(T->path + cur, t + p + 1, L);
+            cur += L;
+            p += 1 + L;
+            prev = 1;
+        }
+        if (p < end && t[p] == 0) { if (cur + 1 > VG_MAX_PATH) { T->bad = 1; return; } T->path[cur++] = '/'; ++p; prev = 0; }
+        if (p < end && t[p] == 0xFF) {
+            if (end - p < 5) { T->bad = 1; return; }
+            const uint32_t v = be32v(t + p + 1);
+            p += 5;
+            if (v & 0x80000000u) {
+                const size_t sz = v & 0x7FFFFFFFu;
+                if (sz < 4 || sz - 4 > end - p) { T->bad = 1; return; }
+                tvfs_walk(T, t, n, p, p + sz - 4, cur, depth, level + 1);
+                p += sz - 4;
+            } else {
+                /* a file: its spans */
+                if (v >= vs) { T->bad = 1; return; }
+                size_t q = (size_t)(vo + v);
+                const unsigned ns = t[q++];
+                if (ns == 0 || (uint64_t)ns * (8 + cftsz) > vo + vs - q) { T->bad = 1; return; }
+                if (ns == 1) {
+                    uint32_t cft = 0;
+                    for (unsigned k = 0; k < cftsz; ++k) cft = cft << 8 | t[q + 8 + k];
+                    if (cft >= cs || eks > cs - cft) { T->bad = 1; return; }
+                    const unsigned char *key = t + co + cft;
+                    const k9 *mnt = bsearch(key, T->vfs, T->nvfs, sizeof *T->vfs, k9cmp);
+                    if (mnt && depth < TVFS_DEPTH) {
+                        size_t sn = 0;
+                        unsigned char *sub = tvfs_load(T, mnt, &sn);
+                        if (sub) {
+                            if (cur + 1 > VG_MAX_PATH) { free(sub); T->bad = 1; return; }
+                            T->path[cur] = '/';   /* (the mount's ':' as a folder) */
+                            tvfs_parse(T, sub, sn, cur + 1, depth + 1);
+                            free(sub);
+                        } else name_add(T, key, T->path, cur);
+                    } else name_add(T, key, T->path, cur);
+                }
+            }
+            cur = base;
+            prev = 0;
+        }
+    }
+}
+
+static void tvfs_parse(tvctx *T, const unsigned char *t, size_t n, size_t base, int depth)
+{
+    if (n < 38 || memcmp(t, "TVFS", 4) != 0) { T->bad = 1; return; }
+    const uint64_t po = be32v(t + 12), ps = be32v(t + 16);
+    if (po > n || ps > n - po) { T->bad = 1; return; }
+    tvfs_walk(T, t, n, (size_t)po, (size_t)(po + ps), base, depth, 0);
+}
+
+/* the build configuration's TVFS keys (vfs-root first), sorted after; *root its root's key */
+static int cfg_keys(const vg_reader *cfg, k9 **out, size_t *n, k9 *root)
+{
+    if (cfg->size == 0 || cfg->size > CFG_MAX) return -1;
+    char *t = malloc((size_t)cfg->size + 1);
+    if (!t || rd(cfg, 0, t, (size_t)cfg->size) != VG_OK) { free(t); return -1; }
+    t[cfg->size] = 0;
+    size_t cap = 64, k = 0;
+    k9 *v = malloc(cap * sizeof *v);
+    int have_root = 0;
+    for (char *line = t; line && *line && v;) {
+        char *nl = strchr(line, '\n');
+        if (nl) *nl = 0;
+        if (!strncmp(line, "vfs-", 4) && !strstr(line, "-size")) {
+            /* "vfs-<x> = <ckey> <ekey>" */
+            char *eq = strstr(line, " = ");
+            char *sp = eq ? strchr(eq + 3, ' ') : NULL;
+            if (sp && strlen(sp + 1) >= 18) {
+                k9 key;
+                int ok = 1;
+                for (int i = 0; i < 9 && ok; ++i) {
+                    unsigned x;
+                    if (sscanf(sp + 1 + 2 * i, "%2x", &x) != 1) ok = 0;
+                    key.b[i] = (unsigned char)x;
+                }
+                if (ok) {
+                    if (k == cap) { cap *= 2; k9 *nv = realloc(v, cap * sizeof *nv); if (!nv) { free(v); v = NULL; break; } v = nv; }
+                    v[k++] = key;
+                    if (!strncmp(line, "vfs-root ", 9)) { *root = key; have_root = 1; }
+                }
+            }
+        }
+        line = nl ? nl + 1 : NULL;
+    }
+    free(t);
+    if (!v || !have_root) { free(v); return -1; }
+    qsort(v, k, sizeof *v, k9cmp);
+    *out = v;
+    *n = k;
+    return 0;
+}
+
+static void names_free(names2 *N) { for (size_t i = 0; i < N->n; ++i) free(N->e[i].path); free(N->e); memset(N, 0, sizeof *N); }
+
+/* every (key, path) the storage names, sorted by key then path */
+static int names_read(const vg_reader *sides, names2 *N, char *err, size_t errlen)
+{
+    memset(N, 0, sizeof *N);
+    sidx X = { 0 };
+    k9 *vfs = NULL, root;
+    size_t nvfs = 0;
+    const size_t tabcap = 24u * CHUNKS_MAX;
+    unsigned char *tab = malloc(tabcap), *buf = malloc(SCAN + 3);
+    char *path = malloc(VG_MAX_PATH + 8);
+    int rc = VG_ERR;
+    if (!tab || !buf || !path) { seterr(err, errlen, WHO ": out of memory"); goto out; }
+    if (cfg_keys(&sides[0], &vfs, &nvfs, &root) != 0) { seterr(err, errlen, WHO ": side input 1 is not a build configuration with a vfs-root"); goto out; }
+    for (uint32_t s = 1; s <= 2; ++s) {
+        entry e;
+        if (!entry_at(&sides[s], 0, 1, &e, NULL, 0)) { seterr(err, errlen, WHO ": side input %u is not a CASC data file", s + 1); goto out; }
+        sidx_walk(&sides[s], s, &X, tab, tabcap, buf);
+    }
+    if (X.oom) { seterr(err, errlen, WHO ": out of memory"); goto out; }
+    qsort(X.e, X.n, sizeof *X.e, sentry_cmp);
+    tvctx T = { sides, &X, vfs, nvfs, N, tab, tabcap, buf, path, 0 };
+    size_t rn = 0;
+    unsigned char *rt = tvfs_load(&T, &root, &rn);
+    if (!rt) { seterr(err, errlen, WHO ": the build's vfs-root is not in the data files"); goto out; }
+    tvfs_parse(&T, rt, rn, 0, 0);
+    free(rt);
+    if (T.bad || N->oom) { seterr(err, errlen, WHO ": the TVFS name tables do not read"); goto out; }
+    qsort(N->e, N->n, sizeof *N->e, nentry_cmp);
+    rc = VG_OK;
+out:
+    free(X.e); free(vfs); free(tab); free(buf); free(path);
+    if (rc != VG_OK) names_free(N);
+    return rc;
+}
+
+/* P with each entry under its paths (its pieces again for each: the plan keeps one piece per range) */
+static int renamed(const vgs_parse *P, const names2 *N, vgs_parse *R)
+{
+    memset(R, 0, sizeof *R);
+    for (size_t i = 0; i < P->nf; ++i) {
+        const vgs_file *f = &P->f[i];
+        /* the key: the file's name, 32 hex digits (version 1's) */
+        k9 key;
+        const char *nm = P->names + f->name_at;
+        if (f->name_n != 32) return VG_ERR;
+        for (int j = 0; j < 9; ++j) { unsigned x; if (sscanf(nm + 2 * j, "%2x", &x) != 1) return VG_ERR; key.b[j] = (unsigned char)x; }
+        nentry probe = { key, (char *)"" };
+        size_t lo = 0, hi = N->n;
+        while (lo < hi) { const size_t mid = (lo + hi) / 2; if (memcmp(N->e[mid].key.b, key.b, 9) < 0) lo = mid + 1; else hi = mid; }
+        (void)probe;
+        size_t k = lo;
+        int named = 0;
+        for (; k < N->n && !memcmp(N->e[k].key.b, key.b, 9); ++k) {
+            vgs_add_file(R, N->e[k].path, strlen(N->e[k].path));
+            for (size_t q = f->first; q < f->first + f->count; ++q) vgs_add_piece(R, P->p[q].at, P->p[q].n, P->p[q].dn, P->p[q].kind);
+            named = 1;
+        }
+        if (!named) {
+            char kn[6 + 32];
+            memcpy(kn, "_keys/", 6);
+            memcpy(kn + 6, nm, 32);
+            vgs_add_file(R, kn, sizeof kn);
+            for (size_t q = f->first; q < f->first + f->count; ++q) vgs_add_piece(R, P->p[q].at, P->p[q].n, P->p[q].dn, P->p[q].kind);
+        }
+    }
+    return R->oom ? VG_ERR : VG_OK;
+}
+
+static int casc2_list_sides(const vg_reader *c, const vg_reader *sides, vg_member_fn fn, void *user, char *err, size_t errlen)
+{
+    names2 N;
+    if (names_read(sides, &N, err, errlen) != VG_OK) return VG_ERR;
+    vgs_parse P, Z, R;
+    if (parse(c, &P, &Z, NULL, err, errlen) != VG_OK) { names_free(&N); return VG_ERR; }
+    int rc = renamed(&P, &N, &R);
+    vgs_parse_free(&P);
+    names_free(&N);
+    if (rc == VG_OK) rc = join(&R, &Z);
+    vgs_parse_free(&Z);
+    if (rc != VG_OK) { vgs_parse_free(&R); seterr(err, errlen, WHO ": out of memory"); return VG_ERR; }
+    R.nf -= 1;
+    rc = vgs_list_parsed(&R, c->size, 0, WHO, fn, user, err, errlen);
+    R.nf += 1;
+    vgs_parse_free(&R);
+    return rc;
+}
+
+static int casc2_decode_sides(const vg_reader *c, const vg_reader *sides, vg_writer *content, vg_writer *record, char *err, size_t errlen)
+{
+    (void)sides;   /* (the content and record are version 1's: the names are list's alone) */
+    vgs_parse P, Z;
+    if (parse(c, &P, &Z, NULL, err, errlen) != VG_OK) return VG_ERR;
+    int rc = join(&P, &Z);
+    vgs_parse_free(&Z);
+    if (rc != VG_OK) { vgs_parse_free(&P); seterr(err, errlen, WHO ": out of memory"); return VG_ERR; }
+    vgs_stats st;
+    rc = vgs_decode_parsed(c, &P, MAGIC2, WHO, content, record, &st, err, errlen);
+    vgs_parse_free(&P);
+    if (rc == VG_OK && st.raw) { seterr(err, errlen, WHO ": %llu chunks do not decode to their stated sizes", (unsigned long long)st.raw); return VG_ERR; }
+    return rc;
+}
+
+static uint64_t casc2_encoded_size_sides(const vg_reader *content, const vg_reader *record, const vg_reader *sides, char *err, size_t errlen)
+{
+    (void)sides;
+    return vgs_encoded_size(MAGIC2, WHO, content, record, err, errlen);
+}
+
+static void *casc2_encoder_open_sides(const vg_reader *content, const vg_reader *record, const vg_reader *sides, char *err, size_t errlen)
+{
+    (void)sides;
+    return vgs_encoder_open(MAGIC2, WHO, content, record, err, errlen);
+}
+
+const vg_plugin vg_plugin_casc2 = {
+    VG_PLUGIN_ABI, "CASC", 2,
+    "Blizzard CASC data file (side inputs: the build configuration, then the storage's two data files): every BLTE entry "
+    "of plain and zlib chunks as its decoded file under each game path the storage's TVFS tables give it (else its key)",
+    casc_recognise, NULL, NULL, NULL, NULL, vgs_encode, vgs_encoder_close,
+    3, casc2_list_sides, casc2_decode_sides, casc2_encoded_size_sides, casc2_encoder_open_sides
 };
