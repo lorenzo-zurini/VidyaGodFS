@@ -219,6 +219,7 @@ extern const vg_plugin vg_plugin_cpabnm;
 /* arc-gamekeys */
 extern const vg_plugin vg_plugin_wogbin;
 extern const vg_plugin vg_plugin_halotea;
+extern const vg_plugin vg_plugin_sampsaa;
 /* (end arc-gamekeys) */
 /* (end archives-1221) */
 const vg_plugin *const vg_plugins[] = {
@@ -432,6 +433,7 @@ const vg_plugin *const vg_plugins[] = {
     /* arc-gamekeys */
     &vg_plugin_wogbin,
     &vg_plugin_halotea,
+    &vg_plugin_sampsaa,
     /* (end arc-gamekeys) */
     /* (end archives-1221) */
     NULL

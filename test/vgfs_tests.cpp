@@ -13112,9 +13112,10 @@ TEST(arc_codecs_through_the_host) {
 }
 
 // ==========================================================================
-// arc-gamekeys (12-22; their own tests: test/plugins/test_wogbin.c, test_halotea.c): a World of Goo PC .bin (AES-192-CBC,
-// the game's key, the XML then the debug heap's guard bytes and zeros), a Mac one (the rolling XOR) and a Halo shader file
-// (TEA, an MD5 trailer) decoded through the host and made again bit for bit by CodedSource.
+// arc-gamekeys (12-22; their own tests: test/plugins/test_wogbin.c, test_halotea.c, test_sampsaa.c): a World of Goo PC .bin (AES-192-CBC,
+// the game's key, the XML then the debug heap's guard bytes and zeros), a Mac one (the rolling XOR), a Halo shader file
+// (TEA, an MD5 trailer) and an SA-MP archive (chained XTEA, decoy entries) decoded through the host and made again bit
+// for bit by CodedSource.
 // ==========================================================================
 TEST(arc_gamekeys_through_the_host) {
     std::string Xml = "<?xml version=\"1.0\"?>\n<strings>\n";
@@ -13167,5 +13168,63 @@ TEST(arc_gamekeys_through_the_host) {
         if (A.size() % 8) Enc(A.size() - 8);
         NxCoded X = NxRound("HALOTEA", 1, A);
         CHECK(X.Ok && X.Ms.size() == 1 && X.Ms[0].path == "data" && X.C == Body && X.R.size() == 9);
+    }
+    // ---- SAMPSAA: two files (gta.dat in slot 5, then a file of an unknown name in slot 9), 254 decoy entries
+    {
+        auto L2 = [](const std::string &S) {
+            uint32_t A = 0x9E3779B9u, B = A, C = 0x12345678u, Len = uint32_t(S.size()), I = 0;
+            auto Mix = [&]() { A-=B;A-=C;A^=(C>>13);B-=C;B-=A;B^=(A<<8);C-=A;C-=B;C^=(B>>13);A-=B;A-=C;A^=(C>>12);B-=C;B-=A;B^=(A<<16);C-=A;C-=B;C^=(B>>5);A-=B;A-=C;A^=(C>>3);B-=C;B-=A;B^=(A<<10);C-=A;C-=B;C^=(B>>15); };
+            auto K = [&](uint32_t J) { return uint32_t(uint8_t(S[J])); };
+            for (; Len - I >= 12; I += 12) {
+                A += K(I) | K(I + 1) << 8 | K(I + 2) << 16 | K(I + 3) << 24; B += K(I + 4) | K(I + 5) << 8 | K(I + 6) << 16 | K(I + 7) << 24;
+                C += K(I + 8) | K(I + 9) << 8 | K(I + 10) << 16 | K(I + 11) << 24; Mix();
+            }
+            C += Len;
+            static const unsigned Sh[11] = { 0, 8, 16, 24, 0, 8, 16, 24, 8, 16, 24 };
+            for (uint32_t J = 0; I + J < Len; ++J) (J < 4 ? A : J < 8 ? B : C) += K(I + J) << Sh[J];
+            Mix();
+            return C;
+        };
+        auto Obf = [](uint32_t D, uint32_t H) { const uint32_t X = D ^ H; return (((X >> 13) ^ 0x3D3E7u) & 0x7FFFFu) | (((X & 0x1FFFu) << 19) ^ 0xC1000000u); };
+        auto Chain = [](uint32_t K[4], uint8_t *P, size_t N) {
+            for (size_t I = 0; I + 8 <= N; I += 8) {
+                uint32_t V[2]; std::memcpy(V, P + I, 8); vg_xtea_encrypt(K, V); std::memcpy(P + I, V, 8);
+                K[0] ^= V[0]; K[1] ^= V[1]; K[2] ^= V[0]; K[3] ^= V[1];
+            }
+        };
+        std::mt19937 Rg(5);
+        const std::vector<std::pair<std::string, size_t>> Fs = { { "gta.dat", 3000 }, { "my_mod.dat", 2048 } };
+        std::vector<uint8_t> A(256 + 6144 + 2176), Tab(2048);
+        for (auto &B : A) B = uint8_t(Rg());
+        for (auto &B : Tab) B = uint8_t(Rg());
+        const uint32_t Hb = (uint32_t(Rg()) & ~(0xFFu << 5)) | (189u << 5), Ha = (0x83433u | 2u << 20 | 128u << 23) ^ Hb;
+        for (int I = 0; I < 4; ++I) { A[248 + I] = uint8_t(Ha >> (8 * I)); A[252 + I] = uint8_t(Hb >> (8 * I)); }
+        auto Put = [&](unsigned E, uint32_t H, uint32_t D) { const uint32_t W = Obf(D, H); for (int I = 0; I < 4; ++I) { Tab[8 * E + I] = uint8_t(H >> (8 * I)); Tab[8 * E + 4 + I] = uint8_t(W >> (8 * I)); } };
+        for (unsigned E = 0; E < 256; ++E) Put(E, uint32_t(Rg()), uint32_t(Rg() % 0xFFFFFF) << 8 | E);
+        Put(5, L2(Fs[0].first), uint32_t(Fs[0].second) << 8 | 189);
+        Put(9, L2(Fs[1].first), uint32_t(Fs[1].second) << 8 | 5);
+        std::vector<uint8_t> Want;
+        for (size_t F = 0, At = 256; F < 2; ++F) {
+            for (size_t I = 0; I < Fs[F].second; ++I) A[At + I] = uint8_t(Xml[(I * 7 + F) % Xml.size()]);
+            Want.insert(Want.end(), A.begin() + long(At), A.begin() + long(At + Fs[F].second));
+            uint32_t K[4];
+            std::memcpy(K, &Tab[L2(Fs[F].first) % 2032], 16);
+            const size_t Pn = (Fs[F].second + 2047) / 2048 * 2048;
+            Chain(K, &A[At], Pn);
+            At += Pn;
+        }
+        std::memcpy(&A[256 + 6144], Tab.data(), 2048);
+        static const uint8_t Kx[16] = { 0xb9, 0xea, 0x40, 0x0a, 0xa3, 0x1f, 0x01, 0x23, 0xb0, 0xea, 0x46, 0x64, 0x78, 0xaf, 0x50, 0x80 };
+        uint32_t K[4];
+        uint8_t Kb[16];
+        for (int I = 0; I < 16; ++I) Kb[I] = Kx[I] ^ 0xAA;
+        std::memcpy(K, Kb, 16);
+        Chain(K, &A[256 + 6144], 2048);
+        NxCoded X = NxRound("SAMPSAA", 1, A);
+        char Hex[16];
+        std::snprintf(Hex, sizeof Hex, "%08x", unsigned(L2("my_mod.dat")));
+        const plugins::Member *G = NxFind(X.Ms, "gta.dat"), *U = NxFind(X.Ms, Hex);
+        CHECK(X.Ok && X.Ms.size() == 2 && G && U && X.C == Want && G->size == 3000 && U->size == 2048);
+        CHECK(X.R.size() == 10 + 256 + 2048 + 128 + (4096 - 3000 - 2048 + 2048));
     }
 }
