@@ -412,3 +412,317 @@ const vg_plugin vg_plugin_neolite = {
     neolite_recognise, neolite_list, neolite_decode, neolite_encoded_size, neolite_encoder_open, neolite_encode, neolite_encoder_close,
     0, NULL, NULL, NULL, NULL   /* no side inputs */
 };
+
+/* ====================================================================================================================
+ * VERSION 2: as version 1 (its files decode to the same content and record, layout NEOLITE/1), and NeoLite 2.x
+ * ("ExeLock Executable File Protector, (c) 1998-2001 StratusBurg, portions (c) 1997-2001 Lee Hasiuk": no licence, date or
+ * key check in its stub, an executable compressor; RollerCoaster Tycoon's RCT.EXE and RollerCoaster Tycoon 2's RCT2.EXE).
+ *
+ * THE FORMAT (read from the stub at its entry, RVA 0x44628a in RCT.EXE, and from the code it unpacks): a section ".neolit"
+ * holds the stub; the packed sections keep raw pointers of 0. Right after .neolit's raw data, the overlay: 96 19 18 04, a
+ * header of 0x54 bytes (+0x0c and +0x14: the decoded sizes of the stub's two second-stage blobs; +0x1c: the section
+ * count n, at most 96), n entries of 16 bytes (the section's index in the section table, its characteristics, its
+ * decoded size, its coded size), then:
+ *   - the two BLOBS (the stub's second stage: its code and its tables), each 16-bit-headed blocks: h with bit 15 set is
+ *     a block of NeoLite's LZ (nlz.h) in the next h & 0x7fff bytes (it may end before them), else h + 1 stored bytes;
+ *     blocks follow until the blob's decoded size is reached exactly;
+ *   - every section as one DEFLATE64 stream (d64.h) of exactly its coded size, decoding to exactly its decoded size;
+ *   - what follows (two bytes in both real files) to the file's end.
+ * Bit 5 of a section's characteristics is passed to the section decoder as a flag; the decoded bytes are what its
+ * Deflate64 decoder writes (its writer copies them as they are).
+ *
+ * CONTENT: the stub (bytes 0 to the overlay, stored), then the two blobs' and every section's decoded bytes. MEMBERS:
+ * "stub.exe", "stub.stage2.0.bin", "stub.stage2.1.bin", "section<i><name>" per section.
+ * RECORD LAYOUT NEOLITE/2 (segrec.h, trailer magic "VGNEOL02", no head). Segments: SR_STORED (the stub), SR_RAW (the
+ * header and table), K_BLOB (3: per block u16 h; a coded block then u32 the ops' length, its ops (nlz.h), u32 the
+ * length of the bytes after its stream inside its h & 0x7fff and those bytes; a stored block nothing more) for each blob,
+ * K_D64 (4: d64.h's token record) for each section, SR_RAW (what follows). A blob or section that does not decode is
+ * SR_RAW (and not listed).
+ * ==================================================================================================================== */
+#include "d64.h"
+#include "nlz.h"
+
+enum { K_BLOB = SR_CODED, K_D64 = SR_CODED + 1 };
+
+typedef struct neo2 {
+    uint64_t E, tab;
+    uint32_t ns, blob[2];
+    uint32_t sec[MAX_NS], dsize[MAX_NS], csize[MAX_NS];
+    char name[MAX_NS][9];
+} neo2;
+
+static int read_neo2(const vg_reader *c, neo2 *N)
+{
+    memset(N, 0, sizeof *N);
+    unsigned char h[64], ph[24], sh[40], oh[0x54];
+    if (sr_rd(c, 0, h, 64) != VG_OK || h[0] != 'M' || h[1] != 'Z') return VG_ERR;
+    uint64_t pe = le32(h + 60);
+    if (sr_rd(c, pe, ph, 24) != VG_OK || memcmp(ph, "PE\0\0", 4) != 0) return VG_ERR;
+    uint32_t nsec = (uint32_t)ph[6] | (uint32_t)ph[7] << 8, opt = (uint32_t)ph[20] | (uint32_t)ph[21] << 8;
+    if (nsec == 0 || nsec > PEH_MAX_SECTIONS) return VG_ERR;
+    uint64_t st = pe + 24 + opt;
+    int found = 0;
+    for (uint32_t i = 0; i < nsec && !found; ++i) {
+        if (sr_rd(c, st + 40ull * i, sh, 40) != VG_OK) return VG_ERR;
+        if (memcmp(sh, ".neolit", 8) == 0) { N->E = (uint64_t)le32(sh + 20) + le32(sh + 16); found = 1; }
+    }
+    if (!found || sr_rd(c, N->E, oh, sizeof oh) != VG_OK || le32(oh) != MAGIC_) return VG_ERR;
+    N->blob[0] = le32(oh + 0x0c); N->blob[1] = le32(oh + 0x14); N->ns = le32(oh + 0x1c);
+    if (N->ns == 0 || N->ns > MAX_NS || N->blob[0] > SR_MAX_SEG || N->blob[1] > SR_MAX_SEG) return VG_ERR;
+    N->tab = N->E + 0x54;
+    for (uint32_t i = 0; i < N->ns; ++i) {
+        unsigned char e[16];
+        if (sr_rd(c, N->tab + 16ull * i, e, 16) != VG_OK) return VG_ERR;
+        N->sec[i] = le32(e); N->dsize[i] = le32(e + 8); N->csize[i] = le32(e + 12);
+        if (N->sec[i] >= nsec || N->dsize[i] > SR_MAX_SEG || N->csize[i] > SR_MAX_SEG || sr_rd(c, st + 40ull * N->sec[i], sh, 40) != VG_OK) return VG_ERR;
+        memcpy(N->name[i], sh, 8);
+        for (int j = 0; j < 8; ++j) {
+            unsigned char ch = (unsigned char)N->name[i][j];
+            if (ch == 0) break;
+            if (ch < 0x21 || ch > 0x7e || ch == '/' || ch == '\\') N->name[i][j] = '_';
+        }
+    }
+    return VG_OK;
+}
+
+/* a growing buffer */
+typedef struct gbuf { unsigned char *p; size_t n, cap; int oom; } gbuf;
+static void gput(gbuf *b, const void *d, size_t n)
+{
+    if (b->oom || !n) return;
+    if (b->n + n > b->cap) {
+        size_t c = b->cap ? b->cap * 2 : 4096;
+        while (c < b->n + n) c *= 2;
+        unsigned char *q = realloc(b->p, c);
+        if (!q) { b->oom = 1; return; }
+        b->p = q; b->cap = c;
+    }
+    memcpy(b->p + b->n, d, n); b->n += n;
+}
+static void gput32(gbuf *b, uint32_t v) { unsigned char t[4]; st32(t, v); gput(b, t, 4); }
+
+/* a blob at `at`: its coded length (*len), decoded bytes (dec, `size` of them) and record. VG_OK or VG_ERR. */
+static int blob_read(const vg_reader *c, uint64_t at, uint32_t size, uint64_t *len, gbuf *dec, gbuf *rec)
+{
+    unsigned char *bb = malloc(NLZ_MAX_IN), *out = malloc(NLZ_MAX_OUT), *ops = malloc(NLZ_MAX_IN);
+    int rc = VG_ERR;
+    uint64_t p = at;
+    if (!bb || !out || !ops) goto done;
+    while (dec->n < size) {
+        unsigned char hb[2];
+        if (sr_rd(c, p, hb, 2) != VG_OK) goto done;
+        unsigned h = (unsigned)hb[0] | (unsigned)hb[1] << 8;
+        p += 2;
+        gput(rec, hb, 2);
+        if (h & 0x8000) {
+            size_t n = h & 0x7fff, outn, used, opsn;
+            if (sr_rd(c, p, bb, n) != VG_OK || nlz_decode(bb, n, out, &outn, &used, ops, &opsn) != 0) goto done;
+            gput32(rec, (uint32_t)opsn); gput(rec, ops, opsn);
+            gput32(rec, (uint32_t)(n - used)); gput(rec, bb + used, n - used);
+            gput(dec, out, outn);
+            p += n;
+        } else {
+            size_t n = (size_t)h + 1;
+            if (sr_rd(c, p, bb, n) != VG_OK) goto done;
+            gput(dec, bb, n);
+            p += n;
+        }
+        if (dec->oom || rec->oom || dec->n > size) goto done;
+    }
+    *len = p - at;
+    rc = VG_OK;
+done:
+    free(bb); free(out); free(ops);
+    return rc;
+}
+
+/* a blob again from its decoded bytes and record, into out (exactly n bytes) */
+static int blob_make(const unsigned char *dec, size_t decn, const unsigned char *rec, size_t recn, unsigned char *out, size_t n)
+{
+    size_t r = 0, d = 0, o = 0;
+    while (r < recn) {
+        if (recn - r < 2 || n - o < 2) return VG_ERR;
+        unsigned h = (unsigned)rec[r] | (unsigned)rec[r + 1] << 8;
+        memcpy(out + o, rec + r, 2); r += 2; o += 2;
+        if (h & 0x8000) {
+            size_t len = h & 0x7fff;
+            if (recn - r < 4) return VG_ERR;
+            size_t opsn = le32(rec + r); r += 4;
+            if (opsn > recn - r || len > n - o) return VG_ERR;
+            size_t made, used;
+            if (nlz_encode(dec + d, decn - d, rec + r, opsn, out + o, len, &made, &used) != 0) return VG_ERR;
+            r += opsn; d += used; o += made;
+            if (recn - r < 4) return VG_ERR;
+            size_t tn = le32(rec + r); r += 4;
+            if (tn > recn - r || made + tn != len) return VG_ERR;
+            memcpy(out + o, rec + r, tn); r += tn; o += tn;
+        } else {
+            size_t len = (size_t)h + 1;
+            if (len > decn - d || len > n - o) return VG_ERR;
+            memcpy(out + o, dec + d, len); d += len; o += len;
+        }
+    }
+    return o == n && d == decn ? VG_OK : VG_ERR;
+}
+
+static int g2_check(const sr_seg *s, char *err, size_t errlen)
+{
+    if ((s->kind != K_BLOB && s->kind != K_D64) || s->c_n > SR_MAX_SEG || s->r_n > SR_MAX_SEG) {
+        sr_seterr(err, errlen, WHO ": a segment's sizes do not fit its kind");
+        return VG_ERR;
+    }
+    return VG_OK;
+}
+static int gen2(void *state, sr_src *src, uint64_t i, const sr_seg *s, const unsigned char *content, const unsigned char *rec,
+                unsigned char *out, char *err, size_t errlen)
+{
+    (void)state; (void)src; (void)i;
+    if (s->kind == K_BLOB) {
+        if (blob_make(content, (size_t)s->c_n, rec, (size_t)s->r_n, out, (size_t)s->n) != VG_OK) { sr_seterr(err, errlen, WHO ": a blob is not made again"); return VG_ERR; }
+        return VG_OK;
+    }
+    size_t made;
+    if (d64_encode(content, (size_t)s->c_n, rec, (size_t)s->r_n, out, (size_t)s->n, &made) != D64_OK || made != s->n) {
+        sr_seterr(err, errlen, WHO ": a Deflate64 stream is not made again");
+        return VG_ERR;
+    }
+    return VG_OK;
+}
+
+static const sr_plugin SP2 = { WHO, { 'V', 'G', 'N', 'E', 'O', 'L', '0', '2' }, 2, gen2, g_new, g_free, g2_check };
+
+/* the walk: one callback per piece (kind: K_BLOB or K_D64; ok: it decoded; dec/rec its decoded bytes and record) */
+typedef int (*piece_fn)(void *u, int kind, uint32_t i, uint64_t at, uint64_t len, int ok, const gbuf *dec, const gbuf *rec);
+
+static int walk2(const vg_reader *c, const neo2 *N, piece_fn fn, void *u, uint64_t *end, char *err, size_t errlen)
+{
+    gbuf dec = { 0 }, rec = { 0 };
+    unsigned char *in = NULL;
+    int rc = VG_ERR;
+    uint64_t at = N->tab + 16ull * N->ns;
+    for (int b = 0; b < 2; ++b) {
+        uint64_t len = 0;
+        dec.n = rec.n = 0;
+        if (blob_read(c, at, N->blob[b], &len, &dec, &rec) != VG_OK) { sr_seterr(err, errlen, WHO ": the stub's blob %d does not decode", b); goto out; }
+        if (fn(u, K_BLOB, (uint32_t)b, at, len, 1, &dec, &rec)) goto out;
+        at += len;
+    }
+    for (uint32_t i = 0; i < N->ns; ++i) {
+        uint64_t n = N->csize[i];
+        if (at > c->size || n > c->size - at) { sr_seterr(err, errlen, WHO ": section %u runs past the end", i); goto out; }
+        free(in);
+        in = malloc(n ? (size_t)n : 1);
+        dec.n = rec.n = 0;
+        size_t rb = d64_record_bound((size_t)n);
+        if (!in || sr_rd(c, at, in, (size_t)n) != VG_OK) { sr_seterr(err, errlen, WHO ": out of memory or a read"); goto out; }
+        if (dec.cap < N->dsize[i] + 1u) { unsigned char *q = realloc(dec.p, N->dsize[i] + 1u); if (!q) goto out; dec.p = q; dec.cap = N->dsize[i] + 1u; }
+        if (rec.cap < rb) { unsigned char *q = realloc(rec.p, rb); if (!q) goto out; rec.p = q; rec.cap = rb; }
+        size_t used = 0, outn = 0, recn = 0;
+        int ok = d64_decode(in, (size_t)n, &used, dec.p, N->dsize[i] + 1u, &outn, rec.p, rb, &recn) == D64_OK && used == n && outn == N->dsize[i];
+        dec.n = ok ? outn : 0; rec.n = ok ? recn : 0;
+        if (fn(u, K_D64, i, at, n, ok, &dec, &rec)) goto out;
+        at += n;
+    }
+    *end = at;
+    rc = VG_OK;
+out:
+    free(dec.p); free(rec.p); free(in);
+    return rc;
+}
+
+typedef struct lst2 { sr_list *l; const neo2 *N; uint64_t cat; char *err; size_t errlen; } lst2;
+static int l2_piece(void *u, int kind, uint32_t i, uint64_t at, uint64_t len, int ok, const gbuf *dec, const gbuf *rec)
+{
+    (void)at; (void)len; (void)rec;
+    lst2 *L = u;
+    if (!ok) return 0;
+    char nm[48];
+    if (kind == K_BLOB) snprintf(nm, sizeof nm, "stub.stage2.%u.bin", i);
+    else snprintf(nm, sizeof nm, "section%u%s", L->N->sec[i], L->N->name[i]);
+    if (sr_list_add(L->l, (const unsigned char *)nm, strlen(nm), L->cat, dec->n, L->err, L->errlen) != VG_OK) return 1;
+    L->cat += dec->n;
+    return 0;
+}
+
+static int neolite2_list(const vg_reader *c, vg_member_fn fn, void *user, char *err, size_t errlen)
+{
+    neo2 *N = malloc(sizeof *N);
+    if (!N) { sr_seterr(err, errlen, WHO ": out of memory"); return VG_ERR; }
+    if (read_neo2(c, N) != VG_OK) { free(N); return neolite_list(c, fn, user, err, errlen); }
+    int rc = VG_ERR;
+    lst2 L = { sr_list_new(), N, N->E, err, errlen };
+    if (!L.l) { sr_seterr(err, errlen, WHO ": out of memory"); goto out; }
+    if (sr_list_add(L.l, (const unsigned char *)"stub.exe", 8, 0, N->E, err, errlen) != VG_OK) goto out;
+    uint64_t end;
+    if (walk2(c, N, l2_piece, &L, &end, err, errlen) == VG_OK) rc = sr_list_emit(L.l, fn, user, err, errlen);
+out:
+    sr_list_free(L.l);
+    free(N);
+    return rc;
+}
+
+typedef struct dst2 { sr_build *b; const vg_reader *c; unsigned char *orig; char *err; size_t errlen; } dst2;
+static int d2_piece(void *u, int kind, uint32_t i, uint64_t at, uint64_t len, int ok, const gbuf *dec, const gbuf *rec)
+{
+    (void)i;
+    dst2 *D = u;
+    if (ok && len <= SR_MAX_SEG) {
+        unsigned char *o = realloc(D->orig, len ? (size_t)len : 1);
+        if (!o) { sr_seterr(D->err, D->errlen, WHO ": out of memory"); return 1; }
+        D->orig = o;
+        if (sr_rd(D->c, at, D->orig, (size_t)len) != VG_OK) { sr_seterr(D->err, D->errlen, WHO ": a piece does not read"); return 1; }
+        int r = sr_check(D->b, sr_build_count(D->b), (uint32_t)kind, 0, D->orig, len, dec->p, dec->n, rec->p, rec->n, D->err, D->errlen);
+        if (r < 0) return 1;
+        if (r) return sr_put(D->b, (uint32_t)kind, 0, len, dec->p, dec->n, rec->p, rec->n, D->err, D->errlen) != VG_OK;
+        return sr_keep(D->b, D->orig, len, dec->p, dec->n, D->err, D->errlen) != VG_OK;
+    }
+    return sr_raw(D->b, D->c, at, len, D->err, D->errlen) != VG_OK;
+}
+
+static int neolite2_decode(const vg_reader *c, vg_writer *content, vg_writer *record, char *err, size_t errlen)
+{
+    if (err && errlen) err[0] = 0;
+    neo2 *N = malloc(sizeof *N);
+    if (!N) { sr_seterr(err, errlen, WHO ": out of memory"); return VG_ERR; }
+    if (read_neo2(c, N) != VG_OK) { free(N); return neolite_decode(c, content, record, err, errlen); }
+    dst2 D = { sr_build_new(&SP2, content, record, NULL, 0, err, errlen), c, NULL, err, errlen };
+    int rc = VG_ERR;
+    if (!D.b) goto out;
+    if (sr_stored(D.b, c, 0, N->E, err, errlen) != VG_OK) goto out;
+    if (sr_raw(D.b, c, N->E, 0x54 + 16ull * N->ns, err, errlen) != VG_OK) goto out;
+    uint64_t end;
+    if (walk2(c, N, d2_piece, &D, &end, err, errlen) != VG_OK) goto out;
+    if (end < c->size && sr_raw(D.b, c, end, c->size - end, err, errlen) != VG_OK) goto out;
+    rc = sr_finish(D.b, c->size, err, errlen);
+out:
+    sr_build_free(D.b);
+    free(D.orig); free(N);
+    return rc;
+}
+
+static int neolite2_recognise(const vg_reader *c)
+{
+    neo2 *N = malloc(sizeof *N);
+    if (!N) return 0;
+    int ok = read_neo2(c, N) == VG_OK;
+    free(N);
+    return ok || neolite_recognise(c);
+}
+
+/* a record of either layout: its trailer's magic says which */
+static const sr_plugin *which(const vg_reader *record)
+{
+    unsigned char m[8];
+    if (record->size < SR_TRAILER || sr_rd(record, record->size - SR_TRAILER, m, 8) != VG_OK) return &SP2;
+    return memcmp(m, SP.magic, 8) == 0 ? &SP : &SP2;
+}
+static uint64_t neolite2_encoded_size(const vg_reader *content, const vg_reader *record, char *err, size_t errlen) { return sr_encoded_size(which(record), content, record, err, errlen); }
+static void *neolite2_encoder_open(const vg_reader *content, const vg_reader *record, char *err, size_t errlen) { return sr_enc_open(which(record), content, record, err, errlen); }
+
+const vg_plugin vg_plugin_neolite2 = {
+    VG_PLUGIN_ABI, "NEOLITE", 2,
+    "Windows programs packed by NeoLite: as version 1, and NeoLite 2.x (StratusBurg's ExeLock core: RollerCoaster Tycoon 1 "
+    "and 2): the stub's second stage (NeoLite's LZ, kept as ops) and every section (Deflate64, kept as tokens)",
+    neolite2_recognise, neolite2_list, neolite2_decode, neolite2_encoded_size, neolite2_encoder_open, neolite_encode, neolite_encoder_close,
+    0, NULL, NULL, NULL, NULL   /* no side inputs */
+};

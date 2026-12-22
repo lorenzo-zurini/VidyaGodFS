@@ -291,6 +291,9 @@ extern const vg_plugin vg_plugin_pecab;
 extern const vg_plugin vg_plugin_starkit;
 extern const vg_plugin vg_plugin_neolite;
 /* (end arc-installers2) */
+/* arc-installers2-b */
+extern const vg_plugin vg_plugin_neolite2;
+/* (end arc-installers2-b) */
 /* (end archives-1221) */
 const vg_plugin *const vg_plugins[] = {
     &vg_plugin_afs,
@@ -575,6 +578,9 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_starkit,
     &vg_plugin_neolite,
     /* (end arc-installers2) */
+    /* arc-installers2-b */
+    &vg_plugin_neolite2,
+    /* (end arc-installers2-b) */
     /* (end archives-1221) */
     NULL
 };
