@@ -1201,7 +1201,7 @@ static int r3_ppm_unit(r3_dec *d, bitr *b, int cont, int *eof, char *err, size_t
             int nc = r3ppm_char(d->ppm);
             if (nc < 0) { seterr(err, errlen, "rar3: a PPM block does not decode"); return -1; }
             if (nc == 0) { d->ppm_mode = 0; d->tables_read = 0; break; }
-            if (nc == 2) { *eof = 1; break; }
+            if (nc == 2) { *eof = 1; d->ppm_mode = 0; d->tables_read = 0; break; }   /* the next solid file reads its tables (or a PPM header) */
             if (nc == 3) {
                 int first = r3ppm_char(d->ppm);
                 if (first < 0) return -1;
@@ -1377,7 +1377,7 @@ static uint32_t pred_long(pred *P, size_t pos, uint32_t l0)
         size_t d = pos - q;
         if (q >= pos || d > P->dict) return 0;
         uint32_t need = l0 + (d >= 0x2000) + (d >= 0x40000);
-        if (pos + need <= P->n) {
+        if (pos + need <= P->n && P->w[q + need - 1] == P->w[pos + need - 1]) {
             uint32_t m = 0;
             while (m < need && P->w[q + m] == P->w[pos + m]) ++m;
             if (m == need) return (uint32_t)d;
@@ -1423,6 +1423,9 @@ static int put_dist(bitw *w, const huff *hd, const huff *hl, uint32_t dist, uint
 
 enum { WALK_BUILD = 0, WALK_CONVERT = 1 };
 
+#define RICE_ESC 24
+static inline unsigned rice_k(uint32_t mean8) { uint32_t m = mean8 >> 3; unsigned k = 0; while ((m >> k) > 1) ++k; return k; }
+
 typedef struct gamma_r { const uint8_t *p; size_t n; uint64_t bit, end; } gamma_r;
 
 static int walk(int mode, const uint8_t *rec, size_t rn, const rhead *h, const uint8_t *W, size_t cn, pred *P, size_t pbase,
@@ -1446,6 +1449,7 @@ static int walk(int mode, const uint8_t *rec, size_t rn, const rhead *h, const u
     uint8_t xval = 0;
     if (xleft) { uint64_t g; get_v(rec, rn, &xi, &g); xnext = g; xval = rec[xi++]; xleft--; }
     int pending = (h->flags & 1) != 0;
+    uint32_t rmean = 8;                         /* (layout 2) the runs' running mean, times 8 */
     /* OUT: bits that go to the stream (build: written; convert: counted, and copied to k2 unless dropped) */
 #define OUTB(v, nb) do { unsigned nb2_ = (nb); if (mode == WALK_BUILD) bw_put(o, (v), nb2_); obits += nb2_; } while (0)
 #define KPEEK kb_peek16(&K)
@@ -1459,20 +1463,38 @@ static int walk(int mode, const uint8_t *rec, size_t rn, const rhead *h, const u
             if (t < ntok) { if (get_v(rec, rn, &ri, &run)) goto bad; }
             else run = h->frun;
         } else {
-            unsigned z = 0;
+            /* an adaptive Rice code: q = run >> k ones and a zero, then k low bits; 24 ones: a gamma code of run + 1 */
+            unsigned rk = rice_k(rmean), q = 0;
             uint32_t b1;
-            for (;;) { KREAD(1, b1); if (b1) break; if (++z > 62) goto bad; }
-            run = 1;
-            for (unsigned q = 0; q < z; ++q) { KREAD(1, b1); run = run << 1 | b1; }
-            run -= 1;
+            for (;;) { KREAD(1, b1); if (!b1) break; if (++q == RICE_ESC) break; }
+            if (q < RICE_ESC) {
+                run = (uint64_t)q << rk;
+                for (unsigned z = rk; z-- > 0;) { KREAD(1, b1); run |= (uint64_t)b1 << z; }
+            } else {
+                unsigned z = 0;
+                for (;;) { KREAD(1, b1); if (b1) break; if (++z > 62) goto bad; }
+                run = 1;
+                for (unsigned zz = 0; zz < z; ++zz) { KREAD(1, b1); run = run << 1 | b1; }
+                run -= 1;
+            }
         }
-        if (mode == WALK_CONVERT) {   /* the run as a gamma code */
-            uint64_t v = run + 1;
-            unsigned nb = 0;
-            while ((v >> nb) > 1) ++nb;
-            for (unsigned q = 0; q < nb; ++q) bw_put(k2, 0, 1);
-            for (unsigned q = nb + 1; q-- > 0;) bw_put(k2, (uint32_t)(v >> q) & 1, 1);
+        if (mode == WALK_CONVERT) {
+            unsigned rk = rice_k(rmean);
+            uint64_t q = run >> rk;
+            if (q < RICE_ESC) {
+                for (uint64_t z = 0; z < q; ++z) bw_put(k2, 1, 1);
+                bw_put(k2, 0, 1);
+                for (unsigned z = rk; z-- > 0;) bw_put(k2, (uint32_t)(run >> z) & 1, 1);
+            } else {
+                for (unsigned z = 0; z < RICE_ESC; ++z) bw_put(k2, 1, 1);
+                uint64_t v = run + 1;
+                unsigned nb = 0;
+                while ((v >> nb) > 1) ++nb;
+                for (unsigned z = 0; z < nb; ++z) bw_put(k2, 0, 1);
+                for (unsigned z = nb + 1; z-- > 0;) bw_put(k2, (uint32_t)(v >> z) & 1, 1);
+            }
         }
+        rmean = rmean - (rmean >> 3) + (run > (1u << 24) ? (1u << 24) : (uint32_t)run);
         for (uint64_t r = 0; r < run; ++r, ++lit, ++pos) {
             uint8_t c;
             if (lit == xnext) {

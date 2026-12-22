@@ -89,8 +89,10 @@ int r3_file(r3_dec *d, r3_input *in, uint64_t packed_n, uint64_t unp, int solid,
 int r3_build(const uint8_t *rec, size_t rn, const uint8_t *content, size_t cn, uint8_t *out, size_t n, char *err, size_t errlen);
 
 /* THE MODEL LAYOUT (R3LZ/2): layout 1's head (version byte 2) up to the explicit literals, then varints: the dictionary,
- * the number of tokens, the kept bits' count; then the kept bits, where each token's run of literals is an Elias gamma
- * code of run + 1 (the run after the last token too), and an explicit distance the PREDICTOR finds again is not kept: a
+ * the number of tokens, the kept bits' count; then the kept bits, where each token's run of literals (the run after the last token
+ * too) is an adaptive Rice code: with m the runs' running mean times 8 (8 at first; after each run, m - m/8 + the run, at
+ * most 2^24) and k the bit length of m/8 less one (0 for m/8 < 2), the run's high part as that many one bits and a zero, then
+ * its k low bits; 24 one bits and an Elias gamma code of run + 1 for a run whose high part is 24 or more, and an explicit distance the PREDICTOR finds again is not kept: a
  * short match (two bytes, distance up to 256) keeps one bit after its symbol (1: the nearest place, 1 to 256 back, whose
  * two bytes match; 0: its distance bits follow), a long match one bit after its length bits (1: the nearest place, up to
  * the dictionary back, where at least its length matches (its length with the one or two bytes far distances add), as
