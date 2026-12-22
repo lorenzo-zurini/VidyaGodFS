@@ -15,6 +15,7 @@
  *   vgfs_ptest_eatpk -2 FILE…       the same, decoded and made again bit for bit (version 2)
  */
 #include "pxseg.h"
+#include "eacodec.h"
 
 static void w8(ptest_buf *b, unsigned v) { unsigned char c = (unsigned char)v; ptest_buf_write(b, &c, 1); }
 static void w32(ptest_buf *b, uint32_t v) { for (int i = 0; i < 4; ++i) w8(b, (v >> (8 * i)) & 255); }
@@ -97,6 +98,42 @@ static ptest_buf huff_block(const unsigned char *d, size_t n, unsigned clue)
     return b;
 }
 
+/* the encoder rule on a tie: a table of lengths 1-5 (the clue, 0x50, at 5) and eight 8-bit codes (0x60-0x67); one repeated
+ * 8-bit byte costs as much as a symbol (8 bits) as the clue and a NUMBER (5 + 3): EA's encoder keeps the symbol, so a
+ * stream written that way has no override in its description, the same description length as one with no repeat */
+static size_t huff_tie_desc(const unsigned char *d, size_t n, int *made)
+{
+    unsigned char s[64] = { 0 };
+    bw w = { s, 0, 0 };
+    bbits(&w, 0x30FB, 16); bbits(&w, (uint32_t)n, 24); bbits(&w, 0x50, 8);
+    const unsigned counts[8] = { 1, 1, 1, 1, 1, 0, 0, 8 };
+    for (int L = 0; L < 8; ++L) bnum(&w, counts[L]);
+    bnum(&w, 16);
+    for (int i = 0; i < 5; ++i) bnum(&w, 15);
+    for (int i = 0; i < 7; ++i) bnum(&w, 0);
+    for (size_t i = 0; i < n; ++i) {
+        if (d[i] == 0x10) bbit(&w, 0);
+        else bbits(&w, 0xF8u + (d[i] - 0x60u), 8);
+    }
+    bbits(&w, 0x1E, 5); bnum(&w, 0); bbit(&w, 1);
+    const size_t sn = (w.bits + 7) / 8;
+    unsigned char dec[16], *desc = NULL, out[64];
+    size_t dn = 0;
+    *made = 0;
+    if (eahuff_decode(s, sn, dec, n, &desc, &dn) != 0) return 0;
+    *made = !memcmp(dec, d, n) && eahuff_make(dec, n, desc, dn, out, sn) == 0 && !memcmp(out, s, sn) && dn > 46 && desc[46] == 0;
+    free(desc);
+    return dn;
+}
+
+static void huff_tie(void)
+{
+    static const unsigned char tie[6] = { 0x10, 0x61, 0x61, 0x10, 0x62, 0x10 }, none[6] = { 0x10, 0x61, 0x62, 0x10, 0x62, 0x10 };
+    int m1, m2;
+    const size_t a = huff_tie_desc(tie, 6, &m1), b = huff_tie_desc(none, 6, &m2);
+    CHECK(m1 && m2 && a == b && a != 0);
+}
+
 /* a JDLZ block of d[0, n): greedy, a match at distance 1-16 (kind a) or 17-2064 (kind b) of 3 or more bytes, else a
  * literal; the flag bytes placed where the reader takes them */
 static ptest_buf jdlz_block(const unsigned char *d, size_t n)
@@ -142,6 +179,7 @@ static void version2(void)
     XMAGIC = "VGEATPK2";
     CHECK(P != NULL && P->decode != NULL);
     if (!P) { P = P1; return; }
+    huff_tie();
     unsigned char *tex = malloc(40000), *tex2 = malloc(20000);
     for (size_t i = 0; i < 40000; ++i) tex[i] = (unsigned char)(i % 700 < 300 ? 0x11 : (i * 7 / 5) & 0x7F);
     tex[100] = 0xEE; tex[101] = 0xEE;   /* (the clue's own byte: literals) */
