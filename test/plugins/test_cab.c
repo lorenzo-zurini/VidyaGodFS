@@ -758,6 +758,19 @@ static void test_set(void)
         if (E) { uint8_t *got = malloc(an); CHECK(P->encode(E, 0, got, an, err, sizeof err) != VG_OK || memcmp(got, ca, an) != 0); free(got); P->encoder_close(E); }
         free(c.p); free(r.p);
     }
+    /* version 7 decodes a set as version 6 does (the same record) */
+    {
+        rt R6, R7;
+        P = vg_plugin_find("CAB", 6);
+        CHECK(roundtrip(ca, an, "set: first cabinet, v6 again", 0, 8, &R6));
+        P = vg_plugin_find("CAB", 7);
+        CHECK(roundtrip(ca, an, "set: first cabinet, v7", 0, 8, &R7));
+        CHECK(R6.r.n == R7.r.n && !memcmp(R6.r.p, R7.r.p, R6.r.n) && R7.L.n == 5);
+        rt_free(&R6); rt_free(&R7);
+        CHECK(roundtrip(cb, bn, "set: last cabinet, v7", 0, 8, &R7) && R7.L.n == 2);
+        rt_free(&R7);
+        P = vg_plugin_find("CAB", 6);
+    }
     fuzz_cab(ca, an, 150, "set, first cabinet (v6)");
     fuzz_cab(cb, bn, 150, "set, last cabinet (v6)");
     for (int k = 0; k < H.count; k++) free(H.pay[k]);
