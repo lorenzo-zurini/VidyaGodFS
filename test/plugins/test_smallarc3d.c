@@ -81,7 +81,7 @@ static ptest_buf make_ebpak(const uint32_t *off, const uint32_t *sz, int n, int 
     w32(&a, 0x40000);
     w32(&a, (uint32_t)n + (bad == 5));
     for (int i = 0; i < 64; ++i) w8(&a, (unsigned char)("0123456789abcdef"[i % 16]));
-    if (bad == 4) a.p[0x20] = 'G';
+    if (bad == 4) a.p[0x20] = 'g';   /* (a lowercase letter past f) */
     for (int i = 0; i < n; ++i) {
         w32(&a, off[i] + (bad == 1 && i == n - 1 ? 0x40000 : 0));
         w32(&a, sz[i]);
