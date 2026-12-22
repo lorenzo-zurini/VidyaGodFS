@@ -16772,7 +16772,8 @@ TEST(arc_refusals2_cab_set_joined_through_the_host) {
 // 8-byte head, then two RIFF WAVE files) listed. PEOVL 3: a program with a cabinet appended after its sections listed as
 // archive.cab and stub.exe. ZSTWRAP 1: a 32-byte "AUPC" head and a zstd frame listed as data.zst. SH4ARC 1, ZBDSND 1 and
 // EAABK 1: a Silent Hill 4 archive, a Zipper sound archive and an EA audio bank, each listed. DSND 1: a Descent II
-// sound pack. EASCHL 2: SCHl streams after a 256-byte head (version 1 does not recognise it).
+// sound pack. EASCHL 2: SCHl streams after a 256-byte head (version 1 does not recognise it). CRICSB 1: a CRI cue sheet
+// whose one row's data is an ADX file.
 // ==========================================================================
 TEST(arc_audit_plain_audit_plugins_through_the_host) {
     auto U16 = [](std::vector<uint8_t> &B, uint32_t V) { B.push_back(uint8_t(V)); B.push_back(uint8_t(V >> 8)); };
@@ -16927,5 +16928,27 @@ TEST(arc_audit_plain_audit_plugins_through_the_host) {
             MemByteSource Src(A); std::vector<plugins::Member> Ms;
             CHECK(plugins::List(*E2, Src, Ms, Err) && Ms.size() == 2 && NxFind(Ms, "00000100.asf") && NxFind(Ms, "00000100.asf")->size == 80);
         }
+    }
+    // CRICSB 1: a TBLCSB table of one row whose "data" is an ADX file (big-endian @UTF)
+    {
+        auto B16 = [](std::vector<uint8_t> &V, uint32_t X) { V.push_back(uint8_t(X >> 8)); V.push_back(uint8_t(X)); };
+        auto B32 = [&](std::vector<uint8_t> &V, uint32_t X) { B16(V, X >> 16); B16(V, X & 0xFFFF); };
+        const std::string Strs = std::string("<NULL>\0TBLCSB\0name\0data\0snd1\0", 30);
+        std::vector<uint8_t> Adx(100, 0x33); Adx[0] = 0x80; Adx[1] = 0;
+        // header 32, two columns of 5, one row of 4 + 8, the strings, the data at 32-byte alignment
+        const uint32_t RowsAt = 24 + 10, StrsAt = RowsAt + 12, DataAt = (StrsAt + uint32_t(Strs.size()) + 31) & ~31u;
+        std::vector<uint8_t> T = { '@', 'U', 'T', 'F' };
+        B32(T, DataAt + uint32_t(Adx.size()));
+        B16(T, 0); B16(T, RowsAt); B32(T, StrsAt); B32(T, DataAt); B32(T, 7); B16(T, 2); B16(T, 12); B32(T, 1);
+        T.push_back(0x5A); B32(T, 14); T.push_back(0x5B); B32(T, 19);
+        B32(T, 24); B32(T, 0); B32(T, uint32_t(Adx.size()));
+        T.insert(T.end(), Strs.begin(), Strs.end());
+        T.resize(8 + DataAt, 0);
+        T.insert(T.end(), Adx.begin(), Adx.end());
+        std::vector<plugins::Member> Ms;
+        // (the host adds the folders TBLCSB and TBLCSB/snd1 as members of their own)
+        const plugins::Member *M = nullptr;
+        CHECK(ListOf("CRICSB", T, Ms) && Ms.size() == 3 && (M = NxFind(Ms, "TBLCSB/snd1/data.adx")) && M->size == 100
+              && M->extents.size() == 1 && M->extents[0].at == 8 + DataAt);
     }
 }
