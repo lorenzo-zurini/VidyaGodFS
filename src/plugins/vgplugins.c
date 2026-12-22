@@ -416,6 +416,7 @@ extern const vg_plugin vg_plugin_jadesnd;
 /* (end arc-small5-b) */
 /* arc-small5-c */
 extern const vg_plugin vg_plugin_jaudioaa;
+extern const vg_plugin vg_plugin_icodf;
 /* (end arc-small5-c) */
 /* (end archives-1221) */
 const vg_plugin *const vg_plugins[] = {
@@ -826,6 +827,7 @@ const vg_plugin *const vg_plugins[] = {
     /* (end arc-small5-b) */
     /* arc-small5-c */
     &vg_plugin_jaudioaa,
+    &vg_plugin_icodf,
     /* (end arc-small5-c) */
     /* (end archives-1221) */
     NULL

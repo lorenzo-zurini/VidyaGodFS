@@ -1505,3 +1505,132 @@ const vg_plugin vg_plugin_ps3rco = {
     rco_recognise, rco_list, rco_decode, rco_encoded_size, rco_encoder_open, rco_encode, rco_encoder_close,
     0, NULL, NULL, NULL, NULL   /* no side inputs */
 };
+
+/* ---- arc-small5-c (12-22): ICO's DATA.DF ------------------------------------------------------------------------- *
+ *
+ * ICODF: ICO's (PS2) DFDATAS/DATA.DF. Little-endian: a count N, then N entries of 40 bytes: a 32-byte name (up to its
+ * NUL; the bytes after it are whatever the tool's buffer held, kept with the table), the file's offset and size; the
+ * files after the table on 2,048-byte boundaries (the gaps hold padding, zeros or old bytes, kept). A file whose bytes
+ * are one raw deflate stream ending exactly at its size (the 68 .DF of the European disc: COMMON.DF, MOTION1.DF, ...) is
+ * decoded, each stream a unit as ZIPLOC's (K_RAWD, kept when no encoder makes it); every other file (.int audio, .jim
+ * TIM2 images, .pss video, .smb, .ico, .sys) is stored. Members: the names, their decoded (or stored) bytes. Record
+ * layout ICODF/1: segrec (trailer "VGICODF1"): SR_RAW for the table and the gaps, SR_STORED or K_RAWD per file in offset
+ * order. Recognised: 1 to 65536 entries, names of 1 to 31 bytes, every file after the table and inside the archive, no
+ * two overlapping, the archive ending at most 2,048 bytes after the last file. */
+
+#define ICODF_MAX 65536u
+
+typedef struct icoent { uint64_t at, n, dn; int deflated; size_t name_n; unsigned char name[32]; } icoent;
+typedef struct icodf { icoent *e; size_t ne; uint64_t table; } icodf;
+
+static int icoent_cmp(const void *a, const void *b) { const icoent *x = a, *y = b; return x->at < y->at ? -1 : x->at > y->at; }
+
+/* probe: whether each file is a raw deflate stream to its end (its decoded size), when `inflate_too` */
+static int icodf_open(const vg_reader *c, icodf *z, int inflate_too)
+{
+    memset(z, 0, sizeof z[0]);
+    unsigned char h[4];
+    if (c->size < 4 + 40 || c->read(c->ctx, 0, h, 4) != VG_OK) return 0;
+    uint64_t n = rd32(h);
+    if (n == 0 || n > ICODF_MAX || 4 + 40 * n > c->size) return 0;
+    unsigned char *t = malloc((size_t)(40 * n));
+    z->e = calloc((size_t)n, sizeof *z->e);
+    if (!t || !z->e || c->read(c->ctx, 4, t, (size_t)(40 * n)) != VG_OK) { free(t); free(z->e); z->e = NULL; return 0; }
+    z->ne = (size_t)n;
+    z->table = 4 + 40 * n;
+    int ok = 1;
+    for (size_t i = 0; i < z->ne && ok; ++i) {
+        const unsigned char *p = t + 40 * i, *nul = memchr(p, 0, 32);
+        icoent *e = &z->e[i];
+        e->at = rd32(p + 32);
+        e->n = rd32(p + 36);
+        e->name_n = nul ? (size_t)(nul - p) : 32;
+        memcpy(e->name, p, e->name_n);
+        if (!nul || e->name_n == 0 || e->at < z->table || e->at > c->size || e->n > c->size - e->at) ok = 0;
+    }
+    free(t);
+    if (ok) {
+        qsort(z->e, z->ne, sizeof *z->e, icoent_cmp);
+        for (size_t i = 1; i < z->ne && ok; ++i) if (z->e[i].at < z->e[i - 1].at + z->e[i - 1].n) ok = 0;
+        if (ok && c->size - (z->e[z->ne - 1].at + z->e[z->ne - 1].n) > 2048) ok = 0;
+    }
+    for (size_t i = 0; i < z->ne && ok && inflate_too; ++i) {
+        icoent *e = &z->e[i];
+        uint64_t used, out;
+        if (e->n && e->n <= SR_MAX_SEG && probe(c, e->at, 1, SR_MAX_SEG, &used, &out) && used == e->n) { e->deflated = 1; e->dn = out; }
+    }
+    if (!ok) { free(z->e); z->e = NULL; }
+    return ok;
+}
+
+static int icodf_recognise(const vg_reader *c)
+{
+    icodf z;
+    int ok = icodf_open(c, &z, 0);
+    free(z.e);
+    return ok;
+}
+
+static int icodf_list(const vg_reader *c, vg_member_fn fn, void *user, char *err, size_t errlen)
+{
+    icodf z;
+    if (!icodf_open(c, &z, 1)) { sr_seterr(err, errlen, "icodf: not ICO's DATA.DF (a count, 40-byte entries, the files)"); return VG_ERR; }
+    sr_list *l = sr_list_new();
+    int rc = l ? VG_OK : VG_ERR;
+    if (!l) sr_seterr(err, errlen, "icodf: out of memory");
+    uint64_t cat = 0;
+    for (size_t i = 0; i < z.ne && rc == VG_OK; ++i) {
+        uint64_t size = z.e[i].deflated ? z.e[i].dn : z.e[i].n;
+        rc = sr_list_add(l, z.e[i].name, z.e[i].name_n, cat, size, err, errlen);
+        cat += size;
+    }
+    if (rc == VG_OK) rc = sr_list_emit(l, fn, user, err, errlen);
+    sr_list_free(l);
+    free(z.e);
+    return rc;
+}
+
+static const sr_plugin SP_ICODF = { "icodf", { 'V', 'G', 'I', 'C', 'O', 'D', 'F', '1' }, 2, gen, g_new, g_free, g_check };
+
+static int icodf_decode(const vg_reader *c, vg_writer *content, vg_writer *record, char *err, size_t errlen)
+{
+    icodf z;
+    if (!icodf_open(c, &z, 1)) { sr_seterr(err, errlen, "icodf: not ICO's DATA.DF (a count, 40-byte entries, the files)"); return VG_ERR; }
+    int rc = VG_ERR;
+    uint64_t nst = 0;
+    dstats x = { vgz_search_new(), 0, 0 };
+    sr_build *b = sr_build_new(&SP_ICODF, content, record, NULL, 0, err, errlen);
+    if (!b || !x.zs) { if (b) sr_seterr(err, errlen, "icodf: out of memory"); goto done; }
+    uint64_t pos = 0;
+    for (size_t i = 0; i < z.ne; ++i) {
+        const icoent *e = &z.e[i];
+        if (sr_raw(b, c, pos, e->at - pos, err, errlen) != VG_OK) goto done;
+        if (!e->deflated) {
+            if (e->n && sr_stored(b, c, e->at, e->n, err, errlen) != VG_OK) goto done;
+            ++nst;
+        } else if (put_stream(b, &x, c, e->at, e->n, 0, e->dn, err, errlen) != VG_OK) goto done;
+        pos = e->at + e->n;
+    }
+    if (sr_raw(b, c, pos, c->size - pos, err, errlen) != VG_OK) goto done;
+    rc = sr_finish(b, c->size, err, errlen);
+    if (rc == VG_OK)
+        sr_seterr(err, errlen, "icodf: %zu files, %llu stored, %llu deflated made again, %llu kept", z.ne, (unsigned long long)nst,
+                  (unsigned long long)x.made, (unsigned long long)x.kept);
+done:
+    sr_build_free(b);
+    if (x.zs) vgz_search_free(x.zs);
+    free(z.e);
+    return rc;
+}
+
+static uint64_t icodf_encoded_size(const vg_reader *content, const vg_reader *record, char *err, size_t errlen) { return sr_encoded_size(&SP_ICODF, content, record, err, errlen); }
+static void *icodf_encoder_open(const vg_reader *content, const vg_reader *record, char *err, size_t errlen) { return sr_enc_open(&SP_ICODF, content, record, err, errlen); }
+static int icodf_encode(void *e, uint64_t at, void *buf, size_t n, char *err, size_t errlen) { return sr_enc_read(e, at, buf, n, err, errlen); }
+static void icodf_encoder_close(void *e) { sr_enc_close(e); }
+
+const vg_plugin vg_plugin_icodf = {
+    VG_PLUGIN_ABI, "ICODF", 1,
+    "ICO (PS2) DATA.DF archive: a count, 40-byte named entries; its .DF files raw deflate streams (decoded), the rest stored; record ICODF/1",
+    icodf_recognise, icodf_list, icodf_decode, icodf_encoded_size, icodf_encoder_open, icodf_encode, icodf_encoder_close,
+    0, NULL, NULL, NULL, NULL   /* no side inputs */
+};
