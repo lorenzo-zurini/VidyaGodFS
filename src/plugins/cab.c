@@ -1582,7 +1582,9 @@ static int eidx_parse(eidx *X, uint8_t *ix, size_t ixn, uint64_t recsize, uint64
         uint64_t np = 1;
         if (set) {
             np = cur_v(&c);
-            if (c.bad || np < 1 || np > 2 * F->nblocks + 1 || (!F->nblocks && np != 1)) return fail(err, errlen, "the CAB record's folder %u's parts do not read", i);
+            /* (every part after the first takes 3 bytes of the index at least: a count past that is refused before anything
+             * is allocated for it) */
+            if (c.bad || np < 1 || np > 2 * F->nblocks + 1 || np > c.n - c.i + 1 || (!F->nblocks && np != 1)) return fail(err, errlen, "the CAB record's folder %u's parts do not read", i);
             if (np > X->pcap) {
                 uint64_t *a = realloc(X->pk, np * sizeof *a), *b2 = a ? realloc(X->pco, np * sizeof *b2) : NULL;
                 if (a) X->pk = a;
