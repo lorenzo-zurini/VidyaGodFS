@@ -314,6 +314,12 @@ extern const vg_plugin vg_plugin_re2adt;
 extern const vg_plugin vg_plugin_re2bin2;
 extern const vg_plugin vg_plugin_assetcar;
 /* (end arc-codecs2) */
+/* arc-gamekeys-b */
+extern const vg_plugin vg_plugin_gtaimg2;
+extern const vg_plugin vg_plugin_gtaimg1;
+extern const vg_plugin vg_plugin_rofs2;
+extern const vg_plugin vg_plugin_re3sld;
+/* (end arc-gamekeys-b) */
 /* (end archives-1221) */
 const vg_plugin *const vg_plugins[] = {
     &vg_plugin_afs,
@@ -621,6 +627,12 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_re2bin2,
     &vg_plugin_assetcar,
     /* (end arc-codecs2) */
+    /* arc-gamekeys-b */
+    &vg_plugin_gtaimg2,
+    &vg_plugin_gtaimg1,
+    &vg_plugin_rofs2,
+    &vg_plugin_re3sld,
+    /* (end arc-gamekeys-b) */
     /* (end archives-1221) */
     NULL
 };

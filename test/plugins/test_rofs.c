@@ -6,12 +6,16 @@
  * damaged volumes (a bad kind, bytes in a gap, blocks not adding up) are refused; damaged records are refused; damaged
  * volumes never crash it. The stream decoder is checked against a block written bit by bit here.
  *
- * Extra arguments are real rofs*.dat files (read only): each must list, decode and be made again.
+ * Both versions: version 1 against a writer that follows model 1, version 2 against one that follows model 2 (no
+ * exception either way); each refuses the other's record.
+ *
+ * Extra arguments are real rofs*.dat files (read only): each must list, decode and be made again, by both versions.
  */
 #include "psimple.h"
 #include "hicomp.h"
 
 static const vg_plugin *P;
+static int RULE = 1;           /* the model the test's own writer follows in its model mode: 1 oldest; 2 a used place first */
 static const uint16_t RUNS[64] = {
     230, 420, 230, 453, 304, 232, 987, 139, 321, 398, 942, 313, 240, 634, 713, 432, 503, 129, 312, 645, 602, 347, 783, 821, 740, 502, 323, 209,
     823, 901, 123, 198, 821, 321, 390, 673, 589, 834, 507, 997, 432, 109, 320, 192, 902, 363, 523, 154, 577, 222, 350, 858, 603, 340, 104, 744,
@@ -47,6 +51,7 @@ static size_t hiw(const unsigned char *data, size_t n, unsigned char *out, int w
     for (unsigned q = 0; q < 4096; ++q) ring[q] = (unsigned char)(q / 16);
     memset(ring + 4096, 0, 256);
     unsigned p = 0;
+    unsigned char used[4096] = { 0 };
     bw w = { out, 0, 0, 0 };
     for (size_t pos = 0; pos < n;) {
         unsigned best = 1, cands[4096], nc = 0, want = n - pos < 17 ? (unsigned)(n - pos) : 17;
@@ -64,6 +69,11 @@ static size_t hiw(const unsigned char *data, size_t n, unsigned char *out, int w
                 place = cands[0];
                 for (unsigned k = 1; k < nc; ++k)
                     if (((cands[k] - p) & 4095) < ((place - p) & 4095)) place = cands[k];
+                if (RULE == 2) {                                    /* (model 2: the oldest used place, if any) */
+                    int have = 0;
+                    for (unsigned k = 0; k < nc; ++k)
+                        if (used[cands[k]] && (!have || ((cands[k] - p) & 4095) < ((place - p) & 4095))) { place = cands[k]; have = 1; }
+                }
             }
             if (wild && len > 2 && ps_rnd() % 9 == 0) --len;       /* (a shorter match than the longest, now and then) */
         }
@@ -72,6 +82,9 @@ static size_t hiw(const unsigned char *data, size_t n, unsigned char *out, int w
         unsigned char tmp[17];
         memcpy(tmp, len == 1 ? data + pos : ring + place, len);
         memcpy(ring + p, tmp, len);
+        for (unsigned k = 0; k < len; ++k) if (p + k < 4096) used[p + k] = 0;
+        if (len == 1) used[p] = 1;
+        else if (place < 4096) used[place] = 1;
         pos += len;
         p += len;
         if (p >= 4096) p = 0;
@@ -291,16 +304,43 @@ static void real(const char *path)
 int main(int argc, char **argv)
 {
     (void)ps_bytes;
-    P = vg_plugin_find("ROFS", 1);
-    CHECK(P != NULL);
-    if (!P) return PTEST_DONE();
-    CHECK(P->nsides == 0 && P->decode && P->encoder_open);
     fprintf(stderr, "a stream written bit by bit\n");
     case_stream();
-    fprintf(stderr, "volumes made here\n");
-    case_made();
-    fprintf(stderr, "refused\n");
-    case_refused();
-    for (int i = 1; i < argc; ++i) real(argv[i]);
+    for (RULE = 1; RULE <= 2; ++RULE) {
+        P = vg_plugin_find("ROFS", (uint32_t)RULE);
+        CHECK(P != NULL);
+        if (!P) return PTEST_DONE();
+        CHECK(P->nsides == 0 && P->decode && P->encoder_open);
+        fprintf(stderr, "version %d: volumes made here\n", RULE);
+        case_made();
+        fprintf(stderr, "version %d: refused\n", RULE);
+        case_refused();
+        for (int i = 1; i < argc; ++i) real(argv[i]);
+    }
+    /* each version refuses the other's record */
+    {
+        tf fs[] = { { "X.TIM", 9000, 1, 0 } };
+        size_t n;
+        unsigned char **bodies;
+        unsigned char *a = volume(fs, 1, 1, &n, &bodies, 0);
+        const vg_plugin *P1 = vg_plugin_find("ROFS", 1), *P2 = vg_plugin_find("ROFS", 2);
+        ptest_buf c, r;
+        char err[256] = "";
+        CHECK(ps_decode(P1, a, n, &c, &r, err) == VG_OK);
+        ptest_mem cm, rm;
+        vg_reader cr = ptest_reader(&cm, c.p, c.n), rd = ptest_reader(&rm, r.p, r.n);
+        CHECK(P2->encoder_open(&cr, &rd, err, sizeof err) == NULL);
+        free(c.p);
+        free(r.p);
+        CHECK(ps_decode(P2, a, n, &c, &r, err) == VG_OK);
+        cr = ptest_reader(&cm, c.p, c.n);
+        rd = ptest_reader(&rm, r.p, r.n);
+        CHECK(P1->encoder_open(&cr, &rd, err, sizeof err) == NULL);
+        free(c.p);
+        free(r.p);
+        free(bodies[0]);
+        free(bodies);
+        free(a);
+    }
     return PTEST_DONE();
 }

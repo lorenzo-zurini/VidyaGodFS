@@ -38,6 +38,7 @@ typedef struct hicomp_model {
     unsigned char ring[HICOMP_RING + HICOMP_SPARE];
     uint64_t has[256][HICOMP_RING / 64];   /* for each byte value, the places in [0, 4096) holding it */
     unsigned p;                            /* the current place */
+    uint64_t used[HICOMP_RING / 64];       /* (model 2) the places an item marked: see hicomp_model2_choose */
 } hicomp_model;
 
 void hicomp_model_init(hicomp_model *m);
@@ -52,6 +53,15 @@ int hicomp_rank(const hicomp_model *m, hicomp_item it, const unsigned char *data
 hicomp_item hicomp_by_rank(const hicomp_model *m, unsigned len, unsigned rank, const unsigned char *data, size_t n);
 /* apply an item (its bytes are data[0, len), a literal's byte data[0]) */
 void hicomp_model_apply(hicomp_model *m, hicomp_item it, const unsigned char *data);
+
+/* MODEL 2 (ROFS 2): closer to Capcom's tool. The longest match as model 1, but among equal ones a USED place first
+ * (oldest first among them), then the oldest of all. A place is used when a literal was written there or a match was
+ * copied from it; it stops being used when an item writes over it. Model 2's rank orders the places the same way (used
+ * ones, oldest first, then the others, oldest first). hicomp_model_apply keeps the marks for both models (model 1
+ * ignores them). */
+hicomp_item hicomp_model2_choose(const hicomp_model *m, const unsigned char *data, size_t n);
+int hicomp_rank2(const hicomp_model *m, hicomp_item it, const unsigned char *data, size_t n);
+hicomp_item hicomp_by_rank2(const hicomp_model *m, unsigned len, unsigned rank, const unsigned char *data, size_t n);
 
 /* Decode a block: src[0, srcn) into dst[0, dstn). Each item goes to `item` (when not NULL; return nonzero there to stop
  * with an error). Returns the bits read, or -1 when the stream runs out, a match passes the decoded size, or `item`
