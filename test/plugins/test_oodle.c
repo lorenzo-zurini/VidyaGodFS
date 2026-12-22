@@ -519,7 +519,7 @@ static ptest_buf stream(const unsigned char *d, size_t n, int codec, const kopt 
                 if (kind == Q_ENTROPY || (c == 0 && cn < 16)) {
                     ptest_buf a = { 0 };
                     long_hdr = 1;
-                    arr_huff(&a, d + c, cn, 2, 1);
+                    arr_huff(&a, d + c, cn, 2, K->lit == A_HUFF2PM || K->lit == A_HUFF4PM ? 4 : 1);
                     long_hdr = 0;
                     if (a.n >= 5 && a.p[0] < 0x80 && ((a.p[0] >> 4) & 7)) put(&q, a.p, a.n);
                     else { uint32_t h = 0x800000u | (uint32_t)cn; put1(&q, h >> 16); put1(&q, (h >> 8) & 0xff); put1(&q, h & 0xff); put(&q, d + c, cn); }
@@ -780,6 +780,43 @@ static void test_ood2(void)
         CHECK(roundtrip(s.p, s.n, d, n, &st, &recn, 0));
         CHECK(last_hdr - h0 >= 2);
         free(d); free(s.p);
+    }
+    {   /* a header whose shortest forced bits tie (Kraken takes the fewest): an entropy-only chunk of such bytes */
+        size_t n = 6000;
+        unsigned char *d = malloc(n);
+        int found = 0;
+        for (uint64_t seed = 1; seed < 20000 && !found; ++seed) {
+            /* symbols 0..nsym-1 by a power law of random steepness (a few attempts find lengths whose forced bits tie) */
+            pc_state = seed * 0x9E3779B97F4A7C15ull;
+            int nsym = 5 + (int)(pc_rnd() % 120), steep = 1 + (int)(pc_rnd() % 4);
+            for (size_t i = 0; i < n; ++i) {
+                uint32_t r = pc_rnd() % 4096, v = r;
+                for (int k = 1; k < steep; ++k) v = v * r / 4096;
+                d[i] = (unsigned char)(v * (uint32_t)nsym / 4096);
+            }
+            uint8_t len[256];
+            if (pm_lengths_test(d, n, len) < 5) continue;
+            size_t nb[4];
+            for (int f = 0; f < 4; ++f) { mw t; memset(&t, 0, sizeof t); huff_header(&t, len, 1, f); nb[f] = t.b.n * 8 + (size_t)t.cnt; free(t.b.p); }
+            size_t mn = nb[0]; for (int f = 1; f < 4; ++f) if (nb[f] < mn) mn = nb[f];
+            int ties = 0; for (int f = 0; f < 4; ++f) ties += nb[f] == mn;
+            found = ties >= 2;
+        }
+        CHECK(found);
+        if (getenv("OOD_KAT")) printf("tie found: %d\n", found);
+        if (found) {
+            kopt K = { 0, 0, A_HUFF2PM, A_RAW };
+            int ent[1] = { Q_ENTROPY };
+            ptest_buf s = stream(d, n, OOD_KRAKEN, &K, ent, 1);
+            size_t recn;
+            ood_stats st;
+            memset(&st, 0, sizeof st);
+            uint64_t h0 = last_hdr;
+            CHECK(roundtrip(s.p, s.n, d, n, &st, &recn, 0));
+            CHECK(last_hdr - h0 == 1);
+            free(s.p);
+        }
+        free(d);
     }
     {   /* the length array empty */
         size_t n = 40000;
