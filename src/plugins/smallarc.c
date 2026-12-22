@@ -20,6 +20,17 @@
  *   or not. Members: the names. Recognised: the size as the file's, 1 to 65536 entries, every file inside, the walk
  *   ending at the end.
  *
+ * JADEBF (arc-small5, 12-22): Ubisoft's Jade engine BigFile (Beyond Good & Evil's sally_clean.bf, version 0x22, 10,005
+ *   files, 2.67 GB). Little-endian: "BIG\0", the version, the file count F, the folder count D, two words, two words of
+ *   -1, the table's size N (entries), the number of tables (1), a key; then the table's head: F and D again, its offset
+ *   (0x44), the next table's (-1: none), its first and last entry (0, N - 1). The table at 0x44: N pairs (the file's
+ *   offset, a key), N file records of 84 bytes (its size, next, previous, its folder, a time, a 64-byte name), N folder
+ *   records of 84 bytes (first file, first folder, next, previous, its parent or -1, a 64-byte name). A file is a 32-bit
+ *   size (its record's) and its bytes. Members: "<folders from the top>/<name>" ("ROOT/EngineDatas/..."), the bytes after
+ *   the size word. Recognised: exactly that one-table layout (a chain of tables is refused), every file after the table
+ *   and inside the file with its size word equal to its record's, every folder's parent a folder or -1, at most 256
+ *   folders above a file.
+ *
  * T17DIR (arc-small5, 12-22): Team17's DIR archives (Worms Armageddon's DATA/Gfx/Gfx*.dir, DATA/Level/<theme>/Level.dir,
  *   DATA/Custom/<theme>/Level.dir, DATA/Water/<colour>/Water.dir). Little-endian: "DIR\x1a", the archive's size, the
  *   DIRECTORY's offset; the files from byte 12, each on a 4-byte boundary; the directory to exactly the end: a 32-bit word
@@ -1515,3 +1526,62 @@ static int twt_walk(const vg_reader *c, ents *l)
 
 LISTED(c2twt, "C2TWT", "c2twt", "a Carmageddon 2 .twt (its size, a count, then 32-bit sizes and 52-byte names; the files on 4-byte boundaries)", twt_walk,
        "Carmageddon 2 .twt archive (sizes and 52-byte names; the files stored, 4-byte aligned)")
+
+/* ---- JADEBF ------------------------------------------------------------------------------------------------------- */
+
+#define JBF_MAX 300000u     /* entries of the table (176 bytes each: within TABLE_MAX) */
+#define JBF_DEPTH 256u      /* folders above a file */
+
+static int jadebf_walk(const vg_reader *c, ents *l)
+{
+    unsigned char h[0x44];
+    if (c->size < 0x44 || c->read(c->ctx, 0, h, 0x44) != VG_OK || memcmp(h, "BIG\0", 4) != 0) return 0;
+    const uint64_t nf = le32(h + 8), nd = le32(h + 12), max = le32(h + 0x20);
+    if (le32(h + 0x24) != 1 || le32(h + 0x2C) != nf || le32(h + 0x30) != nd || le32(h + 0x34) != 0x44 ||
+        le32(h + 0x38) != 0xFFFFFFFFu || le32(h + 0x3C) != 0 || (uint64_t)le32(h + 0x40) + 1 != max)
+        return 0;
+    if (nf == 0 || max > JBF_MAX || nf > max || nd > max || 0x44 + 176 * max > c->size) return 0;
+    unsigned char *t = grab(c, 0x44, 176 * max);
+    char *path = malloc(VG_MAX_PATH + 1);
+    uint32_t *up = malloc(sizeof *up * JBF_DEPTH);
+    int ok = t && path && up;
+    const unsigned char *pairs = t, *fi = t ? t + 8 * max : NULL, *di = t ? t + 92 * max : NULL;
+    const uint64_t data0 = 0x44 + 176 * max;
+    for (uint64_t k = 0; k < nd && ok; ++k) {
+        uint32_t par = le32(di + 84 * k + 16);
+        if (par != 0xFFFFFFFFu && par >= nd) ok = 0;
+    }
+    for (uint64_t k = 0; k < nf && ok; ++k) {
+        const uint64_t off = le32(pairs + 8 * k), sz = le32(fi + 84 * k);
+        uint32_t d = le32(fi + 84 * k + 12);
+        unsigned char w[4];
+        if (off < data0 || off > c->size - 4 || sz > c->size - off - 4 || d >= nd ||
+            c->read(c->ctx, off, w, 4) != VG_OK || le32(w) != sz) { ok = 0; break; }
+        /* the path: its folders' names from the top, then its own (each up to its NUL, at most 64 bytes) */
+        unsigned depth = 0;
+        for (uint32_t x = d; x != 0xFFFFFFFFu; x = le32(di + 84 * (uint64_t)x + 16)) {
+            if (depth == JBF_DEPTH) { ok = 0; break; }
+            up[depth++] = x;
+        }
+        size_t pn = 0;
+        for (unsigned i = depth; i-- > 0 && ok;) {
+            const unsigned char *nm = di + 84 * (uint64_t)up[i] + 20, *z = memchr(nm, 0, 64);
+            size_t k2 = z ? (size_t)(z - nm) : 64;
+            if (pn + k2 + 1 > VG_MAX_PATH) { ok = 0; break; }
+            memcpy(path + pn, nm, k2);
+            pn += k2;
+            path[pn++] = '/';
+        }
+        const unsigned char *nm = fi + 84 * k + 20, *z = memchr(nm, 0, 64);
+        size_t k2 = z ? (size_t)(z - nm) : 64;
+        if (!ok || k2 == 0 || pn + k2 > VG_MAX_PATH) { ok = 0; break; }
+        memcpy(path + pn, nm, k2);
+        pn += k2;
+        if (ents_add(l, path, pn, off + 4, sz)) ok = 0;
+    }
+    free(t); free(path); free(up);
+    return ok;
+}
+
+LISTED(jadebf, "JADEBF", "jadebf", "a Jade engine BigFile (\"BIG\\0\" with one file table: offsets and keys, file and folder records)", jadebf_walk,
+       "Ubisoft Jade engine BigFile (Beyond Good & Evil's sally_clean.bf): its files by their folder paths, stored")

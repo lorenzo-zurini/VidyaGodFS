@@ -1,5 +1,6 @@
 /* test_smallarc5.c - the arc-small5 listed-only plugins of src/plugins/smallarc.c: T17DIR (Team17's DIR archives),
- * ELFGFX version 2 (alpha images and bare records) and C2TWT (Carmageddon 2's .twt). For T17DIR:
+ * ELFGFX version 2 (alpha images and bare records), C2TWT (Carmageddon 2's .twt) and JADEBF (Jade engine BigFiles).
+ * For T17DIR:
  * Synthetic archives: members at their ranges (names with '\' folders, a file of no bytes, two entries chained in one
  * bucket), and what it must refuse (the size field not the file's, a directory past the end or under its bucket table, a
  * chain that loops, an entry off its 4-byte boundary, a file past the directory, no entries, another magic); damage
@@ -343,6 +344,74 @@ static void case_c2twt(void)
     }
 }
 
+/* ---- JADEBF ---- */
+
+/* 3 files in 3 folders (ROOT, ROOT/Sub1, ROOT/Sub1/Sub2), a table of 4 entries. bad: 1 a size word not its record's,
+ * 2 a next table, 3 two tables, 4 a folder's parent past the folders, 5 a folder loop, 6 a file past the end, 7 a file
+ * inside the table, 8 an empty file name */
+static ptest_buf make_jbf(int bad)
+{
+    enum { MAX = 4, NF = 3, ND = 3 };
+    static const char *fname[NF] = { "a.bin", "b.wad", "c.bik" };
+    static const uint32_t fdir[NF] = { 0, 2, 1 }, fsz[NF] = { 300, 1201, 0 };
+    static const char *dname[ND] = { "ROOT", "Sub1", "Sub2" };
+    static const uint32_t dpar[ND] = { 0xFFFFFFFFu, 0, 1 };
+    ptest_buf a = { 0 };
+    wbytes(&a, "BIG\0", 4);
+    w32(&a, 0x22); w32(&a, NF); w32(&a, ND); w32(&a, 0); w32(&a, 0); w32(&a, 0xFFFFFFFFu); w32(&a, 0xFFFFFFFFu);
+    w32(&a, MAX); w32(&a, bad == 3 ? 2u : 1u); w32(&a, 0x71003FF9u);
+    w32(&a, NF); w32(&a, ND); w32(&a, 0x44); w32(&a, bad == 2 ? 0x44u : 0xFFFFFFFFu); w32(&a, 0); w32(&a, MAX - 1);
+    const uint32_t data0 = 0x44 + 176 * MAX;
+    uint32_t off[NF], at = data0;
+    for (int i = 0; i < NF; ++i) { off[i] = at; at += 4 + fsz[i]; }
+    for (int i = 0; i < MAX; ++i) { w32(&a, i < NF ? (bad == 7 && i == 1 ? 0x50u : off[i]) : 0); w32(&a, i < NF ? 0x71000000u + (uint32_t)i : 0); }
+    for (int i = 0; i < MAX; ++i) {
+        unsigned char nm[64];
+        memset(nm, 0, sizeof nm);
+        if (i < NF && !(bad == 8 && i == 2)) memcpy(nm, fname[i], strlen(fname[i]));
+        w32(&a, i < NF ? fsz[i] : 0); w32(&a, 0); w32(&a, 0xFFFFFFFFu); w32(&a, i < NF ? fdir[i] : 0); w32(&a, 0x5D8CD431u);
+        wbytes(&a, nm, 64);
+    }
+    for (int i = 0; i < MAX; ++i) {
+        unsigned char nm[64];
+        memset(nm, 0, sizeof nm);
+        if (i < ND) memcpy(nm, dname[i], strlen(dname[i]));
+        uint32_t par = i < ND ? dpar[i] : 0xFFFFFFFFu;
+        if (bad == 4 && i == 2) par = 7;
+        if (bad == 5 && i == 0) par = 2;
+        w32(&a, 0); w32(&a, 0xFFFFFFFFu); w32(&a, 0xFFFFFFFFu); w32(&a, 0xFFFFFFFFu); w32(&a, par);
+        wbytes(&a, nm, 64);
+    }
+    uint32_t from = 0;
+    for (int i = 0; i < NF; ++i) {
+        w32(&a, fsz[i] + (bad == 1 && i == 1 ? 1u : 0u));
+        wbytes(&a, D + from, fsz[i]);
+        from += fsz[i];
+    }
+    if (bad == 6) a.n -= 10;
+    return a;
+}
+
+static void case_jadebf(void)
+{
+    P = vg_plugin_find("JADEBF", 1);
+    CHECK(P && !P->decode && P->nsides == 0);
+    if (!P) return;
+    ptest_buf a = make_jbf(0);
+    listed("jadebf", &a, 6);   /* ROOT, ROOT/Sub1, ROOT/Sub1/Sub2 and three files */
+    at_range(&a, "ROOT/a.bin", D, 300);
+    at_range(&a, "ROOT/Sub1/Sub2/b.wad", D + 300, 1201);
+    at_range(&a, "ROOT/Sub1/c.bik", D, 0);
+    damage("jadebf", &a, 300);
+    free(a.p);
+    for (int bad = 1; bad <= 8; ++bad) {
+        ptest_buf b = make_jbf(bad);
+        CHECK(refused_strictly(&b));
+        if (!refused(&b)) fprintf(stderr, "  jadebf: bad %d not refused\n", bad);
+        free(b.p);
+    }
+}
+
 int main(int argc, char **argv)
 {
     for (size_t i = 0; i < sizeof D; ++i) D[i] = (unsigned char)(rnd() >> 24);
@@ -352,9 +421,9 @@ int main(int argc, char **argv)
             unsigned char *pa = ptest_slurp(argv[i], &pn);
             ptest_mem pm;
             vg_reader pr = ptest_reader(&pm, pa, pa ? pn : 0);
-            static const char *names[] = { "C2TWT", "ELFGFX", "T17DIR" };
+            static const char *names[] = { "C2TWT", "ELFGFX", "T17DIR", "JADEBF" };
             P = NULL;
-            for (int k = 0; k < 3 && pa && !P; ++k) {
+            for (int k = 0; k < 4 && pa && !P; ++k) {
                 const vg_plugin *q = vg_plugin_find(names[k], k == 1 ? 2 : 1);
                 if (q && q->recognise(&pr)) P = q;
             }
@@ -375,9 +444,10 @@ int main(int argc, char **argv)
         }
         return PTEST_DONE();
     }
-    fprintf(stderr, "T17DIR, ELFGFX 2, C2TWT\n");
+    fprintf(stderr, "T17DIR, ELFGFX 2, C2TWT, JADEBF\n");
     case_t17dir();
     case_elfgfx2();
     case_c2twt();
+    case_jadebf();
     return PTEST_DONE();
 }
