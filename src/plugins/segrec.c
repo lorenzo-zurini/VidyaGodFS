@@ -696,7 +696,7 @@ out:
     for (size_t i = 0; i < nold; ++i) free(old[i]);
     free(old);
     if (rc != VG_OK) return VG_ERR;
-    qsort(l->it, l->n, sizeof *l->it, cmp_item);
+    if (l->n) qsort(l->it, l->n, sizeof *l->it, cmp_item);   /* (no members: qsort is never given a null array) */
     for (size_t i = 0; i < l->n; ++i) {
         const litem *x = &l->it[i];
         vg_extent ex = { x->at, x->size };

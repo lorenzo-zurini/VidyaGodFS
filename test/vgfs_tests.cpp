@@ -15610,3 +15610,83 @@ TEST(arc_installers4_through_the_host) {
         CHECK(X.Ok && M && M->size == N && std::memcmp(X.C.data() + M->extents[0].at, T.data(), N) == 0);
     }
 }
+
+// ---- arc-rar: RAR 1, 2 and 3 (src/plugins/rar.c, rar3.c, rar3ppm.c; test/plugins/test_rar.c) -------------------------
+// A RAR5 archive of stored files through RAR 1; a RAR4 archive of a stored file and a file compressed with RAR 2.9's LZ
+// (a stream written here: fixed tables, literals, a long match, the end-of-file mark) through RAR 2 and RAR 3, each
+// decoded to the files and made again bit for bit.
+TEST(arc_rar_through_the_host) {
+    auto U16 = [](std::vector<uint8_t> &B, unsigned V) { B.push_back(uint8_t(V)); B.push_back(uint8_t(V >> 8)); };
+    auto U32 = [](std::vector<uint8_t> &B, uint32_t V) { for (int I = 0; I < 4; ++I) B.push_back(uint8_t(V >> (8 * I))); };
+    auto Vint = [](std::vector<uint8_t> &B, uint64_t V) { while (V >= 0x80) { B.push_back(uint8_t(V | 0x80)); V >>= 7; } B.push_back(uint8_t(V)); };
+    const auto A = AcText(3000, 71), Bv = AcText(500, 72);
+    {   // RAR5: signature, main header, two stored files, the end
+        std::vector<uint8_t> F = { 'R', 'a', 'r', '!', 0x1A, 0x07, 0x01, 0x00 };
+        auto Block = [&](const std::vector<uint8_t> &H, const std::vector<uint8_t> &D) {
+            std::vector<uint8_t> X; Vint(X, H.size()); X.insert(X.end(), H.begin(), H.end());
+            U32(F, uint32_t(crc32(0, X.data(), uInt(X.size())))); F.insert(F.end(), X.begin(), X.end()); F.insert(F.end(), D.begin(), D.end());
+        };
+        Block({ 1, 0, 0 }, {});
+        for (auto *P : { &A, &Bv }) {
+            const std::string Name = P == &A ? "docs/a.txt" : "b.txt";
+            std::vector<uint8_t> H; Vint(H, 2); Vint(H, 2); Vint(H, P->size()); Vint(H, 4); Vint(H, P->size()); Vint(H, 0x20);
+            U32(H, uint32_t(crc32(0, P->data(), uInt(P->size())))); Vint(H, 0); Vint(H, 0); Vint(H, Name.size()); AcStr(H, Name);
+            Block(H, *P);
+        }
+        Block({ 5, 0, 0 }, {});
+        NxCoded X = NxRound("RAR", 1, F);
+        CHECK(X.Ok && AcAt(X.Ms, "docs/a.txt", X.C, A) && AcAt(X.Ms, "b.txt", X.C, Bv) && X.R.size() < 400);
+    }
+    // a RAR 2.9 LZ stream: tables (every main symbol 9 bits, the rest 6 and 5), A as literals, then 400 bytes again from
+    // the start of A (a long match), the end-of-file mark
+    std::vector<uint8_t> S, Out;
+    uint64_t Acc = 0; unsigned Na = 0;
+    auto Bits = [&](uint32_t V, unsigned N) { for (unsigned I = N; I-- > 0;) { Acc = Acc << 1 | ((V >> I) & 1); if (++Na == 8) { S.push_back(uint8_t(Acc)); Na = 0; Acc = 0; } } };
+    Bits(0, 2);
+    for (int I = 0; I < 20; ++I) Bits(5, 4);
+    for (int I = 0; I < 404; ++I) Bits(I < 299 ? 9 : I < 359 ? 6 : 5, 5);
+    for (uint8_t C : A) { Bits(C, 9); Out.push_back(C); }
+    {   // a long match of 400 bytes, 3000 back: length slot 27 (base 224 + 3, 5 extra bits: max 258), so two matches
+        const uint32_t Dist = 3000;
+        static const uint32_t LB[28] = { 0, 1, 2, 3, 4, 5, 6, 7, 8, 10, 12, 14, 16, 20, 24, 28, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224 };
+        static const unsigned LBits[28] = { 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5 };
+        for (uint32_t Len : { 200u, 200u }) {
+            int K = 27;
+            while (K > 0 && LB[K] + 3 > Len) --K;
+            Bits(271 + unsigned(K), 9); Bits(Len - 3 - LB[K], LBits[K]);
+            // distance 3000: d = 2999, slot 22 (base 2048, 10 bits): high 6 bits, then the low 4 as a low distance symbol
+            Bits(22, 6); Bits((2999 - 2048) >> 4, 6); Bits((2999 - 2048) & 15, 5);
+            for (uint32_t I = 0; I < Len; ++I) Out.push_back(Out[Out.size() - Dist]);
+        }
+    }
+    Bits(256, 9); Bits(0, 2);
+    while (Na) Bits(0, 1);
+    std::vector<uint8_t> F = { 'R', 'a', 'r', '!', 0x1A, 0x07, 0x00 };
+    auto Block4 = [&](unsigned Type, unsigned Flags, const std::vector<uint8_t> &H, const std::vector<uint8_t> &D) {
+        std::vector<uint8_t> X = { 0, 0, uint8_t(Type) }; U16(X, Flags); U16(X, unsigned(7 + H.size())); X.insert(X.end(), H.begin(), H.end());
+        const uint32_t C = uint32_t(crc32(0, X.data() + 2, uInt(X.size() - 2))) & 0xffff;
+        X[0] = uint8_t(C); X[1] = uint8_t(C >> 8);
+        F.insert(F.end(), X.begin(), X.end()); F.insert(F.end(), D.begin(), D.end());
+    };
+    Block4(0x73, 0, { 0, 0, 0, 0, 0, 0 }, {});
+    auto File4 = [&](const std::string &Name, unsigned Method, const std::vector<uint8_t> &Data, const std::vector<uint8_t> &Unp) {
+        std::vector<uint8_t> H; U32(H, uint32_t(Data.size())); U32(H, uint32_t(Unp.size())); H.push_back(2); U32(H, uint32_t(crc32(0, Unp.data(), uInt(Unp.size()))));
+        U32(H, 0); H.push_back(29); H.push_back(uint8_t(Method)); U16(H, unsigned(Name.size())); U32(H, 0x20); AcStr(H, Name);
+        Block4(0x74, 0x8000, H, Data);
+    };
+    File4("stored.txt", 0x30, Bv, Bv);
+    File4("dir\\coded.txt", 0x33, S, Out);
+    Block4(0x7B, 0, {}, {});
+    for (uint32_t V : { 2u, 3u }) {
+        NxCoded X = NxRound("RAR", V, F);
+        CHECK(X.Ok && AcAt(X.Ms, "stored.txt", X.C, Bv) && AcAt(X.Ms, "dir/coded.txt", X.C, Out));
+    }
+    const vg_plugin *P1 = plugins::Find("RAR", 1);   // version 1 reads stored files only
+    CHECK(P1 != nullptr);
+    if (P1) {
+        PcW Cw, Rw; vg_writer CW{ &Cw, PcW::Put }, RW{ &Rw, PcW::Put };
+        vg_reader Rd = PcReader(F);
+        char E[256] = "";
+        CHECK(P1->decode(&Rd, &CW, &RW, E, sizeof E) == VG_ERR);
+    }
+}

@@ -373,6 +373,11 @@ extern const vg_plugin vg_plugin_lhsad;
 extern const vg_plugin vg_plugin_fatx;
 extern const vg_plugin vg_plugin_petite;
 /* (end arc-installers4) */
+/* arc-rar */
+extern const vg_plugin vg_plugin_rar;
+extern const vg_plugin vg_plugin_rar2;
+extern const vg_plugin vg_plugin_rar3;
+/* (end arc-rar) */
 /* (end archives-1221) */
 const vg_plugin *const vg_plugins[] = {
     &vg_plugin_afs,
@@ -739,6 +744,11 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_fatx,
     &vg_plugin_petite,
     /* (end arc-installers4) */
+    /* arc-rar */
+    &vg_plugin_rar,
+    &vg_plugin_rar2,
+    &vg_plugin_rar3,
+    /* (end arc-rar) */
     /* (end archives-1221) */
     NULL
 };
