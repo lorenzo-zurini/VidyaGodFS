@@ -121,7 +121,7 @@ int main(int argc, char **argv)
     memcpy(X, A, n); w32(X + LASTKID + 4, 12 + 8 + 4); w32(X + LASTKID + 8, 12 + 8 + 4);
     CHECK(recog(X, n) == 0);
     /* the mesh's last child (the PNG chunk) 4 bytes longer: it runs past its parent's end */
-    memcpy(X, A, n); w32(X + PNG_AT[2] - 16 + 8, 12 + 154 + 4);
+    memcpy(X, A, n); w32(X + PNG_AT[2] - 16 + 4, 12 + 154 + 4); w32(X + PNG_AT[2] - 16 + 8, 12 + 154 + 4);
     CHECK(recog(X, n) == 0);
     memcpy(X, A, n); X[0] = 0x51;                         CHECK(recog(X, n) == 0 && list(X, n, &L) == VG_ERR);
     CHECK(recog(A, n - 1) == 0);
