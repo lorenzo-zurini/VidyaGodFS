@@ -13739,3 +13739,79 @@ TEST(arc_classic_nwn2trn_and_fodat1_through_the_host) {
         CHECK(X.Ok && AcAt(X.Ms, "ART/A.FRM", X.C, A) && AcAt(X.Ms, "ART/B.MSG", X.C, Bv));
     }
 }
+
+// ==========================================================================
+// arc-classic-b's plugins through the host (src/plugins/mw4vbd.c with mw4lzw.c, eatpk.c with eacodec.c, deaz.c,
+// nwn2tex.c, j2samp.c; their own tests: test/plugins/test_<name>.c): MW4VBD 2 and DEAZ decode and CodedSource makes them
+// again bit for bit; EATPK 2 does with a JDLZ block; NWN2TEX and J2SAMP list their members as ranges.
+// ==========================================================================
+#include "mw4lzw.h"
+TEST(arc_classic_b_mw4vbd2_deaz_through_the_host) {
+    {   // a #VBD with one LZW file (and 3 bytes after its stream) and one stored file
+        const auto A = AcText(20000, 31), Bv = AcText(50, 32);
+        std::vector<uint8_t> Z(30000);
+        const size_t Zn = mw4lzw_encode(A.data(), A.size(), Z.data(), Z.size());
+        Z.resize(Zn); Z.insert(Z.end(), { 0, '-', '-' });
+        std::vector<uint8_t> Dir;
+        for (auto [Name, Us, Cs, Off] : { std::tuple<std::string, uint32_t, uint32_t, uint32_t>{ "missions\\a.lights", 20000, uint32_t(Z.size()), 0 }, { "audio\\b.wav", 50, 50, uint32_t(Z.size()) } }) {
+            AcLe(Dir, 0x01c268c66c68c6cbull, 8); AcLe(Dir, Us, 4); AcLe(Dir, Cs, 4); AcLe(Dir, Off, 4); AcLe(Dir, 0, 2); Dir.push_back(uint8_t(Name.size())); AcStr(Dir, Name);
+        }
+        std::vector<uint8_t> F; AcStr(F, "#VBD"); AcLe(F, 4, 4); AcLe(F, 0x3f, 4); AcLe(F, 20 + Dir.size(), 4); AcLe(F, 2, 2); AcLe(F, 2, 2);
+        F.insert(F.end(), Dir.begin(), Dir.end()); F.insert(F.end(), Z.begin(), Z.end()); F.insert(F.end(), Bv.begin(), Bv.end());
+        NxCoded X = NxRound("MW4VBD", 2, F);
+        CHECK(X.Ok && AcAt(X.Ms, "missions/a.lights", X.C, A) && AcAt(X.Ms, "audio/b.wav", X.C, Bv));
+    }
+    {   // a DeaZ pack: an unnamed root, a folder, a stored file and a raw deflate file
+        const auto A = AcText(5000, 33), Bv = AcText(300, 34);
+        z_stream S{};
+        deflateInit2(&S, 9, Z_DEFLATED, -15, 8, Z_DEFAULT_STRATEGY);
+        std::vector<uint8_t> Z(deflateBound(&S, uLong(A.size())));
+        S.next_in = const_cast<uint8_t *>(A.data()); S.avail_in = uInt(A.size()); S.next_out = Z.data(); S.avail_out = uInt(Z.size());
+        deflate(&S, Z_FINISH); Z.resize(S.total_out); deflateEnd(&S);
+        std::vector<uint8_t> Dir;
+        Dir.push_back(1); Dir.push_back(0); AcLe(Dir, 2, 2);
+        Dir.push_back(1); AcStr(Dir, "Animations"); Dir.push_back(0); AcLe(Dir, 1, 2);
+        Dir.push_back(6); AcStr(Dir, "Main.palette"); Dir.push_back(0); AcLe(Dir, 0, 4); AcLe(Dir, Z.size(), 4);
+        Dir.push_back(2); AcStr(Dir, "Mask.png"); Dir.push_back(0); AcLe(Dir, Z.size(), 4); AcLe(Dir, Bv.size(), 4);
+        std::vector<uint8_t> F; AcStr(F, "DeaZ"); F.push_back(1); AcLe(F, Dir.size(), 4);
+        F.insert(F.end(), Dir.begin(), Dir.end()); F.insert(F.end(), Z.begin(), Z.end()); F.insert(F.end(), Bv.begin(), Bv.end());
+        NxCoded X = NxRound("DEAZ", 1, F);
+        CHECK(X.Ok && AcAt(X.Ms, "Animations/Main.palette", X.C, A) && AcAt(X.Ms, "Mask.png", X.C, Bv));
+    }
+}
+
+TEST(arc_classic_b_eatpk2_nwn2tex_j2samp_through_the_host) {
+    {   // a texture pack of one JDLZ block of literals only (both flag bytes first, then one flag byte per 8 literals)
+        const auto A = AcText(16, 35);
+        std::vector<uint8_t> J; AcStr(J, "JDLZ"); J.insert(J.end(), { 2, 0x10, 0, 0 }); AcLe(J, 16, 4); AcLe(J, 16 + 2 + 8 + 1 + 8, 4);
+        J.push_back(0); J.push_back(0); J.insert(J.end(), A.begin(), A.begin() + 8); J.push_back(0); J.insert(J.end(), A.begin() + 8, A.end());
+        std::vector<uint8_t> F;
+        AcLe(F, 0xB3300000u, 4); AcLe(F, 0, 4);
+        AcLe(F, 0xB3310000u, 4); AcLe(F, 8 + 124 + 8 + 24, 4);
+        AcLe(F, 0x33310001u, 4); AcLe(F, 124, 4); AcLe(F, 5, 4); AcStr(F, "VINYLS"); for (int I = 6; I < 120; ++I) F.push_back(0);
+        AcLe(F, 0x33310003u, 4); AcLe(F, 24, 4);
+        const size_t Tab = F.size();
+        AcLe(F, 0, 24);
+        AcLe(F, 0xB3320000u, 4); AcLe(F, 8 + J.size(), 4); AcLe(F, 0x33320002u, 4); AcLe(F, J.size(), 4);
+        const size_t Blk = F.size();
+        F.insert(F.end(), J.begin(), J.end());
+        auto P32 = [&](size_t At, uint32_t V) { for (int I = 0; I < 4; ++I) F[At + size_t(I)] = uint8_t(V >> (8 * I)); };
+        P32(4, uint32_t(F.size() - 8)); P32(Tab, 0x1234ABCDu); P32(Tab + 4, uint32_t(Blk)); P32(Tab + 8, uint32_t(J.size())); P32(Tab + 12, 16);
+        NxCoded X = NxRound("EATPK", 2, F);
+        CHECK(X.Ok && AcAt(X.Ms, "VINYLS/1234abcd", X.C, A));
+    }
+    {   // a WATR packet: its fields, a length-prefixed DDS, the tile's x and y
+        std::vector<uint8_t> F(300, 7), D; AcLe(F, 200, 4);
+        AcStr(D, "DDS "); AcLe(D, 124, 4); while (D.size() < 200) D.push_back(uint8_t(D.size()));
+        F.insert(F.end(), D.begin(), D.end()); AcLe(F, 2, 4); AcLe(F, 0, 4);
+        auto Ms = AcList("NWN2TEX", F);
+        CHECK(AcAt(Ms, "water.dds", F, D));
+    }
+    {   // a sample list of two RIFF "AS  " samples
+        std::vector<uint8_t> F, S0, S1;
+        for (auto *S : { &S0, &S1 }) { AcStr(*S, "RIFF"); AcLe(*S, 0, 4); AcStr(*S, "AS  SAMP"); while (S->size() < 60 + (S == &S1 ? 40 : 0)) S->push_back(uint8_t(S->size())); for (int I = 0; I < 4; ++I) (*S)[4 + size_t(I)] = uint8_t((S->size() - 8) >> (8 * I)); }
+        for (auto *S : { &S0, &S1 }) { AcLe(F, S->size() + 4, 4); F.insert(F.end(), S->begin(), S->end()); }
+        auto Ms = AcList("J2SAMP", F);
+        CHECK(AcAt(Ms, "0000.as", F, S0) && AcAt(Ms, "0001.as", F, S1));
+    }
+}
