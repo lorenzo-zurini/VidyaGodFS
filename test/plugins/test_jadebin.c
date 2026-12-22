@@ -91,6 +91,21 @@ int main(int argc, char **argv)
         CHECK(c.n == 11000 && memcmp(c.p, D, 11000) == 0);
         free(c.p); free(rec.p); free(b.p);
     }
+    /* a tiny chunk (12 random bytes four times): a few ops, smaller than any model body: kept as ops */
+    {
+        unsigned char r[48];
+        for (int i = 0; i < 12; ++i) r[i] = (unsigned char)rnd();
+        for (int i = 12; i < 48; ++i) r[i] = r[i - 12];
+        unsigned char st[128];
+        size_t m = lzopro_compress(r, 48, 0, st, sizeof st);
+        CHECK(m < 48);
+        ptest_buf b = { 0 };
+        w32(&b, 48); w32(&b, (uint32_t)m); wbytes(&b, st, m); w32(&b, 0);
+        int ok = round_trip("jadebin-ops", b.p, b.n, &c, &rec, 10, stats);
+        CHECK(ok && strstr(stats, "0 chunks by the model, 1 by their ops"));
+        if (!strstr(stats, "1 by their ops")) fprintf(stderr, "  %s (stream %zu)\n", stats, m);
+        free(c.p); free(rec.p); free(b.p);
+    }
     /* refused */
     for (int bad = 1; bad <= 5; ++bad) {
         ptest_buf b = jbin(sz + 1, kind + 1, 3, bad);

@@ -7,11 +7,12 @@
 static unsigned char D[100000];
 
 /* a bank of n sounds: keys[i], words[i] (0: samples here), sizes[i] of samples; bad: 1 a header "RIFX", 2 the last
- * samples cut short, 3 a non-zero byte after the samples, 4 a count of 0 */
+ * samples cut short, 3 a non-zero byte after the samples, 4 a count of 0 and zeros only */
 static ptest_buf bank(const uint32_t *keys, const uint32_t *words, const uint32_t *sizes, int n, int bad)
 {
     ptest_buf a = { 0 };
-    w32(&a, bad == 4 ? 0u : (uint32_t)n);
+    if (bad == 4) { w32(&a, 0); for (int i = 0; i < 300; ++i) w8(&a, 0); return a; }   /* a count of 0, zeros */
+    w32(&a, (uint32_t)n);
     for (int i = 0; i < n; ++i) { w32(&a, keys[i]); w32(&a, words[i]); }
     for (int i = 0; i < n; ++i) {
         wbytes(&a, bad == 1 && i == 1 ? "RIFX" : "RIFF", 4);
