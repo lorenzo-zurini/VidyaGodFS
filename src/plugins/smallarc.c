@@ -7,6 +7,13 @@
  *   the last ending exactly at the file's end. Members "<index, 3 digits>.<kind, 8 hex digits>". Recognised: a first
  *   offset that is a multiple of 16 (16 to 65536) and entries that chain from it to the end.
  *
+ * JAUDIOAA (arc-small5-c, 12-22): Nintendo JAudio's .baa archives (Twilight Princess's Audiores/Z2Sound.baa). Big-endian:
+ *   "AA_<", then typed parts to ">_AA": "bst ", "bstn", "bsc " (a start and an end: the sound table, its names, the
+ *   sequence collection), "ws  " (an id, an offset, a word: a "WSYS" wave system whose size is its own word 4), "bnk "
+ *   (a wave system id and an offset: an "IBNK" instrument bank, its size its own word 4), "bfca" (an offset: a "RARC"
+ *   archive, its size its own word 4). Members: sound_table.bst, sound_names.bstn, sequences.bsc,
+ *   wave_system_<id>.wsys, bank_<wave system>_<n>.bnk (n counting that system's banks in order), fx.arc.
+ *
  * ELFGFX version 2 (arc-small5, 12-22): version 1's two layouts, and in the records layout two more kinds of record that
  *   eleven of Hawaiian Vacation's files and Elf Bowling 7's hold (models-*.gfx, effects.gfx, ui-gamescreen.gfx): a record
  *   whose second 256-byte field names an ALPHA image ("gfx/effects/comboblow_a.15.jpg") has, after its data, a 256-byte
@@ -1585,3 +1592,51 @@ static int jadebf_walk(const vg_reader *c, ents *l)
 
 LISTED(jadebf, "JADEBF", "jadebf", "a Jade engine BigFile (\"BIG\\0\" with one file table: offsets and keys, file and folder records)", jadebf_walk,
        "Ubisoft Jade engine BigFile (Beyond Good & Evil's sally_clean.bf): its files by their folder paths, stored")
+
+/* ---- arc-small5-c (12-22) ---- */
+
+/* ---- JAUDIOAA ----------------------------------------------------------------------------------------------------- */
+
+#define JAA_MAX 4096u
+
+static int jaa_walk(const vg_reader *c, ents *l)
+{
+    unsigned char h[16];
+    if (c->size < 8 || c->read(c->ctx, 0, h, 4) != VG_OK || memcmp(h, "AA_<", 4) != 0) return 0;
+    uint64_t p = 4, parts = 0, nws = 0;
+    uint64_t nbnk[2] = { 0, 0 };
+    for (;;) {
+        if (c->size - p < 4 || c->read(c->ctx, p, h, 4) != VG_OK) return 0;
+        if (!memcmp(h, ">_AA", 4)) break;
+        if (++parts > JAA_MAX) return 0;
+        size_t hn = !memcmp(h, "ws  ", 4) ? 16 : !memcmp(h, "bfca", 4) ? 8 : 12;
+        if (c->size - p < hn || c->read(c->ctx, p, h, hn) != VG_OK) return 0;
+        uint64_t at, n;
+        char nm[40];
+        unsigned char m[8];
+        if (!memcmp(h, "bst ", 4) || !memcmp(h, "bstn", 4) || !memcmp(h, "bsc ", 4)) {
+            at = be32(h + 4);
+            uint64_t end = be32(h + 8);
+            if (end < at) return 0;
+            n = end - at;
+            snprintf(nm, sizeof nm, "%s.%s", !memcmp(h, "bst ", 4) ? "sound_table" : !memcmp(h, "bstn", 4) ? "sound_names" : "sequences", !memcmp(h, "bsc ", 4) ? "bsc" : !memcmp(h, "bstn", 4) ? "bstn" : "bst");
+        } else if (!memcmp(h, "ws  ", 4) || !memcmp(h, "bnk ", 4) || !memcmp(h, "bfca", 4)) {
+            at = be32(h + (!memcmp(h, "bfca", 4) ? 4 : 8));
+            const char *want = !memcmp(h, "ws  ", 4) ? "WSYS" : !memcmp(h, "bnk ", 4) ? "IBNK" : "RARC";
+            if (at > c->size - 8 || c->read(c->ctx, at, m, 8) != VG_OK || memcmp(m, want, 4)) return 0;
+            n = be32(m + 4);
+            if (!memcmp(h, "ws  ", 4)) snprintf(nm, sizeof nm, "wave_system_%u.wsys", (unsigned)be32(h + 4)), nws++;
+            else if (!memcmp(h, "bnk ", 4)) {
+                uint32_t ws = be32(h + 4);
+                snprintf(nm, sizeof nm, "bank_%u_%llu.bnk", (unsigned)ws, (unsigned long long)(ws < 2 ? nbnk[ws]++ : parts));
+            } else snprintf(nm, sizeof nm, "fx.arc");
+        } else return 0;
+        if (at > c->size || n > c->size - at || ents_add(l, nm, strlen(nm), at, n)) return 0;
+        p += hn;
+    }
+    (void)nws;
+    return parts > 0;
+}
+
+LISTED(jaudioaa, "JAUDIOAA", "jaudioaa", "a JAudio .baa (\"AA_<\", typed parts with their offsets, \">_AA\")", jaa_walk,
+       "Nintendo JAudio .baa archive (Twilight Princess's Z2Sound.baa: sound tables, wave systems, banks, sequences)")
