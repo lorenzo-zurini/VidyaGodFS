@@ -15006,3 +15006,42 @@ TEST(arc_rar_through_the_host) {
         CHECK(P1->decode(&Rd, &CW, &RW, E, sizeof E) == VG_ERR);
     }
 }
+
+// ---- arc-rar-b: ARJ 1 (src/plugins/arj.c, arjlz.c; test/plugins/test_arj.c) --------------------------------------------
+// An ARJ self-extractor (a program, then the archive) of a stored file and a method 1 file (one Huffman block written
+// here: complete fixed codes, literals and a match) decoded to its files and made again bit for bit.
+TEST(arc_rar_b_arj_through_the_host) {
+    std::vector<uint8_t> S; uint64_t Acc = 0; unsigned Na = 0;
+    auto Bits = [&](uint32_t V, unsigned N) { for (unsigned I = N; I-- > 0;) { Acc = Acc << 1 | ((V >> I) & 1); if (++Na == 8) { S.push_back(uint8_t(Acc)); Na = 0; Acc = 0; } } };
+    const auto A = AcText(2000, 81);
+    std::vector<uint8_t> Out;
+    auto Sym = [&](unsigned Sy) { if (Sy < 2) Bits(Sy, 8); else Bits(4 + (Sy - 2), 9); };
+    Bits(unsigned(A.size() + 1), 16);                 // symbols in the block
+    Bits(12, 5); Bits(0, 3); Bits(0, 3); Bits(0, 3); Bits(3, 2); for (int I = 6; I < 10; ++I) Bits(0, 3); Bits(1, 3); Bits(1, 3);
+    Bits(510, 9); for (int I = 0; I < 510; ++I) Bits(I < 2 ? 0 : 1, 1);
+    Bits(17, 5); for (int I = 0; I < 17; ++I) Bits(I < 15 ? 4 : 5, 3);
+    for (uint8_t C : A) { Sym(C); Out.push_back(C); }
+    Sym(100 + 253); Bits(11, 4); Bits(1999 - 1024, 10);   // a match of 100 bytes, 2000 back (d = 1999: symbol 11)
+    for (int I = 0; I < 100; ++I) Out.push_back(Out[Out.size() - 2000]);
+    while (Na) Bits(0, 1);
+    auto U16 = [](std::vector<uint8_t> &B, unsigned V) { B.push_back(uint8_t(V)); B.push_back(uint8_t(V >> 8)); };
+    auto U32 = [](std::vector<uint8_t> &B, uint32_t V) { for (int I = 0; I < 4; ++I) B.push_back(uint8_t(V >> (8 * I))); };
+    std::vector<uint8_t> F = { 'M', 'Z' };
+    for (int I = 0; I < 500; ++I) F.push_back(uint8_t(I * 13));
+    auto Hdr = [&](unsigned Method, unsigned Type, uint32_t Cs, uint32_t Os, uint32_t Crc, const std::string &Name) {
+        std::vector<uint8_t> H = { 30, 7, 1, 0, 0x10, uint8_t(Method), uint8_t(Type), 0 };
+        U32(H, 0); U32(H, Cs); U32(H, Os); U32(H, Crc); U16(H, 0); U16(H, 0x20); U16(H, 0);
+        AcStr(H, Name); H.push_back(0); H.push_back(0);
+        F.push_back(0x60); F.push_back(0xEA); U16(F, unsigned(H.size())); F.insert(F.end(), H.begin(), H.end());
+        U32(F, uint32_t(crc32(0, H.data(), uInt(H.size())))); U16(F, 0);
+    };
+    const auto B = AcText(700, 82);
+    Hdr(0, 2, 0, 0, 0, "PATCH.EXE");
+    Hdr(0, 0, uint32_t(B.size()), uint32_t(B.size()), uint32_t(crc32(0, B.data(), uInt(B.size()))), "README.TXT");
+    F.insert(F.end(), B.begin(), B.end());
+    Hdr(1, 0, uint32_t(S.size()), uint32_t(Out.size()), uint32_t(crc32(0, Out.data(), uInt(Out.size()))), "DLL/IPX.DLL");
+    F.insert(F.end(), S.begin(), S.end());
+    F.push_back(0x60); F.push_back(0xEA); U16(F, 0);
+    NxCoded X = NxRound("ARJ", 1, F);
+    CHECK(X.Ok && AcAt(X.Ms, "README.TXT", X.C, B) && AcAt(X.Ms, "DLL/IPX.DLL", X.C, Out) && X.R.size() < S.size() + 400);
+}

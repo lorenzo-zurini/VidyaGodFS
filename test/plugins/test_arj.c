@@ -7,6 +7,7 @@
  */
 #include "prar.h"
 #include "arjlz.h"
+#include "segrec.h"
 
 static const vg_plugin *P;
 
@@ -102,6 +103,25 @@ static void check_listing(const char *label, const unsigned char *a, size_t n, i
     CHECK(files == nfiles);
     for (int i = 0; i < nfiles; ++i) { int ok = ps_member_is(&L, paths[i], c.p, want[i], wn[i]); CHECK(ok); if (!ok) fprintf(stderr, "  %s: %s\n", label, paths[i]); }
     fprintf(stderr, "  %s: %zu bytes, %d files, record %zu\n", label, n, files, r.n);
+    /* every method 1 stream is made again, none kept: the record's table lists no SR_KEEP segment */
+    {
+        const unsigned char *t = r.p + r.n - 64;
+        uint64_t ns = 0, at = 0, tn = 0;
+        for (int k = 0; k < 8; ++k) { ns |= (uint64_t)t[24 + k] << (8 * k); at |= (uint64_t)t[32 + k] << (8 * k); tn |= (uint64_t)t[40 + k] << (8 * k); }
+        size_t i = (size_t)at;
+        long kept = 0;
+        for (uint64_t q = 0; q < ns && i < at + tn; ++q) {
+            uint64_t v[5] = { 0 };
+            int nv = 3;
+            for (int j = 0; j < nv; ++j) {
+                unsigned sh = 0;
+                for (;;) { unsigned ch = r.p[i++]; v[j] |= (uint64_t)(ch & 0x7f) << sh; sh += 7; if (!(ch & 0x80)) break; }
+                if (j == 0) nv = v[0] == SR_KEEP ? 4 : v[0] >= SR_CODED ? 5 : 3;
+            }
+            kept += v[0] == SR_KEEP;
+        }
+        CHECK(kept == 0);
+    }
     ps_free_listing(&L);
     ps_hostile_record(P, &c, &r, n, r.n, 100);
     free(c.p); free(r.p);
