@@ -7,17 +7,25 @@
  * "BNKl" at the header's offset, a bank past the file's end, a header that is no PT patch or runs past the bank, a sound
  * with no data tag, data before the headers or past the bank, a bank of no sounds. Two slots naming the same data share
  * one range. Random damage:
- * refused or listed, never a crash. Extra arguments: real files (each must list; its members printed). */
+ * refused or listed, never a crash. Extra arguments: real files (each must list; its members printed).
+ *
+ * VERSION 2: the same ABKC module lists the same members; a file of bare banks laid out as Harry Potter: Quidditch World
+ * Cup's banks.dat (a bank at 0 ending off a 128-byte boundary, a stream table of two SCHl streams on the next boundary,
+ * a second bank, then bytes that are neither): every sound by "<bank offset>/<slot>.snd", every stream by
+ * "<table offset>/<n>.asf" from its SCHl to its SCEl's end; the walk ends at the bytes that are neither. Refused: no bank
+ * at 0, a stream whose blocks break, a stream running over the next one's start, a damaged bank after the first. A table whose offsets
+ * are not on 128-byte boundaries is no table (the walk ends there). Random damage: refused or listed, never a crash. */
 #include "ptest.h"
 
 extern const vg_plugin vg_plugin_eaabk;
+extern const vg_plugin vg_plugin_eaabk2;
 static const vg_plugin *P = &vg_plugin_eaabk;
 
 static void w16(unsigned char *p, uint32_t v) { p[0] = (unsigned char)v; p[1] = (unsigned char)(v >> 8); }
 static void w32(unsigned char *p, uint32_t v) { w16(p, v & 0xFFFF); w16(p + 2, v >> 16); }
 
 typedef struct mem { char path[32]; uint64_t size, at; } mem;
-typedef struct lst { mem m[16]; size_t n; } lst;
+typedef struct lst { mem m[16]; size_t n; } lst;  /* (16: enough for every case here) */
 static int on_member(void *u, const vg_member *m)
 {
     lst *L = u;
@@ -69,6 +77,106 @@ static size_t make(uint32_t d2, uint32_t d3, uint32_t d4, int nodata)
     return AN;
 }
 
+/* ---- version 2 ---- */
+static unsigned char Q[8192];
+static size_t QN;
+static void bank_at(unsigned char *b, uint32_t S, uint32_t d2, uint32_t d3, uint32_t d4)
+{
+    memcpy(b, "BNKl", 4); w16(b + 4, 5); w16(b + 6, 5); w32(b + 8, S);
+    size_t at[3] = { 40, 80, 120 };
+    uint32_t d[3] = { d2, d3, d4 };
+    for (int i = 0; i < 3; ++i) { w32(b + 20 + 4 * (2 + i), (uint32_t)(at[i] - (20 + 4 * (2 + i)))); pt(b, at[i], 100 + i, d[i], 0); }
+    for (uint32_t k = 208; k < S; ++k) b[k] = (unsigned char)(k * 13 + 1);
+}
+static size_t block(unsigned char *p, const char *tag, uint32_t n) { memcpy(p, tag, 4); w32(p + 4, n); for (uint32_t k = 8; k < n; ++k) p[k] = (unsigned char)(k * 5 + 9); return n; }
+static size_t make2(void)
+{
+    memset(Q, 0, sizeof Q);
+    bank_at(Q, 2000, 208, 700, 1500);
+    unsigned char *t = Q + 2048;
+    w32(t, 2); w32(t + 4, 128); w32(t + 8, 384);
+    size_t p = 128;
+    p += block(t + p, "SCHl", 16); p += block(t + p, "SCCl", 12); p += block(t + p, "SCDl", 100); p += block(t + p, "SCEl", 8);
+    p = 384;
+    p += block(t + p, "SCHl", 16); p += block(t + p, "SCDl", 40); p += block(t + p, "SCEl", 8);
+    bank_at(Q + 2560, 1800, 208, 700, 1500);
+    for (int k = 0; k < 64; ++k) Q[4480 + k] = (unsigned char)(0xE0 + k);
+    QN = 4544;
+    return QN;
+}
+static int list2(const unsigned char *a, size_t n, lst *L, char *err, size_t errlen)
+{
+    ptest_mem m;
+    vg_reader r = ptest_reader(&m, a, n);
+    memset(L, 0, sizeof *L);
+    return vg_plugin_eaabk2.list(&r, on_member, L, err, errlen);
+}
+static int recog2(const unsigned char *a, size_t n) { ptest_mem m; vg_reader r = ptest_reader(&m, a, n); return vg_plugin_eaabk2.recognise(&r); }
+static const mem *find2(const lst *L, const char *path) { for (size_t i = 0; i < L->n; ++i) if (!strcmp(L->m[i].path, path)) return &L->m[i]; return NULL; }
+
+static void test_v2(void)
+{
+    lst L, L1;
+    char err[256] = "";
+    const mem *x;
+    /* an ABKC module: version 1's members */
+    size_t n = make(208, 700, 1500, 0);
+    CHECK(recog2(A, n) == 1 && list2(A, n, &L, err, sizeof err) == VG_OK && list(A, n, &L1, err, sizeof err) == VG_OK && L.n == L1.n);
+    for (size_t i = 0; i < L.n && i < L1.n; ++i) CHECK(!strcmp(L.m[i].path, L1.m[i].path) && L.m[i].at == L1.m[i].at && L.m[i].size == L1.m[i].size);
+    /* bare banks */
+    n = make2();
+    CHECK(recog(Q, n) == 0 && recog2(Q, n) == 1);
+    CHECK(list2(Q, n, &L, err, sizeof err) == VG_OK);
+    CHECK(L.n == 3 + 8);   /* three folders, eight members */
+    CHECK((x = find2(&L, "00000000")) && x->size == 0);
+    CHECK((x = find2(&L, "00000000/2.snd")) && x->at == 208 && x->size == 492);
+    CHECK((x = find2(&L, "00000000/4.snd")) && x->at == 1500 && x->size == 500);
+    CHECK((x = find2(&L, "00000800/0.asf")) && x->at == 2048 + 128 && x->size == 136);
+    CHECK((x = find2(&L, "00000800/1.asf")) && x->at == 2048 + 384 && x->size == 64);
+    CHECK((x = find2(&L, "00000a00/3.snd")) && x->at == 2560 + 700 && x->size == 800);
+    CHECK((x = find2(&L, "00000a00/4.snd")) && x->at == 2560 + 1500 && x->size == 300);
+    for (size_t i = 1; i < L.n; ++i) CHECK(strcmp(L.m[i - 1].path, L.m[i].path) < 0);
+    /* the end of the walk: the junk (a count of 0xE3E2E1E0) is no table; the file's end after a bank */
+    CHECK(recog2(Q, 4360) == 1 && list2(Q, 4360, &L, err, sizeof err) == VG_OK && L.n == 11);
+    /* a table not on 128-byte offsets: no table, the walk ends before it */
+    n = make2(); w32(Q + 2048 + 4, 120);
+    CHECK(list2(Q, n, &L, err, sizeof err) == VG_OK && L.n == 1 + 3);
+    n = make2(); memcpy(Q + 2048 + 128, "SCHx", 4);
+    CHECK(list2(Q, n, &L, err, sizeof err) == VG_OK && L.n == 1 + 3);   /* (no "SCHl" at its first offset: no table) */
+    /* refused */
+    n = make2(); memcpy(Q + 2048 + 384 + 56, "XXXX", 4);
+    CHECK(recog2(Q, n) == 0 && list2(Q, n, &L, err, sizeof err) == VG_ERR && strstr(err, "stream table at 2048: stream 1"));
+    n = make2(); w32(Q + 2048 + 128 + 28 + 4, 400);
+    CHECK(recog2(Q, n) == 0 && list2(Q, n, &L, err, sizeof err) == VG_ERR && strstr(err, "stream 0"));
+    n = make2(); memcpy(Q + 2048 + 128 + 16, "SCHl", 4);
+    CHECK(recog2(Q, n) == 0 && list2(Q, n, &L, err, sizeof err) == VG_ERR && strstr(err, "stream 0"));   /* (a second header block) */
+    n = make2(); w32(Q + 2048 + 156 + 4, 300); memcpy(Q + 2048 + 456, "SCEl", 4); w32(Q + 2048 + 460, 8);   /* (stream 0 runs over stream 1's start) */
+    CHECK(recog2(Q, n) == 0 && list2(Q, n, &L, err, sizeof err) == VG_ERR && strstr(err, "stream 0 does not run"));
+    n = make2(); Q[2560 + 80] = 'Q';
+    CHECK(recog2(Q, n) == 0 && list2(Q, n, &L, err, sizeof err) == VG_ERR && strstr(err, "PT patch"));
+    n = make2(); Q[0] = 'b';
+    CHECK(recog2(Q, n) == 0 && list2(Q, n, &L, err, sizeof err) == VG_ERR);
+    n = make2(); w32(Q + 2560 + 8, 64u << 20 | 1);
+    CHECK(recog2(Q, n) == 0 && list2(Q, n, &L, err, sizeof err) == VG_ERR && strstr(err, "larger"));
+    /* random damage */
+    n = make2();
+    unsigned char *y = malloc(n);
+    uint64_t s = 0x2545F4914F6CDD1Dull;
+    int ok = 0, bad = 0;
+    for (int it = 0; it < 5000; it++) {
+        memcpy(y, Q, n);
+        for (int j = 0; j < 1 + it % 4; j++) {
+            s ^= s << 13; s ^= s >> 7; s ^= s << 17;
+            const size_t at = (s >> 8) % 4 == 0 ? (s >> 12) % 200 : (s >> 8) % 4 == 1 ? 2048 + (s >> 12) % 520 : (s >> 8) % 4 == 2 ? 2560 + (s >> 12) % 200 : 4480 + (s >> 12) % 64;
+            y[at] ^= (unsigned char)(1u << (s % 8));
+        }
+        if (recog2(y, n)) { if (list2(y, n, &L, err, sizeof err) == VG_OK || L.n >= 16) ok++; else bad++; }
+    }
+    fprintf(stderr, "version 2 random damage: %d listed, %d refused after recognised (no crash)\n", ok, bad);
+    CHECK(bad == 0);
+    free(y);
+}
+
 int main(int argc, char **argv)
 {
     if (argc > 1) {
@@ -81,7 +189,8 @@ int main(int argc, char **argv)
             vg_reader r = ptest_reader(&m, a, n);
             char err[256] = "";
             fprintf(stderr, "  %s:\n", argv[i]);
-            int ok = P->recognise(&r) == 1 && P->list(&r, show, NULL, err, sizeof err) == VG_OK;
+            const vg_plugin *Q2 = n >= 4 && !memcmp(a, "BNKl", 4) ? &vg_plugin_eaabk2 : P;
+            int ok = Q2->recognise(&r) == 1 && Q2->list(&r, show, NULL, err, sizeof err) == VG_OK;
             CHECK(ok);
             if (!ok) fprintf(stderr, "    refused: %s\n", err);
             free(a);
@@ -136,5 +245,6 @@ int main(int argc, char **argv)
     fprintf(stderr, "random damage: %d listed, %d refused (no crash)\n", ok, bad);
     CHECK(bad == 0);
     free(x);
+    test_v2();
     return PTEST_DONE();
 }

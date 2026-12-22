@@ -491,6 +491,11 @@ extern const vg_plugin vg_plugin_peappend3;
 extern const vg_plugin vg_plugin_jawave;
 extern const vg_plugin vg_plugin_musyxsamp;
 /* (end arc-rulings) */
+/* arc-screen2 */
+extern const vg_plugin vg_plugin_ubimap;
+extern const vg_plugin vg_plugin_eaabk2;
+extern const vg_plugin vg_plugin_mk8ghost;
+/* (end arc-screen2) */
 /* (end archives-1221) */
 const vg_plugin *const vg_plugins[] = {
     &vg_plugin_afs,
@@ -975,6 +980,11 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_jawave,
     &vg_plugin_musyxsamp,
     /* (end arc-rulings) */
+    /* arc-screen2 */
+    &vg_plugin_ubimap,
+    &vg_plugin_eaabk2,
+    &vg_plugin_mk8ghost,
+    /* (end arc-screen2) */
     /* (end archives-1221) */
     NULL
 };

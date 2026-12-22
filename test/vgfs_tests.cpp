@@ -17440,3 +17440,79 @@ TEST(arc_rulings_whole_files_listed_through_the_host) {
         CHECK(X.Ok && X.Ms.size() == 1 && X.Ms[0].path == "data" && X.Ms[0].size == Body.size());
     }
 }
+
+TEST(arc_screen2_formats_through_the_host) {
+    auto U16 = [](std::vector<uint8_t> &B, uint32_t V) { B.push_back(uint8_t(V)); B.push_back(uint8_t(V >> 8)); };
+    auto U32 = [](std::vector<uint8_t> &B, uint32_t V) { for (int K = 0; K < 4; ++K) B.push_back(uint8_t(V >> (8 * K))); };
+    auto Put32 = [](std::vector<uint8_t> &B, size_t At, uint32_t V) { for (int K = 0; K < 4; ++K) B[At + K] = uint8_t(V >> (8 * K)); };
+    std::string Err;
+    auto ListOf = [&](const char *Nm, uint32_t V, const std::vector<uint8_t> &F, std::vector<plugins::Member> &Ms) {
+        const vg_plugin *Pl = plugins::Find(Nm, V);
+        CHECK(Pl != nullptr);
+        if (!Pl) return false;
+        MemByteSource Src(F);
+        Ms.clear();
+        return plugins::List(*Pl, Src, Ms, Err);
+    };
+    std::vector<plugins::Member> Ms;
+    const plugins::Member *M = nullptr;
+    // UBIMAP 1: one map, two PCM sounds in group 0 (a 2-byte pad between them)
+    {
+        std::vector<uint8_t> A;
+        U32(A, 7); U32(A, 12); U32(A, 1);
+        const uint32_t Mo = 12 + 0x30, S2 = 0x24, S3 = S2 + 2 * 128, Ms3 = S3 + 20 + 16 + 16;
+        U32(A, 0); U32(A, 0); U32(A, Mo); U32(A, Ms3);
+        for (size_t K = 0; K < 32; ++K) A.push_back(K < 6 ? uint8_t("Level1"[K]) : 0);
+        U32(A, 0); U32(A, 0x24); U32(A, 0); U32(A, S2); U32(A, 2); U32(A, S3); U32(A, 1); U32(A, S3); U32(A, 0);
+        const char *Nm[2] = { "DOOR_1.wav", "STEP_2.wav" };
+        for (int I = 0; I < 2; ++I) {
+            const size_t H = A.size();
+            A.resize(H + 128, 0);
+            Put32(A, H + 4, 1); Put32(A, H + 12, I ? 30 : 50); Put32(A, H + 0x4C, 1);
+            memcpy(&A[H + 0x50], Nm[I], strlen(Nm[I]));
+        }
+        U32(A, 0xFFFFFFFFu); U32(A, 20); U32(A, 2); U32(A, 36); U32(A, 1);
+        U32(A, 0x40000000u); U32(A, 0); U32(A, 0x40000001u); U32(A, 52);
+        U32(A, 0); U32(A, 82); U32(A, 82); U32(A, Mo + Ms3);
+        A.resize(A.size() + 82, 0x44);
+        CHECK(ListOf("UBIMAP", 1, A, Ms) && Ms.size() == 3 && (M = NxFind(Ms, "Level1/STEP_2.wav")) && M->extents[0].at == Mo + Ms3 + 52 && M->size == 30);
+    }
+    // EAABK 2: a bare bank (one sound) ending off a 128-byte boundary, then a table of one SCHl stream
+    {
+        std::vector<uint8_t> A = { 'B', 'N', 'K', 'l' };
+        U16(A, 5); U16(A, 1); U32(A, 100); U32(A, 0); U32(A, 0);
+        U32(A, 4);   // slot 0's header, 4 bytes after its own place
+        A.insert(A.end(), { 'P', 'T', 0, 0, 0x88, 1, 60, 0xFF });
+        A.resize(100, 0x21);
+        A.resize(128, 0);
+        U32(A, 1); U32(A, 128); A.resize(256, 0);
+        A.insert(A.end(), { 'S', 'C', 'H', 'l', 8, 0, 0, 0, 'S', 'C', 'D', 'l', 12, 0, 0, 0, 1, 2, 3, 4, 'S', 'C', 'E', 'l', 8, 0, 0, 0 });
+        CHECK(ListOf("EAABK", 2, A, Ms) && Ms.size() == 4 && (M = NxFind(Ms, "00000000/0.snd")) && M->extents[0].at == 60 && M->size == 40
+              && (M = NxFind(Ms, "00000080/0.asf")) && M->extents[0].at == 256 && M->size == 28);
+    }
+    // MK8GHOST 1: a ghost of two literal-only Yaz0 streams; coded and made again
+    {
+        std::vector<uint8_t> A(0xC00, 0x11);
+        const uint32_t H = 0x80;
+        auto Stream = [&](std::vector<uint8_t> &B, uint32_t N, uint8_t Seed) {
+            B.insert(B.end(), { 'Y', 'a', 'z', '0', uint8_t(N >> 24), uint8_t(N >> 16), uint8_t(N >> 8), uint8_t(N), 0, 0, 0, 0, 0, 0, 0, 0 });
+            for (uint32_t I = 0; I < N; ++I) { if (I % 8 == 0) B.push_back(0xFF); B.push_back(uint8_t(Seed + I * 3)); }
+            while (B.size() % 64) B.push_back(0);
+        };
+        std::vector<uint8_t> S;
+        U32(S, 0); U32(S, H); S.resize(0x34, 0);
+        U32(S, 0); U32(S, H + 300 + 77); U32(S, 0); U32(S, 0); U32(S, 2);
+        S.resize(H, 0);
+        Put32(S, 0x48, H);
+        Stream(S, 300, 1);
+        Put32(S, 0x4C, uint32_t(S.size()));
+        Stream(S, 77, 9);
+        Put32(S, 0x34, uint32_t(S.size()));
+        A.insert(A.end(), S.begin(), S.end());
+        Put32(A, 0, 0xC00); Put32(A, 4, 0x200000); Put32(A, 8, uint32_t(A.size()));
+        CHECK(ListOf("MK8GHOST", 1, A, Ms) && Ms.size() == 1 && Ms[0].path == "replay" && Ms[0].size == 377 && Ms[0].where == VG_IN_CONTENT);
+        const vg_plugin *Pl = plugins::Find("MK8GHOST", 1);
+        std::vector<uint8_t> C, R;
+        CHECK(Pl && consoleRoundTrip(*Pl, A, C, R, nullptr) && C.size() == 377 && C[300] == 9);
+    }
+}
