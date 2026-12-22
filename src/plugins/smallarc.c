@@ -7,6 +7,39 @@
  *   the last ending exactly at the file's end. Members "<index, 3 digits>.<kind, 8 hex digits>". Recognised: a first
  *   offset that is a multiple of 16 (16 to 65536) and entries that chain from it to the end.
  *
+ * ELFGFX version 2 (arc-small5, 12-22): version 1's two layouts, and in the records layout two more kinds of record that
+ *   eleven of Hawaiian Vacation's files and Elf Bowling 7's hold (models-*.gfx, effects.gfx, ui-gamescreen.gfx): a record
+ *   whose second 256-byte field names an ALPHA image ("gfx/effects/comboblow_a.15.jpg") has, after its data, a 256-byte
+ *   decimal size field and the alpha image's bytes, then the short name; a BARE record is a path and an empty field
+ *   and nothing more (512 bytes: the third field is no size), anywhere before the end marker. Members: the paths and
+ *   the alpha images' paths; a bare record names nothing listed. Version 1 lists every file it took exactly as before.
+ *
+ * C2TWT (arc-small5, 12-22): Carmageddon 2's .twt archives (the .TWT files under data, DATA.TWT). Little-endian: its size,
+ *   the file count N, then N entries of a 32-bit size and a 52-byte name (NUL-terminated, the rest 0xCD); the files back
+ *   to back after the table, each after another starting on a 4-byte boundary (0xCD padding), the last one padded to 4
+ *   or not. Members: the names. Recognised: the size as the file's, 1 to 65536 entries, every file inside, the walk
+ *   ending at the end.
+ *
+ * JADEBF (arc-small5, 12-22): Ubisoft's Jade engine BigFile (Beyond Good & Evil's sally_clean.bf, version 0x22, 10,005
+ *   files, 2.67 GB). Little-endian: "BIG\0", the version, the file count F, the folder count D, two words, two words of
+ *   -1, the table's size N (entries), the number of tables (1), a key; then the table's head: F and D again, its offset
+ *   (0x44), the next table's (-1: none), its first and last entry (0, N - 1). The table at 0x44: N pairs (the file's
+ *   offset, a key), N file records of 84 bytes (its size, next, previous, its folder, a time, a 64-byte name), N folder
+ *   records of 84 bytes (first file, first folder, next, previous, its parent or -1, a 64-byte name). A file is a 32-bit
+ *   size (its record's) and its bytes. Members: "<folders from the top>/<name>" ("ROOT/EngineDatas/..."), the bytes after
+ *   the size word. Recognised: exactly that one-table layout (a chain of tables is refused), every file after the table
+ *   and inside the file with its size word equal to its record's, every folder's parent a folder or -1, at most 256
+ *   folders above a file.
+ *
+ * T17DIR (arc-small5, 12-22): Team17's DIR archives (Worms Armageddon's DATA/Gfx/Gfx*.dir, DATA/Level/<theme>/Level.dir,
+ *   DATA/Custom/<theme>/Level.dir, DATA/Water/<colour>/Water.dir). Little-endian: "DIR\x1a", the archive's size, the
+ *   DIRECTORY's offset; the files from byte 12, each on a 4-byte boundary; the directory to exactly the end: a 32-bit word
+ *   (10 in every real one), 1,024 hash-bucket heads (offsets from the directory's start, 0 empty), then the entries, each
+ *   the offset of the next in its bucket (0: the last), the file's offset and size, its name (NUL-terminated, '\'
+ *   separating folders: "layer\layer.spr"), padded to 4. Members: the names, at their ranges. Recognised: the magic, the
+ *   size as the file's, every bucket chain walking over entries inside the directory, each met once, every file inside
+ *   [12, the directory). The buckets' hash is not checked (listing does not need it).
+ *
  * ELFGFX: Elf Bowling's .gfx (Hawaiian Vacation, 7 1/7). Two layouts.
  *   records: back to back, each a 256-byte path (NUL-padded), a 256-byte field, the data's size in decimal ASCII in a
  *     256-byte field, the data, a 256-byte short name; then the 256-byte field "< THIS IS THE END OF A GFX FILE >", which
@@ -1366,3 +1399,189 @@ static int ebpak_walk(const vg_reader *c, ents *l)
 
 LISTED(ebpak, "EBPAK", "ebpak", "a Phase Distorter asset pack (\"EBCDATA1\", the ROM's size, a count, its SHA-256 in hex, then ranges of the ROM to the end)", ebpak_walk,
        "Phase Distorter .ebpak asset pack (EarthBound, Mother 2): the ROM ranges it holds, each by its ROM offset")
+
+/* ---- arc-small5 (12-22) ---- */
+
+/* ---- T17DIR ------------------------------------------------------------------------------------------------------- */
+
+#define T17_HEADS 1024u
+#define T17_TABLE (4u + 4u * T17_HEADS)
+
+static int t17dir_walk(const vg_reader *c, ents *l)
+{
+    unsigned char h[12];
+    if (c->size < 12 + T17_TABLE || c->read(c->ctx, 0, h, 12) != VG_OK || memcmp(h, "DIR\x1a", 4) != 0) return 0;
+    const uint64_t size = le32(h + 4), at = le32(h + 8);
+    if (size != c->size || at < 12 || at > size || size - at < T17_TABLE) return 0;
+    const uint64_t dn = size - at;
+    unsigned char *d = grab(c, at, dn), *met = calloc((size_t)(dn / 4 + 1), 1);
+    int ok = d && met;
+    uint64_t seen = 0, max = (dn - T17_TABLE) / 13;
+    for (uint32_t b = 0; b < T17_HEADS && ok; ++b) {
+        uint64_t e = le32(d + 4 + 4 * b);
+        while (e && ok) {
+            /* an entry: on a 4-byte boundary past the bucket table, met once, with room for its 12 bytes and a name */
+            if (e < T17_TABLE || e % 4 || e > dn - 13 || met[e / 4] || ++seen > max) { ok = 0; break; }
+            met[e / 4] = 1;
+            const unsigned char *p = d + e, *nm = p + 12, *z = memchr(nm, 0, (size_t)(dn - e - 12));
+            const uint64_t off = le32(p + 4), sz = le32(p + 8);
+            if (!z || z == nm || off < 12 || off > at || sz > at - off || ents_add(l, nm, (size_t)(z - nm), off, sz)) { ok = 0; break; }
+            e = le32(p);
+        }
+    }
+    free(d);
+    free(met);
+    return ok && seen > 0;
+}
+
+LISTED(t17dir, "T17DIR", "t17dir", "a Team17 DIR archive (\"DIR\\x1a\", its size, the directory's offset; the files; 1,024 hash buckets of named entries)", t17dir_walk,
+       "Team17 DIR archive (Worms Armageddon's .dir: sprites, images, palettes, level graphics), stored files")
+
+/* ---- ELFGFX 2 ----------------------------------------------------------------------------------------------------- */
+
+/* a 256-byte field holding a decimal size (1 to 12 digits, then NULs or anything after the first NUL): its value, or -1 */
+static int64_t gfx_size(const unsigned char *f)
+{
+    size_t k = field_len(f);
+    if (k == 0 || k > 12) return -1;
+    int64_t v = 0;
+    for (size_t i = 0; i < k; ++i) {
+        if (f[i] < '0' || f[i] > '9') return -1;
+        v = v * 10 + (f[i] - '0');
+    }
+    return v;
+}
+
+static int gfx2_records(const vg_reader *c, ents *l)
+{
+    unsigned char f[768];
+    uint64_t pos = 0, recs = 0;
+    for (;;) {
+        if (c->size - pos < 256 || c->read(c->ctx, pos, f, 256) != VG_OK) return 0;
+        size_t k = field_len(f);
+        if (k == sizeof GFX_END - 1 && memcmp(f, GFX_END, k) == 0) return pos + 256 == c->size && recs > 0;
+        if (k == 0 || c->size - pos < 768 || c->read(c->ctx, pos, f, 768) != VG_OK) return 0;
+        recs++;
+        int64_t sz = gfx_size(f + 512);
+        if (sz < 0) { pos += 512; continue; }                /* a bare record: a name and an empty field, no data */
+        uint64_t at = pos + 768;
+        if ((uint64_t)sz > c->size - at) return 0;
+        if (ents_add(l, f, k, at, (uint64_t)sz)) return 0;
+        at += (uint64_t)sz;
+        size_t ak = field_len(f + 256);
+        if (ak) {                                            /* its alpha image: a size field, the bytes */
+            unsigned char g[256];
+            if (c->size - at < 256 || c->read(c->ctx, at, g, 256) != VG_OK) return 0;
+            int64_t s2 = gfx_size(g);
+            if (s2 < 0 || (uint64_t)s2 > c->size - at - 256) return 0;
+            if (ents_add(l, f + 256, ak, at + 256, (uint64_t)s2)) return 0;
+            at += 256 + (uint64_t)s2;
+        }
+        if (c->size - at < 256) return 0;
+        pos = at + 256;                                      /* (the short name) */
+    }
+}
+
+static int gfx2_walk(const vg_reader *c, ents *l)
+{
+    if (gfx2_records(c, l)) return 1;
+    ents_free(l);
+    return gfx_index(c, l);
+}
+
+static int elfgfx2_recognise(const vg_reader *c) { return recognise_with(gfx2_walk, c); }
+static int elfgfx2_list(const vg_reader *c, vg_member_fn fn, void *user, char *err, size_t errlen)
+{
+    return list_with(gfx2_walk, "elfgfx", "an Elf Bowling .gfx (256-byte path, alpha path, size and name fields; or a tagged index)", c, fn, user, err, errlen);
+}
+const vg_plugin vg_plugin_elfgfx2 = { VG_PLUGIN_ABI, "ELFGFX", 2,
+    "Elf Bowling .gfx archive (records with their alpha images and bare names; or comic.gfx's tagged index)",
+    elfgfx2_recognise, elfgfx2_list, NULL, NULL, NULL, NULL, NULL, 0, NULL, NULL, NULL, NULL };
+
+/* ---- C2TWT -------------------------------------------------------------------------------------------------------- */
+
+#define TWT_MAX 65536u
+
+static int twt_walk(const vg_reader *c, ents *l)
+{
+    unsigned char h[8];
+    if (c->size < 64 || c->read(c->ctx, 0, h, 8) != VG_OK) return 0;
+    const uint64_t size = le32(h), n = le32(h + 4);
+    if (size != c->size || n == 0 || n > TWT_MAX || 8 + 56 * n > size) return 0;
+    unsigned char *t = grab(c, 8, 56 * n);
+    if (!t) return 0;
+    uint64_t pos = 8 + 56 * n;
+    int ok = 1;
+    for (uint64_t i = 0; i < n && ok; ++i) {
+        const unsigned char *e = t + 56 * i, *z = memchr(e + 4, 0, 52);
+        const uint64_t sz = le32(e);
+        if (!z || z == e + 4 || ents_add(l, e + 4, (size_t)(z - (e + 4)), pos, sz)) { ok = 0; break; }
+        pos += sz;                                        /* (64-bit: never wraps) */
+        if (i + 1 < n) pos = (pos + 3) & ~(uint64_t)3;   /* each file after another on a 4-byte boundary */
+        if (pos > size) ok = 0;                           /* a file past the end */
+    }
+    free(t);
+    return ok && (pos == size || ((pos + 3) & ~(uint64_t)3) == size);   /* the last one padded or not */
+}
+
+LISTED(c2twt, "C2TWT", "c2twt", "a Carmageddon 2 .twt (its size, a count, then 32-bit sizes and 52-byte names; the files on 4-byte boundaries)", twt_walk,
+       "Carmageddon 2 .twt archive (sizes and 52-byte names; the files stored, 4-byte aligned)")
+
+/* ---- JADEBF ------------------------------------------------------------------------------------------------------- */
+
+#define JBF_MAX 300000u     /* entries of the table (176 bytes each: within TABLE_MAX) */
+#define JBF_DEPTH 256u      /* folders above a file */
+
+static int jadebf_walk(const vg_reader *c, ents *l)
+{
+    unsigned char h[0x44];
+    if (c->size < 0x44 || c->read(c->ctx, 0, h, 0x44) != VG_OK || memcmp(h, "BIG\0", 4) != 0) return 0;
+    const uint64_t nf = le32(h + 8), nd = le32(h + 12), max = le32(h + 0x20);
+    if (le32(h + 0x24) != 1 || le32(h + 0x2C) != nf || le32(h + 0x30) != nd || le32(h + 0x34) != 0x44 ||
+        le32(h + 0x38) != 0xFFFFFFFFu || le32(h + 0x3C) != 0 || (uint64_t)le32(h + 0x40) + 1 != max)
+        return 0;
+    if (nf == 0 || max > JBF_MAX || nf > max || nd > max || 0x44 + 176 * max > c->size) return 0;
+    unsigned char *t = grab(c, 0x44, 176 * max);
+    char *path = malloc(VG_MAX_PATH + 1);
+    uint32_t *up = malloc(sizeof *up * JBF_DEPTH);
+    int ok = t && path && up;
+    const unsigned char *pairs = t, *fi = t ? t + 8 * max : NULL, *di = t ? t + 92 * max : NULL;
+    const uint64_t data0 = 0x44 + 176 * max;
+    for (uint64_t k = 0; k < nd && ok; ++k) {
+        uint32_t par = le32(di + 84 * k + 16);
+        if (par != 0xFFFFFFFFu && par >= nd) ok = 0;
+    }
+    for (uint64_t k = 0; k < nf && ok; ++k) {
+        const uint64_t off = le32(pairs + 8 * k), sz = le32(fi + 84 * k);
+        uint32_t d = le32(fi + 84 * k + 12);
+        unsigned char w[4];
+        if (off < data0 || off > c->size - 4 || sz > c->size - off - 4 || d >= nd ||
+            c->read(c->ctx, off, w, 4) != VG_OK || le32(w) != sz) { ok = 0; break; }
+        /* the path: its folders' names from the top, then its own (each up to its NUL, at most 64 bytes) */
+        unsigned depth = 0;
+        for (uint32_t x = d; x != 0xFFFFFFFFu; x = le32(di + 84 * (uint64_t)x + 16)) {
+            if (depth == JBF_DEPTH) { ok = 0; break; }
+            up[depth++] = x;
+        }
+        size_t pn = 0;
+        for (unsigned i = depth; i-- > 0 && ok;) {
+            const unsigned char *nm = di + 84 * (uint64_t)up[i] + 20, *z = memchr(nm, 0, 64);
+            size_t k2 = z ? (size_t)(z - nm) : 64;
+            if (pn + k2 + 1 > VG_MAX_PATH) { ok = 0; break; }
+            memcpy(path + pn, nm, k2);
+            pn += k2;
+            path[pn++] = '/';
+        }
+        const unsigned char *nm = fi + 84 * k + 20, *z = memchr(nm, 0, 64);
+        size_t k2 = z ? (size_t)(z - nm) : 64;
+        if (!ok || k2 == 0 || pn + k2 > VG_MAX_PATH) { ok = 0; break; }
+        memcpy(path + pn, nm, k2);
+        pn += k2;
+        if (ents_add(l, path, pn, off + 4, sz)) ok = 0;
+    }
+    free(t); free(path); free(up);
+    return ok;
+}
+
+LISTED(jadebf, "JADEBF", "jadebf", "a Jade engine BigFile (\"BIG\\0\" with one file table: offsets and keys, file and folder records)", jadebf_walk,
+       "Ubisoft Jade engine BigFile (Beyond Good & Evil's sally_clean.bf): its files by their folder paths, stored")

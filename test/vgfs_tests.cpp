@@ -42,6 +42,7 @@
 #include "lzo999.h"  // (arc-codecs-b: XRDB 2 streams)
 #include "propack.h"  // (arc-codecs-b: RNC 2 streams)
 #include "relzw.h"   // (REPAK)
+#include "rlz.h"     // (arc-small5: PS3RLZ streams)
 #include "sha256.h"
 #include "bcj2.h"    // (arc-installers6: a BCJ2 folder built with its encoder)
 #include "idea.h"   // (MOLEBOX: test packages encrypted as MoleBox does)
@@ -15997,4 +15998,136 @@ TEST(arc_installers6_through_the_host) {
     PcW Cw, Rw; vg_writer CW{ &Cw, PcW::Put }, RW{ &Rw, PcW::Put };
     char E[256] = "";
     CHECK(P2 && P2->decode(&Rd, &CW, &RW, E, sizeof E) != VG_OK);
+}
+
+// ==========================================================================
+// arc-small5 (12-22): PS3RLZ and GTAADF made again; T17DIR, ELFGFX 2, C2TWT and JADEBF listed; through the host (their
+// own tests: test/plugins/test_ps3rlz.c, test_gtaadf.c, test_smallarc5.c)
+// ==========================================================================
+namespace {
+struct RlzFeed { rlz_pred *P; int Every; long K; };
+int RlzNext(void *U, uint64_t Pos, rlz_item *It) {
+    RlzFeed *F = static_cast<RlzFeed *>(U);
+    *It = rlz_predict_at(F->P, Pos);
+    if (F->Every && ++F->K % F->Every == 0) { It->len = 1; It->dist = 0; }
+    return 0;
+}
+} // namespace
+TEST(arc_small5_formats_through_the_host) {
+    auto U32Le = [](std::vector<uint8_t> &B, uint32_t V) { for (int I = 0; I < 4; ++I) B.push_back(uint8_t(V >> (8 * I))); };
+    std::string Text;
+    for (int I = 0; Text.size() < 40000; ++I) Text += "CapFont_MARU.cbf CapSound.pcm 2RLZ " + std::to_string(I % 41) + "\r\n";
+    const std::vector<uint8_t> T(Text.begin(), Text.end());
+    // ---- PS3RLZ: "2RLZ", a coded stream with Sony's encoder's choices, one with corrections, a stored one
+    std::vector<uint8_t> A = { '2', 'R', 'L', 'Z' };
+    std::vector<uint8_t> S(60000);
+    const size_t Cut[2] = { 15000, 20000 };
+    size_t At = 0;
+    for (int K = 0; K < 2; ++K) {
+        RlzFeed F{ rlz_pred_new(T.data() + At, Cut[K]), K == 1 ? 9 : 0, 0 };
+        size_t M = rlz_encode(T.data() + At, Cut[K], 6 + K, RlzNext, &F, S.data(), S.size());
+        rlz_pred_free(F.P);
+        CHECK(M < S.size());
+        A.insert(A.end(), S.begin(), S.begin() + long(M));
+        At += Cut[K];
+    }
+    A.push_back(0x80); A.push_back(0); A.push_back(0); A.push_back(0x03); A.push_back(0xE8);
+    A.insert(A.end(), T.begin() + long(At), T.begin() + long(At) + 1000);
+    A.push_back(0);
+    NxCoded X = NxRound("PS3RLZ", 1, A);
+    const plugins::Member *M = NxFind(X.Ms, "data");
+    CHECK(X.Ok && M && M->size == 36000 && X.C.size() == 36000 && std::memcmp(X.C.data(), T.data(), 36000) == 0);
+    CHECK(X.R.size() > 64 && X.R.size() < 2000);
+    // ---- GTAADF: MPEG 1 layer III frames (128 kbit/s, 44.1 kHz: 417 bytes each) masked with 0x22
+    {
+        std::vector<uint8_t> Mp3, A;
+        for (int F = 0; F < 12; ++F) {
+            const uint8_t H[4] = { 0xFF, 0xFB, 0x90, 0x44 };
+            Mp3.insert(Mp3.end(), H, H + 4);
+            Mp3.insert(Mp3.end(), T.begin() + F * 413, T.begin() + F * 413 + 413);
+        }
+        for (uint8_t B : Mp3) A.push_back(uint8_t(B ^ 0x22));
+        NxCoded Y = NxRound("GTAADF", 1, A);
+        const plugins::Member *D = NxFind(Y.Ms, "data");
+        CHECK(Y.Ok && D && D->size == Mp3.size() && Y.C == Mp3 && Y.R.size() == 16);
+    }
+    // ---- T17DIR: listed, a file in a folder by its range
+    {
+        std::vector<uint8_t> A = { 'D', 'I', 'R', 0x1a };
+        U32Le(A, 0); U32Le(A, 0);
+        A.insert(A.end(), T.begin(), T.begin() + 600);
+        const uint32_t Dir = uint32_t(A.size());
+        U32Le(A, 10);
+        for (uint32_t B = 0; B < 1024; ++B) U32Le(A, B == 91 ? 4100u : 0u);
+        U32Le(A, 0); U32Le(A, 12); U32Le(A, 600);
+        for (char C : std::string("layer\\layer.spr")) A.push_back(uint8_t(C));
+        A.push_back(0);
+        while ((A.size() - Dir) % 4) A.push_back(0);
+        for (int I = 0; I < 4; ++I) { A[4 + I] = uint8_t(A.size() >> (8 * I)); A[8 + I] = uint8_t(Dir >> (8 * I)); }
+        const vg_plugin *P = plugins::Find("T17DIR", 1);
+        CHECK(P != nullptr);
+        if (P) {
+            MemByteSource Src(A);
+            std::vector<plugins::Member> Ms; std::string Err;
+            CHECK(plugins::List(*P, Src, Ms, Err));
+            const plugins::Member *M = NxFind(Ms, "layer/layer.spr");
+            CHECK(M && M->where == VG_IN_CONTAINER && M->size == 600 && M->extents.size() == 1 && M->extents[0].at == 12);
+        }
+    }
+    // a listed plugin's member: its range of the archive
+    auto Listed = [&](const char *Name, uint32_t V, const std::vector<uint8_t> &A, const std::string &Path, uint64_t At, uint64_t Size) {
+        const vg_plugin *P = plugins::Find(Name, V);
+        CHECK(P != nullptr);
+        if (!P) return;
+        MemByteSource Src(A);
+        std::vector<plugins::Member> Ms; std::string Err;
+        CHECK(plugins::List(*P, Src, Ms, Err));
+        const plugins::Member *M = NxFind(Ms, Path);
+        CHECK(M && M->where == VG_IN_CONTAINER && M->size == Size && (Size == 0 || (M->extents.size() == 1 && M->extents[0].at == At)));
+        if (!M) std::cerr << "  " << Name << ": no " << Path << " (" << Err << ")\n";
+    };
+    auto Field = [](std::vector<uint8_t> &B, const std::string &S) { size_t At = B.size(); B.resize(At + 256, 0); std::memcpy(B.data() + At, S.data(), S.size()); };
+    // ---- ELFGFX 2: a record with its alpha image, then a bare record
+    {
+        std::vector<uint8_t> A;
+        Field(A, "gfx/effects/combo.jpg"); Field(A, "gfx/effects/combo_a.jpg"); Field(A, "700");
+        A.insert(A.end(), T.begin(), T.begin() + 700);
+        Field(A, "90");
+        const uint64_t AlphaAt = A.size();
+        A.insert(A.end(), T.begin() + 700, T.begin() + 790);
+        Field(A, "effects/combo");
+        Field(A, "gfx/models/elf/elf.x"); Field(A, "");
+        Field(A, "< THIS IS THE END OF A GFX FILE >");
+        Listed("ELFGFX", 2, A, "gfx/effects/combo.jpg", 768, 700);
+        Listed("ELFGFX", 2, A, "gfx/effects/combo_a.jpg", AlphaAt, 90);
+    }
+    // ---- C2TWT: two files, the second on a 4-byte boundary
+    {
+        std::vector<uint8_t> A;
+        U32Le(A, 0); U32Le(A, 2);
+        for (const char *N : { "SIMPLE.LIT", "PIC.P16" }) {
+            U32Le(A, std::string(N) == "PIC.P16" ? 500u : 146u);
+            size_t At = A.size(); A.resize(At + 52, 0xCD); std::memcpy(A.data() + At, N, std::strlen(N) + 1);
+        }
+        A.insert(A.end(), T.begin(), T.begin() + 146);
+        while (A.size() % 4) A.push_back(0xCD);
+        A.insert(A.end(), T.begin() + 146, T.begin() + 646);
+        for (int I = 0; I < 4; ++I) A[I] = uint8_t(A.size() >> (8 * I));
+        Listed("C2TWT", 1, A, "PIC.P16", 8 + 2 * 56 + 148, 500);
+    }
+    // ---- JADEBF: one file in ROOT/Sub
+    {
+        std::vector<uint8_t> A = { 'B', 'I', 'G', 0 };
+        for (uint32_t V : { 0x22u, 1u, 2u, 0u, 0u, 0xFFFFFFFFu, 0xFFFFFFFFu, 2u, 1u, 0x71003FF9u, 1u, 2u, 0x44u, 0xFFFFFFFFu, 0u, 1u }) U32Le(A, V);
+        const uint32_t Data = 0x44 + 176 * 2;
+        U32Le(A, Data); U32Le(A, 0x71000000u); U32Le(A, 0); U32Le(A, 0);
+        auto Rec = [&](std::initializer_list<uint32_t> W, const char *N) { for (uint32_t V : W) U32Le(A, V); size_t At = A.size(); A.resize(At + 64, 0); std::memcpy(A.data() + At, N, std::strlen(N)); };
+        Rec({ 800u, 0u, 0xFFFFFFFFu, 1u, 0u }, "wow.bin");
+        Rec({ 0u, 0u, 0u, 0u, 0u }, "");
+        Rec({ 0u, 1u, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu }, "ROOT");
+        Rec({ 0u, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0u }, "Sub");
+        U32Le(A, 800);
+        A.insert(A.end(), T.begin(), T.begin() + 800);
+        Listed("JADEBF", 1, A, "ROOT/Sub/wow.bin", Data + 4, 800);
+    }
 }
