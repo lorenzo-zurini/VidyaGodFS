@@ -363,6 +363,106 @@ static void case_sovl(void)
     free(e.p);
 }
 
+/* ---- ZIPLOC (arc-small3) ---- */
+
+typedef struct zf { const char *name; const unsigned char *d; size_t n; int level; } zf;   /* level -2: stored; -1: stored blocks (zlib does not make) */
+
+/* "CP2" and 5 bytes, then local entries; flags: the flag word of entry 1; lie: entry 0's decoded size one more */
+static ptest_buf make_ziploc(const zf *f, int nf, unsigned flags, int lie)
+{
+    ptest_buf a = { 0 };
+    wbytes(&a, "CP2\xca\x9f\x06\x00\x01", 8);
+    for (int i = 0; i < nf; ++i) {
+        ptest_buf d = { 0 };
+        if (f[i].level == -2) wbytes(&d, f[i].d, f[i].n);
+        else if (f[i].level == -1) {   /* raw stored blocks of 700 bytes */
+            for (size_t at = 0; at < f[i].n || at == 0; at += 700) {
+                size_t k = f[i].n - at < 700 ? f[i].n - at : 700;
+                w8(&d, at + k >= f[i].n ? 1 : 0); w16(&d, (unsigned)k); w16(&d, (unsigned)(~k & 0xFFFF)); wbytes(&d, f[i].d + at, k);
+                if (at + k >= f[i].n) break;
+            }
+        } else deflate_to(&d, f[i].d, f[i].n, f[i].level, 0);
+        w32(&a, 0x04034B50); w16(&a, 20); w16(&a, i == 1 ? flags : 2); w16(&a, f[i].level == -2 ? 0 : 8); w16(&a, 0x7678); w16(&a, 0x204E);
+        w32(&a, (uint32_t)crc32(0, f[i].d, (uInt)f[i].n)); w32(&a, (uint32_t)d.n); w32(&a, (uint32_t)f[i].n + (uint32_t)(i == 0 && lie));
+        w16(&a, (unsigned)strlen(f[i].name)); w16(&a, i == 2 ? 4 : 0);
+        wbytes(&a, f[i].name, strlen(f[i].name));
+        if (i == 2) w32(&a, 0xDEADBEEF);   /* (an extra field: kept) */
+        wbytes(&a, d.p, d.n);
+        free(d.p);
+    }
+    return a;
+}
+
+static void case_ziploc(void)
+{
+    P = vg_plugin_find("ZIPLOC", 1);
+    CHECK(P && !P->nsides && P->decode);
+    zf f[] = {
+        { "DAPI203.EXE", TEXT, 12059, 9 },
+        { "DWANGO.DOC", TEXT + 40, 18633, 6 },
+        { "STORED.TXT", RAND, 2000, -2 },
+        { "SUB/", TEXT, 0, -2 },
+        { "SUB/BLOCKS.BIN", RAND + 100, 3000, -1 },
+        { "EMPTY.TXT", TEXT, 0, 9 },
+    };
+    ptest_buf a = make_ziploc(f, 6, 2, 0);
+    ptest_mem m;
+    vg_reader rd = ptest_reader(&m, a.p, a.n);
+    CHECK(P->recognise(&rd));
+    listing l;
+    char err[256], stats[256] = "";
+    CHECK(do_list(a.p, a.n, &l, err) == VG_OK && l.order_ok && l.parents_ok && l.n == 6);   /* (5 files and the folder SUB) */
+    ptest_buf c, rec;
+    CHECK(round_trip("ziploc", a.p, a.n, &c, &rec, 60, stats));
+    if (!strstr(stats, "8-byte head, 6 entries, 1 stored, 4 deflated made again, 0 kept")) { CHECK(0); fprintf(stderr, "  %s\n", stats); }
+    for (int i = 0; i < 6; ++i) if (i != 3 && f[i].level != -2) check_member(&l, &c, f[i].name, f[i].d, f[i].n);
+    const lmember *s = find_member(&l, "STORED.TXT");
+    CHECK(s && s->size == 2000 && memcmp(c.p + s->at, RAND, 2000) == 0);
+    free_listing(&l);
+    free(c.p); free(rec.p);
+    fuzz_archive("ziploc", a.p, a.n, 90);
+    fuzz_record("ziploc", a.p, a.n, 200);
+    /* a central directory after the entries (an end record): the ZIP plugin's, not this one's */
+    ptest_buf z = { 0 };
+    wbytes(&z, a.p, a.n);
+    w32(&z, 0x06054B50); for (int i = 0; i < 18; ++i) w8(&z, 0);
+    rd = ptest_reader(&m, z.p, z.n);
+    CHECK(!P->recognise(&rd));
+    free(z.p);
+    /* the entries cut short of the end: not this format */
+    rd = ptest_reader(&m, a.p, a.n - 1);
+    CHECK(!P->recognise(&rd));
+    free(a.p);
+    /* a data descriptor (bit 3), encryption (bit 0, bit 6): not this format */
+    const unsigned bad[] = { 2 | 8, 1, 0x40 };
+    for (int k = 0; k < 3; ++k) {
+        ptest_buf b = make_ziploc(f, 6, bad[k], 0);
+        rd = ptest_reader(&m, b.p, b.n);
+        CHECK(!P->recognise(&rd));
+        free(b.p);
+    }
+    /* a stored entry whose two sizes differ: not this format */
+    zf g[] = { { "A.TXT", TEXT, 100, 9 }, { "B.TXT", RAND, 50, -2 } };
+    ptest_buf b = make_ziploc(g, 2, 2, 0);
+    b.p[8 + 30 + 5 + (g32(b.p + 8 + 18)) + 22] ^= 1;   /* (B.TXT's decoded size) */
+    rd = ptest_reader(&m, b.p, b.n);
+    CHECK(!P->recognise(&rd));
+    free(b.p);
+    /* a deflated entry's stated size not what it inflates to: listed, refused by decode */
+    ptest_buf e = make_ziploc(g, 2, 2, 1);
+    rd = ptest_reader(&m, e.p, e.n);
+    CHECK(P->recognise(&rd));
+    ptest_buf c2, r2;
+    CHECK(do_decode(e.p, e.n, &c2, &r2, err) == VG_ERR && strstr(err, "101"));
+    free(c2.p); free(r2.p);
+    free(e.p);
+    /* no head at all (the entries from 0) is this format too */
+    ptest_buf h = make_ziploc(g, 2, 2, 0);
+    rd = ptest_reader(&m, h.p + 8, h.n - 8);
+    CHECK(P->recognise(&rd));
+    free(h.p);
+}
+
 int main(int argc, char **argv)
 {
     make_sources();
@@ -374,14 +474,16 @@ int main(int argc, char **argv)
     case_lod();
     fprintf(stderr, "SOVL\n");
     case_sovl();
-    static const char *const names[] = { "IESAV", "H3LOD", "SOVL", "ZLIBWRAP" };
+    fprintf(stderr, "ZIPLOC\n");
+    case_ziploc();
+    static const char *const names[] = { "IESAV", "H3LOD", "SOVL", "ZIPLOC", "ZLIBWRAP" };
     for (int i = 1; i < argc; ++i) {
         size_t n;
         unsigned char *d = ptest_slurp(argv[i], &n);
         ptest_mem m;
         vg_reader r = ptest_reader(&m, d, n);
         P = NULL;
-        for (int k = 0; k < 4 && !P; ++k) {
+        for (int k = 0; k < 5 && !P; ++k) {
             const vg_plugin *q = vg_plugin_find(names[k], 1);
             if (q && q->recognise(&r)) P = q;
         }

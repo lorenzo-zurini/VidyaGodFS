@@ -42,6 +42,18 @@
  *   to its stated size exactly to the trailer, every leaf's stream inside the overlay before the directory and no two
  *   overlapping. Bounds: a directory of at most 1 MiB decoded, at most 4096 names and 65536 leaves.
  *
+ * ZIPLOC: a HEAD (any bytes, fewer than 4096) and then a zip archive's LOCAL ENTRIES back to back to exactly the file's
+ *   end, with no central directory (the ZIP plugin reads an archive from its end record: this one has none). The real
+ *   one: Dwango's client installer on the Deathkings of the Dark Citadel CD, DWANGO/DW203.001 ("CP2", a 32-bit word and
+ *   a byte 1 (an install volume's head, kept), then 7 deflated programs and texts: what DWANGO/INSTALL.EXE unpacks).
+ *   An entry: "PK\3\4", the version needed, the flags, the method, time, date, CRC-32, the stored and decoded sizes, the
+ *   name's and the extra field's lengths, the name, the extra field, the data. Members: the names (a folder entry, a
+ *   name ending in '/' with no bytes, is not one), their decoded bytes in file order; each entry's local header RAW, a
+ *   stored file STORED, a deflated one a coded segment (kind 4, raw deflate) to its stated decoded size. Recognised: the
+ *   first "PK\3\4" from which the walk reaches exactly the end, every entry stored (its two sizes equal) or deflated,
+ *   none encrypted (flag bits 0 and 6) or with a data descriptor (bit 3: its sizes are not in its header), names of 1
+ *   to 65535 bytes. Bounds: at most 2^20 entries.
+ *
  * SEGMENTS (segrec.h): the bytes no member owns (heads, directories, gaps) RAW; a stored member STORED; a compressed
  * member one coded segment: kind 3 (a zlib stream: record its 2 header bytes, a varint of its deflate bytes, then the unit
  * over the rest of the segment: the deflate stream, then its Adler-32 and whatever follows as the unit's tail) or kind 4
@@ -225,6 +237,7 @@ static const sr_plugin SP_WRAP = { "zlibwrap", { 'V', 'G', 'Z', 'W', 'R', 'A', '
 static const sr_plugin SP_SAV = { "iesav", { 'V', 'G', 'I', 'E', 'S', 'A', 'V', '1' }, 2, gen, g_new, g_free, g_check };
 static const sr_plugin SP_LOD = { "h3lod", { 'V', 'G', 'H', '3', 'L', 'O', 'D', '1' }, 2, gen, g_new, g_free, g_check };
 static const sr_plugin SP_SOVL = { "sovl", { 'V', 'G', 'S', 'O', 'V', 'L', '0', '1' }, 2, gen, g_new, g_free, g_check };
+static const sr_plugin SP_ZIPLOC = { "ziploc", { 'V', 'G', 'Z', 'I', 'P', 'L', 'O', '1' }, 2, gen, g_new, g_free, g_check };
 
 /* ---- ZLIBWRAP ---------------------------------------------------------------------------------------------------- */
 
@@ -664,6 +677,129 @@ done:
     return rc;
 }
 
+/* ---- ZIPLOC (arc-small3) ----------------------------------------------------------------------------------------- */
+
+#define ZL_SCAN 4096u
+#define ZL_MAX (1u << 20)
+
+typedef struct zlent { uint64_t hdr, at, n, dn; uint32_t name, name_n; int deflated, dir; } zlent;
+typedef struct ziploc { zlent *e; size_t ne; unsigned char *names; size_t names_n; uint64_t head; } ziploc;
+
+static void ziploc_free(ziploc *z) { free(z->e); free(z->names); memset(z, 0, sizeof *z); }
+
+/* the local entries from h to exactly the file's end: 1, or 0 (z left empty) */
+static int ziploc_walk(const vg_reader *c, uint64_t h, ziploc *z)
+{
+    memset(z, 0, sizeof *z);
+    z->head = h;
+    size_t cap = 0, ncap = 0;
+    uint64_t pos = h;
+    unsigned char lh[30];
+    while (pos < c->size) {
+        if (c->size - pos < 30 || c->read(c->ctx, pos, lh, 30) != VG_OK || memcmp(lh, "PK\3\4", 4) != 0) goto bad;
+        const uint32_t flags = rd16(lh + 6), method = rd16(lh + 8);
+        const uint64_t n = rd32(lh + 18), dn = rd32(lh + 22), nl = rd16(lh + 26), xl = rd16(lh + 28);
+        if (flags & (1u | 8u | 0x40u) || (method != 0 && method != 8) || (method == 0 && n != dn) || (method == 8 && n < 2) || nl == 0 ||
+            c->size - pos - 30 < nl + xl || n > c->size - pos - 30 - nl - xl || z->ne >= ZL_MAX) goto bad;
+        if (z->ne == cap) {
+            zlent *q = realloc(z->e, (cap = cap ? cap * 2 : 32) * sizeof *q);
+            if (!q) goto bad;
+            z->e = q;
+        }
+        if (z->names_n + nl > ncap) {
+            size_t nc = ncap ? ncap * 2 : 4096;
+            while (nc < z->names_n + nl) nc *= 2;
+            unsigned char *q = realloc(z->names, nc);
+            if (!q) goto bad;
+            z->names = q;
+            ncap = nc;
+        }
+        if (c->read(c->ctx, pos + 30, z->names + z->names_n, (size_t)nl) != VG_OK) goto bad;
+        zlent *e = &z->e[z->ne++];
+        e->hdr = pos;
+        e->at = pos + 30 + nl + xl;
+        e->n = n;
+        e->dn = dn;
+        e->deflated = method == 8;
+        e->dir = dn == 0 && z->names[z->names_n + nl - 1] == '/';
+        e->name = (uint32_t)z->names_n;
+        e->name_n = (uint32_t)nl;
+        z->names_n += nl;
+        pos = e->at + n;
+    }
+    if (z->ne) return 1;
+bad:
+    ziploc_free(z);
+    return 0;
+}
+
+static int ziploc_open(const vg_reader *c, ziploc *z)
+{
+    unsigned char hd[ZL_SCAN + 3];
+    memset(z, 0, sizeof *z);
+    if (c->size < 30) return 0;
+    const size_t hn = c->size < sizeof hd ? (size_t)c->size : sizeof hd;
+    if (c->read(c->ctx, 0, hd, hn) != VG_OK) return 0;
+    for (size_t h = 0; h < ZL_SCAN && h + 4 <= hn; ++h)
+        if (hd[h] == 'P' && hd[h + 1] == 'K' && hd[h + 2] == 3 && hd[h + 3] == 4 && ziploc_walk(c, h, z)) return 1;
+    return 0;
+}
+
+static int ziploc_recognise(const vg_reader *c) { ziploc z; int ok = ziploc_open(c, &z); ziploc_free(&z); return ok; }
+
+static int ziploc_list(const vg_reader *c, vg_member_fn fn, void *user, char *err, size_t errlen)
+{
+    ziploc z;
+    if (!ziploc_open(c, &z)) { sr_seterr(err, errlen, "ziploc: not a head and zip local entries to the end (no central directory)"); return VG_ERR; }
+    sr_list *l = sr_list_new();
+    int rc = VG_ERR;
+    uint64_t at = 0;
+    if (!l) { sr_seterr(err, errlen, "ziploc: out of memory"); goto done; }
+    for (size_t i = 0; i < z.ne; ++i) {
+        const zlent *e = &z.e[i];
+        if (e->dir) continue;
+        if (sr_list_add(l, z.names + e->name, e->name_n, at, e->dn, err, errlen) != VG_OK) goto done;
+        at += e->dn;
+    }
+    rc = sr_list_emit(l, fn, user, err, errlen);
+done:
+    sr_list_free(l);
+    ziploc_free(&z);
+    return rc;
+}
+
+static int ziploc_decode(const vg_reader *c, vg_writer *content, vg_writer *record, char *err, size_t errlen)
+{
+    ziploc z;
+    if (!ziploc_open(c, &z)) { sr_seterr(err, errlen, "ziploc: not a head and zip local entries to the end (no central directory)"); return VG_ERR; }
+    int rc = VG_ERR;
+    uint64_t nst = 0;
+    dstats x = { vgz_search_new(), 0, 0 };
+    sr_build *b = sr_build_new(&SP_ZIPLOC, content, record, NULL, 0, err, errlen);
+    if (!b || !x.zs) { if (b) sr_seterr(err, errlen, "ziploc: out of memory"); goto done; }
+    uint64_t pos = 0;
+    for (size_t i = 0; i < z.ne; ++i) {
+        const zlent *e = &z.e[i];
+        if (e->dir) continue;
+        if (sr_raw(b, c, pos, e->at - pos, err, errlen) != VG_OK) goto done;
+        if (!e->deflated) {
+            if (sr_stored(b, c, e->at, e->n, err, errlen) != VG_OK) goto done;
+            ++nst;
+        } else if (put_stream(b, &x, c, e->at, e->n, 0, e->dn, err, errlen) != VG_OK) goto done;
+        pos = e->at + e->n;
+    }
+    if (sr_raw(b, c, pos, c->size - pos, err, errlen) != VG_OK) goto done;
+    rc = sr_finish(b, c->size, err, errlen);
+    if (rc == VG_OK)
+        sr_seterr(err, errlen, "ziploc: a %llu-byte head, %zu entries, %llu stored, %llu deflated made again, %llu kept", (unsigned long long)z.head,
+                  z.ne, (unsigned long long)nst, (unsigned long long)x.made, (unsigned long long)x.kept);
+done:
+    sr_build_free(b);
+    if (x.zs) vgz_search_free(x.zs);
+    ziploc_free(&z);
+    return rc;
+}
+
 /* ---- the encoders (segrec's) ------------------------------------------------------------------------------------- */
 
 #define ENC_FNS(pfx, SP)                                                                                                       \
@@ -676,6 +812,7 @@ ENC_FNS(wrap, SP_WRAP)
 ENC_FNS(sav, SP_SAV)
 ENC_FNS(lod, SP_LOD)
 ENC_FNS(sovl, SP_SOVL)
+ENC_FNS(ziploc, SP_ZIPLOC)
 
 /* ---- arc-identify (12-21) ---- */
 const vg_plugin vg_plugin_zlibwrap = {
@@ -704,5 +841,12 @@ const vg_plugin vg_plugin_sovl = {
     VG_PLUGIN_ABI, "SOVL", 1,
     "a StarForce protection program with a \"SOVL\" overlay (Vivisector's viviprot.exe): the program and its zlib resources by name",
     sovl_recognise, sovl_list, sovl_decode, sovl_encoded_size, sovl_encoder_open, sovl_encode, sovl_encoder_close,
+    0, NULL, NULL, NULL, NULL   /* no side inputs */
+};
+
+const vg_plugin vg_plugin_ziploc = {
+    VG_PLUGIN_ABI, "ZIPLOC", 1,
+    "a head, then zip local entries back to back to the end with no central directory (Dwango's DW203.001: \"CP2\"): its files, stored or deflated",
+    ziploc_recognise, ziploc_list, ziploc_decode, ziploc_encoded_size, ziploc_encoder_open, ziploc_encode, ziploc_encoder_close,
     0, NULL, NULL, NULL, NULL   /* no side inputs */
 };
