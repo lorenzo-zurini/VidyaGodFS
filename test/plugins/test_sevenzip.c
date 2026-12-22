@@ -271,6 +271,85 @@ static void case_filters(const vg_plugin *P1, const vg_plugin *P2)
     free(x86); free(arm); free(sp); free(t); free(f0); free(f1); free(f3);
 }
 
+/* version 3: a 7-Zip 3.x-style archive: kHeader, a 0, kAdditionalStreamsInfo (one stored folder: the names, UTF-16LE),
+ * kMainStreamsInfo with one BCJ2 folder (stored main, call and jump coders and the range coder's stream packed as it is),
+ * kFilesInfo with external names, and no final kEnd. The data holds an E8 call that BCJ2 converted (its absolute address
+ * in the call stream, a bit 1 in the range coder) and an E9 jump it left (a bit 0). */
+static void case_v3(const vg_plugin *P2, const vg_plugin *P3)
+{
+    /* the output: "hello" E8 <rel to 0x40> "world" E9 <4 bytes kept> "!" */
+    unsigned char out[] = { 'h', 'e', 'l', 'l', 'o', 0xE8, 0, 0, 0, 0, 'w', 'o', 'r', 'l', 'd', 0xE9, 1, 2, 3, 4, '!' };
+    uint32_t rel = 0x40 - (6 + 4);
+    for (int i = 0; i < 4; ++i) out[6 + i] = (unsigned char)(rel >> (8 * i));
+    /* the streams: main without the converted operand; call: 0x40 big-endian; jump: none; rc: bit 1 then bit 0 */
+    unsigned char mainb[] = { 'h', 'e', 'l', 'l', 'o', 0xE8, 'w', 'o', 'r', 'l', 'd', 0xE9, 1, 2, 3, 4, '!' };
+    unsigned char call[] = { 0, 0, 0, 0x40 };
+    /* the range coder (probabilities 1024): bit 1 (low += bound, range -= bound), bit 0 (range = bound), flush 5 bytes */
+    uint64_t low = 0; uint32_t range = 0xFFFFFFFFu;
+    { uint32_t b = (range >> 11) * 1024; low += b; range -= b; }
+    { uint32_t b = (range >> 11) * 1024; range = b; }
+    unsigned char rc[5];
+    /* (no normalisation happened: range stayed over 2^24; the first byte is the coder's cache, 0) */
+    rc[0] = (unsigned char)(low >> 32); for (int i = 0; i < 4; ++i) rc[1 + i] = (unsigned char)(low >> (24 - 8 * i));
+    const char *nm[2] = { "code.bin", "note.txt" };
+    ptest_buf names = { 0 };
+    for (int f = 0; f < 2; ++f) { for (const char *q = nm[f]; *q; ++q) b_u16(&names, (unsigned)*q); b_u16(&names, 0); }
+    const unsigned char note[] = "a note";
+    /* packed streams: main, call, rc (jump empty: a stored stream of 0 bytes), note's folder (stored), then the names */
+    ptest_buf a = { 0 };
+    b_zeros(&a, 32);
+    b_put(&a, mainb, sizeof mainb); b_put(&a, call, 4); b_put(&a, rc, 5); b_put(&a, note, 6);
+    uint64_t names_pos = a.n - 32;
+    b_put(&a, names.p, names.n);
+    ptest_buf h = { 0 };
+    b_u8(&h, 0x01); b_u8(&h, 0x00);
+    /* additional streams: one stored folder of the names */
+    b_u8(&h, 0x03); b_u8(&h, 0x06); num(&h, names_pos); num(&h, 1); b_u8(&h, 0x09); num(&h, names.n); b_u8(&h, 0x00);
+    b_u8(&h, 0x07); b_u8(&h, 0x0B); num(&h, 1); b_u8(&h, 0x00); num(&h, 1); b_u8(&h, 0x01); b_u8(&h, 0x00);
+    b_u8(&h, 0x0C); num(&h, names.n); b_u8(&h, 0x00); b_u8(&h, 0x00);
+    /* main streams: 5 packed streams: main, call, jump (0 bytes), rc for the BCJ2 folder; note for a stored folder */
+    b_u8(&h, 0x04); b_u8(&h, 0x06); num(&h, 0); num(&h, 5); b_u8(&h, 0x09);
+    num(&h, sizeof mainb); num(&h, 4); num(&h, 0); num(&h, 5); num(&h, 6); b_u8(&h, 0x00);
+    b_u8(&h, 0x07); b_u8(&h, 0x0B); num(&h, 2); b_u8(&h, 0x00);
+    /* folder 0: Copy (main), Copy (call), Copy (jump), BCJ2 (4 in, 1 out) */
+    num(&h, 4); for (int k = 0; k < 3; ++k) { b_u8(&h, 0x01); b_u8(&h, 0x00); }
+    b_u8(&h, 0x14); b_put(&h, "\x03\x03\x01\x1b", 4); num(&h, 4); num(&h, 1);
+    /* binds (in, out): BCJ2's main (in 3) <- out 0, call (in 4) <- out 1, jump (in 5) <- out 2; packed: in 0, 1, 2, 6 */
+    num(&h, 3); num(&h, 0); num(&h, 4); num(&h, 1); num(&h, 5); num(&h, 2);
+    num(&h, 0); num(&h, 1); num(&h, 2); num(&h, 6);
+    /* folder 1: one stored coder */
+    num(&h, 1); b_u8(&h, 0x01); b_u8(&h, 0x00);
+    b_u8(&h, 0x0C); num(&h, sizeof mainb); num(&h, 4); num(&h, 0); num(&h, sizeof out); num(&h, 6); b_u8(&h, 0x00);
+    b_u8(&h, 0x00);
+    /* files: two, names external in additional stream 0 */
+    b_u8(&h, 0x05); num(&h, 2);
+    b_u8(&h, 0x11); num(&h, 2); b_u8(&h, 0x01); num(&h, 0);
+    b_u8(&h, 0x00);
+    uint64_t off = a.n - 32;
+    b_put(&a, h.p, h.n);
+    memcpy(a.p, "7z\xBC\xAF\x27\x1C", 6);
+    sig(&a, off, &h);
+    CHECK(ps_recognise(P3, a.p, a.n) == 1);
+    ptest_buf c, r;
+    char err[256] = "";
+    CHECK(ps_decode(P2, a.p, a.n, &c, &r, err) != VG_OK || c.n == 0);   /* (version 2 does not read it) */
+    free(c.p); free(r.p);
+    if (ps_round_trip(P3, "version 3: an old header, a BCJ2 folder", a.p, a.n, &c, &r, 20)) {
+        listing l;
+        CHECK(ps_list(P3, a.p, a.n, &l, err) == VG_OK && l.n == 2);
+        CHECK(ps_member_is(&l, "code.bin", c.p, out, sizeof out) && ps_member_is(&l, "note.txt", c.p, note, 6));
+        ps_hostile_record(P3, &c, &r, a.n, r.n, 100);
+        ps_free_listing(&l);
+        free(c.p); free(r.p);
+    }
+    ps_hostile_container(P3, a.p, a.n, a.n, 200);
+    /* damage the range coder's stream: the E8 now reads a bit 0, the output is shorter than stated: refused */
+    a.p[32 + sizeof mainb + 4 + 1] ^= 0x80;
+    CHECK(ps_decode(P3, a.p, a.n, &c, &r, err) != VG_OK);
+    free(c.p); free(r.p);
+    free(a.p); free(h.p); free(names.p);
+}
+
 static void real(const char *spec)
 {
     size_t n;
@@ -283,11 +362,11 @@ static void real(const char *spec)
 
 int main(int argc, char **argv)
 {
-    const vg_plugin *P1 = vg_plugin_find("SEVENZIP", 1), *P2 = vg_plugin_find("SEVENZIP", 2);
-    CHECK(P1 != NULL && P2 != NULL);
-    if (!P1 || !P2) return PTEST_DONE();
+    const vg_plugin *P1 = vg_plugin_find("SEVENZIP", 1), *P2 = vg_plugin_find("SEVENZIP", 2), *P3 = vg_plugin_find("SEVENZIP", 3);
+    CHECK(P1 != NULL && P2 != NULL && P3 != NULL);
+    if (!P1 || !P2 || !P3) return PTEST_DONE();
     CHECK(P1->nsides == 0 && P1->decode && P1->encoder_open && P2->nsides == 0 && P2->decode && P2->encoder_open);
-    P = argc > 1 ? P2 : P1;
+    P = argc > 1 ? (getenv("SEVENZIP_VERSION") && atoi(getenv("SEVENZIP_VERSION")) == 3 ? P3 : P2) : P1;
     for (int i = 1; i < argc; ++i) real(argv[i]);
     if (argc > 1) return PTEST_DONE();
     for (int v = 1; v <= 2; ++v) {
@@ -299,5 +378,8 @@ int main(int argc, char **argv)
     }
     fprintf(stderr, "version 2: branch converters\n");
     case_filters(P1, P2);
+    for (int v = 1; v <= 2; ++v) { P = P3; fprintf(stderr, "version 3 on version %d's archives\n", v); case_archive(v - 1); }
+    fprintf(stderr, "version 3: old headers, BCJ2\n");
+    case_v3(P2, P3);
     return PTEST_DONE();
 }

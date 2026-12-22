@@ -381,6 +381,9 @@ extern const vg_plugin vg_plugin_rar3;
 /* arc-installers5 */
 extern const vg_plugin vg_plugin_fead;
 /* (end arc-installers5) */
+/* arc-installers6 */
+extern const vg_plugin vg_plugin_sevenzip3;
+/* (end arc-installers6) */
 /* (end archives-1221) */
 const vg_plugin *const vg_plugins[] = {
     &vg_plugin_afs,
@@ -755,6 +758,9 @@ const vg_plugin *const vg_plugins[] = {
     /* arc-installers5 */
     &vg_plugin_fead,
     /* (end arc-installers5) */
+    /* arc-installers6 */
+    &vg_plugin_sevenzip3,
+    /* (end arc-installers6) */
     /* (end archives-1221) */
     NULL
 };
