@@ -332,8 +332,8 @@ static void ea_known(void)
 }
 
 /* many more inputs, one hash over all their streams: small alphabets of equal counts (ties in EA's tree scan), two
- * stretches of unused byte values one apart in length (the clue's choice, and the scan reading past the counts when the
- * data ends in a run), runs of every length, the clue's own byte; JDLZ over pieces copied from 1 to 40 bytes back
+ * stretches of unused byte values (the clue's choice; a stretch at the top of the table), data ending in a run, runs of
+ * every length, the clue's own byte; JDLZ over pieces copied from 1 to 40 bytes back
  * (long repeats from near and far, 16 back exactly) */
 static void ea_many(void)
 {
@@ -372,6 +372,17 @@ static void ea_many(void)
         total += m;
     }
 #undef RND
+    {   /* the clue: the start of the longest stretch of unused byte values, a later one on a tie, one at the top counted
+         * to 255. Every byte used but 0x40-0x45 (6) and 0xFB-0xFF (5): 0x40; with 0xFA unused too (6 at the top): 0xFA */
+        for (int c = 0; c < 2; ++c) {
+            const unsigned top = c ? 0xFA : 0xFB;
+            size_t n = 0;
+            for (unsigned v = 0; v < 256; ++v) if ((v < 0x40 || v > 0x45) && v < top) { t[n++] = (unsigned char)v; t[n++] = (unsigned char)(v * 7); }
+            for (size_t i = 0; i < n; ++i) if ((t[i] >= 0x40 && t[i] <= 0x45) || t[i] >= top) t[i] = 0x11;
+            const long m = eahuff_ea(t, n, o, 2 * N + 4096);
+            CHECK(m > 6 && o[5] == (c ? 0xFA : 0x40));
+        }
+    }
     printf("  ea many %ld %08x %08x\n", total, hh, hj);
     CHECK(total == EA_MN && hh == EA_MH && hj == EA_MJ);
     free(t); free(o);

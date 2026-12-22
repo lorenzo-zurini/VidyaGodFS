@@ -559,7 +559,6 @@ long eahuff_ea(const unsigned char *d, size_t n, unsigned char *out, size_t cap)
     unsigned L1[256], L[256];
     memset(freq, 0, sizeof freq);
     memset(run, 0, sizeof run);
-    uint32_t delta0 = 0;
     unsigned prev = 0x100;
     size_t p = 0, stale = 0;
     /* pass 1: byte counts, runs counted apart */
@@ -571,11 +570,10 @@ long eahuff_ea(const unsigned char *d, size_t n, unsigned char *out, size_t cap)
             if (k < 255) ++run[k]; else ++run[0];
         }
         ++freq[c];
-        if (((c - prev) & 255u) == 0) ++delta0;
         prev = c;
     }
     if (!run[0]) run[0] = 1;
-    freq[256] = delta0;   /* (its scan for unused bytes reads one past the counts: the next table's first entry) */
+    freq[256] = 0;   /* (its scan for unused bytes reads one past the counts; a stretch at the top runs to 255 whatever it holds) */
     /* the clue: the start of the longest stretch of unused byte values (a later one on a tie); none: the rarest byte */
     unsigned l1 = 0, l2 = 0, s1 = 0, ebx = 0;
     for (unsigned e = 0; e < 256; ++e) {
