@@ -11,8 +11,8 @@
  *
  * Version 3 passes version 2's cases, and lists a cabinet appended after the sections (WiX DTF's self-extracting custom
  * actions: "archive.cab" and "stub.exe"; bytes after the cabinet in no member); versions 1 and 2 list none. A cabinet
- * that runs past the file's end, one the CAB plugin does not recognise (another major version), and a cabinet that does
- * not begin right where the sections end are not version 3's.
+ * that runs past the file's end, one the CAB plugin does not recognise (another major version), one whose header's first
+ * reserved word is not zero, and a cabinet that does not begin right where the sections end are not version 3's.
  *
  * Extra arguments are real files to list (read only, with version 3): their members are printed.
  */
@@ -360,6 +360,9 @@ static void case_v3(const vg_plugin *P1, const vg_plugin *P2, const vg_plugin *P
         CHECK(ps_recognise(P3, b.p, b.n) == 0);
         b.p[stub + 25] = 1;
         CHECK(ps_recognise(P3, b.p, b.n) == 1);
+        b.p[stub + 4] = 1;   /* (a header's reserved word not zero: no cabinet) */
+        CHECK(ps_recognise(P3, b.p, b.n) == 0);
+        b.p[stub + 4] = 0;
         ptest_buf c = { 0 };
         program(&c, pe64, NULL, 0);
         b_u8(&c, 0);
