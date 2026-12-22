@@ -92,6 +92,7 @@ int main(void)
     unsigned char *x = malloc(sizeof A);
     memcpy(x, A, sizeof A); x[2] = '5';                 CHECK(recog(x, n) == 0 && list(x, n, &L, err, sizeof err) == VG_ERR);
     memcpy(x, A, sizeof A); w32(x + 4, 0);              CHECK(recog(x, n) == 0);
+    memcpy(x, A, sizeof A); x[3] = 1;                   CHECK(recog(x, n) == 0);   /* ("SH4" and not its NUL) */
     memcpy(x, A, sizeof A); w32(x + 4, 2000);           CHECK(recog(x, n) == 0 && list(x, n, &L, err, sizeof err) == VG_ERR && strstr(err, "does not fit"));
     memcpy(x, A, sizeof A); w32(x + 8 + 8 * 3 + 4, 2048 + 61);   CHECK(recog(x, n) == 0 && list(x, n, &L, err, sizeof err) == VG_ERR && strstr(err, "outside"));
     memcpy(x, A, sizeof A); w32(x + 8 + 8 * 3 + 4, 2048 + 60);   CHECK(recog(x, n) == 1);   /* (to the archive's last byte) */

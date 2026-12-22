@@ -93,6 +93,7 @@ int main(int argc, char **argv)
     memcpy(x, A, sizeof A); w32(x + 869 + 148 + 4, 46);         CHECK(recog(x, n) == 0 && list(x, n, &L, err, sizeof err) == VG_ERR && strstr(err, "entry 1"));
     memcpy(x, A, sizeof A); w32(x + 869 + 296, 258);            CHECK(recog(x, n) == 0 && list(x, n, &L, err, sizeof err) == VG_ERR && strstr(err, "entry 2"));
     memcpy(x, A, sizeof A); x[0] = 'r';                          CHECK(recog(x, n) == 0);
+    memcpy(x, A, sizeof A); memcpy(x + 212 + 8, "AVI ", 4);     CHECK(recog(x, n) == 0 && list(x, n, &L, err, sizeof err) == VG_ERR && strstr(err, "no RIFF WAVE"));
     {   /* four bytes between the last sound and the directory: the sounds end before it begins */
         unsigned char *y = calloc(1, sizeof A + 8);
         memcpy(y, A, 869); memcpy(y + 873, A + 869, n - 869);
