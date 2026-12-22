@@ -234,6 +234,9 @@ extern const vg_plugin vg_plugin_lzip;
 extern const vg_plugin vg_plugin_xar;
 extern const vg_plugin vg_plugin_wim;
 /* (end arc-wrappers) */
+/* arc-wrappers-b */
+extern const vg_plugin vg_plugin_iostore2;
+/* (end arc-wrappers-b) */
 /* (end archives-1221) */
 const vg_plugin *const vg_plugins[] = {
     &vg_plugin_afs,
@@ -461,6 +464,9 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_xar,
     &vg_plugin_wim,
     /* (end arc-wrappers) */
+    /* arc-wrappers-b */
+    &vg_plugin_iostore2,
+    /* (end arc-wrappers-b) */
     /* (end archives-1221) */
     NULL
 };

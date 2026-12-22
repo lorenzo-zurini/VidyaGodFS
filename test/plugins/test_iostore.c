@@ -9,8 +9,9 @@
  */
 #include "psimple.h"
 
-extern const vg_plugin vg_plugin_iostore;
+extern const vg_plugin vg_plugin_iostore, vg_plugin_iostore2;
 static const vg_plugin *P = &vg_plugin_iostore;
+int vg_iostore2_record_stats(const vg_reader *record, uint64_t count[6], uint64_t bytes[6], char *err, size_t errlen);
 int vg_iostore_stats(const vg_reader *ucas, const vg_reader *utoc, uint64_t out[7], char *err, size_t errlen);
 
 #define BS 4096u   /* the compression block size here */
@@ -278,6 +279,203 @@ static void refused(void)
     pair_free(&X);
 }
 
+/* ---- version 2: Oodle blocks ------------------------------------------------------------------------------------ */
+
+/* a block as the test writes it: stored (method 0), an Oodle (Kraken) stream of one quantum filled with one byte, one
+ * stored quantum, or an Oodle "stream" of codec 7 (not decoded: kept raw, its chunk unlisted) */
+enum { B_STORED, B_FILL, B_SQUANT, B_BAD };
+typedef struct bspec { int kind; size_t us; unsigned char byte; } bspec;
+
+static void oodle_block(ptest_buf *u, const bspec *b, const unsigned char *d)
+{
+    if (b->kind == B_FILL) { b_u8(u, 0x8C); b_u8(u, 6); b_u8(u, 0x07); b_u8(u, 0xFF); b_u8(u, 0xFF); b_u8(u, b->byte); }
+    else if (b->kind == B_SQUANT) { const uint32_t h = (uint32_t)b->us - 1; b_u8(u, 0x8C); b_u8(u, 6); b_u8(u, h >> 16); b_u8(u, (h >> 8) & 255); b_u8(u, h & 255); b_put(u, d, b->us); }
+    else { b_u8(u, 0x8C); b_u8(u, 7); b_put(u, d, 40); }
+}
+
+/* chunks of blocks (bs: per chunk, its blocks), no directory index; fill between blocks: 16-byte alignment, then
+ * (after block 1) 300 zeros and 5 other bytes. Returns the pair and each chunk's decoded bytes. */
+static pair make2(const bspec *const *bs, const size_t *nbs, int nchunks, unsigned char **dec, size_t *decn)
+{
+    pair X;
+    memset(&X, 0, sizeof X);
+    unsigned char *t = ps_bytes(20000, 0);
+    blk B[32];
+    size_t nb = 0;
+    uint64_t uoff[8], u = 0;
+    for (int c = 0; c < nchunks; ++c) {
+        uoff[c] = u;
+        size_t tot = 0;
+        for (size_t k = 0; k < nbs[c]; ++k) tot += bs[c][k].us;
+        dec[c] = malloc(tot ? tot : 1);
+        decn[c] = 0;
+        for (size_t k = 0; k < nbs[c]; ++k) {
+            const bspec *b = &bs[c][k];
+            const unsigned char *src = t + 97 * (size_t)c + 13 * k;
+            B[nb].at = X.ucas.n;
+            B[nb].us = (uint32_t)b->us;
+            if (b->kind == B_STORED) { b_put(&X.ucas, src, b->us); B[nb].m = 0; memcpy(dec[c] + decn[c], src, b->us); }
+            else {
+                oodle_block(&X.ucas, b, src);
+                B[nb].m = 1;
+                if (b->kind == B_FILL) memset(dec[c] + decn[c], b->byte, b->us);
+                else memcpy(dec[c] + decn[c], src, b->us);
+            }
+            decn[c] += b->us;
+            B[nb].cs = (uint32_t)(X.ucas.n - B[nb].at);
+            while (X.ucas.n % 16) b_u8(&X.ucas, 0);
+            if (nb == 1) { b_zeros(&X.ucas, 300); b_put(&X.ucas, "\1\2\3\4\5", 5); while (X.ucas.n % 16) b_u8(&X.ucas, 0); }
+            ++nb;
+        }
+        u += (tot + BS - 1) / BS * BS;
+    }
+    ptest_buf *T = &X.utoc;
+    b_put(T, "-==--==--==--==-", 16);
+    b_u8(T, 8); b_u8(T, 0); b_u16(T, 0);
+    b_u32(T, 144); b_u32(T, (uint32_t)nchunks); b_u32(T, (uint32_t)nb); b_u32(T, 12); b_u32(T, 2); b_u32(T, 32); b_u32(T, BS);
+    b_u32(T, 0); b_u32(T, 1); b_le(T, 7, 8); b_zeros(T, 16); b_u8(T, 1); b_u8(T, 0); b_u16(T, 0);
+    b_u32(T, 0); b_le(T, UINT64_MAX, 8); b_u32(T, 0); b_u32(T, 0); b_zeros(T, 40);
+    for (int c = 0; c < nchunks; ++c) { b_le(T, 0x77000000ull + (uint64_t)c, 8); b_u16(T, 0); b_u8(T, 0); b_u8(T, 2); }
+    for (int c = 0; c < nchunks; ++c) { b_be40(T, uoff[c]); b_be40(T, decn[c]); }
+    for (size_t i = 0; i < nb; ++i) { b_le(T, B[i].at, 5); b_le(T, B[i].cs, 3); b_le(T, B[i].us, 3); b_u8(T, B[i].m); }
+    b_name(T, "Oodle", 32);
+    b_name(T, "Zlib", 32);
+    b_zeros(T, 24 * (size_t)nchunks);
+    b_put(&X.ucas, "tail", 4);
+    free(t);
+    return X;
+}
+
+static void version2(void)
+{
+    const vg_plugin *P2 = &vg_plugin_iostore2;
+    const bspec c0[2] = { { B_STORED, BS, 0 }, { B_STORED, 1000, 0 } };
+    const bspec c1[2] = { { B_FILL, BS, 'Q' }, { B_SQUANT, 500, 0 } };
+    const bspec c2[1] = { { B_BAD, BS, 0 } };
+    const bspec c3[2] = { { B_STORED, BS, 0 }, { B_FILL, 2000, 'Z' } };
+    const bspec *const bs[4] = { c0, c1, c2, c3 };
+    const size_t nbs[4] = { 2, 2, 1, 2 };
+    unsigned char *dec[4];
+    size_t decn[4];
+    pair X = make2(bs, nbs, 4, dec, decn);
+    listing l;
+    char err[256] = "";
+    ptest_mem m, sm;
+    vg_reader r = ptest_reader(&m, X.ucas.p, X.ucas.n), side = ptest_reader(&sm, X.utoc.p, X.utoc.n);
+    memset(&l, 0, sizeof l);
+    l.order_ok = l.parents_ok = 1;
+    CHECK(P2->list_sides(&r, &side, ps_collect, &l, err, sizeof err) == VG_OK);
+    if (*err) fprintf(stderr, "  version 2: %s\n", err);
+    ptest_buf c = { 0 }, rec = { 0 };
+    vg_writer cw = ptest_writer(&c), rw = ptest_writer(&rec);
+    CHECK(P2->decode_sides(&r, &side, &cw, &rw, err, sizeof err) == VG_OK);
+    ptest_mem cm, rm;
+    vg_reader cr = ptest_reader(&cm, c.p, c.n), rr = ptest_reader(&rm, rec.p, rec.n);
+    CHECK(P2->encoded_size_sides(&cr, &rr, &side, err, sizeof err) == X.ucas.n);
+    void *e = P2->encoder_open_sides(&cr, &rr, &side, err, sizeof err);
+    CHECK(e != NULL);
+    if (e) {
+        unsigned char *o = malloc(X.ucas.n);
+        CHECK(P2->encode(e, 0, o, X.ucas.n, err, sizeof err) == VG_OK && memcmp(o, X.ucas.p, X.ucas.n) == 0);
+        int seq = 1;
+        memset(o, 0, X.ucas.n);
+        for (size_t at = X.ucas.n; at > 0 && seq;) {   /* backwards, in odd pieces: blocks made again out of order */
+            size_t k = 1 + (size_t)(ps_rnd() % 700);
+            if (k > at) k = at;
+            at -= k;
+            seq = P2->encode(e, at, o + at, k, err, sizeof err) == VG_OK;
+        }
+        CHECK(seq && memcmp(o, X.ucas.p, X.ucas.n) == 0);
+        CHECK(P2->encode(e, X.ucas.n - 1, o, 2, err, sizeof err) != VG_OK);
+        free(o);
+        P2->encoder_close(e);
+    }
+    /* members: chunks 0, 1 (Oodle) and 3 (stored + Oodle); chunk 2 (codec 7) unlisted */
+    CHECK(l.n == 3 + 2);   /* (and the folders _chunks, _chunks/BulkData) */
+    CHECK(ps_member_is(&l, "_chunks/BulkData/010000770000000000000002", c.p, dec[1], decn[1]));
+    CHECK(ps_member_is(&l, "_chunks/BulkData/030000770000000000000002", c.p, dec[3], decn[3]));
+    CHECK(ps_member_is(&l, "_chunks/BulkData/000000770000000000000002", c.p, dec[0], decn[0]));
+    CHECK(ps_find(&l, "_chunks/BulkData/020000770000000000000002") == NULL);
+    uint64_t cnt[6], by[6];
+    CHECK(vg_iostore2_record_stats(&rr, cnt, by, err, sizeof err) == VG_OK);
+    CHECK(cnt[2] == 3 && cnt[3] == 3 && cnt[4] == 0 && cnt[5] == 1 && cnt[1] >= 1 && by[5] == 42);
+    /* the record holds no Oodle literal: the stored quantum's 500 bytes come from the content */
+    CHECK(by[3] < 200);
+    fprintf(stderr, "  version 2: %zu bytes, content %zu, record %zu (Oodle records %llu bytes)\n", X.ucas.n, c.n, rec.n, (unsigned long long)by[3]);
+    /* version 1 lists only chunk 0; version 2 refuses version 1's record and the other way round */
+    listing l1;
+    CHECK(list_of(X.ucas.p, X.ucas.n, X.utoc.p, X.utoc.n, &l1, err) == VG_OK && l1.n == 1 + 2);
+    ps_free_listing(&l1);
+    ptest_buf c1b, r1b;
+    CHECK(decode_of(X.ucas.p, X.ucas.n, X.utoc.p, X.utoc.n, &c1b, &r1b, err) == VG_OK);
+    ptest_mem c1m, r1m;
+    vg_reader c1r = ptest_reader(&c1m, c1b.p, c1b.n), r1r = ptest_reader(&r1m, r1b.p, r1b.n);
+    CHECK(P2->encoded_size_sides(&c1r, &r1r, &side, err, sizeof err) == UINT64_MAX);
+    CHECK(P->encoded_size_sides(&cr, &rr, &side, err, sizeof err) == UINT64_MAX);
+    free(c1b.p); free(r1b.p);
+    /* damaged records: refused or read without a crash */
+    unsigned char *x = malloc(rec.n), *o = malloc(X.ucas.n);
+    for (int k = 0; k < 400; ++k) {
+        memcpy(x, rec.p, rec.n);
+        const size_t at = k % 3 == 0 ? rec.n - 1 - (size_t)(ps_rnd() % 60) : (size_t)(ps_rnd() % rec.n);
+        x[at] ^= (unsigned char)(1u << (ps_rnd() % 8));
+        vg_reader xr = ptest_reader(&rm, x, rec.n - (k % 7 == 3 ? 5 : 0));
+        void *ee = P2->encoder_open_sides(&cr, &xr, &side, err, sizeof err);
+        if (ee) { (void)P2->encode(ee, 0, o, X.ucas.n, err, sizeof err); P2->encoder_close(ee); }
+    }
+    /* damaged .ucas and .utoc: refused or made again bit for bit */
+    int made = 1;
+    for (int k = 0; k < 300; ++k) {
+        unsigned char *uu = malloc(X.ucas.n), *tt = malloc(X.utoc.n);
+        memcpy(uu, X.ucas.p, X.ucas.n); memcpy(tt, X.utoc.p, X.utoc.n);
+        if (k % 2) uu[ps_rnd() % X.ucas.n] ^= (unsigned char)(1u << (ps_rnd() % 8));
+        else tt[ps_rnd() % X.utoc.n] ^= (unsigned char)ps_rnd();
+        ptest_mem um, tm;
+        vg_reader ur = ptest_reader(&um, uu, X.ucas.n), trd = ptest_reader(&tm, tt, X.utoc.n);
+        listing lx;
+        memset(&lx, 0, sizeof lx);
+        (void)P2->list_sides(&ur, &trd, ps_collect, &lx, err, sizeof err);
+        ps_free_listing(&lx);
+        ptest_buf cc = { 0 }, rr2 = { 0 };
+        vg_writer cw2 = ptest_writer(&cc), rw2 = ptest_writer(&rr2);
+        if (P2->decode_sides(&ur, &trd, &cw2, &rw2, err, sizeof err) == VG_OK) {
+            ptest_mem a, b;
+            vg_reader ca = ptest_reader(&a, cc.p, cc.n), ra = ptest_reader(&b, rr2.p, rr2.n);
+            void *ee = P2->encoder_open_sides(&ca, &ra, &trd, err, sizeof err);
+            if (!ee || P2->encode(ee, 0, o, X.ucas.n, err, sizeof err) != VG_OK || memcmp(o, uu, X.ucas.n) != 0) made = 0;
+            if (ee) P2->encoder_close(ee);
+        }
+        free(cc.p); free(rr2.p); free(uu); free(tt);
+    }
+    CHECK(made);
+    free(x); free(o);
+    ps_free_listing(&l);
+    free(c.p); free(rec.p);
+    for (int k = 0; k < 4; ++k) free(dec[k]);
+    pair_free(&X);
+}
+
+static void real2(const char *ucas, const char *utoc)
+{
+    size_t un = 0, tn = 0;
+    unsigned char *u = ptest_slurp(ucas, &un), *t = ptest_slurp(utoc, &tn);
+    CHECK(u && t);
+    if (!u || !t) { free(u); free(t); return; }
+    const vg_plugin *keep = P;
+    P = &vg_plugin_iostore2;
+    ptest_buf c, r;
+    if (round_trip(ucas, u, un, t, tn, &c, &r)) {
+        listing l;
+        char err[256];
+        CHECK(list_of(u, un, t, tn, &l, err) == VG_OK);
+        fprintf(stderr, "  version 2, %s: %zu bytes, %zu members, content %zu, record %zu\n", ucas, un, l.n, c.n, r.n);
+        ps_free_listing(&l);
+        free(c.p); free(r.p);
+    }
+    P = keep;
+    free(u); free(t);
+}
+
 static void real(const char *ucas, const char *utoc)
 {
     size_t un = 0, tn = 0;
@@ -303,6 +501,7 @@ int main(int argc, char **argv)
     synthetic(3, 0);
     refused();
     hostile();
-    for (int i = 1; i + 1 < argc; i += 2) real(argv[i], argv[i + 1]);
+    version2();
+    for (int i = 1; i + 1 < argc; i += 2) { real(argv[i], argv[i + 1]); real2(argv[i], argv[i + 1]); }
     return PTEST_DONE();
 }
