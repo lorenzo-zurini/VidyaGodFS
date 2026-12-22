@@ -563,7 +563,9 @@ static void *rar_encoder_open(const vg_reader *ct, const vg_reader *r, char *e, 
 static int rar_encode(void *enc, uint64_t at, void *buf, size_t n, char *e, size_t el) { return sr_enc_read(enc, at, buf, n, e, el); }
 static void rar_encoder_close(void *enc) { sr_enc_close(enc); }
 
-enum { K_LZ = SR_CODED, K_PPM = SR_CODED + 1 };   /* (versions 2 and 3) an LZ unit; a PPM block (rar3.h's R3PPM/1) */
+/* coded kinds: (versions 2 to 5) an LZ unit; a PPM block that starts a model (rar3.h's R3PPM/1); (versions 4 and 5) a
+ * RAR 2.0 file (rar20.h's R20/1) */
+enum { K_LZ = SR_CODED, K_PPM = SR_CODED + 1, K_R20 = SR_CODED + 2 };
 
 /* ---- version 2: RAR 2.9 compressed files ---------------------------------------------------------------------------- */
 
@@ -718,6 +720,26 @@ static int check3(const sr_seg *s, char *err, size_t errlen)
 }
 
 static const sr_plugin SP3 = { "rar", { 'V', 'G', 'R', 'A', 'R', '0', '0', '3' }, 2, gen3, g3_new, g3_free, check3 };
+
+/* ---- versions 4 and 5: versions 2 and 3 with more coded kinds ------------------------------------------------------- */
+
+static int gen_ext(void *state, sr_src *src, uint64_t i, const sr_seg *s, const unsigned char *content, const unsigned char *rec,
+                   unsigned char *out, char *err, size_t errlen, int v3)
+{
+    if (s->kind == K_R20) return r20_build(rec, (size_t)s->r_n, content, (size_t)s->c_n, out, (size_t)s->n, err, errlen) == 0 ? VG_OK : VG_ERR;
+    return v3 ? gen3(state, src, i, s, content, rec, out, err, errlen) : gen2(state, src, i, s, content, rec, out, err, errlen);
+}
+static int gen4(void *st, sr_src *src, uint64_t i, const sr_seg *s, const unsigned char *c, const unsigned char *r, unsigned char *o, char *e, size_t el) { return gen_ext(st, src, i, s, c, r, o, e, el, 0); }
+static int gen5(void *st, sr_src *src, uint64_t i, const sr_seg *s, const unsigned char *c, const unsigned char *r, unsigned char *o, char *e, size_t el) { return gen_ext(st, src, i, s, c, r, o, e, el, 1); }
+static int check_ext(const sr_seg *s, char *err, size_t errlen, int v3)
+{
+    if (s->kind == K_R20 && s->arg == 0 && s->r_n >= 4 && s->c_n <= SR_MAX_SEG) return VG_OK;
+    return v3 ? check3(s, err, errlen) : check2(s, err, errlen);
+}
+static int check4(const sr_seg *s, char *err, size_t errlen) { return check_ext(s, err, errlen, 0); }
+static int check5(const sr_seg *s, char *err, size_t errlen) { return check_ext(s, err, errlen, 1); }
+static const sr_plugin SP4 = { "rar", { 'V', 'G', 'R', 'A', 'R', '0', '0', '4' }, 3, gen4, NULL, NULL, check4 };
+static const sr_plugin SP5 = { "rar", { 'V', 'G', 'R', 'A', 'R', '0', '0', '5' }, 3, gen5, g3_new, g3_free, check5 };
 
 /* (version 3, decode) the window of the group being decoded: its last bytes, and which segments gave them */
 typedef struct gwin {
@@ -966,8 +988,9 @@ static int cf_unit(void *ctx, const r3_unit *u)
     return 0;
 }
 
-static int decode_vn(const vg_reader *c, int v3, vg_writer *content, vg_writer *record, char *err, size_t errlen)
+static int decode_vn(const vg_reader *c, int v, vg_writer *content, vg_writer *record, char *err, size_t errlen)
 {
+    int v3 = v == 3 || v == 5, ext = v >= 4;   /* v3: R3LZ/2 units over a kept window; ext: versions 4 and 5's kinds */
     gwin gw;
     memset(&gw, 0, sizeof gw);
     r20 *d20 = NULL;
@@ -980,7 +1003,7 @@ static int decode_vn(const vg_reader *c, int v3, vg_writer *content, vg_writer *
     memset(&F, 0, sizeof F);
     uint64_t *cuts = NULL;
     if (check_v2(&a, err, errlen) != VG_OK) goto done;
-    if (!(b = sr_build_new(v3 ? &SP3 : &SP2, content, record, NULL, 0, err, errlen))) goto done;
+    if (!(b = sr_build_new(v == 2 ? &SP2 : v == 3 ? &SP3 : v == 4 ? &SP4 : &SP5, content, record, NULL, 0, err, errlen))) goto done;
     int decoded_before = 0, decoded20 = 0;
     for (size_t i = 0; i < a.np;) {
         const rpiece *p = &a.p[i];
@@ -1010,19 +1033,37 @@ static int decode_vn(const vg_reader *c, int v3, vg_writer *content, vg_writer *
             unsigned char *pk = malloc(f->data ? (size_t)f->data : 1), *dec = malloc(f->unp ? (size_t)f->unp : 1);
             if (!pk || !dec || cf_read(&F, pk, (size_t)f->data)) { free(pk); free(dec); sr_seterr(err, errlen, "rar: out of memory or a read error"); goto fail_file; }
             if (!d20 && !(d20 = r20_new())) { free(pk); free(dec); sr_seterr(err, errlen, "rar: out of memory"); goto fail_file; }
-            int ok = r20_file(d20, pk, (size_t)f->data, f->unp, f->solid && decoded20, dec) == 0 && (!f->hascrc || (uint32_t)crc32(0, dec, (uInt)f->unp) == f->crc);
+            unsigned char *r20rec = NULL;
+            size_t r20n = 0;
+            int ok = r20_file(d20, pk, (size_t)f->data, f->unp, f->solid && decoded20, dec, ext ? &r20rec : NULL, &r20n) == 0 &&
+                     (!f->hascrc || (uint32_t)crc32(0, dec, (uInt)f->unp) == f->crc);
             decoded20 = 1;
-            if (!ok) { free(pk); free(dec); sr_seterr(err, errlen, "rar: a RAR 2.0 file does not decode to its CRC-32"); goto fail_file; }
+            if (!ok) { free(pk); free(dec); free(r20rec); sr_seterr(err, errlen, "rar: a RAR 2.0 file does not decode to its CRC-32"); goto fail_file; }
             uint64_t at = 0, cgive = f->unp;
-            int bad = 0;
-            for (size_t q = i; q <= last && !bad; ++q) {
+            int bad = 0, coded = 0, one = ext && r20rec && ndata == 1;
+            if (one) {
+                /* (versions 4 and 5) one piece: made again from its R20/1 record when the rebuild gives its bytes */
+                for (size_t q = i; q <= last && !bad; ++q) {
+                    const rpiece *pq = &a.p[q];
+                    if (pq->file == UINT32_MAX) { bad = sr_raw(b, c, pq->at, pq->n, err, errlen) != VG_OK; continue; }
+                    int r = sr_check(b, sr_build_count(b), K_R20, 0, pk, pq->n, dec, f->unp, r20rec, r20n, err, errlen);
+                    if (r < 0) bad = 1;
+                    else if (r) { bad = sr_put(b, K_R20, 0, pq->n, dec, f->unp, r20rec, r20n, err, errlen) != VG_OK; coded = 1; }
+                    else bad = sr_keep(b, pk, pq->n, dec, f->unp, err, errlen) != VG_OK;
+                }
+                (void)coded;
+                at = f->data; cgive = 0;
+            }
+            free(r20rec);
+            for (size_t q = i; q <= last && !bad && !one; ++q) {
                 const rpiece *pq = &a.p[q];
                 if (pq->file == UINT32_MAX) { bad = sr_raw(b, c, pq->at, pq->n, err, errlen) != VG_OK; continue; }
                 bad = sr_keep(b, pk + at, pq->n, dec, cgive, err, errlen) != VG_OK;
                 at += pq->n;
                 cgive = 0;
             }
-            if (v3 && !bad) gw_reset(&gw, 4u << 20);   /* (a RAR 2.9 file after it starts a window of its own) */
+            if (v3 && !bad) gw_reset(&gw, 4u << 20);
+            (void)at;   /* (a RAR 2.9 file after it starts a window of its own) */
             free(pk); free(dec);
             if (bad) goto fail_file;
             free(F.off);
@@ -1060,8 +1101,14 @@ done:
     return rc;
 }
 
-static int decode_v2(const vg_reader *c, vg_writer *content, vg_writer *record, char *err, size_t errlen) { return decode_vn(c, 0, content, record, err, errlen); }
-static int decode_v3(const vg_reader *c, vg_writer *content, vg_writer *record, char *err, size_t errlen) { return decode_vn(c, 1, content, record, err, errlen); }
+static int decode_v2(const vg_reader *c, vg_writer *content, vg_writer *record, char *err, size_t errlen) { return decode_vn(c, 2, content, record, err, errlen); }
+static int decode_v3(const vg_reader *c, vg_writer *content, vg_writer *record, char *err, size_t errlen) { return decode_vn(c, 3, content, record, err, errlen); }
+static int decode_v4(const vg_reader *c, vg_writer *content, vg_writer *record, char *err, size_t errlen) { return decode_vn(c, 4, content, record, err, errlen); }
+static int decode_v5(const vg_reader *c, vg_writer *content, vg_writer *record, char *err, size_t errlen) { return decode_vn(c, 5, content, record, err, errlen); }
+static uint64_t rar_encoded_size4(const vg_reader *ct, const vg_reader *r, char *e, size_t el) { return sr_encoded_size(&SP4, ct, r, e, el); }
+static void *rar_encoder_open4(const vg_reader *ct, const vg_reader *r, char *e, size_t el) { return sr_enc_open(&SP4, ct, r, e, el); }
+static uint64_t rar_encoded_size5(const vg_reader *ct, const vg_reader *r, char *e, size_t el) { return sr_encoded_size(&SP5, ct, r, e, el); }
+static void *rar_encoder_open5(const vg_reader *ct, const vg_reader *r, char *e, size_t el) { return sr_enc_open(&SP5, ct, r, e, el); }
 static uint64_t rar_encoded_size3(const vg_reader *ct, const vg_reader *r, char *e, size_t el) { return sr_encoded_size(&SP3, ct, r, e, el); }
 static void *rar_encoder_open3(const vg_reader *ct, const vg_reader *r, char *e, size_t el) { return sr_enc_open(&SP3, ct, r, e, el); }
 static uint64_t rar_encoded_size2(const vg_reader *ct, const vg_reader *r, char *e, size_t el) { return sr_encoded_size(&SP2, ct, r, e, el); }
@@ -1109,6 +1156,37 @@ const vg_plugin vg_plugin_rar3 = {
     decode_v3,
     rar_encoded_size3,
     rar_encoder_open3,
+    rar_encode,
+    rar_encoder_close,
+    0, NULL, NULL, NULL, NULL   /* no side inputs: a set's volumes are the container */
+};
+
+const vg_plugin vg_plugin_rar4 = {
+    VG_PLUGIN_ABI,
+    "RAR",
+    4,
+    "RAR archive or volume set as version 2 (the fast layout: LZ units' parse kept), and RAR 2.0 files made again exactly",
+    rar_recognise,
+    rar_list2,
+    decode_v4,
+    rar_encoded_size4,
+    rar_encoder_open4,
+    rar_encode,
+    rar_encoder_close,
+    0, NULL, NULL, NULL, NULL   /* no side inputs: a set's volumes are the container */
+};
+
+const vg_plugin vg_plugin_rar5 = {
+    VG_PLUGIN_ABI,
+    "RAR",
+    5,
+    "RAR archive or volume set as version 3 (the small layout: LZ distances found again by a match finder model), and RAR "
+    "2.0 files made again exactly",
+    rar_recognise,
+    rar_list2,
+    decode_v5,
+    rar_encoded_size5,
+    rar_encoder_open5,
     rar_encode,
     rar_encoder_close,
     0, NULL, NULL, NULL, NULL   /* no side inputs: a set's volumes are the container */

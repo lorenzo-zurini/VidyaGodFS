@@ -10,9 +10,10 @@
 #include "prar.h"
 #include "rar3.h"
 #include "rar3ppm.h"
+#include "rar20.h"
 #include "segrec.h"
 
-static const vg_plugin *P, *P1, *P2, *P3;
+static const vg_plugin *P, *P1, *P2, *P3, *P4, *P5;
 
 static unsigned char *bytes(size_t n, unsigned seed)
 {
@@ -514,8 +515,49 @@ static void case_v2_rar20(void)
     const char *paths[] = { "LOADER.EXE" };
     const unsigned char *want[] = { w.out };
     size_t wn[] = { w.on };
-    check_listing("RAR4 file of RAR 2.0 compression (kept)", b.p, b.n, 1, paths, want, wn);
+    check_listing(P == P2 || P == P3 ? "RAR4 file of RAR 2.0 compression (kept)" : "RAR4 file of RAR 2.0 compression (coded)", b.p, b.n, 1, paths, want, wn);
     free(b.p); free(w.b.p); free(w.out);
+}
+
+/* a RAR 2.0 audio block of two channels (every difference symbol 9 bits), new tables part way, then an LZ block: the
+ * bytes come from our decoder (no other reader of RAR 2.0 audio is at hand); the rebuild predicts each audio byte again */
+static void case_rar20_audio(void)
+{
+    r3w w = { 0 };
+    uint32_t x = 77;
+    for (int blk = 0; blk < 2; ++blk) {
+        w_bits(&w, 1, 1); w_bits(&w, 0, 1); w_bits(&w, 1, 2);   /* audio, a new table, two channels */
+        for (int i = 0; i < 19; ++i) w_bits(&w, 5, 4);
+        for (int i = 0; i < 2 * 257; ++i) w_bits(&w, 9, 5);
+        for (int k = 0; k < 6000; ++k) { x = x * 1103515245u + 12345u; w_bits(&w, (x >> 16) % 40 < 30 ? (x >> 20) % 7 : (x >> 18) & 255, 9); }
+        if (!blk) w_bits(&w, 256, 9);                         /* the channel's table symbol 256: new tables */
+    }
+    w_bits(&w, 256, 9);
+    w_bits(&w, 0, 2);                                          /* an LZ block */
+    for (int i = 0; i < 19; ++i) w_bits(&w, 5, 4);
+    for (int i = 0; i < 298 + 48 + 28; ++i) w_bits(&w, i < 298 ? 9 : i < 346 ? 6 : 5, 5);
+    for (int k = 0; k < 500; ++k) w_bits(&w, 'a' + k % 26, 9);
+    w_end(&w);
+    size_t unp = 12000 + 500;
+    unsigned char *out = malloc(unp);
+    r20 *d = r20_new();
+    CHECK(r20_file(d, w.b.p, w.b.n, unp, 0, out, NULL, NULL) == 0);
+    r20_free(d);
+    ptest_buf b = { 0 };
+    r4_marker(&b); r4_main(&b, 0);
+    {
+        ptest_buf h = { 0 };
+        b_u32(&h, (uint32_t)w.b.n); b_u32(&h, (uint32_t)unp); b_u8(&h, 2); b_u32(&h, (uint32_t)crc32(0, out, (uInt)unp)); b_u32(&h, 0);
+        b_u8(&h, 20); b_u8(&h, 0x35); b_u16(&h, 9); b_u32(&h, 0x20); b_put(&h, "SOUND.WAV", 9);
+        r4_block(&b, 0x74, 0x8000, h.p, h.n, w.b.p, w.b.n);
+        free(h.p);
+    }
+    r4_end(&b, 0);
+    const char *paths[] = { "SOUND.WAV" };
+    const unsigned char *want[] = { out };
+    size_t wn[] = { unp };
+    check_listing("RAR4 file of RAR 2.0 audio blocks (coded)", b.p, b.n, 1, paths, want, wn);
+    free(b.p); free(out); free(w.b.p); free(w.out);
 }
 
 static void case_v2_refused(void)
@@ -621,8 +663,10 @@ int main(int argc, char **argv)
     P = P1 = vg_plugin_find("RAR", 1);
     P2 = vg_plugin_find("RAR", 2);
     P3 = vg_plugin_find("RAR", 3);
-    CHECK(P1 != NULL && P2 != NULL && P3 != NULL);
-    if (!P1 || !P2 || !P3) return PTEST_DONE();
+    P4 = vg_plugin_find("RAR", 4);
+    P5 = vg_plugin_find("RAR", 5);
+    CHECK(P1 != NULL && P2 != NULL && P3 != NULL && P4 != NULL && P5 != NULL);
+    if (!P1 || !P2 || !P3 || !P4 || !P5) return PTEST_DONE();
     if (ai < argc) {
         const vg_plugin *Q = vg_plugin_find("RAR", (uint32_t)v);
         CHECK(Q != NULL);
@@ -638,8 +682,8 @@ int main(int argc, char **argv)
         case_refused();
     }
     case_filters();
-    for (int v = 2; v <= 3; ++v) {   /* version 3 decodes as version 2; its records are R3LZ/2 */
-        P = v == 2 ? P2 : P3;
+    for (int v = 2; v <= 5; ++v) {   /* versions 3-5 decode as version 2; 3 and 5 keep R3LZ/2, 4 and 5 more kinds */
+        P = v == 2 ? P2 : v == 3 ? P3 : v == 4 ? P4 : P5;
         fprintf(stderr, "version %d\n", v);
         case_v2_lz();
         case_v2_solid();
@@ -650,5 +694,8 @@ int main(int argc, char **argv)
         case_v2_refused();
     }
     case_v3_smaller();
+    P = P4;
+    fprintf(stderr, "version 4, RAR 2.0 audio\n");
+    case_rar20_audio();
     return PTEST_DONE();
 }
