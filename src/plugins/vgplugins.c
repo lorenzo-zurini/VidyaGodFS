@@ -357,6 +357,7 @@ extern const vg_plugin vg_plugin_neolite3;
 /* (end arc-installers3) */
 /* arc-installers4 */
 extern const vg_plugin vg_plugin_fatx;
+extern const vg_plugin vg_plugin_petite;
 /* (end arc-installers4) */
 /* (end archives-1221) */
 const vg_plugin *const vg_plugins[] = {
@@ -708,6 +709,7 @@ const vg_plugin *const vg_plugins[] = {
     /* (end arc-installers3) */
     /* arc-installers4 */
     &vg_plugin_fatx,
+    &vg_plugin_petite,
     /* (end arc-installers4) */
     /* (end archives-1221) */
     NULL
