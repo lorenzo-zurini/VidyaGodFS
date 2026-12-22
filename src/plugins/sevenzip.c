@@ -33,6 +33,7 @@
  * against what is left of the header before it is used.
  */
 #include "bcj.h"
+#include "bcj2.h"
 #include "lzmadec.h"
 #include "lzmaenc.h"
 #include "segrec.h"
@@ -44,20 +45,34 @@
 
 #define SZ_HEADER_MAX (64u << 20)
 #define SZ_MAX_FOLDERS (1u << 20)
-enum { K_LZMA2 = SR_CODED, K_LZMA = SR_CODED + 1, K_LZMA2_F = SR_CODED + 2, K_LZMA_F = SR_CODED + 3 };   /* _F: version 2, after a BCJ filter */
+enum { K_LZMA2 = SR_CODED, K_LZMA = SR_CODED + 1, K_LZMA2_F = SR_CODED + 2, K_LZMA_F = SR_CODED + 3,   /* _F: version 2, after a BCJ filter */
+       K_BCJ2 = SR_CODED + 4 };   /* version 3: a BCJ2 folder's packed streams */
 enum { C_COPY = 0, C_LZMA = 1, C_LZMA2 = 2 };
 
 /* 7-Zip's settings of the LZMA SDK encoder (its levels; the match finder's threads), in the order decode tries them */
-typedef struct setting { int fb, algo, bt, hash, mt; } setting;
+typedef struct setting { int fb, algo, bt, hash, mt, sdk4; } setting;   /* sdk4: priced as the LZMA SDK 4.x (lzmaenc.h) */
 static const setting SETTINGS[] = {
-    { 64, 1, 1, 4, 2 },   /* -mx7, -mx9 (the default since 7-Zip 9.x for LZMA2: two match finder threads) */
-    { 32, 1, 1, 4, 2 },   /* -mx5 */
-    { 64, 1, 1, 4, 1 },
-    { 32, 1, 1, 4, 1 },
-    { 32, 0, 0, 4, 1 },   /* -mx1, -mx3: fast, hash chain */
-    { 273, 1, 1, 4, 2 },
+    { 64, 1, 1, 4, 2, 0 },   /* -mx7, -mx9 (the default since 7-Zip 9.x for LZMA2: two match finder threads) */
+    { 32, 1, 1, 4, 2, 0 },   /* -mx5 */
+    { 64, 1, 1, 4, 1, 0 },
+    { 32, 1, 1, 4, 1, 0 },
+    { 32, 0, 0, 4, 1, 0 },   /* -mx1, -mx3: fast, hash chain */
+    { 273, 1, 1, 4, 2, 0 },
 };
 #define NSETTINGS (sizeof SETTINGS / sizeof SETTINGS[0])
+/* (version 3) a BCJ2 folder's streams: the settings above, then 7-Zip's for BCJ2's call and jump streams (9.x: fb 128,
+ * BT4, or fb 64, BT2; 4.x: BT2), then 7-Zip 4.x's (the SDK 4.x pricing). A K_BCJ2 record names the setting it uses whole. */
+static const setting BSETTINGS[] = {
+    { 128, 1, 1, 4, 1, 0 },
+    { 64, 1, 1, 2, 1, 0 },
+    { 128, 1, 1, 2, 1, 1 },
+    { 64, 1, 1, 2, 1, 1 },
+    { 64, 1, 1, 4, 1, 1 },
+    { 32, 1, 1, 4, 1, 1 },
+    { 128, 1, 1, 4, 1, 1 },
+    { 273, 1, 1, 4, 1, 1 },
+};
+#define NBSETTINGS (sizeof BSETTINGS / sizeof BSETTINGS[0])
 
 static uint32_t rd32(const unsigned char *p) { return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24; }
 static uint64_t rd64(const unsigned char *p) { return (uint64_t)rd32(p) | (uint64_t)rd32(p + 4) << 32; }
@@ -102,6 +117,14 @@ typedef struct folder {
     int coder; unsigned char props[5]; size_t nprops; uint64_t unpack; uint64_t nsub;
     int filter;            /* (version 2) the BCJ filter before the coder (bcj.h's kind), or 0 */
     uint64_t mid;          /* (version 2) the coder's output: the filter's input (unpack without a filter) */
+    /* (version 3) a BCJ2 folder: up to three simple coders (each fed by a packed stream) and BCJ2 */
+    int bcj2, nco, bpos;
+    uint64_t npk;                          /* its packed streams (1 for every other folder) */
+    int sc_kind[4], sc_pk[4];
+    unsigned char sc_props[4][5];
+    size_t sc_nprops[4];
+    uint64_t sc_unpack[4];
+    int src[4];                            /* BCJ2's inputs: >= 0 a simple coder's output, < 0 packed stream -(1 + k) */
 } folder;
 typedef struct sz {
     uint64_t packpos, npack;
@@ -116,11 +139,15 @@ typedef struct sz {
     unsigned char *names;   /* UTF-16LE, each ended by a 0 unit */
     size_t names_n;
     unsigned char *hbuf;    /* the decoded header, when it was encoded */
+    unsigned char **adata;  /* (version 3) the additional streams' data (a header's "external" properties) */
+    uint64_t *adata_n, nadata;
 } sz;
 
 static void sz_free(sz *a)
 {
     free(a->packsize); free(a->f); free(a->subsize); free(a->empty); free(a->names); free(a->hbuf);
+    for (uint64_t i = 0; i < a->nadata; ++i) free(a->adata[i]);
+    free(a->adata); free(a->adata_n);
     memset(a, 0, sizeof *a);
 }
 
@@ -140,6 +167,73 @@ static int coder_of(const unsigned char *id, size_t n)
     if (n == 1 && id[0] == 0x21) return C_LZMA2;
     if (n == 3 && id[0] == 0x03 && id[1] == 0x01 && id[2] == 0x01) return C_LZMA;
     return -1;
+}
+
+/* (version 3) a folder of BCJ2 and up to three simple coders (LZMA, LZMA2, Copy), each simple coder fed by a packed
+ * stream and feeding one of BCJ2's four inputs (main, call, jump; the range coder's input may be packed as it is): its
+ * coders, bind pairs and packed streams. 0, or -1 for any other shape. */
+static int bcj2_folder(cur *c, folder *F, uint64_t ncoders)
+{
+    if (ncoders > 4) return -1;
+    int nin = 0, nout = 0, cin0[4], cout0[4];
+    F->bcj2 = 1; F->bpos = -1; F->nco = (int)ncoders;
+    for (int k = 0; k < (int)ncoders; ++k) {
+        unsigned fl = c_u8(c);
+        size_t idn = fl & 15;
+        if (c->bad || idn > c->n - c->i || (fl & 0xC0)) return -1;
+        const unsigned char *id = c->p + c->i;
+        c->i += idn;
+        uint64_t ni = 1, no = 1;
+        if (fl & 0x10) { ni = c_num(c); no = c_num(c); }
+        unsigned char pr[5];
+        size_t pn = 0;
+        if (fl & 0x20) {
+            uint64_t n = c_num(c);
+            if (n > 5 || n > c->n - c->i) return -1;
+            memcpy(pr, c->p + c->i, (size_t)n); pn = (size_t)n; c->i += (size_t)n;
+        }
+        cin0[k] = nin; cout0[k] = nout;
+        if (idn == 4 && memcmp(id, "\x03\x03\x01\x1b", 4) == 0) {
+            if (ni != 4 || no != 1 || pn || F->bpos >= 0) return -1;
+            F->bpos = k;
+        } else {
+            int kind = coder_of(id, idn);
+            if (kind < 0 || ni != 1 || no != 1 || (kind == C_LZMA && pn != 5) || (kind == C_LZMA2 && pn != 1)) return -1;
+            F->sc_kind[k] = kind; memcpy(F->sc_props[k], pr, pn); F->sc_nprops[k] = pn;
+        }
+        nin += (int)ni; nout += (int)no;
+        if (c->bad) return -1;
+    }
+    if (F->bpos < 0) return -1;
+    int nb = nout - 1, bin[4], bout[4], bound_in[8] = { 0 }, bound_out[8] = { 0 };
+    for (int k = 0; k < nb; ++k) {
+        uint64_t x = c_num(c), y = c_num(c);
+        if (c->bad || x >= (uint64_t)nin || y >= (uint64_t)nout || bound_in[x] || bound_out[y]) return -1;
+        bin[k] = (int)x; bout[k] = (int)y; bound_in[x] = 1; bound_out[y] = 1;
+    }
+    if (bound_out[cout0[F->bpos]]) return -1;                /* BCJ2's output is the folder's */
+    int npk = nin - nb, pk_in[8];
+    if (npk == 1) { for (int x = 0; x < nin; ++x) if (!bound_in[x]) pk_in[0] = x; }
+    else for (int k = 0; k < npk; ++k) { uint64_t x = c_num(c); if (c->bad || x >= (uint64_t)nin || bound_in[x]) return -1; pk_in[k] = (int)x; }
+    F->npk = (uint64_t)npk;
+    /* each simple coder's input packed; each BCJ2 input a simple coder's output or packed */
+    for (int k = 0; k < (int)ncoders; ++k) {
+        if (k == F->bpos) continue;
+        F->sc_pk[k] = -1;
+        for (int j = 0; j < npk; ++j) if (pk_in[j] == cin0[k]) F->sc_pk[k] = j;
+        if (F->sc_pk[k] < 0) return -1;
+    }
+    for (int j = 0; j < 4; ++j) {
+        int x = cin0[F->bpos] + j, found = 0;
+        for (int k = 0; k < nb && !found; ++k)
+            if (bin[k] == x) {
+                for (int q = 0; q < (int)ncoders; ++q) if (q != F->bpos && cout0[q] == bout[k]) { F->src[j] = q; found = 1; }
+                if (!found) return -1;
+            }
+        for (int k = 0; k < npk && !found; ++k) if (pk_in[k] == x) { F->src[j] = -1 - k; found = 1; }
+        if (!found) return -1;
+    }
+    return 0;
 }
 
 /* kPackInfo .. kSubStreamsInfo (the streams info), into a; v2: folders of a BCJ filter and a coder too */
@@ -167,7 +261,12 @@ static int streams(cur *c, sz *a, int v2)
         if (!a->f) return -1;
         for (uint64_t i = 0; i < a->nf; ++i) {
             const uint64_t ncoders = c_num(c);
-            int fpos = -1;                          /* (version 2) the filter's place among the folder's two coders */
+            int fpos = -1;
+            a->f[i].npk = 1;
+            if (v2 >= 2 && ncoders >= 3) {
+                if (bcj2_folder(c, &a->f[i], ncoders) != 0) return -1;
+                continue;
+            }                          /* (version 2) the filter's place among the folder's two coders */
             if (ncoders == 2 && v2) {
                 /* (version 2) a branch converter (no properties) and a coder, in either order: the one that is a filter */
                 size_t at0 = c->i;
@@ -210,6 +309,14 @@ static int streams(cur *c, sz *a, int v2)
         }
         if (c_u8(c) != 0x0C) return -1;
         for (uint64_t i = 0; i < a->nf; ++i) {
+            if (a->f[i].bcj2) {
+                /* (version 3) each coder's out stream's size, in coder order: BCJ2's is the folder's output */
+                folder *F = &a->f[i];
+                for (int k = 0; k < F->nco; ++k) F->sc_unpack[k] = c_num(c);
+                F->unpack = F->mid = F->sc_unpack[F->bpos];
+                F->nsub = 1;
+                continue;
+            }
             /* each out stream's size, in coder order: the filter's is the folder's output */
             const uint64_t s0 = c_num(c);
             if (!a->f[i].filter) { a->f[i].unpack = a->f[i].mid = s0; a->f[i].nsub = 1; continue; }
@@ -296,6 +403,43 @@ static int coder_decode(const folder *f, const unsigned char *in, size_t n, unsi
     return r == LZ2_END && il == n && ol == f->unpack ? 0 : -1;
 }
 
+/* (version 3) a BCJ2 folder's four inputs from its packed streams (pk: back to back, pn[k] bytes each, in its packed
+ * order): in[j] (inn[j] bytes) a simple coder's output (co[k], which the caller frees) or a packed stream */
+static int bcj2_inputs(const folder *F, const unsigned char *pk, const uint64_t *pn, unsigned char *co[4],
+                       const unsigned char *in[4], size_t inn[4])
+{
+    const unsigned char *ps[8];
+    uint64_t off = 0;
+    for (uint64_t k = 0; k < F->npk; ++k) { ps[k] = pk + off; off += pn[k]; }
+    for (int k = 0; k < 4; ++k) co[k] = NULL;
+    for (int k = 0; k < F->nco; ++k) {
+        if (k == F->bpos) continue;
+        if (F->sc_unpack[k] > SR_MAX_SEG || !(co[k] = malloc(F->sc_unpack[k] ? (size_t)F->sc_unpack[k] : 1))) return -1;
+        folder sf;
+        memset(&sf, 0, sizeof sf);
+        sf.coder = F->sc_kind[k]; memcpy(sf.props, F->sc_props[k], 5); sf.nprops = F->sc_nprops[k];
+        sf.unpack = sf.mid = F->sc_unpack[k];
+        if (coder_decode(&sf, ps[F->sc_pk[k]], (size_t)pn[F->sc_pk[k]], co[k]) != 0) return -1;
+    }
+    for (int j = 0; j < 4; ++j) {
+        if (F->src[j] >= 0) { in[j] = co[F->src[j]]; inn[j] = (size_t)F->sc_unpack[F->src[j]]; }
+        else { in[j] = ps[-1 - F->src[j]]; inn[j] = (size_t)pn[-1 - F->src[j]]; }
+    }
+    return 0;
+}
+
+static int bcj2_decode_folder(const folder *F, const unsigned char *pk, const uint64_t *pn, unsigned char *out)
+{
+    unsigned char *co[4];
+    const unsigned char *in[4];
+    size_t inn[4];
+    int rc = -1;
+    if (bcj2_inputs(F, pk, pn, co, in, inn) == 0)
+        rc = bcj2_decode(in[0], inn[0], in[1], inn[1], in[2], inn[2], in[3], inn[3], out, (size_t)F->unpack);
+    for (int k = 0; k < 4; ++k) free(co[k]);
+    return rc;
+}
+
 static int parse(const vg_reader *c, sz *a, int v2, char *err, size_t errlen)
 {
     memset(a, 0, sizeof *a);
@@ -335,7 +479,34 @@ static int parse(const vg_reader *c, sz *a, int v2, char *err, size_t errlen)
     if (c_u8(&C) != 0x01) goto bad;
     unsigned t = c_u8(&C);
     if (t == 0x02) { for (unsigned k = c_u8(&C); k && !C.bad; k = c_u8(&C)) c_skip(&C, c_num(&C)); t = c_u8(&C); }
-    if (t == 0x03) goto bad;   /* additional streams: not read */
+    if (v2 >= 2 && t == 0x00 && C.i < C.n && C.p[C.i] == 0x03) t = c_u8(&C);   /* (version 3) old headers: a 0 first */
+    if (t == 0x03) {
+        /* (version 3) additional streams: folders of one simple coder whose outputs the header's "external" properties
+         * name by index */
+        if (v2 < 2) goto bad;
+        sz e;
+        memset(&e, 0, sizeof e);
+        if (streams(&C, &e, v2) != 0 || e.nf != e.npack || e.nf > 64) { sz_free(&e); goto bad; }
+        a->adata = calloc(e.nf ? e.nf : 1, sizeof *a->adata);
+        a->adata_n = calloc(e.nf ? e.nf : 1, sizeof *a->adata_n);
+        if (!a->adata || !a->adata_n) { sz_free(&e); goto oom; }
+        a->nadata = e.nf;
+        uint64_t at2 = 32 + e.packpos;
+        for (uint64_t k = 0; k < e.nf; ++k) {
+            if (e.f[k].bcj2 || e.f[k].filter || e.packsize[k] > SZ_HEADER_MAX || e.f[k].unpack > SZ_HEADER_MAX || at2 > c->size ||
+                e.packsize[k] > c->size - at2) { sz_free(&e); goto bad; }
+            unsigned char *pk = malloc((size_t)e.packsize[k] + 1);
+            a->adata[k] = malloc((size_t)e.f[k].unpack + 2);
+            int okk = pk && a->adata[k] && sr_rd(c, at2, pk, (size_t)e.packsize[k]) == VG_OK &&
+                      coder_decode(&e.f[k], pk, (size_t)e.packsize[k], a->adata[k]) == 0;
+            free(pk);
+            if (!okk) { sz_free(&e); goto bad; }
+            a->adata_n[k] = e.f[k].unpack;
+            at2 += e.packsize[k];
+        }
+        sz_free(&e);
+        t = c_u8(&C);
+    }
     if (t == 0x04) { if (streams(&C, a, v2) != 0) goto bad; t = c_u8(&C); }
     if (t == 0x05) {
         a->nfiles = c_count(&C, 0, VG_MAX_MEMBERS);
@@ -362,30 +533,45 @@ static int parse(const vg_reader *c, sz *a, int v2, char *err, size_t errlen)
                 }
                 if (P.bad) goto bad;
             } else if (p == 0x11) {
-                if (c_u8(&P) != 0 || P.bad) goto bad;
-                a->names_n = P.n - P.i;
+                unsigned ext = c_u8(&P);
+                const unsigned char *src = P.p + P.i;
+                size_t srcn = P.n - P.i;
+                if (ext == 1 && v2 >= 2) {
+                    /* (version 3) the names in an additional stream */
+                    uint64_t di = c_num(&P);
+                    if (P.bad || di >= a->nadata) goto bad;
+                    src = a->adata[di]; srcn = (size_t)a->adata_n[di];
+                } else if (ext != 0 || P.bad) goto bad;
+                a->names_n = srcn;
                 a->names = malloc(a->names_n + 2);
                 if (!a->names) goto oom;
-                memcpy(a->names, P.p + P.i, a->names_n);
+                memcpy(a->names, src, a->names_n);
                 a->names[a->names_n] = a->names[a->names_n + 1] = 0;
             }
             C.i += (size_t)sz_;
         }
-        t = c_u8(&C);
+        if (v2 >= 2 && C.i == C.n && !C.bad) t = 0;   /* (version 3) old headers end with the files' properties */
+        else t = c_u8(&C);
     }
     if (t != 0 || C.bad) goto bad;
     /* the streams' files: as many as the substreams */
     uint64_t withs = 0;
     for (uint64_t i = 0; i < a->nfiles; ++i) withs += !a->empty[i];
     if (withs != a->nsub) goto bad;
-    if (a->nf != a->npack) { sr_seterr(err, errlen, "sevenzip: %llu folders over %llu pack streams (one each is read)", (unsigned long long)a->nf, (unsigned long long)a->npack); sz_free(a); return VG_ERR; }
-    uint64_t at = 32 + a->packpos;
+    uint64_t npk_all = 0;
+    for (uint64_t i = 0; i < a->nf; ++i) npk_all += a->f[i].npk;
+    if (npk_all != a->npack) { sr_seterr(err, errlen, "sevenzip: %llu folders over %llu pack streams (one each is read)", (unsigned long long)a->nf, (unsigned long long)a->npack); sz_free(a); return VG_ERR; }
+    uint64_t at = 32 + a->packpos, pi = 0;
     if (a->packpos > c->size - 32) goto bad;
-    for (uint64_t i = 0; i < a->npack; ++i) {
-        if (a->packsize[i] > c->size - at) goto bad;
-        at += a->packsize[i];
-        if (a->f[i].unpack > SR_MAX_SEG || a->packsize[i] > SR_MAX_SEG) { sr_seterr(err, errlen, "sevenzip: a folder larger than %u bytes", SR_MAX_SEG); sz_free(a); return VG_ERR; }
-        if (a->f[i].coder == C_COPY && a->packsize[i] != a->f[i].unpack) goto bad;
+    for (uint64_t i = 0; i < a->nf; ++i) {
+        uint64_t fp = 0;
+        for (uint64_t k = 0; k < a->f[i].npk; ++k, ++pi) {
+            if (a->packsize[pi] > c->size - at) goto bad;
+            at += a->packsize[pi];
+            fp += a->packsize[pi];
+        }
+        if (a->f[i].unpack > SR_MAX_SEG || fp > SR_MAX_SEG) { sr_seterr(err, errlen, "sevenzip: a folder larger than %u bytes", SR_MAX_SEG); sz_free(a); return VG_ERR; }
+        if (!a->f[i].bcj2 && a->f[i].coder == C_COPY && a->packsize[pi - 1] != a->f[i].unpack) goto bad;
     }
     if (at > 32 + off) goto bad;   /* the pack streams end before the next header */
     return VG_OK;
@@ -430,6 +616,7 @@ static size_t encode1(int kind, const unsigned char *props, const setting *S, co
 {
     if (kind == K_LZMA2) {
         unsigned p = props[0];
+        if (S->sdk4) return (size_t)-1;
         if (p > 40) return (size_t)-1;
         uint32_t dict = p == 40 ? 0xFFFFFFFFu : (2u | (p & 1)) << (p / 2 + 11);
         gsrc s = { d, dn };
@@ -451,9 +638,197 @@ static size_t encode1(int kind, const unsigned char *props, const setting *S, co
     uint32_t dict = rd32(props + 1);
     unsigned char pp[5];
     size_t ol = cap;
-    if (lzma_sdk920_encode(d, dn, dict, (int)(pr % 9), (int)(pr / 9 % 5), (int)(pr / 45), S->fb, S->algo, S->bt, S->hash, 0, pp, out, &ol) != 0) return (size_t)-1;
+    if (want) {
+        /* a piece at a time, stopped at the first byte that differs (the same stream: lzmaenc.h); the properties the
+         * settings write, from an empty input */
+        unsigned char e[16];
+        size_t en = sizeof e;
+        if ((S->sdk4 ? lzma_sdk4_encode : lzma_sdk920_encode)(d, 0, dict, (int)(pr % 9), (int)(pr / 9 % 5), (int)(pr / 45), S->fb, S->algo, S->bt, S->hash, 0, pp, e, &en) != 0 ||
+            memcmp(pp, props, 5)) return (size_t)-1;
+        gsrc s = { d, dn };
+        Lzma1Step *st = Lzma1StepNew(S->sdk4, dict, (int)(pr % 9), (int)(pr / 9 % 5), (int)(pr / 45), S->fb, S->algo, S->bt, S->hash, 0, g_read, &s, dn);
+        if (!st) return (size_t)-1;
+        size_t at = 0;
+        int end = 0;
+        while (!end) {
+            const uint8_t *o;
+            size_t n;
+            if (Lzma1StepNext(st, &o, &n, &end) || n > cap - at || at + n > wn || memcmp(want + at, o, n)) { at = (size_t)-1; break; }
+            memcpy(out + at, o, n);
+            at += n;
+        }
+        Lzma1StepFree(st);
+        return at == wn ? at : (size_t)-1;
+    }
+    if ((S->sdk4 ? lzma_sdk4_encode : lzma_sdk920_encode)(d, dn, dict, (int)(pr % 9), (int)(pr / 9 % 5), (int)(pr / 45), S->fb, S->algo, S->bt, S->hash, 0, pp, out, &ol) != 0) return (size_t)-1;
     if (memcmp(pp, props, 5) || (want && (ol != wn || memcmp(out, want, ol)))) return (size_t)-1;
     return ol;
+}
+
+/* ---- (version 3) a BCJ2 folder's packed streams: BCJ2's encoder, then each stream's coder ------------------------------- */
+
+enum { B_RAW = 0, B_CODED = 1, B_KEPT = 2 };   /* how a packed stream is made: an input of BCJ2 itself, coded, kept */
+
+/* BCJ2's four inputs from the folder's output under the record's rule and exceptions (the K_BCJ2 layout, read from
+ * r[*i]); bo's buffers the caller frees */
+static int bcj2_rec_encode(const unsigned char *r, size_t rn, size_t *i, const unsigned char *d, size_t dn, bcj2_out *bo)
+{
+    uint64_t rule, nf, ne, v;
+    uint64_t *ends = NULL, *exc = NULL;
+    int rc = -1;
+    memset(bo, 0, sizeof *bo);
+    if (sr_get_v(r, rn, i, &rule) || (rule != BCJ2_RULE_FILES && rule != BCJ2_RULE_FIRST) || sr_get_v(r, rn, i, &nf) || nf > rn - *i || nf > VG_MAX_MEMBERS) return -1;
+    ends = malloc((size_t)(nf ? nf : 1) * sizeof *ends);
+    if (!ends) return -1;
+    uint64_t e = 0;
+    for (uint64_t k = 0; k < nf; ++k) {
+        if (sr_get_v(r, rn, i, &v) || v > dn - e) goto out;
+        e += v; ends[k] = e;
+    }
+    if (e != dn || sr_get_v(r, rn, i, &ne) || ne > rn - *i || ne > dn) goto out;
+    exc = malloc((size_t)(ne ? ne : 1) * sizeof *exc);
+    if (!exc) goto out;
+    for (uint64_t k = 0, at = 0; k < ne; ++k) {   /* the first ordinal, then each one's gap after the one before, less 1 */
+        if (sr_get_v(r, rn, i, &v) || v > dn - at) goto out;
+        exc[k] = at + v; at = exc[k] + 1;
+    }
+    bo->main_ = malloc(dn + 1); bo->call = malloc(dn + 1); bo->jump = malloc(dn + 1); bo->rc = malloc(dn + 16);
+    if (!bo->main_ || !bo->call || !bo->jump || !bo->rc) goto out;
+    bcj2_rule R = { (int)rule, 0, ends, (size_t)nf };
+    rc = bcj2_encode(d, dn, &R, exc, (size_t)ne, bo);
+out:
+    free(ends); free(exc);
+    return rc;
+}
+
+static void bcj2_out_free(bcj2_out *bo) { free(bo->main_); free(bo->call); free(bo->jump); free(bo->rc); }
+
+static int gen_bcj2(const sr_seg *s, const unsigned char *content, const unsigned char *r, unsigned char *out, char *err, size_t errlen)
+{
+    size_t rn = (size_t)s->r_n, i = 0, at = 0;
+    bcj2_out bo;
+    int rc = VG_ERR;
+    if (bcj2_rec_encode(r, rn, &i, content, (size_t)s->c_n, &bo) != 0) { sr_seterr(err, errlen, "sevenzip: BCJ2 does not make a folder again"); goto out; }
+    const unsigned char *in[4] = { bo.main_, bo.call, bo.jump, bo.rc };
+    size_t inn[4] = { bo.mainn, bo.calln, bo.jumpn, bo.rcn };
+    if (i >= rn) goto bad;
+    unsigned npk = r[i++];
+    if (npk < 1 || npk > 8) goto bad;
+    for (unsigned k = 0; k < npk; ++k) {
+        if (rn - i < 2) goto bad;
+        unsigned j = r[i++], how = r[i++];
+        if (j > 3) goto bad;
+        size_t room = (size_t)s->n - at, m;
+        if (how == B_RAW) {
+            if (inn[j] > room) goto bad;
+            memcpy(out + at, in[j], inn[j]); m = inn[j];
+        } else if (how == B_CODED) {
+            setting S;
+            uint64_t fb;
+            if (rn - i < 7) goto bad;
+            int kind = r[i++];
+            S.sdk4 = r[i++]; S.algo = r[i++]; S.bt = r[i++]; S.hash = r[i++]; S.mt = r[i++];
+            if (sr_get_v(r, rn, &i, &fb) || fb < 5 || fb > 273 || S.sdk4 > 1 || S.algo > 1 || S.bt > 1 || S.hash < 2 || S.hash > 4 ||
+                S.mt < 1 || S.mt > 2 || i >= rn) goto bad;
+            S.fb = (int)fb;
+            unsigned np = r[i++];
+            if ((kind != C_LZMA || np != 5) && (kind != C_LZMA2 || np != 1)) goto bad;
+            if (rn - i < np) goto bad;
+            m = encode1(kind == C_LZMA ? K_LZMA : K_LZMA2, r + i, &S, in[j], inn[j], out + at, room, NULL, 0);
+            i += np;
+            if (m == (size_t)-1) { sr_seterr(err, errlen, "sevenzip: the LZMA family does not make a folder again"); goto out; }
+        } else if (how == B_KEPT) {
+            uint64_t v;
+            if (sr_get_v(r, rn, &i, &v) || v > rn - i || v > room) goto bad;
+            memcpy(out + at, r + i, (size_t)v); i += (size_t)v; m = (size_t)v;
+        } else goto bad;
+        at += m;
+    }
+    if (at != s->n || i != rn) goto bad;
+    rc = VG_OK;
+    goto out;
+bad:
+    sr_seterr(err, errlen, "sevenzip: a BCJ2 segment's record does not read");
+out:
+    bcj2_out_free(&bo);
+    return rc;
+}
+
+/* the K_BCJ2 record bytes of folder F (its output dec, dn bytes; its packed streams pk, pn[k] bytes each; ends: its
+ * files' ends): BCJ2's rule and exceptions, then per packed stream how it is made. NULL (and nothing to free) when
+ * BCJ2's encoder does not make it again; -1 in *fail: out of memory. */
+static unsigned char *bcj2_record(const folder *F, const unsigned char *pk, const uint64_t *pn, const unsigned char *dec, size_t dn,
+                                  const uint64_t *ends, size_t nends, int *bpref, size_t *rn)
+{
+    unsigned char *co[4], *r = NULL, *chk = NULL;
+    const unsigned char *in[4];
+    size_t inn[4], ne;
+    uint64_t *exc = NULL, all = 0;
+    bcj2_out bo;
+    memset(&bo, 0, sizeof bo);
+    for (uint64_t k = 0; k < F->npk; ++k) all += pn[k];
+    if (bcj2_inputs(F, pk, pn, co, in, inn) != 0) goto fail;
+    /* the rule with the fewer exceptions (7-Zip's two: every file's size known, or not the first one's) */
+    int rule = BCJ2_RULE_FILES;
+    bcj2_rule R1 = { BCJ2_RULE_FILES, 0, ends, nends }, R2 = { BCJ2_RULE_FIRST, 0, ends, nends };
+    size_t n1 = bcj2_exceptions(dec, dn, &R1, in[3], inn[3], NULL, 0), n2 = bcj2_exceptions(dec, dn, &R2, in[3], inn[3], NULL, 0);
+    if (n1 == (size_t)-1) goto fail;
+    if (n2 < n1) rule = BCJ2_RULE_FIRST;
+    bcj2_rule R = { rule, 0, ends, nends };
+    size_t cap = (rule == BCJ2_RULE_FIRST ? n2 : n1) + 1;
+    if (!(exc = malloc(cap * sizeof *exc))) goto fail;
+    ne = bcj2_exceptions(dec, dn, &R, in[3], inn[3], exc, cap);
+    if (ne == (size_t)-1 || ne >= cap) goto fail;
+    /* the layout: rule, the files' sizes, the exceptions, the packed streams */
+    size_t room = 1 + 10 + 10 * nends + 10 + 10 * ne + 1 + (size_t)F->npk * 32 + (size_t)all;
+    if (room > SR_MAX_SEG || !(r = malloc(room)) || !(chk = malloc((size_t)all + 1))) goto fail;
+    size_t i = 0;
+    i += sr_put_v(r + i, (uint64_t)rule);
+    i += sr_put_v(r + i, nends);
+    for (size_t k = 0; k < nends; ++k) i += sr_put_v(r + i, ends[k] - (k ? ends[k - 1] : 0));
+    i += sr_put_v(r + i, ne);
+    for (size_t k = 0; k < ne; ++k) i += sr_put_v(r + i, exc[k] - (k ? exc[k - 1] + 1 : 0));
+    size_t ri = 0;
+    if (bcj2_rec_encode(r, i, &ri, dec, dn, &bo) != 0 || ri != i) goto fail;
+    const unsigned char *mk[4] = { bo.main_, bo.call, bo.jump, bo.rc };
+    size_t mkn[4] = { bo.mainn, bo.calln, bo.jumpn, bo.rcn };
+    r[i++] = (unsigned char)F->npk;
+    uint64_t off = 0;
+    for (uint64_t k = 0; k < F->npk; off += pn[k], ++k) {
+        int q = -1, j = -1;
+        for (int x = 0; x < F->nco; ++x) if (x != F->bpos && F->sc_pk[x] == (int)k) q = x;
+        for (int x = 0; x < 4; ++x) if ((q >= 0 && F->src[x] == q) || (q < 0 && F->src[x] == -1 - (int)k)) j = x;
+        int same = j >= 0 && mkn[j] == inn[j] && memcmp(mk[j], in[j], inn[j]) == 0, made = 0;
+        r[i++] = (unsigned char)(j < 0 ? 0 : j);
+        if (same && (q < 0 || F->sc_kind[q] == C_COPY)) { r[i++] = B_RAW; continue; }
+        if (same && q >= 0) {
+            for (size_t t = 0; t < NSETTINGS + NBSETTINGS && !made; ++t) {
+                size_t st = ((size_t)*bpref + t) % (NSETTINGS + NBSETTINGS);
+                const setting *S = st < NSETTINGS ? &SETTINGS[st] : &BSETTINGS[st - NSETTINGS];
+                int kind = F->sc_kind[q] == C_LZMA ? K_LZMA : K_LZMA2;
+                if (encode1(kind, F->sc_props[q], S, mk[j], mkn[j], chk, (size_t)pn[k], pk + off, (size_t)pn[k]) != pn[k]) continue;
+                r[i++] = B_CODED; r[i++] = (unsigned char)F->sc_kind[q];
+                r[i++] = (unsigned char)S->sdk4; r[i++] = (unsigned char)S->algo; r[i++] = (unsigned char)S->bt; r[i++] = (unsigned char)S->hash;
+                r[i++] = (unsigned char)S->mt; i += sr_put_v(r + i, (uint64_t)S->fb);
+                r[i++] = (unsigned char)F->sc_nprops[q];
+                memcpy(r + i, F->sc_props[q], F->sc_nprops[q]); i += F->sc_nprops[q];
+                made = 1; *bpref = (int)st;
+            }
+        }
+        if (made) continue;
+        r[i++] = B_KEPT;
+        i += sr_put_v(r + i, pn[k]);
+        memcpy(r + i, pk + off, (size_t)pn[k]); i += (size_t)pn[k];
+    }
+    *rn = i;
+    goto done;
+fail:
+    free(r); r = NULL;
+done:
+    free(exc); free(chk);
+    for (int k = 0; k < 4; ++k) free(co[k]);
+    bcj2_out_free(&bo);
+    return r;
 }
 
 static int g_check(const sr_seg *s, char *err, size_t errlen)
@@ -476,10 +851,21 @@ static int g_check2(const sr_seg *s, char *err, size_t errlen)
     return VG_OK;
 }
 
+/* (version 3) and the BCJ2 kind: its record bytes read by its generator */
+static int g_check3(const sr_seg *s, char *err, size_t errlen)
+{
+    if (s->kind == K_BCJ2) {
+        if (s->arg != 0 || s->r_n < 4) { sr_seterr(err, errlen, "sevenzip: a segment's sizes do not fit its kind"); return VG_ERR; }
+        return VG_OK;
+    }
+    return g_check2(s, err, errlen);
+}
+
 static int gen(void *state, sr_src *src, uint64_t i, const sr_seg *s, const unsigned char *content, const unsigned char *rec,
                unsigned char *out, char *err, size_t errlen)
 {
     (void)state; (void)src; (void)i;
+    if (s->kind == K_BCJ2) return gen_bcj2(s, content, rec, out, err, errlen);
     int kind = (int)s->kind, filter = 0;
     if (kind == K_LZMA2_F || kind == K_LZMA_F) {   /* (version 2) the filter after the properties */
         filter = rec[s->r_n - 1];
@@ -495,6 +881,7 @@ static int gen(void *state, sr_src *src, uint64_t i, const sr_seg *s, const unsi
 
 static const sr_plugin SP = { "sevenzip", { 'V', 'G', 'S', 'E', 'V', 'Z', '0', '1' }, 2, gen, NULL, NULL, g_check };
 static const sr_plugin SP2 = { "sevenzip", { 'V', 'G', 'S', 'E', 'V', 'Z', '0', '2' }, 4, gen, NULL, NULL, g_check2 };
+static const sr_plugin SP3 = { "sevenzip", { 'V', 'G', 'S', 'E', 'V', 'Z', '0', '3' }, 5, gen, NULL, NULL, g_check3 };
 
 /* ---- the calls ------------------------------------------------------------------------------------------------------- */
 
@@ -558,15 +945,47 @@ static int decode_v(const vg_reader *c, int v2, vg_writer *content, vg_writer *r
 {
     sz a;
     if (parse(c, &a, v2, err, errlen) != VG_OK) return VG_ERR;
-    int rc = VG_ERR, pref = 0;
+    int rc = VG_ERR, pref = 0, bpref = 0;
     unsigned char *pk = NULL, *dec = NULL, *chk = NULL;
-    sr_build *b = sr_build_new(v2 ? &SP2 : &SP, content, record, NULL, 0, err, errlen);
+    sr_build *b = sr_build_new(v2 >= 2 ? &SP3 : v2 ? &SP2 : &SP, content, record, NULL, 0, err, errlen);
     if (!b) goto done;
     uint64_t at = 32 + a.packpos;
     if (sr_raw(b, c, 0, at, err, errlen) != VG_OK) goto done;
-    for (uint64_t i = 0; i < a.nf; ++i) {
+    for (uint64_t i = 0, pi = 0, sub0 = 0; i < a.nf; pi += a.f[i].npk, sub0 += a.f[i].nsub, ++i) {
         const folder *f = &a.f[i];
-        size_t pn = (size_t)a.packsize[i], dn = (size_t)f->unpack;
+        size_t pn = (size_t)a.packsize[pi], dn = (size_t)f->unpack;
+        if (f->bcj2) {
+            /* (version 3) a BCJ2 folder: its packed streams together, kept (their LZMA encoder is not known here) */
+            uint64_t all = 0;
+            for (uint64_t k = 0; k < f->npk; ++k) all += a.packsize[pi + k];
+            free(pk); free(dec);
+            pk = malloc((size_t)all + 1); dec = malloc(dn + 1);
+            if (!pk || !dec) { sr_seterr(err, errlen, "sevenzip: out of memory"); goto done; }
+            if (sr_rd(c, at, pk, (size_t)all) != VG_OK || bcj2_decode_folder(f, pk, a.packsize + pi, dec) != 0) {
+                sr_seterr(err, errlen, "sevenzip: folder %llu does not decode", (unsigned long long)i); goto done;
+            }
+            /* BCJ2's encoder and each stream's coder make the packed streams again (a stream they do not make is kept
+             * in the segment's record); else the whole folder kept */
+            int made = 0;
+            uint64_t *ends = all <= SR_MAX_SEG ? malloc((size_t)(f->nsub + 1) * sizeof *ends) : NULL;
+            if (ends) {
+                uint64_t e = 0;
+                for (uint64_t k = 0; k < f->nsub; ++k) { e += a.subsize[sub0 + k]; ends[k] = e; }
+                size_t rn = 0;
+                unsigned char *rb = e == dn ? bcj2_record(f, pk, a.packsize + pi, dec, dn, ends, (size_t)f->nsub, &bpref, &rn) : NULL;
+                free(ends);
+                if (rb) {
+                    int r = sr_check(b, sr_build_count(b), K_BCJ2, 0, pk, all, dec, dn, rb, rn, err, errlen);
+                    if (r > 0) r = sr_put(b, K_BCJ2, 0, all, dec, dn, rb, rn, err, errlen) == VG_OK ? 2 : -1;
+                    free(rb);
+                    if (r < 0) goto done;
+                    made = r == 2;
+                }
+            }
+            if (!made && sr_keep(b, pk, all, dec, dn, err, errlen) != VG_OK) goto done;
+            at += all;
+            continue;
+        }
         if (f->coder == C_COPY) {
             if (sr_stored(b, c, at, pn, err, errlen) != VG_OK) goto done;
             at += pn;
@@ -618,6 +1037,10 @@ static uint64_t sz_encoded_size2(const vg_reader *ct, const vg_reader *r, char *
 static void *sz_encoder_open2(const vg_reader *ct, const vg_reader *r, char *e, size_t el) { return sr_enc_open(&SP2, ct, r, e, el); }
 static int sz_encode(void *enc, uint64_t at, void *buf, size_t n, char *e, size_t el) { return sr_enc_read(enc, at, buf, n, e, el); }
 static void sz_encoder_close(void *enc) { sr_enc_close(enc); }
+static int sz_list3(const vg_reader *c, vg_member_fn fn, void *user, char *err, size_t errlen) { return list_v(c, 2, fn, user, err, errlen); }
+static int sz_decode3(const vg_reader *c, vg_writer *content, vg_writer *record, char *err, size_t errlen) { return decode_v(c, 2, content, record, err, errlen); }
+static uint64_t sz_encoded_size3(const vg_reader *ct, const vg_reader *r, char *e, size_t el) { return sr_encoded_size(&SP3, ct, r, e, el); }
+static void *sz_encoder_open3(const vg_reader *ct, const vg_reader *r, char *e, size_t el) { return sr_enc_open(&SP3, ct, r, e, el); }
 
 const vg_plugin vg_plugin_sevenzip = {
     VG_PLUGIN_ABI,
@@ -645,6 +1068,38 @@ const vg_plugin vg_plugin_sevenzip2 = {
     sz_decode2,
     sz_encoded_size2,
     sz_encoder_open2,
+    sz_encode,
+    sz_encoder_close,
+    0, NULL, NULL, NULL, NULL   /* no side inputs */
+};
+
+/* VERSION 3 lists and decodes as version 2, and also reads old-style headers (7-Zip 3.x's, as NetOpSystems' FEAD packages
+ * keep them: a 0 after kHeader, kAdditionalStreamsInfo whose decoded data the file names point to as "external", no
+ * kEnd after the files info) and BCJ2 folders (bcj2.h: BCJ2 fed by up to three LZMA, LZMA2 or stored coders, each from a
+ * packed stream, and packed streams of its own, its range coder's mostly). Its record ("VGSEVZ03") is version 2's with
+ * one more coded kind, K_BCJ2 (SEVENZIP 3/BCJ2): a BCJ2 folder's packed streams, back to back, made from its output (the
+ * content) by BCJ2's encoder and then each stream's coder. Its record bytes:
+ *   varint rule (bcj2.h's: 1 BCJ2_RULE_FILES, 2 BCJ2_RULE_FIRST), varint the folder's number of files, varint each file's
+ *   size (they add up to the output); varint the number of exceptions, varint each one (the first one's ordinal, then
+ *   each one's gap after the one before less 1);
+ *   u8 the number of packed streams, then per packed stream in the folder's packed order: u8 the BCJ2 input it makes (0
+ *   main, 1 call, 2 jump, 3 range coder), u8 how: 0 the input itself (packed as it is, or through a stored coder);
+ *   1 coded: u8 coder (1 LZMA, 2 LZMA2), u8 pricing (0 SDK 9.20, 1 SDK 4.x), u8 algorithm, u8 binary tree, u8 hash
+ *   bytes, u8 finder threads, varint fast bytes, u8 the number of property bytes and the coder's properties;
+ *   2 kept: varint n, n bytes.
+ * When BCJ2's decisions cannot be made again (a conversion in the last 4 bytes) or the folder is past SR_MAX_SEG, the
+ * folder is kept whole (SR_KEEP). Version 3 decodes every archive version 2 decodes to the same content and the same
+ * record but for its magic. */
+const vg_plugin vg_plugin_sevenzip3 = {
+    VG_PLUGIN_ABI,
+    "SEVENZIP",
+    3,
+    "7-Zip archive (.7z) as version 2, and 7-Zip 3.x's old headers (additional streams, external names) and BCJ2 folders",
+    sz_recognise,
+    sz_list3,
+    sz_decode3,
+    sz_encoded_size3,
+    sz_encoder_open3,
     sz_encode,
     sz_encoder_close,
     0, NULL, NULL, NULL, NULL   /* no side inputs */
