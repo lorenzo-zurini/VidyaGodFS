@@ -14117,9 +14117,9 @@ TEST(arc_gamekeys_through_the_host) {
 }
 
 // ==========================================================================
-// arc-gamekeys-b (12-22; their own tests: test/plugins/test_gtaimg.c, test_rofs.c): a VER2 .img and a VER1 .img with its
+// arc-gamekeys-b (12-22; their own tests: test/plugins/test_gtaimg.c, test_rofs.c, test_re3sld.c): a VER2 .img and a VER1 .img with its
 // .dir (a side input) listed through the host, every file a range of the .img; a Resident Evil 3 volume made again bit
-// for bit by ROFS version 2 (hicomp's model 2).
+// for bit by ROFS version 2 (hicomp's model 2); a Resident Evil 3 mask file decoded and made again.
 // ==========================================================================
 TEST(arc_gamekeys_b_through_the_host) {
     auto U32 = [](std::vector<uint8_t> &B, uint32_t V) { for (int I = 0; I < 4; ++I) B.push_back(uint8_t(V >> (8 * I))); };
@@ -14188,5 +14188,17 @@ TEST(arc_gamekeys_b_through_the_host) {
         NxCoded Xc = NxRound("ROFS", 2, V);
         const plugins::Member *M = NxFind(Xc.Ms, "DATA/ETC/B.VB");
         CHECK(Xc.Ok && M && M->size == B.size() && Xc.R.size() > 8 && std::memcmp(Xc.R.data(), "VGROFS2", 7) == 0);
+    }
+    // ---- RE3SLD: an empty camera, then a mask "ABCDABCDABCD" as a literal run of 4 and a copy of 8 from 4 back
+    {
+        std::vector<uint8_t> F(8, 0);
+        U32(F, 1); U32(F, 8 + 4 + 5 + 2 + 1);
+        U32(F, 2);
+        for (uint8_t C : { uint8_t(0x84), uint8_t('A'), uint8_t('B'), uint8_t('C'), uint8_t('D') }) F.push_back(C);
+        F.push_back(uint8_t((8 - 2) << 3)); F.push_back(0);      // copy: length 8, distance 4
+        F.push_back(0);                                           // padding to a multiple of 4
+        NxCoded X = NxRound("RE3SLD", 1, F);
+        const plugins::Member *M = NxFind(X.Ms, "01.tim");
+        CHECK(X.Ok && M && M->size == 12 && std::memcmp(X.C.data(), "ABCDABCDABCD", 12) == 0);
     }
 }
