@@ -14295,3 +14295,133 @@ TEST(arc_wrappers_b_through_the_host) {
         CHECK(Out && Out->size() == D0.size() && Out->preadAll(Got.data(), Got.size(), 0) && Got == D0);
     }
 }
+
+// ==========================================================================
+// The arc-installers2 plugins through the host (their own tests: test/plugins/test_cab.c's test_lead, test_pecab.c,
+// test_starkit.c, test_neolite.c): a cabinet whose names begin with a backslash or "." parts (CAB 7) and a Tcl starpack
+// (STARKIT) and a program packed by EXE/DLL Compression (NEOLITE) are decoded through the host and made again bit for
+// bit by CodedSource; a program carrying a cabinet past its section's virtual size (PECAB) lists it as a range of itself.
+// ==========================================================================
+namespace {
+std::vector<uint8_t> A2Cab(const std::vector<std::pair<std::string, std::vector<uint8_t>>> &Files) {
+    std::vector<uint8_t> Data, Ents;
+    auto P16 = [](std::vector<uint8_t> &B, uint32_t V) { B.push_back(uint8_t(V)); B.push_back(uint8_t(V >> 8)); };
+    auto P32 = [](std::vector<uint8_t> &B, uint32_t V) { for (int I = 0; I < 4; ++I) B.push_back(uint8_t(V >> (8 * I))); };
+    for (const auto &F : Files) {
+        P32(Ents, uint32_t(F.second.size())); P32(Ents, uint32_t(Data.size())); P16(Ents, 0); P16(Ents, 0x21); P16(Ents, 0); P16(Ents, 0x20);
+        Ents.insert(Ents.end(), F.first.begin(), F.first.end()); Ents.push_back(0);
+        Data.insert(Data.end(), F.second.begin(), F.second.end());
+    }
+    const uint32_t DataAt = uint32_t(36 + 8 + Ents.size()), Size = uint32_t(DataAt + 8 + Data.size());
+    std::vector<uint8_t> C = { 'M', 'S', 'C', 'F' };
+    P32(C, 0); P32(C, Size); P32(C, 0); P32(C, 44); P32(C, 0); C.push_back(3); C.push_back(1);
+    P16(C, 1); P16(C, uint32_t(Files.size())); P16(C, 0); P16(C, 0); P16(C, 0);
+    P32(C, DataAt); P16(C, 1); P16(C, 0);
+    C.insert(C.end(), Ents.begin(), Ents.end());
+    P32(C, 0); P16(C, uint32_t(Data.size())); P16(C, uint32_t(Data.size()));
+    C.insert(C.end(), Data.begin(), Data.end());
+    return C;
+}
+// Metakit varints and a starpack of one directory (the root) holding two stored files
+void A2Mv(std::vector<uint8_t> &B, uint64_t V) {
+    uint8_t T[10]; int N = 0;
+    T[N++] = uint8_t(0x80 | (V & 0x7f)); V >>= 7;
+    while (V) { T[N++] = uint8_t(V & 0x7f); V >>= 7; }
+    while (N--) B.push_back(T[N]);
+}
+} // namespace
+
+TEST(arc_installers2_through_the_host) {
+    std::string Text;
+    for (int I = 0; Text.size() < 20000; ++I) Text += "proc setup" + std::to_string(I % 37) + " {} { puts done }\n";
+    const std::vector<uint8_t> T(Text.begin(), Text.end());
+    // ---- CAB 7: "\Disk1\a.txt" and ".\b.txt" listed without the backslash and the "." part
+    {
+        std::vector<uint8_t> A(T.begin(), T.begin() + 3000), B(T.begin() + 100, T.begin() + 900);
+        auto C = A2Cab({ { "\\Disk1\\a.txt", A }, { ".\\b.txt", B } });
+        NxCoded X = NxRound("CAB", 7, C);
+        const plugins::Member *M = NxFind(X.Ms, "Disk1/a.txt"), *N = NxFind(X.Ms, "b.txt");
+        CHECK(X.Ok && M && M->size == 3000 && std::memcmp(X.C.data() + M->extents[0].at, A.data(), 3000) == 0);
+        CHECK(N && N->size == 800 && std::memcmp(X.C.data() + N->extents[0].at, B.data(), 800) == 0);
+        const vg_plugin *P6 = plugins::Find("CAB", 6);
+        MemByteSource Src(C);
+        std::vector<plugins::Member> Ms; std::string Err;
+        CHECK(P6 && !plugins::List(*P6, Src, Ms, Err));   // (version 6 refuses the names)
+    }
+    // ---- PECAB (listed): a cabinet past the section's virtual size
+    {
+        std::vector<uint8_t> Cab = A2Cab({ { "x.txt", std::vector<uint8_t>(T.begin(), T.begin() + 200) } });
+        std::vector<uint8_t> F = AiPe(100);                   // .text: virtual size 100, raw 0x200 from 0x400
+        CHECK(104 + Cab.size() <= 0x200);
+        std::memcpy(F.data() + 0x400 + 104, Cab.data(), Cab.size());
+        const vg_plugin *P = plugins::Find("PECAB", 1);
+        CHECK(P != nullptr);
+        if (P) {
+            MemByteSource Src(F);
+            std::vector<plugins::Member> Ms; std::string Err;
+            CHECK(plugins::List(*P, Src, Ms, Err));
+            const plugins::Member *M = NxFind(Ms, "payload.cab"), *S = NxFind(Ms, "stub.exe");
+            CHECK(M && M->where == VG_IN_CONTAINER && M->size == Cab.size() && M->extents.size() == 1 &&
+                  std::memcmp(F.data() + M->extents[0].at, Cab.data(), Cab.size()) == 0);
+            CHECK(S && S->size == F.size() - Cab.size() && S->extents.size() == 2);
+        }
+    }
+    // ---- STARKIT: a program, then a Metakit database: the root directory with two stored files
+    {
+        std::vector<uint8_t> F = AiPe(800);
+        const size_t Base = F.size();
+        std::vector<uint8_t> D = { 'J', 'L', 0x1a, 0, 0, 0, 0, 0 };
+        auto Col = [&](const std::vector<uint8_t> &Bytes, std::vector<uint8_t> &Meta) { A2Mv(Meta, Bytes.size()); if (!Bytes.empty()) A2Mv(Meta, D.size()); D.insert(D.end(), Bytes.begin(), Bytes.end()); };
+        const std::vector<uint8_t> F1(T.begin(), T.begin() + 700), F2(T.begin() + 50, T.begin() + 250);
+        std::vector<uint8_t> Dv, Fv;
+        A2Mv(Dv, 0); A2Mv(Dv, 1);
+        Col({ '<', 'r', 'o', 'o', 't', '>', 0 }, Dv); Col({ 7 }, Dv); A2Mv(Dv, 0);   // name: data, sizes, no memo
+        Col({ 0xff }, Dv);                                                              // parent: -1 (8 bits)
+        A2Mv(Fv, 0); A2Mv(Fv, 2);
+        Col({ 'a', 0, 'b', '.', 't', 'c', 'l', 0 }, Fv); Col({ 2, 6 }, Fv); A2Mv(Fv, 0);
+        Col({ uint8_t(700), uint8_t(700 >> 8), 200, 0 }, Fv);                          // sizes (16 bits)
+        Col({ 1, 0, 0, 0, 2, 0, 0, 0 }, Fv);                                            // dates
+        std::vector<uint8_t> Ct(F1); Ct.insert(Ct.end(), F2.begin(), F2.end());
+        Col(Ct, Fv); Col({ uint8_t(700), uint8_t(700 >> 8), 200, 0 }, Fv); A2Mv(Fv, 0);
+        Col(Fv, Dv);
+        const uint32_t DirsAt = uint32_t(D.size());
+        D.insert(D.end(), Dv.begin(), Dv.end());
+        const uint32_t Toc = uint32_t(D.size());
+        const std::string Desc = "dirs[name:S,parent:I,files[name:S,size:I,date:I,contents:B]]";
+        A2Mv(D, 0); A2Mv(D, Desc.size()); D.insert(D.end(), Desc.begin(), Desc.end()); A2Mv(D, 1); A2Mv(D, Dv.size()); A2Mv(D, DirsAt);
+        const uint32_t TocN = uint32_t(D.size() - Toc), Tail = uint32_t(D.size());
+        for (uint32_t V : { 0x80000000u, Tail, 0x80000000u | TocN, Toc }) for (int I = 3; I >= 0; --I) D.push_back(uint8_t(V >> (8 * I)));
+        for (int I = 0; I < 4; ++I) D[4 + size_t(I)] = uint8_t(D.size() >> (8 * (3 - I)));
+        F.insert(F.end(), D.begin(), D.end());
+        (void)Base;
+        NxCoded X = NxRound("STARKIT", 1, F);
+        const plugins::Member *M = NxFind(X.Ms, "b.tcl");
+        CHECK(X.Ok && M && M->size == 200 && std::memcmp(X.C.data() + M->extents[0].at, F2.data(), 200) == 0);
+    }
+    // ---- NEOLITE: a packed program of one Huffman block (two byte values, one bit each) and a fill block
+    {
+        std::vector<uint8_t> F = AiPe(600);
+        const uint32_t E = uint32_t(F.size());
+        uint8_t *St = F.data() + 0x400;
+        const char Sig[] = "EXE/DLL Compression/Decompression";
+        St[0] = 0xE9; St[1] = 0xA5; St[17] = uint8_t(E); St[18] = uint8_t(E >> 8); St[19] = 0; St[20] = 0;
+        std::memcpy(St + 21, Sig, sizeof Sig - 1);
+        AiU32(F, 0x04181996u); AiU32(F, 1); AiU32(F, 0x1000); AiU32(F, 64);
+        AiU32(F, 0); AiU32(F, 0x60000020);
+        std::vector<uint8_t> Dec;
+        for (int I = 0; I < 120; ++I) Dec.push_back(I % 3 ? 'a' : 'b');
+        AiU32(F, uint32_t(Dec.size()));
+        std::vector<int> Bits;
+        for (int I = 0; I < 8; ++I) Bits.push_back((1 >> I) & 1);
+        for (int I = 0; I < 9; ++I) Bits.push_back(('a' >> I) & 1);
+        for (int I = 0; I < 9; ++I) Bits.push_back(('b' >> I) & 1);
+        for (uint8_t C : Dec) Bits.push_back(C == 'b');
+        while (Bits.size() % 32) Bits.push_back(1);                                     // (the packer's leftover bits)
+        for (size_t W = 0; W < Bits.size(); W += 32) { uint32_t V = 0; for (int I = 0; I < 32; ++I) V |= uint32_t(Bits[W + size_t(I)]) << I; AiU32(F, V); }
+        AiU32(F, 64); AiU32(F, 0x00002000);                                             // relocations: 64 bytes of 0x20
+        NxCoded X = NxRound("NEOLITE", 1, F);
+        const plugins::Member *M = NxFind(X.Ms, "section0.text"), *R = NxFind(X.Ms, "relocations.bin");
+        CHECK(X.Ok && M && M->size == Dec.size() && std::memcmp(X.C.data() + M->extents[0].at, Dec.data(), Dec.size()) == 0);
+        CHECK(R && R->size == 64 && X.C[R->extents[0].at] == 0x20);
+    }
+}

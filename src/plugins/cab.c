@@ -59,6 +59,17 @@
  * changes: a cabinet that continues nothing decodes to version 5's content and record. In the record a KEPT folder
  * writes every block's sizes (cbUncomp may be 0), its usize is their sum, and it takes no content.
  *
+ * VERSION 7 decodes as version 6 (the same content and record: layout CAB/6, magic VGCABRC2), and lists a file whose
+ * name begins with one backslash ("\Disk1\data1.cab": the cabinets InstallShield's PackageForTheWeb stub32i appended to
+ * Contract J.A.C.K's public tools and to Adobe Acrobat Reader 4.05 and 5.1) under the name without it ("Disk1/data1.cab").
+ * It also drops every "." part of a name (".\install.exe": the Visual Studio 2008 self-extractor's cabinets, in the
+ * Visual C++ 2008 redistributables and Unreal Engine 3's UDKNET35.exe) instead of refusing it. The name's bytes stay in
+ * the content as they are, so nothing else changes. Versions 1-6 refuse such names (an empty part, a "." part), in
+ * listing; two leading backslashes are still an empty part, and a name of nothing but "." parts is refused. Two files
+ * of one path (a name that loses a backslash or a "." part to meet another's: the Visual C++ 2010 redistributable has
+ * both "./././UiInfo.xml" and "././././UiInfo.xml") are listed, the later in the cabinet's order as "<path>~2" (~3, ...:
+ * the first that no file has), as arcnames.h names duplicates; a file and a folder of one path are still refused.
+ *
  * Refused in version 1: Quantum folders, folders continued from or into another cabinet of a set (iFolder 0xFFFD..0xFFFF
  * or a CFDATA block of no uncompressed bytes), LZX folders whose CFDATA blocks are not one LZX frame each (every
  * cabinet MAKECAB or CABARC made has one frame per block), and anything that does not encode back bit for bit.
@@ -452,10 +463,11 @@ static int utf8_ok(const uint8_t *s, size_t n)
 }
 
 /* A file's name as a member path: UTF-8 when the _A_NAME_IS_UTF attribute (0x80) says so, else Windows-1252 made UTF-8;
- * '\' becomes '/'. Refused: an empty part, "." or "..", a tab, CR or LF. out has room for VG_MAX_PATH + 1. */
-static const char *cab_path(const uint8_t *raw, size_t n, int utf, char *out, size_t *on)
+ * '\' becomes '/'; with lead (version 7) one backslash the name begins with is dropped first. Refused: an empty part, "." or "..", a tab, CR or LF. out has room for VG_MAX_PATH + 1. */
+static const char *cab_path(const uint8_t *raw, size_t n, int utf, int lead, char *out, size_t *on)
 {
     size_t o = 0;
+    if (lead && n > 1 && raw[0] == '\\') { raw++; n--; }   /* (version 7) one leading backslash dropped */
     if (utf) {
         if (!utf8_ok(raw, n)) return "is flagged UTF-8 but is not";
         memcpy(out, raw, n); o = n;
@@ -466,6 +478,21 @@ static const char *cab_path(const uint8_t *raw, size_t n, int utf, char *out, si
         }
     if (o > VG_MAX_PATH) return "is too long";
     out[o] = 0;
+    if (lead) {   /* (version 7) "." parts dropped: ".\\install.exe" is install.exe */
+        size_t w = 0, a = 0;
+        int any = 0;
+        for (size_t i = 0; i <= o; i++) {
+            if (i < o && out[i] != '\\' && out[i] != '/') continue;
+            if (!(i - a == 1 && out[a] == '.')) {   /* (an empty part stays one: refused below) */
+                if (any) out[w++] = '/';
+                memmove(out + w, out + a, i - a); w += i - a;
+                any = 1;
+            }
+            a = i + 1;
+        }
+        if (!any) return "has a \".\" part only";
+        o = w; out[o] = 0;
+    }
     size_t part = 0;
     for (size_t i = 0; i <= o; i++) {
         char ch = i < o ? out[i] : '/';
@@ -496,7 +523,61 @@ static int lmem_cmp(const void *a, const void *b)
 }
 
 
-static int cab_list_q(const vg_reader *container, int quantum, vg_member_fn fn, void *user, char *err, size_t errlen)
+/* (version 7) two files of one path (".\\a" beside "a"; the Visual C++ 2010 redistributable's "./././UiInfo.xml" and
+ * "././././UiInfo.xml"): the later in the cabinet's order is listed as "<path>~2" (or ~3, the first one no file has),
+ * as arcnames.h names duplicates */
+typedef struct dpath { const buf *P; size_t at; uint32_t file; } dpath;
+static int dpath_cmp(const void *a, const void *b)
+{
+    const dpath *x = a, *y = b;
+    int d = strcmp((const char *)x->P->p + x->at, (const char *)y->P->p + y->at);
+    return d ? d : (x->file > y->file) - (x->file < y->file);
+}
+static int dpath_has(const dpath *D, size_t n, const buf *P, const char *s)
+{
+    size_t lo = 0, hi = n;
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        int d = strcmp((const char *)P->p + D[mid].at, s);
+        if (d == 0) return 1;
+        if (d < 0) lo = mid + 1; else hi = mid;
+    }
+    return 0;
+}
+static int cab_dedup(const cab *C, buf *P, size_t *pat, char *err, size_t errlen)
+{
+    size_t n = 0;
+    dpath *D = malloc((C->nfiles ? C->nfiles : 1) * sizeof *D);
+    char *tmp = malloc(VG_MAX_PATH + 16);
+    if (!D || !tmp) { free(D); free(tmp); return fail(err, errlen, "out of memory"); }
+    for (uint32_t i = 0; i < C->nfiles; i++) if (C->files[i].vf != UINT32_MAX) { D[n].P = P; D[n].at = pat[i]; D[n].file = i; n++; }
+    qsort(D, n, sizeof *D, dpath_cmp);
+    int rc = 0;
+    for (size_t i = 1; i < n && !rc; i++) {
+        if (strcmp((const char *)P->p + D[i - 1].at, (const char *)P->p + D[i].at) != 0) continue;
+        size_t j = i;   /* the run's later files, in the cabinet's order (the sort's second key) */
+        while (j < n && strcmp((const char *)P->p + D[i - 1].at, (const char *)P->p + D[j].at) == 0) j++;
+        uint32_t k = 2;
+        for (size_t q = i; q < j; q++) {
+            const char *base = (const char *)P->p + D[q].at;
+            for (;; k++) {
+                int len = snprintf(tmp, VG_MAX_PATH + 16, "%s~%u", base, k);
+                if (len < 0 || (size_t)len > VG_MAX_PATH) { rc = fail(err, errlen, "file %u's name is too long", D[q].file); break; }
+                if (!dpath_has(D, n, P, tmp)) break;
+            }
+            if (rc) break;
+            pat[D[q].file] = P->n;
+            buf_put(P, tmp, strlen(tmp) + 1);
+            k++;
+        }
+        i = j;
+    }
+    if (!rc && P->oom) rc = fail(err, errlen, "out of memory");
+    free(D); free(tmp);
+    return rc;
+}
+
+static int cab_list_q(const vg_reader *container, int quantum, int lead, vg_member_fn fn, void *user, char *err, size_t errlen)
 {
     cab C;
     if (cab_parse_q(container, &C, quantum, err, errlen)) { cab_free(&C); return VG_ERR; }
@@ -509,12 +590,13 @@ static int cab_list_q(const vg_reader *container, int quantum, vg_member_fn fn, 
     for (uint32_t i = 0; i < C.nfiles; i++) {
         size_t on;
         if (C.files[i].vf == UINT32_MAX) continue;   /* (version 6: continued, or in a KEPT folder) */
-        const char *why = cab_path(C.names + C.files[i].name, C.files[i].namelen, (C.files[i].attribs & 0x80) != 0, tmp, &on);
+        const char *why = cab_path(C.names + C.files[i].name, C.files[i].namelen, (C.files[i].attribs & 0x80) != 0, lead, tmp, &on);
         if (why) { fail(err, errlen, "file %u's name %s", i, why); goto out; }
         pat[i] = P.n;
         buf_put(&P, tmp, on + 1);
     }
     if (P.oom) { fail(err, errlen, "out of memory"); goto out; }
+    if (lead && cab_dedup(&C, &P, pat, err, errlen)) goto out;
     paths = (char *)P.p; P.p = NULL;
     size_t cap = (size_t)C.nfiles * 2 + 16, n = 0;
     m = malloc(cap * sizeof *m);
@@ -568,9 +650,10 @@ out:
     return rc;
 }
 
-static int cab_list(const vg_reader *c, vg_member_fn fn, void *user, char *err, size_t errlen) { return cab_list_q(c, 0, fn, user, err, errlen); }
-static int cab_list5(const vg_reader *c, vg_member_fn fn, void *user, char *err, size_t errlen) { return cab_list_q(c, 1, fn, user, err, errlen); }
-static int cab_list6(const vg_reader *c, vg_member_fn fn, void *user, char *err, size_t errlen) { return cab_list_q(c, 2, fn, user, err, errlen); }
+static int cab_list(const vg_reader *c, vg_member_fn fn, void *user, char *err, size_t errlen) { return cab_list_q(c, 0, 0, fn, user, err, errlen); }
+static int cab_list5(const vg_reader *c, vg_member_fn fn, void *user, char *err, size_t errlen) { return cab_list_q(c, 1, 0, fn, user, err, errlen); }
+static int cab_list6(const vg_reader *c, vg_member_fn fn, void *user, char *err, size_t errlen) { return cab_list_q(c, 2, 0, fn, user, err, errlen); }
+static int cab_list7(const vg_reader *c, vg_member_fn fn, void *user, char *err, size_t errlen) { return cab_list_q(c, 2, 1, fn, user, err, errlen); }
 
 /* ------------------------------------------------------------------------------------------------------------------ */
 /* checksums                                                                                                            */
@@ -2174,5 +2257,14 @@ const vg_plugin vg_plugin_cab6 = {
     "Microsoft Cabinet (MSCF): as version 5, and cabinets of a set whose folders continue from or into another cabinet "
     "(Internet Explorer 4's): what this cabinet holds alone decoded, a folder begun in the cabinet before kept as its payloads",
     cab_recognise, cab_list6, cab_decode6, cab_encoded_size, cab_encoder_open, cab_encode, enc_close,
+    0, NULL, NULL, NULL, NULL   /* no side inputs */
+};
+
+const vg_plugin vg_plugin_cab7 = {
+    VG_PLUGIN_ABI, "CAB", 7,
+    "Microsoft Cabinet (MSCF): as version 6, and a file name beginning with one backslash (InstallShield PackageForTheWeb's "
+    "older cabinets: Contract J.A.C.K, Adobe Acrobat Reader 4.05 and 5.1) listed without it, \".\" parts dropped (the VS 2008 "
+    "self-extractor's \".\\install.exe\"); content and record as version 6's",
+    cab_recognise, cab_list7, cab_decode6, cab_encoded_size, cab_encoder_open, cab_encode, enc_close,
     0, NULL, NULL, NULL, NULL   /* no side inputs */
 };

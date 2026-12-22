@@ -285,6 +285,12 @@ extern const vg_plugin vg_plugin_yay02;
 extern const vg_plugin vg_plugin_casc2;
 extern const vg_plugin vg_plugin_dwarfs2;
 /* (end arc-wrappers-b) */
+/* arc-installers2 */
+extern const vg_plugin vg_plugin_cab7;
+extern const vg_plugin vg_plugin_pecab;
+extern const vg_plugin vg_plugin_starkit;
+extern const vg_plugin vg_plugin_neolite;
+/* (end arc-installers2) */
 /* (end archives-1221) */
 const vg_plugin *const vg_plugins[] = {
     &vg_plugin_afs,
@@ -563,6 +569,12 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_casc2,
     &vg_plugin_dwarfs2,
     /* (end arc-wrappers-b) */
+    /* arc-installers2 */
+    &vg_plugin_cab7,
+    &vg_plugin_pecab,
+    &vg_plugin_starkit,
+    &vg_plugin_neolite,
+    /* (end arc-installers2) */
     /* (end archives-1221) */
     NULL
 };
