@@ -459,6 +459,8 @@ static int against_cabextract(const uint8_t *cab, size_t n, const rt *R, const c
     return ok;
 }
 
+static int skip_list;   /* (test_lead: version 6 decodes what it cannot list) */
+
 /* decode, encode whole (forwards and backwards), random ranges, cabextract; R keeps content, record and list */
 static int roundtrip(const uint8_t *cab, size_t n, const char *label, int cabx, int ranges, rt *R)
 {
@@ -469,7 +471,7 @@ static int roundtrip(const uint8_t *cab, size_t n, const char *label, int cabx, 
     vg_writer wc = ptest_writer(&R->c), wr = ptest_writer(&R->r);
     int ok = 1;
     if (P->recognise(&rd) != 1) { fprintf(stderr, "  %s: not recognised\n", label); ok = 0; }
-    if (P->list(&rd, on_member, &R->L, err, sizeof err) != VG_OK) { fprintf(stderr, "  %s: list: %s\n", label, err); return 0; }
+    if (!skip_list && P->list(&rd, on_member, &R->L, err, sizeof err) != VG_OK) { fprintf(stderr, "  %s: list: %s\n", label, err); return 0; }
     if (P->decode(&rd, &wc, &wr, err, sizeof err) != VG_OK) { fprintf(stderr, "  %s: decode: %s\n", label, err); return 0; }
     R->record = R->r.n; R->content = R->c.n;
     rec_methods(R->r.p, R->r.n, R->methods);
@@ -489,6 +491,13 @@ static int roundtrip(const uint8_t *cab, size_t n, const char *label, int cabx, 
     if (ranges && !random_ranges(&R->c, &R->r, cab, n, ranges)) ok = 0;
     if (cabx && !against_cabextract(cab, n, R, label)) ok = 0;
     R->ok = ok;
+    return ok;
+}
+static int roundtrip_nolist(const uint8_t *cab, size_t n, const char *label, rt *R)
+{
+    skip_list = 1;
+    int ok = roundtrip(cab, n, label, 0, 16, R);
+    skip_list = 0;
     return ok;
 }
 static void rt_free(rt *R) { lst_free(&R->L); free(R->c.p); free(R->r.p); memset(R, 0, sizeof *R); }
@@ -753,6 +762,46 @@ static void test_set(void)
     fuzz_cab(cb, bn, 150, "set, last cabinet (v6)");
     for (int k = 0; k < H.count; k++) free(H.pay[k]);
     free(ca); free(cb); free(code); free(small); free(small2);
+    P = P0;
+}
+
+/* Version 7: names beginning with one backslash (PackageForTheWeb's older cabinets: "\\Disk1\\data1.cab") are listed
+ * without it; content and record are version 6's byte for byte; version 6 refuses the listing; two backslashes, and a
+ * name that meets another once its backslash goes, are still refused. */
+static void test_lead(uint8_t *text, uint32_t n1)
+{
+    const vg_plugin *P0 = P;
+    tfolder fo[1] = { { T_STORED, 0, text, n1, 0, 0, 0, 0 } };
+    tfile fi[3] = { { "\\Disk1\\data1.cab", 0, 0, 1000, 0 }, { "\\setup.ini", 0, 1000, 500, 0 }, { "plain.txt", 0, 1500, 700, 0 } };
+    topts o = { 0 };
+    size_t n;
+    uint8_t *cab = make_cab(fo, 1, fi, 3, &o, &n);
+    char err[512];
+    P = vg_plugin_find("CAB", 6);
+    {
+        ptest_mem mm; vg_reader rr = ptest_reader(&mm, cab, n); lst L = { 0 };
+        CHECK(P && P->list(&rr, on_member, &L, err, sizeof err) == VG_ERR && strstr(err, "empty part"));
+        lst_free(&L);
+    }
+    rt R6, R7;
+    CHECK(P && roundtrip_nolist(cab, n, "leading backslash, version 6 (no list)", &R6));
+    P = vg_plugin_find("CAB", 7);
+    CHECK(P != NULL && P->version == 7);
+    CHECK(roundtrip(cab, n, "leading backslash, version 7", 0, 16, &R7));
+    CHECK(member_is(&R7, "Disk1/data1.cab", text, 1000) && member_is(&R7, "setup.ini", text + 1000, 500) && member_is(&R7, "plain.txt", text + 1500, 700));
+    CHECK(lst_find(&R7.L, "Disk1") && lst_find(&R7.L, "Disk1")->kind == VG_DIR && R7.L.n == 4);
+    CHECK(R6.r.n == R7.r.n && !memcmp(R6.r.p, R7.r.p, R6.r.n) && R6.c.n == R7.c.n && !memcmp(R6.c.p, R7.c.p, R6.c.n));
+    rt_free(&R6); rt_free(&R7); free(cab);
+    /* two backslashes: still an empty part; "\\a" beside "a": two files of one name; a lone backslash: empty */
+    static const char *bad[3][2] = { { "\\\\a.txt", "b.txt" }, { "\\a.txt", "a.txt" }, { "\\", "b.txt" } };
+    static const char *why[3] = { "empty part", "two files", "empty part" };
+    for (int k = 0; k < 3; k++) {
+        tfile fb[2] = { { bad[k][0], 0, 0, 10, 0 }, { bad[k][1], 0, 10, 10, 0 } };
+        cab = make_cab(fo, 1, fb, 2, &o, &n);
+        ptest_mem mm; vg_reader rr = ptest_reader(&mm, cab, n); lst L = { 0 };
+        CHECK(P->list(&rr, on_member, &L, err, sizeof err) == VG_ERR && strstr(err, why[k]));
+        lst_free(&L); free(cab);
+    }
     P = P0;
 }
 
@@ -1082,6 +1131,7 @@ int main(void)
         const char *v = getenv("CAB_VERSION");
         if (v && atoi(v) == 3) P = &vg_plugin_cab3;
         if (v && atoi(v) == 4) P = &vg_plugin_cab4;
+        if (v && atoi(v) >= 5) P = vg_plugin_find("CAB", (uint32_t)atoi(v));
     }
     real_cabinets(fuzz / 5);
 
@@ -1089,5 +1139,10 @@ int main(void)
     char cmd[4200]; snprintf(cmd, sizeof cmd, "rm -rf '%s'", tmpdir);
     if (system(cmd)) {}
     test_set();
+    {
+        uint8_t *t = malloc(4000); gen(t, 4000, 0);
+        test_lead(t, 4000);
+        free(t);
+    }
     return PTEST_DONE();
 }

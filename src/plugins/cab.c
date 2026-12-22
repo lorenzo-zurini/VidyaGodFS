@@ -59,6 +59,13 @@
  * changes: a cabinet that continues nothing decodes to version 5's content and record. In the record a KEPT folder
  * writes every block's sizes (cbUncomp may be 0), its usize is their sum, and it takes no content.
  *
+ * VERSION 7 decodes as version 6 (the same content and record: layout CAB/6, magic VGCABRC2), and lists a file whose
+ * name begins with one backslash ("\Disk1\data1.cab": the cabinets InstallShield's PackageForTheWeb stub32i appended to
+ * Contract J.A.C.K's public tools and to Adobe Acrobat Reader 4.05 and 5.1) under the name without it ("Disk1/data1.cab").
+ * The name's bytes stay in the content as they are, so nothing else changes. Versions 1-6 refuse such a name ("an empty
+ * part"), in listing; two leading backslashes are still an empty part, and a name that only loses its backslash to meet
+ * another file's is two files of one name.
+ *
  * Refused in version 1: Quantum folders, folders continued from or into another cabinet of a set (iFolder 0xFFFD..0xFFFF
  * or a CFDATA block of no uncompressed bytes), LZX folders whose CFDATA blocks are not one LZX frame each (every
  * cabinet MAKECAB or CABARC made has one frame per block), and anything that does not encode back bit for bit.
@@ -452,10 +459,11 @@ static int utf8_ok(const uint8_t *s, size_t n)
 }
 
 /* A file's name as a member path: UTF-8 when the _A_NAME_IS_UTF attribute (0x80) says so, else Windows-1252 made UTF-8;
- * '\' becomes '/'. Refused: an empty part, "." or "..", a tab, CR or LF. out has room for VG_MAX_PATH + 1. */
-static const char *cab_path(const uint8_t *raw, size_t n, int utf, char *out, size_t *on)
+ * '\' becomes '/'; with lead (version 7) one backslash the name begins with is dropped first. Refused: an empty part, "." or "..", a tab, CR or LF. out has room for VG_MAX_PATH + 1. */
+static const char *cab_path(const uint8_t *raw, size_t n, int utf, int lead, char *out, size_t *on)
 {
     size_t o = 0;
+    if (lead && n > 1 && raw[0] == '\\') { raw++; n--; }   /* (version 7) one leading backslash dropped */
     if (utf) {
         if (!utf8_ok(raw, n)) return "is flagged UTF-8 but is not";
         memcpy(out, raw, n); o = n;
@@ -496,7 +504,7 @@ static int lmem_cmp(const void *a, const void *b)
 }
 
 
-static int cab_list_q(const vg_reader *container, int quantum, vg_member_fn fn, void *user, char *err, size_t errlen)
+static int cab_list_q(const vg_reader *container, int quantum, int lead, vg_member_fn fn, void *user, char *err, size_t errlen)
 {
     cab C;
     if (cab_parse_q(container, &C, quantum, err, errlen)) { cab_free(&C); return VG_ERR; }
@@ -509,7 +517,7 @@ static int cab_list_q(const vg_reader *container, int quantum, vg_member_fn fn, 
     for (uint32_t i = 0; i < C.nfiles; i++) {
         size_t on;
         if (C.files[i].vf == UINT32_MAX) continue;   /* (version 6: continued, or in a KEPT folder) */
-        const char *why = cab_path(C.names + C.files[i].name, C.files[i].namelen, (C.files[i].attribs & 0x80) != 0, tmp, &on);
+        const char *why = cab_path(C.names + C.files[i].name, C.files[i].namelen, (C.files[i].attribs & 0x80) != 0, lead, tmp, &on);
         if (why) { fail(err, errlen, "file %u's name %s", i, why); goto out; }
         pat[i] = P.n;
         buf_put(&P, tmp, on + 1);
@@ -568,9 +576,10 @@ out:
     return rc;
 }
 
-static int cab_list(const vg_reader *c, vg_member_fn fn, void *user, char *err, size_t errlen) { return cab_list_q(c, 0, fn, user, err, errlen); }
-static int cab_list5(const vg_reader *c, vg_member_fn fn, void *user, char *err, size_t errlen) { return cab_list_q(c, 1, fn, user, err, errlen); }
-static int cab_list6(const vg_reader *c, vg_member_fn fn, void *user, char *err, size_t errlen) { return cab_list_q(c, 2, fn, user, err, errlen); }
+static int cab_list(const vg_reader *c, vg_member_fn fn, void *user, char *err, size_t errlen) { return cab_list_q(c, 0, 0, fn, user, err, errlen); }
+static int cab_list5(const vg_reader *c, vg_member_fn fn, void *user, char *err, size_t errlen) { return cab_list_q(c, 1, 0, fn, user, err, errlen); }
+static int cab_list6(const vg_reader *c, vg_member_fn fn, void *user, char *err, size_t errlen) { return cab_list_q(c, 2, 0, fn, user, err, errlen); }
+static int cab_list7(const vg_reader *c, vg_member_fn fn, void *user, char *err, size_t errlen) { return cab_list_q(c, 2, 1, fn, user, err, errlen); }
 
 /* ------------------------------------------------------------------------------------------------------------------ */
 /* checksums                                                                                                            */
@@ -2174,5 +2183,13 @@ const vg_plugin vg_plugin_cab6 = {
     "Microsoft Cabinet (MSCF): as version 5, and cabinets of a set whose folders continue from or into another cabinet "
     "(Internet Explorer 4's): what this cabinet holds alone decoded, a folder begun in the cabinet before kept as its payloads",
     cab_recognise, cab_list6, cab_decode6, cab_encoded_size, cab_encoder_open, cab_encode, enc_close,
+    0, NULL, NULL, NULL, NULL   /* no side inputs */
+};
+
+const vg_plugin vg_plugin_cab7 = {
+    VG_PLUGIN_ABI, "CAB", 7,
+    "Microsoft Cabinet (MSCF): as version 6, and a file name beginning with one backslash (InstallShield PackageForTheWeb's "
+    "older cabinets: Contract J.A.C.K, Adobe Acrobat Reader 4.05 and 5.1) listed without it; content and record as version 6's",
+    cab_recognise, cab_list7, cab_decode6, cab_encoded_size, cab_encoder_open, cab_encode, enc_close,
     0, NULL, NULL, NULL, NULL   /* no side inputs */
 };
