@@ -129,6 +129,16 @@ static void case_v1997(void)
     size_t m7 = lzo999_build(w, d, 50000, NULL, 0, b, 80000);
     CHECK(m9 != m7 || memcmp(s, b, m9) != 0);
     CHECK(lzo999_variant(w, LZO999_1Y, LZO999_V9) == -1 && lzo999_variant(w, 7, LZO999_V1997) == -1);
+    /* LZO1Y's far M1: a 3-byte match 1,500 back after a literal run (random bytes around it) */
+    {
+        pc_data(0, d, 3000);
+        memcpy(d + 1600, d + 100, 3);
+        CHECK(lzo999_variant(w, LZO999_1Y, LZO999_V1997) == 0);
+        size_t m = lzo999_build(w, d, 3000, NULL, 0, s, 80000), on = 0, used = 0;
+        uint64_t made = 0;
+        char err[200];
+        CHECK(m < 3000 && lzt_lzo1y_split(s, m, o, 0, 3100, ops, &on, &made, &used, err, sizeof err) == 0 && made == 3000 && !memcmp(o, d, 3000));
+    }
     /* known answers: V1997's own streams, both codes (recorded once they made I76.ZFS's files with 0.2 and 0.55% of
      * corrections) */
     {
