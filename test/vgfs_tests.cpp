@@ -15418,7 +15418,7 @@ TEST(arc_installers5_through_the_host) {
     std::vector<uint8_t> F = AiPe(700);
     std::vector<uint8_t> Next(40), Sh(20), Z7 = { '7', 'z', 0xBC, 0xAF, 0x27, 0x1C, 0, 4 };
     for (int I = 0; I < 40; ++I) Next[size_t(I)] = uint8_t(I * 5 + 3);
-    for (int I = 0; I < 8; ++I) { Sh[size_t(I)] = uint8_t(200 >> (8 * I)); Sh[8 + size_t(I)] = uint8_t(40 >> (8 * I)); }
+    for (int I = 0; I < 8; ++I) { Sh[size_t(I)] = uint8_t(uint64_t(200) >> (8 * I)); Sh[8 + size_t(I)] = uint8_t(uint64_t(40) >> (8 * I)); }
     const uint32_t Nc = uint32_t(crc32(0, Next.data(), 40));
     for (int I = 0; I < 4; ++I) Sh[16 + size_t(I)] = uint8_t(Nc >> (8 * I));
     AiU32(Z7, uint32_t(crc32(0, Sh.data(), 20)));
