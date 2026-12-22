@@ -147,6 +147,32 @@ static void case_t17dir(void)
     free(s.p);
 }
 
+/* a reader that fails the test when a plugin reads past the file (the host's readers refuse such reads; ptest's would
+ * read past the buffer) */
+typedef struct { const unsigned char *p; uint64_t n; int past; } strictmem;
+static int strict_read(void *ctx, uint64_t at, void *buf, size_t n)
+{
+    strictmem *m = ctx;
+    if (at > m->n || n > m->n - at) { m->past = 1; return VG_ERR; }
+    memcpy(buf, m->p + at, n);
+    return VG_OK;
+}
+
+/* refused, and no read past the file on the way */
+static int refused_strictly(ptest_buf *a)
+{
+    strictmem m = { a->p, a->n, 0 };
+    vg_reader r = { &m, a->n, strict_read };
+    listing l;
+    memset(&l, 0, sizeof l);
+    l.order_ok = l.parents_ok = 1;
+    char err[256];
+    int no = !P->recognise(&r) && P->list(&r, collect, &l, err, sizeof err) == VG_ERR;
+    free_listing(&l);
+    CHECK(!m.past);
+    return no && !m.past;
+}
+
 /* ---- ELFGFX 2 ---- */
 
 static void gfx_field(ptest_buf *a, const char *s)
@@ -230,7 +256,14 @@ static void case_elfgfx2(void)
         b.p[768 + 100] = 'x';        /* the alpha size field */
         CHECK(refused(&b));
         b.p[768 + 100] = '9'; b.p[768 + 101] = '9'; b.p[768 + 102] = '9'; b.p[768 + 103] = '9';
-        CHECK(refused(&b));
+        CHECK(refused_strictly(&b));
+        free(b.p);
+    }
+    /* the end marker alone: no record, refused */
+    {
+        ptest_buf b = { 0 };
+        gfx_end(&b);
+        CHECK(refused_strictly(&b));
         free(b.p);
     }
     /* only bare records: a file with no members */

@@ -1504,10 +1504,10 @@ static int twt_walk(const vg_reader *c, ents *l)
     for (uint64_t i = 0; i < n && ok; ++i) {
         const unsigned char *e = t + 56 * i, *z = memchr(e + 4, 0, 52);
         const uint64_t sz = le32(e);
-        if (!z || z == e + 4 || sz > size - pos || ents_add(l, e + 4, (size_t)(z - (e + 4)), pos, sz)) { ok = 0; break; }
-        pos += sz;
+        if (!z || z == e + 4 || ents_add(l, e + 4, (size_t)(z - (e + 4)), pos, sz)) { ok = 0; break; }
+        pos += sz;                                        /* (64-bit: never wraps) */
         if (i + 1 < n) pos = (pos + 3) & ~(uint64_t)3;   /* each file after another on a 4-byte boundary */
-        if (pos > size) ok = 0;
+        if (pos > size) ok = 0;                           /* a file past the end */
     }
     free(t);
     return ok && (pos == size || ((pos + 3) & ~(uint64_t)3) == size);   /* the last one padded or not */
