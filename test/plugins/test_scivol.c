@@ -213,6 +213,16 @@ static void case_refusals(void)
     ptest_mem m;
     vg_reader rd = ptest_reader(&m, v.p, v.n - 1);
     CHECK(!P->recognise(&rd));   /* the walk does not end at the end */
+    rd = ptest_reader(&m, v.p, v.n);
+    CHECK(!P->recognise(&rd));   /* one resource: too little to tell a volume */
+    {   /* MechWarrior 4's 10-byte "{handle}" record: one stored SCI0 resource of 2 bytes, not recognised; two such are */
+        static const unsigned char h[20] = { 0x0c, 0, 6, 0, 2, 0, 0, 0, 0, 0, 0x0d, 0, 6, 0, 2, 0, 0, 0, 1, 0 };
+        ptest_mem m2;
+        vg_reader r2 = ptest_reader(&m2, h, 10);
+        CHECK(!P->recognise(&r2));
+        r2 = ptest_reader(&m2, h, 20);
+        CHECK(P->recognise(&r2));
+    }
     {   /* SCI1 headers, one type byte without its top bit: no header kind walks it */
         vres q[] = { { 0, 3, 0, TEXT, 40, 0, { 0 } }, { 1, 4, 0, TEXT + 40, 40, 0, { 0 } } };
         ptest_buf v1 = volume(q, 2, 1);
@@ -223,9 +233,17 @@ static void case_refusals(void)
         CHECK(!P->recognise(&r1));
         free(v1.p);
     }
-    v.p[6] = 9;                  /* a method no SCI0 volume has */
-    rd = ptest_reader(&m, v.p, v.n);
-    CHECK(!P->recognise(&rd));
+    {   /* two resources, the first with a method no SCI0 volume has */
+        vres r2[2] = { r[0], r[0] };
+        r2[1].claim = 0;
+        ptest_buf v2 = volume(r2, 2, 0);
+        ptest_mem m2;
+        vg_reader rd2 = ptest_reader(&m2, v2.p, v2.n);
+        CHECK(P->recognise(&rd2));
+        v2.p[6] = 9;
+        CHECK(!P->recognise(&rd2));
+        free(v2.p);
+    }
     free(v.p);
     free(r[0].s.p);
 }

@@ -9,7 +9,8 @@
  *   SCI1 header (9 bytes): the type | 0x80 (a byte), the number, the stored size + 4, the decoded size, the method:
  *     0 stored, 1 Huffman, 2 LZW1, 3 LZW1 of a view, 4 LZW1 of a picture.
  * A volume is SCI0's or SCI1's when every header of that kind walks it to its very end (SCI1's: every type byte with
- * its top bit set) and one resource at least has stored bytes; SCI1's is tried first.
+ * its top bit set) and one resource at least has stored bytes; SCI1's is tried first. Recognised: such a walk of two
+ * resources at least.
  * The LZW1 of a view or a picture decodes to the resource in its stored layout: the interpreter then reorders it into
  * the size the header states. The member is that stored layout as LZW1 makes it (its own size).
  *
@@ -206,7 +207,16 @@ static const sr_plugin SP = { "scivol", { 'V', 'G', 'S', 'C', 'I', 'V', '0', '1'
 
 /* ---- the calls ------------------------------------------------------------------------------------------------------- */
 
-static int scivol_recognise(const vg_reader *c) { return c->size >= 8 && (walk(c, 1, NULL) || walk(c, 0, NULL)); }
+/* recognised: a walk of either kind, of two resources at least (every real volume holds dozens: 66 to 342 in the 20
+ * met; a lone resource is too little to tell a volume, e.g. MechWarrior 4's 10-byte "{handle}" records walk as one) */
+static int many(const vg_reader *c, int sci1)
+{
+    svol v;
+    if (!walk(c, sci1, &v)) return 0;
+    free(v.r);
+    return v.n >= 2;
+}
+static int scivol_recognise(const vg_reader *c) { return c->size >= 8 && (many(c, 1) || many(c, 0)); }
 
 /* a resource's decoded size as the content holds it (LZW1 of a view or picture: its stored layout, decoded) */
 static int decoded(gstate *g, const svol *v, const sres *x, const unsigned char *src, unsigned char *dec, size_t *dn, scilzw_info *inf)

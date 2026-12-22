@@ -14878,3 +14878,51 @@ TEST(arc_gamekeys_b_through_the_host) {
         CHECK(X.Ok && M && M->size == 12 && std::memcmp(X.C.data(), "ABCDABCDABCD", 12) == 0);
     }
 }
+
+// ---- arc-classic-c: EATPK 3 (EA's own encoders), SCIVOL's recognise ----------------------------------------------------
+#include "eacodec.h"
+
+TEST(arc_classic_c_eatpk3_scivol_through_the_host) {
+    {   // a texture pack of a HUFF block and a JDLZ block, both made by EA's own encoders: decoded, made again, the record
+        // the bytes outside the blocks and a mode byte or two a block
+        std::vector<uint8_t> A(30000);
+        for (size_t I = 0; I < A.size(); ++I) A[I] = uint8_t(I % 500 < 200 ? 0x20 : "carbon hood decal "[(I * 5 + I / 77) % 18]);
+        std::vector<uint8_t> S(70000);
+        const long Hn = eahuff_ea(A.data(), A.size(), S.data(), S.size());
+        CHECK(Hn > 0);
+        std::vector<uint8_t> H; AcStr(H, "HUFF"); H.insert(H.end(), { 1, 0x10, 0, 0 }); AcLe(H, A.size(), 4); AcLe(H, uint64_t(Hn), 4);
+        H.insert(H.end(), S.begin(), S.begin() + (Hn > 0 ? Hn : 0));
+        const long Jn = eajdlz_ea(A.data(), A.size(), 0x99, S.data(), S.size());
+        CHECK(Jn > 0);
+        std::vector<uint8_t> J(S.begin(), S.begin() + (Jn > 0 ? Jn : 0));
+        std::vector<uint8_t> F;
+        AcLe(F, 0xB3300000u, 4); AcLe(F, 0, 4);
+        AcLe(F, 0xB3310000u, 4); AcLe(F, 8 + 124 + 8 + 48, 4);
+        AcLe(F, 0x33310001u, 4); AcLe(F, 124, 4); AcLe(F, 5, 4); AcStr(F, "VINYLS"); for (int I = 6; I < 120; ++I) F.push_back(0);
+        AcLe(F, 0x33310003u, 4); AcLe(F, 48, 4);
+        const size_t Tab = F.size();
+        AcLe(F, 0, 48);
+        AcLe(F, 0xB3320000u, 4); AcLe(F, 8 + H.size() + J.size(), 4); AcLe(F, 0x33320002u, 4); AcLe(F, H.size() + J.size(), 4);
+        const size_t B0 = F.size();
+        F.insert(F.end(), H.begin(), H.end());
+        const size_t B1 = F.size();
+        F.insert(F.end(), J.begin(), J.end());
+        auto P32 = [&](size_t At, uint32_t V) { for (int I = 0; I < 4; ++I) F[At + size_t(I)] = uint8_t(V >> (8 * I)); };
+        P32(4, uint32_t(F.size() - 8));
+        P32(Tab, 0xAAAA0001u); P32(Tab + 4, uint32_t(B0)); P32(Tab + 8, uint32_t(H.size())); P32(Tab + 12, uint32_t(A.size()));
+        P32(Tab + 24, 0xAAAA0002u); P32(Tab + 28, uint32_t(B1)); P32(Tab + 32, uint32_t(J.size())); P32(Tab + 36, uint32_t(A.size()));
+        NxCoded X = NxRound("EATPK", 3, F);
+        CHECK(X.Ok && AcAt(X.Ms, "VINYLS/aaaa0001", X.C, A) && AcAt(X.Ms, "VINYLS/aaaa0002", X.C, A));
+        CHECK(X.R.size() < B0 + 200);
+    }
+    {   // SCIVOL: MechWarrior 4's 10-byte "{handle}" record is no volume; two such resources are
+        const std::vector<uint8_t> One = { 0x0c, 0, 6, 0, 2, 0, 0, 0, 0, 0 };
+        std::vector<uint8_t> Two = One; Two.insert(Two.end(), { 0x0d, 0, 6, 0, 2, 0, 0, 0, 1, 0 });
+        const vg_plugin *P = plugins::Find("SCIVOL", 1);
+        CHECK(P != nullptr);
+        if (P) {
+            vg_reader R1 = PcReader(One), R2 = PcReader(Two);
+            CHECK(!P->recognise(&R1) && P->recognise(&R2));
+        }
+    }
+}

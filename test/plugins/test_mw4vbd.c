@@ -65,6 +65,35 @@ static void codec_known(void)
     for (size_t i = 0; i < n; ++i) { h ^= z[i]; h *= 16777619u; }
     CHECK(n == 25966 && h == 0x9215443au);
     CHECK(mw4lzw_decode(z, n, b, 30000, &used) == 0 && used == n && memcmp(b, t, 30000) == 0);
+    /* every length up to 2,600 bytes of noise: some end just as the decoder's width grows (the end code then one bit
+     * narrower, as in swamp01 and 0403); the stream's end found where the encoder put it, always */
+    int ends = 0, all = 1;
+    for (size_t L = 1; L <= 2600; ++L) {
+        const size_t m = mw4lzw_encode(t, L, z, 60000);
+        used = 0;
+        if (mw4lzw_decode(z, m, b, L, &used) != 0 || used != m || memcmp(b, t, L) != 0) all = 0;
+        z[m] = 0xFF; z[m + 1] = 0xFF;   /* (bytes after the stream, as the tool's flush leaves) */
+        if (mw4lzw_decode(z, m + 2, b, L, &used) != 0 || used != m) all = 0; else ++ends;
+    }
+    CHECK(all && ends == 2600);
+    {   /* a stream made by hand: 8 clears, 255 byte codes (the decoder's next entry reaches 512 with the last: its width
+         * grows to 10), the end code at the encoder's 9 bits ending exactly on a byte edge (297 bytes), then bytes whose
+         * lowest bit is set (read one bit wider, the end code would not be 257) */
+        unsigned char hs[310];
+        memset(hs, 0, sizeof hs);
+        uint64_t bp = 0;
+        for (int i = 0; i < 8 + 255 + 1; ++i) {
+            const unsigned c = i < 8 ? 256u : i < 263 ? (unsigned)(i * 37) & 255u : 257u;
+            for (unsigned k = 0; k < 9; ++k, ++bp) if (c >> k & 1) hs[bp >> 3] |= (unsigned char)(1u << (bp & 7));
+        }
+        CHECK(bp == 297 * 8);
+        hs[297] = hs[298] = hs[299] = 0x01;
+        used = 0;
+        unsigned char hd[255];
+        int okd = mw4lzw_decode(hs, 300, hd, 255, &used) == 0 && used == 297;
+        for (int i = 0; i < 255 && okd; ++i) okd = hd[i] == (unsigned char)((i + 8) * 37);
+        CHECK(okd);
+    }
     free(t); free(z); free(b);
 }
 

@@ -324,6 +324,9 @@ extern const vg_plugin vg_plugin_re3sld;
 extern const vg_plugin vg_plugin_upkg4;
 extern const vg_plugin vg_plugin_uechunk5;
 /* (end arc-oodle-d) */
+/* arc-classic-c */
+extern const vg_plugin vg_plugin_eatpk3;
+/* (end arc-classic-c) */
 /* (end archives-1221) */
 const vg_plugin *const vg_plugins[] = {
     &vg_plugin_afs,
@@ -641,6 +644,9 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_upkg4,
     &vg_plugin_uechunk5,
     /* (end arc-oodle-d) */
+    /* arc-classic-c */
+    &vg_plugin_eatpk3,
+    /* (end arc-classic-c) */
     /* (end archives-1221) */
     NULL
 };
