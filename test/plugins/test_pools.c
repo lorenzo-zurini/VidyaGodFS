@@ -4,14 +4,14 @@
  * 64-bit) whose objects end StreamingInfos naming the .resS: every range listed once (a range named twice once), in
  * offset order. Refused: a side that is no serialized file, two .resS paths, a range past the .resS's end, two ranges
  * overlapping, no range. Never recognised (paired by name). Random damage to the side never crashes it.
- * Extra arguments: "<PLUGIN> <pool> <index> ..." real pairs, each must list; the members and the bytes covered are
+ * Extra arguments: "<PLUGIN>[:<version>] <pool> <index> ..." real pairs, each must list; the members and the bytes covered are
  * printed. */
 #include "ptest.h"
 
 #include <fcntl.h>
 #include <unistd.h>
 
-extern const vg_plugin vg_plugin_unityress, vg_plugin_jawave, vg_plugin_musyxsamp;
+extern const vg_plugin vg_plugin_unityress, vg_plugin_jawave, vg_plugin_jawave2, vg_plugin_musyxsamp;
 
 static void w32(unsigned char *p, uint32_t v) { p[0] = (unsigned char)v; p[1] = (unsigned char)(v >> 8); p[2] = (unsigned char)(v >> 16); p[3] = (unsigned char)(v >> 24); }
 static void wbe(unsigned char *p, uint32_t v) { p[0] = (unsigned char)(v >> 24); p[1] = (unsigned char)(v >> 16); p[2] = (unsigned char)(v >> 8); p[3] = (unsigned char)v; }
@@ -157,6 +157,68 @@ static void t_jawave(void)
     fprintf(stderr, "  JAWAVE random damage: %d listed, %d refused (no crash)\n", ok, bad);
 }
 
+/* an "NSND" side as the Nebula port's: a bank of one archive (waves of 100 and 60 bytes at 0 and 100) and a bank of
+ * three archives (2 waves of 50, 1 of 300, 1 of 40), the paths after each */
+static size_t nwbk(unsigned char *p, int one, uint32_t a, uint32_t n)
+{
+    memset(p, 0, 40);
+    memcpy(p, "NWBK", 4); w32(p + 4, 1); w32(p + 8, 9); w32(p + 12, one ? 1 : 3); w32(p + 16, one ? 2 : 4);
+    w32(p + 24, one ? 0x20 : 0x58);
+    size_t q = 40;
+    static const uint32_t c3[3] = { 2, 1, 1 };
+    if (one) { w32(p + q, 2); w32(p + q + 4, 0); q += 8; }
+    else {
+        uint32_t first = 0;
+        for (int i = 0; i < 3; ++i) { first += c3[i]; w32(p + q, c3[i]); w32(p + q + 4, 0x1d); if (i < 2) { w32(p + q + 8, first); q += 12; } else q += 8; }
+    }
+    const uint32_t at1[2] = { 0, 100 }, n1[2] = { 100, 60 }, at3[4] = { 0, 50, 0, 0 }, n3[4] = { 50, 50, 300, 40 };
+    const int W = one ? 2 : 4;
+    for (int i = 0; i < W; ++i) {
+        unsigned char *r = p + q + 36 * i;
+        memset(r, 0, 36); w32(r, 0x3c00); w32(r + 4, 0x46ac4400);
+        w32(r + 8, one ? at1[i] : at3[i]); w32(r + 12, one ? n1[i] : n3[i]); w32(r + 32, (uint32_t)i + 1);
+    }
+    if (one && n) w32(p + q + 36 + 12, n);
+    (void)a;
+    q += 36 * W;
+    memcpy(p + q, "/AudioRes/Waves/x_0.aw", 23); q += 24;
+    return q;
+}
+
+static void t_jawave2(void)
+{
+    const vg_plugin *P = &vg_plugin_jawave2, *P1 = &vg_plugin_jawave;
+    lst L;
+    char err[256];
+    memcpy(SA, "NSND\1\0\0\0", 8);
+    size_t n = 64;
+    n += nwbk(SA + n, 1, 0, 0);
+    n += nwbk(SA + n, 0, 0, 0);
+    CHECK(list2(P, RS, 160, SA, n, &L, err) == VG_OK && L.n == 2 && L.m[1].at == 100 && L.m[1].size == 60 && !strcmp(L.m[0].path, "0000.pcm16"));
+    CHECK(list2(P, RS, 100, SA, n, &L, err) == VG_OK && L.n == 2 && L.m[1].at == 50);         /* (the 3-archive bank's first) */
+    CHECK(list2(P, RS, 300, SA, n, &L, err) == VG_OK && L.n == 1 && L.m[0].size == 300);      /* (its second) */
+    CHECK(list2(P, RS, 50, SA, n, &L, err) == VG_OK && L.n == 1 && L.m[0].size == 40);        /* (its third, padded) */
+    CHECK(list2(P, RS, 200, SA, n, &L, err) == VG_ERR && strstr(err, "no wave group"));
+    CHECK(list2(P1, RS, 160, SA, n, &L, err) == VG_ERR && strstr(err, "no wave system"));     /* (version 1 reads no NWBK) */
+    /* version 2 still reads version 1's wave systems */
+    size_t m = wsys(SA, 200);
+    CHECK(list2(P, RS, 320, SA, m, &L, err) == VG_OK && L.n == 2);
+    /* two fitting archives with different waves */
+    memcpy(SA, "NSND\1\0\0\0", 8);
+    n = 64; n += nwbk(SA + n, 1, 0, 0); n += nwbk(SA + n, 1, 0, 61);    /* (the second's second wave 61 bytes: 161) */
+    CHECK(list2(P, RS, 170, SA, n, &L, err) == VG_ERR && strstr(err, "two wave groups"));
+    uint64_t s = 0x9E3779B97F4A7C15ull;
+    memcpy(SA, "NSND\1\0\0\0", 8);
+    n = 64; n += nwbk(SA + n, 1, 0, 0); n += nwbk(SA + n, 0, 0, 0);
+    int ok = 0, bad = 0;
+    for (int it = 0; it < 3000; ++it) {
+        memcpy(X, SA, n);
+        for (int j = 0; j < 1 + it % 4; ++j) { s ^= s << 13; s ^= s >> 7; s ^= s << 17; X[(s >> 8) % n] ^= (unsigned char)(1u << (s % 8)); }
+        if (list2(P, RS, 160, X, n, &L, err) == VG_OK) ok++; else bad++;
+    }
+    fprintf(stderr, "  JAWAVE 2 random damage: %d listed, %d refused (no crash)\n", ok, bad);
+}
+
 /* a sample directory of three sounds (ids 0x107, 2, 0xFF09: 100, 14 and 1 samples, at 0, 64 and 96) and its end */
 static size_t sdir(unsigned char *p, int fmt9)
 {
@@ -217,7 +279,12 @@ static int on_count(void *u, const vg_member *m)
 int main(int argc, char **argv)
 {
     if (argc > 3) {
-        const vg_plugin *P = vg_plugin_find(argv[1], 1);
+        char nm[32];
+        snprintf(nm, sizeof nm, "%s", argv[1]);
+        char *colon = strchr(nm, ':');                 /* ("JAWAVE:2": a version) */
+        unsigned ver = 1;
+        if (colon) { *colon = 0; ver = (unsigned)atoi(colon + 1); }
+        const vg_plugin *P = vg_plugin_find(nm, ver);
         CHECK(P != NULL);
         for (int i = 2; P && i + 1 < argc; i += 2) {
             fctx a = { open(argv[i], O_RDONLY) }, b = { open(argv[i + 1], O_RDONLY) };
@@ -236,6 +303,7 @@ int main(int argc, char **argv)
     }
     t_unityress();
     t_jawave();
+    t_jawave2();
     t_musyxsamp();
     return PTEST_DONE();
 }

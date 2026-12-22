@@ -231,20 +231,73 @@ static int ja_try(const vg_reader *a, uint64_t w, uint64_t csize, spans *v, int 
     return found;
 }
 
-static int ja_list(const vg_reader *c, const vg_reader *sides, vg_member_fn fn, void *user, char *err, size_t errlen)
+/* (version 2) the NWBK group at k (Super Mario Galaxy's Nebula port, AudioRes/SMR.szs, "NSND"): each archive of it whose
+ * waves fit the container, as spans; 1 found */
+#define NW_ARCH 64u
+static uint32_t le32x(const unsigned char *p) { return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24; }
+static int nw_try(const vg_reader *a, uint64_t k, uint64_t csize, spans *v, int *found, int *ambiguous)
+{
+    unsigned char h[24], t[12 * NW_ARCH];
+    if (!rd(a, k, h, 24)) return 0;
+    const uint32_t narch = le32x(h + 12), total = le32x(h + 16);
+    if (le32x(h + 4) != 1 || narch < 1 || narch > NW_ARCH || total > JA_WAVES) return 0;
+    /* the archives' table from k + 40: (count, a word, the next archive's first wave) for each but the last, (count, a
+     * word) for the last; then the waves, 36 bytes each: a word, the rate, the offset, the size, five words */
+    const size_t tn = 12 * (narch - 1) + 8;
+    if (!rd(a, k + 40, t, tn)) return 0;
+    uint64_t rec = k + 40 + tn, first = 0;
+    for (uint32_t ai = 0; ai < narch; ++ai) {
+        const uint32_t cnt = le32x(t + 12 * ai);
+        if (cnt > total - first) return 0;
+        spans x = { 0 };
+        uint64_t end = 0;
+        int ok = cnt > 0;
+        for (uint32_t i = 0; i < cnt && ok; ++i) {
+            unsigned char r[16];
+            if (!rd(a, rec + 36ull * (first + i), r, 16)) { ok = 0; break; }
+            const uint64_t at = le32x(r + 8), n = le32x(r + 12);
+            if (at > csize || n > csize - at) { ok = 0; break; }
+            char nm[32];
+            snprintf(nm, sizeof nm, "%04u.pcm16", (unsigned)i);
+            if (n && spans_add(&x, at, n, nm)) { ok = 0; break; }
+            if (at + n > end) end = at + n;
+        }
+        first += cnt;
+        if (ok && x.n && csize - end < 32) {
+            if (!*found) { *v = x; *found = 1; continue; }
+            int same = x.n == v->n;
+            for (size_t i = 0; same && i < x.n; ++i) same = x.s[i].at == v->s[i].at && x.s[i].n == v->s[i].n;
+            if (!same) *ambiguous = 1;
+        }
+        free(x.s);
+    }
+    return 1;
+}
+
+static int ja_list_v(const vg_reader *c, const vg_reader *sides, vg_member_fn fn, void *user, char *err, size_t errlen, int v2)
 {
     const vg_reader *a = &sides[0];
     unsigned char *buf = malloc(RESS_CHUNK);
     spans v = { 0 };
     int rc = VG_ERR, found = 0, ambiguous = 0, systems = 0;
     if (!buf) { seterr(err, errlen, "jawave: out of memory"); return VG_ERR; }
-    for (uint64_t from = 0; from + 4 <= a->size && !found;) {
+    for (uint64_t from = 0; from + 4 <= a->size && (v2 || !found);) {
         size_t n = a->size - from < RESS_CHUNK ? (size_t)(a->size - from) : RESS_CHUNK;
         if (!rd(a, from, buf, n)) break;
-        for (size_t i = 0; i + 4 <= n && !found; ++i) {
-            const unsigned char *f = memchr(buf + i, 'W', n - 3 - i);
+        for (size_t i = 0; i + 4 <= n && (v2 || !found); ++i) {
+            const unsigned char *f = v2 ? NULL : memchr(buf + i, 'W', n - 3 - i);
+            if (v2) {
+                /* (version 2: a WSYS or an NWBK, and every NWBK group is looked at: a second fit must be the same) */
+                const unsigned char *w = memchr(buf + i, 'W', n - 3 - i), *nb = memchr(buf + i, 'N', n - 3 - i);
+                f = !w ? nb : !nb ? w : w < nb ? w : nb;
+                if (found && f && !memcmp(f, "WSYS", 4)) { i = (size_t)(f - buf); continue; }
+            }
             if (!f) break;
             i = (size_t)(f - buf);
+            if (v2 && !memcmp(f, "NWBK", 4)) {
+                if (nw_try(a, from + i, c->size, &v, &found, &ambiguous)) systems++;
+                continue;
+            }
             if (memcmp(f, "WSYS", 4)) continue;
             systems++;
             spans t = { 0 };
@@ -255,7 +308,7 @@ static int ja_list(const vg_reader *c, const vg_reader *sides, vg_member_fn fn, 
         from += n - 3;
     }
     free(buf);
-    if (!systems) seterr(err, errlen, "jawave: side 1 holds no wave system (\"WSYS\")");
+    if (!systems) seterr(err, errlen, "jawave: side 1 holds no wave system (\"WSYS\"%s)", v2 ? " or \"NWBK\" group" : "");
     else if (!found) seterr(err, errlen, "jawave: no wave group of the side's wave systems fits this archive (%llu bytes)", (unsigned long long)c->size);
     else if (ambiguous) seterr(err, errlen, "jawave: two wave groups with different waves fit this archive");
     else rc = spans_emit(&v, "jawave", fn, user, err, errlen);
@@ -263,11 +316,23 @@ static int ja_list(const vg_reader *c, const vg_reader *sides, vg_member_fn fn, 
     return rc;
 }
 
+static int ja_list(const vg_reader *c, const vg_reader *sides, vg_member_fn fn, void *user, char *err, size_t errlen)
+{ return ja_list_v(c, sides, fn, user, err, errlen, 0); }
+static int ja_list2(const vg_reader *c, const vg_reader *sides, vg_member_fn fn, void *user, char *err, size_t errlen)
+{ return ja_list_v(c, sides, fn, user, err, errlen, 1); }
+
 const vg_plugin vg_plugin_jawave = {
     VG_PLUGIN_ABI, "JAWAVE", 1,
     "Nintendo JAudio wave archive (.aw; side 1: the file holding its wave system, a .baa, .aaf or .wsys): every wave's sample data",
     never, NULL, NULL, NULL, NULL, NULL, NULL,
     1, ja_list, NULL, NULL, NULL
+};
+
+const vg_plugin vg_plugin_jawave2 = {
+    VG_PLUGIN_ABI, "JAWAVE", 2,
+    "Nintendo JAudio wave archive (.aw), as version 1, or the Nebula port's (side 1: AudioRes/SMR.szs, \"NSND\" with NWBK groups): every wave's data",
+    never, NULL, NULL, NULL, NULL, NULL, NULL,
+    1, ja_list2, NULL, NULL, NULL
 };
 
 /* ---- MUSYXSAMP ------------------------------------------------------------------------------------------------------ */
