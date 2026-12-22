@@ -14425,3 +14425,91 @@ TEST(arc_installers2_through_the_host) {
         CHECK(R && R->size == 64 && X.C[R->extents[0].at] == 0x20);
     }
 }
+
+// ==========================================================================
+// The arc-installers2-b plugins through the host (their own tests: test_neolite.c's case_v2, test_d64.c, test_vise.c,
+// test_isioux.c, test_wise.c, test_peappend.c's case_rcprog): a NeoLite 2 program (stored stub blocks, a stored Deflate64
+// section), a VISE installer, an I-Sioux game and a Wise installer with zero padding are decoded through the host and
+// made again bit for bit by CodedSource.
+// ==========================================================================
+TEST(arc_installers2b_through_the_host) {
+    std::string Text;
+    for (int I = 0; Text.size() < 9000; ++I) Text += "Installing file " + std::to_string(I % 53) + " of the setup\n";
+    const std::vector<uint8_t> T(Text.begin(), Text.end());
+    auto P16 = [](std::vector<uint8_t> &B, uint32_t V) { B.push_back(uint8_t(V)); B.push_back(uint8_t(V >> 8)); };
+    // ---- NEOLITE 2
+    {
+        std::vector<uint8_t> F(0x400, 0);
+        auto Put32 = [&](size_t At, uint32_t V) { for (int I = 0; I < 4; ++I) F[At + size_t(I)] = uint8_t(V >> (8 * I)); };
+        F[0] = 'M'; F[1] = 'Z'; Put32(60, 64); F[64] = 'P'; F[65] = 'E'; F[68] = 0x4c; F[69] = 1; F[70] = 2; F[84] = 224; F[88] = 0x0b; F[89] = 1;
+        Put32(88 + 92, 16);
+        std::memcpy(F.data() + 312, ".text", 5); Put32(312 + 8, 0x10000); Put32(312 + 12, 0x1000); Put32(312 + 16, 0x10000); Put32(312 + 20, 0);
+        std::memcpy(F.data() + 352, ".neolit", 7); Put32(352 + 8, 0x1000); Put32(352 + 12, 0x11000); Put32(352 + 16, 0x200); Put32(352 + 20, 0x400);
+        for (int K = 0; K < 0x200; ++K) F.push_back(uint8_t(K * 3));
+        AiU32(F, 0x04181996u); AiU32(F, 0); AiU32(F, 0x1970); AiU32(F, 100); AiU32(F, 0x3000); AiU32(F, 50); AiU32(F, 0); AiU32(F, 1);
+        F.resize(0x600 + 0x54, 0);
+        AiU32(F, 0); AiU32(F, 0x60000020); AiU32(F, 2000); AiU32(F, 2000 + 5);
+        P16(F, 99); F.insert(F.end(), T.begin(), T.begin() + 100);
+        P16(F, 49); F.insert(F.end(), T.begin() + 200, T.begin() + 250);
+        F.push_back(1); P16(F, 2000); P16(F, uint32_t(~2000u & 0xffff)); F.insert(F.end(), T.begin() + 300, T.begin() + 2300);
+        F.push_back(0xee); F.push_back(0x11);
+        NxCoded X = NxRound("NEOLITE", 2, F);
+        const plugins::Member *M = NxFind(X.Ms, "section0.text"), *B = NxFind(X.Ms, "stub.stage2.1.bin");
+        CHECK(X.Ok && M && M->size == 2000 && std::memcmp(X.C.data() + M->extents[0].at, T.data() + 300, 2000) == 0);
+        CHECK(B && B->size == 50);
+    }
+    // ---- VISE: one file, raw deflate with its bytes swapped in pairs
+    {
+        std::vector<uint8_t> F = AiPe(700);
+        const size_t E = F.size();
+        for (char C : std::string("ESIV")) F.push_back(uint8_t(C));
+        AiU32(F, 0x3a07bc24); AiU32(F, 1); AiU32(F, 0);
+        for (int K = 0; K < 30; ++K) F.push_back(uint8_t(K * 7 + 1));
+        P16(F, 9); P16(F, 1);
+        const std::string Nm = "English.vlg";
+        F.push_back(uint8_t(Nm.size())); F.insert(F.end(), Nm.begin(), Nm.end());
+        auto Z = AiZlib(T, 1);
+        if (Z.size() & 1) Z.push_back(0);
+        for (size_t K = 0; K + 1 < Z.size(); K += 2) std::swap(Z[K], Z[K + 1]);
+        AiU32(F, 0x46c02756); AiU32(F, 0); AiU32(F, 0); AiU32(F, uint32_t(Z.size())); F.insert(F.end(), Z.begin(), Z.end());
+        for (int K = 0; K < 100; ++K) F.push_back(uint8_t("\x07\x00English"[K % 9]));
+        const char Tr[8] = { 'E', 'S', 'I', 'V', 0, 0x10, 1, 0 };
+        F.insert(F.end(), Tr, Tr + 8);
+        for (int I = 0; I < 4; ++I) F[E + 12 + size_t(I)] = uint8_t((F.size() - E - 8) >> (8 * I));
+        NxCoded X = NxRound("VISE", 1, F);
+        const plugins::Member *M = NxFind(X.Ms, "English.vlg");
+        CHECK(X.Ok && M && M->size == T.size() && std::memcmp(X.C.data() + M->extents[0].at, T.data(), T.size()) == 0);
+    }
+    // ---- ISIOUX: a program file under its keystream
+    {
+        std::vector<uint8_t> F = AiPe(700);
+        const uint8_t Mg[8] = { 0x14, 0x09, 0x13, 0x49, 0x49, 0x13, 0x09, 0x14 };
+        F.insert(F.end(), Mg, Mg + 8);
+        AiU32(F, 11); AiU32(F, 0);
+        std::vector<uint8_t> D(T.begin(), T.begin() + 3000);
+        D[0] = 'M'; D[1] = 'Z'; D[2] = 0x90; D[3] = 0;
+        std::vector<uint8_t> X2 = D;
+        for (size_t I = 0; I < X2.size(); ++I) X2[I] ^= uint8_t(0x7d + 3000 + 0x21 * I);
+        AiU32(F, 1); AiU32(F, 3000); F.insert(F.end(), X2.begin(), X2.end());
+        AiU32(F, 0);
+        NxCoded X = NxRound("ISIOUX", 1, F);
+        const plugins::Member *M = NxFind(X.Ms, "file000.dll");
+        CHECK(X.Ok && M && M->size == 3000 && std::memcmp(X.C.data() + M->extents[0].at, D.data(), 3000) == 0);
+    }
+    // ---- WISE 2: a header, one file, then zero padding
+    {
+        std::vector<uint8_t> F = AiPe(1500);
+        for (int I = 0; I < 80; ++I) F.push_back(uint8_t(I));
+        for (char C : std::string("MS Sans Serif")) F.push_back(uint8_t(C));
+        F.push_back(0);
+        for (int K = 0; K < 2; ++K) {
+            auto Z = AiZlib(T, 1);
+            F.insert(F.end(), Z.begin(), Z.end());
+            AiU32(F, uint32_t(crc32(0, T.data(), uInt(T.size()))));
+        }
+        F.insert(F.end(), 90, 0);
+        NxCoded X = NxRound("WISE", 2, F);
+        const plugins::Member *M = NxFind(X.Ms, "0001.bin");
+        CHECK(X.Ok && M && M->size == T.size() && std::memcmp(X.C.data() + M->extents[0].at, T.data(), T.size()) == 0);
+    }
+}
