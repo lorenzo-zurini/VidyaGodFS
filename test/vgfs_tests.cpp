@@ -13112,10 +13112,10 @@ TEST(arc_codecs_through_the_host) {
 }
 
 // ==========================================================================
-// arc-gamekeys (12-22; their own tests: test/plugins/test_wogbin.c, test_halotea.c, test_sampsaa.c): a World of Goo PC .bin (AES-192-CBC,
+// arc-gamekeys (12-22; their own tests: test/plugins/test_wogbin.c, test_halotea.c, test_sampsaa.c, test_rofs.c): a World of Goo PC .bin (AES-192-CBC,
 // the game's key, the XML then the debug heap's guard bytes and zeros), a Mac one (the rolling XOR), a Halo shader file
-// (TEA, an MD5 trailer) and an SA-MP archive (chained XTEA, decoy entries) decoded through the host and made again bit
-// for bit by CodedSource.
+// (TEA, an MD5 trailer), an SA-MP archive (chained XTEA, decoy entries) and a Resident Evil 3 volume (the game's XOR
+// stream, a Hi_Comp block and a NotComp one) decoded through the host and made again bit for bit by CodedSource.
 // ==========================================================================
 TEST(arc_gamekeys_through_the_host) {
     std::string Xml = "<?xml version=\"1.0\"?>\n<strings>\n";
@@ -13226,5 +13226,60 @@ TEST(arc_gamekeys_through_the_host) {
         const plugins::Member *G = NxFind(X.Ms, "gta.dat"), *U = NxFind(X.Ms, Hex);
         CHECK(X.Ok && X.Ms.size() == 2 && G && U && X.C == Want && G->size == 3000 && U->size == 2048);
         CHECK(X.R.size() == 10 + 256 + 2048 + 128 + (4096 - 3000 - 2048 + 2048));
+    }
+    // ---- ROFS: a volume of a Hi_Comp file (literals only: "ABCDEFGHIJ", what the model writes too) and a NotComp file
+    {
+        static const uint16_t Runs[64] = { 230, 420, 230, 453, 304, 232, 987, 139, 321, 398, 942, 313, 240, 634, 713, 432, 503, 129, 312, 645,
+            602, 347, 783, 821, 740, 502, 323, 209, 823, 901, 123, 198, 821, 321, 390, 673, 589, 834, 507, 997, 432, 109, 320, 192, 902, 363, 523,
+            154, 577, 222, 350, 858, 603, 340, 104, 744, 801, 113, 432, 562, 729, 611, 356, 656 };
+        auto Xor = [&](uint8_t *B, size_t N, uint32_t K) {
+            uint32_t S = K;
+            auto Step = [&]() { S = S * 0x5D588B65u + 0x8000000Bu; return S >> 24; };
+            unsigned X = Step(), Run = Step() % 63, Cnt = 0;
+            for (size_t I = 0; I < N; ++I) {
+                if (Cnt > Runs[Run]) { Run = Step() % 63; X = Step(); Cnt = 0; }
+                B[I] ^= uint8_t(X); ++Cnt;
+            }
+        };
+        std::vector<uint8_t> V;
+        auto U8 = [&](unsigned X) { V.push_back(uint8_t(X)); };
+        auto U32v = [&](uint32_t X) { for (int I = 0; I < 4; ++I) U8(X >> (8 * I)); };
+        auto Put32 = [&](size_t At, uint32_t X) { for (int I = 0; I < 4; ++I) V[At + size_t(I)] = uint8_t(X >> (8 * I)); };
+        for (uint32_t W : { 3u, 1u, 4u, 0x10100u, 0x400u }) U32v(W);
+        U8(0); for (char C : std::string("DATA")) U8(uint8_t(C)); U8(0);
+        U32v(0x200); const size_t DszAt = V.size(); U32v(0);
+        for (char C : std::string("ETC")) U8(uint8_t(C)); U8(0);
+        V.resize(0x1000, 0);
+        U32v(2); const size_t E0 = V.size(); U32v(0); U32v(0); for (char C : std::string("A.TIM")) U8(uint8_t(C)); U8(0);
+        const size_t E1 = V.size(); U32v(0); U32v(0); for (char C : std::string("B.VB")) U8(uint8_t(C)); U8(0);
+        Put32(DszAt, uint32_t(V.size() - 0x1000));
+        const std::string A = "ABCDEFGHIJ", B = "plain sound bytes";
+        for (int F = 0; F < 2; ++F) {
+            V.resize((V.size() + 2047) / 2048 * 2048, 0);
+            const size_t At = V.size();
+            const std::string &D = F ? B : A;
+            std::vector<uint8_t> Blk;
+            if (F) Blk.assign(D.begin(), D.end());
+            else {                                                   // 9-bit literals, most significant bit first
+                unsigned Acc = 0, N = 0;
+                auto Bits = [&](unsigned X, unsigned C) { while (C--) { Acc = Acc << 1 | ((X >> C) & 1); if (++N == 8) { Blk.push_back(uint8_t(Acc)); Acc = 0; N = 0; } } };
+                for (char C : D) Bits(uint8_t(C), 9);
+                if (N) Bits(0, 8 - N);
+            }
+            const uint32_t Key = F ? 0x1234567u : 0x89ABCDEFu;
+            Xor(Blk.data(), Blk.size(), Key);
+            V.push_back(24); V.push_back(0); V.push_back(1); V.push_back(0); U32v(uint32_t(D.size()));
+            const char *Kind = F ? "NotComp" : "Hi_Comp";
+            for (int J = 0; J < 7; ++J) U8(uint8_t(Kind[J]) ^ (D.size() % 20));
+            U8(D.size() % 20);
+            U32v(Key); U32v(uint32_t(Blk.size()));
+            V.insert(V.end(), Blk.begin(), Blk.end());
+            Put32(F ? E1 : E0, uint32_t(At / 8)); Put32((F ? E1 : E0) + 4, uint32_t(V.size() - At));
+        }
+        V.resize((V.size() + 2047) / 2048 * 2048, 0);
+        NxCoded X = NxRound("ROFS", 1, V);
+        const plugins::Member *Ma = NxFind(X.Ms, "DATA/ETC/A.TIM"), *Mb = NxFind(X.Ms, "DATA/ETC/B.VB");
+        CHECK(X.Ok && Ma && Mb && Ma->size == A.size() && Mb->size == B.size());
+        CHECK(Ma && Mb && std::memcmp(X.C.data() + Ma->extents[0].at, A.data(), A.size()) == 0 && std::memcmp(X.C.data() + Mb->extents[0].at, B.data(), B.size()) == 0);
     }
 }
