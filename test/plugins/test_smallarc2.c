@@ -1,4 +1,4 @@
-/* test_smallarc2.c - the arc-small2 listed-only plugins of src/plugins/smallarc.c: BOF4SND. Synthetic files of each:
+/* test_smallarc2.c - the arc-small2 listed-only plugins of src/plugins/smallarc.c: BOF4SND and ACBAO. Synthetic files of each:
  * members at their ranges (names, sizes, bytes), an empty slot, and what each must refuse (a sound not where the one
  * before it ends, a sound that is not RIFF WAVE, bytes after the last sound, damage anywhere: list refuses or lists
  * ranges inside the file, never crashes). Then real files given on the command line, each to the plugin that recognises
@@ -128,6 +128,69 @@ static void case_bof4snd(void)
     free(g.p);
 }
 
+/* ---- ACBAO -------------------------------------------------------------------------------------------------------- */
+
+/* an Assassin's Creed sound object: n streams of the given audio sizes (an Ogg page head, or other bytes when raw) */
+static void bao(ptest_buf *b, int n, const uint32_t *an, int raw_at)
+{
+    ptest_buf t = { 0 };
+    w32(&t, 0x5D60FF0Bu); w32(&t, 0xD8295DCBu); w32(&t, 0x3650543Bu); w32(&t, 0); w8(&t, 0x0F); w8(&t, 1); w32(&t, (uint32_t)n);
+    for (int i = 0; i < n; ++i) {
+        w32(&t, (uint32_t)i + 1); w32(&t, an[i] + 40);
+        w32(&t, 0x00011B01u); w32(&t, 40); w32(&t, 0xBB); w32(&t, 0x12); w32(&t, 0xFFFFFFFFu); w32(&t, 0); w32(&t, 0x97EC82D1u); w32(&t, 0x01C82C5Eu); w32(&t, 0x30000000u); w32(&t, 0x15F3A950u);
+        if (i != raw_at && an[i] >= 4) { wbytes(&t, "OggS", 4); wbytes(&t, D + 100 * (size_t)i, an[i] - 4); }
+        else wbytes(&t, D + 7 + 100 * (size_t)i, an[i]);
+    }
+    w32(b, 0xD8295DCBu); w32(b, (uint32_t)t.n); w32(b, 14); wbytes(b, "BAO_0x3650543b", 14); w8(b, 0);
+    wbytes(b, t.p, t.n);
+    free(t.p);
+}
+
+static void case_acbao(void)
+{
+    P = vg_plugin_find("ACBAO", 1);
+    CHECK(P && !P->decode && P->nsides == 0);
+    const uint32_t an[5] = { 24440, 3000, 0, 9000, 12608 };
+    ptest_buf a = { 0 };
+    bao(&a, 5, an, 3);
+    const size_t s0 = 49 + 48;
+    listed("acbao", &a, 5);
+    at_range(&a, "1.ogg", a.p + s0, 24440);
+    at_range(&a, "2.ogg", a.p + s0 + 24440 + 48, 3000);
+    at_range(&a, "3.raw", a.p, 0);
+    at_range(&a, "4.raw", a.p + s0 + 24440 + 48 + 3000 + 48 + 48, 9000);
+    at_range(&a, "5.ogg", a.p + a.n - 12608, 12608);
+    damage("acbao", &a, 300);
+    ptest_buf one = { 0 };
+    bao(&one, 1, an + 1, -1);
+    listed("acbao one stream", &one, 1);
+    at_range(&one, "1.ogg", one.p + s0, 3000);
+    free(one.p);
+    w8(&a, 0);                                       /* (a byte after the last stream; the size field says so too) */
+    p32(a.p + 4, g32(a.p + 4) + 1);
+    CHECK(refused(&a));
+    a.n--;
+    p32(a.p + 4, g32(a.p + 4) - 1);
+    listed("acbao restored", &a, 5);
+    p32(a.p + s0 + 24440, 3);                        /* (stream 2 numbered 3) */
+    CHECK(refused(&a));
+    p32(a.p + s0 + 24440, 2);
+    a.p[s0 + 24440 + 8] = 2;                         /* (not a BAO stream header) */
+    CHECK(refused(&a));
+    a.p[s0 + 24440 + 8] = 1;
+    p32(a.p + 49 + 4, 39);                           /* (a stream shorter than its header) */
+    CHECK(refused(&a));
+    p32(a.p + 49 + 4, 24480);
+    p32(a.p + 4, g32(a.p + 4) - 1);                  /* (the size field not the object's) */
+    CHECK(refused(&a));
+    p32(a.p + 4, g32(a.p + 4) + 1);
+    p32(a.p + 31, 0x12345678u);                      /* (the type not repeated) */
+    CHECK(refused(&a));
+    p32(a.p + 31, 0xD8295DCBu);
+    listed("acbao restored again", &a, 5);
+    free(a.p);
+}
+
 /* ---- real files: read through a FILE, never whole ------------------------------------------------------------------ */
 
 typedef struct fsrc { FILE *f; } fsrc;
@@ -150,7 +213,8 @@ int main(int argc, char **argv)
 {
     for (size_t i = 0; i < sizeof D; ++i) D[i] = (unsigned char)rnd();
     fprintf(stderr, "BOF4SND\n"); case_bof4snd();
-    static const char *const names[] = { "BOF4SND" };
+    fprintf(stderr, "ACBAO\n"); case_acbao();
+    static const char *const names[] = { "BOF4SND", "ACBAO" };
     const size_t nn = sizeof names / sizeof names[0];
     for (int i = 1; i < argc; ++i) {
         fsrc fs = { fopen(argv[i], "rb") };

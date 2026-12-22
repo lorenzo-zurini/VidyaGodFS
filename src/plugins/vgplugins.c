@@ -209,6 +209,7 @@ extern const vg_plugin vg_plugin_is3ex;
 /* (end arc-installers) */
 /* arc-small2 */
 extern const vg_plugin vg_plugin_bof4snd;
+extern const vg_plugin vg_plugin_acbao;
 /* (end arc-small2) */
 /* (end archives-1221) */
 const vg_plugin *const vg_plugins[] = {
@@ -412,6 +413,7 @@ const vg_plugin *const vg_plugins[] = {
     /* (end arc-installers) */
     /* arc-small2 */
     &vg_plugin_bof4snd,
+    &vg_plugin_acbao,
     /* (end arc-small2) */
     /* (end archives-1221) */
     NULL

@@ -49,6 +49,14 @@
  *   first used slot's offset is a multiple of 8 past the table's start, every used slot's offset is where the sound
  *   before it ends, each sound is "RIFF" <size> "WAVE" and the last one ends at the bank's end.
  *
+ * ACBAO: an Assassin's Creed sound object (a FORGEDB member of type D8295DCB holding a BAO): the type (32-bit), the size of
+ *   what follows the name and its NUL, the name's length L, the name ("BAO_0x<8 hex digits>"), a NUL, the object's id,
+ *   the type again, the BAO's id, 32-bit 0, two bytes, the stream count N (32-bit); then N streams back to back to
+ *   exactly the end, each its number (1 to N in order), the size S of the rest, a 40-byte BAO stream header (01 1B 01 00
+ *   first) and S - 40 bytes of audio: an Ogg Vorbis stream, whole when the sound is short, else its first block (the rest
+ *   streams from DataPC_StreamedSounds<language>.forge; dialogue objects carry five, one per language). Members
+ *   "<number>.ogg" (audio starting "OggS"), else "<number>.raw", at the audio.
+ *
  * Hostile input: every count, offset and size is checked against the file before anything is read past it; at most
  * VG_MAX_MEMBERS files, names of at most 4096 bytes, tables and trees of at most 64 MiB.
  */
@@ -518,3 +526,35 @@ static int bof4snd_walk(const vg_reader *c, ents *l)
 LISTED(bof4snd, "BOF4SND", "bof4snd", "a Breath of Fire IV sound bank (a slot table at 776, then RIFF WAVE files back to back to the end)", bof4snd_walk,
        "Breath of Fire IV sound bank (a BOF4DAT member of kind 3: sound definitions, a slot table, RIFF WAVE files)")
 
+/* ---- ACBAO -------------------------------------------------------------------------------------------------------- */
+
+#define ACBAO_TYPE 0xD8295DCBu
+
+static int acbao_walk(const vg_reader *c, ents *l)
+{
+    unsigned char h[12 + 64 + 23];
+    if (c->size < 12 + 23 || c->read(c->ctx, 0, h, 12) != VG_OK || le32(h) != ACBAO_TYPE) return 0;
+    uint64_t nl = le32(h + 8);
+    if (nl < 1 || nl > 64 || c->size < 12 + nl + 23 || c->read(c->ctx, 12, h + 12, (size_t)nl + 23) != VG_OK) return 0;
+    const unsigned char *t = h + 12 + nl;
+    if (t[0] != 0 || le32(t + 5) != ACBAO_TYPE || le32(h + 4) != c->size - 13 - nl || memcmp(h + 12, "BAO_", 4) != 0) return 0;
+    uint64_t n = le32(t + 19), pos = 12 + nl + 23;
+    if (n == 0 || n > 4096) return 0;
+    for (uint64_t i = 0; i < n; ++i) {
+        unsigned char e[16];
+        if (c->size - pos < 48 || c->read(c->ctx, pos, e, 16) != VG_OK || le32(e) != i + 1 || le32(e + 8) != 0x00011B01u) return 0;
+        uint64_t sz = le32(e + 4);
+        if (sz < 40 || sz > c->size - pos - 8) return 0;
+        uint64_t at = pos + 48, an = sz - 40;
+        unsigned char m[4] = { 0 };
+        if (an >= 4 && c->read(c->ctx, at, m, 4) != VG_OK) return 0;
+        char nm[24];
+        int k = snprintf(nm, sizeof nm, "%llu.%s", (unsigned long long)(i + 1), memcmp(m, "OggS", 4) == 0 ? "ogg" : "raw");
+        if (ents_add(l, nm, (size_t)k, at, an)) return 0;
+        pos += 8 + sz;
+    }
+    return pos == c->size;
+}
+
+LISTED(acbao, "ACBAO", "acbao", "an Assassin's Creed sound object (\"BAO_\" name, a stream count, numbered streams to the end)", acbao_walk,
+       "Assassin's Creed sound object (a FORGEDB member: a BAO header, then numbered streams of Ogg Vorbis audio, one per language)")
