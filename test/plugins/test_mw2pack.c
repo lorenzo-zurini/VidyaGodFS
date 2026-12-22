@@ -113,7 +113,7 @@ static void case_v2(void)
         CHECK(do_list(a.p, a.n, &l, err) == VG_OK && l.n == 3);
         ptest_buf c, rec;
         CHECK(round_trip("mw2-okumura", a.p, a.n, &c, &rec, 60, stats));
-        if (!strstr(stats, "3 entries, 3 predicted")) { CHECK(0); fprintf(stderr, "  %s\n", stats); }
+        if (!strstr(stats, "3 entries, 3 predicted (0 corrections)")) { CHECK(0); fprintf(stderr, "  %s\n", stats); }
         CHECK(rec.n < 200);
         check_member(&l, &c, "00.pcx", D, 9000);
         check_member(&l, &c, "02.bin", D + 2000, 3001);
@@ -127,7 +127,8 @@ static void case_v2(void)
         char stats[256] = "";
         ptest_buf c, rec, c1, rec1;
         CHECK(round_trip("mw2-v2-greedy", a.p, a.n, &c, &rec, 60, stats));
-        if (!strstr(stats, "3 entries")) { CHECK(0); fprintf(stderr, "  %s\n", stats); }
+        fprintf(stderr, "  greedy: %s\n", stats);
+        if (!strstr(stats, "3 entries, 2 predicted")) { CHECK(0); fprintf(stderr, "  %s\n", stats); }
         /* version 1's record of the same set: version 2 makes the set again from it */
         const vg_plugin *v2 = P;
         P = v1;

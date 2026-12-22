@@ -332,7 +332,7 @@ static int mwp_decode_v(const vg_reader *c, int v2, vg_writer *content, vg_write
     mwp z;
     if (!mwp_open(c, &z, 0)) { sr_seterr(err, errlen, "mw2pack: not a MechWarrior 2 packed set (a table of entries, each a size and an LZSS stream)"); return VG_ERR; }
     int rc = VG_ERR;
-    uint64_t opsum = 0, npred = 0;
+    uint64_t opsum = 0, npred = 0, ncorr = 0;
     sr_build *b = sr_build_new(v2 ? &SP_MW2 : &SP_MW, content, record, NULL, 0, err, errlen);
     if (!b) goto done;
     if (sr_raw(b, c, 0, z.table_end, err, errlen) != VG_OK) goto done;
@@ -359,6 +359,9 @@ static int mwp_decode_v(const vg_reader *c, int v2, vg_writer *content, vg_write
                     ok = sr_put(b, SR_CODED + 1, 0, e->n, d, e->dn, pr, prn, err, errlen) == VG_OK;
                     opsum += prn;
                     ++npred;
+                    size_t q0 = 0;
+                    uint64_t nc0 = 0;
+                    if (!sr_get_v(pr, prn, &q0, &nc0)) ncorr += nc0;
                     free(pr); free(s); free(d); free(ops);
                     if (!ok) goto done;
                     continue;
@@ -375,7 +378,8 @@ static int mwp_decode_v(const vg_reader *c, int v2, vg_writer *content, vg_write
         if (!ok) goto done;
     }
     rc = sr_finish(b, c->size, err, errlen);
-    if (rc == VG_OK) sr_seterr(err, errlen, "mw2pack: %zu entries, %llu predicted, records %llu bytes", z.ne, (unsigned long long)npred, (unsigned long long)opsum);
+    if (rc == VG_OK) sr_seterr(err, errlen, "mw2pack: %zu entries, %llu predicted (%llu corrections), records %llu bytes", z.ne, (unsigned long long)npred,
+                                (unsigned long long)ncorr, (unsigned long long)opsum);
 done:
     sr_build_free(b);
     mwp_free(&z);
