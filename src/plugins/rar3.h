@@ -109,6 +109,10 @@ int r3_convert2(const uint8_t *rec, size_t rn, const uint8_t *content, size_t cn
 int r3_build2(const uint8_t *rec, size_t rn, const uint8_t *content, size_t cn, const uint8_t *pw, size_t pwn, uint8_t *out, size_t n,
               char *err, size_t errlen);
 
+/* a PPM unit's n packed bytes from its content and its R3PPM/1 record (r3_unit's rec for a PPM block that starts a
+ * model; rar3.c documents the layout) */
+int r3_build_ppm(const uint8_t *rec, size_t rn, const uint8_t *content, size_t cn, uint8_t *out, size_t n, char *err, size_t errlen);
+
 /* the standard filters (exposed for tests): the decoder's transform of data[0, n) in place (kind R3F_*, p0, p1: channels,
  * width, the R position or the file offset) and its inverse. 0, or -1 when the parameters do not fit. */
 enum { R3F_E8 = 1, R3F_E8E9 = 2, R3F_ITANIUM = 3, R3F_DELTA = 4, R3F_RGB = 5, R3F_AUDIO = 6 };

@@ -15,10 +15,9 @@ r3ppm *r3ppm_new(void);
 void r3ppm_free(r3ppm *p);
 /* a PPM block's start: its first byte (order and flags) was read by the caller as `flags`; reads the rest of the block
  * header (memory, the escape character) and the range decoder's first bytes. 0, or -1 (an error, or a block that
- * continues a model that was never started). *esc: the escape character (kept when the header does not set it). */
-int r3ppm_start(r3ppm *p, int flags, r3ppm_getc getc, void *ctx, int *esc);
-/* (a solid file that goes on in PPM mode) the same model and coder, reading the next file's bytes */
-void r3ppm_set_input(r3ppm *p, r3ppm_getc getc, void *ctx);
+ * continues a model that was never started). *esc: the escape character (kept when the header does not set it); *maxmb:
+ * the memory byte (when the header has one). */
+int r3ppm_start(r3ppm *p, int flags, r3ppm_getc getc, void *ctx, int *esc, int *maxmb);
 /* the next decoded byte, or -1 */
 int r3ppm_char(r3ppm *p);
 

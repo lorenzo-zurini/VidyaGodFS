@@ -65,7 +65,7 @@ static void refused(const char *label, const unsigned char *a, size_t n)
         char e2[256];
         int l = ps_list(P, a, n, &L, e2);
         /* (version 2 lists a compressed file without decoding it: only its decode refuses bad data) */
-        if (P == P1 || !strstr(label, "ompressed") && !strstr(label, "CRC-32") && !strstr(label, "cut short")) CHECK(l == VG_ERR);
+        if (P == P1 || (!strstr(label, "ompressed") && !strstr(label, "CRC-32") && !strstr(label, "cut short") && !strstr(label, "not decode"))) CHECK(l == VG_ERR);
         ps_free_listing(&L); free(c.p); free(r.p);
     }
     fprintf(stderr, "  %s: refused (%s)\n", label, err[0] ? err : "not recognised");
@@ -353,8 +353,23 @@ static void case_v2_volumes(void)
     free(w.b.p); free(w.out);
 }
 
-/* a PPM block (made by this codec's PPMd encoder), then LZ; the PPM block is kept, the LZ unit coded */
+/* PPM blocks made by this codec's PPMd encoder: one that starts a model (coded again exactly: its record is a few bytes),
+ * LZ, then one that goes on with the same model (kept whole), ending the file */
 static void ppm_putc(void *ctx, uint8_t c) { b_u8((ptest_buf *)ctx, c); }
+static void ppm_text(r3ppm *m, r3w *w, int n, int esc, int seed)
+{
+    static const char *words[] = { "PPMd ", "variant ", "H, ", "as ", "RAR ", "codes ", "its ", "text ", "blocks: ", "quick ", "brown ", "fox. ", "\r\n", "lazy ", "dog ", "0x1F " };
+    uint32_t x = (uint32_t)seed * 7919u + 1;
+    const char *wd = "";
+    for (int i = 0; i < n; ++i) {
+        if (!*wd) { x = x * 1103515245u + 12345u; wd = words[(x >> 16) & 15]; }
+        unsigned char c = (unsigned char)*wd++;
+        if (i % 97 == 0) c = (unsigned char)esc;   /* the escape character itself: escape, 1 */
+        if (c == esc) { CHECK(r3ppm_enc_char(m, esc) == 0); CHECK(r3ppm_enc_char(m, 1) == 0); }
+        else CHECK(r3ppm_enc_char(m, c) == 0);
+        w_out(w, c);
+    }
+}
 static void case_v2_ppm(void)
 {
     r3w w = { 0 };
@@ -363,22 +378,30 @@ static void case_v2_ppm(void)
     int flags = 0x80 | 0x40 | 0x20 | 5;   /* PPM, an escape character, a new model of order 6 */
     b_u8(&pb, (unsigned)flags); b_u8(&pb, 7); b_u8(&pb, 3);   /* 8 MB, escape 3 */
     CHECK(r3ppm_enc_start(m, flags, 7, ppm_putc, &pb) == 0);
-    const char *text = "PPMd variant H, as RAR codes its text blocks: the quick brown fox jumps over the lazy dog. ";
-    for (int i = 0; i < 3000; ++i) {
-        unsigned char c = (unsigned char)text[i % (int)strlen(text)];
-        if (i % 97 == 0) c = 3;   /* the escape character itself: escape, 1 */
-        if (c == 3) { CHECK(r3ppm_enc_char(m, 3) == 0); CHECK(r3ppm_enc_char(m, 1) == 0); }
-        else CHECK(r3ppm_enc_char(m, c) == 0);
-        w_out(&w, c);
-    }
+    ppm_text(m, &w, 60000, 3, 0);
+    /* a match inside the PPM block (escape, 4: distance - 2 in three bytes, length - 32) and a run (escape, 5) */
+    CHECK(r3ppm_enc_char(m, 3) == 0); CHECK(r3ppm_enc_char(m, 4) == 0);
+    CHECK(r3ppm_enc_char(m, 0) == 0); CHECK(r3ppm_enc_char(m, 0) == 0); CHECK(r3ppm_enc_char(m, 98) == 0); CHECK(r3ppm_enc_char(m, 8) == 0);
+    w_copy(&w, 40, 100);
+    CHECK(r3ppm_enc_char(m, 3) == 0); CHECK(r3ppm_enc_char(m, 5) == 0); CHECK(r3ppm_enc_char(m, 6) == 0);
+    w_copy(&w, 10, 1);
+    ppm_text(m, &w, 500, 3, 7);
     CHECK(r3ppm_enc_char(m, 3) == 0); CHECK(r3ppm_enc_char(m, 0) == 0);   /* the end of the PPM block */
     r3ppm_enc_flush(m);
-    r3ppm_free(m);
+    size_t ppm1 = pb.n;
     b_put(&w.b, pb.p, pb.n);
     w_tables(&w);   /* (byte aligned after the PPM block) */
     w_mix(&w, 20000, 41);
-    w_eof(&w, 0);
-    w_end(&w);
+    /* new tables: a PPM block that goes on with the model (no 0x20), the escape character kept */
+    w_bits(&w, 256, 9); w_bits(&w, 1, 1); w_align(&w);
+    ptest_buf pb2 = { 0 };
+    b_u8(&pb2, 0x80);
+    CHECK(r3ppm_enc_start(m, 0x80, 0, ppm_putc, &pb2) == 0);
+    ppm_text(m, &w, 2000, 3, 11);
+    CHECK(r3ppm_enc_char(m, 3) == 0); CHECK(r3ppm_enc_char(m, 2) == 0);   /* the end of the file */
+    r3ppm_enc_flush(m);
+    r3ppm_free(m);
+    b_put(&w.b, pb2.p, pb2.n);
     ptest_buf b = { 0 };
     r4_marker(&b); r4_main(&b, 0);
     put_coded(&b, "text.txt", &w, 0, 0);
@@ -386,8 +409,17 @@ static void case_v2_ppm(void)
     const char *paths[] = { "text.txt" };
     const unsigned char *want[] = { w.out };
     size_t wn[] = { w.on };
-    check_listing("RAR4 file of a PPM block then an LZ block", b.p, b.n, 1, paths, want, wn);
-    free(pb.p); free(b.p); free(w.b.p); free(w.out);
+    check_listing("RAR4 file of PPM blocks (a new model, then one going on) and an LZ block", b.p, b.n, 1, paths, want, wn);
+    /* the first block is coded again (a few bytes of record), the second kept: the record holds the LZ block's parse,
+     * the second PPM block, and of the first not even half */
+    ptest_buf c, r;
+    char err[256];
+    if (ps_decode(P, b.p, b.n, &c, &r, err) == VG_OK) {
+        fprintf(stderr, "  PPM blocks of %zu and %zu bytes: record %zu\n", ppm1, pb2.n, r.n);
+        CHECK(r.n < (w.b.n - ppm1 - pb2.n) + pb2.n + ppm1 / 2 + 1000);
+        free(c.p); free(r.p);
+    } else CHECK(0);
+    free(pb.p); free(pb2.p); free(b.p); free(w.b.p); free(w.out);
 }
 
 /* a code past the table's end (decoders read it as the table's first symbol): the rebuild does not make it, so the
@@ -417,6 +449,43 @@ static void case_v2_kept_unit(void)
     free(b.p); free(w.b.p); free(w.out);
 }
 
+/* RAR 2.0 compression (UNP_VER 20): a stream written here (fixed tables, literals, a long and a short match, the last
+ * match again, an old distance) decodes, its packed bytes kept */
+static void case_v2_rar20(void)
+{
+    r3w w = { 0 };
+    w_bits(&w, 0, 2);                                  /* LZ, the old table not kept */
+    for (int i = 0; i < 19; ++i) w_bits(&w, 5, 4);     /* the table of the table: 19 codes of 5 bits */
+    for (int i = 0; i < 298 + 48 + 28; ++i) w_bits(&w, i < 298 ? 9 : i < 346 ? 6 : 5, 5);
+    const char *t = "RAR 2.0 packed this loader with its tables in front. ";
+    for (int k = 0; k < 40; ++k) for (const char *q = t; *q; ++q) { w_bits(&w, (unsigned char)*q, 9); w_out(&w, (unsigned char)*q); }
+    /* a long match: length 30 (length slot 14: 24 + 3, and 3 in 2 bits), distance 1600 (slot 21: 1536 + 1, and 63 in 9 bits) */
+    w_bits(&w, 270 + 14, 9); w_bits(&w, 3, 2);
+    w_bits(&w, 21, 6); w_bits(&w, 1600 - 1 - 1536, 9);
+    w_copy(&w, 30, 1600);
+    w_bits(&w, 261 + 2, 9); w_bits(&w, 5, 3);         /* a short match: slot 2 (base 8, 3 bits): distance 8 + 5 + 1 = 14 */
+    w_copy(&w, 2, 14);
+    w_bits(&w, 256, 9);                                /* the last match again */
+    w_copy(&w, 2, 14);
+    for (int k = 0; k < 5; ++k) for (const char *q = t; *q; ++q) { w_bits(&w, (unsigned char)*q, 9); w_out(&w, (unsigned char)*q); }
+    w_end(&w);
+    ptest_buf b = { 0 };
+    r4_marker(&b); r4_main(&b, 0);
+    {
+        ptest_buf h = { 0 };
+        b_u32(&h, (uint32_t)w.b.n); b_u32(&h, (uint32_t)w.on); b_u8(&h, 2); b_u32(&h, (uint32_t)crc32(0, w.out, (uInt)w.on)); b_u32(&h, 0);
+        b_u8(&h, 20); b_u8(&h, 0x35); b_u16(&h, 10); b_u32(&h, 0x20); b_put(&h, "LOADER.EXE", 10);
+        r4_block(&b, 0x74, 0x8000, h.p, h.n, w.b.p, w.b.n);
+        free(h.p);
+    }
+    r4_end(&b, 0);
+    const char *paths[] = { "LOADER.EXE" };
+    const unsigned char *want[] = { w.out };
+    size_t wn[] = { w.on };
+    check_listing("RAR4 file of RAR 2.0 compression (kept)", b.p, b.n, 1, paths, want, wn);
+    free(b.p); free(w.b.p); free(w.out);
+}
+
 static void case_v2_refused(void)
 {
     r3w w = { 0 };
@@ -432,7 +501,7 @@ static void case_v2_refused(void)
         free(h.p);
     }
     r4_end(&b, 0);
-    refused("RAR 2.0 compression (version 2)", b.p, b.n);
+    refused("a RAR 2.0 file that does not decode (a RAR 2.9 stream)", b.p, b.n);
     free(b.p);
     /* a wrong CRC-32 */
     b = (ptest_buf){ 0 };
@@ -544,6 +613,7 @@ int main(int argc, char **argv)
         case_v2_volumes();
         case_v2_ppm();
         case_v2_kept_unit();
+        case_v2_rar20();
         case_v2_refused();
     }
     case_v3_smaller();

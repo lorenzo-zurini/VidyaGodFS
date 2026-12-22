@@ -164,11 +164,12 @@ typedef struct bitr {
 static void br_fill(bitr *b)
 {
     if (b->len - b->at >= 64 || !b->left) return;
-    size_t keep = b->len - b->at;
-    memmove(b->buf, b->buf + b->at, keep);
-    b->base += b->at;
+    /* (the 8 bytes before the reader stay: a PPM block's record takes its last four) */
+    size_t back = b->at < 8 ? b->at : 8, keep = b->len - b->at + back;
+    memmove(b->buf, b->buf + b->at - back, keep);
+    b->base += b->at - back;
     b->len = keep;
-    b->at = 0;
+    b->at = back;
     size_t want = b->cap - 16 - keep;
     if (want > b->left) want = (size_t)b->left;
     if (want && b->in->read(b->in->ctx, b->buf + keep, want) != 0) { b->fail = 1; want = 0; b->left = 0; }
@@ -899,7 +900,7 @@ static int unit_end(r3_dec *d, uint64_t in_end, uint64_t out_end, int ppm_next, 
 
 static int ppm_getc(void *ctx) { return br_byte((bitr *)ctx); }
 
-static int r3_ppm_unit(r3_dec *d, bitr *b, int cont, int *eof, char *err, size_t errlen);
+static int r3_ppm_unit(r3_dec *d, bitr *b, int *eof, char *err, size_t errlen);
 
 int r3_file(r3_dec *d, r3_input *in, uint64_t packed_n, uint64_t unp, int solid, const uint64_t *cuts, size_t ncuts,
             r3_sink *sink, char *err, size_t errlen)
@@ -928,8 +929,7 @@ int r3_file(r3_dec *d, r3_input *in, uint64_t packed_n, uint64_t unp, int solid,
         d->flushed = d->pos;
         make_tables(d);
     }
-    /* a solid file may go on in PPM mode: the range decoder reads on into this file's bytes */
-    int ppm_cont = d->ppm_mode;
+    if (d->ppm_mode) { seterr(err, errlen, "rar3: a solid file that continues a PPM block"); goto done; }
     d->started = 1;
     d->file_start = d->pos;
     d->file_unp = unp;
@@ -1037,8 +1037,7 @@ int r3_file(r3_dec *d, r3_input *in, uint64_t packed_n, uint64_t unp, int solid,
         }
         if (d->pos - d->flushed > d->wsize - d->dict - 0x1000) { seterr(err, errlen, "rar3: a filter's block waits too long"); goto done; }
         if (d->ppm_mode) {
-            if (r3_ppm_unit(d, b, ppm_cont, &eof, err, errlen)) goto done;
-            ppm_cont = 0;
+            if (r3_ppm_unit(d, b, &eof, err, errlen)) goto done;
             continue;
         }
         if (!d->tables_read) {
@@ -1183,66 +1182,231 @@ done:
 }
 
 /* a PPM block, as a unit kept whole (its packed bytes and its output) */
-static int r3_ppm_unit(r3_dec *d, bitr *b, int cont, int *eof, char *err, size_t errlen)
+/* a PPM block's record (layout R3PPM/1): "P3", 1, its first byte (flags), its memory byte (with flags 0x20), the escape
+ * character in force; varint: the number of EVENTS, each the number of plain bytes before it (output bytes coded as
+ * themselves: the escape character among them coded as escape, 1), a kind byte and its data: 1 the escape character coded
+ * as escape and another code (the code byte), 3 a filter (varint count, then the bytes the escape's 3 is followed by),
+ * 4 a match (its 4 bytes: distance, high first, and length), 5 a run (its length byte); then the plain bytes after the
+ * last event, the end (0: escape 0, the block ends; 2: escape 2, the file ends), and the block's last four bytes. Made
+ * again by rar3ppm.c's encoder from a new model (only a block whose header starts a model gets a record). */
+static int ppm_ev(r3_dec *d, int rec, uint64_t *plain, unsigned kind, const uint8_t *data, size_t n)
+{
+    if (!rec) return 0;
+    if (grow(&d->rec, &d->crec, d->nrec + 32 + n)) return -1;
+    if (put_v(&d->rec, &d->nrec, &d->crec, *plain)) return -1;
+    d->rec[d->nrec++] = (uint8_t)kind;
+    if (kind == 3 && put_v(&d->rec, &d->nrec, &d->crec, n)) return -1;
+    memcpy(d->rec + d->nrec, data, n);
+    d->nrec += n;
+    *plain = 0;
+    d->st.xlits += 0;
+    return 0;
+}
+
+static int r3_ppm_unit(r3_dec *d, bitr *b, int *eof, char *err, size_t errlen)
 {
     uint64_t in0 = br_pos(b) >> 3, out0 = d->pos - d->file_start;
     if (!d->ppm) d->ppm = r3ppm_new();
     if (!d->ppm) { seterr(err, errlen, "rar3: out of memory"); return -1; }
-    if (cont) r3ppm_set_input(d->ppm, ppm_getc, b);
-    else {
-        int flags = br_byte(b);
-        if (r3ppm_start(d->ppm, flags, ppm_getc, b, &d->esc)) { seterr(err, errlen, "rar3: a PPM block's header does not read"); return -1; }
-    }
+    int flags = br_byte(b), maxmb = 0;
+    if (r3ppm_start(d->ppm, flags, ppm_getc, b, &d->esc, &maxmb)) { seterr(err, errlen, "rar3: a PPM block's header does not read"); return -1; }
     d->st.ppm_blocks++;
+    /* the record (a block that starts a model) */
+    int rec = d->record && (flags & 0x20);
+    uint64_t plain = 0, nev = 0;
+    uint8_t *evs = NULL;
+    if (rec) {
+        d->nrec = 0;
+        if (grow(&d->rec, &d->crec, 64)) { seterr(err, errlen, "rar3: out of memory"); return -1; }
+    }
+    int endk = -1;
     for (;;) {
         int c = r3ppm_char(d->ppm);
         if (c < 0) { seterr(err, errlen, "rar3: a PPM block does not decode"); return -1; }
         if (c == d->esc) {
             int nc = r3ppm_char(d->ppm);
             if (nc < 0) { seterr(err, errlen, "rar3: a PPM block does not decode"); return -1; }
-            if (nc == 0) { d->ppm_mode = 0; d->tables_read = 0; break; }
-            if (nc == 2) { *eof = 1; d->ppm_mode = 0; d->tables_read = 0; break; }   /* the next solid file reads its tables (or a PPM header) */
+            if (nc == 0) { d->ppm_mode = 0; d->tables_read = 0; endk = 0; break; }
+            if (nc == 2) { *eof = 1; d->ppm_mode = 0; d->tables_read = 0; endk = 2; break; }   /* the next solid file reads its tables (or a PPM header) */
             if (nc == 3) {
                 int first = r3ppm_char(d->ppm);
                 if (first < 0) return -1;
-                int len = (first & 7) + 1;
-                if (len == 7) { int b1 = r3ppm_char(d->ppm); if (b1 < 0) return -1; len = b1 + 7; }
-                else if (len == 8) { int b1 = r3ppm_char(d->ppm), b2 = r3ppm_char(d->ppm); if (b1 < 0 || b2 < 0) return -1; len = b1 * 256 + b2; }
                 uint8_t code[0x10000 + 8];
-                for (int i = 0; i < len; ++i) { int ch = r3ppm_char(d->ppm); if (ch < 0) return -1; code[i] = (uint8_t)ch; }
-                if (add_filter(d, (unsigned)first, code, (size_t)len, err, errlen)) return -1;
+                size_t hn = 0;
+                code[hn++] = (uint8_t)first;
+                int len = (first & 7) + 1;
+                if (len == 7) { int b1 = r3ppm_char(d->ppm); if (b1 < 0) return -1; code[hn++] = (uint8_t)b1; len = b1 + 7; }
+                else if (len == 8) { int b1 = r3ppm_char(d->ppm), b2 = r3ppm_char(d->ppm); if (b1 < 0 || b2 < 0) return -1; code[hn++] = (uint8_t)b1; code[hn++] = (uint8_t)b2; len = b1 * 256 + b2; }
+                for (int i = 0; i < len; ++i) { int ch = r3ppm_char(d->ppm); if (ch < 0) return -1; code[hn + (size_t)i] = (uint8_t)ch; }
+                if (add_filter(d, (unsigned)first, code + hn, (size_t)len, err, errlen)) return -1;
+                if (ppm_ev(d, rec, &plain, 3, code, hn + (size_t)len)) goto oom;
+                nev++;
                 continue;
             }
             if (nc == 4) {
+                uint8_t m[4];
                 uint32_t dist = 0, len = 0;
                 for (int i = 0; i < 4; ++i) {
                     int ch = r3ppm_char(d->ppm);
                     if (ch < 0) return -1;
+                    m[i] = (uint8_t)ch;
                     if (i == 3) len = (uint32_t)ch; else dist = (dist << 8) + (uint32_t)ch;
                 }
                 copy_match(d, len + 32, dist + 2);
+                if (ppm_ev(d, rec, &plain, 4, m, 4)) goto oom;
+                nev++;
                 continue;
             }
             if (nc == 5) {
                 int len = r3ppm_char(d->ppm);
                 if (len < 0) return -1;
                 copy_match(d, (uint32_t)len + 4, 1);
+                uint8_t m = (uint8_t)len;
+                if (ppm_ev(d, rec, &plain, 5, &m, 1)) goto oom;
+                nev++;
                 continue;
             }
+            if (nc != 1) { uint8_t m = (uint8_t)nc; if (ppm_ev(d, rec, &plain, 1, &m, 1)) goto oom; nev++; put_byte(d, (uint8_t)c); continue; }
         }
         put_byte(d, (uint8_t)c);
+        plain++;
         if (d->pos - d->flushed >= (1u << 16)) { if (flush(d, 0, err, errlen)) return -1; }
     }
     uint64_t in1 = br_pos(b) >> 3;
     d->st.ppm_bytes += in1 - in0;
     if (d->record) {
-        r3_unit u = { R3_UNIT_PPM, in0, in1 - in0, out0, d->pos - d->file_start - out0, NULL, 0 };
+        const uint8_t *R = NULL;
+        size_t rn = 0;
+        if (rec && in1 - in0 >= 4 + 1) {
+            /* the head before the events, the tail after them */
+            size_t evn = d->nrec;
+            evs = malloc(evn ? evn : 1);
+            if (!evs) goto oom;
+            memcpy(evs, d->rec, evn);
+            d->nrec = 0;
+            if (grow(&d->rec, &d->crec, evn + 64)) goto oom;
+            d->rec[0] = 'P'; d->rec[1] = '3'; d->rec[2] = 1; d->rec[3] = (uint8_t)flags; d->nrec = 4;
+            d->rec[d->nrec++] = (uint8_t)maxmb;
+            d->rec[d->nrec++] = (uint8_t)d->esc;
+            if (put_v(&d->rec, &d->nrec, &d->crec, nev)) goto oom;
+            memcpy(d->rec + d->nrec, evs, evn);
+            d->nrec += evn;
+            if (put_v(&d->rec, &d->nrec, &d->crec, plain)) goto oom;
+            d->rec[d->nrec++] = (uint8_t)endk;
+            /* the last four bytes: still in the reader's buffer */
+            if (b->at < 4) goto skip;
+            memcpy(d->rec + d->nrec, b->buf + b->at - 4, 4);
+            d->nrec += 4;
+            R = d->rec; rn = d->nrec;
+        }
+skip:
+        free(evs);
+        evs = NULL;
+        r3_unit u = { R3_UNIT_PPM, in0, in1 - in0, out0, d->pos - d->file_start - out0, R, rn };
         if (d->sink->unit && d->sink->unit(d->sink->ctx, &u)) { seterr(err, errlen, "rar3: the unit does not write"); return -1; }
         snap s;
         snap_now(d, &s, b);
         unit_begin(d, &s, d->tables, in1);
     }
     return 0;
+oom:
+    free(evs);
+    seterr(err, errlen, "rar3: out of memory");
+    return -1;
+}
+
+/* ---- the rebuild of a PPM unit ------------------------------------------------------------------------------------ */
+
+typedef struct pbuf { uint8_t *p; size_t n, cap; int fail; } pbuf;
+static void pb_putc(void *ctx, uint8_t c)
+{
+    pbuf *b = ctx;
+    if (b->n == b->cap) { size_t c2 = b->cap ? b->cap * 2 : 4096; uint8_t *q = realloc(b->p, c2); if (!q) { b->fail = 1; return; } b->p = q; b->cap = c2; }
+    b->p[b->n++] = c;
+}
+
+static int get_v(const uint8_t *p, size_t n, size_t *i, uint64_t *v);
+
+int r3_build_ppm(const uint8_t *rec, size_t rn, const uint8_t *content, size_t cn, uint8_t *out, size_t n, char *err, size_t errlen)
+{
+    if (rn < 7 || rec[0] != 'P' || rec[1] != '3' || rec[2] != 1) { seterr(err, errlen, "rar3: not an R3PPM/1 record"); return -1; }
+    int flags = rec[3], maxmb = rec[4], esc = rec[5];
+    if (!(flags & 0x80) || !(flags & 0x20)) { seterr(err, errlen, "rar3: a PPM record of a block that starts no model"); return -1; }
+    r3ppm *m = r3ppm_new();
+    pbuf o = { 0 };
+    int rc = -1;
+    if (!m) goto oom;
+    pb_putc(&o, (uint8_t)flags);
+    pb_putc(&o, (uint8_t)maxmb);
+    if (flags & 0x40) pb_putc(&o, (uint8_t)esc);
+    if (r3ppm_enc_start(m, flags, maxmb, pb_putc, &o)) goto oom;
+    size_t i = 6, pos = 0;
+    uint64_t nev;
+    if (get_v(rec, rn, &i, &nev)) goto bad;
+#define ENC(ch) do { if (r3ppm_enc_char(m, (ch))) goto bad; } while (0)
+    for (uint64_t e = 0; e <= nev; ++e) {
+        uint64_t plain;
+        if (get_v(rec, rn, &i, &plain) || plain > cn - pos) goto bad;
+        for (uint64_t k = 0; k < plain; ++k, ++pos) {
+            int c = content[pos];
+            ENC(c);
+            if (c == esc) ENC(1);
+        }
+        if (i >= rn) goto bad;
+        unsigned kind = rec[i++];
+        if (e == nev) {   /* the end */
+            if (kind != 0 && kind != 2) goto bad;
+            ENC(esc); ENC((int)kind);
+            break;
+        }
+        switch (kind) {
+        case 1:
+            if (i >= rn || pos >= cn || content[pos] != esc) goto bad;
+            ENC(esc); ENC(rec[i]); ++i; ++pos;
+            break;
+        case 3: {
+            uint64_t k;
+            if (get_v(rec, rn, &i, &k) || k > rn - i) goto bad;
+            ENC(esc); ENC(3);
+            for (uint64_t q = 0; q < k; ++q) ENC(rec[i + q]);
+            i += (size_t)k;
+            break;
+        }
+        case 4:
+            if (rn - i < 4) goto bad;
+            ENC(esc); ENC(4);
+            for (int q = 0; q < 4; ++q) ENC(rec[i + (size_t)q]);
+            pos += (size_t)rec[i + 3] + 32;
+            i += 4;
+            break;
+        case 5:
+            if (i >= rn) goto bad;
+            ENC(esc); ENC(5); ENC(rec[i]);
+            pos += (size_t)rec[i] + 4;
+            ++i;
+            break;
+        default: goto bad;
+        }
+        if (pos > cn) goto bad;
+    }
+#undef ENC
+    if (pos != cn || rn - i != 4) goto bad;
+    r3ppm_enc_flush(m);
+    if (o.fail) goto oom;
+    if (o.n != n) { seterr(err, errlen, "rar3: the PPM block is made in %zu bytes, not %zu", o.n, n); goto done; }
+    memcpy(out, o.p, n - 4);
+    memcpy(out + n - 4, rec + i, 4);
+    rc = 0;
+    goto done;
+oom:
+    seterr(err, errlen, "rar3: out of memory");
+    goto done;
+bad:
+    seterr(err, errlen, "rar3: the PPM record does not read");
+done:
+    r3ppm_free(m);
+    free(o.p);
+    return rc;
 }
 
 /* ---- the rebuild of an LZ unit ------------------------------------------------------------------------------------- */
@@ -1447,7 +1611,7 @@ static int walk(int mode, const uint8_t *rec, size_t rn, const rhead *h, const u
     size_t xi = h->xat, ri = h->runs_at;
     uint64_t xnext = UINT64_MAX, xleft = h->nx;
     uint8_t xval = 0;
-    if (xleft) { uint64_t g; get_v(rec, rn, &xi, &g); xnext = g; xval = rec[xi++]; xleft--; }
+    if (xleft) { uint64_t g = 0; if (get_v(rec, rn, &xi, &g) || xi >= rn) goto bad; xnext = g; xval = rec[xi++]; xleft--; }
     int pending = (h->flags & 1) != 0;
     uint32_t rmean = 8;                         /* (layout 2) the runs' running mean, times 8 */
     /* OUT: bits that go to the stream (build: written; convert: counted, and copied to k2 unless dropped) */
@@ -1499,7 +1663,7 @@ static int walk(int mode, const uint8_t *rec, size_t rn, const rhead *h, const u
             uint8_t c;
             if (lit == xnext) {
                 c = xval;
-                if (xleft) { uint64_t g; get_v(rec, rn, &xi, &g); xnext += g; xval = rec[xi++]; xleft--; } else xnext = UINT64_MAX;
+                if (xleft) { uint64_t g = 0; if (get_v(rec, rn, &xi, &g) || xi >= rn) goto bad; xnext += g; xval = rec[xi++]; xleft--; } else xnext = UINT64_MAX;
             } else {
                 if (pos >= cn) { seterr(err, errlen, "rar3: a literal past the unit's content"); goto fail; }
                 c = W[pos];
@@ -1609,11 +1773,11 @@ static int walk(int mode, const uint8_t *rec, size_t rn, const rhead *h, const u
                 /* predicted: the bits made again from it must be these (the low distance's two codings: a choice bit) */
                 int flag = pd == dist;
                 if (flag) {
-                    bitw t;
-                    memset(&t, 0, sizeof t);
+                    bitw tw;
+                    memset(&tw, 0, sizeof tw);
                     uint64_t pl = prevlow, lr = lowrep;
-                    int ok = put_dist(&t, hd, hl, dist, &pl, &lr, used16) == 0;
-                    bw_pad(&t);
+                    int ok = put_dist(&tw, hd, hl, dist, &pl, &lr, used16) == 0;
+                    bw_pad(&tw);
                     uint64_t nb = b1 - b0;
                     /* compare t's bits with the kept bits [b0, b1) */
                     kbr K2 = K;
@@ -1621,13 +1785,13 @@ static int walk(int mode, const uint8_t *rec, size_t rn, const rhead *h, const u
                     for (uint64_t q = 0; ok && q < nb; q += 16) {
                         unsigned m = nb - q > 16 ? 16 : (unsigned)(nb - q);
                         uint32_t a = kb_peek16(&K2) >> (16 - m);
-                        kbr T = { t.p, t.n, q, (uint64_t)t.n * 8 };
+                        kbr T = { tw.p, tw.n, q, (uint64_t)tw.n * 8 };
                         uint32_t bb = kb_peek16(&T) >> (16 - m);
                         ok = a == bb;
                         K2.bit += m;
                     }
-                    if (t.fail || bw_bits(&t) < nb) ok = 0;
-                    free(t.p);
+                    if (tw.fail || bw_bits(&tw) < nb) ok = 0;
+                    free(tw.p);
                     flag = ok;
                 }
                 bw_put(k2, (uint32_t)flag, 1);

@@ -604,19 +604,17 @@ static int block_model(r3ppm *p, int flags, int maxmb)
     return p->started ? 0 : -1;
 }
 
-int r3ppm_start(r3ppm *p, int flags, r3ppm_getc getc, void *gctx, int *esc)
+int r3ppm_start(r3ppm *p, int flags, r3ppm_getc getc, void *gctx, int *esc, int *maxmbp)
 {
     int maxmb = 0;
     p->getc = getc; p->gctx = gctx; p->encoding = 0;
-    if (flags & 0x20) { maxmb = getc(gctx); if (maxmb < 0) return -1; }
+    if (flags & 0x20) { maxmb = getc(gctx); if (maxmb < 0) return -1; *maxmbp = maxmb; }
     if (flags & 0x40) { int e = getc(gctx); if (e < 0) return -1; *esc = e; }
     p->low = p->code = 0;
     p->range = 0xffffffffu;
     for (int i = 0; i < 4; i++) { int c = getc(gctx); p->code = (p->code << 8) | (uint32_t)(c < 0 ? 0 : c); }
     return block_model(p, flags, maxmb);
 }
-
-void r3ppm_set_input(r3ppm *p, r3ppm_getc getc, void *ctx) { p->getc = getc; p->gctx = ctx; }
 
 int r3ppm_char(r3ppm *p)
 {
