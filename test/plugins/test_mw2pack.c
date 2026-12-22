@@ -155,6 +155,87 @@ static void case_v2(void)
     }
 }
 
+/* version 3 (arc-screen1): a database, packed and stored entries mixed (a RIFF WAVE, a "1.10" record, an empty one) */
+static void case_v3(void)
+{
+    const vg_plugin *v2 = vg_plugin_find("MW2PACK", 2);
+    P = vg_plugin_find("MW2PACK", 3);
+    CHECK(P && v2 && P->decode);
+    if (!P || !v2) return;
+    ptest_buf a = { 0 }, body = { 0 };
+    unsigned char wav[200], rec110[50];
+    memcpy(wav, "RIFF", 4); p32(wav + 4, 192); memcpy(wav + 8, "WAVEfmt ", 8);
+    for (int i = 16; i < 200; ++i) wav[i] = (unsigned char)(i * 13);
+    memcpy(rec110, "1.10", 4);
+    for (int i = 4; i < 50; ++i) rec110[i] = (unsigned char)(i < 20 ? 0 : 'a' + i % 26);
+    uint32_t offs[6];
+    const uint32_t te = 4 + 4 * 6;
+    for (int i = 0; i < 6; ++i) {
+        offs[i] = te + (uint32_t)body.n;
+        if (i == 0) { w32(&body, 4000); pack(&body, D, 4000, 0); }
+        else if (i == 1) wbytes(&body, wav, sizeof wav);
+        else if (i == 2) { w32(&body, 3000); pack_okumura(&body, D + 1000, 3000, 0); }
+        else if (i == 3) wbytes(&body, rec110, sizeof rec110);
+        else if (i == 4) { /* an empty entry */ }
+        else { w32(&body, 2500); pack(&body, D + 2000, 2500, 1); }
+    }
+    w32(&a, 6);
+    for (int i = 0; i < 6; ++i) w32(&a, offs[i]);
+    wbytes(&a, body.p, body.n);
+    free(body.p);
+    ptest_mem m;
+    vg_reader rd = ptest_reader(&m, a.p, a.n);
+    CHECK(P->recognise(&rd) == 1 && v2->recognise(&rd) == 0);
+    listing l;
+    char err[256], stats[256] = "";
+    CHECK(do_list(a.p, a.n, &l, err) == VG_OK && l.n == 6 && l.order_ok);
+    ptest_buf c, rec;
+    CHECK(round_trip("mw2-v3", a.p, a.n, &c, &rec, 60, stats));
+    if (!strstr(stats, "6 entries, 3 stored")) { CHECK(0); fprintf(stderr, "  %s\n", stats); }
+    check_member(&l, &c, "00.pcx", D, 4000);
+    check_member(&l, &c, "01.wav", wav, sizeof wav);
+    check_member(&l, &c, "02.pcx", D + 1000, 3000);
+    check_member(&l, &c, "03.bin", rec110, sizeof rec110);
+    check_member(&l, &c, "04.bin", NULL, 0);
+    check_member(&l, &c, "05.bin", D + 2000, 2500);
+    /* the content is the members back to back: the stored entries' bytes are not kept in the record too */
+    CHECK(c.n == 4000 + 200 + 3000 + 50 + 2500 && rec.n < a.n - 250);
+    free_listing(&l); free(c.p); free(rec.p);
+    fuzz_archive("mw2-v3", a.p, a.n, 90);
+    fuzz_record("mw2-v3", a.p, a.n, 200);
+    /* every packed entry made stored (its size one more: its stream no longer makes it): no packed entry, not version 3's */
+    ptest_buf b = { 0 };
+    wbytes(&b, a.p, a.n);
+    p32(b.p + offs[0], 4001); p32(b.p + offs[2], 3001); p32(b.p + offs[5], 2501);
+    rd = ptest_reader(&m, b.p, b.n);
+    CHECK(P->recognise(&rd) == 0 && do_list(b.p, b.n, &l, err) == VG_ERR);
+    free_listing(&l);
+    /* one of them left packed: version 3's again, the other two now stored members */
+    p32(b.p + offs[2], 3000);
+    rd = ptest_reader(&m, b.p, b.n);
+    CHECK(P->recognise(&rd) == 1 && do_list(b.p, b.n, &l, err) == VG_OK && find_member(&l, "00.bin") && find_member(&l, "00.bin")->size == offs[1] - offs[0]);
+    CHECK(round_trip("mw2-v3-stored", b.p, b.n, &c, &rec, 20, stats));
+    free_listing(&l); free(c.p); free(rec.p);
+    /* an offset going down, the first offset not the table's end: not this format */
+    memcpy(b.p, a.p, a.n);
+    p32(b.p + 12, offs[2] - 1); p32(b.p + 8, offs[2]);
+    rd = ptest_reader(&m, b.p, b.n);
+    CHECK(P->recognise(&rd) == 0);
+    memcpy(b.p, a.p, a.n);
+    p32(b.p + 4, te + 4);
+    rd = ptest_reader(&m, b.p, b.n);
+    CHECK(P->recognise(&rd) == 0);
+    /* the version 2 sets are version 3's too, with the same members */
+    const size_t sizes[3] = { 9000, 5000, 3000 };
+    ptest_buf s2 = make_set(sizes, 3, 2);
+    rd = ptest_reader(&m, s2.p, s2.n);
+    CHECK(P->recognise(&rd) == 1 && do_list(s2.p, s2.n, &l, err) == VG_OK && find_member(&l, "02.bin") && l.n == 3);
+    free_listing(&l);
+    CHECK(round_trip("mw2-v3-set", s2.p, s2.n, &c, &rec, 20, stats));
+    free(c.p); free(rec.p); free(s2.p);
+    free(b.p); free(a.p);
+}
+
 int main(int argc, char **argv)
 {
     /* a PCX-like start (0A first), zero runs, repeats and noise */
@@ -216,6 +297,8 @@ int main(int argc, char **argv)
     free(a.p);
     fprintf(stderr, "MW2PACK 2\n");
     case_v2();
+    fprintf(stderr, "MW2PACK 3\n");
+    case_v3();
     for (int i = 1; i < argc; ++i) real_file(argv[i], NULL);
     return PTEST_DONE();
 }

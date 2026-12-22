@@ -461,6 +461,7 @@ extern const vg_plugin vg_plugin_cricsb;
 extern const vg_plugin vg_plugin_fpdat;
 extern const vg_plugin vg_plugin_fpdatraw;
 extern const vg_plugin vg_plugin_gmswin;
+extern const vg_plugin vg_plugin_mw2pack3;
 /* (end arc-screen1) */
 /* (end archives-1221) */
 const vg_plugin *const vg_plugins[] = {
@@ -916,6 +917,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_fpdat,
     &vg_plugin_fpdatraw,
     &vg_plugin_gmswin,
+    &vg_plugin_mw2pack3,
     /* (end arc-screen1) */
     /* (end archives-1221) */
     NULL

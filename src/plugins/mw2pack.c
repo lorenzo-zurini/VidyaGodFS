@@ -1,4 +1,4 @@
-/* mw2pack.c - the MW2PACK format plugin, versions 1 and 2 (vgplugin.h): MechWarrior 2: Mercenaries' packed picture sets
+/* mw2pack.c - the MW2PACK format plugin, versions 1, 2 and 3 (vgplugin.h; version 3 at the end of this file): MechWarrior 2: Mercenaries' packed picture sets
  * (SHELLFIX.MW2: five 640 x 480 PCX pictures). A coded format over segrec.h; it reads no side inputs.
  *
  * THE FORMAT (found from the file; little-endian): the count N, N offsets of the entries (the first right after the
@@ -418,5 +418,193 @@ const vg_plugin vg_plugin_mw2pack2 = {
     "MechWarrior 2: Mercenaries' packed picture set (SHELLFIX.MW2), as version 1, each stream's record LZSS.C's tree's "
     "prediction and its corrections (layout MW2PACK/2); reads version 1's records too",
     mwp_recognise, mwp_list, mwp2_decode, mwp2_encoded_size, mwp2_encoder_open, mwp_encode, mwp_encoder_close,
+    0, NULL, NULL, NULL, NULL   /* no side inputs */
+};
+
+/* ---- arc-screen1 (12-22): VERSION 3, the databases ----------------------------------------------------------------
+ *
+ * MechWarrior 2's, MechWarrior 2: Mercenaries' and Interstate '76's DATABASE.MW2 (3.9, 16.2 and 8.2 MB; the games' 3D
+ * objects, pictures, sounds and settings) are the same table, but not every entry is packed: an entry is either PACKED
+ * (its decoded size, then an LZSS stream that makes exactly that many bytes and ends exactly at the entry's end, as
+ * above) or STORED (its bytes as they are: RIFF WAVE sounds, "1.10" records, an MZ program). Versions 1 and 2 refuse a
+ * set with a stored entry. Version 3 takes both: a packed entry as version 2 does (its 4-byte size RAW, its stream one
+ * coded segment, the ops or the prediction, whichever is smaller), a stored entry as one SR_STORED segment (its bytes
+ * the content's). RECORD LAYOUT MW2PACK/3: segrec's, trailer magic "VGMW2PK3", the segment kinds of layout 2 and
+ * SR_STORED. MEMBERS: "<entry>.<ext>", the entry's number in as many digits as the last one's (2 at least), the
+ * extension from the member's first bytes: pcx (0A), wav (RIFF....WAVE), exe (MZ), pif (PIFF), else bin. Recognised: the
+ * table as above (N of 1 to 4096, offsets ascending from the table's end), and at least one packed entry (a table of
+ * stored entries only is any file that begins with a small number). Every packed stream decodes from its own start (an
+ * entry is at most 64 MiB; the largest real one 2.6 MB): seeking restarts at the entry.
+ */
+typedef struct mw3e { uint64_t at, n, dn; int packed; } mw3e;
+typedef struct mw3 { mw3e *e; size_t ne; uint64_t table_end; size_t npacked; } mw3;
+
+static void mw3_free(mw3 *z) { free(z->e); memset(z, 0, sizeof *z); }
+
+/* the table and every entry's kind (a packed entry's stream decoded to tell); dec: when given, each packed entry's
+ * decoded first 4 bytes go to dec[i] (for the names) */
+static int mw3_open(const vg_reader *c, mw3 *z, unsigned char (*head)[4])
+{
+    memset(z, 0, sizeof *z);
+    unsigned char h[4];
+    if (c->size < 16 || c->read(c->ctx, 0, h, 4) != VG_OK) return 0;
+    const uint64_t n = le32(h);
+    if (n == 0 || n > MW_MAX || 4 + 4 * n > c->size) return 0;
+    unsigned char *t = malloc(4 * n);
+    z->e = calloc(n, sizeof *z->e);
+    if (!t || !z->e || c->read(c->ctx, 4, t, 4 * n) != VG_OK) goto bad;
+    z->table_end = 4 + 4 * n;
+    z->ne = n;
+    for (uint64_t i = 0; i < n; ++i) {
+        const uint64_t at = le32(t + 4 * i), next = i + 1 < n ? le32(t + 4 * i + 4) : c->size;
+        if ((i == 0 && at != z->table_end) || next > c->size || next < at) goto bad;
+        mw3e *e = &z->e[i];
+        e->at = at; e->n = next - at; e->packed = 0;
+        if (head) memset(head[i], 0, 4);
+        if (e->n >= 6 && e->n - 4 <= SR_MAX_SEG) {
+            unsigned char sz[4];
+            if (c->read(c->ctx, at, sz, 4) != VG_OK) goto bad;
+            const uint64_t dn = le32(sz);
+            if (dn >= 1 && dn <= SR_MAX_SEG && dn <= (e->n - 4) * 9) {   /* (8 items a flag byte: at most 18 bytes per 2) */
+                unsigned char *s = malloc((size_t)e->n - 4), *d = malloc((size_t)dn);
+                if (!s || !d) { free(s); free(d); goto bad; }
+                if (c->read(c->ctx, at + 4, s, (size_t)e->n - 4) == VG_OK && mw_decode(s, (size_t)e->n - 4, d, (size_t)dn, NULL, NULL) == 0) {
+                    e->packed = 1; e->dn = dn; z->npacked++;
+                    if (head) memcpy(head[i], d, dn < 4 ? (size_t)dn : 4);
+                }
+                free(s); free(d);
+            }
+        }
+        if (!e->packed) {
+            e->dn = e->n;
+            if (head && e->n) { if (c->read(c->ctx, at, head[i], e->n < 4 ? (size_t)e->n : 4) != VG_OK) goto bad; }
+        }
+    }
+    free(t);
+    return 1;
+bad:
+    free(t);
+    mw3_free(z);
+    return 0;
+}
+
+static int mw3_recognise(const vg_reader *c)
+{
+    mw3 z;
+    int ok = mw3_open(c, &z, NULL) && z.npacked > 0;
+    mw3_free(&z);
+    return ok;
+}
+
+static const char *mw3_ext(const unsigned char *h, uint64_t n)
+{
+    if (n >= 1 && h[0] == 0x0A) return "pcx";
+    if (n >= 4 && !memcmp(h, "RIFF", 4)) return "wav";
+    if (n >= 2 && h[0] == 'M' && h[1] == 'Z') return "exe";
+    if (n >= 4 && !memcmp(h, "PIFF", 4)) return "pif";
+    return "bin";
+}
+
+static int mw3_list(const vg_reader *c, vg_member_fn fn, void *user, char *err, size_t errlen)
+{
+    mw3 z;
+    unsigned char (*head)[4] = NULL;
+    unsigned char h0[4];
+    if (c->size < 16 || c->read(c->ctx, 0, h0, 4) != VG_OK || le32(h0) == 0 || le32(h0) > MW_MAX || !(head = malloc((size_t)le32(h0) * 4))) {
+        sr_seterr(err, errlen, "mw2pack: not a MechWarrior 2 database (a table of entries, packed or stored)");
+        return VG_ERR;
+    }
+    if (!mw3_open(c, &z, head) || !z.npacked) {
+        free(head);
+        mw3_free(&z);
+        sr_seterr(err, errlen, "mw2pack: not a MechWarrior 2 database (a table of entries, packed or stored, one packed at least)");
+        return VG_ERR;
+    }
+    int w = 2;
+    for (size_t k = z.ne - 1; k >= 100; k /= 10) ++w;
+    sr_list *l = sr_list_new();
+    int rc = VG_ERR;
+    uint64_t at = 0;
+    if (!l) { sr_seterr(err, errlen, "mw2pack: out of memory"); goto done; }
+    for (size_t i = 0; i < z.ne; ++i) {
+        char nm[32];
+        int k = snprintf(nm, sizeof nm, "%0*zu.%s", w, i, mw3_ext(head[i], z.e[i].dn));
+        if (sr_list_add(l, (const unsigned char *)nm, (size_t)k, at, z.e[i].dn, err, errlen) != VG_OK) goto done;
+        at += z.e[i].dn;
+    }
+    rc = sr_list_emit(l, fn, user, err, errlen);
+done:
+    sr_list_free(l);
+    free(head);
+    mw3_free(&z);
+    return rc;
+}
+
+static int seg_check3(const sr_seg *s, char *err, size_t errlen) { return seg_check2(s, err, errlen); }
+static const sr_plugin SP_MW3 = { "mw2pack", { 'V', 'G', 'M', 'W', '2', 'P', 'K', '3' }, 2, gen, NULL, NULL, seg_check3 };
+
+static int mw3_decode(const vg_reader *c, vg_writer *content, vg_writer *record, char *err, size_t errlen)
+{
+    mw3 z;
+    if (!mw3_open(c, &z, NULL) || !z.npacked) { mw3_free(&z); sr_seterr(err, errlen, "mw2pack: not a MechWarrior 2 database (a table of entries, packed or stored, one packed at least)"); return VG_ERR; }
+    int rc = VG_ERR;
+    uint64_t npred = 0, nops = 0, nstored = 0;
+    sr_build *b = sr_build_new(&SP_MW3, content, record, NULL, 0, err, errlen);
+    if (!b) goto done;
+    if (sr_raw(b, c, 0, z.table_end, err, errlen) != VG_OK) goto done;
+    for (size_t i = 0; i < z.ne; ++i) {
+        const mw3e *e = &z.e[i];
+        if (!e->packed) {
+            if (e->n && sr_stored(b, c, e->at, e->n, err, errlen) != VG_OK) goto done;
+            ++nstored;
+            continue;
+        }
+        const uint64_t sn = e->n - 4;
+        unsigned char *s = malloc((size_t)sn), *d = malloc((size_t)e->dn), *ops = malloc((size_t)sn);
+        size_t on = 0;
+        int ok = s && d && ops && sr_raw(b, c, e->at, 4, err, errlen) == VG_OK && sr_rd(c, e->at + 4, s, (size_t)sn) == VG_OK;
+        if (ok && mw_decode(s, (size_t)sn, d, (size_t)e->dn, ops, &on) != 0) { sr_seterr(err, errlen, "mw2pack: entry %zu does not decode to its %llu bytes", i, (unsigned long long)e->dn); ok = 0; }
+        int put = 0;
+        if (ok) {   /* the predicted record when it is the smaller and makes the stream again */
+            mwitem *it = malloc((size_t)e->dn * sizeof *it);
+            mwpred P = { NULL, NULL };
+            unsigned pad = 0;
+            unsigned char *pr = NULL;
+            size_t prn = 0;
+            size_t ni = it ? mw_items(ops, on, (size_t)e->dn, it, &pad) : SIZE_MAX;
+            if (ni != SIZE_MAX && mw_predict(d, (size_t)e->dn, &P) == 0) pr = mw_pred_record(&P, it, ni, pad, &prn);
+            free(it); free(P.pos); free(P.len);
+            if (pr && prn < on) {
+                const int chk = sr_check(b, sr_build_count(b), SR_CODED + 1, 0, s, sn, d, e->dn, pr, prn, err, errlen);
+                if (chk < 0) ok = 0;
+                else if (chk > 0) { ok = sr_put(b, SR_CODED + 1, 0, sn, d, e->dn, pr, prn, err, errlen) == VG_OK; put = 1; ++npred; }
+            }
+            free(pr);
+        }
+        if (ok && !put) {
+            const int chk = sr_check(b, sr_build_count(b), SR_CODED, 0, s, sn, d, e->dn, ops, on, err, errlen);
+            ok = chk > 0 && sr_put(b, SR_CODED, 0, sn, d, e->dn, ops, on, err, errlen) == VG_OK;
+            ++nops;
+        }
+        free(s); free(d); free(ops);
+        if (!ok) goto done;
+    }
+    rc = sr_finish(b, c->size, err, errlen);
+    if (rc == VG_OK) sr_seterr(err, errlen, "mw2pack: %zu entries, %llu stored, %llu packed predicted, %llu packed as ops", z.ne, (unsigned long long)nstored,
+                                (unsigned long long)npred, (unsigned long long)nops);
+done:
+    sr_build_free(b);
+    mw3_free(&z);
+    return rc;
+}
+
+static uint64_t mw3_encoded_size(const vg_reader *ct, const vg_reader *rc, char *err, size_t errlen) { return sr_encoded_size(&SP_MW3, ct, rc, err, errlen); }
+static void *mw3_encoder_open(const vg_reader *ct, const vg_reader *rc, char *err, size_t errlen) { return sr_enc_open(&SP_MW3, ct, rc, err, errlen); }
+
+const vg_plugin vg_plugin_mw2pack3 = {
+    VG_PLUGIN_ABI, "MW2PACK", 3,
+    "MechWarrior 2 and Interstate '76 packed sets and databases (DATABASE.MW2, SHELLFIX.MW2: a table, each entry a size "
+    "and an LZSS stream, or stored): every entry (layout MW2PACK/3)",
+    mw3_recognise, mw3_list, mw3_decode, mw3_encoded_size, mw3_encoder_open, mwp_encode, mwp_encoder_close,
     0, NULL, NULL, NULL, NULL   /* no side inputs */
 };
