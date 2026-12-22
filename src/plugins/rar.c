@@ -572,6 +572,158 @@ static int check2(const sr_seg *s, char *err, size_t errlen)
 
 static const sr_plugin SP2 = { "rar", { 'V', 'G', 'R', 'A', 'R', '0', '0', '2' }, 1, gen2, NULL, NULL, check2 };
 
+/* ---- version 3: R3LZ/2 units, the window before each named by its record ---------------------------------------- *
+ * A version 3 coded segment's record bytes: its WINDOW SPEC (varints: the number of parts, then per part, oldest first,
+ * how many segments back it is and how many bytes it gives: the last bytes of that segment's window bytes; a coded
+ * segment's window bytes are its content with its transforms undone, rar3.h's r3_window; a kept one's its content), then
+ * its R3LZ/2 record. */
+
+typedef struct g3state {
+    const unsigned char *dec_pw;   /* (decode) the window, as the plugin keeps it */
+    size_t dec_pwn;
+    uint64_t cache_i;              /* (encode) the window bytes of the last segment made, and its index */
+    unsigned char *cache; size_t cache_n;
+    unsigned char *pw; size_t pwcap;
+} g3state;
+
+static void *g3_new(const unsigned char *head, size_t n, char *err, size_t errlen)
+{
+    (void)head; (void)n;
+    g3state *g = calloc(1, sizeof *g);
+    if (!g) sr_seterr(err, errlen, "rar: out of memory");
+    else g->cache_i = UINT64_MAX;
+    return g;
+}
+static void g3_free(void *st) { g3state *g = st; if (g) { free(g->cache); free(g->pw); free(g); } }
+
+static int spec_len(const unsigned char *rec, size_t rn, size_t *at, uint64_t *parts, uint64_t *back, uint64_t *nb, size_t maxp)
+{
+    size_t i = 0;
+    uint64_t m;
+    if (sr_get_v(rec, rn, &i, &m) != VG_OK || m > maxp) return -1;
+    for (uint64_t k = 0; k < m; ++k)
+        if (sr_get_v(rec, rn, &i, &back[k]) != VG_OK || sr_get_v(rec, rn, &i, &nb[k]) != VG_OK || !back[k] || nb[k] > (4u << 20)) return -1;
+    *parts = m;
+    *at = i;
+    return 0;
+}
+
+#define MAXPARTS 4096
+
+static int gen3(void *state, sr_src *src, uint64_t i, const sr_seg *s, const unsigned char *content, const unsigned char *rec,
+                unsigned char *out, char *err, size_t errlen)
+{
+    g3state *g = state;
+    uint64_t m, *back = malloc(2 * MAXPARTS * sizeof *back), *nb;
+    size_t at;
+    if (!back) { sr_seterr(err, errlen, "rar: out of memory"); return VG_ERR; }
+    nb = back + MAXPARTS;
+    int rc = VG_ERR;
+    if (spec_len(rec, (size_t)s->r_n, &at, &m, back, nb, MAXPARTS)) { sr_seterr(err, errlen, "rar: a unit's window does not read"); goto done; }
+    uint64_t total = 0;
+    for (uint64_t k = 0; k < m; ++k) total += nb[k];
+    if (total > (4u << 20)) { sr_seterr(err, errlen, "rar: a unit's window is too long"); goto done; }
+    const unsigned char *pw;
+    if (g->dec_pw) {
+        if (g->dec_pwn != total) { sr_seterr(err, errlen, "rar: a unit's window is not the one kept"); goto done; }
+        pw = g->dec_pw;
+    } else {
+        if (g->pwcap < total + 1) { unsigned char *q = realloc(g->pw, (size_t)total + 1); if (!q) { sr_seterr(err, errlen, "rar: out of memory"); goto done; } g->pw = q; g->pwcap = (size_t)total + 1; }
+        size_t w = 0;
+        for (uint64_t k = 0; k < m; ++k) {
+            if (back[k] > i) { sr_seterr(err, errlen, "rar: a unit's window names no segment"); goto done; }
+            uint64_t j = i - back[k];
+            if (j == g->cache_i) {
+                if (nb[k] > g->cache_n) goto bad;
+                memcpy(g->pw + w, g->cache + g->cache_n - nb[k], (size_t)nb[k]);
+            } else {
+                const sr_seg *sj;
+                const unsigned char *cj, *rj;
+                if (sr_fetch(src, j, &sj, &cj, &rj, err, errlen) != VG_OK) goto done;
+                if (nb[k] > sj->c_n) goto bad;
+                if (sj->kind == SR_KEEP) memcpy(g->pw + w, cj + sj->c_n - nb[k], (size_t)nb[k]);
+                else {
+                    uint64_t m2, b2[1], n2[1];
+                    size_t at2 = 0;
+                    unsigned char *wj = malloc(sj->c_n ? (size_t)sj->c_n : 1);
+                    uint64_t *bb = malloc(2 * MAXPARTS * sizeof *bb);
+                    (void)b2; (void)n2;
+                    if (!wj || !bb) { free(wj); free(bb); sr_seterr(err, errlen, "rar: out of memory"); goto done; }
+                    int r = spec_len(rj, (size_t)sj->r_n, &at2, &m2, bb, bb + MAXPARTS, MAXPARTS) ? -1
+                          : r3_window(rj + at2, (size_t)sj->r_n - at2, cj, (size_t)sj->c_n, wj, err, errlen);
+                    free(bb);
+                    if (r) { free(wj); goto bad; }
+                    memcpy(g->pw + w, wj + sj->c_n - nb[k], (size_t)nb[k]);
+                    free(wj);
+                }
+            }
+            w += (size_t)nb[k];
+        }
+        pw = g->pw;
+    }
+    if (r3_build2(rec + at, (size_t)s->r_n - at, content, (size_t)s->c_n, pw, (size_t)total, out, (size_t)s->n, err, errlen)) goto done;
+    if (!g->dec_pw) {   /* this unit's window bytes, for the next */
+        unsigned char *q = realloc(g->cache, s->c_n ? (size_t)s->c_n : 1);
+        if (q) {
+            g->cache = q;
+            if (r3_window(rec + at, (size_t)s->r_n - at, content, (size_t)s->c_n, g->cache, err, errlen) == 0) { g->cache_i = i; g->cache_n = (size_t)s->c_n; }
+            else g->cache_i = UINT64_MAX;
+        }
+    }
+    rc = VG_OK;
+    goto done;
+bad:
+    sr_seterr(err, errlen, "rar: a unit's window does not read");
+done:
+    free(back);
+    return rc;
+}
+
+static int check3(const sr_seg *s, char *err, size_t errlen)
+{
+    if (s->kind != SR_CODED || s->arg != 0 || s->r_n < 4 || s->c_n > R3_MAX_UNIT) { sr_seterr(err, errlen, "rar: a segment's sizes do not fit its kind"); return VG_ERR; }
+    return VG_OK;
+}
+
+static const sr_plugin SP3 = { "rar", { 'V', 'G', 'R', 'A', 'R', '0', '0', '3' }, 1, gen3, g3_new, g3_free, check3 };
+
+/* (version 3, decode) the window of the group being decoded: its last bytes, and which segments gave them */
+typedef struct gwin {
+    unsigned char *b; size_t n, cap;
+    uint64_t *seg, *cnt; size_t np, cp;
+    uint32_t dict;
+} gwin;
+
+static void gw_reset(gwin *g, uint32_t dict) { g->n = 0; g->np = 0; g->dict = dict; }
+static void gw_free(gwin *g) { free(g->b); free(g->seg); free(g->cnt); memset(g, 0, sizeof *g); }
+static int gw_add(gwin *g, uint64_t seg, const unsigned char *w, size_t n)
+{
+    if (!n) return 0;
+    if (n > g->dict) { w += n - g->dict; n = g->dict; }
+    if (g->n + n > g->dict) {   /* drop from the front */
+        size_t drop = g->n + n - g->dict;
+        memmove(g->b, g->b + drop, g->n - drop);
+        g->n -= drop;
+        while (drop && g->np) {
+            if (g->cnt[0] <= drop) { drop -= (size_t)g->cnt[0]; memmove(g->seg, g->seg + 1, (g->np - 1) * sizeof *g->seg); memmove(g->cnt, g->cnt + 1, (g->np - 1) * sizeof *g->cnt); g->np--; }
+            else { g->cnt[0] -= drop; drop = 0; }
+        }
+    }
+    if (g->cap < g->n + n) { size_t c = g->cap ? g->cap : 65536; while (c < g->n + n) c *= 2; unsigned char *q = realloc(g->b, c); if (!q) return -1; g->b = q; g->cap = c; }
+    memcpy(g->b + g->n, w, n);
+    g->n += n;
+    if (g->np == g->cp) {
+        size_t c = g->cp ? g->cp * 2 : 64;
+        uint64_t *a = realloc(g->seg, c * sizeof *a);
+        if (a) g->seg = a;
+        uint64_t *b2 = a ? realloc(g->cnt, c * sizeof *b2) : NULL;
+        if (!a || !b2) return -1;
+        g->cnt = b2; g->cp = c;
+    }
+    g->seg[g->np] = seg; g->cnt[g->np] = n; g->np++;
+    return 0;
+}
+
 /* one compressed file being decoded: its pieces (container ranges) and where the decode stands */
 typedef struct cfile {
     const vg_reader *c;
@@ -585,6 +737,9 @@ typedef struct cfile {
     r3_unit *q; unsigned char **qrec; size_t nq, cq;        /* units waiting for their content */
     unsigned char *pk, *chk; size_t pkcap;
     uint32_t crc;
+    int v3;                   /* version 3: units are R3LZ/2, the window kept in gw */
+    gwin *gw;
+    unsigned char *wbuf; size_t wcap;
     uint64_t kept_units, coded_units;
     char *err; size_t errlen;
     int failed;
@@ -675,13 +830,44 @@ static int cf_put(cfile *F, const r3_unit *u, const unsigned char *rec)
         uint64_t cat = F->a->p[pi].at + (at - o);
         if (sr_rd(F->c, cat, F->pk, (size_t)n) != VG_OK) return -1;
         int done = 0;
-        if (u->kind == R3_UNIT_LZ && rec) {
-            int r = sr_check(F->b, sr_build_count(F->b), SR_CODED, 0, F->pk, n, content, u->out_n, rec, u->rec_n, F->err, F->errlen);
+        uint64_t segi = sr_build_count(F->b);
+        if (u->kind == R3_UNIT_LZ && rec && !F->v3) {
+            int r = sr_check(F->b, segi, SR_CODED, 0, F->pk, n, content, u->out_n, rec, u->rec_n, F->err, F->errlen);
             if (r < 0) return -1;
             if (r) {
                 if (sr_put(F->b, SR_CODED, 0, n, content, u->out_n, rec, u->rec_n, F->err, F->errlen) != VG_OK) return -1;
                 done = 1;
                 F->coded_units++;
+            }
+        } else if (u->kind == R3_UNIT_LZ && rec) {
+            /* the window spec, then the unit as R3LZ/2 over the window kept */
+            gwin *g = F->gw;
+            unsigned char *r2 = NULL;
+            size_t r2n = 0;
+            char e2[256];
+            if (r3_convert2(rec, u->rec_n, content, (size_t)u->out_n, g->b, g->n, g->dict, &r2, &r2n, e2, sizeof e2) == 0) {
+                size_t specmax = 10 + 20 * g->np;
+                unsigned char *sr = malloc(specmax + r2n);
+                if (!sr) { free(r2); return -1; }
+                size_t k2 = sr_put_v(sr, g->np);
+                for (size_t q = 0; q < g->np; ++q) { k2 += sr_put_v(sr + k2, segi - g->seg[q]); k2 += sr_put_v(sr + k2, g->cnt[q]); }
+                memcpy(sr + k2, r2, r2n);
+                free(r2);
+                g3state *gs = sr_build_state(F->b);
+                gs->dec_pw = g->b ? g->b : (const unsigned char *)"";
+                gs->dec_pwn = g->n;
+                int r = sr_check(F->b, segi, SR_CODED, 0, F->pk, n, content, u->out_n, sr, k2 + r2n, F->err, F->errlen);
+                gs->dec_pw = NULL;
+                if (r < 0) { free(sr); return -1; }
+                if (r) {
+                    if (sr_put(F->b, SR_CODED, 0, n, content, u->out_n, sr, k2 + r2n, F->err, F->errlen) != VG_OK) { free(sr); return -1; }
+                    done = 1;
+                    F->coded_units++;
+                    /* its window bytes */
+                    if (F->wcap < u->out_n + 1) { unsigned char *q = realloc(F->wbuf, (size_t)u->out_n + 1); if (!q) { free(sr); return -1; } F->wbuf = q; F->wcap = (size_t)u->out_n + 1; }
+                    if (r3_window(rec, u->rec_n, content, (size_t)u->out_n, F->wbuf, e2, sizeof e2) || gw_add(g, segi, F->wbuf, (size_t)u->out_n)) { free(sr); return -1; }
+                }
+                free(sr);
             }
         }
         if (!done && u->kind == R3_UNIT_LZ && rec && getenv("VGRAR_DEBUG")) {
@@ -697,6 +883,7 @@ static int cf_put(cfile *F, const r3_unit *u, const unsigned char *rec)
         if (!done) {
             if (sr_keep(F->b, F->pk, n, content, cleft, F->err, F->errlen) != VG_OK) return -1;
             F->kept_units++;
+            if (F->v3 && gw_add(F->gw, segi, content, (size_t)cleft)) return -1;
         }
         content += cleft;
         cleft = 0;
@@ -744,8 +931,10 @@ static int cf_unit(void *ctx, const r3_unit *u)
     return 0;
 }
 
-static int decode_v2(const vg_reader *c, vg_writer *content, vg_writer *record, char *err, size_t errlen)
+static int decode_vn(const vg_reader *c, int v3, vg_writer *content, vg_writer *record, char *err, size_t errlen)
 {
+    gwin gw;
+    memset(&gw, 0, sizeof gw);
     rarc a;
     if (parse(c, &a, err, errlen) != VG_OK) return VG_ERR;
     int rc = VG_ERR;
@@ -755,7 +944,7 @@ static int decode_v2(const vg_reader *c, vg_writer *content, vg_writer *record, 
     memset(&F, 0, sizeof F);
     uint64_t *cuts = NULL;
     if (check_v2(&a, err, errlen) != VG_OK) goto done;
-    if (!(b = sr_build_new(&SP2, content, record, NULL, 0, err, errlen))) goto done;
+    if (!(b = sr_build_new(v3 ? &SP3 : &SP2, content, record, NULL, 0, err, errlen))) goto done;
     int decoded_before = 0;
     for (size_t i = 0; i < a.np;) {
         const rpiece *p = &a.p[i];
@@ -771,6 +960,7 @@ static int decode_v2(const vg_reader *c, vg_writer *content, vg_writer *record, 
         memset(&F, 0, sizeof F);
         F.c = c; F.a = &a; F.b = b; F.p0 = i; F.p1 = last + 1; F.next = i; F.rd_piece = i;
         F.err = err; F.errlen = errlen;
+        F.v3 = v3; F.gw = &gw;
         F.off = malloc(ndata * sizeof *F.off);
         free(cuts);
         cuts = malloc(ndata * sizeof *cuts);
@@ -782,6 +972,7 @@ static int decode_v2(const vg_reader *c, vg_writer *content, vg_writer *record, 
         r3_input in = { &F, cf_read };
         r3_sink sink = { &F, cf_out, cf_unit };
         int solid = f->solid && decoded_before;
+        if (!solid) gw_reset(&gw, f->dict >= 4096 ? (4u << 20) : f->dict << 10);
         if (r3_file(d, &in, f->data, f->unp, solid, cuts, ndata - 1, &sink, err, errlen) != 0) {
             if (!F.failed || !err[0]) {}
             goto fail_file;
@@ -797,16 +988,17 @@ static int decode_v2(const vg_reader *c, vg_writer *content, vg_writer *record, 
                     (unsigned long long)S->ppm_blocks, (unsigned long long)S->ppm_bytes, (unsigned long long)S->lit_bits, (unsigned long long)S->tok_bits,
                     (unsigned long long)S->run_bytes, (unsigned long long)S->rec_bytes, (unsigned long long)S->xlits);
         }
-        free(F.off); free(F.cb); free(F.q); free(F.qrec); free(F.pk); free(F.chk);
+        free(F.off); free(F.cb); free(F.q); free(F.qrec); free(F.pk); free(F.chk); free(F.wbuf);
         i = last + 1;
         continue;
 fail_file:
         for (size_t q = 0; q < F.nq; ++q) free(F.qrec[q]);
-        free(F.off); free(F.cb); free(F.q); free(F.qrec); free(F.pk); free(F.chk);
+        free(F.off); free(F.cb); free(F.q); free(F.qrec); free(F.pk); free(F.chk); free(F.wbuf);
         goto done;
     }
     rc = sr_finish(b, c->size, err, errlen);
 done:
+    gw_free(&gw);
     free(cuts);
     r3_free(d);
     sr_build_free(b);
@@ -814,6 +1006,10 @@ done:
     return rc;
 }
 
+static int decode_v2(const vg_reader *c, vg_writer *content, vg_writer *record, char *err, size_t errlen) { return decode_vn(c, 0, content, record, err, errlen); }
+static int decode_v3(const vg_reader *c, vg_writer *content, vg_writer *record, char *err, size_t errlen) { return decode_vn(c, 1, content, record, err, errlen); }
+static uint64_t rar_encoded_size3(const vg_reader *ct, const vg_reader *r, char *e, size_t el) { return sr_encoded_size(&SP3, ct, r, e, el); }
+static void *rar_encoder_open3(const vg_reader *ct, const vg_reader *r, char *e, size_t el) { return sr_enc_open(&SP3, ct, r, e, el); }
 static uint64_t rar_encoded_size2(const vg_reader *ct, const vg_reader *r, char *e, size_t el) { return sr_encoded_size(&SP2, ct, r, e, el); }
 static void *rar_encoder_open2(const vg_reader *ct, const vg_reader *r, char *e, size_t el) { return sr_enc_open(&SP2, ct, r, e, el); }
 
@@ -843,6 +1039,22 @@ const vg_plugin vg_plugin_rar2 = {
     decode_v2,
     rar_encoded_size2,
     rar_encoder_open2,
+    rar_encode,
+    rar_encoder_close,
+    0, NULL, NULL, NULL, NULL   /* no side inputs: a set's volumes are the container */
+};
+
+const vg_plugin vg_plugin_rar3 = {
+    VG_PLUGIN_ABI,
+    "RAR",
+    3,
+    "RAR archive or volume set as version 2, its LZ blocks' explicit distances found again by a model of the match "
+    "finder (the nearest place that matches) rather than kept: smaller records, slower to make again",
+    rar_recognise,
+    rar_list2,
+    decode_v3,
+    rar_encoded_size3,
+    rar_encoder_open3,
     rar_encode,
     rar_encoder_close,
     0, NULL, NULL, NULL, NULL   /* no side inputs: a set's volumes are the container */

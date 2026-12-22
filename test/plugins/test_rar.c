@@ -11,7 +11,7 @@
 #include "rar3.h"
 #include "rar3ppm.h"
 
-static const vg_plugin *P, *P1, *P2;
+static const vg_plugin *P, *P1, *P2, *P3;
 
 static unsigned char *bytes(size_t n, unsigned seed)
 {
@@ -65,7 +65,7 @@ static void refused(const char *label, const unsigned char *a, size_t n)
         char e2[256];
         int l = ps_list(P, a, n, &L, e2);
         /* (version 2 lists a compressed file without decoding it: only its decode refuses bad data) */
-        if (P != P2 || !strstr(label, "ompressed") && !strstr(label, "CRC-32") && !strstr(label, "cut short")) CHECK(l == VG_ERR);
+        if (P == P1 || !strstr(label, "ompressed") && !strstr(label, "CRC-32") && !strstr(label, "cut short")) CHECK(l == VG_ERR);
         ps_free_listing(&L); free(c.p); free(r.p);
     }
     fprintf(stderr, "  %s: refused (%s)\n", label, err[0] ? err : "not recognised");
@@ -477,14 +477,50 @@ static void case_filters(void)
     CHECK(r3_filter(R3F_RGB, z, 8, 3, 3) != 0);
 }
 
+/* version 3 over a stream of matches at the nearest place (as WinRAR's are, mostly): the same content, a record much
+ * smaller than version 2's, each version refusing the other's record */
+static void case_v3_smaller(void)
+{
+    r3w w = { 0 };
+    w_tables(&w);
+    /* text, then the same lines again: each match at the nearest place where its bytes are */
+    const char *words[] = { "alpha ", "beta ", "gamma ", "delta ", "epsilon ", "zeta ", "eta ", "theta " };
+    uint32_t x = 5;
+    for (int i = 0; i < 2000; ++i) { x = x * 1103515245u + 12345u; const char *t = words[(x >> 16) % 8]; for (const char *q = t; *q; ++q) w_lit(&w, (unsigned char)*q); }
+    for (int i = 0; i < 20000; ++i) {
+        x = x * 1103515245u + 12345u;
+        size_t at = 200 + (x >> 8) % (w.on - 300);
+        uint32_t len = 8 + (x >> 4) % 24;
+        /* a match to `at` (often the nearest place with those bytes: the predictor finds most of them) */
+        if (w.on - at <= 0x1fff) w_match(&w, len, (uint32_t)(w.on - at));
+        else w_lit(&w, 'x');
+    }
+    w_eof(&w, 0);
+    w_end(&w);
+    ptest_buf b = { 0 };
+    r4_marker(&b); r4_main(&b, 0);
+    put_coded(&b, "words.txt", &w, 0, 0);
+    r4_end(&b, 0);
+    ps_later_version(P2, P3, "version 3 against version 2", b.p, b.n, 1.0);
+    ptest_buf c2, r2, c3, r3;
+    char err[256];
+    if (ps_decode(P2, b.p, b.n, &c2, &r2, err) == VG_OK && ps_decode(P3, b.p, b.n, &c3, &r3, err) == VG_OK) {
+        fprintf(stderr, "  record: version 2 %zu, version 3 %zu bytes (stream %zu)\n", r2.n, r3.n, w.b.n);
+        CHECK(r3.n < r2.n);
+        free(c2.p); free(r2.p); free(c3.p); free(r3.p);
+    } else CHECK(0);
+    free(b.p); free(w.b.p); free(w.out);
+}
+
 int main(int argc, char **argv)
 {
     int v = 1, ai = 1;
     if (argc > 2 && !strcmp(argv[1], "-v")) { v = atoi(argv[2]); ai = 3; }
     P = P1 = vg_plugin_find("RAR", 1);
     P2 = vg_plugin_find("RAR", 2);
-    CHECK(P1 != NULL && P2 != NULL);
-    if (!P1 || !P2) return PTEST_DONE();
+    P3 = vg_plugin_find("RAR", 3);
+    CHECK(P1 != NULL && P2 != NULL && P3 != NULL);
+    if (!P1 || !P2 || !P3) return PTEST_DONE();
     if (ai < argc) {
         const vg_plugin *Q = vg_plugin_find("RAR", (uint32_t)v);
         CHECK(Q != NULL);
@@ -499,14 +535,17 @@ int main(int argc, char **argv)
         case_sets();
         case_refused();
     }
-    P = P2;
-    fprintf(stderr, "version 2\n");
     case_filters();
-    case_v2_lz();
-    case_v2_solid();
-    case_v2_volumes();
-    case_v2_ppm();
-    case_v2_kept_unit();
-    case_v2_refused();
+    for (int v = 2; v <= 3; ++v) {   /* version 3 decodes as version 2; its records are R3LZ/2 */
+        P = v == 2 ? P2 : P3;
+        fprintf(stderr, "version %d\n", v);
+        case_v2_lz();
+        case_v2_solid();
+        case_v2_volumes();
+        case_v2_ppm();
+        case_v2_kept_unit();
+        case_v2_refused();
+    }
+    case_v3_smaller();
     return PTEST_DONE();
 }

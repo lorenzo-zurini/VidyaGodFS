@@ -330,6 +330,7 @@ extern const vg_plugin vg_plugin_eatpk3;
 /* arc-rar */
 extern const vg_plugin vg_plugin_rar;
 extern const vg_plugin vg_plugin_rar2;
+extern const vg_plugin vg_plugin_rar3;
 /* (end arc-rar) */
 /* (end archives-1221) */
 const vg_plugin *const vg_plugins[] = {
@@ -654,6 +655,7 @@ const vg_plugin *const vg_plugins[] = {
     /* arc-rar */
     &vg_plugin_rar,
     &vg_plugin_rar2,
+    &vg_plugin_rar3,
     /* (end arc-rar) */
     /* (end archives-1221) */
     NULL

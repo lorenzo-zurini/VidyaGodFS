@@ -88,6 +88,25 @@ int r3_file(r3_dec *d, r3_input *in, uint64_t packed_n, uint64_t unp, int solid,
 /* an LZ unit's n packed bytes from its content (cn bytes) and its record. 0, or -1 with err set. */
 int r3_build(const uint8_t *rec, size_t rn, const uint8_t *content, size_t cn, uint8_t *out, size_t n, char *err, size_t errlen);
 
+/* THE MODEL LAYOUT (R3LZ/2): layout 1's head (version byte 2) up to the explicit literals, then varints: the dictionary,
+ * the number of tokens, the kept bits' count; then the kept bits, where each token's run of literals is an Elias gamma
+ * code of run + 1 (the run after the last token too), and an explicit distance the PREDICTOR finds again is not kept: a
+ * short match (two bytes, distance up to 256) keeps one bit after its symbol (1: the nearest place, 1 to 256 back, whose
+ * two bytes match; 0: its distance bits follow), a long match one bit after its length bits (1: the nearest place, up to
+ * the dictionary back, where at least its length matches (its length with the one or two bytes far distances add), as
+ * the chains of 3-byte prefixes find it within 4096 steps; then, only when a low distance symbol is read and the
+ * distance's low part equals the last one, one bit: 1 for symbol 16 (repeat), 0 for the value; 0: its distance bits
+ * follow). The predictor looks over the WINDOW: the bytes before the unit (the caller gives them: up to the dictionary,
+ * each earlier unit's window bytes, made by r3_window) and the unit's own window bytes. */
+/* the window bytes of a coded unit (its content with each transform undone): cn bytes into out */
+int r3_window(const uint8_t *rec, size_t rn, const uint8_t *content, size_t cn, uint8_t *out, char *err, size_t errlen);
+/* a layout 1 unit record as layout 2, over the window pw[0, pwn) before it and the dictionary; *out malloc'd */
+int r3_convert2(const uint8_t *rec, size_t rn, const uint8_t *content, size_t cn, const uint8_t *pw, size_t pwn, uint32_t dict,
+                uint8_t **out, size_t *outn, char *err, size_t errlen);
+/* a layout 2 unit's n packed bytes (pw: the window before it, as when it was made) */
+int r3_build2(const uint8_t *rec, size_t rn, const uint8_t *content, size_t cn, const uint8_t *pw, size_t pwn, uint8_t *out, size_t n,
+              char *err, size_t errlen);
+
 /* the standard filters (exposed for tests): the decoder's transform of data[0, n) in place (kind R3F_*, p0, p1: channels,
  * width, the R position or the file offset) and its inverse. 0, or -1 when the parameters do not fit. */
 enum { R3F_E8 = 1, R3F_E8E9 = 2, R3F_ITANIUM = 3, R3F_DELTA = 4, R3F_RGB = 5, R3F_AUDIO = 6 };

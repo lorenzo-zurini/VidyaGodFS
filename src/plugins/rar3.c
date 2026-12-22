@@ -453,7 +453,7 @@ typedef struct snap {          /* the state a unit begins from */
     uint8_t carry;             /* the packed byte's bits before `bit` (bit & 7 of them, low) */
 } snap;
 
-typedef struct xlit { uint64_t ord, out; uint8_t v; } xlit;
+typedef struct xlit { uint64_t ord, out; uint32_t inst; uint8_t v; } xlit;
 
 struct r3_dec {
     uint32_t dict;
@@ -486,6 +486,7 @@ struct r3_dec {
     uint64_t run, ntok, lits;
     xlit *xl; size_t nxl, cxl;
     finst *uf; size_t nuf, cuf;
+    size_t ucur;                       /* the instance the last literal in a block was in */
     int have_ok;
     uint64_t tok_kept_at;              /* the kept bits' length when the last item began */
     int last_item_lit;
@@ -785,6 +786,7 @@ static void unit_begin(r3_dec *d, const snap *s, const uint8_t *tables, uint64_t
     }
     if (d->nfi) memcpy(d->uf, d->fi, d->nfi * sizeof *d->fi);
     d->nuf = d->nfi;
+    d->ucur = 0;
     d->have_ok = 0;
 }
 
@@ -792,17 +794,23 @@ static inline void rec_literal(r3_dec *d, uint8_t c)
 {
     d->run++;
     d->lits++;
-    for (size_t i = 0; i < d->nuf; ++i)
+    if (!d->nuf) return;
+    /* (instances come mostly in order: the last one hit first) */
+    size_t i0 = d->ucur < d->nuf ? d->ucur : 0;
+    for (size_t k = 0; k < d->nuf; ++k) {
+        size_t i = i0 + k < d->nuf ? i0 + k : i0 + k - d->nuf;
         if (d->pos >= d->uf[i].start && d->pos < d->uf[i].start + d->uf[i].len) {
+            d->ucur = i;
             if (d->nxl == d->cxl) {
                 size_t c2 = d->cxl ? d->cxl * 2 : 1024;
                 xlit *q = realloc(d->xl, c2 * sizeof *q);
                 if (!q) { d->kept.fail = 1; return; }
                 d->xl = q; d->cxl = c2;
             }
-            d->xl[d->nxl++] = (xlit){ d->lits - 1, d->pos, c };
+            d->xl[d->nxl++] = (xlit){ d->lits - 1, d->pos, (uint32_t)i, c };
             break;
         }
+    }
 }
 
 static inline void rec_token(r3_dec *d, bitr *b)
@@ -837,8 +845,11 @@ static int unit_end(r3_dec *d, uint64_t in_end, uint64_t out_end, int ppm_next, 
     size_t nx = 0;
     for (size_t i = 0; i < d->nxl; ++i) {
         int keep = 1;
-        for (size_t j = 0; j < d->nuf && keep; ++j)
-            if (d->uf[j].transform && d->xl[i].out >= d->uf[j].start && d->xl[i].out < d->uf[j].start + d->uf[j].len) keep = 0;
+        uint32_t j0 = d->xl[i].inst;
+        if (j0 < d->nuf && d->uf[j0].transform && d->xl[i].out >= d->uf[j0].start && d->xl[i].out < d->uf[j0].start + d->uf[j0].len) keep = 0;
+        else
+            for (size_t j = 0; j < d->nuf && keep; ++j)
+                if (d->uf[j].transform && d->xl[i].out >= d->uf[j].start && d->xl[i].out < d->uf[j].start + d->uf[j].len) keep = 0;
         /* a literal past the content (it begins the next unit) is explicit whatever block it is in */
         if (d->xl[i].out >= c1) keep = 1;
         if (keep) d->xl[nx++] = d->xl[i];
@@ -957,7 +968,7 @@ int r3_file(r3_dec *d, r3_input *in, uint64_t packed_n, uint64_t unp, int solid,
                         if (!q) { seterr(err, errlen, "rar3: out of memory"); goto done; }
                         d->xl = q; d->cxl = c2;
                     }
-                    if (!d->nxl || d->xl[d->nxl - 1].ord != d->lits - 1) d->xl[d->nxl++] = (xlit){ d->lits - 1, d->pos - 1, d->last_lit };
+                    if (!d->nxl || d->xl[d->nxl - 1].ord != d->lits - 1) d->xl[d->nxl++] = (xlit){ d->lits - 1, d->pos - 1, UINT32_MAX, d->last_lit };
                 }
                 /* the straddling token's kept bits */
                 uint64_t tk0 = d->tok_kept_at, tk1 = bw_bits(&d->kept);
@@ -992,7 +1003,7 @@ int r3_file(r3_dec *d, r3_input *in, uint64_t packed_n, uint64_t unp, int solid,
                                 if (!q) { seterr(err, errlen, "rar3: out of memory"); goto done; }
                                 d->xl = q; d->cxl = c2;
                             }
-                            d->xl[d->nxl++] = (xlit){ 0, at, d->last_lit };
+                            d->xl[d->nxl++] = (xlit){ 0, at, UINT32_MAX, d->last_lit };
                             break;
                         }
                 } else {
@@ -1250,72 +1261,218 @@ static int get_v(const uint8_t *p, size_t n, size_t *i, uint64_t *v)
 
 typedef struct gtr { uint8_t kind; uint64_t off, len; uint32_t p0, p1; } gtr;
 
-int r3_build(const uint8_t *rec, size_t rn, const uint8_t *content, size_t cn, uint8_t *out, size_t n, char *err, size_t errlen)
+/* a unit record's head (both layouts) */
+typedef struct rhead {
+    int layout;                /* 1 or 2 */
+    uint64_t flags, cbits, skip, lastlen, prevlow, lowrep, nt, nx, ntok, frun, kbits, dict;
+    uint8_t carry;
+    uint8_t tables[HT];
+    gtr *tr;
+    size_t xat, runs_at, kept_at;
+} rhead;
+
+static int parse_head(const uint8_t *rec, size_t rn, size_t cn, rhead *h, char *err, size_t errlen)
 {
     size_t i = 3;
-    uint64_t flags, cbits, skip, lastlen, prevlow, lowrep, nt, nx, ntok, frun, kbits;
-    uint8_t carry;
-    int rc = -1;
-    uint8_t *win = NULL;
-    gtr *tr = NULL;
-    bitw w;
-    memset(&w, 0, sizeof w);
-    huff *H = NULL;
-    if (rn < 3 || rec[0] != 'R' || rec[1] != '3' || rec[2] != 1) { seterr(err, errlen, "rar3: not an R3LZ/1 record"); return -1; }
-    if (get_v(rec, rn, &i, &flags) || get_v(rec, rn, &i, &cbits) || cbits > 7 || i >= rn) goto bad;
-    carry = rec[i++];
-    if (get_v(rec, rn, &i, &skip) || get_v(rec, rn, &i, &lastlen) || get_v(rec, rn, &i, &prevlow) || get_v(rec, rn, &i, &lowrep)) goto bad;
-    if (prevlow > 15 || lowrep > 15 || skip > 64) goto bad;
-    uint8_t tables[HT];
-    if (!(flags & 2) || rn - i < (HT + 1) / 2) goto bad;
-    for (unsigned t = 0; t < HT; t += 2) { tables[t] = rec[i] & 15; if (t + 1 < HT) tables[t + 1] = rec[i] >> 4; ++i; }
-    if (get_v(rec, rn, &i, &nt) || nt > 4096) goto bad;
-    tr = malloc((nt ? nt : 1) * sizeof *tr);
-    if (!tr) goto oom;
-    for (uint64_t t = 0; t < nt; ++t) {
+    memset(h, 0, sizeof *h);
+    if (rn < 3 || rec[0] != 'R' || rec[1] != '3' || (rec[2] != 1 && rec[2] != 2)) { seterr(err, errlen, "rar3: not an R3LZ record"); return -1; }
+    h->layout = rec[2];
+    if (get_v(rec, rn, &i, &h->flags) || get_v(rec, rn, &i, &h->cbits) || h->cbits > 7 || i >= rn) goto bad;
+    h->carry = rec[i++];
+    if (get_v(rec, rn, &i, &h->skip) || get_v(rec, rn, &i, &h->lastlen) || get_v(rec, rn, &i, &h->prevlow) || get_v(rec, rn, &i, &h->lowrep)) goto bad;
+    if (h->prevlow > 15 || h->lowrep > 15 || h->skip > 64 || h->lastlen > 0x10000) goto bad;
+    if (!(h->flags & 2) || rn - i < (HT + 1) / 2) goto bad;
+    for (unsigned t = 0; t < HT; t += 2) { h->tables[t] = rec[i] & 15; if (t + 1 < HT) h->tables[t + 1] = rec[i] >> 4; ++i; }
+    if (get_v(rec, rn, &i, &h->nt) || h->nt > 4096) goto bad;
+    h->tr = malloc((h->nt ? h->nt : 1) * sizeof *h->tr);
+    if (!h->tr) { seterr(err, errlen, "rar3: out of memory"); return -1; }
+    for (uint64_t t = 0; t < h->nt; ++t) {
         uint64_t k, off, len, p0, p1;
         if (get_v(rec, rn, &i, &k) || get_v(rec, rn, &i, &off) || get_v(rec, rn, &i, &len) || get_v(rec, rn, &i, &p0) || get_v(rec, rn, &i, &p1)) goto bad;
         if (k < R3F_E8 || k > R3F_AUDIO || off > cn || len > cn - off || len > VM_MEMSIZE || p0 > 0xffffffffu || p1 > 0xffffffffu) goto bad;
-        tr[t] = (gtr){ (uint8_t)k, off, len, (uint32_t)p0, (uint32_t)p1 };
+        h->tr[t] = (gtr){ (uint8_t)k, off, len, (uint32_t)p0, (uint32_t)p1 };
     }
-    if (get_v(rec, rn, &i, &nx)) goto bad;
-    size_t xat = i;   /* the explicit literals: (gap, byte) pairs from here */
-    for (uint64_t t = 0; t < nx; ++t) { uint64_t g; if (get_v(rec, rn, &i, &g) || i >= rn) goto bad; ++i; }
-    if (get_v(rec, rn, &i, &ntok) || get_v(rec, rn, &i, &frun) || get_v(rec, rn, &i, &kbits)) goto bad;
-    size_t runs_at = i;
-    for (uint64_t t = 0; t < ntok; ++t) { uint64_t r; if (get_v(rec, rn, &i, &r)) goto bad; }
-    if ((kbits + 7) / 8 != rn - i) goto bad;
-    kbr K = { rec + i, rn - i, 0, kbits };
-    /* the window's bytes: the content, each transform's block made back into the window's (last first) */
-    const uint8_t *W = content;
-    if (nt) {
-        win = malloc(cn ? cn : 1);
-        if (!win) goto oom;
-        memcpy(win, content, cn);
-        for (uint64_t t = nt; t-- > 0;)
-            if (run_filter(tr[t].kind, win + tr[t].off, (size_t)tr[t].len, tr[t].p0, tr[t].p1, 1)) { seterr(err, errlen, "rar3: a transform does not undo"); goto fail; }
-        W = win;
+    if (get_v(rec, rn, &i, &h->nx)) goto bad;
+    h->xat = i;
+    for (uint64_t t = 0; t < h->nx; ++t) { uint64_t g; if (get_v(rec, rn, &i, &g) || i >= rn) goto bad; ++i; }
+    if (h->layout == 1) {
+        if (get_v(rec, rn, &i, &h->ntok) || get_v(rec, rn, &i, &h->frun) || get_v(rec, rn, &i, &h->kbits)) goto bad;
+        h->runs_at = i;
+        for (uint64_t t = 0; t < h->ntok; ++t) { uint64_t r; if (get_v(rec, rn, &i, &r)) goto bad; }
+    } else {
+        if (get_v(rec, rn, &i, &h->dict) || get_v(rec, rn, &i, &h->ntok) || get_v(rec, rn, &i, &h->kbits)) goto bad;
+        if (h->dict < 1 || h->dict > (4u << 20)) goto bad;
     }
-    H = malloc(5 * sizeof *H);
-    if (!H) goto oom;
+    if ((h->kbits + 7) / 8 != rn - i) goto bad;
+    h->kept_at = i;
+    return 0;
+bad:
+    free(h->tr);
+    h->tr = NULL;
+    seterr(err, errlen, "rar3: the record does not read");
+    return -1;
+}
+
+/* the window's bytes of a unit: its content, each transform's block made back into the window's (last first) */
+static int unit_window(const rhead *h, const uint8_t *content, size_t cn, uint8_t *out)
+{
+    memcpy(out, content, cn);
+    for (uint64_t t = h->nt; t-- > 0;)
+        if (run_filter(h->tr[t].kind, out + h->tr[t].off, (size_t)h->tr[t].len, h->tr[t].p0, h->tr[t].p1, 1)) return -1;
+    return 0;
+}
+
+int r3_window(const uint8_t *rec, size_t rn, const uint8_t *content, size_t cn, uint8_t *out, char *err, size_t errlen)
+{
+    rhead h;
+    if (parse_head(rec, rn, cn, &h, err, errlen)) return -1;
+    int r = unit_window(&h, content, cn, out);
+    free(h.tr);
+    if (r) seterr(err, errlen, "rar3: a transform does not undo");
+    return r;
+}
+
+/* ---- the predictor: the nearest place that matches ----------------------------------------------------------------- */
+
+#define PH_BITS 17
+#define PRED_STEPS 64
+typedef struct pred {
+    const uint8_t *w;          /* the window before the unit, then the unit's own window bytes */
+    size_t n, upto;            /* bytes; positions hashed so far */
+    uint32_t dict;
+    uint32_t *head, *prev;     /* chains of 3-byte prefixes (positions + 1), prev a ring */
+    size_t pmask;
+} pred;
+
+static int pred_init(pred *P, const uint8_t *w, size_t n, uint32_t dict)
+{
+    memset(P, 0, sizeof *P);
+    P->w = w; P->n = n; P->dict = dict;
+    size_t r = 1;
+    while (r < (size_t)dict + 1) r <<= 1;
+    P->pmask = r - 1;
+    P->head = calloc((size_t)1 << PH_BITS, 4);
+    P->prev = malloc(r * 4);
+    return P->head && P->prev ? 0 : -1;
+}
+static void pred_free(pred *P) { free(P->head); free(P->prev); }
+static inline uint32_t ph(const uint8_t *p) { return (((uint32_t)p[0] << 16 | (uint32_t)p[1] << 8 | p[2]) * 2654435761u) >> (32 - PH_BITS); }
+static inline void pred_to(pred *P, size_t pos)
+{
+    while (P->upto < pos && P->upto + 3 <= P->n) {
+        uint32_t k = ph(P->w + P->upto);
+        P->prev[P->upto & P->pmask] = P->head[k];
+        P->head[k] = (uint32_t)(P->upto + 1);
+        P->upto++;
+    }
+}
+/* the nearest distance d (up to the dictionary) where at least l0 + adj(d) bytes match; 0: none found */
+static uint32_t pred_long(pred *P, size_t pos, uint32_t l0)
+{
+    if (pos + 3 > P->n) return 0;
+    pred_to(P, pos);
+    uint32_t q1 = P->head[ph(P->w + pos)];
+    for (unsigned steps = 0; q1 && steps < PRED_STEPS; ++steps) {
+        size_t q = q1 - 1;
+        size_t d = pos - q;
+        if (q >= pos || d > P->dict) return 0;
+        uint32_t need = l0 + (d >= 0x2000) + (d >= 0x40000);
+        if (pos + need <= P->n) {
+            uint32_t m = 0;
+            while (m < need && P->w[q + m] == P->w[pos + m]) ++m;
+            if (m == need) return (uint32_t)d;
+        }
+        uint32_t nx = P->prev[q & P->pmask];
+        if (nx && nx - 1 >= q) return 0;   /* (a ring slot written again) */
+        q1 = nx;
+    }
+    return 0;
+}
+static uint32_t pred_short(const pred *P, size_t pos)
+{
+    if (pos + 2 > P->n) return 0;
+    for (uint32_t d = 1; d <= 256 && d <= pos; ++d)
+        if (P->w[pos - d] == P->w[pos] && P->w[pos - d + 1] == P->w[pos + 1]) return d;
+    return 0;
+}
+
+/* the distance bits of a long match (its slot's code, the high bits, the low distance), as the encoder wrote them;
+ * use16: send symbol 16 for a low part equal to the last one. -1: the tables have no code for it */
+static int put_dist(bitw *w, const huff *hd, const huff *hl, uint32_t dist, uint64_t *prevlow, uint64_t *lowrep, int use16)
+{
+    uint32_t d = dist - 1;
+    unsigned ds = DC - 1;
+    while (DBASE[ds] > d) --ds;
+    if (!hd->len[ds]) return -1;
+    bw_put(w, hd->code[ds], hd->len[ds]);
+    uint32_t extra = d - DBASE[ds];
+    unsigned bits = DBITS[ds];
+    if (!bits) return 0;
+    if (ds <= 9) { bw_put(w, extra, bits); return 0; }
+    if (bits > 4) bw_put(w, extra >> 4, bits - 4);
+    if (*lowrep > 0) { if ((extra & 15) != *prevlow) return -1; (*lowrep)--; return 0; }
+    unsigned lo = use16 ? 16 : (extra & 15);
+    if (!hl->len[lo]) return -1;
+    bw_put(w, hl->code[lo], hl->len[lo]);
+    if (use16) *lowrep = LOW_DIST_REP - 1;
+    else *prevlow = extra & 15;
+    return 0;
+}
+
+/* ---- the walk over a unit's tokens: make its bytes (layout 1 or 2), or turn a layout 1 record into layout 2 -------- */
+
+enum { WALK_BUILD = 0, WALK_CONVERT = 1 };
+
+typedef struct gamma_r { const uint8_t *p; size_t n; uint64_t bit, end; } gamma_r;
+
+static int walk(int mode, const uint8_t *rec, size_t rn, const rhead *h, const uint8_t *W, size_t cn, pred *P, size_t pbase,
+                bitw *o, bitw *k2, char *err, size_t errlen)
+{
+    huff *H = malloc(5 * sizeof *H);
+    if (!H) { seterr(err, errlen, "rar3: out of memory"); return -1; }
     huff *hm = &H[0], *hd = &H[1], *hl = &H[2], *hr = &H[3], *hb = &H[4];
+    uint8_t tables[HT];
+    memcpy(tables, h->tables, HT);
     huff_make(hm, tables, NC); huff_make(hd, tables + NC, DC); huff_make(hl, tables + NC + DC, LDC); huff_make(hr, tables + NC + DC + LDC, RC);
-    bw_put(&w, carry, (unsigned)cbits);
+    uint64_t lastlen = h->lastlen, prevlow = h->prevlow, lowrep = h->lowrep, ntok = h->ntok;
+    kbr K = { rec + h->kept_at, rn - h->kept_at, 0, h->kbits };
+    uint64_t obits = h->cbits;                  /* (convert) the bits the unit's stream has made so far */
+    int in2 = h->layout == 2;
+    int rc = -1;
+    if (mode == WALK_BUILD) bw_put(o, h->carry, (unsigned)h->cbits);
     uint64_t pos = 0, lit = 0;
-    size_t xi = xat;
-    uint64_t xnext = UINT64_MAX, xleft = nx;
+    size_t xi = h->xat, ri = h->runs_at;
+    uint64_t xnext = UINT64_MAX, xleft = h->nx;
     uint8_t xval = 0;
     if (xleft) { uint64_t g; get_v(rec, rn, &xi, &g); xnext = g; xval = rec[xi++]; xleft--; }
-    size_t ri = runs_at;
-    int pending = (flags & 1) != 0;
-    /* copies n kept bits (n <= 16) */
+    int pending = (h->flags & 1) != 0;
+    /* OUT: bits that go to the stream (build: written; convert: counted, and copied to k2 unless dropped) */
+#define OUTB(v, nb) do { unsigned nb2_ = (nb); if (mode == WALK_BUILD) bw_put(o, (v), nb2_); obits += nb2_; } while (0)
 #define KPEEK kb_peek16(&K)
-#define KSKIP(nb) do { unsigned nb_ = (nb); if (K.bit + nb_ > K.end) goto bad; bw_put(&w, kb_peek16(&K) >> (16 - nb_), nb_); K.bit += nb_; } while (0)
-#define KALIGN do { unsigned pad_ = (unsigned)((8 - (bw_bits(&w) & 7)) & 7); KSKIP(pad_); } while (0)
+#define KSKIP(nb) do { unsigned nb_ = (nb); if (K.bit + nb_ > K.end) goto bad; uint32_t v_ = kb_peek16(&K) >> (16 - nb_); OUTB(v_, nb_); if (mode == WALK_CONVERT) bw_put(k2, v_, nb_); K.bit += nb_; } while (0)
+#define KREAD(nb, var) do { unsigned nb_ = (nb); if (K.bit + nb_ > K.end) goto bad; var = kb_peek16(&K) >> (16 - nb_); K.bit += nb_; } while (0)
+#define KALIGN do { unsigned pad_ = (unsigned)((8 - (obits & 7)) & 7); KSKIP(pad_); } while (0)
+#define REMAKE do { huff_make(hm, tables, NC); huff_make(hd, tables + NC, DC); huff_make(hl, tables + NC + DC, LDC); huff_make(hr, tables + NC + DC + LDC, RC); prevlow = lowrep = 0; } while (0)
     for (uint64_t t = 0; t <= ntok; ++t) {
         uint64_t run;
-        if (t < ntok) { if (get_v(rec, rn, &ri, &run)) goto bad; }
-        else run = frun;
+        if (!in2) {
+            if (t < ntok) { if (get_v(rec, rn, &ri, &run)) goto bad; }
+            else run = h->frun;
+        } else {
+            unsigned z = 0;
+            uint32_t b1;
+            for (;;) { KREAD(1, b1); if (b1) break; if (++z > 62) goto bad; }
+            run = 1;
+            for (unsigned q = 0; q < z; ++q) { KREAD(1, b1); run = run << 1 | b1; }
+            run -= 1;
+        }
+        if (mode == WALK_CONVERT) {   /* the run as a gamma code */
+            uint64_t v = run + 1;
+            unsigned nb = 0;
+            while ((v >> nb) > 1) ++nb;
+            for (unsigned q = 0; q < nb; ++q) bw_put(k2, 0, 1);
+            for (unsigned q = nb + 1; q-- > 0;) bw_put(k2, (uint32_t)(v >> q) & 1, 1);
+        }
         for (uint64_t r = 0; r < run; ++r, ++lit, ++pos) {
             uint8_t c;
             if (lit == xnext) {
@@ -1326,18 +1483,16 @@ int r3_build(const uint8_t *rec, size_t rn, const uint8_t *content, size_t cn, u
                 c = W[pos];
             }
             if (!hm->len[c]) { seterr(err, errlen, "rar3: a literal the tables have no code for"); goto fail; }
-            bw_put(&w, hm->code[c], hm->len[c]);
+            OUTB(hm->code[c], hm->len[c]);
         }
         if (t == ntok) break;
-        /* a kept token */
         if (pending) {
             pending = 0;
             int ret;
-            READ_TABLES(KPEEK, KSKIP, KALIGN, 0, (t + 1 == ntok && (flags & 4)), tables, hb, ret);
-            if (ret == 1) { if (t + 1 == ntok && (flags & 4)) continue; goto bad; }
+            READ_TABLES(KPEEK, KSKIP, KALIGN, 0, (t + 1 == ntok && (h->flags & 4)), tables, hb, ret);
+            if (ret == 1) { if (t + 1 == ntok && (h->flags & 4)) continue; goto bad; }
             if (ret < 0) goto bad;
-            prevlow = lowrep = 0;
-            huff_make(hm, tables, NC); huff_make(hd, tables + NC, DC); huff_make(hl, tables + NC + DC, LDC); huff_make(hr, tables + NC + DC + LDC, RC);
+            REMAKE;
             continue;
         }
         unsigned l, sym = huff_get(hm, KPEEK, &l);
@@ -1348,11 +1503,10 @@ int r3_build(const uint8_t *rec, size_t rn, const uint8_t *content, size_t cn, u
             KSKIP(1);
             if (f) {
                 int ret;
-                READ_TABLES(KPEEK, KSKIP, KALIGN, 0, (t + 1 == ntok && (flags & 4)), tables, hb, ret);
-                if (ret == 1) { if (t + 1 == ntok && (flags & 4)) continue; goto bad; }
+                READ_TABLES(KPEEK, KSKIP, KALIGN, 0, (t + 1 == ntok && (h->flags & 4)), tables, hb, ret);
+                if (ret == 1) { if (t + 1 == ntok && (h->flags & 4)) continue; goto bad; }
                 if (ret < 0) goto bad;
-                prevlow = lowrep = 0;
-                huff_make(hm, tables, NC); huff_make(hd, tables + NC, DC); huff_make(hl, tables + NC + DC, LDC); huff_make(hr, tables + NC + DC + LDC, RC);
+                REMAKE;
                 continue;
             }
             KSKIP(1);
@@ -1364,7 +1518,7 @@ int r3_build(const uint8_t *rec, size_t rn, const uint8_t *content, size_t cn, u
             len = (first & 7) + 1;
             if (len == 7) { len = (KPEEK >> 8) + 7; KSKIP(8); }
             else if (len == 8) { len = KPEEK; KSKIP(16); }
-            for (unsigned k = 0; k < len; ++k) KSKIP(8);
+            for (unsigned q = 0; q < len; ++q) KSKIP(8);
             continue;
         }
         uint32_t len;
@@ -1377,62 +1531,266 @@ int r3_build(const uint8_t *rec, size_t rn, const uint8_t *content, size_t cn, u
             if (LBITS[ls]) { len += KPEEK >> (16 - LBITS[ls]); KSKIP(LBITS[ls]); }
             lastlen = len;
         } else if (sym < 271) {
-            KSKIP(SBITS[sym - 263]);
+            unsigned bits = SBITS[sym - 263];
             len = 2;
             lastlen = 2;
+            if (mode == WALK_CONVERT || in2) {
+                uint32_t flag;
+                if (mode == WALK_CONVERT) {
+                    uint32_t ex;
+                    KREAD(bits, ex);
+                    uint32_t dist = SBASE[sym - 263] + 1 + ex;
+                    uint32_t pd = pred_short(P, pbase + pos);
+                    flag = pd == dist;
+                    bw_put(k2, flag, 1);
+                    if (!flag) bw_put(k2, ex, bits);
+                    obits += bits;
+                } else {
+                    KREAD(1, flag);
+                    if (flag) {
+                        uint32_t pd = pred_short(P, pbase + pos);
+                        if (!pd || pd < SBASE[sym - 263] + 1u || pd - SBASE[sym - 263] - 1 >= (1u << bits)) { seterr(err, errlen, "rar3: a predicted distance that does not fit"); goto fail; }
+                        OUTB(pd - SBASE[sym - 263] - 1, bits);
+                    } else KSKIP(bits);
+                }
+            } else KSKIP(bits);
         } else {
-            unsigned k = sym - 271;
-            if (k >= 28) goto bad;
-            len = LBASE[k] + 3;
-            if (LBITS[k]) { len += KPEEK >> (16 - LBITS[k]); KSKIP(LBITS[k]); }
-            unsigned ds = huff_get(hd, KPEEK, &l);
-            KSKIP(l);
-            if (ds >= DC) goto bad;
-            uint32_t dist = DBASE[ds] + 1;
-            unsigned bits = DBITS[ds];
-            if (bits) {
-                if (ds > 9) {
-                    if (bits > 4) { dist += (KPEEK >> (20 - bits)) << 4; KSKIP(bits - 4); }
-                    if (lowrep > 0) { lowrep--; dist += (uint32_t)prevlow; }
-                    else {
-                        unsigned lo = huff_get(hl, KPEEK, &l);
-                        KSKIP(l);
-                        if (lo == 16) { lowrep = LOW_DIST_REP - 1; dist += (uint32_t)prevlow; }
-                        else { dist += lo; prevlow = lo; }
+            unsigned kk = sym - 271;
+            if (kk >= 28) goto bad;
+            uint32_t l0 = LBASE[kk] + 3;
+            if (LBITS[kk]) { l0 += KPEEK >> (16 - LBITS[kk]); KSKIP(LBITS[kk]); }
+            uint32_t dist = 0;
+            if (mode == WALK_CONVERT) {
+                /* the distance bits as kept */
+                uint64_t b0 = K.bit;
+                unsigned ds = huff_get(hd, KPEEK, &l);
+                uint32_t x_;
+                KREAD(l, x_);
+                if (ds >= DC) goto bad;
+                dist = DBASE[ds] + 1;
+                unsigned bits = DBITS[ds];
+                int used16 = 0, lowfree = 0;
+                if (bits) {
+                    if (ds > 9) {
+                        if (bits > 4) { KREAD(bits - 4, x_); dist += x_ << 4; }
+                        if (lowrep > 0) dist += (uint32_t)prevlow;
+                        else {
+                            unsigned lo = huff_get(hl, KPEEK, &l);
+                            KREAD(l, x_);
+                            if (lo == 16) { used16 = 1; dist += (uint32_t)prevlow; } else dist += lo;
+                            lowfree = 1;
+                        }
+                    } else { KREAD(bits, x_); dist += x_; }
+                }
+                uint64_t b1 = K.bit;
+                uint32_t pd = pred_long(P, pbase + pos, l0);
+                /* predicted: the bits made again from it must be these (the low distance's two codings: a choice bit) */
+                int flag = pd == dist;
+                if (flag) {
+                    bitw t;
+                    memset(&t, 0, sizeof t);
+                    uint64_t pl = prevlow, lr = lowrep;
+                    int ok = put_dist(&t, hd, hl, dist, &pl, &lr, used16) == 0;
+                    bw_pad(&t);
+                    uint64_t nb = b1 - b0;
+                    /* compare t's bits with the kept bits [b0, b1) */
+                    kbr K2 = K;
+                    K2.bit = b0;
+                    for (uint64_t q = 0; ok && q < nb; q += 16) {
+                        unsigned m = nb - q > 16 ? 16 : (unsigned)(nb - q);
+                        uint32_t a = kb_peek16(&K2) >> (16 - m);
+                        kbr T = { t.p, t.n, q, (uint64_t)t.n * 8 };
+                        uint32_t bb = kb_peek16(&T) >> (16 - m);
+                        ok = a == bb;
+                        K2.bit += m;
                     }
-                } else { dist += KPEEK >> (16 - bits); KSKIP(bits); }
+                    if (t.fail || bw_bits(&t) < nb) ok = 0;
+                    free(t.p);
+                    flag = ok;
+                }
+                bw_put(k2, (uint32_t)flag, 1);
+                if (!flag) {
+                    /* the bits as they were */
+                    kbr K2 = K;
+                    K2.bit = b0;
+                    for (uint64_t q = b0; q < b1;) { unsigned m = b1 - q > 16 ? 16 : (unsigned)(b1 - q); bw_put(k2, kb_peek16(&K2) >> (16 - m), m); K2.bit += m; q += m; }
+                }
+                if (flag && lowfree) {
+                    /* the choice bit, only where both codings were open: a low part equal to the last one, no repeat running */
+                    unsigned ds2 = DC - 1;
+                    while (DBASE[ds2] > dist - 1) --ds2;
+                    if (((dist - 1 - DBASE[ds2]) & 15) == prevlow) bw_put(k2, (uint32_t)used16, 1);
+                }
+                obits += b1 - b0;
+                /* the state after the distance */
+                if (bits && ds > 9) {
+                    if (lowrep > 0) lowrep--;
+                    else if (used16) lowrep = LOW_DIST_REP - 1;
+                    else { unsigned ds2 = ds; prevlow = (dist - 1 - DBASE[ds2]) & 15; }
+                }
+            } else if (in2) {
+                uint32_t flag;
+                KREAD(1, flag);
+                if (flag) {
+                    dist = pred_long(P, pbase + pos, l0);
+                    if (!dist) { seterr(err, errlen, "rar3: a predicted distance that is not found"); goto fail; }
+                    unsigned ds = DC - 1;
+                    while (DBASE[ds] > dist - 1) --ds;
+                    int use16 = 0;
+                    if (ds > 9 && DBITS[ds] && lowrep == 0 && ((dist - 1 - DBASE[ds]) & 15) == prevlow) KREAD(1, use16);
+                    bitw *dst = o;
+                    uint64_t before = bw_bits(dst);
+                    if (put_dist(dst, hd, hl, dist, &prevlow, &lowrep, use16)) { seterr(err, errlen, "rar3: a predicted distance the tables do not code"); goto fail; }
+                    obits += bw_bits(dst) - before;
+                } else {
+                    unsigned ds = huff_get(hd, KPEEK, &l);
+                    KSKIP(l);
+                    if (ds >= DC) goto bad;
+                    dist = DBASE[ds] + 1;
+                    unsigned bits = DBITS[ds];
+                    if (bits) {
+                        if (ds > 9) {
+                            if (bits > 4) { dist += (KPEEK >> (20 - bits)) << 4; KSKIP(bits - 4); }
+                            if (lowrep > 0) { lowrep--; dist += (uint32_t)prevlow; }
+                            else {
+                                unsigned lo = huff_get(hl, KPEEK, &l);
+                                KSKIP(l);
+                                if (lo == 16) { lowrep = LOW_DIST_REP - 1; dist += (uint32_t)prevlow; }
+                                else { dist += lo; prevlow = lo; }
+                            }
+                        } else { dist += KPEEK >> (16 - bits); KSKIP(bits); }
+                    }
+                }
+            } else {
+                unsigned ds = huff_get(hd, KPEEK, &l);
+                KSKIP(l);
+                if (ds >= DC) goto bad;
+                dist = DBASE[ds] + 1;
+                unsigned bits = DBITS[ds];
+                if (bits) {
+                    if (ds > 9) {
+                        if (bits > 4) { dist += (KPEEK >> (20 - bits)) << 4; KSKIP(bits - 4); }
+                        if (lowrep > 0) { lowrep--; dist += (uint32_t)prevlow; }
+                        else {
+                            unsigned lo = huff_get(hl, KPEEK, &l);
+                            KSKIP(l);
+                            if (lo == 16) { lowrep = LOW_DIST_REP - 1; dist += (uint32_t)prevlow; }
+                            else { dist += lo; prevlow = lo; }
+                        }
+                    } else { dist += KPEEK >> (16 - bits); KSKIP(bits); }
+                }
             }
-            if (dist >= 0x2000) { len++; if (dist >= 0x40000) len++; }
+            len = l0 + (dist >= 0x2000) + (dist >= 0x40000);
             lastlen = len;
         }
         pos += len;
     }
     /* the tail */
-    while (K.bit < K.end) { uint64_t r = K.end - K.bit; unsigned nb = r > 16 ? 16 : (unsigned)r; bw_put(&w, kb_peek16(&K) >> (16 - nb), nb); K.bit += nb; }
-#undef KPEEK
-#undef KSKIP
-#undef KALIGN
+    while (K.bit < K.end) { uint64_t r = K.end - K.bit; KSKIP(r > 16 ? 16 : (unsigned)r); }
     if (pos < cn) { seterr(err, errlen, "rar3: the unit's tokens make %llu of its %zu bytes", (unsigned long long)pos, cn); goto fail; }
-    bw_spill(&w);
-    if (w.fail) goto oom;
-    if ((uint64_t)w.n * 8 + w.na < (skip + n) * 8) {
-        /* the stream stops inside a byte (the unit's end): the rest of that byte is zeros, as the packed data's are */
-        bw_pad(&w);
-    }
-    if (w.fail) goto oom;
-    if (w.n < skip + n) { seterr(err, errlen, "rar3: the unit makes %zu of its %zu bytes", w.n > skip ? w.n - (size_t)skip : 0, n); goto fail; }
-    memcpy(out, w.p + skip, n);
     rc = 0;
-    goto fail;
-oom:
-    seterr(err, errlen, "rar3: out of memory");
     goto fail;
 bad:
     seterr(err, errlen, "rar3: the record does not read");
 fail:
-    free(w.p);
-    free(win);
-    free(tr);
+#undef OUTB
+#undef KPEEK
+#undef KSKIP
+#undef KREAD
+#undef KALIGN
+#undef REMAKE
     free(H);
+    return rc;
+}
+
+static int build_any(const uint8_t *rec, size_t rn, const uint8_t *content, size_t cn, const uint8_t *pw, size_t pwn,
+                     uint8_t *out, size_t n, char *err, size_t errlen)
+{
+    rhead h;
+    if (parse_head(rec, rn, cn, &h, err, errlen)) return -1;
+    int rc = -1;
+    uint8_t *W = NULL;
+    bitw w;
+    memset(&w, 0, sizeof w);
+    pred P;
+    memset(&P, 0, sizeof P);
+    size_t base = h.layout == 2 ? pwn : 0;
+    W = malloc(base + cn + 1);
+    if (!W) { seterr(err, errlen, "rar3: out of memory"); goto done; }
+    if (base) memcpy(W, pw, pwn);
+    if (unit_window(&h, content, cn, W + base)) { seterr(err, errlen, "rar3: a transform does not undo"); goto done; }
+    if (h.layout == 2 && pred_init(&P, W, base + cn, (uint32_t)h.dict)) { seterr(err, errlen, "rar3: out of memory"); goto done; }
+    if (walk(WALK_BUILD, rec, rn, &h, W + base, cn, &P, base, &w, NULL, err, errlen)) goto done;
+    bw_spill(&w);
+    if ((uint64_t)w.n * 8 + w.na < (h.skip + n) * 8) bw_pad(&w);
+    if (w.fail) { seterr(err, errlen, "rar3: out of memory"); goto done; }
+    if (w.n < h.skip + n) { seterr(err, errlen, "rar3: the unit makes %zu of its %zu bytes", w.n > h.skip ? w.n - (size_t)h.skip : 0, n); goto done; }
+    memcpy(out, w.p + h.skip, n);
+    rc = 0;
+done:
+    pred_free(&P);
+    free(W);
+    free(w.p);
+    free(h.tr);
+    return rc;
+}
+
+int r3_build(const uint8_t *rec, size_t rn, const uint8_t *content, size_t cn, uint8_t *out, size_t n, char *err, size_t errlen)
+{
+    if (rn >= 3 && rec[2] != 1) { seterr(err, errlen, "rar3: not an R3LZ/1 record"); return -1; }
+    return build_any(rec, rn, content, cn, NULL, 0, out, n, err, errlen);
+}
+
+int r3_build2(const uint8_t *rec, size_t rn, const uint8_t *content, size_t cn, const uint8_t *pw, size_t pwn, uint8_t *out, size_t n,
+              char *err, size_t errlen)
+{
+    if (rn >= 3 && rec[2] != 2) { seterr(err, errlen, "rar3: not an R3LZ/2 record"); return -1; }
+    return build_any(rec, rn, content, cn, pw, pwn, out, n, err, errlen);
+}
+
+int r3_convert2(const uint8_t *rec, size_t rn, const uint8_t *content, size_t cn, const uint8_t *pw, size_t pwn, uint32_t dict,
+                uint8_t **out, size_t *outn, char *err, size_t errlen)
+{
+    rhead h;
+    *out = NULL;
+    if (rn >= 3 && rec[2] != 1) { seterr(err, errlen, "rar3: not an R3LZ/1 record"); return -1; }
+    if (parse_head(rec, rn, cn, &h, err, errlen)) return -1;
+    int rc = -1;
+    uint8_t *W = malloc(pwn + cn + 1);
+    bitw k2;
+    memset(&k2, 0, sizeof k2);
+    pred P;
+    memset(&P, 0, sizeof P);
+    if (!W || pred_init(&P, W, pwn + cn, dict)) { seterr(err, errlen, "rar3: out of memory"); goto done; }
+    memcpy(W, pw, pwn);
+    if (unit_window(&h, content, cn, W + pwn)) { seterr(err, errlen, "rar3: a transform does not undo"); goto done; }
+    if (walk(WALK_CONVERT, rec, rn, &h, W + pwn, cn, &P, pwn, NULL, &k2, err, errlen)) goto done;
+    uint64_t kbits = bw_bits(&k2);
+    bw_pad(&k2);
+    if (k2.fail) { seterr(err, errlen, "rar3: out of memory"); goto done; }
+    /* the head up to the explicit literals as it is, then the dictionary, tokens and kept bits */
+    size_t headn = h.runs_at;
+    /* (layout 1: ntok, frun, kbits precede runs_at; find the explicit literals' end) */
+    size_t i = h.xat;
+    for (uint64_t t = 0; t < h.nx; ++t) { uint64_t g; get_v(rec, rn, &i, &g); ++i; }
+    headn = i;
+    uint8_t *R = malloc(headn + 40 + k2.n);
+    if (!R) { seterr(err, errlen, "rar3: out of memory"); goto done; }
+    memcpy(R, rec, headn);
+    R[2] = 2;
+    size_t k = headn;
+#define V(x) do { uint64_t v_ = (uint64_t)(x); while (v_ >= 0x80) { R[k++] = (uint8_t)(v_ | 0x80); v_ >>= 7; } R[k++] = (uint8_t)v_; } while (0)
+    V(dict); V(h.ntok); V(kbits);
+#undef V
+    memcpy(R + k, k2.p, k2.n);
+    k += k2.n;
+    *out = R;
+    *outn = k;
+    rc = 0;
+done:
+    pred_free(&P);
+    free(W);
+    free(k2.p);
+    free(h.tr);
     return rc;
 }
