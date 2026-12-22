@@ -1,4 +1,4 @@
-/* test_smallarc2.c - the arc-small2 listed-only plugins of src/plugins/smallarc.c: BOF4SND and ACBAO. Synthetic files of each:
+/* test_smallarc2.c - the arc-small2 listed-only plugins of src/plugins/smallarc.c: BOF4SND, ACBAO and T3CSC. Synthetic files of each:
  * members at their ranges (names, sizes, bytes), an empty slot, and what each must refuse (a sound not where the one
  * before it ends, a sound that is not RIFF WAVE, bytes after the last sound, damage anywhere: list refuses or lists
  * ranges inside the file, never crashes). Then real files given on the command line, each to the plugin that recognises
@@ -68,10 +68,10 @@ static void damage(const char *label, ptest_buf *a, int rounds)
     fprintf(stderr, "  %s: %d of %d damaged files still listed\n", label, still, rounds);
 }
 
-/* a RIFF WAVE file of n bytes (n even, at least 12) into b; its bytes after the header from D + seed */
+/* a RIFF WAVE file of n bytes (n even, at least 16) into b; its bytes after the header from D + seed */
 static void wav(ptest_buf *b, size_t n, size_t seed)
 {
-    wbytes(b, "RIFF", 4); w32(b, (uint32_t)(n - 8)); wbytes(b, "WAVE", 4); wbytes(b, D + seed, n - 12);
+    wbytes(b, "RIFF", 4); w32(b, (uint32_t)(n - 8)); wbytes(b, "WAVEfmt ", 8); wbytes(b, D + seed, n - 16);
 }
 
 /* ---- BOF4SND ------------------------------------------------------------------------------------------------------ */
@@ -191,6 +191,105 @@ static void case_acbao(void)
     free(a.p);
 }
 
+/* ---- T3CSC -------------------------------------------------------------------------------------------------------- */
+
+static uint32_t crc_ogg(const unsigned char *p, size_t n)
+{
+    uint32_t c = 0;
+    for (size_t i = 0; i < n; ++i) { c ^= (uint32_t)p[i] << 24; for (int k = 0; k < 8; ++k) c = c & 0x80000000u ? c << 1 ^ 0x04C11DB7u : c << 1; }
+    return c;
+}
+
+/* one Ogg page of body n (from D + seed), flags 2 first, 4 last, its CRC right */
+static void ogg_page(ptest_buf *b, uint32_t serial, unsigned flags, uint32_t seq, size_t n, size_t seed)
+{
+    size_t at = b->n, ns = n / 255 + 1;
+    wbytes(b, "OggS", 4); w8(b, 0); w8(b, flags); w32(b, seq * 1000); w32(b, 0); w32(b, serial); w32(b, seq); w32(b, 0); w8(b, (unsigned)ns);
+    for (size_t i = 0; i < ns; ++i) w8(b, i + 1 < ns ? 255 : (unsigned)(n % 255));
+    wbytes(b, D + seed, n);
+    p32(b->p + at + 22, crc_ogg(b->p + at, b->n - at));
+}
+
+static size_t ogg_file(ptest_buf *b, uint32_t serial, int pages, size_t seed)
+{
+    size_t at = b->n;
+    for (int i = 0; i < pages; ++i) ogg_page(b, serial, (i == 0 ? 2u : 0u) | (i == pages - 1 ? 4u : 0u), (uint32_t)i, 300 + 700 * (size_t)i, seed + 13 * (size_t)i);
+    return b->n - at;
+}
+
+static size_t lip(ptest_buf *b, const char *name, size_t n)
+{
+    size_t at = b->n;
+    w8(b, 1); w8(b, (unsigned)strlen(name) + 1); wbytes(b, name, strlen(name) + 1);
+    for (size_t i = 0; i < n; ++i) w8(b, (unsigned)(i * 7 % 200));   /* (no sound signature in it) */
+    return b->n - at;
+}
+
+static void case_t3csc(void)
+{
+    P = vg_plugin_find("T3CSC", 1);
+    CHECK(P && !P->decode && P->nsides == 0);
+    /* the hard drive file: a schema, a WAV, an Ogg file */
+    ptest_buf a = { 0 };
+    w16(&a, 13); w16(&a, 5); for (int i = 0; i < 3000; ++i) w8(&a, (unsigned)("+blame minor major "[i % 19]));
+    size_t s0 = a.n;
+    wav(&a, 2000, 1);
+    size_t s1 = a.n, n1 = ogg_file(&a, 0x6C9F, 3, 40);
+    listed("t3csc schema", &a, 2);
+    at_range(&a, "00000.wav", a.p + s0, 2000);
+    at_range(&a, "00001.ogg", a.p + s1, n1);
+    damage("t3csc schema", &a, 200);
+    w8(&a, 0);                                       /* (a byte after the last sound) */
+    CHECK(refused(&a));
+    a.n--;
+    a.p[s1 + 14] ^= 1;                               /* (the first page's serial not the next ones': its CRC is wrong too) */
+    CHECK(refused(&a));
+    a.p[s1 + 14] ^= 1;
+    a.p[s1 + 5] = 0;                                 /* (no first page flag) */
+    CHECK(refused(&a));
+    free(a.p);
+    /* a DVD file: Ogg files with lip blocks, a WAV after a lip block, an Ogg file without one */
+    ptest_buf d = { 0 };
+    size_t o0 = ogg_file(&d, 1, 2, 0), l0 = d.n, ln0 = lip(&d, "h3_iarr_gone_pl1", 1358);
+    size_t w1 = d.n; wav(&d, 900, 3);
+    size_t l1 = d.n, ln1 = lip(&d, "g5_yret1", 40);
+    size_t o2 = d.n, on2 = ogg_file(&d, 2, 4, 77);
+    size_t o3 = d.n, on3 = ogg_file(&d, 3, 1, 5);
+    size_t l3 = d.n, ln3 = lip(&d, "m08c0302", 10);
+    listed("t3csc dvd", &d, 7);
+    at_range(&d, "00000.ogg", d.p, o0);
+    at_range(&d, "00000.lip", d.p + l0, ln0);
+    at_range(&d, "00001.wav", d.p + w1, 900);
+    at_range(&d, "00001.lip", d.p + l1, ln1);
+    at_range(&d, "00002.ogg", d.p + o2, on2);
+    at_range(&d, "00003.ogg", d.p + o3, on3);
+    at_range(&d, "00003.lip", d.p + l3, ln3);
+    damage("t3csc dvd", &d, 200);
+    d.p[l1 + 1 + 9] = 'x';                           /* (a lip name not ending in NUL) */
+    CHECK(refused(&d));
+    d.p[l1 + 1 + 9] = 0;
+    /* a lip block holding "OggS" with a wrong CRC is not a sound: the block runs on to the real one */
+    ptest_buf e = { 0 };
+    ogg_file(&e, 1, 1, 0);
+    size_t el = e.n; lip(&e, "abc", 20); wbytes(&e, "OggS", 4); w8(&e, 0); w8(&e, 2); for (int i = 0; i < 40; ++i) w8(&e, 0);
+    size_t eo = e.n, eon = ogg_file(&e, 9, 2, 9);
+    listed("t3csc false page", &e, 3);
+    at_range(&e, "00000.lip", e.p + el, eo - el);
+    at_range(&e, "00001.ogg", e.p + eo, eon);
+    free(e.p);
+    free(d.p);
+    /* one lone Ogg file, or a WAV, is not a .csc; nor is a schema with no sound */
+    ptest_buf g = { 0 };
+    ogg_file(&g, 5, 3, 1);
+    CHECK(refused(&g));
+    g.n = 0; wav(&g, 800, 2);
+    CHECK(refused(&g));
+    g.n = 0; w16(&g, 13); w16(&g, 5); wbytes(&g, D, 4000);
+    for (size_t i = 0; i + 4 <= g.n; ++i) if (memcmp(g.p + i, "OggS", 4) == 0 || memcmp(g.p + i, "RIFF", 4) == 0) g.p[i] = 0;
+    CHECK(refused(&g));
+    free(g.p);
+}
+
 /* ---- real files: read through a FILE, never whole ------------------------------------------------------------------ */
 
 typedef struct fsrc { FILE *f; } fsrc;
@@ -214,7 +313,8 @@ int main(int argc, char **argv)
     for (size_t i = 0; i < sizeof D; ++i) D[i] = (unsigned char)rnd();
     fprintf(stderr, "BOF4SND\n"); case_bof4snd();
     fprintf(stderr, "ACBAO\n"); case_acbao();
-    static const char *const names[] = { "BOF4SND", "ACBAO" };
+    fprintf(stderr, "T3CSC\n"); case_t3csc();
+    static const char *const names[] = { "BOF4SND", "ACBAO", "T3CSC" };
     const size_t nn = sizeof names / sizeof names[0];
     for (int i = 1; i < argc; ++i) {
         fsrc fs = { fopen(argv[i], "rb") };

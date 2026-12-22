@@ -57,6 +57,18 @@
  *   streams from DataPC_StreamedSounds<language>.forge; dialogue objects carry five, one per language). Members
  *   "<number>.ogg" (audio starting "OggS"), else "<number>.raw", at the audio.
  *
+ * T3CSC: Thief: Deadly Shadows' sound schema files (Content/T3/Sounds/*.csc). SchemaMetafile_HardDrive.csc is the schema
+ *   database (records of sound names, hashes, offsets, sizes and subtitles; no sound signature inside it) and then the
+ *   sounds; SchemaMetafile_DVD1-3.csc are the sounds alone. The sounds run back to back to exactly the end: each a RIFF
+ *   WAVE file ("RIFF", its size, "WAVEfmt ") or an Ogg file (its pages, one serial, from a first page to a last one),
+ *   and after it, in the DVD files, its lip sync block (01, a length byte n, a name of n bytes ending in NUL, the
+ *   animation data) up to the next sound (the next "RIFF....WAVEfmt ", or "OggS" starting a first page whose CRC is
+ *   right) or the end. The sounds start at the file's first sound; a file starts with one, or with the schema's
+ *   version words (16-bit 13 and 5). Members "<index, 5 digits>.wav" or ".ogg", and
+ *   "<index>.lip" for a sound's lip block; the schema stays in the container. Recognised: the walk reaches the end
+ *   exactly, with a schema before the first sound, or at least two sounds or a lip block (one lone Ogg or WAV file is
+ *   not this format's).
+ *
  * Hostile input: every count, offset and size is checked against the file before anything is read past it; at most
  * VG_MAX_MEMBERS files, names of at most 4096 bytes, tables and trees of at most 64 MiB.
  */
@@ -558,3 +570,128 @@ static int acbao_walk(const vg_reader *c, ents *l)
 
 LISTED(acbao, "ACBAO", "acbao", "an Assassin's Creed sound object (\"BAO_\" name, a stream count, numbered streams to the end)", acbao_walk,
        "Assassin's Creed sound object (a FORGEDB member: a BAO header, then numbered streams of Ogg Vorbis audio, one per language)")
+
+/* ---- T3CSC -------------------------------------------------------------------------------------------------------- */
+
+#define CSC_CHUNK 65536u
+
+static uint32_t ogg_crc(const unsigned char *p, size_t n)
+{
+    uint32_t c = 0;
+    for (size_t i = 0; i < n; ++i) {
+        c ^= (uint32_t)p[i] << 24;
+        for (int k = 0; k < 8; ++k) c = c & 0x80000000u ? c << 1 ^ 0x04C11DB7u : c << 1;
+    }
+    return c;
+}
+
+/* an Ogg page at `at`: its length (header, segment table and body), or 0 when there is none there. head: its 27 bytes */
+static uint64_t ogg_page(const vg_reader *c, uint64_t at, unsigned char *head)
+{
+    unsigned char seg[255];
+    if (c->size - at < 27 || c->read(c->ctx, at, head, 27) != VG_OK || memcmp(head, "OggS", 4) != 0 || head[4] != 0) return 0;
+    unsigned ns = head[26];
+    if (c->size - at - 27 < ns || (ns && c->read(c->ctx, at + 27, seg, ns) != VG_OK)) return 0;
+    uint64_t body = 0;
+    for (unsigned i = 0; i < ns; ++i) body += seg[i];
+    if (c->size - at - 27 - ns < body) return 0;
+    return 27 + ns + body;
+}
+
+/* whether a first Ogg page with a right CRC starts at `at` */
+static int ogg_first_page(const vg_reader *c, uint64_t at)
+{
+    unsigned char head[27];
+    uint64_t n = ogg_page(c, at, head);
+    if (!n || !(head[5] & 2)) return 0;
+    unsigned char *pg = malloc((size_t)n);
+    int ok = pg && c->read(c->ctx, at, pg, (size_t)n) == VG_OK;
+    if (ok) {
+        uint32_t want = le32(pg + 22);
+        memset(pg + 22, 0, 4);
+        ok = ogg_crc(pg, (size_t)n) == want;
+    }
+    free(pg);
+    return ok;
+}
+
+static int wav_at(const vg_reader *c, uint64_t at)
+{
+    unsigned char h[16];
+    return c->size - at >= 16 && c->read(c->ctx, at, h, 16) == VG_OK && memcmp(h, "RIFF", 4) == 0 && memcmp(h + 8, "WAVEfmt ", 8) == 0;
+}
+
+/* the next sound at or after `at` (c->size: none) */
+static uint64_t csc_next_sound(const vg_reader *c, uint64_t at)
+{
+    unsigned char *b = malloc(CSC_CHUNK);
+    uint64_t found = c->size;
+    if (!b) return c->size;   /* (the walk then fails to reach the sounds' end and refuses) */
+    while (at < c->size && found == c->size) {
+        size_t n = c->size - at < CSC_CHUNK ? (size_t)(c->size - at) : CSC_CHUNK;
+        if (c->read(c->ctx, at, b, n) != VG_OK) break;
+        for (size_t i = 0; i + 4 <= n; ++i) {
+            if ((b[i] == 'O' && memcmp(b + i, "OggS", 4) == 0 && ogg_first_page(c, at + i)) ||
+                (b[i] == 'R' && memcmp(b + i, "RIFF", 4) == 0 && wav_at(c, at + i))) { found = at + i; break; }
+        }
+        if (n < 4) break;
+        at += n - 3;
+        if (n < CSC_CHUNK) break;
+    }
+    free(b);
+    return found;
+}
+
+static int t3csc_walk(const vg_reader *c, ents *l)
+{
+    unsigned char h4[4];
+    if (c->size < 16 || c->read(c->ctx, 0, h4, 4) != VG_OK) return 0;
+    if (memcmp(h4, "OggS", 4) != 0 && memcmp(h4, "RIFF", 4) != 0 && memcmp(h4, "\x0D\x00\x05\x00", 4) != 0) return 0;
+    uint64_t pos = csc_next_sound(c, 0);
+    if (pos >= c->size) return 0;
+    int schema = pos > 0, lips = 0;
+    size_t i = 0;
+    while (pos < c->size) {
+        char nm[24];
+        uint64_t at = pos, n;
+        const char *ext;
+        if (wav_at(c, pos)) {
+            unsigned char h[8];
+            if (c->read(c->ctx, pos, h, 8) != VG_OK || le32(h + 4) > c->size - pos - 8) return 0;
+            n = 8 + (uint64_t)le32(h + 4);
+            ext = "wav";
+        } else {
+            unsigned char head[27], serial[4];
+            uint64_t p = pos, k;
+            if (!(k = ogg_page(c, p, head)) || !(head[5] & 2)) return 0;
+            memcpy(serial, head + 14, 4);
+            for (;;) {
+                p += k;
+                if (head[5] & 4) break;
+                if (!(k = ogg_page(c, p, head)) || memcmp(head + 14, serial, 4) != 0 || (head[5] & 2)) return 0;
+            }
+            n = p - pos;
+            ext = "ogg";
+        }
+        int kk = snprintf(nm, sizeof nm, "%05zu.%s", i, ext);
+        if (ents_add(l, nm, (size_t)kk, at, n)) return 0;
+        pos += n;
+        unsigned char lh[2];
+        if (pos < c->size && c->read(c->ctx, pos, lh, 1) == VG_OK && lh[0] == 1) {
+            /* a lip sync block: 01, a name length, the name ending in NUL, up to the next sound */
+            unsigned char nmb[256];
+            if (c->size - pos < 2 || c->read(c->ctx, pos, lh, 2) != VG_OK || lh[1] < 2 || c->size - pos - 2 < lh[1] ||
+                c->read(c->ctx, pos + 2, nmb, lh[1]) != VG_OK || nmb[lh[1] - 1] != 0) return 0;
+            uint64_t next = csc_next_sound(c, pos + 2 + lh[1]);
+            kk = snprintf(nm, sizeof nm, "%05zu.lip", i);
+            if (ents_add(l, nm, (size_t)kk, pos, next - pos)) return 0;
+            pos = next;
+            lips = 1;
+        }
+        if (++i > VG_MAX_MEMBERS / 2) return 0;
+    }
+    return pos == c->size && (schema || lips || i >= 2);
+}
+
+LISTED(t3csc, "T3CSC", "t3csc", "a Thief: Deadly Shadows .csc (a schema, then RIFF WAVE and Ogg sounds with lip blocks back to back to the end)", t3csc_walk,
+       "Thief: Deadly Shadows sound schema (.csc): the sounds (RIFF WAVE, Ogg Vorbis) and their lip sync blocks after the schema")
