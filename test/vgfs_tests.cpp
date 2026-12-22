@@ -14160,3 +14160,43 @@ TEST(arc_small2b_through_the_host) {
         Listed("DUNXBT", A, "data.dds", 32, A.size() - 32);
     }
 }
+
+// arc-small2-c (12-22): a Far Cry 2 interleaved streamed sound (DUNILV) listed through the host, each stream a member of
+// several extents whose bytes, joined, are the stream
+TEST(arc_small2c_through_the_host) {
+    auto U32 = [](std::vector<uint8_t> &B, uint32_t V) { for (int I = 0; I < 4; ++I) B.push_back(uint8_t(V >> (8 * I))); };
+    std::vector<uint8_t> S0, S1;
+    for (int I = 0; I < 9000; ++I) { S0.push_back(uint8_t(I * 7)); S1.push_back(uint8_t(I * 13 + 1)); }
+    std::memcpy(S0.data(), "OggS", 4); std::memcpy(S1.data(), "OggS", 4);
+    std::vector<uint8_t> A, Blocks;
+    size_t At0 = 0, At1 = 0, N = 0, PrevHead = 0;
+    for (bool First = true;; First = false) {
+        const size_t P0 = std::min<size_t>(First ? 4096 : 142, S0.size() - At0), P1 = std::min<size_t>(First ? 4096 : 143, S1.size() - At1);
+        if (!First && !P0 && !P1) break;
+        if (N >= 2) for (int I = 0; I < 4; ++I) Blocks[PrevHead + 4 + size_t(I)] = uint8_t((16 + P0 + P1) >> (8 * I));
+        PrevHead = Blocks.size();
+        U32(Blocks, First ? 0 : 3); U32(Blocks, 0); U32(Blocks, uint32_t(P0)); U32(Blocks, uint32_t(P1));
+        Blocks.insert(Blocks.end(), S0.begin() + long(At0), S0.begin() + long(At0 + P0)); At0 += P0;
+        Blocks.insert(Blocks.end(), S1.begin() + long(At1), S1.begin() + long(At1 + P1)); At1 += P1;
+        ++N;
+    }
+    U32(A, 0x00100009u); U32(A, 0); U32(A, 2); U32(A, uint32_t(N - 1)); U32(A, 16); U32(A, 16 + 8192); U32(A, 301);
+    U32(A, uint32_t(S0.size() - 4096)); U32(A, uint32_t(S1.size() - 4096));
+    A.resize(84, 0);
+    A.insert(A.end(), Blocks.begin(), Blocks.end());
+    const vg_plugin *P = plugins::Find("DUNILV", 1);
+    CHECK(P != nullptr);
+    if (!P) return;
+    MemByteSource Src(A);
+    std::vector<plugins::Member> Ms; std::string Err;
+    CHECK(plugins::List(*P, Src, Ms, Err));
+    for (int K = 0; K < 2; ++K) {
+        const plugins::Member *M = NxFind(Ms, K ? "1.ogg" : "0.ogg");
+        const std::vector<uint8_t> &Want = K ? S1 : S0;
+        CHECK(M && M->where == VG_IN_CONTAINER && M->size == Want.size() && M->extents.size() > 2);
+        if (!M) continue;
+        std::vector<uint8_t> Got;
+        for (auto &E : M->extents) Got.insert(Got.end(), A.begin() + long(E.at), A.begin() + long(E.at + E.n));
+        CHECK(Got == Want);
+    }
+}
