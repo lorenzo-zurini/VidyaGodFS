@@ -365,6 +365,7 @@ typedef struct marc {
     uint64_t detected;          /* version 2: encrypted unnamed blocks whose key the sector table gave */
     uint64_t skipped;           /* version 2: blocks that overlap another's data or run past the file, kept RAW */
     uint64_t stub;              /* version 2: the bytes before the archive, a member when there are STUB_MIN or more */
+    uint64_t budget;            /* version 2: sector-table bytes detect_key may still decrypt in full */
 } marc;
 
 static void mfree(marc *a) { free(a->ht); free(a->b); free(a->names); free(a->name_at); free(a->p); memset(a, 0, sizeof *a); }
@@ -432,25 +433,37 @@ static int add_names(marc *a, const unsigned char *d, size_t n)
 typedef struct hslot { uint32_t h1, h2, name; } hslot;
 
 /* version 2: the key of an encrypted file whose name is not known, from its sector table (its first entry is the table's
- * own length; the cipher's first word then leaves 256 candidates, one per low byte of the key, and the whole table must
- * decrypt to offsets that rise and stay within the block): the file's key (the table's plus one), or 0 when none fits */
-static int detect_key(const marc *a, const vg_reader *c, mblock *k)
+ * own length; the cipher's first word then leaves 256 candidates, one per low byte of the key; a candidate whose second
+ * word is an offset within the block has its whole table decrypted, which must rise and stay within the block): the
+ * file's key (the table's plus one) in k->key and 1, or 0 when none fits. Bounded: the tables decrypted in full come out
+ * of a->budget (a hostile archive's many blocks over one table cost no more than that). */
+static int detect_key(marc *a, const vg_reader *c, mblock *k)
 {
     uint64_t ns = (k->us + a->ss - 1) / a->ss, nt = ns + 1 + ((k->flags & F_SECTOR_CRC) ? 1 : 0);
-    if (ns < 1 || nt > (1u << 20) || 4 * nt > k->cs) return 0;
-    unsigned char *t = malloc((size_t)(4 * nt)), *x = malloc((size_t)(4 * nt));
+    unsigned char t8[8];
+    if (ns < 1 || nt > (1u << 20) || 4 * nt > k->cs || sr_rd(c, k->at, t8, 8) != VG_OK) return 0;
+    uint32_t want0 = (uint32_t)(4 * nt), k12 = (rd32(t8) ^ want0) - 0xEEEEEEEEu;
+    unsigned char *t = NULL, *x = NULL;
     int found = 0;
-    if (t && x && sr_rd(c, k->at, t, (size_t)(4 * nt)) == VG_OK) {
-        uint32_t want0 = (uint32_t)(4 * nt), k12 = (rd32(t) ^ want0) - 0xEEEEEEEEu;
-        for (unsigned i = 0; i < 256 && !found; ++i) {
-            uint32_t k1 = k12 - a->cr.t[0x400 + i];
-            if ((k1 & 0xFF) != i) continue;
-            memcpy(x, t, (size_t)(4 * nt));
-            decrypt(&a->cr, x, (size_t)(4 * nt), k1);
-            int ok = rd32(x) == want0;
-            for (uint64_t s = 0; s + 1 < nt && ok; ++s) ok = rd32(x + 4 * s) <= rd32(x + 4 * s + 4);
-            if (ok && rd32(x + 4 * (nt - 1)) <= k->cs) { k->key = k1 + 1; found = 1; }
+    for (unsigned i = 0; i < 256 && !found; ++i) {
+        uint32_t k1 = k12 - a->cr.t[0x400 + i];
+        if ((k1 & 0xFF) != i) continue;
+        unsigned char y[8];
+        memcpy(y, t8, 8);
+        decrypt(&a->cr, y, 8, k1);
+        if (rd32(y) != want0 || rd32(y + 4) < want0 || rd32(y + 4) > k->cs) continue;
+        if (4 * nt > a->budget) break;
+        a->budget -= 4 * nt;
+        if (!t) {
+            t = malloc((size_t)(4 * nt));
+            x = malloc((size_t)(4 * nt));
+            if (!t || !x || sr_rd(c, k->at, t, (size_t)(4 * nt)) != VG_OK) break;
         }
+        memcpy(x, t, (size_t)(4 * nt));
+        decrypt(&a->cr, x, (size_t)(4 * nt), k1);
+        int ok = 1;
+        for (uint64_t s = 0; s + 1 < nt && ok; ++s) ok = rd32(x + 4 * s) <= rd32(x + 4 * s + 4);
+        if (ok && rd32(x + 4 * (nt - 1)) <= k->cs) { k->key = k1 + 1; found = 1; }
     }
     free(t);
     free(x);
@@ -461,6 +474,7 @@ static int mopen(marc *a, const vg_reader *c, unsigned pver, char *err, size_t e
 {
     memset(a, 0, sizeof *a);
     a->ver = pver;
+    a->budget = 2 * c->size + (64u << 20);
     crypt_init(&a->cr);
     a->size = c->size;
     if (!find_header(c, &a->base)) { sr_seterr(err, errlen, "mpq: no MPQ header"); return VG_ERR; }
