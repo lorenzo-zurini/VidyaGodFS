@@ -26,6 +26,11 @@
  *     --every             also name, on each item's line, every other plugin that recognises it ("every=NAME v:L" when
  *                         it lists it, ":R" refuses it, ":S" reads side inputs): a file two formats take shows a
  *                         recognise that is too loose
+ *     --recmem            (recprobe only: this file built with RECMEM and tools/recmem_alloc.c) run every plugin's
+ *                         recognise on each item alone and print "#rec" lines: path, size, plugin, yes/no, its peak heap,
+ *                         the bytes it read, its largest read, its number of reads and its time in ms; for every plugin
+ *                         that says yes, and for every one whose heap or reads reach --recmem-min BYTES (1 MiB)
+ *     --recmem-only       only the "#rec" lines: no listing, no decoding, no members
  *
  * Decoded content goes to unnamed temporary files ($TMPDIR, else /tmp): point TMPDIR at SSD scratch, and run it under
  * a memory limit when it walks real files. Exit 0; 2 on a usage error. */
@@ -46,6 +51,43 @@ static unsigned DUMPN = 0, DUMPMAX = 50;
 static unsigned char DUMPHEAD[16]; static size_t DUMPHEADN = 0;   /* --dump-head HEX: only items starting so */
 static const char *ONLY = NULL;    /* --only PATH: probe only the members on the way to this path (and under it) */
 static uint64_t MAXDEC = 4ull << 30, SCAN = 16u << 20;
+
+/* ---- --recmem (recprobe): what each recognise costs ------------------------------------------------------------- */
+#ifdef RECMEM
+#include <time.h>
+extern size_t recmem_live, recmem_peak;    /* tools/recmem_alloc.c */
+static int RECMEMON = 0, RECONLY = 0;
+static uint64_t RECMIN = 1u << 20;
+typedef struct csrc { const vg_reader *base; uint64_t bytes, maxn, reads; } csrc;
+static int c_read(void *c, uint64_t at, void *b, size_t n)
+{
+    csrc *x = c;
+    x->bytes += n; x->reads++;
+    if (n > x->maxn) x->maxn = n;
+    return x->base->read(x->base->ctx, at, b, n);
+}
+static void recmem_item(const vg_reader *r, const char *path)
+{
+    for (const vg_plugin *const *p = vg_plugins; *p; ++p) {
+        if (!(*p)->recognise) continue;
+        csrc cs = { r, 0, 0, 0 };
+        vg_reader cr = { &cs, r->size, c_read };
+        const size_t base = recmem_live;
+        recmem_peak = recmem_live;
+        struct timespec t0, t1;
+        clock_gettime(CLOCK_MONOTONIC, &t0);
+        const int yes = (*p)->recognise(&cr);
+        clock_gettime(CLOCK_MONOTONIC, &t1);
+        const size_t heap = recmem_peak - base;
+        const double ms = (double)(t1.tv_sec - t0.tv_sec) * 1e3 + (double)(t1.tv_nsec - t0.tv_nsec) / 1e6;
+        if (yes || heap >= RECMIN || cs.bytes >= RECMIN)
+            printf("#rec\t%s\t%llu\t%s %u\t%s\t%zu\t%llu\t%llu\t%llu\t%.1f\n", path, (unsigned long long)r->size, (*p)->name,
+                   (*p)->version, yes ? "yes" : "no", heap, (unsigned long long)cs.bytes, (unsigned long long)cs.maxn,
+                   (unsigned long long)cs.reads, ms);
+        if (recmem_live != base) printf("#recleak\t%s\t%s %u\t%lld\n", path, (*p)->name, (*p)->version, (long long)(recmem_live - base));
+    }
+}
+#endif
 
 /* ---- readers: a file, or extents of another reader ---------------------------------------------------------------- */
 
@@ -213,6 +255,10 @@ static void dump(const vg_reader *r, const char *path)
 static void probe(const vg_reader *r, const char *path, int depth)
 {
     char hex[40], why[256], hint[256] = "";
+#ifdef RECMEM
+    if (RECMEMON) recmem_item(r, path);
+    if (RECONLY) return;
+#endif
     dump(r, path);
     head_hex(r, hex);
     const vg_plugin *took = NULL, *side = NULL;
@@ -371,6 +417,11 @@ int main(int argc, char **argv)
     for (; k < argc && argv[k][0] == '-' && argv[k][1] == '-'; ++k) {
         if (!strcmp(argv[k], "--quiet-plain")) QUIET = 1;
         else if (!strcmp(argv[k], "--every")) EVERY = 1;
+#ifdef RECMEM
+        else if (!strcmp(argv[k], "--recmem")) RECMEMON = 1;
+        else if (!strcmp(argv[k], "--recmem-only")) RECMEMON = RECONLY = 1;
+        else if (k + 1 < argc && !strcmp(argv[k], "--recmem-min")) RECMIN = strtoull(argv[++k], NULL, 10);
+#endif
         else if (k + 1 < argc && !strcmp(argv[k], "--depth")) MAXDEPTH = atoi(argv[++k]);
         else if (k + 1 < argc && !strcmp(argv[k], "--max-decode")) MAXDEC = strtoull(argv[++k], NULL, 10);
         else if (k + 1 < argc && !strcmp(argv[k], "--scan")) SCAN = strtoull(argv[++k], NULL, 10);
