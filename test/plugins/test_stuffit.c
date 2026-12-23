@@ -168,19 +168,21 @@ static void lzw_cases(void)
     }
     CHECK(pieces_ok);
     /* a known answer: this encoder's stream for fixed bytes, as made once it was checked bit for bit against StuffIt's
-     * own (the groups, their padding, the widths, the clear) */
+     * own (the groups, their padding, the widths, a dictionary filled before the clear, the clear) */
     {
-        uint8_t kd[20000], ko[40000];
+        size_t kn0 = 60000;
+        uint8_t *kd = malloc(kn0), *ko = malloc(2 * kn0);
         uint32_t ks = 12345;
-        for (size_t i = 0; i < sizeof kd; i++) {
+        for (size_t i = 0; i < kn0; i++) {
             ks = ks * 1103515245u + 12345u;
             unsigned v = (ks >> 16) & 0xFF;
             kd[i] = (i / 97) % 3 == 0 ? (uint8_t)(v % 4) : (i / 97) % 3 == 1 ? (uint8_t)("StuffIt Arsenic "[i % 16]) : (uint8_t)v;
         }
-        uint64_t kcl[1] = { 12000 };
+        uint64_t kcl[1] = { 50000 };
         sitlzw_piece kp = { kcl, 1, NULL, 0, 0, 0, NULL };
-        size_t kn = sitlzw_encode(kd, sizeof kd, &kp, ko, sizeof ko);
-        CHECK(kn == 12916 && crc32z(ko, kn) == 0xF1E9F1F4u);
+        size_t kn = sitlzw_encode(kd, kn0, &kp, ko, 2 * kn0);
+        CHECK(kn == 38923 && crc32z(ko, kn) == 0xE961220Du);
+        free(kd); free(ko);
     }
     /* refused: clears out of order, outside the bytes */
     uint64_t bad[2] = { 500, 400 };
@@ -354,6 +356,15 @@ static void classic_cases(void)
     CHECK(do_list(t.p, cutn, &l, err) == VG_OK);
     const lmember *cm = find_member(&l, "cut");
     CHECK(cm && cm->size > n2 / 2 && cm->size < n2 && memcmp(c.p + cm->at, d2, (size_t)cm->size) == 0);
+    {   /* exactly the whole codes the cut fork holds */
+        sithuff_tree ht;
+        size_t htb, whole;
+        uint64_t heb;
+        uint8_t *tmp = malloc(n2);
+        CHECK(sithuff_tree_read(h2.p, h2.n, &ht, &htb) == 0 && sithuff_decode(&ht, h2.p, h2.n - h2.n / 3, htb, tmp, n2, &whole, &heb) == 0);
+        CHECK(cm && cm->size == whole);
+        free(tmp);
+    }
     check_member(&l, &c, "cut.rsrc", d5, 5000);
     free_listing(&l);
     free(c.p); free(r.p);
