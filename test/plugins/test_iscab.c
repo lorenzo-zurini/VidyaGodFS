@@ -1297,6 +1297,7 @@ int main(int argc, char **argv)
     fprintf(stderr, "ISCAB 1 (zlib %s)\n", zlibVersion());
     make_sources();
     int real_only = getenv("ISCAB_REAL_ONLY") != NULL;
+    if (getenv("ISCAB_V3_ONLY") && !real_only) { plain_flagged(); real_only = 1; }   /* (version 3's own cases: for mutation runs) */
     if (!real_only) {
         basic_sets();
         split_sets();

@@ -4,6 +4,13 @@
  * made again bit for bit; a compressed or encrypted file, encrypted headers, a damaged header and a set whose next volume
  * is missing are refused; damaged archives are refused or made again, never crash.
  *
+ * Version 7 (case_v7_*): RAR4 archives encrypted under the passwords the plugin knows, built here with rarcrypt.h's
+ * cipher (its key derivation checked first against values a separate script computed): a stored and a compressed
+ * encrypted file beside a plain one, a solid pair of encrypted files, an archive whose headers are encrypted too; each
+ * listed, decoded to its files, made again bit for bit, its record VGRAR007; version 6 refuses them; an unknown password
+ * is refused with versions 1-6's words ("an encrypted file", "the headers are encrypted"); a damaged encrypted file is
+ * refused; damaged records are refused or made again, never crash. Versions 2-6's cases run with version 7 too.
+ *
  * Arguments (read only): real archives or sets ("a.rar+a.r00+a.r01") coded while streaming (prar.h), "-v N" first to
  * code them with version N.
  */
@@ -12,9 +19,10 @@
 #include "rar3.h"
 #include "rar3ppm.h"
 #include "rar20.h"
+#include "rarcrypt.h"
 #include "segrec.h"
 
-static const vg_plugin *P, *P1, *P2, *P3, *P4, *P5, *P6;
+static const vg_plugin *P, *P1, *P2, *P3, *P4, *P5, *P6, *P7;
 
 static unsigned char *bytes(size_t n, unsigned seed)
 {
@@ -1111,6 +1119,8 @@ static void case_r5_archives(void)
     const char *paths[] = { "bin/filtered.exe", "stored.txt", "plain.dat" };
     const unsigned char *want[] = { c1, st, c2 };
     size_t wn[] = { w1.on, 2000, w2.on };
+    P = P7;   /* (version 7 reads them as version 6 does) */
+    check_listing("RAR5 archive of RAR 5.0-compressed files (version 7)", b.p, b.n, 3, paths, want, wn);
     P = P6;
     check_listing("RAR5 archive of RAR 5.0-compressed files", b.p, b.n, 3, paths, want, wn);
     ps_hostile_container(P, b.p, b.n, b.n, 300);
@@ -1254,6 +1264,197 @@ static void case_r5_predicted(void)
         free(dd); free(rr); free(oo); w5_free(&v);
     }
 }
+/* ---- version 7: encrypted RAR4 archives -------------------------------------------------------------------------- */
+
+/* a block (as r4_block makes it), its header encrypted under hpw and hsalt when hpw is given (the salt, then the header
+ * padded to 16 bytes with zeros and encrypted), its data as it is */
+static void r4_block_x(ptest_buf *b, unsigned type, unsigned flags, const unsigned char *h, size_t hn, const void *d, size_t dn,
+                       const char *hpw, const unsigned char *hsalt)
+{
+    if (!hpw) { r4_block(b, type, flags, h, hn, d, dn); return; }
+    ptest_buf x = { 0 };
+    r4_block(&x, type, flags, h, hn, NULL, 0);
+    size_t n = (x.n + 15) & ~(size_t)15;
+    unsigned char *e = calloc(n, 1);
+    memcpy(e, x.p, x.n);
+    rc3_key k;
+    CHECK(rc3_derive(&k, hpw, strlen(hpw), hsalt) == 0);
+    rc3_encrypt(&k, e, n);
+    b_put(b, hsalt, 8);
+    b_put(b, e, n);
+    b_put(b, d, dn);
+    free(e); free(x.p);
+}
+
+/* an encrypted file: packed[0, pn) padded to 16 bytes (pad bytes 0xA5 ^ i) and encrypted under pw and salt, the salt after
+ * the name (flag 0x400); its header encrypted too when hpw is given */
+static void r4_file_x(ptest_buf *b, const char *name, unsigned method, unsigned flags, const unsigned char *packed, size_t pn,
+                      uint32_t unp, uint32_t crc, const char *pw, const unsigned char *salt, const char *hpw, const unsigned char *hsalt)
+{
+    size_t n = (pn + 15) & ~(size_t)15;
+    unsigned char *e = calloc(n + 16, 1);
+    memcpy(e, packed, pn < n ? pn : n);
+    for (size_t i = pn; i < n; ++i) e[i] = (unsigned char)(0xA5 ^ i);
+    rc3_key k;
+    CHECK(rc3_derive(&k, pw, strlen(pw), salt) == 0);
+    rc3_encrypt(&k, e, n);
+    ptest_buf h = { 0 };
+    b_u32(&h, (uint32_t)n); b_u32(&h, unp); b_u8(&h, 2); b_u32(&h, crc); b_u32(&h, 0x5A3C2E11u);
+    b_u8(&h, 29); b_u8(&h, method); b_u16(&h, (unsigned)strlen(name)); b_u32(&h, 0x20);
+    b_put(&h, name, strlen(name));
+    b_put(&h, salt, 8);
+    r4_block_x(b, 0x74, flags | 0x8000 | 0x04 | 0x400, h.p, h.n, e, n, hpw, hsalt);
+    free(h.p); free(e);
+}
+
+static void refused_saying(const vg_plugin *Q, const char *label, const unsigned char *a, size_t n, const char *needle)
+{
+    ptest_buf c = { 0 }, r = { 0 };
+    char err[256] = "";
+    int d = ps_decode(Q, a, n, &c, &r, err);
+    CHECK(d == VG_ERR && strstr(err, needle) != NULL);
+    fprintf(stderr, "  %s: refused (%s)\n", label, err);
+    free(c.p); free(r.p);
+}
+
+static void case_v7_kdf(void)
+{
+    /* (key and IV as a separate Python script derives them with hashlib's SHA-1) */
+    static const struct { const char *pw; unsigned char salt[8]; const char *key, *iv; } K[3] = {
+        { "proxy", { 0 }, "a04ffc7443fcc11dfdb30e44b9c28c5d", "89fbee12c54ed9060debbe3c5acdd4a3" },
+        { "cdtools", { 1, 2, 3, 4, 5, 6, 7, 8 }, "d58bd1d319349cba7f7f6b0e7386bcb7", "bf8647f2dd525672cb71b44035082cd1" },
+        { "vgtest", { 0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef }, "837dedd95abca5793d948c537657b873", "16f6b20333bee608de5496ac04e70dd4" },
+    };
+    for (int t = 0; t < 3; ++t) {
+        rc3_key k;
+        CHECK(rc3_derive(&k, K[t].pw, strlen(K[t].pw), K[t].salt) == 0);
+        char iv[33];
+        for (int i = 0; i < 16; ++i) snprintf(iv + 2 * i, 3, "%02x", k.iv[i]);
+        CHECK(strcmp(iv, K[t].iv) == 0);
+        /* the key: a block encrypted under it and under AES with the expected key alone agree */
+        unsigned char key[16], blk[16], a1[16], a2[16];
+        memcpy(blk, "sixteen byte blk", 16);
+        for (int i = 0; i < 16; ++i) { unsigned v; sscanf(K[t].key + 2 * i, "%2x", &v); key[i] = (unsigned char)v; }
+        vg_aes ref;
+        CHECK(vg_aes_init(&ref, key, 16) == 0);
+        vg_aes_encrypt(&ref, blk, a1);
+        vg_aes_encrypt(&k.aes, blk, a2);
+        CHECK(memcmp(a1, a2, 16) == 0);
+        /* CBC: decrypt undoes encrypt, and the first block is AES(plain ^ IV) */
+        unsigned char buf[48];
+        for (int i = 0; i < 48; ++i) buf[i] = (unsigned char)(i * 7);
+        unsigned char x[16];
+        for (int i = 0; i < 16; ++i) x[i] = (unsigned char)(buf[i] ^ k.iv[i]);
+        vg_aes_encrypt(&ref, x, a1);
+        rc3_encrypt(&k, buf, 48);
+        CHECK(memcmp(buf, a1, 16) == 0);
+        rc3_decrypt(&k, buf, 48);
+        int same = 1;
+        for (int i = 0; i < 48; ++i) same &= buf[i] == (unsigned char)(i * 7);
+        CHECK(same);
+    }
+    rc3_key k;
+    CHECK(rc3_derive(&k, "", 0, K[0].salt) == -1);
+    CHECK(rc3_derive(&k, "0123456789012345678901234567", 28, K[0].salt) == -1);   /* (RAW of 64 bytes: refused) */
+    CHECK(rc3_derive(&k, "caf\xc3\xa9", 5, K[0].salt) == -1);
+}
+
+static void case_v7_files(void)
+{
+    static const unsigned char s1[8] = { 1, 2, 3, 4, 5, 6, 7, 8 }, s2[8] = { 9, 9, 9, 9, 0, 0, 0, 1 };
+    r3w w = { 0 };
+    stream_mix(&w, 120000, 71, 1, 1);
+    unsigned char *d = bytes(5000, 72), *pl = bytes(3000, 73);
+    ptest_buf b = { 0 };
+    r4_marker(&b); r4_main(&b, 0);
+    r4_file_x(&b, "stored.bin", 0x30, 0, d, 5000, 5000, (uint32_t)crc32(0, d, 5000), "cdtools", s1, NULL, NULL);
+    r4_file(&b, "plain.bin", NULL, 0, 0x30, 0, pl, 3000, 3000, (uint32_t)crc32(0, pl, 3000));
+    r4_file_x(&b, "dir\\coded.txt", 0x33, 0, w.b.p, w.b.n, (uint32_t)w.on, (uint32_t)crc32(0, w.out, (uInt)w.on), "cdtools", s2, NULL, NULL);
+    r4_end(&b, 0);
+    const char *paths[] = { "stored.bin", "plain.bin", "dir/coded.txt" };
+    const unsigned char *want[] = { d, pl, w.out };
+    size_t wn[] = { 5000, 3000, w.on };
+    check_listing("RAR4 archive of encrypted files (stored, compressed) and a plain one", b.p, b.n, 3, paths, want, wn);
+    {
+        ptest_buf c = { 0 }, r = { 0 };
+        char err[256] = "";
+        CHECK(ps_decode(P, b.p, b.n, &c, &r, err) == VG_OK && r.n >= 64 && memcmp(r.p + r.n - 64, "VGRAR007", 8) == 0);
+        free(c.p); free(r.p);
+    }
+    refused_saying(P6, "the same archive, version 6", b.p, b.n, "an encrypted file");
+    /* a byte of the compressed file's data changed: no password decodes it to its CRC-32 */
+    {
+        ptest_buf x = { 0 };
+        b_put(&x, b.p, b.n);
+        x.p[x.n - 7 - 40] ^= 0x10;
+        refused("RAR4 encrypted file damaged (its CRC-32 does not hold)", x.p, x.n);
+        free(x.p);
+    }
+    ps_hostile_container(P, b.p, b.n, b.n, 60);
+    free(b.p);
+    /* a password the plugin does not know */
+    b = (ptest_buf){ 0 };
+    r4_marker(&b); r4_main(&b, 0);
+    r4_file_x(&b, "secret.bin", 0x30, 0, d, 5000, 5000, (uint32_t)crc32(0, d, 5000), "vgtest", s1, NULL, NULL);
+    r4_end(&b, 0);
+    refused_saying(P, "RAR4 file encrypted under an unknown password", b.p, b.n, "an encrypted file");
+    free(b.p);
+    /* a solid pair: the second runs on from the first's window */
+    {
+        r3w v = { 0 };
+        w_tables(&v); w_mix(&v, 60000, 74); w_eof(&v, 0); w_end(&v);
+        ptest_buf a1 = v.b;
+        size_t n1 = v.on;
+        v.b = (ptest_buf){ 0 }; v.na = 0; v.acc = 0;
+        w_mix(&v, 50000, 75); w_match(&v, 100, 55000); w_eof(&v, 0); w_end(&v);
+        size_t n2 = v.on - n1;
+        ptest_buf s = { 0 };
+        r4_marker(&s); r4_main(&s, 0x08);
+        r4_file_x(&s, "one", 0x33, 0, a1.p, a1.n, (uint32_t)n1, (uint32_t)crc32(0, v.out, (uInt)n1), "injectAPC", s1, NULL, NULL);
+        r4_file_x(&s, "two", 0x33, 0x10, v.b.p, v.b.n, (uint32_t)n2, (uint32_t)crc32(0, v.out + n1, (uInt)n2), "injectAPC", s2, NULL, NULL);
+        r4_end(&s, 0);
+        const char *pp[] = { "one", "two" };
+        const unsigned char *ww[] = { v.out, v.out + n1 };
+        size_t nn[] = { n1, n2 };
+        check_listing("RAR4 solid pair of encrypted files", s.p, s.n, 2, pp, ww, nn);
+        free(s.p); free(a1.p); free(v.b.p); free(v.out);
+    }
+    free(d); free(pl); free(w.b.p); free(w.out);
+}
+
+static void case_v7_headers(void)
+{
+    static const unsigned char z[8] = { 0 }, hs[8] = { 7, 7, 7, 7, 1, 2, 3, 4 };
+    r3w w = { 0 };
+    stream_mix(&w, 90000, 81, 0, 1);
+    unsigned char *d = bytes(777, 82);
+    for (int unknown = 0; unknown < 2; ++unknown) {
+        const char *pw = unknown ? "vgtest" : "proxy";
+        ptest_buf b = { 0 };
+        r4_marker(&b); r4_main(&b, 0x80);
+        r4_file_x(&b, "a.dll", 0x33, 0, w.b.p, w.b.n, (uint32_t)w.on, (uint32_t)crc32(0, w.out, (uInt)w.on), pw, z, pw, hs);
+        r4_file_x(&b, "b.txt", 0x30, 0, d, 777, 777, (uint32_t)crc32(0, d, 777), pw, hs, pw, z);
+        r4_block_x(&b, 0x7B, 0x4000, NULL, 0, NULL, 0, pw, hs);
+        if (unknown) {
+            refused_saying(P, "RAR4 archive with headers encrypted under an unknown password", b.p, b.n, "the headers are encrypted");
+        } else {
+            const char *paths[] = { "a.dll", "b.txt" };
+            const unsigned char *want[] = { w.out, d };
+            size_t wn[] = { w.on, 777 };
+            check_listing("RAR4 archive with encrypted headers", b.p, b.n, 2, paths, want, wn);
+            refused_saying(P6, "the same archive, version 6", b.p, b.n, "the headers are encrypted");
+            /* an encrypted header's byte changed: its CRC does not hold under the password */
+            ptest_buf x = { 0 };
+            b_put(&x, b.p, b.n);
+            x.p[7 + 13 + 8 + 3] ^= 0x01;
+            refused("RAR4 encrypted header damaged", x.p, x.n);
+            free(x.p);
+        }
+        free(b.p);
+    }
+    free(d); free(w.b.p); free(w.out);
+}
+
 int main(int argc, char **argv)
 {
     int v = 1, ai = 1;
@@ -1264,12 +1465,20 @@ int main(int argc, char **argv)
     P4 = vg_plugin_find("RAR", 4);
     P5 = vg_plugin_find("RAR", 5);
     P6 = vg_plugin_find("RAR", 6);
-    CHECK(P1 != NULL && P2 != NULL && P3 != NULL && P4 != NULL && P5 != NULL && P6 != NULL);
-    if (!P1 || !P2 || !P3 || !P4 || !P5 || !P6) return PTEST_DONE();
+    P7 = vg_plugin_find("RAR", 7);
+    CHECK(P1 != NULL && P2 != NULL && P3 != NULL && P4 != NULL && P5 != NULL && P6 != NULL && P7 != NULL);
+    if (!P1 || !P2 || !P3 || !P4 || !P5 || !P6 || !P7) return PTEST_DONE();
     if (ai < argc) {
         const vg_plugin *Q = vg_plugin_find("RAR", (uint32_t)v);
         CHECK(Q != NULL);
         for (int i = ai; Q && i < argc; ++i) rr_real(Q, argv[i]);
+        return PTEST_DONE();
+    }
+    if (getenv("RAR_V7_ONLY")) {   /* (version 7's own cases alone: for mutation runs) */
+        P = P7;
+        case_v7_kdf();
+        case_v7_files();
+        case_v7_headers();
         return PTEST_DONE();
     }
     for (int v = 1; v <= 2; ++v) {   /* version 2 lists and makes every stored archive as version 1 does */
@@ -1281,8 +1490,8 @@ int main(int argc, char **argv)
         case_refused();
     }
     case_filters();
-    for (int v = 2; v <= 6; ++v) {   /* versions 3-6 decode as version 2; 3, 5 and 6 keep R3LZ/2, 4 to 6 more kinds */
-        P = v == 2 ? P2 : v == 3 ? P3 : v == 4 ? P4 : v == 5 ? P5 : P6;
+    for (int v = 2; v <= 7; ++v) {   /* versions 3-7 decode as version 2; 3, 5 to 7 keep R3LZ/2, 4 to 7 more kinds */
+        P = v == 2 ? P2 : v == 3 ? P3 : v == 4 ? P4 : v == 5 ? P5 : v == 6 ? P6 : P7;
         fprintf(stderr, "version %d\n", v);
         case_v2_lz();
         case_v2_solid();
@@ -1305,5 +1514,10 @@ int main(int argc, char **argv)
     case_r5_codec();
     case_r5_archives();
     case_r5_predicted();
+    P = P7;
+    fprintf(stderr, "version 7, encrypted RAR4 archives\n");
+    case_v7_kdf();
+    case_v7_files();
+    case_v7_headers();
     return PTEST_DONE();
 }
