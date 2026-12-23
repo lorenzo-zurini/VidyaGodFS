@@ -116,6 +116,29 @@ int main(int argc, char **argv)
         }
         free(a.p);
     }
+    /* (arc-recmem, 12-23) objects whose repeat-coded chunk reaches before its start: refused by recognise as by the
+     * listing; and the same chunk reaching back no further than it has made: taken */
+    {
+        static const unsigned char rle[3][4] = {
+            { 0x00, 0x00, 0, 0 },          /* (RLE: 1 byte as it is: the repeat code 00, 1 byte from 32 back, at the start) */
+            { 0x02, 0xFF, 0x41, 0x00 },    /* (3 bytes: a literal A, then 1 byte from 32 back, 1 byte made) */
+            { 0x02, 0xFF, 0x41, 0xF8 },    /* (a literal A, then 1 byte from 1 back: AA) */
+        };
+        for (int k = 0; k < 3; ++k) {
+            ptest_buf a = { 0 };
+            w32(&a, 0x0C58B180); wbytes(&a, "REVCAR  ", 8); w32(&a, 0x1234);
+            const unsigned cl = k == 0 ? 2 : 4;
+            w8(&a, 2); w32(&a, cl); wbytes(&a, rle[k], cl);
+            ptest_mem ma;
+            vg_reader ra = ptest_reader(&ma, a.p, a.n);
+            listing l;
+            char err[256];
+            const int rec = P->recognise(&ra), lst = do_list(a.p, a.n, &l, err) == VG_OK;
+            CHECK(rec == lst && rec == (k == 2));
+            free_listing(&l);
+            free(a.p);
+        }
+    }
     /* (arc-recognise) a "scenario" of 5 empty stored chunks and a sum of 0 (29 zero bytes: HeXen's REJECT lump); with
      * one byte in each chunk and its sum it is one */
     {
