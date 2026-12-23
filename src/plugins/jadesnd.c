@@ -108,6 +108,12 @@ static snd *walk(const vg_reader *c, size_t *count)
 
 static int js_recognise(const vg_reader *c)
 {
+    /* (arc-recmem, 12-23) the first sound's RIFF WAVE head checked before walk allocates for every sound the first word
+     * says (6.8 MB for a Skies of Arcadia file that was not a bank): walk refuses a bank without it all the same */
+    unsigned char h[4], r[12];
+    if (c->size < 4 + 8 + 12 || c->read(c->ctx, 0, h, 4) != VG_OK) return 0;
+    const uint64_t p0 = 4 + 8 * (uint64_t)le32(h);
+    if (p0 > c->size || c->size - p0 < 12 || c->read(c->ctx, p0, r, 12) != VG_OK || memcmp(r, "RIFF", 4) || memcmp(r + 8, "WAVE", 4)) return 0;
     size_t n;
     snd *s = walk(c, &n);
     free(s);

@@ -16,9 +16,11 @@
  * RECORD LAYOUT CPACNT/1 (segrec.h: blobs, table, head, trailer magic "VGCPCN01"; no head). Segment kinds: SR_RAW,
  * SR_STORED (a file whose key is 0); K_XOR (3): a masked file, arg its key (little-endian 32-bit), no record bytes.
  *
- * Recognised: a directory that reads and files that tile the archive from its end to the archive's end.
+ * Recognised: a directory that reads and files that tile the archive from its end to the archive's end. (arc-recmem,
+ * 12-23: recognise walks the directory through a window before it allocates anything.)
  * Bounds: a directory of at most 64 MiB; a masked file of at most SR_MAX_SEG bytes (a larger one refuses the archive).
  */
+#include "recwin.h"
 #include "segrec.h"
 #include "vgplugin.h"
 
@@ -171,10 +173,64 @@ static const sr_plugin SP = { "cpacnt", { 'V', 'G', 'C', 'P', 'C', 'N', '0', '1'
 
 /* ---- the calls ------------------------------------------------------------------------------------------------------- */
 
+/* (arc-recmem, 12-23) the directory walked through a window first, nothing allocated: copen allocated 40 bytes for each
+ * file the header's count says (up to 4 Mi of them: 80 MB for a 3,844-byte KeeperFX file) before reading one. The walk
+ * is parse's over the most copen reads (the file, at most DIR_MAX), and with the files in archive order (every archive
+ * met) it gives copen's and the tiling's answer itself: pieces of the same bytes share them (and their key), every
+ * other piece starts where the one before ends, the first at the directory's end, the last ends at the archive's end. A
+ * directory whose files are out of order goes on to copen as before, its count now known to be real. 1 or 0 decided
+ * here, -1 to go on. */
+static int cpacnt_walk(const vg_reader *c, const unsigned char *h)
+{
+    const uint64_t lim = c->size < DIR_MAX ? c->size : DIR_MAX;
+    const uint32_t nd = rd32(h), nf = rd32(h + 4);
+    if (nf > VG_MAX_MEMBERS) return 0;
+    recwin w;
+    if (recwin_open(&w, c, RECWIN_DEFAULT)) return 0;
+    int rc = 0, sorted = 1, any = 0;
+    uint64_t p = 11, first = 0, end = 0, po = 0, pn = 0;
+    uint32_t pk = 0;
+    const unsigned char *x;
+    for (uint32_t i = 0; i < nd; ++i) {
+        if (lim - p < 4 || !(x = recwin_at(&w, p, 4))) goto done;
+        const uint32_t L = rd32(x);
+        if (L == 0 || L > VG_MAX_PATH || lim - p - 4 < L) goto done;
+        p += 4 + (uint64_t)L;
+    }
+    if (lim - p < 1) goto done;
+    p += 1;
+    int ok = 1;   /* (the answer while the files stay in order) */
+    for (uint32_t i = 0; i < nf; ++i) {
+        if (lim - p < 8 || !(x = recwin_at(&w, p, 8))) goto done;
+        const int32_t di = (int32_t)rd32(x);
+        const uint32_t L = rd32(x + 4);
+        if (di < -1 || di >= (int32_t)nd || L == 0 || L > VG_MAX_PATH || lim - p - 8 < (uint64_t)L + 16) goto done;
+        p += 8 + (uint64_t)L;
+        if (!(x = recwin_at(&w, p, 16))) goto done;
+        const uint32_t key = rd32(x);
+        const uint64_t off = rd32(x + 8), n = rd32(x + 12);
+        p += 16;
+        if (off > c->size || n > c->size - off) goto done;
+        if (!n || !sorted) continue;
+        if (any && off == po && n == pn) { if (key != pk) ok = 0; continue; }   /* (the same bytes: one piece) */
+        if (any && (off < po || (off == po && n < pn))) { sorted = 0; continue; }
+        if (key && n > SR_MAX_SEG) ok = 0;
+        if (!any) first = off;
+        else if (off != end) ok = 0;   /* (an overlap refuses the archive, a gap the tiling) */
+        any = 1; po = off; pn = n; pk = key; end = off + n;
+    }
+    rc = !sorted ? -1 : ok && (any ? first == p && end == c->size : p == c->size);
+done:
+    recwin_close(&w);
+    return rc;
+}
+
 static int cpacnt_recognise(const vg_reader *c)
 {
     unsigned char h[11];
     if (c->size < 11 || sr_rd(c, 0, h, 11) != VG_OK || h[8] > 1 || h[9] > 1 || rd32(h) > 65536 || rd32(h + 4) == 0) return 0;
+    const int r = cpacnt_walk(c, h);
+    if (r >= 0) return r;
     carc a;
     char err[8];
     if (copen(&a, c, err, sizeof err) != VG_OK) return 0;

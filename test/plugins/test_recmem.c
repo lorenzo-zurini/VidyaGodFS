@@ -3,12 +3,13 @@
  * for every candidate file, so it must never allocate in proportion to the file's size before it has said yes, nor read
  * the file in one piece.
  *
- * Each plugin's recognise is run over large containers made on the fly (15, 60 and 200 MiB: under the 16 MiB, 64 MiB
- * and 256 MiB caps the plugins keep; never held: the reader makes each byte
- * from its offset): zeros, 0xFF, noise, and shapes that pass the first checks of the formats that used to read whole
- * (X-COM sprites, a small first word, an RLE-ish run). Every call must keep its peak heap under HEAP_MAX and every read
- * it makes under READ_MAX, all of them under TOTAL_MAX (but for the walks may_walk names); the heap is measured by tools/recmem_alloc.c (included here: an allocator that counts), the
- * reads by the reader. Under a sanitizer build (its own allocator) the heap is not measured, the reads still are. */
+ * Each plugin's recognise is run over large containers made on the fly, never held (the reader makes each byte from its
+ * offset): 15, 60 and 200 MiB (under the 16 MiB, 64 MiB and 256 MiB caps the plugins keep), each as zeros, 0xFF, noise,
+ * X-COM sprites back to back, a first word of 4 then a counted run, and a first word pointing near the end. Every call
+ * must keep its peak heap under HEAP_MAX, hold nothing once it returns, make no read over READ_MAX and read at most
+ * TOTAL_MAX in all (but for the walks may_walk names). The heap is measured by tools/recmem_alloc.c (included here: an
+ * allocator that counts), the reads by the reader; under a sanitizer build (its own allocator) the heap is not
+ * measured, the reads still are. */
 #include "ptest.h"
 
 #if defined(__SANITIZE_ADDRESS__)
@@ -22,7 +23,6 @@
 #define RECMEM_HEAP 1
 #include "../../tools/recmem_alloc.c"
 #endif
-
 
 static const uint64_t SIZES[3] = { 15ull << 20, 60ull << 20, 200ull << 20 };
 static uint64_t BIG;

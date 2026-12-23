@@ -22,6 +22,7 @@
  * a scenario's chunks none empty either), a scenario whose chunks end 4 bytes before the end and whose sum is right (at least two
  * chunks), a track whose checksum is right; every chunk decoding. Bounds: at most 256 chunks, a chunk of at most 64 MiB.
  */
+#include "recwin.h"
 #include "segrec.h"
 #include "vgplugin.h"
 
@@ -196,8 +197,62 @@ static int walk_chunks(const vg_reader *c, uint64_t from, uint64_t to, swf *f)
     return f->nc > 0;
 }
 
-/* every chunk decoded (its size found); a track: the one stream */
-static int sw_open(const vg_reader *c, swf *f)
+/* (arc-recmem, 12-23) chunk_dec's answer for the chunk at [at, at + n) of c, nothing made: the RLE read through a window,
+ * its bytes fed one by one to the repeat code's walk (whose validity is in its codes and the count made so far, never in
+ * the bytes it copies). chunk_dec held two 64 MiB buffers per chunk (135 MB for a 1.4 MB RollerCoaster Tycoon 2 file).
+ * The decoded size in *dn; 0, or -1 when chunk_dec refuses it. */
+typedef struct repw { size_t k; int lit, bad; } repw;   /* the repeat code's walk: bytes made, a literal byte awaited */
+static void rep_feed(repw *r, unsigned b)
+{
+    if (r->bad) return;
+    if (r->lit) { r->lit = 0; r->k++; return; }   /* (k < cap was checked when its 0xFF came) */
+    if (b == 0xFF) { if (r->k >= SR_MAX_SEG) r->bad = 1; else r->lit = 1; return; }
+    const size_t m = (b & 7) + 1, d = 32 - (b >> 3);
+    if (d > r->k || m > SR_MAX_SEG - r->k) { r->bad = 1; return; }
+    r->k += m;
+}
+
+static int chunk_measure(recwin *w, unsigned e, uint64_t at, size_t n, size_t *dn)
+{
+    if (e == 0 || e == 3) { *dn = n; return 0; }
+    const size_t cap = SR_MAX_SEG;
+    repw r = { 0, 0, 0 };
+    size_t i = 0, k = 0;
+    const unsigned char *x;
+    while (i < n) {
+        if (!(x = recwin_at(w, at + i, 1))) return -1;
+        const unsigned c = x[0];
+        i++;
+        if (c & 0x80) {
+            const size_t m = 257 - c;
+            if (i >= n || m > cap - k || !(x = recwin_at(w, at + i, 1))) return -1;
+            const unsigned v = x[0];
+            i++;
+            k += m;
+            if (e != 1) for (size_t j = 0; j < m; ++j) rep_feed(&r, v);
+        } else {
+            const size_t m = c + 1;
+            if (m > n - i || m > cap - k) return -1;
+            if (e != 1)
+                for (size_t j = 0; j < m; ++j) {
+                    if (!(x = recwin_at(w, at + i + j, 1))) return -1;
+                    rep_feed(&r, x[0]);
+                }
+            i += m; k += m;
+        }
+        if (r.bad) return -1;
+    }
+    if (e == 1) { *dn = k; return 0; }
+    if (r.lit || r.bad) return -1;   /* (a 0xFF with nothing after it) */
+    *dn = r.k;
+    return 0;
+}
+
+/* every chunk decoded (its size found); a track: the one stream. (measure: the sizes found by chunk_measure, nothing
+ * decoded: recognise's way, arc-recmem 12-23) */
+static int sw_open_m(const vg_reader *c, swf *f, int measure);
+static int sw_open(const vg_reader *c, swf *f) { return sw_open_m(c, f, 0); }
+static int sw_open_m(const vg_reader *c, swf *f, int measure)
 {
     memset(f, 0, sizeof *f);
     if (c->size < 21) return 0;
@@ -230,6 +285,19 @@ static int sw_open(const vg_reader *c, swf *f)
         else if (rol - 120001u == want) { f->kind = SW_TRACK; f->nc = 1; f->c[0] = (swc){ 0, c->size - 4, 0, 1 }; }
         else return 0;
     }
+    if (measure) {
+        recwin w;
+        if (recwin_open(&w, c, RECWIN_DEFAULT)) return 0;
+        for (size_t i = 0; i < f->nc; ++i) {
+            swc *k = &f->c[i];
+            size_t dn = 0;
+            if (k->e == 0) { k->dn = k->n; continue; }
+            if (chunk_measure(&w, k->e, k->at, (size_t)k->n, &dn)) { recwin_close(&w); return 0; }
+            k->dn = dn;
+        }
+        recwin_close(&w);
+        return 1;
+    }
     for (size_t i = 0; i < f->nc; ++i) {
         swc *k = &f->c[i];
         if (k->e == 0) { k->dn = k->n; continue; }
@@ -251,7 +319,7 @@ static int sw_open(const vg_reader *c, swf *f)
 static int sw_recognise(const vg_reader *c)
 {
     swf *f = malloc(sizeof *f);
-    int ok = f && sw_open(c, f);
+    int ok = f && sw_open_m(c, f, 1);
     if (ok && f->kind == SW_OBJECT) {
         unsigned char nm[8];
         ok = f->c[0].n > 0 && c->read(c->ctx, 4, nm, 8) == VG_OK;

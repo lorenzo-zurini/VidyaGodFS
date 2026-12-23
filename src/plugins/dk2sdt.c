@@ -12,6 +12,7 @@
  * clip's header and data reaching exactly to the next clip (the last to the end).
  */
 #include "arcnames.h"
+#include "recwin.h"
 #include "vgplugin.h"
 
 #include <stdarg.h>
@@ -76,15 +77,27 @@ done:
     return rc;
 }
 
+/* (arc-recmem, 12-23) parse's answer with the table walked through a window (recwin.h), no tables made: parse allocated
+ * 60 bytes for each clip the first word says (38 MB of a 97 MB TimeSplitters file) before reading the table. */
 static int sdt_recognise(const vg_reader *c)
 {
-    vgarc_entry *e;
-    size_t n;
-    unsigned char *nm;
-    if (parse(c, &e, &n, &nm, NULL, 0) != VG_OK) return 0;
-    free(e);
-    free(nm);
-    return 1;
+    unsigned char h[8];
+    if (c->size < 8 || c->size > UINT32_MAX || rd(c, 0, h, 8) != VG_OK) return 0;
+    const uint32_t n = le32(h);
+    if (!n || n > VG_MAX_MEMBERS || 4ull + 4ull * n + 40ull * n > c->size || le32(h + 4) != 4ull + 4ull * n) return 0;
+    recwin w, wc;   /* (one window over the table, one over the clips' heads) */
+    if (recwin_open(&w, c, RECWIN_DEFAULT)) return 0;
+    if (recwin_open(&wc, c, 4096)) { recwin_close(&w); return 0; }
+    int ok = 1;
+    for (uint32_t i = 0; i < n && ok; ++i) {
+        const unsigned char *x = recwin_at(&w, 4 + 4ull * i, i + 1 < n ? 8 : 4), *ch;
+        if (!x) { ok = 0; break; }
+        const uint64_t o = le32(x), next = i + 1 < n ? le32(x + 4) : c->size;
+        if (next < o || next - o < 40 || !(ch = recwin_at(&wc, o, 24)) || le32(ch) != 40 || 40ull + le32(ch + 4) != next - o) ok = 0;
+    }
+    recwin_close(&w);
+    recwin_close(&wc);
+    return ok;
 }
 static int sdt_list(const vg_reader *c, vg_member_fn fn, void *user, char *err, size_t errlen)
 {
