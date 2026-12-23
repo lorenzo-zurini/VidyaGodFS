@@ -57,7 +57,9 @@
  *   - KEYS FROM SECTOR TABLES: an encrypted file of sectors whose name is not known is decrypted when its sector table
  *     gives the key (detect_key: the table's first entry is the table's own length, which leaves 256 candidates; the
  *     first whose whole table rises within the block is taken). Its name is "%unnamed/<block>"; its sectors' records hold
- *     the key as every encrypted sector's does. A single unit or a stored file whose name is not known stays RAW.
+ *     the key as every encrypted sector's does. A stored file of under 4 bytes needs no key (the cipher works on whole
+ *     words: its bytes are plain; counted as found). A single unit or a longer stored file whose name is not known
+ *     stays RAW.
  *   - BLOCKS THAT OVERLAP another's data (protected maps), share another's bytes but not how they read, or run past the
  *     file are not members (their bytes stay where they are: RAW, or inside the piece they overlap), not refused.
  *   - METHODS: sparse 0x20 (the first applied), bzip2 0x10 (the last applied), and LZMA, the whole mask 0x12 (alone).
@@ -587,6 +589,12 @@ static int mopen(marc *a, const vg_reader *c, unsigned pver, char *err, size_t e
         if ((k->flags & F_ENCRYPTED) && k->name < 0) {
             int comp = (k->flags & (F_IMPLODE | F_COMPRESS)) != 0;
             if (a->ver >= 2 && comp && !(k->flags & F_SINGLE) && detect_key(a, c, k)) {
+                a->detected++;
+                k->member = 1;
+                continue;
+            }
+            if (a->ver >= 2 && !comp && k->cs < 4 && k->us == k->cs) {   /* under one word: the cipher touches no byte */
+                k->key = 0;
                 a->detected++;
                 k->member = 1;
                 continue;

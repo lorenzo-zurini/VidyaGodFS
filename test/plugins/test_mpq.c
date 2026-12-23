@@ -467,10 +467,11 @@ static void case_mpq2(void)
         { "hidden.dat", TEXT + 17, 9000, FE | FC | FX | FK, 'z', 0 },
         { "hidden2.dat", TEXT + 23, 3000, FE | FC | FX | FCRC, 'p', 0 },
         { "secret.txt", TEXT + 9, 5000, FE | FX, 0, 0 },          /* stored, encrypted, unnamed: no table, stays RAW */
+        { "tiny.txt", (const unsigned char *)"*\r\n", 3, FE | FX | FK, 0, 0 },   /* under a word: plain as it is */
     };
-    ptest_buf m = make_mpq(g, 4, 1, 0, 0);
+    ptest_buf m = make_mpq(g, 5, 1, 0, 0);
     P = P2;
-    check_all("keys found", &m, g, 4, "1 unnamed encrypted blocks (2 keys found)");
+    check_all("keys found", &m, g, 5, "1 unnamed encrypted blocks (3 keys found)");
     {
         listing l;
         ptest_buf c, r;
@@ -479,6 +480,7 @@ static void case_mpq2(void)
         check_member(&l, &c, "%unnamed/1", TEXT + 17, 9000);
         check_member(&l, &c, "%unnamed/2", TEXT + 23, 3000);
         CHECK(find_member(&l, "%unnamed/3") == NULL);
+        check_member(&l, &c, "%unnamed/4", (const unsigned char *)"*\r\n", 3);
         free_listing(&l);
         free(c.p); free(r.p);
         P = P1;
