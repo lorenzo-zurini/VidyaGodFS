@@ -499,6 +499,7 @@ extern const vg_plugin vg_plugin_chm3;
 /* arc-mpq */
 extern const vg_plugin vg_plugin_bnupatch;
 extern const vg_plugin vg_plugin_mpq2;
+extern const vg_plugin vg_plugin_macbin;
 /* (end arc-mpq) */
 /* (end archives-1221) */
 const vg_plugin *const vg_plugins[] = {
@@ -690,6 +691,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_ltar,
     &vg_plugin_lz4f,
     &vg_plugin_lzip,
+    &vg_plugin_macbin,   /* arc-mpq */
     &vg_plugin_macrsrc,
     &vg_plugin_maxispak,
     &vg_plugin_mjz,
