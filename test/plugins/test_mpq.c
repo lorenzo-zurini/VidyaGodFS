@@ -445,9 +445,17 @@ static void case_sparse(void)
     k = stsp_encode(d, n, o, sizeof o);
     CHECK(k == 14 && fnv64(o, k) == 0x685eaf66eaf23dfaull);
     CHECK(stsp_decode(o, k, back, sizeof back) == n && memcmp(back, d, n) == 0);
-    CHECK(stsp_encode(d, 4, o, sizeof o) == (size_t)-1);              /* 4 bytes or fewer: Storm's coder gives up */
     o[3] = (unsigned char)(o[3] + 1);
-    CHECK(stsp_decode(o, k, back, sizeof back) == (size_t)-1);       /* a size the chunks do not reach */
+    CHECK(stsp_decode(o, k, back, sizeof back) == (size_t)-1);       /* a size its literal last chunk does not reach */
+    static const unsigned char tail0[7] = { 5, 6, 7, 8, 9, 0, 0 }, want0[11] = { 0, 0, 0, 7, 0x84, 5, 6, 7, 8, 9, 0x7F };
+    k = stsp_encode(tail0, 7, o, sizeof o);                           /* ending in zeros: 0x7F, a short last chunk */
+    CHECK(k == 11 && memcmp(o, want0, 11) == 0);
+    CHECK(stsp_decode(o, k, back, sizeof back) == 7 && memcmp(back, tail0, 7) == 0);
+    static const unsigned char extra[8] = { 0, 0, 0, 3, 0x82, 0xAA, 0xBB, 0xCC };
+    unsigned char ex2[10];
+    memcpy(ex2, extra, 8); ex2[8] = 0x80; ex2[9] = 0xDD;
+    CHECK(stsp_decode(extra, 8, back, sizeof back) == 3 && stsp_decode(ex2, 10, back, sizeof back) == (size_t)-1);   /* a chunk past the size */
+    CHECK(stsp_encode(d, 4, o, sizeof o) == (size_t)-1);              /* 4 bytes or fewer: Storm's coder gives up */
 }
 
 static void case_mpq2(void)
