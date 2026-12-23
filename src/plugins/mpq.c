@@ -46,7 +46,10 @@
  * Bounds: tables of at most 2^20 hash and 2^22 block entries, sectors of at most 1 MiB (shift at most 11), a single-unit
  * file of at most SR_MAX_SEG bytes, a listfile of at most 64 MiB, at most 64 KiB of exceptions per sector.
  */
+#include "bz2x.h"
 #include "deflate.h"
+#include "lzmadec.h"
+#include "lzmaenc.h"
 #include "pkimp.h"
 #include "segrec.h"
 #include "mpqhuff.h"
@@ -335,6 +338,9 @@ typedef struct marc {
     mpiece *p;
     size_t np;
     uint64_t unread;            /* blocks named by the hash table that stay RAW (encrypted, name unknown) */
+    unsigned ver;               /* the plugin's version (1, 2) */
+    uint64_t detected;          /* version 2: encrypted unnamed blocks whose key the sector table gave */
+    uint64_t skipped;           /* version 2: blocks that overlap another's data or run past the file, kept RAW */
 } marc;
 
 static void mfree(marc *a) { free(a->ht); free(a->b); free(a->names); free(a->name_at); free(a->p); memset(a, 0, sizeof *a); }
@@ -401,26 +407,65 @@ static int add_names(marc *a, const unsigned char *d, size_t n)
 
 typedef struct hslot { uint32_t h1, h2, name; } hslot;
 
-static int mopen(marc *a, const vg_reader *c, char *err, size_t errlen)
+/* version 2: the key of an encrypted file whose name is not known, from its sector table (its first entry is the table's
+ * own length; the cipher's first word then leaves 256 candidates, one per low byte of the key, and the whole table must
+ * decrypt to offsets that rise and stay within the block): the file's key (the table's plus one), or 0 when none fits */
+static int detect_key(const marc *a, const vg_reader *c, mblock *k)
+{
+    uint64_t ns = (k->us + a->ss - 1) / a->ss, nt = ns + 1 + ((k->flags & F_SECTOR_CRC) ? 1 : 0);
+    if (ns < 1 || nt > (1u << 20) || 4 * nt > k->cs) return 0;
+    unsigned char *t = malloc((size_t)(4 * nt)), *x = malloc((size_t)(4 * nt));
+    int found = 0;
+    if (t && x && sr_rd(c, k->at, t, (size_t)(4 * nt)) == VG_OK) {
+        uint32_t want0 = (uint32_t)(4 * nt), k12 = (rd32(t) ^ want0) - 0xEEEEEEEEu;
+        for (unsigned i = 0; i < 256 && !found; ++i) {
+            uint32_t k1 = k12 - a->cr.t[0x400 + i];
+            if ((k1 & 0xFF) != i) continue;
+            memcpy(x, t, (size_t)(4 * nt));
+            decrypt(&a->cr, x, (size_t)(4 * nt), k1);
+            int ok = rd32(x) == want0;
+            for (uint64_t s = 0; s + 1 < nt && ok; ++s) ok = rd32(x + 4 * s) <= rd32(x + 4 * s + 4);
+            if (ok && rd32(x + 4 * (nt - 1)) <= k->cs) { k->key = k1 + 1; found = 1; }
+        }
+    }
+    free(t);
+    free(x);
+    return found;
+}
+
+static int mopen(marc *a, const vg_reader *c, unsigned pver, char *err, size_t errlen)
 {
     memset(a, 0, sizeof *a);
+    a->ver = pver;
     crypt_init(&a->cr);
     a->size = c->size;
     if (!find_header(c, &a->base)) { sr_seterr(err, errlen, "mpq: no MPQ header"); return VG_ERR; }
-    unsigned char h[44];
+    unsigned char h[0x70];
     if (sr_rd(c, a->base, h, 32) != VG_OK) { sr_seterr(err, errlen, "mpq: the header does not read"); return VG_ERR; }
     unsigned ver = rd16(h + 12);
     a->shift = rd16(h + 14);
     uint64_t hto = rd32(h + 16), bto = rd32(h + 20), hibt = 0;
     a->hn = rd32(h + 24);
     a->bn = rd32(h + 28);
-    if (ver > 1 || a->shift > 11) { sr_seterr(err, errlen, "mpq: format version %u or sector shift %u (versions 0 and 1 are read)", ver, a->shift); return VG_ERR; }
-    if (ver == 1) {
+    if (ver > (a->ver >= 2 ? 3u : 1u) || a->shift > 11) {
+        sr_seterr(err, errlen, "mpq: format version %u or sector shift %u (versions 0 to %u are read)", ver, a->shift, a->ver >= 2 ? 3u : 1u);
+        return VG_ERR;
+    }
+    if (ver >= 1) {
         if (sr_rd(c, a->base, h, 44) != VG_OK) { sr_seterr(err, errlen, "mpq: the header does not read"); return VG_ERR; }
         hibt = (uint64_t)rd32(h + 32) | (uint64_t)rd32(h + 36) << 32;
         hto |= (uint64_t)rd16(h + 40) << 32;
         bto |= (uint64_t)rd16(h + 42) << 32;
     }
+    if (ver == 3) {
+        /* format 3 gives its tables' stored sizes: smaller than their entries means compressed tables (not read) */
+        uint64_t hts, bts;
+        if (sr_rd(c, a->base, h, 0x70) != VG_OK) { sr_seterr(err, errlen, "mpq: the header does not read"); return VG_ERR; }
+        hts = (uint64_t)rd32(h + 0x44) | (uint64_t)rd32(h + 0x48) << 32;
+        bts = (uint64_t)rd32(h + 0x4C) | (uint64_t)rd32(h + 0x50) << 32;
+        if ((hts && hts != 16 * (uint64_t)a->hn) || (bts && bts != 16 * (uint64_t)a->bn)) { sr_seterr(err, errlen, "mpq: format 3 with compressed hash or block tables (not read)"); return VG_ERR; }
+    }
+    if (ver >= 2 && a->hn == 0) { sr_seterr(err, errlen, "mpq: format %u with no hash table (only HET and BET tables: not read)", ver); return VG_ERR; }
     a->ss = 512u << a->shift;
     if (a->hn > HASH_MAX || a->bn > BLOCK_MAX) { sr_seterr(err, errlen, "mpq: its tables are larger than this plugin reads"); return VG_ERR; }
     uint64_t room = c->size - a->base;
@@ -500,7 +545,17 @@ static int mopen(marc *a, const vg_reader *c, char *err, size_t errlen)
         if (!k->member) continue;
         k->member = 0;
         if (!(k->flags & F_EXISTS) || k->cs == 0) continue;   /* no data: nothing to read (a file of no bytes stays unlisted) */
-        if ((k->flags & F_ENCRYPTED) && k->name < 0) { a->unread++; continue; }
+        if (a->ver >= 2 && (k->at > c->size || k->cs > c->size - k->at || k->at < a->base)) { a->skipped++; continue; }
+        if ((k->flags & F_ENCRYPTED) && k->name < 0) {
+            int comp = (k->flags & (F_IMPLODE | F_COMPRESS)) != 0;
+            if (a->ver >= 2 && comp && !(k->flags & F_SINGLE) && detect_key(a, c, k)) {
+                a->detected++;
+                k->member = 1;
+                continue;
+            }
+            a->unread++;
+            continue;
+        }
         if (k->at > c->size || k->cs > c->size - k->at) { mfree(a); sr_seterr(err, errlen, "mpq: block %u runs past the file", i); return VG_ERR; }
         if (k->flags & F_ENCRYPTED) k->key = file_key(a, a->names + a->name_at[k->name], k);
         k->member = 1;
@@ -535,12 +590,18 @@ static int mopen(marc *a, const vg_reader *c, char *err, size_t errlen)
             const mpiece *pp = &a->p[a->np - 1];
             const mblock *o = &a->b[pp->block];
             if (k->at == pp->at && k->cs == pp->cs) {
-                if (k->us != o->us || k->flags != o->flags || k->key != o->key) { free(ix); mfree(a); sr_seterr(err, errlen, "mpq: two blocks share bytes but not how they read"); return VG_ERR; }
+                if (k->us != o->us || k->flags != o->flags || k->key != o->key) {
+                    if (a->ver >= 2) { k->member = 0; a->skipped++; continue; }
+                    free(ix); mfree(a); sr_seterr(err, errlen, "mpq: two blocks share bytes but not how they read"); return VG_ERR;
+                }
                 k->piece = (uint32_t)(a->np - 1);
                 continue;
             }
         }
-        if (k->at < end || k->at < a->base) { uint32_t bi = ix[q]; free(ix); mfree(a); sr_seterr(err, errlen, "mpq: block %u's data overlaps another's", bi); return VG_ERR; }
+        if (k->at < end || k->at < a->base) {
+            if (a->ver >= 2) { k->member = 0; a->skipped++; continue; }   /* kept RAW inside the piece it overlaps */
+            uint32_t bi = ix[q]; free(ix); mfree(a); sr_seterr(err, errlen, "mpq: block %u's data overlaps another's", bi); return VG_ERR;
+        }
         mpiece *pp = &a->p[a->np];
         pp->at = k->at; pp->cs = k->cs; pp->us = k->us; pp->block = ix[q]; pp->content_at = cat;
         k->piece = (uint32_t)a->np++;
@@ -558,6 +619,8 @@ typedef struct gstate {
     pki *pk;
     vgu_cursor *uc;
     unsigned char *s1, *s2, *ex;   /* stage buffers (STAGE_MAX each), the exceptions */
+    unsigned ver;                  /* the plugin's version: 2 reads bzip2, LZMA and sparse sectors */
+    bz2x_enc *bz;                  /* bzip2's compressor (made when a bzip2 sector is first met) */
 } gstate;
 
 static void g_free(void *v)
@@ -565,6 +628,7 @@ static void g_free(void *v)
     gstate *g = v;
     if (!g) return;
     pki_free(g->pk);
+    if (g->bz) bz2x_enc_free(g->bz);
     if (g->uc) vgu_cursor_free(g->uc);
     free(g->s1); free(g->s2); free(g->ex);
     free(g);
@@ -582,8 +646,112 @@ static void *g_new(const unsigned char *head, size_t head_n, char *err, size_t e
     g->s1 = malloc(STAGE_MAX);
     g->s2 = malloc(STAGE_MAX);
     g->ex = malloc(65536 + 512);
+    g->ver = 1;
     if (!g->pk || !g->uc || !g->s1 || !g->s2 || !g->ex) { g_free(g); sr_seterr(err, errlen, "mpq: out of memory"); return NULL; }
     return g;
+}
+
+static void *g_new2(const unsigned char *head, size_t head_n, char *err, size_t errlen)
+{
+    gstate *g = g_new(head, head_n, err, errlen);
+    if (g) g->ver = 2;
+    return g;
+}
+
+/* ---- version 2's methods: sparse, bzip2, LZMA ------------------------------------------------------------------------ */
+
+/* Storm's sparse coding (StarCraft II's): the decoded size (32-bit big-endian), then chunks: a byte with its top bit set
+ * and that many plus one bytes as they are, or a byte below 0x80 for that many plus three zero bytes. The decoded length,
+ * or SIZE_MAX when it does not decode to exactly its size within cap. */
+static size_t sparse_decode(const unsigned char *in, size_t n, unsigned char *out, size_t cap)
+{
+    if (n < 4) return SIZE_MAX;
+    size_t want = (size_t)in[0] << 24 | (size_t)in[1] << 16 | (size_t)in[2] << 8 | in[3], o = 0;
+    if (want > cap) return SIZE_MAX;
+    for (size_t i = 4; i < n;) {
+        unsigned b = in[i++];
+        size_t L = (b & 0x80) ? (b & 0x7Fu) + 1 : b + 3u;
+        if (L > want - o) return SIZE_MAX;
+        if (b & 0x80) {
+            if (L > n - i) return SIZE_MAX;
+            memcpy(out + o, in + i, L);
+            i += L;
+        } else memset(out + o, 0, L);
+        o += L;
+    }
+    return o == want ? o : SIZE_MAX;
+}
+
+/* our sparse coder: runs of three zero bytes or more as zero chunks (at most 130 each; one or two zeros left over go
+ * with the literal bytes after them), everything else as literal chunks (at most 128 each). Its length, or SIZE_MAX when
+ * cap is too small. (No real sparse sector has been seen: where Storm chose otherwise, the sector is kept.) */
+static size_t sparse_encode(const unsigned char *d, size_t n, unsigned char *out, size_t cap)
+{
+    if (cap < 4 || n > UINT32_MAX) return SIZE_MAX;
+    out[0] = (unsigned char)(n >> 24); out[1] = (unsigned char)(n >> 16); out[2] = (unsigned char)(n >> 8); out[3] = (unsigned char)n;
+    size_t o = 4, i = 0;
+    while (i < n) {
+        size_t z = 0;
+        while (i + z < n && d[i + z] == 0) ++z;
+        if (z >= 3) {
+            while (z >= 3) {
+                size_t c = z > 130 ? 130 : z;
+                if (o >= cap) return SIZE_MAX;
+                out[o++] = (unsigned char)(c - 3);
+                i += c;
+                z -= c;
+            }
+            continue;
+        }
+        size_t j = i;
+        while (j < n && j - i < 128) {
+            if (d[j] == 0 && j + 2 < n && d[j + 1] == 0 && d[j + 2] == 0) break;
+            ++j;
+        }
+        if (cap - o < 1 + (j - i)) return SIZE_MAX;
+        out[o++] = (unsigned char)(0x80 | (j - i - 1));
+        memcpy(out + o, d + i, j - i);
+        o += j - i;
+        i = j;
+    }
+    return o;
+}
+
+/* LZMA sectors (mask 0x12, alone): a filter byte (0), the 5 property bytes, the decoded size (64-bit), the stream. Made
+ * again by the LZMA SDK 9.20's one-shot encoder (as StormLib links it): normal mode, binary trees, 4-byte hashes, 32 fast
+ * bytes, no end mark, the dictionary and lc lp pb its properties name; setting 0 its single-thread finder, 1 its
+ * two-thread one. */
+typedef struct lzrd { const unsigned char *p; size_t n; } lzrd;
+static size_t lz_read(void *arg, uint64_t off, uint8_t *buf, size_t n)
+{
+    lzrd *r = arg;
+    if (off >= r->n) return 0;
+    if (n > r->n - off) n = (size_t)(r->n - off);
+    memcpy(buf, r->p + off, n);
+    return n;
+}
+static int lzma_make(unsigned setting, const unsigned char props[5], const unsigned char *d, size_t n, unsigned char *out, size_t cap, size_t *len)
+{
+    unsigned p0 = props[0];
+    if (p0 >= 9 * 5 * 5 || setting > 1) return -1;
+    int lc = (int)(p0 % 9), lp = (int)(p0 / 9 % 5), pb = (int)(p0 / 45);
+    uint32_t dict = rd32(props + 1);
+    lzrd r = { d, n };
+    Lzma1Step *st = Lzma1StepNew2(0, dict, lc, lp, pb, 32, 1, 1, 4, setting ? 2 : 1, 0, lz_read, &r, n);
+    if (!st) return -1;
+    size_t o = 0;
+    int end = 0, rc = 0;
+    while (!end) {
+        const uint8_t *q;
+        size_t k;
+        if (Lzma1StepNext(st, &q, &k, &end)) { rc = -1; break; }
+        if (k > cap - o) { rc = -1; break; }
+        memcpy(out + o, q, k);
+        o += k;
+    }
+    Lzma1StepFree(st);
+    *len = o;
+    return rc;
 }
 
 /* a growing buffer (record bytes) */
@@ -610,12 +778,39 @@ static int mem_read(void *ctx, uint64_t at, void *buf, size_t n) { memcpy(buf, (
 
 /* the methods of a mask, in the order they are applied when compressing */
 static const unsigned ORDER[5] = { 0x40, 0x80, 0x01, 0x02, 0x08 };
+/* version 2: sparse first, bzip2 last (Storm's tables) */
+static const unsigned ORDER2[7] = { 0x20, 0x40, 0x80, 0x01, 0x02, 0x08, 0x10 };
+#define M_LZMA 0x12u   /* a whole mask, not bits: LZMA alone */
 
 typedef struct dctx {
     gstate *g;
     vgz_search *zs;
     uint64_t masks[256], adpcm_ex, adpcm_samples, keep;
 } dctx;
+
+/* an LZMA sector s[0, sn) (its mask 0x12 first) into out (exactly e bytes); its record: the mask, the stream's length
+ * (varint), its 14 header bytes and the encoder setting that makes it again (0 or 1; 0 when neither does: the check then
+ * fails and the sector is kept) */
+static int lzma_decode_sector(dctx *d, const unsigned char *s, size_t sn, unsigned char *out, size_t e, rbuf *rec, char *err, size_t errlen)
+{
+    gstate *g = d->g;
+    size_t got = 0, used = 0;
+    int st = 0;
+    if (sn < 1 + 14 || s[1] != 0 || rd32(s + 1 + 6) != e || rd32(s + 1 + 10) != 0 ||
+        lzma1_decode_mem(s + 2, s + 15, sn - 15, out, e, LZ1_EXACT, &got, &used, &st) != 0 || got != e || used != sn - 15) {
+        sr_seterr(err, errlen, "mpq: an LZMA sector does not decode");
+        return -1;
+    }
+    if (!rec) return 0;
+    unsigned setting = 0;
+    for (unsigned t = 0; t < 2; ++t) {
+        size_t len = 0;
+        if (lzma_make(t, s + 2, out, e, g->s1, STAGE_MAX, &len) == 0 && len == sn - 15 && memcmp(g->s1, s + 15, len) == 0) { setting = t; break; }
+    }
+    unsigned char st8 = (unsigned char)setting;
+    if (rb_put(rec, s, 1) || rb_v(rec, sn - 1) || rb_put(rec, s + 1, 14) || rb_put(rec, &st8, 1)) { sr_seterr(err, errlen, "mpq: out of memory"); return -1; }
+    return 0;
+}
 
 /* decodes one sector's stored bytes s[0, sn) (decrypted) into out (exactly e bytes) and, when rec is given, its record's
  * method bytes. mode: R_IMP (imploded, no mask) or 0 (a mask). 0, or -1 with err set. */
@@ -637,7 +832,12 @@ static int sector_decode(dctx *d, const unsigned char *s, size_t sn, unsigned mo
     if (sn < 1) { sr_seterr(err, errlen, "mpq: an empty compressed sector"); return -1; }
     unsigned mask = s[0];
     d->masks[mask]++;
-    if (mask & ~0xCBu) { sr_seterr(err, errlen, "mpq: a sector compressed by methods 0x%02X (0x01, 0x02, 0x08, 0x40 and 0x80 are read)", mask); return -1; }
+    int v2 = g->ver >= 2;
+    const unsigned *ord = v2 ? ORDER2 : ORDER;
+    int nord = v2 ? 7 : 5;
+    if (v2 && mask == M_LZMA) return lzma_decode_sector(d, s, sn, out, e, rec, err, errlen);
+    if (!v2 && (mask & ~0xCBu)) { sr_seterr(err, errlen, "mpq: a sector compressed by methods 0x%02X (0x01, 0x02, 0x08, 0x40 and 0x80 are read)", mask); return -1; }
+    if (v2 && (mask & ~0xFBu)) { sr_seterr(err, errlen, "mpq: a sector compressed by methods 0x%02X (0x01, 0x02, 0x08, 0x10, 0x20, 0x40, 0x80 and LZMA 0x12 are read)", mask); return -1; }
     if ((mask & 0xC0) == 0xC0) { sr_seterr(err, errlen, "mpq: a sector both mono and stereo ADPCM"); return -1; }
     if (rec && rb_put(rec, s, 1)) { sr_seterr(err, errlen, "mpq: out of memory"); return -1; }
     /* decompress in the reverse order, keeping each method's input (its stream) for its record */
@@ -646,19 +846,27 @@ static int sector_decode(dctx *d, const unsigned char *s, size_t sn, unsigned mo
     unsigned char *bufs[2] = { g->s1, g->s2 };
     int bi = 0;
     /* the methods' records are written in compress order: collect them per method, then write */
-    rbuf mr[5] = { { 0 } };
+    rbuf mr[7] = { { 0 } };
     int rc = -1;
-    for (int k = 4; k >= 0; --k) {
-        unsigned m = ORDER[k];
+    for (int k = nord - 1; k >= 0; --k) {
+        unsigned m = ord[k];
         if (!(mask & m)) continue;
         /* the last method decoded writes straight into out */
         int last = 1;
-        for (int j = k - 1; j >= 0; --j) if (mask & ORDER[j]) last = 0;
+        for (int j = k - 1; j >= 0; --j) if (mask & ord[j]) last = 0;
         unsigned char *dst = last ? out : bufs[bi];
         size_t cap = last ? e : STAGE_MAX, got = 0;
         rbuf *r = &mr[k];
         if (rec && rb_v(r, curn)) goto oom;
-        if (m == 0x08) {
+        if (m == 0x20) {
+            got = sparse_decode(cur, curn, dst, cap);
+            if (got == SIZE_MAX) { sr_seterr(err, errlen, "mpq: a sparse stream does not decode"); goto out; }
+        } else if (m == 0x10) {
+            size_t used = 0;
+            if (curn < 4 || cur[0] != 'B' || cur[1] != 'Z' || cur[2] != 'h' || cur[3] < '1' || cur[3] > '9' ||
+                bz2x_decompress(dst, cap, &got, cur, curn, &used) != 0 || used != curn) { sr_seterr(err, errlen, "mpq: a bzip2 stream does not decode"); goto out; }
+            if (rec) { unsigned char lv = (unsigned char)(cur[3] - '0'); if (rb_put(r, &lv, 1)) goto oom; }
+        } else if (m == 0x08) {
             if (pki_explode_n(g->pk, cur, curn, dst, cap, &got)) { sr_seterr(err, errlen, "mpq: an imploded stream does not explode"); goto out; }
             if (rec) {
                 size_t keep;
@@ -709,14 +917,14 @@ static int sector_decode(dctx *d, const unsigned char *s, size_t sn, unsigned mo
         } else { sr_seterr(err, errlen, "mpq: a sector decodes to %zu bytes, not %zu", curn, e); goto out; }
     }
     if (rec)
-        for (int k = 0; k < 5; ++k)
+        for (int k = 0; k < nord; ++k)
             if (mr[k].n && rb_put(rec, mr[k].p, mr[k].n)) goto oom;
     rc = 0;
     goto out;
 oom:
     sr_seterr(err, errlen, "mpq: out of memory");
 out:
-    for (int k = 0; k < 5; ++k) free(mr[k].p);
+    for (int k = 0; k < 7; ++k) free(mr[k].p);
     return rc;
 }
 
@@ -758,15 +966,37 @@ static int gen(void *state, sr_src *src, uint64_t i, const sr_seg *s, const unsi
         size_t curn = (size_t)s->c_n;
         unsigned char *bufs[2] = { g->s1, g->s2 };
         int bi = 0;
-        for (int k = 0; k < 5; ++k) {
-            unsigned m = ORDER[k];
+        int v2 = g->ver >= 2;
+        const unsigned *ord = v2 ? ORDER2 : ORDER;
+        int nord = v2 ? 7 : 5;
+        if (v2 && mask == M_LZMA) {
+            uint64_t on;
+            if (sr_get_v(rec, rn, &p, &on) || on != n - 1 || on < 14 || rn - p != 15 || rec[p + 14] > 1) goto bad;
+            memcpy(out + 1, rec + p, 14);
+            size_t len = 0;
+            if (rec[p] != 0 || rd32(rec + p + 6) != curn || rd32(rec + p + 10) != 0 ||
+                lzma_make(rec[p + 14], rec + p + 1, cur, curn, out + 15, (size_t)on - 14, &len) || len != on - 14) { sr_seterr(err, errlen, "mpq: LZMA does not make a sector again"); return VG_ERR; }
+            p = rn;
+            goto done;
+        }
+        for (int k = 0; k < nord; ++k) {
+            unsigned m = ord[k];
             if (!(mask & m)) continue;
             int last = 1;
-            for (int j = k + 1; j < 5; ++j) if (mask & ORDER[j]) last = 0;
+            for (int j = k + 1; j < nord; ++j) if (mask & ord[j]) last = 0;
             unsigned char *dst = last ? out + 1 : bufs[bi];
             uint64_t on;
             if (sr_get_v(rec, rn, &p, &on) || on > STAGE_MAX || (last && on != n - 1)) goto bad;
-            if (m == 0x08) {
+            if (m == 0x20) {
+                size_t k2 = sparse_encode(cur, curn, dst, (size_t)on);
+                if (k2 != on) { sr_seterr(err, errlen, "mpq: sparse does not make a stream again"); return VG_ERR; }
+            } else if (m == 0x10) {
+                if (rn - p < 1 || rec[p] < 1 || rec[p] > 9) goto bad;
+                unsigned lv = rec[p++];
+                if (!g->bz && !(g->bz = bz2x_enc_new())) { sr_seterr(err, errlen, "mpq: out of memory"); return VG_ERR; }
+                size_t k2 = bz2x_compress(g->bz, dst, (size_t)on, cur, curn, lv);
+                if (k2 != on) { sr_seterr(err, errlen, "mpq: bzip2 does not make a stream again"); return VG_ERR; }
+            } else if (m == 0x08) {
                 if (rn - p < 3) goto bad;
                 unsigned ct = rec[p], db = rec[p + 1], tl = rec[p + 2];
                 p += 3;
@@ -811,6 +1041,7 @@ static int gen(void *state, sr_src *src, uint64_t i, const sr_seg *s, const unsi
             memcpy(out + 1, cur, curn);
         } else if (cur != out + 1 || curn != n - 1) goto bad;
     }
+done:
     if (fl & R_ENC) encrypt(&g->cr, out, n, key);
     return VG_OK;
 bad:
@@ -819,6 +1050,7 @@ bad:
 }
 
 static const sr_plugin SP = { "mpq", { 'V', 'G', 'M', 'P', 'Q', 'A', 'R', '1' }, 1, gen, g_new, g_free, g_check };
+static const sr_plugin SP2 = { "mpq", { 'V', 'G', 'M', 'P', 'Q', 'A', 'R', '2' }, 1, gen, g_new2, g_free, g_check };
 
 /* ---- reading a whole block (the listfile) --------------------------------------------------------------------------- */
 
@@ -826,6 +1058,7 @@ static int read_block(marc *a, const vg_reader *c, const mblock *bk, unsigned ch
 {
     gstate *g = g_new(NULL, 0, err, errlen);
     if (!g) return VG_ERR;
+    g->ver = a->ver;
     dctx d = { g, vgz_search_new(), { 0 }, 0, 0, 0 };
     unsigned char *src = malloc(bk->cs ? (size_t)bk->cs : 1), *dst = malloc(bk->us ? (size_t)bk->us : 1);
     int rc = VG_ERR;
@@ -869,18 +1102,20 @@ done:
 
 /* ---- the calls ------------------------------------------------------------------------------------------------------- */
 
-static int mpq_recognise(const vg_reader *c)
+static int recognise_v(const vg_reader *c, unsigned maxver)
 {
     uint64_t base;
     unsigned char h[32];
     if (!find_header(c, &base) || sr_rd(c, base, h, 32) != VG_OK) return 0;
-    return rd16(h + 12) <= 1 && rd16(h + 14) <= 11;
+    return rd16(h + 12) <= maxver && rd16(h + 14) <= 11;
 }
+static int mpq_recognise(const vg_reader *c) { return recognise_v(c, 1); }
+static int mpq2_recognise(const vg_reader *c) { return recognise_v(c, 3); }
 
-static int mpq_list(const vg_reader *c, vg_member_fn fn, void *user, char *err, size_t errlen)
+static int list_v(const vg_reader *c, unsigned ver, vg_member_fn fn, void *user, char *err, size_t errlen)
 {
     marc a;
-    if (mopen(&a, c, err, errlen) != VG_OK) return VG_ERR;
+    if (mopen(&a, c, ver, err, errlen) != VG_OK) return VG_ERR;
     int rc = VG_ERR;
     sr_list *l = sr_list_new();
     if (!l) { sr_seterr(err, errlen, "mpq: out of memory"); goto done; }
@@ -900,6 +1135,8 @@ done:
     mfree(&a);
     return rc;
 }
+static int mpq_list(const vg_reader *c, vg_member_fn fn, void *user, char *err, size_t errlen) { return list_v(c, 1, fn, user, err, errlen); }
+static int mpq2_list(const vg_reader *c, vg_member_fn fn, void *user, char *err, size_t errlen) { return list_v(c, 2, fn, user, err, errlen); }
 
 /* one sector: its stored bytes s[0, sn) (as in the archive), its key, its decoded size e: checked and put */
 static int put_sector(sr_build *b, dctx *d, const unsigned char *s, size_t sn, int enc, uint32_t key, unsigned mode, size_t e,
@@ -922,15 +1159,15 @@ static int put_sector(sr_build *b, dctx *d, const unsigned char *s, size_t sn, i
     return rc;
 }
 
-static int mpq_decode(const vg_reader *c, vg_writer *content, vg_writer *record, char *err, size_t errlen)
+static int decode_v(const vg_reader *c, unsigned ver, vg_writer *content, vg_writer *record, char *err, size_t errlen)
 {
     marc a;
-    if (mopen(&a, c, err, errlen) != VG_OK) return VG_ERR;
+    if (mopen(&a, c, ver, err, errlen) != VG_OK) return VG_ERR;
     int rc = VG_ERR;
     uint64_t nsect = 0, nstored = 0, nkeep = 0;
     unsigned char *src = NULL, *plain = NULL, *dec = NULL;
     size_t cap = 0;
-    sr_build *b = sr_build_new(&SP, content, record, NULL, 0, err, errlen);
+    sr_build *b = sr_build_new(ver >= 2 ? &SP2 : &SP, content, record, NULL, 0, err, errlen);
     dctx d = { NULL, vgz_search_new(), { 0 }, 0, 0, 0 };
     if (!b || !d.zs) { if (!d.zs) sr_seterr(err, errlen, "mpq: out of memory"); goto done; }
     d.g = sr_build_state(b);
@@ -1006,6 +1243,11 @@ static int mpq_decode(const vg_reader *c, vg_writer *content, vg_writer *record,
         size_t ml = 0;
         for (int k = 0; k < 256 && ml < sizeof m - 24; ++k)
             if (d.masks[k]) ml += (size_t)snprintf(m + ml, sizeof m - ml, " %02X:%llu", k, (unsigned long long)d.masks[k]);
+        if (ver >= 2)
+            sr_seterr(err, errlen, "mpq: %llu stored files, %llu sectors (%llu kept), methods%s; ADPCM exceptions %llu of %llu samples; %llu unnamed encrypted blocks (%llu keys found); %llu blocks skipped",
+                      (unsigned long long)nstored, (unsigned long long)nsect, (unsigned long long)nkeep, m, (unsigned long long)d.adpcm_ex,
+                      (unsigned long long)d.adpcm_samples, (unsigned long long)a.unread, (unsigned long long)a.detected, (unsigned long long)a.skipped);
+        else
         sr_seterr(err, errlen, "mpq: %llu stored files, %llu sectors (%llu kept), methods%s; ADPCM exceptions %llu of %llu samples; %llu unnamed encrypted blocks",
                   (unsigned long long)nstored, (unsigned long long)nsect, (unsigned long long)nkeep, m, (unsigned long long)d.adpcm_ex,
                   (unsigned long long)d.adpcm_samples, (unsigned long long)a.unread);
@@ -1018,6 +1260,9 @@ done:
     return rc;
 }
 
+static int mpq_decode(const vg_reader *c, vg_writer *content, vg_writer *record, char *err, size_t errlen) { return decode_v(c, 1, content, record, err, errlen); }
+static int mpq2_decode(const vg_reader *c, vg_writer *content, vg_writer *record, char *err, size_t errlen) { return decode_v(c, 2, content, record, err, errlen); }
+
 static uint64_t mpq_encoded_size(const vg_reader *content, const vg_reader *record, char *err, size_t errlen) { return sr_encoded_size(&SP, content, record, err, errlen); }
 static void *mpq_encoder_open(const vg_reader *content, const vg_reader *record, char *err, size_t errlen) { return sr_enc_open(&SP, content, record, err, errlen); }
 static int mpq_encode(void *e, uint64_t at, void *buf, size_t n, char *err, size_t errlen) { return sr_enc_read(e, at, buf, n, err, errlen); }
@@ -1027,5 +1272,16 @@ const vg_plugin vg_plugin_mpq = {
     VG_PLUGIN_ABI, "MPQ", 1,
     "Blizzard MPQ, format 0 and 1: encrypted tables and files read by Blizzard's key schedule, sectors made again (zlib family, PKWARE implode, Storm's Huffman and ADPCM with exceptions)",
     mpq_recognise, mpq_list, mpq_decode, mpq_encoded_size, mpq_encoder_open, mpq_encode, mpq_encoder_close,
+    0, NULL, NULL, NULL, NULL   /* no side inputs */
+};
+
+static uint64_t mpq2_encoded_size(const vg_reader *content, const vg_reader *record, char *err, size_t errlen) { return sr_encoded_size(&SP2, content, record, err, errlen); }
+static void *mpq2_encoder_open(const vg_reader *content, const vg_reader *record, char *err, size_t errlen) { return sr_enc_open(&SP2, content, record, err, errlen); }
+
+const vg_plugin vg_plugin_mpq2 = {
+    VG_PLUGIN_ABI, "MPQ", 2,
+    "Blizzard MPQ, formats 0 to 3: as version 1, and bzip2, LZMA and sparse sectors, the keys of unnamed encrypted files "
+    "found from their sector tables, blocks that overlap or run past the file kept as they are",
+    mpq2_recognise, mpq2_list, mpq2_decode, mpq2_encoded_size, mpq2_encoder_open, mpq_encode, mpq_encoder_close,
     0, NULL, NULL, NULL, NULL   /* no side inputs */
 };

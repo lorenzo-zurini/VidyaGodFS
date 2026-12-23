@@ -498,6 +498,7 @@ extern const vg_plugin vg_plugin_chm3;
 /* (end arc-refusals3) */
 /* arc-mpq */
 extern const vg_plugin vg_plugin_bnupatch;
+extern const vg_plugin vg_plugin_mpq2;
 /* (end arc-mpq) */
 /* (end archives-1221) */
 const vg_plugin *const vg_plugins[] = {
@@ -698,6 +699,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_mopa,
     &vg_plugin_mp2agsc,
     &vg_plugin_mpq,
+    &vg_plugin_mpq2,   /* arc-mpq */
     &vg_plugin_mtadiff,
     &vg_plugin_musyxsamp,
     &vg_plugin_mw2pack,

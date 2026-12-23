@@ -4,7 +4,9 @@
  * ADPCM mono and stereo (coded here from the samples, so the plugin meets exceptions), with sector checksums, with
  * incompressible sectors, unnamed (encrypted: kept RAW; not encrypted: listed by block), empty; a sector of junk after
  * its implode stream (kept); damaged archives and records; then real archives given on the command line. */
+#include "bz2x.h"
 #include "dcl.h"
+#include "lzmaenc.h"
 #include "mpqhuff.h"
 
 #include "ppc.h"
@@ -116,13 +118,69 @@ static void imploded(ptest_buf *o, const unsigned char *d, size_t n)
 #define FS 0x1000000u
 #define FCRC 0x4000000u
 
-/* how a file's sectors are compressed: z zlib, p mask 0x08, a Huffman+ADPCM mono, A stereo, j mask 0x08 with junk after */
+/* how a file's sectors are compressed: z zlib, p mask 0x08, a Huffman+ADPCM mono, A stereo, j mask 0x08 with junk after;
+ * version 2's: b bzip2, s sparse, S sparse then zlib, B sparse then bzip2, l LZMA, k sparse as no Storm codes it (a run of
+ * three zeros as literal bytes: kept) */
 typedef struct mf { const char *name; const unsigned char *d; size_t n; uint32_t flags; char how; int listed; } mf;
+
+/* sparse coding (Storm's chunks): zero runs of three or more as zero chunks, the rest literal; odd: three-zero runs left
+ * literal */
+static void sparse(ptest_buf *o, const unsigned char *d, size_t n, int odd)
+{
+    w8(o, (unsigned)(n >> 24)); w8(o, (unsigned)(n >> 16) & 255); w8(o, (unsigned)(n >> 8) & 255); w8(o, (unsigned)n & 255);
+    size_t i = 0;
+    while (i < n) {
+        size_t z = 0;
+        while (i + z < n && d[i + z] == 0) ++z;
+        if (z >= (odd ? 4u : 3u)) {
+            while (z >= 3) { size_t c = z > 130 ? 130 : z; w8(o, (unsigned)(c - 3)); i += c; z -= c; }
+            continue;
+        }
+        size_t j = i;
+        while (j < n && j - i < 128) {
+            if (d[j] == 0 && j + 2 < n && d[j + 1] == 0 && d[j + 2] == 0 && (!odd || (j + 3 < n && d[j + 3] == 0))) break;
+            ++j;
+        }
+        w8(o, (unsigned)(0x80 | (j - i - 1)));
+        wbytes(o, d + i, j - i);
+        i = j;
+    }
+}
+
+static void bz(ptest_buf *o, const unsigned char *d, size_t n)
+{
+    bz2x_enc *e = bz2x_enc_new();
+    unsigned char *z = malloc(n + n / 50 + 700);
+    size_t k = bz2x_compress(e, z, n + n / 50 + 700, d, n, 9);
+    wbytes(o, z, k);
+    free(z);
+    bz2x_enc_free(e);
+}
 
 static void compress_sector(ptest_buf *o, const unsigned char *d, size_t n, uint32_t flags, char how)
 {
     ptest_buf s = { 0 };
     if (flags & FI) imploded(&s, d, n);
+    else if (how == 'b') { w8(&s, 0x10); bz(&s, d, n); }
+    else if (how == 's' || how == 'k') { w8(&s, 0x20); sparse(&s, d, n, how == 'k'); }
+    else if (how == 'B') { ptest_buf t = { 0 }; sparse(&t, d, n, 0); w8(&s, 0x30); bz(&s, t.p, t.n); free(t.p); }
+    else if (how == 'S') {
+        ptest_buf t = { 0 };
+        sparse(&t, d, n, 0);
+        uLongf zn = compressBound((uLong)t.n);
+        unsigned char *z = malloc(zn);
+        compress2(z, &zn, t.p, (uLong)t.n, 6);
+        w8(&s, 0x22);
+        wbytes(&s, z, zn);
+        free(z); free(t.p);
+    } else if (how == 'l') {
+        unsigned char props[5], *z = malloc(n + n / 2 + 64);
+        size_t zn = n + n / 2 + 64;
+        lzma_sdk920_encode(d, n, 1u << 16, 3, 0, 2, 32, 1, 1, 4, 0, props, z, &zn);
+        w8(&s, 0x12); w8(&s, 0); wbytes(&s, props, 5); w32(&s, (uint32_t)n); w32(&s, 0);
+        wbytes(&s, z, zn);
+        free(z);
+    }
     else if (how == 'a' || how == 'A') {
         ptest_buf ad = { 0 };
         adpcm(&ad, d, n, how == 'A' ? 2 : 1, 5);
@@ -155,8 +213,11 @@ static uint32_t file_key(const char *name, uint32_t off, uint32_t us, uint32_t f
     return (flags & FK) ? (k + off) ^ us : k;
 }
 
-static ptest_buf make_mpq(const mf *f0, int nf0, int map, int v1)
+/* fmt: the archive's format (0, 1, 3); overlap: one more block (named "overlap.bin") whose bytes lie inside the first
+ * file's */
+static ptest_buf make_mpq(const mf *f0, int nf0, int map, int fmt, int overlap)
 {
+    int v1 = fmt >= 1;
     /* the listfile, made from the listed names */
     ptest_buf lf = { 0 };
     for (int i = 0; i < nf0; ++i) if (f0[i].listed) { wbytes(&lf, f0[i].name, strlen(f0[i].name)); w8(&lf, '\r'); w8(&lf, '\n'); }
@@ -168,7 +229,7 @@ static ptest_buf make_mpq(const mf *f0, int nf0, int map, int v1)
     ptest_buf a = { 0 };
     size_t base = 0;
     if (map) { wbytes(&a, "HM3W", 4); while (a.n < 512) w8(&a, 0); base = 512; }
-    size_t hsz = v1 ? 44 : 32;
+    size_t hsz = fmt == 3 ? 0xD0 : v1 ? 44 : 32;
     for (size_t k = 0; k < hsz; ++k) w8(&a, 0);
     uint32_t ss = 4096, boff[20], bcs[20];
     for (int i = 0; i < nf; ++i) {
@@ -205,6 +266,7 @@ static ptest_buf make_mpq(const mf *f0, int nf0, int map, int v1)
     uint32_t hn = 64, hto = (uint32_t)(a.n - base);
     unsigned char ht[64 * 16];
     memset(ht, 0xFF, sizeof ht);
+    if (overlap) { boff[nf] = boff[0] + 16; bcs[nf] = 100; f[nf].name = "overlap.bin"; f[nf].n = 100; f[nf].flags = FE; ++nf; }
     for (int i = 0; i < nf; ++i) {
         uint32_t h = hs(f[i].name, 0) % hn;
         while (g32(ht + 16 * h + 12) != 0xFFFFFFFFu) h = (h + 1) % hn;
@@ -222,6 +284,7 @@ static ptest_buf make_mpq(const mf *f0, int nf0, int map, int v1)
     memcpy(h, "MPQ\x1A", 4); p32(h + 4, (uint32_t)hsz); p32(h + 8, (uint32_t)(a.n - base)); h[12] = (unsigned char)v1; h[13] = 0; h[14] = 3; h[15] = 0;
     p32(h + 16, hto); p32(h + 20, bto); p32(h + 24, hn); p32(h + 28, (uint32_t)nf);
     if (v1) { p32(h + 32, (uint32_t)hib); p32(h + 36, 0); }
+    if (fmt == 3) { h[12] = 3; p32(h + 0x2C, (uint32_t)(a.n - base)); p32(h + 0x44, 16 * hn); p32(h + 0x4C, 16 * (uint32_t)nf); p32(h + 0x54, 2 * (uint32_t)nf); }
     if (map) for (int k = 0; k < 20; ++k) w8(&a, (unsigned)(0xA0 + k));   /* bytes after the archive (a map's signature) */
     free(lf.p);
     return a;
@@ -289,7 +352,7 @@ static void case_mpq(void)
         { "visible.dat", TEXT + 19, 2000, FE | FC, 'z', 0 },
     };
     int nf = 13;
-    ptest_buf a = make_mpq(f, nf, 1, 0);
+    ptest_buf a = make_mpq(f, nf, 1, 0, 0);
     check_all("map", &a, f, nf, "1 unnamed encrypted blocks");
     {
         listing l;
@@ -311,13 +374,13 @@ static void case_mpq(void)
     fuzz_archive("map", a.p, a.n, 200);
     fuzz_record("map", a.p, a.n, 300);
     free(a.p);
-    ptest_buf b = make_mpq(f, 4, 0, 1);
+    ptest_buf b = make_mpq(f, 4, 0, 1, 0);
     check_all("format 1", &b, f, 4, "0 unnamed encrypted blocks");
     free(b.p);
     /* damaged: a sector of a method this plugin does not read, a stream that does not decode */
     {
         mf g[] = { { "a.txt", TEXT, 6000, FE | FC, 'z', 1 } };
-        ptest_buf x = make_mpq(g, 1, 0, 0);
+        ptest_buf x = make_mpq(g, 1, 0, 0, 0);
         size_t at = 32 + 4 * 3;          /* a.txt's first sector: its mask */
         CHECK(x.p[at] == 0x02);
         x.p[at] = 0x10;
@@ -339,6 +402,108 @@ static void case_mpq(void)
     }
 }
 
+/* decode under P must fail with a message holding want */
+static void refused(const char *label, const ptest_buf *a, const char *want)
+{
+    ptest_buf c, r;
+    char err[256] = "";
+    int ok = do_decode(a->p, a->n, &c, &r, err) == VG_ERR && (!want || strstr(err, want));
+    CHECK(ok);
+    if (!ok) fprintf(stderr, "  %s: not refused as wanted (%s): %s\n", label, want ? want : "", err);
+    free(c.p); free(r.p);
+}
+
+/* version 2: bzip2, LZMA and sparse sectors, a key found for an unnamed encrypted file, an overlapping block skipped,
+ * format 3; version 1 refuses what is new, and neither reads the other's records */
+static void case_mpq2(void)
+{
+    const vg_plugin *P1 = vg_plugin_find("MPQ", 1), *P2 = vg_plugin_find("MPQ", 2);
+    CHECK(P1 && P2 && P2->nsides == 0 && P2->decode);
+    if (!P1 || !P2) return;
+    unsigned char *Z = calloc(1, 20000);   /* sparse data: zero runs of every length around the chunk limits */
+    for (size_t i = 0, run = 1; i < 20000; run = run % 300 + 1) {
+        for (size_t k = 0; k < (run % 7) + 1 && i < 20000; ++k) Z[i++] = (unsigned char)(1 + rnd() % 255);
+        i += run;
+    }
+    mf f[] = {
+        { "bz.txt", TEXT, 20000, FE | FC, 'b', 1 },
+        { "sparse.bin", Z, 20000, FE | FC | FX, 's', 1 },
+        { "sz.bin", Z + 100, 15000, FE | FC, 'S', 1 },
+        { "sb.bin", Z + 300, 12000, FE | FC, 'B', 1 },
+        { "lzma.txt", TEXT + 5, 18000, FE | FC | FX | FK, 'l', 1 },
+        { "single.bz", TEXT + 70, 9000, FE | FC | FS, 'b', 1 },
+        { "odd.bin", Z + 7, 4000, FE | FC, 'k', 1 },
+        { "plain.txt", TEXT + 1, 3000, FE | FC, 'z', 1 },
+    };
+    int nf = 8;
+    ptest_buf a = make_mpq(f, nf, 0, 1, 0);
+    P = P1;
+    refused("new methods, version 1", &a, "methods 0x");
+    P = P2;
+    check_all("new methods", &a, f, nf, "(1 kept)");
+    {
+        ptest_buf c, r;
+        char stats[256] = "";
+        CHECK(do_decode(a.p, a.n, &c, &r, stats) == VG_OK);
+        CHECK(strstr(stats, "10:") && strstr(stats, "20:") && strstr(stats, "22:") && strstr(stats, "30:") && strstr(stats, "12:"));
+        /* the version 1 encoder does not read version 2's record */
+        P = P1;
+        ptest_mem cm, rm;
+        vg_reader cr = ptest_reader(&cm, c.p, c.n), rr = ptest_reader(&rm, r.p, r.n);
+        char err[256];
+        CHECK(do_size(&cr, &rr, err) == UINT64_MAX);
+        P = P2;
+        free(c.p); free(r.p);
+    }
+    fuzz_archive("new methods", a.p, a.n, 150);
+    fuzz_record("new methods", a.p, a.n, 300);
+    free(a.p);
+
+    /* the map of version 1's case: version 2 finds hidden.dat's key from its sector table */
+    mf g[] = {
+        { "war3map.j", TEXT, 20000, FE | FC | FX | FK, 'z', 1 },
+        { "hidden.dat", TEXT + 17, 9000, FE | FC | FX | FK, 'z', 0 },
+        { "hidden2.dat", TEXT + 23, 3000, FE | FC | FX | FCRC, 'p', 0 },
+        { "secret.txt", TEXT + 9, 5000, FE | FX, 0, 0 },          /* stored, encrypted, unnamed: no table, stays RAW */
+    };
+    ptest_buf m = make_mpq(g, 4, 1, 0, 0);
+    P = P2;
+    check_all("keys found", &m, g, 4, "1 unnamed encrypted blocks (2 keys found)");
+    {
+        listing l;
+        ptest_buf c, r;
+        char err[256];
+        CHECK(do_list(m.p, m.n, &l, err) == VG_OK && do_decode(m.p, m.n, &c, &r, err) == VG_OK);
+        check_member(&l, &c, "%unnamed/1", TEXT + 17, 9000);
+        check_member(&l, &c, "%unnamed/2", TEXT + 23, 3000);
+        CHECK(find_member(&l, "%unnamed/3") == NULL);
+        free_listing(&l);
+        free(c.p); free(r.p);
+        P = P1;
+        CHECK(do_list(m.p, m.n, &l, err) == VG_OK && find_member(&l, "%unnamed/1") == NULL);
+        free_listing(&l);
+    }
+    free(m.p);
+
+    /* an overlapping block and format 3 */
+    ptest_buf o = make_mpq(f + 7, 1, 0, 0, 1);
+    P = P1;
+    refused("overlap, version 1", &o, "overlaps");
+    P = P2;
+    check_all("overlap", &o, f + 7, 1, "1 blocks skipped");
+    free(o.p);
+    ptest_buf v3 = make_mpq(f + 7, 1, 0, 3, 0);
+    P = P1;
+    refused("format 3, version 1", &v3, "format version 3");
+    P = P2;
+    check_all("format 3", &v3, f + 7, 1, "0 blocks skipped");
+    p32(v3.p + 0x4C, 16);   /* a block table of 2 entries stored in 16 bytes: compressed */
+    refused("format 3, compressed table", &v3, "compressed");
+    free(v3.p);
+    free(Z);
+    P = P1;
+}
+
 int main(int argc, char **argv)
 {
     P = vg_plugin_find("MPQ", 1);
@@ -349,6 +514,10 @@ int main(int argc, char **argv)
     make_sources();
     fprintf(stderr, "MPQ archives\n");
     case_mpq();
+    fprintf(stderr, "MPQ version 2\n");
+    case_mpq2();
+    for (int i = 1; i < argc; ++i) real_file(argv[i], NULL);
+    P = vg_plugin_find("MPQ", 2);
     for (int i = 1; i < argc; ++i) real_file(argv[i], NULL);
     free(TEXT); free(PCM1); free(PCM2); free(RAND);
     return PTEST_DONE();
