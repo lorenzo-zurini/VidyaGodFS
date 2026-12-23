@@ -501,6 +501,11 @@ extern const vg_plugin vg_plugin_jawave2;
 extern const vg_plugin vg_plugin_unityress2;
 extern const vg_plugin vg_plugin_musyxsamp2;
 /* (end arc-rulings-b) */
+/* arc-mpq */
+extern const vg_plugin vg_plugin_bnupatch;
+extern const vg_plugin vg_plugin_mpq2;
+extern const vg_plugin vg_plugin_macbin;
+/* (end arc-mpq) */
 /* (end archives-1221) */
 const vg_plugin *const vg_plugins[] = {
     &vg_plugin_acbao,
@@ -538,6 +543,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_bloxxbin,
     &vg_plugin_bnd,
     &vg_plugin_bntx,
+    &vg_plugin_bnupatch,   /* arc-mpq */
     &vg_plugin_bof4bgm,
     &vg_plugin_bof4dat,
     &vg_plugin_bof4lz,
@@ -691,6 +697,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_ltar,
     &vg_plugin_lz4f,
     &vg_plugin_lzip,
+    &vg_plugin_macbin,   /* arc-mpq */
     &vg_plugin_macrsrc,
     &vg_plugin_maxispak,
     &vg_plugin_mjz,
@@ -700,6 +707,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_mopa,
     &vg_plugin_mp2agsc,
     &vg_plugin_mpq,
+    &vg_plugin_mpq2,   /* arc-mpq */
     &vg_plugin_mtadiff,
     &vg_plugin_musyxsamp,
     &vg_plugin_musyxsamp2,

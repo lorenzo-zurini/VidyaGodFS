@@ -17631,3 +17631,123 @@ TEST(arc_rulings_b_pools_through_the_host) {
         CHECK(Sides("MUSYXSAMP", 2, P, S, Ms) && Ms.size() == 1 && Ms[0].path == "00005.dspadpcm" && Ms[0].size == 16);
     }
 }
+
+// ==========================================================================
+// arc-mpq (12-23): MPQ 2 and BNUPATCH through the host (their own tests: test/plugins/test_mpq.c, test_bnupatch.c). A
+// patch program as Blizzard made them: an 8 KiB program, then an MPQ (format 0) holding a stored file, a zlib-compressed
+// file encrypted under a name no listfile gives (MPQ 2 finds its key from its sector table) and the listfile; MPQ 2 lists
+// the program as %stub.exe. Then a BNUpdate whole-file entry around that program: BNUPATCH's member "data" is it.
+// ==========================================================================
+TEST(arc_mpq_through_the_host) {
+    uint32_t Ct[0x500];
+    uint32_t Seed = 0x00100001;
+    for (unsigned I = 0; I < 0x100; ++I)
+        for (unsigned J = 0, Idx = I; J < 5; ++J, Idx += 0x100) {
+            Seed = (Seed * 125 + 3) % 0x2AAAAB; const uint32_t T1 = (Seed & 0xFFFF) << 16;
+            Seed = (Seed * 125 + 3) % 0x2AAAAB; Ct[Idx] = T1 | (Seed & 0xFFFF);
+        }
+    auto Hs = [&](const std::string &S, unsigned Type) {
+        uint32_t S1 = 0x7FED7FED, S2 = 0xEEEEEEEE;
+        for (unsigned char Ch : S) { if (Ch >= 'a' && Ch <= 'z') Ch = uint8_t(Ch - 32); S1 = Ct[Type * 0x100 + Ch] ^ (S1 + S2); S2 = Ch + S1 + S2 + (S2 << 5) + 3; }
+        return S1;
+    };
+    auto Enc = [&](uint8_t *P, size_t N, uint32_t Key) {
+        uint32_t S2 = 0xEEEEEEEE;
+        for (size_t I = 0; I + 4 <= N; I += 4) {
+            S2 += Ct[0x400 + (Key & 0xFF)];
+            const uint32_t V = uint32_t(P[I]) | uint32_t(P[I + 1]) << 8 | uint32_t(P[I + 2]) << 16 | uint32_t(P[I + 3]) << 24, X = V ^ (Key + S2);
+            for (int K = 0; K < 4; ++K) P[I + size_t(K)] = uint8_t(X >> (8 * K));
+            Key = ((~Key << 0x15) + 0x11111111) | (Key >> 0x0B);
+            S2 = V + S2 + (S2 << 5) + 3;
+        }
+    };
+    auto U32 = [](std::vector<uint8_t> &B, uint32_t V) { for (int I = 0; I < 4; ++I) B.push_back(uint8_t(V >> (8 * I))); };
+    auto Put32 = [](std::vector<uint8_t> &B, size_t At, uint32_t V) { for (int I = 0; I < 4; ++I) B[At + size_t(I)] = uint8_t(V >> (8 * I)); };
+    std::string Text;
+    for (int I = 0; Text.size() < 9000; ++I) Text += "war3map.j footman peasant " + std::to_string(I % 37) + "\r\n";
+    const std::vector<uint8_t> T(Text.begin(), Text.end());
+    const std::string List = "a.txt\r\n";
+    std::vector<uint8_t> F = { 'M', 'Z' };
+    for (int I = 2; I < 8192; ++I) F.push_back(uint8_t(I * 7 + I / 13));
+    const size_t Base = F.size();
+    F.resize(Base + 32, 0);
+    // block 0: a.txt stored
+    const uint32_t O0 = uint32_t(F.size() - Base);
+    F.insert(F.end(), T.begin(), T.begin() + 3000);
+    // block 1: secret.txt (not listed), zlib sectors of 4096 bytes, encrypted with its name's key
+    const uint32_t O1 = uint32_t(F.size() - Base), Key = Hs("secret.txt", 3);
+    const size_t Tab = F.size();
+    F.resize(F.size() + 16, 0);
+    uint32_t Offs[4];
+    for (int S = 0; S < 3; ++S) {
+        Offs[S] = uint32_t(F.size() - Tab);
+        const size_t K = S < 2 ? 4096 : 9000 - 2 * 4096;
+        uLongf Zn = compressBound(uLong(K));
+        std::vector<uint8_t> Z(Zn);
+        compress2(Z.data(), &Zn, T.data() + 4096 * S, uLong(K), 6);
+        const size_t At = F.size();
+        F.push_back(0x02);
+        F.insert(F.end(), Z.begin(), Z.begin() + long(Zn));
+        Enc(F.data() + At, F.size() - At, Key + uint32_t(S));
+    }
+    Offs[3] = uint32_t(F.size() - Tab);
+    for (int K = 0; K < 4; ++K) Put32(F, Tab + 4 * size_t(K), Offs[K]);
+    Enc(F.data() + Tab, 16, Key - 1);
+    const uint32_t C1 = uint32_t(F.size() - Base) - O1;
+    // block 2: the listfile, stored
+    const uint32_t O2 = uint32_t(F.size() - Base);
+    F.insert(F.end(), List.begin(), List.end());
+    // the hash table (16 entries) and block table (3)
+    const uint32_t Hto = uint32_t(F.size() - Base);
+    std::vector<uint8_t> Ht(16 * 16, 0xFF);
+    const char *Names[3] = { "a.txt", "secret.txt", "(listfile)" };
+    for (uint32_t B = 0; B < 3; ++B) {
+        uint32_t H = Hs(Names[B], 0) % 16;
+        while (Ht[16 * H + 12] != 0xFF || Ht[16 * H + 15] != 0xFF) H = (H + 1) % 16;
+        Put32(Ht, 16 * H, Hs(Names[B], 1)); Put32(Ht, 16 * H + 4, Hs(Names[B], 2)); Put32(Ht, 16 * H + 8, 0); Put32(Ht, 16 * H + 12, B);
+    }
+    Enc(Ht.data(), Ht.size(), Hs("(hash table)", 3));
+    F.insert(F.end(), Ht.begin(), Ht.end());
+    const uint32_t Bto = uint32_t(F.size() - Base);
+    std::vector<uint8_t> Bt;
+    U32(Bt, O0); U32(Bt, 3000); U32(Bt, 3000); U32(Bt, 0x80000000u);
+    U32(Bt, O1); U32(Bt, C1); U32(Bt, 9000); U32(Bt, 0x80010200u);
+    U32(Bt, O2); U32(Bt, uint32_t(List.size())); U32(Bt, uint32_t(List.size())); U32(Bt, 0x80000000u);
+    Enc(Bt.data(), Bt.size(), Hs("(block table)", 3));
+    F.insert(F.end(), Bt.begin(), Bt.end());
+    const uint8_t H0[16] = { 'M', 'P', 'Q', 0x1A, 32, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3, 0 };
+    std::memcpy(F.data() + Base, H0, 16);
+    Put32(F, Base + 8, uint32_t(F.size() - Base)); Put32(F, Base + 16, Hto); Put32(F, Base + 20, Bto); Put32(F, Base + 24, 16); Put32(F, Base + 28, 3);
+    NxCoded X = NxRound("MPQ", 2, F);
+    const plugins::Member *S = NxFind(X.Ms, "%stub.exe"), *A = NxFind(X.Ms, "a.txt"), *U = NxFind(X.Ms, "%unnamed/1");
+    CHECK(X.Ok && S && S->size == Base && std::memcmp(X.C.data() + S->extents[0].at, F.data(), Base) == 0);
+    CHECK(A && A->size == 3000 && std::memcmp(X.C.data() + A->extents[0].at, T.data(), 3000) == 0);
+    CHECK(U && U->size == 9000 && std::memcmp(X.C.data() + U->extents[0].at, T.data(), 9000) == 0);
+    // the same program as a BNUpdate whole-file entry
+    std::vector<uint8_t> W = { 24, 0, 4, 1, 0, 0, 0, 0, 0, 0, 0, 0 };
+    U32(W, uint32_t(F.size())); U32(W, 0x444CE574u); U32(W, 0x01C5B3E6u);
+    W.insert(W.end(), F.begin(), F.end());
+    NxCoded Y = NxRound("BNUPATCH", 1, W);
+    const plugins::Member *D = NxFind(Y.Ms, "data");
+    CHECK(Y.Ok && D && D->size == F.size() && std::memcmp(Y.C.data() + D->extents[0].at, F.data(), F.size()) == 0);
+    // the same program as a Mac file in MacBinary II (MACBIN, listed): its data fork is a range of the file
+    std::vector<uint8_t> Mb(128, 0);
+    const std::string Nm = "ROC Patcher";
+    Mb[1] = uint8_t(Nm.size()); std::memcpy(Mb.data() + 2, Nm.data(), Nm.size());
+    for (int I = 0; I < 4; ++I) Mb[83 + size_t(I)] = uint8_t(uint32_t(F.size()) >> (24 - 8 * I));
+    Mb[122] = 130; Mb[123] = 129;
+    unsigned Crc = 0;
+    for (size_t I = 0; I < 124; ++I) { Crc ^= unsigned(Mb[I]) << 8; for (int K = 0; K < 8; ++K) Crc = (Crc & 0x8000) ? ((Crc << 1) ^ 0x1021) & 0xFFFF : (Crc << 1) & 0xFFFF; }
+    Mb[124] = uint8_t(Crc >> 8); Mb[125] = uint8_t(Crc);
+    Mb.insert(Mb.end(), F.begin(), F.end());
+    const vg_plugin *Pm = plugins::Find("MACBIN", 1);
+    CHECK(Pm != nullptr);
+    if (Pm) {
+        std::vector<plugins::Member> Ms;
+        std::string Err;
+        MemByteSource MSrc(Mb);
+        CHECK(plugins::List(*Pm, MSrc, Ms, Err));
+        const plugins::Member *Df = NxFind(Ms, "ROC Patcher");
+        CHECK(Ms.size() == 1 && Df && Df->size == F.size() && Df->extents[0].at == 128);
+    }
+}
