@@ -173,6 +173,96 @@ static void case_tim(void)
     free(o); free(t.p);
 }
 
+/* (arc-recmem, 12-23) the recognise as it was before it walked through a window: the stream read whole, its codes walked,
+ * decoded whole, the TIM's size read from the decoded bytes. The new one must answer as it does. */
+static uint32_t rd32(const unsigned char *p) { return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24; }
+static size_t old_walk(const unsigned char *s, size_t n, uint64_t *out_n)
+{
+    uint64_t pos = 0, nbits = (uint64_t)n * 8, made = 0;
+    unsigned bits = 9, nxt = 259, last = 0;
+    int prev = 0;
+    static uint32_t len[32768];
+    for (unsigned i = 0; i < 256; ++i) len[i] = 1;
+    for (;;) {
+        if (nbits - pos < bits) return 0;
+        unsigned c = 0;
+        for (unsigned k = 0; k < bits; ++k, ++pos) c = c << 1 | ((s[pos >> 3] >> (7 - (pos & 7))) & 1);
+        if (c == 256) {
+            for (uint64_t q = pos; q < ((pos + 7) & ~(uint64_t)7); ++q) if ((s[q >> 3] >> (7 - (q & 7))) & 1) return 0;
+            *out_n = made;
+            return (size_t)((pos + 7) >> 3);
+        }
+        if (c == 257) { if (bits >= 15) return 0; ++bits; continue; }
+        if (c == 258) { bits = 9; nxt = 259; prev = 0; continue; }
+        uint32_t L;
+        if (c < 256 || (c >= 259 && c < nxt)) L = len[c];
+        else if (c == nxt && prev && nxt < 32768) L = len[last] + 1;
+        else return 0;
+        if (prev && nxt < 32768) { len[nxt] = len[last] + 1; ++nxt; }
+        made += L;
+        last = c;
+        prev = 1;
+    }
+}
+static uint64_t old_tim_size(const unsigned char *d, uint64_t n)
+{
+    const uint32_t fl = n < 20 ? 0xFF : rd32(d + 4);
+    if (n < 20 || rd32(d) != 0x10 || !(fl <= 3 || fl == 8 || fl == 9)) return 0;
+    uint64_t at = 8;
+    for (int blk = (fl & 8) ? 0 : 1; blk < 2; ++blk) {
+        if (n - at < 12) return 0;
+        const uint64_t b = rd32(d + at), w = (uint64_t)d[at + 8] | (uint64_t)d[at + 9] << 8, h = (uint64_t)d[at + 10] | (uint64_t)d[at + 11] << 8;
+        const uint64_t step = b == 2 * w * h ? b + 12 : b;
+        if (step < 12 + 2 * w * h || step > n - at) return 0;
+        at += step;
+    }
+    return at;
+}
+static int old_recognise(relzw *z, const unsigned char *s, size_t n)
+{
+    if (n < 3 || ((unsigned)s[0] << 1 | s[1] >> 7) >= 256) return 0;
+    uint64_t dn = 0;
+    if (old_walk(s, n, &dn) != n || dn == 0 || dn > (64u << 20)) return 0;
+    unsigned char *d = malloc((size_t)dn);
+    size_t got = 0;
+    int ok = d && relzw_decode(z, s, n, d, (size_t)dn, &got) != SIZE_MAX && got == dn && old_tim_size(d, dn) == dn;
+    free(d);
+    return ok;
+}
+
+static void case_oracle(void)
+{
+    relzw *z = relzw_new();
+    int agree = 0, yes = 0, all = 0;
+    for (int k = 0; k < 400; ++k) {
+        /* a TIM of random flags, sizes, block lengths (the pixels' alone or with the head), at times one off */
+        ptest_buf t = { 0 };
+        const unsigned fl = (unsigned[]){ 0, 1, 2, 3, 8, 9, 9, 8 }[rnd() % 8];
+        w32(&t, 0x10); w32(&t, fl);
+        for (int blk = (fl & 8) ? 0 : 1; blk < 2; ++blk) {
+            const unsigned w = 1 + (unsigned)(rnd() % (blk ? 90 : 300)), h = 1 + (unsigned)(rnd() % (blk ? 60 : 3));
+            uint32_t b = 12 + 2 * w * h;
+            const unsigned form = (unsigned)(rnd() % 6);
+            if (form == 0) b = 2 * w * h;                  /* (the pixels' alone) */
+            if (form == 1) b += (rnd() & 1) ? 1 : (uint32_t)-1;
+            w32(&t, b); w16(&t, 0); w16(&t, 0); w16(&t, w); w16(&t, h);
+            const unsigned kind = (unsigned)(rnd() % 3);
+            for (uint32_t i = 0; i < 2 * w * h; ++i) w8(&t, kind == 0 ? 0 : kind == 1 ? (unsigned)(i % 7) : (unsigned)(rnd() & 0xFF));
+        }
+        if (rnd() % 8 == 0) w8(&t, 0);                    /* (a byte past the TIM) */
+        unsigned char *o = malloc(2 * t.n + 64);
+        size_t on = relzw_encode(z, t.p, t.n, o, 2 * t.n + 64);
+        if (rnd() % 3 == 0) o[rnd() % on] ^= (unsigned char)(1 + rnd() % 255);   /* (damage) */
+        const int a = recognised(o, on), b = old_recognise(z, o, on);
+        agree += a == b; yes += a; ++all;
+        CHECK(a == b);
+        free(o); free(t.p);
+    }
+    fprintf(stderr, "  repak: the windowed recognise agrees with the old one on %d of %d streams (%d TIMs)\n", agree, all, yes);
+    CHECK(yes > 40 && yes < all);
+    relzw_free(z);
+}
+
 int main(int argc, char **argv)
 {
     P = vg_plugin_find("REPAK", 1);
@@ -183,6 +273,7 @@ int main(int argc, char **argv)
     case_hand();
     case_picture();
     case_tim();
+    case_oracle();
     for (int i = 1; i < argc; ++i) real_file(argv[i], NULL);
     return PTEST_DONE();
 }

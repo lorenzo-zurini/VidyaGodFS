@@ -7,7 +7,7 @@
  * and 256 MiB caps the plugins keep; never held: the reader makes each byte
  * from its offset): zeros, 0xFF, noise, and shapes that pass the first checks of the formats that used to read whole
  * (X-COM sprites, a small first word, an RLE-ish run). Every call must keep its peak heap under HEAP_MAX and every read
- * it makes under READ_MAX; the heap is measured by tools/recmem_alloc.c (included here: an allocator that counts), the
+ * it makes under READ_MAX, all of them under TOTAL_MAX (but for the walks may_walk names); the heap is measured by tools/recmem_alloc.c (included here: an allocator that counts), the
  * reads by the reader. Under a sanitizer build (its own allocator) the heap is not measured, the reads still are. */
 #include "ptest.h"
 
@@ -28,6 +28,16 @@ static const uint64_t SIZES[3] = { 15ull << 20, 60ull << 20, 200ull << 20 };
 static uint64_t BIG;
 #define HEAP_MAX (8u << 20)
 #define READ_MAX (4u << 20)
+#define TOTAL_MAX (8u << 20)   /* all its reads together, on a container that is not its format's */
+
+/* The recognises that still walk a whole file of these shapes (bounded memory, reads in fixed pieces), named so a new
+ * one is caught: Elf Bowling's records walk steps over "bare records" (a name field and no size) to the end; NWN2's
+ * water packet is found by a scan for its one DDS; and the X-COM sprite shape is X-COM's own (container 3). */
+static int may_walk(const vg_plugin *p, int kind)
+{
+    if (!strcmp(p->name, "ELFGFX") || !strcmp(p->name, "NWN2TEX")) return 1;
+    return kind == 3 && !strcmp(p->name, "XCOMPCK");
+}
 
 typedef struct gen { int kind; uint64_t maxread, total; } gen;
 
@@ -85,6 +95,9 @@ int main(void)
 #endif
             if (g.maxread > READ_MAX) fprintf(stderr, "  %s %u, container %d of %llu: a read of %llu bytes\n", (*p)->name, (*p)->version, kind, (unsigned long long)BIG, (unsigned long long)g.maxread);
             CHECK(g.maxread <= READ_MAX);
+            if (g.total > TOTAL_MAX && !may_walk(*p, kind))
+                fprintf(stderr, "  %s %u, container %d of %llu: %llu bytes read in all\n", (*p)->name, (*p)->version, kind, (unsigned long long)BIG, (unsigned long long)g.total);
+            CHECK(g.total <= TOTAL_MAX || may_walk(*p, kind));
             if (getenv("RECMEM_TOTALS") && g.total > (1u << 20))
                 fprintf(stderr, "  total %s %u, container %d of %llu: %llu bytes read\n", (*p)->name, (*p)->version, kind, (unsigned long long)BIG, (unsigned long long)g.total);
         }
