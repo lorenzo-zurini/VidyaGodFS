@@ -275,13 +275,14 @@ static void classic_cases(void)
     uint8_t *d1 = malloc(n1), *d2 = malloc(n2), *d3 = malloc(n3), *d4 = malloc(n4), *d5 = malloc(5000);
     fill(d1, n1, 11); fill(d2, n2, 12); fill(d3, n3, 13); fill(d4, n4, 14); fill(d5, 5000, 15);
     /* a resource fork of LZW with clears far apart (pieces), a data fork of Huffman (pieces) */
-    uint64_t cl[4] = { 700000, 1500000, 2200000, 2500000 };
-    sitlzw_pad rp[4];   /* the clears' groups padded every way (zeros, bytes, compress's stale bytes) */
+    uint64_t cl[8] = { 700000, 1500000, 2200000, 2300000, 2350000, 2400000, 2450000, 2500000 };
+    sitlzw_pad rp[8];   /* the clears' groups padded every way (zeros, bytes, compress's stale bytes), in turn */
     memset(rp, 0, sizeof rp);
-    rp[0].kind = SITLZW_PAD_ZERO; rp[1].kind = SITLZW_PAD_BYTES; rp[2].kind = SITLZW_PAD_STALE; rp[3].kind = SITLZW_PAD_BYTES;
-    memset(rp[1].bytes, 0xC3, sizeof rp[1].bytes);
-    memset(rp[3].bytes, 0x3C, sizeof rp[3].bytes);
-    coded r1 = lzw_code(d1, n1, cl, 4, rp, 4), h2 = huff_code(d2, n2);
+    for (int i = 0; i < 8; ++i) {
+        rp[i].kind = (uint8_t)(i % 3 == 0 ? SITLZW_PAD_ZERO : i % 3 == 1 ? SITLZW_PAD_BYTES : SITLZW_PAD_STALE);
+        memset(rp[i].bytes, 0x40 + i, sizeof rp[i].bytes);
+    }
+    coded r1 = lzw_code(d1, n1, cl, 8, rp, 8), h2 = huff_code(d2, n2);
     coded none = { NULL, 0 }, st = { d5, 5000 };
     coded a3 = ars_code(d3, n3, 16, 1), a4 = ars_code(d4, n4, 17, 0);
     coded lz5 = lzw_code(d5, 5000, NULL, 0, NULL, 0);
