@@ -496,6 +496,9 @@ extern const vg_plugin vg_plugin_ubilayers;
 extern const vg_plugin vg_plugin_bars2;
 extern const vg_plugin vg_plugin_chm3;
 /* (end arc-refusals3) */
+/* arc-mpq */
+extern const vg_plugin vg_plugin_bnupatch;
+/* (end arc-mpq) */
 /* (end archives-1221) */
 const vg_plugin *const vg_plugins[] = {
     &vg_plugin_acbao,
@@ -533,6 +536,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_bloxxbin,
     &vg_plugin_bnd,
     &vg_plugin_bntx,
+    &vg_plugin_bnupatch,   /* arc-mpq */
     &vg_plugin_bof4bgm,
     &vg_plugin_bof4dat,
     &vg_plugin_bof4lz,
