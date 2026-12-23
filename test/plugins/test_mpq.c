@@ -213,7 +213,7 @@ static uint32_t file_key(const char *name, uint32_t off, uint32_t us, uint32_t f
     return (flags & FK) ? (k + off) ^ us : k;
 }
 
-/* fmt: the archive's format (0, 1, 3); overlap: one more block (named "overlap.bin") whose bytes lie inside the first
+/* map: 1 a Warcraft III map's 512-byte header before the archive, 2 an 8 KiB program; fmt: the archive's format (0, 1, 3); overlap: one more block (named "overlap.bin") whose bytes lie inside the first
  * file's */
 static ptest_buf make_mpq(const mf *f0, int nf0, int map, int fmt, int overlap)
 {
@@ -228,7 +228,8 @@ static ptest_buf make_mpq(const mf *f0, int nf0, int map, int fmt, int overlap)
     int nf = nf0 + 1;
     ptest_buf a = { 0 };
     size_t base = 0;
-    if (map) { wbytes(&a, "HM3W", 4); while (a.n < 512) w8(&a, 0); base = 512; }
+    if (map == 1) { wbytes(&a, "HM3W", 4); while (a.n < 512) w8(&a, 0); base = 512; }
+    if (map == 2) { wbytes(&a, "MZ", 2); while (a.n < 8192) w8(&a, (unsigned)rnd()); base = 8192; }   /* a program before it */
     size_t hsz = fmt == 3 ? 0xD0 : v1 ? 44 : 32;
     for (size_t k = 0; k < hsz; ++k) w8(&a, 0);
     uint32_t ss = 4096, boff[20], bcs[20];
@@ -500,6 +501,24 @@ static void case_mpq2(void)
     p32(v3.p + 0x4C, 16);   /* a block table of 2 entries stored in 16 bytes: compressed */
     refused("format 3, compressed table", &v3, "compressed");
     free(v3.p);
+    /* a patch program: the 8 KiB before the archive are the member %stub.exe (version 1 keeps them in its record) */
+    ptest_buf pg = make_mpq(f + 7, 1, 2, 0, 0);
+    check_all("program", &pg, f + 7, 1, NULL);
+    {
+        listing l;
+        ptest_buf c, r;
+        char err[256];
+        CHECK(do_list(pg.p, pg.n, &l, err) == VG_OK && do_decode(pg.p, pg.n, &c, &r, err) == VG_OK);
+        check_member(&l, &c, "%stub.exe", pg.p, 8192);
+        CHECK(r.n < 8192);
+        free_listing(&l);
+        free(c.p); free(r.p);
+        P = P1;
+        CHECK(do_list(pg.p, pg.n, &l, err) == VG_OK && find_member(&l, "%stub.exe") == NULL && l.n == 2);
+        free_listing(&l);
+        P = P2;
+    }
+    free(pg.p);
     free(Z);
     P = P1;
 }

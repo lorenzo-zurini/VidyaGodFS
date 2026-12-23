@@ -1,4 +1,4 @@
-/* mpq.c - the MPQ format plugin, version 1 (vgplugin.h): Blizzard's MoPaQ archives, format versions 0 and 1 (Warcraft III
+/* mpq.c - the MPQ format plugin, versions 1 and 2 (vgplugin.h): Blizzard's MoPaQ archives, format versions 0 and 1 (Warcraft III
  * and its maps, Diablo II, StarCraft, and the archives tools made in their likeness). Segments, record and listing:
  * segrec.h. It reads no side inputs.
  *
@@ -45,6 +45,28 @@
  *
  * Bounds: tables of at most 2^20 hash and 2^22 block entries, sectors of at most 1 MiB (shift at most 11), a single-unit
  * file of at most SR_MAX_SEG bytes, a listfile of at most 64 MiB, at most 64 KiB of exceptions per sector.
+ *
+ * VERSION 2 (record layout MPQ/2: segrec.h with the trailer magic "VGMPQAR2"; version 1's records are not read, nor the
+ * other way round). Everything above, and:
+ *   - FORMATS 2 AND 3 (StormLib's v3 and v4: 64-bit sizes, HET and BET tables) read through their classic hash and block
+ *     tables (the HET and BET tables stay RAW); a format 3 whose hash or block table is stored compressed, or an archive
+ *     with no hash table, is refused.
+ *   - THE PROGRAM BEFORE THE ARCHIVE: when the archive starts STUB_MIN bytes or more into the file (a patch program, an
+ *     installer: the archive appended to it), those bytes are the member "%stub.exe" ("%stub.bin" when they do not begin
+ *     "MZ"), SR_STORED at the content's start (version 1 keeps them RAW).
+ *   - KEYS FROM SECTOR TABLES: an encrypted file of sectors whose name is not known is decrypted when its sector table
+ *     gives the key (detect_key: the table's first entry is the table's own length, which leaves 256 candidates; the
+ *     first whose whole table rises within the block is taken). Its name is "%unnamed/<block>"; its sectors' records hold
+ *     the key as every encrypted sector's does. A single unit or a stored file whose name is not known stays RAW.
+ *   - BLOCKS THAT OVERLAP another's data (protected maps), share another's bytes but not how they read, or run past the
+ *     file are not members (their bytes stay where they are: RAW, or inside the piece they overlap), not refused.
+ *   - METHODS: sparse 0x20 (the first applied), bzip2 0x10 (the last applied), and LZMA, the whole mask 0x12 (alone).
+ *     Per method in a sector's record, after its output length: sparse nothing (made again by sparse_encode; a sector
+ *     Storm coded otherwise is SR_KEEP), bzip2 the stream's block size digit (made again by bzip2 1.0.x, bz2x.h); an LZMA
+ *     sector's record is its mask, its length (varint), its 14 header bytes (a filter byte 0, the 5 properties, the 64-bit
+ *     decoded size) and the encoder setting (lzma_make: the LZMA SDK 9.20's one-shot encoder in normal mode, BT4, 32 fast
+ *     bytes, no end mark, with its single-thread finder, 0, or its two-thread finder, 1).
+ * Seeking: every sector is a segment of its own (at most 1 MiB of output), so a read starts at the sector it needs.
  */
 #include "bz2x.h"
 #include "deflate.h"
@@ -75,6 +97,7 @@ enum { K_SECT = SR_CODED };
 #define BLOCK_MAX (1u << 22)
 #define LIST_MAX (64u << 20)
 #define STAGE_MAX (4u << 20)
+#define STUB_MIN 4096u          /* version 2: bytes before the archive that make a member (a program: a patch, an installer) */
 
 static uint32_t rd32(const unsigned char *p) { return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24; }
 static uint16_t rd16(const unsigned char *p) { return (uint16_t)(p[0] | p[1] << 8); }
@@ -341,6 +364,7 @@ typedef struct marc {
     unsigned ver;               /* the plugin's version (1, 2) */
     uint64_t detected;          /* version 2: encrypted unnamed blocks whose key the sector table gave */
     uint64_t skipped;           /* version 2: blocks that overlap another's data or run past the file, kept RAW */
+    uint64_t stub;              /* version 2: the bytes before the archive, a member when there are STUB_MIN or more */
 } marc;
 
 static void mfree(marc *a) { free(a->ht); free(a->b); free(a->names); free(a->name_at); free(a->p); memset(a, 0, sizeof *a); }
@@ -583,7 +607,8 @@ static int mopen(marc *a, const vg_reader *c, unsigned pver, char *err, size_t e
         memcpy(ix, tmp, m * sizeof *ix);
     }
     free(tmp);
-    uint64_t end = 0, cat = 0;
+    if (a->ver >= 2 && a->base >= STUB_MIN) a->stub = a->base;
+    uint64_t end = 0, cat = a->stub;
     for (size_t q = 0; q < m; ++q) {
         mblock *k = &a->b[ix[q]];
         if (a->np) {
@@ -1119,6 +1144,11 @@ static int list_v(const vg_reader *c, unsigned ver, vg_member_fn fn, void *user,
     int rc = VG_ERR;
     sr_list *l = sr_list_new();
     if (!l) { sr_seterr(err, errlen, "mpq: out of memory"); goto done; }
+    if (a.stub) {
+        unsigned char mz[2] = { 0, 0 };
+        const char *nm = sr_rd(c, 0, mz, 2) == VG_OK && mz[0] == 'M' && mz[1] == 'Z' ? "%stub.exe" : "%stub.bin";
+        if (sr_list_add(l, (const unsigned char *)nm, strlen(nm), 0, a.stub, err, errlen) != VG_OK) goto done;
+    }
     for (uint32_t i = 0; i < a.bn; ++i) {
         const mblock *k = &a.b[i];
         if (!k->member) continue;
@@ -1172,6 +1202,10 @@ static int decode_v(const vg_reader *c, unsigned ver, vg_writer *content, vg_wri
     if (!b || !d.zs) { if (!d.zs) sr_seterr(err, errlen, "mpq: out of memory"); goto done; }
     d.g = sr_build_state(b);
     uint64_t pos = 0;
+    if (a.stub) {
+        if (sr_stored(b, c, 0, a.stub, err, errlen) != VG_OK) goto done;
+        pos = a.stub;
+    }
     for (size_t i = 0; i < a.np; ++i) {
         const mpiece *q = &a.p[i];
         const mblock *k = &a.b[q->block];
