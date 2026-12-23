@@ -37,4 +37,43 @@ static inline const unsigned char *recwin_at(recwin *w, uint64_t at, size_t n)
     return w->b + (size_t)(at - w->base);
 }
 
+/* RECWIN_SLOTS windows over one container, the least recently used refilled, each refill centred on the bytes asked for:
+ * for walks that come back to a few places and move both ways (a tree's nodes laid out level by level, read depth
+ * first), which one window would refill at every turn. Reads of at most half a window. */
+#define RECWIN_SLOTS 8
+typedef struct recwins { recwin s[RECWIN_SLOTS]; unsigned long tick[RECWIN_SLOTS], clock; } recwins;
+
+static inline int recwins_open(recwins *m, const vg_reader *r, size_t cap)
+{
+    m->clock = 0;
+    for (int i = 0; i < RECWIN_SLOTS; ++i) {
+        m->tick[i] = 0;
+        if (recwin_open(&m->s[i], r, cap)) { while (i-- > 0) recwin_close(&m->s[i]); return -1; }
+    }
+    return 0;
+}
+
+static inline void recwins_close(recwins *m) { for (int i = 0; i < RECWIN_SLOTS; ++i) recwin_close(&m->s[i]); }
+
+static inline const unsigned char *recwins_at(recwins *m, uint64_t at, size_t n)
+{
+    const uint64_t size = m->s[0].r->size;
+    if (n > m->s[0].cap / 2 || at > size || n > size - at) return NULL;
+    int lru = 0;
+    for (int i = 0; i < RECWIN_SLOTS; ++i) {
+        recwin *w = &m->s[i];
+        if (w->n && at >= w->base && at - w->base <= w->n && n <= w->n - (size_t)(at - w->base)) {
+            m->tick[i] = ++m->clock;
+            return w->b + (size_t)(at - w->base);
+        }
+        if (m->tick[i] < m->tick[lru]) lru = i;
+    }
+    m->tick[lru] = ++m->clock;
+    recwin *w = &m->s[lru];
+    const uint64_t b = at >= w->cap / 2 ? at - w->cap / 2 : 0;
+    const size_t k = size - b < w->cap ? (size_t)(size - b) : w->cap;
+    if (!recwin_at(w, b, k)) return NULL;
+    return w->b + (size_t)(at - w->base);
+}
+
 #endif /* VG_RECWIN_H */

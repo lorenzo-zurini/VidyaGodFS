@@ -16,6 +16,7 @@
  * RIFF files that walk from byte 0 end, and every entry the offset and size of the sound at its place in that walk.
  */
 #include "arcnames.h"
+#include "recwin.h"
 #include "vgplugin.h"
 
 #include <stdarg.h>
@@ -67,12 +68,29 @@ static unsigned char *directory(const vg_reader *c, uint32_t *n, char *err, size
     return d;
 }
 
+/* (arc-recmem, 12-23) directory's answer with the directory read through a window (recwin.h): it read the directory
+ * whole, as long as the trailer's count says (148 bytes an entry: 9.25 MB of a RollerCoaster Tycoon 2 file) */
 static int zs_recognise(const vg_reader *c)
 {
-    uint32_t n;
-    unsigned char *d = directory(c, &n, NULL, 0);
-    free(d);
-    return d != NULL;
+    unsigned char t[12];
+    if (c->size < 12 + 8 + ZS_ENTRY || c->read(c->ctx, 0, t, 4) != VG_OK || memcmp(t, "RIFF", 4) != 0
+        || c->read(c->ctx, c->size - 8, t, 8) != VG_OK || rd32(t) != 1) return 0;
+    const uint32_t n = rd32(t + 4);
+    if (n == 0 || n > ZS_MAX || (uint64_t)n * ZS_ENTRY > c->size - 8) return 0;
+    const uint64_t dir = c->size - 8 - (uint64_t)n * ZS_ENTRY;
+    recwin w;
+    if (recwin_open(&w, c, RECWIN_DEFAULT)) return 0;
+    uint64_t at = 0;
+    int ok = 1;
+    for (uint32_t i = 0; i < n && ok; ++i) {
+        const unsigned char *e;
+        if (at + 12 > dir || c->read(c->ctx, at, t, 12) != VG_OK || memcmp(t, "RIFF", 4) != 0 || memcmp(t + 8, "WAVE", 4) != 0) { ok = 0; break; }
+        const uint64_t len = 8ull + rd32(t + 4);
+        if (!(e = recwin_at(&w, dir + (uint64_t)i * ZS_ENTRY, 8)) || len > dir - at || rd32(e) != at || rd32(e + 4) != len) { ok = 0; break; }
+        at += len;
+    }
+    recwin_close(&w);
+    return ok && at == dir;
 }
 
 static int zs_list(const vg_reader *c, vg_member_fn fn, void *user, char *err, size_t errlen)
