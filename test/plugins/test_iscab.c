@@ -12,7 +12,12 @@
  * record VGISCAB2 and small; version 1 refuses it; a volume of 2-byte chunks only gives version 1's record; damaged
  * volumes refused; a fuzz loop.
  *
- * Real sets as arguments: `--real HDR VOLUME [VOLUME...]` (the volumes are joined in that order) and, after one,
+ * Version 3 (plain_flagged): files flagged obfuscated whose bytes are not (Ted Nugent's data1.cab) beside obfuscated and
+ * plain ones: version 1 refuses the set, version 3 decodes it (record VGISCAB3) and encodes it back; its record refused
+ * with a header that does not flag the file; a flagged file that inflates neither way refused; a set without such files
+ * gives version 1's record; a self-headed volume of old compression decoded with its own header as side input.
+ *
+ * Real sets as arguments (`--version N` before them picks the plugin version, 1 by default): `--real HDR VOLUME [VOLUME...]` (the volumes are joined in that order) and, after one,
  * `--unshield DIR` (unshield's `x` output for that set: every member is compared with its file there). Each is decoded,
  * encoded back whole and compared, its record size reported. ISCAB_FUZZ_ROUNDS sets the fuzz loop's rounds.
  */
@@ -60,7 +65,7 @@ typedef struct sfile {
     const char *name;             /* raw bytes as the header holds them (UTF-8 here, written as UTF-16 for 17+) */
     const unsigned char *data;
     size_t n;
-    int comp, obf, kind;          /* kind: how chunks are made */
+    int comp, obf, kind;          /* kind: how chunks are made; obf 2: (version 3) flagged obfuscated, its bytes left plain */
     size_t chunk;                 /* inflated bytes per chunk */
     int level;
     size_t chunk_tail;            /* bytes after each chunk's stream, inside its length */
@@ -145,7 +150,7 @@ static ptest_buf stored_bytes(const sfile *f)
         for (size_t t = 0; t < f->data_tail; ++t) w8(&b, 0x5A);
         free(z);
     }
-    if (f->obf)
+    if (f->obf == 1)
         for (size_t i = 0; i < b.n; ++i) b.p[i] = obf(b.p[i], i);
     return b;
 }
@@ -326,7 +331,7 @@ static int do_decode(const ptest_buf *c, const ptest_buf *h, ptest_buf *content,
 }
 
 /* What a record says about its units, read here only to report: the kinds of its units. */
-typedef struct rstat { uint64_t chunks, family, tokens, model, z7, index_n, first_family; } rstat;
+typedef struct rstat { uint64_t chunks, family, tokens, model, z7, index_n, first_family, plain; } rstat;
 static int gv(const unsigned char *p, size_t n, size_t *i, uint64_t *v)
 {
     *v = 0;
@@ -353,6 +358,7 @@ static rstat record_stats(const vg_reader *rec)
     for (uint64_t j = 0; j < nfc; ++j) {
         uint64_t nc, base, tail;
         gv(b, n, &i, &nc); gv(b, n, &i, &base); gv(b, n, &i, &tail);
+        if (t[7] == '2' || t[7] == '3') { gv(b, n, &i, &v); if (v & 2) s.plain++; }   /* (versions 2 and 3) its old | plain varint */
         for (uint64_t q = 0; q < nc; ++q) {
             uint64_t L, ct, pc, rn, ncp;
             gv(b, n, &i, &L); gv(b, n, &i, &ct); gv(b, n, &i, &pc); gv(b, n, &i, &rn); gv(b, n, &i, &ncp);
@@ -965,10 +971,10 @@ static void real_set(const char *hdrpath, char **vols, int nvol, const char *udi
         if (e) P->encoder_close(e);
         rstat st = record_stats(&rr);
         fprintf(stderr, "  real %s%s (%d volume%s): container %llu, %zu members, content %llu, record %llu (%.4f%% of the container; index %llu), "
-                "%llu chunks: %llu family, %llu tokens; %s\n",
+                "%llu chunks: %llu family, %llu tokens; %llu files taken as plain; %s\n",
                 vols[0], nvol > 1 ? " +" : "", nvol, nvol > 1 ? "s" : "", (unsigned long long)cont.size, members, (unsigned long long)cw.n,
                 (unsigned long long)rw.n, 100.0 * (double)rw.n / (double)cont.size, (unsigned long long)st.index_n,
-                (unsigned long long)st.chunks, (unsigned long long)st.family, (unsigned long long)st.tokens, same ? "encoded back bit for bit" : "ENCODE DIFFERS");
+                (unsigned long long)st.chunks, (unsigned long long)st.family, (unsigned long long)st.tokens, (unsigned long long)st.plain, same ? "encoded back bit for bit" : "ENCODE DIFFERS");
         if (udir) {
             ucmp u = { udir, cw.fd, 0, 0, 0, 0, NULL, 0 };
             DIR *d = opendir(udir);
@@ -1175,6 +1181,110 @@ static void self_headed(void)
     free(content.p); free(record.p); free(v.p);
 }
 
+/* ---- version 3: files flagged obfuscated whose data is plain --------------------------------------------------------- */
+
+static void plain_flagged(void)
+{
+    const vg_plugin *P1 = P, *P3 = vg_plugin_find("ISCAB", 3);
+    CHECK(P3 != NULL && P3->nsides == 1 && P3->decode_sides && P3->encoder_open_sides && P3->list_sides);
+    if (!P3) return;
+    for (int pass = 0; pass < 2; ++pass) {
+        uint32_t version = pass ? 0x0100600Cu : 0x01005201u;
+        sfile F[] = {
+            { "W", "fake.bin", text_src, 60000, 1, 2, K_ZLIB, 10240, 6, 0, 0, 1, 0, 0, 0, 0, 0 },
+            { "W", "real.bin", mix_src, 50000, 1, 1, K_ZLIB, 10240, 6, 0, 0, 1, 0, 0, 0, 0, 0 },
+            { "W", "plain.bin", text_src + 5, 30000, 1, 0, K_ZLIB, 10240, 6, 0, 0, 1, 0, 0, 0, 0, 0 },
+            { "W", "obfstored.bin", rand_src, 9000, 0, 1, K_ZLIB, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0 },
+            { "W", "fake2.bin", mix_src + 77, 23000, 1, 2, K_STORED_BLOCKS, 8192, 6, 0, 3, 1, 0, 0, 0, 0, 0 },
+        };
+        sset S = { version, 1, F, 5 };
+        ptest_buf hdr, vols[8], content = { 0 }, record = { 0 };
+        char err[512] = "";
+        build(&S, &hdr, vols);
+        /* version 1 refuses it (the flagged file's first chunk does not inflate deobfuscated) */
+        P = P1;
+        CHECK(do_decode(&vols[0], &hdr, &content, &record, err) == VG_ERR);
+        free(content.p); free(record.p);
+        /* version 3 decodes it */
+        P = P3;
+        listing l;
+        CHECK(do_list(&vols[0], &hdr, &l, err) == VG_OK);
+        if (round_trip(pass ? "plain-flagged v6" : "plain-flagged v5", &vols[0], &hdr, &content, &record, 60)) {
+            CHECK(record.n >= 40 && memcmp(record.p + record.n - 40, "VGISCAB3", 8) == 0);
+            ptest_mem rm;
+            vg_reader rr = ptest_reader(&rm, record.p, record.n);
+            rstat st = record_stats(&rr);
+            CHECK(st.plain == 2);
+            for (int i = 0; i < 5; ++i) {
+                char path[64];
+                snprintf(path, sizeof path, "W/%s", F[i].name);
+                check_member("plain-flagged", &l, &content, path, F[i].data, F[i].n);
+            }
+            fprintf(stderr, "  plain-flagged v%d: container %zu, content %zu, record %zu, %llu files taken as plain\n", pass ? 6 : 5,
+                    vols[0].n, content.n, record.n, (unsigned long long)st.plain);
+            /* the same volume under a header that does not flag fake.bin: its record is refused */
+            sfile G[5];
+            memcpy(G, F, sizeof G);
+            G[0].obf = 0;
+            sset S2 = { version, 1, G, 5 };
+            ptest_buf hdr2, vols2[8];
+            build(&S2, &hdr2, vols2);
+            CHECK(vols2[0].n == vols[0].n && memcmp(vols2[0].p, vols[0].p, vols[0].n) == 0);
+            ptest_mem cm, rm2, hm;
+            vg_reader cr = ptest_reader(&cm, content.p, content.n), rr2 = ptest_reader(&rm2, record.p, record.n), side2 = ptest_reader(&hm, hdr2.p, hdr2.n);
+            void *e = P3->encoder_open_sides(&cr, &rr2, &side2, err, sizeof err);
+            CHECK(e == NULL);
+            if (e) P3->encoder_close(e);
+            /* ... and that header's own decode has no plain file: version 1's record exactly */
+            ptest_buf c1 = { 0 }, r1 = { 0 }, c3 = { 0 }, r3 = { 0 };
+            G[4].obf = 0;
+            sset S3 = { version, 1, G, 5 };
+            ptest_buf hdr3, vols3[8];
+            build(&S3, &hdr3, vols3);
+            P = P1; CHECK(do_decode(&vols3[0], &hdr3, &c1, &r1, err) == VG_OK);
+            P = P3; CHECK(do_decode(&vols3[0], &hdr3, &c3, &r3, err) == VG_OK);
+            CHECK(r1.n == r3.n && r1.n >= 40 && memcmp(r1.p, r3.p, r1.n) == 0 && memcmp(r3.p + r3.n - 40, "VGISCAB1", 8) == 0);
+            CHECK(c1.n == c3.n && memcmp(c1.p, c3.p, c1.n) == 0);
+            free(c1.p); free(r1.p); free(c3.p); free(r3.p);
+            free(hdr2.p); free(hdr3.p);
+            for (int k = 0; k < S2.nvol; ++k) { free(vols2[k].p); free(vols3[k].p); }
+        }
+        free_listing(&l);
+        free(content.p); free(record.p);
+        /* a flagged file whose first chunk inflates neither way: refused */
+        {
+            ptest_buf c = { 0 };
+            bw(&c, vols[0].p, vols[0].n);
+            /* fake.bin's data is the volume's first file: its first chunk's first deflate byte, made a reserved block type */
+            ptest_buf sb = stored_bytes(&F[0]);
+            const unsigned char *hit = memmem(c.p, c.n, sb.p, sb.n);
+            CHECK(hit != NULL);
+            if (hit) c.p[(size_t)(hit - c.p) + 2] = 0x07;   /* BFINAL 1, BTYPE 3: a reserved block type */
+            free(sb.p);
+            ptest_buf c2 = { 0 }, r2 = { 0 };
+            CHECK(do_decode(&c, &hdr, &c2, &r2, err) == VG_ERR);
+            free(c.p); free(c2.p); free(r2.p);
+        }
+        free(hdr.p);
+        for (int k = 0; k < S.nvol; ++k) free(vols[k].p);
+    }
+    /* a self-headed volume of old compression, its own header as side input: version 3 reads it as version 2 does */
+    {
+        const ofile H[3] = { { "old.txt", text_src, 50000, 1, 0 }, { "obf.bin", mix_src, 30000, 1, 1 }, { "two.txt", text_src + 9, 20000, 2, 0 } };
+        ptest_buf w, c = { 0 }, r = { 0 };
+        self_volume(H, 3, 0, &w);
+        char err[512] = "";
+        P = P3;
+        CHECK(round_trip("self-headed under version 3", &w, &w, &c, &r, 40));
+        CHECK(r.n >= 40 && memcmp(r.p + r.n - 40, "VGISCAB2", 8) == 0);
+        P = P1;
+        ptest_buf c1 = { 0 }, r1 = { 0 };
+        CHECK(do_decode(&w, &w, &c1, &r1, err) == VG_ERR);
+        free(w.p); free(c.p); free(r.p); free(c1.p); free(r1.p);
+    }
+    P = P1;
+}
+
 int main(int argc, char **argv)
 {
     const char *tmp = getenv("TMPDIR");
@@ -1192,10 +1302,25 @@ int main(int argc, char **argv)
         split_sets();
         refusals();
         self_headed();
+        plain_flagged();
+        /* version 3 decodes every set version 1 does, to the same record (none has a plain-flagged file) */
+        {
+            const vg_plugin *P1 = P;
+            P = vg_plugin_find("ISCAB", 3);
+            if (P) { fprintf(stderr, "the same sets with ISCAB 3:\n"); basic_sets(); split_sets(); }
+            P = P1;
+        }
         CHECK(TOT.family > 0 && TOT.model > 0);
         fuzz(getenv("ISCAB_FUZZ_ROUNDS") ? atoi(getenv("ISCAB_FUZZ_ROUNDS")) : 1500);
     }
     for (int i = 1; i < argc; ++i) {
+        if (strcmp(argv[i], "--version") == 0 && i + 1 < argc) {   /* the real sets after it: that plugin version */
+            P = vg_plugin_find("ISCAB", (uint32_t)atoi(argv[++i]));
+            CHECK(P != NULL && P->nsides == 1);
+            if (!P || P->nsides != 1) break;
+            fprintf(stderr, "real sets with ISCAB %u\n", P->version);
+            continue;
+        }
         if (strcmp(argv[i], "--real") == 0 && i + 2 < argc) {
             const char *h = argv[++i];
             char **v = &argv[i + 1];

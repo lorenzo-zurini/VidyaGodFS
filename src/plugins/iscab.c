@@ -82,10 +82,22 @@
  * with the END_FLUSH settings too. In the index such a chunk's length is its unit's range (the chunk and the two bytes).
  * A record with any such file ends "VGISCAB2" and keeps one more varint per compressed file (1: old compression, 0:
  * 2-byte-length chunks); otherwise it is version 1's record exactly. Version 1 is unchanged (it refuses those files).
+ *
+ * VERSION 3 takes what version 1 takes (data volumes with data1.hdr as side input 1) and also: InstallShield 5's old
+ * compression in such volumes, as version 2 reads it; and a compressed file whose descriptor says it is obfuscated (flag
+ * 2) but whose data is NOT: Ted Nugent Wild Hunting Adventure's data1.cab (InstallShield 5, version word 01005201) flags
+ * its 143 compressed files 6 (obfuscated and compressed), and every one of them is plain 2-byte-length chunks of raw
+ * deflate as it stands; deobfuscated, their first chunk does not inflate (unshield fails on all 143 the same way). Decode
+ * takes such a file as plain only when its data, deobfuscated, does not walk as 2-byte-length chunks whose first one
+ * inflates, and as it stands does walk as such chunks, every one inflating, to exactly its expanded size. A record with
+ * any such file ends "VGISCAB3" and keeps, per compressed file, one varint: bit 0 old compression, bit 1 taken as plain
+ * (the flag ignored); otherwise it is version 2's or version 1's record exactly. The encoder reads all three.
  */
 #include "deflate.h"
 #include "vgplugin.h"
 #include "zfamily.h"
+
+#include <zlib.h>
 
 #include <stdarg.h>
 #include <stdio.h>
@@ -107,6 +119,7 @@ enum { LINK_PREV = 1 };
 
 static const unsigned char MAGIC[8] = { 'V', 'G', 'I', 'S', 'C', 'A', 'B', '1' };
 static const unsigned char MAGIC2[8] = { 'V', 'G', 'I', 'S', 'C', 'A', 'B', '2' };   /* (version 2) with one-stream files */
+static const unsigned char MAGIC3[8] = { 'V', 'G', 'I', 'S', 'C', 'A', 'B', '3' };   /* (version 3) with plain "obfuscated" files */
 
 static int seterr(char *err, size_t errlen, const char *fmt, ...)
 {
@@ -897,12 +910,14 @@ static int addto(uint64_t *v, uint64_t d, uint64_t lim) { if (*v > lim || d > li
  * used: its stream's bytes; cat: its inflated bytes' place in the content; rat, rn: its unit in the record. */
 typedef struct ichunk { uint64_t lat, cat, rat, rn, produced; uint32_t L, used; size_t cp0, ncp; } ichunk;
 /* a compressed file's chunks and what follows them */
-typedef struct ifc { size_t c0, nc; uint64_t base, tail_lat, tail_rat, tail_n; int old; } ifc;   /* old: (version 2) one stream,
+typedef struct ifc { size_t c0, nc; uint64_t base, tail_lat, tail_rat, tail_n; int old, plain; } ifc;   /* plain: (version 3)
+                                                                                         flagged obfuscated, stored plain */   /* old: (version 2) one stream,
                                                                                          no chunk lengths */
 
 typedef struct iindex {
     uint64_t Z, content_size, index_at, index_n;
     int v2;                       /* (version 2) the record ends VGISCAB2: each compressed file says whether it is one stream */
+    int v3;                       /* (version 3) the record ends VGISCAB3: each compressed file's varint, old | plain << 1 */
     uint32_t nv;
     uint64_t *vB, *vC;
     ifc *fc;                      /* per compressed stream, in content order */
@@ -924,7 +939,8 @@ static void put_index(vbuf *b, const iindex *x)
     for (uint32_t j = 0; j < x->nfc; ++j) {
         const ifc *f = &x->fc[j];
         vb_v(b, f->nc); vb_v(b, f->base); vb_v(b, f->tail_n);
-        if (x->v2) vb_v(b, (uint64_t)f->old);
+        if (x->v3) vb_v(b, (uint64_t)f->old | (uint64_t)f->plain << 1);
+        else if (x->v2) vb_v(b, (uint64_t)f->old);
         for (size_t q = 0; q < f->nc; ++q) {
             const ichunk *c = &x->ch[f->c0 + q];
             vb_v(b, c->L); vb_v(b, c->L - c->used); vb_v(b, c->produced == f->base ? 0 : c->produced + 1); vb_v(b, c->rn); vb_v(b, c->ncp);
@@ -939,7 +955,7 @@ static void put_index(vbuf *b, const iindex *x)
         }
     }
     unsigned char t[ISC_TRAILER];
-    memcpy(t, x->v2 ? MAGIC2 : MAGIC, 8);
+    memcpy(t, x->v3 ? MAGIC3 : x->v2 ? MAGIC2 : MAGIC, 8);
     wr64(t + 8, x->Z); wr64(t + 16, x->content_size); wr64(t + 24, x->index_at); wr64(t + 32, b->n - start);
     vb_put(b, t, ISC_TRAILER);
 }
@@ -948,9 +964,10 @@ static int read_trailer(const vg_reader *record, iindex *x, char *err, size_t er
 {
     unsigned char t[ISC_TRAILER];
     memset(x, 0, sizeof *x);
-    if (record->size < ISC_TRAILER || rd(record, record->size - ISC_TRAILER, t, ISC_TRAILER) != VG_OK || (memcmp(t, MAGIC, 8) != 0 && memcmp(t, MAGIC2, 8) != 0))
+    if (record->size < ISC_TRAILER || rd(record, record->size - ISC_TRAILER, t, ISC_TRAILER) != VG_OK || (memcmp(t, MAGIC, 8) != 0 && memcmp(t, MAGIC2, 8) != 0 && memcmp(t, MAGIC3, 8) != 0))
         return seterr(err, errlen, "the record is not an ISCAB 1 record");
     x->v2 = t[7] == '2';
+    x->v3 = t[7] == '3';
     x->Z = rd64(t + 8); x->content_size = rd64(t + 16); x->index_at = rd64(t + 24); x->index_n = rd64(t + 32);
     if (x->index_at > record->size - ISC_TRAILER || x->index_n != record->size - ISC_TRAILER - x->index_at)
         return seterr(err, errlen, "the record's index does not fit it");
@@ -1000,7 +1017,13 @@ static int index_chunks(iindex *x, const islay *L, const unsigned char *b, size_
         ifc *f = &x->fc[j++];
         uint64_t nc, lat = 0, cat = S->content_at, made = 0;
         if (iv(b, n, i, &nc) || iv(b, n, i, &f->base) || iv(b, n, i, &f->tail_n) || nc > n / 5 + 1 - nch) return -1;
-        if (x->v2) { uint64_t o; if (iv(b, n, i, &o) || o > 1) return -1; f->old = (int)o; }
+        if (x->v3) {
+            /* (version 3) a plain file must be one its descriptor says is obfuscated, read as 2-byte-length chunks */
+            uint64_t o;
+            if (iv(b, n, i, &o) || o > 3 || ((o & 2) && ((o & 1) || !(S->flags & F_OBFUSCATED)))) return -1;
+            f->old = (int)(o & 1);
+            f->plain = (int)(o >> 1);
+        } else if (x->v2) { uint64_t o; if (iv(b, n, i, &o) || o > 1) return -1; f->old = (int)o; }
         f->c0 = nch;
         f->nc = (size_t)nc;
         for (uint64_t q = 0; q < nc; ++q) {
@@ -1124,6 +1147,9 @@ static int enc_build(ienc *E, const vg_reader *content, const vg_reader *record,
     E->seg = malloc((2 * L->npc + 1) * sizeof *E->seg);
     if (!E->sfc || !E->seg) return seterr(err, errlen, "out of memory");
     for (uint32_t s = 0, j = 0; s < L->ns; ++s) E->sfc[s] = (L->s[s].flags & F_COMPRESSED) ? j++ : NONE;
+    /* (version 3) a file taken as plain: its data is not obfuscated, whatever its descriptor says */
+    for (uint32_t s = 0; s < L->ns; ++s)
+        if (E->sfc[s] != NONE && x->fc[E->sfc[s]].plain) E->L.s[s].flags &= (uint16_t)~F_OBFUSCATED;
     uint64_t at = 0, cat = 0;
     for (size_t j = 0; j < L->npc; ++j) {
         const ispiece *p = &L->pc[j];
@@ -1462,9 +1488,46 @@ static int walks_as_chunks(const dec *D, const islay *L, const isstream *S, unsi
     return n > 0;
 }
 
-static int iscab_decode_v(const vg_reader *container, const vg_reader *sides, vg_writer *content, vg_writer *record,
-                          char *err, size_t errlen, int v2)
+/* (version 3) whether a compressed file's data, read as it is now flagged (obfuscated or not), walks as 2-byte-length
+ * chunks of raw deflate from its start, each inflating on its own: first_only, its first chunk; else every chunk, to
+ * exactly its expanded size with nothing left over. -1: out of memory or a read error. */
+static int chunks_inflate(const dec *D, const islay *L, const isstream *S, unsigned char *buf, unsigned char *raw, int first_only)
 {
+    uint64_t pos = 0, made = 0;
+    unsigned char *out = malloc(1u << 16);
+    if (!out) return -1;
+    int ok = 1;
+    while (ok && S->size - pos >= 3) {
+        unsigned char h2[2];
+        if (read_data(D, L, S, pos, h2, raw, 2) != VG_OK) { free(out); return -1; }
+        uint32_t len = rd16(h2);
+        if (len == 0 || len > S->size - pos - 2) break;   /* (bytes after the last chunk, as decode reads them) */
+        if (read_data(D, L, S, pos + 2, buf, raw, len) != VG_OK) { free(out); return -1; }
+        z_stream z;
+        memset(&z, 0, sizeof z);
+        if (inflateInit2(&z, -15) != Z_OK) { free(out); return -1; }
+        z.next_in = buf; z.avail_in = len;
+        int r;
+        do {
+            z.next_out = out; z.avail_out = 1u << 16;
+            r = inflate(&z, Z_NO_FLUSH);
+            made += (1u << 16) - z.avail_out;
+        } while (r == Z_OK && z.avail_in);
+        if (r == Z_OK) { z.next_out = out; z.avail_out = 1u << 16; r = inflate(&z, Z_FINISH); made += (1u << 16) - z.avail_out; }
+        inflateEnd(&z);
+        if (r != Z_STREAM_END || made > S->es) ok = 0;
+        pos += 2 + (uint64_t)len;
+        if (first_only) break;
+    }
+    free(out);
+    if (!ok) return 0;
+    return first_only ? pos > 0 : (pos > 0 && made == S->es);
+}
+
+static int iscab_decode_v(const vg_reader *container, const vg_reader *sides, vg_writer *content, vg_writer *record,
+                          char *err, size_t errlen, int v)
+{
+    const int v2 = v >= 2;   /* versions 2 and 3: old compression too; version 3: files flagged obfuscated that are not */
     islay L;
     names N;
     if (lay_container(&L, container, &sides[0], err, errlen) != VG_OK) return VG_ERR;
@@ -1519,10 +1582,28 @@ static int iscab_decode_v(const vg_reader *container, const vg_reader *sides, vg
         ifc *f = &x.fc[x.nfc++];
         f->c0 = chs.n;
         uint64_t pos = 0, made = 0;
-        if (v2 && S->es && S->size) {
+        int old = 0;
+        if (v == 2 && S->es && S->size) {
             const int w = walks_as_chunks(&D, &L, S, raw);
             if (w < 0) { seterr(err, errlen, "file %u's data does not read, or does not obfuscate back", S->file); goto done; }
-            if (!w) {
+            old = !w;
+        }
+        if (v == 3 && S->es && S->size) {
+            /* (version 3) 2-byte-length chunks when its first chunk inflates; else, flagged obfuscated, taken as plain when
+             * its data as it stands reads as such chunks, every one inflating; else old compression */
+            int a = chunks_inflate(&D, &L, S, buf, raw, 1);
+            if (a < 0) { seterr(err, errlen, "file %u's data does not read (or out of memory)", S->file); goto done; }
+            if (!a && (S->flags & F_OBFUSCATED)) {
+                L.s[s].flags &= (uint16_t)~F_OBFUSCATED;
+                int b = chunks_inflate(&D, &L, S, buf, raw, 0);
+                if (b < 0) { seterr(err, errlen, "file %u's data does not read (or out of memory)", S->file); goto done; }
+                if (b) { f->plain = 1; x.v3 = 1; a = 1; }
+                else L.s[s].flags |= F_OBFUSCATED;
+            }
+            old = !a;
+        }
+        {
+            if (old) {
                 /* (version 2) InstallShield 5's old compression: chunks each ended by a flush (00 00 FF FF), never finished;
                  * each chunk one unit, given 03 00 after it (vgz END_FLUSH: what zlib makes when Z_FINISH follows a flush) */
                 f->old = 1;
@@ -1660,7 +1741,7 @@ done:
 static int iscab_decode_sides(const vg_reader *container, const vg_reader *sides, vg_writer *content, vg_writer *record,
                               char *err, size_t errlen)
 {
-    return iscab_decode_v(container, sides, content, record, err, errlen, 0);
+    return iscab_decode_v(container, sides, content, record, err, errlen, 1);
 }
 
 const vg_plugin vg_plugin_iscab = {
@@ -1711,7 +1792,7 @@ static int iscab2_decode(const vg_reader *container, vg_writer *content, vg_writ
     const int before = L.npc && L.pc[0].at < he;   /* (the pieces in container order) */
     lay_free(&L);
     if (before) return seterr(err, errlen, "a file's data starts inside the volume's own header: not read in version 2");
-    return iscab_decode_v(container, &side, content, record, err, errlen, 1);
+    return iscab_decode_v(container, &side, content, record, err, errlen, 2);
 }
 
 typedef struct own { pfx px; vg_reader side; void *inner; } own;
@@ -1752,4 +1833,19 @@ const vg_plugin vg_plugin_iscab2 = {
     "InstallShield 5 data volume carrying its own header (single-disc data1.cab/_sys1.cab/_user1.cab, no data1.hdr): as version 1, the header read from the volume itself",
     iscab2_recognise, iscab2_list, iscab2_decode, iscab2_encoded_size, iscab2_encoder_open, iscab2_encode, iscab2_encoder_close,
     0, NULL, NULL, NULL, NULL   /* no side inputs: the volume holds its header */
+};
+
+/* ---- version 3: version 1 with old compression, and files flagged obfuscated whose data is not ----------------------- */
+
+static int iscab3_decode_sides(const vg_reader *container, const vg_reader *sides, vg_writer *content, vg_writer *record,
+                               char *err, size_t errlen)
+{
+    return iscab_decode_v(container, sides, content, record, err, errlen, 3);
+}
+
+const vg_plugin vg_plugin_iscab3 = {
+    VG_PLUGIN_ABI, "ISCAB", 3,
+    "InstallShield data volume(s) with data1.hdr (side 1): as version 1, also InstallShield 5's old compression and files flagged obfuscated whose data is plain (record VGISCAB3)",
+    iscab_recognise, NULL, NULL, NULL, NULL, iscab_encode, iscab_encoder_close,
+    1, iscab_list, iscab3_decode_sides, iscab_encoded_size_sides, iscab_encoder_open_sides
 };

@@ -509,6 +509,9 @@ extern const vg_plugin vg_plugin_macbin;
 /* arc-stuffit */
 extern const vg_plugin vg_plugin_stuffit;
 /* (end arc-stuffit) */
+/* arc-migfix */
+extern const vg_plugin vg_plugin_iscab3;
+/* (end arc-migfix) */
 /* (end archives-1221) */
 const vg_plugin *const vg_plugins[] = {
     &vg_plugin_acbao,
@@ -678,6 +681,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_isboot,
     &vg_plugin_iscab,
     &vg_plugin_iscab2,
+    &vg_plugin_iscab3,   /* arc-migfix */
     &vg_plugin_isioux,
     &vg_plugin_iso9660,
     &vg_plugin_iso9660v2,
