@@ -63,7 +63,9 @@ int main(int argc, char **argv)
     f[124] ^= 1;                                   CHECK(!ps_recognise(P, f, n) && ps_list(P, f, n, &l, err) == VG_ERR); ps_free_listing(&l);
     n = make(f, "a", 100, 100, 0, 1); f[74] = 1;   CHECK(!ps_recognise(P, f, n));
     n = make(f, "a", 100, 100, 0, 1);              CHECK(!ps_recognise(P, f, n - 129));   /* the resource fork past the end */
-    n = make(f, "a", 100, 100, 0, 1); f[123] = 0;  CHECK(!ps_recognise(P, f, n));         /* MacBinary I */
+    n = make(f, "a", 100, 100, 0, 1); f[123] = 0;   /* MacBinary I's version byte, even under a CRC that holds */
+    { unsigned c = crc16x(f, 124); f[124] = (unsigned char)(c >> 8); f[125] = (unsigned char)c; }
+    CHECK(!ps_recognise(P, f, n));
     memset(f, 0, 300);                             CHECK(!ps_recognise(P, f, 300));       /* zeros: no name */
     for (int i = 1; i < argc; ++i) pl_real(P, argv[i]);
     return PTEST_DONE();
