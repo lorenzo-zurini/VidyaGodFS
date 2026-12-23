@@ -511,6 +511,7 @@ extern const vg_plugin vg_plugin_stuffit;
 /* (end arc-stuffit) */
 /* arc-migfix */
 extern const vg_plugin vg_plugin_iscab3;
+extern const vg_plugin vg_plugin_rar7;
 /* (end arc-migfix) */
 /* (end archives-1221) */
 const vg_plugin *const vg_plugins[] = {
@@ -762,6 +763,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_rar4,
     &vg_plugin_rar5,
     &vg_plugin_rar6,
+    &vg_plugin_rar7,   /* arc-migfix */
     &vg_plugin_rarc,
     &vg_plugin_razip,
     &vg_plugin_rbf,

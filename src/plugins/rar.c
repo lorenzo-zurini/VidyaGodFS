@@ -72,12 +72,36 @@
  * Refused: a solid file compressed by RAR 5.0, format version 1 (RAR 7's larger dictionaries), a file larger than
  * SR_MAX_SEG.
  *
+ * VERSION 7 decodes as version 6 and also reads ENCRYPTED RAR4 archives whose password the program that ships them gives
+ * in the clear (USER 12-14: keys a program ships may be used): files encrypted by RAR 2.9 to 4.x (file flag 0x04 with a
+ * salt, flag 0x400; UNP_VER 29 or 36) and archives whose headers are encrypted too (main header flag 0x80: every block
+ * after the main header is its 8-byte salt, then the header AES-encrypted, padded to 16 bytes), under rarcrypt.h's
+ * cipher. The passwords tried are RAR_PASSWORDS below (DxWnd's three); an archive under any other is refused as versions 1
+ * to 6 refuse it ("an encrypted file", "the headers are encrypted"). Encrypted headers are kept as they are (RAW: a few
+ * bytes each), the names and sizes read from their decrypted copies. An encrypted file (its data one piece, at most
+ * SR_MAX_SEG bytes, a multiple of 16) is decrypted, decoded (stored, or RAR 2.9 compression on the decoder the
+ * archive's other files share, so a solid group runs on) and checked against its CRC-32; it is then ONE coded segment of
+ * kind K_AES over its encrypted data: content its decoded bytes, record bytes (layout RAR/7's K_AES): a varint and the
+ * password's bytes, the 8-byte salt, a varint WINDOW size (the file's dictionary, at most 4 MiB), a varint count of
+ * UNITS, then per unit varints kind, packed bytes, decoded bytes and: kind 0 an LZ unit, its R3LZ/1 record's length and
+ * the record; kind 1 a PPM block that starts a model, its R3PPM/1 record's length and the record; kind 2 its packed bytes
+ * kept as they are; kind 3 stored bytes (the decoded bytes as they are); kind 4 an LZ unit as R3LZ/3 (rar3.h: the
+ * distances and longest matches found again) over the WINDOW of the file's units before it, its record's length and the
+ * record. The window starts empty for each encrypted file and takes, after each unit, its window bytes (a kind 0 or 4
+ * unit's: r3_window of its record; any other's: its decoded bytes), keeping the last WINDOW of them; a solid file's units
+ * that reach into the files before it are not kind 4 (they are kind 0, or kept). The generator makes the units' packed
+ * bytes again (rar3.h), the padding with them (a kept unit or the last unit's tail), and encrypts them. A file whose segment does not come back exactly is kept (SR_KEEP: its encrypted
+ * bytes, its decoded bytes in the content). RECORD (layout RAR/7): as version 6's with trailer magic "VGRAR007" and
+ * K_AES. Refused: an encrypted file split over volumes, of an older cipher (no salt, or RAR 2.0's), or larger than
+ * SR_MAX_SEG; a solid file whose password differs from the file's before it.
+ *
  * Bounds: at most VG_MAX_MEMBERS files, a header of at most 2 MiB; every size is checked against the container's.
  */
 #include "rar20.h"
 #include "rar3.h"
 #include "rar3ppm.h"
 #include "rar5lz.h"
+#include "rarcrypt.h"
 #include "segrec.h"
 #include "vgplugin.h"
 
@@ -87,6 +111,11 @@
 #include <string.h>
 
 #define HDR_MAX (2u << 20)
+
+/* (version 7) passwords programs ship in the clear for their own RAR archives: DxWnd 2.06.15's cdtools.rar ("cdtools",
+ * its cdtools.txt), injectAPC.rar ("injectAPC", its injectapc.txt) and proxy/proxy.rar ("proxy", proxy/readme.txt) */
+static const char *const RAR_PASSWORDS[] = { "cdtools", "injectAPC", "proxy" };
+#define NPASSWORDS (sizeof RAR_PASSWORDS / sizeof RAR_PASSWORDS[0])
 
 /* ---- the archive's structure, as both header formats give it ----------------------------------------------------- */
 
@@ -106,6 +135,8 @@ typedef struct rfile {
     uint8_t rar5, solid, open; /* open: its last piece said it continues in the next volume */
     uint8_t hascrc;
     uint32_t crc;              /* its last piece's CRC-32 (the whole file's) */
+    uint8_t enc;               /* (version 7) encrypted: RAR 2.9's AES under salt */
+    unsigned char salt[8];
 } rfile;
 
 typedef struct rrinfo {         /* a recovery record's data (versions 4 and 5 compute it) */
@@ -116,12 +147,37 @@ typedef struct rrinfo {         /* a recovery record's data (versions 4 and 5 co
     uint64_t shard;            /* kind 5: the shard size */
 } rrinfo;
 
+typedef struct rkey { int pw; unsigned char salt[8]; rc3_key k; } rkey;   /* (version 7) a derived key */
+
 typedef struct rarc {
     rpiece *p; size_t np, cp;
     rfile *f; size_t nf, cf;
     uint32_t vols;
     rrinfo *rr; size_t nrr, crr;
+    int crypt;                 /* (version 7) encrypted files and headers are read */
+    int hpw;                   /* (version 7) the encrypted headers' password (RAR_PASSWORDS), or -1 */
+    int fpw;                   /* (version 7) the password the last encrypted file decoded with, or -1 */
+    rkey *keys; size_t nkeys, ckeys;
 } rarc;
+
+/* (version 7) the key of password pw (RAR_PASSWORDS) and a salt, derived once per archive; NULL: out of memory */
+static const rc3_key *key_for(rarc *a, int pw, const unsigned char salt[8])
+{
+    for (size_t i = 0; i < a->nkeys; ++i)
+        if (a->keys[i].pw == pw && !memcmp(a->keys[i].salt, salt, 8)) return &a->keys[i].k;
+    if (a->nkeys == a->ckeys) {
+        size_t c = a->ckeys ? a->ckeys * 2 : 4;
+        rkey *q = realloc(a->keys, c * sizeof *q);
+        if (!q) return NULL;
+        a->keys = q; a->ckeys = c;
+    }
+    rkey *k = &a->keys[a->nkeys];
+    k->pw = pw;
+    memcpy(k->salt, salt, 8);
+    if (rc3_derive(&k->k, RAR_PASSWORDS[pw], strlen(RAR_PASSWORDS[pw]), salt)) return NULL;
+    a->nkeys++;
+    return &k->k;
+}
 
 static void rarc_free(rarc *a)
 {
@@ -129,6 +185,7 @@ static void rarc_free(rarc *a)
     free(a->rr);
     free(a->p);
     free(a->f);
+    free(a->keys);
     memset(a, 0, sizeof *a);
 }
 
@@ -258,17 +315,47 @@ static int walk4(const vg_reader *c, rarc *a, uint64_t at, uint64_t *next, int *
 {
     unsigned char *h = malloc(HDR_MAX);
     if (!h) { sr_seterr(err, errlen, "rar: out of memory"); return VG_ERR; }
-    int rc = VG_ERR, seen_main = 0;
+    int rc = VG_ERR, seen_main = 0, hdr_enc = 0;
     *more = 0;
     if (add_piece(a, at, 7, UINT32_MAX)) goto oom;
     uint64_t p = at + 7;
     while (p < c->size) {
         if (c->size - p < 7) break;   /* a few bytes after the last block: no block's */
-        if (sr_rd(c, p, h, 7) != VG_OK) goto bad;
-        unsigned type = h[2], flags = rd16(h + 3), hs = rd16(h + 5);
-        if (type == 0x72 && !memcmp(h, SIG4, 7)) break;   /* the next volume's marker */
-        if (hs < 7 || hs > c->size - p) goto bad;
-        if (sr_rd(c, p, h, hs) != VG_OK) goto bad;
+        unsigned type, flags, hs;
+        uint64_t hl;                  /* the header's bytes in the container (version 7, encrypted: its salt and padding too) */
+        if (hdr_enc) {
+            /* (version 7) the salt, then the header encrypted and padded to 16 bytes */
+            unsigned char salt[8];
+            if (c->size - p < 24) break;
+            if (sr_rd(c, p, salt, 8) != VG_OK) goto bad;
+            int found = -1;
+            for (int pw = a->hpw >= 0 ? a->hpw : 0; pw < (int)NPASSWORDS && found < 0; ++pw) {
+                const rc3_key *k = key_for(a, pw, salt);
+                if (!k) goto oom;
+                if (sr_rd(c, p + 8, h, 16) != VG_OK) goto bad;
+                rc3_decrypt(k, h, 16);
+                hs = rd16(h + 5);
+                uint64_t n = ((uint64_t)hs + 15) & ~(uint64_t)15;
+                if (hs >= 7 && n <= HDR_MAX && n <= c->size - p - 8 && sr_rd(c, p + 8, h, (size_t)n) == VG_OK) {
+                    rc3_decrypt(k, h, (size_t)n);
+                    if ((crc32(0, h + 2, hs - 2) & 0xffff) == rd16(h)) { found = pw; hl = 8 + n; }
+                }
+                if (a->hpw >= 0) break;   /* (one password for an archive's headers) */
+            }
+            if (found < 0) {
+                if (a->hpw >= 0) goto bad;
+                sr_seterr(err, errlen, "rar: the headers are encrypted with a password this plugin does not know"); goto fail;
+            }
+            a->hpw = found;
+            type = h[2]; flags = rd16(h + 3); hs = rd16(h + 5);
+        } else {
+            if (sr_rd(c, p, h, 7) != VG_OK) goto bad;
+            type = h[2]; flags = rd16(h + 3); hs = rd16(h + 5);
+            if (type == 0x72 && !memcmp(h, SIG4, 7)) break;   /* the next volume's marker */
+            if (hs < 7 || hs > c->size - p) goto bad;
+            if (sr_rd(c, p, h, hs) != VG_OK) goto bad;
+            hl = hs;
+        }
         if (type < 0x73 || type > 0x7B) {
             if (!seen_main) goto bad;
             break;   /* not a block: what follows is no block's */
@@ -285,10 +372,14 @@ static int walk4(const vg_reader *c, rarc *a, uint64_t at, uint64_t *next, int *
             if (hs < 11) goto bad;
             add = rd32(h + 7);
         }
-        if (add > c->size - p - hs) goto bad;
+        if (add > c->size - p - hl) goto bad;
         if (type == 0x73) {
             seen_main = 1;
-            if (flags & 0x80) { sr_seterr(err, errlen, "rar: the headers are encrypted"); goto fail; }
+            if (flags & 0x80) {
+                if (!a->crypt) { sr_seterr(err, errlen, "rar: the headers are encrypted"); goto fail; }
+                if (hdr_enc) goto bad;
+                hdr_enc = 1;   /* (version 7) every block after this one */
+            }
         }
         if (!seen_main) goto bad;
         if (type == 0x74) {
@@ -298,8 +389,11 @@ static int walk4(const vg_reader *c, rarc *a, uint64_t at, uint64_t *next, int *
             if (flags & 0x100) { unp |= (uint64_t)rd32(h + 36) << 32; q = 40; }
             if (nsz > hs - q) goto bad;
             int dir = (flags & 0xE0) == 0xE0;
-            if (flags & 0x04) { sr_seterr(err, errlen, "rar: an encrypted file"); goto fail; }
-            if (add_piece(a, p, hs, UINT32_MAX)) goto oom;
+            if ((flags & 0x04) && !a->crypt) { sr_seterr(err, errlen, "rar: an encrypted file"); goto fail; }
+            if ((flags & 0x04) && (!(flags & 0x400) || (ver != 29 && ver != 36) || q + nsz + 8 > hs)) {
+                sr_seterr(err, errlen, "rar: an encrypted file of a cipher before RAR 2.9's (version 7 reads RAR 2.9's AES)"); goto fail;
+            }
+            if (add_piece(a, p, hl, UINT32_MAX)) goto oom;
             if (!dir) {
                 char *name;
                 size_t namen;
@@ -312,23 +406,24 @@ static int walk4(const vg_reader *c, rarc *a, uint64_t at, uint64_t *next, int *
                     free(name);
                 } else {
                     if (a->nf && a->f[a->nf - 1].open) { free(name); sr_seterr(err, errlen, "rar: a split file's next piece is missing"); goto fail; }
-                    rfile f = { name, namen, unp, 0, method, ver, 64u << ((flags >> 5) & 7), 0, (uint8_t)(flags & 0x10 ? 1 : 0), 0, 0, 0 };
+                    rfile f = { name, namen, unp, 0, method, ver, 64u << ((flags >> 5) & 7), 0, (uint8_t)(flags & 0x10 ? 1 : 0), 0, 0, 0, 0, { 0 } };
                     if (add_file(a, &f)) { free(name); goto oom; }
                     fi = (uint32_t)(a->nf - 1);
                 }
                 rfile *f = &a->f[fi];
                 if (f->method != method) { sr_seterr(err, errlen, "rar: a split file's pieces differ in method"); goto fail; }
+                if (flags & 0x04) { f->enc = 1; memcpy(f->salt, h + q + nsz, 8); }
                 f->open = (flags & 0x02) ? 1 : 0;
                 f->data += add;
                 f->hascrc = 1;
                 f->crc = rd32(h + 16);
-                if (add_piece(a, p + hs, add, add ? fi : UINT32_MAX)) goto oom;
-            } else if (add_piece(a, p + hs, add, UINT32_MAX)) goto oom;
+                if (add_piece(a, p + hl, add, add ? fi : UINT32_MAX)) goto oom;
+            } else if (add_piece(a, p + hl, add, UINT32_MAX)) goto oom;
         } else {
-            if (add_piece(a, p, hs + add, UINT32_MAX)) goto oom;
+            if (add_piece(a, p, hl + add, UINT32_MAX)) goto oom;
             /* a RAR 3.x recovery record: "RR", then "Protect+", the parity sectors (32 bits), the sectors (64 bits) */
             unsigned nsz = type == 0x7A && hs >= 32 ? rd16(h + 26) : 0, q0 = (flags & 0x100) ? 40 : 32;
-            if (type == 0x7A && nsz == 2 && hs >= q0 + 2 + 20 && !memcmp(h + q0, "RR", 2) && !memcmp(h + q0 + 2, "Protect+", 8)) {
+            if (!hdr_enc && type == 0x7A && nsz == 2 && hs >= q0 + 2 + 20 && !memcmp(h + q0, "RR", 2) && !memcmp(h + q0 + 2, "Protect+", 8)) {
                 uint64_t rec = rd32(h + q0 + 10), tot = rd32(h + q0 + 14) | (uint64_t)rd32(h + q0 + 18) << 32, prot = p - at;
                 if (rec && rec <= 0x100000 && tot == (prot + 511) / 512 && add == 2 * tot + 512 * rec) {
                     if (a->nrr == a->crr) {
@@ -341,7 +436,7 @@ static int walk4(const vg_reader *c, rarc *a, uint64_t at, uint64_t *next, int *
                 }
             }
         }
-        p += hs + add;
+        p += hl + add;
         if (type == 0x7B) { *more = flags & 0x01; break; }
     }
     if (!seen_main) goto bad;
@@ -436,7 +531,7 @@ static int walk5(const vg_reader *c, rarc *a, uint64_t at, uint64_t *next, int *
                     free(name);
                 } else {
                     if (a->nf && a->f[a->nf - 1].open) { free(name); sr_seterr(err, errlen, "rar: a split file's next piece is missing"); goto fail; }
-                    rfile f = { name, (size_t)nl, unp, 0, (uint32_t)(ci >> 7 & 7), (uint32_t)(ci & 63), 128u << (ci >> 10 & 15), 1, (uint8_t)(ci & 0x40 ? 1 : 0), 0, 0, 0 };
+                    rfile f = { name, (size_t)nl, unp, 0, (uint32_t)(ci >> 7 & 7), (uint32_t)(ci & 63), 128u << (ci >> 10 & 15), 1, (uint8_t)(ci & 0x40 ? 1 : 0), 0, 0, 0, 0, { 0 } };
                     if (add_file(a, &f)) { free(name); goto oom; }
                     fi = (uint32_t)(a->nf - 1);
                 }
@@ -502,9 +597,11 @@ done:
 
 /* ---- the archive or set -------------------------------------------------------------------------------------------- */
 
-static int parse(const vg_reader *c, rarc *a, char *err, size_t errlen)
+static int parse(const vg_reader *c, rarc *a, int crypt, char *err, size_t errlen)
 {
     memset(a, 0, sizeof *a);
+    a->crypt = crypt;
+    a->hpw = a->fpw = -1;
     uint64_t at = 0;
     int kind = sig_at(c, 0);
     if (!kind) { sr_seterr(err, errlen, "rar: not a RAR archive"); return VG_ERR; }
@@ -570,10 +667,10 @@ static int check_vx(const rarc *a, int v6, char *err, size_t errlen);
 static int list_v(const vg_reader *c, int v, vg_member_fn fn, void *user, char *err, size_t errlen)
 {
     rarc a;
-    if (parse(c, &a, err, errlen) != VG_OK) return VG_ERR;
+    if (parse(c, &a, v == 7, err, errlen) != VG_OK) return VG_ERR;
     int rc = VG_ERR;
     sr_list *l = NULL;
-    if ((v == 1 ? check_v1(&a, err, errlen) : check_vx(&a, v == 6, err, errlen)) != VG_OK) goto done;
+    if ((v == 1 ? check_v1(&a, err, errlen) : check_vx(&a, v >= 6, err, errlen)) != VG_OK) goto done;
     if (!(l = sr_list_new())) { sr_seterr(err, errlen, "rar: out of memory"); goto done; }
     /* every file's data is in the content in piece order: a file's start is where its first piece's data lands */
     uint64_t *start = malloc((a.nf ? a.nf : 1) * sizeof *start);
@@ -598,13 +695,14 @@ done:
 static int rar_list(const vg_reader *c, vg_member_fn fn, void *user, char *err, size_t errlen) { return list_v(c, 1, fn, user, err, errlen); }
 static int rar_list2(const vg_reader *c, vg_member_fn fn, void *user, char *err, size_t errlen) { return list_v(c, 2, fn, user, err, errlen); }
 static int rar_list6(const vg_reader *c, vg_member_fn fn, void *user, char *err, size_t errlen) { return list_v(c, 6, fn, user, err, errlen); }
+static int rar_list7(const vg_reader *c, vg_member_fn fn, void *user, char *err, size_t errlen) { return list_v(c, 7, fn, user, err, errlen); }
 
 static const sr_plugin SP1 = { "rar", { 'V', 'G', 'R', 'A', 'R', '0', '0', '1' }, 0, NULL, NULL, NULL, NULL };
 
 static int rar_decode(const vg_reader *c, vg_writer *content, vg_writer *record, char *err, size_t errlen)
 {
     rarc a;
-    if (parse(c, &a, err, errlen) != VG_OK) return VG_ERR;
+    if (parse(c, &a, 0, err, errlen) != VG_OK) return VG_ERR;
     int rc = VG_ERR;
     sr_build *b = NULL;
     if (check_v1(&a, err, errlen) != VG_OK) goto done;
@@ -628,7 +726,8 @@ static void rar_encoder_close(void *enc) { sr_enc_close(enc); }
 /* coded kinds: (versions 2 to 5) an LZ unit; a PPM block that starts a model (rar3.h's R3PPM/1); (versions 4 and 5) a
  * RAR 2.0 file (rar20.h's R20/1) */
 enum { K_LZ = SR_CODED, K_PPM = SR_CODED + 1, K_R20 = SR_CODED + 2, K_PPMC = SR_CODED + 3, K_RR4 = SR_CODED + 4, K_RR5 = SR_CODED + 5,
-       K_R5 = SR_CODED + 6 };   /* K_R5 (version 6): a RAR 5.0-compressed file made from its R5LZ/2 record */
+       K_R5 = SR_CODED + 6,     /* K_R5 (version 6): a RAR 5.0-compressed file made from its R5LZ/2 record */
+       K_AES = SR_CODED + 7 };  /* K_AES (version 7): an encrypted file, its units made again and encrypted (the top) */
 /* K_RR5 (versions 4 and 5): blocks of a RAR5 recovery record, their parity computed. The record: the protected bytes cut
  * into ND data shards of S bytes (S the protected size over ND rounded up, then up to even; the last shard filled with
  * zeros), NR parity shards over GF(2^16) (x^16 + x^12 + x^3 + x + 1), 16-bit little-endian words, parity shard r's word t
@@ -653,7 +752,8 @@ static int check_vx(const rarc *a, int v6, char *err, size_t errlen)
     for (size_t i = 0; i < a->nf; ++i) {
         const rfile *f = &a->f[i];
         if (stored(f)) {
-            if (f->data != f->unp) { sr_seterr(err, errlen, "rar: a stored file's data is not its stated size"); return VG_ERR; }
+            /* (an encrypted one: padded to 16 bytes) */
+            if (f->data != (f->enc ? (f->unp + 15) & ~(uint64_t)15 : f->unp)) { sr_seterr(err, errlen, "rar: a stored file's data is not its stated size"); return VG_ERR; }
         } else if (v6 && coded50(f)) {
             if (f->ver != 0) { sr_seterr(err, errlen, "rar: a file compressed by RAR 5 format version %u (version 6 reads version 0)", f->ver); return VG_ERR; }
             if (f->solid) { sr_seterr(err, errlen, "rar: a solid file compressed by RAR 5.0 (version 6 reads files that are not solid)"); return VG_ERR; }
@@ -703,6 +803,11 @@ typedef struct g3state {
     uint64_t pm_at;
     unsigned char *rr5;            /* (versions 4 and 5) a RAR5 recovery record's parity shards, and what they were made for */
     uint64_t rr5_at, rr5_prot, rr5_nd, rr5_nr;
+    int key_ok;                    /* (version 7) the last key derived, and the password and salt it is of */
+    size_t key_pwn;
+    char key_pw[32];
+    unsigned char key_salt[8];
+    rc3_key key;
 } g3state;
 
 static void *g3_new(const unsigned char *head, size_t n, char *err, size_t errlen)
@@ -1015,6 +1120,97 @@ static int check6(const sr_seg *s, char *err, size_t errlen)
     return check5(s, err, errlen);
 }
 static const sr_plugin SP6 = { "rar", { 'V', 'G', 'R', 'A', 'R', '0', '0', '6' }, 7, gen6, g3_new, g3_free, check6 };
+
+/* (version 7) a K_AES segment's record bytes read: the password, the salt, and where its units begin; -1: they do not read */
+typedef struct aesrec { const unsigned char *pw; size_t pwn; const unsigned char *salt; uint64_t dict, nu; size_t at; } aesrec;
+/* (version 7) the window of an encrypted file's units: the last `dict` window bytes of the units made so far */
+typedef struct ewin { unsigned char *b; size_t n; uint64_t dict; } ewin;
+static int ew_add(ewin *w, const unsigned char *p, size_t n)
+{
+    if (!w->b && !(w->b = malloc(w->dict ? (size_t)w->dict : 1))) return -1;
+    if (n >= w->dict) { memcpy(w->b, p + n - w->dict, (size_t)w->dict); w->n = (size_t)w->dict; return 0; }
+    if (w->n + n > w->dict) { size_t drop = w->n + n - (size_t)w->dict; memmove(w->b, w->b + drop, w->n - drop); w->n -= drop; }
+    memcpy(w->b + w->n, p, n);
+    w->n += n;
+    return 0;
+}
+static int aes_rec(const unsigned char *r, size_t rn, aesrec *A)
+{
+    size_t i = 0;
+    uint64_t pwn;
+    if (sr_get_v(r, rn, &i, &pwn) || pwn == 0 || pwn >= 28 || pwn > rn - i || rn - i - pwn < 8) return -1;
+    A->pw = r + i; A->pwn = (size_t)pwn; i += (size_t)pwn;
+    A->salt = r + i; i += 8;
+    if (sr_get_v(r, rn, &i, &A->dict) || A->dict < 65536 || A->dict > (4u << 20) || sr_get_v(r, rn, &i, &A->nu) || A->nu > rn) return -1;
+    A->at = i;
+    return 0;
+}
+/* (version 7) a K_AES segment: its units' packed bytes made again, then encrypted */
+static int gen_aes(g3state *g, const sr_seg *s, const unsigned char *content, const unsigned char *rec, unsigned char *out, char *err, size_t errlen)
+{
+    aesrec A;
+    const size_t rn = (size_t)s->r_n;
+    if (aes_rec(rec, rn, &A)) { sr_seterr(err, errlen, "rar: an encrypted file's record does not read"); return VG_ERR; }
+    if (!g->key_ok || g->key_pwn != A.pwn || memcmp(g->key_pw, A.pw, A.pwn) || memcmp(g->key_salt, A.salt, 8)) {
+        g->key_ok = 0;
+        if (rc3_derive(&g->key, (const char *)A.pw, A.pwn, A.salt)) { sr_seterr(err, errlen, "rar: an encrypted file's password is not one the cipher takes"); return VG_ERR; }
+        memcpy(g->key_pw, A.pw, A.pwn); g->key_pwn = A.pwn; memcpy(g->key_salt, A.salt, 8); g->key_ok = 1;
+    }
+    size_t i = A.at;
+    uint64_t po = 0, co = 0;
+    ewin W = { NULL, 0, A.dict };
+    unsigned char *wb = NULL;
+    int rc = VG_ERR;
+    for (uint64_t u = 0; u < A.nu; ++u) {
+        uint64_t kind, in, outn, n2 = 0;
+        if (sr_get_v(rec, rn, &i, &kind) || sr_get_v(rec, rn, &i, &in) || sr_get_v(rec, rn, &i, &outn) || kind > 4 ||
+            in > s->n - po || outn > s->c_n - co || (kind == 3 && in != outn)) { sr_seterr(err, errlen, "rar: an encrypted file's units do not fit it"); goto done; }
+        if (kind != 2 && kind != 3 && (sr_get_v(rec, rn, &i, &n2) || n2 > rn - i)) { sr_seterr(err, errlen, "rar: an encrypted file's units do not fit it"); goto done; }
+        int ok = 1;
+        if (kind == 0) ok = r3_build(rec + i, (size_t)n2, content + co, (size_t)outn, out + po, (size_t)in, err, errlen) == 0;
+        else if (kind == 4) ok = r3_build2(rec + i, (size_t)n2, content + co, (size_t)outn, W.b ? W.b : (const unsigned char *)"", W.n, out + po, (size_t)in, err, errlen) == 0;
+        else if (kind == 1) ok = r3_build_ppm(rec + i, (size_t)n2, content + co, (size_t)outn, out + po, (size_t)in, err, errlen) == 0;
+        else if (kind == 2) { if (in > rn - i) { sr_seterr(err, errlen, "rar: an encrypted file's units do not fit it"); goto done; } memcpy(out + po, rec + i, (size_t)in); n2 = in; }
+        else memcpy(out + po, content + co, (size_t)in);
+        if (!ok) goto done;
+        /* the unit's window bytes, for the units after it */
+        if (u + 1 < A.nu) {
+            const unsigned char *wsrc = content + co;
+            if (kind == 0 || kind == 4) {
+                unsigned char *q = realloc(wb, outn ? (size_t)outn : 1);
+                if (!q) { sr_seterr(err, errlen, "rar: out of memory"); goto done; }
+                wb = q;
+                if (r3_window(rec + i, (size_t)n2, content + co, (size_t)outn, wb, err, errlen)) goto done;
+                wsrc = wb;
+            }
+            if (ew_add(&W, wsrc, (size_t)outn)) { sr_seterr(err, errlen, "rar: out of memory"); goto done; }
+        }
+        i += (size_t)n2;
+        po += in;
+        co += outn;
+    }
+    if (po != s->n || co != s->c_n || i != rn) { sr_seterr(err, errlen, "rar: an encrypted file's units do not cover it"); goto done; }
+    rc3_encrypt(&g->key, out, (size_t)s->n);
+    rc = VG_OK;
+done:
+    free(W.b); free(wb);
+    return rc;
+}
+static int gen7(void *st, sr_src *src, uint64_t i, const sr_seg *s, const unsigned char *c, const unsigned char *r, unsigned char *o, char *e, size_t el)
+{
+    if (s->kind == K_AES) return gen_aes(st, s, c, r, o, e, el);
+    return gen6(st, src, i, s, c, r, o, e, el);
+}
+static int check7(const sr_seg *s, char *err, size_t errlen)
+{
+    if (s->kind == K_AES) {
+        if (s->arg == 0 && s->r_n >= 11 && s->n % 16 == 0 && s->c_n <= SR_MAX_SEG && s->n <= SR_MAX_SEG) return VG_OK;
+        sr_seterr(err, errlen, "rar: a segment's sizes do not fit its kind");
+        return VG_ERR;
+    }
+    return check6(s, err, errlen);
+}
+static const sr_plugin SP7 = { "rar", { 'V', 'G', 'R', 'A', 'R', '0', '0', '7' }, 8, gen7, g3_new, g3_free, check7 };
 
 /* a RAR5 recovery record's blocks as segments of at most RR5_SEG bytes, each computed when its generator gives it back */
 #define RR5_SEG (32u << 20)
@@ -1376,6 +1572,193 @@ static int cf_unit(void *ctx, const r3_unit *u)
     return 0;
 }
 
+/* (version 7) an encrypted file being decoded: its decoded bytes and its units, as rar3.h gives them */
+typedef struct eunit { int kind; uint64_t in_at, in_n, out_at, out_n; unsigned char *rec; size_t rn; } eunit;
+typedef struct ecoll {
+    unsigned char *dec; uint64_t cap, n;
+    eunit *u; size_t nu, cu;
+} ecoll;
+static void ec_reset(ecoll *E) { for (size_t i = 0; i < E->nu; ++i) free(E->u[i].rec); E->nu = 0; E->n = 0; }
+static int ec_out(void *ctx, const uint8_t *p, size_t n)
+{
+    ecoll *E = ctx;
+    if (n > E->cap - E->n) return -1;
+    memcpy(E->dec + E->n, p, n);
+    E->n += n;
+    return 0;
+}
+static int ec_unit(void *ctx, const r3_unit *u)
+{
+    ecoll *E = ctx;
+    if (!u->in_n && !u->out_n) return 0;
+    if (E->nu == E->cu) {
+        size_t c = E->cu ? E->cu * 2 : 16;
+        eunit *q = realloc(E->u, c * sizeof *q);
+        if (!q) return -1;
+        E->u = q; E->cu = c;
+    }
+    eunit *e = &E->u[E->nu];
+    e->kind = u->kind; e->in_at = u->in_at; e->in_n = u->in_n; e->out_at = u->out_at; e->out_n = u->out_n; e->rec = NULL; e->rn = 0;
+    if (u->rec_n) { if (!(e->rec = malloc(u->rec_n))) return -1; memcpy(e->rec, u->rec, u->rec_n); e->rn = u->rec_n; }
+    E->nu++;
+    return 0;
+}
+typedef struct memin { const unsigned char *p; uint64_t n, at; } memin;
+static int memin_read(void *ctx, uint8_t *buf, size_t n)
+{
+    memin *m = ctx;
+    if (n > m->n - m->at) return -1;
+    memcpy(buf, m->p + m->at, n);
+    m->at += n;
+    return 0;
+}
+
+/* (version 7) an encrypted file (its one data piece p): decrypted under the password that decodes it to its CRC-32, then
+ * one K_AES segment (or kept) */
+static int enc_file(sr_build *b, const vg_reader *c, rarc *a, const rfile *f, const rpiece *p, r3_dec **d, int *decoded_before,
+                    char *err, size_t errlen)
+{
+    const int coded = !stored(f);
+    if (f->data % 16 || !f->data || f->data > SR_MAX_SEG || f->unp > SR_MAX_SEG || (coded && !coded29(f))) {
+        sr_seterr(err, errlen, "rar: an encrypted file larger than %u bytes, not whole cipher blocks, or compressed otherwise than by RAR 2.9", SR_MAX_SEG);
+        return VG_ERR;
+    }
+    const int solid = coded && f->solid && *decoded_before;
+    const size_t n = (size_t)f->data, un = (size_t)f->unp;
+    unsigned char *E = malloc(n), *P = malloc(n), *rec = NULL, *tmp = NULL;
+    ecoll U = { malloc(un ? un : 1), un, 0, NULL, 0, 0 };
+    int rc = VG_ERR, found = -1;
+    if (!E || !P || !U.dec) { sr_seterr(err, errlen, "rar: out of memory"); goto done; }
+    if (sr_rd(c, p->at, E, n) != VG_OK) { sr_seterr(err, errlen, "rar: the container does not read"); goto done; }
+    /* the passwords in turn: the last one that worked and the headers' first; a solid file only the one before it had */
+    int order[NPASSWORDS + 2], no = 0;
+    if (a->fpw >= 0) order[no++] = a->fpw;
+    if (!solid) {
+        if (a->hpw >= 0) order[no++] = a->hpw;
+        for (int k = 0; k < (int)NPASSWORDS; ++k) order[no++] = k;
+    }
+    for (int t = 0; t < no && found < 0; ++t) {
+        int pw = order[t], dup = 0;
+        for (int q = 0; q < t; ++q) dup |= order[q] == pw;
+        if (dup) continue;
+        const rc3_key *k = key_for(a, pw, f->salt);
+        if (!k) { sr_seterr(err, errlen, "rar: out of memory"); goto done; }
+        memcpy(P, E, n);
+        rc3_decrypt(k, P, n);
+        ec_reset(&U);
+        int ok;
+        if (!coded) {
+            memcpy(U.dec, P, un);
+            U.n = un;
+            ok = !f->hascrc || (uint32_t)crc32(0, P, (uInt)un) == f->crc;
+        } else {
+            if (!*d && !(*d = r3_new(4u << 20, 1, 0))) { sr_seterr(err, errlen, "rar: out of memory"); goto done; }
+            memin m = { P, n, 0 };
+            r3_input in = { &m, memin_read };
+            r3_sink sink = { &U, ec_out, ec_unit };
+            char e2[256];
+            ok = r3_file(*d, &in, n, un, solid, NULL, 0, &sink, e2, sizeof e2) == 0 && U.n == un &&
+                 (!f->hascrc || (uint32_t)crc32(0, U.dec, (uInt)un) == f->crc);
+        }
+        if (ok) found = pw;
+    }
+    if (found < 0) { sr_seterr(err, errlen, "rar: an encrypted file whose password is not one this plugin knows"); goto done; }
+    a->fpw = found;
+    if (coded) *decoded_before = 1;
+    /* the units: each made again from its record where rar3.h does, else kept; whatever no unit covers kept at the end */
+    {
+        const char *pw = RAR_PASSWORDS[found];
+        const size_t pwn = strlen(pw);
+        size_t cap = 40 + pwn + n, rn = 0;
+        for (size_t q = 0; q < U.nu; ++q) cap += 40 + U.u[q].rn;
+        if (!(rec = malloc(cap)) || !(tmp = malloc(n))) { sr_seterr(err, errlen, "rar: out of memory"); goto done; }
+        rn += sr_put_v(rec + rn, pwn);
+        memcpy(rec + rn, pw, pwn); rn += pwn;
+        memcpy(rec + rn, f->salt, 8); rn += 8;
+        const uint64_t dict = f->dict >= 4096 ? (4u << 20) : (uint64_t)f->dict << 10;
+        rn += sr_put_v(rec + rn, dict);
+        const size_t nu_at = rn;
+        unsigned char nub[10];
+        rn += 10;   /* (room for the count; moved down once it is known) */
+        uint64_t nu = 0, in_at = 0, out_at = 0;
+        int cover = 1;
+        if (coded)
+            for (size_t q = 0; q < U.nu && cover; ++q) cover = U.u[q].in_at == in_at && U.u[q].out_at == out_at && (in_at += U.u[q].in_n, out_at += U.u[q].out_n, 1);
+        cover = cover && in_at <= n && (!coded || out_at == un);
+        if (!coded) {
+            rn += sr_put_v(rec + rn, 3); rn += sr_put_v(rec + rn, un); rn += sr_put_v(rec + rn, un);
+            nu++;
+            in_at = un;
+        } else if (!cover) {
+            in_at = 0;
+            rn += sr_put_v(rec + rn, 2); rn += sr_put_v(rec + rn, n); rn += sr_put_v(rec + rn, un);
+            memcpy(rec + rn, P, n); rn += n;
+            nu++;
+            in_at = n;
+        } else {
+            ewin W = { NULL, 0, dict };
+            for (size_t q = 0; q < U.nu; ++q) {
+                const eunit *e = &U.u[q];
+                char e2[256];
+                int kind = 2;
+                unsigned char *r2 = NULL, *wbytes = NULL;
+                size_t r2n = 0;
+                const unsigned char *pw0 = W.b ? W.b : (const unsigned char *)"";
+                /* R3LZ/3 over the file's window, else R3LZ/1, each only when it gives the unit's bytes back */
+                if (e->kind == R3_UNIT_LZ && e->rec &&
+                    r3_convert3(e->rec, e->rn, U.dec + e->out_at, (size_t)e->out_n, pw0, W.n, (uint32_t)dict, &r2, &r2n, e2, sizeof e2) == 0 &&
+                    r3_build2(r2, r2n, U.dec + e->out_at, (size_t)e->out_n, pw0, W.n, tmp, (size_t)e->in_n, e2, sizeof e2) == 0 &&
+                    !memcmp(tmp, P + e->in_at, (size_t)e->in_n))
+                    kind = 4;
+                else if (e->kind == R3_UNIT_LZ && e->rec && r3_build(e->rec, e->rn, U.dec + e->out_at, (size_t)e->out_n, tmp, (size_t)e->in_n, e2, sizeof e2) == 0 &&
+                    !memcmp(tmp, P + e->in_at, (size_t)e->in_n))
+                    kind = 0;
+                else if (e->kind == R3_UNIT_PPM && e->rec && e->rn > 3 && (e->rec[3] & 0x20) &&
+                         r3_build_ppm(e->rec, e->rn, U.dec + e->out_at, (size_t)e->out_n, tmp, (size_t)e->in_n, e2, sizeof e2) == 0 &&
+                         !memcmp(tmp, P + e->in_at, (size_t)e->in_n))
+                    kind = 1;
+                /* its window bytes (a coded LZ unit's from its record; if they do not come, it is kept) */
+                if (q + 1 < U.nu && (kind == 0 || kind == 4)) {
+                    if (!(wbytes = malloc(e->out_n ? (size_t)e->out_n : 1))) { free(r2); free(W.b); sr_seterr(err, errlen, "rar: out of memory"); goto done; }
+                    if (r3_window(kind == 4 ? r2 : e->rec, kind == 4 ? r2n : e->rn, U.dec + e->out_at, (size_t)e->out_n, wbytes, e2, sizeof e2)) { free(wbytes); wbytes = NULL; kind = 2; }
+                }
+                if (kind == 4 && r2n + 10 > 10 + e->rn) {   /* (room: the record's bound counted R3LZ/1's length) */
+                    unsigned char *q2 = realloc(rec, cap + r2n);
+                    if (!q2) { free(r2); free(wbytes); free(W.b); sr_seterr(err, errlen, "rar: out of memory"); goto done; }
+                    rec = q2; cap += r2n;
+                }
+                rn += sr_put_v(rec + rn, (uint64_t)kind); rn += sr_put_v(rec + rn, e->in_n); rn += sr_put_v(rec + rn, e->out_n);
+                if (kind == 4) { rn += sr_put_v(rec + rn, r2n); memcpy(rec + rn, r2, r2n); rn += r2n; }
+                else if (kind <= 1) { rn += sr_put_v(rec + rn, e->rn); memcpy(rec + rn, e->rec, e->rn); rn += e->rn; }
+                else { memcpy(rec + rn, P + e->in_at, (size_t)e->in_n); rn += (size_t)e->in_n; }
+                nu++;
+                if (q + 1 < U.nu && ew_add(&W, wbytes ? wbytes : U.dec + e->out_at, (size_t)e->out_n)) { free(r2); free(wbytes); free(W.b); sr_seterr(err, errlen, "rar: out of memory"); goto done; }
+                free(r2); free(wbytes);
+            }
+            free(W.b);
+        }
+        if (in_at < n) {   /* (the padding, or packed bytes after the last unit) */
+            rn += sr_put_v(rec + rn, 2); rn += sr_put_v(rec + rn, n - in_at); rn += sr_put_v(rec + rn, 0);
+            memcpy(rec + rn, P + in_at, (size_t)(n - in_at)); rn += (size_t)(n - in_at);
+            nu++;
+        }
+        const size_t k = sr_put_v(nub, nu);
+        memmove(rec + nu_at + k, rec + nu_at + 10, rn - nu_at - 10);
+        memcpy(rec + nu_at, nub, k);
+        rn -= 10 - k;
+        int r = sr_check(b, sr_build_count(b), K_AES, 0, E, n, U.dec, un, rec, rn, err, errlen);
+        if (r < 0) goto done;
+        if (r) { if (sr_put(b, K_AES, 0, n, U.dec, un, rec, rn, err, errlen) != VG_OK) goto done; }
+        else if (sr_keep(b, E, n, U.dec, un, err, errlen) != VG_OK) goto done;
+    }
+    rc = VG_OK;
+done:
+    ec_reset(&U);
+    free(U.u); free(U.dec);
+    free(E); free(P); free(rec); free(tmp);
+    return rc;
+}
+
 static int decode_vn(const vg_reader *c, int v, vg_writer *content, vg_writer *record, char *err, size_t errlen)
 {
     int v3 = v == 3 || v >= 5, ext = v >= 4;   /* v3: R3LZ/2 units over a kept window; ext: versions 4 to 6's kinds */
@@ -1383,15 +1766,15 @@ static int decode_vn(const vg_reader *c, int v, vg_writer *content, vg_writer *r
     memset(&gw, 0, sizeof gw);
     r20 *d20 = NULL;
     rarc a;
-    if (parse(c, &a, err, errlen) != VG_OK) return VG_ERR;
+    if (parse(c, &a, v == 7, err, errlen) != VG_OK) return VG_ERR;
     int rc = VG_ERR;
     sr_build *b = NULL;
     r3_dec *d = NULL;
     cfile F;
     memset(&F, 0, sizeof F);
     uint64_t *cuts = NULL;
-    if (check_vx(&a, v == 6, err, errlen) != VG_OK) goto done;
-    if (!(b = sr_build_new(v == 2 ? &SP2 : v == 3 ? &SP3 : v == 4 ? &SP4 : v == 5 ? &SP5 : &SP6, content, record, NULL, 0, err, errlen))) goto done;
+    if (check_vx(&a, v >= 6, err, errlen) != VG_OK) goto done;
+    if (!(b = sr_build_new(v == 2 ? &SP2 : v == 3 ? &SP3 : v == 4 ? &SP4 : v == 5 ? &SP5 : v == 6 ? &SP6 : &SP7, content, record, NULL, 0, err, errlen))) goto done;
     sr_build_container(b, c);
     int decoded_before = 0, decoded20 = 0, ppm_ok = 0;
     uint64_t ppm_last = 0;
@@ -1399,6 +1782,18 @@ static int decode_vn(const vg_reader *c, int v, vg_writer *content, vg_writer *r
         const rpiece *p = &a.p[i];
         if (p->file == UINT32_MAX) { if (emit_raw(b, c, &a, ext, p->at, p->n, err, errlen) != VG_OK) goto done; ++i; continue; }
         const rfile *f = &a.f[p->file];
+        if (f->enc) {
+            /* (version 7) an encrypted file: its data one piece */
+            for (size_t j = i + 1; j < a.np; ++j)
+                if (a.p[j].file == p->file) { sr_seterr(err, errlen, "rar: an encrypted file split over volumes"); goto done; }
+            if (enc_file(b, c, &a, f, p, &d, &decoded_before, err, errlen) != VG_OK) goto done;
+            /* (what follows starts a window and a PPM model of its own: an encrypted file's units are inside its segment) */
+            if (v3) gw_reset(&gw, 4u << 20);
+            ppm_ok = 0;
+            ((g3state *)sr_build_state(b))->pm_at = UINT64_MAX;
+            ++i;
+            continue;
+        }
         if (stored(f)) { if (sr_stored(b, c, p->at, p->n, err, errlen) != VG_OK) goto done; ++i; continue; }
         /* a compressed file: its pieces up to its last data piece */
         size_t j = i, last = i, ndata = 0;
@@ -1528,6 +1923,9 @@ static void *rar_encoder_open4(const vg_reader *ct, const vg_reader *r, char *e,
 static uint64_t rar_encoded_size5(const vg_reader *ct, const vg_reader *r, char *e, size_t el) { return sr_encoded_size(&SP5, ct, r, e, el); }
 static int decode_v6(const vg_reader *c, vg_writer *content, vg_writer *record, char *err, size_t errlen) { return decode_vn(c, 6, content, record, err, errlen); }
 static uint64_t rar_encoded_size6(const vg_reader *ct, const vg_reader *r, char *e, size_t el) { return sr_encoded_size(&SP6, ct, r, e, el); }
+static uint64_t rar_encoded_size7(const vg_reader *ct, const vg_reader *r, char *e, size_t el) { return sr_encoded_size(&SP7, ct, r, e, el); }
+static void *rar_encoder_open7(const vg_reader *ct, const vg_reader *r, char *e, size_t el) { return sr_enc_open(&SP7, ct, r, e, el); }
+static int decode_v7(const vg_reader *c, vg_writer *content, vg_writer *record, char *err, size_t errlen) { return decode_vn(c, 7, content, record, err, errlen); }
 static void *rar_encoder_open6(const vg_reader *ct, const vg_reader *r, char *e, size_t el) { return sr_enc_open(&SP6, ct, r, e, el); }
 static void *rar_encoder_open5(const vg_reader *ct, const vg_reader *r, char *e, size_t el) { return sr_enc_open(&SP5, ct, r, e, el); }
 static uint64_t rar_encoded_size3(const vg_reader *ct, const vg_reader *r, char *e, size_t el) { return sr_encoded_size(&SP3, ct, r, e, el); }
@@ -1624,6 +2022,22 @@ const vg_plugin vg_plugin_rar6 = {
     decode_v6,
     rar_encoded_size6,
     rar_encoder_open6,
+    rar_encode,
+    rar_encoder_close,
+    0, NULL, NULL, NULL, NULL   /* no side inputs: a set's volumes are the container */
+};
+
+const vg_plugin vg_plugin_rar7 = {
+    VG_PLUGIN_ABI,
+    "RAR",
+    7,
+    "RAR archive or volume set as version 6, and RAR4 archives encrypted (files, and headers too) under a password the "
+    "program shipping them gives in the clear (DxWnd's): decrypted, decoded, and made again and encrypted exactly",
+    rar_recognise,
+    rar_list7,
+    decode_v7,
+    rar_encoded_size7,
+    rar_encoder_open7,
     rar_encode,
     rar_encoder_close,
     0, NULL, NULL, NULL, NULL   /* no side inputs: a set's volumes are the container */
