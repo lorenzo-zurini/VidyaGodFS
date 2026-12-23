@@ -55,11 +55,12 @@ int main(int argc, char **argv)
     free(c.p); free(r.p);
 
     /* not this plugin's: the diff kinds and broken headers */
-    ptest_buf no[7] = { entry(0, 0x9FD95720u, 306945, d, 500, 0), entry(2, 0x98B9E1E7u, 812, d, 500, 0), entry(4, 0xDA6C5B31u, 57945, d, 500, 0),
-                        entry(1, 7, 0, d, 500, 0), entry(1, 0, 0, d, 500, 1), entry(1, 0, 0, d, 500, -1), entry(1, 0, 0, d, 500, 0) };
+    ptest_buf no[10] = { entry(0, 0x9FD95720u, 306945, d, 500, 0), entry(2, 0x98B9E1E7u, 812, d, 500, 0), entry(4, 0xDA6C5B31u, 57945, d, 500, 0),
+                         entry(1, 7, 0, d, 500, 0), entry(1, 0, 0, d, 500, 1), entry(1, 0, 0, d, 500, -1), entry(1, 0, 0, d, 500, 0),
+                         entry(0, 0, 0, d, 500, 0), entry(2, 0, 0, d, 500, 0), entry(4, 0, 0, d, 500, 0) };   /* (diffs with zero fields) */
     no[6].p[0] = 0x1C;   /* a header size other than 24 */
     int none = 1;
-    for (int i = 0; i < 7; ++i) {
+    for (int i = 0; i < 10; ++i) {
         if (recog(&no[i])) { none = 0; fprintf(stderr, "  case %d recognised\n", i); }
         if (do_decode(no[i].p, no[i].n, &c, &r, err) == VG_OK) { none = 0; fprintf(stderr, "  case %d decoded\n", i); }
         free(c.p); free(r.p);
@@ -74,7 +75,7 @@ int main(int argc, char **argv)
     free(c.p); free(r.p);
 
     for (int i = 1; i < argc; ++i) real_file(argv[i], NULL);
-    for (int i = 0; i < 7; ++i) free(no[i].p);
+    for (int i = 0; i < 10; ++i) free(no[i].p);
     free(v.p); free(e.p); free(z.p); free(d);
     return PTEST_DONE();
 }

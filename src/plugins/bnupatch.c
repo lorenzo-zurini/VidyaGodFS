@@ -1,6 +1,6 @@
 /* bnupatch.c - the BNUPATCH format plugin, version 1 (vgplugin.h): a whole file as Blizzard's BNUpdate patcher stores it
  * in a patch archive (Warcraft III's Patch_War3.mpq and Patch_War3x.mpq, inside every War3ROC_/War3TFT_ patch program of
- * patches 1.14 to 1.26). A coded format over segrec.h. It reads no side inputs.
+ * patches 1.14 to 1.27b). A coded format over segrec.h. It reads no side inputs.
  *
  * THE FORMAT (read from the real files; every member of the patch archives begins so). A 24-byte header, little-endian:
  *   u16 its size (24), u8 4 (the format's version), u8 the entry's kind, u32 a checksum of the file the patch applies to,
@@ -69,7 +69,7 @@ static void bnu_encoder_close(void *e) { sr_enc_close(e); }
 
 const vg_plugin vg_plugin_bnupatch = {
     VG_PLUGIN_ABI, "BNUPATCH", 1,
-    "Blizzard BNUpdate patch archives' whole-file entries (Warcraft III patches 1.14 to 1.26): the 24-byte header kept, "
+    "Blizzard BNUpdate patch archives' whole-file entries (Warcraft III patches 1.14 to 1.27b): the 24-byte header kept, "
     "the file itself as the member",
     bnu_recognise, bnu_list, bnu_decode, bnu_encoded_size, bnu_encoder_open, bnu_encode, bnu_encoder_close,
     0, NULL, NULL, NULL, NULL   /* no side inputs */
