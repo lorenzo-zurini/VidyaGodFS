@@ -108,9 +108,10 @@ static int ur_get(ur *u, uint64_t at, unsigned char *out, size_t n)
 {
     if (at < u->b_at || at + n > u->c->size) return -1;
     /* (arc-recmem, 12-23) bytes wholly past the buffer are not read to keep the mask in step: the number mask is stepped
-     * over them, the window mask's key taken from the 10 masked bytes before `at` (each key byte is its starting byte
-     * plus the masked byte 10 places back). It read every byte of the file before (9.2 GB of reads, 134 s, for one
-     * 6.7 GB Frostpunk file whose garbage block sizes kept fitting); the unmasked bytes are the same. */
+     * over them; the window mask needs nothing, as each key byte is its starting byte plus the masked byte 10 places
+     * back, so the key is whole again 10 bytes into the 64 read before `at`. It read every byte of the file before
+     * (9.2 GB of reads, 134 s, for one 6.7 GB Frostpunk file whose garbage block sizes kept fitting); the unmasked
+     * bytes from `at` on are the same. */
     const uint64_t have = u->b_at + u->b_n;
     if (at > have + 64) {
         const uint64_t to = at - 64;   /* (64 bytes kept before at, as a refill keeps them) */
@@ -118,13 +119,7 @@ static int ur_get(ur *u, uint64_t at, unsigned char *out, size_t n)
             uint32_t m = u->m;
             for (uint64_t k = have; k < to; ++k) m = step(m);
             u->m = m;
-        } else {
-            unsigned char prev[WINN];
-            const uint64_t lo = to >= WINN ? to - WINN : 0;
-            if (sr_rd(u->c, lo, prev, (size_t)(to - lo)) != VG_OK) return -1;
-            for (uint64_t p = lo; p < to; ++p) u->key[p % WINN] = (unsigned char)(WIN0[p % WINN] + prev[p - lo]);
-            u->w_at = to;
-        }
+        } else u->w_at = to;   /* (the key's place; its bytes come right again from the 64 bytes before at) */
         u->b_at = to;
         u->b_n = 0;
     }
