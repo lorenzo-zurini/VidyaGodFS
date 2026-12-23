@@ -236,6 +236,9 @@ static void case_pfpk(void)
     damage("pfpk", &a, 300);
     p32(a.p + 8 + 1 + strlen(nm[0]), 10);   /* (a file inside the directory) */
     CHECK(refused(&a));
+    p32(a.p + 8 + 1 + strlen(nm[0]), (uint32_t)dir);
+    p32(a.p + 8 + 1 + strlen(nm[0]) + 4, 5000 + 1234 + 1);   /* (arc-recmem: a file past the end) */
+    CHECK(refused(&a));
     free(a.p);
 }
 

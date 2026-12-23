@@ -91,6 +91,29 @@ int main(int argc, char **argv)
         CHECK(!P->recognise(&ro));
         a.p[4 + e] = (unsigned char)"REVCAR  "[e];
         CHECK(P->recognise(&ro));
+        /* (arc-recmem, 12-23) recognise measures the chunk count-only: on damaged chunks (the head and name kept) it
+         * answers as the listing, which decodes them (a repeat before the start, a 0xFF at the end, a run past the
+         * chunk, a size past 64 MiB) */
+        if (e == 1 || e == 2) {
+            int agree = 0, still = 0;
+            for (int r = 0; r < 300; ++r) {
+                ptest_buf x = { 0 };
+                wbytes(&x, a.p, a.n);
+                const int hits = 1 + (int)(rnd() % 3);
+                for (int k = 0; k < hits; ++k) x.p[21 + rnd() % (x.n - 21)] ^= (unsigned char)(1 + rnd() % 255);
+                if (r % 5 == 0) x.p[x.n - 1 - rnd() % 4] = 0xFF;
+                ptest_mem mx;
+                vg_reader rx = ptest_reader(&mx, x.p, x.n);
+                listing lx;
+                char ex[256];
+                const int rec = P->recognise(&rx), lst = do_list(x.p, x.n, &lx, ex) == VG_OK;
+                free_listing(&lx);
+                agree += rec == lst; still += rec;
+                CHECK(rec == lst);
+                free(x.p);
+            }
+            fprintf(stderr, "  sawyer: recognise agrees with the listing on %d of 300 damaged chunks (coding %u, %d taken)\n", agree, e, still);
+        }
         free(a.p);
     }
     /* (arc-recognise) a "scenario" of 5 empty stored chunks and a sum of 0 (29 zero bytes: HeXen's REJECT lump); with

@@ -5,7 +5,9 @@
  *
  * Each plugin's recognise is run over large containers made on the fly, never held (the reader makes each byte from its
  * offset): 15, 60 and 200 MiB (under the 16 MiB, 64 MiB and 256 MiB caps the plugins keep), each as zeros, 0xFF, noise,
- * X-COM sprites back to back, a first word of 4 then a counted run, and a first word pointing near the end. Every call
+ * X-COM sprites back to back, a first word of 4 then a counted run, a first word pointing near the end, and a first
+ * word of 65,536 then zeros. Then one real-shaped file of a format that decoded to decide (a RollerCoaster Tycoon 2
+ * object of 2 MiB, its chunk RLE-coded). Every call
  * must keep its peak heap under HEAP_MAX, hold nothing once it returns, make no read over READ_MAX and read at most
  * TOTAL_MAX in all (but for the walks may_walk names). The heap is measured by tools/recmem_alloc.c (included here: an
  * allocator that counts), the reads by the reader; under a sanitizer build (its own allocator) the heap is not
@@ -26,7 +28,7 @@
 
 static const uint64_t SIZES[3] = { 15ull << 20, 60ull << 20, 200ull << 20 };
 static uint64_t BIG;
-#define HEAP_MAX (8u << 20)
+#define HEAP_MAX (4u << 20)
 #define READ_MAX (4u << 20)
 #define TOTAL_MAX (8u << 20)   /* all its reads together, on a container that is not its format's */
 
@@ -54,9 +56,11 @@ static unsigned char byte_of(int kind, uint64_t at)
     case 4: /* a small first word (4: an index or header "at 4"), then a counted run */
         if (at < 4) return (unsigned char)(at == 0 ? 4 : 0);
         return (unsigned char)(at & 0x7F);
-    default: /* the first word near the end: a header or index the file says is huge */
+    case 5: /* the first word near the end: a header or index the file says is huge */
         if (at < 8) return (unsigned char)((at < 4 ? (BIG - 16) >> (8 * at) : 0x10ull >> (8 * (at - 4))) & 0xFF);
         return 0x20;
+    default: /* a first word of 65,536 (the most entries many tables allow), then zeros */
+        return (unsigned char)(at == 2 ? 1 : 0);
     }
 }
 
@@ -78,7 +82,7 @@ int main(void)
         if (!(*p)->recognise) continue;
         ++nplug;
         for (int z = 0; z < 3; ++z)
-        for (int kind = 0; kind < 6; ++kind) {
+        for (int kind = 0; kind < 7; ++kind) {
             BIG = SIZES[z];
             gen g = { kind, 0, 0 };
             vg_reader r = { &g, BIG, g_read };
@@ -103,5 +107,36 @@ int main(void)
         }
     }
     CHECK(nplug > 300);
+    /* (a format's own file) a RollerCoaster Tycoon 2 object: SAWYER decoded every chunk into two 64 MiB buffers */
+    {
+        const size_t n = (2u << 20) + 1;   /* (the chunk's n - 21 bytes: runs of two bytes) */
+        unsigned char *o = malloc(n);
+        memset(o, 0, n);
+        o[0] = 0x01;                                                   /* (flags) */
+        memcpy(o + 4, "RCTTEST ", 8);                                  /* (its name: 8 printable characters) */
+        o[16] = 1;                                                     /* (the chunk RLE-coded, to the end) */
+        const uint32_t cl = (uint32_t)(n - 21);
+        for (int i = 0; i < 4; ++i) o[17 + i] = (unsigned char)(cl >> (8 * i));
+        for (size_t at = 21; at + 2 <= n; at += 2) { o[at] = 0xFF; o[at + 1] = 0x20; }   /* (runs of 2 spaces: 2 MiB made) */
+        const vg_plugin *sw = vg_plugin_find("SAWYER", 1);
+        CHECK(sw != NULL);
+        if (sw) {
+            ptest_mem m;
+            vg_reader r = ptest_reader(&m, o, n);
+#if RECMEM_HEAP
+            const size_t base = recmem_live;
+            recmem_peak = recmem_live;
+#endif
+            const int yes = sw->recognise(&r);
+#if RECMEM_HEAP
+            const size_t heap = recmem_peak - base;
+            if (heap > HEAP_MAX) fprintf(stderr, "  SAWYER 1, a 2 MiB object: %zu bytes of heap\n", heap);
+            CHECK(heap <= HEAP_MAX);
+#endif
+            if (!yes) fprintf(stderr, "  SAWYER 1 did not take the 2 MiB object\n");
+            CHECK(yes);
+        }
+        free(o);
+    }
     return PTEST_DONE();
 }
