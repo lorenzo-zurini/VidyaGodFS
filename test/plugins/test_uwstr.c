@@ -187,6 +187,16 @@ static void case_archive(void)
         p32(x + 2 + 4 * t.n + 2 + 2, (uint32_t)n);                 /* a block past the end */
         CHECK(ps_recognise(P, x, n) == 0);
         free(x);
+        /* (arc-recmem, 12-23) recognise reads only the head (to the block table's end): a block placed 300,000 bytes
+         * past the head's 394,238 is still inside the file, and the file still an archive */
+        const size_t big = n + 400000;
+        x = calloc(big, 1);
+        memcpy(x, a, n);
+        p32(x + 2 + 4 * t.n + 2 + 6 * 3 + 2, (uint32_t)(n + 300000));   /* (the last entry, the one sharing block 1) */
+        CHECK(ps_recognise(P, x, big) == 1);
+        p32(x + 2 + 4 * t.n + 2 + 6 * 3 + 2, (uint32_t)big);
+        CHECK(ps_recognise(P, x, big) == 0);
+        free(x);
     }
     ps_free_listing(&L);
     free(c.p); free(r.p); free(a); free(want.p);

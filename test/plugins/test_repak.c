@@ -253,6 +253,7 @@ static void case_oracle(void)
         unsigned char *o = malloc(2 * t.n + 64);
         size_t on = relzw_encode(z, t.p, t.n, o, 2 * t.n + 64);
         if (rnd() % 3 == 0) o[rnd() % on] ^= (unsigned char)(1 + rnd() % 255);   /* (damage) */
+        if (rnd() % 6 == 0) o[on++] = (unsigned char)(rnd() % 3);                 /* (a byte after the end code) */
         const int a = recognised(o, on), b = old_recognise(z, o, on);
         agree += a == b; yes += a; ++all;
         CHECK(a == b);

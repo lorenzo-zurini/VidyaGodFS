@@ -182,6 +182,49 @@ static void one(const char *what, const ptest_buf *f, size_t skip, const char *w
     free(c.p); free(rec.p);
 }
 
+/* (arc-recmem, 12-23) a .sna with one block of `big` noisy bytes among small ones: recognise skips the block without
+ * reading it (the number mask stepped over it, the window mask's key taken from the 10 bytes before the next head) */
+static ptest_buf big_sna(int tt, uint32_t big)
+{
+    ptest_buf b = { 0 };
+    const char *path = "GameData\\World\\Levels\\big\\big.sna";
+    if (tt) { w8(&b, (unsigned)strlen(path)); for (const char *q = path; *q; ++q) w8(&b, (unsigned char)*q ^ 0xA5); }
+    else w32(&b, 0x2C61E9A3u);
+    for (unsigned k = 0; k < 9; ++k) {
+        w8(&b, k % 7); w8(&b, k);
+        if (!tt) w8(&b, 1);
+        w32(&b, 0x01000000u + k * 0x10000u);
+        w32(&b, (uint32_t)rnd()); w32(&b, (uint32_t)rnd()); w32(&b, (uint32_t)rnd());
+        const uint32_t size = k == 4 ? big : k == 6 ? 70000 : (uint32_t)(rnd() % 300);
+        w32(&b, size);
+        if (tt) w8(&b, k & 1);
+        for (uint32_t i = 0; i < size; ++i) w8(&b, (unsigned)rnd());
+    }
+    if (tt) mask_win(b.p, b.n);
+    else mask_num(b.p + 4, b.n - 4, 0x2C61E9A3u, 0);
+    return b;
+}
+
+typedef struct cnt { const unsigned char *p; uint64_t total; } cnt;
+static int cnt_read(void *ctx, uint64_t at, void *buf, size_t n) { cnt *c = ctx; c->total += n; memcpy(buf, c->p + at, n); return VG_OK; }
+
+static void case_skips(void)
+{
+    for (int tt = 0; tt < 2; ++tt) {
+        ptest_buf b = big_sna(tt, 2000000);
+        cnt c = { b.p, 0 };
+        vg_reader r = { &c, b.n, cnt_read };
+        CHECK(P->recognise(&r));
+        if (c.total >= 512u << 10) fprintf(stderr, "  cpamask: %llu bytes read to recognise a %zu-byte file\n", (unsigned long long)c.total, b.n);
+        CHECK(c.total < 512u << 10);
+        listing l;
+        char err[256];
+        CHECK(do_list(b.p, b.n, &l, err) == VG_OK);
+        free_listing(&l);
+        free(b.p);
+    }
+}
+
 int main(int argc, char **argv)
 {
     P = vg_plugin_find("CPAMASK", 1);
@@ -197,6 +240,7 @@ int main(int argc, char **argv)
     ptest_buf t = tt_rtb();
     one("Tonic Trouble .rtb", &t, 0, "window mask");
     one("Tonic Trouble, two pieces", &d, 0, "window mask");
+    case_skips();
     /* LEVELS0.DAT */
     {
         ptest_buf plain;
