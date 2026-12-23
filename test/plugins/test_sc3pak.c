@@ -78,6 +78,7 @@ static void case_pak(void)
         const uint32_t was = (uint32_t)b.p[o2] | (uint32_t)b.p[o2 + 1] << 8;
         p32(b.p + o2, (uint32_t)d0 + 2);
         CHECK(ps_list(P, b.p, b.n, &l, err) == VG_ERR);
+        CHECK(ps_recognise(P, b.p, b.n) == 0);   /* (arc-recmem, 12-23: recognise checks the order too) */
         ps_free_listing(&l);
         p32(b.p + o2, was);
         CHECK(ps_list(P, b.p, b.n, &l, err) == VG_OK);
@@ -93,6 +94,19 @@ static void case_pak(void)
         b_u32(&e, 1); b_u32(&e, 0); b_u32(&e, 12); b_put(&e, f[1].p, f[1].n);
         CHECK(ps_recognise(P, e.p, e.n) == 0);
         free(e.p);
+    }
+    {   /* (arc-recmem, 12-23) four bytes between the directory and the first file, every offset moved past them: the
+         * first file's lines still fill it, but it does not start where the directory ends */
+        ptest_buf g = { 0 };
+        b_put(&g, b.p, d0);
+        b_u32(&g, 0);
+        b_put(&g, b.p + d0, b.n - d0);
+        size_t o = 4;
+        for (int i = 0; i < 4; ++i) { o += 4 + strlen(names[i]); p32(g.p + o, (uint32_t)(g.p[o] | g.p[o + 1] << 8 | g.p[o + 2] << 16) + 4); o += 4; }
+        CHECK(ps_recognise(P, g.p, g.n) == 0);
+        p32(g.p + 4 + 4 + strlen(names[0]), (uint32_t)d0);   /* (the first offset back at the directory's end: the 4 bytes its first) */
+        CHECK(ps_recognise(P, g.p, g.n) == 0);
+        free(g.p);
     }
     b.p[0] = 0;
     CHECK(ps_recognise(P, b.p, b.n) == 0);

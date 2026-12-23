@@ -161,10 +161,18 @@ int main(int argc, char **argv)
             free(b.p);
             /* damage */
             int still = 0;
+            unsigned char *db = malloc(1u << 20);
             for (int r = 0; r < 200; ++r) {
                 ptest_buf x = { 0 };
                 wbytes(&x, s, sn);
                 x.p[rnd() % x.n] ^= (unsigned char)(1 + rnd() % 255);
+                {   /* (arc-recmem, 12-23) the count-only measure through a window answers as the decode does */
+                    ptest_mem mm;
+                    vg_reader rr = ptest_reader(&mm, x.p, x.n);
+                    size_t u1 = 0, u2 = 0;
+                    const size_t m1 = caplzh_measure(w, &rr, 1u << 20, &u1, 1), m2 = caplzh_decode(w, x.p, x.n, db, 1u << 20, &u2, 1);
+                    CHECK(m1 == m2 && (m1 == SIZE_MAX || u1 == u2));
+                }
                 if (recog(x.p, x.n)) {
                     ++still;
                     ptest_buf c2, r2;
@@ -174,6 +182,7 @@ int main(int argc, char **argv)
                 }
                 free(x.p);
             }
+            free(db);
             fprintf(stderr, "  bof4lz: %d of 200 damaged streams still decode (each made again)\n", still);
         }
         free(t);

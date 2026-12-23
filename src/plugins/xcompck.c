@@ -20,7 +20,8 @@
  * anchored at their bottom (a unit's feet, a tile's floor), so the 1,734 sprites of the 76 packs it took before (the
  * X-COM demo: TERRAIN, UNITS, UFOGRAPH) all end between pixel 1,025 and 1,534; Far Cry's 64 KiB layer images (RGBA,
  * alpha 0xFF: a "sprite" every 4 bytes) and hundreds of small files of other games passed the rest. What it lists is
- * unchanged, so the version stays. A listing needs the index: 16-bit places when they read as the pack's (the first 0,
+ * unchanged, so the version stays. (arc-recmem, 12-23: recognise reads through a 64 KiB window, refusing a sprite as soon
+ * as its pixels pass 64 rows; the same answer, memory independent of the file's size.) A listing needs the index: 16-bit places when they read as the pack's (the first 0,
  * rising, every sprite ending in its 0xFF exactly where the next begins), else 32-bit ones read so; else refused.
  */
 #include "vgplugin.h"
@@ -64,24 +65,51 @@ static unsigned char *slurp(const vg_reader *r)
     return p;
 }
 
+/* (arc-recmem, 12-23) recognise reads the pack through a window of RECOG_WIN bytes, never whole: it took 121 MB in one
+ * allocation for one Tribes 2 file. Its answer is the same: a sprite whose pixels pass 64 rows is refused as soon as they
+ * do (the count only grows), so a file that is not a pack is refused within its first few KiB. */
+#define RECOG_WIN (64u << 10)
+typedef struct rwin { const vg_reader *r; uint64_t at; size_t n; unsigned char b[RECOG_WIN]; } rwin;
+
+/* the pack's byte at i (i below its size), or -1 when it does not read */
+static int win_byte(rwin *w, uint64_t i)
+{
+    if (i < w->at || i - w->at >= w->n) {
+        const uint64_t k = w->r->size - i < RECOG_WIN ? w->r->size - i : RECOG_WIN;
+        if (w->r->read(w->r->ctx, i, w->b, (size_t)k) != VG_OK) { w->n = 0; return -1; }
+        w->at = i;
+        w->n = (size_t)k;
+    }
+    return w->b[i - w->at];
+}
+
 static int xcompck_recognise(const vg_reader *c)
 {
-    unsigned char *p = slurp(c);
-    if (!p) return 0;
-    const size_t n = (size_t)c->size;
+    if (c->size == 0 || c->size > PACK_MAX) return 0;
+    rwin *w = malloc(sizeof *w);
+    if (!w) return 0;
+    w->r = c; w->at = 0; w->n = 0;
+    const uint64_t n = c->size;
     int ok = 1;
-    size_t s = 0;
+    uint64_t s = 0;
     while (ok && s < n) {
-        size_t i = s + 1, px = (size_t)p[s] * SPRITE_W;
-        if (p[s] >= SPRITE_ROWS) { ok = 0; break; }   /* (0xFF and 0xFE too) */
-        while (i < n && p[i] != 0xFF) {
-            if (p[i] == 0xFE) { px += i + 1 < n ? p[i + 1] : 0; i += 2; }
-            else { ++px; ++i; }
+        const int rows = win_byte(w, s);
+        if (rows < 0 || rows >= (int)SPRITE_ROWS) { ok = 0; break; }   /* (0xFF and 0xFE too) */
+        uint64_t i = s + 1, px = (uint64_t)rows * SPRITE_W;
+        int b;
+        while (i < n && (b = win_byte(w, i)) != 0xFF) {
+            if (b < 0) { ok = 0; break; }
+            if (b == 0xFE) {
+                int k = i + 1 < n ? win_byte(w, i + 1) : 0;
+                if (k < 0) { ok = 0; break; }
+                px += (uint64_t)k; i += 2;
+            } else { ++px; ++i; }
+            if (px > (uint64_t)SPRITE_W * SPRITE_ROWS) { ok = 0; break; }   /* (refused below as well) */
         }
-        if (i >= n || px > (size_t)SPRITE_W * SPRITE_ROWS || px <= (size_t)SPRITE_W * SPRITE_LOW) { ok = 0; break; }
+        if (!ok || i >= n || px > (uint64_t)SPRITE_W * SPRITE_ROWS || px <= (uint64_t)SPRITE_W * SPRITE_LOW) { ok = 0; break; }
         s = i + 1;
     }
-    free(p);
+    free(w);
     return ok;
 }
 

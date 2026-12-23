@@ -25,6 +25,8 @@
 #ifndef VG_CAPLZH_H
 #define VG_CAPLZH_H
 
+#include "vgplugin.h"
+
 #include <stddef.h>
 #include <stdint.h>
 
@@ -45,6 +47,10 @@ void caplzh_free(caplzh *w);
  * runs out, a match reaches before the start, the output passes cap, or (strict) the end mark's byte holds a set bit
  * after it or bytes follow it. *used: the bytes up to the one holding the end mark's last bit. */
 size_t caplzh_decode(caplzh *w, const unsigned char *src, size_t n, unsigned char *out, size_t cap, size_t *used, int strict);
+
+/* (arc-recmem, 12-23) caplzh_decode's answer for the whole of c (its decoded size, *used, SIZE_MAX as there), read through
+ * a 64 KiB window and with nothing written: what a recognise asks, in memory independent of the stream's size. */
+size_t caplzh_measure(caplzh *w, const vg_reader *c, size_t cap, size_t *used, int strict);
 
 /* an exception: the stream's item number `item` (0: the first) is a literal (len 1) or a match of len bytes at distance
  * pos + 1, whatever the model chooses there */

@@ -10,7 +10,9 @@
  * its last byte, the bits after it zero; and (arc-recognise, 12-22) the decoded bytes one whole PlayStation TIM, its
  * CLUT and image blocks ending exactly at the decoded size (8-byte records of SimCity 4, Splinter Cell and Myst passed
  * the walk; all 1,112 real .pak files are such TIMs, 596 of them 320 x 240 backgrounds whose block length counts only
- * the pixels, not the block's 12-byte head). What it lists and decodes is unchanged, so the version stays.
+ * the pixels, not the block's 12-byte head). What it lists and decodes is unchanged, so the version stays. (arc-recmem,
+ * 12-23: recognise walks the stream through a 64 KiB window and keeps only the TIM's heads of the decoded bytes, and
+ * stops once they say the stream is no TIM or it has made more than the TIM's size; the same answer in fixed memory.)
  */
 #include "relzw.h"
 #include "segrec.h"
@@ -62,19 +64,97 @@ static uint32_t rd32le(const unsigned char *p) { return (uint32_t)p[0] | (uint32
 /* (arc-recognise, 12-22) the size of the PlayStation TIM at d[0, n) from its blocks (0: not a TIM): 10 00 00 00, flags
  * 0-3 (4, 8, 16, 24 bits a pixel) or 8-9 (4 or 8 with a CLUT), the CLUT block when there is one and the image block,
  * each its length (its 12-byte head counted), x, y, width (16-bit units) and height, and at least width x height words */
-static uint64_t tim_size(const unsigned char *d, uint64_t n)
+/* (the TIM's size is read by rw_tim_size below, from the bytes the walk keeps) */
+
+/* (arc-recmem, 12-23) recognise without holding the file or its decoded bytes (it held both, up to 64 MiB each): the walk
+ * runs over a window of the stream, and of the decoded bytes it keeps only the ones tim_size looks at (the TIM's head
+ * and, with a CLUT, the image block's head after it), taken from each string as it is made. The answer is the same:
+ * relzw_decode makes, from a stream that walks to its end code, exactly the bytes the walk counted. */
+#define RWIN (64u << 10)
+#define TIMHEAD 20u
+typedef struct rwalk {
+    const vg_reader *r;
+    uint64_t base; size_t wn;
+    unsigned char win[RWIN];
+    uint16_t pre[32768];
+    unsigned char ch[32768], fch[32768];
+    uint32_t len[32768];
+    unsigned char tmp[32768 + 1];
+    unsigned char head[TIMHEAD], blk[12];
+    uint64_t r2;          /* where the image block's head is (UINT64_MAX: not known yet, or no CLUT) */
+    int r2set, bad;
+} rwalk;
+
+static unsigned rw_byte(rwalk *w, uint64_t q)
 {
-    const uint32_t fl = n < 20 ? 0xFF : rd32le(d + 4);
-    if (n < 20 || rd32le(d) != 0x10 || !(fl <= 3 || fl == 8 || fl == 9)) return 0;
+    if (q < w->base || q - w->base >= w->wn) {
+        w->base = q;
+        w->wn = w->r->size - q < RWIN ? (size_t)(w->r->size - q) : RWIN;
+        if (w->r->read(w->r->ctx, q, w->win, w->wn) != VG_OK) { w->wn = 0; w->bad = 1; return 0; }
+    }
+    return w->win[q - w->base];
+}
+
+/* the string of code c (length L; with extra >= 0 the KwKwK string: c's and its first byte again) put at decoded
+ * offset o: the bytes of it tim_size will look at kept */
+static void rw_emit(rwalk *w, unsigned c, uint32_t L, int extra, uint64_t o)
+{
+    const uint64_t n = (uint64_t)L + (extra >= 0);
+    const int in_head = o < TIMHEAD, in_blk = w->r2set && w->r2 != UINT64_MAX && o < w->r2 + 12 && o + n > w->r2;
+    if (!in_head && !in_blk) return;
+    unsigned x = c;
+    for (uint32_t k = L; k-- > 0;) { w->tmp[k] = w->ch[x]; x = w->pre[x]; }
+    if (extra >= 0) w->tmp[L] = w->tmp[0];
+    for (uint64_t k = 0; k < n; ++k) if (o + k < TIMHEAD) w->head[o + k] = w->tmp[k];
+    if (!w->r2set && o + n >= TIMHEAD) {
+        /* the head is whole: with a CLUT, where tim_size reads the image block's head (8 + the CLUT block's step) */
+        const uint32_t fl = rd32le(w->head + 4);
+        w->r2 = UINT64_MAX;
+        if (fl & 8) {
+            const uint64_t b = rd32le(w->head + 8), bw = (uint64_t)w->head[16] | (uint64_t)w->head[17] << 8;
+            const uint64_t bh = (uint64_t)w->head[18] | (uint64_t)w->head[19] << 8;
+            w->r2 = 8 + (b == 2 * bw * bh ? b + 12 : b);
+        }
+        w->r2set = 1;
+    }
+    if (w->r2set && w->r2 != UINT64_MAX)
+        for (uint64_t k = 0; k < n; ++k) if (o + k >= w->r2 && o + k < w->r2 + 12) w->blk[o + k - w->r2] = w->tmp[k];
+}
+
+/* the TIM's size (as above) over the kept bytes: the head at 0 and the image block's head at r2 */
+static uint64_t rw_tim_size(const rwalk *w, uint64_t n)
+{
+    const uint32_t fl = n < 20 ? 0xFF : rd32le(w->head + 4);
+    if (n < 20 || rd32le(w->head) != 0x10 || !(fl <= 3 || fl == 8 || fl == 9)) return 0;
     uint64_t at = 8;
     for (int blk = (fl & 8) ? 0 : 1; blk < 2; ++blk) {
         if (n - at < 12) return 0;
-        const uint64_t b = rd32le(d + at), w = (uint64_t)d[at + 8] | (uint64_t)d[at + 9] << 8;
-        const uint64_t h = (uint64_t)d[at + 10] | (uint64_t)d[at + 11] << 8;
-        /* (the length counts the block's 12-byte head; the RE1 tool that made the 320 x 240 backgrounds wrote only the
-         * pixels' 2 x width x height: such a block is that and its head) */
-        const uint64_t step = b == 2 * w * h ? b + 12 : b;
-        if (step < 12 + 2 * w * h || step > n - at) return 0;
+        const unsigned char *d = at == 8 ? w->head + 8 : at == w->r2 ? w->blk : NULL;
+        if (!d) return 0;
+        const uint64_t b = rd32le(d), bw = (uint64_t)d[8] | (uint64_t)d[9] << 8;
+        const uint64_t bh = (uint64_t)d[10] | (uint64_t)d[11] << 8;
+        const uint64_t step = b == 2 * bw * bh ? b + 12 : b;
+        if (step < 12 + 2 * bw * bh || step > n - at) return 0;
+        at += step;
+    }
+    return at;
+}
+
+/* what the walk's decoded size must come to once the kept heads say (rw_tim_size(made) == made holds exactly when made is
+ * this): 0 while the image block's head is not all made yet, UINT64_MAX when no size can do (not a TIM) */
+static uint64_t rw_expect(const rwalk *w, uint64_t made)
+{
+    const uint32_t fl = rd32le(w->head + 4);
+    if (rd32le(w->head) != 0x10 || !(fl <= 3 || fl == 8 || fl == 9)) return UINT64_MAX;
+    uint64_t at = 8;
+    for (int blk = (fl & 8) ? 0 : 1; blk < 2; ++blk) {
+        if (at != 8 && at != w->r2) return UINT64_MAX;
+        if (at != 8 && made < w->r2 + 12) return 0;
+        const unsigned char *d = at == 8 ? w->head + 8 : w->blk;
+        const uint64_t b = rd32le(d), bw = (uint64_t)d[8] | (uint64_t)d[9] << 8;
+        const uint64_t bh = (uint64_t)d[10] | (uint64_t)d[11] << 8;
+        const uint64_t step = b == 2 * bw * bh ? b + 12 : b;
+        if (step < 12 + 2 * bw * bh) return UINT64_MAX;
         at += step;
     }
     return at;
@@ -85,21 +165,49 @@ static int repak_recognise(const vg_reader *c)
     if (c->size < 3 || c->size > MAXIN) return 0;
     unsigned char h[2];
     if (sr_rd(c, 0, h, 2) != VG_OK || ((unsigned)h[0] << 1 | h[1] >> 7) >= 256) return 0;   /* (the first code: a byte) */
-    unsigned char *s = malloc((size_t)c->size);
-    if (!s) return 0;
-    uint64_t dn = 0;
-    int ok = sr_rd(c, 0, s, (size_t)c->size) == VG_OK && walk(s, (size_t)c->size, &dn) == c->size && dn > 0 && dn <= SR_MAX_SEG;
-    /* (arc-recognise, 12-22) and the stream one whole TIM picture: a stream that walks to its end code took 8-byte
-     * records of SimCity 4, Splinter Cell and Myst */
-    if (ok) {
-        relzw *w = relzw_new();
-        unsigned char *d = malloc((size_t)dn ? (size_t)dn : 1);
-        size_t got = 0;
-        ok = w && d && relzw_decode(w, s, (size_t)c->size, d, (size_t)dn, &got) != SIZE_MAX && got == dn && tim_size(d, dn) == dn;
-        free(d);
-        relzw_free(w);
+    rwalk *w = malloc(sizeof *w);
+    if (!w) return 0;
+    w->r = c; w->base = 0; w->wn = 0; w->r2 = UINT64_MAX; w->r2set = 0; w->bad = 0;
+    for (unsigned i = 0; i < 256; ++i) { w->len[i] = 1; w->ch[i] = w->fch[i] = (unsigned char)i; w->pre[i] = 0; }
+    /* walk's loop, a byte at a time through the window */
+    uint64_t pos = 0, nbits = c->size * 8, made = 0, end = 0;
+    unsigned bits = 9, nxt = 259, last = 0;
+    int prev = 0, ok = 0;
+    for (;;) {
+        if (nbits - pos < bits) break;
+        unsigned code = 0;
+        for (unsigned k = 0; k < bits; ++k, ++pos) code = code << 1 | ((rw_byte(w, pos >> 3) >> (7 - (pos & 7))) & 1);
+        if (w->bad) break;
+        if (code == 256) {
+            ok = 1;
+            for (uint64_t p = pos; p < ((pos + 7) & ~(uint64_t)7); ++p) if ((rw_byte(w, p >> 3) >> (7 - (p & 7))) & 1) ok = 0;
+            end = (pos + 7) >> 3;
+            break;
+        }
+        if (code == 257) { if (bits >= 15) break; ++bits; continue; }
+        if (code == 258) { bits = 9; nxt = 259; prev = 0; continue; }
+        uint32_t L;
+        unsigned first;
+        if (code < 256 || (code >= 259 && code < nxt)) { L = w->len[code]; first = w->fch[code]; rw_emit(w, code, L, -1, made); }
+        else if (code == nxt && prev && nxt < 32768) { L = w->len[last] + 1; first = w->fch[last]; rw_emit(w, last, L - 1, (int)first, made); }
+        else break;
+        if (prev && nxt < 32768) {
+            w->len[nxt] = w->len[last] + 1;
+            w->pre[nxt] = (uint16_t)last;
+            w->ch[nxt] = (unsigned char)first;
+            w->fch[nxt] = w->fch[last];
+            ++nxt;
+        }
+        made += L;
+        last = code;
+        prev = 1;
+        if (w->r2set) {   /* (the walk stops once the heads say no size can do, or it has made more than the TIM's) */
+            const uint64_t e = rw_expect(w, made);
+            if (e == UINT64_MAX || (e && made > e)) break;
+        }
     }
-    free(s);
+    ok = ok && !w->bad && end == c->size && made > 0 && made <= SR_MAX_SEG && rw_tim_size(w, made) == made;
+    free(w);
     return ok;
 }
 

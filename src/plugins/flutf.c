@@ -14,6 +14,7 @@
  * Recognised: "UTF ", version 0x101, nodes of 44 bytes, and a tree and names inside the file.
  */
 #include "arcnames.h"
+#include "recwin.h"
 #include "vgplugin.h"
 
 #include <stdarg.h>
@@ -156,13 +157,50 @@ done:
     return rc;
 }
 
+/* (arc-recmem, 12-23) parse's answer with the tree's nodes read through eight 16 KiB windows (recwins_at, recwin.h: the
+ * real trees are laid out level by level and read depth first, about 1.5 times the tree's bytes read), no paths or
+ * entries made:
+ * parse read the tree and the names whole and made every path (70 MB for a 28 MB Freelancer file whose tree is 11 MB).
+ * The same walk and checks; only the number of members is kept (parse refuses more than VG_MAX_MEMBERS). */
+typedef struct rwalker { recwins w; uint64_t to, tn, nn, data, size; size_t visits, max_visits, ne; } rwalker;
+static int rwalk(rwalker *W, uint32_t off, int depth)
+{
+    if (depth > UTF_DEPTH) return VG_ERR;
+    for (;;) {
+        if (++W->visits > W->max_visits) return VG_ERR;
+        if ((uint64_t)off > W->tn || W->tn - off < 44) return VG_ERR;
+        const unsigned char *n = recwins_at(&W->w, W->to + off, 44);
+        if (!n) return VG_ERR;
+        const uint32_t next = le32(n), name = le32(n + 4), flags = le32(n + 8), child = le32(n + 16), len = le32(n + 24);
+        if (name >= W->nn) return VG_ERR;
+        if (++W->ne > VG_MAX_MEMBERS) return VG_ERR;
+        if (flags & 0x10) {
+            if (child && rwalk(W, child, depth + 1) != VG_OK) return VG_ERR;
+        } else if ((uint64_t)child + len > W->size - W->data || W->data > W->size) return VG_ERR;
+        if (!next) return VG_OK;
+        off = next;
+    }
+}
+
 static int utf_recognise(const vg_reader *c)
 {
-    walker W;
-    if (parse(c, &W, NULL, 0) != VG_OK) return 0;
-    free(W.e);
-    free(W.pool);
-    return 1;
+    unsigned char h[56];
+    if (c->size < 56 || rd(c, 0, h, 56) != VG_OK || memcmp(h, "UTF ", 4) != 0 || le32(h + 4) != 0x101 || le32(h + 20) != 44) return 0;
+    const uint64_t to = le32(h + 8), tn = le32(h + 12), no = le32(h + 24), nn = le32(h + 28);
+    if (tn < 44 || tn > UTF_TREE_MAX || to > c->size || tn > c->size - to || no > c->size || nn > c->size - no || nn > UTF_TREE_MAX || !nn) return 0;
+    rwalker W;
+    memset(&W, 0, sizeof W);
+    if (recwins_open(&W.w, c, 16u << 10)) return 0;
+    W.to = to; W.tn = tn; W.nn = nn; W.data = le32(h + 36); W.size = c->size; W.max_visits = (size_t)(tn / 44);
+    const unsigned char *root = recwins_at(&W.w, to, 44);
+    int ok = 0;
+    if (root && (le32(root + 8) & 0x10)) {   /* (the root ("\\") is a folder: its children are the top-level nodes) */
+        const uint32_t first = le32(root + 16);
+        W.visits = 1;
+        ok = !first || rwalk(&W, first, 0) == VG_OK;
+    }
+    recwins_close(&W.w);
+    return ok;
 }
 static int utf_list(const vg_reader *c, vg_member_fn fn, void *user, char *err, size_t errlen)
 {

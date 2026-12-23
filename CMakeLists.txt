@@ -153,6 +153,12 @@ if(NOT WIN32)
     add_executable(plugprobe tools/plugprobe.c)
     set_target_properties(plugprobe PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON)
     target_link_libraries(plugprobe PRIVATE vgfs_plugins m)
+    # recprobe (arc-recmem, 12-23): plugprobe with --recmem, over an allocator that counts (tools/recmem_alloc.c), to
+    # measure each plugin's recognise: its peak heap, the bytes it reads, its time
+    add_executable(recprobe tools/plugprobe.c tools/recmem_alloc.c)
+    set_target_properties(recprobe PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON)
+    target_compile_definitions(recprobe PRIVATE RECMEM)
+    target_link_libraries(recprobe PRIVATE vgfs_plugins m)
 endif()
 
 if(WIN32)

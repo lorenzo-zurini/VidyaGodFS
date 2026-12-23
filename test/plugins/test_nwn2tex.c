@@ -47,6 +47,44 @@ static ptest_buf watr(int bad)
     return b;
 }
 
+/* (arc-recmem, 12-23) a water packet of `pre` field bytes, then the DDS's length and the DDS: the scan reads the packet
+ * through 64 KiB windows, so DDS places on both sides of a window's edge must be found */
+static ptest_buf watr_at(size_t pre)
+{
+    ptest_buf b = { 0 };
+    for (size_t i = 0; i < pre; ++i) w8(&b, (unsigned)((i * 7) & 0x7F));
+    dds(&b, 1500, 3);
+    w32(&b, 2); w32(&b, 0);
+    return b;
+}
+
+static void case_windows(void)
+{
+    static const size_t pre[] = { 65532, 65533, 65535, 65536, 65537, 131068, 131069, 131072, 200000 };
+    listing l;
+    char err[256];
+    for (size_t k = 0; k < sizeof pre / sizeof *pre; ++k) {
+        ptest_buf x = watr_at(pre[k]);
+        ptest_mem m;
+        vg_reader rr = ptest_reader(&m, x.p, x.n);
+        CHECK(P->recognise(&rr));
+        CHECK(do_list(x.p, x.n, NULL, &l, err) == VG_OK && l.n == 1);
+        const lmember *a = find_member(&l, "water.dds");
+        CHECK(a && a->size == 1500 && a->at == pre[k] + 4 && a->at + 1500 + 8 == x.n);
+        free_listing(&l);
+        /* and a second DDS whose length also ends 8 bytes before the end: not one water packet */
+        ptest_buf y = { 0 };
+        ptest_buf_write(&y, x.p, 100);
+        dds(&y, (unsigned)(x.n - 100 - 4 - 8), 3);
+        memcpy(y.p + 100 + 4 + 128, x.p + 100 + 4 + 128, x.n - 100 - 4 - 128 - 8);   /* (the first packet inside the second's body) */
+        w32(&y, 2); w32(&y, 0);
+        CHECK(y.n == x.n);
+        rr = ptest_reader(&m, y.p, y.n);
+        CHECK(!P->recognise(&rr));
+        free(x.p); free(y.p);
+    }
+}
+
 int main(int argc, char **argv)
 {
     P = vg_plugin_find("NWN2TEX", 1);
@@ -93,5 +131,6 @@ int main(int argc, char **argv)
             free(x.p);
         }
     }
+    case_windows();
     return PTEST_DONE();
 }

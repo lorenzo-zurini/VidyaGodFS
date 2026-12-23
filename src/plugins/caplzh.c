@@ -122,12 +122,29 @@ static void update(caplzh *w, unsigned c)
 
 /* ---- decode ------------------------------------------------------------------------------------------------------ */
 
-typedef struct brd { const unsigned char *s; size_t n; uint64_t pos; int over; } brd;
+/* (arc-recmem, 12-23: r set) the stream read through a window of RDWIN bytes of r, not from s; a byte that does not read
+ * sets bad */
+#define RDWIN (64u << 10)
+typedef struct brd {
+    const unsigned char *s; size_t n; uint64_t pos; int over;
+    const vg_reader *r; unsigned char *win; uint64_t base; size_t wn; int bad;
+} brd;
+
+static unsigned byte_at(brd *b, uint64_t q)
+{
+    if (!b->r) return b->s[q];
+    if (q < b->base || q - b->base >= b->wn) {
+        b->base = q >= 2 ? q - 2 : 0;   /* (two bytes kept before: the distance code is looked at 8 bits ahead, then backed) */
+        b->wn = b->n - b->base < RDWIN ? (size_t)(b->n - b->base) : RDWIN;
+        if (b->r->read(b->r->ctx, b->base, b->win, b->wn) != VG_OK) { b->wn = 0; b->bad = 1; return 0; }
+    }
+    return b->win[q - b->base];
+}
 
 static unsigned getbit(brd *b)
 {
     if (b->pos >= (uint64_t)b->n * 8) { b->over = 1; b->pos++; return 0; }
-    unsigned v = (b->s[b->pos >> 3] >> (b->pos & 7)) & 1u;
+    unsigned v = (byte_at(b, b->pos >> 3) >> (b->pos & 7)) & 1u;
     b->pos++;
     return v;
 }
@@ -139,20 +156,23 @@ static unsigned getbits(brd *b, unsigned k)   /* low bit first */
     return v;
 }
 
-size_t caplzh_decode(caplzh *w, const unsigned char *src, size_t n, unsigned char *out, size_t cap, size_t *used, int strict)
+/* (out NULL: the sizes only, nothing written; arc-recmem, 12-23) */
+static size_t decode_brd(caplzh *w, brd *bp, unsigned char *out, size_t cap, size_t *used, int strict)
 {
     start_huff(w);
-    brd b = { src, n, 0, 0 };
+    brd b = *bp;
+    const size_t n = b.n;
     size_t o = 0;
     for (;;) {
         unsigned c = (unsigned)w->son[R];
         while (c < T) c = (unsigned)w->son[c + getbit(&b)];
         c -= T;
         update(w, c);
-        if (b.over) return SIZE_MAX;
+        if (b.over || b.bad) return SIZE_MAX;
         if (c < 256) {
             if (o >= cap) return SIZE_MAX;
-            out[o++] = (unsigned char)c;
+            if (out) out[o] = (unsigned char)c;
+            o++;
             continue;
         }
         /* the upper bits' code: 8 bits looked at, its length taken */
@@ -161,19 +181,37 @@ size_t caplzh_decode(caplzh *w, const unsigned char *src, size_t n, unsigned cha
         b.pos = at + w->d_len[i];
         b.over = 0;
         const unsigned pos = (unsigned)w->d_code[i] << 6 | getbits(&b, 6);
-        if (b.over) return SIZE_MAX;
+        if (b.over || b.bad) return SIZE_MAX;
         if (pos == END_POS) break;
         const size_t len = c - 253, d = (size_t)pos + 1;
         if (d > o || len > cap - o) return SIZE_MAX;
-        for (size_t k = 0; k < len; k++, o++) out[o] = out[o - d];
+        if (!out) o += len;
+        else for (size_t k = 0; k < len; k++, o++) out[o] = out[o - d];
     }
     const size_t u = (size_t)((b.pos + 7) >> 3);
     if (strict) {
         if (u != n) return SIZE_MAX;
-        if (b.pos & 7) { if (src[u - 1] >> (b.pos & 7)) return SIZE_MAX; }
+        if (b.pos & 7) { if (byte_at(&b, u - 1) >> (b.pos & 7)) return SIZE_MAX; }
+        if (b.bad) return SIZE_MAX;
     }
     if (used) *used = u;
     return o;
+}
+
+size_t caplzh_decode(caplzh *w, const unsigned char *src, size_t n, unsigned char *out, size_t cap, size_t *used, int strict)
+{
+    brd b = { src, n, 0, 0, NULL, NULL, 0, 0, 0 };
+    return decode_brd(w, &b, out, cap, used, strict);
+}
+
+size_t caplzh_measure(caplzh *w, const vg_reader *c, size_t cap, size_t *used, int strict)
+{
+    if (c->size > SIZE_MAX / 16) return SIZE_MAX;
+    brd b = { NULL, (size_t)c->size, 0, 0, c, malloc(RDWIN), 0, 0, 0 };
+    if (!b.win) return SIZE_MAX;
+    const size_t r = decode_brd(w, &b, NULL, cap, used, strict);
+    free(b.win);
+    return r;
 }
 
 /* ---- encode ------------------------------------------------------------------------------------------------------ */
@@ -360,7 +398,7 @@ int caplzh_exceptions(caplzh *w, const unsigned char *src, size_t n, const unsig
     int rc = -1;
     if (!ilen || !ipos) goto done;
     start_huff(w);
-    brd b = { src, n, 0, 0 };
+    brd b = { src, n, 0, 0, NULL, NULL, 0, 0, 0 };
     for (;;) {
         unsigned c = (unsigned)w->son[R];
         while (c < T) c = (unsigned)w->son[c + getbit(&b)];

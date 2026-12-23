@@ -30,6 +30,8 @@
 #ifndef VG_RE2LZ_H
 #define VG_RE2LZ_H
 
+#include "vgplugin.h"
+
 #include <stddef.h>
 #include <stdint.h>
 
@@ -48,6 +50,11 @@ size_t re2lz_decode(const unsigned char *src, size_t n, unsigned char *out, size
 /* Whether src[0, n) is exactly one stream: it decodes (to at most cap bytes, one or more) and its end block's last bit is
  * in its last byte. 1 or 0 (also 0 when the room cannot be had). A format with no magic checks its streams with it. */
 int re2lz_whole(const unsigned char *src, size_t n, size_t cap);
+
+/* (arc-recmem, 12-23) re2lz_decode's answer for the stream at [at, at + n) of c, read through a 64 KiB window and with
+ * nothing written (the decoded size in *dn, the bytes used as the return, SIZE_MAX as there): what a recognise asks,
+ * in memory independent of the stream's size. */
+size_t re2lz_measure(const vg_reader *c, uint64_t at, uint64_t n, size_t cap, size_t *dn);
 
 /* The record of the stream src[0, n) (the bytes re2lz_decode used) whose decoded bytes are dec[0, dn): malloc'd into
  * *rec, *nrec. 0; -1 when src does not decode to dec; -2 out of memory. */

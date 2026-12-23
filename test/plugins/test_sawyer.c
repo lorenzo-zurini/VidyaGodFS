@@ -91,7 +91,53 @@ int main(int argc, char **argv)
         CHECK(!P->recognise(&ro));
         a.p[4 + e] = (unsigned char)"REVCAR  "[e];
         CHECK(P->recognise(&ro));
+        /* (arc-recmem, 12-23) recognise measures the chunk count-only: on damaged chunks (the head and name kept) it
+         * answers as the listing, which decodes them (a repeat before the start, a 0xFF at the end, a run past the
+         * chunk, a size past 64 MiB) */
+        if (e == 1 || e == 2) {
+            int agree = 0, still = 0;
+            for (int r = 0; r < 300; ++r) {
+                ptest_buf x = { 0 };
+                wbytes(&x, a.p, a.n);
+                const int hits = 1 + (int)(rnd() % 3);
+                for (int k = 0; k < hits; ++k) x.p[21 + rnd() % (x.n - 21)] ^= (unsigned char)(1 + rnd() % 255);
+                if (r % 5 == 0) x.p[x.n - 1 - rnd() % 4] = 0xFF;
+                ptest_mem mx;
+                vg_reader rx = ptest_reader(&mx, x.p, x.n);
+                listing lx;
+                char ex[256];
+                const int rec = P->recognise(&rx), lst = do_list(x.p, x.n, &lx, ex) == VG_OK;
+                free_listing(&lx);
+                agree += rec == lst; still += rec;
+                CHECK(rec == lst);
+                free(x.p);
+            }
+            fprintf(stderr, "  sawyer: recognise agrees with the listing on %d of 300 damaged chunks (coding %u, %d taken)\n", agree, e, still);
+        }
         free(a.p);
+    }
+    /* (arc-recmem, 12-23) objects whose repeat-coded chunk reaches before its start: refused by recognise as by the
+     * listing; and the same chunk reaching back no further than it has made: taken */
+    {
+        static const unsigned char rle[3][4] = {
+            { 0x00, 0x00, 0, 0 },          /* (RLE: 1 byte as it is: the repeat code 00, 1 byte from 32 back, at the start) */
+            { 0x02, 0xFF, 0x41, 0x00 },    /* (3 bytes: a literal A, then 1 byte from 32 back, 1 byte made) */
+            { 0x02, 0xFF, 0x41, 0xF8 },    /* (a literal A, then 1 byte from 1 back: AA) */
+        };
+        for (int k = 0; k < 3; ++k) {
+            ptest_buf a = { 0 };
+            w32(&a, 0x0C58B180); wbytes(&a, "REVCAR  ", 8); w32(&a, 0x1234);
+            const unsigned cl = k == 0 ? 2 : 4;
+            w8(&a, 2); w32(&a, cl); wbytes(&a, rle[k], cl);
+            ptest_mem ma;
+            vg_reader ra = ptest_reader(&ma, a.p, a.n);
+            listing l;
+            char err[256];
+            const int rec = P->recognise(&ra), lst = do_list(a.p, a.n, &l, err) == VG_OK;
+            CHECK(rec == lst && rec == (k == 2));
+            free_listing(&l);
+            free(a.p);
+        }
     }
     /* (arc-recognise) a "scenario" of 5 empty stored chunks and a sum of 0 (29 zero bytes: HeXen's REJECT lump); with
      * one byte in each chunk and its sum it is one */

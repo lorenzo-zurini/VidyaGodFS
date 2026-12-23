@@ -126,7 +126,15 @@ static uint64_t adt_size(const vg_reader *c)
     return r;
 }
 
-static int adt_recognise(const vg_reader *c) { return adt_size(c) != UINT64_MAX; }
+/* (arc-recmem, 12-23) adt_size's answer measured through a window (re2lz_measure): neither the file nor its decoded bytes
+ * held whole */
+static int adt_recognise(const vg_reader *c)
+{
+    if (c->size < 8 || c->size > DEC_MAX) return 0;
+    const size_t n = (size_t)c->size, cap = n < (DEC_MAX - 4096) / RATIO ? n * RATIO + 4096 : DEC_MAX;
+    size_t dn = 0;
+    return re2lz_measure(c, 0, n, cap, &dn) == n && dn;
+}
 
 static int adt_list(const vg_reader *c, vg_member_fn fn, void *user, char *err, size_t errlen)
 {
@@ -199,11 +207,11 @@ static int bin_recognise(const vg_reader *c)
     slot *s;
     uint64_t tn;
     long m = bin_walk(c, &s, &tn);
-    int ok = m >= 2 && s[0].n <= DEC_MAX;
-    unsigned char *p = ok ? malloc((size_t)s[0].n) : NULL;
-    ok = ok && p && sr_rd(c, s[0].at, p, (size_t)s[0].n) == VG_OK
-         && re2lz_whole(p, (size_t)s[0].n, s[0].n < (DEC_MAX - 4096) / RATIO ? (size_t)s[0].n * RATIO + 4096 : DEC_MAX);
-    free(p);
+    /* (arc-recmem, 12-23: re2lz_whole's answer measured through a window, the entry never read whole) */
+    size_t dn = 0;
+    int ok = m >= 2 && s[0].n <= DEC_MAX && s[0].n >= 8
+             && re2lz_measure(c, s[0].at, s[0].n, s[0].n < (DEC_MAX - 4096) / RATIO ? (size_t)s[0].n * RATIO + 4096 : DEC_MAX, &dn) == s[0].n
+             && dn > 0;
     free(s);
     return ok;
 }

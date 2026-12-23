@@ -238,6 +238,7 @@
  */
 #include "arcnames.h"
 #include "re2lz.h"
+#include "recwin.h"
 #include "vgplugin.h"
 
 #include <stdarg.h>
@@ -570,6 +571,34 @@ static int pfpk_walk(const vg_reader *c, ents *l)
     return ok;
 }
 
+/* (arc-recmem, 12-23) pfpk_walk's answer with the directory walked through a window (recwin.h): it read as much of the
+ * pack as could hold the directory (the whole pack, up to 64 MiB: 64 MiB in one read for Luxor's 70 MB pack) and kept
+ * every name. The same checks; the lowest place of a file with bytes is kept for the last. */
+static int pfpk_recognise(const vg_reader *c)
+{
+    unsigned char h[8];
+    if (c->size < 8 || c->read(c->ctx, 0, h, 8) != VG_OK || memcmp(h, "PFPK", 4) != 0) return 0;
+    const uint64_t n = le32(h + 4);
+    if (n > VG_MAX_MEMBERS || n > (c->size - 8) / 9) return 0;
+    const uint64_t dn = c->size - 8 < TABLE_MAX ? c->size - 8 : TABLE_MAX;
+    recwin w;
+    if (recwin_open(&w, c, RECWIN_DEFAULT)) return 0;
+    uint64_t p = 0, low = UINT64_MAX;
+    int ok = 1;
+    for (uint64_t i = 0; i < n && ok; ++i) {
+        const unsigned char *x;
+        if (dn - p < 1 || !(x = recwin_at(&w, 8 + p, 1))) { ok = 0; break; }
+        const size_t k = x[0];
+        if (dn - p - 1 < (uint64_t)k + 8 || !(x = recwin_at(&w, 8 + p + 1 + k, 8))) { ok = 0; break; }
+        const uint64_t at = le32(x), sz = le32(x + 4);
+        if (at > c->size || sz > c->size - at) { ok = 0; break; }
+        if (sz && at < low) low = at;
+        p += 9 + k;
+    }
+    recwin_close(&w);
+    return ok && (low == UINT64_MAX || low >= 8 + p);   /* (no file inside the directory) */
+}
+
 /* ---- TTDCAT ------------------------------------------------------------------------------------------------------- */
 
 static int ttdcat_walk(const vg_reader *c, ents *l)
@@ -662,8 +691,10 @@ LISTED(qtrcc, "QTRCC", "qtrcc", "a Qt .rcc of stored files (\"qres\" 1 to 3)", r
        "Qt compiled resources (.rcc, \"qres\" versions 1 to 3), stored files")
 LISTED(fuze, "FUZE", "fuze", "a Skyrim .fuz (\"FUZE\" 1, lip data, then the xWMA sound)", fuze_walk,
        "Skyrim .fuz voice file (\"FUZE\": its lip data and its xWMA sound)")
-LISTED(pfpk, "PFPK", "pfpk", "a MumboJumbo .pfp (\"PFPK\", paths, offsets and sizes)", pfpk_walk,
-       "MumboJumbo .pfp pack (\"PFPK\": Luxor 5th Passage), stored files")
+static int pfpk_list(const vg_reader *c, vg_member_fn fn, void *user, char *err, size_t errlen)
+{ return list_with(pfpk_walk, "pfpk", "a MumboJumbo .pfp (\"PFPK\", paths, offsets and sizes)", c, fn, user, err, errlen); }
+const vg_plugin vg_plugin_pfpk = { VG_PLUGIN_ABI, "PFPK", 1, "MumboJumbo .pfp pack (\"PFPK\": Luxor 5th Passage), stored files",
+                                   pfpk_recognise, pfpk_list, NULL, NULL, NULL, NULL, NULL, 0, NULL, NULL, NULL, NULL };
 LISTED(ttdcat, "TTDCAT", "ttdcat", "a Transport Tycoon SAMPLE.CAT (offsets and sizes, then named sounds to the end)", ttdcat_walk,
        "Transport Tycoon Deluxe SAMPLE.CAT (offset and size pairs; a name byte, a name, the sound)")
 LISTED(sdpa, "SDPA", "sdpa", "a Silent Hill 4 sound.pac (\"SDPA\", a table of 12-byte entries, the sounds back to back to the end)", sdpa_walk,
@@ -1080,10 +1111,11 @@ static int re2bin_recognise(const vg_reader *c)
     memset(&l, 0, sizeof l);
     int ok = re2bin_walk(c, &l);
     if (ok) {
+        /* (arc-recmem, 12-23: re2lz_whole's answer measured through a window, the entry never read whole) */
         const uint64_t n = l.e[0].n;
-        unsigned char *p = n <= TABLE_MAX ? grab(c, l.e[0].at, n) : NULL;
-        ok = p && re2lz_whole(p, (size_t)n, n < (TABLE_MAX - 4096) / 1100 ? (size_t)n * 1100 + 4096 : TABLE_MAX);
-        free(p);
+        size_t dn = 0;
+        ok = n >= 8 && n <= TABLE_MAX
+             && re2lz_measure(c, l.e[0].at, n, n < (TABLE_MAX - 4096) / 1100 ? (size_t)n * 1100 + 4096 : TABLE_MAX, &dn) == n && dn > 0;
     }
     ents_free(&l);
     return ok;

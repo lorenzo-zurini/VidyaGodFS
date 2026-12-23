@@ -31,6 +31,7 @@
  *   every script by its path ('\' and '/' separate folders).
  */
 #include "arcnames.h"
+#include "recwin.h"
 #include "vgplugin.h"
 
 #include <stdarg.h>
@@ -102,12 +103,40 @@ static unsigned char *za_dir_t(const vg_reader *c, uint64_t tn, uint32_t *n, uin
     return d;
 }
 
+/* (arc-recmem, 12-23) za_dir_t's answer with the directory read through a window (recwin.h), nothing kept: it read the
+ * directory whole, as long as the trailer's count says (148 bytes an entry: 9.25 MB of a RollerCoaster Tycoon 2 file) */
+static int za_walk(const vg_reader *c, uint64_t tn, uint32_t n)
+{
+    if (n == 0 || n > ZA_MAX || (uint64_t)n * ZA_ENTRY > c->size - tn) return 0;
+    const uint64_t dir = c->size - tn - (uint64_t)n * ZA_ENTRY;
+    recwin w;
+    if (recwin_open(&w, c, RECWIN_DEFAULT)) return 0;
+    int ok = 1, ones = 1;
+    const unsigned char *e;
+    for (uint32_t i = 0; i < n && ones; ++i) {
+        if (!(e = recwin_at(&w, dir + (uint64_t)i * ZA_ENTRY + 4, 4))) { ok = 0; break; }
+        ones = rd32(e) == 1;
+    }
+    uint64_t at = 0;
+    for (uint32_t i = 0; i < n && ok; ++i) {
+        if (!(e = recwin_at(&w, dir + (uint64_t)i * ZA_ENTRY, i + 1 < n ? ZA_ENTRY + 4 : 8))) { ok = 0; break; }
+        const uint64_t next = i + 1 < n ? rd32(e + ZA_ENTRY) : dir;
+        const uint64_t len = ones ? (next >= at ? next - at : UINT64_MAX) : rd32(e + 4);
+        if (rd32(e) != at || len > dir - at) { ok = 0; break; }
+        at += len;
+    }
+    recwin_close(&w);
+    return ok && at == dir;
+}
+
 static int za_recognise(const vg_reader *c)
 {
-    uint32_t n;
-    unsigned char *d = za_dir(c, &n, NULL, NULL, 0);
-    free(d);
-    return d != NULL;
+    unsigned char t[12];
+    if (c->size < 12 + ZA_ENTRY || rd(c, c->size - 12, t, 12) != VG_OK) return 0;
+    int ok = 0;
+    if (rd32(t + 4) == 1) ok = za_walk(c, 8, rd32(t + 8));
+    if (!ok && rd32(t) == 2) ok = za_walk(c, 12, rd32(t + 4));
+    return ok;
 }
 
 static int za_list(const vg_reader *c, vg_member_fn fn, void *user, char *err, size_t errlen)

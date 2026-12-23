@@ -25,7 +25,8 @@
  * take S > D and any size, but every stored chunk of the 2,341 real files has S = D and every one is padded so; without
  * the two rules a "chunk" of 16 decoded bytes stored in any number followed by zeros took 97 Breath of Fire IV .DAT
  * files and entries, Resident Evil 3 .SLD files and a GTA model, and a 16-byte stored chunk then zeros Battlefield
- * Vietnam's pathfinding maps. Nothing listed or decoded changes: the version stays.) Bounds: chunks of at most JB_CHUNK decoded bytes; at most SR_MAX_SEG bytes in all (the file is read
+ * Vietnam's pathfinding maps. Nothing listed or decoded changes: the version stays.) (arc-recmem, 12-23: recognise reads
+ * one chunk at a time, never the file whole.) Bounds: chunks of at most JB_CHUNK decoded bytes; at most SR_MAX_SEG bytes in all (the file is read
  * whole: Jade's .bin are at most a few MB).
  */
 #include "lzmodel.h"
@@ -222,7 +223,54 @@ done:
 
 /* (arc-recognise, 12-22) and the file with its BigFile size word a whole number of 2,048-byte sectors, as all 2,341 real
  * files are: a 16-byte "stored chunk" then zeros took Battlefield Vietnam's 4,104-byte pathfinding maps */
-static int jb_recognise(const vg_reader *c) { return (c->size + 4) % 2048 == 0 && total_of(c, 1) != UINT64_MAX; }
+/* (arc-recmem, 12-23) total_of(c, 1)'s answer without the file whole (it held the file, up to 64 MiB, and as much again
+ * for the ops): the chunks read one at a time, buffers of the largest chunk's decoded size (at most 512,000 bytes in the
+ * real files, JB_CHUNK by the bounds), the zeros after the 0 word read through a window. */
+static int jb_recognise(const vg_reader *c)
+{
+    if ((c->size + 4) % 2048 != 0 || c->size < 12 || c->size > SR_MAX_SEG) return 0;
+    const uint64_t n = c->size;
+    unsigned char hd[8], *s = NULL, *out = NULL, *ops = NULL, *z = NULL;
+    if (sr_rd(c, 0, hd, 8) != VG_OK || !le32(hd) || le32(hd) > JB_CHUNK || le32(hd + 4) > n - 8) return 0;   /* (the quick look) */
+    uint64_t pos = 0, chunks = 0;
+    size_t cap = 0;
+    int ok = 0;
+    for (;;) {
+        if (n - pos < 4 || sr_rd(c, pos, hd, 4) != VG_OK) goto done;
+        const uint32_t D = le32(hd);
+        if (D == 0) break;
+        if (n - pos < 8 || sr_rd(c, pos + 4, hd + 4, 4) != VG_OK) goto done;
+        const uint32_t S = le32(hd + 4);
+        if (D > JB_CHUNK || S > n - pos - 8) goto done;
+        if (S < D) {
+            if (D > cap) {
+                free(s); free(out); free(ops);
+                s = malloc(D); out = malloc(D); ops = malloc(D);
+                cap = D;
+                if (!s || !out || !ops) goto done;
+            }
+            size_t opn = 0, used = 0;
+            uint64_t made = 0;
+            char err[64];
+            if (sr_rd(c, pos + 8, s, S) != VG_OK || lzt_lzo1x_split(s, S, out, 0, D, ops, &opn, &made, &used, err, sizeof err) != 0
+                || made != D || used != S)
+                goto done;
+        } else if (S != D) goto done;   /* (a stored chunk is its D bytes; arc-recognise, 12-22) */
+        pos += 8 + (uint64_t)S;
+        chunks++;
+    }
+    if (!(z = malloc(1u << 16))) goto done;
+    for (uint64_t i = pos + 4; i < n;) {
+        const size_t k = n - i < (1u << 16) ? (size_t)(n - i) : (1u << 16);
+        if (sr_rd(c, i, z, k) != VG_OK) goto done;
+        for (size_t j = 0; j < k; ++j) if (z[j]) goto done;
+        i += k;
+    }
+    ok = chunks > 0;
+done:
+    free(s); free(out); free(ops); free(z);
+    return ok;
+}
 
 static int jb_list(const vg_reader *c, vg_member_fn fn, void *user, char *err, size_t errlen)
 {

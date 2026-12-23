@@ -80,6 +80,89 @@ static void case_made(int masked)
     free(a.p);
 }
 
+/* (arc-recmem, 12-23) recognise walks the directory in a window and decides itself while the files are in archive order;
+ * out of order it goes on to the full reading. Both ways, and the refusals the walk decides. */
+static int recog(const ptest_buf *a) { ptest_mem m; vg_reader r = ptest_reader(&m, a->p, a->n); return P->recognise(&r); }
+
+static void case_walk(void)
+{
+    const char *dirs[] = { "Level" };
+    cf f[] = {
+        { 0, "A.gf", D, 2001, 0x11223344u, 0 },
+        { 0, "B.gf", D + 50, 3002, 0x55667788u, 0 },
+        { 0, "B2.gf", D + 50, 3002, 0x55667788u, 1 },
+        { -1, "C.gf", D + 90, 1003, 0, 0 },
+    };
+    ptest_buf a = make_cnt(dirs, 1, f, 4, 1, 0x5A);
+    CHECK(recog(&a));
+    const size_t e0 = 11 + 4 + 5 + 1, esz[4] = { 8 + 4 + 16, 8 + 4 + 16, 8 + 5 + 16, 8 + 4 + 16 };
+    size_t at[4];
+    at[0] = e0;
+    for (int i = 1; i < 4; ++i) at[i] = at[i - 1] + esz[i - 1];
+    const size_t dend = at[3] + esz[3];
+    /* the directory's entries in another order (C first, then B2, A, B): the files out of archive order, still tiling */
+    {
+        ptest_buf b = { 0 };
+        wbytes(&b, a.p, e0);
+        const int order[4] = { 3, 2, 0, 1 };
+        for (int k = 0; k < 4; ++k) wbytes(&b, a.p + at[order[k]], esz[order[k]]);
+        wbytes(&b, a.p + dend, a.n - dend);
+        CHECK(b.n == a.n && recog(&b));
+        listing l;
+        char err[256];
+        CHECK(do_list(b.p, b.n, &l, err) == VG_OK && l.n == 5);   /* (four files and a folder) */
+        free_listing(&l);
+        /* and out of order with a gap: one data byte more for C (its size), so the pieces no longer tile */
+        p32(b.p + e0 + 8 + 4 + 12, 1004);
+        CHECK(!recog(&b));
+        free(b.p);
+    }
+    /* in order: a gap between A and B (B and B2 one byte later, C's size one less) */
+    {
+        ptest_buf b = { 0 };
+        wbytes(&b, a.p, a.n);
+        for (int i = 1; i <= 2; ++i) p32(b.p + at[i] + esz[i] - 8, (uint32_t)(dend + 2001 + 1));
+        p32(b.p + at[3] + esz[3] - 8, (uint32_t)(dend + 2001 + 3002 + 1));
+        p32(b.p + at[3] + esz[3] - 4, 1002);
+        CHECK(!recog(&b));
+        free(b.p);
+    }
+    /* in order: B overlapping A by a byte */
+    {
+        ptest_buf b = { 0 };
+        wbytes(&b, a.p, a.n);
+        for (int i = 1; i <= 2; ++i) p32(b.p + at[i] + esz[i] - 8, (uint32_t)(dend + 2000));
+        CHECK(!recog(&b));
+        free(b.p);
+    }
+    /* in order: B2 sharing B's bytes with another key */
+    {
+        ptest_buf b = { 0 };
+        wbytes(&b, a.p, a.n);
+        p32(b.p + at[2] + esz[2] - 16, 0x55667789u);
+        CHECK(!recog(&b));
+        free(b.p);
+    }
+    /* the first file not at the directory's end (a byte of the directory taken for data), and no files of any size */
+    {
+        ptest_buf b = { 0 };
+        wbytes(&b, a.p, a.n);
+        p32(b.p + at[0] + esz[0] - 8, (uint32_t)(dend - 1));
+        p32(b.p + at[0] + esz[0] - 4, 2002);
+        CHECK(!recog(&b));
+        free(b.p);
+    }
+    /* a count of 4 Mi files in a few KiB: refused, nothing allocated for them (test_recmem checks the heap) */
+    {
+        ptest_buf b = { 0 };
+        wbytes(&b, a.p, a.n);
+        p32(b.p + 4, 1u << 22);
+        CHECK(!recog(&b));
+        free(b.p);
+    }
+    free(a.p);
+}
+
 int main(int argc, char **argv)
 {
     P = vg_plugin_find("CPACNT", 1);
@@ -91,5 +174,6 @@ int main(int argc, char **argv)
     fprintf(stderr, "CPA cnt archives\n");
     case_made(1);
     case_made(0);
+    case_walk();
     return PTEST_DONE();
 }

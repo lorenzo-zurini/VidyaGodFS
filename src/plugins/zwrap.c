@@ -1565,6 +1565,13 @@ static int icodf_open(const vg_reader *c, icodf *z, int inflate_too)
 
 static int icodf_recognise(const vg_reader *c)
 {
+    /* (arc-recmem, 12-23) the first entry checked before icodf_open allocates for every entry the first word says (7 MB
+     * for a Skies of Arcadia file that was not one): icodf_open refuses a table whose first entry fails the same way */
+    unsigned char h[4 + 40];
+    if (c->size < 4 + 40 || c->read(c->ctx, 0, h, 4 + 40) != VG_OK) return 0;
+    const uint64_t n = rd32(h), table = 4 + 40 * n, at = rd32(h + 4 + 32), len = rd32(h + 4 + 36);
+    const unsigned char *nul = memchr(h + 4, 0, 32);
+    if (n == 0 || n > ICODF_MAX || table > c->size || !nul || nul == h + 4 || at < table || at > c->size || len > c->size - at) return 0;
     icodf z;
     int ok = icodf_open(c, &z, 0);
     free(z.e);

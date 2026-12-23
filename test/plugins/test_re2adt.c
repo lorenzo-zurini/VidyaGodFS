@@ -104,12 +104,33 @@ static void case_codec(void)
     int cut = 0;
     for (size_t c = 4; c < m; c += m / 40 + 1) if (re2lz_decode(s, c, big, 70000, &dn) == SIZE_MAX) ++cut;
     CHECK(cut >= 38);
+    {   /* (arc-recmem, 12-23) re2lz_measure through a window, at an offset and cut, answers as re2lz_decode does */
+        unsigned char *pad = malloc(m + 100);
+        memset(pad, 0xA5, 100);
+        memcpy(pad + 100, s, m);
+        ptest_mem mm;
+        vg_reader rr = ptest_reader(&mm, pad, m + 100);
+        size_t d1 = 0, d2 = 0;
+        CHECK(re2lz_measure(&rr, 100, m, 70000, &d1) == m && d1 == 60000);
+        for (size_t c = 4; c < m; c += m / 40 + 1)
+            CHECK(re2lz_measure(&rr, 100, c, 70000, &d1) == re2lz_decode(s, c, big, 70000, &d2));
+        CHECK(re2lz_measure(&rr, 100, m, 59999, &d1) == SIZE_MAX);
+        CHECK(re2lz_measure(&rr, 101, m, 70000, &d1) == SIZE_MAX);   /* (past the end) */
+        free(pad);
+    }
     CHECK(re2lz_decode(s, m, big, 59999, &dn) == SIZE_MAX);   /* (more than its room) */
     for (int i = 0; i < 300; ++i) {
         unsigned char *y = malloc(m);
         memcpy(y, s, m);
         y[4 + rnd() % (m - 4)] ^= (unsigned char)(1 + rnd() % 255);
         size_t u = re2lz_decode(y, m, big, 70000, &dn);
+        {   /* (arc-recmem, 12-23) and on damaged streams */
+            ptest_mem mm;
+            vg_reader rr = ptest_reader(&mm, y, m);
+            size_t d1 = 0;
+            const size_t u1 = re2lz_measure(&rr, 0, m, 70000, &d1);
+            CHECK(u1 == u && (u == SIZE_MAX || d1 == dn));
+        }
         if (u != SIZE_MAX) { unsigned char *r3 = NULL; size_t n3; if (re2lz_record(y, u, big, dn, &r3, &n3) == 0) { unsigned char *z = malloc(u + 8); CHECK(re2lz_encode(big, dn, r3, n3, z, u + 8) == u && !memcmp(z, y, u)); free(z); } free(r3); }
         free(y);
     }

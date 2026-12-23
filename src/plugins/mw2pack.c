@@ -30,6 +30,7 @@
  * matched (5,758), matches one byte shorter (2,093) and matches where the tree has a literal (2,265).
  */
 #include "lzsst.h"
+#include "recwin.h"
 #include "segrec.h"
 #include "vgplugin.h"
 
@@ -73,6 +74,35 @@ static int mw_decode(const unsigned char *src, size_t n, unsigned char *dst, siz
     if (i != n) return -1;
     if (ops_n) *ops_n = k;
     return 0;
+}
+
+/* (arc-recmem, 12-23) mw_decode's answer for the stream at [at, at + n) of c, read through a window and nothing written
+ * (the ring's bytes never decide it): 1 when it makes exactly dn bytes with exactly its n bytes, else 0 */
+static int mw_check(recwin *w, uint64_t at, size_t n, size_t dn)
+{
+    unsigned fl = 0;
+    size_t i = 0, o = 0;
+    const unsigned char *x;
+    while (o < dn) {
+        fl >>= 1;
+        if (!(fl & 0x100)) {
+            if (i >= n || !(x = recwin_at(w, at + i, 1))) return 0;
+            fl = x[0] | 0xFF00u;
+            i++;
+        }
+        if (fl & 1) {
+            if (i >= n) return 0;
+            i++;
+            o++;
+        } else {
+            if (i + 2 > n || !(x = recwin_at(w, at + i, 2))) return 0;
+            const unsigned l = (x[1] >> 4) + 3;
+            i += 2;
+            if (l > dn - o) return 0;
+            o += l;
+        }
+    }
+    return i == n;
 }
 
 /* the stream from the ops and the decoded bytes: exactly n bytes, every op and decoded byte used; 0 or -1 */
@@ -251,7 +281,13 @@ static int mwp_open(const vg_reader *c, mwp *z, int check)
         z->e[i] = (mwent){ at + 4, next - at - 4, le32(sz) };
         if (z->e[i].dn == 0 || z->e[i].dn > SR_MAX_SEG || z->e[i].n > SR_MAX_SEG) goto bad;
     }
-    if (check) {   /* (recognise and list: every stream makes its size and ends at its entry's end) */
+    if (check == 2) {   /* (recognise, arc-recmem 12-23: as below, through a window, nothing held whole) */
+        recwin w;
+        if (recwin_open(&w, c, RECWIN_DEFAULT)) goto bad;
+        for (size_t i = 0; i < z->ne; ++i)
+            if (!mw_check(&w, z->e[i].at, (size_t)z->e[i].n, (size_t)z->e[i].dn)) { recwin_close(&w); goto bad; }
+        recwin_close(&w);
+    } else if (check) {   /* (recognise and list: every stream makes its size and ends at its entry's end) */
         for (size_t i = 0; i < z->ne; ++i) {
             unsigned char *s = malloc((size_t)z->e[i].n), *d = malloc((size_t)z->e[i].dn);
             int ok = s && d && c->read(c->ctx, z->e[i].at, s, (size_t)z->e[i].n) == VG_OK &&
@@ -268,7 +304,7 @@ bad:
     return 0;
 }
 
-static int mwp_recognise(const vg_reader *c) { mwp z; int ok = mwp_open(c, &z, 1); mwp_free(&z); return ok; }
+static int mwp_recognise(const vg_reader *c) { mwp z; int ok = mwp_open(c, &z, 2); mwp_free(&z); return ok; }
 
 static int mwp_list(const vg_reader *c, vg_member_fn fn, void *user, char *err, size_t errlen)
 {

@@ -39,6 +39,7 @@
  * at most 64 MiB.
  */
 #include "arcnames.h"
+#include "recwin.h"
 #include "vgplugin.h"
 
 #include <stdarg.h>
@@ -212,7 +213,30 @@ static int il2cppres_walk(const vg_reader *c, ents *l)
     return ok && pos == hs && data == c->size;
 }
 
-static int il2cppres_recognise(const vg_reader *c) { return recognise_with(il2cppres_walk, c); }
+/* (arc-recmem, 12-23) il2cppres_walk's answer with the header walked through a window (recwin.h): it read the header
+ * whole, as long as its first word says (9 MB of a file that was not one), and copied every name */
+static int il2cppres_recognise(const vg_reader *c)
+{
+    unsigned char h[8];
+    if (c->size < 8 + 8 + 1 || c->read(c->ctx, 0, h, 8) != VG_OK) return 0;
+    const uint64_t hs = le32(h), n = le32(h + 4);
+    if (hs < 4 + 8 + 1 || hs > c->size - 4 || n < 1 || n > IL2CPPRES_MAX || hs > TABLE_MAX) return 0;
+    recwin w;
+    if (recwin_open(&w, c, RECWIN_DEFAULT)) return 0;
+    uint64_t pos = 4, data = 4 + hs;
+    int ok = 1;
+    for (uint64_t i = 0; i < n && ok; ++i) {
+        const unsigned char *x;
+        if (hs - pos < 8 || !(x = recwin_at(&w, 4 + pos, 8))) { ok = 0; break; }   /* (the header's byte pos is the file's 4 + pos) */
+        const uint64_t sz = le32(x), nl = le32(x + 4);
+        pos += 8;
+        if (nl < 1 || nl > IL2CPPRES_NAME || nl > hs - pos || sz > c->size - data) { ok = 0; break; }
+        pos += nl;
+        data += sz;
+    }
+    recwin_close(&w);
+    return ok && pos == hs && data == c->size;
+}
 static int il2cppres_list(const vg_reader *c, vg_member_fn fn, void *user, char *err, size_t errlen)
 {
     return list_flags(il2cppres_walk, VGARC_FLAT, "il2cppres", "an IL2CPP .dll-resources.dat (a header of sizes and names, the resources back to back to the end)", c, fn, user, err, errlen);

@@ -20,8 +20,9 @@ static ptest_buf make_sdt(const clip *c, int n, int bad)
 {
     ptest_buf b = { 0 };
     w32(&b, (uint32_t)n);
-    uint32_t at = 4 + 4 * (uint32_t)n;
+    uint32_t at = 4 + 4 * (uint32_t)n + (bad == 4 ? 4 : 0);   /* (4: four bytes between the table and the first clip) */
     for (int i = 0; i < n; ++i) { w32(&b, at + (bad == 1 && i == 0 ? 4 : 0)); at += 40 + (uint32_t)c[i].n; }
+    if (bad == 4) w32(&b, 0);
     for (int i = 0; i < n; ++i) {
         w32(&b, bad == 3 && i == 1 ? 44 : 40);
         w32(&b, (uint32_t)c[i].n + (bad == 2 && i == 1));
@@ -59,9 +60,12 @@ int main(int argc, char **argv)
         CHECK(!P->recognise(&rr));
         free(x.p);
     }
-    for (int bad = 1; bad <= 3; ++bad) {
+    for (int bad = 1; bad <= 4; ++bad) {
         ptest_buf x = make_sdt(c, 5, bad);
-        CHECK(do_list(x.p, x.n, NULL, &l, err) == VG_ERR && strstr(err, bad == 1 ? "right after the table" : "exactly"));
+        CHECK(do_list(x.p, x.n, NULL, &l, err) == VG_ERR && strstr(err, bad == 1 || bad == 4 ? "right after the table" : "exactly"));
+        ptest_mem m;
+        vg_reader rr = ptest_reader(&m, x.p, x.n);
+        CHECK(!P->recognise(&rr));   /* (arc-recmem: recognise refuses them too, 4 with every clip in place) */
         free_listing(&l); free(x.p);
     }
     return PTEST_DONE();
