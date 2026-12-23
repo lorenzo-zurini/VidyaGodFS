@@ -506,6 +506,9 @@ extern const vg_plugin vg_plugin_bnupatch;
 extern const vg_plugin vg_plugin_mpq2;
 extern const vg_plugin vg_plugin_macbin;
 /* (end arc-mpq) */
+/* arc-stuffit */
+extern const vg_plugin vg_plugin_stuffit;
+/* (end arc-stuffit) */
 /* (end archives-1221) */
 const vg_plugin *const vg_plugins[] = {
     &vg_plugin_acbao,
@@ -804,6 +807,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_sovl,
     &vg_plugin_squashfs,
     &vg_plugin_starkit,
+    &vg_plugin_stuffit,   /* arc-stuffit */
     &vg_plugin_szdd,
     &vg_plugin_t17dir,
     &vg_plugin_t3csc,
