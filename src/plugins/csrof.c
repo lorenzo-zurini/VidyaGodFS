@@ -27,6 +27,7 @@
  * files or nodes overlapping.
  */
 #include "deflate.h"
+#include "recwin.h"
 #include "segrec.h"
 #include "vgplugin.h"
 #include "zfamily.h"
@@ -286,10 +287,61 @@ out:
     return rc;
 }
 
+/* (arc-recmem, 12-23) node's answer with the node's entries and names read through a window (recwin.h), no paths made:
+ * node reads its names table whole, as long as the node's L says (118 MB of a 200 MiB file that was not one), and makes
+ * every path. The same checks, in the same order; files kept without their paths for read_rof's overlap test. */
+static int rnode(recwin *w, rof *R, uint64_t at, int depth)
+{
+    const vg_reader *c = w->r;
+    const unsigned char *x;
+    if (depth > MAXDEPTH || R->np >= MAXNODES + R->nf || !(x = recwin_at(w, at, 8))) return VG_ERR;
+    for (size_t i = 0; i < R->np; ++i) if (R->p[i].file < 0 && R->p[i].at == at) return VG_ERR;   /* (a node met twice) */
+    const uint32_t n = le32(x), L = le32(x + 4);
+    if ((n == 0 && depth == 0) || n > MAXN || L > c->size || 8 + 24ull * n + L > c->size - at) return VG_ERR;
+    const uint64_t tn = 24ull * n, names = at + 8 + tn;
+    if (piece(R, at, 8 + tn + L, -1) != VG_OK) return VG_ERR;
+    for (uint32_t i = 0; i < n; ++i) {
+        if (!(x = recwin_at(w, at + 8 + 24ull * i, 24))) return VG_ERR;
+        const uint64_t off = le32(x), us = le32(x + 4), cs = le32(x + 8);
+        const uint32_t kind = le32(x + 12), ln = le32(x + 16), no = le32(x + 20);
+        if (ln == 0 || no > L || ln > L - no) return VG_ERR;
+        for (uint64_t q = 0; q < ln;) {   /* (NUL-terminated within its length: its last byte 0, none before it) */
+            const size_t k = ln - q < RECWIN_DEFAULT ? (size_t)(ln - q) : RECWIN_DEFAULT;
+            if (!(x = recwin_at(w, names + no + q, k))) return VG_ERR;
+            for (size_t j = 0; j < k; ++j) if ((x[j] == 0) != (q + j == (uint64_t)ln - 1)) return VG_ERR;
+            q += k;
+        }
+        if (kind == 1) {
+            if (rnode(w, R, off, depth + 1) != VG_OK) return VG_ERR;
+        } else if (kind == 0 || kind == 2) {
+            if (off > c->size || cs > c->size - off || (kind == 0 && cs != us) || (kind == 2 && cs < 6)) return VG_ERR;
+            if (R->nf == R->capf) {
+                size_t cc = R->capf ? R->capf * 2 : 64;
+                rfile *q = realloc(R->f, cc * sizeof *q);
+                if (!q) return VG_ERR;
+                R->f = q; R->capf = cc;
+            }
+            R->f[R->nf] = (rfile){ NULL, off, us, cs, kind == 2 };
+            if (piece(R, off, cs, (int64_t)R->nf) != VG_OK) return VG_ERR;
+            R->nf++;
+        } else return VG_ERR;
+    }
+    return VG_OK;
+}
+
 static int rof_recognise(const vg_reader *c)
 {
     rof R;
-    int ok = read_rof(c, &R) == VG_OK;
+    recwin w;
+    memset(&R, 0, sizeof R);
+    if (c->size < 32 || recwin_open(&w, c, RECWIN_DEFAULT)) return 0;
+    int ok = rnode(&w, &R, 0, 0) == VG_OK && R.nf > 0;
+    recwin_close(&w);
+    if (ok) {
+        qsort(R.p, R.np, sizeof *R.p, by_at);
+        for (size_t i = 1; i < R.np; ++i)
+            if (R.p[i].at < R.p[i - 1].at + R.p[i - 1].n && R.p[i - 1].n) { ok = 0; break; }
+    }
     rof_free(&R);
     return ok;
 }

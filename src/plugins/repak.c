@@ -11,8 +11,8 @@
  * CLUT and image blocks ending exactly at the decoded size (8-byte records of SimCity 4, Splinter Cell and Myst passed
  * the walk; all 1,112 real .pak files are such TIMs, 596 of them 320 x 240 backgrounds whose block length counts only
  * the pixels, not the block's 12-byte head). What it lists and decodes is unchanged, so the version stays. (arc-recmem,
- * 12-23: recognise walks the stream through a 64 KiB window and keeps only the TIM's heads of the decoded bytes; the
- * same answer in fixed memory.)
+ * 12-23: recognise walks the stream through a 64 KiB window and keeps only the TIM's heads of the decoded bytes, and
+ * stops once they say the stream is no TIM or it has made more than the TIM's size; the same answer in fixed memory.)
  */
 #include "relzw.h"
 #include "segrec.h"
@@ -140,6 +140,26 @@ static uint64_t rw_tim_size(const rwalk *w, uint64_t n)
     return at;
 }
 
+/* what the walk's decoded size must come to once the kept heads say (rw_tim_size(made) == made holds exactly when made is
+ * this): 0 while the image block's head is not all made yet, UINT64_MAX when no size can do (not a TIM) */
+static uint64_t rw_expect(const rwalk *w, uint64_t made)
+{
+    const uint32_t fl = rd32le(w->head + 4);
+    if (rd32le(w->head) != 0x10 || !(fl <= 3 || fl == 8 || fl == 9)) return UINT64_MAX;
+    uint64_t at = 8;
+    for (int blk = (fl & 8) ? 0 : 1; blk < 2; ++blk) {
+        if (at != 8 && at != w->r2) return UINT64_MAX;
+        if (at != 8 && made < w->r2 + 12) return 0;
+        const unsigned char *d = at == 8 ? w->head + 8 : w->blk;
+        const uint64_t b = rd32le(d), bw = (uint64_t)d[8] | (uint64_t)d[9] << 8;
+        const uint64_t bh = (uint64_t)d[10] | (uint64_t)d[11] << 8;
+        const uint64_t step = b == 2 * bw * bh ? b + 12 : b;
+        if (step < 12 + 2 * bw * bh) return UINT64_MAX;
+        at += step;
+    }
+    return at;
+}
+
 static int repak_recognise(const vg_reader *c)
 {
     if (c->size < 3 || c->size > MAXIN) return 0;
@@ -181,6 +201,10 @@ static int repak_recognise(const vg_reader *c)
         made += L;
         last = code;
         prev = 1;
+        if (w->r2set) {   /* (the walk stops once the heads say no size can do, or it has made more than the TIM's) */
+            const uint64_t e = rw_expect(w, made);
+            if (e == UINT64_MAX || (e && made > e)) break;
+        }
     }
     ok = ok && !w->bad && end == c->size && made > 0 && made <= SR_MAX_SEG && rw_tim_size(w, made) == made;
     free(w);

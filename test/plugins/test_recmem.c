@@ -3,7 +3,8 @@
  * for every candidate file, so it must never allocate in proportion to the file's size before it has said yes, nor read
  * the file in one piece.
  *
- * Each plugin's recognise is run over large containers made on the fly (96 MiB, never held: the reader makes each byte
+ * Each plugin's recognise is run over large containers made on the fly (15, 60 and 200 MiB: under the 16 MiB, 64 MiB
+ * and 256 MiB caps the plugins keep; never held: the reader makes each byte
  * from its offset): zeros, 0xFF, noise, and shapes that pass the first checks of the formats that used to read whole
  * (X-COM sprites, a small first word, an RLE-ish run). Every call must keep its peak heap under HEAP_MAX and every read
  * it makes under READ_MAX; the heap is measured by tools/recmem_alloc.c (included here: an allocator that counts), the
@@ -23,7 +24,8 @@
 #endif
 
 
-#define BIG (96ull << 20)
+static const uint64_t SIZES[3] = { 15ull << 20, 60ull << 20, 200ull << 20 };
+static uint64_t BIG;
 #define HEAP_MAX (8u << 20)
 #define READ_MAX (4u << 20)
 
@@ -65,7 +67,9 @@ int main(void)
     for (const vg_plugin *const *p = vg_plugins; *p; ++p) {
         if (!(*p)->recognise) continue;
         ++nplug;
+        for (int z = 0; z < 3; ++z)
         for (int kind = 0; kind < 6; ++kind) {
+            BIG = SIZES[z];
             gen g = { kind, 0, 0 };
             vg_reader r = { &g, BIG, g_read };
 #if RECMEM_HEAP
@@ -75,12 +79,14 @@ int main(void)
             (void)(*p)->recognise(&r);
 #if RECMEM_HEAP
             const size_t heap = recmem_peak - base;
-            if (heap > HEAP_MAX) fprintf(stderr, "  %s %u, container %d: %zu bytes of heap\n", (*p)->name, (*p)->version, kind, heap);
+            if (heap > HEAP_MAX) fprintf(stderr, "  %s %u, container %d of %llu: %zu bytes of heap\n", (*p)->name, (*p)->version, kind, (unsigned long long)BIG, heap);
             CHECK(heap <= HEAP_MAX);
             CHECK(recmem_live == base);   /* (nothing kept) */
 #endif
-            if (g.maxread > READ_MAX) fprintf(stderr, "  %s %u, container %d: a read of %llu bytes\n", (*p)->name, (*p)->version, kind, (unsigned long long)g.maxread);
+            if (g.maxread > READ_MAX) fprintf(stderr, "  %s %u, container %d of %llu: a read of %llu bytes\n", (*p)->name, (*p)->version, kind, (unsigned long long)BIG, (unsigned long long)g.maxread);
             CHECK(g.maxread <= READ_MAX);
+            if (getenv("RECMEM_TOTALS") && g.total > (1u << 20))
+                fprintf(stderr, "  total %s %u, container %d of %llu: %llu bytes read\n", (*p)->name, (*p)->version, kind, (unsigned long long)BIG, (unsigned long long)g.total);
         }
     }
     CHECK(nplug > 300);

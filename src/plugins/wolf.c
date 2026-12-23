@@ -334,15 +334,29 @@ done:
     return rc;
 }
 
+/* (arc-recmem, 12-23) vswap_parse's answer without its tables of entries and names (up to 3.6 MB, as the first word's
+ * count says, before a chunk was checked): the header alone (at most 393 KB, the count being 16-bit) */
 static int vswap_recognise(const vg_reader *c)
 {
-    vgarc_entry *e;
-    size_t n;
-    char *nm;
-    if (vswap_parse(c, &e, &n, &nm, NULL, 0) != VG_OK) return 0;
-    free(e);
-    free(nm);
-    return 1;
+    unsigned char h[6];
+    if (c->size < 6 || rd(c, 0, h, 6) != VG_OK) return 0;
+    const uint32_t n = le16(h), spr = le16(h + 2), snd = le16(h + 4);
+    const uint64_t hl = 6 + 6ull * n;
+    if (!n || !spr || spr > snd || snd >= n || hl > c->size) return 0;
+    unsigned char *d = malloc((size_t)hl);
+    int ok = 0;
+    if (!d || rd(c, 0, d, (size_t)hl) != VG_OK) goto done;
+    uint64_t end = hl, last = 0;
+    for (uint32_t i = 0; i < n; ++i) {
+        const uint64_t o = le32(d + 6 + 4 * i), l = le16(d + 6 + 4ull * n + 2 * i);
+        if (o && (o < end || l > c->size - o || o > c->size)) goto done;
+        if (o && o + l > last) last = o + l;
+        if (o) end = o + l;
+    }
+    ok = last == c->size;
+done:
+    free(d);
+    return ok;
 }
 static int vswap_list(const vg_reader *c, vg_member_fn fn, void *user, char *err, size_t errlen)
 {
