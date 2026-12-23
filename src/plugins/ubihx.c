@@ -14,9 +14,11 @@
  * MEMBERS: every object of data, named "<class>/<id1 8 hex digits>-<id2 8 hex digits>" (the class's objects in one
  * folder), at its data; a wave object (CPCWaveFileIdObj) whose RIFF lies whole inside it is listed as that RIFF, named
  * "<class>/<ids>.wav" (its few bytes of object header before the RIFF, and any after it, are no member's). Recognised: the index found where the first word points, every entry read, the index ending
- * at the file's end and every object inside [4, the index).
+ * at the file's end and every object inside [4, the index). (arc-recmem, 12-23: recognise walks the index through a
+ * 64 KiB window, never reading it whole.)
  */
 #include "arcnames.h"
+#include "recwin.h"
 #include "vgplugin.h"
 
 #include <stdarg.h>
@@ -88,15 +90,45 @@ bad:
     return -1;
 }
 
+/* (arc-recmem, 12-23) read_index's answer with the index walked through a window (recwin.h), not read whole: a first
+ * word pointing near the start had it read almost the whole file (75 MB for one Tribes 2 file) before the "INDX" test */
 static int ubihx_recognise(const vg_reader *c)
 {
-    unsigned char *x;
-    hobj *o;
-    size_t n;
-    const char *why;
-    if (read_index(c, &x, &o, &n, &why)) return 0;
-    free(x); free(o);
-    return 1;
+    unsigned char h[4];
+    if (c->size < 16 || c->read(c->ctx, 0, h, 4) != VG_OK) return 0;
+    const uint64_t io = rd32(h);
+    if (io < 4 || io > c->size - 12 || c->size - io > INDEX_MAX) return 0;
+    const uint64_t n = c->size - io;
+    recwin w;
+    if (recwin_open(&w, c, RECWIN_DEFAULT)) return 0;
+    int ok = 0;
+    const unsigned char *x = recwin_at(&w, io, 12);
+    if (!x) goto done;
+    const uint32_t ver = rd32(x + 4), cnt = rd32(x + 8);
+    if (memcmp(x, "INDX", 4) || (ver != 1 && ver != 2) || cnt > VG_MAX_MEMBERS || cnt > n / 40) goto done;
+    uint64_t p = 12;
+    for (uint32_t i = 0; i < cnt; ++i) {
+        if (n - p < 4 || !(x = recwin_at(&w, io + p, 4))) goto done;
+        const uint32_t L = rd32(x);
+        if (L == 0 || L > CLASS_MAX || n - p - 4 < (uint64_t)L + 28 || !(x = recwin_at(&w, io + p, 4 + L + 24))) goto done;
+        for (uint32_t k = 0; k < L; ++k) if (x[4 + k] < 0x21 || x[4 + k] > 0x7E || x[4 + k] == '/' || x[4 + k] == '\\') goto done;
+        x += 4 + L;
+        const uint64_t at = rd32(x + 8), len = rd32(x + 12);
+        const uint32_t zero = rd32(x + 16), links = rd32(x + 20);
+        p += 4 + L + 24;
+        if (zero != 0 || links > (n - p) / 8) goto done;
+        p += 8 * (uint64_t)links;
+        if (n - p < 4 || !(x = recwin_at(&w, io + p, 4))) goto done;
+        const uint32_t langs = rd32(x);
+        p += 4;
+        if (langs > (n - p) / 16) goto done;
+        p += 16 * (uint64_t)langs;
+        if (len && (at < 4 || at > io || len > io - at)) goto done;
+    }
+    ok = p == n;
+done:
+    recwin_close(&w);
+    return ok;
 }
 
 static int ubihx_list(const vg_reader *c, vg_member_fn fn, void *user, char *err, size_t errlen)

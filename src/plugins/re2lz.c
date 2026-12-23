@@ -14,13 +14,28 @@
 
 /* ---- bits ------------------------------------------------------------------------------------------------------------ */
 
-typedef struct brd { const unsigned char *p; size_t n, i; unsigned cur, left; int bad; } brd;
+/* (arc-recmem, 12-23: r set) the stream read through a window of RDWIN bytes at r's at0 + base, not from p */
+#define RDWIN (64u << 10)
+typedef struct brd {
+    const unsigned char *p; size_t n, i; unsigned cur, left; int bad;
+    const vg_reader *r; uint64_t at0; size_t base, wn; unsigned char *win;
+} brd;
+
+static int refill(brd *b)
+{
+    b->base = b->i;
+    b->wn = b->n - b->i < RDWIN ? b->n - b->i : RDWIN;
+    return b->r->read(b->r->ctx, b->at0 + b->base, b->win, b->wn);
+}
 
 static unsigned rbit(brd *b)
 {
     if (!b->left) {
         if (b->i >= b->n) { b->bad = 1; return 0; }
-        b->cur = b->p[b->i++];
+        if (b->r) {
+            if (b->i - b->base >= b->wn && refill(b) != VG_OK) { b->bad = 1; b->wn = 0; return 0; }
+            b->cur = b->win[b->i++ - b->base];
+        } else b->cur = b->p[b->i++];
         b->left = 8;
     }
     b->left--;
@@ -162,10 +177,10 @@ typedef struct dec_cb {
     void *u;
 } dec_cb;
 
-static size_t decode_cb(const unsigned char *src, size_t n, unsigned char *out, size_t cap, size_t *dn, const dec_cb *cb, size_t *endbit)
+/* (out NULL: the sizes only, nothing written; arc-recmem, 12-23) */
+static size_t decode_brd(brd *bp, unsigned char *out, size_t cap, size_t *dn, const dec_cb *cb, size_t *endbit)
 {
-    if (n < 4) return SIZE_MAX;
-    brd b = { src, n, 4, 0, 0, 0 };
+    brd b = *bp;
     tables *t = malloc(sizeof *t);
     if (!t) return SIZE_MAX;
     size_t o = 0, rc = SIZE_MAX;
@@ -183,7 +198,8 @@ static size_t decode_cb(const unsigned char *src, size_t n, unsigned char *out, 
             if (s < 256) {
                 if (o >= cap) goto done;
                 if (cb && cb->item && cb->item(cb->u, o, 0, 0)) goto done;
-                out[o++] = (unsigned char)s;
+                if (out) out[o] = (unsigned char)s;
+                o++;
                 continue;
             }
             unsigned L = (unsigned)s - 253;
@@ -193,7 +209,8 @@ static size_t decode_cb(const unsigned char *src, size_t n, unsigned char *out, 
             size_t D = (size_t)v + 1;
             if (b.bad || D > o || D > RE2LZ_WINDOW || L > cap - o) goto done;   /* (the game's window holds zeros before the start: no stream of its reaches there) */
             if (cb && cb->item && cb->item(cb->u, o, L, (unsigned)D)) goto done;
-            for (unsigned j = 0; j < L; ++j, ++o) out[o] = out[o - D];
+            if (!out) o += L;
+            else for (unsigned j = 0; j < L; ++j, ++o) out[o] = out[o - D];
         }
     }
     *dn = o;
@@ -202,6 +219,24 @@ static size_t decode_cb(const unsigned char *src, size_t n, unsigned char *out, 
 done:
     free(t);
     return rc;
+}
+
+static size_t decode_cb(const unsigned char *src, size_t n, unsigned char *out, size_t cap, size_t *dn, const dec_cb *cb, size_t *endbit)
+{
+    if (n < 4) return SIZE_MAX;
+    brd b = { src, n, 4, 0, 0, 0, NULL, 0, 0, 0, NULL };
+    return decode_brd(&b, out, cap, dn, cb, endbit);
+}
+
+size_t re2lz_measure(const vg_reader *c, uint64_t at, uint64_t n, size_t cap, size_t *dn)
+{
+    if (n < 4 || n > SIZE_MAX / 2 || at > c->size || n > c->size - at) return SIZE_MAX;
+    brd b = { NULL, (size_t)n, 4, 0, 0, 0, c, at, 0, 0, malloc(RDWIN) };
+    if (!b.win) return SIZE_MAX;
+    b.base = 4;   /* (the window is filled at the first bit: from byte 4, the 4 skipped bytes never read) */
+    const size_t r = decode_brd(&b, NULL, cap, dn, NULL, NULL);
+    free(b.win);
+    return r;
 }
 
 size_t re2lz_decode(const unsigned char *src, size_t n, unsigned char *out, size_t cap, size_t *dn)
@@ -429,7 +464,7 @@ size_t re2lz_encode(const unsigned char *dec, size_t dn, const unsigned char *re
         uint64_t cnt, hb;
         vget(rec, nrec, &ri, &cnt);
         vget(rec, nrec, &ri, &hb);
-        brd hr = { rec + ri, (size_t)((hb + 7) / 8), 0, 0, 0, 0 };
+        brd hr = { rec + ri, (size_t)((hb + 7) / 8), 0, 0, 0, 0, NULL, 0, 0, 0, NULL };
         if (read_tables(&hr, t) || rpos(&hr) != hb) goto done;
         wbits(&w, (unsigned)(cnt & 255), 8);
         wbits(&w, (unsigned)(cnt >> 8), 8);

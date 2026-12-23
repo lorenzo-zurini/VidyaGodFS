@@ -1,0 +1,88 @@
+/* test_recmem.c (arc-recmem, 12-23): every plugin's recognise decides in bounded memory and bounded reads. A heap profile
+ * of a package build found XCOMPCK's recognise reading a 121 MB file into one allocation to decide; recognise is called
+ * for every candidate file, so it must never allocate in proportion to the file's size before it has said yes, nor read
+ * the file in one piece.
+ *
+ * Each plugin's recognise is run over large containers made on the fly (96 MiB, never held: the reader makes each byte
+ * from its offset): zeros, 0xFF, noise, and shapes that pass the first checks of the formats that used to read whole
+ * (X-COM sprites, a small first word, an RLE-ish run). Every call must keep its peak heap under HEAP_MAX and every read
+ * it makes under READ_MAX; the heap is measured by tools/recmem_alloc.c (included here: an allocator that counts), the
+ * reads by the reader. Under a sanitizer build (its own allocator) the heap is not measured, the reads still are. */
+#include "ptest.h"
+
+#if defined(__SANITIZE_ADDRESS__)
+#define RECMEM_HEAP 0
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer)
+#define RECMEM_HEAP 0
+#endif
+#endif
+#ifndef RECMEM_HEAP
+#define RECMEM_HEAP 1
+#include "../../tools/recmem_alloc.c"
+#endif
+
+
+#define BIG (96ull << 20)
+#define HEAP_MAX (8u << 20)
+#define READ_MAX (4u << 20)
+
+typedef struct gen { int kind; uint64_t maxread, total; } gen;
+
+static unsigned char byte_of(int kind, uint64_t at)
+{
+    switch (kind) {
+    case 0: return 0;
+    case 1: return 0xFF;
+    case 2: { uint64_t x = at * 0x9E3779B97F4A7C15ull; x ^= x >> 29; x *= 0xBF58476D1CE4E5B9ull; return (unsigned char)(x >> 56); }
+    case 3: { /* X-COM sprites back to back: 0x10 rows, 1,040 pixel bytes (0x01), 0xFF: a sprite each 1,042 bytes */
+        const uint64_t k = at % 1042;
+        return k == 0 ? 0x10 : k == 1041 ? 0xFF : 0x01;
+    }
+    case 4: /* a small first word (4: an index or header "at 4"), then a counted run */
+        if (at < 4) return (unsigned char)(at == 0 ? 4 : 0);
+        return (unsigned char)(at & 0x7F);
+    default: /* the first word near the end: a header or index the file says is huge */
+        if (at < 8) return (unsigned char)((at < 4 ? (BIG - 16) >> (8 * at) : 0x10ull >> (8 * (at - 4))) & 0xFF);
+        return 0x20;
+    }
+}
+
+static int g_read(void *ctx, uint64_t at, void *buf, size_t n)
+{
+    gen *g = ctx;
+    if (n > g->maxread) g->maxread = n;
+    g->total += n;
+    unsigned char *o = buf;
+    if (g->kind <= 1) { memset(o, byte_of(g->kind, 0), n); return VG_OK; }
+    for (size_t i = 0; i < n; ++i) o[i] = byte_of(g->kind, at + i);
+    return VG_OK;
+}
+
+int main(void)
+{
+    int nplug = 0;
+    for (const vg_plugin *const *p = vg_plugins; *p; ++p) {
+        if (!(*p)->recognise) continue;
+        ++nplug;
+        for (int kind = 0; kind < 6; ++kind) {
+            gen g = { kind, 0, 0 };
+            vg_reader r = { &g, BIG, g_read };
+#if RECMEM_HEAP
+            const size_t base = recmem_live;
+            recmem_peak = recmem_live;
+#endif
+            (void)(*p)->recognise(&r);
+#if RECMEM_HEAP
+            const size_t heap = recmem_peak - base;
+            if (heap > HEAP_MAX) fprintf(stderr, "  %s %u, container %d: %zu bytes of heap\n", (*p)->name, (*p)->version, kind, heap);
+            CHECK(heap <= HEAP_MAX);
+            CHECK(recmem_live == base);   /* (nothing kept) */
+#endif
+            if (g.maxread > READ_MAX) fprintf(stderr, "  %s %u, container %d: a read of %llu bytes\n", (*p)->name, (*p)->version, kind, (unsigned long long)g.maxread);
+            CHECK(g.maxread <= READ_MAX);
+        }
+    }
+    CHECK(nplug > 300);
+    return PTEST_DONE();
+}

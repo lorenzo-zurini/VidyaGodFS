@@ -23,6 +23,7 @@
 
 #define WHO "nwn2tex"
 #define WATR_SCAN_MAX (16u << 20)
+#define WATR_WIN (64u << 10)
 
 static void seterr(char *err, size_t errlen, const char *fmt, ...)
 {
@@ -71,14 +72,21 @@ static int trrn(const vg_reader *c, tex *t)
 static int watr(const vg_reader *c, tex *t)
 {
     if (c->size < 136 || c->size > WATR_SCAN_MAX) return 0;
-    unsigned char *d = malloc((size_t)c->size);
-    if (!d || rd(c, 0, d, (size_t)c->size) != VG_OK) { free(d); return 0; }
+    /* (arc-recmem, 12-23) the packet scanned through a window of WATR_WIN places (each place's 4 bytes before and 8
+     * from it), not read whole: the same places looked at, in memory independent of the packet's size */
+    unsigned char *d = malloc(WATR_WIN + 12);
+    if (!d) return 0;
     int found = 0;
     uint64_t at = 0, n = 0;
-    for (size_t p = 4; p + 128 + 4 <= c->size; ++p) {
-        if (memcmp(d + p, "DDS ", 4) != 0 || le32(d + p + 4) != 124) continue;
-        const uint64_t L = le32(d + p - 4);
-        if (L >= 128 && p + L + 8 == c->size) { ++found; at = p; n = L; }
+    for (uint64_t P = 4; P + 128 + 4 <= c->size; P += WATR_WIN) {
+        const uint64_t pend = c->size - 132 + 1 - P < WATR_WIN ? c->size - 132 + 1 : P + WATR_WIN;   /* places [P, pend) */
+        if (rd(c, P - 4, d, (size_t)(pend - P + 12)) != VG_OK) { free(d); return 0; }
+        for (uint64_t p = P; p < pend; ++p) {
+            const unsigned char *q = d + (p - P) + 4;   /* (the packet's byte p) */
+            if (memcmp(q, "DDS ", 4) != 0 || le32(q + 4) != 124) continue;
+            const uint64_t L = le32(q - 4);
+            if (L >= 128 && p + L + 8 == c->size) { ++found; at = p; n = L; }
+        }
     }
     free(d);
     if (found != 1) return 0;

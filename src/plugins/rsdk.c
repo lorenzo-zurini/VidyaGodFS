@@ -28,6 +28,7 @@
  */
 #include "xseg.h"
 #include "arcnames.h"
+#include "recwin.h"
 #include "md5.h"
 
 #include <stdarg.h>
@@ -196,7 +197,56 @@ done:
     return rc;
 }
 
-static int rs_recognise(const vg_reader *c) { return parse(c, NULL, NULL, 0) == VG_OK; }
+/* (arc-recmem, 12-23) parse(c, NULL)'s answer without the header read whole or a folder table of names: it held the
+ * header (up to 16 MiB, as its first word says) and 272 bytes for each folder before reading one. The header is walked
+ * through a window (recwin.h), each folder's place kept (8 bytes a folder), then the files walked as parse walks them. */
+static int rs_recognise(const vg_reader *c)
+{
+    unsigned char h[6];
+    if (c->size < 6 || rd(c, 0, h, 6) != VG_OK) return 0;
+    const uint32_t hs = le32(h), nf = (uint32_t)h[4] | (uint32_t)h[5] << 8;
+    if (hs < 6 || hs > c->size || hs > RSDK_HEAD_MAX || nf == 0 || (uint64_t)nf * 5 > hs - 6) return 0;
+    recwin w;
+    uint64_t *fat = malloc((size_t)nf * sizeof *fat);
+    int ok = 0;
+    if (!fat || recwin_open(&w, c, RECWIN_DEFAULT)) { free(fat); return 0; }
+    uint64_t p = 6;
+    for (uint32_t i = 0; i < nf; ++i) {
+        const unsigned char *x;
+        if (p >= hs || !(x = recwin_at(&w, p, 1))) goto done;
+        const unsigned l = x[0];
+        ++p;
+        if (!l || hs - p < (uint64_t)l + 4 || !(x = recwin_at(&w, p, l + 4u))) goto done;
+        for (unsigned j = 0; j < l; ++j) {
+            const unsigned char ch = (unsigned char)(x[j] ^ (0xFF - l));
+            if (ch < 0x20 || ch == 0x7F) goto done;
+        }
+        fat[i] = (uint64_t)hs + le32(x + l);
+        p += (uint64_t)l + 4;
+        if (i == 0 ? fat[i] != hs : fat[i] < fat[i - 1]) goto done;
+    }
+    if (p != hs) goto done;
+    uint64_t at = hs;
+    uint32_t fi = 0;
+    while (at < c->size) {
+        while (fi + 1 < nf && fat[fi + 1] <= at) {
+            if (fat[fi + 1] != at) goto done;
+            ++fi;
+        }
+        unsigned char e[1 + 255 + 4];
+        if (rd(c, at, e, 1) != VG_OK || !e[0] || c->size - at < 5u + e[0] || rd(c, at + 1, e + 1, e[0] + 4u) != VG_OK) goto done;
+        const unsigned l = e[0];
+        const uint64_t sz = le32(e + 1 + l), dat = at + 5 + l;
+        if (sz > c->size - dat) goto done;
+        at = dat + sz;
+    }
+    for (uint32_t i = fi + 1; i < nf; ++i) if (fat[i] != c->size) goto done;
+    ok = 1;
+done:
+    recwin_close(&w);
+    free(fat);
+    return ok;
+}
 
 static int rs_list(const vg_reader *c, vg_member_fn fn, void *user, char *err, size_t errlen)
 {

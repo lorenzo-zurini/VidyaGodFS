@@ -176,14 +176,16 @@ done:
     return rc;
 }
 
+/* (arc-recmem, 12-23) load's answer without loading: the stream measured through a window (caplzh_measure), nothing
+ * decoded into memory (it held the file and up to 64 MiB of output) */
 static int bof4lz_recognise(const vg_reader *c)
 {
-    unsigned char *src, *dec;
-    size_t dn;
-    if (load(c, &src, &dec, &dn)) return 0;
-    free(src);
-    free(dec);
-    return 1;
+    if (c->size < 1 || c->size > BOF4LZ_MAX) return 0;
+    caplzh *w = caplzh_new();
+    if (!w) return 0;
+    size_t used, n = caplzh_measure(w, c, CAPLZH_MAXOUT, &used, 1);
+    caplzh_free(w);
+    return n != SIZE_MAX && n != 0 && n % TILE == 0;
 }
 
 static int bof4lz_list(const vg_reader *c, vg_member_fn fn, void *user, char *err, size_t errlen)

@@ -27,7 +27,7 @@
  *
  * Recognised: a node count of 1 to 256 whose tables fit in the file, a tree whose every inner node's children are
  * nodes and every node reached once from the root, a '|' leaf; at least one block, and every block's place after the
- * block table and inside the file.
+ * block table and inside the file. (arc-recmem, 12-23: recognise reads only the head, up to the block table's end.)
  */
 #include "arcnames.h"
 #include "vgplugin.h"
@@ -444,10 +444,15 @@ static unsigned char *slurp(const vg_reader *c)
     return f;
 }
 
+/* (arc-recmem, 12-23) the file's head only: layout_read looks at nothing past the block table, which ends within
+ * HEAD_MAX bytes (256 nodes, 65,535 blocks); it read the whole file (up to 64 MiB) before */
+#define HEAD_MAX (2u + 4u * 256u + 2u + 6u * 65535u)
 static int uwstr_recognise(const vg_reader *c)
 {
-    unsigned char *f = slurp(c);
-    if (!f) return 0;
+    if (c->size == 0 || c->size > FILE_MAX) return 0;
+    const size_t hn = c->size < HEAD_MAX ? (size_t)c->size : HEAD_MAX;
+    unsigned char *f = malloc(hn);
+    if (!f || c->read(c->ctx, 0, f, hn) != VG_OK) { free(f); return 0; }
     layout L;
     const int ok = layout_read(f, (size_t)c->size, &L) == 0;
     if (ok) layout_free(&L);

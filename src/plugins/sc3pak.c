@@ -105,12 +105,30 @@ bad:
     return VG_ERR;
 }
 
+/* (arc-recmem, 12-23) scopen(c, all 0)'s answer with no tables: it allocated room for the files the first word says
+ * (up to 65,536 names of 255 bytes) before reading a single entry. The directory is walked entry by entry, keeping the
+ * first file's place and the one before each. */
 static int sc_recognise(const vg_reader *c)
 {
-    scpak p;
-    if (scopen(c, &p, 0, NULL, 0) != VG_OK) return 0;
-    scfree(&p);
-    return 1;
+    unsigned char b[4], nm[SC_MAX_NAME];
+    if (rd(c, 0, b, 4) != VG_OK) return 0;
+    const uint32_t n = rd32(b);
+    if (n == 0 || n > SC_MAX_FILES || (uint64_t)n * 9 > c->size - 4) return 0;
+    uint64_t q = 4, at0 = 0, at1 = c->size, prev = 0;
+    for (uint32_t i = 0; i < n; i++) {
+        if (rd(c, q, b, 4) != VG_OK) return 0;
+        const uint32_t len = rd32(b);
+        if (len == 0 || len > SC_MAX_NAME) return 0;
+        if (rd(c, q + 4, nm, len) != VG_OK || rd(c, q + 4 + len, b, 4) != VG_OK) return 0;
+        for (uint32_t k = 0; k < len; k++) if (nm[k] < 0x20 || nm[k] == 0x7f) return 0;
+        const uint64_t at = rd32(b);
+        if (at > c->size || (i > 0 && prev > at)) return 0;   /* (each file's place at most the next's, and in the pack) */
+        if (i == 0) at0 = at;
+        if (i == 1) at1 = at;
+        prev = at;
+        q += 8 + (uint64_t)len;
+    }
+    return at0 == q && lines_fill(c, at0, at1 - at0);
 }
 
 static int sc_list(const vg_reader *c, vg_member_fn fn, void *user, char *err, size_t errlen)

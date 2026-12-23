@@ -1080,10 +1080,11 @@ static int re2bin_recognise(const vg_reader *c)
     memset(&l, 0, sizeof l);
     int ok = re2bin_walk(c, &l);
     if (ok) {
+        /* (arc-recmem, 12-23: re2lz_whole's answer measured through a window, the entry never read whole) */
         const uint64_t n = l.e[0].n;
-        unsigned char *p = n <= TABLE_MAX ? grab(c, l.e[0].at, n) : NULL;
-        ok = p && re2lz_whole(p, (size_t)n, n < (TABLE_MAX - 4096) / 1100 ? (size_t)n * 1100 + 4096 : TABLE_MAX);
-        free(p);
+        size_t dn = 0;
+        ok = n >= 8 && n <= TABLE_MAX
+             && re2lz_measure(c, l.e[0].at, n, n < (TABLE_MAX - 4096) / 1100 ? (size_t)n * 1100 + 4096 : TABLE_MAX, &dn) == n && dn > 0;
     }
     ents_free(&l);
     return ok;

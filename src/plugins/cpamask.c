@@ -35,7 +35,8 @@
  * overlapping another; Rayman 2's mask whose blocks walk to the file's end; the window mask over a .sna whose path and
  * blocks read to the file's end, over a relocation table whose parts read to the file's end, or over any file whose first
  * 64 KiB come out at least 1/16 zero bytes from fewer than 1/64.
- * Bounds: none past segrec's.
+ * Bounds: none past segrec's. (arc-recmem, 12-23: recognise reads only the blocks' heads, the masks carried over the
+ * rest; Rayman 2's number-masked files are recognised up to 64 MiB, the largest real one being 7.7 MB.)
  */
 #include "segrec.h"
 #include "vgplugin.h"
@@ -106,6 +107,27 @@ static void ur_init(ur *u, const vg_reader *c, int mode)
 static int ur_get(ur *u, uint64_t at, unsigned char *out, size_t n)
 {
     if (at < u->b_at || at + n > u->c->size) return -1;
+    /* (arc-recmem, 12-23) bytes wholly past the buffer are not read to keep the mask in step: the number mask is stepped
+     * over them, the window mask's key taken from the 10 masked bytes before `at` (each key byte is its starting byte
+     * plus the masked byte 10 places back). It read every byte of the file before (9.2 GB of reads, 134 s, for one
+     * 6.7 GB Frostpunk file whose garbage block sizes kept fitting); the unmasked bytes are the same. */
+    const uint64_t have = u->b_at + u->b_n;
+    if (at > have + 64) {
+        const uint64_t to = at - 64;   /* (64 bytes kept before at, as a refill keeps them) */
+        if (u->mode == 1) {
+            uint32_t m = u->m;
+            for (uint64_t k = have; k < to; ++k) m = step(m);
+            u->m = m;
+        } else {
+            unsigned char prev[WINN];
+            const uint64_t lo = to >= WINN ? to - WINN : 0;
+            if (sr_rd(u->c, lo, prev, (size_t)(to - lo)) != VG_OK) return -1;
+            for (uint64_t p = lo; p < to; ++p) u->key[p % WINN] = (unsigned char)(WIN0[p % WINN] + prev[p - lo]);
+            u->w_at = to;
+        }
+        u->b_at = to;
+        u->b_n = 0;
+    }
     while (at + n > u->b_at + u->b_n) {
         /* keep the last 64 bytes, fill the rest; skip whole buffers below at */
         size_t keep = u->b_n > 64 ? 64 : u->b_n;
@@ -149,9 +171,13 @@ static int blocks_walk(ur *u, uint64_t at, int tt)
     return nb >= 2;
 }
 
+/* (arc-recmem, 12-23) a Rayman 2 file of at most R2_MAX bytes: the number mask is stepped over every byte a block walk
+ * passes (the walk reads only the blocks' heads, but steps the mask over their data), and garbage sizes kept fitting a
+ * 6.7 GB file for billions of steps. The largest real one (Fix.sna) is 7.7 MB. */
+#define R2_MAX SR_MAX_SEG
 static int is_r2(const vg_reader *c)
 {
-    if (c->size < 4 + 2 * 23) return 0;
+    if (c->size < 4 + 2 * 23 || c->size > R2_MAX) return 0;
     ur *u = malloc(sizeof *u);
     if (!u) return 0;
     ur_init(u, c, 1);
