@@ -213,7 +213,8 @@ static uint32_t file_key(const char *name, uint32_t off, uint32_t us, uint32_t f
     return (flags & FK) ? (k + off) ^ us : k;
 }
 
-/* map: 1 a Warcraft III map's 512-byte header before the archive, 2 an 8 KiB program; fmt: the archive's format (0, 1, 3); overlap: one more block (named "overlap.bin") whose bytes lie inside the first
+/* map: 1 a Warcraft III map's 512-byte header before the archive, 2 an 8 KiB program; fmt: the archive's format (0, 1, 3); overlap
+ * 2: one more block past the file's end; overlap 1: one more block (named "overlap.bin") whose bytes lie inside the first
  * file's */
 static ptest_buf make_mpq(const mf *f0, int nf0, int map, int fmt, int overlap)
 {
@@ -267,7 +268,7 @@ static ptest_buf make_mpq(const mf *f0, int nf0, int map, int fmt, int overlap)
     uint32_t hn = 64, hto = (uint32_t)(a.n - base);
     unsigned char ht[64 * 16];
     memset(ht, 0xFF, sizeof ht);
-    if (overlap) { boff[nf] = boff[0] + 16; bcs[nf] = 100; f[nf].name = "overlap.bin"; f[nf].n = 100; f[nf].flags = FE; ++nf; }
+    if (overlap) { boff[nf] = overlap == 2 ? 0x7FFFFF00u : boff[0] + 16; bcs[nf] = 100; f[nf].name = "overlap.bin"; f[nf].n = 100; f[nf].flags = FE; ++nf; }
     for (int i = 0; i < nf; ++i) {
         uint32_t h = hs(f[i].name, 0) % hn;
         while (g32(ht + 16 * h + 12) != 0xFFFFFFFFu) h = (h + 1) % hn;
@@ -493,6 +494,12 @@ static void case_mpq2(void)
     P = P2;
     check_all("overlap", &o, f + 7, 1, "1 blocks skipped");
     free(o.p);
+    ptest_buf pe = make_mpq(f + 7, 1, 0, 0, 2);
+    P = P1;
+    refused("past the end, version 1", &pe, "runs past the file");
+    P = P2;
+    check_all("past the end", &pe, f + 7, 1, "1 blocks skipped");
+    free(pe.p);
     ptest_buf v3 = make_mpq(f + 7, 1, 0, 3, 0);
     P = P1;
     refused("format 3, version 1", &v3, "format version 3");
