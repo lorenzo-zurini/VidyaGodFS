@@ -496,6 +496,11 @@ extern const vg_plugin vg_plugin_ubilayers;
 extern const vg_plugin vg_plugin_bars2;
 extern const vg_plugin vg_plugin_chm3;
 /* (end arc-refusals3) */
+/* arc-rulings-b */
+extern const vg_plugin vg_plugin_jawave2;
+extern const vg_plugin vg_plugin_unityress2;
+extern const vg_plugin vg_plugin_musyxsamp2;
+/* (end arc-rulings-b) */
 /* (end archives-1221) */
 const vg_plugin *const vg_plugins[] = {
     &vg_plugin_acbao,
@@ -884,6 +889,53 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_zstd,
     &vg_plugin_zstddict,
     &vg_plugin_zstwrap,
+    &vg_plugin_eaabk,
+    &vg_plugin_sh4arc,
+    &vg_plugin_zbdsnd,
+    &vg_plugin_dsnd,
+    &vg_plugin_easchl2,
+    &vg_plugin_cricsb,
+    /* (end arc-audit) */
+    /* arc-screen1 */
+    &vg_plugin_fpdat,
+    &vg_plugin_fpdatraw,
+    &vg_plugin_gmswin,
+    &vg_plugin_mw2pack3,
+    &vg_plugin_zbdarc,
+    &vg_plugin_zbdtex,
+    &vg_plugin_zbdgw,
+    &vg_plugin_csrof,
+    &vg_plugin_bfsnd,
+    &vg_plugin_wavseq,
+    &vg_plugin_fpdath,
+    &vg_plugin_fpdatrawh,
+    &vg_plugin_sc3bld,
+    &vg_plugin_dmcn,
+    /* (end arc-screen1) */
+    /* arc-rulings */
+    &vg_plugin_ampvtc,
+    &vg_plugin_unityclip,
+    &vg_plugin_nwnbmu,
+    &vg_plugin_bof4bgm,
+    &vg_plugin_i76gpw,
+    &vg_plugin_rsdogg,
+    &vg_plugin_uesound,
+    &vg_plugin_shimsdb,
+    &vg_plugin_arxtea,
+    &vg_plugin_mp2agsc,
+    &vg_plugin_unityress,
+    &vg_plugin_p3dpng,
+    &vg_plugin_zlibwrap2,
+    &vg_plugin_peappend3,
+    &vg_plugin_jawave,
+    &vg_plugin_musyxsamp,
+    /* (end arc-rulings) */
+    /* arc-rulings-b */
+    &vg_plugin_jawave2,
+    &vg_plugin_unityress2,
+    &vg_plugin_musyxsamp2,
+    /* (end arc-rulings-b) */
+    /* (end archives-1221) */
     NULL
 };
 
