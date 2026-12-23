@@ -682,7 +682,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_isboot,
     &vg_plugin_iscab,
     &vg_plugin_iscab2,
-    &vg_plugin_iscab3,   /* arc-migfix */
+    &vg_plugin_iscab3,
     &vg_plugin_isioux,
     &vg_plugin_iso9660,
     &vg_plugin_iso9660v2,
@@ -763,7 +763,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_rar4,
     &vg_plugin_rar5,
     &vg_plugin_rar6,
-    &vg_plugin_rar7,   /* arc-migfix */
+    &vg_plugin_rar7,
     &vg_plugin_rarc,
     &vg_plugin_razip,
     &vg_plugin_rbf,
