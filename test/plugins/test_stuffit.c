@@ -167,6 +167,21 @@ static void lzw_cases(void)
         pieces_ok = m == es - s && memcmp(e, c.p + s, m) == 0;
     }
     CHECK(pieces_ok);
+    /* a known answer: this encoder's stream for fixed bytes, as made once it was checked bit for bit against StuffIt's
+     * own (the groups, their padding, the widths, the clear) */
+    {
+        uint8_t kd[20000], ko[40000];
+        uint32_t ks = 12345;
+        for (size_t i = 0; i < sizeof kd; i++) {
+            ks = ks * 1103515245u + 12345u;
+            unsigned v = (ks >> 16) & 0xFF;
+            kd[i] = (i / 97) % 3 == 0 ? (uint8_t)(v % 4) : (i / 97) % 3 == 1 ? (uint8_t)("StuffIt Arsenic "[i % 16]) : (uint8_t)v;
+        }
+        uint64_t kcl[1] = { 12000 };
+        sitlzw_piece kp = { kcl, 1, NULL, 0, 0, 0, NULL };
+        size_t kn = sitlzw_encode(kd, sizeof kd, &kp, ko, sizeof ko);
+        CHECK(kn == 12916 && crc32z(ko, kn) == 0xF1E9F1F4u);
+    }
     /* refused: clears out of order, outside the bytes */
     uint64_t bad[2] = { 500, 400 };
     sitlzw_piece pb = { bad, 2, NULL, 0, 0, 0, NULL };
@@ -305,7 +320,7 @@ static void classic_cases(void)
      * each), the junk fork kept (about lz5.n), headers and tables */
     CHECK(r.n < 5000 * 2 + lzj.n + 112 * 11 + 6000);
     CHECK(c.n == n1 + n2 + 5000 + n3 + n4 + 5000 + 5000);
-    CHECK(strstr(stats, "1 kept") != NULL);
+    CHECK(strstr(stats, ", 1 kept") != NULL);
     free_listing(&l);
     free(c.p); free(r.p);
     fuzz_archive("classic", b.p, b.n, 6);
@@ -320,7 +335,8 @@ static void classic_cases(void)
         classic_hdr(&s, 33, 33, "", 0, 0, 0, 0, NULL, NULL);
         classic_file(&s, "y", 15, d3, 3000, sa, 0, d5, 300, (coded){ d5, 300 });
         classic_finish(&s, 2);
-        CHECK(round_trip("small classic", s.p, s.n, &c, &r, 40, NULL));
+        CHECK(round_trip("small classic", s.p, s.n, &c, &r, 40, stats));
+        CHECK(strstr(stats, ", 0 kept") != NULL);
         free(c.p); free(r.p);
         fuzz_archive("small classic", s.p, s.n, 300);
         fuzz_record("small classic", s.p, s.n, 300);
@@ -421,7 +437,9 @@ static void sit5_cases(void)
     put32be(b.p + 94, (uint32_t)f0);
     CHECK(recog(b.p, b.n));
     ptest_buf c, r;
-    CHECK(round_trip("stuffit 5", b.p, b.n, &c, &r, 80, NULL));
+    char stats[256] = "";
+    CHECK(round_trip("stuffit 5", b.p, b.n, &c, &r, 80, stats));
+    CHECK(strstr(stats, ", 0 kept") != NULL);
     listing l;
     char err[256] = "";
     CHECK(do_list(b.p, b.n, &l, err) == VG_OK && l.order_ok && l.parents_ok);

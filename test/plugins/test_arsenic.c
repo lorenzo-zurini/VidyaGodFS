@@ -203,6 +203,35 @@ static void damaged(void)
     fprintf(stderr, "  damaged: %zu of 400 still decoded (to the right bytes)\n", decoded);
 }
 
+/* a known answer: a stream of two blocks (the first randomised) as this encoder made it once the encoder had been checked
+ * bit for bit against StuffIt's own streams (a randomised block among them): the models, the coder, the randomising
+ * table, the runs and the sort all go into it */
+static void katdata(uint8_t *d, size_t n)
+{
+    uint32_t s = 12345;
+    for (size_t i = 0; i < n; i++) {
+        s = s * 1103515245u + 12345u;
+        unsigned v = (s >> 16) & 0xFF;
+        d[i] = (i / 97) % 3 == 0 ? (uint8_t)(v % 4) : (i / 97) % 3 == 1 ? (uint8_t)("StuffIt Arsenic "[i % 16]) : (uint8_t)v;
+    }
+}
+
+static void known_answer(void)
+{
+    size_t n = 20000;
+    uint8_t *d = malloc(n), *s = malloc(40000);
+    katdata(d, n);
+    arsenic_block b[2];
+    memset(b, 0, sizeof b);
+    b[0].dlen = 9000; b[0].primary = ARSENIC_ROW; b[0].rnd = 1;
+    b[1].dlen = n - 9000; b[1].primary = ARSENIC_ROW;
+    arsenic_params p = { 14, b, 2, crc32z(d, n) };
+    uint64_t bits = 0, db = 0;
+    CHECK(arsenic_encode(d, n, &p, s, 40000, &bits, &db) == 0);
+    CHECK(bits == 74883 && crc32z(s, (size_t)((bits + 7) / 8)) == 0x8647936Fu);
+    free(d); free(s);
+}
+
 static void real_stream(const char *arg)
 {
     char path[4096];
@@ -267,6 +296,7 @@ int main(int argc, char **argv)
     }
     periodic_block();
     damaged();
+    known_answer();
     for (int i = 1; i < argc; ++i) real_stream(argv[i]);
     free(d);
     return PTEST_DONE();

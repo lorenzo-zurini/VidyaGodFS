@@ -43,6 +43,9 @@
 #include "propack.h"  // (arc-codecs-b: RNC 2 streams)
 #include "relzw.h"   // (REPAK)
 #include "rlz.h"     // (arc-small5: PS3RLZ streams)
+#include "sitlzw.h"  // (arc-stuffit: STUFFIT test archives)
+#include "sithuff.h"
+#include "arsenic.h"
 #include "sha256.h"
 #include "bcj2.h"    // (arc-installers6: a BCJ2 folder built with its encoder)
 #include "rar3ppm.h" // (arc-installers7: a PPMd folder built with its 7z encoder)
@@ -17750,4 +17753,107 @@ TEST(arc_mpq_through_the_host) {
         const plugins::Member *Df = NxFind(Ms, "ROC Patcher");
         CHECK(Ms.size() == 1 && Df && Df->size == F.size() && Df->extents[0].at == 128);
     }
+}
+
+// ==========================================================================
+// arc-stuffit (12-23): STUFFIT through the host (its own tests: test/plugins/test_stuffit.c, test_arsenic.c). A classic
+// StuffIt archive as Blizzard's Mac patches are (one file: its resource fork LZW with a clear, its data fork Huffman),
+// then a StuffIt 5 archive (a folder holding a file whose data fork is Arsenic, two blocks, one randomised): decoded by
+// the host's calls, made again by CodedSource, both forks members.
+// ==========================================================================
+TEST(arc_stuffit_through_the_host) {
+    auto Be16 = [](std::vector<uint8_t> &B, unsigned V) { B.push_back(uint8_t(V >> 8)); B.push_back(uint8_t(V)); };
+    auto Be32 = [&](std::vector<uint8_t> &B, uint32_t V) { Be16(B, V >> 16); Be16(B, V & 0xFFFF); };
+    auto Crc16 = [](const uint8_t *P, size_t N) { unsigned C = 0; for (size_t I = 0; I < N; ++I) { C ^= P[I]; for (int K = 0; K < 8; ++K) C = (C & 1) ? (C >> 1) ^ 0xA001u : C >> 1; } return C; };
+    auto Crc32 = [](const uint8_t *P, size_t N) { uint32_t C = 0xFFFFFFFFu; for (size_t I = 0; I < N; ++I) { C ^= P[I]; for (int K = 0; K < 8; ++K) C = (C & 1) ? (C >> 1) ^ 0xEDB88320u : C >> 1; } return ~C; };
+    std::string Text;
+    for (int I = 0; Text.size() < 60000; ++I) Text += "Warcraft III patch 1.20e, file " + std::to_string(I % 53) + " of the expansion\r\n";
+    const std::vector<uint8_t> T(Text.begin(), Text.end());
+    std::vector<uint8_t> R(9000);
+    for (size_t I = 0; I < R.size(); ++I) R[I] = uint8_t(I % 300 < 40 ? 0 : (I * 2654435761u) >> 13);
+    // the resource fork: LZW, clearing at 5000
+    std::vector<uint8_t> Lz(R.size() * 2 + 64);
+    const uint64_t Clear = 5000;
+    sitlzw_piece Pc = { &Clear, 1, nullptr, 0, 0, 0, nullptr };
+    const size_t Ln = sitlzw_encode(R.data(), R.size(), &Pc, Lz.data(), Lz.size());
+    CHECK(Ln != size_t(-1));
+    Lz.resize(Ln);
+    // the data fork: Huffman, a tree of the text's bytes (a balanced tree over the bytes in use, written depth first)
+    std::vector<int> Used;
+    for (int B = 0; B < 256; ++B) if (std::find(T.begin(), T.end(), uint8_t(B)) != T.end()) Used.push_back(B);
+    std::vector<uint8_t> Hf(T.size() * 2 + 1024);
+    sithuff_bw W = { Hf.data(), Hf.size(), 0, 0 };
+    std::function<void(size_t, size_t)> Tree = [&](size_t A, size_t B) {
+        if (B - A == 1) { sithuff_bw_put(&W, 1, 1); sithuff_bw_put(&W, uint64_t(Used[A]), 8); return; }
+        sithuff_bw_put(&W, 0, 1); Tree(A, (A + B) / 2); Tree((A + B) / 2, B);
+    };
+    Tree(0, Used.size());
+    sithuff_tree Ht;
+    size_t Tb = 0;
+    CHECK(sithuff_tree_read(Hf.data(), Hf.size(), &Ht, &Tb) == 0 && Tb == W.bits);
+    CHECK(sithuff_put_codes(&W, &Ht, T.data(), T.size()) == 0);
+    Hf.resize(size_t((W.bits + 7) / 8));
+    std::vector<uint8_t> A(22, 0);
+    std::memcpy(A.data(), "SIT!\0\1", 6);
+    std::memcpy(A.data() + 10, "rLau\1", 5);
+    std::vector<uint8_t> H(112, 0);
+    H[0] = 2; H[1] = 3;
+    const std::string Nm = "ROC Patcher 120e_enUS";
+    H[2] = uint8_t(Nm.size()); std::memcpy(H.data() + 3, Nm.data(), Nm.size());
+    std::memcpy(H.data() + 66, "APPLBNu2", 8);
+    std::vector<uint8_t> Sz;
+    Be32(Sz, uint32_t(R.size())); Be32(Sz, uint32_t(T.size())); Be32(Sz, uint32_t(Lz.size())); Be32(Sz, uint32_t(Hf.size()));
+    std::memcpy(H.data() + 84, Sz.data(), 16);
+    const unsigned Hc = Crc16(H.data(), 110);
+    H[110] = uint8_t(Hc >> 8); H[111] = uint8_t(Hc);
+    A.insert(A.end(), H.begin(), H.end());
+    A.insert(A.end(), Lz.begin(), Lz.end());
+    A.insert(A.end(), Hf.begin(), Hf.end());
+    for (int I = 0; I < 4; ++I) A[6 + size_t(I)] = uint8_t(uint32_t(A.size()) >> (24 - 8 * I));
+    NxCoded X = NxRound("STUFFIT", 1, A);
+    const plugins::Member *Df = NxFind(X.Ms, Nm), *Rf = NxFind(X.Ms, Nm + ".rsrc");
+    CHECK(X.Ok && X.Ms.size() == 2 && Df && Rf);
+    CHECK(Df && Df->size == T.size() && std::memcmp(X.C.data() + Df->extents[0].at, T.data(), T.size()) == 0);
+    CHECK(Rf && Rf->size == R.size() && std::memcmp(X.C.data() + Rf->extents[0].at, R.data(), R.size()) == 0);
+    CHECK(X.R.size() < 1000);   // headers, the tree and the tables: no fork bytes
+    // StuffIt 5: a folder and a file whose data fork is Arsenic (two blocks of 2^15 bytes, the second randomised)
+    arsenic_block Bl[2];
+    std::memset(Bl, 0, sizeof Bl);
+    Bl[0].dlen = 30000; Bl[0].primary = ARSENIC_ROW;
+    Bl[1].dlen = T.size() - 30000; Bl[1].primary = ARSENIC_ROW; Bl[1].rnd = 1;
+    arsenic_params Ap = { 15, Bl, 2, Crc32(T.data(), T.size()) };
+    std::vector<uint8_t> As(T.size() + 4096);
+    uint64_t Bits = 0, Db = 0;
+    CHECK(arsenic_encode(T.data(), T.size(), &Ap, As.data(), As.size(), &Bits, &Db) == 0);
+    As.resize(size_t((Bits + 7) / 8));
+    std::vector<uint8_t> S5(100, 0);
+    std::memcpy(S5.data(), "StuffIt (c)1997-2001 Aladdin Systems, Inc., http://www.aladdinsys.com/StuffIt/\r\n", 80);
+    S5[80] = 0x1A; S5[82] = 5; S5[83] = 0x10;
+    S5.resize(114, 0xA5);
+    const size_t Fo = S5.size();
+    const std::string Dir = "Warcraft III", Fn = "Patch.txt";
+    Be32(S5, 0xA5A5A5A5u); S5.push_back(1); S5.push_back(0); Be16(S5, unsigned(48 + Dir.size())); S5.push_back(0); S5.push_back(0x40);
+    for (int I = 0; I < 5; ++I) Be32(S5, 0);
+    Be16(S5, unsigned(Dir.size())); Be16(S5, 0);
+    const size_t FirstAt = S5.size();
+    Be32(S5, 0); Be32(S5, 0); Be16(S5, 0); Be16(S5, 0); Be16(S5, 1);
+    S5.insert(S5.end(), Dir.begin(), Dir.end());
+    S5.resize(S5.size() + 36, 0);
+    const size_t Fi = S5.size();
+    Be32(S5, 0xA5A5A5A5u); S5.push_back(1); S5.push_back(0); Be16(S5, unsigned(48 + Fn.size())); S5.push_back(0); S5.push_back(0);
+    Be32(S5, 0); Be32(S5, 0); Be32(S5, 0); Be32(S5, 0); Be32(S5, uint32_t(Fo));
+    Be16(S5, unsigned(Fn.size())); Be16(S5, 0);
+    Be32(S5, uint32_t(T.size())); Be32(S5, uint32_t(As.size())); Be16(S5, 0); Be16(S5, 0); S5.push_back(15); S5.push_back(0);
+    S5.insert(S5.end(), Fn.begin(), Fn.end());
+    S5.resize(S5.size() + 36, 0);
+    S5.insert(S5.end(), As.begin(), As.end());
+    for (int I = 0; I < 4; ++I) S5[FirstAt + size_t(I)] = uint8_t(uint32_t(Fi) >> (24 - 8 * I));
+    for (int I = 0; I < 4; ++I) S5[84 + size_t(I)] = uint8_t(uint32_t(S5.size()) >> (24 - 8 * I));
+    S5[93] = 1;
+    for (int I = 0; I < 4; ++I) S5[94 + size_t(I)] = uint8_t(uint32_t(Fo) >> (24 - 8 * I));
+    NxCoded Y = NxRound("STUFFIT", 1, S5);
+    const plugins::Member *Pf = NxFind(Y.Ms, Dir + "/" + Fn), *Dm = NxFind(Y.Ms, Dir);
+    CHECK(Y.Ok && Y.Ms.size() == 2 && Dm && Pf);
+    CHECK(Pf && Pf->size == T.size() && std::memcmp(Y.C.data() + Pf->extents[0].at, T.data(), T.size()) == 0);
+    CHECK(Y.R.size() < 600);
 }
