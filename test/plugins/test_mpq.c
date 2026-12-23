@@ -8,6 +8,7 @@
 #include "dcl.h"
 #include "lzmaenc.h"
 #include "mpqhuff.h"
+#include "stormsparse.h"
 
 #include "ppc.h"
 
@@ -123,10 +124,17 @@ static void imploded(ptest_buf *o, const unsigned char *d, size_t n)
  * three zeros as literal bytes: kept) */
 typedef struct mf { const char *name; const unsigned char *d; size_t n; uint32_t flags; char how; int listed; } mf;
 
-/* sparse coding (Storm's chunks): zero runs of three or more as zero chunks, the rest literal; odd: three-zero runs left
- * literal */
+/* sparse coding: Storm's own coder (stormsparse.c); odd: a coder no Storm is (three-zero runs left literal, no final
+ * short chunk) */
 static void sparse(ptest_buf *o, const unsigned char *d, size_t n, int odd)
 {
+    if (!odd) {
+        unsigned char *z = malloc(n + n / 64 + 64);
+        size_t k = stsp_encode(d, n, z, n + n / 64 + 64);
+        wbytes(o, z, k);
+        free(z);
+        return;
+    }
     w8(o, (unsigned)(n >> 24)); w8(o, (unsigned)(n >> 16) & 255); w8(o, (unsigned)(n >> 8) & 255); w8(o, (unsigned)n & 255);
     size_t i = 0;
     while (i < n) {
@@ -417,6 +425,31 @@ static void refused(const char *label, const ptest_buf *a, const char *want)
 
 /* version 2: bzip2, LZMA and sparse sectors, a key found for an unnamed encrypted file, an overlapping block skipped,
  * format 3; version 1 refuses what is new, and neither reads the other's records */
+/* Storm's sparse coder: known answers (from StormLib's CompressSparse, run once as an oracle: Blizzard's odd case of a
+ * 0x81-byte literal run, zero runs over 0x85 and between 0x82 and 0x85, a stream ending in nonzero bytes and in zeros),
+ * and its streams decoded back */
+static uint64_t fnv64(const unsigned char *p, size_t n) { uint64_t h = 0xcbf29ce484222325ull; for (size_t i = 0; i < n; ++i) h = (h ^ p[i]) * 0x100000001b3ull; return h; }
+static void case_sparse(void)
+{
+    unsigned char d[600], o[1000], back[600];
+    size_t n = 0;
+    memset(d, 1, 0x81); n = 0x81; memset(d + n, 0, 4); n += 4; d[n++] = 1;
+    size_t k = stsp_encode(d, n, o, sizeof o);
+    CHECK(k == 138 && fnv64(o, k) == 0x1b589b7e6c70a7e8ull && o[4] == 0x80 && o[6] == 0xFF);
+    CHECK(stsp_decode(o, k, back, sizeof back) == n && memcmp(back, d, n) == 0);
+    n = 0; d[n++] = 7; memset(d + n, 0, 0x86 + 0x82); n += 0x86 + 0x82; d[n++] = 9; d[n++] = 0; d[n++] = 0;
+    k = stsp_encode(d, n, o, sizeof o);
+    CHECK(k == 13 && fnv64(o, k) == 0xa9ee613d64fd8a2eull);
+    CHECK(stsp_decode(o, k, back, sizeof back) == n && memcmp(back, d, n) == 0);
+    n = 0; d[n++] = 5; d[n++] = 0; d[n++] = 0; d[n++] = 6; memset(d + n, 0, 0x84); n += 0x84; d[n++] = 3; memset(d + n, 0, 10); n += 10;
+    k = stsp_encode(d, n, o, sizeof o);
+    CHECK(k == 14 && fnv64(o, k) == 0x685eaf66eaf23dfaull);
+    CHECK(stsp_decode(o, k, back, sizeof back) == n && memcmp(back, d, n) == 0);
+    CHECK(stsp_encode(d, 4, o, sizeof o) == (size_t)-1);              /* 4 bytes or fewer: Storm's coder gives up */
+    o[3] = (unsigned char)(o[3] + 1);
+    CHECK(stsp_decode(o, k, back, sizeof back) == (size_t)-1);       /* a size the chunks do not reach */
+}
+
 static void case_mpq2(void)
 {
     const vg_plugin *P1 = vg_plugin_find("MPQ", 1), *P2 = vg_plugin_find("MPQ", 2);
@@ -543,6 +576,7 @@ int main(int argc, char **argv)
     fprintf(stderr, "MPQ archives\n");
     case_mpq();
     fprintf(stderr, "MPQ version 2\n");
+    case_sparse();
     case_mpq2();
     for (int i = 1; i < argc; ++i) real_file(argv[i], NULL);
     P = vg_plugin_find("MPQ", 2);

@@ -63,8 +63,8 @@
  *   - BLOCKS THAT OVERLAP another's data (protected maps), share another's bytes but not how they read, or run past the
  *     file are not members (their bytes stay where they are: RAW, or inside the piece they overlap), not refused.
  *   - METHODS: sparse 0x20 (the first applied), bzip2 0x10 (the last applied), and LZMA, the whole mask 0x12 (alone).
- *     Per method in a sector's record, after its output length: sparse nothing (made again by sparse_encode; a sector
- *     Storm coded otherwise is SR_KEEP), bzip2 the stream's block size digit (made again by bzip2 1.0.x, bz2x.h); an LZMA
+ *     Per method in a sector's record, after its output length: sparse nothing (made again by Storm's own coder,
+ *     stormsparse.c, adapted from StormLib; checked against it as an oracle), bzip2 the stream's block size digit (made again by bzip2 1.0.x, bz2x.h); an LZMA
  *     sector's record is its mask, its length (varint), its 14 header bytes (a filter byte 0, the 5 properties, the 64-bit
  *     decoded size) and the encoder setting (lzma_make: the LZMA SDK 9.20's one-shot encoder in normal mode, BT4, 32 fast
  *     bytes, no end mark, with its single-thread finder, 0, or its two-thread finder, 1).
@@ -77,6 +77,7 @@
 #include "pkimp.h"
 #include "segrec.h"
 #include "mpqhuff.h"
+#include "stormsparse.h"
 #include "vgplugin.h"
 #include "zfamily.h"
 
@@ -668,6 +669,7 @@ typedef struct gstate {
     unsigned char *s1, *s2, *ex;   /* stage buffers (STAGE_MAX each), the exceptions */
     unsigned ver;                  /* the plugin's version: 2 reads bzip2, LZMA and sparse sectors */
     bz2x_enc *bz;                  /* bzip2's compressor (made when a bzip2 sector is first met) */
+    unsigned char *sp;             /* sparse coding's room (STAGE_MAX, made when a sparse sector is first met) */
 } gstate;
 
 static void g_free(void *v)
@@ -676,6 +678,7 @@ static void g_free(void *v)
     if (!g) return;
     pki_free(g->pk);
     if (g->bz) bz2x_enc_free(g->bz);
+    free(g->sp);
     if (g->uc) vgu_cursor_free(g->uc);
     free(g->s1); free(g->s2); free(g->ex);
     free(g);
@@ -706,63 +709,6 @@ static void *g_new2(const unsigned char *head, size_t head_n, char *err, size_t 
 }
 
 /* ---- version 2's methods: sparse, bzip2, LZMA ------------------------------------------------------------------------ */
-
-/* Storm's sparse coding (StarCraft II's): the decoded size (32-bit big-endian), then chunks: a byte with its top bit set
- * and that many plus one bytes as they are, or a byte below 0x80 for that many plus three zero bytes. The decoded length,
- * or SIZE_MAX when it does not decode to exactly its size within cap. */
-static size_t sparse_decode(const unsigned char *in, size_t n, unsigned char *out, size_t cap)
-{
-    if (n < 4) return SIZE_MAX;
-    size_t want = (size_t)in[0] << 24 | (size_t)in[1] << 16 | (size_t)in[2] << 8 | in[3], o = 0;
-    if (want > cap) return SIZE_MAX;
-    for (size_t i = 4; i < n;) {
-        unsigned b = in[i++];
-        size_t L = (b & 0x80) ? (b & 0x7Fu) + 1 : b + 3u;
-        if (L > want - o) return SIZE_MAX;
-        if (b & 0x80) {
-            if (L > n - i) return SIZE_MAX;
-            memcpy(out + o, in + i, L);
-            i += L;
-        } else memset(out + o, 0, L);
-        o += L;
-    }
-    return o == want ? o : SIZE_MAX;
-}
-
-/* our sparse coder: runs of three zero bytes or more as zero chunks (at most 130 each; one or two zeros left over go
- * with the literal bytes after them), everything else as literal chunks (at most 128 each). Its length, or SIZE_MAX when
- * cap is too small. (No real sparse sector has been seen: where Storm chose otherwise, the sector is kept.) */
-static size_t sparse_encode(const unsigned char *d, size_t n, unsigned char *out, size_t cap)
-{
-    if (cap < 4 || n > UINT32_MAX) return SIZE_MAX;
-    out[0] = (unsigned char)(n >> 24); out[1] = (unsigned char)(n >> 16); out[2] = (unsigned char)(n >> 8); out[3] = (unsigned char)n;
-    size_t o = 4, i = 0;
-    while (i < n) {
-        size_t z = 0;
-        while (i + z < n && d[i + z] == 0) ++z;
-        if (z >= 3) {
-            while (z >= 3) {
-                size_t c = z > 130 ? 130 : z;
-                if (o >= cap) return SIZE_MAX;
-                out[o++] = (unsigned char)(c - 3);
-                i += c;
-                z -= c;
-            }
-            continue;
-        }
-        size_t j = i;
-        while (j < n && j - i < 128) {
-            if (d[j] == 0 && j + 2 < n && d[j + 1] == 0 && d[j + 2] == 0) break;
-            ++j;
-        }
-        if (cap - o < 1 + (j - i)) return SIZE_MAX;
-        out[o++] = (unsigned char)(0x80 | (j - i - 1));
-        memcpy(out + o, d + i, j - i);
-        o += j - i;
-        i = j;
-    }
-    return o;
-}
 
 /* LZMA sectors (mask 0x12, alone): a filter byte (0), the 5 property bytes, the decoded size (64-bit), the stream. Made
  * again by the LZMA SDK 9.20's one-shot encoder (as StormLib links it): normal mode, binary trees, 4-byte hashes, 32 fast
@@ -906,8 +852,8 @@ static int sector_decode(dctx *d, const unsigned char *s, size_t sn, unsigned mo
         rbuf *r = &mr[k];
         if (rec && rb_v(r, curn)) goto oom;
         if (m == 0x20) {
-            got = sparse_decode(cur, curn, dst, cap);
-            if (got == SIZE_MAX) { sr_seterr(err, errlen, "mpq: a sparse stream does not decode"); goto out; }
+            got = stsp_decode(cur, curn, dst, cap);
+            if (got == (size_t)-1) { sr_seterr(err, errlen, "mpq: a sparse stream does not decode"); goto out; }
         } else if (m == 0x10) {
             size_t used = 0;
             if (curn < 4 || cur[0] != 'B' || cur[1] != 'Z' || cur[2] != 'h' || cur[3] < '1' || cur[3] > '9' ||
@@ -1035,8 +981,12 @@ static int gen(void *state, sr_src *src, uint64_t i, const sr_seg *s, const unsi
             uint64_t on;
             if (sr_get_v(rec, rn, &p, &on) || on > STAGE_MAX || (last && on != n - 1)) goto bad;
             if (m == 0x20) {
-                size_t k2 = sparse_encode(cur, curn, dst, (size_t)on);
+                /* Storm's coder gives up where its buffer would end: run it with room to spare (a stream that did not
+                 * fit Storm's buffer was never written as sparse), then compare */
+                if (!g->sp && !(g->sp = malloc(STAGE_MAX + 64))) { sr_seterr(err, errlen, "mpq: out of memory"); return VG_ERR; }
+                size_t k2 = stsp_encode(cur, curn, g->sp, STAGE_MAX + 64);
                 if (k2 != on) { sr_seterr(err, errlen, "mpq: sparse does not make a stream again"); return VG_ERR; }
+                memcpy(dst, g->sp, k2);
             } else if (m == 0x10) {
                 if (rn - p < 1 || rec[p] < 1 || rec[p] > 9) goto bad;
                 unsigned lv = rec[p++];
