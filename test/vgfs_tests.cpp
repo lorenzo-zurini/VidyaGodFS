@@ -35,6 +35,7 @@
 #include "lzhuf.h"   // (arc-codecs: XRDB file lists)
 #include "scicomp.h" // (arc-codecs: SCIVOL streams)
 #include "aes.h"     // (arc-gamekeys: World of Goo files encrypted here)
+#include "rarcrypt.h" // (arc-migfix: RAR 7 archives encrypted here)
 #include "tea.h"     // (arc-gamekeys: Halo shader files encrypted here)
 #include "mslz.h"    // (arc-codecs2: SZDD and WinHelp streams)
 #include "re2lz.h"   // (arc-codecs2: Resident Evil 2 streams)
@@ -17856,4 +17857,102 @@ TEST(arc_stuffit_through_the_host) {
     CHECK(Y.Ok && Y.Ms.size() == 2 && Dm && Pf);
     CHECK(Pf && Pf->size == T.size() && std::memcmp(Y.C.data() + Pf->extents[0].at, T.data(), T.size()) == 0);
     CHECK(Y.R.size() < 600);
+}
+
+// ==========================================================================
+// arc-migfix: ISCAB 3 and RAR 7 through the host (their own tests: test_iscab.c, test_rar.c). An InstallShield 5 data
+// volume whose compressed file is flagged obfuscated but stored plain (Ted Nugent's data1.cab), with its data1.hdr as
+// side input: ISCAB 1 refuses it, ISCAB 3 decodes it and CodedSource makes it again bit for bit. A RAR4 archive whose
+// headers and stored file are encrypted under DxWnd's "proxy": RAR 6 refuses it, RAR 7 decodes it and makes it again.
+// ==========================================================================
+TEST(arc_migfix_iscab3_and_rar7_through_the_host) {
+    auto P32 = [](std::vector<uint8_t> &B, size_t At, uint32_t V) { for (int I = 0; I < 4; ++I) B[At + size_t(I)] = uint8_t(V >> (8 * I)); };
+    auto U16 = [](std::vector<uint8_t> &B, unsigned V) { B.push_back(uint8_t(V)); B.push_back(uint8_t(V >> 8)); };
+    auto U32 = [](std::vector<uint8_t> &B, uint32_t V) { for (int I = 0; I < 4; ++I) B.push_back(uint8_t(V >> (8 * I))); };
+    const auto A = AcText(30000, 91), Bv = AcText(1200, 92);
+    {   // ---- ISCAB: a.bin compressed (2-byte-length chunks of raw deflate, 10240 bytes each), flags 6, its bytes plain
+        std::vector<uint8_t> Z;
+        for (size_t At = 0; At < A.size(); At += 10240) {
+            const size_t K = std::min<size_t>(10240, A.size() - At);
+            std::vector<uint8_t> Out(K + 1024);
+            z_stream S{};
+            deflateInit2(&S, 6, Z_DEFLATED, -15, 8, Z_DEFAULT_STRATEGY);
+            S.next_in = const_cast<uint8_t *>(A.data() + At); S.avail_in = uInt(K); S.next_out = Out.data(); S.avail_out = uInt(Out.size());
+            deflate(&S, Z_FINISH);
+            const size_t N = S.total_out;
+            deflateEnd(&S);
+            U16(Z, unsigned(N)); Z.insert(Z.end(), Out.begin(), Out.begin() + long(N));
+        }
+        std::vector<uint8_t> V(512, 0);   // the volume: common header, version 5 volume header, then a.bin, b.bin
+        const uint32_t OffA = 512, OffB = uint32_t(512 + Z.size());
+        V.insert(V.end(), Z.begin(), Z.end()); V.insert(V.end(), Bv.begin(), Bv.end());
+        P32(V, 0, 0x28635349); P32(V, 4, 0x01005201); P32(V, 12, 512); P32(V, 20, 512); P32(V, 28, 0); P32(V, 32, 1);
+        P32(V, 36, OffA); P32(V, 40, uint32_t(A.size())); P32(V, 44, uint32_t(Z.size()));
+        P32(V, 48, OffB); P32(V, 52, uint32_t(Bv.size())); P32(V, 56, uint32_t(Bv.size()));
+        std::vector<uint8_t> H(0x600, 0), Ft(12, 0);   // the header: descriptor at 0x200, file table at 0x600
+        P32(H, 0, 0x28635349); P32(H, 4, 0x01005201); P32(H, 12, 0x200); P32(H, 16, 0x400);
+        const uint32_t Dn = uint32_t(Ft.size()); Ft.push_back('D'); Ft.push_back(0);
+        const uint32_t Na = uint32_t(Ft.size()); for (char C : std::string("a.bin")) Ft.push_back(uint8_t(C)); Ft.push_back(0);
+        const uint32_t Nb = uint32_t(Ft.size()); for (char C : std::string("b.bin")) Ft.push_back(uint8_t(C)); Ft.push_back(0);
+        while (Ft.size() % 8) Ft.push_back(0);
+        P32(Ft, 0, Dn);
+        const struct { uint32_t Name; unsigned Flags; uint32_t Es, Cs, Off; } Fd[2] = {
+            { Na, 6, uint32_t(A.size()), uint32_t(Z.size()), OffA }, { Nb, 0, uint32_t(Bv.size()), uint32_t(Bv.size()), OffB } };
+        for (int I = 0; I < 2; ++I) {
+            P32(Ft, 4 + 4 * size_t(I), uint32_t(Ft.size()));
+            U32(Ft, Fd[I].Name); U32(Ft, 0); U16(Ft, Fd[I].Flags); U32(Ft, Fd[I].Es); U32(Ft, Fd[I].Cs);
+            Ft.resize(Ft.size() + 0x14, 0); U32(Ft, Fd[I].Off); Ft.resize(Ft.size() + 16, 0);
+        }
+        H.insert(H.end(), Ft.begin(), Ft.end());
+        P32(H, 0x200 + 0x0C, 0x400); P32(H, 0x200 + 0x14, uint32_t(Ft.size())); P32(H, 0x200 + 0x18, uint32_t(Ft.size()));
+        P32(H, 0x200 + 0x1C, 1); P32(H, 0x200 + 0x28, 2);
+        const vg_plugin *I1 = plugins::Find("ISCAB", 1), *I3 = plugins::Find("ISCAB", 3);
+        CHECK(I1 != nullptr && I3 != nullptr && I3->nsides == 1);
+        if (I1 && I3) {
+            std::vector<uint8_t> C, R;
+            CHECK(!consoleRoundTrip(*I1, V, C, R, &H));
+            CHECK(consoleRoundTrip(*I3, V, C, R, &H));
+            CHECK(R.size() >= 40 && std::memcmp(R.data() + R.size() - 40, "VGISCAB3", 8) == 0);
+            std::vector<plugins::Member> Ms; std::string Err;
+            MemByteSource Src(V);
+            CHECK(plugins::List(*I3, Src, Ms, Err, { std::make_shared<MemByteSource>(H) }));
+            const plugins::Member *Ma = NxFind(Ms, "D/a.bin"), *Mb = NxFind(Ms, "D/b.bin");
+            CHECK(Ma && Mb && Ma->size == A.size() && Mb->size == Bv.size());
+            if (Ma && Ma->extents.size() == 1 && Ma->extents[0].at + A.size() <= C.size()) CHECK(std::memcmp(C.data() + Ma->extents[0].at, A.data(), A.size()) == 0);
+        }
+    }
+    {   // ---- RAR: marker, main header (flag 0x80), then the file block and the end block each as salt + encrypted header
+        static const unsigned char Salt[8] = { 0 };
+        rc3_key K;
+        CHECK(rc3_derive(&K, "proxy", 5, Salt) == 0);
+        std::vector<uint8_t> F = { 'R', 'a', 'r', '!', 0x1A, 0x07, 0x00 };
+        auto Block = [&](unsigned Type, unsigned Flags, const std::vector<uint8_t> &Hd, bool Enc, const std::vector<uint8_t> &D) {
+            std::vector<uint8_t> X = { 0, 0, uint8_t(Type) }; U16(X, Flags); U16(X, unsigned(7 + Hd.size())); X.insert(X.end(), Hd.begin(), Hd.end());
+            const uint32_t C = uint32_t(crc32(0, X.data() + 2, uInt(X.size() - 2))) & 0xffff;
+            X[0] = uint8_t(C); X[1] = uint8_t(C >> 8);
+            if (Enc) { X.resize((X.size() + 15) & ~size_t(15), 0); rc3_encrypt(&K, X.data(), X.size()); F.insert(F.end(), Salt, Salt + 8); }
+            F.insert(F.end(), X.begin(), X.end()); F.insert(F.end(), D.begin(), D.end());
+        };
+        Block(0x73, 0x80, { 0, 0, 0, 0, 0, 0 }, false, {});
+        std::vector<uint8_t> D = Bv;
+        D.resize((D.size() + 15) & ~size_t(15), 0x5A);
+        rc3_encrypt(&K, D.data(), D.size());
+        std::vector<uint8_t> Hd;
+        U32(Hd, uint32_t(D.size())); U32(Hd, uint32_t(Bv.size())); Hd.push_back(2); U32(Hd, uint32_t(crc32(0, Bv.data(), uInt(Bv.size()))));
+        U32(Hd, 0); Hd.push_back(29); Hd.push_back(0x30); U16(Hd, 9); U32(Hd, 0x20);
+        for (char C : std::string("dll\\a.dll")) Hd.push_back(uint8_t(C));
+        Hd.insert(Hd.end(), Salt, Salt + 8);
+        Block(0x74, 0x8000 | 0x04 | 0x400, Hd, true, D);
+        Block(0x7B, 0x4000, {}, true, {});
+        NxCoded X = NxRound("RAR", 7, F);
+        CHECK(X.Ok && AcAt(X.Ms, "dll/a.dll", X.C, Bv));
+        const vg_plugin *R6 = plugins::Find("RAR", 6);
+        CHECK(R6 != nullptr);
+        if (R6) {
+            PcW Cw, Rw; vg_writer CW{ &Cw, PcW::Put }, RW{ &Rw, PcW::Put };
+            vg_reader Rd = PcReader(F);
+            char E[256] = "";
+            CHECK(R6->decode(&Rd, &CW, &RW, E, sizeof E) == VG_ERR);
+        }
+    }
 }
