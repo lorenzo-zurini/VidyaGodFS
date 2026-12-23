@@ -807,7 +807,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_sovl,
     &vg_plugin_squashfs,
     &vg_plugin_starkit,
-    &vg_plugin_stuffit,   /* arc-stuffit */
+    &vg_plugin_stuffit,
     &vg_plugin_szdd,
     &vg_plugin_t17dir,
     &vg_plugin_t3csc,
