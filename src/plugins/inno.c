@@ -97,6 +97,38 @@
  * decodes them in turn. A file entry that already takes that path keeps it, and the member is "{srcexe}~2" (or ~3, …).
  * A data-less setup program still lists nothing (its bytes are all in the record).
  *
+ * VERSION 3 of INNOEXE (arc-galaxy, 12-24) is version 2 with GOG's "Galaxy" installers decoded: each of their {tmp} hash
+ * files is a zlib stream (RFC 1950) of one PART of one game file, inflated by the installer's script after Inno has
+ * installed it. The setup data says which: a file entry whose AfterInstall and BeforeInstall scripts are exactly
+ *     after_install('<MD5 of the part, inflated>', <stored size>, <inflated size>)
+ *     before_install('<MD5 of the whole file>', '<its path under {app}>', <number of parts N>)
+ * (or the _dependency forms of either, the redistributables') is a file's FIRST part, and the N - 1 file entries right
+ * after it, each with the after script alone, are its other parts in order (GOG cuts files over 10 MiB into 10 MiB
+ * parts). Such a file (a TARGET) is one member, "{app}/" and its path (Pascal's '' one quote, '\' and '/' separating
+ * parts as above), listed where its first part's file entry is, its extents its parts' inflated bytes in part order: so
+ * the game file has its own CID, and a part's file entries are not listed. A target is kept only when the headers alone
+ * say its parts are what they claim: each part's data entry stored (not compressed by Inno, not filtered, not encrypted),
+ * its bytes from its chunk's start and exactly its stored size, at least 7 bytes, its inflated size at most 1032 times
+ * that plus 1024; a file of one part whose two MD5s are the same; every data entry of its parts' chunks a part of the
+ * same size, inflated size and MD5 in every target that uses it; and no file entry outside the kept targets installing
+ * those data entries as they are. Targets that break a rule are dropped until none does (at most 64 rounds, then none is
+ * kept); a part file entry that is in no kept target (a stray part, a file missing parts) is listed as version 2 lists it
+ * (its {tmp} name, its zlib stream). Data entries are grouped by chunk by their first slice and start.
+ *
+ * Its CONTENT is version 2's, but each kept part's chunk is there as its INFLATED bytes (the size its after script says)
+ * instead of its stored zlib stream. Its RECORD is of LAYOUT 2 when the setup has any kept target (else layout 1, the
+ * very bytes versions 1 and 2 write): the index's first number is 2, and a part's chunk (how 3) gives, after its place
+ * and sizes, its inflated size, its 2-byte zlib header, where its DEFLATE UNIT is in the record (deflate.h: the stream
+ * from after the header to the chunk's end, the Adler-32 its tail; the zlib family's setting when zlib makes it again,
+ * zfamily.h, else 7-Zip's emulation, the model or the tokens), that unit's length and its stream's bytes. Decode checks
+ * each part's header, that it inflates to exactly the size its script says with its script's MD5, the data entry's
+ * SHA-1 over the stored bytes, and each multi-part file's MD5 over its parts joined (when its parts come in part order,
+ * as GOG writes them); any of these failing refuses the installer (version 2 takes it). Versions 1 and 2 refuse a record
+ * of layout 2; version 3 reads both layouts. Data-less setup programs are as in version 2. VERSION 2 of INNO is the same
+ * for slices (GOG's bigger Galaxy installers: Imperator: Rome's setup and its -1.bin); INNO 1 refuses layout 2 records.
+ * Random access in a part: its unit is a checkpoint (each part at most 10 MiB inflated); a family unit's encoder keeps
+ * its own checkpoints as it runs forward, a token unit is read from its stream's start.
+ *
  * Member paths: a file entry's destination as Inno has it, UTF-16 made UTF-8, with '\' and '/' both separating parts
  * (so "{app}\data\a.dat" is "{app}/data/a.dat": Inno's constants stay as the text of the first part); empty and "."
  * parts dropped, ".." made "%2E%2E", control characters %XX, an empty name "%2E". File entries with no data entry (the
@@ -105,8 +137,11 @@
  * entry order, and the same path for the same data entry twice is one member.
  */
 #include "vgplugin.h"
+#include "deflate.h"
 #include "lzmadec.h"
 #include "lzmaenc.h"
+#include "md5.h"
+#include "zfamily.h"
 
 #include <zlib.h>
 
@@ -133,7 +168,7 @@
 
 enum { MODE_SLICES = 0, MODE_EXE = 1 };
 enum { C_STORED = 0, C_ZLIB = 1, C_BZIP2 = 2, C_LZMA1 = 3, C_LZMA2 = 4 };    /* the setup header's compression */
-enum { H_STORED = 0, H_LZMA2 = 1, H_ZLIB = 2 };                              /* how a chunk is made */
+enum { H_STORED = 0, H_LZMA2 = 1, H_ZLIB = 2, H_GALAXY = 3 };                /* how a chunk is made (H_GALAXY: INNOEXE 3) */
 enum { G_BYTES = 0, G_TRAILER = 1 };                                         /* a gap's bytes: kept, or Inno's 2 */
 #define DF_CALL 0x10u
 #define DF_ENCRYPTED 0x40u
@@ -369,7 +404,11 @@ typedef struct dentry {
     uint8_t sha1[20];
     uint32_t flags;
 } dentry;
-typedef struct fentry { uint32_t loc; size_t name, namelen; } fentry;   /* name: in the names pool, UTF-16LE */
+/* name, aft, bef: in the first setup block, UTF-16LE (aft, bef: the AfterInstall and BeforeInstall scripts, which GOG's
+ * Galaxy installers use to join their parts: INNOEXE 3) */
+typedef struct fentry { uint32_t loc; size_t name, namelen, aft, aftlen, bef, beflen; } fentry;
+/* (INNOEXE 3) a GOG Galaxy target: a game file made of the parts in file entries f0 .. f0 + n - 1 */
+typedef struct gtarget { uint32_t f0, n; size_t path, pathlen; uint8_t md5[16]; } gtarget;
 
 typedef struct setup {
     int ver;
@@ -379,6 +418,11 @@ typedef struct setup {
     dentry *d;
     fentry *f;
     uint8_t *h;                      /* the first setup block, decoded (the file entries' names point into it) */
+    /* (INNOEXE 3) GOG Galaxy parts, from the file entries' scripts (galaxy_build); NULL when it has not run */
+    uint64_t *gusize;                /* each data entry: its part's inflated size, or UINT64_MAX when it is not a part */
+    uint8_t *gmd5;                   /* each data entry: its part's MD5, inflated (16 bytes) */
+    uint32_t ngt; gtarget *gt;       /* the targets */
+    uint32_t *gfile, *gpart;         /* each file entry: its target (UINT32_MAX: none) and which part it is */
 } setup;
 
 /* A setup data version read. The setup header's first block: nstr strings, the 16 entry counts, the Windows version
@@ -402,7 +446,12 @@ static const sver kVersions[] = {
     { "Inno Setup Setup Data (6.3.0)", 630, 36, 82, 64, 75 },       /* 6.3.0 to 6.3.3: every 6.3 build is Unicode */
 };
 
-static void setup_free(setup *S) { free(S->d); free(S->f); free(S->h); memset(S, 0, sizeof *S); }
+static void setup_free(setup *S)
+{
+    free(S->d); free(S->f); free(S->h);
+    free(S->gusize); free(S->gmd5); free(S->gt); free(S->gfile); free(S->gpart);
+    memset(S, 0, sizeof *S);
+}
 
 static const sver *version_of(const char *id)
 {
@@ -511,10 +560,18 @@ static int setup_parse(const vg_reader *r, setup *S, char *err, size_t errlen)
     if (!S->f) { buf_free(&h2); return fail(err, errlen, "out of memory"); }
     for (uint32_t i = 0; i < S->nf && !c.bad; i++) {
         const uint8_t *dst = NULL;
-        for (int j = 0; j < 10; j++) { const uint8_t *s = cur_str(&c, &len); if (j == 1) { dst = s; S->f[i].namelen = len; } }
+        const uint8_t *aft = NULL, *bef = NULL;
+        for (int j = 0; j < 10; j++) {
+            const uint8_t *s = cur_str(&c, &len);
+            if (j == 1) { dst = s; S->f[i].namelen = len; }
+            if (j == 8) { aft = s; S->f[i].aftlen = len; }
+            if (j == 9) { bef = s; S->f[i].beflen = len; }
+        }
         const uint8_t *q = cur_take(&c, 43);
         if (c.bad || !q) break;
         S->f[i].name = (size_t)(dst - h1.p);
+        S->f[i].aft = aft ? (size_t)(aft - h1.p) : 0;
+        S->f[i].bef = bef ? (size_t)(bef - h1.p) : 0;
         S->f[i].loc = le32(q + 20);
     }
     if (c.bad) { buf_free(&h2); return fail(err, errlen, "the setup header's entries are cut short"); }
@@ -562,6 +619,196 @@ static int dataless_parse(const vg_reader *r, char *err, size_t errlen)
     return VG_OK;
 }
 
+/* ------------------------------------------------------------------------------------------------------------------ */
+/* (INNOEXE 3) GOG Galaxy parts: the file entries' scripts                                                              */
+
+/* a cursor over a UTF-16LE script, in code units */
+typedef struct u16c { const uint8_t *p; size_t n, i; } u16c;
+static int u16_lit(u16c *c, const char *s)
+{
+    const size_t k = strlen(s);
+    if (k > c->n - c->i) return 0;
+    for (size_t j = 0; j < k; j++) if (le16(c->p + 2 * (c->i + j)) != (uint8_t)s[j]) return 0;
+    c->i += k;
+    return 1;
+}
+static int u16_hex(u16c *c, uint8_t out[16])
+{
+    if (32 > c->n - c->i) return 0;
+    for (int j = 0; j < 32; j++) {
+        const uint32_t u = le16(c->p + 2 * (c->i + j));
+        const int v = u >= '0' && u <= '9' ? (int)(u - '0') : u >= 'a' && u <= 'f' ? (int)(u - 'a' + 10) : u >= 'A' && u <= 'F' ? (int)(u - 'A' + 10) : -1;
+        if (v < 0) return 0;
+        if (j % 2 == 0) out[j / 2] = (uint8_t)(v << 4); else out[j / 2] |= (uint8_t)v;
+    }
+    c->i += 32;
+    return 1;
+}
+static int u16_num(u16c *c, uint64_t *v)
+{
+    size_t k = 0;
+    *v = 0;
+    while (c->i < c->n && k < 16) {
+        const uint32_t u = le16(c->p + 2 * c->i);
+        if (u < '0' || u > '9') break;
+        *v = *v * 10 + (u - '0'); c->i++; k++;
+    }
+    return k > 0;
+}
+
+/* after_install('<MD5 of the part, inflated>', <stored size>, <inflated size>) (or after_install_dependency): 1 when the
+ * script is exactly that */
+static int parse_after(const uint8_t *p, size_t n, uint8_t md5[16], uint64_t *cs, uint64_t *us)
+{
+    if (n % 2) return 0;
+    u16c c = { p, n / 2, 0 };
+    if (!u16_lit(&c, "after_install")) return 0;
+    u16_lit(&c, "_dependency");
+    return u16_lit(&c, "('") && u16_hex(&c, md5) && u16_lit(&c, "', ") && u16_num(&c, cs) && u16_lit(&c, ", ") && u16_num(&c, us)
+        && u16_lit(&c, ")") && c.i == c.n;
+}
+/* before_install('<MD5 of the whole file>', '<its path>', <number of parts>) (or before_install_dependency): 1 when the
+ * script is exactly that; the path (Pascal's '' for a quote kept) as [*at, *at + *len) bytes of p */
+static int parse_before(const uint8_t *p, size_t n, uint8_t md5[16], size_t *at, size_t *len, uint64_t *parts)
+{
+    if (n % 2) return 0;
+    u16c c = { p, n / 2, 0 };
+    if (!u16_lit(&c, "before_install")) return 0;
+    u16_lit(&c, "_dependency");
+    if (!u16_lit(&c, "('") || !u16_hex(&c, md5) || !u16_lit(&c, "', '")) return 0;
+    const size_t s = c.i;
+    for (;;) {
+        if (c.i >= c.n) return 0;
+        if (le16(p + 2 * c.i) == '\'') {
+            if (c.i + 1 < c.n && le16(p + 2 * (c.i + 1)) == '\'') { c.i += 2; continue; }
+            break;
+        }
+        c.i++;
+    }
+    if (c.i == s) return 0;
+    *at = 2 * s; *len = 2 * (c.i - s);
+    return u16_lit(&c, "', ") && u16_num(&c, parts) && u16_lit(&c, ")") && c.i == c.n;
+}
+
+typedef struct gkey { uint64_t key; uint32_t d; } gkey;
+static int gkey_cmp(const void *a, const void *b)
+{
+    const gkey *x = a, *y = b;
+    if (x->key != y->key) return x->key < y->key ? -1 : 1;
+    return x->d < y->d ? -1 : x->d > y->d;
+}
+
+#define INNO_GX_ROUNDS 64u
+
+/* The GOG Galaxy targets of a setup (the rule at the top, INNOEXE 3): S->gusize and the rest filled in (none found is not
+ * an error: every gusize is then UINT64_MAX) */
+static int galaxy_build(setup *S, char *err, size_t errlen)
+{
+    const uint32_t nf = S->nf, nd = S->nd;
+    typedef struct gf { uint8_t pm[16], wm[16]; uint64_t cs, us, n; size_t path, plen; uint8_t a, b; } gf;
+    gf *F = zalloc_n(nf, sizeof *F);
+    gtarget *T = zalloc_n(nf, sizeof *T);
+    uint8_t *alive = zalloc_n(nf, 1), *claim = zalloc_n(nd, 1), *conf = zalloc_n(nd, 1);
+    uint64_t *cus = zalloc_n(nd, sizeof *cus);
+    uint8_t *cmd5 = zalloc_n(nd, 16);
+    gkey *K = zalloc_n(nd, sizeof *K);
+    S->gfile = zalloc_n(nf, sizeof *S->gfile); S->gpart = zalloc_n(nf, sizeof *S->gpart);
+    S->gusize = zalloc_n(nd, sizeof *S->gusize); S->gmd5 = zalloc_n(nd, 16);
+    int rc = VG_ERR;
+    if (!F || !T || !alive || !claim || !conf || !cus || !cmd5 || !K || !S->gfile || !S->gpart || !S->gusize || !S->gmd5) { fail(err, errlen, "out of memory"); goto out; }
+    for (uint32_t i = 0; i < nf; i++) {
+        S->gfile[i] = UINT32_MAX;
+        if (S->f[i].loc >= nd) continue;
+        F[i].a = (uint8_t)parse_after(S->h + S->f[i].aft, S->f[i].aftlen, F[i].pm, &F[i].cs, &F[i].us);
+        F[i].b = (uint8_t)parse_before(S->h + S->f[i].bef, S->f[i].beflen, F[i].wm, &F[i].path, &F[i].plen, &F[i].n);
+        F[i].path += S->f[i].bef;
+    }
+    /* the targets: a file entry with both scripts, then the entries of its other parts (the after script alone) */
+    uint32_t nt = 0;
+    for (uint32_t i = 0; i < nf;) {
+        int ok = F[i].a && F[i].b && F[i].n >= 1 && F[i].n <= nf - i;
+        for (uint64_t j = 1; ok && j < F[i].n; j++) if (!F[i + j].a || F[i + j].b || S->f[i + j].loc >= nd) ok = 0;
+        if (!ok) { i++; continue; }
+        gtarget *G = &T[nt];
+        G->f0 = i; G->n = (uint32_t)F[i].n; G->path = F[i].path; G->pathlen = F[i].plen;
+        memcpy(G->md5, F[i].wm, 16);
+        /* one part: the whole file is the part; and each part's data entry stored as it is, the stored size its own */
+        alive[nt] = G->n > 1 || memcmp(F[i].wm, F[i].pm, 16) == 0;
+        for (uint32_t j = 0; j < G->n; j++) {
+            const gf *P = &F[i + j];
+            const dentry *D = &S->d[S->f[i + j].loc];
+            if ((D->flags & (DF_COMPRESSED | DF_CALL | DF_ENCRYPTED)) || D->sub != 0 || D->size != P->cs || P->cs < 7 || P->us > P->cs * 1032 + 1024) alive[nt] = 0;
+            S->gfile[i + j] = nt; S->gpart[i + j] = j;
+        }
+        nt++;
+        i += G->n;
+    }
+    /* the data entries by chunk (the same first slice and start: the same chunk) */
+    for (uint32_t d = 0; d < nd; d++) { K[d].key = (uint64_t)S->d[d].first << 32 | S->d[d].start; K[d].d = d; }
+    qsort(K, nd, sizeof *K, gkey_cmp);
+    /* drop every target that a data entry's other uses contradict, until none does */
+    uint32_t round = 0;
+    for (;; round++) {
+        if (round == INNO_GX_ROUNDS) { memset(alive, 0, nf); break; }
+        memset(claim, 0, nd); memset(conf, 0, nd);
+        for (uint32_t t = 0; t < nt; t++) {
+            if (!alive[t]) continue;
+            for (uint32_t j = 0; j < T[t].n; j++) {
+                const uint32_t f = T[t].f0 + j, d = S->f[f].loc;
+                if (!claim[d]) { claim[d] = 1; cus[d] = F[f].us; memcpy(cmd5 + 16 * (size_t)d, F[f].pm, 16); }
+                else if (cus[d] != F[f].us || memcmp(cmd5 + 16 * (size_t)d, F[f].pm, 16) != 0) conf[d] = 1;
+            }
+        }
+        /* a file entry outside the targets that installs a part's bytes as they are */
+        for (uint32_t i = 0; i < nf; i++) {
+            const uint32_t d = S->f[i].loc;
+            if (d < nd && claim[d] && (S->gfile[i] == UINT32_MAX || !alive[S->gfile[i]])) conf[d] = 1;
+        }
+        /* a chunk of a part holds that part alone (every data entry of it the same part) */
+        for (uint32_t a = 0; a < nd;) {
+            uint32_t b = a + 1;
+            while (b < nd && K[b].key == K[a].key) b++;
+            int any = 0, mixed = 0;
+            const dentry *D0 = &S->d[K[a].d];
+            for (uint32_t k = a; k < b; k++) {
+                const uint32_t d = K[k].d;
+                if (claim[d]) any = 1; else mixed = 1;
+                if (S->d[d].sub != D0->sub || S->d[d].size != D0->size) mixed = 1;
+                if (claim[d] && claim[K[a].d] && (cus[d] != cus[K[a].d] || memcmp(cmd5 + 16 * (size_t)d, cmd5 + 16 * (size_t)K[a].d, 16) != 0)) mixed = 1;
+            }
+            if (any && mixed) for (uint32_t k = a; k < b; k++) if (claim[K[k].d]) conf[K[k].d] = 1;
+            a = b;
+        }
+        int changed = 0;
+        for (uint32_t t = 0; t < nt; t++) {
+            if (!alive[t]) continue;
+            for (uint32_t j = 0; j < T[t].n; j++) if (conf[S->f[T[t].f0 + j].loc]) { alive[t] = 0; changed = 1; break; }
+        }
+        if (!changed) break;
+    }
+    /* what is kept */
+    uint32_t *remap = zalloc_n(nt, sizeof *remap);
+    if (!remap) { fail(err, errlen, "out of memory"); goto out; }
+    S->ngt = 0;
+    for (uint32_t t = 0; t < nt; t++) { remap[t] = alive[t] ? S->ngt : UINT32_MAX; if (alive[t]) T[S->ngt++] = T[t]; }
+    for (uint32_t i = 0; i < nf; i++) if (S->gfile[i] != UINT32_MAX) S->gfile[i] = remap[S->gfile[i]];
+    free(remap);
+    for (uint32_t d = 0; d < nd; d++) {
+        S->gusize[d] = UINT64_MAX;
+        memset(S->gmd5 + 16 * (size_t)d, 0, 16);
+    }
+    for (uint32_t t = 0; t < S->ngt; t++)
+        for (uint32_t j = 0; j < T[t].n; j++) {
+            const uint32_t f = T[t].f0 + j, d = S->f[f].loc;
+            S->gusize[d] = F[f].us; memcpy(S->gmd5 + 16 * (size_t)d, F[f].pm, 16);
+        }
+    S->gt = T; T = NULL;
+    rc = VG_OK;
+out:
+    free(F); free(T); free(alive); free(claim); free(conf); free(cus); free(cmd5); free(K);
+    return rc;
+}
+
 /* a file entry's destination as a member path (the rule at the top); NULL, or why not */
 static const char *dest_path(const uint8_t *u16, size_t n, char *out, size_t *on)
 {
@@ -606,9 +853,10 @@ static const char *dest_path(const uint8_t *u16, size_t n, char *out, size_t *on
 typedef struct region { uint64_t at, n; } region;   /* a filtered file in its chunk's decoded stream */
 typedef struct chunk {
     uint64_t dpos, csize, ulen, cstart;   /* its "zlb\x1a" in the data stream; its sizes; its decoded bytes' place */
+    uint64_t clen;                        /* its bytes in the content: ulen, or a Galaxy part's inflated size */
     uint32_t e0, ne;                      /* its data entries: ord[e0 .. e0 + ne), by suboffset */
     uint32_t r0, nr;                      /* its filtered files: rg[r0 .. r0 + nr) */
-    uint32_t how;                         /* H_STORED, H_LZMA2 or H_ZLIB */
+    uint32_t how;                         /* H_STORED, H_LZMA2, H_ZLIB or H_GALAXY (a stored GOG Galaxy part) */
 } chunk;
 typedef struct layout {
     int mode;
@@ -674,6 +922,13 @@ static void sort_ord(const setup *S, const uint64_t *dp, uint32_t *v, uint32_t *
     memcpy(v, tmp, n * sizeof *v);
 }
 
+/* how a data entry's chunk is made (a GOG Galaxy part: only once galaxy_build has run, INNOEXE 3) */
+static uint32_t how_of(const setup *S, uint32_t e)
+{
+    if (S->gusize && S->gusize[e] != UINT64_MAX) return H_GALAXY;
+    return (S->d[e].flags & DF_COMPRESSED) ? (S->comp == C_LZMA2 ? H_LZMA2 : H_ZLIB) : H_STORED;
+}
+
 /* The layout of the data from the setup (and, MODE_SLICES, the slices' sizes; ssize is taken over). */
 static int layout_build(const setup *S, int mode, uint64_t size, uint32_t ns, uint64_t *ssize, layout *L, char *err, size_t errlen)
 {
@@ -731,12 +986,12 @@ static int layout_build(const setup *S, int mode, uint64_t size, uint32_t ns, ui
         const uint32_t e = L->ord[i];
         chunk *C = &L->c[L->nc];
         C->dpos = dp[e]; C->csize = S->d[e].csize; C->e0 = i; C->r0 = nr;
-        C->how = (S->d[e].flags & DF_COMPRESSED) ? (S->comp == C_LZMA2 ? H_LZMA2 : H_ZLIB) : H_STORED;
+        C->how = how_of(S, e);
         uint32_t j = i;
         uint64_t ulen = 0, rend = 0;
         for (; j < S->nd && dp[L->ord[j]] == C->dpos; j++) {
             const dentry *D = &S->d[L->ord[j]];
-            const uint32_t how = (D->flags & DF_COMPRESSED) ? (S->comp == C_LZMA2 ? H_LZMA2 : H_ZLIB) : H_STORED;
+            const uint32_t how = how_of(S, L->ord[j]);
             if (D->csize != C->csize || how != C->how) { fail(err, errlen, "data entries %u and %u share a chunk but not its size or compression", e, L->ord[j]); goto out; }
             if (D->sub + D->size > ulen) ulen = D->sub + D->size;
             L->dchunk[L->ord[j]] = L->nc;
@@ -748,6 +1003,7 @@ static int layout_build(const setup *S, int mode, uint64_t size, uint32_t ns, ui
             }
         }
         C->ne = j - i; C->nr = nr - C->r0; C->ulen = ulen;
+        C->clen = C->how == H_GALAXY ? S->gusize[e] : ulen;
         /* a data entry that touches a filtered file is that very file, filtered: the content holds it unfiltered */
         for (uint32_t q = i; q < j; q++) {
             const dentry *D = &S->d[L->ord[q]];
@@ -757,11 +1013,11 @@ static int layout_build(const setup *S, int mode, uint64_t size, uint32_t ns, ui
                 fail(err, errlen, "data entry %u overlaps a filtered file of its chunk", L->ord[q]); goto out;
             }
         }
-        if (C->how == H_STORED && ulen != C->csize) { fail(err, errlen, "a stored chunk of %llu bytes holds %llu", (unsigned long long)C->csize, (unsigned long long)ulen); goto out; }
+        if ((C->how == H_STORED || C->how == H_GALAXY) && ulen != C->csize) { fail(err, errlen, "a stored chunk of %llu bytes holds %llu", (unsigned long long)C->csize, (unsigned long long)ulen); goto out; }
         if (C->how == H_LZMA2 && C->csize < 2) { fail(err, errlen, "an LZMA2 chunk of %llu bytes", (unsigned long long)C->csize); goto out; }
         if (L->nc && L->c[L->nc - 1].dpos + 4 + L->c[L->nc - 1].csize > C->dpos) { fail(err, errlen, "two chunks overlap at %llu", (unsigned long long)C->dpos); goto out; }
         C->cstart = cs;
-        cs += ulen;
+        cs += C->clen;
         if (cs - L->head > (L->size < (1ull << 40) ? L->size * 1024 + (64ull << 20) : 1ull << 50)) { fail(err, errlen, "the chunks decode to more than 1024 times the container"); goto out; }
         L->nc++;
         i = j;
@@ -1130,9 +1386,12 @@ static int z_candidates(unsigned cmf, unsigned flg, uint64_t *k)
 
 /* bs0, nbs: an LZMA2 chunk in blocks: where its blocks 1, 2, … start in its stream (the encoder's checkpoints), in the
  * index's bs from bs0 */
-typedef struct ichunk { uint64_t dpos, csize, ulen, knob, made, xat, bs0; uint32_t how, nbs; } ichunk;
+/* clen, zh, uat, un, used: (layout 2) a GOG Galaxy part: its inflated size, its zlib header (2 bytes), its deflate unit's
+ * record bytes [uat, uat + un), and its deflate stream's bytes */
+typedef struct ichunk { uint64_t dpos, csize, ulen, knob, made, xat, bs0, clen, zh, uat, un, used; uint32_t how, nbs; } ichunk;
 typedef struct igap { uint64_t n, at; uint32_t kind; } igap;
 typedef struct rindex_t {
+    uint32_t ver;                    /* the record's layout: 1, or 2 (INNOEXE 3: with GOG Galaxy parts) */
     uint32_t mode, ns, nc;
     uint64_t size, side_size, dsize;
     uint32_t side_crc;
@@ -1148,7 +1407,7 @@ static uint64_t index_bs(const rindex_t *X, const ichunk *C, uint32_t j) { uint6
 
 static void index_write(const rindex_t *X, buf *b)
 {
-    buf_v(b, 1); buf_v(b, X->mode); buf_v(b, X->size); buf_v(b, X->side_size); buf_v(b, X->side_crc); buf_v(b, X->dsize);
+    buf_v(b, X->ver); buf_v(b, X->mode); buf_v(b, X->size); buf_v(b, X->side_size); buf_v(b, X->side_crc); buf_v(b, X->dsize);
     buf_v(b, X->ns);
     for (uint32_t k = 0; k < X->ns; k++) buf_v(b, X->ssize[k]);
     buf_v(b, X->nc);
@@ -1159,7 +1418,8 @@ static void index_write(const rindex_t *X, buf *b)
         if (k == X->nc) break;
         const ichunk *C = &X->c[k];
         buf_v(b, C->dpos); buf_v(b, C->csize); buf_v(b, C->ulen); buf_u8(b, C->how);
-        if (C->how != H_STORED) {
+        if (C->how == H_GALAXY) { buf_v(b, C->clen); buf_v(b, C->zh); buf_v(b, C->uat); buf_v(b, C->un); buf_v(b, C->used); }
+        else if (C->how != H_STORED) {
             buf_v(b, C->knob); buf_v(b, C->made);
             if (C->made < C->csize) buf_v(b, C->xat);
             if (C->how == H_LZMA2 && (C->knob & KNOB_LZ_BLOCKS)) {
@@ -1175,7 +1435,9 @@ static int index_parse(rindex_t *X, const uint8_t *p, size_t n, uint64_t recsize
 {
     memset(X, 0, sizeof *X);
     cur c = { p, n, 0, 0 };
-    if (cur_v(&c) != 1) return fail(err, errlen, "the record's index is not version 1's");
+    const uint64_t ver = cur_v(&c);
+    if (ver != 1 && ver != 2) return fail(err, errlen, "the record's index is not of layout 1 or 2");
+    X->ver = (uint32_t)ver;
     X->mode = (uint32_t)cur_v(&c); X->size = cur_v(&c); X->side_size = cur_v(&c); X->side_crc = (uint32_t)cur_v(&c); X->dsize = cur_v(&c);
     uint64_t ns = cur_v(&c);
     if (c.bad || X->mode > MODE_EXE || ns > INNO_MAX_SLICES || ns > n) return fail(err, errlen, "the record's index does not read");
@@ -1196,8 +1458,13 @@ static int index_parse(rindex_t *X, const uint8_t *p, size_t n, uint64_t recsize
         if (k == X->nc) break;
         ichunk *C = &X->c[k];
         C->dpos = cur_v(&c); C->csize = cur_v(&c); C->ulen = cur_v(&c); C->how = cur_u8(&c);
-        if (C->how > H_ZLIB) c.bad = 1;
+        if (C->how > (X->ver == 2 ? H_GALAXY : H_ZLIB)) c.bad = 1;
         if (C->how == H_STORED) C->made = C->csize;
+        else if (C->how == H_GALAXY) {
+            C->made = C->csize;
+            C->clen = cur_v(&c); C->zh = cur_v(&c); C->uat = cur_v(&c); C->un = cur_v(&c); C->used = cur_v(&c);
+            if (C->clen > (1ull << 50) || C->zh > 0xFFFF || C->uat > recsize || C->un > recsize - C->uat || C->csize < 2 || C->used > C->csize - 2) c.bad = 1;
+        }
         else {
             C->knob = cur_v(&c); C->made = cur_v(&c);
             if (C->made > C->csize) c.bad = 1;
@@ -1245,6 +1512,7 @@ static int index_matches(const rindex_t *X, const layout *L)
     for (uint32_t k = 0; k < X->nc; k++) {
         const ichunk *I = &X->c[k]; const chunk *C = &L->c[k];
         if (I->dpos != C->dpos || I->csize != C->csize || I->ulen != C->ulen || I->how != C->how) return 0;
+        if (C->how == H_GALAXY && I->clen != C->clen) return 0;
         const uint64_t end = C->dpos + 4 + C->csize, next = k + 1 < L->nc ? L->c[k + 1].dpos : L->dsize;
         if (X->g[k + 1].n != next - end) return 0;
     }
@@ -1254,7 +1522,8 @@ static int index_matches(const rindex_t *X, const layout *L)
 /* ------------------------------------------------------------------------------------------------------------------ */
 /* list                                                                                                                 */
 
-typedef struct lmem { char *p; uint32_t n; uint32_t loc; } lmem;   /* loc: its data entry, or UINT32_MAX for a folder */
+/* loc: its data entry, or UINT32_MAX for a folder; tgt: (INNOEXE 3) its GOG Galaxy target, or UINT32_MAX */
+typedef struct lmem { char *p; uint32_t n; uint32_t loc, tgt; } lmem;
 
 static int lmem_cmp(const void *a, const void *b)
 {
@@ -1279,27 +1548,59 @@ static lmem *sset_find(sset *S, const char *p, size_t n)
 
 #define LOC_SRCEXE (UINT32_MAX - 1u)   /* (INNOEXE 2) the member of the setup program's own bytes */
 
+/* (INNOEXE 3) a target's path as a file entry's destination would be: "{app}\" and the path its script names (Pascal's
+ * '' made one quote), UTF-16LE, into u */
+static int target_dest(const setup *S, const gtarget *G, buf *u)
+{
+    static const char APP[] = "{app}\\";
+    u->n = 0;
+    for (const char *a = APP; *a; a++) { buf_u8(u, (uint8_t)*a); buf_u8(u, 0); }
+    const uint8_t *p = S->h + G->path;
+    for (size_t i = 0; i + 1 < G->pathlen; i += 2) {
+        buf_put(u, p + i, 2);
+        if (le16(p + i) == '\'' && i + 3 < G->pathlen && le16(p + i + 2) == '\'') i += 2;
+    }
+    return u->oom ? VG_ERR : VG_OK;
+}
+
 /* the members; srcexe > 0 (INNOEXE 2): also "{srcexe}", content [0, srcexe), named after Inno's constant for the setup
- * program (when a file entry takes that path, "{srcexe}~2", …) */
+ * program (when a file entry takes that path, "{srcexe}~2", …); with galaxy_build's targets (INNOEXE 3), each target one
+ * member at its own path, its extents its parts' inflated bytes in part order, where its first part's file entry is */
 static int inno_members(const setup *S, const layout *L, uint64_t srcexe, vg_member_fn fn, void *user, char *err, size_t errlen)
 {
     int rc = VG_ERR;
     char tmp[VG_MAX_PATH + 16];
-    buf pool = { 0 };
+    buf pool = { 0 }, u16 = { 0 };
     size_t *at = zalloc_n(S->nf, sizeof *at), *len = zalloc_n(S->nf, sizeof *len);
     sset Set = { 0 };
     buf names = { 0 };
     lmem *m = NULL;
+    vg_extent *xs = NULL;
     size_t nm = 0;
+    uint32_t maxparts = 1;
     if (!at || !len) { fail(err, errlen, "out of memory"); goto out; }
+    for (uint32_t t = 0; t < S->ngt; t++) if (S->gt[t].n > maxparts) maxparts = S->gt[t].n;
+    xs = zalloc_n(maxparts, sizeof *xs);
+    if (!xs) { fail(err, errlen, "out of memory"); goto out; }
+    /* each item's key: a file entry's data entry, or its target */
+#define TGT_OF(i) (S->gfile ? S->gfile[i] : UINT32_MAX)
     /* every listed file's path, and every folder they imply */
     size_t nfold = 0;
     for (uint32_t i = 0; i < S->nf; i++) {
         at[i] = SIZE_MAX;
         if (S->f[i].loc >= S->nd) continue;
         size_t on;
-        const char *why = dest_path(S->h + S->f[i].name, S->f[i].namelen, tmp, &on);
-        if (why) { fail(err, errlen, "file entry %u's destination %s", i, why); goto out; }
+        const char *why;
+        const uint32_t t = TGT_OF(i);
+        if (t != UINT32_MAX) {
+            if (S->gpart[i] != 0) continue;   /* a later part: its target is listed where its first part is */
+            if (target_dest(S, &S->gt[t], &u16)) { fail(err, errlen, "out of memory"); goto out; }
+            why = dest_path(u16.p, u16.n, tmp, &on);
+            if (why) { fail(err, errlen, "file entry %u's GOG Galaxy path %s", i, why); goto out; }
+        } else {
+            why = dest_path(S->h + S->f[i].name, S->f[i].namelen, tmp, &on);
+            if (why) { fail(err, errlen, "file entry %u's destination %s", i, why); goto out; }
+        }
         at[i] = pool.n; len[i] = on;
         buf_put(&pool, tmp, on + 1);
         for (size_t k = 0; k < on; k++) if (tmp[k] == '/') nfold++;
@@ -1317,16 +1618,17 @@ static int inno_members(const setup *S, const layout *L, uint64_t srcexe, vg_mem
         for (size_t k = 0; k < len[i]; k++) {
             if (p[k] != '/') continue;
             lmem *e = sset_find(&Set, p, k);
-            if (!e->p) { e->p = (char *)p; e->n = (uint32_t)k; e->loc = UINT32_MAX; Set.n++; m[nm++] = *e; }
+            if (!e->p) { e->p = (char *)p; e->n = (uint32_t)k; e->loc = UINT32_MAX; e->tgt = UINT32_MAX; Set.n++; m[nm++] = *e; }
         }
     }
     /* the files, in file entry order: a taken path gets ~2, ~3, … */
     for (uint32_t i = 0; i < S->nf; i++) {
         if (at[i] == SIZE_MAX) continue;
         const char *p = P + at[i];
+        const uint32_t loc = S->f[i].loc, tgt = TGT_OF(i);
         lmem *e = sset_find(&Set, p, len[i]);
-        if (e->p && e->loc == S->f[i].loc) continue;   /* the same path for the same data entry: one member */
-        if (!e->p) { e->p = (char *)p; e->n = (uint32_t)len[i]; e->loc = S->f[i].loc; Set.n++; m[nm++] = *e; continue; }
+        if (e->p && e->loc == loc && e->tgt == tgt) continue;   /* the same path for the same data entry (or target): one member */
+        if (!e->p) { e->p = (char *)p; e->n = (uint32_t)len[i]; e->loc = loc; e->tgt = tgt; Set.n++; m[nm++] = *e; continue; }
         for (uint32_t k = 2;; k++) {
             int tn = snprintf(tmp, sizeof tmp, "%s~%u", p, k);
             if (tn <= 0 || (size_t)tn > VG_MAX_PATH) { fail(err, errlen, "file entry %u's destination is too long", i); goto out; }
@@ -1336,14 +1638,15 @@ static int inno_members(const setup *S, const layout *L, uint64_t srcexe, vg_mem
             if (!q) { fail(err, errlen, "out of memory"); goto out; }
             memcpy(q, tmp, (size_t)tn + 1);
             buf_put(&names, &q, sizeof q);
-            f->p = q; f->n = (uint32_t)tn; f->loc = S->f[i].loc; Set.n++; m[nm++] = *f;
+            f->p = q; f->n = (uint32_t)tn; f->loc = loc; f->tgt = tgt; Set.n++; m[nm++] = *f;
             break;
         }
     }
+#undef TGT_OF
     if (srcexe) {   /* (INNOEXE 2) after every file entry, so that none is renamed for it */
         static const char SRCEXE[] = "{srcexe}";
         lmem *e = sset_find(&Set, SRCEXE, 8);
-        if (!e->p) { e->p = (char *)SRCEXE; e->n = 8; e->loc = LOC_SRCEXE; Set.n++; m[nm++] = *e; }
+        if (!e->p) { e->p = (char *)SRCEXE; e->n = 8; e->loc = LOC_SRCEXE; e->tgt = UINT32_MAX; Set.n++; m[nm++] = *e; }
         else for (uint32_t k = 2;; k++) {
             int tn = snprintf(tmp, sizeof tmp, "%s~%u", SRCEXE, k);
             lmem *f = sset_find(&Set, tmp, (size_t)tn);
@@ -1352,7 +1655,7 @@ static int inno_members(const setup *S, const layout *L, uint64_t srcexe, vg_mem
             if (!q) { fail(err, errlen, "out of memory"); goto out; }
             memcpy(q, tmp, (size_t)tn + 1);
             buf_put(&names, &q, sizeof q);
-            f->p = q; f->n = (uint32_t)tn; f->loc = LOC_SRCEXE; Set.n++; m[nm++] = *f;
+            f->p = q; f->n = (uint32_t)tn; f->loc = LOC_SRCEXE; f->tgt = UINT32_MAX; Set.n++; m[nm++] = *f;
             break;
         }
     }
@@ -1360,7 +1663,12 @@ static int inno_members(const setup *S, const layout *L, uint64_t srcexe, vg_mem
     else {
         qsort(m, nm, sizeof *m, lmem_cmp);
         size_t total = 0;
-        for (size_t i = 0; i < nm; i++) if (m[i].loc == LOC_SRCEXE || (m[i].loc != UINT32_MAX && S->d[m[i].loc].size)) total++;
+        for (size_t i = 0; i < nm; i++) {
+            if (m[i].tgt != UINT32_MAX) {
+                const gtarget *G = &S->gt[m[i].tgt];
+                for (uint32_t j = 0; j < G->n; j++) if (S->gusize[S->f[G->f0 + j].loc]) total++;
+            } else if (m[i].loc == LOC_SRCEXE || (m[i].loc != UINT32_MAX && S->d[m[i].loc].size)) total++;
+        }
         if (total > VG_MAX_EXTENTS) fail(err, errlen, "more than %u extents", VG_MAX_EXTENTS);
         else {
             rc = VG_OK;
@@ -1370,7 +1678,17 @@ static int inno_members(const setup *S, const layout *L, uint64_t srcexe, vg_mem
                 memcpy(tmp, m[i].p, m[i].n); tmp[m[i].n] = 0;
                 M.path = tmp; M.where = VG_IN_CONTENT;
                 if (m[i].loc == UINT32_MAX) M.kind = VG_DIR;
-                else if (m[i].loc == LOC_SRCEXE) {
+                else if (m[i].tgt != UINT32_MAX) {
+                    const gtarget *G = &S->gt[m[i].tgt];
+                    M.kind = VG_FILE;
+                    for (uint32_t j = 0; j < G->n; j++) {
+                        const chunk *C = &L->c[L->dchunk[S->f[G->f0 + j].loc]];
+                        if (!C->clen) continue;
+                        xs[M.nextents].at = C->cstart; xs[M.nextents].n = C->clen;
+                        M.size += C->clen; M.nextents++;
+                    }
+                    if (M.nextents) M.extents = xs;
+                } else if (m[i].loc == LOC_SRCEXE) {
                     M.kind = VG_FILE; M.size = srcexe;
                     X.at = 0; X.n = srcexe;
                     M.nextents = 1; M.extents = &X;
@@ -1389,16 +1707,18 @@ static int inno_members(const setup *S, const layout *L, uint64_t srcexe, vg_mem
 out:
     for (size_t i = 0; i + sizeof(char *) <= names.n; i += sizeof(char *)) { char *q; memcpy(&q, names.p + i, sizeof q); free(q); }
     buf_free(&names);
-    free(at); free(len); free(Set.t); free(m); buf_free(&pool);
+    free(at); free(len); free(Set.t); free(m); free(xs); buf_free(&pool); buf_free(&u16);
     return rc;
 }
 
 /* the setup and layout of a container (MODE_SLICES: with its setup program) */
-static int open_layout(int mode, const vg_reader *container, const vg_reader *exe, setup *S, layout *L, char *err, size_t errlen)
+/* (gx: with GOG Galaxy parts, INNOEXE 3) */
+static int open_layout(int mode, const vg_reader *container, const vg_reader *exe, int gx, setup *S, layout *L, char *err, size_t errlen)
 {
     uint32_t ns = 1;
     uint64_t *ss = NULL;
     if (setup_parse(mode == MODE_SLICES ? exe : container, S, err, errlen)) { setup_free(S); return VG_ERR; }
+    if (gx && galaxy_build(S, err, errlen)) { setup_free(S); return VG_ERR; }
     if (mode == MODE_SLICES && read_slices(container, &ns, &ss, err, errlen)) { setup_free(S); return VG_ERR; }
     if (layout_build(S, mode, container->size, ns, ss, L, err, errlen)) { free(ss); setup_free(S); return VG_ERR; }
     return VG_OK;
@@ -1408,7 +1728,7 @@ static int innoexe_list(const vg_reader *container, vg_member_fn fn, void *user,
 {
     if (dataless_parse(container, NULL, 0) == VG_OK) return VG_OK;   /* (no members) */
     setup S; layout L;
-    if (open_layout(MODE_EXE, container, NULL, &S, &L, err, errlen)) return VG_ERR;
+    if (open_layout(MODE_EXE, container, NULL, 0, &S, &L, err, errlen)) return VG_ERR;
     int rc = inno_members(&S, &L, 0, fn, user, err, errlen);
     layout_free(&L); setup_free(&S);
     return rc;
@@ -1419,7 +1739,18 @@ static int innoexe2_list(const vg_reader *container, vg_member_fn fn, void *user
 {
     if (dataless_parse(container, NULL, 0) == VG_OK) return VG_OK;   /* (no members: its bytes are all in the record) */
     setup S; layout L;
-    if (open_layout(MODE_EXE, container, NULL, &S, &L, err, errlen)) return VG_ERR;
+    if (open_layout(MODE_EXE, container, NULL, 0, &S, &L, err, errlen)) return VG_ERR;
+    int rc = inno_members(&S, &L, L.head, fn, user, err, errlen);
+    layout_free(&L); setup_free(&S);
+    return rc;
+}
+
+/* INNOEXE 3: as version 2, with each GOG Galaxy target one member of its parts' inflated bytes */
+static int innoexe3_list(const vg_reader *container, vg_member_fn fn, void *user, char *err, size_t errlen)
+{
+    if (dataless_parse(container, NULL, 0) == VG_OK) return VG_OK;
+    setup S; layout L;
+    if (open_layout(MODE_EXE, container, NULL, 1, &S, &L, err, errlen)) return VG_ERR;
     int rc = inno_members(&S, &L, L.head, fn, user, err, errlen);
     layout_free(&L); setup_free(&S);
     return rc;
@@ -1428,7 +1759,16 @@ static int innoexe2_list(const vg_reader *container, vg_member_fn fn, void *user
 static int inno_list_sides(const vg_reader *container, const vg_reader *sides, vg_member_fn fn, void *user, char *err, size_t errlen)
 {
     setup S; layout L;
-    if (open_layout(MODE_SLICES, container, &sides[0], &S, &L, err, errlen)) return VG_ERR;
+    if (open_layout(MODE_SLICES, container, &sides[0], 0, &S, &L, err, errlen)) return VG_ERR;
+    int rc = inno_members(&S, &L, 0, fn, user, err, errlen);
+    layout_free(&L); setup_free(&S);
+    return rc;
+}
+/* INNO 2: as version 1, with GOG Galaxy parts (as INNOEXE 3) */
+static int inno2_list_sides(const vg_reader *container, const vg_reader *sides, vg_member_fn fn, void *user, char *err, size_t errlen)
+{
+    setup S; layout L;
+    if (open_layout(MODE_SLICES, container, &sides[0], 1, &S, &L, err, errlen)) return VG_ERR;
     int rc = inno_members(&S, &L, 0, fn, user, err, errlen);
     layout_free(&L); setup_free(&S);
     return rc;
@@ -1464,6 +1804,7 @@ typedef struct enc {
     uint8_t *fb; uint32_t fchunk; uint64_t fbs; uint32_t fbn; int fvalid;   /* the last filtered block */
     uint32_t schunk;                                                         /* the chunk a maker's source reads */
     int dl; uint64_t dlsize;                                                 /* a data-less setup program: the record holds it */
+    vgu_cursor *uc; int uopen; uint32_t uchunk;                              /* (layout 2) the Galaxy part's deflate unit open */
 } enc;
 
 static void enc_close(void *p)
@@ -1471,6 +1812,7 @@ static void enc_close(void *p)
     enc *E = p;
     if (!E) return;
     maker_close(&E->M);
+    vgu_cursor_free(E->uc);
     for (uint32_t i = 0; i < INNO_NKEEP; i++) free(E->k[i].p);
     free(E->fb);
     layout_free(&E->L); setup_free(&E->S); index_free(&E->X);
@@ -1572,6 +1914,21 @@ static int made_bytes(enc *E, uint32_t c, uint64_t a, uint8_t *o, size_t n, char
     return VG_OK;
 }
 
+/* (layout 2) bytes [off, off + n) of GOG Galaxy part c's deflate stream and what follows it (its unit's range) */
+static int galaxy_bytes(enc *E, uint32_t c, uint64_t off, uint8_t *o, size_t n, char *err, size_t errlen)
+{
+    const chunk *C = &E->L.c[c];
+    const ichunk *I = &E->X.c[c];
+    if (!E->uopen || E->uchunk != c) {
+        E->uopen = 0;
+        const vgu_unit u = { I->uat, I->uat + I->un, C->cstart, C->clen, 0, C->csize - 2, I->used, NULL, 0 };
+        if (vgu_cursor_open(E->uc, E->content, E->record, &u, err, errlen) != VG_OK) return VG_ERR;
+        E->uopen = 1; E->uchunk = c;
+    }
+    if (vgu_cursor_read(E->uc, off, o, n, err, errlen) != VG_OK) { E->uopen = 0; return VG_ERR; }
+    return VG_OK;
+}
+
 /* the data stream's bytes [d, d + n) */
 static int data_bytes(enc *E, uint64_t d, uint8_t *o, size_t n, char *err, size_t errlen)
 {
@@ -1590,7 +1947,13 @@ static int data_bytes(enc *E, uint64_t d, uint8_t *o, size_t n, char *err, size_
             else {
                 q -= 4;
                 take = (size_t)min64(n, C->csize - q);
-                if (q < I->made) {
+                if (C->how == H_GALAXY) {
+                    if (q < 2) {
+                        const uint8_t zh[2] = { (uint8_t)(I->zh >> 8), (uint8_t)I->zh };
+                        take = (size_t)min64(take, 2 - q);
+                        memcpy(o, zh + q, take);
+                    } else if (galaxy_bytes(E, c, q - 2, o, take, err, errlen)) return VG_ERR;
+                } else if (q < I->made) {
                     take = (size_t)min64(take, I->made - q);
                     if (C->how == H_STORED) { if (fsrc_read(E, c, q, o, take)) return fail(err, errlen, "the INNO content does not read"); }
                     else if (made_bytes(E, c, q, o, take, err, errlen)) return VG_ERR;
@@ -1668,7 +2031,8 @@ static int side_crc(const vg_reader *r, uint32_t *crc)
     return VG_OK;
 }
 
-static void *enc_open(int mode, const vg_reader *content, const vg_reader *record, const vg_reader *sides, char *err, size_t errlen)
+/* gxok: a record of layout 2 (INNOEXE 3's) is read */
+static void *enc_open(int mode, const vg_reader *content, const vg_reader *record, const vg_reader *sides, int gxok, char *err, size_t errlen)
 {
     enc *E = calloc(1, sizeof *E);
     if (!E) { fail(err, errlen, "out of memory"); return NULL; }
@@ -1677,6 +2041,7 @@ static void *enc_open(int mode, const vg_reader *content, const vg_reader *recor
     if (!E->fb) { fail(err, errlen, "out of memory"); goto bad; }
     if (index_read(&E->X, record, err, errlen)) goto bad;
     if (E->X.mode != (uint32_t)mode) { fail(err, errlen, "the record is the other INNO plugin's"); goto bad; }
+    if (E->X.ver == 2 && !gxok) { fail(err, errlen, "the record is of layout 2 (INNOEXE 3's, with GOG Galaxy parts), not one this version reads"); goto bad; }
     const vg_reader *exe;
     if (mode == MODE_SLICES) {
         uint32_t crc;
@@ -1694,6 +2059,7 @@ static void *enc_open(int mode, const vg_reader *content, const vg_reader *recor
         exe = &E->exe;
     }
     if (setup_parse(exe, &E->S, err, errlen)) goto bad;
+    if (E->X.ver == 2 && galaxy_build(&E->S, err, errlen)) goto bad;
     uint64_t *ss = NULL;
     if (mode == MODE_SLICES) {
         ss = zalloc_n(E->X.ns, sizeof *ss);
@@ -1704,6 +2070,15 @@ static void *enc_open(int mode, const vg_reader *content, const vg_reader *recor
     if (layout_build(&E->S, mode, E->X.size, mode == MODE_SLICES ? E->X.ns : 1, ss, &E->L, err, errlen)) { free(ss); goto bad; }
     if (!index_matches(&E->X, &E->L)) { fail(err, errlen, "the record does not describe this setup's data"); goto bad; }
     if (content->size != E->L.head + E->L.usize) { fail(err, errlen, "the content is %llu bytes, the record says %llu", (unsigned long long)content->size, (unsigned long long)(E->L.head + E->L.usize)); goto bad; }
+    if (E->X.ver == 2) {
+        if (!(E->uc = vgu_cursor_new())) { fail(err, errlen, "out of memory"); goto bad; }
+        for (uint32_t k = 0; k < E->X.nc; k++) {
+            const ichunk *I = &E->X.c[k];
+            if (I->how != H_GALAXY) continue;
+            char why[256];
+            if (vgu_check(E->uc, record, I->uat, I->uat + I->un, why, sizeof why) != VG_OK) { fail(err, errlen, "GOG Galaxy part %u's deflate unit: %s", k, why); goto bad; }
+        }
+    }
     return E;
 bad:
     enc_close(E);
@@ -1746,11 +2121,22 @@ static void *innoexe_encoder_open(const vg_reader *content, const vg_reader *rec
         E->content = content; E->record = record; E->dl = 1; E->dlsize = n;
         return E;
     }
-    return enc_open(MODE_EXE, content, record, NULL, err, errlen);
+    return enc_open(MODE_EXE, content, record, NULL, 0, err, errlen);
+}
+/* INNOEXE 3: records of layout 1 and 2 */
+static void *innoexe3_encoder_open(const vg_reader *content, const vg_reader *record, char *err, size_t errlen)
+{
+    uint8_t mg[8];
+    if (record->size >= 32 && rread(record, 0, mg, 8) == VG_OK && memcmp(mg, DL_MAGIC, 8) == 0) return innoexe_encoder_open(content, record, err, errlen);
+    return enc_open(MODE_EXE, content, record, NULL, 1, err, errlen);
 }
 static void *inno_encoder_open_sides(const vg_reader *content, const vg_reader *record, const vg_reader *sides, char *err, size_t errlen)
 {
-    return enc_open(MODE_SLICES, content, record, sides, err, errlen);
+    return enc_open(MODE_SLICES, content, record, sides, 0, err, errlen);
+}
+static void *inno2_encoder_open_sides(const vg_reader *content, const vg_reader *record, const vg_reader *sides, char *err, size_t errlen)
+{
+    return enc_open(MODE_SLICES, content, record, sides, 1, err, errlen);
 }
 static uint64_t innoexe_encoded_size(const vg_reader *content, const vg_reader *record, char *err, size_t errlen)
 {
@@ -1762,12 +2148,34 @@ static uint64_t innoexe_encoded_size(const vg_reader *content, const vg_reader *
     }
     rindex_t X;
     if (index_read(&X, record, err, errlen)) return UINT64_MAX;
+    uint64_t s = X.mode == MODE_EXE && X.ver == 1 ? X.size : UINT64_MAX;
+    if (s == UINT64_MAX) fail(err, errlen, X.ver != 1 ? "the record is of layout 2 (INNOEXE 3's)" : "the record is the other INNO plugin's");
+    index_free(&X);
+    return s;
+}
+static uint64_t innoexe3_encoded_size(const vg_reader *content, const vg_reader *record, char *err, size_t errlen)
+{
+    (void)content;
+    uint8_t mg[8];
+    if (record->size >= 32 && rread(record, 0, mg, 8) == VG_OK && memcmp(mg, DL_MAGIC, 8) == 0) return innoexe_encoded_size(content, record, err, errlen);
+    rindex_t X;
+    if (index_read(&X, record, err, errlen)) return UINT64_MAX;
     uint64_t s = X.mode == MODE_EXE ? X.size : UINT64_MAX;
     if (s == UINT64_MAX) fail(err, errlen, "the record is the other INNO plugin's");
     index_free(&X);
     return s;
 }
 static uint64_t inno_encoded_size_sides(const vg_reader *content, const vg_reader *record, const vg_reader *sides, char *err, size_t errlen)
+{
+    (void)content; (void)sides;
+    rindex_t X;
+    if (index_read(&X, record, err, errlen)) return UINT64_MAX;
+    uint64_t s = X.mode == MODE_SLICES && X.ver == 1 ? X.size : UINT64_MAX;
+    if (s == UINT64_MAX) fail(err, errlen, X.ver != 1 ? "the record is of layout 2 (INNO 2's)" : "the record is the other INNO plugin's");
+    index_free(&X);
+    return s;
+}
+static uint64_t inno2_encoded_size_sides(const vg_reader *content, const vg_reader *record, const vg_reader *sides, char *err, size_t errlen)
 {
     (void)content; (void)sides;
     rindex_t X;
@@ -1794,6 +2202,13 @@ typedef struct dec {
     const chunk *C; uint64_t pos; uint32_t ri;
     uint8_t *blk, *ublk, *cblk; uint32_t bn;
     uint32_t *chk; uint32_t nchk, ci; sha1 sh;
+    /* (INNOEXE 3) GOG Galaxy parts: the zlib family's search; each multi-part target's MD5 over its parts as they come
+     * in part order, and its next part; each data entry's part uses (rhead, rnext, rt, rj) */
+    vgz_search *zs;
+    vg_md5 *gw; uint32_t *gnext, *gmark;
+    uint32_t *rhead, *rnext, *rt, *rj;
+    buf act;                           /* the targets the part being decoded continues (uint32_t each) */
+    vg_md5 part; uint64_t gout;
 } dec;
 
 static int dec_content(dec *D, const void *p, size_t n)
@@ -2010,6 +2425,8 @@ static int dec_check_block_start(dec *D, const chunk *C, uint64_t knob, uint64_t
     return ok ? VG_OK : fail(D->err, D->errlen, "chunk at %llu: its last LZMA2 block does not start where the encoder would", (unsigned long long)C->dpos);
 }
 
+static int dec_galaxy(dec *D, uint32_t c);
+
 static int dec_chunk(dec *D, uint32_t c)
 {
     const chunk *C = &D->L.c[c];
@@ -2017,6 +2434,7 @@ static int dec_chunk(dec *D, uint32_t c)
     I->dpos = C->dpos; I->csize = C->csize; I->ulen = C->ulen; I->how = C->how;
     uint8_t id[4];
     if (dread(&D->L, D->r, C->dpos, id, 4) || memcmp(id, CHUNK_ID, 4) != 0) return fail(D->err, D->errlen, "no chunk (\"zlb\\x1a\") at %llu of the data", (unsigned long long)C->dpos);
+    if (C->how == H_GALAXY) return dec_galaxy(D, c);
     sink_start(D, C);
     if (C->how == H_STORED) {
         I->made = C->csize;
@@ -2124,6 +2542,104 @@ static int dec_chunk(dec *D, uint32_t c)
     return VG_OK;
 }
 
+/* --- (INNOEXE 3) a GOG Galaxy part: its zlib stream inflated to the content, the stream a deflate unit in the record --- */
+
+typedef struct dsr { const layout *L; const vg_reader *r; } dsr;
+static int dsr_read(void *ctx, uint64_t at, void *b, size_t n) { const dsr *s = ctx; return dread(s->L, s->r, at, b, n); }
+
+static int gsink_write(void *ctx, const void *p, size_t n)
+{
+    dec *D = ctx;
+    if (dec_content(D, p, n)) return VG_ERR;
+    vg_md5_update(&D->part, p, n);
+    for (size_t i = 0; i + sizeof(uint32_t) <= D->act.n; i += sizeof(uint32_t)) { uint32_t t; memcpy(&t, D->act.p + i, sizeof t); vg_md5_update(&D->gw[t], p, n); }
+    D->gout += n;
+    return VG_OK;
+}
+static int grec_write(void *ctx, const void *p, size_t n) { return dec_record(ctx, p, n); }
+
+/* the part uses of each data entry, and the multi-part targets' MD5 states */
+static int galaxy_refs(dec *D)
+{
+    const setup *S = &D->S;
+    uint64_t nr = 0;
+    for (uint32_t t = 0; t < S->ngt; t++) if (S->gt[t].n > 1) nr += S->gt[t].n;
+    D->gw = zalloc_n(S->ngt, sizeof *D->gw); D->gnext = zalloc_n(S->ngt, sizeof *D->gnext); D->gmark = zalloc_n(S->ngt, sizeof *D->gmark);
+    D->rhead = zalloc_n(S->nd, sizeof *D->rhead);
+    D->rnext = zalloc_n((size_t)nr, sizeof *D->rnext); D->rt = zalloc_n((size_t)nr, sizeof *D->rt); D->rj = zalloc_n((size_t)nr, sizeof *D->rj);
+    if (!D->gw || !D->gnext || !D->gmark || !D->rhead || !D->rnext || !D->rt || !D->rj) return fail(D->err, D->errlen, "out of memory");
+    for (uint32_t d = 0; d < S->nd; d++) D->rhead[d] = UINT32_MAX;
+    uint32_t r = 0;
+    for (uint32_t t = 0; t < S->ngt; t++) {
+        vg_md5_init(&D->gw[t]);
+        if (S->gt[t].n < 2) continue;
+        for (uint32_t j = 0; j < S->gt[t].n; j++) {
+            const uint32_t d = S->f[S->gt[t].f0 + j].loc;
+            D->rt[r] = t; D->rj[r] = j; D->rnext[r] = D->rhead[d]; D->rhead[d] = r; r++;
+        }
+    }
+    return VG_OK;
+}
+
+static int dec_galaxy(dec *D, uint32_t c)
+{
+    const chunk *C = &D->L.c[c];
+    ichunk *I = &D->X.c[c];
+    const setup *S = &D->S;
+    const uint32_t d0 = D->L.ord[C->e0];
+    uint8_t zh[2];
+    if (dread(&D->L, D->r, cstream(C), zh, 2) || (zh[0] & 15) != 8 || (zh[0] >> 4) > 7 || ((zh[0] << 8) | zh[1]) % 31 || (zh[1] & 0x20))
+        return fail(D->err, D->errlen, "GOG Galaxy part at %llu of the data is not a zlib stream", (unsigned long long)C->dpos);
+    I->zh = (uint64_t)zh[0] << 8 | zh[1];
+    I->clen = C->clen; I->made = C->csize;
+    /* the stored bytes against every data entry's SHA-1 */
+    {
+        sha1 h1s;
+        sha1_init(&h1s);
+        for (uint64_t at = 0; at < C->csize;) {
+            size_t k = (size_t)min64(INNO_STEP, C->csize - at);
+            if (dread(&D->L, D->r, cstream(C) + at, D->io, k)) return fail(D->err, D->errlen, "the data does not read");
+            sha1_update(&h1s, D->io, k); at += k;
+        }
+        uint8_t dg[20];
+        sha1_final(&h1s, dg);
+        for (uint32_t q = 0; q < C->ne; q++)
+            if (memcmp(dg, S->d[D->L.ord[C->e0 + q]].sha1, 20) != 0) return fail(D->err, D->errlen, "data entry %u's bytes do not have its SHA-1", D->L.ord[C->e0 + q]);
+    }
+    /* the multi-part targets this part continues, in part order */
+    D->act.n = 0;
+    for (uint32_t q = 0; q < C->ne; q++)
+        for (uint32_t r = D->rhead[D->L.ord[C->e0 + q]]; r != UINT32_MAX; r = D->rnext[r]) {
+            const uint32_t t = D->rt[r];
+            if (D->rj[r] == D->gnext[t] && D->gmark[t] != c + 1) { D->gmark[t] = c + 1; buf_put(&D->act, &t, sizeof t); }
+        }
+    if (D->act.oom) return fail(D->err, D->errlen, "out of memory");
+    vg_md5_init(&D->part); D->gout = 0;
+    dsr ds = { &D->L, D->r };
+    const vg_reader dr = { &ds, D->L.dsize, dsr_read };
+    vg_writer W = { D, gsink_write }, R = { D, grec_write };
+    I->uat = D->recn;
+    vgu_decode_args ua = { &dr, cstream(C) + 2, C->csize - 2, C->clen, NULL, 0, &W, &R, D->recn, NULL, NULL, D->zs, NULL, NULL };
+    vgu_decode_result res;
+    char why[256] = "";
+    if (vgu_decode(&ua, &res, why, sizeof why) != VG_OK)
+        return fail(D->err, D->errlen, "GOG Galaxy part at %llu of the data: %s", (unsigned long long)C->dpos, why[0] ? why : "a writer failed");
+    if (res.produced != C->clen || D->gout != C->clen) return fail(D->err, D->errlen, "GOG Galaxy part at %llu inflates to %llu bytes, its script says %llu", (unsigned long long)C->dpos, (unsigned long long)res.produced, (unsigned long long)C->clen);
+    if (res.record_end != D->recn) return fail(D->err, D->errlen, "GOG Galaxy part at %llu: its unit is not the bytes written", (unsigned long long)C->dpos);
+    I->un = D->recn - I->uat; I->used = res.used;
+    uint8_t h[16];
+    vg_md5_final(&D->part, h);
+    if (memcmp(h, S->gmd5 + 16 * (size_t)d0, 16) != 0) return fail(D->err, D->errlen, "GOG Galaxy part at %llu does not have its script's MD5", (unsigned long long)C->dpos);
+    for (size_t i = 0; i + sizeof(uint32_t) <= D->act.n; i += sizeof(uint32_t)) {
+        uint32_t t; memcpy(&t, D->act.p + i, sizeof t);
+        if (++D->gnext[t] < S->gt[t].n) continue;
+        vg_md5_final(&D->gw[t], h);
+        if (memcmp(h, S->gt[t].md5, 16) != 0) return fail(D->err, D->errlen, "GOG Galaxy file %u's parts joined do not have its script's MD5", t);
+    }
+    D->act.n = 0;
+    return VG_OK;
+}
+
 /* the gap before chunk k (k == nc: after the last) */
 static int dec_gap(dec *D, uint32_t k)
 {
@@ -2152,7 +2668,7 @@ static int dec_check_whole(dec *D, const vg_reader *sides)
     vg_reader rc = { &mc, D->tc.n, memr_read }, rr = { &mr, D->tr.n, memr_read };
     char why[256];
     uint8_t *a = malloc(1 << 16), *b = malloc(1 << 16);
-    void *E = a && b ? enc_open(D->L.mode, &rc, &rr, sides, why, sizeof why) : NULL;
+    void *E = a && b ? enc_open(D->L.mode, &rc, &rr, sides, 1, why, sizeof why) : NULL;
     int rc2 = VG_ERR;
     if (!a || !b) fail(D->err, D->errlen, "out of memory");
     else if (!E) fail(D->err, D->errlen, "the record does not open: %s", why);
@@ -2170,19 +2686,21 @@ out:
     return rc2;
 }
 
-static int dec_run(int mode, const vg_reader *container, const vg_reader *sides, vg_writer *content, vg_writer *record, char *err, size_t errlen)
+/* gx: with GOG Galaxy parts (INNOEXE 3; its record is of layout 2 when the setup has any) */
+static int dec_run(int mode, const vg_reader *container, const vg_reader *sides, vg_writer *content, vg_writer *record, int gx, char *err, size_t errlen)
 {
     dec *D = calloc(1, sizeof *D);
     if (!D) return fail(err, errlen, "out of memory");
     int rc = VG_ERR;
     buf ix = { 0 };
     D->r = container; D->content = content; D->record = record; D->err = err; D->errlen = errlen; D->tee = 1;
-    if (open_layout(mode, container, mode == MODE_SLICES ? &sides[0] : NULL, &D->S, &D->L, err, errlen)) { free(D); return VG_ERR; }
+    if (open_layout(mode, container, mode == MODE_SLICES ? &sides[0] : NULL, gx, &D->S, &D->L, err, errlen)) { free(D); return VG_ERR; }
     const layout *L = &D->L;
     D->io = malloc(INNO_STEP); D->blk = malloc(INNO_FBLOCK); D->ublk = malloc(INNO_FBLOCK); D->cblk = malloc(INNO_FBLOCK);
     D->chk = zalloc_n(D->S.nd, sizeof *D->chk);
     rindex_t *X = &D->X;
-    X->mode = (uint32_t)mode; X->size = L->size; X->dsize = L->dsize; X->nc = L->nc;
+    X->ver = 1; X->mode = (uint32_t)mode; X->size = L->size; X->dsize = L->dsize; X->nc = L->nc;
+    for (uint32_t k = 0; k < L->nc; k++) if (L->c[k].how == H_GALAXY) X->ver = 2;
     X->c = zalloc_n(L->nc, sizeof *X->c); X->g = zalloc_n(L->nc + 1, sizeof *X->g);
     if (!D->io || !D->blk || !D->ublk || !D->cblk || !D->chk || !X->c || !X->g) { fail(err, errlen, "out of memory"); goto out; }
     if (mode == MODE_SLICES) {
@@ -2192,6 +2710,10 @@ static int dec_run(int mode, const vg_reader *container, const vg_reader *sides,
         memcpy(X->ssize, L->ssize, L->ns * sizeof *X->ssize);
         X->side_size = sides[0].size;
         if (side_crc(&sides[0], &X->side_crc)) { fail(err, errlen, "the setup program does not read (or is past %u bytes)", INNO_MAX_SIDE); goto out; }
+    }
+    if (X->ver == 2) {
+        if (!(D->zs = vgz_search_new())) { fail(err, errlen, "out of memory"); goto out; }
+        if (galaxy_refs(D)) goto out;
     }
     if (dec_record(D, REC_MAGIC, 8)) goto out;
     if (mode == MODE_EXE) {
@@ -2217,9 +2739,10 @@ static int dec_run(int mode, const vg_reader *container, const vg_reader *sides,
         rindex_t Y;
         char why[256];
         if (index_parse(&Y, ix.p, ix.n, ixat, why, sizeof why)) { fail(err, errlen, "the index does not read back: %s", why); goto out; }
-        int same = index_matches(&Y, L) && Y.side_size == X->side_size && Y.side_crc == X->side_crc && Y.ns == X->ns;
+        int same = Y.ver == X->ver && index_matches(&Y, L) && Y.side_size == X->side_size && Y.side_crc == X->side_crc && Y.ns == X->ns;
         for (uint32_t k = 0; same && k < L->nc; k++) {
-            same = Y.c[k].knob == X->c[k].knob && Y.c[k].made == X->c[k].made && (Y.c[k].made == Y.c[k].csize || Y.c[k].xat == X->c[k].xat) && Y.c[k].nbs == X->c[k].nbs;
+            same = Y.c[k].knob == X->c[k].knob && Y.c[k].made == X->c[k].made && (Y.c[k].made == Y.c[k].csize || Y.c[k].xat == X->c[k].xat) && Y.c[k].nbs == X->c[k].nbs
+                && Y.c[k].clen == X->c[k].clen && Y.c[k].zh == X->c[k].zh && Y.c[k].uat == X->c[k].uat && Y.c[k].un == X->c[k].un && Y.c[k].used == X->c[k].used;
             for (uint32_t j = 0; same && j < Y.c[k].nbs; j++) same = index_bs(&Y, &Y.c[k], j) == index_bs(X, &X->c[k], j);
         }
         for (uint32_t k = 0; same && k <= L->nc; k++) same = Y.g[k].kind == X->g[k].kind && (Y.g[k].kind != G_BYTES || !Y.g[k].n || Y.g[k].at == X->g[k].at);
@@ -2237,6 +2760,8 @@ out:
     buf_free(&ix);
     buf_free(&D->tc); buf_free(&D->tr);
     free(D->io); free(D->blk); free(D->ublk); free(D->cblk); free(D->chk); buf_free(&D->starts);
+    if (D->zs) vgz_search_free(D->zs);
+    free(D->gw); free(D->gnext); free(D->gmark); free(D->rhead); free(D->rnext); free(D->rt); free(D->rj); buf_free(&D->act);
     index_free(&D->X); layout_free(&D->L); setup_free(&D->S);
     free(D);
     return rc;
@@ -2268,11 +2793,20 @@ static int dataless_decode(const vg_reader *container, vg_writer *record, char *
 static int innoexe_decode(const vg_reader *container, vg_writer *content, vg_writer *record, char *err, size_t errlen)
 {
     if (dataless_parse(container, NULL, 0) == VG_OK) return dataless_decode(container, record, err, errlen);
-    return dec_run(MODE_EXE, container, NULL, content, record, err, errlen);
+    return dec_run(MODE_EXE, container, NULL, content, record, 0, err, errlen);
+}
+static int innoexe3_decode(const vg_reader *container, vg_writer *content, vg_writer *record, char *err, size_t errlen)
+{
+    if (dataless_parse(container, NULL, 0) == VG_OK) return dataless_decode(container, record, err, errlen);
+    return dec_run(MODE_EXE, container, NULL, content, record, 1, err, errlen);
 }
 static int inno_decode_sides(const vg_reader *container, const vg_reader *sides, vg_writer *content, vg_writer *record, char *err, size_t errlen)
 {
-    return dec_run(MODE_SLICES, container, sides, content, record, err, errlen);
+    return dec_run(MODE_SLICES, container, sides, content, record, 0, err, errlen);
+}
+static int inno2_decode_sides(const vg_reader *container, const vg_reader *sides, vg_writer *content, vg_writer *record, char *err, size_t errlen)
+{
+    return dec_run(MODE_SLICES, container, sides, content, record, 1, err, errlen);
 }
 
 /* ------------------------------------------------------------------------------------------------------------------ */
@@ -2302,11 +2836,27 @@ const vg_plugin vg_plugin_inno = {
     1, inno_list_sides, inno_decode_sides, inno_encoded_size_sides, inno_encoder_open_sides
 };
 
+const vg_plugin vg_plugin_inno2 = {
+    VG_PLUGIN_ABI, "INNO", 2,
+    "Inno Setup data slices, joined in order, as version 1, with GOG Galaxy's parts inflated and joined (as INNOEXE 3); "
+    "side input 1: the setup program (setup.exe)",
+    inno_recognise, NULL, NULL, NULL, NULL, inno_encode, enc_close,
+    1, inno2_list_sides, inno2_decode_sides, inno2_encoded_size_sides, inno2_encoder_open_sides
+};
+
 const vg_plugin vg_plugin_innoexe = {
     VG_PLUGIN_ABI, "INNOEXE", 1,
     "Inno Setup 5.5.0-5.6.2 (Unicode) and 6.0-6.3 setup program holding its own data; LZMA2 made again by the LZMA SDK 9.20; "
     "a data-less setup program of any other version (5.1.10's) kept whole in the record",
     innoexe_recognise, innoexe_list, innoexe_decode, innoexe_encoded_size, innoexe_encoder_open, inno_encode, enc_close,
+    0, NULL, NULL, NULL, NULL   /* no side inputs */
+};
+
+const vg_plugin vg_plugin_innoexe3 = {
+    VG_PLUGIN_ABI, "INNOEXE", 3,
+    "Inno Setup setup program holding its own data, as version 2, with GOG Galaxy's parts (each {tmp} hash file one zlib "
+    "stream of a part of a game file, as the installer's scripts name them) inflated and joined: each game file one member",
+    innoexe_recognise, innoexe3_list, innoexe3_decode, innoexe3_encoded_size, innoexe3_encoder_open, inno_encode, enc_close,
     0, NULL, NULL, NULL, NULL   /* no side inputs */
 };
 

@@ -559,6 +559,10 @@ extern const vg_plugin vg_plugin_ubimap2;
 extern const vg_plugin vg_plugin_ubistream2;
 extern const vg_plugin vg_plugin_ubidatstream;
 /* (end arc-ubixbox) */
+/* arc-galaxy */
+extern const vg_plugin vg_plugin_innoexe3;
+extern const vg_plugin vg_plugin_inno2;
+/* (end arc-galaxy) */
 /* (end archives-1221) */
 const vg_plugin *const vg_plugins[] = {
     &vg_plugin_acbao,
@@ -732,8 +736,10 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_il2cppres,
     &vg_plugin_ilffres,
     &vg_plugin_inno,
+    &vg_plugin_inno2,      /* arc-galaxy */
     &vg_plugin_innoexe,
     &vg_plugin_innoexe2,
+    &vg_plugin_innoexe3,   /* arc-galaxy */
     &vg_plugin_innosetup,
     &vg_plugin_iostore,
     &vg_plugin_iostore2,

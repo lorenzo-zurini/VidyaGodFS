@@ -18685,3 +18685,103 @@ TEST(arc_src2_plugins_through_the_host) {
         CHECK(X.Ok && AcAt(X.Ms, "SKY", X.C, Sky));
     }
 }
+
+// ==========================================================================
+// arc-galaxy: INNOEXE 3 (src/plugins/inno.c; its own tests: test_inno.c's test_innoexe3) through the host. A GOG
+// "Galaxy" style 5.6.2 setup program: three stored data entries, each a zlib stream of one part (BIG.DAT in two parts,
+// readme.txt in one), named by the file entries' after_install/before_install scripts. INNOEXE 3 lists each game file
+// once at its own path, its extents the parts inflated in order; CodedSource makes the installer again bit for bit from
+// the layout 2 record; version 1 lists the parts as {tmp} hash files and refuses the layout 2 record.
+// ==========================================================================
+TEST(arc_galaxy_innoexe3_through_the_host) {
+    const vg_plugin *P = plugins::Find("INNOEXE", 3), *P1 = plugins::Find("INNOEXE", 1);
+    CHECK(P != nullptr && P1 != nullptr);
+    if (!P || !P1) return;
+    const auto Big = AcText(70000, 71), Readme = AcText(3000, 72);
+    auto Hex = [](const std::vector<uint8_t> &B) {
+        uint8_t H[16]; vg_md5_of(B.data(), B.size(), H);
+        char S[33]; for (int i = 0; i < 16; ++i) std::snprintf(S + 2 * i, 3, "%02x", H[i]);
+        return std::string(S);
+    };
+    auto Z = [](const std::vector<uint8_t> &B) {
+        uLongf N = compressBound(uLong(B.size()));
+        std::vector<uint8_t> O(N);
+        compress2(O.data(), &N, B.data(), uLong(B.size()), 6);
+        O.resize(N);
+        return O;
+    };
+    const std::vector<uint8_t> Part0(Big.begin(), Big.begin() + 40000), Part1(Big.begin() + 40000, Big.end());
+    const std::vector<std::vector<uint8_t>> Parts = { Part0, Part1, Readme };
+    std::vector<std::vector<uint8_t>> Zs;
+    for (auto &Pt : Parts) Zs.push_back(Z(Pt));
+    std::vector<uint8_t> Data;
+    std::vector<uint32_t> Pos;
+    for (auto &Zp : Zs) { Pos.push_back(uint32_t(Data.size())); Data.insert(Data.end(), { 'z', 'l', 'b', 0x1a }); Data.insert(Data.end(), Zp.begin(), Zp.end()); }
+    std::vector<uint8_t> H1, H2;
+    for (int i = 0; i < 34; ++i) InnoStr(H1, i == 0 ? "App" : "");
+    const uint32_t Counts[16] = { 0, 0, 0, 0, 0, 0, 0, 3, 3 };
+    for (uint32_t C : Counts) InnoU32(H1, C);
+    std::vector<uint8_t> Fixed(20 + 73, 0x33);
+    Fixed[20 + 54] = 4;
+    H1.insert(H1.end(), Fixed.begin(), Fixed.end());
+    for (int f = 0; f < 3; ++f) {
+        const std::string Dest = "{tmp}/" + Hex(Parts[f]).substr(0, 2) + "/x\\" + Hex(Parts[f]);
+        const std::string After = "after_install('" + Hex(Parts[f]) + "', " + std::to_string(Zs[f].size()) + ", " + std::to_string(Parts[f].size()) + ")";
+        const std::string Before = f == 0 ? "before_install('" + Hex(Big) + "', 'DATA\\BIG.DAT', 2)" : f == 2 ? "before_install('" + Hex(Readme) + "', 'readme.txt', 1)" : "";
+        for (int j = 0; j < 10; ++j) InnoStr(H1, j == 1 ? Dest : j == 8 ? After : j == 9 ? Before : "");
+        std::vector<uint8_t> Q(43, 0x44);
+        InnoAt32(Q, 20, uint32_t(f));
+        H1.insert(H1.end(), Q.begin(), Q.end());
+    }
+    for (int d = 0; d < 3; ++d) {
+        std::vector<uint8_t> E(74, 0);
+        InnoAt32(E, 8, Pos[d]);
+        InnoAt32(E, 20, uint32_t(Zs[d].size()));
+        InnoAt32(E, 28, uint32_t(Zs[d].size()));
+        const std::vector<uint8_t> Sh = InnoSha1(Zs[d]);
+        std::copy(Sh.begin(), Sh.end(), E.begin() + 36);
+        E[72] = 0x02;                             //stored, not filtered
+        H2.insert(H2.end(), E.begin(), E.end());
+    }
+    std::vector<uint8_t> Hdr(64, 0);
+    const std::string Id = "Inno Setup Setup Data (5.6.2) (u)";
+    std::copy(Id.begin(), Id.end(), Hdr.begin());
+    InnoBlock(Hdr, H1); InnoBlock(Hdr, H2);
+    std::vector<uint8_t> A(0x400, 0);
+    A[0] = 'M'; A[1] = 'Z'; InnoAt32(A, 0x3c, 0x40);
+    A[0x40] = 'P'; A[0x41] = 'E'; A[0x44] = 0x4c; A[0x45] = 0x01; A[0x46] = 1; A[0x54] = 224;
+    A[0x58] = 0x0b; A[0x59] = 0x01; InnoAt32(A, 0x58 + 92, 16); InnoAt32(A, 0x58 + 112, 0x1000); InnoAt32(A, 0x58 + 116, 0x84);
+    const size_t S = 0x58 + 224;
+    std::memcpy(&A[S], ".rsrc", 5); InnoAt32(A, S + 8, 0x100); InnoAt32(A, S + 12, 0x1000); InnoAt32(A, S + 16, 0x200); InnoAt32(A, S + 20, 0x200);
+    A[0x200 + 14] = 1; InnoAt32(A, 0x200 + 16, 10); InnoAt32(A, 0x200 + 20, 0x80000018u);
+    A[0x218 + 14] = 1; InnoAt32(A, 0x218 + 16, 11111); InnoAt32(A, 0x218 + 20, 0x80000030u);
+    A[0x230 + 14] = 1; InnoAt32(A, 0x230 + 16, 0); InnoAt32(A, 0x230 + 20, 0x48);
+    InnoAt32(A, 0x248, 0x1058); InnoAt32(A, 0x24c, 44);
+    const uint32_t Off1 = 0x400, Off0 = uint32_t(0x400 + Data.size()), Total = Off0 + uint32_t(Hdr.size());
+    const uint8_t Magic[12] = { 'r', 'D', 'l', 'P', 't', 'S', 0xcd, 0xe6, 0xd7, 0x7b, 0x0b, 0x2a };
+    std::memcpy(&A[0x258], Magic, 12);
+    InnoAt32(A, 0x258 + 12, 1); InnoAt32(A, 0x258 + 16, Total); InnoAt32(A, 0x258 + 32, Off0); InnoAt32(A, 0x258 + 36, Off1);
+    InnoAt32(A, 0x258 + 40, uint32_t(crc32(0, &A[0x258], 40)));
+    A.insert(A.end(), Data.begin(), Data.end());
+    A.insert(A.end(), Hdr.begin(), Hdr.end());
+    //version 3: the game files at their own paths, joined; made again bit for bit
+    NxCoded X = NxRound("INNOEXE", 3, A);
+    CHECK(X.Ok);
+    const plugins::Member *B = NxFind(X.Ms, "{app}/DATA/BIG.DAT"), *Rm = NxFind(X.Ms, "{app}/readme.txt");
+    CHECK(B && B->size == Big.size() && B->extents.size() == 2 && B->where == VG_IN_CONTENT);
+    if (B && B->extents.size() == 2) {
+        std::vector<uint8_t> J;
+        for (auto &E : B->extents) if (E.at + E.n <= X.C.size()) J.insert(J.end(), X.C.begin() + long(E.at), X.C.begin() + long(E.at + E.n));
+        CHECK(J == Big);
+    }
+    CHECK(Rm && Rm->size == Readme.size() && Rm->extents.size() == 1 && Rm->extents[0].at + Readme.size() <= X.C.size()
+          && std::memcmp(X.C.data() + Rm->extents[0].at, Readme.data(), Readme.size()) == 0);
+    CHECK(!NxFind(X.Ms, "{tmp}"));
+    //version 1: the parts by their {tmp} names, and it refuses version 3's record
+    std::vector<plugins::Member> M1; std::string Err;
+    MemByteSource FSrc(A);
+    CHECK(plugins::List(*P1, FSrc, M1, Err));
+    CHECK(NxFind(M1, "{tmp}") && !NxFind(M1, "{app}/readme.txt"));
+    auto Out = plugins::CodedSource(*P1, std::make_shared<MemByteSource>(X.C), std::make_shared<MemByteSource>(X.R), Err);
+    CHECK(Out == nullptr);
+}
