@@ -111,7 +111,7 @@ int main(int argc, char **argv)
     CHECK(dam(8, 1) == 0 && dam(12, 1) == 0);
     CHECK(dam(E_MDLB + 12, 2) == 0);
     CHECK(dam(E_EMPTY + 8, 4) == 0);
-    CHECK(dam(E_MDLB, 48) == 0);                        /* (the item 16 bytes after its entry ends) */
+    CHECK(dam(E_MDLB, 36) == 0);                        /* (the item 4 bytes after its entry ends, still inside its span) */
     CHECK(dam(E_MDLB + 8, 33) == 0);                    /* (longer than its span) */
     CHECK(dam(E_LAST + 4, (uint32_t)(N - 16)) == 0);    /* (the last next short of the end) */
     CHECK(dam(MULT2 + 4, 2) == 0);                      /* (a nested chain broken) */

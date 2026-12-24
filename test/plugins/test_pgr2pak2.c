@@ -163,6 +163,19 @@ int main(void)
         memcpy(x, S, sizeof S); memmove(x + S_RUN[1] - 1, x + S_RUN[1], SN - S_RUN[1]);   /* (the first stream no longer ends a sector) */
         CHECK(recog(x, SN) == 0);
     }
+    {
+        static unsigned char x[sizeof S];
+        memcpy(x, S, sizeof S); memmove(x, x + 1, SN - 1); x[SN - 1] = 0;   /* (every stream a byte earlier: its flush intact, not ending a sector) */
+        CHECK(recog(x, SN) == 0);
+        /* a stream that ends a sector with a whole block that is not a flush: a stored block of 100 bytes, left open */
+        memset(x, 0, 512);
+        const size_t n = 100, st = 512 - 7 - n;
+        x[st] = 0x78; x[st + 1] = 0x01; x[st + 2] = 0; x[st + 3] = (unsigned char)n; x[st + 4] = 0; x[st + 5] = (unsigned char)~n; x[st + 6] = 0xFF;
+        for (size_t i = 0; i < n; ++i) x[st + 7 + i] = (unsigned char)(i + 1);
+        CHECK(recog(x, 512) == 0);
+        x[512 - 4] = 0; x[512 - 3] = 0; x[512 - 2] = 0xFF; x[512 - 1] = 0xFF;   /* (the same, its last 4 bytes those of a flush: taken) */
+        CHECK(recog(x, 512) == 1);
+    }
     make_stream(1);
     CHECK(recog(S, SN) == 1 && list(S, SN, &L, err, sizeof err) == VG_ERR);
     make_stream(0);
