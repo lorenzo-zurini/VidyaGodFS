@@ -18428,20 +18428,20 @@ TEST(arc_src2_plugins_through_the_host) {
         const plugins::Member *A = NxFind(Ms, "game.cfg"), *B = NxFind(Ms, "spc/a.scn");
         CHECK(A && A->size == 10 && A->extents[0].at == 28 && B && B->size == 6 && B->extents[0].at == 38);
     }
-    {   // ---- MW2PROJ 1: one type (SNDS), INDX at 64 (2 slots), SYMB at 96 (1 name), DATA at 136 (12 bytes)
-        std::vector<uint8_t> F(156, 0);
-        std::memcpy(&F[0], "PROJ", 4); L32(F, 4, 148); std::memcpy(&F[12], "DDIT", 4); F[24] = 1;
-        std::memcpy(&F[26], "SNDS", 4); L32(F, 30, 64); L32(F, 34, 22 + 16); L32(F, 38, 96); L32(F, 42, 22 + 18); F[46] = 62; F[48] = 58;
+    {   // ---- MW2PROJ 1: one type (SNDS), INDX at 64 (2 slots, 38 bytes), SYMB at 104 (1 name), DATA at 144 (12 bytes)
+        std::vector<uint8_t> F(164, 0);
+        std::memcpy(&F[0], "PROJ", 4); L32(F, 4, 156); std::memcpy(&F[12], "DDIT", 4); F[24] = 1;
+        std::memcpy(&F[26], "SNDS", 4); L32(F, 30, 64); L32(F, 34, 22 + 16); L32(F, 38, 104); L32(F, 42, 22 + 18); F[46] = 62; F[48] = 58;
         std::memcpy(&F[64], "INDX", 4); L32(F, 68, 30); std::memcpy(&F[76], "SNDS", 4); F[80] = 2; F[82] = 2; F[84] = 2;
-        L32(F, 64 + 22 + 8, 136); L32(F, 64 + 22 + 12, 20);
-        std::memcpy(&F[96], "SYMB", 4); L32(F, 100, 32); std::memcpy(&F[108], "SNDS", 4); F[112] = 1; F[114] = 1;
-        std::memcpy(&F[118], "JNGL", 4); F[118 + 16] = 1;
-        std::memcpy(&F[136], "DATA", 4); L32(F, 140, 12);
-        for (size_t I = 144; I < 156; ++I) F[I] = uint8_t(I);
+        L32(F, 64 + 22 + 8, 144); L32(F, 64 + 22 + 12, 20);
+        std::memcpy(&F[104], "SYMB", 4); L32(F, 108, 32); std::memcpy(&F[116], "SNDS", 4); F[120] = 1; F[122] = 1;
+        std::memcpy(&F[126], "JNGL", 4); F[126 + 16] = 1;
+        std::memcpy(&F[144], "DATA", 4); L32(F, 148, 12);
+        for (size_t I = 152; I < 164; ++I) F[I] = uint8_t(I);
         std::vector<plugins::Member> Ms;
         CHECK(Src2List("MW2PROJ", 1, F, Ms));
         const plugins::Member *A = NxFind(Ms, "SNDS/JNGL");
-        CHECK(A && A->size == 12 && A->extents[0].at == 144);
+        CHECK(A && A->size == 12 && A->extents[0].at == 152);
     }
     {   // ---- DMVL 1: two files (10 and 5 bytes) after a 42-byte table
         std::vector<uint8_t> F(42 + 15, 0);
