@@ -209,7 +209,7 @@ static void test_v3(void)
     CHECK(L.n == 2 && !strcmp(L.m[0].path, "2.snd") && L.m[0].at == 128 && L.m[0].size == 300);
     CHECK(L.n == 2 && !strcmp(L.m[1].path, "3.snd") && L.m[1].at == 428 && L.m[1].size == 700);
     n = make4(128, 1000); CHECK(recog3(V4, n + 1) == 0 && list3(V4, n + 1, &L, err, sizeof err) == VG_ERR && strstr(err, "sizes"));
-    n = make4(128, 1000); w32(V4 + 8, 20);  CHECK(recog3(V4, n) == 0);   /* (headers smaller than the slot table) */
+    n = make4(128, 1000); w32(V4 + 8, 20); w32(V4 + 12, (uint32_t)n - 20); CHECK(recog3(V4, n) == 0 && strstr((list3(V4, n, &L, err, sizeof err), err), "sizes"));   /* (headers smaller than the slot table) */
     n = make4(60, 1068);                    CHECK(recog3(V4, n) == 0 && list3(V4, n, &L, err, sizeof err) == VG_ERR && strstr(err, "after the headers"));
     n = make4(128, 1000); w16(V4 + 4, 5);   CHECK(recog3(V4, n) == 0);   /* (read as version 5: no such bank) */
     n = make4(128, 1000); V4[41] = 'Q';     CHECK(recog3(V4, n) == 0 && strstr((list3(V4, n, &L, err, sizeof err), err), "PT patch"));
