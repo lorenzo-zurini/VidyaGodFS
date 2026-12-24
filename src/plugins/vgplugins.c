@@ -553,6 +553,7 @@ extern const vg_plugin vg_plugin_pgr2pak;
 /* (end arc-src2) */
 /* arc-last1 */
 extern const vg_plugin vg_plugin_rtpatch;
+extern const vg_plugin vg_plugin_jsrfmult;
 /* (end arc-last1) */
 /* (end archives-1221) */
 const vg_plugin *const vg_plugins[] = {
@@ -755,6 +756,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_jawave2,
     &vg_plugin_jimage,
     &vg_plugin_jj2,
+    &vg_plugin_jsrfmult,
     &vg_plugin_jz2pak,
     &vg_plugin_lgres,
     &vg_plugin_lhsad,
