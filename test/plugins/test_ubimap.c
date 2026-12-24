@@ -8,11 +8,21 @@
  * the group by stream type (1: group 0, else group 1); a repeated name gets "~2"; an unnamed sound "<index>.snd".
  * Refused: another version, maps past the file, a pair naming a header past the section or one that is not a sound, a
  * sound past its group, a group the map lacks, a group inside the map's header, no sound. Random damage: refused or
- * listed, never a crash. Extra arguments: real files (each must list; the member count printed). */
+ * listed, never a crash. Version 2 passes every one of those checks too (run twice, once a version).
+ *
+ * UBIMAP 2's newer layouts. A 0x00160002 map file (Double Agent's MAPS.SM2) of two maps: "MapA" has a sequence header,
+ * an internal Xbox IMA sound (stream type 0: group 0), an internal Ubi ADPCM sound (type 3: group 1, listed first in
+ * its pair table with flag bit 31) and an external sound no pair names; its groups follow its 2,048-byte header, padded;
+ * "MapB" names one range by two headers (listed once, under the smaller id). Refused: a pair naming the external
+ * header, a sound past its group's used size, a group inside its map's header, a pair index past the headers, a map
+ * table head other than 1, 0, a map file whose sounds are all external (MAPS.LM2). A 0x00150000 bank (Far Cry Instincts):
+ * two internal sounds and an external one; refused: a byte more, a sound past its group, a bank whose sounds are all
+ * external. Random damage to both: refused or listed inside the file, never a crash.
+ * Extra arguments: real files (each must list through version 2; the member count printed). */
 #include "ptest.h"
 
-extern const vg_plugin vg_plugin_ubimap;
-static const vg_plugin *P = &vg_plugin_ubimap;
+extern const vg_plugin vg_plugin_ubimap, vg_plugin_ubimap2;
+static const vg_plugin *P = &vg_plugin_ubimap2;
 
 static uint32_t le32p(const unsigned char *p) { return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24; }
 static void w32(unsigned char *p, uint32_t v) { p[0] = (unsigned char)v; p[1] = (unsigned char)(v >> 8); p[2] = (unsigned char)(v >> 16); p[3] = (unsigned char)(v >> 24); }
@@ -115,6 +125,149 @@ static size_t make(const char *n2, const char *n3)
     return AN;
 }
 
+/* ---- version 2: the 0x00160002 map file and the 0x00150000 bank ---- */
+
+static unsigned char B[24576];
+static size_t BN;
+static uint32_t MA, MB;
+
+/* an 88-byte header at r: id, type, size, offset, flags, stream type, name offset in section X */
+static void h2(unsigned char *r, uint32_t id, uint32_t type, uint32_t size, uint32_t off, uint32_t flags, uint32_t st, uint32_t xn)
+{
+    memset(r, 0, 0x58);
+    w32(r, id); w32(r + 4, type); w32(r + 8, size); w32(r + 0x10, off); w32(r + 0x20, flags); w32(r + 0x48, st); w32(r + 0x4C, xn);
+}
+
+/* one map at mo: nh headers (filled by the caller at the returned offset of section 2), pairs and groups; ms its size */
+static uint32_t map16(uint32_t mo, uint32_t ms, uint32_t nh, uint32_t np, const uint32_t (*pairs)[2], uint32_t ng, const uint32_t (*groups)[4])
+{
+    unsigned char *m = B + mo;
+    const uint32_t s1 = 44, s2 = s1 + 72, xb = s2 + nh * 0x58, sxs = 16, s3 = xb + sxs;
+    w32(m, 0); w32(m + 4, s1); w32(m + 8, 1); w32(m + 12, s2); w32(m + 16, nh); w32(m + 20, xb); w32(m + 24, 0);
+    w32(m + 28, s3); w32(m + 32, 1); w32(m + 36, 0); w32(m + 40, sxs);
+    memset(m + s1, 0x5A, 72);
+    memcpy(m + xb, "STREAM.SS2", 10);
+    unsigned char *q = m + s3;
+    w32(q, 0xFFFFFFFF); w32(q + 4, 20); w32(q + 8, np); w32(q + 12, 20 + 8 * np); w32(q + 16, ng);
+    for (uint32_t i = 0; i < np; ++i) { w32(q + 20 + 8 * i, pairs[i][0]); w32(q + 24 + 8 * i, pairs[i][1]); }
+    for (uint32_t i = 0; i < ng; ++i) { unsigned char *g = q + 20 + 8 * np + 16 * i; w32(g, groups[i][0]); w32(g + 4, groups[i][1]); w32(g + 8, groups[i][2]); w32(g + 12, groups[i][3]); }
+    (void)ms;
+    return s2;
+}
+
+static size_t make16(void)
+{
+    memset(B, 0, sizeof B);
+    w32(B, 0x00160002); w32(B + 4, 0x40); w32(B + 8, 2);
+    w32(B + 0x40, 1); w32(B + 0x44, 0);
+    MA = 0x800; MB = MA + 3 * 2048;
+    /* MapA: header 2,048 bytes, group 0 (300 used) at MA + 2048, group 1 (150 used) at MA + 4096 */
+    const uint32_t pa[2][2] = { { 0x80000000u | 2, 0 }, { 1, 0 } };
+    const uint32_t ga[2][4] = { { 0, 2048, 300, MA + 2048 }, { 1, 2048, 150, MA + 4096 } };
+    uint32_t s2 = map16(MA, 2048, 4, 2, pa, 2, ga);
+    h2(B + MA + s2, 0x00010005, 5, 0, 0, 0, 0, 0xFFFFFFFF);
+    h2(B + MA + s2 + 0x58, 0x00010001, 1, 300, 0, 0x06, 0, 0xFFFFFFFF);
+    h2(B + MA + s2 + 0xB0, 0x00010002, 1, 150, 0, 0x07, 3, 0xFFFFFFFF);
+    h2(B + MA + s2 + 0x108, 0x00010003, 1, 999, 0x800, 0x0F, 0, 0);
+    for (uint32_t k = 0; k < 300; ++k) B[MA + 2048 + k] = (unsigned char)(k * 7 + 1);
+    for (uint32_t k = 0; k < 150; ++k) B[MA + 4096 + k] = (unsigned char)(k * 5 + 2);
+    /* MapB: one range named by two headers */
+    const uint32_t pb[2][2] = { { 1, 0 }, { 0, 0 } };
+    const uint32_t gb[1][4] = { { 0, 2048, 100, MB + 2048 } };
+    s2 = map16(MB, 2048, 2, 2, pb, 1, gb);
+    h2(B + MB + s2, 0x00020009, 1, 100, 0, 0x06, 0, 0xFFFFFFFF);
+    h2(B + MB + s2 + 0x58, 0x00020004, 1, 100, 0, 0x06, 0, 0xFFFFFFFF);
+    for (uint32_t k = 0; k < 100; ++k) B[MB + 2048 + k] = (unsigned char)(k * 3 + 9);
+    unsigned char *e = B + 0x48;
+    w32(e, MA); w32(e + 4, 2048); memcpy(e + 8, "MapA", 4);
+    w32(e + 52, MB); w32(e + 56, 2048); memcpy(e + 60, "MapB\0junk", 9);
+    BN = MB + 4096;
+    return BN;
+}
+
+static size_t make15(void)
+{
+    memset(B, 0, sizeof B);
+    w32(B, 0x00150000); w32(B + 4, 1); w32(B + 8, 3); w32(B + 12, 1); w32(B + 16, 16); w32(B + 20, 0xFFFFFFFF); w32(B + 24, 0xFFFFFFFF);
+    memset(B + 28, 0x5A, 72);
+    const uint32_t s2 = 28 + 72, sx = s2 + 3 * 0x58, s3 = sx + 16, d = s3 + 8;
+    h2(B + s2, 0x02C60000, 1, 200, 0, 0x07, 0, 0xFFFFFFFF);
+    h2(B + s2 + 0x58, 0x02C60001, 1, 5000, 0, 0x0F, 0, 0);
+    h2(B + s2 + 0xB0, 0x02C60002, 1, 100, 200, 0x07, 0, 0xFFFFFFFF);
+    memcpy(B + sx, "GameCommon.LS2", 14);
+    w32(B + s3, 0); w32(B + s3 + 4, 300);
+    for (uint32_t k = 0; k < 300; ++k) B[d + k] = (unsigned char)(k * 11 + 4);
+    BN = d + 300;
+    return BN;
+}
+
+static void damage(size_t n, size_t hi, const char *what)
+{
+    unsigned char *y = malloc(n);
+    uint64_t s = 0x2545F4914F6CDD1Dull;
+    int ok = 0, bad = 0;
+    lst L;
+    char err[256];
+    for (int it = 0; it < 4000; ++it) {
+        memcpy(y, B, n);
+        for (int j = 0; j < 1 + it % 4; ++j) {
+            s ^= s << 13; s ^= s >> 7; s ^= s << 17;
+            y[(s >> 12) % hi] ^= (unsigned char)(1u << (s % 8));
+        }
+        if (recog(y, n)) {
+            if (list(y, n, &L, err, sizeof err) == VG_OK || L.n >= 32) { ++ok; for (size_t i = 0; i < L.n; ++i) CHECK(L.m[i].kind != VG_FILE || L.m[i].at + L.m[i].size <= n); }
+            else ++bad;
+        }
+    }
+    fprintf(stderr, "%s random damage: %d listed, %d refused after recognised (no crash)\n", what, ok, bad);
+    CHECK(bad == 0);
+    free(y);
+}
+
+static void v2_checks(void)
+{
+    lst L;
+    char err[256] = "";
+    const mem *x;
+    P = &vg_plugin_ubimap2;
+    CHECK(P->version == 2 && P->nsides == 0 && P->decode == NULL);
+    size_t n = make16();
+    CHECK(recog(B, n) == 1);
+    CHECK(list(B, n, &L, err, sizeof err) == VG_OK && L.n == 2 + 3);
+    CHECK((x = find(&L, "MapA/00010001.ima")) && x->at == MA + 2048 && x->size == 300);
+    CHECK((x = find(&L, "MapA/00010002.adp")) && x->at == MA + 4096 && x->size == 150);
+    CHECK((x = find(&L, "MapB/00020004.ima")) && x->at == MB + 2048 && x->size == 100);
+    CHECK(find(&L, "MapA/00010003.ima") == NULL && find(&L, "MapB/00020009.ima") == NULL);
+    {
+        ptest_mem m; vg_reader r = ptest_reader(&m, B, n);
+        CHECK(vg_plugin_ubimap.recognise(&r) == 0);   /* (version 1 never takes the newer layouts) */
+    }
+    const uint32_t s2a = 44 + 72, s3a = s2a + 4 * 0x58 + 16;
+    n = make16(); w32(B + MA + s3a + 20 + 8, 3);                      CHECK(recog(B, n) == 0 && list(B, n, &L, err, sizeof err) == VG_ERR && strstr(err, "not an internal sound"));
+    n = make16(); w32(B + MA + s2a + 0x58 + 8, 301);                  CHECK(recog(B, n) == 0 && list(B, n, &L, err, sizeof err) == VG_ERR && strstr(err, "runs past its group"));
+    n = make16(); w32(B + MA + s2a + 0x58 + 8, 300); w32(B + MA + s3a + 36 + 8, 2049); CHECK(recog(B, n) == 0 && list(B, n, &L, err, sizeof err) == VG_ERR && strstr(err, "not after its header"));
+    n = make16(); w32(B + MA + s3a + 36 + 12, MA + 2000);             CHECK(recog(B, n) == 0 && list(B, n, &L, err, sizeof err) == VG_ERR && strstr(err, "not after its header"));
+    n = make16(); w32(B + MA + s3a + 20, 0x80000000u | 4);            CHECK(recog(B, n) == 0 && list(B, n, &L, err, sizeof err) == VG_ERR && strstr(err, "names header 4"));
+    n = make16(); w32(B + 0x40, 2);                                   CHECK(recog(B, n) == 0 && list(B, n, &L, err, sizeof err) == VG_ERR && strstr(err, "1, 0"));
+    n = make16(); w32(B + 8, 3);                                      CHECK(recog(B, n) == 0 && list(B, n, &L, err, sizeof err) == VG_ERR && strstr(err, "not inside"));
+    n = make16(); w32(B + MA + s3a + 8, 0); w32(B + MB + 44 + 72 + 2 * 0x58 + 16 + 8, 0);
+    CHECK(recog(B, n) == 0 && list(B, n, &L, err, sizeof err) == VG_ERR && strstr(err, "no sound"));
+    n = make16(); CHECK(recog(B, n - 1) == 0);
+    n = make16(); damage(n, MB + 600, "0x00160002 map");
+
+    n = make15();
+    CHECK(recog(B, n) == 1);
+    CHECK(list(B, n, &L, err, sizeof err) == VG_OK && L.n == 2);
+    CHECK((x = find(&L, "02c60000.ima")) && x->at == n - 300 && x->size == 200);
+    CHECK((x = find(&L, "02c60002.ima")) && x->at == n - 100 && x->size == 100);
+    CHECK(recog(B, n + 1) == 0 && list(B, n + 1, &L, err, sizeof err) == VG_ERR && strstr(err, "not at its end"));
+    n = make15(); w32(B + 28 + 72 + 0xB0 + 8, 101);                   CHECK(recog(B, n) == 0 && list(B, n, &L, err, sizeof err) == VG_ERR && strstr(err, "runs past its group"));
+    n = make15(); w32(B + 28 + 72 + 0x20, 0x0F); w32(B + 28 + 72 + 0xB0 + 0x20, 0x0F);
+    CHECK(recog(B, n) == 0 && list(B, n, &L, err, sizeof err) == VG_ERR && strstr(err, "no sound"));
+    n = make15(); w32(B + 28 + 72 + 0x48, 3);                          CHECK(recog(B, n) == 0 && list(B, n, &L, err, sizeof err) == VG_ERR && strstr(err, "does not have"));
+    n = make15(); damage(n, n, "0x00150000 bank");
+}
+
 int main(int argc, char **argv)
 {
     if (argc > 1) {
@@ -136,6 +289,8 @@ int main(int argc, char **argv)
     }
     lst L;
     char err[256] = "";
+    for (int pv = 1; pv <= 2; ++pv) {
+    P = pv == 1 ? &vg_plugin_ubimap : &vg_plugin_ubimap2;
     size_t n = make("A.wav", "B.wav");
     CHECK(recog(A, n) == 1);
     CHECK(list(A, n, &L, err, sizeof err) == VG_OK);
@@ -192,5 +347,7 @@ int main(int argc, char **argv)
     fprintf(stderr, "random damage: %d listed, %d refused after recognised (no crash)\n", ok, bad);
     CHECK(bad == 0);
     free(y);
+    }
+    v2_checks();
     return PTEST_DONE();
 }

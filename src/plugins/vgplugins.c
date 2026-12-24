@@ -551,6 +551,14 @@ extern const vg_plugin vg_plugin_jimage;
 extern const vg_plugin vg_plugin_scuas;
 extern const vg_plugin vg_plugin_pgr2pak;
 /* (end arc-src2) */
+/* arc-ubixbox */
+extern const vg_plugin vg_plugin_dunia2;
+extern const vg_plugin vg_plugin_eavpak;
+extern const vg_plugin vg_plugin_ubilayers2;
+extern const vg_plugin vg_plugin_ubimap2;
+extern const vg_plugin vg_plugin_ubistream2;
+extern const vg_plugin vg_plugin_ubidatstream;
+/* (end arc-ubixbox) */
 /* arc-last1 */
 extern const vg_plugin vg_plugin_rtpatch;
 extern const vg_plugin vg_plugin_jsrfmult;
@@ -655,6 +663,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_drs,
     &vg_plugin_dsnd,
     &vg_plugin_dunia,
+    &vg_plugin_dunia2,
     &vg_plugin_dunilv,
     &vg_plugin_dunsnd,
     &vg_plugin_dunspk,
@@ -672,6 +681,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_eatpk2,
     &vg_plugin_eatpk3,
     &vg_plugin_eatpk4,
+    &vg_plugin_eavpak,
     &vg_plugin_ebpak,
     &vg_plugin_eessa,
     &vg_plugin_elfgfx,
@@ -894,10 +904,14 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_tpf,
     &vg_plugin_ttdcat,
     &vg_plugin_tvpk,
+    &vg_plugin_ubidatstream,
     &vg_plugin_ubihx,
     &vg_plugin_ubilayers,
+    &vg_plugin_ubilayers2,
     &vg_plugin_ubimap,
+    &vg_plugin_ubimap2,
     &vg_plugin_ubistream,
+    &vg_plugin_ubistream2,
     &vg_plugin_ue4pkg,
     &vg_plugin_uechunk,
     &vg_plugin_uechunk2,

@@ -1,4 +1,4 @@
-/* dunia.c - the DUNIA format plugin, version 1 (vgplugin.h): Far Cry 2's "big files", a .dat of files whose index is the
+/* dunia.c - the DUNIA format plugin, versions 1 and 2 (vgplugin.h): Far Cry 2's "big files", a .dat of files whose index is the
  * .fat beside it (Data_Win32/common.dat, patch.dat, sound*.dat, shadersobj.dat, worlds/worlds*.dat, the DLC's .dat).
  * Segments, record and listing: segrec.h.
  *
@@ -26,6 +26,15 @@
  * listing needs the .fat: refused unless it is a version 5 FAT2 whose files lie inside the .dat without overlapping and
  * the last ends at the .dat's end; what it lists and decodes is unchanged, so the version stays. Schemes 2 and 3 (another codec in later
  * Dunia games) are refused: none is in Far Cry 2.
+ *
+ * VERSION 2 (arc-ubixbox, 12-24): every archive version 1 takes, listed and decoded exactly as version 1 (the same
+ * content and record), and the big files of Far Cry Instincts (Xbox), the Dunia engine's forerunner: common.dat,
+ * DVDsound.dat (the sound banks), HDsound.dat, farcryed.dat, lua.dat, weaponpack.dat, liveupdate.dat and every
+ * levels/<level>/<level>.dat, each with its .fat. Their index is "DAT2" (44 41 54 32), the entry count N, then N entries
+ * of 12 bytes (sorted by name hash): the file's offset in the .dat, its size, its name's 32-bit hash; nothing after them.
+ * Every file is stored (in every real one the files lie back to back from 0 to the end, no gap). It writes record
+ * layout DUNIA/1 (the stored files are SR_STORED segments), so the DUNIA/1 capability closes its records; members are
+ * named by hash as version 1's.
  */
 #include "lzmodel.h"
 #include "lztok.h"
@@ -54,10 +63,14 @@ static int by_off(const void *x, const void *y)
 }
 
 /* reads the .fat; the entries sorted by offset, their content places set; refuses overlaps and files past the .dat */
-static int dopen(darc *a, const vg_reader *c, const vg_reader *fat, char *err, size_t errlen)
+static int dopen_dat2(darc *a, const vg_reader *c, const vg_reader *fat, char *err, size_t errlen);
+static int dplace(darc *a, const vg_reader *c, char *err, size_t errlen);
+
+static int dopen(darc *a, const vg_reader *c, const vg_reader *fat, int version, char *err, size_t errlen)
 {
     memset(a, 0, sizeof *a);
     unsigned char h[16];
+    if (version >= 2 && fat->size >= 8 && sr_rd(fat, 0, h, 4) == VG_OK && !memcmp(h, "DAT2", 4)) return dopen_dat2(a, c, fat, err, errlen);
     if (fat->size < 16 || fat->size > FAT_MAX || sr_rd(fat, 0, h, 16) != VG_OK || rd32(h) != 0x46415432u || rd32(h + 4) != 5) {
         sr_seterr(err, errlen, "dunia: the side input is not a version 5 .fat (\"FAT2\")"); return VG_ERR;
     }
@@ -83,6 +96,12 @@ static int dopen(darc *a, const vg_reader *c, const vg_reader *fat, char *err, s
     }
     free(t);
     a->ne = (size_t)n;
+    return dplace(a, c, err, errlen);
+}
+
+/* sorts the entries by offset and sets their content places; refuses overlaps and a last file not at the .dat's end */
+static int dplace(darc *a, const vg_reader *c, char *err, size_t errlen)
+{
     qsort(a->e, a->ne, sizeof *a->e, by_off);
     uint64_t end = 0, cat = 0;
     for (size_t i = 0; i < a->ne; ++i) {
@@ -95,6 +114,32 @@ static int dopen(darc *a, const vg_reader *c, const vg_reader *fat, char *err, s
     if (end != c->size) { dfree(a); sr_seterr(err, errlen, "dunia: the .fat's files end at %llu, not at the .dat's end", (unsigned long long)end); return VG_ERR; }
     a->content = cat;
     return VG_OK;
+}
+
+/* Far Cry Instincts' "DAT2" index: entries (offset, size, hash), every file stored */
+static int dopen_dat2(darc *a, const vg_reader *c, const vg_reader *fat, char *err, size_t errlen)
+{
+    unsigned char h[8];
+    if (fat->size > FAT_MAX || sr_rd(fat, 0, h, 8) != VG_OK) { sr_seterr(err, errlen, "dunia: the .fat does not read"); return VG_ERR; }
+    const uint64_t n = rd32(h + 4);
+    if (n > VG_MAX_MEMBERS || fat->size != 8 + 12 * n) { sr_seterr(err, errlen, "dunia: the DAT2 index's %llu entries do not fill it", (unsigned long long)n); return VG_ERR; }
+    unsigned char *t = malloc(n ? 12 * (size_t)n : 1);
+    a->e = calloc(n ? (size_t)n : 1, sizeof *a->e);
+    if (!t || !a->e) { free(t); dfree(a); sr_seterr(err, errlen, "dunia: out of memory"); return VG_ERR; }
+    if (n && sr_rd(fat, 8, t, 12 * (size_t)n) != VG_OK) { free(t); dfree(a); sr_seterr(err, errlen, "dunia: the .fat does not read"); return VG_ERR; }
+    for (size_t i = 0; i < n; ++i) {
+        const unsigned char *q = t + 12 * i;
+        dent *e = &a->e[i];
+        e->off = rd32(q);
+        e->cs = e->us = rd32(q + 4);
+        e->hash = rd32(q + 8);
+        e->idx = (uint32_t)i;
+        e->scheme = 0;
+        if (e->off > c->size || e->cs > c->size - e->off) { free(t); dfree(a); sr_seterr(err, errlen, "dunia: file %08x lies past the .dat's end", e->hash); return VG_ERR; }
+    }
+    free(t);
+    a->ne = (size_t)n;
+    return dplace(a, c, err, errlen);
 }
 
 /* ---- the generator ------------------------------------------------------------------------------------------------- */
@@ -137,10 +182,10 @@ static const sr_plugin SP = { "dunia", { 'V', 'G', 'D', 'U', 'N', 'I', 'A', '1' 
 
 static int dunia_recognise(const vg_reader *c) { (void)c; return 0; }   /* (never by its bytes alone: see the top) */
 
-static int dunia_list(const vg_reader *c, const vg_reader *sides, vg_member_fn fn, void *user, char *err, size_t errlen)
+static int list_v(const vg_reader *c, const vg_reader *sides, int version, vg_member_fn fn, void *user, char *err, size_t errlen)
 {
     darc a;
-    if (dopen(&a, c, &sides[0], err, errlen) != VG_OK) return VG_ERR;
+    if (dopen(&a, c, &sides[0], version, err, errlen) != VG_OK) return VG_ERR;
     int rc = VG_ERR;
     sr_list *l = sr_list_new();
     if (!l) { sr_seterr(err, errlen, "dunia: out of memory"); goto done; }
@@ -156,10 +201,10 @@ done:
     return rc;
 }
 
-static int dunia_decode(const vg_reader *c, const vg_reader *sides, vg_writer *content, vg_writer *record, char *err, size_t errlen)
+static int decode_v(const vg_reader *c, const vg_reader *sides, int version, vg_writer *content, vg_writer *record, char *err, size_t errlen)
 {
     darc a;
-    if (dopen(&a, c, &sides[0], err, errlen) != VG_OK) return VG_ERR;
+    if (dopen(&a, c, &sides[0], version, err, errlen) != VG_OK) return VG_ERR;
     int rc = VG_ERR;
     uint64_t nsto = 0, nx = 0, nxm = 0, nkeep = 0, maxs = 1, maxd = 1;
     for (size_t i = 0; i < a.ne; ++i)
@@ -231,6 +276,11 @@ done:
     return rc;
 }
 
+static int dunia_list(const vg_reader *c, const vg_reader *sides, vg_member_fn fn, void *user, char *err, size_t errlen) { return list_v(c, sides, 1, fn, user, err, errlen); }
+static int dunia_decode(const vg_reader *c, const vg_reader *sides, vg_writer *content, vg_writer *record, char *err, size_t errlen) { return decode_v(c, sides, 1, content, record, err, errlen); }
+static int dunia2_list(const vg_reader *c, const vg_reader *sides, vg_member_fn fn, void *user, char *err, size_t errlen) { return list_v(c, sides, 2, fn, user, err, errlen); }
+static int dunia2_decode(const vg_reader *c, const vg_reader *sides, vg_writer *content, vg_writer *record, char *err, size_t errlen) { return decode_v(c, sides, 2, content, record, err, errlen); }
+
 static uint64_t dunia_encoded_size(const vg_reader *content, const vg_reader *record, const vg_reader *sides, char *err, size_t errlen)
 {
     (void)sides;   /* (the record has all the encoder reads) */
@@ -251,4 +301,12 @@ const vg_plugin vg_plugin_dunia = {
     "Far Cry 2 big file (.dat; side input 1: its .fat): stored files, LZO1X files by the LZ model or their ops",
     dunia_recognise, NULL, NULL, NULL, NULL, dunia_encode, dunia_encoder_close,
     1, dunia_list, dunia_decode, dunia_encoded_size, dunia_encoder_open
+};
+
+const vg_plugin vg_plugin_dunia2 = {
+    VG_PLUGIN_ABI, "DUNIA", 2,
+    "Far Cry 2 big file (as version 1) and Far Cry Instincts' (\"DAT2\" index) (.dat; side input 1: its .fat): stored files, "
+    "LZO1X files by the LZ model or their ops",
+    dunia_recognise, NULL, NULL, NULL, NULL, dunia_encode, dunia_encoder_close,
+    1, dunia2_list, dunia2_decode, dunia_encoded_size, dunia_encoder_open
 };
