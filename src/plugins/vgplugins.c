@@ -858,11 +858,11 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_upkg2,
     &vg_plugin_upkg3,
     &vg_plugin_upkg4,
-    &vg_plugin_upkg5,                   /* arc-migfix2 */
+    &vg_plugin_upkg5,
     &vg_plugin_uwstr,
     &vg_plugin_vfs4a,
     &vg_plugin_vfs4a2,
-    &vg_plugin_vfs4a3,                  /* arc-migfix2 */
+    &vg_plugin_vfs4a3,
     &vg_plugin_vgdelta,
     &vg_plugin_vise,
     &vg_plugin_wad,
