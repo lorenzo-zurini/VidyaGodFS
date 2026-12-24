@@ -149,7 +149,7 @@ const vg_plugin vg_plugin_pvol = {
  * record bytes: lzhuf_encode makes it from the decoded bytes), or SR_KEEP when it is not made again (the per-member
  * fallback; none of the 73). A block whose stream does not decode to the entry's size is a stored file (its bytes as
  * they are), so a member's size is always its entry's. Seeking: an LZH stream decodes from its start only (no restart
- * point inside it); a read restarts at the file (the largest real one is 379 KB decoded). */
+ * point inside it); a read restarts at the file (the largest real one is 70 KB decoded). */
 
 typedef struct pblk { uint64_t at, n; int lzh; } pblk;
 static int by_blk(const void *a, const void *b) { const pblk *x = a, *y = b; return x->at < y->at ? -1 : x->at > y->at; }
