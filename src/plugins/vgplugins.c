@@ -517,6 +517,9 @@ extern const vg_plugin vg_plugin_rar7;
 extern const vg_plugin vg_plugin_vfs4a3;
 extern const vg_plugin vg_plugin_upkg5;
 /* (end arc-migfix2) */
+/* arc-src1 */
+extern const vg_plugin vg_plugin_sevenzip5;
+/* (end arc-src1) */
 /* (end archives-1221) */
 const vg_plugin *const vg_plugins[] = {
     &vg_plugin_acbao,
@@ -810,6 +813,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_sevenzip2,
     &vg_plugin_sevenzip3,
     &vg_plugin_sevenzip4,
+    &vg_plugin_sevenzip5,   /* arc-src1 */
     &vg_plugin_sga,
     &vg_plugin_sh3arc,
     &vg_plugin_sh4arc,

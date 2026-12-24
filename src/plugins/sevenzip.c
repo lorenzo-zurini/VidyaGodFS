@@ -1169,6 +1169,109 @@ static int sz_decode4(const vg_reader *c, vg_writer *content, vg_writer *record,
 static uint64_t sz_encoded_size4(const vg_reader *ct, const vg_reader *r, char *e, size_t el) { return sr_encoded_size(&SP4, ct, r, e, el); }
 static void *sz_encoder_open4(const vg_reader *ct, const vg_reader *r, char *e, size_t el) { return sr_enc_open(&SP4, ct, r, e, el); }
 
+/* ---- (version 5) an archive whose folders are encrypted, named as such ------------------------------------------------ */
+
+/* Walks one streams info (7zFormat.txt's grammar for any coders: pack info, then the folders) and says whether a folder
+ * has the 7zAES coder (06 F1 07 01): 1, 0 when none has, -1 when it does not read. Only the coders are looked at. */
+static int folders_aes(cur *c)
+{
+    unsigned t = c_u8(c);
+    if (t == 0x06) {
+        (void)c_num(c);
+        const uint64_t np = c_count(c, 1, SZ_MAX_FOLDERS);
+        for (t = c_u8(c); t && !c->bad; t = c_u8(c)) {
+            if (t == 0x09) for (uint64_t i = 0; i < np && !c->bad; ++i) (void)c_num(c);
+            else if (t == 0x0A) c_digests(c, np);
+            else return -1;
+        }
+        t = c_u8(c);
+    }
+    if (c->bad) return -1;
+    if (t != 0x07) return 0;
+    if (c_u8(c) != 0x0B) return -1;
+    const uint64_t nf = c_count(c, 2, SZ_MAX_FOLDERS);
+    if (c_u8(c) != 0 || c->bad) return -1;
+    for (uint64_t i = 0; i < nf; ++i) {
+        const uint64_t nco = c_count(c, 2, 64);
+        uint64_t tin = 0, tout = 0;
+        if (nco == 0 || c->bad) return -1;
+        for (uint64_t k = 0; k < nco; ++k) {
+            const unsigned fl = c_u8(c);
+            const size_t idn = fl & 15;
+            if (c->bad || (fl & 0x80) || idn > c->n - c->i) return -1;
+            if (idn == 4 && memcmp(c->p + c->i, "\x06\xF1\x07\x01", 4) == 0) return 1;
+            c->i += idn;
+            if (fl & 0x10) { tin += c_num(c); tout += c_num(c); } else { tin++; tout++; }
+            if (fl & 0x20) c_skip(c, c_num(c));
+            if (c->bad || tin > 64 || tout > 64) return -1;
+        }
+        if (tout == 0 || tin + 1 < tout) return -1;
+        for (uint64_t k = 0; k + 1 < tout; ++k) { (void)c_num(c); (void)c_num(c); }
+        const uint64_t np = tin - (tout - 1);
+        if (np > 1) for (uint64_t k = 0; k < np; ++k) (void)c_num(c);
+        if (c->bad) return -1;
+    }
+    return 0;
+}
+
+/* 1 when the archive's encoded header or a folder its header names is 7zAES-encrypted (its key is never looked for) */
+static int sz_encrypted(const vg_reader *c)
+{
+    unsigned char h[32];
+    if (c->size < 32 || sr_rd(c, 0, h, 32) != VG_OK || memcmp(h, "7z\xBC\xAF\x27\x1C", 6) != 0) return 0;
+    const uint64_t off = rd64(h + 12), len = rd64(h + 20);
+    if (off > c->size - 32 || len > c->size - 32 - off || len > SZ_HEADER_MAX || len == 0) return 0;
+    unsigned char *hb = malloc((size_t)len);
+    if (!hb) return 0;
+    int enc = 0;
+    if (sr_rd(c, 32 + off, hb, (size_t)len) != VG_OK) goto out;
+    cur C = { hb, (size_t)len, 0, 0 };
+    if (hb[0] == 0x17) {
+        C.i = 1;
+        const int r = folders_aes(&C);
+        if (r != 0) { enc = r > 0; goto out; }
+        /* an encoded header that is not encrypted: decoded as version 4 decodes it, then its own folders looked at */
+        sz e;
+        memset(&e, 0, sizeof e);
+        C.i = 1; C.bad = 0;
+        int bad = streams(&C, &e, 3) != 0 || e.nf != 1 || e.npack != 1 || e.f[0].unpack > SZ_HEADER_MAX || e.f[0].unpack == 0
+                  || e.packpos > c->size - 32 || e.packsize[0] > c->size - 32 - e.packpos || e.packsize[0] > SZ_HEADER_MAX;
+        unsigned char *pk = NULL, *dec = NULL;
+        if (!bad) {
+            pk = malloc((size_t)e.packsize[0] + 1);
+            dec = malloc((size_t)e.f[0].unpack);
+            bad = !pk || !dec || sr_rd(c, 32 + e.packpos, pk, (size_t)e.packsize[0]) != VG_OK
+                  || folder_decode(&e.f[0], pk, (size_t)e.packsize[0], dec) != 0;
+        }
+        const uint64_t un = bad ? 0 : e.f[0].unpack;
+        free(pk); sz_free(&e);
+        if (bad) { free(dec); goto out; }
+        free(hb);
+        hb = dec;
+        C.p = hb; C.n = (size_t)un; C.i = 0; C.bad = 0;
+    }
+    if (c_u8(&C) != 0x01) goto out;
+    unsigned t = c_u8(&C);
+    if (t == 0x02) { for (unsigned k = c_u8(&C); k && !C.bad; k = c_u8(&C)) c_skip(&C, c_num(&C)); t = c_u8(&C); }
+    if (t == 0x03) { enc = folders_aes(&C) == 1; goto out; }   /* (7-Zip 3.x's additional streams: only they are looked at) */
+    if (t == 0x04) enc = folders_aes(&C) == 1;
+out:
+    free(hb);
+    return enc;
+}
+
+#define SZ_ENC_MSG "sevenzip: encrypted (7zAES): the key is not known"
+static int sz_list5(const vg_reader *c, vg_member_fn fn, void *user, char *err, size_t errlen)
+{
+    if (sz_encrypted(c)) { sr_seterr(err, errlen, SZ_ENC_MSG); return VG_ERR; }
+    return list_v(c, 3, fn, user, err, errlen);
+}
+static int sz_decode5(const vg_reader *c, vg_writer *content, vg_writer *record, char *err, size_t errlen)
+{
+    if (sz_encrypted(c)) { sr_seterr(err, errlen, SZ_ENC_MSG); return VG_ERR; }
+    return decode_v(c, 3, content, record, err, errlen);
+}
+
 const vg_plugin vg_plugin_sevenzip = {
     VG_PLUGIN_ABI,
     "SEVENZIP",
@@ -1256,6 +1359,27 @@ const vg_plugin vg_plugin_sevenzip4 = {
     sz_recognise,
     sz_list4,
     sz_decode4,
+    sz_encoded_size4,
+    sz_encoder_open4,
+    sz_encode,
+    sz_encoder_close,
+    0, NULL, NULL, NULL, NULL   /* no side inputs */
+};
+
+/* VERSION 5 lists and decodes exactly as version 4 (its records are version 4's: layout SEVENZIP/4, "VGSEVZ04", closed by
+ * version 4's encoder), and refuses an archive that is 7zAES-encrypted with its own words, SZ_ENC_MSG: an encoded header
+ * whose folder has the 7zAES coder (06 F1 07 01: 7-Zip's -mhe), or a folder of the header's main or additional streams
+ * that has it (Warcraft III's beta patches, war3b_patches.z: BCJ, LZMA2 and 7zAES, the names in the clear). Versions 1
+ * to 4 refuse such an archive as one whose header holds what they do not read; an encrypted archive's key is never
+ * looked for, and the refusal is what decoders.json's "unreadable" names. (arc-src1, 12-24) */
+const vg_plugin vg_plugin_sevenzip5 = {
+    VG_PLUGIN_ABI,
+    "SEVENZIP",
+    5,
+    "7-Zip archive (.7z) as version 4 (its records), and 7zAES-encrypted archives refused as encrypted",
+    sz_recognise,
+    sz_list5,
+    sz_decode5,
     sz_encoded_size4,
     sz_encoder_open4,
     sz_encode,
