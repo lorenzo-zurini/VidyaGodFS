@@ -528,6 +528,7 @@ extern const vg_plugin vg_plugin_mw2proj;
 extern const vg_plugin vg_plugin_dmvl;
 extern const vg_plugin vg_plugin_xwb;
 extern const vg_plugin vg_plugin_pvol;
+extern const vg_plugin vg_plugin_eaabk3;
 /* (end arc-src2) */
 /* (end archives-1221) */
 const vg_plugin *const vg_plugins[] = {
@@ -633,6 +634,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_dwarfs2,
     &vg_plugin_eaabk,
     &vg_plugin_eaabk2,
+    &vg_plugin_eaabk3,
     &vg_plugin_easchl,
     &vg_plugin_easchl2,
     &vg_plugin_eatpk,

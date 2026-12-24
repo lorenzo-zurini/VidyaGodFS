@@ -1,4 +1,4 @@
-/* eaabk.c - the EAABK format plugin, versions 1 and 2 (vgplugin.h): Electronic Arts' audio banks (.abk, "ABKC"), as Need for
+/* eaabk.c - the EAABK format plugin, versions 1, 2 and 3 (vgplugin.h; version 3 at the end of this file): Electronic Arts' audio banks (.abk, "ABKC"), as Need for
  * Speed: Underground ships them (Sound/CAR_<n>/ENG_<n>/<name>.abk and Sound/TURBO/<name>.abk: 60 files): an engine module (the bank's
  * sound scripts and its compiled code) with a "BNKl" sound bank inside it. A listed-only format: every sound's data is
  * one range of the file, so list gives VG_IN_CONTAINER extents and there is no decode, no encoder and no record. It reads
@@ -62,24 +62,29 @@ typedef struct snd { uint32_t slot; uint64_t at, n; } snd;
 
 /* the sounds (slot, data start, size) of the BNKl bank at B (b: its first 16 bytes, "BNKl" checked), sorted by data
  * start; their count, or -1 (why in err). *size_out: the bank's size. */
+static long bank_walk_t(const vg_reader *c, uint64_t B, uint32_t n, uint64_t S, unsigned tb, snd **out, uint64_t *size_out, char *err, size_t errlen);
 static long bank_walk(const vg_reader *c, uint64_t B, const unsigned char *b, snd **out, uint64_t *size_out, char *err, size_t errlen)
 {
+    return bank_walk_t(c, B, rd16(b + 6), rd32(b + 8), 20, out, size_out, err, errlen);
+}
+/* (the walk itself: N slots whose offsets begin at B + tb, a bank of S bytes; version 3's version 4 banks have a
+ * 16-byte head, tb 16) */
+static long bank_walk_t(const vg_reader *c, uint64_t B, uint32_t n, uint64_t S, unsigned tb, snd **out, uint64_t *size_out, char *err, size_t errlen)
+{
     *out = NULL;
-    const uint32_t n = rd16(b + 6);
-    const uint64_t S = rd32(b + 8);
-    if (n == 0 || n > ABK_MAX_SLOTS || S < 20 + 4ull * n || S > c->size - B) { seterr(err, errlen, "a bank of %u slots and %llu bytes that does not fit", n, (unsigned long long)S); return -1; }
+    if (n == 0 || n > ABK_MAX_SLOTS || S < tb + 4ull * n || S > c->size - B) { seterr(err, errlen, "a bank of %u slots and %llu bytes that does not fit", n, (unsigned long long)S); return -1; }
     if (size_out) *size_out = S;
     unsigned char *bank = malloc((size_t)S);
     snd *s = calloc(n, sizeof *s);
     long k = -1;
     if (!bank || !s) { seterr(err, errlen, "out of memory"); goto done; }
     if (c->read(c->ctx, B, bank, (size_t)S) != VG_OK) { seterr(err, errlen, "the bank does not read"); goto done; }
-    uint64_t hdr_end = 20 + 4ull * n;
+    uint64_t hdr_end = tb + 4ull * n;
     long m = 0;
     for (uint32_t i = 0; i < n; ++i) {
-        const uint64_t rel = rd32(bank + 20 + 4 * i);
-        if (!rel) continue;
-        uint64_t p = 20 + 4ull * i + rel;
+        const uint64_t rel = rd32(bank + tb + 4 * i);
+        if (!rel || (tb == 16 && rel == 0xFFFFFFFFu)) continue;
+        uint64_t p = tb + 4ull * i + rel;
         if (p > S - 4 || memcmp(bank + p, "PT\0\0", 4) != 0) { seterr(err, errlen, "slot %u's header is not a PT patch", i); goto done; }
         p += 4;
         uint64_t data = UINT64_MAX;
@@ -356,6 +361,77 @@ const vg_plugin vg_plugin_eaabk2 = {
     "stream tables on 128-byte boundaries (Harry Potter: Quidditch World Cup's banks.dat): each sound and stream, listed",
     eaabk2_recognise,
     eaabk2_list,
+    NULL,
+    NULL,
+    NULL,
+    NULL,
+    NULL,
+    0, NULL, NULL, NULL, NULL   /* no side inputs */
+};
+
+/* ---- version 3: also a bare BNKl bank of version 4 (Need for Speed: Porsche Unleashed) ----
+ *
+ * VERSION 3 lists everything version 2 does, in the same way, and also a file that is one BNKl bank of VERSION 4, as Need
+ * for Speed: Porsche Unleashed ships its sounds (GameData/Sounds/*.bnk: 4 files on the disc, refused by version 2, which
+ * reads a version 5 bank's head): "BNKl", 4 (16-bit), the number of slots N (16-bit), the headers' size H and the data's
+ * size D (32-bit each; H + D is the file's size), then from 16 the N slot offsets as in version 5 (each from its own
+ * position; 0 or FFFFFFFF an empty slot), the PT headers, and from H the sounds' data (tag 0x88 their starts, from the
+ * bank's start). MEMBERS: "<slot>.snd" (zero-padded to the last slot's width), each sound's range as version 1's. */
+
+static long walk4(const vg_reader *c, snd **out, char *err, size_t errlen)
+{
+    *out = NULL;
+    unsigned char b[16];
+    if (c->size < 20 || c->read(c->ctx, 0, b, 16) != VG_OK || memcmp(b, "BNKl", 4) != 0 || rd16(b + 4) != 4) { seterr(err, errlen, "not a version 4 BNKl bank"); return -1; }
+    const uint64_t H = rd32(b + 8), D = rd32(b + 12);
+    if (H + D != c->size || H < 16 + 4ull * rd16(b + 6)) { seterr(err, errlen, "a version 4 bank whose sizes (%llu and %llu) are not the file's", (unsigned long long)H, (unsigned long long)D); return -1; }
+    return bank_walk_t(c, 0, rd16(b + 6), c->size, 16, out, NULL, err, errlen);
+}
+
+static int is_v4(const vg_reader *c)
+{
+    unsigned char h[6];
+    return c->size >= 20 && c->read(c->ctx, 0, h, 6) == VG_OK && memcmp(h, "BNKl", 4) == 0 && rd16(h + 4) == 4;
+}
+
+static int eaabk3_recognise(const vg_reader *c)
+{
+    if (!is_v4(c)) return eaabk2_recognise(c);
+    snd *s;
+    const long n = walk4(c, &s, NULL, 0);
+    free(s);
+    return n > 0;
+}
+
+static int eaabk3_list(const vg_reader *c, vg_member_fn fn, void *user, char *err, size_t errlen)
+{
+    if (!is_v4(c)) return eaabk2_list(c, fn, user, err, errlen);
+    snd *s;
+    const long n = walk4(c, &s, err, errlen);
+    if (n <= 0) return VG_ERR;
+    qsort(s, (size_t)n, sizeof *s, by_slot);
+    int w = 1;
+    for (uint32_t v = s[n - 1].slot; v >= 10; v /= 10) ++w;
+    int r = VG_OK;
+    for (long i = 0; i < n && r == VG_OK; ++i) {
+        char nm[32];
+        snprintf(nm, sizeof nm, "%0*u.snd", w, s[i].slot);
+        vg_extent x = { s[i].at, s[i].n };
+        vg_member m = { nm, s[i].n, VG_FILE, VG_IN_CONTAINER, NULL, 1, &x };
+        r = fn(user, &m);
+    }
+    free(s);
+    return r == VG_STOP ? VG_OK : r;
+}
+
+const vg_plugin vg_plugin_eaabk3 = {
+    VG_PLUGIN_ABI,
+    "EAABK",
+    3,
+    "Electronic Arts audio banks: everything version 2 lists, and a bare version 4 \"BNKl\" bank (Need for Speed: Porsche "
+    "Unleashed's .bnk): each sound, listed",
+    eaabk3_recognise,
+    eaabk3_list,
     NULL,
     NULL,
     NULL,

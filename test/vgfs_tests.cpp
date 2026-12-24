@@ -18188,4 +18188,19 @@ TEST(arc_src2_plugins_through_the_host) {
         const plugins::Member *A = NxFind(Ms, "a.cs");
         CHECK(A && A->size == 20 && A->extents[0].at == 16);
     }
+    {   // ---- EAABK 3: BNKl version 4, 1 slot (its PT header at 20), data at 64 (36 bytes)
+        std::vector<uint8_t> F(100, 0);
+        std::memcpy(&F[0], "BNKl", 4); F[4] = 4; F[6] = 1; L32(F, 8, 64); L32(F, 12, 36);
+        L32(F, 16, 4);
+        const uint8_t Pt[] = { 'P', 'T', 0, 0, 0x88, 4, 0, 0, 0, 64, 0xFF };
+        std::memcpy(&F[20], Pt, sizeof Pt);
+        for (size_t I = 64; I < 100; ++I) F[I] = uint8_t(I);
+        const vg_plugin *E2 = plugins::Find("EAABK", 2);
+        CHECK(E2 != nullptr);
+        if (E2) { vg_reader Rd = PcReader(F); CHECK(E2->recognise(&Rd) == 0); }
+        std::vector<plugins::Member> Ms;
+        CHECK(Src2List("EAABK", 3, F, Ms) && Ms.size() == 1);
+        const plugins::Member *A = NxFind(Ms, "0.snd");
+        CHECK(A && A->size == 36 && A->extents[0].at == 64);
+    }
 }
