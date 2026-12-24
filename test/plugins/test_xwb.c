@@ -50,9 +50,9 @@ static size_t v3(int compact)
     w32(A + 24, 0x200); w32(A + 28, compact ? 0 : 3 * 64);
     w32(A + 32, W); w32(A + 36, WL);
     w32(A + 0x28, compact ? 0x20001u : 1); w32(A + 0x2c, n); memcpy(A + 0x30, "AS_C1", 5);
-    w32(A + 0x40, esz); w32(A + 0x44, 64); w32(A + 0x48, 2048); w32(A + 0x4c, compact ? 1411205 : 0);
+    w32(A + 0x40, esz); w32(A + 0x44, 64); w32(A + 0x48, compact ? 1024 : 2048); w32(A + 0x4c, compact ? 1411205 : 0);
     if (compact) {
-        w32(A + 0x50, 0 | 100u << 21); w32(A + 0x54, 1 | 0u << 21); w32(A + 0x58, 2 | 2047u << 21);
+        w32(A + 0x50, 0 | 100u << 21); w32(A + 0x54, 2 | 0u << 21); w32(A + 0x58, 4 | 2047u << 21);   /* (in 1,024-byte units) */
     } else {
         const uint32_t o[3] = { 0, 400, 800 }, l[3] = { 300, 400, 100 };
         for (uint32_t i = 0; i < n; ++i) { w32(A + 0x50 + 24 * i + 4, 0x8017700au); w32(A + 0x50 + 24 * i + 8, o[i]); w32(A + 0x50 + 24 * i + 12, l[i]); }
@@ -88,9 +88,9 @@ int main(void)
     CHECK((m = find(&L, "0000.snd")) && m->at == 4096 && m->size == 2048 - 100);
     CHECK((m = find(&L, "0001.snd")) && m->at == 4096 + 2048 && m->size == 2048);
     CHECK((m = find(&L, "0002.snd")) && m->at == 4096 + 4096 && m->size == 1);
-    memcpy(x, A, sizeof A); w32(x + 0x54, 3);       CHECK(recog(x, n) == 0 && strstr((list(x, n, &L, err, sizeof err), err), "compact"));   /* (past the next one) */
-    memcpy(x, A, sizeof A); w32(x + 36, 4096 + 100); CHECK(recog(x, n - 2048 + 100) == 0);   /* (the last one 2,047 short of a 100-byte end: shorter than nothing) */
-    memcpy(x, A, sizeof A); w32(x + 0x58, 4);       CHECK(recog(x, n) == 0);           /* (past the wave data) */
+    memcpy(x, A, sizeof A); w32(x + 0x54, 5);       CHECK(recog(x, n) == 0 && strstr((list(x, n, &L, err, sizeof err), err), "compact"));   /* (past the next one) */
+    memcpy(x, A, sizeof A); w32(x + 36, 4096 + 100); CHECK(recog(x, n - 2048 + 100) == 0 && strstr((list(x, n - 2048 + 100, &L, err, sizeof err), err), "does not end"));   /* (the last one 2,047 short of a 100-byte end: shorter than nothing) */
+    memcpy(x, A, sizeof A); w32(x + 0x58, 7);       CHECK(recog(x, n) == 0);           /* (past the wave data) */
     memcpy(x, A, sizeof A); w32(x + 0x48, 0);       CHECK(recog(x, n) == 0);
     uint64_t s = 0x9E3779B97F4A7C15ull;
     int ok = 0, bad = 0;
