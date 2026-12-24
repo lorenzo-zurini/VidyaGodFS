@@ -736,10 +736,10 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_il2cppres,
     &vg_plugin_ilffres,
     &vg_plugin_inno,
-    &vg_plugin_inno2,      /* arc-galaxy */
+    &vg_plugin_inno2,
     &vg_plugin_innoexe,
     &vg_plugin_innoexe2,
-    &vg_plugin_innoexe3,   /* arc-galaxy */
+    &vg_plugin_innoexe3,
     &vg_plugin_innosetup,
     &vg_plugin_iostore,
     &vg_plugin_iostore2,
