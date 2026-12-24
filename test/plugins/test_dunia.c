@@ -2,7 +2,12 @@
  * Synthetic pairs: stored files (decoded size 0 and equal to the stored one), LZO1X files (made here by a greedy LZO1X
  * writer), an empty file, offsets in another order than the hashes, a stream with a byte after its end (kept); damaged
  * .dat files and records; refusals (another magic or version, a scheme of 2, overlapping files, files not ending at the
- * .dat's end, a file past it); then real pairs given on the command line (<x>.dat <x>.fat ...). */
+ * .dat's end, a file past it); then real pairs given on the command line (<x>.dat <x>.fat ...).
+ * DUNIA 2: every case above again (Far Cry 2's FAT2 pairs list, decode and close as version 1's, with the very same
+ * content and record), and Far Cry Instincts' "DAT2" index: four stored files (one empty: three stored segments) whose entries (offset, size,
+ * hash) are in hash order, not the .dat's; refused by version 1; refused by version 2: a count that does not fill the
+ * .fat, overlapping files, a file past the .dat, a byte after the last file; damaged .dat files and records. Real pairs
+ * are run through version 2. */
 #include "ppc.h"
 
 static unsigned char TEXT[90000], RAND[5000];
@@ -116,6 +121,83 @@ static void case_dunia(void)
     SIDE_N = 0;
 }
 
+/* Far Cry Instincts: the .dat (the files in `order`) and its "DAT2" index (entries in the given (hash) order) */
+static void make_dat2(df *f, int nf, const int *order, ptest_buf *dat, ptest_buf *fat)
+{
+    uint64_t off[16];
+    for (int k = 0; k < nf; ++k) { int i = order[k]; off[i] = dat->n; wbytes(dat, f[i].data.p, f[i].data.n); }
+    w32(fat, 0x32544144u); w32(fat, (uint32_t)nf);
+    for (int i = 0; i < nf; ++i) { w32(fat, (uint32_t)off[i]); w32(fat, (uint32_t)f[i].data.n); w32(fat, f[i].hash); }
+}
+
+static void case_dat2(void)
+{
+    df f[4] = { { 0x0107928Eu, 0, 0, { 0 }, 2000 }, { 0x30B6B3E4u, 0, 0, { 0 }, 0 }, { 0x93054B0Cu, 0, 0, { 0 }, 4000 },
+                { 0xEC0A2110u, 0, 0, { 0 }, 1500 } };
+    wbytes(&f[0].data, TEXT, 2000);
+    wbytes(&f[2].data, RAND, 4000);
+    wbytes(&f[3].data, TEXT + 3000, 1500);
+    const unsigned char *want[4] = { TEXT, NULL, RAND, TEXT + 3000 };
+    const int order[4] = { 3, 1, 0, 2 };
+    ptest_buf dat = { 0 }, fat = { 0 };
+    make_dat2(f, 4, order, &dat, &fat);
+    const vg_plugin *keep = P;
+    P = vg_plugin_find("DUNIA", 1);
+    CHECK(refused(&dat, &fat));   /* (version 1 reads only FAT2 version 5) */
+    P = keep;
+    expect("dunia 2 DAT2", &dat, &fat, f, want, 4, "3 stored files");   /* (the empty file has no bytes of the .dat) */
+    fuzz_archive("dunia 2 DAT2", dat.p, dat.n, 200);
+    fuzz_record("dunia 2 DAT2", dat.p, dat.n, 200);
+    {
+        ptest_buf x = { 0 };
+        wbytes(&x, fat.p, fat.n);
+        p32(x.p + 4, 5);                               /* (a count past the index) */
+        CHECK(refused(&dat, &x));
+        memcpy(x.p, fat.p, fat.n);
+        p32(x.p + 4, 3);                               /* (a count short of the index) */
+        CHECK(refused(&dat, &x));
+        memcpy(x.p, fat.p, fat.n);
+        p32(x.p + 8, 1600);                            /* (the first file over the second's bytes) */
+        CHECK(refused(&dat, &x));
+        memcpy(x.p, fat.p, fat.n);
+        p32(x.p + 8 + 24 + 4, 4001);                   /* (the last file a byte past the .dat) */
+        CHECK(refused(&dat, &x));
+        free(x.p);
+        ptest_buf d2 = { 0 };
+        wbytes(&d2, dat.p, dat.n); w8(&d2, 0);         /* (a byte after the last file) */
+        CHECK(refused(&d2, &fat));
+        free(d2.p);
+    }
+    free(dat.p); free(fat.p);
+    for (int i = 0; i < 4; ++i) free(f[i].data.p);
+    SIDE = NULL;
+    SIDE_N = 0;
+}
+
+/* version 2 decodes a FAT2 pair to version 1's very content and record */
+static void case_same_as_v1(void)
+{
+    df f[2] = { { 0x11111111u, 1, 0, { 0 }, 30000 }, { 0x22222222u, 0, 0, { 0 }, 900 } };
+    lzo1x(&f[0].data, TEXT + 100, 30000);
+    wbytes(&f[1].data, RAND + 100, 900);
+    const int order[2] = { 1, 0 };
+    ptest_buf dat = { 0 }, fat = { 0 };
+    make_pair(f, 2, order, &dat, &fat);
+    SIDE = fat.p; SIDE_N = fat.n;
+    ptest_buf c1, r1, c2, r2;
+    char err[256];
+    const vg_plugin *keep = P;
+    P = vg_plugin_find("DUNIA", 1);
+    CHECK(do_decode(dat.p, dat.n, &c1, &r1, err) == VG_OK);
+    P = vg_plugin_find("DUNIA", 2);
+    CHECK(do_decode(dat.p, dat.n, &c2, &r2, err) == VG_OK);
+    CHECK(c1.n == c2.n && r1.n == r2.n && !memcmp(c1.p, c2.p, c1.n) && !memcmp(r1.p, r2.p, r1.n));
+    P = keep;
+    free(c1.p); free(r1.p); free(c2.p); free(r2.p); free(dat.p); free(fat.p);
+    for (int i = 0; i < 2; ++i) free(f[i].data.p);
+    SIDE = NULL; SIDE_N = 0;
+}
+
 int main(int argc, char **argv)
 {
     P = vg_plugin_find("DUNIA", 1);
@@ -127,6 +209,14 @@ int main(int argc, char **argv)
     for (size_t i = 0; i < sizeof RAND; ++i) RAND[i] = (unsigned char)rnd();
     fprintf(stderr, "Far Cry 2 big files\n");
     case_dunia();
+    P = vg_plugin_find("DUNIA", 2);
+    CHECK(P != NULL);
+    if (!P) return PTEST_DONE();
+    CHECK(P->nsides == 1 && P->list_sides && P->decode_sides && P->encoder_open_sides && !P->list && !P->decode);
+    fprintf(stderr, "DUNIA 2: Far Cry 2 big files again, then Far Cry Instincts' DAT2\n");
+    case_dunia();
+    case_same_as_v1();
+    case_dat2();
     for (int i = 1; i + 1 < argc; i += 2) real_file(argv[i], argv[i + 1]);
     return PTEST_DONE();
 }
