@@ -1,4 +1,5 @@
-/* pgr2pak.c - the PGR2PAK format plugin, version 1 (vgplugin.h): Bizarre Creations' chunk packs of Project Gotham Racing 2
+/* pgr2pak.c - the PGR2PAK format plugin, versions 1 and 2 (vgplugin.h; version 2, arc-last1, adds the packs without a
+ * table and the .pak_stream files: see "version 2" below): Bizarre Creations' chunk packs of Project Gotham Racing 2
  * (Xbox: Game/Areas/<city>.pak_day, .pak_night, .pak_overcast, .pak_common and Cache/Cars/<car>.pak_hrd: "INDX"; 202
  * files on the disc). A coded format over segrec.h: the content is every chunk as it really is (a zlib chunk inflated);
  * the record keeps the rest. It reads no side inputs.
@@ -46,7 +47,7 @@
 
 static uint32_t le32(const unsigned char *p) { return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24; }
 
-typedef struct chunk { uint64_t at, n, dn, pn; int z; char name[8]; size_t name_n; } chunk;
+typedef struct chunk { uint64_t at, n, dn, pn; int z; unsigned hd; char name[20]; size_t name_n; } chunk;   /* hd: the bytes before the deflate stream (6: the decoded size and the zlib head; 2: the zlib head alone) */
 typedef struct pak { chunk *c; uint32_t n; uint64_t table; } pak;
 
 static int by_at(const void *a, const void *b) { const chunk *x = a, *y = b; return x->at < y->at ? -1 : x->at > y->at; }
@@ -107,6 +108,7 @@ static int read_pak(const vg_reader *c, pak *P, int sizes, char *err, size_t err
         k->n = sz & 0x3FFFFFFFu;
         k->z = (sz >> 31) != 0;
         k->at = (uint64_t)le32(e + 12) + 12;
+        k->hd = 6;
         if (k->at < P->table || k->at > c->size || k->n > c->size - k->at) { free(t); sr_seterr(err, errlen, WHO ": chunk %llu (%llu bytes at %llu) lies outside the chunks", (unsigned long long)i, (unsigned long long)k->n, (unsigned long long)k->at); goto bad; }
     }
     free(t);
@@ -224,13 +226,13 @@ static int openrd_read(void *ctx, uint64_t at, void *buf, size_t n)
 static int unit(const vg_reader *c, const chunk *k, vgz_search *zs, mb *cont, mb *rec, uint64_t *produced)
 {
     vg_writer wc = { cont, mb_write }, wr = { rec, mb_write };
-    openrd o = { c, k->at + 6, k->n - 6 };
-    vg_reader orr = { &o, k->n - 6 + 2, openrd_read };
-    vgu_decode_args ua = { &orr, 0, k->n - 6 + 2, SR_MAX_SEG, NULL, 0, &wc, &wr, 0, NULL, NULL, zs, NULL, NULL };
+    openrd o = { c, k->at + k->hd, k->n - k->hd };
+    vg_reader orr = { &o, k->n - k->hd + 2, openrd_read };
+    vgu_decode_args ua = { &orr, 0, k->n - k->hd + 2, SR_MAX_SEG, NULL, 0, &wc, &wr, 0, NULL, NULL, zs, NULL, NULL };
     vgu_decode_result res;
     char why[256];
     cont->n = rec->n = 0;
-    if (vgu_decode(&ua, &res, why, sizeof why) != VG_OK || cont->oom || rec->oom || res.used != k->n - 6 + 2) return VG_ERR;
+    if (vgu_decode(&ua, &res, why, sizeof why) != VG_OK || cont->oom || rec->oom || res.used != k->n - k->hd + 2) return VG_ERR;
     *produced = res.produced;
     return VG_OK;
 }
@@ -267,11 +269,18 @@ out:
     return rc;
 }
 
+static int decode_pak(const vg_reader *c, pak P, vg_writer *content, vg_writer *record, char *err, size_t errlen);
 static int pk_decode(const vg_reader *c, vg_writer *content, vg_writer *record, char *err, size_t errlen)
 {
     if (err && errlen) err[0] = 0;
     pak P;
     if (read_pak(c, &P, 1, err, errlen) != VG_OK) return VG_ERR;
+    return decode_pak(c, P, content, record, err, errlen);
+}
+
+/* the content and the record of a pack read (its chunks in offset order); frees P.c */
+static int decode_pak(const vg_reader *c, pak P, vg_writer *content, vg_writer *record, char *err, size_t errlen)
+{
     int rc = VG_ERR;
     sr_build *b = sr_build_new(&SP, content, record, NULL, 0, err, errlen);
     vgz_search *zs = vgz_search_new_flags(VGZ_END_FLUSH | VGZ_OLD_ZLIB);
@@ -284,16 +293,17 @@ static int pk_decode(const vg_reader *c, vg_writer *content, vg_writer *record, 
         if (k->at > at && sr_raw(b, c, at, k->at - at, err, errlen) != VG_OK) goto out;
         at = k->at + k->n;
         if (!k->z) { if (k->n && sr_stored(b, c, k->at, k->n, err, errlen) != VG_OK) goto out; continue; }
-        uint64_t produced, used = k->n - 6;
-        if (k->n - 6 > SR_MAX_SEG || unit(c, k, zs, &cont, &rec, &produced) != VG_OK || produced != k->pn) {
+        const unsigned hd = k->hd;
+        uint64_t produced, used = k->n - hd;
+        if (k->n - hd > SR_MAX_SEG || unit(c, k, zs, &cont, &rec, &produced) != VG_OK || produced != k->pn) {
             sr_seterr(err, errlen, WHO ": the chunk %s at %llu is not one deflate stream left open by a flush", k->name, (unsigned long long)k->at);
             goto out;
         }
         free(orig);
-        if (!(orig = malloc((size_t)k->n - 6)) || sr_rd(c, k->at + 6, orig, (size_t)k->n - 6) != VG_OK) { sr_seterr(err, errlen, WHO ": out of memory"); goto out; }
-        const int r = sr_check(b, sr_build_count(b) + 1, K_DEFLATE, (uint32_t)used, orig, k->n - 6, cont.p, cont.n, rec.p, rec.n, err, errlen);
+        if (!(orig = malloc((size_t)k->n - hd)) || sr_rd(c, k->at + hd, orig, (size_t)k->n - hd) != VG_OK) { sr_seterr(err, errlen, WHO ": out of memory"); goto out; }
+        const int r = sr_check(b, sr_build_count(b) + 1, K_DEFLATE, (uint32_t)used, orig, k->n - hd, cont.p, cont.n, rec.p, rec.n, err, errlen);
         if (r <= 0) { if (!r) sr_seterr(err, errlen, WHO ": the chunk %s's stream is not made again", k->name); goto out; }
-        if (sr_raw(b, c, k->at, 6, err, errlen) != VG_OK || sr_put(b, K_DEFLATE, (uint32_t)used, k->n - 6, cont.p, cont.n, rec.p, rec.n, err, errlen) != VG_OK) goto out;
+        if (sr_raw(b, c, k->at, hd, err, errlen) != VG_OK || sr_put(b, K_DEFLATE, (uint32_t)used, k->n - hd, cont.p, cont.n, rec.p, rec.n, err, errlen) != VG_OK) goto out;
         ++nz;
     }
     if (at < c->size && sr_raw(b, c, at, c->size - at, err, errlen) != VG_OK) goto out;
@@ -317,5 +327,207 @@ const vg_plugin vg_plugin_pgr2pak = {
     "Project Gotham Racing 2 chunk pack (\"INDX\": tagged chunks, stored or zlib): every chunk, zlib made again by the "
     "zlib family or its tokens",
     pk_recognise, pk_list, pk_decode, pk_encoded_size, pk_encoder_open, pk_encode, pk_encoder_close,
+    0, NULL, NULL, NULL, NULL   /* no side inputs */
+};
+
+/* ---- version 2: the packs without a table, and the .pak_stream files ------------------------------------------------
+ *
+ * PGR2PAK 2 reads every pack version 1 reads, the same way, and two more forms (no published description; read from the
+ * disc's files):
+ *   - CHAINED packs (the cars' .pak_cth and three .pak_hrd, Showroom's .pak_common and .pak_day: 78 files): no table; the
+ *     chunks back to back from 0, each a 12-byte head (its tag, a 32-bit version, its size and flags as a table entry's)
+ *     and its bytes (a compressed one as in a table pack: the decoded size, the zlib head, the stream left open), the last
+ *     the "END" head of no bytes, ending exactly at the file's end. Members: the chunks by their tags, as version 1's.
+ *   - STREAM files (Game/Areas/<city>.pak_stream: 11 files): 512-byte sectors holding zlib streams (78 01) left open by a
+ *     sync flush, each placed at the END of its run of sectors: zero bytes (0 to 511) from the run's first sector,
+ *     the stream, its last byte the last of a sector; the next run begins right after it, the last ends at the file's end.
+ *     The streams are textures' data (the game's index of them is elsewhere). Members: every stream inflated,
+ *     "<the run's first byte's offset, 8 hexadecimal digits>.bin". A stream's end is found by inflating it until its
+ *     blocks stop reading: its last block must end a sector with the sync flush's 00 00 FF FF.
+ * The record is layout PGR2PAK/1 for all three forms (segrec.h, "VGPGR2P1": SR_RAW for the heads, the zero runs and the
+ * zlib heads, SR_STORED, K_DEFLATE), so the encoder is version 1's. Recognised: a table pack as version 1; a chained pack
+ * by its whole walk (heads only); a stream file by its size (a whole number of sectors) and its first run. */
+
+static int tag_ok(const unsigned char *t)
+{
+    int any = 0;
+    for (int q = 0; q < 4; ++q) {
+        const unsigned char ch = t[q];
+        if (!(ch == 0 || (ch >= '0' && ch <= '9') || (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z'))) return 0;
+        any |= ch != 0;
+    }
+    return any;
+}
+
+static int grow(pak *P, uint32_t *cap)
+{
+    if (P->n < *cap) return 1;
+    const uint32_t nc = *cap ? *cap * 2 : 64;
+    chunk *q = realloc(P->c, (size_t)nc * sizeof *q);
+    if (!q) return 0;
+    P->c = q; *cap = nc;
+    return 1;
+}
+
+/* a chained pack: P->c the chunks (keep), or only the walk (P NULL); VG_OK when it walks exactly to the END head */
+static int read_chain(const vg_reader *c, pak *P, int sizes, char *err, size_t errlen)
+{
+    uint64_t p = 0;
+    uint32_t cap = 0, cnt = 0;
+    unsigned char h[12];
+    if (P) memset(P, 0, sizeof *P);
+    for (;;) {
+        if (c->size - p < 12 || sr_rd(c, p, h, 12) != VG_OK || !tag_ok(h) || (p == 0 && !memcmp(h, "INDX", 4))) break;
+        const uint32_t sz = le32(h + 8);
+        chunk k;
+        memset(&k, 0, sizeof k);
+        k.at = p + 12; k.n = sz & 0x3FFFFFFFu; k.z = (sz >> 31) != 0; k.hd = 6;
+        if (k.n > c->size - k.at) break;
+        for (int q = 0; q < 4; ++q) if (h[q]) k.name[k.name_n++] = (char)h[q];
+        if (!memcmp(h, "END\0", 4) && k.n == 0) {
+            if (k.at != c->size || cnt == 0) break;
+            if (P) { if (!grow(P, &cap)) break; P->c[P->n++] = k; }
+            return VG_OK;
+        }
+        if (++cnt > PK_MAX) break;
+        if (k.z) {
+            unsigned char zh[6];
+            if (k.n < 4 + 2 + 4 || sr_rd(c, k.at, zh, 6) != VG_OK || !is_zlib_head(zh + 4)) break;
+            k.dn = le32(zh);
+            if (sizes && inflated_size(c, &k, &k.pn) != VG_OK) break;
+        }
+        if (P) { if (!grow(P, &cap)) break; P->c[P->n++] = k; }
+        p = k.at + k.n;
+    }
+    if (P) { free(P->c); memset(P, 0, sizeof *P); }
+    sr_seterr(err, errlen, WHO ": not a PGR2 pack (\"INDX\", or tagged chunks back to back ending with \"END\" at the end, "
+              "or zlib streams ending sectors)");
+    return VG_ERR;
+}
+
+#define PS_SECTOR 512u
+#define PS_MAX (1u << 20)
+
+/* the zlib stream at q (left open): where its last whole block ends (*end) and the bytes inflated to there (*made);
+ * VG_OK when that end closes a sector with the sync flush's 00 00 FF FF (the next run may begin with its stream at once:
+ * Moscow's has no zeros before one stream) */
+static int stream_end(const vg_reader *c, uint64_t q, uint64_t *end, uint64_t *made)
+{
+    unsigned char hd[2];
+    if (c->size - q < 2 + 5 || sr_rd(c, q, hd, 2) != VG_OK || !is_zlib_head(hd)) return VG_ERR;
+    z_stream z;
+    memset(&z, 0, sizeof z);
+    if (inflateInit(&z) != Z_OK) return VG_ERR;
+    unsigned char *in = malloc(65536), *ob = malloc(65536);
+    uint64_t base = q, last = 0, lastout = 0;
+    int ok = in && ob;
+    while (ok) {
+        if (!z.avail_in) {
+            if (base >= c->size) break;
+            const size_t k = c->size - base < 65536 ? (size_t)(c->size - base) : 65536;
+            if (sr_rd(c, base, in, k) != VG_OK) { ok = 0; break; }
+            z.next_in = in; z.avail_in = (uInt)k; base += k;
+        }
+        z.next_out = ob; z.avail_out = 65536;
+        const int r = inflate(&z, Z_BLOCK);
+        if (r == Z_STREAM_END || r == Z_NEED_DICT || r == Z_MEM_ERROR) { ok = 0; break; }
+        if (r == Z_DATA_ERROR) break;
+        if ((z.data_type & 128) && !(z.data_type & 64) && !(z.data_type & 7)) { last = base - z.avail_in; lastout = z.total_out; }
+        if (z.total_out > SR_MAX_SEG) { ok = 0; break; }
+    }
+    inflateEnd(&z);
+    free(in); free(ob);
+    if (!ok || last < q + 2 + 5 || last % PS_SECTOR) return VG_ERR;
+    unsigned char t[4];
+    if (sr_rd(c, last - 4, t, 4) != VG_OK || memcmp(t, "\0\0\xFF\xFF", 4)) return VG_ERR;
+    *end = last; *made = lastout;
+    return VG_OK;
+}
+
+/* a stream file: P->c the streams (P NULL: only the first run) */
+static int read_stream(const vg_reader *c, pak *P, char *err, size_t errlen)
+{
+    uint64_t p = 0;
+    uint32_t cap = 0;
+    if (P) memset(P, 0, sizeof *P);
+    if (c->size == 0 || c->size % PS_SECTOR) goto bad;
+    while (p < c->size) {
+        unsigned char z[PS_SECTOR];
+        const size_t k = c->size - p < PS_SECTOR ? (size_t)(c->size - p) : PS_SECTOR;
+        if (sr_rd(c, p, z, k) != VG_OK) goto bad;
+        size_t i = 0;
+        while (i < k && !z[i]) ++i;
+        if (i == k) goto bad;
+        chunk s;
+        memset(&s, 0, sizeof s);
+        uint64_t end, made;
+        if (stream_end(c, p + i, &end, &made) != VG_OK) goto bad;
+        s.at = p + i; s.n = end - s.at; s.z = 1; s.hd = 2; s.pn = made;
+        s.name_n = (size_t)snprintf(s.name, sizeof s.name, "%08llx.bin", (unsigned long long)p);
+        if (!P) return VG_OK;
+        if (P->n >= PS_MAX || !grow(P, &cap)) goto bad;
+        P->c[P->n++] = s;
+        p = end;
+    }
+    return VG_OK;
+bad:
+    if (P) { free(P->c); memset(P, 0, sizeof *P); }
+    sr_seterr(err, errlen, WHO ": not a PGR2 pack (\"INDX\", or tagged chunks back to back ending with \"END\" at the end, "
+              "or zlib streams ending sectors)");
+    return VG_ERR;
+}
+
+static int read_pak2(const vg_reader *c, pak *P, int sizes, char *err, size_t errlen)
+{
+    unsigned char h[4];
+    if (c->size >= 4 && sr_rd(c, 0, h, 4) == VG_OK && !memcmp(h, "INDX", 4)) return read_pak(c, P, sizes, err, errlen);
+    if (c->size >= 1 && sr_rd(c, 0, h, 1) == VG_OK && h[0] == 0) return read_stream(c, P, err, errlen);
+    return read_chain(c, P, sizes, err, errlen);
+}
+
+static int pk2_recognise(const vg_reader *c)
+{
+    unsigned char h[4];
+    if (c->size < 16 || sr_rd(c, 0, h, 4) != VG_OK) return 0;
+    if (!memcmp(h, "INDX", 4)) return pk_recognise(c);
+    if (h[0] == 0) return read_stream(c, NULL, NULL, 0) == VG_OK;
+    return read_chain(c, NULL, 0, NULL, 0) == VG_OK;
+}
+
+static int pk2_list(const vg_reader *c, vg_member_fn fn, void *user, char *err, size_t errlen)
+{
+    pak P;
+    if (read_pak2(c, &P, 1, err, errlen) != VG_OK) return VG_ERR;
+    int rc = VG_ERR;
+    sr_list *l = sr_list_new();
+    if (!l) { sr_seterr(err, errlen, WHO ": out of memory"); goto out; }
+    uint64_t at = 0;
+    for (uint32_t i = 0; i < P.n; ++i) {
+        const chunk *k = &P.c[i];
+        const uint64_t n = k->z ? k->pn : k->n;
+        if (!n && !memcmp(k->name, "END", 3) && k->name_n == 3) continue;
+        if (sr_list_add(l, (const unsigned char *)k->name, k->name_n, at, n, err, errlen) != VG_OK) goto out;
+        at += n;
+    }
+    rc = sr_list_emit(l, fn, user, err, errlen);
+out:
+    sr_list_free(l);
+    free(P.c);
+    return rc;
+}
+
+static int pk2_decode(const vg_reader *c, vg_writer *content, vg_writer *record, char *err, size_t errlen)
+{
+    if (err && errlen) err[0] = 0;
+    pak P;
+    if (read_pak2(c, &P, 1, err, errlen) != VG_OK) return VG_ERR;
+    return decode_pak(c, P, content, record, err, errlen);
+}
+
+const vg_plugin vg_plugin_pgr2pak2 = {
+    VG_PLUGIN_ABI, "PGR2PAK", 2,
+    "Project Gotham Racing 2 chunk packs (\"INDX\" tables, or chunks back to back) and .pak_stream files (zlib streams "
+    "ending 512-byte sectors): every chunk or stream, zlib made again by the zlib family or its tokens",
+    pk2_recognise, pk2_list, pk2_decode, pk_encoded_size, pk_encoder_open, pk_encode, pk_encoder_close,
     0, NULL, NULL, NULL, NULL   /* no side inputs */
 };
