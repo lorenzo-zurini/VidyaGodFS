@@ -524,7 +524,12 @@ static int pack4(const vg_reader *c, uint64_t start, uint64_t a, uint64_t b, uns
     return rc;
 }
 
-static int walk4(const vg_reader *c, uint64_t a, uint64_t b, int depth, unsigned *packs, xs_parse *P, char *err, size_t errlen)
+/* RECOGNISE ONLY: a run of more than TPK_EMPTY_RUN empty chunks (8 bytes each: an id and a size of 0) is refused. No real
+ * bundle has one, and without the bound a file of zeros walks as millions of empty chunks to its end (the memory guard's
+ * containers of zeros, 12-24). Listing and decoding walk as before. */
+#define TPK_EMPTY_RUN 64u
+
+static int walk4(const vg_reader *c, uint64_t a, uint64_t b, int depth, unsigned *packs, unsigned *empty, xs_parse *P, char *err, size_t errlen)
 {
     unsigned char h[8];
     while (a < b) {
@@ -532,22 +537,26 @@ static int walk4(const vg_reader *c, uint64_t a, uint64_t b, int depth, unsigned
         const uint32_t id = le32(h);
         const uint64_t sz = le32(h + 4);
         if (sz > b - a - 8) { seterr(err, errlen, WHO ": a chunk runs past its parent"); return VG_ERR; }
+        if (empty) {
+            if (sz) *empty = 0;
+            else if (++*empty > TPK_EMPTY_RUN) { seterr(err, errlen, WHO ": a run of empty chunks"); return VG_ERR; }
+        }
         if (id == 0xB3300000u) {
             if (pack4(c, a, a + 8, a + 8 + sz, packs, P, err, errlen) != VG_OK) return VG_ERR;
         } else if ((id & 0x80000000u) && depth < TPK_DEPTH) {
-            if (walk4(c, a + 8, a + 8 + sz, depth + 1, packs, P, err, errlen) != VG_OK) return VG_ERR;
+            if (walk4(c, a + 8, a + 8 + sz, depth + 1, packs, empty, P, err, errlen) != VG_OK) return VG_ERR;
         }
         a += 8 + sz;
     }
     return VG_OK;
 }
 
-static int parse4(const vg_reader *c, xs_parse *P, char *err, size_t errlen)
+static int parse4(const vg_reader *c, int recognising, xs_parse *P, char *err, size_t errlen)
 {
     memset(P, 0, sizeof *P);
-    unsigned packs = 0;
+    unsigned packs = 0, empty = 0;
     if (c->size < 8) { seterr(err, errlen, WHO ": not a bChunk file"); return VG_ERR; }
-    if (walk4(c, 0, c->size, 0, &packs, P, err, errlen) != VG_OK || P->oom || packs == 0) {
+    if (walk4(c, 0, c->size, 0, &packs, recognising ? &empty : NULL, P, err, errlen) != VG_OK || P->oom || packs == 0) {
         if (P->oom) seterr(err, errlen, WHO ": out of memory");
         else if (!packs && err && !err[0]) seterr(err, errlen, WHO ": a bChunk file without a texture pack");
         xs_parse_free(P);
@@ -560,7 +569,7 @@ static int tpk4_recognise(const vg_reader *c)
 {
     xs_parse P;
     char e[8] = "";
-    if (parse4(c, &P, e, sizeof e) != VG_OK) return 0;
+    if (parse4(c, 1, &P, e, sizeof e) != VG_OK) return 0;
     xs_parse_free(&P);
     return 1;
 }
@@ -568,7 +577,7 @@ static int tpk4_list(const vg_reader *c, vg_member_fn fn, void *user, char *err,
 {
     xs_parse P;
     if (err && errlen) err[0] = 0;
-    if (parse4(c, &P, err, errlen) != VG_OK) return VG_ERR;
+    if (parse4(c, 0, &P, err, errlen) != VG_OK) return VG_ERR;
     int rc = xs_list(&P, c->size, 0, WHO, fn, user, err, errlen);
     xs_parse_free(&P);
     return rc;
@@ -577,7 +586,7 @@ static int tpk4_decode(const vg_reader *c, vg_writer *content, vg_writer *record
 {
     xs_parse P;
     if (err && errlen) err[0] = 0;
-    if (parse4(c, &P, err, errlen) != VG_OK) return VG_ERR;
+    if (parse4(c, 0, &P, err, errlen) != VG_OK) return VG_ERR;
     int rc = xs_decode(c, &P, MAGIC3, WHO, CODECS3, 3, NULL, content, record, NULL, err, errlen);
     xs_parse_free(&P);
     return rc;
