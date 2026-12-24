@@ -429,7 +429,12 @@ const vg_plugin vg_plugin_eatpk3 = {
 
 /* ---- EATPK 4: uncompressed texture packs, and texture packs inside other bChunk files (arc-src3, 12-24) ---------------
  *
- * Version 4 takes every file version 3 takes, listed and decoded exactly as version 3 does, and two more kinds:
+ * Version 4 takes every file version 3 takes, listed and decoded exactly as version 3 does, and three more kinds:
+ *   - Underground's COMPRESSED packs (its cars' VINYLS.BIN and TEXTURES.BIN, FrontEnd's TSELECT.BIN and
+ *     MAGAZINE_TEXTURES.BIN, Global/DYNTEX.BIN): the block table (0x33310003) has 20-byte entries (its hash, the block's
+ *     offset from the pack's start, its size, two words) where Underground 2's have 24; told apart by the texture count
+ *     (0x33310002 holds 8 bytes a texture): a table of exactly 20 bytes a texture is Underground's. Its blocks are JDLZ
+ *     (or HUFF), decoded and made again as version 3 does a pack's blocks; names as version 2's.
  *   - UNCOMPRESSED texture packs (NFS Underground's Tracks/TEX*TRACK.BIN and the packs in its stream bundles,
  *     Underground 2's FRONTEND/ENVMAPS/Showroom.bin): the pack's header holds no block table (0x33310003) but texture
  *     entries (0x33310004), 124 bytes a texture: 12 bytes, its name (24 bytes, NUL-padded), its hash (+36), a class hash,
@@ -455,8 +460,13 @@ static int pack4(const vg_reader *c, uint64_t start, uint64_t a, uint64_t b, uns
         seterr(err, errlen, WHO ": a texture pack without its header or data");
         return VG_ERR;
     }
-    if (child(c, hat, hat + hn, 0x33310003u, &tat, &tn)) return pack2(c, start, a, b, packs, P, err, errlen);
-    if (!child(c, hat, hat + hn, 0x33310004u, &tat, &tn)) {
+    unsigned es = TPK_RAW_ENTRY;   /* 124: uncompressed entries; 24 or 20: a block table */
+    if (child(c, hat, hat + hn, 0x33310003u, &tat, &tn)) {
+        uint64_t iat, in;   /* Underground's table has 20-byte entries: told apart by the texture count (0x33310002, 8 bytes each) */
+        if (!(child(c, hat, hat + hn, 0x33310002u, &iat, &in) && in && in % 8 == 0 && tn == in / 8 * 20))
+            return pack2(c, start, a, b, packs, P, err, errlen);
+        es = 20;
+    } else if (!child(c, hat, hat + hn, 0x33310004u, &tat, &tn)) {
         seterr(err, errlen, WHO ": a texture pack with neither a block table nor texture entries");
         return VG_ERR;
     }
@@ -469,7 +479,28 @@ static int pack4(const vg_reader *c, uint64_t start, uint64_t a, uint64_t b, uns
         if (!k) strcpy(name, "pack");
     }
     if ((*packs)++) { size_t l = strlen(name); snprintf(name + (l > 20 ? 20 : l), 9, "~%u", *packs); }
-    if (tn % TPK_RAW_ENTRY || tn > TPK_TABLE_MAX) { seterr(err, errlen, WHO ": texture entries of %llu bytes (124 a texture)", (unsigned long long)tn); return VG_ERR; }
+    if (tn % es || tn > TPK_TABLE_MAX) { seterr(err, errlen, WHO ": texture entries of %llu bytes (%u a texture)", (unsigned long long)tn, es); return VG_ERR; }
+    if (es == 20) {   /* Underground's block table: hash, block offset from the pack's start, block size, two words */
+        unsigned char *t = malloc(tn ? (size_t)tn : 1);
+        if (!t || rd(c, tat, t, (size_t)tn) != VG_OK) { free(t); seterr(err, errlen, WHO ": the block table does not read"); return VG_ERR; }
+        int rc = VG_OK;
+        for (size_t i = 0; i < tn / 20 && rc == VG_OK; ++i) {
+            const unsigned char *e = t + 20 * i;
+            const uint64_t at = start + le32(e + 4), n = le32(e + 8);
+            if (at < d2at || n > d2at + d2n - at || at > d2at + d2n) { seterr(err, errlen, WHO ": texture %zu's block lies outside the pack's data", i); rc = VG_ERR; break; }
+            unsigned char h[12] = { 0 };
+            if (n >= 12 && rd(c, at, h, 12) != VG_OK) { rc = VG_ERR; break; }
+            uint32_t kind = 0;
+            uint64_t dec = n;
+            if (n >= 16 && !memcmp(h, "HUFF", 4) && le32(h + 8) <= TPK_BLOCK_MAX) { kind = 1; dec = le32(h + 8); }
+            else if (n >= 16 && !memcmp(h, "JDLZ", 4) && le32(h + 8) <= TPK_BLOCK_MAX) { kind = 2; dec = le32(h + 8); }
+            char path[64];
+            const int pl = snprintf(path, sizeof path, "%s/%08x", name, le32(e));
+            xs_add(P, path, (size_t)pl, at, n, dec, kind);
+        }
+        free(t);
+        return rc;
+    }
     const uint64_t base = (d2at + 127) / 128 * 128, end = d2at + d2n;
     if (base > end) { seterr(err, errlen, WHO ": a texture pack's data ends before its base"); return VG_ERR; }
     unsigned char *t = malloc(tn ? (size_t)tn : 1);
@@ -557,5 +588,70 @@ const vg_plugin vg_plugin_eatpk4 = {
     "EA bChunk texture packs (NFS Underground, Underground 2, Most Wanted), compressed or not, alone or inside bundles: every "
     "texture listed, HUFF and JDLZ blocks decoded and made again by EA's own encoders",
     tpk4_recognise, tpk4_list, tpk4_decode, tpk3_encoded_size, tpk3_encoder_open, xs_encode, xs_encoder_close,
+    0, NULL, NULL, NULL, NULL   /* no side inputs */
+};
+
+/* ---- EALZC 1: a whole file in one JDLZ block (arc-src3, 12-24) ---------------------------------------------------------
+ *
+ * Need for Speed Underground 2 and Most Wanted ship some bundles compressed whole (GLOBAL/GlobalB.lzc, InGameB.lzc,
+ * InGameCommon.lzc, gameplay.lzc, FRONTEND/FrontB.lzc): the file is ONE JDLZ block, "JDLZ", 02 10 00 00, the decoded size,
+ * the block's size (the file's), then the stream, decoding to a bChunk bundle (GlobalB.lzc decodes to GLOBALB.BUN's very
+ * size). A compression wrapper around one file, so it is decoded: MEMBER "data", the decoded bytes (a bundle EATPK 4
+ * then opens). The block is made again by EA's own JDLZ encoder (a mode byte and its last literal) or, when that does not
+ * give it back, from its ops, as EATPK 3 does a pack's JDLZ block. RECORD LAYOUT EALZC/1 = XSEG/1 with magic
+ * "VGEALZC1" (one piece, kind 2 = EATPK 3's JDLZ codec). Recognised: the head, the block's size the file's, a decoded
+ * size of 1 byte to 64 MiB. The stream decodes from its start only (no restart point inside one block): a read of any
+ * part of the member decodes the block whole, at most 64 MiB. */
+
+static const char MAGICZ[8] = { 'V', 'G', 'E', 'A', 'L', 'Z', 'C', '1' };
+
+static int lzc_parse(const vg_reader *c, xs_parse *P, char *err, size_t errlen)
+{
+    memset(P, 0, sizeof *P);
+    unsigned char h[16];
+    if (rd(c, 0, h, 16) != VG_OK || memcmp(h, "JDLZ\x02\x10\0\0", 8) != 0) { seterr(err, errlen, "ealzc: not a JDLZ block"); return VG_ERR; }
+    const uint64_t dn = le32(h + 8), n = le32(h + 12);
+    if (n != c->size || dn == 0 || dn > TPK_BLOCK_MAX) {
+        seterr(err, errlen, "ealzc: a JDLZ block of %llu bytes (the file %llu) decoding to %llu", (unsigned long long)n,
+               (unsigned long long)c->size, (unsigned long long)dn);
+        return VG_ERR;
+    }
+    xs_add(P, "data", 4, 0, n, dn, 2);
+    if (P->oom) { xs_parse_free(P); seterr(err, errlen, "ealzc: out of memory"); return VG_ERR; }
+    return VG_OK;
+}
+static int lzc_recognise(const vg_reader *c)
+{
+    xs_parse P;
+    if (lzc_parse(c, &P, NULL, 0) != VG_OK) return 0;
+    xs_parse_free(&P);
+    return 1;
+}
+static int lzc_list(const vg_reader *c, vg_member_fn fn, void *user, char *err, size_t errlen)
+{
+    xs_parse P;
+    if (lzc_parse(c, &P, err, errlen) != VG_OK) return VG_ERR;
+    int rc = xs_list(&P, c->size, 0, "ealzc", fn, user, err, errlen);
+    xs_parse_free(&P);
+    return rc;
+}
+static int lzc_decode(const vg_reader *c, vg_writer *content, vg_writer *record, char *err, size_t errlen)
+{
+    xs_parse P;
+    if (lzc_parse(c, &P, err, errlen) != VG_OK) return VG_ERR;
+    int rc = xs_decode(c, &P, MAGICZ, "ealzc", CODECS3, 3, NULL, content, record, NULL, err, errlen);
+    xs_parse_free(&P);
+    return rc;
+}
+static uint64_t lzc_encoded_size(const vg_reader *c, const vg_reader *r, char *e, size_t el) { return xs_encoded_size(MAGICZ, "ealzc", c, r, e, el); }
+static void *lzc_encoder_open(const vg_reader *c, const vg_reader *r, char *e, size_t el)
+{
+    return xs_encoder_open(MAGICZ, "ealzc", CODECS3, 3, NULL, NULL, c, r, e, el);
+}
+
+const vg_plugin vg_plugin_ealzc = {
+    VG_PLUGIN_ABI, "EALZC", 1,
+    "EA .lzc (NFS Underground 2 / Most Wanted): a whole bundle in one JDLZ block, decoded and made again by EA's own encoder",
+    lzc_recognise, lzc_list, lzc_decode, lzc_encoded_size, lzc_encoder_open, xs_encode, xs_encoder_close,
     0, NULL, NULL, NULL, NULL   /* no side inputs */
 };

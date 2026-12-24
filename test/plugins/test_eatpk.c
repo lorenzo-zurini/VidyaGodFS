@@ -21,7 +21,13 @@
  *   vgfs_ptest_eatpk -4 FILE…       the same with version 4 (also uncompressed packs and bundles: NFS U's TEX*TRACK.BIN,
  *                                   the .BUN files)
  *
- * Version 4: an uncompressed pack (stored textures from the 128-aligned data base, the record only the bytes around
+ *   vgfs_ptest_eatpk -z FILE…       EALZC 1: real .lzc files decoded and made again bit for bit
+ *
+ * EALZC 1: a file of one JDLZ block made by EA's own encoder (the record a few bytes) and one made by this test's
+ * writer (its ops); refused: a block size not the file's, a decoded size of 0, another head.
+ *
+ * Version 4: Underground's compressed pack (a 20-byte block table told apart by the texture list's count) decoded and
+ * made again; an uncompressed pack (stored textures from the 128-aligned data base, the record only the bytes around
  * them), a bundle (padding, a model chunk, a section holding an uncompressed pack, a compressed pack) decoded and made
  * again; refused: textures out of offset order, a texture past the data, a file of models only; version 3's files give
  * version 3's very content and record.
@@ -502,6 +508,32 @@ static void raw_pack(ptest_buf *b, const char *name, const unsigned char *tex, c
     p32(b->p + start + 4, (uint32_t)(b->n - start - 8));
 }
 
+/* Underground's compressed pack: a texture list of 8 bytes a texture (0x33310002) and a block table of 20 (0x33310003) */
+static ptest_buf pack20_of(const ptest_buf *blk, int nb)
+{
+    ptest_buf x = { 0 };
+    w32(&x, 0xB3300000u); w32(&x, 0);
+    w32(&x, 0xB3310000u); w32(&x, 8 + 124 + 8 + 8 * (uint32_t)nb + 8 + 20 * (uint32_t)nb);
+    w32(&x, 0x33310001u); w32(&x, 124); w32(&x, 4);
+    for (int i = 0; i < 120; ++i) w8(&x, i < 5 ? (unsigned)"VINYL"[i] : 0);
+    w32(&x, 0x33310002u); w32(&x, 8 * (uint32_t)nb);
+    for (int k = 0; k < nb; ++k) { w32(&x, 0xE0000001u + (uint32_t)k); w32(&x, 0); }
+    w32(&x, 0x33310003u); w32(&x, 20 * (uint32_t)nb);
+    const size_t tab = x.n;
+    for (int i = 0; i < 20 * nb; ++i) w8(&x, 0);
+    const size_t d = x.n;
+    w32(&x, 0xB3320000u); w32(&x, 0); w32(&x, 0x33320002u); w32(&x, 0);
+    while (x.n % 128) w8(&x, 0x11);
+    for (int k = 0; k < nb; ++k) {
+        while (x.n % 128) w8(&x, 0x22);
+        p32(x.p + tab + 20 * k, 0xE0000001u + (uint32_t)k); p32(x.p + tab + 20 * k + 4, (uint32_t)x.n);
+        p32(x.p + tab + 20 * k + 8, (uint32_t)blk[k].n); p32(x.p + tab + 20 * k + 12, 256);
+        ptest_buf_write(&x, blk[k].p, blk[k].n);
+    }
+    p32(x.p + d + 12, (uint32_t)(x.n - d - 16)); p32(x.p + d + 4, (uint32_t)(x.n - d - 8)); p32(x.p + 4, (uint32_t)(x.n - 8));
+    return x;
+}
+
 static void version4(void)
 {
     const vg_plugin *P1 = P;
@@ -576,6 +608,29 @@ static void version4(void)
         CHECK(!P->recognise(&r));
         free(x.p); free(cp.p); free(blk[0].p); free(t2);
     }
+    {   /* Underground's compressed pack (20-byte block table): its JDLZ blocks decoded and made again */
+        unsigned char *t3 = malloc(12000);
+        for (size_t i = 0; i < 12000; ++i) t3[i] = (unsigned char)("flame tribal mask "[(i * 3 + i / 61) % 18]);
+        ptest_buf blk[3] = { ea_jdlz_block(t3, 12000, 0), ea_jdlz_block(t3 + 1000, 9000, 0x41), jdlz_block(t3 + 500, 7000) };
+        ptest_buf x = pack20_of(blk, 3);
+        ptest_mem m;
+        vg_reader r = ptest_reader(&m, x.p, x.n);
+        CHECK(P->recognise(&r));
+        CHECK(!P3->recognise(&r));                            /* (version 3 reads its table as 24-byte entries) */
+        CHECK(do_list(x.p, x.n, NULL, &l, err) == VG_OK && l.order_ok && l.parents_ok);
+        CHECK(round_trip("eatpk4-u1", x.p, x.n, NULL, &cont, &rec, 60));
+        CHECK(member_is(&l, &cont, "VINYL/e0000001", t3, 12000) && member_is(&l, &cont, "VINYL/e0000002", t3 + 1000, 9000));
+        CHECK(member_is(&l, &cont, "VINYL/e0000003", t3 + 500, 7000));
+        xs_stats st = xrec_stats(&rec);
+        CHECK(st.coded == 3 && st.raw == 0);
+        free_listing(&l); free(cont.p); free(rec.p);
+        CHECK(x.p[148] == 0x02 && x.p[151] == 0x33);
+        p32(x.p + 148, 0x33310009u);                          /* no texture list: the table read as 24-byte entries */
+        CHECK(do_list(x.p, x.n, NULL, &l, err) == VG_ERR && strstr(err, "24 a texture"));
+        free_listing(&l);
+        free(x.p); for (int i = 0; i < 3; ++i) free(blk[i].p);
+        free(t3);
+    }
     {   /* a bChunk file of models only (a car's GEOMETRY.BIN): not this format's */
         ptest_buf x = { 0 };
         w32(&x, 0x80134000u); w32(&x, 28); w32(&x, 0x00134001u); w32(&x, 20); for (int i = 0; i < 20; ++i) w8(&x, (unsigned)i);
@@ -601,9 +656,58 @@ static void version4(void)
     XMAGIC = M1;
 }
 
+/* ---- EALZC 1: a whole file in one JDLZ block (arc-src3) ------------------------------------------------------------------ */
+static void ealzc(void)
+{
+    const vg_plugin *P1 = P;
+    const char *M1 = XMAGIC;
+    P = vg_plugin_find("EALZC", 1);
+    XMAGIC = "VGEALZC1";
+    CHECK(P != NULL && P->decode != NULL);
+    if (!P) { P = P1; XMAGIC = M1; return; }
+    unsigned char *d = malloc(30000);
+    for (size_t i = 0; i < 30000; ++i) d[i] = (unsigned char)("bundle chunk solid texture "[(i * 7 + i / 33) % 27]);
+    listing l;
+    char err[256];
+    ptest_buf cont, rec;
+    {   /* EA's own block: the record a mode byte, its last literal and the piece table */
+        ptest_buf x = ea_jdlz_block(d, 30000, 0x5A);
+        CHECK(x.n > 16 && memcmp(x.p, "JDLZ", 4) == 0);
+        ptest_mem m;
+        vg_reader r = ptest_reader(&m, x.p, x.n);
+        CHECK(P->recognise(&r));
+        CHECK(do_list(x.p, x.n, NULL, &l, err) == VG_OK && l.n == 1);
+        CHECK(round_trip("ealzc-ea", x.p, x.n, NULL, &cont, &rec, 60));
+        CHECK(member_is(&l, &cont, "data", d, 30000));
+        xs_stats st = xrec_stats(&rec);
+        CHECK(st.coded == 1 && st.raw == 0 && rec.n < 48 + 32);
+        xdamaged_records(x.p, x.n, &cont, &rec, NULL);
+        free_listing(&l); free(cont.p); free(rec.p);
+        r.size = x.n - 1; CHECK(!P->recognise(&r));                 /* the block's size is not the file's */
+        r.size = x.n;
+        p32(x.p + 8, 0); CHECK(!P->recognise(&r)); p32(x.p + 8, 30000);
+        x.p[4] = 3; CHECK(!P->recognise(&r)); x.p[4] = 2;
+        CHECK(P->recognise(&r));
+        free(x.p);
+    }
+    {   /* another encoder's block (this test's greedy writer): made again from its ops */
+        ptest_buf x = jdlz_block(d, 30000);
+        CHECK(round_trip("ealzc-ops", x.p, x.n, NULL, &cont, &rec, 30));
+        xs_stats st = xrec_stats(&rec);
+        CHECK(st.coded == 1 && st.raw == 0);
+        CHECK(cont.n == 30000 && memcmp(cont.p, d, 30000) == 0);
+        fuzz(x.p, x.n, NULL, 40);
+        free(cont.p); free(rec.p); free(x.p);
+    }
+    free(d);
+    P = P1;
+    XMAGIC = M1;
+}
+
 int main(int argc, char **argv)
 {
     if (argc > 2 && !strcmp(argv[1], "-2")) { P = vg_plugin_find("EATPK", 2); XMAGIC = "VGEATPK2"; xreal_files(argc - 1, argv + 1); return PTEST_DONE(); }
+    if (argc > 2 && !strcmp(argv[1], "-z")) { P = vg_plugin_find("EALZC", 1); XMAGIC = "VGEALZC1"; xreal_files(argc - 1, argv + 1); return PTEST_DONE(); }
     if (argc > 2 && !strcmp(argv[1], "-4")) { P = vg_plugin_find("EATPK", 4); XMAGIC = "VGEATPK3"; xreal_files(argc - 1, argv + 1); return PTEST_DONE(); }
     if (argc > 2 && !strcmp(argv[1], "-3")) { P = vg_plugin_find("EATPK", 3); XMAGIC = "VGEATPK3"; xreal_files(argc - 1, argv + 1); return PTEST_DONE(); }
     P = vg_plugin_find("EATPK", 1);
@@ -637,6 +741,7 @@ int main(int argc, char **argv)
     version2();
     version3();
     version4();
+    ealzc();
     for (int bad = 1; bad <= 2; ++bad) {
         ptest_buf x = { 0 };
         put_pack(&x, "VINYLS", bad);

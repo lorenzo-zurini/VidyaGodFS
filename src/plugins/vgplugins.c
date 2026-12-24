@@ -525,6 +525,8 @@ extern const vg_plugin vg_plugin_cribks;
 extern const vg_plugin vg_plugin_cocxbd2;
 extern const vg_plugin vg_plugin_eashpi;
 extern const vg_plugin vg_plugin_eatpk4;
+extern const vg_plugin vg_plugin_ealzc;
+extern const vg_plugin vg_plugin_pikbun;
 /* (end arc-src3) */
 /* (end archives-1221) */
 const vg_plugin *const vg_plugins[] = {
@@ -632,6 +634,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_dwarfs2,
     &vg_plugin_eaabk,
     &vg_plugin_eaabk2,
+    &vg_plugin_ealzc,                /* arc-src3 */
     &vg_plugin_easchl,
     &vg_plugin_easchl2,
     &vg_plugin_eashpi,              /* arc-src3 */
@@ -769,6 +772,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_pfpk,
     &vg_plugin_pfs0,
     &vg_plugin_pftw,
+    &vg_plugin_pikbun,               /* arc-src3 */
     &vg_plugin_ps3qrc,
     &vg_plugin_ps3qrc2,
     &vg_plugin_ps3rco,

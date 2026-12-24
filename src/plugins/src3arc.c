@@ -66,6 +66,13 @@
  *   next image's (in offset order) or the file's end: its head, pixels and chained blocks. Recognised: "SHPI", the size
  *   as the file's, 1 to 65536 entries, the table inside the file, every image after the table and at least 16 bytes long,
  *   no two images at one offset, every chained block inside its member.
+ *
+ * PIKBUN 1: Pikmin's (GameCube) texture bundles (dataDir/screen/<language>_tex/screen.bun, on the disc and in the Open
+ *   Nectar data): big-endian, the record count N, then N records back to back to exactly the end, each a 32-bit type
+ *   (1 in every real one), the file's size S, the name's length L, the name in L bytes (a path, NUL-padded:
+ *   "screen/eng_tex/0p.bti"), then S bytes: the whole file (a BTI texture). MEMBERS: the names as paths (a name met twice
+ *   gets "~2"). Recognised: 1 to 65,536 records, every type under 256, every name 1 to 256 bytes holding a NUL-ended
+ *   path, the walk ending at the file's end exactly.
  */
 #include "arcnames.h"
 #include "vgplugin.h"
@@ -544,6 +551,32 @@ static int shpi_walk(const vg_reader *c, ents *l)
     return ok;
 }
 
+/* ---- PIKBUN ------------------------------------------------------------------------------------------------------- */
+
+static uint32_t be32(const unsigned char *p) { return (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3]; }
+
+static int pikbun_walk(const vg_reader *c, ents *l)
+{
+    unsigned char h[12 + 256];
+    if (rd(c, 0, h, 4) != VG_OK) return 0;
+    const uint32_t n = be32(h);
+    if (n == 0 || n > 65536) return 0;
+    uint64_t pos = 4;
+    for (uint32_t i = 0; i < n; ++i) {
+        if (rd(c, pos, h, 12) != VG_OK) return 0;
+        const uint64_t sz = be32(h + 4), nl = be32(h + 8);
+        if (be32(h) >= 256 || nl == 0 || nl > 256 || rd(c, pos + 12, h + 12, (size_t)nl) != VG_OK) return 0;
+        size_t k = 0;
+        while (k < nl && h[12 + k]) ++k;
+        if (k == 0 || k == nl) return 0;
+        const uint64_t at = pos + 12 + nl;
+        if (sz > c->size - at) return 0;
+        if (ents_add(l, h + 12, k, at, sz)) return 0;
+        pos = at + sz;
+    }
+    return pos == c->size;
+}
+
 /* ---- the plugins -------------------------------------------------------------------------------------------------- */
 
 #define LISTED(sym, NAME, VER, who, what, walk, summary)                                                                \
@@ -559,6 +592,8 @@ LISTED(hwwxd, "HWWXD", 1, "hwwxd", "a Homeworld .wxd (\"WXD1\", DATA chunks to t
        "Homeworld music bank (.wxd: \"WXD1\", one DATA chunk a track), listed")
 LISTED(hwvce, "HWVCE", 1, "hwvce", "a Homeworld .vce (\"VCE0\", INFO and DATA chunk pairs to the end)", vce_walk,
        "Homeworld speech bank (.vce: \"VCE0\", a line's text and speech in INFO and DATA chunks), listed")
+LISTED(pikbun, "PIKBUN", 1, "pikbun", "a Pikmin .bun (a count, then typed, named, sized records to the end)", pikbun_walk,
+       "Pikmin (GameCube) texture bundle (.bun: named BTI files back to back), listed")
 LISTED(cocxbd2, "COCXBD", 2, "cocxbd", "a Call of Cthulhu .xbd (the PC layout's DDS records from 0, or the Xbox layout's KNHC chunks)", cocxbd2_walk,
        "Call of Cthulhu: Dark Corners of the Earth level resources (.pc.xbd: its DDS textures; Xbox .xbd: the XPR0 file in "
        "its RESL chunk); the level data stays")

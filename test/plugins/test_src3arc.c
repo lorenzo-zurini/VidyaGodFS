@@ -13,6 +13,8 @@
  *   EASHPI: a set of three images out of table order, one with a chained block, one name with trailing spaces and two
  *     alike, after "Buy ERTS"; refused: a size field off the file's, an image inside the table, a chained block past its
  *     member, two images at one offset.
+ *   PIKBUN: three records (one empty, a path with folders, a repeated name); refused: a walk that misses the end, a name
+ *     with no NUL inside its length, a size past the end, a type of 256.
  *   COCXBD 2: the PC layout listed as version 1 lists it; the Xbox layout's KNHC chunks with an XPR0 file in RESL behind
  *     0xCD padding, a false "XPR0" whose sizes are not 2,048 multiples skipped; refused: chunks that miss the end.
  * Random damage over each: refused or listed, never a crash.
@@ -25,7 +27,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-extern const vg_plugin vg_plugin_dpig, vg_plugin_hwwxd, vg_plugin_hwvce, vg_plugin_cribks, vg_plugin_cocxbd, vg_plugin_cocxbd2, vg_plugin_eashpi;
+extern const vg_plugin vg_plugin_dpig, vg_plugin_hwwxd, vg_plugin_hwvce, vg_plugin_cribks, vg_plugin_cocxbd, vg_plugin_cocxbd2, vg_plugin_eashpi, vg_plugin_pikbun;
 
 static void w32(unsigned char *p, uint32_t v) { p[0] = (unsigned char)v; p[1] = (unsigned char)(v >> 8); p[2] = (unsigned char)(v >> 16); p[3] = (unsigned char)(v >> 24); }
 static void w16(unsigned char *p, unsigned v) { p[0] = (unsigned char)v; p[1] = (unsigned char)(v >> 8); }
@@ -359,6 +361,41 @@ static void test_shpi(void)
     damage(P, A, n);
 }
 
+/* ---- PIKBUN ---- */
+
+static void wbe32(unsigned char *p, uint32_t v) { p[0] = (unsigned char)(v >> 24); p[1] = (unsigned char)(v >> 16); p[2] = (unsigned char)(v >> 8); p[3] = (unsigned char)v; }
+static size_t pik_rec(unsigned char *a, size_t at, const char *name, size_t nl, uint32_t sz)
+{
+    wbe32(a + at, 1); wbe32(a + at + 4, sz); wbe32(a + at + 8, (uint32_t)nl);
+    memset(a + at + 12, 0, nl); memcpy(a + at + 12, name, strlen(name));
+    memset(a + at + 12 + nl, 0x5A, sz);
+    return at + 12 + nl + sz;
+}
+static void test_pikbun(void)
+{
+    const vg_plugin *P = &vg_plugin_pikbun;
+    lst L;
+    memset(A, 0, 1024);
+    wbe32(A, 3);
+    size_t n = pik_rec(A, 4, "screen/eng_tex/0p.bti", 24, 40);
+    n = pik_rec(A, n, "empty.bti", 12, 0);
+    n = pik_rec(A, n, "screen/eng_tex/0p.bti", 24, 7);
+    CHECK(recog(P, A, n));
+    CHECK(list(P, A, n, &L) == VG_OK);
+    CHECK(L.n == 3);
+    CHECK(has(&L, "screen/eng_tex/0p.bti", 40, 40));
+    CHECK(has(&L, "empty.bti", 0, 0));
+    CHECK(has(&L, "screen/eng_tex/0p.bti~2", n - 7, 7));
+    CHECK(!recog(P, A, n + 1));
+    CHECK(!recog(P, A, n - 1));
+    A[3] = 4; CHECK(!recog(P, A, n)); A[3] = 3;
+    memset(A + 16 + 21, 'x', 3); CHECK(!recog(P, A, n)); memset(A + 16 + 21, 0, 3);   /* no NUL in the name's 24 bytes */
+    A[4] = 1; CHECK(!recog(P, A, n)); A[4] = 0;                                         /* a type over 255 */
+    A[7] = 0; A[6] = 1; CHECK(!recog(P, A, n)); A[6] = 0; A[7] = 1;
+    CHECK(recog(P, A, n));
+    damage(P, A, n);
+}
+
 /* ---- real files ---- */
 
 typedef struct fr { int fd; } fr;
@@ -387,7 +424,7 @@ static void real(const char *path)
     fr f, fs;
     vg_reader r, rs;
     if (!open_reader(path, &f, &r)) { CHECK(!"real file opens"); return; }
-    const vg_plugin *ps[] = { &vg_plugin_dpig, &vg_plugin_hwwxd, &vg_plugin_hwvce, &vg_plugin_cocxbd2, &vg_plugin_eashpi };
+    const vg_plugin *ps[] = { &vg_plugin_dpig, &vg_plugin_hwwxd, &vg_plugin_hwvce, &vg_plugin_cocxbd2, &vg_plugin_eashpi, &vg_plugin_pikbun };
     lst L;
     memset(&L, 0, sizeof L);
     char err[256] = "";
@@ -404,7 +441,7 @@ static void real(const char *path)
         rc = vg_plugin_cribks.list_sides(&r, &rs, on_member, &L, err, sizeof err);
         close(fs.fd);
     } else {
-        for (size_t i = 0; i < 5 && !who; ++i)
+        for (size_t i = 0; i < 6 && !who; ++i)
             if (ps[i]->recognise(&r)) { who = ps[i]->name; rc = ps[i]->list(&r, on_member, &L, err, sizeof err); }
     }
     CHECK(who != NULL && rc == VG_OK);
@@ -420,6 +457,7 @@ int main(int argc, char **argv)
     test_bks();
     test_cocxbd();
     test_shpi();
+    test_pikbun();
     for (int i = 1; i < argc; ++i) real(argv[i]);
     return PTEST_DONE();
 }
