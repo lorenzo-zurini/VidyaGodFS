@@ -19,6 +19,7 @@
 
 extern const vg_plugin vg_plugin_eaabk;
 extern const vg_plugin vg_plugin_eaabk2;
+extern const vg_plugin vg_plugin_eaabk3;
 static const vg_plugin *P = &vg_plugin_eaabk;
 
 static void w16(unsigned char *p, uint32_t v) { p[0] = (unsigned char)v; p[1] = (unsigned char)(v >> 8); }
@@ -177,6 +178,53 @@ static void test_v2(void)
     free(y);
 }
 
+/* ---- version 3: a bare version 4 bank (Need for Speed: Porsche Unleashed) ---- */
+static unsigned char V4[2048];
+static size_t make4(uint32_t H, uint32_t D)
+{
+    memset(V4, 0, sizeof V4);
+    memcpy(V4, "BNKl", 4); w16(V4 + 4, 4); w16(V4 + 6, 4); w32(V4 + 8, H); w32(V4 + 12, D);
+    for (uint32_t k = H; k < H + D; ++k) V4[k] = (unsigned char)(k * 3 + 7);   /* (first, so that a small H keeps the headers) */
+    /* the word at 16: FFFFFFFF; the slot table from 20: slot 0 FFFFFFFF, slot 1 0 (both empty); slots 2, 3 headers at 40
+     * and 80 (slot 3's "PT" 07 00, as SSX Tricky's) */
+    w32(V4 + 16, 0xFFFFFFFFu); w32(V4 + 20, 0xFFFFFFFFu);
+    w32(V4 + 20 + 8, 40 - (20 + 8)); pt(V4, 40, 100, H, 0);
+    w32(V4 + 20 + 12, 80 - (20 + 12)); pt(V4, 80, 101, H + 300, 0); V4[82] = 7;
+    return H + D;
+}
+static int list3(const unsigned char *a, size_t n, lst *L, char *err, size_t errlen)
+{
+    ptest_mem m;
+    vg_reader r = ptest_reader(&m, a, n);
+    memset(L, 0, sizeof *L);
+    return vg_plugin_eaabk3.list(&r, on_member, L, err, errlen);
+}
+static int recog3(const unsigned char *a, size_t n) { ptest_mem m; vg_reader r = ptest_reader(&m, a, n); return vg_plugin_eaabk3.recognise(&r); }
+static void test_v3(void)
+{
+    lst L, L2;
+    char err[256] = "";
+    size_t n = make4(128, 1000);
+    CHECK(recog2(V4, n) == 0 && recog3(V4, n) == 1);
+    CHECK(list3(V4, n, &L, err, sizeof err) == VG_OK && L.n == 2);
+    CHECK(L.n == 2 && !strcmp(L.m[0].path, "2.snd") && L.m[0].at == 128 && L.m[0].size == 300);
+    CHECK(L.n == 2 && !strcmp(L.m[1].path, "3.snd") && L.m[1].at == 428 && L.m[1].size == 700);
+    n = make4(128, 1000); CHECK(recog3(V4, n + 1) == 0 && list3(V4, n + 1, &L, err, sizeof err) == VG_ERR && strstr(err, "sizes"));
+    n = make4(128, 1000); w32(V4 + 8, 20); w32(V4 + 12, (uint32_t)n - 20); CHECK(recog3(V4, n) == 0 && strstr((list3(V4, n, &L, err, sizeof err), err), "sizes"));   /* (headers smaller than the slot table) */
+    n = make4(60, 1068);                    CHECK(recog3(V4, n) == 0 && list3(V4, n, &L, err, sizeof err) == VG_ERR && strstr(err, "after the headers"));
+    n = make4(128, 1000); w16(V4 + 4, 5);   CHECK(recog3(V4, n) == 1);   /* (version 5 with the head's sizes adding up: SSX Tricky's) */
+    n = make4(128, 1000); w16(V4 + 4, 5); w32(V4 + 12, 0); w32(V4 + 8, (uint32_t)n); CHECK(recog3(V4, n) == 0);   /* (version 1's head: read as version 2 reads it) */
+    n = make4(128, 1000); w16(V4 + 4, 6);   CHECK(recog3(V4, n) == 0);
+    n = make4(128, 1000); V4[82] = 8;       CHECK(recog3(V4, n) == 0);   /* ("PT" 08 00) */
+    n = make4(128, 1000); w16(V4 + 4, 5); V4[82] = 0; CHECK(recog3(V4, n) == 1);
+    n = make4(128, 1000); V4[41] = 'Q';     CHECK(recog3(V4, n) == 0 && strstr((list3(V4, n, &L, err, sizeof err), err), "PT patch"));
+    /* everything version 2 lists, version 3 lists the same */
+    n = make2();
+    CHECK(recog3(Q, n) == 1 && list3(Q, n, &L, err, sizeof err) == VG_OK && list2(Q, n, &L2, err, sizeof err) == VG_OK && L.n == L2.n);
+    n = make(208, 700, 1500, 0);
+    CHECK(recog3(A, n) == 1 && list3(A, n, &L, err, sizeof err) == VG_OK && L.n == 3);
+}
+
 int main(int argc, char **argv)
 {
     if (argc > 1) {
@@ -246,5 +294,6 @@ int main(int argc, char **argv)
     CHECK(bad == 0);
     free(x);
     test_v2();
+    test_v3();
     return PTEST_DONE();
 }

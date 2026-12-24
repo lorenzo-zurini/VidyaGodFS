@@ -534,6 +534,23 @@ extern const vg_plugin vg_plugin_eatpk4;
 extern const vg_plugin vg_plugin_ealzc;
 extern const vg_plugin vg_plugin_pikbun;
 /* (end arc-src3) */
+/* arc-src2 */
+extern const vg_plugin vg_plugin_vagwad;
+extern const vg_plugin vg_plugin_sh4bin;
+extern const vg_plugin vg_plugin_gtastrm;
+extern const vg_plugin vg_plugin_sh1arc;
+extern const vg_plugin vg_plugin_p5ck;
+extern const vg_plugin vg_plugin_esbar;
+extern const vg_plugin vg_plugin_mw2proj;
+extern const vg_plugin vg_plugin_dmvl;
+extern const vg_plugin vg_plugin_xwb;
+extern const vg_plugin vg_plugin_pvol;
+extern const vg_plugin vg_plugin_eaabk3;
+extern const vg_plugin vg_plugin_hwbnk;
+extern const vg_plugin vg_plugin_jimage;
+extern const vg_plugin vg_plugin_scuas;
+extern const vg_plugin vg_plugin_pgr2pak;
+/* (end arc-src2) */
 /* (end archives-1221) */
 const vg_plugin *const vg_plugins[] = {
     &vg_plugin_acbao,
@@ -629,6 +646,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_dk2wad2,
     &vg_plugin_dmcn,
     &vg_plugin_dpig,
+    &vg_plugin_dmvl,
     &vg_plugin_drs,
     &vg_plugin_dsnd,
     &vg_plugin_dunia,
@@ -641,6 +659,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_eaabk,
     &vg_plugin_eaabk2,
     &vg_plugin_ealzc,
+    &vg_plugin_eaabk3,
     &vg_plugin_easchl,
     &vg_plugin_easchl2,
     &vg_plugin_eashpi,
@@ -653,6 +672,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_elfgfx,
     &vg_plugin_elfgfx2,
     &vg_plugin_erf,
+    &vg_plugin_esbar,
     &vg_plugin_esp,
     &vg_plugin_fatx,
     &vg_plugin_fead,
@@ -683,6 +703,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_gtaadf,
     &vg_plugin_gtaimg1,
     &vg_plugin_gtaimg2,
+    &vg_plugin_gtastrm,
     &vg_plugin_gzip,
     &vg_plugin_h3lod,
     &vg_plugin_h3snd,
@@ -692,6 +713,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_hpi,
     &vg_plugin_hwvce,
     &vg_plugin_hwwxd,
+    &vg_plugin_hwbnk,
     &vg_plugin_i76gpw,
     &vg_plugin_icodf,
     &vg_plugin_icodfin,
@@ -728,6 +750,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_jaudioaa,
     &vg_plugin_jawave,
     &vg_plugin_jawave2,
+    &vg_plugin_jimage,
     &vg_plugin_jj2,
     &vg_plugin_jz2pak,
     &vg_plugin_lgres,
@@ -753,6 +776,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_mw2pack,
     &vg_plugin_mw2pack2,
     &vg_plugin_mw2pack3,
+    &vg_plugin_mw2proj,
     &vg_plugin_mw4vbd,
     &vg_plugin_mw4vbd2,
     &vg_plugin_nbstore,
@@ -769,6 +793,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_ozlb,
     &vg_plugin_ozlb2,
     &vg_plugin_p3dpng,
+    &vg_plugin_p5ck,
     &vg_plugin_pdbembed,
     &vg_plugin_peappend,
     &vg_plugin_peappend2,
@@ -782,12 +807,14 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_pfs0,
     &vg_plugin_pftw,
     &vg_plugin_pikbun,
+    &vg_plugin_pgr2pak,
     &vg_plugin_ps3qrc,
     &vg_plugin_ps3qrc2,
     &vg_plugin_ps3rco,
     &vg_plugin_ps3rlz,
     &vg_plugin_psarc,
     &vg_plugin_pstrp,
+    &vg_plugin_pvol,
     &vg_plugin_qcow2,
     &vg_plugin_qtrcc,
     &vg_plugin_rar,
@@ -834,6 +861,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_sc3bld,
     &vg_plugin_sc3pak,
     &vg_plugin_scivol,
+    &vg_plugin_scuas,
     &vg_plugin_sdpa,
     &vg_plugin_sevenzip,
     &vg_plugin_sevenzip2,
@@ -841,8 +869,10 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_sevenzip4,
     &vg_plugin_sevenzip5,
     &vg_plugin_sga,
+    &vg_plugin_sh1arc,
     &vg_plugin_sh3arc,
     &vg_plugin_sh4arc,
+    &vg_plugin_sh4bin,
     &vg_plugin_shimsdb,
     &vg_plugin_sovl,
     &vg_plugin_squashfs,
@@ -890,6 +920,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_upkg4,
     &vg_plugin_upkg5,
     &vg_plugin_uwstr,
+    &vg_plugin_vagwad,
     &vg_plugin_vfs4a,
     &vg_plugin_vfs4a2,
     &vg_plugin_vfs4a3,
@@ -918,6 +949,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_xdvdfs,
     &vg_plugin_xrdb,
     &vg_plugin_xrdb2,
+    &vg_plugin_xwb,
     &vg_plugin_xz,
     &vg_plugin_xz2,
     &vg_plugin_xz3,

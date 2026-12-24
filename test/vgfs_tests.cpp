@@ -18319,3 +18319,216 @@ TEST(arc_src3_banks_and_packs_through_the_host) {
               && (M = NxFind(Ms, "c.bt")) && M->extents[0].at == 46 && M->size == 3);
     }
 }
+
+// ==========================================================================
+// arc-src2 (12-24): the sources round's plugins through the host (their own tests: test/plugins/test_<name>.c).
+// VAGWAD 1: a Jak II voice-stream file (a stereo pGAV stream in 8 KiB channel blocks, a zero sector, a mono stream)
+// listed as 0000.vag and 0001.vag. SH4BIN 1: a Silent Hill 4 data pack (a count, offsets, files at 128) listed.
+// ==========================================================================
+static bool Src2List(const char *Name, uint32_t V, const std::vector<uint8_t> &F, std::vector<plugins::Member> &Ms) {
+    const vg_plugin *Pl = plugins::Find(Name, V);
+    CHECK(Pl != nullptr);
+    if (!Pl) return false;
+    vg_reader Rd = PcReader(F);
+    CHECK(Pl->recognise(&Rd) == 1);
+    std::string Err;
+    MemByteSource Src(F);
+    return plugins::List(*Pl, Src, Ms, Err);
+}
+TEST(arc_src2_plugins_through_the_host) {
+    auto L32 = [](std::vector<uint8_t> &B, size_t At, uint32_t V) { for (int I = 0; I < 4; ++I) B[At + size_t(I)] = uint8_t(V >> (8 * I)); };
+    {   // ---- VAGWAD 1: stereo (s 20000: 2 blocks a channel, 32 KiB), a zero sector, mono (48 + 5008)
+        std::vector<uint8_t> F(32768 + 2048 + 6144, 0);
+        for (int C = 0; C < 2; ++C) {
+            const size_t H = size_t(C) * 8192;
+            std::memcpy(&F[H], "pGAV", 4); L32(F, H + 12, 20000); L32(F, H + 16, 44100); std::memcpy(&F[H + 32], "Stereo", 6);
+            for (size_t I = 48; I < 8192; ++I) F[H + I] = uint8_t(I * 3 + C);
+        }
+        const size_t M = 32768 + 2048;
+        std::memcpy(&F[M], "pGAV", 4); L32(F, M + 12, 5008); L32(F, M + 16, 22050); std::memcpy(&F[M + 32], "Mono", 4);
+        for (size_t I = 48; I < 48 + 5008; ++I) F[M + I] = uint8_t(I);
+        std::vector<plugins::Member> Ms;
+        CHECK(Src2List("VAGWAD", 1, F, Ms) && Ms.size() == 2);
+        const plugins::Member *A = NxFind(Ms, "0000.vag"), *B = NxFind(Ms, "0001.vag");
+        CHECK(A && A->size == 32768 && A->extents[0].at == 0);
+        CHECK(B && B->size == 48 + 5008 && B->extents[0].at == M);
+    }
+    {   // ---- SH4BIN 1: 2 files, the first at 128, the second at 256, to the end
+        std::vector<uint8_t> F(400, 0);
+        L32(F, 0, 2); L32(F, 4, 128); L32(F, 8, 256);
+        for (size_t I = 128; I < F.size(); ++I) F[I] = uint8_t(I);
+        std::vector<plugins::Member> Ms;
+        CHECK(Src2List("SH4BIN", 1, F, Ms) && Ms.size() == 2);
+        const plugins::Member *A = NxFind(Ms, "0000.bin"), *B = NxFind(Ms, "0001.bin");
+        CHECK(A && A->size == 128 && A->extents[0].at == 128);
+        CHECK(B && B->size == 144 && B->extents[0].at == 256);
+    }
+    {   // ---- GTASTRM 1: one track, 8068-byte header (slot 0 used), a 600-byte "OggS" file, XORed
+        static const uint8_t K[16] = { 0xEA, 0x3A, 0xC4, 0xA1, 0x9A, 0xA8, 0x14, 0xF3, 0x48, 0xB0, 0xD7, 0x23, 0x9D, 0xE8, 0xFF, 0xF1 };
+        std::vector<uint8_t> Pl(8068 + 600, 0);
+        for (size_t I = 0; I < 8000; I += 8) L32(Pl, I, 0xFFFFFFFFu);
+        std::memset(&Pl[8000], 0xCD, 64); L32(Pl, 8000, 600); L32(Pl, 8004, 48000);
+        Pl[8064] = 1; Pl[8065] = 0; Pl[8066] = 0xCD; Pl[8067] = 0xCD;
+        std::memcpy(&Pl[8068], "OggS", 4);
+        for (size_t I = 4; I < 600; ++I) Pl[8068 + I] = uint8_t(I * 5);
+        std::vector<uint8_t> F(Pl.size()), Ogg(Pl.begin() + 8068, Pl.end());
+        for (size_t I = 0; I < F.size(); ++I) F[I] = uint8_t(Pl[I] ^ K[I & 15]);
+        NxCoded X = NxRound("GTASTRM", 1, F);
+        CHECK(X.Ok && AcAt(X.Ms, "0000.ogg", X.C, Ogg));
+    }
+    {   // ---- P5CK 1: two files at 16 and 48, the directory (2 entries) at 64
+        std::vector<uint8_t> F(96, 0);
+        std::memcpy(&F[0], "P5CK", 4); L32(F, 4, 64); L32(F, 8, 32);
+        for (size_t I = 16; I < 64; ++I) F[I] = uint8_t(I);
+        L32(F, 64, 0xAABBCCDDu); L32(F, 68, 16); L32(F, 72, 30);
+        L32(F, 80, 0x01020304u); L32(F, 84, 48); L32(F, 88, 16);
+        std::vector<plugins::Member> Ms;
+        CHECK(Src2List("P5CK", 1, F, Ms) && Ms.size() == 2);
+        const plugins::Member *A = NxFind(Ms, "aabbccdd.bin"), *B = NxFind(Ms, "01020304.bin");
+        CHECK(A && A->size == 30 && A->extents[0].at == 16 && B && B->size == 16 && B->extents[0].at == 48);
+    }
+    {   // ---- SH1ARC 1: SILENT (3 sectors from 64: two files) with its executable as the side input
+        std::vector<uint8_t> X(0x2000, 0), F(3 * 2048, 0x5A);
+        std::memcpy(&X[0], "PS-X EXE", 8); L32(X, 0x18, 0x80010000u);
+        auto Name = [](const char *S, uint32_t &B, uint32_t &C) {
+            char N[8]; std::memset(N, ' ', 8); std::memcpy(N, S, std::strlen(S));
+            for (int K = 0; K < 4; ++K) B |= uint32_t(N[K] - 0x20) << (4 + 6 * K);
+            for (int K = 0; K < 4; ++K) C |= uint32_t(N[4 + K] - 0x20) << (6 * K);
+        };
+        uint32_t B0 = 0, C0 = 0, B1 = 0, C1 = 0;
+        Name("TITLE", B0, C0); Name("BODY", B1, C1); C1 |= 1u << 24;
+        L32(X, 0x1000, 64 | (8u << 19)); L32(X, 0x1004, B0); L32(X, 0x1008, C0);
+        L32(X, 0x100C, 65 | (16u << 19)); L32(X, 0x1010, B1); L32(X, 0x1014, C1);
+        std::memcpy(&X[0x1800], "\\1ST\\", 5); std::memcpy(&X[0x1808], "\\XA\\", 4);
+        std::memcpy(&X[0x1810], ".TIM", 4); std::memcpy(&X[0x1818], ".BIN", 4);
+        L32(X, 0x1018, 0x80010000u + 0x1000); L32(X, 0x101C, 0x80010000u + 0x1008);
+        L32(X, 0x1020, 0x80010000u + 0x1010); L32(X, 0x1024, 0x80010000u + 0x1018); L32(X, 0x1028, 0);
+        const vg_plugin *Pl = plugins::Find("SH1ARC", 1);
+        CHECK(Pl != nullptr && Pl->nsides == 1);
+        if (Pl) {
+            std::vector<plugins::Member> Ms; std::string Err;
+            MemByteSource Src(F);
+            CHECK(plugins::List(*Pl, Src, Ms, Err, { std::make_shared<MemByteSource>(X) }));
+            const plugins::Member *T = NxFind(Ms, "1ST/TITLE.TIM"), *Bd = NxFind(Ms, "1ST/BODY.BIN");
+            CHECK(T && T->size == 2048 && T->extents[0].at == 0 && Bd && Bd->size == 4096 && Bd->extents[0].at == 2048);
+        }
+    }
+    {   // ---- ESBAR 1: Age of Mythology, files at 28 (10 bytes) and 38 (6 bytes), the directory at 44
+        std::vector<uint8_t> F(44, 0);
+        for (size_t I = 28; I < 44; ++I) F[I] = uint8_t(I);
+        L32(F, 12, 2); L32(F, 20, 44); L32(F, 24, 8);
+        auto Ent = [&](uint32_t At, uint32_t N, const std::string &Nm) {
+            const size_t P0 = F.size(); F.resize(P0 + 20 + Nm.size() + 1, 0);
+            L32(F, P0, At); L32(F, P0 + 4, N); L32(F, P0 + 8, N); std::memcpy(&F[P0 + 20], Nm.data(), Nm.size());
+        };
+        F.resize(52, 0); L32(F, 44, 0); L32(F, 48, 20 + 9);
+        Ent(28, 10, "game.cfg"); Ent(38, 6, "spc\\a.scn");
+        std::vector<plugins::Member> Ms;
+        CHECK(Src2List("ESBAR", 1, F, Ms));
+        const plugins::Member *A = NxFind(Ms, "game.cfg"), *B = NxFind(Ms, "spc/a.scn");
+        CHECK(A && A->size == 10 && A->extents[0].at == 28 && B && B->size == 6 && B->extents[0].at == 38);
+    }
+    {   // ---- MW2PROJ 1: one type (SNDS), INDX at 64 (2 slots), SYMB at 96 (1 name), DATA at 136 (12 bytes)
+        std::vector<uint8_t> F(156, 0);
+        std::memcpy(&F[0], "PROJ", 4); L32(F, 4, 148); std::memcpy(&F[12], "DDIT", 4); F[24] = 1;
+        std::memcpy(&F[26], "SNDS", 4); L32(F, 30, 64); L32(F, 34, 22 + 16); L32(F, 38, 96); L32(F, 42, 22 + 18); F[46] = 62; F[48] = 58;
+        std::memcpy(&F[64], "INDX", 4); L32(F, 68, 30); std::memcpy(&F[76], "SNDS", 4); F[80] = 2; F[82] = 2; F[84] = 2;
+        L32(F, 64 + 22 + 8, 136); L32(F, 64 + 22 + 12, 20);
+        std::memcpy(&F[96], "SYMB", 4); L32(F, 100, 32); std::memcpy(&F[108], "SNDS", 4); F[112] = 1; F[114] = 1;
+        std::memcpy(&F[118], "JNGL", 4); F[118 + 16] = 1;
+        std::memcpy(&F[136], "DATA", 4); L32(F, 140, 12);
+        for (size_t I = 144; I < 156; ++I) F[I] = uint8_t(I);
+        std::vector<plugins::Member> Ms;
+        CHECK(Src2List("MW2PROJ", 1, F, Ms));
+        const plugins::Member *A = NxFind(Ms, "SNDS/JNGL");
+        CHECK(A && A->size == 12 && A->extents[0].at == 144);
+    }
+    {   // ---- DMVL 1: two files (10 and 5 bytes) after a 42-byte table
+        std::vector<uint8_t> F(42 + 15, 0);
+        std::memcpy(&F[0], "DMVL", 4); L32(F, 4, 2);
+        std::memcpy(&F[8], "A.MVE", 5); L32(F, 8 + 13, 10); std::memcpy(&F[25], "B.MVE", 5); L32(F, 25 + 13, 5);
+        for (size_t I = 42; I < F.size(); ++I) F[I] = uint8_t(I);
+        std::vector<plugins::Member> Ms;
+        CHECK(Src2List("DMVL", 1, F, Ms) && Ms.size() == 2);
+        const plugins::Member *A = NxFind(Ms, "A.MVE"), *B = NxFind(Ms, "B.MVE");
+        CHECK(A && A->size == 10 && A->extents[0].at == 42 && B && B->size == 5 && B->extents[0].at == 52);
+    }
+    {   // ---- XWB 1: version 1, two waves (30 and 20 bytes) after two 20-byte entries
+        std::vector<uint8_t> F(0x50 + 40 + 50, 0);
+        std::memcpy(&F[0], "WBND", 4); L32(F, 4, 1); L32(F, 12, 2);
+        L32(F, 0x54, 0); L32(F, 0x58, 30); L32(F, 0x54 + 20, 30); L32(F, 0x58 + 20, 20);
+        std::vector<plugins::Member> Ms;
+        CHECK(Src2List("XWB", 1, F, Ms) && Ms.size() == 2);
+        const plugins::Member *A = NxFind(Ms, "0000.snd"), *B = NxFind(Ms, "0001.snd");
+        CHECK(A && A->size == 30 && A->extents[0].at == 0x78 && B && B->size == 20 && B->extents[0].at == 0x78 + 30);
+    }
+    {   // ---- PVOL 1: one 20-byte file in a VBLK at 8, the index at 36
+        std::vector<uint8_t> F(36, 0);
+        std::memcpy(&F[0], "PVOL", 4); L32(F, 4, 36); std::memcpy(&F[8], "VBLK", 4); L32(F, 12, 20 | 0x80000000u);
+        for (size_t I = 16; I < 36; ++I) F[I] = uint8_t(I);
+        const std::string Nm("a.cs"); F.insert(F.end(), { 'v', 'o', 'l', 's', 5, 0, 0, 0 }); F.insert(F.end(), Nm.begin(), Nm.end()); F.push_back(0); F.push_back(0);
+        const size_t V = F.size(); F.resize(V + 8 + 17, 0); std::memcpy(&F[V], "voli", 4); L32(F, V + 4, 17); L32(F, V + 8 + 8, 8); L32(F, V + 8 + 12, 20);
+        std::vector<plugins::Member> Ms;
+        CHECK(Src2List("PVOL", 1, F, Ms) && Ms.size() == 1);
+        const plugins::Member *A = NxFind(Ms, "a.cs");
+        CHECK(A && A->size == 20 && A->extents[0].at == 16);
+    }
+    {   // ---- EAABK 3: BNKl version 4, 1 slot (its PT header at 24), data at 64 (36 bytes)
+        std::vector<uint8_t> F(100, 0);
+        std::memcpy(&F[0], "BNKl", 4); F[4] = 4; F[6] = 1; L32(F, 8, 64); L32(F, 12, 36);
+        L32(F, 16, 0xFFFFFFFFu); L32(F, 20, 4);
+        const uint8_t Pt[] = { 'P', 'T', 0, 0, 0x88, 4, 0, 0, 0, 64, 0xFF };
+        std::memcpy(&F[24], Pt, sizeof Pt);
+        for (size_t I = 64; I < 100; ++I) F[I] = uint8_t(I);
+        const vg_plugin *E2 = plugins::Find("EAABK", 2);
+        CHECK(E2 != nullptr);
+        if (E2) { vg_reader Rd = PcReader(F); CHECK(E2->recognise(&Rd) == 0); }
+        std::vector<plugins::Member> Ms;
+        CHECK(Src2List("EAABK", 3, F, Ms) && Ms.size() == 1);
+        const plugins::Member *A = NxFind(Ms, "0.snd");
+        CHECK(A && A->size == 36 && A->extents[0].at == 64);
+    }
+    {   // ---- HWBNK 1: one patch, the sound (20 bytes) at 72
+        std::vector<uint8_t> F(92, 0);
+        std::memcpy(&F[0], "BNK0", 4); L32(F, 8, 1); std::memcpy(&F[12], "PCH0", 4); L32(F, 24, 72); L32(F, 28, 20);
+        for (size_t I = 72; I < 92; ++I) F[I] = uint8_t(I);
+        std::vector<plugins::Member> Ms;
+        CHECK(Src2List("HWBNK", 1, F, Ms) && Ms.size() == 1);
+        const plugins::Member *A = NxFind(Ms, "000.pcm");
+        CHECK(A && A->size == 20 && A->extents[0].at == 72);
+    }
+    {   // ---- JIMAGE 1: one resource "m/a.b" (5 bytes)
+        std::vector<uint8_t> F(28 + 8, 0);
+        L32(F, 0, 0xCAFEDADAu); L32(F, 4, 0x00010000u); L32(F, 12, 1); L32(F, 16, 1);
+        const uint8_t Loc[] = { 1 << 3, 1, 3 << 3, 3, 4 << 3, 5, 5 << 3, 0, 7 << 3, 5, 0 };
+        const char Str[] = "\0m\0a\0b";
+        L32(F, 20, sizeof Loc); L32(F, 24, sizeof Str);
+        F.insert(F.end(), Loc, Loc + sizeof Loc); F.insert(F.end(), Str, Str + sizeof Str);
+        const size_t I = F.size();
+        for (int K = 0; K < 5; ++K) F.push_back(uint8_t(K + 1));
+        std::vector<plugins::Member> Ms;
+        CHECK(Src2List("JIMAGE", 1, F, Ms));
+        const plugins::Member *A = NxFind(Ms, "m/a.b");
+        CHECK(A && A->size == 5 && A->extents[0].at == I);
+    }
+    {   // ---- SCUAS 1: a 40-byte table, RIFF WAVE files of 20 and 16 bytes
+        std::vector<uint8_t> F(40, 0);
+        L32(F, 0, 1);
+        for (uint32_t N : { 20u, 16u }) { const size_t P0 = F.size(); F.resize(P0 + N, 0x41); std::memcpy(&F[P0], "RIFF", 4); L32(F, P0 + 4, N - 8); std::memcpy(&F[P0 + 8], "WAVE", 4); }
+        std::vector<plugins::Member> Ms;
+        CHECK(Src2List("SCUAS", 1, F, Ms) && Ms.size() == 2);
+        const plugins::Member *A = NxFind(Ms, "0000.wav"), *B = NxFind(Ms, "0001.wav");
+        CHECK(A && A->size == 20 && A->extents[0].at == 40 && B && B->size == 16 && B->extents[0].at == 60);
+    }
+    {   // ---- PGR2PAK 1: INDX, 2 entries (SKY: 40 stored bytes at 48; END), the END trailer
+        std::vector<uint8_t> F(48 + 40 + 12, 0);
+        std::memcpy(&F[0], "INDX", 4); L32(F, 8, 48 + 40 - 12); L32(F, 12, 2);
+        std::memcpy(&F[16], "SKY", 3); L32(F, 24, 40); L32(F, 28, 48 - 12);
+        std::memcpy(&F[32], "END", 3); L32(F, 44, 48 + 40 - 12);
+        std::vector<uint8_t> Sky(40);
+        for (size_t I = 0; I < 40; ++I) Sky[I] = F[48 + I] = uint8_t(I * 3 + 1);
+        std::memcpy(&F[88], "END", 3);
+        NxCoded X = NxRound("PGR2PAK", 1, F);
+        CHECK(X.Ok && AcAt(X.Ms, "SKY", X.C, Sky));
+    }
+}
