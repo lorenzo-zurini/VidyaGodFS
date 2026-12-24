@@ -18078,4 +18078,17 @@ TEST(arc_src2_plugins_through_the_host) {
         CHECK(A && A->size == 128 && A->extents[0].at == 128);
         CHECK(B && B->size == 144 && B->extents[0].at == 256);
     }
+    {   // ---- GTASTRM 1: one track, 8068-byte header (slot 0 used), a 600-byte "OggS" file, XORed
+        static const uint8_t K[16] = { 0xEA, 0x3A, 0xC4, 0xA1, 0x9A, 0xA8, 0x14, 0xF3, 0x48, 0xB0, 0xD7, 0x23, 0x9D, 0xE8, 0xFF, 0xF1 };
+        std::vector<uint8_t> Pl(8068 + 600, 0);
+        for (size_t I = 0; I < 8000; I += 8) L32(Pl, I, 0xFFFFFFFFu);
+        std::memset(&Pl[8000], 0xCD, 64); L32(Pl, 8000, 600); L32(Pl, 8004, 48000);
+        Pl[8064] = 1; Pl[8065] = 0; Pl[8066] = 0xCD; Pl[8067] = 0xCD;
+        std::memcpy(&Pl[8068], "OggS", 4);
+        for (size_t I = 4; I < 600; ++I) Pl[8068 + I] = uint8_t(I * 5);
+        std::vector<uint8_t> F(Pl.size()), Ogg(Pl.begin() + 8068, Pl.end());
+        for (size_t I = 0; I < F.size(); ++I) F[I] = uint8_t(Pl[I] ^ K[I & 15]);
+        NxCoded X = NxRound("GTASTRM", 1, F);
+        CHECK(X.Ok && AcAt(X.Ms, "0000.ogg", X.C, Ogg));
+    }
 }

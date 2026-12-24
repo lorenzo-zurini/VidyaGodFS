@@ -520,6 +520,7 @@ extern const vg_plugin vg_plugin_upkg5;
 /* arc-src2 */
 extern const vg_plugin vg_plugin_vagwad;
 extern const vg_plugin vg_plugin_sh4bin;
+extern const vg_plugin vg_plugin_gtastrm;
 /* (end arc-src2) */
 /* (end archives-1221) */
 const vg_plugin *const vg_plugins[] = {
@@ -664,6 +665,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_gtaadf,
     &vg_plugin_gtaimg1,
     &vg_plugin_gtaimg2,
+    &vg_plugin_gtastrm,
     &vg_plugin_gzip,
     &vg_plugin_h3lod,
     &vg_plugin_h3snd,
