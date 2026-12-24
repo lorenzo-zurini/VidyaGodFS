@@ -70,9 +70,9 @@
  * PIKBUN 1: Pikmin's (GameCube) texture bundles (dataDir/screen/<language>_tex/screen.bun, on the disc and in the Open
  *   Nectar data): big-endian, the record count N, then N records back to back to exactly the end, each a 32-bit type
  *   (1 in every real one), the file's size S, the name's length L, the name in L bytes (a path, NUL-padded:
- *   "screen/eng_tex/0p.bti"), then S bytes: the whole file (a BTI texture). MEMBERS: the names as paths (a name met twice
- *   gets "~2"). Recognised: 1 to 65,536 records, every type under 256, every name 1 to 256 bytes holding a NUL-ended
- *   path, the walk ending at the file's end exactly.
+ *   "screen/eng_tex/0p.bti"; a name that fills its length has no NUL), then S bytes: the whole file (a BTI texture).
+ *   MEMBERS: the names as paths (a name met twice gets "~2"). Recognised: 1 to 65,536 records, every type under 256,
+ *   every name field 1 to 256 bytes and not empty, the walk ending at the file's end exactly.
  */
 #include "arcnames.h"
 #include "vgplugin.h"
@@ -568,7 +568,7 @@ static int pikbun_walk(const vg_reader *c, ents *l)
         if (be32(h) >= 256 || nl == 0 || nl > 256 || rd(c, pos + 12, h + 12, (size_t)nl) != VG_OK) return 0;
         size_t k = 0;
         while (k < nl && h[12 + k]) ++k;
-        if (k == 0 || k == nl) return 0;
+        if (k == 0) return 0;
         const uint64_t at = pos + 12 + nl;
         if (sz > c->size - at) return 0;
         if (ents_add(l, h + 12, k, at, sz)) return 0;

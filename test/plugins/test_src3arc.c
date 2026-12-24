@@ -13,8 +13,8 @@
  *   EASHPI: a set of three images out of table order, one with a chained block, one name with trailing spaces and two
  *     alike, after "Buy ERTS"; refused: a size field off the file's, an image inside the table, a chained block past its
  *     member, two images at one offset.
- *   PIKBUN: three records (one empty, a path with folders, a repeated name); refused: a walk that misses the end, a name
- *     with no NUL inside its length, a size past the end, a type of 256.
+ *   PIKBUN: three records (one empty, a path with folders, a repeated name), a name filling its field (no NUL); refused:
+ *     a walk that misses the end, an empty name, a size past the end, a type of 256.
  *   COCXBD 2: the PC layout listed as version 1 lists it; the Xbox layout's KNHC chunks with an XPR0 file in RESL behind
  *     0xCD padding, a false "XPR0" whose sizes are not 2,048 multiples skipped; refused: chunks that miss the end.
  * Random damage over each: refused or listed, never a crash.
@@ -389,7 +389,9 @@ static void test_pikbun(void)
     CHECK(!recog(P, A, n + 1));
     CHECK(!recog(P, A, n - 1));
     A[3] = 4; CHECK(!recog(P, A, n)); A[3] = 3;
-    memset(A + 16 + 21, 'x', 3); CHECK(!recog(P, A, n)); memset(A + 16 + 21, 0, 3);   /* no NUL in the name's 24 bytes */
+    memcpy(A + 16 + 21, "xyz", 3); CHECK(list(P, A, n, &L) == VG_OK && has(&L, "screen/eng_tex/0p.btixyz", 40, 40));   /* a name filling its field */
+    memset(A + 16 + 21, 0, 3);
+    A[16] = 0; CHECK(!recog(P, A, n)); A[16] = 's';                                     /* an empty name */
     A[4] = 1; CHECK(!recog(P, A, n)); A[4] = 0;                                         /* a type over 255 */
     A[7] = 0; A[6] = 1; CHECK(!recog(P, A, n)); A[6] = 0; A[7] = 1;
     CHECK(recog(P, A, n));
