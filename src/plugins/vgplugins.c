@@ -521,6 +521,8 @@ extern const vg_plugin vg_plugin_upkg5;
 extern const vg_plugin vg_plugin_vagwad;
 extern const vg_plugin vg_plugin_sh4bin;
 extern const vg_plugin vg_plugin_gtastrm;
+extern const vg_plugin vg_plugin_sh1arc;
+extern const vg_plugin vg_plugin_p5ck;
 /* (end arc-src2) */
 /* (end archives-1221) */
 const vg_plugin *const vg_plugins[] = {
@@ -748,6 +750,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_ozlb,
     &vg_plugin_ozlb2,
     &vg_plugin_p3dpng,
+    &vg_plugin_p5ck,
     &vg_plugin_pdbembed,
     &vg_plugin_peappend,
     &vg_plugin_peappend2,
@@ -817,6 +820,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_sevenzip3,
     &vg_plugin_sevenzip4,
     &vg_plugin_sga,
+    &vg_plugin_sh1arc,
     &vg_plugin_sh3arc,
     &vg_plugin_sh4arc,
     &vg_plugin_sh4bin,

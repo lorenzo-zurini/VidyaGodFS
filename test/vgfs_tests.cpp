@@ -18091,4 +18091,41 @@ TEST(arc_src2_plugins_through_the_host) {
         NxCoded X = NxRound("GTASTRM", 1, F);
         CHECK(X.Ok && AcAt(X.Ms, "0000.ogg", X.C, Ogg));
     }
+    {   // ---- P5CK 1: two files at 16 and 48, the directory (2 entries) at 64
+        std::vector<uint8_t> F(96, 0);
+        std::memcpy(&F[0], "P5CK", 4); L32(F, 4, 64); L32(F, 8, 32);
+        for (size_t I = 16; I < 64; ++I) F[I] = uint8_t(I);
+        L32(F, 64, 0xAABBCCDDu); L32(F, 68, 16); L32(F, 72, 30);
+        L32(F, 80, 0x01020304u); L32(F, 84, 48); L32(F, 88, 16);
+        std::vector<plugins::Member> Ms;
+        CHECK(Src2List("P5CK", 1, F, Ms) && Ms.size() == 2);
+        const plugins::Member *A = NxFind(Ms, "aabbccdd.bin"), *B = NxFind(Ms, "01020304.bin");
+        CHECK(A && A->size == 30 && A->extents[0].at == 16 && B && B->size == 16 && B->extents[0].at == 48);
+    }
+    {   // ---- SH1ARC 1: SILENT (3 sectors from 64: two files) with its executable as the side input
+        std::vector<uint8_t> X(0x2000, 0), F(3 * 2048, 0x5A);
+        std::memcpy(&X[0], "PS-X EXE", 8); L32(X, 0x18, 0x80010000u);
+        auto Name = [](const char *S, uint32_t &B, uint32_t &C) {
+            char N[8]; std::memset(N, ' ', 8); std::memcpy(N, S, std::strlen(S));
+            for (int K = 0; K < 4; ++K) B |= uint32_t(N[K] - 0x20) << (4 + 6 * K);
+            for (int K = 0; K < 4; ++K) C |= uint32_t(N[4 + K] - 0x20) << (6 * K);
+        };
+        uint32_t B0 = 0, C0 = 0, B1 = 0, C1 = 0;
+        Name("TITLE", B0, C0); Name("BODY", B1, C1); C1 |= 1u << 24;
+        L32(X, 0x1000, 64 | (8u << 19)); L32(X, 0x1004, B0); L32(X, 0x1008, C0);
+        L32(X, 0x100C, 65 | (16u << 19)); L32(X, 0x1010, B1); L32(X, 0x1014, C1);
+        std::memcpy(&X[0x1800], "\\1ST\\", 5); std::memcpy(&X[0x1808], "\\XA\\", 4);
+        std::memcpy(&X[0x1810], ".TIM", 4); std::memcpy(&X[0x1818], ".BIN", 4);
+        L32(X, 0x1018, 0x80010000u + 0x1000); L32(X, 0x101C, 0x80010000u + 0x1008);
+        L32(X, 0x1020, 0x80010000u + 0x1010); L32(X, 0x1024, 0x80010000u + 0x1018); L32(X, 0x1028, 0);
+        const vg_plugin *Pl = plugins::Find("SH1ARC", 1);
+        CHECK(Pl != nullptr && Pl->nsides == 1);
+        if (Pl) {
+            std::vector<plugins::Member> Ms; std::string Err;
+            MemByteSource Src(F);
+            CHECK(plugins::List(*Pl, Src, Ms, Err, { std::make_shared<MemByteSource>(X) }));
+            const plugins::Member *T = NxFind(Ms, "1ST/TITLE.TIM"), *Bd = NxFind(Ms, "1ST/BODY.BIN");
+            CHECK(T && T->size == 2048 && T->extents[0].at == 0 && Bd && Bd->size == 4096 && Bd->extents[0].at == 2048);
+        }
+    }
 }
