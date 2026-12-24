@@ -895,7 +895,7 @@ static void md5hex(const unsigned char *p, size_t n, char out[33])
     for (int i = 0; i < 16; i++) sprintf(out + 2 * i, "%02x", h[i]);
 }
 
-typedef struct gxi { sfile F[40]; sdata D[40]; int nf, nd; char s[40][2][700]; const char *sp[40][2]; unsigned char *whole[8]; size_t wn[8]; } gxi;
+typedef struct gxi { sfile F[40]; sdata D[40]; int nf, nd; char s[40][2][700]; const char *sp[40][2]; unsigned char *whole[9]; size_t wn[9]; } gxi;
 
 /* builds G's installer with its scripts */
 static void gx_inst(gxi *G, inst *I)
@@ -952,7 +952,7 @@ static void gx_free(gxi *G, inst *I)
 {
     for (int i = 0; i < G->nd; i++) free(G->D[i].bytes);
     for (int i = 0; i < G->nf; i++) if (G->F[i].dest && strncmp(G->F[i].dest, "{tmp}/", 6) == 0) free((char *)G->F[i].dest);
-    for (int i = 0; i < 8; i++) free(G->whole[i]);
+    for (int i = 0; i < 9; i++) free(G->whole[i]);
     free(I->exe.p); free(I->data.p);
 }
 
@@ -970,6 +970,7 @@ static void gx_build(gxi *G, inst *I)
     G->whole[5] = code(90000); G->wn[5] = 90000;
     G->whole[6] = text(4000); G->wn[6] = 4000;
     G->whole[7] = text(6000); G->wn[7] = 6000;
+    G->whole[8] = text(2500); G->wn[8] = 2500;
     gx_file(G, G->whole[0], G->wn[0], 100000, "readme.txt", 0, 0);                 /* one part */
     gx_file(G, G->whole[1], G->wn[1], 100000, "DATA\\BIG.DAT", 0, 0);              /* three parts */
     gx_file(G, G->whole[2], G->wn[2], 100000, "__redist/ISI/x.txt", 1, 0);         /* a dependency */
@@ -980,6 +981,7 @@ static void gx_build(gxi *G, inst *I)
      * plain file entry also installs */
     gx_part(G, G->whole[6], 2000, 0, 0, NULL, 0, NULL, 0, 0);
     gx_part(G, G->whole[6], 3000, 0, 1, G->whole[6], 4000, "half.txt", 2, 0);
+    gx_file(G, G->whole[8], G->wn[8], 100000, "tail.txt", 0, 0);                    /* a target right after it */
     const int f = gx_part(G, G->whole[7], 6000, 0, 1, G->whole[7], 6000, "shared.txt", 1, 0);
     /* plain files beside them */
     G->D[G->nd] = (sdata){ text(20000), 20000, K_LZMA2_562, 0, 1 };
@@ -1071,9 +1073,12 @@ static void test_innoexe3(void)
     CHECK(lst_find(&R3.L, "{app}/half.txt") < 0 && lst_find(&R3.L, "{app}/shared.txt") < 0);
     CHECK(member_is(&R3, gx_path(G.F[10].dest), G.D[10].bytes, G.D[10].n));          /* the stray part */
     CHECK(member_is(&R3, gx_path(G.F[11].dest), G.D[11].bytes, G.D[11].n));          /* half a file */
-    CHECK(member_is(&R3, gx_path(G.F[12].dest), G.D[12].bytes, G.D[12].n));          /* a shared part */
-    CHECK(member_is(&R3, "{app}/shared.raw", G.D[12].bytes, G.D[12].n));
-    CHECK(member_is(&R3, "{app}/goggame.info", G.D[13].bytes, G.D[13].n));
+    CHECK(member_is(&R3, gx_path(G.F[13].dest), G.D[13].bytes, G.D[13].n));          /* a shared part */
+    CHECK(member_is(&R3, "{app}/shared.raw", G.D[13].bytes, G.D[13].n));
+    CHECK(member_is(&R3, "{app}/goggame.info", G.D[14].bytes, G.D[14].n));
+    CHECK(joined_is(P3, &I, &R3, "{app}/tail.txt", G.whole[8], G.wn[8], 1));
+    /* 7 targets, 3 parts by their {tmp} names, 3 plain files and {srcexe}: nothing else */
+    CHECK(R3.L.files == 14);
     CHECK(lst_find(&R3.L, "{srcexe}") >= 0);
     CHECK(lst_find(&R3.L, gx_path(G.F[0].dest)) < 0 && lst_find(&R3.L, gx_path(G.F[2].dest)) < 0);   /* a target's parts: not by hash */
     CHECK(lst_find(&R1.L, gx_path(G.F[0].dest)) >= 0 && lst_find(&R1.L, "{app}/readme.txt") < 0);
