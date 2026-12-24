@@ -66,6 +66,7 @@ int main(void)
     memcpy(x, A, sizeof A); w32(x + 1904 + 4, 8);       CHECK(recog(x, n) == 0);   /* (inside the header) */
     memcpy(x, A, sizeof A); x[1904 + 16 + 12] = 1;      CHECK(recog(x, n) == 0 && list(x, n, &L, err, sizeof err) == VG_ERR && strstr(err, "fourth"));
     memcpy(x, A, sizeof A); w32(x + 4, 8); w32(x + 8, (uint32_t)n - 8); CHECK(recog(x, n) == 0);
+    memcpy(x, A, sizeof A); w32(x + 8, 72);            CHECK(recog(x, n + 8) == 0 && list(x, n + 8, &L, err, sizeof err) == VG_ERR);   /* (not a whole number of entries) */
     CHECK(recog(A, 20) == 0);
     uint64_t s = 0x9E3779B97F4A7C15ull;
     int ok = 0, bad = 0;

@@ -101,6 +101,12 @@ int main(void)
     CHECK(list(2 * 2048, xn, &L, err, sizeof err) == VG_OK && L.n == 2 && find(&L, "1ST/PROG.BIN"));
     /* 1 sector fits at 68 only (68 -> 69) */
     CHECK(list(1 * 2048, xn, &L, err, sizeof err) == VG_OK && L.n == 1 && find(&L, "SND/BANK.VAB"));
+    /* 17 sectors fit at 64 (to 81) and at 69 (to the last file's end, 86): the table's first place wins */
+    CHECK(list(17 * 2048, xn, &L, err, sizeof err) == VG_OK && find(&L, "1ST/TITLE.TIM") && !find(&L, "XA/ZZ_00005"));
+    /* a valid-looking entry before the table whose start is past the first one's: not part of the table */
+    entry(0x1000 - 12, 100, 4, 0, "JUNK", 0);
+    CHECK(list(7 * 2048, xn, &L, err, sizeof err) == VG_OK && L.n == 4 && find(&L, "1ST/TITLE.TIM"));
+    make();
     /* the executable */
     unsigned char keep[16];
     memcpy(keep, X, 8); X[0] = 'Q';
