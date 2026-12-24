@@ -53,7 +53,8 @@
  *     the data: T bytes in all, T and H multiples of 2,048), found by its signature inside the chunk (padding of 0xCD
  *     before it). MEMBERS: "<n, 2 digits>.xpr" for every such file inside that chunk, in order (one in each real level); the rest
  *     of the level (its geometry, objects, physics, strings) stays in the container, as ruling 3 of 12-22 has it.
- *   Recognised: either layout (the PC layout's first record at 0; the Xbox layout's chunks reaching the end exactly).
+ *   Recognised: either layout (the PC layout's first record at 0; the Xbox layout's chunks reaching the end exactly:
+ *   recognise reads the chunk heads only, list scans the resource chunk).
  *
  * EASHPI 1: Electronic Arts' "SHPI" image files (.fsh: FIFA 2005's GUI images and stadium texture sets, SimCity 4's
  *   textures inside its DBPF files). Little-endian: "SHPI", the file's size, the entry count N, a 4-byte directory id
@@ -463,7 +464,7 @@ static int xpr_scan(const vg_reader *c, uint64_t at, uint64_t n, ents *l)
     return ok;
 }
 
-static int cocxbox_walk(const vg_reader *c, ents *l)
+static int cocxbox_walk_scan(const vg_reader *c, ents *l, int scan)
 {
     unsigned char h[12];
     if (rd(c, 0, h, 12) != VG_OK || memcmp(h, "KNHC", 4) != 0 || le32(h + 4) != 1) return 0;
@@ -481,8 +482,9 @@ static int cocxbox_walk(const vg_reader *c, ents *l)
         pos += 8 + n;
     }
     if (pos != c->size) return 0;
-    return have ? xpr_scan(c, resl, resl_n, l) : 1;
+    return have && scan ? xpr_scan(c, resl, resl_n, l) : 1;
 }
+static int cocxbox_walk(const vg_reader *c, ents *l) { return cocxbox_walk_scan(c, l, 1); }
 
 static int cocxbd2_walk(const vg_reader *c, ents *l)
 {
@@ -594,9 +596,25 @@ LISTED(hwvce, "HWVCE", 1, "hwvce", "a Homeworld .vce (\"VCE0\", INFO and DATA ch
        "Homeworld speech bank (.vce: \"VCE0\", a line's text and speech in INFO and DATA chunks), listed")
 LISTED(pikbun, "PIKBUN", 1, "pikbun", "a Pikmin .bun (a count, then typed, named, sized records to the end)", pikbun_walk,
        "Pikmin (GameCube) texture bundle (.bun: named BTI files back to back), listed")
-LISTED(cocxbd2, "COCXBD", 2, "cocxbd", "a Call of Cthulhu .xbd (the PC layout's DDS records from 0, or the Xbox layout's KNHC chunks)", cocxbd2_walk,
-       "Call of Cthulhu: Dark Corners of the Earth level resources (.pc.xbd: its DDS textures; Xbox .xbd: the XPR0 file in "
-       "its RESL chunk); the level data stays")
+/* (COCXBD 2's recognise walks the Xbox layout's chunks without scanning RESL for its XPR0 files: list does that) */
+static int cocxbd2_recognise(const vg_reader *c)
+{
+    unsigned char h[4];
+    ents l;
+    memset(&l, 0, sizeof l);
+    int ok = rd(c, 0, h, 4) == VG_OK && !memcmp(h, "KNHC", 4) ? cocxbox_walk_scan(c, &l, 0) : cocpc_walk(c, &l);
+    ents_free(&l);
+    return ok;
+}
+static int cocxbd2_list(const vg_reader *c, vg_member_fn fn, void *user, char *err, size_t errlen)
+{
+    return list_with(cocxbd2_walk, "cocxbd", "a Call of Cthulhu .xbd (the PC layout's DDS records from 0, or the Xbox layout's KNHC chunks)",
+                     c, fn, user, err, errlen);
+}
+const vg_plugin vg_plugin_cocxbd2 = { VG_PLUGIN_ABI, "COCXBD", 2,
+                                      "Call of Cthulhu: Dark Corners of the Earth level resources (.pc.xbd: its DDS textures; Xbox .xbd: "
+                                      "the XPR0 file in its RESL chunk); the level data stays",
+                                      cocxbd2_recognise, cocxbd2_list, NULL, NULL, NULL, NULL, NULL, 0, NULL, NULL, NULL, NULL };
 
 static int eashpi_list(const vg_reader *c, vg_member_fn fn, void *user, char *err, size_t errlen)
 {
