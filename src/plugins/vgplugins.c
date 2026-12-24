@@ -523,6 +523,8 @@ extern const vg_plugin vg_plugin_sh4bin;
 extern const vg_plugin vg_plugin_gtastrm;
 extern const vg_plugin vg_plugin_sh1arc;
 extern const vg_plugin vg_plugin_p5ck;
+extern const vg_plugin vg_plugin_esbar;
+extern const vg_plugin vg_plugin_mw2proj;
 /* (end arc-src2) */
 /* (end archives-1221) */
 const vg_plugin *const vg_plugins[] = {
@@ -637,6 +639,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_elfgfx,
     &vg_plugin_elfgfx2,
     &vg_plugin_erf,
+    &vg_plugin_esbar,
     &vg_plugin_esp,
     &vg_plugin_fatx,
     &vg_plugin_fead,
@@ -734,6 +737,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_mw2pack,
     &vg_plugin_mw2pack2,
     &vg_plugin_mw2pack3,
+    &vg_plugin_mw2proj,
     &vg_plugin_mw4vbd,
     &vg_plugin_mw4vbd2,
     &vg_plugin_nbstore,

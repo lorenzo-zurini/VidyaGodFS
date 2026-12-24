@@ -18128,4 +18128,34 @@ TEST(arc_src2_plugins_through_the_host) {
             CHECK(T && T->size == 2048 && T->extents[0].at == 0 && Bd && Bd->size == 4096 && Bd->extents[0].at == 2048);
         }
     }
+    {   // ---- ESBAR 1: Age of Mythology, files at 28 (10 bytes) and 38 (6 bytes), the directory at 44
+        std::vector<uint8_t> F(44, 0);
+        for (size_t I = 28; I < 44; ++I) F[I] = uint8_t(I);
+        L32(F, 12, 2); L32(F, 20, 44); L32(F, 24, 8);
+        auto Ent = [&](uint32_t At, uint32_t N, const std::string &Nm) {
+            const size_t P0 = F.size(); F.resize(P0 + 20 + Nm.size() + 1, 0);
+            L32(F, P0, At); L32(F, P0 + 4, N); L32(F, P0 + 8, N); std::memcpy(&F[P0 + 20], Nm.data(), Nm.size());
+        };
+        F.resize(52, 0); L32(F, 44, 0); L32(F, 48, 20 + 9);
+        Ent(28, 10, "game.cfg"); Ent(38, 6, "spc\\a.scn");
+        std::vector<plugins::Member> Ms;
+        CHECK(Src2List("ESBAR", 1, F, Ms));
+        const plugins::Member *A = NxFind(Ms, "game.cfg"), *B = NxFind(Ms, "spc/a.scn");
+        CHECK(A && A->size == 10 && A->extents[0].at == 28 && B && B->size == 6 && B->extents[0].at == 38);
+    }
+    {   // ---- MW2PROJ 1: one type (SNDS), INDX at 64 (2 slots), SYMB at 96 (1 name), DATA at 136 (12 bytes)
+        std::vector<uint8_t> F(156, 0);
+        std::memcpy(&F[0], "PROJ", 4); L32(F, 4, 148); std::memcpy(&F[12], "DDIT", 4); F[24] = 1;
+        std::memcpy(&F[26], "SNDS", 4); L32(F, 30, 64); L32(F, 34, 22 + 16); L32(F, 38, 96); L32(F, 42, 22 + 18); F[46] = 62; F[48] = 58;
+        std::memcpy(&F[64], "INDX", 4); L32(F, 68, 30); std::memcpy(&F[76], "SNDS", 4); F[80] = 2; F[82] = 2; F[84] = 2;
+        L32(F, 64 + 22 + 8, 136); L32(F, 64 + 22 + 12, 20);
+        std::memcpy(&F[96], "SYMB", 4); L32(F, 100, 32); std::memcpy(&F[108], "SNDS", 4); F[112] = 1; F[114] = 1;
+        std::memcpy(&F[118], "JNGL", 4); F[118 + 16] = 1;
+        std::memcpy(&F[136], "DATA", 4); L32(F, 140, 12);
+        for (size_t I = 144; I < 156; ++I) F[I] = uint8_t(I);
+        std::vector<plugins::Member> Ms;
+        CHECK(Src2List("MW2PROJ", 1, F, Ms));
+        const plugins::Member *A = NxFind(Ms, "SNDS/JNGL");
+        CHECK(A && A->size == 12 && A->extents[0].at == 144);
+    }
 }
