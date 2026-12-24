@@ -479,6 +479,12 @@ static void case_upk(void)
             p32(a + r2 + 12, g32(a + r2 + 12) + 7);
             CHECK(do_list(a, u.n, &l, err) == VG_ERR && strstr(err, "runs into the table"));
             free_listing(&l);
+            /* sub-chunk 1 short by exactly its last entry (the rest still reads as whole entries): refused, never a
+             * table with a file left out */
+            memcpy(a, u.p, u.n);
+            p32(a + t1 + 4, (uint32_t)(r2 - (t1 + 8)));
+            CHECK(do_list(a, u.n, &l, err) == VG_ERR);
+            free_listing(&l);
         }
         free(a);
     }
