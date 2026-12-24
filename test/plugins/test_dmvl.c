@@ -55,7 +55,7 @@ int main(void)
     CHECK((m = find(&L, "ABCDEFGHIJ.M")) && m->at == 359 && m->size == 120);
     unsigned char *x = malloc(sizeof A);
     memcpy(x, A, sizeof A); x[0] = 'X';                 CHECK(recog(x, n) == 0 && list(x, n, &L, err, sizeof err) == VG_ERR);
-    memcpy(x, A, sizeof A); w32(x + 4, 0);              CHECK(recog(x, n) == 0);
+    memcpy(x, A, sizeof A); w32(x + 4, 0);              CHECK(recog(x, n) == 0 && recog(x, 8) == 0 && list(x, 8, &L, err, sizeof err) == VG_ERR);   /* (no files: not a library, even when nothing follows) */
     memcpy(x, A, sizeof A); w32(x + 4, 1000);           CHECK(recog(x, n) == 0 && strstr((list(x, n, &L, err, sizeof err), err), "does not fit"));
     memcpy(x, A, sizeof A);                             CHECK(recog(x, n - 1) == 0 && strstr((list(x, n - 1, &L, err, sizeof err), err), "add up"));
     memcpy(x, A, sizeof A);                             CHECK(recog(x, n + 1) == 0);
