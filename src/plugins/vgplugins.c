@@ -532,6 +532,7 @@ extern const vg_plugin vg_plugin_eaabk3;
 extern const vg_plugin vg_plugin_hwbnk;
 extern const vg_plugin vg_plugin_jimage;
 extern const vg_plugin vg_plugin_scuas;
+extern const vg_plugin vg_plugin_pgr2pak;
 /* (end arc-src2) */
 /* (end archives-1221) */
 const vg_plugin *const vg_plugins[] = {
@@ -777,6 +778,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_pfpk,
     &vg_plugin_pfs0,
     &vg_plugin_pftw,
+    &vg_plugin_pgr2pak,
     &vg_plugin_ps3qrc,
     &vg_plugin_ps3qrc2,
     &vg_plugin_ps3rco,

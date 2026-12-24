@@ -18235,4 +18235,15 @@ TEST(arc_src2_plugins_through_the_host) {
         const plugins::Member *A = NxFind(Ms, "0000.wav"), *B = NxFind(Ms, "0001.wav");
         CHECK(A && A->size == 20 && A->extents[0].at == 40 && B && B->size == 16 && B->extents[0].at == 60);
     }
+    {   // ---- PGR2PAK 1: INDX, 2 entries (SKY: 40 stored bytes at 48; END), the END trailer
+        std::vector<uint8_t> F(48 + 40 + 12, 0);
+        std::memcpy(&F[0], "INDX", 4); L32(F, 8, 48 + 40 - 12); L32(F, 12, 2);
+        std::memcpy(&F[16], "SKY", 3); L32(F, 24, 40); L32(F, 28, 48 - 12);
+        std::memcpy(&F[32], "END", 3); L32(F, 44, 48 + 40 - 12);
+        std::vector<uint8_t> Sky(40);
+        for (size_t I = 0; I < 40; ++I) Sky[I] = F[48 + I] = uint8_t(I * 3 + 1);
+        std::memcpy(&F[88], "END", 3);
+        NxCoded X = NxRound("PGR2PAK", 1, F);
+        CHECK(X.Ok && AcAt(X.Ms, "SKY", X.C, Sky));
+    }
 }
