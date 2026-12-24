@@ -18034,3 +18034,65 @@ TEST(arc_migfix2_vfs4a3_and_upkg5_through_the_host) {
         CHECK(X.R.size() >= 64 && std::memcmp(X.R.data() + X.R.size() - 64, "VGUPKG04", 8) == 0);
     }
 }
+
+// arc-src1: SEVENZIP 5 through the host. A 7z archive of one stored folder (two files) lists and is made again by
+// version 5 through CodedSource, with version 4's record ("VGSEVZ04"); the same archive with a second folder of BCJ,
+// LZMA2 and 7zAES (as Warcraft III's beta patches are) is refused by version 5 as encrypted and by version 4 otherwise.
+TEST(arc_src1_sevenzip5_through_the_host) {
+    auto Num = [](std::vector<uint8_t> &H, uint64_t V) {
+        if (V < 0x80) H.push_back(uint8_t(V));
+        else if (V < 0x4000) { H.push_back(uint8_t(0x80 | V >> 8)); H.push_back(uint8_t(V)); }
+        else { H.push_back(uint8_t(0xC0 | V >> 16)); H.push_back(uint8_t(V)); H.push_back(uint8_t(V >> 8)); }
+    };
+    const auto Da = AcText(3000, 51), Db = AcText(1234, 52);
+    std::vector<uint8_t> Enc(700);
+    std::mt19937 R(91);
+    for (auto &B : Enc) B = uint8_t(R());
+    auto Make = [&](bool Encrypted) {
+        std::vector<uint8_t> A = { '7', 'z', 0xBC, 0xAF, 0x27, 0x1C, 0, 4 };
+        A.resize(32);
+        A.insert(A.end(), Da.begin(), Da.end()); A.insert(A.end(), Db.begin(), Db.end());
+        if (Encrypted) A.insert(A.end(), Enc.begin(), Enc.end());
+        std::vector<uint8_t> H = { 0x01, 0x04, 0x06, 0x00 };
+        Num(H, Encrypted ? 2 : 1); H.push_back(0x09); Num(H, Da.size() + Db.size()); if (Encrypted) Num(H, Enc.size()); H.push_back(0x00);
+        H.insert(H.end(), { 0x07, 0x0B }); Num(H, Encrypted ? 2 : 1); H.push_back(0x00);
+        H.insert(H.end(), { 0x01, 0x01, 0x00 });                                         // folder 0: Copy
+        if (Encrypted)                                                                      // folder 1: BCJ, LZMA2, 7zAES
+            H.insert(H.end(), { 0x03, 0x04, 0x03, 0x03, 0x01, 0x03, 0x21, 0x21, 0x01, 0x10, 0x24, 0x06, 0xF1, 0x07, 0x01, 0x02, 0x13, 0x01,
+                                0x00, 0x01, 0x01, 0x02 });
+        H.push_back(0x0C); Num(H, Da.size() + Db.size());
+        if (Encrypted) { Num(H, 2000); Num(H, 2000); Num(H, Enc.size()); }
+        H.push_back(0x00);
+        H.insert(H.end(), { 0x08, 0x0D }); Num(H, 2); if (Encrypted) Num(H, 1); H.push_back(0x09); Num(H, Da.size()); H.push_back(0x00);
+        H.push_back(0x00);
+        H.push_back(0x05); Num(H, Encrypted ? 3 : 2); H.push_back(0x11);
+        std::vector<uint8_t> Nm = { 0 };
+        for (const char *S : { "a.txt", "b.txt", "c.exe" }) {
+            if (!Encrypted && S[0] == 'c') break;
+            for (; *S; ++S) { Nm.push_back(uint8_t(*S)); Nm.push_back(0); } Nm.push_back(0); Nm.push_back(0);
+        }
+        Num(H, Nm.size()); H.insert(H.end(), Nm.begin(), Nm.end()); H.push_back(0x00); H.push_back(0x00);
+        std::vector<uint8_t> Sh, Sc;
+        const uint64_t Off = A.size() - 32;
+        for (int I = 0; I < 8; ++I) Sh.push_back(uint8_t(Off >> (8 * I)));
+        for (int I = 0; I < 8; ++I) Sh.push_back(uint8_t(uint64_t(H.size()) >> (8 * I)));
+        AiU32(Sh, uint32_t(crc32(0, H.data(), uInt(H.size()))));
+        AiU32(Sc, uint32_t(crc32(0, Sh.data(), 20)));
+        std::copy(Sc.begin(), Sc.end(), A.begin() + 8);
+        std::copy(Sh.begin(), Sh.end(), A.begin() + 12);
+        A.insert(A.end(), H.begin(), H.end());
+        return A;
+    };
+    const std::vector<uint8_t> Plain = Make(false), Encr = Make(true);
+    NxCoded X = NxRound("SEVENZIP", 5, Plain);
+    CHECK(X.Ok && AcAt(X.Ms, "a.txt", X.C, Da) && AcAt(X.Ms, "b.txt", X.C, Db));
+    CHECK(X.R.size() >= 8 && std::search(X.R.begin(), X.R.end(), std::begin("VGSEVZ04"), std::begin("VGSEVZ04") + 8) != X.R.end());
+    const vg_plugin *P4 = plugins::Find("SEVENZIP", 4), *P5 = plugins::Find("SEVENZIP", 5);
+    CHECK(P4 && P5);
+    if (P4 && P5) {
+        std::vector<plugins::Member> Ms; std::string E4, E5;
+        MemByteSource Src(Encr);
+        CHECK(!plugins::List(*P5, Src, Ms, E5) && E5.find("encrypted (7zAES)") != std::string::npos);
+        CHECK(!plugins::List(*P4, Src, Ms, E4) && E4.find("7zAES") == std::string::npos);
+    }
+}
