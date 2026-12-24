@@ -529,6 +529,7 @@ extern const vg_plugin vg_plugin_dmvl;
 extern const vg_plugin vg_plugin_xwb;
 extern const vg_plugin vg_plugin_pvol;
 extern const vg_plugin vg_plugin_eaabk3;
+extern const vg_plugin vg_plugin_hwbnk;
 /* (end arc-src2) */
 /* (end archives-1221) */
 const vg_plugin *const vg_plugins[] = {
@@ -684,6 +685,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_halotea,
     &vg_plugin_hhar,
     &vg_plugin_hpi,
+    &vg_plugin_hwbnk,
     &vg_plugin_i76gpw,
     &vg_plugin_icodf,
     &vg_plugin_icodfin,

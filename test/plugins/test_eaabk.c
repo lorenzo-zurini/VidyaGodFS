@@ -184,11 +184,12 @@ static size_t make4(uint32_t H, uint32_t D)
 {
     memset(V4, 0, sizeof V4);
     memcpy(V4, "BNKl", 4); w16(V4 + 4, 4); w16(V4 + 6, 4); w32(V4 + 8, H); w32(V4 + 12, D);
-    /* the slot table from 16: slot 0 FFFFFFFF, slot 1 0 (both empty); slots 2, 3 headers at 40 and 80 */
     for (uint32_t k = H; k < H + D; ++k) V4[k] = (unsigned char)(k * 3 + 7);   /* (first, so that a small H keeps the headers) */
-    w32(V4 + 16, 0xFFFFFFFFu);
-    w32(V4 + 16 + 8, 40 - (16 + 8)); pt(V4, 40, 100, H, 0);
-    w32(V4 + 16 + 12, 80 - (16 + 12)); pt(V4, 80, 101, H + 300, 0);
+    /* the word at 16: FFFFFFFF; the slot table from 20: slot 0 FFFFFFFF, slot 1 0 (both empty); slots 2, 3 headers at 40
+     * and 80 (slot 3's "PT" 07 00, as SSX Tricky's) */
+    w32(V4 + 16, 0xFFFFFFFFu); w32(V4 + 20, 0xFFFFFFFFu);
+    w32(V4 + 20 + 8, 40 - (20 + 8)); pt(V4, 40, 100, H, 0);
+    w32(V4 + 20 + 12, 80 - (20 + 12)); pt(V4, 80, 101, H + 300, 0); V4[82] = 7;
     return H + D;
 }
 static int list3(const unsigned char *a, size_t n, lst *L, char *err, size_t errlen)
@@ -211,7 +212,11 @@ static void test_v3(void)
     n = make4(128, 1000); CHECK(recog3(V4, n + 1) == 0 && list3(V4, n + 1, &L, err, sizeof err) == VG_ERR && strstr(err, "sizes"));
     n = make4(128, 1000); w32(V4 + 8, 20); w32(V4 + 12, (uint32_t)n - 20); CHECK(recog3(V4, n) == 0 && strstr((list3(V4, n, &L, err, sizeof err), err), "sizes"));   /* (headers smaller than the slot table) */
     n = make4(60, 1068);                    CHECK(recog3(V4, n) == 0 && list3(V4, n, &L, err, sizeof err) == VG_ERR && strstr(err, "after the headers"));
-    n = make4(128, 1000); w16(V4 + 4, 5);   CHECK(recog3(V4, n) == 0);   /* (read as version 5: no such bank) */
+    n = make4(128, 1000); w16(V4 + 4, 5);   CHECK(recog3(V4, n) == 1);   /* (version 5 with the head's sizes adding up: SSX Tricky's) */
+    n = make4(128, 1000); w16(V4 + 4, 5); w32(V4 + 12, 0); w32(V4 + 8, (uint32_t)n); CHECK(recog3(V4, n) == 0);   /* (version 1's head: read as version 2 reads it) */
+    n = make4(128, 1000); w16(V4 + 4, 6);   CHECK(recog3(V4, n) == 0);
+    n = make4(128, 1000); V4[82] = 8;       CHECK(recog3(V4, n) == 0);   /* ("PT" 08 00) */
+    n = make4(128, 1000); w16(V4 + 4, 5); V4[82] = 0; CHECK(recog3(V4, n) == 1);
     n = make4(128, 1000); V4[41] = 'Q';     CHECK(recog3(V4, n) == 0 && strstr((list3(V4, n, &L, err, sizeof err), err), "PT patch"));
     /* everything version 2 lists, version 3 lists the same */
     n = make2();

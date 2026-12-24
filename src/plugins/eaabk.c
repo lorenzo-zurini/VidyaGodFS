@@ -62,15 +62,16 @@ typedef struct snd { uint32_t slot; uint64_t at, n; } snd;
 
 /* the sounds (slot, data start, size) of the BNKl bank at B (b: its first 16 bytes, "BNKl" checked), sorted by data
  * start; their count, or -1 (why in err). *size_out: the bank's size. */
-static long bank_walk_t(const vg_reader *c, uint64_t B, uint32_t n, uint64_t S, unsigned tb, snd **out, uint64_t *size_out, char *err, size_t errlen);
+static long bank_walk_t(const vg_reader *c, uint64_t B, uint32_t n, uint64_t S, int head, snd **out, uint64_t *size_out, char *err, size_t errlen);
 static long bank_walk(const vg_reader *c, uint64_t B, const unsigned char *b, snd **out, uint64_t *size_out, char *err, size_t errlen)
 {
-    return bank_walk_t(c, B, rd16(b + 6), rd32(b + 8), 20, out, size_out, err, errlen);
+    return bank_walk_t(c, B, rd16(b + 6), rd32(b + 8), 0, out, size_out, err, errlen);
 }
-/* (the walk itself: N slots whose offsets begin at B + tb, a bank of S bytes; version 3's version 4 banks have a
- * 16-byte head, tb 16) */
-static long bank_walk_t(const vg_reader *c, uint64_t B, uint32_t n, uint64_t S, unsigned tb, snd **out, uint64_t *size_out, char *err, size_t errlen)
+/* (the walk itself: a bank of S bytes; head: version 3's banks whose head holds the headers' and the data's sizes, where
+ * an FFFFFFFF slot is empty too and a PT header may be "PT" 07 00) */
+static long bank_walk_t(const vg_reader *c, uint64_t B, uint32_t n, uint64_t S, int head, snd **out, uint64_t *size_out, char *err, size_t errlen)
 {
+    const unsigned tb = 20;
     *out = NULL;
     if (n == 0 || n > ABK_MAX_SLOTS || S < tb + 4ull * n || S > c->size - B) { seterr(err, errlen, "a bank of %u slots and %llu bytes that does not fit", n, (unsigned long long)S); return -1; }
     if (size_out) *size_out = S;
@@ -83,9 +84,9 @@ static long bank_walk_t(const vg_reader *c, uint64_t B, uint32_t n, uint64_t S, 
     long m = 0;
     for (uint32_t i = 0; i < n; ++i) {
         const uint64_t rel = rd32(bank + tb + 4 * i);
-        if (!rel || (tb == 16 && rel == 0xFFFFFFFFu)) continue;
+        if (!rel || (head && rel == 0xFFFFFFFFu)) continue;
         uint64_t p = tb + 4ull * i + rel;
-        if (p > S - 4 || memcmp(bank + p, "PT\0\0", 4) != 0) { seterr(err, errlen, "slot %u's header is not a PT patch", i); goto done; }
+        if (p > S - 4 || !(memcmp(bank + p, "PT\0\0", 4) == 0 || (head && memcmp(bank + p, "PT\x07\0", 4) == 0))) { seterr(err, errlen, "slot %u's header is not a PT patch", i); goto done; }
         p += 4;
         uint64_t data = UINT64_MAX;
         unsigned tags = 0;
@@ -373,25 +374,32 @@ const vg_plugin vg_plugin_eaabk2 = {
  *
  * VERSION 3 lists everything version 2 does, in the same way, and also a file that is one BNKl bank of VERSION 4, as Need
  * for Speed: Porsche Unleashed ships its sounds (GameData/Sounds/*.bnk: 4 files on the disc, refused by version 2, which
- * reads a version 5 bank's head): "BNKl", 4 (16-bit), the number of slots N (16-bit), the headers' size H and the data's
- * size D (32-bit each; H + D is the file's size), then from 16 the N slot offsets as in version 5 (each from its own
- * position; 0 or FFFFFFFF an empty slot), the PT headers, and from H the sounds' data (tag 0x88 their starts, from the
- * bank's start). MEMBERS: "<slot>.snd" (zero-padded to the last slot's width), each sound's range as version 1's. */
+ * reads a version 5 bank's head), and SSX Tricky's data/audio/*.bnk (152 banks inside audio.big on the Xbox disc: the
+ * same layout with version 5): "BNKl", 4 (16-bit; or 5 when the head's two sizes add up to the file and the data's size
+ * is not 0), the number of slots N (16-bit), the headers' size H and the data's size D (32-bit each; H + D is the file's
+ * size), a 32-bit word (0 or FFFFFFFF), then from 20 the N slot offsets as in version 5 (each from its own position; 0 or
+ * FFFFFFFF an empty slot), the PT headers ("PT" and 00 00, or 07 00 in SSX Tricky's), and from H the sounds' data (tag 0x88 their starts, from the bank's
+ * start). MEMBERS: "<slot>.snd" (zero-padded to the last slot's width), each sound's range as version 1's. */
 
+static int is_v4(const vg_reader *c);
 static long walk4(const vg_reader *c, snd **out, char *err, size_t errlen)
 {
     *out = NULL;
     unsigned char b[16];
-    if (c->size < 20 || c->read(c->ctx, 0, b, 16) != VG_OK || memcmp(b, "BNKl", 4) != 0 || rd16(b + 4) != 4) { seterr(err, errlen, "not a version 4 BNKl bank"); return -1; }
+    if (c->size < 20 || c->read(c->ctx, 0, b, 16) != VG_OK || memcmp(b, "BNKl", 4) != 0 || (rd16(b + 4) != 4 && rd16(b + 4) != 5)) { seterr(err, errlen, "not a version 4 BNKl bank"); return -1; }
     const uint64_t H = rd32(b + 8), D = rd32(b + 12);
-    if (H + D != c->size || H < 16 + 4ull * rd16(b + 6)) { seterr(err, errlen, "a version 4 bank whose sizes (%llu and %llu) are not the file's", (unsigned long long)H, (unsigned long long)D); return -1; }
-    return bank_walk_t(c, 0, rd16(b + 6), c->size, 16, out, NULL, err, errlen);
+    if (H + D != c->size || H < 20 + 4ull * rd16(b + 6)) { seterr(err, errlen, "a version 4 bank whose sizes (%llu and %llu) are not the file's", (unsigned long long)H, (unsigned long long)D); return -1; }
+    return bank_walk_t(c, 0, rd16(b + 6), c->size, 1, out, NULL, err, errlen);
 }
 
+/* a bank with the 16-byte head: version 4, or version 5 whose head's two sizes add up to the file (SSX Tricky; a version 5
+ * bank with version 1's head has its size at 8 and no data size at 12) */
 static int is_v4(const vg_reader *c)
 {
-    unsigned char h[6];
-    return c->size >= 20 && c->read(c->ctx, 0, h, 6) == VG_OK && memcmp(h, "BNKl", 4) == 0 && rd16(h + 4) == 4;
+    unsigned char h[16];
+    if (c->size < 20 || c->read(c->ctx, 0, h, 16) != VG_OK || memcmp(h, "BNKl", 4) != 0) return 0;
+    if (rd16(h + 4) == 4) return 1;
+    return rd16(h + 4) == 5 && rd32(h + 12) != 0 && (uint64_t)rd32(h + 8) + rd32(h + 12) == c->size && rd32(h + 8) >= 20 + 4ull * rd16(h + 6);
 }
 
 static int eaabk3_recognise(const vg_reader *c)
