@@ -302,6 +302,7 @@ static void test_cocxbd(void)
     memset(r, 0xAB, rn);
     memcpy(r + 16 + 96, "XPR0", 4); w32(r + 16 + 96 + 4, 1000); w32(r + 16 + 96 + 8, 12);   /* not 2,048 multiples: skipped */
     memset(r + 16, 0xCD, 96);
+    memcpy(r + 2400, "XPR0", 4); w32(r + 2400 + 4, 2048 + 5); w32(r + 2400 + 8, 2048);      /* a total not a 2,048 multiple: skipped */
     const size_t x = 16 + 96 + 12 + 4096 + 7;
     memcpy(r + x, "XPR0", 4); w32(r + x + 4, 2 * 2048); w32(r + x + 8, 2048);
     memcpy(r + x + 100, "XPR0", 4); w32(r + x + 104, 2048); w32(r + x + 108, 2048);           /* inside the file: not another */
