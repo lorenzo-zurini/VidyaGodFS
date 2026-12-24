@@ -1,4 +1,4 @@
-/* unreal.c - the Unreal plugins: UPKG versions 1, 2 and 3, UECHUNK versions 1 to 4, AKPK version 1, UE4PKG version 1 (UE4 packages:
+/* unreal.c - the Unreal plugins: UPKG versions 1 to 5, UECHUNK versions 1 to 4, AKPK version 1, UE4PKG version 1 (UE4 packages:
  * described at its section, below). UPKG (Unreal Engine 1, 2, 2.5 and 3 packages: .u .utx .uax .usx .ukx
  * .umx .unr .upk .xxx and the maps and packages of games that renamed them), UECHUNK (files that are UE3 compressed
  * chunks back to back: texture file caches .tfc, fully compressed packages) and AKPK (Audiokinetic Wwise sound packs,
@@ -81,6 +81,14 @@
  *     No LZO1X compressor of the open LZO library makes the LZO blocks again (Epic licensed LZO Professional, closed;
  *     measured: lzo1x_1, _1_11, _1_12, _1_15, _999 at every level): version 1 keeps them RAW, decoded by the plugin's
  *     own LZO1X decoder (written here from the format, ~150 lines); version 2 keeps their ops (LZOT).
+ *   UPKG 5 (arc-migfix2, 12-24) also reads Splinter Cell: Double Agent's Xbox packages (Ubisoft's Unreal 2.5), as UPKG
+ *     4 reads everything else, its record UPKG 4's layout (magic VGUPKG04: UPKG 4's encoder closes it). Version 100
+ *     with licensee 127 (the .uax sound packages of Default/DataXb/sounds): a 32-bit word after the package flags, and
+ *     each name a length BYTE (the name's length without its NUL), the name's bytes, a NUL, then the 32-bit flags (as
+ *     UModel reads Splinter Cell's licensee 85 and later; read here for 127 alone, the one met). Version 201 with
+ *     licensee 0 (the .utx of adv/System): UE2's summary and name table, but every name reference in the import and
+ *     export tables (an import's class package, class and name; an export's name) is followed by a second compact index
+ *     (a number of the game's own, not an instance number: it is skipped, never put in a path).
  * Every table must read inside the view, every index and range must be in bounds, an export's bytes must not overlap
  * the tables, and a UE3 export table must end at the depends table: a package that does not read so is refused (a
  * misread format never lists made-up objects).
@@ -1571,6 +1579,9 @@ typedef struct upkg {
     uint32_t gtc;                 /* gatherable text entries (cooked: none) */
     uint64_t gto;
     int hard;                     /* the summary read, and holds what this plugin does not read (not a misread) */
+    /* UPKG 5 (arc-migfix2): Splinter Cell: Double Agent's Xbox packages */
+    int sc;                       /* version 100, licensee 127: a word after the flags; names a length byte, the bytes, a NUL */
+    int nmx;                      /* version 201, licensee 0: every name reference a second compact index after it */
 } upkg;
 
 static void pk_free(upkg *k)
@@ -1597,7 +1608,7 @@ static void c_fstring_skip(cur *c)
 }
 
 /* The summary: the family, the tables' places, whether (and how) the package is compressed. */
-static int pk_summary(upkg *k, const vg_reader *c, char *err, size_t errlen)
+static int pk_summary(upkg *k, const vg_reader *c, int pv, char *err, size_t errlen)
 {
     memset(k, 0, sizeof *k);
     k->size = c->size;
@@ -1611,13 +1622,16 @@ static int pk_summary(upkg *k, const vg_reader *c, char *err, size_t errlen)
     if (is_veng(k->ver, k->lic)) k->family = F_VENG;
     else if (is_ue3(k->ver, k->lic)) k->family = F_UE3;
     else if (k->ver >= 60 && k->ver <= 135) k->family = F_UE12;
+    else if (pv >= 5 && k->ver == 201 && k->lic == 0) { k->family = F_UE12; k->nmx = 1; }
     else { free(q); seterr(err, errlen, "upkg: a package of version %u, licensee %u: not one this plugin reads", k->ver, k->lic); return VG_ERR; }
+    k->sc = pv >= 5 && k->ver == 100 && k->lic == 127;
     if (k->family == F_UE3) {
         c_i32(q);                                      /* the header's size */
         if (k->lic == 75) c_i32(q);
         c_fstring_skip(q);                             /* the folder name */
     }
     k->flags = c_u32(q);
+    if (k->sc) c_u32(q);                               /* (Splinter Cell: Double Agent's word after the flags) */
     uint32_t v[7];
     int nv = k->family == F_UE3 ? 7 : 6;
     for (int i = 0; i < nv; ++i) v[i] = c_u32(q);
@@ -1764,7 +1778,11 @@ static int pk_tables(upkg *k, const vg_reader *v, char *err, size_t errlen)
     for (uint32_t i = 0; i < k->nn && !q->bad; ++i) {
         size_t n = 0;
         int u16 = 0;
-        if (k->family == F_UE12 && k->ver < 64) {
+        if (k->sc) {                                   /* a length byte, the name's bytes, a NUL */
+            n = c_u8(q);
+            c_get(q, sb, n);
+            if (c_u8(q) != 0) { q->bad = 1; break; }
+        } else if (k->family == F_UE12 && k->ver < 64) {
             for (;;) {
                 uint32_t b = c_u8(q);
                 if (q->bad || b == 0) break;
@@ -1790,7 +1808,8 @@ static int pk_tables(upkg *k, const vg_reader *v, char *err, size_t errlen)
     for (uint32_t i = 0; i < k->ni && !q->bad; ++i) {
         uimp *m = &k->im[i];
         int64_t cp, cn, nm;
-        if (k->family == F_UE12) { cp = c_ci(q); cn = c_ci(q); m->outer = c_i32(q); nm = c_ci(q); m->num = 0; }
+        if (k->family == F_UE12 && k->nmx) { cp = c_ci(q); c_ci(q); cn = c_ci(q); c_ci(q); m->outer = c_i32(q); nm = c_ci(q); c_ci(q); m->num = 0; }
+        else if (k->family == F_UE12) { cp = c_ci(q); cn = c_ci(q); m->outer = c_i32(q); nm = c_ci(q); m->num = 0; }
         else if (k->family == F_VENG) { cp = c_ci(q); c_u32(q); cn = c_ci(q); c_u32(q); m->outer = c_i32(q); nm = c_ci(q); m->num = c_u32(q); }
         else { cp = c_i32(q); c_u32(q); cn = c_i32(q); c_u32(q); m->outer = c_i32(q); nm = c_i32(q); m->num = c_u32(q); }
         if (cp < 0 || cp >= k->nn || cn < 0 || cn >= k->nn || nm < 0 || nm >= k->nn) { q->bad = 1; break; }
@@ -1807,6 +1826,7 @@ static int pk_tables(upkg *k, const vg_reader *v, char *err, size_t errlen)
         int64_t nm, sz, off = 0, sup;
         if (k->family == F_UE12) {
             x->cls = c_ci(q); sup = c_ci(q); x->outer = c_i32(q); nm = c_ci(q); x->num = 0;
+            if (k->nmx) c_ci(q);                       /* (version 201: the name reference's second index) */
             uint32_t fl = c_u32(q);
             sz = c_ci(q);
             if (k->ver == 69 && k->lic == 227 && (fl & 0x100)) c_u32(q);
@@ -1927,7 +1947,7 @@ static int pk_open(upkg *k, vbuild *B, ulayout *L, mlist *ml, const vg_reader *c
     memset(B, 0, sizeof *B);
     memset(L, 0, sizeof *L);
     memset(ml, 0, sizeof *ml);
-    if (pk_summary(k, c, err, errlen) != VG_OK) return VG_ERR;
+    if (pk_summary(k, c, ver, err, errlen) != VG_OK) return VG_ERR;
     B->who = "upkg";
     B->c = c;
     B->decode = decode;
@@ -1974,6 +1994,14 @@ static int upkg_recognise(const vg_reader *c)
     if (c->size < 64 || rd(c, 0, h, 8) != VG_OK || le32(h) != UE_TAG) return 0;
     uint32_t v = (uint32_t)h[4] | (uint32_t)h[5] << 8, l = (uint32_t)h[6] | (uint32_t)h[7] << 8;
     return is_veng(v, l) || is_ue3(v, l) || (v >= 60 && v <= 135);
+}
+
+/* version 5 also recognises Splinter Cell: Double Agent's version 201 packages */
+static int upkg5_recognise(const vg_reader *c)
+{
+    unsigned char h[8];
+    if (c->size < 64 || rd(c, 0, h, 8) != VG_OK || le32(h) != UE_TAG) return 0;
+    return upkg_recognise(c) || (le32(h + 4) == 201);
 }
 
 static int upkg_list_v(const vg_reader *c, int v2, vg_member_fn fn, void *user, char *err, size_t errlen)
@@ -2079,6 +2107,16 @@ const vg_plugin vg_plugin_upkg4 = {
     VG_PLUGIN_ABI, "UPKG", 4,
     "Unreal Engine 1, 2, 2.5 (Vengeance: BioShock 1/2) and 3 (Dishonored, BioShock Infinite) package: its exports; LZO blocks made again by LZO Professional's compressor (lzopro.h: two bytes each), else by the LZ model, else their ops",
     upkg_recognise, upkg4_list, upkg4_decode, upkg4_encoded_size, upkg4_encoder_open, uenc_read, uenc_close,
+    0, NULL, NULL, NULL, NULL
+};
+
+/* arc-migfix2: version 4 that also reads Splinter Cell: Double Agent's Xbox packages (record layout UPKG/4) */
+static int upkg5_list(const vg_reader *c, vg_member_fn fn, void *user, char *err, size_t errlen) { return upkg_list_v(c, 5, fn, user, err, errlen); }
+static int upkg5_decode(const vg_reader *c, vg_writer *content, vg_writer *record, char *err, size_t errlen) { return upkg_decode_v(c, 5, content, record, err, errlen); }
+const vg_plugin vg_plugin_upkg5 = {
+    VG_PLUGIN_ABI, "UPKG", 5,
+    "Unreal Engine 1, 2, 2.5 (Vengeance: BioShock 1/2; Splinter Cell: Double Agent's Xbox packages, versions 100/127 and 201) and 3 (Dishonored, BioShock Infinite) package: its exports; as version 4 (its record layout)",
+    upkg5_recognise, upkg5_list, upkg5_decode, upkg4_encoded_size, upkg4_encoder_open, uenc_read, uenc_close,
     0, NULL, NULL, NULL, NULL
 };
 

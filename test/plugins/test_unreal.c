@@ -40,7 +40,7 @@
 #include <time.h>
 #include <unistd.h>
 
-static const vg_plugin *UP, *EC, *AK, *P, *UP1, *EC1, *UP2, *EC2, *UP3, *EC3, *EC4, *UP4, *EC5;
+static const vg_plugin *UP, *EC, *AK, *P, *UP1, *EC1, *UP2, *EC2, *UP3, *EC3, *EC4, *UP4, *EC5, *UP5;
 static int VER = 1;   /* the version UP and EC are */
 
 static uint64_t rs = 0x9E3779B97F4A7C15ull;
@@ -1361,6 +1361,125 @@ static int big_file(const char *path, const char *base, uint64_t size)
     return 0;
 }
 
+/* ---- UPKG 5: Splinter Cell: Double Agent's Xbox packages ---------------------------------------------------------- */
+
+/* kind 0: version 100, licensee 127 (a word after the flags; names a length byte, the bytes, a NUL, the flags);
+ * kind 1: version 201, licensee 0 (every name reference in the imports and exports a second compact index after it);
+ * kind 2: version 100, licensee 17 (Splinter Cell's own UE2 layout, which versions 4 and 5 read alike). Names: None,
+ * Core, Engine, Package, Class, Sound, the package, Snd_A, Snd_B, Grp. Imports: Core.Class Sound in Engine, Core.Package
+ * Engine. Exports: Grp (a Package), Snd_A and Snd_B (Sounds, Snd_B inside Grp). */
+static const char *SC_NAMES[10] = { "None", "Core", "Engine", "Package", "Class", "Sound", "pkg", "Snd_A", "Snd_B", "Grp" };
+static bb sc_package(int kind, const unsigned char *da, size_t na, const unsigned char *db, size_t nb, int nul_bad)
+{
+    bb b = { 0 };
+    int ver = kind == 1 ? 201 : 100, lic = kind == 0 ? 127 : kind == 2 ? 17 : 0, nmx = kind == 1;
+    u32(&b, 0x9E2A83C1u); u16(&b, (unsigned)ver); u16(&b, (unsigned)lic); u32(&b, 0x13);
+    if (kind == 0) u32(&b, 1);
+    size_t f_at = b.n;
+    for (int k = 0; k < 6; ++k) u32(&b, 0);
+    if (kind == 0) { u32(&b, 0x0FF0ADDEu); ci(&b, 6); put(&b, "\x9e\x93\x9e\x9d\x8a\xff", 6); }   /* (licensee bytes: unread) */
+    for (int k = 0; k < 16; ++k) u8(&b, (unsigned)(k * 13));
+    u32(&b, 1); u32(&b, 3); u32(&b, 10);
+    size_t no = b.n;
+    for (int i = 0; i < 10; ++i) {
+        size_t L = strlen(SC_NAMES[i]);
+        if (kind == 0) { u8(&b, (unsigned)L); put(&b, SC_NAMES[i], L); u8(&b, nul_bad && i == 7 ? 'x' : 0); }
+        else { ci(&b, (int32_t)L + 1); put(&b, SC_NAMES[i], L + 1); }
+        u32(&b, 0x04071000u);
+    }
+    size_t xa = b.n; put(&b, da, na);
+    size_t xb = b.n; put(&b, db, nb);
+    size_t io = b.n;
+    /* imports: Core.Class Sound (outer: import 2), Core.Package Engine; version 201's second indexes, some of them long */
+    ci(&b, 1); if (nmx) ci(&b, 20); ci(&b, 4); if (nmx) ci(&b, 677); u32(&b, (uint32_t)-2); ci(&b, 5); if (nmx) ci(&b, 752652);
+    ci(&b, 1); if (nmx) ci(&b, 20); ci(&b, 3); if (nmx) ci(&b, 674); u32(&b, 0); ci(&b, 2); if (nmx) ci(&b, 21);
+    size_t eo = b.n;
+    /* exports: Grp (class 0... a Package import is not here: class 0 is "Class"; flags), Snd_A, Snd_B in Grp */
+    ci(&b, 0); ci(&b, 0); u32(&b, 0); ci(&b, 9); if (nmx) ci(&b, 240); u32(&b, 0x000f0004u); ci(&b, 0);
+    ci(&b, -1); ci(&b, 0); u32(&b, 0); ci(&b, 7); if (nmx) ci(&b, 131186); u32(&b, 0x000f0004u); ci(&b, (int32_t)na); ci(&b, (int32_t)xa);
+    ci(&b, -1); ci(&b, 0); u32(&b, 1); ci(&b, 8); if (nmx) ci(&b, 1076); u32(&b, 0x000f0004u); ci(&b, (int32_t)nb); ci(&b, (int32_t)xb);
+    set32(&b, f_at, 10); set32(&b, f_at + 4, (uint32_t)no); set32(&b, f_at + 8, 3); set32(&b, f_at + 12, (uint32_t)eo);
+    set32(&b, f_at + 16, 2); set32(&b, f_at + 20, (uint32_t)io);
+    return b;
+}
+
+static void test_upkg5(void)
+{
+    fprintf(stderr, "UPKG 5: Splinter Cell: Double Agent's Xbox packages\n");
+    char err[256] = "";
+    unsigned char da[19], db[3000];
+    for (size_t i = 0; i < sizeof da; ++i) da[i] = (unsigned char)(0xA0 + i);
+    for (size_t i = 0; i < sizeof db; ++i) db[i] = (unsigned char)rnd();
+    for (int kind = 0; kind < 3; ++kind) {
+        bb pk = sc_package(kind, da, sizeof da, db, sizeof db, 0);
+        ptest_mem m;
+        vg_reader r = ptest_reader(&m, pk.p, pk.n);
+        listing l;
+        /* version 4: 100/127 refused (its tables misread), 201 not recognised, 100/17 read */
+        P = UP4;
+        if (kind == 0) { CHECK(UP4->recognise(&r) == 1 && do_list(pk.p, pk.n, &l, err) == VG_ERR); free_listing(&l); }
+        if (kind == 1) CHECK(UP4->recognise(&r) == 0 && UP3->recognise(&r) == 0);
+        ptest_buf c4 = { 0 }, r4 = { 0 };
+        if (kind == 2) CHECK(do_decode(pk.p, pk.n, &c4, &r4, err) == VG_OK);
+        /* version 5: its exports, paths through the outers, the record version 4's layout */
+        P = UP5;
+        CHECK(UP5->recognise(&r) == 1);
+        int ok = do_list(pk.p, pk.n, &l, err) == VG_OK;
+        CHECK(ok && l.order_ok && l.parents_ok);
+        if (!ok) fprintf(stderr, "  kind %d: list: %s\n", kind, err);
+        ptest_buf c = { 0 }, rec = { 0 };
+        CHECK(do_decode(pk.p, pk.n, &c, &rec, err) == VG_OK);
+        const lmember *a = find_member(&l, "Snd_A.Sound"), *b2 = find_member(&l, "Grp/Snd_B.Sound"), *g = find_member(&l, "Grp.Class");
+        CHECK(a && b2 && g && a->size == sizeof da && b2->size == sizeof db && g->size == 0);
+        if (a && b2) {
+            CHECK(a->at + sizeof da <= c.n && memcmp(c.p + a->at, da, sizeof da) == 0);
+            CHECK(b2->at + sizeof db <= c.n && memcmp(c.p + b2->at, db, sizeof db) == 0);
+        }
+        CHECK(rec.n >= 64 && memcmp(rec.p + rec.n - 64, "VGUPKG04", 8) == 0);
+        unsigned char *o = NULL;
+        uint64_t on = 0;
+        CHECK(rebuild(&c, &rec, &o, &on, err) == VG_OK && on == pk.n && memcmp(o, pk.p, pk.n) == 0);
+        free(o); o = NULL;
+        P = UP4;                                       /* version 4's encoder closes version 5's record */
+        CHECK(rebuild(&c, &rec, &o, &on, err) == VG_OK && on == pk.n && memcmp(o, pk.p, pk.n) == 0);
+        free(o);
+        if (kind == 2) CHECK(r4.n == rec.n && memcmp(r4.p, rec.p, rec.n) == 0 && c4.n == c.n && memcmp(c4.p, c.p, c.n) == 0);
+        P = UP5;
+        fuzz(pk.p, pk.n, &rec, &c, 100);
+        free(c.p); free(rec.p); free(c4.p); free(r4.p);
+        free_listing(&l);
+        free(pk.p);
+    }
+    P = UP5;
+    listing l;
+    /* 100/127: a name whose NUL is not one refused */
+    bb bad = sc_package(0, da, sizeof da, db, sizeof db, 1);
+    CHECK(do_list(bad.p, bad.n, &l, err) == VG_ERR && strstr(err, "name table"));
+    free_listing(&l);
+    free(bad.p);
+    /* 201 with licensee 1, and 202: not read */
+    bb v = sc_package(1, da, sizeof da, db, sizeof db, 0);
+    v.p[6] = 1;
+    CHECK(do_list(v.p, v.n, &l, err) == VG_ERR && strstr(err, "not one this plugin reads"));
+    free_listing(&l);
+    v.p[6] = 0; v.p[4] = 202;
+    CHECK(do_list(v.p, v.n, &l, err) == VG_ERR);
+    free_listing(&l);
+    free(v.p);
+    /* 201 laid out without the second indexes (version 201's reading needs them): refused */
+    bb w = sc_package(2, da, sizeof da, db, sizeof db, 0);
+    w.p[4] = 201; w.p[5] = 0; w.p[6] = 0;
+    CHECK(do_list(w.p, w.n, &l, err) == VG_ERR);
+    free_listing(&l);
+    free(w.p);
+    /* 100 with licensee 126 laid out as 127: version 5 reads 127 alone, so it is refused */
+    bb x = sc_package(0, da, sizeof da, db, sizeof db, 0);
+    x.p[6] = 126;
+    CHECK(do_list(x.p, x.n, &l, err) == VG_ERR);
+    free_listing(&l);
+    free(x.p);
+}
+
 int main(int argc, char **argv)
 {
     UP1 = vg_plugin_find("UPKG", 1);
@@ -1379,10 +1498,13 @@ int main(int argc, char **argv)
     AK = vg_plugin_find("AKPK", 1);
     CHECK(UP1 && EC1 && UP2 && EC2 && AK);
     if (!UP1 || !EC1 || !UP2 || !EC2 || !AK) return PTEST_DONE();
+    UP5 = vg_plugin_find("UPKG", 5);
+    CHECK(UP5 != NULL);
+    if (!UP5) return PTEST_DONE();
     VER = getenv("UNREAL_VERSION") ? atoi(getenv("UNREAL_VERSION")) : 2;
-    if (VER < 1 || VER > 4) VER = 2;
-    UP = VER == 1 ? UP1 : VER == 4 ? UP4 : VER == 3 ? UP3 : UP2;   /* (3: the LZ model's LZOM segments; 4: LZOP, UPKG 4 and UECHUNK 5) */
-    EC = VER == 1 ? EC1 : VER == 4 ? EC5 : VER == 3 ? EC3 : EC2;
+    if (VER < 1 || VER > 5) VER = 2;
+    UP = VER == 1 ? UP1 : VER == 5 ? UP5 : VER == 4 ? UP4 : VER == 3 ? UP3 : UP2;   /* (3: the LZ model's LZOM segments; 4: LZOP, UPKG 4 and UECHUNK 5; 5: UPKG 5) */
+    EC = VER == 1 ? EC1 : VER >= 4 ? EC5 : VER == 3 ? EC3 : EC2;
     char err[256] = "";
 
     /* ---- real files ---------------------------------------------------------------------------------------------- */
@@ -1434,6 +1556,7 @@ int main(int argc, char **argv)
         free(a);
     }
     if (argc > 1) return PTEST_DONE();
+    if (getenv("UPKG5_ONLY")) { test_upkg5(); return PTEST_DONE(); }   /* (version 5's own cases: for mutation runs) */
     int rounds = getenv("UNREAL_FUZZ") ? atoi(getenv("UNREAL_FUZZ")) : 150;
     for (VER = 1; VER <= 2; ++VER) {   /* every case through version 1, then version 2 */
         UP = VER == 1 ? UP1 : UP2;
@@ -1446,6 +1569,7 @@ int main(int argc, char **argv)
     test_lzop();
     test_wide(rounds);
     test_akpk(rounds);
+    test_upkg5();
     for (size_t i = 0; i < NX; ++i) free(XDATA[i]);
     return PTEST_DONE();
 }
