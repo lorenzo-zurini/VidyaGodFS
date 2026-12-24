@@ -18034,3 +18034,38 @@ TEST(arc_migfix2_vfs4a3_and_upkg5_through_the_host) {
         CHECK(X.R.size() >= 64 && std::memcmp(X.R.data() + X.R.size() - 64, "VGUPKG04", 8) == 0);
     }
 }
+
+// ==========================================================================
+// arc-src2 (12-24): the sources round's plugins through the host (their own tests: test/plugins/test_<name>.c).
+// VAGWAD 1: a Jak II voice-stream file (a stereo pGAV stream in 8 KiB channel blocks, a zero sector, a mono stream)
+// listed as 0000.vag and 0001.vag.
+// ==========================================================================
+static bool Src2List(const char *Name, uint32_t V, const std::vector<uint8_t> &F, std::vector<plugins::Member> &Ms) {
+    const vg_plugin *Pl = plugins::Find(Name, V);
+    CHECK(Pl != nullptr);
+    if (!Pl) return false;
+    vg_reader Rd = PcReader(F);
+    CHECK(Pl->recognise(&Rd) == 1);
+    std::string Err;
+    MemByteSource Src(F);
+    return plugins::List(*Pl, Src, Ms, Err);
+}
+TEST(arc_src2_plugins_through_the_host) {
+    auto L32 = [](std::vector<uint8_t> &B, size_t At, uint32_t V) { for (int I = 0; I < 4; ++I) B[At + size_t(I)] = uint8_t(V >> (8 * I)); };
+    {   // ---- VAGWAD 1: stereo (s 20000: 2 blocks a channel, 32 KiB), a zero sector, mono (48 + 5008)
+        std::vector<uint8_t> F(32768 + 2048 + 6144, 0);
+        for (int C = 0; C < 2; ++C) {
+            const size_t H = size_t(C) * 8192;
+            std::memcpy(&F[H], "pGAV", 4); L32(F, H + 12, 20000); L32(F, H + 16, 44100); std::memcpy(&F[H + 32], "Stereo", 6);
+            for (size_t I = 48; I < 8192; ++I) F[H + I] = uint8_t(I * 3 + C);
+        }
+        const size_t M = 32768 + 2048;
+        std::memcpy(&F[M], "pGAV", 4); L32(F, M + 12, 5008); L32(F, M + 16, 22050); std::memcpy(&F[M + 32], "Mono", 4);
+        for (size_t I = 48; I < 48 + 5008; ++I) F[M + I] = uint8_t(I);
+        std::vector<plugins::Member> Ms;
+        CHECK(Src2List("VAGWAD", 1, F, Ms) && Ms.size() == 2);
+        const plugins::Member *A = NxFind(Ms, "0000.vag"), *B = NxFind(Ms, "0001.vag");
+        CHECK(A && A->size == 32768 && A->extents[0].at == 0);
+        CHECK(B && B->size == 48 + 5008 && B->extents[0].at == M);
+    }
+}
