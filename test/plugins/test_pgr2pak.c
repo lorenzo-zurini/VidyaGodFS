@@ -61,8 +61,8 @@ static size_t make(int finish)
     at += ZN;
     const size_t end = (at + 3) & ~(size_t)3;
     memcpy(A, "INDX", 4); w32(A + 8, (uint32_t)(end - 12)); w32(A + 12, 3);
-    memcpy(A + 16, "SKY\0", 4); w32(A + 24, 100); w32(A + 28, (uint32_t)(sky - 12));
-    memcpy(A + 32, "WMSH", 4); w32(A + 40, (uint32_t)ZN | 0xC0000000u); w32(A + 44, (uint32_t)(ZAT - 12));
+    memcpy(A + 16, "SKY\0", 4); w32(A + 24, 100 | 0x40000000u);   /* (bit 30 alone: stored) */ w32(A + 28, (uint32_t)(sky - 12));
+    memcpy(A + 32, "WMSH", 4); w32(A + 40, (uint32_t)ZN | 0x80000000u);   /* (bit 31 alone: compressed) */ w32(A + 44, (uint32_t)(ZAT - 12));
     memcpy(A + 48, "END\0", 4); w32(A + 60, (uint32_t)(end - 12));
     memcpy(A + end, "END\0", 4);   /* (the trailer: "END" and 8 zero bytes) */
     return end + 12;
@@ -101,8 +101,8 @@ int main(void)
     }
     unsigned char *x = malloc(sizeof A);
     memcpy(x, A, sizeof A); x[0] = 'J';                         CHECK(recog(x, n) == 0);
-    memcpy(x, A, sizeof A); w32(x + 24, 70000);                 CHECK(recog(x, n) == 0 && strstr((list(x, n, &L, err, sizeof err), err), "outside"));
-    memcpy(x, A, sizeof A); w32(x + 24, 120);                   CHECK(recog(x, n) == 0 && strstr((list(x, n, &L, err, sizeof err), err), "overlap"));
+    memcpy(x, A, sizeof A); w32(x + 24, 70000 | 0x40000000u);               CHECK(recog(x, n) == 0 && strstr((list(x, n, &L, err, sizeof err), err), "outside"));
+    memcpy(x, A, sizeof A); w32(x + 24, 120 | 0x40000000u);                CHECK(recog(x, n) == 0 && strstr((list(x, n, &L, err, sizeof err), err), "overlap"));
     memcpy(x, A, sizeof A); x[16] = '-';                        CHECK(recog(x, n) == 0);
     memcpy(x, A, sizeof A); x[ZAT + 4] = 0x79;                  CHECK(recog(x, n) == 0 && strstr((list(x, n, &L, err, sizeof err), err), "zlib head"));
     memcpy(x, A, sizeof A); w32(x + 40, (uint32_t)(ZN - 9) | 0xC0000000u);   /* (the stream cut 9 bytes short: it lists, it does not decode) */
