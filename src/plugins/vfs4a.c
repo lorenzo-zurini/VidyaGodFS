@@ -300,6 +300,8 @@ static int vfi_inline(vindex *x, const vg_reader *c, char *err, size_t errlen)
     int r = vfi_files(x, 0, x->n, &cap);
     if (r < 0) { sr_seterr(err, errlen, "vfs4a: out of memory"); return VG_ERR; }
     if (r > 0) { sr_seterr(err, errlen, "vfs4a: the archive's own file table does not read"); return VG_ERR; }
+    for (size_t i = 0; i < x->ne; ++i)   /* (every file's bytes before the table: the head's word says where they end) */
+        if (x->e[i].cs && (x->e[i].off > at || x->e[i].cs > at - x->e[i].off)) { sr_seterr(err, errlen, "vfs4a: a file of the archive's own table runs into the table"); return VG_ERR; }
     x->nomatch = 0;
     return VG_OK;
 no:
