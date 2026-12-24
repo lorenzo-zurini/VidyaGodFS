@@ -106,7 +106,7 @@ int main(int argc, char **argv)
             vg_reader c = ptest_reader(&m1, a, n), s = ptest_reader(&m2, m, mn);
             size_t cnt = 0;
             int ok;
-            if (eq) ok = vg_plugin_ubistream.recognise(&c) && vg_plugin_ubistream.list_sides(&c, &s, on_member, &L, err, sizeof err) == VG_OK;
+            if (eq) ok = vg_plugin_ubistream.list_sides(&c, &s, on_member, &L, err, sizeof err) == VG_OK;
             else ok = vg_plugin_ubilayers.recognise(&c) && vg_plugin_ubilayers.list(&c, on_member, &L, err, sizeof err) == VG_OK;
             memset(&L, 0, sizeof L);
             (void)cnt;
@@ -120,7 +120,10 @@ int main(int argc, char **argv)
     mkmap(H1, 6, H2, 4);
     {
         ptest_mem m; vg_reader c = ptest_reader(&m, S, SN);
-        CHECK(vg_plugin_ubistream.recognise(&c) == 1 && vg_plugin_ubistream.nsides == 1 && vg_plugin_ubistream.list == NULL);
+        CHECK(vg_plugin_ubistream.recognise(&c) == 0 && vg_plugin_ubistream.nsides == 1 && vg_plugin_ubistream.list == NULL);   /* (offered by name only) */
+        static unsigned char z4[4], o8[8] = { 'R', 'I', 'F', 'F', 0, 0, 0, 0 };
+        ptest_mem m4, m8; vg_reader c4 = ptest_reader(&m4, z4, 4), c8 = ptest_reader(&m8, o8, 8);
+        CHECK(vg_plugin_ubistream.recognise(&c4) == 0 && vg_plugin_ubistream.recognise(&c8) == 0);
     }
     CHECK(slist(S, SN, MAP, MAPN, &L, err) == VG_OK && L.n == 4);
     const mem *x;

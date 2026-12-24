@@ -18,6 +18,10 @@
  * MEMBERS (UBISTREAM): every distinct sound, "<offset, 8 hexadecimal digits>.<kind>": "pcm" for stream type 1, "adp"
  * for 2 (Ubi ADPCM), "ima" for 4 (IMA ADPCM), "snd" otherwise (the game's own names for its sound files: MENU.adp,
  * *.ima). The pads stay in the file. Bounds: as UBIMAP's for the map; 2^22 sounds.
+ * RECOGNISED: never by its bytes alone (recognise is always 0, as DUNIA's, GTAIMG1's and GOWPAK's): raw sounds carry no
+ * mark, so any file of a 4-byte-padded size could be one, and saying yes there made plugprobe report almost every file
+ * as "needs-sides:UBISTREAM" and skip the plugin that does take it (arc-last1, 12-24). The plugin is offered by name, with
+ * its map, on the .SS0 and .LS0 files the converter's side rule pairs with a map; list then decides from the map alone.
  *
  * UBILAYERS 1: a file of LAYERED STREAMS (STREAM.SS0: the ambient streams of several layers that the maps' type-13
  * headers name by offset): streams back to back, each a head (2, the layer count, the stream's size from its start,
@@ -184,11 +188,7 @@ done:
     return rc;
 }
 
-static int ubistream_recognise(const vg_reader *c)
-{
-    /* raw sounds have no mark of their own: a stream file is any file of 4-byte-padded size; the map decides */
-    return c->size >= 4 && c->size % 4 == 0;
-}
+static int ubistream_recognise(const vg_reader *c) { (void)c; return 0; }   /* (never by its bytes alone: see the top) */
 
 static int ubistream_list(const vg_reader *c, const vg_reader *sides, vg_member_fn fn, void *user, char *err, size_t errlen)
 {
