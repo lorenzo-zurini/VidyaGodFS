@@ -158,7 +158,7 @@ static void v2_checks(void)
     CHECK((x = find(&L, "00001800.lyr")) && x->at == 6144 && x->size == 5000);
     CHECK(slist(Z, 2048, M2, M2N, &L, err) == VG_OK && L.n == 1 && find(&L, "00000000.ima"));   /* (Other.SS2) */
     CHECK(slist(Z, 12287, M2, M2N, &L, err) == VG_ERR && strstr(err, "2,048"));
-    CHECK(slist(Z, 14336, M2, M2N, &L, err) == VG_ERR && strstr(err, "no stream file"));
+    CHECK(slist(Z, 14336, M2, M2N, &L, err) == VG_ERR && strstr(err, "no stream file the map names has sounds that fill this file"));
     {
         h16 g[8]; memcpy(g, HA, sizeof g); g[1].at = 6144; g[2].at = 8192;   /* (a gap of a whole 2,048) */
         mk16(g, 8); CHECK(slist(Z, 14336, M2, M2N, &L, err) == VG_ERR && strstr(err, "no stream file"));
@@ -257,7 +257,7 @@ static void dat_checks(void)
     CHECK(dlist(Z, 4096, &L, err) == VG_OK && L.n == 2);                                  /* language 1 */
     CHECK((x = find(&L, "00000000.ima")) && x->size == 2000 && (x = find(&L, "00000800.ima")) && x->at == 2048 && x->size == 1000);
     CHECK(dlist(Z, 2048, &L, err) == VG_OK && L.n == 1 && (x = find(&L, "00000000.adp")) && x->size == 1000);   /* Music.SS2 */
-    CHECK(dlist(Z, 8192, &L, err) == VG_ERR && strstr(err, "no stream file"));
+    CHECK(dlist(Z, 8192, &L, err) == VG_ERR && strstr(err, "no stream file the banks name has sounds that fill this file"));
     CHECK(dlist(Z, 6145, &L, err) == VG_ERR && strstr(err, "2,048"));
     mkdat(1);   /* (both languages fill 6,144 bytes, with other ranges and as many pad bytes) */
     CHECK(dlist(Z, 6144, &L, err) == VG_ERR && strstr(err, "both fill"));

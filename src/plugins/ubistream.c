@@ -423,7 +423,7 @@ static long pick2(const vg_reader *c, ext2v *E, const char *who, ext2 **out, cha
     }
     if (pick == SIZE_MAX) {
         if (fills) seterr(err, errlen, who, "the sounds that fill this file of %llu bytes leave pads that are not zeros", (unsigned long long)c->size);
-        else seterr(err, errlen, who, "no stream file the index names has sounds that fill this file of %llu bytes", (unsigned long long)c->size);
+        else seterr(err, errlen, who, "no stream file the %s has sounds that fill this file of %llu bytes", strcmp(who, "ubistream") ? "banks name" : "map names", (unsigned long long)c->size);
         return -1;
     }
     if (tie) { seterr(err, errlen, who, "the sounds of \"%s\" (%u) and of \"%s\" both fill this file, with as many pad bytes", E->v[pick].name, E->v[pick].k, tiename); return -1; }
