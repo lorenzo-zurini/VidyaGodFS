@@ -1,8 +1,11 @@
-/* test_vfs4a.c - the VFS4A plugin, versions 1 and 2 (src/plugins/vfs4a.c; version 2: QuickLZ chunks by the LZ model): 4A Games .vfs archives with their index as side input 1.
+/* test_vfs4a.c - the VFS4A plugin, versions 1, 2 and 3 (src/plugins/vfs4a.c; version 2: QuickLZ chunks by the LZ model; version 3: Metro 2033's update packages, content.upkN, with their own file table): 4A Games .vfs archives with their index as side input 1.
  * Synthetic archives of both kinds: Last Light Redux (.vfx; stored files, LZ4 blocks made by lz4 r117's stream, blocks
  * made by another LZ4 compressor kept as ops, duplicates, an empty file) and Metro 2033 (.vfi; QuickLZ level 3 chunks
  * whose matches reach into earlier chunks, stored chunks); damaged archives and indexes; then real ones given on the
- * command line as pairs: archive index. */
+ * command line as pairs: archive index (`--version N` before them: that plugin version, 1 by default). case_upk (version 3):
+ * an update package beside a .vfi that names no archive of its size: versions 1 and 2 refuse it, version 3 lists and
+ * decodes it with version 2's record layout (version 2's encoder closes it); a .vfs gives version 2's very record;
+ * damaged packages (the trailer's GUID, the head's word, sub-chunk 2, the table cut) refused. VFS4A_V3_ONLY runs it alone. */
 #include "lz4x.h"
 
 #include "ppc.h"
@@ -342,6 +345,138 @@ static void case_2033(void)
     free_built(&B);
 }
 
+/* an update package (content.upkN): the files' data, then its own sub-chunk 1, sub-chunk 2 and the trailer */
+static void make_upk(ptest_buf *o, const vfile *f, int nf)
+{
+    built B = { { 0 }, { 0 } };
+    uint32_t off[16], cs[16];
+    arc_body(&B, f, nf, off, cs, 0);
+    size_t data_end = B.arc.n - 24;
+    p32(B.arc.p + 4, (uint32_t)(data_end - 8));
+    ptest_buf files = { 0 };
+    for (int i = 0; i < nf; ++i) {
+        char nm[256];
+        snprintf(nm, sizeof nm, "content\\%s", f[i].name);
+        uint32_t h = f[i].mode == M_EMPTY ? 0 : 0x85EBCA6Bu * (uint32_t)(i + 3);
+        w32(&files, h); w32(&files, f[i].mode == M_EMPTY ? (uint32_t)data_end : off[i]); w32(&files, (uint32_t)f[i].n); w32(&files, cs[i]);
+        size_t L = strlen(nm);
+        w32(&files, (uint32_t)L + 1);
+        for (size_t k = 0; k < L; ++k) w8(&files, (unsigned char)nm[k] ^ (h & 0xFF));
+        w8(&files, 0);
+    }
+    wbytes(o, B.arc.p, data_end);
+    w32(o, 1); w32(o, (uint32_t)files.n); wbytes(o, files.p, files.n);
+    w32(o, 2); w32(o, 4); w32(o, 0);
+    w32(o, 3); w32(o, 16); wbytes(o, GUID, 16);
+    free(files.p); free(B.arc.p);
+}
+
+static void case_upk(void)
+{
+    const vg_plugin *P1 = vg_plugin_find("VFS4A", 1), *P2 = vg_plugin_find("VFS4A", 2), *P3 = vg_plugin_find("VFS4A", 3);
+    CHECK(P1 && P2 && P3 && P3->nsides == 1);
+    if (!P1 || !P2 || !P3) return;
+    vfile f[] = {
+        { "scripts.bin", TEXT, TEXT_N, M_QLZ },
+        { "maps\\l01\\level.bin", RAND, RAND_N, M_STORED },
+        { "maps\\l01\\nav_map.pc", TEXT, 0, M_EMPTY },
+        { "textures\\mixed.512", MIXED, MIXED_N, M_QLZS },
+    };
+    vfile g[] = { { "other.bin", TEXT, 9000, M_QLZ } };
+    built S = make_vfi(g, 1);              /* the folder's index: its archives are videos.vfs0 and content.vfs0, not this */
+    ptest_buf u = { 0 };
+    make_upk(&u, f, 4);
+    use_side(&S);
+    char err[256] = "";
+    listing l;
+    /* versions 1 and 2: no archive of the index has its size */
+    P = P1;
+    CHECK(do_list(u.p, u.n, &l, err) == VG_ERR && strstr(err, "no archive of the index has this container's size"));
+    free_listing(&l);
+    P = P2;
+    CHECK(do_list(u.p, u.n, &l, err) == VG_ERR && strstr(err, "no archive of the index has this container's size"));
+    free_listing(&l);
+    /* version 3: its own table */
+    P = P3;
+    int ok = do_list(u.p, u.n, &l, err) == VG_OK;
+    size_t nfiles = 0;
+    for (size_t k = 0; k < l.n; ++k) nfiles += l.m[k].kind == VG_FILE;
+    CHECK(ok && nfiles == 4 && l.n == 8 && l.order_ok && l.parents_ok);   /* (and its four folders) */
+    if (!ok) fprintf(stderr, "  upk: list: %s\n", err);
+    else if (nfiles != 4 || !l.order_ok || !l.parents_ok) { fprintf(stderr, "  upk: %zu members, order %d, parents %d\n", l.n, l.order_ok, l.parents_ok); for (size_t k = 0; k < l.n; ++k) fprintf(stderr, "    %s\n", l.m[k].path); }
+    ptest_buf c, r;
+    char stats[256] = "";
+    CHECK(round_trip("upk v3", u.p, u.n, &c, &r, 60, stats));
+    check_member(&l, &c, "content/scripts.bin", TEXT, TEXT_N);
+    check_member(&l, &c, "content/maps/l01/level.bin", RAND, RAND_N);
+    check_member(&l, &c, "content/textures/mixed.512", MIXED, MIXED_N);
+    const lmember *e = find_member(&l, "content/maps/l01/nav_map.pc");
+    CHECK(e && e->size == 0);
+    CHECK(c.n == TEXT_N + RAND_N + MIXED_N);
+    CHECK(strstr(stats, "1 stored") != NULL);
+    free_listing(&l);
+    /* the record is version 2's layout: version 2's encoder makes the package again from it */
+    P = P2;
+    {
+        ptest_mem cm, rm;
+        vg_reader cr = ptest_reader(&cm, c.p, c.n), rr = ptest_reader(&rm, r.p, r.n);
+        void *en = do_open(&cr, &rr, err);
+        unsigned char *o = malloc(u.n);
+        CHECK(en && do_size(&cr, &rr, err) == u.n && enc_range(en, 0, o, u.n) == VG_OK && memcmp(o, u.p, u.n) == 0);
+        if (en) P->encoder_close(en);
+        free(o);
+    }
+    free(c.p); free(r.p);
+    /* a .vfs of the index: version 3's record is version 2's, byte for byte */
+    {
+        use_side(&S);
+        ptest_buf c2, r2, c3, r3;
+        P = P2;
+        CHECK(do_decode(S.arc.p, S.arc.n, &c2, &r2, err) == VG_OK);
+        P = P3;
+        CHECK(do_decode(S.arc.p, S.arc.n, &c3, &r3, err) == VG_OK);
+        CHECK(r2.n == r3.n && memcmp(r2.p, r3.p, r2.n) == 0 && c2.n == c3.n && memcmp(c2.p, c3.p, c2.n) == 0);
+        free(c2.p); free(r2.p); free(c3.p); free(r3.p);
+    }
+    /* damaged packages: refused, never a made-up table */
+    P = P3;
+    {
+        unsigned char *a = malloc(u.n);
+        memcpy(a, u.p, u.n);
+        a[u.n - 1] ^= 1;                                   /* the trailer's GUID is not the index's */
+        CHECK(do_list(a, u.n, &l, err) == VG_ERR && strstr(err, "GUID"));
+        free_listing(&l);
+        memcpy(a, u.p, u.n);
+        p32(a + 4, g32(a + 4) + 1);                        /* the head's word misses sub-chunk 1 */
+        CHECK(do_list(a, u.n, &l, err) == VG_ERR && strstr(err, "no archive of the index has this container's size"));
+        free_listing(&l);
+        memcpy(a, u.p, u.n);
+        p32(a + u.n - 36 + 8, 7);                          /* sub-chunk 2's zero word */
+        CHECK(do_list(a, u.n, &l, err) == VG_ERR && strstr(err, "no archive of the index has this container's size"));
+        free_listing(&l);
+        memcpy(a, u.p, u.n);
+        p32(a + u.n - 36, 5);                              /* sub-chunk 2's id */
+        CHECK(do_list(a, u.n, &l, err) == VG_ERR);
+        free_listing(&l);
+        memcpy(a, u.p, u.n);
+        size_t t1 = 8 + g32(a + 4);                        /* sub-chunk 1 a byte longer than the tail leaves it */
+        p32(a + t1 + 4, g32(a + t1 + 4) + 1);
+        CHECK(do_list(a, u.n, &l, err) == VG_ERR);
+        free_listing(&l);
+        memcpy(a, u.p, u.n);
+        p32(a + t1 + 8 + 16, 0x7FFFFFFF);                  /* the first name's length past the table */
+        CHECK(do_list(a, u.n, &l, err) == VG_ERR && strstr(err, "own file table"));
+        free_listing(&l);
+        free(a);
+    }
+    use_side(&S);
+    fuzz_archive("upk v3", u.p, u.n, 150);
+    fuzz_record("upk v3", u.p, u.n, 150);
+    P = P1;
+    free(u.p);
+    free_built(&S);
+}
+
 int main(int argc, char **argv)
 {
     P = vg_plugin_find("VFS4A", 1);
@@ -349,11 +484,24 @@ int main(int argc, char **argv)
     if (!P) return PTEST_DONE();
     CHECK(P->nsides == 1 && P->decode_sides && P->encoder_open_sides && !P->decode);
     make_sources();
-    fprintf(stderr, "Last Light Redux (.vfx, LZ4)\n");
-    case_redux();
-    fprintf(stderr, "Metro 2033 (.vfi, QuickLZ)\n");
-    case_2033();
-    for (int i = 1; i + 1 < argc; i += 2) real_file(argv[i], argv[i + 1]);
+    if (!getenv("VFS4A_V3_ONLY")) {
+        fprintf(stderr, "Last Light Redux (.vfx, LZ4)\n");
+        case_redux();
+        fprintf(stderr, "Metro 2033 (.vfi, QuickLZ)\n");
+        case_2033();
+    }
+    fprintf(stderr, "Metro 2033 update packages (version 3)\n");
+    case_upk();
+    for (int i = 1; i + 1 < argc; i += 2) {
+        if (strcmp(argv[i], "--version") == 0) {   /* the real files after it: that plugin version */
+            P = vg_plugin_find("VFS4A", (uint32_t)atoi(argv[i + 1]));
+            CHECK(P != NULL);
+            if (!P) break;
+            fprintf(stderr, "real files with VFS4A %u\n", P->version);
+            continue;
+        }
+        real_file(argv[i], argv[i + 1]);
+    }
     free(TEXT); free(MIXED); free(RAND);
     return PTEST_DONE();
 }

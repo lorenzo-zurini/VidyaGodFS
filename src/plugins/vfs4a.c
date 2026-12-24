@@ -1,4 +1,4 @@
-/* vfs4a.c - the VFS4A format plugin, versions 1 and 2 (vgplugin.h): the .vfs0/.vfs1 archives of 4A Games' engine (Metro 2033
+/* vfs4a.c - the VFS4A format plugin, versions 1, 2 and 3 (vgplugin.h): the .vfs0/.vfs1 archives of 4A Games' engine (Metro 2033
  * of 2010, Metro: Last Light Redux of 2014), whose directory is a separate index file, the plugin's SIDE INPUT 1: the
  * folder's content.vfx (Last Light Redux) or content.vfi (Metro 2033). Segments, record and listing: segrec.h.
  *
@@ -39,6 +39,20 @@
  * and the 128 KiB of the file before them its matches reach, does not guess, a tenth of the ops), its arg the number of
  * the file's chunks before it whose decoded bytes are that history (the encoder fetches them). Version 1 is unchanged.
  *
+ * VERSION 3 (arc-migfix2, 12-24) also reads Metro 2033's UPDATE PACKAGES, content.upk0 to content.upk3 (the 2021 Steam
+ * build), which carry their own file table: the 8-byte head (a zero word, then the bytes of file data after the head),
+ * the files' data, then the index's sub-chunk 1 for this archive alone (its files, as in the .vfi), sub-chunk 2 (a zero
+ * word) and the trailer (3, 16, the GUID). Their archive is in no .vfi (content.vfi names the eleven .vfs0/.vfs1
+ * archives only), but the GUID at their end is the folder's index's: so when no archive of a .vfi side input has the
+ * container's size, version 3 reads the container's own table instead, and only when the head's word, sub-chunks 1 and 2
+ * and the trailer tile the container's end exactly and the trailer carries the side index's GUID. Everything else, the
+ * record included, is version 2's: version 3 writes version 2's record layout (VFS4A/2, magic VGVFS4A2; the table is in
+ * the record's gaps as RAW bytes, like the trailer), so version 2's encoder closes it. Versions 1 and 2 are unchanged.
+ *
+ * Seeking: a stored file is read in place; a compressed 2033 file is a stream of QuickLZ chunks whose matches reach into
+ * the file's earlier chunks (a QLZM chunk fetches the chunks it names), a Redux file a linked stream of LZ4 blocks run
+ * again from the file's first block: the restart points are the files' starts.
+ *
  * Bounds: an index of at most 256 MiB, a compressed file of at most 1 GiB decoded, an L117 block of at most 4 MiB
  * decoded (a larger one is LZ4T).
  */
@@ -71,6 +85,7 @@ typedef struct ventry { uint64_t off, us, cs; uint32_t name_at, name_n; uint32_t
 
 typedef struct vindex {
     int kind;
+    int nomatch;            /* .vfi: it was read whole and no archive of it has the container's size */
     unsigned char *d;
     size_t n;
     unsigned char guid[16];
@@ -193,6 +208,22 @@ bad:
     return VG_ERR;
 }
 
+/* a .vfi archive's sub-chunk 1 at d[at, at + n): its files pushed; 0, 1 when it does not read, -1 out of memory */
+static int vfi_files(vindex *x, size_t at, size_t n, size_t *cap)
+{
+    const unsigned char *d = x->d;
+    size_t r = at, fend = at + n;
+    while (r < fend) {
+        if (fend - r < 20) return 1;
+        uint32_t h = rd32(d + r), L = rd32(d + r + 16);
+        if (L == 0 || L > fend - r - 20 || d[r + 20 + L - 1] != 0) return 1;
+        ventry v = { rd32(d + r + 4), rd32(d + r + 8), rd32(d + r + 12), (uint32_t)(r + 20), L - 1, 0, (uint8_t)h, 0 };
+        if (push_e(x, cap, v)) return -1;
+        r += 20 + L;
+    }
+    return 0;
+}
+
 static int parse_vfi(vindex *x, uint64_t csize, char *err, size_t errlen)
 {
     const unsigned char *d = x->d;
@@ -231,28 +262,53 @@ static int parse_vfi(vindex *x, uint64_t csize, char *err, size_t errlen)
         if (psize == csize) {
             if (found) { sr_seterr(err, errlen, "vfs4a: two archives of the index have this container's size"); return VG_ERR; }
             found = 1;
-            size_t r = files_at, fend = files_at + files_n;
-            while (r < fend) {
-                if (fend - r < 20) goto bad;
-                uint32_t h = rd32(d + r), L = rd32(d + r + 16);
-                if (L == 0 || L > fend - r - 20 || d[r + 20 + L - 1] != 0) goto bad;
-                ventry v = { rd32(d + r + 4), rd32(d + r + 8), rd32(d + r + 12), (uint32_t)(r + 20), L - 1, 0, (uint8_t)h, 0 };
-                if (push_e(x, &cap, v)) { sr_seterr(err, errlen, "vfs4a: out of memory"); return VG_ERR; }
-                r += 20 + L;
-            }
+            int r = vfi_files(x, files_at, files_n, &cap);
+            if (r < 0) { sr_seterr(err, errlen, "vfs4a: out of memory"); return VG_ERR; }
+            if (r > 0) goto bad;
         }
         p = end;
     }
     if (!guid) goto bad;
-    if (!found) { sr_seterr(err, errlen, "vfs4a: no archive of the index has this container's size"); return VG_ERR; }
+    if (!found) { x->nomatch = 1; sr_seterr(err, errlen, "vfs4a: no archive of the index has this container's size"); return VG_ERR; }
     return VG_OK;
 bad:
     sr_seterr(err, errlen, "vfs4a: the .vfi does not read at its byte %zu", p);
     return VG_ERR;
 }
 
+/* version 3: an update package's own file table (content.upkN). The head's second word is the bytes of file data after
+ * the head; sub-chunk 1 (the files) follows them, then sub-chunk 2 (a zero word), then the 24-byte trailer, to the
+ * container's last byte. The table replaces the side index's bytes in x (its GUID stays: vopen checks the trailer's). */
+static int vfi_inline(vindex *x, const vg_reader *c, char *err, size_t errlen)
+{
+    unsigned char h[8], t[12];
+    if (c->size < 8 + 8 + 12 + 24 || sr_rd(c, 0, h, 8) != VG_OK || rd32(h) != 0) goto no;
+    uint64_t at = 8 + (uint64_t)rd32(h + 4);
+    if (at > c->size - (8 + 12 + 24) || sr_rd(c, at, h, 8) != VG_OK || rd32(h) != 1) goto no;
+    uint64_t ss = rd32(h + 4);
+    if (ss > IDX_MAX || at + 8 + ss != c->size - 36 || sr_rd(c, c->size - 36, t, 12) != VG_OK || rd32(t) != 2 || rd32(t + 4) != 4 || rd32(t + 8) != 0) goto no;
+    unsigned char *d = malloc(ss ? (size_t)ss : 1);
+    if (!d) { sr_seterr(err, errlen, "vfs4a: out of memory"); return VG_ERR; }
+    if (sr_rd(c, at + 8, d, (size_t)ss) != VG_OK) { free(d); sr_seterr(err, errlen, "vfs4a: the archive does not read"); return VG_ERR; }
+    free(x->d);
+    x->d = d;
+    x->n = (size_t)ss;
+    free(x->e);
+    x->e = NULL;
+    x->ne = 0;
+    size_t cap = 0;
+    int r = vfi_files(x, 0, x->n, &cap);
+    if (r < 0) { sr_seterr(err, errlen, "vfs4a: out of memory"); return VG_ERR; }
+    if (r > 0) { sr_seterr(err, errlen, "vfs4a: the archive's own file table does not read"); return VG_ERR; }
+    x->nomatch = 0;
+    return VG_OK;
+no:
+    sr_seterr(err, errlen, "vfs4a: no archive of the index has this container's size");
+    return VG_ERR;
+}
+
 /* reads the index, finds the container's archive among its archives and checks the container's head and trailer */
-static int vopen(vindex *x, const vg_reader *c, const vg_reader *side, char *err, size_t errlen)
+static int vopen(vindex *x, const vg_reader *c, const vg_reader *side, int inl, char *err, size_t errlen)
 {
     memset(x, 0, sizeof *x);
     if (side->size < 8 || side->size > IDX_MAX) { sr_seterr(err, errlen, "vfs4a: the side input is not an index this plugin reads"); return VG_ERR; }
@@ -262,6 +318,7 @@ static int vopen(vindex *x, const vg_reader *c, const vg_reader *side, char *err
     if (sr_rd(side, 0, x->d, x->n) != VG_OK) { sr_seterr(err, errlen, "vfs4a: the index does not read"); vfree(x); return VG_ERR; }
     x->kind = rd32(x->d) == 0xFFFFFFFFu ? IX_VFI : IX_VFX;
     int rc = x->kind == IX_VFI ? parse_vfi(x, c->size, err, errlen) : parse_vfx(x, c->size, err, errlen);
+    if (rc != VG_OK && inl && x->nomatch) rc = vfi_inline(x, c, err, errlen);   /* (version 3: an update package) */
     if (rc != VG_OK) { vfree(x); return VG_ERR; }
     unsigned char t[24];
     if (c->size < 32 || sr_rd(c, c->size - 24, t, 24) != VG_OK || rd32(t) != 3 || rd32(t + 4) != 16 || memcmp(t + 8, x->guid, 16) != 0) {
@@ -525,11 +582,11 @@ static long entry_path(const vindex *x, const ventry *v, unsigned char *buf)
     return (long)o;
 }
 
-static int vfs_list(const vg_reader *c, const vg_reader *sides, vg_member_fn fn, void *user, char *err, size_t errlen)
+static int vfs_list_v(const vg_reader *c, int inl, const vg_reader *sides, vg_member_fn fn, void *user, char *err, size_t errlen)
 {
     vindex x;
     vlayout L;
-    if (vopen(&x, c, &sides[0], err, errlen) != VG_OK) return VG_ERR;
+    if (vopen(&x, c, &sides[0], inl, err, errlen) != VG_OK) return VG_ERR;
     if (vlayout_make(&x, c->size, &L, err, errlen) != VG_OK) { vfree(&x); return VG_ERR; }
     int rc = VG_ERR;
     sr_list *l = sr_list_new();
@@ -550,6 +607,9 @@ done:
     vfree(&x);
     return rc;
 }
+
+static int vfs_list(const vg_reader *c, const vg_reader *sides, vg_member_fn fn, void *user, char *err, size_t errlen) { return vfs_list_v(c, 0, sides, fn, user, err, errlen); }
+static int vfs3_list(const vg_reader *c, const vg_reader *sides, vg_member_fn fn, void *user, char *err, size_t errlen) { return vfs_list_v(c, 1, sides, fn, user, err, errlen); }
 
 /* ---- decode --------------------------------------------------------------------------------------------------------- */
 
@@ -675,11 +735,11 @@ static int decode_qlz(sr_build *b, int v2, const unsigned char *src, const vpiec
     return VG_OK;
 }
 
-static int vfs_decode_v(const vg_reader *c, int v2, const vg_reader *sides, vg_writer *content, vg_writer *record, char *err, size_t errlen)
+static int vfs_decode_v(const vg_reader *c, int v2, int inl, const vg_reader *sides, vg_writer *content, vg_writer *record, char *err, size_t errlen)
 {
     vindex x;
     vlayout L;
-    if (vopen(&x, c, &sides[0], err, errlen) != VG_OK) return VG_ERR;
+    if (vopen(&x, c, &sides[0], inl, err, errlen) != VG_OK) return VG_ERR;
     if (vlayout_make(&x, c->size, &L, err, errlen) != VG_OK) { vfree(&x); return VG_ERR; }
     unsigned char head = (unsigned char)x.kind;
     int qlz = x.kind == IX_VFI;
@@ -747,8 +807,9 @@ static int vfs_recognise(const vg_reader *c)
     return rd32(h) == 0 && rd32(t) == 3 && rd32(t + 4) == 16;
 }
 
-static int vfs_decode(const vg_reader *c, const vg_reader *sides, vg_writer *content, vg_writer *record, char *err, size_t errlen) { return vfs_decode_v(c, 0, sides, content, record, err, errlen); }
-static int vfs2_decode(const vg_reader *c, const vg_reader *sides, vg_writer *content, vg_writer *record, char *err, size_t errlen) { return vfs_decode_v(c, 1, sides, content, record, err, errlen); }
+static int vfs_decode(const vg_reader *c, const vg_reader *sides, vg_writer *content, vg_writer *record, char *err, size_t errlen) { return vfs_decode_v(c, 0, 0, sides, content, record, err, errlen); }
+static int vfs2_decode(const vg_reader *c, const vg_reader *sides, vg_writer *content, vg_writer *record, char *err, size_t errlen) { return vfs_decode_v(c, 1, 0, sides, content, record, err, errlen); }
+static int vfs3_decode(const vg_reader *c, const vg_reader *sides, vg_writer *content, vg_writer *record, char *err, size_t errlen) { return vfs_decode_v(c, 1, 1, sides, content, record, err, errlen); }
 static uint64_t vfs2_encoded_size(const vg_reader *content, const vg_reader *record, const vg_reader *sides, char *err, size_t errlen)
 {
     (void)sides;
@@ -787,4 +848,11 @@ const vg_plugin vg_plugin_vfs4a2 = {
     "4A Games .vfs archive (Metro 2033, Metro: Last Light Redux; side 1: the folder's content.vfx or content.vfi): LZ4 blocks made again by lz4 r117, QuickLZ chunks by the LZ model, else as ops",
     vfs_recognise, NULL, NULL, NULL, NULL, vfs_encode, vfs_encoder_close,
     1, vfs_list, vfs2_decode, vfs2_encoded_size, vfs2_encoder_open
+};
+
+const vg_plugin vg_plugin_vfs4a3 = {
+    VG_PLUGIN_ABI, "VFS4A", 3,
+    "4A Games .vfs archive (Metro 2033, Metro: Last Light Redux; side 1: the folder's content.vfx or content.vfi), and Metro 2033's update packages (content.upkN: their own file table, the side index's GUID): as version 2 (its record layout)",
+    vfs_recognise, NULL, NULL, NULL, NULL, vfs_encode, vfs_encoder_close,
+    1, vfs3_list, vfs3_decode, vfs2_encoded_size, vfs2_encoder_open
 };

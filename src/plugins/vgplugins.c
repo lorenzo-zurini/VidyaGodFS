@@ -513,6 +513,9 @@ extern const vg_plugin vg_plugin_stuffit;
 extern const vg_plugin vg_plugin_iscab3;
 extern const vg_plugin vg_plugin_rar7;
 /* (end arc-migfix) */
+/* arc-migfix2 */
+extern const vg_plugin vg_plugin_vfs4a3;
+/* (end arc-migfix2) */
 /* (end archives-1221) */
 const vg_plugin *const vg_plugins[] = {
     &vg_plugin_acbao,
@@ -857,6 +860,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_uwstr,
     &vg_plugin_vfs4a,
     &vg_plugin_vfs4a2,
+    &vg_plugin_vfs4a3,                  /* arc-migfix2 */
     &vg_plugin_vgdelta,
     &vg_plugin_vise,
     &vg_plugin_wad,
