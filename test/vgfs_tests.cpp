@@ -18158,4 +18158,14 @@ TEST(arc_src2_plugins_through_the_host) {
         const plugins::Member *A = NxFind(Ms, "SNDS/JNGL");
         CHECK(A && A->size == 12 && A->extents[0].at == 144);
     }
+    {   // ---- DMVL 1: two files (10 and 5 bytes) after a 42-byte table
+        std::vector<uint8_t> F(42 + 15, 0);
+        std::memcpy(&F[0], "DMVL", 4); L32(F, 4, 2);
+        std::memcpy(&F[8], "A.MVE", 5); L32(F, 8 + 13, 10); std::memcpy(&F[25], "B.MVE", 5); L32(F, 25 + 13, 5);
+        for (size_t I = 42; I < F.size(); ++I) F[I] = uint8_t(I);
+        std::vector<plugins::Member> Ms;
+        CHECK(Src2List("DMVL", 1, F, Ms) && Ms.size() == 2);
+        const plugins::Member *A = NxFind(Ms, "A.MVE"), *B = NxFind(Ms, "B.MVE");
+        CHECK(A && A->size == 10 && A->extents[0].at == 42 && B && B->size == 5 && B->extents[0].at == 52);
+    }
 }
