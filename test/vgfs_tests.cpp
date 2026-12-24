@@ -18096,3 +18096,97 @@ TEST(arc_src1_sevenzip5_through_the_host) {
         CHECK(!plugins::List(*P4, Src, Ms, E4) && E4.find("7zAES") == std::string::npos);
     }
 }
+
+// arc-src1: ISSE, ISFILE and PECAB 2 through the host (all listed). An NE stub with two files under obfuscated paths
+// (ISSE: the members are the stub and the files by the last part of their paths); a PE whose "FILE" resources are a
+// length word and a file each (ISFILE: the files by name and stub.exe); a PE whose "CABFILE" resource "GAME.CAB" is
+// exactly a cabinet (PECAB 2 lists it, PECAB 1 does not take the program).
+namespace {
+// a PE (AiPe) whose .text holds a resource tree: one named type `Type`, names with one language each, data as given
+std::vector<uint8_t> SrcPeRes(const std::string &Type, const std::vector<std::pair<std::string, std::vector<uint8_t>>> &Rs) {
+    std::vector<uint8_t> R;
+    auto U16 = [&](uint32_t V) { R.push_back(uint8_t(V)); R.push_back(uint8_t(V >> 8)); };
+    auto Put32 = [&](size_t At, uint32_t V) { for (int I = 0; I < 4; ++I) R[At + size_t(I)] = uint8_t(V >> (8 * I)); };
+    auto Dir = [&](unsigned Named, unsigned Ids) { const size_t At = R.size(); R.resize(At + 16, 0); R[At + 12] = uint8_t(Named); R[At + 14] = uint8_t(Ids); const size_t E = R.size(); R.resize(E + 8 * size_t(Named + Ids), 0); return E; };
+    const size_t E0 = Dir(1, 0);
+    Put32(E0 + 4, 0x80000000u | uint32_t(R.size()));
+    const size_t E1 = Dir(unsigned(Rs.size()), 0);
+    std::vector<size_t> De;
+    for (size_t K = 0; K < Rs.size(); ++K) {
+        Put32(E1 + 8 * K + 4, 0x80000000u | uint32_t(R.size()));
+        const size_t E2 = Dir(0, 1);
+        Put32(E2, 1033);
+        De.push_back(E2);
+    }
+    std::vector<size_t> Data;
+    for (size_t K = 0; K < Rs.size(); ++K) { Put32(De[K] + 4, uint32_t(R.size())); Data.push_back(R.size()); R.resize(R.size() + 16, 0); }
+    auto Name = [&](size_t Fix, const std::string &S) { Put32(Fix, 0x80000000u | uint32_t(R.size())); U16(uint32_t(S.size())); for (char C : S) U16(uint8_t(C)); };
+    Name(E0, Type);
+    for (size_t K = 0; K < Rs.size(); ++K) Name(E1 + 8 * K, Rs[K].first);
+    const uint32_t DirN = uint32_t(R.size());
+    for (size_t K = 0; K < Rs.size(); ++K) {
+        while (R.size() % 4) R.push_back(0);
+        Put32(Data[K], 0x1000u + uint32_t(R.size())); Put32(Data[K] + 4, uint32_t(Rs[K].second.size()));
+        R.insert(R.end(), Rs[K].second.begin(), Rs[K].second.end());
+    }
+    std::vector<uint8_t> F = AiPe(R.size());
+    std::memcpy(F.data() + 0x400, R.data(), R.size());
+    for (int I = 0; I < 4; ++I) { F[200 + size_t(I)] = uint8_t(0x1000u >> (8 * I)); F[204 + size_t(I)] = uint8_t(DirN >> (8 * I)); }
+    return F;
+}
+bool SrcListed(const char *Name, uint32_t V, const std::vector<uint8_t> &F, std::vector<plugins::Member> &Ms) {
+    const vg_plugin *P = plugins::Find(Name, V);
+    CHECK(P != nullptr);
+    if (!P) return false;
+    MemByteSource Src(F);
+    std::string Err;
+    Ms.clear();
+    const bool Ok = plugins::List(*P, Src, Ms, Err);
+    if (!Ok) std::cerr << "  " << Name << " " << V << ": " << Err << "\n";
+    return Ok;
+}
+} // namespace
+
+TEST(arc_src1_isse_isfile_pecab2_through_the_host) {
+    const auto A = AcText(4000, 61), Bv = AcText(900, 62);
+    std::vector<plugins::Member> Ms;
+    {   // ---- ISSE: an NE stub (one segment, image end 0x300), then two files
+        std::vector<uint8_t> F(0x300, 0);
+        auto P16 = [&](size_t At, uint32_t V) { F[At] = uint8_t(V); F[At + 1] = uint8_t(V >> 8); };
+        F[0] = 'M'; F[1] = 'Z'; F[0x3C] = 0x40; F[0x40] = 'N'; F[0x41] = 'E';
+        P16(0x40 + 0x1C, 1); P16(0x40 + 0x22, 0x40); P16(0x40 + 0x24, 0x48); P16(0x40 + 0x26, 0x48); P16(0x40 + 0x32, 4);
+        P16(0x80, 0x10); P16(0x82, 0x200);                                // the segment: 0x100 to 0x300, no relocations
+        static const uint8_t K[8] = { 0x95, 0x6B, 0xD3, 0xB5, 0x49, 0x9D, 0x1F, 0xA0 };
+        auto Ent = [&](const std::string &Path, const std::vector<uint8_t> &D) {
+            AiU32(F, uint32_t(Path.size()));
+            for (size_t I = 0; I < Path.size(); ++I) {
+                const uint8_t X = uint8_t(uint8_t(Path[I]) ^ K[I & 7]); const unsigned S = unsigned((I + 1) & 7);
+                F.push_back(S ? uint8_t(X >> S | X << (8 - S)) : X);
+            }
+            AiU32(F, 0x82012721u); AiU32(F, uint32_t(D.size()));
+            F.insert(F.end(), D.begin(), D.end());
+        };
+        Ent("e:\\build\\disk1\\data1.cab", A);
+        Ent("e:\\build\\disk1\\SETUP.EXE", Bv);
+        CHECK(SrcListed("ISSE", 1, F, Ms));
+        CHECK(AcAt(Ms, "data1.cab", F, A) && AcAt(Ms, "SETUP.EXE", F, Bv));
+        const plugins::Member *S = NxFind(Ms, "stub.exe");
+        CHECK(S && S->size == 0x300 && S->where == VG_IN_CONTAINER);
+    }
+    {   // ---- ISFILE: two FILE resources
+        auto Pre = [](const std::vector<uint8_t> &D) { std::vector<uint8_t> O; AiU32(O, uint32_t(D.size())); O.insert(O.end(), D.begin(), D.end()); return O; };
+        const std::vector<uint8_t> F = SrcPeRes("FILE", { { "ARCHIVE.Z", Pre(A) }, { "SETUP.EXE", Pre(Bv) } });
+        CHECK(SrcListed("ISFILE", 1, F, Ms));
+        CHECK(AcAt(Ms, "ARCHIVE.Z", F, A) && AcAt(Ms, "SETUP.EXE", F, Bv));
+        const plugins::Member *S = NxFind(Ms, "stub.exe");
+        CHECK(S && S->size == F.size() - A.size() - Bv.size());
+    }
+    {   // ---- PECAB 2: CABFILE/GAME.CAB
+        std::vector<uint8_t> Cab = A2Cab({ { "x.txt", std::vector<uint8_t>(A.begin(), A.begin() + 300) } });
+        const std::vector<uint8_t> F = SrcPeRes("CABFILE", { { "GAME.CAB", Cab } });
+        CHECK(SrcListed("PECAB", 2, F, Ms));
+        CHECK(AcAt(Ms, "GAME.CAB", F, Cab));
+        const vg_plugin *P1 = plugins::Find("PECAB", 1);
+        if (P1) { vg_reader Rd = PcReader(F); CHECK(P1->recognise(&Rd) == 0); }
+    }
+}
