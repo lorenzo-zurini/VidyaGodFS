@@ -18168,4 +18168,13 @@ TEST(arc_src2_plugins_through_the_host) {
         const plugins::Member *A = NxFind(Ms, "A.MVE"), *B = NxFind(Ms, "B.MVE");
         CHECK(A && A->size == 10 && A->extents[0].at == 42 && B && B->size == 5 && B->extents[0].at == 52);
     }
+    {   // ---- XWB 1: version 1, two waves (30 and 20 bytes) after two 20-byte entries
+        std::vector<uint8_t> F(0x50 + 40 + 50, 0);
+        std::memcpy(&F[0], "WBND", 4); L32(F, 4, 1); L32(F, 12, 2);
+        L32(F, 0x54, 0); L32(F, 0x58, 30); L32(F, 0x54 + 20, 30); L32(F, 0x58 + 20, 20);
+        std::vector<plugins::Member> Ms;
+        CHECK(Src2List("XWB", 1, F, Ms) && Ms.size() == 2);
+        const plugins::Member *A = NxFind(Ms, "0000.snd"), *B = NxFind(Ms, "0001.snd");
+        CHECK(A && A->size == 30 && A->extents[0].at == 0x78 && B && B->size == 20 && B->extents[0].at == 0x78 + 30);
+    }
 }

@@ -526,6 +526,7 @@ extern const vg_plugin vg_plugin_p5ck;
 extern const vg_plugin vg_plugin_esbar;
 extern const vg_plugin vg_plugin_mw2proj;
 extern const vg_plugin vg_plugin_dmvl;
+extern const vg_plugin vg_plugin_xwb;
 /* (end arc-src2) */
 /* (end archives-1221) */
 const vg_plugin *const vg_plugins[] = {
@@ -906,6 +907,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_xdvdfs,
     &vg_plugin_xrdb,
     &vg_plugin_xrdb2,
+    &vg_plugin_xwb,
     &vg_plugin_xz,
     &vg_plugin_xz2,
     &vg_plugin_xz3,
