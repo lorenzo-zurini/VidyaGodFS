@@ -17366,6 +17366,159 @@ TEST(arc_screen2b_stream_files_through_the_host) {
 }
 
 // ==========================================================================
+// arc-ubixbox (12-24): the Xbox sound files of Splinter Cell: Double Agent and Far Cry Instincts, Far Cry Instincts'
+// DAT2 big files and Most Wanted's vault pack through the host (their own tests: test/plugins/test_ubimap.c,
+// test_ubistream.c, test_dunia.c, test_eavpak.c).
+// ==========================================================================
+TEST(arc_ubixbox_sound_maps_streams_dat2_vpak_through_the_host) {
+    auto Put32 = [](std::vector<uint8_t> &B, size_t At, uint32_t V) { if (B.size() < At + 4) B.resize(At + 4, 0); for (int K = 0; K < 4; ++K) B[At + K] = uint8_t(V >> (8 * K)); };
+    std::string Err;
+    std::vector<plugins::Member> Ms;
+    const plugins::Member *M = nullptr;
+    // a 0x00150000 bank: an internal sound (200 bytes in group 0) and an external one naming "Amb.SS2" at 2,048
+    std::vector<uint8_t> Bank;
+    {
+        const uint32_t S2 = 28, Sx = S2 + 2 * 0x58, S3 = Sx + 16, D = S3 + 8;
+        Put32(Bank, 0, 0x00150000); Put32(Bank, 4, 0); Put32(Bank, 8, 2); Put32(Bank, 12, 1); Put32(Bank, 16, 16);
+        Put32(Bank, 20, 0xFFFFFFFF); Put32(Bank, 24, 0xFFFFFFFF);
+        Put32(Bank, S2, 0x00070000); Put32(Bank, S2 + 4, 1); Put32(Bank, S2 + 8, 200); Put32(Bank, S2 + 0x20, 7); Put32(Bank, S2 + 0x4C, 0xFFFFFFFF);
+        const uint32_t H = S2 + 0x58;
+        Put32(Bank, H, 0x00070001); Put32(Bank, H + 4, 1); Put32(Bank, H + 8, 1000); Put32(Bank, H + 0x10, 2048); Put32(Bank, H + 0x20, 0x0F);
+        Put32(Bank, H + 0x4C, 0);
+        Bank.resize(Sx, 0);
+        const char Nm[16] = "Amb.SS2";
+        Bank.insert(Bank.end(), Nm, Nm + 16);
+        Put32(Bank, S3, 0); Put32(Bank, S3 + 4, 200);
+        Bank.resize(D + 200, 0x3C);
+    }
+    // UBIMAP 2 lists the bank's internal sound
+    {
+        const vg_plugin *P = plugins::Find("UBIMAP", 2);
+        CHECK(P != nullptr && P->nsides == 0);
+        if (P) {
+            MemByteSource Src(Bank);
+            Ms.clear();
+            CHECK(plugins::List(*P, Src, Ms, Err) && Ms.size() == 1 && (M = NxFind(Ms, "00070000.ima")) && M->extents[0].at == Bank.size() - 200 && M->size == 200);
+        }
+    }
+    // a DAT2 archive of a stray member and the bank, its index in another order; DUNIA 2 decodes and makes it again
+    std::vector<uint8_t> Dat(100, 0x11), Fat;
+    Dat.insert(Dat.end(), Bank.begin(), Bank.end());
+    Put32(Fat, 0, 0x32544144); Put32(Fat, 4, 2);
+    Put32(Fat, 8, 100); Put32(Fat, 12, uint32_t(Bank.size())); Put32(Fat, 16, 0x0BADF00D);
+    Put32(Fat, 20, 0); Put32(Fat, 24, 100); Put32(Fat, 28, 0x9E3779B9);
+    auto DatSide = std::make_shared<MemByteSource>(Dat), FatSide = std::make_shared<MemByteSource>(Fat);
+    {
+        const vg_plugin *P = plugins::Find("DUNIA", 2);
+        CHECK(P != nullptr && P->nsides == 1);
+        if (P) {
+            Ms.clear();
+            CHECK(plugins::List(*P, *DatSide, Ms, Err, { FatSide }) && Ms.size() == 2 && (M = NxFind(Ms, "0badf00d")) && M->size == Bank.size() && M->where == VG_IN_CONTENT);
+            const vg_plugin *P1 = plugins::Find("DUNIA", 1);
+            std::vector<plugins::Member> Ms1;
+            CHECK(P1 != nullptr && !plugins::List(*P1, *DatSide, Ms1, Err, { FatSide }));   // (version 1: FAT2 only)
+            PcW Cw, Rw; vg_writer CW{ &Cw, PcW::Put }, RW{ &Rw, PcW::Put };
+            vg_reader Rd = PcReader(Dat), Sd = PcReader(Fat);
+            char E[512] = "";
+            CHECK(P->decode_sides(&Rd, &Sd, &CW, &RW, E, sizeof E) == VG_OK);
+            CHECK(std::string(E).find("2 stored files") != std::string::npos);
+            CHECK(Cw.B == Dat);
+            auto Out = plugins::CodedSource(*P, std::make_shared<MemByteSource>(Cw.B), std::make_shared<MemByteSource>(Rw.B), Err, { FatSide });
+            CHECK(Out != nullptr);
+            if (Out) {
+                CHECK_EQ(Out->size(), uint64_t(Dat.size()));
+                std::vector<uint8_t> Got(Dat.size());
+                bool Ok = true;
+                for (size_t At = 0; At < Dat.size() && Ok; At += 97) Ok = Out->preadAll(Got.data() + At, std::min<size_t>(97, Dat.size() - At), At);
+                CHECK(Ok && Got == Dat);
+            } else std::cerr << "  CodedSource: " << Err << "\n";
+        }
+    }
+    // UBIDATSTREAM 1: "Amb.SS2" of 4,096 bytes. The bank above names its sound at 2,048; a second bank (another identity)
+    // names the one at 0: with both, the file is filled (zero pads); with the first bank alone it is refused
+    {
+        std::vector<uint8_t> Bank2 = Bank;
+        Put32(Bank2, 28, 0x00080000); Put32(Bank2, 28 + 0x58, 0x00080001); Put32(Bank2, 28 + 0x58 + 0x10, 0); Put32(Bank2, 28 + 0x58 + 8, 2000);
+        std::vector<uint8_t> Dat2 = Dat, Fat2;
+        Dat2.insert(Dat2.end(), Bank2.begin(), Bank2.end());
+        Put32(Fat2, 0, 0x32544144); Put32(Fat2, 4, 3);
+        Put32(Fat2, 8, 100); Put32(Fat2, 12, uint32_t(Bank.size())); Put32(Fat2, 16, 1);
+        Put32(Fat2, 20, uint32_t(Dat.size())); Put32(Fat2, 24, uint32_t(Bank2.size())); Put32(Fat2, 28, 2);
+        Put32(Fat2, 32, 0); Put32(Fat2, 36, 100); Put32(Fat2, 40, 3);
+        std::vector<uint8_t> Ss(4096, 0);
+        for (size_t K = 0; K < 2000; ++K) Ss[K] = uint8_t(K * 7 + 1);
+        for (size_t K = 2048; K < 3048; ++K) Ss[K] = uint8_t(K * 5 + 3);
+        const vg_plugin *P = plugins::Find("UBIDATSTREAM", 1);
+        CHECK(P != nullptr && P->nsides == 2);
+        if (P) {
+            MemByteSource Src(Ss);
+            Ms.clear();
+            CHECK(plugins::List(*P, Src, Ms, Err, { std::make_shared<MemByteSource>(Dat2), std::make_shared<MemByteSource>(Fat2) }) && Ms.size() == 2
+                  && (M = NxFind(Ms, "00000800.ima")) && M->extents[0].at == 2048 && M->size == 1000);
+            CHECK(!plugins::List(*P, Src, Ms, Err, { DatSide, FatSide }));   // (the first bank alone does not fill it)
+        }
+    }
+    // UBISTREAM 2: a 0x00160002 map file whose external sound and layer name "Mus.SS2"
+    {
+        std::vector<uint8_t> Map;
+        const uint32_t Mo = 12 + 8 + 52, S2 = 44, Xb = S2 + 2 * 0x58, Sxs = 8, S3 = Xb + Sxs, Ms3 = S3 + 20;
+        Put32(Map, 0, 0x00160002); Put32(Map, 4, 12); Put32(Map, 8, 1); Put32(Map, 12, 1); Put32(Map, 16, 0);
+        Put32(Map, 20, Mo); Put32(Map, 24, Ms3);
+        Put32(Map, Mo + 4, 44); Put32(Map, Mo + 12, S2); Put32(Map, Mo + 16, 2); Put32(Map, Mo + 20, Xb); Put32(Map, Mo + 28, S3); Put32(Map, Mo + 32, 1); Put32(Map, Mo + 40, Sxs);
+        const uint32_t A = Mo + S2, B = A + 0x58;
+        Put32(Map, A + 4, 1); Put32(Map, A + 8, 1500); Put32(Map, A + 0x10, 0); Put32(Map, A + 0x20, 0x0F); Put32(Map, A + 0x48, 3); Put32(Map, A + 0x4C, 0);
+        Put32(Map, B + 4, 6); Put32(Map, B + 0x20, 2); Put32(Map, B + 0x2C, 3000); Put32(Map, B + 0x34, 2048); Put32(Map, B + 0x3C, 0);
+        Map.resize(Mo + Xb, 0);
+        const char Nm[8] = "Mus.SS2";
+        Map.insert(Map.end(), Nm, Nm + 8);
+        Put32(Map, Mo + S3, 0xFFFFFFFF); Put32(Map, Mo + S3 + 4, 20); Put32(Map, Mo + S3 + 12, 20); Map.resize(Mo + Ms3, 0);
+        std::vector<uint8_t> Ss(6144, 0);
+        for (size_t K = 0; K < 1500; ++K) Ss[K] = uint8_t(K * 3 + 1);
+        for (size_t K = 2048; K < 5048; ++K) Ss[K] = uint8_t(K * 11 + 2);
+        const vg_plugin *P = plugins::Find("UBISTREAM", 2);
+        CHECK(P != nullptr && P->nsides == 1);
+        if (P) {
+            MemByteSource Src(Ss);
+            Ms.clear();
+            CHECK(plugins::List(*P, Src, Ms, Err, { std::make_shared<MemByteSource>(Map) }) && Ms.size() == 2 && (M = NxFind(Ms, "00000000.adp")) && M->size == 1500
+                  && (M = NxFind(Ms, "00000800.lyr")) && M->extents[0].at == 2048 && M->size == 3000);
+        }
+    }
+    // UBILAYERS 2: two version 7 layered streams on 2,048-byte boundaries
+    {
+        std::vector<uint8_t> L(8192, 0);
+        Put32(L, 0, 7); Put32(L, 8, 3); Put32(L, 12, 3000);
+        Put32(L, 4096, 7); Put32(L, 4096 + 8, 3); Put32(L, 4096 + 12, 2500);
+        const vg_plugin *P = plugins::Find("UBILAYERS", 2);
+        CHECK(P != nullptr);
+        if (P) {
+            MemByteSource Src(L);
+            Ms.clear();
+            CHECK(plugins::List(*P, Src, Ms, Err) && Ms.size() == 2 && (M = NxFind(Ms, "00001000.lyr")) && M->extents[0].at == 4096 && M->size == 2500);
+        }
+    }
+    // EAVPAK 1: a pack of one vault
+    {
+        std::vector<uint8_t> V;
+        V.insert(V.end(), { 'V', 'P', 'A', 'K' });
+        Put32(V, 4, 1); Put32(V, 8, 48); Put32(V, 12, 7);
+        Put32(V, 16, 0); Put32(V, 20, 10); Put32(V, 24, 20); Put32(V, 28, 64); Put32(V, 32, 128);
+        V.resize(48, 0);
+        const char Nm[7] = "gpcore";
+        V.insert(V.end(), Nm, Nm + 7);
+        V.resize(148, 0x5A);
+        const vg_plugin *P = plugins::Find("EAVPAK", 1);
+        CHECK(P != nullptr);
+        if (P) {
+            MemByteSource Src(V);
+            Ms.clear();
+            CHECK(plugins::List(*P, Src, Ms, Err) && Ms.size() == 2 && (M = NxFind(Ms, "gpcore.vlt")) && M->extents[0].at == 64 && M->size == 10
+                  && (M = NxFind(Ms, "gpcore.bin")) && M->extents[0].at == 128 && M->size == 20);
+        }
+    }
+}
+
+// ==========================================================================
 // arc-recognise (12-22): recognise says yes only to a plugin's own format. Each plugin below took files that were not its
 // own in the probes of real files (their own tests: test/plugins/test_dunia.c, test_gtaimg.c, test_blk.c, test_wocmp.c,
 // test_smallarc.c, test_smallarc2.c, test_re2adt.c, test_jadebin.c, test_h3snd.c); here the look-alikes through the host:

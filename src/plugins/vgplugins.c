@@ -551,6 +551,14 @@ extern const vg_plugin vg_plugin_jimage;
 extern const vg_plugin vg_plugin_scuas;
 extern const vg_plugin vg_plugin_pgr2pak;
 /* (end arc-src2) */
+/* arc-ubixbox */
+extern const vg_plugin vg_plugin_dunia2;
+extern const vg_plugin vg_plugin_eavpak;
+extern const vg_plugin vg_plugin_ubilayers2;
+extern const vg_plugin vg_plugin_ubimap2;
+extern const vg_plugin vg_plugin_ubistream2;
+extern const vg_plugin vg_plugin_ubidatstream;
+/* (end arc-ubixbox) */
 /* (end archives-1221) */
 const vg_plugin *const vg_plugins[] = {
     &vg_plugin_acbao,
@@ -978,6 +986,14 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_zstd,
     &vg_plugin_zstddict,
     &vg_plugin_zstwrap,
+/* arc-ubixbox */
+    &vg_plugin_dunia2,
+    &vg_plugin_eavpak,
+    &vg_plugin_ubidatstream,
+    &vg_plugin_ubilayers2,
+    &vg_plugin_ubimap2,
+    &vg_plugin_ubistream2,
+/* (end arc-ubixbox) */
     NULL
 };
 
