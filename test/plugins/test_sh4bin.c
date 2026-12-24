@@ -58,7 +58,7 @@ int main(void)
     CHECK((m = find(&L, "0003.bin")) && m->size == 5000 - 4096 && m->at == 4096);
     CHECK(P->decode == NULL && P->encoder_open == NULL && P->nsides == 0);
     unsigned char *x = malloc(sizeof A);
-    memcpy(x, A, sizeof A); w32(x, 0);                CHECK(recog(x, n) == 0 && list(x, n, &L, err, sizeof err) == VG_ERR);
+    memcpy(x, A, sizeof A); w32(x, 0);                CHECK(recog(x, n) == 0 && list(x, n, &L, err, sizeof err) == VG_ERR && strstr(err, "0 files whose table"));
     memcpy(x, A, sizeof A); w32(x, 2000);             CHECK(recog(x, n) == 0 && list(x, n, &L, err, sizeof err) == VG_ERR && strstr(err, "does not fit"));
     memcpy(x, A, sizeof A); w32(x + 8, 4112);         CHECK(recog(x, n) == 0 && list(x, n, &L, err, sizeof err) == VG_ERR && strstr(err, "not in order"));
     memcpy(x, A, sizeof A); w32(x + 16, 4100);        CHECK(recog(x, n) == 0 && strstr((list(x, n, &L, err, sizeof err), err), "aligned"));
@@ -69,6 +69,9 @@ int main(void)
     memcpy(x, A, sizeof A); w32(x + 4, 20 + 4096 + 12); CHECK(recog(x, n) == 0);   /* (more than 4,096 bytes after the table) */
     memcpy(x, A, sizeof A); x[100] = 1;               CHECK(recog(x, n) == 0 && list(x, n, &L, err, sizeof err) == VG_ERR && strstr(err, "zeros"));
     memcpy(x, A, sizeof A); x[20] = 1;                CHECK(recog(x, n) == 0);   /* (the first byte after the table) */
+    /* one file, 4,104 zero bytes after its table: too far (4,096 bytes of padding at most) */
+    memset(x, 0, sizeof A); w32(x, 1); w32(x + 4, 4112); CHECK(recog(x, 5000) == 0 && list(x, 5000, &L, err, sizeof err) == VG_ERR && strstr(err, "just after"));
+    w32(x + 4, 4096);                                  CHECK(recog(x, 5000) == 1);   /* (4,088 bytes: allowed) */
     CHECK(recog(A, 15) == 0);
     uint64_t s = 0x9E3779B97F4A7C15ull;
     int ok = 0, bad = 0;
