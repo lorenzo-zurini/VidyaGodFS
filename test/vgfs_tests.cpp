@@ -18212,4 +18212,18 @@ TEST(arc_src2_plugins_through_the_host) {
         const plugins::Member *A = NxFind(Ms, "000.pcm");
         CHECK(A && A->size == 20 && A->extents[0].at == 72);
     }
+    {   // ---- JIMAGE 1: one resource "m/a.b" (5 bytes)
+        std::vector<uint8_t> F(28 + 8, 0);
+        L32(F, 0, 0xCAFEDADAu); L32(F, 4, 0x00010000u); L32(F, 12, 1); L32(F, 16, 1);
+        const uint8_t Loc[] = { 1 << 3, 1, 3 << 3, 3, 4 << 3, 5, 5 << 3, 0, 7 << 3, 5, 0 };
+        const char Str[] = "\0m\0a\0b";
+        L32(F, 20, sizeof Loc); L32(F, 24, sizeof Str);
+        F.insert(F.end(), Loc, Loc + sizeof Loc); F.insert(F.end(), Str, Str + sizeof Str);
+        const size_t I = F.size();
+        for (int K = 0; K < 5; ++K) F.push_back(uint8_t(K + 1));
+        std::vector<plugins::Member> Ms;
+        CHECK(Src2List("JIMAGE", 1, F, Ms));
+        const plugins::Member *A = NxFind(Ms, "m/a.b");
+        CHECK(A && A->size == 5 && A->extents[0].at == I);
+    }
 }

@@ -530,6 +530,7 @@ extern const vg_plugin vg_plugin_xwb;
 extern const vg_plugin vg_plugin_pvol;
 extern const vg_plugin vg_plugin_eaabk3;
 extern const vg_plugin vg_plugin_hwbnk;
+extern const vg_plugin vg_plugin_jimage;
 /* (end arc-src2) */
 /* (end archives-1221) */
 const vg_plugin *const vg_plugins[] = {
@@ -720,6 +721,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_jaudioaa,
     &vg_plugin_jawave,
     &vg_plugin_jawave2,
+    &vg_plugin_jimage,
     &vg_plugin_jj2,
     &vg_plugin_jz2pak,
     &vg_plugin_lgres,
