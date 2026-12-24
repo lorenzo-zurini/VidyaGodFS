@@ -517,6 +517,13 @@ extern const vg_plugin vg_plugin_rar7;
 extern const vg_plugin vg_plugin_vfs4a3;
 extern const vg_plugin vg_plugin_upkg5;
 /* (end arc-migfix2) */
+/* arc-src3 */
+extern const vg_plugin vg_plugin_dpig;
+extern const vg_plugin vg_plugin_hwwxd;
+extern const vg_plugin vg_plugin_hwvce;
+extern const vg_plugin vg_plugin_cribks;
+extern const vg_plugin vg_plugin_cocxbd2;
+/* (end arc-src3) */
 /* (end archives-1221) */
 const vg_plugin *const vg_plugins[] = {
     &vg_plugin_acbao,
@@ -589,10 +596,12 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_cmbig,
     &vg_plugin_cmpak,
     &vg_plugin_cocxbd,
+    &vg_plugin_cocxbd2,             /* arc-src3 */
     &vg_plugin_cpabnm,
     &vg_plugin_cpacnt,
     &vg_plugin_cpamask,
     &vg_plugin_cpk,
+    &vg_plugin_cribks,              /* arc-src3 */
     &vg_plugin_cricsb,
     &vg_plugin_cso,
     &vg_plugin_csrof,
@@ -609,6 +618,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_dk2wad,
     &vg_plugin_dk2wad2,
     &vg_plugin_dmcn,
+    &vg_plugin_dpig,                /* arc-src3 */
     &vg_plugin_drs,
     &vg_plugin_dsnd,
     &vg_plugin_dunia,
@@ -667,6 +677,8 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_halotea,
     &vg_plugin_hhar,
     &vg_plugin_hpi,
+    &vg_plugin_hwvce,               /* arc-src3 */
+    &vg_plugin_hwwxd,               /* arc-src3 */
     &vg_plugin_i76gpw,
     &vg_plugin_icodf,
     &vg_plugin_icodfin,
