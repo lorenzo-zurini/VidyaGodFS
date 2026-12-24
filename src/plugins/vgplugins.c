@@ -519,6 +519,9 @@ extern const vg_plugin vg_plugin_upkg5;
 /* (end arc-migfix2) */
 /* arc-src1 */
 extern const vg_plugin vg_plugin_sevenzip5;
+extern const vg_plugin vg_plugin_isse;
+extern const vg_plugin vg_plugin_pecab2;
+extern const vg_plugin vg_plugin_isfile;
 /* (end arc-src1) */
 /* (end archives-1221) */
 const vg_plugin *const vg_plugins[] = {
@@ -690,12 +693,14 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_iscab,
     &vg_plugin_iscab2,
     &vg_plugin_iscab3,
+    &vg_plugin_isfile,   /* arc-src1 */
     &vg_plugin_isioux,
     &vg_plugin_iso9660,
     &vg_plugin_iso9660v2,
     &vg_plugin_iso9660v3,
     &vg_plugin_iso9660v4,
     &vg_plugin_iso9660v5,
+    &vg_plugin_isse,   /* arc-src1 */
     &vg_plugin_issetup,
     &vg_plugin_j2samp,
     &vg_plugin_jadebf,
@@ -750,6 +755,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_peappend2,
     &vg_plugin_peappend3,
     &vg_plugin_pecab,
+    &vg_plugin_pecab2,   /* arc-src1 */
     &vg_plugin_peovl,
     &vg_plugin_peovl2,
     &vg_plugin_peovl3,

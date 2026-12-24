@@ -6,7 +6,10 @@
  * whose cabinet is not exactly its size, a cabinet past the 64 KiB scan, not 8-aligned, running past its section;
  * refused: a cabinet resource whose name a path cannot take, two that overlap. Hostile files never crash.
  *
- * Extra arguments are real programs to list (read only): each must list, its members cover it, and every cabinet is
+ * Version 2 runs the same cases, and cabinets that are resources of named types ("CABFILE/GAME.CAB" as Microsoft Game
+ * Studios' setups keep them, without ".cab" in the name, in two languages; not a numbered type's), which version 1 does not list.
+ *
+ * Extra arguments are real programs to list (read only; PECAB_VERSION=2 for version 2): each must list, its members cover it, and every cabinet is
  * one the CAB plugin (version 7) recognises.
  */
 #include "psimple.h"
@@ -49,6 +52,10 @@ static unsigned char *make_cab(size_t n, unsigned seed)
 
 /* ---- a resource tree: leaves of (type, name or id, language, data) ---------------------------------------------- */
 
+/* a type of TNAMED + k is the named type TNAMES[k] (version 2's cabinets of other types) */
+#define TNAMED 0xFFFF0000u
+static const char *const TNAMES[] = { "CABFILE", "SETUPBINARY" };
+
 typedef struct leaf { uint32_t type; const char *name; uint32_t id, lang; const unsigned char *d; size_t n; } leaf;
 
 static void put32(ptest_buf *b, size_t at, uint32_t v) { p32(b->p + at, v); }
@@ -64,7 +71,9 @@ static void make_rsrc(ptest_buf *rs, const leaf *L, int n, uint32_t *dir_n)
     size_t root_e = rs->n; b_zeros(rs, 8 * (size_t)nt);
     size_t entry_of_leaf[32], str_fix[32]; int nstr = 0; const char *str_name[32];
     for (int t = 0; t < nt; ++t) {
-        put32(rs, root_e + 8 * t, types[t]); put32(rs, root_e + 8 * t + 4, 0x80000000u | (uint32_t)rs->n);
+        if (types[t] >= TNAMED) { str_fix[nstr] = root_e + 8 * t; str_name[nstr++] = TNAMES[types[t] - TNAMED]; }   /* (a named type) */
+        else put32(rs, root_e + 8 * t, types[t]);
+        put32(rs, root_e + 8 * t + 4, 0x80000000u | (uint32_t)rs->n);
         int first[32], nn = 0;
         for (int i = 0; i < n; ++i) {
             if (L[i].type != types[t]) continue;
@@ -297,6 +306,60 @@ static void case_other(void)
     free(a.p); free(rs.p); free(icon);
 }
 
+/* (version 2) cabinets as resources of other types: Microsoft Game Studios' "CABFILE/GAME.CAB" beside its
+ * "SETUPBINARY/SETUPDATA" settings, an RCDATA cabinet as version 1 names it, a numbered type, a name without ".cab", one
+ * name in two languages; a numbered type's cabinet is no member; version 1 lists only the RCDATA cabinet, and does not take a program with only the others */
+static void case_v2(const vg_plugin *P1, const vg_plugin *P2)
+{
+    unsigned char *cab = make_cab(5000, 1), *cab2 = make_cab(700, 2), *cab3 = make_cab(900, 3), *set = ps_bytes(300, 1);
+    ptest_buf rs, a;
+    uint32_t dn;
+    xl l; char err[256] = "";
+    leaf L[4] = {
+        { TNAMED + 0, "GAME.CAB", 0, 1033, cab, 5000 },
+        { TNAMED + 1, "SETUPDATA", 0, 1033, set, 300 },
+        { 10, "CABINET", 0, 1033, cab2, 700 },
+        { 0x100, NULL, 5, 1033, cab3, 900 } };
+    make_rsrc(&rs, L, 4, &dn); make_pe(&a, &rs, (uint32_t)rs.n, dn);
+    P = P2;
+    CHECK(ps_recognise(P2, a.p, a.n) == 1);
+    CHECK(list(a.p, a.n, &l, err) == VG_OK && l.ok && l.n == 3);   /* (the numbered type 0x100's cabinet is no member) */
+    CHECK(member_is(&l, "GAME.CAB", a.p, cab, 5000) && member_is(&l, "CABINET.cab", a.p, cab2, 700) && !find(&l, "5.cab"));
+    CHECK(find(&l, "stub.exe") && covers(&l, a.n));
+    ps_hostile_container(P2, a.p, a.n, 0x800, 200);
+    P = P1;
+    CHECK(list(a.p, a.n, &l, err) == VG_OK && l.n == 2 && member_is(&l, "CABINET.cab", a.p, cab2, 700));
+    free(a.p); free(rs.p);
+    /* only CABFILE: version 1 does not take it; a name without ".cab" */
+    leaf L2[2] = { { TNAMED + 0, "PAYLOAD", 0, 1033, cab, 5000 }, { TNAMED + 1, "SETUPDATA", 0, 1033, set, 300 } };
+    make_rsrc(&rs, L2, 2, &dn); make_pe(&a, &rs, (uint32_t)rs.n, dn);
+    CHECK(ps_recognise(P1, a.p, a.n) == 0 && ps_recognise(P2, a.p, a.n) == 1);
+    P = P2;
+    CHECK(list(a.p, a.n, &l, err) == VG_OK && l.n == 2 && member_is(&l, "PAYLOAD.cab", a.p, cab, 5000) && covers(&l, a.n));
+    free(a.p); free(rs.p);
+    /* GAME.CAB in two languages */
+    leaf L3[2] = { { TNAMED + 0, "GAME.CAB", 0, 1033, cab, 5000 }, { TNAMED + 0, "GAME.CAB", 0, 1045, cab2, 700 } };
+    make_rsrc(&rs, L3, 2, &dn); make_pe(&a, &rs, (uint32_t)rs.n, dn);
+    CHECK(list(a.p, a.n, &l, err) == VG_OK && l.n == 3 && member_is(&l, "GAME.1033.CAB", a.p, cab, 5000) && member_is(&l, "GAME.1045.CAB", a.p, cab2, 700));
+    free(a.p); free(rs.p);
+    /* cabinets whose names sort after "stub.exe" (the listing gives the stub first and then ends with them) */
+    {
+        leaf L5[2] = { { 10, "update", 0, 1033, cab2, 700 }, { TNAMED + 0, "zz.cab", 0, 1033, cab, 5000 } };
+        make_rsrc(&rs, L5, 2, &dn); make_pe(&a, &rs, (uint32_t)rs.n, dn);
+        P = P1;
+        CHECK(list(a.p, a.n, &l, err) == VG_OK && l.ok && l.n == 2 && !strcmp(l.m[0].path, "stub.exe") && member_is(&l, "update.cab", a.p, cab2, 700));
+        P = P2;
+        CHECK(list(a.p, a.n, &l, err) == VG_OK && l.ok && l.n == 3 && !strcmp(l.m[2].path, "zz.cab") && member_is(&l, "zz.cab", a.p, cab, 5000) && covers(&l, a.n));
+        free(a.p); free(rs.p);
+    }
+    /* a CABFILE resource whose cabinet is not exactly its size: not taken */
+    leaf L4[1] = { { TNAMED + 0, "GAME.CAB", 0, 1033, cab, 4999 } };
+    make_rsrc(&rs, L4, 1, &dn); make_pe(&a, &rs, (uint32_t)rs.n, dn);
+    CHECK(ps_recognise(P2, a.p, a.n) == 0);
+    free(a.p); free(rs.p);
+    free(cab); free(cab2); free(cab3); free(set);
+}
+
 static void real(const char *path)
 {
     size_t n;
@@ -324,9 +387,17 @@ int main(int argc, char **argv)
     CHECK(P != NULL);
     if (!P) return PTEST_DONE();
     CHECK(P->decode == NULL && P->nsides == 0);
-    case_iexpress();
-    case_vs2008();
-    case_other();
-    for (int i = 1; i < argc; ++i) real(argv[i]);
+    const vg_plugin *P1 = P, *P2 = vg_plugin_find("PECAB", 2);
+    CHECK(P2 != NULL && P2->decode == NULL && P2->nsides == 0);
+    if (getenv("PECAB_VERSION") && atoi(getenv("PECAB_VERSION")) == 2 && P2) P = P2;
+    if (argc > 1) { for (int i = 1; i < argc; ++i) real(argv[i]); return PTEST_DONE(); }
+    for (int v = 1; v <= 2 && (v == 1 || P2); ++v) {
+        P = v == 1 ? P1 : P2;
+        fprintf(stderr, "version %d\n", v);
+        case_iexpress();
+        case_vs2008();
+        case_other();
+    }
+    if (P2) case_v2(P1, P2);
     return PTEST_DONE();
 }
