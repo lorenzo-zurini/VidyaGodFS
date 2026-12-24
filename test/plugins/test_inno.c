@@ -10,7 +10,9 @@
  * With arguments: real installers, read only.
  *   vgfs_ptest_inno exe SETUP.EXE                      a setup program that holds its data (INNOEXE)
  *   vgfs_ptest_inno slices SETUP.EXE SLICE1 [SLICE2…]  a setup program and its slices, joined (INNO)
- * optionally followed by "dump DIR" (every member's bytes written under DIR, for a comparison with innoextract) and
+ * (exe3 SETUP.EXE, slices2 SETUP.EXE SLICE1…: the same through INNOEXE 3 and INNO 2, GOG Galaxy parts joined)
+ * optionally followed by "dump DIR" (every member's bytes written under DIR, for a comparison with innoextract), or
+ * "joined DIR" (only the members of more than one extent, flat, their paths' '/' made '#'), and
  * "work DIR" (where the content and record are written; default: the current folder), or "list" (only list: every
  * member's path and size on stdout), or "maxrecord N" (the record must be at most N bytes).
  * With "versions": only the setup data versions' tests (test_versions, test_refusals6), for mutants.
@@ -27,7 +29,7 @@
 #include <time.h>
 #include <unistd.h>
 
-extern const vg_plugin vg_plugin_inno, vg_plugin_innoexe, vg_plugin_innoexe2, vg_plugin_innoexe3;
+extern const vg_plugin vg_plugin_inno, vg_plugin_inno2, vg_plugin_innoexe, vg_plugin_innoexe2, vg_plugin_innoexe3;
 
 /* ------------------------------------------------------------------------------------------------------------------ */
 /* building blocks                                                                                                      */
@@ -1156,6 +1158,48 @@ static void test_innoexe3(void)
     }
     free(R3.content.p); free(R3.record.p); free(R1.content.p); free(R1.record.p);
     gx_free(&G, &I);
+    /* INNO 2: the same installer in slices of 100000 bytes (parts across slice boundaries), with its setup program */
+    {
+        gxi H; inst J;
+        gx_build(&H, &J);
+        free(J.exe.p); free(J.data.p);
+        g_scripts = H.sp;
+        build(&J, H.F, H.nf, H.D, H.nd, 1, 100000, 4, "Inno Setup Setup Data (5.6.2) (u)");
+        g_scripts = NULL;
+        const vg_plugin *P2 = &vg_plugin_inno2;
+        CHECK(vg_plugin_find("INNO", 2) == P2 && P2->nsides == 1);
+        run Rs; memset(&Rs, 0, sizeof Rs);
+        ptest_mem mc, ms;
+        vg_reader c = ptest_reader(&mc, J.data.p, J.data.n), sd = ptest_reader(&ms, J.exe.p, J.exe.n);
+        vg_writer wc = ptest_writer(&Rs.content), wr = ptest_writer(&Rs.record);
+        CHECK(P2->recognise(&c) == 1);
+        int r2 = P2->decode_sides(&c, &sd, &wc, &wr, Rs.err, sizeof Rs.err);
+        if (r2) fprintf(stderr, "  INNO 2 decode: %s\n", Rs.err);
+        CHECK(r2 == VG_OK);
+        jfind Jf = { "{app}/DATA/BIG.DAT", 0, 0, 0, { { 0, 0 } } };
+        char err[256];
+        CHECK(P2->list_sides(&c, &sd, jfind_fn, &Jf, err, sizeof err) == VG_OK && Jf.found == 1 && Jf.size == H.wn[1] && Jf.nx == 3);
+        int same = Jf.found == 1;
+        for (size_t e = 0, o = 0; same && e < Jf.nx; o += Jf.x[e].n, e++) same = Jf.x[e].at + Jf.x[e].n <= Rs.content.n && memcmp(Rs.content.p + Jf.x[e].at, H.whole[1] + o, Jf.x[e].n) == 0;
+        CHECK(same);
+        ptest_mem cm, rm;
+        vg_reader cr = ptest_reader(&cm, Rs.content.p, Rs.content.n), rr = ptest_reader(&rm, Rs.record.p, Rs.record.n);
+        CHECK(P2->encoded_size_sides(&cr, &rr, &sd, err, sizeof err) == J.data.n);
+        CHECK(vg_plugin_inno.encoded_size_sides(&cr, &rr, &sd, err, sizeof err) == UINT64_MAX);
+        CHECK(vg_plugin_inno.encoder_open_sides(&cr, &rr, &sd, err, sizeof err) == NULL);
+        void *E = P2->encoder_open_sides(&cr, &rr, &sd, err, sizeof err);
+        unsigned char *o = malloc(J.data.n);
+        CHECK(E && P2->encode(E, 0, o, J.data.n, err, sizeof err) == VG_OK && memcmp(o, J.data.p, J.data.n) == 0);
+        for (int t = 0; E && t < 200; t++) {
+            uint64_t a = rnd() % J.data.n, n = 1 + rnd() % 3000;
+            if (n > J.data.n - a) n = J.data.n - a;
+            if (P2->encode(E, a, o, n, err, sizeof err) != VG_OK || memcmp(o, J.data.p + a, n) != 0) { CHECK(0); break; }
+        }
+        if (E) P2->encoder_close(E);
+        fprintf(stderr, "INNO 2 (Galaxy, slices): %zu bytes of slices, content %zu, record %zu\n", J.data.n, Rs.content.n, Rs.record.n);
+        free(o); free(Rs.content.p); free(Rs.record.p);
+        gx_free(&H, &J);
+    }
 }
 
 /* ------------------------------------------------------------------------------------------------------------------ */
@@ -1196,13 +1240,18 @@ static int fw_write(void *ctx, const void *b, size_t n) { fw *W = ctx; const cha
 
 static double now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (double)t.tv_sec + t.tv_nsec / 1e9; }
 
-typedef struct dumpu { const char *dir; vg_reader *content; int files, bad; uint64_t bytes; } dumpu;
+typedef struct dumpu { const char *dir; vg_reader *content; int files, bad; uint64_t bytes; int joined; } dumpu;
 static int dump_fn(void *u, const vg_member *m)
 {
     dumpu *U = u;
     char p[8192];
-    snprintf(p, sizeof p, "%s/%s", U->dir, m->path);
-    if (m->kind == VG_DIR) { mkdir(p, 0755); return VG_OK; }
+    if (U->joined) {   /* only files of more than one extent (GOG Galaxy files of several parts), flat, '/' made '#' */
+        if (m->kind == VG_DIR || m->nextents < 2) return VG_OK;
+        int o = snprintf(p, sizeof p, "%s/", U->dir);
+        for (const char *q = m->path; *q && o < (int)sizeof p - 1; q++) p[o++] = *q == '/' ? '#' : *q;
+        p[o] = 0;
+    } else snprintf(p, sizeof p, "%s/%s", U->dir, m->path);
+    if (m->kind == VG_DIR) { if (!U->joined) mkdir(p, 0755); return VG_OK; }
     int fd = open(p, O_WRONLY | O_CREAT | O_TRUNC, 0644);
     if (fd < 0) { U->bad++; return VG_OK; }
     unsigned char *b = malloc(1 << 20);
@@ -1226,20 +1275,22 @@ static int cnt_fn(void *u, const vg_member *m)
 
 static int real(int argc, char **argv)
 {
-    int sliced = strcmp(argv[1], "slices") == 0, v3 = strcmp(argv[1], "exe3") == 0;
+    int sliced = strcmp(argv[1], "slices") == 0 || strcmp(argv[1], "slices2") == 0, v3 = strcmp(argv[1], "exe3") == 0 || strcmp(argv[1], "slices2") == 0;
     const char *dump = NULL, *work = ".";
+    int joined = 0;
     int nfiles = 0, listonly = 0;
     unsigned long long maxrecord = 0;
     char *files[64];
     for (int i = 2; i < argc; i++) {
         if (strcmp(argv[i], "dump") == 0 && i + 1 < argc) dump = argv[++i];
+        else if (strcmp(argv[i], "joined") == 0 && i + 1 < argc) { dump = argv[++i]; joined = 1; }
         else if (strcmp(argv[i], "work") == 0 && i + 1 < argc) work = argv[++i];
         else if (strcmp(argv[i], "list") == 0) listonly = 1;
         else if (strcmp(argv[i], "maxrecord") == 0 && i + 1 < argc) maxrecord = strtoull(argv[++i], NULL, 10);
         else if (nfiles < 64) files[nfiles++] = argv[i];
     }
     if (nfiles < 1 + sliced) { fprintf(stderr, "usage: see the top of test_inno.c\n"); return 2; }
-    const vg_plugin *P = sliced ? &vg_plugin_inno : v3 ? &vg_plugin_innoexe3 : &vg_plugin_innoexe;
+    const vg_plugin *P = sliced ? (v3 ? &vg_plugin_inno2 : &vg_plugin_inno) : v3 ? &vg_plugin_innoexe3 : &vg_plugin_innoexe;
     fset X, C;
     if (fset_open(&X, files, 1) || fset_open(&C, sliced ? files + 1 : files, sliced ? nfiles - 1 : 1)) { fprintf(stderr, "cannot open the installer\n"); return 2; }
     vg_reader cr = { &C, C.size, fset_read }, sr = { &X, X.size, fset_read };
@@ -1297,7 +1348,7 @@ static int real(int argc, char **argv)
         free(a); free(b);
     }
     if (dump) {
-        dumpu U = { dump, &rc_, 0, 0, 0 };
+        dumpu U = { dump, &rc_, 0, 0, 0, joined };
         int dr = P->nsides ? P->list_sides(&cr, &sr, dump_fn, &U, err, sizeof err) : P->list(&cr, dump_fn, &U, err, sizeof err);
         CHECK(dr == VG_OK && U.bad == 0);
         fprintf(stderr, "  dumped %d members (%llu bytes) under %s\n", U.files, (unsigned long long)U.bytes, dump);
