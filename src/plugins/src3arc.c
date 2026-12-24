@@ -33,8 +33,9 @@
  *   alternating from INFO and ending with DATA exactly at the end, at least one pair.
  *
  * CRIBKS 1: Criterion's sound banks in Black (the .bks files of levels/<level> and sound/streams): headerless sample data
- *   in 2,048-byte units. ONE SIDE INPUT: the .ssh file of the same name beside it (Ambience.ssh for Ambience.bks), the
- *   bank's index: a 32-byte head (8 bytes of id, a 32-bit 0, a 32-bit 5, a 32-bit 0x4000, a byte 1, the channel count,
+ *   in 2,048-byte units. ONE SIDE INPUT, the bank's index: the .ssh file of the same name beside it (Ambience.ssh for
+ *   Ambience.bks), or, for a level's Music.bks (which has no .ssh), the level's LevelDat.bin, whose last bytes are the
+ *   index (found as the index of the fewest entries that ends exactly at the file's end). The index: a 32-byte head (8 bytes of id, a 32-bit 0, a 32-bit 5, a 32-bit 0x4000, a byte 1, the channel count,
  *   the 16-bit entry count E, the 32-bit head size 32, a 32-bit 0) and E entries of 8 bytes (16-bit: the sound's start
  *   and length in 2,048-byte units, its sample rate, 0). MEMBERS: "<entry, 4 digits>.snd" at start x 2048, length x 2048
  *   bytes (a sound's last unit carries its own padding). Refused unless the index's sounds tile the bank exactly: the
@@ -47,10 +48,10 @@
  *     the level data after the last record stays. Members "<index, 3 digits>.dds".
  *   Xbox (the other .xbd files): "KNHC" (CHNK reversed), version 1, the chunk count C (1 to 64), then C chunks back to
  *     back to exactly the end, each a reversed four-character tag ("LSER" for RESL, "LNYD" DYNL, "LGNL" LNGL, "RAHC" CHAR,
- *     "SBOD" DOBS, "SYHP" PHYS, "LTOI" IOTL), a 32-bit size and that many bytes. The RESL chunk holds the level's
- *     textures as one whole Xbox packed resource file ("XPR0", its total size T, its header size H, the resource headers,
+ *     "SBOD" DOBS, "SYHP" PHYS, "LTOI" IOTL; common.xbd's "CSER" RESC, "CNYD", "RDHS", "SMRA", "CGNL"), a 32-bit size
+ *     and that many bytes. The first RESL or RESC chunk holds the level's textures as one whole Xbox packed resource file ("XPR0", its total size T, its header size H, the resource headers,
  *     the data: T bytes in all, T and H multiples of 2,048), found by its signature inside the chunk (padding of 0xCD
- *     before it). MEMBERS: "<n, 2 digits>.xpr" for every such file inside RESL, in order (one in each real level); the rest
+ *     before it). MEMBERS: "<n, 2 digits>.xpr" for every such file inside that chunk, in order (one in each real level); the rest
  *     of the level (its geometry, objects, physics, strings) stays in the container, as ruling 3 of 12-22 has it.
  *   Recognised: either layout (the PC layout's first record at 0; the Xbox layout's chunks reaching the end exactly).
  */
@@ -317,17 +318,44 @@ static int vce_walk(const vg_reader *c, ents *l)
 #define BKS_UNIT 2048u
 #define BKS_HEAD 32u
 
-static int bks_walk(const vg_reader *c, const vg_reader *ssh, ents *l, char *err, size_t errlen)
+/* the index's place in the side input: the whole side (a .ssh), else an index ending exactly at the side's end (a
+ * level's LevelDat.bin carries its Music.bks index last), the fewest entries first; 1 when found */
+static int bks_index(const vg_reader *ssh, uint64_t *at, unsigned *ne)
 {
     unsigned char h[BKS_HEAD];
-    if (rd(ssh, 0, h, BKS_HEAD) != VG_OK) { seterr(err, errlen, "cribks: the index (.ssh) is shorter than its head"); return 0; }
-    const unsigned ne = le16(h + 22);
-    if (le32(h + 8) != 0 || le32(h + 12) != 5 || le32(h + 24) != BKS_HEAD || ne == 0
-        || ssh->size != BKS_HEAD + (uint64_t)ne * 8) {
-        seterr(err, errlen, "cribks: the side input is not a Black .ssh index (head or size)");
+    if (rd(ssh, 0, h, BKS_HEAD) == VG_OK && le32(h + 8) == 0 && le32(h + 12) == 5 && le32(h + 24) == BKS_HEAD && le16(h + 22)
+        && ssh->size == BKS_HEAD + (uint64_t)le16(h + 22) * 8) {
+        *at = 0;
+        *ne = le16(h + 22);
+        return 1;
+    }
+    const uint64_t tail_max = BKS_HEAD + 8ull * 65535;
+    const uint64_t tn = ssh->size < tail_max ? ssh->size : tail_max;
+    if (tn < BKS_HEAD + 8) return 0;
+    unsigned char *t = grab(ssh, ssh->size - tn, tn);
+    if (!t) return 0;
+    int found = 0;
+    for (unsigned e = 1; e <= 65535 && BKS_HEAD + 8ull * e <= tn && !found; ++e) {
+        const unsigned char *q = t + (tn - BKS_HEAD - 8ull * e);
+        if (le32(q + 8) == 0 && le32(q + 12) == 5 && le32(q + 24) == BKS_HEAD && le16(q + 22) == e) {
+            *at = ssh->size - BKS_HEAD - 8ull * e;
+            *ne = e;
+            found = 1;
+        }
+    }
+    free(t);
+    return found;
+}
+
+static int bks_walk(const vg_reader *c, const vg_reader *ssh, ents *l, char *err, size_t errlen)
+{
+    uint64_t ia;
+    unsigned ne;
+    if (!bks_index(ssh, &ia, &ne)) {
+        seterr(err, errlen, "cribks: the side input is not a Black .ssh index, nor ends with one");
         return 0;
     }
-    unsigned char *t = grab(ssh, BKS_HEAD, (uint64_t)ne * 8);
+    unsigned char *t = grab(ssh, ia + BKS_HEAD, (uint64_t)ne * 8);
     if (!t) { seterr(err, errlen, "cribks: the index does not read"); return 0; }
     uint64_t pos = 0;
     int ok = 1;
@@ -430,7 +458,7 @@ static int cocxbox_walk(const vg_reader *c, ents *l)
         for (int k = 0; k < 4; ++k) if (t[k] < 'A' || t[k] > 'Z') return 0;
         const uint64_t n = le32(t + 4);
         if (n > c->size - pos - 8) return 0;
-        if (!memcmp(t, "LSER", 4) && !have) { resl = pos + 8; resl_n = n; have = 1; }
+        if ((!memcmp(t, "LSER", 4) || !memcmp(t, "CSER", 4)) && !have) { resl = pos + 8; resl_n = n; have = 1; }
         pos += 8 + n;
     }
     if (pos != c->size) return 0;

@@ -7,13 +7,14 @@
  *     past the end, another version, an RLE size under 4.
  *   HWWXD, HWVCE: chunk chains (three tracks; three lines, one with text). Refused: a chain that misses the end, a wrong tag,
  *     a size past the end, VCE pairs out of order.
- *   CRIBKS: a bank of 3 sounds in 2,048-byte units and its .ssh; refused: an index that leaves a gap, one shorter than the
- *     bank, a head of another size, never recognised by bytes.
+ *   CRIBKS: a bank of 3 sounds in 2,048-byte units and its .ssh, and the same index at the end of a LevelDat.bin;
+ *     refused: an index that leaves a gap, one shorter than the bank, a head of another size or version, an index not at
+ *     the side's very end; never recognised by bytes.
  *   COCXBD 2: the PC layout listed as version 1 lists it; the Xbox layout's KNHC chunks with an XPR0 file in RESL behind
  *     0xCD padding, a false "XPR0" whose sizes are not 2,048 multiples skipped; refused: chunks that miss the end.
  * Random damage over each: refused or listed, never a crash.
  * Extra arguments: real files (each must be recognised and listed by one of the plugins; a .bks takes the .ssh of the
- * same name beside it); the member count, the bytes listed and the file's size are printed. */
+ * same name beside it, a level's Music.bks its LevelDat.bin); the member count, the bytes listed and the file's size are printed. */
 #include "ptest.h"
 
 #include <fcntl.h>
@@ -249,6 +250,14 @@ static void test_bks(void)
     w32(s + 12, 6); CHECK(list_side(P, B, n, s, sizeof s, &L, err, sizeof err) == VG_ERR); w32(s + 12, 5);
     w16(s + 50, 0); CHECK(list_side(P, B, n, s, sizeof s, &L, err, sizeof err) == VG_ERR); w16(s + 50, 1);
     CHECK(list_side(P, B, n, s, sizeof s, &L, err, sizeof err) == VG_OK);
+    /* a level's LevelDat.bin: other data, then the index last */
+    static unsigned char ld[300 + sizeof s];
+    memset(ld, 0, 300);
+    w32(ld + 100, 5); w32(ld + 112, 32);                       /* (a decoy: no entry count, never at the end) */
+    memcpy(ld + 300, s, sizeof s);
+    CHECK(list_side(P, B, n, ld, sizeof ld, &L, err, sizeof err) == VG_OK && L.n == 3 && has(&L, "0001.snd", 2 * 2048, 5 * 2048));
+    CHECK(list_side(P, B, n, ld, sizeof ld - 1, &L, err, sizeof err) == VG_ERR);  /* not at the very end */
+    ld[300 + 12] = 6; CHECK(list_side(P, B, n, ld, sizeof ld, &L, err, sizeof err) == VG_ERR); ld[300 + 12] = 5;
     unsigned char d[sizeof s];
     for (int k = 0; k < 400; ++k) {
         memcpy(d, s, sizeof s);
@@ -306,6 +315,9 @@ static void test_cocxbd(void)
     w32(A + 8, 4); CHECK(!recog(P, A, n)); w32(A + 8, 3);
     w32(r + x + 4, 3 * 2048); CHECK(list(P, A, n, &L) == VG_OK && L.n == 1 && has(&L, "00.xpr", resl + 8 + x + 100, 2048)); w32(r + x + 4, 2 * 2048);
     A[12] = 'r'; CHECK(!recog(P, A, n)); A[12] = 'R';
+    memcpy(A + resl, "CSER", 4); CHECK(list(P, A, n, &L) == VG_OK && L.n == 1 && has(&L, "00.xpr", resl + 8 + x, 2 * 2048));   /* common.xbd's RESC */
+    memcpy(A + resl, "LSEX", 4); CHECK(list(P, A, n, &L) == VG_OK && L.n == 0);                                               /* no resource chunk */
+    memcpy(A + resl, "LSER", 4);
     CHECK(recog(P, A, n));
     damage(P, A, n);
 }
@@ -348,6 +360,8 @@ static void real(const char *path)
     if (pl > 4 && !strcasecmp(path + pl - 4, ".bks")) {
         char s[4096];
         snprintf(s, sizeof s, "%.*s.ssh", (int)(pl - 4), path);
+        if (access(s, R_OK) != 0 && pl > 9 && !strcasecmp(path + pl - 9, "Music.bks"))
+            snprintf(s, sizeof s, "%.*sLevelDat.bin", (int)(pl - 9), path);
         if (!open_reader(s, &fs, &rs)) { CHECK(!"the .ssh opens"); close(f.fd); return; }
         who = "CRIBKS";
         rc = vg_plugin_cribks.list_sides(&r, &rs, on_member, &L, err, sizeof err);
