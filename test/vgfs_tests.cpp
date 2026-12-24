@@ -18138,4 +18138,28 @@ TEST(arc_src3_banks_and_packs_through_the_host) {
         CHECK(X.Ok && X.C.size() == 300 && (M = NxFind(X.Ms, "HOSTPACK/1234abcd")) && M->size == 300 && X.C[1] == A[Base + 1]);
         CHECK(X.R.size() >= 48 && std::memcmp(X.R.data() + X.R.size() - 48, "VGEATPK3", 8) == 0);
     }
+    // EALZC 1: a whole file in one JDLZ block made by EA's own encoder, decoded and made again through the host
+    {
+        std::vector<uint8_t> Dec(5000);
+        for (size_t I = 0; I < Dec.size(); ++I) Dec[I] = uint8_t("bundle solid texture "[(I * 3 + I / 41) % 21]);
+        std::vector<uint8_t> A(Dec.size() * 2 + 4096);
+        const long N = eajdlz_ea(Dec.data(), Dec.size(), 0, A.data(), A.size());
+        CHECK(N > 16);
+        if (N > 16) {
+            A.resize(size_t(N));
+            NxCoded X = NxRound("EALZC", 1, A);
+            CHECK(X.Ok && X.C == Dec && X.Ms.size() == 1 && X.Ms[0].path == "data" && X.Ms[0].where == VG_IN_CONTENT);
+            CHECK(X.R.size() >= 48 && std::memcmp(X.R.data() + X.R.size() - 48, "VGEALZC1", 8) == 0);
+        }
+    }
+    // PIKBUN 1: Pikmin's bundle of two named files, the second's name filling its field
+    {
+        auto B32 = [](std::vector<uint8_t> &B, uint32_t V) { for (int K = 3; K >= 0; --K) B.push_back(uint8_t(V >> (8 * K))); };
+        std::vector<uint8_t> A;
+        B32(A, 2);
+        B32(A, 1); B32(A, 6); B32(A, 8); A.insert(A.end(), { 'a', '/', 'b', '.', 'b', 't', 'i', 0 }); A.insert(A.end(), 6, 0x42);
+        B32(A, 1); B32(A, 3); B32(A, 4); A.insert(A.end(), { 'c', '.', 'b', 't' }); A.insert(A.end(), 3, 0x43);
+        CHECK(ListOf("PIKBUN", 1, A) && (M = NxFind(Ms, "a/b.bti")) && M->extents[0].at == 24 && M->size == 6
+              && (M = NxFind(Ms, "c.bt")) && M->extents[0].at == 46 && M->size == 3);
+    }
 }
