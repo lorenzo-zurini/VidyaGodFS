@@ -18038,7 +18038,7 @@ TEST(arc_migfix2_vfs4a3_and_upkg5_through_the_host) {
 // ==========================================================================
 // arc-src2 (12-24): the sources round's plugins through the host (their own tests: test/plugins/test_<name>.c).
 // VAGWAD 1: a Jak II voice-stream file (a stereo pGAV stream in 8 KiB channel blocks, a zero sector, a mono stream)
-// listed as 0000.vag and 0001.vag.
+// listed as 0000.vag and 0001.vag. SH4BIN 1: a Silent Hill 4 data pack (a count, offsets, files at 128) listed.
 // ==========================================================================
 static bool Src2List(const char *Name, uint32_t V, const std::vector<uint8_t> &F, std::vector<plugins::Member> &Ms) {
     const vg_plugin *Pl = plugins::Find(Name, V);
@@ -18067,5 +18067,15 @@ TEST(arc_src2_plugins_through_the_host) {
         const plugins::Member *A = NxFind(Ms, "0000.vag"), *B = NxFind(Ms, "0001.vag");
         CHECK(A && A->size == 32768 && A->extents[0].at == 0);
         CHECK(B && B->size == 48 + 5008 && B->extents[0].at == M);
+    }
+    {   // ---- SH4BIN 1: 2 files, the first at 128, the second at 256, to the end
+        std::vector<uint8_t> F(400, 0);
+        L32(F, 0, 2); L32(F, 4, 128); L32(F, 8, 256);
+        for (size_t I = 128; I < F.size(); ++I) F[I] = uint8_t(I);
+        std::vector<plugins::Member> Ms;
+        CHECK(Src2List("SH4BIN", 1, F, Ms) && Ms.size() == 2);
+        const plugins::Member *A = NxFind(Ms, "0000.bin"), *B = NxFind(Ms, "0001.bin");
+        CHECK(A && A->size == 128 && A->extents[0].at == 128);
+        CHECK(B && B->size == 144 && B->extents[0].at == 256);
     }
 }

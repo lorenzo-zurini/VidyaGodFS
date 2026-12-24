@@ -519,6 +519,7 @@ extern const vg_plugin vg_plugin_upkg5;
 /* (end arc-migfix2) */
 /* arc-src2 */
 extern const vg_plugin vg_plugin_vagwad;
+extern const vg_plugin vg_plugin_sh4bin;
 /* (end arc-src2) */
 /* (end archives-1221) */
 const vg_plugin *const vg_plugins[] = {
@@ -816,6 +817,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_sga,
     &vg_plugin_sh3arc,
     &vg_plugin_sh4arc,
+    &vg_plugin_sh4bin,
     &vg_plugin_shimsdb,
     &vg_plugin_sovl,
     &vg_plugin_squashfs,
