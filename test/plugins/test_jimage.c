@@ -35,7 +35,7 @@ static unsigned char A[1024];
 static size_t I0, LOC0, STR0;
 /* strings: 0 "", 1 "java.base", 11 "java/lang", 21 "Object", 28 "class", 34 "module-info" */
 static const char STRS[] = "\0java.base\0java/lang\0Object\0class\0module-info";
-static size_t loc(unsigned char *p, uint32_t mod, uint32_t par, uint32_t base, uint32_t ext, uint32_t off, uint32_t size)
+static size_t loc(unsigned char *p, uint32_t mod, uint32_t par, uint32_t base, uint32_t ext, uint32_t off, uint32_t size, uint32_t csize)
 {
     size_t k = 0;
     p[k++] = 1 << 3; p[k++] = (unsigned char)mod;
@@ -43,6 +43,7 @@ static size_t loc(unsigned char *p, uint32_t mod, uint32_t par, uint32_t base, u
     p[k++] = 3 << 3; p[k++] = (unsigned char)base;
     if (ext) { p[k++] = 4 << 3; p[k++] = (unsigned char)ext; }
     p[k++] = 5 << 3 | 1; p[k++] = (unsigned char)(off >> 8); p[k++] = (unsigned char)off;
+    if (csize) { p[k++] = 6 << 3; p[k++] = (unsigned char)csize; }
     p[k++] = 7 << 3 | 1; p[k++] = (unsigned char)(size >> 8); p[k++] = (unsigned char)size;
     p[k++] = 0;
     return k;
@@ -53,9 +54,9 @@ static size_t make(void)
     const uint32_t T = 3;
     unsigned char L[128];
     size_t l0 = 0, o[3];
-    o[0] = l0; l0 += loc(L + l0, 1, 11, 21, 28, 0, 300);
-    o[1] = l0; l0 += loc(L + l0, 1, 0, 34, 28, 300, 50);
-    o[2] = l0; l0 += loc(L + l0, 1, 11, 21, 0, 350, 0);
+    o[0] = l0; l0 += loc(L + l0, 1, 11, 21, 28, 0, 300, 0);
+    o[1] = l0; l0 += loc(L + l0, 1, 0, 34, 28, 300, 80, 50);   /* (compressed: 50 bytes stored, 80 when inflated) */
+    o[2] = l0; l0 += loc(L + l0, 1, 11, 21, 0, 0, 0, 0);
     w32(A, 0xCAFEDADAu); w32(A + 4, 0x00010000u); w32(A + 12, T); w32(A + 16, T); w32(A + 20, (uint32_t)l0); w32(A + 24, sizeof STRS);
     for (uint32_t k = 0; k < T; ++k) { w32(A + 28 + 4 * k, k); w32(A + 28 + 4 * T + 4 * k, (uint32_t)o[k]); }
     LOC0 = 28 + 8 * T;
