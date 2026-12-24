@@ -18177,4 +18177,15 @@ TEST(arc_src2_plugins_through_the_host) {
         const plugins::Member *A = NxFind(Ms, "0000.snd"), *B = NxFind(Ms, "0001.snd");
         CHECK(A && A->size == 30 && A->extents[0].at == 0x78 && B && B->size == 20 && B->extents[0].at == 0x78 + 30);
     }
+    {   // ---- PVOL 1: one 20-byte file in a VBLK at 8, the index at 36
+        std::vector<uint8_t> F(36, 0);
+        std::memcpy(&F[0], "PVOL", 4); L32(F, 4, 36); std::memcpy(&F[8], "VBLK", 4); L32(F, 12, 20 | 0x80000000u);
+        for (size_t I = 16; I < 36; ++I) F[I] = uint8_t(I);
+        const std::string Nm("a.cs"); F.insert(F.end(), { 'v', 'o', 'l', 's', 5, 0, 0, 0 }); F.insert(F.end(), Nm.begin(), Nm.end()); F.push_back(0); F.push_back(0);
+        const size_t V = F.size(); F.resize(V + 8 + 17, 0); std::memcpy(&F[V], "voli", 4); L32(F, V + 4, 17); L32(F, V + 8 + 8, 8); L32(F, V + 8 + 12, 20);
+        std::vector<plugins::Member> Ms;
+        CHECK(Src2List("PVOL", 1, F, Ms) && Ms.size() == 1);
+        const plugins::Member *A = NxFind(Ms, "a.cs");
+        CHECK(A && A->size == 20 && A->extents[0].at == 16);
+    }
 }
