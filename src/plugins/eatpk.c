@@ -1,4 +1,4 @@
-/* eatpk.c - the EATPK format plugin, version 1 (vgplugin.h): the compressed texture packs of EA Black Box's bChunk
+/* eatpk.c - the EATPK format plugin, version 1 (vgplugin.h; versions 2 to 4 below): the compressed texture packs of EA Black Box's bChunk
  * files (Need for Speed Underground 2 and Most Wanted: CARS/<car>/TEXTURES.BIN and VINYLS.BIN). Listed only: every
  * texture's compressed block is one range of the file, kept as ITS OWN UNIT ("<hash>.huff" or "<hash>.jdlz") until a
  * later version decodes EA's HUFF and JDLZ codecs. It reads no side inputs.
@@ -424,5 +424,138 @@ const vg_plugin vg_plugin_eatpk3 = {
     VG_PLUGIN_ABI, "EATPK", 3,
     "EA bChunk texture pack (NFS Underground 2 / Most Wanted): every texture's HUFF or JDLZ block decoded, made again by EA's own encoders",
     tpk_recognise, tpk2_list, tpk3_decode, tpk3_encoded_size, tpk3_encoder_open, xs_encode, xs_encoder_close,
+    0, NULL, NULL, NULL, NULL   /* no side inputs */
+};
+
+/* ---- EATPK 4: uncompressed texture packs, and texture packs inside other bChunk files (arc-src3, 12-24) ---------------
+ *
+ * Version 4 takes every file version 3 takes, listed and decoded exactly as version 3 does, and two more kinds:
+ *   - UNCOMPRESSED texture packs (NFS Underground's Tracks/TEX*TRACK.BIN and the packs in its stream bundles,
+ *     Underground 2's FRONTEND/ENVMAPS/Showroom.bin): the pack's header holds no block table (0x33310003) but texture
+ *     entries (0x33310004), 124 bytes a texture: 12 bytes, its name (24 bytes, NUL-padded), its hash (+36), a class hash,
+ *     a word, the offset of its pixels (+48) from the DATA BASE, a word, their size (+56), then its dimensions and
+ *     format. The data base is the start of the pack's 0x33320002 data rounded up to a multiple of 128 in the file (the
+ *     bytes before it are 0x11 padding). Every texture is one STORED piece, "<pack>/<hash, 8 hex digits>" as version 2
+ *     names them, in table order, which must be offset order (no two overlapping, all inside the data).
+ *   - BUNDLES: bChunk files that do not begin with a texture pack (the .BUN files of the three games' GLOBAL, NIS and
+ *     TRACKS folders): chunks that walk to the file's end exactly, holding at least one texture pack at any depth (8
+ *     levels). The packs' textures are the members; the bundle's models, scenery, animations and the rest stay in the
+ *     record, as ruling 3 of 12-22 keeps level data plain. A bChunk file with no texture pack (a car's GEOMETRY.BIN) is
+ *     not this format's.
+ * RECORD LAYOUT: EATPK/3 unchanged (XSEG/1 with magic "VGEATPK3"; an uncompressed texture is a stored piece, which
+ * XSEG/1 already writes), so the EATPK/3 capability closes version 4's records. Versions 1 to 3 stay. */
+
+#define TPK_RAW_ENTRY 124u
+
+static int pack4(const vg_reader *c, uint64_t start, uint64_t a, uint64_t b, unsigned *packs, xs_parse *P, char *err, size_t errlen)
+{
+    uint64_t hat, hn, dat, dn, nat, nn, tat, tn, d2at, d2n;
+    if (!child(c, a, b, 0xB3310000u, &hat, &hn) || !child(c, a, b, 0xB3320000u, &dat, &dn) ||
+        !child(c, dat, dat + dn, 0x33320002u, &d2at, &d2n)) {
+        seterr(err, errlen, WHO ": a texture pack without its header or data");
+        return VG_ERR;
+    }
+    if (child(c, hat, hat + hn, 0x33310003u, &tat, &tn)) return pack2(c, start, a, b, packs, P, err, errlen);
+    if (!child(c, hat, hat + hn, 0x33310004u, &tat, &tn)) {
+        seterr(err, errlen, WHO ": a texture pack with neither a block table nor texture entries");
+        return VG_ERR;
+    }
+    char name[29] = "pack";
+    unsigned char nb[32];
+    if (child(c, hat, hat + hn, 0x33310001u, &nat, &nn) && nn >= 32 && rd(c, nat, nb, 32) == VG_OK) {
+        size_t k = 0;
+        while (k < 28 && nb[4 + k] >= 0x20 && nb[4 + k] < 0x7F && nb[4 + k] != '/' && nb[4 + k] != '\\') { name[k] = (char)nb[4 + k]; ++k; }
+        name[k] = 0;
+        if (!k) strcpy(name, "pack");
+    }
+    if ((*packs)++) { size_t l = strlen(name); snprintf(name + (l > 20 ? 20 : l), 9, "~%u", *packs); }
+    if (tn % TPK_RAW_ENTRY || tn > TPK_TABLE_MAX) { seterr(err, errlen, WHO ": texture entries of %llu bytes (124 a texture)", (unsigned long long)tn); return VG_ERR; }
+    const uint64_t base = (d2at + 127) / 128 * 128, end = d2at + d2n;
+    if (base > end) { seterr(err, errlen, WHO ": a texture pack's data ends before its base"); return VG_ERR; }
+    unsigned char *t = malloc(tn ? (size_t)tn : 1);
+    if (!t || rd(c, tat, t, (size_t)tn) != VG_OK) { free(t); seterr(err, errlen, WHO ": the texture entries do not read"); return VG_ERR; }
+    int rc = VG_OK;
+    uint64_t pos = base;
+    for (size_t i = 0; i < tn / TPK_RAW_ENTRY && rc == VG_OK; ++i) {
+        const unsigned char *e = t + TPK_RAW_ENTRY * i;
+        const uint64_t at = base + le32(e + 48), n = le32(e + 56);
+        if (at < pos || at > end || n > end - at) {
+            seterr(err, errlen, WHO ": texture %zu's pixels lie outside the pack's data or before the texture before it", i);
+            rc = VG_ERR;
+            break;
+        }
+        char path[64];
+        const int pl = snprintf(path, sizeof path, "%s/%08x", name, le32(e + 36));
+        xs_add(P, path, (size_t)pl, at, n, n, 0);
+        if (n) pos = at + n;
+    }
+    free(t);
+    return rc;
+}
+
+static int walk4(const vg_reader *c, uint64_t a, uint64_t b, int depth, unsigned *packs, xs_parse *P, char *err, size_t errlen)
+{
+    unsigned char h[8];
+    while (a < b) {
+        if (b - a < 8 || rd(c, a, h, 8) != VG_OK) { seterr(err, errlen, WHO ": a chunk's header runs past its parent"); return VG_ERR; }
+        const uint32_t id = le32(h);
+        const uint64_t sz = le32(h + 4);
+        if (sz > b - a - 8) { seterr(err, errlen, WHO ": a chunk runs past its parent"); return VG_ERR; }
+        if (id == 0xB3300000u) {
+            if (pack4(c, a, a + 8, a + 8 + sz, packs, P, err, errlen) != VG_OK) return VG_ERR;
+        } else if ((id & 0x80000000u) && depth < TPK_DEPTH) {
+            if (walk4(c, a + 8, a + 8 + sz, depth + 1, packs, P, err, errlen) != VG_OK) return VG_ERR;
+        }
+        a += 8 + sz;
+    }
+    return VG_OK;
+}
+
+static int parse4(const vg_reader *c, xs_parse *P, char *err, size_t errlen)
+{
+    memset(P, 0, sizeof *P);
+    unsigned packs = 0;
+    if (c->size < 8) { seterr(err, errlen, WHO ": not a bChunk file"); return VG_ERR; }
+    if (walk4(c, 0, c->size, 0, &packs, P, err, errlen) != VG_OK || P->oom || packs == 0) {
+        if (P->oom) seterr(err, errlen, WHO ": out of memory");
+        else if (!packs && err && !err[0]) seterr(err, errlen, WHO ": a bChunk file without a texture pack");
+        xs_parse_free(P);
+        return VG_ERR;
+    }
+    return VG_OK;
+}
+
+static int tpk4_recognise(const vg_reader *c)
+{
+    xs_parse P;
+    char e[8] = "";
+    if (parse4(c, &P, e, sizeof e) != VG_OK) return 0;
+    xs_parse_free(&P);
+    return 1;
+}
+static int tpk4_list(const vg_reader *c, vg_member_fn fn, void *user, char *err, size_t errlen)
+{
+    xs_parse P;
+    if (err && errlen) err[0] = 0;
+    if (parse4(c, &P, err, errlen) != VG_OK) return VG_ERR;
+    int rc = xs_list(&P, c->size, 0, WHO, fn, user, err, errlen);
+    xs_parse_free(&P);
+    return rc;
+}
+static int tpk4_decode(const vg_reader *c, vg_writer *content, vg_writer *record, char *err, size_t errlen)
+{
+    xs_parse P;
+    if (err && errlen) err[0] = 0;
+    if (parse4(c, &P, err, errlen) != VG_OK) return VG_ERR;
+    int rc = xs_decode(c, &P, MAGIC3, WHO, CODECS3, 3, NULL, content, record, NULL, err, errlen);
+    xs_parse_free(&P);
+    return rc;
+}
+
+const vg_plugin vg_plugin_eatpk4 = {
+    VG_PLUGIN_ABI, "EATPK", 4,
+    "EA bChunk texture packs (NFS Underground, Underground 2, Most Wanted), compressed or not, alone or inside bundles: every "
+    "texture listed, HUFF and JDLZ blocks decoded and made again by EA's own encoders",
+    tpk4_recognise, tpk4_list, tpk4_decode, tpk3_encoded_size, tpk3_encoder_open, xs_encode, xs_encoder_close,
     0, NULL, NULL, NULL, NULL   /* no side inputs */
 };

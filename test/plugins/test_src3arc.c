@@ -10,6 +10,9 @@
  *   CRIBKS: a bank of 3 sounds in 2,048-byte units and its .ssh, and the same index at the end of a LevelDat.bin;
  *     refused: an index that leaves a gap, one shorter than the bank, a head of another size or version, an index not at
  *     the side's very end; never recognised by bytes.
+ *   EASHPI: a set of three images out of table order, one with a chained block, one name with trailing spaces and two
+ *     alike, after "Buy ERTS"; refused: a size field off the file's, an image inside the table, a chained block past its
+ *     member, two images at one offset.
  *   COCXBD 2: the PC layout listed as version 1 lists it; the Xbox layout's KNHC chunks with an XPR0 file in RESL behind
  *     0xCD padding, a false "XPR0" whose sizes are not 2,048 multiples skipped; refused: chunks that miss the end.
  * Random damage over each: refused or listed, never a crash.
@@ -22,7 +25,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-extern const vg_plugin vg_plugin_dpig, vg_plugin_hwwxd, vg_plugin_hwvce, vg_plugin_cribks, vg_plugin_cocxbd, vg_plugin_cocxbd2;
+extern const vg_plugin vg_plugin_dpig, vg_plugin_hwwxd, vg_plugin_hwvce, vg_plugin_cribks, vg_plugin_cocxbd, vg_plugin_cocxbd2, vg_plugin_eashpi;
 
 static void w32(unsigned char *p, uint32_t v) { p[0] = (unsigned char)v; p[1] = (unsigned char)(v >> 8); p[2] = (unsigned char)(v >> 16); p[3] = (unsigned char)(v >> 24); }
 static void w16(unsigned char *p, unsigned v) { p[0] = (unsigned char)v; p[1] = (unsigned char)(v >> 8); }
@@ -322,6 +325,39 @@ static void test_cocxbd(void)
     damage(P, A, n);
 }
 
+/* ---- EASHPI ---- */
+
+static void test_shpi(void)
+{
+    const vg_plugin *P = &vg_plugin_eashpi;
+    lst L;
+    memset(A, 0, 1024);
+    memcpy(A, "SHPI", 4); w32(A + 8, 3); memcpy(A + 12, "G359", 4);
+    memcpy(A + 16, "tp00", 4); w32(A + 20, 200);
+    memcpy(A + 24, "a   ", 4); w32(A + 28, 48);
+    memcpy(A + 32, "tp00", 4); w32(A + 36, 100);
+    memcpy(A + 40, "Buy ERTS", 8);
+    A[48] = 0x7d; A[49] = 20;                                  /* a's chained block at 68 */
+    A[100] = 0x78;
+    A[200] = 0x6d;
+    const size_t n = 260;
+    w32(A + 4, (uint32_t)n);
+    CHECK(recog(P, A, n));
+    CHECK(list(P, A, n, &L) == VG_OK);
+    CHECK(L.n == 3);
+    CHECK(has(&L, "a", 48, 52));
+    CHECK(has(&L, "tp00~2", 100, 100));
+    CHECK(has(&L, "tp00", 200, 60));
+    CHECK(!recog(P, A, n - 1));                             /* the size field is not the file's */
+    w32(A + 28, 40); CHECK(!recog(P, A, n)); w32(A + 28, 48);  /* inside the table */
+    A[49] = 60; CHECK(!recog(P, A, n)); A[49] = 20;             /* the chained block past its member */
+    w32(A + 20, 100); CHECK(!recog(P, A, n)); w32(A + 20, 200);/* two at one offset: the first 0 bytes long */
+    w32(A + 8, 0); CHECK(!recog(P, A, n)); w32(A + 8, 3);
+    memset(A + 24, 0, 4); CHECK(list(P, A, n, &L) == VG_OK && has(&L, "0001", 48, 52)); memcpy(A + 24, "a   ", 4);
+    CHECK(recog(P, A, n));
+    damage(P, A, n);
+}
+
 /* ---- real files ---- */
 
 typedef struct fr { int fd; } fr;
@@ -350,7 +386,7 @@ static void real(const char *path)
     fr f, fs;
     vg_reader r, rs;
     if (!open_reader(path, &f, &r)) { CHECK(!"real file opens"); return; }
-    const vg_plugin *ps[] = { &vg_plugin_dpig, &vg_plugin_hwwxd, &vg_plugin_hwvce, &vg_plugin_cocxbd2 };
+    const vg_plugin *ps[] = { &vg_plugin_dpig, &vg_plugin_hwwxd, &vg_plugin_hwvce, &vg_plugin_cocxbd2, &vg_plugin_eashpi };
     lst L;
     memset(&L, 0, sizeof L);
     char err[256] = "";
@@ -367,7 +403,7 @@ static void real(const char *path)
         rc = vg_plugin_cribks.list_sides(&r, &rs, on_member, &L, err, sizeof err);
         close(fs.fd);
     } else {
-        for (size_t i = 0; i < 4 && !who; ++i)
+        for (size_t i = 0; i < 5 && !who; ++i)
             if (ps[i]->recognise(&r)) { who = ps[i]->name; rc = ps[i]->list(&r, on_member, &L, err, sizeof err); }
     }
     CHECK(who != NULL && rc == VG_OK);
@@ -382,6 +418,7 @@ int main(int argc, char **argv)
     test_hw();
     test_bks();
     test_cocxbd();
+    test_shpi();
     for (int i = 1; i < argc; ++i) real(argv[i]);
     return PTEST_DONE();
 }

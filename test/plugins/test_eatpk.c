@@ -18,6 +18,13 @@
  *   vgfs_ptest_eatpk FILE…          real TEXTURES.BIN / VINYLS.BIN files: listed (version 1)
  *   vgfs_ptest_eatpk -2 FILE…       the same, decoded and made again bit for bit (version 2)
  *   vgfs_ptest_eatpk -3 FILE…       the same with version 3 (EA's own encoders)
+ *   vgfs_ptest_eatpk -4 FILE…       the same with version 4 (also uncompressed packs and bundles: NFS U's TEX*TRACK.BIN,
+ *                                   the .BUN files)
+ *
+ * Version 4: an uncompressed pack (stored textures from the 128-aligned data base, the record only the bytes around
+ * them), a bundle (padding, a model chunk, a section holding an uncompressed pack, a compressed pack) decoded and made
+ * again; refused: textures out of offset order, a texture past the data, a file of models only; version 3's files give
+ * version 3's very content and record.
  */
 #include "pxseg.h"
 #include "eacodec.h"
@@ -455,9 +462,149 @@ static void version3(void)
     XMAGIC = M1;
 }
 
+/* ---- version 4: uncompressed packs and bundles (arc-src3) -------------------------------------------------------------- */
+
+/* an uncompressed pack at the buffer's end: n textures of sizes sz[] (bytes from tex[]), hashes 0xD0000001 + k, laid out
+ * from the data base (the 0x33320002 data rounded up to 128 in the file) 128-aligned; swap: entries 0 and 1 swapped in the
+ * table (offset order broken); past: the last texture's size one past the data */
+static void raw_pack(ptest_buf *b, const char *name, const unsigned char *tex, const size_t *sz, int n, int swap, int past)
+{
+    const size_t start = b->n;
+    w32(b, 0xB3300000u); w32(b, 0);
+    const size_t h = b->n;
+    w32(b, 0xB3310000u); w32(b, 0);
+    w32(b, 0x33310001u); w32(b, 124); w32(b, 4);
+    for (int i = 0; i < 120; ++i) w8(b, i < (int)strlen(name) ? (unsigned char)name[i] : 0);
+    w32(b, 0x33310004u); w32(b, 124 * (uint32_t)n);
+    const size_t tab = b->n;
+    for (int i = 0; i < 124 * n; ++i) w8(b, 0);
+    w32(b, 0x33310005u); w32(b, 32 * (uint32_t)n); for (int i = 0; i < 32 * n; ++i) w8(b, 0);
+    p32(b->p + h + 4, (uint32_t)(b->n - h - 8));
+    const size_t d = b->n;
+    w32(b, 0xB3320000u); w32(b, 0);
+    w32(b, 0x33320002u); w32(b, 0);
+    while (b->n % 128) w8(b, 0x11);
+    const size_t base = b->n;
+    uint32_t off[8];
+    for (int k = 0; k < n; ++k) {
+        while ((b->n - base) % 128) w8(b, 0x22);
+        off[k] = (uint32_t)(b->n - base);
+        ptest_buf_write(b, tex, sz[k]);
+        tex += sz[k];
+    }
+    for (int k = 0; k < n; ++k) {
+        const int j = swap && k < 2 ? 1 - k : k;
+        unsigned char *e = b->p + tab + 124 * (size_t)j;
+        for (int i = 0; i < 23 && name[i]; ++i) e[12 + i] = (unsigned char)"TEXTURE_NAME_PADDED____"[i];
+        p32(e + 36, 0xD0000001u + (uint32_t)k); p32(e + 48, off[k]); p32(e + 56, (uint32_t)sz[k] + (past && k == n - 1 ? 1 : 0));
+    }
+    p32(b->p + d + 12, (uint32_t)(b->n - d - 16)); p32(b->p + d + 4, (uint32_t)(b->n - d - 8));
+    p32(b->p + start + 4, (uint32_t)(b->n - start - 8));
+}
+
+static void version4(void)
+{
+    const vg_plugin *P1 = P;
+    const char *M1 = XMAGIC;
+    const vg_plugin *P3 = vg_plugin_find("EATPK", 3);
+    P = vg_plugin_find("EATPK", 4);
+    XMAGIC = "VGEATPK3";   /* (version 4 writes EATPK/3's record layout) */
+    CHECK(P != NULL && P->decode != NULL && P3 != NULL);
+    if (!P || !P3) { P = P1; XMAGIC = M1; return; }
+    unsigned char *tex = malloc(9000);
+    for (size_t i = 0; i < 9000; ++i) tex[i] = (unsigned char)(i * 31 + i / 77);
+    const size_t sz[3] = { 3000, 1000, 4500 };
+    listing l;
+    char err[256];
+    ptest_buf cont, rec;
+    {   /* an uncompressed pack alone (TEX1002TRACK.BIN): stored textures, the record only the bytes around them */
+        ptest_buf x = { 0 };
+        raw_pack(&x, "TRACK", tex, sz, 3, 0, 0);
+        w32(&x, 0); w32(&x, 40); for (int i = 0; i < 40; ++i) w8(&x, 0);   /* (a padding chunk after it) */
+        ptest_mem m;
+        vg_reader r = ptest_reader(&m, x.p, x.n);
+        CHECK(P->recognise(&r));
+        CHECK(!P3->recognise(&r));
+        CHECK(do_list(x.p, x.n, NULL, &l, err) == VG_OK && l.order_ok && l.parents_ok);
+        CHECK(round_trip("eatpk4-raw", x.p, x.n, NULL, &cont, &rec, 100));
+        CHECK(member_is(&l, &cont, "TRACK/d0000001", tex, 3000) && member_is(&l, &cont, "TRACK/d0000002", tex + 3000, 1000));
+        CHECK(member_is(&l, &cont, "TRACK/d0000003", tex + 4000, 4500));
+        xs_stats st = xrec_stats(&rec);
+        CHECK(st.stored == 3 && st.coded == 0 && st.raw == 0 && cont.n == 8500);
+        const lmember *a = find_member(&l, "TRACK/d0000001");
+        CHECK(a && a->at % 128 == 0);
+        free_listing(&l); free(cont.p); free(rec.p); free(x.p);
+        x = (ptest_buf){ 0 };
+        raw_pack(&x, "TRACK", tex, sz, 3, 1, 0);           /* the table out of offset order */
+        CHECK(do_list(x.p, x.n, NULL, &l, err) == VG_ERR && strstr(err, "before the texture"));
+        free_listing(&l); free(x.p);
+        x = (ptest_buf){ 0 };
+        raw_pack(&x, "TRACK", tex, sz, 3, 0, 1);           /* the last texture one byte past the data */
+        CHECK(do_list(x.p, x.n, NULL, &l, err) == VG_ERR && strstr(err, "outside"));
+        free_listing(&l); free(x.p);
+    }
+    {   /* a bundle: padding, a model chunk, an uncompressed pack inside a section, a compressed pack, padding */
+        ptest_buf x = { 0 };
+        w32(&x, 0); w32(&x, 8); for (int i = 0; i < 8; ++i) w8(&x, 0);
+        w32(&x, 0x80134000u); w32(&x, 28); w32(&x, 0x00134001u); w32(&x, 20); for (int i = 0; i < 20; ++i) w8(&x, (unsigned)(0x40 + i));
+        const size_t sec = x.n;
+        w32(&x, 0x80034100u); w32(&x, 0);
+        w32(&x, 0x00034101u); w32(&x, 12); for (int i = 0; i < 12; ++i) w8(&x, 0x33);
+        raw_pack(&x, "STREAM", tex, sz, 2, 0, 0);
+        p32(x.p + sec + 4, (uint32_t)(x.n - sec - 8));
+        unsigned char *t2 = malloc(20000);
+        for (size_t i = 0; i < 20000; ++i) t2[i] = (unsigned char)("decal carbon vinyl "[(i * 5 + i / 40) % 19]);
+        ptest_buf blk[1] = { ea_huff_block(t2, 20000) };
+        const size_t dec[1] = { 20000 };
+        ptest_buf cp = pack_of(blk, dec, 1);
+        ptest_buf_write(&x, cp.p, cp.n);
+        w32(&x, 0); w32(&x, 4); w32(&x, 0);
+        ptest_mem m;
+        vg_reader r = ptest_reader(&m, x.p, x.n);
+        CHECK(P->recognise(&r));
+        CHECK(!P3->recognise(&r));
+        CHECK(do_list(x.p, x.n, NULL, &l, err) == VG_OK && l.order_ok && l.parents_ok);
+        CHECK(round_trip("eatpk4-bundle", x.p, x.n, NULL, &cont, &rec, 100));
+        CHECK(member_is(&l, &cont, "STREAM/d0000001", tex, 3000) && member_is(&l, &cont, "STREAM/d0000002", tex + 3000, 1000));
+        CHECK(member_is(&l, &cont, "VINYLS~2/a0000001", t2, 20000));
+        xs_stats st = xrec_stats(&rec);
+        CHECK(st.stored == 2 && st.coded == 1 && st.raw == 0);
+        xdamaged_records(x.p, x.n, &cont, &rec, NULL);
+        fuzz(x.p, x.n, NULL, 40);
+        free_listing(&l); free(cont.p); free(rec.p);
+        r.size = x.n - 1;                                     /* the last chunk cut short */
+        CHECK(!P->recognise(&r));
+        free(x.p); free(cp.p); free(blk[0].p); free(t2);
+    }
+    {   /* a bChunk file of models only (a car's GEOMETRY.BIN): not this format's */
+        ptest_buf x = { 0 };
+        w32(&x, 0x80134000u); w32(&x, 28); w32(&x, 0x00134001u); w32(&x, 20); for (int i = 0; i < 20; ++i) w8(&x, (unsigned)i);
+        w32(&x, 0); w32(&x, 8); for (int i = 0; i < 8; ++i) w8(&x, 0);
+        ptest_mem m;
+        vg_reader r = ptest_reader(&m, x.p, x.n);
+        CHECK(!P->recognise(&r));
+        CHECK(do_list(x.p, x.n, NULL, &l, err) == VG_ERR && strstr(err, "without a texture pack"));
+        free_listing(&l); free(x.p);
+    }
+    {   /* version 3's files list and decode as under version 3: the same content and record */
+        ptest_buf x = { 0 }, c3, r3;
+        put_pack(&x, "CARTEXTURES", 0);
+        CHECK(round_trip("eatpk4-v3file", x.p, x.n, NULL, &cont, &rec, 30));
+        P = P3;
+        CHECK(round_trip("eatpk3-v3file", x.p, x.n, NULL, &c3, &r3, 30));
+        P = vg_plugin_find("EATPK", 4);
+        CHECK(cont.n == c3.n && rec.n == r3.n && !memcmp(cont.p, c3.p, cont.n) && !memcmp(rec.p, r3.p, rec.n));
+        free(cont.p); free(rec.p); free(c3.p); free(r3.p); free(x.p);
+    }
+    free(tex);
+    P = P1;
+    XMAGIC = M1;
+}
+
 int main(int argc, char **argv)
 {
     if (argc > 2 && !strcmp(argv[1], "-2")) { P = vg_plugin_find("EATPK", 2); XMAGIC = "VGEATPK2"; xreal_files(argc - 1, argv + 1); return PTEST_DONE(); }
+    if (argc > 2 && !strcmp(argv[1], "-4")) { P = vg_plugin_find("EATPK", 4); XMAGIC = "VGEATPK3"; xreal_files(argc - 1, argv + 1); return PTEST_DONE(); }
     if (argc > 2 && !strcmp(argv[1], "-3")) { P = vg_plugin_find("EATPK", 3); XMAGIC = "VGEATPK3"; xreal_files(argc - 1, argv + 1); return PTEST_DONE(); }
     P = vg_plugin_find("EATPK", 1);
     CHECK(P != NULL && P->decode == NULL);
@@ -489,6 +636,7 @@ int main(int argc, char **argv)
     }
     version2();
     version3();
+    version4();
     for (int bad = 1; bad <= 2; ++bad) {
         ptest_buf x = { 0 };
         put_pack(&x, "VINYLS", bad);

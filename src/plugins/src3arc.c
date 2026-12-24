@@ -54,6 +54,18 @@
  *     before it). MEMBERS: "<n, 2 digits>.xpr" for every such file inside that chunk, in order (one in each real level); the rest
  *     of the level (its geometry, objects, physics, strings) stays in the container, as ruling 3 of 12-22 has it.
  *   Recognised: either layout (the PC layout's first record at 0; the Xbox layout's chunks reaching the end exactly).
+ *
+ * EASHPI 1: Electronic Arts' "SHPI" image files (.fsh: FIFA 2005's GUI images and stadium texture sets, SimCity 4's
+ *   textures inside its DBPF files). Little-endian: "SHPI", the file's size, the entry count N, a 4-byte directory id
+ *   ("G358", "G359"), N entries of a 4-byte name and the offset of its image; then (most files) "Buy ERTS" up to the
+ *   first image; then the images, each a 16-byte head (a code byte: the pixel format; the 24-bit offset of its next block
+ *   from its start, 0 for none: palettes, names and other blocks chained behind it; its width and height; its centre and
+ *   position) and its pixels, its chained blocks after it. A stadium's set holds its textures by name (tp00, skcd, scor,
+ *   seat, ...), shared between sets, as EATPK's texture packs hold theirs. MEMBERS: every image by its name (the 4 bytes,
+ *   trailing spaces and NULs cut; an empty name "<index, 4 digits>"; a name met twice gets "~2"), from its offset to the
+ *   next image's (in offset order) or the file's end: its head, pixels and chained blocks. Recognised: "SHPI", the size
+ *   as the file's, 1 to 65536 entries, the table inside the file, every image after the table and at least 16 bytes long,
+ *   no two images at one offset, every chained block inside its member.
  */
 #include "arcnames.h"
 #include "vgplugin.h"
@@ -472,6 +484,66 @@ static int cocxbd2_walk(const vg_reader *c, ents *l)
     return cocpc_walk(c, l);
 }
 
+/* ---- EASHPI ------------------------------------------------------------------------------------------------------- */
+
+#define SHPI_MAX 65536u
+
+typedef struct shent { uint64_t at; uint32_t idx; } shent;
+static int cmp_shent(const void *a, const void *b)
+{
+    const shent *x = a, *y = b;
+    return x->at < y->at ? -1 : x->at > y->at ? 1 : (x->idx > y->idx) - (x->idx < y->idx);
+}
+
+static int shpi_walk(const vg_reader *c, ents *l)
+{
+    unsigned char h[16];
+    if (rd(c, 0, h, 16) != VG_OK || memcmp(h, "SHPI", 4) != 0 || le32(h + 4) != c->size) return 0;
+    const uint32_t n = le32(h + 8);
+    if (n == 0 || n > SHPI_MAX) return 0;
+    const uint64_t tab = 16 + (uint64_t)n * 8;
+    unsigned char *t = grab(c, 16, (uint64_t)n * 8);
+    shent *o = malloc((size_t)n * sizeof *o);
+    int ok = t && o;
+    for (uint32_t i = 0; i < n && ok; ++i) {
+        o[i].at = le32(t + (size_t)i * 8 + 4);
+        o[i].idx = i;
+        if (o[i].at < tab || o[i].at > c->size) ok = 0;
+    }
+    if (ok) qsort(o, n, sizeof *o, cmp_shent);
+    uint64_t *endof = ok ? malloc((size_t)n * sizeof *endof) : NULL;
+    if (!endof) ok = 0;
+    for (uint32_t k = 0; k < n && ok; ++k) {
+        const uint64_t at = o[k].at, end = k + 1 < n ? o[k + 1].at : c->size;
+        if (end < at + 16) { ok = 0; break; }
+        endof[o[k].idx] = end;
+        uint64_t p = at;     /* the chained blocks stay inside the member */
+        for (unsigned hop = 0; hop < 4096; ++hop) {
+            unsigned char b[4];
+            if (rd(c, p, b, 4) != VG_OK) { ok = 0; break; }
+            const uint64_t nx = (uint64_t)b[1] | (uint64_t)b[2] << 8 | (uint64_t)b[3] << 16;
+            if (!nx) break;
+            p += nx;
+            if (p + 4 > end) { ok = 0; break; }
+            if (hop == 4095) ok = 0;
+        }
+    }
+    for (uint32_t i = 0; i < n && ok; ++i) {   /* in table order: a repeated name's "~2" goes to the later entry */
+        const unsigned char *nm = t + (size_t)i * 8;
+        const uint64_t at = le32(nm + 4);
+        size_t len = 4;
+        while (len && (nm[len - 1] == ' ' || nm[len - 1] == 0)) --len;
+        char buf[16];
+        if (len == 0) len = (size_t)snprintf(buf, sizeof buf, "%04u", i);
+        else memcpy(buf, nm, len);
+        if (ents_add(l, buf, len, at, endof[i] - at)) ok = 0;
+    }
+    free(endof);
+    free(o);
+    free(t);
+    return ok;
+}
+
 /* ---- the plugins -------------------------------------------------------------------------------------------------- */
 
 #define LISTED(sym, NAME, VER, who, what, walk, summary)                                                                \
@@ -490,6 +562,24 @@ LISTED(hwvce, "HWVCE", 1, "hwvce", "a Homeworld .vce (\"VCE0\", INFO and DATA ch
 LISTED(cocxbd2, "COCXBD", 2, "cocxbd", "a Call of Cthulhu .xbd (the PC layout's DDS records from 0, or the Xbox layout's KNHC chunks)", cocxbd2_walk,
        "Call of Cthulhu: Dark Corners of the Earth level resources (.pc.xbd: its DDS textures; Xbox .xbd: the XPR0 file in "
        "its RESL chunk); the level data stays")
+
+static int eashpi_list(const vg_reader *c, vg_member_fn fn, void *user, char *err, size_t errlen)
+{
+    ents l;
+    memset(&l, 0, sizeof l);
+    int rc = VG_ERR;
+    if (!shpi_walk(c, &l)) seterr(err, errlen, "eashpi: not an EA \"SHPI\" image file whose images and their blocks fit");
+    else {
+        for (size_t i = 0; i < l.n; ++i) l.e[i].name = l.names + l.name_at[i];
+        rc = vgarc_emit(l.e, l.n, VGARC_FLAT, VG_IN_CONTAINER, "eashpi", fn, user, err, errlen);
+    }
+    ents_free(&l);
+    return rc;
+}
+static int eashpi_recognise(const vg_reader *c) { return recognise_with(shpi_walk, c); }
+const vg_plugin vg_plugin_eashpi = { VG_PLUGIN_ABI, "EASHPI", 1,
+                                     "Electronic Arts \"SHPI\" image file (.fsh): every image, with its chained blocks, by its name, listed",
+                                     eashpi_recognise, eashpi_list, NULL, NULL, NULL, NULL, NULL, 0, NULL, NULL, NULL, NULL };
 
 const vg_plugin vg_plugin_cribks = {
     VG_PLUGIN_ABI,
