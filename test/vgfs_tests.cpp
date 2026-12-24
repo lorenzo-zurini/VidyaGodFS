@@ -18034,3 +18034,108 @@ TEST(arc_migfix2_vfs4a3_and_upkg5_through_the_host) {
         CHECK(X.R.size() >= 64 && std::memcmp(X.R.data() + X.R.size() - 64, "VGUPKG04", 8) == 0);
     }
 }
+
+TEST(arc_src3_banks_and_packs_through_the_host) {
+    auto U16 = [](std::vector<uint8_t> &B, uint32_t V) { B.push_back(uint8_t(V)); B.push_back(uint8_t(V >> 8)); };
+    auto U32 = [](std::vector<uint8_t> &B, uint32_t V) { for (int K = 0; K < 4; ++K) B.push_back(uint8_t(V >> (8 * K))); };
+    auto Put32 = [](std::vector<uint8_t> &B, size_t At, uint32_t V) { for (int K = 0; K < 4; ++K) B[At + K] = uint8_t(V >> (8 * K)); };
+    auto Tag = [](std::vector<uint8_t> &B, const char *T) { B.insert(B.end(), T, T + 4); };
+    std::string Err;
+    std::vector<plugins::Member> Ms;
+    const plugins::Member *M = nullptr;
+    auto ListOf = [&](const char *Nm, uint32_t V, const std::vector<uint8_t> &F) {
+        const vg_plugin *Pl = plugins::Find(Nm, V);
+        CHECK(Pl != nullptr);
+        if (!Pl) return false;
+        MemByteSource Src(F);
+        Ms.clear();
+        return plugins::List(*Pl, Src, Ms, Err);
+    };
+    // DPIG 1: a Descent II pig of a plain bitmap and an RLE one (its size word), tiling the file
+    {
+        std::vector<uint8_t> A;
+        Tag(A, "PPIG"); U32(A, 2); U32(A, 2);
+        const uint8_t E1[18] = { 'w', 'a', 'l', 'l', 0, 0, 0, 0, 0, 4, 2, 0, 0, 0, 0, 0, 0, 0 };
+        uint8_t E2[18] = { 'd', 'o', 'o', 'r', 0, 0, 0, 0, 64 | 3, 16, 16, 0, 8, 0, 8, 0, 0, 0 };
+        A.insert(A.end(), E1, E1 + 18); A.insert(A.end(), E2, E2 + 18);
+        A.resize(A.size() + 8, 0x31);
+        U32(A, 10); U16(A, 0x4242); A.resize(A.size() + 4, 0x43);
+        CHECK(ListOf("DPIG", 1, A) && (M = NxFind(Ms, "bitmaps/wall.bm")) && M->extents[0].at == 48 && M->size == 8
+              && (M = NxFind(Ms, "bitmaps/door.3.bm")) && M->extents[0].at == 56 && M->size == 10);
+    }
+    // HWWXD 1 and HWVCE 1: chunk chains
+    {
+        std::vector<uint8_t> A;
+        Tag(A, "WXD1"); U32(A, 0); Tag(A, "DATA"); U32(A, 3); A.insert(A.end(), { 1, 2, 3 }); Tag(A, "DATA"); U32(A, 1); A.push_back(4);
+        CHECK(ListOf("HWWXD", 1, A) && Ms.size() == 2 && (M = NxFind(Ms, "001.dat")) && M->extents[0].at == 27 && M->size == 1);
+        std::vector<uint8_t> V;
+        Tag(V, "VCE0"); U32(V, 0); Tag(V, "INFO"); U32(V, 2); V.insert(V.end(), { 'h', 'i' }); Tag(V, "DATA"); U32(V, 3); V.insert(V.end(), { 7, 8, 9 });
+        CHECK(ListOf("HWVCE", 1, V) && Ms.size() == 2 && (M = NxFind(Ms, "00000.txt")) && M->extents[0].at == 16 && M->size == 2
+              && (M = NxFind(Ms, "00000.dat")) && M->extents[0].at == 26 && M->size == 3);
+    }
+    // CRIBKS 1: a bank of two sounds and its .ssh as the side input
+    {
+        std::vector<uint8_t> Ssh(8, 0x5C);
+        U32(Ssh, 0); U32(Ssh, 5); U32(Ssh, 0x4000); Ssh.push_back(1); Ssh.push_back(1); U16(Ssh, 2); U32(Ssh, 32); U32(Ssh, 0);
+        U16(Ssh, 0); U16(Ssh, 1); U16(Ssh, 24000); U16(Ssh, 0); U16(Ssh, 1); U16(Ssh, 2); U16(Ssh, 32000); U16(Ssh, 0);
+        std::vector<uint8_t> Bk(3 * 2048, 0x61);
+        const vg_plugin *P = plugins::Find("CRIBKS", 1);
+        CHECK(P != nullptr && P->nsides == 1);
+        if (P) {
+            std::vector<std::shared_ptr<ByteSource>> S = { std::make_shared<MemByteSource>(Ssh) };
+            MemByteSource Src(Bk);
+            Ms.clear();
+            CHECK(plugins::List(*P, Src, Ms, Err, S) && Ms.size() == 2 && (M = NxFind(Ms, "0001.snd")) && M->extents[0].at == 2048 && M->size == 4096);
+            std::vector<uint8_t> Short(2 * 2048, 0x61);
+            MemByteSource Src2(Short);
+            Ms.clear();
+            CHECK(!plugins::List(*P, Src2, Ms, Err, S));
+        }
+    }
+    // COCXBD 2: the Xbox layout's XPR0 inside RESL, behind 0xCD padding
+    {
+        std::vector<uint8_t> A;
+        Tag(A, "KNHC"); U32(A, 1); U32(A, 2);
+        Tag(A, "LSER"); U32(A, 16 + 2048);
+        A.resize(A.size() + 16, 0xCD);
+        const size_t X = A.size();
+        Tag(A, "XPR0"); U32(A, 2048); U32(A, 2048); A.resize(X + 2048, 0);
+        Tag(A, "SYHP"); U32(A, 4); U32(A, 0);
+        CHECK(ListOf("COCXBD", 2, A) && Ms.size() == 1 && (M = NxFind(Ms, "00.xpr")) && M->extents[0].at == X && M->size == 2048);
+    }
+    // EASHPI 1: two images by name
+    {
+        std::vector<uint8_t> A;
+        Tag(A, "SHPI"); U32(A, 0); U32(A, 2); Tag(A, "G359");
+        Tag(A, "tp00"); U32(A, 40); Tag(A, "skcd"); U32(A, 80);
+        A.insert(A.end(), { 'B', 'u', 'y', ' ', 'E', 'R', 'T', 'S' });
+        A.resize(120, 0x77);
+        A[40] = 0x78; A[41] = A[42] = A[43] = 0; A[80] = 0x6D; A[81] = A[82] = A[83] = 0;
+        Put32(A, 4, uint32_t(A.size()));
+        CHECK(ListOf("EASHPI", 1, A) && Ms.size() == 2 && (M = NxFind(Ms, "skcd")) && M->extents[0].at == 80 && M->size == 40);
+    }
+    // EATPK 4: a bundle (a model chunk, then an uncompressed texture pack) decoded and made again through the host
+    {
+        std::vector<uint8_t> A;
+        U32(A, 0x80134000u); U32(A, 12); U32(A, 0x00134001u); U32(A, 4); U32(A, 0xABCDEF01u);
+        const size_t St = A.size();
+        U32(A, 0xB3300000u); U32(A, 0);
+        const size_t H = A.size();
+        U32(A, 0xB3310000u); U32(A, 0);
+        U32(A, 0x33310001u); U32(A, 124); U32(A, 4); A.resize(A.size() + 120, 0); memcpy(&A[A.size() - 120], "HOSTPACK", 8);
+        U32(A, 0x33310004u); U32(A, 124);
+        const size_t Tb = A.size();
+        A.resize(A.size() + 124, 0);
+        Put32(A, H + 4, uint32_t(A.size() - H - 8));
+        const size_t D = A.size();
+        U32(A, 0xB3320000u); U32(A, 0); U32(A, 0x33320002u); U32(A, 0);
+        while (A.size() % 128) A.push_back(0x11);
+        const size_t Base = A.size();
+        for (int I = 0; I < 300; ++I) A.push_back(uint8_t(I * 7));
+        Put32(A, Tb + 36, 0x1234ABCDu); Put32(A, Tb + 48, 0); Put32(A, Tb + 56, 300);
+        Put32(A, D + 12, uint32_t(A.size() - D - 16)); Put32(A, D + 4, uint32_t(A.size() - D - 8)); Put32(A, St + 4, uint32_t(A.size() - St - 8));
+        NxCoded X = NxRound("EATPK", 4, A);
+        CHECK(X.Ok && X.C.size() == 300 && (M = NxFind(X.Ms, "HOSTPACK/1234abcd")) && M->size == 300 && X.C[1] == A[Base + 1]);
+        CHECK(X.R.size() >= 48 && std::memcmp(X.R.data() + X.R.size() - 48, "VGEATPK3", 8) == 0);
+    }
+}
