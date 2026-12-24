@@ -531,6 +531,7 @@ extern const vg_plugin vg_plugin_pvol;
 extern const vg_plugin vg_plugin_eaabk3;
 extern const vg_plugin vg_plugin_hwbnk;
 extern const vg_plugin vg_plugin_jimage;
+extern const vg_plugin vg_plugin_scuas;
 /* (end arc-src2) */
 /* (end archives-1221) */
 const vg_plugin *const vg_plugins[] = {
@@ -829,6 +830,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_sc3bld,
     &vg_plugin_sc3pak,
     &vg_plugin_scivol,
+    &vg_plugin_scuas,
     &vg_plugin_sdpa,
     &vg_plugin_sevenzip,
     &vg_plugin_sevenzip2,

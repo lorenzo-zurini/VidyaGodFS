@@ -18226,4 +18226,13 @@ TEST(arc_src2_plugins_through_the_host) {
         const plugins::Member *A = NxFind(Ms, "m/a.b");
         CHECK(A && A->size == 5 && A->extents[0].at == I);
     }
+    {   // ---- SCUAS 1: a 40-byte table, RIFF WAVE files of 20 and 16 bytes
+        std::vector<uint8_t> F(40, 0);
+        L32(F, 0, 1);
+        for (uint32_t N : { 20u, 16u }) { const size_t P0 = F.size(); F.resize(P0 + N, 0x41); std::memcpy(&F[P0], "RIFF", 4); L32(F, P0 + 4, N - 8); std::memcpy(&F[P0 + 8], "WAVE", 4); }
+        std::vector<plugins::Member> Ms;
+        CHECK(Src2List("SCUAS", 1, F, Ms) && Ms.size() == 2);
+        const plugins::Member *A = NxFind(Ms, "0000.wav"), *B = NxFind(Ms, "0001.wav");
+        CHECK(A && A->size == 20 && A->extents[0].at == 40 && B && B->size == 16 && B->extents[0].at == 60);
+    }
 }
