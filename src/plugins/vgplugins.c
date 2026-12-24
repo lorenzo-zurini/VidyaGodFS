@@ -551,6 +551,9 @@ extern const vg_plugin vg_plugin_jimage;
 extern const vg_plugin vg_plugin_scuas;
 extern const vg_plugin vg_plugin_pgr2pak;
 /* (end arc-src2) */
+/* arc-last1 */
+extern const vg_plugin vg_plugin_rtpatch;
+/* (end arc-last1) */
 /* (end archives-1221) */
 const vg_plugin *const vg_plugins[] = {
     &vg_plugin_acbao,
@@ -852,6 +855,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_rsdk3,
     &vg_plugin_rsdk4,
     &vg_plugin_rsdogg,
+    &vg_plugin_rtpatch,
     &vg_plugin_rvz,
     &vg_plugin_rzip,
     &vg_plugin_sampsaa,
