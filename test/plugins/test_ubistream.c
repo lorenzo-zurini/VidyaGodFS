@@ -265,6 +265,8 @@ static void dat_checks(void)
     CHECK(dlist(Z, 6144, &L, err) == VG_OK && L.n == 2 && (x = find(&L, "00001000.ima")) && x->size == 100);
     mkdat(0); w32(F + 4, FCNT + 1);
     CHECK(dlist(Z, 6144, &L, err) == VG_ERR && strstr(err, "do not fill"));
+    mkdat(0); w32(F + 4, FCNT - 1);
+    CHECK(dlist(Z, 6144, &L, err) == VG_ERR && strstr(err, "do not fill"));
     mkdat(0); w32(F + 8, (uint32_t)DN);
     CHECK(dlist(Z, 6144, &L, err) == VG_ERR && strstr(err, "past side input 1"));
     mkdat(0); memcpy(F, "FAT2", 4);
@@ -316,7 +318,7 @@ static void layers7_checks(void)
     LP = &vg_plugin_ubilayers2;
     CHECK(lrecog(Y, 4096) == 0 && llist(Y, 4096, &L, err) == VG_ERR && strstr(err, "alone"));
     CHECK(lrecog(Y, n + 2048) == 0 && llist(Y, n + 2048, &L, err) == VG_ERR && strstr(err, "head at 8192"));
-    CHECK(lrecog(Y, n - 1) == 0);
+    CHECK(lrecog(Y, n - 1) == 0 && llist(Y, n - 1, &L, err) == VG_ERR && strstr(err, "2,048-byte end"));
     n = mk7(3000, 2500, 2); CHECK(lrecog(Y, n) == 0 && llist(Y, n, &L, err) == VG_ERR && strstr(err, "layers"));
     n = mk7(3000, 2500, 3); w32(Y + 12, 4097);   /* (the first stream runs over the second's head) */
     CHECK(lrecog(Y, n) == 0 && llist(Y, n, &L, err) == VG_ERR);
