@@ -749,6 +749,7 @@ static void case_aes(const vg_plugin *P4, const vg_plugin *P5)
             fold F[2];
             memset(F, 0, sizeof F);
             F[0].coder = 2; F[0].props[0] = 16; F[0].nprops = 1; lzma2(&F[0].pack, t, 60000, 16, 64, 2); F[0].unpack = 60000; F[0].nsub = 1;
+            if (encoded) { F[0].filter = VGBCJ_X86; F[0].order = 1; }   /* (a folder of two coders and a bind pair before it) */
             F[1].coder = shape; b_put(&F[1].pack, r, 4000); F[1].unpack = 3990; F[1].nsub = 1;
             make(&a, F, 2, names, 2, 0, encoded);
             CHECK(ps_recognise(P5, a.p, a.n) == 1);
