@@ -467,6 +467,19 @@ static void case_upk(void)
         p32(a + t1 + 8 + 16, 0x7FFFFFFF);                  /* the first name's length past the table */
         CHECK(do_list(a, u.n, &l, err) == VG_ERR && strstr(err, "own file table"));
         free_listing(&l);
+        {
+            /* the table's last entry (mixed.512, the last file's bytes) 7 bytes longer: its bytes reach into the table */
+            memcpy(a, u.p, u.n);
+            size_t r2 = t1 + 8, fend = t1 + 8 + g32(a + t1 + 4);
+            while (r2 < fend) {
+                uint32_t L2 = g32(a + r2 + 16);
+                if (r2 + 20 + L2 >= fend) break;
+                r2 += 20 + L2;
+            }
+            p32(a + r2 + 12, g32(a + r2 + 12) + 7);
+            CHECK(do_list(a, u.n, &l, err) == VG_ERR && strstr(err, "runs into the table"));
+            free_listing(&l);
+        }
         free(a);
     }
     use_side(&S);

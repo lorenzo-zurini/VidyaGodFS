@@ -17956,3 +17956,81 @@ TEST(arc_migfix_iscab3_and_rar7_through_the_host) {
         }
     }
 }
+
+// ==========================================================================
+// arc-migfix2: VFS4A 3 and UPKG 5 through the host (their own tests: test_vfs4a.c, test_unreal.c). A Metro 2033 update
+// package (content.upkN: stored files, then its own file table, sub-chunk 2 and the trailer with the folder's GUID)
+// beside a content.vfi that names no archive of its size: VFS4A 2 refuses it, VFS4A 3 decodes it and CodedSource makes
+// it again bit for bit. A Splinter Cell: Double Agent version 201 package (a second compact index after every name
+// reference): UPKG 4 does not recognise it, UPKG 5 decodes it with UPKG 4's record layout.
+// ==========================================================================
+TEST(arc_migfix2_vfs4a3_and_upkg5_through_the_host) {
+    auto U32 = [](std::vector<uint8_t> &B, uint32_t V) { for (int I = 0; I < 4; ++I) B.push_back(uint8_t(V >> (8 * I))); };
+    auto P32 = [](std::vector<uint8_t> &B, size_t At, uint32_t V) { for (int I = 0; I < 4; ++I) B[At + size_t(I)] = uint8_t(V >> (8 * I)); };
+    const auto A = AcText(5000, 93), Bv = AcText(777, 94);
+    static const uint8_t Guid[16] = { 0x29, 0x2c, 0x55, 0xf8, 0xac, 0xa8, 0x96, 0x41, 0xa9, 0xa4, 0xb1, 0xb4, 0x7d, 0xb0, 0x65, 0x4f };
+    {   // ---- VFS4A: the package and the folder's index
+        std::vector<uint8_t> V(8, 0), Files;
+        const uint32_t OffA = 8, OffB = uint32_t(8 + A.size());
+        V.insert(V.end(), A.begin(), A.end()); V.insert(V.end(), Bv.begin(), Bv.end());
+        P32(V, 4, uint32_t(V.size() - 8));
+        auto Entry = [&](uint32_t H, uint32_t Off, uint32_t N, const std::string &Nm) {
+            U32(Files, H); U32(Files, Off); U32(Files, N); U32(Files, N); U32(Files, uint32_t(Nm.size() + 1));
+            for (char C : Nm) Files.push_back(uint8_t(uint8_t(C) ^ uint8_t(H))); Files.push_back(0);
+        };
+        Entry(0x59f09ad6u, OffA, uint32_t(A.size()), "content\\scripts.bin");
+        Entry(0x1d44bfdcu, OffB, uint32_t(Bv.size()), "content\\maps\\l00\\level.bin");
+        U32(V, 1); U32(V, uint32_t(Files.size())); V.insert(V.end(), Files.begin(), Files.end());
+        U32(V, 2); U32(V, 4); U32(V, 0);
+        U32(V, 3); U32(V, 16); V.insert(V.end(), Guid, Guid + 16);
+        std::vector<uint8_t> H;   // content.vfi: the GUID chunk, then archive 0 (content.vfs0, another size, no files)
+        U32(H, 0xFFFFFFFFu); U32(H, 20); U32(H, 0); H.insert(H.end(), Guid, Guid + 16);
+        U32(H, 0); U32(H, 8 + 17 + 8 + 0 + 8 + 4);
+        U32(H, 0); U32(H, 17); for (char C : std::string("content.vfs0")) H.push_back(uint8_t(C)); H.push_back(0); U32(H, 2139368190u);
+        U32(H, 1); U32(H, 0); U32(H, 2); U32(H, 4); U32(H, 0);
+        const vg_plugin *V2 = plugins::Find("VFS4A", 2), *V3 = plugins::Find("VFS4A", 3);
+        CHECK(V2 != nullptr && V3 != nullptr && V3->nsides == 1);
+        if (V2 && V3) {
+            std::vector<uint8_t> C, R;
+            CHECK(!consoleRoundTrip(*V2, V, C, R, &H));
+            CHECK(consoleRoundTrip(*V3, V, C, R, &H));
+            CHECK(R.size() >= 8);
+            std::vector<plugins::Member> Ms; std::string Err;
+            MemByteSource Src(V);
+            CHECK(plugins::List(*V3, Src, Ms, Err, { std::make_shared<MemByteSource>(H) }));
+            CHECK(AcAt(Ms, "content/scripts.bin", C, A) && AcAt(Ms, "content/maps/l00/level.bin", C, Bv));
+        }
+    }
+    {   // ---- UPKG: version 201, licensee 0
+        auto Ci = [](std::vector<uint8_t> &B, int32_t Vv) {
+            uint32_t X = Vv < 0 ? uint32_t(-int64_t(Vv)) : uint32_t(Vv);
+            unsigned C = (Vv < 0 ? 0x80u : 0u) | (X & 0x3F);
+            X >>= 6;
+            if (X) C |= 0x40;
+            B.push_back(uint8_t(C));
+            while (X) { C = X & 0x7F; X >>= 7; if (X) C |= 0x80; B.push_back(uint8_t(C)); }
+        };
+        std::vector<uint8_t> F;
+        U32(F, 0x9E2A83C1u); F.push_back(201); F.push_back(0); F.push_back(0); F.push_back(0); U32(F, 1);
+        const size_t At = F.size();
+        for (int K = 0; K < 6; ++K) U32(F, 0);
+        F.resize(F.size() + 16, 0x11); U32(F, 1); U32(F, 1); U32(F, 7);
+        const size_t No = F.size();
+        for (const char *N : { "None", "Core", "Class", "Engine", "Texture", "Package", "LoadingDEF0" }) {
+            const std::string S = N; Ci(F, int32_t(S.size() + 1)); F.insert(F.end(), S.begin(), S.end()); F.push_back(0); U32(F, 0x24070c10u);
+        }
+        const size_t Xa = F.size(); F.insert(F.end(), A.begin(), A.end());
+        const size_t Io = F.size();
+        Ci(F, 1); Ci(F, 20); Ci(F, 2); Ci(F, 677); U32(F, uint32_t(-2)); Ci(F, 4); Ci(F, 556);       // Core.Class Texture in Engine
+        Ci(F, 1); Ci(F, 20); Ci(F, 5); Ci(F, 674); U32(F, 0); Ci(F, 3); Ci(F, 21);                   // Core.Package Engine
+        const size_t Eo = F.size();
+        Ci(F, -1); Ci(F, 0); U32(F, 0); Ci(F, 6); Ci(F, 752652); U32(F, 0x000f0004u); Ci(F, int32_t(A.size())); Ci(F, int32_t(Xa));
+        P32(F, At, 7); P32(F, At + 4, uint32_t(No)); P32(F, At + 8, 1); P32(F, At + 12, uint32_t(Eo)); P32(F, At + 16, 2); P32(F, At + 20, uint32_t(Io));
+        const vg_plugin *U4 = plugins::Find("UPKG", 4);
+        CHECK(U4 != nullptr);
+        if (U4) { vg_reader Rd = PcReader(F); CHECK(U4->recognise(&Rd) == 0); }
+        NxCoded X = NxRound("UPKG", 5, F);
+        CHECK(X.Ok && AcAt(X.Ms, "LoadingDEF0.Texture", X.C, A));
+        CHECK(X.R.size() >= 64 && std::memcmp(X.R.data() + X.R.size() - 64, "VGUPKG04", 8) == 0);
+    }
+}
