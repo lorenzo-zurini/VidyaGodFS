@@ -18785,6 +18785,8 @@ TEST(arc_galaxy_innoexe3_through_the_host) {
     CHECK(NxFind(M1, "{tmp}") && !NxFind(M1, "{app}/readme.txt"));
     auto Out = plugins::CodedSource(*P1, std::make_shared<MemByteSource>(X.C), std::make_shared<MemByteSource>(X.R), Err);
     CHECK(Out == nullptr);
+}
+
 TEST(arc_last1_plugins_through_the_host) {
     auto L16 = [](std::vector<uint8_t> &B, uint32_t V) { B.push_back(uint8_t(V)); B.push_back(uint8_t(V >> 8)); };
     auto L32 = [](std::vector<uint8_t> &B, uint32_t V) { for (int I = 0; I < 4; ++I) B.push_back(uint8_t(V >> (8 * I))); };
