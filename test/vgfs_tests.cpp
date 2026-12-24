@@ -103,6 +103,7 @@
 #include "lz4x.h"
 #include "dcl.h"
 #include "plugins/qtm.h"
+#include "plugins/lzhuf.h"
 
 namespace fs = std::filesystem;
 
@@ -18683,5 +18684,94 @@ TEST(arc_src2_plugins_through_the_host) {
         std::memcpy(&F[88], "END", 3);
         NxCoded X = NxRound("PGR2PAK", 1, F);
         CHECK(X.Ok && AcAt(X.Ms, "SKY", X.C, Sky));
+    }
+}
+
+TEST(arc_last1_plugins_through_the_host) {
+    auto L16 = [](std::vector<uint8_t> &B, uint32_t V) { B.push_back(uint8_t(V)); B.push_back(uint8_t(V >> 8)); };
+    auto L32 = [](std::vector<uint8_t> &B, uint32_t V) { for (int I = 0; I < 4; ++I) B.push_back(uint8_t(V >> (8 * I))); };
+    auto P32 = [](std::vector<uint8_t> &B, size_t At, uint32_t V) { for (int I = 0; I < 4; ++I) B[At + size_t(I)] = uint8_t(V >> (8 * I)); };
+    auto Str = [](std::vector<uint8_t> &B, const char *S) { const size_t L = std::strlen(S); B.push_back(uint8_t(L + 1)); B.insert(B.end(), S, S + L + 1); };
+    {   // ---- RTPATCH 1: version 700, no EXTRA mode, one changed file (8 bytes of patch data) and the end record
+        std::vector<uint8_t> F = { 'K', '*' };
+        L16(F, 700); L16(F, 0x0000); L16(F, 0x0030);
+        for (int I = 0; I < 12; ++I) F.push_back(0);
+        L16(F, 0); L32(F, 0x00040000); L16(F, 1); L16(F, 0); L32(F, 0);
+        L16(F, 0x4446); L16(F, 0x0030); Str(F, "dir\\a.dll");
+        for (int I = 0; I < 10; ++I) F.push_back(0);
+        L16(F, 9); F.push_back(1); F.push_back(1); L32(F, 0); L32(F, 8);
+        for (int E = 0; E < 2; ++E) { const size_t At = F.size(); F.resize(At + 34, 0); std::memcpy(&F[At], "A.DLL", 5); }
+        const size_t D = F.size();
+        const uint8_t Pd[8] = { 0xB5, 0x9C, 0, 0xFF, 1, 2, 3, 4 };
+        F.insert(F.end(), Pd, Pd + 8);
+        L16(F, 0x1000);
+        std::vector<plugins::Member> Ms;
+        CHECK(Src2List("RTPATCH", 1, F, Ms) && Ms.size() == 2);   // (the folder and the file)
+        const plugins::Member *M = NxFind(Ms, "dir/a.dll.diff");
+        CHECK(M && M->size == 8 && M->extents[0].at == D);
+    }
+    {   // ---- JSRFMULT 1: a MULT of a NORM holding a 5-byte model, and an empty slot
+        std::vector<uint8_t> F(16 + 16 + 48 + 16, 0);
+        std::memcpy(&F[0], "MULT", 4); P32(F, 4, 2);
+        P32(F, 16, 32); P32(F, 20, 80); P32(F, 24, 48);
+        std::memcpy(&F[32], "NORM", 4); P32(F, 36, 1);
+        P32(F, 48, 32); P32(F, 52, 48); P32(F, 56, 5);
+        std::memcpy(&F[64], "MDLB!", 5);
+        P32(F, 80, 96); P32(F, 84, 96); P32(F, 88, 0); P32(F, 92, 1);
+        std::vector<plugins::Member> Ms;
+        CHECK(Src2List("JSRFMULT", 1, F, Ms));
+        const plugins::Member *M = NxFind(Ms, "0000/0000.mdlb");
+        CHECK(M && M->size == 5 && M->extents[0].at == 64);
+    }
+    {   // ---- PGR2PAK 2: a chained pack (a stored TIME of 6 bytes, END), and a stream file (one run: zeros, a level-1 stream left open)
+        std::vector<uint8_t> F;
+        F.insert(F.end(), { 'T', 'I', 'M', 'E' }); L32(F, 0); L32(F, 6);
+        const std::vector<uint8_t> T = { 1, 2, 3, 4, 5, 6 };
+        F.insert(F.end(), T.begin(), T.end());
+        F.insert(F.end(), { 'E', 'N', 'D', 0 }); L32(F, 0); L32(F, 0);
+        NxCoded X = NxRound("PGR2PAK", 2, F);
+        CHECK(X.Ok && AcAt(X.Ms, "TIME", X.C, T));
+        std::vector<uint8_t> Raw(3000);
+        for (size_t I = 0; I < Raw.size(); ++I) Raw[I] = uint8_t("textures "[I % 9] + (I / 300));
+        std::vector<uint8_t> Z(4096);
+        z_stream z{}; deflateInit(&z, 1);
+        z.next_in = Raw.data(); z.avail_in = uInt(Raw.size()); z.next_out = Z.data(); z.avail_out = uInt(Z.size());
+        deflate(&z, Z_SYNC_FLUSH);
+        const size_t K = Z.size() - z.avail_out;
+        deflateEnd(&z);
+        size_t Run = (K + 511) / 512 * 512;
+        if (Run - K < 2) Run += 512;
+        std::vector<uint8_t> S(Run, 0);
+        std::memcpy(&S[Run - K], Z.data(), K);
+        NxCoded Y = NxRound("PGR2PAK", 2, S);
+        CHECK(Y.Ok && AcAt(Y.Ms, "00000000.bin", Y.C, Raw));
+    }
+    {   // ---- PVOL 2: one LZH file (an LZHUF stream, then 7 bytes the tool left in the block) and one stored file
+        std::vector<uint8_t> Txt(400);
+        for (size_t I = 0; I < Txt.size(); ++I) Txt[I] = uint8_t("$pref::x = 1;\r\n"[I % 15]);
+        std::vector<uint8_t> Zs(1024);
+        lzhuf *W = lzhuf_new();
+        const size_t U = lzhuf_encode(W, &lzhuf_okumura, Txt.data(), Txt.size(), Zs.data(), Zs.size());
+        lzhuf_free(W);
+        CHECK(U > 0 && U + 7 < Txt.size());
+        std::vector<uint8_t> F = { 'P', 'V', 'O', 'L', 0, 0, 0, 0 };
+        const uint32_t B0 = uint32_t(F.size());
+        F.insert(F.end(), { 'V', 'B', 'L', 'K' }); L32(F, uint32_t(Txt.size()) | 0x80000000u);
+        F.insert(F.end(), Zs.begin(), Zs.begin() + long(U));
+        F.resize(B0 + 8 + Txt.size(), 0xED);
+        const uint32_t B1 = uint32_t(F.size());
+        const std::vector<uint8_t> St = { 9, 8, 7 };
+        F.insert(F.end(), { 'V', 'B', 'L', 'K' }); L32(F, 3 | 0x80000000u);
+        F.insert(F.end(), St.begin(), St.end());
+        const uint32_t I = uint32_t(F.size());
+        P32(F, 4, I);
+        F.insert(F.end(), { 'v', 'o', 'l', 's' }); L32(F, 12);
+        const char Nm[12] = { 'p', 'r', 'e', 'f', 's', '.', 'c', 's', 0, 'b', 0, 0 };
+        F.insert(F.end(), Nm, Nm + 12);
+        F.insert(F.end(), { 'v', 'o', 'l', 'i' }); L32(F, 34);
+        L32(F, 0); L32(F, 0); L32(F, B0); L32(F, uint32_t(Txt.size())); F.push_back(3);
+        L32(F, 0); L32(F, 9); L32(F, B1); L32(F, 3); F.push_back(0);
+        NxCoded X = NxRound("PVOL", 2, F);
+        CHECK(X.Ok && AcAt(X.Ms, "prefs.cs", X.C, Txt) && AcAt(X.Ms, "b", X.C, St));
     }
 }
