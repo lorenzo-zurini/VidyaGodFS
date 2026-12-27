@@ -9,7 +9,7 @@
 #include "lzmaenc.h"
 #include "ppc.h"
 
-static unsigned char *TEXT, *RAND;
+static unsigned char *TEXT, *RAND, *TWICE;   /* (TWICE: 6000 random bytes twice, its matches 6000 back) */
 static const size_t TEXT_N = 120000, RAND_N = 9000;
 
 static void make_sources(void)
@@ -19,6 +19,9 @@ static void make_sources(void)
     RAND = malloc(RAND_N);
     for (size_t i = 0; i < TEXT_N;) { const char *w = words[rnd() % 8]; size_t wl = strlen(w) ? strlen(w) : 3; for (size_t k = 0; k < wl && i < TEXT_N; ++k) TEXT[i++] = (unsigned char)w[k]; }
     for (size_t i = 0; i < RAND_N; ++i) RAND[i] = (unsigned char)rnd();
+    TWICE = malloc(12000);
+    memcpy(TWICE, RAND, 6000);
+    memcpy(TWICE + 6000, RAND, 6000);
 }
 
 static void zlib_of(ptest_buf *o, const unsigned char *d, size_t n, int level)
@@ -164,7 +167,7 @@ static void case_hota(void)
         { "avwhota1.def", TEXT + 9, 900, 3, 0, 0, 0, 0 },      /* the hash of entry 3 again: "~2" */
         { "empty.txt", TEXT, 0, 0, 0, 0, 0, 0 },
         { "big.pcx", RAND, RAND_N, 2, 0, 0, 0, 0 },            /* incompressible */
-        { "last.txt", TEXT + 11, 2000, 2, 12, 0, 0, 0 },      /* the table's last level (64 MiB) */
+        { "last.txt", TWICE, 12000, 2, 12, 0, 0, 0 },         /* the table's last level (64 MiB): distances past 4 KiB */
     };
     ptest_buf a = make_hota(f, 9, K, 0);
     ptest_mem m;
@@ -184,7 +187,7 @@ static void case_hota(void)
     hname(nm, "rmg.txt"); check_member(&l, &c, nm, RAND + 50, 3000);
     hname(nm, "empty.txt"); check_member(&l, &c, nm, TEXT, 0);
     hname(nm, "big.pcx"); check_member(&l, &c, nm, RAND, RAND_N);
-    hname(nm, "last.txt"); check_member(&l, &c, nm, TEXT + 11, 2000);
+    hname(nm, "last.txt"); check_member(&l, &c, nm, TWICE, 12000);
     free_listing(&l);
     free(c.p); free(rec.p);
     fuzz_archive("hota", a.p, a.n, 90);
