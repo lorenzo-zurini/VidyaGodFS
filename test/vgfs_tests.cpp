@@ -18875,3 +18875,103 @@ TEST(arc_last1_plugins_through_the_host) {
         CHECK(X.Ok && AcAt(X.Ms, "prefs.cs", X.C, Txt) && AcAt(X.Ms, "b", X.C, St));
     }
 }
+
+// ==========================================================================
+// The arc-locks plugins through the host (their own tests: test/plugins/test_h3lod2.c, test_nwnprem.c): a Horn of the
+// Abyss LOD (a key at offset 12, FNV-1a name hashes, a stored file, a zlib file and a cut lzip member) lists its files
+// under their hashes and is made again bit for bit by CodedSource (H3LOD 2); a Neverwinter Nights premium module (an ERF
+// encrypted with Blowfish under 40 bytes from its .dat, itself under a MADE-UP CD key, and its .nwm's MD5) is decoded
+// through its three side inputs and made again by CodedSource (NWNPREM), and ERF 2 lists its plain ERF by name.
+// ==========================================================================
+#include "blowfish.h"
+#include "lzmaenc.h"
+TEST(arc_locks_plugins_through_the_host) {
+    auto L32 = [](std::vector<uint8_t> &B, uint32_t V) { for (int I = 0; I < 4; ++I) B.push_back(uint8_t(V >> (8 * I))); };
+    auto L64 = [&](std::vector<uint8_t> &B, uint64_t V) { L32(B, uint32_t(V)); L32(B, uint32_t(V >> 32)); };
+    std::string Text;
+    for (int I = 0; Text.size() < 30000; ++I) Text += "AVWhota" + std::to_string(I % 53) + ".def SgBack.pcx ";
+    const std::vector<uint8_t> T(Text.begin(), Text.end());
+    {   // ---- H3LOD 2: HotA.lod's layout
+        auto Fnv = [](const char *S) { uint32_t H = 0x811c9dc5u; for (; *S; ++S) H = (H ^ uint8_t(*S)) * 0x1000193u; return H; };
+        const std::vector<uint8_t> St(T.begin(), T.begin() + 14), Zd(T.begin() + 100, T.begin() + 9000), Ld(T.begin() + 50, T.begin() + 20000);
+        std::vector<uint8_t> Z(compressBound(uLong(Zd.size())));
+        uLongf Zn = uLongf(Z.size());
+        compress2(Z.data(), &Zn, Zd.data(), uLong(Zd.size()), 9);
+        Z.resize(Zn);
+        std::vector<uint8_t> S(Ld.size() * 2 + 4096);
+        size_t Sn = S.size();
+        uint8_t Props[5];
+        CHECK(lzma_sdk920_encode(Ld.data(), Ld.size(), 0x1000, 3, 0, 2, 32, 1, 1, 4, 1, Props, S.data(), &Sn) == 0);
+        std::vector<uint8_t> Lz = { 0 };
+        Lz.insert(Lz.end(), S.begin(), S.begin() + long(Sn));
+        L32(Lz, 0xFFFFFFFFu); L64(Lz, Ld.size()); L64(Lz, Lz.size() + 8 + 5);
+        const uint32_t K = 0x18525487u, D0 = 92 + 3 * 32;
+        std::vector<uint8_t> F = { 'L', 'O', 'D', 0 };
+        L32(F, 200); L32(F, 3); L32(F, K);
+        for (int I = 0; I < 76; ++I) F.push_back(uint8_t(I * 37));
+        const struct { const char *N; uint32_t At, Dn, Cs; uint8_t M; } E[3] = {
+            { "avwhota0.msk", D0, uint32_t(St.size()), 0, 0 },
+            { "sgback.pcx", D0 + uint32_t(St.size()), uint32_t(Zd.size()), uint32_t(Z.size()), 3 },
+            { "avwhota0.def", D0 + uint32_t(St.size() + Z.size()), uint32_t(Ld.size()), uint32_t(Lz.size()), 2 } };
+        for (const auto &X : E) { L32(F, Fnv(X.N)); L32(F, X.At ^ K); L32(F, X.Dn ^ K); L32(F, X.Cs ^ K); F.push_back(X.M); F.resize(F.size() + 15, 0x5A); }
+        F.insert(F.end(), St.begin(), St.end()); F.insert(F.end(), Z.begin(), Z.end()); F.insert(F.end(), Lz.begin(), Lz.end());
+        NxCoded X = NxRound("H3LOD", 2, F);
+        char H0[9], H1[9], H2[9];
+        snprintf(H0, sizeof H0, "%08x", unsigned(Fnv("avwhota0.msk"))); snprintf(H1, sizeof H1, "%08x", unsigned(Fnv("sgback.pcx"))); snprintf(H2, sizeof H2, "%08x", unsigned(Fnv("avwhota0.def")));
+        CHECK(X.Ok && AcAt(X.Ms, H0, X.C, St) && AcAt(X.Ms, H1, X.C, Zd) && AcAt(X.Ms, H2, X.C, Ld));
+    }
+    {   // ---- NWNPREM and ERF 2: a premium module under made-up keys
+        std::vector<uint8_t> Nwm(T.begin() + 7, T.begin() + 2007), Erf;
+        uint8_t Md5[16], Mk[56], Ck[56] = { 0 };
+        vg_md5_of(Nwm.data(), Nwm.size(), Md5);
+        for (int I = 0; I < 40; ++I) Mk[I] = uint8_t(I * 71 + 3);
+        std::memcpy(Mk + 40, Md5, 16);
+        const std::string Ini = "[CDKEY]\nKey1=MADEU-PKEYF-ORTHE-HOSTT-ESTON-LYNOT-AREAL\n", Ck0 = "MADEUPKEYFORTHEHOSTTESTONLYNOTAREAL";
+        std::memcpy(Ck, Ck0.data(), Ck0.size());
+        std::vector<uint8_t> Dat(1024);
+        for (size_t I = 0; I < Dat.size(); ++I) Dat[I] = uint8_t(I * 13 + 5);
+        Dat[0] = 199; std::memcpy(Dat.data() + 199, Mk, 40); Dat[1023] = 40;
+        vg_blowfish B;
+        vg_blowfish_init(&B, Ck, 56);
+        vg_blowfish_ecb_encrypt(&B, Dat.data(), Dat.size());
+        // the plain ERF: 3 resources, 16-byte resrefs, "V1.1", its bytes 44 to 59 the .nwm's MD5
+        const uint32_t Keys = 160, Res = Keys + 3 * 24, Data = Res + 3 * 8;
+        Erf = { 'H', 'A', 'K', ' ', 'V', '1', '.', '1' };
+        L32(Erf, 0); L32(Erf, 0); L32(Erf, 3); L32(Erf, 160); L32(Erf, Keys); L32(Erf, Res); L32(Erf, 105); L32(Erf, 200); L32(Erf, 0xFFFFFFFFu);
+        Erf.insert(Erf.end(), Md5, Md5 + 16);
+        Erf.resize(160, 0);
+        const char *Names[3] = { "km_a", "km_b", "km_c" };
+        for (int I = 0; I < 3; ++I) { char R[16] = { 0 }; std::memcpy(R, Names[I], 4); Erf.insert(Erf.end(), R, R + 16); L32(Erf, uint32_t(I)); Erf.push_back(0xDE); Erf.push_back(0x07); Erf.push_back(0); Erf.push_back(0); }
+        for (int I = 0; I < 3; ++I) { L32(Erf, Data + 800 * uint32_t(I)); L32(Erf, 800); }
+        Erf.insert(Erf.end(), T.begin(), T.begin() + 2400);
+        std::vector<uint8_t> Hak = Erf;
+        vg_blowfish_init(&B, Mk, 56);
+        vg_blowfish_ecb_encrypt(&B, Hak.data() + 8, Hak.size() - 8);
+        const vg_plugin *P = plugins::Find("NWNPREM", 1);
+        CHECK(P != nullptr && P->nsides == 3);
+        if (!P) return;
+        const std::vector<uint8_t> IniB(Ini.begin(), Ini.end());
+        std::vector<std::shared_ptr<ByteSource>> Sides = { std::make_shared<MemByteSource>(Dat), std::make_shared<MemByteSource>(Nwm), std::make_shared<MemByteSource>(IniB) };
+        MemByteSource Src(Hak);
+        std::vector<plugins::Member> Ms;
+        std::string Err;
+        CHECK(plugins::List(*P, Src, Ms, Err, Sides));
+        CHECK(Ms.size() == 1 && Ms[0].size == Hak.size());
+        vg_reader Rd = PcReader(Hak);
+        std::vector<vg_reader> SR = { PcReader(Dat), PcReader(Nwm), PcReader(IniB) };
+        PcW Cw, Rw; vg_writer CW{ &Cw, PcW::Put }, RW{ &Rw, PcW::Put };
+        char E[512] = "";
+        CHECK(P->decode_sides(&Rd, SR.data(), &CW, &RW, E, sizeof E) == VG_OK);
+        CHECK(Cw.B == Erf);
+        auto Out = plugins::CodedSource(*P, std::make_shared<MemByteSource>(Cw.B), std::make_shared<MemByteSource>(Rw.B), Err, Sides);
+        std::vector<uint8_t> Got(Hak.size());
+        CHECK(Out && Out->size() == Hak.size() && Out->preadAll(Got.data(), Got.size(), 0) && Got == Hak);
+        const vg_plugin *E2 = plugins::Find("ERF", 2);
+        CHECK(E2 != nullptr);
+        if (!E2) return;
+        MemByteSource Es(Erf);
+        std::vector<plugins::Member> Em;
+        CHECK(plugins::List(*E2, Es, Em, Err));
+        CHECK(Em.size() == 3 && NxFind(Em, "km_b.ifo") != nullptr);
+    }
+}

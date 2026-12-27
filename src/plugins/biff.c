@@ -38,6 +38,8 @@
  *            bytes. A key is its resref, its id (32-bit), its type and 2 bytes (16-bit); a resource its offset and size
  *            (32-bit), in key order. MEMBERS: every entry "resref.ext" (Aurora's types; the resref up to its first NUL),
  *            two of one name "~2", "~3", …, VG_IN_CONTAINER.
+ *            VERSION 2 (arc-locks): a "V1.1" whose key list is followed at once by its resource list after keys of 24
+ *            bytes has resrefs of 16 bytes (Neverwinter Nights 1's premium modules, their .nwm and decrypted .hak).
  *
  * Bounds: at most VG_MAX_MEMBERS entries, every entry within the file (a BIF or ERF that has one outside it is not
  * recognised: a listing never names bytes that are not there); a KEY of at most 64 MiB.
@@ -326,7 +328,7 @@ static int biffkey_list_sides(const vg_reader *c, const vg_reader *sides, vg_mem
 /* ---- ERF ---------------------------------------------------------------------------------------------------------- */
 
 /* the ERF's key and resource lists (malloc'd into *k, *r); 1 read, 0 not one, -1 out of memory */
-static int erf_read(const vg_reader *c, unsigned char **k, unsigned char **r, uint32_t *n, int *rl)
+static int erf_read_v(const vg_reader *c, unsigned char **k, unsigned char **r, uint32_t *n, int *rl, int ver)
 {
     unsigned char h[160];
     *k = *r = NULL;
@@ -336,7 +338,11 @@ static int erf_read(const vg_reader *c, unsigned char **k, unsigned char **r, ui
     for (int i = 0; i < 5; ++i) t |= memcmp(h, T[i], 4) == 0;
     if (!t || (memcmp(h + 4, "V1.0", 4) != 0 && memcmp(h + 4, "V1.1", 4) != 0)) return 0;
     *rl = h[7] == '0' ? 16 : 32;
-    uint64_t cnt = rd32(h + 16), kl = rd32(h + 24), rlo = rd32(h + 28), ke = (uint64_t)*rl + 8;
+    uint64_t cnt = rd32(h + 16), kl = rd32(h + 24), rlo = rd32(h + 28);
+    /* (arc-locks, version 2) a "V1.1" whose key list ends exactly where its resource list begins after keys of 24 bytes
+     * has Neverwinter Nights 1's resrefs of 16 bytes (its premium modules: their .nwm and decrypted .hak) */
+    if (ver >= 2 && *rl == 32 && cnt && kl + 24 * cnt == rlo) *rl = 16;
+    uint64_t ke = (uint64_t)*rl + 8;
     if (cnt > VG_MAX_MEMBERS || kl > c->size || ke * cnt > c->size - kl || rlo > c->size || 8 * cnt > c->size - rlo) return 0;
     *k = malloc(cnt ? (size_t)(ke * cnt) : 1);
     *r = malloc(cnt ? (size_t)(8 * cnt) : 1);
@@ -353,6 +359,8 @@ static int erf_read(const vg_reader *c, unsigned char **k, unsigned char **r, ui
     return 1;
 }
 
+static int erf_read(const vg_reader *c, unsigned char **k, unsigned char **r, uint32_t *n, int *rl) { return erf_read_v(c, k, r, n, rl, 1); }
+
 static int erf_recognise(const vg_reader *c)
 {
     unsigned char *k, *r;
@@ -363,11 +371,11 @@ static int erf_recognise(const vg_reader *c)
     return x == 1;
 }
 
-static int erf_list(const vg_reader *c, vg_member_fn fn, void *user, char *err, size_t errlen)
+static int erf_list_v(const vg_reader *c, vg_member_fn fn, void *user, char *err, size_t errlen, int ver)
 {
     unsigned char *k, *r;
     uint32_t n;
-    int rl, x = erf_read(c, &k, &r, &n, &rl);
+    int rl, x = erf_read_v(c, &k, &r, &n, &rl, ver);
     if (x != 1) { seterr(err, errlen, x < 0 ? "erf: out of memory" : "erf: not an Aurora ERF (V1.0 or V1.1, its lists and entries within it)"); return VG_ERR; }
     char *pool = malloc((size_t)(n ? n : 1) * 48);
     vgarc_entry *e = calloc(n ? n : 1, sizeof *e);
@@ -396,6 +404,36 @@ done:
     free(r);
     return rc;
 }
+
+static int erf_list(const vg_reader *c, vg_member_fn fn, void *user, char *err, size_t errlen) { return erf_list_v(c, fn, user, err, errlen, 1); }
+
+/* (arc-locks) ERF version 2: as version 1, and a "V1.1" with keys of 24 bytes (Neverwinter Nights 1's premium modules)
+ * read with resrefs of 16 bytes (version 1 reads them as 32 and lists garbage names) */
+static int erf2_recognise(const vg_reader *c)
+{
+    unsigned char *k, *r;
+    uint32_t n;
+    int rl, x = erf_read_v(c, &k, &r, &n, &rl, 2);
+    free(k);
+    free(r);
+    return x == 1;
+}
+static int erf2_list(const vg_reader *c, vg_member_fn fn, void *user, char *err, size_t errlen) { return erf_list_v(c, fn, user, err, errlen, 2); }
+
+const vg_plugin vg_plugin_erf2 = {
+    VG_PLUGIN_ABI,
+    "ERF",
+    2,
+    "BioWare Aurora ERF (\"ERF \", \"HAK \", \"MOD \", \"NWM \", \"SAV \", V1.0 and V1.1; a V1.1 with 24-byte keys has 16-byte resrefs), listed",
+    erf2_recognise,
+    erf2_list,
+    NULL,
+    NULL,
+    NULL,
+    NULL,
+    NULL,
+    0, NULL, NULL, NULL, NULL   /* no side inputs */
+};
 
 const vg_plugin vg_plugin_erf = {
     VG_PLUGIN_ABI,

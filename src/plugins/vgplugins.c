@@ -569,6 +569,11 @@ extern const vg_plugin vg_plugin_jsrfmult;
 extern const vg_plugin vg_plugin_pgr2pak2;
 extern const vg_plugin vg_plugin_pvol2;
 /* (end arc-last1) */
+/* arc-locks */
+extern const vg_plugin vg_plugin_erf2;
+extern const vg_plugin vg_plugin_h3lod2;
+extern const vg_plugin vg_plugin_nwnprem;
+/* (end arc-locks) */
 /* (end archives-1221) */
 const vg_plugin *const vg_plugins[] = {
     &vg_plugin_acbao,
@@ -692,6 +697,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_elfgfx,
     &vg_plugin_elfgfx2,
     &vg_plugin_erf,
+    &vg_plugin_erf2,
     &vg_plugin_esbar,
     &vg_plugin_esp,
     &vg_plugin_fatx,
@@ -726,6 +732,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_gtastrm,
     &vg_plugin_gzip,
     &vg_plugin_h3lod,
+    &vg_plugin_h3lod2,
     &vg_plugin_h3snd,
     &vg_plugin_h3vid,
     &vg_plugin_halotea,
@@ -812,6 +819,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_nwn2tex,
     &vg_plugin_nwn2trn,
     &vg_plugin_nwnbmu,
+    &vg_plugin_nwnprem,
     &vg_plugin_opck,
     &vg_plugin_ozlb,
     &vg_plugin_ozlb2,
