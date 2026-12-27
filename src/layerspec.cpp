@@ -80,14 +80,20 @@ bool ParseSpecText(const std::string &Text, Spec &Out, std::string &Err)
             else if (Type == "view")  LS.type = LayerType::View;    // the files a listing finds in a content (`bases`)
             else if (Type == "tree")  LS.type = LayerType::Tree;    // files over the bytes of its `bases` (a .vgtz)
             else if (Type == "cids")  LS.type = LayerType::Cids;    // GEN 10: files by CID; `source` the listing (cidstore.h)
+            else if (Type == "map")   LS.type = LayerType::Map;     // GEN 10: a version from its own tree; `source` the tree, `cid` its node (delta3.h)
             else { Err = "unknown layer type: " + Type; return false; }
             LS.source  = L.at("source").get<std::string>();
             if (LS.type == LayerType::Cids)
             {
                 nlohmann::json Li = nlohmann::json::object();
-                for (const char *K : { "files", "dirs", "links" }) if (L.contains(K)) Li[K] = L[K];
+                for (const char *K : { "files", "dirs", "links", "delta", "deltaNode" }) if (L.contains(K)) Li[K] = L[K];   // (delta, deltaNode: SPEC_DELTA3, the files read from the node's delta)
                 if (!Li.contains("files") || !Li["files"].is_array()) { Err = "layer " + std::to_string(Out.layers.size()) + ": a listing of files by CID needs its files"; return false; }
                 LS.listing = std::make_shared<const std::string>(Li.dump());
+            }
+            if (LS.type == LayerType::Map)
+            {
+                if (L.contains("part") && (!L["part"].is_number_unsigned() || L["part"].get<uint64_t>() > 0xffff)) { Err = "layer " + std::to_string(Out.layers.size()) + ": a map's part is a root's number"; return false; }
+                LS.mapPart = L.contains("part") ? static_cast<uint32_t>(L["part"].get<uint64_t>()) : 0;
             }
             LS.target  = NormalizeVPath(L.value("target", std::string()));
             //A zip's or delta's own CID: what a delta names it by. A delta's bases: the CIDs of the files whose bytes,
@@ -101,7 +107,7 @@ bool ParseSpecText(const std::string &Text, Spec &Out, std::string &Err)
             const bool Rebuilt = LS.type == LayerType::Delta || LS.type == LayerType::Coded || LS.type == LayerType::View || LS.type == LayerType::Tree;
             if (L.contains("cid"))
             {
-                if (!Bytes && LS.type != LayerType::View && LS.type != LayerType::Tree) return Bad("only a zip, a delta, a file, a view or a tree has a cid");
+                if (!Bytes && LS.type != LayerType::View && LS.type != LayerType::Tree && LS.type != LayerType::Map) return Bad("only a zip, a delta, a file, a view, a tree or a map has a cid");
                 if (!L["cid"].is_string() || L["cid"].get<std::string>().empty()) return Bad("cid must be a non-empty string");
                 LS.cid = L["cid"].get<std::string>();
             }

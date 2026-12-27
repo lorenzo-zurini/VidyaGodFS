@@ -50,6 +50,7 @@ set(VGFS_CORE_SRC
     src/zfamily.cpp
     src/zipscan.cpp
     src/cidstore.cpp
+    src/delta3.cpp
     src/pluginsource.cpp
 )
 if(WIN32)

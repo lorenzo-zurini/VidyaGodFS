@@ -113,7 +113,15 @@ bool PatchInfo(const std::string &Patch, std::string &OldName, std::string &NewN
 // Sink takes it a frame at a time (false: stop); SeekableZstd gathers it whole (small inputs, tests).
 bool SeekableZstdTo(const uint8_t *P, size_t N, const std::function<bool(const void *, size_t)> &Sink, std::string &Err);
 std::string SeekableZstd(const uint8_t *P, size_t N, std::string &Err);
-std::shared_ptr<ByteSource> SeekableZstdSource(std::shared_ptr<ByteSource> Compressed, std::string &Err);
+// (StandAlone: frames none of which another needs, a version 3 delta's: kept in a small cache of their own)
+std::shared_ptr<ByteSource> SeekableZstdSource(std::shared_ptr<ByteSource> Compressed, std::string &Err, bool StandAlone = false);
+// How many decoded bytes of stand-alone frames the process keeps, every source together (64 MiB unless said: what a
+// mount needs). A builder or a proof, which read the same frames of a chain's older deltas version after version, ask
+// for more: a fixed number, whatever the chain's depth.
+void SetStandAloneFrameKeep(uint64_t Bytes);
+// The same for the frames of the older formats' trees and patches (1 GiB unless said: a patch frame reads its base
+// stretch, which may be a patch too). A builder reading a package's old storage says less.
+void SetFrameKeep(uint64_t Bytes);
 // A seekable zpatch (gen 10, spec 26): zstd frames, each compressed with a stretch of the base as its prefix, then a seek
 // table in a skippable frame: per frame its compressed and decompressed sizes and the base stretch (start, length), u32
 // u32 u64 u64 little-endian; then the frame count (u32), a zero byte and kSeekZPatchMagic. A read decodes only the frames

@@ -245,6 +245,19 @@ const uint8_t *FlatOf(const std::shared_ptr<ByteSource> &S, std::shared_ptr<void
 //A zpatch file: one zstd frame over its base's whole bytes as prefix, streamed into a scratch file when first read (and
 //again after the cache let it go), its base read where it is mapped (or spilled once). Refused unless the member is
 //exactly one frame that decodes to exactly the file's size.
+//Bytes a sink made (a mapped scratch file), read in place.
+struct KeptBytes : ByteSource {
+    std::shared_ptr<const Store::ZCache::Decoded> v;
+    explicit KeptBytes(std::shared_ptr<const Store::ZCache::Decoded> V) : v(std::move(V)) {}
+    uint64_t size() const override { return v->n; }
+    ssize_t pread(void *Buf, size_t N, uint64_t Off) override {
+        if (Off >= v->n) return 0;
+        const size_t K = static_cast<size_t>(std::min<uint64_t>(N, v->n - Off));
+        std::memcpy(Buf, v->p + Off, K);
+        return static_cast<ssize_t>(K);
+    }
+};
+
 struct ZPatchSource : ByteSource {
     std::string key; uint64_t sz; std::shared_ptr<ByteSource> base, patch; std::shared_ptr<Store::ZCache> cache;
     std::atomic<bool> failed{ false };                   // (a frame that does not decode: refused from then on, told once)
@@ -349,6 +362,21 @@ const uint8_t *FlatOf(const std::shared_ptr<ByteSource> &S, std::shared_ptr<void
     return V->p;
 }
 } // namespace
+
+bool Store::coded(const std::string &Cid, std::string &Plugin, uint32_t &Version, std::vector<std::string> &Sides,
+                  std::shared_ptr<ByteSource> &Content, std::shared_ptr<ByteSource> &Record, std::string &Err)
+{
+    std::lock_guard<std::recursive_mutex> G(mu);
+    const auto It = R.find(Cid);
+    if (It == R.end() || It->second.kind != Recipe::Coded || It->second.plugin == "vmdesc") return false;
+    const Recipe X = It->second;
+    Content = get(X.src, Err);
+    if (!Content) return false;
+    Record = X.rec.empty() ? member(X.file, X.member, Err) : get(X.rec, Err);
+    if (!Record) return false;
+    Plugin = X.plugin; Version = X.version; Sides = X.sides;
+    return true;
+}
 
 std::shared_ptr<ByteSource> Store::get(const std::string &Cid, std::string &Err)
 {
@@ -503,7 +531,13 @@ std::shared_ptr<ByteSource> Store::make(const std::string &Cid, std::string &Err
         std::string Old(static_cast<size_t>(B->size()), '\0'), P(static_cast<size_t>(M->size()), '\0'), New;
         if ((!Old.empty() && !B->preadAll(Old.data(), Old.size(), 0)) || (!P.empty() && !M->preadAll(P.data(), P.size(), 0))) { Err = "a patch or its base does not read"; return nullptr; }
         if (!vgtree::ApplyPatch(Old, P, New, Err)) return nullptr;
-        return std::make_shared<MemByteSource>(std::vector<uint8_t>(New.begin(), New.end()));
+        // (kept for the store's life like every source it makes: in a scratch file, mapped, not in memory. A package of
+        // thousands of patched files held them all at once, up to 16 MiB each. 24 December)
+        Sink Out; std::string Why;
+        if (!Out.open(Why) || !Out.write(New.data(), New.size(), Why)) { Err = Why; return nullptr; }
+        auto V = Out.done(Why);
+        if (!V) { Err = Why; return nullptr; }
+        return std::make_shared<KeptBytes>(std::move(V));
     }
     case Recipe::Coded: {
         auto C = get(X.src, Err); if (!C) return nullptr;

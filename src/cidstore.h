@@ -73,6 +73,11 @@ public:
     // How many stored pieces a composed file reads (DECISION 27: a chain composed to its leaves; 0: not composed)
     size_t PartsOf(const std::string &Cid, std::string &Err);
     size_t recipes() const { return R.size(); }
+    // What a container this store holds decoded by a native plugin is made of: the plugin and its version, its side
+    // inputs' CIDs, its content and its record. False: Cid has no such recipe here (Err empty), or its parts do not read.
+    bool coded(const std::string &Cid, std::string &Plugin, uint32_t &Version, std::vector<std::string> &Sides,
+               std::shared_ptr<ByteSource> &Content, std::shared_ptr<ByteSource> &Record, std::string &Err);
+    bool has(const std::string &Cid) { std::lock_guard<std::recursive_mutex> G(mu); return R.count(Cid) != 0; }
     // (the application's cache, checking recipes one by one) a recipe given, or taken back with what was made of it
     void put(const std::string &Cid, Recipe X) { std::lock_guard<std::recursive_mutex> G(mu); R[Cid] = std::move(X); made.erase(Cid); }
     // (a recipe found not to make its CID: forgotten)

@@ -1,3 +1,4 @@
+#include "vgthreads.h"
 #include <mutex>
 #include <cstdlib>
 #include <thread>
@@ -634,7 +635,7 @@ ssize_t DeltaByteSource::pread(void *buf, size_t n, uint64_t off) {
 // GenerateDelta — rolling-hash + greedy-extend matcher
 // =================================================================================================
 
-static constexpr uint32_t ANCHOR = 256;    // min match seed; runs >= ~2*ANCHOR are reliably found. 256 (not 1024)
+static constexpr uint32_t ANCHOR = kWindow;    // min match seed; runs >= ~2*ANCHOR are reliably found. 256 (not 1024)
                                            // so the matcher recovers the sub-KB scattered COPYs that per-version
                                            // reobfuscation churn produces — the dominant delta-size lever (~27%).
 static constexpr uint64_t RK_R    = 131;
@@ -684,18 +685,34 @@ struct BaseParts {
 
 class BaseIndex {
 public:
-    bool Build(const BaseParts &B) {
+    bool Build(const BaseParts &B, unsigned threads = 0) {
         const uint64_t len = B.total;
         const uint64_t n = len >= ANCHOR ? (uint64_t)(len - ANCHOR) / ANCHOR + 1 : 0;
         if (n >= UINT32_MAX) return false;                      // > 1 TiB of base: windows no longer fit 32 bits
         Cap = std::max<uint64_t>(16, n + n / 2);
         Slots.assign(Cap, 0);
-        uint8_t tmp[ANCHOR];
-        for (uint64_t w = 0; w < n; ++w) {
-            const uint8_t *s = B.span(w * ANCHOR, ANCHOR);
-            if (!s) { B.copy(w * ANCHOR, tmp, ANCHOR); s = tmp; }      // a window across two parts
-            Insert(HashWin(s), (uint32_t)w);
+        // Every window hashed on every core (reading the base is the cost: the whole of it, once), then put in the
+        // table in window order by one thread, so the first offset still wins per hash whatever the thread count.
+        std::vector<uint64_t> H(n);
+        const unsigned T = (unsigned)std::max<uint64_t>(1, std::min<uint64_t>({ (uint64_t)(threads ? threads : vgthreads::Limit()), n / 4096 + 1, 64 }));
+        auto Work = [&](unsigned k) {
+            uint8_t tmp[ANCHOR];
+            size_t at = 0;                                             // (the part the last window began in: a base of a million parts is not searched a window at a time)
+            for (uint64_t w = n * k / T, e = n * (k + 1) / T; w < e; ++w) {
+                const uint64_t o = w * ANCHOR;
+                if (o - B.start[at] >= B.len[at]) { if (at + 1 < B.p.size() && o - B.start[at + 1] < B.len[at + 1]) ++at; else at = B.partOf(o); }
+                const uint8_t *s = o - B.start[at] + ANCHOR <= B.len[at] ? B.p[at] + (o - B.start[at]) : nullptr;
+                if (!s) { B.copy(o, tmp, ANCHOR); s = tmp; }           // a window across two parts
+                H[w] = HashWin(s);
+            }
+        };
+        {
+            std::vector<std::thread> Pool;
+            for (unsigned k = 1; k < T; ++k) Pool.emplace_back(Work, k);
+            Work(0);
+            for (std::thread &t : Pool) t.join();
         }
+        for (uint64_t w = 0; w < n; ++w) Insert(H[w], (uint32_t)w);
         return true;
     }
     // The base offset of the first window hashing to h, or -1. A candidate: the caller compares the bytes.
@@ -773,6 +790,280 @@ static int64_t CompressFile(const std::filesystem::path &from, uint64_t n, const
     }
     const uint64_t size = out.Size();
     return out.Close() ? (int64_t)size : -1;
+}
+
+std::atomic<uint64_t> &IndexMax() { static std::atomic<uint64_t> V{ 1ull << 28 }; return V; }
+
+// The index MatchSegments reads: one entry per window of ANCHOR bytes, the windows of each stretch counted from that
+// stretch's own start (so a stretch's windows are its own whatever lies before it: their hashes can be kept with its
+// bytes and given back, `Span::h`, and a base whose stretches all come with theirs is never read to be indexed). The
+// first window wins per hash, in the order of the stretches; a stretch shorter than a window has none.
+class PartIndex {
+public:
+    // hs[k]: the hashes of stretch k's windows, or null: worked out here (into fill[k] when given, else a buffer of
+    // this index's own).
+    bool Build(const BaseParts &B, const std::vector<const uint64_t *> &hs, const std::vector<uint64_t *> &fill, unsigned threads) {
+        const size_t K = B.p.size();
+        first.assign(K + 1, 0);
+        for (size_t k = 0; k < K; ++k) first[k + 1] = first[k] + B.len[k] / ANCHOR;
+        const uint64_t n = first[K];
+        // (a base of any size: past IndexMax windows, every second window is indexed, then every fourth, and so on, so
+        // the table stays within a few GiB of memory whatever is matched. A copy at least Step windows and one long
+        // is still always found; what is found depends on the bytes and how many there are, never on the machine.
+        // There was a bound instead, 48 GiB of anchor, past which a version's children were not matched at all.)
+        Step = 1;
+        while (n / Step > IndexMax().load()) Step *= 2;
+        start = &B.start;
+        std::vector<const uint64_t *> src(hs);
+        src.resize(K, nullptr);
+        // the stretches without hashes. One with a place to keep them (fill): worked out on every core now, into it.
+        // One with none: hashed as it is indexed, a million windows at a time, only the windows that are indexed, and
+        // nothing of it kept (every window's hash of every such stretch was held until the index was built: 8 bytes
+        // a window, 3% of a base that came without hashes, whatever the Step. Review of 27 December)
+        std::vector<size_t> todo;
+        std::vector<char> lazy(K, 0);
+        for (size_t k = 0; k < K; ++k)
+            if (!src[k] && B.len[k] >= ANCHOR) { if (k < fill.size() && fill[k]) todo.push_back(k); else lazy[k] = 1; }
+        const unsigned TN = (unsigned)std::max<size_t>(1, std::min<size_t>((size_t)(threads ? threads : vgthreads::Limit()), (size_t)64));
+        // (N things on up to TN threads, cut by number)
+        auto Par = [&](uint64_t N, uint64_t grain, const std::function<void(uint64_t, uint64_t)> &fn) {
+            std::atomic<uint64_t> next{ 0 };
+            auto Work = [&] { for (uint64_t a; (a = next.fetch_add(grain)) < N;) fn(a, std::min<uint64_t>(N, a + grain)); };
+            const unsigned T = (unsigned)std::max<uint64_t>(1, std::min<uint64_t>(TN, (N + grain - 1) / grain));
+            std::vector<std::thread> Pool;
+            for (unsigned t = 1; t < T; ++t) Pool.emplace_back(Work);
+            Work();
+            for (std::thread &t : Pool) t.join();
+        };
+        {
+            // (cut by bytes, not by stretches: one stretch may be most of the base)
+            std::vector<std::pair<size_t, uint64_t>> jobs;               // (a stretch of todo, the first of 4096 windows of it)
+            for (size_t j = 0; j < todo.size(); ++j) for (uint64_t w = 0, N = B.len[todo[j]] / ANCHOR; w < N; w += 4096) jobs.emplace_back(j, w);
+            Par(jobs.size(), 1, [&](uint64_t a, uint64_t z) {
+                for (uint64_t i = a; i < z; ++i) {
+                    const size_t k = todo[jobs[i].first];
+                    const uint64_t N = B.len[k] / ANCHOR, e = std::min<uint64_t>(N, jobs[i].second + 4096);
+                    for (uint64_t w = jobs[i].second; w < e; ++w) fill[k][w] = HashWin(B.p[k] + w * ANCHOR);
+                }
+            });
+            for (size_t k : todo) src[k] = fill[k];
+        }
+        const uint64_t m = (n + Step - 1) / Step;                        // the windows indexed: those whose number is a multiple of Step
+        Cap = std::max<uint64_t>(16, m + m / 2);
+        Slots.assign(Cap, 0);
+        std::vector<uint64_t> batch;
+        for (size_t k = 0; k < K; ++k) {
+            const uint64_t N = B.len[k] / ANCHOR;
+            const uint64_t w0 = (Step - first[k] % Step) % Step;
+            // (the slot of the window sixteen on is asked of memory now: a table of gigabytes answers each first touch
+            // from RAM, not from the cache, and sixteen such waits overlap where one after another they add up)
+            if (!lazy[k]) {
+                for (uint64_t w = w0; w < N; w += Step) {
+                    if (w + 16 * Step < N) Prefetch(src[k][w + 16 * Step]);
+                    Insert(src[k][w], (uint32_t)((first[k] + w) / Step));
+                }
+                continue;
+            }
+            for (uint64_t w = w0; w < N;) {
+                const uint64_t cnt = std::min<uint64_t>(1u << 20, (N - w + Step - 1) / Step);
+                batch.resize((size_t)cnt);
+                Par(cnt, 4096, [&](uint64_t a, uint64_t z) { for (uint64_t i = a; i < z; ++i) batch[(size_t)i] = HashWin(B.p[k] + (w + i * Step) * ANCHOR); });
+                for (uint64_t i = 0; i < cnt; ++i) {
+                    if (i + 16 < cnt) Prefetch(batch[(size_t)(i + 16)]);
+                    Insert(batch[(size_t)i], (uint32_t)((first[k] + w + i * Step) / Step));
+                }
+                w += cnt * Step;
+            }
+        }
+        return true;
+    }
+    // (the slot a hash will be looked for in, asked of memory ahead of the look)
+    void Prefetch(uint64_t h) const { if (Cap) __builtin_prefetch(&Slots[Home(h)]); }
+    // Where the first window hashing to h lies in the base, or -1. A candidate: the caller compares the bytes.
+    int64_t Find(uint64_t h) const {
+        if (!Cap) return -1;
+        const uint32_t Check = (uint32_t)(h >> 32);
+        for (uint64_t i = Home(h);; i = i + 1 == Cap ? 0 : i + 1) {
+            const uint64_t S = Slots[i];
+            if (!S) return -1;
+            if ((uint32_t)(S >> 32) != Check) continue;
+            const uint64_t w = ((S & 0xffffffffu) - 1) * Step;
+            const size_t k = (size_t)(std::upper_bound(first.begin(), first.end(), w) - first.begin()) - 1;
+            return (int64_t)((*start)[k] + (w - first[k]) * ANCHOR);
+        }
+    }
+private:
+    uint64_t Home(uint64_t h) const {
+        h ^= h >> 33; h *= 0xff51afd7ed558ccdULL; h ^= h >> 33;
+        return (uint64_t)(((unsigned __int128)h * Cap) >> 64);
+    }
+    void Insert(uint64_t h, uint32_t w) {
+        const uint32_t Check = (uint32_t)(h >> 32);
+        for (uint64_t i = Home(h);; i = i + 1 == Cap ? 0 : i + 1) {
+            uint64_t &S = Slots[i];
+            if (!S) { S = ((uint64_t)Check << 32) | ((uint64_t)w + 1); return; }
+            if ((uint32_t)(S >> 32) == Check) return;           // first wins
+        }
+    }
+    std::vector<uint64_t> Slots, first;
+    const std::vector<uint64_t> *start = nullptr;
+    uint64_t Cap = 0, Step = 1;
+};
+
+// How many bytes of A from a on are the bytes of T from t on (at most max): both read where they lie, stretch by stretch.
+static size_t Fwd2(const BaseParts &A, uint64_t a, const BaseParts &T, uint64_t t, size_t max) {
+    if (!max || a >= A.total || t >= T.total) return 0;
+    size_t n = 0, ka = A.partOf(a), kt = T.partOf(t);
+    while (n < max) {
+        while (ka < A.p.size() && a + n - A.start[ka] >= A.len[ka]) ++ka;
+        while (kt < T.p.size() && t + n - T.start[kt] >= T.len[kt]) ++kt;
+        if (ka == A.p.size() || kt == T.p.size()) break;
+        const uint64_t oa = a + n - A.start[ka], ot = t + n - T.start[kt];
+        const size_t lim = (size_t)std::min<uint64_t>({ (uint64_t)(max - n), A.len[ka] - oa, T.len[kt] - ot });
+        const uint8_t *x = A.p[ka] + oa, *y = T.p[kt] + ot;
+        size_t i = 0; while (i < lim && x[i] == y[i]) ++i;
+        n += i; if (i < lim) break;
+    }
+    return n;
+}
+// How many bytes of A before a are the bytes of T before t (at most max).
+static size_t Back2(const BaseParts &A, uint64_t a, const BaseParts &T, uint64_t t, size_t max) {
+    size_t n = 0;
+    if (!max || !a || !t) return 0;
+    size_t ka = A.partOf(a - 1), kt = T.partOf(t - 1);
+    while (n < max && a > n && t > n) {
+        while (A.start[ka] > a - n - 1) --ka;                 // (the stretch holding the byte before a - n)
+        while (T.start[kt] > t - n - 1) --kt;
+        const uint64_t ea = a - n - A.start[ka], et = t - n - T.start[kt];   // bytes of each stretch before the place
+        const size_t lim = (size_t)std::min<uint64_t>({ (uint64_t)(max - n), ea, et });
+        const uint8_t *x = A.p[ka] + ea, *y = T.p[kt] + et;
+        size_t i = 0; while (i < lim && x[-(ptrdiff_t)i - 1] == y[-(ptrdiff_t)i - 1]) ++i;
+        n += i; if (i < lim) break;
+    }
+    return n;
+}
+// A place in a sequence of stretches, read a byte at a time mostly in order: the stretch it was last in is tried first.
+struct SeqAt {
+    const BaseParts &S; size_t k = 0;
+    explicit SeqAt(const BaseParts &s) : S(s) {}
+    uint8_t operator()(uint64_t o) {
+        if (o - S.start[k] >= S.len[k]) { if (k + 1 < S.p.size() && o - S.start[k + 1] < S.len[k + 1]) ++k; else k = S.partOf(o); }
+        return S.p[k][o - S.start[k]];
+    }
+};
+static uint64_t HashAt(const BaseParts &S, uint64_t o) {
+    if (const uint8_t *s = S.span(o, ANCHOR)) return HashWin(s);
+    uint8_t tmp[ANCHOR]; S.copy(o, tmp, ANCHOR); return HashWin(tmp);
+}
+
+// The matcher alone: the copies and new runs that make the target's bytes [from, to) from the base, in order. A copy
+// never reaches outside [from, to): spans of a target are matched apart, each as if it were the whole.
+// With `self` (the offsets where the target's files begin, in order, the first 0), the target itself lies after the
+// base (B's last stretches, from selfBase on) and a file may copy from the target's files BEFORE it: a source never
+// reaches the file being made (so no file is made of itself, and what is found depends on the bytes alone: the index
+// is whole before any span is matched, and the first place of a window wins).
+// The target is read where it lies (Tg: stretches back to back, never joined): what is found is what it would be were
+// it one buffer.
+static void ScanSpan(const PartIndex &index, const BaseParts &B, const BaseParts &Tg, size_t from, size_t to, std::vector<Match> &out,
+                     const std::vector<uint64_t> *self = nullptr, uint64_t selfBase = 0) {
+    const uint64_t Rhi = PowR(ANCHOR - 1);
+    size_t p = from, litStart = from;
+    size_t fileK = 0;                                                    // the file p is in (self only)
+    auto fileStart = [&](size_t at) -> uint64_t {
+        if (fileK >= self->size() || (*self)[fileK] > at) fileK = (size_t)(std::upper_bound(self->begin(), self->end(), (uint64_t)at) - self->begin()) - 1;
+        while (fileK + 1 < self->size() && (*self)[fileK + 1] <= at) ++fileK;
+        return (*self)[fileK];
+    };
+    auto add = [&](size_t a, size_t b) { if (b > a) out.push_back({ false, (uint64_t)(b - a), 0 }); };
+    if (to - from >= ANCHOR) {
+        // The hash of the window at every place is looked up in the index: one look per byte of the target, into a
+        // table as large as the base (gigabytes), so nearly every look waits for RAM. The hashes are therefore
+        // worked out AHEAD of the place being looked at (they roll from one place to the next whatever is found), and
+        // the slot each will be looked for in is asked of memory then: by the time the place is reached, it is there.
+        // What is found is the same: the same hash at the same place. (Bloodborne's first version, 55 GB matched
+        // against itself: half an hour of waiting for memory, 26 December.)
+        constexpr size_t AHEAD = 32;                                     // (a power of two)
+        uint64_t ring[AHEAD];
+        SeqAt lo(Tg), hi(Tg);
+        size_t fq = p;                                                   // the hashes of [p, fq) are in the ring
+        uint64_t hlast = 0;                                              // the hash at fq - 1
+        auto start = [&](size_t at) { hlast = HashAt(Tg, at); ring[at & (AHEAD - 1)] = hlast; index.Prefetch(hlast); fq = at + 1; };
+        start(p);
+        while (p + ANCHOR <= to) {
+            while (fq < p + AHEAD && fq + ANCHOR <= to) {
+                hlast = (hlast - (uint64_t)lo(fq - 1) * Rhi) * RK_R + hi(fq - 1 + ANCHOR);
+                ring[fq & (AHEAD - 1)] = hlast;
+                index.Prefetch(hlast);
+                ++fq;
+            }
+            const uint64_t h = ring[p & (AHEAD - 1)];
+            bool matched = false;
+            if (const int64_t at = index.Find(h); at >= 0) {
+                const uint64_t o = (uint64_t)at;
+                const uint64_t fs0 = self ? fileStart(p) : 0;
+                const uint64_t baseLen = self ? selfBase + fs0 : B.total;                    // what a source may reach
+                if (o + ANCHOR <= baseLen && Fwd2(B, o, Tg, p, ANCHOR) == ANCHOR) {
+                    const size_t len = ANCHOR + Fwd2(B, o + ANCHOR, Tg, p + ANCHOR, (size_t)std::min<uint64_t>(baseLen - o - ANCHOR, to - p - ANCHOR));
+                    // (backwards, a copy stays inside the file p is in: the file before it has its own, earlier limit)
+                    const size_t back = Back2(B, o, Tg, p, p - (self ? (size_t)std::max<uint64_t>(litStart, fs0) : litStart));
+                    add(litStart, p - back);
+                    out.push_back({ true, (uint64_t)(len + back), (uint64_t)(o - back) });
+                    p += len; litStart = p;
+                    matched = true;
+                    if (p + ANCHOR <= to) start(p);
+                }
+            }
+            if (!matched) ++p;
+        }
+    }
+    add(litStart, to);
+}
+
+bool MatchSegments(const std::vector<Span> &base, const std::vector<Span> &target,
+                   const std::vector<uint64_t> &cuts, unsigned threads, std::vector<Match> &out, std::string &Err,
+                   const std::vector<uint64_t> *self, const std::vector<uint64_t *> *keep) {
+    if (self && (self->empty() || self->front() != 0 || !std::is_sorted(self->begin(), self->end()))) { Err = "the target's files do not begin at 0, in order"; return false; }
+    if (keep && keep->size() != target.size()) { Err = "a place for each stretch's hashes, or for none"; return false; }
+    BaseParts B, Tg;
+    std::vector<const uint64_t *> hs;
+    std::vector<uint64_t *> fill;
+    for (const Span &X : base) if (X.n) { B.add(X.p, X.n); hs.push_back(X.h); fill.push_back(nullptr); }
+    const uint64_t baseLen = B.total;
+    for (size_t k = 0; k < target.size(); ++k) {
+        const Span &X = target[k];
+        if (!X.n) continue;
+        Tg.add(X.p, X.n);
+        if (self) { B.add(X.p, X.n); hs.push_back(X.h); fill.push_back(keep ? (*keep)[k] : nullptr); }
+    }
+    const size_t targetLen = (size_t)Tg.total;
+    PartIndex index;
+    if (!index.Build(B, hs, fill, threads)) { Err = "the base is over 1 TiB"; return false; }
+    if (keep && !self)                                                   // (hashes wanted of a target that is no base of its own: worked out all the same)
+        for (size_t k = 0; k < target.size(); ++k)
+            if ((*keep)[k]) for (uint64_t w = 0, N = target[k].n / ANCHOR; w < N; ++w) (*keep)[k][w] = HashWin(target[k].p + w * ANCHOR);
+    std::vector<std::pair<size_t, size_t>> spans;
+    size_t at = 0;
+    for (const uint64_t c : cuts) if (c > at && c < targetLen) { spans.emplace_back(at, (size_t)c); at = (size_t)c; }
+    if (targetLen > at) spans.emplace_back(at, targetLen);
+    std::vector<std::vector<Match>> found(spans.size());
+    const unsigned T = (unsigned)std::max<size_t>(1, std::min<size_t>(threads ? threads : vgthreads::Limit(), spans.size()));
+    std::atomic<size_t> next{ 0 };
+    auto Work = [&] { for (size_t k; (k = next.fetch_add(1)) < spans.size();) ScanSpan(index, B, Tg, spans[k].first, spans[k].second, found[k], self, baseLen); };
+    {
+        std::vector<std::thread> Pool;
+        for (unsigned k = 1; k < T; ++k) Pool.emplace_back(Work);
+        Work();
+        for (std::thread &t : Pool) t.join();
+    }
+    out.clear();
+    for (const auto &f : found) out.insert(out.end(), f.begin(), f.end());
+    return true;
+}
+
+bool MatchSegments(const uint8_t *base, size_t baseLen, const uint8_t *target, size_t targetLen,
+                   const std::vector<uint64_t> &cuts, unsigned threads, std::vector<Match> &out, std::string &Err,
+                   const std::vector<uint64_t> *self) {
+    return MatchSegments(std::vector<Span>{ { base, baseLen } }, std::vector<Span>{ { target, targetLen } }, cuts, threads, out, Err, self);
 }
 
 bool GenerateDeltaToFile(const uint8_t *base, size_t baseLen, const uint8_t *target, size_t targetLen,

@@ -4,6 +4,7 @@
 #include <array>
 #include "bytesource.h"
 
+#include <atomic>
 #include <cstdint>
 #include <functional>
 #include <deque>
@@ -179,6 +180,32 @@ void   DebugSlowDecompress(int Ms);     // TEST ONLY: each decompression takes t
 using ProgressFn = std::function<bool(int stage, uint64_t done, uint64_t total)>;
 
 // False (outPath removed) on any failure or a cancel; Err says why.
+// The matcher alone, on every core (threads 0: all of them): what makes the target from the base, as copies of the base
+// (src: where) and new runs, in the target's order. The target is matched in spans cut at `cuts` (offsets a caller's
+// own boundaries give it, its files' say: the result then depends on the bytes alone, never on the thread count); a
+// copy never crosses a cut. Nothing is written or compressed. With `self` (where the target's files begin, the first at
+// 0), a file may also copy from the target's files before it: such a copy's src is baseLen + its offset in the target
+// (a copy may run from the base's end into the target's start: the caller cuts it at baseLen).
+struct Match { bool copy = false; uint64_t len = 0, src = 0; };
+// The most windows the matcher's index holds one by one (2^28: 64 GiB of base and target, a table of 3.2 GiB); past
+// it every second window is indexed, then every fourth... Settable so a test can see the stride on a small base.
+std::atomic<uint64_t> &IndexMax();
+
+bool MatchSegments(const uint8_t *base, size_t baseLen, const uint8_t *target, size_t targetLen,
+                   const std::vector<uint64_t> &cuts, unsigned threads, std::vector<Match> &out, std::string &Err,
+                   const std::vector<uint64_t> *self = nullptr);
+// The same over a base and a target each given as stretches of bytes back to back, read where they lie and never
+// joined (a builder's: the base is what its versions stored, each stretch a stored file in the file its version left
+// it in; the target the files to store). The index is of windows of kWindow bytes counted from each stretch's own
+// start, so a stretch's window hashes are its own: `h`, when given, is them (n / kWindow of them, as an earlier call
+// gave them through `keep`), and a base whose stretches all come with theirs is not read to be indexed, only where a
+// window of the target hashes to one of its own. keep (one per stretch of the target, or null): where each stretch's
+// hashes are written for a later call.
+constexpr uint32_t kWindow = 256;
+struct Span { const uint8_t *p = nullptr; uint64_t n = 0; const uint64_t *h = nullptr; };
+bool MatchSegments(const std::vector<Span> &base, const std::vector<Span> &target,
+                   const std::vector<uint64_t> &cuts, unsigned threads, std::vector<Match> &out, std::string &Err,
+                   const std::vector<uint64_t> *self = nullptr, const std::vector<uint64_t *> *keep = nullptr);
 bool GenerateDeltaToFile(const uint8_t *base, size_t baseLen, const uint8_t *target, size_t targetLen,
                          const std::string &outPath, std::string &Err, uint32_t blockSize = DEFAULT_BLOCK,
                          const std::string &scratchDir = std::string(), const ProgressFn &progress = {});

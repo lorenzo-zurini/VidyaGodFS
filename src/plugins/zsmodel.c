@@ -284,9 +284,21 @@ static void insert_to(zm *m, size_t p)
     }
 }
 
+/* how many bytes at a (before p) are the bytes at p, up to end: eight at a time where eight are left (the same count as
+ * one at a time: on images, long runs that repeat, a match is thousands of bytes and each of a position's 1,024
+ * candidates was compared a byte at a time. World of Goo 2's 900 MB of images closed at 0.6 MB/s, 27 December) */
 static inline size_t mlen(const zm *m, size_t a, size_t p, size_t end)
 {
     size_t n = 0;
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+    while (p + n + 8 <= end) {
+        uint64_t x, y;
+        memcpy(&x, m->H + a + n, 8);
+        memcpy(&y, m->H + p + n, 8);
+        if (x != y) return n + ((size_t)__builtin_ctzll(x ^ y) >> 3);
+        n += 8;
+    }
+#endif
     while (p + n < end && m->H[a + n] == m->H[p + n]) n++;
     return n;
 }

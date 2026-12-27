@@ -25,6 +25,12 @@ struct Member {
 
 // The plugin of an encoding and version this build has (nullptr: none).
 const vg_plugin *Find(const std::string &Name, uint32_t Version);
+// DECISION 33 (matched like runners): what closes a record of this capability, "<ENC>/<layout>" (nullptr: nothing in
+// this build). A delta names what its record is, never a plugin: a plugin provides the layout its version writes, and
+// an older layout stays provided by whatever plugin entry still closes it.
+const vg_plugin *Provider(const std::string &Capability);
+// The capability of the records a plugin writes.
+std::string CapabilityOf(const vg_plugin &P);
 
 // A container's members as its plugin lists them (headers only). False (Err) when the plugin refuses it.
 // Sides: the plugin's side inputs (P.nsides of them, in its order; none for most formats).

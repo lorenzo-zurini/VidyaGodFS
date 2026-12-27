@@ -196,6 +196,7 @@ struct ZipW {
 class Lru {
 public:
     explicit Lru(uint64_t Budget) : budget(Budget) {}
+    void setBudget(uint64_t B) { std::lock_guard<std::mutex> g(mu); budget = B; while (bytes > budget) { bytes -= order.back().second->size(); at.erase(order.back().first); order.pop_back(); } }
     std::shared_ptr<const std::vector<uint8_t>> get(uint64_t K) {
         std::lock_guard<std::mutex> g(mu);
         const auto It = at.find(K);
@@ -217,6 +218,14 @@ private:
 };
 Lru &FrameCache() { static Lru L(1ull << 30); return L; }   // (gen 10: a patch frame reads its base stretch, which may be a patch too: the frames of a chain must stay)
 Lru &PatchCache() { static Lru L(256ull << 20); return L; }
+// (a version 3 delta's new bytes: frames that stand alone, so none has to stay for another to read. 64 MiB for every
+// delta of the process together, delta3::kFrameKeep; it shared the 1 GiB above until 23 December, which a long build
+// and a running game both filled)
+Lru &SmallFrames() { static Lru L(64ull << 20); return L; }
+}
+void SetStandAloneFrameKeep(uint64_t Bytes) { SmallFrames().setBudget(Bytes); }
+void SetFrameKeep(uint64_t Bytes) { FrameCache().setBudget(Bytes); }
+namespace {
 uint64_t NewId() { static std::atomic<uint64_t> N{ 1 }; return N++; }
 
 // ---- seekable zstd
@@ -226,9 +235,10 @@ struct SeekSource : ByteSource {
     std::vector<uint64_t> cOff, dOff;          // per frame: compressed and decompressed starts (and one past the last)
     const uint64_t id = NewId();
     std::atomic<bool> told{ false };
+    Lru *cache = &FrameCache();
     std::shared_ptr<const std::vector<uint8_t>> frame(size_t k) {
         const uint64_t K = (id << 24) | k;
-        if (auto F = FrameCache().get(K)) return F;
+        if (auto F = cache->get(K)) return F;
         std::vector<uint8_t> C((size_t)(cOff[k + 1] - cOff[k]));
         auto D = std::make_shared<std::vector<uint8_t>>((size_t)(dOff[k + 1] - dOff[k]));
         const bool Read = z->preadAll(C.data(), C.size(), cOff[k]);
@@ -237,7 +247,7 @@ struct SeekSource : ByteSource {
             if (!told.exchange(true)) std::fprintf(stderr, "vidyagodfs: a tree's added bytes do not read (frame %zu: %s)\n", k, Read ? "not its zstd" : "a short read");
             return nullptr;
         }
-        FrameCache().put(K, D);
+        cache->put(K, D);
         return D;
     }
     ssize_t pread(void *buf, size_t n, uint64_t off) override {
@@ -771,7 +781,7 @@ std::shared_ptr<ByteSource> SeekZPatchSource(std::shared_ptr<ByteSource> Base, s
     return S;
 }
 
-std::shared_ptr<ByteSource> SeekableZstdSource(std::shared_ptr<ByteSource> Z, std::string &Err) {
+std::shared_ptr<ByteSource> SeekableZstdSource(std::shared_ptr<ByteSource> Z, std::string &Err, bool StandAlone) {
     const uint64_t N = Z->size();
     uint8_t F[9];
     if (N < 17 || !Z->preadAll(F, 9, N - 9)) { Err = "not seekable zstd"; return nullptr; }
@@ -795,6 +805,7 @@ std::shared_ptr<ByteSource> SeekableZstdSource(std::shared_ptr<ByteSource> Z, st
     if (c != TableAt - 8) { Err = "a seek table that does not cover its frames"; return nullptr; }
     S->cOff.push_back(c); S->dOff.push_back(d);
     S->z = std::move(Z);
+    if (StandAlone) S->cache = &SmallFrames();
     return S;
 }
 

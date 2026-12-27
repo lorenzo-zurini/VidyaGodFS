@@ -101,6 +101,18 @@ struct Coded : ByteSource {
 
 const vg_plugin *Find(const std::string &Name, uint32_t Version) { return vg_plugin_find(Name.c_str(), Version); }
 
+const vg_plugin *Provider(const std::string &Capability)
+{
+    const size_t S = Capability.find('/');
+    if (S == std::string::npos || S == 0 || S + 1 >= Capability.size() || Capability.size() - S - 1 > 9) return nullptr;
+    uint32_t L = 0;
+    for (size_t I = S + 1; I < Capability.size(); ++I) { if (Capability[I] < '0' || Capability[I] > '9') return nullptr; L = L * 10 + static_cast<uint32_t>(Capability[I] - '0'); }
+    const vg_plugin *P = vg_plugin_find(Capability.substr(0, S).c_str(), L);
+    return P && P->encode ? P : nullptr;
+}
+
+std::string CapabilityOf(const vg_plugin &P) { return std::string(P.name) + "/" + std::to_string(P.version); }
+
 bool List(const vg_plugin &P, ByteSource &Container, std::vector<Member> &Out, std::string &Err, const std::vector<std::shared_ptr<ByteSource>> &Sides)
 {
     if (P.abi != VG_PLUGIN_ABI) { Err = "the plugin " + std::string(P.name) + " is of another ABI"; return false; }

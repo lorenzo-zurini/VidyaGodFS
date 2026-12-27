@@ -5,6 +5,7 @@
 #include "viewmode.h"
 #include "treelayer.h"
 #include "cidstore.h"
+#include "delta3.h"
 #include "vgdelta.h"
 #include "hostio.h"     // all host filesystem I/O goes through the backend-neutral shim
 
@@ -204,6 +205,7 @@ bool VfsState::Init(const Spec &S, std::string &Err)
     //Each layer's index: kept, or (an archive's, a delta's) made again from its bytes when it went (ZipIndexHandle).
     std::vector<std::shared_ptr<ZipIndexHandle>> Index(S.layers.size());
     std::map<std::string, std::shared_ptr<cidstore::Store>> Stores;   // GEN 10: by recipes file
+    auto MapReader = std::make_shared<delta3::Reader>();              // GEN 10: every file read from a delta (delta3.h)
     std::vector<bool> Failed(S.layers.size(), false);
     //Each round surfaces what the failures so far stopped hiding, and may find a failure beneath them (a delta whose own
     //file is gone is found to fail before anything beneath it is tried): re-planned until a round finds none. At most
@@ -308,12 +310,61 @@ bool VfsState::Init(const Spec &S, std::string &Err)
         };
         //GEN 10: a listing of files by CID (inline in the spec), each made from its recipe when first read (cidstore.h).
         //`source` is the launch's recipes file: one store per recipes file, shared by every listing naming it.
+        // DECISION 39: THE MAP. Before anything reads, each chain of deltas this mount reads from is flattened once, in
+        // memory, from its records: a layer that is a whole version (a map layer) reads the version's files from it; the
+        // layers that are a chain's nodes laid over one another (listings by CID with a delta) read each node's own
+        // files as that node has them, kept while the one fold passes it. Nothing is read through a delta's located
+        // lines, and nothing is written.
+        std::map<std::string, std::shared_ptr<delta3::Reader::Flat>> FlatOf;          // a delta: the map that holds its node's entries
+        std::map<std::string, std::string> FlatWhy;                                   // (a delta whose chain did not flatten: why)
+        bool Flattened = false;
+        std::map<std::string, std::shared_ptr<delta3::Reader::Flat>> WholeFlat;       // a map layer's delta: its version's map
+        std::map<std::string, std::vector<delta3::Listed>> WholeList;                 // (and its listing)
+        const auto EnsureFlat = [&] {
+            if (Flattened) return;
+            Flattened = true;
+            delta3::Reader::FlatWanted Want;
+            std::map<std::string, std::string> NodeOf, BaseOf;                        // (a delta: its node; the node it starts from)
+            for (const LayerSpec &LS : S.layers)
+            {
+                if (LS.type != LayerType::Cids || !LS.listing) continue;
+                const nlohmann::json J = nlohmann::json::parse(*LS.listing, nullptr, false);
+                if (!J.is_object() || !J.contains("files") || !J["files"].is_array()) continue;
+                const std::string Delta = J.value("delta", std::string());
+                if (Delta.empty() || Want.count(Delta)) continue;
+                auto &V = Want[Delta];
+                for (const auto &F : J["files"]) V.push_back(F.is_array() && F.size() >= 5 && F[4].is_string() ? F[4].get<std::string>() : std::string());
+            }
+            for (const auto &[D, V] : Want)
+            {
+                std::string N, B, E;
+                if (MapReader->headOf(D, N, B, E)) { NodeOf[D] = N; BaseOf[D] = B; }
+                else FlatWhy[D] = E;
+            }
+            // the tops: the deltas no other of them starts from. Each is flattened once; every delta of the mount its
+            // fold passes reads from that map.
+            std::set<std::string> IsBase;
+            for (const auto &[D, B] : BaseOf) if (!B.empty()) IsBase.insert(B);
+            for (const auto &[D, N] : NodeOf)
+            {
+                if (IsBase.count(N) || FlatOf.count(D)) continue;
+                std::string E;
+                const auto Fm = MapReader->flatten(D, E, N, nullptr, &Want);
+                if (!Fm) { FlatWhy[D] = E; continue; }
+                for (const std::string &C : MapReader->flatChain(Fm)) if (Want.count(C) && !FlatOf.count(C)) FlatOf[C] = Fm;
+                MapReader->flatKeep(Fm, {});                                          // (only the nodes' own entries are read)
+            }
+        };
         const auto CidsIndex = [&](size_t I, std::string &Why) -> std::shared_ptr<ZipIndex> {
             const LayerSpec &LS = S.layers[I];
             nlohmann::json J = LS.listing ? nlohmann::json::parse(*LS.listing, nullptr, false) : nlohmann::json();
             if (!J.is_object() || !J.contains("files") || !J["files"].is_array()) { Why = "not a listing of files by CID"; return nullptr; }
-            std::shared_ptr<cidstore::Store> &St = Stores[LS.source];
-            if (!St)
+            // (SPEC_DELTA3) a node's own listed files, each the entry of its number in the node's delta: no recipes, nothing
+            // looked up by CID
+            const std::string Delta = J.value("delta", std::string()), DeltaNode = J.value("deltaNode", std::string());
+            std::shared_ptr<cidstore::Store> St;
+            if (Delta.empty()) St = Stores[LS.source];
+            if (Delta.empty() && !St)
             {
                 std::ifstream In(LS.source, std::ios::binary);
                 if (!In) { Why = "cannot open its recipes " + LS.source; return nullptr; }
@@ -322,6 +373,7 @@ bool VfsState::Init(const Spec &S, std::string &Err)
                 std::map<std::string, cidstore::Recipe> Rs;
                 for (const auto &[C, X0] : RJ.items()) { cidstore::Recipe X; if (!cidstore::ParseRecipe(X0, X, Why)) { Why = "the recipe of " + C + ": " + Why; return nullptr; } Rs.emplace(C, std::move(X)); }
                 St = std::make_shared<cidstore::Store>(std::move(Rs));
+                Stores[LS.source] = St;
             }
             auto Z = std::make_shared<ZipIndex>(); Z->archivePath = LS.source;
             //a path's parent learns its name, and every folder above it is made (an explicit folder, as a zip's)
@@ -344,13 +396,28 @@ bool VfsState::Init(const Spec &S, std::string &Err)
                     Child(Q);
                 }
             };
+            std::shared_ptr<delta3::Reader::Flat> Fm;
+            if (!Delta.empty())
+            {
+                EnsureFlat();
+                if (const auto It = FlatOf.find(Delta); It != FlatOf.end()) Fm = It->second;
+                else { Why = "its delta's chain does not flatten: " + (FlatWhy.count(Delta) ? FlatWhy[Delta] : Delta + " is in no chain read here"); return nullptr; }
+            }
+            size_t FileNo = 0;
             for (const auto &F : J["files"])
             {
+                const size_t Fk = FileNo++;
                 if (!F.is_array() || F.size() < 3 || !F[0].is_string() || !F[1].is_number_unsigned() || !F[2].is_string()) { Why = "a malformed file in the listing"; return nullptr; }
                 const std::string Vp = NormalizeVPath(F[0].get<std::string>()), C = F[2].get<std::string>();
                 const uint64_t N = F[1].get<uint64_t>();
                 if (Vp.empty() || Z->byName.count(Vp)) { Why = "the listing names '" + coding::PrintablePath(Vp) + "' twice, or an empty path"; return nullptr; }
                 ZipEntry E; E.name = Vp; E.stored = true; E.size = N; E.dataOffset = 0;
+                if (!Delta.empty())
+                {
+                    if (F.size() < 5 || !F[4].is_string()) { Why = "a file of the listing without its address in the node's anchor"; return nullptr; }
+                    E.own = vgtree::Lazily(N, [R = MapReader, Fm, Delta, Fk](std::string &W) { return R->openFlatAt(Fm, Delta, Fk, W); }, Delta + ": " + coding::PrintablePath(Vp) + " (" + C + ")");
+                }
+                else
                 E.own = vgtree::Lazily(N, [St, C](std::string &W) { return St->get(C, W); }, LS.source + ": " + coding::PrintablePath(Vp) + " (" + C + ")");
                 Z->byName.emplace(Vp, std::move(E)); Parent(Vp);
             }
@@ -371,14 +438,71 @@ bool VfsState::Init(const Spec &S, std::string &Err)
             if (!Clash.empty()) { Why = "the listing lists '" + coding::PrintablePath(Clash) + "' as a file and entries under it"; return nullptr; }
             return Z;
         };
+        //GEN 10 (PLAN_REBUILD 4d, reading without an index): a version listed from its own tree's map, each file made from
+        //its read line when first read; nothing looked up by CID, no recipes file, no listing in the spec
+        const auto MapIndex = [&](size_t I, std::string &Why) -> std::shared_ptr<ZipIndex> {
+            const LayerSpec &LS = S.layers[I];
+            // (the version flattened from its records, once for every layer of it: its files, folders and links are the
+            // map's; only its own files kept)
+            std::shared_ptr<delta3::Reader::Flat> Fm = WholeFlat[LS.source];
+            std::vector<delta3::Listed> &Es = WholeList[LS.source];
+            if (!Fm)
+            {
+                Fm = MapReader->flatten(LS.source, Why, LS.cid);
+                if (!Fm) return nullptr;
+                if (!MapReader->flatList(Fm, Es, Why)) return nullptr;
+                std::vector<std::string> Keep;
+                for (const delta3::Listed &F : Es) if (F.kind == 0) Keep.push_back(F.path);
+                MapReader->flatKeep(Fm, Keep);
+                WholeFlat[LS.source] = Fm;
+            }
+            const std::vector<std::string> Rs = delta3::Roots(Es);            // (a map layer serves one root, by number)
+            auto Z = std::make_shared<ZipIndex>(); Z->archivePath = LS.source;
+            std::string Clash;
+            const auto Child = [&](const std::string &Vp) {
+                const size_t Sl = Vp.find_last_of('/');
+                Z->dirChildren[Sl == std::string::npos ? std::string() : Vp.substr(0, Sl)].insert(Sl == std::string::npos ? Vp : Vp.substr(Sl + 1));
+            };
+            const auto Parent = [&](const std::string &Vp) {
+                Child(Vp);
+                for (std::string Q = Vp;;)
+                {
+                    const size_t K = Q.find_last_of('/');
+                    if (K == std::string::npos) break;
+                    Q = Q.substr(0, K);
+                    if (auto Up = Z->byName.find(Q); Up != Z->byName.end()) { if (!Up->second.isDir) Clash = Q; break; }
+                    ZipEntry D; D.name = Q; D.isDir = true;
+                    Z->byName.emplace(Q, D);
+                    Z->dirChildren.try_emplace(Q);
+                    Child(Q);
+                }
+            };
+            for (const delta3::Listed &F : Es)
+            {
+                std::string Root, Rel;
+                if (!delta3::ServedPath(F.path, Root, Rel)) { Why = "the map names '" + coding::PrintablePath(F.path) + "', which is no address"; return nullptr; }
+                if (LS.mapPart >= Rs.size() || Root != Rs[LS.mapPart]) continue;   // (another root: another layer's)
+                const std::string Vp = NormalizeVPath(Rel);
+                if (Vp.empty()) continue;
+                if (auto Was = Z->byName.find(Vp); Was != Z->byName.end()) { if (F.kind == 1 && Was->second.isDir) continue; Why = "the map names '" + coding::PrintablePath(Vp) + "' twice"; return nullptr; }
+                ZipEntry E; E.name = Vp;
+                if (F.kind == 1) { E.isDir = true; Z->byName.emplace(Vp, E); Z->dirChildren.try_emplace(Vp); Parent(Vp); continue; }
+                if (F.kind == 2) { E.symlink = true; E.stored = true; E.size = F.target.size(); E.own = std::make_shared<MemByteSource>(std::vector<uint8_t>(F.target.begin(), F.target.end())); Z->byName.emplace(Vp, std::move(E)); Parent(Vp); continue; }
+                E.stored = true; E.size = F.size; E.dataOffset = 0;
+                E.own = vgtree::Lazily(F.size, [R = MapReader, Fm, P = F.path](std::string &W) { return R->openFlat(Fm, P, W); }, LS.source + ": " + coding::PrintablePath(Vp));
+                Z->byName.emplace(Vp, std::move(E)); Parent(Vp);
+            }
+            if (!Clash.empty()) { Why = "the map lists '" + coding::PrintablePath(Clash) + "' as a file and entries under it"; return nullptr; }
+            return Z;
+        };
         for (size_t I = 0; I < S.layers.size(); ++I)
         {
             const LayerSpec &LS = S.layers[I];
-            if (LS.type == LayerType::Cids)
+            if (LS.type == LayerType::Cids || LS.type == LayerType::Map)
             {
                 if (Index[I] || Failed[I]) continue;
                 std::string Why;
-                if (auto Z = CidsIndex(I, Why)) Index[I] = ZipIndexHandle::Kept(std::move(Z));
+                if (auto Z = LS.type == LayerType::Map ? MapIndex(I, Why) : CidsIndex(I, Why)) Index[I] = ZipIndexHandle::Kept(std::move(Z));
                 if (!Index[I]) { std::cerr << "[vidyagodfs] skipping listing " << I << " (" << LS.target << "): " << Why << "\n"; Failed[I] = true; }
                 continue;
             }
@@ -420,7 +544,7 @@ bool VfsState::Init(const Spec &S, std::string &Err)
     for (size_t gi = 0; gi < S.layers.size(); ++gi)
     {
         const LayerSpec &LS = S.layers[gi];
-        const bool Archive = LS.type == LayerType::Zip || LS.type == LayerType::Delta || LS.type == LayerType::Coded || LS.type == LayerType::View || LS.type == LayerType::Tree || LS.type == LayerType::Cids;
+        const bool Archive = LS.type == LayerType::Zip || LS.type == LayerType::Delta || LS.type == LayerType::Coded || LS.type == LayerType::View || LS.type == LayerType::Tree || LS.type == LayerType::Cids || LS.type == LayerType::Map;
         if (Archive && (P.whole[gi] || !Index[gi])) continue;   // a byte input only, or nothing to serve
         for (const auto &[sub, tgt] : P.mounts[gi])
         {

@@ -11,10 +11,12 @@
 //one per launch (TempPath/vidyagodfs.spec.json) describing an ordered, target-rooted layer stack;
 //the helper serves the merged tree from it. See the plan / README for the format.
 
-enum class LayerType { Dir, Zip, File, Delta, Coded, View, Tree, Cids };   // Cids: GEN 10, files by CID (cidstore.h)
+enum class LayerType { Dir, Zip, File, Delta, Coded, View, Tree, Cids, Map };   // Cids: GEN 10, files by CID (cidstore.h); Map: a
+                                                                                // version read from its own tree (delta3.h)
 
 struct LayerSpec {
     LayerType   type = LayerType::Dir;
+    uint32_t    mapPart = 0;          // Map: which root of the node's map it serves (by number: delta3.h)
     std::string source;      // absolute host path (dir / archive / single file)
     std::string target;      // normalized virtual subtree root: no leading/trailing '/', "" == mount root
     std::string cid;         // zip/delta/file: the CID of `source`'s bytes — what a delta names it by ("" = none)
