@@ -19,8 +19,12 @@
  * encoder; archives of PPMd folders, alone and after a BCJ filter, are made again from records of a few bytes; a PPMd
  * stream our encoder does not make (a byte past its end) is kept; version 3 refuses them; damage is refused.
  *
+ * Version 5: encrypted archives (a 7zAES folder alone, BCJ + LZMA2 + 7zAES, in plain and encoded headers, and an
+ * encrypted encoded header) are refused as encrypted; an ID one byte off is not; without encryption its content and
+ * record are version 4's.
+ *
  * Extra arguments are real .7z files (or path:offset:size ranges) to code too (read only, with version 2; with
- * SEVENZIP_VERSION=3 or 4, that version).
+ * SEVENZIP_VERSION=3, 4 or 5, that version).
  */
 #include "plist.h"
 #include "bcj.h"
@@ -83,6 +87,8 @@ static void coder(ptest_buf *h, const fold *F)
     if (F->coder == 0) { b_u8(h, 0x01); b_u8(h, 0x00); }
     else if (F->coder == 3) { b_u8(h, 0x23); b_put(h, "\x03\x04\x01", 3); num(h, 5); b_put(h, F->props, 5); }   /* PPMd */
     else if (F->coder == 2) { b_u8(h, 0x21); b_u8(h, 0x21); num(h, 1); b_u8(h, F->props[0]); }
+    else if (F->coder == 4) { b_u8(h, 0x24); b_put(h, "\x06\xF1\x07\x01", 4); num(h, 3); b_put(h, "\x13\x01\x5A", 3); }   /* (version 5) 7zAES */
+    else if (F->coder == 6) { b_u8(h, 0x24); b_put(h, "\x06\xF1\x07\x02", 4); num(h, 3); b_put(h, "\x13\x01\x5A", 3); }   /* (an ID one off) */
     else { b_u8(h, 0x23); b_u8(h, 3); b_u8(h, 1); b_u8(h, 1); num(h, 5); b_put(h, F->props, 5); }
 }
 static void filter_coder(ptest_buf *h, int kind)
@@ -100,6 +106,12 @@ static void streams(ptest_buf *h, uint64_t packpos, fold *F, size_t nf, int subs
     b_u8(h, 0x00);
     b_u8(h, 0x07); b_u8(h, 0x0B); num(h, nf); b_u8(h, 0);
     for (size_t i = 0; i < nf; ++i) {
+        if (F[i].coder == 5) {   /* (version 5) BCJ, LZMA2, 7zAES as 7-Zip writes an encrypted executable's folder */
+            num(h, 3); filter_coder(h, VGBCJ_X86); b_u8(h, 0x21); b_u8(h, 0x21); num(h, 1); b_u8(h, 16);
+            b_u8(h, 0x24); b_put(h, "\x06\xF1\x07\x01", 4); num(h, 3); b_put(h, "\x13\x01\x5A", 3);
+            num(h, 0); num(h, 1); num(h, 1); num(h, 2);
+            continue;
+        }
         if (!F[i].filter) { num(h, 1); coder(h, &F[i]); continue; }
         /* two coders; the bind pair: the filter's in stream from the coder's out stream */
         num(h, 2);
@@ -107,7 +119,7 @@ static void streams(ptest_buf *h, uint64_t packpos, fold *F, size_t nf, int subs
         else { filter_coder(h, F[i].filter); coder(h, &F[i]); num(h, 0); num(h, 1); }
     }
     b_u8(h, 0x0C);
-    for (size_t i = 0; i < nf; ++i) { num(h, F[i].unpack); if (F[i].filter) num(h, F[i].unpack); }
+    for (size_t i = 0; i < nf; ++i) { num(h, F[i].unpack); if (F[i].filter) num(h, F[i].unpack); if (F[i].coder == 5) { num(h, F[i].unpack); num(h, F[i].pack.n); } }
     b_u8(h, 0x00);
     if (subs) {
         b_u8(h, 0x08); b_u8(h, 0x0D);
@@ -721,6 +733,75 @@ static void case_mt(const vg_plugin *P3, const vg_plugin *P4)
     free(m); free(l2); free(x); free(xf);
 }
 
+/* (version 5) encrypted archives: a 7zAES folder alone, BCJ + LZMA2 + 7zAES (Warcraft III's beta patches), in a plain
+ * and an LZMA-encoded header, and an encoded header that is itself encrypted, are refused as encrypted by version 5 and
+ * otherwise by version 4; a coder ID one byte off is not taken for 7zAES; an archive without encryption decodes under
+ * version 5 to version 4's content and record, and version 4's encoder makes it again */
+static void case_aes(const vg_plugin *P4, const vg_plugin *P5)
+{
+    unsigned char *t = ps_bytes(60000, 0), *r = ps_bytes(4000, 1);
+    const char *names[] = { "a.txt", "b.exe" };
+    char err[256];
+    ptest_buf a, c, rec;
+    listing L;
+    for (int shape = 4; shape <= 6; ++shape)
+        for (int encoded = 0; encoded <= 1; ++encoded) {
+            fold F[2];
+            memset(F, 0, sizeof F);
+            F[0].coder = 2; F[0].props[0] = 16; F[0].nprops = 1; lzma2(&F[0].pack, t, 60000, 16, 64, 2); F[0].unpack = 60000; F[0].nsub = 1;
+            if (encoded) { F[0].filter = VGBCJ_X86; F[0].order = 1; }   /* (a folder of two coders and a bind pair before it) */
+            F[1].coder = shape; b_put(&F[1].pack, r, 4000); F[1].unpack = 3990; F[1].nsub = 1;
+            make(&a, F, 2, names, 2, 0, encoded);
+            CHECK(ps_recognise(P5, a.p, a.n) == 1);
+            err[0] = 0;
+            CHECK(ps_list(P5, a.p, a.n, &L, err) != VG_OK);
+            const int named = strstr(err, "encrypted (7zAES)") != NULL;
+            CHECK(shape == 6 ? !named : named);
+            err[0] = 0;
+            CHECK(ps_decode(P5, a.p, a.n, &c, &rec, err) != VG_OK && (shape == 6 ? !strstr(err, "7zAES") : strstr(err, "encrypted (7zAES)") != NULL));
+            free(c.p); free(rec.p);
+            err[0] = 0;
+            CHECK(ps_list(P4, a.p, a.n, &L, err) != VG_OK && !strstr(err, "7zAES"));
+            free(a.p); free(F[0].pack.p); free(F[1].pack.p);
+        }
+    /* an encoded header whose own folder is 7zAES (7-Zip's -mhe) */
+    {
+        fold E;
+        memset(&E, 0, sizeof E);
+        E.coder = 4; b_put(&E.pack, r, 64); E.unpack = 60; E.nsub = 1;
+        memset(&a, 0, sizeof a);
+        b_put(&a, "7z\xBC\xAF\x27\x1C", 6); b_zeros(&a, 26);
+        b_put(&a, E.pack.p, E.pack.n);
+        ptest_buf eh = { 0 };
+        b_u8(&eh, 0x17);
+        streams(&eh, 0, &E, 1, 0);
+        sig(&a, a.n - 32, &eh);
+        b_put(&a, eh.p, eh.n);
+        err[0] = 0;
+        CHECK(ps_list(P5, a.p, a.n, &L, err) != VG_OK && strstr(err, "encrypted (7zAES)") != NULL);
+        err[0] = 0;
+        CHECK(ps_list(P4, a.p, a.n, &L, err) != VG_OK && !strstr(err, "7zAES"));
+        free(eh.p); free(E.pack.p); free(a.p);
+    }
+    /* no encryption: version 5's content and record are version 4's, made again by the encoder version 5 names */
+    for (int encoded = 0; encoded <= 1; ++encoded) {
+        fold F[1];
+        memset(F, 0, sizeof F);
+        F[0].coder = 2; F[0].props[0] = 16; F[0].nprops = 1; lzma2(&F[0].pack, t, 60000, 16, 64, 2); F[0].unpack = 60000; F[0].nsub = 2; F[0].sub[0] = 25000;
+        make(&a, F, 1, names, 2, 0, encoded);
+        ptest_buf c4, r4;
+        CHECK(ps_decode(P4, a.p, a.n, &c4, &r4, err) == VG_OK);
+        if (ps_round_trip(P5, encoded ? "version 5, no encryption, encoded header" : "version 5, no encryption", a.p, a.n, &c, &rec, 20)) {
+            CHECK(c.n == c4.n && !memcmp(c.p, c4.p, c.n) && rec.n == r4.n && !memcmp(rec.p, r4.p, rec.n));
+            CHECK(ps_list(P5, a.p, a.n, &L, err) == VG_OK && ps_member_is(&L, "a.txt", c.p, t, 25000) && ps_member_is(&L, "b.exe", c.p, t + 25000, 35000));
+            ps_free_listing(&L);
+            free(c.p); free(rec.p);
+        }
+        free(c4.p); free(r4.p); free(a.p); free(F[0].pack.p);
+    }
+    free(t); free(r);
+}
+
 static void real(const char *spec)
 {
     size_t n;
@@ -739,7 +820,7 @@ int main(int argc, char **argv)
     if (!P1 || !P2 || !P3 || !P4) return PTEST_DONE();
     CHECK(P1->nsides == 0 && P1->decode && P1->encoder_open && P2->nsides == 0 && P2->decode && P2->encoder_open);
     const int ev = getenv("SEVENZIP_VERSION") ? atoi(getenv("SEVENZIP_VERSION")) : 2;
-    P = argc > 1 ? (ev == 4 ? P4 : ev == 3 ? P3 : P2) : P1;
+    P = argc > 1 ? (ev == 5 ? vg_plugin_find("SEVENZIP", 5) : ev == 4 ? P4 : ev == 3 ? P3 : P2) : P1;
     for (int i = 1; i < argc; ++i) real(argv[i]);
     if (argc > 1) return PTEST_DONE();
     for (int v = 1; v <= 2; ++v) {
@@ -765,5 +846,15 @@ int main(int argc, char **argv)
     case_bcj2(P2, P4, 1);
     fprintf(stderr, "version 4: PPMd\n");
     case_ppmd(P3, P4);
+    const vg_plugin *P5 = vg_plugin_find("SEVENZIP", 5);
+    CHECK(P5 != NULL && P5->decode && P5->encoder_open && P5->nsides == 0);
+    if (P5) {
+        fprintf(stderr, "version 5: encrypted archives\n");
+        case_aes(P4, P5);
+        P = P5;
+        fprintf(stderr, "version 5 on version 1's archives\n");
+        case_archive(0);
+        case_archive(1);
+    }
     return PTEST_DONE();
 }

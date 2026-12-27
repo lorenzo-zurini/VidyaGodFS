@@ -137,8 +137,9 @@ static int dir_count(const vg_reader *c, uint64_t base, uint64_t rsz, uint64_t o
     return VG_OK;
 }
 
-/* the IExpress kind: every RT_RCDATA leaf that is exactly one cabinet */
-static int scan_rcdata(const vg_reader *c, const peh_info *pi, pscan *S)
+/* the IExpress kind: every RT_RCDATA leaf that is exactly one cabinet; (version 2) and every leaf of a NAMED type
+ * ("CABFILE") that is exactly one cabinet */
+static int scan_rcdata(const vg_reader *c, const peh_info *pi, pscan *S, int v2)
 {
     uint32_t rva = rsrc_rva(c);
     if (!rva) return VG_OK;
@@ -152,7 +153,8 @@ static int scan_rcdata(const vg_reader *c, const peh_info *pi, pscan *S)
     for (uint32_t t = 0; t < nt; ++t) {
         unsigned char e[8];
         if (peh_rd(c, base + 16 + 8ull * t, e, 8) != VG_OK) return VG_ERR;
-        if (peh_le32(e) != 10 || !(peh_le32(e + 4) & 0x80000000u)) continue;   /* RT_RCDATA, a directory */
+        const int rcdata = peh_le32(e) == 10, named_type = (peh_le32(e) & 0x80000000u) != 0;
+        if ((!rcdata && !(v2 && named_type)) || !(peh_le32(e + 4) & 0x80000000u)) continue;   /* RT_RCDATA (version 2: or a named type), a directory */
         uint64_t d1 = peh_le32(e + 4) & 0x7FFFFFFFu;
         uint32_t nn;
         if (dir_count(c, base, rsz, d1, &nn) != VG_OK) return VG_ERR;
@@ -176,7 +178,12 @@ static int scan_rcdata(const vg_reader *c, const peh_info *pi, pscan *S)
                 if (at == UINT64_MAX || dn < 36 || !cab_at(c, at, &cb) || cb != dn) continue;
                 if (!named) return VG_ERR;   /* a cabinet whose name is not one a path can take */
                 char p[PECAB_NAME + 32];
-                if (nl > 1) snprintf(p, sizeof p, "%s.%u.cab", name, peh_le32(g) & 0xFFFFu);
+                const size_t nn_ = strlen(name);
+                /* (version 2) a cabinet of another type whose name ends ".cab" keeps its name ("GAME.CAB") */
+                const int keep = !rcdata && nn_ > 4 && name[nn_ - 4] == '.' && (name[nn_ - 3] | 32) == 'c' && (name[nn_ - 2] | 32) == 'a' && (name[nn_ - 1] | 32) == 'b';
+                if (keep && nl > 1) snprintf(p, sizeof p, "%.*s.%u%s", (int)(nn_ - 4), name, peh_le32(g) & 0xFFFFu, name + nn_ - 4);
+                else if (keep) snprintf(p, sizeof p, "%s", name);
+                else if (nl > 1) snprintf(p, sizeof p, "%s.%u.cab", name, peh_le32(g) & 0xFFFFu);
                 else snprintf(p, sizeof p, "%s.cab", name);
                 if (add_cab(S, p, at, cb) != VG_OK) return VG_ERR;
             }
@@ -213,12 +220,12 @@ out:
     return rc;
 }
 
-static int scan(const vg_reader *c, pscan *S, char *err, size_t errlen)
+static int scan(const vg_reader *c, pscan *S, int v2, char *err, size_t errlen)
 {
     peh_info pi;
     memset(S, 0, sizeof *S);
     if (peh_read(c, &pi) != VG_OK) { seterr(err, errlen, "pecab: not a PE file"); return VG_ERR; }
-    if (scan_rcdata(c, &pi, S) != VG_OK) { seterr(err, errlen, "pecab: the resources do not read (a cabinet without a name, two of one name, or overlapping)"); return VG_ERR; }
+    if (scan_rcdata(c, &pi, S, v2) != VG_OK) { seterr(err, errlen, "pecab: the resources do not read (a cabinet without a name, two of one name, or overlapping)"); return VG_ERR; }
     if (S->ncab == 0 && scan_tail(c, &pi, S) != VG_OK) { seterr(err, errlen, "pecab: out of memory"); return VG_ERR; }
     if (S->ncab == 0) { seterr(err, errlen, "pecab: no cabinet in its resources or past a section's virtual size"); return VG_ERR; }
     /* in file order */
@@ -227,20 +234,21 @@ static int scan(const vg_reader *c, pscan *S, char *err, size_t errlen)
     return VG_OK;
 }
 
-static int pecab_recognise(const vg_reader *c)
+static int recognise_v(const vg_reader *c, int v2)
 {
     pscan *S = malloc(sizeof *S);
     if (!S) return 0;
-    int ok = scan(c, S, NULL, 0) == VG_OK;
+    int ok = scan(c, S, v2, NULL, 0) == VG_OK;
     free(S);
     return ok;
 }
+static int pecab_recognise(const vg_reader *c) { return recognise_v(c, 0); }
 
-static int pecab_list(const vg_reader *c, vg_member_fn fn, void *user, char *err, size_t errlen)
+static int list_v(const vg_reader *c, int v2, vg_member_fn fn, void *user, char *err, size_t errlen)
 {
     pscan *S = malloc(sizeof *S);
     if (!S) { seterr(err, errlen, "pecab: out of memory"); return VG_ERR; }
-    int rc = scan(c, S, err, errlen);
+    int rc = scan(c, S, v2, err, errlen);
     if (rc != VG_OK) { free(S); return rc; }
     /* the stub: every byte in no cabinet */
     vg_extent sx[PECAB_MAX_CABS + 1];
@@ -258,6 +266,7 @@ static int pecab_list(const vg_reader *c, vg_member_fn fn, void *user, char *err
         for (unsigned j = i; j > 0 && strcmp(S->cab[ord[j - 1]].name, S->cab[ord[j]].name) > 0; --j) { unsigned t = ord[j]; ord[j] = ord[j - 1]; ord[j - 1] = t; }
     int stub_done = 0;
     for (unsigned i = 0; i <= S->ncab && rc == VG_OK; ++i) {
+        if (i == S->ncab && stub_done) break;   /* (arc-src1: the stub given before a cabinet named after it, the loop ends here) */
         vg_member M;
         memset(&M, 0, sizeof M);
         M.kind = VG_FILE; M.where = VG_IN_CONTAINER;
@@ -280,10 +289,30 @@ static int pecab_list(const vg_reader *c, vg_member_fn fn, void *user, char *err
     return rc;
 }
 
+static int pecab_list(const vg_reader *c, vg_member_fn fn, void *user, char *err, size_t errlen) { return list_v(c, 0, fn, user, err, errlen); }
+
 const vg_plugin vg_plugin_pecab = {
     VG_PLUGIN_ABI, "PECAB", 1,
     "Windows programs carrying a Microsoft cabinet in their sections: IExpress's RCDATA \"CABINET\" (instmsia.exe, "
     ".NET 1.1's dotnetfx.exe) and the Visual Studio 2008 self-extractor (vcredist 2008); listed: the cabinets and stub.exe",
     pecab_recognise, pecab_list, NULL, NULL, NULL, NULL, NULL,
+    0, NULL, NULL, NULL, NULL   /* no side inputs */
+};
+
+/* VERSION 2 (arc-src1, 12-24) lists as version 1, and also takes a cabinet that is exactly a resource of ANY other
+ * type, named or numbered: Microsoft Game Studios' setup programs keep their game's cabinet as a resource of type
+ * "CABFILE" (Age of Mythology: Zlota Edycja's Patch/aom_gg/AOM_GoldenGift.exe: "CABFILE/GAME.CAB", 10,363,342 bytes,
+ * beside its "SETUPBINARY/SETUPDATA" settings). Such a cabinet's member is its resource's name when that ends ".cab" (any
+ * case: "GAME.CAB"), else "<name>.cab" as for RCDATA; with more than one language, the language before the ".cab". Every
+ * program version 1 lists, version 2 lists the same (RCDATA is named as before, and the other types add members only
+ * where a resource of a named type is exactly a cabinet). Layout PECAB/2 names this listing. */
+static int pecab2_recognise(const vg_reader *c) { return recognise_v(c, 1); }
+static int pecab2_list(const vg_reader *c, vg_member_fn fn, void *user, char *err, size_t errlen) { return list_v(c, 1, fn, user, err, errlen); }
+
+const vg_plugin vg_plugin_pecab2 = {
+    VG_PLUGIN_ABI, "PECAB", 2,
+    "Windows programs carrying a Microsoft cabinet in their sections, as version 1, and a cabinet that is a resource of a "
+    "named type (Microsoft Game Studios' \"CABFILE/GAME.CAB\"); listed: the cabinets and stub.exe",
+    pecab2_recognise, pecab2_list, NULL, NULL, NULL, NULL, NULL,
     0, NULL, NULL, NULL, NULL   /* no side inputs */
 };

@@ -1445,7 +1445,7 @@ static void test_upkg5(void)
         free(o);
         if (kind == 2) CHECK(r4.n == rec.n && memcmp(r4.p, rec.p, rec.n) == 0 && c4.n == c.n && memcmp(c4.p, c.p, c.n) == 0);
         P = UP5;
-        fuzz(pk.p, pk.n, &rec, &c, 100);
+        if (rec.n && c.n) fuzz(pk.p, pk.n, &rec, &c, 100);   /* (only over a record that decoded) */
         free(c.p); free(rec.p); free(c4.p); free(r4.p);
         free_listing(&l);
         free(pk.p);
