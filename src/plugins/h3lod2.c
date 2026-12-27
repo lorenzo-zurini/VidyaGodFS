@@ -180,7 +180,7 @@ static int put_lzip(sr_build *b, dstats *x, const vg_reader *c, uint64_t at, uin
     if (!src || !dec) { sr_seterr(err, errlen, "h3lod: out of memory"); goto done; }
     if (n < 1 + 5 + LZIP_TRAILER || sr_rd(c, at, src, (size_t)n) != VG_OK) { sr_seterr(err, errlen, "h3lod: the method 2 file at %llu does not read", (unsigned long long)at); goto done; }
     const unsigned char *tr = src + n - LZIP_TRAILER;
-    if (src[0] >= 13 || rd64(tr + 4) != dn || rd64(tr + 12) != n + 5) {
+    if (src[0] >= sizeof HOTA_DICT / sizeof HOTA_DICT[0] || rd64(tr + 4) != dn || rd64(tr + 12) != n + 5) {
         sr_seterr(err, errlen, "h3lod: the method 2 file at %llu is not a cut lzip member of %llu bytes (its level, its trailer's sizes)", (unsigned long long)at, (unsigned long long)dn);
         goto done;
     }

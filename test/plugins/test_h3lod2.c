@@ -131,7 +131,7 @@ static ptest_buf make_hota(const hf *f, int nf, uint32_t K, int overlap)
         at[i] = (uint32_t)(dir_end + data.n - (overlap && i == 2 ? 3 : 0));
         size_t before = data.n;
         if (f[i].method == 3) zlib_of(&data, f[i].d, f[i].n, 6);
-        else if (f[i].method == 2) lzip_cut(&data, f[i].d, f[i].n, f[i].level, f[i].level ? 0x10000 : 0x1000, f[i].lie_size, f[i].lie_member, f[i].no_mark);
+        else if (f[i].method == 2) lzip_cut(&data, f[i].d, f[i].n, f[i].level, f[i].level == 12 ? 0x4000000 : f[i].level ? 0x10000 : 0x1000, f[i].lie_size, f[i].lie_member, f[i].no_mark);
         else if (f[i].method == 1) { w8(&data, 1); wbytes(&data, f[i].d, f[i].n); }
         else wbytes(&data, f[i].d, f[i].n);
         cs[i] = f[i].method ? (uint32_t)(data.n - before) : 0;
@@ -155,7 +155,7 @@ static void case_hota(void)
 {
     P = vg_plugin_find("H3LOD", 2);
     const uint32_t K = 0x18525487u;
-    hf f[8] = {
+    hf f[9] = {
         { "AVWhota0.def", TEXT, 40000, 2, 0, 0, 0, 0 },
         { "AVWhota0.msk", RAND, 14, 0, 0, 0, 0, 0 },
         { "SgBack.pcx", TEXT + 100, 25000, 3, 0, 0, 0, 0 },
@@ -164,17 +164,18 @@ static void case_hota(void)
         { "avwhota1.def", TEXT + 9, 900, 3, 0, 0, 0, 0 },      /* the hash of entry 3 again: "~2" */
         { "empty.txt", TEXT, 0, 0, 0, 0, 0, 0 },
         { "big.pcx", RAND, RAND_N, 2, 0, 0, 0, 0 },            /* incompressible */
+        { "last.txt", TEXT + 11, 2000, 2, 12, 0, 0, 0 },      /* the table's last level (64 MiB) */
     };
-    ptest_buf a = make_hota(f, 8, K, 0);
+    ptest_buf a = make_hota(f, 9, K, 0);
     ptest_mem m;
     vg_reader r = ptest_reader(&m, a.p, a.n);
     CHECK(P->recognise(&r));
     listing l;
     char err[256], stats[256] = "", nm[16], nm2[24];
-    CHECK(do_list(a.p, a.n, &l, err) == VG_OK && l.order_ok && l.n == 8);
+    CHECK(do_list(a.p, a.n, &l, err) == VG_OK && l.order_ok && l.n == 9);
     ptest_buf c, rec;
     CHECK(round_trip("hota", a.p, a.n, &c, &rec, 80, stats));
-    if (!strstr(stats, "HotA, 8 files, 2 stored, 2 zlib made again, 0 kept, 3 lzip kept")) { CHECK(0); fprintf(stderr, "  %s\n", stats); }
+    if (!strstr(stats, "HotA, 9 files, 2 stored, 2 zlib made again, 0 kept, 4 lzip kept")) { CHECK(0); fprintf(stderr, "  %s\n", stats); }
     hname(nm, "AVWhota0.def"); check_member(&l, &c, nm, TEXT, 40000);
     hname(nm, "AVWhota0.msk"); check_member(&l, &c, nm, RAND, 14);
     hname(nm, "SgBack.pcx"); check_member(&l, &c, nm, TEXT + 100, 25000);
@@ -183,6 +184,7 @@ static void case_hota(void)
     hname(nm, "rmg.txt"); check_member(&l, &c, nm, RAND + 50, 3000);
     hname(nm, "empty.txt"); check_member(&l, &c, nm, TEXT, 0);
     hname(nm, "big.pcx"); check_member(&l, &c, nm, RAND, RAND_N);
+    hname(nm, "last.txt"); check_member(&l, &c, nm, TEXT + 11, 2000);
     free_listing(&l);
     free(c.p); free(rec.p);
     fuzz_archive("hota", a.p, a.n, 90);
@@ -191,7 +193,7 @@ static void case_hota(void)
     const vg_plugin *P2 = P;
     P = vg_plugin_find("H3LOD", 1);
     listing l1;
-    CHECK(do_list(a.p, a.n, &l1, err) == VG_ERR || l1.n != 8);
+    CHECK(do_list(a.p, a.n, &l1, err) == VG_ERR || l1.n != 9);
     free_listing(&l1);
     P = P2;
     free(a.p);

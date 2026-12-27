@@ -208,7 +208,9 @@ static void case_module(void)
     CHECK(nlist(a.p, a.n, &l, err) == VG_OK && l.n == 1 && strcmp(l.m[0].path, "data") == 0 && l.m[0].size == a.n);
     free_listing(&l);
     ptest_buf c, rec;
-    CHECK(nround(a.p, a.n, &c, &rec, stats));
+    const int rt = nround(a.p, a.n, &c, &rec, stats);
+    CHECK(rt);
+    if (!rt || !rec.n) { free(c.p); free(rec.p); free(a.p); free(plain.p); return; }
     CHECK(strstr(stats, "(CD key line 2)") != NULL);
     CHECK(c.n == plain.n && memcmp(c.p, plain.p, plain.n) == 0);   /* the content is the plain ERF */
     CHECK(rec.n == 24);
