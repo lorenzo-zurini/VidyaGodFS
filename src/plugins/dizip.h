@@ -20,6 +20,10 @@
  * does. Info-ZIP zip 3.0's own source built with -DMEDIUM_MEM -DDEFL_UNDETERM, run at -5, makes every member of
  * them (checked on the zips). See dizip.c.
  *
+ * WISE (lazy = 1, level 3, undeterm 1): the Wise Installation System's deflate is this code's lazy deflate() run with
+ * level 3's configuration (good 4, lazy 6, nice 32, chain 32) and DEFL_UNDETERM's end: every stream of AMD's
+ * amdcpusetup.exe (Dishonored) made again (found by searching the configurations against its 189 streams).
+ *
  * MICROSOFT'S MSZIP (ms = 1): the compressor of Microsoft's cabinet tools (FCI in cabinet.dll, cabarc, makecab), which
  * is Gailly's lazy deflate with these differences, every one found by running the Cabinet SDK's cabarc.exe (1997, under
  * Wine) as a black box on probes and comparing its blocks (Microsoft's code was never read): the input is cut into
@@ -56,6 +60,7 @@ typedef struct dizip_params {
     uint32_t undeterm;     /* 0 or 1 */
     uint32_t read16;       /* 0 or 1 */
     uint32_t ms;           /* 1: Microsoft's MSZIP compressor (below); level 9, undeterm and read16 0 */
+    uint32_t lazy;         /* 1: the lazy deflate() whatever the level (levels 1..3 otherwise use deflate_fast) */
 } dizip_params;
 
 /* 1 when this build makes streams with these parameters */

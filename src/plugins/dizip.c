@@ -661,6 +661,7 @@ static void lazy_step(dizip *e)
 int dizip_makes(const dizip_params *p)
 {
     if (p->ms > 1 || (p->ms && (p->level != 9 || p->undeterm || p->read16))) return 0;
+    if (p->lazy > 1) return 0;
     return p->level >= 1 && p->level <= 9 && p->hash_bits >= 13 && p->hash_bits <= 15 && p->lit_bits >= 13 && p->lit_bits <= 15 &&
            p->undeterm <= 1 && p->read16 <= 1;
 }
@@ -752,12 +753,12 @@ int dizip_more(dizip *e, const uint8_t **out, size_t *n)
     e->out_given += e->on;
     e->on = 0;
     while (e->lookahead != 0 && e->on < 65536 && !e->failed) {
-        if (e->level <= 3) fast_step(e);
+        if (e->level <= 3 && !e->p.lazy) fast_step(e);
         else lazy_step(e);
     }
     if (e->failed) return -1;
     if (e->lookahead == 0) {
-        if (e->level > 3 && e->match_available) { ct_tally(e, 0, e->window[e->strstart - 1]); e->match_available = 0; }
+        if ((e->level > 3 || e->p.lazy) && e->match_available) { ct_tally(e, 0, e->window[e->strstart - 1]); e->match_available = 0; }
         FLUSH_BLOCK(e, 1);
         if (e->failed) return -1;
         if (e->p.ms && e->pulled < e->content_n) {

@@ -919,7 +919,9 @@ int vgs_decode_m(const vg_reader *c, const vgs_plan *plan, const char *magic, co
                 vgu_decode_args ua = { c, sat, used, made, NULL, 0, content, record, rec_at, cp_add, &cps, zs, NULL, NULL };
                 vgu_decode_result res;
                 char why[512];
-                if (vgu_decode(&ua, &res, why, sizeof why) != VG_OK) { seterr(err, errlen, "%s: the stream at byte %llu: %s", who, (unsigned long long)sat, why); goto done; }
+                /* (lzmodel bit 2: exact only, by the encoders lzmodel >> 8 names: vgu_decode_exact_with) */
+                int udr = (lzmodel & 4) ? vgu_decode_exact_with(&ua, (unsigned)(lzmodel >> 8), &res, why, sizeof why) : vgu_decode(&ua, &res, why, sizeof why);
+                if (udr != VG_OK) { seterr(err, errlen, "%s: the stream at byte %llu: %s", who, (unsigned long long)sat, why); goto done; }
                 if (cps.oom) { seterr(err, errlen, "%s: out of memory", who); goto done; }
                 if (res.used != used || res.produced != made || res.record_end != rt.n) {
                     seterr(err, errlen, "%s: the stream at byte %llu does not read the same twice", who, (unsigned long long)sat); goto done;
@@ -928,6 +930,7 @@ int vgs_decode_m(const vg_reader *c, const vgs_plan *plan, const char *magic, co
                 if (res.kind == VGU_FAMILY) { if (kind == VGS_ZLIB) st.zfamily++; else st.deflate_family++; cps.n = 0; }
                 else if (res.kind == VGU_MODEL) { if (kind == VGS_ZLIB) st.zmodel++; else st.deflate_model++; cps.n = 0; }
                 else if (res.kind == VGU_7Z) { st.z7++; cps.n = 0; }
+                else if (res.kind >= VGU_7ZX) cps.n = 0;   /* (an exact encoder's unit: no checkpoints) */
                 else { if (kind == VGS_ZLIB) st.ztokens++; else st.deflate_tokens++; }
                 uint64_t tat = sat + used, tn = sn - used;
                 if (kind == VGS_ZLIB && tn >= 4) {

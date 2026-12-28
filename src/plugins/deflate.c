@@ -1315,15 +1315,16 @@ done:
 static int iz_candidates(const vgu_decode_args *a, int ms, size_t from, size_t to, uint64_t used, uint64_t produced, vgu_decode_result *res, char *err, size_t errlen)
 {
     static const uint8_t LV[9] = { 6, 9, 5, 1, 2, 3, 4, 7, 8 };
-    dizip_params cand[1 + 2 * 3 * 9];
+    dizip_params cand[2 + 2 * 3 * 9];
     size_t nc = 0;
-    if (ms) cand[nc++] = (dizip_params){ 9, 15, 15, 0, 0, 1 };
+    if (ms) cand[nc++] = (dizip_params){ 9, 15, 15, 0, 0, 1, 0 };
     else {
-        cand[nc++] = (dizip_params){ 5, 14, 14, 1, 0, 0 };
+        cand[nc++] = (dizip_params){ 5, 14, 14, 1, 0, 0, 0 };
+        cand[nc++] = (dizip_params){ 3, 15, 15, 1, 0, 0, 1 };   /* (the Wise Installation System's) */
         for (uint32_t u = 0; u < 2; u++)
             for (uint32_t hb = 15; hb >= 13; hb--)
                 for (int l = 0; l < 9; l++) {
-                    dizip_params q = { LV[l], hb, hb, u, 0, 0 };
+                    dizip_params q = { LV[l], hb, hb, u, 0, 0, 0 };
                     if (q.level == 5 && hb == 14 && u == 1) continue;
                     cand[nc++] = q;
                 }
@@ -1339,7 +1340,7 @@ static int iz_candidates(const vgu_decode_args *a, int ms, size_t from, size_t t
         k += x7_put_v(b + k, DIZIP_VERSION);
         if (!ms) {
             k += x7_put_v(b + k, cand[i].level); k += x7_put_v(b + k, cand[i].hash_bits); k += x7_put_v(b + k, cand[i].lit_bits);
-            k += x7_put_v(b + k, cand[i].undeterm); k += x7_put_v(b + k, cand[i].read16);
+            k += x7_put_v(b + k, cand[i].undeterm); k += x7_put_v(b + k, cand[i].read16); k += x7_put_v(b + k, cand[i].lazy);
         }
         k += x7_put_v(b + k, produced);
         k += x7_put_v(b + k, used);
@@ -1520,11 +1521,11 @@ static int go_body(const vg_reader *record, uint64_t at, uint64_t end, int *leve
 static int iz_body(const vg_reader *record, uint64_t at, uint64_t end, int ms, dizip_params *p, uint64_t *produced, uint64_t *used,
                    char *err, size_t errlen)
 {
-    unsigned char b[8 * 10];
-    const int nf = ms ? 3 : 8;
+    unsigned char b[9 * 10];
+    const int nf = ms ? 3 : 9;
     size_t n = end - at < sizeof b ? (size_t)(end - at) : sizeof b, i = 0;
     if (at > end || end > record->size || (n && urd(record, at, b, n) != VG_OK)) { seterr(err, errlen, "deflate: an Info-ZIP unit outside its record"); return VG_ERR; }
-    uint64_t v[8];
+    uint64_t v[9];
     for (int k = 0; k < nf; k++) {
         v[k] = 0;
         int ok = 0;
@@ -1537,11 +1538,11 @@ static int iz_body(const vg_reader *record, uint64_t at, uint64_t end, int ms, d
     }
     if (i != end - at) { seterr(err, errlen, "deflate: an Info-ZIP unit longer than its fields"); return VG_ERR; }
     if (v[0] != DIZIP_VERSION) { seterr(err, errlen, "deflate: an Info-ZIP unit of version %llu, which this build does not make", (unsigned long long)v[0]); return VG_ERR; }
-    if (ms) { *p = (dizip_params){ 9, 15, 15, 0, 0, 1 }; *produced = v[1]; *used = v[2]; }
+    if (ms) { *p = (dizip_params){ 9, 15, 15, 0, 0, 1, 0 }; *produced = v[1]; *used = v[2]; }
     else {
-        for (int k = 1; k <= 5; k++) if (v[k] > 255) { seterr(err, errlen, "deflate: an Info-ZIP unit whose parameters do not read"); return VG_ERR; }
-        *p = (dizip_params){ (uint32_t)v[1], (uint32_t)v[2], (uint32_t)v[3], (uint32_t)v[4], (uint32_t)v[5], 0 };
-        *produced = v[6]; *used = v[7];
+        for (int k = 1; k <= 6; k++) if (v[k] > 255) { seterr(err, errlen, "deflate: an Info-ZIP unit whose parameters do not read"); return VG_ERR; }
+        *p = (dizip_params){ (uint32_t)v[1], (uint32_t)v[2], (uint32_t)v[3], (uint32_t)v[4], (uint32_t)v[5], 0, (uint32_t)v[6] };
+        *produced = v[7]; *used = v[8];
     }
     if (!dizip_makes(p)) { seterr(err, errlen, "deflate: an Info-ZIP unit whose setting this build does not make"); return VG_ERR; }
     return VG_OK;
@@ -2009,8 +2010,8 @@ int vgu_check(vgu_cursor *c, const vg_reader *record, uint64_t rec_at, uint64_t 
     if (k == VGU_IZIP || k == VGU_MSZIP) {
         dizip_params p;
         uint64_t produced, used;
-        const int nf = k == VGU_MSZIP ? 3 : 8;
-        unsigned char b[8 * 10];
+        const int nf = k == VGU_MSZIP ? 3 : 9;
+        unsigned char b[9 * 10];
         size_t n = rec_end - (rec_at + 1) < sizeof b ? (size_t)(rec_end - (rec_at + 1)) : sizeof b, i = 0;
         if (urd(record, rec_at + 1, b, n) != VG_OK) { seterr(err, errlen, "deflate: a unit outside its record"); return VG_ERR; }
         for (int f = 0; f < nf && i < n; f++) { while (i < n && (b[i] & 128)) i++; i++; }

@@ -148,7 +148,8 @@ int vgd_cursor_read(vgd_cursor *c, uint64_t off, void *buf, size_t n, char *err,
  *                  size and its own size; then the tail. Parameters only. Only vgu_decode_exact_with writes it
  *                  (arc-deflatezoo, 12-28).
  *   7  VGU_IZIP    a stream Info-ZIP's deflate made (dizip.h), made again exactly: varints DIZIP_VERSION, level, hash bits,
- *                  literal buffer bits, DEFL_UNDETERM, 16-bit first read, the content size and the stream's size; the tail.
+ *                  literal buffer bits, DEFL_UNDETERM, 16-bit first read, lazy at every level (Wise's), the content size
+ *                  and the stream's size; the tail.
  *   8  VGU_MSZIP   an MSZIP block Microsoft's compressor made (dizip.h, ms), made again exactly from the block before it
  *                  (its 32768 bytes of history, or none for a folder's first block): varints DIZIP_VERSION, the content
  *                  size, the stream's size; the tail. Only vgu_decode_exact_with writes kinds 7 and 8.
