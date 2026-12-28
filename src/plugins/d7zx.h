@@ -7,6 +7,8 @@
  * are these settings: -mx1 to -mx4 are algorithm 0 with 32 fast bytes and one pass; -mx5 and -mx6 algorithm 1, 32 fast
  * bytes, one pass; -mx7 and -mx8 64 fast bytes, 3 passes; -mx9 128 fast bytes, 10 passes (all found by running 7-Zip
  * 26.06 with each level and with the options spelled out, outputs compared; see d7zx.c).
+ * 7-Zip 19.00 sets the same; 7-Zip 9.20 kept the cycles at 32 at every level (its -mx7 is 64, 3, 32 and its -mx9 128,
+ * 10, 32), and makes 36 of Horn of the Abyss's maps at -mx9. Every rule of the encoder holds for all three releases.
  *
  * HOW IT WAS MADE. 7-Zip is under the LGPL; its source was never opened, read or searched. Every rule in d7zx.c was found
  * by DIFFERENTIAL TESTING: 7-Zip's binaries run as black boxes in scratch, their streams parsed block by block and token
