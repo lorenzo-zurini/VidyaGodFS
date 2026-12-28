@@ -25,6 +25,7 @@
 #include "coding.h"
 #include "viewmode.h"
 #include "cidstore.h"
+#include "delta3.h"
 #include "treelayer.h"
 #include "descbuilders.h"
 #include "pluginsource.h"
@@ -19785,4 +19786,76 @@ TEST(arc_cutshort_rar8_cab9_zip7_through_the_host) {
         char E[512] = "";
         CHECK(P->decode(&Rd, &CW, &RW, E, sizeof E) == VG_ERR && Want == std::string(K.Enc) + ": " + E);
     }
+}
+
+// ==========================================================================
+// A mount's delta reader lives as long as a file it opened is read (engine fault of 28 December: a gen 10 file read
+// from a delta is opened on its first read by a closure holding the mount's delta3::Reader; the closure goes once it
+// has opened, and what it opened read through the reader by a plain pointer. Opening the last unopened file of a mount
+// let the reader go, and that file's first read went through freed memory: "free(): chunks in smallbin corrupted" once
+// in five runs). A version of two deltas, mounted as a MAP layer and as a CIDS layer: every file read, the last one
+// (y.txt) made of the top delta's new bytes and then of the base delta's, which nothing read before it; then each read
+// again. The reader's own sources (openByRecord, openListed) are read the same way after their reader is let go.
+// The reads run in a child of this binary under glibc's heap checks with freed memory overwritten
+// (libc_malloc_debug, glibc.malloc.check=3, perturb, no tcache), so a read through the freed reader fails at once;
+// a sanitizer build runs them in place. Teeth: a source openFlat, openFlatAt or openByRecord gives not holding the
+// reader; the reader held weakly; the reader let go by a source after its first read.
+// ==========================================================================
+static void readEveryDeltaFileTwice() {
+    TmpDir t;
+    const std::string Top = t.str("top.vgtz");
+    writeStoreZip(t / "base.vgtz", { { delta3::kRecord, delta3::Compress("VGDELTA 3\nnode\tbafkreibase\nplain\nroot\n\na.txt\t=\tnew\t0..4\n"), false },
+                                     { delta3::kNew, delta3::Seekable({ "aaaa" }), false } });
+    writeStoreZip(t / "top.vgtz", { { delta3::kRecord, delta3::Compress("VGDELTA 3\nnode\tbafkreitop\nbase\tnode\tbafkreibase\nplain\nroot\n\n"
+                                                                         "a.txt\t=\tnew\t0..8\nb.txt\t=\tnew\t8..14\ny.txt\t=\tnew\t14..17\t/a.txt\t0..3\n"), false },
+                                    { delta3::kNew, delta3::Seekable({ "AAAAAAAABBBBBBYYY" }), false } });
+    using nlohmann::json;
+    const json Map = { {"type", "map"}, {"source", Top}, {"cid", "bafkreitop"}, {"part", 0}, {"target", "M"} };
+    const json Cids = { {"type", "cids"}, {"source", ""}, {"target", "M"}, {"delta", Top}, {"deltaNode", "bafkreitop"},
+                        {"files", json::array({ json::array({ "a.txt", 8, "bafkreia", 1, "a.txt" }), json::array({ "b.txt", 6, "bafkreib", 1, "b.txt" }),
+                                                json::array({ "y.txt", 6, "bafkreiy", 1, "y.txt" }) })} };
+    for (const json &L : { Map, Cids }) {
+        std::string err;
+        Spec sp; CHECK(ParseSpecText(json({ {"mountpoint", "/m"}, {"readonly", true}, {"layers", json::array({ L })} }).dump(), sp, err));
+        VfsState S; CHECK(S.Init(sp, err));
+        CHECK_EQ(readAll(S, "M/a.txt", 64), std::string("AAAAAAAA"));
+        CHECK_EQ(readAll(S, "M/b.txt", 64), std::string("BBBBBB"));
+        CHECK_EQ(readAll(S, "M/y.txt", 3), std::string("YYYaaa"));          // the mount's last file opened, in two reads
+        CHECK_EQ(readAll(S, "M/y.txt", 64), std::string("YYYaaa"));         // and again
+        CHECK_EQ(readAll(S, "M/a.txt", 64), std::string("AAAAAAAA"));
+        CHECK_EQ(readAll(S, "M/b.txt", 64), std::string("BBBBBB"));
+    }
+    // the reader's own sources (the walk's and a listed file's), from a reader a shared_ptr owns, let go before they are read
+    std::string err;
+    auto R = std::make_shared<delta3::Reader>();
+    const auto W = R->openByRecord(Top, "y.txt", err, "bafkreitop");
+    std::vector<delta3::Listed> Ls;
+    CHECK(delta3::List(Top, "bafkreitop", Ls, err) && Ls.size() == 3);
+    std::shared_ptr<ByteSource> Li;
+    for (const delta3::Listed &X : Ls) if (X.path == "y.txt") Li = R->openListed(X, err);
+    R.reset();
+    std::string B1(6, '\0'), B2(6, '\0');
+    CHECK(W && W->preadAll(B1.data(), B1.size(), 0) && B1 == "YYYaaa");
+    CHECK(Li && Li->preadAll(B2.data(), B2.size(), 0) && B2 == "YYYaaa");
+}
+TEST(a_mounts_delta_reader_outlives_the_files_it_opened) {
+#ifdef VGFS_TEST_SANITIZED
+    readEveryDeltaFileTwice();
+#else
+    if (std::getenv("VGFS_READER_CHILD")) { readEveryDeltaFileTwice(); return; }
+    std::fflush(nullptr); std::cerr.flush();
+    const pid_t P = fork();
+    if (P == 0) {
+        setenv("VGFS_READER_CHILD", "1", 1);
+        setenv("VGFS_TEST_FILTER", "a_mounts_delta_reader_outlives_the_files_it_opened", 1);
+        setenv("LD_PRELOAD", "libc_malloc_debug.so.0", 1);
+        setenv("GLIBC_TUNABLES", "glibc.malloc.check=3:glibc.malloc.perturb=165:glibc.malloc.tcache_count=0", 1);
+        execl("/proc/self/exe", "vgfs_tests", static_cast<char *>(nullptr));
+        _exit(127);
+    }
+    int St = 0;
+    CHECK(P > 0 && waitpid(P, &St, 0) == P);
+    if (WIFSIGNALED(St)) std::cerr << "  the reads under glibc's heap checks stopped on signal " << WTERMSIG(St) << "\n";
+    CHECK(WIFEXITED(St) && WEXITSTATUS(St) == 0);
+#endif
 }
