@@ -29,6 +29,8 @@
  *   RPX_TOEND_SKIP  RPX_TOEND, but the positions inside a match never enter the chains (only where a search was made:
  *              each literal and each match's first byte). SimCity 4's saved cities: the game writes its large maps so
  *              (two of the 53 resources of a city: 298 KB and 493 KB), the rest RPX_TOEND.
+ *   RPX_EAC_NO0  RPX_EAC, but position 0 never enters the chains (no match copies from the stream's first byte).
+ *              FIFA 12 (EA Canada, 2011): the RefPack chunks of its chunkref files.
  *
  * The functions write the opcodes and literals only (no head: the head, 2 bytes and its sizes, is the caller's). */
 #ifndef VG_REFPACKX_H
@@ -41,7 +43,7 @@
 extern "C" {
 #endif
 
-enum { RPX_TOEND = 1, RPX_EAC = 2, RPX_EAC16 = 3, RPX_TOEND_SKIP = 4, RPX_VARIANTS = 5 };   /* (0 is no variant: a record's byte 0 is refused) */
+enum { RPX_TOEND = 1, RPX_EAC = 2, RPX_EAC16 = 3, RPX_TOEND_SKIP = 4, RPX_EAC_NO0 = 5, RPX_VARIANTS = 6 };   /* (0 is no variant: a record's byte 0 is refused) */
 
 #define RPX_WINDOW 131072u
 #define RPX_MAXLEN 1028u

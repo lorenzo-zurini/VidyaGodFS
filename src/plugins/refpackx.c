@@ -20,6 +20,9 @@
  *     maps first differed where the original matched farther back than a nearer equal match inside the previous match
  *     (a run of 1,028 bytes taken 1,028 back, not 3 back): its encoder never enters a match's other positions in the
  *     chains. With that, every stream of every city exactly.
+ *   - FIFA 12's chunkref chunks (EA Canada, 2011): the library's choices but never a match at the stream's first byte:
+ *     every difference was a match the original took one byte later, its source moved from position 0 to 1 (the
+ *     encoder's chains never hold position 0, as if 0 meant "empty").
  * SPEED: the parse needs only the candidates that could do better. A later candidate is farther, so its code is no
  * smaller for the same length, and (by the code sizes) only a LONGER match can be worth more: a candidate is skipped
  * unless its byte at the best length agrees, and the walk ends at a match as long as can be. Matches of 4 bytes or more
@@ -79,12 +82,13 @@ static inline unsigned cost(size_t len, size_t d) { return (len <= 10 && d <= 10
 static inline unsigned hash3(const unsigned char *p) { return ((unsigned)p[0] << 9 ^ (unsigned)p[1] << 4 ^ p[2]) & (HSIZE - 1); }
 
 /* each variant's ends and window (refpackx.h) */
-static const struct { size_t tail, minleft, window; int every; } VARS[RPX_VARIANTS] = {
-    { 0, 0, 0, 0 },
-    { 0, 3, RPX_WINDOW, 1 },        /* RPX_TOEND */
-    { 4, 8, RPX_WINDOW, 1 },        /* RPX_EAC */
-    { 4, 8, 16384, 1 },             /* RPX_EAC16 */
-    { 0, 3, RPX_WINDOW, 0 },        /* RPX_TOEND_SKIP */
+static const struct { size_t tail, minleft, window; int every; size_t from; } VARS[RPX_VARIANTS] = {
+    { 0, 0, 0, 0, 0 },
+    { 0, 3, RPX_WINDOW, 1, 0 },        /* RPX_TOEND */
+    { 4, 8, RPX_WINDOW, 1, 0 },        /* RPX_EAC */
+    { 4, 8, 16384, 1, 0 },             /* RPX_EAC16 */
+    { 0, 3, RPX_WINDOW, 0, 0 },        /* RPX_TOEND_SKIP */
+    { 4, 8, RPX_WINDOW, 1, 1 },        /* RPX_EAC_NO0 */
 };
 
 /* the parse into s; 0, or -1 when out of memory or v is not a variant */
@@ -107,6 +111,7 @@ static int parse(const unsigned char *dec, size_t n, int v, sink *s)
     if (v <= 0 || v >= RPX_VARIANTS) return -1;
     const size_t tail = VARS[v].tail, minleft = VARS[v].minleft, window = VARS[v].window;
     const int every = VARS[v].every;
+    const size_t from = VARS[v].from;   /* the first position that enters the chains (1: position 0 never a candidate) */
     int32_t *head = malloc(sizeof(int32_t) * HSIZE), *prev = malloc(sizeof(int32_t) * RPX_WINDOW);
     int32_t *head4 = malloc(sizeof(int32_t) * H4SIZE), *prev4 = malloc(sizeof(int32_t) * RPX_WINDOW);
     int32_t *head8 = malloc(sizeof(int32_t) * H8SIZE), *prev8 = malloc(sizeof(int32_t) * RPX_WINDOW);
@@ -178,7 +183,7 @@ static int parse(const unsigned char *dec, size_t n, int v, sink *s)
         }
         size_t step = best ? best : 1;
         for (size_t k = 0; k < step; ++k, ++i) {
-            if (k && !every) continue;   /* (RPX_TOEND_SKIP: a match's other positions never enter the chains) */
+            if ((k && !every) || i < from) continue;   /* (RPX_TOEND_SKIP: a match's other positions never enter the chains) */
             if (i + 3 <= n) { unsigned h = hash3(dec + i); prev[i & WMASK] = head[h]; head[h] = (int32_t)i; }
             if (i + 4 <= n) { unsigned h = hash4(dec + i); prev4[i & WMASK] = head4[h]; head4[h] = (int32_t)i; }
             if (i + 8 <= n) { unsigned h = hash8(dec + i); prev8[i & WMASK] = head8[h]; head8[h] = (int32_t)i; }
