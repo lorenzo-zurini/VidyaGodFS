@@ -577,6 +577,9 @@ extern const vg_plugin vg_plugin_nwnprem;
 /* arc-lzipold */
 extern const vg_plugin vg_plugin_h3lod3;
 /* (end arc-lzipold) */
+/* arc-zip5 */
+extern const vg_plugin vg_plugin_zip5;
+/* (end arc-zip5) */
 /* (end archives-1221) */
 const vg_plugin *const vg_plugins[] = {
     &vg_plugin_acbao,
@@ -1013,6 +1016,9 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_zip2,
     &vg_plugin_zip3,
     &vg_plugin_zip4,
+    /* arc-zip5 */
+    &vg_plugin_zip5,
+    /* (end arc-zip5) */
     &vg_plugin_ziploc,
     &vg_plugin_zipseq,
     &vg_plugin_zlibwrap,

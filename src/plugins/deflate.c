@@ -966,6 +966,47 @@ static int put_tail(const vgu_decode_args *a, uint64_t used, char *err, size_t e
     return VG_OK;
 }
 
+/* the family unit vgz_decode found: its kind, its setting and sizes, its CRCs, its tail (frees f->crc) */
+static int put_family(const vgu_decode_args *a, vgz_found *f, vgu_decode_result *res, char *err, size_t errlen)
+{
+    unsigned char head[1 + VGZ_BODY_HEAD_MAX];
+    head[0] = VGU_FAMILY;
+    size_t hn = 1 + vgz_put_head(head + 1, f);
+    unsigned char *c = malloc(f->ncrc * 4 + 1);
+    int ok = c && f->used <= a->n && a->record->write(a->record->ctx, head, hn) == VG_OK;
+    for (size_t i = 0; ok && i < f->ncrc; i++) {
+        c[4 * i] = (unsigned char)f->crc[i]; c[4 * i + 1] = (unsigned char)(f->crc[i] >> 8);
+        c[4 * i + 2] = (unsigned char)(f->crc[i] >> 16); c[4 * i + 3] = (unsigned char)(f->crc[i] >> 24);
+    }
+    if (ok && f->ncrc) ok = a->record->write(a->record->ctx, c, f->ncrc * 4) == VG_OK;
+    free(c);
+    free(f->crc);
+    f->crc = NULL;
+    if (!ok) { seterr(err, errlen, "deflate: the record cannot be written"); return VG_ERR; }
+    if (put_tail(a, f->used, err, errlen) != VG_OK) return VG_ERR;
+    res->used = f->used;
+    res->produced = f->produced;
+    res->record_end = a->record_at + hn + f->ncrc * 4 + (a->n - f->used);
+    res->kind = VGU_FAMILY;
+    return VG_OK;
+}
+
+/* the family alone: a stream no setting of it makes is refused, never kept another way */
+int vgu_decode_exact(const vgu_decode_args *a, vgu_decode_result *res, char *err, size_t errlen)
+{
+    memset(res, 0, sizeof *res);
+    if (!a->content || !a->record || !a->search || a->at > a->container->size || a->n > a->container->size - a->at) {
+        seterr(err, errlen, "deflate: a stream outside its container, or no search"); return VG_ERR;
+    }
+    vgz_found f;
+    memset(&f, 0, sizeof f);
+    int r = vgz_decode(a->search, a, &f, err, errlen);
+    if (r == 1) return put_family(a, &f, res, err, errlen);
+    free(f.crc);
+    if (r == 0) seterr(err, errlen, "deflate: no setting of the zlib family makes this stream again, and no other exact encoder is known for it");
+    return VG_ERR;
+}
+
 int vgu_decode(const vgu_decode_args *a, vgu_decode_result *res, char *err, size_t errlen)
 {
     memset(res, 0, sizeof *res);
@@ -978,28 +1019,7 @@ int vgu_decode(const vgu_decode_args *a, vgu_decode_result *res, char *err, size
         vgz_found f;
         int r = vgz_decode(a->search, a, &f, err, errlen);
         if (r < 0) { free(f.crc); return VG_ERR; }
-        if (r == 1) {
-            /* the family unit: its kind, its setting and sizes, its CRCs, its tail */
-            unsigned char head[1 + VGZ_BODY_HEAD_MAX];
-            head[0] = VGU_FAMILY;
-            size_t hn = 1 + vgz_put_head(head + 1, &f);
-            unsigned char *c = malloc(f.ncrc * 4 + 1);
-            int ok = c && f.used <= a->n && a->record->write(a->record->ctx, head, hn) == VG_OK;
-            for (size_t i = 0; ok && i < f.ncrc; i++) {
-                c[4 * i] = (unsigned char)f.crc[i]; c[4 * i + 1] = (unsigned char)(f.crc[i] >> 8);
-                c[4 * i + 2] = (unsigned char)(f.crc[i] >> 16); c[4 * i + 3] = (unsigned char)(f.crc[i] >> 24);
-            }
-            if (ok && f.ncrc) ok = a->record->write(a->record->ctx, c, f.ncrc * 4) == VG_OK;
-            free(c);
-            free(f.crc);
-            if (!ok) { seterr(err, errlen, "deflate: the record cannot be written"); return VG_ERR; }
-            if (put_tail(a, f.used, err, errlen) != VG_OK) return VG_ERR;
-            res->used = f.used;
-            res->produced = f.produced;
-            res->record_end = a->record_at + hn + f.ncrc * 4 + (a->n - f.used);
-            res->kind = VGU_FAMILY;
-            return VG_OK;
-        }
+        if (r == 1) return put_family(a, &f, res, err, errlen);
         content_done = f.content_written;
         want = f.produced;
         free(f.crc);

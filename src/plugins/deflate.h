@@ -176,6 +176,13 @@ typedef struct vgu_decode_result {
  * checks it; a family unit is the stream zlib made again from the content, compared byte for byte). */
 int vgu_decode(const vgu_decode_args *a, vgu_decode_result *res, char *err, size_t errlen);
 
+/* EXACT ONLY (USER 2026-12-28, "no fallbacks"): decodes a unit only when an exact encoder makes its stream again from
+ * its content and a setting, which today is the zlib family (a->search must be given): a family unit, as vgu_decode
+ * writes it. Any other stream is refused (VG_ERR): no 7-Zip emulation with corrections, no model, no tokens. On a
+ * refusal the content may already hold the stream's inflated bytes (the search's own inflate wrote them), so a caller
+ * refuses its whole container. */
+int vgu_decode_exact(const vgu_decode_args *a, vgu_decode_result *res, char *err, size_t errlen);
+
 /* Where a unit is, for an encoder. */
 typedef struct vgu_unit {
     uint64_t rec_at, rec_end;          /* the unit's record bytes */

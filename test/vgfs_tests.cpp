@@ -12281,6 +12281,62 @@ TEST(encrypted_zip_members_through_the_host) {
     }
 }
 
+// arc-zip5: ZIP 5 through the host (src/plugins/zip.c; its own tests: test/plugins/test_zip.c, case_damaged5 and
+// case_exact5). An archive of a sound zlib member and a damaged one (its stream inflates 3 bytes short of its stated size,
+// as Crysis's tile2_5.raw does): the damaged one is listed as "bad.raw.deflate", its bytes the compressed bytes as shipped,
+// a range of the content, and the archive is made again through CodedSource from a record that holds none of them; ZIP 4
+// keeps them in its record.
+TEST(arc_zip5_damaged_member_through_the_host) {
+    std::mt19937 R(1228);
+    std::string Good, Bad;
+    while (Good.size() < 50000) Good += "terrain tile " + std::to_string(R() % 500) + "\n";
+    while (Bad.size() < 60000) Bad += "texture row " + std::to_string(R() % 700) + "\n";
+    auto Deflate = [](const std::string &S) {
+        z_stream Z{};
+        deflateInit2(&Z, 9, Z_DEFLATED, -15, 8, Z_DEFAULT_STRATEGY);
+        std::vector<uint8_t> O(deflateBound(&Z, uLong(S.size())));
+        Z.next_in = (Bytef *)S.data(); Z.avail_in = uInt(S.size()); Z.next_out = O.data(); Z.avail_out = uInt(O.size());
+        deflate(&Z, Z_FINISH);
+        O.resize(Z.total_out);
+        deflateEnd(&Z);
+        return O;
+    };
+    auto L16 = [](std::vector<uint8_t> &V, unsigned X) { V.push_back(uint8_t(X)); V.push_back(uint8_t(X >> 8)); };
+    auto L32 = [](std::vector<uint8_t> &V, uint32_t X) { for (int I = 0; I < 4; ++I) V.push_back(uint8_t(X >> (8 * I))); };
+    struct Ent { std::string Name; uint32_t Crc; std::vector<uint8_t> Data; size_t USize; };
+    const std::vector<uint8_t> Dg = Deflate(Good), Db = Deflate(Bad);
+    const std::vector<Ent> Es = { { "good.txt", uint32_t(crc32(0, (const Bytef *)Good.data(), uInt(Good.size()))), Dg, Good.size() },
+                                  { "bad.raw", uint32_t(crc32(0, (const Bytef *)Bad.data(), uInt(Bad.size()))), Db, Bad.size() + 3 } };
+    std::vector<uint8_t> Z, Cd;
+    for (const Ent &E : Es) {
+        const uint32_t At = uint32_t(Z.size());
+        L32(Z, 0x04034b50); L16(Z, 20); L16(Z, 0); L16(Z, 8); L16(Z, 0); L16(Z, 0); L32(Z, E.Crc);
+        L32(Z, uint32_t(E.Data.size())); L32(Z, uint32_t(E.USize)); L16(Z, unsigned(E.Name.size())); L16(Z, 0);
+        Z.insert(Z.end(), E.Name.begin(), E.Name.end()); Z.insert(Z.end(), E.Data.begin(), E.Data.end());
+        L32(Cd, 0x02014b50); L16(Cd, 20); L16(Cd, 20); L16(Cd, 0); L16(Cd, 8); L16(Cd, 0); L16(Cd, 0);
+        L32(Cd, E.Crc); L32(Cd, uint32_t(E.Data.size())); L32(Cd, uint32_t(E.USize)); L16(Cd, unsigned(E.Name.size()));
+        L16(Cd, 0); L16(Cd, 0); L16(Cd, 0); L16(Cd, 0); L32(Cd, 0); L32(Cd, At);
+        Cd.insert(Cd.end(), E.Name.begin(), E.Name.end());
+    }
+    const uint32_t CdAt = uint32_t(Z.size());
+    Z.insert(Z.end(), Cd.begin(), Cd.end());
+    L32(Z, 0x06054b50); L16(Z, 0); L16(Z, 0); L16(Z, 2); L16(Z, 2); L32(Z, uint32_t(Cd.size())); L32(Z, CdAt); L16(Z, 0);
+    NxCoded X = NxRound("ZIP", 5, Z);
+    CHECK(X.Ok);
+    const plugins::Member *Mg = NxFind(X.Ms, "good.txt"), *Mb = NxFind(X.Ms, "bad.raw.deflate");
+    CHECK(Mg && Mg->where == VG_IN_CONTENT && Mg->size == Good.size() && Mg->extents.size() == 1 &&
+          std::memcmp(X.C.data() + Mg->extents[0].at, Good.data(), Good.size()) == 0);
+    CHECK(Mb && Mb->where == VG_IN_CONTENT && Mb->size == Db.size() && Mb->extents.size() == 1 &&
+          Mb->extents[0].at + Db.size() <= X.C.size() && std::memcmp(X.C.data() + Mb->extents[0].at, Db.data(), Db.size()) == 0);
+    CHECK(!NxFind(X.Ms, "bad.raw"));
+    CHECK(X.R.size() < 200);   // one family unit, the index, the trailer: the damaged bytes are the content's
+    const vg_plugin *Z4 = plugins::Find("ZIP", 4);
+    vg_reader Rd = PcReader(Z);
+    PcW Cw, Rw; vg_writer CW{ &Cw, PcW::Put }, RW{ &Rw, PcW::Put };
+    char E[256] = "";
+    CHECK(Z4 && Z4->decode(&Rd, &CW, &RW, E, sizeof E) == VG_OK && Rw.B.size() > Db.size());
+}
+
 
 // ==========================================================================
 // Ultima Underworld's strings and X-COM's sprite packs through the host (src/plugins/uwstr.c, xcompck.c; their own
