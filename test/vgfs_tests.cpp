@@ -19771,7 +19771,19 @@ TEST(arc_lzo8_through_the_host) {
         CHECK(X.Ok && M && M->size == 40000 && X.C.size() == 40000 && std::memcmp(X.C.data(), T.data(), 40000) == 0);
         CHECK_EQ(Kept("FORGE", 3, X.R), uint64_t(0));
     }
-    // ---- OZLB 3: three chunks by lzo1x_1 with the carried dictionary; the same with a fresh dictionary each: refused
+    // ---- OZLB 3: three chunks by lzo1x_1 with the carried dictionary; the same with a fresh dictionary each: refused.
+    // The data: letters and copies from up to 30,000 back (k8gen.h's kind 1), where the carry changes the streams.
+    std::vector<uint8_t> Oz(70000);
+    {
+        uint64_t Sd = 0xA5A5F00Dull + 131u + 70000u;
+        auto Rn = [&]() { Sd ^= Sd << 13; Sd ^= Sd >> 7; Sd ^= Sd << 17; return Sd; };
+        size_t I = 0;
+        while (I < Oz.size()) {
+            if (I > 64 && Rn() % 3) { size_t D = 1 + Rn() % (I < 30000 ? I : 30000), L = 3 + Rn() % 60; for (size_t J = 0; J < L && I < Oz.size(); ++J, ++I) Oz[I] = Oz[I - D]; }
+            else Oz[I++] = uint8_t(Rn() % 40 + 'A');
+        }
+    }
+    std::vector<uint8_t> OzCarried;
     for (int Fresh = 0; Fresh < 2; ++Fresh) {
         std::vector<uint8_t> A = { 'o', 'Z', 'l', 'B' };
         L32(A, 70000);
@@ -19779,7 +19791,7 @@ TEST(arc_lzo8_through_the_host) {
         std::vector<uint8_t> S(LZO1X1_BOUND(32768));
         for (size_t At = 0; At < 70000; At += 32768) {
             size_t K = std::min<size_t>(32768, 70000 - At);
-            size_t M = Fresh ? lzo1x1_compress(T.data() + At, K, S.data(), S.size()) : lzo1x1_compress_dict(T.data() + At, K, S.data(), S.size(), Dic.data());
+            size_t M = Fresh ? lzo1x1_compress(Oz.data() + At, K, S.data(), S.size()) : lzo1x1_compress_dict(Oz.data() + At, K, S.data(), S.size(), Dic.data());
             L32(A, uint32_t(M)); A.insert(A.end(), S.begin(), S.begin() + long(M));
             if (At + K < 70000) while (A.size() & 3) A.push_back(0);
         }
@@ -19787,9 +19799,11 @@ TEST(arc_lzo8_through_the_host) {
         if (!Fresh) {
             NxCoded X = NxRound("OZLB", 3, A);
             const plugins::Member *M = NxFind(X.Ms, "data");
-            CHECK(X.Ok && M && M->size == 70000 && X.C.size() == 70000 && std::memcmp(X.C.data(), T.data(), 70000) == 0 && X.R.size() < 200);
+            CHECK(X.Ok && M && M->size == 70000 && X.C.size() == 70000 && std::memcmp(X.C.data(), Oz.data(), 70000) == 0 && X.R.size() < 200);
             CHECK_EQ(Kept("OZLB", 3, X.R), uint64_t(0));
+            OzCarried = A;
         } else {
+            CHECK(A != OzCarried);   // (the carry changes the streams of this data)
             const vg_plugin *P = plugins::Find("OZLB", 3);
             CHECK(P != nullptr);
             if (P) {
