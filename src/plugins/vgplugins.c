@@ -593,6 +593,10 @@ extern const vg_plugin vg_plugin_dunia3;
 extern const vg_plugin vg_plugin_jadebin2;
 extern const vg_plugin vg_plugin_xrdb3;
 /* (end arc-lzoexact) */
+/* arc-zstdlevels */
+extern const vg_plugin vg_plugin_zstd3;
+extern const vg_plugin vg_plugin_zstddict3;
+/* (end arc-zstdlevels) */
 /* (end archives-1221) */
 const vg_plugin *const vg_plugins[] = {
     &vg_plugin_acbao,
@@ -1041,8 +1045,10 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_zlibwrap2,
     &vg_plugin_zstd,
     &vg_plugin_zstd2,
+    &vg_plugin_zstd3,           /* arc-zstdlevels */
     &vg_plugin_zstddict,
     &vg_plugin_zstddict2,
+    &vg_plugin_zstddict3,       /* arc-zstdlevels */
     &vg_plugin_zstwrap,
     NULL
 };
