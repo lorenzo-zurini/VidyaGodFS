@@ -680,14 +680,15 @@ static double now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t);
 static uint64_t tot_n, tot_rec, tot_files, tot_exact, tot_units, tot_made, tot_model, tot_raw;
 static double tot_dt, tot_et;
 
+static int real_v2 = 0;   /* -2: version 2 (ZSTD 2, ZSTDDICT 2) */
 static void real_zstd(const char *path, const unsigned char *dict, size_t ndict, int quiet)
 {
     size_t n;
     unsigned char *a = ptest_slurp(path, &n);
     if (!a) { fprintf(stderr, "  %s: does not read\n", path); CHECK(0); return; }
     /* the plugin: ZSTDDICT when a frame names a dictionary (and one was given) */
-    const vg_plugin *Q = P;
-    if (ndict && n > 5 && (a[4] & 3)) Q = PD;
+    const vg_plugin *Q = real_v2 ? P2 : P;
+    if (ndict && n > 5 && (a[4] & 3)) Q = real_v2 ? PD2 : PD;
     ptest_buf c, r;
     char err[512] = "";
     double t0 = now();
@@ -893,6 +894,7 @@ int main(int argc, char **argv)
         int quiet = 0;
         for (int i = 1; i < argc; ++i) {
             if (strcmp(argv[i], "-q") == 0) { quiet = 1; continue; }
+            if (strcmp(argv[i], "-2") == 0) { real_v2 = 1; continue; }
             if (strcmp(argv[i], "-d") == 0 && i + 1 < argc) { free(dict); dict = ptest_slurp(argv[++i], &nd); continue; }
             real_zstd(argv[i], dict, nd, quiet);
         }
