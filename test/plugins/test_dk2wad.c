@@ -5,9 +5,17 @@
  * ~2, a name outside the block by its index); stored files cost nothing; a stream that does not decode, overlapping
  * files and damaged files and records are refused or read without a crash.
  *
+ * VERSION 3 (arc-refpack, 12-28): a WAD whose RefPack files are Bullfrog's encoder's streams (refpackx.h's RPX_TOEND)
+ * is made again with a record of layout only (record_kept 0, kind 4 RPX); the test writer's streams (another encoder)
+ * and a stream with bytes after its end (version 1's RAW) are refused; a WAD of stored files only (version 1's exact
+ * path) is version 3's too.
+ *
  * Extra arguments are real DK2 WADs to round-trip too (read only), with their record sizes reported.
  */
 #include "psimple.h"
+#include "refpackx.h"
+
+static int rp_variant;   /* nonzero: refpack() writes refpackx.h's variant's stream instead of the writer's own */
 
 static const vg_plugin *P;
 
@@ -32,6 +40,13 @@ static void refpack(const unsigned char *d, size_t n, ptest_buf *b)
 {
     b_u8(b, 0x10); b_u8(b, 0xFB);
     b_u8(b, (unsigned)(n >> 16) & 255); b_u8(b, (unsigned)(n >> 8) & 255); b_u8(b, (unsigned)n & 255);
+    if (rp_variant) {
+        unsigned char *o = malloc(2 * n + 64);
+        size_t m = rpx_encode(d, n, rp_variant, o, 2 * n + 64);
+        b_put(b, o, m);
+        free(o);
+        return;
+    }
     enum { HB = 15 };
     int32_t *head = malloc(sizeof *head << HB), *prev = malloc(sizeof *prev * (n + 1));
     for (size_t i = 0; i < (1u << HB); ++i) head[i] = -1;
@@ -228,5 +243,42 @@ int main(int argc, char **argv)
     fprintf(stderr, "a DK2 WAD: stored and RefPack files\n");
     case_dk2();
     for (int i = 1; i < argc; ++i) real_dk2(argv[i]);
+    if (argc > 1) return PTEST_DONE();
+    /* ---- version 3 ---- */
+    P = vg_plugin_find("DK2WAD", 3);
+    CHECK(P != NULL);
+    if (!P) return PTEST_DONE();
+    fprintf(stderr, "DK2WAD 3\n");
+    unsigned char *t = ps_bytes(300000, 0), *r = ps_bytes(20000, 1), *z = ps_bytes(5000, 2);
+    for (size_t i = 150000; i < 300000; ++i) if (i % 13 == 0) t[i] = r[i % 20000];
+    memcpy(t + 200000, t + 60000, 4000);
+    for (int k = 0; k < 4; ++k) {
+        dfile f[] = {
+            { "MapRock.png", r, 20000, 0, 0, -1, 0 },
+            { "Meshes\\Maiden-Torture.kmf", t, k == 3 ? 0 : 300000, k == 3 ? 0 : 1, 0, -1, 0 },
+            { "Meshes\\zeros.kmf", z, 5000, k == 3 ? 0 : 1, 0, -1, 3 },
+            { "meshes\\junk.kmf", t + 1000, 3000, k == 3 ? 0 : 1, k == 2, -1, 0 },
+            { "Meshes\\alias.kmf", NULL, 0, 0, 0, 2, 0 },
+            { "tiny", (const unsigned char *)"abc", 3, k == 3 ? 0 : 1, 0, -1, 0 },
+            { "nameless", r + 100, 50, 0, 0, -1, 0 },
+        };
+        rp_variant = k == 1 ? 0 : RPX_TOEND;
+        ptest_buf b, c, rec;
+        make_dk2(&b, f, 7);
+        char err[256] = "";
+        if (k == 0 || k == 3) {
+            CHECK(ps_round_trip(P, k ? "dk2v3-stored" : "dk2v3", b.p, b.n, &c, &rec, 60));
+            ptest_mem m;
+            vg_reader rr = ptest_reader(&m, rec.p, rec.n);
+            CHECK(P->record_kept(&rr) == 0);
+            if (k == 0) { CHECK(rec.n < 1200); ps_hostile_record(P, &c, &rec, b.n, rec.n, 100); ps_hostile_container(P, b.p, b.n, 600, 60); }
+        } else {
+            CHECK(ps_decode(P, b.p, b.n, &c, &rec, err) != VG_OK);
+            CHECK(strstr(err, k == 1 ? "not made again" : "does not end"));
+            if (!strstr(err, k == 1 ? "not made again" : "does not end")) fprintf(stderr, "  k %d: %s\n", k, err);
+        }
+        free(b.p); free(c.p); free(rec.p);
+    }
+    free(t); free(r); free(z);
     return PTEST_DONE();
 }

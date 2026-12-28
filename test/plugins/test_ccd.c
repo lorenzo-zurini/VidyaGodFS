@@ -5,9 +5,16 @@
  * not add up, names outside the header and files outside the stream are refused; damaged files and records are refused
  * or read without a crash.
  *
+ * VERSION 2 (arc-refpack, 12-28): the tree and the empty link file with their streams made by EA UK's encoder
+ * (refpackx.h's RPX_EAC16) are made again with a record of layout only (record_kept 0); the test's own writer's stream
+ * (another encoder) and the stream that ends early are refused.
+ *
  * Extra arguments are real .ccd files to round-trip too (read only).
  */
 #include "psimple.h"
+#include "refpackx.h"
+
+static int rp_variant;   /* nonzero: refpack15() writes refpackx.h's variant's stream instead of the writer's own */
 
 #include <time.h>
 
@@ -35,6 +42,13 @@ static void refpack15(const unsigned char *d, size_t n, size_t stated, ptest_buf
 {
     b_u8(b, 0x15); b_u8(b, 0xFB);
     b_u8(b, (unsigned)(stated >> 24) & 255); b_u8(b, (unsigned)(stated >> 16) & 255); b_u8(b, (unsigned)(stated >> 8) & 255); b_u8(b, (unsigned)stated & 255);
+    if (rp_variant) {
+        unsigned char *o = malloc(2 * n + 64);
+        size_t m = rpx_encode(d, n, rp_variant, o, 2 * n + 64);
+        b_put(b, o, m);
+        free(o);
+        return;
+    }
     enum { HB = 15 };
     int32_t *head = malloc(sizeof *head << HB), *prev = malloc(sizeof *prev * (n + 1));
     for (size_t i = 0; i < (1u << HB); ++i) head[i] = -1;
@@ -262,5 +276,47 @@ int main(int argc, char **argv)
     case_empty();
     case_short_stream();
     for (int i = 1; i < argc; ++i) real(argv[i]);
+    if (argc > 1) return PTEST_DONE();
+    /* ---- version 2 ---- */
+    P = vg_plugin_find("CCD", 2);
+    CHECK(P != NULL);
+    if (!P) return PTEST_DONE();
+    fprintf(stderr, "CCD 2\n");
+    const cdir d[] = { { "", 2, 1 }, { "qwc_logo", 2, 1 }, { "deeper", 1, 0 } };
+    const cfile f[] = { { "beater1.fpm", 30000, 0 }, { "noise.bin", 5000, 1 }, { "qwc_logo.fsh", 20000, 0 }, { "empty.txt", 0, 0 },
+                        { "Z.dat", 777, 2 } };
+    for (int k = 0; k < 2; ++k) {
+        rp_variant = k == 0 ? RPX_EAC16 : 0;
+        size_t n, pn;
+        unsigned char *pay, *a = make_ccd(d, 3, f, 5, 300, 0, &n, &pay, &pn);
+        ptest_buf c, r;
+        char err[256] = "";
+        if (k == 0) {
+            CHECK(ps_round_trip(P, "tree2", a, n, &c, &r, 100));
+            CHECK(c.n == pn && memcmp(c.p, pay, pn) == 0);
+            ptest_mem m;
+            vg_reader rr = ptest_reader(&m, r.p, r.n);
+            CHECK(P->record_kept(&rr) == 0 && r.n < 900);
+            fprintf(stderr, "  tree2: record %zu of %zu, kept %llu\n", r.n, n, (unsigned long long)P->record_kept(&rr));
+            ps_hostile_record(P, &c, &r, n, r.n, 100);
+        } else
+            CHECK(ps_decode(P, a, n, &c, &r, err) != VG_OK && strstr(err, "not made again"));
+        free(c.p); free(r.p); free(a); free(pay);
+    }
+    {
+        rp_variant = RPX_EAC16;
+        const cdir d0[] = { { "", 0, 0 } };
+        size_t n, pn;
+        unsigned char *pay, *a = make_ccd(d0, 1, NULL, 0, 0, 0, &n, &pay, &pn);
+        ptest_buf c, r;
+        CHECK(ps_round_trip(P, "empty2", a, n, &c, &r, 10));
+        free(c.p); free(r.p); free(a); free(pay);
+        const cdir d1[] = { { "", 1, 0 } };
+        const cfile f1[] = { { "a.txt", 3000, 0 } };
+        a = make_ccd(d1, 1, f1, 1, 0, 3100, &n, &pay, &pn);   /* a stream that ends before its stated size */
+        char err[256] = "";
+        CHECK(ps_decode(P, a, n, &c, &r, err) != VG_OK);
+        free(c.p); free(r.p); free(a); free(pay);
+    }
     return PTEST_DONE();
 }

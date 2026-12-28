@@ -16,18 +16,30 @@
  *   - Harry Potter: Quidditch World Cup's 502 .ccd streams: never a match farther than 16,383 back (the longest distance in
  *     all of them); with that window and the library's ends, all 502 exactly. Dungeon Keeper 2's 2,015 WAD streams and
  *     Porsche Unleashed's 78 files: SimCity 4's ends, all exactly. FIFA 2005's 16,983 files: the library's, all exactly.
- * SPEED: the parse visits a position's candidates nearest first and needs only those that could do better: a later
- * candidate is farther, so its code is no smaller for the same length, and (by the code sizes) only a LONGER match can
- * be worth more; a candidate is skipped unless its byte at the best length agrees, and the walk ends at a match as long
- * as can be. The results are the same as the plain walk's (each test compares with the oracles' streams). */
+ *   - SimCity 4's saved cities (the 426 distinct .sc4 files of its regions): most resources RPX_TOEND, but a city's large
+ *     maps first differed where the original matched farther back than a nearer equal match inside the previous match
+ *     (a run of 1,028 bytes taken 1,028 back, not 3 back): its encoder never enters a match's other positions in the
+ *     chains. With that, every stream of every city exactly.
+ * SPEED: the parse needs only the candidates that could do better. A later candidate is farther, so its code is no
+ * smaller for the same length, and (by the code sizes) only a LONGER match can be worth more: a candidate is skipped
+ * unless its byte at the best length agrees, and the walk ends at a match as long as can be. Matches of 4 bytes or more
+ * come from chains of 4-byte keys, switching to chains of 8-byte keys once 8 bytes are needed (the same positions in the
+ * same order, fewer of them); a 3-byte match (worth 1, usable within 1,024 back where a longer one is worth 2 or more)
+ * from the 3-byte chain when nothing better was found. The results are the plain walk's (each test compares with the
+ * oracles' streams; all real streams of the five games were checked against it): about 20 MB/s of decoded bytes.
+ */
 #include "refpackx.h"
 
 #include <stdlib.h>
 #include <string.h>
 
-#define HBITS 17
+#define HBITS 14
 #define HSIZE (1u << HBITS)
 #define WMASK (RPX_WINDOW - 1)
+#define H4BITS 16
+#define H4SIZE (1u << H4BITS)
+#define H8BITS 16
+#define H8SIZE (1u << H8BITS)
 
 typedef struct sink {
     unsigned char *out;          /* write: the buffer (NULL in check mode) */
@@ -67,21 +79,41 @@ static inline unsigned cost(size_t len, size_t d) { return (len <= 10 && d <= 10
 static inline unsigned hash3(const unsigned char *p) { return ((unsigned)p[0] << 9 ^ (unsigned)p[1] << 4 ^ p[2]) & (HSIZE - 1); }
 
 /* each variant's ends and window (refpackx.h) */
-static const struct { size_t tail, minleft, window; } VARS[RPX_VARIANTS] = {
-    { 0, 0, 0 },
-    { 0, 3, RPX_WINDOW },        /* RPX_TOEND */
-    { 4, 8, RPX_WINDOW },        /* RPX_EAC */
-    { 4, 8, 16384 },             /* RPX_EAC16 */
+static const struct { size_t tail, minleft, window; int every; } VARS[RPX_VARIANTS] = {
+    { 0, 0, 0, 0 },
+    { 0, 3, RPX_WINDOW, 1 },        /* RPX_TOEND */
+    { 4, 8, RPX_WINDOW, 1 },        /* RPX_EAC */
+    { 4, 8, 16384, 1 },             /* RPX_EAC16 */
+    { 0, 3, RPX_WINDOW, 0 },        /* RPX_TOEND_SKIP */
 };
 
 /* the parse into s; 0, or -1 when out of memory or v is not a variant */
+static inline unsigned hash8(const unsigned char *p)
+{
+    uint64_t x;
+    memcpy(&x, p, 8);
+    return (unsigned)((x * 0x9E3779B97F4A7C15ull) >> (64 - H8BITS));
+}
+static inline unsigned hash4(const unsigned char *p) { return (((unsigned)p[0] << 24 | (unsigned)p[1] << 16 | (unsigned)p[2] << 8 | p[3]) * 2654435761u) >> (32 - H4BITS); }
+
+/* the parse into s; 0, or -1 when out of memory or v is not a variant.
+ * Two chains give the same choice as one walk over every 3-byte candidate: (1) the candidates of 4 bytes or more come
+ * from the chains of 4-byte keys (the same positions, nearest first, as the 3-byte chain holds them); (2) a 3-byte match
+ * is worth 1 and usable only within 1,024 back, where any longer match is worth 2 or more: so when the best of (1) is
+ * worth at most 1, the nearest candidate within 1,024 back of the 3-byte chain (all of them exactly 3 long there) is
+ * taken when (1) found nothing, or found its worth 1 farther back. */
 static int parse(const unsigned char *dec, size_t n, int v, sink *s)
 {
     if (v <= 0 || v >= RPX_VARIANTS) return -1;
     const size_t tail = VARS[v].tail, minleft = VARS[v].minleft, window = VARS[v].window;
+    const int every = VARS[v].every;
     int32_t *head = malloc(sizeof(int32_t) * HSIZE), *prev = malloc(sizeof(int32_t) * RPX_WINDOW);
-    if (!head || !prev) { free(head); free(prev); return -1; }
+    int32_t *head4 = malloc(sizeof(int32_t) * H4SIZE), *prev4 = malloc(sizeof(int32_t) * RPX_WINDOW);
+    int32_t *head8 = malloc(sizeof(int32_t) * H8SIZE), *prev8 = malloc(sizeof(int32_t) * RPX_WINDOW);
+    if (!head || !prev || !head4 || !prev4 || !head8 || !prev8) { free(head); free(prev); free(head4); free(prev4); free(head8); free(prev8); return -1; }
     memset(head, 0xFF, sizeof(int32_t) * HSIZE);
+    memset(head4, 0xFF, sizeof(int32_t) * H4SIZE);
+    memset(head8, 0xFF, sizeof(int32_t) * H8SIZE);
     const size_t lim = n > tail ? n - tail : 0;
     size_t i = 0, lit0 = 0;
     while (i < n && !s->bad) {
@@ -91,21 +123,66 @@ static int parse(const unsigned char *dec, size_t n, int v, sink *s)
             size_t mx = lim - i;
             if (mx > RPX_MAXLEN) mx = RPX_MAXLEN;
             const unsigned char *p = dec + i;
-            for (int32_t c = head[hash3(p)]; c >= 0 && i - (size_t)c < window; c = prev[(size_t)c & WMASK]) {
-                const unsigned char *q = dec + c;
-                if (q[best] != p[best] || q[0] != p[0] || q[1] != p[1] || q[2] != p[2]) continue;   /* (best < mx always) */
-                size_t L = 3;
-                while (L < mx && q[L] == p[L]) ++L;
-                if (L <= best) continue;
-                const size_t d = i - (size_t)c;
-                if ((L < 4 && d > 1024) || (L < 5 && d > 16384)) continue;
-                const long w = (long)L - (long)cost(L, d);
-                if (w > bv) { bv = w; best = L; bd = d; if (L == mx) break; }
+            if (mx >= 4) {   /* (1) matches of 4 bytes or more */
+                size_t need = 3;   /* a candidate must agree at p[need] to beat what is found (4 bytes at least) */
+                int on8 = 0;       /* walking the chain of 8-byte keys (once 8 bytes or more are needed) */
+                for (int32_t c = head4[hash4(p)]; c >= 0 && i - (size_t)c < window; c = on8 ? prev8[(size_t)c & WMASK] : prev4[(size_t)c & WMASK]) {
+                    const unsigned char *q = dec + c;
+                    if (q[need] != p[need] || q[0] != p[0] || q[1] != p[1] || q[2] != p[2] || q[3] != p[3]) continue;
+                    size_t L = 4;
+                    while (L < mx && q[L] == p[L]) ++L;
+                    if (L <= best) continue;
+                    const size_t d = i - (size_t)c;
+                    if (L < 5 && d > 16384) continue;
+                    const long w = (long)L - (long)cost(L, d);
+                    if (w > bv) {
+                        bv = w; best = L; bd = d; need = L < mx ? L : mx - 1;
+                        if (L == mx) break;
+                        if (!on8 && L >= 7 && i + 8 <= n) {
+                            /* only candidates of 8 bytes or more can do better: from here on the chain of 8-byte keys,
+                             * from its first position farther back than this one (the same positions, in the same order) */
+                            int32_t c8 = head8[hash8(p)];
+                            while (c8 >= c) c8 = prev8[(size_t)c8 & WMASK];
+                            if (c8 < 0) break;
+                            on8 = 1;
+                            c = c8;
+                            goto again;
+                        }
+                    }
+                    continue;
+                again:
+                    /* (c is the next candidate already: test it without stepping) */
+                    if (i - (size_t)c >= window) break;
+                    q = dec + c;
+                    if (q[need] != p[need] || memcmp(q, p, 8) != 0) { c = prev8[(size_t)c & WMASK]; if (c < 0) break; goto again; }
+                    {
+                        size_t L2 = 8;
+                        while (L2 < mx && q[L2] == p[L2]) ++L2;
+                        const size_t d2 = i - (size_t)c;
+                        if (L2 > best) {
+                            const long w2 = (long)L2 - (long)cost(L2, d2);
+                            if (w2 > bv) { bv = w2; best = L2; bd = d2; need = L2 < mx ? L2 : mx - 1; if (L2 == mx) break; }
+                        }
+                    }
+                }
+            }
+            if (bv <= 1) {   /* (2) the nearest 3-byte match within 1,024 back */
+                for (int32_t c = head[hash3(p)]; c >= 0 && i - (size_t)c <= 1024 && i - (size_t)c < window; c = prev[(size_t)c & WMASK]) {
+                    const unsigned char *q = dec + c;
+                    if (q[0] != p[0] || q[1] != p[1] || q[2] != p[2]) continue;
+                    const size_t d = i - (size_t)c;
+                    if (bv == 0 || d < bd) { bv = 1; best = 3; bd = d; }
+                    break;
+                }
             }
         }
         size_t step = best ? best : 1;
-        for (size_t k = 0; k < step; ++k, ++i)
+        for (size_t k = 0; k < step; ++k, ++i) {
+            if (k && !every) continue;   /* (RPX_TOEND_SKIP: a match's other positions never enter the chains) */
             if (i + 3 <= n) { unsigned h = hash3(dec + i); prev[i & WMASK] = head[h]; head[h] = (int32_t)i; }
+            if (i + 4 <= n) { unsigned h = hash4(dec + i); prev4[i & WMASK] = head4[h]; head4[h] = (int32_t)i; }
+            if (i + 8 <= n) { unsigned h = hash8(dec + i); prev8[i & WMASK] = head8[h]; head8[h] = (int32_t)i; }
+        }
         if (best) {
             const size_t at = i - best;   /* where the match begins */
             size_t l = lits(s, dec, lit0, at - lit0);
@@ -125,6 +202,10 @@ static int parse(const unsigned char *dec, size_t n, int v, sink *s)
     }
     free(head);
     free(prev);
+    free(head4);
+    free(prev4);
+    free(head8);
+    free(prev8);
     return 0;
 }
 

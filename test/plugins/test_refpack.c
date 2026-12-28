@@ -5,9 +5,9 @@
  * Canada's RefPack library (the Command & Conquer Generals source, GPL 3: built in scratch and run as a black box, never
  * read) writes for each: a match exactly 131,071 back used and 131,072 back not, matches cut at 1,028, runs of one
  * byte, two-byte repeats, short tokens, 300 KB of three letters (long chains), and inputs of 13, 9 and 1 byte (the
- * ends). RPX_TOEND and RPX_EAC16: real streams as the games shipped them (a 273-byte SimCity 4 QFS resource, a 214-byte
- * Dungeon Keeper 2 mesh, a 119-byte Harry Potter: Quidditch World Cup .ccd stream), each made by its variant and by no
- * variant with other ends. RPX_EAC16's window: a repeat 16,384 back is not used, one 16,383 back is.
+ * ends). RPX_TOEND, RPX_EAC16 and RPX_TOEND_SKIP: real streams as the games shipped them (a 273-byte SimCity 4 QFS
+ * resource, a 214-byte Dungeon Keeper 2 mesh, a 119-byte Harry Potter: Quidditch World Cup .ccd stream, a 2,290-byte map
+ * of a SimCity 4 city the game saved), each made by its variant and by no variant with other ends or insertion. RPX_EAC16's window: a repeat 16,384 back is not used, one 16,383 back is.
  *
  * THE PLUGIN. REFPACK 3 makes the known streams again with a record of layout only (record_kept 0); it refuses a
  * RefPack stream that walks but that no variant makes (an all-literal encoding of matchable bytes); it does not
@@ -135,6 +135,50 @@ static const char *HPQ =   /* Harry Potter: Quidditch World Cup, stadium/sum_cha
     "617050726f62203020302e92801b3334011b3192801b363702503220091850e0446566611b1f756c74041906196d610505630625736e0d0b"
     "20e06e680d0afc";
 
+static const char *SC4CITY =   /* SimCity 4, Regions/Berlin/City - New City (12).sc4, resource 49B9E60A-299B2D1B-00000000
+                                * (the game's own save: 493,424 bytes of a map in 2,290) */
+    "10fb078770e637100000947cde49dc7e1c010100010ae6b949d0c2d56904000000020003110320e000008042100301073c00030018cc0002"
+    "ffcc0403ffcc0403ffcc0403ea801036e041df1c9084d0369c041dcd1036ffe1cc0c0affcc0403ffcc0403ff8f0403801036e0fa2de6b884"
+    "d0360cb42fce206dff30c3cc082fffcc0403ffcc0403ff8e0403801036e0a40331a684d036443434cd206dffd1cc082dffcc0403ffcc0403"
+    "ff93206de07c7bbcaf84d036bc117acd1036ffe0cc082effcc0403ffcc0403ff901036e104000094fa79acec84903689efe06fbbd549012a"
+    "08010303110310000611034301073ccc5112fc8024a4e0ba6c2d31858436eca4cd34dbff24cc0c65ffcc0403ffcc0403ff9324a4e175597a"
+    "cab480280dc0658002cd24a4ffd2cc082effcc0403ffcc0403ff931036e0b764bdd984d0364c17a4cd1036ffe2cc082effcc0403ffcc0403"
+    "ff901036e1000100e3f625f93c84b4db791fe0e0c3d569112a010107800403e000008041100301073d0003cc044fffcc0403ffcc0403ffcc"
+    "0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc"
+    "0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc"
+    "0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc"
+    "0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc"
+    "0403ffcc0403ffcc0403ffcc0403ffc80403fde13700010093d2a95dd375ee0454be22dc0036ffcc0b1dffcc0403ffcc0403ffcc0403ffcc"
+    "0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc"
+    "0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc"
+    "0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc"
+    "0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc"
+    "0403ffcc0403ffcc040322e13700010097d731c9d30036039c7431dd0036ffe2cc0b42ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ff"
+    "cc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ff"
+    "cc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ff"
+    "cc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ff"
+    "cc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ff"
+    "dc003626e0220fce23d30036039c656cdd0036fffacc0b42ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403"
+    "ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403"
+    "ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403"
+    "ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403"
+    "ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffdc003626e3f963da079c1d"
+    "5e0d0100010ae6b949acdc0036ffcc0b42ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc04"
+    "03ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc04"
+    "03ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc04"
+    "03ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc04"
+    "03ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffdc003626e04b34a6a8d3003603f43f65e00e"
+    "c4d569713e010107800403e000008041100301073d0003cc0763ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc"
+    "0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc"
+    "0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc"
+    "0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc"
+    "0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffc80403fde1"
+    "37000100b7b2ca75d3003603ec96bcde0036ffe3c3cc0b1effcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403"
+    "ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403"
+    "ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403"
+    "ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403"
+    "ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc0403ffcc040321fc";
+
 /* which variants make the real stream s (bit v) */
 static unsigned makers(const unsigned char *s, size_t n)
 {
@@ -174,6 +218,9 @@ static void known_answers(void)
     s = unhex(HPQ, &n);
     CHECK(makers(s, n) == ((1u << RPX_EAC) | (1u << RPX_EAC16)));   /* (120 bytes: the window is not reached) */
     free(s);
+    s = unhex(SC4CITY, &n);
+    CHECK(makers(s, n) == (1u << RPX_TOEND_SKIP));   /* a match's other positions never in the chains */
+    free(s);
     /* RPX_EAC16's window: a repeat 16,384 back is not used, one 16,383 back is */
     for (int w = 16383; w <= 16384; ++w) {
         unsigned char *d = malloc(w + 600);
@@ -212,8 +259,8 @@ static void plugin(void)
     }
     CHECK(P2 && P3);
     if (!P2 || !P3) return;
-    const char *real[3] = { SC4, DK2, HPQ };
-    for (int k = 0; k < 3; ++k) {
+    const char *real[4] = { SC4, DK2, HPQ, SC4CITY };
+    for (int k = 0; k < 4; ++k) {
         size_t n;
         unsigned char *s = unhex(real[k], &n);
         ptest_buf c, r;

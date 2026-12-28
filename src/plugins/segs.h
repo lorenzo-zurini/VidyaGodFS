@@ -137,6 +137,11 @@ uint64_t vgsc_record_kept(const vg_reader *record, const unsigned char magic[8])
 
 /* A RefPack stream's head: its length and the decoded size it states. 0, or -1 when it is not RefPack's. */
 int vgsc_refpack_head(const unsigned char *p, size_t n, size_t *len, uint64_t *size);
+/* Whether the container's bytes [at, at + n) begin with a whole RefPack stream, walked in bounded memory (its opcodes
+ * read in 64 KiB windows, its literal bytes skipped): a head byte of 0x10, 0x11, 0x90 or 0x91 and 0xFB, every match
+ * within the bytes decoded so far, nothing past the stated size, and an end code that leaves exactly the stated size.
+ * 1 (*used: the stream's bytes through its end code's literals; *dec: its decoded size), or 0. */
+int vgsc_refpack_walk(const vg_reader *c, uint64_t at, uint64_t n, uint64_t *used, uint64_t *dec);
 /* Decodes an Okumura LZSS stream src[0, n) into out (exactly out_n bytes; fewer when the stream ends first). Returns
  * the bytes made and *used the stream bytes read. */
 uint64_t vgsc_olzss_decode(const unsigned char *src, size_t n, unsigned char *out, uint64_t out_n, size_t *used);

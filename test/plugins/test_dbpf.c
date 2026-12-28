@@ -6,10 +6,18 @@
  * ("~2"); a damaged stream kept RAW, still made again; refused: an index of another version, a resource past the end,
  * overlapping resources; random damage and damaged records never crash.
  *
+ * VERSION 2 (arc-refpack, 12-28): the same file with its QFS streams made by Maxis's encoder (refpackx.h's RPX_TOEND)
+ * is made again with a record of layout only (record_kept 0); the test's own writer (a chain depth of 64, the longest
+ * match: another encoder) and the damaged stream are refused; EA's library variant is made again too (any variant of
+ * refpackx.h is exact, the record names it); DBPF 1's exact file (stored only) is DBPF 2's too.
+ *
  *   vgfs_ptest_dbpf                the synthetic tests
  *   vgfs_ptest_dbpf FILE…          real files: listed, decoded and made again bit for bit
  */
 #include "pxseg.h"
+#include "refpackx.h"
+
+static int rp_variant;   /* nonzero: refpack() writes refpackx.h's variant's stream instead of the writer's own */
 
 static void b_put(ptest_buf *b, const void *p, size_t n) { if (n) ptest_buf_write(b, p, n); }
 static void b_u8(ptest_buf *b, unsigned v) { unsigned char c = (unsigned char)v; b_put(b, &c, 1); }
@@ -45,6 +53,13 @@ static void refpack(const unsigned char *d, size_t n, ptest_buf *b)
 {
     b_u8(b, 0x10); b_u8(b, 0xFB);
     b_u8(b, (unsigned)(n >> 16) & 255); b_u8(b, (unsigned)(n >> 8) & 255); b_u8(b, (unsigned)n & 255);
+    if (rp_variant) {
+        unsigned char *o = malloc(2 * n + 64);
+        size_t m = rpx_encode(d, n, rp_variant, o, 2 * n + 64);
+        b_put(b, o, m);
+        free(o);
+        return;
+    }
     enum { HB = 15 };
     int32_t *head = malloc(sizeof *head << HB), *prev = malloc(sizeof *prev * (n + 1));
     for (size_t i = 0; i < (1u << HB); ++i) head[i] = -1;
@@ -130,6 +145,19 @@ static ptest_buf make_dbpf(const dres *r, int n, int share, int bad)
     return b;
 }
 
+/* one decode, its result (err: its message) */
+static int decode_once(const unsigned char *a, size_t n, char *err)
+{
+    ptest_mem m;
+    vg_reader r = ptest_reader(&m, a, n);
+    ptest_buf c = { 0 }, rb = { 0 };
+    vg_writer cw = ptest_writer(&c), rw = ptest_writer(&rb);
+    err[0] = 0;
+    int rc = P->decode(&r, &cw, &rw, err, 256);
+    free(c.p); free(rb.p);
+    return rc;
+}
+
 int main(int argc, char **argv)
 {
     P = vg_plugin_find("DBPF", 1);
@@ -170,6 +198,48 @@ int main(int argc, char **argv)
         CHECK(do_list(x.p, x.n, NULL, &l, err) == VG_ERR && strstr(err, why[bad]));
         if (!strstr(err, why[bad])) fprintf(stderr, "  bad %d: %s\n", bad, err);
         free_listing(&l); free(x.p);
+    }
+    /* ---- version 2 ---- */
+    const vg_plugin *P1 = P;
+    P = vg_plugin_find("DBPF", 2);
+    CHECK(P != NULL);
+    if (!P) return PTEST_DONE();
+    {
+        rp_variant = RPX_TOEND;
+        ptest_buf x = make_dbpf(r, 4, 1, 0);
+        CHECK(round_trip("dbpf2", x.p, x.n, NULL, &cont, &rec, 100));
+        CHECK(do_list(x.p, x.n, NULL, &l, err) == VG_OK);
+        CHECK(member_is(&l, &cont, "6534284A-00000001-00000101", c0, 70000));
+        free_listing(&l);
+        ptest_mem m;
+        vg_reader rr = ptest_reader(&m, rec.p, rec.n);
+        CHECK(P->record_kept(&rr) == 0 && rec.n < 600);
+        free(cont.p); free(rec.p);
+        fuzz(x.p, x.n, NULL, 60);
+        /* the damaged stream: refused (version 1 keeps it RAW) */
+        x.p[96 + 4 + 5] = 0x7F; x.p[96 + 4 + 6] = 0xFF;
+        CHECK(decode_once(x.p, x.n, err) != VG_OK);
+        free(x.p);
+        /* EA's library variant (4 short of the end): made again too (the record names it); the test's own writer: refused */
+        rp_variant = RPX_EAC;
+        x = make_dbpf(r, 4, 1, 0);
+        CHECK(round_trip("dbpf2-eac", x.p, x.n, NULL, &cont, &rec, 20));
+        free(cont.p); free(rec.p); free(x.p);
+        rp_variant = 0;
+        x = make_dbpf(r, 4, 1, 0);
+        CHECK(decode_once(x.p, x.n, err) != VG_OK && strstr(err, "not made again"));
+        free(x.p);
+        rp_variant = 0;
+        /* stored only: version 1's exact path, version 2's too */
+        const dres st[2] = { { 0xCA63E2A3, 0x4A5E8EF6, 0x7, b, 3000, 0 }, { 0x6534284A, 0x1, 0x100, a, 4000, 0 } };
+        x = make_dbpf(st, 2, 0, 0);
+        const vg_plugin *P2 = P;
+        P = P1;
+        CHECK(round_trip("dbpf1-stored", x.p, x.n, NULL, &cont, &rec, 20));
+        free(cont.p); free(rec.p);
+        P = P2;
+        CHECK(round_trip("dbpf2-stored", x.p, x.n, NULL, &cont, &rec, 20));
+        free(cont.p); free(rec.p); free(x.p);
     }
     free(a); free(b); free(c0);
     return PTEST_DONE();

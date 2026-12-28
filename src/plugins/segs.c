@@ -70,6 +70,41 @@ int vgsc_refpack_head(const unsigned char *p, size_t n, size_t *len, uint64_t *s
     return 0;
 }
 
+int vgsc_refpack_walk(const vg_reader *c, uint64_t at, uint64_t n, uint64_t *used, uint64_t *dec)
+{
+    unsigned char h[16], w[65536];
+    size_t hn = n < 16 ? (size_t)n : 16, len;
+    uint64_t stated;
+    if (at > c->size || n > c->size - at || hn < 5 || c->read(c->ctx, at, h, hn) != VG_OK || vgsc_refpack_head(h, hn, &len, &stated) != 0) return 0;
+    if (h[0] != 0x10 && h[0] != 0x11 && h[0] != 0x90 && h[0] != 0x91) return 0;
+    uint64_t i = len, o = 0, wat = 0, wn = 0;
+    for (;;) {
+        if (i + 4 > wat + wn) {   /* the next opcode (at most 4 bytes) within the window */
+            if (i >= n) return 0;
+            wat = i;
+            wn = n - i < sizeof w ? n - i : sizeof w;
+            if (c->read(c->ctx, at + wat, w, (size_t)wn) != VG_OK) return 0;
+        }
+        const unsigned char *p = w + (i - wat);
+        const uint64_t avail = wat + wn - i;
+        unsigned b0 = p[0];
+        uint64_t lit, ml = 0, d = 0, ol;
+        int end = 0;
+        if (b0 < 0x80) { ol = 2; if (avail < ol) return 0; lit = b0 & 3; ml = ((b0 & 0x1C) >> 2) + 3; d = ((uint64_t)(b0 & 0x60) << 3) + p[1] + 1; }
+        else if (b0 < 0xC0) { ol = 3; if (avail < ol) return 0; lit = p[1] >> 6; ml = (b0 & 0x3F) + 4; d = ((uint64_t)(p[1] & 0x3F) << 8) + p[2] + 1; }
+        else if (b0 < 0xE0) { ol = 4; if (avail < ol) return 0; lit = b0 & 3; ml = ((uint64_t)(b0 & 0x0C) << 6) + p[3] + 5; d = ((uint64_t)(b0 & 0x10) << 12) + ((uint64_t)p[1] << 8) + p[2] + 1; }
+        else if (b0 < 0xFC) { ol = 1; lit = ((uint64_t)(b0 & 0x1F) << 2) + 4; }
+        else { ol = 1; lit = b0 & 3; end = 1; }
+        i += ol;
+        if (lit > n - i || lit > stated - o) return 0;
+        i += lit;
+        o += lit;
+        if (end) { if (o != stated) return 0; *used = i; *dec = stated; return 1; }
+        if (d > o || ml > stated - o) return 0;
+        o += ml;
+    }
+}
+
 /* one opcode from p[*i, n): its literals (first), its match. 0: read; 1: the end (literals follow); -1: does not read */
 static int rp_next(const unsigned char *p, size_t n, size_t *i, uint64_t *lit, uint64_t *mlen, uint64_t *dist)
 {

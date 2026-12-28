@@ -26,6 +26,9 @@
  *              FIFA Soccer 2005 (EA Canada, 2004: all 16,983 files of its compressed.zip).
  *   RPX_EAC16  RPX_EAC's ends with a window of 16,383 back (no match farther). Harry Potter: Quidditch World Cup (EA UK,
  *              2003: all 502 .ccd streams).
+ *   RPX_TOEND_SKIP  RPX_TOEND, but the positions inside a match never enter the chains (only where a search was made:
+ *              each literal and each match's first byte). SimCity 4's saved cities: the game writes its large maps so
+ *              (two of the 53 resources of a city: 298 KB and 493 KB), the rest RPX_TOEND.
  *
  * The functions write the opcodes and literals only (no head: the head, 2 bytes and its sizes, is the caller's). */
 #ifndef VG_REFPACKX_H
@@ -38,7 +41,7 @@
 extern "C" {
 #endif
 
-enum { RPX_TOEND = 1, RPX_EAC = 2, RPX_EAC16 = 3, RPX_VARIANTS = 4 };   /* (0 is no variant: a record's byte 0 is refused) */
+enum { RPX_TOEND = 1, RPX_EAC = 2, RPX_EAC16 = 3, RPX_TOEND_SKIP = 4, RPX_VARIANTS = 5 };   /* (0 is no variant: a record's byte 0 is refused) */
 
 #define RPX_WINDOW 131072u
 #define RPX_MAXLEN 1028u

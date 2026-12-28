@@ -66,41 +66,11 @@ static int refpack_recognise(const vg_reader *c)
     return head(c, &d);
 }
 
-/* version 3: the whole stream walks as RefPack to the file's last byte (its opcodes read in windows of 64 KiB; literal
- * bytes skipped, never read), decoding to exactly the stated size */
+/* version 3: the whole stream walks as RefPack (segs.h) to the file's last byte, decoding to exactly the stated size */
 static int walks(const vg_reader *c, uint64_t dec)
 {
-    unsigned char h[16], w[65536];
-    size_t hn = c->size < 16 ? (size_t)c->size : 16, len;
-    uint64_t stated;
-    if (c->read(c->ctx, 0, h, hn) != VG_OK || vgsc_refpack_head(h, hn, &len, &stated) != 0 || stated != dec) return 0;
-    if (h[0] != 0x10 && h[0] != 0x11 && h[0] != 0x90 && h[0] != 0x91) return 0;
-    uint64_t i = len, o = 0, wat = 0, wn = 0;
-    for (;;) {
-        if (i + 4 > wat + wn) {   /* the next opcode (at most 4 bytes) within the window */
-            if (i >= c->size) return 0;
-            wat = i;
-            wn = c->size - i < sizeof w ? c->size - i : sizeof w;
-            if (c->read(c->ctx, wat, w, (size_t)wn) != VG_OK) return 0;
-        }
-        const unsigned char *p = w + (i - wat);
-        const uint64_t avail = wat + wn - i;
-        unsigned b0 = p[0];
-        uint64_t lit, ml = 0, d = 0, ol;
-        int end = 0;
-        if (b0 < 0x80) { ol = 2; if (avail < ol) return 0; lit = b0 & 3; ml = ((b0 & 0x1C) >> 2) + 3; d = ((uint64_t)(b0 & 0x60) << 3) + p[1] + 1; }
-        else if (b0 < 0xC0) { ol = 3; if (avail < ol) return 0; lit = p[1] >> 6; ml = (b0 & 0x3F) + 4; d = ((uint64_t)(p[1] & 0x3F) << 8) + p[2] + 1; }
-        else if (b0 < 0xE0) { ol = 4; if (avail < ol) return 0; lit = b0 & 3; ml = ((uint64_t)(b0 & 0x0C) << 6) + p[3] + 5; d = ((uint64_t)(b0 & 0x10) << 12) + ((uint64_t)p[1] << 8) + p[2] + 1; }
-        else if (b0 < 0xFC) { ol = 1; lit = ((uint64_t)(b0 & 0x1F) << 2) + 4; }
-        else { ol = 1; lit = b0 & 3; end = 1; }
-        i += ol;
-        if (lit > c->size - i || lit > dec - o) return 0;
-        i += lit;
-        o += lit;
-        if (end) return o == dec && i == c->size;
-        if (d > o || ml > dec - o) return 0;
-        o += ml;
-    }
+    uint64_t used, d;
+    return vgsc_refpack_walk(c, 0, c->size, &used, &d) && used == c->size && d == dec;
 }
 
 static int refpack3_recognise(const vg_reader *c)

@@ -159,11 +159,11 @@ int main(int argc, char **argv)
     /* a World of Goo 2 .anim.bin: a count of 2, then (count, offset) pairs from 0xDC; version 1 read it as one entry */
     {
         ptest_buf w = { 0 };
-        uint32_t words[] = { 2, 0xDC, 0x1A, 0xF4, 0x50, 0x364, 0x22B, 0x724, 0x18F, 0x2128, 0x11 };
+        uint32_t words[] = { 1, 0xDC, 0x1A, 0xF4, 0x50, 0x364, 0x22B, 0x724, 0x18F, 0x2128, 0x11 };
         for (size_t i = 0; i < sizeof words / sizeof words[0]; ++i) w32(&w, words[i]);
         while (w.n < 0x2128 + 0x11 + 200) w8(&w, (unsigned char)(w.n * 13));
         vg_reader rw2 = ptest_reader(&m, w.p, w.n);
-        CHECK(!P->recognise(&rw2));
+        CHECK(P1->recognise(&rw2) && !P->recognise(&rw2));
         free(w.p);
     }
     return PTEST_DONE();
