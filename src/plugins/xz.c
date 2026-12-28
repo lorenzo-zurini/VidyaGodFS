@@ -1,4 +1,4 @@
-/* xz.c - the XZ format plugin, version 1 (vgplugin.h): .xz files (one stream or several, with stream padding), their
+/* xz.c - the XZ format plugin, versions 1 to 4 (vgplugin.h): .xz files (one stream or several, with stream padding), their
  * content the decoded bytes of all their blocks as one file ("data"). It reads no side inputs.
  *
  * THE FORMAT. A stream is a 12-byte header (magic FD 37 7A 58 5A 00, two flag bytes naming the check, their CRC-32),
@@ -47,6 +47,23 @@
  * "VGXZREC3" and keeps, per unit, its filters (their number; each one's ID and its delta distance or start offset);
  * otherwise it is version 2's (or version 1's) record. Versions 1 and 2 are unchanged.
  *
+ * VERSION 4 (arc-lzmazoo, 12-28: no fallbacks) decodes as version 3, but every block's LZMA2 data must be MADE: a block
+ * no setting here makes refuses the file (no RAW unit, ever). Its settings are xz's presets 0-9, normal and extreme, each
+ * with the BLOCK'S OWN dictionary (its filter properties) and the STREAM'S OWN lc, lp and pb (the props byte of its first
+ * LZMA chunk that has one; 3, 0, 2 when none does): what xz writes for --lzma2=preset=P,dict=D,lc=L,lp=P,pb=B (liblzma's
+ * lzma_lzma_preset, then those options). Found with the releases themselves (liblzma is public domain before 5.6 and
+ * 0BSD after; xz 4.999.9beta, 5.0.8, 5.2.5, 5.2.12, 5.4.0, 5.4.4, 5.4.6, 5.6.2 and 5.8.1 built in scratch and run):
+ *   - xz-utils_5.6.1+really5.4.5.orig.tar.xz (TimeSplitters' system sources, xz 5.4.5's release tarball): xz
+ *     --check=sha256 --lzma2=preset=6e,lc=4,pb=0 (8 MiB), made so by every release from 5.2.12 to 5.8.1;
+ *   - shared-mime-info's good-1-delta-lzma2.tiff.xz (xz-utils' test file): xz --check=crc32 --delta=dist=3
+ *     --lzma2=preset=6e,dict=1MiB,pb=0, made so by 5.0.8 to 5.4.6 (not 4.999.9beta, 5.6.2 or 5.8.1);
+ * and every preset whose dictionary is the block's with lc 3, lp 0, pb 2 is version 3's exact path, kept. Its record
+ * ends "VGXZREC4" and keeps, per unit, version 3's fields (its filters always) and the props byte (lc, lp, pb) after its
+ * dictionary's; every unit is made (the kind field is always 1). Its encoder refuses another record. A damaged block (a
+ * check that differs, data that does not inflate) refuses the file, as before: the file is one stream, so kept whole it
+ * is kept exactly as shipped. record_kept: 0 for a version 4 record (layout: headers, indexes, padding, checks, each
+ * unit's settings and its data's CRCs per MiB).
+ *
  * Bounds: at most 2^24 blocks; a block's decoded bytes at most 2^46. Recognised: the stream magic and its header's CRC.
  */
 #include "bcj.h"
@@ -67,6 +84,7 @@
 static const unsigned char MAGIC[8] = { 'V', 'G', 'X', 'Z', 'R', 'E', 'C', '1' };
 static const unsigned char MAGIC2[8] = { 'V', 'G', 'X', 'Z', 'R', 'E', 'C', '2' };   /* (version 2) with delta distances */
 static const unsigned char MAGIC3[8] = { 'V', 'G', 'X', 'Z', 'R', 'E', 'C', '3' };   /* (version 3) with filter chains */
+static const unsigned char MAGIC4[8] = { 'V', 'G', 'X', 'Z', 'R', 'E', 'C', '4' };   /* (version 4) with lc lp pb, every unit made */
 
 /* (version 2) the delta filter, as liblzma's: a ring of the last 256 bytes before the filter (decode: after undoing it) */
 typedef struct xdelta { unsigned char hist[256]; unsigned pos, dist; } xdelta;
@@ -401,7 +419,7 @@ static int walk(const vg_reader *c, xwalk *w, int ver, char *err, size_t errlen)
             unsigned fl = h[1];
             size_t i = 2;
             uint64_t hc = 0, hu = 0, id, ps;
-            if ((fl & 0x3c) || (fl & 3) > (ver >= 3 ? 3u : delta_ok ? 1u : 0u)) { ok = -1; break; }   /* reserved bits, or more filters */
+            if ((fl & 0x3c) || (fl & 3) > (ver >= 3 ? 3u : delta_ok ? 1u : 0u)) { ok = -1; break; }   /* (version 4: as 3) */   /* reserved bits, or more filters */
             if ((fl & 0x40) && xvli(h, hs - 4, &i, &hc)) { ok = 0; break; }
             if ((fl & 0x80) && xvli(h, hs - 4, &i, &hu)) { ok = 0; break; }
             unsigned delta = 0, nf = fl & 3;
@@ -517,12 +535,49 @@ static int xz_list_v(const vg_reader *c, vg_member_fn fn, void *user, char *err,
 static int xz_list(const vg_reader *c, vg_member_fn fn, void *user, char *err, size_t errlen) { return xz_list_v(c, fn, user, err, errlen, 1); }
 static int xz_list2(const vg_reader *c, vg_member_fn fn, void *user, char *err, size_t errlen) { return xz_list_v(c, fn, user, err, errlen, 2); }
 static int xz_list3(const vg_reader *c, vg_member_fn fn, void *user, char *err, size_t errlen) { return xz_list_v(c, fn, user, err, errlen, 3); }
+static int xz_list4(const vg_reader *c, vg_member_fn fn, void *user, char *err, size_t errlen) { return xz_list_v(c, fn, user, err, errlen, 4); }
 
 /* ---- the encoder of one unit ---------------------------------------------------------------------------------------- */
 
 static xz545_lzma2 *preset_encoder(unsigned preset)
 {
     return xz545_lzma2_new((preset & 15) | (preset & 16 ? XZ545_EXTREME : 0));
+}
+
+/* (version 4) a preset with the block's dictionary (its properties byte) and lc lp pb (an LZMA props byte) */
+static xz545_lzma2 *preset_encoder4(unsigned preset, unsigned props, unsigned lclppb)
+{
+    if (lclppb >= 9 * 5 * 5) return NULL;
+    return xz545_lzma2_new2((preset & 15) | (preset & 16 ? XZ545_EXTREME : 0), dict_of(props), (int)(lclppb % 9), (int)(lclppb / 9 % 5), (int)(lclppb / 45));
+}
+
+/* (version 4) every preset, xz's default first, normal then extreme */
+static int presets_all(unsigned *out)
+{
+    static const unsigned ORDER[10] = { 6, 9, 5, 7, 8, 4, 3, 2, 1, 0 };
+    int n = 0;
+    for (int i = 0; i < 10; ++i) { out[n++] = ORDER[i]; out[n++] = ORDER[i] | 16; }
+    return n;
+}
+
+/* (version 4) the props byte (lc, lp, pb) of the first LZMA chunk of the LZMA2 data at [at, at + n) that has one; 3, 0,
+ * 2 (93) when none does (every chunk stored) */
+static unsigned lzma2_lclppb(const vg_reader *c, uint64_t at, uint64_t n)
+{
+    uint64_t p = 0;
+    unsigned char h[6];
+    while (p < n) {
+        if (rd(c, at + p, h, 1) != VG_OK || h[0] == 0) break;
+        if (h[0] == 1 || h[0] == 2) {
+            if (n - p < 3 || rd(c, at + p, h, 3) != VG_OK) break;
+            p += 3 + ((uint64_t)h[1] << 8 | h[2]) + 1;
+            continue;
+        }
+        if (h[0] < 0x80 || n - p < 5 || rd(c, at + p, h, 6 <= n - p ? 6 : 5) != VG_OK) break;
+        if (((h[0] >> 5) & 3) >= 2) return n - p >= 6 && h[5] < 225 ? h[5] : 93;
+        p += 5 + ((uint64_t)h[3] << 8 | h[4]) + 1;
+    }
+    return 93;
 }
 
 /* the presets whose dictionary is props's, xz's default first */
@@ -542,12 +597,13 @@ static int presets_for(unsigned props, unsigned *out)
 
 typedef struct ux {
     uint64_t gap, at, n, usize, content_at, gap_rec, raw_rec, crc_first;
-    unsigned made, preset, props, delta, nf;
+    unsigned made, preset, props, delta, nf, lclppb;   /* lclppb: (version 4) its LZMA props byte */
     xfilt f[MAXF];            /* (version 3) its filters (a version 2 delta block: one, the delta) */
 } ux;
 typedef struct xindex {
     int v2;                   /* (version 2) the record ends VGXZREC2: each unit names its delta distance */
     int v3;                   /* (version 3) the record ends VGXZREC3: each unit names its filters */
+    int v4;                   /* (version 4) the record ends VGXZREC4: version 3's fields and each unit's lc lp pb */
     uint64_t container_size, content_size, index_at, index_n, n, last_gap, last_gap_at, last_gap_rec;
     ux *u;
     uint32_t *crc;
@@ -593,25 +649,27 @@ static int iv(const unsigned char *p, size_t n, size_t *i, uint64_t *v)
 static int addto(uint64_t *v, uint64_t d, uint64_t lim) { if (*v > lim || d > lim - *v) return -1; *v += d; return 0; }
 
 static void put_index(vbuf *b, const ux *u, uint64_t n, const uint32_t *crc, uint64_t last_gap, uint64_t container_size,
-                      uint64_t content_size, uint64_t index_at)
+                      uint64_t content_size, uint64_t index_at, int v4)
 {
     size_t start = b->n;
-    int v2 = 0, v3 = 0;
+    int v2 = 0, v3 = v4;
     for (uint64_t i = 0; i < n; ++i) {
         if (u[i].delta || (u[i].nf == 1 && u[i].f[0].id == XF_DELTA)) v2 = 1;
         else if (u[i].nf) v3 = 1;
     }
-    if (v3) v2 = 0;   /* (a version 3 record names every unit's filters, its delta blocks' too) */
+    if (v3) v2 = 0;   /* (a version 3 or 4 record names every unit's filters, its delta blocks' too) */
+    if (v4) v3 = 1;
     vb_v(b, n);
     for (uint64_t i = 0; i < n; ++i) {
         vb_v(b, u[i].gap); vb_v(b, u[i].n); vb_v(b, u[i].usize); vb_v(b, u[i].made); vb_v(b, u[i].preset); vb_v(b, u[i].props);
+        if (v4) vb_v(b, u[i].lclppb);
         if (v2) vb_v(b, u[i].delta ? u[i].delta : u[i].nf == 1 && u[i].f[0].id == XF_DELTA ? u[i].f[0].prop : 0);
         if (v3) { vb_v(b, u[i].nf); for (unsigned k = 0; k < u[i].nf; ++k) { vb_v(b, u[i].f[k].id); vb_v(b, u[i].f[k].prop); } }
         if (u[i].made) for (uint64_t k = 0; k < (u[i].n + SEG - 1) / SEG; ++k) vb_v(b, crc[u[i].crc_first + k]);
     }
     vb_v(b, last_gap);
     unsigned char t[TRAILER];
-    memcpy(t, v3 ? MAGIC3 : v2 ? MAGIC2 : MAGIC, 8);
+    memcpy(t, v4 ? MAGIC4 : v3 ? MAGIC3 : v2 ? MAGIC2 : MAGIC, 8);
     wr64(t + 8, container_size); wr64(t + 16, content_size); wr64(t + 24, index_at); wr64(t + 32, b->n - start);
     vb_put(b, t, TRAILER);
 }
@@ -621,11 +679,12 @@ static int read_trailer(const vg_reader *record, xindex *x, char *err, size_t er
     unsigned char t[TRAILER];
     memset(x, 0, sizeof *x);
     if (record->size < TRAILER || rd(record, record->size - TRAILER, t, TRAILER) != VG_OK ||
-        (memcmp(t, MAGIC, 8) != 0 && memcmp(t, MAGIC2, 8) != 0 && memcmp(t, MAGIC3, 8) != 0)) {
+        (memcmp(t, MAGIC, 8) != 0 && memcmp(t, MAGIC2, 8) != 0 && memcmp(t, MAGIC3, 8) != 0 && memcmp(t, MAGIC4, 8) != 0)) {
         seterr(err, errlen, "xz: the record is not an XZ 1 record"); return VG_ERR;
     }
     x->v2 = t[7] == '2';
-    x->v3 = t[7] == '3';
+    x->v3 = t[7] == '3' || t[7] == '4';
+    x->v4 = t[7] == '4';
     x->container_size = rd64(t + 8); x->content_size = rd64(t + 16); x->index_at = rd64(t + 24); x->index_n = rd64(t + 32);
     if (x->index_at > record->size - TRAILER || x->index_n != record->size - TRAILER - x->index_at) {
         seterr(err, errlen, "xz: the record's index does not fit it"); return VG_ERR;
@@ -657,6 +716,11 @@ static int load_index(const vg_reader *record, uint64_t content_size, xindex *x,
         if (iv(p, n, &i, &u->gap) || iv(p, n, &i, &u->n) || iv(p, n, &i, &u->usize) || iv(p, n, &i, &made) || iv(p, n, &i, &preset) ||
             iv(p, n, &i, &props) || made > 1 || preset > 31 || (preset & 15) > 9 || props > 40 || u->n == 0) { bad = 1; break; }
         u->made = (unsigned)made; u->preset = (unsigned)preset; u->props = (unsigned)props;
+        if (x->v4) {
+            uint64_t lpb;
+            if (iv(p, n, &i, &lpb) || lpb >= 225 || lpb % 9 + lpb / 9 % 5 > 4 || !made) { bad = 1; break; }
+            u->lclppb = (unsigned)lpb;
+        }
         if (x->v2) {
             uint64_t d;
             if (iv(p, n, &i, &d) || d > 256) { bad = 1; break; }
@@ -752,7 +816,7 @@ static int next_seg(xenc *e, uint64_t k, uint64_t want_at, char *err, size_t err
         xz545_lzma2_free(e->z);
         e->unit = UINT64_MAX;
         e->zinn = 0;
-        if (!(e->z = preset_encoder(u->preset))) { seterr(err, errlen, "xz: the encoder does not start (out of memory)"); return VG_ERR; }
+        if (!(e->z = e->x.v4 ? preset_encoder4(u->preset, u->props, u->lclppb) : preset_encoder(u->preset))) { seterr(err, errlen, "xz: the encoder does not start (out of memory, or settings it refuses)"); return VG_ERR; }
         e->unit = k;
         e->cpos = e->opos = 0;
         chain_free(&e->ch);
@@ -941,7 +1005,8 @@ static int xz_decode_v(const vg_reader *c, vg_writer *content, vg_writer *record
         }
         rec_at += u->gap;
         unsigned cand[20];
-        int nc = presets_for(wu->props, cand), found = 0;
+        int nc = ver >= 4 ? presets_all(cand) : presets_for(wu->props, cand), found = 0;
+        if (ver >= 4) u->lclppb = lzma2_lclppb(c, wu->at, wu->n);
         size_t crc_start = crcs.n;
         for (int ci = -1; ci < nc && !found; ++ci) {
             /* ci -1: the pass that writes the content, with the first preset's try riding along */
@@ -956,7 +1021,7 @@ static int xz_decode_v(const vg_reader *c, vg_writer *content, vg_writer *record
                 t.ch = &dch;
             }
             crcs.n = crc_start;
-            t.z = nc > 0 ? preset_encoder(cand[pc]) : NULL;
+            t.z = nc > 0 ? (ver >= 4 ? preset_encoder4(cand[pc], wu->props, u->lclppb) : preset_encoder(cand[pc])) : NULL;
             t.ok = t.z != NULL;
             uint64_t used, usize;
             int r = lzma2_inflate(c, wu->at, wu->at + wu->n, wu->props, in, out, trier_sink, &t, &used, &usize);
@@ -976,6 +1041,10 @@ static int xz_decode_v(const vg_reader *c, vg_writer *content, vg_writer *record
                 u->made = 1;
                 u->preset = cand[pc];
             }
+        }
+        if (!found && ver >= 4) {
+            seterr(err, errlen, "xz: block %llu's LZMA2 data is made by no setting here (version 4 keeps no block as it is)", (unsigned long long)i);
+            goto done;
         }
         if (!found) {
             crcs.n = crc_start;
@@ -999,7 +1068,7 @@ static int xz_decode_v(const vg_reader *c, vg_writer *content, vg_writer *record
     }
     rec_at += last_gap;
     if (crcs.oom) { seterr(err, errlen, "xz: out of memory"); goto done; }
-    put_index(&ix, U, w.n, (const uint32_t *)crcs.p, last_gap, c->size, w.content_size, rec_at);
+    put_index(&ix, U, w.n, (const uint32_t *)crcs.p, last_gap, c->size, w.content_size, rec_at, ver >= 4);
     if (ix.oom) { seterr(err, errlen, "xz: out of memory"); goto done; }
     if (record->write(record->ctx, ix.p, ix.n) != VG_OK) { seterr(err, errlen, "xz: the record cannot be written"); goto done; }
     {
@@ -1010,6 +1079,7 @@ static int xz_decode_v(const vg_reader *c, vg_writer *content, vg_writer *record
         for (uint64_t i = 0; same && i < w.n; ++i)
             same = back.u[i].at == U[i].at && back.u[i].content_at == U[i].content_at && back.u[i].gap_rec == U[i].gap_rec &&
                    back.u[i].made == U[i].made && (U[i].made || back.u[i].raw_rec == U[i].raw_rec) && back.u[i].nf == U[i].nf &&
+                   back.u[i].lclppb == (ver >= 4 ? U[i].lclppb : 0) &&
                    memcmp(back.u[i].f, U[i].f, U[i].nf * sizeof U[i].f[0]) == 0;
         if (!same) { seterr(err, errlen, "xz: the record's index does not read back as written"); goto done; }
     }
@@ -1032,18 +1102,22 @@ done:
 static int xz_decode(const vg_reader *c, vg_writer *content, vg_writer *record, char *err, size_t errlen) { return xz_decode_v(c, content, record, err, errlen, 1); }
 static int xz_decode2(const vg_reader *c, vg_writer *content, vg_writer *record, char *err, size_t errlen) { return xz_decode_v(c, content, record, err, errlen, 2); }
 static int xz_decode3(const vg_reader *c, vg_writer *content, vg_writer *record, char *err, size_t errlen) { return xz_decode_v(c, content, record, err, errlen, 3); }
+static int xz_decode4(const vg_reader *c, vg_writer *content, vg_writer *record, char *err, size_t errlen) { return xz_decode_v(c, content, record, err, errlen, 4); }
 
 static uint64_t xz_encoded_size(const vg_reader *content, const vg_reader *record, char *err, size_t errlen)
 {
     xindex x;
     if (read_trailer(record, &x, err, errlen) != VG_OK) return UINT64_MAX;
+    if (x.v4) { seterr(err, errlen, "xz: a version 4 record (versions 1 to 3 do not close it)"); return UINT64_MAX; }
     if (x.content_size != content->size) { seterr(err, errlen, "xz: the content is not the size its record says"); return UINT64_MAX; }
     return x.container_size;
 }
 
 static void *xz_encoder_open(const vg_reader *content, const vg_reader *record, char *err, size_t errlen)
 {
-    return xenc_open(content, record, err, errlen);
+    xenc *e = xenc_open(content, record, err, errlen);
+    if (e && e->x.v4) { xenc_free(e); seterr(err, errlen, "xz: a version 4 record (versions 1 to 3 do not close it)"); return NULL; }
+    return e;
 }
 
 static int xz_encode(void *h, uint64_t at, void *buf, size_t n, char *err, size_t errlen)
@@ -1052,6 +1126,36 @@ static int xz_encode(void *h, uint64_t at, void *buf, size_t n, char *err, size_
 }
 
 static void xz_encoder_close(void *h) { xenc_free(h); }
+
+/* (version 4) a version 4 record only (every unit made) */
+static uint64_t xz_encoded_size4(const vg_reader *content, const vg_reader *record, char *err, size_t errlen)
+{
+    xindex x;
+    if (read_trailer(record, &x, err, errlen) != VG_OK) return UINT64_MAX;
+    if (!x.v4) { seterr(err, errlen, "xz: not a version 4 record"); return UINT64_MAX; }
+    if (x.content_size != content->size) { seterr(err, errlen, "xz: the content is not the size its record says"); return UINT64_MAX; }
+    return x.container_size;
+}
+
+static void *xz_encoder_open4(const vg_reader *content, const vg_reader *record, char *err, size_t errlen)
+{
+    xenc *e = xenc_open(content, record, err, errlen);
+    if (e && !e->x.v4) { xenc_free(e); seterr(err, errlen, "xz: not a version 4 record"); return NULL; }
+    return e;
+}
+
+/* record_kept (vgplugin.h): a version 4 record keeps nothing (every unit is made; the rest is layout and settings) */
+static uint64_t xz_record_kept4(const vg_reader *record)
+{
+    xindex x;
+    char e[8];
+    if (read_trailer(record, &x, e, sizeof e) != VG_OK || !x.v4) return UINT64_MAX;
+    int ok = load_index(record, x.content_size, &x, e, sizeof e) == VG_OK;
+    uint64_t kept = 0;
+    for (uint64_t i = 0; ok && i < x.n; ++i) if (!x.u[i].made) kept += x.u[i].n;
+    free_index(&x);
+    return ok ? kept : UINT64_MAX;
+}
 
 const vg_plugin vg_plugin_xz = {
     VG_PLUGIN_ABI, "XZ", 1,
@@ -1079,4 +1183,14 @@ const vg_plugin vg_plugin_xz3 = {
     xz_recognise, xz_list3, xz_decode3, xz_encoded_size, xz_encoder_open, xz_encode, xz_encoder_close,
     0, NULL, NULL, NULL, NULL   /* no side inputs */,
     .record_kept = NULL   /* not counted: the builder keeps its own rule */
+};
+
+const vg_plugin vg_plugin_xz4 = {
+    VG_PLUGIN_ABI, "XZ", 4,
+    "xz file (LZMA2 blocks after up to three of delta and the branch converters): its decoded bytes as one file; every "
+    "block made again by liblzma 5.x (5.4.5's encoder) at an xz preset with the block's own dictionary and lc lp pb (its "
+    "filters done again first); a block no setting makes refuses the file (no fallback)",
+    xz_recognise, xz_list4, xz_decode4, xz_encoded_size4, xz_encoder_open4, xz_encode, xz_encoder_close,
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = xz_record_kept4
 };

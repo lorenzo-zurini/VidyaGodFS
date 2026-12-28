@@ -103,6 +103,9 @@ void Lzma1StepFree(Lzma1Step *s);
 typedef struct xz545_lzma2 xz545_lzma2;
 /* An encoder of xz's preset (0-9, | XZ545_EXTREME). NULL: not a preset, or out of memory. */
 xz545_lzma2 *xz545_lzma2_new(unsigned preset);
+/* (arc-lzmazoo) the same preset with its dictionary (0: the preset's) and lc lp pb replaced, as xz's
+ * --lzma2=preset=P,dict=D,lc=L,lp=P,pb=B (a dictionary of 4 KiB to 1.5 GiB, lc + lp <= 4, pb <= 4; NULL otherwise) */
+xz545_lzma2 *xz545_lzma2_new2(unsigned preset, uint32_t dict, int lc, int lp, int pb);
 /* the preset's dictionary size (0: not a preset) */
 uint32_t xz545_preset_dict(unsigned preset);
 /* Takes in[0, *inlen) (all of it, or what fits now: *inlen says) and makes out[0, *outlen) (*outlen says how much);

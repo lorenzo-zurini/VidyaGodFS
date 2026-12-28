@@ -1,4 +1,4 @@
-/* vfs4a.c - the VFS4A format plugin, versions 1, 2 and 3 (vgplugin.h): the .vfs0/.vfs1 archives of 4A Games' engine (Metro 2033
+/* vfs4a.c - the VFS4A format plugin, versions 1 to 4 (vgplugin.h): the .vfs0/.vfs1 archives of 4A Games' engine (Metro 2033
  * of 2010, Metro: Last Light Redux of 2014), whose directory is a separate index file, the plugin's SIDE INPUT 1: the
  * folder's content.vfx (Last Light Redux) or content.vfi (Metro 2033). Segments, record and listing: segrec.h.
  *
@@ -49,8 +49,24 @@
  * record included, is version 2's: version 3 writes version 2's record layout (VFS4A/2, magic VGVFS4A2; the table is in
  * the record's gaps as RAW bytes, like the trailer), so version 2's encoder closes it. Versions 1 and 2 are unchanged.
  *
+ * VERSION 4 (arc-lzmazoo, 12-28: no fallbacks, record VFS4A/4, magic VGVFS4A4) makes every Metro 2033 chunk again
+ * EXACTLY, with our own compressor of QuickLZ 1.4 level 3 streaming with a 131,072-byte buffer (qlz14.h: the one Metro
+ * 2033's archives were made with, found by running QuickLZ's releases as black boxes), and keeps every exact path of
+ * versions 1 to 3: stored files, gaps RAW, lz4 r117's LZ4 blocks (L117), both kinds of index, the update packages' own
+ * table (version 3). It keeps no ops, no model and nothing SR_KEEP: an LZ4 file that lz4 r117 does not make, or a QuickLZ
+ * chunk qlz14 does not make, refuses the archive. A file whose stream does not decode to the size its entry states, or
+ * does not decode at all, is DAMAGED AS SHIPPED: it is kept exactly as shipped, a member of its own named "<its
+ * path>.qlz" (QuickLZ) or "<its path>.lz4" (LZ4) whose bytes are the file's stored bytes (SR_STORED, in the content), so
+ * listing decodes every compressed file once to find them. A QuickLZ chunk is a segment of kind Q14: no record bytes but
+ * the padding of a chunk QuickLZ padded to 12 bytes (bytes it leaves as they were in its output buffer: layout), its arg
+ * bit 0 the file's first chunk, bit 1 a chunk stored whole (its header's bit 0 clear), bits 2 to 19 the stream's buffer
+ * position at its start and bit 20 a chunk after a stored one: the parameters that say where the compressor's state
+ * starts (a chunk that begins afresh, qlz14_fresh, needs no other chunk; one that does not is made after the chunks of
+ * its epoch before it, at most 128 KiB). Version 4's encoder refuses a record with SR_KEEP segments.
+ *
  * Seeking: a stored file is read in place; a compressed 2033 file is a stream of QuickLZ chunks whose matches reach into
- * the file's earlier chunks (a QLZM chunk fetches the chunks it names), a Redux file a linked stream of LZ4 blocks run
+ * the file's earlier chunks (a QLZM chunk fetches the chunks it names; a version 4 chunk the chunks of its epoch, at most
+ * 128 KiB, and Metro's 128 KiB chunks are each an epoch of their own), a Redux file a linked stream of LZ4 blocks run
  * again from the file's first block: the restart points are the files' starts.
  *
  * Bounds: an index of at most 256 MiB, a compressed file of at most 1 GiB decoded, an L117 block of at most 4 MiB
@@ -59,6 +75,7 @@
 #include "lz4x.h"
 #include "lzmodel.h"
 #include "lztok.h"
+#include "qlz14.h"
 #include "segrec.h"
 #include "vgplugin.h"
 
@@ -70,7 +87,12 @@
 #define L117_MAX (4u << 20)
 #define KB64 65536u
 
-enum { K_L117 = SR_CODED, K_LZ4T = SR_CODED + 1, K_QLZ = SR_CODED + 2, K_QLZM = SR_CODED + 3 };
+enum { K_L117 = SR_CODED, K_LZ4T = SR_CODED + 1, K_QLZ = SR_CODED + 2, K_QLZM = SR_CODED + 3, K_Q14 = SR_CODED + 4 };
+/* a Q14 segment's arg (version 4) */
+#define QA_FIRST 1u
+#define QA_STORED 2u
+#define QA_AFTER (1u << 20)
+#define QA_COUNTER(a) (((a) >> 2) & 0x3FFFFu)
 #define QHIST 131071u        /* the farthest a QuickLZ level 3 match reaches */
 #define QARG_MAX 64u         /* chunks a QLZM chunk's history spans, at most */
 enum { IX_VFX = 1, IX_VFI = 2 };
@@ -331,7 +353,7 @@ static int vopen(vindex *x, const vg_reader *c, const vg_reader *side, int inl, 
 
 /* ---- pieces -------------------------------------------------------------------------------------------------------- */
 
-typedef struct vpiece { uint64_t off, cs, us, content_at; } vpiece;
+typedef struct vpiece { uint64_t off, cs, us, content_at; int damaged; } vpiece;
 
 typedef struct vlayout { vpiece *p; size_t np; uint32_t *piece_of; uint64_t content; } vlayout;
 
@@ -404,6 +426,10 @@ typedef struct gstate {
     size_t wcap;
     const unsigned char *hint;   /* decode: the history's first byte, the chunk's decoded bytes after it (no fetch) */
     uint64_t hint_n;
+    qlz14 *qz;                /* Q14: the QuickLZ 1.4 stream (NULL until the first Q14 chunk) */
+    unsigned char *qout;      /* its output */
+    size_t qoutcap;
+    uint64_t qnext;           /* the segment the stream is ready for (UINT64_MAX: none) */
 } gstate;
 
 static void *g_new(const unsigned char *head, size_t head_n, char *err, size_t errlen)
@@ -412,6 +438,7 @@ static void *g_new(const unsigned char *head, size_t head_n, char *err, size_t e
     gstate *g = calloc(1, sizeof *g);
     if (!g) { sr_seterr(err, errlen, "vfs4a: out of memory"); return NULL; }
     g->next = UINT64_MAX;
+    g->qnext = UINT64_MAX;
     return g;
 }
 
@@ -423,6 +450,8 @@ static void g_free(void *s)
     free(g->tmp);
     lzm_ctx_free(g->lzx);
     free(g->w);
+    qlz14_free(g->qz);
+    free(g->qout);
     free(g);
 }
 
@@ -435,6 +464,80 @@ static int g_check(const sr_seg *s, char *err, size_t errlen)
     else if (s->kind == K_QLZM) ok = s->r_n >= 11 && s->n >= 3 && s->arg <= QARG_MAX && s->c_n >= 1;
     if (!ok) sr_seterr(err, errlen, "vfs4a: a segment's sizes do not fit its kind");
     return ok ? VG_OK : VG_ERR;
+}
+
+/* version 4: L117 and Q14 only */
+static int g_check4(const sr_seg *s, char *err, size_t errlen)
+{
+    int ok = 0;
+    if (s->kind == K_L117) ok = s->r_n == 0 && s->n >= 8 && s->c_n <= L117_MAX && s->arg <= 1;
+    else if (s->kind == K_Q14) {
+        uint64_t h = s->c_n < 216 ? 3 : 9;
+        ok = s->c_n >= 1 && s->c_n < (1u << 31) && s->r_n <= 4 && (s->arg & ~(QA_FIRST | QA_STORED | QA_AFTER | 0x3FFFFu << 2)) == 0
+             && QA_COUNTER(s->arg) <= QLZ14_BUF && s->n >= h + 1;
+        if (s->arg & QA_STORED) ok = ok && s->r_n == 0 && s->n == s->c_n + h;
+        if (s->r_n) ok = ok && s->n == 12 && !(s->arg & QA_STORED);
+        if ((s->arg & QA_FIRST) && QA_COUNTER(s->arg) != 0) ok = 0;
+    }
+    if (!ok) sr_seterr(err, errlen, "vfs4a: a segment's sizes do not fit its kind");
+    return ok ? VG_OK : VG_ERR;
+}
+
+/* Q14: chunk i (s, content, rec) made by the QuickLZ 1.4 stream into out. Its state: afresh (qlz14_fresh), or run on from
+ * the chunk before (decode, and an encoder reading forward), or rebuilt from the chunks of its epoch before it (fetched) */
+static int q14_gen(gstate *g, sr_src *src, uint64_t i, const sr_seg *s, const unsigned char *content, const unsigned char *rec,
+                   unsigned char *out, char *err, size_t errlen)
+{
+    uint32_t a = s->arg, counter = QA_COUNTER(a);
+    size_t h = s->c_n < 216 ? 3 : 9;
+    if (a & QA_STORED) {
+        out[0] = (unsigned char)(0x40 | 3 << 2 | 3 << 4 | (h == 9 ? 2 : 0));
+        if (h == 9) { wr32(out + 1, (uint32_t)s->n); wr32(out + 5, (uint32_t)s->c_n); }
+        else { out[1] = (unsigned char)s->n; out[2] = (unsigned char)s->c_n; }
+        memcpy(out + h, content, (size_t)s->c_n);
+        g->qnext = UINT64_MAX;   /* the next chunk begins afresh (its QA_AFTER) */
+        return VG_OK;
+    }
+    if (!g->qz && !(g->qz = qlz14_new())) { sr_seterr(err, errlen, "vfs4a: out of memory"); return VG_ERR; }
+    size_t need = QLZ14_BOUND(s->c_n);
+    if (need > g->qoutcap) {
+        unsigned char *q = realloc(g->qout, need);
+        if (!q) { sr_seterr(err, errlen, "vfs4a: out of memory"); return VG_ERR; }
+        g->qout = q;
+        g->qoutcap = need;
+    }
+    int st;
+    unsigned pad;
+    if (qlz14_fresh(counter, s->c_n, (a & QA_AFTER) != 0)) qlz14_resume(g->qz, counter);
+    else if (g->qnext != i || qlz14_counter(g->qz) != counter) {
+        /* the epoch's chunks before it: back to the one that began afresh (they fit the 128 KiB buffer together) */
+        g->qnext = UINT64_MAX;
+        uint64_t j = i;
+        for (;;) {
+            const sr_seg *t; const unsigned char *tc, *tr;
+            if (j == 0 || i - j > QLZ14_BUF) { sr_seterr(err, errlen, "vfs4a: a QuickLZ chunk's epoch has no first chunk"); return VG_ERR; }
+            --j;
+            if (sr_fetch(src, j, &t, &tc, &tr, err, errlen) != VG_OK) return VG_ERR;
+            if (t->kind != K_Q14 || (t->arg & QA_STORED)) { sr_seterr(err, errlen, "vfs4a: a QuickLZ chunk's epoch does not read"); return VG_ERR; }
+            if (qlz14_fresh(QA_COUNTER(t->arg), t->c_n, (t->arg & QA_AFTER) != 0)) break;
+        }
+        for (uint64_t k = j; k < i; ++k) {
+            const sr_seg *t; const unsigned char *tc, *tr;
+            if (sr_fetch(src, k, &t, &tc, &tr, err, errlen) != VG_OK) return VG_ERR;
+            if (k == j) qlz14_resume(g->qz, QA_COUNTER(t->arg));
+            if (qlz14_counter(g->qz) != QA_COUNTER(t->arg) || QLZ14_BOUND(t->c_n) > g->qoutcap) { sr_seterr(err, errlen, "vfs4a: a QuickLZ chunk's epoch does not read"); return VG_ERR; }
+            (void)qlz14_chunk(g->qz, tc, (uint32_t)t->c_n, g->qout, &st, &pad);
+            if (st) { sr_seterr(err, errlen, "vfs4a: a QuickLZ chunk's epoch does not read"); return VG_ERR; }
+        }
+        if (qlz14_counter(g->qz) != counter) { sr_seterr(err, errlen, "vfs4a: a QuickLZ chunk's buffer position does not follow"); return VG_ERR; }
+    }
+    size_t k = qlz14_chunk(g->qz, content, (uint32_t)s->c_n, g->qout, &st, &pad);
+    g->qnext = UINT64_MAX;
+    if (st || k != s->n || pad != s->r_n) { sr_seterr(err, errlen, "vfs4a: QuickLZ 1.4 does not make chunk %llu again", (unsigned long long)i); return VG_ERR; }
+    memcpy(out, g->qout, k);
+    if (pad) memcpy(out + k - pad, rec, pad);
+    g->qnext = i + 1;
+    return VG_OK;
 }
 
 /* feeds one block to the stream: its compressed size, or -1 */
@@ -489,6 +592,7 @@ static int gen(void *state, sr_src *src, uint64_t i, const sr_seg *s, const unsi
         g->next = i + 1;
         return VG_OK;
     }
+    if (s->kind == K_Q14) return q14_gen(g, src, i, s, content, rec, out, err, errlen);
     if (s->kind == K_LZ4T) {
         wr32(out, (uint32_t)s->n);
         wr32(out + 4, (uint32_t)s->c_n);
@@ -556,6 +660,7 @@ static int gen(void *state, sr_src *src, uint64_t i, const sr_seg *s, const unsi
 
 static const sr_plugin SP = { "vfs4a", { 'V', 'G', 'V', 'F', 'S', '4', 'A', '1' }, 3, gen, g_new, g_free, g_check };
 static const sr_plugin SP2 = { "vfs4a", { 'V', 'G', 'V', 'F', 'S', '4', 'A', '2' }, 4, gen, g_new, g_free, g_check };
+static const sr_plugin SP4 = { "vfs4a", { 'V', 'G', 'V', 'F', 'S', '4', 'A', '4' }, 5, gen, g_new, g_free, g_check4 };
 
 /* ---- list ----------------------------------------------------------------------------------------------------------- */
 
@@ -584,7 +689,9 @@ static long entry_path(const vindex *x, const ventry *v, unsigned char *buf)
     return (long)o;
 }
 
-static int vfs_list_v(const vg_reader *c, int inl, const vg_reader *sides, vg_member_fn fn, void *user, char *err, size_t errlen)
+static int mark_damaged(vlayout *L, const vg_reader *c, int qlz, char *err, size_t errlen);
+
+static int vfs_list_v(const vg_reader *c, int inl, int v4, const vg_reader *sides, vg_member_fn fn, void *user, char *err, size_t errlen)
 {
     vindex x;
     vlayout L;
@@ -594,12 +701,19 @@ static int vfs_list_v(const vg_reader *c, int inl, const vg_reader *sides, vg_me
     sr_list *l = sr_list_new();
     unsigned char *buf = malloc(VG_MAX_PATH + 1);
     if (!l || !buf) { sr_seterr(err, errlen, "vfs4a: out of memory"); goto done; }
+    if (v4 && mark_damaged(&L, c, x.kind == IX_VFI, err, errlen) != VG_OK) goto done;   /* (version 4: kept as shipped) */
     for (size_t i = 0; i < x.ne; ++i) {
         long n = entry_path(&x, &x.e[i], buf);
         if (n < 0) { sr_seterr(err, errlen, "vfs4a: an entry's path is too long or too deep"); goto done; }
         uint32_t pi = L.piece_of[i];
-        uint64_t at = pi == UINT32_MAX ? 0 : L.p[pi].content_at;
-        if (sr_list_add(l, buf, (size_t)n, at, x.e[i].us, err, errlen) != VG_OK) goto done;
+        uint64_t at = pi == UINT32_MAX ? 0 : L.p[pi].content_at, size = x.e[i].us;
+        if (pi != UINT32_MAX && L.p[pi].damaged) {
+            if (n + 4 > VG_MAX_PATH) { sr_seterr(err, errlen, "vfs4a: an entry's path is too long or too deep"); goto done; }
+            memcpy(buf + n, x.kind == IX_VFI ? ".qlz" : ".lz4", 4);
+            n += 4;
+            size = L.p[pi].cs;
+        }
+        if (sr_list_add(l, buf, (size_t)n, at, size, err, errlen) != VG_OK) goto done;
     }
     rc = sr_list_emit(l, fn, user, err, errlen);
 done:
@@ -610,14 +724,15 @@ done:
     return rc;
 }
 
-static int vfs_list(const vg_reader *c, const vg_reader *sides, vg_member_fn fn, void *user, char *err, size_t errlen) { return vfs_list_v(c, 0, sides, fn, user, err, errlen); }
-static int vfs3_list(const vg_reader *c, const vg_reader *sides, vg_member_fn fn, void *user, char *err, size_t errlen) { return vfs_list_v(c, 1, sides, fn, user, err, errlen); }
+static int vfs_list(const vg_reader *c, const vg_reader *sides, vg_member_fn fn, void *user, char *err, size_t errlen) { return vfs_list_v(c, 0, 0, sides, fn, user, err, errlen); }
+static int vfs3_list(const vg_reader *c, const vg_reader *sides, vg_member_fn fn, void *user, char *err, size_t errlen) { return vfs_list_v(c, 1, 0, sides, fn, user, err, errlen); }
+static int vfs4_list(const vg_reader *c, const vg_reader *sides, vg_member_fn fn, void *user, char *err, size_t errlen) { return vfs_list_v(c, 1, 1, sides, fn, user, err, errlen); }
 
 /* ---- decode --------------------------------------------------------------------------------------------------------- */
 
-typedef struct dstat { uint64_t l117, lz4t, qlz, qlzm, keep, stored; lzm_memory mem; } dstat;
+typedef struct dstat { uint64_t l117, lz4t, qlz, qlzm, keep, stored, q14, damaged; lzm_memory mem; } dstat;
 
-static int decode_lz4(sr_build *b, const unsigned char *src, const vpiece *q, unsigned char *dec, unsigned char *ops, dstat *st,
+static int decode_lz4(sr_build *b, int nofb, const unsigned char *src, const vpiece *q, unsigned char *dec, unsigned char *ops, dstat *st,
                       char *err, size_t errlen)
 {
     /* the blocks */
@@ -653,6 +768,11 @@ static int decode_lz4(sr_build *b, const unsigned char *src, const vpiece *q, un
         int r = sr_check(b, base + k, K_L117, k == 0, src + bl[k].at, bl[k].n, dec + bl[k].c_at, bl[k].c_n, NULL, 0, err, errlen);
         if (r < 0) { free(bl); return VG_ERR; }
         all = r;
+    }
+    if (!all && nofb) {
+        free(bl);
+        sr_seterr(err, errlen, "vfs4a: the LZ4 file at %llu is not lz4 r117's (version 4 keeps no ops)", (unsigned long long)q->off);
+        return VG_ERR;
     }
     for (size_t k = 0; k < nb; ++k) {
         const struct blk *B = &bl[k];
@@ -737,8 +857,119 @@ static int decode_qlz(sr_build *b, int v2, const unsigned char *src, const vpiec
     return VG_OK;
 }
 
+/* (version 4) whether a compressed file decodes to the size its entry states: 0 (its decoded bytes in dec), 1 when it is
+ * damaged as shipped (a QuickLZ or LZ4 stream that does not decode, or decodes to another size). The same tests decode
+ * makes (decode_qlz4, decode_lz4); a QuickLZ chunk padded to 12 bytes (bytes past its stream) reads. */
+static int piece_damaged(int qlz, const unsigned char *src, const vpiece *q, unsigned char *dec, unsigned char *ops)
+{
+    char e[160];
+    uint64_t p = 0, o = 0;
+    while (p < q->cs) {
+        size_t on = 0, used = 0;
+        if (qlz) {
+            unsigned fl = src[p];
+            size_t h = (fl & 2) ? 9 : 3;
+            if (q->cs - p < h) return 1;
+            uint64_t cc = h == 9 ? rd32(src + p + 1) : src[p + 1], uu = h == 9 ? rd32(src + p + 5) : src[p + 2];
+            if (cc < h || cc > q->cs - p || uu > q->us - o) return 1;
+            if (fl & 1) {
+                if (lzt_qlz3_split(src + p + h, (size_t)(cc - h), dec, o, uu, ops, &on, &used, e, sizeof e)) return 1;
+                if (used != cc - h && !(cc == 12 && used < cc - h)) return 1;
+            } else {
+                if (cc - h != uu) return 1;
+                memcpy(dec + o, src + p + h, (size_t)uu);
+            }
+            p += cc;
+            o += uu;
+        } else {
+            if (q->cs - p < 8) return 1;
+            uint64_t bc = rd32(src + p), bu = rd32(src + p + 4), made;
+            if (bc < 9 || bc > q->cs - p || bu > q->us - o) return 1;
+            if (lzt_lz4_split(src + p + 8, (size_t)(bc - 8), dec, o, o + bu, ops, &on, &made, &used, e, sizeof e)) return 1;
+            if (made != bu || used != bc - 8) return 1;
+            p += bc;
+            o += bu;
+        }
+    }
+    return o != q->us;
+}
+
+/* (version 4) marks the damaged pieces and sets every piece's place in the content again (a damaged one: its stored bytes) */
+static int mark_damaged(vlayout *L, const vg_reader *c, int qlz, char *err, size_t errlen)
+{
+    unsigned char *src = NULL, *dec = NULL, *ops = NULL;
+    size_t srccap = 0, deccap = 0;
+    uint64_t cat = 0;
+    for (size_t i = 0; i < L->np; ++i) {
+        vpiece *q = &L->p[i];
+        q->damaged = 0;
+        if (q->cs != q->us) {
+            if (q->cs > srccap) {
+                free(src); free(ops);
+                srccap = (size_t)q->cs;
+                src = malloc(srccap);
+                ops = malloc(srccap + 16);
+                if (!src || !ops) { free(src); free(ops); free(dec); sr_seterr(err, errlen, "vfs4a: out of memory"); return VG_ERR; }
+            }
+            if (q->us > deccap) {
+                free(dec);
+                deccap = (size_t)q->us;
+                dec = malloc(deccap ? deccap : 1);
+                if (!dec) { free(src); free(ops); sr_seterr(err, errlen, "vfs4a: out of memory"); return VG_ERR; }
+            }
+            if (sr_rd(c, q->off, src, (size_t)q->cs) != VG_OK) { free(src); free(ops); free(dec); sr_seterr(err, errlen, "vfs4a: the archive does not read"); return VG_ERR; }
+            q->damaged = piece_damaged(qlz, src, q, dec, ops);
+        }
+        q->content_at = cat;
+        cat += q->damaged ? q->cs : q->us;
+    }
+    L->content = cat;
+    free(src); free(ops); free(dec);
+    return VG_OK;
+}
+
+/* (version 4) a QuickLZ file's chunks as Q14 segments, each made again by QuickLZ 1.4 (qlz14.h), or the archive refused */
+static int decode_qlz4(sr_build *b, const unsigned char *src, const vpiece *q, unsigned char *dec, unsigned char *ops, dstat *st,
+                       char *err, size_t errlen)
+{
+    uint64_t p = 0, o = 0, k = 0;
+    uint32_t counter = 0;
+    int after = 0;
+    while (p < q->cs) {
+        unsigned fl = src[p];
+        size_t h = (fl & 2) ? 9 : 3;
+        uint64_t cc = h == 9 ? rd32(src + p + 1) : src[p + 1], uu = h == 9 ? rd32(src + p + 5) : src[p + 2];
+        int stored = !(fl & 1);
+        size_t pad = 0;
+        if (!stored && cc == 12) {
+            /* (a chunk QuickLZ padded to 12 bytes: the bytes past its stream) */
+            size_t on = 0, used = 0;
+            if (lzt_qlz3_split(src + p + h, (size_t)(cc - h), dec, o, uu, ops, &on, &used, err, errlen)) return VG_ERR;
+            pad = (size_t)(cc - h - used);
+        }
+        if (uu == 0 || uu >= (1u << 31)) { sr_seterr(err, errlen, "vfs4a: a QuickLZ chunk of the file at %llu decodes to no bytes or too many", (unsigned long long)q->off); return VG_ERR; }
+        uint32_t arg = (k == 0 ? QA_FIRST : 0) | (stored ? QA_STORED : 0) | counter << 2 | (after ? QA_AFTER : 0);
+        int r = sr_check(b, sr_build_count(b), K_Q14, arg, src + p, cc, dec + o, uu, src + p + cc - pad, pad, err, errlen);
+        if (r < 0) return VG_ERR;
+        if (!r) {
+            sr_seterr(err, errlen, "vfs4a: chunk %llu of the QuickLZ file at %llu is not QuickLZ 1.4 level 3's (version 4 keeps no ops)",
+                      (unsigned long long)k, (unsigned long long)q->off);
+            return VG_ERR;
+        }
+        if (sr_put(b, K_Q14, arg, cc, dec + o, uu, src + p + cc - pad, pad, err, errlen) != VG_OK) return VG_ERR;
+        st->q14++;
+        counter = (uint64_t)counter + uu - 1 >= QLZ14_BUF ? 0 : counter + (uint32_t)uu;
+        after = stored;
+        p += cc;
+        o += uu;
+        k++;
+    }
+    return VG_OK;
+}
+
 static int vfs_decode_v(const vg_reader *c, int v2, int inl, const vg_reader *sides, vg_writer *content, vg_writer *record, char *err, size_t errlen)
 {
+    int v4 = v2 == 4;
     vindex x;
     vlayout L;
     if (vopen(&x, c, &sides[0], inl, err, errlen) != VG_OK) return VG_ERR;
@@ -752,7 +983,7 @@ static int vfs_decode_v(const vg_reader *c, int v2, int inl, const vg_reader *si
     dstat st;
     memset(&st, 0, sizeof st);
     st.mem.trust = 1;   /* each body is checked as its segment (sr_check) */
-    sr_build *b = sr_build_new(v2 ? &SP2 : &SP, content, record, &head, 1, err, errlen);
+    sr_build *b = sr_build_new(v4 ? &SP4 : v2 ? &SP2 : &SP, content, record, &head, 1, err, errlen);
     if (!b) { lfree(&L); return VG_ERR; }
     uint64_t pos = 0;
     for (size_t i = 0; i < L.np; ++i) {
@@ -776,14 +1007,22 @@ static int vfs_decode_v(const vg_reader *c, int v2, int inl, const vg_reader *si
                 if (!dec) { deccap = 0; sr_seterr(err, errlen, "vfs4a: out of memory"); goto done; }
             }
             if (sr_rd(c, q->off, src, (size_t)q->cs) != VG_OK) { sr_seterr(err, errlen, "vfs4a: the archive does not read"); goto done; }
-            int r = qlz ? decode_qlz(b, v2, src, q, dec, ops, &st, err, errlen) : decode_lz4(b, src, q, dec, ops, &st, err, errlen);
+            int r;
+            if (v4 && piece_damaged(qlz, src, q, dec, ops)) {
+                r = sr_stored(b, c, q->off, q->cs, err, errlen);   /* damaged as shipped: its bytes as they are */
+                st.damaged++;
+            } else if (v4) r = qlz ? decode_qlz4(b, src, q, dec, ops, &st, err, errlen) : decode_lz4(b, 1, src, q, dec, ops, &st, err, errlen);
+            else r = qlz ? decode_qlz(b, v2, src, q, dec, ops, &st, err, errlen) : decode_lz4(b, 0, src, q, dec, ops, &st, err, errlen);
             if (r != VG_OK) goto done;
         }
         pos = q->off + q->cs;
     }
     if (sr_raw(b, c, pos, c->size - pos, err, errlen) != VG_OK) goto done;
     rc = sr_finish(b, c->size, err, errlen);
-    if (rc == VG_OK && v2)
+    if (rc == VG_OK && v4)
+        sr_seterr(err, errlen, "vfs4a: %llu stored, %llu lz4 r117 blocks, %llu QuickLZ 1.4 chunks, %llu damaged kept as shipped",
+                  (unsigned long long)st.stored, (unsigned long long)st.l117, (unsigned long long)st.q14, (unsigned long long)st.damaged);
+    else if (rc == VG_OK && v2)
         sr_seterr(err, errlen, "vfs4a: %llu stored, %llu lz4 r117 blocks, %llu LZ4 blocks by ops, %llu QuickLZ chunks by the model, %llu by ops, %llu kept",
                   (unsigned long long)st.stored, (unsigned long long)st.l117, (unsigned long long)st.lz4t, (unsigned long long)st.qlzm,
                   (unsigned long long)st.qlz, (unsigned long long)st.keep);
@@ -812,6 +1051,19 @@ static int vfs_recognise(const vg_reader *c)
 static int vfs_decode(const vg_reader *c, const vg_reader *sides, vg_writer *content, vg_writer *record, char *err, size_t errlen) { return vfs_decode_v(c, 0, 0, sides, content, record, err, errlen); }
 static int vfs2_decode(const vg_reader *c, const vg_reader *sides, vg_writer *content, vg_writer *record, char *err, size_t errlen) { return vfs_decode_v(c, 1, 0, sides, content, record, err, errlen); }
 static int vfs3_decode(const vg_reader *c, const vg_reader *sides, vg_writer *content, vg_writer *record, char *err, size_t errlen) { return vfs_decode_v(c, 1, 1, sides, content, record, err, errlen); }
+static int vfs4_decode(const vg_reader *c, const vg_reader *sides, vg_writer *content, vg_writer *record, char *err, size_t errlen) { return vfs_decode_v(c, 4, 1, sides, content, record, err, errlen); }
+static uint64_t vfs4_encoded_size(const vg_reader *content, const vg_reader *record, const vg_reader *sides, char *err, size_t errlen)
+{
+    (void)sides;
+    return sr_encoded_size(&SP4, content, record, err, errlen);
+}
+static void *vfs4_encoder_open(const vg_reader *content, const vg_reader *record, const vg_reader *sides, char *err, size_t errlen)
+{
+    (void)sides;
+    sr_enc *e = sr_enc_open(&SP4, content, record, err, errlen);
+    if (e && sr_enc_kept(e)) { sr_enc_close(e); sr_seterr(err, errlen, "vfs4a: version 4 closes no fallback (the record keeps a segment)"); return NULL; }
+    return e;
+}
 static uint64_t vfs2_encoded_size(const vg_reader *content, const vg_reader *record, const vg_reader *sides, char *err, size_t errlen)
 {
     (void)sides;
@@ -841,6 +1093,7 @@ static void vfs_encoder_close(void *e) { sr_enc_close(e); }
 /* record_kept (vgplugin.h): defined at the end of this file */
 static uint64_t vfs4a_record_kept(const vg_reader *record);
 static uint64_t vfs4a2_record_kept(const vg_reader *record);
+static uint64_t vfs4a4_record_kept(const vg_reader *record);
 
 const vg_plugin vg_plugin_vfs4a = {
     VG_PLUGIN_ABI, "VFS4A", 1,
@@ -866,6 +1119,14 @@ const vg_plugin vg_plugin_vfs4a3 = {
     .record_kept = vfs4a2_record_kept
 };
 
+const vg_plugin vg_plugin_vfs4a4 = {
+    VG_PLUGIN_ABI, "VFS4A", 4,
+    "4A Games .vfs archive (Metro 2033, Metro: Last Light Redux; side 1: the folder's content.vfx or content.vfi) and Metro 2033's update packages: LZ4 blocks made again by lz4 r117, QuickLZ chunks by QuickLZ 1.4 level 3 (ours), damaged files kept as shipped; no fallback",
+    vfs_recognise, NULL, NULL, NULL, NULL, vfs_encode, vfs_encoder_close,
+    1, vfs4_list, vfs4_decode, vfs4_encoded_size, vfs4_encoder_open,
+    .record_kept = vfs4a4_record_kept
+};
+
 /* ---- record_kept (vgplugin.h): L117 is exact (lz4 r117 makes the blocks, no record bytes); LZ4T keeps a block's ops;
  * QLZ and QLZM keep the ops or the model's body after the chunk's 3- or 9-byte header (layout), a stored chunk only its
  * header ---- */
@@ -881,3 +1142,6 @@ static uint64_t vfs4a_kept_seg(const sr_seg *s, const vg_reader *record, const u
 }
 static uint64_t vfs4a_record_kept(const vg_reader *record) { return sr_record_kept(&SP, record, 1u << (K_L117 - SR_CODED), vfs4a_kept_seg); }
 static uint64_t vfs4a2_record_kept(const vg_reader *record) { return sr_record_kept(&SP2, record, 1u << (K_L117 - SR_CODED), vfs4a_kept_seg); }
+/* version 4: L117 and Q14 are exact (a Q14 segment's record bytes are a chunk's padding: layout); an SR_KEEP segment (its
+ * encoder refuses one) counts whole */
+static uint64_t vfs4a4_record_kept(const vg_reader *record) { return sr_record_kept(&SP4, record, 1u << (K_L117 - SR_CODED) | 1u << (K_Q14 - SR_CODED), NULL); }
