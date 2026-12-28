@@ -422,10 +422,16 @@ const vg_plugin vg_plugin_dunia2 = {
 
 /* ---- record_kept (vgplugin.h): LZO1X keeps a file's ops, LZO1XM the model's body; SR_KEEP keeps its bytes ---- */
 static uint64_t dunia_record_kept(const vg_reader *record) { return sr_record_kept(&SP, record, 0, NULL); }
+static uint64_t dunia3_record_kept(const vg_reader *record);
 const vg_plugin vg_plugin_dunia3 = {
     VG_PLUGIN_ABI, "DUNIA", 3,
     "Far Cry 2 big file and Far Cry Instincts' (.dat; side input 1: its .fat): stored files, LZO1X files made exactly by "
     "lzo1x_1 (LZO 1.08, clean room); no fallback",
     dunia_recognise, NULL, NULL, NULL, NULL, dunia_encode, dunia_encoder_close,
-    1, dunia3_list, decode3, dunia3_encoded_size, dunia3_encoder_open
+    1, dunia3_list, decode3, dunia3_encoded_size, dunia3_encoder_open,
+    .record_kept = dunia3_record_kept
 };
+
+/* ---- record_kept (arc-lzo8, 12-28): DUNIA/3's one coded kind, L1, is exact (no record bytes); SR_KEEP, which its
+ * encoder refuses, would count its bytes ---- */
+static uint64_t dunia3_record_kept(const vg_reader *record) { return sr_record_kept(&SP3, record, 1u << (K_L1 - SR_CODED), NULL); }

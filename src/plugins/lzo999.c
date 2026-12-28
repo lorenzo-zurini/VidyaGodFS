@@ -43,6 +43,7 @@ struct lzo999 {
      * 1's refusal of a 3-byte match of a 3-byte code after 4 literals or more */
     int y, old, v8, noopt;
     size_t force;                /* V8: a place the parse gives a literal without a decision (0: none; place + 1) */
+    size_t cont_at; uint32_t cont_L;   /* V8: the place (+ 1) a lookahead match won at, and its shortened length */
     size_t chain;
 };
 
@@ -161,7 +162,7 @@ static int reset(lzo999 *w, const unsigned char *d, size_t n)
     memset(w->prv2, 0, sizeof w->prv2);
     w->d = d; w->n = n; w->ins = 0; w->nt = 0; w->c_at = SIZE_MAX; w->work = 0;
     w->s_next = 0; for (int k = 0; k < 4; ++k) w->s_at[k] = SIZE_MAX;
-    w->force = 0;
+    w->force = 0; w->cont_at = 0;
     if (w->v8) {
         if (w->b3cap < n + 1) { free(w->b3); w->b3 = malloc((n + 1) * sizeof *w->b3); w->b3cap = w->b3 ? n + 1 : 0; if (!w->b3) return -1; }
         for (size_t k = 0; k <= n; ++k) w->b3[k] = 0xFFFF;
@@ -260,7 +261,7 @@ static uint32_t find_(lzo999 *w, size_t i, uint32_t *d2)
         if (maxl < 3 || d[q + maxl] == d[i + maxl]) {
             uint32_t L = common(d + q, d + i, lim);
             if (L > maxl) {
-                for (uint32_t kk = maxl + 1; kk <= L; ++kk) w->best[kk] = dist;
+                for (uint32_t kk = maxl + 1; kk <= L; ++kk) w->best[kk] = w->v8 && kk < L ? 0 : dist;   /* (V8: the exact length only) */
                 maxl = L;
                 if (L == lim) return maxl;
                 if (w->v8 && w->b3[q] != 0xFFFF && L > w->b3[q]) return maxl;   /* (longer than q's own longest: the search ends) */
@@ -282,7 +283,7 @@ static uint32_t find_(lzo999 *w, size_t i, uint32_t *d2)
                     uint32_t L = common(d + q, d + i, lim);
                     if (L > maxl) {
                         uint32_t dist = (uint32_t)(i - q);
-                        for (uint32_t kk = maxl + 1; kk <= L; ++kk) w->best[kk] = dist;
+                        for (uint32_t kk = maxl + 1; kk <= L; ++kk) w->best[kk] = w->v8 && kk < L ? 0 : dist;
                         maxl = L;
                         if (L == lim) break;
                         if (w->v8 && w->b3[q] != 0xFFFF && L > w->b3[q]) break;
@@ -374,44 +375,84 @@ static uint32_t find8(lzo999 *w, size_t i, int cut, uint32_t *d2)
     return L;
 }
 
-/* LZO999_V8 (lzo1x_999 level 8, the lzo1x_999_compress default): the match at a place, after a run of `run`, as the
- * encoder takes it: the longest (nearest of that length); a far one of 10 or more beyond 16,384 is one shorter when that
- * one lies within 16,384; then one of 4 to 9 beyond 2,048 is one shorter when that one lies within 2,048; a 3-byte match
- * whose code takes 3 bytes is refused after a run of 4 or more. */
-static uint32_t take8(lzo999 *w, size_t i, size_t run, int cut, uint32_t *D, uint32_t *d2, uint32_t *raw)
+/* V8's shorter-code rule (lzo1x_999's "better match", arc-lzo8 12-28): with best[] holding, per length, the distance of
+ * the search's candidate that first reached EXACTLY that length (0: none did), a match beyond 2,048 becomes
+ *   - one shorter when it is 4 to 9 bytes and that length was reached within 2,048 (a 2-byte code);
+ *   - else, beyond 16,384 and exactly 10 bytes, 8 bytes when 8 were reached within 2,048;
+ *   - else, beyond 16,384 and 10 to 34 bytes, one shorter when that length was reached within 16,384;
+ * at most one step. Found by black-box tests on liblzo2 2.10 (lzo999.h): textures_ui.db0's stream 8 at place 37,664
+ * holds 8 bytes 16 back, 9 bytes 48 back and 10 bytes 16,816 back; the oracle codes 8@16, so the 10-to-8 step comes
+ * before the one-shorter step, and lengths are exact (the 9 is not an "8 or more"). */
+static void better8(const lzo999 *w, uint32_t *L, uint32_t *D)
 {
-    uint32_t L = find8(w, i, cut, d2);
-    if (raw) *raw = L;
-    *D = L ? w->best[L] : 0;
-    if (L >= 10 && L <= 34 && *D > 16384) {
-        if (w->best[L - 1] <= 16384) { L -= 1; *D = w->best[L]; }
-        else if (L == 10 && w->best[8] <= 2048) { L = 8; *D = w->best[8]; }
-    }
-    if (L >= 4 && L <= 9 && *D > 2048 && w->best[L - 1] <= 2048) { L -= 1; *D = w->best[L]; }
-    if (L == 3 && run >= 4 && mcost(0, 3, *D, run) >= 3) L = 0;
-    return L;
+    if (*L <= 3 || *D <= 2048) return;
+    if (*L <= 9) { if (w->best[*L - 1] && w->best[*L - 1] <= 2048) { *L -= 1; *D = w->best[*L]; } return; }
+    if (*D <= 16384) return;
+    if (*L == 10 && w->best[8] && w->best[8] <= 2048) { *L = 8; *D = w->best[8]; return; }
+    if (*L <= 34 && w->best[*L - 1] && w->best[*L - 1] <= 16384) { *L -= 1; *D = w->best[*L]; }
 }
 
+/* the bytes of a match's code after a literal run of `run` (lzo1x_999's own measure: 0 when no code can hold it) */
+static long clen8(uint32_t L, uint32_t D, size_t run)
+{
+    if (L < 2) return 0;
+    if (L == 2) return D <= 1024 && run > 0 && run < 4 ? 2 : 0;
+    if (L <= 8 && D <= 2048) return 2;
+    if (L == 3 && D <= 3072 && run >= 4) return 2;
+    if (D > WIN) return 0;
+    uint32_t base = D <= 16384 ? 33 : 9;
+    if (L <= base) return 3;
+    return 4 + (long)((L - base - 1) / 255);
+}
+
+/* the match a search found at i (raw: 2 for a 2-byte match within 1,024, 0 for none), its distance */
+static uint32_t found8(lzo999 *w, size_t i, int cut, uint32_t *D)
+{
+    uint32_t d2, L = find8(w, i, cut, &d2);
+    if (L) { *D = w->best[L]; return L; }
+    *D = d2;
+    return d2 ? 2 : 0;
+}
+
+/* LZO999_V8 (lzo1x_999 level 8, the lzo1x_999_compress default): the decision at a place after a run of `run`.
+ *   - a literal when there is no match, a 2-byte match after a run of 0 or 4 or more (or beyond 1,024, or before the
+ *     first match), at the very first place, or a 3-byte match beyond 3,072 after a run of 4 or more (raw lengths);
+ *   - the match shortened by better8;
+ *   - lookahead (none for a match of 128 or more): one place, and a second when the match's code takes 3 bytes or more.
+ *     A later match is considered when it is longer, or as long and nearer (its raw length against the shortened
+ *     current one); it is shortened by better8 and must have a code; it wins when its length reaches the current one's
+ *     plus the GAIN: the places ahead, plus 2 when the run crosses from 3 to 4 or more, or 1 when it crosses from 18 to
+ *     19 or more, plus twice the extra code bytes (never below 0). (arc-lzo8 12-28: the run crossing 18 costs one, not
+ *     two: textures_ui.db0's stream 38 at place 487,055, an 11-byte match after 18 literals loses to 13 bytes one on.)
+ *     The place then gets a literal, or, two places on, the current match cut to 2 bytes when that has a code; when the
+ *     place two on wins, the next place is not decided again (w->force). A search made while the match being decided
+ *     is 32 or more walks a quarter of the chain; that length is the match's raw one, or after a win the winner's
+ *     shortened one (w->cont). */
 static act predict8(lzo999 *w, size_t i, size_t run, int first)
 {
     act a = { 0, 0 };
-    uint32_t d2, D, raw, L = take8(w, i, run, 0, &D, &d2, &raw);
-    const int cut = raw >= 32;
-    if (L) { a.L = L; a.D = D; }
-    else if (run >= 1 && run <= 3 && d2 && !first) { a.L = 2; a.D = d2; }
-    else return a;
-    const long l1 = mcost(0, a.L, a.D, run);
-    /* lookahead: one place, and a second when the match's code takes 3 bytes or more; the later match wins when the
-     * bytes it covers beyond this one are at least twice the code bytes it costs beyond this one */
-    for (uint32_t k = 1; k <= 2 && (long)k < l1 && raw < 128; ++k) {
-        if (i + k >= w->n) break;
-        uint32_t e, Dk, Lk = take8(w, i + k, run + k, cut, &Dk, &e, NULL);
-        if (!Lk) continue;
-        long costB = litcost(run, k) + mcost(0, Lk, Dk, run + k), ext = (long)k + (long)Lk - (long)a.L;
-        if (ext <= 0 || ext < 2 * (costB - l1)) continue;
-        /* the later match wins: the place gets a literal, or (two places on) this match cut to 2 bytes when its code is
-         * no dearer than the two literals */
-        if (k == 2 && run >= 1 && run <= 3 && a.D <= 1024 && !first && 2 <= litcost(run, 2)) { a.L = 2; return a; }
+    uint32_t D, raw = found8(w, i, 0, &D), L = raw;
+    const uint32_t ref = w->cont_at == i + 1 ? w->cont_L : raw;   /* (the length that cuts the lookahead's chain) */
+    w->cont_at = 0;
+    if (!L || (L == 2 && (D > 1024 || run == 0 || run >= 4 || first)) || (first && run == 0)) return a;
+    if (L == 3 && D > 3072 && run >= 4) return a;
+    better8(w, &L, &D);
+    a.L = L; a.D = D;
+    if (ref >= 128) return a;
+    const long l1 = clen8(L, D, run);
+    const uint32_t max_ahead = l1 - 1 < 2 ? (uint32_t)(l1 - 1) : 2;
+    for (uint32_t k = 1; k <= max_ahead && w->n - (i + k - 1) > L; ++k) {
+        uint32_t Dk, Lk = found8(w, i + k, ref >= 32, &Dk);
+        if (Lk < L || (Lk == L && Dk >= D)) continue;
+        better8(w, &Lk, &Dk);
+        const long l2 = clen8(Lk, Dk, run + k);
+        if (!l2) continue;
+        long gain = (long)k + (run <= 3 ? (run + k <= 3 ? 0 : 2) : run <= 18 ? (run + k <= 18 ? 0 : 1) : 0) + 2 * (l2 - l1);
+        if (gain < 0) gain = 0;
+        if ((long)Lk < (long)L + gain) continue;
+        /* the later match wins */
+        w->cont_at = i + k + 1; w->cont_L = Lk;
+        if (k == 2 && !first && clen8(2, D, run) == 2) { a.L = 2; return a; }
         a.L = 0; a.D = 0;
         if (k == 2) w->force = i + 2;   /* (two places on: both literals, no decision at the next place) */
         return a;

@@ -631,10 +631,18 @@ const vg_plugin vg_plugin_xrdb2 = {
 static uint64_t xrdb_record_kept(const vg_reader *record) { return sr_record_kept(&SP, record, 0, NULL); }
 static uint64_t xrdb2_record_kept(const vg_reader *record) { return sr_record_kept(&SP2, record, 0, NULL); }
 /* ---- arc-lzoexact (12-28): exact encoders only, no fallback ---- */
+static uint64_t xrdb3_record_kept(const vg_reader *record);
 const vg_plugin vg_plugin_xrdb3 = {
     VG_PLUGIN_ABI, "XRDB", 3,
     "X-Ray engine archive (S.T.A.L.K.E.R. .db): its LZO1X files made exactly as lzo1x_999 level 8 + optimize makes them (lzo999 V8, clean room) "
     "or by version 2's predictor with no correction; no fallback; record XRDB/3",
     xrdb_recognise, xrdb_list, xrdb3_decode, xrdb3_encoded_size, xrdb3_encoder_open, xrdb_encode, xrdb_encoder_close,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = xrdb3_record_kept
 };
+
+/* ---- record_kept (arc-lzo8, 12-28): XRDB/3's coded kinds (L8, L9Z, L8N) are all exact, no record bytes ---- */
+static uint64_t xrdb3_record_kept(const vg_reader *record)
+{
+    return sr_record_kept(&SP3, record, 1u << (K3_L8 - SR_CODED) | 1u << (K3_L9Z - SR_CODED) | 1u << (K3_L8N - SR_CODED), NULL);
+}

@@ -31,6 +31,23 @@ static void k8_make(int kind, size_t n, unsigned char *d)
         size_t L1 = kind == 10 ? 128 : 127;
         memcpy(d + 4000 - 3500, d + 4000, L1); d[4000 - 3500 + L1] = (unsigned char)(d[4000 + L1] ^ 0x5a);
         memcpy(d + 4001 - 2500, d + 4001, 138); d[4001 - 2500 + 138] = (unsigned char)(d[4001 + 138] ^ 0xa5);
+    } else if (kind == 13) {
+        /* arc-lzo8: random bytes; at 26,000 a 10-byte match 20,000 back, an exact 9 48 back and an exact 8 16 back: lzo1x_999
+         * level 8 codes 8@16 (the 10-to-8 step first; lengths exact) */
+        for (; i < n; ++i) d[i] = (unsigned char)k8_rnd();
+        const size_t P = 26000;
+        memcpy(d + P - 20000 + 0, d + P, 10); d[P - 20000 + 10] = (unsigned char)(d[P + 10] ^ 0x33);
+        memcpy(d + P - 48, d + P, 9); d[P - 48 + 9] = (unsigned char)(d[P + 9] ^ 0x44);
+        memcpy(d + P - 16, d + P, 8); d[P - 16 + 8] = (unsigned char)(d[P + 8] ^ 0x55);
+    } else if (kind == 14 || kind == 15) {
+        /* arc-lzo8: random bytes; a 20-byte copy, 18 literals, then at P an 11-byte match 3,000 back and one place on a
+         * match of 13 (kind 14) or 12 (kind 15) bytes 5,000 back: the run crossing 18 costs one byte of gain, so 13 wins
+         * and 12 does not */
+        for (; i < n; ++i) d[i] = (unsigned char)k8_rnd();
+        const size_t P = 9000, L2 = kind == 14 ? 13 : 12;
+        memcpy(d + P - 38, d + P - 38 - 700, 20); d[P - 18] = (unsigned char)(d[P - 18 - 700] ^ 0x11);
+        memcpy(d + P + 1, d + P + 1 - 5000, L2); d[P + 1 + L2] = (unsigned char)(d[P + 1 - 5000 + L2] ^ 0x22);
+        memcpy(d + P - 3000, d + P, 11); d[P - 3000 + 11] = (unsigned char)(d[P + 11] ^ 0x66);
     } else {
         /* kind 12: a far copy of "fe 0a fe" + 40 bytes, then 2,048 copies of the 3-gram "AA 4f 04" (which shares the bucket of
          * "fe 0a fe"), each followed by 4 random bytes, then the target "fe 0a fe" + 40 bytes: the chain is used up */
@@ -81,6 +98,10 @@ static const k8a K8[] = {
     { 11, 9000, 8786, 0x54294ff5b3d15997ull },
     { 12, 16000, 12646, 0x569c50ba03ef8611ull },
     { 12, 17000, 13646, 0xd3ed0af921c7b461ull },
+    /* arc-lzo8 (12-28): the shorter-code steps' order and exact lengths (13), the run crossing 18 (14, 15) */
+    { 13, 30000, 30122, 0x975d2b8004b2eae7ull },
+    { 14, 12000, 12023, 0x36388ea860763270ull },
+    { 15, 12000, 12026, 0xf853a7d3c35b94e7ull },
 };
 
 static unsigned char *TEXT;
@@ -261,6 +282,9 @@ int main(int argc, char **argv)
         ptest_mem cm2, rm2;
         vg_reader cr2 = ptest_reader(&cm2, c2.p, c2.n), rr2 = ptest_reader(&rm2, r2.p, r2.n);
         CHECK(P->encoder_open(&cr2, &rr2, err, sizeof err) == NULL);
+        /* record_kept (arc-lzo8): XRDB/3 keeps nothing; version 2's record does not read as one */
+        CHECK(P->record_kept && P->record_kept(&rr) == 0);
+        CHECK(P->record_kept(&rr2) == UINT64_MAX);
         free(c2.p); free(r2.p);
     }
     free(c.p); free(rec.p);
