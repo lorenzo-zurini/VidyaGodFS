@@ -1443,7 +1443,8 @@ static void case_zipcrypto4(void)
 
 /* CryEngine 2: method 6 members as Crysis Warhead's level.pak holds them (made by 2.0, flags 0, keyed by their CRC-32),
  * among stored and deflated ones; one made by PKZIP 1 (its implode) and one whose CRC-32 is not its key */
-static ptest_buf cry2_archive(unsigned char **tp)
+/* ne: 8, or 7 without wrongkey.cgf (which ZIP 4 may decrypt with the wrong key and keep RAW) */
+static ptest_buf cry2_archive(unsigned char **tp, int ne)
 {
     unsigned char *t = malloc(400000);
     for (int i = 0; i < 200000; ++i) t[i] = (unsigned char)"brush/solid10_{6d8680be}.cgf "[i % 29] ^ (unsigned char)(i / 1777);
@@ -1473,7 +1474,7 @@ static ptest_buf cry2_archive(unsigned char **tp)
                    { "wrongkey.cgf", 0, 6, 0, 20, 0, enc[3].p, enc[3].n, 3036, -1, 0, 0 } };   /* its CRC-32 not its key */
     uint32_t crcs[8] = { crc[0], crc[1], crc[2], crc_of(t + 3000, 4000), crc_of(t + 7000, 9000), crc[3], crc[0], crc[3] ^ 0x10000u };
     mk_crc = crcs;
-    ptest_buf z = mkzip(e, 8, 0, 0);
+    ptest_buf z = mkzip(e, ne, 0, 0);
     mk_crc = NULL;
     for (int k = 0; k < 4; ++k) { free(enc[k].p); free(dfl[k].p); }
     free(plain.p);
@@ -1488,7 +1489,7 @@ static void case_cry2_4(void)
     uint32_t keepv = V;
     V = 4;
     unsigned char *t;
-    ptest_buf z = cry2_archive(&t), co, re;
+    ptest_buf z = cry2_archive(&t, 8), co, re;
     char err[256] = "";
     P = Z4;
     if (round_trip("cry2", z.p, z.n, &co, &re, 300)) {
@@ -1555,6 +1556,125 @@ static void case_cry2_4(void)
     free(z.p); free(t);
     P = keep;
     V = keepv;
+}
+
+/* ZIP 5 keeps every exact path of versions 1 to 4 (the builder names only ZIP 5): on archives that ZIP 4 makes with a
+ * parameters-only record (stored members, zip64 records, data descriptors, a self-extractor's bytes before the archive,
+ * folders and links, the zlib family's streams, Savage XR's ZipCrypto key, CryEngine 2's key, members of a method no
+ * version reads kept as stored), ZIP 5 lists the very same members, makes the very same content and rebuilds the archive
+ * bit for bit */
+static void inherit_check(const char *label, const unsigned char *a, size_t n)
+{
+    const vg_plugin *Z4 = vg_plugin_find("ZIP", 4), *Z5 = vg_plugin_find("ZIP", 5), *keep = P;
+    uint32_t keepv = V;
+    char err[256] = "";
+    ptest_buf c4, r4, c5, r5;
+    P = Z4; V = 4;
+    int ok4 = do_decode(a, n, &c4, &r4, err) == VG_OK;
+    CHECK(ok4);
+    rinfo ri;
+    int exact4 = ok4 && read_rinfo(&r4, &ri) && ri.raw == 0 && ri.family == ri.ns;
+    CHECK(exact4);   /* (the archive is one ZIP 4 made exactly: every stream a family unit) */
+    if (exact4) rinfo_free(&ri);
+    listing L4, L5;
+    CHECK(do_list(a, n, &L4, err) == VG_OK);
+    P = Z5; V = 5;
+    int ok5 = round_trip(label, a, n, &c5, &r5, 100);
+    if (!ok5) fprintf(stderr, "  %s: ZIP 5 does not make it again\n", label);
+    int lok = do_list(a, n, &L5, err) == VG_OK;
+    if (!lok) fprintf(stderr, "  %s: ZIP 5 list: %s\n", label, err);
+    CHECK(lok);
+    int same = lok && L4.n == L5.n;
+    for (size_t i = 0; same && i < L4.n; ++i) {
+        const lmember *x = &L4.m[i], *y = &L5.m[i];
+        same = !strcmp(x->path, y->path) && x->kind == y->kind && x->size == y->size && x->where == y->where && x->at == y->at &&
+               x->nx == y->nx && ((!x->link && !y->link) || (x->link && y->link && !strcmp(x->link, y->link)));
+        if (!same) fprintf(stderr, "  %s: member %zu is \"%s\" under ZIP 4, \"%s\" under ZIP 5\n", label, i, x->path, y->path);
+    }
+    CHECK(same);
+    CHECK(ok5 && ok4 && c4.n == c5.n && !memcmp(c4.p, c5.p, c4.n));
+    if (ok5) {
+        CHECK(read_rinfo(&r5, &ri) && ri.nd == 0 && ri.family == ri.ns);
+        fprintf(stderr, "  ZIP 5 as ZIP 4 %-12s %8zu bytes, %zu members, %llu streams, record %zu (ZIP 4: %zu)\n", label, n, L5.n,
+                (unsigned long long)ri.ns, r5.n, r4.n);
+        rinfo_free(&ri);
+    }
+    free_listing(&L4); free_listing(&L5);
+    free(c4.p); free(r4.p); free(c5.p); free(r5.p);
+    P = keep; V = keepv;
+}
+
+static void case_inherited5(void)
+{
+    static const char *const tools[][2] = {
+        { "stored", "zip -q -0 -r -y" },
+        { "zip64", "zip -q -0 -fz -r -y" },
+        { "descriptors", "sh -c 'zip -q -0 - text.txt random.bin zeros.bin mixed.bin empty sub/dir/small.c | cat > \"$0\"'" },
+        { "python6", "python3 -I -c 'import os,sys,zipfile; z=zipfile.ZipFile(sys.argv[1],\"w\",zipfile.ZIP_DEFLATED,compresslevel=6); "
+                     "[z.write(os.path.join(d,f)) for d,_,fs in sorted(os.walk(sys.argv[2])) for f in sorted(fs)]; z.close()'" },
+        { "python1", "python3 -I -c 'import os,sys,zipfile; z=zipfile.ZipFile(sys.argv[1],\"w\",zipfile.ZIP_DEFLATED,compresslevel=1); "
+                     "[z.write(os.path.join(d,f)) for d,_,fs in sorted(os.walk(sys.argv[2])) for f in sorted(fs)]; z.close()'" } };
+    for (size_t k = 0; k < sizeof tools / sizeof *tools; ++k) {
+        char zpath[2048];
+        snprintf(zpath, sizeof zpath, "%s/inh_%s.zip", dir, tools[k][0]);
+        unlink(zpath);
+        if (sh("cd '%s/src' && %s '%s' . >/dev/null", dir, tools[k][1], zpath)) { CHECK(0); continue; }
+        ptest_buf a = readall(zpath);
+        if (a.p) inherit_check(tools[k][0], a.p, a.n);
+        /* the same with a self-extractor's bytes before it */
+        if (a.p && k == 3) {
+            ptest_buf sfx = { 0 };
+            ptest_buf_write(&sfx, a.p + 100, 1000);
+            ptest_buf_write(&sfx, a.p, a.n);
+            inherit_check("sfx", sfx.p, sfx.n);
+            free(sfx.p);
+        }
+        free(a.p);
+    }
+    /* an entry whose disk is 1 (Netscape's installers) */
+    {
+        unsigned char *t = malloc(4000);
+        for (int i = 0; i < 4000; ++i) t[i] = (unsigned char)"netscape "[i % 9];
+        zspec e[1] = { { "_setup.lib", 0, 0, 0, 0, 0, t, 4000, 4000, -1, 0, 0 } };
+        ptest_buf z = mkzip(e, 1, 0, 0);
+        const unsigned char *q = z.p + z.n - 6;
+        uint32_t cd = (uint32_t)q[0] | (uint32_t)q[1] << 8 | (uint32_t)q[2] << 16 | (uint32_t)q[3] << 24;
+        z.p[cd + 34] = 1;
+        inherit_check("disk 1", z.p, z.n);
+        free(z.p); free(t);
+    }
+    /* Savage XR's ZipCrypto over zlib's stream (flag bit 3: the check byte is the time's, here 0), and a stored member */
+    {
+        unsigned char *t = malloc(70000);
+        for (int i = 0; i < 70000; ++i) t[i] = (unsigned char)"savage newerth python "[i % 22] ^ (unsigned char)(i / 3001);
+        ptest_buf d = deflated(t, 70000);
+        uint32_t crc = crc_of(t, 70000);
+        unsigned char hdr[12];
+        for (int i = 0; i < 12; ++i) hdr[i] = (unsigned char)(i * 41 + 3);
+        vgzc_state st;
+        unsigned check = 1;
+        for (int v = 0; v < 256 && check != (crc >> 24); ++v) {
+            hdr[11] = (unsigned char)v;
+            vgzc_start(VGZC_ZIPCRYPTO, (const unsigned char *)SAVAGE_PW, sizeof SAVAGE_PW - 1, 0, hdr, &st, &check);
+        }
+        ptest_buf good = encrypt_stream(VGZC_ZIPCRYPTO, (const unsigned char *)SAVAGE_PW, sizeof SAVAGE_PW - 1, 0, hdr, d.p, d.n);
+        zspec e[2] = { { "cl_newerth.py", 0, 8, 1, 0, 0, good.p, good.n, 70000, -1, 0, 0 },
+                       { "plain.txt", 0, 0, 0, 0, 0, t, 1000, 1000, -1, 0, 0 } };
+        uint32_t crcs[2] = { crc, crc_of(t, 1000) };
+        mk_crc = crcs;
+        ptest_buf z = mkzip(e, 2, 0, 0);
+        mk_crc = NULL;
+        inherit_check("zipcrypto", z.p, z.n);
+        free(z.p); free(good.p); free(d.p); free(t);
+    }
+    /* CryEngine 2's method 6 (Crysis Warhead), with a stored and a deflated member, and two method 6 members no key opens
+     * (one made by PKZIP 1, one whose CRC-32 is not its key): those stay "<path>.vgencrypted" as stored */
+    {
+        unsigned char *t = NULL;
+        ptest_buf z = cry2_archive(&t, 7);
+        inherit_check("cryengine 2", z.p, z.n);
+        free(z.p); free(t);
+    }
 }
 
 /* ---- ZIP 5: no fallbacks ------------------------------------------------------------------------------------------- */
@@ -1825,6 +1945,8 @@ int main(int argc, char **argv)
     case_damaged5();
     fprintf(stderr, "ZIP 5: exact encoders only\n");
     case_exact5();
+    fprintf(stderr, "ZIP 5: every exact path of versions 1 to 4\n");
+    case_inherited5();
     V = 2;
     P = vg_plugin_find("ZIP", 2);
     if (!getenv("ZIP_NO_BIG") && !getenv("ZIP_ONLY_V4") && !only5) family_big();
