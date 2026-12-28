@@ -608,6 +608,7 @@ extern const vg_plugin vg_plugin_innoexe4;
 extern const vg_plugin vg_plugin_cab10;
 extern const vg_plugin vg_plugin_zip8;
 extern const vg_plugin vg_plugin_wise3;
+extern const vg_plugin vg_plugin_gzip3;
 /* (end arc-deflatezoo) */
 /* (end archives-1221) */
 const vg_plugin *const vg_plugins[] = {
@@ -770,6 +771,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_gtastrm,
     &vg_plugin_gzip,
     &vg_plugin_gzip2,
+    &vg_plugin_gzip3,   /* arc-deflatezoo */
     &vg_plugin_h3lod,
     &vg_plugin_h3lod2,
     &vg_plugin_h3lod3,
