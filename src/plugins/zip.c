@@ -104,9 +104,9 @@
  * VERSION 6 (arc-7zdeflate, 12-28) is version 5 with one more exact encoder: a deflate stream the zlib family does not
  * make is tried as 7-Zip's Deflate (deflate.h's vgu_decode_exact_7z: d7zx.h, made again exactly from its content and
  * four parameters, unit kind 5), at 7-Zip's levels as today's 7-Zip sets them and as 7-Zip 9.20 did. It keeps every
- * exact path of version 5 (stored members, the zlib family, damaged members as "<path>.deflate", the game keys,
- * unknown-method members as stored, zip64, data descriptors, bytes before the archive) and refuses what neither encoder
- * makes, as version 5 does. Its record, layout ZIP/6, is ZIP/5's with the trailer "VGZIPRC6" and each unit a family unit
+ * exact path of version 5 (stored members, the zlib family, damaged members as "<path>.deflate", the game keys, zip64,
+ * data descriptors, bytes before the archive) and refuses what neither encoder makes, as version 5 does, and as it does
+ * a member encrypted with an unknown key or of a method ZIP does not read (USER 12-28). Its record, layout ZIP/6, is ZIP/5's with the trailer "VGZIPRC6" and each unit a family unit
  * or a 7-Zip unit (kind 5: varints, the encoder's version, its four parameters and the stream's two sizes; no
  * checkpoints). Only version 6 closes ZIP/6 records, and version 6 closes no other layout. Seeking in a 7-Zip unit: the
  * stream is made from its start, or from the nearest of up to 16 copies of the encoder's state its cursor keeps in
