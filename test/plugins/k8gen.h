@@ -7,8 +7,8 @@
 #include <string.h>
 
 static uint64_t k8_s;
-static uint64_t k8_rnd(void) { k8_s ^= k8_s << 13; k8_s ^= k8_s >> 7; k8_s ^= k8_s << 17; return k8_s; }
-static void k8_make(int kind, size_t n, unsigned char *d)
+static inline uint64_t k8_rnd(void) { k8_s ^= k8_s << 13; k8_s ^= k8_s >> 7; k8_s ^= k8_s << 17; return k8_s; }
+static inline void k8_make(int kind, size_t n, unsigned char *d)
 {
     static const char *w[] = { "[logic]\r\n", "active = ", "walker@", "sr_idle", "\r\n", "on_info = {+", "}\r\n", "1 ", "        ", "texture" };
     k8_s = 0xA5A5F00Dull + (uint64_t)kind * 131u + n;
@@ -63,7 +63,7 @@ static void k8_make(int kind, size_t n, unsigned char *d)
         memcpy(d + at, T3, 3); memcpy(d + at + 3, d + far + 3, 40);
     }
 }
-static uint64_t k8_fnv(const unsigned char *p, size_t n) { uint64_t h = 0xcbf29ce484222325ull; for (size_t i = 0; i < n; ++i) { h ^= p[i]; h *= 0x100000001b3ull; } return h; }
+static inline uint64_t k8_fnv(const unsigned char *p, size_t n) { uint64_t h = 0xcbf29ce484222325ull; for (size_t i = 0; i < n; ++i) { h ^= p[i]; h *= 0x100000001b3ull; } return h; }
 
 typedef struct { int kind; size_t n; size_t len; uint64_t fnv; } k8a;
 
