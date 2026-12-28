@@ -131,7 +131,6 @@
 
 #include <stdlib.h>
 #include <string.h>
-#include <stdio.h>
 
 #define HDR_MAX (2u << 20)
 
@@ -2043,7 +2042,8 @@ static void x29_decide(x29p *P)
         else { memcpy(P->nst, P->cur_st, P->cur_stn); P->nstn = P->cur_stn; }
         return;
     }
-    if (k->pe - P->sx >= X29_PSEG || k->ce - P->sa >= X29_CSEG) {
+    if (k->pe <= P->sx) return;   /* (the segment starts past this block: the next one decides) */
+    if (k->pe - P->sx >= X29_PSEG || (k->ce > P->sa && k->ce - P->sa >= X29_CSEG)) {
         P->cut = 1; P->cx = k->pe;
         P->ca = k->ce + X29_LOOK < P->f->unp ? k->ce + X29_LOOK : P->f->unp;
         memcpy(P->nst, P->cur_st, P->cur_stn); P->nstn = P->cur_stn;
@@ -2069,7 +2069,6 @@ static int x29_emit(x29p *P)
         /* the data piece it lies in, and the RAW pieces before it */
         size_t k = 0;
         while (k < P->npo && P->sx >= P->poff[k + 1]) ++k;
-        if (getenv("X29DBG")) fprintf(stderr, "emit sx %llu cx %llu sa %llu ca %llu cbn %zu k %zu npo %zu poff[k+1] %llu\n", (unsigned long long)P->sx, (unsigned long long)P->cx, (unsigned long long)P->sa, (unsigned long long)P->ca, P->cbn, k, P->npo, (unsigned long long)(k < P->npo ? P->poff[k + 1] : 0));
         if (k >= P->npo || P->cx > P->poff[k + 1]) { sr_seterr(P->err, P->errlen, "rar: a K_X29 segment runs over a piece"); return -1; }
         if (x29_upto(P, P->pidx[k])) return -1;
         const rpiece *pc = &P->a->p[P->pidx[k]];
@@ -2182,12 +2181,18 @@ static int x29_file(sr_build *b, const vg_reader *c, const rarc *a, size_t i0, s
     }
     if (!(P.e = r29x_new(profile, P.dict, f->unp))) { sr_seterr(err, errlen, "rar: out of memory"); goto done; }
     r29x_stop_at_blocks(P.e, 1);
-    P.cur_ps = 0; P.cur_cs = 0; P.cur_stn = 0;   /* the first block: no restart point needed (X 0) */
+    P.cur_ps = 0; P.cur_cs = 0;
+    P.cur_stn = r29x_state(P.e, P.cur_st);   /* the first block's restart point: the stream's start */
+    if (!P.cur_stn) { sr_seterr(err, errlen, "rar: the exact encoder gives no restart point"); goto done; }
     if (!*d && !(*d = r3_new(4u << 20, 0, 0))) { sr_seterr(err, errlen, "rar: out of memory"); goto done; }
     {
         r3_input in = { &P, x29p_read };
         r3_sink sink = { &P, x29p_out, NULL };
-        if (r3_file(*d, &in, f->data, f->unp, 0, NULL, 0, &sink, err, errlen) != 0) { if (!P.failed && !err[0]) sr_seterr(err, errlen, "rar: the file does not decode"); goto done; }
+        char e2[256] = "";
+        if (r3_file(*d, &in, f->data, f->unp, 0, NULL, 0, &sink, e2, sizeof e2) != 0) {
+            if (!P.failed) sr_seterr(err, errlen, "%s", e2[0] ? e2 : "rar: the file does not decode");
+            goto done;
+        }
     }
     if (f->hascrc && P.crc != f->crc) { sr_seterr(err, errlen, "rar: a decoded file's CRC-32 does not hold (%08x, its header %08x)", P.crc, f->crc); goto done; }
     /* the planning encoder's last block and end */
