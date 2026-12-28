@@ -18,6 +18,8 @@
  */
 #include "psimple.h"
 #include "d7zx.h"
+#include "dgofl.h"
+#include "dizip.h"
 
 #include <time.h>
 #include <zlib.h>
@@ -109,7 +111,7 @@ static void stored_member(ptest_buf *b, const unsigned char *d, size_t n)
 
 /* ---- reading the record (its index, as gzip.c writes it), for the counts the tests and reports want --------------- */
 
-typedef struct rstat { uint64_t members, family, tokens, x7, open, hdr_raw, tr_raw, tail_n, tail_mode; } rstat;
+typedef struct rstat { uint64_t members, family, tokens, x7, open, hdr_raw, tr_raw, tail_n, tail_mode, go, iz; } rstat;
 
 static int rv(const unsigned char *p, size_t n, size_t *i, uint64_t *v)
 {
@@ -121,7 +123,7 @@ static int rv(const unsigned char *p, size_t n, size_t *i, uint64_t *v)
 static int record_stats(const ptest_buf *r, rstat *st)
 {
     memset(st, 0, sizeof *st);
-    if (r->n < 40 || (memcmp(r->p + r->n - 40, "VGGZIPR1", 8) != 0 && memcmp(r->p + r->n - 40, "VGGZIPR2", 8) != 0)) return -1;
+    if (r->n < 40 || (memcmp(r->p + r->n - 40, "VGGZIPR1", 8) != 0 && memcmp(r->p + r->n - 40, "VGGZIPR2", 8) != 0 && memcmp(r->p + r->n - 40, "VGGZIPR3", 8) != 0)) return -1;
     const unsigned char *t = r->p + r->n - 40;
     uint64_t ia = 0, in = 0;
     for (int k = 0; k < 8; ++k) { ia |= (uint64_t)t[24 + k] << (8 * k); in |= (uint64_t)t[32 + k] << (8 * k); }
@@ -135,7 +137,8 @@ static int record_stats(const ptest_buf *r, rstat *st)
         if (rv(x, n, &i, &hm) || rv(x, n, &i, &hn) || rv(x, n, &i, &used) || rv(x, n, &i, &usize) || rv(x, n, &i, &tr) ||
             rv(x, n, &i, &op) || rv(x, n, &i, &un) || rv(x, n, &i, &ncp)) return -1;
         if (hm) { rat += hn; ++st->hdr_raw; }
-        if (r->p[rat] == 2) ++st->family; else if (r->p[rat] == 5) ++st->x7; else { ++st->tokens; if (getenv("GZ_DEBUG")) fprintf(stderr, "  member %llu: unit kind %u, %llu bytes, decoded %llu, stream %llu\n", (unsigned long long)m, r->p[rat], (unsigned long long)un, (unsigned long long)usize, (unsigned long long)used); }
+        if (getenv("GZ_KINDS")) fprintf(stderr, "  member %llu kind %u\n", (unsigned long long)m, r->p[rat]);
+        if (r->p[rat] == 2) ++st->family; else if (r->p[rat] == 5) ++st->x7; else if (r->p[rat] == 6) ++st->go; else if (r->p[rat] == 7) ++st->iz; else { ++st->tokens; if (getenv("GZ_DEBUG")) fprintf(stderr, "  member %llu: unit kind %u, %llu bytes, decoded %llu, stream %llu\n", (unsigned long long)m, r->p[rat], (unsigned long long)un, (unsigned long long)usize, (unsigned long long)used); }
         rat += un;
         if (tr == 1) { rat += 8; ++st->tr_raw; }
         st->open += op;
@@ -408,7 +411,9 @@ static void case_7zip2(void)
     CHECK(ps_round_trip(P, "7-Zip members", b.p, b.n, &c, &r, 80));
     CHECK(content_is(&c, want.p, want.n));
     rstat st;
-    CHECK(record_stats(&r, &st) == 0 && st.members == 6 && st.x7 == 4 && st.family == 2 && st.tokens == 0 && st.open == 1);
+    /* (version 3 tries Go (a stream ending as Go's do) and Paradox's Info-ZIP setting before 7-Zip's: a stream both make, such as an empty one, is not 7-Zip's unit there) */
+    CHECK(record_stats(&r, &st) == 0 && st.members == 6 && st.x7 + st.iz + st.go + st.family == 6 && st.x7 >= 2 && st.family >= 2 && st.tokens == 0 && st.open == 1);
+    if (P->version < 3) CHECK(st.x7 == 4 && st.family == 2);
     CHECK(r.n < 400);   /* parameters and sizes: no tokens */
     {
         ptest_mem km;
@@ -436,7 +441,7 @@ static void case_7zip2(void)
     vg_reader cr = ptest_reader(&cm, c.p, c.n), rr = ptest_reader(&rm, r.p, r.n), rr1 = ptest_reader(&rm, r1.p, r1.n);
     CHECK(P1->encoder_open(&cr, &rr, err, sizeof err) == NULL && P1->encoded_size(&cr, &rr, err, sizeof err) == UINT64_MAX);
     rr1 = ptest_reader(&rm, r1.p, r1.n);
-    CHECK(P->encoder_open(&cr, &rr1, err, sizeof err) == NULL && strstr(err, "GZIP 2"));
+    CHECK(P->encoder_open(&cr, &rr1, err, sizeof err) == NULL && strstr(err, P->version == 3 ? "GZIP 3" : "GZIP 2"));
     /* a version 2 record whose first 7-Zip unit is relabelled as tokens (kind 1): refused at open */
     {
         uint64_t ia = 0;
@@ -445,7 +450,7 @@ static void case_7zip2(void)
         CHECK(r.p[hn] == 5);
         r.p[hn] = 1;
         rr = ptest_reader(&rm, r.p, r.n);
-        CHECK(P->encoder_open(&cr, &rr, err, sizeof err) == NULL && strstr(err, "family and 7-Zip"));
+        CHECK(P->encoder_open(&cr, &rr, err, sizeof err) == NULL && (strstr(err, "family and 7-Zip") || P->version == 3));
         r.p[hn] = 5;
         (void)ia;
     }
@@ -474,6 +479,75 @@ static void case_refused2(void)
     CHECK(ps_decode(P, b.p, b.n, &c, &r, err) == VG_ERR);
     free(c.p); free(r.p);
     free(b.p); free(d);
+}
+
+/* ---- version 3: Go's and Info-ZIP's (GNU gzip's) deflate ---------------------------------------------------------- */
+
+static void member_iz(ptest_buf *b, const unsigned char *d, size_t n, dizip_params p)
+{
+    header(b, 8, "gnu.tar", NULL, 0);
+    mpull m = { d, n, 0 };
+    dizip *e = dizip_new(&p, n, NULL, mpull_fn, &m);
+    for (;;) { const uint8_t *q; size_t k; if (!e || dizip_more(e, &q, &k) <= 0) break; b_put(b, q, k); }
+    dizip_free(e);
+    trailer(b, d, n);
+}
+static void member_go(ptest_buf *b, const unsigned char *d, size_t n, int level)
+{
+    header(b, 8, "go.tar", NULL, 0);
+    mpull m = { d, n, 0 };
+    dgofl *e = dgofl_new(level, n, mpull_fn, &m);
+    for (;;) { const uint8_t *q; size_t k; if (!e || dgofl_more(e, &q, &k) <= 0) break; b_put(b, q, k); }
+    dgofl_free(e);
+    trailer(b, d, n);
+}
+
+static void case_v3(const vg_plugin *P2)
+{
+    size_t n = 200000;
+    unsigned char *d = malloc(n);
+    static const char *const W[] = { "gnu ", "gzip ", "info ", "zip ", "lazy ", "match\n", "go ", "flate ", "tar, ", "deflate. " };
+    for (size_t i = 0; i < n;) { const char *w = W[ps_rnd() % 10]; while (*w && i < n) d[i++] = (unsigned char)*w++; }
+    ptest_buf b = { 0 }, c, r, want = { 0 };
+    dizip_params gnu6 = { 6, 15, 15, 0, 0, 0, 0 }, gnu9 = { 9, 15, 15, 0, 0, 0, 0 }, pdx = { 5, 14, 14, 1, 0, 0, 0 };
+    member_iz(&b, d, n, gnu6); b_put(&want, d, n);                   /* gzip -6 */
+    member_iz(&b, d + 3000, 70000, gnu9); b_put(&want, d + 3000, 70000);
+    member_iz(&b, d + 9000, 90000, pdx); b_put(&want, d + 9000, 90000);
+    dizip_params wise = { 3, 15, 15, 1, 0, 0, 1 };   /* (lazy at level 3: no zlib setting makes it) */
+    member_iz(&b, d + 20000, 80000, wise); b_put(&want, d + 20000, 80000);
+    member_go(&b, d, 120000, 6); b_put(&want, d, 120000);
+    member(&b, d, 40000, 6); b_put(&want, d, 40000);
+    CHECK(ps_round_trip(P, "GNU gzip, Info-ZIP and Go members", b.p, b.n, &c, &r, 80));
+    CHECK(content_is(&c, want.p, want.n));
+    rstat st;
+    /* (the zlib family's zlib 1.0 engines also make Info-ZIP's default streams: those stay family units) */
+    CHECK(record_stats(&r, &st) == 0 && st.members == 6 && st.go == 1 && st.family + st.iz == 5 && st.iz >= 1 && st.tokens == 0);
+    CHECK(r.n < 300);
+    ptest_mem km;
+    vg_reader kr = ptest_reader(&km, r.p, r.n);
+    CHECK(P->record_kept && P->record_kept(&kr) == 0);
+    fprintf(stderr, "  record %zu bytes for %zu (%llu Info-ZIP, %llu Go, %llu family units)\n", r.n, b.n, (unsigned long long)st.iz,
+            (unsigned long long)st.go, (unsigned long long)st.family);
+    /* version 2 refuses the file; neither version opens the other's record */
+    char err[512] = "";
+    ptest_buf c2, r2;
+    CHECK(ps_decode(P2, b.p, b.n, &c2, &r2, err) == VG_ERR);
+    free(c2.p); free(r2.p);
+    ptest_mem cm, rm;
+    vg_reader cr = ptest_reader(&cm, c.p, c.n), rr = ptest_reader(&rm, r.p, r.n);
+    CHECK(P2->encoder_open(&cr, &rr, err, sizeof err) == NULL && P2->encoded_size(&cr, &rr, err, sizeof err) == UINT64_MAX);
+    /* an Info-ZIP unit relabelled as tokens: refused at open */
+    {
+        size_t hn = 10 + strlen("gnu.tar") + 1;
+        unsigned char k0 = r.p[hn];
+        CHECK(k0 == 7 || k0 == 2);
+        r.p[hn] = 1;
+        rr = ptest_reader(&rm, r.p, r.n);
+        CHECK(P->encoder_open(&cr, &rr, err, sizeof err) == NULL);
+        r.p[hn] = k0;
+    }
+    ps_hostile_record(P, &c, &r, b.n, r.n, 200);
+    free(c.p); free(r.p); free(want.p); free(b.p); free(d);
 }
 
 static double now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (double)t.tv_sec + t.tv_nsec / 1e9; }
@@ -563,5 +637,19 @@ v2:
     case_7zip2();
     fprintf(stderr, "version 2: a stream neither encoder makes\n");
     case_refused2();
+    /* version 3: version 2's exact cases again, then its own */
+    P = vg_plugin_find("GZIP", 3);
+    CHECK(P != NULL);
+    if (!P) return PTEST_DONE();
+    fprintf(stderr, "version 3: one member, header fields, members, open members, refused\n");
+    case_one();
+    case_header_fields();
+    case_members();
+    case_open();
+    case_refused();
+    fprintf(stderr, "version 3: 7-Zip's members\n");
+    case_7zip2();
+    fprintf(stderr, "version 3: GNU gzip's, Info-ZIP's and Go's members\n");
+    case_v3(P2);
     return PTEST_DONE();
 }
