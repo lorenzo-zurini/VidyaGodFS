@@ -19,7 +19,7 @@
 #include <time.h>
 #include <zlib.h>
 
-static const vg_plugin *P, *PD, *P2, *PD2;   /* versions 1 and 2 */
+static const vg_plugin *P, *PD, *P2, *PD2, *P3, *PD3;   /* versions 1, 2 and 3 */
 
 /* ---- making frames ------------------------------------------------------------------------------------------------ */
 
@@ -252,8 +252,8 @@ typedef struct ulist { uint64_t n; unsigned kind[64], ver[64], flags[64], lv[64]
 static int units_of(const ptest_buf *r, ulist *u)
 {
     memset(u, 0, sizeof *u);
-    if (r->n < 40 || (memcmp(r->p + r->n - 40, "VGZSREC1", 8) != 0 && memcmp(r->p + r->n - 40, "VGZSREC2", 8) != 0)) return -1;
-    u->layout = r->p[r->n - 33] == '2' ? 2 : 1;
+    if (r->n < 40 || memcmp(r->p + r->n - 40, "VGZSREC", 7) != 0 || r->p[r->n - 33] < '1' || r->p[r->n - 33] > '3') return -1;
+    u->layout = r->p[r->n - 33] - '0';   /* (layout 3: ver is the release, 10507 and so on) */
     const unsigned char *t = r->p + r->n - 40;
     uint64_t ia = 0, in = 0, hd, v, nu;
     for (int k = 0; k < 8; ++k) { ia |= (uint64_t)t[24 + k] << (8 * k); in |= (uint64_t)t[32 + k] << (8 * k); }
@@ -273,6 +273,54 @@ static int units_of(const ptest_buf *r, ulist *u)
         u->kind[k] = (unsigned)kind; u->ver[k] = (unsigned)ver; u->flags[k] = (unsigned)flags; u->lv[k] = (unsigned)lv;
     }
     return 0;
+}
+
+/* ---- version 3 against version 2 ------------------------------------------------------------------------------------ */
+
+static const unsigned REL_OF_V2[4] = { 10405, 10307, 10507, 10502 };   /* layout 2's libzstd numbers as layout 3 names them */
+
+/* Version 3 on a file version 2 (Q2) decodes: when version 2 makes it, version 3 makes it again exactly by the same paths
+ * unit for unit (the release layout 2's number names; 1.5.7's and 1.5.2's paths without ONCE are CALL in layout 3), its
+ * record of layout 3 and keeping nothing; when version 2 refuses it, version 3 refuses it as a plugin gap or makes it
+ * exactly by a path of its own. 1: version 3 made it. */
+static int v3_same(const vg_plugin *Q2, const char *label, const unsigned char *a, size_t n, const unsigned char *dict, size_t nd)
+{
+    const vg_plugin *Q3 = Q2 == PD2 ? PD3 : P3;
+    ptest_buf c2, r2, c3, r3;
+    char err[256] = "", l3[200];
+    snprintf(l3, sizeof l3, "%s (version 3)", label);
+    int ok2 = z_decode(Q2, a, n, dict, nd, &c2, &r2, err) == VG_OK, made3 = 0;
+    ulist u2, u3;
+    if (ok2) {
+        made3 = z_round_trip(Q3, l3, a, n, dict, nd, &c3, &r3, 10);
+        CHECK(made3 && content_is(&c3, c2.p, c2.n));
+        int same = made3 && units_of(&r2, &u2) == 0 && units_of(&r3, &u3) == 0 && u3.layout == 3 && u3.n == u2.n;
+        for (uint64_t k = 0; same && k < u2.n; ++k) {
+            unsigned f2 = u2.flags[k] | (u2.ver[k] >= 2 && !(u2.flags[k] & 1) ? 32u : 0u);
+            same = u3.kind[k] == 1 && u2.ver[k] < 4 && u3.ver[k] == REL_OF_V2[u2.ver[k]] && u3.flags[k] == f2 && u3.lv[k] == u2.lv[k];
+        }
+        CHECK(same);
+        if (!same) fprintf(stderr, "  %s: version 3 made it by other paths than version 2\n", label);
+        if (made3) {
+            ptest_mem rm;
+            vg_reader rr = ptest_reader(&rm, r3.p, r3.n);
+            CHECK(Q3->record_kept && Q3->record_kept(&rr) == 0);
+            free(c3.p); free(r3.p);
+        }
+    } else {
+        int rc = z_decode(Q3, a, n, dict, nd, &c3, &r3, err);
+        if (rc == VG_OK) {
+            free(c3.p); free(r3.p);
+            made3 = z_round_trip(Q3, l3, a, n, dict, nd, &c3, &r3, 10);
+            CHECK(made3 && units_of(&r3, &u3) == 0 && u3.layout == 3);
+            free(c3.p); free(r3.p);
+        } else {
+            CHECK(strstr(err, "plugin gap") != NULL);
+            free(c3.p); free(r3.p);
+        }
+    }
+    free(c2.p); free(r2.p);
+    return made3;
 }
 
 /* Version 2 (Q2) on a file version 1 (Q1) decodes: when version 1 makes every frame by an exact path, version 2 makes
@@ -306,6 +354,7 @@ static int v2_same(const vg_plugin *Q1, const char *label, const unsigned char *
         free(c2.p); free(r2.p);
     }
     free(c1.p); free(r1.p);
+    v3_same(Q1 == PD ? PD2 : P2, label, a, n, dict, nd);
     return accepted;
 }
 
@@ -889,14 +938,304 @@ static void case_goo(void)
     free(c.p); free(r.p); free(all.p); free(want.p);
 }
 
+/* ---- ZSTD 3: every level of 1.5.7, 1.5.5, 1.5.2, 1.4.8 and 1.4.5 ------------------------------------------------- */
+
+typedef struct trel {
+    unsigned release;
+    void *(*open)(const vgzs_cfg *, const void *, size_t);
+    int (*step)(void *, const void *, size_t, size_t *, void *, size_t, size_t *, int);
+    void (*close)(void *);
+    size_t (*once)(const vgzs_cfg *, const void *, size_t, const void *, size_t, void *, size_t);
+} trel;
+static const trel TREL[] = {
+    { 10507, zs157_enc_open, zs157_enc_step, zs157_enc_close, zs157_enc_once },
+    { 10505, zs155_enc_open, zs155_enc_step, zs155_enc_close, zs155_enc_once },
+    { 10502, zs152_enc_open, zs152_enc_step, zs152_enc_close, zs152_enc_once },
+    { 10408, zs148_enc_open, zs148_enc_step, zs148_enc_close, zs148_enc_once },
+    { 10405, zs145_enc_open, zs145_enc_step, zs145_enc_close, zs145_enc_once },
+};
+static const trel *trel_of(unsigned release) { for (size_t i = 0; i < sizeof TREL / sizeof TREL[0]; ++i) if (TREL[i].release == release) return &TREL[i]; return NULL; }
+
+/* a frame by our adapted encoder of a release: mode S (streamed in 128 KiB pieces, the size pledged, the end after them),
+ * E (the same, the end with the last piece: the zstd command line), U (streamed, the size not pledged), C (ZSTD_compress2),
+ * N (ZSTD_compress2 without the content size in the header), O (one pass: ZSTD_compressCCtx). 0: refused. */
+static size_t rel_frame(ptest_buf *b, unsigned release, int level, char mode, int checksum, const unsigned char *d, size_t n)
+{
+    const trel *t = trel_of(release);
+    if (!t) return 0;
+    vgzs_cfg c = { level, mode == 'O' ? VGZS_LOAD : VGZS_ATTACH, checksum, 0, mode != 'U' && mode != 'N', n };
+    size_t cap = ZSTD_compressBound(n) + 1024, m = 0;
+    unsigned char *o = malloc(cap);
+    if (mode == 'C' || mode == 'N' || mode == 'O') m = t->once(&c, NULL, 0, d, n, o, cap);
+    else {
+        void *z = t->open(&c, NULL, 0);
+        size_t p = 0, used, made;
+        int r = 0;
+        while (z && p < n) {
+            size_t k = n - p < (128u << 10) ? n - p : (128u << 10), off = 0;
+            int last = mode == 'E' && p + k == n;
+            do { r = t->step(z, d + p + off, k - off, &used, o + m, cap - m, &made, last); off += used; m += made; } while (r == 0 && (last || off < k));
+            if (r < 0) break;
+            p += k;
+        }
+        if (z && mode != 'E' && r >= 0) do { r = t->step(z, NULL, 0, &used, o + m, cap - m, &made, 1); m += made; } while (r == 0);
+        if (z) t->close(z);
+        if (!z || r != 1) m = 0;
+    }
+    if (m) b_put(b, o, m);
+    free(o);
+    return m;
+}
+
+static void case_v3(void)
+{
+    CHECK(P3 != NULL && PD3 != NULL && P3->decode && P3->encoder_open && P3->nsides == 0 && PD3->nsides == 1 && PD3->decode_sides);
+    if (!P3 || !PD3) return;
+    /* KNOWN ANSWERS: the frames each release's own libzstd (built from its release tarball: 1.5.7, 1.5.5, 1.5.2, 1.4.8 and
+     * 1.4.5, whose levels other than 19 arc-zstdlevels added) makes of these contents, their
+     * size, CRC-32 and descriptor; our adapted encoder of that release must make the same bytes, and ZSTD 3 must make each
+     * again from its content by that path. Modes as rel_frame's. Level 3 of each release (the command line's default),
+     * the census's paths (1.5.7 level 7 ZSTD_compress2 without the size: OpenRCT2; 1.5.7 level 3 in one call: Blender;
+     * 1.5.2 and 1.4.8 level 19 streamed with a checksum, 1.5.5 level 19 by ZSTD_compress2: systemd's test files) and one
+     * level of each strategy family. ONLY: no other release of the four makes these bytes (checked with the four real
+     * libraries), so ZSTD 3 must name this release; the others may be made by an earlier candidate's release. The last
+     * two are made by the command line's way of ending alone (a content of whole blocks over a window it outgrows:
+     * ZSTD_compress2 and the end after the last piece both make other bytes). */
+    static const struct { unsigned release; int level; char mode; int ck; char gen; size_t n; uint64_t seed; size_t frame; uint32_t crc; unsigned fhd; int only; } K[] = {
+        { 10507, 3, 'C', 0, 'r', 400000, 11, 98862, 0xddd69e5eu, 0xa0, 1 },
+        { 10507, 7, 'N', 0, 't', 600000, 12, 431569, 0xb6fb4561u, 0x00, 0 },
+        { 10507, 1, 'S', 1, 'r', 300000, 13, 76379, 0x505376dcu, 0xa4, 0 },
+        { 10507, 12, 'O', 0, 't', 200000, 14, 144087, 0x5eb2c738u, 0xa0, 0 },
+        { 10507, 16, 'S', 1, 'r', 300000, 15, 71607, 0x44430687u, 0xa4, 1 },
+        { 10505, 3, 'E', 1, 'r', 262144, 21, 66616, 0xb8eec2c2u, 0xa4, 0 },
+        { 10505, 19, 'C', 1, 'r', 700000, 22, 162519, 0x555651dcu, 0xa4, 1 },
+        { 10505, 5, 'O', 0, 't', 250000, 23, 180652, 0x2aaa7dc7u, 0xa0, 0 },
+        { 10505, 9, 'U', 0, 't', 300000, 24, 215597, 0x62adfe3au, 0x00, 0 },
+        { 10505, 2, 'S', 1, 'r', 100000, 25, 26829, 0xa31b4061u, 0xa4, 0 },
+        { 10505, 16, 'S', 1, 'r', 300000, 15, 71606, 0x3bcddc5eu, 0xa4, 1 },
+        { 10502, 19, 'E', 1, 't', 524288, 31, 343996, 0x6ced7330u, 0xa4, 1 },
+        { 10502, 3, 'S', 1, 'r', 300000, 32, 74809, 0x18c3a74eu, 0xa4, 0 },
+        { 10502, 13, 'C', 1, 't', 400000, 33, 288981, 0x0f9fec29u, 0xa4, 0 },
+        { 10502, 1, 'O', 0, 'r', 150000, 34, 38276, 0xe0d3dad5u, 0xa0, 0 },
+        { 10502, 16, 'S', 1, 'r', 300000, 15, 71427, 0x1da34228u, 0xa4, 1 },
+        { 10502, 7, 'N', 0, 't', 600000, 12, 431559, 0x7c45e801u, 0x00, 1 },
+        { 10408, 19, 'S', 1, 'r', 200000, 41, 47717, 0x7a3b3c85u, 0xa4, 1 },
+        { 10408, 3, 'S', 1, 't', 300000, 42, 216320, 0x0e7256acu, 0xa4, 1 },
+        { 10408, 6, 'O', 0, 'r', 250000, 43, 61114, 0x37caba84u, 0xa0, 1 },
+        { 10408, 17, 'C', 1, 't', 300000, 44, 209386, 0xe03078d7u, 0xa4, 1 },
+        { 10408, 4, 'E', 1, 'r', 393216, 45, 98532, 0x344d99bbu, 0xa4, 1 },
+        { 10405, 3, 'S', 1, 't', 300000, 51, 216218, 0x0bb924ceu, 0xa4, 1 },
+        { 10405, 1, 'O', 0, 'r', 200000, 52, 50765, 0x85493a36u, 0xa0, 1 },
+        { 10405, 9, 'C', 1, 't', 300000, 53, 215753, 0x18c0b4d8u, 0xa4, 1 },
+        { 10505, 6, 'E', 1, 'r', 3145728, 27, 765732, 0x12e5e1b9u, 0x84, 0 },
+        { 10502, 6, 'E', 1, 'r', 3145728, 27, 765668, 0xcd71844cu, 0x84, 1 },
+    };
+    ptest_buf all = { 0 }, want = { 0 };
+    size_t nk = sizeof K / sizeof K[0];
+    for (size_t k = 0; k < nk; ++k) {
+        unsigned char *d = K[k].gen == 't' ? texels(K[k].n, K[k].seed) : records(K[k].n, K[k].seed);
+        ptest_buf b = { 0 };
+        size_t m = rel_frame(&b, K[k].release, K[k].level, K[k].mode, K[k].ck, d, K[k].n);
+        int same = m == K[k].frame && (uint32_t)crc32(0, b.p, (uInt)m) == K[k].crc && b.p[4] == K[k].fhd;
+        CHECK(same);
+        if (!same) fprintf(stderr, "  %u level %d %c: %zu bytes, CRC %08x (want %zu, %08x)\n", K[k].release, K[k].level, K[k].mode, m,
+                           m ? (unsigned)crc32(0, b.p, (uInt)m) : 0u, K[k].frame, (unsigned)K[k].crc);
+        /* alone through ZSTD 3: made again at that level, the record the index alone (another release or path may make the
+         * same bytes, and is tried first: 1.5.7 before 1.5.5, the streamed paths before the one-call ones) */
+        char label[96];
+        snprintf(label, sizeof label, "%u level %d %c", K[k].release, K[k].level, K[k].mode);
+        ptest_buf c, r;
+        if (m && z_round_trip(P3, label, b.p, b.n, NULL, 0, &c, &r, 6)) {
+            ulist u;
+            unsigned f = (K[k].ck ? 2u : 0u) | (K[k].mode != 'U' && K[k].mode != 'N' ? 8u : 0u);
+            int path = units_of(&r, &u) == 0 && u.layout == 3 && u.n == 1 && u.kind[0] == 1 && trel_of(u.ver[0]) &&
+                       u.lv[0] == (unsigned)(2 * K[k].level) && (u.flags[0] & (2u | 8u | 16u)) == f && (!K[k].only || u.ver[0] == K[k].release);
+            /* the path it names makes these bytes: our encoder of that release by that path */
+            if (path) {
+                ptest_buf b2 = { 0 };
+                char m2 = (u.flags[0] & 1) ? 'O' : (u.flags[0] & 32) ? (K[k].mode == 'N' ? 'N' : 'C') : (u.flags[0] & 64) ? 'E' : (u.flags[0] & 8) ? 'S' : 'U';
+                path = rel_frame(&b2, u.ver[0], K[k].level, m2, K[k].ck, d, K[k].n) == m && memcmp(b2.p, b.p, m) == 0;
+                free(b2.p);
+            }
+            CHECK(path && content_is(&c, d, K[k].n) && r.n < 80);
+            if (!path) fprintf(stderr, "  %s: made by %u level %u flags %u, record %zu bytes\n", label, u.ver[0], u.lv[0] / 2, u.flags[0], r.n);
+            ptest_mem rm;
+            vg_reader rr = ptest_reader(&rm, r.p, r.n);
+            CHECK(P3->record_kept(&rr) == 0);
+            free(c.p); free(r.p);
+        }
+        /* version 2 has none of these paths: a plugin gap */
+        {
+            char err[256] = "";
+            CHECK(z_decode(P2, b.p, b.n, NULL, 0, &c, &r, err) == VG_ERR && strstr(err, "plugin gap"));
+            free(c.p); free(r.p);
+        }
+        b_put(&all, b.p, b.n);
+        b_put(&want, d, K[k].n);
+        free(b.p);
+        free(d);
+    }
+    /* all of them as one file: every frame made, the record the index alone; damaged records refused or harmless. Then
+     * with a skippable frame among them (its bytes layout, in the record). */
+    {
+        ptest_buf c, r;
+        int whole = z_round_trip(P3, "the known answers' frames", all.p, all.n, NULL, 0, &c, &r, 40);
+        CHECK(whole);
+        if (!whole) { free(all.p); free(want.p); return; }
+        CHECK(content_is(&c, want.p, want.n));
+        ulist u;
+        CHECK(units_of(&r, &u) == 0 && u.layout == 3 && u.n == nk);
+        CHECK(r.n < 60 + 20 * nk);
+        hostile_record(P3, &c, &r, all.p, all.n, NULL, 0, 60);
+        {
+            static const unsigned char skip[12] = { 0x5A, 0x2A, 0x4D, 0x18, 4, 0, 0, 0, 'V', 'G', 'F', 'S' };
+            ptest_buf ws = { 0 }, c2, r2;
+            size_t half = 0;
+            for (size_t k = 0; k < 5; ++k) half += K[k].frame;
+            b_put(&ws, all.p, half);
+            b_put(&ws, skip, sizeof skip);
+            b_put(&ws, all.p + half, all.n - half);
+            CHECK(z_round_trip(P3, "with a skippable frame", ws.p, ws.n, NULL, 0, &c2, &r2, 20) && content_is(&c2, want.p, want.n));
+            CHECK(r2.n == r.n + sizeof skip + 1 || r2.n == r.n + sizeof skip);   /* (its bytes, and the gap's varint) */
+            free(ws.p); free(c2.p); free(r2.p);
+        }
+        /* the layouts kept apart: ZSTD 2 and ZSTD 1 cannot close a layout-3 record; ZSTD 3 cannot close theirs */
+        ptest_mem cm, rm, dm;
+        vg_reader rs[3];
+        char err[256];
+        CHECK(z_open(P2, &c, &r, NULL, 0, &cm, &rm, &dm, rs, err) == NULL);
+        CHECK(z_open(P, &c, &r, NULL, 0, &cm, &rm, &dm, rs, err) == NULL);
+        CHECK(P2->record_kept(&rs[1]) == UINT64_MAX && P3->record_kept(&rs[1]) == 0);
+        free(c.p); free(r.p);
+    }
+    /* NOT COVERED, REFUSED: levels 22 and 21 (where their parameters for the content are no level's of 1 to 19: levels 20
+     * to 22 over a small content often come to level 19's and make its bytes, which version 3 then makes as level 19), a
+     * negative level, and the system's libzstd with hash and chain tables no
+     * level has; alone and after a good frame. Each is a plugin gap, never a model or a kept frame. */
+    {
+        unsigned char *d = texels(600000, 61), *e = records(300000, 62);
+        ptest_buf bad[4] = { { 0 } };
+        CHECK(rel_frame(&bad[0], 10507, 22, 'S', 1, d, 600000) > 0);
+        CHECK(rel_frame(&bad[1], 10505, 21, 'C', 0, d, 600000) > 0);
+        CHECK(rel_frame(&bad[2], 10507, -5, 'S', 1, e, 300000) > 0);
+        odd_frame(&bad[3], 3, e, 300000, NULL, 0);
+        for (int k = 0; k < 4; ++k) {
+            ptest_buf c, r, two = { 0 };
+            char err[256] = "";
+            int rc = z_decode(P3, bad[k].p, bad[k].n, NULL, 0, &c, &r, err);
+            CHECK(rc == VG_ERR && strstr(err, "plugin gap"));
+            if (rc != VG_ERR) fprintf(stderr, "  frame %d of a level not covered was not refused\n", k);
+            free(c.p); free(r.p);
+            CHECK(rel_frame(&two, 10502, 3, 'S', 1, e, 100000) > 0);   /* a good frame first */
+            b_put(&two, bad[k].p, bad[k].n);
+            rc = z_decode(P3, two.p, two.n, NULL, 0, &c, &r, err);
+            CHECK(rc == VG_ERR && strstr(err, "frame 1") && strstr(err, "plugin gap"));
+            free(c.p); free(r.p); free(two.p); free(bad[k].p);
+        }
+        free(d); free(e);
+    }
+    /* RECORDS OF LAYOUT 3 THAT NAME WHAT VERSION 3 DOES NOT MAKE are refused at open: a level over 19 or under 1, a level
+     * of 1.3.7 other than 19, CALL for 1.3.7 (its adapted encoder has no ZSTD_compress2), ONCE and CALL together, a
+     * release it does not have */
+    {
+        unsigned char *d = records(100000, 71);
+        ptest_buf b = { 0 }, c, r;
+        rel_frame(&b, 10505, 3, 'S', 1, d, 100000);
+        char err[256] = "";
+        CHECK(z_decode(P3, b.p, b.n, NULL, 0, &c, &r, err) == VG_OK);
+        /* the index: has_dict 0, units 1, gap 0, n, usize, kind 1, release (3 bytes), flags, level, CRC... */
+        const unsigned char *t = r.p + r.n - 40;
+        uint64_t ia = 0;
+        for (int k = 0; k < 8; ++k) ia |= (uint64_t)t[24 + k] << (8 * k);
+        size_t i = (size_t)ia;
+        uint64_t v;
+        for (int k = 0; k < 6; ++k) CHECK(rv(r.p, r.n, &i, &v) == 0);   /* has_dict, units, gap, n, usize, kind */
+        size_t at_rel = i;
+        CHECK(rv(r.p, r.n, &i, &v) == 0 && v == 10505);
+        size_t at_flags = i;
+        CHECK(rv(r.p, r.n, &i, &v) == 0 && v == (2u | 8u));
+        size_t at_level = i;
+        CHECK(rv(r.p, r.n, &i, &v) == 0 && v == 6 && i == at_level + 1 && at_flags + 1 == at_level && at_rel + 2 == at_flags);
+        static const struct { size_t off; unsigned char v; const char *what; } X[] = {
+            { 2, 40, "level 20" }, { 2, 0, "level 0" }, { 2, 3, "level -2" }, { 1, 2 | 8 | 1 | 32, "ONCE and CALL" },
+            { 1, 2 | 8 | 1 | 64, "ONCE and ENDLAST" }, { 1, 2 | 8 | 16, "the dictionary, in a record without one" },
+        };
+        for (size_t k = 0; k < sizeof X / sizeof X[0]; ++k) {
+            ptest_buf x = { 0 };
+            b_put(&x, r.p, r.n);
+            x.p[X[k].off == 2 ? at_level : at_flags] = X[k].v;
+            ptest_mem cm, rm, dm;
+            vg_reader rs[3];
+            void *e = z_open(P3, &c, &x, NULL, 0, &cm, &rm, &dm, rs, err);
+            CHECK(e == NULL);
+            if (e) { fprintf(stderr, "  a layout-3 record naming %s opened\n", X[k].what); P3->encoder_close(e); }
+            CHECK(P3->record_kept(&rs[1]) == UINT64_MAX);
+            free(x.p);
+        }
+        /* 1.3.7 at level 3 (it keeps level 19 alone), and 1.3.7 by CALL: the release field rewritten (10307: 0xc3 0x50) */
+        {
+            ptest_buf x = { 0 };
+            b_put(&x, r.p, r.n);
+            x.p[at_rel] = 0xc3; x.p[at_rel + 1] = 0x50;
+            ptest_mem cm, rm, dm;
+            vg_reader rs[3];
+            CHECK(z_open(P3, &c, &x, NULL, 0, &cm, &rm, &dm, rs, err) == NULL);
+            x.p[at_level] = 38;   /* level 19 */
+            x.p[at_flags] = 2 | 8 | 32;
+            CHECK(z_open(P3, &c, &x, NULL, 0, &cm, &rm, &dm, rs, err) == NULL);
+            x.p[at_rel] = 0x99; x.p[at_rel + 1] = 0x52;   /* 10521: no such release */
+            x.p[at_flags] = 2 | 8;
+            CHECK(z_open(P3, &c, &x, NULL, 0, &cm, &rm, &dm, rs, err) == NULL);
+            free(x.p);
+        }
+        free(c.p); free(r.p); free(b.p); free(d);
+    }
+    /* DICTIONARIES: ZSTDDICT 3 makes 1.5.5's level 3 with the dictionary attached (streamed) and 1.4.8's level 6 with it
+     * loaded (one pass) again; ZSTDDICT 2 refuses both */
+    {
+        unsigned char *dict = records(20000, 81), *d = records(200000, 82);
+        ptest_buf f = { 0 };
+        vgzs_cfg c1 = { 3, VGZS_ATTACH, 1, 1, 1, 200000 }, c2 = { 6, VGZS_LOAD, 0, 1, 1, 200000 };
+        size_t cap = ZSTD_compressBound(200000) + 1024, m;
+        unsigned char *o = malloc(cap);
+        void *z = zs155_enc_open(&c1, dict, 20000);
+        size_t used, made, p = 0, mm = 0;
+        int r = 0;
+        while (z && p < 200000) { r = zs155_enc_step(z, d + p, 200000 - p, &used, o + mm, cap - mm, &made, 0); p += used; mm += made; if (r < 0) break; }
+        do { r = zs155_enc_step(z, NULL, 0, &used, o + mm, cap - mm, &made, 1); mm += made; } while (r == 0);
+        zs155_enc_close(z);
+        CHECK(r == 1);
+        b_put(&f, o, mm);
+        m = zs148_enc_once(&c2, dict, 20000, d, 200000, o, cap);
+        CHECK(m > 0);
+        b_put(&f, o, m);
+        ptest_buf c, rr;
+        CHECK(z_round_trip(PD3, "dictionary frames", f.p, f.n, dict, 20000, &c, &rr, 20));
+        ulist u;
+        int dpath = units_of(&rr, &u) == 0 && u.n == 2 && u.kind[0] == 1 && u.kind[1] == 1 && u.lv[0] == 6 && (u.flags[0] & 16) &&
+                    u.lv[1] == 12 && (u.flags[1] & 16);
+        CHECK(dpath);
+        if (!dpath) fprintf(stderr, "  dictionary frames made by %u level %u flags %u, %u level %u flags %u\n", u.ver[0], u.lv[0] / 2, u.flags[0],
+                            u.ver[1], u.lv[1] / 2, u.flags[1]);
+        free(c.p); free(rr.p);
+        char err[256] = "";
+        CHECK(z_decode(PD2, f.p, f.n, dict, 20000, &c, &rr, err) == VG_ERR && strstr(err, "plugin gap"));
+        free(c.p); free(rr.p);
+        free(o); free(f.p); free(d); free(dict);
+    }
+    free(all.p); free(want.p);
+}
+
 int main(int argc, char **argv)
 {
     P = vg_plugin_find("ZSTD", 1);
     PD = vg_plugin_find("ZSTDDICT", 1);
     P2 = vg_plugin_find("ZSTD", 2);
     PD2 = vg_plugin_find("ZSTDDICT", 2);
-    CHECK(P != NULL && PD != NULL && P2 != NULL && PD2 != NULL);
-    if (!P || !PD || !P2 || !PD2) return PTEST_DONE();
+    P3 = vg_plugin_find("ZSTD", 3);
+    PD3 = vg_plugin_find("ZSTDDICT", 3);
+    CHECK(P != NULL && PD != NULL && P2 != NULL && PD2 != NULL && P3 != NULL && PD3 != NULL);
+    if (!P || !PD || !P2 || !PD2 || !P3 || !PD3) return PTEST_DONE();
     CHECK(PD2->nsides == 1 && PD2->decode_sides && PD2->encoder_open_sides && !PD2->decode && P2->nsides == 0 && P2->decode);
     CHECK(P->nsides == 0 && P->decode && P->encoder_open);
     CHECK(PD->nsides == 1 && PD->decode_sides && PD->encoder_open_sides && PD->list_sides && !PD->decode);
@@ -933,5 +1272,7 @@ int main(int argc, char **argv)
     case_refused();
     fprintf(stderr, "ZSTD 2: 1.5.2's level 9\n");
     case_goo();
+    fprintf(stderr, "ZSTD 3: every level of 1.5.7, 1.5.5, 1.5.2, 1.4.8 and 1.4.5\n");
+    case_v3();
     return PTEST_DONE();
 }
