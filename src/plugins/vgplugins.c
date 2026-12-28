@@ -593,6 +593,11 @@ extern const vg_plugin vg_plugin_dunia3;
 extern const vg_plugin vg_plugin_jadebin2;
 extern const vg_plugin vg_plugin_xrdb3;
 /* (end arc-lzoexact) */
+/* arc-cutshort */
+extern const vg_plugin vg_plugin_cab9;
+extern const vg_plugin vg_plugin_rar8;
+extern const vg_plugin vg_plugin_zip7;
+/* (end arc-cutshort) */
 /* (end archives-1221) */
 const vg_plugin *const vg_plugins[] = {
     &vg_plugin_acbao,
@@ -650,6 +655,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_cab6,
     &vg_plugin_cab7,
     &vg_plugin_cab8,
+    &vg_plugin_cab9,   /* arc-cutshort */
     &vg_plugin_casc,
     &vg_plugin_casc2,
     &vg_plugin_ccd,
@@ -880,6 +886,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_rar5,
     &vg_plugin_rar6,
     &vg_plugin_rar7,
+    &vg_plugin_rar8,   /* arc-cutshort */
     &vg_plugin_rarc,
     &vg_plugin_razip,
     &vg_plugin_rbf,
@@ -1035,6 +1042,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_zip4,
     &vg_plugin_zip5,
     &vg_plugin_zip6,
+    &vg_plugin_zip7,   /* arc-cutshort */
     &vg_plugin_ziploc,
     &vg_plugin_zipseq,
     &vg_plugin_zlibwrap,

@@ -95,6 +95,26 @@
  * K_AES. Refused: an encrypted file split over volumes, of an older cipher (no salt, or RAR 2.0's), or larger than
  * SR_MAX_SEG; a solid file whose password differs from the file's before it.
  *
+ * VERSION 8 (arc-cutshort, 28 December): version 7's exact paths, no fallback, and a container CUT SHORT named.
+ * Lists as version 7 and decodes as version 7 where version 7's record keeps nothing (record_kept 0: stored files, the
+ * headers and service blocks as they are, recovery records computed, encrypted stored files whose size is whole cipher
+ * blocks), with the same record byte for byte (layout RAR/7, trailer "VGRAR007"). Refused instead of kept (USER 12-28, no
+ * fallbacks): a compressed file of any method (RAR 1.5 to 5: no encoder here makes WinRAR's output again, and version 7
+ * kept its parse or its packed bytes), an encrypted file's padding, an encrypted file not made again exactly. The encoder
+ * closes only RAR/7 records that keep nothing.
+ * CUT SHORT: a RAR4 or RAR5 archive (or set) whose walk, from its signature, meets a block that runs past the container's
+ * end is refused, in list and decode, with exactly "cut short: the format says N bytes, the file has M" (cutshort.h),
+ * where M is the container's size and N where that block ends:
+ *   RAR4  a block after the main header, of a known type (0x74 to 0x7B), whose HEAD_SIZE runs past the end: N is its
+ *         start plus HEAD_SIZE; or a block whose header reads whole with its CRC holding and whose data (PACK_SIZE with
+ *         HIGH_PACK_SIZE, or ADD_SIZE) runs past the end: N is its start plus its header plus its data;
+ *   RAR5  a block after the main header whose header (CRC, size, then a type 1 to 5) runs past the end: N is its start
+ *         plus the CRC's 4 bytes, the size's own varint bytes and the size; or a block whose header reads whole with its CRC holding and whose data size
+ *         runs past the end: N is its start plus its header plus its data.
+ * The first such block in the walk names N. Not cut short (as version 7): fewer than 7 bytes after the last block (no
+ * block's), a main header cut (no RAR archive: recognise, version 7's, needs the main header whole), an end block saying
+ * another volume follows that is not there, encrypted headers (version 7 refuses one that does not read whole).
+ *
  * Bounds: at most VG_MAX_MEMBERS files, a header of at most 2 MiB; every size is checked against the container's.
  */
 #include "rar20.h"
@@ -102,6 +122,7 @@
 #include "rar3ppm.h"
 #include "rar5lz.h"
 #include "rarcrypt.h"
+#include "cutshort.h"
 #include "segrec.h"
 #include "vgplugin.h"
 
@@ -155,6 +176,8 @@ typedef struct rarc {
     uint32_t vols;
     rrinfo *rr; size_t nrr, crr;
     int crypt;                 /* (version 7) encrypted files and headers are read */
+    int cut;                   /* (version 8) a header or data running past the container's end: "cut short" */
+    int nofb;                  /* (version 8) no fallback: an encrypted file's kept padding or a kept segment refused */
     int hpw;                   /* (version 7) the encrypted headers' password (RAR_PASSWORDS), or -1 */
     int fpw;                   /* (version 7) the password the last encrypted file decoded with, or -1 */
     rkey *keys; size_t nkeys, ckeys;
@@ -352,6 +375,9 @@ static int walk4(const vg_reader *c, rarc *a, uint64_t at, uint64_t *next, int *
             if (sr_rd(c, p, h, 7) != VG_OK) goto bad;
             type = h[2]; flags = rd16(h + 3); hs = rd16(h + 5);
             if (type == 0x72 && !memcmp(h, SIG4, 7)) break;   /* the next volume's marker */
+            if (hs >= 7 && hs > c->size - p && a->cut && seen_main && type >= 0x74 && type <= 0x7B) {
+                vg_cut_short(err, errlen, p + hs, c->size); goto fail;   /* (version 8) a block's header past the end */
+            }
             if (hs < 7 || hs > c->size - p) goto bad;
             if (sr_rd(c, p, h, hs) != VG_OK) goto bad;
             hl = hs;
@@ -360,7 +386,8 @@ static int walk4(const vg_reader *c, rarc *a, uint64_t at, uint64_t *next, int *
             if (!seen_main) goto bad;
             break;   /* not a block: what follows is no block's */
         }
-        if ((crc32(0, h + 2, hs - 2) & 0xffff) != rd16(h)) {
+        const int crc_ok = (crc32(0, h + 2, hs - 2) & 0xffff) == rd16(h);
+        if (!crc_ok) {
             if (type == 0x73 || type == 0x74) { sr_seterr(err, errlen, "rar: a header's CRC does not hold at %llu", (unsigned long long)p); goto fail; }
         }
         uint64_t add = 0;
@@ -372,7 +399,11 @@ static int walk4(const vg_reader *c, rarc *a, uint64_t at, uint64_t *next, int *
             if (hs < 11) goto bad;
             add = rd32(h + 7);
         }
-        if (add > c->size - p - hl) goto bad;
+        if (add > c->size - p - hl) {
+            /* (version 8) a block whose header reads whole, its CRC holding, and whose data runs past the end */
+            if (a->cut && crc_ok && (seen_main || type == 0x73)) { vg_cut_short(err, errlen, p + hl + add, c->size); goto fail; }
+            goto bad;
+        }
         if (type == 0x73) {
             seen_main = 1;
             if (flags & 0x80) {
@@ -485,7 +516,13 @@ static int walk5(const vg_reader *c, rarc *a, uint64_t at, uint64_t *next, int *
         uint64_t hsz;
         if (vint(h, first, &i, &hsz) || hsz < 2 || hsz > HDR_MAX) { if (!seen_main) goto bad; break; }
         uint64_t total = i + hsz;
-        if (total > c->size - p) goto bad;
+        if (total > c->size - p) {
+            /* (version 8) a block after the main header whose header runs past the end, its type one RAR5 has */
+            size_t j = i;
+            uint64_t ty;
+            if (a->cut && seen_main && !vint(h, first, &j, &ty) && ty >= 1 && ty <= 5) { vg_cut_short(err, errlen, p + total, c->size); goto fail; }
+            goto bad;
+        }
         if (sr_rd(c, p, h, (size_t)total) != VG_OK) goto bad;
         if (crc32(0, h + 4, (uInt)(total - 4)) != rd32(h)) {
             if (!seen_main) goto bad;
@@ -495,7 +532,12 @@ static int walk5(const vg_reader *c, rarc *a, uint64_t at, uint64_t *next, int *
         if (vint(h, total, &i, &type) || vint(h, total, &i, &hfl)) goto bad;
         if ((hfl & 1) && vint(h, total, &i, &exn)) goto bad;
         if ((hfl & 2) && vint(h, total, &i, &dn)) goto bad;
-        if (exn > total || dn > c->size - p - total) goto bad;
+        if (exn > total) goto bad;
+        if (dn > c->size - p - total) {
+            /* (version 8) a block whose header reads whole, its CRC holding, and whose data runs past the end */
+            if (a->cut && (seen_main || type == 1)) { vg_cut_short(err, errlen, p + total + dn, c->size); goto fail; }
+            goto bad;
+        }
         if (type == 1) seen_main = 1;
         if (!seen_main) goto bad;
         if (type == 4) { sr_seterr(err, errlen, "rar: the headers are encrypted"); goto fail; }
@@ -597,10 +639,11 @@ done:
 
 /* ---- the archive or set -------------------------------------------------------------------------------------------- */
 
-static int parse(const vg_reader *c, rarc *a, int crypt, char *err, size_t errlen)
+static int parse(const vg_reader *c, rarc *a, int crypt, int cut, char *err, size_t errlen)
 {
     memset(a, 0, sizeof *a);
     a->crypt = crypt;
+    a->cut = cut;
     a->hpw = a->fpw = -1;
     uint64_t at = 0;
     int kind = sig_at(c, 0);
@@ -667,7 +710,7 @@ static int check_vx(const rarc *a, int v6, char *err, size_t errlen);
 static int list_v(const vg_reader *c, int v, vg_member_fn fn, void *user, char *err, size_t errlen)
 {
     rarc a;
-    if (parse(c, &a, v == 7, err, errlen) != VG_OK) return VG_ERR;
+    if (parse(c, &a, v >= 7, v >= 8, err, errlen) != VG_OK) return VG_ERR;
     int rc = VG_ERR;
     sr_list *l = NULL;
     if ((v == 1 ? check_v1(&a, err, errlen) : check_vx(&a, v >= 6, err, errlen)) != VG_OK) goto done;
@@ -702,7 +745,7 @@ static const sr_plugin SP1 = { "rar", { 'V', 'G', 'R', 'A', 'R', '0', '0', '1' }
 static int rar_decode(const vg_reader *c, vg_writer *content, vg_writer *record, char *err, size_t errlen)
 {
     rarc a;
-    if (parse(c, &a, 0, err, errlen) != VG_OK) return VG_ERR;
+    if (parse(c, &a, 0, 0, err, errlen) != VG_OK) return VG_ERR;
     int rc = VG_ERR;
     sr_build *b = NULL;
     if (check_v1(&a, err, errlen) != VG_OK) goto done;
@@ -1737,6 +1780,11 @@ static int enc_file(sr_build *b, const vg_reader *c, rarc *a, const rfile *f, co
             }
             free(W.b);
         }
+        if (in_at < n && a->nofb) {
+            /* (version 8: no fallback) the cipher's padding would be kept as it is */
+            sr_seterr(err, errlen, "rar: a file's cipher padding (%llu bytes) would be kept: version 8 keeps no bytes", (unsigned long long)(n - in_at));
+            goto done;
+        }
         if (in_at < n) {   /* (the padding, or packed bytes after the last unit) */
             rn += sr_put_v(rec + rn, 2); rn += sr_put_v(rec + rn, n - in_at); rn += sr_put_v(rec + rn, 0);
             memcpy(rec + rn, P + in_at, (size_t)(n - in_at)); rn += (size_t)(n - in_at);
@@ -1749,6 +1797,7 @@ static int enc_file(sr_build *b, const vg_reader *c, rarc *a, const rfile *f, co
         int r = sr_check(b, sr_build_count(b), K_AES, 0, E, n, U.dec, un, rec, rn, err, errlen);
         if (r < 0) goto done;
         if (r) { if (sr_put(b, K_AES, 0, n, U.dec, un, rec, rn, err, errlen) != VG_OK) goto done; }
+        else if (a->nofb) { sr_seterr(err, errlen, "rar: a file under a known password is not made again exactly: version 8 keeps no bytes"); goto done; }
         else if (sr_keep(b, E, n, U.dec, un, err, errlen) != VG_OK) goto done;
     }
     rc = VG_OK;
@@ -1766,7 +1815,8 @@ static int decode_vn(const vg_reader *c, int v, vg_writer *content, vg_writer *r
     memset(&gw, 0, sizeof gw);
     r20 *d20 = NULL;
     rarc a;
-    if (parse(c, &a, v == 7, err, errlen) != VG_OK) return VG_ERR;
+    if (parse(c, &a, v >= 7, v >= 8, err, errlen) != VG_OK) return VG_ERR;
+    a.nofb = v >= 8;
     int rc = VG_ERR;
     sr_build *b = NULL;
     r3_dec *d = NULL;
@@ -1774,6 +1824,14 @@ static int decode_vn(const vg_reader *c, int v, vg_writer *content, vg_writer *r
     memset(&F, 0, sizeof F);
     uint64_t *cuts = NULL;
     if (check_vx(&a, v >= 6, err, errlen) != VG_OK) goto done;
+    if (a.nofb)
+        for (size_t i = 0; i < a.nf; ++i)
+            if (!stored(&a.f[i])) {
+                /* (version 8: no fallback) every compressed file's record would keep its parse or its packed bytes */
+                sr_seterr(err, errlen, "rar: a compressed file (%s, method %u): no encoder here makes RAR's compression again exactly, "
+                          "and version 8 keeps no parse or packed bytes", a.f[i].rar5 ? "RAR5" : "RAR4", a.f[i].method);
+                goto done;
+            }
     if (!(b = sr_build_new(v == 2 ? &SP2 : v == 3 ? &SP3 : v == 4 ? &SP4 : v == 5 ? &SP5 : v == 6 ? &SP6 : &SP7, content, record, NULL, 0, err, errlen))) goto done;
     sr_build_container(b, c);
     int decoded_before = 0, decoded20 = 0, ppm_ok = 0;
@@ -2099,3 +2157,31 @@ static uint64_t rar4_record_kept(const vg_reader *record) { return sr_record_kep
 static uint64_t rar5_record_kept(const vg_reader *record) { return sr_record_kept(&SP5, record, RAR_RR, NULL); }
 static uint64_t rar6_record_kept(const vg_reader *record) { return sr_record_kept(&SP6, record, RAR_RR, NULL); }
 static uint64_t rar7_record_kept(const vg_reader *record) { return sr_record_kept(&SP7, record, RAR_RR, rar_kept_seg); }
+
+/* version 8 (arc-cutshort): see VERSION 8 at the top of this file */
+static int rar_list8(const vg_reader *c, vg_member_fn fn, void *user, char *err, size_t errlen) { return list_v(c, 8, fn, user, err, errlen); }
+static int decode_v8(const vg_reader *c, vg_writer *content, vg_writer *record, char *err, size_t errlen) { return decode_vn(c, 8, content, record, err, errlen); }
+static void *rar_encoder_open8(const vg_reader *ct, const vg_reader *r, char *e, size_t el)
+{
+    const uint64_t k = rar7_record_kept(r);
+    if (k != 0 && k != UINT64_MAX) { sr_seterr(e, el, "rar: the record keeps %llu bytes (a fallback): version 8 closes no fallback", (unsigned long long)k); return NULL; }
+    return sr_enc_open(&SP7, ct, r, e, el);
+}
+
+const vg_plugin vg_plugin_rar8 = {
+    VG_PLUGIN_ABI,
+    "RAR",
+    8,
+    "RAR archive or volume set as version 7 with no fallback (stored files, recovery records and DxWnd's encrypted stored "
+    "files made again exactly; a compressed file refused), and an archive cut short (a block running past its end) "
+    "refused as \"cut short: the format says N bytes, the file has M\"",
+    rar_recognise,
+    rar_list8,
+    decode_v8,
+    rar_encoded_size7,
+    rar_encoder_open8,
+    rar_encode,
+    rar_encoder_close,
+    0, NULL, NULL, NULL, NULL   /* no side inputs: a set's volumes are the container */,
+    .record_kept = rar7_record_kept
+};

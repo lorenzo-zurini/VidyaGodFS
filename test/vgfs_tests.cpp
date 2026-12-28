@@ -19594,3 +19594,109 @@ TEST(arc_lzoexact_through_the_host) {
         }
     }
 }
+
+
+// ==========================================================================
+// arc-cutshort: RAR 8, CAB 9 and ZIP 7 through the host (src/plugins/rar.c, cab.c, zip.c; their own test:
+// test/plugins/test_cutshort.c). A RAR4 archive, a cabinet and a zip of stored files are made again bit for bit by the
+// new versions; each cut short is recognised and refused by plugins::List with the host's "<ENC>: " before the plugin's
+// one fixed message, which the builder's `unreadable` rows match by substring ("cut short: the format says ").
+// ==========================================================================
+TEST(arc_cutshort_rar8_cab9_zip7_through_the_host) {
+    auto L16 = [](std::vector<uint8_t> &V, unsigned Y) { V.push_back(uint8_t(Y)); V.push_back(uint8_t(Y >> 8)); };
+    auto L32 = [](std::vector<uint8_t> &V, uint32_t Y) { for (int I = 0; I < 4; ++I) V.push_back(uint8_t(Y >> (8 * I))); };
+    std::vector<uint8_t> D(7000);
+    for (size_t I = 0; I < D.size(); ++I) D[I] = uint8_t((I * 2654435761u) >> 13);
+    const uint32_t Crc = uint32_t(crc32(0, D.data(), uInt(D.size())));
+    // RAR4: marker, main header, one stored file, end
+    std::vector<uint8_t> Rar = { 'R', 'a', 'r', '!', 0x1A, 0x07, 0x00 };
+    auto Block = [&](unsigned Type, unsigned Flags, const std::vector<uint8_t> &H, const std::vector<uint8_t> &Data) {
+        std::vector<uint8_t> X = { 0, 0, uint8_t(Type) };
+        L16(X, Flags); L16(X, unsigned(7 + H.size()));
+        X.insert(X.end(), H.begin(), H.end());
+        const uint32_t C = uint32_t(crc32(0, X.data() + 2, uInt(X.size() - 2))) & 0xffff;
+        X[0] = uint8_t(C); X[1] = uint8_t(C >> 8);
+        Rar.insert(Rar.end(), X.begin(), X.end());
+        Rar.insert(Rar.end(), Data.begin(), Data.end());
+    };
+    Block(0x73, 0, std::vector<uint8_t>(6, 0), {});
+    const size_t FileAt = Rar.size();
+    {
+        std::vector<uint8_t> H;
+        L32(H, uint32_t(D.size())); L32(H, uint32_t(D.size())); H.push_back(2); L32(H, Crc); L32(H, 0x5A3C2E11u);
+        const std::string Name = "data\\a.bin";
+        H.push_back(29); H.push_back(0x30); L16(H, unsigned(Name.size())); L32(H, 0x20);
+        H.insert(H.end(), Name.begin(), Name.end());
+        Block(0x74, 0x8000, H, D);
+    }
+    Block(0x7B, 0, {}, {});
+    const size_t RarDataAt = FileAt + 7 + 25 + 10;
+    // a cabinet of one stored folder of one file
+    std::vector<uint8_t> Cab;
+    {
+        const std::string Name = "dir\\a.bin";
+        const size_t Hdr = 36, Ftab = 8, Files = 16 + Name.size() + 1, Dat = Hdr + Ftab + Files;
+        const size_t Blocks = (D.size() + 32767) / 32768, Total = Dat + Blocks * 8 + D.size();
+        Cab = { 'M', 'S', 'C', 'F' }; L32(Cab, 0); L32(Cab, uint32_t(Total)); L32(Cab, 0); L32(Cab, uint32_t(Hdr + Ftab)); L32(Cab, 0);
+        Cab.push_back(3); Cab.push_back(1); L16(Cab, 1); L16(Cab, 1); L16(Cab, 0); L16(Cab, 0x1234); L16(Cab, 0);
+        L32(Cab, uint32_t(Dat)); L16(Cab, unsigned(Blocks)); L16(Cab, 0);
+        L32(Cab, uint32_t(D.size())); L32(Cab, 0); L16(Cab, 0); L16(Cab, 0x5A21); L16(Cab, 0x6000); L16(Cab, 0x20);
+        Cab.insert(Cab.end(), Name.begin(), Name.end()); Cab.push_back(0);
+        for (size_t S = 0; S < D.size(); S += 32768) {
+            const size_t N = std::min<size_t>(32768, D.size() - S);
+            uint32_t Sum = 0;
+            size_t I = 0;
+            for (; I + 4 <= N; I += 4) Sum ^= uint32_t(D[S + I]) | uint32_t(D[S + I + 1]) << 8 | uint32_t(D[S + I + 2]) << 16 | uint32_t(D[S + I + 3]) << 24;
+            uint32_t U = 0;
+            for (size_t K = 0; I < N; ++I, ++K) U = U << 8 | D[S + I];
+            Sum ^= U;
+            Sum ^= uint32_t(N) | uint32_t(N) << 16;
+            L32(Cab, Sum); L16(Cab, unsigned(N)); L16(Cab, unsigned(N));
+            Cab.insert(Cab.end(), D.begin() + long(S), D.begin() + long(S + N));
+        }
+    }
+    // a zip of one stored member
+    std::vector<uint8_t> Zip;
+    const std::string ZName = "dir/a.bin";
+    L32(Zip, 0x04034b50); L16(Zip, 10); L16(Zip, 0); L16(Zip, 0); L16(Zip, 0); L16(Zip, 0); L32(Zip, Crc);
+    L32(Zip, uint32_t(D.size())); L32(Zip, uint32_t(D.size())); L16(Zip, unsigned(ZName.size())); L16(Zip, 0);
+    Zip.insert(Zip.end(), ZName.begin(), ZName.end());
+    const size_t ZipDataAt = Zip.size();
+    Zip.insert(Zip.end(), D.begin(), D.end());
+    const size_t CdAt = Zip.size();
+    L32(Zip, 0x02014b50); L16(Zip, 20); L16(Zip, 10); L16(Zip, 0); L16(Zip, 0); L16(Zip, 0); L16(Zip, 0); L32(Zip, Crc);
+    L32(Zip, uint32_t(D.size())); L32(Zip, uint32_t(D.size())); L16(Zip, unsigned(ZName.size())); L16(Zip, 0); L16(Zip, 0);
+    L16(Zip, 0); L16(Zip, 0); L32(Zip, 0); L32(Zip, 0);
+    Zip.insert(Zip.end(), ZName.begin(), ZName.end());
+    const size_t CdSize = Zip.size() - CdAt;
+    L32(Zip, 0x06054b50); L16(Zip, 0); L16(Zip, 0); L16(Zip, 1); L16(Zip, 1); L32(Zip, uint32_t(CdSize)); L32(Zip, uint32_t(CdAt)); L16(Zip, 0);
+
+    struct Case { const char *Enc; uint32_t V; const std::vector<uint8_t> *F; const char *Member; size_t Cut; uint64_t Need; };
+    const Case Cases[] = { { "RAR", 8, &Rar, "data/a.bin", RarDataAt + 100, RarDataAt + D.size() },
+                           { "CAB", 9, &Cab, "dir/a.bin", 500, Cab.size() },
+                           { "ZIP", 7, &Zip, "dir/a.bin", ZipDataAt + 100, ZipDataAt + D.size() } };
+    for (const Case &K : Cases) {
+        // whole: made again bit for bit, its record keeping nothing
+        NxCoded X = NxRound(K.Enc, K.V, *K.F);
+        const plugins::Member *M = NxFind(X.Ms, K.Member);
+        CHECK(X.Ok && M && M->size == D.size());
+        const vg_plugin *P = plugins::Find(K.Enc, K.V);
+        if (!P) continue;
+        vg_reader Rr = PcReader(X.R);
+        CHECK(P->record_kept && P->record_kept(&Rr) == 0);
+        // cut short: recognised, and refused by the host's List with the one message
+        const std::vector<uint8_t> Cut(K.F->begin(), K.F->begin() + long(K.Cut));
+        vg_reader Rd = PcReader(Cut);
+        CHECK(P->recognise(&Rd) == 1);
+        MemByteSource Src(Cut);
+        std::vector<plugins::Member> Ms;
+        std::string Err;
+        CHECK(!plugins::List(*P, Src, Ms, Err));
+        const std::string Want = std::string(K.Enc) + ": cut short: the format says " + std::to_string(K.Need) + " bytes, the file has " + std::to_string(K.Cut);
+        CHECK_EQ(Err, Want);
+        CHECK(Err.find("cut short: the format says ") != std::string::npos);   // (the builder's row, matched by substring)
+        PcW Cw, Rw; vg_writer CW{ &Cw, PcW::Put }, RW{ &Rw, PcW::Put };
+        char E[512] = "";
+        CHECK(P->decode(&Rd, &CW, &RW, E, sizeof E) == VG_ERR && Want == std::string(K.Enc) + ": " + E);
+    }
+}

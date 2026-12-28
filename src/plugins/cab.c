@@ -106,6 +106,22 @@
  * 65535 blocks; method 7 as above (one cabinet's carried folders, methods 2 and 5, are of the variant of the folder made
  * anew before them, or all of one variant). Versions 1-7 refuse a CAB/8 record; version 8 reads CAB/6 records too.
  *
+ * VERSION 9 (arc-cutshort, 28 December): version 8's exact paths, no fallback, and a cabinet CUT SHORT named.
+ * Lists as version 8 and decodes as version 8 where version 8's record keeps nothing, with the same record byte for byte
+ * (layout CAB/6 or CAB/8): stored folders; MSZIP blocks the zlib family makes again (family units); LZX folders the
+ * MAKECAB 1.00 or ITSS compressor makes again, carried on or started anew (methods 2, 5 and 7); a whole set joined.
+ * Refused instead of kept (USER 12-28, no fallbacks): an MSZIP block no setting of the zlib family makes (version 8 kept
+ * its tokens, a model's corrections or 7-Zip's emulation), an LZX folder neither compressor makes (its tokens or its
+ * payloads), a Quantum folder (its payloads), a folder continued from or into a cabinet the container does not hold (its
+ * payloads). The encoder closes only records that keep nothing.
+ * CUT SHORT: the cabinets are walked from byte 0 as version 8 joins a set (one cabinet when it names no next one, or its
+ * next is not right after it); when the LAST cabinet so found states a cbCabinet (header offset 8) that runs past the
+ * container's end, the container is cut short: N is that cabinet's start plus its cbCabinet (for one cabinet,
+ * cbCabinet itself), M the container's size. The head must pass version 8's checks: "MSCF", format 1.x, cbCabinet at
+ * least 36, coffFiles at least 36 and within cbCabinet (and, for a set, the first cabinet version 8's recognise as
+ * well). Such a container is recognised, and refused by list and decode with exactly "cut short: the format says N bytes,
+ * the file has M" (cutshort.h).
+ *
  * Refused in version 1: Quantum folders, folders continued from or into another cabinet of a set (iFolder 0xFFFD..0xFFFF
  * or a CFDATA block of no uncompressed bytes), LZX folders whose CFDATA blocks are not one LZX frame each (every
  * cabinet MAKECAB or CABARC made has one frame per block), and anything that does not encode back bit for bit.
@@ -116,6 +132,7 @@
  * byte plus a million a folder (LzxMakecabLimit). Every loop consumes input bits or produces output bytes.
  */
 #include "vgplugin.h"
+#include "cutshort.h"
 #include "deflate.h"
 #include "lzxmakecab.h"
 #include "qtm.h"
@@ -2028,6 +2045,7 @@ typedef struct dec {
     int v4;                            /* version 4: LZX folders MAKECAB does not make again tried with the ITSS compressor */
     int v5;                            /* version 5: Quantum folders decoded (their payloads kept: method 4) */
     int v8;                            /* version 8: an LZX folder the carried compressor does not make tried with a new one */
+    int nofb;                          /* version 9: no fallback (no tokens, kept payloads or MSZIP units but the family's) */
     uint64_t nfresh;                   /* (version 8) folders made by a compressor started anew (method 7) */
     int variant, made_again;           /* the chain's compressor; folders it made so far */
     buf hold;                          /* (version 3) an LZX folder's token segments until they are known to be smaller */
@@ -2306,8 +2324,14 @@ static int dec_folder(dec *D, uint32_t f)
     const cfolder *F = &D->C.f[f];
     const uint32_t resD = D->C.resD;
     dfold *I = &D->fi[f];
-    if (F->kept) return dec_kept(D, f);
-    if (F->method == 2) return dec_qtm_raw(D, f);
+    if (F->kept) {
+        if (D->nofb) return fail(D->err, D->errlen, "folder %u continues from or into a cabinet this container does not hold: its payloads would be kept, and version 9 keeps none", f);
+        return dec_kept(D, f);
+    }
+    if (F->method == 2) {
+        if (D->nofb) return fail(D->err, D->errlen, "folder %u is Quantum: no Quantum compressor is known, and version 9 keeps no payloads", f);
+        return dec_qtm_raw(D, f);
+    }
     I->method = (uint8_t)(F->method == 0 ? M_STORED : F->method == 1 ? M_MSZIP : M_LZX_TOKENS);
     I->wbits = (uint8_t)F->wbits;
     I->pay_at = I->trees_at = D->recn;
@@ -2343,7 +2367,11 @@ static int dec_folder(dec *D, uint32_t f)
             vgu_decode_result res;
             uint64_t rec0 = D->recn;
             char why[512];
-            if (vgu_decode(&a, &res, why, sizeof why) != VG_OK) { rc = fail(D->err, D->errlen, "folder %u block %llu: %s", f, (unsigned long long)k, why); break; }
+            if ((D->nofb ? vgu_decode_exact(&a, &res, why, sizeof why) : vgu_decode(&a, &res, why, sizeof why)) != VG_OK) {
+                /* (version 9: the zlib family's units only, the only exact MSZIP path version 8 has) */
+                rc = fail(D->err, D->errlen, "folder %u block %llu: %s", f, (unsigned long long)k, why);
+                break;
+            }
             if (res.produced != B->cbUncomp) { rc = fail(D->err, D->errlen, "folder %u block %llu: an MSZIP block gives other than its cbUncomp bytes", f, (unsigned long long)k); break; }
             if (res.record_end != D->recn || res.record_end - rec0 > CAB_MAX_INDEX) { rc = fail(D->err, D->errlen, "folder %u block %llu: its unit is not where it was written", f, (unsigned long long)k); break; }
             D->seglen[g] = (uint32_t)(res.record_end - rec0);
@@ -2400,6 +2428,9 @@ static int dec_folder(dec *D, uint32_t f)
         }
         chain_free(&D->ch);
     }
+    if (D->nofb)
+        return fail(D->err, D->errlen, "folder %u: an LZX folder neither MAKECAB 1.00's nor the ITSS compressor makes again (carried on or "
+                    "started anew): version 9 keeps no tokens or payloads", f);
     I->method = M_LZX_TOKENS;
     I->pay_at = D->recn;
     if (D->v3) {
@@ -2568,14 +2599,20 @@ out:
     return rc2;
 }
 
+static int cab_decode_vx(const vg_reader *container, vg_writer *content, vg_writer *record, int v3, char *err, size_t errlen, int v4, int v5, int nofb);
 static int cab_decode_v(const vg_reader *container, vg_writer *content, vg_writer *record, int v3, char *err, size_t errlen, int v4, int v5)
+{
+    return cab_decode_vx(container, content, record, v3, err, errlen, v4, v5, 0);
+}
+
+static int cab_decode_vx(const vg_reader *container, vg_writer *content, vg_writer *record, int v3, char *err, size_t errlen, int v4, int v5, int nofb)
 {
     dec *D = calloc(1, sizeof *D);
     if (!D) return fail(err, errlen, "out of memory");
     int rc = VG_ERR;
     buf ix = { 0 };
     D->r = container; D->content = content; D->record = record; D->err = err; D->errlen = errlen; D->tee = 1; D->chain_ok = 1;
-    D->v3 = v3; D->v4 = v4; D->v5 = v5; D->v8 = v5 == 4;
+    D->v3 = v3; D->v4 = v4; D->v5 = v5; D->v8 = v5 == 4; D->nofb = nofb;
     if (cab_parse_any(container, &D->C, v5, err, errlen)) goto out;   /* (v5: 1 for version 5, 2 for version 6, 4 for version 8) */
     const cab *C = &D->C;
     D->orig = malloc(CAB_MAX_CFDATA2); D->blk = malloc(CAB_MAX_CFDATA2);
@@ -2775,3 +2812,60 @@ static uint64_t cab_record_kept_x(const vg_reader *record, int allow_set)
 }
 static uint64_t cab_record_kept(const vg_reader *record) { return cab_record_kept_x(record, 0); }
 static uint64_t cab_record_kept8(const vg_reader *record) { return cab_record_kept_x(record, 1); }
+
+/* version 9 (arc-cutshort): see VERSION 9 at the top of this file */
+static int cab_cut(const vg_reader *r, uint64_t *need)
+{
+    uint8_t h[36];
+    if (r->size < 36 || rread(r, 0, h, 36) || memcmp(h, "MSCF", 4) != 0 || h[25] != 1) return 0;
+    uint64_t *st = malloc((CAB_MAX_SET + 1) * sizeof *st);
+    uint32_t n = 0;
+    if (!st) return 0;
+    int cut = 0;
+    if (cab_set_walk(r, st, &n) == VG_OK && n >= 1 && (n == 1 || cab_recognise(r))) {
+        const uint64_t s = st[n - 1];
+        if (r->size - s >= 36 && !rread(r, s, h, 36) && !memcmp(h, "MSCF", 4) && h[25] == 1) {
+            const uint64_t cb = le32(h + 8), files = le32(h + 16);
+            if (cb >= 36 && files >= 36 && files <= cb && cb > r->size - s) { *need = s + cb; cut = 1; }
+        }
+    }
+    free(st);
+    return cut;
+}
+
+static int cab_recognise9(const vg_reader *r)
+{
+    uint64_t need;
+    return cab_recognise(r) || cab_cut(r, &need);
+}
+
+static int cab_list9(const vg_reader *c, vg_member_fn fn, void *user, char *err, size_t errlen)
+{
+    uint64_t need;
+    if (cab_cut(c, &need)) { vg_cut_short(err, errlen, need, c->size); return VG_ERR; }
+    return cab_list8(c, fn, user, err, errlen);
+}
+
+static int cab_decode9(const vg_reader *container, vg_writer *content, vg_writer *record, char *err, size_t errlen)
+{
+    uint64_t need;
+    if (cab_cut(container, &need)) { vg_cut_short(err, errlen, need, container->size); return VG_ERR; }
+    return cab_decode_vx(container, content, record, 1, err, errlen, 1, 4, 1);
+}
+
+static void *cab_encoder_open9(const vg_reader *content, const vg_reader *record, char *err, size_t errlen)
+{
+    const uint64_t k = cab_record_kept8(record);
+    if (k != 0 && k != UINT64_MAX) { fail(err, errlen, "the record keeps %llu bytes (a fallback): version 9 closes no fallback", (unsigned long long)k); return NULL; }
+    return cab_encoder_open8(content, record, err, errlen);
+}
+
+const vg_plugin vg_plugin_cab9 = {
+    VG_PLUGIN_ABI, "CAB", 9,
+    "Microsoft Cabinet (MSCF): as version 8 with no fallback (stored folders, zlib-family MSZIP, LZX by the MAKECAB or "
+    "ITSS compressor made again exactly; anything else refused), and a cabinet cut short (its cbCabinet past the end) "
+    "refused as \"cut short: the format says N bytes, the file has M\"",
+    cab_recognise9, cab_list9, cab_decode9, cab_encoded_size8, cab_encoder_open9, cab_encode, enc_close,
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = cab_record_kept8
+};

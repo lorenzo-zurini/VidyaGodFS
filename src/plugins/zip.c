@@ -115,7 +115,28 @@
  * checkpoints). Only version 6 closes ZIP/6 records, and version 6 closes no other layout. Seeking in a 7-Zip unit: the
  * stream is made from its start, or from the nearest of up to 16 copies of the encoder's state its cursor keeps in
  * memory; the record holds no restart point inside a stream.
+ *
+ * VERSION 7 (arc-cutshort, 28 December): version 6, and an archive CUT SHORT named.
+ * Every path of version 6 unchanged (its recognise, listing, content, record (layout ZIP/6, trailer "VGZIPRC6") and
+ * encoder; no fallback). The only addition: a file that is a zip's beginning but whose end is missing is recognised and
+ * refused, by list and decode, with exactly "cut short: the format says N bytes, the file has M" (cutshort.h).
+ * THE RULE. A file is CUT SHORT when no end of central directory record ends it (version 6's search: none in its last
+ * 65,557 bytes whose comment ends the file; so version 6 does not recognise it), it begins with a local file header
+ * ("PK\3\4" at byte 0), and the WALK below ends past the file's end. M is the file's size, N where the walk ends.
+ * The walk reads records back to back from byte 0:
+ *   - a local file header ("PK\3\4"): 30 bytes, its name and extra field, then its data, the compressed size it states
+ *     (with 0xFFFFFFFF, the zip64 extra field's, which a local header holding it must have), then with flag bit 3 a data
+ *     descriptor (16 bytes when it begins with "PK\7\8", else 12; 24 and 20 with zip64 sizes);
+ *   - a central directory header ("PK\1\2"): 46 bytes, its name, extra field and comment.
+ * At each record the walk ends at the first of: the 30 (or 46) fixed bytes, then the header with its name and extra (and
+ * comment), then the data, then the descriptor, that runs past the file's end; N is that end. When the file ends exactly
+ * where a record ends, or with 1 to 3 bytes of a "PK" signature, the end record is missing: N is where that record would
+ * begin plus 22, the least an end record takes. The walk STOPS, and the file is not cut short (version 6's refusal
+ * stands): at any other bytes (an end record, a zip64 record, a signature that is not one of the two above, anything
+ * else), at a local header with flag bit 3 and no compressed size (its data's length is not stated), or at a zip64 size
+ * with no zip64 extra field.
  */
+#include "cutshort.h"
 #include "deflate.h"
 #include "vgplugin.h"
 #include "zcrypt.h"
@@ -2165,3 +2186,97 @@ const vg_plugin vg_plugin_zip6 = {
     .record_kept = zip6_record_kept
 };
 /* (end arc-7zdeflate) */
+
+/* version 7 (arc-cutshort): see VERSION 7 at the top of this file */
+static int zip_cut(const vg_reader *c, uint64_t *need)
+{
+    uint64_t eocd;
+    unsigned char e22[22], b[46];
+    if (c->size < 4 || rd(c, 0, b, 4) != VG_OK || rd32(b) != 0x04034b50) return 0;
+    if (find_eocd(c, &eocd, e22)) return 0;
+    uint64_t at = 0;
+    for (uint64_t steps = 0; steps < 2ull * VG_MAX_MEMBERS + 2; ++steps) {
+        const uint64_t left = c->size - at;
+        if (left < 4) {
+            unsigned char t[3];
+            if (left && rd(c, at, t, (size_t)left) != VG_OK) return 0;
+            if (left >= 1 && t[0] != 'P') return 0;
+            if (left >= 2 && t[1] != 'K') return 0;
+            *need = at + 22;
+            return 1;
+        }
+        if (rd(c, at, b, 4) != VG_OK) return 0;
+        const uint32_t sig = rd32(b);
+        if (sig == 0x04034b50) {
+            if (left < 30) { *need = at + 30; return 1; }
+            if (rd(c, at, b, 30) != VG_OK) return 0;
+            const unsigned flags = rd16(b + 6), nl = rd16(b + 26), xl = rd16(b + 28);
+            const uint64_t hdr = 30 + (uint64_t)nl + xl;
+            if (left < hdr) { *need = at + hdr; return 1; }
+            uint64_t csize = rd32(b + 18);
+            int z64 = 0;
+            if (csize == 0xFFFFFFFFu) {
+                /* the zip64 extra field (0x0001): the uncompressed size, then the compressed size */
+                unsigned char *x = malloc(xl ? xl : 1);
+                int found = 0;
+                if (x && (!xl || rd(c, at + 30 + nl, x, xl) == VG_OK))
+                    for (size_t i = 0; i + 4 <= xl;) {
+                        const unsigned id = rd16(x + i), sz = rd16(x + i + 2);
+                        if (i + 4 + sz > xl) break;
+                        if (id == 1 && sz >= 16) { csize = rd64(x + i + 12); found = 1; break; }
+                        i += 4 + (size_t)sz;
+                    }
+                free(x);
+                if (!found) return 0;
+                z64 = 1;
+            }
+            if ((flags & 8) && csize == 0) return 0;
+            const uint64_t data = at + hdr;
+            if (csize > c->size - data) { *need = data + csize; return 1; }
+            at = data + csize;
+            if (flags & 8) {
+                uint64_t d = z64 ? 20 : 12;
+                const uint64_t l2 = c->size - at;
+                if (l2 >= 4 && rd(c, at, b, 4) == VG_OK && rd32(b) == 0x08074b50) d += 4;
+                if (d > l2) { *need = at + d; return 1; }
+                at += d;
+            }
+        } else if (sig == 0x02014b50) {
+            if (left < 46) { *need = at + 46; return 1; }
+            if (rd(c, at, b, 46) != VG_OK) return 0;
+            const uint64_t len = 46 + (uint64_t)rd16(b + 28) + rd16(b + 30) + rd16(b + 32);
+            if (left < len) { *need = at + len; return 1; }
+            at += len;
+        } else return 0;
+    }
+    return 0;
+}
+
+static int zip7_recognise(const vg_reader *c)
+{
+    uint64_t need;
+    return zip_recognise(c) || zip_cut(c, &need);
+}
+
+static int zip7_list(const vg_reader *c, vg_member_fn fn, void *user, char *err, size_t errlen)
+{
+    uint64_t need;
+    if (zip_cut(c, &need)) { vg_cut_short(err, errlen, need, c->size); return VG_ERR; }
+    return zip6_list(c, fn, user, err, errlen);
+}
+
+static int zip7_decode(const vg_reader *c, vg_writer *content, vg_writer *record, char *err, size_t errlen)
+{
+    uint64_t need;
+    if (zip_cut(c, &need)) { vg_cut_short(err, errlen, need, c->size); return VG_ERR; }
+    return zip6_decode(c, content, record, err, errlen);
+}
+
+const vg_plugin vg_plugin_zip7 = {
+    VG_PLUGIN_ABI, "ZIP", 7,
+    "PKZIP archive as version 6 (no fallback), and a zip cut short (local entries from byte 0 with no end record, running "
+    "past the file's end) refused as \"cut short: the format says N bytes, the file has M\"",
+    zip7_recognise, zip7_list, zip7_decode, zip6_encoded_size, zip6_encoder_open, zip2_encode, zip2_encoder_close,
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = zip6_record_kept
+};
