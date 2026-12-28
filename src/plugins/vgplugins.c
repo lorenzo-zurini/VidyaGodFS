@@ -605,6 +605,7 @@ extern const vg_plugin vg_plugin_zstddict3;
 /* arc-lzo8 */
 extern const vg_plugin vg_plugin_forge3;
 extern const vg_plugin vg_plugin_ozlb3;
+extern const vg_plugin vg_plugin_retropak2;
 extern const vg_plugin vg_plugin_rfa3;
 /* (end arc-lzo8) */
 /* (end archives-1221) */
@@ -911,6 +912,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_refpack2,
     &vg_plugin_repak,
     &vg_plugin_retropak,
+    &vg_plugin_retropak2,   /* arc-lzo8 */
     &vg_plugin_rez,
     &vg_plugin_rfa,
     &vg_plugin_rfa2,
