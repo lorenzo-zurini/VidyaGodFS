@@ -1,11 +1,12 @@
 /* test_h3lod3.c - H3LOD version 3 (src/plugins/h3lod2.c): Horn of the Abyss's method 2 files (cut lzip members) MADE
  * AGAIN by lzmaenc.h's lzma_sdk920z_encode (the LZMA SDK 9.20 encoder with a mixing table of zeros, HotA.dll's), kind 4
- * of record layout H3LOD/2. Known answers for the encoder (values checked against all 2,970 method 2 files of HotA
- * 1.8.0's HotA.lod, which it makes bit for bit); a HotA LOD with method 2 files at levels 0, 1 and 12, one made by
- * another encoder (kept, as version 2 keeps every one), stored, zlib and incompressible files, made again whole, in
- * pieces and at random places, with a record smaller than version 2's by the method 2 bytes; version 3 reading version 2's
- * records, version 2 refusing version 3's; kind 4 records whose settings are damaged refused; version 2's refusals; a
- * plain LOD as version 2 reads it; hostile containers and records (ppc.h). Then real files given on the command line. */
+ * of record layout H3LOD/2. Known answers for the encoder (values from the encoder that makes all 2,970 method 2 files of
+ * HotA 1.8.0's HotA.lod bit for bit), one of them over an input where the binary tree's cut and the main hash's byte 3
+ * decide; a HotA LOD with method 2 files at levels 0, 1 and 12, one made by another encoder (kept, as version 2 keeps
+ * every one), stored, zlib and incompressible files, made again whole, in pieces and at random places, with a record
+ * smaller than version 2's by the method 2 bytes; version 3 reading version 2's records, version 2 refusing version 3's;
+ * kind 4 records whose settings are damaged refused; version 2's refusals; a plain LOD as version 2 reads it; hostile
+ * containers and records (ppc.h). Then real files given on the command line. */
 #include <zlib.h>
 
 #include "lzmaenc.h"
@@ -110,6 +111,21 @@ static uint32_t crc_of_stream(const unsigned char *d, size_t n, uint32_t dict, i
 
 static void case_known_answers(void)
 {
+    /* 60,000 random bytes over 6 values: the binary tree's buckets run deep, so its cut decides near the dictionary's end,
+     * and the main hash's byte 3 counts (a table of zeros for bytes 0 and 3 alike, as HotA's 2,970 files need: with the
+     * CRC table for byte 3 only, 269 of them come out otherwise) */
+    {
+        const size_t n = 60000;
+        unsigned char *d = malloc(n);
+        uint64_t x = 0x9E3779B97F4A7C15ull * 11u;
+        x ^= x << 13; x ^= x >> 7; x ^= x << 17;
+        for (size_t i = 0; i < n; ++i) { x ^= x << 13; x ^= x >> 7; x ^= x << 17; d[i] = (unsigned char)((uint32_t)x % 6u); }
+        size_t len;
+        const uint32_t c = crc_of_stream(d, n, 0x1000, 5, 1, &len);
+        CHECK(c == 0x47820459u && len == 21999);
+        if (c != 0x47820459u || len != 21999) fprintf(stderr, "  known answer (6 values): crc 0x%08x len %zu\n", (unsigned)c, len);
+        free(d);
+    }
     /* HotA's level 0 (4 KiB, fast bytes 5) and level 1 (64 KiB, 6), and fast bytes 273, over the test's text */
     struct { size_t n; uint32_t dict; int fb; uint32_t crc; size_t len; } k[] = {
         { 40000, 0x1000, 5, 0, 0 }, { 7000, 0x10000, 6, 0, 0 }, { 30000, 0x10000, 273, 0, 0 },
