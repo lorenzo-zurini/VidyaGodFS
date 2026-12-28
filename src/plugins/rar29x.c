@@ -577,9 +577,11 @@ static int snap_take(r29x *e)
     memcpy(k->head, e->head, sizeof e->head);
     k->pos = e->pos; k->h = e->h;
     e->nsnap++;
-    /* re-primes older than every snapshot are no longer needed */
+    /* re-primes older than every snapshot are no longer needed, once the oldest snapshot is old enough to be chosen (until
+       then a restart point replays from the start, S = 0, and needs them all) */
     size_t keep = 0;
-    while (keep < e->nrp && e->rp[keep] < e->snaps[0].pos) keep++;
+    if (e->snaps[0].pos + RING <= e->pos)
+        while (keep < e->nrp && e->rp[keep] < e->snaps[0].pos) keep++;
     memmove(e->rp, e->rp + keep, (e->nrp - keep) * sizeof *e->rp);
     e->nrp -= keep;
     return 0;
@@ -708,4 +710,12 @@ r29x *r29x_resume(int profile, uint32_t dict, uint64_t size, const uint8_t *st, 
     /* the bytes past P are fed again by the caller (r29x_put): keep only those before P plus none after */
     e->len = (size_t)(P - S);
     return e;
+}
+
+uint32_t r29x_table_sum(const r29x *e)
+{
+    uint32_t h = 2166136261u;
+    for (size_t i = 0; i < (1u << HB); ++i) h = (h ^ e->head[i]) * 16777619u;
+    for (size_t i = 0; i < RING; ++i) h = (h ^ e->prev[i]) * 16777619u;
+    return h;
 }

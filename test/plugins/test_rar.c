@@ -1540,6 +1540,26 @@ static const unsigned char X29_RAR420[] = {
     0xa5, 0x6c, 0x47, 0xb1,
 };
 
+/* L bytes of the generator, then 40 copies of 6 bytes from 1001 + 32 i back (one low distance value), each after a byte of
+ * the generator, then 500 more: the L that puts the run at a block's end shows the repeat rule's edge */
+static unsigned char *x29_lowrun(size_t L, uint32_t seed, size_t *n)
+{
+    size_t cap = L + 40 * 7 + 500, k = 0;
+    unsigned char *p = malloc(cap);
+    uint32_t x = seed;
+#define X29_RB() (x = x * 1103515245u + 12345u, (unsigned char)((x >> 16) & 0xff))
+    for (size_t i = 0; i < L; ++i) p[k++] = X29_RB();
+    for (int i = 0; i < 40; ++i) {
+        p[k++] = X29_RB();
+        size_t D = 1000 + 32 * (size_t)i + 1;
+        for (int j = 0; j < 6; ++j) { p[k] = p[k - D]; k++; }
+    }
+    for (int i = 0; i < 500; ++i) p[k++] = X29_RB();
+#undef X29_RB
+    *n = k;
+    return p;
+}
+
 static int x29_grab(void *ctx, const uint8_t *p, size_t n) { b_put((ptest_buf *)ctx, p, n); return 0; }
 
 static ptest_buf x29_pack(const unsigned char *d, size_t n)
@@ -1580,11 +1600,13 @@ static void case_v9_codec(void)
             if (r == 1) {
                 size_t sn = r29x_state(e, st);
                 CHECK(sn > 0);
+                const uint32_t tsum = r29x_table_sum(e);
                 uint64_t P = r29x_state_pos(st, sn), S = r29x_state_from(st, sn), O = r29x_state_out(st, sn);
                 size_t extra = n - P < 3 ? (size_t)(n - P) : 3;
                 r29x *g = r29x_resume(R29X_M1, 65536, n, st, sn, d + S, (size_t)(P - S + extra));
                 CHECK(g != NULL);
                 if (g) {
+                    CHECK(r29x_table_sum(g) == tsum);   /* (the tables as the original held them, stale entries included) */
                     ptest_buf tail = { 0 };
                     CHECK(r29x_put(g, d + P, (size_t)(n - P), x29_grab, &tail) == 0 && r29x_end(g, x29_grab, &tail) == 0);
                     same &= O + tail.n == o.n && !memcmp(o.p + O, tail.p, tail.n);
@@ -1605,6 +1627,17 @@ static void case_v9_codec(void)
         fprintf(stderr, "    %d restart points resumed %s\n", resumed, same ? "to the same bytes" : "TO OTHER BYTES");
         free(st); r29x_free(e); free(all.p); free(o.p); free(d);
         (void)nst;
+    }
+    /* a run of 16 equal low distance values ending at a block's last low-distance match: not coded as a repeat (RAR 3.93's
+       known answer for x29_lowrun(16322, 5)) */
+    {
+        size_t n = 0;
+        unsigned char *d = x29_lowrun(16322, 5, &n);
+        ptest_buf o = x29_pack(d, n);
+        int ok = o.n == 17052 && (uint32_t)crc32(0, o.p, (uInt)o.n) == 0xbc751682u;
+        CHECK(ok);
+        fprintf(stderr, "  -m1 of the low-distance run case (%zu bytes): %zu packed, CRC %08x %s\n", n, o.n, (unsigned)crc32(0, o.p, (uInt)o.n), ok ? "as RAR 3.93" : "NOT AS RAR 3.93");
+        free(o.p); free(d);
     }
     /* another release's stream is not what this encoder makes */
     unsigned char *d5 = x29_content(3000, 5);

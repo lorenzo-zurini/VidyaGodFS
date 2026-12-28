@@ -66,6 +66,9 @@ uint64_t r29x_state_pos(const uint8_t *st, size_t stn);
 /* the packed offset (whole bytes before the block's first byte) a state names */
 uint64_t r29x_state_out(const uint8_t *st, size_t stn);
 
+/* (for tests) a checksum of the hash tables as they stand: a resumed encoder must hold the tables the original held */
+uint32_t r29x_table_sum(const r29x *e);
+
 /* profile and dictionary supported? (R29X_M1: 64 KiB only) */
 int r29x_supported(int profile, uint32_t dict);
 
