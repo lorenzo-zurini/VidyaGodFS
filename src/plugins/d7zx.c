@@ -31,6 +31,16 @@
 #define MATCH_MAX 258u
 #define BUFCAP (1u << 20)
 #define PRICE_UNIT 16u
+/* RULE (multiple passes): a top block's first parse keeps every position's matches for the parses after it, one entry
+ * per position and two per (length, distance) pair, and stops when they reach MATCH_MEMORY entries: at a stretch's
+ * start, or inside a stretch before a position's matches are taken (the stretch then ends there). Positions inside a
+ * match longer than the fast bytes, taken at once or after a path, take none (they are skipped, never parsed again).
+ * Found on random 'a'/'b' bytes (200 and 400 KB), whose top blocks 7z -mpass=2 cuts at 45 to 49 KB: the entries from
+ * each top block's start to its end, with this encoder's matches, are 653,286 to 653,301 (the limit crossed at the
+ * last position), except two blocks at 653,774 and 653,763, where a match of 34 and 38 bytes (over 32 fast bytes) had
+ * been taken whole; counting no entries for the positions it covers puts those cuts at the limit too. One pass keeps
+ * no matches and has no such cut (Myst's 501 MB at -mx5). */
+#define MATCH_MEMORY 653286u
 
 static const uint16_t LBASE[29] = { 3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258 };
 static const uint8_t LEXTRA[29] = { 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0 };
@@ -140,11 +150,32 @@ static void codes_of(const uint8_t *lens, unsigned n, uint16_t *code)
     }
 }
 
+static void fixed_lens(uint8_t *ll, uint8_t *dl)
+{
+    int i = 0;
+    for (; i < 144; i++) ll[i] = 8;
+    for (; i < 256; i++) ll[i] = 9;
+    for (; i < 280; i++) ll[i] = 7;
+    for (; i < 288; i++) ll[i] = 8;
+    for (i = 0; i < 30; i++) dl[i] = 5;
+}
+
 /* ---- the encoder's state ---------------------------------------------------------------------------------------- */
 
 typedef struct tok { uint16_t len, dist; } tok;   /* len 0: a literal (its byte is the content's) */
 typedef struct opt { uint32_t price, prev; uint16_t len, dist; } opt;
 typedef struct prices { uint32_t lit[288], dist[30]; uint32_t lenp[259], distp[30]; } prices;
+typedef struct xtab {                      /* a block being priced: its codes, where it is, what it became */
+    uint8_t ll[288], dl[30];
+    uint64_t pos, bsize, limit;
+    uint8_t use_sub, store, fixed;
+} xtab;
+typedef struct dhead {
+    unsigned hlit, hdist, hclen, nr;
+    uint8_t cl[19], sym[320], ext[320];
+    uint16_t cc[19];
+    uint64_t bits;                         /* the header's bits after the block's 3 */
+} dhead;
 
 struct d7zx {
     d7zx_params p;
@@ -168,6 +199,17 @@ struct d7zx {
     size_t ms_cap;
     uint16_t *ms_pairs;
     size_t ms_pn, ms_pcap;
+    /* the blocks (d7zx_params' passes: ndiv levels of halves, npasses parses per price) */
+    unsigned ndiv, npasses;
+    size_t vbs;                            /* a top block's first parse ends at this many tokens */
+    xtab *tabs;                            /* 2 << ndiv tables, from 1 (the top block); 2t and 2t + 1 are t's halves */
+    int second;                            /* the top block's first parse is done */
+    uint64_t top_end;                      /* where it ended */
+    uint64_t mcount;                       /* the match memory its first parse took (one per position, two per pair) */
+    uint64_t skip_to;                      /* positions before this, inside a long match taken, take none */
+    uint8_t newll[288], newdl[30];         /* the code lengths of the latest parse */
+    uint32_t fl[286], fd[30];              /* its symbol counts */
+    dhead head;                            /* its dynamic header */
     /* the parse */
     prices P;
     opt *O;                                /* NOPT + MATCH_MAX + 8 */
@@ -314,6 +356,7 @@ static int finder_step(d7zx *e)
         /* LzFind moves past a position too near the end without hashing it */
     }
     if (ms_room(e, i, np)) return -1;
+    if (i >= e->skip_to) e->mcount += 1 + 2 * (uint64_t)np;
     size_t k = (size_t)(i - e->ms_base);
     e->ms_off[k] = (uint32_t)e->ms_pn;
     e->ms_np[k] = (uint8_t)np;
@@ -351,18 +394,6 @@ static void prices_derive(prices *P)
     for (uint32_t L = 3; L <= 258; L++) { unsigned ls = lslot_tab[L]; P->lenp[L] = P->lit[257 + ls] + LEXTRA[ls] * PRICE_UNIT; }
     for (unsigned d = 0; d < 30; d++) P->distp[d] = P->dist[d] + DEXTRA[d] * PRICE_UNIT;
 }
-/* the first block's prices. RULE: a literal costs 8 bits, a length code and a distance code 10 bits together (5 and 5
- * here; only their sum is ever used), plus their extra bits. Found by scanning uniform prices (in 1/16 bits) over the
- * first block of 7z -mx5 on 200 KB of Myst's tarball: the fixed codes' lengths part at token 376 (3,71 then 3,19
- * against two literals and 4,19), d7z.c's 8.75 and 6.5 + 5 bits at token 3739, and every pair with the literal at 8 bits
- * and the length and distance at 10 bits together gives the oracle's 8,827 tokens; the first blocks of every other
- * stream tested since agree. */
-static void prices_initial(prices *P)
-{
-    for (int s = 0; s < 288; s++) P->lit[s] = (s < 256 ? 8u : 5u) * PRICE_UNIT;
-    for (int s = 0; s < 30; s++) P->dist[s] = 5u * PRICE_UNIT;
-    prices_derive(P);
-}
 /* the next block's prices: RULE (d7z.c, checked again here): the code lengths the block before had, a symbol it did
  * not use costing 11 bits (a distance 6) */
 static void prices_of(prices *P, const uint8_t *ll, const uint8_t *dl)
@@ -372,9 +403,6 @@ static void prices_of(prices *P, const uint8_t *ll, const uint8_t *dl)
     prices_derive(P);
 }
 
-#ifdef D7ZX_EXPERIMENT   /* (scratch builds only: the differential harness forces each block's type) */
-int (*d7zx_dbg_force)(uint64_t a, uint64_t nb, size_t nt, uint64_t sto, uint64_t fix, uint64_t dyn, unsigned nacc, uint64_t head);
-#endif
 
 /* ---- the parse: one stretch of tokens from pos (d7z.c's rules) --------------------------------------------------- */
 
@@ -395,16 +423,34 @@ static int tput(d7zx *e, tok x)
  * a longest match past the fast bytes is taken at once; else a shortest path runs forward over the positions the
  * matches reach, strictly cheaper wins (the first path found keeps a tie), stopping where no match reaches further, at
  * NOPT positions, or where a position's longest match is past the fast bytes (that match follows the path). */
-static int stretch(d7zx *e)
+/* position q's matches with none past limit: a longer one is cut to end there (as the finder cuts them at the content's
+ * end) and the ones after it dropped; fewer than 3 bytes before limit, none */
+static const uint16_t *clipped_at(d7zx *e, uint64_t q, uint64_t limit, unsigned *np, uint16_t *tmp)
+{
+    const uint16_t *pr = matches_at(e, q, np);
+    if (!pr || limit - q >= MATCH_MAX) return pr;
+    uint32_t rem = (uint32_t)(limit - q);
+    if (rem < 3) { *np = 0; return pr; }
+    unsigned k = 0;
+    for (; k < *np; k++) {
+        tmp[2 * k] = pr[2 * k]; tmp[2 * k + 1] = pr[2 * k + 1];
+        if (pr[2 * k] >= rem) { tmp[2 * k] = (uint16_t)rem; k++; break; }
+    }
+    *np = k;
+    return tmp;
+}
+
+static int stretch(d7zx *e, uint64_t limit)
 {
     const prices *P = &e->P;
     uint64_t pos = e->pos;
     unsigned np;
-    const uint16_t *pr = matches_at(e, pos, &np);
+    uint16_t c1[2 * 260], c2[2 * 260];
+    const uint16_t *pr = clipped_at(e, pos, limit, &np, c1);
     if (!pr) return -1;
     if (!np) { e->pos++; return tput(e, (tok){ 0, 0 }); }
     uint32_t mainLen = pr[2 * (np - 1)];
-    if (mainLen > e->p.fb) { e->pos += mainLen; return tput(e, (tok){ (uint16_t)mainLen, pr[2 * np - 1] }); }
+    if (mainLen > e->p.fb) { e->pos += mainLen; e->skip_to = e->pos; return tput(e, (tok){ (uint16_t)mainLen, pr[2 * np - 1] }); }
     opt *O = e->O;
     for (uint32_t i = 0; i <= mainLen; i++) O[i].price = 0xFFFFFFFFu;
     O[0].price = 0;
@@ -425,7 +471,8 @@ static int stretch(d7zx *e)
         if (cur == lenEnd || cur >= NOPT) break;
         uint64_t q = pos + cur;
         unsigned n2;
-        const uint16_t *p2 = matches_at(e, q, &n2);
+        if (!e->second && e->ndiv > 1 && e->mcount >= MATCH_MEMORY) break;
+        const uint16_t *p2 = clipped_at(e, q, limit, &n2, c2);
         if (!p2) return -1;
         uint32_t newLen = n2 ? p2[2 * (n2 - 1)] : 0;
         if (newLen > e->p.fb) { tail_len = newLen; tail_dist = p2[2 * n2 - 1]; break; }
@@ -452,15 +499,14 @@ static int stretch(d7zx *e)
     for (uint32_t j = 0; j < k2; j++) if (tput(e, (tok){ 0, 0 })) return -1;
     for (uint32_t a = cur, j = k2; a; a = O[a].prev) e->t[first + --j] = (tok){ O[a].len, O[a].len ? O[a].dist : 0 };
     e->pos += cur;
-    if (tail_len) { e->pos += tail_len; if (tput(e, (tok){ (uint16_t)tail_len, (uint16_t)tail_dist })) return -1; }
+    if (tail_len) { e->pos += tail_len; e->skip_to = e->pos; if (tput(e, (tok){ (uint16_t)tail_len, (uint16_t)tail_dist })) return -1; }
     return 0;
 }
 
 /* ---- blocks ------------------------------------------------------------------------------------------------------ */
 
-/* RULE (d7z.c; Myst's blocks): a block ends at the first stretch boundary where it holds BLOCK_TOKENS tokens or
- * BLOCK_BYTES content bytes */
-#define BLOCK_TOKENS 11264u
+/* RULE (d7z.c; Myst's blocks): a top block's first parse ends at the first stretch boundary where it holds the token
+ * limit (11264 with one pass) or BLOCK_BYTES content bytes, or at the content's end */
 #define BLOCK_BYTES 60923u
 
 /* the code lengths of a block's tokens. RULE (d7z.c's, one threshold corrected): the Huffman codes of the symbol counts,
@@ -476,7 +522,7 @@ static void block_lens(const d7zx *e, uint64_t a, const tok *t, size_t nt, uint8
         else { fl[257 + lslot_tab[t[i].len]]++; fd[dslot(t[i].dist)]++; a += t[i].len; }
     }
     fl[256] = 1;
-    unsigned m = nt > 7000 ? 11 : nt > 2000 ? 10 : 9;
+    unsigned m = nt > 18000 ? 12 : nt > 7000 ? 11 : nt > 2000 ? 10 : 9;
     huffman(fl, ll, 286, m);
     huffman(fd, dl, 30, m);
 }
@@ -533,13 +579,6 @@ static unsigned runs(const uint8_t *L, unsigned n, uint8_t *sym, uint8_t *ext)
     return k;
 }
 
-typedef struct dhead {
-    unsigned hlit, hdist, hclen, nr;
-    uint8_t cl[19], sym[320], ext[320];
-    uint16_t cc[19];
-    uint64_t bits;                         /* the header's bits after the block's 3 */
-} dhead;
-
 static void make_head(const uint8_t *ll, const uint8_t *dl, dhead *h)
 {
     h->hlit = 286; h->hdist = 30;
@@ -572,15 +611,6 @@ static void put_tokens(d7zx *e, uint64_t a, const tok *t, size_t nt, const uint8
     pb(e, lc[256], ll[256]);
 }
 
-static void fixed_lens(uint8_t *ll, uint8_t *dl)
-{
-    int i = 0;
-    for (; i < 144; i++) ll[i] = 8;
-    for (; i < 256; i++) ll[i] = 9;
-    for (; i < 280; i++) ll[i] = 7;
-    for (; i < 288; i++) ll[i] = 8;
-    for (i = 0; i < 30; i++) dl[i] = 5;
-}
 
 /* the bits of the block's tokens under codes ll, dl (end of block included) */
 static uint64_t token_bits(const uint32_t *fl, const uint32_t *fd, const uint8_t *ll, const uint8_t *dl)
@@ -603,54 +633,199 @@ static uint64_t token_bits(const uint32_t *fl, const uint32_t *fd, const uint8_t
  *     tested has a fixed block.
  *   - The block's code lengths set the next block's prices whatever it was written as (stored blocks included: Myst's
  *     blocks after stored ones follow from them). */
-static int put_block(d7zx *e, uint64_t a, uint64_t nb, int final)
+static uint64_t store_price(uint64_t nb) { return 8 * (nb + 5); }
+
+/* the dynamic block of the tokens e->t (from content a): its code lengths into e->newll, e->newdl, its bits (the 3 block
+ * bits, the header, the tokens and the end of block) */
+static uint64_t make_tables(d7zx *e, uint64_t a)
 {
-    uint8_t ll[288], dl[30], fll[288], fdl[30];
-    uint32_t fl[286], fd[30];
-    uint16_t lc[288], dc[30];
-    dhead h;
-    block_lens(e, a, e->t, e->nt, ll, dl, fl, fd);
-    ll[286] = ll[287] = 0;
-    make_head(ll, dl, &h);
-    fixed_lens(fll, fdl);
-    uint64_t dyn = 3 + h.bits + token_bits(fl, fd, ll, dl);
-    uint64_t fix = 3 + token_bits(fl, fd, fll, fdl);
-    uint64_t sto = 8 * nb + 40;
-    if (ob_room(e, (size_t)(nb + (dyn + 7) / 8 + (fix + 7) / 8 + 64))) return -1;
-    int ty = sto <= dyn ? 0 : 2;
-#ifdef D7ZX_EXPERIMENT
-    if (d7zx_dbg_force) ty = d7zx_dbg_force(a, nb, e->nt, sto, fix, dyn, e->nacc, h.bits);
-#endif
-    if (ty == 0) {
-        pb(e, (uint32_t)final, 1);
-        pb(e, 0, 2);
-        pb_align(e);
-        pb(e, (uint32_t)nb, 16);
-        pb(e, (uint32_t)(~nb & 0xFFFF), 16);
-        for (uint64_t i = 0; i < nb; i++) e->ob[e->on++] = *at(e, a + i);
-    } else if (ty == 1) {
-        pb(e, (uint32_t)final, 1);
-        pb(e, 1, 2);
-        codes_of(fll, 288, lc); codes_of(fdl, 30, dc);
-        put_tokens(e, a, e->t, e->nt, fll, fdl, lc, dc);
-    } else {
-        pb(e, (uint32_t)final, 1);
-        pb(e, 2, 2);
-        pb(e, h.hlit - 257, 5); pb(e, h.hdist - 1, 5); pb(e, h.hclen - 4, 4);
-        for (unsigned i = 0; i < h.hclen; i++) pb(e, h.cl[CLORDER[i]], 3);
-        for (unsigned i = 0; i < h.nr; i++) {
-            pb(e, h.cc[h.sym[i]], h.cl[h.sym[i]]);
-            if (h.sym[i] == 16) pb(e, h.ext[i], 2); else if (h.sym[i] == 17) pb(e, h.ext[i], 3); else if (h.sym[i] == 18) pb(e, h.ext[i], 7);
-        }
-        codes_of(ll, 288, lc); codes_of(dl, 30, dc);
-        put_tokens(e, a, e->t, e->nt, ll, dl, lc, dc);
-    }
-    /* the next block's prices: this block's own code lengths, whatever it was written as */
-    prices_of(&e->P, ll, dl);
+    block_lens(e, a, e->t, e->nt, e->newll, e->newdl, e->fl, e->fd);
+    e->newll[286] = e->newll[287] = 0;
+    make_head(e->newll, e->newdl, &e->head);
+    return 3 + e->head.bits + token_bits(e->fl, e->fd, e->newll, e->newdl);
+}
+
+static int write_stored(d7zx *e, uint64_t a, uint64_t nb, int final)
+{
+    if (ob_room(e, (size_t)nb + 16)) return -1;
+    pb(e, (uint32_t)final, 1);
+    pb(e, 0, 2);
+    pb_align(e);
+    pb(e, (uint32_t)nb, 16);
+    pb(e, (uint32_t)(~nb & 0xFFFF), 16);
+    for (uint64_t i = 0; i < nb; i++) e->ob[e->on++] = *at(e, a + i);
     return 0;
 }
 
-/* one block: parsed, written */
+/* the tokens e->t from a as a dynamic block with the code lengths make_tables gave */
+static int write_dynamic(d7zx *e, uint64_t a, uint64_t bits, int final)
+{
+    uint16_t lc[288], dc[30];
+    const dhead *h = &e->head;
+    if (ob_room(e, (size_t)(bits / 8) + 16)) return -1;
+    pb(e, (uint32_t)final, 1);
+    pb(e, 2, 2);
+    pb(e, h->hlit - 257, 5); pb(e, h->hdist - 1, 5); pb(e, h->hclen - 4, 4);
+    for (unsigned i = 0; i < h->hclen; i++) pb(e, h->cl[CLORDER[i]], 3);
+    for (unsigned i = 0; i < h->nr; i++) {
+        pb(e, h->cc[h->sym[i]], h->cl[h->sym[i]]);
+        if (h->sym[i] == 16) pb(e, h->ext[i], 2); else if (h->sym[i] == 17) pb(e, h->ext[i], 3); else if (h->sym[i] == 18) pb(e, h->ext[i], 7);
+    }
+    codes_of(e->newll, 288, lc); codes_of(e->newdl, 30, dc);
+    put_tokens(e, a, e->t, e->nt, e->newll, e->newdl, lc, dc);
+    return 0;
+}
+
+/* One parse of [pos0, ...): the top block's first parse ends at the token limit, BLOCK_BYTES, the match memory or the
+ * content's end; every later parse at `req` bytes or at `limit` (never past the top block's end), past which no token
+ * goes, its matches cut to end there.
+ *
+ * RULES OF THE PASSES (-mpass=N; found on Myst's first 4 MB at -mpass 2, 3 and 10, then checked on the battery of
+ * synthetic inputs at -mx7, -mx9, -mpass 4, 11 and 15 and on 32 MB of Myst at -mx7 and -mx9). With N > 1:
+ *   - a top block is priced by parsing it twice (N - 8 times above 10 passes), each parse priced by the codes of the
+ *     parse before; then, while there are divisions left (min(N, 10) levels in all) and it has at least 128 tokens, its
+ *     halves are priced the same way from its codes: the first asked for half its bytes (and ending past that at a
+ *     stretch's end, as 7z's do: 15,267 and 15,208 bytes for a 30,475-byte half), the second the rest, both at least
+ *     64 bytes. The halves are used when they cost less than the block (strictly), and a block's price is the least of
+ *     its dynamic, fixed (below), stored and halves' prices. 7z -mpass=2 cuts Myst's first 60,950-byte block into
+ *     30,475 and 30,475, -mpass=3 into 15,267, 15,208 and 30,475.
+ *   - the token limit of a top block's first parse is 7168 + 4096 times the levels (11264 with one pass), and the code
+ *     lengths may reach 12 bits above 18000 tokens;
+ *   - a block of at most FIXED_MAX tokens is also priced with the fixed codes, parsed again with their prices, and
+ *     written so when that is cheaper (strictly) than its dynamic form: -mpass=10 writes a 243-byte fixed block 667,136
+ *     bytes into Myst's tarball; one pass never writes one;
+ *   - each block written as a dynamic one is parsed once more, priced by its own codes, and written with that parse's
+ *     codes; a fixed one is parsed again with the fixed codes;
+ *   - the next top block is priced by the top block's own codes after its two parses (not by the last block written:
+ *     with those, Myst's second top block parts from 7z's at its sixth token). */
+static uint64_t try_block(d7zx *e, uint64_t pos0, uint64_t req, uint64_t limit)
+{
+    e->pos = pos0;
+    e->nt = 0;
+    if (e->second && limit > e->top_end) limit = e->top_end;
+    for (;;) {
+        if (e->pos - pos0 >= req) break;
+        if (!e->second ? (e->pos >= e->n || e->nt >= e->vbs || (e->ndiv > 1 && e->mcount >= MATCH_MEMORY)) : e->pos >= limit) break;
+        if (stretch(e, e->second ? limit : e->n)) return UINT64_MAX;
+    }
+    if (!e->second) e->top_end = e->pos;
+    e->second = 1;
+    return e->pos - pos0;
+}
+
+/* table ti's block parsed npasses times, each pass priced by the codes of the one before (the first by the table's own
+ * code lengths); the table keeps the last pass's code lengths and size. Its dynamic price, or UINT64_MAX. */
+static uint64_t try_dyn(d7zx *e, unsigned ti, unsigned npasses, uint64_t limit)
+{
+    xtab *t = &e->tabs[ti];
+    prices_of(&e->P, t->ll, t->dl);
+    uint64_t req = t->bsize, act = 0, price = 0;
+    for (unsigned p = 0; p < npasses; p++) {
+        act = try_block(e, t->pos, req, limit);
+        if (act == UINT64_MAX) return UINT64_MAX;
+        req = act;
+        price = make_tables(e, t->pos);
+        prices_of(&e->P, e->newll, e->newdl);
+    }
+    memcpy(t->ll, e->newll, sizeof t->ll);
+    memcpy(t->dl, e->newdl, sizeof t->dl);
+    t->bsize = act;
+    return price;
+}
+
+/* table ti's block parsed once with the fixed codes' prices; its price with the fixed codes, or UINT64_MAX */
+#define FIXED_MAX 256u
+static uint64_t try_fixed(d7zx *e, unsigned ti, uint64_t limit)
+{
+    xtab *t = &e->tabs[ti];
+    uint8_t fll[288], fdl[30];
+    fixed_lens(fll, fdl);
+    prices_of(&e->P, fll, fdl);
+    uint64_t act = try_block(e, t->pos, t->bsize, limit);
+    if (act == UINT64_MAX) return UINT64_MAX;
+    uint32_t fl[286], fd[30];
+    uint8_t ll[288], dl[30];
+    block_lens(e, t->pos, e->t, e->nt, ll, dl, fl, fd);
+    return 3 + token_bits(fl, fd, fll, fdl);
+}
+
+/* table ti's price: its dynamic block's, or its stored block's when that is no more; with divisions left, its halves'
+ * when they cost less (each half starting from this block's codes; the first half asked for half its bytes, the second
+ * the rest, neither going past this block's end) */
+static uint64_t get_price(d7zx *e, unsigned ti, unsigned ndiv, uint64_t limit)
+{
+    xtab *t = &e->tabs[ti];
+    uint64_t price = try_dyn(e, ti, e->npasses, limit);
+    if (price == UINT64_MAX) return UINT64_MAX;
+    size_t nvalues = e->nt;
+    uint64_t pos_after = e->pos;
+    t->fixed = 0;
+    if (e->ndiv > 1 && nvalues <= FIXED_MAX) {
+        uint64_t fp = try_fixed(e, ti, limit);
+        if (fp == UINT64_MAX) return UINT64_MAX;
+        t->fixed = fp < price;
+        if (t->fixed) price = fp;
+    }
+    uint64_t sto = store_price(t->bsize);
+    t->store = sto <= price;
+    if (t->store) price = sto;
+    t->use_sub = 0;
+    t->limit = limit;
+    if (ndiv > 1 && nvalues >= 128) {
+        xtab *t0 = &e->tabs[2 * ti], *t1 = &e->tabs[2 * ti + 1];
+        uint64_t end = t->pos + t->bsize;
+        memcpy(t0->ll, t->ll, sizeof t->ll); memcpy(t0->dl, t->dl, sizeof t->dl);
+        t0->bsize = t->bsize >> 1;
+        t0->pos = t->pos;
+        uint64_t sub = get_price(e, 2 * ti, ndiv - 1, end);
+        if (sub == UINT64_MAX) return UINT64_MAX;
+        uint64_t b2 = t->bsize - t0->bsize;
+        if (t0->bsize >= 64 && b2 >= 64) {
+            memcpy(t1->ll, t->ll, sizeof t->ll); memcpy(t1->dl, t->dl, sizeof t->dl);
+            t1->bsize = b2;
+            t1->pos = t0->pos + t0->bsize;
+            uint64_t s1 = get_price(e, 2 * ti + 1, ndiv - 1, end);
+            if (s1 == UINT64_MAX) return UINT64_MAX;
+            sub += s1;
+            t->use_sub = sub < price;
+            if (t->use_sub) price = sub;
+        }
+    }
+    e->pos = pos_after;
+    return price;
+}
+
+/* writes table ti's block, or its halves */
+static int code_block(d7zx *e, unsigned ti, int final)
+{
+    xtab *t = &e->tabs[ti];
+    if (t->use_sub) return code_block(e, 2 * ti, 0) || code_block(e, 2 * ti + 1, final) ? -1 : 0;
+    if (t->store) return write_stored(e, t->pos, t->bsize, final);
+    if (t->fixed) {
+        uint16_t lc[288], dc[30];
+        uint8_t fll[288], fdl[30];
+        fixed_lens(fll, fdl);
+        if (try_fixed(e, ti, t->pos + t->bsize) == UINT64_MAX) return -1;
+        if (ob_room(e, (size_t)e->nt * 4 + 16)) return -1;
+        pb(e, (uint32_t)final, 1);
+        pb(e, 1, 2);
+        codes_of(fll, 288, lc); codes_of(fdl, 30, dc);
+        put_tokens(e, t->pos, e->t, e->nt, fll, fdl, lc, dc);
+        return 0;
+    }
+    uint64_t bits;
+    if (e->ndiv > 1) {
+        /* parsed once more, priced by its own codes */
+        if (try_dyn(e, ti, 1, t->pos + t->bsize) == UINT64_MAX) return -1;
+        bits = 3 + e->head.bits + token_bits(e->fl, e->fd, e->newll, e->newdl);
+    } else {
+        /* (one pass: the tokens and codes are the ones its price was taken with) */
+        bits = 3 + e->head.bits + token_bits(e->fl, e->fd, e->newll, e->newdl);
+    }
+    return write_dynamic(e, t->pos, bits, final);
+}
+
+/* one top block: parsed, divided, written */
 static int next_block(d7zx *e)
 {
     uint64_t a = e->pos;
@@ -658,19 +833,29 @@ static int next_block(d7zx *e)
     e->nt = 0;
     if (e->n == 0) {
         /* RULE (7z on an empty file): one last stored block of no bytes */
-        if (ob_room(e, 8)) return -1;
-        pb(e, 1, 1); pb(e, 0, 2); pb_align(e); pb(e, 0, 16); pb(e, 0xFFFF, 16);
-        return 0;
+        return write_stored(e, 0, 0, 1);
     }
-    while (e->pos < e->n && e->nt < BLOCK_TOKENS && e->pos - a < BLOCK_BYTES)
-        if (stretch(e)) return -1;
-    if (need(e, e->pos, keep_from(e) < a ? keep_from(e) : a)) return -1;
-    return put_block(e, a, e->pos - a, e->pos == e->n);
+    xtab *t = &e->tabs[1];
+    memcpy(t->ll, e->newll, sizeof t->ll);
+    memcpy(t->dl, e->newdl, sizeof t->dl);
+    t->pos = a;
+    t->bsize = BLOCK_BYTES;
+    e->second = 0;
+    e->mcount = 0;
+    for (uint64_t q = a; q < e->fnext; q++) e->mcount += 1 + 2 * (uint64_t)e->ms_np[q - e->ms_base];
+    if (get_price(e, 1, e->ndiv, e->n) == UINT64_MAX) return -1;
+    if (need(e, e->top_end, keep_from(e) < a ? keep_from(e) : a)) return -1;
+    if (code_block(e, 1, e->top_end == e->n)) return -1;
+    memcpy(e->newll, t->ll, sizeof t->ll);
+    memcpy(e->newdl, t->dl, sizeof t->dl);
+    e->pos = e->top_end;
+    ms_rebase(e, e->pos);
+    return 0;
 }
 
 /* ---- the interface ----------------------------------------------------------------------------------------------- */
 
-int d7zx_makes(const d7zx_params *p) { return !d7zx_params_valid(p) && p->algo == 1 && p->passes == 1; }
+int d7zx_makes(const d7zx_params *p) { return !d7zx_params_valid(p) && p->algo == 1; }
 
 d7zx *d7zx_new(const d7zx_params *p, uint64_t content_n, d7zx_pull_fn pull, void *ctx)
 {
@@ -686,8 +871,19 @@ d7zx *d7zx_new(const d7zx_params *p, uint64_t content_n, d7zx_pull_fn pull, void
     e->hash = calloc(65536, sizeof *e->hash);
     e->son = calloc(2 * (size_t)(WINDOW + 1), sizeof *e->son);
     e->O = malloc((NOPT + MATCH_MAX + 8) * sizeof *e->O);
-    if (!e->ib || !e->hash || !e->son || !e->O) { d7zx_free(e); return NULL; }
-    prices_initial(&e->P);
+    e->ndiv = p->passes < 10 ? p->passes : 10;
+    e->npasses = p->passes == 1 ? 1 : p->passes <= 10 ? 2 : 2 + p->passes - 10;
+    e->vbs = (7u << 10) + (1u << 12) * (size_t)e->ndiv;
+    e->tabs = malloc(((size_t)2 << e->ndiv) * sizeof *e->tabs);
+    if (!e->ib || !e->hash || !e->son || !e->O || !e->tabs) { d7zx_free(e); return NULL; }
+    /* the first block's prices, as code lengths. RULE: a literal costs 8 bits, a length code and a distance code 10
+     * bits together (here 5 and 5; only their sum is ever used), plus their extra bits. Found by scanning uniform
+     * prices (in 1/16 bits) over the first block of 7z -mx5 on 200 KB of Myst's tarball: the fixed codes' lengths part
+     * from the oracle at token 376 (3,71 then 3,19 against two literals and 4,19), d7z.c's 8.75 and 6.5 + 5 bits at
+     * token 3739, and every pair with the literal at 8 bits and the length and distance at 10 bits together gives the
+     * oracle's 8,827 tokens; the first blocks of every stream tested since agree. */
+    for (int s = 0; s < 288; s++) e->newll[s] = s < 256 ? 8 : 5;
+    for (int s = 0; s < 30; s++) e->newdl[s] = 5;
     return e;
 }
 
@@ -695,7 +891,7 @@ void d7zx_free(d7zx *e)
 {
     if (!e) return;
     free(e->ib); free(e->hash); free(e->son); free(e->ms_off); free(e->ms_np); free(e->ms_pairs);
-    free(e->O); free(e->t); free(e->ob);
+    free(e->O); free(e->t); free(e->ob); free(e->tabs);
     free(e);
 }
 
@@ -779,9 +975,10 @@ d7zx *d7zx_restore(const d7zx_snap *s, d7zx_pull_fn pull, void *ctx)
     uint8_t *ib = e->ib;
     uint32_t *hash = e->hash, *son = e->son;
     opt *O = e->O;
+    xtab *tabs = e->tabs;
     *e = s->e;
     e->pull = pull; e->ctx = ctx;
-    e->ib = ib; e->hash = hash; e->son = son; e->O = O;
+    e->ib = ib; e->hash = hash; e->son = son; e->O = O; e->tabs = tabs;
     e->ms_off = NULL; e->ms_np = NULL; e->ms_pairs = NULL; e->ms_cap = e->ms_pcap = 0;
     e->t = NULL; e->tcap = 0; e->nt = 0;
     e->ob = NULL; e->ocap = 0;
