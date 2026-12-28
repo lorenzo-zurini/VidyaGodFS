@@ -602,6 +602,9 @@ extern const vg_plugin vg_plugin_zip7;
 extern const vg_plugin vg_plugin_zstd3;
 extern const vg_plugin vg_plugin_zstddict3;
 /* (end arc-zstdlevels) */
+/* arc-lzmazoo */
+extern const vg_plugin vg_plugin_vfs4a4;
+/* (end arc-lzmazoo) */
 /* (end archives-1221) */
 const vg_plugin *const vg_plugins[] = {
     &vg_plugin_acbao,
@@ -996,6 +999,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_vfs4a,
     &vg_plugin_vfs4a2,
     &vg_plugin_vfs4a3,
+    &vg_plugin_vfs4a4,   /* arc-lzmazoo */
     &vg_plugin_vgdelta,
     &vg_plugin_vise,
     &vg_plugin_wad,
