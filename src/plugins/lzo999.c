@@ -42,6 +42,7 @@ struct lzo999 {
     /* the variant (lzo999_variant): LZO1Y's codes, the candidates a search looks at, the shorter-code rule, and LZO
      * 1's refusal of a 3-byte match of a 3-byte code after 4 literals or more */
     int y, old, v8, noopt;
+    size_t force;                /* V8: a place the parse gives a literal without a decision (0: none; place + 1) */
     size_t chain;
 };
 
@@ -160,6 +161,7 @@ static int reset(lzo999 *w, const unsigned char *d, size_t n)
     memset(w->prv2, 0, sizeof w->prv2);
     w->d = d; w->n = n; w->ins = 0; w->nt = 0; w->c_at = SIZE_MAX; w->work = 0;
     w->s_next = 0; for (int k = 0; k < 4; ++k) w->s_at[k] = SIZE_MAX;
+    w->force = 0;
     if (w->v8) {
         if (w->b3cap < n + 1) { free(w->b3); w->b3 = malloc((n + 1) * sizeof *w->b3); w->b3cap = w->b3 ? n + 1 : 0; if (!w->b3) return -1; }
         for (size_t k = 0; k <= n; ++k) w->b3[k] = 0xFFFF;
@@ -411,6 +413,7 @@ static act predict8(lzo999 *w, size_t i, size_t run, int first)
          * no dearer than the two literals */
         if (k == 2 && run >= 1 && run <= 3 && a.D <= 1024 && !first && 2 <= litcost(run, 2)) { a.L = 2; return a; }
         a.L = 0; a.D = 0;
+        if (k == 2) w->force = i + 2;   /* (two places on: both literals, no decision at the next place) */
         return a;
     }
     return a;
@@ -539,7 +542,8 @@ size_t lzo999_build(lzo999 *w, const unsigned char *dec, size_t dn, const unsign
             a.L = v ? (uint32_t)v + 1 : 0; a.D = (uint32_t)dd;
             next = UINT64_MAX;
             if (ci < cn) { if (getv(corr, cn, &ci, &g)) return SIZE_MAX; next = dp + 1 + g; }
-        } else a = w->v8 ? predict8(w, i, i - lit, first) : predict(w, i, i - lit, first);
+        } else if (w->v8 && w->force == i + 1) { a.L = 0; a.D = 0; w->force = 0; }
+        else a = w->v8 ? predict8(w, i, i - lit, first) : predict(w, i, i - lit, first);
         ++dp;
         if (!a.L) { ++i; continue; }
         if (push(w, (uint32_t)lit, (uint32_t)(i - lit), a.L, a.D, 0, kind_of(w->y, a.L, a.D, i - lit))) return SIZE_MAX;

@@ -67,6 +67,8 @@ enum { LZO999_V9 = 0, LZO999_V1997 = 1, LZO999_V8 = 2, LZO999_V8N = 3 };
  *   - the later match wins when the bytes it covers beyond the current one are at least twice the code bytes it costs
  *     beyond it (literal runs' instruction bytes counted), and it reaches further; the place gets a literal, or, two
  *     places on after a run of 1 to 3, the current match cut to 2 bytes when that code is no dearer than two literals;
+ *     when the place two on wins, BOTH places get literals: the next place is not decided again (arc-lzoexact 12-28,
+ *     found on a 30,000-byte reproducer: the oracle's literal there did not depend on the next place's matches);
  *   - the match taken: beyond 16,384, 10 to 34 bytes become one shorter when that length lies within 16,384, else
  *     exactly 10 become 8 when those lie within 2,048; then 4 to 9 bytes beyond 2,048 become one shorter when within
  *     2,048; a 3-byte match whose code takes 3 bytes is refused after a run of 4 or more; no match: a 2-byte match (within

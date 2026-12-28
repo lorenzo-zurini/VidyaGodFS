@@ -1,6 +1,6 @@
 /* test_xrdb3.c - XRDB version 3 (src/plugins/xrdb.c, arc-lzoexact): S.T.A.L.K.E.R. archives whose LZO1X files are made
  * exactly, with no fallback: by lzo999's V8 (lzo1x_999 level 8 + optimize, clean room) or by version 2's predictor with
- * no correction (version 2's exact path, inherited). Known answers of V8: 27 generated inputs (4 designed: the 128-byte
+ * no correction (version 2's exact path, inherited). Known answers of V8: 32 generated inputs (5 of a 4-symbol alphabet that need the "both literals" rule, 4 designed: the 128-byte
  * lookahead limit, a bucket filled by another 3-gram) whose streams, as liblzo2
  * 2.10's lzo1x_999 at level 8 + lzo1x_optimize made them (run once in scratch as a black-box oracle: lengths and FNV-1a
  * hashes below), V8 makes again. Archives: V8 streams, version 2 predictor streams, stored files, a shared range, an empty
@@ -70,6 +70,12 @@ static const k8a K8[] = {
     { 2, 120000, 62650, 0x6b7b18d94a9e0556ull },
     { 3, 2000, 743, 0xf75b972154272a63ull },
     { 3, 5000, 1714, 0x045f68fc85566378ull },
+    /* the 4-symbol inputs (kind 3) of 30,000 bytes and more: the reproducer of the "both literals" rule (12-28) */
+    { 3, 30000, 9715, 0x7198276a03f549bbull },
+    { 3, 100000, 32273, 0xe899f118ddddd8ccull },
+    { 3, 60000, 19376, 0x122385bb2efa6d7eull },
+    { 3, 50000, 16152, 0xad214214b799be8aull },
+    { 3, 120000, 38803, 0x3e6dd2a6f8d735a9ull },
     /* designed: the 128-byte lookahead limit (128 and 127), and 2,048 copies of a 3-gram sharing the target's bucket */
     { 10, 9000, 8790, 0x543afca091995883ull },
     { 11, 9000, 8786, 0x54294ff5b3d15997ull },
