@@ -6,6 +6,7 @@
 #include "lzopro.h"   // (arc-oodle-d: the UECHUNK 5 case builds its blocks with it)
 #include "lzo1x1.h"   // (arc-lzoexact: the DUNIA 3 and JADEBIN 2 case builds its streams with it)
 #include "qlz14.h"    // (arc-lzmazoo: the VFS4A 4 case builds its QuickLZ 1.4 streams with it)
+#include "lzlibenc.h" // (arc-lzmazoo: the LZIP 2 case builds its member with it)
 #include "test_guard.h"
 #include <random>
 #include <sys/wait.h>
@@ -19849,4 +19850,51 @@ TEST(arc_lzmazoo_vfs4a4_quicklz14_through_the_host) {
     CHECK(C3 == C && R3.size() > Rc.size() * 4);
     auto Out = plugins::CodedSource(*V4, std::make_shared<MemByteSource>(C3), std::make_shared<MemByteSource>(R3), Err, { std::make_shared<MemByteSource>(H) });
     CHECK(!Out);
+}
+
+// arc-lzmazoo: XZ 4 and LZIP 2 through the host (their own tests: test_xz.c case_v4, test_lzip.c case_v2). An .xz file
+// of one block at --lzma2=preset=6e,lc=4,pb=0 (liblzma's options: xz 5.4.5's release tarball's settings), which XZ 3
+// keeps raw: XZ 4 decodes it with a record of layout only (VGXZREC4, record_kept 0) and CodedSource makes it again bit
+// for bit. An lzip file of lzlib's -6 member (lzlibenc.h, lzip's own encoder), which LZIP 1 keeps raw: LZIP 2 makes it
+// (VGLZIPR2, record_kept 0).
+TEST(arc_lzmazoo_xz4_and_lzip2_through_the_host) {
+    std::vector<uint8_t> D = AcText(60000, 31);
+    for (size_t I = 0; I < D.size(); I += 37) D[I] = uint8_t(I * 2654435761u >> 13);
+    auto ReadVec = [](void *Cx, uint64_t At, void *Buf, size_t N) { std::memcpy(Buf, static_cast<std::vector<uint8_t> *>(Cx)->data() + At, N); return VG_OK; };
+    {   // ---- XZ
+        lzma_options_lzma O;
+        lzma_lzma_preset(&O, 6 | LZMA_PRESET_EXTREME);
+        O.lc = 4; O.pb = 0;
+        lzma_filter F[2] = { { LZMA_FILTER_LZMA2, &O }, { LZMA_VLI_UNKNOWN, nullptr } };
+        lzma_stream Z = LZMA_STREAM_INIT;
+        CHECK(lzma_stream_encoder(&Z, F, LZMA_CHECK_SHA256) == LZMA_OK);
+        std::vector<uint8_t> X(D.size() + 4096);
+        Z.next_in = D.data(); Z.avail_in = D.size(); Z.next_out = X.data(); Z.avail_out = X.size();
+        CHECK(lzma_code(&Z, LZMA_FINISH) == LZMA_STREAM_END);
+        X.resize(X.size() - Z.avail_out);
+        lzma_end(&Z);
+        NxCoded A = NxRound("XZ", 4, X);
+        CHECK(A.Ok && A.C == D && A.R.size() < 200 && A.R.size() >= 40 && std::memcmp(A.R.data() + A.R.size() - 40, "VGXZREC4", 8) == 0);
+        const vg_plugin *X4 = plugins::Find("XZ", 4), *X3 = plugins::Find("XZ", 3);
+        CHECK(X4 && X3 && X4->record_kept);
+        if (X4 && X3) {
+            vg_reader Rr{ &A.R, A.R.size(), ReadVec };
+            CHECK(X4->record_kept(&Rr) == 0);
+            NxCoded B = NxRound("XZ", 3, X);
+            CHECK(B.Ok && B.R.size() > X.size());   // version 3: the block kept raw
+        }
+    }
+    {   // ---- LZIP
+        std::vector<uint8_t> M(D.size() + 4096);
+        size_t On = M.size();
+        CHECK(lzlibenc_member(D.data(), D.size(), 1 << 23, 36, M.data(), &On) == 0);
+        M.resize(On);
+        NxCoded A = NxRound("LZIP", 2, M);
+        CHECK(A.Ok && A.C == D && A.R.size() < 200 && std::memcmp(A.R.data() + A.R.size() - 40, "VGLZIPR2", 8) == 0);
+        const vg_plugin *L2 = plugins::Find("LZIP", 2);
+        CHECK(L2 && L2->record_kept);
+        if (L2) { vg_reader Rr{ &A.R, A.R.size(), ReadVec }; CHECK(L2->record_kept(&Rr) == 0); }
+        NxCoded B = NxRound("LZIP", 1, M);
+        CHECK(B.Ok && B.R.size() > M.size() - 100);   // version 1: the stream kept
+    }
 }
