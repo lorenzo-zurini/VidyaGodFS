@@ -938,7 +938,7 @@ static void case_goo(void)
     free(c.p); free(r.p); free(all.p); free(want.p);
 }
 
-/* ---- ZSTD 3: every level of 1.5.7, 1.5.5, 1.5.2 and 1.4.8 ---------------------------------------------------------- */
+/* ---- ZSTD 3: every level of 1.5.7, 1.5.5, 1.5.2, 1.4.8 and 1.4.5 ------------------------------------------------- */
 
 typedef struct trel {
     unsigned release;
@@ -952,6 +952,7 @@ static const trel TREL[] = {
     { 10505, zs155_enc_open, zs155_enc_step, zs155_enc_close, zs155_enc_once },
     { 10502, zs152_enc_open, zs152_enc_step, zs152_enc_close, zs152_enc_once },
     { 10408, zs148_enc_open, zs148_enc_step, zs148_enc_close, zs148_enc_once },
+    { 10405, zs145_enc_open, zs145_enc_step, zs145_enc_close, zs145_enc_once },
 };
 static const trel *trel_of(unsigned release) { for (size_t i = 0; i < sizeof TREL / sizeof TREL[0]; ++i) if (TREL[i].release == release) return &TREL[i]; return NULL; }
 
@@ -990,7 +991,8 @@ static void case_v3(void)
 {
     CHECK(P3 != NULL && PD3 != NULL && P3->decode && P3->encoder_open && P3->nsides == 0 && PD3->nsides == 1 && PD3->decode_sides);
     if (!P3 || !PD3) return;
-    /* KNOWN ANSWERS: the frames each release's own libzstd (built from its release tarball) makes of these contents, their
+    /* KNOWN ANSWERS: the frames each release's own libzstd (built from its release tarball: 1.5.7, 1.5.5, 1.5.2, 1.4.8 and
+     * 1.4.5, whose levels other than 19 arc-zstdlevels added) makes of these contents, their
      * size, CRC-32 and descriptor; our adapted encoder of that release must make the same bytes, and ZSTD 3 must make each
      * again from its content by that path. Modes as rel_frame's. Level 3 of each release (the command line's default),
      * the census's paths (1.5.7 level 7 ZSTD_compress2 without the size: OpenRCT2; 1.5.7 level 3 in one call: Blender;
@@ -1022,6 +1024,9 @@ static void case_v3(void)
         { 10408, 6, 'O', 0, 'r', 250000, 43, 61114, 0x37caba84u, 0xa0, 1 },
         { 10408, 17, 'C', 1, 't', 300000, 44, 209386, 0xe03078d7u, 0xa4, 1 },
         { 10408, 4, 'E', 1, 'r', 393216, 45, 98532, 0x344d99bbu, 0xa4, 1 },
+        { 10405, 3, 'S', 1, 't', 300000, 51, 216218, 0x0bb924ceu, 0xa4, 1 },
+        { 10405, 1, 'O', 0, 'r', 200000, 52, 50765, 0x85493a36u, 0xa0, 1 },
+        { 10405, 9, 'C', 1, 't', 300000, 53, 215753, 0x18c0b4d8u, 0xa4, 1 },
         { 10505, 6, 'E', 1, 'r', 3145728, 27, 765732, 0x12e5e1b9u, 0x84, 0 },
         { 10502, 6, 'E', 1, 'r', 3145728, 27, 765668, 0xcd71844cu, 0x84, 1 },
     };
@@ -1129,8 +1134,9 @@ static void case_v3(void)
         }
         free(d); free(e);
     }
-    /* RECORDS OF LAYOUT 3 THAT NAME WHAT VERSION 3 DOES NOT MAKE are refused at open: a level over 19, a level of 1.4.5
-     * other than 19, CALL for 1.4.5 (it has no ZSTD_compress2), ONCE and CALL together, a release it does not have */
+    /* RECORDS OF LAYOUT 3 THAT NAME WHAT VERSION 3 DOES NOT MAKE are refused at open: a level over 19 or under 1, a level
+     * of 1.3.7 other than 19, CALL for 1.3.7 (its adapted encoder has no ZSTD_compress2), ONCE and CALL together, a
+     * release it does not have */
     {
         unsigned char *d = records(100000, 71);
         ptest_buf b = { 0 }, c, r;
@@ -1166,11 +1172,11 @@ static void case_v3(void)
             CHECK(P3->record_kept(&rs[1]) == UINT64_MAX);
             free(x.p);
         }
-        /* 1.4.5 at level 3 (it keeps level 19 alone), and 1.4.5 by CALL: the release field rewritten (10405: 0xa5 0x51) */
+        /* 1.3.7 at level 3 (it keeps level 19 alone), and 1.3.7 by CALL: the release field rewritten (10307: 0xc3 0x50) */
         {
             ptest_buf x = { 0 };
             b_put(&x, r.p, r.n);
-            x.p[at_rel] = 0xa5; x.p[at_rel + 1] = 0x51;
+            x.p[at_rel] = 0xc3; x.p[at_rel + 1] = 0x50;
             ptest_mem cm, rm, dm;
             vg_reader rs[3];
             CHECK(z_open(P3, &c, &x, NULL, 0, &cm, &rm, &dm, rs, err) == NULL);
@@ -1266,7 +1272,7 @@ int main(int argc, char **argv)
     case_refused();
     fprintf(stderr, "ZSTD 2: 1.5.2's level 9\n");
     case_goo();
-    fprintf(stderr, "ZSTD 3: every level of 1.5.7, 1.5.5, 1.5.2 and 1.4.8\n");
+    fprintf(stderr, "ZSTD 3: every level of 1.5.7, 1.5.5, 1.5.2, 1.4.8 and 1.4.5\n");
     case_v3();
     return PTEST_DONE();
 }

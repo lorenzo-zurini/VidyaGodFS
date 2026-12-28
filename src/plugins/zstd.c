@@ -19,31 +19,37 @@
  * (3: 1.5.2, at level 9 alone, never ONCE, the content size in the header, no dictionary; the others at level 19). Version 2
  * closes layout 2 alone; ZSTD 1 and ZSTDDICT 1 write and close layout 1 alone, as they always did.
  *
- * VERSION 3 (ZSTD 3 and ZSTDDICT 3, arc-zstdlevels, 12-28) makes ordinary zstd frames again: every level 1 to 19 of four
+ * VERSION 3 (ZSTD 3 and ZSTDDICT 3, arc-zstdlevels, 12-28) makes ordinary zstd frames again: every level 1 to 19 of five
  * libzstd releases whose compressors are adapted whole (every strategy: fast, dfast, greedy, lazy, lazy2, btlazy2, btopt,
- * btultra, btultra2), 1.5.7 (zstd157/zs157.c), 1.5.5 (zstd155/zs155.c), 1.5.2 (zstd152/zs152.c) and 1.4.8 (zstd148/
- * zs148.c), each by three paths: STREAM (the streaming calls, pieces with the end after them or, ENDLAST, with the last of
- * them: the zstd command line), CALL (ZSTD_compress2: the whole content at once; the zstd 1.5.5 command line run with
- * -T1 or --single-thread makes these bytes too, checked on systemd's afl-corrupted-journals.tar.zst) and ONCE
- * (ZSTD_compress, ZSTD_compressCCtx, ZSTD_compress_usingDict: one pass, the dictionary loaded afresh). It keeps every exact path of version 2 (USER 12-28: every new version carries all exact
- * paths), tried first in version 2's order, and refuses a frame no path makes (a plugin gap), as version 2 does. Levels
- * 20 to 22 and the negative levels are not tried (no frame in the library needs them; the encoders keep them). What made
- * the library's frames (arc-zstdlevels' census, zstdlevels.md): systemd's test files (1.5.2, 1.5.4 or 1.5.5, 1.4.7 to
- * 1.5.0 at level 19, the zstd command line), OpenRCT2's .park files (1.5.7 level 7, ZSTD_compress2 without the content
- * size), Blender's .blend files (1.5.7 level 3, one call per frame), and version 2's own.
+ * btultra, btultra2), 1.5.7 (zstd157/zs157.c), 1.5.5 (zstd155/zs155.c), 1.5.2 (zstd152/zs152.c), 1.4.8 (zstd148/zs148.c)
+ * and 1.4.5 (zstd145/zs145.c), each by three paths: STREAM (the streaming calls, pieces with the end after them or,
+ * ENDLAST, with the last of them: the zstd command line), CALL (ZSTD_compress2: the whole content at once; the zstd 1.5.5
+ * command line run with -T1 or --single-thread makes these bytes too, checked on systemd's afl-corrupted-journals.tar.zst)
+ * and ONCE (ZSTD_compress, ZSTD_compressCCtx, ZSTD_compress_usingDict: one pass, the dictionary loaded afresh). Other
+ * releases' frames are made where their bytes are one of these releases' (checked with the real libraries on a 3 MB source
+ * tarball: 1.4.2 to 1.4.4 make 1.4.5's at every level, 1.4.7 and 1.4.9 make 1.4.8's, 1.5.1 makes 1.5.2's, 1.5.4 makes
+ * 1.5.5's or 1.5.2's, 1.5.6 makes 1.5.5's up to level 12, 1.5.0 makes 1.4.8's at levels 1 and 3). It keeps every exact
+ * path of version 2 (USER 12-28: every new version carries all exact paths), tried first in version 2's order, and refuses
+ * a frame no path makes (a plugin gap), as version 2 does. Levels 20 to 22 and the negative levels are not tried (no frame
+ * in the library needs them; the encoders keep them), nor 1.3.7 at levels other than 19. What made the library's frames
+ * (arc-zstdlevels' census, zstdlevels.md): systemd's test files (level 19 of 1.5.2, 1.5.5 and 1.4.8, the zstd command
+ * line), OpenRCT2's .park files (1.5.7 level 7, ZSTD_compress2 without the content size), Blender's .blend files (1.5.7
+ * level 3, one call per frame), Luigi's Mansion Recompiled's pipeline cache (1.5.7 level 19 by ZSTD_compress2), and version
+ * 2's own (Tears of the Kingdom, World of Goo 2).
  *   THE SEARCH, before any encoder runs: the header's window (a frame that states one is tried only by the candidates
  * whose window it is), a single-segment frame only by candidates whose window holds its content, and one candidate per
  * release, path and set of compression parameters for this content (levels that come to the same parameters make the same
  * bytes). Each candidate then runs until its first byte that differs: a streamed one is fed a block at a time over the
  * first MiB, a one-call one is given room for its first block and a block more (it writes that block and stops), so a
- * wrong candidate costs about one block of encoding. At worst a frame costs one run per candidate left (CAND_MAX at most;
- * 7 of version 2's paths and up to 4 releases x 19 levels x 3 or 4 paths) and one whole run for the path that makes it.
- * The file's last made path is tried first, so a file of many frames by one encoder pays the search once.
+ * wrong candidate costs about one block of encoding. At worst a frame costs one run per candidate left (CAND_MAX at most:
+ * 7 of version 2's paths and up to 5 releases x 19 levels x 3 paths, 4 for a content of whole blocks) and one whole run for
+ * the path that makes it. The file's last made path is tried first, then its release and level by the other paths, so a
+ * file of many frames by one encoder pays the search once.
  *   RECORD, LAYOUT 3: layout 2's index with the trailer "VGZSREC3": per made unit the RELEASE (10307 1.3.7, 10405 1.4.5,
  * 10408 1.4.8, 10502 1.5.2, 10505 1.5.5, 10507 1.5.7) in place of layout 2's libzstd number, the flags (layout 2's, and bit 5
  * CALL, bit 6 ENDLAST; neither ONCE nor CALL: STREAM), the level and the segment CRCs. A new layout because layout 2's
- * readers allow neither these releases nor these levels. 1.3.7 and 1.4.5 at level 19 alone; the others at levels 1 to 19.
- * Version 3 closes layout 3 alone.
+ * readers allow neither these releases nor these levels. 1.3.7 at level 19 alone, STREAM or ONCE; the others at levels 1
+ * to 19 by any path. Version 3 closes layout 3 alone.
  *
  *   ZSTD      frames that need no dictionary. It reads no side inputs.
  *   ZSTDDICT  frames made with a dictionary. SIDE INPUT 1 (nsides = 1) is the dictionary: a zstd dictionary (magic
@@ -127,8 +133,8 @@ static const unsigned char MAGIC3[8] = { 'V', 'G', 'Z', 'S', 'R', 'E', 'C', '3' 
 #define BLOCK (128u << 10)        /* libzstd's block */
 
 /* the encoders, by the number layouts 1 and 2 give a made unit's libzstd (0 to 3) and ZSTD 3's two more (4, 5); layout 3
- * names each by its release (major * 10000 + minor * 100 + patch); `all`: it keeps every strategy (levels 1 to 19 tried),
- * else level 19 alone (1.5.2's level 9 aside); `call`: it has ZSTD_compress2 */
+ * names each by its release (major * 10000 + minor * 100 + patch); `all`: it keeps every strategy (levels 1 to 19 tried;
+ * 1.4.5 since arc-zstdlevels), else level 19 alone (1.3.7); `call`: its engine has ZSTD_compress2 */
 typedef struct zrel {
     unsigned release;
     int all, call;
@@ -140,7 +146,7 @@ typedef struct zrel {
     void (*cparams)(const vgzs_cfg *, size_t, unsigned *);
 } zrel;
 static const zrel REL[NREL] = {
-    { 10405, 0, 0, zs145_enc_open, zs145_enc_step, zs145_enc_close, zs145_enc_once, zs145_window_log, NULL },
+    { 10405, 1, 1, zs145_enc_open, zs145_enc_step, zs145_enc_close, zs145_enc_once, zs145_window_log, zs145_cparams },
     { 10307, 0, 0, zs137_enc_open, zs137_enc_step, zs137_enc_close, zs137_enc_once, zs137_window_log, NULL },
     { 10507, 1, 1, zs157_enc_open, zs157_enc_step, zs157_enc_close, zs157_enc_once, zs157_window_log, zs157_cparams },
     { 10502, 1, 1, zs152_enc_open, zs152_enc_step, zs152_enc_close, zs152_enc_once, zs152_window_log, zs152_cparams },
@@ -602,7 +608,7 @@ static unsigned window_log(const cand *k, const vgzs_cfg *c, size_t nd)
 static int legacy(const cand *k)
 {
     if (k->flags & F_ENDLAST) return 0;
-    if (k->ver <= 1) return k->level == 19 && !(k->flags & F_CALL);          /* 1.4.5, 1.3.7: STREAM or ONCE */
+    if (k->ver <= 1) return k->level == 19 && !(k->flags & F_CALL);          /* 1.4.5, 1.3.7: STREAM or ONCE at level 19 */
     if (k->ver == 2) return k->level == 19 && (k->flags & (F_CALL | F_ONCE));  /* 1.5.7: ZSTD_compress2 or ONCE */
     if (k->ver == V152) return k->level == V152_LEVEL && (k->flags & F_CALL); /* 1.5.2: level 9 by ZSTD_compress2 */
     return 0;
@@ -658,13 +664,13 @@ static size_t enc_once(const cand *k, uint64_t usize, const zdict *dict, const v
 
 /* the candidates for a frame, most likely first (after `first`: the file's last made frame's). Version 1: level 19 (the
  * adapted encoders' btopt, btultra and btultra2); version 2: also 1.5.2's level 9 (ZSTD_compress2), first, for a frame that
- * gives its content size and needs no dictionary; version 3: those, then every level 1 to 19 of 1.5.7, 1.5.5, 1.5.2 and
- * 1.4.8 in each of their paths (STREAM, CALL, ONCE), level 19 first, then level 3 (the zstd command line's default), then
+ * gives its content size and needs no dictionary; version 3: those, then every level 1 to 19 of 1.5.7, 1.5.5, 1.5.2, 1.4.8
+ * and 1.4.5 in each of their paths (STREAM, ENDLAST, CALL, ONCE), level 19 first, then level 3 (the zstd command line's default), then
  * the others. Version 3 drops before any encoder runs a candidate whose window the frame's header rules out (a frame that
  * states its window, or a single-segment frame longer than the candidate's window) and one whose compression parameters for
  * this content are a candidate's already listed (the same release and path at the same parameters makes the same bytes).
  * Returns how many (at most CAND_MAX). */
-#define CAND_MAX 400
+#define CAND_MAX 600
 static int cand_fits(const cand *k, const zunit *wu, uint64_t us, const zdict *dict, const cand *last);
 static int candidates(const zunit *u, int usedict, const cand *first, int v, const zdict *dict, cand *out)
 {
@@ -692,7 +698,7 @@ static int candidates(const zunit *u, int usedict, const cand *first, int v, con
     if (usedict) ADD(1, 0);
 #undef ADD
     if (v >= 3) {
-        static const unsigned order19[4] = { V152, V155, 2, V148 }, order[4] = { 2, V155, V152, V148 };
+        static const unsigned order19[5] = { V152, V155, 2, V148, 0 }, order[5] = { 2, V155, V152, V148, 0 };
         const zdict *d = usedict && dict && dict->p ? dict : NULL;
         size_t nd = d ? d->n : 0;
         int whole = u->usize > 0 && u->usize % BLOCK == 0;
@@ -702,7 +708,7 @@ static int candidates(const zunit *u, int usedict, const cand *first, int v, con
         for (int l = LEVEL_MIN; l <= LEVEL_MAX; ++l) if (l != 19 && l != 3) levels[nl++] = l;
         for (int li = 0; li < nl; ++li) {
             int level = levels[li];
-            for (int ri = 0; ri < 4; ++ri) {
+            for (int ri = 0; ri < 5; ++ri) {
                 unsigned ver = li == 0 ? order19[ri] : order[ri];
                 static const unsigned modes[4] = { 0, F_ENDLAST, F_CALL, F_ONCE };   /* (the streamed paths first: bounded memory) */
                 for (int mi = 0; mi < 4; ++mi) {
@@ -1099,7 +1105,7 @@ static int first_block_ok(const unsigned char *frame, uint64_t nf, uint64_t usiz
 
 /* v: 1 (ZSTD 1, ZSTDDICT 1: a model or raw unit where no exact path makes the frame, layout 1), 2 (ZSTD 2, ZSTDDICT 2: every
  * exact path, 1.5.2's level 9 among them; no model or kept frame: else refused; layout 2) or 3 (ZSTD 3, ZSTDDICT 3: version
- * 2's exact paths and every level 1 to 19 of 1.5.7, 1.5.5, 1.5.2 and 1.4.8; else refused; layout 3) */
+ * 2's exact paths and every level 1 to 19 of 1.5.7, 1.5.5, 1.5.2, 1.4.8 and 1.4.5; else refused; layout 3) */
 static int decode_common(const vg_reader *c, const zdict *dict, int v, vg_writer *content, vg_writer *record, char *err, size_t errlen)
 {
     int v2 = v >= 2;
@@ -1440,8 +1446,8 @@ const vg_plugin vg_plugin_zstddict2 = {
 const vg_plugin vg_plugin_zstd3 = {
     VG_PLUGIN_ABI, "ZSTD", 3,
     "zstd file (frames without a dictionary): its decoded bytes as one file; every frame made again exactly, by version 2's "
-    "paths or by any level 1 to 19 of zstd 1.5.7, 1.5.5, 1.5.2 or 1.4.8 (streamed, ZSTD_compress2 or one pass), else the "
-    "file is refused (no model, no fallback)",
+    "paths or by any level 1 to 19 of zstd 1.5.7, 1.5.5, 1.5.2, 1.4.8 or 1.4.5 (streamed, ZSTD_compress2 or one pass), else "
+    "the file is refused (no model, no fallback)",
     zs_recognise, zstd_list, zstd3_decode, zstd3_encoded_size, zstd3_encoder_open, zstd_encode, zstd_encoder_close,
     0, NULL, NULL, NULL, NULL   /* no side inputs */,
     .record_kept = zstd3_record_kept
@@ -1451,8 +1457,8 @@ const vg_plugin vg_plugin_zstd3 = {
 const vg_plugin vg_plugin_zstddict3 = {
     VG_PLUGIN_ABI, "ZSTDDICT", 3,
     "zstd file whose frames need a dictionary (side input 1: the dictionary, named by its ID): its decoded bytes as one "
-    "file; every frame made again exactly, by version 2's paths or by any level 1 to 19 of zstd 1.5.7, 1.5.5, 1.5.2 or "
-    "1.4.8 (the dictionary attached or loaded), else the file is refused (no model, no fallback)",
+    "file; every frame made again exactly, by version 2's paths or by any level 1 to 19 of zstd 1.5.7, 1.5.5, 1.5.2, 1.4.8 "
+    "or 1.4.5 (the dictionary attached or loaded), else the file is refused (no model, no fallback)",
     zs_recognise, NULL, NULL, NULL, NULL, zstd_encode, zstd_encoder_close,
     1, zdict_list_sides, zdict3_decode_sides, zdict3_encoded_size_sides, zdict3_encoder_open_sides,
     .record_kept = zdict3_record_kept

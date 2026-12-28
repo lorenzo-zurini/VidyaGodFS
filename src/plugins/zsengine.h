@@ -1,7 +1,7 @@
 /* zsengine.h - the zstd encoders adapted from libzstd releases as plain calls, one file per release under names of its own
  * (zs145_ and so on, so that versions never meet; the engine at the end of each implements this header for it):
  *   zstd137/zs137.c  1.3.7, level 19 alone (btopt, btultra, btultra2)
- *   zstd145/zs145.c  1.4.5, level 19 alone
+ *   zstd145/zs145.c  1.4.5, every strategy (level 19 alone until arc-zstdlevels added its other strategies)
  *   zstd148/zs148.c  1.4.8, every strategy (arc-zstdlevels 12-28: levels 1 to 22 and the negative levels)
  *   zstd150/zs150.c  1.5.0's level 1 (FR3)
  *   zstd152/zs152.c  1.5.2, every strategy (its lazy strategies and row match finder from arc-goozstd, its fast and
@@ -9,7 +9,7 @@
  *   zstd155/zs155.c  1.5.5, every strategy (arc-zstdlevels)
  *   zstd157/zs157.c  1.5.7, every strategy (its fast, double-fast and lazy strategies and long-distance matching added by
  *                    arc-zstdlevels)
- * Callers pass the levels each keeps (1.3.7 and 1.4.5: 19 alone; 1.5.0: 1 alone).
+ * Callers pass the levels each keeps (1.3.7: 19 alone; 1.5.0: 1 alone).
  *
  * An ENCODER makes one zstd frame from bytes fed to it in pieces, as libzstd's streaming compressor makes it: a compression
  * level, the dictionary (a zstd dictionary or raw content: libzstd tells them apart) and how it is used, and the frame's
@@ -73,7 +73,8 @@ size_t zs145_enc_once(const vgzs_cfg *c, const void *dict, size_t ndict, const v
 size_t zs137_enc_once(const vgzs_cfg *c, const void *dict, size_t ndict, const void *src, size_t n, void *dst, size_t cap);
 /* 1.5.7: VGZS_LOAD as above; VGZS_ATTACH as ZSTD_compress2 makes it (1.5.x reads the whole content in place too) */
 size_t zs157_enc_once(const vgzs_cfg *c, const void *dict, size_t ndict, const void *src, size_t n, void *dst, size_t cap);
-/* 1.5.2, 1.5.5 and 1.4.8: the same as 1.5.7's (1.4.8's ZSTD_compress2 makes the frame in one pass in place too) */
+/* 1.5.2, 1.5.5 and 1.4.8: the same as 1.5.7's (1.4.8's ZSTD_compress2 makes the frame in one pass in place too); 1.4.5's
+ * VGZS_ATTACH (arc-zstdlevels) is ZSTD_compress2 too */
 size_t zs152_enc_once(const vgzs_cfg *c, const void *dict, size_t ndict, const void *src, size_t n, void *dst, size_t cap);
 size_t zs148_enc_once(const vgzs_cfg *c, const void *dict, size_t ndict, const void *src, size_t n, void *dst, size_t cap);
 size_t zs155_enc_once(const vgzs_cfg *c, const void *dict, size_t ndict, const void *src, size_t n, void *dst, size_t cap);
@@ -87,6 +88,7 @@ unsigned zs155_window_log(const vgzs_cfg *c, size_t ndict);
 /* (arc-zstdlevels) the compression parameters the encoder takes for c (as window_log): window, chain, hash and search logs,
  * the shortest match, the target length and the strategy (1 fast ... 9 btultra2), in that order; the releases that keep
  * every strategy */
+void zs145_cparams(const vgzs_cfg *c, size_t ndict, unsigned out[7]);
 void zs148_cparams(const vgzs_cfg *c, size_t ndict, unsigned out[7]);
 void zs152_cparams(const vgzs_cfg *c, size_t ndict, unsigned out[7]);
 void zs155_cparams(const vgzs_cfg *c, size_t ndict, unsigned out[7]);
