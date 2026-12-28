@@ -1,4 +1,4 @@
-/* nsis.c - the NSIS format plugin, version 1 (vgplugin.h): Nullsoft Scriptable Install System installers and
+/* nsis.c - the NSIS format plugin, versions 1 and 2 (vgplugin.h): Nullsoft Scriptable Install System installers and
  * uninstallers (a Windows program, the "exehead" stub, with the installer's data after it). A coded format over
  * segrec.h: the content is the stub, the installer's header (its compiled script) and every file the installer carries,
  * each as it really is; the record keeps the rest and each compressor's settings. It reads no side inputs.
@@ -32,6 +32,13 @@
  * setting | 256 with an end mark; record = the 5 property bytes) or SR_KEEP (no encoder here makes it); SOLID: one coded
  * segment (or SR_KEEP) for the stream; then SR_RAW for the CRC and everything after it. Settings (K_LZMA's arg): 0 the
  * LZMA SDK 4.x pricing, normal, BT4, 64 fast bytes (NSIS 2.07 and later); 1 the same with the SDK 9.20's pricing.
+ *
+ * VERSION 2 (arc-lzmazoo; record magic "VGNSIS02", otherwise version 1's layout): version 1's settings and setting 2,
+ * the LZMA SDK 4.x's max mode with 64 fast bytes (lzma_sdk4max_encode; 7-Zip 3.09 to 4.20's a=2), which NSIS 2.06's
+ * makensis used: glidewrapper's uninstaller's solid stream (9,205 bytes in, an 8 MiB dictionary, an end mark) is made
+ * bit for bit. No fallback: a stream that decodes but that no setting (or NSIS's bzip2, or the deflate units) makes again
+ * refuses the installer, where version 1 keeps its bytes (SR_KEEP); version 2 writes no SR_KEEP. Each version reads
+ * only its own records.
  *
  * Bounds: a coded block or stream of at most SR_MAX_SEG (64 MiB) bytes and as much decoded (a larger one is kept raw
  * and its files not listed), at most 2^20 blocks, the firstheader within 64 MiB after the stub's sections. NSIS 1.x
@@ -203,9 +210,11 @@ static int decode_mem(int method, const unsigned char *src, size_t n, unsigned c
 
 /* ---- the encoders ------------------------------------------------------------------------------------------------ */
 
-typedef struct lzset { int sdk4, fb, algo, bt, hb; } lzset;
-static const lzset LZSET[] = { { 1, 64, 1, 1, 4 }, { 0, 64, 1, 1, 4 } };
-#define NLZSET (sizeof LZSET / sizeof LZSET[0])
+typedef struct lzset { int sdk4, fb, algo, bt, hb, max; } lzset;
+/* the settings: 0 and 1 version 1's, 2 (version 2) the LZMA SDK 4.x's max mode with 64 fast bytes (NSIS 2.06) */
+static const lzset LZSET[] = { { 1, 64, 1, 1, 4, 0 }, { 0, 64, 1, 1, 4, 0 }, { 1, 64, 1, 1, 4, 1 } };
+#define NLZSET1 2u
+#define NLZSET2 3u
 
 /* the LZMA block of setting s (end mark em) and properties props made from c[0, cn) into out (n bytes exactly): VG_OK
  * when it is n bytes long */
@@ -221,7 +230,8 @@ static int lzma_make(const lzset *s, int em, const unsigned char *props, const u
     if (!tmp) return VG_ERR;
     size_t ol = cap;
     uint8_t pr[5];
-    int r = s->sdk4 ? lzma_sdk4_encode(c, cn, dict, (int)(p0 % 9), (int)(p0 / 9 % 5), (int)(p0 / 45), s->fb, s->algo, s->bt, s->hb, em, pr, tmp, &ol)
+    int r = s->max ? lzma_sdk4max_encode(c, cn, dict, (int)(p0 % 9), (int)(p0 / 9 % 5), (int)(p0 / 45), s->fb, em, pr, tmp, &ol)
+          : s->sdk4 ? lzma_sdk4_encode(c, cn, dict, (int)(p0 % 9), (int)(p0 / 9 % 5), (int)(p0 / 45), s->fb, s->algo, s->bt, s->hb, em, pr, tmp, &ol)
                     : lzma_sdk920_encode(c, cn, dict, (int)(p0 % 9), (int)(p0 / 9 % 5), (int)(p0 / 45), s->fb, s->algo, s->bt, s->hb, em, pr, tmp, &ol);
     int ok = r == 0 && ol == n - 5;
     if (ok) { memcpy(out, props, 5); memcpy(out + 5, tmp, ol); }
@@ -246,15 +256,17 @@ static void g_free(void *s)
     gst *g = s;
     if (g) { vgu_cursor_free(g->cur); bz2x_enc_free(g->bz); free(g); }
 }
-static int g_check(const sr_seg *s, char *err, size_t errlen)
+static int g_check_v(const sr_seg *s, uint32_t nset, char *err, size_t errlen)
 {
     int ok = 0;
     if (s->kind == K_DEFLATE) ok = s->arg != 0 && s->arg <= s->n && s->r_n != 0;
     else if (s->kind == K_BZIP2) ok = (s->arg & 15) >= 1 && (s->arg & 15) <= 9 && (s->arg >> 4) <= 1 && s->r_n == 0;
-    else if (s->kind == K_LZMA) ok = (s->arg & 255) < NLZSET && (s->arg >> 8) <= 1 && s->r_n == 5;
+    else if (s->kind == K_LZMA) ok = (s->arg & 255) < nset && (s->arg >> 8) <= 1 && s->r_n == 5;
     if (!ok) { sr_seterr(err, errlen, WHO ": a segment's sizes do not fit its kind"); return VG_ERR; }
     return VG_OK;
 }
+static int g_check(const sr_seg *s, char *err, size_t errlen) { return g_check_v(s, NLZSET1, err, errlen); }
+static int g_check2(const sr_seg *s, char *err, size_t errlen) { return g_check_v(s, NLZSET2, err, errlen); }
 static int gen(void *state, sr_src *src, uint64_t i, const sr_seg *s, const unsigned char *content, const unsigned char *rec,
                unsigned char *out, char *err, size_t errlen)
 {
@@ -298,6 +310,7 @@ static int gen(void *state, sr_src *src, uint64_t i, const sr_seg *s, const unsi
 }
 
 static const sr_plugin SP = { WHO, { 'V', 'G', 'N', 'S', 'I', 'S', '0', '1' }, 3, gen, g_new, g_free, g_check };
+static const sr_plugin SP2 = { WHO, { 'V', 'G', 'N', 'S', 'I', 'S', '0', '2' }, 3, gen, g_new, g_free, g_check2 };
 
 /* ---- the installer's layout ------------------------------------------------------------------------------------- */
 
@@ -710,7 +723,8 @@ out:
 
 /* one coded block or stream [at, at + n): put coded (its stream is `used` bytes of it; the rest after it raw), kept, or
  * (when it does not decode) raw. The stream's decoded bytes are what the content gets. */
-static int put_coded(sr_build *b, const vg_reader *c, const nsarc *A, uint64_t at, uint64_t n, vgz_search *zs, char *err, size_t errlen)
+static int put_coded(sr_build *b, const vg_reader *c, const nsarc *A, uint64_t at, uint64_t n, vgz_search *zs, int ver, char *err,
+                     size_t errlen)
 {
     if (n > SR_MAX_SEG) return sr_raw(b, c, at, n, err, errlen);
     unsigned char *s = grab(c, at, n), *o = NULL;
@@ -733,22 +747,26 @@ static int put_coded(sr_build *b, const vg_reader *c, const nsarc *A, uint64_t a
         }
         free(cont.p); free(rec.p);
         if (r < 0) goto out;
+        if (!r && ver >= 2) { sr_seterr(err, errlen, WHO ": a deflate stream the deflate units do not make again (a plugin gap)"); goto out; }
         if (!r && sr_keep(b, s, used, o, on, err, errlen) != VG_OK) goto out;
     } else if (A->method == M_BZIP2) {
         uint32_t arg = 9u | (uint32_t)sub << 4;
         int r = sr_check(b, sr_build_count(b), K_BZIP2, arg, s, used, o, on, NULL, 0, err, errlen);
         if (r < 0) goto out;
         if (r) { if (sr_put(b, K_BZIP2, arg, used, o, on, NULL, 0, err, errlen) != VG_OK) goto out; }
+        else if (ver >= 2) { sr_seterr(err, errlen, WHO ": a bzip2 stream NSIS's bzip2 does not make again (a plugin gap)"); goto out; }
         else if (sr_keep(b, s, used, o, on, err, errlen) != VG_OK) goto out;
     } else {
         int r = 0;
         uint32_t arg = 0;
-        for (uint32_t k = 0; k < NLZSET && !r; ++k) {
+        const uint32_t nset = ver >= 2 ? NLZSET2 : NLZSET1;
+        for (uint32_t k = 0; k < nset && !r; ++k) {
             arg = k | (uint32_t)sub << 8;
             r = sr_check(b, sr_build_count(b), K_LZMA, arg, s, used, o, on, s, 5, err, errlen);
             if (r < 0) goto out;
         }
         if (r) { if (sr_put(b, K_LZMA, arg, used, o, on, s, 5, err, errlen) != VG_OK) goto out; }
+        else if (ver >= 2) { sr_seterr(err, errlen, WHO ": an LZMA stream no setting here makes again (a plugin gap)"); goto out; }
         else if (sr_keep(b, s, used, o, on, err, errlen) != VG_OK) goto out;
     }
     rc = used < n ? sr_raw(b, c, at + used, n - used, err, errlen) : VG_OK;
@@ -757,13 +775,13 @@ out:
     return rc;
 }
 
-static int nsis_decode(const vg_reader *c, vg_writer *content, vg_writer *record, char *err, size_t errlen)
+static int nsis_decode_v(const vg_reader *c, vg_writer *content, vg_writer *record, int ver, char *err, size_t errlen)
 {
     if (err && errlen) err[0] = 0;
     nsarc A;
     if (read_nsis(c, &A) != VG_OK) { sr_seterr(err, errlen, WHO ": not an NSIS installer this version reads"); return VG_ERR; }
     int rc = VG_ERR;
-    sr_build *b = sr_build_new(&SP, content, record, NULL, 0, err, errlen);
+    sr_build *b = sr_build_new(ver >= 2 ? &SP2 : &SP, content, record, NULL, 0, err, errlen);
     vgz_search *zs = A.method == M_DEFLATE ? vgz_search_new_flags(VGZ_OLD_ZLIB) : NULL;
     if (!b || (A.method == M_DEFLATE && !zs)) { if (b) sr_seterr(err, errlen, WHO ": out of memory"); goto out; }
     if (sr_stored(b, c, 0, A.fh, err, errlen) != VG_OK || sr_raw(b, c, A.fh, 28, err, errlen) != VG_OK) goto out;
@@ -773,9 +791,9 @@ static int nsis_decode(const vg_reader *c, vg_writer *content, vg_writer *record
             if (sr_raw(b, c, k->at - 4, 4, err, errlen) != VG_OK) goto out;
             if (!k->n) continue;
             if (!k->comp) { if (sr_stored(b, c, k->at, k->n, err, errlen) != VG_OK) goto out; }
-            else if (put_coded(b, c, &A, k->at, k->n, zs, err, errlen) != VG_OK) goto out;
+            else if (put_coded(b, c, &A, k->at, k->n, zs, ver, err, errlen) != VG_OK) goto out;
         }
-    } else if (put_coded(b, c, &A, A.fh + 28, A.sn, zs, err, errlen) != VG_OK) goto out;
+    } else if (put_coded(b, c, &A, A.fh + 28, A.sn, zs, ver, err, errlen) != VG_OK) goto out;
     if (A.end < c->size && sr_raw(b, c, A.end, c->size - A.end, err, errlen) != VG_OK) goto out;
     rc = sr_finish(b, c->size, err, errlen);
 out:
@@ -784,6 +802,9 @@ out:
     nsarc_free(&A);
     return rc;
 }
+
+static int nsis_decode(const vg_reader *c, vg_writer *content, vg_writer *record, char *err, size_t errlen) { return nsis_decode_v(c, content, record, 1, err, errlen); }
+static int nsis_decode2(const vg_reader *c, vg_writer *content, vg_writer *record, char *err, size_t errlen) { return nsis_decode_v(c, content, record, 2, err, errlen); }
 
 static int nsis_recognise(const vg_reader *c)
 {
@@ -796,9 +817,12 @@ static uint64_t nsis_encoded_size(const vg_reader *content, const vg_reader *rec
 static void *nsis_encoder_open(const vg_reader *content, const vg_reader *record, char *err, size_t errlen) { return sr_enc_open(&SP, content, record, err, errlen); }
 static int nsis_encode(void *e, uint64_t at, void *buf, size_t n, char *err, size_t errlen) { return sr_enc_read(e, at, buf, n, err, errlen); }
 static void nsis_encoder_close(void *e) { sr_enc_close(e); }
+static uint64_t nsis_encoded_size2(const vg_reader *content, const vg_reader *record, char *err, size_t errlen) { return sr_encoded_size(&SP2, content, record, err, errlen); }
+static void *nsis_encoder_open2(const vg_reader *content, const vg_reader *record, char *err, size_t errlen) { return sr_enc_open(&SP2, content, record, err, errlen); }
 
 /* record_kept (vgplugin.h): defined at the end of this file */
 static uint64_t nsis_record_kept(const vg_reader *record);
+static uint64_t nsis_record_kept2(const vg_reader *record);
 
 const vg_plugin vg_plugin_nsis = {
     VG_PLUGIN_ABI, "NSIS", 1,
@@ -809,6 +833,18 @@ const vg_plugin vg_plugin_nsis = {
     .record_kept = nsis_record_kept
 };
 
+/* (arc-lzmazoo) version 2: version 1's paths, LZMA setting 2 (the SDK 4.x's max mode), and no fallback: a stream no
+ * encoder here makes again refuses the installer (version 1 keeps it) */
+const vg_plugin vg_plugin_nsis2 = {
+    VG_PLUGIN_ABI, "NSIS", 2,
+    "Nullsoft Scriptable Install System installers and uninstallers (NSIS 2 and 3; solid or not; zlib, bzip2 or LZMA, "
+    "LZMA in the SDK 4.x's normal or max mode): the stub, the header and every file by the name its script gives it, made "
+    "again by each compressor's encoder; a stream none makes refuses the installer (no fallback)",
+    nsis_recognise, nsis_list, nsis_decode2, nsis_encoded_size2, nsis_encoder_open2, nsis_encode, nsis_encoder_close,
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = nsis_record_kept2
+};
+
 /* ---- record_kept (vgplugin.h): K_DEFLATE's record is a deflate unit (kept unless a family unit); K_BZIP2 (no record
  * bytes) and K_LZMA (the 5 property bytes) are exact; SR_KEEP keeps its bytes ---- */
 static uint64_t nsis_kept_seg(const sr_seg *s, const vg_reader *record, const unsigned char *head, size_t head_n)
@@ -817,3 +853,4 @@ static uint64_t nsis_kept_seg(const sr_seg *s, const vg_reader *record, const un
     return s->kind == K_DEFLATE ? sr_unit_kept(s, record, 0, 0) : 0;
 }
 static uint64_t nsis_record_kept(const vg_reader *record) { return sr_record_kept(&SP, record, 0, nsis_kept_seg); }
+static uint64_t nsis_record_kept2(const vg_reader *record) { return sr_record_kept(&SP2, record, 0, nsis_kept_seg); }

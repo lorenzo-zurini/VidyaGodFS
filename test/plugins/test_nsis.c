@@ -7,7 +7,13 @@
  * stream another encoder made is kept (the per-stream fallback), the rest made again; a deflate stream zlib does not
  * make is still exact (tokens). Not recognised: no firstheader; damaged installers and records never crash.
  *
- * Extra arguments are real installers: each is decoded and made again bit for bit, and its members are printed. */
+ * Version 2 (arc-lzmazoo; case_v2): known answers of 7-Zip 4.20's -m0=LZMA:a=2:fb=64:d=16 (the LZMA SDK 4.x's max mode,
+ * lzma_sdk4max_encode) of two generated inputs; installers whose streams are in max mode made again (record_kept 0,
+ * "VGNSIS02") where version 1 keeps them; version 1's exact cases under version 2; the stream another encoder made refuses
+ * the installer under version 2 (no fallback); each version refuses the other's records.
+ *
+ * Extra arguments are real installers: each is decoded and made again bit for bit (by version 2; NSIS_V1 set: version 1),
+ * and its members are printed. */
 #include "ppe.h"
 #include "bz2x.h"
 #include "lzmaenc.h"
@@ -22,7 +28,7 @@ static unsigned char *find12(unsigned char *p, size_t n, const char *w)
     return NULL;
 }
 
-enum { C_ZLIB, C_BZIP2, C_BZIP2B, C_LZMA, C_LZMA_OTHER, C_STORED_ALL };
+enum { C_ZLIB, C_BZIP2, C_BZIP2B, C_LZMA, C_LZMA_OTHER, C_STORED_ALL, C_LZMA_MAX };
 
 static void compress_with(ptest_buf *o, int how, const unsigned char *d, size_t n)
 {
@@ -51,6 +57,7 @@ static void compress_with(ptest_buf *o, int how, const unsigned char *d, size_t 
         unsigned char *b = malloc(cap);
         uint8_t pr[5];
         if (how == C_LZMA) lzma_sdk4_encode(d, n, 1u << 16, 3, 0, 2, 64, 1, 1, 4, 1, pr, b, &k);
+        else if (how == C_LZMA_MAX) lzma_sdk4max_encode(d, n, 1u << 16, 3, 0, 2, 64, 1, pr, b, &k);
         else lzma_sdk920_encode(d, n, 1u << 16, 3, 0, 2, 32, 0, 0, 4, 1, pr, b, &k);   /* (fast mode: not NSIS's) */
         b_put(o, pr, 5);
         b_put(o, b, k);
@@ -195,7 +202,7 @@ static void check_one(const char *label, int how, int solid, int style, int stor
     free(a.p);
 }
 
-static void cases(void)
+static void cases(int ver)
 {
     files_init();
     check_one("non-solid zlib, NSIS 2 names", C_ZLIB, 0, 0, 0, 0, 1);
@@ -203,7 +210,7 @@ static void cases(void)
     check_one("non-solid bzip2, NSIS 3 names", C_BZIP2, 0, 1, 0, 0, 1);
     check_one("non-solid bzip2 of NSIS 2.0's betas", C_BZIP2B, 0, 0, 0, 0, 1);
     check_one("non-solid LZMA, Unicode names", C_LZMA, 0, 2, 0, 0, 1);
-    check_one("non-solid LZMA another encoder made (kept)", C_LZMA_OTHER, 0, 0, 0, 0, 0);
+    if (ver == 1) check_one("non-solid LZMA another encoder made (kept)", C_LZMA_OTHER, 0, 0, 0, 0, 0);
     check_one("solid LZMA", C_LZMA, 1, 1, 0, 0, 1);
     check_one("solid bzip2", C_BZIP2, 1, 2, 0, 1, 1);
     check_one("solid zlib", C_ZLIB, 1, 0, 0, 0, 1);
@@ -264,6 +271,88 @@ static void cases(void)
     }
 }
 
+/* text-like words, records with small counters, short runs of zeros and repeats (an input 7-Zip 4.20's max mode was run on) */
+static void mx_input(unsigned char *d, size_t n, uint32_t seed)
+{
+    static const char *const W[] = { "the ", "game ", "setup ", "data\\", "file ", "install ", "Program ", "Files ", "sound ", "level ",
+                                     "texture", ".dll", ".exe", "\r\n", "uninstall ", "registry ", "key ", "value ", "%s ", "0x" };
+    uint32_t rs = seed;
+#define RND() (rs = rs * 1103515245u + 12345u, rs >> 16)
+    size_t i = 0;
+    while (i < n) {
+        const uint32_t k = RND() % 10;
+        if (k < 5) { const char *w = W[RND() % 20]; const size_t l = strlen(w); for (size_t j = 0; j < l && i < n; ++j) d[i++] = (unsigned char)w[j]; }
+        else if (k < 7) { const uint32_t v = RND(); for (int j = 0; j < 8 && i < n; ++j) d[i++] = (unsigned char)(j < 2 ? v >> (8 * j) : j == 4 ? 0x40 : 0); }
+        else if (k < 8 && i > 300) {
+            const size_t back = 1 + RND() % (i < 4000 ? i - 1 : 4000), l = 3 + RND() % 40;
+            for (size_t j = 0; j < l && i < n; ++j) { d[i] = d[i - back]; i++; }
+        }
+        else if (k < 9) { const size_t l = 1 + RND() % 20; for (size_t j = 0; j < l && i < n; ++j) d[i++] = 0; }
+        else d[i++] = (unsigned char)RND();
+    }
+#undef RND
+}
+static uint64_t fnv64(const unsigned char *p, size_t n) { uint64_t h = 0xcbf29ce484222325ull; for (size_t i = 0; i < n; ++i) { h ^= p[i]; h *= 0x100000001b3ull; } return h; }
+
+static void case_v2(void)
+{
+    const vg_plugin *P1 = vg_plugin_find("NSIS", 1), *P2 = vg_plugin_find("NSIS", 2);
+    CHECK(P1 && P2 && P2->record_kept);
+    if (!P1 || !P2 || !P2->record_kept) return;
+    char err[256] = "";
+    /* known answers: 7-Zip 4.20's 7za a -m0=LZMA:a=2:fb=64:d=16 of mx_input(40000, 1) and (40000, 2), the raw streams (no
+     * end mark) taken out of its .7z files */
+    static const struct { uint32_t seed; size_t len; uint64_t h; } K[] = { { 1, 9620, 0x342d1116497b3141ull }, { 2, 9519, 0x75d61fccd8614db6ull } };
+    for (size_t k = 0; k < sizeof K / sizeof K[0]; ++k) {
+        unsigned char *d = malloc(40000), *z = malloc(60000), pr[5];
+        size_t on = 60000;
+        mx_input(d, 40000, K[k].seed);
+        CHECK(lzma_sdk4max_encode(d, 40000, 1u << 16, 3, 0, 2, 64, 0, pr, z, &on) == 0);
+        const int ka = on == K[k].len && fnv64(z, on) == K[k].h;
+        CHECK(ka);
+        if (!ka) fprintf(stderr, "  known answer %zu: %zu bytes, %016llx\n", k, on, (unsigned long long)fnv64(z, on));
+        free(d); free(z);
+    }
+    /* installers whose streams are in max mode: version 2 makes them again, version 1 keeps them */
+    files_init();
+    mx_input(F2, sizeof F2, 3);
+    for (int solid = 0; solid <= 1; ++solid) {
+        ptest_buf a, c, r, c1, r1;
+        make(&a, C_LZMA_MAX, solid, solid ? 1 : 2, 0, solid);
+        const char *label = solid ? "v2 solid LZMA in max mode" : "v2 non-solid LZMA in max mode";
+        CHECK(ps_round_trip(P2, label, a.p, a.n, &c, &r, 30) && r.n < 600);
+        listing l;
+        if (ps_list(P2, a.p, a.n, &l, err) == VG_OK) {
+            CHECK(ps_member_is(&l, "$INSTDIR/sub/b.bin", c.p, F2, sizeof F2));
+            ps_free_listing(&l);
+        } else CHECK(0);
+        ptest_mem cm, rm;
+        vg_reader cr = ptest_reader(&cm, c.p, c.n), rr = ptest_reader(&rm, r.p, r.n);
+        CHECK(P2->record_kept(&rr) == 0 && r.n >= 64 && memcmp(r.p + r.n - 64, "VGNSIS02", 8) == 0);
+        CHECK(P1->encoder_open(&cr, &rr, err, sizeof err) == NULL && P1->encoded_size(&cr, &rr, err, sizeof err) == UINT64_MAX);
+        CHECK(ps_decode(P1, a.p, a.n, &c1, &r1, err) == VG_OK && r1.n > 4000);   /* version 1: kept */
+        vg_reader cr1 = ptest_reader(&cm, c1.p, c1.n), rr1 = ptest_reader(&rm, r1.p, r1.n);
+        CHECK(P2->encoder_open(&cr1, &rr1, err, sizeof err) == NULL && P2->record_kept(&rr1) == UINT64_MAX);
+        if (solid) ps_hostile_record(P2, &c, &r, a.n, r.n, 60);
+        fprintf(stderr, "  %s: %zu bytes, record %zu (version 1's %zu)\n", label, a.n, r.n, r1.n);
+        free(c.p); free(r.p); free(c1.p); free(r1.p); free(a.p);
+    }
+    /* version 1's exact cases under version 2 */
+    P = P2;
+    cases(2);
+    /* the stream another encoder made: version 2 refuses the installer, version 1 keeps the stream */
+    {
+        files_init();
+        ptest_buf a, c, r;
+        make(&a, C_LZMA_OTHER, 0, 0, 0, 0);
+        CHECK(ps_decode(P2, a.p, a.n, &c, &r, err) == VG_ERR && strstr(err, "a plugin gap"));
+        free(c.p); free(r.p);
+        CHECK(ps_decode(P1, a.p, a.n, &c, &r, err) == VG_OK && r.n > 1000);
+        free(c.p); free(r.p); free(a.p);
+    }
+    P = P1;
+}
+
 static void real(const char *path)
 {
     size_t n;
@@ -273,7 +362,11 @@ static void real(const char *path)
     if (ps_round_trip(P, path, a, n, &c, &r, 40)) {
         listing l; char err[256] = "";
         CHECK(ps_list(P, a, n, &l, err) == VG_OK && l.order_ok);
-        fprintf(stderr, "%s: %zu bytes, %zu members, content %zu, record %zu (%.2f%%):", path, n, l.n, c.n, r.n, 100.0 * (double)r.n / (double)n);
+        ptest_mem rm;
+        vg_reader rr = ptest_reader(&rm, r.p, r.n);
+        const unsigned long long kept = P->record_kept ? (unsigned long long)P->record_kept(&rr) : 0;
+        fprintf(stderr, "%s: %zu bytes, %zu members, content %zu, record %zu (%.2f%%, kept %llu):", path, n, l.n, c.n, r.n,
+                100.0 * (double)r.n / (double)n, kept);
         for (size_t i = 0; i < l.n && i < (getenv("NSIS_ALL") ? l.n : 40); ++i) fprintf(stderr, " [%s %llu]", l.m[i].path, (unsigned long long)l.m[i].size);
         fprintf(stderr, "\n");
         ps_free_listing(&l);
@@ -287,7 +380,8 @@ int main(int argc, char **argv)
     P = vg_plugin_find("NSIS", 1);
     CHECK(P != NULL);
     if (!P) return PTEST_DONE();
-    if (argc == 1) cases();
-    for (int i = 1; i < argc; ++i) real(argv[i]);
+    if (argc == 1) { cases(1); case_v2(); }
+    if (argc > 1 && !getenv("NSIS_V1")) P = vg_plugin_find("NSIS", 2);
+    for (int i = 1; i < argc && P; ++i) real(argv[i]);
     return PTEST_DONE();
 }
