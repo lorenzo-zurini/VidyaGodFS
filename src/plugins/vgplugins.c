@@ -577,6 +577,9 @@ extern const vg_plugin vg_plugin_nwnprem;
 /* arc-lzipold */
 extern const vg_plugin vg_plugin_h3lod3;
 /* (end arc-lzipold) */
+/* arc-goozstd */
+extern const vg_plugin vg_plugin_zstd2;
+/* (end arc-goozstd) */
 /* (end archives-1221) */
 const vg_plugin *const vg_plugins[] = {
     &vg_plugin_acbao,
@@ -1018,6 +1021,9 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_zlibwrap,
     &vg_plugin_zlibwrap2,
     &vg_plugin_zstd,
+    /* arc-goozstd */
+    &vg_plugin_zstd2,
+    /* (end arc-goozstd) */
     &vg_plugin_zstddict,
     &vg_plugin_zstwrap,
     NULL

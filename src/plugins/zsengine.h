@@ -1,7 +1,8 @@
 /* zsengine.h - the level-19 zstd encoders adapted from zstd 1.4.5, 1.3.7, 1.5.7 and 1.5.2 as plain calls (src/plugins/zstd145/zs145.c,
  * zstd137/zs137.c, zstd157/zs157.c: each one file under names of its own, zs145_ and so on, so that versions never meet; the
  * engine at the end of each implements this header for it). Only level 19 (its strategies btopt, btultra and btultra2) is
- * kept in them: callers pass level 19 alone.
+ * kept in them: callers pass level 19 alone, except to 1.5.2, which also keeps its lazy strategies and row match finder
+ * (greedy, lazy, lazy2, btlazy2: levels 5 to 15; the ZSTD 2 plugin passes it level 9). 1.5.0 (zs150) keeps level 1.
  *
  * An ENCODER makes one zstd frame from bytes fed to it in pieces, as libzstd's streaming compressor makes it: a compression
  * level, the dictionary (a zstd dictionary or raw content: libzstd tells them apart) and how it is used, and the frame's

@@ -4923,6 +4923,73 @@ TEST(a_deflate_stream_zlib_does_not_make_is_kept_as_the_models_corrections) {
 }
 
 // ==========================================================================
+// ZSTD 2 through the host (arc-goozstd; src/plugins/zstd.c, zstd152/zs152.c; its own tests: test/plugins/test_zstd.c
+// case_goo). A World of Goo 2 .image: a 36-byte "boyi" head, a texture's zstd frame and a mask's, both zstd 1.5.2's level
+// 9 in one call (the game's libzstd calls itself 1.5.3; its level 9 makes 1.5.2's bytes). ZSTWRAP lists the frames as
+// data.zst; ZSTD 2 decodes them to one content with a record of a few dozen bytes (each frame made again by 1.5.2's level
+// 9), CodedSource makes data.zst again bit for bit; ZSTD 1, which has no level 9, needs a record many times larger.
+// ==========================================================================
+TEST(zstd2_makes_world_of_goo_2_image_frames_again_through_the_host) {
+    const vg_plugin *Wrap = plugins::Find("ZSTWRAP", 1), *Z1 = plugins::Find("ZSTD", 1), *Z2 = plugins::Find("ZSTD", 2);
+    CHECK(Wrap != nullptr && Z1 != nullptr && Z2 != nullptr);
+    if (!Wrap || !Z1 || !Z2) return;
+    //a 300 x 300 RGBA texture's bytes, of sorts (transparent patches, pixels as one near them a few rows up, gradients)
+    auto Tex = [](size_t N, uint64_t S) {
+        std::vector<uint8_t> D(N);
+        for (size_t I = 0; I < N; ++I) {
+            S = S * 6364136223846793005ull + 1442695040888963407ull;
+            const size_t X = (I / 4) % 300, Y = I / 1200, C = I % 4;
+            if (((Y / 9) + (X / 50)) % 4 == 0) D[I] = 0;
+            else if (Y >= 2 && (S >> 58) < 44) D[I] = D[I - 2 * 1200 + 4 * ((S >> 40) % 3)];
+            else D[I] = uint8_t(X * (C + 1) / 3 + Y * (3 - C % 3) / 2 + ((S >> 62) & 1));
+        }
+        return D;
+    };
+    const auto T = Tex(360000, 7), M = Tex(5625, 8);
+    auto Frame = [](const std::vector<uint8_t> &D) {
+        vgzs_cfg C = { 9, VGZS_ATTACH, 0, 0, 1, D.size() };
+        std::vector<uint8_t> F(D.size() + D.size() / 64 + 1024);
+        size_t N = zs152_enc_once(&C, nullptr, 0, D.data(), D.size(), F.data(), F.size());
+        F.resize(N);
+        return F;
+    };
+    const auto FT = Frame(T), FM = Frame(M);
+    CHECK(FT.size() > 1000 && FM.size() > 100 && FT[4] == 0xA0 && FM[4] == 0x60);
+    auto P16 = [](std::vector<uint8_t> &V, unsigned X) { V.push_back(uint8_t(X)); V.push_back(uint8_t(X >> 8)); };
+    auto P32 = [](std::vector<uint8_t> &V, uint32_t X) { for (int I = 0; I < 4; ++I) V.push_back(uint8_t(X >> (8 * I))); };
+    std::vector<uint8_t> Img = { 'b', 'o', 'y', 'i' };
+    P32(Img, 1); P16(Img, 300); P16(Img, 300); P16(Img, 300); P16(Img, 300);
+    P32(Img, uint32_t(FT.size())); P32(Img, uint32_t(T.size())); P16(Img, 75); P16(Img, 75); P32(Img, uint32_t(FM.size())); P32(Img, uint32_t(M.size()));
+    CHECK(Img.size() == 36);
+    Img.insert(Img.end(), FT.begin(), FT.end());
+    Img.insert(Img.end(), FM.begin(), FM.end());
+    std::string Err;
+    std::vector<plugins::Member> Ms;
+    MemByteSource ImgSrc(Img);
+    CHECK(plugins::List(*Wrap, ImgSrc, Ms, Err) && Ms.size() == 1 && Ms[0].path == "data.zst" && Ms[0].extents.size() == 1 && Ms[0].extents[0].at == 36);
+    std::vector<uint8_t> Zf(Img.begin() + 36, Img.end());
+    struct W { std::vector<uint8_t> B; static int Put(void *Ctx, const void *Bytes, size_t Len) { auto *w = static_cast<W *>(Ctx); w->B.insert(w->B.end(), (const uint8_t *)Bytes, (const uint8_t *)Bytes + Len); return VG_OK; } };
+    auto Rd = [](std::vector<uint8_t> &V) { return vg_reader{ &V, V.size(), [](void *C, uint64_t At, void *Buf, size_t N) { std::memcpy(Buf, static_cast<std::vector<uint8_t> *>(C)->data() + At, N); return VG_OK; } }; };
+    W C2, R2, C1, R1;
+    vg_writer CW2{ &C2, W::Put }, RW2{ &R2, W::Put }, CW1{ &C1, W::Put }, RW1{ &R1, W::Put };
+    vg_reader ZR = Rd(Zf);
+    char E[512] = "";
+    CHECK(Z2->decode(&ZR, &CW2, &RW2, E, sizeof E) == VG_OK);
+    std::vector<uint8_t> Both = T;
+    Both.insert(Both.end(), M.begin(), M.end());
+    CHECK(C2.B == Both);
+    CHECK(R2.B.size() < 100 && std::memcmp(R2.B.data() + R2.B.size() - 40, "VGZSREC2", 8) == 0);
+    auto Out = plugins::CodedSource(*Z2, std::make_shared<MemByteSource>(C2.B), std::make_shared<MemByteSource>(R2.B), Err);
+    CHECK(Out != nullptr);
+    if (Out) { std::vector<uint8_t> Got(Zf.size()); CHECK(Out->preadAll(Got.data(), Got.size(), 0) && Got == Zf); }
+    //ZSTD 1 decodes the same, but keeps the frames as models: a record many times ZSTD 2's
+    CHECK(Z1->decode(&ZR, &CW1, &RW1, E, sizeof E) == VG_OK);
+    CHECK(C1.B == Both && R1.B.size() > 20 * R2.B.size());
+    //and ZSTD 1 cannot close ZSTD 2's record
+    CHECK(plugins::CodedSource(*Z1, std::make_shared<MemByteSource>(C2.B), std::make_shared<MemByteSource>(R2.B), Err) == nullptr);
+}
+
+// ==========================================================================
 // The CHM plugin through the host (src/plugins/chm.c; its own tests: test/plugins/test_chm.c): a CHM made here the way
 // the HTML Help compiler makes one (section 1 compressed by the LZX family's ITSS variant, a reset every two frames, the
 // last frame filled with zeros) lists its files as ranges of its content (section 1's after the CHM less its stream, a
