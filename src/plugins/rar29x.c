@@ -216,7 +216,8 @@ static int write_block(r29x *e, int endfile)
     uint32_t f[HT];
     memset(f, 0, sizeof f);
     {
-        int pld = 0, ldrc = 0;
+        int pld = 0, ldrc = 0, prevx = 0;   /* prevx: the low value of the previous low-distance match when it was coded
+                                               explicitly (-1 after an implied one: a run is not started again at once) */
         for (size_t i = 0; i < nt; ++i) {
             const tok *x = &t[i];
             lsym[i] = -1;
@@ -224,8 +225,8 @@ static int write_block(r29x *e, int endfile)
             uint32_t d = x->dist - 1;
             if (dslot(d) <= 9) continue;
             int low = (int)(d & 15);
-            if (ldrc > 0) { ldrc--; continue; }
-            if (low == pld) {
+            if (ldrc > 0) { ldrc--; prevx = -1; continue; }
+            if (low == pld && low == prevx) {
                 int n = 0;
                 for (size_t j = i + 1; j < nt && n < 15; ++j) {
                     const tok *y = &t[j];
@@ -237,6 +238,7 @@ static int write_block(r29x *e, int endfile)
             }
             lsym[i] = (int8_t)low;
             pld = low;
+            prevx = low;
         }
     }
     for (size_t i = 0; i < nt; ++i) {
@@ -252,6 +254,17 @@ static int write_block(r29x *e, int endfile)
     f[256]++;
     uint8_t L[HT];
     mklens(f, NC, L); mklens(f + NC, DC, L + NC); mklens(f + NC + DC, LDC, L + NC + DC); mklens(f + NC + DC + LDC, RC, L + NC + DC + LDC);
+#ifdef R29X_DEBUG
+    { static long long db = -2; if (db == -2) db = getenv("R29X_DUMPBLK") ? atoll(getenv("R29X_DUMPBLK")) : -1;
+      if (db >= 0 && (long long)(e->outn + e->on) <= db && db < (long long)(e->outn + e->on) + 40000) {
+        FILE *o = fopen("/home/lorenzo-zurini/.fastwork/simtest/arc-rarexact/tmp/blkdump.txt", "a");
+        fprintf(o, "%llu %d %d\n", (unsigned long long)(e->outn + e->on), e->na, e->first);
+        for (int k = 0; k < HT; ++k) fprintf(o, "%d ", e->old[k]); fprintf(o, "\n");
+        for (int k = 0; k < HT; ++k) fprintf(o, "%d ", L[k]); fprintf(o, "\n");
+        for (int k = 0; k < HT; ++k) fprintf(o, "%u ", f[k]); fprintf(o, "\n");
+        for (size_t k = 0; k < nt; ++k) fprintf(o, "%u %u %u %d;", t[k].sym, t[k].len, t[k].dist, lsym[k]); fprintf(o, "\n");
+        fclose(o); } }
+#endif
     if (e->na && bput(e, 0, 8 - e->na)) return -1;
     int keep = !e->first;
     if (bput(e, 0, 1) || bput(e, (uint32_t)keep, 1)) return -1;
@@ -370,7 +383,8 @@ static void step(r29x *e)
     uint32_t q = e->head[h];
     uint32_t bl = 0, bd = 0;
     const uint8_t *cur = e->buf + (pos - e->base);
-    for (int k = 0; k < 3; ++k) {
+    /* the last 3 bytes are literals (no search: found with runs of zeros at the file's end) */
+    for (int k = 0; k < 3 && e->size - pos > 3; ++k) {
         /* the tables hold positions modulo 64 KiB and are never cleared: an entry is taken as the nearest position
            with its low 16 bits, so one written 64 KiB or more ago (or never: zero) can stand for a recent position */
         uint64_t dist = (pos - q) & (RING - 1);
@@ -381,7 +395,8 @@ static void step(r29x *e)
         while (l < maxl && src[l] == cur[l]) l++;
         if (l >= (dist < 0x2000 ? 3u : 4u) && l > bl) { bl = l; bd = (uint32_t)dist; }
 #ifdef R29X_DEBUG
-        if (getenv("R29X_AT") && (uint64_t)atoll(getenv("R29X_AT")) == pos) fprintf(stderr, "pos %llu h %u cand %llu len %u\n", (unsigned long long)pos, h, (unsigned long long)qq, l);
+        { static long long at = -2; if (at == -2) at = getenv("R29X_AT") ? atoll(getenv("R29X_AT")) : -1;
+          if (at >= 0 && (uint64_t)at == pos) fprintf(stderr, "pos %llu h %u cand %llu len %u\n", (unsigned long long)pos, h, (unsigned long long)qq, l); }
 #endif
         q = e->prev[qq & (RING - 1)];
     }
@@ -497,6 +512,10 @@ int r29x_put(r29x *e, const uint8_t *p, size_t n, r29x_out_fn out, void *ctx)
     size_t done = 0;
     e->used = 0;
     if (e->base + e->len + n > e->size) return -1;
+    /* (stopping at blocks: the bytes already here are parsed first, so the buffer never runs ahead) */
+    int r = run(e, out, ctx);
+    if (r < 0) return -1;
+    if (r == 1) return 1;
     while (done < n) {
         keep_window(e);
         size_t room = e->cap - e->len;
@@ -512,15 +531,11 @@ int r29x_put(r29x *e, const uint8_t *p, size_t n, r29x_out_fn out, void *ctx)
         memcpy(e->buf + e->len, p + done, k);
         e->len += k;
         done += k;
-        int r = run(e, out, ctx);
+        e->used = done;
+        r = run(e, out, ctx);
         if (r < 0) return -1;
-        if (r == 1) {
-            /* give back what the parse has not reached beyond LOOK: keep it (the bytes are already buffered) */
-            e->used = done;
-            return 1;
-        }
+        if (r == 1) return 1;
     }
-    e->used = done;
     return 0;
 }
 
