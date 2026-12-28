@@ -522,6 +522,13 @@ static void case_mpq2(void)
         check_member(&l, &c, "%unnamed/2", TEXT + 23, 3000);
         CHECK(find_member(&l, "%unnamed/3") == NULL);
         check_member(&l, &c, "%unnamed/4", (const unsigned char *)"*\r\n", 3);
+        {   /* record_kept (arc-reckept): secret.txt's 5000 bytes stay RAW, an unread block; every other stream is made
+               again (zlib family units, implode with its tail) */
+            ptest_mem rm;
+            vg_reader rr = ptest_reader(&rm, r.p, r.n);
+            CHECK(P2->record_kept && P2->record_kept(&rr) == 5000);
+            CHECK(P1->record_kept && P1->record_kept(&rr) == UINT64_MAX);   /* version 1 does not read version 2's records */
+        }
         free_listing(&l);
         free(c.p); free(r.p);
         P = P1;
