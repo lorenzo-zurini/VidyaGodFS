@@ -551,6 +551,8 @@ static void case_ka(void)
         { 200000, 2, 1000, 49649, 0x977638022ea45127ull },     /* chunks stored whole, the state after them */
         { 70000, 3, 70000, 14201, 0x9a2d91bd1aeded3cull },
         { 70000, 3, 4096, 14523, 0xdad8227bcad30b13ull },
+        { 230, 4, 131072, 119, 0x35513bb0715dd025ull },        /* 216 bytes and up: the 9-byte header */
+        { 215, 5, 131072, 110, 0x05c8845c74eacbd9ull },        /* under 216: the 3-byte header */
     };
     for (size_t k = 0; k < sizeof K / sizeof K[0]; ++k) {
         unsigned char *d = ka_input(K[k].n, K[k].seed);
