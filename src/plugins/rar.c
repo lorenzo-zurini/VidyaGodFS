@@ -1892,8 +1892,8 @@ static int x29_feed(x29g *x, const unsigned char *p, size_t n, uint64_t size)
  * before the restart and the bytes from it to A) from the file's earlier K_X29 segments, through the BACK links */
 static int x29_resume(x29g *x, sr_src *src, uint64_t i, const x29rec *R, char *err, size_t errlen)
 {
-    const uint64_t pos = r29x_state_pos(R->st, R->stn);
-    const uint64_t from = pos > R29X_WINDOW ? pos - R29X_WINDOW : 0;
+    const uint64_t pos = r29x_state_pos(R->st, R->stn), from = r29x_state_from(R->st, R->stn);
+    if (pos == UINT64_MAX || from == UINT64_MAX || pos > R->a) { sr_seterr(err, errlen, "rar: a K_X29 restart point does not read"); return VG_ERR; }
     const size_t need = (size_t)(R->a - from);
     unsigned char *w = malloc(need ? need : 1);
     if (!w) { sr_seterr(err, errlen, "rar: out of memory"); return VG_ERR; }
@@ -1912,8 +1912,10 @@ static int x29_resume(x29g *x, sr_src *src, uint64_t i, const x29rec *R, char *e
         have_from = lo;
         back = R2.back;
     }
+    const uint64_t extra = R->size - pos < 3 ? R->size - pos : 3;
+    if (pos + extra > R->a) { free(w); sr_seterr(err, errlen, "rar: a K_X29 restart point does not read"); return VG_ERR; }
     r29x_free(x->e);
-    x->e = r29x_resume((int)R->profile, (uint32_t)R->dict, R->size, R->st, R->stn, w, (size_t)(pos - from));
+    x->e = r29x_resume((int)R->profile, (uint32_t)R->dict, R->size, R->st, R->stn, w, (size_t)(pos - from + extra));
     x->pkn = 0;
     x->pk_at = r29x_state_out(R->st, R->stn);
     x->in = pos;
@@ -1971,7 +1973,7 @@ static const sr_plugin SP9 = { "rar", { 'V', 'G', 'R', 'A', 'R', '0', '0', '9' }
 
 /* ---- version 9's decode of one such file: decoded by rar3.h, made again by rar29x.h as it goes, cut into segments ---- */
 
-typedef struct x29blk { uint64_t ps, pe, cs, ce; unsigned char st[R29X_STATE_MAX]; size_t stn; } x29blk;
+typedef struct x29blk { uint64_t ps, pe, cs, ce; unsigned char *st; size_t stn; } x29blk;
 
 typedef struct x29p {
     sr_build *b; const vg_reader *c; const rarc *a; const rfile *f;
@@ -1984,16 +1986,17 @@ typedef struct x29p {
     int profile; uint32_t dict;
     r29x *e;                       /* the planning encoder (its output only counted) */
     uint64_t pout;
-    unsigned char cur_st[R29X_STATE_MAX]; size_t cur_stn;   /* the state at the start of the block in progress */
+    unsigned char *cur_st; size_t cur_stn;   /* the state at the start of the block in progress (R29X_STATE_MAX bytes) */
     uint64_t cur_ps, cur_cs;
     x29blk last;                   /* the last block finished */
     int have_last;
     /* the segment being built */
     uint64_t sx, sa;
-    unsigned char sst[R29X_STATE_MAX]; size_t sstn;
+    unsigned char *sst; size_t sstn;
     int cut;                       /* its end is decided: */
     uint64_t cx, ca;               /*   its packed end and content end */
-    unsigned char nst[R29X_STATE_MAX]; size_t nstn;   /*   the next segment's restart point */
+    unsigned char *nst; size_t nstn;   /*   the next segment's restart point */
+    unsigned char *rec;
     unsigned char *cb; size_t cbn, cbcap;   /* content from sa on */
     unsigned char *orig; size_t origcap;
     uint64_t nseg, first_seg, prev_seg;
@@ -2073,7 +2076,7 @@ static int x29_emit(x29p *P)
         const size_t n = (size_t)(P->cx - P->sx), cn = (size_t)(P->ca - P->sa);
         if (P->origcap < n) { unsigned char *q = realloc(P->orig, n); if (!q) { sr_seterr(P->err, P->errlen, "rar: out of memory"); return -1; } P->orig = q; P->origcap = n; }
         if (sr_rd(P->c, pc->at + (P->sx - P->poff[k]), P->orig, n) != VG_OK) { sr_seterr(P->err, P->errlen, "rar: the container does not read"); return -1; }
-        unsigned char rec[80 + R29X_STATE_MAX];
+        unsigned char *rec = P->rec;
         size_t rn = 0;
         const uint64_t idx = sr_build_count(P->b);
         if (P->nseg == 0) P->first_seg = idx;
@@ -2168,7 +2171,9 @@ static int x29_file(sr_build *b, const vg_reader *c, const rarc *a, size_t i0, s
     for (size_t q = i0; q < i1; ++q) if (a->p[q].file != UINT32_MAX) nd++;
     P.poff = malloc((nd + 1) * sizeof *P.poff);
     P.pidx = malloc((nd ? nd : 1) * sizeof *P.pidx);
-    if (!P.poff || !P.pidx) { sr_seterr(err, errlen, "rar: out of memory"); goto done; }
+    P.cur_st = malloc(R29X_STATE_MAX); P.sst = malloc(R29X_STATE_MAX); P.nst = malloc(R29X_STATE_MAX);
+    P.last.st = malloc(R29X_STATE_MAX); P.rec = malloc(80 + R29X_STATE_MAX);
+    if (!P.poff || !P.pidx || !P.cur_st || !P.sst || !P.nst || !P.last.st || !P.rec) { sr_seterr(err, errlen, "rar: out of memory"); goto done; }
     {
         uint64_t o = 0;
         for (size_t q = i0; q < i1; ++q) if (a->p[q].file != UINT32_MAX) { P.poff[P.npo] = o; P.pidx[P.npo++] = q; o += a->p[q].n; }
@@ -2216,6 +2221,7 @@ done:
     r29x_free(P.e);
     r3_free(dx);
     free(P.poff); free(P.pidx); free(P.cb); free(P.orig);
+    free(P.cur_st); free(P.sst); free(P.nst); free(P.last.st); free(P.rec);
     return rc;
 }
 

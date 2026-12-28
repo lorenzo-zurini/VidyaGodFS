@@ -17,10 +17,11 @@
  * out through the callback as blocks are finished. The encoder holds a window of 64 KiB plus one block of tokens.
  *
  * RESTART POINTS. Packed output is made a block (16,384 tokens) at a time. r29x_state gives the encoder's state at the
- * start of the next block as a small record (the previous block's code lengths, the last distances and length, the
- * position, the bit carry, the last two buffer-boundary positions); r29x_resume makes an encoder that goes on from such a
- * state given the window's bytes before it (the 64 KiB before the position). The state is a pure function of the file's
- * bytes: it is what the encoder itself computes, so a reader checks it by making the stream again.
+ * start of the next block (the previous block's code lengths, the last distances and length, the bit carry, where the
+ * reads stand) and, because WinRAR's hash tables hold positions modulo 64 KiB and are never cleared (an entry written
+ * long ago still counts), a snapshot of the head table at a block start S at least 64 KiB earlier with the positions
+ * the hash was primed again at since: r29x_resume replays [S, P) from the snapshot and goes on exactly. The state is a
+ * pure function of the file's bytes, what the encoder itself computes: a reader checks it by making the stream again.
  */
 #ifndef VG_RAR29X_H
 #define VG_RAR29X_H
@@ -37,8 +38,7 @@ enum { R29X_M1 = 1 };
 typedef struct r29x r29x;
 typedef int (*r29x_out_fn)(void *ctx, const uint8_t *p, size_t n);   /* 0, or nonzero to stop */
 
-#define R29X_WINDOW (64u << 10)        /* the bytes before a restart point r29x_resume needs */
-#define R29X_STATE_MAX 512u            /* a state record's bytes at most */
+#define R29X_STATE_MAX (128u << 10)    /* a state record's bytes at most */
 
 r29x *r29x_new(int profile, uint32_t dict, uint64_t size);
 void r29x_free(r29x *e);
@@ -56,9 +56,11 @@ size_t r29x_state(const r29x *e, uint8_t *st);
 void r29x_stop_at_blocks(r29x *e, int on);
 /* r29x_put's return when it stopped after a block (stop_at_blocks): the bytes of p it used */
 size_t r29x_used(const r29x *e);
-/* an encoder resumed from a state record; win: the min(pos, R29X_WINDOW) bytes before the state's position. NULL when the
- * state does not read. Output resumes with the block's first whole byte (the carry is held, as in the original). */
+/* an encoder resumed from a state record; win: the file's bytes from the state's S (r29x_state_from) to its position P
+ * and three more (fewer at the file's end). NULL when the state does not read or does not replay. Output resumes with
+ * the block's first byte (the carry completed, as in the original); give it the file's bytes from P on. */
 r29x *r29x_resume(int profile, uint32_t dict, uint64_t size, const uint8_t *st, size_t stn, const uint8_t *win, size_t winn);
+uint64_t r29x_state_from(const uint8_t *st, size_t stn);
 /* the position (bytes of the file before the block) a state record names; UINT64_MAX when it does not read */
 uint64_t r29x_state_pos(const uint8_t *st, size_t stn);
 /* the packed offset (whole bytes before the block's first byte) a state names */

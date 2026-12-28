@@ -89,7 +89,12 @@ struct r29x {
     uint64_t outn;
     int stopblk, stopped; size_t used;
     int8_t *lsym;
-    uint64_t ipend;                     /* (resumed) the first window position whose insertion waits for bytes */
+    /* restart points (stop_at_blocks): the head table as it was at block starts (snapshots), and every position the
+       rolling hash was primed again at (zones' first tokens, end-of-file tokens), to replay the tables from a snapshot */
+    struct snap { uint64_t pos; uint32_t h; uint16_t *head; } snaps[8];
+    int nsnap;
+    uint64_t *rp; size_t nrp, crp;
+    uint64_t ipend;                     /* (unused) */
     uint32_t h;                         /* the rolling hash of pos */
     uint64_t lastb;                     /* where the last read began */
 };
@@ -333,16 +338,6 @@ static int write_block(r29x *e, int endfile)
 
 static inline uint8_t B_(const r29x *e, uint64_t p) { return p < e->base + e->len ? e->buf[p - e->base] : 0; }
 
-static uint32_t hx(const r29x *e, uint64_t p)
-{
-    uint32_t a = B_(e, p), b = B_(e, p + 1), c = B_(e, p + 2);
-    if (p >= e->eofz || p == e->zp) b = a;                       /* H(d[p], d[p], d[p+2]) */
-    else if (e->zp != UINT64_MAX && p == e->zp + 1) a = B_(e, e->zp);   /* H(d[zp], d[p+1], d[p+2]) */
-    else if (e->zp2 != UINT64_MAX && p == e->zp2) b = a;
-    else if (e->zp2 != UINT64_MAX && p == e->zp2 + 1) a = B_(e, e->zp2);
-    return ((a << 10) ^ (b << 5) ^ c) & HMASK;
-}
-
 static void ins(r29x *e, uint64_t p, uint32_t h)
 {
     e->prev[p & (RING - 1)] = e->head[h];
@@ -365,6 +360,10 @@ static void step(r29x *e)
         }
         /* the hash primed again with its first two bytes swapped: H(d[pos+1], d[pos], d[pos+2]) */
         e->h = ((uint32_t)B_(e, pos + 1) << 10 ^ (uint32_t)B_(e, pos) << 5 ^ B_(e, pos + 2)) & HMASK;
+        if (e->stopblk) {
+            if (e->nrp == e->crp) { size_t c = e->crp ? e->crp * 2 : 64; uint64_t *q = realloc(e->rp, c * sizeof *q); if (q) { e->rp = q; e->crp = c; } }
+            if (e->nrp < e->crp) e->rp[e->nrp++] = pos;
+        }
     }
     uint32_t h = e->h;
     uint64_t maxl = e->size - pos < MAXLEN ? e->size - pos : MAXLEN;
@@ -454,7 +453,8 @@ r29x *r29x_new(int profile, uint32_t dict, uint64_t size) { return alloc_enc(pro
 void r29x_free(r29x *e)
 {
     if (!e) return;
-    free(e->buf); free(e->prev); free(e->t); free(e->lsym); free(e->ob);
+    free(e->buf); free(e->prev); free(e->t); free(e->lsym); free(e->ob); free(e->rp);
+    for (int k = 0; k < e->nsnap; ++k) free(e->snaps[k].head);
     free(e);
 }
 
@@ -463,17 +463,17 @@ uint64_t r29x_outn(const r29x *e) { return e->outn + e->on; }
 void r29x_stop_at_blocks(r29x *e, int on) { e->stopblk = on; }
 size_t r29x_used(const r29x *e) { return e->used; }
 
+static int snap_take(r29x *e);
+
 /* parse while the bytes are there; 1 when it stopped after a block (stop_at_blocks), 0 when it needs more, -1 error */
 static int run(r29x *e, r29x_out_fn out, void *ctx)
 {
     uint64_t have = e->base + e->len;
-    while (e->ipend < e->pos && (e->ipend + 2 < have || have == e->size)) { ins(e, e->ipend, hx(e, e->ipend)); e->ipend++; }
-    if (e->ipend < e->pos) return 0;
     while (e->pos < e->size && (have == e->size || e->pos + LOOK + 3 <= have)) {
         step(e);
         if (e->nt == e->want) {
             if (write_block(e, 0) || bflush(e, out, ctx)) return -1;
-            if (e->stopblk) return 1;
+            if (e->stopblk) { if (snap_take(e)) return -1; return 1; }
         }
     }
     return 0;
@@ -482,7 +482,7 @@ static int run(r29x *e, r29x_out_fn out, void *ctx)
 static int keep_window(r29x *e)
 {
     /* keep the bytes from pos - 64 KiB on */
-    uint64_t keepfrom = e->pos > R29X_WINDOW ? e->pos - R29X_WINDOW : 0;
+    uint64_t keepfrom = e->pos > RING ? e->pos - RING : 0;
     if (keepfrom > e->base + (e->cap >> 1)) {
         size_t drop = (size_t)(keepfrom - e->base);
         memmove(e->buf, e->buf + drop, e->len - drop);
@@ -539,6 +539,33 @@ int r29x_end(r29x *e, r29x_out_fn out, void *ctx)
 
 /* ---- restart points ------------------------------------------------------------------------------------------------ */
 
+/* keeps a snapshot of the head table at this block start; drops those no restart point can still use (one at least
+ * 64 KiB before the newest is kept) */
+static int snap_take(r29x *e)
+{
+    if (e->nsnap == 8) {
+        free(e->snaps[0].head);
+        memmove(e->snaps, e->snaps + 1, 7 * sizeof e->snaps[0]);
+        e->nsnap = 7;
+    }
+    while (e->nsnap >= 2 && e->snaps[1].pos + RING <= e->pos) {
+        free(e->snaps[0].head);
+        memmove(e->snaps, e->snaps + 1, (size_t)(e->nsnap - 1) * sizeof e->snaps[0]);
+        e->nsnap--;
+    }
+    struct snap *k = &e->snaps[e->nsnap];
+    if (!(k->head = malloc(sizeof e->head))) return -1;
+    memcpy(k->head, e->head, sizeof e->head);
+    k->pos = e->pos; k->h = e->h;
+    e->nsnap++;
+    /* re-primes older than every snapshot are no longer needed */
+    size_t keep = 0;
+    while (keep < e->nrp && e->rp[keep] < e->snaps[0].pos) keep++;
+    memmove(e->rp, e->rp + keep, (e->nrp - keep) * sizeof *e->rp);
+    e->nrp -= keep;
+    return 0;
+}
+
 static size_t pv(uint8_t *p, uint64_t v) { size_t i = 0; do { uint8_t b = v & 0x7F; v >>= 7; p[i++] = (uint8_t)(b | (v ? 0x80 : 0)); } while (v); return i; }
 static int gv(const uint8_t *p, size_t n, size_t *i, uint64_t *v)
 {
@@ -547,76 +574,119 @@ static int gv(const uint8_t *p, size_t n, size_t *i, uint64_t *v)
     return -1;
 }
 
-/* layout: "X1", varints pos, outn (whole bytes out), carry bits count, carry bits, first, nt (0) want, od[4], lastlen,
- * bound, zp+1, zp2+1, eofz+1, then the 404 old lengths two to a byte */
+/* layout X2: "X2", varints P (the block's first position), the whole packed bytes before it, the carry's bit count and
+ * bits, first, want, the last four distances, the last length, the end of the bytes read (bound), zp + 1, eofz + 1, the
+ * rolling hash at P, S (the snapshot's position, at most P, at least 64 KiB before P unless 0), the rolling hash at S,
+ * the number of re-prime positions in [S, P) and each as a gap from the one before (from S); then the 404 old code
+ * lengths two to a byte, then (unless S is 0: the tables start zeroed) the head table at S, 32768 16-bit little-endian
+ * values. Replaying [S, P) from the snapshot gives every table entry the original had at P. */
 size_t r29x_state(const r29x *e, uint8_t *st)
 {
     if (e->nt) return 0;
+    /* the newest snapshot at least 64 KiB before P, else S = 0 (the zeroed tables) when P is under 64 KiB */
+    const struct snap *k = NULL;
+    for (int i = e->nsnap - 1; i >= 0; --i) if (e->snaps[i].pos + RING <= e->pos) { k = &e->snaps[i]; break; }
+    const uint64_t S = k ? k->pos : 0;     /* (none: the zeroed tables at the start, replayed from 0) */
     size_t i = 0;
-    st[i++] = 'X'; st[i++] = '1';
+    st[i++] = 'X'; st[i++] = '2';
     i += pv(st + i, e->pos);
     i += pv(st + i, e->outn + e->on);
     i += pv(st + i, (uint64_t)e->na);
     i += pv(st + i, e->acc);
     i += pv(st + i, (uint64_t)e->first);
     i += pv(st + i, e->want);
-    for (int k = 0; k < 4; ++k) i += pv(st + i, e->od[k]);
+    for (int j = 0; j < 4; ++j) i += pv(st + i, e->od[j]);
     i += pv(st + i, e->lastlen);
     i += pv(st + i, e->bound);
     i += pv(st + i, e->zp + 1);
-    i += pv(st + i, e->zp2 + 1);
     i += pv(st + i, e->eofz + 1);
-    for (int k = 0; k < HT; k += 2) st[i++] = (uint8_t)(e->old[k] | e->old[k + 1] << 4);
+    i += pv(st + i, e->h);
+    i += pv(st + i, S);
+    i += pv(st + i, k ? k->h : 0);
+    size_t n = 0;
+    for (size_t j = 0; j < e->nrp; ++j) if (e->rp[j] >= S && e->rp[j] < e->pos) n++;
+    if (n > 4096) return 0;
+    i += pv(st + i, n);
+    uint64_t prevp = S;
+    for (size_t j = 0; j < e->nrp; ++j) if (e->rp[j] >= S && e->rp[j] < e->pos) { i += pv(st + i, e->rp[j] - prevp); prevp = e->rp[j]; }
+    for (int j = 0; j < HT; j += 2) st[i++] = (uint8_t)(e->old[j] | e->old[j + 1] << 4);
+    if (k) for (int j = 0; j < (1 << HB); ++j) { st[i++] = (uint8_t)k->head[j]; st[i++] = (uint8_t)(k->head[j] >> 8); }
     return i;
 }
 
-static int read_state(const uint8_t *st, size_t n, uint64_t *v, uint8_t *old)
+typedef struct rstate {
+    uint64_t v[17];
+    uint64_t nrp;
+    const uint8_t *rp; size_t rpn;   /* the re-prime gaps' bytes */
+    const uint8_t *old, *head;
+} rstate;
+
+static int read_state(const uint8_t *st, size_t n, rstate *R)
 {
     size_t i = 2;
-    if (n < 2 || st[0] != 'X' || st[1] != '1') return -1;
-    for (int k = 0; k < 15; ++k) if (gv(st, n, &i, &v[k])) return -1;
-    if (n - i != HT / 2) return -1;
-    for (int k = 0; k < HT; k += 2) { old[k] = st[i] & 15; old[k + 1] = st[i] >> 4; i++; }
+    if (n < 2 || st[0] != 'X' || st[1] != '2') return -1;
+    for (int k = 0; k < 17; ++k) if (gv(st, n, &i, &R->v[k])) return -1;
+    if (gv(st, n, &i, &R->nrp) || R->nrp > 4096) return -1;
+    R->rp = st + i;
+    for (uint64_t k = 0; k < R->nrp; ++k) { uint64_t g; if (gv(st, n, &i, &g)) return -1; }
+    R->rpn = (size_t)(st + i - R->rp);
+    const size_t tail = HT / 2 + (R->v[15] ? 2u << HB : 0);
+    if (n - i != tail) return -1;
+    R->old = st + i;
+    R->head = R->v[15] ? st + i + HT / 2 : NULL;
+    if (R->v[15] > R->v[0] || (R->v[15] && R->v[15] + RING > R->v[0])) return -1;
     return 0;
 }
 
-uint64_t r29x_state_pos(const uint8_t *st, size_t stn)
-{
-    uint64_t v[15]; uint8_t old[HT];
-    return read_state(st, stn, v, old) ? UINT64_MAX : v[0];
-}
-
-uint64_t r29x_state_out(const uint8_t *st, size_t stn)
-{
-    uint64_t v[15]; uint8_t old[HT];
-    return read_state(st, stn, v, old) ? UINT64_MAX : v[1];
-}
+uint64_t r29x_state_pos(const uint8_t *st, size_t stn) { rstate R; return read_state(st, stn, &R) ? UINT64_MAX : R.v[0]; }
+uint64_t r29x_state_out(const uint8_t *st, size_t stn) { rstate R; return read_state(st, stn, &R) ? UINT64_MAX : R.v[1]; }
+uint64_t r29x_state_from(const uint8_t *st, size_t stn) { rstate R; return read_state(st, stn, &R) ? UINT64_MAX : R.v[15]; }
 
 r29x *r29x_resume(int profile, uint32_t dict, uint64_t size, const uint8_t *st, size_t stn, const uint8_t *win, size_t winn)
 {
-    uint64_t v[15]; uint8_t old[HT];
-    if (read_state(st, stn, v, old)) return NULL;
-    uint64_t pos = v[0];
-    if (pos > size || v[2] > 7 || v[3] >= (1u << v[2]) || v[4] > 1 || v[5] == 0 || v[5] > BTOK) return NULL;
-    if (winn != (pos < R29X_WINDOW ? pos : R29X_WINDOW)) return NULL;
+    rstate R;
+    if (read_state(st, stn, &R)) return NULL;
+    const uint64_t P = R.v[0], S = R.v[15];
+    if (P > size || R.v[2] > 7 || R.v[3] >= (1u << R.v[2]) || R.v[4] > 1 || R.v[5] == 0 || R.v[5] > BTOK || R.v[14] > HMASK || R.v[16] > HMASK) return NULL;
+    /* win: the bytes from S to P and three more (fewer at the file's end) */
+    if (winn != (size_t)(P - S) + (size - P < 3 ? size - P : 3)) return NULL;
     r29x *e = alloc_enc(profile, dict, size);
     if (!e) return NULL;
-    e->pos = pos;
-    e->outn = v[1];
-    e->na = (int)v[2]; e->acc = (uint32_t)v[3];
-    e->first = (int)v[4]; e->want = (size_t)v[5];
-    for (int k = 0; k < 4; ++k) e->od[k] = (uint32_t)v[6 + k];
-    e->lastlen = (uint32_t)v[10];
-    e->bound = v[11];
-    e->zp = v[12] - 1; e->zp2 = v[13] - 1; e->eofz = v[14] - 1;
-    memcpy(e->old, old, HT);
-    e->base = pos - winn;
+    if (e->cap < winn + (1u << 20)) {
+        uint8_t *q = realloc(e->buf, winn + (1u << 20));
+        if (!q) { r29x_free(e); return NULL; }
+        e->buf = q; e->cap = winn + (1u << 20);
+    }
+    e->base = S;
     memcpy(e->buf, win, winn);
     e->len = winn;
-    /* the chains: every position of the window again, oldest first, hashed as the original hashed it */
-    for (uint64_t p = e->base; p < pos; ++p) {
-        if (p + 2 >= pos && pos < size) { e->ipend = p; break; }   /* its hash reads bytes not given yet: r29x_put */
-        ins(e, p, hx(e, p));
+    if (R.head) for (int j = 0; j < (1 << HB); ++j) e->head[j] = (uint16_t)(R.head[2 * j] | R.head[2 * j + 1] << 8);
+    /* replay [S, P): every position inserted as the original inserted it */
+    uint32_t h = (uint32_t)R.v[16];
+    size_t ri = 0;
+    uint64_t nextrp = UINT64_MAX, left = R.nrp, prevp = S;
+    if (left) { uint64_t g = 0; gv(R.rp, R.rpn, &ri, &g); nextrp = prevp + g; }
+    for (uint64_t q = S; q < P; ++q) {
+        if (q == nextrp) {
+            h = ((uint32_t)B_(e, q + 1) << 10 ^ (uint32_t)B_(e, q) << 5 ^ B_(e, q + 2)) & HMASK;
+            prevp = q;
+            if (--left) { uint64_t g = 0; gv(R.rp, R.rpn, &ri, &g); nextrp = prevp + g; } else nextrp = UINT64_MAX;
+        } else if (q == 0) h = ((uint32_t)B_(e, 0) << 10 ^ (uint32_t)B_(e, 1) << 5 ^ B_(e, 2)) & HMASK;
+        ins(e, q, h);
+        h = ((h << 5) ^ B_(e, q + 3)) & HMASK;
     }
+    if (left || (P > S && h != R.v[14])) { r29x_free(e); return NULL; }
+    e->pos = P;
+    e->h = (uint32_t)R.v[14];
+    e->outn = R.v[1];
+    e->na = (int)R.v[2]; e->acc = (uint32_t)R.v[3];
+    e->first = (int)R.v[4]; e->want = (size_t)R.v[5];
+    for (int k = 0; k < 4; ++k) e->od[k] = (uint32_t)R.v[6 + k];
+    e->lastlen = (uint32_t)R.v[10];
+    e->bound = R.v[11];
+    e->zp = R.v[12] - 1; e->eofz = R.v[13] - 1;
+    for (int k = 0; k < HT; k += 2) { e->old[k] = R.old[k / 2] & 15; e->old[k + 1] = R.old[k / 2] >> 4; }
+    /* the bytes past P are fed again by the caller (r29x_put): keep only those before P plus none after */
+    e->len = (size_t)(P - S);
     return e;
 }
