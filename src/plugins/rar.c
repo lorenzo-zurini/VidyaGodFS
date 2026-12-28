@@ -1814,8 +1814,8 @@ done:
 /* ==== version 9 (arc-rarexact): files compressed by a WinRAR that rar29x.h makes again exactly =================== */
 
 enum { K_X29 = SR_CODED + 8 };     /* a run of a file's packed stream made by an exact encoder (layout X29/1) */
-#define X29_PSEG (32u << 20)       /* a K_X29 segment's packed bytes at most (cut at a block's end past this) */
-#define X29_CSEG (32u << 20)       /* the content a K_X29 segment starts at most, the same way */
+#define X29_PSEG (56u << 20)       /* a K_X29 segment's packed bytes at most (cut at a block's end past this) */
+#define X29_CSEG (56u << 20)       /* the content a K_X29 segment starts at most, the same way */
 #define X29_LOOK 276u              /* the content past a block's end its last token reads (rar29x's look-ahead) */
 
 /* the exact profile that makes a file, 0: none (rar29x_supported decides the dictionary) */
