@@ -228,13 +228,17 @@ static int write_block(r29x *e, int endfile)
             if (ldrc > 0) { ldrc--; prevx = -1; continue; }
             if (low == pld && low == prevx) {
                 int n = 0;
-                for (size_t j = i + 1; j < nt && n < 15; ++j) {
+                int more = 0;
+                for (size_t j = i + 1; j < nt; ++j) {
                     const tok *y = &t[j];
                     if (y->sym < 271 || dslot(y->dist - 1) <= 9) continue;
+                    if (n == 15) { more = 1; break; }
                     if ((int)((y->dist - 1) & 15) != pld) break;
                     n++;
                 }
-                if (n == 15) { lsym[i] = 16; ldrc = 15; continue; }
+                /* the next 15 must share the value, and another low-distance match must follow them in the block: a
+                   run ending at the block's last one is not taken (found on FIFA's stream) */
+                if (n == 15 && more) { lsym[i] = 16; ldrc = 15; continue; }
             }
             lsym[i] = (int8_t)low;
             pld = low;
