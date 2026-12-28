@@ -1041,6 +1041,9 @@ namespace {
 struct RecSource : ByteSource
 {
     Reader *r = nullptr;
+    // (a source openByRecord gave: the reader it reads through, held when a shared_ptr owns it (delta3.h). Not one a
+    // closed container reads (closedByRecord): the reader keeps those, and they would keep it)
+    std::shared_ptr<Reader> keep;
     std::shared_ptr<Reader::Opened> d;
     std::string path;
     uint64_t n = 0;
@@ -1342,7 +1345,7 @@ std::shared_ptr<ByteSource> Reader::openByRecord(const std::string &Delta, const
         if (!D || !record(Delta, Err)) return nullptr;
         if (!NodeCid.empty() && D->node != NodeCid) { Err = Delta + " is not a delta of node " + NodeCid + " (it is " + D->node + "'s)"; return nullptr; }
         trim();
-        S->r = this; S->d = D; S->path = Path;
+        S->r = this; S->keep = weak_from_this().lock(); S->d = D; S->path = Path;
     }
     // (its size with the lock free: a closed container's is asked of its plugin)
     if (!sizeByRecord(S->d, Path, S->n, Err)) return nullptr;
@@ -1379,7 +1382,7 @@ struct Reader::Flat
         std::shared_ptr<Closed> closed;
         std::shared_ptr<ByteSource> open;                                     // (made when first read)
     };
-    Reader *r = nullptr;
+    Reader *r = nullptr;                                                      // (not held: a map is read through the reader's own calls, or a source openFlat or openFlatAt gave, which holds it; the reader may hold a map, openListed)
     std::deque<Src> srcs;                                                     // 0: zeros
     std::mutex mu;                                                            // (guards the sources' opening)
     struct Hash { using is_transparent = void; size_t operator()(std::string_view S) const { return std::hash<std::string_view>()(S); } };
@@ -1427,6 +1430,10 @@ struct FlatSource : ByteSource
 {
     std::atomic<bool> told{ false };
     std::shared_ptr<Reader::Flat> f;
+    // (a source openFlat or openFlatAt gave: the reader its map reads through (Flat::source, by a plain pointer), held
+    // when a shared_ptr owns it (delta3.h). Not a closed container's input (Flat::source): its map holds that one, and a
+    // reader may hold the map (openListed), so it would hold itself)
+    std::shared_ptr<Reader> reader;
     std::shared_ptr<const Reader::Flat::List> l;
     uint64_t n = 0;
     ssize_t pread(void *Buf, size_t Len, uint64_t Off) override
@@ -1581,7 +1588,7 @@ std::shared_ptr<ByteSource> Reader::openFlat(const std::shared_ptr<Flat> &F, con
     const auto It = F->at.find(std::string_view(Path));
     if (It == F->at.end()) { Err = "the version has no " + Path; return nullptr; }
     auto S = std::make_shared<FlatSource>();
-    S->f = F; S->l = It->second;
+    S->f = F; S->reader = weak_from_this().lock(); S->l = It->second;
     bool Ok = true;
     S->n = ListBytes(*F, *S->l, Err, Ok);
     return Ok ? S : nullptr;
@@ -1592,7 +1599,7 @@ std::shared_ptr<ByteSource> Reader::openFlatAt(const std::shared_ptr<Flat> &F, c
     const auto It = F->snap.find(Delta);
     if (It == F->snap.end() || K >= It->second.size() || !It->second[K]) { Err = Delta + ": its node has no such entry"; return nullptr; }
     auto S = std::make_shared<FlatSource>();
-    S->f = F; S->l = It->second[K];
+    S->f = F; S->reader = weak_from_this().lock(); S->l = It->second[K];
     bool Ok = true;
     S->n = ListBytes(*F, *S->l, Err, Ok);
     return Ok ? S : nullptr;

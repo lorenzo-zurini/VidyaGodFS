@@ -139,7 +139,11 @@ bool ServedPath(const std::string &Address, std::string &Root, std::string &Rel)
 // The roots of a listing, in the order its files (in path order) first name them: a map layer serves one, by number.
 std::vector<std::string> Roots(const std::vector<Listed> &L);
 
-class Reader
+// A reader made by std::make_shared (a mount's) is held by every source openByRecord, openFlat, openFlatAt and openListed
+// give, for as long as that source is: whoever made the reader may let it go while those sources are still read (a
+// mount opens each file on its first read, and the closure that opened it, the last holder of the reader, goes then).
+// A reader that no shared_ptr owns (one on the stack) holds nothing of the kind, and must outlive what it gives.
+class Reader : public std::enable_shared_from_this<Reader>
 {
 public:
     // Between reads: lets go of the deltas asked for longest ago, and of their parsed records, past kOpenKeep and
@@ -188,8 +192,8 @@ public:
     std::vector<std::string> flatChain(const std::shared_ptr<Flat> &F);
     // A delta's node and the node it starts from ("" none), from its record's head alone.
     bool headOf(const std::string &Delta, std::string &Node, std::string &BaseNode, std::string &Err);
-    // A path of the flattened version (nullptr with Err: the version has no such path). The reader and the map must
-    // outlive what this gives.
+    // A path of the flattened version (nullptr with Err: the version has no such path). What it gives holds the map,
+    // and the reader if a shared_ptr owns it (above); a reader on the stack must outlive it.
     std::shared_ptr<ByteSource> openFlat(const std::shared_ptr<Flat> &F, const std::string &Path, std::string &Err);
     // Only these paths kept (what the version's files are): the rest of what its chain ever made is let go.
     void flatKeep(const std::shared_ptr<Flat> &F, const std::vector<std::string> &Paths);
@@ -211,8 +215,8 @@ public:
     void flatSize(const std::shared_ptr<Flat> &F, uint64_t &Paths, uint64_t &Fragments, uint64_t &Bytes);
     std::shared_ptr<ByteSource> newsOf(const std::string &Delta, std::string &Err);
     std::shared_ptr<ByteSource> fileFor(const std::string &Delta, const std::string &Cid, uint64_t Size, std::string &Err);
-    // (the walk's read: bytes [Off, Off+Len) of Path at D into Buf; what a source openByRecord gives calls. This reader
-    // must outlive every source it gives.)
+    // (the walk's read: bytes [Off, Off+Len) of Path at D into Buf; what a source openByRecord gives calls. That source
+    // holds this reader if a shared_ptr owns it (above); a reader on the stack must outlive every source it gives.)
     bool readByRecord(const std::shared_ptr<Opened> &D, const std::string &Path, uint64_t Off, size_t Len, char *Buf, std::string &Err);
 private:
     std::shared_ptr<Opened> delta(const std::string &Path, std::string &Err, const std::string &NodeCid);
