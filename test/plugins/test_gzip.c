@@ -1,19 +1,28 @@
-/* test_gzip.c - the GZIP plugin, version 1: gzip files made here with zlib (one member; FEXTRA, FNAME, FCOMMENT and
+/* test_gzip.c - the GZIP plugin, versions 1 and 2: gzip files made here with zlib (one member; FEXTRA, FNAME, FCOMMENT and
  * FHCRC; several members at several levels; Frostpunk's OPEN members, each a zlib stream ended by a sync flush and never
  * finished; a full flush every so many bytes; an empty member; a stream zlib does not make (stored blocks of odd sizes:
  * the token fallback); a trailer that is not the content's; tails of zeros and of junk; a trailer the file ends inside)
  * decode to their bytes and are made again bit for bit from content + record, at any offset. Damaged files and records
  * are refused or read without a crash.
  *
- * Extra arguments are real gzip files to round-trip too (read only): each one's members, units (family or tokens),
- * record size and speeds are printed.
+ * VERSION 2 (no fallbacks): every case of version 1 that its zlib family makes exactly (one member, header fields,
+ * several members and tails, open members, the refusals) is run again with version 2: same content, bit for bit, family
+ * units only. Then version 2's own: members 7-Zip's Deflate made (by d7zx, whose streams test_d7zx.c checks against
+ * 7-Zip's own binaries) at -mx5, -mx9 and -mx1, beside a zlib member and an open one, are kept as 7-Zip units of a few
+ * bytes; a stream neither encoder makes (stored blocks of 777 bytes) refuses the file (version 1 keeps its tokens);
+ * each version refuses the other's record, and version 2's encoder refuses a record whose unit is not exact.
+ * GZIP_ONLY_V2=1 runs version 2's cases alone.
+ *
+ * Extra arguments are real gzip files to round-trip too (read only; GZIP_VERSION=2 for version 2): each one's members,
+ * units (family, 7-Zip or tokens), record size and speeds are printed.
  */
 #include "psimple.h"
+#include "d7zx.h"
 
 #include <time.h>
 #include <zlib.h>
 
-static const vg_plugin *P;
+static const vg_plugin *P, *P1;   /* (P: the version a case runs with; P1: version 1) */
 
 /* ---- making gzip files -------------------------------------------------------------------------------------------- */
 
@@ -100,7 +109,7 @@ static void stored_member(ptest_buf *b, const unsigned char *d, size_t n)
 
 /* ---- reading the record (its index, as gzip.c writes it), for the counts the tests and reports want --------------- */
 
-typedef struct rstat { uint64_t members, family, tokens, open, hdr_raw, tr_raw, tail_n, tail_mode; } rstat;
+typedef struct rstat { uint64_t members, family, tokens, x7, open, hdr_raw, tr_raw, tail_n, tail_mode; } rstat;
 
 static int rv(const unsigned char *p, size_t n, size_t *i, uint64_t *v)
 {
@@ -112,7 +121,7 @@ static int rv(const unsigned char *p, size_t n, size_t *i, uint64_t *v)
 static int record_stats(const ptest_buf *r, rstat *st)
 {
     memset(st, 0, sizeof *st);
-    if (r->n < 40 || memcmp(r->p + r->n - 40, "VGGZIPR1", 8) != 0) return -1;
+    if (r->n < 40 || (memcmp(r->p + r->n - 40, "VGGZIPR1", 8) != 0 && memcmp(r->p + r->n - 40, "VGGZIPR2", 8) != 0)) return -1;
     const unsigned char *t = r->p + r->n - 40;
     uint64_t ia = 0, in = 0;
     for (int k = 0; k < 8; ++k) { ia |= (uint64_t)t[24 + k] << (8 * k); in |= (uint64_t)t[32 + k] << (8 * k); }
@@ -126,7 +135,7 @@ static int record_stats(const ptest_buf *r, rstat *st)
         if (rv(x, n, &i, &hm) || rv(x, n, &i, &hn) || rv(x, n, &i, &used) || rv(x, n, &i, &usize) || rv(x, n, &i, &tr) ||
             rv(x, n, &i, &op) || rv(x, n, &i, &un) || rv(x, n, &i, &ncp)) return -1;
         if (hm) { rat += hn; ++st->hdr_raw; }
-        if (r->p[rat] == 2) ++st->family; else { ++st->tokens; if (getenv("GZ_DEBUG")) fprintf(stderr, "  member %llu: unit kind %u, %llu bytes, decoded %llu, stream %llu\n", (unsigned long long)m, r->p[rat], (unsigned long long)un, (unsigned long long)usize, (unsigned long long)used); }
+        if (r->p[rat] == 2) ++st->family; else if (r->p[rat] == 5) ++st->x7; else { ++st->tokens; if (getenv("GZ_DEBUG")) fprintf(stderr, "  member %llu: unit kind %u, %llu bytes, decoded %llu, stream %llu\n", (unsigned long long)m, r->p[rat], (unsigned long long)un, (unsigned long long)usize, (unsigned long long)used); }
         rat += un;
         if (tr == 1) { rat += 8; ++st->tr_raw; }
         st->open += op;
@@ -225,7 +234,7 @@ static void case_members(void)
     CHECK(content_is(&c, want.p, want.n));
     CHECK(record_stats(&r, &st) == 0 && st.members == 6 && st.tail_n == 5 && st.tail_mode == 1);
     free(c.p); free(r.p);
-    ps_hostile_container(P, b.p, b.n, b.n, 150);
+    ps_hostile_container(P, b.p, b.n, b.n, P->version >= 2 ? 12 : 150);   /* (version 2 tries 7-Zip's settings on each damaged stream: fewer rounds) */
     free(want.p); free(b.p); free(d); free(rnd);
 }
 
@@ -343,8 +352,115 @@ static void case_refused(void)
     cr = ptest_reader(&cm, c.p, c.n);
     CHECK(P->encoder_open(&cr, &rr, err, sizeof err) == NULL && strstr(err, "not a GZIP"));
     free(c.p); free(r.p);
-    ps_hostile_container(P, b.p, b.n, 64, 200);
+    ps_hostile_container(P, b.p, b.n, 64, P->version >= 2 ? 30 : 200);
     free(x); free(b.p); free(d);
+}
+
+/* ---- version 2 -------------------------------------------------------------------------------------------------- */
+
+/* the content a d7zx encoder pulls, in order */
+typedef struct mpull { const unsigned char *p; size_t n, at; } mpull;
+static int mpull_fn(void *ctx, uint8_t *buf, size_t n)
+{
+    mpull *m = ctx;
+    if (n > m->n - m->at) return -1;
+    memcpy(buf, m->p + m->at, n);
+    m->at += n;
+    return 0;
+}
+
+/* the raw deflate stream 7-Zip's Deflate makes of d[0, n) with p */
+static void deflate_7z(ptest_buf *b, const unsigned char *d, size_t n, const d7zx_params *p)
+{
+    mpull m = { d, n, 0 };
+    d7zx *e = d7zx_new(p, n, mpull_fn, &m);
+    for (;;) {
+        const uint8_t *q;
+        size_t k;
+        if (!e || d7zx_more(e, &q, &k) <= 0) break;
+        b_put(b, q, k);
+    }
+    d7zx_free(e);
+}
+
+/* a finished member whose stream 7-Zip's Deflate made with p */
+static void member_7z(ptest_buf *b, const unsigned char *d, size_t n, const d7zx_params *p)
+{
+    header(b, 8, "seven.tar", NULL, 0);
+    deflate_7z(b, d, n, p);
+    trailer(b, d, n);
+}
+
+static void case_7zip2(void)
+{
+    size_t n = 200000;
+    unsigned char *d = ps_bytes(n, 0), *rnd = ps_bytes(30000, 1);
+    for (size_t i = 0; i < n; i += 997) d[i] = (unsigned char)ps_rnd();   /* (not one period: blocks of their own) */
+    ptest_buf b = { 0 }, c, r, want = { 0 };
+    d7zx_params p5, p9, p1;
+    d7zx_level(5, &p5); d7zx_level(9, &p9); d7zx_level(1, &p1);
+    member_7z(&b, d, n, &p5); b_put(&want, d, n);
+    member_7z(&b, d + 1000, 60000, &p9); b_put(&want, d + 1000, 60000);
+    member_7z(&b, rnd, 30000, &p1); b_put(&want, rnd, 30000);
+    member(&b, d, 40000, 6); b_put(&want, d, 40000);
+    member_7z(&b, d, 0, &p5);
+    open_member(&b, d + 5000, 9000, 6, Z_SYNC_FLUSH, 9000); b_put(&want, d + 5000, 9000);
+    CHECK(ps_round_trip(P, "7-Zip members", b.p, b.n, &c, &r, 80));
+    CHECK(content_is(&c, want.p, want.n));
+    rstat st;
+    CHECK(record_stats(&r, &st) == 0 && st.members == 6 && st.x7 == 4 && st.family == 2 && st.tokens == 0 && st.open == 1);
+    CHECK(r.n < 400);   /* parameters and sizes: no tokens */
+    fprintf(stderr, "  7-Zip members: record %zu bytes for %zu\n", r.n, b.n);
+    /* version 1 keeps 7-Zip's streams as emulation units or tokens: a record many times larger */
+    ptest_buf c1, r1;
+    CHECK(ps_round_trip(P1, "7-Zip members, version 1", b.p, b.n, &c1, &r1, 10));
+    rstat st1;
+    CHECK(record_stats(&r1, &st1) == 0 && st1.x7 == 0 && st1.tokens >= 3);   /* (version 1: emulation, model or token units) */
+    fprintf(stderr, "  version 1 kept them in a record of %zu bytes (%llu units not exact)\n", r1.n, (unsigned long long)st1.tokens);
+    /* each version refuses the other's record */
+    ptest_mem cm, rm;
+    char err[256];
+    vg_reader cr = ptest_reader(&cm, c.p, c.n), rr = ptest_reader(&rm, r.p, r.n), rr1 = ptest_reader(&rm, r1.p, r1.n);
+    CHECK(P1->encoder_open(&cr, &rr, err, sizeof err) == NULL && P1->encoded_size(&cr, &rr, err, sizeof err) == UINT64_MAX);
+    rr1 = ptest_reader(&rm, r1.p, r1.n);
+    CHECK(P->encoder_open(&cr, &rr1, err, sizeof err) == NULL && strstr(err, "GZIP 2"));
+    /* a version 2 record whose first 7-Zip unit is relabelled as tokens (kind 1): refused at open */
+    {
+        uint64_t ia = 0;
+        for (int k = 0; k < 8; ++k) ia |= (uint64_t)r.p[r.n - 40 + 24 + k] << (8 * k);
+        size_t hn = 10 + strlen("seven.tar") + 1;   /* the first member's header, then its unit */
+        CHECK(r.p[hn] == 5);
+        r.p[hn] = 1;
+        rr = ptest_reader(&rm, r.p, r.n);
+        CHECK(P->encoder_open(&cr, &rr, err, sizeof err) == NULL && strstr(err, "family and 7-Zip"));
+        r.p[hn] = 5;
+        (void)ia;
+    }
+    ps_hostile_record(P, &c, &r, b.n, r.n, 300);
+    free(c.p); free(r.p); free(c1.p); free(r1.p);
+    free(want.p); free(b.p); free(d); free(rnd);
+}
+
+/* a stream neither the family nor 7-Zip makes: version 2 refuses the file */
+static void case_refused2(void)
+{
+    size_t n = 20000;
+    unsigned char *d = ps_bytes(n, 0);
+    ptest_buf b = { 0 }, c, r;
+    char err[512] = "";
+    member(&b, d, 5000, 6);
+    stored_member(&b, d, n);
+    CHECK(ps_decode(P, b.p, b.n, &c, &r, err) == VG_ERR && strstr(err, "7-Zip"));
+    free(c.p); free(r.p);
+    CHECK(ps_decode(P1, b.p, b.n, &c, &r, err) == VG_OK);   /* (version 1: its tokens) */
+    free(c.p); free(r.p);
+    /* 7-Zip at a setting decode does not try (40 fast bytes, 36 cycles) */
+    b.n = 0;
+    d7zx_params p = { 1, 40, 1, 36 };
+    member_7z(&b, d, n, &p);
+    CHECK(ps_decode(P, b.p, b.n, &c, &r, err) == VG_ERR);
+    free(c.p); free(r.p);
+    free(b.p); free(d);
 }
 
 static double now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (double)t.tv_sec + t.tv_nsec / 1e9; }
@@ -396,11 +512,15 @@ static void real_gzip(const char *path)
 
 int main(int argc, char **argv)
 {
-    P = vg_plugin_find("GZIP", 1);
-    CHECK(P != NULL);
-    if (!P) return PTEST_DONE();
+    P1 = vg_plugin_find("GZIP", 1);
+    const vg_plugin *P2 = vg_plugin_find("GZIP", 2);
+    CHECK(P1 != NULL && P2 != NULL);
+    if (!P1 || !P2) return PTEST_DONE();
+    CHECK(P2->nsides == 0 && P2->decode && P2->encoder_open);
+    P = getenv("GZIP_VERSION") && atoi(getenv("GZIP_VERSION")) == 2 ? P2 : P1;
     CHECK(P->nsides == 0 && P->decode && P->encoder_open);
     if (argc > 1) { for (int i = 1; i < argc; ++i) real_gzip(argv[i]); return PTEST_DONE(); }
+    if (getenv("GZIP_ONLY_V2")) goto v2;
     fprintf(stderr, "one member\n");
     case_one();
     fprintf(stderr, "header fields\n");
@@ -413,5 +533,22 @@ int main(int argc, char **argv)
     case_fallback();
     fprintf(stderr, "refused\n");
     case_refused();
+v2:
+    /* version 2: version 1's exact cases again, then its own */
+    P = P2;
+    fprintf(stderr, "version 2: one member\n");
+    case_one();
+    fprintf(stderr, "version 2: header fields\n");
+    case_header_fields();
+    fprintf(stderr, "version 2: several members, tails\n");
+    case_members();
+    fprintf(stderr, "version 2: open members\n");
+    case_open();
+    fprintf(stderr, "version 2: refused\n");
+    case_refused();
+    fprintf(stderr, "version 2: 7-Zip's members\n");
+    case_7zip2();
+    fprintf(stderr, "version 2: a stream neither encoder makes\n");
+    case_refused2();
     return PTEST_DONE();
 }

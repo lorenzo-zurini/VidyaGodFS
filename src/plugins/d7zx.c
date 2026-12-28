@@ -875,10 +875,8 @@ static int next_block(d7zx *e)
     uint64_t a = e->pos;
     ms_rebase(e, a);
     e->nt = 0;
-    if (e->n == 0) {
-        /* RULE (7z on an empty file): one last stored block of no bytes */
-        return write_stored(e, 0, 0, 1);
-    }
+    /* (an empty content is one block like any other: one pass stores it, as 7z -mx5 does, "01 00 00 FF FF"; several
+     * passes write it with the fixed codes, as 7z -mx7 and 7-Zip 9.20 do, "03 00") */
     xtab *t = &e->tabs[1];
     memcpy(t->ll, e->newll, sizeof t->ll);
     memcpy(t->dl, e->newdl, sizeof t->dl);

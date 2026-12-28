@@ -1914,8 +1914,12 @@ static void *encoder_open_v(const vg_reader *content, const vg_reader *record, i
         if (e->x.v5 && (rd(record, s->rec_at, &kind, 1) != VG_OK || (kind != VGU_FAMILY && !(e->x.v6 && kind == VGU_7ZX)))) {
             /* (ZIP 5) only the zlib family's units, (ZIP 6) and 7-Zip's exact ones: a token, model or 7-Zip emulation
              * unit is a fallback, never closed here */
-            seterr(err, errlen, "zip: the stream at byte %llu is kept as a unit of kind %u, not an exact encoder's: a ZIP %d record holds no other",
-                   (unsigned long long)s->data_at, kind, e->x.v6 ? 6 : 5);
+            if (e->x.v6)
+                seterr(err, errlen, "zip: the stream at byte %llu is kept as a unit of kind %u, not an exact encoder's (the zlib family's or 7-Zip's): a ZIP 6 record holds no other",
+                       (unsigned long long)s->data_at, kind);
+            else
+                seterr(err, errlen, "zip: the stream at byte %llu is kept as a unit of kind %u, not the zlib family's: a ZIP 5 record holds no other",
+                       (unsigned long long)s->data_at, kind);
             zip2_encoder_close(e);
             return NULL;
         }
