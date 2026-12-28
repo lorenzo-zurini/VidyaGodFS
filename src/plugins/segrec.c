@@ -1,6 +1,7 @@
 /* segrec.c - a container as segments (segrec.h): the record, its encoder and the member listing of the PC archive
  * plugins. */
 #include "segrec.h"
+#include "deflate.h"
 
 #include <stdarg.h>
 #include <stdio.h>
@@ -767,4 +768,66 @@ out:
         if (r != VG_OK) { sr_seterr(err, errlen, "the member callback refused a member"); return VG_ERR; }
     }
     return VG_OK;
+}
+
+/* ---- record_kept (vgplugin.h) -------------------------------------------------------------------------------------- */
+
+static int no_read(void *ctx, uint64_t at, void *buf, size_t n) { (void)ctx; (void)at; (void)buf; (void)n; return VG_ERR; }
+
+uint64_t sr_record_kept(const sr_plugin *P, const vg_reader *record, uint64_t exact, sr_kept_fn fn)
+{
+    char err[256];
+    unsigned char t[SR_TRAILER];
+    if (record->size < SR_TRAILER || sr_rd(record, record->size - SR_TRAILER, t, SR_TRAILER) != VG_OK) return UINT64_MAX;
+    vg_reader none = { NULL, rd64(t + 16), no_read };   /* the content's size as the trailer states it: never read */
+    trailer T;
+    if (read_trailer(P, &none, record, &T, err, sizeof err) != VG_OK) return UINT64_MAX;
+    unsigned char *tab = malloc(T.table_n ? (size_t)T.table_n : 1), *head = NULL;
+    if (!tab) return UINT64_MAX;
+    layout L;
+    int rc = sr_rd(record, T.table_at, tab, (size_t)T.table_n) == VG_OK ? parse_table(P, tab, (size_t)T.table_n, T.ns, &L, err, sizeof err) : VG_ERR;
+    free(tab);
+    if (rc != VG_OK) return UINT64_MAX;
+    uint64_t kept = UINT64_MAX;
+    if (L.container != T.container || L.content != T.content || L.blobs != T.table_at) goto out;
+    if (fn) {
+        head = malloc(T.head_n ? (size_t)T.head_n : 1);
+        if (!head || sr_rd(record, T.head_at, head, (size_t)T.head_n) != VG_OK) goto out;
+    }
+    uint64_t sum = 0;
+    for (uint64_t k = 0; k < L.ns; ++k) {
+        const sr_seg *s = &L.s[k];
+        uint64_t x = 0;
+        if (s->kind == SR_KEEP) x = s->r_n;
+        else if (s->kind >= SR_CODED) {
+            uint32_t c = s->kind - SR_CODED;
+            if (c < 64 && (exact >> c & 1)) x = 0;
+            else if (fn) { x = fn(s, record, head, (size_t)T.head_n); if (x > s->r_n) goto out; }
+            else x = s->r_n;
+        }
+        sum += x;
+    }
+    kept = sum;
+out:
+    free(L.s);
+    free(head);
+    return kept;
+}
+
+uint64_t sr_unit_kept(const sr_seg *s, const vg_reader *record, uint64_t skip, unsigned nv)
+{
+    unsigned char b[64];
+    size_t want = (size_t)(s->r_n < sizeof b ? s->r_n : sizeof b), i = (size_t)skip;
+    if (skip >= s->r_n || skip + 10u * nv > sizeof b || sr_rd(record, s->r_at, b, want) != VG_OK) return UINT64_MAX;
+    for (unsigned k = 0; k < nv; ++k) { uint64_t v; if (sr_get_v(b, want, &i, &v)) return UINT64_MAX; }
+    if (i >= s->r_n) return UINT64_MAX;
+    return vgu_record_kept(record, s->r_at + i, s->r_n - i);
+}
+
+unsigned char *sr_seg_bytes(const sr_seg *s, const vg_reader *record)
+{
+    if (s->r_n > SR_MAX_SEG) return NULL;
+    unsigned char *b = malloc(s->r_n ? (size_t)s->r_n : 1);
+    if (b && sr_rd(record, s->r_at, b, (size_t)s->r_n) != VG_OK) { free(b); b = NULL; }
+    return b;
 }

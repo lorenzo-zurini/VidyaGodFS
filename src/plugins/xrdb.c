@@ -482,11 +482,16 @@ static int xrdb_encode(void *e, uint64_t at, void *buf, size_t n, char *err, siz
 static void xrdb_encoder_close(void *e) { sr_enc_close(e); }
 
 /* ---- arc-codecs (12-21): S.T.A.L.K.E.R.'s .db archives ---- */
+/* record_kept (vgplugin.h): defined at the end of this file */
+static uint64_t xrdb_record_kept(const vg_reader *record);
+static uint64_t xrdb2_record_kept(const vg_reader *record);
+
 const vg_plugin vg_plugin_xrdb = {
     VG_PLUGIN_ABI, "XRDB", 1,
     "X-Ray engine archive (S.T.A.L.K.E.R. .db, .db0-.dbp): its LZO1X files made again by the LZ model, else their ops; record XRDB/1",
     xrdb_recognise, xrdb_list, xrdb_decode, xrdb_encoded_size, xrdb_encoder_open, xrdb_encode, xrdb_encoder_close,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = xrdb_record_kept
 };
 
 /* ---- arc-codecs-b (12-22): Anomaly's LZO1X files by the clean-room lzo1x_999 + optimize ---- */
@@ -494,5 +499,11 @@ const vg_plugin vg_plugin_xrdb2 = {
     VG_PLUGIN_ABI, "XRDB", 2,
     "X-Ray engine archive (S.T.A.L.K.E.R. .db): its LZO1X files made again as lzo1x_999 + optimize make them (lzo999, clean room), else as version 1; record XRDB/2",
     xrdb_recognise, xrdb_list, xrdb2_decode, xrdb2_encoded_size, xrdb2_encoder_open, xrdb_encode, xrdb_encoder_close,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = xrdb2_record_kept
 };
+
+/* ---- record_kept (vgplugin.h): every coded kind keeps a stream's ops, a model's body (K_LZM, K_LZO) or lzo999's
+ * corrections (K_L9); SR_KEEP its bytes ---- */
+static uint64_t xrdb_record_kept(const vg_reader *record) { return sr_record_kept(&SP, record, 0, NULL); }
+static uint64_t xrdb2_record_kept(const vg_reader *record) { return sr_record_kept(&SP2, record, 0, NULL); }

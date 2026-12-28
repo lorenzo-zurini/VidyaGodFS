@@ -439,11 +439,16 @@ static void *lod_encoder_open(const vg_reader *content, const vg_reader *record,
 static int lod_encode(void *e, uint64_t at, void *buf, size_t n, char *err, size_t errlen) { return sr_enc_read(e, at, buf, n, err, errlen); }
 static void lod_encoder_close(void *e) { sr_enc_close(e); }
 
+/* record_kept (vgplugin.h): defined at the end of this file */
+static uint64_t h3lod2_record_kept(const vg_reader *record);
+static uint64_t h3lod3_record_kept(const vg_reader *record);
+
 const vg_plugin vg_plugin_h3lod2 = {
     VG_PLUGIN_ABI, "H3LOD", 2,
     "Heroes of Might and Magic III .lod archive, plain or Horn of the Abyss's (hashed names, a keyed directory, lzip and zlib files), coded",
     lod_recognise, lod_list, lod_decode, lod_encoded_size, lod_encoder_open, lod_encode, lod_encoder_close,
-    0, NULL, NULL, NULL, NULL
+    0, NULL, NULL, NULL, NULL,
+    .record_kept = h3lod2_record_kept
 };
 
 static uint64_t lod3_encoded_size(const vg_reader *content, const vg_reader *record, char *err, size_t errlen) { return sr_encoded_size(&SP_LOD3, content, record, err, errlen); }
@@ -453,5 +458,18 @@ const vg_plugin vg_plugin_h3lod3 = {
     VG_PLUGIN_ABI, "H3LOD", 3,
     "Heroes of Might and Magic III .lod archive, plain or Horn of the Abyss's (hashed names, a keyed directory, lzip and zlib files, both made again), coded",
     lod_recognise, lod_list, lod_decode3, lod3_encoded_size, lod3_encoder_open, lod_encode, lod_encoder_close,
-    0, NULL, NULL, NULL, NULL
+    0, NULL, NULL, NULL, NULL,
+    .record_kept = h3lod3_record_kept
 };
+
+/* ---- record_kept (vgplugin.h): a K_ZLIB segment's deflate unit (after the zlib header and a varint: layout) by
+ * vgu_record_kept; a K_LZIP segment (version 3) is exact: the level byte, the trailer's bytes and the encoder's
+ * setting; KEPT lzip members (SR_KEEP) keep their bytes. Version 2 refuses a kind 4 record, as its encoder does. ---- */
+static uint64_t h3lod_kept_seg(const sr_seg *s, const vg_reader *record, const unsigned char *head, size_t head_n)
+{
+    (void)head; (void)head_n;
+    if (s->kind == K_LZIP) return 0;
+    return sr_unit_kept(s, record, 2, 1);
+}
+static uint64_t h3lod2_record_kept(const vg_reader *record) { return sr_record_kept(&SP_LOD2, record, 0, h3lod_kept_seg); }
+static uint64_t h3lod3_record_kept(const vg_reader *record) { return sr_record_kept(&SP_LOD3, record, 0, h3lod_kept_seg); }

@@ -77,5 +77,6 @@ const vg_plugin vg_plugin_pdbembed = {
     "Windows program with its PDB zlib-compressed after its sections (PDB_EMBED_V1: ThirteenAG's fixes): the program and "
     "the PDB",
     pdbembed_recognise, pdbembed_list, pdbembed_decode, pdbembed_encoded_size, pdbembed_encoder_open, vgs_encode, vgs_encoder_close,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = pdbembed_record_kept
 };

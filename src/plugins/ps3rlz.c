@@ -300,9 +300,17 @@ static int ps3rlz_encode(void *e, uint64_t at, void *buf, size_t n, char *err, s
 static void ps3rlz_encoder_close(void *e) { sr_enc_close(e); }
 
 /* ---- arc-small5 (12-22): the PS3's 2RLZ files ---- */
+/* record_kept (vgplugin.h): defined at the end of this file */
+static uint64_t ps3rlz_record_kept(const vg_reader *record);
+
 const vg_plugin vg_plugin_ps3rlz = {
     VG_PLUGIN_ABI, "PS3RLZ", 1,
     "PS3 2RLZ file (Sony's RLZ range-coded LZ, the system software's .LZRC): its streams made again from Sony's encoder's choices and corrections; record PS3RLZ/1",
     ps3rlz_recognise, ps3rlz_list, ps3rlz_decode, ps3rlz_encoded_size, ps3rlz_encoder_open, ps3rlz_encode, ps3rlz_encoder_close,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = ps3rlz_record_kept
 };
+
+/* ---- record_kept (vgplugin.h): K_RLZ keeps its corrections to Sony's predicted items; K_STORED (a pad byte) is exact;
+ * SR_KEEP keeps its bytes ---- */
+static uint64_t ps3rlz_record_kept(const vg_reader *record) { return sr_record_kept(&SP, record, 1u << (K_STORED - SR_CODED), NULL); }

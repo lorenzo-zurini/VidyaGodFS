@@ -162,9 +162,17 @@ static void *mpk_encoder_open(const vg_reader *ct, const vg_reader *rc, char *er
 static int mpk_encode(void *e, uint64_t at, void *buf, size_t n, char *err, size_t errlen) { return sr_enc_read(e, at, buf, n, err, errlen); }
 static void mpk_encoder_close(void *e) { sr_enc_close(e); }
 
+/* record_kept (vgplugin.h): defined at the end of this file */
+static uint64_t maxispak_record_kept(const vg_reader *record);
+
 const vg_plugin vg_plugin_maxispak = {
     VG_PLUGIN_ABI, "MAXISPAK", 1,
     "SimCity 2000 Special Edition's installer packs (._: sized, named LZHUF entries): their files, made again exactly",
     mpk_recognise, mpk_list, mpk_decode, mpk_encoded_size, mpk_encoder_open, mpk_encode, mpk_encoder_close,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = maxispak_record_kept
 };
+
+/* ---- record_kept (vgplugin.h): the coded kind is lzhuf_encode's stream (no record bytes): exact; SR_KEEP keeps its
+ * bytes ---- */
+static uint64_t maxispak_record_kept(const vg_reader *record) { return sr_record_kept(&SP_MP, record, 1u, NULL); }

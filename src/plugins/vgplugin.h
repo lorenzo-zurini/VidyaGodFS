@@ -37,7 +37,9 @@
 extern "C" {
 #endif
 
-#define VG_PLUGIN_ABI 1
+/* ABI 2 (28 December): record_kept, appended at the end of struct vg_plugin (below). Plugins initialise the struct
+ * positionally, so one built without it has it NULL. */
+#define VG_PLUGIN_ABI 2
 
 #define VG_OK 0
 #define VG_ERR (-1)        /* refused: err holds why (UTF-8, NUL-terminated, cut to errlen) */
@@ -119,6 +121,22 @@ typedef struct vg_plugin {
     int (*decode_sides)(const vg_reader *container, const vg_reader *sides, vg_writer *content, vg_writer *record, char *err, size_t errlen);
     uint64_t (*encoded_size_sides)(const vg_reader *content, const vg_reader *record, const vg_reader *sides, char *err, size_t errlen);
     void *(*encoder_open_sides)(const vg_reader *content, const vg_reader *record, const vg_reader *sides, char *err, size_t errlen);
+
+    /* RECORD_KEPT (ABI 2, appended last; USER 12-28: a plugin keeps no fallback in a record). What a record of this
+     * plugin holds besides layout: the number of its bytes that are a KEPT STREAM (compressed bytes kept as they are, a
+     * stream no encoder here makes again), a PARSE, TOKENS or OPS (an LZ stream's instructions, a deflate stream's
+     * token bits), a MODEL'S BODY (corrections against a predictor), or CORRECTIONS and EXCEPTIONS to an encoder. Every
+     * other byte is LAYOUT AND PARAMETERS: headers, directories, tables, padding, sizes, an encoder's settings, the
+     * record's own index and trailer. So:
+     *   0            the record is layout and parameters only: the container is made again exactly by encoders here;
+     *   n > 0        n of its bytes are kept (a fallback: the builder may hold the container as a plugin gap);
+     *   UINT64_MAX   the record does not read as one of this plugin version's records (another plugin's, damaged).
+     * It reads the record alone (no content; no side inputs), never the whole record into memory at once, and it is as
+     * bounded as encoder_open on any bytes. A listed-only plugin writes no record and leaves it NULL; NULL also means
+     * UNKNOWN for a plugin built without it (the builder then keeps its own rule for that plugin).
+     * It REPORTS on a record and changes nothing a version lists, decodes or encodes, so a shipped version may gain it:
+     * the "a shipped version never changes" rule above is about what a version reads and builds, which this is not. */
+    uint64_t (*record_kept)(const vg_reader *record);
 } vg_plugin;
 
 /* The plugins built into this build (vgplugins.c): NULL-terminated, in name order. */

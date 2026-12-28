@@ -67,5 +67,6 @@ const vg_plugin vg_plugin_pfs0 = {
     VG_PLUGIN_ABI, "PFS0", 1,
     "Nintendo Switch partition file system: PFS0 (.nsp: NCAs kept encrypted, as they are) and HFS0 (.xci partitions)",
     pfs0_recognise, pfs0_list, pfs0_decode, pfs0_encoded_size, pfs0_encoder_open, vgs_encode, vgs_encoder_close,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = pfs0_record_kept
 };

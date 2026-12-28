@@ -280,11 +280,16 @@ static void *c3_encoder_open(const vg_reader *content, const vg_reader *record, 
 static int c3_encode(void *e, uint64_t at, void *buf, size_t n, char *err, size_t errlen) { return sr_enc_read(e, at, buf, n, err, errlen); }
 static void c3_encoder_close(void *e) { sr_enc_close(e); }
 
+/* record_kept (vgplugin.h): defined at the end of this file */
+static uint64_t c3pak_record_kept(const vg_reader *record);
+static uint64_t zeuspak_record_kept(const vg_reader *record);
+
 const vg_plugin vg_plugin_c3pak = {
     VG_PLUGIN_ABI, "C3PAK", 1,
     "Caesar III mission pack (mission1.pak: saved games of PKWARE DCL chunks and raw runs), the chunks made again by PKWARE's implode",
     c3_recognise, c3_list, c3_decode, c3_encoded_size, c3_encoder_open, c3_encode, c3_encoder_close,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = c3pak_record_kept
 };
 
 /* ==== ZEUSPAK, version 1 ============================================================================================== *
@@ -329,5 +334,11 @@ const vg_plugin vg_plugin_zeuspak = {
     VG_PLUGIN_ABI, "ZEUSPAK", 1,
     "Zeus: Master of Olympus adventure (Adventures/*.pak: a saved state of PKWARE DCL chunks and raw runs), the chunks made again by PKWARE's implode",
     zeus_recognise, zeus_list, zeus_decode, zeus_encoded_size, zeus_encoder_open, c3_encode, c3_encoder_close,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = zeuspak_record_kept
 };
+
+/* ---- record_kept (vgplugin.h): K_IMP is PKWARE's implode, its record the bytes after the end marker (layout): exact;
+ * SR_KEEP keeps its bytes ---- */
+static uint64_t c3pak_record_kept(const vg_reader *record) { return sr_record_kept(&SP, record, 1u, NULL); }
+static uint64_t zeuspak_record_kept(const vg_reader *record) { return sr_record_kept(&SPZ, record, 1u, NULL); }

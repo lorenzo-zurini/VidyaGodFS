@@ -134,5 +134,6 @@ const vg_plugin vg_plugin_jj2 = {
     VG_PLUGIN_ABI, "JJ2", 1,
     "Jazz Jackrabbit 2 data (.j2t, .j2l, .j2a, .j2b, .j2d): the zlib streams after their headers, made again by the zlib family",
     jj_recognise, jj_list, jj_decode, jj_encoded_size, jj_encoder_open, vgs_encode, vgs_encoder_close,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = jj_record_kept
 };

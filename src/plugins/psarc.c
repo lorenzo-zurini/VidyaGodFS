@@ -171,5 +171,6 @@ const vg_plugin vg_plugin_psarc = {
     VG_PLUGIN_ABI, "PSARC", 1,
     "Sony PlayStation archive (PSARC, zlib blocks: the zlib family or their tokens; stored blocks as they are)",
     psarc_recognise, psarc_list, psarc_decode, psarc_encoded_size, psarc_encoder_open, vgs_encode, vgs_encoder_close,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = psarc_record_kept
 };

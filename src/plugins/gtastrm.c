@@ -149,9 +149,17 @@ static void *gs_encoder_open(const vg_reader *c, const vg_reader *r, char *e, si
     return xs_encoder_open(MAGIC, WHO, CODECS, 17, NULL, NULL, c, r, e, el);
 }
 
+/* record_kept (vgplugin.h): defined at the end of this file */
+static uint64_t gtastrm_record_kept(const vg_reader *record);
+
 const vg_plugin vg_plugin_gtastrm = {
     VG_PLUGIN_ABI, "GTASTRM", 1,
     "GTA San Andreas audio/STREAMS file: tracks of an 8,068-byte header and an Ogg Vorbis file, the whole XORed with the game's 16-byte key",
     gs_recognise, gs_list, gs_decode, gs_encoded_size, gs_encoder_open, xs_encode, xs_encoder_close,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = gtastrm_record_kept
 };
+
+/* ---- record_kept (vgplugin.h): every track's codec (the key's phase, no parameters) is exact; RAW pieces keep their
+ * bytes ---- */
+static uint64_t gtastrm_record_kept(const vg_reader *record) { return xs_record_kept(MAGIC, record, 0x1FFFEu, NULL); }

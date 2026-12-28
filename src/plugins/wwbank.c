@@ -64,5 +64,6 @@ const vg_plugin vg_plugin_wwbank = {
     VG_PLUGIN_ABI, "WWBANK", 1,
     "Audiokinetic Wwise sound bank (.bnk, BKHD): its embedded sounds (DIDX, DATA) stored as <ID>.wem",
     wwbank_recognise, wwbank_list, wwbank_decode, wwbank_encoded_size, wwbank_encoder_open, vgs_encode, vgs_encoder_close,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = wwbank_record_kept
 };

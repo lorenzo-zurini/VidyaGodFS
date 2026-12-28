@@ -74,14 +74,16 @@ const vg_plugin vg_plugin_yaz0 = {
     VG_PLUGIN_ABI, "YAZ0", 1,
     "Nintendo Yaz0 (.szs, .sbfres, …): the decoded file, the stream kept as its matches (literals from the content)",
     yaz0_recognise, yaz0_list, yaz0_decode, yaz0_encoded_size, yaz0_encoder_open, vgs_encode, vgs_encoder_close,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = yaz0_record_kept
 };
 
 const vg_plugin vg_plugin_yaz02 = {
     VG_PLUGIN_ABI, "YAZ0", 2,
     "Nintendo Yaz0 (.szs, .sbfres, …): the decoded file, the stream kept by the LZ model (else its matches)",
     yaz0_recognise, yaz0_list, yaz02_decode, yaz02_encoded_size, yaz02_encoder_open, vgs_encode, vgs_encoder_close,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = yaz02_record_kept
 };
 
 const vg_plugin vg_plugin_yaz03 = {
@@ -89,5 +91,6 @@ const vg_plugin vg_plugin_yaz03 = {
     "Nintendo Yaz0 (.szs, .sbfres, …): the decoded file; a stream Nintendo's Wii U / Switch encoder makes again costs "
     "nothing, any other is kept by the LZ model (else its matches)",
     yaz0_recognise, yaz0_list, yaz03_decode, yaz03_encoded_size, yaz03_encoder_open, vgs_encode, vgs_encoder_close,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = yaz03_record_kept
 };

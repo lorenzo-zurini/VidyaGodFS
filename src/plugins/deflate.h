@@ -202,6 +202,13 @@ int vgu_cursor_open(vgu_cursor *c, const vg_reader *content, const vg_reader *re
 /* Bytes [off, off + n) of the open unit's range. */
 int vgu_cursor_read(vgu_cursor *c, uint64_t off, void *buf, size_t n, char *err, size_t errlen);
 
+/* RECORD_KEPT (vgplugin.h's record_kept) of a unit: of the unit's n record bytes at rec_at, how many are kept. A
+ * VGU_FAMILY unit is exact (a setting and checks: parameters only): 0. A VGU_TOKENS, VGU_MODEL or VGU_7Z unit keeps the
+ * stream's tokens, a model's corrections or 7-Zip's emulation's corrections: all n bytes (its tail, the bytes after the
+ * stream, rides with it: callers that know the tail's length subtract it themselves when they want to). UINT64_MAX:
+ * n is 0, the byte does not read, or it is no unit kind. (reckept.c) */
+uint64_t vgu_record_kept(const vg_reader *record, uint64_t rec_at, uint64_t n);
+
 #ifdef __cplusplus
 }
 #endif

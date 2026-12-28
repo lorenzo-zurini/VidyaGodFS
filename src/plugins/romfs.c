@@ -152,5 +152,6 @@ const vg_plugin vg_plugin_romfs = {
     VG_PLUGIN_ABI, "ROMFS", 1,
     "Nintendo Switch RomFS image (romfs.bin, decrypted): its files by path, each a stored range; tables and padding kept",
     romfs_recognise, romfs_list, romfs_decode, romfs_encoded_size, romfs_encoder_open, vgs_encode, vgs_encoder_close,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = romfs_record_kept
 };

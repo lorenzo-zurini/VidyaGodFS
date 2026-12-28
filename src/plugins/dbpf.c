@@ -215,9 +215,16 @@ static void *db_encoder_open(const vg_reader *content, const vg_reader *record, 
     return vgsc_open(content, record, MAGIC, WHO, err, errlen);
 }
 
+/* record_kept (vgplugin.h): defined at the end of this file */
+static uint64_t dbpf_record_kept(const vg_reader *record);
+
 const vg_plugin vg_plugin_dbpf = {
     VG_PLUGIN_ABI, "DBPF", 1,
     "Maxis DBPF 1.0 (SimCity 4 .sc4, .dat): resources stored or QFS (RefPack), every stream made again from its opcodes",
     db_recognise, db_list, db_decode, db_encoded_size, db_encoder_open, vgsc_read, vgsc_close,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = dbpf_record_kept
 };
+
+/* ---- record_kept (vgplugin.h): segs.h's count (vgsc_record_kept) ---- */
+static uint64_t dbpf_record_kept(const vg_reader *record) { return vgsc_record_kept(record, MAGIC); }

@@ -98,5 +98,6 @@ const vg_plugin vg_plugin_mk8ghost = {
     "Mario Kart 8 Deluxe's time-trial ghosts (Ghost/Fast and Ghost/Slow .dat): the replay's Yaz0 streams decoded as one file; a stream the "
     "Switch encoder makes again costs nothing",
     mk8ghost_recognise, mk8ghost_list, mk8ghost_decode, mk8ghost_encoded_size, mk8ghost_encoder_open, vgs_encode, vgs_encoder_close,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = mk8ghost_record_kept
 };

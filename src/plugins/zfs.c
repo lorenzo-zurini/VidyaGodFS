@@ -356,11 +356,17 @@ static void *zfs_encoder_open(const vg_reader *content, const vg_reader *record,
 static int zfs_encode(void *e, uint64_t at, void *buf, size_t n, char *err, size_t errlen) { return sr_enc_read(e, at, buf, n, err, errlen); }
 static void zfs_encoder_close(void *e) { sr_enc_close(e); }
 
+/* record_kept (vgplugin.h): defined at the end of this file */
+static uint64_t zfs_record_kept(const vg_reader *record);
+static uint64_t zfs2_record_kept(const vg_reader *record);
+static uint64_t zfs3_record_kept(const vg_reader *record);
+
 const vg_plugin vg_plugin_zfs = {
     VG_PLUGIN_ABI, "ZFS", 1,
     "Interstate '76 .zfs archive (\"ZFSF\"): stored files, LZO1X files by the LZ model or their ops, LZO1Y files by their ops",
     zfs_recognise, zfs_list, zfs_decode, zfs_encoded_size, zfs_encoder_open, zfs_encode, zfs_encoder_close,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = zfs_record_kept
 };
 
 /* ---- arc-codecs2 (12-22): ZFS 2, LZO1Y files by the LZ model ---- */
@@ -368,7 +374,8 @@ const vg_plugin vg_plugin_zfs2 = {
     VG_PLUGIN_ABI, "ZFS", 2,
     "Interstate '76 .zfs archive (\"ZFSF\"): stored files, LZO1X and LZO1Y files by the LZ model or their ops; record ZFS/2",
     zfs_recognise, zfs_list, zfs2_decode, zfs2_encoded_size, zfs2_encoder_open, zfs_encode, zfs_encoder_close,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = zfs2_record_kept
 };
 
 /* ---- arc-codecs2-b (12-22): ZFS 3, LZO 1.0x's 999 made again from its corrections ---- */
@@ -376,5 +383,12 @@ const vg_plugin vg_plugin_zfs3 = {
     VG_PLUGIN_ABI, "ZFS", 3,
     "Interstate '76 .zfs archive (\"ZFSF\"): stored files, LZO1X and LZO1Y files as 1997's lzo 999 made them (corrections), else the LZ model or their ops; record ZFS/3",
     zfs_recognise, zfs_list, zfs3_decode, zfs3_encoded_size, zfs3_encoder_open, zfs_encode, zfs_encoder_close,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = zfs3_record_kept
 };
+
+/* ---- record_kept (vgplugin.h): every coded kind keeps ops (LZO1X, LZO1Y), a model's body (LZO1XM, LZO1YM) or the
+ * predictor's corrections (X97, Y97); SR_KEEP keeps its bytes ---- */
+static uint64_t zfs_record_kept(const vg_reader *record) { return sr_record_kept(&SP, record, 0, NULL); }
+static uint64_t zfs2_record_kept(const vg_reader *record) { return sr_record_kept(&SP2, record, 0, NULL); }
+static uint64_t zfs3_record_kept(const vg_reader *record) { return sr_record_kept(&SP3, record, 0, NULL); }

@@ -116,6 +116,9 @@ static void *razip_encoder_open(const vg_reader *content, const vg_reader *recor
     return vgpv_encoder_open(&INNER, MAGIC, "razip", content, record, err, errlen);
 }
 
+/* record_kept (vgplugin.h): defined at the end of this file */
+static uint64_t razip_record_kept(const vg_reader *record);
+
 const vg_plugin vg_plugin_razip = {
     VG_PLUGIN_ABI,
     "RAZIP",
@@ -128,5 +131,9 @@ const vg_plugin vg_plugin_razip = {
     razip_encoder_open,
     vgpv_encode,
     vgpv_encoder_close,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = razip_record_kept
 };
+
+/* ---- record_kept (vgplugin.h): the patch is layout; the inner record is ZIP 2's, counted by ZIP 2 ---- */
+static uint64_t razip_record_kept(const vg_reader *record) { return vgpv_record_kept(MAGIC, record, vg_plugin_zip2.record_kept); }

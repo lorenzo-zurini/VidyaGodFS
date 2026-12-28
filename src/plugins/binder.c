@@ -231,7 +231,8 @@ const vg_plugin vg_plugin_bnd = {
     VG_PLUGIN_ABI, "BND", 1,
     "FromSoftware binder BND3 (Demon's Souls, Dark Souls) and BND4 (Dark Souls II/III, Bloodborne, Sekiro): its files stored",
     bnd_recognise, bnd_list, bnd_decode, bnd_encoded_size, bnd_encoder_open, vgs_encode, vgs_encoder_close,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = bnd_record_kept
 };
 
 /* ---- BXF: the data file, with the header file as its side input ------------------------------------------------- */

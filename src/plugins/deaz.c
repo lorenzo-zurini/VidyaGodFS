@@ -136,5 +136,6 @@ const vg_plugin vg_plugin_deaz = {
     VG_PLUGIN_ABI, "DEAZ", 1,
     "Jazz² Resurrection pack (\"DeaZ\": Main.dz, the tilesets' .set): files stored or raw deflate, made again by the zlib family",
     dz_recognise, dz_list, dz_decode, dz_encoded_size, dz_encoder_open, vgs_encode, vgs_encoder_close,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = dz_record_kept
 };

@@ -464,6 +464,9 @@ static void *xc_encoder_open(const vg_reader *ct, const vg_reader *r, char *e, s
 static int xc_encode(void *enc, uint64_t at, void *buf, size_t n, char *e, size_t el) { return sr_enc_read(enc, at, buf, n, e, el); }
 static void xc_encoder_close(void *enc) { sr_enc_close(enc); }
 
+/* record_kept (vgplugin.h): defined at the end of this file */
+static uint64_t xcompress_record_kept(const vg_reader *record);
+
 const vg_plugin vg_plugin_xcompress = {
     VG_PLUGIN_ABI,
     "XCOMPRESS",
@@ -476,5 +479,10 @@ const vg_plugin vg_plugin_xcompress = {
     xc_encoder_open,
     xc_encode,
     xc_encoder_close,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = xcompress_record_kept
 };
+
+/* ---- record_kept (vgplugin.h): K_BLOCK and K_PART keep a block's skeleton (its sizes and frame headers, the setting in
+ * arg): exact; SR_KEEP keeps its bytes ---- */
+static uint64_t xcompress_record_kept(const vg_reader *record) { return sr_record_kept(&SP, record, 3u, NULL); }

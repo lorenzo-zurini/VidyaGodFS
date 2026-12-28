@@ -355,9 +355,17 @@ static int scivol_encode(void *e, uint64_t at, void *buf, size_t n, char *err, s
 static void scivol_encoder_close(void *e) { sr_enc_close(e); }
 
 /* ---- arc-codecs (12-21): Sierra's SCI resource volumes ---- */
+/* record_kept (vgplugin.h): defined at the end of this file */
+static uint64_t scivol_record_kept(const vg_reader *record);
+
 const vg_plugin vg_plugin_scivol = {
     VG_PLUGIN_ABI, "SCIVOL", 1,
     "Sierra SCI0/SCI1 resource volume (RESOURCE.00n): its LZW, LZW1 and Huffman resources made again as Sierra's tools made them; record SCIVOL/1",
     scivol_recognise, scivol_list, scivol_decode, scivol_encoded_size, scivol_encoder_open, scivol_encode, scivol_encoder_close,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = scivol_record_kept
 };
+
+/* ---- record_kept (vgplugin.h): K_LZW (the encoder's plan: resets, end code, zeros) and K_HUF (the stream's tree and its
+ * stray last byte) are parameters: exact; SR_KEEP keeps its bytes ---- */
+static uint64_t scivol_record_kept(const vg_reader *record) { return sr_record_kept(&SP, record, 3u, NULL); }

@@ -305,5 +305,6 @@ const vg_plugin vg_plugin_wim = {
     "Windows Imaging file (.wim, one part): every file of uncompressed data by path (an image number first when there "
     "are several); compressed resources (XPRESS, LZX, LZMS) kept as they are, their files unlisted",
     wim_recognise, wim_list, wim_decode, wim_encoded_size, wim_encoder_open, vgs_encode, vgs_encoder_close,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = wim_record_kept
 };

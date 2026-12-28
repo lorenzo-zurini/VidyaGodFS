@@ -388,9 +388,28 @@ static int mopa_encode(void *e, uint64_t at, void *buf, size_t n, char *err, siz
 static void mopa_encoder_close(void *e) { sr_enc_close(e); }
 
 /* ---- stage2-archives (12-16): Medal of Honor Pacific Assault's .rez ---- */
+/* record_kept (vgplugin.h): defined at the end of this file */
+static uint64_t mopa_record_kept(const vg_reader *record);
+
 const vg_plugin vg_plugin_mopa = {
     VG_PLUGIN_ABI, "MOPA", 1,
     "Medal of Honor Pacific Assault .rez (\"MOPA\"): its LZSS and run-length files made again as EA LA's packer made them",
     mopa_recognise, mopa_list, mopa_decode, mopa_encoded_size, mopa_encoder_open, mopa_encode, mopa_encoder_close,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = mopa_record_kept
 };
+
+/* ---- record_kept (vgplugin.h): K_RLE and K_LZ with arg 0 or 1 are exact (the ring's tail bytes are parameters); a K_LZ
+ * segment with arg 3 keeps its PATCH, the stream's own bytes from place p (after the tail and the varint p);
+ * SR_KEEP keeps its bytes ---- */
+static uint64_t mopa_kept_seg(const sr_seg *s, const vg_reader *record, const unsigned char *head, size_t head_n)
+{
+    (void)head; (void)head_n;
+    if (s->kind != K_LZ || s->arg != 3) return 0;
+    unsigned char b[TAILN + 10];
+    size_t k = TAILN, want = (size_t)(s->r_n < sizeof b ? s->r_n : sizeof b);
+    uint64_t p;
+    if (s->r_n <= TAILN || record->read(record->ctx, s->r_at, b, want) != VG_OK || sr_get_v(b, want, &k, &p) != VG_OK) return UINT64_MAX;
+    return s->r_n - k;
+}
+static uint64_t mopa_record_kept(const vg_reader *record) { return sr_record_kept(&SP, record, 0, mopa_kept_seg); }

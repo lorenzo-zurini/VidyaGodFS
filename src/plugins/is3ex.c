@@ -215,9 +215,17 @@ static void *is3ex_encoder_open(const vg_reader *content, const vg_reader *recor
 static int is3ex_encode(void *e, uint64_t at, void *buf, size_t n, char *err, size_t errlen) { return sr_enc_read(e, at, buf, n, err, errlen); }
 static void is3ex_encoder_close(void *e) { sr_enc_close(e); }
 
+/* record_kept (vgplugin.h): defined at the end of this file */
+static uint64_t is3ex_record_kept(const vg_reader *record);
+
 const vg_plugin vg_plugin_is3ex = {
     VG_PLUGIN_ABI, "IS3EX", 1,
     "InstallShield 3 compressed package (Stirling's _INST32I.EX_): the files exploded, made again by PKWARE's implode",
     is3ex_recognise, is3ex_list, is3ex_decode, is3ex_encoded_size, is3ex_encoder_open, is3ex_encode, is3ex_encoder_close,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = is3ex_record_kept
 };
+
+/* ---- record_kept (vgplugin.h): the coded kind is PKWARE's implode, its record the bytes after the end marker (layout):
+ * exact; SR_KEEP keeps its bytes ---- */
+static uint64_t is3ex_record_kept(const vg_reader *record) { return sr_record_kept(&SP, record, 1u, NULL); }

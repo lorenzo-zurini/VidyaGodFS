@@ -344,5 +344,6 @@ const vg_plugin vg_plugin_xar = {
     "xar archive: its stored and gzip (zlib) files by path; its table of contents (zlib XML) in the content, no member's; "
     "files of other encodings kept as they are, unlisted",
     xar_recognise, xar_list, xar_decode, xar_encoded_size, xar_encoder_open, vgs_encode, vgs_encoder_close,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = xar_record_kept
 };

@@ -1272,6 +1272,12 @@ static int sz_decode5(const vg_reader *c, vg_writer *content, vg_writer *record,
     return decode_v(c, 3, content, record, err, errlen);
 }
 
+/* record_kept (vgplugin.h): defined at the end of this file */
+static uint64_t sz_record_kept(const vg_reader *record);
+static uint64_t sz_record_kept2(const vg_reader *record);
+static uint64_t sz_record_kept3(const vg_reader *record);
+static uint64_t sz_record_kept4(const vg_reader *record);
+
 const vg_plugin vg_plugin_sevenzip = {
     VG_PLUGIN_ABI,
     "SEVENZIP",
@@ -1284,7 +1290,8 @@ const vg_plugin vg_plugin_sevenzip = {
     sz_encoder_open,
     sz_encode,
     sz_encoder_close,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = sz_record_kept
 };
 
 const vg_plugin vg_plugin_sevenzip2 = {
@@ -1300,7 +1307,8 @@ const vg_plugin vg_plugin_sevenzip2 = {
     sz_encoder_open2,
     sz_encode,
     sz_encoder_close,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = sz_record_kept2
 };
 
 /* VERSION 3 lists and decodes as version 2, and also reads old-style headers (7-Zip 3.x's, as NetOpSystems' FEAD packages
@@ -1332,7 +1340,8 @@ const vg_plugin vg_plugin_sevenzip3 = {
     sz_encoder_open3,
     sz_encode,
     sz_encoder_close,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = sz_record_kept3
 };
 
 /* VERSION 4 lists and decodes as version 3, and also takes PPMd folders (coder 030401: PPMd variant H with 7z's range
@@ -1363,7 +1372,8 @@ const vg_plugin vg_plugin_sevenzip4 = {
     sz_encoder_open4,
     sz_encode,
     sz_encoder_close,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = sz_record_kept4
 };
 
 /* VERSION 5 lists and decodes exactly as version 4 (its records are version 4's: layout SEVENZIP/4, "VGSEVZ04", closed by
@@ -1384,5 +1394,61 @@ const vg_plugin vg_plugin_sevenzip5 = {
     sz_encoder_open4,
     sz_encode,
     sz_encoder_close,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = sz_record_kept4
 };
+
+/* ---- record_kept (vgplugin.h): the LZMA, LZMA2 and PPMd kinds (and after a filter) keep only the coder's properties and
+ * the filter's kind: exact. A K_BCJ2 segment keeps BCJ2's EXCEPTIONS (the varints that name them) and every packed stream
+ * kept as it is (B_KEPT: its bytes); its rule, the files' ends and each coded stream's setting are parameters. SR_KEEP
+ * keeps its bytes. ---- */
+static uint64_t sz_kept_bcj2(const sr_seg *s, const vg_reader *record, const unsigned char *head, size_t head_n)
+{
+    (void)head; (void)head_n;
+    unsigned char *r = sr_seg_bytes(s, record);
+    if (!r) return UINT64_MAX;
+    size_t rn = (size_t)s->r_n, i = 0;
+    uint64_t rule, nf, ne, v, kept = 0;
+    if (sr_get_v(r, rn, &i, &rule) || sr_get_v(r, rn, &i, &nf) || nf > rn - i) goto bad;
+    for (uint64_t k = 0; k < nf; ++k) if (sr_get_v(r, rn, &i, &v)) goto bad;
+    if (sr_get_v(r, rn, &i, &ne) || ne > rn - i) goto bad;
+    size_t e0 = i;
+    for (uint64_t k = 0; k < ne; ++k) if (sr_get_v(r, rn, &i, &v)) goto bad;
+    kept += i - e0;                                            /* the exceptions */
+    if (i >= rn) goto bad;
+    unsigned npk = r[i++];
+    if (npk < 1 || npk > 8) goto bad;
+    for (unsigned k = 0; k < npk; ++k) {
+        if (rn - i < 2) goto bad;
+        unsigned how = r[i + 1];
+        i += 2;
+        if (how == B_RAW) continue;
+        if (how == B_CODED) {
+            uint64_t fb;
+            if (rn - i < 7) goto bad;
+            i += 6;
+            if (sr_get_v(r, rn, &i, &fb) || i >= rn) goto bad;
+            unsigned np = r[i++];
+            if (rn - i < np) goto bad;
+            i += np;
+        } else if (how == B_KEPT) {
+            if (sr_get_v(r, rn, &i, &v) || v > rn - i) goto bad;
+            kept += v;
+            i += (size_t)v;
+        } else goto bad;
+    }
+    if (i != rn) goto bad;
+    free(r);
+    return kept;
+bad:
+    free(r);
+    return UINT64_MAX;
+}
+#define SZ_EXACT(n) ((1u << (n)) - 1u)    /* the first n coded kinds: properties (and a filter's kind) only */
+static uint64_t sz_record_kept(const vg_reader *record) { return sr_record_kept(&SP, record, SZ_EXACT(2), NULL); }
+static uint64_t sz_record_kept2(const vg_reader *record) { return sr_record_kept(&SP2, record, SZ_EXACT(4), NULL); }
+static uint64_t sz_record_kept3(const vg_reader *record) { return sr_record_kept(&SP3, record, SZ_EXACT(4), sz_kept_bcj2); }
+static uint64_t sz_record_kept4(const vg_reader *record)
+{
+    return sr_record_kept(&SP4, record, SZ_EXACT(4) | 1u << (K_PPMD - SR_CODED) | 1u << (K_PPMD_F - SR_CODED), sz_kept_bcj2);
+}

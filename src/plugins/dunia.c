@@ -296,11 +296,15 @@ static void *dunia_encoder_open(const vg_reader *content, const vg_reader *recor
 static int dunia_encode(void *e, uint64_t at, void *buf, size_t n, char *err, size_t errlen) { return sr_enc_read(e, at, buf, n, err, errlen); }
 static void dunia_encoder_close(void *e) { sr_enc_close(e); }
 
+/* record_kept (vgplugin.h): defined at the end of this file */
+static uint64_t dunia_record_kept(const vg_reader *record);
+
 const vg_plugin vg_plugin_dunia = {
     VG_PLUGIN_ABI, "DUNIA", 1,
     "Far Cry 2 big file (.dat; side input 1: its .fat): stored files, LZO1X files by the LZ model or their ops",
     dunia_recognise, NULL, NULL, NULL, NULL, dunia_encode, dunia_encoder_close,
-    1, dunia_list, dunia_decode, dunia_encoded_size, dunia_encoder_open
+    1, dunia_list, dunia_decode, dunia_encoded_size, dunia_encoder_open,
+    .record_kept = dunia_record_kept
 };
 
 const vg_plugin vg_plugin_dunia2 = {
@@ -308,5 +312,9 @@ const vg_plugin vg_plugin_dunia2 = {
     "Far Cry 2 big file (as version 1) and Far Cry Instincts' (\"DAT2\" index) (.dat; side input 1: its .fat): stored files, "
     "LZO1X files by the LZ model or their ops",
     dunia_recognise, NULL, NULL, NULL, NULL, dunia_encode, dunia_encoder_close,
-    1, dunia2_list, dunia2_decode, dunia_encoded_size, dunia_encoder_open
+    1, dunia2_list, dunia2_decode, dunia_encoded_size, dunia_encoder_open,
+    .record_kept = dunia_record_kept
 };
+
+/* ---- record_kept (vgplugin.h): LZO1X keeps a file's ops, LZO1XM the model's body; SR_KEEP keeps its bytes ---- */
+static uint64_t dunia_record_kept(const vg_reader *record) { return sr_record_kept(&SP, record, 0, NULL); }

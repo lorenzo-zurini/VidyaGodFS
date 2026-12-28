@@ -797,10 +797,23 @@ static void *nsis_encoder_open(const vg_reader *content, const vg_reader *record
 static int nsis_encode(void *e, uint64_t at, void *buf, size_t n, char *err, size_t errlen) { return sr_enc_read(e, at, buf, n, err, errlen); }
 static void nsis_encoder_close(void *e) { sr_enc_close(e); }
 
+/* record_kept (vgplugin.h): defined at the end of this file */
+static uint64_t nsis_record_kept(const vg_reader *record);
+
 const vg_plugin vg_plugin_nsis = {
     VG_PLUGIN_ABI, "NSIS", 1,
     "Nullsoft Scriptable Install System installers and uninstallers (NSIS 2 and 3; solid or not; zlib, bzip2 or LZMA): "
     "the stub, the header and every file by the name its script gives it, made again by each compressor's encoder",
     nsis_recognise, nsis_list, nsis_decode, nsis_encoded_size, nsis_encoder_open, nsis_encode, nsis_encoder_close,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = nsis_record_kept
 };
+
+/* ---- record_kept (vgplugin.h): K_DEFLATE's record is a deflate unit (kept unless a family unit); K_BZIP2 (no record
+ * bytes) and K_LZMA (the 5 property bytes) are exact; SR_KEEP keeps its bytes ---- */
+static uint64_t nsis_kept_seg(const sr_seg *s, const vg_reader *record, const unsigned char *head, size_t head_n)
+{
+    (void)head; (void)head_n;
+    return s->kind == K_DEFLATE ? sr_unit_kept(s, record, 0, 0) : 0;
+}
+static uint64_t nsis_record_kept(const vg_reader *record) { return sr_record_kept(&SP, record, 0, nsis_kept_seg); }

@@ -137,11 +137,15 @@ static int szdd_encode(void *e, uint64_t at, void *buf, size_t n, char *err, siz
 static void szdd_encoder_close(void *e) { sr_enc_close(e); }
 
 /* ---- arc-codecs2 (12-22): Microsoft COMPRESS.EXE's SZDD ---- */
+/* record_kept (vgplugin.h): defined at the end of this file */
+static uint64_t szdd_record_kept(const vg_reader *record);
+
 const vg_plugin vg_plugin_szdd = {
     VG_PLUGIN_ABI, "SZDD", 1,
     "Microsoft COMPRESS.EXE file (SZDD, the \"_\"-ending names): its LZSS made again as COMPRESS.EXE makes it; record SZDD/1",
     szdd_recognise, szdd_list, szdd_decode, szdd_encoded_size, szdd_encoder_open, szdd_encode, szdd_encoder_close,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = szdd_record_kept
 };
 
 /* ---- ISBOOT -------------------------------------------------------------------------------------------------------- */
@@ -217,3 +221,6 @@ const vg_plugin vg_plugin_isboot = {
     isboot_recognise, isboot_list, NULL, NULL, NULL, NULL, NULL,
     0, NULL, NULL, NULL, NULL   /* no side inputs */
 };
+
+/* ---- record_kept (vgplugin.h): K_LZ keeps mslz's fixes (corrections); SR_KEEP keeps its bytes ---- */
+static uint64_t szdd_record_kept(const vg_reader *record) { return sr_record_kept(&SZ, record, 0, NULL); }

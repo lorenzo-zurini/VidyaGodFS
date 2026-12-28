@@ -180,5 +180,6 @@ const vg_plugin vg_plugin_cpk = {
     VG_PLUGIN_ABI, "CPK", 1,
     "CRI Middleware packed file (.cpk, plain @UTF tables; Sonic Unleashed): its files stored",
     cpk_recognise, cpk_list, cpk_decode, cpk_encoded_size, cpk_encoder_open, vgs_encode, vgs_encoder_close,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = cpk_record_kept
 };

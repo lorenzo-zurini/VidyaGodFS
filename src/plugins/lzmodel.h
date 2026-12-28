@@ -120,6 +120,13 @@ int lzm_build(lzm_ctx *x, int fmt, const unsigned char *body, size_t nbody, cons
  * when it is not a body this build reads. */
 int lzm_describe(const unsigned char *body, size_t nbody, int *fmt, uint64_t *ops_n, lzm_params *p);
 
+/* RECORD_KEPT (vgplugin.h's record_kept): a model's body is KEPT whole (a model's corrections), and so are a stream's
+ * ops (lztok.h: its instructions): a record's lzmodel body or ops count all their bytes. A format whose encoder makes
+ * the stream exactly from parameters (LZO Professional's two bytes a block, lzopro.h; Nintendo's Yaz0 encoders) keeps
+ * no body: those bytes are parameters. lzm_record_kept checks that body[0, n) is a body this build reads (its header)
+ * and gives n, or UINT64_MAX when it is not. (reckept.c) */
+uint64_t lzm_record_kept(const unsigned char *body, size_t n);
+
 #ifdef __cplusplus
 }
 #endif

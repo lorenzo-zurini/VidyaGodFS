@@ -290,9 +290,20 @@ static int jb_encode(void *e, uint64_t at, void *buf, size_t n, char *err, size_
 static void jb_encoder_close(void *e) { sr_enc_close(e); }
 
 /* ---- arc-small5-b (12-22): Beyond Good & Evil's compressed .bin ---- */
+/* record_kept (vgplugin.h): defined at the end of this file */
+static uint64_t jadebin_record_kept(const vg_reader *record);
+
 const vg_plugin vg_plugin_jadebin = {
     VG_PLUGIN_ABI, "JADEBIN", 1,
     "Jade engine compressed .bin (Beyond Good & Evil: LZO1X chunks): decoded, each chunk made again by the LZ model; record JADEBIN/1",
     jb_recognise, jb_list, jb_decode, jb_encoded_size, jb_encoder_open, jb_encode, jb_encoder_close,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = jadebin_record_kept
 };
+
+/* ---- record_kept (vgplugin.h): K_LZM keeps the model's body, K_OPS the ops; K_STORED (its decoded size) and K_END are
+ * layout ---- */
+static uint64_t jadebin_record_kept(const vg_reader *record)
+{
+    return sr_record_kept(&SP, record, 1u << (K_STORED - SR_CODED) | 1u << (K_END - SR_CODED), NULL);
+}

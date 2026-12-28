@@ -67,10 +67,17 @@ static void *bnu_encoder_open(const vg_reader *content, const vg_reader *record,
 static int bnu_encode(void *e, uint64_t at, void *buf, size_t n, char *err, size_t errlen) { return sr_enc_read(e, at, buf, n, err, errlen); }
 static void bnu_encoder_close(void *e) { sr_enc_close(e); }
 
+/* record_kept (vgplugin.h): defined at the end of this file */
+static uint64_t bnupatch_record_kept(const vg_reader *record);
+
 const vg_plugin vg_plugin_bnupatch = {
     VG_PLUGIN_ABI, "BNUPATCH", 1,
     "Blizzard BNUpdate patch archives' whole-file entries (Warcraft III patches 1.14 to 1.27b): the 24-byte header kept, "
     "the file itself as the member",
     bnu_recognise, bnu_list, bnu_decode, bnu_encoded_size, bnu_encoder_open, bnu_encode, bnu_encoder_close,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = bnupatch_record_kept
 };
+
+/* ---- record_kept (vgplugin.h): RAW and STORED segments only (no coded kind): layout ---- */
+static uint64_t bnupatch_record_kept(const vg_reader *record) { return sr_record_kept(&SP, record, 0, NULL); }

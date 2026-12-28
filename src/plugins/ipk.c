@@ -86,5 +86,6 @@ const vg_plugin vg_plugin_ipk = {
     VG_PLUGIN_ABI, "IPK", 1,
     "Ubisoft UbiArt bundle, version 3 (Rayman Origins' .ipk): files stored or zlib-compressed",
     ipk_recognise, ipk_list, ipk_decode, ipk_encoded_size, ipk_encoder_open, vgs_encode, vgs_encoder_close,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = ipk_record_kept
 };

@@ -114,6 +114,13 @@ int vgs_decode_m(const vg_reader *c, const vgs_plan *plan, const char *magic, co
 /* What a record holds (for tests and reports): its pieces by kind as kept. VG_OK or VG_ERR. */
 int vgs_record_stats(const char *magic, const vg_reader *record, vgs_stats *st, char *err, size_t errlen);
 
+/* RECORD_KEPT (vgplugin.h) of a record of this engine: a ZLIB or DEFLATE piece's unit by vgu_record_kept (deflate.h: a
+ * family unit 0, a token, model or 7-Zip unit its bytes; the zlib header and the bytes after the stream are layout); a
+ * Yaz0 piece's ops or LZ model body all their bytes, none when a Nintendo encoder makes it (flags 64, 256); a RAW piece
+ * (a stream that does not decode: damage) all its bytes; stored pieces, gaps, the index and the trailer are layout.
+ * UINT64_MAX: not a record of magic's, or it does not read. */
+uint64_t vgs_record_kept(const char *magic, const vg_reader *record);
+
 uint64_t vgs_encoded_size(const char *magic, const char *who, const vg_reader *content, const vg_reader *record, char *err,
                           size_t errlen);
 void *vgs_encoder_open(const char *magic, const char *who, const vg_reader *content, const vg_reader *record, char *err,
@@ -161,7 +168,8 @@ size_t vgs_utf16_to_utf8(const unsigned char *s, size_t units, int big_endian, c
     static uint64_t prefix##_encoded_size(const vg_reader *c, const vg_reader *r, char *e, size_t el)                       \
     { return vgs_encoded_size(MAGIC, WHO, c, r, e, el); }                                                                     \
     static void *prefix##_encoder_open(const vg_reader *c, const vg_reader *r, char *e, size_t el)                          \
-    { return vgs_encoder_open(MAGIC, WHO, c, r, e, el); }
+    { return vgs_encoder_open(MAGIC, WHO, c, r, e, el); }                                                                     \
+    static uint64_t prefix##_record_kept(const vg_reader *r) { return vgs_record_kept(MAGIC, r); }
 
 /* ---- Yaz0 --------------------------------------------------------------------------------------------------------- */
 

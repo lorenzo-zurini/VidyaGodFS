@@ -415,9 +415,17 @@ static void *sw_encoder_open(const vg_reader *ct, const vg_reader *rc, char *err
 static int sw_encode(void *e, uint64_t at, void *buf, size_t n, char *err, size_t errlen) { return sr_enc_read(e, at, buf, n, err, errlen); }
 static void sw_encoder_close(void *e) { sr_enc_close(e); }
 
+/* record_kept (vgplugin.h): defined at the end of this file */
+static uint64_t sawyer_record_kept(const vg_reader *record);
+
 const vg_plugin vg_plugin_sawyer = {
     VG_PLUGIN_ABI, "SAWYER", 1,
     "RollerCoaster Tycoon 2's Sawyer-coded files (objects, scenarios, saved games, track designs): their chunks decoded, made again exactly",
     sw_recognise, sw_list, sw_decode, sw_encoded_size, sw_encoder_open, sw_encode, sw_encoder_close,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = sawyer_record_kept
 };
+
+/* ---- record_kept (vgplugin.h): the coded kind is the chunk encoder's (no record bytes): exact; SR_KEEP keeps its
+ * bytes ---- */
+static uint64_t sawyer_record_kept(const vg_reader *record) { return sr_record_kept(&SP_SW, record, 1u, NULL); }

@@ -115,6 +115,14 @@ void *vgsc_open(const vg_reader *content, const vg_reader *record, const unsigne
 int vgsc_read(void *encoder, uint64_t at, void *buf, size_t n, char *err, size_t errlen);
 void vgsc_close(void *encoder);
 
+/* RECORD_KEPT (vgplugin.h) of a record of this engine: a RAW segment that holds decoded bytes in the content (a stream
+ * kept as it is) all its bytes, a RAW segment without (headers, directories, padding) none; a ZLIB segment's unit by
+ * vgu_record_kept (deflate.h; its 2 header bytes are layout), a UNIT segment's likewise; REFPACK ops and a REFPACKM model
+ * body all their bytes; COPY, NLZSS and OLZSS (exact encoders, nothing in the record) none; the table and trailer are
+ * layout. Every kind is the engine's own, so a plugin passes only its magic. UINT64_MAX: not magic's, or it does not
+ * read. */
+uint64_t vgsc_record_kept(const vg_reader *record, const unsigned char magic[8]);
+
 /* ---- the codecs, for plugins that look into a stream (a RefPack head) ---------------------------------------------- */
 
 /* A RefPack stream's head: its length and the decoded size it states. 0, or -1 when it is not RefPack's. */

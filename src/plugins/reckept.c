@@ -1,0 +1,24 @@
+/* reckept.c - record_kept (vgplugin.h) for the shared codecs whose records sit inside other plugins' records: the
+ * deflate unit (deflate.h) and the LZ model's body (lzmodel.h). The record families' own helpers are in segrec.c,
+ * vgseg.c, segs.c and xseg.c, beside the readers they share. */
+#include "deflate.h"
+#include "lzmodel.h"
+
+uint64_t vgu_record_kept(const vg_reader *record, uint64_t rec_at, uint64_t n)
+{
+    unsigned char k;
+    if (n == 0 || rec_at > record->size || n > record->size - rec_at || record->read(record->ctx, rec_at, &k, 1) != VG_OK)
+        return UINT64_MAX;
+    switch (k) {
+    case VGU_FAMILY: return 0;
+    case VGU_TOKENS: case VGU_MODEL: case VGU_7Z: return n;
+    default: return UINT64_MAX;
+    }
+}
+
+uint64_t lzm_record_kept(const unsigned char *body, size_t n)
+{
+    int fmt;
+    uint64_t ops_n;
+    return lzm_describe(body, n, &fmt, &ops_n, NULL) == 0 ? (uint64_t)n : UINT64_MAX;
+}

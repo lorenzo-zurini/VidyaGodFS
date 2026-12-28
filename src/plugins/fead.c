@@ -131,10 +131,17 @@ static void *fead_encoder_open(const vg_reader *content, const vg_reader *record
 static int fead_encode(void *e, uint64_t at, void *buf, size_t n, char *err, size_t errlen) { return sr_enc_read(e, at, buf, n, err, errlen); }
 static void fead_encoder_close(void *e) { sr_enc_close(e); }
 
+/* record_kept (vgplugin.h): defined at the end of this file */
+static uint64_t fead_record_kept(const vg_reader *record);
+
 const vg_plugin vg_plugin_fead = {
     VG_PLUGIN_ABI, "FEAD", 1,
     "NetOpSystems' FEAD Optimizer packages (Adobe Reader 6.0's installer): the stub, the NOS archive as the standard 7z "
     "file it is under its byte transform, and the trailer",
     fead_recognise, fead_list, fead_decode, fead_encoded_size, fead_encoder_open, fead_encode, fead_encoder_close,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = fead_record_kept
 };
+
+/* ---- record_kept (vgplugin.h): K_NOS (its record the 4-byte version field) is exact ---- */
+static uint64_t fead_record_kept(const vg_reader *record) { return sr_record_kept(&SP, record, 1u, NULL); }

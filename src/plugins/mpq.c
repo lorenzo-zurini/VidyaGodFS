@@ -1274,11 +1274,16 @@ static void *mpq_encoder_open(const vg_reader *content, const vg_reader *record,
 static int mpq_encode(void *e, uint64_t at, void *buf, size_t n, char *err, size_t errlen) { return sr_enc_read(e, at, buf, n, err, errlen); }
 static void mpq_encoder_close(void *e) { sr_enc_close(e); }
 
+/* record_kept (vgplugin.h): defined at the end of this file */
+static uint64_t mpq_record_kept(const vg_reader *record);
+static uint64_t mpq2_record_kept(const vg_reader *record);
+
 const vg_plugin vg_plugin_mpq = {
     VG_PLUGIN_ABI, "MPQ", 1,
     "Blizzard MPQ, format 0 and 1: encrypted tables and files read by Blizzard's key schedule, sectors made again (zlib family, PKWARE implode, Storm's Huffman and ADPCM with exceptions)",
     mpq_recognise, mpq_list, mpq_decode, mpq_encoded_size, mpq_encoder_open, mpq_encode, mpq_encoder_close,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = mpq_record_kept
 };
 
 static uint64_t mpq2_encoded_size(const vg_reader *content, const vg_reader *record, char *err, size_t errlen) { return sr_encoded_size(&SP2, content, record, err, errlen); }
@@ -1289,5 +1294,80 @@ const vg_plugin vg_plugin_mpq2 = {
     "Blizzard MPQ, formats 0 to 3: as version 1, and bzip2, LZMA and sparse sectors, the keys of unnamed encrypted files "
     "found from their sector tables, blocks that overlap or run past the file kept as they are",
     mpq2_recognise, mpq2_list, mpq2_decode, mpq2_encoded_size, mpq2_encoder_open, mpq_encode, mpq_encoder_close,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = mpq2_record_kept
 };
+
+/* ---- record_kept (vgplugin.h). A SECT segment's record: its flags and key, the methods' settings (sparse, Huffman's
+ * data type, bzip2's level, implode's type, dictionary and the few bytes after its end marker, LZMA's header and
+ * setting) are parameters; an ADPCM method's EXCEPTIONS are kept, and so is a zlib method's deflate unit unless it is a
+ * family unit (deflate.h). SR_KEEP keeps its bytes. RAW segments are layout to this count, the unread blocks among them
+ * too: the record does not say which RAW bytes were a block no hash entry names. ---- */
+static uint64_t mpq_kept_sect(const sr_seg *s, const vg_reader *record, int v2)
+{
+    unsigned char *rec = sr_seg_bytes(s, record);
+    if (!rec) return UINT64_MAX;
+    size_t rn = (size_t)s->r_n, p = 0;
+    uint64_t kept = 0;
+    if (rn < 1) goto bad;
+    unsigned fl = rec[p++];
+    if (fl & ~7u) goto bad;
+    if (fl & R_ENC) { if (rn - p < 4) goto bad; p += 4; }
+    if (fl & R_RAW) { if (p != rn) goto bad; }
+    else if (fl & R_IMP) {
+        uint64_t sn;
+        if (sr_get_v(rec, rn, &p, &sn) || rn - p < 3 || rn - p - 3 != rec[p + 2]) goto bad;
+    } else {
+        if (rn - p < 1) goto bad;
+        unsigned mask = rec[p++];
+        if (v2 && mask == M_LZMA) {
+            uint64_t on;
+            if (sr_get_v(rec, rn, &p, &on) || rn - p != 15) goto bad;
+            p = rn;
+        } else {
+            if (mask & ~(v2 ? 0xFBu : 0xCBu)) goto bad;
+            for (int k = 0; k < 7; ++k) {
+                unsigned m = ORDER2[k];
+                if (!(mask & m)) continue;
+                uint64_t on;
+                if (sr_get_v(rec, rn, &p, &on)) goto bad;
+                if (m == 0x10 || m == 0x01) { if (rn - p < 1) goto bad; p += 1; }
+                else if (m == 0x08) {
+                    if (rn - p < 3) goto bad;
+                    unsigned tl = rec[p + 2];
+                    p += 3;
+                    if (rn - p < tl) goto bad;
+                    p += tl;                                          /* the bytes after the end marker: layout */
+                } else if (m == 0x02) {
+                    uint64_t used, un;
+                    if (rn - p < 2) goto bad;
+                    p += 2;
+                    if (sr_get_v(rec, rn, &p, &used) || sr_get_v(rec, rn, &p, &un) || un > rn - p) goto bad;
+                    uint64_t u = vgu_record_kept(record, s->r_at + p, un);
+                    if (u == UINT64_MAX) goto bad;
+                    kept += u;
+                    p += (size_t)un;
+                } else if (m == 0x40 || m == 0x80) {
+                    uint64_t en, nexc;
+                    if (rn - p < 2) goto bad;
+                    p += 2;
+                    if (sr_get_v(rec, rn, &p, &nexc) || sr_get_v(rec, rn, &p, &en) || en > rn - p) goto bad;
+                    kept += en;                                       /* the exceptions */
+                    p += (size_t)en;
+                }
+            }
+        }
+        if (p != rn) goto bad;
+    }
+    free(rec);
+    return kept;
+bad:
+    free(rec);
+    return UINT64_MAX;
+}
+static uint64_t mpq_kept_seg1(const sr_seg *s, const vg_reader *record, const unsigned char *head, size_t head_n)
+{ (void)head; (void)head_n; return mpq_kept_sect(s, record, 0); }
+static uint64_t mpq_kept_seg2(const sr_seg *s, const vg_reader *record, const unsigned char *head, size_t head_n)
+{ (void)head; (void)head_n; return mpq_kept_sect(s, record, 1); }
+static uint64_t mpq_record_kept(const vg_reader *record) { return sr_record_kept(&SP, record, 0, mpq_kept_seg1); }
+static uint64_t mpq2_record_kept(const vg_reader *record) { return sr_record_kept(&SP2, record, 0, mpq_kept_seg2); }

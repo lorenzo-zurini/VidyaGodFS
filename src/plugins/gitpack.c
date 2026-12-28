@@ -142,5 +142,6 @@ const vg_plugin vg_plugin_gitpack = {
     VG_PLUGIN_ABI, "GITPACK", 1,
     "git packfile (\"PACK\" 2/3): every object's zlib stream made again by the zlib family, objects listed by offset and type",
     gp_recognise, gp_list, gp_decode, gp_encoded_size, gp_encoder_open, vgs_encode, vgs_encoder_close,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = gp_record_kept
 };

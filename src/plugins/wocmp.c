@@ -208,9 +208,17 @@ static void *wc_encoder_open(const vg_reader *content, const vg_reader *record, 
 static int wc_encode(void *e, uint64_t at, void *buf, size_t n, char *err, size_t errlen) { return sr_enc_read(e, at, buf, n, err, errlen); }
 static void wc_encoder_close(void *e) { sr_enc_close(e); }
 
+/* record_kept (vgplugin.h): defined at the end of this file */
+static uint64_t wocmp_record_kept(const vg_reader *record);
+
 const vg_plugin vg_plugin_wocmp = {
     VG_PLUGIN_ABI, "WOCMP", 1,
     "Psygnosis' Wipeout .cmp image set (a count, sizes, one 13-bit Nelson LZSS stream of TIM images): the stream made again by Nelson's LZSS",
     wc_recognise, wc_list, wc_decode, wc_encoded_size, wc_encoder_open, wc_encode, wc_encoder_close,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = wocmp_record_kept
 };
+
+/* ---- record_kept (vgplugin.h): K_NLZ is Nelson's encoder's stream (no record bytes): exact; SR_KEEP keeps its
+ * bytes ---- */
+static uint64_t wocmp_record_kept(const vg_reader *record) { return sr_record_kept(&SP, record, 1u, NULL); }

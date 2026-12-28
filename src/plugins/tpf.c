@@ -164,5 +164,6 @@ const vg_plugin vg_plugin_tpf = {
     VG_PLUGIN_ABI, "TPF", 1,
     "FromSoftware texture pack (TPF: PC, Xbox 360, PS3, PS4, Xbox One): its textures stored",
     tpf_recognise, tpf_list, tpf_decode, tpf_encoded_size, tpf_encoder_open, vgs_encode, vgs_encoder_close,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = tpf_record_kept
 };

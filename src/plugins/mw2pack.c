@@ -441,11 +441,17 @@ static void *mwp2_encoder_open(const vg_reader *ct, const vg_reader *rc, char *e
     return e ? e : sr_enc_open(&SP_MW, ct, rc, err, errlen);
 }
 
+/* record_kept (vgplugin.h): defined at the end of this file */
+static uint64_t mw2pack_record_kept(const vg_reader *record);
+static uint64_t mw2pack2_record_kept(const vg_reader *record);
+static uint64_t mw2pack3_record_kept(const vg_reader *record);
+
 const vg_plugin vg_plugin_mw2pack = {
     VG_PLUGIN_ABI, "MW2PACK", 1,
     "MechWarrior 2: Mercenaries' packed picture set (SHELLFIX.MW2: a table, each entry a size and an LZSS stream): its pictures",
     mwp_recognise, mwp_list, mwp_decode, mwp_encoded_size, mwp_encoder_open, mwp_encode, mwp_encoder_close,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = mw2pack_record_kept
 };
 
 /* ---- arc-small3-d (12-22) ---- */
@@ -454,7 +460,8 @@ const vg_plugin vg_plugin_mw2pack2 = {
     "MechWarrior 2: Mercenaries' packed picture set (SHELLFIX.MW2), as version 1, each stream's record LZSS.C's tree's "
     "prediction and its corrections (layout MW2PACK/2); reads version 1's records too",
     mwp_recognise, mwp_list, mwp2_decode, mwp2_encoded_size, mwp2_encoder_open, mwp_encode, mwp_encoder_close,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = mw2pack2_record_kept
 };
 
 /* ---- arc-screen1 (12-22): VERSION 3, the databases ----------------------------------------------------------------
@@ -642,5 +649,12 @@ const vg_plugin vg_plugin_mw2pack3 = {
     "MechWarrior 2 and Interstate '76 packed sets and databases (DATABASE.MW2, SHELLFIX.MW2: a table, each entry a size "
     "and an LZSS stream, or stored): every entry (layout MW2PACK/3)",
     mw3_recognise, mw3_list, mw3_decode, mw3_encoded_size, mw3_encoder_open, mwp_encode, mwp_encoder_close,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = mw2pack3_record_kept
 };
+
+/* ---- record_kept (vgplugin.h): kind SR_CODED keeps a stream's ops, SR_CODED + 1 the predictor's corrections (and the
+ * last flag byte's unused bits): both kept; SR_STORED (layout 3) is layout ---- */
+static uint64_t mw2pack_record_kept(const vg_reader *record) { return sr_record_kept(&SP_MW, record, 0, NULL); }
+static uint64_t mw2pack2_record_kept(const vg_reader *record) { return sr_record_kept(&SP_MW2, record, 0, NULL); }
+static uint64_t mw2pack3_record_kept(const vg_reader *record) { return sr_record_kept(&SP_MW3, record, 0, NULL); }

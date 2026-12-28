@@ -132,6 +132,9 @@ static void *bifc_encoder_open(const vg_reader *content, const vg_reader *record
     return vgsc_open(content, record, MAGIC, "bifc", err, errlen);
 }
 
+/* record_kept (vgplugin.h): defined at the end of this file */
+static uint64_t bifc_record_kept(const vg_reader *record);
+
 const vg_plugin vg_plugin_bifc = {
     VG_PLUGIN_ABI,
     "BIFC",
@@ -144,5 +147,9 @@ const vg_plugin vg_plugin_bifc = {
     bifc_encoder_open,
     vgsc_read,
     vgsc_close,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = bifc_record_kept
 };
+
+/* ---- record_kept (vgplugin.h): segs.h's count (vgsc_record_kept) ---- */
+static uint64_t bifc_record_kept(const vg_reader *record) { return vgsc_record_kept(record, MAGIC); }

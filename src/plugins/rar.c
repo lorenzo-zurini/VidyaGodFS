@@ -1933,6 +1933,15 @@ static void *rar_encoder_open3(const vg_reader *ct, const vg_reader *r, char *e,
 static uint64_t rar_encoded_size2(const vg_reader *ct, const vg_reader *r, char *e, size_t el) { return sr_encoded_size(&SP2, ct, r, e, el); }
 static void *rar_encoder_open2(const vg_reader *ct, const vg_reader *r, char *e, size_t el) { return sr_enc_open(&SP2, ct, r, e, el); }
 
+/* record_kept (vgplugin.h): defined at the end of this file */
+static uint64_t rar1_record_kept(const vg_reader *record);
+static uint64_t rar2_record_kept(const vg_reader *record);
+static uint64_t rar3_record_kept(const vg_reader *record);
+static uint64_t rar4_record_kept(const vg_reader *record);
+static uint64_t rar5_record_kept(const vg_reader *record);
+static uint64_t rar6_record_kept(const vg_reader *record);
+static uint64_t rar7_record_kept(const vg_reader *record);
+
 const vg_plugin vg_plugin_rar = {
     VG_PLUGIN_ABI,
     "RAR",
@@ -1945,7 +1954,8 @@ const vg_plugin vg_plugin_rar = {
     rar_encoder_open,
     rar_encode,
     rar_encoder_close,
-    0, NULL, NULL, NULL, NULL   /* no side inputs: a set's volumes are the container */
+    0, NULL, NULL, NULL, NULL   /* no side inputs: a set's volumes are the container */,
+    .record_kept = rar1_record_kept
 };
 
 const vg_plugin vg_plugin_rar2 = {
@@ -1961,7 +1971,8 @@ const vg_plugin vg_plugin_rar2 = {
     rar_encoder_open2,
     rar_encode,
     rar_encoder_close,
-    0, NULL, NULL, NULL, NULL   /* no side inputs: a set's volumes are the container */
+    0, NULL, NULL, NULL, NULL   /* no side inputs: a set's volumes are the container */,
+    .record_kept = rar2_record_kept
 };
 
 const vg_plugin vg_plugin_rar3 = {
@@ -1977,7 +1988,8 @@ const vg_plugin vg_plugin_rar3 = {
     rar_encoder_open3,
     rar_encode,
     rar_encoder_close,
-    0, NULL, NULL, NULL, NULL   /* no side inputs: a set's volumes are the container */
+    0, NULL, NULL, NULL, NULL   /* no side inputs: a set's volumes are the container */,
+    .record_kept = rar3_record_kept
 };
 
 const vg_plugin vg_plugin_rar4 = {
@@ -1992,7 +2004,8 @@ const vg_plugin vg_plugin_rar4 = {
     rar_encoder_open4,
     rar_encode,
     rar_encoder_close,
-    0, NULL, NULL, NULL, NULL   /* no side inputs: a set's volumes are the container */
+    0, NULL, NULL, NULL, NULL   /* no side inputs: a set's volumes are the container */,
+    .record_kept = rar4_record_kept
 };
 
 const vg_plugin vg_plugin_rar5 = {
@@ -2008,7 +2021,8 @@ const vg_plugin vg_plugin_rar5 = {
     rar_encoder_open5,
     rar_encode,
     rar_encoder_close,
-    0, NULL, NULL, NULL, NULL   /* no side inputs: a set's volumes are the container */
+    0, NULL, NULL, NULL, NULL   /* no side inputs: a set's volumes are the container */,
+    .record_kept = rar5_record_kept
 };
 
 const vg_plugin vg_plugin_rar6 = {
@@ -2024,7 +2038,8 @@ const vg_plugin vg_plugin_rar6 = {
     rar_encoder_open6,
     rar_encode,
     rar_encoder_close,
-    0, NULL, NULL, NULL, NULL   /* no side inputs: a set's volumes are the container */
+    0, NULL, NULL, NULL, NULL   /* no side inputs: a set's volumes are the container */,
+    .record_kept = rar6_record_kept
 };
 
 const vg_plugin vg_plugin_rar7 = {
@@ -2040,5 +2055,47 @@ const vg_plugin vg_plugin_rar7 = {
     rar_encoder_open7,
     rar_encode,
     rar_encoder_close,
-    0, NULL, NULL, NULL, NULL   /* no side inputs: a set's volumes are the container */
+    0, NULL, NULL, NULL, NULL   /* no side inputs: a set's volumes are the container */,
+    .record_kept = rar7_record_kept
 };
+
+/* ---- record_kept (vgplugin.h). Kept: an LZ unit's R3LZ record (K_LZ: the parse), a PPM block's R3PPM record (K_PPM,
+ * K_PPMC: its escapes, matches and runs), a RAR 2.0 file's R20 record (K_R20) and a RAR 5.0 file's R5LZ record (K_R5),
+ * and SR_KEEP's bytes. Exact: K_RR4 and K_RR5 (recovery data computed; the record its sizes and block headers). A K_AES
+ * segment (version 7): its password, salt and window are parameters; its units' records (kinds 0, 1 and 4) and packed
+ * bytes kept as they are (kind 2) are kept; stored units (kind 3) nothing. ---- */
+static uint64_t rar_kept_seg(const sr_seg *s, const vg_reader *record, const unsigned char *head, size_t head_n)
+{
+    (void)head; (void)head_n;
+    if (s->kind != K_AES) return s->r_n;
+    unsigned char *rec = sr_seg_bytes(s, record);
+    if (!rec) return UINT64_MAX;
+    aesrec A;
+    size_t rn = (size_t)s->r_n, i;
+    uint64_t kept = 0;
+    if (aes_rec(rec, rn, &A)) goto bad;
+    i = A.at;
+    for (uint64_t u = 0; u < A.nu; ++u) {
+        uint64_t kind, in, outn, n2 = 0;
+        if (sr_get_v(rec, rn, &i, &kind) || sr_get_v(rec, rn, &i, &in) || sr_get_v(rec, rn, &i, &outn) || kind > 4) goto bad;
+        if (kind == 2) n2 = in;
+        else if (kind != 3 && sr_get_v(rec, rn, &i, &n2)) goto bad;
+        if (n2 > rn - i) goto bad;
+        kept += n2;
+        i += (size_t)n2;
+    }
+    if (i != rn) goto bad;
+    free(rec);
+    return kept;
+bad:
+    free(rec);
+    return UINT64_MAX;
+}
+#define RAR_RR (1u << (K_RR4 - SR_CODED) | 1u << (K_RR5 - SR_CODED))
+static uint64_t rar1_record_kept(const vg_reader *record) { return sr_record_kept(&SP1, record, 0, NULL); }
+static uint64_t rar2_record_kept(const vg_reader *record) { return sr_record_kept(&SP2, record, 0, NULL); }
+static uint64_t rar3_record_kept(const vg_reader *record) { return sr_record_kept(&SP3, record, 0, NULL); }
+static uint64_t rar4_record_kept(const vg_reader *record) { return sr_record_kept(&SP4, record, RAR_RR, NULL); }
+static uint64_t rar5_record_kept(const vg_reader *record) { return sr_record_kept(&SP5, record, RAR_RR, NULL); }
+static uint64_t rar6_record_kept(const vg_reader *record) { return sr_record_kept(&SP6, record, RAR_RR, NULL); }
+static uint64_t rar7_record_kept(const vg_reader *record) { return sr_record_kept(&SP7, record, RAR_RR, rar_kept_seg); }
