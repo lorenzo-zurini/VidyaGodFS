@@ -868,6 +868,18 @@ static void case_goo(void)
                 /* ZSTD 1 still takes it (a model or a level-19 unit) */
                 ptest_buf c1, r1;
                 CHECK(z_decode(P, f.p, f.n, NULL, 0, &c1, &r1, err) == VG_OK);
+                if (k == 2 && !after) {
+                    /* that record (a model unit) relabelled layout 2: version 2 refuses it at open (layout 2 holds made
+                     * units alone), never makes the frame from the model */
+                    ulist u1;
+                    CHECK(units_of(&r1, &u1) == 0 && u1.n == 1 && u1.kind[0] == 2);
+                    r1.p[r1.n - 33] = '2';
+                    ptest_mem cm, rm, dm;
+                    vg_reader rs[3];
+                    void *e2 = z_open(P2, &c1, &r1, NULL, 0, &cm, &rm, &dm, rs, err);
+                    CHECK(e2 == NULL && strstr(err, "not consistent"));
+                    if (e2) P2->encoder_close(e2);
+                }
                 free(c1.p); free(r1.p); free(c2.p); free(r2.p); free(f.p);
             }
         }
