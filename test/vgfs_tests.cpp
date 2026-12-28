@@ -19790,7 +19790,6 @@ TEST(arc_cutshort_rar8_cab9_zip7_through_the_host) {
     }
 }
 
-<<<<<<< HEAD
 // ==========================================================================
 // arc-lzmazoo: VFS4A 4 through the host (its own test: test_vfs4a.c case_v4). A Metro 2033 archive whose two files are
 // QuickLZ 1.4 level 3 streams (qlz14.h: Metro's own compressor, in 128 KiB chunks as Metro's and in 20000-byte chunks:
@@ -19898,7 +19897,9 @@ TEST(arc_lzmazoo_xz4_and_lzip2_through_the_host) {
         if (L2) { vg_reader Rr{ &A.R, A.R.size(), ReadVec }; CHECK(L2->record_kept(&Rr) == 0); }
         NxCoded B = NxRound("LZIP", 1, M);
         CHECK(B.Ok && B.R.size() > M.size() - 100);   // version 1: the stream kept
-=======
+    }
+}
+
 // arc-rarexact: a RAR4 archive of a file compressed as WinRAR 3.50-4.11's -m1 does (the stream made by rar29x, whose bytes
 // test_rar checks against RAR 3.93's known answers) goes through the host's container path with RAR 9: listed, made again
 // bit for bit by CodedSource, its record (layout RAR/9) keeping nothing; RAR 8 refuses it.
@@ -19962,6 +19963,5 @@ TEST(arc_rarexact_rar9_m1_through_the_host) {
         PcW Cw, Rw; vg_writer CW{ &Cw, PcW::Put }, RW{ &Rw, PcW::Put };
         char E[512] = "";
         CHECK(P8->decode(&Rd, &CW, &RW, E, sizeof E) == VG_ERR);
->>>>>>> 7464093
     }
 }
