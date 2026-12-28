@@ -1782,7 +1782,7 @@ static int enc_file(sr_build *b, const vg_reader *c, rarc *a, const rfile *f, co
         }
         if (in_at < n && a->nofb) {
             /* (version 8: no fallback) the cipher's padding would be kept as it is */
-            sr_seterr(err, errlen, "rar: an encrypted file's padding (%llu bytes) would be kept: version 8 keeps no bytes", (unsigned long long)(n - in_at));
+            sr_seterr(err, errlen, "rar: a file's cipher padding (%llu bytes) would be kept: version 8 keeps no bytes", (unsigned long long)(n - in_at));
             goto done;
         }
         if (in_at < n) {   /* (the padding, or packed bytes after the last unit) */
@@ -1797,7 +1797,7 @@ static int enc_file(sr_build *b, const vg_reader *c, rarc *a, const rfile *f, co
         int r = sr_check(b, sr_build_count(b), K_AES, 0, E, n, U.dec, un, rec, rn, err, errlen);
         if (r < 0) goto done;
         if (r) { if (sr_put(b, K_AES, 0, n, U.dec, un, rec, rn, err, errlen) != VG_OK) goto done; }
-        else if (a->nofb) { sr_seterr(err, errlen, "rar: an encrypted file is not made again exactly: version 8 keeps no bytes"); goto done; }
+        else if (a->nofb) { sr_seterr(err, errlen, "rar: a file under a known password is not made again exactly: version 8 keeps no bytes"); goto done; }
         else if (sr_keep(b, E, n, U.dec, un, err, errlen) != VG_OK) goto done;
     }
     rc = VG_OK;
