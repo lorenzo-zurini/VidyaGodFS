@@ -1567,9 +1567,9 @@ static void case_cry2_4(void)
 
 /* ZIP 5 keeps every exact path of versions 1 to 4 (the builder names only ZIP 5): on archives that ZIP 4 makes with a
  * parameters-only record (stored members, zip64 records, data descriptors, a self-extractor's bytes before the archive,
- * folders and links, the zlib family's streams, Savage XR's ZipCrypto key, CryEngine 2's key, members of a method no
- * version reads kept as stored), ZIP 5 lists the very same members, makes the very same content and rebuilds the archive
- * bit for bit */
+ * folders and links, the zlib family's streams, Savage XR's ZipCrypto key, CryEngine 2's key), ZIP 5 lists the very same
+ * members, makes the very same content and rebuilds the archive bit for bit. One path of ZIP 3 and 4 is NOT inherited:
+ * a member of a method no version reads ("<path>.vgencrypted"), which ZIP 5 refuses (USER 2026-12-28) */
 static uint32_t zv5 = 5;   /* the no-fallback version version 5's cases run with (6: ZIP 6 runs them again) */
 
 static void inherit_check(const char *label, const unsigned char *a, size_t n)
@@ -1676,11 +1676,12 @@ static void case_inherited5(void)
         inherit_check("zipcrypto", z.p, z.n);
         free(z.p); free(good.p); free(d.p); free(t);
     }
-    /* CryEngine 2's method 6 (Crysis Warhead), with a stored and a deflated member, and two method 6 members no key opens
-     * (one made by PKZIP 1, one whose CRC-32 is not its key): those stay "<path>.vgencrypted" as stored */
+    /* CryEngine 2's method 6 (Crysis Warhead), with a stored and a deflated member. NOT inherited (USER 2026-12-28,
+     * "refuse, set up the plugin"): a member of a method no version reads, which ZIP 3 and 4 list as "<path>.vgencrypted";
+     * ZIP 5 refuses the archive instead (case_exact5), so the archive here leaves out cry2_archive's PKZIP 1 member */
     {
         unsigned char *t = NULL;
-        ptest_buf z = cry2_archive(&t, 7);
+        ptest_buf z = cry2_archive(&t, 6);
         inherit_check("cryengine 2", z.p, z.n);
         free(z.p); free(t);
     }
@@ -1808,8 +1809,9 @@ static void case_damaged5(void)
 
 /* ZIP 5: only exact encoders. Python's zipfile (zlib) and a ZipCrypto member under Savage XR's key are made bit for bit;
  * 7-Zip's deflate (no exact encoder of ours: version 4 kept it with its emulation or tokens), a member encrypted with a
- * key the plugin does not know, and a known key's damaged stream are refused; an unknown method not flagged encrypted is
- * still listed as "<path>.vgencrypted" as stored, costing the record nothing */
+ * key the plugin does not know, a known key's damaged stream, and a member of a method no version reads (an unknown
+ * method, and method 6 that no known key opens: PKZIP 1's implode) are refused, the last naming the member and its
+ * method; ZIP 4 listed such a member as "<path>.vgencrypted" */
 static void case_exact5(void)
 {
     const vg_plugin *Z4 = vg_plugin_find("ZIP", 4), *Z5 = vg_plugin_find("ZIP", 5), *keep = P;
@@ -1873,19 +1875,21 @@ static void case_exact5(void)
         ptest_buf damaged = encrypt_stream(VGZC_ZIPCRYPTO, (const unsigned char *)SAVAGE_PW, sizeof SAVAGE_PW - 1, 0, hdr, d.p, d.n);
         for (size_t i = damaged.n / 2; i < damaged.n / 2 + 40; ++i) damaged.p[i] ^= 0xA5;
         zspec e[3] = { { "cl_newerth.py", 0, 8, 1, 0, 0, good.p, good.n, 70000, -1, 0, 0 },
-                       { "x.dat", 0, 99, 0, 0, 0, unk, 123, 9, -1, 0, 0 },
-                       { "sv_newerth.py", 0, 8, 1, 0, 0, damaged.p, damaged.n, 70000, -1, 0, 0 } };
-        uint32_t crcs[3] = { crc, 0, crc };
+                       { "sv_newerth.py", 0, 8, 1, 0, 0, damaged.p, damaged.n, 70000, -1, 0, 0 },
+                       { "x.dat", 0, 99, 0, 0, 0, unk, 123, 9, -1, 0, 0 } };
+        zspec e3[2] = { e[0], e[2] };
+        uint32_t crcs[3] = { crc, crc, 0 };
         mk_crc = crcs;
-        ptest_buf z = mkzip(e, 2, 0, 0), z2 = mkzip(e, 3, 0, 0), co, re;
+        ptest_buf z = mkzip(e, 1, 0, 0), z2 = mkzip(e, 2, 0, 0), co, re;
+        uint32_t crcs3[2] = { crc, 0 };
+        mk_crc = crcs3;
+        ptest_buf z3 = mkzip(e3, 2, 0, 0);
         mk_crc = NULL;
         if (round_trip("zip5 zipcrypto", z.p, z.n, &co, &re, 100)) {
             listing L;
             CHECK(do_list(z.p, z.n, &L, err) == VG_OK);
             const lmember *m = find_member(&L, "cl_newerth.py");
             CHECK(m && m->size == 70000 && m->where == VG_IN_CONTENT && !memcmp(co.p + m->at, t, 70000));
-            m = find_member(&L, "x.dat.vgencrypted");
-            CHECK(m && m->where == VG_IN_CONTAINER && m->size == 123 && !memcmp(z.p + m->at, unk, 123));
             rinfo ri;
             CHECK(read_rinfo(&re, &ri) && ri.ns == 1 && ri.encrypted == 1 && ri.family == 1 && ri.nd == 0);
             CHECK(re.n < 300);
@@ -1894,7 +1898,22 @@ static void case_exact5(void)
             free(co.p); free(re.p);
         }
         CHECK(expect_refusal("zip5 damaged encrypted", &z2, "once decrypted", 1));
-        free(z.p); free(z2.p); free(good.p); free(damaged.p); free(d.p); free(t);
+        /* an unknown method beside a sound member: refused, the member and its method named; ZIP 4 kept it as stored */
+        CHECK(expect_refusal("zip5 unknown method", &z3, "member 1 (\"x.dat\") uses compression method 99", 1));
+        CHECK(expect_refusal("zip5 unknown method", &z3, "a plugin gap", 1));
+        listing L;
+        P = Z4;
+        CHECK(do_list(z3.p, z3.n, &L, err) == VG_OK && find_member(&L, "x.dat.vgencrypted"));
+        free_listing(&L);
+        P = Z5;
+        free(z.p); free(z2.p); free(z3.p); free(good.p); free(damaged.p); free(d.p); free(t);
+    }
+    /* method 6 that no known key opens (a member made by PKZIP 1: its implode), among CryEngine 2 members: refused */
+    {
+        unsigned char *t = NULL;
+        ptest_buf z = cry2_archive(&t, 7);
+        CHECK(expect_refusal("zip5 implode", &z, "(\"pkzip1.dat\") uses compression method 6", 1));
+        free(z.p); free(t);
     }
     P = keep;
     V = keepv;

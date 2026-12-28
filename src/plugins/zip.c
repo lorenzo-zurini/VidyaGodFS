@@ -77,9 +77,10 @@
  *     encoder) refuses the archive. Version 4's other paths are gone: no 7-Zip emulation with corrections, no deflate
  *     model, no token units, no RAW stream.
  *   - A member encrypted (flag bit 0 or 6) with a key this plugin does not know refuses the archive (version 4 listed
- *     it as "<path>.vgencrypted"). A member of a method this plugin does not read, not flagged encrypted (an unknown
- *     method, or method 6 that no known CryEngine 2 key opens), is still listed as "<path>.vgencrypted", its stored
- *     bytes a range of the archive as in version 3: no byte of it is in the record.
+ *     it as "<path>.vgencrypted"). So does a member of a method this plugin does not read, not flagged encrypted (an
+ *     unknown method, or method 6 that no known CryEngine 2 key opens, such as PKZIP 1's implode): USER 2026-12-28,
+ *     "refuse, set up the plugin". The error names the member and its method, a plugin gap. Version 3's and 4's
+ *     "<path>.vgencrypted" listing is NOT inherited by version 5: no ZIP 5 listing has a ".vgencrypted" member.
  *
  * Version 5's RECORD, layout ZIP/5 (closed only by version 5; trailer "VGZIPRC5"):
  *   units      each deflate stream that is not damaged, in archive order: its family unit (deflate.h kind 2: the zlib
@@ -624,6 +625,12 @@ static int zparse(zarc *z, const vg_reader *r, htab *taken, int ver, char *err, 
         if (e->opaque && z->v4 && find_key(&cc, e, flags, e->made_by, rd16(b + 10))) e->opaque = 0;   /* (b: the local header) */
         if (e->opaque && z->v5 && (flags & 0x41)) {
             seterr(err, errlen, "zip: member %llu is encrypted with a key this plugin does not know: refused", (unsigned long long)i); goto done;
+        }
+        if (e->opaque && z->v5) {
+            /* (version 5, USER 2026-12-28: "refuse, set up the plugin") a method no version reads is a plugin gap */
+            seterr(err, errlen, "zip: member %llu (\"%.*s\") uses compression method %u, which ZIP does not read (a plugin gap): refused",
+                   (unsigned long long)i, nl > 200 ? 200 : (int)nl, (const char *)nm, e->method);
+            goto done;
         }
         if (!e->opaque && e->method == 0 && e->csize != e->usize) { seterr(err, errlen, "zip: stored member %llu has two different sizes", (unsigned long long)i); goto done; }
         if (!e->opaque && e->method == 8 && e->usize > e->csize * 1032 + 258) {
@@ -2121,7 +2128,8 @@ const vg_plugin vg_plugin_zip5 = {
     VG_PLUGIN_ABI, "ZIP", 5,
     "PKZIP archive as version 4, with no fallback: a damaged deflate member (it does not inflate to its stated size, as in "
     "Crysis's terraintexture.pak) is listed as \"<name>.deflate\", its bytes as shipped in the content; every other stream "
-    "made again by the zlib family or the archive refused, as is a member encrypted with a key it does not know",
+    "made again by the zlib family or the archive refused, as is a member encrypted with a key it does not know or "
+    "of a method it does not read",
     zip_recognise, zip5_list, zip5_decode, zip5_encoded_size, zip5_encoder_open, zip2_encode, zip2_encoder_close,
     0, NULL, NULL, NULL, NULL   /* no side inputs */,
     .record_kept = zip5_record_kept
