@@ -91,6 +91,7 @@ struct r29x {
     int8_t *lsym;
     uint64_t ipend;                     /* (resumed) the first window position whose insertion waits for bytes */
     uint32_t h;                         /* the rolling hash of pos */
+    uint64_t lastb;                     /* where the last read began */
 };
 
 /* ---- bits ---------------------------------------------------------------------------------------------------------- */
@@ -199,6 +200,9 @@ static int dslot(uint32_t v) { int s = DC - 1; while (DBASE[s] > v) s--; return 
 
 static int write_block(r29x *e, int endfile)
 {
+#ifdef R29X_DEBUG
+    if (getenv("R29X_BLK")) fprintf(stderr, "B outn %llu na %d pos %llu nt %zu\n", (unsigned long long)(e->outn + e->on), e->na, (unsigned long long)e->pos, e->nt);
+#endif
     const tok *t = e->t;
     size_t nt = e->nt;
     int8_t *lsym = e->lsym;
@@ -353,10 +357,16 @@ static void step(r29x *e)
         if (e->bound < e->size) {
             e->zp2 = e->zp;
             e->zp = pos;
+            e->lastb = e->bound;
             e->bound = e->bound + 32768 < e->size ? e->bound + 32768 : e->size;
-        } else if (e->eofz == UINT64_MAX) e->eofz = pos;
-        /* the hash primed again, with the byte at pos where the byte at pos + 1 belongs */
-        e->h = ((uint32_t)B_(e, pos) << 10 ^ (uint32_t)B_(e, pos) << 5 ^ B_(e, pos + 2)) & HMASK;
+        } else if (e->eofz == UINT64_MAX) {
+            /* the end: a read finds nothing more, and the last read's first position goes in again, swapped */
+            e->eofz = pos;
+            uint64_t b = e->lastb;
+            if (b) ins(e, b, ((uint32_t)B_(e, b + 1) << 10 ^ (uint32_t)B_(e, b) << 5 ^ B_(e, b + 2)) & HMASK);
+        }
+        /* the hash primed again with its first two bytes swapped: H(d[pos+1], d[pos], d[pos+2]) */
+        e->h = ((uint32_t)B_(e, pos + 1) << 10 ^ (uint32_t)B_(e, pos) << 5 ^ B_(e, pos + 2)) & HMASK;
     }
     uint32_t h = e->h;
     uint64_t maxl = e->size - pos < MAXLEN ? e->size - pos : MAXLEN;
@@ -396,6 +406,16 @@ static void step(r29x *e)
     } else {
         x->sym = cur[0]; x->len = 1; x->dist = 0;
     }
+#ifdef R29X_DEBUG
+    {
+        static long long lo = -1, hi = -1;
+        if (lo < 0) { lo = getenv("R29X_LO") ? atoll(getenv("R29X_LO")) : (long long)1 << 62; hi = getenv("R29X_HI") ? atoll(getenv("R29X_HI")) : 0; }
+        if ((long long)pos >= lo && (long long)pos < hi) {
+            if (bl) fprintf(stderr, "M %llu %u %u %u\n", (unsigned long long)pos, bl, bd, x->sym);
+            else fprintf(stderr, "L %llu %u\n", (unsigned long long)pos, cur[0]);
+        }
+    }
+#endif
     ins(e, pos, h);
     for (uint32_t j = 1; j < n; ++j) {
         h = ((h << 5) ^ B_(e, pos + j + 2)) & HMASK;
