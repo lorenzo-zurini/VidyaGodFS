@@ -7,8 +7,8 @@
  * stream another encoder made is kept (the per-stream fallback), the rest made again; a deflate stream zlib does not
  * make is still exact (tokens). Not recognised: no firstheader; damaged installers and records never crash.
  *
- * Version 2 (arc-lzmazoo; case_v2): known answers of 7-Zip 4.20's -m0=LZMA:a=2:fb=64:d=16 (the LZMA SDK 4.x's max mode,
- * lzma_sdk4max_encode) of two generated inputs; installers whose streams are in max mode made again (record_kept 0,
+ * Version 2 (arc-lzmazoo; case_v2): known answers of 7-Zip 4.20's -m0=LZMA:a=2:fb=64 (the LZMA SDK 4.x's max mode,
+ * lzma_sdk4max_encode) of five generated inputs; installers whose streams are in max mode made again (record_kept 0,
  * "VGNSIS02") where version 1 keeps them; version 1's exact cases under version 2; the stream another encoder made refuses
  * the installer under version 2 (no fallback); each version refuses the other's records.
  *
@@ -292,6 +292,39 @@ static void mx_input(unsigned char *d, size_t n, uint32_t seed)
     }
 #undef RND
 }
+/* random bytes and copies of earlier stretches (3 to 12 bytes, up to 60000 back): many distinct 3-byte strings, so the
+ * finder's 3-byte heads collide */
+static void rc_input(unsigned char *d, size_t n, uint32_t seed)
+{
+    uint32_t rs = seed;
+#define RND() (rs = rs * 1103515245u + 12345u, rs >> 16)
+    size_t i = 0;
+    while (i < n) {
+        const uint32_t k = RND() % 4;
+        if (k < 2 || i < 100) d[i++] = (unsigned char)RND();
+        else {
+            const size_t back = 1 + RND() % (i < 60000 ? i - 1 : 60000), l = 3 + RND() % 10;
+            for (size_t j = 0; j < l && i < n; ++j) { d[i] = d[i - back]; i++; }
+        }
+    }
+#undef RND
+}
+/* records of a fixed stride (8, 12 or 16 bytes) whose fields change now and then: short reps and near ties */
+static void rec_input(unsigned char *d, size_t n, uint32_t seed)
+{
+    uint32_t rs = seed;
+    unsigned char rec[16] = { 0 };
+#define RND() (rs = rs * 1103515245u + 12345u, rs >> 16)
+    size_t i = 0;
+    unsigned stride = 8 + 4 * (RND() % 3);
+    while (i < n) {
+        if (RND() % 50 == 0) stride = 8 + 4 * (RND() % 3);
+        const unsigned ch = RND() % 4;
+        for (unsigned k = 0; k < ch; ++k) rec[RND() % stride] = (unsigned char)(RND() % 7 == 0 ? RND() : rec[0] + k);
+        for (unsigned k = 0; k < stride && i < n; ++k) d[i++] = rec[k];
+    }
+#undef RND
+}
 static uint64_t fnv64(const unsigned char *p, size_t n) { uint64_t h = 0xcbf29ce484222325ull; for (size_t i = 0; i < n; ++i) { h ^= p[i]; h *= 0x100000001b3ull; } return h; }
 
 static void case_v2(void)
@@ -300,14 +333,21 @@ static void case_v2(void)
     CHECK(P1 && P2 && P2->record_kept);
     if (!P1 || !P2 || !P2->record_kept) return;
     char err[256] = "";
-    /* known answers: 7-Zip 4.20's 7za a -m0=LZMA:a=2:fb=64:d=16 of mx_input(40000, 1) and (40000, 2), the raw streams (no
-     * end mark) taken out of its .7z files */
-    static const struct { uint32_t seed; size_t len; uint64_t h; } K[] = { { 1, 9620, 0x342d1116497b3141ull }, { 2, 9519, 0x75d61fccd8614db6ull } };
+    /* known answers: 7-Zip 4.20's 7za a -m0=LZMA:a=2:fb=64:d=<dict> of generated inputs, the raw streams (no end mark)
+     * taken out of its .7z files. The finder's rules show in rc_input's (a 3-byte table of 2^18; the 2-byte head not
+     * measured on), the short rep's comparison in rec_input's, the first position's rules in mx_input 4's. */
+    static const struct { int kind; uint32_t seed, n, dict; size_t len; uint64_t h; } K[] = {
+        { 0, 1, 40000, 16, 9620, 0x342d1116497b3141ull }, { 0, 2, 40000, 16, 9519, 0x75d61fccd8614db6ull },
+        { 0, 4, 40000, 16, 9535, 0x65054acff3362c4eull }, { 1, 2, 100000, 20, 42024, 0x443e557dd494f032ull },
+        { 2, 1, 50000, 16, 6787, 0x29eadc87fd5a850cull },
+    };
     for (size_t k = 0; k < sizeof K / sizeof K[0]; ++k) {
-        unsigned char *d = malloc(40000), *z = malloc(60000), pr[5];
-        size_t on = 60000;
-        mx_input(d, 40000, K[k].seed);
-        CHECK(lzma_sdk4max_encode(d, 40000, 1u << 16, 3, 0, 2, 64, 0, pr, z, &on) == 0);
+        unsigned char *d = malloc(K[k].n), *z = malloc(K[k].n + 4096), pr[5];
+        size_t on = K[k].n + 4096;
+        if (K[k].kind == 0) mx_input(d, K[k].n, K[k].seed);
+        else if (K[k].kind == 1) rc_input(d, K[k].n, K[k].seed);
+        else rec_input(d, K[k].n, K[k].seed);
+        CHECK(lzma_sdk4max_encode(d, K[k].n, 1u << K[k].dict, 3, 0, 2, 64, 0, pr, z, &on) == 0);
         const int ka = on == K[k].len && fnv64(z, on) == K[k].h;
         CHECK(ka);
         if (!ka) fprintf(stderr, "  known answer %zu: %zu bytes, %016llx\n", k, on, (unsigned long long)fnv64(z, on));
