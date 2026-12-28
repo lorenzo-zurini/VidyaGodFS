@@ -16,7 +16,7 @@
  *   - Harry Potter: Quidditch World Cup's 502 .ccd streams: never a match farther than 16,383 back (the longest distance in
  *     all of them); with that window and the library's ends, all 502 exactly. Dungeon Keeper 2's 2,015 WAD streams and
  *     Porsche Unleashed's 78 files: SimCity 4's ends, all exactly. FIFA 2005's 16,983 files: the library's, all exactly.
- *   - SimCity 4's saved cities (the 426 distinct .sc4 files of its regions): most resources RPX_TOEND, but a city's large
+ *   - SimCity 4's saved cities (the 417 distinct .sc4 files of its regions): most resources RPX_TOEND, but a city's large
  *     maps first differed where the original matched farther back than a nearer equal match inside the previous match
  *     (a run of 1,028 bytes taken 1,028 back, not 3 back): its encoder never enters a match's other positions in the
  *     chains. With that, every stream of every city exactly.
