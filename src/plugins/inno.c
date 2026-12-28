@@ -2735,7 +2735,7 @@ static int dec_check_whole(dec *D, const vg_reader *sides)
     vg_reader rc = { &mc, D->tc.n, memr_read }, rr = { &mr, D->tr.n, memr_read };
     char why[256];
     uint8_t *a = malloc(1 << 16), *b = malloc(1 << 16);
-    void *E = a && b ? enc_open(D->L.mode, &rc, &rr, sides, 1, why, sizeof why) : NULL;
+    void *E = a && b ? enc_open(D->L.mode, &rc, &rr, sides, D->exact ? 2 : 1, why, sizeof why) : NULL;
     int rc2 = VG_ERR;
     if (!a || !b) fail(D->err, D->errlen, "out of memory");
     else if (!E) fail(D->err, D->errlen, "the record does not open: %s", why);
