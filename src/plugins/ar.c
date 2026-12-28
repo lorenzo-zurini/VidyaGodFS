@@ -188,5 +188,6 @@ const vg_plugin vg_plugin_ar = {
     VG_PLUGIN_ABI, "AR", 1,
     "Unix ar archive (\"!<arch>\": GNU, BSD and Microsoft static libraries .a .lib, Go archives, Debian .deb): every member a range of the archive",
     ar_recognise, ar_list, NULL, NULL, NULL, NULL, NULL,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = NULL   /* listed only: no record */
 };

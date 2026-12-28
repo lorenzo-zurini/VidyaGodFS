@@ -119,7 +119,8 @@ const vg_plugin vg_plugin_mw4vbd = {
     VG_PLUGIN_ABI, "MW4VBD", 1,
     "MechWarrior 4 resource file (.mw4, \"#VBD\"): files as ranges; compressed ones kept whole as \"<path>.vbdz\" (codec not identified)",
     vbd_recognise, vbd_list, NULL, NULL, NULL, NULL, NULL,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = NULL   /* listed only: no record */
 };
 
 /* ---- MW4VBD 2: the compressed files decoded -------------------------------------------------------------------------

@@ -330,5 +330,6 @@ const vg_plugin vg_plugin_fatx = {
     "The Xbox's FATX file system: a whole Xbox hard disk (partitions X, Y, Z, C, E, F at their fixed places) or one "
     "partition or memory unit image; every directory and file as ranges of the image",
     fatx_recognise, fatx_list, NULL, NULL, NULL, NULL, NULL,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = NULL   /* listed only: no record */
 };

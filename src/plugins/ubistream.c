@@ -252,7 +252,8 @@ const vg_plugin vg_plugin_ubistream = {
     "that names them: every sound by its offset, listed",
     ubistream_recognise,
     NULL, NULL, NULL, NULL, NULL, NULL,
-    1, ubistream_list, NULL, NULL, NULL
+    1, ubistream_list, NULL, NULL, NULL,
+    .record_kept = NULL   /* listed only: no record */
 };
 
 /* ---- UBISTREAM 2 and UBIDATSTREAM 1 ---- */
@@ -481,7 +482,8 @@ const vg_plugin vg_plugin_ubistream2 = {
     "every sound by its offset, listed",
     ubistream2_recognise,
     NULL, NULL, NULL, NULL, NULL, NULL,
-    1, ubistream2_list, NULL, NULL, NULL
+    1, ubistream2_list, NULL, NULL, NULL,
+    .record_kept = NULL   /* listed only: no record */
 };
 
 typedef struct fent { uint64_t off, n; uint32_t idx; } fent;
@@ -578,7 +580,8 @@ const vg_plugin vg_plugin_ubidatstream = {
     ".LS2; side inputs: DVDsound.dat and DVDsound.fat): every sound by its offset, listed",
     ubidatstream_recognise,
     NULL, NULL, NULL, NULL, NULL, NULL,
-    2, ubidatstream_list, NULL, NULL, NULL
+    2, ubidatstream_list, NULL, NULL, NULL,
+    .record_kept = NULL   /* listed only: no record */
 };
 
 /* ---- UBILAYERS ---- */
@@ -657,7 +660,8 @@ const vg_plugin vg_plugin_ubilayers = {
     ubilayers_recognise,
     ubilayers_list,
     NULL, NULL, NULL, NULL, NULL,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = NULL   /* listed only: no record */
 };
 
 /* ---- UBILAYERS 2: version 7 heads ---- */
@@ -742,5 +746,6 @@ const vg_plugin vg_plugin_ubilayers2 = {
     ubilayers2_recognise,
     ubilayers2_list,
     NULL, NULL, NULL, NULL, NULL,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = NULL   /* listed only: no record */
 };

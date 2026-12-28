@@ -262,5 +262,6 @@ const vg_plugin vg_plugin_roviolua = {
     rv_encoder_open,
     rv_encode,
     rv_encoder_close,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = NULL   /* not counted: the builder keeps its own rule */
 };

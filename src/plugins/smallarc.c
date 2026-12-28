@@ -680,7 +680,7 @@ static int forgedb_walk(const vg_reader *c, ents *l)
     static int sym##_list(const vg_reader *c, vg_member_fn fn, void *user, char *err, size_t errlen)                     \
     { return list_with(walk, who, what, c, fn, user, err, errlen); }                                                     \
     const vg_plugin vg_plugin_##sym = { VG_PLUGIN_ABI, NAME, 1, summary, sym##_recognise, sym##_list,                     \
-                                        NULL, NULL, NULL, NULL, NULL, 0, NULL, NULL, NULL, NULL };
+                                        NULL, NULL, NULL, NULL, NULL, 0, NULL, NULL, NULL, NULL, NULL };
 
 /* ---- arc-identify (12-21) ---- */
 LISTED(bof4dat, "BOF4DAT", "bof4dat", "a Breath of Fire IV .DAT (a table of 16-byte entries whose data chains to the end)", bof4_walk,
@@ -694,7 +694,9 @@ LISTED(fuze, "FUZE", "fuze", "a Skyrim .fuz (\"FUZE\" 1, lip data, then the xWMA
 static int pfpk_list(const vg_reader *c, vg_member_fn fn, void *user, char *err, size_t errlen)
 { return list_with(pfpk_walk, "pfpk", "a MumboJumbo .pfp (\"PFPK\", paths, offsets and sizes)", c, fn, user, err, errlen); }
 const vg_plugin vg_plugin_pfpk = { VG_PLUGIN_ABI, "PFPK", 1, "MumboJumbo .pfp pack (\"PFPK\": Luxor 5th Passage), stored files",
-                                   pfpk_recognise, pfpk_list, NULL, NULL, NULL, NULL, NULL, 0, NULL, NULL, NULL, NULL };
+                                   pfpk_recognise, pfpk_list, NULL, NULL, NULL, NULL, NULL, 0, NULL, NULL, NULL, NULL,
+    .record_kept = NULL   /* listed only: no record */
+};
 LISTED(ttdcat, "TTDCAT", "ttdcat", "a Transport Tycoon SAMPLE.CAT (offsets and sizes, then named sounds to the end)", ttdcat_walk,
        "Transport Tycoon Deluxe SAMPLE.CAT (offset and size pairs; a name byte, a name, the sound)")
 LISTED(sdpa, "SDPA", "sdpa", "a Silent Hill 4 sound.pac (\"SDPA\", a table of 12-byte entries, the sounds back to back to the end)", sdpa_walk,
@@ -716,7 +718,9 @@ static int forgedb_list(const vg_reader *c, vg_member_fn fn, void *user, char *e
 }
 const vg_plugin vg_plugin_forgedb = { VG_PLUGIN_ABI, "FORGEDB", 1,
                                       "Assassin's Creed .forge DataBlock (a 16-bit count, object ids and sizes, the objects back to back)",
-                                      forgedb_recognise, forgedb_list, NULL, NULL, NULL, NULL, NULL, 0, NULL, NULL, NULL, NULL };
+                                      forgedb_recognise, forgedb_list, NULL, NULL, NULL, NULL, NULL, 0, NULL, NULL, NULL, NULL,
+    .record_kept = NULL   /* listed only: no record */
+};
 
 /* ---- arc-small2 (12-22) ---- */
 
@@ -1126,7 +1130,9 @@ static int re2bin_list(const vg_reader *c, vg_member_fn fn, void *user, char *er
 }
 const vg_plugin vg_plugin_re2bin = { VG_PLUGIN_ABI, "RE2BIN", 1,
                                      "Resident Evil 2 (PC) offset-table file (Common/bin: espdat, itemdata, roomcut): its LZSS-compressed entries",
-                                     re2bin_recognise, re2bin_list, NULL, NULL, NULL, NULL, NULL, 0, NULL, NULL, NULL, NULL };
+                                     re2bin_recognise, re2bin_list, NULL, NULL, NULL, NULL, NULL, 0, NULL, NULL, NULL, NULL,
+    .record_kept = NULL   /* listed only: no record */
+};
 
 /* ---- arc-small2-b (12-22) ---- */
 
@@ -1591,7 +1597,9 @@ static int elfgfx2_list(const vg_reader *c, vg_member_fn fn, void *user, char *e
 }
 const vg_plugin vg_plugin_elfgfx2 = { VG_PLUGIN_ABI, "ELFGFX", 2,
     "Elf Bowling .gfx archive (records with their alpha images and bare names; or comic.gfx's tagged index)",
-    elfgfx2_recognise, elfgfx2_list, NULL, NULL, NULL, NULL, NULL, 0, NULL, NULL, NULL, NULL };
+    elfgfx2_recognise, elfgfx2_list, NULL, NULL, NULL, NULL, NULL, 0, NULL, NULL, NULL, NULL,
+    .record_kept = NULL   /* listed only: no record */
+};
 
 /* ---- C2TWT -------------------------------------------------------------------------------------------------------- */
 

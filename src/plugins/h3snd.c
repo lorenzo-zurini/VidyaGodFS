@@ -122,7 +122,8 @@ const vg_plugin vg_plugin_h3snd = {
     VG_PLUGIN_ABI, "H3SND", 1,
     "Heroes of Might and Magic III sound archive (.snd): each sound (WAV) as a range of the archive, by its table's name",
     snd_recognise, snd_list, NULL, NULL, NULL, NULL, NULL,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = NULL   /* listed only: no record */
 };
 
 const vg_plugin vg_plugin_h3vid = {
@@ -130,5 +131,6 @@ const vg_plugin vg_plugin_h3vid = {
     "Heroes of Might and Magic III video archive (.vid): each video (Smacker, Bink) as a range of the archive, by its "
     "table's name, running to the next video",
     vid_recognise, vid_list, NULL, NULL, NULL, NULL, NULL,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = NULL   /* listed only: no record */
 };

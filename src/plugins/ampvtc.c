@@ -302,4 +302,6 @@ static int vtc_list(const vg_reader *c, vg_member_fn fn, void *user, char *err, 
 
 const vg_plugin vg_plugin_ampvtc = { VG_PLUGIN_ABI, "AMPVTC", 1,
                                      "Amplify Texture virtual texture cache (Disco Elysium's .vtc): every page's JPEG files and zlib planes",
-                                     vtc_recognise, vtc_list, NULL, NULL, NULL, NULL, NULL, 0, NULL, NULL, NULL, NULL };
+                                     vtc_recognise, vtc_list, NULL, NULL, NULL, NULL, NULL, 0, NULL, NULL, NULL, NULL,
+    .record_kept = NULL   /* listed only: no record */
+};

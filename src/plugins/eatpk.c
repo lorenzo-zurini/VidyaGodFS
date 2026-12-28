@@ -186,7 +186,8 @@ const vg_plugin vg_plugin_eatpk = {
     VG_PLUGIN_ABI, "EATPK", 1,
     "EA bChunk texture pack (NFS Underground 2 / Most Wanted TEXTURES.BIN, VINYLS.BIN): each texture's HUFF or JDLZ block a unit",
     tpk_recognise, tpk_list, NULL, NULL, NULL, NULL, NULL,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = NULL   /* listed only: no record */
 };
 
 /* ---- EATPK 2: the blocks decoded ------------------------------------------------------------------------------------

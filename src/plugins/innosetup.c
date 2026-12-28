@@ -721,10 +721,29 @@ done:
     return rc;
 }
 
+/* record_kept (vgplugin.h): defined at the end of this file */
+static uint64_t innosetup_record_kept(const vg_reader *record);
+
 const vg_plugin vg_plugin_innosetup = {
     VG_PLUGIN_ABI, "INNOSETUP", 1,
     "Inno Setup 5.1.5+ setup program without its data (slices beside it, or INNOEXE's content with its data cut out): the "
     "loader, the setup header's two blocks and setup.e32 decoded; LZMA made again by the LZMA SDK 9.20 where it can be",
     innosetup_recognise, innosetup_list, innosetup_decode, innosetup_encoded_size, innosetup_encoder_open, innosetup_encode,
-    innosetup_encoder_close, 0, NULL, NULL, NULL, NULL   /* no side inputs */
+    innosetup_encoder_close, 0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = innosetup_record_kept
 };
+
+/* ---- record_kept (vgplugin.h): a block made again by the LZMA encoder keeps its setting, properties and CRC (exact); a
+ * KEPT block's compressed payload is kept; raw pieces and the index are layout ---- */
+static uint64_t innosetup_record_kept(const vg_reader *record)
+{
+    char err[160];
+    uint8_t t[IS_TRAILER];
+    uint64_t kept = 0;
+    if (record->size < IS_TRAILER || rd(record, record->size - IS_TRAILER, t, IS_TRAILER)) return UINT64_MAX;
+    prog *G = malloc(sizeof *G);
+    if (!G) return UINT64_MAX;
+    int rc = load_index(record, rd64le(t + 16), G, &kept, err, sizeof err);
+    free(G);
+    return rc == VG_OK ? kept : UINT64_MAX;
+}

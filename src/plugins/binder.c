@@ -297,5 +297,6 @@ const vg_plugin vg_plugin_bxf = {
     "FromSoftware split binder: the data file (BDF3/BDF4: .bdt, .tpfbdt, .hkxbdt) with its header file (BHF3/BHF4: .bhd, "
     ".tpfbhd, .hkxbhd) as its one side input; its files stored",
     bxf_recognise, NULL, NULL, NULL, NULL, vgs_encode, vgs_encoder_close,
-    1, bxf_list, bxf_decode, bxf_encoded_size, bxf_encoder_open
+    1, bxf_list, bxf_decode, bxf_encoded_size, bxf_encoder_open,
+    .record_kept = NULL   /* not counted: the builder keeps its own rule */
 };

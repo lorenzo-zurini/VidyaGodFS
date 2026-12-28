@@ -164,7 +164,8 @@ const vg_plugin vg_plugin_zbdarc = {
     "Zipper Interactive archive (.zbd: files back to back, a directory of 148-byte named entries, 1 and the count): "
     "MechWarrior 3's and Crimson Skies' reader, motion, mechlib and sound archives; listed",
     za_recognise, za_list, NULL, NULL, NULL, NULL, NULL,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = NULL   /* listed only: no record */
 };
 
 /* ---- ZBDTEX and ZBDGW: a table of (name, offset), the members back to back from its end to the file's end ---------- */
@@ -252,7 +253,8 @@ const vg_plugin vg_plugin_zbdtex = {
     "Zipper Interactive texture and image set (.zbd: rimage, rmechtex, rtexture, texture: a head, a table of 40-byte "
     "named entries, the textures back to back): MechWarrior 3, Crimson Skies; listed",
     zx_recognise, zx_list, NULL, NULL, NULL, NULL, NULL,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = NULL   /* listed only: no record */
 };
 
 static int zg_recognise(const vg_reader *c)
@@ -276,5 +278,6 @@ const vg_plugin vg_plugin_zbdgw = {
     "Zipper Interactive interpreter scripts (interp.zbd: 19 11 97 08, 7, a table of 128-byte entries naming .gw and .gs "
     "scripts, the scripts back to back): MechWarrior 3, Crimson Skies; listed",
     zg_recognise, zg_list, NULL, NULL, NULL, NULL, NULL,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = NULL   /* listed only: no record */
 };

@@ -104,5 +104,6 @@ const vg_plugin vg_plugin_arenabsa = {
     VG_PLUGIN_ABI, "ARENABSA", 1,
     "The Elder Scrolls: Arena's GLOBAL.BSA (a count, the files' data, a directory of 8.3 names and sizes at the end)",
     ab_recognise, ab_list, NULL, NULL, NULL, NULL, NULL,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = NULL   /* listed only: no record */
 };

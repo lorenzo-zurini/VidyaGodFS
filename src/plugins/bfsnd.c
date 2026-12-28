@@ -160,5 +160,6 @@ const vg_plugin vg_plugin_bfsnd = {
     "Bullfrog sound bank (Dungeon Keeper's and KeeperFX's SOUND.DAT and SPEECH.DAT: RIFF WAVE files, 32-byte named "
     "directory entries, a bank table its place in the last 4 bytes); listed",
     bf_recognise, bf_list, NULL, NULL, NULL, NULL, NULL,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = NULL   /* listed only: no record */
 };

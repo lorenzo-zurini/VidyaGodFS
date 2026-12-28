@@ -147,4 +147,5 @@ const vg_plugin vg_plugin_nrg = {
     "Nero Burning ROM disc image (NER5 and NERO footers; DAO and TAO tables): its tracks, listed, not coded",
     nrg_recognise, nrg_list, NULL, NULL, NULL, NULL, NULL,
     0, NULL, NULL, NULL, NULL,
+    .record_kept = NULL   /* listed only: no record */
 };

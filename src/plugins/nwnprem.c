@@ -301,5 +301,6 @@ const vg_plugin vg_plugin_nwnprem = {
     VG_PLUGIN_ABI, "NWNPREM", 1,
     "Neverwinter Nights premium module (an Aurora ERF encrypted with Blowfish; side inputs: the module's .dat, its .nwm, nwncdkey.ini), coded",
     nwnprem_recognise, NULL, NULL, NULL, NULL, nwnprem_encode, nwnprem_encoder_close,
-    3, nwnprem_list_sides, nwnprem_decode_sides, nwnprem_encoded_size_sides, nwnprem_encoder_open_sides
+    3, nwnprem_list_sides, nwnprem_decode_sides, nwnprem_encoded_size_sides, nwnprem_encoder_open_sides,
+    .record_kept = NULL   /* not counted: the builder keeps its own rule */
 };

@@ -1712,7 +1712,7 @@ static int eidx_parse(eidx *X, uint8_t *ix, size_t ixn, uint64_t recsize, uint64
     if (c.i != c.n) return fail(err, errlen, "the CAB record's index has bytes after its end");
     X->nb = total;
     X->csize = ustart;
-    if (X->csize != content_size) return fail(err, errlen, "the CAB content is %llu bytes, its record says %llu", (unsigned long long)content_size, (unsigned long long)X->csize);
+    if (content_size != UINT64_MAX && X->csize != content_size) return fail(err, errlen, "the CAB content is %llu bytes, its record says %llu", (unsigned long long)content_size, (unsigned long long)X->csize);
     /* the layout: the blocks where the runs are, the content's head everywhere else */
     X->pc = malloc(((size_t)total * (set ? 4 : 1) + X->nfolders + 2) * sizeof *X->pc);
     if (!X->pc) return fail(err, errlen, "out of memory");
@@ -2677,11 +2677,16 @@ static int cab_recognise(const vg_reader *r)
     return cb >= 36 && cb <= r->size && files >= 36 && files <= cb;
 }
 
+/* record_kept (vgplugin.h): defined at the end of this file */
+static uint64_t cab_record_kept(const vg_reader *record);
+static uint64_t cab_record_kept8(const vg_reader *record);
+
 const vg_plugin vg_plugin_cab2 = {
     VG_PLUGIN_ABI, "CAB", 2,
     "Microsoft Cabinet (MSCF): stored, MSZIP and LZX folders; LZX made again by MAKECAB 1.00, MSZIP by zlib, where they can be",
     cab_recognise, cab_list, cab_decode, cab_encoded_size, cab_encoder_open, cab_encode, enc_close,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = cab_record_kept
 };
 
 const vg_plugin vg_plugin_cab3 = {
@@ -2689,7 +2694,8 @@ const vg_plugin vg_plugin_cab3 = {
     "Microsoft Cabinet (MSCF): as version 2, and an LZX folder no encoder here makes again whose tokens would cost more "
     "than its payloads keeps the payloads (never more than the cabinet's bytes)",
     cab_recognise, cab_list, cab_decode3, cab_encoded_size, cab_encoder_open, cab_encode, enc_close,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = cab_record_kept
 };
 
 const vg_plugin vg_plugin_cab4 = {
@@ -2697,14 +2703,16 @@ const vg_plugin vg_plugin_cab4 = {
     "Microsoft Cabinet (MSCF): as version 3, and LZX folders the MAKECAB compressor does not make again tried with the "
     "ITSS one (cabinet.dll's: PhysX's installers), made again bit for bit at no cost",
     cab_recognise, cab_list, cab_decode4, cab_encoded_size, cab_encoder_open, cab_encode, enc_close,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = cab_record_kept
 };
 
 const vg_plugin vg_plugin_cab5 = {
     VG_PLUGIN_ABI, "CAB", 5,
     "Microsoft Cabinet (MSCF): as version 4, and Quantum folders decoded (Internet Explorer 4's cabinets), their payloads kept",
     cab_recognise, cab_list5, cab_decode5, cab_encoded_size, cab_encoder_open, cab_encode, enc_close,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = cab_record_kept
 };
 
 const vg_plugin vg_plugin_cab6 = {
@@ -2712,7 +2720,8 @@ const vg_plugin vg_plugin_cab6 = {
     "Microsoft Cabinet (MSCF): as version 5, and cabinets of a set whose folders continue from or into another cabinet "
     "(Internet Explorer 4's): what this cabinet holds alone decoded, a folder begun in the cabinet before kept as its payloads",
     cab_recognise, cab_list6, cab_decode6, cab_encoded_size, cab_encoder_open, cab_encode, enc_close,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = cab_record_kept
 };
 
 const vg_plugin vg_plugin_cab7 = {
@@ -2721,7 +2730,8 @@ const vg_plugin vg_plugin_cab7 = {
     "older cabinets: Contract J.A.C.K, Adobe Acrobat Reader 4.05 and 5.1) listed without it, \".\" parts dropped (the VS 2008 "
     "self-extractor's \".\\install.exe\"); content and record as version 6's",
     cab_recognise, cab_list7, cab_decode6, cab_encoded_size, cab_encoder_open, cab_encode, enc_close,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = cab_record_kept
 };
 
 const vg_plugin vg_plugin_cab8 = {
@@ -2731,5 +2741,37 @@ const vg_plugin vg_plugin_cab8 = {
     "decoded as one folder, a frame split over two cabinets as one frame, every file listed once; record layout CAB/8 "
     "for a set; and an LZX folder the carried compressor does not make tried with a new one (method 7, layout CAB/8)",
     cab_recognise, cab_list8, cab_decode8, cab_encoded_size8, cab_encoder_open8, cab_encode, enc_close,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = cab_record_kept8
 };
+
+/* ---- record_kept (vgplugin.h). Per folder: stored (0) and LZX folders made again by a MAKECAB or ITSS compressor
+ * (methods 2, 5, 7: a window and partition, a variant) are exact; an MSZIP block's unit counts by vgu_record_kept (a
+ * family unit 0, a token, model or 7-Zip unit kept, its tail with it); an LZX token folder (3) keeps its blocks' token
+ * records and its trees section; payloads kept as they are (methods 4 and 6) are kept. The block sizes, checksums and
+ * reserves, the head (the cabinet's bytes outside its folders' data) and the index are layout. The index is read without
+ * a content (eidx_parse skips the content's size check for UINT64_MAX). ---- */
+static uint64_t cab_record_kept_x(const vg_reader *record, int allow_set)
+{
+    char err[160];
+    eidx X;
+    if (eidx_read(&X, record, UINT64_MAX, allow_set, err, sizeof err)) return UINT64_MAX;
+    uint64_t kept = 0;
+    for (uint32_t f = 0; f < X.nfolders && kept != UINT64_MAX; ++f) {
+        const efold *F = &X.f[f];
+        const eblk *B = X.b + F->first;
+        if (F->method == M_MSZIP)
+            for (uint64_t k = 0; k < F->nblocks && kept != UINT64_MAX; ++k) {
+                uint64_t u = vgu_record_kept(record, B[k].seg_at, B[k].seg_n);
+                kept = u == UINT64_MAX ? UINT64_MAX : kept + u;
+            }
+        else if (F->method == M_LZX_TOKENS || F->method == M_RAW || F->method == M_KEPT) {
+            for (uint64_t k = 0; k < F->nblocks; ++k) kept += B[k].seg_n;
+            if (F->method == M_LZX_TOKENS) kept += F->trees_n;
+        }
+    }
+    eidx_free(&X);
+    return kept;
+}
+static uint64_t cab_record_kept(const vg_reader *record) { return cab_record_kept_x(record, 0); }
+static uint64_t cab_record_kept8(const vg_reader *record) { return cab_record_kept_x(record, 1); }

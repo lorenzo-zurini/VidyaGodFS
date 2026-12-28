@@ -161,5 +161,6 @@ const vg_plugin vg_plugin_gtaadf = {
     VG_PLUGIN_ABI, "GTAADF", 1,
     "GTA Vice City .adf radio station (an MP3 with every byte XORed with 0x22): unmasked; record GTAADF/1",
     adf_recognise, adf_list, adf_decode, adf_encoded_size, adf_encoder_open, adf_encode, adf_encoder_close,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = NULL   /* not counted: the builder keeps its own rule */
 };

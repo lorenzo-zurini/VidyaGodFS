@@ -414,7 +414,8 @@ const vg_plugin vg_plugin_ubimap = {
     NULL,
     NULL,
     NULL,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = NULL   /* listed only: no record */
 };
 
 const vg_plugin vg_plugin_ubimap2 = {
@@ -431,5 +432,6 @@ const vg_plugin vg_plugin_ubimap2 = {
     NULL,
     NULL,
     NULL,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = NULL   /* listed only: no record */
 };

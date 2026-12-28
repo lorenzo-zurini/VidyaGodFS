@@ -629,7 +629,7 @@ static enc *enc_open(int ver, const vg_reader *content, const vg_reader *record,
         if (!e->hdrat || !e->excat) { seterr(err, errlen, "rofs: out of memory"); goto bad2; }
         for (unsigned i = 0, j = 0; i < e->L.nf; ++i)
             if (e->L.f[i].fs) e->hdrat[i] = s.frec[j++];
-        if (e->L.content != content->size) { seterr(err, errlen, "rofs: the record's files are not the content's size"); goto bad2; }
+        if (content && e->L.content != content->size) { seterr(err, errlen, "rofs: the record's files are not the content's size"); goto bad2; }   /* (NULL: record_kept) */
         /* the exceptions' places */
         for (unsigned i = 0; i < e->L.nf; ++i) {
             const rfile *f = &e->L.f[i];
@@ -728,6 +728,10 @@ static int rf_encode(void *hd, uint64_t at, void *out, size_t n, char *err, size
 
 static void rf_encoder_close(void *hd) { enc_free(hd); }
 
+/* record_kept (vgplugin.h): defined at the end of this file */
+static uint64_t rf_record_kept(const vg_reader *record);
+static uint64_t rf_record_kept2(const vg_reader *record);
+
 const vg_plugin vg_plugin_rofs = {
     VG_PLUGIN_ABI,
     "ROFS",
@@ -740,7 +744,8 @@ const vg_plugin vg_plugin_rofs = {
     rf_encoder_open,
     rf_encode,
     rf_encoder_close,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = rf_record_kept
 };
 
 /* ---- arc-gamekeys-b (12-22): version 2, hicomp's model 2 (layout ROFS/2: ROFS/1's with "VGROFS2\0" and model 2's ranks) ---- */
@@ -756,5 +761,27 @@ const vg_plugin vg_plugin_rofs2 = {
     rf_encoder_open2,
     rf_encode,
     rf_encoder_close,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = rf_record_kept2
 };
+
+/* ---- record_kept (vgplugin.h): the head and the files' header bytes are layout; per Hi_Comp block its last byte's unused
+ * bits (one byte) are layout and its EXCEPTIONS against hicomp's model (the rest of its bytes) are kept. The record is
+ * read by the encoder's own open, without a content. ---- */
+static uint64_t rf_record_kept_v(int ver, const vg_reader *record)
+{
+    char err[160];
+    enc *e = enc_open(ver, NULL, record, err, sizeof err);
+    if (!e) return UINT64_MAX;
+    uint64_t first = UINT64_MAX, nb = 0;
+    for (unsigned i = 0; i < e->L.nf; ++i) {
+        const rfile *f = &e->L.f[i];
+        if (!f->fs || !f->comp) continue;
+        for (unsigned j = 0; j < f->nk; ++j) { if (e->excat[f->b0 + j] < first) first = e->excat[f->b0 + j]; ++nb; }
+    }
+    enc_free(e);
+    if (!nb) return 0;
+    return record->size - first >= nb ? record->size - first - nb : UINT64_MAX;
+}
+static uint64_t rf_record_kept(const vg_reader *record) { return rf_record_kept_v(1, record); }
+static uint64_t rf_record_kept2(const vg_reader *record) { return rf_record_kept_v(2, record); }

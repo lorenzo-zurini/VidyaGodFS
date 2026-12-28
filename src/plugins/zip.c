@@ -1078,11 +1078,17 @@ static int zip_encode(void *h, uint64_t at, void *buf, size_t n, char *err, size
     return VG_OK;
 }
 
+/* record_kept (vgplugin.h): defined at the end of this file */
+static uint64_t zip_record_kept(const vg_reader *record);
+static uint64_t zip2_record_kept(const vg_reader *record);
+static uint64_t zip4_record_kept(const vg_reader *record);
+
 const vg_plugin vg_plugin_zip = {
     VG_PLUGIN_ABI, "ZIP", 1,
     "PKZIP archive, stored and deflated members; deflate kept as its tokens, rebuilt bit for bit",
     zip_recognise, zip_list, zip_decode, zip_encoded_size, zip_encoder_open, zip_encode, zip_encoder_close,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = zip_record_kept
 };
 
 /* ==== version 2 ===================================================================================================== *
@@ -1780,7 +1786,8 @@ const vg_plugin vg_plugin_zip2 = {
     VG_PLUGIN_ABI, "ZIP", 2,
     "PKZIP archive, stored and deflated members; deflate made again by zlib where it can be (the zlib family), else kept as its tokens",
     zip_recognise, zip_list, zip2_decode, zip2_encoded_size, zip2_encoder_open, zip2_encode, zip2_encoder_close,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = zip2_record_kept
 };
 
 const vg_plugin vg_plugin_zip3 = {
@@ -1788,7 +1795,8 @@ const vg_plugin vg_plugin_zip3 = {
     "PKZIP archive as version 2, and a member whose deflate stream does not inflate to its stated size kept as it is "
     "(Crysis's terraintexture.pak), the rest decoded",
     zip_recognise, zip3_list, zip3_decode, zip2_encoded_size, zip2_encoder_open, zip2_encode, zip2_encoder_close,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = zip2_record_kept
 };
 
 const vg_plugin vg_plugin_zip4 = {
@@ -1796,5 +1804,48 @@ const vg_plugin vg_plugin_zip4 = {
     "PKZIP archive as version 3, and members encrypted with a key their game ships to every copy decrypted, the key kept "
     "in the record (Savage XR's newerth.zip: ZipCrypto; Crysis Warhead's level.pak: CryEngine 2's method 6)",
     zip_recognise, zip4_list, zip4_decode, zip4_encoded_size, zip4_encoder_open, zip2_encode, zip2_encoder_close,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = zip4_record_kept
 };
+
+/* ---- record_kept (vgplugin.h). ZIP 1 keeps every stream's token record (kept); the bytes after a stream inside its
+ * compressed size are layout. ZIP 2 to 4: each stream's unit by vgu_record_kept (a family unit 0, a token, model or 7-Zip
+ * unit kept), its tail and ZipCrypto header layout; a RAW stream (ZIP 3 and 4: damaged, its bytes kept whole) all its
+ * record bytes. The index, keys and cipher states are layout. ---- */
+static uint64_t zip_record_kept(const vg_reader *record)
+{
+    char err[160];
+    unsigned char t[TRAILER];
+    zindex x;
+    if (record->size < TRAILER || rd(record, record->size - TRAILER, t, TRAILER) != VG_OK) return UINT64_MAX;
+    if (load_index(record, rd64(t + 16), &x, err, sizeof err) != VG_OK) { free_index(&x); return UINT64_MAX; }
+    uint64_t kept = 0, at = 0;
+    for (uint64_t i = 0; i < x.ns; ++i) {
+        const zstream *s = &x.s[i];
+        if (s->tail_at < at) { kept = UINT64_MAX; break; }
+        kept += s->tail_at - at;
+        at = s->tail_at + (s->csize - s->used);
+    }
+    free_index(&x);
+    return kept;
+}
+static uint64_t zip2_kept(const vg_reader *record, int want4)
+{
+    char err[160];
+    unsigned char t[TRAILER2];
+    z2index x;
+    if (record->size < TRAILER2 || rd(record, record->size - TRAILER2, t, TRAILER2) != VG_OK) return UINT64_MAX;
+    if (load_index2(record, rd64(t + 16), want4, &x, err, sizeof err) != VG_OK) { free_index2(&x); return UINT64_MAX; }
+    uint64_t kept = 0;
+    for (uint64_t i = 0; i < x.ns && kept != UINT64_MAX; ++i) {
+        const z2s *s = &x.s[i];
+        uint64_t k;
+        if (x.v3 && !s->cipher && s->csize && s->tail == s->csize) k = s->rec_n;           /* a RAW stream */
+        else k = vgu_record_kept(record, s->rec_at, s->rec_n - s->hdr - s->tail);
+        kept = k == UINT64_MAX ? UINT64_MAX : kept + k;
+    }
+    free_index2(&x);
+    return kept;
+}
+static uint64_t zip2_record_kept(const vg_reader *record) { return zip2_kept(record, 0); }
+static uint64_t zip4_record_kept(const vg_reader *record) { return zip2_kept(record, 1); }

@@ -1099,9 +1099,24 @@ done:
     return rc;
 }
 
+/* record_kept (vgplugin.h): defined at the end of this file */
+static uint64_t cfb_record_kept(const vg_reader *record);
+
 const vg_plugin vg_plugin_cfb = {
     VG_PLUGIN_ABI, "CFB", 1,
     "OLE compound file (CFB v3/v4: Windows Installer .msi/.msp/.mst, Office 97 documents, …): its streams as members, MSI's stream names decoded",
     cfb_recognise, cfb_list, cfb_decode, cfb_encoded_size, cfb_encoder_open, cfb_encode, cfb_encoder_close,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = cfb_record_kept
 };
+
+/* ---- record_kept (vgplugin.h): the record is META (the header and meta sectors) and the OTHER bytes (free sectors, slack
+ * after streams): layout. A BROKEN stream's sectors are among the OTHER bytes too (a fallback, counted in the trailer);
+ * when there is one, every literal byte of OTHER is counted as kept (an upper bound: the trailer does not size them). ---- */
+static uint64_t cfb_record_kept(const vg_reader *record)
+{
+    char err[160];
+    trailer t;
+    if (read_trailer(record, &t, err, sizeof err) != VG_OK) return UINT64_MAX;
+    return t.broken ? t.lit : 0;
+}

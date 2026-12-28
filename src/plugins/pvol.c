@@ -133,7 +133,8 @@ const vg_plugin vg_plugin_pvol = {
     NULL,
     NULL,
     NULL,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = NULL   /* listed only: no record */
 };
 
 /* ---- PVOL 2 (arc-last1, 12-24): the LZH files decoded ------------------------------------------------------------------

@@ -224,14 +224,16 @@ const vg_plugin vg_plugin_unityress2 = {
     VG_PLUGIN_ABI, "UNITYRESS", 2,
     "Unity resource stream (.resS; side 1: its serialized file), as version 1, and Unity 3.5-4's streamed AudioClips (no path): every object's streamed data",
     never, NULL, NULL, NULL, NULL, NULL, NULL,
-    1, ress_list2, NULL, NULL, NULL
+    1, ress_list2, NULL, NULL, NULL,
+    .record_kept = NULL   /* listed only: no record */
 };
 
 const vg_plugin vg_plugin_unityress = {
     VG_PLUGIN_ABI, "UNITYRESS", 1,
     "Unity resource stream (.resS; side 1: its serialized file, the .resS name without \".resS\"): every object's streamed data",
     never, NULL, NULL, NULL, NULL, NULL, NULL,
-    1, ress_list, NULL, NULL, NULL
+    1, ress_list, NULL, NULL, NULL,
+    .record_kept = NULL   /* listed only: no record */
 };
 
 /* ---- JAWAVE --------------------------------------------------------------------------------------------------------- */
@@ -377,14 +379,16 @@ const vg_plugin vg_plugin_jawave = {
     VG_PLUGIN_ABI, "JAWAVE", 1,
     "Nintendo JAudio wave archive (.aw; side 1: the file holding its wave system, a .baa, .aaf or .wsys): every wave's sample data",
     never, NULL, NULL, NULL, NULL, NULL, NULL,
-    1, ja_list, NULL, NULL, NULL
+    1, ja_list, NULL, NULL, NULL,
+    .record_kept = NULL   /* listed only: no record */
 };
 
 const vg_plugin vg_plugin_jawave2 = {
     VG_PLUGIN_ABI, "JAWAVE", 2,
     "Nintendo JAudio wave archive (.aw), as version 1, or the Nebula port's (side 1: AudioRes/SMR.szs, \"NSND\" with NWBK groups): every wave's data",
     never, NULL, NULL, NULL, NULL, NULL, NULL,
-    1, ja_list2, NULL, NULL, NULL
+    1, ja_list2, NULL, NULL, NULL,
+    .record_kept = NULL   /* listed only: no record */
 };
 
 /* ---- MUSYXSAMP ------------------------------------------------------------------------------------------------------ */
@@ -443,12 +447,14 @@ const vg_plugin vg_plugin_musyxsamp2 = {
     VG_PLUGIN_ABI, "MUSYXSAMP", 2,
     "MusyX sample pool (.samp; side 1: its .sdir, or Skies of Arcadia's .info holding one): every sound's DSP ADPCM data",
     never, NULL, NULL, NULL, NULL, NULL, NULL,
-    1, mx_list2, NULL, NULL, NULL
+    1, mx_list2, NULL, NULL, NULL,
+    .record_kept = NULL   /* listed only: no record */
 };
 
 const vg_plugin vg_plugin_musyxsamp = {
     VG_PLUGIN_ABI, "MUSYXSAMP", 1,
     "MusyX sample pool (.samp; side 1: its sample directory, the .sdir of the same name): every sound's DSP ADPCM data",
     never, NULL, NULL, NULL, NULL, NULL, NULL,
-    1, mx_list, NULL, NULL, NULL
+    1, mx_list, NULL, NULL, NULL,
+    .record_kept = NULL   /* listed only: no record */
 };

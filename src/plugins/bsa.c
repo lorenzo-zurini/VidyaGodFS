@@ -1448,9 +1448,38 @@ static int bsa_encode(void *h, uint64_t at, void *buf, size_t n, char *err, size
     return VG_OK;
 }
 
+/* record_kept (vgplugin.h): defined at the end of this file */
+static uint64_t bsa_record_kept(const vg_reader *record);
+
 const vg_plugin vg_plugin_bsa = {
     VG_PLUGIN_ABI, "BSA", 1,
     "Bethesda archive: TES4 BSA 103/104/105 (zlib and LZ4 members made again: the zlib family, lz4 r131 frames) and TES3 BSA",
     bsa_recognise, bsa_list, bsa_decode, bsa_encoded_size, bsa_encoder_open, bsa_encode, bsa_encoder_close,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = bsa_record_kept
 };
+
+/* ---- record_kept (vgplugin.h): a zlib piece's deflate unit is kept unless it is a family unit (deflate.h); a RAW piece's
+ * compressed bytes are kept; LZ4 pieces (lz4 r131's frame from preferences) and stored pieces are exact; gaps, kept names,
+ * zlib headers, the bytes after a stream, the directory and the index are layout ---- */
+static uint64_t bsa_record_kept(const vg_reader *record)
+{
+    char err[160];
+    unsigned char t[TRAILER];
+    layout L;
+    memset(&L, 0, sizeof L);
+    if (record->size < TRAILER || rd(record, record->size - TRAILER, t, TRAILER) != VG_OK) return UINT64_MAX;
+    if (load_layout(record, rd64(t + 16), &L, err, sizeof err) != VG_OK) { free_layout(&L); return UINT64_MAX; }
+    uint64_t kept = 0;
+    for (uint64_t i = 0; i < L.a.np && kept != UINT64_MAX; ++i) {
+        const bpiece *q = &L.a.p[i];
+        if (q->kind == K_RAW) kept += q->n - q->emb - 4;
+        else if (q->kind == K_ZLIB) {
+            uint64_t at = q->body_at + q->gap_n + ((q->flags & F_EMBX) ? q->emb : 0) + ((q->flags & F_ZHDR) ? 2 : 0);
+            uint64_t u = vgu_record_kept(record, at, q->unit_n);
+            kept = u == UINT64_MAX ? UINT64_MAX : kept + u;
+        }
+    }
+    free_layout(&L);
+    return kept;
+}

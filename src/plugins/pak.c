@@ -2016,18 +2016,31 @@ static int pak_encode(void *h, uint64_t at, void *buf, size_t n, char *err, size
     return VG_OK;
 }
 
+/* record_kept (vgplugin.h): defined at the end of this file */
+static uint64_t ue_record_kept(const vg_reader *record);
+static uint64_t ue2_record_kept(const vg_reader *record);
+static uint64_t ue3_record_kept(const vg_reader *record);
+static uint64_t ue4_record_kept(const vg_reader *record);
+static uint64_t ue5_record_kept(const vg_reader *record);
+static uint64_t ue6_record_kept(const vg_reader *record);
+static uint64_t id_record_kept(const vg_reader *record);
+static uint64_t cr_record_kept(const vg_reader *record);
+static uint64_t tt_record_kept(const vg_reader *record);
+
 const vg_plugin vg_plugin_uepak = {
     VG_PLUGIN_ABI, "UEPAK", 1,
     "Unreal Engine 4 pak, versions 1-9 (stored members, zlib blocks made again by the zlib family; encrypted and other methods kept as they are)",
     ue_recognise, ue_list, ue_decode, ue_encoded_size, ue_encoder_open, pak_encode, pak_encoder_close,
-    0, NULL, NULL, NULL, NULL
+    0, NULL, NULL, NULL, NULL,
+    .record_kept = ue_record_kept
 };
 
 const vg_plugin vg_plugin_uepak2 = {
     VG_PLUGIN_ABI, "UEPAK", 2,
     "Unreal Engine 4 and 5 pak, versions 1-12 (as UEPAK 1; 10-12: the full directory index's paths, encoded entries' headers kept)",
     ue2_recognise, ue2_list, ue2_decode, ue2_encoded_size, ue2_encoder_open, pak_encode, pak_encoder_close,
-    0, NULL, NULL, NULL, NULL
+    0, NULL, NULL, NULL, NULL,
+    .record_kept = ue2_record_kept
 };
 
 /* arc-oodle */
@@ -2035,7 +2048,8 @@ const vg_plugin vg_plugin_uepak3 = {
     VG_PLUGIN_ABI, "UEPAK", 3,
     "Unreal Engine 4 and 5 pak, versions 1-12 (as UEPAK 2; also Oodle Kraken blocks decoded and made again from a record of the encoder's decisions: oodle.h)",
     ue3_recognise, ue3_list, ue3_decode, ue3_encoded_size, ue3_encoder_open, pak_encode, pak_encoder_close,
-    0, NULL, NULL, NULL, NULL
+    0, NULL, NULL, NULL, NULL,
+    .record_kept = ue3_record_kept
 };
 
 /* arc-oodle-b */
@@ -2043,7 +2057,8 @@ const vg_plugin vg_plugin_uepak4 = {
     VG_PLUGIN_ABI, "UEPAK", 4,
     "Unreal Engine 4 and 5 pak, versions 1-12 (as UEPAK 3; an Oodle block's record OOD/2: its parse by oodle.h's model)",
     ue4_recognise, ue4_list, ue4_decode, ue4_encoded_size, ue4_encoder_open, pak_encode, pak_encoder_close,
-    0, NULL, NULL, NULL, NULL
+    0, NULL, NULL, NULL, NULL,
+    .record_kept = ue4_record_kept
 };
 
 /* arc-oodle-c */
@@ -2051,33 +2066,78 @@ const vg_plugin vg_plugin_uepak5 = {
     VG_PLUGIN_ABI, "UEPAK", 5,
     "Unreal Engine 4 and 5 pak, versions 1-12 (as UEPAK 4; an Oodle block's record OOD/3: the model with a shallow finder and predicted Huffman headers, made again about twice as fast)",
     ue5_recognise, ue5_list, ue5_decode, ue5_encoded_size, ue5_encoder_open, pak_encode, pak_encoder_close,
-    0, NULL, NULL, NULL, NULL
+    0, NULL, NULL, NULL, NULL,
+    .record_kept = ue5_record_kept
 };
 
 const vg_plugin vg_plugin_uepak6 = {
     VG_PLUGIN_ABI, "UEPAK", 6,
     "Unreal Engine 4 and 5 pak, versions 1-12 (as UEPAK 4; an Oodle block's record OOD/4: the full model and predicted Huffman headers, the smallest)",
     ue6_recognise, ue6_list, ue6_decode, ue6_encoded_size, ue6_encoder_open, pak_encode, pak_encoder_close,
-    0, NULL, NULL, NULL, NULL
+    0, NULL, NULL, NULL, NULL,
+    .record_kept = ue6_record_kept
 };
 
 const vg_plugin vg_plugin_idpak = {
     VG_PLUGIN_ABI, "IDPAK", 1,
     "id Software PACK (Quake, Quake II, Half-Life): stored files",
     id_recognise, id_list, id_decode, id_encoded_size, id_encoder_open, pak_encode, pak_encoder_close,
-    0, NULL, NULL, NULL, NULL
+    0, NULL, NULL, NULL, NULL,
+    .record_kept = id_record_kept
 };
 
 const vg_plugin vg_plugin_chromepak = {
     VG_PLUGIN_ABI, "CHROMEPAK", 1,
     "Chromium resource pack (grit .pak), versions 4 and 5: resources by id, stored",
     cr_recognise, cr_list, cr_decode, cr_encoded_size, cr_encoder_open, pak_encode, pak_encoder_close,
-    0, NULL, NULL, NULL, NULL
+    0, NULL, NULL, NULL, NULL,
+    .record_kept = cr_record_kept
 };
 
 const vg_plugin vg_plugin_tentonspak = {
     VG_PLUGIN_ABI, "TENTONSPAK", 1,
     "10tons PAK V11 (Crimsonland): stored files, an index of names at the end",
     tt_recognise, tt_list, tt_decode, tt_encoded_size, tt_encoder_open, pak_encode, pak_encoder_close,
-    0, NULL, NULL, NULL, NULL
+    0, NULL, NULL, NULL, NULL,
+    .record_kept = tt_record_kept
 };
+
+/* ---- record_kept (vgplugin.h). Kept: a zlib block's deflate unit unless it is a family unit (deflate.h), an Oodle
+ * block's OOD record (its parse, or the model's corrections to it), a RAW block's bytes, an opaque entry's data
+ * (encrypted, another method: kept as it is). Layout: the directory, the index, kept gaps, headers, zlib headers and the
+ * bytes after a stream. ---- */
+static uint64_t pak_record_kept_fmt(int fmt, const vg_reader *record)
+{
+    char err[160];
+    unsigned char t[TRAILER];
+    lay L;
+    if (record->size < TRAILER || rd(record, record->size - TRAILER, t, TRAILER) != VG_OK) return UINT64_MAX;
+    if (load_layout(fmt, record, rd64(t + 24), &L, err, sizeof err) != VG_OK) { free_lay(&L); return UINT64_MAX; }
+    uint64_t kept = 0;
+    for (size_t k = 0; k < L.S.n && kept != UINT64_MAX; ++k) {
+        const seg *g = &L.S.s[k];
+        uint64_t u = 0;
+        if (g->kind == S_UNIT) u = vgu_record_kept(record, g->src, L.a.b[g->x].unit_n);
+        else if (g->kind == S_OOD) u = L.a.b[g->x].unit_n;
+        kept = u == UINT64_MAX ? UINT64_MAX : kept + u;
+    }
+    for (uint64_t i = 0; i < L.a.nr && kept != UINT64_MAX; ++i) {
+        const region *g = &L.a.r[i];
+        if (g->kind == K_DIR) continue;
+        const pent *e = &L.a.e[g->ent];
+        if (g->kind == K_OPAQUE) kept += e->n;
+        else if (g->kind == K_ZLIB)
+            for (uint32_t b = 0; b < e->nb; ++b) if (L.a.b[e->blk + b].flags & B_RAW) kept += L.a.b[e->blk + b].n;
+    }
+    free_lay(&L);
+    return kept;
+}
+static uint64_t ue_record_kept(const vg_reader *r) { return pak_record_kept_fmt(FMT_UE, r); }
+static uint64_t ue2_record_kept(const vg_reader *r) { return pak_record_kept_fmt(FMT_UE2, r); }
+static uint64_t ue3_record_kept(const vg_reader *r) { return pak_record_kept_fmt(FMT_UE3, r); }
+static uint64_t ue4_record_kept(const vg_reader *r) { return pak_record_kept_fmt(FMT_UE4, r); }
+static uint64_t ue5_record_kept(const vg_reader *r) { return pak_record_kept_fmt(FMT_UE5, r); }
+static uint64_t ue6_record_kept(const vg_reader *r) { return pak_record_kept_fmt(FMT_UE6, r); }
+static uint64_t id_record_kept(const vg_reader *r) { return pak_record_kept_fmt(FMT_ID, r); }
+static uint64_t tt_record_kept(const vg_reader *r) { return pak_record_kept_fmt(FMT_TT, r); }
+static uint64_t cr_record_kept(const vg_reader *r) { return pak_record_kept_fmt(FMT_CR, r); }

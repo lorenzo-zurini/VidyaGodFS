@@ -314,6 +314,9 @@ static void *fp_encoder_open(const vg_reader *content, const vg_reader *record, 
 static int fp_encode(void *e, uint64_t at, void *buf, size_t n, char *err, size_t errlen) { return vg_plugin_gzip.encode(e, at, buf, n, err, errlen); }
 static void fp_encoder_close(void *e) { vg_plugin_gzip.encoder_close(e); }
 
+/* record_kept (vgplugin.h): defined at the end of this file */
+static uint64_t fp_record_kept(const vg_reader *record);
+
 const vg_plugin vg_plugin_fpdat = {
     VG_PLUGIN_ABI,
     "FPDAT",
@@ -324,7 +327,8 @@ const vg_plugin vg_plugin_fpdat = {
     NULL, NULL, NULL, NULL,
     fp_encode,
     fp_encoder_close,
-    2, fp_list, fp_decode, fp_encoded_size, fp_encoder_open
+    2, fp_list, fp_decode, fp_encoded_size, fp_encoder_open,
+    .record_kept = fp_record_kept
 };
 
 /* ---- FPDATRAW ------------------------------------------------------------------------------------------------------ */
@@ -355,7 +359,8 @@ const vg_plugin vg_plugin_fpdatraw = {
     "two side inputs: 1) the .idx beside it, 2) the .str beside it; listed",
     raw_recognise,
     NULL, NULL, NULL, NULL, NULL, NULL,
-    2, raw_list, NULL, NULL, NULL
+    2, raw_list, NULL, NULL, NULL,
+    .record_kept = NULL   /* listed only: no record */
 };
 
 /* ---- arc-screen1 (12-22, later): the Windows depot's archives have no .str (only archives.str ships): the same
@@ -371,7 +376,8 @@ const vg_plugin vg_plugin_fpdath = {
     NULL, NULL, NULL, NULL,
     fp_encode,
     fp_encoder_close,
-    1, fph_list, fph_decode, fp_encoded_size, fp_encoder_open
+    1, fph_list, fph_decode, fp_encoded_size, fp_encoder_open,
+    .record_kept = fp_record_kept
 };
 
 const vg_plugin vg_plugin_fpdatrawh = {
@@ -382,5 +388,9 @@ const vg_plugin vg_plugin_fpdatrawh = {
     "it: every resource named by its hash; listed",
     raw_recognise,
     NULL, NULL, NULL, NULL, NULL, NULL,
-    1, rawh_list, NULL, NULL, NULL
+    1, rawh_list, NULL, NULL, NULL,
+    .record_kept = NULL   /* listed only: no record */
 };
+
+/* ---- record_kept (vgplugin.h): the record is GZIP 1's, counted by GZIP 1 ---- */
+static uint64_t fp_record_kept(const vg_reader *record) { return vg_plugin_gzip.record_kept ? vg_plugin_gzip.record_kept(record) : UINT64_MAX; }

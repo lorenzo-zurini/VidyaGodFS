@@ -143,7 +143,8 @@ const vg_plugin vg_plugin_bars = {
     "Nintendo audio resource set (BARS: Breath of the Wild, Tears of the Kingdom): each sound's AMTA metadata and its "
     "audio (BWAV, FWAV, FSTP) as ranges of the file, named by the strings whose CRC-32 the set's table holds",
     bars_recognise, bars_list, NULL, NULL, NULL, NULL, NULL,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = NULL   /* listed only: no record */
 };
 
 const vg_plugin vg_plugin_bars2 = {
@@ -151,5 +152,6 @@ const vg_plugin vg_plugin_bars2 = {
     "Nintendo audio resource set (BARS): as version 1, each AMTA block's size read in its own byte order (Breath of the "
     "Wild's Switch voice banks keep big-endian AMTA blocks in a little-endian set)",
     bars_recognise, bars2_list, NULL, NULL, NULL, NULL, NULL,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = NULL   /* listed only: no record */
 };

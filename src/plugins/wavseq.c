@@ -85,5 +85,6 @@ const vg_plugin vg_plugin_wavseq = {
     "RIFF WAVE files back to back with no index, each followed by the same 0 to 3 bytes (Silent Hill 2's sddata.bin); "
     "listed",
     ws_recognise, ws_list, NULL, NULL, NULL, NULL, NULL,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = NULL   /* listed only: no record */
 };

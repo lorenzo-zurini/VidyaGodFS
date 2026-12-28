@@ -384,10 +384,29 @@ done:
     return rc;
 }
 
+/* record_kept (vgplugin.h): defined at the end of this file */
+static uint64_t nso_record_kept(const vg_reader *record);
+
 const vg_plugin vg_plugin_nso = {
     VG_PLUGIN_ABI, "NSO", 1,
     "Nintendo Switch NSO executable (ExeFS main, rtld, sdk, subsdk): its text, rodata and data segments decoded, each LZ4 "
     "block made again by LZ4 1.9.4's default compressor or from its ops; the segment hashes made again",
     nso_recognise, nso_list, nso_decode, nso_encoded_size, nso_encoder_open, nso_encode, nso_encoder_close,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = nso_record_kept
 };
+
+/* ---- record_kept (vgplugin.h): a segment LZ4 1.9.4 makes (V194) or stored is exact; an OPS segment's instructions and a
+ * RAW segment's bytes (a block that does not decode) are kept; the bytes outside the segments are layout ---- */
+static uint64_t nso_record_kept(const vg_reader *record)
+{
+    char err[160];
+    nenc *e = malloc(sizeof *e);
+    if (!e) return UINT64_MAX;
+    if (read_rec(e, record, err, sizeof err) != VG_OK) { free(e); return UINT64_MAX; }
+    uint64_t kept = 0;
+    for (unsigned i = 0; i < 3; ++i) if (e->s[i].kind == K_OPS || e->s[i].kind == K_RAW) kept += e->s[i].pn;
+    enc_free(e);
+    free(e);
+    return kept;
+}

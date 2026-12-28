@@ -115,5 +115,6 @@ const vg_plugin vg_plugin_dk2sdt = {
     VG_PLUGIN_ABI, "DK2SDT", 1,
     "Dungeon Keeper 2 sound bank (.sdt): named MPEG audio clips, each a range",
     sdt_recognise, sdt_list, NULL, NULL, NULL, NULL, NULL,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = NULL   /* listed only: no record */
 };

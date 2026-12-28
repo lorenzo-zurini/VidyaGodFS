@@ -216,5 +216,6 @@ const vg_plugin vg_plugin_flutf = {
     VG_PLUGIN_ABI, "FLUTF", 1,
     "Freelancer UTF file (\"UTF \": .utf sound banks, .mat/.txm/.cmp/.3db with embedded TGA/DDS): every data node a range",
     utf_recognise, utf_list, NULL, NULL, NULL, NULL, NULL,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = NULL   /* listed only: no record */
 };

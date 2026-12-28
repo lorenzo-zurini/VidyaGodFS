@@ -397,12 +397,16 @@ int vg_iostore_stats(const vg_reader *ucas, const vg_reader *utoc, uint64_t out[
     return VG_OK;
 }
 
+/* record_kept (vgplugin.h): defined at the end of this file */
+static uint64_t iostore2_record_kept(const vg_reader *record);
+
 const vg_plugin vg_plugin_iostore = {
     VG_PLUGIN_ABI, "IOSTORE", 1,
     "Unreal Engine I/O store container (.ucas; side input 1: its .utoc): every chunk whose blocks are stored, as its "
     "file in the directory index (else _chunks/<type>/<id>); compressed (Oodle) blocks kept as they are, unlisted",
     iostore_recognise, NULL, NULL, NULL, NULL, vgs_encode, vgs_encoder_close,
-    1, iostore_list_sides, iostore_decode_sides, iostore_encoded_size_sides, iostore_encoder_open_sides
+    1, iostore_list_sides, iostore_decode_sides, iostore_encoded_size_sides, iostore_encoder_open_sides,
+    .record_kept = NULL   /* not counted: the builder keeps its own rule */
 };
 
 /* ---- version 2: the Oodle blocks decoded ------------------------------------------------------------------------- */
@@ -843,5 +847,25 @@ const vg_plugin vg_plugin_iostore2 = {
     "Unreal Engine I/O store container (.ucas; side input 1: its .utoc): every chunk whose blocks are stored or Oodle "
     "(decoded and made again by the plugins' own Oodle codec), as its file in the directory index (else _chunks/<type>/<id>)",
     iostore_recognise, NULL, NULL, NULL, NULL, iostore2_encode, iostore2_encoder_close,
-    1, iostore2_list_sides, iostore2_decode_sides, iostore2_encoded_size_sides, iostore2_encoder_open_sides
+    1, iostore2_list_sides, iostore2_decode_sides, iostore2_encoded_size_sides, iostore2_encoder_open_sides,
+    .record_kept = iostore2_record_kept
 };
+
+/* ---- record_kept (vgplugin.h) of IOSTORE/2 records: an OODLE block's OOD record (its parse), an OODRAW block's bytes and a
+ * RAW block's bytes (another method, or one that does not decode) are kept; LAYOUT, ZERO and STORED segments and the
+ * index are layout. IOSTORE 1 leaves it NULL: its record (vgseg.h's) keeps the undecoded Oodle blocks as gaps, which
+ * cannot be told from the alignment fill without the .utoc. ---- */
+static uint64_t iostore2_record_kept(const vg_reader *record)
+{
+    char err[160];
+    unsigned char t[TRAILER2];
+    if (record->size < TRAILER2 || rd(record, record->size - TRAILER2, t, TRAILER2) != VG_OK) return UINT64_MAX;
+    vg_reader none = { NULL, le64(t + 16), NULL };   /* the content's size as the trailer states it: never read */
+    enc2 *e = enc2_read(&none, record, err, sizeof err);
+    if (!e) return UINT64_MAX;
+    uint64_t kept = 0;
+    for (size_t i = 0; i < e->n; ++i)
+        if (e->s[i].kind == K_OODLE || e->s[i].kind == K_OODRAW || e->s[i].kind == K_RAW) kept += e->s[i].rn;
+    enc2_free(e);
+    return kept;
+}

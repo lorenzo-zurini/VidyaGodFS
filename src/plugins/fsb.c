@@ -1021,10 +1021,27 @@ static int fsb_encode(void *h, uint64_t at, void *buf, size_t n, char *err, size
     return VG_OK;
 }
 
+/* record_kept (vgplugin.h): defined at the end of this file */
+static uint64_t fsb_record_kept(const vg_reader *record);
+
 const vg_plugin vg_plugin_fsb = {
     VG_PLUGIN_ABI, "FSB", 1,
     "FMOD sound banks: FSB3, FSB4, FSB5 (one, or several back to back as in Unity's .resource) and FMOD Studio .bank files "
     "(RIFF FEV) holding FSB5; every sample's data a member, kept as it is",
     fsb_recognise, fsb_list, fsb_decode, fsb_encoded_size, fsb_encoder_open, fsb_encode, fsb_encoder_close,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = fsb_record_kept
 };
+
+/* ---- record_kept (vgplugin.h): the record is the skeleton (RIFF chunks around the bank, sample headers) and an index:
+ * layout only, 0 once it reads ---- */
+static uint64_t fsb_record_kept(const vg_reader *record)
+{
+    char err[160];
+    unsigned char t[TRAILER];
+    layout L;
+    if (record->size < TRAILER || rd(record, record->size - TRAILER, t, TRAILER) != VG_OK) return UINT64_MAX;
+    int rc = load_layout(record, rd64(t + 16), &L, err, sizeof err);
+    free_layout(&L);
+    return rc == VG_OK ? 0 : UINT64_MAX;
+}

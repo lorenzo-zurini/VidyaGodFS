@@ -253,11 +253,16 @@ static void yay0_encoder_close(void *encoder)
     free(e);
 }
 
+/* record_kept (vgplugin.h): defined at the end of this file */
+static uint64_t yay0_record_kept(const vg_reader *record);
+static uint64_t yay02_record_kept(const vg_reader *record);
+
 const vg_plugin vg_plugin_yay0 = {
     VG_PLUGIN_ABI, "YAY0", 1,
     "Nintendo Yay0 (GameCube IPL fonts, N64 and GameCube data): the decoded file, the mask and link tables kept as they are",
     yay0_recognise, yay0_list, yay0_decode, yay0_encoded_size, yay0_encoder_open, yay0_encode, yay0_encoder_close,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = yay0_record_kept
 };
 
 /* ---- version 2: Nintendo's encoder ------------------------------------------------------------------------------ */
@@ -397,5 +402,33 @@ const vg_plugin vg_plugin_yay02 = {
     "Nintendo Yay0: the decoded file; a stream Nintendo's encoder made (the GameCube fonts') kept as nothing, any other as "
     "version 1 keeps it",
     yay0_recognise, yay0_list, yay02_decode, yay02_encoded_size, yay02_encoder_open, yay0_encode, yay0_encoder_close,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = yay02_record_kept
 };
+
+/* ---- record_kept (vgplugin.h). A YAY0/1 record keeps the stream's mask and link tables and the long matches' length
+ * bytes (its parse: kept); the head and the bytes after the byte table are layout. A YAY0/2 record of kind 1 (Nintendo's
+ * encoder makes the file: the head alone) is exact; of kind 0, YAY0/1's count. ---- */
+static uint64_t yay0_kept1(const vg_reader *record)
+{
+    unsigned char t[TRAILER], hb[16];
+    if (record->size < 16 + TRAILER || rdall(record, record->size - TRAILER, t, TRAILER) != VG_OK || memcmp(t, MAGIC, 8) != 0 ||
+        rdall(record, 0, hb, 16) != VG_OK) return UINT64_MAX;
+    const uint64_t n = rd64(t + 8), nl = rd64(t + 16);
+    head h = { be32(hb + 4), be32(hb + 8), be32(hb + 12) };
+    if (memcmp(hb, "Yay0", 4) != 0 || n > YAY0_MAX || h.dn > YAY0_MAX || h.link < 16 || h.link > h.bytes || h.bytes > n ||
+        nl > record->size || record->size - TRAILER < (uint64_t)h.bytes + nl) return UINT64_MAX;
+    return (h.bytes - 16) + nl;
+}
+static uint64_t yay0_record_kept(const vg_reader *record) { return yay0_kept1(record); }
+static uint64_t yay02_record_kept(const vg_reader *record)
+{
+    unsigned char t[24];
+    if (record->size < 24 || rdall(record, record->size - 24, t, 24) != VG_OK || memcmp(t, MAGIC2, 8) != 0) return UINT64_MAX;
+    const uint64_t kind = rd64(t + 16);
+    if (kind == 1) return record->size == 16 + 24 ? 0 : UINT64_MAX;
+    if (kind != 0) return UINT64_MAX;
+    prefix p = { record };
+    vg_reader v1 = { &p, record->size - 24, prefix_read };
+    return yay0_kept1(&v1);
+}

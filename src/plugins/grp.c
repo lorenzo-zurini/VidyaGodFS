@@ -88,5 +88,6 @@ const vg_plugin vg_plugin_grp = {
     NULL,
     NULL,
     NULL,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = NULL   /* listed only: no record */
 };

@@ -142,5 +142,6 @@ const vg_plugin vg_plugin_jadesnd = {
     VG_PLUGIN_ABI, "JADESND", 1,
     "Jade engine sound bank (Beyond Good & Evil .bin: keys, WAVE headers, then the samples): each sound as a WAV file, listed",
     js_recognise, js_list, NULL, NULL, NULL, NULL, NULL,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = NULL   /* listed only: no record */
 };

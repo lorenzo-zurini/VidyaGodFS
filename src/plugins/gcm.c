@@ -229,6 +229,7 @@ const vg_plugin vg_plugin_wiipart = {
     "A Wii partition's decrypted data (RVZ's partition NN.bin): its system files and FST file system (listed, not coded)",
     wiipart_recognise, wiipart_list, NULL, NULL, NULL, NULL, NULL,
     0, NULL, NULL, NULL, NULL,
+    .record_kept = NULL   /* listed only: no record */
 };
 
 const vg_plugin vg_plugin_gcm = {
@@ -236,6 +237,7 @@ const vg_plugin vg_plugin_gcm = {
     "Nintendo GameCube disc image: its system files and FST file system (listed, not coded)",
     gcm_recognise, gcm_list, NULL, NULL, NULL, NULL, NULL,
     0, NULL, NULL, NULL, NULL,
+    .record_kept = NULL   /* listed only: no record */
 };
 
 /* ---- GCM 2: the image coded, its padding made again ------------------------------------------------------------------
@@ -582,4 +584,5 @@ const vg_plugin vg_plugin_gcm2 = {
     "Nintendo GameCube disc image, coded: its system files and FST files back to back, the padding between them made again from the disc's ID",
     gcm_recognise, gcm2_list, gcm2_decode, gcm2_encoded_size, gcm2_encoder_open, g2_encode, gcm2_encoder_close,
     0, NULL, NULL, NULL, NULL,
+    .record_kept = NULL   /* not counted: the builder keeps its own rule */
 };

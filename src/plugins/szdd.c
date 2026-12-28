@@ -219,7 +219,8 @@ const vg_plugin vg_plugin_isboot = {
     VG_PLUGIN_ABI, "ISBOOT", 1,
     "InstallShield setup.boot: name, real name, version and size, then an SZDD file, per entry (listed)",
     isboot_recognise, isboot_list, NULL, NULL, NULL, NULL, NULL,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = NULL   /* listed only: no record */
 };
 
 /* ---- record_kept (vgplugin.h): K_LZ keeps mslz's fixes (corrections); SR_KEEP keeps its bytes ---- */

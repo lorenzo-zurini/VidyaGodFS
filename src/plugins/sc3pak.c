@@ -153,5 +153,6 @@ const vg_plugin vg_plugin_sc3pak = {
     VG_PLUGIN_ABI, "SC3PAK", 1,
     "SimCity 3000's settings pack (SYS.PAK: a directory of names and offsets, each .ini kept as its counted lines)",
     sc_recognise, sc_list, NULL, NULL, NULL, NULL, NULL,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = NULL   /* listed only: no record */
 };

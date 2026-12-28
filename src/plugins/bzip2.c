@@ -1036,7 +1036,8 @@ const vg_plugin vg_plugin_bzip2 = {
     "bzip2 file, one stream or several: their decoded bytes as one file; made again block by block by bzip2 1.0.8, "
     "else kept as they are",
     bz_recognise, bz_list, bz_decode, bz_encoded_size, bz_encoder_open, bz_encode, bz_encoder_close,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = NULL   /* not counted: the builder keeps its own rule */
 };
 
 const vg_plugin vg_plugin_bzip22 = {
@@ -1044,5 +1045,6 @@ const vg_plugin vg_plugin_bzip22 = {
     "bzip2 file, one stream or several: their decoded bytes as one file; made again block by block by bzip2 1.0.8, "
     "else through the bzip2 model (any encoder's blocks: 7-Zip's, lbzip2's), else kept as they are",
     bz_recognise, bz_list, bz2_decode, bz2_encoded_size, bz2_encoder_open, bz_encode, bz_encoder_close,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = NULL   /* not counted: the builder keeps its own rule */
 };

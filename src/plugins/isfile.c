@@ -218,5 +218,6 @@ const vg_plugin vg_plugin_isfile = {
     "InstallShield 3 setup launcher carrying the setup's files as \"FILE\" resources (Acrobat 3.0J's AR32J30A.EXE: "
     "ARCHIVE.Z, SETUP.EXE, _INST32I.EX_, ...); listed: the files and stub.exe",
     isfile_recognise, isfile_list, NULL, NULL, NULL, NULL, NULL,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = NULL   /* listed only: no record */
 };

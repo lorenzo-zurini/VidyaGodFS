@@ -740,10 +740,32 @@ static int gzip_encode(void *h, uint64_t at, void *buf, size_t n, char *err, siz
 
 static void gzip_encoder_close(void *h) { genc_free(h); }
 
+/* record_kept (vgplugin.h): defined at the end of this file */
+static uint64_t gzip_record_kept(const vg_reader *record);
+
 const vg_plugin vg_plugin_gzip = {
     VG_PLUGIN_ABI, "GZIP", 1,
     "gzip file (RFC 1952), one member or several, finished or left open by a flush: their decoded bytes as one file; "
     "deflate made again by zlib where it can be (the zlib family), else kept as its tokens",
     gzip_recognise, gzip_list, gzip_decode, gzip_encoded_size, gzip_encoder_open, gzip_encode, gzip_encoder_close,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = gzip_record_kept
 };
+
+/* ---- record_kept (vgplugin.h): each member's unit by vgu_record_kept (a family unit 0; a token, model or 7-Zip unit
+ * kept); headers, raw trailers, the tail and the index are layout ---- */
+static uint64_t gzip_record_kept(const vg_reader *record)
+{
+    char err[160];
+    unsigned char t[TRAILER];
+    gindex x;
+    if (record->size < TRAILER || rd(record, record->size - TRAILER, t, TRAILER) != VG_OK) return UINT64_MAX;
+    if (load_index(record, rd64(t + 16), &x, err, sizeof err) != VG_OK) { free_index(&x); return UINT64_MAX; }
+    uint64_t kept = 0;
+    for (uint64_t k = 0; k < x.n && kept != UINT64_MAX; ++k) {
+        uint64_t u = vgu_record_kept(record, x.m[k].unit_at, x.m[k].unit_n);
+        kept = u == UINT64_MAX ? UINT64_MAX : kept + u;
+    }
+    free_index(&x);
+    return kept;
+}

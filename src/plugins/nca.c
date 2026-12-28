@@ -748,10 +748,32 @@ static int nca_recognise(const vg_reader *c)
     return read_plan(c, &p, NULL, 0) == VG_OK;
 }
 
+/* record_kept (vgplugin.h): defined at the end of this file */
+static uint64_t nca_record_kept(const vg_reader *record);
+
 const vg_plugin vg_plugin_nca = {
     VG_PLUGIN_ABI, "NCA", 1,
     "Nintendo Switch NCA in plaintext (hactool --plaintext, sections' encryption none): its sections' PFS0 and RomFS "
     "images as members, every hash level, master hash and FS header hash made again; any other section kept whole",
     nca_recognise, nca_list, nca_decode, nca_encoded_size, nca_encoder_open, nca_encode, nca_encoder_close,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = nca_record_kept
 };
+
+/* ---- record_kept (vgplugin.h): the NCA's spans and its literal header fields, signatures and padding are layout; hashes
+ * made again are nothing; a HASH that did not come out as the NCA holds it is kept as a literal span of 32 bytes (a
+ * damaged NCA's fallback, counted in the header): those 32 bytes each are kept. The record is read by the encoder's own
+ * load, its content's size taken from the header. ---- */
+static uint64_t nca_record_kept(const vg_reader *record)
+{
+    char err[160];
+    rhead h;
+    if (read_rhead(record, &h, err, sizeof err) != VG_OK) return UINT64_MAX;
+    vg_reader none = { NULL, h.content_n, NULL };   /* never read */
+    nenc *e = malloc(sizeof *e);
+    if (!e) return UINT64_MAX;
+    int rc = enc_load(e, &none, record, err, sizeof err);
+    if (rc == VG_OK) enc_free(e);
+    free(e);
+    return rc == VG_OK ? (uint64_t)h.fallbacks * 32 : UINT64_MAX;
+}

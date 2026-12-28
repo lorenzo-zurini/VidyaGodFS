@@ -168,5 +168,6 @@ const vg_plugin vg_plugin_xcompck = {
     VG_PLUGIN_ABI, "XCOMPCK", 1,
     "X-COM sprite pack (.PCK; side 1: its .TAB index): every run-length coded sprite a member",
     xcompck_recognise, NULL, NULL, NULL, NULL, NULL, NULL,
-    1, xcompck_list, NULL, NULL, NULL
+    1, xcompck_list, NULL, NULL, NULL,
+    .record_kept = NULL   /* listed only: no record */
 };

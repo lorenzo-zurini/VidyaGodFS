@@ -178,7 +178,7 @@ static int list_with(walk_fn w, const char *who, const char *what, const vg_read
     static int sym##_list(const vg_reader *c, vg_member_fn fn, void *user, char *err, size_t errlen)                     \
     { return list_with(walk, who, what, c, fn, user, err, errlen); }                                                     \
     const vg_plugin vg_plugin_##sym = { VG_PLUGIN_ABI, NAME, 1, summary, sym##_recognise, sym##_list,                     \
-                                        NULL, NULL, NULL, NULL, NULL, 0, NULL, NULL, NULL, NULL };
+                                        NULL, NULL, NULL, NULL, NULL, 0, NULL, NULL, NULL, NULL, NULL };
 
 /* ---- NWNBMU ----------------------------------------------------------------------------------------------------------- */
 

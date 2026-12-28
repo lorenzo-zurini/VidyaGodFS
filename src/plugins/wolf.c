@@ -378,7 +378,8 @@ const vg_plugin vg_plugin_wolfvswap = {
     VG_PLUGIN_ABI, "WOLFVSWAP", 1,
     "Wolfenstein 3D engine VSWAP page file (.WL6, .SOD): walls, sprites and digitised sounds",
     vswap_recognise, vswap_list, NULL, NULL, NULL, NULL, NULL,
-    0, NULL, NULL, NULL, NULL
+    0, NULL, NULL, NULL, NULL,
+    .record_kept = NULL   /* listed only: no record */
 };
 
 /* ---- WOLFAUD ------------------------------------------------------------------------------------------------------- */
@@ -419,7 +420,8 @@ const vg_plugin vg_plugin_wolfaud = {
     VG_PLUGIN_ABI, "WOLFAUD", 1,
     "Wolfenstein 3D engine AUDIOT (.WL6, .SOD): sound and music chunks; side input AUDIOHED",
     aud_recognise, NULL, NULL, NULL, NULL, NULL, NULL,
-    1, aud_list, NULL, NULL, NULL
+    1, aud_list, NULL, NULL, NULL,
+    .record_kept = NULL   /* listed only: no record */
 };
 
 /* ---- record_kept (vgplugin.h): a chunk's parameters (a size flag and the codes' last partial byte as it was) are exact;

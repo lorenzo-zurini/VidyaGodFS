@@ -586,7 +586,7 @@ static int pikbun_walk(const vg_reader *c, ents *l)
     static int sym##_list(const vg_reader *c, vg_member_fn fn, void *user, char *err, size_t errlen)                     \
     { return list_with(walk, who, what, c, fn, user, err, errlen); }                                                     \
     const vg_plugin vg_plugin_##sym = { VG_PLUGIN_ABI, NAME, VER, summary, sym##_recognise, sym##_list,                   \
-                                        NULL, NULL, NULL, NULL, NULL, 0, NULL, NULL, NULL, NULL };
+                                        NULL, NULL, NULL, NULL, NULL, 0, NULL, NULL, NULL, NULL, NULL };
 
 LISTED(dpig, "DPIG", 1, "dpig", "a Descent .PIG (\"PPIG\" 2, or Descent's tables offset) whose bitmaps and sounds tile it", dpig_walk,
        "Descent and Descent II bitmap and sound files (.PIG): every bitmap and sound by its name, listed")
@@ -614,7 +614,9 @@ static int cocxbd2_list(const vg_reader *c, vg_member_fn fn, void *user, char *e
 const vg_plugin vg_plugin_cocxbd2 = { VG_PLUGIN_ABI, "COCXBD", 2,
                                       "Call of Cthulhu: Dark Corners of the Earth level resources (.pc.xbd: its DDS textures; Xbox .xbd: "
                                       "the XPR0 file in its RESL chunk); the level data stays",
-                                      cocxbd2_recognise, cocxbd2_list, NULL, NULL, NULL, NULL, NULL, 0, NULL, NULL, NULL, NULL };
+                                      cocxbd2_recognise, cocxbd2_list, NULL, NULL, NULL, NULL, NULL, 0, NULL, NULL, NULL, NULL,
+    .record_kept = NULL   /* listed only: no record */
+};
 
 static int eashpi_list(const vg_reader *c, vg_member_fn fn, void *user, char *err, size_t errlen)
 {
@@ -632,7 +634,9 @@ static int eashpi_list(const vg_reader *c, vg_member_fn fn, void *user, char *er
 static int eashpi_recognise(const vg_reader *c) { return recognise_with(shpi_walk, c); }
 const vg_plugin vg_plugin_eashpi = { VG_PLUGIN_ABI, "EASHPI", 1,
                                      "Electronic Arts \"SHPI\" image file (.fsh): every image, with its chained blocks, by its name, listed",
-                                     eashpi_recognise, eashpi_list, NULL, NULL, NULL, NULL, NULL, 0, NULL, NULL, NULL, NULL };
+                                     eashpi_recognise, eashpi_list, NULL, NULL, NULL, NULL, NULL, 0, NULL, NULL, NULL, NULL,
+    .record_kept = NULL   /* listed only: no record */
+};
 
 const vg_plugin vg_plugin_cribks = {
     VG_PLUGIN_ABI,
@@ -642,5 +646,6 @@ const vg_plugin vg_plugin_cribks = {
     "entry, listed",
     cribks_recognise,
     NULL, NULL, NULL, NULL, NULL, NULL,
-    1, cribks_list, NULL, NULL, NULL
+    1, cribks_list, NULL, NULL, NULL,
+    .record_kept = NULL   /* listed only: no record */
 };

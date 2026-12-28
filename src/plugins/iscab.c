@@ -1748,7 +1748,8 @@ const vg_plugin vg_plugin_iscab = {
     VG_PLUGIN_ABI, "ISCAB", 1,
     "InstallShield data volume(s) (versions 5 and 6+; side 1: data1.hdr): zlib chunks made again by zlib where they can be, else kept as tokens; obfuscated files deobfuscated",
     iscab_recognise, NULL, NULL, NULL, NULL, iscab_encode, iscab_encoder_close,
-    1, iscab_list, iscab_decode_sides, iscab_encoded_size_sides, iscab_encoder_open_sides
+    1, iscab_list, iscab_decode_sides, iscab_encoded_size_sides, iscab_encoder_open_sides,
+    .record_kept = NULL   /* not counted: the builder keeps its own rule */
 };
 
 /* ---- version 2: a volume with its own header ------------------------------------------------------------------------ */
@@ -1832,7 +1833,8 @@ const vg_plugin vg_plugin_iscab2 = {
     VG_PLUGIN_ABI, "ISCAB", 2,
     "InstallShield 5 data volume carrying its own header (single-disc data1.cab/_sys1.cab/_user1.cab, no data1.hdr): as version 1, the header read from the volume itself",
     iscab2_recognise, iscab2_list, iscab2_decode, iscab2_encoded_size, iscab2_encoder_open, iscab2_encode, iscab2_encoder_close,
-    0, NULL, NULL, NULL, NULL   /* no side inputs: the volume holds its header */
+    0, NULL, NULL, NULL, NULL   /* no side inputs: the volume holds its header */,
+    .record_kept = NULL   /* not counted: the builder keeps its own rule */
 };
 
 /* ---- version 3: version 1 with old compression, and files flagged obfuscated whose data is not ----------------------- */
@@ -1847,5 +1849,6 @@ const vg_plugin vg_plugin_iscab3 = {
     VG_PLUGIN_ABI, "ISCAB", 3,
     "InstallShield data volume(s) with data1.hdr (side 1): as version 1, also InstallShield 5's old compression and files flagged obfuscated whose data is plain (record VGISCAB3)",
     iscab_recognise, NULL, NULL, NULL, NULL, iscab_encode, iscab_encoder_close,
-    1, iscab_list, iscab3_decode_sides, iscab_encoded_size_sides, iscab_encoder_open_sides
+    1, iscab_list, iscab3_decode_sides, iscab_encoded_size_sides, iscab_encoder_open_sides,
+    .record_kept = NULL   /* not counted: the builder keeps its own rule */
 };

@@ -420,4 +420,5 @@ const vg_plugin vg_plugin_wbfs = {
     "Wii Backup File System file (one disc): the disc image, its scrubbed blocks zero (partitions stay encrypted)",
     wbfs_recognise, wbfs_list, wbfs_decode, wbfs_encoded_size, wbfs_encoder_open, wbfs_encode, wbfs_encoder_close,
     0, NULL, NULL, NULL, NULL,
+    .record_kept = NULL   /* not counted: the builder keeps its own rule */
 };

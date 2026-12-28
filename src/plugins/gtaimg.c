@@ -123,12 +123,14 @@ const vg_plugin vg_plugin_gtaimg2 = {
     VG_PLUGIN_ABI, "GTAIMG2", 1,
     "GTA San Andreas .img archives (VER2: the directory inside), SA-MP's SAMP.img and script.img among them: every file a range of the .img",
     v2_recognise, v2_list, NULL, NULL, NULL, NULL, NULL,
-    0, NULL, NULL, NULL, NULL
+    0, NULL, NULL, NULL, NULL,
+    .record_kept = NULL   /* listed only: no record */
 };
 
 const vg_plugin vg_plugin_gtaimg1 = {
     VG_PLUGIN_ABI, "GTAIMG1", 1,
     "GTA III and Vice City .img archives (side 1: the .dir of the same name beside it): every file a range of the .img",
     v1_recognise, NULL, NULL, NULL, NULL, NULL, NULL,
-    1, v1_list, NULL, NULL, NULL
+    1, v1_list, NULL, NULL, NULL,
+    .record_kept = NULL   /* listed only: no record */
 };

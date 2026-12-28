@@ -319,7 +319,8 @@ const vg_plugin vg_plugin_eaabk = {
     NULL,
     NULL,
     NULL,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = NULL   /* listed only: no record */
 };
 
 static int eaabk2_recognise(const vg_reader *c)
@@ -367,7 +368,8 @@ const vg_plugin vg_plugin_eaabk2 = {
     NULL,
     NULL,
     NULL,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = NULL   /* listed only: no record */
 };
 
 /* ---- version 3: also a bare BNKl bank of version 4 (Need for Speed: Porsche Unleashed) ----
@@ -445,5 +447,6 @@ const vg_plugin vg_plugin_eaabk3 = {
     NULL,
     NULL,
     NULL,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = NULL   /* listed only: no record */
 };

@@ -211,5 +211,6 @@ const vg_plugin vg_plugin_sh1arc = {
     VG_PLUGIN_ABI, "SH1ARC", 1,
     "Silent Hill (PlayStation) SILENT and HILL blobs (side 1: the disc's boot executable, SLUS_007.07, whose file table names them): every file a range of sectors",
     sh_recognise, NULL, NULL, NULL, NULL, NULL, NULL,
-    1, sh_list_sides, NULL, NULL, NULL
+    1, sh_list_sides, NULL, NULL, NULL,
+    .record_kept = NULL   /* listed only: no record */
 };

@@ -176,7 +176,8 @@ const vg_plugin vg_plugin_cmbig = {
     NULL,
     NULL,
     NULL,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = NULL   /* listed only: no record */
 };
 
 /* ---- record_kept (vgplugin.h): segs.h's count (vgsc_record_kept) ---- */
