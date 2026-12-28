@@ -995,27 +995,35 @@ static void case_v3(void)
      * again from its content by that path. Modes as rel_frame's. Level 3 of each release (the command line's default),
      * the census's paths (1.5.7 level 7 ZSTD_compress2 without the size: OpenRCT2; 1.5.7 level 3 in one call: Blender;
      * 1.5.2 and 1.4.8 level 19 streamed with a checksum, 1.5.5 level 19 by ZSTD_compress2: systemd's test files) and one
-     * level of each strategy family. */
-    static const struct { unsigned release; int level; char mode; int ck; char gen; size_t n; uint64_t seed; size_t frame; uint32_t crc; unsigned fhd; } K[] = {
-        { 10507, 3, 'C', 0, 'r', 400000, 11, 98862, 0xddd69e5eu, 0xa0 },
-        { 10507, 7, 'N', 0, 't', 600000, 12, 431569, 0xb6fb4561u, 0x00 },
-        { 10507, 1, 'S', 1, 'r', 300000, 13, 76379, 0x505376dcu, 0xa4 },
-        { 10507, 12, 'O', 0, 't', 200000, 14, 144087, 0x5eb2c738u, 0xa0 },
-        { 10507, 16, 'S', 1, 'r', 300000, 15, 71607, 0x44430687u, 0xa4 },
-        { 10505, 3, 'E', 1, 'r', 262144, 21, 66616, 0xb8eec2c2u, 0xa4 },
-        { 10505, 19, 'C', 1, 'r', 700000, 22, 162519, 0x555651dcu, 0xa4 },
-        { 10505, 5, 'O', 0, 't', 250000, 23, 180652, 0x2aaa7dc7u, 0xa0 },
-        { 10505, 9, 'U', 0, 't', 300000, 24, 215597, 0x62adfe3au, 0x00 },
-        { 10505, 2, 'S', 1, 'r', 100000, 25, 26829, 0xa31b4061u, 0xa4 },
-        { 10502, 19, 'E', 1, 't', 524288, 31, 343996, 0x6ced7330u, 0xa4 },
-        { 10502, 3, 'S', 1, 'r', 300000, 32, 74809, 0x18c3a74eu, 0xa4 },
-        { 10502, 13, 'C', 1, 't', 400000, 33, 288981, 0x0f9fec29u, 0xa4 },
-        { 10502, 1, 'O', 0, 'r', 150000, 34, 38276, 0xe0d3dad5u, 0xa0 },
-        { 10408, 19, 'S', 1, 'r', 200000, 41, 47717, 0x7a3b3c85u, 0xa4 },
-        { 10408, 3, 'S', 1, 't', 300000, 42, 216320, 0x0e7256acu, 0xa4 },
-        { 10408, 6, 'O', 0, 'r', 250000, 43, 61114, 0x37caba84u, 0xa0 },
-        { 10408, 17, 'C', 1, 't', 300000, 44, 209386, 0xe03078d7u, 0xa4 },
-        { 10408, 4, 'E', 1, 'r', 393216, 45, 98532, 0x344d99bbu, 0xa4 },
+     * level of each strategy family. ONLY: no other release of the four makes these bytes (checked with the four real
+     * libraries), so ZSTD 3 must name this release; the others may be made by an earlier candidate's release. The last
+     * two are made by the command line's way of ending alone (a content of whole blocks over a window it outgrows:
+     * ZSTD_compress2 and the end after the last piece both make other bytes). */
+    static const struct { unsigned release; int level; char mode; int ck; char gen; size_t n; uint64_t seed; size_t frame; uint32_t crc; unsigned fhd; int only; } K[] = {
+        { 10507, 3, 'C', 0, 'r', 400000, 11, 98862, 0xddd69e5eu, 0xa0, 1 },
+        { 10507, 7, 'N', 0, 't', 600000, 12, 431569, 0xb6fb4561u, 0x00, 0 },
+        { 10507, 1, 'S', 1, 'r', 300000, 13, 76379, 0x505376dcu, 0xa4, 0 },
+        { 10507, 12, 'O', 0, 't', 200000, 14, 144087, 0x5eb2c738u, 0xa0, 0 },
+        { 10507, 16, 'S', 1, 'r', 300000, 15, 71607, 0x44430687u, 0xa4, 1 },
+        { 10505, 3, 'E', 1, 'r', 262144, 21, 66616, 0xb8eec2c2u, 0xa4, 0 },
+        { 10505, 19, 'C', 1, 'r', 700000, 22, 162519, 0x555651dcu, 0xa4, 1 },
+        { 10505, 5, 'O', 0, 't', 250000, 23, 180652, 0x2aaa7dc7u, 0xa0, 0 },
+        { 10505, 9, 'U', 0, 't', 300000, 24, 215597, 0x62adfe3au, 0x00, 0 },
+        { 10505, 2, 'S', 1, 'r', 100000, 25, 26829, 0xa31b4061u, 0xa4, 0 },
+        { 10505, 16, 'S', 1, 'r', 300000, 15, 71606, 0x3bcddc5eu, 0xa4, 1 },
+        { 10502, 19, 'E', 1, 't', 524288, 31, 343996, 0x6ced7330u, 0xa4, 1 },
+        { 10502, 3, 'S', 1, 'r', 300000, 32, 74809, 0x18c3a74eu, 0xa4, 0 },
+        { 10502, 13, 'C', 1, 't', 400000, 33, 288981, 0x0f9fec29u, 0xa4, 0 },
+        { 10502, 1, 'O', 0, 'r', 150000, 34, 38276, 0xe0d3dad5u, 0xa0, 0 },
+        { 10502, 16, 'S', 1, 'r', 300000, 15, 71427, 0x1da34228u, 0xa4, 1 },
+        { 10502, 7, 'N', 0, 't', 600000, 12, 431559, 0x7c45e801u, 0x00, 1 },
+        { 10408, 19, 'S', 1, 'r', 200000, 41, 47717, 0x7a3b3c85u, 0xa4, 1 },
+        { 10408, 3, 'S', 1, 't', 300000, 42, 216320, 0x0e7256acu, 0xa4, 1 },
+        { 10408, 6, 'O', 0, 'r', 250000, 43, 61114, 0x37caba84u, 0xa0, 1 },
+        { 10408, 17, 'C', 1, 't', 300000, 44, 209386, 0xe03078d7u, 0xa4, 1 },
+        { 10408, 4, 'E', 1, 'r', 393216, 45, 98532, 0x344d99bbu, 0xa4, 1 },
+        { 10505, 6, 'E', 1, 'r', 3145728, 27, 765732, 0x12e5e1b9u, 0x84, 0 },
+        { 10502, 6, 'E', 1, 'r', 3145728, 27, 765668, 0xcd71844cu, 0x84, 1 },
     };
     ptest_buf all = { 0 }, want = { 0 };
     size_t nk = sizeof K / sizeof K[0];
@@ -1036,7 +1044,7 @@ static void case_v3(void)
             ulist u;
             unsigned f = (K[k].ck ? 2u : 0u) | (K[k].mode != 'U' && K[k].mode != 'N' ? 8u : 0u);
             int path = units_of(&r, &u) == 0 && u.layout == 3 && u.n == 1 && u.kind[0] == 1 && trel_of(u.ver[0]) &&
-                       u.lv[0] == (unsigned)(2 * K[k].level) && (u.flags[0] & (2u | 8u | 16u)) == f;
+                       u.lv[0] == (unsigned)(2 * K[k].level) && (u.flags[0] & (2u | 8u | 16u)) == f && (!K[k].only || u.ver[0] == K[k].release);
             /* the path it names makes these bytes: our encoder of that release by that path */
             if (path) {
                 ptest_buf b2 = { 0 };
@@ -1058,20 +1066,34 @@ static void case_v3(void)
             free(c.p); free(r.p);
         }
         b_put(&all, b.p, b.n);
-        if (k == 4) { static const unsigned char skip[12] = { 0x5A, 0x2A, 0x4D, 0x18, 4, 0, 0, 0, 'V', 'G', 'F', 'S' }; b_put(&all, skip, sizeof skip); }
         b_put(&want, d, K[k].n);
         free(b.p);
         free(d);
     }
-    /* all of them as one file, a skippable frame among them: every frame made, the record the index alone */
+    /* all of them as one file: every frame made, the record the index alone; damaged records refused or harmless. Then
+     * with a skippable frame among them (its bytes layout, in the record). */
     {
         ptest_buf c, r;
-        CHECK(z_round_trip(P3, "nineteen releases' frames", all.p, all.n, NULL, 0, &c, &r, 40));
+        int whole = z_round_trip(P3, "the known answers' frames", all.p, all.n, NULL, 0, &c, &r, 40);
+        CHECK(whole);
+        if (!whole) { free(all.p); free(want.p); return; }
         CHECK(content_is(&c, want.p, want.n));
         ulist u;
         CHECK(units_of(&r, &u) == 0 && u.layout == 3 && u.n == nk);
         CHECK(r.n < 60 + 20 * nk);
         hostile_record(P3, &c, &r, all.p, all.n, NULL, 0, 60);
+        {
+            static const unsigned char skip[12] = { 0x5A, 0x2A, 0x4D, 0x18, 4, 0, 0, 0, 'V', 'G', 'F', 'S' };
+            ptest_buf ws = { 0 }, c2, r2;
+            size_t half = 0;
+            for (size_t k = 0; k < 5; ++k) half += K[k].frame;
+            b_put(&ws, all.p, half);
+            b_put(&ws, skip, sizeof skip);
+            b_put(&ws, all.p + half, all.n - half);
+            CHECK(z_round_trip(P3, "with a skippable frame", ws.p, ws.n, NULL, 0, &c2, &r2, 20) && content_is(&c2, want.p, want.n));
+            CHECK(r2.n == r.n + sizeof skip + 1 || r2.n == r.n + sizeof skip);   /* (its bytes, and the gap's varint) */
+            free(ws.p); free(c2.p); free(r2.p);
+        }
         /* the layouts kept apart: ZSTD 2 and ZSTD 1 cannot close a layout-3 record; ZSTD 3 cannot close theirs */
         ptest_mem cm, rm, dm;
         vg_reader rs[3];
