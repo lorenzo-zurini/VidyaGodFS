@@ -28,6 +28,8 @@
 #include "treelayer.h"
 #include "descbuilders.h"
 #include "pluginsource.h"
+#include "dgofl.h"
+#include "dizip.h"
 #include "d7zx.h"
 #include "vgdeltaplugin.h"
 #include "vgseg.h"
@@ -12843,6 +12845,122 @@ TEST(arc_7zdeflate_gzip2_and_zip6_through_the_host) {
     CHECK(Z5 && Z5->decode(&Rd, &CW, &RW, E, sizeof E) == VG_ERR);
 }
 
+
+// ==========================================================================
+// arc-deflatezoo: GZIP 3 (GNU gzip's deflate: Info-ZIP's level 6), ZIP 8 (Paradox's Info-ZIP setting and Go's
+// compress/flate) and CAB 10 (Microsoft's MSZIP compressor) through the host: each made again bit for bit from a
+// record of parameters and sizes; the versions before refuse them.
+// ==========================================================================
+static std::vector<uint8_t> DzEncode(const std::string &T, int Which)
+{
+    struct Pl { const std::string *T; size_t At; static int Fn(void *C, uint8_t *B, size_t N) { Pl *P = (Pl *)C; if (N > P->T->size() - P->At) return -1; std::memcpy(B, P->T->data() + P->At, N); P->At += N; return 0; } };
+    Pl P{ &T, 0 };
+    std::vector<uint8_t> O;
+    const uint8_t *Q; size_t K;
+    if (Which == 2) {
+        dgofl *E = dgofl_new(6, T.size(), Pl::Fn, &P);
+        while (E && dgofl_more(E, &Q, &K) == 1) O.insert(O.end(), Q, Q + K);
+        dgofl_free(E);
+        return O;
+    }
+    dizip_params Ps = Which == 0 ? dizip_params{ 6, 15, 15, 0, 0, 0, 0 } : dizip_params{ 5, 14, 14, 1, 0, 0, 0 };
+    dizip *E = dizip_new(&Ps, T.size(), nullptr, Pl::Fn, &P);
+    while (E && dizip_more(E, &Q, &K) == 1) O.insert(O.end(), Q, Q + K);
+    dizip_free(E);
+    return O;
+}
+
+TEST(arc_deflatezoo_gzip3_zip8_cab10_through_the_host) {
+    std::mt19937 R(11);
+    std::string T;
+    static const char *const W[] = { "europa ", "dlc ", "gzip ", "fear ", "server ", "cabinet ", "directx ", "go\n" };
+    while (T.size() < 200000) T += W[R() % 8];
+    const uint32_t Crc = uint32_t(crc32(0, (const Bytef *)T.data(), uInt(T.size())));
+    // GZIP 3: gzip -6's stream
+    std::vector<uint8_t> G = { 0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 3 };
+    const std::vector<uint8_t> S6 = DzEncode(T, 0);
+    G.insert(G.end(), S6.begin(), S6.end());
+    for (int I = 0; I < 4; ++I) G.push_back(uint8_t(Crc >> (8 * I)));
+    for (int I = 0; I < 4; ++I) G.push_back(uint8_t(T.size() >> (8 * I)));
+    NxCoded X = NxRound("GZIP", 3, G);
+    CHECK(X.Ok && X.C.size() == T.size() && std::memcmp(X.C.data(), T.data(), T.size()) == 0);
+    CHECK(X.R.size() < 140);
+    // ZIP 8: Paradox's Info-ZIP member and a Go member
+    const std::string A = T.substr(0, 120000), B = T.substr(120000, 70000);
+    auto L16 = [](std::vector<uint8_t> &V, unsigned Y) { V.push_back(uint8_t(Y)); V.push_back(uint8_t(Y >> 8)); };
+    auto L32 = [](std::vector<uint8_t> &V, uint32_t Y) { for (int I = 0; I < 4; ++I) V.push_back(uint8_t(Y >> (8 * I))); };
+    struct Ent { std::string Name; uint32_t Crc; std::vector<uint8_t> Data; size_t USize; };
+    const std::vector<Ent> Es = { { "dlc/a.txt", uint32_t(crc32(0, (const Bytef *)A.data(), uInt(A.size()))), DzEncode(A, 1), A.size() },
+                                  { "dlc/b.txt", uint32_t(crc32(0, (const Bytef *)B.data(), uInt(B.size()))), DzEncode(B, 2), B.size() } };
+    std::vector<uint8_t> Z, Cd;
+    for (const Ent &E : Es) {
+        const uint32_t At = uint32_t(Z.size());
+        L32(Z, 0x04034b50); L16(Z, 20); L16(Z, 0); L16(Z, 8); L16(Z, 0); L16(Z, 0); L32(Z, E.Crc);
+        L32(Z, uint32_t(E.Data.size())); L32(Z, uint32_t(E.USize)); L16(Z, unsigned(E.Name.size())); L16(Z, 0);
+        Z.insert(Z.end(), E.Name.begin(), E.Name.end()); Z.insert(Z.end(), E.Data.begin(), E.Data.end());
+        L32(Cd, 0x02014b50); L16(Cd, 20); L16(Cd, 20); L16(Cd, 0); L16(Cd, 8); L16(Cd, 0); L16(Cd, 0);
+        L32(Cd, E.Crc); L32(Cd, uint32_t(E.Data.size())); L32(Cd, uint32_t(E.USize)); L16(Cd, unsigned(E.Name.size()));
+        L16(Cd, 0); L16(Cd, 0); L16(Cd, 0); L16(Cd, 0); L32(Cd, 0); L32(Cd, At);
+        Cd.insert(Cd.end(), E.Name.begin(), E.Name.end());
+    }
+    const uint32_t CdAt = uint32_t(Z.size());
+    Z.insert(Z.end(), Cd.begin(), Cd.end());
+    L32(Z, 0x06054b50); L16(Z, 0); L16(Z, 0); L16(Z, 2); L16(Z, 2); L32(Z, uint32_t(Cd.size())); L32(Z, CdAt); L16(Z, 0);
+    NxCoded Y = NxRound("ZIP", 8, Z);
+    CHECK(Y.Ok);
+    const plugins::Member *Ma = NxFind(Y.Ms, "dlc/a.txt"), *Mb = NxFind(Y.Ms, "dlc/b.txt");
+    CHECK(Ma && Ma->where == VG_IN_CONTENT && Ma->size == A.size() && std::memcmp(Y.C.data() + Ma->extents[0].at, A.data(), A.size()) == 0);
+    CHECK(Mb && Mb->where == VG_IN_CONTENT && Mb->size == B.size());
+    CHECK(Y.R.size() < 300);
+    const vg_plugin *Z7 = plugins::Find("ZIP", 7);
+    {
+        vg_reader Rd = PcReader(Z);
+        PcW Cw, Rw; vg_writer CW{ &Cw, PcW::Put }, RW{ &Rw, PcW::Put };
+        char E[256] = "";
+        CHECK(Z7 && Z7->decode(&Rd, &CW, &RW, E, sizeof E) == VG_ERR);
+    }
+    // CAB 10: one folder of three MSZIP blocks Microsoft's compressor made, each from the block before it
+    std::vector<uint8_t> Pay;
+    std::vector<std::pair<size_t, size_t>> Blk;   // (payload bytes, uncompressed bytes)
+    const size_t Un = 90000;
+    for (size_t S = 0; S < Un; S += 32768) {
+        const size_t E = std::min(Un, S + 32768), H = S ? 32768 : 0;
+        std::string Part = T.substr(S - H, H + (E - S));
+        struct Pl2 { const std::string *T; size_t At; static int Fn(void *C, uint8_t *B, size_t N) { Pl2 *P = (Pl2 *)C; if (N > P->T->size() - P->At) return -1; std::memcpy(B, P->T->data() + P->At, N); P->At += N; return 0; } };
+        Pl2 P{ &Part, 0 };
+        dizip_params Ms{ 9, 15, 15, 0, 0, 1, 0 };
+        dizip *D = dizip_new_hist(&Ms, H, E - S, nullptr, Pl2::Fn, &P);
+        std::vector<uint8_t> O = { 'C', 'K' };
+        const uint8_t *Q; size_t K;
+        while (D && dizip_more(D, &Q, &K) == 1) O.insert(O.end(), Q, Q + K);
+        dizip_free(D);
+        Blk.push_back({ O.size(), E - S });
+        Pay.insert(Pay.end(), O.begin(), O.end());
+    }
+    std::vector<uint8_t> C;
+    const std::string Nm = "dx.dll";
+    const uint32_t CoffFiles = 36 + 8, CoffData = CoffFiles + 16 + uint32_t(Nm.size()) + 1;
+    const uint32_t Total = CoffData + uint32_t(Blk.size() * 8 + Pay.size());
+    C.insert(C.end(), { 'M', 'S', 'C', 'F' }); L32(C, 0); L32(C, Total); L32(C, 0); L32(C, CoffFiles); L32(C, 0);
+    C.push_back(3); C.push_back(1); L16(C, 1); L16(C, 1); L16(C, 0); L16(C, 0); L16(C, 0);
+    L32(C, CoffData); L16(C, unsigned(Blk.size())); L16(C, 1);
+    L32(C, uint32_t(Un)); L32(C, 0); L16(C, 0); L16(C, 0x21); L16(C, 0x0020); L16(C, 0x20);
+    C.insert(C.end(), Nm.begin(), Nm.end()); C.push_back(0);
+    size_t Po = 0;
+    for (auto &Bk : Blk) { L32(C, 0); L16(C, unsigned(Bk.first)); L16(C, unsigned(Bk.second)); C.insert(C.end(), Pay.begin() + Po, Pay.begin() + Po + Bk.first); Po += Bk.first; }
+    NxCoded Cb = NxRound("CAB", 10, C);
+    CHECK(Cb.Ok);
+    const plugins::Member *Md = NxFind(Cb.Ms, "dx.dll");
+    CHECK(Md && Md->where == VG_IN_CONTENT && Md->size == Un && Md->extents[0].at + Un <= Cb.C.size() && std::memcmp(Cb.C.data() + Md->extents[0].at, T.data(), Un) == 0);
+    CHECK(Cb.R.size() < 200);
+    const vg_plugin *C9 = plugins::Find("CAB", 9);
+    {
+        vg_reader Rd = PcReader(C);
+        PcW Cw, Rw; vg_writer CW{ &Cw, PcW::Put }, RW{ &Rw, PcW::Put };
+        char E[256] = "";
+        CHECK(C9 && C9->decode(&Rd, &CW, &RW, E, sizeof E) == VG_ERR);
+    }
+}
 
 // ==========================================================================
 // Ultima Underworld's strings and X-COM's sprite packs through the host (src/plugins/uwstr.c, xcompck.c; their own
