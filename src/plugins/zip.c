@@ -61,11 +61,56 @@
  * with a key, its seed (CryEngine 2: the CRC-32; ZipCrypto: 0); after its checkpoints come, with a key, the cipher's
  * states every 64 KiB of the encrypted data after the header (zcrypt.h's bytes, the first at 64 KiB: the start is the
  * key's), so an encoder starts anywhere. Its trailer is version 2's with "VGZIPRC4"; only version 4 reads it.
+ *
+ * VERSION 5 (USER 2026-12-28: no fallbacks) decodes as version 4, except in three things.
+ *   - A DAMAGED deflate member, one whose stream does not inflate to the size its headers state, does not inflate at
+ *     all, or (when not encrypted) inflates to bytes whose CRC-32 is not the one its directory entry states (Crysis's
+ *     rescue and village terraintexture.pak hold both kinds: mark_damaged names them), is kept exactly as shipped: it is
+ *     listed as a member of its own named "<its path>.deflate", a file whose bytes are the member's compressed bytes as
+ *     they are in the archive (its compressed size, from its data's first byte), a range of the content (VG_IN_CONTENT).
+ *     NOT damaged: a deflated member with no compressed bytes whose entry states 0 bytes and CRC-32 0 (the empty file's;
+ *     Kingdom Come's pak writer makes them). That is exactly the empty file the archive says it holds: it is listed by
+ *     its own name as an empty file, it is no stream, and its zero compressed bytes are layout its headers state (in the
+ *     content). With any other stated size or CRC-32 it is damaged ("<path>.deflate", 0 bytes).
+ *     The content holds those bytes where the archive does, as it holds a stored member's, so they cost the record
+ *     nothing. The damage is found by inflating each stream once before anything is listed (list does it too, since a
+ *     damaged member's name and extent depend on it). One encrypted with a known key that is damaged is refused.
+ *   - Every other deflate stream must be made again EXACTLY, by the zlib family (deflate.h's vgu_decode_exact): the
+ *     setting of the system zlib, its known-answer check, the stream's sizes and a CRC-32 of every 256 KiB of it. A
+ *     stream no setting makes (7-Zip's, Go's compress/flate, Info-ZIP's own deflate past its zlib-like start, any other
+ *     encoder) refuses the archive. Version 4's other paths are gone: no 7-Zip emulation with corrections, no deflate
+ *     model, no token units, no RAW stream.
+ *   - A member encrypted (flag bit 0 or 6) with a key this plugin does not know refuses the archive (version 4 listed
+ *     it as "<path>.vgencrypted"). So does a member of a method this plugin does not read, not flagged encrypted (an
+ *     unknown method, or method 6 that no known CryEngine 2 key opens, such as PKZIP 1's implode): USER 2026-12-28,
+ *     "refuse, set up the plugin". The error names the member and its method, a plugin gap. Version 3's and 4's
+ *     "<path>.vgencrypted" listing is NOT inherited by version 5: no ZIP 5 listing has a ".vgencrypted" member.
+ *
+ * Version 5's RECORD, layout ZIP/5 (closed only by version 5; trailer "VGZIPRC5"):
+ *   units      each deflate stream that is not damaged, in archive order: its family unit (deflate.h kind 2: the zlib
+ *              setting, the known-answer CRC, the stream's content and compressed sizes, a CRC-32 of every 256 KiB of
+ *              the stream), then its tail (the bytes its compressed size holds after the stream's end: padding, almost
+ *              always none), then for an encrypted stream its cipher's header as it is (ZipCrypto's 12 bytes).
+ *   index      varints LEB128:
+ *                the keys: their number, then each one's kind, length and bytes (as version 4);
+ *                the streams: their number, then per stream the gap before it (from the previous stream's end, or the
+ *                archive's start), its compressed size, its inflated size, its tail's size, its unit's size in the
+ *                record (header and tail included), its key (0: none, else 1 + its place in the keys) and, with a key,
+ *                its seed, then with a key the cipher's states every 64 KiB of its data after the header (as version 4);
+ *                the damaged members: their number, then per damaged range (a range named by two members is one) the
+ *                gap before it (from the previous damaged range's end, or the archive's start) and its compressed size.
+ *                They hold no bytes: the content has them. They name what was kept as shipped, so a reader of the
+ *                record sees it, and the encoder checks that none of them overlaps a stream.
+ *   trailer    40 bytes: "VGZIPRC5", the archive's size, the content's size, where the index begins, its length.
+ * A family unit has no checkpoints (its segments are its restart points: the stream is made again from the nearest of up
+ * to 16 deflate states the encoder keeps, so a seek inside one stream may run zlib from that stream's start once).
  */
 #include "deflate.h"
 #include "vgplugin.h"
 #include "zcrypt.h"
 #include "zfamily.h"
+
+#include <zlib.h>
 
 #include <stdarg.h>
 #include <stdio.h>
@@ -105,6 +150,8 @@ typedef struct zent {
     uint8_t unixlink;
     uint8_t opaque;           /* version 3: a method this plugin does not read, or encrypted ("….vgencrypted") */
     uint8_t cipher, key;      /* version 4: decrypted (zcrypt.h's kind, 0: not), with KNOWN_KEYS[key] */
+    uint8_t damaged;          /* version 5: its stream does not inflate to its size ("….deflate"; stream: its place in d) */
+    uint8_t empty;            /* version 5: deflated, but no compressed bytes, 0 bytes and CRC-32 0: an empty file */
     uint32_t crc;             /* its directory entry's CRC-32 */
     char *path;               /* its final path, NUL-terminated */
     uint32_t plen;
@@ -115,6 +162,9 @@ typedef struct zstream {
     uint64_t used, tail_at, cp_first, cp_count;   /* filled by decode, read back from the index */
     uint8_t cipher, key;      /* (version 4) as its member's */
     uint32_t seed;            /* (version 4) the cipher's seed: CryEngine 2's CRC-32 */
+    uint8_t damaged;          /* (version 5) found by mark_damaged */
+    uint8_t empty;            /* (version 5) no bytes at all, stating an empty file (mark_damaged) */
+    uint32_t crc;             /* (version 5) its member's CRC-32 (the directory's) */
 } zstream;
 
 /* (version 4) The keys games ship to every copy, each found in the game's own code; decode tries them, the record keeps
@@ -137,8 +187,11 @@ typedef struct zarc {
     uint64_t size, n, ns, content_size, nfolders;
     int v3;                   /* version 3's reading: unread and encrypted members are OPAQUE */
     int v4;                   /* version 4's: members whose key it knows are decrypted */
+    int v5;                   /* version 5's: damaged streams are members of their own, unknown keys refused */
     zent *e;
     zstream *s;
+    zstream *d;               /* (version 5) the damaged streams' ranges, in archive order (content_at: theirs) */
+    uint64_t nd;
     achunk *pool;
     size_t pooled;
 } zarc;
@@ -165,6 +218,7 @@ static void zfree(zarc *z)
 {
     free(z->e);
     free(z->s);
+    free(z->d);
     while (z->pool) { achunk *n = z->pool->next; free(z->pool); z->pool = n; }
     memset(z, 0, sizeof *z);
 }
@@ -334,6 +388,7 @@ static hslot *ht_add(htab *ht, const char *p, uint32_t n, uint64_t h, uint32_t v
 /* Every member's final path, and the folders. On VG_OK, folders holds every folder (value 1) and every file or link
  * (value 2). */
 #define OPAQUE_SUFFIX ".vgencrypted"
+#define DAMAGED_SUFFIX ".deflate"
 
 static int name_all(zarc *z, const unsigned char *const *raw, const uint16_t *rawn, const uint16_t *flags, htab *taken,
                     char *err, size_t errlen)
@@ -349,6 +404,7 @@ static int name_all(zarc *z, const unsigned char *const *raw, const uint16_t *ra
         size_t n = clean_name(raw[i], rawn[i], flags[i] & 0x800, out, tmp);
         if (n == 0 && !e->dir) { memcpy(out, "%2E", 3); n = 3; }
         if (e->opaque) { memcpy(out + n, OPAQUE_SUFFIX, sizeof OPAQUE_SUFFIX - 1); n += sizeof OPAQUE_SUFFIX - 1; }
+        if (e->damaged) { memcpy(out + n, DAMAGED_SUFFIX, sizeof DAMAGED_SUFFIX - 1); n += sizeof DAMAGED_SUFFIX - 1; }
         if (n > VG_MAX_PATH) { seterr(err, errlen, "zip: member %llu's path is longer than %u bytes", (unsigned long long)i, VG_MAX_PATH); goto done; }
         if (n == 0) { e->dir = 2; continue; }   /* (a file left empty is "%2E", above) */
         e->path = pool_alloc(z, n + 1);
@@ -449,15 +505,18 @@ static int find_key(cache *cc, zent *e, unsigned flags, unsigned made_by, unsign
     return 0;
 }
 
-static int find_stream(const zarc *z, uint64_t data_at, uint64_t csize)
+static int find_in(const zstream *s, uint64_t ns, uint64_t data_at, uint64_t csize)
 {
-    uint64_t lo = 0, hi = z->ns;
+    uint64_t lo = 0, hi = ns;
     while (lo < hi) {
         uint64_t m = (lo + hi) / 2;
-        if (z->s[m].data_at < data_at || (z->s[m].data_at == data_at && z->s[m].csize < csize)) lo = m + 1; else hi = m;
+        if (s[m].data_at < data_at || (s[m].data_at == data_at && s[m].csize < csize)) lo = m + 1; else hi = m;
     }
-    return lo < z->ns && z->s[lo].data_at == data_at && z->s[lo].csize == csize ? (int)lo : -1;
+    return lo < ns && s[lo].data_at == data_at && s[lo].csize == csize ? (int)lo : -1;
 }
+static int find_stream(const zarc *z, uint64_t data_at, uint64_t csize) { return find_in(z->s, z->ns, data_at, csize); }
+
+static int mark_damaged(zarc *z, const vg_reader *r, char *err, size_t errlen);   /* (version 5, below) */
 
 /* Reads the central directory and every local header, and names every member. With taken set the names' table is
  * kept for list; decode passes NULL and drops it, but runs the names all the same, so that it refuses whatever list
@@ -469,6 +528,7 @@ static int zparse(zarc *z, const vg_reader *r, htab *taken, int ver, char *err, 
     memset(z, 0, sizeof *z);
     z->v3 = ver >= 3;
     z->v4 = ver >= 4;
+    z->v5 = ver >= 5;
     z->size = r->size;
     if (!find_eocd(r, &eocd, e22)) { seterr(err, errlen, "zip: no end of central directory record ends the archive"); return VG_ERR; }
     uint64_t disk = rd16(e22 + 4), cddisk = rd16(e22 + 6), ndisk = rd16(e22 + 8), count = rd16(e22 + 10);
@@ -558,6 +618,15 @@ static int zparse(zarc *z, const vg_reader *r, htab *taken, int ver, char *err, 
             seterr(err, errlen, "zip: member %llu's data runs past the archive", (unsigned long long)i); goto done;
         }
         if (e->opaque && z->v4 && find_key(&cc, e, flags, e->made_by, rd16(b + 10))) e->opaque = 0;   /* (b: the local header) */
+        if (e->opaque && z->v5 && (flags & 0x41)) {
+            seterr(err, errlen, "zip: member %llu is encrypted with a key this plugin does not know: refused", (unsigned long long)i); goto done;
+        }
+        if (e->opaque && z->v5) {
+            /* (version 5, USER 2026-12-28: "refuse, set up the plugin") a method no version reads is a plugin gap */
+            seterr(err, errlen, "zip: member %llu (\"%.*s\") uses compression method %u, which ZIP does not read (a plugin gap): refused",
+                   (unsigned long long)i, nl > 200 ? 200 : (int)nl, (const char *)nm, e->method);
+            goto done;
+        }
         if (!e->opaque && e->method == 0 && e->csize != e->usize) { seterr(err, errlen, "zip: stored member %llu has two different sizes", (unsigned long long)i); goto done; }
         if (!e->opaque && e->method == 8 && e->usize > e->csize * 1032 + 258) {
             seterr(err, errlen, "zip: member %llu declares more bytes than deflate can make from its data", (unsigned long long)i); goto done;
@@ -570,6 +639,7 @@ static int zparse(zarc *z, const vg_reader *r, htab *taken, int ver, char *err, 
             zstream *s = &z->s[z->ns++];
             s->data_at = e->data_at; s->csize = e->csize; s->usize = e->usize;
             s->cipher = e->cipher; s->key = e->key; s->seed = e->cipher == VGZC_CRY2 ? e->crc : 0;
+            s->crc = e->crc;
         }
         pos += 46u + nl + xl + cl;
     }
@@ -582,12 +652,25 @@ static int zparse(zarc *z, const vg_reader *r, htab *taken, int ver, char *err, 
             if (z->s[i].cipher != z->s[k - 1].cipher || z->s[i].key != z->s[k - 1].key || z->s[i].seed != z->s[k - 1].seed) {
                 seterr(err, errlen, "zip: two members share a stream but not its key"); goto done;
             }
+            if (z->v5 && z->s[i].crc != z->s[k - 1].crc) { seterr(err, errlen, "zip: two members share a stream but not its CRC-32"); goto done; }
             continue;
         }
         if (k && z->s[i].data_at < z->s[k - 1].data_at + z->s[k - 1].csize) { seterr(err, errlen, "zip: deflated members overlap"); goto done; }
         z->s[k++] = z->s[i];
     }
     z->ns = k;
+    if (z->v5) {
+        /* (version 5) the damaged streams: found by inflating each once, then set apart as ranges kept as shipped */
+        if (mark_damaged(z, r, err, errlen) != VG_OK) goto done;
+        z->d = calloc(z->ns ? z->ns : 1, sizeof *z->d);
+        if (!z->d) { seterr(err, errlen, "zip: out of memory"); goto done; }
+        uint64_t kept = 0;
+        for (uint64_t i = 0; i < z->ns; ++i) {
+            if (z->s[i].damaged) z->d[z->nd++] = z->s[i];
+            else if (!z->s[i].empty) z->s[kept++] = z->s[i];   /* (an empty one is no stream: nothing to make) */
+        }
+        z->ns = kept;
+    }
     uint64_t csz = z->size;
     for (uint64_t i = 0; i < z->ns; ++i) {
         zstream *s = &z->s[i];
@@ -597,8 +680,30 @@ static int zparse(zarc *z, const vg_reader *r, htab *taken, int ver, char *err, 
         csz += s->usize;
     }
     z->content_size = csz;
-    for (uint64_t i = 0; i < z->n; ++i)
-        if ((z->e[i].method == 8 || z->e[i].cipher) && !z->e[i].opaque) z->e[i].stream = (uint32_t)find_stream(z, z->e[i].data_at, z->e[i].csize);
+    /* (version 5) a damaged range's place in the content: moved by what the streams before it changed */
+    for (uint64_t i = 0, j = 0, shrink = 0; i < z->nd; ++i) {
+        while (j < z->ns && z->s[j].data_at < z->d[i].data_at) { shrink += z->s[j].csize; shrink -= z->s[j].usize; ++j; }
+        z->d[i].content_at = z->d[i].data_at - shrink;   /* (unsigned: shrink may wrap, the sum is right) */
+    }
+    for (uint64_t i = 0; i < z->n; ++i) {
+        zent *e = &z->e[i];
+        if (!((e->method == 8 || e->cipher) && !e->opaque)) continue;
+        int si = find_stream(z, e->data_at, e->csize);
+        if (si < 0 && z->v5) si = find_in(z->d, z->nd, e->data_at, e->csize);
+        if (si >= 0 && z->v5 && find_stream(z, e->data_at, e->csize) < 0) {
+            /* (version 5) a damaged member: a file of its compressed bytes, never a folder or a link */
+            e->damaged = 1;
+            e->dir = 0;
+            e->unixlink = 0;
+        } else if (si < 0 && z->v5) {
+            /* (version 5) an empty member: no compressed bytes, stating 0 bytes and CRC-32 0 (mark_damaged): listed by its
+             * own name, an empty file (or the folder its name makes it), with no stream */
+            e->empty = 1;
+            e->stream = NONE;
+            continue;
+        }
+        e->stream = (uint32_t)si;
+    }
     {
         htab own = { 0 }, *t = taken ? taken : &own;
         if (name_all(z, raw, rawn, flg, t, err, errlen) != VG_OK) goto done;
@@ -726,6 +831,8 @@ static int zip_list_v(const vg_reader *c, vg_member_fn fn, void *user, int ver, 
                 m.kind = VG_FILE;
                 m.size = e->usize;
                 if (e->opaque) { m.size = e->csize; m.where = VG_IN_CONTAINER; x.at = e->data_at; }   /* as stored */
+                else if (e->damaged) { m.size = e->csize; m.where = VG_IN_CONTENT; x.at = z.d[e->stream].content_at; }   /* as shipped */
+                else if (e->empty) { m.size = 0; m.where = VG_IN_CONTENT; x.at = 0; }   /* (no extents) */
                 else if (e->method == 8 || e->cipher) { m.where = VG_IN_CONTENT; x.at = z.s[e->stream].content_at; }
                 else { m.where = VG_IN_CONTAINER; x.at = e->data_at; }
                 x.n = m.size;
@@ -759,6 +866,11 @@ static int zip3_list(const vg_reader *c, vg_member_fn fn, void *user, char *err,
 static int zip4_list(const vg_reader *c, vg_member_fn fn, void *user, char *err, size_t errlen)
 {
     return zip_list_v(c, fn, user, 4, err, errlen);
+}
+
+static int zip5_list(const vg_reader *c, vg_member_fn fn, void *user, char *err, size_t errlen)
+{
+    return zip_list_v(c, fn, user, 5, err, errlen);
 }
 
 /* ---- the index ---------------------------------------------------------------------------------------------------- */
@@ -1110,6 +1222,7 @@ const vg_plugin vg_plugin_zip = {
 static const unsigned char MAGIC2[8] = { 'V', 'G', 'Z', 'I', 'P', 'R', 'C', '2' };
 static const unsigned char MAGIC3[8] = { 'V', 'G', 'Z', 'I', 'P', 'R', 'C', '3' };
 static const unsigned char MAGIC4[8] = { 'V', 'G', 'Z', 'I', 'P', 'R', 'C', '4' };
+static const unsigned char MAGIC5[8] = { 'V', 'G', 'Z', 'I', 'P', 'R', 'C', '5' };
 #define CIPHER_STEP (64u << 10)   /* (version 4) a cipher's state kept every this many encrypted bytes (whole blocks) */
 #define MAX_KEYS 255u
 
@@ -1123,7 +1236,8 @@ typedef struct zkey { int kind; size_t n; const unsigned char *b; } zkey;
 typedef struct z2index {
     uint64_t container_size, content_size, ns, ncp, index_at, index_n;
     int v3;                    /* a ZIP 3 or 4 record: a stream whose tail is its whole range is RAW (its bytes the record's) */
-    int v4;                    /* a ZIP 4 record: keys, and streams encrypted with them */
+    int v4;                    /* a ZIP 4 (or ZIP 5) record: keys, and streams encrypted with them */
+    int v5;                    /* a ZIP 5 record: no checkpoints, no RAW stream, the damaged ranges after the streams */
     z2s *s;
     vgd_checkpoint *cp;
     uint32_t nkeys;
@@ -1131,6 +1245,8 @@ typedef struct z2index {
     unsigned char *keybytes;   /* the keys' bytes (owned) */
     vgzc_state *cs;            /* every encrypted stream's kept states, in stream order */
     uint64_t ncs;
+    uint64_t *dmg;             /* (ZIP 5) the damaged ranges: data_at and csize, two numbers each, in archive order */
+    uint64_t nd;
 } z2index;
 
 /* (version 4) how many states an encrypted stream of `payload` bytes after its header keeps (at 64 KiB, 128 KiB, …) */
@@ -1173,7 +1289,8 @@ static void put_index2(vbuf *b, const z2index *x, int ver)
     for (uint64_t i = 0; i < x->ns; ++i) {
         const z2s *s = &x->s[i];
         vb_v(b, s->data_at - data_end); vb_v(b, s->csize); vb_v(b, s->usize); vb_v(b, s->tail);
-        vb_v(b, s->rec_n); vb_v(b, s->cp_count);
+        vb_v(b, s->rec_n);
+        if (ver < 5) vb_v(b, s->cp_count);
         if (ver >= 4) {
             vb_v(b, s->cipher);
             if (s->cipher) vb_v(b, s->seed);
@@ -1196,23 +1313,37 @@ static void put_index2(vbuf *b, const z2index *x, int ver)
         }
         data_end = s->data_at + s->csize;
     }
+    if (ver >= 5) {
+        uint64_t d_end = 0;
+        vb_v(b, x->nd);
+        for (uint64_t i = 0; i < x->nd; ++i) {
+            vb_v(b, x->dmg[2 * i] - d_end); vb_v(b, x->dmg[2 * i + 1]);
+            d_end = x->dmg[2 * i] + x->dmg[2 * i + 1];
+        }
+    }
     unsigned char t[TRAILER2];
-    memcpy(t, ver >= 4 ? MAGIC4 : ver == 3 ? MAGIC3 : MAGIC2, 8);
+    memcpy(t, ver >= 5 ? MAGIC5 : ver >= 4 ? MAGIC4 : ver == 3 ? MAGIC3 : MAGIC2, 8);
     wr64(t + 8, x->container_size); wr64(t + 16, x->content_size); wr64(t + 24, x->index_at); wr64(t + 32, b->n - start);
     vb_put(b, t, TRAILER2);
 }
 
-/* want4: a ZIP 4 record is wanted (the encoder of version 4); else a ZIP 2 or ZIP 3 one */
-static int read_trailer2(const vg_reader *record, z2index *x, int want4, char *err, size_t errlen)
+/* want: 4, a ZIP 4 record (the encoder of version 4); 5, a ZIP 5 record (version 5's); else a ZIP 2 or ZIP 3 one */
+static int read_trailer2(const vg_reader *record, z2index *x, int want, char *err, size_t errlen)
 {
     unsigned char t[TRAILER2];
     memset(x, 0, sizeof *x);
     int ok = record->size >= TRAILER2 && rd(record, record->size - TRAILER2, t, TRAILER2) == VG_OK;
-    if (want4) ok = ok && memcmp(t, MAGIC4, 8) == 0;
+    if (want == 5) ok = ok && memcmp(t, MAGIC5, 8) == 0;
+    else if (want == 4) ok = ok && memcmp(t, MAGIC4, 8) == 0;
     else ok = ok && (memcmp(t, MAGIC2, 8) == 0 || memcmp(t, MAGIC3, 8) == 0);
-    if (!ok) { seterr(err, errlen, want4 ? "zip: the record is not a ZIP 4 record" : "zip: the record is not a ZIP 2 or ZIP 3 record"); return VG_ERR; }
-    x->v3 = want4 || memcmp(t, MAGIC3, 8) == 0;
-    x->v4 = want4;
+    if (!ok) {
+        seterr(err, errlen, want == 5 ? "zip: the record is not a ZIP 5 record" : want == 4 ? "zip: the record is not a ZIP 4 record" :
+               "zip: the record is not a ZIP 2 or ZIP 3 record");
+        return VG_ERR;
+    }
+    x->v3 = want == 4 || (want != 5 && memcmp(t, MAGIC3, 8) == 0);   /* (ZIP 5 has no RAW stream) */
+    x->v4 = want >= 4;
+    x->v5 = want == 5;
     x->container_size = rd64(t + 8); x->content_size = rd64(t + 16); x->index_at = rd64(t + 24); x->index_n = rd64(t + 32);
     if (x->index_at > record->size - TRAILER2 || x->index_n != record->size - TRAILER2 - x->index_at) {
         seterr(err, errlen, "zip: the record's index does not fit it"); return VG_ERR;
@@ -1238,14 +1369,14 @@ static int addto(uint64_t *v, uint64_t d, uint64_t lim) { if (*v > lim || d > li
 
 static void free_index2(z2index *x)
 {
-    free(x->s); free(x->cp); free(x->keys); free(x->keybytes); free(x->cs);
-    x->s = NULL; x->cp = NULL; x->keys = NULL; x->keybytes = NULL; x->cs = NULL;
+    free(x->s); free(x->cp); free(x->keys); free(x->keybytes); free(x->cs); free(x->dmg);
+    x->s = NULL; x->cp = NULL; x->keys = NULL; x->keybytes = NULL; x->cs = NULL; x->dmg = NULL;
 }
 
 /* the index, every number checked against the others and the sizes before an encoder uses it */
-static int load_index2(const vg_reader *record, uint64_t content_size, int want4, z2index *x, char *err, size_t errlen)
+static int load_index2(const vg_reader *record, uint64_t content_size, int want, z2index *x, char *err, size_t errlen)
 {
-    if (read_trailer2(record, x, want4, err, errlen) != VG_OK) return VG_ERR;
+    if (read_trailer2(record, x, want, err, errlen) != VG_OK) return VG_ERR;
     if (x->content_size != content_size) { seterr(err, errlen, "zip: the content is not the size its record says"); return VG_ERR; }
     unsigned char *b = malloc(x->index_n ? (size_t)x->index_n : 1);
     if (!b || rd(record, x->index_at, b, (size_t)x->index_n) != VG_OK) { free(b); seterr(err, errlen, "zip: the record's index does not read"); return VG_ERR; }
@@ -1285,8 +1416,9 @@ static int load_index2(const vg_reader *record, uint64_t content_size, int want4
     for (uint64_t k = 0; !bad && k < ns; ++k) {
         z2s *s = &x->s[k];
         uint64_t gap, ncp, cipher = 0, seed = 0;
+        ncp = 0;   /* (ZIP 5: a family unit has none) */
         if (iv(b, n, &i, &gap) || iv(b, n, &i, &s->csize) || iv(b, n, &i, &s->usize) || iv(b, n, &i, &s->tail) ||
-            iv(b, n, &i, &s->rec_n) || iv(b, n, &i, &ncp)) { bad = 1; break; }
+            iv(b, n, &i, &s->rec_n) || (!x->v5 && iv(b, n, &i, &ncp))) { bad = 1; break; }
         if (x->v4 && (iv(b, n, &i, &cipher) || cipher > x->nkeys || (cipher && iv(b, n, &i, &seed)) || seed > UINT32_MAX)) { bad = 1; break; }
         int kind = cipher ? x->keys[cipher - 1].kind : 0;
         if (kind == VGZC_ZIPCRYPTO && seed) { bad = 1; break; }
@@ -1338,6 +1470,26 @@ static int load_index2(const vg_reader *record, uint64_t content_size, int want4
         data_end = s->data_at + s->csize;
         content_end = s->content_at + s->usize;
         rec_at += s->rec_n;
+    }
+    if (!bad && x->v5) {
+        /* (ZIP 5) the damaged ranges: in order, inside the archive, none overlapping another or a stream (each takes at
+         * least two index bytes) */
+        uint64_t nd, d_end = 0, si = 0;
+        bad = iv(b, n, &i, &nd) || nd > (n - i) / 2;
+        if (!bad) {
+            x->dmg = calloc(nd ? (size_t)nd * 2 : 1, sizeof *x->dmg);
+            if (!x->dmg) { free(b); seterr(err, errlen, "zip: out of memory"); return VG_ERR; }
+            x->nd = nd;
+        }
+        for (uint64_t k = 0; !bad && k < x->nd; ++k) {
+            uint64_t gap, cs, at = d_end;
+            if (iv(b, n, &i, &gap) || iv(b, n, &i, &cs) || addto(&at, gap, x->container_size) ||
+                cs > x->container_size - at) { bad = 1; break; }
+            while (si < x->ns && x->s[si].data_at + x->s[si].csize <= at) ++si;
+            if (si < x->ns && x->s[si].data_at < at + cs) { bad = 1; break; }
+            x->dmg[2 * k] = at; x->dmg[2 * k + 1] = cs;
+            d_end = at + cs;
+        }
     }
     free(b);
     x->ncp = cps;
@@ -1456,12 +1608,73 @@ static int dr_finish(dreader *d)
     return d->n ? dr_piece(d, last) : VG_OK;
 }
 
-/* ver: 2, 3 or 4 */
+/* (version 5) Whether each stream is what its member's headers say: DAMAGED when it does not inflate to its stated size, does
+ * not inflate at all, or (not encrypted) inflates to bytes whose CRC-32 is not its directory entry's. Crysis's rescue
+ * terraintexture.pak has both kinds: tile2_5.raw and tile4_4.raw inflate 3 bytes short and 7 past, tile6_2.raw and
+ * tile6_3.raw to the right size but with another CRC-32 (version 4 kept those two with the deflate model). An encrypted one
+ * is decrypted first (a known key's) and checked by its size only (its CRC-32 is also CryEngine 2's key seed); one that
+ * then does not inflate is refused, since its bytes as shipped are not a deflate stream's. One inflate per stream, its
+ * output summed and dropped. */
+typedef struct crcsink { uint64_t n; uLong crc; } crcsink;
+static int count_write(void *ctx, const void *b, size_t n)
+{
+    crcsink *k = ctx;
+    for (size_t at = 0; at < n;) {   /* (zlib's crc32 takes at most UINT_MAX bytes a call) */
+        uInt m = n - at > (1u << 30) ? (1u << 30) : (uInt)(n - at);
+        k->crc = crc32(k->crc, (const Bytef *)b + at, m);
+        at += m;
+    }
+    k->n += n;
+    return VG_OK;
+}
+
+static int mark_damaged(zarc *z, const vg_reader *r, char *err, size_t errlen)
+{
+    for (uint64_t i = 0; i < z->ns; ++i) {
+        zstream *s = &z->s[i];
+        dreader dr = { 0 };
+        vg_reader drr = { &dr, 0, dr_read };
+        const vg_reader *src = r;
+        uint64_t at = s->data_at, n = s->csize;
+        crcsink sink = { 0, crc32(0, Z_NULL, 0) };
+        if (!s->cipher && s->csize == 0 && s->usize == 0 && s->crc == 0) {
+            /* no compressed bytes at all, and an entry stating an empty file (its size 0, its CRC-32 the empty one's):
+             * exactly the empty file the archive says it holds, not a damaged stream (Kingdom Come's pak writer) */
+            s->empty = 1;
+            continue;
+        }
+        if (s->cipher) {
+            const known_key *K = &KNOWN_KEYS[s->key];
+            if (dr_open(&dr, r, s, s->cipher, K->b, K->n) != VG_OK) { dr_free(&dr); seterr(err, errlen, "zip: out of memory"); return VG_ERR; }
+            drr.size = dr.n;
+            src = &drr; at = 0; n = dr.n;
+        }
+        vg_writer w = { &sink, count_write };
+        vgd_decode_args a = { src, at, n, s->usize, NULL, 0, &w, NULL, 0, NULL, NULL, NULL, NULL, NULL };
+        vgd_decode_result res;
+        char why[256];
+        int ok = vgd_decode(&a, &res, why, sizeof why) == VG_OK && res.produced == s->usize && sink.n == s->usize &&
+                 (s->cipher || (uint32_t)sink.crc == s->crc);
+        int bad = dr.bad;
+        dr_free(&dr);
+        if (bad == 2) { seterr(err, errlen, "zip: out of memory"); return VG_ERR; }
+        if (s->cipher && (bad || !ok)) {
+            seterr(err, errlen, "zip: the encrypted stream at byte %llu does not inflate to its stated size once decrypted: refused",
+                   (unsigned long long)s->data_at);
+            return VG_ERR;
+        }
+        s->damaged = !ok;
+    }
+    return VG_OK;
+}
+
+/* ver: 2, 3, 4 or 5 */
 static int zip_decode_v(const vg_reader *c, vg_writer *content_out, vg_writer *record_out, int ver, char *err, size_t errlen)
 {
     zarc z;
     if (zparse(&z, c, NULL, ver, err, errlen) != VG_OK) return VG_ERR;
-    int v3 = ver >= 3, v4 = ver >= 4;
+    int v3 = ver >= 3 && ver < 5, v4 = ver >= 4, v5 = ver >= 5;   /* (v3: a stream may be RAW; never in version 5) */
+    int layout = v5 ? 5 : v4 ? 4 : 0;   /* (the record's trailer the read back wants) */
     counted cc = { content_out, 0 }, rc_ = { record_out, 0 };
     vg_writer content_w = { &cc, counted_write }, record_w = { &rc_, counted_write };
     vg_writer *content = &content_w, *record = &record_w;
@@ -1506,7 +1719,8 @@ static int zip_decode_v(const vg_reader *c, vg_writer *content_out, vg_writer *r
         vgu_decode_result res;
         char why[512];
         int dr_ok = 1;
-        int dres = vgu_decode(&a, &res, why, sizeof why);
+        /* (version 5: the zlib family or nothing) */
+        int dres = v5 ? vgu_decode_exact(&a, &res, why, sizeof why) : vgu_decode(&a, &res, why, sizeof why);
         if (v4 && s->cipher && dres == VG_OK && res.produced == s->usize) dr_ok = dr_finish(&dr) == VG_OK;
         if (dr.bad) {
             int why_bad = dr.bad;
@@ -1570,6 +1784,13 @@ static int zip_decode_v(const vg_reader *c, vg_writer *content_out, vg_writer *r
     if (copy_range(c, pos, z.size - pos, content, buf, bufn) != VG_OK) { seterr(err, errlen, "zip: the content cannot be written"); goto done; }
     x.container_size = z.size; x.content_size = z.content_size; x.ns = z.ns; x.index_at = rec_at;
     x.s = S; x.cp = cps.p; x.keys = keys; x.cs = cs; x.ncs = ncs;
+    if (v5) {
+        /* the damaged ranges, named (their bytes are in the content already, copied with the bytes around them) */
+        x.dmg = calloc(z.nd ? (size_t)z.nd * 2 : 1, sizeof *x.dmg);
+        if (!x.dmg) { seterr(err, errlen, "zip: out of memory"); goto done; }
+        for (uint64_t i = 0; i < z.nd; ++i) { x.dmg[2 * i] = z.d[i].data_at; x.dmg[2 * i + 1] = z.d[i].csize; }
+        x.nd = z.nd;
+    }
     put_index2(&ix, &x, ver);
     if (ix.oom) { seterr(err, errlen, "zip: out of memory"); goto done; }
     if (record->write(record->ctx, ix.p, ix.n) != VG_OK) { seterr(err, errlen, "zip: the record cannot be written"); goto done; }
@@ -1577,10 +1798,11 @@ static int zip_decode_v(const vg_reader *c, vg_writer *content_out, vg_writer *r
     {
         memspan ms = { ix.p, rec_at, ix.n };
         vg_reader back_r = { &ms, rec_at + ix.n, memspan_read };
-        if (load_index2(&back_r, z.content_size, v4, &back, err, errlen) != VG_OK) goto done;
+        if (load_index2(&back_r, z.content_size, layout, &back, err, errlen) != VG_OK) goto done;
         vbuf again = { 0 };
-        put_index2(&again, &back, v4 ? 4 : back.v3 ? 3 : 2);
-        int same = !again.oom && again.n == ix.n && memcmp(again.p, ix.p, ix.n) == 0 && back.ncp == cps.n && back.ncs == ncs;
+        put_index2(&again, &back, v5 ? 5 : v4 ? 4 : back.v3 ? 3 : 2);
+        int same = !again.oom && again.n == ix.n && memcmp(again.p, ix.p, ix.n) == 0 && back.ncp == cps.n && back.ncs == ncs &&
+                   back.nd == x.nd;
         free(again.p);
         if (!same) { seterr(err, errlen, "zip: the record's index does not read back as written"); goto done; }
     }
@@ -1592,6 +1814,7 @@ done:
     free(ix.p);
     free(cps.p);
     free(cs);
+    free(x.dmg);
     free_index2(&back);
     vgz_search_free(zs);
     zfree(&z);
@@ -1613,10 +1836,15 @@ static int zip4_decode(const vg_reader *c, vg_writer *content, vg_writer *record
     return zip_decode_v(c, content, record, 4, err, errlen);
 }
 
-static uint64_t encoded_size_v(const vg_reader *content, const vg_reader *record, int want4, char *err, size_t errlen)
+static int zip5_decode(const vg_reader *c, vg_writer *content, vg_writer *record, char *err, size_t errlen)
+{
+    return zip_decode_v(c, content, record, 5, err, errlen);
+}
+
+static uint64_t encoded_size_v(const vg_reader *content, const vg_reader *record, int want, char *err, size_t errlen)
 {
     z2index x;
-    if (read_trailer2(record, &x, want4, err, errlen) != VG_OK) return UINT64_MAX;
+    if (read_trailer2(record, &x, want, err, errlen) != VG_OK) return UINT64_MAX;
     if (x.content_size != content->size) { seterr(err, errlen, "zip: the content is not the size its record says"); return UINT64_MAX; }
     return x.container_size;
 }
@@ -1628,7 +1856,12 @@ static uint64_t zip2_encoded_size(const vg_reader *content, const vg_reader *rec
 
 static uint64_t zip4_encoded_size(const vg_reader *content, const vg_reader *record, char *err, size_t errlen)
 {
-    return encoded_size_v(content, record, 1, err, errlen);
+    return encoded_size_v(content, record, 4, err, errlen);
+}
+
+static uint64_t zip5_encoded_size(const vg_reader *content, const vg_reader *record, char *err, size_t errlen)
+{
+    return encoded_size_v(content, record, 5, err, errlen);
 }
 
 typedef struct zenc2 {
@@ -1653,15 +1886,16 @@ static void zip2_encoder_close(void *h)
     free(e);
 }
 
-static void *encoder_open_v(const vg_reader *content, const vg_reader *record, int want4, char *err, size_t errlen)
+static void *encoder_open_v(const vg_reader *content, const vg_reader *record, int want, char *err, size_t errlen)
 {
+    int want4 = want >= 4;   /* (keys and ciphers: ZIP 4 and ZIP 5) */
     zenc2 *e = calloc(1, sizeof *e);
     if (!e) { seterr(err, errlen, "zip: out of memory"); return NULL; }
     e->content = content;
     e->record = record;
     e->cur_stream = UINT64_MAX;
     e->cs_stream = UINT64_MAX;
-    if (load_index2(record, content->size, want4, &e->x, err, errlen) != VG_OK) { zip2_encoder_close(e); return NULL; }
+    if (load_index2(record, content->size, want, &e->x, err, errlen) != VG_OK) { zip2_encoder_close(e); return NULL; }
     e->cur = vgu_cursor_new();
     if (want4) { e->plain = malloc(CIPHER_STEP); e->enc = malloc(CIPHER_STEP); }
     if (!e->cur || (want4 && (!e->plain || !e->enc))) { zip2_encoder_close(e); seterr(err, errlen, "zip: out of memory"); return NULL; }
@@ -1670,6 +1904,14 @@ static void *encoder_open_v(const vg_reader *content, const vg_reader *record, i
         char why[512];
         const z2s *s = &e->x.s[i];
         if (e->x.v3 && !s->cipher && s->csize && s->tail == s->csize) continue;   /* (a RAW stream) */
+        unsigned char kind = 0;
+        if (e->x.v5 && (rd(record, s->rec_at, &kind, 1) != VG_OK || kind != VGU_FAMILY)) {
+            /* (ZIP 5) only the zlib family's units: a token, model or 7-Zip unit is a fallback, never closed here */
+            seterr(err, errlen, "zip: the stream at byte %llu is kept as a unit of kind %u, not the zlib family's: a ZIP 5 record holds no other",
+                   (unsigned long long)s->data_at, kind);
+            zip2_encoder_close(e);
+            return NULL;
+        }
         if (vgu_check(e->cur, record, s->rec_at, s->rec_at + s->rec_n - s->hdr, why, sizeof why) != VG_OK) {
             seterr(err, errlen, "zip: the stream at byte %llu: %s", (unsigned long long)s->data_at, why);
             zip2_encoder_close(e);
@@ -1686,7 +1928,12 @@ static void *zip2_encoder_open(const vg_reader *content, const vg_reader *record
 
 static void *zip4_encoder_open(const vg_reader *content, const vg_reader *record, char *err, size_t errlen)
 {
-    return encoder_open_v(content, record, 1, err, errlen);
+    return encoder_open_v(content, record, 4, err, errlen);
+}
+
+static void *zip5_encoder_open(const vg_reader *content, const vg_reader *record, char *err, size_t errlen)
+{
+    return encoder_open_v(content, record, 5, err, errlen);
 }
 
 /* the unit cursor on stream lo (an encrypted stream's unit: its range after the header, its record bytes before it) */
@@ -1849,3 +2096,21 @@ static uint64_t zip2_kept(const vg_reader *record, int want4)
 }
 static uint64_t zip2_record_kept(const vg_reader *record) { return zip2_kept(record, 0); }
 static uint64_t zip4_record_kept(const vg_reader *record) { return zip2_kept(record, 1); }
+/* ZIP 5 (layout ZIP/5) never keeps a stream: its units are zlib-family units only (made again exactly, refused otherwise at
+ * open) and a damaged member's bytes are in the content. A record that reads as ZIP/5 has no kept bytes. */
+static uint64_t zip5_record_kept(const vg_reader *record)
+{
+    unsigned char t[40];
+    if (record->size < 40 || rd(record, record->size - 40, t, 40) != VG_OK || memcmp(t, "VGZIPRC5", 8) != 0) return UINT64_MAX;
+    return 0;
+}
+const vg_plugin vg_plugin_zip5 = {
+    VG_PLUGIN_ABI, "ZIP", 5,
+    "PKZIP archive as version 4, with no fallback: a damaged deflate member (it does not inflate to its stated size, as in "
+    "Crysis's terraintexture.pak) is listed as \"<name>.deflate\", its bytes as shipped in the content; every other stream "
+    "made again by the zlib family or the archive refused, as is a member encrypted with a key it does not know or "
+    "of a method it does not read",
+    zip_recognise, zip5_list, zip5_decode, zip5_encoded_size, zip5_encoder_open, zip2_encode, zip2_encoder_close,
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = zip5_record_kept
+};
