@@ -78,8 +78,8 @@ struct r29x {
     uint64_t bound;                     /* the end of the bytes the original had read */
     uint64_t zp, zp2;                   /* the last zone start and the one before (UINT64_MAX: none) */
     uint64_t eofz;                      /* first position hashed the end-of-file way (UINT64_MAX: none yet) */
-    uint64_t head[1u << HB];            /* position + 1 (0: none) */
-    uint64_t *prev;                     /* [RING] */
+    uint16_t head[1u << HB];            /* positions modulo 64 KiB, zero at first (as the original's tables are) */
+    uint16_t *prev;                     /* [RING], the same */
     tok *t; size_t nt, want;
     /* block state */
     uint8_t old[HT]; int first;
@@ -346,15 +346,13 @@ static uint32_t hx(const r29x *e, uint64_t p)
 static void ins(r29x *e, uint64_t p, uint32_t h)
 {
     e->prev[p & (RING - 1)] = e->head[h];
-    e->head[h] = p + 1;
+    e->head[h] = (uint16_t)p;
 }
 
 /* one token at e->pos (the bytes it reads are there: LOOK past it, or the file's end) */
 static void step(r29x *e)
 {
     uint64_t pos = e->pos;
-    if (pos == 0)   /* position 0 goes in under its own hash first, then again as the first read's zone start */
-        ins(e, 0, ((uint32_t)B_(e, 0) << 10 ^ (uint32_t)B_(e, 1) << 5 ^ B_(e, 2)) & HMASK);
     if (pos + LOOK > e->bound) {                    /* a read */
         if (e->bound < e->size) {
             e->zp2 = e->zp;
@@ -364,21 +362,21 @@ static void step(r29x *e)
         } else if (e->eofz == UINT64_MAX) {
             /* the end: a read finds nothing more, and the last read's first position goes in again, swapped */
             e->eofz = pos;
-            uint64_t b = e->lastb;
-            if (b) ins(e, b, ((uint32_t)B_(e, b + 1) << 10 ^ (uint32_t)B_(e, b) << 5 ^ B_(e, b + 2)) & HMASK);
         }
         /* the hash primed again with its first two bytes swapped: H(d[pos+1], d[pos], d[pos+2]) */
         e->h = ((uint32_t)B_(e, pos + 1) << 10 ^ (uint32_t)B_(e, pos) << 5 ^ B_(e, pos + 2)) & HMASK;
     }
     uint32_t h = e->h;
     uint64_t maxl = e->size - pos < MAXLEN ? e->size - pos : MAXLEN;
-    uint64_t q = e->head[h];
+    uint32_t q = e->head[h];
     uint32_t bl = 0, bd = 0;
     const uint8_t *cur = e->buf + (pos - e->base);
-    for (int k = 0; k < 3 && q; ++k) {
-        uint64_t qq = q - 1;
-        uint64_t dist = pos - qq;
-        if (dist > e->maxdist || dist == 0) break;
+    for (int k = 0; k < 3; ++k) {
+        /* the tables hold positions modulo 64 KiB and are never cleared: an entry is taken as the nearest position
+           with its low 16 bits, so one written 64 KiB or more ago (or never: zero) can stand for a recent position */
+        uint64_t dist = (pos - q) & (RING - 1);
+        if (dist > e->maxdist || dist == 0 || dist > pos) break;
+        uint64_t qq = pos - dist;
         const uint8_t *src = e->buf + (qq - e->base);
         uint32_t l = 0;
         while (l < maxl && src[l] == cur[l]) l++;
