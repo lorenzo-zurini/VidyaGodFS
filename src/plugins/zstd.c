@@ -930,7 +930,7 @@ static int cand_fits(const cand *k, const zunit *wu, uint64_t us, const zdict *d
     return window_log(k, &cf, nd) == wu->wlog;
 }
 
-/* v2: ZSTD 2 (1.5.2's level 9 tried first; the record of layout 2) */
+/* v2: ZSTD 2 (1.5.2's level 9 alone, else refused; the record of layout 2) */
 static int decode_common(const vg_reader *c, const zdict *dict, int v2, vg_writer *content, vg_writer *record, char *err, size_t errlen)
 {
     if (!zs_recognise(c)) { seterr(err, errlen, "zstd: not a zstd file"); return VG_ERR; }
