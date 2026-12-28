@@ -201,7 +201,9 @@ static int dslot(uint32_t v) { int s = DC - 1; while (DBASE[s] > v) s--; return 
 static int write_block(r29x *e, int endfile)
 {
 #ifdef R29X_DEBUG
-    if (getenv("R29X_BLK")) fprintf(stderr, "B outn %llu na %d pos %llu nt %zu\n", (unsigned long long)(e->outn + e->on), e->na, (unsigned long long)e->pos, e->nt);
+    { static long long blo = -2; if (blo == -2) blo = getenv("R29X_BLK") ? atoll(getenv("R29X_BLK")) : -1;
+      if (blo >= 0 && (long long)(e->outn + e->on) >= blo - 200000 && (long long)(e->outn + e->on) <= blo + 50000)
+        fprintf(stderr, "B outn %llu na %d pos %llu nt %zu\n", (unsigned long long)(e->outn + e->on), e->na, (unsigned long long)e->pos, e->nt); }
 #endif
     const tok *t = e->t;
     size_t nt = e->nt;

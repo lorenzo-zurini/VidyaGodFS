@@ -121,6 +121,7 @@
 #include "rar3.h"
 #include "rar3ppm.h"
 #include "rar5lz.h"
+#include "rar29x.h"
 #include "rarcrypt.h"
 #include "cutshort.h"
 #include "segrec.h"
@@ -130,6 +131,7 @@
 
 #include <stdlib.h>
 #include <string.h>
+#include <stdio.h>
 
 #define HDR_MAX (2u << 20)
 
@@ -851,6 +853,7 @@ typedef struct g3state {
     char key_pw[32];
     unsigned char key_salt[8];
     rc3_key key;
+    struct x29g *x29;              /* (version 9) the exact encoder a K_X29 segment goes on with */
 } g3state;
 
 static void *g3_new(const unsigned char *head, size_t n, char *err, size_t errlen)
@@ -861,7 +864,8 @@ static void *g3_new(const unsigned char *head, size_t n, char *err, size_t errle
     else { g->cache_i = UINT64_MAX; g->pm_at = UINT64_MAX; }
     return g;
 }
-static void g3_free(void *st) { g3state *g = st; if (g) { free(g->cache); free(g->pw); if (g->pm) r3ppm_free(g->pm); free(g->rr5); free(g); } }
+static void x29g_free(struct x29g *x);
+static void g3_free(void *st) { g3state *g = st; if (g) { free(g->cache); free(g->pw); if (g->pm) r3ppm_free(g->pm); free(g->rr5); x29g_free(g->x29); free(g); } }
 
 static int spec_len(const unsigned char *rec, size_t rn, size_t *at, uint64_t *parts, uint64_t *back, uint64_t *nb, size_t maxp)
 {
@@ -1808,6 +1812,413 @@ done:
     return rc;
 }
 
+/* ==== version 9 (arc-rarexact): files compressed by a WinRAR that rar29x.h makes again exactly =================== */
+
+enum { K_X29 = SR_CODED + 8 };     /* a run of a file's packed stream made by an exact encoder (layout X29/1) */
+#define X29_PSEG (32u << 20)       /* a K_X29 segment's packed bytes at most (cut at a block's end past this) */
+#define X29_CSEG (32u << 20)       /* the content a K_X29 segment starts at most, the same way */
+#define X29_LOOK 276u              /* the content past a block's end its last token reads (rar29x's look-ahead) */
+
+/* the exact profile that makes a file, 0: none (rar29x_supported decides the dictionary) */
+static int x29_profile(const rfile *f, int solid)
+{
+    if (f->rar5 || f->enc || f->ver != 29 || solid) return 0;
+    uint32_t dict = f->dict >= 4096 ? (4u << 20) : f->dict << 10;
+    if (f->method == 0x31 && r29x_supported(R29X_M1, dict)) return R29X_M1;
+    return 0;
+}
+
+/* X29/1, a K_X29 segment's record bytes: varints 1 (the layout), the profile, the dictionary in bytes, the file's
+ * unpacked size, X (the segment's first packed byte, counted in the file's packed stream), A (its content's first byte,
+ * counted in the file), BACK (how many segments back the file's previous K_X29 segment is; 0: none, the first), FIRST
+ * (how many segments back the file's first K_X29 segment is; 0: this one), then the RESTART POINT: rar29x's state at
+ * the start of the block that holds packed byte X (empty when X is 0: the stream's start). Only parameters and the
+ * encoder's own state, never a byte of the stream: record_kept counts it 0. */
+typedef struct x29rec {
+    uint64_t profile, dict, size, x, a, back, first;
+    const unsigned char *st; size_t stn;
+} x29rec;
+
+static int x29_rec(const unsigned char *r, size_t n, x29rec *R)
+{
+    size_t i = 0;
+    uint64_t lay;
+    if (sr_get_v(r, n, &i, &lay) || lay != 1 || sr_get_v(r, n, &i, &R->profile) || sr_get_v(r, n, &i, &R->dict) ||
+        sr_get_v(r, n, &i, &R->size) || sr_get_v(r, n, &i, &R->x) || sr_get_v(r, n, &i, &R->a) || sr_get_v(r, n, &i, &R->back) ||
+        sr_get_v(r, n, &i, &R->first)) return -1;
+    if (R->profile > 0xFF || R->dict > (4u << 20) || !r29x_supported((int)R->profile, (uint32_t)R->dict) || R->a > R->size) return -1;
+    R->st = r + i; R->stn = n - i;
+    if (R->stn > R29X_STATE_MAX || (R->x == 0) != (R->stn == 0) || (R->first == 0) != (R->back == 0)) return -1;
+    if (R->stn && r29x_state_pos(R->st, R->stn) > R->a) return -1;
+    return 0;
+}
+
+/* the generator's state: the encoder running on from the last K_X29 segment made */
+typedef struct x29g {
+    r29x *e;
+    uint64_t first_i;              /* the file's first K_X29 segment */
+    uint64_t in;                   /* the file's content given to e so far */
+    int ended;
+    unsigned char *pk; size_t pkn, pkcap; uint64_t pk_at;   /* packed bytes e made and no segment took yet */
+} x29g;
+
+static void x29g_free(x29g *x) { if (x) { r29x_free(x->e); free(x->pk); free(x); } }
+
+static int x29_take(void *ctx, const uint8_t *p, size_t n)
+{
+    x29g *x = ctx;
+    if (x->pkcap - x->pkn < n) {
+        size_t c = x->pkcap ? x->pkcap : (1u << 20);
+        while (c - x->pkn < n) c *= 2;
+        unsigned char *q = realloc(x->pk, c);
+        if (!q) return 1;
+        x->pk = q; x->pkcap = c;
+    }
+    memcpy(x->pk + x->pkn, p, n);
+    x->pkn += n;
+    return 0;
+}
+
+/* gives e the file's content [x->in, x->in + n) */
+static int x29_feed(x29g *x, const unsigned char *p, size_t n, uint64_t size)
+{
+    if (n && r29x_put(x->e, p, n, x29_take, x) != 0) return -1;
+    x->in += n;
+    if (x->in == size && !x->ended) { if (r29x_end(x->e, x29_take, x)) return -1; x->ended = 1; }
+    return 0;
+}
+
+/* (encode, out of order) the encoder resumed at the record's restart point: the content before A it needs (the window
+ * before the restart and the bytes from it to A) from the file's earlier K_X29 segments, through the BACK links */
+static int x29_resume(x29g *x, sr_src *src, uint64_t i, const x29rec *R, char *err, size_t errlen)
+{
+    const uint64_t pos = r29x_state_pos(R->st, R->stn);
+    const uint64_t from = pos > R29X_WINDOW ? pos - R29X_WINDOW : 0;
+    const size_t need = (size_t)(R->a - from);
+    unsigned char *w = malloc(need ? need : 1);
+    if (!w) { sr_seterr(err, errlen, "rar: out of memory"); return VG_ERR; }
+    uint64_t have_from = R->a, back = R->back, j = i;
+    while (have_from > from) {
+        if (!back || back > j) { free(w); sr_seterr(err, errlen, "rar: a K_X29 segment's earlier content is missing"); return VG_ERR; }
+        j -= back;
+        const sr_seg *s2; const unsigned char *c2, *r2;
+        x29rec R2;
+        if (sr_fetch(src, j, &s2, &c2, &r2, err, errlen) != VG_OK) { free(w); return VG_ERR; }
+        if (s2->kind != K_X29 || x29_rec(r2, (size_t)s2->r_n, &R2) || R2.size != R->size || R2.a + s2->c_n != have_from) {
+            free(w); sr_seterr(err, errlen, "rar: a K_X29 segment's chain does not read"); return VG_ERR;
+        }
+        uint64_t lo = R2.a > from ? R2.a : from;
+        memcpy(w + (lo - from), c2 + (lo - R2.a), (size_t)(have_from - lo));
+        have_from = lo;
+        back = R2.back;
+    }
+    r29x_free(x->e);
+    x->e = r29x_resume((int)R->profile, (uint32_t)R->dict, R->size, R->st, R->stn, w, (size_t)(pos - from));
+    x->pkn = 0;
+    x->pk_at = r29x_state_out(R->st, R->stn);
+    x->in = pos;
+    x->ended = 0;
+    int rc = x->e ? x29_feed(x, w + (pos - from), (size_t)(R->a - pos), R->size) : -1;
+    free(w);
+    if (rc) { sr_seterr(err, errlen, "rar: a K_X29 restart point does not read"); return VG_ERR; }
+    return VG_OK;
+}
+
+static int gen_x29(g3state *g, sr_src *src, uint64_t i, const sr_seg *s, const unsigned char *content, const unsigned char *rec,
+                   unsigned char *out, char *err, size_t errlen)
+{
+    x29rec R;
+    if (x29_rec(rec, (size_t)s->r_n, &R)) { sr_seterr(err, errlen, "rar: a K_X29 record does not read"); return VG_ERR; }
+    if (!g->x29 && !(g->x29 = calloc(1, sizeof *g->x29))) { sr_seterr(err, errlen, "rar: out of memory"); return VG_ERR; }
+    x29g *x = g->x29;
+    const int goes_on = x->e && R.first && x->first_i == i - R.first && x->in == R.a && x->pk_at <= R.x && R.x <= x->pk_at + x->pkn;
+    if (!goes_on) {
+        if (R.first > i) { sr_seterr(err, errlen, "rar: a K_X29 record does not read"); return VG_ERR; }
+        if (R.x == 0) {
+            r29x_free(x->e);
+            if (!(x->e = r29x_new((int)R.profile, (uint32_t)R.dict, R.size))) { sr_seterr(err, errlen, "rar: out of memory"); return VG_ERR; }
+            x->pkn = 0; x->pk_at = 0; x->in = 0; x->ended = 0;
+            if (R.a) { sr_seterr(err, errlen, "rar: a K_X29 record does not read"); return VG_ERR; }
+        } else if (x29_resume(x, src, i, &R, err, errlen) != VG_OK) return VG_ERR;
+        x->first_i = i - R.first;
+    }
+    if (x29_feed(x, content, (size_t)s->c_n, R.size)) { sr_seterr(err, errlen, "rar: the exact encoder failed"); return VG_ERR; }
+    if (R.x < x->pk_at || R.x + s->n > x->pk_at + x->pkn) { sr_seterr(err, errlen, "rar: the exact encoder does not reach the segment's bytes"); return VG_ERR; }
+    const size_t skip = (size_t)(R.x - x->pk_at);
+    memcpy(out, x->pk + skip, (size_t)s->n);
+    const size_t used = skip + (size_t)s->n;
+    memmove(x->pk, x->pk + used, x->pkn - used);
+    x->pkn -= used;
+    x->pk_at += used;
+    return VG_OK;
+}
+
+static int gen9(void *st, sr_src *src, uint64_t i, const sr_seg *s, const unsigned char *c, const unsigned char *r, unsigned char *o, char *e, size_t el)
+{
+    if (s->kind == K_X29) return gen_x29(st, src, i, s, c, r, o, e, el);
+    return gen7(st, src, i, s, c, r, o, e, el);
+}
+static int check9(const sr_seg *s, char *err, size_t errlen)
+{
+    if (s->kind == K_X29) {
+        if (s->arg == 0 && s->r_n >= 8 && s->n && s->n <= SR_MAX_SEG && s->c_n <= SR_MAX_SEG) return VG_OK;
+        sr_seterr(err, errlen, "rar: a segment's sizes do not fit its kind");
+        return VG_ERR;
+    }
+    return check7(s, err, errlen);
+}
+static const sr_plugin SP9 = { "rar", { 'V', 'G', 'R', 'A', 'R', '0', '0', '9' }, 9, gen9, g3_new, g3_free, check9 };
+
+/* ---- version 9's decode of one such file: decoded by rar3.h, made again by rar29x.h as it goes, cut into segments ---- */
+
+typedef struct x29blk { uint64_t ps, pe, cs, ce; unsigned char st[R29X_STATE_MAX]; size_t stn; } x29blk;
+
+typedef struct x29p {
+    sr_build *b; const vg_reader *c; const rarc *a; const rfile *f;
+    int ext;
+    size_t p0, p1;                 /* the file's pieces a->p[p0, p1) (RAW pieces between them included) */
+    size_t rd_piece; uint64_t rd_at;
+    size_t next_piece;             /* the next piece of p0..p1 not yet in the record */
+    uint64_t *poff; size_t npo;    /* per data piece: its first packed offset in the file's stream; [npo]: the end */
+    size_t *pidx;                  /* per data piece: its index in a->p */
+    int profile; uint32_t dict;
+    r29x *e;                       /* the planning encoder (its output only counted) */
+    uint64_t pout;
+    unsigned char cur_st[R29X_STATE_MAX]; size_t cur_stn;   /* the state at the start of the block in progress */
+    uint64_t cur_ps, cur_cs;
+    x29blk last;                   /* the last block finished */
+    int have_last;
+    /* the segment being built */
+    uint64_t sx, sa;
+    unsigned char sst[R29X_STATE_MAX]; size_t sstn;
+    int cut;                       /* its end is decided: */
+    uint64_t cx, ca;               /*   its packed end and content end */
+    unsigned char nst[R29X_STATE_MAX]; size_t nstn;   /*   the next segment's restart point */
+    unsigned char *cb; size_t cbn, cbcap;   /* content from sa on */
+    unsigned char *orig; size_t origcap;
+    uint64_t nseg, first_seg, prev_seg;
+    uint32_t crc;
+    char *err; size_t errlen;
+    int failed;
+} x29p;
+
+static int x29p_read(void *ctx, uint8_t *buf, size_t n)
+{
+    x29p *P = ctx;
+    while (n) {
+        while (P->rd_piece < P->p1 && (P->a->p[P->rd_piece].file == UINT32_MAX || P->rd_at >= P->a->p[P->rd_piece].n)) { P->rd_piece++; P->rd_at = 0; }
+        if (P->rd_piece >= P->p1) return -1;
+        const rpiece *p = &P->a->p[P->rd_piece];
+        uint64_t k = p->n - P->rd_at;
+        if (k > n) k = n;
+        if (sr_rd(P->c, p->at + P->rd_at, buf, (size_t)k) != VG_OK) return -1;
+        buf += k; n -= (size_t)k; P->rd_at += k;
+    }
+    return 0;
+}
+
+static int x29p_count(void *ctx, const uint8_t *p, size_t n) { (void)p; ((x29p *)ctx)->pout += n; return 0; }
+
+/* the next boundary a segment may not cross: the end of the data piece holding packed byte x */
+static uint64_t x29_piece_end(const x29p *P, uint64_t x)
+{
+    for (size_t k = 0; k < P->npo; ++k) if (x < P->poff[k + 1]) return P->poff[k + 1];
+    return P->poff[P->npo];
+}
+
+/* decides the current segment's end when the last block finished allows it (1: decided) */
+static void x29_decide(x29p *P)
+{
+    if (P->cut || !P->have_last || P->sx >= P->poff[P->npo]) return;
+    const x29blk *k = &P->last;
+    const uint64_t V = x29_piece_end(P, P->sx);
+    if (V <= k->pe) {
+        /* the piece ends inside (or at the end of) this block: the segment ends there */
+        P->cut = 1; P->cx = V;
+        P->ca = k->ce + X29_LOOK < P->f->unp ? k->ce + X29_LOOK : P->f->unp;
+        if (V < k->pe) { memcpy(P->nst, k->st, k->stn); P->nstn = k->stn; }
+        else { memcpy(P->nst, P->cur_st, P->cur_stn); P->nstn = P->cur_stn; }
+        return;
+    }
+    if (k->pe - P->sx >= X29_PSEG || k->ce - P->sa >= X29_CSEG) {
+        P->cut = 1; P->cx = k->pe;
+        P->ca = k->ce + X29_LOOK < P->f->unp ? k->ce + X29_LOOK : P->f->unp;
+        memcpy(P->nst, P->cur_st, P->cur_stn); P->nstn = P->cur_stn;
+    }
+}
+
+/* the RAW pieces before data piece index pi go into the record */
+static int x29_upto(x29p *P, size_t pi)
+{
+    while (P->next_piece < pi) {
+        const rpiece *p = &P->a->p[P->next_piece];
+        if (p->file != UINT32_MAX) return -1;
+        if (emit_raw(P->b, P->c, P->a, P->ext, p->at, p->n, P->err, P->errlen) != VG_OK) return -1;
+        P->next_piece++;
+    }
+    return 0;
+}
+
+/* puts the decided segment when its content is all here */
+static int x29_emit(x29p *P)
+{
+    while (P->cut && P->sa + P->cbn >= P->ca) {
+        /* the data piece it lies in, and the RAW pieces before it */
+        size_t k = 0;
+        while (k < P->npo && P->sx >= P->poff[k + 1]) ++k;
+        if (getenv("X29DBG")) fprintf(stderr, "emit sx %llu cx %llu sa %llu ca %llu cbn %zu k %zu npo %zu poff[k+1] %llu\n", (unsigned long long)P->sx, (unsigned long long)P->cx, (unsigned long long)P->sa, (unsigned long long)P->ca, P->cbn, k, P->npo, (unsigned long long)(k < P->npo ? P->poff[k + 1] : 0));
+        if (k >= P->npo || P->cx > P->poff[k + 1]) { sr_seterr(P->err, P->errlen, "rar: a K_X29 segment runs over a piece"); return -1; }
+        if (x29_upto(P, P->pidx[k])) return -1;
+        const rpiece *pc = &P->a->p[P->pidx[k]];
+        const size_t n = (size_t)(P->cx - P->sx), cn = (size_t)(P->ca - P->sa);
+        if (P->origcap < n) { unsigned char *q = realloc(P->orig, n); if (!q) { sr_seterr(P->err, P->errlen, "rar: out of memory"); return -1; } P->orig = q; P->origcap = n; }
+        if (sr_rd(P->c, pc->at + (P->sx - P->poff[k]), P->orig, n) != VG_OK) { sr_seterr(P->err, P->errlen, "rar: the container does not read"); return -1; }
+        unsigned char rec[80 + R29X_STATE_MAX];
+        size_t rn = 0;
+        const uint64_t idx = sr_build_count(P->b);
+        if (P->nseg == 0) P->first_seg = idx;
+        rn += sr_put_v(rec + rn, 1);
+        rn += sr_put_v(rec + rn, (uint64_t)P->profile);
+        rn += sr_put_v(rec + rn, P->dict);
+        rn += sr_put_v(rec + rn, P->f->unp);
+        rn += sr_put_v(rec + rn, P->sx);
+        rn += sr_put_v(rec + rn, P->sa);
+        rn += sr_put_v(rec + rn, P->nseg ? idx - P->prev_seg : 0);
+        rn += sr_put_v(rec + rn, idx - P->first_seg);
+        if (P->sx) { memcpy(rec + rn, P->sst, P->sstn); rn += P->sstn; }
+        int r = sr_check(P->b, idx, K_X29, 0, P->orig, n, P->cb, cn, rec, rn, P->err, P->errlen);
+        if (r < 0) return -1;
+        if (!r) {
+            sr_seterr(P->err, P->errlen, "rar: a file compressed by WinRAR -m%u is not made again exactly by the encoder version 9 found for it "
+                      "(packed bytes %llu to %llu): version 9 keeps no parse or packed bytes", P->f->method - 0x30,
+                      (unsigned long long)P->sx, (unsigned long long)P->cx);
+            return -1;
+        }
+        if (sr_put(P->b, K_X29, 0, n, P->cb, cn, rec, rn, P->err, P->errlen) != VG_OK) return -1;
+        P->prev_seg = idx;
+        P->nseg++;
+        memmove(P->cb, P->cb + cn, P->cbn - cn);
+        P->cbn -= cn;
+        P->sx = P->cx; P->sa = P->ca;
+        memcpy(P->sst, P->nst, P->nstn); P->sstn = P->nstn;
+        P->cut = 0;
+        if (P->sx == P->poff[k + 1]) P->next_piece = P->pidx[k] + 1;
+        x29_decide(P);
+    }
+    return 0;
+}
+
+/* after each block of the planning encoder */
+static int x29_block(x29p *P)
+{
+    x29blk *k = &P->last;
+    k->ps = P->cur_ps; k->cs = P->cur_cs;
+    memcpy(k->st, P->cur_st, P->cur_stn); k->stn = P->cur_stn;
+    k->pe = r29x_outn(P->e);
+    P->cur_stn = r29x_state(P->e, P->cur_st);
+    if (!P->cur_stn) { sr_seterr(P->err, P->errlen, "rar: the exact encoder gives no restart point"); return -1; }
+    k->ce = r29x_state_pos(P->cur_st, P->cur_stn);
+    P->cur_ps = r29x_state_out(P->cur_st, P->cur_stn);
+    P->cur_cs = k->ce;
+    P->have_last = 1;
+    x29_decide(P);
+    return 0;
+}
+
+static int x29p_out(void *ctx, const uint8_t *p, size_t n)
+{
+    x29p *P = ctx;
+    if (P->failed) return -1;
+    P->crc = (uint32_t)crc32(P->crc, p, (uInt)n);
+    if (P->cbcap - P->cbn < n) {
+        size_t c = P->cbcap ? P->cbcap : (1u << 20);
+        while (c - P->cbn < n) c *= 2;
+        unsigned char *q = realloc(P->cb, c);
+        if (!q) { P->failed = 1; sr_seterr(P->err, P->errlen, "rar: out of memory"); return -1; }
+        P->cb = q; P->cbcap = c;
+    }
+    memcpy(P->cb + P->cbn, p, n);
+    P->cbn += n;
+    size_t used = 0;
+    while (used < n) {
+        int r = r29x_put(P->e, p + used, n - used, x29p_count, P);
+        if (r < 0) { P->failed = 1; sr_seterr(P->err, P->errlen, "rar: the exact encoder failed"); return -1; }
+        used += r29x_used(P->e);
+        if (r == 1 && x29_block(P)) { P->failed = 1; return -1; }
+        if (r == 0) break;
+    }
+    if (x29_emit(P)) { P->failed = 1; return -1; }
+    return 0;
+}
+
+/* a file version 9 makes with an exact encoder: pieces a->p[i0, i1) (its last data piece at i1 - 1) */
+static int x29_file(sr_build *b, const vg_reader *c, const rarc *a, size_t i0, size_t i1, int ext, int profile, r3_dec **dd,
+                    char *err, size_t errlen)
+{
+    (void)dd;
+    r3_dec *dx = NULL, **d = &dx;   /* a decoder of its own (no record, not solid) */
+    const rfile *f = &a->f[a->p[i0].file];
+    x29p P;
+    memset(&P, 0, sizeof P);
+    P.b = b; P.c = c; P.a = a; P.f = f; P.ext = ext; P.p0 = i0; P.p1 = i1; P.rd_piece = i0; P.next_piece = i0;
+    P.profile = profile; P.dict = f->dict >= 4096 ? (4u << 20) : f->dict << 10;
+    P.err = err; P.errlen = errlen;
+    int rc = VG_ERR;
+    size_t nd = 0;
+    for (size_t q = i0; q < i1; ++q) if (a->p[q].file != UINT32_MAX) nd++;
+    P.poff = malloc((nd + 1) * sizeof *P.poff);
+    P.pidx = malloc((nd ? nd : 1) * sizeof *P.pidx);
+    if (!P.poff || !P.pidx) { sr_seterr(err, errlen, "rar: out of memory"); goto done; }
+    {
+        uint64_t o = 0;
+        for (size_t q = i0; q < i1; ++q) if (a->p[q].file != UINT32_MAX) { P.poff[P.npo] = o; P.pidx[P.npo++] = q; o += a->p[q].n; }
+        P.poff[P.npo] = o;
+        if (o != f->data) { sr_seterr(err, errlen, "rar: a file's pieces are not its packed size"); goto done; }
+    }
+    if (!(P.e = r29x_new(profile, P.dict, f->unp))) { sr_seterr(err, errlen, "rar: out of memory"); goto done; }
+    r29x_stop_at_blocks(P.e, 1);
+    P.cur_ps = 0; P.cur_cs = 0; P.cur_stn = 0;   /* the first block: no restart point needed (X 0) */
+    if (!*d && !(*d = r3_new(4u << 20, 0, 0))) { sr_seterr(err, errlen, "rar: out of memory"); goto done; }
+    {
+        r3_input in = { &P, x29p_read };
+        r3_sink sink = { &P, x29p_out, NULL };
+        if (r3_file(*d, &in, f->data, f->unp, 0, NULL, 0, &sink, err, errlen) != 0) { if (!P.failed && !err[0]) sr_seterr(err, errlen, "rar: the file does not decode"); goto done; }
+    }
+    if (f->hascrc && P.crc != f->crc) { sr_seterr(err, errlen, "rar: a decoded file's CRC-32 does not hold (%08x, its header %08x)", P.crc, f->crc); goto done; }
+    /* the planning encoder's last block and end */
+    for (;;) {
+        int r = r29x_put(P.e, NULL, 0, x29p_count, &P);
+        if (r < 0) { sr_seterr(err, errlen, "rar: the exact encoder failed"); goto done; }
+        if (r == 1) { if (x29_block(&P)) goto done; if (x29_emit(&P)) goto done; continue; }
+        break;
+    }
+    r29x_stop_at_blocks(P.e, 0);
+    if (r29x_end(P.e, x29p_count, &P)) { sr_seterr(err, errlen, "rar: the exact encoder failed"); goto done; }
+    if (P.pout != f->data) {
+        sr_seterr(err, errlen, "rar: the exact encoder makes %llu packed bytes, the file has %llu: version 9 keeps no parse or packed bytes",
+                  (unsigned long long)P.pout, (unsigned long long)f->data);
+        goto done;
+    }
+    /* the last block: from the restart point in progress to the stream's end */
+    P.last.ps = P.cur_ps; P.last.cs = P.cur_cs; memcpy(P.last.st, P.cur_st, P.cur_stn); P.last.stn = P.cur_stn;
+    P.last.pe = P.pout; P.last.ce = f->unp; P.have_last = 1;
+    while (P.sx < f->data) {
+        if (!P.cut) {
+            const uint64_t V = x29_piece_end(&P, P.sx);
+            P.cut = 1; P.cx = V; P.ca = f->unp;
+            memcpy(P.nst, P.last.st, P.last.stn); P.nstn = P.last.stn;
+        }
+        if (x29_emit(&P)) goto done;
+    }
+    if (x29_upto(&P, i1)) goto done;
+    rc = VG_OK;
+done:
+    r29x_free(P.e);
+    r3_free(dx);
+    free(P.poff); free(P.pidx); free(P.cb); free(P.orig);
+    return rc;
+}
+
 static int decode_vn(const vg_reader *c, int v, vg_writer *content, vg_writer *record, char *err, size_t errlen)
 {
     int v3 = v == 3 || v >= 5, ext = v >= 4;   /* v3: R3LZ/2 units over a kept window; ext: versions 4 to 6's kinds */
@@ -1825,14 +2236,21 @@ static int decode_vn(const vg_reader *c, int v, vg_writer *content, vg_writer *r
     uint64_t *cuts = NULL;
     if (check_vx(&a, v >= 6, err, errlen) != VG_OK) goto done;
     if (a.nofb)
-        for (size_t i = 0; i < a.nf; ++i)
-            if (!stored(&a.f[i])) {
+        for (size_t i = 0; i < a.nf; ++i) {
+            if (!stored(&a.f[i]) && v >= 9 && !a.f[i].enc && coded29(&a.f[i]) && !x29_profile(&a.f[i], a.f[i].solid)) {
+                /* (version 9) a RAR 2.9 stream no exact encoder here makes */
+                sr_seterr(err, errlen, "rar: a file compressed by WinRAR method %u, dictionary %u KiB%s: version 9 makes WinRAR 3.50-4.11's -m1 "
+                          "with the 64 KiB dictionary again exactly and no other, and keeps no parse or packed bytes",
+                          a.f[i].method - 0x30, a.f[i].dict, a.f[i].solid ? ", solid" : "");
+                goto done;
+            } else if (!stored(&a.f[i]) && !(v >= 9 && !a.f[i].enc && coded29(&a.f[i]))) {
                 /* (version 8: no fallback) every compressed file's record would keep its parse or its packed bytes */
                 sr_seterr(err, errlen, "rar: a compressed file (%s, method %u): no encoder here makes RAR's compression again exactly, "
-                          "and version 8 keeps no parse or packed bytes", a.f[i].rar5 ? "RAR5" : "RAR4", a.f[i].method);
+                          "and version %d keeps no parse or packed bytes", a.f[i].rar5 ? "RAR5" : "RAR4", a.f[i].method, v);
                 goto done;
             }
-    if (!(b = sr_build_new(v == 2 ? &SP2 : v == 3 ? &SP3 : v == 4 ? &SP4 : v == 5 ? &SP5 : v == 6 ? &SP6 : &SP7, content, record, NULL, 0, err, errlen))) goto done;
+        }
+    if (!(b = sr_build_new(v == 2 ? &SP2 : v == 3 ? &SP3 : v == 4 ? &SP4 : v == 5 ? &SP5 : v == 6 ? &SP6 : v >= 9 ? &SP9 : &SP7, content, record, NULL, 0, err, errlen))) goto done;
     sr_build_container(b, c);
     int decoded_before = 0, decoded20 = 0, ppm_ok = 0;
     uint64_t ppm_last = 0;
@@ -1858,6 +2276,13 @@ static int decode_vn(const vg_reader *c, int v, vg_writer *content, vg_writer *r
         for (; j < a.np; ++j) {
             if (a.p[j].file == p->file) { last = j; ndata++; }
             else if (a.p[j].file != UINT32_MAX) break;
+        }
+        if (v >= 9) {
+            /* (version 9) made again by an exact encoder, or refused */
+            if (x29_file(b, c, &a, i, last + 1, ext, x29_profile(f, f->solid), &d, err, errlen) != VG_OK) goto done;
+            decoded_before = 1;
+            i = last + 1;
+            continue;
         }
         memset(&F, 0, sizeof F);
         F.c = c; F.a = &a; F.b = b; F.p0 = i; F.p1 = last + 1; F.next = i; F.rd_piece = i;
@@ -2184,4 +2609,56 @@ const vg_plugin vg_plugin_rar8 = {
     rar_encoder_close,
     0, NULL, NULL, NULL, NULL   /* no side inputs: a set's volumes are the container */,
     .record_kept = rar7_record_kept
+};
+
+/* ==== version 9 (arc-rarexact): see VERSION 9 at the top of this file ============================================== */
+
+static int rar_list9(const vg_reader *c, vg_member_fn fn, void *user, char *err, size_t errlen) { return list_v(c, 9, fn, user, err, errlen); }
+static int decode_v9(const vg_reader *c, vg_writer *content, vg_writer *record, char *err, size_t errlen) { return decode_vn(c, 9, content, record, err, errlen); }
+
+/* a record's layout by its trailer magic: 7 (RAR/7, what version 8 writes) or 9 (RAR/9); 0 otherwise */
+static int rec_layout(const vg_reader *r)
+{
+    unsigned char m[8];
+    if (r->size < SR_TRAILER || sr_rd(r, r->size - SR_TRAILER, m, 8) != VG_OK) return 0;
+    if (!memcmp(m, SP7.magic, 8)) return 7;
+    if (!memcmp(m, SP9.magic, 8)) return 9;
+    return 0;
+}
+
+#define RAR_X29 (1u << (K_X29 - SR_CODED))
+static uint64_t rar9_record_kept(const vg_reader *record)
+{
+    int l = rec_layout(record);
+    if (l == 7) return rar7_record_kept(record);
+    if (l == 9) return sr_record_kept(&SP9, record, RAR_RR | RAR_X29, rar_kept_seg);
+    return UINT64_MAX;
+}
+static uint64_t rar_encoded_size9(const vg_reader *ct, const vg_reader *r, char *e, size_t el)
+{
+    return sr_encoded_size(rec_layout(r) == 7 ? &SP7 : &SP9, ct, r, e, el);
+}
+static void *rar_encoder_open9(const vg_reader *ct, const vg_reader *r, char *e, size_t el)
+{
+    const uint64_t k = rar9_record_kept(r);
+    if (k != 0 && k != UINT64_MAX) { sr_seterr(e, el, "rar: the record keeps %llu bytes (a fallback): version 9 closes no fallback", (unsigned long long)k); return NULL; }
+    return sr_enc_open(rec_layout(r) == 7 ? &SP7 : &SP9, ct, r, e, el);
+}
+
+const vg_plugin vg_plugin_rar9 = {
+    VG_PLUGIN_ABI,
+    "RAR",
+    9,
+    "RAR archive or volume set as version 8 (stored files, recovery records, DxWnd's encrypted stored files made again "
+    "exactly; an archive cut short refused), and files compressed by WinRAR 3.50-4.11's -m1 with the 64 KiB dictionary "
+    "made again by an exact encoder found by differential testing (FIFA 12's 70 volumes); any other compression refused",
+    rar_recognise,
+    rar_list9,
+    decode_v9,
+    rar_encoded_size9,
+    rar_encoder_open9,
+    rar_encode,
+    rar_encoder_close,
+    0, NULL, NULL, NULL, NULL   /* no side inputs: a set's volumes are the container */,
+    .record_kept = rar9_record_kept
 };

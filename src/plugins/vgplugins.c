@@ -602,6 +602,9 @@ extern const vg_plugin vg_plugin_zip7;
 extern const vg_plugin vg_plugin_zstd3;
 extern const vg_plugin vg_plugin_zstddict3;
 /* (end arc-zstdlevels) */
+/* arc-rarexact */
+extern const vg_plugin vg_plugin_rar9;
+/* (end arc-rarexact) */
 /* (end archives-1221) */
 const vg_plugin *const vg_plugins[] = {
     &vg_plugin_acbao,
@@ -891,6 +894,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_rar6,
     &vg_plugin_rar7,
     &vg_plugin_rar8,
+    &vg_plugin_rar9,   /* arc-rarexact */
     &vg_plugin_rarc,
     &vg_plugin_razip,
     &vg_plugin_rbf,
