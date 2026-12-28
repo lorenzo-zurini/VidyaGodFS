@@ -39,6 +39,13 @@ size_t lzo1x1_compress(const unsigned char *in, size_t n, unsigned char *out, si
 {
     uint32_t *dic = calloc(D_MASK + 1u, sizeof *dic);   /* a place + 1; 0: empty */
     if (!dic) return 0;
+    size_t r = lzo1x1_compress_dict(in, n, out, cap, dic);
+    free(dic);
+    return r;
+}
+
+size_t lzo1x1_compress_dict(const unsigned char *in, size_t n, unsigned char *out, size_t cap, uint32_t *dic)
+{
     ob o = { out, out + cap, 0 };
     size_t ip = 4, ii = 0;
     const size_t ip_end = n > 13 ? n - 13 : 0;
@@ -81,7 +88,6 @@ size_t lzo1x1_compress(const unsigned char *in, size_t n, unsigned char *out, si
         ip += L;
         ii = ip;
     }
-    free(dic);
     if (!o.bad) lits(&o, out, in, ii, n - ii, 1);
     if (o.bad || o.e - o.p < 3) return 0;
     *o.p++ = 0x11; *o.p++ = 0; *o.p++ = 0;

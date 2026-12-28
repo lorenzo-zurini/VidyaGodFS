@@ -603,6 +603,8 @@ extern const vg_plugin vg_plugin_zstd3;
 extern const vg_plugin vg_plugin_zstddict3;
 /* (end arc-zstdlevels) */
 /* arc-lzo8 */
+extern const vg_plugin vg_plugin_forge3;
+extern const vg_plugin vg_plugin_ozlb3;
 extern const vg_plugin vg_plugin_rfa3;
 /* (end arc-lzo8) */
 /* (end archives-1221) */
@@ -740,6 +742,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_fodat2,
     &vg_plugin_forge,
     &vg_plugin_forge2,
+    &vg_plugin_forge3,   /* arc-lzo8 */
     &vg_plugin_forgedb,
     &vg_plugin_fpdat,
     &vg_plugin_fpdath,
@@ -859,6 +862,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_opck,
     &vg_plugin_ozlb,
     &vg_plugin_ozlb2,
+    &vg_plugin_ozlb3,   /* arc-lzo8 */
     &vg_plugin_p3dpng,
     &vg_plugin_p5ck,
     &vg_plugin_pdbembed,
