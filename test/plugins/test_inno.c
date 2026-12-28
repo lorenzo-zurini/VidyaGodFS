@@ -20,6 +20,7 @@
 #include "ptest.h"
 #include "lzmaenc.h"
 #include "md5.h"
+#include "dgofl.h"
 
 #include <zlib.h>
 
@@ -870,8 +871,25 @@ static void test_innoexe2(void)
 
 /* a zlib stream of p as GOG's builds make them (zlib, one call); odd: the level changed halfway (no single zlib setting
  * makes it: the family misses, a fallback unit takes it) */
+static int g_gopart;   /* (INNOEXE 4's case) parts as GOG's newer builds make them: Go's compress/flate at level 6 */
+typedef struct gpull { const unsigned char *p; size_t n, at; } gpull;
+static int gpull_fn(void *ctx, uint8_t *buf, size_t n) { gpull *g = ctx; if (n > g->n - g->at) return -1; memcpy(buf, g->p + g->at, n); g->at += n; return 0; }
 static void zpart(ptest_buf *out, const unsigned char *p, size_t n, int level, int odd)
 {
+    if (g_gopart) {
+        /* compress/zlib's header for level 6, Go's deflate, the Adler-32 */
+        const unsigned char h[2] = { 0x78, 0x9c };
+        putn(out, h, 2);
+        gpull g = { p, n, 0 };
+        dgofl *e = dgofl_new(6, n, gpull_fn, &g);
+        for (;;) { const uint8_t *q; size_t k; if (!e || dgofl_more(e, &q, &k) <= 0) break; putn(out, q, k); }
+        dgofl_free(e);
+        uLong ad = adler32(adler32(0, Z_NULL, 0), p, (uInt)n);
+        const unsigned char t[4] = { (unsigned char)(ad >> 24), (unsigned char)(ad >> 16), (unsigned char)(ad >> 8), (unsigned char)ad };
+        putn(out, t, 4);
+        (void)level; (void)odd;
+        return;
+    }
     size_t cap = n + n / 100 + 4096;
     unsigned char *z = malloc(cap);
     z_stream s; memset(&s, 0, sizeof s);
@@ -1208,6 +1226,115 @@ static void test_innoexe3(void)
 }
 
 /* ------------------------------------------------------------------------------------------------------------------ */
+/* INNOEXE 4 and INNO 3: no fallback; Go-made Galaxy parts (arc-deflatezoo)                                             */
+
+static void test_innoexe4(void)
+{
+    const vg_plugin *P4 = &vg_plugin_innoexe4, *P3 = &vg_plugin_innoexe3;
+    CHECK(vg_plugin_find("INNOEXE", 4) == P4 && vg_plugin_find("INNO", 3) == &vg_plugin_inno3);
+    /* zlib-made parts with one part no zlib setting makes (the level changed halfway): version 3 keeps it as a fallback
+     * unit, version 4 refuses the installer */
+    {
+        gxi G; inst I;
+        gx_build(&G, &I);
+        run R3, R4;
+        CHECK(decode_with(P3, &I, &R3) == VG_OK);
+        CHECK(decode_with(P4, &I, &R4) == VG_ERR && strstr(R4.err, "GOG Galaxy part"));
+        fprintf(stderr, "  INNOEXE 4 refuses the zlib part no setting makes: %s\n", R4.err);
+        /* version 4's encoder still closes version 3's layout 2 record, which keeps bytes (record_kept counts them) */
+        CHECK(encode_with(P4, &I, &R3));
+        ptest_mem km;
+        vg_reader kr = ptest_reader(&km, R3.record.p, R3.record.n);
+        uint64_t k3 = P4->record_kept(&kr);
+        CHECK(k3 > 0 && k3 != UINT64_MAX);
+        free(R3.content.p); free(R3.record.p); free(R4.content.p); free(R4.record.p);
+        gx_free(&G, &I);
+    }
+    /* Go-made parts (GOG's newer builds): version 4 makes every part again exactly as a Go unit */
+    g_gopart = 1;
+    gxi G; inst I;
+    gx_build(&G, &I);
+    run R4, R3;
+    int rc = decode_with(P4, &I, &R4);
+    if (rc) fprintf(stderr, "  INNOEXE 4 decode: %s\n", R4.err);
+    CHECK(rc == VG_OK);
+    CHECK(decode_with(P3, &I, &R3) == VG_OK);
+    fprintf(stderr, "INNOEXE 4 (Go-made Galaxy parts): installer %zu bytes; record %zu (INNOEXE 3: %zu)\n", I.exe.n, R4.record.n, R3.record.n);
+    CHECK(R4.record.n < R3.record.n);
+    /* the same members as version 3 */
+    int same = R4.L.n == R3.L.n;
+    for (int i = 0; same && i < R4.L.n && i < 64; i++) same = strcmp(R4.L.paths[i], R3.L.paths[i]) == 0 && R4.L.size[i] == R3.L.size[i];
+    CHECK(same);
+    CHECK(joined_is(P4, &I, &R4, "{app}/DATA/BIG.DAT", G.whole[1], G.wn[1], 3));
+    CHECK(joined_is(P4, &I, &R4, "{app}/readme.txt", G.whole[0], G.wn[0], 1));
+    /* layout 3: version 4 closes it, version 3 does not; record_kept 0; version 3's record_kept is NULL */
+    CHECK(encode_with(P4, &I, &R4));
+    CHECK(!encode_with(P3, &I, &R4) && !encode_with(&vg_plugin_innoexe2, &I, &R4));
+    CHECK(encode_with(P4, &I, &R3));
+    {
+        ptest_mem km;
+        vg_reader kr = ptest_reader(&km, R4.record.p, R4.record.n);
+        CHECK(P4->record_kept(&kr) == 0);
+        kr = ptest_reader(&km, R4.record.p, R4.record.n);
+        CHECK(vg_plugin_inno3.record_kept(&kr) == UINT64_MAX);   /* (the other INNO plugin's record) */
+    }
+    /* a damaged record: never a crash; a family or Go unit's bytes are checked */
+    for (int t = 0; t < 40; t++) {
+        ptest_buf rb = { 0 };
+        putn(&rb, R4.record.p, R4.record.n);
+        rb.p[rnd() % (rb.n - 24)] ^= (unsigned char)(1u << (rnd() % 8));
+        ptest_mem mc, mr;
+        vg_reader c = ptest_reader(&mc, R4.content.p, R4.content.n), r = ptest_reader(&mr, rb.p, rb.n);
+        char err[256];
+        void *E = P4->encoder_open(&c, &r, err, sizeof err);
+        if (E) { unsigned char *o = malloc(I.exe.n); (void)P4->encode(E, 0, o, I.exe.n, err, sizeof err); free(o); P4->encoder_close(E); }
+        free(rb.p);
+    }
+    free(R4.content.p); free(R4.record.p); free(R3.content.p); free(R3.record.p);
+    gx_free(&G, &I);
+    /* INNO 3: the Go-made installer in slices */
+    {
+        gxi H; inst J;
+        gx_build(&H, &J);
+        free(J.exe.p); free(J.data.p);
+        g_scripts = H.sp;
+        build(&J, H.F, H.nf, H.D, H.nd, 1, 100000, 4, "Inno Setup Setup Data (5.6.2) (u)");
+        g_scripts = NULL;
+        const vg_plugin *Q = &vg_plugin_inno3;
+        run Rs; memset(&Rs, 0, sizeof Rs);
+        ptest_mem mc, ms;
+        vg_reader c = ptest_reader(&mc, J.data.p, J.data.n), sd = ptest_reader(&ms, J.exe.p, J.exe.n);
+        vg_writer wc = ptest_writer(&Rs.content), wr = ptest_writer(&Rs.record);
+        int r3 = Q->decode_sides(&c, &sd, &wc, &wr, Rs.err, sizeof Rs.err);
+        if (r3) fprintf(stderr, "  INNO 3 decode: %s\n", Rs.err);
+        CHECK(r3 == VG_OK);
+        char err[256];
+        ptest_mem cm, rm;
+        vg_reader cr = ptest_reader(&cm, Rs.content.p, Rs.content.n), rr = ptest_reader(&rm, Rs.record.p, Rs.record.n);
+        CHECK(Q->encoded_size_sides(&cr, &rr, &sd, err, sizeof err) == J.data.n);
+        CHECK(vg_plugin_inno2.encoder_open_sides(&cr, &rr, &sd, err, sizeof err) == NULL);
+        CHECK(Q->record_kept(&rr) == 0);
+        void *E = Q->encoder_open_sides(&cr, &rr, &sd, err, sizeof err);
+        unsigned char *o = malloc(J.data.n);
+        CHECK(E && Q->encode(E, 0, o, J.data.n, err, sizeof err) == VG_OK && memcmp(o, J.data.p, J.data.n) == 0);
+        for (int t = 0; E && t < 100; t++) {
+            uint64_t a = rnd() % J.data.n, n = 1 + rnd() % 3000;
+            if (n > J.data.n - a) n = J.data.n - a;
+            if (Q->encode(E, a, o, n, err, sizeof err) != VG_OK || memcmp(o, J.data.p + a, n) != 0) { CHECK(0); break; }
+        }
+        if (E) Q->encoder_close(E);
+        /* INNO 2 takes it too, with fallback units */
+        run R2; memset(&R2, 0, sizeof R2);
+        vg_writer wc2 = ptest_writer(&R2.content), wr2 = ptest_writer(&R2.record);
+        CHECK(vg_plugin_inno2.decode_sides(&c, &sd, &wc2, &wr2, R2.err, sizeof R2.err) == VG_OK && R2.record.n > Rs.record.n);
+        fprintf(stderr, "INNO 3 (Go-made Galaxy parts, slices): record %zu (INNO 2: %zu)\n", Rs.record.n, R2.record.n);
+        free(o); free(Rs.content.p); free(Rs.record.p); free(R2.content.p); free(R2.record.p);
+        gx_free(&H, &J);
+    }
+    g_gopart = 0;
+}
+
+/* ------------------------------------------------------------------------------------------------------------------ */
 /* real installers                                                                                                      */
 
 typedef struct fset { int n; int fd[64]; uint64_t base[65], size; } fset;
@@ -1373,6 +1500,7 @@ int main(int argc, char **argv)
     if (argc == 2 && strcmp(argv[1], "versions") == 0) { test_versions(); test_refusals6(); return PTEST_DONE(); }
     if (argc == 2 && strcmp(argv[1], "dataless") == 0) { test_dataless(); return PTEST_DONE(); }
     if (argc == 2 && strcmp(argv[1], "galaxy") == 0) { test_innoexe3(); return PTEST_DONE(); }
+    if (argc == 2 && strcmp(argv[1], "galaxy4") == 0) { test_innoexe4(); return PTEST_DONE(); }
     CHECK(vg_plugin_find("INNO", 1) == &vg_plugin_inno && vg_plugin_find("INNOEXE", 1) == &vg_plugin_innoexe);
     CHECK(vg_plugin_inno.nsides == 1 && vg_plugin_innoexe.nsides == 0);
     test_synthetic(0, 0);
@@ -1383,6 +1511,7 @@ int main(int argc, char **argv)
     test_dataless();
     test_innoexe2();
     test_innoexe3();
+    test_innoexe4();
     test_versions();
     test_refusals6();
     test_structured_fuzz(argc > 1 ? atoi(argv[1]) : 150);
