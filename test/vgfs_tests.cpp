@@ -34,6 +34,7 @@
 #include "vgdeltaplugin.h"
 #include "vgseg.h"
 #include "segrec.h"   // (arc-reckept: record_kept of every record family)
+#include "rar29x.h"   // (arc-rarexact: the RAR 9 case packs its file with it)
 #include "xseg.h"
 #include "pview.h"
 #include "segs.h"
@@ -19789,6 +19790,7 @@ TEST(arc_cutshort_rar8_cab9_zip7_through_the_host) {
     }
 }
 
+<<<<<<< HEAD
 // ==========================================================================
 // arc-lzmazoo: VFS4A 4 through the host (its own test: test_vfs4a.c case_v4). A Metro 2033 archive whose two files are
 // QuickLZ 1.4 level 3 streams (qlz14.h: Metro's own compressor, in 128 KiB chunks as Metro's and in 20000-byte chunks:
@@ -19896,5 +19898,70 @@ TEST(arc_lzmazoo_xz4_and_lzip2_through_the_host) {
         if (L2) { vg_reader Rr{ &A.R, A.R.size(), ReadVec }; CHECK(L2->record_kept(&Rr) == 0); }
         NxCoded B = NxRound("LZIP", 1, M);
         CHECK(B.Ok && B.R.size() > M.size() - 100);   // version 1: the stream kept
+=======
+// arc-rarexact: a RAR4 archive of a file compressed as WinRAR 3.50-4.11's -m1 does (the stream made by rar29x, whose bytes
+// test_rar checks against RAR 3.93's known answers) goes through the host's container path with RAR 9: listed, made again
+// bit for bit by CodedSource, its record (layout RAR/9) keeping nothing; RAR 8 refuses it.
+TEST(arc_rarexact_rar9_m1_through_the_host) {
+    auto L16 = [](std::vector<uint8_t> &V, unsigned Y) { V.push_back(uint8_t(Y)); V.push_back(uint8_t(Y >> 8)); };
+    auto L32 = [](std::vector<uint8_t> &V, uint32_t Y) { for (int I = 0; I < 4; ++I) V.push_back(uint8_t(Y >> (8 * I))); };
+    std::vector<uint8_t> D(150000);
+    uint32_t X = 7;
+    for (size_t I = 0; I < D.size();) {   // random runs, copies from up to 40,000 bytes back, byte runs
+        X = X * 1103515245u + 12345u;
+        const size_t K = (X >> 16) % 3, N = std::min<size_t>(1 + (X >> 8) % 300, D.size() - I);
+        for (size_t J = 0; J < N; ++J) {
+            X = X * 1103515245u + 12345u;
+            D[I + J] = K == 0 || I < 300 ? uint8_t(X >> 16) : K == 1 ? D[I + J - 1 - (I > 40000 ? 39000 : I / 2)] : uint8_t(I);
+        }
+        I += N;
+    }
+    std::vector<uint8_t> Pk;
+    {
+        r29x *E = r29x_new(R29X_M1, 65536, D.size());
+        CHECK(E != nullptr);
+        if (!E) return;
+        auto Out = [](void *Ctx, const uint8_t *P, size_t N) -> int { auto *V = static_cast<std::vector<uint8_t> *>(Ctx); V->insert(V->end(), P, P + N); return 0; };
+        CHECK(r29x_put(E, D.data(), D.size(), Out, &Pk) == 0 && r29x_end(E, Out, &Pk) == 0);
+        r29x_free(E);
+    }
+    std::vector<uint8_t> Rar = { 'R', 'a', 'r', '!', 0x1A, 0x07, 0x00 };
+    auto Block = [&](unsigned Type, unsigned Flags, const std::vector<uint8_t> &H, const std::vector<uint8_t> &Data) {
+        std::vector<uint8_t> B = { 0, 0, uint8_t(Type) };
+        L16(B, Flags); L16(B, unsigned(7 + H.size()));
+        B.insert(B.end(), H.begin(), H.end());
+        const uint32_t C = uint32_t(crc32(0, B.data() + 2, uInt(B.size() - 2))) & 0xffff;
+        B[0] = uint8_t(C); B[1] = uint8_t(C >> 8);
+        Rar.insert(Rar.end(), B.begin(), B.end());
+        Rar.insert(Rar.end(), Data.begin(), Data.end());
+    };
+    Block(0x73, 0, std::vector<uint8_t>(6, 0), {});
+    {
+        std::vector<uint8_t> H;
+        L32(H, uint32_t(Pk.size())); L32(H, uint32_t(D.size())); H.push_back(2); L32(H, uint32_t(crc32(0, D.data(), uInt(D.size())))); L32(H, 0x5A3C2E11u);
+        const std::string Name = "iso\\image.iso";
+        H.push_back(29); H.push_back(0x31); L16(H, unsigned(Name.size())); L32(H, 0x20);
+        H.insert(H.end(), Name.begin(), Name.end());
+        Block(0x74, 0x8000, H, Pk);   // dictionary bits 0: 64 KiB
+    }
+    Block(0x7B, 0, {}, {});
+    NxCoded C = NxRound("RAR", 9, Rar);
+    const plugins::Member *M = NxFind(C.Ms, "iso/image.iso");
+    CHECK(C.Ok && M && M->size == D.size());
+    const vg_plugin *P = plugins::Find("RAR", 9);
+    CHECK(P != nullptr);
+    if (P) {
+        vg_reader Rr = PcReader(C.R);
+        CHECK(P->record_kept && P->record_kept(&Rr) == 0);
+        CHECK(C.R.size() >= 64 && std::memcmp(C.R.data() + C.R.size() - 64, "VGRAR009", 8) == 0);
+    }
+    const vg_plugin *P8 = plugins::Find("RAR", 8);
+    CHECK(P8 != nullptr);
+    if (P8) {
+        vg_reader Rd = PcReader(Rar);
+        PcW Cw, Rw; vg_writer CW{ &Cw, PcW::Put }, RW{ &Rw, PcW::Put };
+        char E[512] = "";
+        CHECK(P8->decode(&Rd, &CW, &RW, E, sizeof E) == VG_ERR);
+>>>>>>> 7464093
     }
 }
