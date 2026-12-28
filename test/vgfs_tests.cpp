@@ -5262,6 +5262,92 @@ TEST(zstd2_makes_world_of_goo_2_image_frames_again_through_the_host) {
 }
 
 // ==========================================================================
+// ZSTD 3 through the host (src/plugins/zstd.c; its own tests: test/plugins/test_zstd.c case_v3). A .zst of three frames
+// made the ways the library's were: zstd 1.5.7's level 7 by ZSTD_compress2 without the content size (OpenRCT2's .park
+// files), 1.5.5's level 19 by ZSTD_compress2 with a checksum (systemd's afl-corrupted-journals.tar.zst), and 1.5.2's level
+// 3 streamed as the zstd command line streams, its end with its last piece, over a content of whole blocks. ZSTD 3 decodes
+// it with a record of the index alone (layout 3, nothing kept), CodedSource makes it again bit for bit, ZSTD 2 refuses
+// it as a plugin gap, and neither version closes the other's record.
+// ==========================================================================
+TEST(zstd3_makes_ordinary_frames_of_four_releases_through_the_host) {
+    const vg_plugin *Z2 = plugins::Find("ZSTD", 2), *Z3 = plugins::Find("ZSTD", 3);
+    CHECK(Z2 != nullptr && Z3 != nullptr);
+    if (!Z2 || !Z3) return;
+    auto Text = [](size_t N, uint64_t S) {
+        static const char *K[] = { "ride", "guest", "path", "scenery", "track", "queue", "station", "price" };
+        std::vector<uint8_t> D;
+        while (D.size() < N) {
+            S = S * 6364136223846793005ull + 1442695040888963407ull;
+            std::string T = std::string(K[(S >> 33) % 8]) + "=" + std::to_string((S >> 40) % 700) + ";";
+            for (char C : T) if (D.size() < N) D.push_back(uint8_t(C));
+        }
+        return D;
+    };
+    const auto A = Text(500000, 1), B = Text(300000, 2), C = Text(262144, 3);
+    std::vector<uint8_t> F;
+    auto Once = [&F](size_t (*Fn)(const vgzs_cfg *, const void *, size_t, const void *, size_t, void *, size_t), vgzs_cfg Cf, const std::vector<uint8_t> &D) {
+        std::vector<uint8_t> O(D.size() + D.size() / 64 + 1024);
+        size_t N = Fn(&Cf, nullptr, 0, D.data(), D.size(), O.data(), O.size());
+        CHECK(N > 0);
+        F.insert(F.end(), O.begin(), O.begin() + N);
+    };
+    Once(zs157_enc_once, vgzs_cfg{ 7, VGZS_ATTACH, 0, 0, 0, A.size() }, A);
+    Once(zs155_enc_once, vgzs_cfg{ 19, VGZS_ATTACH, 1, 0, 1, B.size() }, B);
+    {
+        vgzs_cfg Cf{ 3, VGZS_ATTACH, 1, 0, 1, C.size() };
+        void *Z = zs152_enc_open(&Cf, nullptr, 0);
+        std::vector<uint8_t> O(C.size() + 4096);
+        size_t P = 0, M = 0, Used, Made;
+        int R = 0;
+        while (Z && P < C.size()) {
+            const size_t K = std::min<size_t>(131072, C.size() - P);
+            const int Last = P + K == C.size();
+            size_t Off = 0;
+            do { R = zs152_enc_step(Z, C.data() + P + Off, K - Off, &Used, O.data() + M, O.size() - M, &Made, Last); Off += Used; M += Made; } while (R == 0 && (Last || Off < K));
+            P += K;
+        }
+        if (Z) zs152_enc_close(Z);
+        CHECK(R == 1);
+        F.insert(F.end(), O.begin(), O.begin() + M);
+    }
+    std::vector<uint8_t> All = A;
+    All.insert(All.end(), B.begin(), B.end());
+    All.insert(All.end(), C.begin(), C.end());
+    struct W { std::vector<uint8_t> B; static int Put(void *Ctx, const void *Bytes, size_t Len) { auto *w = static_cast<W *>(Ctx); w->B.insert(w->B.end(), (const uint8_t *)Bytes, (const uint8_t *)Bytes + Len); return VG_OK; } };
+    auto Rd = [](std::vector<uint8_t> &V) { return vg_reader{ &V, V.size(), [](void *Cx, uint64_t At, void *Buf, size_t N) { std::memcpy(Buf, static_cast<std::vector<uint8_t> *>(Cx)->data() + At, N); return VG_OK; } }; };
+    W C3, R3, C2, R2;
+    vg_writer CW3{ &C3, W::Put }, RW3{ &R3, W::Put }, CW2{ &C2, W::Put }, RW2{ &R2, W::Put };
+    vg_reader FR = Rd(F);
+    char E[512] = "";
+    CHECK(Z3->decode(&FR, &CW3, &RW3, E, sizeof E) == VG_OK);
+    CHECK(C3.B == All);
+    CHECK(R3.B.size() < 200 && R3.B.size() >= 40 && std::memcmp(R3.B.data() + R3.B.size() - 40, "VGZSREC3", 8) == 0);
+    vg_reader RR = Rd(R3.B);
+    CHECK(Z3->record_kept && Z3->record_kept(&RR) == 0);
+    std::string Err;
+    auto Out = plugins::CodedSource(*Z3, std::make_shared<MemByteSource>(C3.B), std::make_shared<MemByteSource>(R3.B), Err);
+    CHECK(Out != nullptr);
+    if (Out) { std::vector<uint8_t> Got(F.size()); CHECK(Out->preadAll(Got.data(), Got.size(), 0) && Got == F); }
+    //ZSTD 2 has none of these paths: a plugin gap; nor can it close ZSTD 3's record
+    E[0] = 0;
+    CHECK(Z2->decode(&FR, &CW2, &RW2, E, sizeof E) == VG_ERR && std::strstr(E, "plugin gap") != nullptr);
+    CHECK(plugins::CodedSource(*Z2, std::make_shared<MemByteSource>(C3.B), std::make_shared<MemByteSource>(R3.B), Err) == nullptr);
+    //and ZSTD 3 cannot close a ZSTD 2 record (one of a frame version 2 makes: 1.5.2's level 9)
+    {
+        vgzs_cfg Cf{ 9, VGZS_ATTACH, 0, 0, 1, B.size() };
+        std::vector<uint8_t> G(B.size() + 4096);
+        G.resize(zs152_enc_once(&Cf, nullptr, 0, B.data(), B.size(), G.data(), G.size()));
+        W C9, R9;
+        vg_writer CW9{ &C9, W::Put }, RW9{ &R9, W::Put };
+        vg_reader GR = Rd(G);
+        CHECK(Z2->decode(&GR, &CW9, &RW9, E, sizeof E) == VG_OK);
+        CHECK(plugins::CodedSource(*Z3, std::make_shared<MemByteSource>(C9.B), std::make_shared<MemByteSource>(R9.B), Err) == nullptr);
+        vg_reader R9R = Rd(R9.B);
+        CHECK(Z3->record_kept(&R9R) == UINT64_MAX);
+    }
+}
+
+// ==========================================================================
 // The CHM plugin through the host (src/plugins/chm.c; its own tests: test/plugins/test_chm.c): a CHM made here the way
 // the HTML Help compiler makes one (section 1 compressed by the LZX family's ITSS variant, a reset every two frames, the
 // last frame filled with zeros) lists its files as ranges of its content (section 1's after the CHM less its stream, a
