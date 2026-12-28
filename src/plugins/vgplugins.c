@@ -588,6 +588,11 @@ extern const vg_plugin vg_plugin_zip5;
 extern const vg_plugin vg_plugin_gzip2;
 extern const vg_plugin vg_plugin_zip6;
 /* (end arc-7zdeflate) */
+/* arc-lzoexact */
+extern const vg_plugin vg_plugin_dunia3;
+extern const vg_plugin vg_plugin_jadebin2;
+extern const vg_plugin vg_plugin_xrdb3;
+/* (end arc-lzoexact) */
 /* (end archives-1221) */
 const vg_plugin *const vg_plugins[] = {
     &vg_plugin_acbao,
@@ -688,6 +693,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_dsnd,
     &vg_plugin_dunia,
     &vg_plugin_dunia2,
+    &vg_plugin_dunia3,
     &vg_plugin_dunilv,
     &vg_plugin_dunsnd,
     &vg_plugin_dunspk,
@@ -745,9 +751,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_gtaimg2,
     &vg_plugin_gtastrm,
     &vg_plugin_gzip,
-    /* arc-7zdeflate */
     &vg_plugin_gzip2,
-    /* (end arc-7zdeflate) */
     &vg_plugin_h3lod,
     &vg_plugin_h3lod2,
     &vg_plugin_h3lod3,
@@ -793,6 +797,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_j2samp,
     &vg_plugin_jadebf,
     &vg_plugin_jadebin,
+    &vg_plugin_jadebin2,
     &vg_plugin_jadesnd,
     &vg_plugin_jaudioaa,
     &vg_plugin_jawave,
@@ -1005,6 +1010,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_xdvdfs,
     &vg_plugin_xrdb,
     &vg_plugin_xrdb2,
+    &vg_plugin_xrdb3,
     &vg_plugin_xwb,
     &vg_plugin_xz,
     &vg_plugin_xz2,
@@ -1027,24 +1033,16 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_zip2,
     &vg_plugin_zip3,
     &vg_plugin_zip4,
-    /* arc-zip5 */
     &vg_plugin_zip5,
-    /* (end arc-zip5) */
-    /* arc-7zdeflate */
     &vg_plugin_zip6,
-    /* (end arc-7zdeflate) */
     &vg_plugin_ziploc,
     &vg_plugin_zipseq,
     &vg_plugin_zlibwrap,
     &vg_plugin_zlibwrap2,
     &vg_plugin_zstd,
-    /* arc-goozstd */
     &vg_plugin_zstd2,
-    /* (end arc-goozstd) */
     &vg_plugin_zstddict,
-    /* arc-goozstd */
     &vg_plugin_zstddict2,
-    /* (end arc-goozstd) */
     &vg_plugin_zstwrap,
     NULL
 };

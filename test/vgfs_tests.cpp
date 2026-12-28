@@ -4,6 +4,7 @@
 // HostIO mocking — the POSIX shim is exercised for real. Fixtures are torn down per test.
 
 #include "lzopro.h"   // (arc-oodle-d: the UECHUNK 5 case builds its blocks with it)
+#include "lzo1x1.h"   // (arc-lzoexact: the DUNIA 3 and JADEBIN 2 case builds its streams with it)
 #include "test_guard.h"
 #include <random>
 #include <sys/wait.h>
@@ -19484,5 +19485,112 @@ TEST(arc_locks_plugins_through_the_host) {
         std::vector<plugins::Member> Em;
         CHECK(plugins::List(*E2, Es, Em, Err));
         CHECK(Em.size() == 3 && NxFind(Em, "km_b.ifo") != nullptr);
+    }
+}
+
+// ==========================================================================
+// arc-lzoexact (12-28): DUNIA 3 and JADEBIN 2, LZO1X streams made exactly by lzo1x_1 (LZO 1.08, clean room), no
+// fallback; through the host (their own tests: test/plugins/test_dunia3.c, test_jadebin2.c, test_lzo1x1.c)
+// ==========================================================================
+TEST(arc_lzoexact_through_the_host) {
+    auto U32Le = [](std::vector<uint8_t> &B, uint32_t V) { for (int I = 0; I < 4; ++I) B.push_back(uint8_t(V >> (8 * I))); };
+    std::string Text;
+    for (int I = 0; Text.size() < 90000; ++I) Text += "<entity name=\"crate_" + std::to_string(I % 61) + "\" pos=\"12 0 4\"/>\r\n";
+    const std::vector<uint8_t> T(Text.begin(), Text.end());
+    std::vector<uint8_t> S(LZO1X1_BOUND(60000));
+    // ---- JADEBIN 2: an lzo1x_1 chunk and a stored one, made again; a chunk LZO Professional made: refused
+    {
+        std::vector<uint8_t> A;
+        size_t M = lzo1x1_compress(T.data(), 50000, S.data(), S.size());
+        U32Le(A, 50000); U32Le(A, uint32_t(M)); A.insert(A.end(), S.begin(), S.begin() + long(M));
+        U32Le(A, 300); U32Le(A, 300); A.insert(A.end(), T.begin() + 50000, T.begin() + 50300);
+        U32Le(A, 0);
+        while ((A.size() + 4) % 2048) A.push_back(0);
+        NxCoded X = NxRound("JADEBIN", 2, A);
+        const plugins::Member *D = NxFind(X.Ms, "data");
+        CHECK(X.Ok && D && D->size == 50300 && X.C.size() == 50300 && std::memcmp(X.C.data(), T.data(), 50300) == 0 && X.R.size() < 200);
+        std::vector<uint8_t> B, Q(LZOPRO_BOUND(50000));
+        size_t Mq = lzopro_compress(T.data(), 50000, 0, Q.data(), Q.size());
+        U32Le(B, 50000); U32Le(B, uint32_t(Mq)); B.insert(B.end(), Q.begin(), Q.begin() + long(Mq));
+        U32Le(B, 0);
+        while ((B.size() + 4) % 2048) B.push_back(0);
+        const vg_plugin *P = plugins::Find("JADEBIN", 2);
+        CHECK(P != nullptr);
+        if (P) {
+            PcW Cw, Rw; vg_writer CW{ &Cw, PcW::Put }, RW{ &Rw, PcW::Put };
+            vg_reader Rd = PcReader(B);
+            char E[512] = "";
+            CHECK(P->decode(&Rd, &CW, &RW, E, sizeof E) == VG_ERR && std::string(E).find("does not make exactly") != std::string::npos);
+        }
+    }
+    // ---- DUNIA 3: a FAT2 pair, a stored file and an lzo1x_1 file, decoded and made again through the host
+    {
+        size_t M = lzo1x1_compress(T.data(), 60000, S.data(), S.size());
+        std::vector<uint8_t> Dat(T.begin() + 60000, T.begin() + 62000), Fat;
+        Dat.insert(Dat.end(), S.begin(), S.begin() + long(M));
+        U32Le(Fat, 0x46415432u); U32Le(Fat, 5); U32Le(Fat, 0x301); U32Le(Fat, 2);
+        U32Le(Fat, 0x0BADF00Du); U32Le(Fat, 60000u << 2 | 1); U32Le(Fat, uint32_t(M) | (2000u & 3) << 30); U32Le(Fat, 2000u >> 2);
+        U32Le(Fat, 0x9E3779B9u); U32Le(Fat, 2000u << 2); U32Le(Fat, 2000u); U32Le(Fat, 0);
+        U32Le(Fat, 0);
+        auto DatSide = std::make_shared<MemByteSource>(Dat), FatSide = std::make_shared<MemByteSource>(Fat);
+        const vg_plugin *P = plugins::Find("DUNIA", 3);
+        CHECK(P != nullptr && P->nsides == 1);
+        if (P) {
+            std::string Err;
+            std::vector<plugins::Member> Ms;
+            const plugins::Member *Mm = nullptr;
+            CHECK(plugins::List(*P, *DatSide, Ms, Err, { FatSide }) && Ms.size() == 2 && (Mm = NxFind(Ms, "0badf00d")) && Mm->size == 60000);
+            PcW Cw, Rw; vg_writer CW{ &Cw, PcW::Put }, RW{ &Rw, PcW::Put };
+            vg_reader Rd = PcReader(Dat), Sd = PcReader(Fat);
+            char E[512] = "";
+            CHECK(P->decode_sides(&Rd, &Sd, &CW, &RW, E, sizeof E) == VG_OK);
+            CHECK(std::string(E).find("1 stored files, 1 LZO1X by lzo1x_1") != std::string::npos && Rw.B.size() < 200);
+            auto Out = plugins::CodedSource(*P, std::make_shared<MemByteSource>(Cw.B), std::make_shared<MemByteSource>(Rw.B), Err, { FatSide });
+            CHECK(Out != nullptr);
+            if (Out) {
+                CHECK_EQ(Out->size(), uint64_t(Dat.size()));
+                std::vector<uint8_t> Got(Dat.size());
+                bool Ok = true;
+                for (size_t At = 0; At < Dat.size() && Ok; At += 997) Ok = Out->preadAll(Got.data() + At, std::min<size_t>(997, Dat.size() - At), At);
+                CHECK(Ok && Got == Dat);
+            } else std::cerr << "  CodedSource: " << Err << "\n";
+        }
+    }
+
+    // ---- XRDB 3: an archive of one LZO1X file as lzo1x_999 level 8 + optimize makes it (lzo999 V8), made again with
+    // no stream bytes in the record; the same file as another compressor makes it (lzo1x_1) is refused
+    for (int Steered = 0; Steered < 2; ++Steered) {
+        std::string Xt;
+        for (int I = 0; Xt.size() < 12000; ++I) Xt += "[logic]\r\nactive = walker@sr_idle_" + std::to_string(I % 23) + "\r\n";
+        const std::vector<uint8_t> X8(Xt.begin(), Xt.end());
+        lzo999 *W = lzo999_new();
+        std::vector<uint8_t> S(X8.size() * 2 + 64);
+        if (Steered) S.resize(lzo1x1_compress(X8.data(), X8.size(), S.data(), S.size()));
+        else { lzo999_variant(W, LZO999_1X, LZO999_V8); S.resize(lzo999_build(W, X8.data(), X8.size(), nullptr, 0, S.data(), S.size())); }
+        lzo999_free(W);
+        auto U16 = [](std::vector<uint8_t> &B, unsigned V) { B.push_back(uint8_t(V)); B.push_back(uint8_t(V >> 8)); };
+        std::vector<uint8_t> List, A;
+        const std::string Name = "scripts\\xr_logic.script";
+        U16(List, unsigned(16 + Name.size())); U32Le(List, uint32_t(X8.size())); U32Le(List, uint32_t(S.size())); U32Le(List, 0x1234); List.insert(List.end(), Name.begin(), Name.end()); U32Le(List, 8);
+        std::vector<uint8_t> Lz(List.size() * 2 + 64);
+        lzhuf *H = lzhuf_new();
+        Lz.resize(lzhuf_encode(H, &lzhuf_xray, List.data(), List.size(), Lz.data(), Lz.size()));
+        lzhuf_free(H);
+        U32Le(A, 0); U32Le(A, uint32_t(S.size())); A.insert(A.end(), S.begin(), S.end());
+        U32Le(A, 0x80000001u); U32Le(A, uint32_t(4 + Lz.size())); U32Le(A, uint32_t(List.size())); A.insert(A.end(), Lz.begin(), Lz.end());
+        if (!Steered) {
+            NxCoded X = NxRound("XRDB", 3, A);
+            const plugins::Member *M = NxFind(X.Ms, "scripts/xr_logic.script");
+            CHECK(X.Ok && M && M->size == X8.size() && std::memcmp(X.C.data() + M->extents[0].at, X8.data(), X8.size()) == 0 && X.R.size() < 400);
+        } else {
+            const vg_plugin *P = plugins::Find("XRDB", 3);
+            CHECK(P != nullptr);
+            if (P) {
+                PcW Cw, Rw; vg_writer CW{ &Cw, PcW::Put }, RW{ &Rw, PcW::Put };
+                vg_reader Rd = PcReader(A);
+                char E[512] = "";
+                CHECK(P->decode(&Rd, &CW, &RW, E, sizeof E) == VG_ERR && std::string(E).find("1 of 1 LZO1X files") != std::string::npos);
+            }
+        }
     }
 }

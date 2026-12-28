@@ -35,8 +35,18 @@
  * Every file is stored (in every real one the files lie back to back from 0 to the end, no gap). It writes record
  * layout DUNIA/1 (the stored files are SR_STORED segments), so the DUNIA/1 capability closes its records; members are
  * named by hash as version 1's.
+ *
+ * VERSION 3 (arc-lzoexact, 12-28; the no fallback ruling): every archive version 2 takes, with no fallback. Far Cry 2's
+ * LZO1X files were made by LZO 1.08's lzo1x_1 (found with LZO's releases run as black boxes, lzo1x1.h), which lzo1x1.c
+ * makes again exactly: an LZO1X file is the coded kind L1 with NO record bytes (its stream is lzo1x1_compress of its
+ * decoded bytes). Version 2's exact paths are all kept: stored files (SR_STORED), gaps (RAW), Far Cry Instincts' DAT2
+ * index. Version 2's model, ops and kept streams are gone: an LZO1X file lzo1x_1 does not make exactly, or one with
+ * bytes after its stream's end, REFUSES the archive (a gap, never kept bytes). RECORD LAYOUT DUNIA/3 (segrec.h, trailer
+ * magic VGDUNIA3): segments SR_RAW, SR_STORED and L1 (3, arg 0, r_n 0); its encoder refuses a record holding an SR_KEEP
+ * segment. Versions 1 and 2 are unchanged and keep reading their own records (DUNIA/1); version 3 reads only DUNIA/3.
  */
 #include "lzmodel.h"
+#include "lzo1x1.h"
 #include "lztok.h"
 #include "segrec.h"
 #include "vgplugin.h"
@@ -178,6 +188,30 @@ static void g_free(void *state) { lzm_ctx_free(state); }
 
 static const sr_plugin SP = { "dunia", { 'V', 'G', 'D', 'U', 'N', 'I', 'A', '1' }, 2, gen, g_new, g_free, g_check };
 
+/* DUNIA/3: kind L1, an LZO1X file as lzo1x_1 (LZO 1.08) makes it, no record bytes */
+enum { K_L1 = SR_CODED };
+static int g3_check(const sr_seg *s, char *err, size_t errlen)
+{
+    int ok = s->kind == K_L1 && s->arg == 0 && s->r_n == 0 && s->n <= SR_MAX_SEG && s->c_n <= SR_MAX_SEG;
+    if (!ok) sr_seterr(err, errlen, "dunia: a segment's sizes do not fit its kind");
+    return ok ? VG_OK : VG_ERR;
+}
+static int gen3(void *state, sr_src *src, uint64_t i, const sr_seg *s, const unsigned char *content, const unsigned char *rec,
+                unsigned char *out, char *err, size_t errlen)
+{
+    (void)state; (void)src; (void)i; (void)rec;
+    size_t cap = LZO1X1_BOUND(s->c_n);
+    unsigned char *t = malloc(cap);
+    if (!t) { sr_seterr(err, errlen, "dunia: out of memory"); return VG_ERR; }
+    size_t k = lzo1x1_compress(content, (size_t)s->c_n, t, cap);
+    int ok = k == s->n;
+    if (ok) memcpy(out, t, k);
+    free(t);
+    if (!ok) { sr_seterr(err, errlen, "dunia: an LZO1X file's lzo1x_1 stream is not its size"); return VG_ERR; }
+    return VG_OK;
+}
+static const sr_plugin SP3 = { "dunia", { 'V', 'G', 'D', 'U', 'N', 'I', 'A', '3' }, 1, gen3, NULL, NULL, g3_check };
+
 /* ---- the calls ------------------------------------------------------------------------------------------------------- */
 
 static int dunia_recognise(const vg_reader *c) { (void)c; return 0; }   /* (never by its bytes alone: see the top) */
@@ -276,6 +310,61 @@ done:
     return rc;
 }
 
+/* version 3: stored files, gaps and lzo1x_1 streams only; anything else refuses */
+static int decode3(const vg_reader *c, const vg_reader *sides, vg_writer *content, vg_writer *record, char *err, size_t errlen)
+{
+    darc a;
+    if (dopen(&a, c, &sides[0], 2, err, errlen) != VG_OK) return VG_ERR;
+    int rc = VG_ERR;
+    uint64_t nsto = 0, nl1 = 0, maxs = 1, maxd = 1;
+    for (size_t i = 0; i < a.ne; ++i)
+        if (a.e[i].scheme) {
+            if (a.e[i].cs > maxs) maxs = a.e[i].cs;
+            if (a.e[i].us > maxd) maxd = a.e[i].us;
+        }
+    unsigned char *src = NULL, *dec = NULL, *ops = NULL;
+    sr_build *b = sr_build_new(&SP3, content, record, NULL, 0, err, errlen);
+    if (!b) goto done;
+    if (maxs > SR_MAX_SEG || maxd > SR_MAX_SEG) { sr_seterr(err, errlen, "dunia: an LZO1X file larger than a segment"); goto done; }
+    src = malloc((size_t)maxs); dec = malloc((size_t)maxd); ops = malloc((size_t)maxs + 8);
+    if (!src || !dec || !ops) { sr_seterr(err, errlen, "dunia: out of memory"); goto done; }
+    uint64_t pos = 0;
+    for (size_t i = 0; i < a.ne; ++i) {
+        const dent *e = &a.e[i];
+        if (!e->cs) continue;
+        if (e->off > pos && sr_raw(b, c, pos, e->off - pos, err, errlen) != VG_OK) goto done;
+        pos = e->off + e->cs;
+        if (e->scheme == 0) {
+            if (sr_stored(b, c, e->off, e->cs, err, errlen) != VG_OK) goto done;
+            ++nsto;
+            continue;
+        }
+        size_t on = 0, used = 0;
+        uint64_t got = 0;
+        char e2[256] = "";
+        if (sr_rd(c, e->off, src, (size_t)e->cs) != VG_OK) { sr_seterr(err, errlen, "dunia: the .dat does not read"); goto done; }
+        if (lzt_lzo1x_split(src, (size_t)e->cs, dec, 0, e->us, ops, &on, &got, &used, e2, sizeof e2) || got != e->us) {
+            sr_seterr(err, errlen, "dunia: file %08x does not decode to its %llu bytes %s", e->hash, (unsigned long long)e->us, e2); goto done;
+        }
+        int r = used == e->cs ? sr_check(b, sr_build_count(b), K_L1, 0, src, e->cs, dec, e->us, NULL, 0, err, errlen) : 0;
+        if (r < 0) goto done;
+        if (!r) {
+            sr_seterr(err, errlen, "dunia: file %08x is an LZO1X stream lzo1x_1 (LZO 1.08) does not make exactly (a gap: version 3 keeps no stream)", e->hash);
+            goto done;
+        }
+        if (sr_put(b, K_L1, 0, e->cs, dec, e->us, NULL, 0, err, errlen) != VG_OK) goto done;
+        ++nl1;
+    }
+    if (pos < c->size && sr_raw(b, c, pos, c->size - pos, err, errlen) != VG_OK) goto done;
+    rc = sr_finish(b, c->size, err, errlen);
+    if (rc == VG_OK) sr_seterr(err, errlen, "dunia: %llu stored files, %llu LZO1X by lzo1x_1", (unsigned long long)nsto, (unsigned long long)nl1);
+done:
+    sr_build_free(b);
+    free(src); free(dec); free(ops);
+    dfree(&a);
+    return rc;
+}
+
 static int dunia_list(const vg_reader *c, const vg_reader *sides, vg_member_fn fn, void *user, char *err, size_t errlen) { return list_v(c, sides, 1, fn, user, err, errlen); }
 static int dunia_decode(const vg_reader *c, const vg_reader *sides, vg_writer *content, vg_writer *record, char *err, size_t errlen) { return decode_v(c, sides, 1, content, record, err, errlen); }
 static int dunia2_list(const vg_reader *c, const vg_reader *sides, vg_member_fn fn, void *user, char *err, size_t errlen) { return list_v(c, sides, 2, fn, user, err, errlen); }
@@ -292,6 +381,21 @@ static void *dunia_encoder_open(const vg_reader *content, const vg_reader *recor
     (void)sides;
     return sr_enc_open(&SP, content, record, err, errlen);
 }
+
+static uint64_t dunia3_encoded_size(const vg_reader *content, const vg_reader *record, const vg_reader *sides, char *err, size_t errlen)
+{
+    (void)sides;
+    return sr_encoded_size(&SP3, content, record, err, errlen);
+}
+
+static void *dunia3_encoder_open(const vg_reader *content, const vg_reader *record, const vg_reader *sides, char *err, size_t errlen)
+{
+    (void)sides;
+    sr_enc *e = sr_enc_open(&SP3, content, record, err, errlen);
+    if (e && sr_enc_kept(e)) { sr_enc_close(e); sr_seterr(err, errlen, "dunia: a DUNIA/3 record keeps no bytes (it holds a kept segment)"); return NULL; }
+    return e;
+}
+static int dunia3_list(const vg_reader *c, const vg_reader *sides, vg_member_fn fn, void *user, char *err, size_t errlen) { return list_v(c, sides, 2, fn, user, err, errlen); }
 
 static int dunia_encode(void *e, uint64_t at, void *buf, size_t n, char *err, size_t errlen) { return sr_enc_read(e, at, buf, n, err, errlen); }
 static void dunia_encoder_close(void *e) { sr_enc_close(e); }
@@ -318,3 +422,10 @@ const vg_plugin vg_plugin_dunia2 = {
 
 /* ---- record_kept (vgplugin.h): LZO1X keeps a file's ops, LZO1XM the model's body; SR_KEEP keeps its bytes ---- */
 static uint64_t dunia_record_kept(const vg_reader *record) { return sr_record_kept(&SP, record, 0, NULL); }
+const vg_plugin vg_plugin_dunia3 = {
+    VG_PLUGIN_ABI, "DUNIA", 3,
+    "Far Cry 2 big file and Far Cry Instincts' (.dat; side input 1: its .fat): stored files, LZO1X files made exactly by "
+    "lzo1x_1 (LZO 1.08, clean room); no fallback",
+    dunia_recognise, NULL, NULL, NULL, NULL, dunia_encode, dunia_encoder_close,
+    1, dunia3_list, decode3, dunia3_encoded_size, dunia3_encoder_open
+};

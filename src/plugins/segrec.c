@@ -409,6 +409,14 @@ sr_enc *sr_enc_open(const sr_plugin *P, const vg_reader *content, const vg_reade
 
 const unsigned char *sr_enc_head(const sr_enc *e, size_t *n) { *n = e->head_n; return e->head; }
 
+/* arc-lzoexact (12-28): the SR_KEEP segments of an open encoder's record (a layout that keeps no bytes refuses any) */
+uint64_t sr_enc_kept(const sr_enc *e)
+{
+    uint64_t k = 0;
+    for (uint64_t i = 0; i < e->L.ns; ++i) k += e->L.s[i].kind == SR_KEEP;
+    return k;
+}
+
 uint64_t sr_count(const sr_src *src) { return src->encoder ? src->e->L.ns : src->b->ns; }
 
 static int grow(unsigned char **p, uint64_t n)

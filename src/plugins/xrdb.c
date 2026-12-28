@@ -32,6 +32,15 @@
  * lzo999.h (lzo1x_999 + optimize, clean room): its record is lzo999's corrections; arg the predictor's version (1).
  * Decode takes K_L9 where lzo999 makes the stream again, else what version 1 takes. Version 1 is unchanged.
  *
+ * VERSION 3 (arc-lzoexact, 12-28; the no fallback ruling). RECORD LAYOUT XRDB/3 (trailer magic "VGXRDB03"): SR_RAW,
+ * SR_STORED and two coded kinds with NO record bytes: K3_L8 (3): an LZO1X file as lzo1x_999 at level 8 + optimize makes
+ * it (lzo999's exact V8 variant: Anomaly's xrCompress used LZO's default level 8, found with LZO's releases run as
+ * black boxes, lzo999.h); K3_L9Z (4): one lzo999's version 2 predictor (V9) makes with no correction (version 2's
+ * exact path, inherited); K3_L8N (5): level 8 with no optimize pass (lzo999 V8N: files packed without lzo1x_optimize). Version 2's stored files and raw parts are kept as they were; its corrections, model, ops and
+ * kept streams are gone: an LZO1X file neither encoder makes exactly REFUSES the archive (a gap: the decode counts them
+ * all and names the count). Its encoder refuses a record holding an SR_KEEP segment. Versions 1 and 2 are unchanged and
+ * read only their own layouts; version 3 reads only XRDB/3.
+ *
  * Recognised: the chunks adding up with one chunk 0 and one file list chunk, and the file list read as the listing reads
  * it (arc-recognise, 12-22: the chunk walk alone took X-Ray's level files, chunk files with a chunk 1 of their own).
  *
@@ -342,6 +351,120 @@ static void g2_free(void *state)
 
 static const sr_plugin SP2 = { "xrdb", { 'V', 'G', 'X', 'R', 'D', 'B', '0', '2' }, 3, gen2, g2_new, g2_free, g2_check };
 
+/* version 3: lzo999 V8 (exact) and V9 with no correction, no record bytes */
+enum { K3_L8 = SR_CODED, K3_L9Z = SR_CODED + 1, K3_L8N = SR_CODED + 2 };
+typedef struct g3 { lzo999 *l8, *l9, *l8n; } g3;
+
+static int g3_check(const sr_seg *s, char *err, size_t errlen)
+{
+    int ok = (s->kind == K3_L8 || s->kind == K3_L9Z || s->kind == K3_L8N) && s->arg == 0 && s->r_n == 0 && s->n <= SR_MAX_SEG && s->c_n <= SR_MAX_SEG;
+    if (!ok) sr_seterr(err, errlen, "xrdb: a segment's sizes do not fit its kind");
+    return ok ? VG_OK : VG_ERR;
+}
+
+static int gen3(void *state, sr_src *src, uint64_t i, const sr_seg *s, const unsigned char *content, const unsigned char *rec,
+                unsigned char *out, char *err, size_t errlen)
+{
+    (void)src; (void)i; (void)rec;
+    g3 *g = state;
+    lzo999 *w = s->kind == K3_L8 ? g->l8 : s->kind == K3_L8N ? g->l8n : g->l9;
+    if (lzo999_build(w, content, (size_t)s->c_n, NULL, 0, out, (size_t)s->n) != s->n) {
+        sr_seterr(err, errlen, "xrdb: an LZO1X file is not made again by lzo999 (%s)", s->kind == K3_L8 ? "level 8" : s->kind == K3_L8N ? "level 8, no optimize" : "version 2's predictor");
+        return VG_ERR;
+    }
+    return VG_OK;
+}
+
+static void g3_free(void *state)
+{
+    g3 *g = state;
+    if (g) { lzo999_free(g->l8); lzo999_free(g->l9); lzo999_free(g->l8n); free(g); }
+}
+
+static void *g3_new(const unsigned char *head, size_t head_n, char *err, size_t errlen)
+{
+    (void)head;
+    if (head_n) { sr_seterr(err, errlen, "xrdb: the record's head does not read"); return NULL; }
+    g3 *g = calloc(1, sizeof *g);
+    if (g) { g->l8 = lzo999_new(); g->l9 = lzo999_new(); g->l8n = lzo999_new(); }
+    if (!g || !g->l8 || !g->l9 || !g->l8n || lzo999_variant(g->l8, LZO999_1X, LZO999_V8) || lzo999_variant(g->l8n, LZO999_1X, LZO999_V8N)) { g3_free(g); sr_seterr(err, errlen, "xrdb: out of memory"); return NULL; }
+    return g;
+}
+
+static const sr_plugin SP3 = { "xrdb", { 'V', 'G', 'X', 'R', 'D', 'B', '0', '3' }, 3, gen3, g3_new, g3_free, g3_check };
+
+static int xrdb3_decode(const vg_reader *c, vg_writer *content, vg_writer *record, char *err, size_t errlen)
+{
+    xarc a;
+    if (xopen(&a, c, err, errlen) != VG_OK) return VG_ERR;
+    int rc = VG_ERR;
+    uint64_t nst = 0, n8 = 0, n9 = 0, n8n = 0, ngap = 0, nlzo = 0, gapbytes = 0;
+    unsigned char *src = NULL, *dec = NULL, *ops = NULL;
+    size_t scap = 0, dcap = 0;
+    sr_build *b = sr_build_new(&SP3, content, record, NULL, 0, err, errlen);
+    if (!b) goto done;
+    uint64_t pos = 0;
+    for (size_t i = 0; i < a.np; ++i) {
+        const xpiece *q = &a.p[i];
+        if (!ngap && sr_raw(b, c, pos, q->off - pos, err, errlen) != VG_OK) goto done;
+        pos = q->off + q->cs;
+        if (q->cs == q->us) {
+            if (!ngap && sr_stored(b, c, q->off, q->cs, err, errlen) != VG_OK) goto done;
+            ++nst;
+            continue;
+        }
+        if (q->cs > scap || q->us > dcap) {
+            free(src); free(dec); free(ops);
+            scap = q->cs > scap ? (size_t)q->cs : scap;
+            dcap = q->us > dcap ? (size_t)q->us : dcap;
+            src = malloc(scap); dec = malloc(dcap ? dcap : 1); ops = malloc(scap);
+            if (!src || !dec || !ops) { sr_seterr(err, errlen, "xrdb: out of memory"); goto done; }
+        }
+        if (sr_rd(c, q->off, src, (size_t)q->cs) != VG_OK) { sr_seterr(err, errlen, "xrdb: the archive does not read"); goto done; }
+        size_t on = 0, used = 0;
+        uint64_t got = 0;
+        char e2[256];
+        if (lzt_lzo1x_split(src, (size_t)q->cs, dec, 0, q->us, ops, &on, &got, &used, e2, sizeof e2) != 0 || got != q->us || used != q->cs) {
+            sr_seterr(err, errlen, "xrdb: the file at %llu is not an LZO1X stream of its %llu bytes", (unsigned long long)q->off, (unsigned long long)q->us);
+            goto done;
+        }
+        ++nlzo;
+        int r = sr_check(b, sr_build_count(b), K3_L8, 0, src, q->cs, dec, q->us, NULL, 0, err, errlen);
+        uint32_t kind = K3_L8;
+        if (r == 0) { r = sr_check(b, sr_build_count(b), K3_L8N, 0, src, q->cs, dec, q->us, NULL, 0, err, errlen); kind = K3_L8N; }
+        if (r == 0) { r = sr_check(b, sr_build_count(b), K3_L9Z, 0, src, q->cs, dec, q->us, NULL, 0, err, errlen); kind = K3_L9Z; }
+        if (r < 0) goto done;
+        if (!r) { ++ngap; gapbytes += q->cs; continue; }   /* (counted, then refused: no stream is kept) */
+        if (!ngap && sr_put(b, kind, 0, q->cs, dec, q->us, NULL, 0, err, errlen) != VG_OK) goto done;
+        if (kind == K3_L8) ++n8; else if (kind == K3_L8N) ++n8n; else ++n9;
+    }
+    if (ngap) {
+        sr_seterr(err, errlen, "xrdb: %llu of %llu LZO1X files (%llu bytes) are made exactly by no encoder of version 3 (gaps: neither lzo999 level 8 "
+                  "with or without optimize, nor version 2's predictor without corrections); %llu by level 8, %llu by level 8 without optimize, %llu by "
+                  "version 2's predictor", (unsigned long long)ngap, (unsigned long long)nlzo, (unsigned long long)gapbytes, (unsigned long long)n8,
+                  (unsigned long long)n8n, (unsigned long long)n9);
+        goto done;
+    }
+    if (sr_raw(b, c, pos, c->size - pos, err, errlen) != VG_OK) goto done;
+    rc = sr_finish(b, c->size, err, errlen);
+    if (rc == VG_OK)
+        sr_seterr(err, errlen, "xrdb: %llu stored, %llu LZO1X by lzo999 level 8, %llu by level 8 without optimize, %llu by version 2's predictor",
+                  (unsigned long long)nst, (unsigned long long)n8, (unsigned long long)n8n, (unsigned long long)n9);
+done:
+    sr_build_free(b);
+    free(src); free(dec); free(ops);
+    xfree(&a);
+    return rc;
+}
+
+static uint64_t xrdb3_encoded_size(const vg_reader *content, const vg_reader *record, char *err, size_t errlen) { return sr_encoded_size(&SP3, content, record, err, errlen); }
+static void *xrdb3_encoder_open(const vg_reader *content, const vg_reader *record, char *err, size_t errlen)
+{
+    sr_enc *e = sr_enc_open(&SP3, content, record, err, errlen);
+    if (e && sr_enc_kept(e)) { sr_enc_close(e); sr_seterr(err, errlen, "xrdb: an XRDB/3 record keeps no bytes (it holds a kept segment)"); return NULL; }
+    return e;
+}
+
 /* ---- the calls ------------------------------------------------------------------------------------------------------- */
 
 /* (arc-recognise, 12-22) recognised only when the file list reads as the listing reads it (xopen: LZHUF, plain or masked
@@ -507,3 +630,11 @@ const vg_plugin vg_plugin_xrdb2 = {
  * corrections (K_L9); SR_KEEP its bytes ---- */
 static uint64_t xrdb_record_kept(const vg_reader *record) { return sr_record_kept(&SP, record, 0, NULL); }
 static uint64_t xrdb2_record_kept(const vg_reader *record) { return sr_record_kept(&SP2, record, 0, NULL); }
+/* ---- arc-lzoexact (12-28): exact encoders only, no fallback ---- */
+const vg_plugin vg_plugin_xrdb3 = {
+    VG_PLUGIN_ABI, "XRDB", 3,
+    "X-Ray engine archive (S.T.A.L.K.E.R. .db): its LZO1X files made exactly as lzo1x_999 level 8 + optimize makes them (lzo999 V8, clean room) "
+    "or by version 2's predictor with no correction; no fallback; record XRDB/3",
+    xrdb_recognise, xrdb_list, xrdb3_decode, xrdb3_encoded_size, xrdb3_encoder_open, xrdb_encode, xrdb_encoder_close,
+    0, NULL, NULL, NULL, NULL   /* no side inputs */
+};
