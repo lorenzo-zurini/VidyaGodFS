@@ -23,9 +23,9 @@
  * libzstd releases whose compressors are adapted whole (every strategy: fast, dfast, greedy, lazy, lazy2, btlazy2, btopt,
  * btultra, btultra2), 1.5.7 (zstd157/zs157.c), 1.5.5 (zstd155/zs155.c), 1.5.2 (zstd152/zs152.c) and 1.4.8 (zstd148/
  * zs148.c), each by three paths: STREAM (the streaming calls, pieces with the end after them or, ENDLAST, with the last of
- * them: the zstd command line), CALL (ZSTD_compress2: the whole content at once, as the zstd command line's single worker
- * also makes a content under its job size) and ONCE (ZSTD_compress, ZSTD_compressCCtx, ZSTD_compress_usingDict: one pass,
- * the dictionary loaded afresh). It keeps every exact path of version 2 (USER 12-28: every new version carries all exact
+ * them: the zstd command line), CALL (ZSTD_compress2: the whole content at once; the zstd 1.5.5 command line run with
+ * -T1 or --single-thread makes these bytes too, checked on systemd's afl-corrupted-journals.tar.zst) and ONCE
+ * (ZSTD_compress, ZSTD_compressCCtx, ZSTD_compress_usingDict: one pass, the dictionary loaded afresh). It keeps every exact path of version 2 (USER 12-28: every new version carries all exact
  * paths), tried first in version 2's order, and refuses a frame no path makes (a plugin gap), as version 2 does. Levels
  * 20 to 22 and the negative levels are not tried (no frame in the library needs them; the encoders keep them). What made
  * the library's frames (arc-zstdlevels' census, zstdlevels.md): systemd's test files (1.5.2, 1.5.4 or 1.5.5, 1.4.7 to
