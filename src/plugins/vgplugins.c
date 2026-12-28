@@ -580,6 +580,7 @@ extern const vg_plugin vg_plugin_h3lod3;
 /* arc-lzoexact */
 extern const vg_plugin vg_plugin_dunia3;
 extern const vg_plugin vg_plugin_jadebin2;
+extern const vg_plugin vg_plugin_xrdb3;
 /* (end arc-lzoexact) */
 /* (end archives-1221) */
 const vg_plugin *const vg_plugins[] = {
@@ -997,6 +998,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_xdvdfs,
     &vg_plugin_xrdb,
     &vg_plugin_xrdb2,
+    &vg_plugin_xrdb3,   /* arc-lzoexact */
     &vg_plugin_xwb,
     &vg_plugin_xz,
     &vg_plugin_xz2,

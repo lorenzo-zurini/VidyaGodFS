@@ -23,7 +23,7 @@ struct lzo999 {
     /* the candidates of a BLOCK of places: every place of [base, end) sorted by its next 3 bytes, then by place (ord3,
      * rank3: a place's index there), and by its next 8 bytes (ord8, rank8); places [base + WIN, end) (or from 0) can be
      * asked about */
-    uint32_t *ord3, *rank3, *tmp;
+    uint32_t *ord3, *rank3, *tmp, *ordh, *rankh;
     size_t ocap, base, end, qlo, m3;
     int oom;
     uint32_t best[MAXL + 1];
@@ -31,13 +31,17 @@ struct lzo999 {
     size_t c_at;
     uint64_t work;               /* 3-byte candidates looked at in the last call */
     uint32_t c_L, c_d2, c_best[MAXL + 1];
+    /* V8: the searches, made once per place in order (s_next: the next place to search), the last 4 kept */
+    size_t s_next, s_at[4];
+    uint16_t *b3; size_t b3cap;   /* V8: per place, the longest match its own search found (0xFFFF: not searched) */
+    uint32_t s_L[4], s_d2[4], s_best[4][MAXL + 1];
     const unsigned char *d;
     size_t n, ins;
     tk *t;                       /* tokens */
     size_t nt, tcap;
     /* the variant (lzo999_variant): LZO1Y's codes, the candidates a search looks at, the shorter-code rule, and LZO
      * 1's refusal of a 3-byte match of a 3-byte code after 4 literals or more */
-    int y, old;
+    int y, old, v8, noopt;
     size_t chain;
 };
 
@@ -50,10 +54,13 @@ lzo999 *lzo999_new(void)
 
 int lzo999_variant(lzo999 *w, int fmt, int variant)
 {
-    if ((fmt != LZO999_1X && fmt != LZO999_1Y) || (variant != LZO999_V9 && variant != LZO999_V1997)) return -1;
-    if (fmt == LZO999_1Y && variant == LZO999_V9) return -1;   /* (not one met: no oracle checked it) */
+    if ((fmt != LZO999_1X && fmt != LZO999_1Y) || (variant != LZO999_V9 && variant != LZO999_V1997 && variant != LZO999_V8 && variant != LZO999_V8N)) return -1;
+    if (fmt == LZO999_1Y && variant != LZO999_V1997) return -1;   /* (not one met: no oracle checked it) */
     w->y = fmt == LZO999_1Y;
     w->old = variant == LZO999_V1997;
+    w->v8 = variant == LZO999_V8 || variant == LZO999_V8N;
+    w->noopt = variant == LZO999_V8N;
+    w->ocap = 0; free(w->ord3); free(w->rank3); free(w->tmp); free(w->ordh); free(w->rankh); w->ord3 = w->rank3 = w->tmp = w->ordh = w->rankh = NULL;
     w->chain = w->old ? 1024 : CHAIN;
     w->c_at = SIZE_MAX;   /* (the kept search was another variant's) */
     return 0;
@@ -61,7 +68,7 @@ int lzo999_variant(lzo999 *w, int fmt, int variant)
 void lzo999_free(lzo999 *w)
 {
     if (!w) return;
-    free(w->ord3); free(w->rank3); free(w->tmp);
+    free(w->ord3); free(w->rank3); free(w->tmp); free(w->ordh); free(w->rankh);
     free(w->t);
     free(w);
 }
@@ -109,6 +116,9 @@ static void sortk(const unsigned char *d, size_t p0, size_t m, int k, uint32_t *
     if (a != ord) memcpy(ord, a, m * sizeof *a);
 }
 
+/* the bucket of the 3 bytes at p (level 8's chains: found by black-box collision tests, lzo999.h) */
+static uint32_t h3(const unsigned char *p) { uint32_t x = (((uint32_t)p[0] << 5 ^ p[1]) << 5) ^ p[2]; return ((x * 0x9f5fu) >> 5) & 0x3fffu; }
+
 /* the block that can answer place i */
 static int block(lzo999 *w, size_t i)
 {
@@ -116,11 +126,11 @@ static int block(lzo999 *w, size_t i)
     size_t base = i >= WIN ? i - WIN : 0, end = i + BLOCK < n ? i + BLOCK : n;
     size_t cap = end - base;
     if (cap > w->ocap) {
-        free(w->ord3); free(w->rank3); free(w->tmp);
-        w->ord3 = malloc(cap * 4); w->rank3 = malloc(cap * 4); w->tmp = malloc(cap * 4);
-        if (!w->ord3 || !w->rank3 || !w->tmp) {
-            free(w->ord3); free(w->rank3); free(w->tmp);
-            w->ord3 = w->rank3 = w->tmp = NULL; w->ocap = 0;
+        free(w->ord3); free(w->rank3); free(w->tmp); free(w->ordh); free(w->rankh);
+        w->ord3 = malloc(cap * 4); w->rank3 = malloc(cap * 4); w->tmp = malloc(cap * 4); w->ordh = malloc(cap * 4); w->rankh = malloc(cap * 4);
+        if (!w->ord3 || !w->rank3 || !w->tmp || !w->ordh || !w->rankh) {
+            free(w->ord3); free(w->rank3); free(w->tmp); free(w->ordh); free(w->rankh);
+            w->ord3 = w->rank3 = w->tmp = w->ordh = w->rankh = NULL; w->ocap = 0;
             return -1;
         }
         w->ocap = cap;
@@ -129,6 +139,17 @@ static int block(lzo999 *w, size_t i)
     size_t m3 = n >= 3 && end > base ? ((end < n - 2 ? end : n - 2) > base ? (end < n - 2 ? end : n - 2) - base : 0) : 0;
     sortk(w->d, base, m3, 3, w->ord3, w->tmp);
     for (size_t k = 0; k < m3; ++k) w->rank3[w->ord3[k] - base] = (uint32_t)k;
+    if (w->v8) {
+        /* the same places by their bucket (H3: 14 bits of the next 3 bytes), then by place: a counting sort */
+        static const size_t NB = 16384;
+        size_t *cnt = calloc(NB + 1, sizeof *cnt);
+        if (!cnt) return -1;
+        for (size_t k = 0; k < m3; ++k) cnt[h3(w->d + base + k) + 1]++;
+        for (size_t b = 0; b < NB; ++b) cnt[b + 1] += cnt[b];
+        for (size_t k = 0; k < m3; ++k) w->ordh[cnt[h3(w->d + base + k)]++] = (uint32_t)(base + k);
+        for (size_t k = 0; k < m3; ++k) w->rankh[w->ordh[k] - base] = (uint32_t)k;
+        free(cnt);
+    }
     w->base = base; w->end = end; w->qlo = i; w->m3 = m3;
     return 0;
 }
@@ -138,6 +159,11 @@ static int reset(lzo999 *w, const unsigned char *d, size_t n)
     memset(w->head2, 0, sizeof w->head2);
     memset(w->prv2, 0, sizeof w->prv2);
     w->d = d; w->n = n; w->ins = 0; w->nt = 0; w->c_at = SIZE_MAX; w->work = 0;
+    w->s_next = 0; for (int k = 0; k < 4; ++k) w->s_at[k] = SIZE_MAX;
+    if (w->v8) {
+        if (w->b3cap < n + 1) { free(w->b3); w->b3 = malloc((n + 1) * sizeof *w->b3); w->b3cap = w->b3 ? n + 1 : 0; if (!w->b3) return -1; }
+        for (size_t k = 0; k <= n; ++k) w->b3[k] = 0xFFFF;
+    }
     w->base = w->end = w->qlo = 0; w->m3 = 0; w->oom = 0;
     memset(w->head8, 0, sizeof w->head8);
     memset(w->prv8, 0, sizeof w->prv8);
@@ -195,6 +221,8 @@ static uint32_t find_(lzo999 *w, size_t i, uint32_t *d2)
     if (i < w->qlo || i >= w->base + w->m3 || i >= w->end) { if (block(w, i)) { w->oom = 1; return 0; } }
     const uint32_t *o3 = w->ord3;
     const size_t r = w->rank3[i - w->base];
+    size_t rh8 = 0, lim8 = SIZE_MAX;   /* V8: i's place in the bucket order, the deepest chain entry still walked */
+    if (w->v8) { rh8 = w->rankh[i - w->base]; lim8 = w->chain - 1; }
     /* the lowest index of the candidates: CHAIN back, the key's first entry, the window's start (binary searches) */
     size_t lo = r > w->chain ? r - w->chain : 0;
     {
@@ -202,6 +230,17 @@ static uint32_t find_(lzo999 *w, size_t i, uint32_t *d2)
         while (a < b) { size_t mid = a + (b - a) / 2; const unsigned char *x = d + o3[mid]; if (x[0] == d[i] && x[1] == d[i + 1] && x[2] == d[i + 2]) b = mid; else a = mid + 1; }
         lo = a;
         size_t minp = i >= WIN ? i - WIN : 0;
+        if (w->v8) {
+            /* the chain is the CHAIN nearest places of i's bucket within the window, whatever their 3 bytes */
+            const uint32_t *oh = w->ordh;
+            const size_t rh = w->rankh[i - w->base], hk = h3(d + i);
+            size_t x = rh > w->chain ? rh - w->chain : 0, y = rh;
+            while (x < y) { size_t mid = x + (y - x) / 2; if (h3(d + oh[mid]) == hk) y = mid; else x = mid + 1; }
+            size_t y2 = rh;
+            while (x < y2) { size_t mid = x + (y2 - x) / 2; if (oh[mid] >= minp) y2 = mid; else x = mid + 1; }
+            if (x < rh && oh[x] > minp) minp = oh[x];
+            else if (x >= rh) minp = i;
+        }
         a = lo; b = r;          /* first index in [a, b) placed at minp or later */
         while (a < b) { size_t mid = a + (b - a) / 2; if (o3[mid] >= minp) b = mid; else a = mid + 1; }
         lo = a;
@@ -213,10 +252,17 @@ static uint32_t find_(lzo999 *w, size_t i, uint32_t *d2)
     while (k-- > lo) {
         size_t q = o3[k];
         uint32_t dist = (uint32_t)(i - q);
+        size_t ci = w->v8 ? rh8 - 1 - w->rankh[q - w->base] : 0;   /* (its place in i's chain, nearest 0) */
+        if (ci > lim8) break;
         /* (only a longer match than the longest so far changes anything: nearer ones set the shorter lengths) */
         if (maxl < 3 || d[q + maxl] == d[i + maxl]) {
             uint32_t L = common(d + q, d + i, lim);
-            if (L > maxl) { for (uint32_t kk = maxl + 1; kk <= L; ++kk) w->best[kk] = dist; maxl = L; if (L == lim) return maxl; }
+            if (L > maxl) {
+                for (uint32_t kk = maxl + 1; kk <= L; ++kk) w->best[kk] = dist;
+                maxl = L;
+                if (L == lim) return maxl;
+                if (w->v8 && w->b3[q] != 0xFFFF && L > w->b3[q]) return maxl;   /* (longer than q's own longest: the search ends) */
+            }
         }
         if (maxl >= 8 && have8) break;
     }
@@ -228,9 +274,17 @@ static uint32_t find_(lzo999 *w, size_t i, uint32_t *d2)
             uint32_t np = w->prv8[q & (RING - 1)];
             if (q < i) {
                 if (q < bound) break;
+                size_t ci = 0;
+                if (w->v8 && !memcmp(d + q, d + i, 3)) { ci = rh8 - 1 - w->rankh[q - w->base]; if (ci > lim8) break; }
                 if (!memcmp(d + q, d + i, 8) && d[q + maxl] == d[i + maxl]) {
                     uint32_t L = common(d + q, d + i, lim);
-                    if (L > maxl) { uint32_t dist = (uint32_t)(i - q); for (uint32_t kk = maxl + 1; kk <= L; ++kk) w->best[kk] = dist; maxl = L; if (L == lim) break; }
+                    if (L > maxl) {
+                        uint32_t dist = (uint32_t)(i - q);
+                        for (uint32_t kk = maxl + 1; kk <= L; ++kk) w->best[kk] = dist;
+                        maxl = L;
+                        if (L == lim) break;
+                        if (w->v8 && w->b3[q] != 0xFFFF && L > w->b3[q]) break;
+                    }
                 }
             }
             if (np && np - 1 >= q) break;   /* (a stale link: the ring wrapped) */
@@ -292,6 +346,72 @@ static act predict(lzo999 *w, size_t i, size_t run, int first)
             long v1 = (long)L1 - mcost(w->y, L1, D1, run + 1) - litcost(run, 1);
             if (L1 && v1 >= g0) { a.L = 0; a.D = 0; }
         }
+    }
+    return a;
+}
+
+
+/* V8's search at i: the CHAIN nearest places of i's bucket, or a quarter of them (cut) for a search made while the
+ * place being decided holds a match of 32 or more; each place is searched once, in order: a place searched before
+ * (as a lookahead) gives that search's result again. */
+static uint32_t find8(lzo999 *w, size_t i, int cut, uint32_t *d2)
+{
+    const int k = (int)(i & 3);
+    if (w->s_at[k] == i) {
+        *d2 = w->s_d2[k];
+        if (w->s_L[k]) memcpy(w->best + 3, w->s_best[k] + 3, (w->s_L[k] - 2) * sizeof w->best[0]);
+        return w->s_L[k];
+    }
+    w->s_next = i + 1;
+    w->chain = cut ? CHAIN / 4 : CHAIN;
+    uint32_t L = find_(w, i, d2);
+    w->chain = CHAIN;
+    w->s_at[k] = i; w->s_L[k] = L; w->s_d2[k] = *d2;
+    w->b3[i] = (uint16_t)L;
+    if (L) memcpy(w->s_best[k] + 3, w->best + 3, (L - 2) * sizeof w->best[0]);
+    return L;
+}
+
+/* LZO999_V8 (lzo1x_999 level 8, the lzo1x_999_compress default): the match at a place, after a run of `run`, as the
+ * encoder takes it: the longest (nearest of that length); a far one of 10 or more beyond 16,384 is one shorter when that
+ * one lies within 16,384; then one of 4 to 9 beyond 2,048 is one shorter when that one lies within 2,048; a 3-byte match
+ * whose code takes 3 bytes is refused after a run of 4 or more. */
+static uint32_t take8(lzo999 *w, size_t i, size_t run, int cut, uint32_t *D, uint32_t *d2, uint32_t *raw)
+{
+    uint32_t L = find8(w, i, cut, d2);
+    if (raw) *raw = L;
+    *D = L ? w->best[L] : 0;
+    if (L >= 10 && L <= 34 && *D > 16384) {
+        if (w->best[L - 1] <= 16384) { L -= 1; *D = w->best[L]; }
+        else if (L == 10 && w->best[8] <= 2048) { L = 8; *D = w->best[8]; }
+    }
+    if (L >= 4 && L <= 9 && *D > 2048 && w->best[L - 1] <= 2048) { L -= 1; *D = w->best[L]; }
+    if (L == 3 && run >= 4 && mcost(0, 3, *D, run) >= 3) L = 0;
+    return L;
+}
+
+static act predict8(lzo999 *w, size_t i, size_t run, int first)
+{
+    act a = { 0, 0 };
+    uint32_t d2, D, raw, L = take8(w, i, run, 0, &D, &d2, &raw);
+    const int cut = raw >= 32;
+    if (L) { a.L = L; a.D = D; }
+    else if (run >= 1 && run <= 3 && d2 && !first) { a.L = 2; a.D = d2; }
+    else return a;
+    const long l1 = mcost(0, a.L, a.D, run);
+    /* lookahead: one place, and a second when the match's code takes 3 bytes or more; the later match wins when the
+     * bytes it covers beyond this one are at least twice the code bytes it costs beyond this one */
+    for (uint32_t k = 1; k <= 2 && (long)k < l1 && raw < 128; ++k) {
+        if (i + k >= w->n) break;
+        uint32_t e, Dk, Lk = take8(w, i + k, run + k, cut, &Dk, &e, NULL);
+        if (!Lk) continue;
+        long costB = litcost(run, k) + mcost(0, Lk, Dk, run + k), ext = (long)k + (long)Lk - (long)a.L;
+        if (ext <= 0 || ext < 2 * (costB - l1)) continue;
+        /* the later match wins: the place gets a literal, or (two places on) this match cut to 2 bytes when its code is
+         * no dearer than the two literals */
+        if (k == 2 && run >= 1 && run <= 3 && a.D <= 1024 && !first && 2 <= litcost(run, 2)) { a.L = 2; return a; }
+        a.L = 0; a.D = 0;
+        return a;
     }
     return a;
 }
@@ -419,7 +539,7 @@ size_t lzo999_build(lzo999 *w, const unsigned char *dec, size_t dn, const unsign
             a.L = v ? (uint32_t)v + 1 : 0; a.D = (uint32_t)dd;
             next = UINT64_MAX;
             if (ci < cn) { if (getv(corr, cn, &ci, &g)) return SIZE_MAX; next = dp + 1 + g; }
-        } else a = predict(w, i, i - lit, first);
+        } else a = w->v8 ? predict8(w, i, i - lit, first) : predict(w, i, i - lit, first);
         ++dp;
         if (!a.L) { ++i; continue; }
         if (push(w, (uint32_t)lit, (uint32_t)(i - lit), a.L, a.D, 0, kind_of(w->y, a.L, a.D, i - lit))) return SIZE_MAX;
@@ -427,7 +547,7 @@ size_t lzo999_build(lzo999 *w, const unsigned char *dec, size_t dn, const unsign
     }
     if (ci != cn || next != UINT64_MAX || w->oom) return SIZE_MAX;
     if (push(w, (uint32_t)lit, (uint32_t)(dn - lit), 0, 0, 0, 0)) return SIZE_MAX;
-    size_t nt = optimize(w->t, 0, w->nt);
+    size_t nt = w->noopt ? w->nt : optimize(w->t, 0, w->nt);
     return encode(w->y, w->t, nt, dec, out, cap);
 }
 
@@ -510,6 +630,7 @@ int lzo999_corrections(lzo999 *w, const unsigned char *src, size_t n, const unsi
     tk *F = NULL;
     size_t nf = 0;
     *corr = NULL; *cn = 0;
+    if (w->v8) return -1;   /* (V8 is an exact encoder: no corrections, arc-lzoexact) */
     if (dn > (1u << 30) || parse(w->y, src, n, dn, &F, &nf)) return -1;
     /* the stream must be in this encoder's shape: its tokens' kinds the shortest codes, and its bytes these tokens' */
     for (size_t k = 0; k < nf; ++k) if (F[k].kind && F[k].kind != kind_of(w->y, F[k].len, F[k].dist, F[k].lit)) { free(F); return -1; }
