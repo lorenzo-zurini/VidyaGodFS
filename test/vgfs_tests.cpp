@@ -19081,4 +19081,41 @@ TEST(arc_lzoexact_through_the_host) {
             } else std::cerr << "  CodedSource: " << Err << "\n";
         }
     }
+
+    // ---- XRDB 3: an archive of one LZO1X file as lzo1x_999 level 8 + optimize makes it (lzo999 V8), made again with
+    // no stream bytes in the record; the same file as another compressor makes it (lzo1x_1) is refused
+    for (int Steered = 0; Steered < 2; ++Steered) {
+        std::string Xt;
+        for (int I = 0; Xt.size() < 12000; ++I) Xt += "[logic]\r\nactive = walker@sr_idle_" + std::to_string(I % 23) + "\r\n";
+        const std::vector<uint8_t> X8(Xt.begin(), Xt.end());
+        lzo999 *W = lzo999_new();
+        std::vector<uint8_t> S(X8.size() * 2 + 64);
+        if (Steered) S.resize(lzo1x1_compress(X8.data(), X8.size(), S.data(), S.size()));
+        else { lzo999_variant(W, LZO999_1X, LZO999_V8); S.resize(lzo999_build(W, X8.data(), X8.size(), nullptr, 0, S.data(), S.size())); }
+        lzo999_free(W);
+        auto U16 = [](std::vector<uint8_t> &B, unsigned V) { B.push_back(uint8_t(V)); B.push_back(uint8_t(V >> 8)); };
+        std::vector<uint8_t> List, A;
+        const std::string Name = "scripts\\xr_logic.script";
+        U16(List, unsigned(16 + Name.size())); U32Le(List, uint32_t(X8.size())); U32Le(List, uint32_t(S.size())); U32Le(List, 0x1234); List.insert(List.end(), Name.begin(), Name.end()); U32Le(List, 8);
+        std::vector<uint8_t> Lz(List.size() * 2 + 64);
+        lzhuf *H = lzhuf_new();
+        Lz.resize(lzhuf_encode(H, &lzhuf_xray, List.data(), List.size(), Lz.data(), Lz.size()));
+        lzhuf_free(H);
+        U32Le(A, 0); U32Le(A, uint32_t(S.size())); A.insert(A.end(), S.begin(), S.end());
+        U32Le(A, 0x80000001u); U32Le(A, uint32_t(4 + Lz.size())); U32Le(A, uint32_t(List.size())); A.insert(A.end(), Lz.begin(), Lz.end());
+        if (!Steered) {
+            NxCoded X = NxRound("XRDB", 3, A);
+            const plugins::Member *M = NxFind(X.Ms, "scripts/xr_logic.script");
+            CHECK(X.Ok && M && M->size == X8.size() && std::memcmp(X.C.data() + M->extents[0].at, X8.data(), X8.size()) == 0 && X.R.size() < 400);
+        } else {
+            const vg_plugin *P = plugins::Find("XRDB", 3);
+            CHECK(P != nullptr);
+            if (P) {
+                PcW Cw, Rw; vg_writer CW{ &Cw, PcW::Put }, RW{ &Rw, PcW::Put };
+                vg_reader Rd = PcReader(A);
+                char E[512] = "";
+                CHECK(P->decode(&Rd, &CW, &RW, E, sizeof E) == VG_ERR && std::string(E).find("1 of 1 LZO1X files") != std::string::npos);
+            }
+        }
+    }
 }
