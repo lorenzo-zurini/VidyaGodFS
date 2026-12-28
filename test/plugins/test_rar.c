@@ -1487,7 +1487,20 @@ static unsigned char *x29_content(size_t n, uint32_t seed)
  * CRC-32s; 3.50 and 4.10 make the same bytes, 3.10 and 4.20 others */
 static const struct { size_t n; uint32_t seed; size_t pn; uint32_t pcrc; } X29_KA[] = {
     { 140000, 1, 39666, 0xa8e0db1bu }, { 100, 2, 144, 0x8d74172du }, { 33000, 3, 9768, 0x01f7ac7cu }, { 85536, 4, 27869, 0xcefff1ceu },
+    { 300000, 10, 85446, 0xced7f5f7u }, { 200000, 11, 57294, 0x845f9939u }, { 136072, 12, 40009, 0x1a9d533fu },
+    { 70000, 13 | 0x80000000u, 21524, 0xf4dd860cu },   /* (the window case: copies planted 32,495 and 32,496 bytes back, zeros at the end) */
 };
+
+/* the window case of seed s: x29_content(70000, s) with copies planted exactly 32,495 and 32,496 bytes back and the last
+ * 4 bytes zero (the longest distance -m1 takes, and no match in the last 3 bytes) */
+static unsigned char *x29_window_case(uint32_t s)
+{
+    unsigned char *p = x29_content(70000, s);
+    memcpy(p + 40000, p + 40000 - 32495, 40);
+    memcpy(p + 50000, p + 50000 - 32496, 40);
+    memset(p + 70000 - 4, 0, 4);
+    return p;
+}
 
 /* RAR 4.20's -m1 stream (64 KiB dictionary) of x29_content(3000, 5): another encoder's, which version 9 must refuse */
 static const unsigned char X29_RAR420[] = {
@@ -1545,11 +1558,11 @@ static ptest_buf x29_pack(const unsigned char *d, size_t n)
 static void case_v9_codec(void)
 {
     for (size_t k = 0; k < sizeof X29_KA / sizeof X29_KA[0]; ++k) {
-        unsigned char *d = x29_content(X29_KA[k].n, X29_KA[k].seed);
+        unsigned char *d = X29_KA[k].seed & 0x80000000u ? x29_window_case(X29_KA[k].seed & 0x7fffffffu) : x29_content(X29_KA[k].n, X29_KA[k].seed);
         ptest_buf o = x29_pack(d, X29_KA[k].n);
         int ok = o.n == X29_KA[k].pn && (uint32_t)crc32(0, o.p, (uInt)o.n) == X29_KA[k].pcrc;
         CHECK(ok);
-        fprintf(stderr, "  -m1 of %zu bytes (seed %u): %zu packed, CRC %08x %s\n", X29_KA[k].n, X29_KA[k].seed, o.n,
+        fprintf(stderr, "  -m1 of %zu bytes (seed %u): %zu packed, CRC %08x %s\n", X29_KA[k].n, X29_KA[k].seed & 0x7fffffffu, o.n,
                 (unsigned)crc32(0, o.p, (uInt)o.n), ok ? "as RAR 3.93" : "NOT AS RAR 3.93");
         /* restart points */
         r29x *e = r29x_new(R29X_M1, 65536, X29_KA[k].n);
@@ -1558,11 +1571,12 @@ static void case_v9_codec(void)
         size_t at = 0, n = X29_KA[k].n, nst = 0;
         unsigned char *st = malloc(R29X_STATE_MAX);
         int resumed = 0, same = 1;
-        while (at < n) {
+        for (;;) {
             int r = r29x_put(e, d + at, n - at, x29_grab, &all);
             CHECK(r >= 0);
             if (r < 0) break;
             at += r29x_used(e);
+            if (r == 0) break;   /* (all given and no block pending) */
             if (r == 1) {
                 size_t sn = r29x_state(e, st);
                 CHECK(sn > 0);
@@ -1587,6 +1601,7 @@ static void case_v9_codec(void)
         }
         CHECK(same);
         if (n > 70000) CHECK(resumed >= 1);
+        if (n >= 300000) CHECK(resumed >= 4);   /* (restart points past 64 KiB: their head-table snapshots are used) */
         fprintf(stderr, "    %d restart points resumed %s\n", resumed, same ? "to the same bytes" : "TO OTHER BYTES");
         free(st); r29x_free(e); free(all.p); free(o.p); free(d);
         (void)nst;
