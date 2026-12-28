@@ -71,7 +71,8 @@ enum { LZO999_V9 = 0, LZO999_V1997 = 1, LZO999_V8 = 2, LZO999_V8N = 3 };
  *     that length was reached within 2,048; else beyond 16,384, exactly 10 become 8 when 8 were reached within 2,048;
  *     else beyond 16,384, 10 to 34 become one shorter when that length was reached within 16,384 (one step at most);
  *   - lookahead: one place on, and a second when the match's code takes 3 bytes or more, none when the match is 128 or
- *     longer; a search made as a lookahead while the match is 32 or more walks a quarter of the chain (512); every place
+ *     longer; a search made as a lookahead while the match (after its shorter-code step) is 32 or more walks a quarter of
+ *     the chain (512); every place
  *     is searched once, in order (a lookahead's result is the one used when the parse gets there). A later match is
  *     weighed when it is longer, or as long and nearer; after its own shorter-code step it wins when it reaches the
  *     current length plus the places ahead, plus 2 when the run crosses from 3 to 4 or more or 1 when it crosses from 18

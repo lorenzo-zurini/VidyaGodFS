@@ -43,7 +43,6 @@ struct lzo999 {
      * 1's refusal of a 3-byte match of a 3-byte code after 4 literals or more */
     int y, old, v8, noopt;
     size_t force;                /* V8: a place the parse gives a literal without a decision (0: none; place + 1) */
-    size_t cont_at; uint32_t cont_L;   /* V8: the place (+ 1) a lookahead match won at, and its shortened length */
     size_t chain;
 };
 
@@ -162,7 +161,7 @@ static int reset(lzo999 *w, const unsigned char *d, size_t n)
     memset(w->prv2, 0, sizeof w->prv2);
     w->d = d; w->n = n; w->ins = 0; w->nt = 0; w->c_at = SIZE_MAX; w->work = 0;
     w->s_next = 0; for (int k = 0; k < 4; ++k) w->s_at[k] = SIZE_MAX;
-    w->force = 0; w->cont_at = 0;
+    w->force = 0;
     if (w->v8) {
         if (w->b3cap < n + 1) { free(w->b3); w->b3 = malloc((n + 1) * sizeof *w->b3); w->b3cap = w->b3 ? n + 1 : 0; if (!w->b3) return -1; }
         for (size_t k = 0; k <= n; ++k) w->b3[k] = 0xFFFF;
@@ -426,23 +425,22 @@ static uint32_t found8(lzo999 *w, size_t i, int cut, uint32_t *D)
  *     two: textures_ui.db0's stream 38 at place 487,055, an 11-byte match after 18 literals loses to 13 bytes one on.)
  *     The place then gets a literal, or, two places on, the current match cut to 2 bytes when that has a code; when the
  *     place two on wins, the next place is not decided again (w->force). A search made while the match being decided
- *     is 32 or more walks a quarter of the chain; that length is the match's raw one, or after a win the winner's
- *     shortened one (w->cont). */
+ *     is 32 or more AFTER its shorter-code step walks a quarter of the chain (arc-lzo8 12-28: textures_ui.db0's streams
+ *     74 and 170, a 32-byte match beyond 16,384 shortened to 31 within it: the oracle's lookahead then walked the whole
+ *     chain and found 56 and 93 bytes). */
 static act predict8(lzo999 *w, size_t i, size_t run, int first)
 {
     act a = { 0, 0 };
-    uint32_t D, raw = found8(w, i, 0, &D), L = raw;
-    const uint32_t ref = w->cont_at == i + 1 ? w->cont_L : raw;   /* (the length that cuts the lookahead's chain) */
-    w->cont_at = 0;
+    uint32_t D, L = found8(w, i, 0, &D);
     if (!L || (L == 2 && (D > 1024 || run == 0 || run >= 4 || first)) || (first && run == 0)) return a;
     if (L == 3 && D > 3072 && run >= 4) return a;
     better8(w, &L, &D);
     a.L = L; a.D = D;
-    if (ref >= 128) return a;
+    if (L >= 128) return a;
     const long l1 = clen8(L, D, run);
     const uint32_t max_ahead = l1 - 1 < 2 ? (uint32_t)(l1 - 1) : 2;
     for (uint32_t k = 1; k <= max_ahead && w->n - (i + k - 1) > L; ++k) {
-        uint32_t Dk, Lk = found8(w, i + k, ref >= 32, &Dk);
+        uint32_t Dk, Lk = found8(w, i + k, L >= 32, &Dk);
         if (Lk < L || (Lk == L && Dk >= D)) continue;
         better8(w, &Lk, &Dk);
         const long l2 = clen8(Lk, Dk, run + k);
@@ -451,7 +449,6 @@ static act predict8(lzo999 *w, size_t i, size_t run, int first)
         if (gain < 0) gain = 0;
         if ((long)Lk < (long)L + gain) continue;
         /* the later match wins */
-        w->cont_at = i + k + 1; w->cont_L = Lk;
         if (k == 2 && !first && clen8(2, D, run) == 2) { a.L = 2; return a; }
         a.L = 0; a.D = 0;
         if (k == 2) w->force = i + 2;   /* (two places on: both literals, no decision at the next place) */

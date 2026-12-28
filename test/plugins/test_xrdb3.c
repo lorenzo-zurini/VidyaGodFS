@@ -48,6 +48,16 @@ static void k8_make(int kind, size_t n, unsigned char *d)
         memcpy(d + P - 38, d + P - 38 - 700, 20); d[P - 18] = (unsigned char)(d[P - 18 - 700] ^ 0x11);
         memcpy(d + P + 1, d + P + 1 - 5000, L2); d[P + 1 + L2] = (unsigned char)(d[P + 1 - 5000 + L2] ^ 0x22);
         memcpy(d + P - 3000, d + P, 11); d[P - 3000 + 11] = (unsigned char)(d[P + 11] ^ 0x66);
+    } else if (kind == 16) {
+        /* arc-lzo8: random bytes; at 37,000 a 32-byte match 20,000 back that the shorter-code step makes 31 bytes 10,000 back,
+         * and one place on a 60-byte match 36,000 back behind 600 places of the same 3 bytes: the lookahead walks the
+         * whole chain (31 is under 32) and the 60 wins */
+        for (; i < n; ++i) d[i] = (unsigned char)k8_rnd();
+        const size_t P = 37000;
+        memcpy(d + 1001, d + P + 1, 60); d[1061] = (unsigned char)(d[P + 61] ^ 0x77);
+        memcpy(d + 17000, d + P, 32); d[17032] = (unsigned char)(d[P + 32] ^ 0x88);
+        memcpy(d + 27000, d + P, 31); d[27031] = (unsigned char)(d[P + 31] ^ 0x99);
+        for (int k = 0; k < 600; ++k) { size_t at = 2000 + 7 * (size_t)k; memcpy(d + at, d + P + 1, 3); d[at + 3] = (unsigned char)(d[P + 4] ^ 0xaa); }
     } else {
         /* kind 12: a far copy of "fe 0a fe" + 40 bytes, then 2,048 copies of the 3-gram "AA 4f 04" (which shares the bucket of
          * "fe 0a fe"), each followed by 4 random bytes, then the target "fe 0a fe" + 40 bytes: the chain is used up */
@@ -102,6 +112,8 @@ static const k8a K8[] = {
     { 13, 30000, 30122, 0x975d2b8004b2eae7ull },
     { 14, 12000, 12023, 0x36388ea860763270ull },
     { 15, 12000, 12026, 0xf853a7d3c35b94e7ull },
+    /* arc-lzo8: the lookahead's chain is cut by the match's length after its shorter-code step (16) */
+    { 16, 40000, 38370, 0xdf49fdf50a3bc042ull },
 };
 
 static unsigned char *TEXT;
@@ -202,7 +214,7 @@ static ptest_buf make_db(const xf *f, int nf, int header, int key)
 
 static void known_answers(void)
 {
-    static unsigned char d[130000], o[200000];
+    static unsigned char d[130000], o[200000];   /* (kind 16: 40,000) */
     lzo999 *w = lzo999_new();
     CHECK(lzo999_variant(w, LZO999_1X, LZO999_V8) == 0);
     CHECK(lzo999_variant(lzo999_new() /* (leaked: a one-off) */, LZO999_1Y, LZO999_V8) == -1);
