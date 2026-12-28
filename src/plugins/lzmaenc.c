@@ -12,6 +12,7 @@
  * walked at most `cut` steps, lengths capped at the fast bytes (`nice`) and at the bytes left. A match as long as the
  * fast bytes is then measured on, up to 273. The 2-byte hash is the CRC table of byte 0 xor byte 1 (10 bits), the
  * 3-byte one adds byte 2 << 8 (16 bits), the main one adds CRC(byte 3) << 5 under a mask sized from the dictionary.
+ * (SDK920Z, lzma_sdk920z_encode: the same encoder with a mixing table of zeros where the CRC table is, see lzmaenc.h.)
  *
  * The NORMAL parser prices every way to code the next stretch (up to 4095 positions ahead, cut short when a match of
  * the fast bytes or more turns up): a literal, a short rep, a rep of each of the four distances at each length, a match
@@ -100,6 +101,8 @@ static const uint32_t CRC_TABLE[256] = {
     0xBDBDF21C, 0xCABAC28A, 0x53B39330, 0x24B4A3A6, 0xBAD03605, 0xCDD70693, 0x54DE5729, 0x23D967BF,
     0xB3667A2E, 0xC4614AB8, 0x5D681B02, 0x2A6F2B94, 0xB40BBE37, 0xC30C8EA1, 0x5A05DF1B, 0x2D02EF8D
 };
+/* SDK920Z's mixing table: all zeros (Horn of the Abyss's HotA.dll hashes with it, see lzmaenc.h) */
+static const uint32_t ZERO_MIX[256] = { 0 };
 
 /* the bit prices: the cost of coding a bit whose probability is p/2048, in 1/16 bits, by p's top 7 bits (log2 of
  * 2048/p by squaring 4 times, at the middle of each 16-wide step) */
@@ -375,6 +378,7 @@ struct lze {
     uint32_t lz_pos;
     uint8_t *ep;
     int big_hash;
+    const uint32_t *mix;             /* the hash functions' mixing table: CRC_TABLE, or ZERO_MIX (SDK920Z) */
     uint32_t (*f_avail)(lze *);
     uint32_t (*f_find)(lze *, uint32_t *);
     void (*f_skip)(lze *, uint32_t);
@@ -492,9 +496,9 @@ static uint32_t *bt_walk(uint32_t len_limit, uint32_t cur_match, uint32_t pos, c
 }
 
 /* the 2-, 3- and main hashes of cur */
-#define HASH3(cur, h2, hv, mask) { const uint32_t t_ = CRC_TABLE[(cur)[0]] ^ (cur)[1]; h2 = t_ & 1023; hv = (t_ ^ ((uint32_t)(cur)[2] << 8)) & (mask); }
-#define HASH4(cur, h2, h3, hv, mask) { const uint32_t t_ = CRC_TABLE[(cur)[0]] ^ (cur)[1]; h2 = t_ & 1023; \
-    h3 = (t_ ^ ((uint32_t)(cur)[2] << 8)) & 0xFFFF; hv = (t_ ^ ((uint32_t)(cur)[2] << 8) ^ (CRC_TABLE[(cur)[3]] << 5)) & (mask); }
+#define HASH3(cur, h2, hv, mask) { const uint32_t t_ = e->mix[(cur)[0]] ^ (cur)[1]; h2 = t_ & 1023; hv = (t_ ^ ((uint32_t)(cur)[2] << 8)) & (mask); }
+#define HASH4(cur, h2, h3, hv, mask) { const uint32_t t_ = e->mix[(cur)[0]] ^ (cur)[1]; h2 = t_ & 1023; \
+    h3 = (t_ ^ ((uint32_t)(cur)[2] << 8)) & 0xFFFF; hv = (t_ ^ ((uint32_t)(cur)[2] << 8) ^ (e->mix[(cur)[3]] << 5)) & (mask); }
 #define FIX3 1024u
 #define FIX4 (1024u + 65536u)
 
@@ -709,9 +713,9 @@ static void mt_hash_block(lze *e)
         for (uint32_t i = 0; i < num; ++i, ++p) {
             uint32_t v;
             if (e->hash_bytes == 2) v = p[0] | (uint32_t)p[1] << 8;
-            else if (e->hash_bytes == 3) v = (CRC_TABLE[p[0]] ^ p[1] ^ ((uint32_t)p[2] << 8)) & mask;
-            else if (e->big_hash) v = (CRC_TABLE[p[0]] ^ p[1] ^ ((uint32_t)p[2] << 8) ^ ((uint32_t)p[3] << 16)) & mask;
-            else v = (CRC_TABLE[p[0]] ^ p[1] ^ ((uint32_t)p[2] << 8) ^ (CRC_TABLE[p[3]] << 5)) & mask;
+            else if (e->hash_bytes == 3) v = (e->mix[p[0]] ^ p[1] ^ ((uint32_t)p[2] << 8)) & mask;
+            else if (e->big_hash) v = (e->mix[p[0]] ^ p[1] ^ ((uint32_t)p[2] << 8) ^ ((uint32_t)p[3] << 16)) & mask;
+            else v = (e->mix[p[0]] ^ p[1] ^ ((uint32_t)p[2] << 8) ^ (e->mix[p[3]] << 5)) & mask;
             *o++ = pos - H[v];
             H[v] = pos++;
         }
@@ -791,7 +795,7 @@ static uint32_t mt_avail(lze *e)
 static uint32_t *mt_mix(lze *e, uint32_t min_pos, uint32_t *d)
 {
     const uint8_t *cur = e->ep;
-    const uint32_t lz = e->lz_pos, t = CRC_TABLE[cur[0]] ^ cur[1], h2 = t & 1023;
+    const uint32_t lz = e->lz_pos, t = e->mix[cur[0]] ^ cur[1], h2 = t & 1023;
     uint32_t *H = e->hash;
     const uint32_t m2 = H[h2];
     if (e->hash_bytes == 3) {
@@ -839,7 +843,7 @@ static void mt_skip(lze *e, uint32_t n)
         if (e->hash_bytes == 2) e->bt_num_avail--;
         else if (e->bt_num_avail-- >= (uint32_t)e->hash_bytes - 1) {
             const uint8_t *cur = e->ep;
-            const uint32_t t = CRC_TABLE[cur[0]] ^ cur[1];
+            const uint32_t t = e->mix[cur[0]] ^ cur[1];
             e->hash[t & 1023] = e->lz_pos;
             if (e->hash_bytes == 4) e->hash[FIX3 + ((t ^ ((uint32_t)cur[2] << 8)) & 0xFFFF)] = e->lz_pos;
         }
@@ -1480,6 +1484,7 @@ static lze *lze_make(int flavor, uint32_t dict, unsigned lc, unsigned lp, unsign
     lze *e = (lze *)calloc(1, sizeof *e);
     if (!e) return NULL;
     price_table(e, PM_920);
+    e->mix = CRC_TABLE;
     e->flavor = flavor;
     e->dict = dict; e->lc = lc; e->lp = lp; e->pb = pb; e->nice = nice; e->fast = (uint32_t)fast;
     e->mfkind = mfkind; e->hash_bytes = hash_bytes; e->cut = cut; e->mt = mt; e->wmode = wmode;
@@ -1726,8 +1731,8 @@ void Lzma2StepFree(Lzma2Step *s)
 
 /* ---- SDK920: one LZMA stream in memory --------------------------------------------------------------------------------- */
 
-static int sdk_encode(int pmodel, const uint8_t *src, size_t n, uint32_t dict, int lc, int lp, int pb, int fb, int algo, int bt,
-                      int hashBytes, int endMark, uint8_t props[5], uint8_t *out, size_t *outlen)
+static int sdk_encode(int pmodel, const uint32_t *mix, const uint8_t *src, size_t n, uint32_t dict, int lc, int lp, int pb, int fb,
+                      int algo, int bt, int hashBytes, int endMark, uint8_t props[5], uint8_t *out, size_t *outlen)
 {
     uint32_t mc;
     int hb = hashBytes;
@@ -1737,6 +1742,7 @@ static int sdk_encode(int pmodel, const uint8_t *src, size_t n, uint32_t dict, i
                       WIN_DIRECT, OPTS, MATCH_MAX);
     if (!e) return -1;
     price_table(e, pmodel);
+    e->mix = mix;
     /* the properties: lc lp pb, and the dictionary rounded up to 2^i or 3 * 2^i */
     props[0] = (uint8_t)((pb * 5 + lp) * 9 + lc);
     uint32_t d = dict;
@@ -1760,13 +1766,19 @@ static int sdk_encode(int pmodel, const uint8_t *src, size_t n, uint32_t dict, i
 int lzma_sdk920_encode(const uint8_t *src, size_t n, uint32_t dict, int lc, int lp, int pb, int fb, int algo, int bt,
                        int hashBytes, int endMark, uint8_t props[5], uint8_t *out, size_t *outlen)
 {
-    return sdk_encode(PM_920, src, n, dict, lc, lp, pb, fb, algo, bt, hashBytes, endMark, props, out, outlen);
+    return sdk_encode(PM_920, CRC_TABLE, src, n, dict, lc, lp, pb, fb, algo, bt, hashBytes, endMark, props, out, outlen);
+}
+
+int lzma_sdk920z_encode(const uint8_t *src, size_t n, uint32_t dict, int lc, int lp, int pb, int fb, int algo, int bt,
+                        int hashBytes, int endMark, uint8_t props[5], uint8_t *out, size_t *outlen)
+{
+    return sdk_encode(PM_920, ZERO_MIX, src, n, dict, lc, lp, pb, fb, algo, bt, hashBytes, endMark, props, out, outlen);
 }
 
 int lzma_sdk4_encode(const uint8_t *src, size_t n, uint32_t dict, int lc, int lp, int pb, int fb, int algo, int bt,
                      int hashBytes, int endMark, uint8_t props[5], uint8_t *out, size_t *outlen)
 {
-    return sdk_encode(PM_SDK4, src, n, dict, lc, lp, pb, fb, algo, bt, hashBytes, endMark, props, out, outlen);
+    return sdk_encode(PM_SDK4, CRC_TABLE, src, n, dict, lc, lp, pb, fb, algo, bt, hashBytes, endMark, props, out, outlen);
 }
 
 /* ---- SDK920 / SDK4: one LZMA stream a piece at a time ----------------------------------------------------------------- */
