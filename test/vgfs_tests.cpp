@@ -19683,6 +19683,148 @@ TEST(arc_lzoexact_through_the_host) {
 
 
 // ==========================================================================
+// arc-lzo8: RFA 3, FORGE 3, OZLB 3 and RETROPAK 2 through the host (src/plugins/rfa.c, forge.c, ozlb.c, retropak.c;
+// their own tests: test/plugins/test_rfa3.c, test_forge3.c, test_ozlb3.c, test_retropak2.c). Each container is made of
+// streams the exact encoders make (lzo999 level 8 without optimize; LZO 1.08's lzo1x_1 with a carried dictionary),
+// decoded and made again through the host with no stream bytes in the record and record_kept 0; a stream another
+// compressor made (lzo1x_1 without the carry, or alone) is refused.
+// ==========================================================================
+TEST(arc_lzo8_through_the_host) {
+    auto L32 = [](std::vector<uint8_t> &B, uint32_t V) { for (int I = 0; I < 4; ++I) B.push_back(uint8_t(V >> (8 * I))); };
+    auto B32 = [](std::vector<uint8_t> &B, uint32_t V) { for (int I = 3; I >= 0; --I) B.push_back(uint8_t(V >> (8 * I))); };
+    auto P32 = [](std::vector<uint8_t> &B, size_t At, uint32_t V) { for (int I = 0; I < 4; ++I) B[At + I] = uint8_t(V >> (8 * I)); };
+    std::string Text;
+    for (int I = 0; Text.size() < 70000; ++I) Text += "objectTemplate.create Bundle crate_" + std::to_string(I % 37) + "\r\nobjectTemplate.geometry crate\r\n";
+    const std::vector<uint8_t> T(Text.begin(), Text.end());
+    auto L8N = [&](const uint8_t *D, size_t N) {
+        lzo999 *W = lzo999_new();
+        lzo999_variant(W, LZO999_1X, LZO999_V8N);
+        std::vector<uint8_t> S(N + N / 8 + 64);
+        S.resize(lzo999_build(W, D, N, nullptr, 0, S.data(), S.size()));
+        lzo999_free(W);
+        return S;
+    };
+    auto Kept = [](const char *Name, uint32_t V, const std::vector<uint8_t> &R) {
+        const vg_plugin *P = plugins::Find(Name, V);
+        if (!P || !P->record_kept) return UINT64_MAX;
+        vg_reader Rr = PcReader(R);
+        return P->record_kept(&Rr);
+    };
+    // ---- RFA 3: one file of two segments, level 8 without optimize
+    {
+        std::vector<uint8_t> A, Tab, Segs;
+        L32(A, 0); L32(A, 1);
+        L32(Tab, 2);
+        for (size_t At = 0; At < 50000; At += 32768) {
+            size_t K = std::min<size_t>(32768, 50000 - At), Before = Segs.size();
+            std::vector<uint8_t> S = L8N(T.data() + At, K);
+            Segs.insert(Segs.end(), S.begin(), S.end());
+            L32(Tab, uint32_t(S.size())); L32(Tab, uint32_t(K)); L32(Tab, uint32_t(Before));
+        }
+        const uint32_t Off = uint32_t(A.size()), Cs = uint32_t(Tab.size() + Segs.size());
+        A.insert(A.end(), Tab.begin(), Tab.end()); A.insert(A.end(), Segs.begin(), Segs.end());
+        P32(A, 0, uint32_t(A.size()));
+        const std::string Nm = "bf1942/levels/wake/init.con";
+        L32(A, 1); L32(A, uint32_t(Nm.size())); A.insert(A.end(), Nm.begin(), Nm.end());
+        L32(A, Cs); L32(A, 50000); L32(A, Off); L32(A, 0); L32(A, 0); L32(A, 0);
+        L32(A, 0);
+        NxCoded X = NxRound("RFA", 3, A);
+        const plugins::Member *M = NxFind(X.Ms, "bf1942/levels/wake/init.con");
+        CHECK(X.Ok && M && M->size == 50000 && X.C.size() == 50000 && std::memcmp(X.C.data(), T.data(), 50000) == 0 && X.R.size() < 300);
+        CHECK_EQ(Kept("RFA", 3, X.R), uint64_t(0));
+    }
+    // ---- FORGE 3: one datafile of one section of two level 8 chunks
+    {
+        std::vector<uint8_t> Sec;
+        const uint8_t Mg[8] = { 0x33, 0xAA, 0xFB, 0x57, 0x99, 0xFA, 0x04, 0x10 };
+        Sec.insert(Sec.end(), Mg, Mg + 8);
+        auto W16 = [](std::vector<uint8_t> &B, unsigned V) { B.push_back(uint8_t(V)); B.push_back(uint8_t(V >> 8)); };
+        W16(Sec, 1); Sec.push_back(1); W16(Sec, 0x8000); W16(Sec, 0x8000); W16(Sec, 2);
+        std::vector<uint8_t> Body;
+        for (size_t At = 0; At < 40000; At += 32768) {
+            size_t K = std::min<size_t>(32768, 40000 - At);
+            std::vector<uint8_t> S = L8N(T.data() + At, K);
+            W16(Sec, unsigned(K)); W16(Sec, unsigned(S.size()));
+            L32(Body, uint32_t(adler32(0, S.data(), uInt(S.size())))); Body.insert(Body.end(), S.begin(), S.end());
+        }
+        Sec.insert(Sec.end(), Body.begin(), Body.end());
+        std::vector<uint8_t> A;
+        const char Sc[9] = { 's', 'c', 'i', 'm', 'i', 't', 'a', 'r', 0 };
+        A.insert(A.end(), Sc, Sc + 9); L32(A, 25); L32(A, 0x40); L32(A, 0);
+        A.resize(0x40, 0);
+        const uint32_t Ith = 0x40 + 40, Idx = Ith + 48;
+        L32(A, 1); L32(A, 1); L32(A, 0); L32(A, 0); L32(A, 0xFFFFFFFFu); L32(A, 0xFFFFFFFFu); L32(A, 1); L32(A, 2); L32(A, Ith); L32(A, 0);
+        L32(A, 1); L32(A, 1); L32(A, Idx); L32(A, 0); L32(A, 0); L32(A, 0); L32(A, 0); L32(A, 0); L32(A, 0); L32(A, 0); L32(A, 0); L32(A, 0);
+        const size_t IdxAt = A.size();
+        L32(A, 0); L32(A, 0); L32(A, 0); L32(A, 0);
+        A.resize(0x800, 0);
+        const size_t Off = A.size();
+        const char Fd[8] = { 'F', 'I', 'L', 'E', 'D', 'A', 'T', 'A' };
+        A.insert(A.end(), Fd, Fd + 8);
+        A.resize(Off + 440, 0);
+        A.insert(A.end(), Sec.begin(), Sec.end());
+        P32(A, Off + 391, 0x2051f9f1u); P32(A, Off + 395, uint32_t(Sec.size()));
+        P32(A, IdxAt, uint32_t(Off)); P32(A, IdxAt + 8, 0x2051f9f1u); P32(A, IdxAt + 12, uint32_t(Sec.size()));
+        A.resize(A.size() + 100, 0);
+        NxCoded X = NxRound("FORGE", 3, A);
+        const plugins::Member *M = NxFind(X.Ms, "2051f9f1");
+        CHECK(X.Ok && M && M->size == 40000 && X.C.size() == 40000 && std::memcmp(X.C.data(), T.data(), 40000) == 0);
+        CHECK_EQ(Kept("FORGE", 3, X.R), uint64_t(0));
+    }
+    // ---- OZLB 3: three chunks by lzo1x_1 with the carried dictionary; the same with a fresh dictionary each: refused
+    for (int Fresh = 0; Fresh < 2; ++Fresh) {
+        std::vector<uint8_t> A = { 'o', 'Z', 'l', 'B' };
+        L32(A, 70000);
+        std::vector<uint32_t> Dic(LZO1X1_SLOTS, 0);
+        std::vector<uint8_t> S(LZO1X1_BOUND(32768));
+        for (size_t At = 0; At < 70000; At += 32768) {
+            size_t K = std::min<size_t>(32768, 70000 - At);
+            size_t M = Fresh ? lzo1x1_compress(T.data() + At, K, S.data(), S.size()) : lzo1x1_compress_dict(T.data() + At, K, S.data(), S.size(), Dic.data());
+            L32(A, uint32_t(M)); A.insert(A.end(), S.begin(), S.begin() + long(M));
+            if (At + K < 70000) while (A.size() & 3) A.push_back(0);
+        }
+        A.resize((A.size() + 2047) & ~size_t(2047), 0);
+        if (!Fresh) {
+            NxCoded X = NxRound("OZLB", 3, A);
+            const plugins::Member *M = NxFind(X.Ms, "data");
+            CHECK(X.Ok && M && M->size == 70000 && X.C.size() == 70000 && std::memcmp(X.C.data(), T.data(), 70000) == 0 && X.R.size() < 200);
+            CHECK_EQ(Kept("OZLB", 3, X.R), uint64_t(0));
+        } else {
+            const vg_plugin *P = plugins::Find("OZLB", 3);
+            CHECK(P != nullptr);
+            if (P) {
+                PcW Cw, Rw; vg_writer CW{ &Cw, PcW::Put }, RW{ &Rw, PcW::Put };
+                vg_reader Rd = PcReader(A);
+                char E[512] = "";
+                CHECK(P->decode(&Rd, &CW, &RW, E, sizeof E) == VG_ERR && std::string(E).find("of 3 LZO1X chunks") != std::string::npos);
+            }
+        }
+    }
+    // ---- RETROPAK 2: one resource of three level 8 blocks
+    {
+        std::vector<uint8_t> R;
+        B32(R, 40000);
+        for (size_t At = 0; At < 40000; At += 0x4000) {
+            size_t K = std::min<size_t>(0x4000, 40000 - At);
+            std::vector<uint8_t> S = L8N(T.data() + At, K);
+            R.push_back(uint8_t(S.size() >> 8)); R.push_back(uint8_t(S.size()));
+            R.insert(R.end(), S.begin(), S.end());
+        }
+        while (R.size() % 32) R.push_back(0);
+        std::vector<uint8_t> A = { 0, 3, 0, 5 };
+        B32(A, 0); B32(A, 0); B32(A, 1);
+        const char Ty[4] = { 'T', 'X', 'T', 'R' };
+        B32(A, 1); A.insert(A.end(), Ty, Ty + 4); B32(A, 0x1234ABCDu); B32(A, uint32_t(R.size())); B32(A, 64);
+        A.resize(64, 0);
+        A.insert(A.end(), R.begin(), R.end());
+        NxCoded X = NxRound("RETROPAK", 2, A);
+        const plugins::Member *M = NxFind(X.Ms, "1234ABCD.TXTR");
+        CHECK(X.Ok && M && M->size == 40000 && X.C.size() == 40000 && std::memcmp(X.C.data(), T.data(), 40000) == 0 && X.R.size() < 300);
+        CHECK_EQ(Kept("RETROPAK", 2, X.R), uint64_t(0));
+    }
+}
+
+// ==========================================================================
 // arc-cutshort: RAR 8, CAB 9 and ZIP 7 through the host (src/plugins/rar.c, cab.c, zip.c; their own test:
 // test/plugins/test_cutshort.c). A RAR4 archive, a cabinet and a zip of stored files are made again bit for bit by the
 // new versions; each cut short is recognised and refused by plugins::List with the host's "<ENC>: " before the plugin's
