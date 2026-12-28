@@ -147,6 +147,11 @@ int vgd_cursor_read(vgd_cursor *c, uint64_t off, void *buf, size_t n, char *err,
  *                  the body is varints, DGOFL_VERSION, the level plus 2 (0 for -2 ... 11 for 9), the stream's content
  *                  size and its own size; then the tail. Parameters only. Only vgu_decode_exact_with writes it
  *                  (arc-deflatezoo, 12-28).
+ *   7  VGU_IZIP    a stream Info-ZIP's deflate made (dizip.h), made again exactly: varints DIZIP_VERSION, level, hash bits,
+ *                  literal buffer bits, DEFL_UNDETERM, 16-bit first read, the content size and the stream's size; the tail.
+ *   8  VGU_MSZIP   an MSZIP block Microsoft's compressor made (dizip.h, ms), made again exactly from the block before it
+ *                  (its 32768 bytes of history, or none for a folder's first block): varints DIZIP_VERSION, the content
+ *                  size, the stream's size; the tail. Only vgu_decode_exact_with writes kinds 7 and 8.
  *
  * So token units and family units sit side by side in one record, and a later kind can join them. Decode tries the
  * family first when it is given a search (zfamily.h), and falls back to tokens when no setting gives the stream bit for
@@ -154,7 +159,7 @@ int vgd_cursor_read(vgd_cursor *c, uint64_t off, void *buf, size_t n, char *err,
  * code smaller than tokens). Builds before kind 3 (or 4) refuse a record that has one (vgu_check). The container keeps, per
  * unit, where its record bytes are, its range's size and its stream's size (the tail is the difference), and a token
  * unit's checkpoints. */
-enum { VGU_TOKENS = 1, VGU_FAMILY = 2, VGU_MODEL = 3, VGU_7Z = 4, VGU_7ZX = 5, VGU_GOFL = 6 };
+enum { VGU_TOKENS = 1, VGU_FAMILY = 2, VGU_MODEL = 3, VGU_7Z = 4, VGU_7ZX = 5, VGU_GOFL = 6, VGU_IZIP = 7, VGU_MSZIP = 8 };
 
 typedef struct vgz_search vgz_search;   /* zfamily.h */
 
@@ -211,6 +216,11 @@ int vgu_decode_exact_7z(const vgu_decode_args *a, vgu_decode_result *res, char *
  * vgu_decode_exact_with(a, VGU_X_7Z, ...) is vgu_decode_exact_7z, unit for unit. */
 #define VGU_X_7Z 1u
 #define VGU_X_GO 2u
+#define VGU_X_IZIP 4u   /* Info-ZIP's deflate (unit kind 7), for a stream without history: its level 5 MEDIUM_MEM DEFL_UNDETERM setting before 7-Zip's, the others after */
+#define VGU_X_MS 8u     /* Microsoft's MSZIP (unit kind 8) for a block with 32768 bytes of history or none; the only
+                           encoder tried after the family for such a block */
+#define VGU_X_MS_FIRST 16u /* with VGU_X_MS: MSZIP before the family (a CAB folder whose block before was Microsoft's;
+                              the unit is the same whichever comes first, unless both make the stream) */
 int vgu_decode_exact_with(const vgu_decode_args *a, unsigned encoders, vgu_decode_result *res, char *err, size_t errlen);
 
 /* Where a unit is, for an encoder. */

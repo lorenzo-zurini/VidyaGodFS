@@ -605,6 +605,8 @@ extern const vg_plugin vg_plugin_zstddict3;
 /* arc-deflatezoo */
 extern const vg_plugin vg_plugin_inno3;
 extern const vg_plugin vg_plugin_innoexe4;
+extern const vg_plugin vg_plugin_cab10;
+extern const vg_plugin vg_plugin_zip8;
 /* (end arc-deflatezoo) */
 /* (end archives-1221) */
 const vg_plugin *const vg_plugins[] = {
@@ -664,6 +666,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_cab7,
     &vg_plugin_cab8,
     &vg_plugin_cab9,
+    &vg_plugin_cab10,   /* arc-deflatezoo */
     &vg_plugin_casc,
     &vg_plugin_casc2,
     &vg_plugin_ccd,
@@ -1053,6 +1056,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_zip5,
     &vg_plugin_zip6,
     &vg_plugin_zip7,
+    &vg_plugin_zip8,   /* arc-deflatezoo */
     &vg_plugin_ziploc,
     &vg_plugin_zipseq,
     &vg_plugin_zlibwrap,
