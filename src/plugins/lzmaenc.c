@@ -1924,10 +1924,17 @@ static void xz_reset(lze *e)
     e->match_price_count = e->align_price_count = 0xFFFFFFFFu / 2;
 }
 
-xz545_lzma2 *xz545_lzma2_new(unsigned preset)
+xz545_lzma2 *xz545_lzma2_new(unsigned preset) { return xz545_lzma2_new2(preset, 0, 3, 0, 2); }
+
+/* (arc-lzmazoo) a preset with its dictionary and lc lp pb given, as xz's --lzma2=preset=P,dict=D,lc=..,lp=..,pb=.. sets
+ * them: the preset's mode, finder, nice length and depth, the rest replaced (liblzma's lzma_lzma_preset, then the
+ * options; lzma_lzma_lclppb_encoder_valid: lc + lp <= 4, pb <= 4; a dictionary of 4 KiB to 1.5 GiB) */
+xz545_lzma2 *xz545_lzma2_new2(unsigned preset, uint32_t dict_or_0, int lc, int lp, int pb)
 {
-    const uint32_t dict = xz545_preset_dict(preset);
+    uint32_t dict = xz545_preset_dict(preset);
     if (!dict) return NULL;
+    if (dict_or_0) dict = dict_or_0;
+    if (dict < 4096u || dict > (UINT32_C(1) << 30) + (UINT32_C(1) << 29) || lc < 0 || lp < 0 || pb < 0 || lc + lp > 4 || pb > 4) return NULL;
     const unsigned level = preset & 15;
     int fast = 0, mf = MF_BT4, hb = 4;
     uint32_t nice, depth;
@@ -1951,7 +1958,7 @@ xz545_lzma2 *xz545_lzma2_new(unsigned preset)
     if (depth == 0) depth = mf == MF_BT4 ? 16 + nice / 2 : 4 + nice / 4;
     xz545_lzma2 *x = (xz545_lzma2 *)calloc(1, sizeof *x);
     if (!x) return NULL;
-    x->e = lze_make(FLAVOR_XZ, dict, 3, 0, 2, nice, fast, mf, hb, depth, 0, WIN_PUSH, 65536 + OPTS, XZ_AHEAD);
+    x->e = lze_make(FLAVOR_XZ, dict, (unsigned)lc, (unsigned)lp, (unsigned)pb, nice, fast, mf, hb, depth, 0, WIN_PUSH, 65536 + OPTS, XZ_AHEAD);
     if (!x->e) { free(x); return NULL; }
     x->e->m.len.table_size = x->e->m.replen.table_size = nice + 1 - MATCH_MIN;
     xz_reset(x->e);
