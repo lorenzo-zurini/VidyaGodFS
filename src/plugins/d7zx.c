@@ -295,6 +295,28 @@ static uint32_t *spec1(uint32_t lenLimit, uint32_t curMatch, uint32_t pos, const
     return d;
 }
 
+/* LzFind's Hc_GetMatchesSpec (the fast algorithm's finder, a hash chain): the chain at this position walked for up to
+ * cutValue earlier positions with the same hash, its matches longer than maxLen written as (len, delta) pairs */
+static uint32_t *hc_spec(uint32_t lenLimit, uint32_t curMatch, uint32_t pos, const uint8_t *cur, uint32_t *son, uint32_t cbp,
+                         uint32_t cbs, uint32_t cutValue, uint32_t *d, uint32_t maxLen)
+{
+    son[cbp] = curMatch;
+    do {
+        if (curMatch == 0) break;
+        uint32_t delta = pos - curMatch;
+        if (delta >= cbs) break;
+        curMatch = son[cbp - delta + (delta > cbp ? cbs : 0)];
+        const uint8_t *pb = cur - delta;
+        if (pb[maxLen] == cur[maxLen]) {
+            uint32_t len = 0;
+            while (len < lenLimit && pb[len] == cur[len]) len++;
+            if (len == lenLimit) { *d++ = len; *d++ = delta; return d; }
+            if (maxLen < len) { maxLen = len; *d++ = len; *d++ = delta; }
+        }
+    } while (--cutValue);
+    return d;
+}
+
 static int ms_room(d7zx *e, uint64_t i, size_t pairs)
 {
     size_t k = (size_t)(i - e->ms_base);
@@ -343,7 +365,8 @@ static int finder_step(d7zx *e)
         uint32_t hv = ((cur[2] | ((uint32_t)cur[0] << 8)) ^ crc_tab[cur[1]]) & 0xFFFF;
         uint32_t curMatch = e->hash[hv];
         e->hash[hv] = pos;
-        uint32_t *end = spec1(lenLimit, curMatch, pos, cur, e->son, cbp, WINDOW + 1, e->p.mc, pr, 2);
+        uint32_t *end = e->p.algo ? spec1(lenLimit, curMatch, pos, cur, e->son, cbp, WINDOW + 1, e->p.mc, pr, 2)
+                                  : hc_spec(lenLimit, curMatch, pos, cur, e->son, cbp, WINDOW + 1, e->p.mc, pr, 2);
         np = (unsigned)((end - pr) / 2);
         if (np && pr[2 * (np - 1)] == e->p.fb && e->p.fb < MATCH_MAX) {
             /* the longest match is extended past the fast bytes, up to 258 */
@@ -440,8 +463,29 @@ static const uint16_t *clipped_at(d7zx *e, uint64_t q, uint64_t limit, unsigned 
     return tmp;
 }
 
+/* the fast algorithm's step (-ma=0, -mx1 to -mx4). RULES: the longest match the finder gives at this position, else a
+ * literal; its finder is a HASH CHAIN over the same 3-byte hashes (LzFind's Hc3Zip, hc_spec), walked for the cycles.
+ * Found on Myst's first 4 MB at -mx1: the longest match of the binary tree parts from 7z at token 74 (7z takes 26,31
+ * where the tree finds 27,72 and 30,229), and of 8,745 oracle matches in the first 60 KB, 5,260 are the tree's longest
+ * and the others are shorter and nearer, as a chain cut after 32 cycles finds them; with the hash chain every stream
+ * of the battery at -mx1 (fast bytes 16 to 258, cycles 8 to 145, passes 1 to 10) and 32 MB of Myst are exact. The
+ * blocks, their division and their codes follow the same rules as the normal algorithm's. */
+static int fast_step(d7zx *e, uint64_t limit)
+{
+    unsigned np;
+    uint16_t c1[2 * 260];
+    const uint16_t *pr = clipped_at(e, e->pos, limit, &np, c1);
+    if (!pr) return -1;
+    if (!np) { e->pos++; return tput(e, (tok){ 0, 0 }); }
+    uint32_t len = pr[2 * (np - 1)];
+    e->pos += len;
+    if (len > e->p.fb) e->skip_to = e->pos;
+    return tput(e, (tok){ (uint16_t)len, pr[2 * np - 1] });
+}
+
 static int stretch(d7zx *e, uint64_t limit)
 {
+    if (!e->p.algo) return fast_step(e, limit);
     const prices *P = &e->P;
     uint64_t pos = e->pos;
     unsigned np;
@@ -855,7 +899,7 @@ static int next_block(d7zx *e)
 
 /* ---- the interface ----------------------------------------------------------------------------------------------- */
 
-int d7zx_makes(const d7zx_params *p) { return !d7zx_params_valid(p) && p->algo == 1; }
+int d7zx_makes(const d7zx_params *p) { return !d7zx_params_valid(p); }
 
 d7zx *d7zx_new(const d7zx_params *p, uint64_t content_n, d7zx_pull_fn pull, void *ctx)
 {
