@@ -19,6 +19,8 @@
 #include "ptest.h"
 #include "zcrypt.h"
 #include "d7zx.h"
+#include "dgofl.h"
+#include "dizip.h"
 #include "zfamily.h"
 
 #include <zlib.h>
@@ -137,7 +139,7 @@ static int enc_range(void *e, uint64_t at, unsigned char *out, size_t n)
 /* What a record's index says about its streams (either version's layout), read here only to report and to aim reads. */
 static uint64_t rd64t(const unsigned char *p) { uint64_t v = 0; for (int i = 7; i >= 0; --i) v = v << 8 | p[i]; return v; }
 typedef struct sinfo { uint64_t data_at, csize, rec_at, rec_n, cp_first, ncp, hdr; int kind, cipher; } sinfo;
-typedef struct rinfo { sinfo *s; uint64_t ns, ncp, deflated, family, family_csize, family_rec, encrypted, raw, x7; uint64_t *obit; uint8_t *mode;
+typedef struct rinfo { sinfo *s; uint64_t ns, ncp, deflated, family, family_csize, family_rec, encrypted, raw, x7, go, iz; uint64_t *obit; uint8_t *mode;
                        uint64_t nd, nd_bytes, nd_at; size_t nd_gap_at, nd_gap_len; } rinfo;   /* (ZIP 5) the damaged ranges */
 static uint64_t cp_modes[3];
 
@@ -173,7 +175,8 @@ static int read_rinfo(const ptest_buf *record, rinfo *ri)
         ri->ns = ns; ri->ncp = ncp;
         return 1;
     }
-    int v5 = record->n >= 40 && (memcmp(record->p + record->n - 40, "VGZIPRC5", 8) == 0 || memcmp(record->p + record->n - 40, "VGZIPRC6", 8) == 0);
+    int v5 = record->n >= 40 && (memcmp(record->p + record->n - 40, "VGZIPRC5", 8) == 0 || memcmp(record->p + record->n - 40, "VGZIPRC6", 8) == 0 ||
+                                 memcmp(record->p + record->n - 40, "VGZIPRC8", 8) == 0);
     int v4 = v5 || (record->n >= 40 && memcmp(record->p + record->n - 40, "VGZIPRC4", 8) == 0);
     if (record->n >= 40 && (memcmp(record->p + record->n - 40, "VGZIPRC2", 8) == 0 || memcmp(record->p + record->n - 40, "VGZIPRC3", 8) == 0 || v4)) {
         const unsigned char *t = record->p + record->n - 40;
@@ -216,6 +219,8 @@ static int read_rinfo(const ptest_buf *record, rinfo *ri)
             ri->deflated += S->csize;
             if (S->kind == 2) { ri->family++; ri->family_csize += S->csize; ri->family_rec += S->rec_n; }
             if (S->kind == 5) ri->x7++;
+            if (S->kind == 6) ri->go++;
+            if (S->kind == 7) ri->iz++;
             data_end = S->data_at + S->csize; rec_at += S->rec_n;
         }
         ri->ns = ns;
@@ -1790,7 +1795,7 @@ static void case_damaged5(void)
             ptest_mem cm, rm;
             vg_reader cr = ptest_reader(&cm, co4.p, co4.n), rr = ptest_reader(&rm, re4.p, re4.n);
             void *en = Z5->encoder_open(&cr, &rr, err, sizeof err);
-            CHECK(en == NULL && strstr(err, zv5 == 5 ? "not a ZIP 5 record" : "not a ZIP 6 record") && Z5->encoded_size(&cr, &rr, err, sizeof err) == UINT64_MAX);
+            CHECK(en == NULL && strstr(err, zv5 == 5 ? "not a ZIP 5 record" : zv5 == 8 ? "not a ZIP 8 record" : "not a ZIP 6 record") && Z5->encoded_size(&cr, &rr, err, sizeof err) == UINT64_MAX);
             if (en) Z5->encoder_close(en);
             cr = ptest_reader(&cm, co.p, co.n); rr = ptest_reader(&rm, re.p, re.n);
             en = Z4->encoder_open(&cr, &rr, err, sizeof err);
@@ -2128,6 +2133,110 @@ static void case_7zip6(void)
     V = keepv;
 }
 
+/* ---- ZIP 8: Go's compress/flate and Info-ZIP's deflate (arc-deflatezoo) ------------------------------------------- */
+
+static ptest_buf deflated_iz(const unsigned char *d, size_t n, dizip_params p)
+{
+    ptest_buf b = { 0 };
+    mpull m = { d, n, 0 };
+    dizip *e = dizip_new(&p, n, NULL, mpull_fn, &m);
+    for (;;) { const uint8_t *q; size_t k; if (!e || dizip_more(e, &q, &k) <= 0) break; ptest_buf_write(&b, q, k); }
+    dizip_free(e);
+    return b;
+}
+static ptest_buf deflated_go(const unsigned char *d, size_t n, int level)
+{
+    ptest_buf b = { 0 };
+    mpull m = { d, n, 0 };
+    dgofl *e = dgofl_new(level, n, mpull_fn, &m);
+    for (;;) { const uint8_t *q; size_t k; if (!e || dgofl_more(e, &q, &k) <= 0) break; ptest_buf_write(&b, q, k); }
+    dgofl_free(e);
+    return b;
+}
+
+static void case_v8(void)
+{
+    const vg_plugin *Z7 = vg_plugin_find("ZIP", 7), *Z8 = vg_plugin_find("ZIP", 8), *keep = P;
+    CHECK(Z7 != NULL && Z8 != NULL && Z8->version == 8);
+    if (!Z7 || !Z8) return;
+    uint32_t keepv = V;
+    char err[256] = "";
+    unsigned char *t = malloc(300000);
+    static const char *const W[] = { "paradox ", "dlc ", "europa ", "crusader ", "info ", "zip ", "go ", "flate ", "wise ", "gfx\n" };
+    uint64_t sd = 77;
+    for (size_t i = 0; i < 300000;) { sd = sd * 6364136223846793005ull + 1; const char *w = W[(sd >> 33) % 10]; while (*w && i < 300000) t[i++] = (unsigned char)*w++; }
+    dizip_params pdx = { 5, 14, 14, 1, 0, 0, 0 }, wise = { 3, 15, 15, 1, 0, 0, 1 };
+    d7zx_params p5;
+    d7zx_level(5, &p5);
+    ptest_buf a = deflated_iz(t, 90000, pdx), b = deflated_iz(t + 90000, 60000, wise), g = deflated_go(t + 150000, 70000, 6);
+    ptest_buf x = deflated_7z(t + 220000, 50000, &p5), z = deflated(t, 20000);
+    zspec e[6] = { { "dlc/a.txt", 0, 8, 0, 0, 0, a.p, a.n, 90000, -1, 0, 0 },
+                   { "setup/b.dat", 0, 8, 0, 0, 0, b.p, b.n, 60000, -1, 0, 0 },
+                   { "galaxy/c.bin", 0, 8, 0, 0, 0, g.p, g.n, 70000, -1, 0, 0 },
+                   { "dlc/d.gfx", 0, 8, 0, 0, 0, x.p, x.n, 50000, -1, 0, 0 },
+                   { "zlib.txt", 0, 8, 0, 0, 0, z.p, z.n, 20000, -1, 0, 0 },
+                   { "stored.txt", 0, 0, 0, 0, 0, t + 7, 999, 999, -1, 0, 0 } };
+    uint32_t crcs[6] = { crc_of(t, 90000), crc_of(t + 90000, 60000), crc_of(t + 150000, 70000), crc_of(t + 220000, 50000),
+                         crc_of(t, 20000), crc_of(t + 7, 999) };
+    mk_crc = crcs;
+    ptest_buf zz = mkzip(e, 6, 0, 0), co, re;
+    mk_crc = NULL;
+    P = Z8; V = 8;
+    if (round_trip("zip8 crafted", zz.p, zz.n, &co, &re, 120)) {
+        rinfo ri;
+        CHECK(read_rinfo(&re, &ri) && ri.ns == 5 && ri.go == 1 && ri.iz >= 1 && ri.x7 + ri.iz + ri.family + ri.go == 5 && ri.x7 >= 1);
+        CHECK(re.n < 400);
+        ptest_mem km;
+        vg_reader kr = ptest_reader(&km, re.p, re.n);
+        CHECK(Z8->record_kept && Z8->record_kept(&kr) == 0);
+        kr = ptest_reader(&km, re.p, re.n);
+        CHECK(Z7->record_kept(&kr) == UINT64_MAX);
+        fprintf(stderr, "  zip8 crafted: %zu bytes, units: %llu Info-ZIP, %llu Go, %llu 7-Zip, %llu family; record %zu\n", zz.n,
+                (unsigned long long)ri.iz, (unsigned long long)ri.go, (unsigned long long)ri.x7, (unsigned long long)ri.family, re.n);
+        /* an Info-ZIP or Go unit relabelled as tokens: never closed */
+        for (uint64_t q = 0; q < ri.ns; ++q) {
+            if (ri.s[q].kind != 6 && ri.s[q].kind != 7) continue;
+            ptest_buf bad = { 0 };
+            ptest_buf_write(&bad, re.p, re.n);
+            bad.p[ri.s[q].rec_at] = 1;
+            ptest_mem cm, rm;
+            vg_reader cr = ptest_reader(&cm, co.p, co.n), rr = ptest_reader(&rm, bad.p, bad.n);
+            void *en = Z8->encoder_open(&cr, &rr, err, sizeof err);
+            CHECK(en == NULL && strstr(err, "not an exact encoder's"));
+            if (en) Z8->encoder_close(en);
+            free(bad.p);
+        }
+        /* ZIP 7 does not open a ZIP 8 record */
+        ptest_mem cm, rm;
+        vg_reader cr = ptest_reader(&cm, co.p, co.n), rr = ptest_reader(&rm, re.p, re.n);
+        void *en = Z7->encoder_open(&cr, &rr, err, sizeof err);
+        CHECK(en == NULL && strstr(err, "not a ZIP 6 record"));
+        if (en) Z7->encoder_close(en);
+        rinfo_free(&ri);
+        free(co.p); free(re.p);
+    }
+    P = Z7; V = 7;
+    CHECK(expect_refusal("zip7 refuses Info-ZIP's and Go's streams", &zz, "no setting of the zlib family", 0));
+    /* a stream none of ZIP 8's encoders makes: refused */
+    {
+        ptest_buf q = { 0 };
+        for (size_t at = 0; at < 5000; at += 1000) {
+            unsigned char h[5] = { (unsigned char)(at + 1000 >= 5000), 0xe8, 0x03, 0x17, 0xfc };
+            ptest_buf_write(&q, h, 5); ptest_buf_write(&q, t + at, 1000);
+        }
+        zspec e2[1] = { { "odd.bin", 0, 8, 0, 0, 0, q.p, q.n, 5000, -1, 0, 0 } };
+        uint32_t c2[1] = { crc_of(t, 5000) };
+        mk_crc = c2;
+        ptest_buf z2 = mkzip(e2, 1, 0, 0);
+        mk_crc = NULL;
+        P = Z8; V = 8;
+        CHECK(expect_refusal("zip8 refuses stored blocks of 1000 bytes", &z2, "Info-ZIP", 0));
+        free(z2.p); free(q.p);
+    }
+    free(zz.p); free(a.p); free(b.p); free(g.p); free(x.p); free(z.p); free(t);
+    P = keep; V = keepv;
+}
+
 int main(int argc, char **argv)
 {
     const char *tmp = getenv("TMPDIR");
@@ -2200,6 +2309,17 @@ int main(int argc, char **argv)
     zv5 = 5;
     fprintf(stderr, "ZIP 6: 7-Zip's Deflate\n");
     case_7zip6();
+    /* ZIP 8: version 5's cases again (every exact path of versions 5 to 7), then its own */
+    zv5 = 8;
+    fprintf(stderr, "ZIP 8: damaged members kept as shipped\n");
+    case_damaged5();
+    fprintf(stderr, "ZIP 8: empty members with no compressed bytes\n");
+    case_empty5();
+    fprintf(stderr, "ZIP 8: every exact path of versions 1 to 7\n");
+    case_inherited5();
+    zv5 = 5;
+    fprintf(stderr, "ZIP 8: Go's and Info-ZIP's deflate\n");
+    case_v8();
     V = 2;
     P = vg_plugin_find("ZIP", 2);
     if (!getenv("ZIP_NO_BIG") && !getenv("ZIP_ONLY_V4") && !only5) family_big();
