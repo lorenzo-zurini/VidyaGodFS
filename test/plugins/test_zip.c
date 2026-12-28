@@ -1798,6 +1798,58 @@ static void case_damaged5(void)
     free(z.p); free(a.p); free(b.p); free(b2.p); free(c.p); free(d.p); free(t);
 }
 
+/* ZIP 5: a deflated member with no compressed bytes whose entry states 0 bytes and CRC-32 0 (Kingdom Come's GameData.pak
+ * and shaders.pak hold three) is the empty file it says it is: listed by its own name, no stream, rebuilt bit for bit.
+ * With no bytes but a stated size of 5, or a CRC-32 that is not the empty one's, it is damaged ("<path>.deflate", 0
+ * bytes). ZIP 4 refused such archives */
+static void case_empty5(void)
+{
+    const vg_plugin *Z4 = vg_plugin_find("ZIP", 4), *Z5 = vg_plugin_find("ZIP", 5), *keep = P;
+    uint32_t keepv = V;
+    unsigned char *t = malloc(30000);
+    for (int i = 0; i < 30000; ++i) t[i] = (unsigned char)"gamedata empty.txt "[i % 19] ^ (unsigned char)(i / 991);
+    ptest_buf a = deflated(t, 30000);
+    zspec e[5] = { { "Libs/UI/a.xml", 0, 8, 0, 0, 0, a.p, a.n, 30000, -1, 0, 0 },
+                   { "Libs/UI/Textures/Dynamic/empty.txt", 0, 8, 0, 0, 0, NULL, 0, 0, -1, 0, 0 },
+                   { "Shaders/LensOptics.ext", 0, 8, 0, 0, 0, NULL, 0, 0, -1, 0, 0 },
+                   { "says5.bin", 0, 8, 0, 0, 0, NULL, 0, 5, -1, 0, 0 },          /* no bytes, 5 stated: damaged */
+                   { "badcrc.bin", 0, 8, 0, 0, 0, NULL, 0, 0, -1, 0, 0 } };      /* no bytes, CRC-32 not 0: damaged */
+    uint32_t crcs[5] = { crc_of(t, 30000), 0, 0, 0, 0x1234u };
+    mk_crc = crcs;
+    ptest_buf z = mkzip(e, 5, 0, 0), co, re;
+    mk_crc = NULL;
+    char err[256] = "";
+    P = Z5; V = 5;
+    if (round_trip("zip5 empty", z.p, z.n, &co, &re, 100)) {
+        listing L;
+        CHECK(do_list(z.p, z.n, &L, err) == VG_OK && L.order_ok && L.parents_ok);
+        const char *empties[2] = { "Libs/UI/Textures/Dynamic/empty.txt", "Shaders/LensOptics.ext" };
+        for (int k = 0; k < 2; ++k) {
+            char nm[256];
+            snprintf(nm, sizeof nm, "%s.deflate", empties[k]);
+            const lmember *m = find_member(&L, empties[k]);
+            CHECK(m && m->kind == VG_FILE && m->size == 0 && m->nx == 0);
+            CHECK(!find_member(&L, nm));
+        }
+        const lmember *m = find_member(&L, "says5.bin.deflate");
+        CHECK(m && m->kind == VG_FILE && m->size == 0 && !find_member(&L, "says5.bin"));
+        m = find_member(&L, "badcrc.bin.deflate");
+        CHECK(m && m->kind == VG_FILE && m->size == 0 && !find_member(&L, "badcrc.bin"));
+        m = find_member(&L, "Libs/UI/a.xml");
+        CHECK(m && m->where == VG_IN_CONTENT && m->size == 30000 && !memcmp(co.p + m->at, t, 30000));
+        rinfo ri;
+        CHECK(read_rinfo(&re, &ri) && ri.ns == 1 && ri.family == 1 && ri.nd == 2 && ri.nd_bytes == 0);
+        rinfo_free(&ri);
+        free_listing(&L);
+        free(co.p); free(re.p);
+    }
+    P = Z4; V = 4;
+    CHECK(do_decode(z.p, z.n, &co, &re, err) == VG_ERR);   /* (version 4 refused it) */
+    free(co.p); free(re.p);
+    P = keep; V = keepv;
+    free(z.p); free(a.p); free(t);
+}
+
 /* ZIP 5: only exact encoders. Python's zipfile (zlib) and a ZipCrypto member under Savage XR's key are made bit for bit;
  * 7-Zip's deflate (no exact encoder of ours: version 4 kept it with its emulation or tokens), a member encrypted with a
  * key the plugin does not know, a known key's damaged stream, and a member of a method no version reads (an unknown
@@ -1964,6 +2016,8 @@ int main(int argc, char **argv)
     case_damaged5();
     fprintf(stderr, "ZIP 5: exact encoders only\n");
     case_exact5();
+    fprintf(stderr, "ZIP 5: empty members with no compressed bytes\n");
+    case_empty5();
     fprintf(stderr, "ZIP 5: every exact path of versions 1 to 4\n");
     case_inherited5();
     V = 2;

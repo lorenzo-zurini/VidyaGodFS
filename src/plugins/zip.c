@@ -68,6 +68,10 @@
  *     rescue and village terraintexture.pak hold both kinds: mark_damaged names them), is kept exactly as shipped: it is
  *     listed as a member of its own named "<its path>.deflate", a file whose bytes are the member's compressed bytes as
  *     they are in the archive (its compressed size, from its data's first byte), a range of the content (VG_IN_CONTENT).
+ *     NOT damaged: a deflated member with no compressed bytes whose entry states 0 bytes and CRC-32 0 (the empty file's;
+ *     Kingdom Come's pak writer makes them). That is exactly the empty file the archive says it holds: it is listed by
+ *     its own name as an empty file, it is no stream, and its zero compressed bytes are layout its headers state (in the
+ *     content). With any other stated size or CRC-32 it is damaged ("<path>.deflate", 0 bytes).
  *     The content holds those bytes where the archive does, as it holds a stored member's, so they cost the record
  *     nothing. The damage is found by inflating each stream once before anything is listed (list does it too, since a
  *     damaged member's name and extent depend on it). One encrypted with a known key that is damaged is refused.
@@ -147,6 +151,7 @@ typedef struct zent {
     uint8_t opaque;           /* version 3: a method this plugin does not read, or encrypted ("….vgencrypted") */
     uint8_t cipher, key;      /* version 4: decrypted (zcrypt.h's kind, 0: not), with KNOWN_KEYS[key] */
     uint8_t damaged;          /* version 5: its stream does not inflate to its size ("….deflate"; stream: its place in d) */
+    uint8_t empty;            /* version 5: deflated, but no compressed bytes, 0 bytes and CRC-32 0: an empty file */
     uint32_t crc;             /* its directory entry's CRC-32 */
     char *path;               /* its final path, NUL-terminated */
     uint32_t plen;
@@ -158,6 +163,7 @@ typedef struct zstream {
     uint8_t cipher, key;      /* (version 4) as its member's */
     uint32_t seed;            /* (version 4) the cipher's seed: CryEngine 2's CRC-32 */
     uint8_t damaged;          /* (version 5) found by mark_damaged */
+    uint8_t empty;            /* (version 5) no bytes at all, stating an empty file (mark_damaged) */
     uint32_t crc;             /* (version 5) its member's CRC-32 (the directory's) */
 } zstream;
 
@@ -661,7 +667,7 @@ static int zparse(zarc *z, const vg_reader *r, htab *taken, int ver, char *err, 
         uint64_t kept = 0;
         for (uint64_t i = 0; i < z->ns; ++i) {
             if (z->s[i].damaged) z->d[z->nd++] = z->s[i];
-            else z->s[kept++] = z->s[i];
+            else if (!z->s[i].empty) z->s[kept++] = z->s[i];   /* (an empty one is no stream: nothing to make) */
         }
         z->ns = kept;
     }
@@ -683,12 +689,18 @@ static int zparse(zarc *z, const vg_reader *r, htab *taken, int ver, char *err, 
         zent *e = &z->e[i];
         if (!((e->method == 8 || e->cipher) && !e->opaque)) continue;
         int si = find_stream(z, e->data_at, e->csize);
-        if (si < 0 && z->v5) {
+        if (si < 0 && z->v5) si = find_in(z->d, z->nd, e->data_at, e->csize);
+        if (si >= 0 && z->v5 && find_stream(z, e->data_at, e->csize) < 0) {
             /* (version 5) a damaged member: a file of its compressed bytes, never a folder or a link */
-            si = find_in(z->d, z->nd, e->data_at, e->csize);
             e->damaged = 1;
             e->dir = 0;
             e->unixlink = 0;
+        } else if (si < 0 && z->v5) {
+            /* (version 5) an empty member: no compressed bytes, stating 0 bytes and CRC-32 0 (mark_damaged): listed by its
+             * own name, an empty file (or the folder its name makes it), with no stream */
+            e->empty = 1;
+            e->stream = NONE;
+            continue;
         }
         e->stream = (uint32_t)si;
     }
@@ -820,6 +832,7 @@ static int zip_list_v(const vg_reader *c, vg_member_fn fn, void *user, int ver, 
                 m.size = e->usize;
                 if (e->opaque) { m.size = e->csize; m.where = VG_IN_CONTAINER; x.at = e->data_at; }   /* as stored */
                 else if (e->damaged) { m.size = e->csize; m.where = VG_IN_CONTENT; x.at = z.d[e->stream].content_at; }   /* as shipped */
+                else if (e->empty) { m.size = 0; m.where = VG_IN_CONTENT; x.at = 0; }   /* (no extents) */
                 else if (e->method == 8 || e->cipher) { m.where = VG_IN_CONTENT; x.at = z.s[e->stream].content_at; }
                 else { m.where = VG_IN_CONTAINER; x.at = e->data_at; }
                 x.n = m.size;
@@ -1618,6 +1631,12 @@ static int mark_damaged(zarc *z, const vg_reader *r, char *err, size_t errlen)
         const vg_reader *src = r;
         uint64_t at = s->data_at, n = s->csize;
         crcsink sink = { 0, crc32(0, Z_NULL, 0) };
+        if (!s->cipher && s->csize == 0 && s->usize == 0 && s->crc == 0) {
+            /* no compressed bytes at all, and an entry stating an empty file (its size 0, its CRC-32 the empty one's):
+             * exactly the empty file the archive says it holds, not a damaged stream (Kingdom Come's pak writer) */
+            s->empty = 1;
+            continue;
+        }
         if (s->cipher) {
             const known_key *K = &KNOWN_KEYS[s->key];
             if (dr_open(&dr, r, s, s->cipher, K->b, K->n) != VG_OK) { dr_free(&dr); seterr(err, errlen, "zip: out of memory"); return VG_ERR; }
