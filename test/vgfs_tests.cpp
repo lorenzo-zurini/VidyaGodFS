@@ -19791,7 +19791,6 @@ TEST(arc_cutshort_rar8_cab9_zip7_through_the_host) {
 }
 
 // ==========================================================================
-<<<<<<< HEAD
 // A mount's delta reader lives as long as a file it opened is read (engine fault of 28 December: a gen 10 file read
 // from a delta is opened on its first read by a closure holding the mount's delta3::Reader; the closure goes once it
 // has opened, and what it opened read through the reader by a plain pointer. Opening the last unopened file of a mount
@@ -19870,7 +19869,8 @@ TEST(a_mounts_delta_reader_outlives_the_files_it_opened) {
     CHECK(WIFEXITED(St) && WEXITSTATUS(St) == 0);
 #endif
 }
-=======
+
+// ==========================================================================
 // arc-lzmazoo: VFS4A 4 through the host (its own test: test_vfs4a.c case_v4). A Metro 2033 archive whose two files are
 // QuickLZ 1.4 level 3 streams (qlz14.h: Metro's own compressor, in 128 KiB chunks as Metro's and in 20000-byte chunks:
 // an epoch of chunks in the buffer), beside its content.vfi: VFS4A 4 decodes it with a record of layout only
@@ -19979,4 +19979,3 @@ TEST(arc_lzmazoo_xz4_and_lzip2_through_the_host) {
         CHECK(B.Ok && B.R.size() > M.size() - 100);   // version 1: the stream kept
     }
 }
->>>>>>> archives-1221
