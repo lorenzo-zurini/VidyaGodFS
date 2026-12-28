@@ -115,6 +115,16 @@
  * block's), a main header cut (no RAR archive: recognise, version 7's, needs the main header whole), an end block saying
  * another volume follows that is not there, encrypted headers (version 7 refuses one that does not read whole).
  *
+ * VERSION 9 (arc-rarexact, 28-29 December): version 8's exact paths, with the same record for them (layout RAR/7,
+ * "VGRAR007", which version 9's encoder also closes), and RAR4 files compressed by WinRAR 3.50-4.11's -m1 with the 64 KiB
+ * dictionary, not solid, made again exactly by rar29x.h's encoder (found by differential testing against RARLAB's
+ * programs run as black boxes): such an archive's record is layout RAR/9 ("VGRAR009"), the kinds of RAR/7 plus K_X29.
+ * The file is decoded by rar3.h while a planning encoder makes the stream again, block by block; the stream is cut into
+ * K_X29 segments at volume boundaries and every 56 MiB, each segment's content running to 276 bytes past the end of the
+ * block that holds its last packed byte (the encoder's look-ahead); its record bytes (layout X29/1, x29_rec below) are
+ * parameters and a restart point (rar29x.h), record_kept 0. Every segment is checked by its generator before it is put; a
+ * stream the encoder does not make exactly is refused, never kept. Refused too, with the method and dictionary named:
+ * any other RAR 2.9 compression, RAR 2.0, RAR 5.0, an encrypted compressed file (the reasons version 8 gave).
  * Bounds: at most VG_MAX_MEMBERS files, a header of at most 2 MiB; every size is checked against the container's.
  */
 #include "rar20.h"

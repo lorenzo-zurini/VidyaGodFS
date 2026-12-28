@@ -18,22 +18,28 @@
  *    repeat length table), as 258 when it is the last distance and the last length again; any other as 271 + the slot of
  *    its length (less 3, less one more from 0x2000 and from 0x40000 back), its distance slot, the distance's high bits and,
  *    for slots over 9, its low 4 bits by the low distance table, or the code 16 (repeat the previous low value for this
- *    match and the next 15 that read one) when this match's low value is the previous one and the next 15 matches of the
- *    block that read a low value have it too. A table read starts the previous low value at 0 and the count at 0.
+ *    match and the next 15 that read one) when the previous low-distance match of the block was coded explicitly with the
+ *    same low value, the next 15 share it too, and another low-distance match follows them in the block (all three found
+ *    on FIFA's stream). A table read starts the previous low value at 0 and the count at 0.
  *
  * ---- PROFILE R29X_M1 (-m1, 64 KiB dictionary) ------------------------------------------------------------------------
  * GREEDY over a hash chain: at each token start the chain of the position's hash is walked 3 entries deep (no further)
  * while the distance is at most 32,495 (= 32,768 - 273; found exactly by planting copies at every distance near it); the
  * longest match wins, the nearest on ties, of 3 bytes or more (4 or more from 0x2000 back), at most 257 bytes (the file's
- * end limits it). No lazy evaluation (a 3-byte match is taken even when the next position has a 17-byte one). Every
- * position is inserted, inside matches too (found by planting a string inside an earlier match). THE HASH (found by
- * single- and double-bit flips of colliding strings): ((b0 << 10) ^ (b1 << 5) ^ b2) & 0x7FFF over the position's 3 bytes.
+ * end limits it), and none is looked for in the file's last 3 bytes (runs of zeros at the end). No lazy evaluation (a
+ * 3-byte match is taken even when the next position has a 17-byte one). Every position is inserted, inside matches too
+ * (found by planting a string inside an earlier match). THE HASH (found by single- and double-bit flips of colliding
+ * strings): ((b0 << 10) ^ (b1 << 5) ^ b2) & 0x7FFF over the position's 3 bytes, kept as a rolling value.
+ * THE TABLES hold positions modulo 64 KiB and are never cleared (zero at first): an entry is read as the nearest position
+ * with its low 16 bits, so one written 64 KiB or more ago, or never (zero), stands for a recent position. This single
+ * rule produced every odd match first seen near the file's start and end and at 64 KiB multiples (found when FIFA's own
+ * bytes replayed through the oracle at a 32 KiB-aligned offset made a choice no history-free model gave).
  * THE INPUT BUFFER: the file is read 32 KiB at a time, and the reads leave a mark on the parse (found from FIFA's stream,
- * then pinned with planted strings and byte runs around 32 KiB boundaries). With B the end of the bytes read so far: at
- * the first token start p0 with p0 + 273 > B the next 32 KiB are read, and the hashes of positions p0 and p0 + 1 are
- * taken as if the byte at p0 + 1 were the byte at p0: p0's is H(d[p0], d[p0], d[p0+2]) and p0 + 1's H(d[p0], d[p0+2],
- * d[p0+3]) (both for the search and the insertion; the matches themselves compare the real bytes). When B is the file's
- * end, every token start p with p + 273 > B, and every position inserted from there, hashes as H(d[p], d[p], d[p+2]).
+ * then pinned with planted strings and byte runs around 32 KiB boundaries). With B the end of the bytes read so far
+ * (nothing at first): at the first token start p with p + 273 > B the next 32 KiB are read and the rolling hash is primed
+ * again with its first two bytes swapped, H(d[p+1], d[p], d[p+2]), then rolls on (p + 1 hashes H(d[p], d[p+2], d[p+3]));
+ * found from a FIFA block whose extra chain entry only that formula explains. When B is already the file's end, every
+ * token start primes the hash that way. Position 0 is primed so too (the first read).
  */
 #include "rar29x.h"
 
