@@ -579,6 +579,7 @@ extern const vg_plugin vg_plugin_h3lod3;
 /* (end arc-lzipold) */
 /* arc-goozstd */
 extern const vg_plugin vg_plugin_zstd2;
+extern const vg_plugin vg_plugin_zstddict2;
 /* (end arc-goozstd) */
 /* (end archives-1221) */
 const vg_plugin *const vg_plugins[] = {
@@ -1025,6 +1026,9 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_zstd2,
     /* (end arc-goozstd) */
     &vg_plugin_zstddict,
+    /* arc-goozstd */
+    &vg_plugin_zstddict2,
+    /* (end arc-goozstd) */
     &vg_plugin_zstwrap,
     NULL
 };

@@ -4823,6 +4823,23 @@ TEST(romfs_and_zstd_with_a_dictionary_member_through_the_host) {
             for (size_t At = 0; At < Zs1.size() && Ok; At += 1000) Ok = Out->preadAll(Got.data() + At, std::min<size_t>(1000, Zs1.size() - At), At);
             CHECK(Ok && Got == Zs1);
         }
+        //(arc-goozstd) ZSTDDICT 2: A, made by 1.4.5, made again by the same exact path (its record layout 2, the index
+        //alone); B, which version 1 keeps as a model, refused as a plugin gap (version 2 has no model)
+        {
+            const vg_plugin *Zd2 = plugins::Find("ZSTDDICT", 2);
+            CHECK(Zd2 != nullptr && Zd2->nsides == 1);
+            W C2, R2; vg_writer CW2{ &C2, W::Put }, RW2{ &R2, W::Put };
+            vg_reader R0 = Rd(Zs1), S0 = Rd(DictBytes);
+            char E2[512] = "";
+            const int Rc = Zd2 ? Zd2->decode_sides(&R0, &S0, &CW2, &RW2, E2, sizeof E2) : VG_ERR;
+            if (k == 0) {
+                CHECK(Rc == VG_OK && C2.B == Want && R2.B.size() < 120 && std::memcmp(R2.B.data() + R2.B.size() - 40, "VGZSREC2", 8) == 0);
+                auto Out2 = Zd2 ? plugins::CodedSource(*Zd2, std::make_shared<MemByteSource>(C2.B), std::make_shared<MemByteSource>(R2.B), Err, { DictSrc }) : nullptr;
+                CHECK(Out2 != nullptr);
+                if (Out2) { std::vector<uint8_t> Got(Zs1.size()); CHECK(Out2->preadAll(Got.data(), Got.size(), 0) && Got == Zs1); }
+                CHECK(!plugins::CodedSource(*Zd, std::make_shared<MemByteSource>(C2.B), std::make_shared<MemByteSource>(R2.B), Err, { DictSrc }));
+            } else CHECK(Rc == VG_ERR && std::strstr(E2, "plugin gap") != nullptr);
+        }
         //another dictionary (one byte of it changed): refused, never other bytes
         std::vector<uint8_t> Other = DictBytes; Other.back() ^= 1;
         CHECK(!plugins::CodedSource(*Zd, std::make_shared<MemByteSource>(Cw.B), std::make_shared<MemByteSource>(Rw.B), Err, { std::make_shared<MemByteSource>(Other) }));
