@@ -3,6 +3,7 @@
 
 #include "deflate.h"
 #include "lzmodel.h"
+#include "refpackx.h"
 #include "zfamily.h"
 
 #include <zlib.h>
@@ -562,7 +563,14 @@ struct vgsc_build {
     oktree *ot;
     lzm_ctx *lzx;                  /* REFPACKM: the model's buffers (NULL: RefPack streams kept as REFPACK) */
     lzm_memory lzmem;
+    int exact;                     /* vgsc_exact: RefPack as REFPACKX, deflate the zlib family's, nothing kept */
 };
+
+int vgsc_exact(vgsc_build *b)
+{
+    b->exact = 1;
+    return VG_OK;
+}
 
 int vgsc_model(vgsc_build *b)
 {
@@ -683,6 +691,10 @@ int vgsc_copy(vgsc_build *b, uint64_t at, uint64_t n, char *err, size_t errlen)
 /* a stream kept as it is: its bytes in the record, dec[0, made) then zeros up to dec_n in the content */
 static int raw_stream(vgsc_build *b, uint64_t at, uint64_t n, const unsigned char *dec, uint64_t made, uint64_t dec_n, uint32_t extra, char *err, size_t errlen)
 {
+    if (b->exact) {
+        seterr(err, errlen, "%s: the stream at %llu (%llu bytes) is not made again exactly", b->who, (unsigned long long)at, (unsigned long long)n);
+        return VG_ERR;
+    }
     if (copy_out(b, at, n, &b->rw, err, errlen) != VG_OK) return VG_ERR;
     uint64_t k = made < dec_n ? made : dec_n;
     if (k && b->cw.write(b->cw.ctx, dec, (size_t)k) != VG_OK) { seterr(err, errlen, "%s: a writer failed", b->who); return VG_ERR; }
@@ -756,7 +768,7 @@ static int unit(vgsc_build *b, uint64_t at, uint64_t n, uint64_t used, uint64_t 
     vgu_decode_args ua = { b->c, at, n, dec_n, NULL, 0, &b->cw, &b->rw, rec_at, NULL, NULL, b->zs, NULL, NULL };
     vgu_decode_result res;
     char why[512];
-    if (vgu_decode(&ua, &res, why, sizeof why) != VG_OK) {
+    if ((b->exact ? vgu_decode_exact(&ua, &res, why, sizeof why) : vgu_decode(&ua, &res, why, sizeof why)) != VG_OK) {
         seterr(err, errlen, "%s: the deflate stream at %llu: %s", b->who, (unsigned long long)at, why);
         return VG_ERR;
     }
@@ -771,6 +783,10 @@ static int unit(vgsc_build *b, uint64_t at, uint64_t n, uint64_t used, uint64_t 
 
 static int fallback_inflate(vgsc_build *b, uint64_t at, uint64_t n, uint64_t skip, uint64_t dec_n, char *err, size_t errlen)
 {
+    if (b->exact) {
+        seterr(err, errlen, "%s: the deflate stream at %llu does not decode to its %llu bytes", b->who, (unsigned long long)at, (unsigned long long)dec_n);
+        return VG_ERR;
+    }
     if (copy_out(b, at, n, &b->rw, err, errlen) != VG_OK) return VG_ERR;
     uint64_t used, made;
     uint32_t ad;
@@ -863,7 +879,19 @@ int vgsc_refpack(vgsc_build *b, uint64_t at, uint64_t n, uint64_t dec_n, char *e
     }
     uint32_t kind = VGSC_REFPACK;
     unsigned char *body = NULL;
-    if (b->lzx) {
+    if (b->exact) {
+        /* REFPACKX: the variant that makes the opcodes again (refpackx.h), its byte and the head in the record */
+        int v = rpx_find(dec, (size_t)dec_n, src + h, used - h);
+        if (v < 0) { seterr(err, errlen, "%s: out of memory", b->who); goto done; }
+        if (v == 0) {
+            seterr(err, errlen, "%s: the RefPack stream at %llu (%zu bytes) is not made again by any RefPack encoder known", b->who, (unsigned long long)at, used);
+            goto done;
+        }
+        ops[0] = (unsigned char)v;
+        memcpy(ops + 1, src, h);
+        ops_n = h + 1;
+        kind = VGSC_REFPACKX;
+    } else if (b->lzx) {
         /* the model's body when it makes the stream again in fewer bytes than its opcodes */
         size_t nb = 0;
         char why[160];
@@ -1016,7 +1044,7 @@ static int parse_table(const unsigned char *t, size_t tn, uint64_t ns, uint64_t 
         uint64_t f, n, cn, rn, used = 0;
         if (get_varint(t, tn, &i, &f) || get_varint(t, tn, &i, &n) || get_varint(t, tn, &i, &cn) || get_varint(t, tn, &i, &rn)) goto bad;
         unsigned kind = KIND(f);
-        if (f >= 64 || kind > VGSC_REFPACKM) goto bad;
+        if (f >= 64 || kind > VGSC_REFPACKX) goto bad;
         if (kind == VGSC_ZLIB || kind == VGSC_UNIT) { if (get_varint(t, tn, &i, &used)) goto bad; }
         if ((f & (VGSC_CHAIN | F_WIN)) && kind != VGSC_NLZSS && kind != VGSC_RAW && kind != VGSC_COPY) goto bad;
         if ((f & VGSC_CHAIN) && !(f & F_WIN)) goto bad;
@@ -1028,6 +1056,7 @@ static int parse_table(const unsigned char *t, size_t tn, uint64_t ns, uint64_t 
         case VGSC_UNIT: if (used > n || !rn) goto bad; break;
         case VGSC_REFPACK: if (rn > n || rn < 5 || n > VGSC_STREAM_MAX || cn > VGSC_STREAM_MAX) goto bad; break;
         case VGSC_REFPACKM: if (rn > n || rn < 8 || n > VGSC_STREAM_MAX || cn > VGSC_STREAM_MAX) goto bad; break;
+        case VGSC_REFPACKX: if (rn < 6 || rn > 11 || rn > n || n > VGSC_STREAM_MAX || cn > VGSC_STREAM_MAX) goto bad; break;
         case VGSC_NLZSS: case VGSC_OLZSS: if (rn || !n || n > VGSC_STREAM_MAX || cn > VGSC_STREAM_MAX) goto bad; break;
         }
         if ((n == 0 && !(kind == VGSC_RAW && cn)) || n > size - a || cn > csize - ca || rn > table_at - ra) goto bad;
@@ -1242,6 +1271,20 @@ static int make_stream(venc *e, uint64_t k, char *err, size_t errlen)
         if (rd(e->record, e->L.rat[k], ops, (size_t)s->rn) != VG_OK) { seterr(err, errlen, "%s: the record does not read", e->who); goto done; }
         if (lzm_build(e->lzx, LZM_REFPACK, ops, (size_t)s->rn, dec, 0, s->cn, e->sbuf, (size_t)s->n, why, sizeof why) != 0) {
             seterr(err, errlen, "%s: the RefPack stream at %llu is not made again by its model (%s)", e->who, (unsigned long long)e->L.at[k], why);
+            goto done;
+        }
+    } else if (kind == VGSC_REFPACKX) {
+        unsigned char r[11];
+        size_t h;
+        uint64_t stated;
+        if (rd(e->record, e->L.rat[k], r, (size_t)s->rn) != VG_OK) { seterr(err, errlen, "%s: the record does not read", e->who); goto done; }
+        if (r[0] == 0 || r[0] >= RPX_VARIANTS || vgsc_refpack_head(r + 1, (size_t)s->rn - 1, &h, &stated) != 0 || h != s->rn - 1 || stated != s->cn) {
+            seterr(err, errlen, "%s: the RefPack stream at %llu has no head or variant of its own", e->who, (unsigned long long)e->L.at[k]);
+            goto done;
+        }
+        memcpy(e->sbuf, r + 1, h);
+        if (rpx_encode(dec, (size_t)s->cn, r[0], e->sbuf + h, (size_t)s->n - h) != s->n - h) {
+            seterr(err, errlen, "%s: the RefPack stream at %llu is not made again at its size", e->who, (unsigned long long)e->L.at[k]);
             goto done;
         }
     } else if (kind == VGSC_NLZSS) {
