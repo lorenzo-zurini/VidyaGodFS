@@ -680,13 +680,14 @@ static void case_goo(void)
     CHECK(P2 != NULL && P2->decode && P2->encoder_open && P2->nsides == 0);
     if (!P2) return;
     /* known answers: the frames zstd 1.5.2's own libzstd makes of these at level 9 (ZSTD_compress2), its size and CRC-32:
-     * the hash chain (a window of 2^14), the row match finder (single segment), and a window of 4 MiB over 5 MB (not
-     * single segment). The system's libzstd 1.6.0 makes other bytes of the last three. */
+     * the hash chain (a window of 2^14), the row match finder (single segment), a window of 4 MiB over 5 MB (not single
+     * segment), and a content of two whole blocks. The system's libzstd 1.6.0 makes other bytes of the last three. */
     static const struct { size_t n; uint64_t seed; size_t frame; uint32_t crc; unsigned fhd; } K[] = {
         { 12000, 1, 8454, 0xbc656a60u, 0x60 },
         { 100000, 2, 71735, 0x95398eccu, 0xa0 },
         { 300000, 3, 215032, 0x00f4c99eu, 0xa0 },
         { 5000000, 4, 3584763, 0x4fd09163u, 0x80 },
+        { 262144, 5, 187856, 0x3a6e3d54u, 0xa0 },   /* two blocks exactly: the last one is the end, never an empty one after */
     };
     ptest_buf all = { 0 }, want = { 0 };
     for (size_t k = 0; k < sizeof K / sizeof K[0]; ++k) {
@@ -700,14 +701,14 @@ static void case_goo(void)
         free(b.p);
         free(d);
     }
-    /* the four frames as one file: ZSTD 2 makes each again with 1.5.2's level 9 (streamed, and the last in memory) */
+    /* the five frames as one file: ZSTD 2 makes each again with 1.5.2's level 9 (streamed; the 5 MB one in memory) */
     ptest_buf c, r;
     CHECK(z_round_trip(P2, "1.5.2 level 9", all.p, all.n, NULL, 0, &c, &r, 30));
     CHECK(content_is(&c, want.p, want.n));
     rstat st;
-    CHECK(record_stats(&r, &st) == 0 && st.layout == 2 && st.units == 4 && st.made == 4 && st.v152 == 4 && st.once == 0);
-    CHECK(r.n < 140);   /* the index alone (121 bytes): four units, the 5 MB frame's four segment CRCs, the trailer */
-    if (r.n >= 140) fprintf(stderr, "  ZSTD 2's record: %zu bytes\n", r.n);
+    CHECK(record_stats(&r, &st) == 0 && st.layout == 2 && st.units == 5 && st.made == 5 && st.v152 == 5 && st.once == 0);
+    CHECK(r.n < 160);   /* the index alone: five units, the 5 MB frame's four segment CRCs, the trailer */
+    if (r.n >= 160) fprintf(stderr, "  ZSTD 2's record: %zu bytes\n", r.n);
     {
         listing l;
         char err[256];
@@ -720,7 +721,7 @@ static void case_goo(void)
         char err[256] = "";
         CHECK(z_decode(P, all.p, all.n, NULL, 0, &c1, &r1, err) == VG_OK);
         rstat s1;
-        CHECK(record_stats(&r1, &s1) == 0 && s1.layout == 1 && s1.units == 4 && s1.v152 == 0 && r1.n > 20 * r.n);
+        CHECK(record_stats(&r1, &s1) == 0 && s1.layout == 1 && s1.units == 5 && s1.v152 == 0 && r1.n > 20 * r.n);
         fprintf(stderr, "  ZSTD 1's record %zu bytes, ZSTD 2's %zu, of %zu\n", r1.n, r.n, all.n);
         /* ZSTD 2 refuses ZSTD 1's record (layout 1: models are not its ways) */
         ptest_mem cm, rm, dm;
@@ -740,9 +741,9 @@ static void case_goo(void)
         ptest_buf x = { 0 };
         b_put(&x, r.p, r.n);
         size_t hits = 0;
-        /* the index's first unit: dict 0, units 4, gap 0, its bytes, its decoded bytes, kind 1, libzstd 3, flags 8, level 18 */
+        /* each unit: dict 0, units 5, gap 0, its bytes, its decoded bytes, kind 1, libzstd 3, flags 8, level 18 */
         for (size_t i = 0; i + 2 < x.n - 40; ++i) if (x.p[i] == 3 && x.p[i + 1] == 8 && x.p[i + 2] == 18) { x.p[i + 2] = 38; ++hits; }
-        CHECK(hits == 4);
+        CHECK(hits == 5);
         ptest_mem cm, rm, dm;
         vg_reader rs[3];
         char err[256] = "";
