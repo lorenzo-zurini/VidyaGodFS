@@ -145,6 +145,9 @@ uint64_t sr_record_kept(const sr_plugin *P, const vg_reader *record, uint64_t ex
  * vgu_record_kept (deflate.h), the parameters before it layout. For a plugin's own sr_kept_fn. */
 uint64_t sr_unit_kept(const sr_seg *s, const vg_reader *record, uint64_t skip, unsigned nv);
 
+/* a record's segments as an encoder reads them (*segs malloc'd, *ns of them; s->r_at from the record's first byte), for a
+ * plugin's record_kept that needs more than one segment at a time. VG_OK, or VG_ERR when it is not P's or does not read. */
+int sr_record_segs(const sr_plugin *P, const vg_reader *record, sr_seg **segs, uint64_t *ns);
 /* a coded segment's record bytes (malloc'd, s->r_n of them; NULL when they do not read or memory runs out): for a
  * classifier that parses them (each is at most SR_MAX_SEG bytes) */
 unsigned char *sr_seg_bytes(const sr_seg *s, const vg_reader *record);

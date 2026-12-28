@@ -1301,8 +1301,7 @@ const vg_plugin vg_plugin_mpq2 = {
 /* ---- record_kept (vgplugin.h). A SECT segment's record: its flags and key, the methods' settings (sparse, Huffman's
  * data type, bzip2's level, implode's type, dictionary and the few bytes after its end marker, LZMA's header and
  * setting) are parameters; an ADPCM method's EXCEPTIONS are kept, and so is a zlib method's deflate unit unless it is a
- * family unit (deflate.h). SR_KEEP keeps its bytes. RAW segments are layout to this count, the unread blocks among them
- * too: the record does not say which RAW bytes were a block no hash entry names. ---- */
+ * family unit (deflate.h). SR_KEEP keeps its bytes. RAW segments are layout, except the UNREAD BLOCKS below. ---- */
 static uint64_t mpq_kept_sect(const sr_seg *s, const vg_reader *record, int v2)
 {
     unsigned char *rec = sr_seg_bytes(s, record);
@@ -1369,5 +1368,95 @@ static uint64_t mpq_kept_seg1(const sr_seg *s, const vg_reader *record, const un
 { (void)head; (void)head_n; return mpq_kept_sect(s, record, 0); }
 static uint64_t mpq_kept_seg2(const sr_seg *s, const vg_reader *record, const unsigned char *head, size_t head_n)
 { (void)head; (void)head_n; return mpq_kept_sect(s, record, 1); }
-static uint64_t mpq_record_kept(const vg_reader *record) { return sr_record_kept(&SP, record, 0, mpq_kept_seg1); }
-static uint64_t mpq2_record_kept(const vg_reader *record) { return sr_record_kept(&SP2, record, 0, mpq_kept_seg2); }
+/* UNREAD BLOCKS. A block no hash entry names (or encrypted under a name not known) stays RAW, its compressed bytes kept,
+ * among the RAW bytes of headers and tables. The header and the block table are themselves RAW bytes of the record, so
+ * they are read back from it: a block that exists, has bytes, lies in the file and away from the header and tables, and
+ * whose every byte is RAW (no segment of a member inside it) is unread, and its bytes count as kept. */
+typedef struct mraw { const sr_seg *s; uint64_t ns; const vg_reader *rec; } mraw;
+static uint64_t mraw_find(const mraw *M, uint64_t at)
+{
+    uint64_t lo = 0, hi = M->ns;
+    while (hi - lo > 1) { uint64_t m = (lo + hi) / 2; if (M->s[m].at <= at) lo = m; else hi = m; }
+    return lo;
+}
+static int mraw_all(const mraw *M, uint64_t at, uint64_t n)   /* every byte of [at, at + n) RAW */
+{
+    if (!M->ns) return 0;
+    for (uint64_t i = mraw_find(M, at); n; ++i) {
+        if (i >= M->ns || M->s[i].kind != SR_RAW || at < M->s[i].at) return 0;
+        uint64_t k = M->s[i].at + M->s[i].n - at;
+        if (k > n) k = n;
+        at += k; n -= k;
+    }
+    return 1;
+}
+static int mraw_read(void *ctx, uint64_t at, void *buf, size_t n)
+{
+    const mraw *M = ctx;
+    unsigned char *o = buf;
+    if (!mraw_all(M, at, n)) return VG_ERR;
+    for (uint64_t i = mraw_find(M, at); n; ++i) {
+        size_t k = (size_t)(M->s[i].at + M->s[i].n - at < n ? M->s[i].at + M->s[i].n - at : n);
+        if (sr_rd(M->rec, M->s[i].r_at + (at - M->s[i].at), o, k) != VG_OK) return VG_ERR;
+        o += k; at += k; n -= k;
+    }
+    return VG_OK;
+}
+typedef struct mrange { uint64_t at, n; } mrange;
+static int mrange_cmp(const void *x, const void *y) { const mrange *a = x, *b = y; return a->at < b->at ? -1 : a->at > b->at; }
+static uint64_t mpq_unread(const sr_plugin *P, const vg_reader *record)
+{
+    sr_seg *S;
+    uint64_t ns, kept = 0;
+    if (sr_record_segs(P, record, &S, &ns) != VG_OK) return UINT64_MAX;
+    mraw M = { S, ns, record };
+    vg_reader v = { &M, ns ? S[ns - 1].at + S[ns - 1].n : 0, mraw_read };
+    uint64_t base;
+    unsigned char h[44];
+    mcrypt cr;
+    unsigned char *bt = NULL, *hi = NULL;
+    mrange *r = NULL;
+    if (!find_header(&v, &base) || sr_rd(&v, base, h, 32) != VG_OK) goto out;   /* no header among the RAW bytes: none */
+    unsigned ver = rd16(h + 12);
+    uint64_t hto = rd32(h + 16), bto = rd32(h + 20), hibt = 0, hn = rd32(h + 24), bn = rd32(h + 28);
+    if (ver >= 1) {
+        if (sr_rd(&v, base, h, 44) != VG_OK) goto out;
+        hibt = (uint64_t)rd32(h + 32) | (uint64_t)rd32(h + 36) << 32;
+        hto |= (uint64_t)rd16(h + 40) << 32;
+        bto |= (uint64_t)rd16(h + 42) << 32;
+    }
+    if (hn > HASH_MAX || bn > BLOCK_MAX || !bn) goto out;
+    bt = malloc(16 * (size_t)bn);
+    hi = hibt ? malloc(2 * (size_t)bn) : NULL;
+    r = malloc((size_t)bn * sizeof *r);
+    if (!bt || (hibt && !hi) || !r) { kept = UINT64_MAX; goto out; }
+    if (sr_rd(&v, base + bto, bt, 16 * (size_t)bn) != VG_OK || (hibt && sr_rd(&v, base + hibt, hi, 2 * (size_t)bn) != VG_OK)) goto out;
+    crypt_init(&cr);
+    decrypt(&cr, bt, 16 * (size_t)bn, hash_str(&cr, (const unsigned char *)"(block table)", 13, 3));
+    const mrange tabs[3] = { { base, 44 }, { base + hto, 16 * hn }, { base + bto, 16 * bn } };
+    size_t nr = 0;
+    for (uint32_t i = 0; i < bn; ++i) {
+        uint64_t at = base + rd32(bt + 16 * i) + (hi ? (uint64_t)rd16(hi + 2 * i) << 32 : 0), cs = rd32(bt + 16 * i + 4);
+        uint32_t us = rd32(bt + 16 * i + 8), fl = rd32(bt + 16 * i + 12);
+        if (!(fl & F_EXISTS) || !cs || !us || at > v.size || cs > v.size - at) continue;
+        int clash = 0;
+        for (int t = 0; t < 3; ++t) if (at < tabs[t].at + tabs[t].n && tabs[t].at < at + cs) clash = 1;
+        if (!clash && mraw_all(&M, at, cs)) r[nr++] = (mrange){ at, cs };
+    }
+    qsort(r, nr, sizeof *r, mrange_cmp);
+    for (size_t i = 0, end = 0; i < nr; ++i) {   /* their union */
+        uint64_t a = r[i].at > end ? r[i].at : end, e = r[i].at + r[i].n;
+        if (e > a) kept += e - a;
+        if (e > end) end = e;
+    }
+out:
+    free(bt); free(hi); free(r); free(S);
+    return kept;
+}
+static uint64_t mpq_kept_v(const sr_plugin *P, sr_kept_fn fn, const vg_reader *record)
+{
+    uint64_t s = sr_record_kept(P, record, 0, fn), u = s == UINT64_MAX ? 0 : mpq_unread(P, record);
+    return s == UINT64_MAX || u == UINT64_MAX ? UINT64_MAX : s + u;
+}
+static uint64_t mpq_record_kept(const vg_reader *record) { return mpq_kept_v(&SP, mpq_kept_seg1, record); }
+static uint64_t mpq2_record_kept(const vg_reader *record) { return mpq_kept_v(&SP2, mpq_kept_seg2, record); }

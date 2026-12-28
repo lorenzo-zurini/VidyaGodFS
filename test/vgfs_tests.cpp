@@ -29,6 +29,9 @@
 #include "pluginsource.h"
 #include "vgdeltaplugin.h"
 #include "vgseg.h"
+#include "segrec.h"   // (arc-reckept: record_kept of every record family)
+#include "xseg.h"
+#include "pview.h"
 #include "segs.h"
 #include "nelzss.h"
 #include "lzsst.h"   // (stage2-archives: MOPA and HPI test streams)
@@ -3020,6 +3023,256 @@ TEST(concat_part_boundary_is_defined_by_size) {
     CHECK(cat->preadAll(mid.data(), mid.size(), 22));
     CHECK(std::memcmp(mid.data(), std::string(10, 'x').data(), 10) == 0);
     CHECK(std::memcmp(mid.data() + 10, std::string(10, 'Y').data(), 10) == 0);
+}
+
+// ---- arc-reckept (12-28): record_kept (vgplugin.h ABI 2), one case per record family ----------------------------------
+namespace {
+struct RkW { std::vector<uint8_t> B; static int Put(void *Ctx, const void *Bytes, size_t Len) { auto *w = static_cast<RkW *>(Ctx); w->B.insert(w->B.end(), (const uint8_t *)Bytes, (const uint8_t *)Bytes + Len); return VG_OK; } };
+int rkRead(void *C, uint64_t At, void *Buf, size_t N) { auto *v = static_cast<std::vector<uint8_t> *>(C); if (At > v->size() || N > v->size() - At) return VG_ERR; std::memcpy(Buf, v->data() + At, N); return VG_OK; }
+vg_reader rkReader(std::vector<uint8_t> &V) { return vg_reader{ &V, V.size(), rkRead }; }
+int rkGen(void *, sr_src *, uint64_t, const sr_seg *, const unsigned char *, const unsigned char *, unsigned char *, char *, size_t) { return VG_OK; }
+const sr_plugin RK_SP = { "rktest", { 'V', 'G', 'R', 'K', 'T', 'S', 'T', '1' }, 3, rkGen, nullptr, nullptr, nullptr };
+const sr_plugin RK_SP_OTHER = { "rkother", { 'V', 'G', 'R', 'K', 'O', 'T', 'H', '1' }, 3, rkGen, nullptr, nullptr, nullptr };
+//the third coded kind: its record bytes less its arg are kept
+uint64_t rkKindFn(const sr_seg *S, const vg_reader *, const unsigned char *, size_t) { return S->r_n >= S->arg ? S->r_n - S->arg : UINT64_MAX; }
+uint64_t rkUnitFn(const sr_seg *S, const vg_reader *R, const unsigned char *, size_t) { return sr_unit_kept(S, R, 2, 1); }
+uint64_t rkGreedyFn(const sr_seg *S, const vg_reader *, const unsigned char *, size_t) { return S->r_n + 1; }
+std::vector<uint8_t> rkZlib(const std::string &Text, int Level)
+{
+    uLongf N = compressBound(Text.size());
+    std::vector<uint8_t> Z(N);
+    compress2(Z.data(), &N, (const Bytef *)Text.data(), Text.size(), Level);
+    Z.resize(N);
+    return Z;
+}
+} // namespace
+
+TEST(record_kept_segrec_counts_keep_and_the_plugins_kinds) {
+    std::vector<uint8_t> C(1000);
+    for (size_t i = 0; i < C.size(); ++i) C[i] = (uint8_t)(i * 7 + 3);
+    vg_reader Rd = rkReader(C);
+    RkW Cw, Rw; vg_writer CW{ &Cw, RkW::Put }, RW{ &Rw, RkW::Put };
+    char E[256] = "";
+    sr_build *B = sr_build_new(&RK_SP, &CW, &RW, (const unsigned char *)"H", 1, E, sizeof E);
+    CHECK(B != nullptr);
+    if (!B) return;
+    std::vector<uint8_t> Dec(80, 'x'), R7(7, 1), R11(11, 2), R13(13, 3);
+    //a unit after a zlib header and a varint: 78 9C, its stream's length 5, then a MODEL unit of 9 bytes
+    std::vector<uint8_t> RU = { 0x78, 0x9C, 0x05, VGU_MODEL, 1, 2, 3, 4, 5, 6, 7, 8 };
+    CHECK(sr_raw(B, &Rd, 0, 100, E, sizeof E) == VG_OK);                                         // layout
+    CHECK(sr_stored(B, &Rd, 100, 100, E, sizeof E) == VG_OK);                                    // layout
+    CHECK(sr_keep(B, C.data() + 200, 50, Dec.data(), Dec.size(), E, sizeof E) == VG_OK);         // 50 kept
+    CHECK(sr_put(B, SR_CODED, 0, 100, Dec.data(), 10, R7.data(), R7.size(), E, sizeof E) == VG_OK);       // kind 3: 7
+    CHECK(sr_put(B, SR_CODED + 1, 0, 100, Dec.data(), 10, R11.data(), R11.size(), E, sizeof E) == VG_OK); // kind 4: 11
+    CHECK(sr_put(B, SR_CODED + 2, 5, 100, Dec.data(), 10, R13.data(), R13.size(), E, sizeof E) == VG_OK); // kind 5: 13
+    CHECK(sr_raw(B, &Rd, 550, 350, E, sizeof E) == VG_OK);                                       // layout
+    CHECK(sr_finish(B, 900, E, sizeof E) == VG_OK);
+    sr_build_free(B);
+    if (E[0]) std::cerr << "  segrec: " << E << "\n";
+    vg_reader Rec = rkReader(Rw.B);
+    CHECK(sr_record_kept(&RK_SP, &Rec, 0, nullptr) == 50 + 7 + 11 + 13);       // every coded kind kept
+    CHECK(sr_record_kept(&RK_SP, &Rec, 1u, nullptr) == 50 + 11 + 13);          // kind 3 exact
+    CHECK(sr_record_kept(&RK_SP, &Rec, 7u, nullptr) == 50);                    // every coded kind exact: SR_KEEP alone
+    CHECK(sr_record_kept(&RK_SP, &Rec, 1u, rkKindFn) == 50 + 11 + 8);          // kind 5 by the plugin's classifier
+    CHECK(sr_record_kept(&RK_SP, &Rec, 7u, rkKindFn) == 50);                   // an exact kind never asks the classifier
+    CHECK(sr_record_kept(&RK_SP, &Rec, 0, rkGreedyFn) == UINT64_MAX);          // a classifier past a segment's bytes
+    CHECK(sr_record_kept(&RK_SP_OTHER, &Rec, 0, nullptr) == UINT64_MAX);       // another plugin's magic
+    std::vector<uint8_t> Cut(Rw.B.begin(), Rw.B.end() - 1);
+    vg_reader CutR = rkReader(Cut);
+    CHECK(sr_record_kept(&RK_SP, &CutR, 0, nullptr) == UINT64_MAX);            // a damaged record
+    std::vector<uint8_t> Bad = Rw.B;
+    Bad[Bad.size() - 64 + 24] ^= 1;                                            // the segment count
+    vg_reader BadR = rkReader(Bad);
+    CHECK(sr_record_kept(&RK_SP, &BadR, 0, nullptr) == UINT64_MAX);
+
+    //a record of layout only: 0
+    RkW Cw2, Rw2; vg_writer CW2{ &Cw2, RkW::Put }, RW2{ &Rw2, RkW::Put };
+    sr_build *B2 = sr_build_new(&RK_SP, &CW2, &RW2, nullptr, 0, E, sizeof E);
+    CHECK(B2 && sr_raw(B2, &Rd, 0, 500, E, sizeof E) == VG_OK && sr_stored(B2, &Rd, 500, 400, E, sizeof E) == VG_OK &&
+          sr_put(B2, SR_CODED, 0, 100, Dec.data(), 10, R7.data(), R7.size(), E, sizeof E) == VG_OK && sr_finish(B2, 1000, E, sizeof E) == VG_OK);
+    sr_build_free(B2);
+    vg_reader Rec2 = rkReader(Rw2.B);
+    CHECK(sr_record_kept(&RK_SP, &Rec2, 1u, nullptr) == 0);
+    CHECK(sr_record_kept(&RK_SP, &Rec2, 0, nullptr) == 7);
+
+    //sr_unit_kept: the unit after 2 bytes and a varint, by its kind byte
+    RkW Cw3, Rw3; vg_writer CW3{ &Cw3, RkW::Put }, RW3{ &Rw3, RkW::Put };
+    sr_build *B3 = sr_build_new(&RK_SP, &CW3, &RW3, nullptr, 0, E, sizeof E);
+    CHECK(B3 && sr_put(B3, SR_CODED + 2, 0, 1000, Dec.data(), 10, RU.data(), RU.size(), E, sizeof E) == VG_OK && sr_finish(B3, 1000, E, sizeof E) == VG_OK);
+    sr_build_free(B3);
+    vg_reader Rec3 = rkReader(Rw3.B);
+    CHECK(sr_record_kept(&RK_SP, &Rec3, 0, rkUnitFn) == 9);                    // a model unit: kept, its 3 parameter bytes not
+    std::vector<uint8_t> Fam = Rw3.B;
+    Fam[3] = VGU_FAMILY;
+    vg_reader RecF = rkReader(Fam);
+    CHECK(sr_record_kept(&RK_SP, &RecF, 0, rkUnitFn) == 0);                    // a family unit: exact
+}
+
+TEST(record_kept_deflate_units_by_their_kind) {
+    for (uint8_t K = 0; K < 7; ++K) {
+        std::vector<uint8_t> U = { 0, 0, K, 9, 9, 9, 9 };
+        vg_reader R = rkReader(U);
+        const uint64_t Want = K == VGU_FAMILY ? 0 : (K == VGU_TOKENS || K == VGU_MODEL || K == VGU_7Z) ? 5 : UINT64_MAX;
+        CHECK(vgu_record_kept(&R, 2, 5) == Want);
+        CHECK(vgu_record_kept(&R, 2, 0) == UINT64_MAX);                        // no unit
+        CHECK(vgu_record_kept(&R, 2, 6) == UINT64_MAX);                        // past the record
+    }
+}
+
+TEST(record_kept_vgseg_counts_tokens_ops_and_damage) {
+    std::string Text;
+    for (int i = 0; i < 3000; ++i) Text += "the quick brown fox "[i % 20];
+    std::vector<uint8_t> Z = rkZlib(Text, 6);                                  // zlib makes it again: a family unit
+    std::string Lit;
+    for (int i = 0; i < 200; ++i) Lit += "abc"[i % 3];
+    std::vector<uint8_t> Y = { 'Y', 'a', 'z', '0', 0, 0, 0, 200, 0, 0, 0, 0, 0, 0, 0, 0 };   // every byte a literal
+    for (size_t i = 0; i < Lit.size(); i += 8) {
+        size_t K = std::min<size_t>(8, Lit.size() - i);
+        Y.push_back((uint8_t)(0xFF00 >> K));
+        Y.insert(Y.end(), Lit.begin() + i, Lit.begin() + i + K);
+    }
+    std::vector<uint8_t> C;
+    C.insert(C.end(), 10, 'H');
+    const uint64_t Za = C.size(); C.insert(C.end(), Z.begin(), Z.end());
+    const uint64_t Ya = C.size(); C.insert(C.end(), Y.begin(), Y.end());
+    const uint64_t Ga = C.size(); C.insert(C.end(), 50, 0xFF);                // a "zlib" piece that does not decode: RAW
+    const uint64_t Sa = C.size(); C.insert(C.end(), 30, 'S');
+    vgs_piece Ps[4] = { { Za, Z.size(), Text.size(), VGS_ZLIB }, { Ya, Y.size(), 200, VGS_YAZ0 }, { Ga, 50, 100, VGS_ZLIB }, { Sa, 30, 30, VGS_STORED } };
+    vgs_plan Plan;
+    char E[256] = "";
+    CHECK(vgs_plan_make(Ps, 4, C.size(), &Plan, nullptr, "rk", E, sizeof E) == VG_OK);
+    vg_reader Rd = rkReader(C);
+    RkW Cw, Rw; vg_writer CW{ &Cw, RkW::Put }, RW{ &Rw, RkW::Put };
+    vgs_stats St;
+    CHECK(vgs_decode(&Rd, &Plan, "VGRKVGS1", "rk", &CW, &RW, &St, E, sizeof E) == VG_OK);
+    vgs_plan_free(&Plan);
+    if (E[0]) std::cerr << "  vgseg: " << E << "\n";
+    CHECK(St.zfamily == 1 && St.yaz0 == 1 && St.raw == 1);
+    vg_reader Rec = rkReader(Rw.B);
+    CHECK(vgs_record_kept("VGRKVGS1", &Rec) == 25 + 50);                      // the Yaz0 ops (25 flag bytes) and the RAW piece
+    CHECK(vgs_record_kept("VGRKVGS2", &Rec) == UINT64_MAX);
+}
+
+TEST(record_kept_segs_counts_kept_streams_not_headers) {
+    std::string Text;
+    for (int i = 0; i < 3000; ++i) Text += "lorem ipsum dolor "[i % 18];
+    std::vector<uint8_t> Z = rkZlib(Text, 9);
+    std::vector<uint8_t> C;
+    C.insert(C.end(), 20, 'D');                                               // a directory: RAW, layout
+    const uint64_t Za = C.size(); C.insert(C.end(), Z.begin(), Z.end());
+    const uint64_t Ga = C.size(); C.insert(C.end(), 60, 0xEE);                // a "zlib" stream that does not decode: RAW
+    const uint64_t Ka = C.size(); C.insert(C.end(), 40, 0xAB);                // a stream kept with zeros for its bytes
+    const uint64_t Sa = C.size(); C.insert(C.end(), 25, 'S');
+    vg_reader Rd = rkReader(C);
+    RkW Cw, Rw; vg_writer CW{ &Cw, RkW::Put }, RW{ &Rw, RkW::Put };
+    char E[256] = "";
+    const unsigned char M[8] = { 'V', 'G', 'R', 'K', 'S', 'E', 'G', '1' }, M2[8] = { 'V', 'G', 'R', 'K', 'S', 'E', 'G', '2' };
+    vgsc_build *B = vgsc_begin(&Rd, &CW, &RW, "rk");
+    vgsc_stats St;
+    CHECK(B && vgsc_raw(B, 0, 20, E, sizeof E) == VG_OK && vgsc_zlib(B, Za, Z.size(), Text.size(), E, sizeof E) == VG_OK &&
+          vgsc_zlib(B, Ga, 60, 80, E, sizeof E) == VG_OK && vgsc_rest(B, Ka, 40, 30, E, sizeof E) == VG_OK &&
+          vgsc_copy(B, Sa, 25, E, sizeof E) == VG_OK && vgsc_end(B, M, &St, E, sizeof E) == VG_OK);
+    vgsc_free(B);
+    if (E[0]) std::cerr << "  segs: " << E << "\n";
+    CHECK(St.zfamily == 1 && St.fallback == 2);
+    vg_reader Rec = rkReader(Rw.B);
+    CHECK(vgsc_record_kept(&Rec, M) == 60 + 40);
+    CHECK(vgsc_record_kept(&Rec, M2) == UINT64_MAX);
+}
+
+namespace {
+//codec 1 (exact): XOR 0x5A, its parameter one mode byte; codec 2 (kept): XOR 0x33, its parameters 5 bytes it "keeps";
+//a piece of codec 2 whose first byte is 0 does not decode (RAW)
+int rkX1d(void *, const unsigned char *S, uint64_t N, unsigned char *D, uint64_t Dn, unsigned char **Par, size_t *Pn)
+{ if (N != Dn) return VG_ERR; for (uint64_t i = 0; i < N; ++i) D[i] = S[i] ^ 0x5A; *Par = (unsigned char *)malloc(1); (*Par)[0] = 0; *Pn = 1; return VG_OK; }
+int rkX1m(void *, const unsigned char *D, uint64_t Dn, const unsigned char *, size_t Pn, unsigned char *O, uint64_t N)
+{ if (N != Dn || Pn != 1) return VG_ERR; for (uint64_t i = 0; i < N; ++i) O[i] = D[i] ^ 0x5A; return VG_OK; }
+int rkX2d(void *, const unsigned char *S, uint64_t N, unsigned char *D, uint64_t Dn, unsigned char **Par, size_t *Pn)
+{ if (N != Dn || !N || S[0] == 0) return VG_ERR; for (uint64_t i = 0; i < N; ++i) D[i] = S[i] ^ 0x33; *Par = (unsigned char *)malloc(5); std::memset(*Par, 7, 5); *Pn = 5; return VG_OK; }
+int rkX2m(void *, const unsigned char *D, uint64_t Dn, const unsigned char *, size_t Pn, unsigned char *O, uint64_t N)
+{ if (N != Dn || Pn != 5) return VG_ERR; for (uint64_t i = 0; i < N; ++i) O[i] = D[i] ^ 0x33; return VG_OK; }
+const xs_codec RK_XS[3] = { { nullptr, nullptr }, { rkX1d, rkX1m }, { rkX2d, rkX2m } };
+uint64_t rkHalfFn(uint32_t, const vg_reader *, uint64_t, uint64_t Pn) { return Pn / 2; }
+} // namespace
+
+TEST(record_kept_xseg_counts_raw_pieces_and_kept_parameters) {
+    std::vector<uint8_t> C(400);
+    for (size_t i = 0; i < C.size(); ++i) C[i] = (uint8_t)(i | 1);
+    C[300] = 0;                                                               // the third piece does not decode
+    xs_parse P;
+    std::memset(&P, 0, sizeof P);
+    xs_add(&P, "a", 1, 100, 50, 50, 1);
+    xs_add(&P, "b", 1, 200, 60, 60, 2);
+    xs_add(&P, "c", 1, 300, 70, 70, 2);
+    vg_reader Rd = rkReader(C);
+    RkW Cw, Rw; vg_writer CW{ &Cw, RkW::Put }, RW{ &Rw, RkW::Put };
+    char E[256] = "";
+    xs_stats St;
+    CHECK(xs_decode(&Rd, &P, "VGRKXSG1", "rk", RK_XS, 3, nullptr, &CW, &RW, &St, E, sizeof E) == VG_OK);
+    xs_parse_free(&P);
+    if (E[0]) std::cerr << "  xseg: " << E << "\n";
+    CHECK(St.coded == 2 && St.raw == 1);
+    vg_reader Rec = rkReader(Rw.B);
+    CHECK(xs_record_kept("VGRKXSG1", &Rec, 1u << 1, nullptr) == 5 + 70);      // codec 1 exact; codec 2's parameters; the RAW piece
+    CHECK(xs_record_kept("VGRKXSG1", &Rec, 0, nullptr) == 1 + 5 + 70);        // codec 1 not marked exact
+    CHECK(xs_record_kept("VGRKXSG1", &Rec, 1u << 1 | 1u << 2, nullptr) == 70);
+    CHECK(xs_record_kept("VGRKXSG1", &Rec, 1u << 1, rkHalfFn) == 2 + 70);     // a classifier's count of codec 2's parameters
+    CHECK(xs_record_kept("VGRKXSG2", &Rec, 0, nullptr) == UINT64_MAX);
+}
+
+TEST(record_kept_of_the_plugins_zip_and_pview) {
+    //ZIP 2: a member zlib's deflate makes (a family unit: 0); the same archive whose stream is one zlib does not make
+    const vg_plugin *Z2 = vg_plugin_find("ZIP", 2), *Z1 = vg_plugin_find("ZIP", 1), *Iso = vg_plugin_find("ISO9660", 1);
+    CHECK(Z2 && Z2->record_kept && Z1 && Z1->record_kept && Iso && !Iso->record_kept);   // a listed plugin: NULL
+    if (!Z2 || !Z1 || !Z2->record_kept || !Z1->record_kept) return;
+    std::string Text;
+    for (int i = 0; i < 5000; ++i) Text += "a zip member of some text "[i % 26];
+    auto zipOf = [&](const std::vector<uint8_t> &Raw) {     // one deflated member: local header, data, central directory, end
+        std::vector<uint8_t> A;
+        auto u16 = [&](uint32_t v) { A.push_back(v & 255); A.push_back(v >> 8 & 255); };
+        auto u32 = [&](uint32_t v) { u16(v & 0xFFFF); u16(v >> 16); };
+        const uint32_t Crc = (uint32_t)crc32(0, (const Bytef *)Text.data(), Text.size());
+        u32(0x04034b50); u16(20); u16(0); u16(8); u16(0); u16(0); u32(Crc); u32(Raw.size()); u32(Text.size()); u16(5); u16(0);
+        A.insert(A.end(), { 'a', '.', 't', 'x', 't' });
+        A.insert(A.end(), Raw.begin(), Raw.end());
+        const uint32_t Cd = A.size();
+        u32(0x02014b50); u16(20); u16(20); u16(0); u16(8); u16(0); u16(0); u32(Crc); u32(Raw.size()); u32(Text.size()); u16(5); u16(0); u16(0); u16(0); u16(0); u32(0); u32(0);
+        A.insert(A.end(), { 'a', '.', 't', 'x', 't' });
+        const uint32_t CdN = A.size() - Cd;
+        u32(0x06054b50); u16(0); u16(0); u16(1); u16(1); u32(CdN); u32(Cd); u16(0);
+        return A;
+    };
+    std::vector<uint8_t> Zs = rkZlib(Text, 6);
+    std::vector<uint8_t> Raw(Zs.begin() + 2, Zs.end() - 4);
+    //a stream zlib does not make: every byte a literal of fixed codes, then the end of block
+    std::vector<uint8_t> Lit;
+    {
+        uint32_t Acc = 0; int Nb = 0;
+        auto bits = [&](uint32_t v, int n) { Acc |= v << Nb; Nb += n; while (Nb >= 8) { Lit.push_back(Acc & 255); Acc >>= 8; Nb -= 8; } };
+        auto rev = [](uint32_t v, int n) { uint32_t r = 0; for (int i = 0; i < n; ++i) r |= (v >> i & 1) << (n - 1 - i); return r; };
+        bits(1, 1); bits(1, 2);                                               // final, fixed codes
+        for (unsigned char Ch : Text) { if (Ch < 144) bits(rev(0x30 + Ch, 8), 8); else bits(rev(0x190 + Ch - 144, 9), 9); }
+        bits(0, 7);                                                           // 256: end of block
+        if (Nb) Lit.push_back(Acc & 255);
+    }
+    for (int Which = 0; Which < 2; ++Which) {
+        std::vector<uint8_t> A = zipOf(Which ? Lit : Raw);
+        vg_reader Rd = rkReader(A);
+        for (const vg_plugin *P : { Z1, Z2 }) {
+            RkW Cw, Rw; vg_writer CW{ &Cw, RkW::Put }, RW{ &Rw, RkW::Put };
+            char E[512] = "";
+            CHECK(P->decode(&Rd, &CW, &RW, E, sizeof E) == VG_OK);
+            if (E[0]) std::cerr << "  zip " << P->version << ": " << E << "\n";
+            vg_reader Rec = rkReader(Rw.B);
+            const uint64_t K = P->record_kept(&Rec);
+            if (P == Z2 && !Which) CHECK(K == 0);                              // a family unit
+            else CHECK(K != UINT64_MAX && K > 0 && K < Rw.B.size());           // tokens (ZIP 1 always), or a model or tokens unit
+            CHECK(Z2->record_kept(&Rec) == (P == Z2 ? K : UINT64_MAX));        // ZIP 2 does not read ZIP 1's records
+        }
+    }
+    //PVIEW: the patches are layout, the inner record the inner format's
+    const vg_plugin *Ccd = vg_plugin_find("CCD", 1), *Raz = vg_plugin_find("RAZIP", 1);
+    CHECK(Ccd && Ccd->record_kept && Raz && Raz->record_kept);
 }
 
 int main() {

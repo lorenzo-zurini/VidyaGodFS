@@ -831,3 +831,25 @@ unsigned char *sr_seg_bytes(const sr_seg *s, const vg_reader *record)
     if (b && sr_rd(record, s->r_at, b, (size_t)s->r_n) != VG_OK) { free(b); b = NULL; }
     return b;
 }
+
+int sr_record_segs(const sr_plugin *P, const vg_reader *record, sr_seg **segs, uint64_t *ns)
+{
+    char err[256];
+    unsigned char t[SR_TRAILER];
+    *segs = NULL;
+    *ns = 0;
+    if (record->size < SR_TRAILER || sr_rd(record, record->size - SR_TRAILER, t, SR_TRAILER) != VG_OK) return VG_ERR;
+    vg_reader none = { NULL, rd64(t + 16), no_read };
+    trailer T;
+    if (read_trailer(P, &none, record, &T, err, sizeof err) != VG_OK) return VG_ERR;
+    unsigned char *tab = malloc(T.table_n ? (size_t)T.table_n : 1);
+    if (!tab) return VG_ERR;
+    layout L;
+    int rc = sr_rd(record, T.table_at, tab, (size_t)T.table_n) == VG_OK ? parse_table(P, tab, (size_t)T.table_n, T.ns, &L, err, sizeof err) : VG_ERR;
+    free(tab);
+    if (rc != VG_OK) return VG_ERR;
+    if (L.container != T.container || L.content != T.content || L.blobs != T.table_at) { free(L.s); return VG_ERR; }
+    *segs = L.s;
+    *ns = L.ns;
+    return VG_OK;
+}
