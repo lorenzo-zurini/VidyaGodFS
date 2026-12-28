@@ -22,6 +22,7 @@
 
 static const vg_plugin *P, *PR;
 static int rp_variant;   /* nonzero: refpack() writes refpackx.h's variant's stream instead of the writer's own */
+static int stored_deflate;   /* nonzero: chunkfile()'s deflate chunks are two stored blocks (a stream zlib does not write) */
 
 /* ---- a RefPack writer (greedy, hash chains) -------------------------------------------------------------------- */
 
@@ -128,7 +129,19 @@ static void chunkfile(ptest_buf *b, const unsigned char *d, size_t n, size_t cs,
         uint32_t kind;
         if (ref || k == 2) { refpack(d + o, m, &z); kind = 2; }
         else if (k == 1 || k == 3) { b_put(&z, d + o, m); kind = k == 1 ? 0 : 4; }
-        else {
+        else if (stored_deflate) {
+            size_t h = m / 2;
+            z.p = malloc(m + 10);
+            unsigned char *q = z.p;
+            for (int bl = 0; bl < 2; ++bl) {
+                size_t len = bl ? m - h : h;
+                *q++ = (unsigned char)bl; *q++ = (unsigned char)len; *q++ = (unsigned char)(len >> 8);
+                *q++ = (unsigned char)~len; *q++ = (unsigned char)(~len >> 8);
+                memcpy(q, d + o + (bl ? h : 0), len); q += len;
+            }
+            z.n = (size_t)(q - z.p);
+            kind = 1;
+        } else {
             z_stream s;
             memset(&s, 0, sizeof s);
             deflateInit2(&s, 9, Z_DEFLATED, -15, 8, Z_DEFAULT_STRATEGY);
@@ -341,6 +354,17 @@ static void case_big3(void)
     CHECK(ps_list(P3, b.p, b.n, &L, err) == VG_OK && ps_member_is(&L, "data/ref.cdb", c.p, t + 100, 40000));
     ps_free_listing(&L);
     free(c.p); free(rec.p);
+    /* a deflate chunk zlib does not write (two stored blocks): refused; version 2 keeps it as tokens */
+    stored_deflate = 1;
+    {
+        ptest_buf b2;
+        make(&b2, "BIG4", g, 3, 0, 0);
+        CHECK(ps_decode(P3, b2.p, b2.n, &c, &rec, err) != VG_OK);
+        free(c.p); free(rec.p);
+        CHECK(ps_round_trip(P2, "big4-2 stored deflate", b2.p, b2.n, &c, &rec, 10));
+        free(c.p); free(rec.p); free(b2.p);
+    }
+    stored_deflate = 0;
     /* a damaged chunk: refused (version 1 keeps the rest of the file) */
     for (size_t i = 0; i + 8 < b.n; ++i) if (memcmp(b.p + i, "chunkzip", 8) == 0) { pbe(b.p + i + 0x28 + 4, 7); break; }
     CHECK(ps_decode(P3, b.p, b.n, &c, &rec, err) != VG_OK);
