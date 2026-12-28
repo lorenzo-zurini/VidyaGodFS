@@ -13,7 +13,7 @@
  * no setting it tries makes (7-Zip at 40 fast bytes, stored blocks of 1000 bytes, a stream with history, a damaged one)
  * are refused; a body with another version, parameters or sizes is refused.
  *
- * With "--dump K FILE" it writes generated input K (0 to 5) to FILE (how the known answers were made). Extra arguments
+ * With "--dump K FILE" it writes generated input K (0 to 9) to FILE (how the known answers were made). Extra arguments
  * that are files are raw deflate streams or gzip files to try as 7-Zip's (each one's setting and speeds printed).
  */
 #define _GNU_SOURCE
@@ -36,7 +36,16 @@ static unsigned char *ka_make(int kind, size_t n, uint32_t seed)
     uint32_t s = seed;
     size_t i = 0;
     while (i < n) {
-        if (kind == 1) { p[i++] = (ka_lcg(&s) & 1) ? 'a' : 'b'; continue; }
+        if (kind == 1) { p[i++] = (ka_lcg(&s) & 1) ? 'a' : 'b'; continue; }   /* (bit 8 of the state: it repeats every 512 bytes) */
+        if (kind == 3) { p[i++] = (ka_lcg(&s) >> 23) & 1 ? 'a' : 'b'; continue; }   /* (bit 31: random) */
+        if (kind == 4) {   /* map-like tiles: a terrain that changes now and then, a subtype, four zeros, a flag */
+            static uint32_t t;
+            if (i == 0) t = 0;
+            if (ka_lcg(&s) % 10 == 0) t = (t + ((ka_lcg(&s) >> 12) & 1 ? 1 : 3)) % 4;
+            unsigned char tile[7] = { (unsigned char)t, (unsigned char)((ka_lcg(&s) >> 4) % 21), 0, 0, 0, 0, (unsigned char)((ka_lcg(&s) >> 9) % 4) };
+            for (int j = 0; j < 7 && i < n; j++) p[i++] = tile[j];
+            continue;
+        }
         if (kind == 2) {
             size_t seg = i % 40000;
             if (seg < 6000) { p[i++] = (unsigned char)ka_lcg(&s); continue; }
@@ -48,8 +57,14 @@ static unsigned char *ka_make(int kind, size_t n, uint32_t seed)
     }
     return p;
 }
-static const struct { int kind; size_t n; uint32_t seed; } INPUT[6] = { { 0, 300000, 1 }, { 1, 150000, 2 }, { 2, 120000, 3 },
-                                                                        { 0, 100, 4 }, { 0, 40, 5 }, { 0, 0, 6 } };
+#define NIN 10
+static const struct { int kind; size_t n; uint32_t seed; } INPUT[NIN] = {
+    { 0, 300000, 1 }, { 1, 150000, 2 }, { 2, 120000, 3 }, { 0, 100, 4 }, { 0, 40, 5 }, { 0, 0, 6 },
+    /* added after mutants passed: random 'a'/'b' (its multi-pass top blocks end at the match memory, and a match past
+     * the fast bytes taken whole there); map-like tiles (7-Zip 9.20's cycles of 32 and today's 80 give other streams);
+     * a text whose one block holds exactly 2,000 tokens at -mx5 (codes limited to 9 bits); a text where a top block and
+     * its halves cost the same at -mx7 (7-Zip keeps the block) */
+    { 3, 400000, 4 }, { 4, 150000, 7 }, { 0, 24145, 1 }, { 0, 25758, 2 } };
 
 typedef struct ka { int input; d7zx_params p; size_t size; uint32_t crc; } ka;
 static const ka KA[] = {
@@ -75,9 +90,17 @@ static const ka KA[] = {
     { 0, { 1, 64, 3, 32 }, 43061, 0xf4e61294 }, { 1, { 1, 64, 3, 32 }, 807, 0xf4cc753b }, { 2, { 1, 64, 3, 32 }, 32650, 0xdf142323 },
     { 0, { 1, 128, 10, 32 }, 43035, 0x63405d0c }, { 1, { 1, 128, 10, 32 }, 807, 0xf4cc753b }, { 2, { 1, 128, 10, 32 }, 31643, 0xe0129f63 },
     { 3, { 1, 128, 10, 32 }, 77, 0xc81b397c }, { 5, { 1, 128, 10, 32 }, 2, 0x6af4413c },
+    /* random 'a'/'b': 7z -mx5 -mfb=32 -mpass=2, -mx7, -mx9, -mx5, -mx1 */
+    { 6, { 1, 32, 2, 32 }, 56780, 0x45f45f87 }, { 6, { 1, 64, 3, 48 }, 56724, 0xd94bab31 }, { 6, { 1, 128, 10, 80 }, 56724, 0xd94bab31 },
+    { 6, { 1, 32, 1, 32 }, 57640, 0x7075ebb0 }, { 6, { 0, 32, 1, 32 }, 66374, 0x1b103bbb },
+    /* tiles: 7z -mx9, -mx7, -mx5; 7-Zip 9.20's 7za.exe -mx9 and -mx7 */
+    { 7, { 1, 128, 10, 80 }, 29341, 0x7340fcb8 }, { 7, { 1, 64, 3, 48 }, 29382, 0x4cd6da4c }, { 7, { 1, 32, 1, 32 }, 30978, 0xb0d92b41 },
+    { 7, { 1, 128, 10, 32 }, 29356, 0xe2da1606 }, { 7, { 1, 64, 3, 32 }, 29398, 0xffe1e902 },
+    /* 2,000 tokens: 7z -mx5; a tie between a block and its halves: 7z -mx7 */
+    { 8, { 1, 32, 1, 32 }, 4109, 0x573d5958 }, { 9, { 1, 64, 3, 48 }, 4170, 0xbf5adf92 },
 };
 
-static unsigned char *inputs[6];
+static unsigned char *inputs[NIN];
 
 /* ---- running the encoder over memory -------------------------------------------------------------------------- */
 
@@ -255,6 +278,17 @@ static void case_unit(void)
             free(u.content.p); free(u.record.p); free(st); free(s);
         }
     }
+    /* 7-Zip 9.20's -mx9 on the tiles (today's -mx9 makes other bytes there): a unit whose cycles are 32 */
+    {
+        d7zx_params q = { 1, 128, 10, 32 };
+        size_t n = 0;
+        unsigned char *s = encode(&q, inputs[7], INPUT[7].n, &n);
+        unit_run u;
+        decode_unit(s, n, NULL, 0, 0, &u);
+        CHECK(u.rc == VG_OK && u.res.kind == VGU_7ZX && u.record.n >= 8 && u.record.p[3] == 0x80 && u.record.p[4] == 1 && u.record.p[5] == 10 && u.record.p[6] == 32);   /* (kind, version, algorithm, fast bytes 128 in two bytes, passes, cycles) */
+        CHECK(rebuild_unit(&u, s, n));
+        free(u.content.p); free(u.record.p); free(s);
+    }
     /* a zlib stream stays the family's */
     {
         size_t n = INPUT[0].n;
@@ -381,7 +415,7 @@ int main(int argc, char **argv)
 {
     if (argc == 4 && !strcmp(argv[1], "--dump")) {
         int k = atoi(argv[2]);
-        if (k < 0 || k > 5) return 2;
+        if (k < 0 || k >= NIN) return 2;
         unsigned char *p = ka_make(INPUT[k].kind, INPUT[k].n, INPUT[k].seed);
         FILE *f = fopen(argv[3], "wb");
         if (!f || fwrite(p, 1, INPUT[k].n, f) != INPUT[k].n) return 1;
@@ -389,7 +423,7 @@ int main(int argc, char **argv)
         free(p);
         return 0;
     }
-    for (int k = 0; k < 6; k++) inputs[k] = ka_make(INPUT[k].kind, INPUT[k].n, INPUT[k].seed);
+    for (int k = 0; k < NIN; k++) inputs[k] = ka_make(INPUT[k].kind, INPUT[k].n, INPUT[k].seed);
     if (argc > 1) { for (int i = 1; i < argc; i++) real_file(argv[i]); return PTEST_DONE(); }
     fprintf(stderr, "known answers from 7-Zip 26.06 and 9.20\n");
     case_known();
@@ -399,6 +433,6 @@ int main(int argc, char **argv)
     case_unit();
     fprintf(stderr, "refused\n");
     case_refused();
-    for (int k = 0; k < 6; k++) free(inputs[k]);
+    for (int k = 0; k < NIN; k++) free(inputs[k]);
     return PTEST_DONE();
 }
