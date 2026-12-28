@@ -549,6 +549,27 @@ static void case_v4(void)
         if (k == 0) ps_hostile_record(P4, &c, &r, b.n, r.n, 150);
         free(c.p); free(r.p); free(b.p); free(d);
     }
+    /* the block's own dictionary matters: 300 KB repeating every 100 KB, preset 1 with a 64 KiB dictionary (its matches
+     * may not reach back 100 KB; the preset's 1 MiB would); and lc lp pb read from the first LZMA chunk that has them when
+     * the stream begins with a stored chunk (80 KB of random bytes first: liblzma's next chunk is a state reset with new
+     * properties, 0xC0, not a dictionary reset) */
+    {
+        size_t n = 300000;
+        unsigned char *d = malloc(n), *t = mixed(100000);
+        for (size_t i = 0; i < n; ++i) d[i] = t[i % 100000];
+        ptest_buf b = { 0 }, c, r;
+        xz_opts(&b, d, n, 1, 1u << 16, 3, 0, 2, 0, LZMA_CHECK_CRC32);
+        CHECK(ps_round_trip(P4, "v4 dictionary 64 KiB", b.p, b.n, &c, &r, 20) && content_is(&c, d, n));
+        free(c.p); free(r.p); free(b.p);
+        unsigned char *e = malloc(200000);
+        for (size_t i = 0; i < 80000; ++i) e[i] = (unsigned char)ps_rnd();
+        memcpy(e + 80000, t, 120000);
+        b.n = 0; b.p = NULL; b.cap = 0;
+        xz_opts(&b, e, 200000, 6, 0, 1, 0, 0, 0, LZMA_CHECK_CRC64);
+        CHECK(b.n > 30 && b.p[24] == 0x01);   /* the first LZMA2 chunk stored, with a dictionary reset */
+        CHECK(ps_round_trip(P4, "v4 props after a stored chunk", b.p, b.n, &c, &r, 20) && content_is(&c, e, 200000));
+        free(c.p); free(r.p); free(b.p); free(e); free(d); free(t);
+    }
     /* version 3's exact cases under version 4: presets, blocks, streams, filter chains; the same content, a version 4
      * record keeping nothing; version 3's records not closed by version 4 */
     {
