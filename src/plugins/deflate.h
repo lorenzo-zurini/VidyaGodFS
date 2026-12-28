@@ -139,6 +139,10 @@ int vgd_cursor_read(vgd_cursor *c, uint64_t off, void *buf, size_t n, char *err,
  *   3  VGU_MODEL   any other stream: a model's parameters and the coded corrections to its predictions (dmodel.h: a few
  *                  per cent of the stream where its tokens took about half), then the tail.
  *   4  VGU_7Z      a stream 7-Zip's Deflate encoder made (d7z.h: its emulation and a few corrections), then the tail.
+ *   5  VGU_7ZX     a stream 7-Zip's Deflate encoder made, made again EXACTLY from its content (d7zx.h): the body is
+ *                  varints, D7ZX_VERSION, the four parameters (algorithm, fast bytes, passes, cycles), the stream's
+ *                  content size and its own size; then the tail. Parameters only: no tokens, no corrections. Only
+ *                  vgu_decode_exact_7z writes it (vgu_decode and vgu_decode_exact never do).
  *
  * So token units and family units sit side by side in one record, and a later kind can join them. Decode tries the
  * family first when it is given a search (zfamily.h), and falls back to tokens when no setting gives the stream bit for
@@ -146,7 +150,7 @@ int vgd_cursor_read(vgd_cursor *c, uint64_t off, void *buf, size_t n, char *err,
  * code smaller than tokens). Builds before kind 3 (or 4) refuse a record that has one (vgu_check). The container keeps, per
  * unit, where its record bytes are, its range's size and its stream's size (the tail is the difference), and a token
  * unit's checkpoints. */
-enum { VGU_TOKENS = 1, VGU_FAMILY = 2, VGU_MODEL = 3, VGU_7Z = 4 };
+enum { VGU_TOKENS = 1, VGU_FAMILY = 2, VGU_MODEL = 3, VGU_7Z = 4, VGU_7ZX = 5 };
 
 typedef struct vgz_search vgz_search;   /* zfamily.h */
 
@@ -183,6 +187,16 @@ int vgu_decode(const vgu_decode_args *a, vgu_decode_result *res, char *err, size
  * refuses its whole container. */
 int vgu_decode_exact(const vgu_decode_args *a, vgu_decode_result *res, char *err, size_t errlen);
 
+/* EXACT ONLY, with 7-Zip (arc-7zdeflate, 12-28): vgu_decode_exact's family first (a->search must be given), then
+ * 7-Zip's Deflate made again exactly (d7zx.h, unit kind 5) for a stream without history. The 7-Zip settings it tries,
+ * in this order, each until its first byte that is not the stream's: -mx5 (the normal parser, 32 fast bytes, one pass),
+ * -mx7, -mx9, -mx1 (d7zx_level), then 7-Zip 9.20's -mx7 and -mx9 (the cycles 32); the first that makes the whole stream
+ * bit for bit is the unit. Its content is
+ * written once (by the family's own inflate, or by an inflate here). Any other stream is refused, as by
+ * vgu_decode_exact. A unit of kind 5 is opened by vgu_check and vgu_cursor_open like any other kind; its cursor makes
+ * the stream from its start and keeps copies of its encoder's state in memory to go back to (d7zx_save). */
+int vgu_decode_exact_7z(const vgu_decode_args *a, vgu_decode_result *res, char *err, size_t errlen);
+
 /* Where a unit is, for an encoder. */
 typedef struct vgu_unit {
     uint64_t rec_at, rec_end;          /* the unit's record bytes */
@@ -210,7 +224,8 @@ int vgu_cursor_open(vgu_cursor *c, const vg_reader *content, const vg_reader *re
 int vgu_cursor_read(vgu_cursor *c, uint64_t off, void *buf, size_t n, char *err, size_t errlen);
 
 /* RECORD_KEPT (vgplugin.h's record_kept) of a unit: of the unit's n record bytes at rec_at, how many are kept. A
- * VGU_FAMILY unit is exact (a setting and checks: parameters only): 0. A VGU_TOKENS, VGU_MODEL or VGU_7Z unit keeps the
+ * VGU_FAMILY unit is exact (a setting and checks: parameters only): 0, and so is a VGU_7ZX unit (7-Zip's Deflate made
+ * again exactly: four parameters and two sizes). A VGU_TOKENS, VGU_MODEL or VGU_7Z unit keeps the
  * stream's tokens, a model's corrections or 7-Zip's emulation's corrections: all n bytes (its tail, the bytes after the
  * stream, rides with it: callers that know the tail's length subtract it themselves when they want to). UINT64_MAX:
  * n is 0, the byte does not read, or it is no unit kind. (reckept.c) */

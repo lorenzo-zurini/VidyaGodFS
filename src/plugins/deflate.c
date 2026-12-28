@@ -12,6 +12,9 @@
 #include "zfamily.h"
 #include "dmodel.h"
 #include "d7z.h"
+#include "d7zx.h"
+
+#include <zlib.h>
 
 #include <stdarg.h>
 #include <stdio.h>
@@ -1007,6 +1010,317 @@ int vgu_decode_exact(const vgu_decode_args *a, vgu_decode_result *res, char *err
     return VG_ERR;
 }
 
+
+/* ---- unit kind 5: 7-Zip's Deflate, exact (d7zx.h) ------------------------------------------------------------------ */
+
+/* a stream inflated in order (zlib), the pull of a d7zx encoder that is checked against it */
+typedef struct x7infl {
+    z_stream z;
+    int live;
+    const vg_reader *c;
+    uint64_t at, end;                  /* the container bytes the stream may use */
+    uint64_t produced;
+    unsigned char in[65536];
+} x7infl;
+
+static int x7infl_open(x7infl *f, const vg_reader *c, uint64_t at, uint64_t n)
+{
+    memset(&f->z, 0, sizeof f->z);
+    f->live = inflateInit2(&f->z, -15) == Z_OK;
+    f->c = c; f->at = at; f->end = at + n; f->produced = 0;
+    return f->live ? 0 : -1;
+}
+static void x7infl_close(x7infl *f) { if (f->live) inflateEnd(&f->z); f->live = 0; }
+
+/* the next n inflated bytes (all of them, or -1) */
+static int x7infl_pull(void *ctx, uint8_t *buf, size_t n)
+{
+    x7infl *f = ctx;
+    f->z.next_out = buf;
+    f->z.avail_out = (uInt)n;
+    while (f->z.avail_out) {
+        if (f->z.avail_in == 0) {
+            if (f->at >= f->end) return -1;
+            size_t k = f->end - f->at < sizeof f->in ? (size_t)(f->end - f->at) : sizeof f->in;
+            if (urd(f->c, f->at, f->in, k) != VG_OK) return -1;
+            f->at += k;
+            f->z.next_in = f->in;
+            f->z.avail_in = (uInt)k;
+        }
+        int r = inflate(&f->z, Z_NO_FLUSH);
+        if (r == Z_STREAM_END && f->z.avail_out) return -1;
+        if (r != Z_OK && r != Z_STREAM_END && r != Z_BUF_ERROR) return -1;
+        if (r == Z_BUF_ERROR && f->z.avail_in) return -1;
+    }
+    f->produced += n;
+    return 0;
+}
+
+/* The stream at a->at once through zlib: its sizes; its content written when `write` (and the window kept). 0: it
+ * inflates whole within the range; -1: it does not (err); -2: a writer failed or out of memory (err). */
+static int x7_scan(const vgu_decode_args *a, int write, uint64_t *used, uint64_t *produced, char *err, size_t errlen)
+{
+    z_stream z;
+    memset(&z, 0, sizeof z);
+    if (inflateInit2(&z, -15) != Z_OK) { seterr(err, errlen, "deflate: out of memory"); return -2; }
+    unsigned char *in = malloc(65536), *out = malloc(65536), *win = NULL;
+    size_t nwin = 0;
+    if (a->window && a->nwindow) win = a->window;
+    int rc = -1;
+    uint64_t at = a->at, end = a->at + a->n, tout = 0;
+    if (!in || !out) { seterr(err, errlen, "deflate: out of memory"); rc = -2; goto done; }
+    for (;;) {
+        if (z.avail_in == 0 && at < end) {
+            size_t k = end - at < 65536 ? (size_t)(end - at) : 65536;
+            if (urd(a->container, at, in, k) != VG_OK) { seterr(err, errlen, "deflate: the container does not read"); goto done; }
+            at += k;
+            z.next_in = in;
+            z.avail_in = (uInt)k;
+        }
+        z.next_out = out;
+        z.avail_out = 65536;
+        int r = inflate(&z, Z_NO_FLUSH);
+        size_t got = 65536 - z.avail_out;
+        tout += got;
+        if (tout > a->max_out) { seterr(err, errlen, "deflate: the stream inflates past its limit"); goto done; }
+        if (got && write && a->content->write(a->content->ctx, out, got) != VG_OK) { seterr(err, errlen, "deflate: the content cannot be written"); rc = -2; goto done; }
+        if (got && win) {
+            if (got >= 32768) { memcpy(win, out + got - 32768, 32768); nwin = 32768; }
+            else {
+                size_t keep = nwin + got > 32768 ? 32768 - got : nwin;
+                memmove(win, win + nwin - keep, keep);
+                memcpy(win + keep, out, got);
+                nwin = keep + got;
+            }
+        }
+        if (r == Z_STREAM_END) break;
+        if (r != Z_OK && !(r == Z_BUF_ERROR && z.avail_in == 0 && at < end)) { seterr(err, errlen, "deflate: the stream does not inflate"); goto done; }
+    }
+    *used = z.total_in;
+    *produced = tout;
+    if (win) *a->nwindow = nwin;
+    rc = 0;
+done:
+    inflateEnd(&z);
+    free(in);
+    free(out);
+    return rc;
+}
+
+/* 1: the setting makes the stream [a->at, a->at + used) of `produced` content bytes bit for bit; 0: it does not;
+ * -1: out of memory */
+static int x7_try(const vgu_decode_args *a, const d7zx_params *p, uint64_t used, uint64_t produced)
+{
+    x7infl *f = malloc(sizeof *f);
+    unsigned char *cmp = malloc(65536);
+    if (!f || !cmp || x7infl_open(f, a->container, a->at, used)) { if (f) x7infl_close(f); free(f); free(cmp); return -1; }
+    d7zx *e = d7zx_new(p, produced, x7infl_pull, f);
+    int rc = 0;
+    uint64_t pos = 0;
+    if (!e) goto done;   /* (a setting this build does not make) */
+    for (;;) {
+        const uint8_t *q;
+        size_t n;
+        int r = d7zx_more(e, &q, &n);
+        if (r < 0) goto done;
+        if (r == 0) break;
+        if (n > used - pos) goto done;
+        for (size_t i = 0; i < n;) {
+            size_t k = n - i < 65536 ? n - i : 65536;
+            if (urd(a->container, a->at + pos + i, cmp, k) != VG_OK || memcmp(cmp, q + i, k) != 0) goto done;
+            i += k;
+        }
+        pos += n;
+    }
+    rc = pos == used && f->produced == produced;
+done:
+    d7zx_free(e);
+    x7infl_close(f);
+    free(f);
+    free(cmp);
+    return rc;
+}
+
+static size_t x7_put_v(unsigned char *o, uint64_t v)
+{
+    size_t k = 0;
+    do { o[k] = (unsigned char)(v & 127); v >>= 7; if (v) o[k] |= 128; k++; } while (v);
+    return k;
+}
+
+int vgu_decode_exact_7z(const vgu_decode_args *a, vgu_decode_result *res, char *err, size_t errlen)
+{
+    memset(res, 0, sizeof *res);
+    if (!a->content || !a->record || !a->search || a->at > a->container->size || a->n > a->container->size - a->at) {
+        seterr(err, errlen, "deflate: a stream outside its container, or no search"); return VG_ERR;
+    }
+    vgz_found f;
+    memset(&f, 0, sizeof f);
+    int r = vgz_decode(a->search, a, &f, err, errlen);
+    if (r == 1) return put_family(a, &f, res, err, errlen);
+    free(f.crc);
+    if (r < 0) return VG_ERR;
+    int content_done = f.content_written;
+    if (a->nhistory) {
+        seterr(err, errlen, "deflate: no setting of the zlib family makes this stream again, and 7-Zip's Deflate makes no stream with history");
+        return VG_ERR;
+    }
+    uint64_t used = 0, produced = 0;
+    int s = x7_scan(a, !content_done, &used, &produced, err, errlen);
+    if (s != 0) return VG_ERR;
+    if (content_done && produced != f.produced) { seterr(err, errlen, "deflate: the stream inflated to two different sizes"); return VG_ERR; }
+    /* 7-Zip's levels: today's -mx5, -mx7, -mx9 and -mx1 (d7zx_level), then 7-Zip 9.20's -mx7 and -mx9, whose cycles
+     * were 32 at every level (its -mx5 and -mx1 are today's); found by running 9.20's 7za.exe: it makes 36 of Horn of
+     * the Abyss's maps at -mx9, and its -mx7 and -mx9 equal today's with -mmc=32 */
+    static const d7zx_params cand[] = { { 1, 32, 1, 32 }, { 1, 64, 3, 48 }, { 1, 128, 10, 80 }, { 0, 32, 1, 32 },
+                                        { 1, 64, 3, 32 }, { 1, 128, 10, 32 } };
+    for (size_t i = 0; i < sizeof cand / sizeof cand[0]; i++) {
+        d7zx_params p = cand[i];
+        int t = x7_try(a, &p, used, produced);
+        if (t < 0) { seterr(err, errlen, "deflate: out of memory"); return VG_ERR; }
+        if (!t) continue;
+        unsigned char b[1 + 7 * 10];
+        size_t k = 0;
+        b[k++] = VGU_7ZX;
+        k += x7_put_v(b + k, D7ZX_VERSION);
+        k += x7_put_v(b + k, p.algo); k += x7_put_v(b + k, p.fb); k += x7_put_v(b + k, p.passes); k += x7_put_v(b + k, p.mc);
+        k += x7_put_v(b + k, produced);
+        k += x7_put_v(b + k, used);
+        if (a->record->write(a->record->ctx, b, k) != VG_OK) { seterr(err, errlen, "deflate: the record cannot be written"); return VG_ERR; }
+        if (put_tail(a, used, err, errlen) != VG_OK) return VG_ERR;
+        res->used = used;
+        res->produced = produced;
+        res->record_end = a->record_at + k + (a->n - used);
+        res->kind = VGU_7ZX;
+        return VG_OK;
+    }
+    seterr(err, errlen, "deflate: no setting of the zlib family makes this stream again, nor 7-Zip's Deflate at -mx5, -mx7, -mx9 or -mx1 (today's or 9.20's)");
+    return VG_ERR;
+}
+
+/* a kind 5 body at record [at, end): its parameters and sizes; VG_OK when this build makes streams with them */
+static int x7_body(const vg_reader *record, uint64_t at, uint64_t end, d7zx_params *p, uint64_t *produced, uint64_t *used,
+                   char *err, size_t errlen)
+{
+    unsigned char b[7 * 10];
+    size_t n = end - at < sizeof b ? (size_t)(end - at) : sizeof b, i = 0;
+    if (at > end || end > record->size || (n && urd(record, at, b, n) != VG_OK)) { seterr(err, errlen, "deflate: a 7-Zip unit outside its record"); return VG_ERR; }
+    uint64_t v[7];
+    for (int k = 0; k < 7; k++) {
+        v[k] = 0;
+        int ok = 0;
+        for (int sh = 0; sh < 64 && i < n; sh += 7) {
+            unsigned c = b[i++];
+            v[k] |= (uint64_t)(c & 127) << sh;
+            if (!(c & 128)) { ok = 1; break; }
+        }
+        if (!ok) { seterr(err, errlen, "deflate: a 7-Zip unit that does not read"); return VG_ERR; }
+    }
+    if (i != end - at) { seterr(err, errlen, "deflate: a 7-Zip unit longer than its fields"); return VG_ERR; }
+    if (v[0] != D7ZX_VERSION) { seterr(err, errlen, "deflate: a 7-Zip unit of version %llu, which this build does not make", (unsigned long long)v[0]); return VG_ERR; }
+    if (v[1] > 1 || v[2] > 258 || v[3] > 15 || v[4] > 65535) { seterr(err, errlen, "deflate: a 7-Zip unit whose parameters do not read"); return VG_ERR; }
+    p->algo = (uint32_t)v[1]; p->fb = (uint32_t)v[2]; p->passes = (uint32_t)v[3]; p->mc = (uint32_t)v[4];
+    if (!d7zx_makes(p)) { seterr(err, errlen, "deflate: a 7-Zip unit whose setting this build does not make"); return VG_ERR; }
+    *produced = v[5];
+    *used = v[6];
+    return VG_OK;
+}
+
+/* the cursor over a kind 5 unit: the encoder run forward, copies of its state every so many output bytes */
+#define X7_SNAPS 16
+#define X7_SPACING (1u << 20)
+typedef struct x7cur {
+    const vg_reader *content;
+    uint64_t content_at, content_n, used;
+    d7zx_params p;
+    d7zx *e;
+    uint64_t next;                     /* the content offset (from content_at) its next pull reads */
+    const uint8_t *piece;              /* the last piece it gave: stream bytes [piece_at, piece_at + npiece) */
+    size_t npiece;
+    uint64_t piece_at;
+    d7zx_snap *snap[X7_SNAPS];
+    int nsnap;
+    uint64_t spacing, snap_next;
+    int bad;
+} x7cur;
+
+static int x7cur_pull(void *ctx, uint8_t *buf, size_t n)
+{
+    x7cur *c = ctx;
+    if (n > c->content_n - c->next || urd(c->content, c->content_at + c->next, buf, n) != VG_OK) return -1;
+    c->next += n;
+    return 0;
+}
+static void x7cur_reset(x7cur *c)
+{
+    d7zx_free(c->e);
+    c->e = NULL;
+    for (int i = 0; i < c->nsnap; i++) d7zx_snap_free(c->snap[i]);
+    c->nsnap = 0;
+    c->piece = NULL; c->npiece = 0; c->piece_at = 0;
+}
+static void x7cur_free(x7cur *c) { if (c) { x7cur_reset(c); free(c); } }
+
+/* an encoder positioned at or before stream byte off */
+static int x7cur_start(x7cur *c, uint64_t off)
+{
+    d7zx_free(c->e);
+    c->e = NULL;
+    int k = c->nsnap - 1;
+    while (k >= 0 && d7zx_snap_out_pos(c->snap[k]) > off) k--;
+    if (k >= 0) {
+        c->next = d7zx_snap_pull_from(c->snap[k]);
+        c->e = d7zx_restore(c->snap[k], x7cur_pull, c);
+        c->piece_at = d7zx_snap_out_pos(c->snap[k]);
+    } else {
+        c->next = 0;
+        c->e = d7zx_new(&c->p, c->content_n, x7cur_pull, c);
+        c->piece_at = 0;
+    }
+    c->piece = NULL;
+    c->npiece = 0;
+    return c->e ? 0 : -1;
+}
+
+static int x7cur_read(x7cur *c, uint64_t off, unsigned char *o, size_t n, char *err, size_t errlen)
+{
+    while (n) {
+        if (c->piece && off >= c->piece_at && off < c->piece_at + c->npiece) {
+            size_t k = (size_t)(c->piece_at + c->npiece - off);
+            if (k > n) k = n;
+            memcpy(o, c->piece + (off - c->piece_at), k);
+            o += k; off += k; n -= k;
+            continue;
+        }
+        if (!c->e || off < c->piece_at) {
+            if (x7cur_start(c, off)) { seterr(err, errlen, "deflate: out of memory, or the content does not read"); return VG_ERR; }
+        }
+        /* a copy of the state between two pieces, every so often */
+        uint64_t at = c->piece_at + c->npiece;
+        if (at >= c->snap_next && (c->nsnap == 0 || d7zx_snap_out_pos(c->snap[c->nsnap - 1]) < at)) {
+            if (c->nsnap == X7_SNAPS) {
+                /* full: keep every other one, twice as far apart */
+                int j = 0;
+                for (int i = 0; i < X7_SNAPS; i++) { if (i & 1) c->snap[j++] = c->snap[i]; else d7zx_snap_free(c->snap[i]); }
+                c->nsnap = j;
+                c->spacing *= 2;
+            }
+            d7zx_snap *s = d7zx_save(c->e);
+            if (s) c->snap[c->nsnap++] = s;
+            c->snap_next = at + c->spacing;
+        }
+        const uint8_t *q;
+        size_t k;
+        int r = d7zx_more(c->e, &q, &k);
+        if (r <= 0) { seterr(err, errlen, r < 0 ? "deflate: 7-Zip's Deflate failed (out of memory, or the content does not read)" : "deflate: the 7-Zip stream ended before its size"); return VG_ERR; }
+        c->piece_at = at;
+        c->piece = q;
+        c->npiece = k;
+        if (c->piece_at + k > c->used) { seterr(err, errlen, "deflate: the 7-Zip stream is longer than its record says"); return VG_ERR; }
+    }
+    return VG_OK;
+}
+
 int vgu_decode(const vgu_decode_args *a, vgu_decode_result *res, char *err, size_t errlen)
 {
     memset(res, 0, sizeof *res);
@@ -1097,6 +1411,7 @@ struct vgu_cursor {
     vgz_cursor *fam;
     vgm_cursor *mod;                /* made at the first model unit */
     d7z_cursor *z7;                 /* made at the first 7-Zip unit */
+    x7cur *x7;                      /* made at the first exact 7-Zip unit */
     const vg_reader *content, *record;
     vgu_unit u;
     int kind;                       /* the open unit's, 0: none */
@@ -1124,6 +1439,7 @@ void vgu_cursor_free(vgu_cursor *c)
     vgz_cursor_free(c->fam);
     vgm_cursor_free(c->mod);
     d7z_cursor_free(c->z7);
+    x7cur_free(c->x7);
     free(c);
 }
 
@@ -1136,6 +1452,17 @@ int vgu_check(vgu_cursor *c, const vg_reader *record, uint64_t rec_at, uint64_t 
     if (k == VGU_TOKENS) return VG_OK;
     if (k == VGU_MODEL) return vgm_check(record, rec_at + 1, rec_end, err, errlen);
     if (k == VGU_7Z) return d7z_check(record, rec_at + 1, rec_end, err, errlen);
+    if (k == VGU_7ZX) {
+        /* (rec_end is the unit's end with its tail: the body is read up to its own last field) */
+        d7zx_params p;
+        uint64_t produced, used;
+        unsigned char b[7 * 10];
+        size_t n = rec_end - (rec_at + 1) < sizeof b ? (size_t)(rec_end - (rec_at + 1)) : sizeof b, i = 0;
+        if (urd(record, rec_at + 1, b, n) != VG_OK) { seterr(err, errlen, "deflate: a unit outside its record"); return VG_ERR; }
+        for (int f = 0; f < 7 && i < n; f++) { while (i < n && (b[i] & 128)) i++; i++; }
+        if (i > n) { seterr(err, errlen, "deflate: a 7-Zip unit that does not read"); return VG_ERR; }
+        return x7_body(record, rec_at + 1, rec_at + 1 + i, &p, &produced, &used, err, errlen);
+    }
     if (k != VGU_FAMILY) { seterr(err, errlen, "deflate: a unit of kind %u, which this build does not know", k); return VG_ERR; }
     vgz_setting s;
     uint32_t kat;
@@ -1193,6 +1520,22 @@ int vgu_cursor_open(vgu_cursor *c, const vg_reader *content, const vg_reader *re
         if (!c->z7 && !(c->z7 = d7z_cursor_new())) { seterr(err, errlen, "deflate: out of memory"); return VG_ERR; }
         if (d7z_cursor_open(c->z7, content, u->content_at, u->content_n, record, u->rec_at + 1, c->body_end, u->used, err, errlen) != VG_OK)
             return VG_ERR;
+    } else if (k == VGU_7ZX) {
+        d7zx_params p;
+        uint64_t produced, used;
+        if (u->hist_n) { seterr(err, errlen, "deflate: a 7-Zip unit with history"); return VG_ERR; }
+        if (x7_body(record, u->rec_at + 1, c->body_end, &p, &produced, &used, err, errlen) != VG_OK) return VG_ERR;
+        if (produced != u->content_n || used != u->used) { seterr(err, errlen, "deflate: a 7-Zip unit whose sizes are not its container's"); return VG_ERR; }
+        if (!c->x7 && !(c->x7 = calloc(1, sizeof *c->x7))) { seterr(err, errlen, "deflate: out of memory"); return VG_ERR; }
+        if (c->x7->content != content || c->x7->content_at != u->content_at || c->x7->content_n != u->content_n || c->x7->used != used ||
+            memcmp(&c->x7->p, &p, sizeof p) != 0 || c->x7->bad) {
+            x7cur_reset(c->x7);
+            c->x7->content = content; c->x7->content_at = u->content_at; c->x7->content_n = u->content_n; c->x7->used = used;
+            c->x7->p = p;
+            c->x7->spacing = X7_SPACING;
+            c->x7->snap_next = X7_SPACING;
+            c->x7->bad = 0;
+        }
     } else {
         seterr(err, errlen, "deflate: a unit of kind %u, which this build does not know", k); return VG_ERR;
     }
@@ -1218,6 +1561,8 @@ int vgu_cursor_read(vgu_cursor *c, uint64_t off, void *buf, size_t n, char *err,
                 if (vgm_cursor_read(c->mod, off, o, k, err, errlen) != VG_OK) return VG_ERR;
             } else if (c->kind == VGU_7Z) {
                 if (d7z_cursor_read(c->z7, off, o, k, err, errlen) != VG_OK) return VG_ERR;
+            } else if (c->kind == VGU_7ZX) {
+                if (x7cur_read(c->x7, off, o, k, err, errlen) != VG_OK) { c->x7->bad = 1; return VG_ERR; }
             } else {
                 /* the last checkpoint whose first byte is at or before off */
                 size_t lo = 0, hi = c->ncp;

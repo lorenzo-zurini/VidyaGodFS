@@ -1,4 +1,4 @@
-/* gzip.c - the GZIP format plugin, version 1 (vgplugin.h): gzip files (RFC 1952), one member or several back to back,
+/* gzip.c - the GZIP format plugin, versions 1 and 2 (vgplugin.h): gzip files (RFC 1952), one member or several back to back,
  * their content the decoded bytes of all of them as one file. It reads no side inputs.
  *
  * THE FORMAT. A gzip file is MEMBERS back to back. A member is a header (1F 8B, method 8, a flag byte, MTIME, XFL, OS;
@@ -38,6 +38,17 @@
  * zeros; and the index is read back as an encoder reads it, every place it gives (each member's, header's, unit's, raw
  * trailer's and content's, the tail's) the one decode wrote.
  *
+ * VERSION 2 (arc-7zdeflate, 12-28: "no fallbacks"). It lists, walks and decodes members as version 1 does, with every
+ * exact path of version 1 (the zlib family with zlib 1.0's engines and the end-of-content flush, open members, headers
+ * kept as the previous member's, trailers made from the content, the tail) and one more: a stream 7-Zip's Deflate made
+ * (7z -tgzip at -mx5, -mx7, -mx9 or -mx1), made again exactly from its content and four parameters (deflate.h's unit
+ * kind 5, d7zx.h). A stream neither makes is refused, and with it the file: version 2 keeps no tokens (vgu_decode_exact_7z).
+ * Its record, layout GZIP/2, is version 1's with the trailer "VGGZIPR2", every unit a family unit or a 7-Zip unit, and
+ * no checkpoints (each member's count is 0). Version 2 closes only GZIP/2 records, version 1 only GZIP/1 records.
+ * Seeking: a family stream is made again by zlib from the nearest of up to 16 states its cursor keeps; a 7-Zip stream
+ * from its start, or from the nearest of up to 16 copies of its encoder's state its cursor keeps (in memory, never in
+ * the record): there is no restart point inside a stream in the record.
+ *
  * Bounds: a header's FNAME or FCOMMENT at most 64 KiB, at most 2^26 members, a stream's decoded bytes
  * at most 1032 times its own plus 258 (deflate's most). Recognised: 1F 8B 08, a flag byte with bits 5-7 clear, in a file
  * of at least 12 bytes.
@@ -59,6 +70,7 @@
 #define TRAILER 40
 #define BUFN (1u << 20)
 static const unsigned char MAGIC[8] = { 'V', 'G', 'G', 'Z', 'I', 'P', 'R', '1' };
+static const unsigned char MAGIC2[8] = { 'V', 'G', 'G', 'Z', 'I', 'P', 'R', '2' };
 static const unsigned char FINAL_BLOCK[2] = { 0x03, 0x00 };
 
 enum { TR_MADE = 0, TR_RAW = 1, TR_NONE = 2 };
@@ -325,7 +337,7 @@ static int iv(const unsigned char *p, size_t n, size_t *i, uint64_t *v)
 static int addto(uint64_t *v, uint64_t d, uint64_t lim) { if (*v > lim || d > lim - *v) return -1; *v += d; return 0; }
 
 static void put_index(vbuf *b, const gx *m, uint64_t n, const vgd_checkpoint *cp, uint64_t tail_n, uint8_t tail_mode,
-                      uint64_t container_size, uint64_t content_size, uint64_t index_at)
+                      uint64_t container_size, uint64_t content_size, uint64_t index_at, int ver)
 {
     size_t start = b->n;
     vb_v(b, n);
@@ -345,17 +357,17 @@ static void put_index(vbuf *b, const gx *m, uint64_t n, const vgd_checkpoint *cp
     vb_v(b, tail_n);
     vb_v(b, tail_mode);
     unsigned char t[TRAILER];
-    memcpy(t, MAGIC, 8);
+    memcpy(t, ver >= 2 ? MAGIC2 : MAGIC, 8);
     wr64(t + 8, container_size); wr64(t + 16, content_size); wr64(t + 24, index_at); wr64(t + 32, b->n - start);
     vb_put(b, t, TRAILER);
 }
 
-static int read_trailer(const vg_reader *record, gindex *x, char *err, size_t errlen)
+static int read_trailer(const vg_reader *record, gindex *x, int ver, char *err, size_t errlen)
 {
     unsigned char t[TRAILER];
     memset(x, 0, sizeof *x);
-    if (record->size < TRAILER || rd(record, record->size - TRAILER, t, TRAILER) != VG_OK || memcmp(t, MAGIC, 8) != 0) {
-        seterr(err, errlen, "gzip: the record is not a GZIP 1 record"); return VG_ERR;
+    if (record->size < TRAILER || rd(record, record->size - TRAILER, t, TRAILER) != VG_OK || memcmp(t, ver >= 2 ? MAGIC2 : MAGIC, 8) != 0) {
+        seterr(err, errlen, "gzip: the record is not a GZIP %d record", ver); return VG_ERR;
     }
     x->container_size = rd64(t + 8); x->content_size = rd64(t + 16); x->index_at = rd64(t + 24); x->index_n = rd64(t + 32);
     if (x->index_at > record->size - TRAILER || x->index_n != record->size - TRAILER - x->index_at) {
@@ -367,9 +379,9 @@ static int read_trailer(const vg_reader *record, gindex *x, char *err, size_t er
 static void free_index(gindex *x) { free(x->m); free(x->cp); x->m = NULL; x->cp = NULL; }
 
 /* the index, every number checked against the others and the sizes before an encoder uses it */
-static int load_index(const vg_reader *record, uint64_t content_size, gindex *x, char *err, size_t errlen)
+static int load_index(const vg_reader *record, uint64_t content_size, gindex *x, int ver, char *err, size_t errlen)
 {
-    if (read_trailer(record, x, err, errlen) != VG_OK) return VG_ERR;
+    if (read_trailer(record, x, ver, err, errlen) != VG_OK) return VG_ERR;
     if (x->content_size != content_size) { seterr(err, errlen, "gzip: the content is not the size its record says"); return VG_ERR; }
     unsigned char *b = malloc(x->index_n ? (size_t)x->index_n : 1);
     if (!b || rd(record, x->index_at, b, (size_t)x->index_n) != VG_OK) { free(b); seterr(err, errlen, "gzip: the record's index does not read"); return VG_ERR; }
@@ -390,7 +402,7 @@ static int load_index(const vg_reader *record, uint64_t content_size, gindex *x,
         if (iv(b, n, &i, &hm) || iv(b, n, &i, &g->hdr_n) || iv(b, n, &i, &g->used) || iv(b, n, &i, &g->usize) || iv(b, n, &i, &tr) ||
             iv(b, n, &i, &op) || iv(b, n, &i, &g->unit_n) || iv(b, n, &i, &ncp)) { bad = 1; break; }
         if (hm > 1 || tr > TR_NONE || op > 1 || (hm == 0 && (k == 0 || g->hdr_n != last_hdr_n)) || g->hdr_n < 10 || g->hdr_n > GZ_HDR_MAX ||
-            g->used == 0 || (op && tr != TR_NONE) || ncp > n / 6 + 1 - cps) { bad = 1; break; }
+            g->used == 0 || (op && tr != TR_NONE) || ncp > n / 6 + 1 - cps || (ver >= 2 && ncp)) { bad = 1; break; }
         g->hdr_mode = (uint8_t)hm; g->trailer = (uint8_t)tr; g->open = (uint8_t)op;
         g->at = at;
         g->content_at = cat;
@@ -460,19 +472,25 @@ static void genc_free(genc *e)
     free(e);
 }
 
-static genc *genc_open(const vg_reader *content, const vg_reader *record, char *err, size_t errlen)
+static genc *genc_open(const vg_reader *content, const vg_reader *record, int ver, char *err, size_t errlen)
 {
     genc *e = calloc(1, sizeof *e);
     if (!e) { seterr(err, errlen, "gzip: out of memory"); return NULL; }
     e->content = content;
     e->record = record;
     e->cur_member = UINT64_MAX;
-    if (load_index(record, content->size, &e->x, err, errlen) != VG_OK) { genc_free(e); return NULL; }
+    if (load_index(record, content->size, &e->x, ver, err, errlen) != VG_OK) { genc_free(e); return NULL; }
     e->cur = vgu_cursor_new();
     e->buf = malloc(BUFN);
     if (!e->cur || !e->buf) { genc_free(e); seterr(err, errlen, "gzip: out of memory"); return NULL; }
     for (uint64_t i = 0; i < e->x.n; ++i) {
         char why[512];
+        unsigned char kind = 0;
+        if (ver >= 2 && (rd(record, e->x.m[i].unit_at, &kind, 1) != VG_OK || (kind != VGU_FAMILY && kind != VGU_7ZX))) {
+            seterr(err, errlen, "gzip: member %llu: a GZIP 2 record keeps only family and 7-Zip units (this one is of kind %u)", (unsigned long long)i, kind);
+            genc_free(e);
+            return NULL;
+        }
         if (vgu_check(e->cur, record, e->x.m[i].unit_at, e->x.m[i].unit_at + e->x.m[i].unit_n, why, sizeof why) != VG_OK) {
             seterr(err, errlen, "gzip: member %llu: %s", (unsigned long long)i, why);
             genc_free(e);
@@ -619,7 +637,7 @@ static int copy_out(const vg_reader *r, uint64_t at, uint64_t n, vg_writer *w, u
     return VG_OK;
 }
 
-static int gzip_decode(const vg_reader *c, vg_writer *content_out, vg_writer *record_out, char *err, size_t errlen)
+static int gzip_decode_v(const vg_reader *c, vg_writer *content_out, vg_writer *record_out, int ver, char *err, size_t errlen)
 {
     if (!gzip_recognise(c)) { seterr(err, errlen, "gzip: not a gzip file"); return VG_ERR; }
     gwalk w;
@@ -658,7 +676,7 @@ static int gzip_decode(const vg_reader *c, vg_writer *content_out, vg_writer *re
         vgu_decode_args a = { src, s_at, s_n, g->usize, NULL, 0, &content_w, &record_w, rc_.n, cp_push, &cps, zs, NULL, NULL };
         vgu_decode_result res;
         char why[512];
-        if (vgu_decode(&a, &res, why, sizeof why) != VG_OK) {
+        if ((ver >= 2 ? vgu_decode_exact_7z(&a, &res, why, sizeof why) : vgu_decode(&a, &res, why, sizeof why)) != VG_OK) {
             seterr(err, errlen, "gzip: the stream at byte %llu: %s", (unsigned long long)(g->at + g->hdr_n), why); goto done;
         }
         if (res.produced != g->usize || res.used != s_n || res.record_end != rc_.n) {
@@ -686,7 +704,8 @@ static int gzip_decode(const vg_reader *c, vg_writer *content_out, vg_writer *re
     uint64_t tail_rec = rc_.n;
     if (tail_mode && copy_out(c, w.tail_at, tail_n, &record_w, buf) != VG_OK) { seterr(err, errlen, "gzip: the record cannot be written"); goto done; }
     uint64_t index_at = rc_.n;
-    put_index(&ix, X, w.n, cps.p, tail_n, tail_mode, c->size, w.content_size, index_at);
+    if (ver >= 2 && cps.n) { seterr(err, errlen, "gzip: a GZIP 2 unit with checkpoints"); goto done; }
+    put_index(&ix, X, w.n, cps.p, tail_n, tail_mode, c->size, w.content_size, index_at, ver);
     if (ix.oom) { seterr(err, errlen, "gzip: out of memory"); goto done; }
     if (record_w.write(record_w.ctx, ix.p, ix.n) != VG_OK) { seterr(err, errlen, "gzip: the record cannot be written"); goto done; }
     if (cc.n != w.content_size) { seterr(err, errlen, "gzip: decode wrote other sizes than its index says"); goto done; }
@@ -694,9 +713,9 @@ static int gzip_decode(const vg_reader *c, vg_writer *content_out, vg_writer *re
     {
         memspan ms = { ix.p, index_at, ix.n };
         vg_reader back_r = { &ms, index_at + ix.n, memspan_read };
-        if (load_index(&back_r, w.content_size, &back, err, errlen) != VG_OK) goto done;
+        if (load_index(&back_r, w.content_size, &back, ver, err, errlen) != VG_OK) goto done;
         vbuf again = { 0 };
-        put_index(&again, back.m, back.n, back.cp, back.tail_n, back.tail_mode, back.container_size, back.content_size, back.index_at);
+        put_index(&again, back.m, back.n, back.cp, back.tail_n, back.tail_mode, back.container_size, back.content_size, back.index_at, ver);
         int same = !again.oom && again.n == ix.n && memcmp(again.p, ix.p, ix.n) == 0 && back.ncp == cps.n;
         for (uint64_t i = 0; same && i < w.n; ++i)
             same = back.m[i].at == X[i].at && back.m[i].unit_at == X[i].unit_at && back.m[i].content_at == X[i].content_at &&
@@ -720,17 +739,38 @@ done:
     return rc;
 }
 
-static uint64_t gzip_encoded_size(const vg_reader *content, const vg_reader *record, char *err, size_t errlen)
+static int gzip_decode(const vg_reader *c, vg_writer *content_out, vg_writer *record_out, char *err, size_t errlen)
+{
+    return gzip_decode_v(c, content_out, record_out, 1, err, errlen);
+}
+static int gzip2_decode(const vg_reader *c, vg_writer *content_out, vg_writer *record_out, char *err, size_t errlen)
+{
+    return gzip_decode_v(c, content_out, record_out, 2, err, errlen);
+}
+
+static uint64_t encoded_size_v(const vg_reader *content, const vg_reader *record, int ver, char *err, size_t errlen)
 {
     gindex x;
-    if (read_trailer(record, &x, err, errlen) != VG_OK) return UINT64_MAX;
+    if (read_trailer(record, &x, ver, err, errlen) != VG_OK) return UINT64_MAX;
     if (x.content_size != content->size) { seterr(err, errlen, "gzip: the content is not the size its record says"); return UINT64_MAX; }
     return x.container_size;
+}
+static uint64_t gzip_encoded_size(const vg_reader *content, const vg_reader *record, char *err, size_t errlen)
+{
+    return encoded_size_v(content, record, 1, err, errlen);
+}
+static uint64_t gzip2_encoded_size(const vg_reader *content, const vg_reader *record, char *err, size_t errlen)
+{
+    return encoded_size_v(content, record, 2, err, errlen);
 }
 
 static void *gzip_encoder_open(const vg_reader *content, const vg_reader *record, char *err, size_t errlen)
 {
-    return genc_open(content, record, err, errlen);
+    return genc_open(content, record, 1, err, errlen);
+}
+static void *gzip2_encoder_open(const vg_reader *content, const vg_reader *record, char *err, size_t errlen)
+{
+    return genc_open(content, record, 2, err, errlen);
 }
 
 static int gzip_encode(void *h, uint64_t at, void *buf, size_t n, char *err, size_t errlen)
@@ -752,15 +792,15 @@ const vg_plugin vg_plugin_gzip = {
     .record_kept = gzip_record_kept
 };
 
-/* ---- record_kept (vgplugin.h): each member's unit by vgu_record_kept (a family unit 0; a token, model or 7-Zip unit
- * kept); headers, raw trailers, the tail and the index are layout ---- */
-static uint64_t gzip_record_kept(const vg_reader *record)
+/* ---- record_kept (vgplugin.h): each member's unit by vgu_record_kept (a family unit and, in version 2, a 7-Zip unit 0;
+ * a token, model or 7-Zip emulation unit kept); headers, raw trailers, the tail and the index are layout ---- */
+static uint64_t gzip_kept(const vg_reader *record, int ver)
 {
     char err[160];
     unsigned char t[TRAILER];
     gindex x;
     if (record->size < TRAILER || rd(record, record->size - TRAILER, t, TRAILER) != VG_OK) return UINT64_MAX;
-    if (load_index(record, rd64(t + 16), &x, err, sizeof err) != VG_OK) { free_index(&x); return UINT64_MAX; }
+    if (load_index(record, rd64(t + 16), &x, ver, err, sizeof err) != VG_OK) { free_index(&x); return UINT64_MAX; }
     uint64_t kept = 0;
     for (uint64_t k = 0; k < x.n && kept != UINT64_MAX; ++k) {
         uint64_t u = vgu_record_kept(record, x.m[k].unit_at, x.m[k].unit_n);
@@ -769,3 +809,17 @@ static uint64_t gzip_record_kept(const vg_reader *record)
     free_index(&x);
     return kept;
 }
+static uint64_t gzip_record_kept(const vg_reader *record) { return gzip_kept(record, 1); }
+
+/* arc-7zdeflate */
+static uint64_t gzip2_record_kept(const vg_reader *record) { return gzip_kept(record, 2); }
+
+const vg_plugin vg_plugin_gzip2 = {
+    VG_PLUGIN_ABI, "GZIP", 2,
+    "gzip file (RFC 1952), one member or several, finished or left open by a flush: their decoded bytes as one file; "
+    "deflate made again exactly by zlib (the zlib family) or by 7-Zip's Deflate (-mx5, -mx7, -mx9, -mx1), else refused",
+    gzip_recognise, gzip_list, gzip2_decode, gzip2_encoded_size, gzip2_encoder_open, gzip_encode, gzip_encoder_close,
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = gzip2_record_kept
+};
+/* (end arc-7zdeflate) */

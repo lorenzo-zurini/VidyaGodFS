@@ -6,6 +6,11 @@
  * Version 5 (no fallbacks): damaged members listed as "<path>.deflate" with their bytes as shipped in the content, every
  * other stream the zlib family's or the archive refused, unknown keys refused (case_damaged5, case_exact5; ZIP_ONLY_V5=1
  * runs those alone).
+ * ZIP 6 (arc-7zdeflate): version 5's cases run again with version 6 (damaged members, every exact path of versions 1
+ * to 5), then its own: zips 7-Zip 26.06 makes itself (7z a -tzip at -mx1, -mx5, -mx7, -mx9) and crafted ones with
+ * 7-Zip's streams beside zlib's and stored members are made bit for bit with 7-Zip units of a few bytes; version 5
+ * refuses them; a stream neither encoder makes and an unknown key refuse the archive (case_7zip6; ZIP_ONLY_V6=1 runs
+ * version 6's cases alone).
  * Extra arguments are real zips to round-trip too (read only), with both versions' record sizes reported.
  *
  * Needs `zip`, `7z` and python3 on PATH. Run it under ASan (VGFS_SANITIZE=ON) for the fuzz loops to mean something.
@@ -13,6 +18,7 @@
 #define _GNU_SOURCE
 #include "ptest.h"
 #include "zcrypt.h"
+#include "d7zx.h"
 #include "zfamily.h"
 
 #include <zlib.h>
@@ -131,7 +137,7 @@ static int enc_range(void *e, uint64_t at, unsigned char *out, size_t n)
 /* What a record's index says about its streams (either version's layout), read here only to report and to aim reads. */
 static uint64_t rd64t(const unsigned char *p) { uint64_t v = 0; for (int i = 7; i >= 0; --i) v = v << 8 | p[i]; return v; }
 typedef struct sinfo { uint64_t data_at, csize, rec_at, rec_n, cp_first, ncp, hdr; int kind, cipher; } sinfo;
-typedef struct rinfo { sinfo *s; uint64_t ns, ncp, deflated, family, family_csize, family_rec, encrypted, raw; uint64_t *obit; uint8_t *mode;
+typedef struct rinfo { sinfo *s; uint64_t ns, ncp, deflated, family, family_csize, family_rec, encrypted, raw, x7; uint64_t *obit; uint8_t *mode;
                        uint64_t nd, nd_bytes, nd_at; size_t nd_gap_at, nd_gap_len; } rinfo;   /* (ZIP 5) the damaged ranges */
 static uint64_t cp_modes[3];
 
@@ -167,7 +173,7 @@ static int read_rinfo(const ptest_buf *record, rinfo *ri)
         ri->ns = ns; ri->ncp = ncp;
         return 1;
     }
-    int v5 = record->n >= 40 && memcmp(record->p + record->n - 40, "VGZIPRC5", 8) == 0;
+    int v5 = record->n >= 40 && (memcmp(record->p + record->n - 40, "VGZIPRC5", 8) == 0 || memcmp(record->p + record->n - 40, "VGZIPRC6", 8) == 0);
     int v4 = v5 || (record->n >= 40 && memcmp(record->p + record->n - 40, "VGZIPRC4", 8) == 0);
     if (record->n >= 40 && (memcmp(record->p + record->n - 40, "VGZIPRC2", 8) == 0 || memcmp(record->p + record->n - 40, "VGZIPRC3", 8) == 0 || v4)) {
         const unsigned char *t = record->p + record->n - 40;
@@ -209,6 +215,7 @@ static int read_rinfo(const ptest_buf *record, rinfo *ri)
             }
             ri->deflated += S->csize;
             if (S->kind == 2) { ri->family++; ri->family_csize += S->csize; ri->family_rec += S->rec_n; }
+            if (S->kind == 5) ri->x7++;
             data_end = S->data_at + S->csize; rec_at += S->rec_n;
         }
         ri->ns = ns;
@@ -1563,9 +1570,11 @@ static void case_cry2_4(void)
  * folders and links, the zlib family's streams, Savage XR's ZipCrypto key, CryEngine 2's key), ZIP 5 lists the very same
  * members, makes the very same content and rebuilds the archive bit for bit. One path of ZIP 3 and 4 is NOT inherited:
  * a member of a method no version reads ("<path>.vgencrypted"), which ZIP 5 refuses (USER 2026-12-28) */
+static uint32_t zv5 = 5;   /* the no-fallback version version 5's cases run with (6: ZIP 6 runs them again) */
+
 static void inherit_check(const char *label, const unsigned char *a, size_t n)
 {
-    const vg_plugin *Z4 = vg_plugin_find("ZIP", 4), *Z5 = vg_plugin_find("ZIP", 5), *keep = P;
+    const vg_plugin *Z4 = vg_plugin_find("ZIP", 4), *Z5 = vg_plugin_find("ZIP", zv5), *keep = P;
     uint32_t keepv = V;
     char err[256] = "";
     ptest_buf c4, r4, c5, r5;
@@ -1578,9 +1587,9 @@ static void inherit_check(const char *label, const unsigned char *a, size_t n)
     if (exact4) rinfo_free(&ri);
     listing L4, L5;
     CHECK(do_list(a, n, &L4, err) == VG_OK);
-    P = Z5; V = 5;
+    P = Z5; V = zv5;
     int ok5 = round_trip(label, a, n, &c5, &r5, 100);
-    if (!ok5) fprintf(stderr, "  %s: ZIP 5 does not make it again\n", label);
+    if (!ok5) fprintf(stderr, "  %s: ZIP %u does not make it again\n", label, zv5);
     int lok = do_list(a, n, &L5, err) == VG_OK;
     if (!lok) fprintf(stderr, "  %s: ZIP 5 list: %s\n", label, err);
     CHECK(lok);
@@ -1595,7 +1604,7 @@ static void inherit_check(const char *label, const unsigned char *a, size_t n)
     CHECK(ok5 && ok4 && c4.n == c5.n && !memcmp(c4.p, c5.p, c4.n));
     if (ok5) {
         CHECK(read_rinfo(&r5, &ri) && ri.nd == 0 && ri.family == ri.ns);
-        fprintf(stderr, "  ZIP 5 as ZIP 4 %-12s %8zu bytes, %zu members, %llu streams, record %zu (ZIP 4: %zu)\n", label, n, L5.n,
+        fprintf(stderr, "  ZIP %u as ZIP 4 %-12s %8zu bytes, %zu members, %llu streams, record %zu (ZIP 4: %zu)\n", zv5, label, n, L5.n,
                 (unsigned long long)ri.ns, r5.n, r4.n);
         rinfo_free(&ri);
     }
@@ -1686,11 +1695,11 @@ static void case_inherited5(void)
  * shipped, in the content; the record names them and holds none of their bytes; ZIP 4 kept them in its record */
 static void case_damaged5(void)
 {
-    const vg_plugin *Z4 = vg_plugin_find("ZIP", 4), *Z5 = vg_plugin_find("ZIP", 5), *keep = P;
-    CHECK(Z5 != NULL && Z5->version == 5);
+    const vg_plugin *Z4 = vg_plugin_find("ZIP", 4), *Z5 = vg_plugin_find("ZIP", zv5), *keep = P;
+    CHECK(Z5 != NULL && Z5->version == zv5);
     if (!Z4 || !Z5) return;
     uint32_t keepv = V;
-    V = 5;
+    V = zv5;
     unsigned char *t = malloc(90000), junk[300];
     for (int i = 0; i < 90000; ++i) t[i] = (unsigned char)"terraintexture tile "[i % 20] ^ (unsigned char)(i / 977);
     for (int i = 0; i < 300; ++i) junk[i] = (unsigned char)(i * 151 + 7);
@@ -1717,13 +1726,6 @@ static void case_damaged5(void)
     char err[256] = "";
     P = Z5;
     if (round_trip("zip5 damaged", z.p, z.n, &co, &re, 200)) {
-        {   /* record_kept: a ZIP/5 record keeps nothing (the damaged bytes are content); another layout does not read */
-            ptest_mem rm, bm; vg_reader rr = ptest_reader(&rm, re.p, re.n);
-            CHECK(Z5->record_kept && Z5->record_kept(&rr) == 0);
-            static const unsigned char junk[64] = { 1, 2, 3 };
-            vg_reader br = ptest_reader(&bm, junk, sizeof junk);
-            CHECK(Z5->record_kept(&br) == UINT64_MAX);
-        }
         listing L;
         CHECK(do_list(z.p, z.n, &L, err) == VG_OK && L.order_ok && L.parents_ok);
         CHECK(L.n == 9);   /* the 8 members and the folder "tiles" */
@@ -1748,8 +1750,8 @@ static void case_damaged5(void)
         CHECK(read_rinfo(&re, &ri) && ri.ns == 2 && ri.family == 2 && ri.raw == 0 && ri.nd == 5 &&
               ri.nd_bytes == 2 * b.n + b2.n + 300 + d.n);
         CHECK(re.n < 400);   /* two family units, the index and the trailer */
-        fprintf(stderr, "  ZIP 5 damaged: %zu bytes, %llu streams (all the family's), %llu damaged members kept as shipped (%llu bytes), record %zu\n",
-                z.n, (unsigned long long)ri.ns, (unsigned long long)ri.nd, (unsigned long long)ri.nd_bytes, re.n);
+        fprintf(stderr, "  ZIP %u damaged: %zu bytes, %llu streams (all the family's), %llu damaged members kept as shipped (%llu bytes), record %zu\n",
+                zv5, z.n, (unsigned long long)ri.ns, (unsigned long long)ri.nd, (unsigned long long)ri.nd_bytes, re.n);
         /* a record that says a damaged range begins on a stream (its first gap 0: the first member's data, a.raw's) */
         if (ri.nd_gap_len) {
             ptest_buf bad = { 0 };
@@ -1771,7 +1773,7 @@ static void case_damaged5(void)
             ptest_mem cm, rm;
             vg_reader cr = ptest_reader(&cm, co.p, co.n), rr = ptest_reader(&rm, bad.p, bad.n);
             void *en = P->encoder_open(&cr, &rr, err, sizeof err);
-            CHECK(en == NULL && strstr(err, "not the zlib family's"));
+            CHECK(en == NULL && strstr(err, zv5 == 5 ? "not the zlib family's" : "not an exact encoder's"));
             if (en) P->encoder_close(en);
             free(bad.p);
         }
@@ -1788,7 +1790,7 @@ static void case_damaged5(void)
             ptest_mem cm, rm;
             vg_reader cr = ptest_reader(&cm, co4.p, co4.n), rr = ptest_reader(&rm, re4.p, re4.n);
             void *en = Z5->encoder_open(&cr, &rr, err, sizeof err);
-            CHECK(en == NULL && strstr(err, "not a ZIP 5 record") && Z5->encoded_size(&cr, &rr, err, sizeof err) == UINT64_MAX);
+            CHECK(en == NULL && strstr(err, zv5 == 5 ? "not a ZIP 5 record" : "not a ZIP 6 record") && Z5->encoded_size(&cr, &rr, err, sizeof err) == UINT64_MAX);
             if (en) Z5->encoder_close(en);
             cr = ptest_reader(&cm, co.p, co.n); rr = ptest_reader(&rm, re.p, re.n);
             en = Z4->encoder_open(&cr, &rr, err, sizeof err);
@@ -1811,7 +1813,7 @@ static void case_damaged5(void)
  * bytes). ZIP 4 refused such archives */
 static void case_empty5(void)
 {
-    const vg_plugin *Z4 = vg_plugin_find("ZIP", 4), *Z5 = vg_plugin_find("ZIP", 5), *keep = P;
+    const vg_plugin *Z4 = vg_plugin_find("ZIP", 4), *Z5 = vg_plugin_find("ZIP", zv5), *keep = P;
     uint32_t keepv = V;
     unsigned char *t = malloc(30000);
     for (int i = 0; i < 30000; ++i) t[i] = (unsigned char)"gamedata empty.txt "[i % 19] ^ (unsigned char)(i / 991);
@@ -1969,6 +1971,163 @@ static void case_exact5(void)
     V = keepv;
 }
 
+/* ---- ZIP 6: 7-Zip's Deflate, exact -------------------------------------------------------------------------------- */
+
+/* the raw deflate stream d7zx makes of d[0, n) with p */
+typedef struct mpull { const unsigned char *p; size_t n, at; } mpull;
+static int mpull_fn(void *ctx, uint8_t *buf, size_t n)
+{
+    mpull *m = ctx;
+    if (n > m->n - m->at) return -1;
+    memcpy(buf, m->p + m->at, n);
+    m->at += n;
+    return 0;
+}
+static ptest_buf deflated_7z(const unsigned char *d, size_t n, const d7zx_params *p)
+{
+    ptest_buf b = { 0 };
+    mpull m = { d, n, 0 };
+    d7zx *e = d7zx_new(p, n, mpull_fn, &m);
+    for (;;) {
+        const uint8_t *q;
+        size_t k;
+        if (!e || d7zx_more(e, &q, &k) <= 0) break;
+        ptest_buf_write(&b, q, k);
+    }
+    d7zx_free(e);
+    return b;
+}
+
+/* ZIP 6: zips 7-Zip makes itself, at four levels, made bit for bit with 7-Zip units; crafted archives with 7-Zip's
+ * streams (as test_d7zx.c checks them against 7-Zip's binaries) beside zlib's and stored members, a damaged member and a
+ * ZipCrypto one; version 5 refuses what holds 7-Zip's streams; a stream neither encoder makes and an unknown key refuse
+ * the archive; each version reads only its own layout */
+static void case_7zip6(void)
+{
+    const vg_plugin *Z5 = vg_plugin_find("ZIP", 5), *Z6 = vg_plugin_find("ZIP", 6), *keep = P;
+    CHECK(Z6 != NULL && Z6->version == 6);
+    if (!Z5 || !Z6) return;
+    uint32_t keepv = V;
+    char err[256] = "";
+    static const char *const lv[] = { "5", "9", "1", "7" };
+    for (int k = 0; k < 4; ++k) {
+        char zpath[2048];
+        snprintf(zpath, sizeof zpath, "%s/z6_7z%s.zip", dir, lv[k]);
+        unlink(zpath);
+        if (sh("cd '%s/src' && 7z a -tzip -mx%s '%s' text.txt mixed.bin random.bin sub >/dev/null", dir, lv[k], zpath)) { CHECK(0); continue; }
+        ptest_buf a = readall(zpath), co, re;
+        P = Z6; V = 6;
+        char label[32];
+        snprintf(label, sizeof label, "zip6 7z -mx%s", lv[k]);
+        if (round_trip(label, a.p, a.n, &co, &re, 60)) {
+            rinfo ri;
+            CHECK(read_rinfo(&re, &ri) && ri.x7 >= 2 && ri.x7 + ri.family == ri.ns && ri.nd == 0);
+            CHECK(re.n < 120 + 40 * ri.ns);   /* parameters and sizes per stream: no tokens */
+            {
+                ptest_mem km;
+                vg_reader kr = ptest_reader(&km, re.p, re.n);
+                CHECK(Z6->record_kept && Z6->record_kept(&kr) == 0 && Z5->record_kept(&kr) == UINT64_MAX);
+            }
+            fprintf(stderr, "  %s: %zu bytes, %llu streams (%llu 7-Zip, %llu zlib family), record %zu\n", label, a.n, (unsigned long long)ri.ns,
+                    (unsigned long long)ri.x7, (unsigned long long)ri.family, re.n);
+            /* a unit relabelled as tokens is never closed */
+            for (uint64_t q = 0; q < ri.ns; ++q) {
+                if (ri.s[q].kind != 5) continue;
+                ptest_buf bad = { 0 };
+                ptest_buf_write(&bad, re.p, re.n);
+                bad.p[ri.s[q].rec_at] = 1;
+                ptest_mem cm, rm;
+                vg_reader cr = ptest_reader(&cm, co.p, co.n), rr = ptest_reader(&rm, bad.p, bad.n);
+                void *en = P->encoder_open(&cr, &rr, err, sizeof err);
+                CHECK(en == NULL && strstr(err, "not an exact encoder's"));
+                if (en) P->encoder_close(en);
+                free(bad.p);
+                break;
+            }
+            /* each version reads only its own layout */
+            ptest_mem cm, rm;
+            vg_reader cr = ptest_reader(&cm, co.p, co.n), rr = ptest_reader(&rm, re.p, re.n);
+            void *en = Z5->encoder_open(&cr, &rr, err, sizeof err);
+            CHECK(en == NULL && strstr(err, "not a ZIP 5 record"));
+            if (en) Z5->encoder_close(en);
+            rinfo_free(&ri);
+            free(co.p); free(re.p);
+        }
+        P = Z5; V = 5;
+        CHECK(expect_refusal("zip5 refuses 7-Zip", &a, "no setting of the zlib family", 0));
+        P = Z6; V = 6;
+        free(a.p);
+    }
+    /* crafted: 7-Zip's streams at -mx5, -mx9 and -mx1 and 7-Zip 9.20's -mx9, a zlib stream, a stored member, a damaged one */
+    {
+        unsigned char *t = malloc(200000);
+        for (int i = 0; i < 200000; ++i) t[i] = (unsigned char)"seven zip deflate for the paradox dlc "[i % 38] ^ (unsigned char)(i / 1231);
+        d7zx_params p5, p9, p1, q9 = { 1, 128, 10, 32 };
+        d7zx_level(5, &p5); d7zx_level(9, &p9); d7zx_level(1, &p1);
+        ptest_buf s5 = deflated_7z(t, 80000, &p5), s9 = deflated_7z(t + 80000, 50000, &p9), s1 = deflated_7z(t + 130000, 30000, &p1);
+        ptest_buf q = deflated_7z(t + 160000, 40000, &q9), z = deflated(t, 20000), bad = deflated(t + 20000, 9000);
+        zspec e[7] = { { "dlc/a.txt", 0, 8, 0, 0, 0, s5.p, s5.n, 80000, -1, 0, 0 },
+                       { "dlc/b.gfx", 0, 8, 0, 0, 0, s9.p, s9.n, 50000, -1, 0, 0 },
+                       { "dlc/c.dds", 0, 8, 0, 0, 0, s1.p, s1.n, 30000, -1, 0, 0 },
+                       { "hota.h3m", 0, 8, 0, 0, 0, q.p, q.n, 40000, -1, 0, 0 },
+                       { "zlib.txt", 0, 8, 0, 0, 0, z.p, z.n, 20000, -1, 0, 0 },
+                       { "stored.txt", 0, 0, 0, 0, 0, t + 7, 999, 999, -1, 0, 0 },
+                       { "short.raw", 0, 8, 0, 0, 0, bad.p, bad.n, 9000 + 5, -1, 0, 0 } };
+        uint32_t crcs[7] = { crc_of(t, 80000), crc_of(t + 80000, 50000), crc_of(t + 130000, 30000), crc_of(t + 160000, 40000),
+                             crc_of(t, 20000), crc_of(t + 7, 999), crc_of(t + 20000, 9000) };
+        mk_crc = crcs;
+        ptest_buf zz = mkzip(e, 7, 0, 0), co, re;
+        mk_crc = NULL;
+        if (round_trip("zip6 crafted", zz.p, zz.n, &co, &re, 120)) {
+            rinfo ri;
+            CHECK(read_rinfo(&re, &ri) && ri.ns == 5 && ri.x7 == 4 && ri.family == 1 && ri.nd == 1);
+            listing L;
+            CHECK(do_list(zz.p, zz.n, &L, err) == VG_OK);
+            const lmember *m = find_member(&L, "dlc/b.gfx");
+            CHECK(m && m->where == VG_IN_CONTENT && m->size == 50000 && !memcmp(co.p + m->at, t + 80000, 50000));
+            m = find_member(&L, "short.raw.deflate");
+            CHECK(m && m->where == VG_IN_CONTENT && m->size == bad.n);
+            CHECK(re.n < 400);
+            fprintf(stderr, "  zip6 crafted: %zu bytes, %llu streams (%llu 7-Zip), record %zu\n", zz.n, (unsigned long long)ri.ns,
+                    (unsigned long long)ri.x7, re.n);
+            free_listing(&L);
+            rinfo_free(&ri);
+            free(co.p); free(re.p);
+        }
+        fuzz_mem(zz.p, zz.n, "zip6_crafted.zip");
+        /* stored blocks of 777 bytes, which neither encoder makes: refused */
+        ptest_buf sb = { 0 };
+        for (size_t at = 0; at < 5000; at += 777) {
+            size_t k = 5000 - at < 777 ? 5000 - at : 777;
+            unsigned char h[5] = { (unsigned char)(at + k == 5000), (unsigned char)k, (unsigned char)(k >> 8), (unsigned char)~k, (unsigned char)(~k >> 8) };
+            ptest_buf_write(&sb, h, 5);
+            ptest_buf_write(&sb, t + at, k);
+        }
+        zspec e2[2] = { { "dlc/a.txt", 0, 8, 0, 0, 0, s5.p, s5.n, 80000, -1, 0, 0 }, { "odd.bin", 0, 8, 0, 0, 0, sb.p, sb.n, 5000, -1, 0, 0 } };
+        uint32_t crcs2[2] = { crc_of(t, 80000), crc_of(t, 5000) };
+        mk_crc = crcs2;
+        ptest_buf z2 = mkzip(e2, 2, 0, 0);
+        mk_crc = NULL;
+        CHECK(expect_refusal("zip6 neither encoder", &z2, "7-Zip's Deflate", 0));
+        free(z2.p); free(sb.p);
+        free(zz.p); free(s5.p); free(s9.p); free(s1.p); free(q.p); free(z.p); free(bad.p); free(t);
+    }
+    /* Info-ZIP's zip with another password: its key is not known (refused, as by version 5) */
+    {
+        char zpath[2048];
+        snprintf(zpath, sizeof zpath, "%s/src/z6_other.zip", dir);
+        unlink(zpath);
+        if (sh("cd '%s/src' && zip -q -P 'not%s' z6_other.zip text.txt", dir, SAVAGE_PW) == 0) {
+            ptest_buf a = readall(zpath);
+            CHECK(expect_refusal("zip6 unknown key", &a, "key this plugin does not know", 1));
+            free(a.p);
+            unlink(zpath);
+        } else CHECK(0);
+    }
+    P = keep;
+    V = keepv;
+}
+
 int main(int argc, char **argv)
 {
     const char *tmp = getenv("TMPDIR");
@@ -1977,7 +2136,8 @@ int main(int argc, char **argv)
     make_sources();
     fprintf(stderr, "zlib %s (the family was checked with %s)\n", zlibVersion(), VGZ_ZLIB_CHECKED);
     /* (ZIP_ONLY_V4: version 4's and 5's cases alone, for mutation runs; ZIP_ONLY_V5: version 5's alone) */
-    int only5 = getenv("ZIP_ONLY_V5") != NULL;
+    int only6 = getenv("ZIP_ONLY_V6") != NULL;
+    int only5 = getenv("ZIP_ONLY_V5") != NULL || only6;
     for (V = 1; V <= 2 && !getenv("ZIP_ONLY_FAMILY") && !getenv("ZIP_ONLY_V4") && !only5; ++V) {
         P = vg_plugin_find("ZIP", V);
         CHECK(P != NULL && P->version == V);
@@ -2019,14 +2179,27 @@ int main(int argc, char **argv)
         fprintf(stderr, "ZIP 4: CryEngine 2's method 6 (Crysis Warhead)\n");
         case_cry2_4();
     }
-    fprintf(stderr, "ZIP 5: damaged members kept as shipped\n");
+    if (!only6) {
+        fprintf(stderr, "ZIP 5: damaged members kept as shipped\n");
+        case_damaged5();
+        fprintf(stderr, "ZIP 5: exact encoders only\n");
+        case_exact5();
+        fprintf(stderr, "ZIP 5: empty members with no compressed bytes\n");
+        case_empty5();
+        fprintf(stderr, "ZIP 5: every exact path of versions 1 to 4\n");
+        case_inherited5();
+    }
+    /* ZIP 6: version 5's cases again, then its own */
+    zv5 = 6;
+    fprintf(stderr, "ZIP 6: damaged members kept as shipped\n");
     case_damaged5();
-    fprintf(stderr, "ZIP 5: exact encoders only\n");
-    case_exact5();
-    fprintf(stderr, "ZIP 5: empty members with no compressed bytes\n");
+    fprintf(stderr, "ZIP 6: empty members with no compressed bytes\n");
     case_empty5();
-    fprintf(stderr, "ZIP 5: every exact path of versions 1 to 4\n");
+    fprintf(stderr, "ZIP 6: every exact path of versions 1 to 5\n");
     case_inherited5();
+    zv5 = 5;
+    fprintf(stderr, "ZIP 6: 7-Zip's Deflate\n");
+    case_7zip6();
     V = 2;
     P = vg_plugin_find("ZIP", 2);
     if (!getenv("ZIP_NO_BIG") && !getenv("ZIP_ONLY_V4") && !only5) family_big();
