@@ -2112,6 +2112,10 @@ static uint64_t zip2_kept(const vg_reader *record, int want)
 }
 static uint64_t zip2_record_kept(const vg_reader *record) { return zip2_kept(record, 0); }
 static uint64_t zip4_record_kept(const vg_reader *record) { return zip2_kept(record, 4); }
+/* (ZIP 5: family units only, 0; its damaged members' bytes are the content's, not the record's. ZIP 6: family and 7-Zip
+ * units, both exact: 0. A record holding another kind does not open, and counts as vgu_record_kept says.) */
+static uint64_t zip5_record_kept(const vg_reader *record) { return zip2_kept(record, 5); }
+static uint64_t zip6_record_kept(const vg_reader *record) { return zip2_kept(record, 6); }
 
 const vg_plugin vg_plugin_zip5 = {
     VG_PLUGIN_ABI, "ZIP", 5,
@@ -2119,7 +2123,8 @@ const vg_plugin vg_plugin_zip5 = {
     "Crysis's terraintexture.pak) is listed as \"<name>.deflate\", its bytes as shipped in the content; every other stream "
     "made again by the zlib family or the archive refused, as is a member encrypted with a key it does not know",
     zip_recognise, zip5_list, zip5_decode, zip5_encoded_size, zip5_encoder_open, zip2_encode, zip2_encoder_close,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = zip5_record_kept
 };
 
 /* arc-7zdeflate */
@@ -2129,6 +2134,7 @@ const vg_plugin vg_plugin_zip6 = {
     "deflate stream made again exactly by the zlib family or by 7-Zip's Deflate (today's levels and 7-Zip 9.20's), or the "
     "archive refused",
     zip_recognise, zip6_list, zip6_decode, zip6_encoded_size, zip6_encoder_open, zip2_encode, zip2_encoder_close,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = zip6_record_kept
 };
 /* (end arc-7zdeflate) */

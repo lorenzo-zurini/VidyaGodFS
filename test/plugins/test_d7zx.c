@@ -246,6 +246,11 @@ static void case_unit(void)
             CHECK(u.content.n == cn && memcmp(u.content.p, inputs[in], cn) == 0);
             CHECK(u.record.n > 0 && u.record.p[0] == VGU_7ZX && u.record.n <= 1 + 7 * 3 + 3 && u.res.record_end == u.record.n);
             CHECK(memcmp(u.record.p + u.record.n - 3, "abc", 3) == 0);
+            {
+                ptest_mem km;
+                vg_reader kr = ptest_reader(&km, u.record.p, u.record.n);
+                CHECK(vgu_record_kept(&kr, 0, u.record.n) == 0);   /* (an exact unit: no kept bytes) */
+            }
             CHECK(rebuild_unit(&u, st, n + 3));
             free(u.content.p); free(u.record.p); free(st); free(s);
         }

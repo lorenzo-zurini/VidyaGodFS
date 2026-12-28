@@ -410,12 +410,25 @@ static void case_7zip2(void)
     rstat st;
     CHECK(record_stats(&r, &st) == 0 && st.members == 6 && st.x7 == 4 && st.family == 2 && st.tokens == 0 && st.open == 1);
     CHECK(r.n < 400);   /* parameters and sizes: no tokens */
+    {
+        ptest_mem km;
+        vg_reader kr = ptest_reader(&km, r.p, r.n);
+        CHECK(P->record_kept && P->record_kept(&kr) == 0);   /* (record_kept: layout and parameters only) */
+    }
     fprintf(stderr, "  7-Zip members: record %zu bytes for %zu\n", r.n, b.n);
     /* version 1 keeps 7-Zip's streams as emulation units or tokens: a record many times larger */
     ptest_buf c1, r1;
     CHECK(ps_round_trip(P1, "7-Zip members, version 1", b.p, b.n, &c1, &r1, 10));
     rstat st1;
     CHECK(record_stats(&r1, &st1) == 0 && st1.x7 == 0 && st1.tokens >= 3);   /* (version 1: emulation, model or token units) */
+    {
+        ptest_mem km;
+        vg_reader kr = ptest_reader(&km, r1.p, r1.n);
+        uint64_t k1 = P1->record_kept ? P1->record_kept(&kr) : UINT64_MAX;
+        CHECK(k1 > 0 && k1 != UINT64_MAX);   /* version 1's units are kept bytes */
+        kr = ptest_reader(&km, r1.p, r1.n);
+        CHECK(P->record_kept(&kr) == UINT64_MAX);   /* version 2 does not read version 1's record */
+    }
     fprintf(stderr, "  version 1 kept them in a record of %zu bytes (%llu units not exact)\n", r1.n, (unsigned long long)st1.tokens);
     /* each version refuses the other's record */
     ptest_mem cm, rm;

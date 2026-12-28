@@ -1952,6 +1952,11 @@ static void case_7zip6(void)
             rinfo ri;
             CHECK(read_rinfo(&re, &ri) && ri.x7 >= 2 && ri.x7 + ri.family == ri.ns && ri.nd == 0);
             CHECK(re.n < 120 + 40 * ri.ns);   /* parameters and sizes per stream: no tokens */
+            {
+                ptest_mem km;
+                vg_reader kr = ptest_reader(&km, re.p, re.n);
+                CHECK(Z6->record_kept && Z6->record_kept(&kr) == 0 && Z5->record_kept(&kr) == UINT64_MAX);
+            }
             fprintf(stderr, "  %s: %zu bytes, %llu streams (%llu 7-Zip, %llu zlib family), record %zu\n", label, a.n, (unsigned long long)ri.ns,
                     (unsigned long long)ri.x7, (unsigned long long)ri.family, re.n);
             /* a unit relabelled as tokens is never closed */
