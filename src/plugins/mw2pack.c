@@ -656,5 +656,9 @@ const vg_plugin vg_plugin_mw2pack3 = {
 /* ---- record_kept (vgplugin.h): kind SR_CODED keeps a stream's ops, SR_CODED + 1 the predictor's corrections (and the
  * last flag byte's unused bits): both kept; SR_STORED (layout 3) is layout ---- */
 static uint64_t mw2pack_record_kept(const vg_reader *record) { return sr_record_kept(&SP_MW, record, 0, NULL); }
-static uint64_t mw2pack2_record_kept(const vg_reader *record) { return sr_record_kept(&SP_MW2, record, 0, NULL); }
+static uint64_t mw2pack2_record_kept(const vg_reader *record)   /* version 2 reads layout 1's records too */
+{
+    const uint64_t k = sr_record_kept(&SP_MW2, record, 0, NULL);
+    return k != UINT64_MAX ? k : sr_record_kept(&SP_MW, record, 0, NULL);
+}
 static uint64_t mw2pack3_record_kept(const vg_reader *record) { return sr_record_kept(&SP_MW3, record, 0, NULL); }
