@@ -50,7 +50,7 @@ constexpr uint64_t kOpenKeep = 2048, kTableKeep = 128ull << 20;
 // safety bound against a hostile delta, to raise if a real package nears it. (4 million until 26 December: Frostpunk's
 // textures-s3.dat, changed in 35 versions, passed it.)
 constexpr uint64_t kMaxFlatParts = 1u << 24;
-constexpr uint64_t kMaxPath = 4096, kMaxEntries = 1u << 24, kMaxSources = 1u << 20, kMaxLeaves = 1u << 20, kMaxPieces = 1u << 24, kMaxText = 1ull << 30;   // (a record's text; 256 MiB until 25 December: Deus Ex Revision, 1.4 million members, is 290 MB. USER: raise it; a file's pieces 1 million until 26 December: Oblivion.esm is 1.17 million records)
+constexpr uint64_t kMaxPath = 4096, kMaxEntries = 1u << 24, kMaxSources = 1u << 20, kMaxLeaves = 1u << 20, kMaxPieces = 1u << 24, kMaxText = 4ull << 30;   // (a record's text; 1 GiB until 28 December: BioShock Infinite's first version of depot 8877, 2.8 million members, is over it. 256 MiB until 25 December: Deus Ex Revision, 1.4 million members, is 290 MB. USER: raise it; a file's pieces 1 million until 26 December: Oblivion.esm is 1.17 million records)
 
 // ---- the parts of a line
 struct Piece
