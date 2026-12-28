@@ -17,8 +17,9 @@
 #include <zstd.h>
 #include <zdict.h>
 #include <time.h>
+#include <zlib.h>
 
-static const vg_plugin *P, *PD;
+static const vg_plugin *P, *PD, *P2, *PD2;   /* versions 1 and 2 */
 
 /* ---- making frames ------------------------------------------------------------------------------------------------ */
 
@@ -116,7 +117,7 @@ static unsigned char *records(size_t n, uint64_t seed)
 
 /* ---- the record ---------------------------------------------------------------------------------------------------- */
 
-typedef struct rstat { uint64_t units, made, model, raw, v145, v137, v157, once; } rstat;
+typedef struct rstat { uint64_t units, made, model, raw, v145, v137, v157, once, v152, layout; } rstat;
 static int rv(const unsigned char *p, size_t n, size_t *i, uint64_t *v)
 {
     *v = 0;
@@ -126,7 +127,8 @@ static int rv(const unsigned char *p, size_t n, size_t *i, uint64_t *v)
 static int record_stats(const ptest_buf *r, rstat *st)
 {
     memset(st, 0, sizeof *st);
-    if (r->n < 40 || memcmp(r->p + r->n - 40, "VGZSREC1", 8) != 0) return -1;
+    if (r->n < 40 || (memcmp(r->p + r->n - 40, "VGZSREC1", 8) != 0 && memcmp(r->p + r->n - 40, "VGZSREC2", 8) != 0)) return -1;
+    st->layout = r->p[r->n - 33] == '2' ? 2 : 1;
     const unsigned char *t = r->p + r->n - 40;
     uint64_t ia = 0, in = 0;
     for (int k = 0; k < 8; ++k) { ia |= (uint64_t)t[24 + k] << (8 * k); in |= (uint64_t)t[32 + k] << (8 * k); }
@@ -143,7 +145,7 @@ static int record_stats(const ptest_buf *r, rstat *st)
         if (kind == 2) { ++st->model; if (rv(x, n, &i, &flags) || rv(x, n, &i, &v) || rv(x, n, &i, &v)) return -1; continue; }
         ++st->made;
         if (rv(x, n, &i, &ver) || rv(x, n, &i, &flags) || rv(x, n, &i, &lv)) return -1;
-        if (ver == 0) ++st->v145; else if (ver == 1) ++st->v137; else ++st->v157;
+        if (ver == 0) ++st->v145; else if (ver == 1) ++st->v137; else if (ver == 3) { ++st->v152; if (lv != 18) return -1; } else ++st->v157;
         if (flags & 1) ++st->once;
         for (uint64_t k = 0; k < (len + (1u << 20) - 1) >> 20; ++k) if (rv(x, n, &i, &v)) return -1;
     }
@@ -242,6 +244,71 @@ static void hostile_record(const vg_plugin *Q, const ptest_buf *c, const ptest_b
     free(o);
 }
 
+
+/* ---- version 2 against version 1 ------------------------------------------------------------------------------------ */
+
+/* a record's units as its index lists them: kind, libzstd, flags, level (zigzag) */
+typedef struct ulist { uint64_t n; unsigned kind[64], ver[64], flags[64], lv[64]; int layout; } ulist;
+static int units_of(const ptest_buf *r, ulist *u)
+{
+    memset(u, 0, sizeof *u);
+    if (r->n < 40 || (memcmp(r->p + r->n - 40, "VGZSREC1", 8) != 0 && memcmp(r->p + r->n - 40, "VGZSREC2", 8) != 0)) return -1;
+    u->layout = r->p[r->n - 33] == '2' ? 2 : 1;
+    const unsigned char *t = r->p + r->n - 40;
+    uint64_t ia = 0, in = 0, hd, v, nu;
+    for (int k = 0; k < 8; ++k) { ia |= (uint64_t)t[24 + k] << (8 * k); in |= (uint64_t)t[32 + k] << (8 * k); }
+    const unsigned char *x = r->p + ia;
+    size_t i = 0, n = (size_t)in;
+    if (rv(x, n, &i, &hd)) return -1;
+    if (hd) for (int k = 0; k < 3; ++k) if (rv(x, n, &i, &v)) return -1;
+    if (rv(x, n, &i, &nu) || nu > 64) return -1;
+    u->n = nu;
+    for (uint64_t k = 0; k < nu; ++k) {
+        uint64_t gap, len, usize, kind, ver = 0, flags = 0, lv = 0;
+        if (rv(x, n, &i, &gap) || rv(x, n, &i, &len) || rv(x, n, &i, &usize) || rv(x, n, &i, &kind)) return -1;
+        if (kind == 1) {
+            if (rv(x, n, &i, &ver) || rv(x, n, &i, &flags) || rv(x, n, &i, &lv)) return -1;
+            for (uint64_t s = 0; s < (len + (1u << 20) - 1) >> 20; ++s) if (rv(x, n, &i, &v)) return -1;
+        } else if (kind == 2) { if (rv(x, n, &i, &flags) || rv(x, n, &i, &v) || rv(x, n, &i, &v)) return -1; }
+        u->kind[k] = (unsigned)kind; u->ver[k] = (unsigned)ver; u->flags[k] = (unsigned)flags; u->lv[k] = (unsigned)lv;
+    }
+    return 0;
+}
+
+/* Version 2 (Q2) on a file version 1 (Q1) decodes: when version 1 makes every frame by an exact path, version 2 makes
+ * the file again exactly, unit for unit by the same path (encoder, mode, flags, level), its record of layout 2; when
+ * version 1 needs a model or a kept frame for any, version 2 refuses the file, naming a plugin gap. 1: accepted. */
+static int v2_same(const vg_plugin *Q1, const char *label, const unsigned char *a, size_t n, const unsigned char *dict, size_t nd)
+{
+    const vg_plugin *Q2 = Q1 == PD ? PD2 : P2;
+    ptest_buf c1, r1, c2, r2;
+    char err[256] = "";
+    int ok1 = z_decode(Q1, a, n, dict, nd, &c1, &r1, err) == VG_OK;
+    CHECK(ok1);
+    ulist u1, u2;
+    int made = ok1 && units_of(&r1, &u1) == 0 && u1.layout == 1, accepted = 0;
+    for (uint64_t k = 0; made && k < u1.n; ++k) if (u1.kind[k] != 1) made = 0;
+    if (made) {
+        char l2[200];
+        snprintf(l2, sizeof l2, "%s (version 2)", label);
+        accepted = z_round_trip(Q2, l2, a, n, dict, nd, &c2, &r2, 10);
+        CHECK(accepted && content_is(&c2, c1.p, c1.n));
+        int same = accepted && units_of(&r2, &u2) == 0 && u2.layout == 2 && u2.n == u1.n;
+        for (uint64_t k = 0; same && k < u1.n; ++k)
+            same = u2.kind[k] == 1 && u2.ver[k] == u1.ver[k] && u2.flags[k] == u1.flags[k] && u2.lv[k] == u1.lv[k];
+        CHECK(same);
+        if (!same) fprintf(stderr, "  %s: version 2 made it by other paths\n", label);
+        if (accepted) { free(c2.p); free(r2.p); }
+    } else {
+        int rc = z_decode(Q2, a, n, dict, nd, &c2, &r2, err);
+        CHECK(rc == VG_ERR && strstr(err, "plugin gap"));
+        if (rc != VG_ERR) fprintf(stderr, "  %s: version 2 did not refuse a file version 1 keeps a model or frame of\n", label);
+        free(c2.p); free(r2.p);
+    }
+    free(c1.p); free(r1.p);
+    return accepted;
+}
+
 /* ---- the cases ------------------------------------------------------------------------------------------------------ */
 
 static void case_made(void)
@@ -260,6 +327,7 @@ static void case_made(void)
         eng_frame(&b, T[k].ver, T[k].level, T[k].mode, T[k].ck, T[k].pledged, d, n, NULL, 0, 0);
         CHECK(ps_recognise(P, b.p, b.n) == 1);
         CHECK(z_round_trip(P, T[k].label, b.p, b.n, NULL, 0, &c, &r, 40));
+        CHECK(v2_same(P, T[k].label, b.p, b.n, NULL, 0) == 1);
         CHECK(content_is(&c, d, n));
         rstat st;
         CHECK(record_stats(&r, &st) == 0 && st.units == 1 && st.made == 1 && st.v145 == T[k].v145 && st.v137 == T[k].v137);
@@ -302,6 +370,7 @@ static void case_once_in_memory(void)
     eng_frame(&s, 145, 19, VGZS_LOAD, 0, 1, d, n, NULL, 0, 0);
     CHECK(s.n != b.n || memcmp(s.p, b.p, b.n) != 0);   /* (the streaming encoder makes other bytes there) */
     CHECK(z_round_trip(P, "one pass", b.p, b.n, NULL, 0, &c, &r, 30));
+    CHECK(v2_same(P, "one pass", b.p, b.n, NULL, 0) == 1);
     CHECK(content_is(&c, d, n));
     rstat st;
     CHECK(record_stats(&r, &st) == 0 && st.made == 1 && st.once == 1);
@@ -321,6 +390,7 @@ static void case_frames(void)
     sys_frame(&b, 19, d, 200000, NULL, 0); b_put(&want, d, 200000);       /* another libzstd */
     b_put(&b, "junk after the last frame", 25);
     CHECK(z_round_trip(P, "frames", b.p, b.n, NULL, 0, &c, &r, 80));
+    CHECK(v2_same(P, "frames", b.p, b.n, NULL, 0) == 0);   /* (version 1 keeps a model here) */
     CHECK(content_is(&c, want.p, want.n));
     rstat st;
     CHECK(record_stats(&r, &st) == 0 && st.units == 5 && st.made >= 3 && st.model >= 1 && st.made + st.model + st.raw == 5);
@@ -356,6 +426,7 @@ static void case_other_encoder(void)
         char label[64];
         snprintf(label, sizeof label, "system libzstd level %d, odd tables", levels[k]);
         CHECK(z_round_trip(P, label, b.p, b.n, NULL, 0, &c, &r, 30));
+        CHECK(v2_same(P, label, b.p, b.n, NULL, 0) == 0);   /* (version 1 keeps a model here) */
         CHECK(content_is(&c, d, n));
         rstat st;
         CHECK(record_stats(&r, &st) == 0 && st.units == 1 && st.model == 1);
@@ -400,6 +471,7 @@ static void case_other_encoder(void)
         free(o);
         ZSTD_freeCCtx(z);
         CHECK(z_round_trip(P, "system libzstd, checksum", b.p, b.n, NULL, 0, &c, &r, 20));
+        CHECK(v2_same(P, "system libzstd, checksum", b.p, b.n, NULL, 0) == 0);   /* (version 1 keeps a model here) */
         rstat st;
         CHECK(record_stats(&r, &st) == 0 && st.model == 1);
         free(c.p); free(r.p); free(b.p);
@@ -429,6 +501,7 @@ static void case_other_encoder(void)
         if (e) zs157_enc_close(e);
         free(o);
         CHECK(z_round_trip(P, "zstd 1.5.7 ZSTD_compress2, level 19", b.p, b.n, NULL, 0, &c, &r, 20));
+        CHECK(v2_same(P, "zstd 1.5.7 ZSTD_compress2, level 19", b.p, b.n, NULL, 0) == 1);
         rstat st;
         CHECK(record_stats(&r, &st) == 0 && st.made == 1 && st.v157 == 1 && r.n < 120);
         free(c.p); free(r.p); free(b.p); free(dm);
@@ -501,6 +574,7 @@ static void case_dict(void)
         else eng_frame(&b, 145, 19, VGZS_ATTACH, 0, 1, d, n, dict, nd, 1);
         CHECK(ps_recognise(PD, b.p, b.n) == 1);
         CHECK(z_round_trip(PD, T[k].label, b.p, b.n, dict, nd, &c, &r, 40));
+        CHECK(v2_same(PD, T[k].label, b.p, b.n, dict, nd) == 1);
         CHECK(content_is(&c, d, n));
         rstat st;
         CHECK(record_stats(&r, &st) == 0 && st.made == 1 && st.v145 == 1);
@@ -533,6 +607,7 @@ static void case_dict(void)
         eng_frame(&s2, 145, 19, VGZS_ATTACH, 0, 1, e, nb, dict, nd, 1);
         CHECK(s2.n != b.n || memcmp(s2.p, b.p, b.n) != 0);
         CHECK(z_round_trip(PD, "dict 1.4.5 loaded, large", b.p, b.n, dict, nd, &c, &r, 20));
+        CHECK(v2_same(PD, "dict 1.4.5 loaded, large", b.p, b.n, dict, nd) == 1);
         rstat st;
         CHECK(record_stats(&r, &st) == 0 && st.made == 1 && st.v145 == 1 && st.once == 1);
         free(c.p); free(r.p); free(b.p); free(s2.p); free(e);
@@ -544,6 +619,7 @@ static void case_dict(void)
         unsigned char *e = records(n, 5);
         eng_frame(&b, 145, 19, VGZS_ATTACH, 0, 1, e, n, raw, 4000, 1);
         CHECK(z_round_trip(PD, "raw dictionary", b.p, b.n, raw, 4000, &c, &r, 20));
+        CHECK(v2_same(PD, "raw dictionary", b.p, b.n, raw, 4000) == 1);
         CHECK(content_is(&c, e, n));
         rstat st;
         CHECK(record_stats(&r, &st) == 0 && st.made == 1);
@@ -554,6 +630,7 @@ static void case_dict(void)
         ptest_buf b = { 0 }, c, r;
         odd_frame(&b, 19, d, n, dict, nd);
         CHECK(z_round_trip(PD, "dict, system libzstd", b.p, b.n, dict, nd, &c, &r, 20));
+        CHECK(v2_same(PD, "dict, system libzstd", b.p, b.n, dict, nd) == 0);   /* (version 1 keeps a model here) */
         CHECK(content_is(&c, d, n));
         rstat st;
         CHECK(record_stats(&r, &st) == 0 && st.model == 1);
@@ -603,14 +680,15 @@ static double now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t);
 static uint64_t tot_n, tot_rec, tot_files, tot_exact, tot_units, tot_made, tot_model, tot_raw;
 static double tot_dt, tot_et;
 
+static int real_v2 = 0;   /* -2: version 2 (ZSTD 2, ZSTDDICT 2) */
 static void real_zstd(const char *path, const unsigned char *dict, size_t ndict, int quiet)
 {
     size_t n;
     unsigned char *a = ptest_slurp(path, &n);
     if (!a) { fprintf(stderr, "  %s: does not read\n", path); CHECK(0); return; }
     /* the plugin: ZSTDDICT when a frame names a dictionary (and one was given) */
-    const vg_plugin *Q = P;
-    if (ndict && n > 5 && (a[4] & 3)) Q = PD;
+    const vg_plugin *Q = real_v2 ? P2 : P;
+    if (ndict && n > 5 && (a[4] & 3)) Q = real_v2 ? PD2 : PD;
     ptest_buf c, r;
     char err[512] = "";
     double t0 = now();
@@ -640,12 +718,186 @@ static void real_zstd(const char *path, const unsigned char *dict, size_t ndict,
     free(o); free(c.p); free(r.p); free(a);
 }
 
+/* ---- ZSTD 2: zstd 1.5.2's level 9 (World of Goo 2's .image frames) --------------------------------------------- */
+
+/* an RGBA texture's rows, of sorts: transparent patches, pixels as one near them three rows up, gradients with a little
+ * noise (what lazy2 and the row match finder have choices over) */
+static unsigned char *texels(size_t n, uint64_t seed)
+{
+    unsigned char *d = malloc(n ? n : 1);
+    uint64_t s = seed;
+    for (size_t i = 0; i < n; ++i) {
+        s = s * 6364136223846793005ull + 1442695040888963407ull;
+        size_t x = (i / 4) % 512, y = i / 2048, c = i % 4;
+        unsigned v;
+        if (((y / 7) + (x / 64)) % 5 == 0) v = 0;
+        else if (y >= 3 && (s >> 58) < 40) v = d[i - 3 * 2048 + 4 * ((s >> 40) % 3)];
+        else v = (unsigned)(x * (c + 1) / 4 + y * (3 - c % 3) / 2 + ((s >> 62) & 1));
+        d[i] = (unsigned char)v;
+    }
+    return d;
+}
+
+/* zs152's level 9 in one call (ZSTD_compress2: attached, the size known) */
+static size_t goo_frame(ptest_buf *b, const unsigned char *d, size_t n)
+{
+    vgzs_cfg c = { 9, VGZS_ATTACH, 0, 0, 1, n };
+    size_t cap = ZSTD_compressBound(n) + 64;
+    unsigned char *o = malloc(cap);
+    size_t m = zs152_enc_once(&c, NULL, 0, d, n, o, cap);
+    if (m) b_put(b, o, m);
+    free(o);
+    return m;
+}
+
+static void case_goo(void)
+{
+    const vg_plugin *P2 = vg_plugin_find("ZSTD", 2);
+    CHECK(P2 != NULL && P2->decode && P2->encoder_open && P2->nsides == 0);
+    if (!P2) return;
+    /* known answers: the frames zstd 1.5.2's own libzstd makes of these at level 9 (ZSTD_compress2), its size and CRC-32:
+     * the hash chain (a window of 2^14), the row match finder (single segment), a window of 4 MiB over 5 MB (not single
+     * segment), and a content of two whole blocks. The system's libzstd 1.6.0 makes other bytes of the last three. */
+    static const struct { size_t n; uint64_t seed; size_t frame; uint32_t crc; unsigned fhd; } K[] = {
+        { 12000, 1, 8454, 0xbc656a60u, 0x60 },
+        { 100000, 2, 71735, 0x95398eccu, 0xa0 },
+        { 300000, 3, 215032, 0x00f4c99eu, 0xa0 },
+        { 5000000, 4, 3584763, 0x4fd09163u, 0x80 },
+        { 262144, 5, 187856, 0x3a6e3d54u, 0xa0 },   /* two blocks exactly: the last one is the end, never an empty one after */
+    };
+    ptest_buf all = { 0 }, want = { 0 };
+    for (size_t k = 0; k < sizeof K / sizeof K[0]; ++k) {
+        unsigned char *d = texels(K[k].n, K[k].seed);
+        ptest_buf b = { 0 };
+        size_t m = goo_frame(&b, d, K[k].n);
+        CHECK(m == K[k].frame && (uint32_t)crc32(0, b.p, (uInt)m) == K[k].crc && b.p[4] == K[k].fhd);
+        if (m != K[k].frame) fprintf(stderr, "  1.5.2 level 9 of %zu bytes: %zu bytes, CRC %08x\n", K[k].n, m, (unsigned)crc32(0, b.p, (uInt)m));
+        b_put(&all, b.p, b.n);
+        b_put(&want, d, K[k].n);
+        free(b.p);
+        free(d);
+    }
+    /* the five frames as one file: ZSTD 2 makes each again with 1.5.2's level 9 (streamed; the 5 MB one in memory) */
+    ptest_buf c, r;
+    CHECK(z_round_trip(P2, "1.5.2 level 9", all.p, all.n, NULL, 0, &c, &r, 30));
+    CHECK(content_is(&c, want.p, want.n));
+    rstat st;
+    CHECK(record_stats(&r, &st) == 0 && st.layout == 2 && st.units == 5 && st.made == 5 && st.v152 == 5 && st.once == 0);
+    CHECK(r.n < 160);   /* the index alone: five units, the 5 MB frame's four segment CRCs, the trailer */
+    if (r.n >= 160) fprintf(stderr, "  ZSTD 2's record: %zu bytes\n", r.n);
+    {
+        listing l;
+        char err[256];
+        CHECK(ps_list(P2, all.p, all.n, &l, err) == VG_OK && l.n == 1 && ps_member_is(&l, "data", c.p, want.p, want.n));
+        ps_free_listing(&l);
+    }
+    /* ZSTD 1 has no level 9: its record is of layout 1, and none of its units is 1.5.2's */
+    {
+        ptest_buf c1, r1;
+        char err[256] = "";
+        CHECK(z_decode(P, all.p, all.n, NULL, 0, &c1, &r1, err) == VG_OK);
+        rstat s1;
+        CHECK(record_stats(&r1, &s1) == 0 && s1.layout == 1 && s1.units == 5 && s1.v152 == 0 && r1.n > 20 * r.n);
+        fprintf(stderr, "  ZSTD 1's record %zu bytes, ZSTD 2's %zu, of %zu\n", r1.n, r.n, all.n);
+        /* ZSTD 2 refuses ZSTD 1's record (layout 1: models are not its ways) */
+        ptest_mem cm, rm, dm;
+        vg_reader rs[3];
+        void *e = z_open(P2, &c1, &r1, NULL, 0, &cm, &rm, &dm, rs, err);
+        CHECK(e == NULL && strstr(err, "not a ZSTD 2 record"));
+        if (e) P2->encoder_close(e);
+        /* and ZSTD 1 refuses ZSTD 2's (layout 2) */
+        e = z_open(P, &c, &r, NULL, 0, &cm, &rm, &dm, rs, err);
+        CHECK(e == NULL && strstr(err, "not a ZSTD 1 record"));
+        if (e) P->encoder_close(e);
+        CHECK(P->encoded_size(&rs[0], &rs[1], err, sizeof err) == UINT64_MAX && P2->encoded_size(&rs[0], &rs[1], err, sizeof err) == all.n);
+        free(c1.p); free(r1.p);
+    }
+    /* a made unit of 1.5.2 must say level 9 (here 19): refused at open */
+    {
+        ptest_buf x = { 0 };
+        b_put(&x, r.p, r.n);
+        size_t hits = 0;
+        /* each unit: dict 0, units 5, gap 0, its bytes, its decoded bytes, kind 1, libzstd 3, flags 8, level 18 */
+        for (size_t i = 0; i + 2 < x.n - 40; ++i) if (x.p[i] == 3 && x.p[i + 1] == 8 && x.p[i + 2] == 18) { x.p[i + 2] = 38; ++hits; }
+        CHECK(hits == 5);
+        ptest_mem cm, rm, dm;
+        vg_reader rs[3];
+        char err[256] = "";
+        void *e = z_open(P2, &c, &x, NULL, 0, &cm, &rm, &dm, rs, err);
+        CHECK(e == NULL && strstr(err, "not consistent"));
+        if (e) P2->encoder_close(e);
+        free(x.p);
+    }
+    hostile_record(P2, &c, &r, all.p, all.n, NULL, 0, 60);
+    /* NO FALLBACK (USER 12-28): a frame no exact path makes refuses the whole file, never a model or kept bytes. Another
+     * level of 1.5.2 (8), the system's libzstd at level 9 (1.6.0: its row match finder chooses otherwise), a level-9 frame
+     * without its content size; alone, and after a good frame (and 1.5.2's level 19, as version 1 has it) */
+    {
+        unsigned char *d = texels(100000, 2);
+        ptest_buf bad[4] = { { 0 }, { 0 }, { 0 }, { 0 } };
+        vgzs_cfg c8 = { 8, VGZS_ATTACH, 0, 0, 1, 100000 }, c19 = { 19, VGZS_ATTACH, 0, 0, 1, 100000 };
+        size_t cap = ZSTD_compressBound(100000) + 64;
+        unsigned char *o = malloc(cap);
+        size_t m = zs152_enc_once(&c8, NULL, 0, d, 100000, o, cap);
+        CHECK(m > 0); b_put(&bad[0], o, m);
+        m = zs152_enc_once(&c19, NULL, 0, d, 100000, o, cap);
+        CHECK(m > 0); b_put(&bad[1], o, m);
+        sys_frame(&bad[2], 9, d, 100000, NULL, 0);
+        vgzs_cfg cn = { 9, VGZS_ATTACH, 0, 0, 0, 100000 };   /* (ZSTD_c_contentSizeFlag 0: no content size in the header) */
+        m = zs152_enc_once(&cn, NULL, 0, d, 100000, o, cap);
+        CHECK(m > 0); b_put(&bad[3], o, m);
+        CHECK((bad[2].p[4] & 0xC0) != 0 && (bad[3].p[4] & 0xE0) == 0);
+        /* (the system's frame is not 1.5.2's, the other levels' are not level 9's) */
+        ptest_buf good = { 0 };
+        goo_frame(&good, d, 100000);
+        for (int k = 0; k < 3; ++k) CHECK(bad[k].n != good.n || memcmp(bad[k].p, good.p, good.n) != 0);
+        static const char *L[4] = { "1.5.2 level 8", "1.5.2 level 19", "system libzstd level 9", "no content size" };
+        for (int k = 0; k < 4; ++k) {
+            if (k == 1) {   /* 1.5.2's level 19: version 2 makes it only where an inherited level-19 path does (as version 1) */
+                v2_same(P, L[k], bad[k].p, bad[k].n, NULL, 0);
+                continue;
+            }
+            for (int after = 0; after < 2; ++after) {
+                ptest_buf f = { 0 }, c2, r2;
+                if (after) b_put(&f, good.p, good.n);
+                b_put(&f, bad[k].p, bad[k].n);
+                char err[256] = "";
+                int rc = z_decode(P2, f.p, f.n, NULL, 0, &c2, &r2, err);
+                CHECK(rc == VG_ERR && strstr(err, after ? "frame 1 is not made again" : "frame 0 is not made again") && strstr(err, "plugin gap"));
+                if (rc != VG_ERR) fprintf(stderr, "  %s%s: not refused (record %zu bytes)\n", L[k], after ? " after a good frame" : "", r2.n);
+                /* ZSTD 1 still takes it (a model or a level-19 unit) */
+                ptest_buf c1, r1;
+                CHECK(z_decode(P, f.p, f.n, NULL, 0, &c1, &r1, err) == VG_OK);
+                if (k == 2 && !after) {
+                    /* that record (a model unit) relabelled layout 2: version 2 refuses it at open (layout 2 holds made
+                     * units alone), never makes the frame from the model */
+                    ulist u1;
+                    CHECK(units_of(&r1, &u1) == 0 && u1.n == 1 && u1.kind[0] == 2);
+                    r1.p[r1.n - 33] = '2';
+                    ptest_mem cm, rm, dm;
+                    vg_reader rs[3];
+                    void *e2 = z_open(P2, &c1, &r1, NULL, 0, &cm, &rm, &dm, rs, err);
+                    CHECK(e2 == NULL && strstr(err, "not consistent"));
+                    if (e2) P2->encoder_close(e2);
+                }
+                free(c1.p); free(r1.p); free(c2.p); free(r2.p); free(f.p);
+            }
+        }
+        for (int k = 0; k < 4; ++k) free(bad[k].p);
+        free(good.p); free(o); free(d);
+    }
+    free(c.p); free(r.p); free(all.p); free(want.p);
+}
+
 int main(int argc, char **argv)
 {
     P = vg_plugin_find("ZSTD", 1);
     PD = vg_plugin_find("ZSTDDICT", 1);
-    CHECK(P != NULL && PD != NULL);
-    if (!P || !PD) return PTEST_DONE();
+    P2 = vg_plugin_find("ZSTD", 2);
+    PD2 = vg_plugin_find("ZSTDDICT", 2);
+    CHECK(P != NULL && PD != NULL && P2 != NULL && PD2 != NULL);
+    if (!P || !PD || !P2 || !PD2) return PTEST_DONE();
+    CHECK(PD2->nsides == 1 && PD2->decode_sides && PD2->encoder_open_sides && !PD2->decode && P2->nsides == 0 && P2->decode);
     CHECK(P->nsides == 0 && P->decode && P->encoder_open);
     CHECK(PD->nsides == 1 && PD->decode_sides && PD->encoder_open_sides && PD->list_sides && !PD->decode);
     if (argc > 1) {
@@ -654,6 +906,7 @@ int main(int argc, char **argv)
         int quiet = 0;
         for (int i = 1; i < argc; ++i) {
             if (strcmp(argv[i], "-q") == 0) { quiet = 1; continue; }
+            if (strcmp(argv[i], "-2") == 0) { real_v2 = 1; continue; }
             if (strcmp(argv[i], "-d") == 0 && i + 1 < argc) { free(dict); dict = ptest_slurp(argv[++i], &nd); continue; }
             real_zstd(argv[i], dict, nd, quiet);
         }
@@ -678,5 +931,7 @@ int main(int argc, char **argv)
     case_dict();
     fprintf(stderr, "refused\n");
     case_refused();
+    fprintf(stderr, "ZSTD 2: 1.5.2's level 9\n");
+    case_goo();
     return PTEST_DONE();
 }

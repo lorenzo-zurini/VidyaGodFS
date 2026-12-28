@@ -1,5 +1,23 @@
-/* zstd.c - the ZSTD format plugins, version 1 (vgplugin.h): zstd files (.zst, .zs: one frame or several, skippable frames
- * among them), their content the decoded bytes of all their frames as one file ("data").
+/* zstd.c - the ZSTD and ZSTDDICT format plugins, versions 1 and 2 (vgplugin.h): zstd files (.zst, .zs: one frame or
+ * several, skippable frames among them), their content the decoded bytes of all their frames as one file ("data").
+ *
+ * VERSION 2 (ZSTD 2 and ZSTDDICT 2, arc-goozstd, 12-28) MAKES EVERY FRAME AGAIN EXACTLY OR REFUSES THE FILE (USER 12-28:
+ * "we should remove the fallback so it doesnt happen again, and consider such a case a plugin gap"). Its record holds
+ * parameters and layout alone: per frame the exact path that made it (the encoder, its level, the mode, the frame's flags)
+ * and the CRCs that check it; the bytes that are not frames (skippable frames, what follows the last frame) as layout. No
+ * model, no kept frame bytes, no corrections: a frame no exact path makes bit for bit refuses the whole file (decode fails,
+ * naming the frame: a plugin gap, for a new version). Its exact paths are version 1's MADE ones (below: the level-19
+ * encoders adapted from 1.4.5, 1.3.7 and 1.5.7, STREAM or ONCE, with the frame's flags and the window rule; ZSTDDICT 2 with
+ * the dictionary attached or loaded), and one more, tried first: zstd 1.5.2's level 9 in one call (ZSTD_compress2), for
+ * frames that give their content size and need no dictionary: World of Goo 2's .image frames (behind a 36-byte head that
+ * ZSTWRAP keeps). That game links a libzstd that calls itself 1.5.3 (zstd's development branch between 1.5.2 and 1.5.4;
+ * level 9 makes the same bytes in both releases). The encoder is zstd152/zs152.c, with 1.5.2's lazy strategies and row
+ * match finder adapted into it. Such a frame no longer than its window (single segment) is made by the streaming encoder,
+ * its last piece fed with the end (the same bytes, in bounded memory); a longer one is made in memory (at most ONCE_MAX
+ * bytes of content), as ZSTD_compress2's one pass gives other bytes than the streaming calls once the window turns.
+ * RECORD, LAYOUT 2: layout 1's (below) with the trailer "VGZSREC2", every unit a made unit (kind 1), its libzstd 0 to 3
+ * (3: 1.5.2, at level 9 alone, never ONCE, the content size in the header, no dictionary; the others at level 19). Version 2
+ * closes layout 2 alone; ZSTD 1 and ZSTDDICT 1 write and close layout 1 alone, as they always did.
  *
  *   ZSTD      frames that need no dictionary. It reads no side inputs.
  *   ZSTDDICT  frames made with a dictionary. SIDE INPUT 1 (nsides = 1) is the dictionary: a zstd dictionary (magic
@@ -35,7 +53,7 @@
  *
  * RECORD: the layout, the raw units' bytes and the model units' bodies, in file order; then the INDEX, all varints: the
  * dictionary (ZSTDDICT: its ID, size and CRC-32; ZSTD: none), the number of units, per unit the layout bytes before it, its
- * bytes, its decoded bytes, its kind (0 raw, 1 made, 2 model) and with it (made) the libzstd (0: 1.4.5, 1: 1.3.7, 2: 1.5.7), its
+ * bytes, its decoded bytes, its kind (0 raw, 1 made, 2 model) and with it (made) the libzstd (0: 1.4.5, 1: 1.3.7, 2: 1.5.7; layout 2: 3, 1.5.2), its
  * flags (bit 0 ONCE, 1 checksum, 2 dictionary ID in the header, 3 content size in the header, 4 the dictionary used) and
  * level (zigzag) and its segment CRCs, or (model) its flags (bit 4), its body's size and the frame's CRC-32; then the layout bytes after the last unit; then a
  * 40-byte trailer: "VGZSREC1", the file's size, the content's size, where the index begins and how long it is.
@@ -71,6 +89,9 @@
 #define ZMAGIC 0xFD2FB528u
 
 static const unsigned char MAGIC[8] = { 'V', 'G', 'Z', 'S', 'R', 'E', 'C', '1' };
+static const unsigned char MAGIC2[8] = { 'V', 'G', 'Z', 'S', 'R', 'E', 'C', '2' };   /* layout 2 (ZSTD 2) */
+#define V152 3u                   /* a made unit's libzstd: zstd 1.5.2 at level 9 (layout 2 only) */
+#define V152_LEVEL 9
 
 static void seterr(char *err, size_t errlen, const char *fmt, ...)
 {
@@ -311,6 +332,7 @@ typedef struct ux {
 typedef struct zindex {
     uint64_t container_size, content_size, index_at, index_n, n, last_gap, last_gap_at, last_gap_rec;
     uint64_t has_dict, dict_id, dict_n, dict_crc;
+    unsigned layout;          /* 1 or 2 (the trailer's magic) */
     ux *u;
     uint32_t *crc;
     uint64_t ncrc;
@@ -357,7 +379,7 @@ static int addto(uint64_t *v, uint64_t d, uint64_t lim) { if (*v > lim || d > li
 static uint64_t zz(int v) { return v < 0 ? ((uint64_t)(-(int64_t)v) << 1) - 1 : (uint64_t)v << 1; }
 static int unzz(uint64_t v, int *out) { if (v > (1u << 20)) return -1; *out = (v & 1) ? -(int)((v + 1) >> 1) : (int)(v >> 1); return 0; }
 
-static void put_index(vbuf *b, const zdict *dict, const ux *u, uint64_t n, const uint32_t *crc, uint64_t last_gap,
+static void put_index(vbuf *b, unsigned layout, const zdict *dict, const ux *u, uint64_t n, const uint32_t *crc, uint64_t last_gap,
                       uint64_t container_size, uint64_t content_size, uint64_t index_at)
 {
     size_t start = b->n;
@@ -373,18 +395,22 @@ static void put_index(vbuf *b, const zdict *dict, const ux *u, uint64_t n, const
     }
     vb_v(b, last_gap);
     unsigned char t[TRAILER];
-    memcpy(t, MAGIC, 8);
+    memcpy(t, layout == 2 ? MAGIC2 : MAGIC, 8);
     wr64(t + 8, container_size); wr64(t + 16, content_size); wr64(t + 24, index_at); wr64(t + 32, b->n - start);
     vb_put(b, t, TRAILER);
 }
 
-static int read_trailer(const vg_reader *record, zindex *x, char *err, size_t errlen)
+/* the trailer of a record of layout 1 (ZSTD 1, ZSTDDICT 1) or of layout 2 (ZSTD 2, ZSTDDICT 2): each version closes its own */
+static int read_trailer(const vg_reader *record, unsigned layout_want, zindex *x, char *err, size_t errlen)
 {
     unsigned char t[TRAILER];
     memset(x, 0, sizeof *x);
-    if (record->size < TRAILER || rd(record, record->size - TRAILER, t, TRAILER) != VG_OK || memcmp(t, MAGIC, 8) != 0) {
-        seterr(err, errlen, "zstd: the record is not a ZSTD 1 record"); return VG_ERR;
+    if (record->size < TRAILER || rd(record, record->size - TRAILER, t, TRAILER) != VG_OK) {
+        seterr(err, errlen, "zstd: the record is not a ZSTD record"); return VG_ERR;
     }
+    if (layout_want == 1 && memcmp(t, MAGIC, 8) == 0) x->layout = 1;
+    else if (layout_want == 2 && memcmp(t, MAGIC2, 8) == 0) x->layout = 2;
+    else { seterr(err, errlen, layout_want == 2 ? "zstd: the record is not a ZSTD 2 record" : "zstd: the record is not a ZSTD 1 record"); return VG_ERR; }
     x->container_size = rd64(t + 8); x->content_size = rd64(t + 16); x->index_at = rd64(t + 24); x->index_n = rd64(t + 32);
     if (x->index_at > record->size - TRAILER || x->index_n != record->size - TRAILER - x->index_at || x->index_n > (1u << 30)) {
         seterr(err, errlen, "zstd: the record's index does not fit it"); return VG_ERR;
@@ -394,10 +420,11 @@ static int read_trailer(const vg_reader *record, zindex *x, char *err, size_t er
 
 static void free_index(zindex *x) { free(x->u); free(x->crc); x->u = NULL; x->crc = NULL; }
 
-/* the index; with_dict: the plugin's (ZSTDDICT 1, ZSTD 0) */
-static int load_index(const vg_reader *record, uint64_t content_size, int with_dict, zindex *x, char *err, size_t errlen)
+/* the index; with_dict: the plugin's (ZSTDDICT, ZSTD 0); layout_want: 1 (ZSTD 1, ZSTDDICT 1) or 2 (ZSTD 2, ZSTDDICT 2: made
+ * units alone) */
+static int load_index(const vg_reader *record, uint64_t content_size, int with_dict, unsigned layout_want, zindex *x, char *err, size_t errlen)
 {
-    if (read_trailer(record, x, err, errlen) != VG_OK) return VG_ERR;
+    if (read_trailer(record, layout_want, x, err, errlen) != VG_OK) return VG_ERR;
     if (x->content_size != content_size) { seterr(err, errlen, "zstd: the content is not the size its record says"); return VG_ERR; }
     unsigned char *p = malloc(x->index_n ? (size_t)x->index_n : 1);
     if (!p || rd(record, x->index_at, p, (size_t)x->index_n) != VG_OK) { free(p); seterr(err, errlen, "zstd: the record's index does not read"); return VG_ERR; }
@@ -418,12 +445,13 @@ static int load_index(const vg_reader *record, uint64_t content_size, int with_d
         ux *u = &x->u[k];
         uint64_t kind, ver = 0, flags = 0, lv = 0;
         if (iv(p, n, &i, &u->gap) || iv(p, n, &i, &u->n) || iv(p, n, &i, &u->usize) || iv(p, n, &i, &kind) || kind > K_MODEL ||
-            u->n < 6) { bad = 1; break; }
+            u->n < 6 || (x->layout == 2 && kind != K_MADE)) { bad = 1; break; }
         u->kind = (unsigned)kind;
         if (kind == K_MADE) {
-            if (iv(p, n, &i, &ver) || iv(p, n, &i, &flags) || iv(p, n, &i, &lv) || ver > 2 || flags > 31 || unzz(lv, &u->level) ||
-                u->level != 19) { bad = 1; break; }
-            if (((flags & F_ONCE) || ver == 2) && u->usize > ONCE_MAX) { bad = 1; break; }
+            if (iv(p, n, &i, &ver) || iv(p, n, &i, &flags) || iv(p, n, &i, &lv) || ver > (x->layout == 2 ? V152 : 2u) || flags > 31 ||
+                unzz(lv, &u->level) || u->level != (ver == V152 ? V152_LEVEL : 19)) { bad = 1; break; }
+            if (((flags & F_ONCE) || ver >= 2) && u->usize > ONCE_MAX) { bad = 1; break; }
+            if (ver == V152 && ((flags & (F_ONCE | F_DICTID | F_USEDICT)) || !(flags & F_SIZE))) { bad = 1; break; }
         } else if (kind == K_MODEL) {
             if (iv(p, n, &i, &flags) || iv(p, n, &i, &u->body_n) || iv(p, n, &i, &u->mcrc) || u->mcrc > 0xffffffffu ||
                 (flags & ~(uint64_t)F_USEDICT) || u->body_n == 0 ||
@@ -482,7 +510,8 @@ static const zdict *dict_for(const cand *k, const zdict *dict) { return (k->flag
 
 static unsigned window_log(const cand *k, const vgzs_cfg *c, size_t nd)
 {
-    return k->ver == 0 ? zs145_window_log(c, nd) : k->ver == 1 ? zs137_window_log(c, nd) : zs157_window_log(c, nd);
+    return k->ver == 0 ? zs145_window_log(c, nd) : k->ver == 1 ? zs137_window_log(c, nd) : k->ver == V152 ? zs152_window_log(c, nd)
+                       : zs157_window_log(c, nd);
 }
 
 /* whether a frame made whole in one pass (ONCE) is made by the streaming encoder (its content fits its window: the same
@@ -500,6 +529,12 @@ static int once_streams(const cand *k, uint64_t usize, const zdict *dict)
 static int made_in_memory(const cand *k, uint64_t usize, const zdict *dict)
 {
     if (k->ver == 2 && !(k->flags & F_ONCE)) return 1;   /* 1.5.7's ZSTD_compress2 makes other bytes than its streaming calls */
+    if (k->ver == V152) {
+        /* 1.5.2's ZSTD_compress2: the streaming calls make the same bytes while the content fits the window (single segment) */
+        vgzs_cfg c = cfg_of(k, usize);
+        unsigned wl = zs152_window_log(&c, 0);
+        return !(wl >= 10 && wl < 64 && usize <= (1ull << wl));
+    }
     return (k->flags & F_ONCE) && !once_streams(k, usize, dict);
 }
 
@@ -510,17 +545,18 @@ static void *enc_open(const cand *k, uint64_t usize, const zdict *dict)
     if ((k->flags & F_USEDICT) && !d) return NULL;
     const void *dp = d ? d->p : NULL;
     size_t dn = d ? d->n : 0;
-    return k->ver == 0 ? zs145_enc_open(&c, dp, dn) : k->ver == 1 ? zs137_enc_open(&c, dp, dn) : zs157_enc_open(&c, dp, dn);
+    return k->ver == 0 ? zs145_enc_open(&c, dp, dn) : k->ver == 1 ? zs137_enc_open(&c, dp, dn) : k->ver == V152 ? zs152_enc_open(&c, dp, dn)
+                       : zs157_enc_open(&c, dp, dn);
 }
 static int enc_step(unsigned ver, void *e, const void *in, size_t nin, size_t *used, void *out, size_t cap, size_t *made, int end)
 {
     return ver == 0 ? zs145_enc_step(e, in, nin, used, out, cap, made, end) : ver == 1 ? zs137_enc_step(e, in, nin, used, out, cap, made, end)
-                    : zs157_enc_step(e, in, nin, used, out, cap, made, end);
+                    : ver == V152 ? zs152_enc_step(e, in, nin, used, out, cap, made, end) : zs157_enc_step(e, in, nin, used, out, cap, made, end);
 }
 static void enc_close(unsigned ver, void *e)
 {
     if (!e) return;
-    if (ver == 0) zs145_enc_close(e); else if (ver == 1) zs137_enc_close(e); else zs157_enc_close(e);
+    if (ver == 0) zs145_enc_close(e); else if (ver == 1) zs137_enc_close(e); else if (ver == V152) zs152_enc_close(e); else zs157_enc_close(e);
 }
 static size_t enc_once(const cand *k, uint64_t usize, const zdict *dict, const void *src, void *dst, size_t cap)
 {
@@ -530,19 +566,22 @@ static size_t enc_once(const cand *k, uint64_t usize, const zdict *dict, const v
     const void *dp = d ? d->p : NULL;
     size_t dn = d ? d->n : 0;
     return k->ver == 0 ? zs145_enc_once(&c, dp, dn, src, (size_t)usize, dst, cap) : k->ver == 1 ? zs137_enc_once(&c, dp, dn, src, (size_t)usize, dst, cap)
-                       : zs157_enc_once(&c, dp, dn, src, (size_t)usize, dst, cap);
+                       : k->ver == V152 ? zs152_enc_once(&c, dp, dn, src, (size_t)usize, dst, cap) : zs157_enc_once(&c, dp, dn, src, (size_t)usize, dst, cap);
 }
 
-/* the candidates for a frame, most likely first (after `first`: the file's last made frame's). Level 19 only: the adapted
- * encoders keep its strategies alone (btopt, btultra, btultra2) */
-static int candidates(const zunit *u, int usedict, const cand *first, cand *out)
+/* the candidates for a frame, most likely first (after `first`: the file's last made frame's). Level 19 (the adapted
+ * encoders' btopt, btultra and btultra2); with v2 (ZSTD 2, ZSTDDICT 2) also 1.5.2's level 9, first, for a frame that gives
+ * its content size and needs no dictionary */
+static int candidates(const zunit *u, int usedict, const cand *first, int v2, cand *out)
 {
     unsigned base = ((u->fhd & 4) ? F_CHECKSUM : 0) | (u->did ? F_DICTID : 0) | (u->has_size ? F_SIZE : 0) | (usedict ? F_USEDICT : 0);
     int n = 0;
-#define ADD(v, f) do { cand k_ = { (v), base | (f), 19 }; int dup_ = 0; \
-        for (int j_ = 0; j_ < n; ++j_) { if (out[j_].ver == k_.ver && out[j_].flags == k_.flags) dup_ = 1; } \
+#define ADDL(v, f, l) do { cand k_ = { (v), base | (f), (l) }; int dup_ = 0; \
+        for (int j_ = 0; j_ < n; ++j_) { if (out[j_].ver == k_.ver && out[j_].flags == k_.flags && out[j_].level == k_.level) dup_ = 1; } \
         if (!dup_) out[n++] = k_; } while (0)
-    if (first) ADD(first->ver, first->flags & F_ONCE);
+#define ADD(v, f) ADDL(v, f, 19)
+    if (first) ADDL(first->ver, first->flags & F_ONCE, first->level);
+    if (v2 && u->has_size && !usedict && !u->did) ADDL(V152, 0, V152_LEVEL);   /* (ZSTD 2, ZSTDDICT 2: before the level-19 tries) */
     ADD(0, 0);
     ADD(0, F_ONCE);
     ADD(1, F_ONCE);
@@ -550,6 +589,7 @@ static int candidates(const zunit *u, int usedict, const cand *first, cand *out)
     ADD(2, F_ONCE);
     if (usedict) ADD(1, 0);
 #undef ADD
+#undef ADDL
     return n;
 }
 
@@ -583,7 +623,7 @@ static void zenc_free(zenc *e)
     free(e);
 }
 
-static zenc *zenc_open(const vg_reader *content, const vg_reader *record, const vg_reader *side, char *err, size_t errlen)
+static zenc *zenc_open(const vg_reader *content, const vg_reader *record, const vg_reader *side, unsigned layout_want, char *err, size_t errlen)
 {
     zenc *e = calloc(1, sizeof *e);
     if (!e) { seterr(err, errlen, "zstd: out of memory"); return NULL; }
@@ -591,7 +631,7 @@ static zenc *zenc_open(const vg_reader *content, const vg_reader *record, const 
     e->record = record;
     e->unit = UINT64_MAX;
     e->whole_unit = UINT64_MAX;
-    if (load_index(record, content->size, side != NULL, &e->x, err, errlen) != VG_OK) { zenc_free(e); return NULL; }
+    if (load_index(record, content->size, side != NULL, layout_want, &e->x, err, errlen) != VG_OK) { zenc_free(e); return NULL; }
     if (side) {
         if (dict_load(side, &e->dict, err, errlen) != VG_OK) { zenc_free(e); return NULL; }
         if (e->dict.id != e->x.dict_id || e->dict.n != e->x.dict_n || e->dict.crc != e->x.dict_crc) {
@@ -686,8 +726,9 @@ static int next_seg(zenc *e, uint64_t k, uint64_t want_at, char *err, size_t err
             }
             size_t used, made;
             /* as decode tried it: every piece fed without ending, then the end with no input (ending with input would
-             * tell libzstd the content's size) */
-            int end = e->cpos == u->usize && e->ipos == e->ifill;
+             * tell libzstd the content's size); 1.5.2's level 9 (ZSTD_compress2's frames) ends with its last piece, as
+             * a content that fills its last block exactly is otherwise given an empty last block */
+            int end = e->cpos == u->usize && (e->zver == V152 || e->ipos == e->ifill);
             r = enc_step(e->zver, e->z, e->in + e->ipos, e->ifill - e->ipos, &used, e->seg + got, s_n - got, &made, end);
             e->ipos += used;
             got += made;
@@ -888,7 +929,9 @@ static int cand_fits(const cand *k, const zunit *wu, uint64_t us, const zdict *d
     return window_log(k, &cf, nd) == wu->wlog;
 }
 
-static int decode_common(const vg_reader *c, const zdict *dict, vg_writer *content, vg_writer *record, char *err, size_t errlen)
+/* v2: ZSTD 2 and ZSTDDICT 2 (every exact path, 1.5.2's level 9 among them; no model or kept frame: else refused; the
+ * record of layout 2) */
+static int decode_common(const vg_reader *c, const zdict *dict, int v2, vg_writer *content, vg_writer *record, char *err, size_t errlen)
 {
     if (!zs_recognise(c)) { seterr(err, errlen, "zstd: not a zstd file"); return VG_ERR; }
     zwalk w;
@@ -940,7 +983,7 @@ static int decode_common(const vg_reader *c, const zdict *dict, vg_writer *conte
         wu->usize = us;
         u->usize = us;
         cand K[16];
-        int nk = candidates(wu, usedict, have_last ? &last : NULL, K), found = 0;
+        int nk = candidates(wu, usedict, have_last ? &last : NULL, v2, K), found = 0;
         size_t crc_start = crcs.n;
         free(frame);
         frame = NULL;
@@ -980,7 +1023,7 @@ static int decode_common(const vg_reader *c, const zdict *dict, vg_writer *conte
                 trier_start(&t, k, us, dict, &crcs);
                 for (uint64_t p = 0; p < us && t.ok && !t.done;) {
                     size_t m = us - p < BUFN ? (size_t)(us - p) : BUFN;
-                    trier_feed(&t, mem.p + p, m, 0);
+                    trier_feed(&t, mem.p + p, m, k->ver == V152 && p + m == us);   /* (1.5.2: ends with its last piece) */
                     p += m;
                 }
                 if (trier_end(&t)) { found = 1; u->kind = K_MADE; u->ver = k->ver; u->flags = k->flags; u->level = k->level; }
@@ -1009,7 +1052,10 @@ static int decode_common(const vg_reader *c, const zdict *dict, vg_writer *conte
             }
         }
         if (found) { last.ver = u->ver; last.flags = u->flags; last.level = u->level; have_last = 1; }
-        else {
+        else if (v2) {
+            seterr(err, errlen, "zstd: frame %llu is not made again by any exact encoder (version 2 refuses it: a plugin gap)", (unsigned long long)i);
+            goto done;
+        } else {
             crcs.n = crc_start;
             u->kind = K_RAW;
             u->flags = 0;
@@ -1053,12 +1099,13 @@ static int decode_common(const vg_reader *c, const zdict *dict, vg_writer *conte
         }
         rec_at += last_gap;
         if (crcs.oom) { seterr(err, errlen, "zstd: out of memory"); goto done; }
-        put_index(&ix, dict, U, w.n, (const uint32_t *)crcs.p, last_gap, c->size, cat, rec_at);
+        put_index(&ix, v2 ? 2 : 1, dict, U, w.n, (const uint32_t *)crcs.p, last_gap, c->size, cat, rec_at);
         if (ix.oom) { seterr(err, errlen, "zstd: out of memory"); goto done; }
         if (record->write(record->ctx, ix.p, ix.n) != VG_OK) { seterr(err, errlen, "zstd: the record cannot be written"); goto done; }
         memspan ms = { ix.p, rec_at, ix.n };
         vg_reader back_r = { &ms, rec_at + ix.n, memspan_read };
-        if (load_index(&back_r, cat, dict != NULL, &back, err, errlen) != VG_OK) goto done;
+        if (load_index(&back_r, cat, dict != NULL, v2 ? 2 : 1, &back, err, errlen) != VG_OK) goto done;
+        if (back.layout != (v2 ? 2u : 1u)) { seterr(err, errlen, "zstd: the record's layout does not read back as written"); goto done; }
         int same = back.n == w.n && back.last_gap_at == pos && back.last_gap_rec == last_rec;
         for (uint64_t i = 0; same && i < w.n; ++i)
             same = back.u[i].at == U[i].at && back.u[i].content_at == U[i].content_at && back.u[i].gap_rec == U[i].gap_rec &&
@@ -1085,17 +1132,21 @@ done:
 /* ---- the two plugins ------------------------------------------------------------------------------------------------ */
 
 static int zstd_list(const vg_reader *c, vg_member_fn fn, void *user, char *err, size_t errlen) { return list_common(c, NULL, fn, user, err, errlen); }
-static int zstd_decode(const vg_reader *c, vg_writer *content, vg_writer *record, char *err, size_t errlen) { return decode_common(c, NULL, content, record, err, errlen); }
+static int zstd_decode(const vg_reader *c, vg_writer *content, vg_writer *record, char *err, size_t errlen) { return decode_common(c, NULL, 0, content, record, err, errlen); }
+static int zstd2_decode(const vg_reader *c, vg_writer *content, vg_writer *record, char *err, size_t errlen) { return decode_common(c, NULL, 1, content, record, err, errlen); }
 
-static uint64_t size_common(const vg_reader *content, const vg_reader *record, char *err, size_t errlen)
+static uint64_t size_layout(const vg_reader *content, const vg_reader *record, unsigned layout_want, char *err, size_t errlen)
 {
     zindex x;
-    if (read_trailer(record, &x, err, errlen) != VG_OK) return UINT64_MAX;
+    if (read_trailer(record, layout_want, &x, err, errlen) != VG_OK) return UINT64_MAX;
     if (x.content_size != content->size) { seterr(err, errlen, "zstd: the content is not the size its record says"); return UINT64_MAX; }
     return x.container_size;
 }
+static uint64_t size_common(const vg_reader *content, const vg_reader *record, char *err, size_t errlen) { return size_layout(content, record, 1, err, errlen); }
 static uint64_t zstd_encoded_size(const vg_reader *content, const vg_reader *record, char *err, size_t errlen) { return size_common(content, record, err, errlen); }
-static void *zstd_encoder_open(const vg_reader *content, const vg_reader *record, char *err, size_t errlen) { return zenc_open(content, record, NULL, err, errlen); }
+static void *zstd_encoder_open(const vg_reader *content, const vg_reader *record, char *err, size_t errlen) { return zenc_open(content, record, NULL, 1, err, errlen); }
+static uint64_t zstd2_encoded_size(const vg_reader *content, const vg_reader *record, char *err, size_t errlen) { return size_layout(content, record, 2, err, errlen); }
+static void *zstd2_encoder_open(const vg_reader *content, const vg_reader *record, char *err, size_t errlen) { return zenc_open(content, record, NULL, 2, err, errlen); }
 static int zstd_encode(void *h, uint64_t at, void *buf, size_t n, char *err, size_t errlen) { return zenc_read(h, at, buf, n, err, errlen); }
 static void zstd_encoder_close(void *h) { zenc_free(h); }
 
@@ -1111,9 +1162,26 @@ static int zdict_decode_sides(const vg_reader *c, const vg_reader *sides, vg_wri
 {
     zdict d;
     if (dict_load(&sides[0], &d, err, errlen) != VG_OK) return VG_ERR;
-    int r = decode_common(c, &d, content, record, err, errlen);
+    int r = decode_common(c, &d, 0, content, record, err, errlen);
     free(d.p);
     return r;
+}
+static int zdict2_decode_sides(const vg_reader *c, const vg_reader *sides, vg_writer *content, vg_writer *record, char *err, size_t errlen)
+{
+    zdict d;
+    if (dict_load(&sides[0], &d, err, errlen) != VG_OK) return VG_ERR;
+    int r = decode_common(c, &d, 1, content, record, err, errlen);
+    free(d.p);
+    return r;
+}
+static uint64_t zdict2_encoded_size_sides(const vg_reader *content, const vg_reader *record, const vg_reader *sides, char *err, size_t errlen)
+{
+    (void)sides;
+    return size_layout(content, record, 2, err, errlen);
+}
+static void *zdict2_encoder_open_sides(const vg_reader *content, const vg_reader *record, const vg_reader *sides, char *err, size_t errlen)
+{
+    return zenc_open(content, record, &sides[0], 2, err, errlen);
 }
 static uint64_t zdict_encoded_size_sides(const vg_reader *content, const vg_reader *record, const vg_reader *sides, char *err, size_t errlen)
 {
@@ -1122,7 +1190,7 @@ static uint64_t zdict_encoded_size_sides(const vg_reader *content, const vg_read
 }
 static void *zdict_encoder_open_sides(const vg_reader *content, const vg_reader *record, const vg_reader *sides, char *err, size_t errlen)
 {
-    return zenc_open(content, record, &sides[0], err, errlen);
+    return zenc_open(content, record, &sides[0], 1, err, errlen);
 }
 
 const vg_plugin vg_plugin_zstd = {
@@ -1133,6 +1201,16 @@ const vg_plugin vg_plugin_zstd = {
     0, NULL, NULL, NULL, NULL   /* no side inputs */
 };
 
+/* (arc-goozstd) */
+const vg_plugin vg_plugin_zstd2 = {
+    VG_PLUGIN_ABI, "ZSTD", 2,
+    "zstd file (frames without a dictionary): its decoded bytes as one file; every frame made again exactly, at level 19 by "
+    "encoders adapted from zstd 1.4.5, 1.3.7 or 1.5.7, or by zstd 1.5.2's level 9 (World of Goo 2), else the file is refused "
+    "(no model, no fallback)",
+    zs_recognise, zstd_list, zstd2_decode, zstd2_encoded_size, zstd2_encoder_open, zstd_encode, zstd_encoder_close,
+    0, NULL, NULL, NULL, NULL   /* no side inputs */
+};
+
 const vg_plugin vg_plugin_zstddict = {
     VG_PLUGIN_ABI, "ZSTDDICT", 1,
     "zstd file whose frames need a dictionary (side input 1: the dictionary, named by its ID): its decoded bytes as one "
@@ -1140,4 +1218,14 @@ const vg_plugin vg_plugin_zstddict = {
     "else as it is",
     zs_recognise, NULL, NULL, NULL, NULL, zstd_encode, zstd_encoder_close,
     1, zdict_list_sides, zdict_decode_sides, zdict_encoded_size_sides, zdict_encoder_open_sides
+};
+
+/* (arc-goozstd) */
+const vg_plugin vg_plugin_zstddict2 = {
+    VG_PLUGIN_ABI, "ZSTDDICT", 2,
+    "zstd file whose frames need a dictionary (side input 1: the dictionary, named by its ID): its decoded bytes as one "
+    "file; every frame made again exactly at level 19 by encoders adapted from zstd 1.4.5, 1.3.7 or 1.5.7 (the dictionary "
+    "attached or loaded), else the file is refused (no model, no fallback)",
+    zs_recognise, NULL, NULL, NULL, NULL, zstd_encode, zstd_encoder_close,
+    1, zdict_list_sides, zdict2_decode_sides, zdict2_encoded_size_sides, zdict2_encoder_open_sides
 };
