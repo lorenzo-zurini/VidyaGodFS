@@ -130,5 +130,6 @@ const vg_plugin vg_plugin_gowpak = {
     VG_PLUGIN_ABI, "GOWPAK", 1,
     "God of War (PS2) PART1.PAK / PART2.PAK (side 1: GODOFWAR.TOC, the index of both): every file a range of its PAK",
     gowpak_recognise, NULL, NULL, NULL, NULL, NULL, NULL,
-    1, gowpak_list, NULL, NULL, NULL
+    1, gowpak_list, NULL, NULL, NULL,
+    .record_kept = NULL   /* listed only: no record */
 };

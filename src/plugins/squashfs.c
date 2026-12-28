@@ -674,5 +674,6 @@ const vg_plugin vg_plugin_squashfs = {
     "SquashFS 4.0 image, bare or an AppImage (its ELF runtime kept as it is): gzip blocks and metadata as the zlib family "
     "or their tokens, stored blocks as they are; every file, folder and link a member",
     sq_recognise, sq_list, sq_decode, sq_encoded_size, sq_encoder_open, vgs_encode, vgs_encoder_close,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = sq_record_kept
 };

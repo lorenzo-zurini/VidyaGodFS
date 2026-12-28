@@ -2081,25 +2081,41 @@ static void *upkg2_encoder_open(const vg_reader *content, const vg_reader *recor
     return uenc_open(content, record, PKG2_MAGIC, "upkg", err, errlen);
 }
 
+/* record_kept (vgplugin.h): defined at the end of this file */
+static uint64_t upkg_record_kept(const vg_reader *record);
+static uint64_t upkg2_record_kept(const vg_reader *record);
+static uint64_t upkg3_record_kept(const vg_reader *record);
+static uint64_t upkg4_record_kept(const vg_reader *record);
+static uint64_t uechunk_record_kept(const vg_reader *record);
+static uint64_t uechunk2_record_kept(const vg_reader *record);
+static uint64_t uechunk3_record_kept(const vg_reader *record);
+static uint64_t uechunk4_record_kept(const vg_reader *record);
+static uint64_t uechunk5_record_kept(const vg_reader *record);
+static uint64_t akpk_record_kept(const vg_reader *record);
+static uint64_t ue4pkg_record_kept(const vg_reader *record);
+
 const vg_plugin vg_plugin_upkg = {
     VG_PLUGIN_ABI, "UPKG", 1,
     "Unreal Engine 1, 2, 2.5 (Vengeance: BioShock 1/2) and 3 (Dishonored, BioShock Infinite) package: its exports",
     upkg_recognise, upkg_list, upkg_decode, upkg_encoded_size, upkg_encoder_open, uenc_read, uenc_close,
-    0, NULL, NULL, NULL, NULL
+    0, NULL, NULL, NULL, NULL,
+    .record_kept = upkg_record_kept
 };
 
 const vg_plugin vg_plugin_upkg2 = {
     VG_PLUGIN_ABI, "UPKG", 2,
     "Unreal Engine 1, 2, 2.5 (Vengeance: BioShock 1/2) and 3 (Dishonored, BioShock Infinite) package: its exports; LZO blocks as their ops",
     upkg_recognise, upkg2_list, upkg2_decode, upkg2_encoded_size, upkg2_encoder_open, uenc_read, uenc_close,
-    0, NULL, NULL, NULL, NULL
+    0, NULL, NULL, NULL, NULL,
+    .record_kept = upkg2_record_kept
 };
 
 const vg_plugin vg_plugin_upkg3 = {
     VG_PLUGIN_ABI, "UPKG", 3,
     "Unreal Engine 1, 2, 2.5 (Vengeance: BioShock 1/2) and 3 (Dishonored, BioShock Infinite) package: its exports; LZO blocks by the LZ model, else their ops",
     upkg_recognise, upkg3_list, upkg3_decode, upkg3_encoded_size, upkg3_encoder_open, uenc_read, uenc_close,
-    0, NULL, NULL, NULL, NULL
+    0, NULL, NULL, NULL, NULL,
+    .record_kept = upkg3_record_kept
 };
 
 /* arc-oodle-d */
@@ -2107,7 +2123,8 @@ const vg_plugin vg_plugin_upkg4 = {
     VG_PLUGIN_ABI, "UPKG", 4,
     "Unreal Engine 1, 2, 2.5 (Vengeance: BioShock 1/2) and 3 (Dishonored, BioShock Infinite) package: its exports; LZO blocks made again by LZO Professional's compressor (lzopro.h: two bytes each), else by the LZ model, else their ops",
     upkg_recognise, upkg4_list, upkg4_decode, upkg4_encoded_size, upkg4_encoder_open, uenc_read, uenc_close,
-    0, NULL, NULL, NULL, NULL
+    0, NULL, NULL, NULL, NULL,
+    .record_kept = upkg4_record_kept
 };
 
 /* arc-migfix2: version 4 that also reads Splinter Cell: Double Agent's Xbox packages (record layout UPKG/4) */
@@ -2117,7 +2134,8 @@ const vg_plugin vg_plugin_upkg5 = {
     VG_PLUGIN_ABI, "UPKG", 5,
     "Unreal Engine 1, 2, 2.5 (Vengeance: BioShock 1/2; Splinter Cell: Double Agent's Xbox packages, versions 100/127 and 201) and 3 (Dishonored, BioShock Infinite) package: its exports; as version 4 (its record layout)",
     upkg5_recognise, upkg5_list, upkg5_decode, upkg4_encoded_size, upkg4_encoder_open, uenc_read, uenc_close,
-    0, NULL, NULL, NULL, NULL
+    0, NULL, NULL, NULL, NULL,
+    .record_kept = upkg4_record_kept
 };
 
 /* ================================================================================================================== */
@@ -2370,28 +2388,32 @@ const vg_plugin vg_plugin_uechunk = {
     VG_PLUGIN_ABI, "UECHUNK", 1,
     "Unreal Engine 3 compressed chunks back to back (a texture file cache .tfc, a fully compressed package): each chunk",
     uechunk_recognise, uechunk_list, uechunk_decode, uechunk_encoded_size, uechunk_encoder_open, uenc_read, uenc_close,
-    0, NULL, NULL, NULL, NULL
+    0, NULL, NULL, NULL, NULL,
+    .record_kept = uechunk_record_kept
 };
 
 const vg_plugin vg_plugin_uechunk2 = {
     VG_PLUGIN_ABI, "UECHUNK", 2,
     "Unreal Engine 3 compressed chunks back to back (a texture file cache .tfc, a fully compressed package): each chunk; LZO blocks as their ops",
     uechunk_recognise, uechunk_list, uechunk2_decode, uechunk2_encoded_size, uechunk2_encoder_open, uenc_read, uenc_close,
-    0, NULL, NULL, NULL, NULL
+    0, NULL, NULL, NULL, NULL,
+    .record_kept = uechunk2_record_kept
 };
 
 const vg_plugin vg_plugin_uechunk3 = {
     VG_PLUGIN_ABI, "UECHUNK", 3,
     "Unreal Engine 3 compressed chunks back to back (a texture file cache .tfc, a fully compressed package): each chunk; LZO blocks by the LZ model, else their ops",
     uechunk_recognise, uechunk_list, uechunk3_decode, uechunk3_encoded_size, uechunk3_encoder_open, uenc_read, uenc_close,
-    0, NULL, NULL, NULL, NULL
+    0, NULL, NULL, NULL, NULL,
+    .record_kept = uechunk3_record_kept
 };
 
 const vg_plugin vg_plugin_uechunk4 = {
     VG_PLUGIN_ABI, "UECHUNK", 4,
     "Unreal Engine compressed chunks back to back: UE3's (a texture file cache .tfc, a fully compressed package) and UE4's 64-bit headers (compressed bulk data): each chunk; LZO blocks by the LZ model, else their ops",
     uechunk4_recognise, uechunk4_list, uechunk4_decode, uechunk4_encoded_size, uechunk4_encoder_open, uenc_read, uenc_close,
-    0, NULL, NULL, NULL, NULL
+    0, NULL, NULL, NULL, NULL,
+    .record_kept = uechunk4_record_kept
 };
 
 /* arc-oodle-d */
@@ -2399,7 +2421,8 @@ const vg_plugin vg_plugin_uechunk5 = {
     VG_PLUGIN_ABI, "UECHUNK", 5,
     "Unreal Engine compressed chunks back to back (as UECHUNK 4): each chunk; LZO blocks made again by LZO Professional's compressor (lzopro.h: two bytes each), else by the LZ model, else their ops",
     uechunk4_recognise, uechunk4_list, uechunk5_decode, uechunk5_encoded_size, uechunk5_encoder_open, uenc_read, uenc_close,
-    0, NULL, NULL, NULL, NULL
+    0, NULL, NULL, NULL, NULL,
+    .record_kept = uechunk5_record_kept
 };
 
 /* ================================================================================================================== */
@@ -2563,7 +2586,8 @@ const vg_plugin vg_plugin_akpk = {
     VG_PLUGIN_ABI, "AKPK", 1,
     "Audiokinetic Wwise sound pack (.pck; Dishonored's .int .deu .fra …): its sound banks and streamed sounds",
     akpk_recognise, akpk_list, akpk_decode, akpk_encoded_size, akpk_encoder_open, uenc_read, uenc_close,
-    0, NULL, NULL, NULL, NULL
+    0, NULL, NULL, NULL, NULL,
+    .record_kept = akpk_record_kept
 };
 
 /* ================================================================================================================== */
@@ -2894,5 +2918,72 @@ const vg_plugin vg_plugin_ue4pkg = {
     VG_PLUGIN_ABI, "UE4PKG", 1,
     "Unreal Engine 4 package (.uasset, .umap; cooked and unversioned too): its exports and its bulk data",
     ue4pkg_recognise, ue4pkg_list, ue4pkg_decode, ue4pkg_encoded_size, ue4pkg_encoder_open, uenc_read, uenc_close,
-    0, NULL, NULL, NULL, NULL
+    0, NULL, NULL, NULL, NULL,
+    .record_kept = ue4pkg_record_kept
 };
+
+/* ---- record_kept (vgplugin.h). Kept: a UNIT segment's deflate unit unless it is a family unit (deflate.h), an LZOT
+ * segment's ops, an LZOM segment's model body. Exact: LZOP (LZO Professional's buffer offset, two bytes), VCOPY, the gaps,
+ * the index. RAW segments hold headers and summaries (layout), and also every block kept whole (an LZO block in version 1,
+ * a block no encoder here makes): the index does not tell them apart, since RAW next to RAW is one segment. A block
+ * kept RAW leaves its view bytes covered by no VCOPY or coded segment, so when the view ranges of those segments leave a
+ * hole after the first of them (or there is no such segment at all in a segmented container), every RAW byte after the
+ * header region is counted as kept: an upper bound, exact in its verdict. ---- */
+typedef struct ue_vr { uint64_t at, n; } ue_vr;
+static int ue_vr_cmp(const void *x, const void *y)
+{
+    const ue_vr *a = x, *b = y;
+    return a->at < b->at ? -1 : a->at > b->at;
+}
+static uint64_t ue_record_kept(const vg_reader *record, const unsigned char *magic)
+{
+    char err[160];
+    unsigned char t[TRAILER];
+    ulayout L;
+    uint64_t ga, gz;
+    if (record->size < TRAILER || rd(record, record->size - TRAILER, t, TRAILER) != VG_OK) return UINT64_MAX;
+    if (ul_load(record, magic, "record_kept", le64(t + 16), &L, &ga, &gz, err, sizeof err) != VG_OK) { ul_free(&L); return UINT64_MAX; }
+    uint64_t kept = 0, raw_all = 0, raw_head = 0;
+    if (!L.segmented) { ul_free(&L); return 0; }
+    ue_vr *vr = malloc((size_t)(L.ns ? L.ns : 1) * sizeof *vr);
+    size_t nv = 0;
+    if (!vr) { ul_free(&L); return UINT64_MAX; }
+    for (uint64_t i = 0; i < L.ns; ++i) {
+        const useg *s = &L.s[i];
+        if (s->kind == S_RAW) { raw_all += s->rec_n; if (!nv) raw_head += s->rec_n; continue; }
+        if (s->kind == S_UNIT) {
+            uint64_t u = vgu_record_kept(record, s->rec_at, s->rec_n);
+            if (u == UINT64_MAX) { kept = UINT64_MAX; break; }
+            kept += u;
+        } else if (s->kind == S_LZOT || s->kind == S_LZOM) kept += s->rec_n;
+        if (s->v_n) vr[nv++] = (ue_vr){ s->v_at, s->v_n };
+    }
+    if (kept != UINT64_MAX) {
+        int hole = 0;
+        if (!nv) hole = raw_all > 0 && L.v_size > 0;
+        else {
+            qsort(vr, nv, sizeof *vr, ue_vr_cmp);
+            uint64_t end = vr[0].at;
+            for (size_t k = 0; k < nv && !hole; ++k) {
+                if (vr[k].at > end) hole = 1;
+                if (vr[k].at + vr[k].n > end) end = vr[k].at + vr[k].n;
+            }
+            if (end < L.v_size) hole = 1;
+        }
+        if (hole) kept += nv ? raw_all - raw_head : raw_all;
+    }
+    free(vr);
+    ul_free(&L);
+    return kept;
+}
+static uint64_t upkg_record_kept(const vg_reader *record) { return ue_record_kept(record, PKG_MAGIC); }
+static uint64_t upkg2_record_kept(const vg_reader *record) { return ue_record_kept(record, PKG2_MAGIC); }
+static uint64_t upkg3_record_kept(const vg_reader *record) { return ue_record_kept(record, PKG3_MAGIC); }
+static uint64_t upkg4_record_kept(const vg_reader *record) { return ue_record_kept(record, PKG4_MAGIC); }
+static uint64_t uechunk_record_kept(const vg_reader *record) { return ue_record_kept(record, ECH_MAGIC); }
+static uint64_t uechunk2_record_kept(const vg_reader *record) { return ue_record_kept(record, ECH2_MAGIC); }
+static uint64_t uechunk3_record_kept(const vg_reader *record) { return ue_record_kept(record, ECH3_MAGIC); }
+static uint64_t uechunk4_record_kept(const vg_reader *record) { return ue_record_kept(record, ECH4_MAGIC); }
+static uint64_t uechunk5_record_kept(const vg_reader *record) { return ue_record_kept(record, ECH5_MAGIC); }
+static uint64_t akpk_record_kept(const vg_reader *record) { return ue_record_kept(record, AKP_MAGIC); }
+static uint64_t ue4pkg_record_kept(const vg_reader *record) { return ue_record_kept(record, U4_MAGIC); }

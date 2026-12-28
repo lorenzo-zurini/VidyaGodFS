@@ -480,9 +480,48 @@ static int rpak_encode(void *e, uint64_t at, void *buf, size_t n, char *err, siz
 static void rpak_encoder_close(void *e) { sr_enc_close(e); }
 
 /* ---- stage2-archives (12-16): Metroid Prime 2's paks ---- */
+/* record_kept (vgplugin.h): defined at the end of this file */
+static uint64_t retropak_record_kept(const vg_reader *record);
+
 const vg_plugin vg_plugin_retropak = {
     VG_PLUGIN_ABI, "RETROPAK", 1,
     "Retro Studios .pak 3.5 (Metroid Prime, Metroid Prime 2: Echoes): resources by ID, LZO1X blocks as their ops or the LZ model's body, zlib by its unit",
     rpak_recognise, rpak_list, rpak_decode, rpak_encoded_size, rpak_encoder_open, rpak_encode, rpak_encoder_close,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = retropak_record_kept
 };
+
+/* ---- record_kept (vgplugin.h): a K_RES segment's blocks: a block as it is (B_RAW) is layout, one by its ops (B_OPS) or
+ * the model's body (B_MODEL) kept, a zlib block's unit (B_ZLIB) kept unless a family unit; the block headers, sizes and
+ * the padding are layout. SR_KEEP keeps its bytes. ---- */
+static uint64_t retropak_kept_seg(const sr_seg *s, const vg_reader *record, const unsigned char *head, size_t head_n)
+{
+    (void)head; (void)head_n;
+    unsigned char *rec = sr_seg_bytes(s, record);
+    if (!rec) return UINT64_MAX;
+    size_t rn = (size_t)s->r_n, p = 0;
+    uint64_t nb, kept = 0, pad;
+    if (sr_get_v(rec, rn, &p, &nb)) goto bad;
+    for (uint64_t b = 0; b < nb; ++b) {
+        uint64_t bd, bs, br;
+        if (rn - p < 3) goto bad;
+        unsigned kind = rec[p];
+        p += 3;
+        if (sr_get_v(rec, rn, &p, &bd) || sr_get_v(rec, rn, &p, &bs) || sr_get_v(rec, rn, &p, &br) || br > rn - p) goto bad;
+        if (kind == B_OPS || kind == B_MODEL) kept += br;
+        else if (kind == B_ZLIB) {
+            size_t q = 0;
+            uint64_t used, u;
+            if (sr_get_v(rec + p, (size_t)br, &q, &used) || q >= br || (u = vgu_record_kept(record, s->r_at + p + q, br - q)) == UINT64_MAX) goto bad;
+            kept += u;
+        } else if (kind != B_RAW) goto bad;
+        p += (size_t)br;
+    }
+    if (sr_get_v(rec, rn, &p, &pad) || pad != rn - p) goto bad;
+    free(rec);
+    return kept;
+bad:
+    free(rec);
+    return UINT64_MAX;
+}
+static uint64_t retropak_record_kept(const vg_reader *record) { return sr_record_kept(&SP, record, 0, retropak_kept_seg); }

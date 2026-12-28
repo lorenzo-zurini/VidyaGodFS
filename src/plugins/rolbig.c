@@ -222,7 +222,8 @@ const vg_plugin vg_plugin_rolbig = {
     VG_PLUGIN_ABI, "ROLBIG", 1,
     "Rise of Nations: Rise of Legends .big (\"WAR-BUILDER\": UTF-16 paths, each file a zlib stream made again by the zlib family)",
     rb_recognise, rb_list, rb_decode, rb_encoded_size, rb_encoder_open, vgs_encode, vgs_encoder_close,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = rb_record_kept
 };
 
 /* VERSION 2: the head read in general (any number of sources before the files): Rise of Legends' eye candy cache. The
@@ -232,5 +233,6 @@ const vg_plugin vg_plugin_rolbig2 = {
     "Rise of Nations: Rise of Legends .big: as version 1, and a head listing any number of source files (the eye candy "
     "cache)",
     rb2_recognise, rb2_list, rb2_decode, rb2_encoded_size, rb2_encoder_open, vgs_encode, vgs_encoder_close,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = rb2_record_kept
 };

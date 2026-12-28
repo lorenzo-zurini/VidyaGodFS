@@ -224,5 +224,6 @@ const vg_plugin vg_plugin_blk = {
     VG_PLUGIN_ABI, "BLK", 1,
     "BioShock and BioShock 2 bulk content (.blk; side 1: the folder's Catalog.bdc): each object's bulk data (textures' mips, animation groups) a member",
     blk_recognise, NULL, NULL, NULL, NULL, NULL, NULL,
-    1, blk_list, NULL, NULL, NULL
+    1, blk_list, NULL, NULL, NULL,
+    .record_kept = NULL   /* listed only: no record */
 };

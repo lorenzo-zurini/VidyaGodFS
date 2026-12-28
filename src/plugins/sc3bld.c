@@ -107,5 +107,6 @@ const vg_plugin vg_plugin_sc3bld = {
     "SimCity 3000 building package (Buildings/*.bld: D7 81 C3 80, an index of 20-byte type, group and instance slots, "
     "the resources back to back); listed",
     sb_recognise, sb_list, NULL, NULL, NULL, NULL, NULL,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = NULL   /* listed only: no record */
 };

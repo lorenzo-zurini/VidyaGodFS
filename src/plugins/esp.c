@@ -1524,5 +1524,6 @@ const vg_plugin vg_plugin_esp = {
     VG_PLUGIN_ABI, "ESP", 1,
     "Bethesda plugin files (.esm, .esp, .esl): TES4 (Oblivion to Starfield) and TES3 (Morrowind), every record a member, compressed records decompressed (the zlib family)",
     esp_recognise, esp_list, esp_decode, esp_encoded_size, esp_encoder_open, esp_encode, esp_encoder_close,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = NULL   /* not counted: the builder keeps its own rule */
 };

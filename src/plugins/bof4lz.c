@@ -237,9 +237,16 @@ static void *bof4lz_encoder_open(const vg_reader *content, const vg_reader *reco
 static int bof4lz_encode(void *e, uint64_t at, void *buf, size_t n, char *err, size_t errlen) { return sr_enc_read(e, at, buf, n, err, errlen); }
 static void bof4lz_encoder_close(void *e) { sr_enc_close(e); }
 
+/* record_kept (vgplugin.h): defined at the end of this file */
+static uint64_t bof4lz_record_kept(const vg_reader *record);
+
 const vg_plugin vg_plugin_bof4lz = {
     VG_PLUGIN_ABI, "BOF4LZ", 1,
     "Breath of Fire IV (PC) compressed texture (a BOF4DAT entry of kind size << 8 | 1): Capcom's LZHUF made again; record BOF4LZ/1",
     bof4lz_recognise, bof4lz_list, bof4lz_decode, bof4lz_encoded_size, bof4lz_encoder_open, bof4lz_encode, bof4lz_encoder_close,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = bof4lz_record_kept
 };
+
+/* ---- record_kept (vgplugin.h): K_LZ keeps caplzh's exceptions (corrections); SR_KEEP keeps its bytes ---- */
+static uint64_t bof4lz_record_kept(const vg_reader *record) { return sr_record_kept(&SP, record, 0, NULL); }

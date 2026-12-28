@@ -655,4 +655,5 @@ const vg_plugin vg_plugin_cso = {
     "CISO (v0-v2: deflate or LZ4 blocks) and ZISO (LZ4 blocks) compressed ISO images: the ISO",
     cso_recognise, cso_list, cso_decode, cso_encoded_size, cso_encoder_open, cso_encode, cso_encoder_close,
     0, NULL, NULL, NULL, NULL,
+    .record_kept = NULL   /* not counted: the builder keeps its own rule */
 };

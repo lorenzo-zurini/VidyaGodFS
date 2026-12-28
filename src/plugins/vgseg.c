@@ -1278,3 +1278,28 @@ int vgs_record_stats(const char *magic, const vg_reader *record, vgs_stats *st, 
     free_elayout(&L);
     return VG_OK;
 }
+
+/* ---- record_kept (vgplugin.h) -------------------------------------------------------------------------------------- */
+
+uint64_t vgs_record_kept(const char *magic, const vg_reader *record)
+{
+    char err[256];
+    unsigned char t[VGS_TRAILER];
+    if (record->size < VGS_TRAILER || rd(record, record->size - VGS_TRAILER, t, VGS_TRAILER) != VG_OK) return UINT64_MAX;
+    elayout L;
+    if (load_layout(magic, "record_kept", record, rd64(t + 16), &L, err, sizeof err) != VG_OK) { free_elayout(&L); return UINT64_MAX; }
+    uint64_t sum = 0;
+    for (uint64_t i = 0; i < L.np; ++i) {
+        const epiece *q = &L.p[i];
+        unsigned kind = q->flags & F_KIND;
+        uint64_t x = 0;
+        if (kind == VGS_ZLIB || kind == VGS_DEFLATE) {
+            x = vgu_record_kept(record, q->body_at + (kind == VGS_ZLIB ? 2 : 0), q->unit_n);
+            if (x == UINT64_MAX) { sum = UINT64_MAX; break; }
+        } else if (kind == VGS_YAZ0) x = (q->flags & (F_YFAM | F_YNX)) ? 0 : q->unit_n;
+        else if (kind == VGS_RAW) x = q->n;
+        sum += x;
+    }
+    free_elayout(&L);
+    return sum;
+}

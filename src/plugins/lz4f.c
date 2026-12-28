@@ -443,5 +443,6 @@ const vg_plugin vg_plugin_lz4f = {
     "LZ4 frame file (.lz4): its decoded bytes as one file; each compressed block kept as its ops (no literal), so any "
     "encoder's blocks are made again exactly",
     lz4f_recognise, lz4f_list, lz4f_decode, lz4f_encoded_size, lz4f_encoder_open, lz4f_encode, lz4f_encoder_close,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = NULL   /* not counted: the builder keeps its own rule */
 };

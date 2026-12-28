@@ -996,11 +996,18 @@ static int sf_encode(void *h, uint64_t at, void *buf, size_t n, char *err, size_
     return VG_OK;
 }
 
+/* record_kept (vgplugin.h): defined at the end of this file */
+static uint64_t sf_record_kept(const vg_reader *record);
+static uint64_t fs_record_kept(const vg_reader *record);
+static uint64_t fs_record_kept2(const vg_reader *record);
+static uint64_t fs_record_kept3(const vg_reader *record);
+
 const vg_plugin vg_plugin_unitysf = {
     VG_PLUGIN_ABI, "UNITYSF", 1,
     "Unity serialized file (.assets, levelN, globalgamemanagers, a bundle's CAB file), formats 9 to 22: its objects",
     sf_recognise, sf_list, sf_decode, sf_encoded_size, sf_encoder_open, sf_encode, sf_encoder_close,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = sf_record_kept
 };
 
 /* ================================================================================================================== */
@@ -1770,19 +1777,51 @@ const vg_plugin vg_plugin_unityfs = {
     VG_PLUGIN_ABI, "UNITYFS", 1,
     "UnityFS asset bundle, formats 6 to 8: its nodes (LZ4HC blocks made again by lz4 1.9.4 level 12, LZMA by the SDK 9.20)",
     fs_recognise, fs_list, fs_decode, fs_encoded_size, fs_encoder_open, fs_encode, fs_encoder_close,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = fs_record_kept
 };
 
 const vg_plugin vg_plugin_unityfs2 = {
     VG_PLUGIN_ABI, "UNITYFS", 2,
     "UnityFS asset bundle, formats 6 to 8: its nodes (LZ4HC blocks made again by lz4 1.9.4 level 12, LZMA by the SDK 9.20, a streamed LZMA block of up to 2 GiB a piece at a time)",
     fs_recognise, fs_list2, fs_decode2, fs_encoded_size2, fs_encoder_open2, fs_encode, fs_encoder_close,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = fs_record_kept2
 };
 
 const vg_plugin vg_plugin_unityfs3 = {
     VG_PLUGIN_ABI, "UNITYFS", 3,
     "UnityFS asset bundle, formats 6 to 8: its nodes (LZ4HC blocks by lz4 1.9.4 level 12, LZMA by the LZMA SDK 9.20 or 19.00 (Unity 2019.3 on), a streamed LZMA block of up to 2 GiB a piece at a time)",
     fs_recognise, fs_list3, fs_decode3, fs_encoded_size3, fs_encoder_open3, fs_encode, fs_encoder_close,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = fs_record_kept3
 };
+
+/* ---- record_kept (vgplugin.h). UNITYSF: the head and the kept gaps are layout: 0 once the record reads. UNITYFS: a block
+ * none of the encoders makes is RAW, its stored bytes kept; LZ4 and LZMA blocks are made from a setting (exact); the
+ * head, the tail and the index are layout. ---- */
+static uint64_t sf_record_kept(const vg_reader *record)
+{
+    char err[160];
+    uint64_t t[7];
+    sflayout L;
+    if (read_trailer(record, SF_MAGIC, t) != VG_OK) return UINT64_MAX;
+    int rc = sf_load_layout(record, t[1], &L, err, sizeof err);
+    sf_free_layout(&L);
+    return rc == VG_OK ? 0 : UINT64_MAX;
+}
+static uint64_t fs_record_kept_v(const vg_reader *record, uint32_t ver)
+{
+    char err[160];
+    uint64_t t[7];
+    fslayout L;
+    if (read_trailer(record, fs_magic(ver), t) != VG_OK) return UINT64_MAX;
+    if (fs_load_layout(record, t[1], &L, ver, err, sizeof err) != VG_OK) { fs_free_layout(&L); return UINT64_MAX; }
+    uint64_t kept = 0;
+    for (uint32_t k = 0; k < L.B.nb; ++k) if (L.B.b[k].kind == K_RAW) kept += L.B.b[k].csz;
+    fs_free_layout(&L);
+    return kept;
+}
+static uint64_t fs_record_kept(const vg_reader *record) { return fs_record_kept_v(record, 1); }
+static uint64_t fs_record_kept2(const vg_reader *record) { return fs_record_kept_v(record, 2); }
+static uint64_t fs_record_kept3(const vg_reader *record) { return fs_record_kept_v(record, 3); }

@@ -139,5 +139,6 @@ const vg_plugin vg_plugin_rarc = {
     VG_PLUGIN_ABI, "RARC", 1,
     "Nintendo GameCube/Wii archive (RARC: .arc, a Yaz0 .szs's content): its files stored",
     rarc_recognise, rarc_list, rarc_decode, rarc_encoded_size, rarc_encoder_open, vgs_encode, vgs_encoder_close,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = rarc_record_kept
 };

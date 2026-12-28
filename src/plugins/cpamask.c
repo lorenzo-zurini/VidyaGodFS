@@ -515,9 +515,17 @@ static int cpamask_encode(void *e, uint64_t at, void *buf, size_t n, char *err, 
 static void cpamask_encoder_close(void *e) { sr_enc_close(e); }
 
 /* ---- arc-codecs-b (12-22): Ubisoft CPA masks ---- */
+/* record_kept (vgplugin.h): defined at the end of this file */
+static uint64_t cpamask_record_kept(const vg_reader *record);
+
 const vg_plugin vg_plugin_cpamask = {
     VG_PLUGIN_ABI, "CPAMASK", 1,
     "Ubisoft CPA engine masked level files (Rayman 2 .sna and LEVELS0.DAT: the number mask; Tonic Trouble .sna .gpt .rtb .bls .ptx: the window mask): unmasked; record CPAMASK/1",
     cpamask_recognise, cpamask_list, cpamask_decode, cpamask_encoded_size, cpamask_encoder_open, cpamask_encode, cpamask_encoder_close,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = cpamask_record_kept
 };
+
+/* ---- record_kept (vgplugin.h): K_NUM (no record bytes) and K_WIN (the 10 key bytes) are made from parameters: exact;
+ * RAW (the seed, the random filler between tables) is layout ---- */
+static uint64_t cpamask_record_kept(const vg_reader *record) { return sr_record_kept(&SP, record, 3u, NULL); }

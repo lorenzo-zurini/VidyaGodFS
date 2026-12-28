@@ -224,6 +224,9 @@ static void *adv_encoder_open(const vg_reader *ct, const vg_reader *r, char *e, 
 static int adv_encode(void *enc, uint64_t at, void *buf, size_t n, char *e, size_t el) { return sr_enc_read(enc, at, buf, n, e, el); }
 static void adv_encoder_close(void *enc) { sr_enc_close(enc); }
 
+/* record_kept (vgplugin.h): defined at the end of this file */
+static uint64_t advinst_record_kept(const vg_reader *record);
+
 const vg_plugin vg_plugin_advinst = {
     VG_PLUGIN_ABI,
     "ADVINST",
@@ -237,5 +240,9 @@ const vg_plugin vg_plugin_advinst = {
     adv_encoder_open,
     adv_encode,
     adv_encoder_close,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = advinst_record_kept
 };
+
+/* ---- record_kept (vgplugin.h): K_XOR (no record bytes) is exact; the stub, files and table are layout ---- */
+static uint64_t advinst_record_kept(const vg_reader *record) { return sr_record_kept(&SP, record, 1u, NULL); }

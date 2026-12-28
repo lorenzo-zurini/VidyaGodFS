@@ -338,5 +338,6 @@ const vg_plugin vg_plugin_lzip = {
     "lzip file (.lz): its decoded bytes as one file; each member's LZMA stream made again by the LZMA SDK 9.20's encoder "
     "with lzip's settings when it can, else kept as it is",
     lzip_recognise, lzip_list, lzip_decode, lzip_encoded_size, lzip_encoder_open, lzip_encode, lzip_encoder_close,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = NULL   /* not counted: the builder keeps its own rule */
 };

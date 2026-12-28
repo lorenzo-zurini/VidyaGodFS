@@ -145,4 +145,6 @@ static int p3d_list(const vg_reader *c, vg_member_fn fn, void *user, char *err, 
 
 const vg_plugin vg_plugin_p3dpng = { VG_PLUGIN_ABI, "P3DPNG", 1,
                                      "Radical Pure3D file (.p3d, \"P3D\" FF): the whole PNG files of its image chunks",
-                                     p3d_recognise, p3d_list, NULL, NULL, NULL, NULL, NULL, 0, NULL, NULL, NULL, NULL };
+                                     p3d_recognise, p3d_list, NULL, NULL, NULL, NULL, NULL, 0, NULL, NULL, NULL, NULL,
+    .record_kept = NULL   /* listed only: no record */
+};

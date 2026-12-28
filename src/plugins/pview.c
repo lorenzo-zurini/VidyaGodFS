@@ -185,3 +185,25 @@ void vgpv_encoder_close(void *encoder)
     if (h->e) h->in->encoder_close(h->e);
     free(h);
 }
+
+/* ---- record_kept (vgplugin.h) -------------------------------------------------------------------------------------- */
+
+typedef struct pvinner { const vg_reader *rec; uint64_t n; } pvinner;
+static int pvinner_read(void *ctx, uint64_t at, void *buf, size_t n)
+{
+    const pvinner *h = (const pvinner *)ctx;
+    if (at > h->n || n > h->n - at) return VG_ERR;
+    return n ? h->rec->read(h->rec->ctx, at, buf, n) : VG_OK;
+}
+
+uint64_t vgpv_record_kept(const unsigned char magic[8], const vg_reader *record, uint64_t (*inner_kept)(const vg_reader *inner))
+{
+    char err[160];
+    vgpv_patch p[VGPV_MAX];
+    size_t np;
+    uint64_t inner_n;
+    if (!inner_kept || trailer(record, magic, "record_kept", p, &np, &inner_n, err, sizeof err) != 0) return UINT64_MAX;
+    pvinner h = { record, inner_n };
+    vg_reader inner = { &h, inner_n, pvinner_read };
+    return inner_kept(&inner);
+}

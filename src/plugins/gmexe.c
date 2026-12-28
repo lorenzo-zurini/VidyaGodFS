@@ -245,5 +245,6 @@ const vg_plugin vg_plugin_gmexe = {
     "Game Maker 5, 6, 7 and 8.1 games: the runner, the DLL and icon it carries (zlib), and the game data (game.gmd: "
     "inflated, still substituted; the GMDATA plugin reads it)",
     gmexe_recognise, gmexe_list, gmexe_decode, gmexe_encoded_size, gmexe_encoder_open, vgs_encode, vgs_encoder_close,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = gmexe_record_kept
 };

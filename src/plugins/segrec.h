@@ -126,6 +126,34 @@ int sr_enc_read(sr_enc *e, uint64_t at, void *buf, size_t n, char *err, size_t e
 void sr_enc_close(sr_enc *e);
 /* the head of an open encoder's record */
 const unsigned char *sr_enc_head(const sr_enc *e, size_t *n);
+/* the number of SR_KEEP segments in an open encoder's record (arc-lzoexact, 12-28: the layouts written under the no
+ * fallback ruling keep no bytes, so their encoders refuse a record with any) */
+uint64_t sr_enc_kept(const sr_enc *e);
+
+/* ---- record_kept (vgplugin.h) ------------------------------------------------------------------------------------- */
+
+/* How many record bytes of one coded segment are kept (a stream's ops, a model's body, corrections, a kept stream inside
+ * the segment's record bytes) rather than parameters: the plugin's classifier, for coded kinds whose segments are not all
+ * alike (a deflate unit's kind byte, a stored chunk's flag in arg). s: the segment (s->r_at, s->r_n: its record bytes,
+ * from the record's first byte); head: the record's head. At most s->r_n, or UINT64_MAX when its bytes do not read. */
+typedef uint64_t (*sr_kept_fn)(const sr_seg *s, const vg_reader *record, const unsigned char *head, size_t head_n);
+
+/* A record's kept bytes by its segments: SR_RAW and SR_STORED are layout (0); SR_KEEP keeps its n bytes; a coded segment
+ * of kind SR_CODED + k is EXACT (parameters only: 0) when bit k of exact is set, else fn's count when fn is given, else
+ * all its record bytes (a kind that keeps ops, a model's body or corrections). The table, head and trailer are layout.
+ * UINT64_MAX when the record is not this plugin's (P's trailer magic and kinds) or does not read as an encoder reads it. */
+uint64_t sr_record_kept(const sr_plugin *P, const vg_reader *record, uint64_t exact, sr_kept_fn fn);
+/* a deflate unit that fills a coded segment's record bytes after `skip` bytes and then `nv` varints of parameters
+ * (zwrap.c's kind 3: the zlib header's 2 bytes and one varint; a unit alone: 0 and 0): its kept bytes by
+ * vgu_record_kept (deflate.h), the parameters before it layout. For a plugin's own sr_kept_fn. */
+uint64_t sr_unit_kept(const sr_seg *s, const vg_reader *record, uint64_t skip, unsigned nv);
+
+/* a record's segments as an encoder reads them (*segs malloc'd, *ns of them; s->r_at from the record's first byte), for a
+ * plugin's record_kept that needs more than one segment at a time. VG_OK, or VG_ERR when it is not P's or does not read. */
+int sr_record_segs(const sr_plugin *P, const vg_reader *record, sr_seg **segs, uint64_t *ns);
+/* a coded segment's record bytes (malloc'd, s->r_n of them; NULL when they do not read or memory runs out): for a
+ * classifier that parses them (each is at most SR_MAX_SEG bytes) */
+unsigned char *sr_seg_bytes(const sr_seg *s, const vg_reader *record);
 
 /* ---- members ------------------------------------------------------------------------------------------------------- */
 

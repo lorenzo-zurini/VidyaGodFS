@@ -114,5 +114,6 @@ const vg_plugin vg_plugin_gm8data = {
     VG_PLUGIN_ABI, "GM8DATA", 1,
     "Game Maker 8.1 game data (its XOR off): the settings and the DLL it carries (zlib), and the game block (game.gm8)",
     gm8data_recognise, gm8data_list, gm8data_decode, gm8data_encoded_size, gm8data_encoder_open, vgs_encode, vgs_encoder_close,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = gm8data_record_kept
 };

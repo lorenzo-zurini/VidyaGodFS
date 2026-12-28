@@ -1415,7 +1415,16 @@ static int rco_decode(const vg_reader *c, vg_writer *content, vg_writer *record,
 
 /* ---- the encoders (segrec's) ------------------------------------------------------------------------------------- */
 
+/* record_kept (vgplugin.h): a K_ZLIB segment's deflate unit after the zlib header and a varint, a K_RAWD segment's after
+ * a varint (layout), kept unless it is a family unit (deflate.h); SR_KEEP keeps its bytes */
+static uint64_t zw_kept_seg(const sr_seg *s, const vg_reader *record, const unsigned char *head, size_t head_n)
+{
+    (void)head; (void)head_n;
+    return sr_unit_kept(s, record, s->kind == K_ZLIB ? 2 : 0, 1);
+}
+
 #define ENC_FNS(pfx, SP)                                                                                                       \
+    static uint64_t pfx##_record_kept(const vg_reader *rc) { return sr_record_kept(&SP, rc, 0, zw_kept_seg); }              \
     static uint64_t pfx##_encoded_size(const vg_reader *ct, const vg_reader *rc, char *err, size_t errlen) { return sr_encoded_size(&SP, ct, rc, err, errlen); } \
     static void *pfx##_encoder_open(const vg_reader *ct, const vg_reader *rc, char *err, size_t errlen) { return sr_enc_open(&SP, ct, rc, err, errlen); } \
     static int pfx##_encode(void *e, uint64_t at, void *buf, size_t n, char *err, size_t errlen) { return sr_enc_read(e, at, buf, n, err, errlen); } \
@@ -1436,21 +1445,24 @@ const vg_plugin vg_plugin_zlibwrap = {
     VG_PLUGIN_ABI, "ZLIBWRAP", 1,
     "a header then one zlib or raw deflate stream to the end (Infinity Engine MOSC/BAMC, PVRZ, Bloodlines .ttz, AoM l33t, AoE II data and scenarios, …): its decoded bytes",
     wrap_recognise, wrap_list, wrap_decode, wrap_encoded_size, wrap_encoder_open, wrap_encode, wrap_encoder_close,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = wrap_record_kept
 };
 
 const vg_plugin vg_plugin_iesav = {
     VG_PLUGIN_ABI, "IESAV", 1,
     "Infinity Engine saved game (\"SAV V1.0\": Baldur's Gate's .sav): its zlib entries by name",
     sav_recognise, sav_list, sav_decode, sav_encoded_size, sav_encoder_open, sav_encode, sav_encoder_close,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = sav_record_kept
 };
 
 const vg_plugin vg_plugin_h3lod = {
     VG_PLUGIN_ABI, "H3LOD", 1,
     "Heroes of Might and Magic III .lod archive (\"LOD\\0\"): its files, stored or zlib",
     lod_recognise, lod_list, lod_decode, lod_encoded_size, lod_encoder_open, lod_encode, lod_encoder_close,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = lod_record_kept
 };
 
 /* ---- arc-small3 (12-22) ---- */
@@ -1458,21 +1470,24 @@ const vg_plugin vg_plugin_sovl = {
     VG_PLUGIN_ABI, "SOVL", 1,
     "a StarForce protection program with a \"SOVL\" overlay (Vivisector's viviprot.exe): the program and its zlib resources by name",
     sovl_recognise, sovl_list, sovl_decode, sovl_encoded_size, sovl_encoder_open, sovl_encode, sovl_encoder_close,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = sovl_record_kept
 };
 
 const vg_plugin vg_plugin_ziploc = {
     VG_PLUGIN_ABI, "ZIPLOC", 1,
     "a head, then zip local entries back to back to the end with no central directory (Dwango's DW203.001: \"CP2\"): its files, stored or deflated",
     ziploc_recognise, ziploc_list, ziploc_decode, ziploc_encoded_size, ziploc_encoder_open, ziploc_encode, ziploc_encoder_close,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = ziploc_record_kept
 };
 
 const vg_plugin vg_plugin_rzip = {
     VG_PLUGIN_ABI, "RZIP", 1,
     "RetroArch's chunked zlib files (\"#RZIPv\\x01#\": its bitmap fonts, saves and states): the decoded bytes",
     rzip_recognise, rzip_list, rzip_decode, rzip_encoded_size, rzip_encoder_open, rzip_encode, rzip_encoder_close,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = rzip_record_kept
 };
 
 /* ---- arc-small3-b (12-22) ---- */
@@ -1480,7 +1495,8 @@ const vg_plugin vg_plugin_c4scn = {
     VG_PLUGIN_ABI, "C4SCN", 1,
     "Caesar IV scenario and saved game (.scn, .sco: a head, then \"ZLIB\" sections to the end): each section's decoded bytes",
     c4_recognise, c4_list, c4_decode, c4_encoded_size, c4_encoder_open, c4_encode, c4_encoder_close,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = c4_record_kept
 };
 
 /* ---- arc-small3-c (12-22) ---- */
@@ -1488,7 +1504,8 @@ const vg_plugin vg_plugin_ps3qrc = {
     VG_PLUGIN_ABI, "PS3QRC", 1,
     "PS3 system software QRC resources (\"QRCF\": a tree of file nodes over the data, stored or zlib): its files by id",
     qrc_recognise, qrc_list, qrc_decode, qrc_encoded_size, qrc_encoder_open, qrc_encode, qrc_encoder_close,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = qrc_record_kept
 };
 
 /* ---- arc-small3-d (12-22) ---- */
@@ -1496,14 +1513,16 @@ const vg_plugin vg_plugin_ps3qrc2 = {
     VG_PLUGIN_ABI, "PS3QRC", 2,
     "PS3 system software QRC, P3T theme and RAF scene resources (\"QRCF\", \"P3TF\", \"RAFO\": a tree of nodes over the data): every file a node points at, stored or zlib, by id",
     qrc2_recognise, qrc2_list, qrc2_decode, qrc_encoded_size, qrc_encoder_open, qrc_encode, qrc_encoder_close,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = qrc_record_kept
 };
 
 const vg_plugin vg_plugin_ps3rco = {
     VG_PLUGIN_ABI, "PS3RCO", 1,
     "PS3 system software RCO resources (\"FRP\\0\": a tree of typed entries, zlib or plain): its images and sounds by label, its strings per language and its tree",
     rco_recognise, rco_list, rco_decode, rco_encoded_size, rco_encoder_open, rco_encode, rco_encoder_close,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = rco_record_kept
 };
 
 /* ---- arc-small5-c (12-22): ICO's DATA.DF ------------------------------------------------------------------------- *
@@ -1631,6 +1650,7 @@ done:
 }
 
 static uint64_t icodf_encoded_size(const vg_reader *content, const vg_reader *record, char *err, size_t errlen) { return sr_encoded_size(&SP_ICODF, content, record, err, errlen); }
+static uint64_t icodf_record_kept(const vg_reader *record) { return sr_record_kept(&SP_ICODF, record, 0, zw_kept_seg); }
 static void *icodf_encoder_open(const vg_reader *content, const vg_reader *record, char *err, size_t errlen) { return sr_enc_open(&SP_ICODF, content, record, err, errlen); }
 static int icodf_encode(void *e, uint64_t at, void *buf, size_t n, char *err, size_t errlen) { return sr_enc_read(e, at, buf, n, err, errlen); }
 static void icodf_encoder_close(void *e) { sr_enc_close(e); }
@@ -1639,5 +1659,6 @@ const vg_plugin vg_plugin_icodf = {
     VG_PLUGIN_ABI, "ICODF", 1,
     "ICO (PS2) DATA.DF archive: a count, 40-byte named entries; its .DF files raw deflate streams (decoded), the rest stored; record ICODF/1",
     icodf_recognise, icodf_list, icodf_decode, icodf_encoded_size, icodf_encoder_open, icodf_encode, icodf_encoder_close,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = icodf_record_kept
 };

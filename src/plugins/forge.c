@@ -326,16 +326,34 @@ static void *forge2_encoder_open(const vg_reader *content, const vg_reader *reco
 static int forge_encode(void *e, uint64_t at, void *buf, size_t n, char *err, size_t errlen) { return sr_enc_read(e, at, buf, n, err, errlen); }
 static void forge_encoder_close(void *e) { sr_enc_close(e); }
 
+/* record_kept (vgplugin.h): defined at the end of this file */
+static uint64_t forge_record_kept(const vg_reader *record);
+static uint64_t forge2_record_kept(const vg_reader *record);
+
 const vg_plugin vg_plugin_forge = {
     VG_PLUGIN_ABI, "FORGE", 1,
     "Ubisoft .forge version 25 (Assassin's Creed): datafiles' LZO1X chunks kept as their ops (no LZO compressor: GPL), their checksums derived",
     forge_recognise, forge_list, forge_decode, forge_encoded_size, forge_encoder_open, forge_encode, forge_encoder_close,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = forge_record_kept
 };
 
 const vg_plugin vg_plugin_forge2 = {
     VG_PLUGIN_ABI, "FORGE", 2,
     "Ubisoft .forge version 25 (Assassin's Creed): datafiles' LZO1X chunks by the LZ model (lzmodel.h), else their ops; checksums derived",
     forge_recognise, forge_list, forge2_decode, forge2_encoded_size, forge2_encoder_open, forge_encode, forge_encoder_close,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = forge2_record_kept
 };
+
+/* ---- record_kept (vgplugin.h): a CHUNK or CHUNKM segment keeps its ops or model body; a stored chunk's record (arg
+ * bit 0) and a kept checksum (arg bit 1: 4 bytes) are layout ---- */
+static uint64_t forge_kept_seg(const sr_seg *s, const vg_reader *record, const unsigned char *head, size_t head_n)
+{
+    (void)record; (void)head; (void)head_n;
+    uint64_t ck = (s->arg & 2) ? 4 : 0;
+    if (s->arg & 1) return 0;
+    return s->r_n >= ck ? s->r_n - ck : UINT64_MAX;
+}
+static uint64_t forge_record_kept(const vg_reader *record) { return sr_record_kept(&SP, record, 0, forge_kept_seg); }
+static uint64_t forge2_record_kept(const vg_reader *record) { return sr_record_kept(&SP2, record, 0, forge_kept_seg); }

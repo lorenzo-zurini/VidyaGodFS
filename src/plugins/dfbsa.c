@@ -125,5 +125,6 @@ const vg_plugin vg_plugin_dfbsa = {
     VG_PLUGIN_ABI, "DFBSA", 1,
     "The Elder Scrolls II: Daggerfall's .BSA (a count, a directory type, the files' data, a directory of names or numbers and sizes at the end)",
     df_recognise, df_list, NULL, NULL, NULL, NULL, NULL,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = NULL   /* listed only: no record */
 };

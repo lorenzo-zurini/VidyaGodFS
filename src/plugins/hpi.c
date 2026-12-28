@@ -659,9 +659,24 @@ static int hpi_encode(void *e, uint64_t at, void *buf, size_t n, char *err, size
 static void hpi_encoder_close(void *e) { sr_enc_close(e); }
 
 /* ---- stage2-archives (12-16): Total Annihilation's and Kingdoms' HPI ---- */
+/* record_kept (vgplugin.h): defined at the end of this file */
+static uint64_t hpi_record_kept(const vg_reader *record);
+
 const vg_plugin vg_plugin_hpi = {
     VG_PLUGIN_ABI, "HPI", 1,
     "Cavedog HAPI archive (Total Annihilation .hpi .ufo .ccx .gp3, Kingdoms .hpi .kmp): keyed and scrambled SQSH chunks, LZ77 made again as Cavedog's packer made it, zlib by its unit",
     hpi_recognise, hpi_list, hpi_decode, hpi_encoded_size, hpi_encoder_open, hpi_encode, hpi_encoder_close,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = hpi_record_kept
 };
+
+/* ---- record_kept (vgplugin.h): K_KEYED (no record bytes) and an LZ77 K_CHUNK (the bytes after the end marker) are
+ * exact; a zlib K_CHUNK keeps its deflate unit unless it is a family unit (after the zlib header and two varints:
+ * layout); SR_KEEP keeps its bytes ---- */
+static uint64_t hpi_kept_seg(const sr_seg *s, const vg_reader *record, const unsigned char *head, size_t head_n)
+{
+    (void)head; (void)head_n;
+    if (s->kind != K_CHUNK || (s->arg & 3) != M_ZLIB) return 0;
+    return sr_unit_kept(s, record, 2, 2);
+}
+static uint64_t hpi_record_kept(const vg_reader *record) { return sr_record_kept(&SP, record, 0, hpi_kept_seg); }

@@ -1451,4 +1451,5 @@ const vg_plugin vg_plugin_chd = {
     "MAME CHD v5 (cdlz, cdzl, cdfl, lzma, zlib, huff, flac hunks): CD tracks or the logical image",
     chd_recognise, chd_list, chd_decode, chd_encoded_size, chd_encoder_open, chd_encode, chd_encoder_close,
     0, NULL, NULL, NULL, NULL,
+    .record_kept = NULL   /* not counted: the builder keeps its own rule */
 };

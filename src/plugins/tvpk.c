@@ -111,5 +111,6 @@ const vg_plugin vg_plugin_tvpk = {
     VG_PLUGIN_ABI, "TVPK", 1,
     "Troika VPK pack (Vampire: The Masquerade - Bloodlines' packNNN.vpk; not Valve's VPK): its files stored",
     tvpk_recognise, tvpk_list, tvpk_decode, tvpk_encoded_size, tvpk_encoder_open, vgs_encode, vgs_encoder_close,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = tvpk_record_kept
 };

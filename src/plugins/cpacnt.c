@@ -322,9 +322,16 @@ static int cpacnt_encode(void *e, uint64_t at, void *buf, size_t n, char *err, s
 static void cpacnt_encoder_close(void *e) { sr_enc_close(e); }
 
 /* ---- arc-codecs (12-21): Ubisoft CPA's .cnt archives ---- */
+/* record_kept (vgplugin.h): defined at the end of this file */
+static uint64_t cpacnt_record_kept(const vg_reader *record);
+
 const vg_plugin vg_plugin_cpacnt = {
     VG_PLUGIN_ABI, "CPACNT", 1,
     "Ubisoft CPA .cnt archive (Rayman 2, Tonic Trouble Textures.cnt, Vignette.cnt): its files unmasked; record CPACNT/1",
     cpacnt_recognise, cpacnt_list, cpacnt_decode, cpacnt_encoded_size, cpacnt_encoder_open, cpacnt_encode, cpacnt_encoder_close,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = cpacnt_record_kept
 };
+
+/* ---- record_kept (vgplugin.h): K_XOR (its key the arg, no record bytes) is exact ---- */
+static uint64_t cpacnt_record_kept(const vg_reader *record) { return sr_record_kept(&SP, record, 1u, NULL); }

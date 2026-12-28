@@ -192,10 +192,17 @@ static void *isioux_encoder_open(const vg_reader *content, const vg_reader *reco
 static int isioux_encode(void *e, uint64_t at, void *buf, size_t n, char *err, size_t errlen) { return sr_enc_read(e, at, buf, n, err, errlen); }
 static void isioux_encoder_close(void *e) { sr_enc_close(e); }
 
+/* record_kept (vgplugin.h): defined at the end of this file */
+static uint64_t isioux_record_kept(const vg_reader *record);
+
 const vg_plugin vg_plugin_isioux = {
     VG_PLUGIN_ABI, "ISIOUX", 1,
     "I-Sioux (Youda) game programs (Governor of Poker 2): the player and the files its project carries, their keystream "
     "taken off (Flash movies, plug-in programs, music, the icon's zlib stream)",
     isioux_recognise, isioux_list, isioux_decode, isioux_encoded_size, isioux_encoder_open, isioux_encode, isioux_encoder_close,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = isioux_record_kept
 };
+
+/* ---- record_kept (vgplugin.h): K_XOR (no record bytes) is exact; the project's structure is RAW (layout) ---- */
+static uint64_t isioux_record_kept(const vg_reader *record) { return sr_record_kept(&SP, record, 1u, NULL); }

@@ -77,11 +77,15 @@ static int fo_recognise(const vg_reader *c)
 
 VGS_PLUGIN_CALLS(fo, parse, MAGIC, WHO, 0)
 
+/* record_kept (vgplugin.h): defined at the end of this file */
+static uint64_t fodat1_record_kept(const vg_reader *record);
+
 const vg_plugin vg_plugin_fodat2 = {
     VG_PLUGIN_ABI, "FODAT2", 1,
     "Fallout 2 data file (.dat: master.dat, critter.dat, patch000.dat, mods): files stored or zlib, made again by the zlib family",
     fo_recognise, fo_list, fo_decode, fo_encoded_size, fo_encoder_open, vgs_encode, vgs_encoder_close,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = fo_record_kept
 };
 
 /* ---- FODAT1: Fallout 1's data files ---------------------------------------------------------------------------------
@@ -348,5 +352,10 @@ const vg_plugin vg_plugin_fodat1 = {
     VG_PLUGIN_ABI, "FODAT1", 1,
     "Fallout 1 data file (MASTER.DAT, CRITTER.DAT): files stored or LZSS blocks, made again by Okumura's LZSS",
     f1_recognise, f1_list, f1_decode, f1_encoded_size, f1_encoder_open, vgsc_read, vgsc_close,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = fodat1_record_kept
 };
+
+/* ---- record_kept (vgplugin.h): FODAT1's record is segs.h's (vgsc_record_kept); FODAT2's is vgseg.h's (fo_record_kept,
+ * from VGS_PLUGIN_CALLS) ---- */
+static uint64_t fodat1_record_kept(const vg_reader *record) { return vgsc_record_kept(record, MAGIC1); }

@@ -561,3 +561,25 @@ void xs_encoder_close(void *encoder)
     free(e->cache);
     free(e);
 }
+
+/* ---- record_kept (vgplugin.h) -------------------------------------------------------------------------------------- */
+
+uint64_t xs_record_kept(const char magic[8], const vg_reader *record, uint64_t exact, xs_kept_fn fn)
+{
+    char err[256];
+    layout L;
+    uint64_t cs, cos;
+    if (read_record(magic, record, XS_MAX_KINDS + 1, &L, &cs, &cos, "record_kept", err, sizeof err) != VG_OK) return UINT64_MAX;
+    uint64_t sum = 0;
+    for (size_t k = 0; k < L.ns; ++k) {
+        const seg *s = &L.s[k];
+        if (s->type == S_GAP && s->kind) sum += s->n;                                      /* a RAW piece */
+        else if (s->type == S_CODED && !(s->kind < 64 && (exact >> s->kind & 1))) {
+            uint64_t x = fn ? fn(s->kind, record, s->rat, s->plen) : s->plen;
+            if (x > s->plen) { sum = UINT64_MAX; break; }
+            sum += x;
+        }
+    }
+    free(L.s);
+    return sum;
+}

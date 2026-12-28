@@ -125,5 +125,6 @@ const vg_plugin vg_plugin_dk2tex = {
     VG_PLUGIN_ABI, "DK2TEX", 1,
     "Dungeon Keeper 2's texture cache EngineTextures.dat (side 1: its EngineTextures.dir): every texture a range of the .dat, named by the .dir",
     dk2tex_recognise, NULL, NULL, NULL, NULL, NULL, NULL,
-    1, dk2tex_list, NULL, NULL, NULL
+    1, dk2tex_list, NULL, NULL, NULL,
+    .record_kept = NULL   /* listed only: no record */
 };

@@ -228,5 +228,6 @@ const vg_plugin vg_plugin_ufospk = {
     VG_PLUGIN_ABI, "UFOSPK", 1,
     "X-COM run-length coded 320 x 200 picture (UFO's .SPK, UFOGRAPH's .PCK without a .TAB): the picture decoded, its codes kept",
     spk_recognise, spk_list, spk_decode, spk_encoded_size, spk_encoder_open, spk_encode, spk_encoder_close,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = NULL   /* not counted: the builder keeps its own rule */
 };

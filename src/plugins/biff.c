@@ -432,7 +432,8 @@ const vg_plugin vg_plugin_erf2 = {
     NULL,
     NULL,
     NULL,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = NULL   /* listed only: no record */
 };
 
 const vg_plugin vg_plugin_erf = {
@@ -447,7 +448,8 @@ const vg_plugin vg_plugin_erf = {
     NULL,
     NULL,
     NULL,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = NULL   /* listed only: no record */
 };
 
 const vg_plugin vg_plugin_biff = {
@@ -462,7 +464,8 @@ const vg_plugin vg_plugin_biff = {
     NULL,
     NULL,
     NULL,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = NULL   /* listed only: no record */
 };
 
 const vg_plugin vg_plugin_biffkey = {
@@ -477,5 +480,6 @@ const vg_plugin vg_plugin_biffkey = {
     NULL,
     NULL,
     NULL,
-    1, biffkey_list_sides, NULL, NULL, NULL
+    1, biffkey_list_sides, NULL, NULL, NULL,
+    .record_kept = NULL   /* listed only: no record */
 };

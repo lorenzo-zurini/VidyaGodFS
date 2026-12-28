@@ -382,7 +382,8 @@ const vg_plugin vg_plugin_fr3 = {
     VG_PLUGIN_ABI, "FR3", 1,
     "OpenGOAL .fr3 (an 8-byte decoded size, then a zstd frame): its decoded bytes as one file, the frame as ZSTD 1 keeps it",
     fr3_recognise, fr3_list, fr3_decode, fr3_encoded_size, fr3_encoder_open, fr3_encode, fr3_encoder_close,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = NULL   /* not counted: the builder keeps its own rule */
 };
 
 const vg_plugin vg_plugin_fr32 = {
@@ -390,5 +391,6 @@ const vg_plugin vg_plugin_fr32 = {
     "OpenGOAL .fr3 (an 8-byte decoded size, then a zstd frame): its decoded bytes as one file, the frame made again by zstd "
     "1.5.0 at level 1 as OpenGOAL made it (else kept as ZSTD 1 keeps it)",
     fr3_recognise, fr3_list, fr32_decode, fr32_encoded_size, fr32_encoder_open, fr32_encode, fr32_encoder_close,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = NULL   /* not counted: the builder keeps its own rule */
 };

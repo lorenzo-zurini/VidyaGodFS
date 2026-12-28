@@ -233,6 +233,10 @@ static void *arj_encoder_open2(const vg_reader *ct, const vg_reader *r, char *e,
 static int arj_encode(void *enc, uint64_t at, void *buf, size_t n, char *e, size_t el) { return sr_enc_read(enc, at, buf, n, e, el); }
 static void arj_encoder_close(void *enc) { sr_enc_close(enc); }
 
+/* record_kept (vgplugin.h): defined at the end of this file */
+static uint64_t arj_record_kept(const vg_reader *record);
+static uint64_t arj2_record_kept(const vg_reader *record);
+
 const vg_plugin vg_plugin_arj = {
     VG_PLUGIN_ABI,
     "ARJ",
@@ -245,7 +249,8 @@ const vg_plugin vg_plugin_arj = {
     arj_encoder_open,
     arj_encode,
     arj_encoder_close,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = arj_record_kept
 };
 
 const vg_plugin vg_plugin_arj2 = {
@@ -260,5 +265,10 @@ const vg_plugin vg_plugin_arj2 = {
     arj_encoder_open2,
     arj_encode,
     arj_encoder_close,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = arj2_record_kept
 };
+
+/* ---- record_kept (vgplugin.h): the coded kind keeps an ARJLZ record (the stream's parse); SR_KEEP its bytes ---- */
+static uint64_t arj_record_kept(const vg_reader *record) { return sr_record_kept(&SP, record, 0, NULL); }
+static uint64_t arj2_record_kept(const vg_reader *record) { return sr_record_kept(&SP2, record, 0, NULL); }

@@ -308,7 +308,8 @@ const vg_plugin vg_plugin_peovl = {
     "Windows program with archives after its sections: a WiX Burn bundle's cabinet containers, a 7-Zip self-extractor's "
     "7z archive; the program and each archive as ranges of the file",
     peovl_recognise, peovl_list, NULL, NULL, NULL, NULL, NULL,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = NULL   /* listed only: no record */
 };
 
 const vg_plugin vg_plugin_peovl2 = {
@@ -316,7 +317,8 @@ const vg_plugin vg_plugin_peovl2 = {
     "Windows program with archives after its sections, as version 1, and a WinRAR self-extractor's RAR archive and a "
     "zero-padded ZIP self-extractor's archive (WinZip's, NE or PE); the program and each archive as ranges of the file",
     peovl_recognise2, peovl_list2, NULL, NULL, NULL, NULL, NULL,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = NULL   /* listed only: no record */
 };
 
 const vg_plugin vg_plugin_peovl3 = {
@@ -324,5 +326,6 @@ const vg_plugin vg_plugin_peovl3 = {
     "Windows program with archives after its sections, as version 2, and a cabinet appended after the sections (WiX "
     "DTF's self-extracting custom actions); the program and each archive as ranges of the file",
     peovl_recognise3, peovl_list3, NULL, NULL, NULL, NULL, NULL,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = NULL   /* listed only: no record */
 };

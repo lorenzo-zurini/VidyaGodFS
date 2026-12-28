@@ -109,9 +109,16 @@ static int aklz_encode(void *e, uint64_t at, void *buf, size_t n, char *err, siz
 static void aklz_encoder_close(void *e) { sr_enc_close(e); }
 
 /* ---- arc-codecs (12-21): Sega's AKLZ ---- */
+/* record_kept (vgplugin.h): defined at the end of this file */
+static uint64_t aklz_record_kept(const vg_reader *record);
+
 const vg_plugin vg_plugin_aklz = {
     VG_PLUGIN_ABI, "AKLZ", 1,
     "Sega AKLZ compressed file (Skies of Arcadia Legends): its LZSS made again as LZSS.C makes it; record AKLZ/1",
     aklz_recognise, aklz_list, aklz_decode, aklz_encoded_size, aklz_encoder_open, aklz_encode, aklz_encoder_close,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = aklz_record_kept
 };
+
+/* ---- record_kept (vgplugin.h): K_LZ is lzsst_ok_abs's stream (no record bytes): exact; SR_KEEP keeps its bytes ---- */
+static uint64_t aklz_record_kept(const vg_reader *record) { return sr_record_kept(&SP, record, 1u, NULL); }

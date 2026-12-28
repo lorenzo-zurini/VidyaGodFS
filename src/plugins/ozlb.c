@@ -633,6 +633,10 @@ static int ozlb_encode(void *h, uint64_t at, void *buf, size_t n, char *err, siz
 
 static void ozlb_encoder_close(void *h) { oenc_free(h); }
 
+/* record_kept (vgplugin.h): defined at the end of this file */
+static uint64_t ozlb_record_kept(const vg_reader *record);
+static uint64_t ozlb2_record_kept(const vg_reader *record);
+
 const vg_plugin vg_plugin_ozlb = {
     VG_PLUGIN_ABI,
     "OZLB",
@@ -645,7 +649,8 @@ const vg_plugin vg_plugin_ozlb = {
     ozlb_encoder_open,
     ozlb_encode,
     ozlb_encoder_close,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = ozlb_record_kept
 };
 
 const vg_plugin vg_plugin_ozlb2 = {
@@ -660,5 +665,28 @@ const vg_plugin vg_plugin_ozlb2 = {
     ozlb2_encoder_open,
     ozlb_encode,
     ozlb_encoder_close,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = ozlb2_record_kept
 };
+
+/* ---- record_kept (vgplugin.h): an LZO1X chunk's ops (K_LZO) and an LZM chunk's model body (version 2) are kept, and so
+ * is a RAW chunk's body (its compressed bytes); stored chunks, padding and the tail are layout ---- */
+static uint64_t ozlb_kept(const vg_reader *record, const unsigned char *magic)
+{
+    char err[160];
+    unsigned char h[REC_HDR];
+    if (rd(record, 0, h, REC_HDR) != VG_OK) return UINT64_MAX;
+    vg_reader none = { NULL, rd64(h + 16), NULL };   /* the content's size as the record states it: never read */
+    oenc *e = load(&none, record, magic, err, sizeof err);
+    if (!e) return UINT64_MAX;
+    uint64_t kept = 0;
+    for (uint64_t k = 0; k < e->L.nchunks; ++k) {
+        const ochunk *q = &e->L.ch[k];
+        if (q->kind == K_LZO || q->kind == K_LZM) kept += q->ops_n;
+        else if (q->kind == K_RAW) kept += q->body_n;
+    }
+    oenc_free(e);
+    return kept;
+}
+static uint64_t ozlb_record_kept(const vg_reader *record) { return ozlb_kept(record, MAGIC); }
+static uint64_t ozlb2_record_kept(const vg_reader *record) { return ozlb_kept(record, MAGIC2); }

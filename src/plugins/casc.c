@@ -305,12 +305,16 @@ int vg_casc_stats(const vg_reader *c, uint64_t out[12], char *err, size_t errlen
     return VG_OK;
 }
 
+/* record_kept (vgplugin.h): defined at the end of this file */
+static uint64_t casc2_record_kept(const vg_reader *record);
+
 const vg_plugin vg_plugin_casc = {
     VG_PLUGIN_ABI, "CASC", 1,
     "Blizzard CASC data file (Data/data/data.NNN): every BLTE entry of plain and zlib chunks as its decoded file, named by "
     "its encoding key; encrypted and other entries kept as they are, unlisted; free space's zeros from the content",
     casc_recognise, casc_list, casc_decode, casc_encoded_size, casc_encoder_open, vgs_encode, vgs_encoder_close,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = casc_record_kept
 };
 
 /* ---- version 2: paths from the storage's TVFS files ---------------------------------------------------------- */
@@ -664,5 +668,9 @@ const vg_plugin vg_plugin_casc2 = {
     "Blizzard CASC data file (side inputs: the build configuration, then the storage's two data files): every BLTE entry "
     "of plain and zlib chunks as its decoded file under each game path the storage's TVFS tables give it (else its key)",
     casc_recognise, NULL, NULL, NULL, NULL, vgs_encode, vgs_encoder_close,
-    3, casc2_list_sides, casc2_decode_sides, casc2_encoded_size_sides, casc2_encoder_open_sides
+    3, casc2_list_sides, casc2_decode_sides, casc2_encoded_size_sides, casc2_encoder_open_sides,
+    .record_kept = casc2_record_kept
 };
+
+/* ---- record_kept (vgplugin.h) of version 2's records (vgseg.h's, magic MAGIC2); version 1's is VGS_ENCODERS' ---- */
+static uint64_t casc2_record_kept(const vg_reader *record) { return vgs_record_kept(MAGIC2, record); }

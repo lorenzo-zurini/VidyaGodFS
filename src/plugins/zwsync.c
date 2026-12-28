@@ -285,9 +285,25 @@ static void v2_encoder_close(void *v)
     free(e);
 }
 
+/* record_kept (vgplugin.h): defined at the end of this file */
+static uint64_t v2_record_kept(const vg_reader *record);
+
 const vg_plugin vg_plugin_zlibwrap2 = {
     VG_PLUGIN_ABI, "ZLIBWRAP", 2,
     "a header then one zlib or raw deflate stream to the end, as version 1, or a zlib stream ending in a sync flush with no end (Bejeweled's drm.swf): its decoded bytes",
     v2_recognise, v2_list, v2_decode, v2_encoded_size, v2_encoder_open, v2_encode, v2_encoder_close,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = v2_record_kept
 };
+
+/* ---- record_kept (vgplugin.h): a ZLIBWRAP/2 record is the header and a zlib setting (layout and parameters): 0; any other
+ * record is version 1's, counted by version 1 ---- */
+static uint64_t v2_record_kept(const vg_reader *record)
+{
+    zs_rec r;
+    unsigned char t[ZS_TRAILER];
+    int is2 = record->size >= ZS_TRAILER && rd(record, record->size - ZS_TRAILER, t, ZS_TRAILER) && !memcmp(t + 24, ZS_MAGIC, 8);
+    if (!is2) return V1->record_kept ? V1->record_kept(record) : UINT64_MAX;
+    vg_reader none = { NULL, le64(t + 8), NULL };   /* the content's size as the trailer states it: never read */
+    return zs_read(&none, record, &r) ? 0 : UINT64_MAX;
+}

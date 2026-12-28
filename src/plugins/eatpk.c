@@ -177,11 +177,17 @@ static int tpk_list(const vg_reader *c, vg_member_fn fn, void *user, char *err, 
     return rc;
 }
 
+/* record_kept (vgplugin.h): defined at the end of this file */
+static uint64_t tpk2_record_kept(const vg_reader *record);
+static uint64_t tpk3_record_kept(const vg_reader *record);
+static uint64_t ealzc_record_kept(const vg_reader *record);
+
 const vg_plugin vg_plugin_eatpk = {
     VG_PLUGIN_ABI, "EATPK", 1,
     "EA bChunk texture pack (NFS Underground 2 / Most Wanted TEXTURES.BIN, VINYLS.BIN): each texture's HUFF or JDLZ block a unit",
     tpk_recognise, tpk_list, NULL, NULL, NULL, NULL, NULL,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = NULL   /* listed only: no record */
 };
 
 /* ---- EATPK 2: the blocks decoded ------------------------------------------------------------------------------------
@@ -330,7 +336,8 @@ const vg_plugin vg_plugin_eatpk2 = {
     VG_PLUGIN_ABI, "EATPK", 2,
     "EA bChunk texture pack (NFS Underground 2 / Most Wanted): every texture's HUFF or JDLZ block decoded and made again exactly",
     tpk_recognise, tpk2_list, tpk2_decode, tpk2_encoded_size, tpk2_encoder_open, xs_encode, xs_encoder_close,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = tpk2_record_kept
 };
 
 /* ---- EATPK 3: the blocks made again by EA's own encoders -----------------------------------------------------------
@@ -424,7 +431,8 @@ const vg_plugin vg_plugin_eatpk3 = {
     VG_PLUGIN_ABI, "EATPK", 3,
     "EA bChunk texture pack (NFS Underground 2 / Most Wanted): every texture's HUFF or JDLZ block decoded, made again by EA's own encoders",
     tpk_recognise, tpk2_list, tpk3_decode, tpk3_encoded_size, tpk3_encoder_open, xs_encode, xs_encoder_close,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = tpk3_record_kept
 };
 
 /* ---- EATPK 4: uncompressed texture packs, and texture packs inside other bChunk files (arc-src3, 12-24) ---------------
@@ -597,7 +605,8 @@ const vg_plugin vg_plugin_eatpk4 = {
     "EA bChunk texture packs (NFS Underground, Underground 2, Most Wanted), compressed or not, alone or inside bundles: every "
     "texture listed, HUFF and JDLZ blocks decoded and made again by EA's own encoders",
     tpk4_recognise, tpk4_list, tpk4_decode, tpk3_encoded_size, tpk3_encoder_open, xs_encode, xs_encoder_close,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = tpk3_record_kept
 };
 
 /* ---- EALZC 1: a whole file in one JDLZ block (arc-src3, 12-24) ---------------------------------------------------------
@@ -662,5 +671,21 @@ const vg_plugin vg_plugin_ealzc = {
     VG_PLUGIN_ABI, "EALZC", 1,
     "EA .lzc (NFS Underground 2 / Most Wanted): a whole bundle in one JDLZ block, decoded and made again by EA's own encoder",
     lzc_recognise, lzc_list, lzc_decode, lzc_encoded_size, lzc_encoder_open, xs_encode, xs_encoder_close,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = ealzc_record_kept
 };
+
+/* ---- record_kept (vgplugin.h). EATPK/2: a HUFF block's parameters hold the tokens its encoder chose otherwise and a
+ * JDLZ block's its ops: kept. EATPK/3 (versions 3 and 4) and EALZC/1: a block's parameters begin with a mode byte, 0
+ * when EA's own encoder makes it (exact: the byte past the source at most), 1 when version 2's parameters follow (kept);
+ * RAW blocks keep their bytes. ---- */
+static uint64_t tpk3_kept_piece(uint32_t kind, const vg_reader *record, uint64_t at, uint64_t pn)
+{
+    (void)kind;
+    unsigned char m;
+    if (pn < 1 || rd(record, at, &m, 1) != VG_OK || m > 1) return UINT64_MAX;
+    return m ? pn - 1 : 0;
+}
+static uint64_t tpk2_record_kept(const vg_reader *record) { return xs_record_kept(MAGIC2, record, 0, NULL); }
+static uint64_t tpk3_record_kept(const vg_reader *record) { return xs_record_kept(MAGIC3, record, 0, tpk3_kept_piece); }
+static uint64_t ealzc_record_kept(const vg_reader *record) { return xs_record_kept(MAGICZ, record, 0, tpk3_kept_piece); }

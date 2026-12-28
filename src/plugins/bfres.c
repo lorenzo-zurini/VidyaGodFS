@@ -385,7 +385,8 @@ const vg_plugin vg_plugin_bfres = {
     "NintendoWare Switch model resource (.bfres; Mario Kart 8 Deluxe, Breath of the Wild): its external files (the "
     "embedded BNTX, shader archive) and its vertex and index buffers stored",
     bfres_recognise, bfres_list, bfres_decode, bfres_encoded_size, bfres_encoder_open, vgs_encode, vgs_encoder_close,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = bfres_record_kept
 };
 
 VGS_PLUGIN_CALLS(bfres2, bfres2_parse, MAGIC_BFRES2, "bfres", 0)
@@ -396,7 +397,8 @@ const vg_plugin vg_plugin_bfres2 = {
     "(skeletal, material, bone visibility, shape, scene: the cameras' .bcamanim) a member, its own structures one range; "
     "its external files (the embedded BNTX, shader archive) and its vertex and index buffers stored",
     bfres_recognise, bfres2_list, bfres2_decode, bfres2_encoded_size, bfres2_encoder_open, vgs_encode, vgs_encoder_close,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = bfres2_record_kept
 };
 
 /* ---- BNTX ----------------------------------------------------------------------------------------------------- */
@@ -462,5 +464,6 @@ const vg_plugin vg_plugin_bntx = {
     "NintendoWare Switch texture archive (.bntx, and a BFRES's textures.bntx): each texture's image (every mip level) "
     "stored",
     bntx_recognise, bntx_list, bntx_decode, bntx_encoded_size, bntx_encoder_open, vgs_encode, vgs_encoder_close,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = bntx_record_kept
 };

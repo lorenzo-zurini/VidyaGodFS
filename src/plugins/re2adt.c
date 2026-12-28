@@ -268,16 +268,32 @@ static uint64_t bin_encoded_size(const vg_reader *content, const vg_reader *reco
 static void *bin_encoder_open(const vg_reader *content, const vg_reader *record, char *err, size_t errlen) { return sr_enc_open(&SPB, content, record, err, errlen); }
 
 /* ---- arc-codecs2 (12-22): Resident Evil 2 PC ---- */
+/* record_kept (vgplugin.h): defined at the end of this file */
+static uint64_t adt_record_kept(const vg_reader *record);
+static uint64_t bin_record_kept(const vg_reader *record);
+
 const vg_plugin vg_plugin_re2adt = {
     VG_PLUGIN_ABI, "RE2ADT", 1,
     "Resident Evil 2 (PC) .adt file: Capcom's LZ + Huffman stream decoded, made again from its code lengths and parse fixes; record RE2ADT/1",
     adt_recognise, adt_list, adt_decode, adt_encoded_size, adt_encoder_open, re2_encode, re2_encoder_close,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = adt_record_kept
 };
 
 const vg_plugin vg_plugin_re2bin2 = {
     VG_PLUGIN_ABI, "RE2BIN", 2,
     "Resident Evil 2 (PC) offset-table file (Common/bin): every entry's LZ + Huffman stream decoded; record RE2BIN/2",
     bin_recognise, bin_list, bin_decode, bin_encoded_size, bin_encoder_open, re2_encode, re2_encoder_close,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = bin_record_kept
 };
+
+/* ---- record_kept (vgplugin.h): a K_RE2 segment's re2lz record keeps the 4 skipped bytes (layout), then each block's
+ * code-length bits and the parse's fixes against the predictor (kept); SR_KEEP keeps its bytes ---- */
+static uint64_t re2_kept_seg(const sr_seg *s, const vg_reader *record, const unsigned char *head, size_t head_n)
+{
+    (void)record; (void)head; (void)head_n;
+    return s->r_n >= 4 ? s->r_n - 4 : UINT64_MAX;
+}
+static uint64_t adt_record_kept(const vg_reader *record) { return sr_record_kept(&SPA, record, 0, re2_kept_seg); }
+static uint64_t bin_record_kept(const vg_reader *record) { return sr_record_kept(&SPB, record, 0, re2_kept_seg); }

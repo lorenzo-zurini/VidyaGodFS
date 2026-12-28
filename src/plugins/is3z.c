@@ -243,9 +243,17 @@ static void *is3z_encoder_open(const vg_reader *content, const vg_reader *record
 static int is3z_encode(void *e, uint64_t at, void *buf, size_t n, char *err, size_t errlen) { return sr_enc_read(e, at, buf, n, err, errlen); }
 static void is3z_encoder_close(void *e) { sr_enc_close(e); }
 
+/* record_kept (vgplugin.h): defined at the end of this file */
+static uint64_t is3z_record_kept(const vg_reader *record);
+
 const vg_plugin vg_plugin_is3z = {
     VG_PLUGIN_ABI, "IS3Z", 1,
     "InstallShield 3 Z archive (_SETUP.LIB): the files exploded, made again by PKWARE's implode",
     is3z_recognise, is3z_list, is3z_decode, is3z_encoded_size, is3z_encoder_open, is3z_encode, is3z_encoder_close,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = is3z_record_kept
 };
+
+/* ---- record_kept (vgplugin.h): K_IMP is PKWARE's implode with the stream's mode, its record the few bytes after the
+ * end marker (layout): exact; SR_KEEP (an InstallShield 3 stream implode does not make) keeps its bytes ---- */
+static uint64_t is3z_record_kept(const vg_reader *record) { return sr_record_kept(&SP, record, 1u, NULL); }

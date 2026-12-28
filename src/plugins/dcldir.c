@@ -208,10 +208,18 @@ static void *dcldir_encoder_open(const vg_reader *content, const vg_reader *reco
 static int dcldir_encode(void *e, uint64_t at, void *buf, size_t n, char *err, size_t errlen) { return sr_enc_read(e, at, buf, n, err, errlen); }
 static void dcldir_encoder_close(void *e) { sr_enc_close(e); }
 
+/* record_kept (vgplugin.h): defined at the end of this file */
+static uint64_t dcldir_record_kept(const vg_reader *record);
+
 const vg_plugin vg_plugin_dcldir = {
     VG_PLUGIN_ABI, "DCLDIR", 1,
     "A directory of PKWARE DCL imploded files (the Netscape/EarthLink installer's .Z parts): the files exploded, made again "
     "by PKWARE's implode",
     dcldir_recognise, dcldir_list, dcldir_decode, dcldir_encoded_size, dcldir_encoder_open, dcldir_encode, dcldir_encoder_close,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = dcldir_record_kept
 };
+
+/* ---- record_kept (vgplugin.h): the coded kind is PKWARE's implode, its record the bytes after the end marker (layout):
+ * exact; SR_KEEP keeps its bytes ---- */
+static uint64_t dcldir_record_kept(const vg_reader *record) { return sr_record_kept(&SP, record, 1u, NULL); }

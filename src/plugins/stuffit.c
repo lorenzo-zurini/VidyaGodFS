@@ -1017,10 +1017,18 @@ static void *st_encoder_open(const vg_reader *content, const vg_reader *record, 
 static int st_encode(void *e, uint64_t at, void *buf, size_t n, char *err, size_t errlen) { return sr_enc_read(e, at, buf, n, err, errlen); }
 static void st_encoder_close(void *e) { sr_enc_close(e); }
 
+/* record_kept (vgplugin.h): defined at the end of this file */
+static uint64_t stuffit_record_kept(const vg_reader *record);
+
 const vg_plugin vg_plugin_stuffit = {
     VG_PLUGIN_ABI, "STUFFIT", 1,
     "StuffIt archives (classic 1.5-4.x and StuffIt 5): both forks of every file, stored, LZW, Huffman and Arsenic made "
     "again bit for bit",
     st_recognise, st_list, st_decode, st_encoded_size, st_encoder_open, st_encode, st_encoder_close,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = stuffit_record_kept
 };
+
+/* ---- record_kept (vgplugin.h): K_HUFF, K_LZW and K_ARS pieces keep their coder's state at the piece's bounds, clears,
+ * group ends and padding bits (parameters): exact; SR_KEEP keeps its bytes; forks not decoded are RAW ---- */
+static uint64_t stuffit_record_kept(const vg_reader *record) { return sr_record_kept(&SP, record, (1u << NKINDS) - 1u, NULL); }

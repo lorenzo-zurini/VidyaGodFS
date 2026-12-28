@@ -145,6 +145,9 @@ done:
     return rc;
 }
 
+/* record_kept (vgplugin.h): defined at the end of this file */
+static uint64_t bigc_record_kept(const vg_reader *record);
+
 const vg_plugin vg_plugin_bigc = {
     VG_PLUGIN_ABI,
     "BIGC",
@@ -157,7 +160,8 @@ const vg_plugin vg_plugin_bigc = {
     bigc_encoder_open,
     vgsc_read,
     vgsc_close,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = bigc_record_kept
 };
 
 const vg_plugin vg_plugin_cmbig = {
@@ -172,5 +176,9 @@ const vg_plugin vg_plugin_cmbig = {
     NULL,
     NULL,
     NULL,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = NULL   /* listed only: no record */
 };
+
+/* ---- record_kept (vgplugin.h): segs.h's count (vgsc_record_kept) ---- */
+static uint64_t bigc_record_kept(const vg_reader *record) { return vgsc_record_kept(record, MAGIC); }

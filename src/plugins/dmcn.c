@@ -243,5 +243,6 @@ const vg_plugin vg_plugin_dmcn = {
     "Microsoft DirectMusic container (.con: RIFF DMCN; Unreal II's music): every wave, segment and other object, through "
     "nested containers and scripts' containers, by its alias; listed",
     dm_recognise, dm_list, NULL, NULL, NULL, NULL, NULL,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = NULL   /* listed only: no record */
 };

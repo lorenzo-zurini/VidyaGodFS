@@ -838,23 +838,46 @@ static void *vfs_encoder_open(const vg_reader *content, const vg_reader *record,
 static int vfs_encode(void *e, uint64_t at, void *buf, size_t n, char *err, size_t errlen) { return sr_enc_read(e, at, buf, n, err, errlen); }
 static void vfs_encoder_close(void *e) { sr_enc_close(e); }
 
+/* record_kept (vgplugin.h): defined at the end of this file */
+static uint64_t vfs4a_record_kept(const vg_reader *record);
+static uint64_t vfs4a2_record_kept(const vg_reader *record);
+
 const vg_plugin vg_plugin_vfs4a = {
     VG_PLUGIN_ABI, "VFS4A", 1,
     "4A Games .vfs archive (Metro 2033, Metro: Last Light Redux; side 1: the folder's content.vfx or content.vfi): LZ4 blocks made again by lz4 r117, QuickLZ chunks kept as ops",
     vfs_recognise, NULL, NULL, NULL, NULL, vfs_encode, vfs_encoder_close,
-    1, vfs_list, vfs_decode, vfs_encoded_size, vfs_encoder_open
+    1, vfs_list, vfs_decode, vfs_encoded_size, vfs_encoder_open,
+    .record_kept = vfs4a_record_kept
 };
 
 const vg_plugin vg_plugin_vfs4a2 = {
     VG_PLUGIN_ABI, "VFS4A", 2,
     "4A Games .vfs archive (Metro 2033, Metro: Last Light Redux; side 1: the folder's content.vfx or content.vfi): LZ4 blocks made again by lz4 r117, QuickLZ chunks by the LZ model, else as ops",
     vfs_recognise, NULL, NULL, NULL, NULL, vfs_encode, vfs_encoder_close,
-    1, vfs_list, vfs2_decode, vfs2_encoded_size, vfs2_encoder_open
+    1, vfs_list, vfs2_decode, vfs2_encoded_size, vfs2_encoder_open,
+    .record_kept = vfs4a2_record_kept
 };
 
 const vg_plugin vg_plugin_vfs4a3 = {
     VG_PLUGIN_ABI, "VFS4A", 3,
     "4A Games .vfs archive (Metro 2033, Metro: Last Light Redux; side 1: the folder's content.vfx or content.vfi), and Metro 2033's update packages (content.upkN: their own file table, the side index's GUID): as version 2 (its record layout)",
     vfs_recognise, NULL, NULL, NULL, NULL, vfs_encode, vfs_encoder_close,
-    1, vfs3_list, vfs3_decode, vfs2_encoded_size, vfs2_encoder_open
+    1, vfs3_list, vfs3_decode, vfs2_encoded_size, vfs2_encoder_open,
+    .record_kept = vfs4a2_record_kept
 };
+
+/* ---- record_kept (vgplugin.h): L117 is exact (lz4 r117 makes the blocks, no record bytes); LZ4T keeps a block's ops;
+ * QLZ and QLZM keep the ops or the model's body after the chunk's 3- or 9-byte header (layout), a stored chunk only its
+ * header ---- */
+static uint64_t vfs4a_kept_seg(const sr_seg *s, const vg_reader *record, const unsigned char *head, size_t head_n)
+{
+    (void)head; (void)head_n;
+    if (s->kind == K_LZ4T) return s->r_n;
+    unsigned char fl;
+    if (s->r_n < 3 || record->read(record->ctx, s->r_at, &fl, 1) != VG_OK) return UINT64_MAX;
+    uint64_t h = (fl & 2) ? 9 : 3;
+    if (s->r_n < h) return UINT64_MAX;
+    return (fl & 1) ? s->r_n - h : 0;
+}
+static uint64_t vfs4a_record_kept(const vg_reader *record) { return sr_record_kept(&SP, record, 1u << (K_L117 - SR_CODED), vfs4a_kept_seg); }
+static uint64_t vfs4a2_record_kept(const vg_reader *record) { return sr_record_kept(&SP2, record, 1u << (K_L117 - SR_CODED), vfs4a_kept_seg); }

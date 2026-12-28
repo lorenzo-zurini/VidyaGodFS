@@ -102,5 +102,6 @@ const vg_plugin vg_plugin_macbin = {
     "MacBinary II and III (a classic Mac OS file as one file: Blizzard's Mac patches): its data fork and resource fork, "
     "each a range of the file",
     mb_recognise, mb_list, NULL, NULL, NULL, NULL, NULL,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = NULL   /* listed only: no record */
 };

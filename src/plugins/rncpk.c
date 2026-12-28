@@ -238,11 +238,16 @@ static int rnc_encode(void *e, uint64_t at, void *buf, size_t n, char *err, size
 static void rnc_encoder_close(void *e) { sr_enc_close(e); }
 
 /* ---- arc-codecs (12-21): Rob Northen's ProPack ---- */
+/* record_kept (vgplugin.h): defined at the end of this file */
+static uint64_t rnc_record_kept(const vg_reader *record);
+static uint64_t rnc2_record_kept(const vg_reader *record);
+
 const vg_plugin vg_plugin_rnc = {
     VG_PLUGIN_ABI, "RNC", 1,
     "Rob Northen ProPack method 1 (\"RNC\\1\": Dungeon Keeper .dat .raw): the stream made again from its bit words (the packer is closed); record RNC/1",
     rnc_recognise, rnc_list, rnc_decode, rnc_encoded_size, rnc_encoder_open, rnc_encode, rnc_encoder_close,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = rnc_record_kept
 };
 
 static uint64_t rnc2_encoded_size(const vg_reader *content, const vg_reader *record, char *err, size_t errlen) { return sr_encoded_size(&SP2, content, record, err, errlen); }
@@ -253,5 +258,28 @@ const vg_plugin vg_plugin_rnc2 = {
     VG_PLUGIN_ABI, "RNC", 2,
     "Rob Northen ProPack method 1 (\"RNC\\1\": Dungeon Keeper .dat .raw): the stream made again as ProPack's packer makes it (two packers inferred), steered by a few corrections; else from its bit words; record RNC/2",
     rnc_recognise, rnc_list, rnc2_decode, rnc2_encoded_size, rnc2_encoder_open, rnc_encode, rnc_encoder_close,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = rnc2_record_kept
 };
+
+/* ---- record_kept (vgplugin.h): K_WORDS keeps the packer's words (its decisions); a K_PACK record (layout 2) keeps its
+ * corrections, its lead byte, chunk sizes and the bytes past the last word being parameters; SR_KEEP keeps its
+ * bytes ---- */
+static uint64_t rnc_kept_seg(const sr_seg *s, const vg_reader *record, const unsigned char *head, size_t head_n)
+{
+    (void)head; (void)head_n;
+    if (s->kind != K_PACK) return s->r_n;
+    unsigned char *r = sr_seg_bytes(s, record);
+    if (!r) return UINT64_MAX;
+    size_t rn = (size_t)s->r_n, i = 1;
+    uint64_t nc, v, nk = UINT64_MAX;
+    if (rn >= 1 && !sr_get_v(r, rn, &i, &nc) && nc <= rn) {
+        uint64_t k = 0;
+        for (; k < nc; ++k) if (sr_get_v(r, rn, &i, &v)) break;
+        if (k == nc && !sr_get_v(r, rn, &i, &v) && v <= rn - i) nk = v;
+    }
+    free(r);
+    return nk;
+}
+static uint64_t rnc_record_kept(const vg_reader *record) { return sr_record_kept(&SP, record, 0, NULL); }
+static uint64_t rnc2_record_kept(const vg_reader *record) { return sr_record_kept(&SP2, record, 0, rnc_kept_seg); }

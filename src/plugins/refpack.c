@@ -98,6 +98,10 @@ static void *refpack_encoder_open(const vg_reader *content, const vg_reader *rec
     return vgsc_open(content, record, MAGIC, "refpack", err, errlen);
 }
 
+/* record_kept (vgplugin.h): defined at the end of this file */
+static uint64_t refpack_record_kept(const vg_reader *record);
+static uint64_t refpack2_record_kept(const vg_reader *record);
+
 const vg_plugin vg_plugin_refpack = {
     VG_PLUGIN_ABI,
     "REFPACK",
@@ -110,7 +114,8 @@ const vg_plugin vg_plugin_refpack = {
     refpack_encoder_open,
     vgsc_read,
     vgsc_close,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = refpack_record_kept
 };
 
 const vg_plugin vg_plugin_refpack2 = {
@@ -125,5 +130,10 @@ const vg_plugin vg_plugin_refpack2 = {
     refpack2_encoder_open,
     vgsc_read,
     vgsc_close,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = refpack2_record_kept
 };
+
+/* ---- record_kept (vgplugin.h): segs.h's count (vgsc_record_kept) of each version's records ---- */
+static uint64_t refpack_record_kept(const vg_reader *record) { return vgsc_record_kept(record, MAGIC); }
+static uint64_t refpack2_record_kept(const vg_reader *record) { return vgsc_record_kept(record, MAGIC2); }

@@ -738,6 +738,16 @@ static void test_packages(int rounds)
         }
         if (method != 2) CHECK(s.lzot == 0);
         if (v == V_VENG56 || v == V_VENG59) CHECK(s.vcopy == 1);
+        {   /* record_kept (arc-reckept): nothing kept when every block is a family unit or the package is not compressed;
+               token units, version 1's RAW LZO blocks (at most the RAW bytes) and later versions' ops are kept */
+            ptest_mem rk;
+            vg_reader rr = ptest_reader(&rk, record.p, record.n);
+            const uint64_t k = P->record_kept ? P->record_kept(&rr) : UINT64_MAX;
+            if (method == 0 || (method == 1 && s.tok == 0)) CHECK(k == 0);
+            else if (method == 2 && VER == 1) CHECK(k > 0 && k <= s.rawseg);
+            else if (method == 2) CHECK(k == s.lzot_ops + s.lzom_body);
+            else CHECK(k > 0 && k != UINT64_MAX);
+        }
         fprintf(stderr, "  v%d %-26s method %d: %6zu bytes, content %6zu, record %6zu (units %llu family, %llu tokens; LZOT %llu, ops %llu; RAW %llu)\n",
                 VER, VNAME[v], method, a.n, content.n, record.n, (unsigned long long)s.fam, (unsigned long long)s.tok,
                 (unsigned long long)s.lzot, (unsigned long long)s.lzot_ops, (unsigned long long)s.rawseg);
@@ -798,6 +808,16 @@ static void test_chunks(int rounds)
         record_stats(&record, &s);
         CHECK(s.fam > 0);
         CHECK(VER == 1 ? s.lzot == 0 : s.lzot == lzo_blocks && lzo_blocks >= 6);   /* chunks 2 and 4 all LZO, chunk 3 every other block */
+        {   /* record_kept (arc-reckept): version 1 keeps the LZO blocks RAW, their view bytes covered by no segment, so its
+               RAW bytes after the header count as kept (an upper bound); later versions keep them as LZOT ops or LZOM
+               bodies, counted exactly, and the zlib blocks are family units */
+            ptest_mem rk;
+            vg_reader rr = ptest_reader(&rk, record.p, record.n);
+            const uint64_t k = P->record_kept ? P->record_kept(&rr) : UINT64_MAX;
+            if (VER == 1) CHECK(k > 0 && k <= s.rawseg);
+            else if (s.tok == 0) CHECK(k == s.lzot_ops + s.lzom_body);
+            else CHECK(k > s.lzot_ops + s.lzom_body && k != UINT64_MAX);
+        }
         fprintf(stderr, "  v%d %-26s           %6zu bytes, content %6zu, record %6zu (units %llu family; LZOT %llu; RAW %llu)\n", VER, "texture file cache", f.n, content.n, record.n,
                 (unsigned long long)s.fam, (unsigned long long)s.lzot, (unsigned long long)s.rawseg);
         fuzz(f.p, f.n, &record, &content, rounds);

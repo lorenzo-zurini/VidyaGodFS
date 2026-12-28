@@ -190,5 +190,6 @@ const vg_plugin vg_plugin_pftw = {
     "InstallShield PackageForTheWeb self-extractor: the stub and the setup's files (data1.cab, data1.hdr, setup.exe, …; "
     "the older kind: its settings and its cabinet) as ranges of the file",
     pftw_recognise, pftw_list, NULL, NULL, NULL, NULL, NULL,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = NULL   /* listed only: no record */
 };

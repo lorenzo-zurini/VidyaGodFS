@@ -1204,7 +1204,8 @@ const vg_plugin vg_plugin_dwarfs = {
     "DwarFS image (bare, or an AppImage: an ELF runtime, then the image): its files by path, ranges of its blocks' decoded "
     "bytes; zstd sections as ZSTD 1 keeps them, uncompressed ones as they are",
     dwarfs_recognise, dwarfs_list, dwarfs_decode, dwarfs_encoded_size, dwarfs_encoder_open, dwarfs_encode, dwarfs_encoder_close,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = NULL   /* not counted: the builder keeps its own rule */
 };
 
 const vg_plugin vg_plugin_dwarfs2 = {
@@ -1212,5 +1213,6 @@ const vg_plugin vg_plugin_dwarfs2 = {
     "DwarFS image (bare, or an AppImage): its files by path; zstd sections made again by zstd 1.5.7 at level 22 as mkdwarfs "
     "made them (else as ZSTD 1 keeps them), uncompressed ones as they are",
     dwarfs_recognise, dwarfs_list, dwarfs2_decode, dwarfs2_encoded_size, dwarfs2_encoder_open, dwarfs_encode, dwarfs_encoder_close,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = NULL   /* not counted: the builder keeps its own rule */
 };

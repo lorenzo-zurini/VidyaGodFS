@@ -651,6 +651,10 @@ static int dk2_encode(void *h, uint64_t at, void *buf, size_t n, char *err, size
 
 static void dk2_encoder_close(void *h) { denc_free(h); }
 
+/* record_kept (vgplugin.h): defined at the end of this file */
+static uint64_t dk2_record_kept(const vg_reader *record);
+static uint64_t dk2_record_kept2(const vg_reader *record);
+
 const vg_plugin vg_plugin_dk2wad = {
     VG_PLUGIN_ABI,
     "DK2WAD",
@@ -663,7 +667,8 @@ const vg_plugin vg_plugin_dk2wad = {
     dk2_encoder_open,
     dk2_encode,
     dk2_encoder_close,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = dk2_record_kept
 };
 
 const vg_plugin vg_plugin_dk2wad2 = {
@@ -678,5 +683,24 @@ const vg_plugin vg_plugin_dk2wad2 = {
     dk2_encoder_open2,
     dk2_encode,
     dk2_encoder_close,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = dk2_record_kept2
 };
+
+/* ---- record_kept (vgplugin.h): a RefPack piece's ops and (version 2) the LZ model's body are kept, and so is a RAW
+ * piece's compressed bytes; stored pieces and the gaps are layout ---- */
+static uint64_t dk2_kept(const vg_reader *record, const unsigned char *magic)
+{
+    char err[160];
+    unsigned char h[REC_HDR];
+    if (rd(record, 0, h, REC_HDR) != VG_OK) return UINT64_MAX;
+    vg_reader none = { NULL, rd64(h + 16), NULL };   /* the content's size as the record states it: never read */
+    denc *e = load(&none, record, magic, err, sizeof err);
+    if (!e) return UINT64_MAX;
+    uint64_t kept = 0;
+    for (size_t k = 0; k < e->ns; ++k) kept += e->s[k].kind == 2 || e->s[k].kind == 4 ? e->s[k].ops_n : e->s[k].kind == 3 ? e->s[k].n : 0;
+    denc_free(e);
+    return kept;
+}
+static uint64_t dk2_record_kept(const vg_reader *record) { return dk2_kept(record, MAGIC); }
+static uint64_t dk2_record_kept2(const vg_reader *record) { return dk2_kept(record, MAGIC2); }

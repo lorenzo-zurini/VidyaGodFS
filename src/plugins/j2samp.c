@@ -78,5 +78,6 @@ const vg_plugin vg_plugin_j2samp = {
     VG_PLUGIN_ABI, "J2SAMP", 1,
     "Jazz Jackrabbit 2 sample list (the fourth stream of an .j2a set): RIFF \"AS  \" samples, each a range",
     js_recognise, js_list, NULL, NULL, NULL, NULL, NULL,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = NULL   /* listed only: no record */
 };

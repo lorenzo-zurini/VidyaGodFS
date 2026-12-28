@@ -178,5 +178,6 @@ const vg_plugin vg_plugin_ubihx = {
     VG_PLUGIN_ABI, "UBIHX", 1,
     "Ubisoft Hx sound resources (Rayman 3, XIII .hxc: an INDX of serialised objects): every object a range of the file",
     ubihx_recognise, ubihx_list, NULL, NULL, NULL, NULL, NULL,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = NULL   /* listed only: no record */
 };

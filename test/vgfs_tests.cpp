@@ -4,6 +4,7 @@
 // HostIO mocking — the POSIX shim is exercised for real. Fixtures are torn down per test.
 
 #include "lzopro.h"   // (arc-oodle-d: the UECHUNK 5 case builds its blocks with it)
+#include "lzo1x1.h"   // (arc-lzoexact: the DUNIA 3 and JADEBIN 2 case builds its streams with it)
 #include "test_guard.h"
 #include <random>
 #include <sys/wait.h>
@@ -27,8 +28,12 @@
 #include "treelayer.h"
 #include "descbuilders.h"
 #include "pluginsource.h"
+#include "d7zx.h"
 #include "vgdeltaplugin.h"
 #include "vgseg.h"
+#include "segrec.h"   // (arc-reckept: record_kept of every record family)
+#include "xseg.h"
+#include "pview.h"
 #include "segs.h"
 #include "nelzss.h"
 #include "lzsst.h"   // (stage2-archives: MOPA and HPI test streams)
@@ -3020,6 +3025,256 @@ TEST(concat_part_boundary_is_defined_by_size) {
     CHECK(cat->preadAll(mid.data(), mid.size(), 22));
     CHECK(std::memcmp(mid.data(), std::string(10, 'x').data(), 10) == 0);
     CHECK(std::memcmp(mid.data() + 10, std::string(10, 'Y').data(), 10) == 0);
+}
+
+// ---- arc-reckept (12-28): record_kept (vgplugin.h ABI 2), one case per record family ----------------------------------
+namespace {
+struct RkW { std::vector<uint8_t> B; static int Put(void *Ctx, const void *Bytes, size_t Len) { auto *w = static_cast<RkW *>(Ctx); w->B.insert(w->B.end(), (const uint8_t *)Bytes, (const uint8_t *)Bytes + Len); return VG_OK; } };
+int rkRead(void *C, uint64_t At, void *Buf, size_t N) { auto *v = static_cast<std::vector<uint8_t> *>(C); if (At > v->size() || N > v->size() - At) return VG_ERR; std::memcpy(Buf, v->data() + At, N); return VG_OK; }
+vg_reader rkReader(std::vector<uint8_t> &V) { return vg_reader{ &V, V.size(), rkRead }; }
+int rkGen(void *, sr_src *, uint64_t, const sr_seg *, const unsigned char *, const unsigned char *, unsigned char *, char *, size_t) { return VG_OK; }
+const sr_plugin RK_SP = { "rktest", { 'V', 'G', 'R', 'K', 'T', 'S', 'T', '1' }, 3, rkGen, nullptr, nullptr, nullptr };
+const sr_plugin RK_SP_OTHER = { "rkother", { 'V', 'G', 'R', 'K', 'O', 'T', 'H', '1' }, 3, rkGen, nullptr, nullptr, nullptr };
+//the third coded kind: its record bytes less its arg are kept
+uint64_t rkKindFn(const sr_seg *S, const vg_reader *, const unsigned char *, size_t) { return S->r_n >= S->arg ? S->r_n - S->arg : UINT64_MAX; }
+uint64_t rkUnitFn(const sr_seg *S, const vg_reader *R, const unsigned char *, size_t) { return sr_unit_kept(S, R, 2, 1); }
+uint64_t rkGreedyFn(const sr_seg *S, const vg_reader *, const unsigned char *, size_t) { return S->r_n + 1; }
+std::vector<uint8_t> rkZlib(const std::string &Text, int Level)
+{
+    uLongf N = compressBound(Text.size());
+    std::vector<uint8_t> Z(N);
+    compress2(Z.data(), &N, (const Bytef *)Text.data(), Text.size(), Level);
+    Z.resize(N);
+    return Z;
+}
+} // namespace
+
+TEST(record_kept_segrec_counts_keep_and_the_plugins_kinds) {
+    std::vector<uint8_t> C(1000);
+    for (size_t i = 0; i < C.size(); ++i) C[i] = (uint8_t)(i * 7 + 3);
+    vg_reader Rd = rkReader(C);
+    RkW Cw, Rw; vg_writer CW{ &Cw, RkW::Put }, RW{ &Rw, RkW::Put };
+    char E[256] = "";
+    sr_build *B = sr_build_new(&RK_SP, &CW, &RW, (const unsigned char *)"H", 1, E, sizeof E);
+    CHECK(B != nullptr);
+    if (!B) return;
+    std::vector<uint8_t> Dec(80, 'x'), R7(7, 1), R11(11, 2), R13(13, 3);
+    //a unit after a zlib header and a varint: 78 9C, its stream's length 5, then a MODEL unit of 9 bytes
+    std::vector<uint8_t> RU = { 0x78, 0x9C, 0x05, VGU_MODEL, 1, 2, 3, 4, 5, 6, 7, 8 };
+    CHECK(sr_raw(B, &Rd, 0, 100, E, sizeof E) == VG_OK);                                         // layout
+    CHECK(sr_stored(B, &Rd, 100, 100, E, sizeof E) == VG_OK);                                    // layout
+    CHECK(sr_keep(B, C.data() + 200, 50, Dec.data(), Dec.size(), E, sizeof E) == VG_OK);         // 50 kept
+    CHECK(sr_put(B, SR_CODED, 0, 100, Dec.data(), 10, R7.data(), R7.size(), E, sizeof E) == VG_OK);       // kind 3: 7
+    CHECK(sr_put(B, SR_CODED + 1, 0, 100, Dec.data(), 10, R11.data(), R11.size(), E, sizeof E) == VG_OK); // kind 4: 11
+    CHECK(sr_put(B, SR_CODED + 2, 5, 100, Dec.data(), 10, R13.data(), R13.size(), E, sizeof E) == VG_OK); // kind 5: 13
+    CHECK(sr_raw(B, &Rd, 550, 350, E, sizeof E) == VG_OK);                                       // layout
+    CHECK(sr_finish(B, 900, E, sizeof E) == VG_OK);
+    sr_build_free(B);
+    if (E[0]) std::cerr << "  segrec: " << E << "\n";
+    vg_reader Rec = rkReader(Rw.B);
+    CHECK(sr_record_kept(&RK_SP, &Rec, 0, nullptr) == 50 + 7 + 11 + 13);       // every coded kind kept
+    CHECK(sr_record_kept(&RK_SP, &Rec, 1u, nullptr) == 50 + 11 + 13);          // kind 3 exact
+    CHECK(sr_record_kept(&RK_SP, &Rec, 7u, nullptr) == 50);                    // every coded kind exact: SR_KEEP alone
+    CHECK(sr_record_kept(&RK_SP, &Rec, 1u, rkKindFn) == 50 + 11 + 8);          // kind 5 by the plugin's classifier
+    CHECK(sr_record_kept(&RK_SP, &Rec, 7u, rkKindFn) == 50);                   // an exact kind never asks the classifier
+    CHECK(sr_record_kept(&RK_SP, &Rec, 0, rkGreedyFn) == UINT64_MAX);          // a classifier past a segment's bytes
+    CHECK(sr_record_kept(&RK_SP_OTHER, &Rec, 0, nullptr) == UINT64_MAX);       // another plugin's magic
+    std::vector<uint8_t> Cut(Rw.B.begin(), Rw.B.end() - 1);
+    vg_reader CutR = rkReader(Cut);
+    CHECK(sr_record_kept(&RK_SP, &CutR, 0, nullptr) == UINT64_MAX);            // a damaged record
+    std::vector<uint8_t> Bad = Rw.B;
+    Bad[Bad.size() - 64 + 24] ^= 1;                                            // the segment count
+    vg_reader BadR = rkReader(Bad);
+    CHECK(sr_record_kept(&RK_SP, &BadR, 0, nullptr) == UINT64_MAX);
+
+    //a record of layout only: 0
+    RkW Cw2, Rw2; vg_writer CW2{ &Cw2, RkW::Put }, RW2{ &Rw2, RkW::Put };
+    sr_build *B2 = sr_build_new(&RK_SP, &CW2, &RW2, nullptr, 0, E, sizeof E);
+    CHECK(B2 && sr_raw(B2, &Rd, 0, 500, E, sizeof E) == VG_OK && sr_stored(B2, &Rd, 500, 400, E, sizeof E) == VG_OK &&
+          sr_put(B2, SR_CODED, 0, 100, Dec.data(), 10, R7.data(), R7.size(), E, sizeof E) == VG_OK && sr_finish(B2, 1000, E, sizeof E) == VG_OK);
+    sr_build_free(B2);
+    vg_reader Rec2 = rkReader(Rw2.B);
+    CHECK(sr_record_kept(&RK_SP, &Rec2, 1u, nullptr) == 0);
+    CHECK(sr_record_kept(&RK_SP, &Rec2, 0, nullptr) == 7);
+
+    //sr_unit_kept: the unit after 2 bytes and a varint, by its kind byte
+    RkW Cw3, Rw3; vg_writer CW3{ &Cw3, RkW::Put }, RW3{ &Rw3, RkW::Put };
+    sr_build *B3 = sr_build_new(&RK_SP, &CW3, &RW3, nullptr, 0, E, sizeof E);
+    CHECK(B3 && sr_put(B3, SR_CODED + 2, 0, 1000, Dec.data(), 10, RU.data(), RU.size(), E, sizeof E) == VG_OK && sr_finish(B3, 1000, E, sizeof E) == VG_OK);
+    sr_build_free(B3);
+    vg_reader Rec3 = rkReader(Rw3.B);
+    CHECK(sr_record_kept(&RK_SP, &Rec3, 0, rkUnitFn) == 9);                    // a model unit: kept, its 3 parameter bytes not
+    std::vector<uint8_t> Fam = Rw3.B;
+    Fam[3] = VGU_FAMILY;
+    vg_reader RecF = rkReader(Fam);
+    CHECK(sr_record_kept(&RK_SP, &RecF, 0, rkUnitFn) == 0);                    // a family unit: exact
+}
+
+TEST(record_kept_deflate_units_by_their_kind) {
+    for (uint8_t K = 0; K < 7; ++K) {
+        std::vector<uint8_t> U = { 0, 0, K, 9, 9, 9, 9 };
+        vg_reader R = rkReader(U);
+        const uint64_t Want = (K == VGU_FAMILY || K == VGU_7ZX) ? 0 : (K == VGU_TOKENS || K == VGU_MODEL || K == VGU_7Z) ? 5 : UINT64_MAX;
+        CHECK(vgu_record_kept(&R, 2, 5) == Want);
+        CHECK(vgu_record_kept(&R, 2, 0) == UINT64_MAX);                        // no unit
+        CHECK(vgu_record_kept(&R, 2, 6) == UINT64_MAX);                        // past the record
+    }
+}
+
+TEST(record_kept_vgseg_counts_tokens_ops_and_damage) {
+    std::string Text;
+    for (int i = 0; i < 3000; ++i) Text += "the quick brown fox "[i % 20];
+    std::vector<uint8_t> Z = rkZlib(Text, 6);                                  // zlib makes it again: a family unit
+    std::string Lit;
+    for (int i = 0; i < 200; ++i) Lit += "abc"[i % 3];
+    std::vector<uint8_t> Y = { 'Y', 'a', 'z', '0', 0, 0, 0, 200, 0, 0, 0, 0, 0, 0, 0, 0 };   // every byte a literal
+    for (size_t i = 0; i < Lit.size(); i += 8) {
+        size_t K = std::min<size_t>(8, Lit.size() - i);
+        Y.push_back((uint8_t)(0xFF00 >> K));
+        Y.insert(Y.end(), Lit.begin() + i, Lit.begin() + i + K);
+    }
+    std::vector<uint8_t> C;
+    C.insert(C.end(), 10, 'H');
+    const uint64_t Za = C.size(); C.insert(C.end(), Z.begin(), Z.end());
+    const uint64_t Ya = C.size(); C.insert(C.end(), Y.begin(), Y.end());
+    const uint64_t Ga = C.size(); C.insert(C.end(), 50, 0xFF);                // a "zlib" piece that does not decode: RAW
+    const uint64_t Sa = C.size(); C.insert(C.end(), 30, 'S');
+    vgs_piece Ps[4] = { { Za, Z.size(), Text.size(), VGS_ZLIB }, { Ya, Y.size(), 200, VGS_YAZ0 }, { Ga, 50, 100, VGS_ZLIB }, { Sa, 30, 30, VGS_STORED } };
+    vgs_plan Plan;
+    char E[256] = "";
+    CHECK(vgs_plan_make(Ps, 4, C.size(), &Plan, nullptr, "rk", E, sizeof E) == VG_OK);
+    vg_reader Rd = rkReader(C);
+    RkW Cw, Rw; vg_writer CW{ &Cw, RkW::Put }, RW{ &Rw, RkW::Put };
+    vgs_stats St;
+    CHECK(vgs_decode(&Rd, &Plan, "VGRKVGS1", "rk", &CW, &RW, &St, E, sizeof E) == VG_OK);
+    vgs_plan_free(&Plan);
+    if (E[0]) std::cerr << "  vgseg: " << E << "\n";
+    CHECK(St.zfamily == 1 && St.yaz0 == 1 && St.raw == 1);
+    vg_reader Rec = rkReader(Rw.B);
+    CHECK(vgs_record_kept("VGRKVGS1", &Rec) == 25 + 50);                      // the Yaz0 ops (25 flag bytes) and the RAW piece
+    CHECK(vgs_record_kept("VGRKVGS2", &Rec) == UINT64_MAX);
+}
+
+TEST(record_kept_segs_counts_kept_streams_not_headers) {
+    std::string Text;
+    for (int i = 0; i < 3000; ++i) Text += "lorem ipsum dolor "[i % 18];
+    std::vector<uint8_t> Z = rkZlib(Text, 9);
+    std::vector<uint8_t> C;
+    C.insert(C.end(), 20, 'D');                                               // a directory: RAW, layout
+    const uint64_t Za = C.size(); C.insert(C.end(), Z.begin(), Z.end());
+    const uint64_t Ga = C.size(); C.insert(C.end(), 60, 0xEE);                // a "zlib" stream that does not decode: RAW
+    const uint64_t Ka = C.size(); C.insert(C.end(), 40, 0xAB);                // a stream kept with zeros for its bytes
+    const uint64_t Sa = C.size(); C.insert(C.end(), 25, 'S');
+    vg_reader Rd = rkReader(C);
+    RkW Cw, Rw; vg_writer CW{ &Cw, RkW::Put }, RW{ &Rw, RkW::Put };
+    char E[256] = "";
+    const unsigned char M[8] = { 'V', 'G', 'R', 'K', 'S', 'E', 'G', '1' }, M2[8] = { 'V', 'G', 'R', 'K', 'S', 'E', 'G', '2' };
+    vgsc_build *B = vgsc_begin(&Rd, &CW, &RW, "rk");
+    vgsc_stats St;
+    CHECK(B && vgsc_raw(B, 0, 20, E, sizeof E) == VG_OK && vgsc_zlib(B, Za, Z.size(), Text.size(), E, sizeof E) == VG_OK &&
+          vgsc_zlib(B, Ga, 60, 80, E, sizeof E) == VG_OK && vgsc_rest(B, Ka, 40, 30, E, sizeof E) == VG_OK &&
+          vgsc_copy(B, Sa, 25, E, sizeof E) == VG_OK && vgsc_end(B, M, &St, E, sizeof E) == VG_OK);
+    vgsc_free(B);
+    if (E[0]) std::cerr << "  segs: " << E << "\n";
+    CHECK(St.zfamily == 1 && St.fallback == 2);
+    vg_reader Rec = rkReader(Rw.B);
+    CHECK(vgsc_record_kept(&Rec, M) == 60 + 40);
+    CHECK(vgsc_record_kept(&Rec, M2) == UINT64_MAX);
+}
+
+namespace {
+//codec 1 (exact): XOR 0x5A, its parameter one mode byte; codec 2 (kept): XOR 0x33, its parameters 5 bytes it "keeps";
+//a piece of codec 2 whose first byte is 0 does not decode (RAW)
+int rkX1d(void *, const unsigned char *S, uint64_t N, unsigned char *D, uint64_t Dn, unsigned char **Par, size_t *Pn)
+{ if (N != Dn) return VG_ERR; for (uint64_t i = 0; i < N; ++i) D[i] = S[i] ^ 0x5A; *Par = (unsigned char *)malloc(1); (*Par)[0] = 0; *Pn = 1; return VG_OK; }
+int rkX1m(void *, const unsigned char *D, uint64_t Dn, const unsigned char *, size_t Pn, unsigned char *O, uint64_t N)
+{ if (N != Dn || Pn != 1) return VG_ERR; for (uint64_t i = 0; i < N; ++i) O[i] = D[i] ^ 0x5A; return VG_OK; }
+int rkX2d(void *, const unsigned char *S, uint64_t N, unsigned char *D, uint64_t Dn, unsigned char **Par, size_t *Pn)
+{ if (N != Dn || !N || S[0] == 0) return VG_ERR; for (uint64_t i = 0; i < N; ++i) D[i] = S[i] ^ 0x33; *Par = (unsigned char *)malloc(5); std::memset(*Par, 7, 5); *Pn = 5; return VG_OK; }
+int rkX2m(void *, const unsigned char *D, uint64_t Dn, const unsigned char *, size_t Pn, unsigned char *O, uint64_t N)
+{ if (N != Dn || Pn != 5) return VG_ERR; for (uint64_t i = 0; i < N; ++i) O[i] = D[i] ^ 0x33; return VG_OK; }
+const xs_codec RK_XS[3] = { { nullptr, nullptr }, { rkX1d, rkX1m }, { rkX2d, rkX2m } };
+uint64_t rkHalfFn(uint32_t, const vg_reader *, uint64_t, uint64_t Pn) { return Pn / 2; }
+} // namespace
+
+TEST(record_kept_xseg_counts_raw_pieces_and_kept_parameters) {
+    std::vector<uint8_t> C(400);
+    for (size_t i = 0; i < C.size(); ++i) C[i] = (uint8_t)(i | 1);
+    C[300] = 0;                                                               // the third piece does not decode
+    xs_parse P;
+    std::memset(&P, 0, sizeof P);
+    xs_add(&P, "a", 1, 100, 50, 50, 1);
+    xs_add(&P, "b", 1, 200, 60, 60, 2);
+    xs_add(&P, "c", 1, 300, 70, 70, 2);
+    vg_reader Rd = rkReader(C);
+    RkW Cw, Rw; vg_writer CW{ &Cw, RkW::Put }, RW{ &Rw, RkW::Put };
+    char E[256] = "";
+    xs_stats St;
+    CHECK(xs_decode(&Rd, &P, "VGRKXSG1", "rk", RK_XS, 3, nullptr, &CW, &RW, &St, E, sizeof E) == VG_OK);
+    xs_parse_free(&P);
+    if (E[0]) std::cerr << "  xseg: " << E << "\n";
+    CHECK(St.coded == 2 && St.raw == 1);
+    vg_reader Rec = rkReader(Rw.B);
+    CHECK(xs_record_kept("VGRKXSG1", &Rec, 1u << 1, nullptr) == 5 + 70);      // codec 1 exact; codec 2's parameters; the RAW piece
+    CHECK(xs_record_kept("VGRKXSG1", &Rec, 0, nullptr) == 1 + 5 + 70);        // codec 1 not marked exact
+    CHECK(xs_record_kept("VGRKXSG1", &Rec, 1u << 1 | 1u << 2, nullptr) == 70);
+    CHECK(xs_record_kept("VGRKXSG1", &Rec, 1u << 1, rkHalfFn) == 2 + 70);     // a classifier's count of codec 2's parameters
+    CHECK(xs_record_kept("VGRKXSG2", &Rec, 0, nullptr) == UINT64_MAX);
+}
+
+TEST(record_kept_of_the_plugins_zip_and_pview) {
+    //ZIP 2: a member zlib's deflate makes (a family unit: 0); the same archive whose stream is one zlib does not make
+    const vg_plugin *Z2 = vg_plugin_find("ZIP", 2), *Z1 = vg_plugin_find("ZIP", 1), *Iso = vg_plugin_find("ISO9660", 1);
+    CHECK(Z2 && Z2->record_kept && Z1 && Z1->record_kept && Iso && !Iso->record_kept);   // a listed plugin: NULL
+    if (!Z2 || !Z1 || !Z2->record_kept || !Z1->record_kept) return;
+    std::string Text;
+    for (int i = 0; i < 5000; ++i) Text += "a zip member of some text "[i % 26];
+    auto zipOf = [&](const std::vector<uint8_t> &Raw) {     // one deflated member: local header, data, central directory, end
+        std::vector<uint8_t> A;
+        auto u16 = [&](uint32_t v) { A.push_back(v & 255); A.push_back(v >> 8 & 255); };
+        auto u32 = [&](uint32_t v) { u16(v & 0xFFFF); u16(v >> 16); };
+        const uint32_t Crc = (uint32_t)crc32(0, (const Bytef *)Text.data(), Text.size());
+        u32(0x04034b50); u16(20); u16(0); u16(8); u16(0); u16(0); u32(Crc); u32(Raw.size()); u32(Text.size()); u16(5); u16(0);
+        A.insert(A.end(), { 'a', '.', 't', 'x', 't' });
+        A.insert(A.end(), Raw.begin(), Raw.end());
+        const uint32_t Cd = A.size();
+        u32(0x02014b50); u16(20); u16(20); u16(0); u16(8); u16(0); u16(0); u32(Crc); u32(Raw.size()); u32(Text.size()); u16(5); u16(0); u16(0); u16(0); u16(0); u32(0); u32(0);
+        A.insert(A.end(), { 'a', '.', 't', 'x', 't' });
+        const uint32_t CdN = A.size() - Cd;
+        u32(0x06054b50); u16(0); u16(0); u16(1); u16(1); u32(CdN); u32(Cd); u16(0);
+        return A;
+    };
+    std::vector<uint8_t> Zs = rkZlib(Text, 6);
+    std::vector<uint8_t> Raw(Zs.begin() + 2, Zs.end() - 4);
+    //a stream zlib does not make: every byte a literal of fixed codes, then the end of block
+    std::vector<uint8_t> Lit;
+    {
+        uint32_t Acc = 0; int Nb = 0;
+        auto bits = [&](uint32_t v, int n) { Acc |= v << Nb; Nb += n; while (Nb >= 8) { Lit.push_back(Acc & 255); Acc >>= 8; Nb -= 8; } };
+        auto rev = [](uint32_t v, int n) { uint32_t r = 0; for (int i = 0; i < n; ++i) r |= (v >> i & 1) << (n - 1 - i); return r; };
+        bits(1, 1); bits(1, 2);                                               // final, fixed codes
+        for (unsigned char Ch : Text) { if (Ch < 144) bits(rev(0x30 + Ch, 8), 8); else bits(rev(0x190 + Ch - 144, 9), 9); }
+        bits(0, 7);                                                           // 256: end of block
+        if (Nb) Lit.push_back(Acc & 255);
+    }
+    for (int Which = 0; Which < 2; ++Which) {
+        std::vector<uint8_t> A = zipOf(Which ? Lit : Raw);
+        vg_reader Rd = rkReader(A);
+        for (const vg_plugin *P : { Z1, Z2 }) {
+            RkW Cw, Rw; vg_writer CW{ &Cw, RkW::Put }, RW{ &Rw, RkW::Put };
+            char E[512] = "";
+            CHECK(P->decode(&Rd, &CW, &RW, E, sizeof E) == VG_OK);
+            if (E[0]) std::cerr << "  zip " << P->version << ": " << E << "\n";
+            vg_reader Rec = rkReader(Rw.B);
+            const uint64_t K = P->record_kept(&Rec);
+            if (P == Z2 && !Which) CHECK(K == 0);                              // a family unit
+            else CHECK(K != UINT64_MAX && K > 0 && K < Rw.B.size());           // tokens (ZIP 1 always), or a model or tokens unit
+            CHECK(Z2->record_kept(&Rec) == (P == Z2 ? K : UINT64_MAX));        // ZIP 2 does not read ZIP 1's records
+        }
+    }
+    //PVIEW: the patches are layout, the inner record the inner format's
+    const vg_plugin *Ccd = vg_plugin_find("CCD", 1), *Raz = vg_plugin_find("RAZIP", 1);
+    CHECK(Ccd && Ccd->record_kept && Raz && Raz->record_kept);
 }
 
 int main() {
@@ -12365,6 +12620,143 @@ TEST(encrypted_zip_members_through_the_host) {
     }
 }
 
+// arc-zip5: ZIP 5 through the host (src/plugins/zip.c; its own tests: test/plugins/test_zip.c, case_damaged5 and
+// case_exact5). An archive of a sound zlib member and a damaged one (its stream inflates 3 bytes short of its stated size,
+// as Crysis's tile2_5.raw does): the damaged one is listed as "bad.raw.deflate", its bytes the compressed bytes as shipped,
+// a range of the content, and the archive is made again through CodedSource from a record that holds none of them; ZIP 4
+// keeps them in its record.
+TEST(arc_zip5_damaged_member_through_the_host) {
+    std::mt19937 R(1228);
+    std::string Good, Bad;
+    while (Good.size() < 50000) Good += "terrain tile " + std::to_string(R() % 500) + "\n";
+    while (Bad.size() < 60000) Bad += "texture row " + std::to_string(R() % 700) + "\n";
+    auto Deflate = [](const std::string &S) {
+        z_stream Z{};
+        deflateInit2(&Z, 9, Z_DEFLATED, -15, 8, Z_DEFAULT_STRATEGY);
+        std::vector<uint8_t> O(deflateBound(&Z, uLong(S.size())));
+        Z.next_in = (Bytef *)S.data(); Z.avail_in = uInt(S.size()); Z.next_out = O.data(); Z.avail_out = uInt(O.size());
+        deflate(&Z, Z_FINISH);
+        O.resize(Z.total_out);
+        deflateEnd(&Z);
+        return O;
+    };
+    auto L16 = [](std::vector<uint8_t> &V, unsigned X) { V.push_back(uint8_t(X)); V.push_back(uint8_t(X >> 8)); };
+    auto L32 = [](std::vector<uint8_t> &V, uint32_t X) { for (int I = 0; I < 4; ++I) V.push_back(uint8_t(X >> (8 * I))); };
+    struct Ent { std::string Name; uint32_t Crc; std::vector<uint8_t> Data; size_t USize; };
+    const std::vector<uint8_t> Dg = Deflate(Good), Db = Deflate(Bad);
+    const std::vector<Ent> Es = { { "good.txt", uint32_t(crc32(0, (const Bytef *)Good.data(), uInt(Good.size()))), Dg, Good.size() },
+                                  { "bad.raw", uint32_t(crc32(0, (const Bytef *)Bad.data(), uInt(Bad.size()))), Db, Bad.size() + 3 } };
+    std::vector<uint8_t> Z, Cd;
+    for (const Ent &E : Es) {
+        const uint32_t At = uint32_t(Z.size());
+        L32(Z, 0x04034b50); L16(Z, 20); L16(Z, 0); L16(Z, 8); L16(Z, 0); L16(Z, 0); L32(Z, E.Crc);
+        L32(Z, uint32_t(E.Data.size())); L32(Z, uint32_t(E.USize)); L16(Z, unsigned(E.Name.size())); L16(Z, 0);
+        Z.insert(Z.end(), E.Name.begin(), E.Name.end()); Z.insert(Z.end(), E.Data.begin(), E.Data.end());
+        L32(Cd, 0x02014b50); L16(Cd, 20); L16(Cd, 20); L16(Cd, 0); L16(Cd, 8); L16(Cd, 0); L16(Cd, 0);
+        L32(Cd, E.Crc); L32(Cd, uint32_t(E.Data.size())); L32(Cd, uint32_t(E.USize)); L16(Cd, unsigned(E.Name.size()));
+        L16(Cd, 0); L16(Cd, 0); L16(Cd, 0); L16(Cd, 0); L32(Cd, 0); L32(Cd, At);
+        Cd.insert(Cd.end(), E.Name.begin(), E.Name.end());
+    }
+    const uint32_t CdAt = uint32_t(Z.size());
+    Z.insert(Z.end(), Cd.begin(), Cd.end());
+    L32(Z, 0x06054b50); L16(Z, 0); L16(Z, 0); L16(Z, 2); L16(Z, 2); L32(Z, uint32_t(Cd.size())); L32(Z, CdAt); L16(Z, 0);
+    NxCoded X = NxRound("ZIP", 5, Z);
+    CHECK(X.Ok);
+    const plugins::Member *Mg = NxFind(X.Ms, "good.txt"), *Mb = NxFind(X.Ms, "bad.raw.deflate");
+    CHECK(Mg && Mg->where == VG_IN_CONTENT && Mg->size == Good.size() && Mg->extents.size() == 1 &&
+          std::memcmp(X.C.data() + Mg->extents[0].at, Good.data(), Good.size()) == 0);
+    CHECK(Mb && Mb->where == VG_IN_CONTENT && Mb->size == Db.size() && Mb->extents.size() == 1 &&
+          Mb->extents[0].at + Db.size() <= X.C.size() && std::memcmp(X.C.data() + Mb->extents[0].at, Db.data(), Db.size()) == 0);
+    CHECK(!NxFind(X.Ms, "bad.raw"));
+    CHECK(X.R.size() < 200);   // one family unit, the index, the trailer: the damaged bytes are the content's
+    const vg_plugin *Z4 = plugins::Find("ZIP", 4);
+    vg_reader Rd = PcReader(Z);
+    PcW Cw, Rw; vg_writer CW{ &Cw, PcW::Put }, RW{ &Rw, PcW::Put };
+    char E[256] = "";
+    CHECK(Z4 && Z4->decode(&Rd, &CW, &RW, E, sizeof E) == VG_OK && Rw.B.size() > Db.size());
+}
+
+
+// ==========================================================================
+// arc-7zdeflate: 7-Zip's Deflate made again exactly (src/plugins/d7zx.c, deflate unit kind 5) through the host: a gzip
+// file whose stream 7-Zip's -mx5 made decodes under GZIP 2 to its text with a record of parameters and sizes, and a zip
+// of a 7-Zip -mx9 member and a zlib member under ZIP 6, which ZIP 5 refuses. (Their own tests: test_d7zx.c, against
+// 7-Zip's binaries, test_gzip.c and test_zip.c.)
+// ==========================================================================
+static std::vector<uint8_t> SevenZipDeflate(const std::string &S, int Level) {
+    d7zx_params P; d7zx_level(Level, &P);
+    struct Pull { const std::string *S; size_t At; } Src{ &S, 0 };
+    d7zx *E = d7zx_new(&P, S.size(), [](void *Ctx, uint8_t *Buf, size_t N) -> int {
+        Pull *Q = static_cast<Pull *>(Ctx);
+        if (N > Q->S->size() - Q->At) return -1;
+        std::memcpy(Buf, Q->S->data() + Q->At, N); Q->At += N; return 0;
+    }, &Src);
+    std::vector<uint8_t> O;
+    for (;;) {
+        const uint8_t *B; size_t N;
+        if (!E || d7zx_more(E, &B, &N) <= 0) break;
+        O.insert(O.end(), B, B + N);
+    }
+    d7zx_free(E);
+    return O;
+}
+
+TEST(arc_7zdeflate_gzip2_and_zip6_through_the_host) {
+    std::mt19937 R(7);
+    std::string T;
+    while (T.size() < 300000) T += "scummvm source line " + std::to_string(R() % 900) + (R() % 5 ? " " : "\n");
+    // GZIP 2: one member, its stream 7-Zip's -mx5
+    std::vector<uint8_t> G = { 0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 4, 3 };
+    const std::vector<uint8_t> S5 = SevenZipDeflate(T, 5);
+    G.insert(G.end(), S5.begin(), S5.end());
+    const uint32_t Crc = uint32_t(crc32(0, (const Bytef *)T.data(), uInt(T.size())));
+    for (int I = 0; I < 4; ++I) G.push_back(uint8_t(Crc >> (8 * I)));
+    for (int I = 0; I < 4; ++I) G.push_back(uint8_t(T.size() >> (8 * I)));
+    NxCoded X = NxRound("GZIP", 2, G);
+    CHECK(X.Ok && X.C.size() == T.size() && std::memcmp(X.C.data(), T.data(), T.size()) == 0);
+    CHECK(X.R.size() < 120 && X.R.size() > 10 && X.R[10] == 5);   // the header, then a 7-Zip unit: parameters and sizes
+    // ZIP 6: a 7-Zip -mx9 member and a zlib member
+    const std::string A = T.substr(0, 120000), B = T.substr(120000, 60000);
+    std::vector<uint8_t> Db;
+    {
+        z_stream Z{};
+        deflateInit2(&Z, 6, Z_DEFLATED, -15, 8, Z_DEFAULT_STRATEGY);
+        Db.resize(deflateBound(&Z, uLong(B.size())));
+        Z.next_in = (Bytef *)B.data(); Z.avail_in = uInt(B.size()); Z.next_out = Db.data(); Z.avail_out = uInt(Db.size());
+        deflate(&Z, Z_FINISH); Db.resize(Z.total_out); deflateEnd(&Z);
+    }
+    auto L16 = [](std::vector<uint8_t> &V, unsigned Y) { V.push_back(uint8_t(Y)); V.push_back(uint8_t(Y >> 8)); };
+    auto L32 = [](std::vector<uint8_t> &V, uint32_t Y) { for (int I = 0; I < 4; ++I) V.push_back(uint8_t(Y >> (8 * I))); };
+    struct Ent { std::string Name; uint32_t Crc; std::vector<uint8_t> Data; size_t USize; };
+    const std::vector<Ent> Es = { { "dlc/a.txt", uint32_t(crc32(0, (const Bytef *)A.data(), uInt(A.size()))), SevenZipDeflate(A, 9), A.size() },
+                                  { "dlc/b.txt", uint32_t(crc32(0, (const Bytef *)B.data(), uInt(B.size()))), Db, B.size() } };
+    std::vector<uint8_t> Z, Cd;
+    for (const Ent &E : Es) {
+        const uint32_t At = uint32_t(Z.size());
+        L32(Z, 0x04034b50); L16(Z, 20); L16(Z, 0); L16(Z, 8); L16(Z, 0); L16(Z, 0); L32(Z, E.Crc);
+        L32(Z, uint32_t(E.Data.size())); L32(Z, uint32_t(E.USize)); L16(Z, unsigned(E.Name.size())); L16(Z, 0);
+        Z.insert(Z.end(), E.Name.begin(), E.Name.end()); Z.insert(Z.end(), E.Data.begin(), E.Data.end());
+        L32(Cd, 0x02014b50); L16(Cd, 63); L16(Cd, 20); L16(Cd, 0); L16(Cd, 8); L16(Cd, 0); L16(Cd, 0);
+        L32(Cd, E.Crc); L32(Cd, uint32_t(E.Data.size())); L32(Cd, uint32_t(E.USize)); L16(Cd, unsigned(E.Name.size()));
+        L16(Cd, 0); L16(Cd, 0); L16(Cd, 0); L16(Cd, 0); L32(Cd, 0); L32(Cd, At);
+        Cd.insert(Cd.end(), E.Name.begin(), E.Name.end());
+    }
+    const uint32_t CdAt = uint32_t(Z.size());
+    Z.insert(Z.end(), Cd.begin(), Cd.end());
+    L32(Z, 0x06054b50); L16(Z, 0); L16(Z, 0); L16(Z, 2); L16(Z, 2); L32(Z, uint32_t(Cd.size())); L32(Z, CdAt); L16(Z, 0);
+    NxCoded Y = NxRound("ZIP", 6, Z);
+    CHECK(Y.Ok);
+    const plugins::Member *Ma = NxFind(Y.Ms, "dlc/a.txt"), *Mb = NxFind(Y.Ms, "dlc/b.txt");
+    CHECK(Ma && Ma->where == VG_IN_CONTENT && Ma->size == A.size() && std::memcmp(Y.C.data() + Ma->extents[0].at, A.data(), A.size()) == 0);
+    CHECK(Mb && Mb->where == VG_IN_CONTENT && Mb->size == B.size());
+    CHECK(Y.R.size() < 300);
+    const vg_plugin *Z5 = plugins::Find("ZIP", 5);
+    vg_reader Rd = PcReader(Z);
+    PcW Cw, Rw; vg_writer CW{ &Cw, PcW::Put }, RW{ &Rw, PcW::Put };
+    char E[256] = "";
+    CHECK(Z5 && Z5->decode(&Rd, &CW, &RW, E, sizeof E) == VG_ERR);
+}
+
 
 // ==========================================================================
 // Ultima Underworld's strings and X-COM's sprite packs through the host (src/plugins/uwstr.c, xcompck.c; their own
@@ -19093,5 +19485,112 @@ TEST(arc_locks_plugins_through_the_host) {
         std::vector<plugins::Member> Em;
         CHECK(plugins::List(*E2, Es, Em, Err));
         CHECK(Em.size() == 3 && NxFind(Em, "km_b.ifo") != nullptr);
+    }
+}
+
+// ==========================================================================
+// arc-lzoexact (12-28): DUNIA 3 and JADEBIN 2, LZO1X streams made exactly by lzo1x_1 (LZO 1.08, clean room), no
+// fallback; through the host (their own tests: test/plugins/test_dunia3.c, test_jadebin2.c, test_lzo1x1.c)
+// ==========================================================================
+TEST(arc_lzoexact_through_the_host) {
+    auto U32Le = [](std::vector<uint8_t> &B, uint32_t V) { for (int I = 0; I < 4; ++I) B.push_back(uint8_t(V >> (8 * I))); };
+    std::string Text;
+    for (int I = 0; Text.size() < 90000; ++I) Text += "<entity name=\"crate_" + std::to_string(I % 61) + "\" pos=\"12 0 4\"/>\r\n";
+    const std::vector<uint8_t> T(Text.begin(), Text.end());
+    std::vector<uint8_t> S(LZO1X1_BOUND(60000));
+    // ---- JADEBIN 2: an lzo1x_1 chunk and a stored one, made again; a chunk LZO Professional made: refused
+    {
+        std::vector<uint8_t> A;
+        size_t M = lzo1x1_compress(T.data(), 50000, S.data(), S.size());
+        U32Le(A, 50000); U32Le(A, uint32_t(M)); A.insert(A.end(), S.begin(), S.begin() + long(M));
+        U32Le(A, 300); U32Le(A, 300); A.insert(A.end(), T.begin() + 50000, T.begin() + 50300);
+        U32Le(A, 0);
+        while ((A.size() + 4) % 2048) A.push_back(0);
+        NxCoded X = NxRound("JADEBIN", 2, A);
+        const plugins::Member *D = NxFind(X.Ms, "data");
+        CHECK(X.Ok && D && D->size == 50300 && X.C.size() == 50300 && std::memcmp(X.C.data(), T.data(), 50300) == 0 && X.R.size() < 200);
+        std::vector<uint8_t> B, Q(LZOPRO_BOUND(50000));
+        size_t Mq = lzopro_compress(T.data(), 50000, 0, Q.data(), Q.size());
+        U32Le(B, 50000); U32Le(B, uint32_t(Mq)); B.insert(B.end(), Q.begin(), Q.begin() + long(Mq));
+        U32Le(B, 0);
+        while ((B.size() + 4) % 2048) B.push_back(0);
+        const vg_plugin *P = plugins::Find("JADEBIN", 2);
+        CHECK(P != nullptr);
+        if (P) {
+            PcW Cw, Rw; vg_writer CW{ &Cw, PcW::Put }, RW{ &Rw, PcW::Put };
+            vg_reader Rd = PcReader(B);
+            char E[512] = "";
+            CHECK(P->decode(&Rd, &CW, &RW, E, sizeof E) == VG_ERR && std::string(E).find("does not make exactly") != std::string::npos);
+        }
+    }
+    // ---- DUNIA 3: a FAT2 pair, a stored file and an lzo1x_1 file, decoded and made again through the host
+    {
+        size_t M = lzo1x1_compress(T.data(), 60000, S.data(), S.size());
+        std::vector<uint8_t> Dat(T.begin() + 60000, T.begin() + 62000), Fat;
+        Dat.insert(Dat.end(), S.begin(), S.begin() + long(M));
+        U32Le(Fat, 0x46415432u); U32Le(Fat, 5); U32Le(Fat, 0x301); U32Le(Fat, 2);
+        U32Le(Fat, 0x0BADF00Du); U32Le(Fat, 60000u << 2 | 1); U32Le(Fat, uint32_t(M) | (2000u & 3) << 30); U32Le(Fat, 2000u >> 2);
+        U32Le(Fat, 0x9E3779B9u); U32Le(Fat, 2000u << 2); U32Le(Fat, 2000u); U32Le(Fat, 0);
+        U32Le(Fat, 0);
+        auto DatSide = std::make_shared<MemByteSource>(Dat), FatSide = std::make_shared<MemByteSource>(Fat);
+        const vg_plugin *P = plugins::Find("DUNIA", 3);
+        CHECK(P != nullptr && P->nsides == 1);
+        if (P) {
+            std::string Err;
+            std::vector<plugins::Member> Ms;
+            const plugins::Member *Mm = nullptr;
+            CHECK(plugins::List(*P, *DatSide, Ms, Err, { FatSide }) && Ms.size() == 2 && (Mm = NxFind(Ms, "0badf00d")) && Mm->size == 60000);
+            PcW Cw, Rw; vg_writer CW{ &Cw, PcW::Put }, RW{ &Rw, PcW::Put };
+            vg_reader Rd = PcReader(Dat), Sd = PcReader(Fat);
+            char E[512] = "";
+            CHECK(P->decode_sides(&Rd, &Sd, &CW, &RW, E, sizeof E) == VG_OK);
+            CHECK(std::string(E).find("1 stored files, 1 LZO1X by lzo1x_1") != std::string::npos && Rw.B.size() < 200);
+            auto Out = plugins::CodedSource(*P, std::make_shared<MemByteSource>(Cw.B), std::make_shared<MemByteSource>(Rw.B), Err, { FatSide });
+            CHECK(Out != nullptr);
+            if (Out) {
+                CHECK_EQ(Out->size(), uint64_t(Dat.size()));
+                std::vector<uint8_t> Got(Dat.size());
+                bool Ok = true;
+                for (size_t At = 0; At < Dat.size() && Ok; At += 997) Ok = Out->preadAll(Got.data() + At, std::min<size_t>(997, Dat.size() - At), At);
+                CHECK(Ok && Got == Dat);
+            } else std::cerr << "  CodedSource: " << Err << "\n";
+        }
+    }
+
+    // ---- XRDB 3: an archive of one LZO1X file as lzo1x_999 level 8 + optimize makes it (lzo999 V8), made again with
+    // no stream bytes in the record; the same file as another compressor makes it (lzo1x_1) is refused
+    for (int Steered = 0; Steered < 2; ++Steered) {
+        std::string Xt;
+        for (int I = 0; Xt.size() < 12000; ++I) Xt += "[logic]\r\nactive = walker@sr_idle_" + std::to_string(I % 23) + "\r\n";
+        const std::vector<uint8_t> X8(Xt.begin(), Xt.end());
+        lzo999 *W = lzo999_new();
+        std::vector<uint8_t> S(X8.size() * 2 + 64);
+        if (Steered) S.resize(lzo1x1_compress(X8.data(), X8.size(), S.data(), S.size()));
+        else { lzo999_variant(W, LZO999_1X, LZO999_V8); S.resize(lzo999_build(W, X8.data(), X8.size(), nullptr, 0, S.data(), S.size())); }
+        lzo999_free(W);
+        auto U16 = [](std::vector<uint8_t> &B, unsigned V) { B.push_back(uint8_t(V)); B.push_back(uint8_t(V >> 8)); };
+        std::vector<uint8_t> List, A;
+        const std::string Name = "scripts\\xr_logic.script";
+        U16(List, unsigned(16 + Name.size())); U32Le(List, uint32_t(X8.size())); U32Le(List, uint32_t(S.size())); U32Le(List, 0x1234); List.insert(List.end(), Name.begin(), Name.end()); U32Le(List, 8);
+        std::vector<uint8_t> Lz(List.size() * 2 + 64);
+        lzhuf *H = lzhuf_new();
+        Lz.resize(lzhuf_encode(H, &lzhuf_xray, List.data(), List.size(), Lz.data(), Lz.size()));
+        lzhuf_free(H);
+        U32Le(A, 0); U32Le(A, uint32_t(S.size())); A.insert(A.end(), S.begin(), S.end());
+        U32Le(A, 0x80000001u); U32Le(A, uint32_t(4 + Lz.size())); U32Le(A, uint32_t(List.size())); A.insert(A.end(), Lz.begin(), Lz.end());
+        if (!Steered) {
+            NxCoded X = NxRound("XRDB", 3, A);
+            const plugins::Member *M = NxFind(X.Ms, "scripts/xr_logic.script");
+            CHECK(X.Ok && M && M->size == X8.size() && std::memcmp(X.C.data() + M->extents[0].at, X8.data(), X8.size()) == 0 && X.R.size() < 400);
+        } else {
+            const vg_plugin *P = plugins::Find("XRDB", 3);
+            CHECK(P != nullptr);
+            if (P) {
+                PcW Cw, Rw; vg_writer CW{ &Cw, PcW::Put }, RW{ &Rw, PcW::Put };
+                vg_reader Rd = PcReader(A);
+                char E[512] = "";
+                CHECK(P->decode(&Rd, &CW, &RW, E, sizeof E) == VG_ERR && std::string(E).find("1 of 1 LZO1X files") != std::string::npos);
+            }
+        }
     }
 }

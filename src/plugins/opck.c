@@ -101,5 +101,6 @@ const vg_plugin vg_plugin_opck = {
     VG_PLUGIN_ABI, "OPCK", 1,
     "Oxygen engine pack (\"OPCK\" 3: Sonic 3 A.I.R. enginedata.bin, gamedata.bin, audioremaster.bin): stored files, each a range",
     op_recognise, op_list, NULL, NULL, NULL, NULL, NULL,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = NULL   /* listed only: no record */
 };

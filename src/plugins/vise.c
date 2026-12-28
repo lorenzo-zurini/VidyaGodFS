@@ -268,10 +268,19 @@ static void *vise_encoder_open(const vg_reader *content, const vg_reader *record
 static int vise_encode(void *e, uint64_t at, void *buf, size_t n, char *err, size_t errlen) { return sr_enc_read(e, at, buf, n, err, errlen); }
 static void vise_encoder_close(void *e) { sr_enc_close(e); }
 
+/* record_kept (vgplugin.h): defined at the end of this file */
+static uint64_t vise_record_kept(const vg_reader *record);
+
 const vg_plugin vg_plugin_vise = {
     VG_PLUGIN_ABI, "VISE", 1,
     "MindVision Installer VISE for Windows self-extractors (ESIV: Oni, Quake III Arena's update checkers): the stub and "
     "every file the archive carries (deflate, its bytes swapped in pairs), made again by the zlib family or its tokens",
     vise_recognise, vise_list, vise_decode, vise_encoded_size, vise_encoder_open, vise_encode, vise_encoder_close,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = vise_record_kept
 };
+
+/* ---- record_kept (vgplugin.h): a K_DEFLATE segment's record is a deflate unit: kept unless it is a family unit ---- */
+static uint64_t vise_kept_seg(const sr_seg *s, const vg_reader *record, const unsigned char *head, size_t head_n)
+{ (void)head; (void)head_n; return sr_unit_kept(s, record, 0, 0); }
+static uint64_t vise_record_kept(const vg_reader *record) { return sr_record_kept(&SP, record, 0, vise_kept_seg); }

@@ -115,5 +115,6 @@ const vg_plugin vg_plugin_dunilv = {
     VG_PLUGIN_ABI, "DUNILV", 1,
     "Far Cry 2 (Dunia) interleaved streamed sound (a DUNSND object's data, 0x00100009): each stream's pieces, an Ogg Vorbis file each",
     dunilv_recognise, dunilv_list, NULL, NULL, NULL, NULL, NULL,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = NULL   /* listed only: no record */
 };

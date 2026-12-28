@@ -91,5 +91,6 @@ const vg_plugin vg_plugin_sarc = {
     VG_PLUGIN_ABI, "SARC", 1,
     "Nintendo SARC archive (Wii U, Switch; either byte order): its files stored",
     sarc_recognise, sarc_list, sarc_decode, sarc_encoded_size, sarc_encoder_open, vgs_encode, vgs_encoder_close,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = sarc_record_kept
 };

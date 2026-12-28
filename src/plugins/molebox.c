@@ -482,11 +482,28 @@ static int molebox_encode(void *e, uint64_t at, void *buf, size_t n, char *err, 
     return transform(m->r, m->nr, &m->k, 0, at, buf, n, plain_read, &s);
 }
 
+/* record_kept (vgplugin.h): defined at the end of this file */
+static uint64_t molebox_record_kept(const vg_reader *record);
+
 const vg_plugin vg_plugin_molebox = {
     VG_PLUGIN_ABI, "MOLEBOX", 1,
     "MoleBox external package (a MoleBox-wrapped game's data file: Cradle of Rome's res.pak): files in 64 KiB chunks, zlib "
     "(the zlib family) or stored, IDEA-ECB with the game's pre-baked key (kept in the record)",
     molebox_recognise, molebox_list, molebox_decode, molebox_encoded_size, molebox_encoder_open, molebox_encode,
     molebox_encoder_close,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = molebox_record_kept
 };
+
+/* ---- record_kept (vgplugin.h): the inner vgseg record (record [0, vlen)) by vgs_record_kept; the key and the encrypted
+ * ranges after it are parameters ---- */
+static uint64_t molebox_record_kept(const vg_reader *record)
+{
+    char err[160];
+    uint64_t vlen, tlen;
+    uint32_t nr, crc;
+    if (footer(record, &vlen, &tlen, &nr, &crc, err, sizeof err) != VG_OK) return UINT64_MAX;
+    mwin w;
+    win_init(&w, record, vlen);
+    return vgs_record_kept(MAGIC, &w.r);
+}

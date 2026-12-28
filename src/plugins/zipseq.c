@@ -455,5 +455,6 @@ const vg_plugin vg_plugin_zipseq = {
     zs_encoder_open,
     zs_encode,
     zs_encoder_close,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = NULL   /* not counted: the builder keeps its own rule */
 };

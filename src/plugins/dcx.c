@@ -142,5 +142,6 @@ const vg_plugin vg_plugin_dcx = {
     VG_PLUGIN_ABI, "DCX", 1,
     "FromSoftware DCX: DFLT (zlib, the zlib family), EDGE (Demon's Souls: 64 KiB raw deflate chunks) and the older DCP form",
     dcx_recognise, dcx_list, dcx_decode, dcx_encoded_size, dcx_encoder_open, vgs_encode, vgs_encoder_close,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = dcx_record_kept
 };

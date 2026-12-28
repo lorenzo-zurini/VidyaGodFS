@@ -270,11 +270,16 @@ static void *rs_encoder_open(const vg_reader *c, const vg_reader *r, char *e, si
     return xs_encoder_open(MAGIC, WHO, CODECS, 2, NULL, NULL, c, r, e, el);
 }
 
+/* record_kept (vgplugin.h): defined at the end of this file */
+static uint64_t rsdk3_record_kept(const vg_reader *record);
+static uint64_t rsdk4_record_kept(const vg_reader *record);
+
 const vg_plugin vg_plugin_rsdk3 = {
     VG_PLUGIN_ABI, "RSDK3", 1,
     "Retro Engine v3 data file (Sonic CD's Data.rsdk): folders and files, each file deobfuscated by the engine's own key schedule",
     rs_recognise, rs_list, rs_decode, rs_encoded_size, rs_encoder_open, xs_encode, xs_encoder_close,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = rsdk3_record_kept
 };
 
 /* ==== RSDK4 ==========================================================================================================
@@ -672,5 +677,10 @@ const vg_plugin vg_plugin_rsdk4 = {
     VG_PLUGIN_ABI, "RSDK4", 1,
     "Retro Engine v4 data file (\"RSDKvB\", Sonic 1's Data.rsdk): files by their paths' MD5, each decrypted by the engine's size-derived keys",
     r4_recognise, r4_list, r4_decode, r4_encoded_size, r4_encoder_open, xs_encode, xs_encoder_close,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = rsdk4_record_kept
 };
+
+/* ---- record_kept (vgplugin.h): the obfuscation is made again with no parameters: exact; RAW pieces keep their bytes ---- */
+static uint64_t rsdk3_record_kept(const vg_reader *record) { return xs_record_kept(MAGIC, record, 2u, NULL); }
+static uint64_t rsdk4_record_kept(const vg_reader *record) { return xs_record_kept(MAGIC4, record, 2u, NULL); }

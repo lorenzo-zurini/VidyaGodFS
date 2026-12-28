@@ -196,7 +196,8 @@ const vg_plugin vg_plugin_wise = {
     "Wise Installation System self-extractor: the stub and every file it carries (deflate, each with its CRC-32), by "
     "its place",
     wise_recognise, wise_list, wise_decode, wise_encoded_size, wise_encoder_open, vgs_encode, vgs_encoder_close,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = wise_record_kept
 };
 
 /* VERSION 2 lists and decodes as version 1, and takes a Wise installer whose last file is followed by up to 64 KiB of
@@ -206,5 +207,6 @@ const vg_plugin vg_plugin_wise2 = {
     VG_PLUGIN_ABI, "WISE", 2,
     "Wise Installation System self-extractor: as version 1, and zero padding after the last file",
     wise_recognise, wise2_list, wise2_decode, wise2_encoded_size, wise2_encoder_open, vgs_encode, vgs_encoder_close,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = wise2_record_kept
 };

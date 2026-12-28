@@ -285,11 +285,15 @@ static void *vga_encoder_open(const vg_reader *c, const vg_reader *r, const vg_r
     return xs_encoder_open(MAGIC, WHO, CODECS, 2, h, huff_free, c, r, e, el);
 }
 
+/* record_kept (vgplugin.h): defined at the end of this file */
+static uint64_t wolfvga_record_kept(const vg_reader *record);
+
 const vg_plugin vg_plugin_wolfvga = {
     VG_PLUGIN_ABI, "WOLFVGA", 1,
     "Wolfenstein 3D engine VGAGRAPH (.WL6, .SOD): Huffman-coded graphics chunks; side inputs VGAHEAD, then VGADICT",
     vga_recognise, NULL, NULL, NULL, NULL, xs_encode, xs_encoder_close,
-    2, vga_list, vga_decode, vga_encoded_size, vga_encoder_open
+    2, vga_list, vga_decode, vga_encoded_size, vga_encoder_open,
+    .record_kept = wolfvga_record_kept
 };
 
 /* ---- WOLFVSWAP ----------------------------------------------------------------------------------------------------- */
@@ -374,7 +378,8 @@ const vg_plugin vg_plugin_wolfvswap = {
     VG_PLUGIN_ABI, "WOLFVSWAP", 1,
     "Wolfenstein 3D engine VSWAP page file (.WL6, .SOD): walls, sprites and digitised sounds",
     vswap_recognise, vswap_list, NULL, NULL, NULL, NULL, NULL,
-    0, NULL, NULL, NULL, NULL
+    0, NULL, NULL, NULL, NULL,
+    .record_kept = NULL   /* listed only: no record */
 };
 
 /* ---- WOLFAUD ------------------------------------------------------------------------------------------------------- */
@@ -415,5 +420,10 @@ const vg_plugin vg_plugin_wolfaud = {
     VG_PLUGIN_ABI, "WOLFAUD", 1,
     "Wolfenstein 3D engine AUDIOT (.WL6, .SOD): sound and music chunks; side input AUDIOHED",
     aud_recognise, NULL, NULL, NULL, NULL, NULL, NULL,
-    1, aud_list, NULL, NULL, NULL
+    1, aud_list, NULL, NULL, NULL,
+    .record_kept = NULL   /* listed only: no record */
 };
+
+/* ---- record_kept (vgplugin.h): a chunk's parameters (a size flag and the codes' last partial byte as it was) are exact;
+ * RAW pieces keep their bytes ---- */
+static uint64_t wolfvga_record_kept(const vg_reader *record) { return xs_record_kept(MAGIC, record, 2u, NULL); }

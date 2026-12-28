@@ -1193,12 +1193,19 @@ static void *zdict_encoder_open_sides(const vg_reader *content, const vg_reader 
     return zenc_open(content, record, &sides[0], 1, err, errlen);
 }
 
+/* record_kept (vgplugin.h): defined at the end of this file */
+static uint64_t zstd_record_kept(const vg_reader *record);
+static uint64_t zstd2_record_kept(const vg_reader *record);
+static uint64_t zdict_record_kept(const vg_reader *record);
+static uint64_t zdict2_record_kept(const vg_reader *record);
+
 const vg_plugin vg_plugin_zstd = {
     VG_PLUGIN_ABI, "ZSTD", 1,
     "zstd file (frames without a dictionary): its decoded bytes as one file; each frame made again at level 19 by encoders "
     "adapted from zstd 1.4.5, 1.3.7 or 1.5.7, else kept as a model of its sequences, else as it is",
     zs_recognise, zstd_list, zstd_decode, zstd_encoded_size, zstd_encoder_open, zstd_encode, zstd_encoder_close,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = zstd_record_kept
 };
 
 /* (arc-goozstd) */
@@ -1208,7 +1215,8 @@ const vg_plugin vg_plugin_zstd2 = {
     "encoders adapted from zstd 1.4.5, 1.3.7 or 1.5.7, or by zstd 1.5.2's level 9 (World of Goo 2), else the file is refused "
     "(no model, no fallback)",
     zs_recognise, zstd_list, zstd2_decode, zstd2_encoded_size, zstd2_encoder_open, zstd_encode, zstd_encoder_close,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = zstd2_record_kept
 };
 
 const vg_plugin vg_plugin_zstddict = {
@@ -1217,7 +1225,8 @@ const vg_plugin vg_plugin_zstddict = {
     "file; each frame made again at level 19 by encoders adapted from zstd 1.4.5, 1.3.7 or 1.5.7, else kept as a model, "
     "else as it is",
     zs_recognise, NULL, NULL, NULL, NULL, zstd_encode, zstd_encoder_close,
-    1, zdict_list_sides, zdict_decode_sides, zdict_encoded_size_sides, zdict_encoder_open_sides
+    1, zdict_list_sides, zdict_decode_sides, zdict_encoded_size_sides, zdict_encoder_open_sides,
+    .record_kept = zdict_record_kept
 };
 
 /* (arc-goozstd) */
@@ -1227,5 +1236,25 @@ const vg_plugin vg_plugin_zstddict2 = {
     "file; every frame made again exactly at level 19 by encoders adapted from zstd 1.4.5, 1.3.7 or 1.5.7 (the dictionary "
     "attached or loaded), else the file is refused (no model, no fallback)",
     zs_recognise, NULL, NULL, NULL, NULL, zstd_encode, zstd_encoder_close,
-    1, zdict_list_sides, zdict2_decode_sides, zdict2_encoded_size_sides, zdict2_encoder_open_sides
+    1, zdict_list_sides, zdict2_decode_sides, zdict2_encoded_size_sides, zdict2_encoder_open_sides,
+    .record_kept = zdict2_record_kept
 };
+
+/* ---- record_kept (vgplugin.h): a made unit (libzstd at a level, its CRCs) is exact; a MODEL unit's body (ZSTD 1's
+ * sequences and entropy choices) and a RAW unit's frame bytes are kept; the layout bytes and the index are layout ---- */
+static uint64_t z_record_kept(const vg_reader *record, int with_dict, unsigned layout)
+{
+    char err[160];
+    unsigned char t[TRAILER];
+    zindex x;
+    if (record->size < TRAILER || rd(record, record->size - TRAILER, t, TRAILER) != VG_OK) return UINT64_MAX;
+    if (load_index(record, rd64(t + 16), with_dict, layout, &x, err, sizeof err) != VG_OK) { free_index(&x); return UINT64_MAX; }
+    uint64_t kept = 0;
+    for (uint64_t k = 0; k < x.n; ++k) kept += x.u[k].kind == 0 ? x.u[k].n : x.u[k].kind == 2 ? x.u[k].body_n : 0;
+    free_index(&x);
+    return kept;
+}
+static uint64_t zstd_record_kept(const vg_reader *record) { return z_record_kept(record, 0, 1); }
+static uint64_t zstd2_record_kept(const vg_reader *record) { return z_record_kept(record, 0, 2); }
+static uint64_t zdict_record_kept(const vg_reader *record) { return z_record_kept(record, 1, 1); }
+static uint64_t zdict2_record_kept(const vg_reader *record) { return z_record_kept(record, 1, 2); }

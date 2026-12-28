@@ -112,11 +112,15 @@ static int vbd_list(const vg_reader *c, vg_member_fn fn, void *user, char *err, 
     return rc;
 }
 
+/* record_kept (vgplugin.h): defined at the end of this file */
+static uint64_t mw4vbd2_record_kept(const vg_reader *record);
+
 const vg_plugin vg_plugin_mw4vbd = {
     VG_PLUGIN_ABI, "MW4VBD", 1,
     "MechWarrior 4 resource file (.mw4, \"#VBD\"): files as ranges; compressed ones kept whole as \"<path>.vbdz\" (codec not identified)",
     vbd_recognise, vbd_list, NULL, NULL, NULL, NULL, NULL,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = NULL   /* listed only: no record */
 };
 
 /* ---- MW4VBD 2: the compressed files decoded -------------------------------------------------------------------------
@@ -218,5 +222,10 @@ const vg_plugin vg_plugin_mw4vbd2 = {
     VG_PLUGIN_ABI, "MW4VBD", 2,
     "MechWarrior 4 resource file (.mw4, \"#VBD\"): every file decoded, the game's LZW made again exactly",
     vbd_recognise, vbd2_list, vbd2_decode, vbd2_encoded_size, vbd2_encoder_open, xs_encode, xs_encoder_close,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = mw4vbd2_record_kept
 };
+
+/* ---- record_kept (vgplugin.h): a stream's parameters are the bytes after it (the tool's buffer flush): exact; RAW pieces
+ * (MekTek's wrapped files, which the codec does not read) keep their bytes ---- */
+static uint64_t mw4vbd2_record_kept(const vg_reader *record) { return xs_record_kept(MAGIC2, record, 2u, NULL); }

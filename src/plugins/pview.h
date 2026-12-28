@@ -68,6 +68,10 @@ void *vgpv_encoder_open(const vgpv_inner *in, const unsigned char magic[8], cons
 int vgpv_encode(void *encoder, uint64_t at, void *buf, size_t n, char *err, size_t errlen);
 void vgpv_encoder_close(void *encoder);
 
+/* record_kept (vgplugin.h) of a record of this kind: the patches are layout; the inner record (the record without the
+ * trailer) is counted by the inner format's own record_kept. UINT64_MAX: not magic's, or it does not read. */
+uint64_t vgpv_record_kept(const unsigned char magic[8], const vg_reader *record, uint64_t (*inner_kept)(const vg_reader *inner));
+
 #ifdef __cplusplus
 }
 #endif

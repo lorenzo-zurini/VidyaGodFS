@@ -244,6 +244,9 @@ static void *lg_encoder_open(const vg_reader *ct, const vg_reader *r, char *e, s
 static int lg_encode(void *enc, uint64_t at, void *buf, size_t n, char *e, size_t el) { return sr_enc_read(enc, at, buf, n, e, el); }
 static void lg_encoder_close(void *enc) { sr_enc_close(enc); }
 
+/* record_kept (vgplugin.h): defined at the end of this file */
+static uint64_t lgres_record_kept(const vg_reader *record);
+
 const vg_plugin vg_plugin_lgres = {
     VG_PLUGIN_ABI,
     "LGRES",
@@ -256,5 +259,10 @@ const vg_plugin vg_plugin_lgres = {
     lg_encoder_open,
     lg_encode,
     lg_encoder_close,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = lgres_record_kept
 };
+
+/* ---- record_kept (vgplugin.h): K_LZW is LG's LZW made again, its record where the dictionary was cleared and the bytes
+ * after the stream (parameters): exact; SR_KEEP keeps its bytes ---- */
+static uint64_t lgres_record_kept(const vg_reader *record) { return sr_record_kept(&SP, record, 1u, NULL); }

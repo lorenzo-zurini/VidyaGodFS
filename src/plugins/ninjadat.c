@@ -154,9 +154,17 @@ static void *nn_encoder_open(const vg_reader *ct, const vg_reader *rc, char *err
 static int nn_encode(void *e, uint64_t at, void *buf, size_t n, char *err, size_t errlen) { return sr_enc_read(e, at, buf, n, err, errlen); }
 static void nn_encoder_close(void *e) { sr_enc_close(e); }
 
+/* record_kept (vgplugin.h): defined at the end of this file */
+static uint64_t ninjadat_record_kept(const vg_reader *record);
+
 const vg_plugin vg_plugin_ninjadat = {
     VG_PLUGIN_ABI, "NINJADAT", 1,
     "Shadow Warrior's 1993 prerelease NINJA.DAT: its resources (palette, walls, sprites, maps, font), RLE90 + LZW, made again",
     nn_recognise, nn_list, nn_decode, nn_encoded_size, nn_encoder_open, nn_encode, nn_encoder_close,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = ninjadat_record_kept
 };
+
+/* ---- record_kept (vgplugin.h): the coded kind is nnlzw_encode's stream (no record bytes): exact; SR_KEEP keeps its
+ * bytes ---- */
+static uint64_t ninjadat_record_kept(const vg_reader *record) { return sr_record_kept(&SP_NN, record, 1u, NULL); }

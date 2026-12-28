@@ -84,6 +84,15 @@ int xs_decode(const vg_reader *c, const xs_parse *P, const char magic[8], const 
 /* What a record holds (tests and reports). */
 int xs_record_stats(const char magic[8], const vg_reader *record, xs_stats *st, char *err, size_t errlen);
 
+/* RECORD_KEPT (vgplugin.h) of a record of this engine: a RAW piece (a stream that does not decode or come back) keeps
+ * all its bytes; a coded piece of kind k (1 to 63) keeps none when bit k of exact is set (the plugin's table: a codec
+ * whose parameters are only a mode, a tail, settings), else fn's count of its parameters (pn bytes at record offset at:
+ * at most pn, UINT64_MAX when they do not read) when fn is given, else all its parameter bytes (a codec that keeps ops,
+ * a parse or corrections); gaps, stored pieces, the index and the trailer are layout. UINT64_MAX: not magic's, or it
+ * does not read. */
+typedef uint64_t (*xs_kept_fn)(uint32_t kind, const vg_reader *record, uint64_t at, uint64_t pn);
+uint64_t xs_record_kept(const char magic[8], const vg_reader *record, uint64_t exact, xs_kept_fn fn);
+
 uint64_t xs_encoded_size(const char magic[8], const char *who, const vg_reader *content, const vg_reader *record, char *err,
                          size_t errlen);
 /* An encoder; ctx is the plugin's (freed by ctx_free at close, also when opening fails; ctx_free may be NULL). */

@@ -332,16 +332,26 @@ static void *rfa2_encoder_open(const vg_reader *content, const vg_reader *record
 static int rfa_encode(void *e, uint64_t at, void *buf, size_t n, char *err, size_t errlen) { return sr_enc_read(e, at, buf, n, err, errlen); }
 static void rfa_encoder_close(void *e) { sr_enc_close(e); }
 
+/* record_kept (vgplugin.h): defined at the end of this file */
+static uint64_t rfa_record_kept(const vg_reader *record);
+static uint64_t rfa2_record_kept(const vg_reader *record);
+
 const vg_plugin vg_plugin_rfa = {
     VG_PLUGIN_ABI, "RFA", 1,
     "Refractor archive (Battlefield 1942, Vietnam): LZO1X segments kept as their ops (no LZO compressor: GPL)",
     rfa_recognise, rfa_list, rfa_decode, rfa_encoded_size, rfa_encoder_open, rfa_encode, rfa_encoder_close,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = rfa_record_kept
 };
 
 const vg_plugin vg_plugin_rfa2 = {
     VG_PLUGIN_ABI, "RFA", 2,
     "Refractor archive (Battlefield 1942, Vietnam): LZO1X segments by the LZ model (lzmodel.h), else their ops",
     rfa_recognise, rfa_list, rfa2_decode, rfa2_encoded_size, rfa2_encoder_open, rfa_encode, rfa_encoder_close,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = rfa2_record_kept
 };
+
+/* ---- record_kept (vgplugin.h): LZO keeps a segment's ops, LZM the model's body; SR_KEEP its bytes ---- */
+static uint64_t rfa_record_kept(const vg_reader *record) { return sr_record_kept(&SP, record, 0, NULL); }
+static uint64_t rfa2_record_kept(const vg_reader *record) { return sr_record_kept(&SP2, record, 0, NULL); }

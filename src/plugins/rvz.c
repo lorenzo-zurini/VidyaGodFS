@@ -1030,4 +1030,5 @@ const vg_plugin vg_plugin_rvz = {
     "Dolphin RVZ disc images (zstd made again; bzip2, LZMA, LZMA2 kept): the GameCube disc, or a Wii disc's raw areas and decrypted partitions; padding as zeros",
     rvz_recognise, rvz_list, rvz_decode, rvz_encoded_size, rvz_encoder_open, rvz_encode, rvz_encoder_close,
     0, NULL, NULL, NULL, NULL,
+    .record_kept = NULL   /* not counted: the builder keeps its own rule */
 };

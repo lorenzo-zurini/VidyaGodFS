@@ -516,11 +516,16 @@ static int winhelp_encode(void *e, uint64_t at, void *buf, size_t n, char *err, 
 static void winhelp_encoder_close(void *e) { sr_enc_close(e); }
 
 /* ---- arc-codecs2 (12-22): Windows Help files ---- */
+/* record_kept (vgplugin.h): defined at the end of this file */
+static uint64_t winhelp_record_kept(const vg_reader *record);
+static uint64_t winhelp2_record_kept(const vg_reader *record);
+
 const vg_plugin vg_plugin_winhelp = {
     VG_PLUGIN_ABI, "WINHELP", 1,
     "Windows Help file (.HLP): its internal files, |TOPIC and |Phrases LZ77-decoded and made again from fixes; record WINHELP/1",
     winhelp_recognise, winhelp_list, winhelp_decode, winhelp_encoded_size, winhelp_encoder_open, winhelp_encode, winhelp_encoder_close,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = winhelp_record_kept
 };
 
 /* ---- arc-codecs2-b (12-22): WINHELP 2, the Help compiler's own tree ---- */
@@ -528,5 +533,11 @@ const vg_plugin vg_plugin_winhelp2 = {
     VG_PLUGIN_ABI, "WINHELP", 2,
     "Windows Help file (.HLP): as WINHELP 1, its LZ77 streams predicted by the Help compiler's own tree (mslz.h: MSLZ_HELP2); record WINHELP/2",
     winhelp_recognise, winhelp_list, winhelp2_decode, winhelp2_encoded_size, winhelp2_encoder_open, winhelp_encode, winhelp_encoder_close,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = winhelp2_record_kept
 };
+
+/* ---- record_kept (vgplugin.h): a K_HELP segment keeps the stream's fixes against the predictor (corrections); SR_KEEP
+ * keeps its bytes ---- */
+static uint64_t winhelp_record_kept(const vg_reader *record) { return sr_record_kept(&SP, record, 0, NULL); }
+static uint64_t winhelp2_record_kept(const vg_reader *record) { return sr_record_kept(&SP2, record, 0, NULL); }

@@ -114,5 +114,6 @@ const vg_plugin vg_plugin_rcf = {
     VG_PLUGIN_ABI, "RCF", 1,
     "Radical cement library (RCF 2.1: Scarface, Prototype): its files stored, named in the order of their data",
     rcf_recognise, rcf_list, rcf_decode, rcf_encoded_size, rcf_encoder_open, vgs_encode, vgs_encoder_close,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = rcf_record_kept
 };

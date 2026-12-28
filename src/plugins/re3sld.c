@@ -551,6 +551,9 @@ static int sl_encode(void *hd, uint64_t at, void *outp, size_t n, char *err, siz
 
 static void sl_encoder_close(void *hd) { enc_free(hd); }
 
+/* record_kept (vgplugin.h): defined at the end of this file */
+static uint64_t sl_record_kept(const vg_reader *record);
+
 const vg_plugin vg_plugin_re3sld = {
     VG_PLUGIN_ABI,
     "RE3SLD",
@@ -563,5 +566,31 @@ const vg_plugin vg_plugin_re3sld = {
     sl_encoder_open,
     sl_encode,
     sl_encoder_close,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = sl_record_kept
 };
+
+/* ---- record_kept (vgplugin.h): per coded entry its sizes, item count and padding are layout; its EXCEPTIONS against the
+ * model (their count and each one) are kept ---- */
+static uint64_t sl_record_kept(const vg_reader *record)
+{
+    unsigned char h[12];
+    if (record->size < 12 || record->read(record->ctx, 0, h, 12) != VG_OK || memcmp(h, MAGIC, 8) != 0) return UINT64_MAX;
+    uint32_t n = rd32(h + 8);
+    if (!n || n > MAXENT) return UINT64_MAX;
+    uint64_t r = 12, kept = 0;
+    for (uint32_t i = 0; i < n; ++i) {
+        unsigned char k, t[13];
+        if (r >= record->size || record->read(record->ctx, r, &k, 1) != VG_OK || k > 1) return UINT64_MAX;
+        ++r;
+        if (!k) continue;
+        if (r + 13 > record->size || record->read(record->ctx, r, t, 13) != VG_OK || t[12] > 3) return UINT64_MAX;
+        r += 13 + t[12];
+        uint64_t e0 = r, ne, v;
+        if (!get_leb(record, &r, &ne) || ne > rd32(t + 8)) return UINT64_MAX;
+        for (uint64_t q = 0; q < ne; ++q)
+            if (!get_leb(record, &r, &v) || (r += 2) > record->size) return UINT64_MAX;
+        kept += r - e0;
+    }
+    return r == record->size ? kept : UINT64_MAX;
+}

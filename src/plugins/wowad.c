@@ -107,5 +107,6 @@ const vg_plugin vg_plugin_wowad = {
     VG_PLUGIN_ABI, "WOWAD", 1,
     "Psygnosis' Wipeout .WAD (track.wad: a count, 25-byte records of names and sizes, the files' data back to back)",
     wo_recognise, wo_list, NULL, NULL, NULL, NULL, NULL,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = NULL   /* listed only: no record */
 };

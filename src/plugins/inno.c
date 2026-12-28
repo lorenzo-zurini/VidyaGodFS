@@ -2833,7 +2833,8 @@ const vg_plugin vg_plugin_inno = {
     VG_PLUGIN_ABI, "INNO", 1,
     "Inno Setup 5.5.0-5.6.2 (Unicode) data slices, joined in order; side input 1: the setup program (setup.exe)",
     inno_recognise, NULL, NULL, NULL, NULL, inno_encode, enc_close,
-    1, inno_list_sides, inno_decode_sides, inno_encoded_size_sides, inno_encoder_open_sides
+    1, inno_list_sides, inno_decode_sides, inno_encoded_size_sides, inno_encoder_open_sides,
+    .record_kept = NULL   /* not counted: the builder keeps its own rule */
 };
 
 const vg_plugin vg_plugin_inno2 = {
@@ -2841,7 +2842,8 @@ const vg_plugin vg_plugin_inno2 = {
     "Inno Setup data slices, joined in order, as version 1, with GOG Galaxy's parts inflated and joined (as INNOEXE 3); "
     "side input 1: the setup program (setup.exe)",
     inno_recognise, NULL, NULL, NULL, NULL, inno_encode, enc_close,
-    1, inno2_list_sides, inno2_decode_sides, inno2_encoded_size_sides, inno2_encoder_open_sides
+    1, inno2_list_sides, inno2_decode_sides, inno2_encoded_size_sides, inno2_encoder_open_sides,
+    .record_kept = NULL   /* not counted: the builder keeps its own rule */
 };
 
 const vg_plugin vg_plugin_innoexe = {
@@ -2849,7 +2851,8 @@ const vg_plugin vg_plugin_innoexe = {
     "Inno Setup 5.5.0-5.6.2 (Unicode) and 6.0-6.3 setup program holding its own data; LZMA2 made again by the LZMA SDK 9.20; "
     "a data-less setup program of any other version (5.1.10's) kept whole in the record",
     innoexe_recognise, innoexe_list, innoexe_decode, innoexe_encoded_size, innoexe_encoder_open, inno_encode, enc_close,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = NULL   /* not counted: the builder keeps its own rule */
 };
 
 const vg_plugin vg_plugin_innoexe3 = {
@@ -2857,7 +2860,8 @@ const vg_plugin vg_plugin_innoexe3 = {
     "Inno Setup setup program holding its own data, as version 2, with GOG Galaxy's parts (each {tmp} hash file one zlib "
     "stream of a part of a game file, as the installer's scripts name them) inflated and joined: each game file one member",
     innoexe_recognise, innoexe3_list, innoexe3_decode, innoexe3_encoded_size, innoexe3_encoder_open, inno_encode, enc_close,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = NULL   /* not counted: the builder keeps its own rule */
 };
 
 const vg_plugin vg_plugin_innoexe2 = {
@@ -2865,5 +2869,6 @@ const vg_plugin vg_plugin_innoexe2 = {
     "Inno Setup setup program holding its own data, as version 1 (the same content and record), and the setup program's "
     "own bytes (its loader, setup header and setup.e32: INNOSETUP's) listed as the member {srcexe}",
     innoexe_recognise, innoexe2_list, innoexe_decode, innoexe_encoded_size, innoexe_encoder_open, inno_encode, enc_close,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = NULL   /* not counted: the builder keeps its own rule */
 };

@@ -87,7 +87,8 @@ extern "C" const vg_plugin vg_plugin_vgdelta = {
     "a gen 9 opaque delta kept as it is (until the golden pass): content = its base (several joined in order), record = "
     "the .vgdelta; makes what gen 9's applier makes. Made only: recognises, lists and decodes nothing",
     Recognise, List, nullptr, EncodedSize, EncoderOpen, Encode, EncoderClose,
-    0, nullptr, nullptr, nullptr, nullptr   /* no side inputs */
+    0, nullptr, nullptr, nullptr, nullptr,   /* no side inputs */
+    nullptr   /* record_kept: a gen 9 opaque delta, not counted (the builder keeps its own rule) */
 };
 
 namespace vgdelta {

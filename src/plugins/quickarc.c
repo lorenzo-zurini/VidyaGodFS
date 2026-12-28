@@ -150,7 +150,7 @@ static unsigned char *grab(const vg_reader *c, uint64_t at, uint64_t n)
     static int sym##_list(const vg_reader *c, vg_member_fn fn, void *user, char *err, size_t errlen)                     \
     { return list_with(walk, who, what, c, fn, user, err, errlen); }                                                     \
     const vg_plugin vg_plugin_##sym = { VG_PLUGIN_ABI, NAME, 1, summary, sym##_recognise, sym##_list,                     \
-                                        NULL, NULL, NULL, NULL, NULL, 0, NULL, NULL, NULL, NULL };
+                                        NULL, NULL, NULL, NULL, NULL, 0, NULL, NULL, NULL, NULL, NULL };
 
 /* ---- RCTCSS ------------------------------------------------------------------------------------------------------- */
 
@@ -326,8 +326,12 @@ static int lhsad2_list(const vg_reader *c, vg_member_fn fn, void *user, char *er
 }
 const vg_plugin vg_plugin_lhsad2 = { VG_PLUGIN_ABI, "LHSAD", 2,
     "Lionhead sound bank (Black & White .sad, Black & White 2 .lug: \"LiOnHeAd\", named segments): its sounds by their paths",
-    lhsad2_recognise, lhsad2_list, NULL, NULL, NULL, NULL, NULL, 0, NULL, NULL, NULL, NULL };
+    lhsad2_recognise, lhsad2_list, NULL, NULL, NULL, NULL, NULL, 0, NULL, NULL, NULL, NULL,
+    .record_kept = NULL   /* listed only: no record */
+};
 
 const vg_plugin vg_plugin_il2cppres = { VG_PLUGIN_ABI, "IL2CPPRES", 1,
     "Unity IL2CPP managed resources (.dll-resources.dat: a header of sizes and names, the resources back to back)",
-    il2cppres_recognise, il2cppres_list, NULL, NULL, NULL, NULL, NULL, 0, NULL, NULL, NULL, NULL };
+    il2cppres_recognise, il2cppres_list, NULL, NULL, NULL, NULL, NULL, 0, NULL, NULL, NULL, NULL,
+    .record_kept = NULL   /* listed only: no record */
+};

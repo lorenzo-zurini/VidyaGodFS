@@ -164,7 +164,8 @@ const vg_plugin vg_plugin_easchl = {
     VG_PLUGIN_ABI, "EASCHL", 1,
     "EA SCHl audio streams back to back (Need for Speed's speech and NIS .big banks), every stream listed by its offset",
     ea_recognise, ea_list, NULL, NULL, NULL, NULL, NULL,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = NULL   /* listed only: no record */
 };
 
 /* VERSION 2 (arc-audit, 12-22) lists as version 1, and a bank whose first stream follows a head of fewer than 64 KiB
@@ -173,5 +174,6 @@ const vg_plugin vg_plugin_easchl2 = {
     VG_PLUGIN_ABI, "EASCHL", 2,
     "EA SCHl audio streams back to back, as version 1, and after a head (Need for Speed: Most Wanted's interactive music)",
     ea_recognise2, ea_list2, NULL, NULL, NULL, NULL, NULL,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = NULL   /* listed only: no record */
 };

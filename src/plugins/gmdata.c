@@ -582,5 +582,6 @@ const vg_plugin vg_plugin_gmdata = {
     VG_PLUGIN_ABI, "GMDATA", 1,
     "Game Maker 5, 6, 7 and 8.1 game data (a GMEXE game.gmd): the substitution or XOR by the key it carries taken off",
     gmdata_recognise, gmdata_list, gmdata_decode, gmdata_encoded_size, gmdata_encoder_open, gmdata_encode, gmdata_encoder_close,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = NULL   /* not counted: the builder keeps its own rule */
 };

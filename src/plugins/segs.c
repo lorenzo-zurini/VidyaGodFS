@@ -1340,3 +1340,39 @@ int vgsc_read(void *h, uint64_t at, void *buf, size_t n, char *err, size_t errle
     }
     return VG_OK;
 }
+
+/* ---- record_kept (vgplugin.h) -------------------------------------------------------------------------------------- */
+
+static int no_read(void *ctx, uint64_t at, void *buf, size_t n) { (void)ctx; (void)at; (void)buf; (void)n; return VG_ERR; }
+
+uint64_t vgsc_record_kept(const vg_reader *record, const unsigned char magic[8])
+{
+    char err[256];
+    unsigned char tr[VGSC_TRAILER];
+    if (record->size < VGSC_TRAILER || rd(record, record->size - VGSC_TRAILER, tr, VGSC_TRAILER) != VG_OK) return UINT64_MAX;
+    uint64_t csize = rd64(tr + 16), size, ns, ta, tn;
+    vg_reader none = { NULL, csize, no_read };   /* the content's size as the trailer states it: never read */
+    if (load_trailer(&none, record, magic, "record_kept", &size, &ns, &ta, &tn, err, sizeof err) != VG_OK) return UINT64_MAX;
+    unsigned char *t = malloc(tn ? (size_t)tn : 1);
+    if (!t) return UINT64_MAX;
+    layout L;
+    int rc = rd(record, ta, t, (size_t)tn) == VG_OK ? parse_table(t, (size_t)tn, ns, size, csize, ta, &L, "record_kept", err, sizeof err) : VG_ERR;
+    free(t);
+    if (rc != VG_OK) return UINT64_MAX;
+    uint64_t sum = 0;
+    for (uint64_t k = 0; k < L.ns; ++k) {
+        const seg *s = &L.s[k];
+        uint64_t x = 0;
+        switch (KIND(s->flags)) {
+        case VGSC_RAW: x = s->cn ? s->rn : 0; break;
+        case VGSC_ZLIB: x = vgu_record_kept(record, L.rat[k] + 2, s->rn - 2); break;
+        case VGSC_UNIT: x = vgu_record_kept(record, L.rat[k], s->rn); break;
+        case VGSC_REFPACK: case VGSC_REFPACKM: x = s->rn; break;
+        default: x = 0; break;
+        }
+        if (x == UINT64_MAX) { sum = UINT64_MAX; break; }
+        sum += x;
+    }
+    layout_free(&L);
+    return sum;
+}

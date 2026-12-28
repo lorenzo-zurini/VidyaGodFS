@@ -295,5 +295,6 @@ const vg_plugin vg_plugin_starkit = {
     "Tcl starpacks: a program with a Metakit database of files (Tcl's vfs::mk4: tclkit, BitRock InstallBuilder's "
     "installers and uninstallers): the program and every file, zlib-compressed ones made again",
     starkit_recognise, starkit_list, starkit_decode, starkit_encoded_size, starkit_encoder_open, vgs_encode, vgs_encoder_close,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = starkit_record_kept
 };

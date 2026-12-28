@@ -103,9 +103,16 @@ static void *cm_encoder_open(const vg_reader *content, const vg_reader *record, 
     return vgsc_open(content, record, MAGIC, "cmpak", err, errlen);
 }
 
+/* record_kept (vgplugin.h): defined at the end of this file */
+static uint64_t cmpak_record_kept(const vg_reader *record);
+
 const vg_plugin vg_plugin_cmpak = {
     VG_PLUGIN_ABI, "CMPAK", 1,
     "Colin McRae Rally 2005's inner .pak (two sizes and an LZSS.C stream, a DDS texture): the stream made again by LZSS.C",
     cm_recognise, cm_list, cm_decode, cm_encoded_size, cm_encoder_open, vgsc_read, vgsc_close,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = cmpak_record_kept
 };
+
+/* ---- record_kept (vgplugin.h): segs.h's count (vgsc_record_kept) ---- */
+static uint64_t cmpak_record_kept(const vg_reader *record) { return vgsc_record_kept(record, MAGIC); }

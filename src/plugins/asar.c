@@ -353,4 +353,6 @@ static int asar_list(const vg_reader *c, vg_member_fn fn, void *user, char *err,
 
 const vg_plugin vg_plugin_asar = { VG_PLUGIN_ABI, "ASAR", 1,
     "Electron .asar archive (a pickled JSON tree of names, offsets and sizes; the files back to back), stored files",
-    asar_recognise, asar_list, NULL, NULL, NULL, NULL, NULL, 0, NULL, NULL, NULL, NULL };
+    asar_recognise, asar_list, NULL, NULL, NULL, NULL, NULL, 0, NULL, NULL, NULL, NULL,
+    .record_kept = NULL   /* listed only: no record */
+};

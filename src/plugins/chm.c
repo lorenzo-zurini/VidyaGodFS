@@ -740,7 +740,7 @@ static int rec_parse(rec *R, const uint8_t *p, size_t n, uint64_t recsize, uint6
     R->e8 = (uint32_t)e8;
     if (R->cat > R->size || R->clen > R->size - R->cat) return fail(err, errlen, "a CHM record's stream past its CHM");
     if (R->ulen > R->size * 1024 + (64u << 20)) return fail(err, errlen, "a CHM record of a decompression bomb");
-    if (content_size != R->size - R->clen + R->ulen) return fail(err, errlen, "a CHM record for content of another size");
+    if (content_size != UINT64_MAX && content_size != R->size - R->clen + R->ulen) return fail(err, errlen, "a CHM record for content of another size");
     if (R->clen == 0) {
         if (R->ulen || ni || R->pad) return fail(err, errlen, "a CHM record of no stream with intervals");
     } else {
@@ -1089,11 +1089,15 @@ static int chm_recognise(const vg_reader *r)
     return (v == 2 || v == 3) && hl >= 0x58 && hl <= r->size;
 }
 
+/* record_kept (vgplugin.h): defined at the end of this file */
+static uint64_t chm_record_kept(const vg_reader *record);
+
 const vg_plugin vg_plugin_chm = {
     VG_PLUGIN_ABI, "CHM", 1,
     "Microsoft Compiled HTML Help (ITSF): its files by name; the LZX section made again by the HTML Help compiler's own compressor (the LZX family's ITSS variant), where it can be",
     chm_recognise, chm_list, chm_decode, chm_encoded_size, chm_encoder_open, chm_encode, chm_encoder_close,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = chm_record_kept
 };
 
 const vg_plugin vg_plugin_chm2 = {
@@ -1101,7 +1105,8 @@ const vg_plugin vg_plugin_chm2 = {
     "Microsoft Compiled HTML Help (ITSF): as version 1, and LZX with E8 translation (HTML Help 1.0's CHMs) undone into the "
     "files, done again for the compressor",
     chm_recognise, chm_list, chm_decode2, chm_encoded_size, chm_encoder_open, chm_encode, chm_encoder_close,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = chm_record_kept
 };
 
 const vg_plugin vg_plugin_chm3 = {
@@ -1109,5 +1114,25 @@ const vg_plugin vg_plugin_chm3 = {
     "Microsoft Compiled HTML Help (ITSF): as version 2, and a CHM whose compressed section runs past the file's end (cut "
     "short or damaged) kept as it is, its section 0 files listed",
     chm_recognise, chm_list3, chm_decode3, chm_encoded_size, chm_encoder_open, chm_encode, chm_encoder_close,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = chm_record_kept
 };
+
+/* ---- record_kept (vgplugin.h): an interval made again by MAKECAB's or ITSS's LZX compressor is its length and kind
+ * (exact); a RAW interval's compressed bytes are kept; the numbers, the interval table and the stream's tail are layout.
+ * The record is parsed without a content (rec_parse skips the content's size check for UINT64_MAX). ---- */
+static uint64_t chm_record_kept(const vg_reader *record)
+{
+    char err[160];
+    rec R;
+    memset(&R, 0, sizeof R);
+    const uint64_t want = min64(record->size, 64u << 20);
+    uint8_t *p = malloc(want ? (size_t)want : 1);
+    if (!p) return UINT64_MAX;
+    int r = rread(record, 0, p, (size_t)want) ? VG_ERR : rec_parse(&R, p, (size_t)want, record->size, UINT64_MAX, err, sizeof err);
+    free(p);
+    uint64_t kept = 0;
+    if (r == VG_OK) for (uint32_t k = 0; k < R.nint; ++k) if (R.kind[k] == IV_RAW) kept += R.ilen[k];
+    rec_free(&R);
+    return r == VG_OK ? kept : UINT64_MAX;
+}

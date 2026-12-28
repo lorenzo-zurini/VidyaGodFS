@@ -406,10 +406,20 @@ static void *qcow2_encoder_open(const vg_reader *content, const vg_reader *recor
 static int qcow2_encode(void *e, uint64_t at, void *buf, size_t n, char *err, size_t errlen) { return sr_enc_read(e, at, buf, n, err, errlen); }
 static void qcow2_encoder_close(void *e) { sr_enc_close(e); }
 
+/* record_kept (vgplugin.h): defined at the end of this file */
+static uint64_t qcow2_record_kept(const vg_reader *record);
+
 const vg_plugin vg_plugin_qcow2 = {
     VG_PLUGIN_ABI, "QCOW2", 1,
     "QEMU copy-on-write disk images (QCOW2 versions 2 and 3, zlib-compressed clusters too): the guest disk as one "
     "member, disk.img, its data clusters the content",
     qcow2_recognise, qcow2_list, qcow2_decode, qcow2_encoded_size, qcow2_encoder_open, qcow2_encode, qcow2_encoder_close,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = qcow2_record_kept
 };
+
+/* ---- record_kept (vgplugin.h): a K_DEFLATE cluster's deflate unit is kept unless a family unit; K_ZRAW (the image's
+ * own tables and header, zlib-compressed by us: layout) and K_ZERO are exact ---- */
+static uint64_t qcow2_kept_seg(const sr_seg *s, const vg_reader *record, const unsigned char *head, size_t head_n)
+{ (void)head; (void)head_n; return s->kind == K_DEFLATE ? sr_unit_kept(s, record, 0, 0) : 0; }
+static uint64_t qcow2_record_kept(const vg_reader *record) { return sr_record_kept(&SP, record, 0, qcow2_kept_seg); }

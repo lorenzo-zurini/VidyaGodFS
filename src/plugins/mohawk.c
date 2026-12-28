@@ -248,5 +248,6 @@ const vg_plugin vg_plugin_mohawk = {
     VG_PLUGIN_ABI, "MOHAWK", 1,
     "Cyan's Mohawk archive (\"MHWK\": Myst Masterpiece Edition .DAT, Riven .MHK): typed resources, each a range",
     mh_recognise, mh_list, NULL, NULL, NULL, NULL, NULL,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = NULL   /* listed only: no record */
 };

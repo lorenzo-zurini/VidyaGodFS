@@ -197,5 +197,6 @@ const vg_plugin vg_plugin_isse = {
     "InstallShield 16-bit self-extracting program (MSN Gaming Zone setups: ZONEA*.EXE): the NE stub and the setup's files "
     "(data1.cab, setup.exe, _inst32i.ex_, ...; their paths de-obfuscated) as ranges of the file",
     isse_recognise, isse_list, NULL, NULL, NULL, NULL, NULL,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = NULL   /* listed only: no record */
 };

@@ -76,5 +76,6 @@ const vg_plugin vg_plugin_nwn2trn = {
     VG_PLUGIN_ABI, "NWN2TRN", 1,
     "Neverwinter Nights 2 terrain (.trn, .trx: \"NWN2\" 2.3 packets): every packet a member, COMP packets' zlib made again",
     nw_recognise, nw_list, nw_decode, nw_encoded_size, nw_encoder_open, vgs_encode, vgs_encoder_close,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = nw_record_kept
 };

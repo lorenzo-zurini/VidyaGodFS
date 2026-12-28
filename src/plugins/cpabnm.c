@@ -101,5 +101,6 @@ const vg_plugin vg_plugin_cpabnm = {
     VG_PLUGIN_ABI, "CPABNM", 1,
     "Ubisoft CPA sound bank (Rayman 2, Tonic Trouble .bnm): every sound a range of the bank",
     cpabnm_recognise, cpabnm_list, NULL, NULL, NULL, NULL, NULL,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = NULL   /* listed only: no record */
 };

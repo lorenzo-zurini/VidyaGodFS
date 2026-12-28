@@ -195,5 +195,6 @@ const vg_plugin vg_plugin_macrsrc = {
     "Windows program carrying a classic Mac OS resource fork (QuickTime for Windows' .qtr/.qtx/.qts): the program and every "
     "resource's data by type and id",
     macrsrc_recognise, macrsrc_list, NULL, NULL, NULL, NULL, NULL,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = NULL   /* listed only: no record */
 };

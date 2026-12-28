@@ -99,5 +99,6 @@ const vg_plugin vg_plugin_jz2pak = {
     VG_PLUGIN_ABI, "JZ2PAK", 1,
     "Jazz² Resurrection pack (.pak: Cache/Source.pak): raw deflate files named by their hashes, made again by the zlib family",
     jz_recognise, jz_list, jz_decode, jz_encoded_size, jz_encoder_open, vgs_encode, vgs_encoder_close,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = jz_record_kept
 };

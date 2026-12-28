@@ -509,11 +509,16 @@ static uint64_t car_encoded_size2(const vg_reader *content, const vg_reader *rec
 static void *car_encoder_open2(const vg_reader *content, const vg_reader *record, char *err, size_t errlen) { return sr_enc_open(&SP2, content, record, err, errlen); }
 
 /* ---- arc-codecs2 (12-22): Apple asset catalogs ---- */
+/* record_kept (vgplugin.h): defined at the end of this file */
+static uint64_t assetcar_record_kept(const vg_reader *record);
+static uint64_t assetcar2_record_kept(const vg_reader *record);
+
 const vg_plugin vg_plugin_assetcar = {
     VG_PLUGIN_ABI, "ASSETCAR", 1,
     "Apple asset catalog (Assets.car, a BOM store): its LZFSE renditions decoded and made again by Apple's encoder; record ASSETCAR/1",
     car_recognise, car_list, car_decode, car_encoded_size, car_encoder_open, car_encode, car_encoder_close,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = assetcar_record_kept
 };
 
 /* ---- arc-re6 (12-22) ---- */
@@ -521,5 +526,16 @@ const vg_plugin vg_plugin_assetcar2 = {
     VG_PLUGIN_ABI, "ASSETCAR", 2,
     "Apple asset catalog (Assets.car) as version 1, and its gzip and raw data renditions, and LZFSE streams of Xcode's newer encoder (its windows); record ASSETCAR/2",
     car_recognise2, car_list2, car_decode2, car_encoded_size2, car_encoder_open2, car_encode, car_encoder_close,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = assetcar2_record_kept
 };
+
+/* ---- record_kept (vgplugin.h): K_LZFSE is exact (lzfsex_encode, no record bytes); K_GZIP keeps its deflate unit unless
+ * it is a family unit (after two varints: layout). RAW renditions in the record are layout to this count. ---- */
+static uint64_t assetcar_kept_seg(const sr_seg *s, const vg_reader *record, const unsigned char *head, size_t head_n)
+{
+    (void)head; (void)head_n;
+    return sr_unit_kept(s, record, 0, 2);
+}
+static uint64_t assetcar_record_kept(const vg_reader *record) { return sr_record_kept(&SP, record, 1u, NULL); }
+static uint64_t assetcar2_record_kept(const vg_reader *record) { return sr_record_kept(&SP2, record, 1u, assetcar_kept_seg); }

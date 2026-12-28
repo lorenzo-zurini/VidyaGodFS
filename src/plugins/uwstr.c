@@ -600,5 +600,6 @@ const vg_plugin vg_plugin_uwstr = {
     uwstr_encoder_open,
     uwstr_encode,
     uwstr_encoder_close,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = NULL   /* not counted: the builder keeps its own rule */
 };

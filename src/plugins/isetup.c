@@ -328,5 +328,6 @@ const vg_plugin vg_plugin_issetup = {
     VG_PLUGIN_ABI, "ISSETUP", 1,
     "InstallShield 12+ Setup.exe with its files appended (each obfuscated by its name): the stub and the files as they are",
     issetup_recognise, issetup_list, issetup_decode, issetup_encoded_size, issetup_encoder_open, issetup_encode, issetup_encoder_close,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = NULL   /* not counted: the builder keeps its own rule */
 };

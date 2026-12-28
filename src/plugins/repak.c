@@ -308,9 +308,16 @@ static int repak_encode(void *e, uint64_t at, void *buf, size_t n, char *err, si
 static void repak_encoder_close(void *e) { sr_enc_close(e); }
 
 /* ---- stage2-archives (12-16): Resident Evil PC's .pak pictures ---- */
+/* record_kept (vgplugin.h): defined at the end of this file */
+static uint64_t repak_record_kept(const vg_reader *record);
+
 const vg_plugin vg_plugin_repak = {
     VG_PLUGIN_ABI, "REPAK", 1,
     "Resident Evil (PC, 1997) .pak picture: one TIM in Capcom's LZW (9 to 15 bits, codes 256 end, 257 wider, 258 clear), made again",
     repak_recognise, repak_list, repak_decode, repak_encoded_size, repak_encoder_open, repak_encode, repak_encoder_close,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = repak_record_kept
 };
+
+/* ---- record_kept (vgplugin.h): K_LZW is relzw_encode's stream (no record bytes): exact; SR_KEEP keeps its bytes ---- */
+static uint64_t repak_record_kept(const vg_reader *record) { return sr_record_kept(&SP, record, 1u, NULL); }

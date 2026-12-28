@@ -118,6 +118,9 @@ static int pv_list(const vg_reader *c, vg_member_fn fn, void *user, char *err, s
     return rc;
 }
 
+/* record_kept (vgplugin.h): defined at the end of this file */
+static uint64_t pvol2_record_kept(const vg_reader *record);
+
 const vg_plugin vg_plugin_pvol = {
     VG_PLUGIN_ABI,
     "PVOL",
@@ -130,7 +133,8 @@ const vg_plugin vg_plugin_pvol = {
     NULL,
     NULL,
     NULL,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = NULL   /* listed only: no record */
 };
 
 /* ---- PVOL 2 (arc-last1, 12-24): the LZH files decoded ------------------------------------------------------------------
@@ -288,5 +292,9 @@ const vg_plugin vg_plugin_pvol2 = {
     pv_recognise,
     p2_list,
     p2_decode, p2_encoded_size, p2_encoder_open, p2_encode, p2_encoder_close,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = pvol2_record_kept
 };
+
+/* ---- record_kept (vgplugin.h): an LZH stream (the coded kind, no record bytes) is exact; SR_KEEP keeps its bytes ---- */
+static uint64_t pvol2_record_kept(const vg_reader *record) { return sr_record_kept(&SP2, record, 1u, NULL); }

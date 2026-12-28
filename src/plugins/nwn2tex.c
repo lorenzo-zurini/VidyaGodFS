@@ -122,5 +122,6 @@ const vg_plugin vg_plugin_nwn2tex = {
     VG_PLUGIN_ABI, "NWN2TEX", 1,
     "Neverwinter Nights 2 terrain and water packets (TRRN, WATR): their embedded DDS textures, each a range",
     tex_recognise, tex_list, NULL, NULL, NULL, NULL, NULL,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = NULL   /* listed only: no record */
 };

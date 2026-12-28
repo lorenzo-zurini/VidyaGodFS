@@ -443,7 +443,8 @@ const vg_plugin vg_plugin_peappend = {
     "Windows program carrying whole files: a .NET single-file bundle's files, Unreal Engine 3's redistributable parts, an "
     "appended Bink video or RIFF file, the program PopCap's DRM wraps; the program and each file as ranges of the file",
     peappend_recognise, peappend_list, NULL, NULL, NULL, NULL, NULL,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = NULL   /* listed only: no record */
 };
 
 /* VERSION 2 lists as version 1, and a program in an RT_RCDATA resource that runs to the end of its section (the outer
@@ -470,7 +471,8 @@ const vg_plugin vg_plugin_peappend2 = {
     "Windows program carrying whole files: as version 1, and a whole program in an RCDATA resource running to its "
     "section's end (AMD's amdcpusetup.exe); the program and each file as ranges of the file",
     peappend2_recognise, peappend2_list, NULL, NULL, NULL, NULL, NULL,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = NULL   /* listed only: no record */
 };
 
 /* VERSION 3 (arc-rulings, 12-22) lists as version 2, but a program in an RT_RCDATA resource whose own sections end
@@ -500,5 +502,6 @@ const vg_plugin vg_plugin_peappend3 = {
     "Windows program carrying whole files: as version 2, and programs in RCDATA resources sized by their resource "
     "(Inno Setup's setup.e32: HELPER_EXE_AMD64, SHFOLDERDLL), named by it; the program and each file as ranges of the file",
     peappend3_recognise, peappend3_list, NULL, NULL, NULL, NULL, NULL,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = NULL   /* listed only: no record */
 };

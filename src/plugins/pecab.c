@@ -296,7 +296,8 @@ const vg_plugin vg_plugin_pecab = {
     "Windows programs carrying a Microsoft cabinet in their sections: IExpress's RCDATA \"CABINET\" (instmsia.exe, "
     ".NET 1.1's dotnetfx.exe) and the Visual Studio 2008 self-extractor (vcredist 2008); listed: the cabinets and stub.exe",
     pecab_recognise, pecab_list, NULL, NULL, NULL, NULL, NULL,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = NULL   /* listed only: no record */
 };
 
 /* VERSION 2 (arc-src1, 12-24) lists as version 1, and also takes a cabinet that is exactly a resource of ANY other
@@ -314,5 +315,6 @@ const vg_plugin vg_plugin_pecab2 = {
     "Windows programs carrying a Microsoft cabinet in their sections, as version 1, and a cabinet that is a resource of a "
     "named type (Microsoft Game Studios' \"CABFILE/GAME.CAB\"); listed: the cabinets and stub.exe",
     pecab2_recognise, pecab2_list, NULL, NULL, NULL, NULL, NULL,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = NULL   /* listed only: no record */
 };

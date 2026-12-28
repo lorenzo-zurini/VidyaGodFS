@@ -231,7 +231,8 @@ const vg_plugin vg_plugin_bnd = {
     VG_PLUGIN_ABI, "BND", 1,
     "FromSoftware binder BND3 (Demon's Souls, Dark Souls) and BND4 (Dark Souls II/III, Bloodborne, Sekiro): its files stored",
     bnd_recognise, bnd_list, bnd_decode, bnd_encoded_size, bnd_encoder_open, vgs_encode, vgs_encoder_close,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = bnd_record_kept
 };
 
 /* ---- BXF: the data file, with the header file as its side input ------------------------------------------------- */
@@ -296,5 +297,6 @@ const vg_plugin vg_plugin_bxf = {
     "FromSoftware split binder: the data file (BDF3/BDF4: .bdt, .tpfbdt, .hkxbdt) with its header file (BHF3/BHF4: .bhd, "
     ".tpfbhd, .hkxbhd) as its one side input; its files stored",
     bxf_recognise, NULL, NULL, NULL, NULL, vgs_encode, vgs_encoder_close,
-    1, bxf_list, bxf_decode, bxf_encoded_size, bxf_encoder_open
+    1, bxf_list, bxf_decode, bxf_encoded_size, bxf_encoder_open,
+    .record_kept = NULL   /* not counted: the builder keeps its own rule */
 };

@@ -497,7 +497,8 @@ const vg_plugin vg_plugin_unityweb = {
     web_encoder_open,
     web_encode,
     web_encoder_close,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = NULL   /* not counted: the builder keeps its own rule */
 };
 
 const vg_plugin vg_plugin_unityweb2 = {
@@ -512,5 +513,6 @@ const vg_plugin vg_plugin_unityweb2 = {
     web_encoder_open2,
     web_encode,
     web_encoder_close,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = NULL   /* not counted: the builder keeps its own rule */
 };

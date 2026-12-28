@@ -1058,7 +1058,8 @@ const vg_plugin vg_plugin_xz = {
     "xz file (LZMA2 blocks): its decoded bytes as one file; each block made again by liblzma 5.4.5 at an xz preset, "
     "else kept as it is",
     xz_recognise, xz_list, xz_decode, xz_encoded_size, xz_encoder_open, xz_encode, xz_encoder_close,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = NULL   /* not counted: the builder keeps its own rule */
 };
 
 const vg_plugin vg_plugin_xz2 = {
@@ -1066,7 +1067,8 @@ const vg_plugin vg_plugin_xz2 = {
     "xz file (LZMA2 blocks, or delta then LZMA2): its decoded bytes as one file; each block made again by liblzma 5.4.5 "
     "at an xz preset (the delta filter done again first), else kept as it is",
     xz_recognise, xz_list2, xz_decode2, xz_encoded_size, xz_encoder_open, xz_encode, xz_encoder_close,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = NULL   /* not counted: the builder keeps its own rule */
 };
 
 const vg_plugin vg_plugin_xz3 = {
@@ -1075,5 +1077,6 @@ const vg_plugin vg_plugin_xz3 = {
     "SPARC, ARM64): its decoded bytes as one file; each block made again by liblzma 5.4.5 at an xz preset (its filters "
     "done again first), else kept as it is",
     xz_recognise, xz_list3, xz_decode3, xz_encoded_size, xz_encoder_open, xz_encode, xz_encoder_close,
-    0, NULL, NULL, NULL, NULL   /* no side inputs */
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = NULL   /* not counted: the builder keeps its own rule */
 };
