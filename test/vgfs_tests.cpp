@@ -18877,6 +18877,42 @@ TEST(arc_last1_plugins_through_the_host) {
 }
 
 // ==========================================================================
+// The arc-lzipold plugin through the host (its own test: test/plugins/test_h3lod3.c): H3LOD 3 makes a Horn of the Abyss
+// method 2 file (a cut lzip member HotA.dll's encoder made: lzmaenc.h's lzma_sdk920z_encode) again from its decoded
+// bytes, so its record holds none of the stream that H3LOD 2 keeps, and CodedSource rebuilds the LOD bit for bit.
+// ==========================================================================
+TEST(arc_lzipold_h3lod3_through_the_host) {
+    auto L32 = [](std::vector<uint8_t> &B, uint32_t V) { for (int I = 0; I < 4; ++I) B.push_back(uint8_t(V >> (8 * I))); };
+    auto L64 = [&](std::vector<uint8_t> &B, uint64_t V) { L32(B, uint32_t(V)); L32(B, uint32_t(V >> 32)); };
+    auto Fnv = [](const char *S) { uint32_t H = 0x811c9dc5u; for (; *S; ++S) H = (H ^ uint8_t(*S)) * 0x1000193u; return H; };
+    std::string Text;
+    for (int I = 0; Text.size() < 40000; ++I) Text += "AVWhota" + std::to_string((I * 7) % 61) + ".def CrHota.pcx ";
+    const std::vector<uint8_t> St(Text.begin(), Text.begin() + 20), Ld(Text.begin() + 30, Text.begin() + 30000);
+    std::vector<uint8_t> S(Ld.size() * 2 + 4096);
+    size_t Sn = S.size();
+    uint8_t Props[5];
+    CHECK(lzma_sdk920z_encode(Ld.data(), Ld.size(), 0x1000, 3, 0, 2, 5, 1, 1, 4, 1, Props, S.data(), &Sn) == 0);
+    std::vector<uint8_t> Lz = { 0 };
+    Lz.insert(Lz.end(), S.begin(), S.begin() + long(Sn));
+    L32(Lz, 0xFFFFFFFFu); L64(Lz, Ld.size()); L64(Lz, Lz.size() + 8 + 5);
+    const uint32_t K = 0x18525487u, D0 = 92 + 2 * 32;
+    std::vector<uint8_t> F = { 'L', 'O', 'D', 0 };
+    L32(F, 200); L32(F, 2); L32(F, K);
+    for (int I = 0; I < 76; ++I) F.push_back(uint8_t(I * 29));
+    const struct { const char *N; uint32_t At, Dn, Cs; uint8_t M; } E[2] = {
+        { "crhota.msk", D0, uint32_t(St.size()), 0, 0 },
+        { "avwhota9.def", D0 + uint32_t(St.size()), uint32_t(Ld.size()), uint32_t(Lz.size()), 2 } };
+    for (const auto &X : E) { L32(F, Fnv(X.N)); L32(F, X.At ^ K); L32(F, X.Dn ^ K); L32(F, X.Cs ^ K); F.push_back(X.M); F.resize(F.size() + 15, 0x33); }
+    F.insert(F.end(), St.begin(), St.end()); F.insert(F.end(), Lz.begin(), Lz.end());
+    NxCoded X3 = NxRound("H3LOD", 3, F), X2 = NxRound("H3LOD", 2, F);
+    char H0[9], H1[9];
+    snprintf(H0, sizeof H0, "%08x", unsigned(Fnv("crhota.msk"))); snprintf(H1, sizeof H1, "%08x", unsigned(Fnv("avwhota9.def")));
+    CHECK(X3.Ok && AcAt(X3.Ms, H0, X3.C, St) && AcAt(X3.Ms, H1, X3.C, Ld));
+    CHECK(X2.Ok && X3.C == X2.C);
+    CHECK(X3.R.size() + Sn / 2 < X2.R.size() && X3.R.size() < 1024 && X2.R.size() > Sn);
+}
+
+// ==========================================================================
 // The arc-locks plugins through the host (their own tests: test/plugins/test_h3lod2.c, test_nwnprem.c): a Horn of the
 // Abyss LOD (a key at offset 12, FNV-1a name hashes, a stored file, a zlib file and a cut lzip member) lists its files
 // under their hashes and is made again bit for bit by CodedSource (H3LOD 2); a Neverwinter Nights premium module (an ERF

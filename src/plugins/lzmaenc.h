@@ -51,6 +51,16 @@ void Lzma2StepFree(Lzma2Step *s);
 int lzma_sdk920_encode(const uint8_t *src, size_t n, uint32_t dict, int lc, int lp, int pb, int fb, int algo, int bt,
                        int hashBytes, int endMark, uint8_t props[5], uint8_t *out, size_t *outlen);
 
+/* ---- SDK920Z: SDK920 with a mixing table of zeros -------------------------------------------------------------------- */
+
+/* As lzma_sdk920_encode, every decision the same code, but the hash functions mix with a table of zeros where the SDK
+ * has the CRC table: the 2-byte hash is byte 1 alone, the 3-byte hash and the main one bytes 1 and 2 (byte 0 and, for
+ * the main one, byte 3 do not count). Positions whose later bytes agree then share hash heads, so the finder loses
+ * short matches a nearer such position overwrote. Horn of the Abyss's HotA.dll (1.8.0) made its lzip members so, at
+ * normal mode, BT4, a 4 KiB dictionary, fast bytes 5 and an end mark (found by differential testing: h3lod2.c). */
+int lzma_sdk920z_encode(const uint8_t *src, size_t n, uint32_t dict, int lc, int lp, int pb, int fb, int algo, int bt,
+                        int hashBytes, int endMark, uint8_t props[5], uint8_t *out, size_t *outlen);
+
 /* ---- SDK4: one LZMA stream as the LZMA SDK 4.x priced it -------------------------------------------------------------- */
 
 /* As lzma_sdk920_encode, every decision the same code, but the bits priced as the LZMA SDK 4.x priced them (its
