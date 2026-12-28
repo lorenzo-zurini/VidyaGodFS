@@ -126,6 +126,9 @@ int sr_enc_read(sr_enc *e, uint64_t at, void *buf, size_t n, char *err, size_t e
 void sr_enc_close(sr_enc *e);
 /* the head of an open encoder's record */
 const unsigned char *sr_enc_head(const sr_enc *e, size_t *n);
+/* the number of SR_KEEP segments in an open encoder's record (arc-lzoexact, 12-28: the layouts written under the no
+ * fallback ruling keep no bytes, so their encoders refuse a record with any) */
+uint64_t sr_enc_kept(const sr_enc *e);
 
 /* ---- members ------------------------------------------------------------------------------------------------------- */
 

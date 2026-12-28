@@ -577,6 +577,10 @@ extern const vg_plugin vg_plugin_nwnprem;
 /* arc-lzipold */
 extern const vg_plugin vg_plugin_h3lod3;
 /* (end arc-lzipold) */
+/* arc-lzoexact */
+extern const vg_plugin vg_plugin_dunia3;
+extern const vg_plugin vg_plugin_jadebin2;
+/* (end arc-lzoexact) */
 /* (end archives-1221) */
 const vg_plugin *const vg_plugins[] = {
     &vg_plugin_acbao,
@@ -677,6 +681,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_dsnd,
     &vg_plugin_dunia,
     &vg_plugin_dunia2,
+    &vg_plugin_dunia3,   /* arc-lzoexact */
     &vg_plugin_dunilv,
     &vg_plugin_dunsnd,
     &vg_plugin_dunspk,
@@ -779,6 +784,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_j2samp,
     &vg_plugin_jadebf,
     &vg_plugin_jadebin,
+    &vg_plugin_jadebin2,   /* arc-lzoexact */
     &vg_plugin_jadesnd,
     &vg_plugin_jaudioaa,
     &vg_plugin_jawave,

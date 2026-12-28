@@ -28,8 +28,19 @@
  * Vietnam's pathfinding maps. Nothing listed or decoded changes: the version stays.) (arc-recmem, 12-23: recognise reads
  * one chunk at a time, never the file whole.) Bounds: chunks of at most JB_CHUNK decoded bytes; at most SR_MAX_SEG bytes in all (the file is read
  * whole: Jade's .bin are at most a few MB).
+ *
+ * VERSION 2 (arc-lzoexact, 12-28; the no fallback ruling). The streams were made by LZO 1.08's lzo1x_1 (found with LZO's
+ * releases run as black boxes, lzo1x1.h; their first literal run in the long-run code is that compressor's own), which
+ * lzo1x1.c makes again exactly. RECORD LAYOUT JADEBIN/2 (segrec, trailer magic "VGJADEB2"; no head). Per chunk:
+ *   K2_L1 (3): an LZO1X chunk, its 8-byte head and its stream lzo1x1_compress of its decoded bytes: no record bytes;
+ *   K2_STORED (4): a stored chunk as version 1's K_STORED (its record D, a varint: a size, layout);
+ * then K2_END (5): the 0 word and the zeros (as version 1's K_END). Version 1's exact paths (stored chunks, the end) are
+ * all kept; its model, ops and kept chunks are gone: a chunk lzo1x_1 does not make exactly REFUSES the file (a gap). Its
+ * encoder refuses a record holding an SR_KEEP segment. Version 1 is unchanged and reads only JADEBIN/1; version 2 reads
+ * only JADEBIN/2. Recognised and listed as version 1.
  */
 #include "lzmodel.h"
+#include "lzo1x1.h"
 #include "lztok.h"
 #include "segrec.h"
 #include "vgplugin.h"
@@ -288,6 +299,126 @@ static uint64_t jb_encoded_size(const vg_reader *content, const vg_reader *recor
 static void *jb_encoder_open(const vg_reader *content, const vg_reader *record, char *err, size_t errlen) { return sr_enc_open(&SP, content, record, err, errlen); }
 static int jb_encode(void *e, uint64_t at, void *buf, size_t n, char *err, size_t errlen) { return sr_enc_read(e, at, buf, n, err, errlen); }
 static void jb_encoder_close(void *e) { sr_enc_close(e); }
+
+/* ---- version 2 (arc-lzoexact, 12-28): lzo1x_1 exactly, no fallback ---- */
+
+enum { K2_L1 = SR_CODED, K2_STORED = SR_CODED + 1, K2_END = SR_CODED + 2 };
+
+static int g2_check(const sr_seg *s, char *err, size_t errlen)
+{
+    int ok = 0;
+    if (s->kind == K2_L1) ok = s->n > 8 && s->n - 8 < s->c_n && s->c_n <= JB_CHUNK && s->r_n == 0;
+    if (s->kind == K2_STORED) ok = s->n >= 8 && s->c_n == s->n - 8 && s->r_n > 0 && s->r_n <= 10;
+    if (s->kind == K2_END) ok = s->n >= 4 && s->c_n == 0 && s->r_n == 0;
+    if (!ok) sr_seterr(err, errlen, TAG ": a segment's sizes do not fit its kind");
+    return ok ? VG_OK : VG_ERR;
+}
+
+static int gen2(void *state, sr_src *src, uint64_t i, const sr_seg *s, const unsigned char *content, const unsigned char *rec,
+                unsigned char *out, char *err, size_t errlen)
+{
+    (void)state; (void)src; (void)i;
+    if (s->kind == K2_END) { memset(out, 0, (size_t)s->n); return VG_OK; }
+    uint64_t S = s->n - 8;
+    if (s->kind == K2_STORED) {
+        size_t at = 0;
+        uint64_t D;
+        if (sr_get_v(rec, (size_t)s->r_n, &at, &D) != VG_OK || at != s->r_n || D == 0 || D > S || D > JB_CHUNK) {
+            sr_seterr(err, errlen, TAG ": a stored chunk's record does not read");
+            return VG_ERR;
+        }
+        wr32(out, (uint32_t)D);
+        wr32(out + 4, (uint32_t)S);
+        memcpy(out + 8, content, (size_t)S);
+        return VG_OK;
+    }
+    size_t cap = LZO1X1_BOUND(s->c_n);
+    unsigned char *t = malloc(cap);
+    if (!t) { sr_seterr(err, errlen, TAG ": out of memory"); return VG_ERR; }
+    size_t k = lzo1x1_compress(content, (size_t)s->c_n, t, cap);
+    if (k != S) { free(t); sr_seterr(err, errlen, TAG ": a chunk's lzo1x_1 stream is not its stored size"); return VG_ERR; }
+    wr32(out, (uint32_t)s->c_n);
+    wr32(out + 4, (uint32_t)S);
+    memcpy(out + 8, t, k);
+    free(t);
+    return VG_OK;
+}
+
+static void *g2_new(const unsigned char *h, size_t hn, char *err, size_t errlen)
+{
+    (void)h;
+    if (hn) { sr_seterr(err, errlen, TAG ": the record's head does not read"); return NULL; }
+    return (void *)1;   /* (no state) */
+}
+static void g2_free(void *s) { (void)s; }
+
+static const sr_plugin SP2 = { TAG, { 'V', 'G', 'J', 'A', 'D', 'E', 'B', '2' }, 3, gen2, g2_new, g2_free, g2_check };
+
+typedef struct { sr_build *b; const unsigned char *f; uint64_t l1, stored; char *err; size_t errlen; int fail, gap; } d2state;
+
+static int put_chunk2(void *user, uint64_t at, uint32_t D, uint32_t S, const unsigned char *dec, const unsigned char *ops, size_t ops_n)
+{
+    (void)ops_n;
+    d2state *s = user;
+    if (!ops) {
+        unsigned char v[10];
+        size_t vn = sr_put_v(v, D);
+        if (sr_put(s->b, K2_STORED, 0, 8 + (uint64_t)S, dec, S, v, vn, s->err, s->errlen) != VG_OK) { s->fail = 1; return 1; }
+        s->stored++;
+        return 0;
+    }
+    int r = sr_check(s->b, sr_build_count(s->b), K2_L1, 0, s->f + at, 8 + (uint64_t)S, dec, D, NULL, 0, s->err, s->errlen);
+    if (r < 0) { s->fail = 1; return 1; }
+    if (!r) {
+        sr_seterr(s->err, s->errlen, TAG ": the chunk at %llu is an LZO1X stream lzo1x_1 (LZO 1.08) does not make exactly (a gap: version 2 keeps no stream)",
+                  (unsigned long long)at);
+        s->fail = s->gap = 1;
+        return 1;
+    }
+    if (sr_put(s->b, K2_L1, 0, 8 + (uint64_t)S, dec, D, NULL, 0, s->err, s->errlen) != VG_OK) { s->fail = 1; return 1; }
+    s->l1++;
+    return 0;
+}
+
+static int jb2_decode(const vg_reader *c, vg_writer *content, vg_writer *record, char *err, size_t errlen)
+{
+    unsigned char *f = slurp(c), *out = malloc(JB_CHUNK), *ops = malloc(c->size < SR_MAX_SEG ? (size_t)c->size : 1);
+    int rc = VG_ERR;
+    d2state s;
+    memset(&s, 0, sizeof s);
+    s.f = f; s.err = err; s.errlen = errlen;
+    s.b = sr_build_new(&SP2, content, record, NULL, 0, err, errlen);
+    if (!s.b) goto done;
+    if (!f || !out || !ops) { sr_seterr(err, errlen, TAG ": out of memory or too big"); goto done; }
+    uint64_t end;
+    if (walk(f, c->size, out, ops, put_chunk2, &s, &end, 0) == UINT64_MAX) {
+        if (!s.fail) sr_seterr(err, errlen, TAG ": not a Jade compressed .bin (chunks, a 0 word, zeros)");
+        goto done;
+    }
+    if (sr_put(s.b, K2_END, 0, c->size - end, NULL, 0, NULL, 0, err, errlen) != VG_OK) goto done;
+    rc = sr_finish(s.b, c->size, err, errlen);
+    if (rc == VG_OK) sr_seterr(err, errlen, TAG ": %llu chunks by lzo1x_1, %llu stored", (unsigned long long)s.l1, (unsigned long long)s.stored);
+done:
+    sr_build_free(s.b);
+    free(f); free(out); free(ops);
+    return rc;
+}
+
+static uint64_t jb2_encoded_size(const vg_reader *content, const vg_reader *record, char *err, size_t errlen) { return sr_encoded_size(&SP2, content, record, err, errlen); }
+static void *jb2_encoder_open(const vg_reader *content, const vg_reader *record, char *err, size_t errlen)
+{
+    sr_enc *e = sr_enc_open(&SP2, content, record, err, errlen);
+    if (e && sr_enc_kept(e)) { sr_enc_close(e); sr_seterr(err, errlen, TAG ": a JADEBIN/2 record keeps no bytes (it holds a kept segment)"); return NULL; }
+    return e;
+}
+
+const vg_plugin vg_plugin_jadebin2 = {
+    VG_PLUGIN_ABI, "JADEBIN", 2,
+    "Jade engine compressed .bin (Beyond Good & Evil: LZO1X chunks): decoded, each chunk made exactly by lzo1x_1 (LZO 1.08, clean room); "
+    "record JADEBIN/2, no fallback",
+    jb_recognise, jb_list, jb2_decode, jb2_encoded_size, jb2_encoder_open, jb_encode, jb_encoder_close,
+    0, NULL, NULL, NULL, NULL
+};
 
 /* ---- arc-small5-b (12-22): Beyond Good & Evil's compressed .bin ---- */
 const vg_plugin vg_plugin_jadebin = {
