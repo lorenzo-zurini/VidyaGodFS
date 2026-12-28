@@ -22,6 +22,7 @@
 #include "dgofl.h"
 #include "dizip.h"
 #include "zfamily.h"
+#include "zold.h"
 
 #include <zlib.h>
 
@@ -139,7 +140,7 @@ static int enc_range(void *e, uint64_t at, unsigned char *out, size_t n)
 /* What a record's index says about its streams (either version's layout), read here only to report and to aim reads. */
 static uint64_t rd64t(const unsigned char *p) { uint64_t v = 0; for (int i = 7; i >= 0; --i) v = v << 8 | p[i]; return v; }
 typedef struct sinfo { uint64_t data_at, csize, rec_at, rec_n, cp_first, ncp, hdr; int kind, cipher; } sinfo;
-typedef struct rinfo { sinfo *s; uint64_t ns, ncp, deflated, family, family_csize, family_rec, encrypted, raw, x7, go, iz; uint64_t *obit; uint8_t *mode;
+typedef struct rinfo { sinfo *s; uint64_t ns, ncp, deflated, family, family_csize, family_rec, encrypted, raw, x7, go, iz, ms; uint64_t *obit; uint8_t *mode;
                        uint64_t nd, nd_bytes, nd_at; size_t nd_gap_at, nd_gap_len; } rinfo;   /* (ZIP 5) the damaged ranges */
 static uint64_t cp_modes[3];
 
@@ -176,7 +177,7 @@ static int read_rinfo(const ptest_buf *record, rinfo *ri)
         return 1;
     }
     int v5 = record->n >= 40 && (memcmp(record->p + record->n - 40, "VGZIPRC5", 8) == 0 || memcmp(record->p + record->n - 40, "VGZIPRC6", 8) == 0 ||
-                                 memcmp(record->p + record->n - 40, "VGZIPRC8", 8) == 0);
+                                 memcmp(record->p + record->n - 40, "VGZIPRC8", 8) == 0 || memcmp(record->p + record->n - 40, "VGZIPRC9", 8) == 0);
     int v4 = v5 || (record->n >= 40 && memcmp(record->p + record->n - 40, "VGZIPRC4", 8) == 0);
     if (record->n >= 40 && (memcmp(record->p + record->n - 40, "VGZIPRC2", 8) == 0 || memcmp(record->p + record->n - 40, "VGZIPRC3", 8) == 0 || v4)) {
         const unsigned char *t = record->p + record->n - 40;
@@ -218,6 +219,7 @@ static int read_rinfo(const ptest_buf *record, rinfo *ri)
             }
             ri->deflated += S->csize;
             if (S->kind == 2) { ri->family++; ri->family_csize += S->csize; ri->family_rec += S->rec_n; }
+            if (S->kind == 2 && S->rec_at + 5 < record->n && (record->p[S->rec_at + 5] >> 4 & 3) == VGZ_ENGINE_MSO) ri->ms++;
             if (S->kind == 5) ri->x7++;
             if (S->kind == 6) ri->go++;
             if (S->kind == 7) ri->iz++;
@@ -1795,7 +1797,7 @@ static void case_damaged5(void)
             ptest_mem cm, rm;
             vg_reader cr = ptest_reader(&cm, co4.p, co4.n), rr = ptest_reader(&rm, re4.p, re4.n);
             void *en = Z5->encoder_open(&cr, &rr, err, sizeof err);
-            CHECK(en == NULL && strstr(err, zv5 == 5 ? "not a ZIP 5 record" : zv5 == 8 ? "not a ZIP 8 record" : "not a ZIP 6 record") && Z5->encoded_size(&cr, &rr, err, sizeof err) == UINT64_MAX);
+            CHECK(en == NULL && strstr(err, zv5 == 5 ? "not a ZIP 5 record" : zv5 == 9 ? "not a ZIP 9 record" : zv5 == 8 ? "not a ZIP 8 record" : "not a ZIP 6 record") && Z5->encoded_size(&cr, &rr, err, sizeof err) == UINT64_MAX);
             if (en) Z5->encoder_close(en);
             cr = ptest_reader(&cm, co.p, co.n); rr = ptest_reader(&rm, re.p, re.n);
             en = Z4->encoder_open(&cr, &rr, err, sizeof err);
@@ -2154,10 +2156,11 @@ static ptest_buf deflated_go(const unsigned char *d, size_t n, int level)
     return b;
 }
 
-static void case_v8(void)
+/* (ver 8: ZIP 8 and the version before it, 7; ver 9: ZIP 9, which carries every path of 8, and 8) */
+static void case_v8(uint32_t ver)
 {
-    const vg_plugin *Z7 = vg_plugin_find("ZIP", 7), *Z8 = vg_plugin_find("ZIP", 8), *keep = P;
-    CHECK(Z7 != NULL && Z8 != NULL && Z8->version == 8);
+    const vg_plugin *Z7 = vg_plugin_find("ZIP", ver - 1), *Z8 = vg_plugin_find("ZIP", ver), *keep = P;
+    CHECK(Z7 != NULL && Z8 != NULL && Z8->version == ver);
     if (!Z7 || !Z8) return;
     uint32_t keepv = V;
     char err[256] = "";
@@ -2181,8 +2184,8 @@ static void case_v8(void)
     mk_crc = crcs;
     ptest_buf zz = mkzip(e, 6, 0, 0), co, re;
     mk_crc = NULL;
-    P = Z8; V = 8;
-    if (round_trip("zip8 crafted", zz.p, zz.n, &co, &re, 120)) {
+    P = Z8; V = ver;
+    if (round_trip(ver == 9 ? "zip9 crafted (ZIP 8's)" : "zip8 crafted", zz.p, zz.n, &co, &re, 120)) {
         rinfo ri;
         CHECK(read_rinfo(&re, &ri) && ri.ns == 5 && ri.go == 1 && ri.iz >= 1 && ri.x7 + ri.iz + ri.family + ri.go == 5 && ri.x7 >= 1);
         CHECK(re.n < 400);
@@ -2191,7 +2194,7 @@ static void case_v8(void)
         CHECK(Z8->record_kept && Z8->record_kept(&kr) == 0);
         kr = ptest_reader(&km, re.p, re.n);
         CHECK(Z7->record_kept(&kr) == UINT64_MAX);
-        fprintf(stderr, "  zip8 crafted: %zu bytes, units: %llu Info-ZIP, %llu Go, %llu 7-Zip, %llu family; record %zu\n", zz.n,
+        fprintf(stderr, "  zip%u crafted: %zu bytes, units: %llu Info-ZIP, %llu Go, %llu 7-Zip, %llu family; record %zu\n", ver, zz.n,
                 (unsigned long long)ri.iz, (unsigned long long)ri.go, (unsigned long long)ri.x7, (unsigned long long)ri.family, re.n);
         /* an Info-ZIP or Go unit relabelled as tokens: never closed */
         for (uint64_t q = 0; q < ri.ns; ++q) {
@@ -2206,17 +2209,17 @@ static void case_v8(void)
             if (en) Z8->encoder_close(en);
             free(bad.p);
         }
-        /* ZIP 7 does not open a ZIP 8 record */
+        /* ZIP 7 does not open a ZIP 8 record (nor ZIP 8 a ZIP 9 one) */
         ptest_mem cm, rm;
         vg_reader cr = ptest_reader(&cm, co.p, co.n), rr = ptest_reader(&rm, re.p, re.n);
         void *en = Z7->encoder_open(&cr, &rr, err, sizeof err);
-        CHECK(en == NULL && strstr(err, "not a ZIP 6 record"));
+        CHECK(en == NULL && strstr(err, ver == 9 ? "not a ZIP 8 record" : "not a ZIP 6 record"));
         if (en) Z7->encoder_close(en);
         rinfo_free(&ri);
         free(co.p); free(re.p);
     }
-    P = Z7; V = 7;
-    CHECK(expect_refusal("zip7 refuses Info-ZIP's and Go's streams", &zz, "no setting of the zlib family", 0));
+    P = Z7; V = ver - 1;
+    if (ver == 8) CHECK(expect_refusal("zip7 refuses Info-ZIP's and Go's streams", &zz, "no setting of the zlib family", 0));
     /* a stream none of ZIP 8's encoders makes: refused */
     {
         ptest_buf q = { 0 };
@@ -2229,11 +2232,118 @@ static void case_v8(void)
         mk_crc = c2;
         ptest_buf z2 = mkzip(e2, 1, 0, 0);
         mk_crc = NULL;
-        P = Z8; V = 8;
-        CHECK(expect_refusal("zip8 refuses stored blocks of 1000 bytes", &z2, "Info-ZIP", 0));
+        P = Z8; V = ver;
+        CHECK(expect_refusal(ver == 9 ? "zip9 refuses stored blocks of 1000 bytes" : "zip8 refuses stored blocks of 1000 bytes", &z2, "Info-ZIP", 0));
         free(z2.p); free(q.p);
     }
     free(zz.p); free(a.p); free(b.p); free(g.p); free(x.p); free(z.p); free(t);
+    P = keep; V = keepv;
+}
+
+/* ZIP 9: an Excel-like workbook (members zlib level 1 at memLevel 9 with a sync flush at the end, then Z_FINISH, made by
+ * the family's engine 3, Microsoft's deflate: a member whose content starts with a run is matched from its second byte)
+ * is made again from a record of layout ZIP/9 that keeps nothing; ZIP 8 refuses it; a ZIP 9 record relabelled ZIP 8 is
+ * refused for its engine-3 unit; ZIP 8 does not open a ZIP 9 record nor ZIP 9 a ZIP 8 one. */
+static ptest_buf deflated_excel(const unsigned char *d, size_t n)
+{
+    ptest_buf o = { 0 };
+    o.p = malloc(n * 2 + 1000);
+    vgzold *h = vgzold_new_ex(1, 15, 9, 0, 1, 1, 1);
+    const unsigned char *ip = d;
+    unsigned in_n = (unsigned)n, on = (unsigned)(n * 2 + 1000);
+    unsigned char *op = o.p;
+    vgzold_deflate(h, &ip, &in_n, &op, &on, Z_SYNC_FLUSH);
+    vgzold_deflate(h, &ip, &in_n, &op, &on, Z_FINISH);
+    vgzold_free(h);
+    o.n = n * 2 + 1000 - on;
+    return o;
+}
+
+static void case_v9(void)
+{
+    const vg_plugin *Z8 = vg_plugin_find("ZIP", 8), *Z9 = vg_plugin_find("ZIP", 9), *keep = P;
+    CHECK(Z8 != NULL && Z9 != NULL && Z9->version == 9);
+    if (!Z8 || !Z9) return;
+    uint32_t keepv = V;
+    char err[256] = "";
+    unsigned char *t = malloc(60000);
+    static const char *const W[] = { "<row r=\"", "\"><c s=\"1\">", "<v>", "</v></c>", "wood ", "gatherers ", "<f>SUM(", ")</f>", "\r\n", "1" };
+    uint64_t sd = 1999;
+    for (size_t i = 0; i < 60000;) { sd = sd * 6364136223846793005ull + 1; const char *w = W[(sd >> 33) % 10]; while (*w && i < 60000) t[i++] = (unsigned char)*w++; }
+    memset(t + 50000, 0, 64);   /* (a printer settings member: 64 zeros first) */
+    ptest_buf a = deflated_excel(t, 20000), b = deflated_excel(t + 20000, 30000), c = deflated_excel(t + 50000, 220);
+    ptest_buf c0 = { 0 };
+    {   /* (zlib makes other bytes of the third: its first string cannot be matched) */
+        z_stream z;
+        memset(&z, 0, sizeof z);
+        deflateInit2(&z, 1, Z_DEFLATED, -15, 9, 0);
+        c0.p = malloc(2000);
+        z.next_in = t + 50000; z.avail_in = 220; z.next_out = c0.p; z.avail_out = 2000;
+        deflate(&z, Z_SYNC_FLUSH); deflate(&z, Z_FINISH);
+        c0.n = z.total_out;
+        deflateEnd(&z);
+    }
+    CHECK(c0.n != c.n || memcmp(c0.p, c.p, c.n) != 0);
+    zspec e[3] = { { "xl/worksheets/sheet1.xml", 0, 8, 6, 45, 0, a.p, a.n, 20000, -1, 0, 0 },
+                   { "xl/styles.xml", 0, 8, 6, 45, 0, b.p, b.n, 30000, -1, 0, 0 },
+                   { "xl/printerSettings/printerSettings1.bin", 0, 8, 6, 45, 0, c.p, c.n, 220, -1, 0, 0 } };
+    uint32_t crcs[3] = { crc_of(t, 20000), crc_of(t + 20000, 30000), crc_of(t + 50000, 220) };
+    mk_crc = crcs;
+    ptest_buf zz = mkzip(e, 3, 0, 0), co, re;
+    mk_crc = NULL;
+    P = Z9; V = 9;
+    if (round_trip("zip9 workbook", zz.p, zz.n, &co, &re, 40)) {
+        rinfo ri;
+        CHECK(read_rinfo(&re, &ri) && ri.ns == 3 && ri.family == 3 && ri.ms >= 1);
+        CHECK(memcmp(re.p + re.n - 40, "VGZIPRC9", 8) == 0);
+        ptest_mem km;
+        vg_reader kr = ptest_reader(&km, re.p, re.n);
+        CHECK(Z9->record_kept && Z9->record_kept(&kr) == 0);
+        kr = ptest_reader(&km, re.p, re.n);
+        CHECK(Z8->record_kept(&kr) == UINT64_MAX);
+        fprintf(stderr, "  zip9 workbook: %zu bytes, %llu family units (%llu of engine 3); record %zu\n", zz.n,
+                (unsigned long long)ri.family, (unsigned long long)ri.ms, re.n);
+        ptest_mem cm, rm;
+        vg_reader cr = ptest_reader(&cm, co.p, co.n), rr = ptest_reader(&rm, re.p, re.n);
+        /* ZIP 8 does not open a ZIP 9 record */
+        void *en = Z8->encoder_open(&cr, &rr, err, sizeof err);
+        CHECK(en == NULL && strstr(err, "not a ZIP 8 record"));
+        if (en) Z8->encoder_close(en);
+        /* relabelled ZIP 8: its engine-3 unit refused */
+        ptest_buf bad = { 0 };
+        ptest_buf_write(&bad, re.p, re.n);
+        bad.p[bad.n - 40 + 7] = '8';
+        cr = ptest_reader(&cm, co.p, co.n); rr = ptest_reader(&rm, bad.p, bad.n);
+        en = Z8->encoder_open(&cr, &rr, err, sizeof err);
+        CHECK(en == NULL && strstr(err, "engine 3"));
+        if (en) Z8->encoder_close(en);
+        free(bad.p);
+        rinfo_free(&ri);
+        free(co.p); free(re.p);
+    }
+    P = Z8; V = 8;
+    CHECK(expect_refusal("zip8 refuses Excel's first-string match", &zz, "no setting of the zlib family", 0));
+    /* ZIP 9 does not open a ZIP 8 record */
+    {
+        ptest_buf p8 = deflated(t, 20000);   /* (zlib's: ZIP 8 makes it) */
+        zspec e8[1] = { { "xl/worksheets/sheet1.xml", 0, 8, 6, 45, 0, p8.p, p8.n, 20000, -1, 0, 0 } };
+        mk_crc = crcs;
+        ptest_buf z8 = mkzip(e8, 1, 0, 0);
+        mk_crc = NULL;
+        free(p8.p);
+        P = Z8; V = 8;
+        ptest_buf co8, re8;
+        if (round_trip("zip8 zlib member", z8.p, z8.n, &co8, &re8, 4)) {
+            ptest_mem cm, rm;
+            vg_reader cr = ptest_reader(&cm, co8.p, co8.n), rr = ptest_reader(&rm, re8.p, re8.n);
+            void *en = Z9->encoder_open(&cr, &rr, err, sizeof err);
+            CHECK(en == NULL && strstr(err, "not a ZIP 9 record"));
+            if (en) Z9->encoder_close(en);
+            free(co8.p); free(re8.p);
+        }
+        free(z8.p);
+    }
+    free(zz.p); free(a.p); free(b.p); free(c.p); free(c0.p); free(t);
     P = keep; V = keepv;
 }
 
@@ -2319,7 +2429,20 @@ int main(int argc, char **argv)
     case_inherited5();
     zv5 = 5;
     fprintf(stderr, "ZIP 8: Go's and Info-ZIP's deflate\n");
-    case_v8();
+    case_v8(8);
+    /* ZIP 9: version 5's and 8's cases again (every exact path of versions 5 to 8), then its own */
+    zv5 = 9;
+    fprintf(stderr, "ZIP 9: damaged members kept as shipped\n");
+    case_damaged5();
+    fprintf(stderr, "ZIP 9: empty members with no compressed bytes\n");
+    case_empty5();
+    fprintf(stderr, "ZIP 9: every exact path of versions 1 to 8\n");
+    case_inherited5();
+    zv5 = 5;
+    fprintf(stderr, "ZIP 9: Go's and Info-ZIP's deflate, as version 8\n");
+    case_v8(9);
+    fprintf(stderr, "ZIP 9: Microsoft's deflate (Excel's workbooks)\n");
+    case_v9();
     V = 2;
     P = vg_plugin_find("ZIP", 2);
     if (!getenv("ZIP_NO_BIG") && !getenv("ZIP_ONLY_V4") && !only5) family_big();

@@ -2235,16 +2235,16 @@ static uint64_t inno4_kept(const vg_reader *record, uint32_t mode)
     }
     rindex_t X;
     if (index_read(&X, record, 3, err, sizeof err)) return UINT64_MAX;
-    uint64_t kept = X.mode == mode ? 0 : UINT64_MAX;
-    for (uint32_t k = 0; kept != UINT64_MAX && k < X.nc; k++) {
+    uint64_t nkept = X.mode == mode ? 0 : UINT64_MAX;
+    for (uint32_t k = 0; nkept != UINT64_MAX && k < X.nc; k++) {
         const ichunk *C = &X.c[k];
         if (C->how == H_GALAXY) {
             const uint64_t u = vgu_record_kept(record, C->uat, C->un);
-            kept = u == UINT64_MAX ? UINT64_MAX : kept + u;
-        } else if (C->how != H_STORED) kept += C->csize - C->made;
+            nkept = u == UINT64_MAX ? UINT64_MAX : nkept + u;
+        } else if (C->how != H_STORED) nkept += C->csize - C->made;
     }
     index_free(&X);
-    return kept;
+    return nkept;
 }
 static uint64_t innoexe4_record_kept(const vg_reader *record) { return inno4_kept(record, MODE_EXE); }
 static uint64_t inno3_record_kept(const vg_reader *record) { return inno4_kept(record, MODE_SLICES); }

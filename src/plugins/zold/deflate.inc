@@ -162,7 +162,7 @@ local const config configuration_table[10] = {
 #define INSERT_STRING(s, str, match_head) \
    (UPDATE_HASH(s, s->ins_h, s->window[(str) + (MIN_MATCH-1)]), \
     match_head = s->prev[(str) & s->w_mask] = s->head[s->ins_h], \
-    s->head[s->ins_h] = (Pos)(str))
+    s->head[s->ins_h] = (Pos)((str) + s->vg_nil1))  /* VidyaGod: plus one with vg_nil1 */
 #endif
 
 /* ===========================================================================
@@ -326,7 +326,7 @@ local void fill_window(deflate_state *s) {
 #ifndef FASTEST
                 s->prev[str & s->w_mask] = s->head[s->ins_h];
 #endif
-                s->head[s->ins_h] = (Pos)str;
+                s->head[s->ins_h] = (Pos)(str + s->vg_nil1);  /* VidyaGod: plus one with vg_nil1 */
                 str++;
                 s->insert--;
                 if (s->lookahead + s->insert < MIN_MATCH)
@@ -604,7 +604,7 @@ int ZEXPORT deflateSetDictionary(z_streamp strm, const Bytef *dictionary,
 #ifndef FASTEST
             s->prev[str & s->w_mask] = s->head[s->ins_h];
 #endif
-            s->head[s->ins_h] = (Pos)str;
+            s->head[s->ins_h] = (Pos)(str + s->vg_nil1);  /* VidyaGod: plus one with vg_nil1 */
             str++;
         } while (--n);
         s->strstart = str;
@@ -1425,9 +1425,11 @@ local uInt longest_match(deflate_state *s, IPos cur_match) {
     int best_len = (int)s->prev_length;         /* best match length so far */
     int nice_match = s->nice_match;             /* stop if match long enough */
     IPos limit = s->strstart > (IPos)MAX_DIST(s) ?
-        s->strstart - (IPos)MAX_DIST(s) : NIL;
+        s->strstart - (IPos)MAX_DIST(s) + (IPos)s->vg_nil1 : NIL;
     /* Stop when cur_match becomes <= limit. To simplify the code,
      * we prevent matches with the string of window index 0.
+     * VidyaGod: with vg_nil1 the chain holds positions plus one, so the limit is one more too, and index 0 (stored as 1)
+     * is matchable.
      */
     Posf *prev = s->prev;
     uInt wmask = s->w_mask;
@@ -1555,7 +1557,7 @@ local uInt longest_match(deflate_state *s, IPos cur_match) {
 #endif
         }
     } while ((cur_match = prev[cur_match & wmask]) > limit
-             && --chain_length != 0);
+             && (cur_match -= (IPos)s->vg_nil1, --chain_length != 0));  /* VidyaGod: back to a position */
 
     if ((uInt)best_len <= s->lookahead) return (uInt)best_len;
     return s->lookahead;
@@ -1921,12 +1923,13 @@ local block_state deflate_fast(deflate_state *s, int flush) {
         /* Find the longest match, discarding those <= prev_length.
          * At this point we have always match_length < MIN_MATCH
          */
-        if (hash_head != NIL && s->strstart - hash_head <= MAX_DIST(s)) {
+        if (hash_head != NIL && s->strstart - (hash_head - (IPos)s->vg_nil1) <= MAX_DIST(s)) {
             /* To simplify the code, we prevent matches with the string
              * of window index 0 (in particular we have to avoid a match
              * of the string with itself at the start of the input file).
+             * VidyaGod: with vg_nil1 the head is a position plus one.
              */
-            s->match_length = longest_match (s, hash_head);
+            s->match_length = longest_match (s, hash_head - (IPos)s->vg_nil1);
             /* longest_match() sets match_start */
         }
         if (s->match_length >= MIN_MATCH) {
@@ -2024,12 +2027,13 @@ local block_state deflate_slow(deflate_state *s, int flush) {
         s->match_length = MIN_MATCH-1;
 
         if (hash_head != NIL && s->prev_length < s->max_lazy_match &&
-            s->strstart - hash_head <= MAX_DIST(s)) {
+            s->strstart - (hash_head - (IPos)s->vg_nil1) <= MAX_DIST(s)) {
             /* To simplify the code, we prevent matches with the string
              * of window index 0 (in particular we have to avoid a match
              * of the string with itself at the start of the input file).
+             * VidyaGod: with vg_nil1 the head is a position plus one.
              */
-            s->match_length = longest_match (s, hash_head);
+            s->match_length = longest_match (s, hash_head - (IPos)s->vg_nil1);
             /* longest_match() sets match_start */
 
             if (s->match_length <= 5 && (s->strategy == Z_FILTERED

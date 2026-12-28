@@ -1477,11 +1477,18 @@ int vgu_decode_exact_with(const vgu_decode_args *a, unsigned encoders, vgu_decod
         if (x) return x > 0 ? VG_OK : VG_ERR;
     }
     if (only7z) seterr(err, errlen, "deflate: no setting of the zlib family makes this stream again, nor 7-Zip's Deflate at -mx5, -mx7, -mx9 or -mx1 (today's or 9.20's)");
-    else seterr(err, errlen, "deflate: no setting of the zlib family makes this stream again, nor %s%s%s",
-                (encoders & VGU_X_7Z) ? "7-Zip's Deflate at -mx5, -mx7, -mx9 or -mx1 (today's or 9.20's)" : "",
-                (encoders & VGU_X_7Z) && (encoders & VGU_X_GO) ? ", nor " : "",
-                !(encoders & VGU_X_GO) ? "" : go ? "Go's compress/flate at any level" : "Go's compress/flate (the stream does not end as Go's do)");
-    if (!only7z && (encoders & VGU_X_IZIP)) { size_t L = strlen(err); if (L + 40 < errlen) snprintf(err + L, errlen - L, ", nor Info-ZIP's deflate"); }
+    else {
+        /* (each encoder tried, named once) */
+        const char *tried[3] = { (encoders & VGU_X_7Z) ? "7-Zip's Deflate at -mx5, -mx7, -mx9 or -mx1 (today's or 9.20's)" : NULL,
+                                 !(encoders & VGU_X_GO) ? NULL : go ? "Go's compress/flate at any level"
+                                                                    : "Go's compress/flate (the stream does not end as Go's do)",
+                                 (encoders & VGU_X_IZIP) ? "Info-ZIP's deflate" : NULL };
+        seterr(err, errlen, "deflate: no setting of the zlib family makes this stream again");
+        for (int i = 0; i < 3; i++) {
+            size_t L = strlen(err);
+            if (tried[i] && L + strlen(tried[i]) + 8 < errlen) snprintf(err + L, errlen - L, ", nor %s", tried[i]);
+        }
+    }
     return VG_ERR;
 }
 

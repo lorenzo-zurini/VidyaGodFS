@@ -16,6 +16,10 @@ typedef struct vgzold vgzold;
 /* deflateInit2 with a raw stream of 2^wbits bytes of window; NULL when out of memory or the parameters are not zlib's.
  * cap: 1 caps the match search at the input's end as zlib 1.1 and later do, 0 does not (zlib 1.0). */
 vgzold *vgzold_new(int level, int wbits, int memlevel, int strategy, int cap);
+/* (arc-deflatezoo) the same with the two decisions of the family's engine 3 (zfamily.h): nil1 makes the string at window
+ * index 0 matchable (Microsoft's deflate), notrunc leaves out zlib 1.0's block truncation (zlib 1.2 and later). With
+ * cap 1, nil1 0 and notrunc 1 it is zlib 1.4's deflate, unchanged. */
+vgzold *vgzold_new_ex(int level, int wbits, int memlevel, int strategy, int cap, int nil1, int notrunc);
 /* deflateSetDictionary */
 int vgzold_dict(vgzold *z, const unsigned char *dict, unsigned n);
 /* one deflate() call: consumes from *in (*in_n left after), writes to out (*out_n: room before, left after) */

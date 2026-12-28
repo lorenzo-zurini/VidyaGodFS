@@ -16,6 +16,17 @@
  * 3424) and all but one of the others; with and without the cap they make all of Vice City's misses and all but 16 of
  * Worms 4's (each of those a file's last chunk that differs in its last bytes).
  *
+ * ENGINE 3 (arc-deflatezoo, 29 December): two more marked changes, each off unless vgzold_new_ex asks for it. vg_notrunc
+ * leaves the block truncation out (zlib 1.2 and later), and vg_nil1 makes the string at window index 0 matchable: zlib
+ * keeps 0 in its hash heads and chains for "no string" (NIL), so the first string of a stream can never be matched;
+ * Microsoft's deflate can match it. With vg_nil1 the heads and chains hold a position plus one (0 still "none"), and the
+ * places that read them (deflate_fast, deflate_slow, longest_match's chain and its limit) take the one off. The window
+ * slide needs no change: a stored value v becomes v - w_size, or 0 when the position slides out (v <= w_size). It was
+ * found on Excel's workbooks (below, zfamily.h): every member is zlib's level 1 at memLevel 9 except where the content
+ * starts with a run, which Excel matches at its second byte with distance 1 (zlib: a literal, then distance 1 from the
+ * third). Nothing else of Microsoft's deflate was read or run; the change is the same one found in Microsoft's MSZIP
+ * compressor (dizip.c's ms mode, from the Cabinet SDK's cabarc.exe run as a black box).
+ *
  * The code is zlib's, under the zlib licence (zold/LICENSE: Jean-loup Gailly and Mark Adler). The files in zold/ are
  * ALTERED copies of zlib 1.4's deflate.c, trees.c, zutil.c (as .inc, so the build does not compile them alone) and their
  * headers; each altered file says so at its top, and every change is marked "VidyaGod:". They are compiled here, in one
@@ -80,10 +91,17 @@ struct vgzold { z_stream z; };
 
 vgzold *vgzold_new(int level, int wbits, int memlevel, int strategy, int cap)
 {
+    return vgzold_new_ex(level, wbits, memlevel, strategy, cap, 0, 0);
+}
+
+vgzold *vgzold_new_ex(int level, int wbits, int memlevel, int strategy, int cap, int nil1, int notrunc)
+{
     vgzold *h = calloc(1, sizeof *h);
     if (!h) return NULL;
     if (deflateInit2(&h->z, level, Z_DEFLATED, -wbits, memlevel, strategy) != Z_OK) { free(h); return NULL; }
     ((deflate_state *)h->z.state)->vg_cap = cap ? 1 : 0;
+    ((deflate_state *)h->z.state)->vg_nil1 = nil1 ? 1 : 0;
+    ((deflate_state *)h->z.state)->vg_notrunc = notrunc ? 1 : 0;
     return h;
 }
 

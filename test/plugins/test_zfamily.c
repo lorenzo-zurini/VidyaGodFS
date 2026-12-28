@@ -6,7 +6,7 @@
  * family unit and encode it back bit for bit, whole and in random ranges (a long one through the checkpoints); a search
  * without it must never record engines 1 or 2. Engine 0's known-answer checks are pinned (ZIP 2's and CAB 2's records
  * hold them). Records whose engine, known-answer check or CRCs do not hold are refused, and a fuzz loop damages family
- * records under ASan. */
+ * records under ASan. And engine 3, Microsoft's deflate (arc-deflatezoo: engine3 below). */
 #include "ptest.h"
 #include "deflate.h"
 #include "zfamily.h"
@@ -52,7 +52,7 @@ static size_t make(int engine, const unsigned char *in, size_t n, int lv, int m,
         deflateEnd(&z);
         return o;
     }
-    vgzold *h = vgzold_new(lv, w, m, st, engine == VGZ_ENGINE_ZLIB10_CAP);
+    vgzold *h = engine == VGZ_ENGINE_MSO ? vgzold_new_ex(lv, w, m, st, 1, 1, 1) : vgzold_new(lv, w, m, st, engine == VGZ_ENGINE_ZLIB10_CAP);
     if (!h) return 0;
     if (dict) vgzold_dict(h, dict, (unsigned)nd);
     unsigned char *op = out;
@@ -145,7 +145,7 @@ static void known_answers(void)
             if (k[0] == k[1] || k[0] == k[2] || k[1] == k[2]) distinct = 0;
         }
     CHECK(distinct);
-    vgz_setting bad = { 6, 15, 8, 0, 0, 0, 0, 0, 3 };
+    vgz_setting bad = { 6, 15, 8, 0, 0, 0, 0, 0, 4 };
     uint32_t k;
     CHECK(vgz_kat(&bad, &k) == VG_ERR);
 }
@@ -274,16 +274,16 @@ static void refusals(void)
     vgu_unit x = { 0, u.r.n, 0, u.c.n, 0, sn, u.res.used, NULL, 0 };
     char err[512];
     unsigned char *o = malloc(sn);
-    /* (1) the engine bits say 3: no engine; the record does not read */
+    /* (1) the flags' top bits set: the record does not read */
     vgu_cursor *c = vgu_cursor_new();
-    u.r.p[5] = (unsigned char)((u.r.p[5] & 0x0f) | 3 << 4);
+    u.r.p[5] = (unsigned char)(u.r.p[5] | 0x40);
     CHECK(vgu_check(c, &rr, 0, u.r.n, err, sizeof err) == VG_ERR && strstr(err, "does not read"));
     /* (2) its known-answer check one bit off: refused, as zlib 1.0's decisions */
     memcpy(u.r.p, keep, u.r.n);
     u.r.p[6] ^= 1;
     CHECK(vgu_check(c, &rr, 0, u.r.n, err, sizeof err) == VG_ERR && strstr(err, "zlib 1.0") && strstr(err, "known-answer"));
     /* (3) engine 0 or 2 named instead, with their own right checks: the segment CRCs refuse their bytes */
-    for (int e = 0; e <= 2; e += 2) {
+    for (int e = 0; e <= 3; e += e == 0 ? 2 : 1) {   /* (engines 0, 2 and 3) */
         memcpy(u.r.p, keep, u.r.n);
         u.r.p[5] = (unsigned char)((u.r.p[5] & 0x0f) | e << 4);
         vgz_setting st = { u.r.p[1], u.r.p[2], u.r.p[3], u.r.p[4], 0, 0, 0, 0, (uint8_t)e };
@@ -558,6 +558,158 @@ static void near_misses(void)
     free(d); free(s8); free(s9); free(t);
 }
 
+/* (arc-deflatezoo) ENGINE 3, Microsoft's deflate (zfamily.h, zold.c's vg_nil1): zlib's decisions with the string at window
+ * index 0 matchable. Its known answer is EXCEL'S OWN STREAM: printerSettings1.bin of a workbook Excel saved (Age of
+ * Empires II's Forgotten Empires, "Calculate gatherers wood-marathon.xlsx": every member zlib level 1 at memLevel 9 with
+ * a sync flush at the end, then Z_FINISH), 220 bytes starting with 64 zeros, which Excel matches from the second byte at
+ * distance 1 and zlib cannot. Then: zold with the cap, without the truncation and without vg_nil1 is zlib 1.4 itself (the
+ * system zlib) at many settings; streams engine 3 makes from data that starts with a run, at many settings, are found
+ * by a search made with VGZ_MSO_ZLIB as engine 3 (where zlib makes other bytes) and encoded back, whole and in ranges,
+ * one long one through window slides and checkpoints and one with a dictionary; a search without the flag never records
+ * engine 3 and refuses those streams; engine 3's known-answer checks are pinned and differ from the other engines'. */
+static const unsigned char EXCEL_PS[220] = {
+    [64] = 0x01, 0x04, 0x00, 0x06, 0xdc, 0x00, 0x00, 0x00, 0x03, 0xff, 0x00, 0x00, 0x01, 0x00, 0x09, 0x00, 0x9a, 0x0b, 0x34,
+    0x08, 0x64, 0x00, 0x01, 0x00, 0x0f, 0x00, 0x58, 0x02, 0x02, 0x00, 0x01, 0x00, 0x58, 0x02, 0x02, 0x00, 0x00, 0x00, 0x41,
+    0x00, 0x34, [180] = 0x01, [188] = 0x01, [192] = 0x02, [196] = 0x01, [200] = 0xff, 0xff, 0xff, 0xff };
+static const unsigned char EXCEL_PS_Z[65] = {
+    0x62, 0xa0, 0x10, 0x30, 0xb2, 0x30, 0xb0, 0xdd, 0x01, 0x9a, 0xc1, 0xfc, 0x9f, 0x81, 0x81, 0x91, 0x81, 0x93, 0x61, 0x16,
+    0xb7, 0x09, 0x47, 0x0a, 0x90, 0xc5, 0xcf, 0x10, 0xc1, 0xc4, 0x04, 0xa4, 0x41, 0x24, 0x03, 0x83, 0x23, 0x83, 0x09, 0x85,
+    0xf6, 0x20, 0x6b, 0x67, 0x84, 0x72, 0x40, 0x34, 0xc8, 0x74, 0x10, 0xfd, 0x1f, 0x08, 0xa0, 0xc2, 0x70, 0x0a, 0x00, 0x00,
+    0x00, 0xff, 0xff, 0x03, 0x00 };
+
+/* a stream as Excel writes a member: the content in one call with Z_SYNC_FLUSH, then Z_FINISH */
+static size_t make_excel(int engine, const unsigned char *in, size_t n, unsigned char *out, size_t cap)
+{
+    if (engine == VGZ_ENGINE_ZLIB) {
+        z_stream z;
+        memset(&z, 0, sizeof z);
+        if (deflateInit2(&z, 1, Z_DEFLATED, -15, 9, 0) != Z_OK) return 0;
+        z.next_in = (Bytef *)in; z.avail_in = (uInt)n; z.next_out = out; z.avail_out = (uInt)cap;
+        deflate(&z, Z_SYNC_FLUSH);
+        deflate(&z, Z_FINISH);
+        size_t o = z.total_out;
+        deflateEnd(&z);
+        return o;
+    }
+    vgzold *h = vgzold_new_ex(1, 15, 9, 0, 1, 1, 1);
+    const unsigned char *ip = in;
+    unsigned in_n = (unsigned)n, on = (unsigned)cap;
+    unsigned char *op = out;
+    vgzold_deflate(h, &ip, &in_n, &op, &on, Z_SYNC_FLUSH);
+    vgzold_deflate(h, &ip, &in_n, &op, &on, Z_FINISH);
+    vgzold_free(h);
+    return cap - on;
+}
+
+static void engine3(void)
+{
+    unsigned char s[512], s0[512];
+    /* Excel's own bytes */
+    size_t sn = make_excel(VGZ_ENGINE_MSO, EXCEL_PS, sizeof EXCEL_PS, s, sizeof s);
+    size_t s0n = make_excel(VGZ_ENGINE_ZLIB, EXCEL_PS, sizeof EXCEL_PS, s0, sizeof s0);
+    CHECK(sn == sizeof EXCEL_PS_Z && memcmp(s, EXCEL_PS_Z, sn) == 0);
+    CHECK(s0n != sn || memcmp(s0, EXCEL_PS_Z, sn) != 0);
+    vgz_search *M = vgz_search_new_flags(VGZ_MSO_ZLIB), *plain = vgz_search_new_flags(VGZ_OLD_ZLIB | VGZ_END_FLUSH);
+    unit u;
+    CHECK(decode_unit(EXCEL_PS_Z, sizeof EXCEL_PS_Z, sizeof EXCEL_PS, NULL, 0, M, &u) && u.res.kind == VGU_FAMILY &&
+          u.engine == VGZ_ENGINE_MSO && encode_unit(&u, EXCEL_PS_Z, sizeof EXCEL_PS_Z, NULL, 0, 4));
+    unit_free(&u);
+    CHECK(!decode_unit(EXCEL_PS_Z, sizeof EXCEL_PS_Z, sizeof EXCEL_PS, NULL, 0, plain, &u) || u.res.kind != VGU_FAMILY);
+    unit_free(&u);
+
+    /* zold without vg_nil1 (with the cap, without the truncation) is zlib 1.4 itself */
+    size_t big = 300000;
+    unsigned char *d = malloc(big), *a = malloc(2 * big), *b = malloc(2 * big);
+    int same = 0, tried = 0;
+    static const int LV[] = { 1, 3, 4, 6, 9 }, ML[] = { 9, 8, 5 }, ST[] = { 0, 1, 3 };
+    for (int li = 0; li < 5; li++)
+        for (int mi = 0; mi < 3; mi++)
+            for (int si = 0; si < 3; si++) {
+                gen(d, big, 50 + 9 * li + 3 * mi + si);
+                z_stream z;
+                memset(&z, 0, sizeof z);
+                deflateInit2(&z, LV[li], Z_DEFLATED, -15, ML[mi], ST[si]);
+                z.next_in = d; z.avail_in = (uInt)big; z.next_out = a; z.avail_out = (uInt)(2 * big);
+                deflate(&z, Z_FINISH);
+                size_t an = z.total_out;
+                deflateEnd(&z);
+                vgzold *h = vgzold_new_ex(LV[li], 15, ML[mi], ST[si], 1, 0, 1);
+                const unsigned char *ip = d;
+                unsigned in_n = (unsigned)big, on = (unsigned)(2 * big);
+                unsigned char *op = b;
+                vgzold_deflate(h, &ip, &in_n, &op, &on, Z_FINISH);
+                vgzold_free(h);
+                size_t bn = 2 * big - on;
+                tried++;
+                same += an == bn && memcmp(a, b, an) == 0;
+            }
+    CHECK(same == tried);
+
+    /* engine 3's streams at many settings, from data that starts with a run: found as engine 3 where zlib differs */
+    static const size_t SIZES[] = { 32768, 538, 70000, 200000 };
+    int total = 0, differ = 0, found3 = 0, back = 0, plain_bad = 0;
+    for (size_t zi = 0; zi < 4; zi++)
+        for (int li = 0; li < 5; li++)
+            for (int mi = 0; mi < 2; mi++) {
+                size_t n = SIZES[zi];
+                gen(d, n, 7000 + 100 * zi + 10 * li + mi);
+                memset(d, zi & 1 ? 'A' : 0, n < 300 ? n / 2 : 300);
+                int lv = LV[li], m = ML[mi];
+                sn = make(VGZ_ENGINE_MSO, d, n, lv, m, 15, 0, NULL, 0, a, 2 * big);
+                s0n = make(VGZ_ENGINE_ZLIB, d, n, lv, m, 15, 0, NULL, 0, b, 2 * big);
+                int dif = sn != s0n || memcmp(a, b, sn) != 0;
+                total++;
+                differ += dif;
+                if (decode_unit(a, sn, n, NULL, 0, M, &u) && u.res.kind == VGU_FAMILY) {
+                    found3 += u.engine == VGZ_ENGINE_MSO || !dif;
+                    back += encode_unit(&u, a, sn, NULL, 0, 3);
+                } else fprintf(stderr, "  engine 3 level %d memLevel %d, %zu bytes: not found\n", lv, m, n);
+                unit_free(&u);
+                if (decode_unit(a, sn, n, NULL, 0, plain, &u) && u.res.kind == VGU_FAMILY && (u.engine == VGZ_ENGINE_MSO || dif)) plain_bad++;
+                unit_free(&u);
+            }
+    CHECK(found3 == total && back == total && differ == total && plain_bad == 0);
+
+    /* one long stream (window slides, checkpoints of zold's state) and one 32 KiB chunk with the 32 KiB before it as its
+     * dictionary */
+    size_t ln = 3u << 20;
+    unsigned char *ld = malloc(ln), *ls = malloc(ln + 65536);
+    gen(ld, ln, 99);
+    memset(ld, 0, 1000);
+    sn = make(VGZ_ENGINE_MSO, ld, ln, 6, 8, 15, 0, NULL, 0, ls, ln + 65536);
+    CHECK(decode_unit(ls, sn, ln, NULL, 0, M, &u) && u.res.kind == VGU_FAMILY && u.engine == VGZ_ENGINE_MSO && encode_unit(&u, ls, sn, NULL, 0, 40));
+    unit_free(&u);
+    sn = make(VGZ_ENGINE_MSO, ld + 65536, 32768, 9, 8, 15, 0, ld + 32768, 32768, a, 2 * big);
+    /* (behind a dictionary the content does not start at index 0, so engine 0 may make the same bytes and be found first) */
+    CHECK(decode_unit(a, sn, 32768, ld + 32768, 32768, M, &u) && u.res.kind == VGU_FAMILY &&
+          (u.engine == VGZ_ENGINE_MSO || u.engine == VGZ_ENGINE_ZLIB) && u.r.n > 5 && (u.r.p[5] & 8) &&
+          encode_unit(&u, a, sn, ld + 32768, 32768, 4));
+    unit_free(&u);
+
+    /* the known-answer checks: pinned, and not the other engines' */
+    static const uint32_t PIN3[3] = { 0xf349e9ceu, 0x4a929ddcu, 0xb1829e58u };   /* level 1, 5, 9 */
+    int distinct = 1;
+    for (int i = 0; i < 3; i++) {
+        vgz_setting st = { (uint8_t)(1 + 4 * i), 15, 8, 0, 0, 0, 0, 0, VGZ_ENGINE_MSO };
+        uint32_t k = 0;
+        CHECK(vgz_kat(&st, &k) == VG_OK && k == PIN3[i]);
+        if (k != PIN3[i]) fprintf(stderr, "  engine 3 level %d: known answer %08x, pinned %08x\n", st.level, k, PIN3[i]);
+        for (int e = 0; e < 3; e++) {
+            vgz_setting so = st;
+            so.engine = (uint8_t)e;
+            uint32_t ko = 0;
+            CHECK(vgz_kat(&so, &ko) == VG_OK);
+            if (ko == k) distinct = 0;
+        }
+    }
+    CHECK(distinct);
+    fprintf(stderr, "engine 3: Excel's stream made again; zold without vg_nil1 is zlib (%d of %d settings); %d streams of engine 3 "
+            "(%d differ from zlib) found and encoded back %d; a long one and one with a dictionary\n", same, tried, total, differ, back);
+    vgz_search_free(M);
+    vgz_search_free(plain);
+    free(d); free(a); free(b); free(ld); free(ls);
+}
+
 int main(void)
 {
     known_answers();
@@ -568,5 +720,6 @@ int main(void)
     survey_rules();
     fast_runs();
     near_misses();
+    engine3();
     return PTEST_DONE();
 }

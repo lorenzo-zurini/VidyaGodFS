@@ -1,10 +1,11 @@
 /* test_dgofl.c - Go's compress/flate made again exactly (dgofl.h) and its deflate unit (deflate.h's kind 6), against
  * KNOWN ANSWERS from Go's own encoder.
  *
- * The known answers: ten generated inputs (ka_make below: text-like words, 300 KB; random 'a' and 'b', 150 KB; random
+ * The known answers: eleven generated inputs (ka_make below: text-like words, 300 KB; random 'a' and 'b', 150 KB; random
  * bytes, text, zeros and a run of 'x', 120 KB; 100 bytes of text; 16 and 20 bytes, BestSpeed's stored and Huffman-only
  * small blocks; nothing; 70,000 random bytes; 2 MB of skewed bytes; 17 MB of skewed bytes and text, past Go's 2^24 hash
- * offset) were written to files (--dump) and compressed by Go's compress/flate (flate.NewWriter, one Write, Close) at
+ * offset; 200,000 random bytes with a copy of 100 bytes from 1000 back every 1000, whose level-1 blocks Huffman coding
+ * shrinks by a little under a sixteenth, so the margin of BestSpeed's stored-or-dynamic choice decides them) were written to files (--dump) and compressed by Go's compress/flate (flate.NewWriter, one Write, Close) at
  * every level, -2 and 0 to 9 (the 17 MB one at 2 and 6), with the source of Go 1.26.0 built by the Go toolchain; Go
  * 1.8's, 1.12's, 1.16's and 1.21's sources give the same streams. Each stream is known here by its length and CRC-32;
  * the encoder must make every one of them. Then: the encoder's state saved between two pieces and restored gives the
@@ -14,7 +15,7 @@
  * the middle (made by Go, below) and a Go stream given history are refused; bodies of another version or level, or
  * with sizes that are not the unit's, are refused.
  *
- * With "--dump K FILE" it writes generated input K (0 to 9) to FILE. Extra arguments that are files are raw deflate
+ * With "--dump K FILE" it writes generated input K (0 to 10) to FILE. Extra arguments that are files are raw deflate
  * streams or zlib streams to try as Go's (each one's level and speeds printed).
  */
 #define _GNU_SOURCE
@@ -50,6 +51,11 @@ static unsigned char *ka_make(int kind, size_t n, uint32_t seed)
             uint32_t r = ka_lcg(&s);
             if (piece) { p[i++] = (unsigned char)((r & 7) ? (r >> 4) % 9 : (r >> 4) & 255); continue; }
         }
+        if (kind == 6) {   /* random bytes, and every 1000 a copy of the 100 bytes from 1000 back */
+            if (i % 1000 == 0 && i >= 1000) { for (size_t k = 0; k < 100 && i < n; k++, i++) p[i] = p[i - 1000]; continue; }
+            p[i++] = (unsigned char)(ka_lcg(&s) >> 12);
+            continue;
+        }
         if (kind == 2) {
             size_t seg = i % 40000;
             if (seg < 6000) { p[i++] = (unsigned char)ka_lcg(&s); continue; }
@@ -61,10 +67,10 @@ static unsigned char *ka_make(int kind, size_t n, uint32_t seed)
     }
     return p;
 }
-#define NIN 10
+#define NIN 11
 static const struct { int kind; size_t n; uint32_t seed; } INPUT[NIN] = {
     { 0, 300000, 1 }, { 1, 150000, 2 }, { 2, 120000, 3 }, { 0, 100, 4 }, { 0, 16, 5 }, { 0, 0, 6 }, { 0, 20, 7 },
-    { 3, 70000, 8 }, { 4, 2000000, 9 }, { 5, 17000000, 10 } };
+    { 3, 70000, 8 }, { 4, 2000000, 9 }, { 5, 17000000, 10 }, { 6, 200000, 11 } };
 
 typedef struct ka { int input, level; size_t size; uint32_t crc; } ka;
 static const ka KA[] = {
