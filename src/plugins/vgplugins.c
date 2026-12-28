@@ -586,6 +586,7 @@ extern const vg_plugin vg_plugin_zip5;
 /* (end arc-zip5) */
 /* arc-7zdeflate */
 extern const vg_plugin vg_plugin_gzip2;
+extern const vg_plugin vg_plugin_zip6;
 /* (end arc-7zdeflate) */
 /* (end archives-1221) */
 const vg_plugin *const vg_plugins[] = {
@@ -1029,6 +1030,9 @@ const vg_plugin *const vg_plugins[] = {
     /* arc-zip5 */
     &vg_plugin_zip5,
     /* (end arc-zip5) */
+    /* arc-7zdeflate */
+    &vg_plugin_zip6,
+    /* (end arc-7zdeflate) */
     &vg_plugin_ziploc,
     &vg_plugin_zipseq,
     &vg_plugin_zlibwrap,

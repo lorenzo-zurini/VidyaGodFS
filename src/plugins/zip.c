@@ -99,6 +99,17 @@
  *   trailer    40 bytes: "VGZIPRC5", the archive's size, the content's size, where the index begins, its length.
  * A family unit has no checkpoints (its segments are its restart points: the stream is made again from the nearest of up
  * to 16 deflate states the encoder keeps, so a seek inside one stream may run zlib from that stream's start once).
+ *
+ * VERSION 6 (arc-7zdeflate, 12-28) is version 5 with one more exact encoder: a deflate stream the zlib family does not
+ * make is tried as 7-Zip's Deflate (deflate.h's vgu_decode_exact_7z: d7zx.h, made again exactly from its content and
+ * four parameters, unit kind 5), at 7-Zip's levels as today's 7-Zip sets them and as 7-Zip 9.20 did. It keeps every
+ * exact path of version 5 (stored members, the zlib family, damaged members as "<path>.deflate", the game keys,
+ * unknown-method members as stored, zip64, data descriptors, bytes before the archive) and refuses what neither encoder
+ * makes, as version 5 does. Its record, layout ZIP/6, is ZIP/5's with the trailer "VGZIPRC6" and each unit a family unit
+ * or a 7-Zip unit (kind 5: varints, the encoder's version, its four parameters and the stream's two sizes; no
+ * checkpoints). Only version 6 closes ZIP/6 records, and version 6 closes no other layout. Seeking in a 7-Zip unit: the
+ * stream is made from its start, or from the nearest of up to 16 copies of the encoder's state its cursor keeps in
+ * memory; the record holds no restart point inside a stream.
  */
 #include "deflate.h"
 #include "vgplugin.h"
@@ -853,6 +864,11 @@ static int zip5_list(const vg_reader *c, vg_member_fn fn, void *user, char *err,
     return zip_list_v(c, fn, user, 5, err, errlen);
 }
 
+static int zip6_list(const vg_reader *c, vg_member_fn fn, void *user, char *err, size_t errlen)
+{
+    return zip_list_v(c, fn, user, 6, err, errlen);
+}
+
 /* ---- the index ---------------------------------------------------------------------------------------------------- */
 
 #define TRAILER 48
@@ -1203,6 +1219,7 @@ static const unsigned char MAGIC2[8] = { 'V', 'G', 'Z', 'I', 'P', 'R', 'C', '2' 
 static const unsigned char MAGIC3[8] = { 'V', 'G', 'Z', 'I', 'P', 'R', 'C', '3' };
 static const unsigned char MAGIC4[8] = { 'V', 'G', 'Z', 'I', 'P', 'R', 'C', '4' };
 static const unsigned char MAGIC5[8] = { 'V', 'G', 'Z', 'I', 'P', 'R', 'C', '5' };
+static const unsigned char MAGIC6[8] = { 'V', 'G', 'Z', 'I', 'P', 'R', 'C', '6' };
 #define CIPHER_STEP (64u << 10)   /* (version 4) a cipher's state kept every this many encrypted bytes (whole blocks) */
 #define MAX_KEYS 255u
 
@@ -1217,7 +1234,8 @@ typedef struct z2index {
     uint64_t container_size, content_size, ns, ncp, index_at, index_n;
     int v3;                    /* a ZIP 3 or 4 record: a stream whose tail is its whole range is RAW (its bytes the record's) */
     int v4;                    /* a ZIP 4 (or ZIP 5) record: keys, and streams encrypted with them */
-    int v5;                    /* a ZIP 5 record: no checkpoints, no RAW stream, the damaged ranges after the streams */
+    int v5;                    /* a ZIP 5 (or ZIP 6) record: no checkpoints, no RAW stream, the damaged ranges after the streams */
+    int v6;                    /* a ZIP 6 record: its units may also be 7-Zip's (kind 5) */
     z2s *s;
     vgd_checkpoint *cp;
     uint32_t nkeys;
@@ -1302,28 +1320,31 @@ static void put_index2(vbuf *b, const z2index *x, int ver)
         }
     }
     unsigned char t[TRAILER2];
-    memcpy(t, ver >= 5 ? MAGIC5 : ver >= 4 ? MAGIC4 : ver == 3 ? MAGIC3 : MAGIC2, 8);
+    memcpy(t, ver >= 6 ? MAGIC6 : ver >= 5 ? MAGIC5 : ver >= 4 ? MAGIC4 : ver == 3 ? MAGIC3 : MAGIC2, 8);
     wr64(t + 8, x->container_size); wr64(t + 16, x->content_size); wr64(t + 24, x->index_at); wr64(t + 32, b->n - start);
     vb_put(b, t, TRAILER2);
 }
 
-/* want: 4, a ZIP 4 record (the encoder of version 4); 5, a ZIP 5 record (version 5's); else a ZIP 2 or ZIP 3 one */
+/* want: 4, a ZIP 4 record (the encoder of version 4); 5, a ZIP 5 record (version 5's); 6, a ZIP 6 record (version
+ * 6's); else a ZIP 2 or ZIP 3 one */
 static int read_trailer2(const vg_reader *record, z2index *x, int want, char *err, size_t errlen)
 {
     unsigned char t[TRAILER2];
     memset(x, 0, sizeof *x);
     int ok = record->size >= TRAILER2 && rd(record, record->size - TRAILER2, t, TRAILER2) == VG_OK;
-    if (want == 5) ok = ok && memcmp(t, MAGIC5, 8) == 0;
+    if (want == 6) ok = ok && memcmp(t, MAGIC6, 8) == 0;
+    else if (want == 5) ok = ok && memcmp(t, MAGIC5, 8) == 0;
     else if (want == 4) ok = ok && memcmp(t, MAGIC4, 8) == 0;
     else ok = ok && (memcmp(t, MAGIC2, 8) == 0 || memcmp(t, MAGIC3, 8) == 0);
     if (!ok) {
-        seterr(err, errlen, want == 5 ? "zip: the record is not a ZIP 5 record" : want == 4 ? "zip: the record is not a ZIP 4 record" :
+        seterr(err, errlen, want == 6 ? "zip: the record is not a ZIP 6 record" : want == 5 ? "zip: the record is not a ZIP 5 record" : want == 4 ? "zip: the record is not a ZIP 4 record" :
                "zip: the record is not a ZIP 2 or ZIP 3 record");
         return VG_ERR;
     }
-    x->v3 = want == 4 || (want != 5 && memcmp(t, MAGIC3, 8) == 0);   /* (ZIP 5 has no RAW stream) */
+    x->v3 = want == 4 || (want < 4 && memcmp(t, MAGIC3, 8) == 0);   /* (ZIP 5 and 6 have no RAW stream) */
     x->v4 = want >= 4;
-    x->v5 = want == 5;
+    x->v5 = want >= 5;
+    x->v6 = want == 6;
     x->container_size = rd64(t + 8); x->content_size = rd64(t + 16); x->index_at = rd64(t + 24); x->index_n = rd64(t + 32);
     if (x->index_at > record->size - TRAILER2 || x->index_n != record->size - TRAILER2 - x->index_at) {
         seterr(err, errlen, "zip: the record's index does not fit it"); return VG_ERR;
@@ -1648,7 +1669,7 @@ static int zip_decode_v(const vg_reader *c, vg_writer *content_out, vg_writer *r
     zarc z;
     if (zparse(&z, c, NULL, ver, err, errlen) != VG_OK) return VG_ERR;
     int v3 = ver >= 3 && ver < 5, v4 = ver >= 4, v5 = ver >= 5;   /* (v3: a stream may be RAW; never in version 5) */
-    int layout = v5 ? 5 : v4 ? 4 : 0;   /* (the record's trailer the read back wants) */
+    int layout = ver >= 6 ? 6 : v5 ? 5 : v4 ? 4 : 0;   /* (the record's trailer the read back wants) */
     counted cc = { content_out, 0 }, rc_ = { record_out, 0 };
     vg_writer content_w = { &cc, counted_write }, record_w = { &rc_, counted_write };
     vg_writer *content = &content_w, *record = &record_w;
@@ -1694,7 +1715,8 @@ static int zip_decode_v(const vg_reader *c, vg_writer *content_out, vg_writer *r
         char why[512];
         int dr_ok = 1;
         /* (version 5: the zlib family or nothing) */
-        int dres = v5 ? vgu_decode_exact(&a, &res, why, sizeof why) : vgu_decode(&a, &res, why, sizeof why);
+        int dres = ver >= 6 ? vgu_decode_exact_7z(&a, &res, why, sizeof why)
+                 : v5 ? vgu_decode_exact(&a, &res, why, sizeof why) : vgu_decode(&a, &res, why, sizeof why);
         if (v4 && s->cipher && dres == VG_OK && res.produced == s->usize) dr_ok = dr_finish(&dr) == VG_OK;
         if (dr.bad) {
             int why_bad = dr.bad;
@@ -1774,7 +1796,7 @@ static int zip_decode_v(const vg_reader *c, vg_writer *content_out, vg_writer *r
         vg_reader back_r = { &ms, rec_at + ix.n, memspan_read };
         if (load_index2(&back_r, z.content_size, layout, &back, err, errlen) != VG_OK) goto done;
         vbuf again = { 0 };
-        put_index2(&again, &back, v5 ? 5 : v4 ? 4 : back.v3 ? 3 : 2);
+        put_index2(&again, &back, ver >= 6 ? 6 : v5 ? 5 : v4 ? 4 : back.v3 ? 3 : 2);
         int same = !again.oom && again.n == ix.n && memcmp(again.p, ix.p, ix.n) == 0 && back.ncp == cps.n && back.ncs == ncs &&
                    back.nd == x.nd;
         free(again.p);
@@ -1815,6 +1837,11 @@ static int zip5_decode(const vg_reader *c, vg_writer *content, vg_writer *record
     return zip_decode_v(c, content, record, 5, err, errlen);
 }
 
+static int zip6_decode(const vg_reader *c, vg_writer *content, vg_writer *record, char *err, size_t errlen)
+{
+    return zip_decode_v(c, content, record, 6, err, errlen);
+}
+
 static uint64_t encoded_size_v(const vg_reader *content, const vg_reader *record, int want, char *err, size_t errlen)
 {
     z2index x;
@@ -1836,6 +1863,11 @@ static uint64_t zip4_encoded_size(const vg_reader *content, const vg_reader *rec
 static uint64_t zip5_encoded_size(const vg_reader *content, const vg_reader *record, char *err, size_t errlen)
 {
     return encoded_size_v(content, record, 5, err, errlen);
+}
+
+static uint64_t zip6_encoded_size(const vg_reader *content, const vg_reader *record, char *err, size_t errlen)
+{
+    return encoded_size_v(content, record, 6, err, errlen);
 }
 
 typedef struct zenc2 {
@@ -1879,10 +1911,11 @@ static void *encoder_open_v(const vg_reader *content, const vg_reader *record, i
         const z2s *s = &e->x.s[i];
         if (e->x.v3 && !s->cipher && s->csize && s->tail == s->csize) continue;   /* (a RAW stream) */
         unsigned char kind = 0;
-        if (e->x.v5 && (rd(record, s->rec_at, &kind, 1) != VG_OK || kind != VGU_FAMILY)) {
-            /* (ZIP 5) only the zlib family's units: a token, model or 7-Zip unit is a fallback, never closed here */
-            seterr(err, errlen, "zip: the stream at byte %llu is kept as a unit of kind %u, not the zlib family's: a ZIP 5 record holds no other",
-                   (unsigned long long)s->data_at, kind);
+        if (e->x.v5 && (rd(record, s->rec_at, &kind, 1) != VG_OK || (kind != VGU_FAMILY && !(e->x.v6 && kind == VGU_7ZX)))) {
+            /* (ZIP 5) only the zlib family's units, (ZIP 6) and 7-Zip's exact ones: a token, model or 7-Zip emulation
+             * unit is a fallback, never closed here */
+            seterr(err, errlen, "zip: the stream at byte %llu is kept as a unit of kind %u, not an exact encoder's: a ZIP %d record holds no other",
+                   (unsigned long long)s->data_at, kind, e->x.v6 ? 6 : 5);
             zip2_encoder_close(e);
             return NULL;
         }
@@ -1908,6 +1941,11 @@ static void *zip4_encoder_open(const vg_reader *content, const vg_reader *record
 static void *zip5_encoder_open(const vg_reader *content, const vg_reader *record, char *err, size_t errlen)
 {
     return encoder_open_v(content, record, 5, err, errlen);
+}
+
+static void *zip6_encoder_open(const vg_reader *content, const vg_reader *record, char *err, size_t errlen)
+{
+    return encoder_open_v(content, record, 6, err, errlen);
 }
 
 /* the unit cursor on stream lo (an encrypted stream's unit: its range after the header, its record bytes before it) */
@@ -2079,3 +2117,14 @@ const vg_plugin vg_plugin_zip5 = {
     zip_recognise, zip5_list, zip5_decode, zip5_encoded_size, zip5_encoder_open, zip2_encode, zip2_encoder_close,
     0, NULL, NULL, NULL, NULL   /* no side inputs */
 };
+
+/* arc-7zdeflate */
+const vg_plugin vg_plugin_zip6 = {
+    VG_PLUGIN_ABI, "ZIP", 6,
+    "PKZIP archive as version 5 (no fallback: damaged deflate members as \"<name>.deflate\", unknown keys refused), each "
+    "deflate stream made again exactly by the zlib family or by 7-Zip's Deflate (today's levels and 7-Zip 9.20's), or the "
+    "archive refused",
+    zip_recognise, zip6_list, zip6_decode, zip6_encoded_size, zip6_encoder_open, zip2_encode, zip2_encoder_close,
+    0, NULL, NULL, NULL, NULL   /* no side inputs */
+};
+/* (end arc-7zdeflate) */

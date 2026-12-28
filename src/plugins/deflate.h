@@ -190,7 +190,8 @@ int vgu_decode_exact(const vgu_decode_args *a, vgu_decode_result *res, char *err
 /* EXACT ONLY, with 7-Zip (arc-7zdeflate, 12-28): vgu_decode_exact's family first (a->search must be given), then
  * 7-Zip's Deflate made again exactly (d7zx.h, unit kind 5) for a stream without history. The 7-Zip settings it tries,
  * in this order, each until its first byte that is not the stream's: -mx5 (the normal parser, 32 fast bytes, one pass),
- * -mx7, -mx9, -mx1 (d7zx_level); the first that makes the whole stream bit for bit is the unit. Its content is
+ * -mx7, -mx9, -mx1 (d7zx_level), then 7-Zip 9.20's -mx7 and -mx9 (the cycles 32); the first that makes the whole stream
+ * bit for bit is the unit. Its content is
  * written once (by the family's own inflate, or by an inflate here). Any other stream is refused, as by
  * vgu_decode_exact. A unit of kind 5 is opened by vgu_check and vgu_cursor_open like any other kind; its cursor makes
  * the stream from its start and keeps copies of its encoder's state in memory to go back to (d7zx_save). */

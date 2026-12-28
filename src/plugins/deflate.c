@@ -1169,10 +1169,13 @@ int vgu_decode_exact_7z(const vgu_decode_args *a, vgu_decode_result *res, char *
     int s = x7_scan(a, !content_done, &used, &produced, err, errlen);
     if (s != 0) return VG_ERR;
     if (content_done && produced != f.produced) { seterr(err, errlen, "deflate: the stream inflated to two different sizes"); return VG_ERR; }
-    static const int levels[] = { 5, 7, 9, 1 };
-    for (size_t i = 0; i < sizeof levels / sizeof levels[0]; i++) {
-        d7zx_params p;
-        d7zx_level(levels[i], &p);
+    /* 7-Zip's levels: today's -mx5, -mx7, -mx9 and -mx1 (d7zx_level), then 7-Zip 9.20's -mx7 and -mx9, whose cycles
+     * were 32 at every level (its -mx5 and -mx1 are today's); found by running 9.20's 7za.exe: it makes 36 of Horn of
+     * the Abyss's maps at -mx9, and its -mx7 and -mx9 equal today's with -mmc=32 */
+    static const d7zx_params cand[] = { { 1, 32, 1, 32 }, { 1, 64, 3, 48 }, { 1, 128, 10, 80 }, { 0, 32, 1, 32 },
+                                        { 1, 64, 3, 32 }, { 1, 128, 10, 32 } };
+    for (size_t i = 0; i < sizeof cand / sizeof cand[0]; i++) {
+        d7zx_params p = cand[i];
         int t = x7_try(a, &p, used, produced);
         if (t < 0) { seterr(err, errlen, "deflate: out of memory"); return VG_ERR; }
         if (!t) continue;
@@ -1191,7 +1194,7 @@ int vgu_decode_exact_7z(const vgu_decode_args *a, vgu_decode_result *res, char *
         res->kind = VGU_7ZX;
         return VG_OK;
     }
-    seterr(err, errlen, "deflate: no setting of the zlib family makes this stream again, nor 7-Zip's Deflate at -mx5, -mx7, -mx9 or -mx1");
+    seterr(err, errlen, "deflate: no setting of the zlib family makes this stream again, nor 7-Zip's Deflate at -mx5, -mx7, -mx9 or -mx1 (today's or 9.20's)");
     return VG_ERR;
 }
 
