@@ -19825,18 +19825,26 @@ static void readEveryDeltaFileTwice() {
         CHECK_EQ(readAll(S, "M/a.txt", 64), std::string("AAAAAAAA"));
         CHECK_EQ(readAll(S, "M/b.txt", 64), std::string("BBBBBB"));
     }
-    // the reader's own sources (the walk's and a listed file's), from a reader a shared_ptr owns, let go before they are read
+    // the reader's own sources (the walk's, a listed file's), each from a reader a shared_ptr owns and the reader's only
+    // holder once the reader is let go, read then
     std::string err;
-    auto R = std::make_shared<delta3::Reader>();
-    const auto W = R->openByRecord(Top, "y.txt", err, "bafkreitop");
-    std::vector<delta3::Listed> Ls;
-    CHECK(delta3::List(Top, "bafkreitop", Ls, err) && Ls.size() == 3);
-    std::shared_ptr<ByteSource> Li;
-    for (const delta3::Listed &X : Ls) if (X.path == "y.txt") Li = R->openListed(X, err);
-    R.reset();
-    std::string B1(6, '\0'), B2(6, '\0');
-    CHECK(W && W->preadAll(B1.data(), B1.size(), 0) && B1 == "YYYaaa");
-    CHECK(Li && Li->preadAll(B2.data(), B2.size(), 0) && B2 == "YYYaaa");
+    {
+        auto R = std::make_shared<delta3::Reader>();
+        const auto W = R->openByRecord(Top, "y.txt", err, "bafkreitop");
+        R.reset();
+        std::string B(6, '\0');
+        CHECK(W && W->preadAll(B.data(), B.size(), 0) && B == "YYYaaa");
+    }
+    {
+        std::vector<delta3::Listed> Ls;
+        CHECK(delta3::List(Top, "bafkreitop", Ls, err) && Ls.size() == 3);
+        auto R = std::make_shared<delta3::Reader>();
+        std::shared_ptr<ByteSource> Li;
+        for (const delta3::Listed &X : Ls) if (X.path == "y.txt") Li = R->openListed(X, err);
+        R.reset();
+        std::string B(6, '\0');
+        CHECK(Li && Li->preadAll(B.data(), B.size(), 0) && B == "YYYaaa");
+    }
 }
 TEST(a_mounts_delta_reader_outlives_the_files_it_opened) {
 #ifdef VGFS_TEST_SANITIZED
