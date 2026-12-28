@@ -80,11 +80,14 @@ enum { LZO999_V9 = 0, LZO999_V1997 = 1, LZO999_V8 = 2, LZO999_V8N = 3 };
  *     after a run of 1 to 3, the current match cut to 2 bytes within 1,024; when the place two on wins, BOTH places get
  *     literals: the next place is not decided again;
  *   - then the optimize pass and the LZO1X bytes as V9.
- * arc-lzo8 found the two rules that made the remaining long streams differ: the shorter-code steps' order with exact
+ * arc-lzo8 found the three rules that made the remaining long streams differ: the shorter-code steps' order with exact
  * lengths (textures_ui.db0's stream 8, place 37,664: 8 bytes 16 back, 9 bytes 48 back, 10 bytes 16,816 back; the oracle
- * codes 8@16; the earlier model took the 10 one shorter, 9@48), and the run crossing 18 costing one byte of gain, not two
- * (stream 38, place 487,055). Checked: every LZO1X stream of Anomaly's configs.db0 (3,254), scripts.db0 (407),
- * files.db0 (8), textures_ui.db0 (246) and others parse exactly as the oracle's level 8.
+ * codes 8@16; the earlier model took the 10 one shorter, 9@48), the run crossing 18 costing one byte of gain, not two
+ * (stream 38, place 487,055), and the lookahead's quarter chain decided by the shortened length (streams 74 and 170).
+ * Checked: every LZO1X stream of Anomaly's configs.db0 (3,254), scripts.db0 (407), files.db0 (8), textures_ui.db0 (246),
+ * textures_concrete.db1 (16) and sounds_music.db0 (45) parses exactly as the oracle's level 8; every segment of the 152
+ * Battlefield .rfa archives, all 184,558 LZO1X chunks of Assassin's Creed's 22 .forge files and 1,046 blocks of Metroid Prime 2's paks
+ * are made exactly (level 8 without optimize).
  * LZO999_V8N: the same parse with NO optimize pass (lzo1x_999_compress alone): some of Anomaly's files were packed so
  * (a 245-byte file in each level archive), and RFA's and FORGE's streams all are. */
 int lzo999_variant(lzo999 *w, int fmt, int variant);
