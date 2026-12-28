@@ -27,6 +27,7 @@
 #include "treelayer.h"
 #include "descbuilders.h"
 #include "pluginsource.h"
+#include "d7zx.h"
 #include "vgdeltaplugin.h"
 #include "vgseg.h"
 #include "segrec.h"   // (arc-reckept: record_kept of every record family)
@@ -12672,6 +12673,87 @@ TEST(arc_zip5_damaged_member_through_the_host) {
     PcW Cw, Rw; vg_writer CW{ &Cw, PcW::Put }, RW{ &Rw, PcW::Put };
     char E[256] = "";
     CHECK(Z4 && Z4->decode(&Rd, &CW, &RW, E, sizeof E) == VG_OK && Rw.B.size() > Db.size());
+}
+
+
+// ==========================================================================
+// arc-7zdeflate: 7-Zip's Deflate made again exactly (src/plugins/d7zx.c, deflate unit kind 5) through the host: a gzip
+// file whose stream 7-Zip's -mx5 made decodes under GZIP 2 to its text with a record of parameters and sizes, and a zip
+// of a 7-Zip -mx9 member and a zlib member under ZIP 6, which ZIP 5 refuses. (Their own tests: test_d7zx.c, against
+// 7-Zip's binaries, test_gzip.c and test_zip.c.)
+// ==========================================================================
+static std::vector<uint8_t> SevenZipDeflate(const std::string &S, int Level) {
+    d7zx_params P; d7zx_level(Level, &P);
+    struct Pull { const std::string *S; size_t At; } Src{ &S, 0 };
+    d7zx *E = d7zx_new(&P, S.size(), [](void *Ctx, uint8_t *Buf, size_t N) -> int {
+        Pull *Q = static_cast<Pull *>(Ctx);
+        if (N > Q->S->size() - Q->At) return -1;
+        std::memcpy(Buf, Q->S->data() + Q->At, N); Q->At += N; return 0;
+    }, &Src);
+    std::vector<uint8_t> O;
+    for (;;) {
+        const uint8_t *B; size_t N;
+        if (!E || d7zx_more(E, &B, &N) <= 0) break;
+        O.insert(O.end(), B, B + N);
+    }
+    d7zx_free(E);
+    return O;
+}
+
+TEST(arc_7zdeflate_gzip2_and_zip6_through_the_host) {
+    std::mt19937 R(7);
+    std::string T;
+    while (T.size() < 300000) T += "scummvm source line " + std::to_string(R() % 900) + (R() % 5 ? " " : "\n");
+    // GZIP 2: one member, its stream 7-Zip's -mx5
+    std::vector<uint8_t> G = { 0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 4, 3 };
+    const std::vector<uint8_t> S5 = SevenZipDeflate(T, 5);
+    G.insert(G.end(), S5.begin(), S5.end());
+    const uint32_t Crc = uint32_t(crc32(0, (const Bytef *)T.data(), uInt(T.size())));
+    for (int I = 0; I < 4; ++I) G.push_back(uint8_t(Crc >> (8 * I)));
+    for (int I = 0; I < 4; ++I) G.push_back(uint8_t(T.size() >> (8 * I)));
+    NxCoded X = NxRound("GZIP", 2, G);
+    CHECK(X.Ok && X.C.size() == T.size() && std::memcmp(X.C.data(), T.data(), T.size()) == 0);
+    CHECK(X.R.size() < 120 && X.R.size() > 10 && X.R[10] == 5);   // the header, then a 7-Zip unit: parameters and sizes
+    // ZIP 6: a 7-Zip -mx9 member and a zlib member
+    const std::string A = T.substr(0, 120000), B = T.substr(120000, 60000);
+    std::vector<uint8_t> Db;
+    {
+        z_stream Z{};
+        deflateInit2(&Z, 6, Z_DEFLATED, -15, 8, Z_DEFAULT_STRATEGY);
+        Db.resize(deflateBound(&Z, uLong(B.size())));
+        Z.next_in = (Bytef *)B.data(); Z.avail_in = uInt(B.size()); Z.next_out = Db.data(); Z.avail_out = uInt(Db.size());
+        deflate(&Z, Z_FINISH); Db.resize(Z.total_out); deflateEnd(&Z);
+    }
+    auto L16 = [](std::vector<uint8_t> &V, unsigned Y) { V.push_back(uint8_t(Y)); V.push_back(uint8_t(Y >> 8)); };
+    auto L32 = [](std::vector<uint8_t> &V, uint32_t Y) { for (int I = 0; I < 4; ++I) V.push_back(uint8_t(Y >> (8 * I))); };
+    struct Ent { std::string Name; uint32_t Crc; std::vector<uint8_t> Data; size_t USize; };
+    const std::vector<Ent> Es = { { "dlc/a.txt", uint32_t(crc32(0, (const Bytef *)A.data(), uInt(A.size()))), SevenZipDeflate(A, 9), A.size() },
+                                  { "dlc/b.txt", uint32_t(crc32(0, (const Bytef *)B.data(), uInt(B.size()))), Db, B.size() } };
+    std::vector<uint8_t> Z, Cd;
+    for (const Ent &E : Es) {
+        const uint32_t At = uint32_t(Z.size());
+        L32(Z, 0x04034b50); L16(Z, 20); L16(Z, 0); L16(Z, 8); L16(Z, 0); L16(Z, 0); L32(Z, E.Crc);
+        L32(Z, uint32_t(E.Data.size())); L32(Z, uint32_t(E.USize)); L16(Z, unsigned(E.Name.size())); L16(Z, 0);
+        Z.insert(Z.end(), E.Name.begin(), E.Name.end()); Z.insert(Z.end(), E.Data.begin(), E.Data.end());
+        L32(Cd, 0x02014b50); L16(Cd, 63); L16(Cd, 20); L16(Cd, 0); L16(Cd, 8); L16(Cd, 0); L16(Cd, 0);
+        L32(Cd, E.Crc); L32(Cd, uint32_t(E.Data.size())); L32(Cd, uint32_t(E.USize)); L16(Cd, unsigned(E.Name.size()));
+        L16(Cd, 0); L16(Cd, 0); L16(Cd, 0); L16(Cd, 0); L32(Cd, 0); L32(Cd, At);
+        Cd.insert(Cd.end(), E.Name.begin(), E.Name.end());
+    }
+    const uint32_t CdAt = uint32_t(Z.size());
+    Z.insert(Z.end(), Cd.begin(), Cd.end());
+    L32(Z, 0x06054b50); L16(Z, 0); L16(Z, 0); L16(Z, 2); L16(Z, 2); L32(Z, uint32_t(Cd.size())); L32(Z, CdAt); L16(Z, 0);
+    NxCoded Y = NxRound("ZIP", 6, Z);
+    CHECK(Y.Ok);
+    const plugins::Member *Ma = NxFind(Y.Ms, "dlc/a.txt"), *Mb = NxFind(Y.Ms, "dlc/b.txt");
+    CHECK(Ma && Ma->where == VG_IN_CONTENT && Ma->size == A.size() && std::memcmp(Y.C.data() + Ma->extents[0].at, A.data(), A.size()) == 0);
+    CHECK(Mb && Mb->where == VG_IN_CONTENT && Mb->size == B.size());
+    CHECK(Y.R.size() < 300);
+    const vg_plugin *Z5 = plugins::Find("ZIP", 5);
+    vg_reader Rd = PcReader(Z);
+    PcW Cw, Rw; vg_writer CW{ &Cw, PcW::Put }, RW{ &Rw, PcW::Put };
+    char E[256] = "";
+    CHECK(Z5 && Z5->decode(&Rd, &CW, &RW, E, sizeof E) == VG_ERR);
 }
 
 
