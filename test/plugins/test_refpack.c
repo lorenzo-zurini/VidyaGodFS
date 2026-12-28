@@ -4,8 +4,8 @@
  * KNOWN ANSWERS. RPX_EAC: ten synthetic inputs (made here by a 64-bit LCG) and the length and FNV-1a 64 of what EA
  * Canada's RefPack library (the Command & Conquer Generals source, GPL 3: built in scratch and run as a black box, never
  * read) writes for each: a match exactly 131,071 back used and 131,072 back not, matches cut at 1,028, runs of one
- * byte, two-byte repeats, short tokens, 300 KB of three letters (long chains), and inputs of 13, 9 and 1 byte (the
- * ends). RPX_TOEND, RPX_EAC16 and RPX_TOEND_SKIP: real streams as the games shipped them (a 273-byte SimCity 4 QFS
+ * byte, two-byte repeats, short tokens, 300 KB of three letters (long chains), inputs of 13, 9 and 1 byte (the
+ * ends) and a 3-byte repeat 7 bytes before the end (not searched). RPX_TOEND, RPX_EAC16 and RPX_TOEND_SKIP: real streams as the games shipped them (a 273-byte SimCity 4 QFS
  * resource, a 214-byte Dungeon Keeper 2 mesh, a 119-byte Harry Potter: Quidditch World Cup .ccd stream, a 2,290-byte map
  * of a SimCity 4 city the game saved), each made by its variant and by no variant with other ends or insertion. RPX_EAC16's window: a repeat 16,384 back is not used, one 16,383 back is.
  *
@@ -53,12 +53,16 @@ static unsigned char *synth(int k, size_t *n)
         *n = t;
     } else if (k == 6) { *n = 300000; p = malloc(*n); for (size_t i = 0; i < *n; ++i) p[i] = "abc"[lcg() % 3]; }
     else if (k == 7 || k == 8) { *n = k == 7 ? 13 : 9; p = malloc(*n); for (size_t i = 0; i < *n; ++i) p[i] = "ab"[lcg() % 2]; }
-    else { *n = 1; p = malloc(1); p[0] = (unsigned char)lcg(); }
+    else if (k == 9) { *n = 1; p = malloc(1); p[0] = (unsigned char)lcg(); }
+    else {   /* 10: a 3-byte repeat starting 7 bytes before the end (not searched: fewer than 8 left) */
+        *n = 207; p = malloc(*n);
+        lcg_bytes(p, 200); memcpy(p + 200, p + 50, 3); lcg_bytes(p + 203, 4);
+    }
     return p;
 }
 
 /* the oracle's streams (EA Canada's library): length, head, FNV-1a 64 */
-static const struct { size_t n; unsigned head; uint64_t h; } KA[10] = {
+static const struct { size_t n; unsigned head; uint64_t h; } KA[11] = {
     { 132355u, 0x10FB, 0xb52bf3898ab62f95ull },
     { 134364u, 0x10FB, 0xea32e276824e9eeeull },
     { 3074u, 0x10FB, 0x621d59a930cd985full },
@@ -69,6 +73,7 @@ static const struct { size_t n; unsigned head; uint64_t h; } KA[10] = {
     { 18u, 0x10FB, 0x5ed06859f0823121ull },
     { 16u, 0x10FB, 0x84c2d96bdc1079d6ull },
     { 7u, 0x10FB, 0x252bbc48afa3d12bull },
+    { 215u, 0x10FB, 0x215759b4b2121160ull },
 };
 
 /* a 0x10FB (or 0x90FB past 16 MiB) stream of dec by variant v into a new buffer; *sn its length */
@@ -193,7 +198,7 @@ static unsigned makers(const unsigned char *s, size_t n)
 
 static void known_answers(void)
 {
-    for (int k = 0; k < 10; ++k) {
+    for (int k = 0; k < 11; ++k) {
         size_t n, sn;
         unsigned char *d = synth(k, &n), *s = stream_of(d, n, RPX_EAC, &sn);
         int ok = sn == KA[k].n && (unsigned)(s[0] << 8 | s[1]) == KA[k].head && fnv(s, sn) == KA[k].h;
@@ -324,7 +329,7 @@ static void plugin(void)
     }
     /* a match before the start */
     {
-        unsigned char s[] = { 0x10, 0xFB, 0, 0, 8, 0x01, 0x10, 'a', 0xFC };   /* 1 literal, then 3 bytes 17 back */
+        unsigned char s[] = { 0x10, 0xFB, 0, 0, 4, 0x01, 0x10, 'a', 0xFC };   /* 1 literal, then 3 bytes 17 back: 4 bytes */
         CHECK(!ps_recognise(P3, s, sizeof s));
     }
 }
