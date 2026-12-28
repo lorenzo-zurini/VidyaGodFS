@@ -10,7 +10,8 @@
  * back: 2 bytes; 4 to 67 bytes at most 16384 back: 3 bytes; 5 to 1028 bytes at most 131072 back: 4 bytes) and its
  * worth is its length less its code's size (the shortest code that holds it): the candidate taken is the first of
  * greatest worth (so a longer match farther back is taken only when it saves more bytes than its longer code costs).
- * No usable match: the byte is a literal. Every position, matched or not, enters the hash chains.
+ * No usable match: the byte is a literal. Every position, matched or not, enters the hash chains (but see
+ * RPX_TOEND_SKIP and RPX_EAC_NO0).
  *
  * THE SYNTAX: literals before a match are sent in runs of 112 (0xFB), then one run of the largest multiple of 4 left
  * (0xE0 + n/4 - 1), then 0 to 3 ride on the match's code; the match takes its shortest code. At the end the literals
@@ -23,7 +24,8 @@
  *              (EA Canada, 2000: all 78 compressed files on the disc), SimCity 4 (Maxis, 2003: its QFS resources).
  *   RPX_EAC    the last 4 bytes are never in a match, positions with fewer than 8 bytes left are not searched; window
  *              131,071 back. EA Canada's library as the Command & Conquer Generals source ships it (2002, the oracle),
- *              FIFA Soccer 2005 (EA Canada, 2004: all 16,983 files of its compressed.zip).
+ *              FIFA Soccer 2005 (EA Canada, 2004: all 16,983 files of its compressed.zip), SSX Tricky (EA Canada, 2001:
+ *              the 324 RefPack files of its texxbx.big).
  *   RPX_EAC16  RPX_EAC's ends with a window of 16,383 back (no match farther). Harry Potter: Quidditch World Cup (EA UK,
  *              2003: all 502 .ccd streams).
  *   RPX_TOEND_SKIP  RPX_TOEND, but the positions inside a match never enter the chains (only where a search was made:
@@ -32,7 +34,13 @@
  *   RPX_EAC_NO0  RPX_EAC, but position 0 never enters the chains (no match copies from the stream's first byte).
  *              FIFA 12 (EA Canada, 2011): the RefPack chunks of its chunkref files.
  *
- * The functions write the opcodes and literals only (no head: the head, 2 bytes and its sizes, is the caller's). */
+ * The variant numbers are written in records (segs.h's REFPACKX, DK2WAD 3's RPX pieces): they never change; a new
+ * variant takes the next number. The functions write the opcodes and literals only (no head: the head, 2 bytes and
+ * its sizes, is the caller's).
+ *
+ * NOT YET MADE: FIFA Soccer 2005's installed zdata_*.big pieces (EA Canada's 2004 build tool): the library's ends with
+ * ties of worth broken towards the longer match makes its small pieces, but pieces past 16 KiB miss some far candidates
+ * a full search finds (refpack.md, section 6). */
 #ifndef VG_REFPACKX_H
 #define VG_REFPACKX_H
 
