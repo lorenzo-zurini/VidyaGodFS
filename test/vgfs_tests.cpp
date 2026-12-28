@@ -3114,7 +3114,7 @@ TEST(record_kept_deflate_units_by_their_kind) {
     for (uint8_t K = 0; K < 7; ++K) {
         std::vector<uint8_t> U = { 0, 0, K, 9, 9, 9, 9 };
         vg_reader R = rkReader(U);
-        const uint64_t Want = K == VGU_FAMILY ? 0 : (K == VGU_TOKENS || K == VGU_MODEL || K == VGU_7Z) ? 5 : UINT64_MAX;
+        const uint64_t Want = (K == VGU_FAMILY || K == VGU_7ZX) ? 0 : (K == VGU_TOKENS || K == VGU_MODEL || K == VGU_7Z) ? 5 : UINT64_MAX;
         CHECK(vgu_record_kept(&R, 2, 5) == Want);
         CHECK(vgu_record_kept(&R, 2, 0) == UINT64_MAX);                        // no unit
         CHECK(vgu_record_kept(&R, 2, 6) == UINT64_MAX);                        // past the record
