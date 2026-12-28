@@ -29,7 +29,7 @@
 #include <time.h>
 #include <unistd.h>
 
-extern const vg_plugin vg_plugin_inno, vg_plugin_inno2, vg_plugin_innoexe, vg_plugin_innoexe2, vg_plugin_innoexe3;
+extern const vg_plugin vg_plugin_inno, vg_plugin_inno2, vg_plugin_innoexe, vg_plugin_innoexe2, vg_plugin_innoexe3, vg_plugin_inno3, vg_plugin_innoexe4;
 
 /* ------------------------------------------------------------------------------------------------------------------ */
 /* building blocks                                                                                                      */
@@ -1280,7 +1280,8 @@ static int cnt_fn(void *u, const vg_member *m)
 
 static int real(int argc, char **argv)
 {
-    int sliced = strcmp(argv[1], "slices") == 0 || strcmp(argv[1], "slices2") == 0, v3 = strcmp(argv[1], "exe3") == 0 || strcmp(argv[1], "slices2") == 0;
+    int sliced = strcmp(argv[1], "slices") == 0 || strcmp(argv[1], "slices2") == 0 || strcmp(argv[1], "slices3") == 0,
+        v3 = strcmp(argv[1], "exe3") == 0 || strcmp(argv[1], "slices2") == 0, v4 = strcmp(argv[1], "exe4") == 0 || strcmp(argv[1], "slices3") == 0;
     const char *dump = NULL, *work = ".";
     int joined = 0;
     int nfiles = 0, listonly = 0;
@@ -1295,7 +1296,7 @@ static int real(int argc, char **argv)
         else if (nfiles < 64) files[nfiles++] = argv[i];
     }
     if (nfiles < 1 + sliced) { fprintf(stderr, "usage: see the top of test_inno.c\n"); return 2; }
-    const vg_plugin *P = sliced ? (v3 ? &vg_plugin_inno2 : &vg_plugin_inno) : v3 ? &vg_plugin_innoexe3 : &vg_plugin_innoexe;
+    const vg_plugin *P = sliced ? (v4 ? &vg_plugin_inno3 : v3 ? &vg_plugin_inno2 : &vg_plugin_inno) : v4 ? &vg_plugin_innoexe4 : v3 ? &vg_plugin_innoexe3 : &vg_plugin_innoexe;
     fset X, C;
     if (fset_open(&X, files, 1) || fset_open(&C, sliced ? files + 1 : files, sliced ? nfiles - 1 : 1)) { fprintf(stderr, "cannot open the installer\n"); return 2; }
     vg_reader cr = { &C, C.size, fset_read }, sr = { &X, X.size, fset_read };
@@ -1326,6 +1327,11 @@ static int real(int argc, char **argv)
     vg_reader rc_ = { &FC, FC.size, fset_read }, rr_ = { &FR, FR.size, fset_read };
     uint64_t size = P->nsides ? P->encoded_size_sides(&rc_, &rr_, &sr, err, sizeof err) : P->encoded_size(&rc_, &rr_, err, sizeof err);
     CHECK(size == C.size);
+    if (P->record_kept) {
+        uint64_t k = P->record_kept(&rr_);
+        fprintf(stderr, "  record_kept: %llu\n", (unsigned long long)k);
+        if (v4) CHECK(k == 0);
+    }
     void *E = P->nsides ? P->encoder_open_sides(&rc_, &rr_, &sr, err, sizeof err) : P->encoder_open(&rc_, &rr_, err, sizeof err);
     if (!E) fprintf(stderr, "  encoder_open: %s\n", err);
     CHECK(E != NULL);

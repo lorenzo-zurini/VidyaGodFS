@@ -602,6 +602,10 @@ extern const vg_plugin vg_plugin_zip7;
 extern const vg_plugin vg_plugin_zstd3;
 extern const vg_plugin vg_plugin_zstddict3;
 /* (end arc-zstdlevels) */
+/* arc-deflatezoo */
+extern const vg_plugin vg_plugin_inno3;
+extern const vg_plugin vg_plugin_innoexe4;
+/* (end arc-deflatezoo) */
 /* (end archives-1221) */
 const vg_plugin *const vg_plugins[] = {
     &vg_plugin_acbao,
@@ -782,9 +786,11 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_ilffres,
     &vg_plugin_inno,
     &vg_plugin_inno2,
+    &vg_plugin_inno3,   /* arc-deflatezoo */
     &vg_plugin_innoexe,
     &vg_plugin_innoexe2,
     &vg_plugin_innoexe3,
+    &vg_plugin_innoexe4,   /* arc-deflatezoo */
     &vg_plugin_innosetup,
     &vg_plugin_iostore,
     &vg_plugin_iostore2,

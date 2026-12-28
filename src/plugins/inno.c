@@ -1391,7 +1391,8 @@ static int z_candidates(unsigned cmf, unsigned flg, uint64_t *k)
 typedef struct ichunk { uint64_t dpos, csize, ulen, knob, made, xat, bs0, clen, zh, uat, un, used; uint32_t how, nbs; } ichunk;
 typedef struct igap { uint64_t n, at; uint32_t kind; } igap;
 typedef struct rindex_t {
-    uint32_t ver;                    /* the record's layout: 1, or 2 (INNOEXE 3: with GOG Galaxy parts) */
+    uint32_t ver;                    /* the record's layout: 1, 2 (INNOEXE 3: with GOG Galaxy parts) or 3 (INNOEXE 4:
+                                        GOG Galaxy parts, every chunk and unit made exactly) */
     uint32_t mode, ns, nc;
     uint64_t size, side_size, dsize;
     uint32_t side_crc;
@@ -1431,12 +1432,13 @@ static void index_write(const rindex_t *X, buf *b)
     }
 }
 
-static int index_parse(rindex_t *X, const uint8_t *p, size_t n, uint64_t recsize, char *err, size_t errlen)
+/* maxver: the newest layout the caller reads (2 for INNOEXE 3 and INNO 2 and before, 3 for INNOEXE 4 and INNO 3) */
+static int index_parse(rindex_t *X, const uint8_t *p, size_t n, uint64_t recsize, uint32_t maxver, char *err, size_t errlen)
 {
     memset(X, 0, sizeof *X);
     cur c = { p, n, 0, 0 };
     const uint64_t ver = cur_v(&c);
-    if (ver != 1 && ver != 2) return fail(err, errlen, "the record's index is not of layout 1 or 2");
+    if (ver < 1 || ver > maxver) return fail(err, errlen, maxver == 2 ? "the record's index is not of layout 1 or 2" : "the record's index is not of layout 1, 2 or 3");
     X->ver = (uint32_t)ver;
     X->mode = (uint32_t)cur_v(&c); X->size = cur_v(&c); X->side_size = cur_v(&c); X->side_crc = (uint32_t)cur_v(&c); X->dsize = cur_v(&c);
     uint64_t ns = cur_v(&c);
@@ -1458,7 +1460,7 @@ static int index_parse(rindex_t *X, const uint8_t *p, size_t n, uint64_t recsize
         if (k == X->nc) break;
         ichunk *C = &X->c[k];
         C->dpos = cur_v(&c); C->csize = cur_v(&c); C->ulen = cur_v(&c); C->how = cur_u8(&c);
-        if (C->how > (X->ver == 2 ? H_GALAXY : H_ZLIB)) c.bad = 1;
+        if (C->how > (X->ver >= 2 ? H_GALAXY : H_ZLIB)) c.bad = 1;
         if (C->how == H_STORED) C->made = C->csize;
         else if (C->how == H_GALAXY) {
             C->made = C->csize;
@@ -1467,7 +1469,7 @@ static int index_parse(rindex_t *X, const uint8_t *p, size_t n, uint64_t recsize
         }
         else {
             C->knob = cur_v(&c); C->made = cur_v(&c);
-            if (C->made > C->csize) c.bad = 1;
+            if (C->made > C->csize || (X->ver == 3 && C->made != C->csize)) c.bad = 1;   /* (layout 3 keeps no chunk's bytes) */
             if (C->made < C->csize) { C->xat = cur_v(&c); if (C->xat > recsize || C->csize - C->made > recsize - C->xat) c.bad = 1; }
             if (C->how == H_LZMA2 && (C->knob & KNOB_LZ_BLOCKS) && !c.bad) {
                 const uint64_t nbs = cur_v(&c);
@@ -1489,7 +1491,7 @@ static int index_parse(rindex_t *X, const uint8_t *p, size_t n, uint64_t recsize
     return VG_OK;
 }
 
-static int index_read(rindex_t *X, const vg_reader *record, char *err, size_t errlen)
+static int index_read(rindex_t *X, const vg_reader *record, uint32_t maxver, char *err, size_t errlen)
 {
     uint8_t ft[24];
     if (record->size < 32 || rread(record, record->size - 24, ft, 24) || memcmp(ft + 16, IDX_MAGIC, 8) != 0) return fail(err, errlen, "not an INNO record");
@@ -1500,7 +1502,7 @@ static int index_read(rindex_t *X, const vg_reader *record, char *err, size_t er
     uint8_t *p = malloc(n ? (size_t)n : 1);
     if (!p) return fail(err, errlen, "out of memory");
     if (rread(record, at, p, (size_t)n)) { free(p); return fail(err, errlen, "the record's index does not read"); }
-    int rc = index_parse(X, p, (size_t)n, at, err, errlen);
+    int rc = index_parse(X, p, (size_t)n, at, maxver, err, errlen);
     free(p);
     return rc;
 }
@@ -2031,7 +2033,7 @@ static int side_crc(const vg_reader *r, uint32_t *crc)
     return VG_OK;
 }
 
-/* gxok: a record of layout 2 (INNOEXE 3's) is read */
+/* gxok: 0, a record of layout 1 alone is read; 1, layouts 1 and 2 (INNOEXE 3's); 2, layouts 1 to 3 (INNOEXE 4's) */
 static void *enc_open(int mode, const vg_reader *content, const vg_reader *record, const vg_reader *sides, int gxok, char *err, size_t errlen)
 {
     enc *E = calloc(1, sizeof *E);
@@ -2039,7 +2041,7 @@ static void *enc_open(int mode, const vg_reader *content, const vg_reader *recor
     E->content = content; E->record = record;
     E->fb = malloc(INNO_FBLOCK);
     if (!E->fb) { fail(err, errlen, "out of memory"); goto bad; }
-    if (index_read(&E->X, record, err, errlen)) goto bad;
+    if (index_read(&E->X, record, gxok >= 2 ? 3 : 2, err, errlen)) goto bad;
     if (E->X.mode != (uint32_t)mode) { fail(err, errlen, "the record is the other INNO plugin's"); goto bad; }
     if (E->X.ver == 2 && !gxok) { fail(err, errlen, "the record is of layout 2 (INNOEXE 3's, with GOG Galaxy parts), not one this version reads"); goto bad; }
     const vg_reader *exe;
@@ -2059,7 +2061,7 @@ static void *enc_open(int mode, const vg_reader *content, const vg_reader *recor
         exe = &E->exe;
     }
     if (setup_parse(exe, &E->S, err, errlen)) goto bad;
-    if (E->X.ver == 2 && galaxy_build(&E->S, err, errlen)) goto bad;
+    if (E->X.ver >= 2 && galaxy_build(&E->S, err, errlen)) goto bad;
     uint64_t *ss = NULL;
     if (mode == MODE_SLICES) {
         ss = zalloc_n(E->X.ns, sizeof *ss);
@@ -2070,7 +2072,7 @@ static void *enc_open(int mode, const vg_reader *content, const vg_reader *recor
     if (layout_build(&E->S, mode, E->X.size, mode == MODE_SLICES ? E->X.ns : 1, ss, &E->L, err, errlen)) { free(ss); goto bad; }
     if (!index_matches(&E->X, &E->L)) { fail(err, errlen, "the record does not describe this setup's data"); goto bad; }
     if (content->size != E->L.head + E->L.usize) { fail(err, errlen, "the content is %llu bytes, the record says %llu", (unsigned long long)content->size, (unsigned long long)(E->L.head + E->L.usize)); goto bad; }
-    if (E->X.ver == 2) {
+    if (E->X.ver >= 2) {
         if (!(E->uc = vgu_cursor_new())) { fail(err, errlen, "out of memory"); goto bad; }
         for (uint32_t k = 0; k < E->X.nc; k++) {
             const ichunk *I = &E->X.c[k];
@@ -2147,7 +2149,7 @@ static uint64_t innoexe_encoded_size(const vg_reader *content, const vg_reader *
         return dl_record(record, &n, 0, err, errlen) ? UINT64_MAX : n;
     }
     rindex_t X;
-    if (index_read(&X, record, err, errlen)) return UINT64_MAX;
+    if (index_read(&X, record, 2, err, errlen)) return UINT64_MAX;
     uint64_t s = X.mode == MODE_EXE && X.ver == 1 ? X.size : UINT64_MAX;
     if (s == UINT64_MAX) fail(err, errlen, X.ver != 1 ? "the record is of layout 2 (INNOEXE 3's)" : "the record is the other INNO plugin's");
     index_free(&X);
@@ -2159,7 +2161,7 @@ static uint64_t innoexe3_encoded_size(const vg_reader *content, const vg_reader 
     uint8_t mg[8];
     if (record->size >= 32 && rread(record, 0, mg, 8) == VG_OK && memcmp(mg, DL_MAGIC, 8) == 0) return innoexe_encoded_size(content, record, err, errlen);
     rindex_t X;
-    if (index_read(&X, record, err, errlen)) return UINT64_MAX;
+    if (index_read(&X, record, 2, err, errlen)) return UINT64_MAX;
     uint64_t s = X.mode == MODE_EXE ? X.size : UINT64_MAX;
     if (s == UINT64_MAX) fail(err, errlen, "the record is the other INNO plugin's");
     index_free(&X);
@@ -2169,7 +2171,7 @@ static uint64_t inno_encoded_size_sides(const vg_reader *content, const vg_reade
 {
     (void)content; (void)sides;
     rindex_t X;
-    if (index_read(&X, record, err, errlen)) return UINT64_MAX;
+    if (index_read(&X, record, 2, err, errlen)) return UINT64_MAX;
     uint64_t s = X.mode == MODE_SLICES && X.ver == 1 ? X.size : UINT64_MAX;
     if (s == UINT64_MAX) fail(err, errlen, X.ver != 1 ? "the record is of layout 2 (INNO 2's)" : "the record is the other INNO plugin's");
     index_free(&X);
@@ -2179,12 +2181,73 @@ static uint64_t inno2_encoded_size_sides(const vg_reader *content, const vg_read
 {
     (void)content; (void)sides;
     rindex_t X;
-    if (index_read(&X, record, err, errlen)) return UINT64_MAX;
+    if (index_read(&X, record, 2, err, errlen)) return UINT64_MAX;
     uint64_t s = X.mode == MODE_SLICES ? X.size : UINT64_MAX;
     if (s == UINT64_MAX) fail(err, errlen, "the record is the other INNO plugin's");
     index_free(&X);
     return s;
 }
+
+/* INNOEXE 4 and INNO 3: records of layouts 1 to 3 */
+static void *innoexe4_encoder_open(const vg_reader *content, const vg_reader *record, char *err, size_t errlen)
+{
+    uint8_t mg[8];
+    if (record->size >= 32 && rread(record, 0, mg, 8) == VG_OK && memcmp(mg, DL_MAGIC, 8) == 0) return innoexe_encoder_open(content, record, err, errlen);
+    return enc_open(MODE_EXE, content, record, NULL, 2, err, errlen);
+}
+static void *inno3_encoder_open_sides(const vg_reader *content, const vg_reader *record, const vg_reader *sides, char *err, size_t errlen)
+{
+    return enc_open(MODE_SLICES, content, record, sides, 2, err, errlen);
+}
+static uint64_t inno4_size(const vg_reader *record, uint32_t mode, char *err, size_t errlen)
+{
+    rindex_t X;
+    if (index_read(&X, record, 3, err, errlen)) return UINT64_MAX;
+    uint64_t s = X.mode == mode ? X.size : UINT64_MAX;
+    if (s == UINT64_MAX) fail(err, errlen, "the record is the other INNO plugin's");
+    index_free(&X);
+    return s;
+}
+static uint64_t innoexe4_encoded_size(const vg_reader *content, const vg_reader *record, char *err, size_t errlen)
+{
+    uint8_t mg[8];
+    if (record->size >= 32 && rread(record, 0, mg, 8) == VG_OK && memcmp(mg, DL_MAGIC, 8) == 0) return innoexe_encoded_size(content, record, err, errlen);
+    return inno4_size(record, MODE_EXE, err, errlen);
+}
+static uint64_t inno3_encoded_size_sides(const vg_reader *content, const vg_reader *record, const vg_reader *sides, char *err, size_t errlen)
+{
+    (void)content; (void)sides;
+    return inno4_size(record, MODE_SLICES, err, errlen);
+}
+
+/* RECORD_KEPT (vgplugin.h) of INNOEXE 4's and INNO 3's records: an LZMA2 or zlib chunk's bytes past what its encoder
+ * makes (layouts 1 and 2 only: layout 3 has none), and a Galaxy part's deflate unit when it is not an exact kind
+ * (vgu_record_kept: tokens, model, 7-Zip's emulation; layout 2 only). The index, the slices' sizes, the gaps between
+ * chunks (bytes Inno leaves there, as they are: layout) and a data-less setup program's record (the program itself,
+ * no member decoded) are layout: 0. UINT64_MAX: not a record of the mode's, or it does not read. */
+static uint64_t inno4_kept(const vg_reader *record, uint32_t mode)
+{
+    char err[64];
+    uint8_t mg[8];
+    if (mode == MODE_EXE && record->size >= 32 && rread(record, 0, mg, 8) == VG_OK && memcmp(mg, DL_MAGIC, 8) == 0) {
+        uint64_t n;
+        return dl_record(record, &n, 0, err, sizeof err) ? UINT64_MAX : 0;
+    }
+    rindex_t X;
+    if (index_read(&X, record, 3, err, sizeof err)) return UINT64_MAX;
+    uint64_t kept = X.mode == mode ? 0 : UINT64_MAX;
+    for (uint32_t k = 0; kept != UINT64_MAX && k < X.nc; k++) {
+        const ichunk *C = &X.c[k];
+        if (C->how == H_GALAXY) {
+            const uint64_t u = vgu_record_kept(record, C->uat, C->un);
+            kept = u == UINT64_MAX ? UINT64_MAX : kept + u;
+        } else if (C->how != H_STORED) kept += C->csize - C->made;
+    }
+    index_free(&X);
+    return kept;
+}
+static uint64_t innoexe4_record_kept(const vg_reader *record) { return inno4_kept(record, MODE_EXE); }
+static uint64_t inno3_record_kept(const vg_reader *record) { return inno4_kept(record, MODE_SLICES); }
 
 /* ------------------------------------------------------------------------------------------------------------------ */
 /* decode                                                                                                               */
@@ -2205,6 +2268,7 @@ typedef struct dec {
     /* (INNOEXE 3) GOG Galaxy parts: the zlib family's search; each multi-part target's MD5 over its parts as they come
      * in part order, and its next part; each data entry's part uses (rhead, rnext, rt, rj) */
     vgz_search *zs;
+    int exact;                         /* INNOEXE 4 and INNO 3: every chunk and Galaxy part made exactly, or refused */
     vg_md5 *gw; uint32_t *gnext, *gmark;
     uint32_t *rhead, *rnext, *rt, *rj;
     buf act;                           /* the targets the part being decoded continues (uint32_t each) */
@@ -2528,6 +2592,9 @@ static int dec_chunk(dec *D, uint32_t c)
     }
     if (sink_end(D)) return VG_ERR;
     I->made = same;
+    if (D->exact && I->made < C->csize)
+        return fail(D->err, D->errlen, "chunk at %llu (%s): no encoder here makes it again exactly (%llu of its %llu bytes made), a plugin gap",
+                    (unsigned long long)C->dpos, C->how == H_LZMA2 ? "LZMA2" : "zlib", (unsigned long long)I->made, (unsigned long long)C->csize);
     /* LZMA2 in blocks: the starts of the blocks the encoder makes (checkpoints), the last of them checked */
     if (C->how == H_LZMA2 && (I->knob & KNOB_LZ_BLOCKS) && found) {
         const uint64_t *st = (const uint64_t *)D->starts.p;
@@ -2622,7 +2689,7 @@ static int dec_galaxy(dec *D, uint32_t c)
     vgu_decode_args ua = { &dr, cstream(C) + 2, C->csize - 2, C->clen, NULL, 0, &W, &R, D->recn, NULL, NULL, D->zs, NULL, NULL };
     vgu_decode_result res;
     char why[256] = "";
-    if (vgu_decode(&ua, &res, why, sizeof why) != VG_OK)
+    if ((D->exact ? vgu_decode_exact_with(&ua, VGU_X_GO | VGU_X_7Z, &res, why, sizeof why) : vgu_decode(&ua, &res, why, sizeof why)) != VG_OK)
         return fail(D->err, D->errlen, "GOG Galaxy part at %llu of the data: %s", (unsigned long long)C->dpos, why[0] ? why : "a writer failed");
     if (res.produced != C->clen || D->gout != C->clen) return fail(D->err, D->errlen, "GOG Galaxy part at %llu inflates to %llu bytes, its script says %llu", (unsigned long long)C->dpos, (unsigned long long)res.produced, (unsigned long long)C->clen);
     if (res.record_end != D->recn) return fail(D->err, D->errlen, "GOG Galaxy part at %llu: its unit is not the bytes written", (unsigned long long)C->dpos);
@@ -2686,7 +2753,8 @@ out:
     return rc2;
 }
 
-/* gx: with GOG Galaxy parts (INNOEXE 3; its record is of layout 2 when the setup has any) */
+/* gx: 0, as versions 1 and 2; 1, with GOG Galaxy parts (INNOEXE 3; its record is of layout 2 when the setup has any);
+ * 2, with Galaxy parts and no fallback (INNOEXE 4: layout 3 when the setup has any parts) */
 static int dec_run(int mode, const vg_reader *container, const vg_reader *sides, vg_writer *content, vg_writer *record, int gx, char *err, size_t errlen)
 {
     dec *D = calloc(1, sizeof *D);
@@ -2700,7 +2768,8 @@ static int dec_run(int mode, const vg_reader *container, const vg_reader *sides,
     D->chk = zalloc_n(D->S.nd, sizeof *D->chk);
     rindex_t *X = &D->X;
     X->ver = 1; X->mode = (uint32_t)mode; X->size = L->size; X->dsize = L->dsize; X->nc = L->nc;
-    for (uint32_t k = 0; k < L->nc; k++) if (L->c[k].how == H_GALAXY) X->ver = 2;
+    for (uint32_t k = 0; k < L->nc; k++) if (L->c[k].how == H_GALAXY) X->ver = gx >= 2 ? 3 : 2;
+    D->exact = gx >= 2;
     X->c = zalloc_n(L->nc, sizeof *X->c); X->g = zalloc_n(L->nc + 1, sizeof *X->g);
     if (!D->io || !D->blk || !D->ublk || !D->cblk || !D->chk || !X->c || !X->g) { fail(err, errlen, "out of memory"); goto out; }
     if (mode == MODE_SLICES) {
@@ -2711,7 +2780,7 @@ static int dec_run(int mode, const vg_reader *container, const vg_reader *sides,
         X->side_size = sides[0].size;
         if (side_crc(&sides[0], &X->side_crc)) { fail(err, errlen, "the setup program does not read (or is past %u bytes)", INNO_MAX_SIDE); goto out; }
     }
-    if (X->ver == 2) {
+    if (X->ver >= 2) {
         if (!(D->zs = vgz_search_new())) { fail(err, errlen, "out of memory"); goto out; }
         if (galaxy_refs(D)) goto out;
     }
@@ -2738,7 +2807,7 @@ static int dec_run(int mode, const vg_reader *container, const vg_reader *sides,
         const uint64_t ixat = D->recn;
         rindex_t Y;
         char why[256];
-        if (index_parse(&Y, ix.p, ix.n, ixat, why, sizeof why)) { fail(err, errlen, "the index does not read back: %s", why); goto out; }
+        if (index_parse(&Y, ix.p, ix.n, ixat, 3, why, sizeof why)) { fail(err, errlen, "the index does not read back: %s", why); goto out; }
         int same = Y.ver == X->ver && index_matches(&Y, L) && Y.side_size == X->side_size && Y.side_crc == X->side_crc && Y.ns == X->ns;
         for (uint32_t k = 0; same && k < L->nc; k++) {
             same = Y.c[k].knob == X->c[k].knob && Y.c[k].made == X->c[k].made && (Y.c[k].made == Y.c[k].csize || Y.c[k].xat == X->c[k].xat) && Y.c[k].nbs == X->c[k].nbs
@@ -2808,6 +2877,15 @@ static int inno2_decode_sides(const vg_reader *container, const vg_reader *sides
 {
     return dec_run(MODE_SLICES, container, sides, content, record, 1, err, errlen);
 }
+static int innoexe4_decode(const vg_reader *container, vg_writer *content, vg_writer *record, char *err, size_t errlen)
+{
+    if (dataless_parse(container, NULL, 0) == VG_OK) return dataless_decode(container, record, err, errlen);
+    return dec_run(MODE_EXE, container, NULL, content, record, 2, err, errlen);
+}
+static int inno3_decode_sides(const vg_reader *container, const vg_reader *sides, vg_writer *content, vg_writer *record, char *err, size_t errlen)
+{
+    return dec_run(MODE_SLICES, container, sides, content, record, 2, err, errlen);
+}
 
 /* ------------------------------------------------------------------------------------------------------------------ */
 
@@ -2871,4 +2949,24 @@ const vg_plugin vg_plugin_innoexe2 = {
     innoexe_recognise, innoexe2_list, innoexe_decode, innoexe_encoded_size, innoexe_encoder_open, inno_encode, enc_close,
     0, NULL, NULL, NULL, NULL   /* no side inputs */,
     .record_kept = NULL   /* not counted: the builder keeps its own rule */
+};
+
+/* arc-deflatezoo (12-28): no fallback; Go's and 7-Zip's deflate made exactly for Galaxy parts */
+const vg_plugin vg_plugin_inno3 = {
+    VG_PLUGIN_ABI, "INNO", 3,
+    "Inno Setup data slices, joined in order, as version 2 with no fallback: every LZMA2 and zlib chunk and GOG Galaxy part "
+    "made again exactly (the zlib family, Go's compress/flate, 7-Zip's Deflate) or the installer refused; "
+    "side input 1: the setup program (setup.exe)",
+    inno_recognise, NULL, NULL, NULL, NULL, inno_encode, enc_close,
+    1, inno2_list_sides, inno3_decode_sides, inno3_encoded_size_sides, inno3_encoder_open_sides,
+    .record_kept = inno3_record_kept
+};
+
+const vg_plugin vg_plugin_innoexe4 = {
+    VG_PLUGIN_ABI, "INNOEXE", 4,
+    "Inno Setup setup program holding its own data, as version 3 with no fallback: every LZMA2 and zlib chunk and GOG "
+    "Galaxy part made again exactly (the zlib family, Go's compress/flate, 7-Zip's Deflate) or the installer refused",
+    innoexe_recognise, innoexe3_list, innoexe4_decode, innoexe4_encoded_size, innoexe4_encoder_open, inno_encode, enc_close,
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = innoexe4_record_kept
 };

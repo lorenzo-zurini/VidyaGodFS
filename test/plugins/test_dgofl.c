@@ -394,7 +394,7 @@ static void real_file(const char *path)
     unit_run u;
     decode_unit(a + at, n - at, NULL, 0, 0, &u);
     double t1 = now();
-    int ok = u.rc == VG_OK && rebuild_unit(&u, a + at, u.res.used);
+    int ok = u.rc == VG_OK && rebuild_unit(&u, a + at, n - at);
     double t2 = now();
     CHECK(ok);
     fprintf(stderr, "  %s: %s, unit kind %d level %d, stream %llu bytes, content %zu, record %zu; decode %.1f MB/s, rebuild %.1f MB/s%s%s\n", path,
