@@ -43,6 +43,16 @@ extern "C" {
  * (or out of memory). */
 size_t lzo1x1_compress(const unsigned char *in, size_t n, unsigned char *out, size_t cap);
 
+/* The same with the dictionary carried from one call to the next (arc-lzo8, 12-28): dic holds LZO1X1_SLOTS entries,
+ * each a place + 1 (0: empty), all 0 before the first call; a place left by an earlier call is read as a place of THIS
+ * call's input (a candidate at or after the current place is refused by its distance). This is LZO 1.08's lzo1x_1 called
+ * with its work memory reused uncleared and every input at the same address: Naughty Dog's oZlB tool (Jak II and 3)
+ * compressed each 32 KiB chunk of a file so, one after the other, its incompressible chunks too (found by running LZO
+ * 1.08 as a black box over CASCITY.DGO's 92 chunks: a fresh dictionary per chunk gives only the first six, a reused one
+ * over a buffer at one address gives all of them). The same bytes as lzo1x1_compress when dic is all 0. */
+#define LZO1X1_SLOTS 16384u
+size_t lzo1x1_compress_dict(const unsigned char *in, size_t n, unsigned char *out, size_t cap, uint32_t *dic);
+
 /* 1 when the LZO1X stream blk[0, bn) is exactly lzo1x1_compress of in[0, n); 0 when not; -1 out of memory */
 int lzo1x1_is(const unsigned char *in, size_t n, const unsigned char *blk, size_t bn);
 

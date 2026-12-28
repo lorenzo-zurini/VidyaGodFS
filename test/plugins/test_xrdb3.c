@@ -12,40 +12,8 @@
 
 #include "ppc.h"
 
-/* the V8 known-answer inputs of test_xrdb3.c */
-static uint64_t k8_s;
-static uint64_t k8_rnd(void) { k8_s ^= k8_s << 13; k8_s ^= k8_s >> 7; k8_s ^= k8_s << 17; return k8_s; }
-static void k8_make(int kind, size_t n, unsigned char *d)
-{
-    static const char *w[] = { "[logic]\r\n", "active = ", "walker@", "sr_idle", "\r\n", "on_info = {+", "}\r\n", "1 ", "        ", "texture" };
-    k8_s = 0xA5A5F00Dull + (uint64_t)kind * 131u + n;
-    size_t i = 0;
-    if (kind == 0) while (i < n) { const char *s = w[k8_rnd() % 10]; for (size_t j = 0; s[j] && i < n; ++j) d[i++] = (unsigned char)s[j]; }
-    else if (kind == 1) { while (i < n) { if (i > 64 && k8_rnd() % 3) { size_t D = 1 + k8_rnd() % (i < 30000 ? i : 30000), L = 3 + k8_rnd() % 60; for (size_t j = 0; j < L && i < n; ++j, ++i) d[i] = d[i - D]; } else d[i++] = (unsigned char)(k8_rnd() % 40 + 'A'); } }
-    else if (kind == 2) { for (; i < n; ++i) d[i] = i >= 8 && k8_rnd() % 5 ? d[i - 8] : (unsigned char)k8_rnd(); }
-    else if (kind == 3) { for (; i < n; ++i) d[i] = (unsigned char)(i % 3 ? k8_rnd() % 4 : ' '); }
-    else if (kind == 10 || kind == 11) {
-        /* random bytes; at 4000 a run whose match at 3500 back is 128 (kind 10) or 127 (kind 11) bytes, and one place on a
-         * match of 138 bytes 2500 back: the 128-byte lookahead limit decides */
-        for (; i < n; ++i) d[i] = (unsigned char)k8_rnd();
-        size_t L1 = kind == 10 ? 128 : 127;
-        memcpy(d + 4000 - 3500, d + 4000, L1); d[4000 - 3500 + L1] = (unsigned char)(d[4000 + L1] ^ 0x5a);
-        memcpy(d + 4001 - 2500, d + 4001, 138); d[4001 - 2500 + 138] = (unsigned char)(d[4001 + 138] ^ 0xa5);
-    } else {
-        /* kind 12: a far copy of "fe 0a fe" + 40 bytes, then 2,048 copies of the 3-gram "AA 4f 04" (which shares the bucket of
-         * "fe 0a fe"), each followed by 4 random bytes, then the target "fe 0a fe" + 40 bytes: the chain is used up */
-        for (; i < n; ++i) d[i] = (unsigned char)k8_rnd();
-        static const unsigned char T3[3] = { 0xfe, 0x0a, 0xfe }, Q3[3] = { 0xAA, 0x4f, 0x04 };
-        size_t at = 300;
-        memcpy(d + at, T3, 3); size_t far = at; at += 3 + 40;
-        for (int k = 0; k < 2048 && at + 8 < n; ++k) { memcpy(d + at, Q3, 3); at += 7; }
-        at += 20;
-        memcpy(d + at, T3, 3); memcpy(d + at + 3, d + far + 3, 40);
-    }
-}
-static uint64_t k8_fnv(const unsigned char *p, size_t n) { uint64_t h = 0xcbf29ce484222325ull; for (size_t i = 0; i < n; ++i) { h ^= p[i]; h *= 0x100000001b3ull; } return h; }
+#include "k8gen.h"
 
-typedef struct { int kind; size_t n; size_t len; uint64_t fnv; } k8a;
 static const k8a K8[] = {
     { 0, 2000, 497, 0xdd8938f7af4737dbull },
     { 0, 30000, 4779, 0x74055e8585ff5e01ull },
@@ -81,6 +49,12 @@ static const k8a K8[] = {
     { 11, 9000, 8786, 0x54294ff5b3d15997ull },
     { 12, 16000, 12646, 0x569c50ba03ef8611ull },
     { 12, 17000, 13646, 0xd3ed0af921c7b461ull },
+    /* arc-lzo8 (12-28): the shorter-code steps' order and exact lengths (13), the run crossing 18 (14, 15) */
+    { 13, 30000, 30122, 0x975d2b8004b2eae7ull },
+    { 14, 12000, 12023, 0x36388ea860763270ull },
+    { 15, 12000, 12026, 0xf853a7d3c35b94e7ull },
+    /* arc-lzo8: the lookahead's chain is cut by the match's length after its shorter-code step (16) */
+    { 16, 40000, 38370, 0xdf49fdf50a3bc042ull },
 };
 
 static unsigned char *TEXT;
@@ -181,7 +155,7 @@ static ptest_buf make_db(const xf *f, int nf, int header, int key)
 
 static void known_answers(void)
 {
-    static unsigned char d[130000], o[200000];
+    static unsigned char d[130000], o[200000];   /* (kind 16: 40,000) */
     lzo999 *w = lzo999_new();
     CHECK(lzo999_variant(w, LZO999_1X, LZO999_V8) == 0);
     CHECK(lzo999_variant(lzo999_new() /* (leaked: a one-off) */, LZO999_1Y, LZO999_V8) == -1);
@@ -261,6 +235,9 @@ int main(int argc, char **argv)
         ptest_mem cm2, rm2;
         vg_reader cr2 = ptest_reader(&cm2, c2.p, c2.n), rr2 = ptest_reader(&rm2, r2.p, r2.n);
         CHECK(P->encoder_open(&cr2, &rr2, err, sizeof err) == NULL);
+        /* record_kept (arc-lzo8): XRDB/3 keeps nothing; version 2's record does not read as one */
+        CHECK(P->record_kept && P->record_kept(&rr) == 0);
+        CHECK(P->record_kept(&rr2) == UINT64_MAX);
         free(c2.p); free(r2.p);
     }
     free(c.p); free(rec.p);

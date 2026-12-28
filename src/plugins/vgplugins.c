@@ -610,6 +610,12 @@ extern const vg_plugin vg_plugin_lzip2;
 /* arc-rarexact */
 extern const vg_plugin vg_plugin_rar9;
 /* (end arc-rarexact) */
+/* arc-lzo8 */
+extern const vg_plugin vg_plugin_forge3;
+extern const vg_plugin vg_plugin_ozlb3;
+extern const vg_plugin vg_plugin_retropak2;
+extern const vg_plugin vg_plugin_rfa3;
+/* (end arc-lzo8) */
 /* (end archives-1221) */
 const vg_plugin *const vg_plugins[] = {
     &vg_plugin_acbao,
@@ -745,6 +751,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_fodat2,
     &vg_plugin_forge,
     &vg_plugin_forge2,
+    &vg_plugin_forge3,
     &vg_plugin_forgedb,
     &vg_plugin_fpdat,
     &vg_plugin_fpdath,
@@ -865,6 +872,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_opck,
     &vg_plugin_ozlb,
     &vg_plugin_ozlb2,
+    &vg_plugin_ozlb3,
     &vg_plugin_p3dpng,
     &vg_plugin_p5ck,
     &vg_plugin_pdbembed,
@@ -914,9 +922,11 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_refpack2,
     &vg_plugin_repak,
     &vg_plugin_retropak,
+    &vg_plugin_retropak2,
     &vg_plugin_rez,
     &vg_plugin_rfa,
     &vg_plugin_rfa2,
+    &vg_plugin_rfa3,
     &vg_plugin_rff,
     &vg_plugin_rnc,
     &vg_plugin_rnc2,

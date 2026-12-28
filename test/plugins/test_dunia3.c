@@ -130,6 +130,9 @@ int main(int argc, char **argv)
         ptest_mem cm2, rm2;
         vg_reader cr2 = ptest_reader(&cm2, c2.p, c2.n), rr2 = ptest_reader(&rm2, r2.p, r2.n);
         CHECK(P->encoder_open_sides(&cr2, &rr2, &sd, err, sizeof err) == NULL);
+        /* record_kept (arc-lzo8): DUNIA/3 keeps nothing; version 2's record does not read as one */
+        CHECK(P->record_kept && P->record_kept(&rr) == 0);
+        CHECK(P->record_kept(&rr2) == UINT64_MAX);
         free(c.p); free(rec.p); free(c2.p); free(r2.p);
     }
     fuzz_archive("dunia 3", dat.p, dat.n, 100);
