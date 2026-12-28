@@ -20,6 +20,18 @@
  * does. Info-ZIP zip 3.0's own source built with -DMEDIUM_MEM -DDEFL_UNDETERM, run at -5, makes every member of
  * them (checked on the zips). See dizip.c.
  *
+ * MICROSOFT'S MSZIP (ms = 1): the compressor of Microsoft's cabinet tools (FCI in cabinet.dll, cabarc, makecab), which
+ * is Gailly's lazy deflate with these differences, every one found by running the Cabinet SDK's cabarc.exe (1997, under
+ * Wine) as a black box on probes and comparing its blocks (Microsoft's code was never read): the input is cut into
+ * blocks of 32768 bytes, each ending as a final block on a byte boundary, while the window and hash chains go on from
+ * block to block; good 32, lazy 32, nice 258 and never cut to the lookahead, chain 4096 (probes with decoy chains and
+ * lazy pairs); position 0 can be matched (a match to the first bytes of the input is taken); no match is searched
+ * with 3 bytes or fewer left in a block, though the position is still hashed; a match's later positions are all
+ * hashed when 3 or more bytes are left in the block after it, and none otherwise; at a block's start the hash is
+ * taken afresh. A block made from the block before as warm-up equals the continuous run (the chains reach back at
+ * most 32506 bytes). The last match of a block can still differ: it may reach past the block's end, where the
+ * compressor compares bytes left in its memory that the cabinet does not hold (see dizip.c and the report).
+ *
  * STREAMING. The encoder pulls its content in order and gives the stream a piece at a time; it holds Info-ZIP's state
  * (a 64 KiB window, 32 Ki chain links and 2^hash_bits heads, one block's symbols): under 400 KiB. A stream is made
  * from its start only; dizip_save and dizip_restore copy the state between pieces.
@@ -43,6 +55,7 @@ typedef struct dizip_params {
     uint32_t lit_bits;     /* 13..15 */
     uint32_t undeterm;     /* 0 or 1 */
     uint32_t read16;       /* 0 or 1 */
+    uint32_t ms;           /* 1: Microsoft's MSZIP compressor (below); level 9, undeterm and read16 0 */
 } dizip_params;
 
 /* 1 when this build makes streams with these parameters */
@@ -53,6 +66,9 @@ typedef struct dizip dizip;
 
 /* An encoder over content_n bytes; window: DIZIP_WINDOW bytes the window starts as, or NULL for zeros. */
 dizip *dizip_new(const dizip_params *p, uint64_t content_n, const uint8_t *window, dizip_pull_fn pull, void *ctx);
+/* (MSZIP) an encoder of one block whose history is the block before (hist_n = 32768 bytes, pulled first: made again
+ * and not given), or of a first block (hist_n 0). Not MSZIP: hist_n must be 0. */
+dizip *dizip_new_hist(const dizip_params *p, uint64_t hist_n, uint64_t content_n, const uint8_t *window, dizip_pull_fn pull, void *ctx);
 void dizip_free(dizip *e);
 /* 1: a piece (n may be 0 before the end); 0: done; -1: the pull failed or out of memory */
 int dizip_more(dizip *e, const uint8_t **out, size_t *n);

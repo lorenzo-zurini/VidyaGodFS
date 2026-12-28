@@ -59,7 +59,7 @@
 #define MIN_LOOKAHEAD (MAX_MATCH + MIN_MATCH + 1)
 #define MAX_DIST (WSIZE - MIN_LOOKAHEAD)
 #define TOO_FAR 4096
-#define NIL 0
+#define MS_CHUNK 32768u
 #define GUARD 512
 
 #define MAX_BITS 15
@@ -172,7 +172,10 @@ struct dizip {
     int nice_match, eofile, level;
     long block_start;
     /* deflate()'s loop variables */
-    unsigned hash_head, prev_match, match_length, fast_length;
+    int hash_head, nil;
+    unsigned prev_match, match_length, fast_length;
+    uint64_t limit;                    /* (MSZIP) the content end of the current block; else content_n */
+    int discard;                       /* (MSZIP) the history block's output is not given */
     int match_available;
     /* trees.c */
     ct_data dyn_ltree[HEAP_SIZE], dyn_dtree[2 * D_CODES + 1], bl_tree[2 * BL_CODES + 1];
@@ -190,8 +193,8 @@ struct dizip {
     uint32_t bi_buf;
     int bi_valid;
     uint8_t window[2 * WSIZE + GUARD];
-    uint16_t prev[WSIZE];
-    uint16_t head[1u << 15];
+    int32_t prev[WSIZE];
+    int32_t head[1u << 15];
     /* output not yet given (not part of a snapshot: taken with none pending) */
     uint8_t *out;
     size_t on, ocap;
@@ -500,12 +503,12 @@ static int ct_tally(dizip *e, int dist, int lc)
 #define UPDATE_HASH(e, h, c) (h = (((h) << (e)->h_shift) ^ (c)) & (e)->hash_mask)
 #define INSERT_STRING(e, s, match_head) \
     (UPDATE_HASH(e, (e)->ins_h, (e)->window[(s) + (MIN_MATCH - 1)]), \
-     (e)->prev[(s) & WMASK] = (uint16_t)((match_head) = (e)->head[(e)->ins_h]), \
-     (e)->head[(e)->ins_h] = (uint16_t)(s))
+     (e)->prev[(s) & WMASK] = ((match_head) = (e)->head[(e)->ins_h]), \
+     (e)->head[(e)->ins_h] = (int32_t)(s))
 
 static unsigned read_buf(dizip *e, uint8_t *buf, unsigned size)
 {
-    uint64_t left = e->content_n - e->pulled;
+    uint64_t left = e->limit - e->pulled;
     unsigned n = left < size ? (unsigned)left : size;
     if (n && e->pull(e->ctx, buf, n)) { e->failed = 1; return 0; }
     e->pulled += n;
@@ -514,7 +517,7 @@ static unsigned read_buf(dizip *e, uint8_t *buf, unsigned size)
 
 static void fill_window(dizip *e)
 {
-    unsigned n, m, more;
+    unsigned n, more;
     do {
         more = (unsigned)(2UL * WSIZE - (unsigned long)e->lookahead - (unsigned long)e->strstart);
         if (e->strstart >= WSIZE + MAX_DIST) {
@@ -522,8 +525,8 @@ static void fill_window(dizip *e)
             e->match_start -= WSIZE;
             e->strstart -= WSIZE;
             e->block_start -= (long)WSIZE;
-            for (n = 0; n < e->hash_size; n++) { m = e->head[n]; e->head[n] = (uint16_t)(m >= WSIZE ? m - WSIZE : NIL); }
-            for (n = 0; n < WSIZE; n++) { m = e->prev[n]; e->prev[n] = (uint16_t)(m >= WSIZE ? m - WSIZE : NIL); }
+            for (n = 0; n < e->hash_size; n++) { int v = e->head[n]; e->head[n] = v >= (int)WSIZE ? v - (int)WSIZE : e->nil; }
+            for (n = 0; n < WSIZE; n++) { int v = e->prev[n]; e->prev[n] = v >= (int)WSIZE ? v - (int)WSIZE : e->nil; }
             more += WSIZE;
         }
         if (e->eofile) return;
@@ -533,13 +536,13 @@ static void fill_window(dizip *e)
     } while (e->lookahead < MIN_LOOKAHEAD && !e->eofile);
 }
 
-static int longest_match(dizip *e, unsigned cur_match)
+static int longest_match(dizip *e, int cur_match)
 {
     unsigned chain_length = e->max_chain_length;
     const uint8_t *scan = e->window + e->strstart;
     const uint8_t *match;
     int len, best_len = (int)e->prev_length;
-    unsigned limit = e->strstart > MAX_DIST ? e->strstart - MAX_DIST : NIL;
+    int limit = e->strstart > MAX_DIST ? (int)(e->strstart - MAX_DIST) : e->nil;
     const uint8_t *strend = e->window + e->strstart + MAX_MATCH;
     uint8_t scan_end1 = scan[best_len - 1], scan_end = scan[best_len];
     if (e->prev_length >= e->good_match) chain_length >>= 2;
@@ -553,7 +556,7 @@ static int longest_match(dizip *e, unsigned cur_match)
         len = MAX_MATCH - (int)(strend - scan);
         scan = strend - MAX_MATCH;
         if (len > best_len) {
-            e->match_start = cur_match;
+            e->match_start = (unsigned)cur_match;
             best_len = len;
             if (len >= e->nice_match) break;
             scan_end1 = scan[best_len - 1];
@@ -575,8 +578,8 @@ static void fast_step(dizip *e)
     int flush;
     unsigned match_length = e->fast_length;
     if (e->p.undeterm || e->lookahead >= MIN_MATCH) INSERT_STRING(e, e->strstart, e->hash_head);
-    unsigned hash_head = e->hash_head;
-    if (hash_head != NIL && e->strstart - hash_head <= MAX_DIST) {
+    int hash_head = e->hash_head;
+    if (hash_head != e->nil && e->strstart - (unsigned)hash_head <= MAX_DIST) {
         if (!e->p.undeterm && (unsigned)e->nice_match > e->lookahead) e->nice_match = (int)e->lookahead;
         match_length = (unsigned)longest_match(e, hash_head);
         if (match_length > e->lookahead) match_length = e->lookahead;
@@ -614,8 +617,9 @@ static void lazy_step(dizip *e)
     if (e->p.undeterm || e->lookahead >= MIN_MATCH) INSERT_STRING(e, e->strstart, e->hash_head);
     e->prev_length = e->match_length; e->prev_match = e->match_start;
     e->match_length = MIN_MATCH - 1;
-    if (e->hash_head != NIL && e->prev_length < e->max_lazy_match && e->strstart - e->hash_head <= MAX_DIST) {
-        if (!e->p.undeterm && (unsigned)e->nice_match > e->lookahead) e->nice_match = (int)e->lookahead;
+    if (e->hash_head != e->nil && e->prev_length < e->max_lazy_match && e->strstart - (unsigned)e->hash_head <= MAX_DIST &&
+        (!e->p.ms || e->lookahead > MIN_MATCH)) {
+        if (!e->p.undeterm && !e->p.ms && (unsigned)e->nice_match > e->lookahead) e->nice_match = (int)e->lookahead;
         e->match_length = (unsigned)longest_match(e, e->hash_head);
         if (e->match_length > e->lookahead) e->match_length = e->lookahead;
         if (e->match_length == MIN_MATCH && e->strstart - e->match_start > TOO_FAR) e->match_length = MIN_MATCH - 1;
@@ -625,6 +629,7 @@ static void lazy_step(dizip *e)
         flush = ct_tally(e, (int)(e->strstart - 1 - e->prev_match), (int)(e->prev_length - MIN_MATCH));
         e->lookahead -= e->prev_length - 1;
         e->prev_length -= 2;
+        if (e->p.ms) max_insert = e->lookahead >= MIN_MATCH ? 0xFFFFFFFFu : 0;   /* (MSZIP: all of the match, or none) */
         if (!e->p.undeterm) {
             do {
                 if (++e->strstart <= max_insert) INSERT_STRING(e, e->strstart, e->hash_head);
@@ -655,13 +660,35 @@ static void lazy_step(dizip *e)
 
 int dizip_makes(const dizip_params *p)
 {
+    if (p->ms > 1 || (p->ms && (p->level != 9 || p->undeterm || p->read16))) return 0;
     return p->level >= 1 && p->level <= 9 && p->hash_bits >= 13 && p->hash_bits <= 15 && p->lit_bits >= 13 && p->lit_bits <= 15 &&
            p->undeterm <= 1 && p->read16 <= 1;
 }
 
 dizip *dizip_new(const dizip_params *p, uint64_t content_n, const uint8_t *window, dizip_pull_fn pull, void *ctx)
 {
-    if (!dizip_makes(p)) return NULL;
+    return dizip_new_hist(p, 0, content_n, window, pull, ctx);
+}
+
+/* (MSZIP) the next block: the window and the chains go on, the rest starts again (found by the oracle: the hash is
+ * taken afresh from the block's first two bytes, nothing is pending from the block before) */
+static void ms_next_block(dizip *e)
+{
+    e->limit = e->limit + MS_CHUNK < e->content_n ? e->limit + MS_CHUNK : e->content_n;
+    e->block_start = (long)e->strstart;
+    e->eofile = 0;
+    fill_window(e);
+    e->ins_h = 0;
+    for (int k = 0; k < MIN_MATCH - 1; k++) UPDATE_HASH(e, e->ins_h, e->window[e->strstart + (unsigned)k]);
+    e->match_available = 0;
+    e->match_length = MIN_MATCH - 1;
+    e->prev_length = MIN_MATCH - 1;
+}
+
+dizip *dizip_new_hist(const dizip_params *p, uint64_t hist_n, uint64_t content_n, const uint8_t *window, dizip_pull_fn pull, void *ctx)
+{
+    if (!dizip_makes(p) || (hist_n && (!p->ms || hist_n != MS_CHUNK))) return NULL;
+    content_n += hist_n;
     tables();
     dizip *e = calloc(1, sizeof *e);
     if (!e) return NULL;
@@ -678,12 +705,18 @@ dizip *dizip_new(const dizip_params *p, uint64_t content_n, const uint8_t *windo
     e->d_desc = (tree_desc){ 1, extra_dbits, 0, D_CODES, MAX_BITS, 0 };
     e->bl_desc = (tree_desc){ 2, extra_blbits, 0, BL_CODES, MAX_BL_BITS, 0 };
     if (window) memcpy(e->window, window, DIZIP_WINDOW);
+    e->nil = p->ms ? -1 : 0;
+    for (unsigned k = 0; k < (1u << 15); k++) e->head[k] = e->nil;
+    for (unsigned k = 0; k < WSIZE; k++) e->prev[k] = e->nil;
+    e->limit = p->ms && content_n > MS_CHUNK ? MS_CHUNK : content_n;
+    e->discard = hist_n != 0;
     init_block(e);
     /* lm_init */
     e->max_lazy_match = CONFIG[p->level].lazy;
     e->good_match = CONFIG[p->level].good;
     e->nice_match = CONFIG[p->level].nice;
     e->max_chain_length = CONFIG[p->level].chain;
+    if (p->ms) e->max_lazy_match = 32;   /* (MSZIP: good 32, lazy 32, nice 258, chain 4096, found by the oracle's probes) */
     e->strstart = 0;
     e->block_start = 0;
     unsigned j = p->read16 ? WSIZE : 2 * WSIZE;
@@ -696,7 +729,7 @@ dizip *dizip_new(const dizip_params *p, uint64_t content_n, const uint8_t *windo
         e->ins_h = 0;
         for (int k = 0; k < MIN_MATCH - 1; k++) UPDATE_HASH(e, e->ins_h, e->window[k]);
     }
-    e->hash_head = NIL;
+    e->hash_head = e->nil;
     e->match_available = 0;
     e->match_length = MIN_MATCH - 1;
     e->prev_length = MIN_MATCH - 1;
@@ -727,8 +760,12 @@ int dizip_more(dizip *e, const uint8_t **out, size_t *n)
         if (e->level > 3 && e->match_available) { ct_tally(e, 0, e->window[e->strstart - 1]); e->match_available = 0; }
         FLUSH_BLOCK(e, 1);
         if (e->failed) return -1;
-        e->phase = 1;
+        if (e->p.ms && e->pulled < e->content_n) {
+            if (e->discard) { e->on = 0; e->discard = 0; }   /* (the history block: made, not given) */
+            ms_next_block(e);
+        } else e->phase = 1;
     }
+    if (e->discard) e->on = 0;
     *out = e->out;
     *n = e->on;
     if (e->phase == 1) { e->out_given += e->on; e->on = 0; }
