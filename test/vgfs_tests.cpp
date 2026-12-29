@@ -20563,7 +20563,7 @@ TEST(arc_lzmazoo_sevenzip6_7z230_max_mode_through_the_host) {
 // configurations, the window carried from member to member), the second one's last match decided by the bytes the
 // first left in the window past its end; ZIP 10 makes the archive again from a record that keeps nothing, ZIP 9 refuses
 // it. (The cut point is searched, as test_zip's case: the first where a zero window makes other bytes.)
-TEST(arc_oldzip_zip10_winzip_window_through_the_host) {
+TEST(arc_oldzip_zip10_wise4_window_through_the_host) {
     std::mt19937 R(2000);
     std::string T;
     static const char *const W[] = { "textures/", "models/", "alice ", "queen ", "{\n", "}\n", "map ", "$lightmap ", "rgbGen ", "\t" };
@@ -20623,5 +20623,49 @@ TEST(arc_oldzip_zip10_winzip_window_through_the_host) {
         PcW Cw, Rw; vg_writer CW{ &Cw, PcW::Put }, RW{ &Rw, PcW::Put };
         char E[256] = "";
         CHECK(Z9 && Z9->decode(&Rd, &CW, &RW, E, sizeof E) == VG_ERR);
+    }
+    // WISE 4: a Wise installer whose third file's last match the window the file before left decides (Wise's level-3
+    // configuration, the window carried from zeros through the files); WISE 3 refuses it
+    {
+        const dizip_params Wp = { 3, 15, 15, 1, 0, 0, 1 };
+        auto WEnc = [&](const std::string &S, std::vector<uint8_t> *Win) {
+            Pl P{ &S, 0, S.size() };
+            std::vector<uint8_t> O;
+            dizip *E = dizip_new(&Wp, S.size(), Win ? Win->data() : nullptr, Pl::Fn, &P);
+            const uint8_t *Q; size_t K;
+            while (E && dizip_more(E, &Q, &K) == 1) O.insert(O.end(), Q, Q + K);
+            if (E && Win) std::memcpy(Win->data(), dizip_window(E), DIZIP_WINDOW);
+            dizip_free(E);
+            return O;
+        };
+        std::vector<std::string> Fs;
+        for (size_t K = 0; K < 300 && Fs.empty(); ++K) {
+            const std::string F0 = T.substr(1000, 2000), F1 = T.substr(5000, 40000 + K * 41), F2 = T.substr(5000 + 40000 + K * 41 - 40, 200 + (K * 29) % 700);
+            std::vector<uint8_t> Win(DIZIP_WINDOW, 0);
+            WEnc(F0, &Win); WEnc(F1, &Win);
+            if (WEnc(F2, &Win) != WEnc(F2, nullptr)) Fs = { F0, F1, F2 };
+        }
+        CHECK(!Fs.empty());
+        if (!Fs.empty()) {
+            std::vector<uint8_t> F = AiPe(1500);
+            for (int I = 0; I < 80; ++I) F.push_back(uint8_t(I));
+            for (char C : std::string("MS Sans Serif")) F.push_back(uint8_t(C));
+            F.push_back(0);
+            std::vector<uint8_t> Win(DIZIP_WINDOW, 0);
+            for (const std::string &S : Fs) {
+                std::vector<uint8_t> Z = WEnc(S, &Win);
+                F.insert(F.end(), Z.begin(), Z.end());
+                L32(F, uint32_t(crc32(0, (const Bytef *)S.data(), uInt(S.size()))));
+            }
+            NxCoded W = NxRound("WISE", 4, F);
+            const plugins::Member *M2 = NxFind(W.Ms, "0002.bin");
+            CHECK(W.Ok && M2 && M2->size == Fs[2].size() && std::memcmp(W.C.data() + M2->extents[0].at, Fs[2].data(), Fs[2].size()) == 0);
+            const vg_plugin *W4 = plugins::Find("WISE", 4), *W3 = plugins::Find("WISE", 3);
+            if (W4 && W4->record_kept) { vg_reader Rr = PcReader(W.R); CHECK(W4->record_kept(&Rr) == 0); }
+            vg_reader Rd = PcReader(F);
+            PcW Cw, Rw; vg_writer CW{ &Cw, PcW::Put }, RW{ &Rw, PcW::Put };
+            char E[256] = "";
+            CHECK(W3 && W3->decode(&Rd, &CW, &RW, E, sizeof E) == VG_ERR);
+        }
     }
 }
