@@ -491,3 +491,87 @@ done:
     *chunks = chs; *nchunks = nch;
     return 0;
 }
+
+/* ---- the second packer pinned (model 3; arc-smallclosed2) ----------------------------------------------------------
+ * The finder: one binary tree per first 2 bytes of the strings at every position, the newest at its root (each
+ * insertion splits the tree along the new string's path, LZMA's binary-tree way), so the first node met on the path that
+ * reaches a common length is the newest one reaching it: the nearest of the longest. A node equal to the new string as
+ * far as the compare goes (4,096 bytes, or the data's end) is replaced by it; nodes more than 32,768 back end a path. */
+
+enum { WIN3 = 32768, MAXL3 = 4096, NEAR3 = 256, CHUNK3 = 12288 };
+
+typedef struct bt3 { const unsigned char *d; size_t n; int32_t *lt, *rt, *root; } bt3;
+
+/* the nearest of the longest matches at r among the positions in the trees (all before r); r put in when ins */
+static size_t bt3_walk(bt3 *t, size_t r, int ins, size_t *dist)
+{
+    *dist = 0;
+    if (r + 1 >= t->n) return 0;
+    const unsigned char *d = t->d;
+    const size_t lim = t->n - r < MAXL3 ? t->n - r : MAXL3;
+    const unsigned key = d[r] | (unsigned)d[r + 1] << 8;
+    int32_t p = t->root[key], dl, dr;
+    int32_t *lp = &dl, *rp = &dr;
+    if (ins) { t->root[key] = (int32_t)r; lp = &t->lt[r]; rp = &t->rt[r]; }
+    size_t best = 0, lo = 2, hi = 2;
+    for (;;) {
+        if (p < 0 || r - (size_t)p > WIN3) { *lp = -1; *rp = -1; break; }
+        size_t i = lo < hi ? lo : hi;
+        while (i < lim && d[(size_t)p + i] == d[r + i]) ++i;
+        if (i > best) { best = i; *dist = r - (size_t)p; }
+        if (i >= lim) { if (ins) { *lp = t->lt[p]; *rp = t->rt[p]; } break; }   /* p replaced by r */
+        if (d[(size_t)p + i] < d[r + i]) { *lp = p; lp = ins ? &t->rt[p] : &dl; lo = i; p = t->rt[p]; }
+        else { *rp = p; rp = ins ? &t->lt[p] : &dr; hi = i; p = t->lt[p]; }
+    }
+    if (best < 2) { best = 0; *dist = 0; }
+    return best;
+}
+
+static int ok3(size_t l, size_t d) { return l >= 3 || (l == 2 && d <= NEAR3); }
+
+size_t propack_build3(propack *w, unsigned lead, const unsigned char *dec, size_t dn, unsigned char *out, size_t cap)
+{
+    if (dn > 0x7fffffff) return SIZE_MAX;
+    w->work = 0; w->on = 0; w->open = 0; w->oom = 0; w->ni = 0;
+    bt3 t = { dec, dn, malloc((dn ? dn : 1) * sizeof(int32_t)), malloc((dn ? dn : 1) * sizeof(int32_t)), malloc(65536 * sizeof(int32_t)) };
+    size_t res = SIZE_MAX;
+    if (!t.lt || !t.rt || !t.root) goto done;
+    for (size_t i = 0; i < 65536; ++i) t.root[i] = -1;
+    putbits(w, lead & 3, 2);
+    size_t r = 0, ins = 0, l0 = 0, d0 = 0, l1 = 0, d1 = 0;
+    int pend = 0;
+    while (r < dn) {
+        const size_t cs = r, ce = cs + CHUNK3;
+        uint32_t run = 0;
+        while (r < dn && r < ce - 1) {
+            if (pend) pend = 0;   /* (the decision that closed the chunk before: the same searches) */
+            else {
+                size_t dd;
+                for (; ins < r; ++ins) bt3_walk(&t, ins, 1, &dd);
+                l1 = r + 1 < dn ? bt3_walk(&t, r + 1, 0, &d1) : 0;
+                if (r + 1 >= dn) d1 = 0;
+                l0 = bt3_walk(&t, r, 1, &d0);
+                ins = r + 1;
+                w->work++;
+            }
+            const int look = r + 1 < ce - 1;   /* the next position decides in this chunk */
+            size_t len = 0, dist = 0;
+            if (ok3(l0, d0) && !(look && ok3(l1, d1) && l1 > l0)) { len = l0; dist = d0; }
+            if (len && r + len > ce) { pend = 1; break; }   /* does not fit: the chunk closes before it */
+            if (len) {
+                if (add_item(w, run, (uint32_t)dist, (uint32_t)len)) goto done;
+                run = 0;
+                r += len;
+            } else { run++; r++; }
+        }
+        if (add_item(w, run, 0, 0) || emit_chunk(w, PROPACK_SECOND, dec, cs)) goto done;
+    }
+    if (w->open) { w->o[w->slot] = (unsigned char)w->word; w->o[w->slot + 1] = (unsigned char)(w->word >> 8); }
+    if (w->open && w->used <= 8 && w->slot + 2 == w->on && !(lead & PROPACK_WHOLE)) w->on--;
+    if (w->oom) goto done;
+    if (w->on <= cap) memcpy(out, w->o, w->on);
+    res = w->on;
+done:
+    free(t.lt); free(t.rt); free(t.root);
+    return res;
+}

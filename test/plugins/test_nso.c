@@ -245,6 +245,15 @@ static void version2(void)
             if (e) P2->encoder_close(e);
             free(o);
             r.p[32 + 40 + 4] = kk;
+            /* an R131 segment with a payload (4 bytes more in the record): refused */
+            {
+                unsigned char *y = malloc(r.n + 4);
+                memcpy(y, r.p, r.n); memset(y + r.n, 0x5A, 4);
+                y[32 + 40 + 32] = 4;
+                vg_reader yr = ptest_reader(&rm, y, r.n + 4);
+                CHECK(P2->encoded_size(&cr, &yr, err, sizeof err) == UINT64_MAX && P2->record_kept(&yr) == UINT64_MAX);
+                free(y);
+            }
             free(c.p); free(r.p);
         }
         free_listing(&l);

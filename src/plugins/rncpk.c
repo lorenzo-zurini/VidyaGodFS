@@ -19,6 +19,16 @@
  * the last chunk is what is left), a varint length of the corrections then the corrections, then the stream's bytes
  * past its last word; else K_WORDS (3) as in RNC/1; or SR_KEEP. Version 1 stays as it was.
  *
+ * RECORD LAYOUT RNC/3 (arc-smallclosed2, 12-29; segrec.h; trailer magic "VGRNC003"; no head). NO FALLBACK (USER 12-28): a
+ * stream is made again by one of ProPack's packers from the decoded bytes and parameters only, or the file is REFUSED.
+ * Segments: SR_RAW as in RNC/1 (the 18-byte header, anything after the stream); K_PACK3 (5): the stream, arg the packer:
+ * 1 the first packer with no corrections and 2 the second packer with its chunk sizes and no corrections (version 2's
+ * exact paths, carried), 3 the second packer pinned (propack.h: no corrections, no chunk sizes; Dungeon Keeper's Steam
+ * depot). Its record: the lead byte (the 2 lead bits, plus 4 when the last word was written whole); for packer 2 a varint
+ * count of chunk sizes then each size as a varint (the last chunk is what is left); then the stream's bytes past its last
+ * word. record_kept: 0 (every byte a parameter or layout). A stream that does not decode is refused (the file stays
+ * whole, as it was shipped). Seeking: a stream is made whole from its start (no restart points; at most SR_MAX_SEG).
+ *
  * Bounds: a decoded and a packed size of at most SR_MAX_SEG bytes.
  */
 #include "propack.h"
@@ -29,7 +39,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-enum { K_WORDS = SR_CODED, K_PACK = SR_CODED + 1 };
+enum { K_WORDS = SR_CODED, K_PACK = SR_CODED + 1, K_PACK3 = SR_CODED + 2 };
 
 static uint32_t be32(const unsigned char *p) { return (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3]; }
 
@@ -262,6 +272,130 @@ const vg_plugin vg_plugin_rnc2 = {
     .record_kept = rnc2_record_kept
 };
 
+/* ---- version 3 (arc-smallclosed2): ProPack's packers with no corrections; no fallback ---- */
+
+static int g3_check(const sr_seg *s, char *err, size_t errlen)
+{
+    if (s->kind != K_PACK3 || s->arg < 1 || s->arg > 3 || s->r_n < 1 || s->r_n > s->n) { sr_seterr(err, errlen, "rnc: a segment of a kind version 3 does not write"); return VG_ERR; }
+    return VG_OK;
+}
+
+static int gen3(void *state, sr_src *src, uint64_t i, const sr_seg *s, const unsigned char *content, const unsigned char *rec,
+                unsigned char *out, char *err, size_t errlen)
+{
+    (void)src; (void)i;
+    size_t rn = (size_t)s->r_n, q = 1;
+    uint64_t nch = 0;
+    uint32_t *ch = NULL;
+    int rc = VG_ERR;
+    if (rn < 1 || rec[0] > 7) goto bad;
+    if (s->arg == 2) {
+        if (rd_v(rec, rn, &q, &nch) || nch > rn) goto bad;
+        ch = malloc((size_t)(nch ? nch : 1) * sizeof *ch);
+        if (!ch) { sr_seterr(err, errlen, "rnc: out of memory"); return VG_ERR; }
+        for (uint64_t k = 0; k < nch; ++k) {
+            uint64_t v;
+            if (rd_v(rec, rn, &q, &v) || v > 0xffffffffu) goto bad;
+            ch[k] = (uint32_t)v;
+        }
+    }
+    {
+        const size_t tn = rn - q;
+        if (tn > s->n) goto bad;
+        size_t m = s->arg == 3 ? propack_build3(state, rec[0], content, (size_t)s->c_n, out, (size_t)s->n)
+                               : propack_build(state, (int)s->arg, rec[0], ch, (size_t)nch, content, (size_t)s->c_n, NULL, 0, out, (size_t)s->n);
+        if (m != s->n - tn) goto bad;
+        memcpy(out + m, rec + q, tn);
+    }
+    rc = VG_OK;
+    goto done;
+bad:
+    sr_seterr(err, errlen, "rnc: the stream is not made again by ProPack's packer from its record");
+done:
+    free(ch);
+    return rc;
+}
+
+static const sr_plugin SP3 = { "rnc", { 'V', 'G', 'R', 'N', 'C', '0', '0', '3' }, 3, gen3, g2_new, g2_free, g3_check };
+
+/* the K_PACK3 record for packer `model` (malloc'd; *rn its size), or NULL when the stream does not read as that packer's
+ * shape (the first packer's 8,192-byte chunks; any shape for the others) */
+static unsigned char *pack3_record(propack *w, int model, const unsigned char *src, size_t pn, size_t used, const unsigned char *dec,
+                                   size_t dn, size_t *rn)
+{
+    unsigned lead;
+    uint32_t *ch = NULL;
+    size_t nch = 0, cn = 0;
+    unsigned char *corr = NULL;
+    if (propack_corrections(w, model == 3 ? PROPACK_SECOND : model, src, pn, dec, dn, &lead, &ch, &nch, &corr, &cn)) return NULL;
+    free(corr);   /* (the corrections are not used: the packer must make the stream with none) */
+    if (model != 2) nch = 0;
+    unsigned char *r = malloc(1 + 10 + nch * 5 + (pn - used));
+    if (r) {
+        size_t n = 0;
+        r[n++] = (unsigned char)lead;
+        if (model == 2) { wr_v(r, &n, nch); for (size_t k = 0; k < nch; ++k) wr_v(r, &n, ch[k]); }
+        memcpy(r + n, src + used, pn - used); n += pn - used;
+        *rn = n;
+    }
+    free(ch);
+    return r;
+}
+
+static int rnc3_decode(const vg_reader *c, vg_writer *content, vg_writer *record, char *err, size_t errlen)
+{
+    uint64_t dn, pn;
+    if (!head(c, &dn, &pn)) { sr_seterr(err, errlen, "rnc: not a ProPack method 1 file (its header and sizes)"); return VG_ERR; }
+    int rc = VG_ERR, how = 0;
+    unsigned char *src = malloc((size_t)pn), *dec = malloc(dn ? (size_t)dn : 1), *words = malloc((size_t)pn);
+    propack *w = propack_new();
+    sr_build *b = sr_build_new(&SP3, content, record, NULL, 0, err, errlen);
+    if (!b) goto done;
+    if (!src || !dec || !words || !w) { sr_seterr(err, errlen, "rnc: out of memory"); goto done; }
+    if (sr_rd(c, 18, src, (size_t)pn) != VG_OK) { sr_seterr(err, errlen, "rnc: the file does not read"); goto done; }
+    size_t wn = 0, used = 0;
+    if (rnc1_split(src, (size_t)pn, dec, (size_t)dn, words, &wn, &used)) { sr_seterr(err, errlen, "rnc: the stream does not decode to its %llu bytes", (unsigned long long)dn); goto done; }
+    if (sr_raw(b, c, 0, 18, err, errlen) != VG_OK) goto done;
+    /* the pinned second packer first (the most files), then version 2's exact paths */
+    static const int order[3] = { 3, 1, 2 };
+    for (int k = 0; k < 3 && !how; ++k) {
+        size_t prn = 0;
+        unsigned char *pr = pack3_record(w, order[k], src, (size_t)pn, used, dec, (size_t)dn, &prn);
+        if (!pr) continue;
+        int r = sr_check(b, sr_build_count(b), K_PACK3, (uint32_t)order[k], src, pn, dec, dn, pr, prn, err, errlen);
+        if (r > 0 && sr_put(b, K_PACK3, (uint32_t)order[k], pn, dec, dn, pr, prn, err, errlen) != VG_OK) r = -1;
+        free(pr);
+        if (r < 0) goto done;
+        if (r) how = order[k];
+    }
+    if (!how) { sr_seterr(err, errlen, "rnc: no ProPack packer here makes this stream with no corrections (a plugin gap)"); goto done; }
+    if (sr_raw(b, c, 18 + pn, c->size - 18 - pn, err, errlen) != VG_OK) goto done;
+    rc = sr_finish(b, c->size, err, errlen);
+    if (rc == VG_OK) sr_seterr(err, errlen, "rnc: made again by ProPack's %s", how == 3 ? "second packer (pinned)" : how == 1 ? "first packer" : "second packer with its chunk sizes");
+done:
+    sr_build_free(b);
+    propack_free(w);
+    free(src); free(dec); free(words);
+    return rc;
+}
+
+static uint64_t rnc3_encoded_size(const vg_reader *content, const vg_reader *record, char *err, size_t errlen) { return sr_encoded_size(&SP3, content, record, err, errlen); }
+static void *rnc3_encoder_open(const vg_reader *content, const vg_reader *record, char *err, size_t errlen)
+{
+    sr_enc *e = sr_enc_open(&SP3, content, record, err, errlen);
+    if (e && sr_enc_kept(e)) { sr_enc_close(e); sr_seterr(err, errlen, "rnc: a version 3 record keeps no stream"); return NULL; }
+    return e;
+}
+static uint64_t rnc3_record_kept(const vg_reader *record);
+
+const vg_plugin vg_plugin_rnc3 = {
+    VG_PLUGIN_ABI, "RNC", 3,
+    "Rob Northen ProPack method 1 (\"RNC\\1\": Dungeon Keeper .dat .raw): the stream made again by ProPack's packers from the decoded file alone (the second packer pinned); any other refused; record RNC/3",
+    rnc_recognise, rnc_list, rnc3_decode, rnc3_encoded_size, rnc3_encoder_open, rnc_encode, rnc_encoder_close,
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = rnc3_record_kept
+};
+
 /* ---- record_kept (vgplugin.h): K_WORDS keeps the packer's words (its decisions); a K_PACK record (layout 2) keeps its
  * corrections, its lead byte, chunk sizes and the bytes past the last word being parameters; SR_KEEP keeps its
  * bytes ---- */
@@ -283,3 +417,6 @@ static uint64_t rnc_kept_seg(const sr_seg *s, const vg_reader *record, const uns
 }
 static uint64_t rnc_record_kept(const vg_reader *record) { return sr_record_kept(&SP, record, 0, NULL); }
 static uint64_t rnc2_record_kept(const vg_reader *record) { return sr_record_kept(&SP2, record, 0, rnc_kept_seg); }
+
+/* RNC/3: K_PACK3 (coded kind 2) is exact; a record with any other kept segment is not version 3's (its encoder refuses it) */
+static uint64_t rnc3_record_kept(const vg_reader *record) { return sr_record_kept(&SP3, record, 1u << 2, NULL); }
