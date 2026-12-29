@@ -16,6 +16,26 @@
 
 #define MK8_KA_LEN 19446u
 #define MK8_KA_HASH 0x76799e47a07cf0aaull
+/* a second known answer whose input exercises every slide rule: the frame keeps exactly 4,096 bytes behind, the held
+ * item goes out as a literal at the slide, and a head exactly 4,096 back is taken (a unique 24-byte run at 1,000 and
+ * 5,096); each rule changed alone changes these bytes (checked on the encoder's variants when it was written) */
+#define MK8_KA2_LEN 8793u
+#define MK8_KA2_HASH 0xb7eee9f3608d0d77ull
+static void ka2_input(unsigned char *d, size_t n)
+{
+    uint64_t s = 2 | 1;
+    unsigned char fr[32] = { 0 };
+    const unsigned frame = 8;
+    for (size_t i = 0; i < n; i += frame) {
+        s ^= s << 13; s ^= s >> 7; s ^= s << 17;
+        if (s % 7 == 0) fr[s % frame] = (unsigned char)(s >> 20);
+        if (s % 97 == 0) for (unsigned k = 0; k < frame; k++) fr[k] = (unsigned char)(s >> (k * 5));
+        for (unsigned k = 0; k < frame && i + k < n; k++) d[i + k] = fr[k];
+    }
+    uint64_t l = 2 * 31 + 7;
+    for (size_t k = 0; k < n; k++) { l = l * 6364136223846793005ull + 1442695040888963407ull; if ((l >> 56) < 12) d[k] ^= (unsigned char)(l >> 40); }
+    for (int k = 0; k < 24; k++) { d[1000 + k] = (unsigned char)(0xE5 + k * 7); d[5096 + k] = (unsigned char)(0xE5 + k * 7); }
+}
 
 static void w32(unsigned char *p, uint32_t v) { p[0] = (unsigned char)v; p[1] = (unsigned char)(v >> 8); p[2] = (unsigned char)(v >> 16); p[3] = (unsigned char)(v >> 24); }
 
@@ -286,6 +306,15 @@ int main(int argc, char **argv)
             fprintf(stderr, "  yaz0mk8 known answer: %zu bytes, hash %016llx\n", b.n, (unsigned long long)h);
             CHECK(b.n == MK8_KA_LEN && h == MK8_KA_HASH);
             ptest_buf c = nx(rp, 32768);
+            {
+                unsigned char *k2 = malloc(32768);
+                ka2_input(k2, 32768);
+                ptest_buf b2 = mk8(k2, 32768);
+                uint64_t h2 = 1469598103934665603ull;
+                for (size_t k = 0; k < b2.n; ++k) { h2 ^= b2.p[k]; h2 *= 1099511628211ull; }
+                CHECK(b2.n == MK8_KA2_LEN && h2 == MK8_KA2_HASH);
+                free(b2.p); free(k2);
+            }
             CHECK(c.n != b.n || memcmp(c.p, b.p, b.n) != 0);   /* not the Switch encoder's stream */
             free(b.p); free(c.p); free(rp);
         }
