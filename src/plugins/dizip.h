@@ -73,7 +73,8 @@ typedef struct dizip_params {
     uint32_t lazy;         /* 1: the lazy deflate() whatever the level (levels 1..3 otherwise use deflate_fast) */
     uint32_t ms_past;      /* (MSZIP, arc-deflatezoo 29 December) what a match at a block's end compares past the block:
                               0: the window's own stale bytes, as before; v + 1: the byte v; DIZIP_PAST_BUFFER: the
-                              bytes of the block before at the same offsets (a reused 32 KiB input buffer) */
+                              bytes of the block before at the same offsets (a reused 32 KiB input buffer);
+                              (arc-misc5, CAB 13) DIZIP_PAST_HEAP: the bytes 03 10 again and again (below) */
     uint32_t ms_search3;   /* (MSZIP) 1: a match is searched with exactly 3 bytes left in the block (DirectX 7's cabinets);
                               0: only with 4 or more, as cabarc 1997 and the later cabinets */
     /* (arc-oldzip, 29 December) the lazy match configuration, when it is not the level's own row of Info-ZIP's
@@ -85,6 +86,16 @@ typedef struct dizip_params {
     uint32_t cfg_good, cfg_lazy, cfg_nice, cfg_chain;
 } dizip_params;
 #define DIZIP_PAST_BUFFER 257u
+/* (arc-misc5, 29 December) DirectX 8.1's MSZIP (RollerCoaster Tycoon 2's dxnt.cab, October 2001): past a block's end its
+ * compressor compares the bytes 03 10 (block 541 of that folder needs exactly these two: 0x03 alone, as 2004's reading
+ * gives it, takes a nearer match of the same length). Read as a 16-bit little-endian value that is 0x1003, the size field
+ * of a Windows heap entry (in 8-byte units: 32,792 bytes, a 32 KiB buffer and its header) that would follow the
+ * compressor's 32 KiB input buffer in memory: the bytes past the buffer are the next heap block's header. Only the first
+ * two bytes are pinned by any block measured (every later byte, tried as 0x03, 0x00 and 03 10 again, makes every block
+ * of RollerCoaster Tycoon 2's, Splinter Cell's and F.E.A.R.'s dxnt.cab and RollerCoaster Tycoon 2's DirectX.cab alike);
+ * this reading repeats 03 10 (a heap of such blocks: the next header's previous-size field is 0x1003 too). It makes
+ * every block that the 0x03 reading makes on those cabinets, and block 541 besides. */
+#define DIZIP_PAST_HEAP 258u
 
 /* 1 when this build makes streams with these parameters */
 int dizip_makes(const dizip_params *p);

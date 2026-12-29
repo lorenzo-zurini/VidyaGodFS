@@ -696,6 +696,9 @@ extern const vg_plugin vg_plugin_innosetup2;
 extern const vg_plugin vg_plugin_hpi2;
 extern const vg_plugin vg_plugin_eaabk4;
 /* (end arc-misc4) */
+/* arc-misc5 */
+extern const vg_plugin vg_plugin_cab13;
+/* (end arc-misc5) */
 /* (end archives-1221) */
 const vg_plugin *const vg_plugins[] = {
     &vg_plugin_acbao,
@@ -761,6 +764,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_cab10,
     &vg_plugin_cab11,
     &vg_plugin_cab12,
+    &vg_plugin_cab13,   /* arc-misc5 */
     &vg_plugin_casc,
     &vg_plugin_casc2,
     &vg_plugin_ccd,
