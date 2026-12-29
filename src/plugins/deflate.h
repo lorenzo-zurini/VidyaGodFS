@@ -160,6 +160,10 @@ int vgd_cursor_read(vgd_cursor *c, uint64_t off, void *buf, size_t n, char *err,
  *   8  VGU_MSZIP   an MSZIP block Microsoft's compressor made (dizip.h, ms), made again exactly from the block before it
  *                  (its 32768 bytes of history, or none for a folder's first block): varints DIZIP_VERSION, the content
  *                  size, the stream's size; the tail. Only vgu_decode_exact_with writes kinds 7 and 8.
+ *   9  VGU_MINIZ   (arc-zipmakers, 12-29) a stream miniz's tdefl made, made again EXACTLY from its content (dmz.h): the body
+ *                  is varints, DMZ_VERSION, the flags (dmz.h: probes, greedy, filter, RLE, static, raw, DMZ_FAST), the
+ *                  stream's content size and its own size; then the tail. Parameters only. Only vgu_decode_exact_with
+ *                  (VGU_X_MZ) writes it.
  *
  * So token units and family units sit side by side in one record, and a later kind can join them. Decode tries the
  * family first when it is given a search (zfamily.h), and falls back to tokens when no setting gives the stream bit for
@@ -167,7 +171,7 @@ int vgd_cursor_read(vgd_cursor *c, uint64_t off, void *buf, size_t n, char *err,
  * code smaller than tokens). Builds before kind 3 (or 4) refuse a record that has one (vgu_check). The container keeps, per
  * unit, where its record bytes are, its range's size and its stream's size (the tail is the difference), and a token
  * unit's checkpoints. */
-enum { VGU_TOKENS = 1, VGU_FAMILY = 2, VGU_MODEL = 3, VGU_7Z = 4, VGU_7ZX = 5, VGU_GOFL = 6, VGU_IZIP = 7, VGU_MSZIP = 8 };
+enum { VGU_TOKENS = 1, VGU_FAMILY = 2, VGU_MODEL = 3, VGU_7Z = 4, VGU_7ZX = 5, VGU_GOFL = 6, VGU_IZIP = 7, VGU_MSZIP = 8, VGU_MINIZ = 9 };
 
 typedef struct vgz_search vgz_search;   /* zfamily.h */
 
@@ -248,6 +252,16 @@ int vgu_decode_exact_7z(const vgu_decode_args *a, vgu_decode_result *res, char *
                            deflate at level 3's configuration (4, 6, 32, 32: Wise 8 and later) and at Wise 7's (32, 128, 258,
                            4096), DEFL_UNDETERM, the window a->izwindow (carried mode 1) and then a->izwindow2 (mode 2), for a
                            stream without history: a kind 7 unit of body version 2; tried after Info-ZIP's other settings */
+#define VGU_X_MZ 256u   /* (arc-zipmakers, ZIP 11) miniz's tdefl (dmz.h), for a stream without history: levels 9, 6, 10, 8, 7, 5,
+                           4, 3, 2, 1 (both ways: without and with DMZ_FAST) and 0, the default strategy, each until its first
+                           byte that is not the stream's: a kind 9 unit; tried after Go's and before Info-ZIP's */
+#define VGU_X_IZ13C 1024u /* (arc-zipmakers, ZIP 11) Info-ZIP's deflate at level 6 with hash bits 15, an 8 KiB literal buffer
+                           (lit bits 13: blocks of at most 8191 symbols), DEFL_UNDETERM and the window a->izwindow (carried
+                           from the streams before, as WinZip's): Starsiege: Tribes' zips of 2008 ("made by 2.0 on FAT", flags
+                           0, Windows attributes 0x20 and 0x2020); a kind 7 unit of body version 2; tried after WinZip's */
+#define VGU_X_MZ_LAST 512u /* with VGU_X_MZ: miniz's tried after every other encoder instead (a container whose stream before
+                           was another encoder's: a refusal pays for miniz's twelve tries, a stream of the other encoder does
+                           not; the unit is the same whichever comes first, unless two encoders make the stream) */
 int vgu_decode_exact_with(const vgu_decode_args *a, unsigned encoders, vgu_decode_result *res, char *err, size_t errlen);
 
 /* Where a unit is, for an encoder. */
@@ -281,7 +295,7 @@ int vgu_cursor_read(vgu_cursor *c, uint64_t off, void *buf, size_t n, char *err,
 /* RECORD_KEPT (vgplugin.h's record_kept) of a unit: of the unit's n record bytes at rec_at, how many are kept. A
  * VGU_FAMILY unit is exact (a setting and checks: parameters only): 0, and so is a VGU_7ZX unit (7-Zip's Deflate made
  * again exactly: four parameters and two sizes), and so is a VGU_GOFL unit (Go's compress/flate: its level and two
- * sizes). A VGU_TOKENS, VGU_MODEL or VGU_7Z unit keeps the
+ * sizes), and so is a VGU_MINIZ unit (miniz's tdefl: its flags and two sizes). A VGU_TOKENS, VGU_MODEL or VGU_7Z unit keeps the
  * stream's tokens, a model's corrections or 7-Zip's emulation's corrections: all n bytes (its tail, the bytes after the
  * stream, rides with it: callers that know the tail's length subtract it themselves when they want to). UINT64_MAX:
  * n is 0, the byte does not read, or it is no unit kind. (reckept.c) */

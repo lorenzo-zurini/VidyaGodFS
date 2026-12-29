@@ -33,6 +33,7 @@
 #include "pluginsource.h"
 #include "dgofl.h"
 #include "dizip.h"
+#include "dmz.h"   // (arc-zipmakers: ZIP 11's host case makes miniz streams)
 #include "zold.h"
 #include "d7zx.h"
 #include "vgdeltaplugin.h"
@@ -3121,10 +3122,10 @@ TEST(record_kept_segrec_counts_keep_and_the_plugins_kinds) {
 }
 
 TEST(record_kept_deflate_units_by_their_kind) {
-    for (uint8_t K = 0; K < 10; ++K) {   // (arc-deflatezoo: kinds 6 Go, 7 Info-ZIP and 8 Microsoft's MSZIP are exact too; 9 is no kind)
+    for (uint8_t K = 0; K < 11; ++K) {   // (arc-deflatezoo: kinds 6 Go, 7 Info-ZIP and 8 Microsoft's MSZIP are exact too; arc-zipmakers: and 9, miniz's; 10 is no kind)
         std::vector<uint8_t> U = { 0, 0, K, 9, 9, 9, 9 };
         vg_reader R = rkReader(U);
-        const uint64_t Want = (K == VGU_FAMILY || K == VGU_7ZX || K == VGU_GOFL || K == VGU_IZIP || K == VGU_MSZIP) ? 0
+        const uint64_t Want = (K == VGU_FAMILY || K == VGU_7ZX || K == VGU_GOFL || K == VGU_IZIP || K == VGU_MSZIP || K == VGU_MINIZ) ? 0
                             : (K == VGU_TOKENS || K == VGU_MODEL || K == VGU_7Z) ? 5 : UINT64_MAX;
         CHECK(vgu_record_kept(&R, 2, 5) == Want);
         CHECK(vgu_record_kept(&R, 2, 0) == UINT64_MAX);                        // no unit
@@ -21240,4 +21241,58 @@ TEST(arc_arj_arj3_through_the_host) {
     NxCoded Y = NxRound("ARJ", 2, F);
     CHECK(Y.Ok && Y.R.size() > X.R.size());
     std::cerr << "  ARJ 3 record " << X.R.size() << " bytes, ARJ 2's " << Y.R.size() << "\n";
+}
+
+// arc-zipmakers: ZIP 11 through the host: an archive as Torch writes Ship of Harkinian's .o2r files (miniz 1.15's
+// mz_zip_writer_add_mem at level 9: "made by 0.0", version 2.0 for a deflated member and 0 for a stored one), two
+// members miniz's tdefl made at level 9 and a stored one; ZIP 11 makes it again from a record that keeps nothing (each
+// stream a unit of kind 9: the flags and two sizes), ZIP 10 refuses it.
+TEST(arc_zipmakers_zip11_miniz_o2r_through_the_host) {
+    std::mt19937 R(2011);
+    std::string T;
+    static const char *const W[] = { "actors/", "amp/", "anims/", "_dl ", "vertices ", "gfx ", "mario ", "\x01\x02", "geo ", "\n" };
+    while (T.size() < 200000) { if (R() % 9 == 0) for (int K = 0; K < 30; ++K) T += char(R()); else T += W[R() % 10]; }
+    struct Pl { const std::string *T; size_t At, End; static int Fn(void *C, uint8_t *B, size_t N) { Pl *P = (Pl *)C; if (N > P->End - P->At) return -1; std::memcpy(B, P->T->data() + P->At, N); P->At += N; return 0; } };
+    auto Enc = [&](size_t At, size_t N) {
+        Pl P{ &T, At, At + N };
+        std::vector<uint8_t> O;
+        dmz *E = dmz_new(dmz_level_flags(9, DMZ_DEFAULT), N, Pl::Fn, &P);
+        const uint8_t *Q; size_t K;
+        while (E && dmz_more(E, &Q, &K) == 1) O.insert(O.end(), Q, Q + K);
+        dmz_free(E);
+        return O;
+    };
+    auto L16 = [](std::vector<uint8_t> &V, unsigned Y) { V.push_back(uint8_t(Y)); V.push_back(uint8_t(Y >> 8)); };
+    auto L32 = [](std::vector<uint8_t> &V, uint32_t Y) { for (int I = 0; I < 4; ++I) V.push_back(uint8_t(Y >> (8 * I))); };
+    struct Ent { std::string Name; size_t At, N; bool Deflated; };
+    const std::vector<Ent> Es = { { "actors/amp/amp_body", 0, 150000, true }, { "actors/amp/amp_body_dl", 150000, 40000, true }, { "portVersion", 190000, 6, false } };
+    std::vector<uint8_t> Z, Cd;
+    for (const Ent &E : Es) {
+        const uint32_t At = uint32_t(Z.size()), Crc = uint32_t(crc32(0, (const Bytef *)T.data() + E.At, uInt(E.N)));
+        const std::vector<uint8_t> D = E.Deflated ? Enc(E.At, E.N) : std::vector<uint8_t>(T.begin() + long(E.At), T.begin() + long(E.At + E.N));
+        const unsigned Need = E.Deflated ? 20 : 0, M = E.Deflated ? 8 : 0;
+        L32(Z, 0x04034b50); L16(Z, Need); L16(Z, 0); L16(Z, M); L16(Z, 0x993b); L16(Z, 0x5d54); L32(Z, Crc);
+        L32(Z, uint32_t(D.size())); L32(Z, uint32_t(E.N)); L16(Z, unsigned(E.Name.size())); L16(Z, 0);
+        Z.insert(Z.end(), E.Name.begin(), E.Name.end()); Z.insert(Z.end(), D.begin(), D.end());
+        L32(Cd, 0x02014b50); L16(Cd, 0); L16(Cd, Need); L16(Cd, 0); L16(Cd, M); L16(Cd, 0x993b); L16(Cd, 0x5d54);
+        L32(Cd, Crc); L32(Cd, uint32_t(D.size())); L32(Cd, uint32_t(E.N)); L16(Cd, unsigned(E.Name.size()));
+        L16(Cd, 0); L16(Cd, 0); L16(Cd, 0); L16(Cd, 0); L32(Cd, 0); L32(Cd, At);
+        Cd.insert(Cd.end(), E.Name.begin(), E.Name.end());
+    }
+    const uint32_t CdAt = uint32_t(Z.size());
+    Z.insert(Z.end(), Cd.begin(), Cd.end());
+    L32(Z, 0x06054b50); L16(Z, 0); L16(Z, 0); L16(Z, 3); L16(Z, 3); L32(Z, uint32_t(Cd.size())); L32(Z, CdAt); L16(Z, 0);
+    NxCoded Y = NxRound("ZIP", 11, Z);
+    CHECK(Y.Ok && Y.R.size() < 400 && Y.R.size() >= 40 && std::memcmp(Y.R.data() + Y.R.size() - 40, "VGZIPR11", 8) == 0);
+    const plugins::Member *Mb = NxFind(Y.Ms, "actors/amp/amp_body_dl");
+    CHECK(Mb && Mb->where == VG_IN_CONTENT && Mb->size == 40000 && std::memcmp(Y.C.data() + Mb->extents[0].at, T.data() + 150000, 40000) == 0);
+    const vg_plugin *Z11 = plugins::Find("ZIP", 11), *Z10 = plugins::Find("ZIP", 10);
+    CHECK(Z11 && Z11->record_kept);
+    if (Z11 && Z11->record_kept) { vg_reader Rr = PcReader(Y.R); CHECK(Z11->record_kept(&Rr) == 0); }
+    {
+        vg_reader Rd = PcReader(Z);
+        PcW Cw, Rw; vg_writer CW{ &Cw, PcW::Put }, RW{ &Rw, PcW::Put };
+        char E[256] = "";
+        CHECK(Z10 && Z10->decode(&Rd, &CW, &RW, E, sizeof E) == VG_ERR && std::strstr(E, "no setting of the zlib family"));
+    }
 }
