@@ -1818,6 +1818,66 @@ static unsigned char *v10_text(size_t n, uint32_t seed)   /* the oracle script's
     return o;
 }
 
+/* the oracle script's edge cases: a target behind 66 or 67 decoys that share 5 bytes with it (the chain's limit), a lazy
+   choice at its boundary (4 bytes 21 back, 5 bytes 41 or 42 back one byte on), a PPM long match of 127 or 128 bytes */
+static unsigned char v10_b(uint32_t *x) { return (unsigned char)(v10_xs(x) >> 24); }
+static unsigned char *v10_chain(int ndec, uint32_t seed, size_t *len)
+{
+    uint32_t x = seed;
+    unsigned char T[40], *d = malloc(100 + 40 + (size_t)ndec * 90 + 16 + 40 + 50);
+    size_t n = 0;
+    for (int i = 0; i < 40; ++i) T[i] = v10_b(&x);
+    if (T[0] == 0xAA) T[0] = 0xAB;
+    for (int i = 0; i < 100; ++i) d[n++] = v10_b(&x);
+    memcpy(d + n, T, 40); n += 40;
+    for (int k = 0; k < ndec; ++k) {
+        size_t gl = 40 + v10_b(&x) % 40;
+        for (size_t i = 0; i < gl; ++i) d[n++] = v10_b(&x);
+        if (d[n - 1] == 0xAA) d[n - 1] = 0xAB;
+        memcpy(d + n, T, 5); n += 5;
+        unsigned char c = v10_b(&x);
+        if (c == T[5]) c = (unsigned char)(c + 1);
+        d[n++] = c;
+    }
+    for (int i = 0; i < 16; ++i) d[n++] = v10_b(&x);
+    d[n - 1] = 0xAA;
+    memcpy(d + n, T, 40); n += 40;
+    for (int i = 0; i < 50; ++i) d[n++] = v10_b(&x);
+    *len = n;
+    return d;
+}
+static unsigned char *v10_lazy(size_t Da, size_t Db, uint32_t seed, size_t *len)
+{
+    uint32_t x = seed;
+    size_t n = Db + 300, P = n - 100;
+    unsigned char *d = malloc(n), T[40];
+    for (size_t i = 0; i < n; ++i) d[i] = v10_b(&x);
+    for (int i = 0; i < 40; ++i) T[i] = v10_b(&x);
+    size_t q = P - Da;
+    memcpy(d + q, T, 4);
+    while (d[q + 4] == T[4]) d[q + 4]++;
+    q = P + 1 - Db;
+    memcpy(d + q, T + 1, 5);
+    while (d[q + 5] == T[6]) d[q + 5]++;
+    while (d[q - 1] == T[0]) d[q - 1]++;
+    d[P - 1] = 0x5A;
+    memcpy(d + P, T, 40);
+    *len = n;
+    return d;
+}
+static unsigned char *v10_e4(size_t L, uint32_t seed, size_t *len)
+{
+    unsigned char *t = v10_text(1990, seed), *u = v10_text(500, seed + 1), *d = malloc(2048 + L + 1 + 500);
+    memcpy(d, t, 1990);
+    memset(d + 1990, ' ', 2048 - 1990);
+    memcpy(d + 2048, d + 1000, L);
+    d[2048 + L] = '#';
+    memcpy(d + 2048 + L + 1, u, 500);
+    free(t); free(u);
+    *len = 2048 + L + 1 + 500;
+    return d;
+}
+
 typedef struct v10out { ptest_buf f[4]; } v10out;
 static int v10_put(void *ctx, size_t file, const uint8_t *p, size_t n) { if (file >= 4) return -1; b_put(&((v10out *)ctx)->f[file], p, n); return 0; }
 
@@ -1833,6 +1893,12 @@ static const struct v10ka {
       { { 'r', 5000, 4, M3_LZ, 5050, 0x3ff3f6e4u }, { 't', 4000, 5, M3_PPM, 852, 0x43b78a8au }, { 't', 3000, 6, M3_PPM, 585, 0x02ddd797u } } },
     { "solid: random 10,000 twice, -m5 -md1024 (one block over both)", 5, 1024, 2,
       { { 'r', 10000, 7, M3_LZ, 10045, 0xcad5a13fu }, { 'r', 10000, 8, M3_LZ, 10060, 0xd745d5a2u } } },
+    { "a target behind 66 decoys of 5 shared bytes, -m3 (found)", 3, 4096, 1, { { 'c', 66, 21, M3_LZ, 4307, 0xce187da5u } } },
+    { "a target behind 67 decoys, -m3 (past the chain's limit)", 3, 4096, 1, { { 'c', 67, 21, M3_LZ, 4352, 0xfaa68d33u } } },
+    { "4 bytes 21 back, then 5 bytes 41 back, -m3 (lazy)", 3, 4096, 1, { { 'l', 41, 22, M3_LZ, 407, 0xe296dae3u } } },
+    { "4 bytes 21 back, then 5 bytes 42 back, -m3 (not lazy)", 3, 4096, 1, { { 'l', 42, 22, M3_LZ, 412, 0x9d81f633u } } },
+    { "text with a 127-byte repeat on the grid, -m5 (PPM bytes)", 5, 4096, 1, { { 'e', 127, 23, M3_PPM, 614, 0x0b3c8ef7u } } },
+    { "text with a 128-byte repeat on the grid, -m5 (PPM match code)", 5, 4096, 1, { { 'e', 128, 23, M3_PPM, 613, 0xf689065au } } },
 };
 
 static void v10_make(const struct v10ka *K, unsigned char **data, v10out *o)
@@ -1840,8 +1906,13 @@ static void v10_make(const struct v10ka *K, unsigned char **data, v10out *o)
     const uint8_t *d[3]; size_t n[3]; int mode[3];
     memset(o, 0, sizeof *o);
     for (int i = 0; i < K->nf; ++i) {
-        data[i] = K->f[i].kind == 'r' ? v10_rand(K->f[i].n, K->f[i].seed) : v10_text(K->f[i].n, K->f[i].seed);
-        d[i] = data[i]; n[i] = K->f[i].n; mode[i] = K->f[i].mode;
+        n[i] = K->f[i].n;
+        if (K->f[i].kind == 'r') data[i] = v10_rand(K->f[i].n, K->f[i].seed);
+        else if (K->f[i].kind == 't') data[i] = v10_text(K->f[i].n, K->f[i].seed);
+        else if (K->f[i].kind == 'c') data[i] = v10_chain((int)K->f[i].n, K->f[i].seed, &n[i]);
+        else if (K->f[i].kind == 'l') data[i] = v10_lazy(21, K->f[i].n, K->f[i].seed, &n[i]);
+        else data[i] = v10_e4(K->f[i].n, K->f[i].seed, &n[i]);
+        d[i] = data[i]; mode[i] = K->f[i].mode;
     }
     CHECK(m3e_group(K->method, K->dictk << 10, (size_t)K->nf, d, n, mode, v10_put, o) == 0);
 }
