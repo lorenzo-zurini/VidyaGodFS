@@ -812,8 +812,9 @@ static uint64_t hpi_record_kept(const vg_reader *record) { return sr_record_kept
  *   - Every exact path of version 1 is kept (stored and keyed files, LZ77 chunks made again by lzsst_nel_ta with the bytes
  *     after their end marker, zlib chunks by a setting of the zlib family) and it adds Info-ZIP's deflate (deflate.h's
  *     VGU_X_IZIP, unit kind 7) and the setting Total Annihilation: Kingdoms' Iron Plague packer used (VGU_X_IZ6H: Info-ZIP's
- *     level 6, hash bits 15, a 16 KiB literal buffer). Found from the streams: every chunk of IPData.hpi, IPEnglish.hpi
- *     and IPMissions.hpi that no zlib setting makes (49 of 1,516) is made by one of them, most by VGU_X_IZ6H.
+ *     level 6, hash bits 15, a 16 KiB literal buffer). Found from the streams: of the 1,516 chunks of IPData.hpi,
+ *     IPEnglish.hpi and IPMissions.hpi, the 83 no zlib setting makes are Info-ZIP's: 34 at settings VGU_X_IZIP tries, 49
+ *     only at VGU_X_IZ6H's.
  *   - NO FALLBACK: a chunk no exact encoder makes refuses the archive ("a plugin gap"): no model, no tokens, no SR_KEEP.
  *     record_kept is 0 for every record it writes, and its encoder refuses a record that keeps anything.
  *   - DAMAGED AS SHIPPED (hdamage above): a chunk whose checksum or decoded size is not its header's is kept as it is, its
