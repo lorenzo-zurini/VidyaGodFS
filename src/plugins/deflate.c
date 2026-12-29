@@ -1400,7 +1400,10 @@ static int iz_candidates(const vgu_decode_args *a, int ms, size_t from, size_t t
                                                      VGU_X_IZ13C: level 6 with an 8 KiB literal buffer, carried (6)) */
     const int carried = ms == 5 ? 2 : 1;
     const unsigned char *wzwin = ms == 5 ? a->izwindow2 : a->izwindow;
-    if (ms == 6) {
+    if (ms == 7) {
+        ms = 0;
+        cand[nc] = (dizip_params){ 6, 15, 14, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 }; warm[nc++] = 0;   /* (arc-misc4: Kingdoms' Iron Plague HPIs) */
+    } else if (ms == 6) {
         ms = 0;
         cand[nc] = (dizip_params){ 6, 15, 13, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0 }; warm[nc++] = 0;   /* (Starsiege: Tribes' 2008 zips) */
     } else if (ms == 4 || ms == 5) {
@@ -1555,7 +1558,7 @@ int vgu_decode_exact_with(const vgu_decode_args *a, unsigned encoders, vgu_decod
     free(f.crc);
     if (r < 0) return VG_ERR;
     const int only7z = encoders == VGU_X_7Z;
-    if (!(encoders & (VGU_X_7Z | VGU_X_GO | VGU_X_IZIP | VGU_X_MS | VGU_X_WZ | VGU_X_WISEC | VGU_X_MZ | VGU_X_IZ13C))) {
+    if (!(encoders & (VGU_X_7Z | VGU_X_GO | VGU_X_IZIP | VGU_X_MS | VGU_X_WZ | VGU_X_WISEC | VGU_X_MZ | VGU_X_IZ13C | VGU_X_IZ6H))) {
         seterr(err, errlen, "deflate: no setting of the zlib family makes this stream again, and no other exact encoder is known for it");
         return VG_ERR;
     }
@@ -1596,6 +1599,12 @@ int vgu_decode_exact_with(const vgu_decode_args *a, unsigned encoders, vgu_decod
         int m = mz_candidates(a, used, produced, res, err, errlen);
         if (m) return m > 0 ? VG_OK : VG_ERR;
     }
+    /* (arc-misc4, HPI 2) Info-ZIP's level 6 with hash bits 15 and a 16 KiB literal buffer (Kingdoms' Iron Plague), first of
+     * Info-ZIP's: the one setting its archives' streams have */
+    if (encoders & VGU_X_IZ6H) {
+        int x = iz_candidates(a, 7, 0, (size_t)-1, used, produced, res, err, errlen);
+        if (x) return x > 0 ? VG_OK : VG_ERR;
+    }
     /* (Info-ZIP's most common setting, Paradox's, before 7-Zip's six: a try that is not the stream's costs one block) */
     if (encoders & VGU_X_IZIP) {
         int x = iz_candidates(a, 0, 0, 1, used, produced, res, err, errlen);
@@ -1635,7 +1644,7 @@ int vgu_decode_exact_with(const vgu_decode_args *a, unsigned encoders, vgu_decod
         const char *tried[6] = { (encoders & VGU_X_7Z) ? "7-Zip's Deflate at -mx5, -mx7, -mx9 or -mx1 (today's or 9.20's)" : NULL,
                                  !(encoders & VGU_X_GO) ? NULL : go ? "Go's compress/flate at any level"
                                                                     : "Go's compress/flate (the stream does not end as Go's do)",
-                                 (encoders & VGU_X_IZIP) ? "Info-ZIP's deflate" : NULL,
+                                 (encoders & (VGU_X_IZIP | VGU_X_IZ6H)) ? "Info-ZIP's deflate" : NULL,
                                  (encoders & VGU_X_WZ) ? "WinZip's deflate" : NULL,
                                  (encoders & VGU_X_WISEC) ? "Wise's deflate with the window carried" : NULL,
                                  (encoders & VGU_X_MZ) ? "miniz's deflate at any level" : NULL };

@@ -693,6 +693,7 @@ extern const vg_plugin vg_plugin_ziploc2;
 /* (end arc-pkzip) */
 /* arc-misc4 */
 extern const vg_plugin vg_plugin_innosetup2;
+extern const vg_plugin vg_plugin_hpi2;
 /* (end arc-misc4) */
 /* (end archives-1221) */
 const vg_plugin *const vg_plugins[] = {
@@ -879,6 +880,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_halotea,
     &vg_plugin_hhar,
     &vg_plugin_hpi,
+    &vg_plugin_hpi2,   /* arc-misc4 */
     &vg_plugin_hwbnk,
     &vg_plugin_hwvce,
     &vg_plugin_hwwxd,
