@@ -2561,8 +2561,9 @@ static void case_v10(uint32_t vt)
  * at level 9) and as ZDoom's zipdir writes its "maximum" members. The archive below holds miniz streams at level 9, at the
  * default level 6, at level 1 by tdefl_compress_normal (miniz 3.x's x86 default) and by tdefl_compress_fast (miniz 1.x's,
  * DMZ_FAST), a stored member and a zlib member, after an Info-ZIP member (so the first miniz stream is found with
- * miniz's tried last, VGU_X_MZ_LAST, and the next ones early); ZIP 11 makes it again bit for bit with miniz units (kind
- * 9), an Info-ZIP unit and a family unit; ZIP 10 refuses it; ZIP 10 does not open a ZIP 11 record nor ZIP 11 a ZIP 10 one; a ZIP 11 record
+ * miniz's tried last, VGU_X_MZ_LAST, and the next ones early) and, first of all, a member made as Starsiege: Tribes'
+ * 2008 zips are (Info-ZIP's level 6 with hash bits 15 and an 8 KiB literal buffer, the window carried: VGU_X_IZ13C);
+ * ZIP 11 makes it again bit for bit with miniz units (kind 9), two Info-ZIP units and a family unit; ZIP 10 refuses it; ZIP 10 does not open a ZIP 11 record nor ZIP 11 a ZIP 10 one; a ZIP 11 record
  * relabelled ZIP 10 is refused for its kind 9 units; a unit's flags changed to another level's makes other bytes or is
  * refused. dmz's own streams are pinned to miniz's by test_dmz's known answers. */
 static ptest_buf deflated_mz(const unsigned char *d, size_t n, uint32_t flags)
@@ -2597,7 +2598,40 @@ static void case_v11(void)
     ptest_buf a = deflated_mz(t, 120000, F9), b = deflated_mz(t + 120000, 40000, F6), c = deflated_mz(t + 160000, 30000, F1),
               d = deflated_mz(t + 190000, 30000, F1 | DMZ_FAST), z = deflated(t + 220000, 20000);
     ptest_buf c2 = deflated_mz(t + 160000, 30000, F1 | DMZ_FAST), d2 = deflated_mz(t + 190000, 30000, F1);
-    ptest_buf iz = { 0 };
+    ptest_buf iz = { 0 }, tr = { 0 }, tx = { 0 };
+    /* (Tribes': Info-ZIP's level 6, hash bits 15, an 8 KiB literal buffer, DEFL_UNDETERM; the window carried: a first
+     * member P from zeros, then a member X whose last match the bytes P left in the window past X's end decide. The cut is
+     * searched as test_zip's WinZip case does: the first where a zero window makes X other bytes) */
+    const dizip_params p13 = { 6, 15, 13, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+    size_t pcut = 0, xl = 0;
+    for (size_t K = 0; K < 400 && !pcut; ++K) {
+        /* (X of 40 KB: WinZip's configurations make another parse, and it is shorter than the 64 KiB window, so its end still compares what P left) */
+        const size_t C0 = 100000 + K * 97, B0 = 40000 + (K * 37) % 900;
+        uint8_t *w = calloc(1, DIZIP_WINDOW);
+        ptest_buf P1 = { 0 }, X1 = { 0 }, X0 = { 0 };
+        for (int pass = 0; pass < 3; pass++) {
+            const unsigned char *src = pass == 0 ? t : t + C0 - 40;
+            size_t n = pass == 0 ? C0 : B0;
+            mpull m = { src, n, 0 };
+            dizip *e = dizip_new(&p13, n, pass == 2 ? NULL : w, mpull_fn, &m);
+            ptest_buf *o = pass == 0 ? &P1 : pass == 1 ? &X1 : &X0;
+            for (;;) { const uint8_t *q; size_t k; if (!e || dizip_more(e, &q, &k) <= 0) break; ptest_buf_write(o, q, k); }
+            if (e && pass == 0) memcpy(w, dizip_window(e), DIZIP_WINDOW);
+            dizip_free(e);
+        }
+        /* (and zlib's level 6 at memLevel 7 to 9 makes other bytes than X: the family must not take it) */
+        int zl_same = 0;
+        for (int mem = 7; mem <= 9 && !zl_same; mem++) {
+            unsigned char *zo = malloc(B0 + 4096);
+            size_t zn = zmake(t + C0 - 40, B0, 6, 15, mem, Z_DEFAULT_STRATEGY, Z_NO_FLUSH, 0, 0, NULL, 0, B0, zo, B0 + 4096);
+            zl_same = zn == X1.n && memcmp(zo, X1.p, zn) == 0;
+            free(zo);
+        }
+        if (!zl_same && (X1.n != X0.n || memcmp(X1.p, X0.p, X1.n) != 0)) { pcut = C0; xl = B0; tr = P1; tx = X1; free(X0.p); }
+        else { free(P1.p); free(X1.p); free(X0.p); }
+        free(w);
+    }
+    CHECK(pcut != 0);
     {   /* (Paradox's Info-ZIP setting, level 5 MEDIUM_MEM DEFL_UNDETERM: no miniz level makes it) */
         dizip_params pdx = { 5, 14, 14, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
         mpull m = { t + 260000, 30000, 0 };
@@ -2608,27 +2642,35 @@ static void case_v11(void)
     /* (the fast path and tdefl_compress_normal make other streams at level 1: each member needs its own) */
     CHECK(c2.n != c.n || memcmp(c2.p, c.p, c.n) != 0);
     CHECK(d2.n != d.n || memcmp(d2.p, d.p, d.n) != 0);
-    zspec e[7] = { { "aaa/infozip", 0, 8, 0, 0, 0, iz.p, iz.n, 30000, -1, 0, 0 },
+    zspec e[9] = { { "aaa/tribes1", 0, 8, 0, 0, 0x2020, tr.p, tr.n, pcut, -1, 0, 0 },
+                   { "aaa/tribes2", 0, 8, 0, 0, 0x2020, tx.p, tx.n, xl, -1, 0, 0 },
+                   { "aaa/infozip", 0, 8, 0, 0, 0, iz.p, iz.n, 30000, -1, 0, 0 },
                    { "actors/amp/amp_body", 0, 8, 0, 0, 0, a.p, a.n, 120000, -1, 0, 0 },
                    { "actors/amp/amp_body_dl", 0, 8, 0, 0, 0, b.p, b.n, 40000, -1, 0, 0 },
                    { "level1/normal", 0, 8, 0, 0, 0, c.p, c.n, 30000, -1, 0, 0 },
                    { "level1/fast", 0, 8, 0, 0, 0, d.p, d.n, 30000, -1, 0, 0 },
                    { "portVersion", 0, 0, 0, 0, 0, t + 250000, 6, 6, -1, 0, 0 },
                    { "zlib/member", 0, 8, 0, 0, 0, z.p, z.n, 20000, -1, 0, 0 } };
-    uint32_t crcs[7] = { crc_of(t + 260000, 30000), crc_of(t, 120000), crc_of(t + 120000, 40000), crc_of(t + 160000, 30000), crc_of(t + 190000, 30000),
+    uint32_t crcs[9] = { crc_of(t, pcut), crc_of(t + pcut - 40, xl), crc_of(t + 260000, 30000), crc_of(t, 120000), crc_of(t + 120000, 40000), crc_of(t + 160000, 30000), crc_of(t + 190000, 30000),
                          crc_of(t + 250000, 6), crc_of(t + 220000, 20000) };
     mk_crc = crcs;
-    ptest_buf zz = mkzip(e, 7, 0, 0), co, re;
+    ptest_buf zz = mkzip(e, 9, 0, 0), co, re;
     mk_crc = NULL;
     P = Z11; V = 11;
     if (round_trip("zip11 miniz members", zz.p, zz.n, &co, &re, 120)) {
         rinfo ri;
         int rok = read_rinfo(&re, &ri);
-        CHECK(rok && ri.ns == 6 && ri.mz == 4 && ri.family == 1 && ri.iz == 1 && ri.s[0].kind == 7);
+        CHECK(rok && ri.ns == 8 && ri.mz == 4 && ri.family + ri.iz == 4 && ri.s[1].kind == 7 && ri.s[2].kind == 7);
+        /* the Tribes member: a kind 7 unit of body version 2, level 6, hash bits 15, literal bits 13, carried */
+        if (rok) {
+            const unsigned char *u = re.p + ri.s[1].rec_at;
+            CHECK(u[1] == 2 && u[2] == 6 && u[3] == 15 && u[4] == 13 && u[5] == 1 && u[12] == 1);
+            if (!(u[1] == 2 && u[12] == 1)) { fprintf(stderr, "  tribes unit:"); for (int q = 0; q < 16; q++) fprintf(stderr, " %02x", u[q]); fprintf(stderr, "\n"); }
+        }
         /* each miniz unit names its own flags: 768 (level 9), 128 (6), level 1 normal and fast */
         static const uint32_t want[4] = { 768, 128, 1 | DMZ_GREEDY, 1 | DMZ_GREEDY | DMZ_FAST };
         for (int k = 0; rok && k < 4; k++) {
-            const unsigned char *u = re.p + ri.s[k + 1].rec_at;
+            const unsigned char *u = re.p + ri.s[k + 3].rec_at;
             size_t i = 2;
             uint64_t fl = 0;
             for (int s = 0; s < 35; s += 7) { fl |= (uint64_t)(u[i] & 127) << s; if (!(u[i++] & 128)) break; }
@@ -2660,7 +2702,7 @@ static void case_v11(void)
         if (rok) {
             ptest_buf b2 = { 0 };
             ptest_buf_write(&b2, re.p, re.n);
-            unsigned char *u = b2.p + ri.s[1].rec_at;
+            unsigned char *u = b2.p + ri.s[3].rec_at;
             CHECK(u[2] == 0x80 && u[3] == 0x06);
             u[3] = 0x04;
             cr = ptest_reader(&cm, co.p, co.n); rr = ptest_reader(&rm, b2.p, b2.n);
@@ -2706,7 +2748,7 @@ static void case_v11(void)
         }
         free(z10.p);
     }
-    free(zz.p); free(a.p); free(b.p); free(c.p); free(d.p); free(z.p); free(c2.p); free(d2.p); free(iz.p); free(t);
+    free(zz.p); free(a.p); free(b.p); free(c.p); free(d.p); free(z.p); free(c2.p); free(d2.p); free(iz.p); free(tr.p); free(tx.p); free(t);
     P = keep; V = keepv;
 }
 

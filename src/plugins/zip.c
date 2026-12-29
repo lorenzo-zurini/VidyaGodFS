@@ -1808,7 +1808,7 @@ static int zip_decode_v(const vg_reader *c, vg_writer *content_out, vg_writer *r
         int dr_ok = 1;
         /* (version 5: the zlib family or nothing) */
         /* (version 11) miniz's tried early while the streams before were miniz's or the family's, else last */
-        int dres = ver >= 11 ? vgu_decode_exact_with(&a, VGU_X_7Z | VGU_X_GO | VGU_X_IZIP | VGU_X_WZ | VGU_X_MZ | (mz_late ? VGU_X_MZ_LAST : 0), &res, why, sizeof why)
+        int dres = ver >= 11 ? vgu_decode_exact_with(&a, VGU_X_7Z | VGU_X_GO | VGU_X_IZIP | VGU_X_WZ | VGU_X_IZ13C | VGU_X_MZ | (mz_late ? VGU_X_MZ_LAST : 0), &res, why, sizeof why)
                  : ver >= 10 ? vgu_decode_exact_with(&a, VGU_X_7Z | VGU_X_GO | VGU_X_IZIP | VGU_X_WZ, &res, why, sizeof why)
                  : ver >= 8 ? vgu_decode_exact_with(&a, VGU_X_7Z | VGU_X_GO | VGU_X_IZIP, &res, why, sizeof why)
                  : ver >= 6 ? vgu_decode_exact_7z(&a, &res, why, sizeof why)

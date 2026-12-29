@@ -255,6 +255,10 @@ int vgu_decode_exact_7z(const vgu_decode_args *a, vgu_decode_result *res, char *
 #define VGU_X_MZ 256u   /* (arc-zipmakers, ZIP 11) miniz's tdefl (dmz.h), for a stream without history: levels 9, 6, 10, 8, 7, 5,
                            4, 3, 2, 1 (both ways: without and with DMZ_FAST) and 0, the default strategy, each until its first
                            byte that is not the stream's: a kind 9 unit; tried after Go's and before Info-ZIP's */
+#define VGU_X_IZ13C 1024u /* (arc-zipmakers, ZIP 11) Info-ZIP's deflate at level 6 with hash bits 15, an 8 KiB literal buffer
+                           (lit bits 13: blocks of at most 8191 symbols), DEFL_UNDETERM and the window a->izwindow (carried
+                           from the streams before, as WinZip's): Starsiege: Tribes' zips of 2008 ("made by 2.0 on FAT", flags
+                           0, Windows attributes 0x20 and 0x2020); a kind 7 unit of body version 2; tried after WinZip's */
 #define VGU_X_MZ_LAST 512u /* with VGU_X_MZ: miniz's tried after every other encoder instead (a container whose stream before
                            was another encoder's: a refusal pays for miniz's twelve tries, a stream of the other encoder does
                            not; the unit is the same whichever comes first, unless two encoders make the stream) */

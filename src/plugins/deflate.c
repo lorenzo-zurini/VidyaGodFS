@@ -1395,11 +1395,15 @@ static int iz_candidates(const vgu_decode_args *a, int ms, size_t from, size_t t
     unsigned warm[64];
     size_t nc = 0;
     const int ms2 = ms == 2;   /* (VGU_X_MS2: body version 2, the byte past a block's end and the warm-up) */
-    const int wz = ms == 3 || ms == 4 || ms == 5;   /* (arc-oldzip, VGU_X_WZ: WinZip's configurations, body version 2;
-                                                     VGU_X_WISEC: Wise's, carried in mode 1 (4) or 2 (5)) */
+    const int wz = ms == 3 || ms == 4 || ms == 5 || ms == 6;   /* (arc-oldzip, VGU_X_WZ: WinZip's configurations, body version 2;
+                                                     VGU_X_WISEC: Wise's, carried in mode 1 (4) or 2 (5); arc-zipmakers,
+                                                     VGU_X_IZ13C: level 6 with an 8 KiB literal buffer, carried (6)) */
     const int carried = ms == 5 ? 2 : 1;
     const unsigned char *wzwin = ms == 5 ? a->izwindow2 : a->izwindow;
-    if (ms == 4 || ms == 5) {
+    if (ms == 6) {
+        ms = 0;
+        cand[nc] = (dizip_params){ 6, 15, 13, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0 }; warm[nc++] = 0;   /* (Starsiege: Tribes' 2008 zips) */
+    } else if (ms == 4 || ms == 5) {
         ms = 0;
         cand[nc] = (dizip_params){ 3, 15, 15, 1, 0, 0, 1, 0, 0, 4, 6, 32, 32 }; warm[nc++] = 0;         /* Wise 8 and later */
         cand[nc] = (dizip_params){ 8, 15, 15, 1, 0, 0, 1, 0, 0, 32, 128, 258, 4096 }; warm[nc++] = 0;   /* Wise 7 */
@@ -1551,7 +1555,7 @@ int vgu_decode_exact_with(const vgu_decode_args *a, unsigned encoders, vgu_decod
     free(f.crc);
     if (r < 0) return VG_ERR;
     const int only7z = encoders == VGU_X_7Z;
-    if (!(encoders & (VGU_X_7Z | VGU_X_GO | VGU_X_IZIP | VGU_X_MS | VGU_X_WZ | VGU_X_WISEC | VGU_X_MZ))) {
+    if (!(encoders & (VGU_X_7Z | VGU_X_GO | VGU_X_IZIP | VGU_X_MS | VGU_X_WZ | VGU_X_WISEC | VGU_X_MZ | VGU_X_IZ13C))) {
         seterr(err, errlen, "deflate: no setting of the zlib family makes this stream again, and no other exact encoder is known for it");
         return VG_ERR;
     }
@@ -1608,6 +1612,11 @@ int vgu_decode_exact_with(const vgu_decode_args *a, unsigned encoders, vgu_decod
     }
     if (encoders & VGU_X_IZIP) {
         int x = iz_candidates(a, 0, 1, (size_t)-1, used, produced, res, err, errlen);
+        if (x) return x > 0 ? VG_OK : VG_ERR;
+    }
+    /* (arc-zipmakers, ZIP 11) Info-ZIP's level 6 with an 8 KiB literal buffer, the window carried */
+    if (encoders & VGU_X_IZ13C) {
+        int x = iz_candidates(a, 6, 0, (size_t)-1, used, produced, res, err, errlen);
         if (x) return x > 0 ? VG_OK : VG_ERR;
     }
     /* (arc-oldzip, WISE 4) Wise's configurations with the window carried, in mode 1 and then mode 2 */
