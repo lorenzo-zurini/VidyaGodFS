@@ -21,6 +21,8 @@
 #include "d7zx.h"
 #include "dgofl.h"
 #include "dizip.h"
+#include "dmz.h"
+#include "deflate.h"
 #include "zfamily.h"
 #include "zold.h"
 
@@ -1816,7 +1818,7 @@ static void case_damaged5(void)
             ptest_mem cm, rm;
             vg_reader cr = ptest_reader(&cm, co4.p, co4.n), rr = ptest_reader(&rm, re4.p, re4.n);
             void *en = Z5->encoder_open(&cr, &rr, err, sizeof err);
-            CHECK(en == NULL && strstr(err, zv5 == 5 ? "not a ZIP 5 record" : zv5 == 10 ? "not a ZIP 10 record" : zv5 == 9 ? "not a ZIP 9 record" : zv5 == 8 ? "not a ZIP 8 record" : "not a ZIP 6 record") && Z5->encoded_size(&cr, &rr, err, sizeof err) == UINT64_MAX);
+            CHECK(en == NULL && strstr(err, zv5 == 5 ? "not a ZIP 5 record" : zv5 == 11 ? "not a ZIP 11 record" : zv5 == 10 ? "not a ZIP 10 record" : zv5 == 9 ? "not a ZIP 9 record" : zv5 == 8 ? "not a ZIP 8 record" : "not a ZIP 6 record") && Z5->encoded_size(&cr, &rr, err, sizeof err) == UINT64_MAX);
             if (en) Z5->encoder_close(en);
             cr = ptest_reader(&cm, co.p, co.n); rr = ptest_reader(&rm, re.p, re.n);
             en = Z4->encoder_open(&cr, &rr, err, sizeof err);
@@ -2204,7 +2206,7 @@ static void case_v8(uint32_t ver)
     ptest_buf zz = mkzip(e, 6, 0, 0), co, re;
     mk_crc = NULL;
     P = Z8; V = ver;
-    if (round_trip(ver == 10 ? "zip10 crafted (ZIP 8's)" : ver == 9 ? "zip9 crafted (ZIP 8's)" : "zip8 crafted", zz.p, zz.n, &co, &re, 120)) {
+    if (round_trip(ver == 11 ? "zip11 crafted (ZIP 8's)" : ver == 10 ? "zip10 crafted (ZIP 8's)" : ver == 9 ? "zip9 crafted (ZIP 8's)" : "zip8 crafted", zz.p, zz.n, &co, &re, 120)) {
         rinfo ri;
         CHECK(read_rinfo(&re, &ri) && ri.ns == 5 && ri.go == 1 && ri.iz >= 1 && ri.x7 + ri.iz + ri.family + ri.go == 5 && ri.x7 >= 1);
         CHECK(re.n < 400);
@@ -2232,7 +2234,7 @@ static void case_v8(uint32_t ver)
         ptest_mem cm, rm;
         vg_reader cr = ptest_reader(&cm, co.p, co.n), rr = ptest_reader(&rm, re.p, re.n);
         void *en = Z7->encoder_open(&cr, &rr, err, sizeof err);
-        CHECK(en == NULL && strstr(err, ver == 10 ? "not a ZIP 9 record" : ver == 9 ? "not a ZIP 8 record" : "not a ZIP 6 record"));
+        CHECK(en == NULL && strstr(err, ver == 11 ? "not a ZIP 10 record" : ver == 10 ? "not a ZIP 9 record" : ver == 9 ? "not a ZIP 8 record" : "not a ZIP 6 record"));
         if (en) Z7->encoder_close(en);
         rinfo_free(&ri);
         free(co.p); free(re.p);
@@ -2252,7 +2254,7 @@ static void case_v8(uint32_t ver)
         ptest_buf z2 = mkzip(e2, 1, 0, 0);
         mk_crc = NULL;
         P = Z8; V = ver;
-        CHECK(expect_refusal(ver == 10 ? "zip10 refuses stored blocks of 1000 bytes" : ver == 9 ? "zip9 refuses stored blocks of 1000 bytes" : "zip8 refuses stored blocks of 1000 bytes", &z2, "Info-ZIP", 0));
+        CHECK(expect_refusal(ver == 11 ? "zip11 refuses stored blocks of 1000 bytes" : ver == 10 ? "zip10 refuses stored blocks of 1000 bytes" : ver == 9 ? "zip9 refuses stored blocks of 1000 bytes" : "zip8 refuses stored blocks of 1000 bytes", &z2, "Info-ZIP", 0));
         free(z2.p); free(q.p);
     }
     free(zz.p); free(a.p); free(b.p); free(g.p); free(x.p); free(z.p); free(t);
@@ -2386,10 +2388,11 @@ static ptest_buf deflated_wz(const unsigned char *d, size_t n, int maximum, uint
     return b;
 }
 
-static void case_v10(void)
+static void case_v10(uint32_t vt)
 {
-    const vg_plugin *Z9 = vg_plugin_find("ZIP", 9), *Z10 = vg_plugin_find("ZIP", 10), *keep = P;
-    CHECK(Z9 != NULL && Z10 != NULL && Z10->version == 10);
+    /* (arc-zipmakers: vt 11 runs these cases again under ZIP 11, which carries every exact path of version 10) */
+    const vg_plugin *Z9 = vg_plugin_find("ZIP", 9), *Z10 = vg_plugin_find("ZIP", vt), *keep = P;
+    CHECK(Z9 != NULL && Z10 != NULL && Z10->version == vt);
     if (!Z9 || !Z10) return;
     uint32_t keepv = V;
     char err[256] = "";
@@ -2471,7 +2474,7 @@ static void case_v10(void)
     mk_crc = crcs;
     ptest_buf zz = mkzip(e, 8, 0, 0), co, re;
     mk_crc = NULL;
-    P = Z10; V = 10;
+    P = Z10; V = vt;
     if (round_trip("zip10 WinZip members", zz.p, zz.n, &co, &re, 120)) {
         rinfo ri;
         /* (the zlib family makes some of them first: zlib and Info-ZIP often agree; the carried one only WinZip's makes) */
@@ -2480,7 +2483,7 @@ static void case_v10(void)
         CHECK(rok && ri.ns == 7 && ri.iz + ri.family + ri.x7 + ri.go == 7 && ri.iz >= 2);
         /* g (the last stream) is WinZip's maximum, carried: a kind 7 unit of body version 2 */
         CHECK(rok && ri.s[6].kind == 7 && re.p[ri.s[6].rec_at + 1] == 2);
-        CHECK(memcmp(re.p + re.n - 40, "VGZIPR10", 8) == 0);
+        CHECK(memcmp(re.p + re.n - 40, vt == 11 ? "VGZIPR11" : "VGZIPR10", 8) == 0);
         ptest_mem km;
         vg_reader kr = ptest_reader(&km, re.p, re.n);
         CHECK(Z10->record_kept && Z10->record_kept(&kr) == 0);
@@ -2544,13 +2547,156 @@ static void case_v10(void)
             ptest_mem cm, rm;
             vg_reader cr = ptest_reader(&cm, co9.p, co9.n), rr = ptest_reader(&rm, re9.p, re9.n);
             void *en = Z10->encoder_open(&cr, &rr, err, sizeof err);
-            CHECK(en == NULL && strstr(err, "not a ZIP 10 record"));
+            CHECK(en == NULL && strstr(err, vt == 11 ? "not a ZIP 11 record" : "not a ZIP 10 record"));
             if (en) Z10->encoder_close(en);
             free(co9.p); free(re9.p);
         }
         free(z9.p);
     }
     free(zz.p); free(a.p); free(b.p); free(c.p); free(d.p); free(fz.p); free(hz.p); free(gz.p); free(f); free(t);
+    P = keep; V = keepv;
+}
+
+/* ZIP 11 (arc-zipmakers): miniz's tdefl (dmz.h), as Torch writes Ship of Harkinian's .o2r archives (mz_zip_writer_add_mem
+ * at level 9) and as ZDoom's zipdir writes its "maximum" members. The archive below holds miniz streams at level 9, at the
+ * default level 6, at level 1 by tdefl_compress_normal (miniz 3.x's x86 default) and by tdefl_compress_fast (miniz 1.x's,
+ * DMZ_FAST), a stored member and a zlib member; ZIP 11 makes it again bit for bit with miniz units (kind 9) and a
+ * family unit; ZIP 10 refuses it; ZIP 10 does not open a ZIP 11 record nor ZIP 11 a ZIP 10 one; a ZIP 11 record
+ * relabelled ZIP 10 is refused for its kind 9 units; a unit's flags changed to another level's makes other bytes or is
+ * refused. dmz's own streams are pinned to miniz's by test_dmz's known answers. */
+static ptest_buf deflated_mz(const unsigned char *d, size_t n, uint32_t flags)
+{
+    ptest_buf b = { 0 };
+    mpull m = { d, n, 0 };
+    dmz *e = dmz_new(flags, n, mpull_fn, &m);
+    for (;;) { const uint8_t *q; size_t k; if (!e || dmz_more(e, &q, &k) <= 0) break; ptest_buf_write(&b, q, k); }
+    dmz_free(e);
+    return b;
+}
+
+static void case_v11(void)
+{
+    const vg_plugin *Z10 = vg_plugin_find("ZIP", 10), *Z11 = vg_plugin_find("ZIP", 11), *keep = P;
+    CHECK(Z10 != NULL && Z11 != NULL && Z11->version == 11);
+    if (!Z10 || !Z11) return;
+    uint32_t keepv = V;
+    char err[256] = "";
+    const size_t T = 300000;
+    unsigned char *t = malloc(T);
+    static const char *const W[] = { "actors/", "amp/", "anims/", "_dl", "vertices ", "gfx ", "mario ", "\x01\x02\x03\x04", "\0\0\0\0", "geo " };
+    uint64_t sd = 2011;
+    for (size_t i = 0; i < T;) {
+        sd = sd * 6364136223846793005ull + 1;
+        if ((sd >> 60) == 3) { for (int k = 0; k < 40 && i < T; k++) { sd = sd * 6364136223846793005ull + 1; t[i++] = (unsigned char)(sd >> 41); } continue; }
+        const char *w = W[(sd >> 33) % 10]; size_t L = (sd >> 33) % 10 == 8 ? 4 : strlen(w);
+        for (size_t k = 0; k < L && i < T; k++) t[i++] = (unsigned char)w[k];
+    }
+    const uint32_t F9 = dmz_level_flags(9, DMZ_DEFAULT), F6 = dmz_level_flags(6, DMZ_DEFAULT), F1 = dmz_level_flags(1, DMZ_DEFAULT);
+    CHECK(F9 == 768 && F6 == 128 && F1 == (1 | DMZ_GREEDY));
+    ptest_buf a = deflated_mz(t, 120000, F9), b = deflated_mz(t + 120000, 40000, F6), c = deflated_mz(t + 160000, 30000, F1),
+              d = deflated_mz(t + 190000, 30000, F1 | DMZ_FAST), z = deflated(t + 220000, 20000);
+    ptest_buf c2 = deflated_mz(t + 160000, 30000, F1 | DMZ_FAST), d2 = deflated_mz(t + 190000, 30000, F1);
+    /* (the fast path and tdefl_compress_normal make other streams at level 1: each member needs its own) */
+    CHECK(c2.n != c.n || memcmp(c2.p, c.p, c.n) != 0);
+    CHECK(d2.n != d.n || memcmp(d2.p, d.p, d.n) != 0);
+    zspec e[6] = { { "actors/amp/amp_body", 0, 8, 0, 0, 0, a.p, a.n, 120000, -1, 0, 0 },
+                   { "actors/amp/amp_body_dl", 0, 8, 0, 0, 0, b.p, b.n, 40000, -1, 0, 0 },
+                   { "level1/normal", 0, 8, 0, 0, 0, c.p, c.n, 30000, -1, 0, 0 },
+                   { "level1/fast", 0, 8, 0, 0, 0, d.p, d.n, 30000, -1, 0, 0 },
+                   { "portVersion", 0, 0, 0, 0, 0, t + 250000, 6, 6, -1, 0, 0 },
+                   { "zlib/member", 0, 8, 0, 0, 0, z.p, z.n, 20000, -1, 0, 0 } };
+    uint32_t crcs[6] = { crc_of(t, 120000), crc_of(t + 120000, 40000), crc_of(t + 160000, 30000), crc_of(t + 190000, 30000),
+                         crc_of(t + 250000, 6), crc_of(t + 220000, 20000) };
+    mk_crc = crcs;
+    ptest_buf zz = mkzip(e, 6, 0, 0), co, re;
+    mk_crc = NULL;
+    P = Z11; V = 11;
+    if (round_trip("zip11 miniz members", zz.p, zz.n, &co, &re, 120)) {
+        rinfo ri;
+        int rok = read_rinfo(&re, &ri);
+        CHECK(rok && ri.ns == 5 && ri.mz == 4 && ri.family == 1);
+        /* each miniz unit names its own flags: 768 (level 9), 128 (6), level 1 normal and fast */
+        static const uint32_t want[4] = { 768, 128, 1 | DMZ_GREEDY, 1 | DMZ_GREEDY | DMZ_FAST };
+        for (int k = 0; rok && k < 4; k++) {
+            const unsigned char *u = re.p + ri.s[k].rec_at;
+            size_t i = 2;
+            uint64_t fl = 0;
+            for (int s = 0; s < 35; s += 7) { fl |= (uint64_t)(u[i] & 127) << s; if (!(u[i++] & 128)) break; }
+            CHECK(u[0] == VGU_MINIZ && u[1] == DMZ_VERSION && fl == want[k]);
+        }
+        CHECK(memcmp(re.p + re.n - 40, "VGZIPR11", 8) == 0);
+        ptest_mem km;
+        vg_reader kr = ptest_reader(&km, re.p, re.n);
+        CHECK(Z11->record_kept && Z11->record_kept(&kr) == 0);
+        kr = ptest_reader(&km, re.p, re.n);
+        CHECK(Z10->record_kept(&kr) == UINT64_MAX);
+        fprintf(stderr, "  zip11 miniz members: %zu bytes, units: %llu miniz, %llu family; record %zu\n", zz.n,
+                (unsigned long long)ri.mz, (unsigned long long)ri.family, re.n);
+        ptest_mem cm, rm;
+        vg_reader cr = ptest_reader(&cm, co.p, co.n), rr = ptest_reader(&rm, re.p, re.n);
+        void *en = Z10->encoder_open(&cr, &rr, err, sizeof err);
+        CHECK(en == NULL && strstr(err, "not a ZIP 10 record"));
+        if (en) Z10->encoder_close(en);
+        /* relabelled ZIP 10: its kind 9 units refused */
+        ptest_buf bad = { 0 };
+        ptest_buf_write(&bad, re.p, re.n);
+        memcpy(bad.p + bad.n - 40, "VGZIPR10", 8);
+        cr = ptest_reader(&cm, co.p, co.n); rr = ptest_reader(&rm, bad.p, bad.n);
+        en = Z10->encoder_open(&cr, &rr, err, sizeof err);
+        CHECK(en == NULL && strstr(err, "unit of kind 9"));
+        if (en) Z10->encoder_close(en);
+        free(bad.p);
+        /* the first unit's flags (768, two varint bytes 0x80 0x06) changed to level 8's (512: 0x80 0x04): other bytes */
+        if (rok) {
+            ptest_buf b2 = { 0 };
+            ptest_buf_write(&b2, re.p, re.n);
+            unsigned char *u = b2.p + ri.s[0].rec_at;
+            CHECK(u[2] == 0x80 && u[3] == 0x06);
+            u[3] = 0x04;
+            cr = ptest_reader(&cm, co.p, co.n); rr = ptest_reader(&rm, b2.p, b2.n);
+            en = Z11->encoder_open(&cr, &rr, err, sizeof err);
+            int differs = en == NULL;
+            if (en) {
+                unsigned char *o = malloc(zz.n);
+                differs = Z11->encode(en, 0, o, zz.n, err, sizeof err) != VG_OK || memcmp(o, zz.p, zz.n) != 0;
+                free(o);
+                Z11->encoder_close(en);
+            }
+            CHECK(differs);
+            /* and flags no miniz has (a zlib header) refused when the encoder opens */
+            u[3] = 0x26;   /* (768 | 0x1000, TDEFL_WRITE_ZLIB_HEADER: 0x80 0x26) */
+            cr = ptest_reader(&cm, co.p, co.n); rr = ptest_reader(&rm, b2.p, b2.n);
+            en = Z11->encoder_open(&cr, &rr, err, sizeof err);
+            CHECK(en == NULL && strstr(err, "flags this build does not make"));
+            if (en) Z11->encoder_close(en);
+            free(b2.p);
+        }
+        rinfo_free(&ri);
+        free(co.p); free(re.p);
+    }
+    P = Z10; V = 10;
+    CHECK(expect_refusal("zip10 refuses miniz's streams", &zz, "no setting of the zlib family", 0));
+    /* ZIP 11 does not open a ZIP 10 record */
+    {
+        ptest_buf p10 = deflated(t, 20000);
+        zspec e10[1] = { { "a.txt", 0, 8, 0, 20, 0, p10.p, p10.n, 20000, -1, 0, 0 } };
+        uint32_t c10[1] = { crc_of(t, 20000) };
+        mk_crc = c10;
+        ptest_buf z10 = mkzip(e10, 1, 0, 0);
+        mk_crc = NULL;
+        free(p10.p);
+        ptest_buf co10, re10;
+        if (round_trip("zip10 zlib member", z10.p, z10.n, &co10, &re10, 4)) {
+            ptest_mem cm, rm;
+            vg_reader cr = ptest_reader(&cm, co10.p, co10.n), rr = ptest_reader(&rm, re10.p, re10.n);
+            void *en = Z11->encoder_open(&cr, &rr, err, sizeof err);
+            CHECK(en == NULL && strstr(err, "not a ZIP 11 record"));
+            if (en) Z11->encoder_close(en);
+            free(co10.p); free(re10.p);
+        }
+        free(z10.p);
+    }
+    free(zz.p); free(a.p); free(b.p); free(c.p); free(d.p); free(z.p); free(c2.p); free(d2.p); free(t);
     P = keep; V = keepv;
 }
 
@@ -2570,13 +2716,24 @@ int main(int argc, char **argv)
         if (!getenv("ZIP_KEEP")) sh("rm -rf '%s'", dir);
         return PTEST_DONE();
     }
+    if (getenv("ZIP_ONLY_V11")) {
+        /* (arc-zipmakers: version 11's cases alone, for mutation runs: 5's, 8's and 10's again under it, then its own) */
+        zv5 = 11;
+        case_damaged5(); case_empty5(); case_inherited5();
+        zv5 = 5;
+        case_v8(11);
+        case_v10(11);
+        case_v11();
+        if (!getenv("ZIP_KEEP")) sh("rm -rf '%s'", dir);
+        return PTEST_DONE();
+    }
     if (getenv("ZIP_ONLY_V10")) {
         /* (arc-oldzip: version 10's cases alone, for mutation runs: 5's, 8's and 9's again under it, then its own) */
         zv5 = 10;
         case_damaged5(); case_empty5(); case_inherited5();
         zv5 = 5;
         case_v8(10);
-        case_v10();
+        case_v10(10);
         if (!getenv("ZIP_KEEP")) sh("rm -rf '%s'", dir);
         return PTEST_DONE();
     }
@@ -2681,7 +2838,22 @@ int main(int argc, char **argv)
     fprintf(stderr, "ZIP 10: Go's and Info-ZIP's deflate, as version 8\n");
     case_v8(10);
     fprintf(stderr, "ZIP 10: WinZip's deflate, the window carried\n");
-    case_v10();
+    case_v10(10);
+    /* ZIP 11 (arc-zipmakers): version 5's, 8's and 10's cases again (every exact path of versions 5 to 10), then its own */
+    zv5 = 11;
+    fprintf(stderr, "ZIP 11: damaged members kept as shipped\n");
+    case_damaged5();
+    fprintf(stderr, "ZIP 11: empty members with no compressed bytes\n");
+    case_empty5();
+    fprintf(stderr, "ZIP 11: every exact path of versions 1 to 10\n");
+    case_inherited5();
+    zv5 = 5;
+    fprintf(stderr, "ZIP 11: Go's and Info-ZIP's deflate, as version 8\n");
+    case_v8(11);
+    fprintf(stderr, "ZIP 11: WinZip's deflate, the window carried, as version 10\n");
+    case_v10(11);
+    fprintf(stderr, "ZIP 11: miniz's tdefl\n");
+    case_v11();
     V = 2;
     P = vg_plugin_find("ZIP", 2);
     if (!getenv("ZIP_NO_BIG") && !getenv("ZIP_ONLY_V4") && !only5) family_big();
