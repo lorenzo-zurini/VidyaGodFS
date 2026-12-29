@@ -199,6 +199,8 @@ static void case_v2(void)
                 r1.p = malloc(r.n); memcpy(r1.p, r.p, r.n);
                 r1.p[20 + 36] = 1;                                        /* a flag that says "kept" */
                 CHECK(kept(P2, &r1) == UINT64_MAX);
+                memcpy(r1.p, "VGDFPAK1", 8); r1.p[20 + 36] = 0;                /* version 1's magic over a record with no kept chunk */
+                CHECK(kept(P2, &r1) == UINT64_MAX);
                 r1.n = 30;
                 CHECK(kept(P2, &r1) == UINT64_MAX);
                 free(r1.p);
