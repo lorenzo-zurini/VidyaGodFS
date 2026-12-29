@@ -2057,7 +2057,8 @@ typedef struct dec {
     int v4;                            /* version 4: LZX folders MAKECAB does not make again tried with the ITSS compressor */
     int v5;                            /* version 5: Quantum folders decoded (their payloads kept: method 4) */
     int v8;                            /* version 8: an LZX folder the carried compressor does not make tried with a new one */
-    int nofb;                          /* version 9: no fallback (no tokens, kept payloads or MSZIP units but the family's) */
+    int nofb;                          /* version 9: no fallback (no tokens, kept payloads or MSZIP units but the family's);
+                                          2 version 10, 3 versions 11 and 12, 4 version 13 (arc-misc5) */
     uint32_t work;                     /* the LZX family's work bound, steps a byte (CAB_WORK; version 12: CAB_WORK12) */
     uint64_t nfresh;                   /* (version 8) folders made by a compressor started anew (method 7) */
     int variant, made_again;           /* the chain's compressor; folders it made so far */
@@ -2365,9 +2366,9 @@ static int dec_folder(dec *D, uint32_t f)
         unsigned char *hist = malloc(CAB_FRAME), *next = malloc(CAB_FRAME);
         size_t nhist = 0, nnext = 0;
         /* (version 11) the folder's last VGU_MS_WARM_MAX blocks, the history Microsoft's MSZIP warms up from */
-        unsigned char *fh = D->nofb == 3 ? malloc((size_t)VGU_MS_WARM_MAX * CAB_FRAME) : NULL;
+        unsigned char *fh = D->nofb >= 3 ? malloc((size_t)VGU_MS_WARM_MAX * CAB_FRAME) : NULL;
         size_t nfh = 0;
-        if (!hist || !next || (D->nofb == 3 && !fh)) { free(hist); free(next); free(fh); return fail(D->err, D->errlen, "out of memory"); }
+        if (!hist || !next || (D->nofb >= 3 && !fh)) { free(hist); free(next); free(fh); return fail(D->err, D->errlen, "out of memory"); }
         vg_writer cw = { D, dw_content }, rw = { D, dw_record };
         int rc = VG_OK, ms_prev = 0;   /* (version 10: the block before was Microsoft's MSZIP: it is tried first) */
         I->pay_at = D->recn;
@@ -2380,12 +2381,14 @@ static int dec_folder(dec *D, uint32_t f)
             memr m = { pl + 2 };
             vg_reader pr = { &m, B->cbData - 2, memr_read };
             vgu_decode_args a = { &pr, 0, B->cbData - 2, B->cbUncomp, nhist ? hist : NULL, nhist, &cw, &rw, D->recn, NULL, NULL, D->zs, next, &nnext };
-            if (D->nofb == 3) { a.history = nfh ? fh : NULL; a.nhistory = nfh; }
+            if (D->nofb >= 3) { a.history = nfh ? fh : NULL; a.nhistory = nfh; }
             vgu_decode_result res;
             uint64_t rec0 = D->recn;
             char why[512];
             int dr;
-            if (D->nofb == 3) dr = vgu_decode_exact_with(&a, VGU_X_MS | VGU_X_MS2 | (ms_prev ? VGU_X_MS_FIRST : 0), &res, why, sizeof why);
+            /* (version 13: nofb 4) DirectX 8.1's reading of a block's end after all of version 11's */
+            if (D->nofb == 4) dr = vgu_decode_exact_with(&a, VGU_X_MS | VGU_X_MS2 | VGU_X_MS3 | (ms_prev ? VGU_X_MS_FIRST : 0), &res, why, sizeof why);
+            else if (D->nofb == 3) dr = vgu_decode_exact_with(&a, VGU_X_MS | VGU_X_MS2 | (ms_prev ? VGU_X_MS_FIRST : 0), &res, why, sizeof why);
             else if (D->nofb == 2) dr = vgu_decode_exact_with(&a, VGU_X_MS | (ms_prev ? VGU_X_MS_FIRST : 0), &res, why, sizeof why);
             else dr = D->nofb ? vgu_decode_exact(&a, &res, why, sizeof why) : vgu_decode(&a, &res, why, sizeof why);
             if (dr != VG_OK) {
@@ -3000,6 +3003,45 @@ const vg_plugin vg_plugin_cab12 = {
     "family's work bound raised to 8192 steps a byte: Windows update cabinets (WSUSSCAN.cab) and sorted text that "
     "Microsoft's cabinet.dll made, which version 11 stopped, made again exactly",
     cab_recognise9, cab_list9, cab_decode12, cab_encoded_size8, cab_encoder_open12, cab_encode, enc_close,
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = cab_record_kept8
+};
+
+/* VERSION 13 (arc-misc5, 29 December): version 12's exact paths, every one (stored folders; the zlib family's MSZIP
+ * units; Microsoft's MSZIP from the blocks before, with the stale window, 0x03, 0x00 or the block before's bytes past a
+ * block's end and 1, 2 or 4 blocks of warm-up, with or without the search at 3 bytes left; MAKECAB 1.00's and the ITSS
+ * compressor's LZX, carried on or started anew, at version 12's work bound; a set joined; Quantum and folders of
+ * cabinets the container does not hold refused; the cut-short refusal), tried in version 12's order, and after all of
+ * them one more reading of a block's end: DirectX 8.1's compressor (October 2001) compares the bytes 03 10 there
+ * (dizip.h's DIZIP_PAST_HEAP: the size field of the heap entry after its input buffer, read 03 10 03 10 ...), with 1, 2
+ * and 4 blocks of warm-up, without and with the search at 3 bytes left (deflate.h's VGU_X_MS3).
+ * Found on RollerCoaster Tycoon 2's Install/DirectX/dxnt.cab (9,917,535 bytes, one MSZIP folder of 745 blocks), whose
+ * block 541 versions 11 and 12 refuse: it ends with a run of 0x03, and its last match (5 bytes, 5 left) is taken 9,539
+ * back, where the bytes after the run are 03 10; with 0x03 past the end the run 1 back reaches as far and is nearer. Of
+ * the 65,536 two-byte beginnings exactly 03 10 picks 9,539 (study tools in the arc-misc5 report). The same reading makes
+ * every block of RollerCoaster Tycoon 2's DirectX.cab, Splinter Cell's and F.E.A.R.'s dxnt.cab.
+ * A block version 12 makes gets the same unit here (the new reading is tried last), so a version 12 record is a version
+ * 13 record; a version 13 record whose units read 258 does not close under version 12 in builds before this one. The
+ * record is version 12's layout (CAB/6 or CAB/8). record_kept: 0 for kinds 2 and 8. */
+static int cab_decode13(const vg_reader *container, vg_writer *content, vg_writer *record, char *err, size_t errlen)
+{
+    uint64_t need;
+    if (cab_cut(container, &need)) { vg_cut_short(err, errlen, need, container->size); return VG_ERR; }
+    return cab_decode_vxw(container, content, record, 1, err, errlen, 1, 4, 4, CAB_WORK12);
+}
+
+static void *cab_encoder_open13(const vg_reader *content, const vg_reader *record, char *err, size_t errlen)
+{
+    const uint64_t k = cab_record_kept8(record);
+    if (k != 0 && k != UINT64_MAX) { fail(err, errlen, "the record keeps %llu bytes (a fallback): version 13 closes no fallback", (unsigned long long)k); return NULL; }
+    return cab_encoder_open_x(content, record, 1, CAB_WORK12, err, errlen);
+}
+
+const vg_plugin vg_plugin_cab13 = {
+    VG_PLUGIN_ABI, "CAB", 13,
+    "Microsoft Cabinet (MSCF): as version 12 (no fallback, cut short refused, Microsoft's MSZIP and LZX exact), with "
+    "DirectX 8.1's MSZIP at a block's end too (its compressor compares 03 10 past the block)",
+    cab_recognise9, cab_list9, cab_decode13, cab_encoded_size8, cab_encoder_open13, cab_encode, enc_close,
     0, NULL, NULL, NULL, NULL   /* no side inputs */,
     .record_kept = cab_record_kept8
 };

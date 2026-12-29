@@ -1608,6 +1608,190 @@ static void test_cab12(void)
     P = keep;
 }
 
+/* CAB 13 (arc-misc5): version 12's exact paths, and DirectX 8.1's MSZIP: past a block's end its compressor compares 03 10
+ * (dizip.h's DIZIP_PAST_HEAP, found on RollerCoaster Tycoon 2's dxnt.cab, block 541). The trap: each block ends with 6
+ * bytes seen twice before, far followed by 03 10, near by 03 and another byte: with 0x03 past the end both reach 7 and the
+ * near one is taken; reading 03 10 the far one reaches 8. Version 12 refuses the cabinet; version 13 makes it again with
+ * units naming the reading 258 (record_kept 0), and not when a unit names the block before's bytes (257) instead. Version
+ * 12's cabinets (Microsoft's MSZIP with 0x03, 0x00, the search at 3 bytes left, cabarc's two-block warm-up, the stale
+ * window; the zlib family; MAKECAB's, the ITSS compressor's and a restarted compressor's LZX; cabinet.dll's sorted text at
+ * the raised bound) are made again by version 13 with version 12's record byte for byte. */
+static void put_heap_traps(uint8_t *d, uint32_t n)
+{
+    static const uint8_t T[6] = { 'Q', 'W', 'E', 'R', 'T', 'Y' };
+    for (uint32_t s = 0; s + 32768 <= n; s += 32768) {
+        if (d[s] == 0x03 || d[s] == 0x00) d[s] = 'a';
+        memcpy(d + s + 1000, T, 6); d[s + 1006] = 0x03; d[s + 1007] = 0x10;    /* far: what DirectX 8.1's compressor reads */
+        memcpy(d + s + 30000, T, 6); d[s + 30006] = 0x03; d[s + 30007] = 0x5A; /* near: 0x03 alone reaches as far */
+        d[s + 32768 - 7] = (uint8_t)(0x80 + (s >> 15));
+        memcpy(d + s + 32768 - 6, T, 6);
+    }
+}
+
+static void test_cab13(void)
+{
+    const vg_plugin *keep = P, *C12 = vg_plugin_find("CAB", 12), *C13 = vg_plugin_find("CAB", 13);
+    CHECK(C12 && C13 && C13->version == 13 && C13->record_kept && C13->abi == VG_PLUGIN_ABI);
+    if (!C12 || !C13) return;
+    const uint32_t M = 6 * 32768 + 5000;
+    uint8_t *ms = malloc(M), *mix = malloc(M);
+    gen(mix, M, 3);
+    topts o; memset(&o, 0, sizeof o);
+    int meth[8];
+    size_t n;
+    uint8_t *cab;
+    /* 1. the heap reading */
+    {
+        gen(ms, M, 0);
+        put_heap_traps(ms, M);
+        /* the reading decides: 0x03 past the end and 03 10 make other blocks */
+        dizip_params p3 = { 9, 15, 15, 0, 0, 1, 0, 0x03 + 1, 0 }, ph = { 9, 15, 15, 0, 0, 1, 0, DIZIP_PAST_HEAP, 0 };
+        CHECK(dizip_makes(&ph));
+        ptest_buf b3 = { 0 }, bh = { 0 };
+        for (int w = 0; w < 2; w++) {
+            msp_t mpp = { ms, 2 * 32768, 0 };
+            dizip *de = dizip_new_hist(w ? &ph : &p3, 32768, 32768, NULL, msp_fn, &mpp);
+            for (;;) { const uint8_t *q; size_t k; if (!de || dizip_more(de, &q, &k) <= 0) break; ptest_buf_write(w ? &bh : &b3, q, k); }
+            dizip_free(de);
+        }
+        CHECK(b3.n && bh.n && (b3.n != bh.n || memcmp(b3.p, bh.p, b3.n) != 0));
+        free(b3.p); free(bh.p);
+        tfolder fo[2] = { { T_MSZIP_MS_PAST, DIZIP_PAST_HEAP, ms, M, 0, 0, 0, 0 }, { T_MSZIP_ZLIB, 6, mix, M, 1, 0, 0, 0 } };
+        tfile fi[2] = { { "dx/dinput.dll", 0, 0, M, 0x20 }, { "dx/dinput.inf", 1, 0, M, 0x20 } };
+        cab = make_cab(fo, 2, fi, 2, &o, &n);
+        rt R; memset(&R, 0, sizeof R);
+        P = C13;
+        int made = roundtrip(cab, n, "CAB 13: DirectX 8.1's 03 10 past the ends", 0, 64, &R);
+        CHECK(made);
+        if (made) {
+            CHECK(member_is(&R, "dx/dinput.dll", ms, M) && member_is(&R, "dx/dinput.inf", mix, M));
+            ptest_mem km;
+            vg_reader kr = ptest_reader(&km, R.r.p, R.r.n);
+            CHECK(C13->record_kept(&kr) == 0);
+            CHECK(R.r.n < 800);
+            int heap = 0;
+            size_t at = (size_t)-1;
+            for (size_t i = 0; i + 3 < R.r.n; i++) if (R.r.p[i] == 8 && R.r.p[i + 1] == 2 && R.r.p[i + 2] == 0x82 && R.r.p[i + 3] == 0x02) { heap++; at = i; }
+            CHECK(heap >= 6);
+            fprintf(stderr, "  CAB 13 (03 10 past the ends): %zu bytes, record %zu, %d units reading 258\n", n, R.r.n, heap);
+            if (at != (size_t)-1) {
+                /* a unit naming the block before's bytes (257) instead: not made again */
+                ptest_buf bad = { 0 };
+                ptest_buf_write(&bad, R.r.p, R.r.n);
+                bad.p[at + 2] = 0x81;
+                char err[512] = "";
+                ptest_mem cm, rm;
+                vg_reader cr = ptest_reader(&cm, R.c.p, R.c.n), rr = ptest_reader(&rm, bad.p, bad.n);
+                void *en = C13->encoder_open(&cr, &rr, err, sizeof err);
+                int same = 0;
+                if (en) {
+                    uint8_t *o2 = malloc(n);
+                    same = C13->encode(en, 0, o2, n, err, sizeof err) == VG_OK && memcmp(o2, cab, n) == 0;
+                    free(o2);
+                    C13->encoder_close(en);
+                }
+                CHECK(!same);
+                /* a reading past the last one (259) does not read */
+                bad.p[at + 2] = 0x83;
+                vg_reader rr2 = ptest_reader(&rm, bad.p, bad.n);
+                en = C13->encoder_open(&cr, &rr2, err, sizeof err);
+                same = 0;
+                if (en) {
+                    uint8_t *o2 = malloc(n);
+                    same = C13->encode(en, 0, o2, n, err, sizeof err) == VG_OK;
+                    free(o2);
+                    C13->encoder_close(en);
+                }
+                CHECK(!same);
+                free(bad.p);
+            }
+        }
+        rt_free(&R);
+        P = C12;
+        CHECK(decode_refused(cab, n, "Microsoft"));
+        P = C13;
+        CHECK(decode_refused(cab, n - 100, "cut short"));
+        free(cab);
+    }
+    /* 2. version 12's MSZIP paths: 0x03, 0x00 and the search at 3 bytes left past the ends; the stale window from the
+     * block before; cabarc's cabinet needing two blocks of warm-up */
+    for (int pv = 0; pv < 3; pv++) {
+        const uint32_t past = pv == 1 ? 0x00 + 1 : 0x03 + 1;
+        gen(ms, M, 0);
+        put_traps(ms, M, (uint8_t)(past - 1));
+        if (pv == 2)
+            for (uint32_t s = 0; s + 32768 <= M; s += 32768) {
+                memcpy(ms + s + 32768 - 2000, "XYZ", 3);
+                ms[s + 32768 - 4] = (uint8_t)(0xC0 + (s >> 15));
+                memcpy(ms + s + 32768 - 3, "XYZ", 3);
+            }
+        tfolder fo[2] = { { T_MSZIP_MS_PAST, past, ms, M, pv == 2, 0, 0, 0 }, { T_MSZIP_ZLIB, 6, mix, M, 1, 0, 0, 0 } };
+        tfile fi[2] = { { "dx/bda.ax", 0, 0, M, 0x20 }, { "dx/bda.inf", 1, 0, M, 0x20 } };
+        cab = make_cab(fo, 2, fi, 2, &o, &n);
+        CHECK(same_in_both(cab, n, pv == 2 ? "CAB 13 = 12: a search at 3 bytes left" : pv ? "CAB 13 = 12: 0x00 past the ends" : "CAB 13 = 12: 0x03 past the ends", C12, C13, meth) && meth[1] == 2);
+        free(cab);
+    }
+    {
+        tfolder f3[2] = { { T_MSZIP_MS, 0, mix, M, 0, 0, 0, 0 }, { T_STORED, 0, ms, 40000, 0, 0, 0, 0 } };
+        tfile i3[2] = { { "x.dll", 0, 0, M, 0 }, { "y.cat", 1, 0, 40000, 0 } };
+        cab = make_cab(f3, 2, i3, 2, &o, &n);
+        CHECK(same_in_both(cab, n, "CAB 13 = 12: Microsoft's MSZIP from the block before", C12, C13, meth));
+        free(cab);
+        const uint32_t N = 200000;
+        uint8_t *d = malloc(N);
+        gen_w2(d, N);
+        tfolder fw[1] = { { T_MSZIP_MS_PAST, 0, d, N, 0, 0, 0, 0 } };
+        tfile iw[1] = { { "w2.bin", 0, 0, N, 0x20 } };
+        cab = make_cab(fw, 1, iw, 1, &o, &n);
+        CHECK(same_in_both(cab, n, "CAB 13 = 12: two blocks of warm-up", C12, C13, meth));
+        free(cab); free(d);
+    }
+    /* 3. version 12's LZX paths: cabinet.dll's sorted text at the raised bound; MAKECAB's and the ITSS compressor's folders,
+     * and a compressor started anew */
+    CHECK(same_in_both(WS2022_CTR16, sizeof WS2022_CTR16, "CAB 13 = 12: cabinet.dll's sorted text", C12, C13, meth) && meth[5] == 1);
+    {
+        const uint32_t N2 = 150000;
+        uint8_t *code = malloc(N2), *text = malloc(N2);
+        gen(code, N2, 1); gen(text, N2, 0);
+        tfolder fo[3] = { { T_LZX, 16, code, N2, 0, 0, 0, 0 }, { T_LZX, 21, text, N2, 0, 0, 0, 0 }, { T_STORED, 0, mix, 1000, 0, 0, 0, 0 } };
+        tfile fi[3] = { { "code.exe", 0, 0, N2, 0 }, { "text.txt", 1, 0, N2, 0 }, { "n", 2, 0, 1000, 0 } };
+        topts lo; memset(&lo, 0, sizeof lo);
+        cab = make_cab(fo, 3, fi, 3, &lo, &n);
+        CHECK(same_in_both(cab, n, "CAB 13 = 12: MAKECAB's LZX", C12, C13, meth) && meth[2] == 2 && meth[0] == 1);
+        free(cab);
+        lo.itss = 1; fo[0].wbits = 17;
+        cab = make_cab(fo, 3, fi, 3, &lo, &n);
+        CHECK(same_in_both(cab, n, "CAB 13 = 12: the ITSS compressor's LZX", C12, C13, meth) && meth[2] + meth[5] == 2);   /* (the ITSS
+                                                                                     compressor's choices equal MAKECAB's on this data) */
+        free(cab);
+        memset(&lo, 0, sizeof lo); lo.itss_from = 1;
+        cab = make_cab(fo, 2, fi, 2, &lo, &n);
+        CHECK(same_in_both(cab, n, "CAB 13 = 12: a compressor started anew", C12, C13, meth) && meth[7] >= 1);
+        free(cab);
+        /* version 13 closes no fallback: a version 8 record keeping a hand-made LZX folder's tokens */
+        static const int ht[3] = { 1, 3, 1 };
+        static const uint32_t hs[3] = { 40001, 24575, N2 - 40001 - 24575 };
+        tfolder fh[1] = { { T_LZX_HAND, 15, code, N2, 0, ht, hs, 3 } };
+        tfile ih[1] = { { "hand.bin", 0, 0, N2, 0 } };
+        memset(&lo, 0, sizeof lo);
+        cab = make_cab(fh, 1, ih, 1, &lo, &n);
+        P = C13; CHECK(decode_refused(cab, n, "neither MAKECAB"));
+        rt R; memset(&R, 0, sizeof R);
+        P = vg_plugin_find("CAB", 8);
+        CHECK(roundtrip(cab, n, "CAB 8: hand-made LZX (its tokens kept)", 0, 8, &R) && R.methods[3] == 1);
+        char err[512] = "";
+        ptest_mem cm, rm;
+        vg_reader cr = ptest_reader(&cm, R.c.p, R.c.n), rr = ptest_reader(&rm, R.r.p, R.r.n);
+        void *en = C13->encoder_open(&cr, &rr, err, sizeof err);
+        CHECK(en == NULL && strstr(err, "fallback"));
+        if (en) C13->encoder_close(en);
+        rt_free(&R);
+        free(cab); free(code); free(text);
+    }
+    free(ms); free(mix);
+    P = keep;
+}
+
 int main(void)
 {
     const char *td = getenv("TMPDIR");
@@ -1984,6 +2168,7 @@ int main(void)
     test_cab11();
     test_cab11_warm();
     test_cab12();
+    test_cab13();
     {
         uint8_t *t = malloc(4000); gen(t, 4000, 0);
         test_lead(t, 4000);

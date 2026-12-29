@@ -82,6 +82,9 @@ size_t propack_build(propack *w, int model, unsigned lead, const uint32_t *chunk
  * out (room: cap): its length, more than cap when it does not fit, or SIZE_MAX (out of memory, or a chunk its tables
  * cannot code). No corrections, no chunk sizes. */
 size_t propack_build3(propack *w, unsigned lead, const unsigned char *dec, size_t dn, unsigned char *out, size_t cap);
+/* (arc-misc5) The same for model 5: the second packer pinned with its window's edge (propack.c: three rules about the
+ * position 32,768 back), SIZE_MAX also when its compares pass a bound */
+size_t propack_build5(propack *w, unsigned lead, const unsigned char *dec, size_t dn, unsigned char *out, size_t cap);
 
 /* For an RNC1 stream src[0, n) of dec[0, dn) (as rnc1_items read it): the lead bits (and PROPACK_WHOLE), the chunk sizes (model 2) and the
  * corrections that make propack_build give it, malloc'd into *chunks / *corr. 0, or -1 when this packer's shape does

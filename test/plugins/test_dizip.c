@@ -356,7 +356,7 @@ static void case_ms_past(void)
     unsigned char *s3 = encode_hist(&p3, d, 32768, 32768, &n3), *s0 = encode_hist(&p0, d, 32768, 32768, &n0);
     CHECK(s3 && s0 && (n3 != n0 || memcmp(s3, s0, n3) != 0));
     free(s3); free(s0);
-    dizip_params bad1 = { 6, 15, 15, 0, 0, 0, 0, 4, 0 }, bad2 = { 9, 15, 15, 0, 0, 1, 0, 258, 0 }, stale = { 9, 15, 15, 0, 0, 1, 0, 0, 0 };
+    dizip_params bad1 = { 6, 15, 15, 0, 0, 0, 0, 4, 0 }, bad2 = { 9, 15, 15, 0, 0, 1, 0, 259, 0 }, stale = { 9, 15, 15, 0, 0, 1, 0, 0, 0 };
     dizip_params bad3 = { 6, 15, 15, 0, 0, 0, 0, 0, 1 }, bad4 = { 9, 15, 15, 0, 0, 1, 0, 0, 2 }, buf = { 9, 15, 15, 0, 0, 1, 0, DIZIP_PAST_BUFFER, 1 };
     CHECK(!dizip_makes(&bad1) && !dizip_makes(&bad2) && !dizip_makes(&bad3) && !dizip_makes(&bad4) && dizip_makes(&buf));
     CHECK(dizip_new_hist(&stale, 32768 + 5, 10, NULL, mpull_fn, NULL) == NULL);   /* (history: whole blocks) */
@@ -383,6 +383,40 @@ static void case_ms_past(void)
         unsigned char *s0 = encode_hist(&z0, e, 32768, L, &na), *sbf = encode_hist(&zb, e, 32768, L, &nb);
         CHECK(s0 && sbf && (na != nb || memcmp(s0, sbf, na) != 0));
         free(s0); free(sbf); free(e);
+    }
+    /* (arc-misc5) DirectX 8.1's reading, 03 10 03 10 ...: a block ending with 6 bytes seen twice before, far followed by
+     * 03 10, near by 03 5A, takes the far one (8 bytes against 7); 0x03 alone takes the near one; the heap reading is
+     * MSZIP's only, and a block made from every block before it equals the continuous run */
+    {
+        dizip_params ph = { 9, 15, 15, 0, 0, 1, 0, DIZIP_PAST_HEAP, 0 }, q3 = { 9, 15, 15, 0, 0, 1, 0, 0x03 + 1, 0 }, hz = { 6, 15, 15, 0, 0, 0, 0, DIZIP_PAST_HEAP, 0 };
+        CHECK(dizip_makes(&ph) && !dizip_makes(&hz));
+        unsigned char *e = malloc(2 * 32768);
+        memcpy(e, d, 2 * 32768);
+        memcpy(e + 32768 + 1000, "QWERTY", 6); e[32768 + 1006] = 0x03; e[32768 + 1007] = 0x10;
+        memcpy(e + 32768 + 30000, "QWERTY", 6); e[32768 + 30006] = 0x03; e[32768 + 30007] = 0x5A;
+        e[32768 + 32768 - 7] = 0xEE; memcpy(e + 32768 + 32768 - 6, "QWERTY", 6);
+        size_t na = 0, nb = 0;
+        unsigned char *sh = encode_hist(&ph, e, 32768, 32768, &na), *s3b = encode_hist(&q3, e, 32768, 32768, &nb);
+        CHECK(sh && s3b && (na != nb || memcmp(sh, s3b, na) != 0));
+        /* the same trap with 03 5A far and 03 10 near: both readings take the near one, alike */
+        e[32768 + 1007] = 0x5A; e[32768 + 30007] = 0x10;
+        size_t nc = 0, nd = 0;
+        unsigned char *th = encode_hist(&ph, e, 32768, 32768, &nc), *t3 = encode_hist(&q3, e, 32768, 32768, &nd);
+        CHECK(th && t3 && nc == nd && memcmp(th, t3, nc) == 0);
+        free(sh); free(s3b); free(th); free(t3); free(e);
+        size_t cn = 0;
+        unsigned char *cont = encode(&ph, d, N, &cn);
+        ptest_buf all = { 0 };
+        int ok = cont != NULL;
+        for (size_t k = 0; ok && k * 32768 < N; k++) {
+            size_t len = N - k * 32768 < 32768 ? N - k * 32768 : 32768, n = 0;
+            unsigned char *s = encode_hist(&ph, d, k * 32768, len, &n);
+            if (!s) { ok = 0; break; }
+            b_put(&all, s, n);
+            free(s);
+        }
+        CHECK(ok && all.n == cn && memcmp(all.p, cont, cn) == 0);
+        free(all.p); free(cont);
     }
     fprintf(stderr, "  MSZIP with the byte past the ends: warmed up from every block before = the continuous run; the trap decided\n");
     free(d);

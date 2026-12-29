@@ -1390,6 +1390,9 @@ done:
  * of the default build and of DEFL_UNDETERM, then MEDIUM_MEM and SMALL_MEM; MSZIP alone when ms */
 static int iz_candidates(const vgu_decode_args *a, int ms, size_t from, size_t to, uint64_t used, uint64_t produced, vgu_decode_result *res, char *err, size_t errlen)
 {
+    /* (arc-misc5) ms 8: as 2 (VGU_X_MS2) with DirectX 8.1's reading after the others (VGU_X_MS3) */
+    const int ms3 = ms == 8;
+    if (ms3) ms = 2;
     static const uint8_t LV[9] = { 6, 9, 5, 1, 2, 3, 4, 7, 8 };
     dizip_params cand[64];
     unsigned warm[64];
@@ -1428,6 +1431,14 @@ static int iz_candidates(const vgu_decode_args *a, int ms, size_t from, size_t t
                         /* (a warm-up longer than the history there is would repeat the try before it) */
                         if (wi && (size_t)WARM[wi - 1] * 32768u >= a->nhistory) continue;
                         cand[nc] = (dizip_params){ 9, 15, 15, 0, 0, 1, 0, PAST[pi], s3 }; warm[nc++] = WARM[wi];
+                    }
+            /* (arc-misc5, VGU_X_MS3) DirectX 8.1's reading, 03 10 again and again, after all of the above (so a block they
+             * make keeps its unit) */
+            if (ms3)
+                for (uint32_t s3 = 0; s3 < 2; s3++)
+                    for (int wi = 0; wi < 3; wi++) {
+                        if (wi && (size_t)WARM[wi - 1] * 32768u >= a->nhistory) continue;
+                        cand[nc] = (dizip_params){ 9, 15, 15, 0, 0, 1, 0, DIZIP_PAST_HEAP, s3 }; warm[nc++] = WARM[wi];
                     }
         }
     } else {
@@ -1522,6 +1533,7 @@ int vgu_decode_exact_with(const vgu_decode_args *a, unsigned encoders, vgu_decod
         seterr(err, errlen, "deflate: a stream outside its container, or no search"); return VG_ERR;
     }
     const int ms2 = (encoders & VGU_X_MS2) != 0;
+    const int ms3 = ms2 && (encoders & VGU_X_MS3) != 0;   /* (arc-misc5, CAB 13) */
     const int ms_hist_ok = ms2 ? a->nhistory % 32768 == 0 && a->nhistory <= (size_t)VGU_MS_WARM_MAX * 32768u
                                : a->nhistory == 0 || a->nhistory == 32768;
     /* (VGU_X_MS2) the family and every other encoder see the last 32 KiB of the history, as without it */
@@ -1545,7 +1557,7 @@ int vgu_decode_exact_with(const vgu_decode_args *a, unsigned encoders, vgu_decod
         free(g.crc);
         if (r2 == 0 && ms2) {
             /* (VGU_X_MS2) Microsoft's other readings of a block's end and longer warm-ups */
-            m = iz_candidates(a, 2, 1, (size_t)-1, used, produced, res, err, errlen);
+            m = iz_candidates(a, ms3 ? 8 : 2, 1, (size_t)-1, used, produced, res, err, errlen);
             if (m) return m > 0 ? VG_OK : VG_ERR;
         }
         if (r2 == 0) seterr(err, errlen, "deflate: neither Microsoft's MSZIP compressor nor any setting of the zlib family makes this stream again");
@@ -1569,7 +1581,7 @@ int vgu_decode_exact_with(const vgu_decode_args *a, unsigned encoders, vgu_decod
         uint64_t used = 0, produced = 0;
         if (scan_hist(a, !content_done, &used, &produced, err, errlen) != 0) return VG_ERR;
         if (content_done && produced != f.produced) { seterr(err, errlen, "deflate: the stream inflated to two different sizes"); return VG_ERR; }
-        int m = iz_candidates(a, ms2 ? 2 : 1, 0, ms2 ? (size_t)-1 : 1, used, produced, res, err, errlen);
+        int m = iz_candidates(a, ms3 ? 8 : ms2 ? 2 : 1, 0, ms2 ? (size_t)-1 : 1, used, produced, res, err, errlen);
         if (m) return m > 0 ? VG_OK : VG_ERR;
         seterr(err, errlen, "deflate: no setting of the zlib family makes this stream again, nor Microsoft's MSZIP compressor");
         return VG_ERR;
@@ -1745,7 +1757,7 @@ static int iz_body(const vg_reader *record, uint64_t at, uint64_t end, int ms, d
     if (ms && v[0] == 2) {
         /* (the warm-up field: blocks of warm-up, plus 16 when a match is searched with exactly 3 bytes left) */
         const uint64_t w = v[2] & 15, s3 = v[2] >> 4;
-        if (v[1] > DIZIP_PAST_BUFFER || w < 1 || w > VGU_MS_WARM_MAX || s3 > 1) { seterr(err, errlen, "deflate: an MSZIP unit whose end byte or warm-up does not read"); return VG_ERR; }
+        if (v[1] > DIZIP_PAST_HEAP || w < 1 || w > VGU_MS_WARM_MAX || s3 > 1) { seterr(err, errlen, "deflate: an MSZIP unit whose end byte or warm-up does not read"); return VG_ERR; }
         *p = (dizip_params){ 9, 15, 15, 0, 0, 1, 0, (uint32_t)v[1], (uint32_t)s3 }; *warm = (unsigned)w; *produced = v[3]; *used = v[4];
     } else if (ms) { *p = (dizip_params){ 9, 15, 15, 0, 0, 1, 0, 0, 0 }; *produced = v[1]; *used = v[2]; }
     else if (v2) {

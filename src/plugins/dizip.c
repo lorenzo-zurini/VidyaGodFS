@@ -545,6 +545,9 @@ static void ms_past_fill(dizip *e)
     if (e->p.ms_past == DIZIP_PAST_BUFFER) {
         /* the compressor's 32 KiB input buffer: the block before's bytes at the same offset (zeros where there was none) */
         for (unsigned i = from; i < to; i++) e->window[i] = i >= MS_CHUNK ? e->window[i - MS_CHUNK] : 0;
+    } else if (e->p.ms_past == DIZIP_PAST_HEAP) {
+        /* (arc-misc5) the next heap entry's header, 03 10 03 10 ... from the block's end (dizip.h) */
+        for (unsigned i = from; i < to; i++) e->window[i] = (i - from) & 1 ? 0x10 : 0x03;
     } else memset(e->window + from, (int)(e->p.ms_past - 1), to - from);
 }
 
@@ -674,7 +677,7 @@ static void lazy_step(dizip *e)
 int dizip_makes(const dizip_params *p)
 {
     if (p->ms > 1 || (p->ms && (p->level != 9 || p->undeterm || p->read16))) return 0;
-    if (p->ms_past > DIZIP_PAST_BUFFER || (p->ms_past && !p->ms) || p->ms_search3 > 1 || (p->ms_search3 && !p->ms)) return 0;
+    if (p->ms_past > DIZIP_PAST_HEAP || (p->ms_past && !p->ms) || p->ms_search3 > 1 || (p->ms_search3 && !p->ms)) return 0;
     if (p->lazy > 1) return 0;
     if (p->cfg_good || p->cfg_lazy || p->cfg_nice || p->cfg_chain) {
         /* (arc-oldzip) a configuration of its own: all four given, each in the range Info-ZIP's code works with */

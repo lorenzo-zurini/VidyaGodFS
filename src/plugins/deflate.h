@@ -243,6 +243,10 @@ int vgu_decode_exact_7z(const vgu_decode_args *a, vgu_decode_result *res, char *
                            block before's bytes at the same offsets, each with 1, 2 and 4 blocks of warm-up (dizip.h's
                            ms_past): a kind 8 unit of body version 2 */
 #define VGU_MS_WARM_MAX 4u
+#define VGU_X_MS3 4096u /* (arc-misc5, CAB 13) with VGU_X_MS and VGU_X_MS2: after every reading VGU_X_MS2 tries, the bytes 03 10
+                           03 10 ... past a block's end (DirectX 8.1's compressor, dizip.h's DIZIP_PAST_HEAP), with 1, 2 and 4
+                           blocks of warm-up, without and then with the search at exactly 3 bytes left: a kind 8 unit of body
+                           version 2 whose end reading is 258. A block VGU_X_MS2 makes gets the same unit with or without it */
 #define VGU_X_WZ 64u    /* (arc-oldzip, ZIP 10) WinZip's deflate: Info-ZIP's lazy deflate with WinZip's configurations, "normal"
                            (good 8, lazy 16, nice 258, chain 32) and "maximum" (32, 258, 258, 4096), DEFL_UNDETERM, 32 KiB hash
                            and literal buffer, the window a->izwindow (carried from the streams before), for a stream without

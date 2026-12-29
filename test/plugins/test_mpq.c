@@ -580,6 +580,45 @@ static void case_mpq2(void)
     P = P1;
 }
 
+/* (arc-misc5) record_kept of ADPCM sectors: a sector whose stream Storm's coder makes again from its decoded samples alone
+ * (no exception) keeps nothing; its record's one byte "no markers after the last sample" is a parameter (The Frozen
+ * Throne's ten scenario maps: all their ADPCM sectors are such, and MPQ 2 counted that byte as kept). A sound coded from
+ * its own decoded samples, again until no exception is left (the coder's fixed point), gives record_kept 0; the original
+ * sound, whose sectors have exceptions, gives more than 0. */
+static void case_adpcm_kept(void)
+{
+    const vg_plugin *keep = P, *P2 = vg_plugin_find("MPQ", 2);
+    if (!P2) { CHECK(0); return; }
+    P = P2;
+    unsigned char *pcm = malloc(PCM_N);
+    memcpy(pcm, PCM1, PCM_N);
+    int fixed = 0;
+    uint64_t first = 0;
+    for (int round = 0; round < 8 && !fixed; ++round) {
+        mf f[] = { { "Sound\\mono.wav", pcm, PCM_N, FE | FC | FX | FK, 'a', 1 } };
+        ptest_buf a = make_mpq(f, 1, 1, 0, 0), c, r;
+        char stats[256] = "";
+        listing l;
+        CHECK(do_list(a.p, a.n, &l, stats) == VG_OK && do_decode(a.p, a.n, &c, &r, stats) == VG_OK);
+        unsigned long long ex = 0, smp = 0;
+        const char *q = strstr(stats, "ADPCM exceptions ");
+        CHECK(q && sscanf(q, "ADPCM exceptions %llu of %llu", &ex, &smp) == 2 && smp > 0);
+        ptest_mem rm;
+        vg_reader rr = ptest_reader(&rm, r.p, r.n);
+        const uint64_t k = P2->record_kept(&rr);
+        if (round == 0) { first = k; CHECK(ex > 0 && k > 0 && k != UINT64_MAX); }
+        if (ex == 0) { fixed = 1; CHECK(k == 0); fprintf(stderr, "  ADPCM with no exception (round %d): record_kept 0 (the first round's %llu)\n", round, (unsigned long long)first); }
+        const lmember *m = find_member(&l, "Sound/mono.wav");
+        CHECK(m && m->size == PCM_N && m->at + m->size <= c.n);
+        if (m && m->size == PCM_N && m->at + m->size <= c.n) memcpy(pcm, c.p + m->at, PCM_N);   /* the decoded samples, coded again */
+        free_listing(&l);
+        free(a.p); free(c.p); free(r.p);
+    }
+    CHECK(fixed);
+    free(pcm);
+    P = keep;
+}
+
 int main(int argc, char **argv)
 {
     P = vg_plugin_find("MPQ", 1);
@@ -593,6 +632,7 @@ int main(int argc, char **argv)
     fprintf(stderr, "MPQ version 2\n");
     case_sparse();
     case_mpq2();
+    case_adpcm_kept();
     for (int i = 1; i < argc; ++i) real_file(argv[i], NULL);
     P = vg_plugin_find("MPQ", 2);
     for (int i = 1; i < argc; ++i) real_file(argv[i], NULL);

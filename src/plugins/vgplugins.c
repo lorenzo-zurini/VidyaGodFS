@@ -696,6 +696,11 @@ extern const vg_plugin vg_plugin_innosetup2;
 extern const vg_plugin vg_plugin_hpi2;
 extern const vg_plugin vg_plugin_eaabk4;
 /* (end arc-misc4) */
+/* arc-misc5 */
+extern const vg_plugin vg_plugin_cab13;
+extern const vg_plugin vg_plugin_gaf;
+extern const vg_plugin vg_plugin_rnc4;
+/* (end arc-misc5) */
 /* (end archives-1221) */
 const vg_plugin *const vg_plugins[] = {
     &vg_plugin_acbao,
@@ -761,6 +766,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_cab10,
     &vg_plugin_cab11,
     &vg_plugin_cab12,
+    &vg_plugin_cab13,   /* arc-misc5 */
     &vg_plugin_casc,
     &vg_plugin_casc2,
     &vg_plugin_ccd,
@@ -857,6 +863,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_fr32,
     &vg_plugin_fsb,
     &vg_plugin_fuze,
+    &vg_plugin_gaf,   /* arc-misc5 */
     &vg_plugin_gcm,
     &vg_plugin_gcm2,
     &vg_plugin_gitpack,
@@ -1040,6 +1047,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_rnc,
     &vg_plugin_rnc2,
     &vg_plugin_rnc3,
+    &vg_plugin_rnc4,   /* arc-misc5 */
     &vg_plugin_rofs,
     &vg_plugin_rofs2,
     &vg_plugin_rolbig,
