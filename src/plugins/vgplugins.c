@@ -685,6 +685,9 @@ extern const vg_plugin vg_plugin_vise2;
 /* arc-zipmakers */
 extern const vg_plugin vg_plugin_zip11;
 /* (end arc-zipmakers) */
+/* arc-winhelp2 */
+extern const vg_plugin vg_plugin_winhelp5;
+/* (end arc-winhelp2) */
 /* (end archives-1221) */
 const vg_plugin *const vg_plugins[] = {
     &vg_plugin_acbao,
@@ -1128,6 +1131,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_winhelp2,
     &vg_plugin_winhelp3,
     &vg_plugin_winhelp4,
+    &vg_plugin_winhelp5,
     &vg_plugin_wise,
     &vg_plugin_wise2,
     &vg_plugin_wise3,

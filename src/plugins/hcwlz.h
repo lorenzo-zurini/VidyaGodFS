@@ -43,8 +43,34 @@ extern "C" {
 
 /* The stream Help Workshop writes for dec[0, dn) (lit: dn flags, nonzero = held out, or NULL), with no match within 18
  * of endlim (dn or 16384, see rule 7), into out (room: cap). Its length; more than cap when it does not fit (nothing past
- * cap written); SIZE_MAX out of memory. */
+ * cap written); SIZE_MAX out of memory. (WINHELP 4's rules, kept as they are: WINHELP 5 still makes these streams.) */
 size_t hcwlz_encode(const unsigned char *dec, const unsigned char *lit, size_t dn, size_t endlim, unsigned char *out, size_t cap);
+
+/* THE SECOND SET OF RULES (arc-winhelp2, 12-29; WINHELP 5), found the same way (black-box runs of hcrtf.exe 4.03 under
+ * Wine on our own crafted RTF, and the first disagreement of each real stream minimised; nothing read or disassembled).
+ * They replace rules 5 and 6 above and add three; rules 1 to 4 and 7 stay:
+ *  5'. What the tree can read past the inserted position r: the bytes up to r + 1 always; a byte at q > r + 1 only when
+ *     the position q - 4,096 exists and was not held out (the compiler keeps one note per place of its 4,096-byte
+ *     window and writes it as each position comes; a note ahead of r + 1 is still the one written 4,096 positions
+ *     before, and at the start of a block nothing is written yet). A byte it cannot read is "unwritten": below every
+ *     byte and equal to none. A match's source may run past r only over bytes it can read, r + 1 included. This one
+ *     rule gives WINHELP 4's first-4,095-bytes overlap limit (rule 5) and the overlapping matches the compiler still
+ *     limits later: a source running over the place, 4,096 back, of an earlier record's held-out head. Found with
+ *     runs of one letter placed after the first 4 KiB of a block of many short paragraphs: each limited run ended
+ *     exactly 4,096 bytes after the first byte of a record's head (tools/runscan.py).
+ *  6'. Held-out bytes (lit; also, new here, the record-type byte of a topic header record, the 2 before its 28 held
+ *     bytes, which the compiler writes with them: a whole topic header record's first data is held out): never coded
+ *     but as literals, no string starts at one, no match runs through one. In the tree's comparisons the key's bytes are
+ *     plain values (a held-out byte of the key compares as its value); a node's held-out byte orders just below its own
+ *     value: equal to the key's byte, the key goes right. Found by flipping each held-out comparison of a real stream's
+ *     prefix in turn (tools/flipsearch.py): every fix was a topic header's type byte in the tree, or a held key byte
+ *     compared by value.
+ *  8. The match chosen is the first node met with the most bytes equal as the tree compared them (stopping only where
+ *     it can no longer read the node's bytes, rule 5'), not as the match may take them: a candidate equal through a
+ *     key's held-out byte wins over an earlier one that differs there, and is then cut at the held-out byte. Found with
+ *     ties at a record's head: the compiler takes the candidate whose next byte equals the head's first one.
+ * dijoy.hlp, H3CCMPED.HLP and every probe of WINHELP 4 are made by these rules too. */
+size_t hcwlz_encode5(const unsigned char *dec, const unsigned char *lit, size_t dn, size_t endlim, unsigned char *out, size_t cap);
 
 #ifdef __cplusplus
 }
