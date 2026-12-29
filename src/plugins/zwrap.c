@@ -341,12 +341,13 @@ static int wrap_list(const vg_reader *c, vg_member_fn fn, void *user, char *err,
     return rc;
 }
 
-static int wrap_decode(const vg_reader *c, vg_writer *content, vg_writer *record, char *err, size_t errlen)
+static int wrap_decode_x(const vg_reader *c, vg_writer *content, vg_writer *record, int v3, char *err, size_t errlen)
 {
     wrap w;
     if (!wrap_find(c, &w)) { sr_seterr(err, errlen, "zlibwrap: not a header and one deflate stream to the end"); return VG_ERR; }
     int rc = VG_ERR;
-    dstats x = { vgz_search_new(), 0, 0, 0, 0 };
+    /* (version 3: zlib 1.0's engines searched too, and the stream made again exactly or the file refused) */
+    dstats x = { v3 ? vgz_search_new_flags(VGZ_OLD_ZLIB) : vgz_search_new(), 0, 0, v3, 0 };
     sr_build *b = sr_build_new(&SP_WRAP, content, record, NULL, 0, err, errlen);
     if (!b || !x.zs) { if (b) sr_seterr(err, errlen, "zlibwrap: out of memory"); goto done; }
     if (sr_raw(b, c, 0, w.h, err, errlen) != VG_OK) goto done;
@@ -359,6 +360,18 @@ done:
     sr_build_free(b);
     if (x.zs) vgz_search_free(x.zs);
     return rc;
+}
+
+static int wrap_decode(const vg_reader *c, vg_writer *content, vg_writer *record, char *err, size_t errlen)
+{
+    return wrap_decode_x(c, content, record, 0, err, errlen);
+}
+
+/* (ZLIBWRAP 3, zwsync.c) version 1's kind of file with no fallback and zlib 1.0's engines */
+int vg_zwrap_decode3(const vg_reader *c, vg_writer *content, vg_writer *record, char *err, size_t errlen);
+int vg_zwrap_decode3(const vg_reader *c, vg_writer *content, vg_writer *record, char *err, size_t errlen)
+{
+    return wrap_decode_x(c, content, record, 1, err, errlen);
 }
 
 /* ---- IESAV ------------------------------------------------------------------------------------------------------- */

@@ -1901,6 +1901,12 @@ static int enc_block(enc *E, uint64_t g, char *err, size_t errlen)
         /* 'CK', then the block's unit: its stream may reach back into the folder's bytes before it */
         vgu_unit u = { B->seg_at, B->seg_at + B->seg_n, F->ustart + B->uoff, B->cbUncomp, B->uoff < CAB_FRAME ? B->uoff : CAB_FRAME,
                        B->cbData - 2, B->cbData - 2 - B->tail, NULL, 0 };
+        {
+            /* (version 11's units) an MSZIP unit of body version 2 warms up from up to VGU_MS_WARM_MAX blocks before it */
+            uint8_t kv[2];
+            if (B->seg_n >= 2 && rread(E->record, B->seg_at, kv, 2) == 0 && kv[0] == VGU_MSZIP && kv[1] == 2)
+                u.hist_n = B->uoff < (uint64_t)VGU_MS_WARM_MAX * CAB_FRAME ? B->uoff : (uint64_t)VGU_MS_WARM_MAX * CAB_FRAME;
+        }
         char why[512];
         pl[0] = 'C'; pl[1] = 'K';
         if (vgu_cursor_open(E->uc, E->content, E->record, &u, why, sizeof why) || vgu_cursor_read(E->uc, 0, pl + 2, B->cbData - 2, why, sizeof why))
@@ -2351,7 +2357,10 @@ static int dec_folder(dec *D, uint32_t f)
          * the folder's last 32 KiB carried from one block to the next as the stream's history */
         unsigned char *hist = malloc(CAB_FRAME), *next = malloc(CAB_FRAME);
         size_t nhist = 0, nnext = 0;
-        if (!hist || !next) { free(hist); free(next); return fail(D->err, D->errlen, "out of memory"); }
+        /* (version 11) the folder's last VGU_MS_WARM_MAX blocks, the history Microsoft's MSZIP warms up from */
+        unsigned char *fh = D->nofb == 3 ? malloc((size_t)VGU_MS_WARM_MAX * CAB_FRAME) : NULL;
+        size_t nfh = 0;
+        if (!hist || !next || (D->nofb == 3 && !fh)) { free(hist); free(next); free(fh); return fail(D->err, D->errlen, "out of memory"); }
         vg_writer cw = { D, dw_content }, rw = { D, dw_record };
         int rc = VG_OK, ms_prev = 0;   /* (version 10: the block before was Microsoft's MSZIP: it is tried first) */
         I->pay_at = D->recn;
@@ -2364,11 +2373,13 @@ static int dec_folder(dec *D, uint32_t f)
             memr m = { pl + 2 };
             vg_reader pr = { &m, B->cbData - 2, memr_read };
             vgu_decode_args a = { &pr, 0, B->cbData - 2, B->cbUncomp, nhist ? hist : NULL, nhist, &cw, &rw, D->recn, NULL, NULL, D->zs, next, &nnext };
+            if (D->nofb == 3) { a.history = nfh ? fh : NULL; a.nhistory = nfh; }
             vgu_decode_result res;
             uint64_t rec0 = D->recn;
             char why[512];
             int dr;
-            if (D->nofb == 2) dr = vgu_decode_exact_with(&a, VGU_X_MS | (ms_prev ? VGU_X_MS_FIRST : 0), &res, why, sizeof why);
+            if (D->nofb == 3) dr = vgu_decode_exact_with(&a, VGU_X_MS | VGU_X_MS2 | (ms_prev ? VGU_X_MS_FIRST : 0), &res, why, sizeof why);
+            else if (D->nofb == 2) dr = vgu_decode_exact_with(&a, VGU_X_MS | (ms_prev ? VGU_X_MS_FIRST : 0), &res, why, sizeof why);
             else dr = D->nofb ? vgu_decode_exact(&a, &res, why, sizeof why) : vgu_decode(&a, &res, why, sizeof why);
             if (dr != VG_OK) {
                 /* (version 9: the zlib family's units only, the only exact MSZIP path version 8 has) */
@@ -2385,8 +2396,15 @@ static int dec_folder(dec *D, uint32_t f)
             if (dec_check_block(D, f, g)) { rc = VG_ERR; break; }
             unsigned char *t = hist; hist = next; next = t;
             nhist = nnext;
+            if (fh) {
+                /* (version 11) the block's bytes onto the folder's history: the last cbUncomp of the window after it */
+                const size_t nb = B->cbUncomp < nhist ? B->cbUncomp : nhist, cap = (size_t)VGU_MS_WARM_MAX * CAB_FRAME;
+                if (nfh + nb > cap) { memmove(fh, fh + (nfh + nb - cap), cap - nb); nfh = cap - nb; }
+                memcpy(fh + nfh, hist + nhist - nb, nb);
+                nfh += nb;
+            }
         }
-        free(hist); free(next);
+        free(hist); free(next); free(fh);
         return rc;
     }
     /* LZX: MAKECAB 1.00 first (while every LZX folder before this one was made again by it), the tokens otherwise */
@@ -2895,6 +2913,33 @@ const vg_plugin vg_plugin_cab10 = {
     "Microsoft Cabinet (MSCF): as version 9 (no fallback, cut short refused), and MSZIP blocks Microsoft's own compressor "
     "made, made again exactly from the block before each",
     cab_recognise9, cab_list9, cab_decode10, cab_encoded_size8, cab_encoder_open9, cab_encode, enc_close,
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = cab_record_kept8
+};
+
+/* VERSION 11 (arc-deflatezoo, 29 December): version 10's exact paths (stored folders, the zlib family's MSZIP units,
+ * MAKECAB 1.00's and ITSS's LZX, Microsoft's MSZIP from the block before, a set joined, the cut-short refusal), and the
+ * rest of Microsoft's MSZIP: a match at a block's end compares bytes past the block that the cabinet does not hold, and
+ * they are not kept bytes but the compressor's: 0x03 in the DirectX 9.0c redistributables' cabinets (2004: BDA, BDANT,
+ * BDAXP, DirectX, dxnt), 0x00 in the August 2005 SDK's; and a block can need two or more blocks of warm-up (its chains
+ * depend on the matches of the blocks before); DirectX 7's (2000) compares the block before's bytes at the same offsets
+ * (a reused 32 KiB input buffer). Each MSZIP block is tried as version 10 tries it, then with the end byte 0x03, then
+ * 0x00, then the block before's bytes, each with 1, 2 and 4 blocks of warm-up; the unit (kind 8, body version 2) names the byte and the
+ * warm-up, and its history is up to 4 blocks of the folder before it (the encoder gives that to every unit of body
+ * version 2, 32 KiB to every other). Found on Rise of Legends' eight DirectX cabinets (dizip.h). The record is version
+ * 10's layout. record_kept: 0 for kinds 2 and 8. */
+static int cab_decode11(const vg_reader *container, vg_writer *content, vg_writer *record, char *err, size_t errlen)
+{
+    uint64_t need;
+    if (cab_cut(container, &need)) { vg_cut_short(err, errlen, need, container->size); return VG_ERR; }
+    return cab_decode_vx(container, content, record, 1, err, errlen, 1, 4, 3);
+}
+
+const vg_plugin vg_plugin_cab11 = {
+    VG_PLUGIN_ABI, "CAB", 11,
+    "Microsoft Cabinet (MSCF): as version 10 (no fallback, cut short refused), with Microsoft's MSZIP made again exactly "
+    "at a block's end too (the byte its compressor compares past the block, and a longer warm-up, named in the record)",
+    cab_recognise9, cab_list9, cab_decode11, cab_encoded_size8, cab_encoder_open9, cab_encode, enc_close,
     0, NULL, NULL, NULL, NULL   /* no side inputs */,
     .record_kept = cab_record_kept8
 };
