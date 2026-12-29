@@ -35,6 +35,14 @@
  * taken afresh. A block made from the block before as warm-up equals the continuous run (the chains reach back at
  * most 32506 bytes). The last match of a block can still differ: it may reach past the block's end, where the
  * compressor compares bytes left in its memory that the cabinet does not hold (see dizip.c and the report).
+ * THE BYTES PAST A BLOCK'S END (29 December): they are not the cabinet's. Measured on the 37 blocks of Rise of Legends'
+ * DirectX cabinets (BDA, BDANT, BDAXP, DirectX, dxnt) that the stale window does not make: a match reaching past the
+ * end compares the byte 0x03 there (every one of them needs exactly 0x03, the rest of a fill of 0x03 explains them all
+ * with the run continuous), while the August 2005 SDK's cabinets compare 0x00. ms_past names that byte (0x03 + 1 or
+ * 0x00 + 1), or 0 for the old reading of the stale window. A block's warm-up can also be longer than one block
+ * (dizip_new_hist with 2, 3, ... blocks of history): the chains depend on the matches of the blocks before, which a
+ * one-block warm-up can choose otherwise (DirectX block 669 needs two). Neither is a kept byte: a cabinet's record
+ * names the byte and the warm-up.
  *
  * STREAMING. The encoder pulls its content in order and gives the stream a piece at a time; it holds Info-ZIP's state
  * (a 64 KiB window, 32 Ki chain links and 2^hash_bits heads, one block's symbols): under 400 KiB. A stream is made
@@ -61,6 +69,8 @@ typedef struct dizip_params {
     uint32_t read16;       /* 0 or 1 */
     uint32_t ms;           /* 1: Microsoft's MSZIP compressor (below); level 9, undeterm and read16 0 */
     uint32_t lazy;         /* 1: the lazy deflate() whatever the level (levels 1..3 otherwise use deflate_fast) */
+    uint32_t ms_past;      /* (MSZIP, arc-deflatezoo 29 December) what a match at a block's end compares past the block:
+                              0: the window's own stale bytes, as before; v + 1: the byte v (below) */
 } dizip_params;
 
 /* 1 when this build makes streams with these parameters */

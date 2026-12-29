@@ -222,6 +222,11 @@ int vgu_decode_exact_7z(const vgu_decode_args *a, vgu_decode_result *res, char *
                            encoder tried after the family for such a block */
 #define VGU_X_MS_FIRST 16u /* with VGU_X_MS: MSZIP before the family (a CAB folder whose block before was Microsoft's;
                               the unit is the same whichever comes first, unless both make the stream) */
+#define VGU_X_MS2 32u   /* (arc-deflatezoo, CAB 11) with VGU_X_MS: a block's history is up to VGU_MS_WARM_MAX blocks of its
+                           folder before it (a multiple of 32768 bytes), and Microsoft's MSZIP is tried as before (the
+                           stale window, one block of warm-up), then with the byte past a block's end 0x03, then 0x00, each
+                           with 1, 2 and 4 blocks of warm-up (dizip.h's ms_past): a kind 8 unit of body version 2 */
+#define VGU_MS_WARM_MAX 4u
 int vgu_decode_exact_with(const vgu_decode_args *a, unsigned encoders, vgu_decode_result *res, char *err, size_t errlen);
 
 /* Where a unit is, for an encoder. */

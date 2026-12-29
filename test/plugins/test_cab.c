@@ -189,7 +189,9 @@ static int lzx_hand(const uint8_t *d, uint32_t n, uint32_t wbits, const int *typ
 /* ---------------------------------------------------------------------------------------------------------------- */
 /* a small MSCF writer                                                                                                */
 
-enum { T_STORED, T_MSZIP, T_LZX, T_LZX_HAND, T_MSZIP_ZLIB, T_MSZIP_MS };   /* (T_MSZIP_MS: Microsoft's compressor, dizip.h) */
+enum { T_STORED, T_MSZIP, T_LZX, T_LZX_HAND, T_MSZIP_ZLIB, T_MSZIP_MS, T_MSZIP_MS_PAST };   /* (T_MSZIP_MS: Microsoft's compressor, dizip.h;
+                                                                                   T_MSZIP_MS_PAST: the same reading the byte wbits - 1 past a
+                                                                                   block's end, warmed up from 4 blocks) */
 typedef struct tfolder {
     int type; uint32_t wbits; uint8_t *data; uint32_t n;   /* (T_MSZIP_ZLIB: wbits is zlib's level) */
     int mszip_flags;            /* per block: flags of mszip_block, cycled (T_MSZIP_ZLIB: 1 = the previous 32 KiB as the
@@ -224,11 +226,11 @@ static uint8_t *make_cab(const tfolder *fo, int nf, const tfile *fi, int nfi, co
     /* the payloads first */
     for (int f = 0; f < nf; f++) {
         const tfolder *F = &fo[f];
-        if (F->type == T_MSZIP_MS) {
-            /* each block made by Microsoft's MSZIP compressor from the block before it */
-            dizip_params mp = { 9, 15, 15, 0, 0, 1, 0 };
+        if (F->type == T_MSZIP_MS || F->type == T_MSZIP_MS_PAST) {
+            /* each block made by Microsoft's MSZIP compressor from the block before it (or the 4 before it) */
+            dizip_params mp = { 9, 15, 15, 0, 0, 1, 0, F->type == T_MSZIP_MS_PAST ? F->wbits : 0 };
             for (uint32_t s = 0; s < F->n; s += 32768) {
-                uint32_t e = s + 32768 < F->n ? s + 32768 : F->n, hist = s ? 32768 : 0;
+                uint32_t e = s + 32768 < F->n ? s + 32768 : F->n, hist = F->type == T_MSZIP_MS_PAST ? (s < 4 * 32768 ? s : 4 * 32768) : s ? 32768 : 0;
                 uint8_t *pl = malloc(70000);
                 size_t pn = 2;
                 pl[0] = 'C'; pl[1] = 'K';
@@ -309,7 +311,7 @@ static uint8_t *make_cab(const tfolder *fo, int nf, const tfile *fi, int nfi, co
     size_t at = dat;
     for (int f = 0; f < nf; f++) {
         const tfolder *F = &fo[f];
-        unsigned type = F->type == T_STORED ? 0 : F->type == T_MSZIP || F->type == T_MSZIP_ZLIB || F->type == T_MSZIP_MS ? 1 : 3 | F->wbits << 8;
+        unsigned type = F->type == T_STORED ? 0 : F->type == T_MSZIP || F->type == T_MSZIP_ZLIB || F->type == T_MSZIP_MS || F->type == T_MSZIP_MS_PAST ? 1 : 3 | F->wbits << 8;
         bu32(&h, (uint32_t)at); bu16(&h, (unsigned)H[f].count); bu16(&h, type);
         for (uint32_t i = 0; i < o->resF; i++) bu8(&h, 0x10 + (unsigned)f + i);
         for (int k = 0; k < H[f].count; k++) at += 8 + o->resD + H[f].n[k];
@@ -1143,6 +1145,97 @@ static void test_cab10(void)
     P = keep;
 }
 
+/* CAB 11: Microsoft's MSZIP reading the byte past a block's end (0x03, as the DirectX 9.0c redistributables' cabinets;
+ * 0x00, as the August 2005 SDK's) with up to 4 blocks of warm-up. Each block of the folder below ends with a trap: its
+ * last 6 bytes occur twice before, once followed by the byte the compressor reads past the end (far) and once by what
+ * the stale window holds there (near), so the last match is the far one only when the compressor reads that byte. CAB 10 refuses such a cabinet; CAB 11 makes it again from a record
+ * of parameters and sizes (kind 8 units of body version 2), and makes version 10's cabinets too. */
+static void put_traps(uint8_t *d, uint32_t n, uint8_t past)
+{
+    static const uint8_t T[6] = { 'Q', 'W', 'E', 'R', 'T', 'Y' };
+    for (uint32_t s = 0; s + 32768 <= n; s += 32768) {
+        if (d[s] == 0x03 || d[s] == 0x00) d[s] = 'a';
+        memcpy(d + s + 1000, T, 6); d[s + 1006] = past;           /* far: what the compressor reads past the end */
+        memcpy(d + s + 30000, T, 6); d[s + 30006] = d[s];         /* near: what the stale window holds there */
+        d[s + 32768 - 7] = (uint8_t)(0x80 + (s >> 15));           /* (a byte no match starts with) */
+        memcpy(d + s + 32768 - 6, T, 6);                          /* the block's end */
+    }
+}
+
+static void test_cab11(void)
+{
+    const vg_plugin *keep = P, *C10 = vg_plugin_find("CAB", 10), *C11 = vg_plugin_find("CAB", 11);
+    CHECK(C10 && C11 && C11->version == 11);
+    if (!C10 || !C11) return;
+    uint32_t N = 6 * 32768 + 5000;
+    uint8_t *text = malloc(N), *mix = malloc(N);
+    gen(mix, N, 3);
+    topts o; memset(&o, 0, sizeof o);
+    for (int pv = 0; pv < 2; pv++) {
+        const uint32_t past = pv ? 0x00 + 1 : 0x03 + 1;
+        gen(text, N, 0);
+        put_traps(text, N, (uint8_t)(past - 1));
+        tfolder fo[2] = { { T_MSZIP_MS_PAST, past, text, N, 0, 0, 0, 0 }, { T_MSZIP_ZLIB, 6, mix, N, 1, 0, 0, 0 } };
+        tfile fi[2] = { { "dx/bda.ax", 0, 0, N, 0x20 }, { "dx/bda.inf", 1, 0, N, 0x20 } };
+        size_t n;
+        uint8_t *cab = make_cab(fo, 2, fi, 2, &o, &n);
+        rt R; memset(&R, 0, sizeof R);
+        P = C11;
+        if (roundtrip(cab, n, pv ? "CAB 11: 0x00 past the ends" : "CAB 11: 0x03 past the ends", 0, 64, &R)) {
+            CHECK(member_is(&R, "dx/bda.ax", text, N) && member_is(&R, "dx/bda.inf", mix, N));
+            ptest_mem km;
+            vg_reader kr = ptest_reader(&km, R.r.p, R.r.n);
+            CHECK(C11->record_kept(&kr) == 0);
+            CHECK(R.r.n < 800);
+            int v2 = 0, named = 0;
+            for (size_t i = 0; i + 2 < R.r.n; i++) if (R.r.p[i] == 8 && R.r.p[i + 1] == 2) { v2++; named += R.r.p[i + 2] == past; }
+            CHECK(v2 >= 6 && named >= 1);
+            fprintf(stderr, "  CAB 11 (byte %02x past the ends): %zu bytes, record %zu, %d units of body version 2\n", past - 1, n, R.r.n, v2);
+            /* a unit naming another byte: refused at encode, never other bytes */
+            for (size_t i = 0; i + 2 < R.r.n; i++)
+                if (R.r.p[i] == 8 && R.r.p[i + 1] == 2 && R.r.p[i + 2] == past) {
+                    ptest_buf bad = { 0 };
+                    ptest_buf_write(&bad, R.r.p, R.r.n);
+                    bad.p[i + 2] = (uint8_t)(past == 4 ? 1 : 4);
+                    char err[512] = "";
+                    ptest_mem cm, rm;
+                    vg_reader cr = ptest_reader(&cm, R.c.p, R.c.n), rr = ptest_reader(&rm, bad.p, bad.n);
+                    void *en = C11->encoder_open(&cr, &rr, err, sizeof err);
+                    int same = 0;
+                    if (en) {
+                        uint8_t *o2 = malloc(n);
+                        int r = C11->encode(en, 0, o2, n, err, sizeof err);
+                        same = r == VG_OK && memcmp(o2, cab, n) == 0;
+                        free(o2);
+                        C11->encoder_close(en);
+                    }
+                    CHECK(!same);
+                    free(bad.p);
+                    break;
+                }
+        }
+        rt_free(&R);
+        P = C10;
+        CHECK(decode_refused(cab, n, "Microsoft"));
+        P = C11;
+        CHECK(decode_refused(cab, n - 100, "cut short"));
+        free(cab);
+    }
+    /* version 10's cabinet (the block before as warm-up, the stale window): made again by version 11 too */
+    {
+        uint32_t M = 150000;
+        tfolder f3[2] = { { T_MSZIP_MS, 0, mix, M, 0, 0, 0, 0 }, { T_STORED, 0, text, 40000, 0, 0, 0, 0 } };
+        tfile i3[2] = { { "x.dll", 0, 0, M, 0 }, { "y.cat", 1, 0, 40000, 0 } };
+        size_t n3;
+        uint8_t *c3 = make_cab(f3, 2, i3, 2, &o, &n3);
+        rt A; memset(&A, 0, sizeof A);
+        P = C11; CHECK(roundtrip(c3, n3, "CAB 11: version 10's cabinet", 0, 8, &A));
+        rt_free(&A); free(c3);
+    }
+    free(text); free(mix);
+    P = keep;
+}
+
 int main(void)
 {
     const char *td = getenv("TMPDIR");
@@ -1516,6 +1609,7 @@ int main(void)
     test_set();
     test_set8();
     test_cab10();
+    test_cab11();
     {
         uint8_t *t = malloc(4000); gen(t, 4000, 0);
         test_lead(t, 4000);

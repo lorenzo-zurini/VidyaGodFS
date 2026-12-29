@@ -12872,7 +12872,7 @@ static std::vector<uint8_t> DzEncode(const std::string &T, int Which)
     return O;
 }
 
-TEST(arc_deflatezoo_gzip3_zip8_zip9_cab10_through_the_host) {
+TEST(arc_deflatezoo_gzip3_zip8_zip9_cab10_cab11_through_the_host) {
     std::mt19937 R(11);
     std::string T;
     static const char *const W[] = { "europa ", "dlc ", "gzip ", "fear ", "server ", "cabinet ", "directx ", "go\n" };
@@ -13001,6 +13001,9 @@ TEST(arc_deflatezoo_gzip3_zip8_zip9_cab10_through_the_host) {
         char E[256] = "";
         CHECK(C9 && C9->decode(&Rd, &CW, &RW, E, sizeof E) == VG_ERR);
     }
+    // CAB 11: the same cabinet (every path of CAB 10), its Microsoft units of body version 2
+    NxCoded C11 = NxRound("CAB", 11, C);
+    CHECK(C11.Ok && C11.C == Cb.C && C11.R.size() < 220);
 }
 
 // ==========================================================================
