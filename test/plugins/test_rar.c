@@ -1819,7 +1819,7 @@ static unsigned char *v10_text(size_t n, uint32_t seed)   /* the oracle script's
 }
 
 /* the oracle script's edge cases: a target behind 66 or 67 decoys that share 5 bytes with it (the chain's limit), a lazy
-   choice at its boundary (4 bytes 21 back, 5 bytes 41 or 42 back one byte on), a PPM long match of 127 or 128 bytes */
+   choice on both sides of its boundary (4 bytes 21 back, 5 bytes 40 or 44 back one byte on; at 42 the 4 bytes are a repeat), a PPM long match of 127 or 128 bytes */
 static unsigned char v10_b(uint32_t *x) { return (unsigned char)(v10_xs(x) >> 24); }
 static unsigned char *v10_chain(int ndec, uint32_t seed, size_t *len)
 {
@@ -1895,8 +1895,8 @@ static const struct v10ka {
       { { 'r', 10000, 7, M3_LZ, 10045, 0xcad5a13fu }, { 'r', 10000, 8, M3_LZ, 10060, 0xd745d5a2u } } },
     { "a target behind 66 decoys of 5 shared bytes, -m3 (found)", 3, 4096, 1, { { 'c', 66, 21, M3_LZ, 4307, 0xce187da5u } } },
     { "a target behind 67 decoys, -m3 (past the chain's limit)", 3, 4096, 1, { { 'c', 67, 21, M3_LZ, 4352, 0xfaa68d33u } } },
-    { "4 bytes 21 back, then 5 bytes 41 back, -m3 (lazy)", 3, 4096, 1, { { 'l', 41, 22, M3_LZ, 407, 0xe296dae3u } } },
-    { "4 bytes 21 back, then 5 bytes 42 back, -m3 (not lazy)", 3, 4096, 1, { { 'l', 42, 22, M3_LZ, 412, 0x9d81f633u } } },
+    { "4 bytes 21 back, then 5 bytes 40 back, -m3 (lazy)", 3, 4096, 1, { { 'l', 40, 22, M3_LZ, 405, 0xa7a88bbfu } } },
+    { "4 bytes 21 back, then 5 bytes 44 back, -m3 (not lazy)", 3, 4096, 1, { { 'l', 44, 22, M3_LZ, 410, 0x56f45ae4u } } },
     { "text with a 127-byte repeat on the grid, -m5 (PPM bytes)", 5, 4096, 1, { { 'e', 127, 23, M3_PPM, 614, 0x0b3c8ef7u } } },
     { "text with a 128-byte repeat on the grid, -m5 (PPM match code)", 5, 4096, 1, { { 'e', 128, 23, M3_PPM, 613, 0xf689065au } } },
 };
