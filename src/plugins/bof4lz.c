@@ -122,6 +122,7 @@ static int gen(void *state, sr_src *src, uint64_t i, const sr_seg *s, const unsi
     caplzh_exc *e;
     size_t ne;
     if (exc_read(rec, (size_t)s->r_n, &e, &ne)) { sr_seterr(err, errlen, "bof4lz: the exceptions do not read"); return VG_ERR; }
+    caplzh_variant(state, (int)s->arg);   /* (BOF4LZ 1: always 0; BOF4LZ 2: 0 or 1) */
     const size_t n = caplzh_encode(state, content, (size_t)s->c_n, e, ne, out, (size_t)s->n);
     free(e);
     if (n != s->n) { sr_seterr(err, errlen, "bof4lz: the stream is not made again"); return VG_ERR; }
@@ -252,13 +253,17 @@ const vg_plugin vg_plugin_bof4lz = {
 static uint64_t bof4lz_record_kept(const vg_reader *record) { return sr_record_kept(&SP, record, 0, NULL); }
 
 /* ---- arc-capcom (12-30): version 2, no exceptions (USER 12-28: no fallbacks). RECORD LAYOUT BOF4LZ/2: segrec with the
- * trailer magic "VGBF4LZ2", one K_LZ segment with NO record bytes (arg 0): the stream is caplzh_encode's from the content
- * alone, LZHUF.C's tree with its tie rule (version 1's exact path). A stream that needs an exception (Capcom's tool picks
- * another of several equally long places once its window drops bytes, past the first 4096 bytes: its tree's deletion
- * order is not known) is refused, and no SR_KEEP is written or read. record_kept: 0 for a record that reads. ---- */
+ * trailer magic "VGBF4LZ2", one K_LZ segment with NO record bytes, arg the TREE: 1 Capcom's (caplzh_variant: a deleted
+ * node replaced by its in-order successor, the bytes past the end the data's start again; found 12-30), tried first, or
+ * 0 LZHUF.C's with its tie rule (version 1's exact path). The stream is caplzh_encode's from the content alone. A stream
+ * neither tree makes is refused (today: those whose last item compared bytes past the end that are not known), and no
+ * SR_KEEP is written or read. record_kept: 0 for a record that reads. ---- */
 static int g_check2(const sr_seg *s, char *err, size_t errlen)
 {
-    if (g_check(s, err, errlen) != VG_OK) return VG_ERR;
+    if (s->arg > 1) { sr_seterr(err, errlen, "bof4lz: a segment's tree is neither 0 nor 1"); return VG_ERR; }
+    sr_seg t = *s;
+    t.arg = 0;
+    if (g_check(&t, err, errlen) != VG_OK) return VG_ERR;
     if (s->r_n != 0) { sr_seterr(err, errlen, "bof4lz: a segment keeps record bytes (version 2 keeps none)"); return VG_ERR; }
     return VG_OK;
 }
@@ -276,14 +281,23 @@ static int bof4lz_decode2(const vg_reader *c, vg_writer *content, vg_writer *rec
     const size_t n = (size_t)c->size;
     sr_build *b = NULL;
     w = caplzh_new();
-    if (!w || caplzh_exceptions(w, src, n, dec, dn, &e, &ne)) { sr_seterr(err, errlen, "bof4lz: out of memory"); goto done; }
-    if (ne) { sr_seterr(err, errlen, "bof4lz: no encoder here makes this stream (%zu choices differ from LZHUF.C's tree; Capcom's tool is not known)", ne); goto done; }
+    if (!w) { sr_seterr(err, errlen, "bof4lz: out of memory"); goto done; }
+    /* Capcom's tree (1) first, then LZHUF.C's (0: version 1's exact path) */
+    uint32_t tree = 2, ne1 = 0;
+    for (int v = 1; v >= 0 && tree == 2; --v) {
+        caplzh_variant(w, v);
+        free(e); e = NULL;
+        if (caplzh_exceptions(w, src, n, dec, dn, &e, &ne)) { sr_seterr(err, errlen, "bof4lz: out of memory"); goto done; }
+        if (v == 1) ne1 = (uint32_t)ne;
+        if (!ne) tree = (uint32_t)v;
+    }
+    if (tree == 2) { sr_seterr(err, errlen, "bof4lz: no encoder here makes this stream (%u choices differ from Capcom's tree, its last item most often; the bytes the tool compared past the end are not known)", (unsigned)ne1); goto done; }
     b = sr_build_new(&SP2, content, record, NULL, 0, err, errlen);
     if (!b) goto done;
-    int r = sr_check(b, sr_build_count(b), K_LZ, 0, src, n, dec, dn, NULL, 0, err, errlen);
+    int r = sr_check(b, sr_build_count(b), K_LZ, tree, src, n, dec, dn, NULL, 0, err, errlen);
     if (r < 0) goto done;
     if (!r) { sr_seterr(err, errlen, "bof4lz: the stream is not made again"); goto done; }
-    if (sr_put(b, K_LZ, 0, n, dec, dn, NULL, 0, err, errlen) != VG_OK) goto done;
+    if (sr_put(b, K_LZ, tree, n, dec, dn, NULL, 0, err, errlen) != VG_OK) goto done;
     rc = sr_finish(b, c->size, err, errlen);
 done:
     sr_build_free(b);

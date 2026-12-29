@@ -37,6 +37,8 @@ static void ka2_data(unsigned char *d)
     }
 }
 
+#define KA3_N 117961u
+#define KA3_CRC 0xae0e95a2u
 static int recog(const unsigned char *p, size_t n) { ptest_mem m; vg_reader r = ptest_reader(&m, p, n); return P->recognise(&r); }
 
 /* a texture of n bytes: runs, repeats and some noise */
@@ -129,6 +131,34 @@ static void version2(caplzh *w)
         CHECK(P2->record_kept(&rr) == UINT64_MAX);
     }
     free(c1.p); free(r1.p);
+    /* Capcom's tree (caplzh_variant 1): a texture of 262,144 bytes made by it, pinned by its CRC-32 (the value it gave when
+     * it made 1,375 of the game's streams); LZHUF.C's tree makes another stream of the same texture. Version 2 makes it
+     * with a record of layout only; version 1 keeps exceptions. */
+    {
+        unsigned char *t2 = texture(262144, 9), *s2 = malloc(600000), *s0 = malloc(600000);
+        caplzh_variant(w, 1);
+        size_t n1 = caplzh_encode(w, t2, 262144, NULL, 0, s2, 600000);
+        caplzh_variant(w, 0);
+        size_t n0 = caplzh_encode(w, t2, 262144, NULL, 0, s0, 600000);
+        if (getenv("BOF4_PRINT_KA")) fprintf(stderr, "  variant 1: %zu bytes, crc %08lx\n", n1, crc32(0, s2, (uInt)n1));
+        CHECK(n1 == KA3_N && crc32(0, s2, (uInt)n1) == KA3_CRC);
+        CHECK(n0 != n1 || memcmp(s0, s2, n1) != 0);
+        unsigned char *b2 = malloc(262144);
+        CHECK(caplzh_decode(w, s2, n1, b2, 262144, NULL, 1) == 262144 && memcmp(b2, t2, 262144) == 0);
+        free(b2);
+        P = P2;
+        CHECK(round_trip("v2 Capcom's tree", s2, n1, &c, &r, 20, stats));
+        { ptest_mem m; vg_reader rr = ptest_reader(&m, r.p, r.n); CHECK(P2->record_kept(&rr) == 0); }
+        free(c.p); free(r.p);
+        P = P1;
+        CHECK(do_decode(s2, n1, &c1, &r1, err) == VG_OK && strstr(err, " 0 exceptions") == NULL);
+        free(c1.p); free(r1.p);
+        /* LZHUF.C's stream of the same texture: version 2 makes it too (version 1's exact path, tree 0) */
+        P = P2;
+        CHECK(round_trip("v2 LZHUF.C's tree", s0, n0, &c, &r, 10, stats));
+        free(c.p); free(r.p);
+        free(t2); free(s2); free(s0);
+    }
     free(t); free(s);
     P = P1;
 }

@@ -43,6 +43,7 @@ struct caplzh {
     int prnt[T + N_CHAR];
     int son[T];
     unsigned char d_code[256], d_len[256];
+    int variant;                        /* (arc-capcom) 0: LZHUF.C's tree as BOF4LZ 1; 1: Capcom's (caplzh_variant) */
 };
 
 caplzh *caplzh_new(void)
@@ -58,6 +59,8 @@ caplzh *caplzh_new(void)
 }
 
 void caplzh_free(caplzh *w) { free(w); }
+
+void caplzh_variant(caplzh *w, int v) { w->variant = v ? 1 : 0; }
 
 /* ---- the adaptive Huffman tree --------------------------------------------------------------------------------------- */
 
@@ -260,9 +263,36 @@ static void insert_node(caplzh *w, int r)
     w->dad[p] = RNIL;
 }
 
+/* (arc-capcom) Capcom's tool: a node with two children is replaced by its in-order SUCCESSOR (the leftmost node of its
+ * right subtree), where LZHUF.C's DeleteNode takes the predecessor */
+static void delete_node_succ(caplzh *w, int p)
+{
+    int q;
+    if (w->dad[p] == RNIL) return;
+    if (w->lson[p] == RNIL) q = w->rson[p];
+    else if (w->rson[p] == RNIL) q = w->lson[p];
+    else {
+        q = w->rson[p];
+        if (w->lson[q] != RNIL) {
+            do { q = w->lson[q]; } while (w->lson[q] != RNIL);
+            w->lson[w->dad[q]] = w->rson[q];
+            w->dad[w->rson[q]] = w->dad[q];
+            w->rson[q] = w->rson[p];
+            w->dad[w->rson[p]] = q;
+        }
+        w->lson[q] = w->lson[p];
+        w->dad[w->lson[p]] = q;
+    }
+    w->dad[q] = w->dad[p];
+    if (w->rson[w->dad[p]] == p) w->rson[w->dad[p]] = q;
+    else w->lson[w->dad[p]] = q;
+    w->dad[p] = RNIL;
+}
+
 static void delete_node(caplzh *w, int p)
 {
     int q;
+    if (w->variant) { delete_node_succ(w, p); return; }
     if (w->dad[p] == RNIL) return;
     if (w->rson[p] == RNIL) q = w->lson[p];
     else if (w->lson[p] == RNIL) q = w->rson[p];
@@ -350,7 +380,7 @@ static void model_advance(model *m, size_t k)
         if (m->cur + 1 >= N) delete_node(w, (int)((m->cur + 1 - N) & (RN - 1)));
         const size_t in = m->cur + (size_t)F;
         const int at = (int)(in & (RN - 1));
-        w->text[at] = in < m->dn ? m->dec[in] : 0;
+        w->text[at] = in < m->dn ? m->dec[in] : w->variant ? m->dec[(in - m->dn) % m->dn] : 0;   /* (variant 1: the bytes past the end read the data from its start again) */
         if (at < F - 1) w->text[at + RN] = w->text[at];
         m->cur++;
         if (m->cur < m->dn) insert_node(w, (int)(m->cur & (RN - 1)));
