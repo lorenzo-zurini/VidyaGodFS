@@ -641,6 +641,10 @@ extern const vg_plugin vg_plugin_dk2wad3;
 extern const vg_plugin vg_plugin_icodf3;
 extern const vg_plugin vg_plugin_big4;
 /* (end arc-refpack-b) */
+/* arc-winhelp */
+extern const vg_plugin vg_plugin_winhelp3;
+extern const vg_plugin vg_plugin_winhelp4;
+/* (end arc-winhelp) */
 /* (end archives-1221) */
 const vg_plugin *const vg_plugins[] = {
     &vg_plugin_acbao,
@@ -1067,6 +1071,8 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_wim,
     &vg_plugin_winhelp,
     &vg_plugin_winhelp2,
+    &vg_plugin_winhelp3,
+    &vg_plugin_winhelp4,
     &vg_plugin_wise,
     &vg_plugin_wise2,
     &vg_plugin_wise3,
