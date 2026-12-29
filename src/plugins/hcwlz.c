@@ -164,3 +164,125 @@ size_t hcwlz_encode(const unsigned char *dec, const unsigned char *lit, size_t d
     free(h.l); free(h.r); free(h.d);
     return o;
 }
+
+/* ---- WINHELP 5's rules (arc-winhelp2, 12-29): rules 5', 6' and 8 of hcwlz.h ---------------------------------------- */
+
+/* can the compiler read the byte at q while inserting r? (rule 5': up to r + 1 always; past it only where the
+ * position WIN before was a plain one) */
+static int readable5(const hz *h, long r, long q) { return q <= r + 1 || (q - WIN >= 0 && !held(h, q - WIN)); }
+
+/* inserts position r; the chosen match in *mpos, *mlen (rules 1 to 4, 5', 6', 8) */
+static void insert5(hz *h, long r, long *mpos, long *mlen)
+{
+    const long NIL = h->n;
+    *mpos = 0;
+    *mlen = 0;
+    if (held(h, r) || r >= h->dn) return;
+    long p = NIL + 1 + h->dec[r], ml = 0, mp = 0, best = 0;
+    int cmp = 1;
+    h->r[r] = h->l[r] = (int)NIL;
+    for (;;) {
+        if (cmp >= 0) {
+            if (h->r[p] != NIL) p = h->r[p];
+            else { h->r[p] = (int)r; h->d[r] = (int)p; break; }
+        } else {
+            if (h->l[p] != NIL) p = h->l[p];
+            else { h->l[p] = (int)r; h->d[r] = (int)p; break; }
+        }
+        int i;
+        for (i = 1; i < FT; i++) {
+            long kq = r + i, nq = p + i;
+            if (kq >= h->dn || nq >= h->dn) {   /* past the data: above every byte, equal only to itself */
+                if (kq >= h->dn && nq >= h->dn) continue;
+                cmp = kq >= h->dn ? 1 : -1;
+                break;
+            }
+            if (!readable5(h, r, nq)) { cmp = 1; break; }   /* unwritten: below every byte */
+            int kv = (signed char)h->dec[kq], nv = (signed char)h->dec[nq];
+            if (kv != nv) { cmp = kv > nv ? 1 : -1; break; }
+            if (held(h, nq)) { cmp = 1; break; }            /* a node's held-out byte: just below its value */
+        }
+        /* rule 8: the candidate's length as compared, cut only where the source runs past r onto a byte the compiler
+         * cannot read; the match it gives is then cut at a held-out byte of either string */
+        long cmpd = i;
+        for (long j = r - p + 1; j < cmpd; j++)
+            if (!(p + j - WIN >= 0 && !held(h, p + j - WIN))) { cmpd = j; break; }
+        long take = cmpd;
+        for (long j = 0; j < take; j++)
+            if (held(h, r + j) || held(h, p + j)) { take = j; break; }
+        if (cmpd > best) { best = cmpd; mp = p; ml = take; }
+        if (i >= FT) {
+            /* rule 3: the equal node's right child replaced, or the new string left out */
+            long q = h->r[p];
+            if (q == NIL) { h->d[r] = (int)NIL; break; }
+            h->d[r] = (int)p; h->l[r] = h->l[q]; h->r[r] = h->r[q];
+            h->d[h->l[q]] = (int)r; h->d[h->r[q]] = (int)r;
+            h->r[p] = (int)r;
+            h->d[q] = (int)NIL;
+            break;
+        }
+    }
+    *mpos = mp;
+    *mlen = ml;
+}
+
+size_t hcwlz_encode5(const unsigned char *dec, const unsigned char *lit, size_t dn, size_t endlim, unsigned char *out, size_t cap)
+{
+    if (dn > (size_t)1 << 30) return SIZE_MAX;
+    hz h;
+    h.n = (long)dn;
+    h.dec = dec;
+    h.lit = lit;
+    h.dn = (long)dn;
+    size_t cells = dn + 258;
+    h.l = malloc(cells * sizeof *h.l);
+    h.r = malloc(cells * sizeof *h.r);
+    h.d = malloc(cells * sizeof *h.d);
+    if (!h.l || !h.r || !h.d) { free(h.l); free(h.r); free(h.d); return SIZE_MAX; }
+    for (size_t i = 0; i < cells; i++) { h.l[i] = h.r[i] = h.d[i] = (int)dn; }
+    size_t o = 0;
+    unsigned char grp[17];
+    size_t gn = 0;
+    unsigned flags = 0;
+    int bit = 8;
+    long mp = 0, ml = 0;
+    if (dn) insert5(&h, 0, &mp, &ml);
+    for (long k = 0; k < (long)dn;) {
+        if (bit == 8) {
+            if (gn) {
+                if (o < cap) { size_t m = gn > cap - o ? cap - o : gn; grp[0] = (unsigned char)flags; memcpy(out + o, grp, m); }
+                o += gn;
+            }
+            flags = 0; bit = 0; gn = 1;
+        }
+        long len = 1;
+        if (!held(&h, k) && ml >= 3 && !((size_t)k + F >= endlim)) {
+            long L = ml > F ? F : ml, d = k - mp;
+            if (L > (long)dn - k) L = (long)dn - k;
+            if (L >= 3 && d >= 1 && d <= WIN) {
+                unsigned code = (unsigned)(d - 1) | (unsigned)(L - 3) << 12;
+                grp[gn++] = (unsigned char)code;
+                grp[gn++] = (unsigned char)(code >> 8);
+                flags |= 1u << bit;
+                len = L;
+            }
+        }
+        if (len == 1) grp[gn++] = dec[k];
+        bit++;
+        for (long j = 1; j <= len; j++) {
+            long q = k + j;
+            if (q >= (long)dn) break;
+            if (q >= WIN) delete_node(&h, q - WIN);
+            long a, b;
+            insert5(&h, q, &a, &b);
+            if (j == len) { mp = a; ml = b; }
+        }
+        k += len;
+    }
+    if (gn) {
+        if (o < cap) { size_t m = gn > cap - o ? cap - o : gn; grp[0] = (unsigned char)flags; memcpy(out + o, grp, m); }
+        o += gn;
+    }
+    free(h.l); free(h.r); free(h.d);
+    return o;
+}
