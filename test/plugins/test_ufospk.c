@@ -4,7 +4,12 @@
  * places), the record a few bytes per code, a content with a pixel where the record skips refused; files that are not such pictures (fewer or more pixels, no end code, a byte
  * after it, an unknown code, only skips, a sprite pack's bytes) are not recognised; damaged files and records never crash.
  *
- * Extra arguments are real pictures to round-trip too (read only).
+ * Version 2 (arc-smallclosed): a picture coded in its maximal runs (as X-COM's packer codes it) is made again from its
+ * pixels alone, the record 16 bytes and record_kept 0; known answers written here by hand (a tiny picture's exact bytes);
+ * every other split (pieces of 37 pairs, a code of 0 pixels, a skip of a run that version 1 keeps) is refused; a record
+ * of version 1 is not read; hostile records and containers never crash.
+ *
+ * Extra arguments are real pictures to round-trip too (read only), through both versions.
  */
 #include "psimple.h"
 
@@ -102,6 +107,91 @@ static void case_pictures(void)
     free(s.p); free(x); free(a); free(pic);
 }
 
+static const vg_plugin *P2;
+
+/* the picture of version 2's known answer: background but for 3 pixel pairs, 2 of them together, across a row's end */
+static unsigned char *small_picture(void)
+{
+    unsigned char *p = calloc(1, 64000);
+    p[318] = 7; p[319] = 0;   /* pair 159 (the first row's last) */
+    p[320] = 0; p[321] = 5;   /* pair 160 (the next row's first): one run of 2 pairs with pair 159 */
+    p[63998] = 1;             /* the last pair */
+    return p;
+}
+
+static void case_version2(void)
+{
+    char err[256] = "";
+    /* the known answer: skip 159, pixels 2 (07 00 00 05), skip 31838, pixels 1 (01 00), end */
+    unsigned char *pic = small_picture();
+    static const unsigned char want[] = { 0xFF, 0xFF, 159, 0, 0xFE, 0xFF, 2, 0, 7, 0, 0, 5, 0xFF, 0xFF, 0x5E, 0x7C, 0xFE, 0xFF, 1, 0, 1, 0, 0xFD, 0xFF };
+    CHECK(31838 == 0x7C5E);
+    ptest_buf c, r;
+    CHECK(ps_round_trip(P2, "known answer", want, sizeof want, &c, &r, 20));
+    CHECK(c.n == 64000 && memcmp(c.p, pic, 64000) == 0);
+    CHECK(r.n == 16 && memcmp(r.p, "VGUFOSP2", 8) == 0);
+    {   /* the file comes from the pixels alone: the encoder's bytes are the known answer */
+        ptest_mem cm, rm;
+        vg_reader cr = ptest_reader(&cm, pic, 64000), rr = ptest_reader(&rm, r.p, r.n);
+        CHECK(P2->encoded_size(&cr, &rr, err, sizeof err) == sizeof want);
+        void *e = P2->encoder_open(&cr, &rr, err, sizeof err);
+        unsigned char got[sizeof want];
+        CHECK(e && P2->encode(e, 0, got, sizeof got, err, sizeof err) == VG_OK && memcmp(got, want, sizeof want) == 0);
+        if (e) P2->encoder_close(e);
+        ptest_mem km;
+        vg_reader kr = ptest_reader(&km, r.p, r.n);
+        CHECK(P2->record_kept && P2->record_kept(&kr) == 0);
+    }
+    /* a record of another layout: version 1's, or damaged */
+    {
+        ptest_buf c1, r1;
+        CHECK(ps_decode(P, want, sizeof want, &c1, &r1, err) == VG_OK);
+        ptest_mem cm, rm;
+        vg_reader cr = ptest_reader(&cm, c1.p, c1.n), rr = ptest_reader(&rm, r1.p, r1.n);
+        void *e = P2->encoder_open(&cr, &rr, err, sizeof err);
+        CHECK(e == NULL);
+        if (e) P2->encoder_close(e);
+        ptest_mem km;
+        vg_reader kr = ptest_reader(&km, r1.p, r1.n);
+        CHECK(P2->record_kept(&kr) == UINT64_MAX);
+        unsigned char x[16];
+        memcpy(x, r.p, 16); x[8] ^= 1;   /* another content size */
+        vg_reader xr = ptest_reader(&rm, x, 16);
+        e = P2->encoder_open(&cr, &xr, err, sizeof err);
+        CHECK(e == NULL);
+        if (e) P2->encoder_close(e);
+        free(c1.p); free(r1.p);
+    }
+    /* any other split of a picture is refused (version 1 keeps it) */
+    {
+        size_t n;
+        unsigned char *a = make_spk(pic, 1, 0, &n);   /* pixel runs of 1 pair */
+        CHECK(ps_recognise(P2, a, n) == 1);
+        ptest_buf c2, r2;
+        CHECK(ps_decode(P2, a, n, &c2, &r2, err) == VG_ERR);
+        CHECK(ps_decode(P, a, n, &c2, &r2, err) == VG_OK);
+        free(c2.p); free(r2.p); free(a);
+        unsigned char x[sizeof want + 4];
+        memcpy(x, "\xFF\xFF\x00\x00", 4); memcpy(x + 4, want, sizeof want);   /* a code of 0 pixels first */
+        CHECK(ps_decode(P2, x, sizeof x, &c2, &r2, err) == VG_ERR);
+        CHECK(ps_decode(P, x, sizeof x, &c2, &r2, err) == VG_OK);
+        free(c2.p); free(r2.p);
+    }
+    free(c.p); free(r.p); free(pic);
+    /* the big picture: maximal runs round-trip, pieces of 37 refused */
+    unsigned char *big = picture();
+    size_t n;
+    unsigned char *a = make_spk(big, 0xFFFF, 0, &n);
+    CHECK(ps_round_trip(P2, "picture, maximal runs", a, n, &c, &r, 100));
+    CHECK(r.n == 16 && c.n == 64000 && memcmp(c.p, big, 64000) == 0);
+    ps_hostile_record(P2, &c, &r, n, r.n, 300);
+    ps_hostile_container(P2, a, n, n, 300);
+    free(c.p); free(r.p); free(a);
+    a = make_spk(big, 37, 0, &n);
+    CHECK(ps_decode(P2, a, n, &c, &r, err) == VG_ERR);
+    free(c.p); free(r.p); free(a); free(big);
+}
+
 static void real(const char *path)
 {
     size_t n;
@@ -110,6 +200,10 @@ static void real(const char *path)
     ptest_buf c, r;
     CHECK(ps_round_trip(P, path, a, n, &c, &r, 50));
     fprintf(stderr, "  %s: %zu bytes, content %zu, record %zu\n", path, n, c.n, r.n);
+    free(c.p); free(r.p);
+    CHECK(ps_round_trip(P2, path, a, n, &c, &r, 50));
+    CHECK(r.n == 16);
+    fprintf(stderr, "  %s (version 2): record %zu\n", path, r.n);
     free(c.p); free(r.p); free(a);
 }
 
@@ -119,8 +213,13 @@ int main(int argc, char **argv)
     P = vg_plugin_find("UFOSPK", 1);
     CHECK(P != NULL);
     if (!P) return PTEST_DONE();
+    P2 = vg_plugin_find("UFOSPK", 2);
+    CHECK(P2 != NULL);
+    if (!P2) return PTEST_DONE();
     fprintf(stderr, "X-COM pictures\n");
     case_pictures();
+    fprintf(stderr, "version 2: maximal runs\n");
+    case_version2();
     for (int i = 1; i < argc; ++i) real(argv[i]);
     return PTEST_DONE();
 }
