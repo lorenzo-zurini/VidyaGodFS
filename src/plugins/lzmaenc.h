@@ -70,6 +70,16 @@ int lzma_sdk920z_encode(const uint8_t *src, size_t n, uint32_t dict, int lc, int
 int lzma_sdk4_encode(const uint8_t *src, size_t n, uint32_t dict, int lc, int lp, int pb, int fb, int algo, int bt,
                      int hashBytes, int endMark, uint8_t props[5], uint8_t *out, size_t *outlen);
 
+/* ---- SDK4MAX: one LZMA stream in the LZMA SDK 4.x's max mode ------------------------------------------------------------ */
+
+/* (arc-lzmazoo) src[0, n) as the LZMA SDK 4.x's max mode (7-Zip 3.09 to 4.20's -m0=LZMA:a=2; BT4, the SDK 4.x pricing)
+ * makes it, with these settings and an end mark or not. NSIS 2.06's makensis compressed so (glidewrapper's uninstaller:
+ * fb 64, an 8 MiB dictionary, an end mark). Found by differential testing against 7-Zip 4.20 (lzmaenc.c says what
+ * differs from the normal mode); 34 of 41 of 7-Zip 4.20's a=2 test streams are made bit for bit, so a caller compares
+ * what it makes. Returns as lzma_sdk920_encode. */
+int lzma_sdk4max_encode(const uint8_t *src, size_t n, uint32_t dict, int lc, int lp, int pb, int fb, int endMark, uint8_t props[5],
+                        uint8_t *out, size_t *outlen);
+
 /* ---- SDK920 / SDK4: one LZMA stream a piece at a time ------------------------------------------------------------- */
 
 /* The stream lzma_sdk920_encode (sdk4 0) or lzma_sdk4_encode (sdk4 1) makes of an input of `size` bytes with these

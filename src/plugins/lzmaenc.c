@@ -13,6 +13,7 @@
  * fast bytes is then measured on, up to 273. The 2-byte hash is the CRC table of byte 0 xor byte 1 (10 bits), the
  * 3-byte one adds byte 2 << 8 (16 bits), the main one adds CRC(byte 3) << 5 under a mask sized from the dictionary.
  * (SDK920Z, lzma_sdk920z_encode: the same encoder with a mixing table of zeros where the CRC table is, see lzmaenc.h.)
+ * (SDK4MAX, lzma_sdk4max_encode: the LZMA SDK 4.x's max mode, an older parser and finder rules, see optimum_max.)
  *
  * The NORMAL parser prices every way to code the next stretch (up to 4095 positions ahead, cut short when a match of
  * the fast bytes or more turns up): a literal, a short rep, a rep of each of the four distances at each length, a match
@@ -273,6 +274,7 @@ typedef struct lenenc {
     uint32_t prices[16][272];
     uint32_t counters[16];
     uint32_t table_size;
+    uint32_t refresh;                /* codings between a position state's refreshes: 0 the table's size (SDK4MAX: fast bytes) */
 } lenenc;
 
 typedef struct model {
@@ -304,7 +306,7 @@ static void len_prices_of(const ptable PT, lenenc *L, prob choice, prob choice2,
     for (; i < 8 && i < n; ++i) pr[i] = a0 + tree_price(PT, low, 3, i);
     for (; i < 16 && i < n; ++i) pr[i] = b0 + tree_price(PT, mid, 3, i - 8);
     for (; i < n; ++i) pr[i] = b1 + tree_price(PT, high, 8, i - 16);
-    L->counters[ps] = n;
+    L->counters[ps] = L->refresh ? L->refresh : n;
 }
 
 static void len_prices(const ptable PT, lenenc *L, uint32_t ps) { len_prices_of(PT, L, L->choice, L->choice2, L->low[ps], L->mid[ps], L->high, ps); }
@@ -379,6 +381,8 @@ struct lze {
     uint8_t *ep;
     int big_hash;
     const uint32_t *mix;             /* the hash functions' mixing table: CRC_TABLE, or ZERO_MIX (SDK920Z) */
+    uint32_t h3_mask;                /* the 3-byte hash's mask: 16 bits (SDK4MAX: 18) */
+    int max_mode;                    /* SDK4MAX: the LZMA SDK 4.x's max mode (a=2), see lzma_sdk4max_encode */
     uint32_t (*f_avail)(lze *);
     uint32_t (*f_find)(lze *, uint32_t *);
     void (*f_skip)(lze *, uint32_t);
@@ -498,9 +502,9 @@ static uint32_t *bt_walk(uint32_t len_limit, uint32_t cur_match, uint32_t pos, c
 /* the 2-, 3- and main hashes of cur */
 #define HASH3(cur, h2, hv, mask) { const uint32_t t_ = e->mix[(cur)[0]] ^ (cur)[1]; h2 = t_ & 1023; hv = (t_ ^ ((uint32_t)(cur)[2] << 8)) & (mask); }
 #define HASH4(cur, h2, h3, hv, mask) { const uint32_t t_ = e->mix[(cur)[0]] ^ (cur)[1]; h2 = t_ & 1023; \
-    h3 = (t_ ^ ((uint32_t)(cur)[2] << 8)) & 0xFFFF; hv = (t_ ^ ((uint32_t)(cur)[2] << 8) ^ (e->mix[(cur)[3]] << 5)) & (mask); }
+    h3 = (t_ ^ ((uint32_t)(cur)[2] << 8)) & e->h3_mask; hv = (t_ ^ ((uint32_t)(cur)[2] << 8) ^ (e->mix[(cur)[3]] << 5)) & (mask); }
 #define FIX3 1024u
-#define FIX4 (1024u + 65536u)
+#define FIX4 (1024u + e->h3_mask + 1u)
 
 /* the length limit (the fast bytes, or the bytes in when fewer); below min_len the position is passed over unhashed */
 #define LIMIT_OR(min_len, ret) uint32_t len_limit = e->avail < e->nice ? e->avail : e->nice; \
@@ -519,7 +523,9 @@ static uint32_t st_find_bt4(lze *e, uint32_t *d)
     uint32_t best = 1, off = 0;
     if (delta2 < e->cyc_size && *(cur - delta2) == *cur) { d[0] = best = 2; d[1] = delta2 - 1; off = 2; }
     if (delta2 != delta3 && delta3 < e->cyc_size && *(cur - delta3) == *cur) { best = 3; d[off + 1] = delta3 - 1; off += 2; delta2 = delta3; }
-    if (off) {
+    /* (SDK4MAX) the 2-byte head alone gives a match of 2 and is not measured on: only the 3-byte head gives 3 */
+    const int h2_only = e->max_mode && best == 2 && !(delta3 < e->cyc_size && *(cur - delta3) == *cur);
+    if (off && !h2_only) {
         best = match_len(cur - delta2, cur, best, len_limit);
         d[off - 2] = best;
         if (best == len_limit) {
@@ -1337,6 +1343,242 @@ static uint32_t optimum_fast(lze *e, uint32_t *back)
 
 /* ---- coding a symbol ------------------------------------------------------------------------------------------------ */
 
+/* ---- SDK4MAX: the LZMA SDK 4.x's max-mode parser (7-Zip 3.09 to 4.20 with -m0=LZMA:a=2) ---------------------------------
+ *
+ * Found by differential testing against 7-Zip 4.20's 7za.exe run as a black box (Wine): its raw streams of 41 inputs
+ * at a=2, fb 64, d 20, replayed token by token against this parser until the first difference, each difference then
+ * explained by pricing both paths (our own replay tools). What it does that the 9.20 parser above does not:
+ *   - lengths per distance: the distance for each length 2..longest is the nearest reported pair that reaches it;
+ *   - at the first position, a rep or a match of the fast bytes or more is taken at once; with no match of 2 or more
+ *     the literal or short rep is taken (rep matches are then not priced); a match no longer than the longest rep is
+ *     not priced; the rep lengths 2.. of each rep replace a match's price only when cheaper;
+ *   - at the last byte of the input, a literal and a short rep are both priced;
+ *   - later positions: the literal replaces only when cheaper, the short rep when cheaper or equal (and not after a
+ *     short rep there); literal + rep0 when 3 or more bytes are left and the literal did not win; each rep at each
+ *     length from the longest down; matches from the longest down, a length-2 match at distance 128 or more never;
+ *     match + literal + rep0 after the longest length of each distance; no rep + literal + rep0;
+ *   - a length-2 match at distance 128 or more is never priced, at the first position either.
+ * The finder and the refreshes differ too: see lzma_sdk4max_encode. */
+static inline uint32_t max_dlp(const lze *e, uint32_t dist, uint32_t len, uint32_t ps)
+{
+    return (len == 2 && dist >= 0x80) ? INFINITY_PRICE : dist_len_price(e, dist, len, ps);
+}
+
+static uint32_t optimum_max(lze *e, uint32_t position, uint32_t *back)
+{
+    const ptable *const PTP = &e->pt;
+#define PT (*PTP)
+    opt *const o = e->opts;
+    if (e->opt_end != e->opt_cur) {
+        const opt *c = &o[e->opt_cur];
+        const uint32_t len = c->pos_prev - e->opt_cur;
+        *back = c->back_prev;
+        e->opt_cur = c->pos_prev;
+        return len;
+    }
+    e->opt_cur = e->opt_end = 0;
+    uint32_t main_len, npairs;
+    if (e->ahead == 0) main_len = read_matches(e, &npairs);
+    else { main_len = e->longest; npairs = e->npairs; }
+    uint32_t dl[MATCH_MAX + 2];   /* the distance for each length (the nearest pair reaching it) */
+    {
+        uint32_t off = 0;
+        for (uint32_t l = 2; l <= main_len && off < npairs; ++l) {
+            while (off < npairs && e->matches[off] < l) off += 2;
+            dl[l] = off < npairs ? e->matches[off + 1] : e->matches[npairs - 1];
+        }
+    }
+    uint32_t avail = e->num_avail;
+    if (avail > MATCH_MAX) avail = MATCH_MAX;
+    const uint8_t *data = mf_cur(e) - 1;
+    if (avail < 2) {
+        /* the last byte: a literal or a short rep */
+        const uint32_t s0 = e->m.state, p0 = position & ((1u << e->pb) - 1);
+        const uint8_t cb = data[0], mb = data[-(int)e->m.reps[0] - 1];
+        const prob *lp = lit_probs(e, position, data[-1]);
+        const uint32_t lpr = PRICE0(e->m.is_match[s0][p0]) + (!IS_LIT_STATE(s0) ? lit_price_matched(e->pt, lp, cb, mb) : lit_price(e->pt, lp, cb));
+        *back = 0xFFFFFFFFu;
+        if (cb == mb && PRICE1(e->m.is_match[s0][p0]) + PRICE1(e->m.is_rep[s0]) + rep1_price(e, s0, p0) < lpr) *back = 0;
+        return 1;
+    }
+    uint32_t reps[NUM_REPS], rep_lens[NUM_REPS], rep_max = 0;
+    for (uint32_t i = 0; i < NUM_REPS; ++i) {
+        reps[i] = e->m.reps[i];
+        const uint8_t *d2 = data - (reps[i] + 1);
+        if (data[0] != d2[0] || data[1] != d2[1]) { rep_lens[i] = 0; continue; }
+        const uint32_t lt = match_len(data, d2, 2, avail);
+        rep_lens[i] = lt;
+        if (lt > rep_lens[rep_max]) rep_max = i;
+    }
+    if (rep_lens[rep_max] >= e->nice) { *back = rep_max; const uint32_t len = rep_lens[rep_max]; move_pos(e, len - 1); return len; }
+    if (main_len >= e->nice) { *back = e->matches[npairs - 1] + NUM_REPS; move_pos(e, main_len - 1); return main_len; }
+    uint8_t cur_byte = *data, match_byte = *(data - (reps[0] + 1));
+    const uint32_t st0 = e->m.state;
+    o[0].state = st0;
+    uint32_t ps = position & ((1u << e->pb) - 1);
+    {
+        const prob *lp = lit_probs(e, position, *(data - 1));
+        o[1].price = PRICE0(e->m.is_match[st0][ps]) + (!IS_LIT_STATE(st0) ? lit_price_matched(e->pt, lp, cur_byte, match_byte) : lit_price(e->pt, lp, cur_byte));
+    }
+    MAKE_LIT(&o[1]);
+    o[1].pos_prev = 0;
+    for (uint32_t i = 0; i < NUM_REPS; ++i) o[0].backs[i] = reps[i];
+    uint32_t match_price = PRICE1(e->m.is_match[st0][ps]);
+    uint32_t rep_match_price = match_price + PRICE1(e->m.is_rep[st0]);
+    if (match_byte == cur_byte) {
+        const uint32_t sr = rep_match_price + rep1_price(e, st0, ps);
+        if (sr < o[1].price) { o[1].price = sr; MAKE_SHORTREP(&o[1]); }
+    }
+    if (main_len < 2) { *back = o[1].back_prev; return 1; }
+    const uint32_t normal_price = match_price + PRICE0(e->m.is_rep[st0]);
+    if (main_len <= rep_lens[rep_max]) main_len = 0;
+    uint32_t len;
+    for (len = 2; len <= main_len; len++) {
+        opt *x = &o[len];
+        x->pos_prev = 0; x->back_prev = dl[len] + NUM_REPS; x->prev1_lit = 0;
+        x->price = normal_price + max_dlp(e, dl[len], len, ps);
+    }
+    if (main_len < rep_lens[rep_max]) main_len = rep_lens[rep_max];
+    for (; len <= main_len; len++) o[len].price = INFINITY_PRICE;
+    for (uint32_t i = 0; i < NUM_REPS; ++i) {
+        const uint32_t rl = rep_lens[i];
+        for (uint32_t lt = 2; lt <= rl; ++lt) {
+            const uint32_t cl = rep_match_price + rep_price(e, i, lt, st0, ps);
+            opt *x = &o[lt];
+            if (cl < x->price) { x->price = cl; x->pos_prev = 0; x->back_prev = i; x->prev1_lit = 0; }
+        }
+    }
+    uint32_t len_end = main_len;
+    uint32_t cur = 0;
+    for (;;) {
+        cur++;
+        if (cur == len_end) return backward(e, back, cur);
+        position++;
+        opt *co = &o[cur];
+        uint32_t pos_prev = co->pos_prev, state;
+        if (co->prev1_lit) {
+            pos_prev--;
+            if (co->prev2) {
+                state = o[co->pos_prev2].state;
+                state = co->back_prev2 < NUM_REPS ? REP_NEXT[state] : MATCH_NEXT[state];
+            } else state = o[pos_prev].state;
+            state = LIT_NEXT[state];
+        } else state = o[pos_prev].state;
+        if (pos_prev == cur - 1) state = IS_SHORTREP(co) ? SHORTREP_NEXT[state] : LIT_NEXT[state];
+        else {
+            uint32_t pos;
+            if (co->prev1_lit && co->prev2) { pos_prev = co->pos_prev2; pos = co->back_prev2; state = REP_NEXT[state]; }
+            else { pos = co->back_prev; state = pos < NUM_REPS ? REP_NEXT[state] : MATCH_NEXT[state]; }
+            const opt *po = &o[pos_prev];
+            if (pos < NUM_REPS) {
+                uint32_t i;
+                reps[0] = po->backs[pos];
+                for (i = 1; i <= pos; ++i) reps[i] = po->backs[i - 1];
+                for (; i < NUM_REPS; ++i) reps[i] = po->backs[i];
+            } else {
+                reps[0] = pos - NUM_REPS;
+                for (uint32_t i = 1; i < NUM_REPS; ++i) reps[i] = po->backs[i - 1];
+            }
+        }
+        co->state = state;
+        for (int i = 0; i < NUM_REPS; ++i) co->backs[i] = reps[i];
+        uint32_t new_len = read_matches(e, &npairs);
+        if (new_len >= e->nice) { e->npairs = npairs; e->longest = new_len; return backward(e, back, cur); }
+        {
+            uint32_t off = 0;
+            for (uint32_t l = 2; l <= new_len && off < npairs; ++l) {
+                while (off < npairs && e->matches[off] < l) off += 2;
+                dl[l] = e->matches[off + 1];
+            }
+        }
+        const uint32_t cur_price = co->price;
+        int next_is_char = 0;
+        data = mf_cur(e) - 1;
+        cur_byte = *data;
+        match_byte = *(data - (reps[0] + 1));
+        ps = position & ((1u << e->pb) - 1);
+        uint32_t cur1_price = cur_price + PRICE0(e->m.is_match[state][ps]);
+        {
+            const prob *lp = lit_probs(e, position, *(data - 1));
+            cur1_price += !IS_LIT_STATE(state) ? lit_price_matched(e->pt, lp, cur_byte, match_byte) : lit_price(e->pt, lp, cur_byte);
+        }
+        opt *no = &o[cur + 1];
+        if (cur1_price < no->price) { no->price = cur1_price; no->pos_prev = cur; MAKE_LIT(no); next_is_char = 1; }
+        match_price = cur_price + PRICE1(e->m.is_match[state][ps]);
+        rep_match_price = match_price + PRICE1(e->m.is_rep[state]);
+        if (match_byte == cur_byte && !(no->pos_prev < cur && no->back_prev == 0)) {
+            const uint32_t sr = rep_match_price + rep1_price(e, state, ps);
+            if (sr <= no->price) { no->price = sr; no->pos_prev = cur; MAKE_SHORTREP(no); }
+        }
+        uint32_t avail_full = e->num_avail;
+        if (OPTS - 1 - cur < avail_full) avail_full = OPTS - 1 - cur;
+        if (avail_full < 2) continue;
+        avail = avail_full <= e->nice ? avail_full : e->nice;
+        if (avail >= 3 && !next_is_char) {
+            /* literal + rep0 */
+            const uint8_t *d2 = data - (reps[0] + 1);
+            uint32_t t = 1;
+            while (t < avail && data[t] == d2[t]) t++;
+            const uint32_t lt2 = t - 1;
+            if (lt2 >= 2) {
+                const uint32_t st2 = LIT_NEXT[state], psn = (position + 1) & ((1u << e->pb) - 1);
+                const uint32_t nrp = cur1_price + PRICE1(e->m.is_match[st2][psn]) + PRICE1(e->m.is_rep[st2]);
+                const uint32_t offset = cur + 1 + lt2;
+                while (len_end < offset) o[++len_end].price = INFINITY_PRICE;
+                const uint32_t cl = nrp + rep_price(e, 0, lt2, st2, psn);
+                opt *x = &o[offset];
+                if (cl < x->price) { x->price = cl; x->pos_prev = cur + 1; x->back_prev = 0; x->prev1_lit = 1; x->prev2 = 0; }
+            }
+        }
+        for (uint32_t ri = 0; ri < NUM_REPS; ++ri) {
+            const uint8_t *d2 = data - (reps[ri] + 1);
+            if (data[0] != d2[0] || data[1] != d2[1]) continue;
+            uint32_t lt = 2;
+            while (lt < avail && data[lt] == d2[lt]) lt++;
+            do {
+                while (len_end < cur + lt) o[++len_end].price = INFINITY_PRICE;
+                const uint32_t cl = rep_match_price + rep_price(e, ri, lt, state, ps);
+                opt *x = &o[cur + lt];
+                if (cl < x->price) { x->price = cl; x->pos_prev = cur; x->back_prev = ri; x->prev1_lit = 0; }
+            } while (--lt >= 2);
+        }
+        if (new_len > avail) new_len = avail;
+        if (new_len >= 2) {
+            if (new_len == 2 && dl[2] >= 0x80) continue;
+            const uint32_t np = match_price + PRICE0(e->m.is_rep[state]);
+            while (len_end < cur + new_len) o[++len_end].price = INFINITY_PRICE;
+            for (uint32_t lt = new_len; lt >= 2; lt--) {
+                const uint32_t cb = dl[lt];
+                const uint32_t cl = np + max_dlp(e, cb, lt, ps);
+                opt *x = &o[cur + lt];
+                if (cl < x->price) { x->price = cl; x->pos_prev = cur; x->back_prev = cb + NUM_REPS; x->prev1_lit = 0; }
+                if (lt == new_len || cb != dl[lt + 1]) {
+                    /* match + literal + rep0 */
+                    const uint8_t *d2 = data - (cb + 1);
+                    uint32_t lt2 = lt + 1, limit = lt2 + e->nice;
+                    if (limit > avail_full) limit = avail_full;
+                    while (lt2 < limit && data[lt2] == d2[lt2]) lt2++;
+                    lt2 -= lt + 1;
+                    if (lt2 >= 2) {
+                        uint32_t st2 = MATCH_NEXT[state], psn = (position + lt) & ((1u << e->pb) - 1);
+                        const uint32_t clc = cl + PRICE0(e->m.is_match[st2][psn]) +
+                                             lit_price_matched(e->pt, lit_probs(e, position + lt, data[lt - 1]), data[lt], d2[lt]);
+                        st2 = LIT_NEXT[st2];
+                        psn = (position + lt + 1) & ((1u << e->pb) - 1);
+                        const uint32_t nrp = clc + PRICE1(e->m.is_match[st2][psn]) + PRICE1(e->m.is_rep[st2]);
+                        const uint32_t offset = cur + lt + 1 + lt2;
+                        while (len_end < offset) o[++len_end].price = INFINITY_PRICE;
+                        const uint32_t cl2 = nrp + rep_price(e, 0, lt2, st2, psn);
+                        opt *y = &o[offset];
+                        if (cl2 < y->price) { y->price = cl2; y->pos_prev = cur + lt + 1; y->back_prev = 0; y->prev1_lit = 1; y->prev2 = 1; y->pos_prev2 = cur; y->back_prev2 = cb + NUM_REPS; }
+                    }
+                }
+            }
+        }
+    }
+#undef PT
+}
+
 /* a length, and (normal mode) the position state's prices when their counter runs out. liblzma's range coder applies a
  * symbol's bits only after the symbol, so its prices are those of the probabilities before this length was coded. */
 static void code_len(lze *e, lenenc *L, uint32_t sym, uint32_t ps)
@@ -1358,6 +1600,7 @@ static void code_symbol(lze *e, uint32_t len, uint32_t back, uint32_t pos32)
 {
     model *m = &e->m;
     rcenc *r = &e->rc;
+    if (e->max_mode) e->match_price_count += len;   /* (SDK4MAX: the distance prices are refreshed by bytes coded) */
     const uint32_t ps = pos32 & ((1u << e->pb) - 1);
     if (len == 1 && back == 0xFFFFFFFFu) {
         rc_bit(r, &m->is_match[m->state][ps], 0);
@@ -1418,7 +1661,7 @@ static void code_symbol(lze *e, uint32_t len, uint32_t back, uint32_t pos32)
         }
     }
     m->reps[3] = m->reps[2]; m->reps[2] = m->reps[1]; m->reps[1] = m->reps[0]; m->reps[0] = dist;
-    e->match_price_count++;
+    if (!e->max_mode) e->match_price_count++;
 }
 
 static void code_end_mark(lze *e, uint32_t ps)
@@ -1485,6 +1728,7 @@ static lze *lze_make(int flavor, uint32_t dict, unsigned lc, unsigned lp, unsign
     if (!e) return NULL;
     price_table(e, PM_920);
     e->mix = CRC_TABLE;
+    e->h3_mask = 0xFFFFu;
     e->flavor = flavor;
     e->dict = dict; e->lc = lc; e->lp = lp; e->pb = pb; e->nice = nice; e->fast = (uint32_t)fast;
     e->mfkind = mfkind; e->hash_bytes = hash_bytes; e->cut = cut; e->mt = mt; e->wmode = wmode;
@@ -1584,12 +1828,17 @@ static int sdk_block(lze *e, int limits)
     }
     if (e->f_avail(e) != 0) for (;;) {
         uint32_t back, len;
-        len = e->fast ? optimum_fast(e, &back) : optimum(e, now32, &back);
+        len = e->fast ? optimum_fast(e, &back) : e->max_mode ? optimum_max(e, now32, &back) : optimum(e, now32, &back);
         code_symbol(e, len, back, now32);
         e->ahead -= len;
         now32 += len;
+        if (e->max_mode) {
+            /* SDK4MAX: after every symbol, the distance prices once 512 bytes are coded, the align prices after 16 */
+            if (e->match_price_count >= 512) fill_dist_prices(e);
+            if (e->align_price_count >= ALIGN_SIZE) fill_align_prices(e);
+        }
         if (e->ahead == 0) {
-            if (!e->fast) {
+            if (!e->fast && !e->max_mode) {
                 if (e->match_price_count >= 128) fill_dist_prices(e);
                 if (e->align_price_count >= ALIGN_SIZE) fill_align_prices(e);
             }
@@ -1731,8 +1980,22 @@ void Lzma2StepFree(Lzma2Step *s)
 
 /* ---- SDK920: one LZMA stream in memory --------------------------------------------------------------------------------- */
 
-static int sdk_encode(int pmodel, const uint32_t *mix, const uint8_t *src, size_t n, uint32_t dict, int lc, int lp, int pb, int fb,
-                      int algo, int bt, int hashBytes, int endMark, uint8_t props[5], uint8_t *out, size_t *outlen)
+/* (SDK4MAX) the encoder made into the LZMA SDK 4.x's max mode: a 3-byte hash of 18 bits, the length prices refreshed
+ * after the fast bytes' number of codings, the max-mode parser; 0 ok, -1 out of memory */
+static int lze_max_mode(lze *e)
+{
+    e->max_mode = 1;
+    e->h3_mask = (1u << 18) - 1;
+    e->fixed = 1024u + e->h3_mask + 1u;
+    e->hash_count = e->hash_mask + 1 + e->fixed;
+    free(e->hash);
+    e->hash = (uint32_t *)calloc(e->hash_count, sizeof(uint32_t));
+    e->m.len.refresh = e->m.replen.refresh = e->nice;
+    return e->hash ? 0 : -1;
+}
+
+static int sdk_encode(int pmodel, const uint32_t *mix, int maxmode, const uint8_t *src, size_t n, uint32_t dict, int lc, int lp,
+                      int pb, int fb, int algo, int bt, int hashBytes, int endMark, uint8_t props[5], uint8_t *out, size_t *outlen)
 {
     uint32_t mc;
     int hb = hashBytes;
@@ -1743,6 +2006,7 @@ static int sdk_encode(int pmodel, const uint32_t *mix, const uint8_t *src, size_
     if (!e) return -1;
     price_table(e, pmodel);
     e->mix = mix;
+    if (maxmode && lze_max_mode(e)) { lze_free(e); return -1; }
     /* the properties: lc lp pb, and the dictionary rounded up to 2^i or 3 * 2^i */
     props[0] = (uint8_t)((pb * 5 + lp) * 9 + lc);
     uint32_t d = dict;
@@ -1766,19 +2030,25 @@ static int sdk_encode(int pmodel, const uint32_t *mix, const uint8_t *src, size_
 int lzma_sdk920_encode(const uint8_t *src, size_t n, uint32_t dict, int lc, int lp, int pb, int fb, int algo, int bt,
                        int hashBytes, int endMark, uint8_t props[5], uint8_t *out, size_t *outlen)
 {
-    return sdk_encode(PM_920, CRC_TABLE, src, n, dict, lc, lp, pb, fb, algo, bt, hashBytes, endMark, props, out, outlen);
+    return sdk_encode(PM_920, CRC_TABLE, 0, src, n, dict, lc, lp, pb, fb, algo, bt, hashBytes, endMark, props, out, outlen);
 }
 
 int lzma_sdk920z_encode(const uint8_t *src, size_t n, uint32_t dict, int lc, int lp, int pb, int fb, int algo, int bt,
                         int hashBytes, int endMark, uint8_t props[5], uint8_t *out, size_t *outlen)
 {
-    return sdk_encode(PM_920, ZERO_MIX, src, n, dict, lc, lp, pb, fb, algo, bt, hashBytes, endMark, props, out, outlen);
+    return sdk_encode(PM_920, ZERO_MIX, 0, src, n, dict, lc, lp, pb, fb, algo, bt, hashBytes, endMark, props, out, outlen);
 }
 
 int lzma_sdk4_encode(const uint8_t *src, size_t n, uint32_t dict, int lc, int lp, int pb, int fb, int algo, int bt,
                      int hashBytes, int endMark, uint8_t props[5], uint8_t *out, size_t *outlen)
 {
-    return sdk_encode(PM_SDK4, CRC_TABLE, src, n, dict, lc, lp, pb, fb, algo, bt, hashBytes, endMark, props, out, outlen);
+    return sdk_encode(PM_SDK4, CRC_TABLE, 0, src, n, dict, lc, lp, pb, fb, algo, bt, hashBytes, endMark, props, out, outlen);
+}
+
+int lzma_sdk4max_encode(const uint8_t *src, size_t n, uint32_t dict, int lc, int lp, int pb, int fb, int endMark, uint8_t props[5],
+                        uint8_t *out, size_t *outlen)
+{
+    return sdk_encode(PM_SDK4, CRC_TABLE, 1, src, n, dict, lc, lp, pb, fb, 1, 1, 4, endMark, props, out, outlen);
 }
 
 /* ---- SDK920 / SDK4: one LZMA stream a piece at a time ----------------------------------------------------------------- */

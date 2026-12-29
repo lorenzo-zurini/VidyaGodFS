@@ -20121,3 +20121,52 @@ TEST(arc_rarexact_rar9_m1_through_the_host) {
         CHECK(P8->decode(&Rd, &CW, &RW, E, sizeof E) == VG_ERR);
     }
 }
+
+// ==========================================================================
+// arc-lzmazoo: NSIS 2 through the host. A solid NSIS installer whose one LZMA stream is in the LZMA SDK 4.x's max mode
+// (lzma_sdk4max_encode: 7-Zip 3.09 to 4.20's a=2 with 64 fast bytes, NSIS 2.06's makensis): NSIS 2 makes it again (a
+// record of layout only, record_kept 0) and CodedSource gives it back bit for bit; NSIS 1 keeps the stream.
+// ==========================================================================
+TEST(arc_lzmazoo_nsis2_max_mode_through_the_host) {
+    std::vector<uint8_t> T = AcText(30000, 47);
+    for (size_t I = 0; I < T.size(); I += 41) T[I] = uint8_t(I * 2654435761u >> 11);
+    auto ReadVec = [](void *Cx, uint64_t At, void *Buf, size_t N) { std::memcpy(Buf, static_cast<std::vector<uint8_t> *>(Cx)->data() + At, N); return VG_OK; };
+    std::vector<uint8_t> S;   // strings: "", "$INSTDIR" (NSIS 2's code 253 + CODE_SHORT 21), "readme.txt"
+    S.push_back(0);
+    const uint32_t SoDir = uint32_t(S.size()); S.push_back(253); S.push_back(0x80 | 21); S.push_back(0x80); S.push_back(0);
+    const uint32_t SoName = uint32_t(S.size()); for (char C : std::string("readme.txt")) S.push_back(uint8_t(C)); S.push_back(0);
+    std::vector<uint8_t> E;
+    const uint32_t Ent[3][7] = { { 11, SoDir, 1, 0, 0, 0, 0 }, { 20, 0, SoName, 0, 0, 0, 0 }, { 1, 0, 0, 0, 0, 0, 0 } };
+    for (auto &En : Ent) for (uint32_t V : En) AiU32(E, V);
+    std::vector<uint8_t> H;
+    const uint32_t HdrN = 4 + 64 + 64, EntAt = HdrN, StrAt = EntAt + uint32_t(E.size()), LangAt = StrAt + uint32_t(S.size());
+    AiU32(H, 0);
+    const uint32_t Bl[8][2] = { { HdrN, 0 }, { HdrN, 0 }, { EntAt, 3 }, { StrAt, 0 }, { LangAt, 0 }, { LangAt, 0 }, { 0, 0 }, { LangAt + 8, 0 } };
+    for (auto &B : Bl) { AiU32(H, B[0]); AiU32(H, B[1]); }
+    H.resize(HdrN, 0);
+    H.insert(H.end(), E.begin(), E.end()); H.insert(H.end(), S.begin(), S.end()); H.resize(H.size() + 8, 0);
+    // SOLID: one stream of u32 the header's size, the header, then the file as u32 n and its bytes
+    std::vector<uint8_t> Plain;
+    AiU32(Plain, uint32_t(H.size())); Plain.insert(Plain.end(), H.begin(), H.end());
+    AiU32(Plain, uint32_t(T.size())); Plain.insert(Plain.end(), T.begin(), T.end());
+    std::vector<uint8_t> Z(Plain.size() + 4096);
+    size_t Zn = Z.size();
+    uint8_t Pr[5];
+    CHECK(lzma_sdk4max_encode(Plain.data(), Plain.size(), 1u << 23, 3, 0, 2, 64, 1, Pr, Z.data(), &Zn) == 0);
+    Z.resize(Zn);
+    std::vector<uint8_t> F = AiPe(1500);
+    while (F.size() % 512) F.push_back(0);
+    AiU32(F, 0); AiU32(F, 0xDEADBEEFu); for (char C : std::string("NullsoftInst")) F.push_back(uint8_t(C));
+    AiU32(F, uint32_t(H.size())); AiU32(F, uint32_t(28 + 5 + Z.size() + 4));
+    F.insert(F.end(), Pr, Pr + 5); F.insert(F.end(), Z.begin(), Z.end());
+    AiU32(F, uint32_t(crc32(0, F.data(), uInt(F.size()))));
+    NxCoded X = NxRound("NSIS", 2, F);
+    const plugins::Member *M = NxFind(X.Ms, "$INSTDIR/readme.txt");
+    CHECK(X.Ok && M && M->size == T.size() && std::memcmp(X.C.data() + M->extents[0].at, T.data(), T.size()) == 0);
+    CHECK(X.R.size() < 400 && X.R.size() >= 64 && std::memcmp(X.R.data() + X.R.size() - 64, "VGNSIS02", 8) == 0);
+    const vg_plugin *N2 = plugins::Find("NSIS", 2);
+    CHECK(N2 && N2->record_kept);
+    if (N2 && N2->record_kept) { vg_reader Rr{ &X.R, X.R.size(), ReadVec }; CHECK(N2->record_kept(&Rr) == 0); }
+    NxCoded Y = NxRound("NSIS", 1, F);
+    CHECK(Y.Ok && Y.R.size() > Z.size() / 2);   // version 1: the stream kept
+}
