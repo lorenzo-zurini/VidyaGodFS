@@ -35,6 +35,7 @@
 #include "segrec.h"
 #include "vgplugin.h"
 
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -392,7 +393,7 @@ done:
     return rc;
 }
 
-static int xc_decode(const vg_reader *c, vg_writer *content, vg_writer *record, char *err, size_t errlen)
+static int xc_decode_x(const vg_reader *c, vg_writer *content, vg_writer *record, int nofb, char *err, size_t errlen)
 {
     xhead h;
     if (!head_read(c, &h)) { sr_seterr(err, errlen, "xcompress: not an XMemCompress stream"); return VG_ERR; }
@@ -446,6 +447,11 @@ static int xc_decode(const vg_reader *c, vg_writer *content, vg_writer *record, 
                 made = 1; pref = st;
             }
         }
+        if (!made && nofb) {
+            /* (version 2) no block kept: a block no setting makes is a gap, the stream refused */
+            sr_seterr(err, errlen, "xcompress: the block at %llu is made by no setting of the LZX family (version 2 keeps no block)", (unsigned long long)pos);
+            goto done;
+        }
         if (!made && sr_keep(b, blk, n, dec, x.dn, err, errlen) != VG_OK) goto done;
         total += x.dn;
         pos += n;
@@ -457,6 +463,11 @@ done:
     lzxdec_free(d);
     sr_build_free(b);
     return rc;
+}
+
+static int xc_decode(const vg_reader *c, vg_writer *content, vg_writer *record, char *err, size_t errlen)
+{
+    return xc_decode_x(c, content, record, 0, err, errlen);
 }
 
 static uint64_t xc_encoded_size(const vg_reader *ct, const vg_reader *r, char *e, size_t el) { return sr_encoded_size(&SP, ct, r, e, el); }
@@ -486,3 +497,43 @@ const vg_plugin vg_plugin_xcompress = {
 /* ---- record_kept (vgplugin.h): K_BLOCK and K_PART keep a block's skeleton (its sizes and frame headers, the setting in
  * arg): exact; SR_KEEP keeps its bytes ---- */
 static uint64_t xcompress_record_kept(const vg_reader *record) { return sr_record_kept(&SP, record, 3u, NULL); }
+
+/* VERSION 2 (arc-lzx, 29 December): version 1's exact path, every block made again by a setting of the LZX family (the
+ * ITSS variant with a 512 KiB second partition, the setting XMemCompress is, then MAKECAB's own), a block larger than a
+ * segment in parts, with no fallback: a block no setting makes is refused (version 1 kept its bytes, SR_KEEP) and the
+ * encoder closes no record that keeps one. The same record (VGXCMP01) as version 1's, byte for byte, wherever version 1
+ * kept nothing; record_kept 0 for it. Every XMemCompress stream of Sonic Unleashed (1,188 bare streams and 9,102 .pfd
+ * members) is made by version 1's coded segments alone, so version 2 changes none of them. XMemCompress is not a newer
+ * compressor than Microsoft's cabinet tools': it is cabinet.dll's own LZX (the ITSS variant, which Windows Server 2022's
+ * cabinet.dll still makes: CAB 12), fed in 512 KiB partitions. */
+static int xc_decode2(const vg_reader *c, vg_writer *content, vg_writer *record, char *err, size_t errlen)
+{
+    return xc_decode_x(c, content, record, 1, err, errlen);
+}
+
+static void *xc_encoder_open2(const vg_reader *ct, const vg_reader *r, char *e, size_t el)
+{
+    const uint64_t k = xcompress_record_kept(r);
+    if (k != 0) {
+        if (e && el) snprintf(e, el, k == UINT64_MAX ? "xcompress: the record does not read" : "xcompress: the record keeps %llu bytes (a block no setting makes): version 2 closes no fallback", (unsigned long long)k);
+        return NULL;
+    }
+    return sr_enc_open(&SP, ct, r, e, el);
+}
+
+const vg_plugin vg_plugin_xcompress2 = {
+    VG_PLUGIN_ABI,
+    "XCOMPRESS",
+    2,
+    "Xbox 360 XMemCompress native stream (0x0FF512EE, LZX; Sonic Unleashed's .ar.NN and .pfd members): made again by the LZX family, "
+    "a block no setting makes refused (no fallback)",
+    xc_recognise,
+    xc_list,
+    xc_decode2,
+    xc_encoded_size,
+    xc_encoder_open2,
+    xc_encode,
+    xc_encoder_close,
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = xcompress_record_kept
+};

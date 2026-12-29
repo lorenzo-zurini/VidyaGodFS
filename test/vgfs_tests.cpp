@@ -18591,6 +18591,36 @@ TEST(arc_refusals3_plugins_through_the_host) {
     }
 }
 
+// arc-chm (12-29): CHM 4 through the host. A CHM of sorted zero-padded numbers (the LZX match finder walks ~400 steps a
+// byte there, past versions 1-3's bound of 64, as in dxdiager.chm): CHM 3 keeps its intervals RAW (record_kept the
+// stream), CHM 4 lists and makes it again from a record of numbers (record_kept 0) and its encoder refuses CHM 3's record;
+// the same CHM cut short is refused by CHM 4's listing with the cut-short message, the host's name before it.
+TEST(arc_chm_chm4_through_the_host) {
+    std::string Num;
+    for (int i = 0; i < 18000; ++i) { char T[16]; std::snprintf(T, sizeof T, "%08d\r\n", i); Num += T; }
+    size_t Ulen = 0;
+    const std::vector<uint8_t> C = chmFile({ { "/numbers.htm", Num }, { "/#SYSTEM", "system" } }, Ulen);
+    const vg_plugin *P3 = plugins::Find("CHM", 3), *P4 = plugins::Find("CHM", 4);
+    CHECK(P3 != nullptr && P4 != nullptr && P4->record_kept != nullptr);
+    if (!P3 || !P4) return;
+    NxCoded X3 = NxRound("CHM", 3, C), X4 = NxRound("CHM", 4, C);
+    CHECK(X3.Ok && X4.Ok && X3.C == X4.C);
+    vg_reader R3 = PcReader(X3.R), R4 = PcReader(X4.R);
+    CHECK(P3->record_kept(&R3) > 1000);               // version 3: the compressor stopped at its bound, every interval RAW
+    CHECK(P4->record_kept(&R4) == 0 && X4.R.size() < 64);
+    CHECK(P4->record_kept(&R3) == UINT64_MAX);
+    const plugins::Member *M = NxFind(X4.Ms, "numbers.htm");
+    CHECK(M && M->size == Num.size() && M->extents.size() == 1 && std::memcmp(X4.C.data() + M->extents[0].at, Num.data(), Num.size()) == 0);
+    std::string Err;
+    CHECK(plugins::CodedSource(*P4, std::make_shared<MemByteSource>(X3.C), std::make_shared<MemByteSource>(X3.R), Err) == nullptr);
+    std::vector<uint8_t> Cut(C.begin(), C.end() - 300);
+    std::vector<plugins::Member> Ms;
+    CHECK(!plugins::List(*P4, *std::make_shared<MemByteSource>(Cut), Ms, Err));
+    const std::string Want = "CHM: cut short: the format says " + std::to_string(C.size()) + " bytes, the file has " + std::to_string(Cut.size());
+    CHECK(Err == Want);
+    if (Err != Want) std::cerr << "  got \"" << Err << "\"\n";
+}
+
 // ==========================================================================
 // arc-rulings-b (12-23): the second versions of the pool plugins through the host (their own tests: test/plugins/
 // test_pools.c). JAWAVE 2: a Nebula port .aw listed by an "NSND" side's NWBK bank. UNITYRESS 2: a Unity 4 .resS listed by
@@ -21041,4 +21071,90 @@ TEST(arc_oldzip_zip10_wise4_window_through_the_host) {
             CHECK(W3 && W3->decode(&Rd, &CW, &RW, E, sizeof E) == VG_ERR);
         }
     }
+}
+
+// ==========================================================================
+// arc-lzx: CAB 12 (src/plugins/cab.c) and XCOMPRESS 2 (src/plugins/xcompress.c) through the host. A cabinet of sorted
+// text (lines of 16-digit zero-padded numbers) whose one LZX folder the ITSS variant made, as Windows' cabinet.dll makes
+// it (test_cab holds that cabinet.dll's own cabinet as the known answer): the family's match finder walks it past CAB 11's
+// work bound, so CAB 11 refuses it and CAB 12 makes it again from a record of sizes and parameters. An XMemCompress
+// stream goes through XCOMPRESS 2 with XCOMPRESS 1's record byte for byte.
+// ==========================================================================
+TEST(arc_lzx_cab12_xcompress2_through_the_host) {
+    std::string T;
+    char L[24];
+    for (unsigned I = 0; I < 2500; ++I) { std::snprintf(L, sizeof L, "%016u\n", I); T += L; }
+    struct Sink { std::vector<std::vector<uint8_t>> F; std::vector<uint32_t> U; };
+    Sink S;
+    LzxMakecab *M = LzxMakecabNew(21, 0x10000);
+    CHECK(M && LzxMakecabVariant(M, LZXMK_VARIANT_ITSS) == LZXMK_OK);
+    if (!M) return;
+    auto Put = [](void *A, const uint8_t *Pl, uint32_t N, uint32_t Unc) -> int {
+        auto *s = static_cast<Sink *>(A);
+        s->F.emplace_back(Pl, Pl + N); s->U.push_back(Unc);
+        return 0;
+    };
+    for (size_t At = 0; At < T.size(); At += 32768)
+        CHECK(LzxMakecabCompress(M, (const uint8_t *)T.data() + At, uint32_t(std::min<size_t>(32768, T.size() - At)), 12000000, 1, Put, &S) == LZXMK_OK);
+    CHECK(LzxMakecabFlush(M, Put, &S) == LZXMK_OK);
+    LzxMakecabFree(M);
+    CHECK(S.F.size() == 2);
+    auto L16 = [](std::vector<uint8_t> &V, unsigned Y) { V.push_back(uint8_t(Y)); V.push_back(uint8_t(Y >> 8)); };
+    auto L32 = [](std::vector<uint8_t> &V, uint32_t Y) { for (int I = 0; I < 4; ++I) V.push_back(uint8_t(Y >> (8 * I))); };
+    const std::string Name = "ctr16.txt";
+    const uint32_t FilesAt = 36 + 8, DataAt = FilesAt + 16 + uint32_t(Name.size()) + 1;
+    uint32_t Size = DataAt;
+    for (auto &F : S.F) Size += 8 + uint32_t(F.size());
+    std::vector<uint8_t> C;
+    for (char Ch : std::string("MSCF")) C.push_back(uint8_t(Ch));
+    L32(C, 0); L32(C, Size); L32(C, 0); L32(C, FilesAt); L32(C, 0); C.push_back(3); C.push_back(1);
+    L16(C, 1); L16(C, 1); L16(C, 0); L16(C, 1234); L16(C, 0);
+    L32(C, DataAt); L16(C, unsigned(S.F.size())); L16(C, 0x1503);
+    L32(C, uint32_t(T.size())); L32(C, 0); L16(C, 0); L16(C, 0x3a21); L16(C, 0); L16(C, 0x20);
+    C.insert(C.end(), Name.begin(), Name.end()); C.push_back(0);
+    for (size_t K = 0; K < S.F.size(); ++K) { L32(C, 0); L16(C, unsigned(S.F[K].size())); L16(C, S.U[K]); C.insert(C.end(), S.F[K].begin(), S.F[K].end()); }
+    CHECK(C.size() == Size);
+    NxCoded X = NxRound("CAB", 12, C);
+    CHECK(X.Ok && X.R.size() < 200);
+    const plugins::Member *Mt = NxFind(X.Ms, "ctr16.txt");
+    CHECK(Mt && Mt->where == VG_IN_CONTENT && Mt->size == T.size() && std::memcmp(X.C.data() + Mt->extents[0].at, T.data(), T.size()) == 0);
+    const vg_plugin *C11 = plugins::Find("CAB", 11), *C12 = plugins::Find("CAB", 12);
+    CHECK(C11 && C12 && C12->record_kept);
+    if (C12 && C12->record_kept) { vg_reader Rr = PcReader(X.R); CHECK(C12->record_kept(&Rr) == 0); }
+    {
+        vg_reader Rd = PcReader(C);
+        PcW Cw, Rw; vg_writer CW{ &Cw, PcW::Put }, RW{ &Rw, PcW::Put };
+        char E[512] = "";
+        CHECK(C11 && C11->decode(&Rd, &CW, &RW, E, sizeof E) == VG_ERR && std::strstr(E, "neither MAKECAB"));
+    }
+    // XCOMPRESS 2: an XMemCompress stream (the ITSS variant, 512 KiB partition), version 1's record byte for byte
+    std::string D;
+    std::mt19937 R(12);
+    for (int I = 0; I < 70000; ++I) D += char(I % 7 ? "sonic unleashed "[I % 16] : char(R() & 0xFF));
+    struct XSink { std::vector<uint8_t> B; } XS;
+    LzxMakecab *Mx = LzxMakecabNew(17, 0x80000);
+    CHECK(Mx && LzxMakecabVariant(Mx, LZXMK_VARIANT_ITSS) == LZXMK_OK);
+    if (!Mx) return;
+    auto XPut = [](void *A, const uint8_t *Pl, uint32_t N, uint32_t Unc) -> int {
+        auto *s = static_cast<XSink *>(A);
+        if (Unc == 32768) { s->B.push_back(uint8_t(N >> 8)); s->B.push_back(uint8_t(N)); }
+        else for (uint8_t Ch : { uint8_t(0xFF), uint8_t(Unc >> 8), uint8_t(Unc), uint8_t(N >> 8), uint8_t(N) }) s->B.push_back(Ch);
+        s->B.insert(s->B.end(), Pl, Pl + N);
+        return 0;
+    };
+    for (size_t At = 0; At < D.size(); At += 32768)
+        CHECK(LzxMakecabCompress(Mx, (const uint8_t *)D.data() + At, uint32_t(std::min<size_t>(32768, D.size() - At)), 0, 0, XPut, &XS) == LZXMK_OK);
+    CHECK(LzxMakecabFlush(Mx, XPut, &XS) == LZXMK_OK);
+    LzxMakecabFree(Mx);
+    XS.B.insert(XS.B.end(), { 0, 0, 0 });
+    auto BE = [](std::vector<uint8_t> &V, uint32_t Y) { for (int I = 3; I >= 0; --I) V.push_back(uint8_t(Y >> (8 * I))); };
+    std::vector<uint8_t> Xs;
+    BE(Xs, 0x0FF512EE); BE(Xs, 0x01030000); BE(Xs, 0); BE(Xs, 0); BE(Xs, 0x20000); BE(Xs, 0x80000);
+    BE(Xs, 0); BE(Xs, uint32_t(D.size())); BE(Xs, 0); BE(Xs, uint32_t(XS.B.size() + 4)); BE(Xs, uint32_t(D.size())); BE(Xs, uint32_t(XS.B.size()));
+    BE(Xs, uint32_t(XS.B.size()));
+    Xs.insert(Xs.end(), XS.B.begin(), XS.B.end());
+    NxCoded X1 = NxRound("XCOMPRESS", 1, Xs), X2 = NxRound("XCOMPRESS", 2, Xs);
+    CHECK(X1.Ok && X2.Ok && X1.R == X2.R && X2.C.size() == D.size() && std::memcmp(X2.C.data(), D.data(), D.size()) == 0);
+    const vg_plugin *Xc2 = plugins::Find("XCOMPRESS", 2);
+    if (Xc2 && Xc2->record_kept) { vg_reader Rr = PcReader(X2.R); CHECK(Xc2->record_kept(&Rr) == 0); }
 }

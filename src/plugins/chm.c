@@ -53,6 +53,33 @@
  * 1's files, inside the stream, are not). Every CHM whose section lies inside the file decodes, lists and is refused
  * exactly as under version 2.
  *
+ * VERSION 4 (arc-chm, 29 December) carries every exact path of version 3 (every CHM whose intervals the compressor makes
+ * again: E8 or not, any window and reset interval, the last frame filled with zeros or not, bytes after the last interval,
+ * no section 1 at all) with the same records, and keeps NO FALLBACK: an interval the compressor does not make again is a
+ * refusal ("an LZX interval no compressor here makes"), and its encoder closes no record holding a RAW interval. What it
+ * changes:
+ * - The compressor's work bound is 8192 match finder steps a byte (plus a million an interval), not 64. That was what
+ *   versions 1 to 3 missed in dxdiager.chm, the DirectX Diagnostic Tool's help in every DirectX 8.1 and 9 redistributable's
+ *   DirectX.cab: the HTML Help compiler made all its intervals exactly as the ITSS variant does (found by decoding its
+ *   stream and comparing it token for token and byte for byte with the variant's: equal), but its long runs of repeated
+ *   table markup take the match finder 119 to 167 steps a byte, so version 3 stopped the compressor at its bound and kept
+ *   every interval RAW (23,038 bytes of a 31,824-byte CHM). The bound only guards against crafted input; 8192 is CAB 12's.
+ * - A CHM CUT SHORT is refused with "cut short: the format says N bytes, the file has M" (cutshort.h), in list and decode.
+ *   N is the largest of what the format states past the file's end: the file size in the header section (at its offset
+ *   8), the directory's end, and the end of any section 0 file (the compressed stream among them); M the file's size.
+ *   Version 3's keeping of such a CHM (zlib's DotZLib.chm: its header says 72,728 bytes, the file has 72,726) is gone.
+ * - A compressed stream inside the file that does not decode (damaged as shipped: a block of an unknown type, a code no
+ *   symbol has, a match outside its interval, data past the stream's end) is kept exactly as shipped: the content is the
+ *   CHM unchanged and the record version 1's record of no stream (as version 3 wrote for DotZLib); the stream is listed as
+ *   a member of its own (::DataSpace/Storage/MSCompressed/Content) with the other files of section 0, and section 1's
+ *   files are not listed. list decodes the stream too (bytes of one interval at a time, nothing kept), so list and decode
+ *   always agree. A stream this decoder does not take but a reader may (E8 translation that changes between intervals)
+ *   is refused, not kept.
+ * The record is version 3's (layout CHM/1, VGCHMRC1, or CHM/2, VGCHMRC2 with an E8 size), every interval MADE; a record of
+ * dxdiager.chm is 31 bytes. Versions 1 to 3 do not close every such record (their bound stops the compressor first).
+ * record_kept: 0 for a record of MADE intervals only, UINT64_MAX for any other (one with a RAW interval does not read as
+ * version 4's).
+ *
  * Refused in version 1: LZX with E8 translation (never in a CHM: the readers' handling of it is not settled), control
  * data other than LZXC version 1 or 2, a window other than 2^15..2^21, a reset interval that is not whole frames, LZX
  * data that does not decode, and anything that does not encode back bit for bit. Directory entries whose names are not
@@ -65,6 +92,7 @@
  * at most 64 steps a byte plus a million an interval (LzxMakecabLimit). Every loop consumes input or produces output.
  */
 #include "vgplugin.h"
+#include "cutshort.h"
 #include "lzxmakecab.h"
 
 #include <stdarg.h>
@@ -82,6 +110,10 @@
 #endif
 #define CHM_SECOND_PARTITION 0x10000u    /* the compressor's second partition (MAKECAB's; hhc's is not told apart by any CHM) */
 #define CHM_IO (1u << 20)                /* bytes copied at once */
+#define CHM_WORK 64u                     /* the compressor's work bound in versions 1-3: match finder steps a byte (plus a
+                                            million an interval) */
+#define CHM_WORK4 8192u                  /* (version 4) the same bound: dxdiager.chm's table markup takes 119-167 */
+enum { MODE_V1 = 0, MODE_V3 = 1, MODE_V4 = 2 };   /* chm_parse: version 3 keeps a section past the end, version 4 refuses it */
 
 static const char REC_MAGIC[8] = { 'V', 'G', 'C', 'H', 'M', 'R', 'C', '1' };
 static const char REC_MAGIC2[8] = { 'V', 'G', 'C', 'H', 'M', 'R', 'C', '2' };   /* (version 2) with an E8 translation size */
@@ -216,9 +248,14 @@ static uint8_t *chm_read0(const vg_reader *r, const chm *c, const chment *e, siz
     return p;
 }
 
-/* keep: version 3's rule, a compressed section that runs past the file's end is kept as it is (no stream decoded) */
-static int chm_parse(const vg_reader *r, chm *c, int keep, char *err, size_t errlen)
+static uint64_t sat_add(uint64_t a, uint64_t b) { return a > UINT64_MAX - b ? UINT64_MAX : a + b; }
+
+/* mode: MODE_V3, version 3's rule, a compressed section that runs past the file's end is kept as it is (no stream
+ * decoded); MODE_V4, version 4's, a CHM that ends before the format says is refused as cut short */
+static int chm_parse(const vg_reader *r, chm *c, int mode, char *err, size_t errlen)
 {
+    const int keep = mode == MODE_V3;
+    uint64_t says = 0;   /* (version 4) the farthest end the format states */
     uint8_t h[0x60], sp[0x54];
     memset(c, 0, sizeof *c);
     c->size = r->size;
@@ -229,8 +266,17 @@ static int chm_parse(const vg_reader *r, chm *c, int keep, char *err, size_t err
     if (c->ver < 2 || c->ver > 3) return fail(err, errlen, "an ITSF header of version %u", c->ver);
     if (hlen < 0x58 || hlen > r->size || (c->ver == 3 && hlen < 0x60)) return fail(err, errlen, "an ITSF header of %u bytes", hlen);
     const uint64_t diroff = le64(h + 0x48), dirlen = le64(h + 0x50);
+    if (mode == MODE_V4) {   /* the file's size the header section states; the directory's end */
+        const uint64_t hs = le64(h + 0x38), hsl = le64(h + 0x40);
+        uint8_t q[16];
+        if (hsl >= 16 && hs <= r->size && r->size - hs >= 16) { if (rread(r, hs, q, 16) == VG_OK) says = le64(q + 8); }
+        else if (hsl >= 16 && hs < (1ull << 40)) says = sat_add(hs, hsl);   /* (the header section itself cut) */
+        if (sat_add(diroff, dirlen) > says) says = sat_add(diroff, dirlen);
+        if (says > r->size) { vg_cut_short(err, errlen, says, r->size); return VG_ERR; }
+    }
     if (diroff > r->size || dirlen > r->size - diroff || dirlen < 0x54) return fail(err, errlen, "a directory past the end");
     c->dataoff = c->ver == 3 ? le64(h + 0x58) : diroff + dirlen;
+    if (mode == MODE_V4 && c->dataoff > r->size) { vg_cut_short(err, errlen, c->dataoff, r->size); return VG_ERR; }
     if (c->dataoff > r->size) return fail(err, errlen, "section 0 past the end");
     if (rread(r, diroff, sp, 0x54) || memcmp(sp, "ITSP", 4) != 0) return fail(err, errlen, "no ITSP directory header");
     const uint32_t sphlen = le32(sp + 8), chunk = le32(sp + 0x10), nchunks = le32(sp + 0x2c);
@@ -265,6 +311,12 @@ static int chm_parse(const vg_reader *r, chm *c, int keep, char *err, size_t err
         }
     }
     free(ck);
+    if (mode == MODE_V4) {   /* every file of section 0 inside the file (the compressed stream among them) */
+        for (size_t i = 0; i < c->ne; i++)
+            if (c->e[i].sec == 0 && c->e[i].len && sat_add(sat_add(c->dataoff, c->e[i].off), c->e[i].len) > says)
+                says = sat_add(sat_add(c->dataoff, c->e[i].off), c->e[i].len);
+        if (says > r->size) { vg_cut_short(err, errlen, says, r->size); return VG_ERR; }
+    }
 
     /* section 1 */
     const chment *ce = chm_find(c, N_CONTENT);
@@ -304,6 +356,16 @@ static int chm_parse(const vg_reader *r, chm *c, int keep, char *err, size_t err
 
 /* the content's size: the CHM less its stream, then section 1 */
 static uint64_t chm_content_size(const chm *c) { return c->size - c->clen + c->ulen; }
+
+/* (version 4) is what the decoder could not take damage (kept as shipped), or a stream it does not take (refused)? */
+static int why_damaged(const char *why)
+{
+    return strcmp(why, "out of memory") != 0 && strstr(why, "E8") == NULL;
+}
+
+/* (version 4) a CHM whose stream does not decode: no stream, the content the CHM as it is */
+static void chm_no_stream(chm *c) { c->coded = 0; c->cat = c->size; c->clen = 0; c->ulen = 0; }
+
 
 /* ------------------------------------------------------------------------------------------------------------------ */
 /* list                                                                                                                 */
@@ -368,10 +430,24 @@ static int lm_add(lmem **v, size_t *n, size_t *cap, char *path, uint32_t kind, u
     return 0;
 }
 
-static int chm_list_v(const vg_reader *container, int keep, vg_member_fn fn, void *user, char *err, size_t errlen)
+/* What decoding a stream found: section 1's bytes (out, ulen and the zeros after it the last frame was filled with: pad),
+ * and each interval's start in the stream (istart[0..nint], istart[nint] where the last one ends). */
+typedef struct lzxrun { uint8_t *out; uint64_t pad; uint64_t *istart; uint32_t nint; uint32_t e8; } lzxrun;
+static const char *lzx_decode(const chm *c, const uint8_t *s, size_t sn, lzxrun *R, int e8ok, int validate);
+
+static int chm_list_v(const vg_reader *container, int mode, vg_member_fn fn, void *user, char *err, size_t errlen)
 {
     chm c;
-    if (chm_parse(container, &c, keep, err, errlen)) { chm_free(&c); return VG_ERR; }
+    if (chm_parse(container, &c, mode, err, errlen)) { chm_free(&c); return VG_ERR; }
+    if (mode == MODE_V4 && c.coded) {   /* (version 4) whether the stream decodes, as decode finds it */
+        uint8_t *s = malloc((size_t)c.clen);
+        lzxrun L;
+        memset(&L, 0, sizeof L);
+        const char *why = !s ? "out of memory" : rread(container, c.cat, s, (size_t)c.clen) ? "the CHM does not read" : lzx_decode(&c, s, (size_t)c.clen, &L, 1, 1);
+        free(s); free(L.out); free(L.istart);
+        if (why && why_damaged(why) && strcmp(why, "the CHM does not read") != 0) chm_no_stream(&c);
+        else if (why) { fail(err, errlen, "%s", why); chm_free(&c); return VG_ERR; }
+    }
     lmem *v = NULL;
     size_t n = 0, cap = 0;
     int rc = VG_OK;
@@ -424,7 +500,8 @@ static int chm_list_v(const vg_reader *container, int keep, vg_member_fn fn, voi
 }
 
 static int chm_list(const vg_reader *container, vg_member_fn fn, void *user, char *err, size_t errlen) { return chm_list_v(container, 0, fn, user, err, errlen); }
-static int chm_list3(const vg_reader *container, vg_member_fn fn, void *user, char *err, size_t errlen) { return chm_list_v(container, 1, fn, user, err, errlen); }
+static int chm_list3(const vg_reader *container, vg_member_fn fn, void *user, char *err, size_t errlen) { return chm_list_v(container, MODE_V3, fn, user, err, errlen); }
+static int chm_list4(const vg_reader *container, vg_member_fn fn, void *user, char *err, size_t errlen) { return chm_list_v(container, MODE_V4, fn, user, err, errlen); }
 
 /* ------------------------------------------------------------------------------------------------------------------ */
 /* LZX: the decoder (as libmspack reads a CHM's stream: frames of 32 KiB, each ending on a 16-bit word; a reset at each  */
@@ -550,9 +627,6 @@ static const char *lzxd_tree(lzxd *d, br *b, uint8_t *lens, uint32_t n)
     return NULL;
 }
 
-/* What decoding a stream found: section 1's bytes (out, ulen and the zeros after it the last frame was filled with: pad),
- * and each interval's start in the stream (istart[0..nint], istart[nint] where the last one ends). */
-typedef struct lzxrun { uint8_t *out; uint64_t pad; uint64_t *istart; uint32_t nint; uint32_t e8; } lzxrun;
 
 /* (version 2) E8 translation over one frame b[0, n) at position pos of its interval: undone (dir 0, as libmspack's lzxd
  * undoes it) or done again (dir 1, its exact inverse). Every 0xE8 before the frame's last 10 bytes; its operand skipped. */
@@ -583,14 +657,15 @@ static void chm_e8_all(uint8_t *out, uint64_t total, uint64_t I, uint32_t size, 
     }
 }
 
-/* the whole stream s[0, sn) */
-static const char *lzx_decode(const chm *c, const uint8_t *s, size_t sn, lzxrun *R, int e8ok)
+/* the whole stream s[0, sn); validate (version 4's list): only whether it decodes, R->out holding one interval at a time
+ * (matches never reach before their interval) and the E8 translation not undone */
+static const char *lzx_decode(const chm *c, const uint8_t *s, size_t sn, lzxrun *R, int e8ok, int validate)
 {
     lzxd *d = malloc(sizeof *d);
     const uint64_t I = (uint64_t)c->rframes * CHM_FRAME, ulen = c->ulen, ulenp = (ulen + CHM_FRAME - 1) / CHM_FRAME * CHM_FRAME;
     const uint32_t nint = (uint32_t)((ulen + I - 1) / I);
     memset(R, 0, sizeof *R);
-    R->out = malloc(ulenp ? (size_t)ulenp : 1);
+    R->out = malloc(validate ? (size_t)min64(I, ulenp ? ulenp : 1) : ulenp ? (size_t)ulenp : 1);
     R->istart = malloc((nint + 1u) * sizeof *R->istart);
     R->nint = nint;
     if (!d || !R->out || !R->istart) { free(d); return "out of memory"; }
@@ -604,6 +679,7 @@ static const char *lzx_decode(const chm *c, const uint8_t *s, size_t sn, lzxrun 
     br b = { s, sn, 0, 0, 0, 0 };
     for (uint32_t k = 0; k < nint && !why; k++) {
         const uint64_t istart = (uint64_t)k * I, iend = min64(istart + I, ulenp);
+        const uint64_t ob = validate ? istart : 0;   /* out[o - ob] holds section 1's byte o */
         R->istart[k] = at;
         uint32_t R0 = 1, R1 = 1, R2 = 1;
         memset(d->main, 0, sizeof d->main); memset(d->len, 0, sizeof d->len);
@@ -653,7 +729,7 @@ static const char *lzx_decode(const chm *c, const uint8_t *s, size_t sn, lzxrun 
                     uint64_t n = min64(bremain, fend - o);
                     if (n > sn - at) { why = "an LZX uncompressed block past the stream's end"; break; }
                     if (n > ulenp - o) { why = "an LZX block past the section's end"; break; }
-                    memcpy(out + o, s + at, (size_t)n);
+                    memcpy(out + (o - ob), s + at, (size_t)n);
                     at += (size_t)n; o += n; bremain -= n;
                     if (!bremain && (bsize & 1)) odd = 1;
                     continue;
@@ -662,7 +738,7 @@ static const char *lzx_decode(const chm *c, const uint8_t *s, size_t sn, lzxrun 
                 if (sym < 0) { why = "an LZX main tree code no symbol has"; break; }
                 if (sym < 256) {
                     if (o >= ulenp) { why = "an LZX block past the section's end"; break; }
-                    out[o++] = (uint8_t)sym; bremain--;
+                    out[o - ob] = (uint8_t)sym; o++; bremain--;
                     continue;
                 }
                 uint32_t m = (uint32_t)sym - 256, lh = m & 7, slot = m >> 3, len = lh + 2, off;
@@ -682,7 +758,7 @@ static const char *lzx_decode(const chm *c, const uint8_t *s, size_t sn, lzxrun 
                 else { off = R2; R2 = R0; R0 = off; }
                 if (len > bremain || len > iend - o) { why = "an LZX match past its block or its interval"; break; }
                 if (off == 0 || off > o - istart || off > d->wsize) { why = "an LZX match before its interval or past the window"; break; }
-                for (uint32_t i = 0; i < len; i++) out[o + i] = out[o + i - off];
+                for (uint32_t i = 0; i < len; i++) out[o + i - ob] = out[o + i - off - ob];
                 o += len; bremain -= len;
             }
             if (why) break;
@@ -693,7 +769,7 @@ static const char *lzx_decode(const chm *c, const uint8_t *s, size_t sn, lzxrun 
         if (bremain) { why = "an LZX block across a reset"; break; }
         if (odd) { if (at >= sn) { why = "an LZX pad byte past the stream's end"; break; } at++; }
     }
-    if (!why) { R->istart[nint] = at; R->pad = o > ulen ? o - ulen : 0; chm_e8_all(out, o, I, R->e8, 0); }
+    if (!why) { R->istart[nint] = at; R->pad = o > ulen ? o - ulen : 0; if (!validate) chm_e8_all(out, o, I, R->e8, 0); }
     free(d);
     return why;
 }
@@ -782,6 +858,7 @@ typedef struct gen {
     uint64_t base;
     buf iv;                      /* the interval being made */
     uint8_t *in;                 /* a frame of input */
+    uint32_t work;               /* the compressor's work bound, steps a byte (CHM_WORK; version 4 CHM_WORK4) */
 } gen;
 
 static int gen_sink(void *arg, const uint8_t *p, uint32_t n, uint32_t un)
@@ -815,7 +892,7 @@ static int gen_compress(gen *g, uint32_t k, char *err, size_t errlen)
     g->iv.n = 0;
     if (g->dead) return VG_OK;
     if (k && LzxMakecabNextFolder(g->m) != LZXMK_OK) { g->dead = 1; return VG_OK; }
-    LzxMakecabLimit(g->m, LzxMakecabSteps(g->m) + 64 * (iend - istart) + 1000000);
+    LzxMakecabLimit(g->m, LzxMakecabSteps(g->m) + (uint64_t)g->work * (iend - istart) + 1000000);
     for (uint64_t a = istart; a < iend;) {
         const uint32_t n = (uint32_t)min64(CHM_FRAME, iend - a);
         const uint64_t have = a < R->ulen ? min64(n, R->ulen - a) : 0;
@@ -882,6 +959,13 @@ static int gen_read(gen *g, uint64_t s, uint8_t *o, size_t n, char *err, size_t 
 
 typedef struct enc { const vg_reader *content, *record; rec R; gen g; } enc;
 
+/* (version 4) does the record keep an interval RAW (a fallback)? */
+static int rec_has_raw(const rec *R)
+{
+    for (uint32_t k = 0; k < R->nint; k++) if (R->kind[k] != IV_MADE) return 1;
+    return 0;
+}
+
 static void chm_encoder_close(void *p)
 {
     enc *E = p;
@@ -903,16 +987,19 @@ static int rec_load(const vg_reader *record, const vg_reader *content, rec *R, c
     return r;
 }
 
-static void *chm_encoder_open(const vg_reader *content, const vg_reader *record, char *err, size_t errlen)
+static void *chm_encoder_open_x(const vg_reader *content, const vg_reader *record, int v4, char *err, size_t errlen)
 {
     enc *E = calloc(1, sizeof *E);
     if (!E) { fail(err, errlen, "out of memory"); return NULL; }
     E->content = content; E->record = record;
     if (rec_load(record, content, &E->R, err, errlen)) { chm_encoder_close(E); return NULL; }
-    E->g.content = content; E->g.record = record; E->g.R = &E->R;
+    if (v4 && rec_has_raw(&E->R)) { chm_encoder_close(E); fail(err, errlen, "a CHM record that keeps an interval RAW: version 4 closes no fallback"); return NULL; }
+    E->g.content = content; E->g.record = record; E->g.R = &E->R; E->g.work = v4 ? CHM_WORK4 : CHM_WORK;
     if (gen_start(&E->g, err, errlen)) { chm_encoder_close(E); return NULL; }
     return E;
 }
+static void *chm_encoder_open(const vg_reader *content, const vg_reader *record, char *err, size_t errlen) { return chm_encoder_open_x(content, record, 0, err, errlen); }
+static void *chm_encoder_open4(const vg_reader *content, const vg_reader *record, char *err, size_t errlen) { return chm_encoder_open_x(content, record, 1, err, errlen); }
 
 static int chm_encode(void *p, uint64_t at, void *bufp, size_t n, char *err, size_t errlen)
 {
@@ -977,8 +1064,9 @@ static int copy_out(const vg_reader *r, uint64_t at, uint64_t n, vg_writer *w, u
     return VG_OK;
 }
 
-static int chm_decode_v(const vg_reader *container, vg_writer *content, vg_writer *record, int e8ok, int keep, char *err, size_t errlen)
+static int chm_decode_v(const vg_reader *container, vg_writer *content, vg_writer *record, int e8ok, int mode, char *err, size_t errlen)
 {
+    const int v4 = mode == MODE_V4;
     chm c;
     rec R;
     lzxrun L;
@@ -987,19 +1075,25 @@ static int chm_decode_v(const vg_reader *container, vg_writer *content, vg_write
     uint8_t *stream = NULL, *tmp = NULL;
     int rc = VG_ERR;
     memset(&R, 0, sizeof R); memset(&L, 0, sizeof L); memset(&g, 0, sizeof g);
-    if (chm_parse(container, &c, keep, err, errlen)) goto out;
-    R.size = c.size; R.cat = c.cat; R.clen = c.clen; R.ulen = c.ulen;
+    if (chm_parse(container, &c, mode, err, errlen)) goto out;
     if (c.coded) {
         stream = malloc((size_t)c.clen);
         if (!stream) { fail(err, errlen, "out of memory"); goto out; }
         if (rread(container, c.cat, stream, (size_t)c.clen)) { fail(err, errlen, "the CHM does not read"); goto out; }
-        const char *why = lzx_decode(&c, stream, (size_t)c.clen, &L, e8ok);
-        if (why) { fail(err, errlen, "%s", why); goto out; }
+        const char *why = lzx_decode(&c, stream, (size_t)c.clen, &L, e8ok, 0);
+        if (why && v4 && why_damaged(why)) {   /* (version 4) damaged as shipped: kept as it is */
+            chm_no_stream(&c);
+            free(stream); stream = NULL; free(L.out); free(L.istart); memset(&L, 0, sizeof L);
+        } else if (why) { fail(err, errlen, "%s", why); goto out; }
+    }
+    R.size = c.size; R.cat = c.cat; R.clen = c.clen; R.ulen = c.ulen;
+    if (c.coded) {
         R.wbits = c.wbits; R.rframes = c.rframes; R.second = CHM_SECOND_PARTITION; R.variant = LZXMK_VARIANT_ITSS;
         /* the zeros the last frame was filled with: up to its end, all zero, or the last interval is RAW (and no zeros) */
         int lastok = 1;
         for (uint64_t i = c.ulen; i < c.ulen + L.pad; i++) if (L.out[i]) lastok = 0;
         if (L.pad && (c.ulen + L.pad) % CHM_FRAME) lastok = 0;
+        if (!lastok && v4) { fail(err, errlen, "an LZX stream whose last frame is filled with other bytes than zeros: no compressor here makes it"); goto out; }
         if (!lastok) L.pad = 0;
         R.pad = L.pad; R.nint = L.nint; R.e8 = L.e8;
         R.ilen = calloc(L.nint + 1u, sizeof *R.ilen); R.istart = calloc(L.nint + 1u, sizeof *R.istart);
@@ -1010,7 +1104,7 @@ static int chm_decode_v(const vg_reader *container, vg_writer *content, vg_write
         /* the compressor over every interval, in order: the ones it gives back are MADE */
         vcontent vc = { container, c.cat, c.clen, c.size - c.clen, L.out };
         vg_reader cr = { &vc, chm_content_size(&c), vcontent_read };
-        g.content = &cr; g.R = &R;
+        g.content = &cr; g.R = &R; g.work = v4 ? CHM_WORK4 : CHM_WORK;
         if (gen_start(&g, err, errlen)) goto out;
         for (uint32_t k = 0; k < L.nint; k++) {
             if (gen_compress(&g, k, err, errlen)) goto out;
@@ -1018,7 +1112,14 @@ static int chm_decode_v(const vg_reader *container, vg_writer *content, vg_write
             if (k + 1 == L.nint && !lastok) continue;
             if (g.iv.n == R.ilen[k] && memcmp(g.iv.p, stream + R.istart[k], g.iv.n) == 0) R.kind[k] = IV_MADE;
         }
+        const int dead = g.dead;
         gen_free(&g);
+        if (v4) for (uint32_t k = 0; k < L.nint; k++)   /* (version 4) no fallback */
+            if (R.kind[k] != IV_MADE) {
+                fail(err, errlen, dead ? "the LZX compressor stopped before interval %u of %u (its work bound, or no reproduction): no compressor here makes it"
+                                       : "an LZX interval no compressor here makes (interval %u of %u)", k, L.nint);
+                goto out;
+            }
     } else R.second = CHM_SECOND_PARTITION;
     rec_write(&rb, &R, stream);
     if (rb.oom) { fail(err, errlen, "out of memory"); goto out; }
@@ -1030,7 +1131,7 @@ static int chm_decode_v(const vg_reader *container, vg_writer *content, vg_write
         memr mr = { rb.p };
         vg_reader rr = { &mr, rb.n, memr_read };
         if (chm_encoded_size(&cr, &rr, err, errlen) != c.size) goto out;
-        void *E = chm_encoder_open(&cr, &rr, err, errlen);
+        void *E = chm_encoder_open_x(&cr, &rr, v4, err, errlen);
         if (!E) goto out;
         tmp = malloc(2 * (size_t)CHM_IO);
         if (!tmp) { chm_encoder_close(E); fail(err, errlen, "out of memory"); goto out; }
@@ -1075,7 +1176,12 @@ static int chm_decode2(const vg_reader *container, vg_writer *content, vg_writer
 
 static int chm_decode3(const vg_reader *container, vg_writer *content, vg_writer *record, char *err, size_t errlen)
 {
-    return chm_decode_v(container, content, record, 1, 1, err, errlen);
+    return chm_decode_v(container, content, record, 1, MODE_V3, err, errlen);
+}
+
+static int chm_decode4(const vg_reader *container, vg_writer *content, vg_writer *record, char *err, size_t errlen)
+{
+    return chm_decode_v(container, content, record, 1, MODE_V4, err, errlen);
 }
 
 /* ------------------------------------------------------------------------------------------------------------------ */
@@ -1136,3 +1242,22 @@ static uint64_t chm_record_kept(const vg_reader *record)
     rec_free(&R);
     return r == VG_OK ? kept : UINT64_MAX;
 }
+
+/* ---- (version 4) record_kept: 0 for a record whose intervals are all made again (the numbers, the interval table and
+ * the stream's tail are layout), UINT64_MAX for any other: a record with a RAW interval is not version 4's, which closes
+ * no fallback ---- */
+static uint64_t chm_record_kept4(const vg_reader *record)
+{
+    const uint64_t k = chm_record_kept(record);
+    return k == 0 ? 0 : UINT64_MAX;
+}
+
+const vg_plugin vg_plugin_chm4 = {
+    VG_PLUGIN_ABI, "CHM", 4,
+    "Microsoft Compiled HTML Help (ITSF): version 3's exact paths with no fallback: the HTML Help compiler's LZX made again "
+    "with the compressor's work bound raised (dxdiager.chm), an interval it does not make refused; a CHM cut short refused; "
+    "a stream that does not decode kept as shipped",
+    chm_recognise, chm_list4, chm_decode4, chm_encoded_size, chm_encoder_open4, chm_encode, chm_encoder_close,
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = chm_record_kept4
+};
