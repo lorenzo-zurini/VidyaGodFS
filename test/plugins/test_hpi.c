@@ -309,8 +309,9 @@ static uint64_t kept_of(const vg_plugin *Q, const ptest_buf *r)
 }
 
 /* data Info-ZIP's deflate makes otherwise than the zlib family: sections of 9000 bytes (words, rows like the one 300 bytes
- * before, six-symbol noise: its blocks are cut early, at a multiple of 4096 symbols, where zlib's are not) */
-static unsigned char IZDATA[100000];
+ * before, six-symbol noise: its blocks are cut early, at a multiple of 4096 symbols, where zlib's are not), 300,000 bytes
+ * of them, so that the Iron Plague's hash bits 15 and lit bits 14 both count (no other Info-ZIP setting makes the stream) */
+static unsigned char IZDATA[300000];
 static void make_izdata(void)
 {
     static const char *W[] = { "[UNITINFO]\r\n", "\tUnitName=ARMFARK;\r\n", "\tSide=ARM;\r\n", "corpse=armfark_dead;\r\n", "0", "1;\r\n", "\t}\r\n", "ARM" };
@@ -447,10 +448,11 @@ static void case_v2_damaged(void)
     ptest_buf a = make_v2(F_ZLIB, &f1, &f1n), lied = make_v2l(F_ZLIB, NULL, NULL, 1), c, rec;
     char err[256], stats[256] = "";
     listing l;
-    for (int k = 0; k < 2; ++k) {
+    for (int k = 0; k < 3; ++k) {
         unsigned char *x = malloc(a.n);
         if (k == 0) { memcpy(x, a.p, a.n); x[f1 + 19 + 100] ^= 0x01; }   /* a byte of the stream: the checksum differs */
-        else memcpy(x, lied.p, a.n);                                     /* chunk and entry say 60001: the stream makes 60000 */
+        else if (k == 1) memcpy(x, lied.p, a.n);                         /* chunk and entry say 60001: the stream makes 60000 */
+        else { memcpy(x, a.p, a.n); x[f1 + 15] ^= 0x01; }                 /* the checksum alone (the stream decodes) */
         CHECK(do_list(x, a.n, &l, err) == VG_OK && l.order_ok && l.n == 4);
         const lmember *m = NULL;
         for (size_t i = 0; i < l.n; ++i) if (!strcmp(l.m[i].path, "anims/a.gaf.sqsh")) m = &l.m[i];
@@ -458,7 +460,7 @@ static void case_v2_damaged(void)
         int found_plain = 0;
         for (size_t i = 0; i < l.n; ++i) found_plain |= !strcmp(l.m[i].path, "anims/a.gaf");
         CHECK(!found_plain);
-        CHECK(round_trip(k ? "v2 damaged size" : "v2 damaged checksum", x, a.n, &c, &rec, 30, stats));
+        CHECK(round_trip(k == 1 ? "v2 damaged size" : "v2 damaged checksum", x, a.n, &c, &rec, 30, stats));
         if (!strstr(stats, "1 damaged as shipped")) { CHECK(0); fprintf(stderr, "  %s\n", stats); }
         if (m && c.p) CHECK(memcmp(c.p + m->at, x + f1 + 19, f1n - 19) == 0);
         CHECK(kept_of(P2, &rec) == 0);
