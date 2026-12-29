@@ -72,6 +72,17 @@ struct BytePatch {
     std::vector<uint8_t> bytes;  // what is read there
 };
 
+//A removal made in its turn (a package's file a later version no longer has: MetaPackageFormat 25.3's null), stored once for
+//the whole plan: the layers from `from` up to (not including) `to` do not serve `path` (a file, or a folder and everything
+//below it). Layers laid after the removal (`to` and above) do, so a later version's file at that path, or one the removing
+//node gives inside a folder it removes, shows. `from`: the first layer of the plan the removal is of (a launch mounts a
+//runner's prefix layers beneath the game's plan, and a game's removal never reaches them). Matched as names are (folded on
+//a case-insensitive mount).
+struct Removal {
+    std::string path;            // the virtual path (normalized)
+    size_t      from = 0, to = 0;
+};
+
 struct Spec {
     std::string             mountpoint;
     uint32_t                uid = 1000;
@@ -86,6 +97,7 @@ struct Spec {
     //decompressed delta blocks — each took a 32nd of the machine's memory, so two mounts a 16th.
     int                     launchMounts = 1;
     std::vector<BytePatch>  patches;      // in order: a later one wins where two cover the same byte
+    std::vector<Removal>    removals;     // the plan's removals, once each (TreePlan's index answers them)
 };
 
 //Parses the spec file at Path (or the spec JSON Text) into Out. Returns false (with Err set) on read/parse error.

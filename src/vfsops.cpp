@@ -63,7 +63,7 @@ static void CollectChildren(VfsState &S, const std::string &v, std::set<std::str
         if (L.priority < opaquePrio) continue;   // masked by a higher opaque layer over this subtree
         if (LayerMasked(L, v)) continue;          // a base hidden here by the delta built over it
         //a single file it hides here (a view's disc beside the tree that reads it, a re-provided copy's `hide`): not listed
-        const auto Hidden = [&](const std::string &N) { return !L.maskedUnder.empty() && LayerMasked(L, v.empty() ? N : v + "/" + N); };
+        const auto Hidden = [&](const std::string &N) { return (!L.maskedUnder.empty() || L.removals) && LayerMasked(L, v.empty() ? N : v + "/" + N); };
 
         if (!opaque && LayerCovers(L, v))
         {

@@ -29,6 +29,61 @@ static std::string Name(const LayerSpec &L)
     return S == std::string::npos ? L.source : L.source.substr(S + 1);
 }
 
+class RemovalIndex
+{
+public:
+    RemovalIndex(const std::vector<Removal> &Rs, bool Fold) : fold(Fold)
+    {
+        for (const Removal &R : Rs)
+        {
+            if (R.from >= R.to) continue;
+            at[Key(R.path)].emplace_back(R.from, R.to);
+            maxTo = std::max(maxTo, R.to);
+        }
+    }
+    std::string Key(const std::string &V) const
+    {
+        if (!fold) return V;
+        std::string K = V;
+        for (char &C : K) C = static_cast<char>(std::tolower(static_cast<unsigned char>(C)));
+        return K;
+    }
+    bool fold;
+    size_t maxTo = 0;
+    std::unordered_map<std::string, std::vector<std::pair<size_t, size_t>>> at;   // path (key) -> the layers [from, to) it hides
+};
+
+bool RemovalHides(const RemovalIndex &X, size_t Layer, const std::string &vrel)
+{
+    if (Layer >= X.maxTo) return false;
+    //the intervals over a folder (every removal at it or above it), and over the path itself (its folder's and its own):
+    //remembered per thread, so the layers asked of one path, or the names of one folder, are not looked up again
+    struct Memo { const RemovalIndex *Of = nullptr; std::string Key; std::vector<std::pair<size_t, size_t>> Iv; };
+    thread_local Memo Folder, Path;
+    const std::string K = X.Key(vrel);
+    if (Path.Of != &X || Path.Key != K)
+    {
+        const size_t Slash = K.rfind('/');
+        const std::string Up = Slash == std::string::npos ? std::string() : K.substr(0, Slash);
+        if (Folder.Of != &X || Folder.Key != Up)
+        {
+            Folder.Of = &X; Folder.Key = Up; Folder.Iv.clear();
+            if (!Up.empty())
+                for (size_t S = 0;; ++S)
+                {
+                    S = Up.find('/', S);
+                    if (const auto It = X.at.find(S == std::string::npos ? Up : Up.substr(0, S)); It != X.at.end())
+                        Folder.Iv.insert(Folder.Iv.end(), It->second.begin(), It->second.end());
+                    if (S == std::string::npos) break;
+                }
+        }
+        Path.Of = &X; Path.Key = K; Path.Iv = Folder.Iv;
+        if (const auto It = X.at.find(K); It != X.at.end()) Path.Iv.insert(Path.Iv.end(), It->second.begin(), It->second.end());
+    }
+    for (const auto &[From, To] : Path.Iv) if (From <= Layer && Layer < To) return true;
+    return false;
+}
+
 TreePlan PlanTree(const Spec &S, const std::vector<bool> &Failed)
 {
     const size_t N = S.layers.size();
@@ -187,11 +242,12 @@ TreePlan PlanTree(const Spec &S, const std::vector<bool> &Failed)
     //What a layer hides of itself (a re-provided copy: the paths later layers rewrite stay below it).
     for (size_t L = 0; L < N; ++L)
         for (const std::string &H : S.layers[L].hide) P.maskedUnder[L].push_back(H);
+    if (!S.removals.empty()) P.removals = std::make_shared<const RemovalIndex>(S.removals, S.caseInsensitive);
     for (size_t L = 0; L < N; ++L)
         P.whole[L] = S.layers[L].bytesOnly
-                  || (!P.maskedUnder[L].empty() && std::all_of(P.mounts[L].begin(), P.mounts[L].end(), [&](const auto &M) {
-                         return std::any_of(P.maskedUnder[L].begin(), P.maskedUnder[L].end(),
-                                            [&](const std::string &U) { return Within(M.second, U); }); }));
+                  || ((!P.maskedUnder[L].empty() || P.removals) && std::all_of(P.mounts[L].begin(), P.mounts[L].end(), [&](const auto &M) {
+                         return std::any_of(P.maskedUnder[L].begin(), P.maskedUnder[L].end(), [&](const std::string &U) { return Within(M.second, U); })
+                             || (P.removals && RemovalHides(*P.removals, L, M.second)); }));
     return P;
 }
 
@@ -294,7 +350,8 @@ void Visible(const Spec &S, const TreePlan &P, size_t I, const EntriesFn &Entrie
     if (P.whole[I]) return;
     const LayerSpec &L = S.layers[I];
     auto Masked = [&](const std::string &V) {
-        return std::any_of(P.maskedUnder[I].begin(), P.maskedUnder[I].end(), [&](const std::string &U) { return Within(V, U); });
+        return std::any_of(P.maskedUnder[I].begin(), P.maskedUnder[I].end(), [&](const std::string &U) { return Within(V, U); })
+            || (P.removals && RemovalHides(*P.removals, I, V));
     };
     if (L.type == LayerType::File)
     {
