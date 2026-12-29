@@ -259,6 +259,10 @@ int vgu_decode_exact_7z(const vgu_decode_args *a, vgu_decode_result *res, char *
                            (lit bits 13: blocks of at most 8191 symbols), DEFL_UNDETERM and the window a->izwindow (carried
                            from the streams before, as WinZip's): Starsiege: Tribes' zips of 2008 ("made by 2.0 on FAT", flags
                            0, Windows attributes 0x20 and 0x2020); a kind 7 unit of body version 2; tried after WinZip's */
+#define VGU_X_IZ6H 2048u /* (arc-misc4, HPI 2) Info-ZIP's deflate at level 6 with hash bits 15 and a 16 KiB literal buffer (lit bits 14),
+                           neither DEFL_UNDETERM nor a carried window: Total Annihilation: Kingdoms' Iron Plague HPI packer (49
+                           chunks of IPData.hpi and IPMissions.hpi that no other setting makes); a kind 7 unit of body
+                           version 1, tried before Info-ZIP's other settings (after Go's and miniz's) */
 #define VGU_X_MZ_LAST 512u /* with VGU_X_MZ: miniz's tried after every other encoder instead (a container whose stream before
                            was another encoder's: a refusal pays for miniz's twelve tries, a stream of the other encoder does
                            not; the unit is the same whichever comes first, unless two encoders make the stream) */

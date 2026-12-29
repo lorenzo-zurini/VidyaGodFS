@@ -14,12 +14,18 @@
  * a second bank, then bytes that are neither): every sound by "<bank offset>/<slot>.snd", every stream by
  * "<table offset>/<n>.asf" from its SCHl to its SCEl's end; the walk ends at the bytes that are neither. Refused: no bank
  * at 0, a stream whose blocks break, a stream running over the next one's start, a damaged bank after the first. A table whose offsets
- * are not on 128-byte boundaries is no table (the walk ends there). Random damage: refused or listed, never a crash. */
+ * are not on 128-byte boundaries is no table (the walk ends there). Random damage: refused or listed, never a crash.
+ *
+ * VERSION 4 (arc-misc4): everything version 3 lists, the same; a bare version 5 bank with version 1's head whose PT headers
+ * carry the platform byte 05 (SSX Tricky's realitylpz.bnk: "PT" 05 00), which version 3 refuses, as "00000000/<slot>.snd";
+ * any platform byte in a version 4 head bank; modules and banks cut short refused with the exact message; random damage
+ * refused (with that message only) or listed. */
 #include "ptest.h"
 
 extern const vg_plugin vg_plugin_eaabk;
 extern const vg_plugin vg_plugin_eaabk2;
 extern const vg_plugin vg_plugin_eaabk3;
+extern const vg_plugin vg_plugin_eaabk4;
 static const vg_plugin *P = &vg_plugin_eaabk;
 
 static void w16(unsigned char *p, uint32_t v) { p[0] = (unsigned char)v; p[1] = (unsigned char)(v >> 8); }
@@ -225,6 +231,98 @@ static void test_v3(void)
     CHECK(recog3(A, n) == 1 && list3(A, n, &L, err, sizeof err) == VG_OK && L.n == 3);
 }
 
+
+/* ---- version 4 ---- */
+static int list4(const unsigned char *a, size_t n, lst *L, char *err, size_t errlen)
+{
+    ptest_mem m;
+    vg_reader r = ptest_reader(&m, a, n);
+    memset(L, 0, sizeof *L);
+    return vg_plugin_eaabk4.list(&r, on_member, L, err, errlen);
+}
+static int recog4(const unsigned char *a, size_t n) { ptest_mem m; vg_reader r = ptest_reader(&m, a, n); return vg_plugin_eaabk4.recognise(&r); }
+static int same_list(const lst *x, const lst *y)
+{
+    if (x->n != y->n) return 0;
+    for (size_t i = 0; i < x->n; ++i) if (strcmp(x->m[i].path, y->m[i].path) || x->m[i].at != y->m[i].at || x->m[i].size != y->m[i].size) return 0;
+    return 1;
+}
+/* realitylpz.bnk's layout: a bare version 5 bank with version 1's head (its size at 8, 0 at 12), 6 slots (0 and 3 empty),
+ * "PT" 05 00 headers, the sounds after them */
+static unsigned char R5[4096];
+static size_t make_r5(void)
+{
+    memset(R5, 0, sizeof R5);
+    const uint32_t S = 3000;
+    memcpy(R5, "BNKl", 4); w16(R5 + 4, 5); w16(R5 + 6, 6); w32(R5 + 8, S);
+    const size_t at[4] = { 60, 100, 140, 180 };
+    const int slot[4] = { 1, 2, 4, 5 };
+    const uint32_t data[4] = { 400, 1000, 1700, 2200 };
+    for (int i = 0; i < 4; ++i) { w32(R5 + 20 + 4 * slot[i], (uint32_t)(at[i] - (20 + 4 * slot[i]))); pt(R5, at[i], 200 + i, data[i], 0); R5[at[i] + 2] = 5; }
+    for (uint32_t k = 400; k < S; ++k) R5[k] = (unsigned char)(k * 11 + 3);
+    return S;
+}
+static void test_v4(void)
+{
+    lst L, L3;
+    char err[256] = "", want[128];
+    /* SSX Tricky's realitylpz.bnk layout: refused by version 3, listed by version 4 */
+    size_t n = make_r5();
+    CHECK(recog3(R5, n) == 0 && list3(R5, n, &L3, err, sizeof err) == VG_ERR && strstr(err, "PT patch"));
+    CHECK(recog4(R5, n) == 1);
+    CHECK(list4(R5, n, &L, err, sizeof err) == VG_OK && L.n == 5);   /* (the bank's folder, then its four sounds) */
+    CHECK(L.n == 5 && !strcmp(L.m[0].path, "00000000") && L.m[0].size == 0);
+    CHECK(L.n == 5 && !strcmp(L.m[1].path, "00000000/1.snd") && L.m[1].at == 400 && L.m[1].size == 600);
+    CHECK(L.n == 5 && !strcmp(L.m[2].path, "00000000/2.snd") && L.m[2].at == 1000 && L.m[2].size == 700);
+    CHECK(L.n == 5 && !strcmp(L.m[3].path, "00000000/4.snd") && L.m[3].at == 1700 && L.m[3].size == 500);
+    CHECK(L.n == 5 && !strcmp(L.m[4].path, "00000000/5.snd") && L.m[4].at == 2200 && L.m[4].size == 800);
+    n = make_r5(); R5[60] = 'Q';            CHECK(recog4(R5, n) == 0 && list4(R5, n, &L, err, sizeof err) == VG_ERR && strstr(err, "PT patch"));
+    n = make_r5(); R5[63] = 1;              CHECK(recog4(R5, n) == 0);   /* ("PT" 05 01: no PT header) */
+    /* version 3's members, the same under version 4: an ABKC module, a file of bare banks and tables, version 4 heads */
+    n = make(208, 700, 1500, 0);
+    CHECK(recog4(A, n) == 1 && list4(A, n, &L, err, sizeof err) == VG_OK && list3(A, n, &L3, err, sizeof err) == VG_OK && same_list(&L, &L3) && L.n == 3);
+    n = make2();
+    CHECK(recog4(Q, n) == 1 && list4(Q, n, &L, err, sizeof err) == VG_OK && list3(Q, n, &L3, err, sizeof err) == VG_OK && same_list(&L, &L3) && L.n == 11);
+    n = make4(128, 1000);
+    CHECK(recog4(V4, n) == 1 && list4(V4, n, &L, err, sizeof err) == VG_OK && list3(V4, n, &L3, err, sizeof err) == VG_OK && same_list(&L, &L3) && L.n == 2);
+    n = make4(128, 1000); V4[82] = 8;       CHECK(recog3(V4, n) == 0 && recog4(V4, n) == 1);   /* ("PT" 08 00: another platform) */
+    n = make4(60, 1068);                    CHECK(recog4(V4, n) == 0 && list4(V4, n, &L, err, sizeof err) == VG_ERR && strstr(err, "after the headers"));
+    /* cut short: a module's size, a bare bank's size, a version 4 head's two sizes */
+    n = make(208, 700, 1500, 0); w32(A + 0x14, (uint32_t)n + 1);
+    snprintf(want, sizeof want, "cut short: the format says %zu bytes, the file has %zu", n + 1, n);
+    CHECK(recog(A, n) == 0 && recog4(A, n) == 1 && list4(A, n, &L, err, sizeof err) == VG_ERR && !strcmp(err, want));
+    n = make(208, 700, 1500, 0); w32(A + B0 + 8, 2048 + 41);
+    snprintf(want, sizeof want, "cut short: the format says %u bytes, the file has %zu", B0 + 2048 + 41, n);
+    CHECK(recog4(A, n) == 1 && list4(A, n, &L, err, sizeof err) == VG_ERR && !strcmp(err, want));
+    n = make_r5();
+    snprintf(want, sizeof want, "cut short: the format says %zu bytes, the file has %zu", n, n - 100);
+    CHECK(recog3(R5, n - 100) == 0 && recog4(R5, n - 100) == 1 && list4(R5, n - 100, &L, err, sizeof err) == VG_ERR && !strcmp(err, want));
+    n = make4(128, 1000);
+    snprintf(want, sizeof want, "cut short: the format says %zu bytes, the file has %zu", n, n - 1);
+    CHECK(recog4(V4, n - 1) == 1 && list4(V4, n - 1, &L, err, sizeof err) == VG_ERR && !strcmp(err, want));
+    CHECK(recog4(V4, 12) == 0);
+    /* random damage: listed, or refused with the cut-short message only when recognised */
+    n = make_r5();
+    unsigned char *x = malloc(n);
+    uint64_t s = 0x1234567887654321ull;
+    int ok = 0, cut = 0, bad = 0;
+    for (int it = 0; it < 3000; it++) {
+        memcpy(x, R5, n);
+        for (int j = 0; j < 1 + it % 5; j++) {
+            s ^= s << 13; s ^= s >> 7; s ^= s << 17;
+            x[(s >> 12) % 240] ^= (unsigned char)(1u << (s % 8));
+        }
+        if (recog4(x, n)) {
+            if (list4(x, n, &L, err, sizeof err) == VG_OK) ok++;
+            else if (strstr(err, "cut short: the format says ") == err) cut++;
+            else bad++;
+        }
+    }
+    fprintf(stderr, "version 4, random damage: %d listed, %d cut short, %d refused otherwise (no crash)\n", ok, cut, bad);
+    CHECK(bad == 0 && ok > 0);
+    free(x);
+}
+
 int main(int argc, char **argv)
 {
     if (argc > 1) {
@@ -237,7 +335,7 @@ int main(int argc, char **argv)
             vg_reader r = ptest_reader(&m, a, n);
             char err[256] = "";
             fprintf(stderr, "  %s:\n", argv[i]);
-            const vg_plugin *Q2 = n >= 4 && !memcmp(a, "BNKl", 4) ? &vg_plugin_eaabk2 : P;
+            const vg_plugin *Q2 = &vg_plugin_eaabk4;
             int ok = Q2->recognise(&r) == 1 && Q2->list(&r, show, NULL, err, sizeof err) == VG_OK;
             CHECK(ok);
             if (!ok) fprintf(stderr, "    refused: %s\n", err);
@@ -295,5 +393,6 @@ int main(int argc, char **argv)
     free(x);
     test_v2();
     test_v3();
+    test_v4();
     return PTEST_DONE();
 }

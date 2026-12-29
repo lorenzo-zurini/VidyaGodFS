@@ -35,6 +35,7 @@
  * streams break refuses the file. Bounds: 65536 items, banks of 64 MiB, 2^20 blocks a stream.
  */
 #include "arcnames.h"
+#include "cutshort.h"
 #include "vgplugin.h"
 
 #include <stdarg.h>
@@ -60,19 +61,25 @@ static uint32_t rd32(const unsigned char *p) { return rd16(p) | rd16(p + 2) << 1
 
 typedef struct snd { uint32_t slot; uint64_t at, n; } snd;
 
+/* (version 4) what a walk accepts beyond version 3, and what it found: ptany, a PT header with any platform byte ("PT",
+ * a byte, 00: 00 PC, 05 and 07 in SSX Tricky's banks); cut, the bytes a bank or module says the file has when that is
+ * more than the file's (cut short). NULL: versions 1 to 3. */
+typedef struct eopt { int ptany; uint64_t cut; } eopt;
+
 /* the sounds (slot, data start, size) of the BNKl bank at B (b: its first 16 bytes, "BNKl" checked), sorted by data
  * start; their count, or -1 (why in err). *size_out: the bank's size. */
-static long bank_walk_t(const vg_reader *c, uint64_t B, uint32_t n, uint64_t S, int head, snd **out, uint64_t *size_out, char *err, size_t errlen);
-static long bank_walk(const vg_reader *c, uint64_t B, const unsigned char *b, snd **out, uint64_t *size_out, char *err, size_t errlen)
+static long bank_walk_o(const vg_reader *c, uint64_t B, uint32_t n, uint64_t S, int head, eopt *o, snd **out, uint64_t *size_out, char *err, size_t errlen);
+static long bank_walk_t(const vg_reader *c, uint64_t B, uint32_t n, uint64_t S, int head, snd **out, uint64_t *size_out, char *err, size_t errlen)
 {
-    return bank_walk_t(c, B, rd16(b + 6), rd32(b + 8), 0, out, size_out, err, errlen);
+    return bank_walk_o(c, B, n, S, head, NULL, out, size_out, err, errlen);
 }
 /* (the walk itself: a bank of S bytes; head: version 3's banks whose head holds the headers' and the data's sizes, where
  * an FFFFFFFF slot is empty too and a PT header may be "PT" 07 00) */
-static long bank_walk_t(const vg_reader *c, uint64_t B, uint32_t n, uint64_t S, int head, snd **out, uint64_t *size_out, char *err, size_t errlen)
+static long bank_walk_o(const vg_reader *c, uint64_t B, uint32_t n, uint64_t S, int head, eopt *o, snd **out, uint64_t *size_out, char *err, size_t errlen)
 {
     const unsigned tb = 20;
     *out = NULL;
+    if (o && n && n <= ABK_MAX_SLOTS && S >= tb + 4ull * n && B <= c->size && S > c->size - B) { o->cut = B + S; vg_cut_short(err, errlen, B + S, c->size); return -1; }
     if (n == 0 || n > ABK_MAX_SLOTS || S < tb + 4ull * n || S > c->size - B) { seterr(err, errlen, "a bank of %u slots and %llu bytes that does not fit", n, (unsigned long long)S); return -1; }
     if (size_out) *size_out = S;
     unsigned char *bank = malloc((size_t)S);
@@ -86,7 +93,8 @@ static long bank_walk_t(const vg_reader *c, uint64_t B, uint32_t n, uint64_t S, 
         const uint64_t rel = rd32(bank + tb + 4 * i);
         if (!rel || (head && rel == 0xFFFFFFFFu)) continue;
         uint64_t p = tb + 4ull * i + rel;
-        if (p > S - 4 || !(memcmp(bank + p, "PT\0\0", 4) == 0 || (head && memcmp(bank + p, "PT\x07\0", 4) == 0))) { seterr(err, errlen, "slot %u's header is not a PT patch", i); goto done; }
+        if (p > S - 4 || !(memcmp(bank + p, "PT\0\0", 4) == 0 || (head && memcmp(bank + p, "PT\x07\0", 4) == 0) ||
+                           (o && o->ptany && bank[p] == 'P' && bank[p + 1] == 'T' && bank[p + 3] == 0))) { seterr(err, errlen, "slot %u's header is not a PT patch", i); goto done; }
         p += 4;
         uint64_t data = UINT64_MAX;
         unsigned tags = 0;
@@ -131,17 +139,21 @@ done:
 }
 
 /* an ABKC module's sounds (bank_walk's) */
-static long walk(const vg_reader *c, snd **out, char *err, size_t errlen)
+static long walk_o(const vg_reader *c, eopt *o, snd **out, char *err, size_t errlen)
 {
     *out = NULL;
     unsigned char h[32];
+    if (o && c->size >= 32 && c->read(c->ctx, 0, h, 32) == VG_OK && memcmp(h, "ABKC", 4) == 0 && rd32(h + 0x14) > c->size) {
+        o->cut = rd32(h + 0x14); vg_cut_short(err, errlen, o->cut, c->size); return -1;
+    }
     if (c->size < 64 || c->read(c->ctx, 0, h, 32) != VG_OK || memcmp(h, "ABKC", 4) != 0) { seterr(err, errlen, "not an ABKC bank"); return -1; }
     if (rd32(h + 0x14) != c->size) { seterr(err, errlen, "the header's size %u is not the file's", rd32(h + 0x14)); return -1; }
     const uint64_t B = rd32(h + 0x18);
     unsigned char b[16];
     if (B < 32 || B > c->size - 16 || c->read(c->ctx, B, b, 16) != VG_OK || memcmp(b, "BNKl", 4) != 0) { seterr(err, errlen, "no BNKl bank where the header says"); return -1; }
-    return bank_walk(c, B, b, out, NULL, err, errlen);
+    return bank_walk_o(c, B, rd16(b + 6), rd32(b + 8), 0, o, out, NULL, err, errlen);
 }
+static long walk(const vg_reader *c, snd **out, char *err, size_t errlen) { return walk_o(c, NULL, out, err, errlen); }
 
 /* ---- version 2: files of bare banks and stream tables ---- */
 
@@ -218,7 +230,9 @@ static uint32_t table_at(const vg_reader *c, uint64_t pos, uint32_t **offs)
 }
 
 /* every member of a file of bare banks (version 2) into E. VG_OK, or VG_ERR with err set */
-static int seq_walk(const vg_reader *c, entv *E, char *err, size_t errlen)
+static int seq_walk_o(const vg_reader *c, entv *E, eopt *eo, char *err, size_t errlen);
+static int seq_walk(const vg_reader *c, entv *E, char *err, size_t errlen) { return seq_walk_o(c, E, NULL, err, errlen); }
+static int seq_walk_o(const vg_reader *c, entv *E, eopt *eo, char *err, size_t errlen)
 {
     memset(E, 0, sizeof *E);
     uint64_t pos = 0;
@@ -232,7 +246,7 @@ static int seq_walk(const vg_reader *c, entv *E, char *err, size_t errlen)
             if (rd32(b + 8) > SEQ_MAX_BANK) { seterr(err, errlen, "the bank at %llu is larger than %u bytes", (unsigned long long)pos, SEQ_MAX_BANK); goto fail; }
             snd *s;
             uint64_t S = 0;
-            const long k = bank_walk(c, pos, b, &s, &S, err, errlen);
+            const long k = bank_walk_o(c, pos, rd16(b + 6), rd32(b + 8), 0, eo, &s, &S, err, errlen);
             if (k <= 0) goto fail;
             uint32_t last = 0;
             for (long i = 0; i < k; ++i) if (s[i].slot > last) last = s[i].slot;
@@ -442,6 +456,101 @@ const vg_plugin vg_plugin_eaabk3 = {
     "Unleashed's .bnk): each sound, listed",
     eaabk3_recognise,
     eaabk3_list,
+    NULL,
+    NULL,
+    NULL,
+    NULL,
+    NULL,
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = NULL   /* listed only: no record */
+};
+
+/* ---- version 4 (arc-misc4, 12-29): PT headers of another platform, and banks cut short ----
+ *
+ * VERSION 4 lists everything version 3 does, in the same way (the same members, names and ranges), and also:
+ *   - a bank whose PT headers carry another platform byte: "PT", a byte, 00, where versions 1 to 3 take 00 00 (and 07 00
+ *     in version 4 banks). SSX Tricky's data/audio/realitylpz.bnk inside music.big on the Xbox disc is such a bank: a
+ *     version 5 bank with version 1's head (its size at 8, none at 12) and "PT" 05 00 headers, 88 slots, of which 48
+ *     hold sounds (its other 27 banks there have "PT" 07 00 and the 16-byte head, which version 3 already lists). Its
+ *     members are version 2's for a file of bare banks: "00000000/<slot>.snd".
+ *   - CUT SHORT: an ABKC module whose header's size, or a bank whose head's size, is more than the file has is recognised
+ *     and refused in list with "cut short: the format says N bytes, the file has M" (cutshort.h).
+ * Listed only: no record, so no record_kept (vgplugin.h: NULL for a listed-only plugin). The converter needs nothing new:
+ * the same magics ("ABKC", "BNKl"). */
+static int v4_walk(const vg_reader *c, entv *E, snd **S, long *ns, eopt *o, char *err, size_t errlen)
+{
+    unsigned char h[4];
+    *S = NULL; *ns = 0;
+    memset(E, 0, sizeof *E);
+    if (c->size < 4 || c->read(c->ctx, 0, h, 4) != VG_OK) { seterr(err, errlen, "not an audio bank"); return VG_ERR; }
+    if (memcmp(h, "ABKC", 4) == 0) { *ns = walk_o(c, o, S, err, errlen); return *ns > 0 ? VG_OK : VG_ERR; }
+    if (memcmp(h, "BNKl", 4) != 0) { seterr(err, errlen, "not an audio bank"); return VG_ERR; }
+    unsigned char b[16];
+    if (c->size >= 16 && c->read(c->ctx, 0, b, 16) == VG_OK && rd16(b + 4) == 4 && rd16(b + 6) && rd16(b + 6) <= ABK_MAX_SLOTS &&
+        rd32(b + 8) >= 20 + 4ull * rd16(b + 6) && (uint64_t)rd32(b + 8) + rd32(b + 12) > c->size) {
+        /* (a version 4 bank whose head's two sizes add up to more than the file; a version 5 bank's size at 8 is seen by
+         * the bank walk below) */
+        o->cut = (uint64_t)rd32(b + 8) + rd32(b + 12);
+        vg_cut_short(err, errlen, o->cut, c->size);
+        return VG_ERR;
+    }
+    if (is_v4(c)) {
+        *ns = bank_walk_o(c, 0, rd16(b + 6), c->size, 1, o, S, NULL, err, errlen);
+        return *ns > 0 ? VG_OK : VG_ERR;
+    }
+    return seq_walk_o(c, E, o, err, errlen);
+}
+
+static int eaabk4_recognise(const vg_reader *c)
+{
+    entv E; snd *S; long ns;
+    eopt o = { 1, 0 };
+    const int r = v4_walk(c, &E, &S, &ns, &o, NULL, 0);
+    free(E.v); free(S);
+    return r == VG_OK || o.cut != 0;
+}
+
+static int eaabk4_list(const vg_reader *c, vg_member_fn fn, void *user, char *err, size_t errlen)
+{
+    entv E; snd *S; long ns;
+    eopt o = { 1, 0 };
+    if (v4_walk(c, &E, &S, &ns, &o, err, errlen) != VG_OK) { free(E.v); free(S); return VG_ERR; }
+    int r = VG_OK;
+    if (S) {   /* an ABKC module or a 16-byte-head bank: "<slot>.snd" as versions 1 and 3 */
+        qsort(S, (size_t)ns, sizeof *S, by_slot);
+        const int w = width(S[ns - 1].slot);
+        for (long i = 0; i < ns && r == VG_OK; ++i) {
+            char nm[32];
+            snprintf(nm, sizeof nm, "%0*u.snd", w, S[i].slot);
+            vg_extent x = { S[i].at, S[i].n };
+            vg_member m = { nm, S[i].n, VG_FILE, VG_IN_CONTAINER, NULL, 1, &x };
+            r = fn(user, &m);
+        }
+        free(S);
+        return r == VG_STOP ? VG_OK : r;
+    }
+    vgarc_entry *e = calloc(E.n, sizeof *e);
+    if (!e) { free(E.v); seterr(err, errlen, "out of memory"); return VG_ERR; }
+    for (size_t i = 0; i < E.n; ++i) {
+        e[i].name = (const unsigned char *)E.v[i].name;
+        e[i].name_n = strlen(E.v[i].name);
+        e[i].at = E.v[i].at;
+        e[i].n = E.v[i].n;
+    }
+    int rc = vgarc_emit(e, E.n, 0, VG_IN_CONTAINER, "eaabk", fn, user, err, errlen);
+    free(e);
+    free(E.v);
+    return rc;
+}
+
+const vg_plugin vg_plugin_eaabk4 = {
+    VG_PLUGIN_ABI,
+    "EAABK",
+    4,
+    "Electronic Arts audio banks: everything version 3 lists, and banks whose PT headers name another platform (SSX "
+    "Tricky's realitylpz.bnk); banks cut short refused: each sound, listed",
+    eaabk4_recognise,
+    eaabk4_list,
     NULL,
     NULL,
     NULL,
