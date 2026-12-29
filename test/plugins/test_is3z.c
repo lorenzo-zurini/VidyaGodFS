@@ -95,6 +95,15 @@ static uint64_t kept(const vg_plugin *Q, const ptest_buf *r)
     return Q->record_kept(&rr);
 }
 
+
+/* the listing and the decode agree: the files' sizes add up to the content */
+static int sizes_match(const listing *l, size_t content_n)
+{
+    uint64_t t = 0;
+    for (size_t k = 0; k < l->n; ++k) if (l->m[k].kind != VG_DIR) t += l->m[k].size;
+    return t == content_n;
+}
+
 static void case_v2(void)
 {
     const vg_plugin *P2 = vg_plugin_find("IS3Z", 2);
@@ -123,6 +132,7 @@ static void case_v2(void)
     CHECK(ps_find(&l, "raw.bin") == NULL && ps_find(&l, "PROGRAM/short.exe") == NULL);
     ptest_buf c, r;
     if (ps_round_trip(P2, "is3z2", a.p, a.n, &c, &r, 80)) {
+        CHECK(sizes_match(&l, c.n));
         CHECK(ps_member_is(&l, "INST.BMP", c.p, t1, 30000));
         CHECK(ps_member_is(&l, "PROGRAM/readme.txt", c.p, t1, 7000));
         CHECK(ps_member_is(&l, "PROGRAM/tail.dll", c.p, t2, 4000));
