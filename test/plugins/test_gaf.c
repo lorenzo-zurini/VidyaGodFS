@@ -350,9 +350,9 @@ int main(int argc, char **argv)
         g = make_gaf(e, 1, 0x00010100, 24, &n);
         CHECK(refused(g, n, "Cavedog's coder"));
         free(g);
-        f[0] = (tframe){ 3, 2, 0, 0, T, 4, raw, 12, 0, 0 };
+        f[0] = (tframe){ 3, 2, 0, 0, T, 3, raw, 12, 0, 0 };
         g = make_gaf(e, 1, 0x00010100, 24, &n);
-        CHECK(refused(g, n, "compression 4"));
+        CHECK(refused(g, n, "compression 3"));
         free(g);
         /* two frames whose pictures overlap: frame 1's data pointer moved 2 bytes into frame 0's */
         tframe f2[2] = { { 140, 6, 0, 0, T, 0, raw, sizeof raw, 0, 0 }, { 10, 6, 0, 0, T, 0, raw, 60, 0, 0 } };
@@ -367,6 +367,28 @@ int main(int argc, char **argv)
         set32(g + h1 + 16, 12 + 4);
         CHECK(refused(g, n, "two ways"));
         free(g);
+    }
+
+    /* 3b. a TAF (Kingdoms' 16-bit frames): compression 5 and 4, 2 bytes a pixel stored as they are, the layer count's
+     * byte after it 0xFF in one frame (as Kingdoms' TAFs have it); members their pixels */
+    {
+        tframe f[2] = { { 6, 5, 0, 0, 0, 5, raw, 60, 0, 0 }, { 4, 3, 0, 0, 0, 4, raw + 100, 24, 0, 0 } };
+        tentry e[1] = { { "TAF", f, 2 } };
+        size_t n;
+        uint8_t *g = make_gaf(e, 1, 0x00010100, 24, &n);
+        size_t h0 = n - 40 - 16 - 48;   /* (frame 0's header: before frame 1's 24 and the entry's 40 + 16) */
+        CHECK(g[h0] == 6 && g[h0 + 9] == 5 && g[h0 + 11] == 0);
+        g[h0 + 11] = 0xFF;
+        rt R;
+        char why[512];
+        int ok = roundtrip(g, n, &R, why, sizeof why);
+        CHECK(ok);
+        if (!ok) fprintf(stderr, "  taf: %s\n", why);
+        const mem *m0 = find("TAF/0"), *m1 = find("TAF/1");
+        CHECK(ok && m0 && m0->size == 60 && memcmp(R.c.p + m0->at, raw, 60) == 0);
+        CHECK(ok && m1 && m1->size == 24 && memcmp(R.c.p + m1->at, raw + 100, 24) == 0);
+        if (ok) { ptest_mem km; vg_reader kr = ptest_reader(&km, R.r.p, R.r.n); CHECK(P->record_kept(&kr) == 0); }
+        rt_free(&R); free(g);
     }
 
     /* 4. a damaged picture (a copy running past its row): kept as its codes, the member "<name>.rle"; the frame beside it

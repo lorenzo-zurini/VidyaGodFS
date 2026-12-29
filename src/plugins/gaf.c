@@ -14,6 +14,8 @@
  *     layers points at that many u32 offsets of layer headers (frame headers whose data are pictures); a frame without
  *     layers points at its picture. (Cavedog's tools write a fifth u32 after these 20 bytes, often garbage; some files,
  *     TA's TERRAIN.GAF and VISMASKS.GAF, pack the headers 20 bytes apart, so only the first 20 are this plugin's.)
+ *   TAF (Kingdoms' 16-bit animations, the same layout): compression 4 (ARGB 4444) or 5 (ARGB 1555), width x height
+ *     16-bit pixels stored as they are; their layer count is the byte at 10 (the byte after it 0 or 0xFF).
  *   picture, compression 0: width x height bytes. Compression 1: per row a u16 count of bytes and that many bytes of
  *     codes: a byte b with bit 0 set skips b >> 1 transparent pixels; with bit 1 set, the next byte repeated (b >> 2) + 1
  *     times; else (b >> 2) + 1 bytes copied. A row coded with no bytes is all transparent.
@@ -32,7 +34,8 @@
  *     joins the literal run, which is written once it holds 128;
  *   - a literal run is written as copies of 64 pixels and the rest.
  *
- * CONTENT: every picture's pixels (width x height bytes, rows top down), in file order, each once. MEMBERS: per frame
+ * CONTENT: every picture's pixels (width x height bytes, rows top down; a TAF's 2 bytes a pixel), in file order, each
+ * once. MEMBERS: per frame
  * "<entry name>/<frame>" (its picture), per layer "<entry name>/<frame>/<layer>", frame and layer numbers from 0, padded
  * to the same width within the entry; frames sharing a picture are members over the same bytes. A compressed picture whose
  * codes do not decode (a code running past its row, or more pixels than the width): damaged as shipped, its codes kept
@@ -220,7 +223,9 @@ static int visit(gaf *g, uint64_t p, int depth, char *path, size_t pn, uint64_t 
     if (++g->visits > VG_MAX_MEMBERS) { sr_seterr(err, errlen, WHO ": more frames than %u", VG_MAX_MEMBERS); return -2; }
     if (p > g->n || g->n - p < 20) { if (p + 20 > *cut) *cut = p + 20; sr_seterr(err, errlen, WHO ": a frame header past the file's end"); return -2; }
     const unsigned char *f = g->d + p;
-    const uint32_t w = le16(f), h = le16(f + 2), comp = f[9], nsub = le16(f + 10);
+    const uint32_t w = le16(f), h = le16(f + 2), comp = f[9];
+    /* (a TAF's frames, compression 4 or 5: the layer count is the byte at 10; the byte after it is 0 or 0xFF) */
+    const uint32_t nsub = comp == 4 || comp == 5 ? f[10] : le16(f + 10);
     const unsigned tr = f[8];
     const uint64_t at = le32(f + 16);
     if (nsub) {
@@ -236,8 +241,8 @@ static int visit(gaf *g, uint64_t p, int depth, char *path, size_t pn, uint64_t 
         return 0;
     }
     region R = { at, 0, w, h, tr, comp, 0, 0, 0 };
-    if (comp == 0) {
-        R.len = (uint64_t)w * h;
+    if (comp == 0 || comp == 4 || comp == 5) {
+        R.len = (uint64_t)w * h * (comp ? 2u : 1u);
         if (at > g->n || g->n - at < R.len) { if (at + R.len > *cut) *cut = at + R.len; sr_seterr(err, errlen, WHO ": a picture past the file's end"); return -2; }
     } else if (comp == 1) {
         uint64_t q = at;
@@ -439,7 +444,7 @@ static int gaf_decode(const vg_reader *c, vg_writer *content, vg_writer *record,
         const region *r = &g.rg[i];
         if (!r->len) continue;
         if (r->at > at && sr_raw(b, c, at, r->at - at, err, errlen) != VG_OK) goto done;
-        if (r->comp == 0 || r->damaged) {
+        if (r->comp != 1 || r->damaged) {
             if (sr_stored(b, c, r->at, r->len, err, errlen) != VG_OK) goto done;
         } else {
             unsigned char rec[16];
@@ -484,8 +489,8 @@ static uint64_t gaf_record_kept(const vg_reader *record) { return sr_record_kept
 /* ---- arc-misc5 (12-29): Cavedog's GAF ---- */
 const vg_plugin vg_plugin_gaf = {
     VG_PLUGIN_ABI, "GAF", 1,
-    "Cavedog GAF animation file (Total Annihilation, Kingdoms): every frame's picture a member, stored or made again by "
-    "Cavedog's run-length coder; record GAF/1",
+    "Cavedog GAF and TAF animation files (Total Annihilation, Kingdoms): every frame's picture a member, stored or made "
+    "again by Cavedog's run-length coder; record GAF/1",
     gaf_recognise, gaf_list, gaf_decode, gaf_encoded_size, gaf_encoder_open, gaf_encode, gaf_encoder_close,
     0, NULL, NULL, NULL, NULL   /* no side inputs */,
     .record_kept = gaf_record_kept
