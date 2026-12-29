@@ -31,6 +31,9 @@
  * exceptions (LEB128), and each exception: the number of items since the previous one (LEB128), its length (one byte:
  * 1 a literal, 2 to 17 a match) and, for a match, its rank (LEB128; hicomp_rank: how many older places match as far).
  *
+ * VERSION 3 (arc-capcom, 12-30; layout ROFS/3, at the end of this file): no exceptions. Each Hi_Comp block is made by
+ * model 2 or model 1 with none (the exact paths of versions 2 and 1), or the volume is refused.
+ *
  * Recognised: the five words at 0.
  */
 #include "hicomp.h"
@@ -48,7 +51,8 @@
 
 static const unsigned char MAGIC1[8] = { 'V', 'G', 'R', 'O', 'F', 'S', '1', 0 };
 static const unsigned char MAGIC2[8] = { 'V', 'G', 'R', 'O', 'F', 'S', '2', 0 };
-static const unsigned char *magic_of(int ver) { return ver == 2 ? MAGIC2 : MAGIC1; }
+static const unsigned char MAGIC3[8] = { 'V', 'G', 'R', 'O', 'F', 'S', '3', 0 };
+static const unsigned char *magic_of(int ver) { return ver == 3 ? MAGIC3 : ver == 2 ? MAGIC2 : MAGIC1; }
 
 /* the model of a version: 1 hicomp's model 1, 2 its model 2 (the same stream; fewer exceptions) */
 static hicomp_item v_choose(int ver, const hicomp_model *m, const unsigned char *d, size_t n) { return ver == 2 ? hicomp_model2_choose(m, d, n) : hicomp_model_choose(m, d, n); }
@@ -365,6 +369,9 @@ static int make_block(int ver, hicomp_model *m, const unsigned char *data, size_
     return w.n == len;
 }
 
+/* no exceptions at all (version 3) */
+static int exnone_next(void *u, exc *e) { (void)u; (void)e; return 0; }
+
 /* exceptions from a list in memory */
 typedef struct exlist { const exc *v; size_t n, i; } exlist;
 static int exlist_next(void *u, exc *e)
@@ -467,6 +474,18 @@ static int rf_decode_v(int ver, const vg_reader *c, vg_writer *content, vg_write
             int64_t bits = hicomp_decode(src, b->len, dst, b->out, push_item, &I);
             if (bits < 0 || (uint64_t)(bits + 7) / 8 != b->len) { seterr(err, errlen, "rofs: %s: block %u is not a whole Hi_Comp stream", f->name, j); goto done; }
             unsigned pad = bits % 8 ? src[bits / 8] & ((1u << (8 - bits % 8)) - 1) : 0;
+            if (ver == 3) {
+                /* version 3: a block one of the earlier versions' models makes with no exception (model 2's path, then
+                 * model 1's), else the volume is refused: Capcom's Hi_Comp encoder is not known, and nothing is kept */
+                unsigned char mb = 0;
+                for (int mdl = 2; mdl >= 1 && !mb; --mdl)
+                    if (make_block(mdl, m, dst, b->out, again, b->len, pad, exnone_next, NULL) && memcmp(again, src, b->len) == 0) mb = (unsigned char)mdl;
+                if (!mb) { seterr(err, errlen, "rofs: %s: block %u is not what any encoder here makes (Capcom's Hi_Comp encoder is not known)", f->name, j); goto done; }
+                unsigned char pb = (unsigned char)pad;
+                if (!put(&rec, &pb, 1) || !put(&rec, &mb, 1)) { seterr(err, errlen, "rofs: out of memory"); goto done; }
+                if (content->write(content->ctx, dst, b->out) != VG_OK) { seterr(err, errlen, "rofs: out of room"); goto done; }
+                continue;
+            }
             /* the exceptions: where the real block did not do what the model does */
             size_t nex = 0;
             hicomp_model_init(m);
@@ -636,6 +655,12 @@ static enc *enc_open(int ver, const vg_reader *content, const vg_reader *record,
             if (!f->fs || !f->comp) continue;
             for (unsigned j = 0; j < f->nk; ++j) {
                 e->excat[f->b0 + j] = r;
+                if (ver == 3) {
+                    unsigned char pm[2];
+                    if (r + 2 > record->size || record->read(record->ctx, r, pm, 2) != VG_OK || (pm[1] != 1 && pm[1] != 2)) { seterr(err, errlen, "rofs: a damaged record"); goto bad2; }
+                    r += 2;
+                    continue;
+                }
                 uint64_t at2 = r + 1, n, v;
                 if (!get_leb(record, &at2, &n) || n > BLOCK) { seterr(err, errlen, "rofs: a damaged record"); goto bad2; }
                 for (uint64_t x = 0; x < n; ++x) {
@@ -676,6 +701,9 @@ static int rf_decode2(const vg_reader *c, vg_writer *content, vg_writer *record,
 static uint64_t rf_encoded_size(const vg_reader *content, const vg_reader *record, char *err, size_t errlen) { return rf_encoded_size_v(1, content, record, err, errlen); }
 static uint64_t rf_encoded_size2(const vg_reader *content, const vg_reader *record, char *err, size_t errlen) { return rf_encoded_size_v(2, content, record, err, errlen); }
 static void *rf_encoder_open(const vg_reader *content, const vg_reader *record, char *err, size_t errlen) { return enc_open(1, content, record, err, errlen); }
+static int rf_decode3(const vg_reader *c, vg_writer *content, vg_writer *record, char *err, size_t errlen) { return rf_decode_v(3, c, content, record, err, errlen); }
+static uint64_t rf_encoded_size3(const vg_reader *content, const vg_reader *record, char *err, size_t errlen) { return rf_encoded_size_v(3, content, record, err, errlen); }
+static void *rf_encoder_open3(const vg_reader *content, const vg_reader *record, char *err, size_t errlen) { return enc_open(3, content, record, err, errlen); }
 static void *rf_encoder_open2(const vg_reader *content, const vg_reader *record, char *err, size_t errlen) { return enc_open(2, content, record, err, errlen); }
 
 /* block k (encrypted) into e->blk */
@@ -689,6 +717,14 @@ static int make(enc *e, unsigned fi, unsigned k)
     else {
         unsigned char pad;
         uint64_t at = e->excat[k];
+        if (e->ver == 3) {
+            unsigned char pm[2];
+            if (e->record->read(e->record->ctx, at, pm, 2) != VG_OK || (pm[1] != 1 && pm[1] != 2)) return 0;
+            if (!make_block(pm[1], &e->m, e->data, b->out, e->blk, b->len, pm[0], exnone_next, NULL)) return 0;
+            xor_block(e->blk, b->len, b->key);
+            e->cached = (long)k;
+            return 1;
+        }
         if (e->record->read(e->record->ctx, at, &pad, 1) != VG_OK) return 0;
         exrec x = { e->record, at + 1, 0, 0, 1 };
         if (!get_leb(e->record, &x.at, &x.left)) return 0;
@@ -731,6 +767,7 @@ static void rf_encoder_close(void *hd) { enc_free(hd); }
 /* record_kept (vgplugin.h): defined at the end of this file */
 static uint64_t rf_record_kept(const vg_reader *record);
 static uint64_t rf_record_kept2(const vg_reader *record);
+static uint64_t rf_record_kept3(const vg_reader *record);
 
 const vg_plugin vg_plugin_rofs = {
     VG_PLUGIN_ABI,
@@ -785,3 +822,34 @@ static uint64_t rf_record_kept_v(int ver, const vg_reader *record)
 }
 static uint64_t rf_record_kept(const vg_reader *record) { return rf_record_kept_v(1, record); }
 static uint64_t rf_record_kept2(const vg_reader *record) { return rf_record_kept_v(2, record); }
+
+/* ---- arc-capcom (12-30): version 3, no exceptions (USER 12-28: no fallbacks). RECORD LAYOUT ROFS/3: "VGROFS3\0", the
+ * volume's size (64-bit), the head's size H (32-bit) and its bytes, each file of nonzero size's header bytes in
+ * directory order, then per Hi_Comp block two bytes: its last byte's unused low bits, and the model that makes it with no
+ * exception: 2 (hicomp's model 2: ROFS 2's exact path) or 1 (model 1: ROFS 1's exact path). A volume with a Hi_Comp block
+ * neither model makes exactly is refused (Capcom's Hi_Comp encoder is not known: arc-capcom's report). NotComp volumes and
+ * blocks are layout only. record_kept: 0 for a record that reads, UINT64_MAX otherwise. ---- */
+static uint64_t rf_record_kept3(const vg_reader *record)
+{
+    char err[160];
+    enc *e = enc_open(3, NULL, record, err, sizeof err);
+    if (!e) return UINT64_MAX;
+    enc_free(e);
+    return 0;
+}
+
+const vg_plugin vg_plugin_rofs3 = {
+    VG_PLUGIN_ABI,
+    "ROFS",
+    3,
+    "Resident Evil 3 PC's rofs*.dat volumes: files in blocks XORed with the game's key schedule; every Hi_Comp block made again with no exception by one of the earlier versions' models, or the volume is refused",
+    rf_recognise,
+    rf_list,
+    rf_decode3,
+    rf_encoded_size3,
+    rf_encoder_open3,
+    rf_encode,
+    rf_encoder_close,
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = rf_record_kept3
+};

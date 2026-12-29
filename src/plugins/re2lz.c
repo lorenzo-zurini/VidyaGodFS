@@ -518,3 +518,171 @@ done:
     pred_free(&P);
     return rv;
 }
+
+/* ---- arc-capcom (12-30): the exact encoder, nothing but the decoded bytes (re2lz_make) ------------------------------- */
+
+/* Capcom's code lengths of f[0, n): every used symbol's count divided by (the largest count / 256 + 1), at least 1;
+ * then Huffman's tree with a heap ordered by weight, then by age (leaves first in symbol order, then each joined node in
+ * the order it was made). A lone symbol gets length 1. 0, or -1 when a length passes MAXLEN. (Found from the streams by
+ * arc-smallclosed: every main, distance and pre code of 1,228 real blocks.) */
+static int capcom_lens(const uint32_t *f, unsigned n, uint8_t *len)
+{
+    uint32_t mx = 0;
+    for (unsigned i = 0; i < n; ++i) if (f[i] > mx) mx = f[i];
+    memset(len, 0, n);
+    if (!mx) return 0;
+    const uint32_t div = mx / 256 + 1;
+    uint32_t w[2 * NMAIN];
+    int par[2 * NMAIN], alive[2 * NMAIN];
+    unsigned used = 0, last = 0, nodes = n;
+    for (unsigned i = 0; i < n; ++i) {
+        alive[i] = 0;
+        par[i] = -1;
+        if (f[i]) { w[i] = f[i] / div ? f[i] / div : 1; alive[i] = 1; ++used; last = i; }
+    }
+    if (used == 1) { len[last] = 1; return 0; }
+    for (unsigned left = used; left > 1; --left) {
+        int a = -1, b = -1;   /* the two smallest (weight, id): id order is age order */
+        for (unsigned i = 0; i < nodes; ++i) {
+            if (!alive[i]) continue;
+            if (a < 0 || w[i] < w[a]) { b = a; a = (int)i; }
+            else if (b < 0 || w[i] < w[b]) b = (int)i;
+        }
+        alive[a] = alive[b] = 0;
+        w[nodes] = w[a] + w[b];
+        par[nodes] = -1;
+        alive[nodes] = 1;
+        par[a] = par[b] = (int)nodes;
+        ++nodes;
+    }
+    for (unsigned i = 0; i < n; ++i) {
+        if (!f[i]) continue;
+        unsigned d = 0;
+        for (int x = (int)i; par[x] >= 0; x = par[x]) ++d;
+        if (d > MAXLEN) return -1;
+        len[i] = (uint8_t)d;
+    }
+    return 0;
+}
+
+static void wgamma(bwr *w, unsigned v)   /* v >= 1 */
+{
+    unsigned z = 0;
+    while ((v >> z) > 1) ++z;
+    wbits(w, 0, z);
+    wbits(w, v, z + 1);
+}
+
+static void w_small(bwr *w, const uint8_t *len)
+{
+    unsigned prev = 0;
+    for (unsigned i = 0; i < NSMALL; ++i) {
+        if (len[i] == prev) wbit(w, 0);
+        else { wbit(w, 1); wgamma(w, len[i] ^ prev); }
+        prev = len[i];
+    }
+}
+
+/* one block: items it[from, to) (0 a literal, else 1 + ((len - 3) << 14 | (dist - 1))) over dec from position k */
+static int w_block(bwr *w, const unsigned char *dec, size_t *k, const uint32_t *it, size_t from, size_t to)
+{
+    tables *t = malloc(sizeof *t);
+    if (!t) return -1;
+    uint32_t mf[NMAIN], df[NSMALL], pf[NSMALL];
+    memset(mf, 0, sizeof mf); memset(df, 0, sizeof df); memset(pf, 0, sizeof pf);
+    size_t p = *k;
+    for (size_t j = from; j < to; ++j) {
+        if (!it[j]) { mf[dec[p]]++; p++; continue; }
+        unsigned L = ((it[j] - 1) >> 14) + 3, v = (it[j] - 1) & 0x3FFF, c = 0;
+        while ((v >> c) > 0) ++c;
+        mf[253 + L]++;
+        df[c]++;
+        p += L;
+    }
+    int rc = -1;
+    if (capcom_lens(mf, NMAIN, t->main.len) || capcom_lens(df, NSMALL, t->dist.len)) goto done;
+    unsigned raw[NMAIN];
+    for (unsigned i = 0; i < NMAIN; ++i) raw[i] = t->main.len[i] ^ (i ? t->main.len[i - 1] : 0);
+    for (unsigned i = 0; i < NMAIN; ++i) if (raw[i]) pf[raw[i]]++;
+    if (capcom_lens(pf, NSMALL, t->pre.len) || hc_make(&t->pre, NSMALL) || hc_make(&t->main, NMAIN) || hc_make(&t->dist, NSMALL)) goto done;
+    const unsigned cnt = (unsigned)(to - from);
+    wbits(w, cnt & 255, 8);
+    wbits(w, cnt >> 8, 8);
+    w_small(w, t->pre.len);
+    /* the main lengths: maximal runs, coded (nonzero XORs) and zeros alternating */
+    wbit(w, raw[0] != 0);
+    for (unsigned i = 0; i < NMAIN;) {
+        unsigned j = i;
+        const int coded = raw[i] != 0;
+        while (j < NMAIN && (raw[j] != 0) == coded) ++j;
+        wgamma(w, j - i);
+        if (coded) for (unsigned q = i; q < j; ++q) hc_put(w, &t->pre, raw[q]);
+        i = j;
+    }
+    w_small(w, t->dist.len);
+    for (size_t j = from; j < to; ++j) {
+        if (!it[j]) { hc_put(w, &t->main, dec[*k]); ++*k; continue; }
+        unsigned L = ((it[j] - 1) >> 14) + 3, v = (it[j] - 1) & 0x3FFF, c = 0;
+        while ((v >> c) > 0) ++c;
+        hc_put(w, &t->main, 253 + L);
+        hc_put(w, &t->dist, c);
+        if (c > 1) wbits(w, v - (1u << (c - 1)), c - 1);
+        *k += L;
+    }
+    rc = 0;
+done:
+    free(t);
+    return rc;
+}
+
+size_t re2lz_make(const unsigned char *dec, size_t dn, const unsigned char head[4], unsigned pad, unsigned char *out, size_t cap)
+{
+    if (!dn) return SIZE_MAX;
+    pred P = { 0 };
+    uint32_t *it = malloc((dn + 1) * sizeof *it);
+    if (!it || predict(dec, dn, &P)) { free(it); pred_free(&P); return SIZE_MAX; }
+    size_t ni = 0;
+    for (size_t k = 0; k < dn;) {
+        uint32_t x = pitem(&P, k, dn);
+        it[ni++] = x;
+        k += x ? ((x - 1) >> 14) + 3 : 1;
+    }
+    pred_free(&P);
+    bwr w = { out, cap, 0, 0, 0, 0 };
+    size_t rv = SIZE_MAX;
+    for (int i = 0; i < 4; ++i) wbits(&w, head[i], 8);
+    /* blocks as LHA's output() closes them: at the start of a group of 8 items, once the buffer (a flag byte per group, a
+     * literal 1 byte, a match 3) holds 16,384 - 24 bytes or more */
+    size_t k = 0, from = 0, bufpos = 0;
+    for (size_t j = 0; j < ni; ++j) {
+        if ((j - from) % 8 == 0) {
+            if (bufpos >= 16384 - 24) {
+                if (w_block(&w, dec, &k, it, from, j)) goto done;
+                from = j;
+                bufpos = 0;
+            }
+            bufpos++;
+        }
+        bufpos += it[j] ? 3 : 1;
+    }
+    if (from < ni && w_block(&w, dec, &k, it, from, ni)) goto done;
+    if (k != dn) goto done;
+    wbits(&w, 0, 16);
+    if (w.fill) {
+        unsigned nb = 8 - w.fill;
+        if (pad >> nb) goto done;
+        wbits(&w, pad, nb);
+    } else if (pad) goto done;
+    rv = w.over ? cap + 1 : w.n;
+done:
+    free(it);
+    return rv;
+}
+
+int re2lz_pad(const unsigned char *src, size_t n, unsigned *pad)
+{
+    size_t dn, eb = 0;
+    if (decode_cb(src, n, NULL, SIZE_MAX, &dn, NULL, &eb) == SIZE_MAX) return -1;
+    *pad = eb % 8 ? src[eb / 8] & ((1u << (8 - eb % 8)) - 1) : 0;
+    return 0;
+}

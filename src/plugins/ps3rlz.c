@@ -209,6 +209,26 @@ static int gen(void *state, sr_src *src, uint64_t i, const sr_seg *s, const unsi
 
 static const sr_plugin SP = { TAG, { 'V', 'G', 'P', 'S', '3', 'R', 'Z', '1' }, 2, gen, NULL, NULL, g_check };
 
+/* version 2 (arc-capcom): a K_RLZ segment has no record bytes: Sony's predicted items alone */
+static int g_check2(const sr_seg *s, char *err, size_t errlen)
+{
+    if (g_check(s, err, errlen) != VG_OK) return VG_ERR;
+    if (s->kind == K_RLZ && s->r_n != 0) { sr_seterr(err, errlen, TAG ": a stream keeps corrections (version 2 keeps none)"); return VG_ERR; }
+    return VG_OK;
+}
+
+static int gen2(void *state, sr_src *src, uint64_t i, const sr_seg *s, const unsigned char *content, const unsigned char *rec,
+                unsigned char *out, char *err, size_t errlen)
+{
+    if (s->kind == K_STORED) return gen(state, src, i, s, content, rec, out, err, errlen);
+    static const unsigned char none[1] = { 0 };   /* (a correction count of 0) */
+    sr_seg t = *s;
+    t.r_n = 1;
+    return gen(state, src, i, &t, content, none, out, err, errlen);
+}
+
+static const sr_plugin SP2 = { TAG, { 'V', 'G', 'P', 'S', '3', 'R', 'Z', '2' }, 2, gen2, NULL, NULL, g_check2 };
+
 /* ---- the plugin --------------------------------------------------------------------------------------------------- */
 
 static int ps3rlz_recognise(const vg_reader *c) { return total(c) != UINT64_MAX; }
@@ -225,7 +245,7 @@ static int ps3rlz_list(const vg_reader *c, vg_member_fn fn, void *user, char *er
     return rc;
 }
 
-static int ps3rlz_decode(const vg_reader *c, vg_writer *content, vg_writer *record, char *err, size_t errlen)
+static int ps3rlz_decode_v(int ver, const vg_reader *c, vg_writer *content, vg_writer *record, char *err, size_t errlen)
 {
     if (!magic_ok(c)) { sr_seterr(err, errlen, TAG ": not a 2RLZ file"); return VG_ERR; }
     int rc = VG_ERR;
@@ -233,7 +253,7 @@ static int ps3rlz_decode(const vg_reader *c, vg_writer *content, vg_writer *reco
     corr k = { 0 };
     unsigned char *orig = NULL;
     uint64_t made = 0, kept = 0, ncorr = 0;
-    sr_build *b = sr_build_new(&SP, content, record, NULL, 0, err, errlen);
+    sr_build *b = sr_build_new(ver == 2 ? &SP2 : &SP, content, record, NULL, 0, err, errlen);
     if (!b) goto done;
     if (!w_open(&w, c)) { sr_seterr(err, errlen, TAG ": out of memory"); goto close; }
     if (sr_raw(b, c, 0, 4, err, errlen) != VG_OK) goto close;
@@ -261,6 +281,20 @@ static int ps3rlz_decode(const vg_reader *c, vg_writer *content, vg_writer *reco
         rlz_pred_free(k.pred);
         k.pred = NULL;
         if (u2 != used || k.oom) { sr_seterr(err, errlen, TAG ": out of memory"); goto close; }
+        if (ver == 2) {
+            /* version 2: a stream Sony's predicted items make exactly, or the file is refused (nothing kept) */
+            if (k.count) {
+                sr_seterr(err, errlen, TAG ": the stream at %llu needs %llu choices the predictor does not make (Sony's encoder's price decisions are not known)",
+                          (unsigned long long)pos, (unsigned long long)k.count);
+                goto close;
+            }
+            int r2 = sr_check(b, sr_build_count(b), K_RLZ, (uint32_t)type, src, used, w.out, dn, NULL, 0, err, errlen);
+            if (r2 <= 0) { if (!r2) sr_seterr(err, errlen, TAG ": the stream at %llu is not made again", (unsigned long long)pos); goto close; }
+            if (sr_put(b, K_RLZ, (uint32_t)type, used, w.out, dn, NULL, 0, err, errlen) != VG_OK) goto close;
+            made++;
+            pos += used;
+            continue;
+        }
         /* the record: the count first */
         unsigned char head[10];
         size_t hn = sr_put_v(head, k.count);
@@ -294,6 +328,7 @@ done:
     return rc;
 }
 
+static int ps3rlz_decode(const vg_reader *c, vg_writer *content, vg_writer *record, char *err, size_t errlen) { return ps3rlz_decode_v(1, c, content, record, err, errlen); }
 static uint64_t ps3rlz_encoded_size(const vg_reader *content, const vg_reader *record, char *err, size_t errlen) { return sr_encoded_size(&SP, content, record, err, errlen); }
 static void *ps3rlz_encoder_open(const vg_reader *content, const vg_reader *record, char *err, size_t errlen) { return sr_enc_open(&SP, content, record, err, errlen); }
 static int ps3rlz_encode(void *e, uint64_t at, void *buf, size_t n, char *err, size_t errlen) { return sr_enc_read(e, at, buf, n, err, errlen); }
@@ -314,3 +349,31 @@ const vg_plugin vg_plugin_ps3rlz = {
 /* ---- record_kept (vgplugin.h): K_RLZ keeps its corrections to Sony's predicted items; K_STORED (a pad byte) is exact;
  * SR_KEEP keeps its bytes ---- */
 static uint64_t ps3rlz_record_kept(const vg_reader *record) { return sr_record_kept(&SP, record, 1u << (K_STORED - SR_CODED), NULL); }
+
+/* ---- arc-capcom (12-30): version 2, no corrections (USER 12-28: no fallbacks). RECORD LAYOUT PS3RLZ/2: segrec with the
+ * trailer magic "VGPS3RZ2": SR_RAW (the magic); per stream K_RLZ (arg the type byte) with NO record bytes, the stream
+ * rlz_encode makes from its decoded bytes with Sony's predicted items alone (version 1's exact path), or K_STORED (its
+ * pad byte, as version 1). A stream that needs a correction is refused, and no SR_KEEP is written or read. The two real
+ * files both need corrections (CapSound 2, CapFont 2,476: arc-capcom's report), so version 2 refuses them today.
+ * record_kept: 0 for a record that reads. ---- */
+static int ps3rlz_decode2(const vg_reader *c, vg_writer *content, vg_writer *record, char *err, size_t errlen) { return ps3rlz_decode_v(2, c, content, record, err, errlen); }
+static uint64_t ps3rlz_encoded_size2(const vg_reader *content, const vg_reader *record, char *err, size_t errlen) { return sr_encoded_size(&SP2, content, record, err, errlen); }
+static void *ps3rlz_encoder_open2(const vg_reader *content, const vg_reader *record, char *err, size_t errlen)
+{
+    sr_enc *e = sr_enc_open(&SP2, content, record, err, errlen);
+    if (e && sr_enc_kept(e)) { sr_enc_close(e); sr_seterr(err, errlen, TAG ": the record keeps a stream (version 2 keeps none)"); return NULL; }
+    return e;
+}
+static uint64_t ps3rlz_record_kept2(const vg_reader *record)
+{
+    uint64_t k = sr_record_kept(&SP2, record, 3u, NULL);   /* (both coded kinds exact) */
+    return k == 0 ? 0 : UINT64_MAX;
+}
+
+const vg_plugin vg_plugin_ps3rlz2 = {
+    VG_PLUGIN_ABI, "PS3RLZ", 2,
+    "PlayStation 3 2RLZ file (Sony's RLZ): every stream made again from its decoded bytes by Sony's predicted choices alone, or refused; record PS3RLZ/2",
+    ps3rlz_recognise, ps3rlz_list, ps3rlz_decode2, ps3rlz_encoded_size2, ps3rlz_encoder_open2, ps3rlz_encode, ps3rlz_encoder_close,
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = ps3rlz_record_kept2
+};

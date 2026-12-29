@@ -73,9 +73,69 @@ static void round_one(const char *label, const unsigned char *s, size_t n, int w
     free(record.p);
 }
 
+/* ---- version 2 (arc-capcom): the same streams with no exceptions, or refused ---- */
+static void version2(caplzh *w)
+{
+    fprintf(stderr, "BOF4LZ 2\n");
+    const vg_plugin *P1 = vg_plugin_find("BOF4LZ", 1), *P2 = vg_plugin_find("BOF4LZ", 2);
+    CHECK(P1 && P2 && P2->record_kept && !P2->nsides);
+    if (!P1 || !P2) return;
+    P = P2;
+    /* version 1's exact path carried: the known answers and a texture past the window, records of layout only */
+    ptest_buf c, r, c1, r1;
+    char err[256], stats[256];
+    CHECK(round_trip("v2 known answer", KA, sizeof KA, &c, &r, 20, stats));
+    { ptest_mem m; vg_reader rr = ptest_reader(&m, r.p, r.n); CHECK(P2->record_kept(&rr) == 0); }
+    /* version 1's record refused by version 2, and version 2's by version 1 */
+    P = P1;
+    CHECK(do_decode(KA, sizeof KA, &c1, &r1, err) == VG_OK);
+    {
+        ptest_mem cm, rm;
+        vg_reader cr = ptest_reader(&cm, c.p, c.n), rr = ptest_reader(&rm, r.p, r.n);
+        CHECK(do_open(&cr, &rr, err) == NULL);                      /* v1 opens v2's record: no */
+        vg_reader cr1 = ptest_reader(&cm, c1.p, c1.n), rr1 = ptest_reader(&rm, r1.p, r1.n);
+        P = P2;
+        CHECK(do_open(&cr1, &rr1, err) == NULL);                    /* v2 opens v1's record: no */
+        CHECK(P2->record_kept(&rr1) == UINT64_MAX);
+    }
+    free(c.p); free(r.p); free(c1.p); free(r1.p);
+    P = P2;
+    unsigned char *t = texture(65536, 7), *s = malloc(65536 * 2 + 64);
+    size_t sn = caplzh_encode(w, t, 65536, NULL, 0, s, 65536 * 2 + 64);
+    CHECK(round_trip("v2 texture 65536", s, sn, &c, &r, 20, stats));
+    CHECK(r.n < 200);
+    free(c.p); free(r.p);
+    /* a stream with exceptions: version 1 makes it (keeping them), version 2 refuses it */
+    caplzh_exc e[2] = { { 2, 67, 1 }, { 40, 1, 0 } };
+    memset(t, 0, 8192);
+    size_t sn2 = caplzh_encode(w, t, 65536, e, 2, s, 65536 * 2 + 64);
+    CHECK(sn2 != SIZE_MAX);
+    P = P1;
+    CHECK(do_decode(s, sn2, &c1, &r1, err) == VG_OK);
+    free(c1.p); free(r1.p);
+    P = P2;
+    CHECK(do_decode(s, sn2, &c, &r, err) != VG_OK && strstr(err, "no encoder here makes this stream"));
+    if (strstr(err, "no encoder") == NULL) fprintf(stderr, "  v2 exceptions: %s\n", err);
+    /* a record of version 2 with record bytes in its segment is refused (built from version 1's record of a stream
+     * with exceptions, magic changed: its segment keeps bytes) */
+    P = P1;
+    CHECK(do_decode(s, sn2, &c1, &r1, err) == VG_OK);
+    if (r1.n >= 64) {
+        memcpy(r1.p + r1.n - 64, "VGBF4LZ2", 8);
+        ptest_mem cm, rm;
+        vg_reader cr = ptest_reader(&cm, c1.p, c1.n), rr = ptest_reader(&rm, r1.p, r1.n);
+        P = P2;
+        CHECK(do_open(&cr, &rr, err) == NULL);
+        CHECK(P2->record_kept(&rr) == UINT64_MAX);
+    }
+    free(c1.p); free(r1.p);
+    free(t); free(s);
+    P = P1;
+}
+
 int main(int argc, char **argv)
 {
-    P = vg_plugin_find("BOF4LZ", 1);
+    P = vg_plugin_find("BOF4LZ", getenv("BOF4LZ_VER") ? atoi(getenv("BOF4LZ_VER")) : 1);
     CHECK(P && P->decode && !P->nsides);
     if (!P) return PTEST_DONE();
     caplzh *w = caplzh_new();
@@ -232,6 +292,7 @@ int main(int argc, char **argv)
         free(content.p);
         free(record.p);
     }
+    version2(w);
     caplzh_free(w);
     return PTEST_DONE();
 }

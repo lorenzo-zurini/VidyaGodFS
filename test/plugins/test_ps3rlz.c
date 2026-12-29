@@ -343,9 +343,69 @@ static void case_plugin(void)
     free(a.p);
 }
 
+/* ---- version 2 (arc-capcom): no corrections, or refused ---- */
+static void case_v2(void)
+{
+    fprintf(stderr, "PS3RLZ 2\n");
+    const vg_plugin *P1 = vg_plugin_find("PS3RLZ", 1), *P2 = vg_plugin_find("PS3RLZ", 2);
+    CHECK(P1 && P2 && P2->record_kept && !P2->nsides);
+    if (!P1 || !P2) return;
+    static const size_t cut[3] = { 9360, 129600, 700 };
+    static const int types[3] = { 6, 7, -128 };
+    ptest_buf a = file_of(D, cut, 3, types, 0), c, rec, c1, rec1;
+    char err[256], stats[256] = "";
+    P = P2;
+    /* version 1's exact paths carried: predicted streams and a stored one, a record of layout only */
+    CHECK(round_trip("ps3rlz v2", a.p, a.n, &c, &rec, 40, stats) && strstr(stats, "3 streams made again (0 corrections), 0 kept"));
+    CHECK(c.n == 9360 + 129600 + 700 && memcmp(c.p, D, c.n) == 0);
+    { ptest_mem m; vg_reader rr = ptest_reader(&m, rec.p, rec.n); CHECK(P2->record_kept(&rr) == 0); }
+    /* each version refuses the other's record */
+    P = P1;
+    CHECK(do_decode(a.p, a.n, &c1, &rec1, err) == VG_OK);
+    {
+        ptest_mem cm, rm;
+        vg_reader cr = ptest_reader(&cm, c.p, c.n), rr = ptest_reader(&rm, rec.p, rec.n);
+        CHECK(do_open(&cr, &rr, err) == NULL);
+        vg_reader cr1 = ptest_reader(&cm, c1.p, c1.n), rr1 = ptest_reader(&rm, rec1.p, rec1.n);
+        P = P2;
+        CHECK(do_open(&cr1, &rr1, err) == NULL);
+        CHECK(P2->record_kept(&rr1) == UINT64_MAX);
+        /* version 1's record with version 2's magic: its K_RLZ segments carry a correction count, refused */
+        memcpy(rec1.p + rec1.n - 64, "VGPS3RZ2", 8);
+        CHECK(do_open(&cr1, &rr1, err) == NULL);
+    }
+    free(c.p); free(rec.p); free(c1.p); free(rec1.p);
+    /* a stream that needs corrections: version 1 makes it, version 2 refuses the file */
+    static const size_t cut2[2] = { 20000, 5000 };
+    static const int types2[2] = { 5, 6 };
+    ptest_buf b = file_of(D + 3, cut2, 2, types2, 7);
+    P = P1;
+    CHECK(do_decode(b.p, b.n, &c1, &rec1, err) == VG_OK);
+    free(c1.p); free(rec1.p);
+    P = P2;
+    CHECK(do_decode(b.p, b.n, &c, &rec, err) == VG_ERR && strstr(err, "price decisions"));
+    free(c.p); free(rec.p);
+    /* a stream whose last byte another coder ended differently: version 1 keeps it, version 2 refuses */
+    {
+        static const int types3[1] = { 5 };
+        static const size_t cut3[1] = { 20000 };
+        ptest_buf x = file_of(D + 3, cut3, 1, types3, 0);
+        x.p[x.n - 1] += 1;
+        P = P1;
+        CHECK(do_decode(x.p, x.n, &c1, &rec1, err) == VG_OK);
+        free(c1.p); free(rec1.p);
+        P = P2;
+        CHECK(do_decode(x.p, x.n, &c, &rec, err) == VG_ERR);
+        free(c.p); free(rec.p);
+        free(x.p);
+    }
+    free(a.p); free(b.p);
+    P = P1;
+}
+
 int main(int argc, char **argv)
 {
-    P = vg_plugin_find("PS3RLZ", 1);
+    P = vg_plugin_find("PS3RLZ", getenv("PS3RLZ_VER") ? atoi(getenv("PS3RLZ_VER")) : 1);
     CHECK(P != NULL);
     if (!P) return PTEST_DONE();
     make();
@@ -355,5 +415,6 @@ int main(int argc, char **argv)
     case_predict();
     case_records();
     case_plugin();
+    case_v2();
     return PTEST_DONE();
 }
