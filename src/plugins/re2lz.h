@@ -64,6 +64,18 @@ int re2lz_record(const unsigned char *src, size_t n, const unsigned char *dec, s
  * SIZE_MAX when the record does not read or does not fit the bytes. */
 size_t re2lz_encode(const unsigned char *dec, size_t dn, const unsigned char *rec, size_t nrec, unsigned char *out, size_t cap);
 
+/* (arc-capcom, 12-30) THE EXACT ENCODER: the stream made from dec[0, dn) alone, as Capcom's tool makes the streams it
+ * matches: the predictor's parse (LHA's lazy rule over hash chains of 3 bytes, the 256 newest candidates, the nearest of
+ * the longest, distances up to 16,384), blocks closed as LHA's output() closes them (at a group of 8 items once its buffer
+ * holds 16,360 bytes), Capcom's code lengths (each code's counts divided by max / 256 + 1, a heap ordered by weight then
+ * age), the main lengths as maximal runs, the pre code from the coded runs' values; then the end block, and `pad` in the
+ * last byte's unused bits. head: the 4 bytes the decoder skips. Its length; more than cap when it does not fit; SIZE_MAX
+ * when dn is 0, a code length passes 16 or pad does not fit. Capcom's tool sometimes looks at fewer candidates (44 of the
+ * 129 .adt files: arc-capcom's report): those streams are not made by it. */
+size_t re2lz_make(const unsigned char *dec, size_t dn, const unsigned char head[4], unsigned pad, unsigned char *out, size_t cap);
+/* the stream src[0, n)'s last byte's unused bits (after its end block) into *pad: 0, or -1 when it does not decode */
+int re2lz_pad(const unsigned char *src, size_t n, unsigned *pad);
+
 #ifdef __cplusplus
 }
 #endif

@@ -43,6 +43,13 @@ typedef struct caplzh caplzh;       /* a work area (about 110 KiB) */
 caplzh *caplzh_new(void);
 void caplzh_free(caplzh *w);
 
+/* (arc-capcom, 12-30) The encoder's tree: 0 (the default) LZHUF.C's, as BOF4LZ 1 has it; 1 Capcom's tool as found from
+ * the streams: a deleted node with two children is replaced by its in-order successor (LZHUF.C: the predecessor), and the
+ * key's bytes past the data's end are the data from its start again. With 1, 1,375 of the game's 1,820 streams are made
+ * exactly; the others differ only in the last item (the bytes the tool compared past the end are not known). caplzh_encode
+ * and caplzh_exceptions follow the variant set. */
+void caplzh_variant(caplzh *w, int v);
+
 /* Decodes src[0, n) up to its end mark into out (room: cap bytes). Returns the decoded size, or SIZE_MAX when the stream
  * runs out, a match reaches before the start, the output passes cap, or (strict) the end mark's byte holds a set bit
  * after it or bytes follow it. *used: the bytes up to the one holding the end mark's last bit. */

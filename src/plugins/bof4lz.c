@@ -122,6 +122,7 @@ static int gen(void *state, sr_src *src, uint64_t i, const sr_seg *s, const unsi
     caplzh_exc *e;
     size_t ne;
     if (exc_read(rec, (size_t)s->r_n, &e, &ne)) { sr_seterr(err, errlen, "bof4lz: the exceptions do not read"); return VG_ERR; }
+    caplzh_variant(state, (int)s->arg);   /* (BOF4LZ 1: always 0; BOF4LZ 2: 0 or 1) */
     const size_t n = caplzh_encode(state, content, (size_t)s->c_n, e, ne, out, (size_t)s->n);
     free(e);
     if (n != s->n) { sr_seterr(err, errlen, "bof4lz: the stream is not made again"); return VG_ERR; }
@@ -250,3 +251,78 @@ const vg_plugin vg_plugin_bof4lz = {
 
 /* ---- record_kept (vgplugin.h): K_LZ keeps caplzh's exceptions (corrections); SR_KEEP keeps its bytes ---- */
 static uint64_t bof4lz_record_kept(const vg_reader *record) { return sr_record_kept(&SP, record, 0, NULL); }
+
+/* ---- arc-capcom (12-30): version 2, no exceptions (USER 12-28: no fallbacks). RECORD LAYOUT BOF4LZ/2: segrec with the
+ * trailer magic "VGBF4LZ2", one K_LZ segment with NO record bytes, arg the TREE: 1 Capcom's (caplzh_variant: a deleted
+ * node replaced by its in-order successor, the bytes past the end the data's start again; found 12-30), tried first, or
+ * 0 LZHUF.C's with its tie rule (version 1's exact path). The stream is caplzh_encode's from the content alone. A stream
+ * neither tree makes is refused (today: those whose last item compared bytes past the end that are not known), and no
+ * SR_KEEP is written or read. record_kept: 0 for a record that reads. ---- */
+static int g_check2(const sr_seg *s, char *err, size_t errlen)
+{
+    if (s->arg > 1) { sr_seterr(err, errlen, "bof4lz: a segment's tree is neither 0 nor 1"); return VG_ERR; }
+    sr_seg t = *s;
+    t.arg = 0;
+    if (g_check(&t, err, errlen) != VG_OK) return VG_ERR;
+    if (s->r_n != 0) { sr_seterr(err, errlen, "bof4lz: a segment keeps record bytes (version 2 keeps none)"); return VG_ERR; }
+    return VG_OK;
+}
+
+static const sr_plugin SP2 = { "bof4lz", { 'V', 'G', 'B', 'F', '4', 'L', 'Z', '2' }, 1, gen, g_new, g_free, g_check2 };
+
+static int bof4lz_decode2(const vg_reader *c, vg_writer *content, vg_writer *record, char *err, size_t errlen)
+{
+    unsigned char *src, *dec;
+    size_t dn, ne = 0;
+    caplzh_exc *e = NULL;
+    caplzh *w = NULL;
+    if (load(c, &src, &dec, &dn)) { sr_seterr(err, errlen, "bof4lz: not a Breath of Fire IV compressed texture (a Capcom LZHUF stream to its end mark)"); return VG_ERR; }
+    int rc = VG_ERR;
+    const size_t n = (size_t)c->size;
+    sr_build *b = NULL;
+    w = caplzh_new();
+    if (!w) { sr_seterr(err, errlen, "bof4lz: out of memory"); goto done; }
+    /* Capcom's tree (1) first, then LZHUF.C's (0: version 1's exact path) */
+    uint32_t tree = 2, ne1 = 0;
+    for (int v = 1; v >= 0 && tree == 2; --v) {
+        caplzh_variant(w, v);
+        free(e); e = NULL;
+        if (caplzh_exceptions(w, src, n, dec, dn, &e, &ne)) { sr_seterr(err, errlen, "bof4lz: out of memory"); goto done; }
+        if (v == 1) ne1 = (uint32_t)ne;
+        if (!ne) tree = (uint32_t)v;
+    }
+    if (tree == 2) { sr_seterr(err, errlen, "bof4lz: no encoder here makes this stream (%u choices differ from Capcom's tree, its last item most often; the bytes the tool compared past the end are not known)", (unsigned)ne1); goto done; }
+    b = sr_build_new(&SP2, content, record, NULL, 0, err, errlen);
+    if (!b) goto done;
+    int r = sr_check(b, sr_build_count(b), K_LZ, tree, src, n, dec, dn, NULL, 0, err, errlen);
+    if (r < 0) goto done;
+    if (!r) { sr_seterr(err, errlen, "bof4lz: the stream is not made again"); goto done; }
+    if (sr_put(b, K_LZ, tree, n, dec, dn, NULL, 0, err, errlen) != VG_OK) goto done;
+    rc = sr_finish(b, c->size, err, errlen);
+done:
+    sr_build_free(b);
+    caplzh_free(w);
+    free(e); free(src); free(dec);
+    return rc;
+}
+
+static uint64_t bof4lz_encoded_size2(const vg_reader *content, const vg_reader *record, char *err, size_t errlen) { return sr_encoded_size(&SP2, content, record, err, errlen); }
+static void *bof4lz_encoder_open2(const vg_reader *content, const vg_reader *record, char *err, size_t errlen)
+{
+    sr_enc *e = sr_enc_open(&SP2, content, record, err, errlen);
+    if (e && sr_enc_kept(e)) { sr_enc_close(e); sr_seterr(err, errlen, "bof4lz: the record keeps a stream (version 2 keeps none)"); return NULL; }
+    return e;
+}
+static uint64_t bof4lz_record_kept2(const vg_reader *record)
+{
+    uint64_t k = sr_record_kept(&SP2, record, 1, NULL);   /* (bit 0: K_LZ is exact) */
+    return k == 0 ? 0 : UINT64_MAX;
+}
+
+const vg_plugin vg_plugin_bof4lz2 = {
+    VG_PLUGIN_ABI, "BOF4LZ", 2,
+    "Breath of Fire IV (PC) compressed texture: Capcom's LZHUF made again from the texture alone by LZHUF.C's tree, or refused; record BOF4LZ/2",
+    bof4lz_recognise, bof4lz_list, bof4lz_decode2, bof4lz_encoded_size2, bof4lz_encoder_open2, bof4lz_encode, bof4lz_encoder_close,
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = bof4lz_record_kept2
+};

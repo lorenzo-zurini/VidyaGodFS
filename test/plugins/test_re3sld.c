@@ -190,10 +190,55 @@ static void real(const char *path)
     free(a);
 }
 
+/* ---- version 2 (arc-capcom): the masks with no exception, or the file is refused ---- */
+static void case_v2(void)
+{
+    const vg_plugin *P1 = vg_plugin_find("RE3SLD", 1), *P2 = vg_plugin_find("RE3SLD", 2);
+    CHECK(P1 && P2 && P2->record_kept && P2->nsides == 0);
+    if (!P1 || !P2) return;
+    size_t rows[] = { 0, 12, 0, 0, 40, 3, 0 }, imgn[7];
+    unsigned ne = 7;
+    char err[256] = "";
+    for (int wild = 0; wild < 2; ++wild) {
+        size_t n;
+        unsigned char **imgs;
+        unsigned char *a = sld(rows, ne, wild, 1, &n, &imgs, imgn);
+        ptest_buf c, r, c1, r1;
+        if (!wild) {
+            /* version 1's exact path carried: the model's own masks, junk padding as layout */
+            CHECK(ps_round_trip(P2, "v2 model", a, n, &c, &r, 60));
+            ptest_mem cm, rm;
+            vg_reader rd = ptest_reader(&rm, r.p, r.n), cr = ptest_reader(&cm, c.p, c.n);
+            CHECK(P2->record_kept(&rd) == 0);
+            CHECK(P1->encoder_open(&cr, &rd, err, sizeof err) == NULL);
+            CHECK(ps_decode(P1, a, n, &c1, &r1, err) == VG_OK);
+            vg_reader cr1 = ptest_reader(&cm, c1.p, c1.n), rd1 = ptest_reader(&rm, r1.p, r1.n);
+            CHECK(P2->encoder_open(&cr1, &rd1, err, sizeof err) == NULL);
+            CHECK(P2->record_kept(&rd1) == UINT64_MAX);
+            free(c1.p); free(r1.p);
+        } else {
+            /* exceptions needed: version 1 keeps them, version 2 refuses the file */
+            CHECK(ps_decode(P1, a, n, &c1, &r1, err) == VG_OK);
+            /* version 1's record with version 2's magic still holds exceptions: refused */
+            memcpy(r1.p, "VGRE3SL2", 8);
+            ptest_mem cm, rm;
+            vg_reader cr1 = ptest_reader(&cm, c1.p, c1.n), rd1 = ptest_reader(&rm, r1.p, r1.n);
+            CHECK(P2->encoder_open(&cr1, &rd1, err, sizeof err) == NULL);
+            CHECK(P2->record_kept(&rd1) == UINT64_MAX);
+            free(c1.p); free(r1.p);
+            CHECK(ps_decode(P2, a, n, &c, &r, err) == VG_ERR && strstr(err, "the model does not make"));
+        }
+        free(c.p); free(r.p);
+        for (unsigned i = 0; i < ne; ++i) free(imgs[i]);
+        free(imgs);
+        free(a);
+    }
+}
+
 int main(int argc, char **argv)
 {
     (void)ps_bytes;
-    P = vg_plugin_find("RE3SLD", 1);
+    P = vg_plugin_find("RE3SLD", getenv("RE3SLD_VER") ? atoi(getenv("RE3SLD_VER")) : 1);
     CHECK(P != NULL);
     if (!P) return PTEST_DONE();
     CHECK(P->nsides == 0 && P->decode && P->encoder_open);
@@ -201,6 +246,8 @@ int main(int argc, char **argv)
     case_made();
     fprintf(stderr, "refused\n");
     case_refused();
+    fprintf(stderr, "version 2\n");
+    case_v2();
     for (int i = 1; i < argc; ++i) real(argv[i]);
     return PTEST_DONE();
 }

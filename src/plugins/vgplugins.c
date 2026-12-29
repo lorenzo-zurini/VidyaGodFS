@@ -701,6 +701,14 @@ extern const vg_plugin vg_plugin_cab13;
 extern const vg_plugin vg_plugin_gaf;
 extern const vg_plugin vg_plugin_rnc4;
 /* (end arc-misc5) */
+/* arc-capcom */
+extern const vg_plugin vg_plugin_bof4lz2;
+extern const vg_plugin vg_plugin_ps3rlz2;
+extern const vg_plugin vg_plugin_re2adt2;
+extern const vg_plugin vg_plugin_re2bin3;
+extern const vg_plugin vg_plugin_re3sld2;
+extern const vg_plugin vg_plugin_rofs3;
+/* (end arc-capcom) */
 /* (end archives-1221) */
 const vg_plugin *const vg_plugins[] = {
     &vg_plugin_acbao,
@@ -746,6 +754,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_bof4bgm,
     &vg_plugin_bof4dat,
     &vg_plugin_bof4lz,
+    &vg_plugin_bof4lz2,
     &vg_plugin_bof4snd,
     &vg_plugin_bsa,
     &vg_plugin_bxf,
@@ -1009,6 +1018,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_ps3qrc2,
     &vg_plugin_ps3rco,
     &vg_plugin_ps3rlz,
+    &vg_plugin_ps3rlz2,
     &vg_plugin_psarc,
     &vg_plugin_pstrp,
     &vg_plugin_pvol,
@@ -1030,9 +1040,12 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_rcf,
     &vg_plugin_rctcss,
     &vg_plugin_re2adt,
+    &vg_plugin_re2adt2,
     &vg_plugin_re2bin,
     &vg_plugin_re2bin2,
+    &vg_plugin_re2bin3,
     &vg_plugin_re3sld,
+    &vg_plugin_re3sld2,
     &vg_plugin_refpack,
     &vg_plugin_refpack2,
     &vg_plugin_refpack3,
@@ -1050,6 +1063,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_rnc4,   /* arc-misc5 */
     &vg_plugin_rofs,
     &vg_plugin_rofs2,
+    &vg_plugin_rofs3,
     &vg_plugin_rolbig,
     &vg_plugin_rolbig2,
     &vg_plugin_romfs,
