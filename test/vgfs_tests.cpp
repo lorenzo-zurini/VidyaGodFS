@@ -116,6 +116,7 @@
 #include "plugins/qtm.h"
 #include "plugins/lzhuf.h"
 #include "plugins/refpackx.h"   // (arc-refpack: the REFPACK 3 case makes its stream with EA's encoder)
+#include "plugins/dizip.h"   // (arc-refpack-b: the ICODF 3 case makes an Info-ZIP stream)
 
 namespace fs = std::filesystem;
 
@@ -20390,6 +20391,78 @@ TEST(arc_refpack_refpack3_and_icodf2_through_the_host) {
             for (size_t K = 0; K < sizeof Words / sizeof Words[0]; ++K) P32(W, 4 * K, Words[K]);
             vg_reader Wr = PcReader(W);
             CHECK(I1->recognise(&Wr) == 1 && I2->recognise(&Wr) == 0);
+        }
+    }
+}
+
+// arc-refpack-b: ICODF 3 and BIG 4 through the host (their own tests: test_icodf.c, test_big.c case_big4). An ICO DATA.DF
+// whose .DF is Info-ZIP's deflate at level 6 (gzip -6's: what made ICO's 68 streams), which ICODF 2 refuses: ICODF 3 makes
+// it with a record of layout only (record_kept 0). A BIGF whose RefPack file FIFA 2005's build tool would make
+// (refpackx.h's RPX_EAC_LONG: its gate decides a match), which BIG 3 refuses: BIG 4 makes it (record_kept 0).
+TEST(arc_refpack_b_icodf3_and_big4_through_the_host) {
+    auto ReadVec = [](void *Cx, uint64_t At, void *Buf, size_t N) { std::memcpy(Buf, static_cast<std::vector<uint8_t> *>(Cx)->data() + At, N); return VG_OK; };
+    auto P32 = [](std::vector<uint8_t> &V, size_t At, uint32_t X) { for (int K = 0; K < 4; ++K) V[At + K] = uint8_t(X >> (8 * K)); };
+    {   // ---- ICODF 3
+        std::vector<uint8_t> X(60000);
+        uint64_t St = 12345;
+        for (size_t I = 0; I < X.size(); ++I) { St = St * 6364136223846793005ull + 1442695040888963407ull; X[I] = I % 97 < 60 ? uint8_t("jail boy queen yorda shadows castle "[(I * 7 + I / 13) % 36]) : uint8_t(St >> 56); }
+        dizip_params Prm = { 6, 15, 15, 0, 0, 0, 0 };
+        struct Src { const std::vector<uint8_t> *V; size_t At; } S{ &X, 0 };
+        dizip *E = dizip_new(&Prm, X.size(), nullptr, [](void *Cx, uint8_t *B, size_t N) { auto *Z = static_cast<Src *>(Cx); if (N > Z->V->size() - Z->At) return -1; std::memcpy(B, Z->V->data() + Z->At, N); Z->At += N; return 0; }, &S);
+        std::vector<uint8_t> Z;
+        const uint8_t *O; size_t K;
+        while (E && dizip_more(E, &O, &K) == 1) Z.insert(Z.end(), O, O + K);
+        dizip_free(E);
+        CHECK(Z.size() == 25556);
+        std::vector<uint8_t> F(4 + 40, 0);
+        P32(F, 0, 1);
+        std::memcpy(F.data() + 4, "STGTEST.DF", 11);
+        P32(F, 36, 2048); P32(F, 40, uint32_t(Z.size()));
+        F.resize(2048, 0);
+        F.insert(F.end(), Z.begin(), Z.end());
+        NxCoded A = NxRound("ICODF", 3, F);
+        CHECK(A.Ok && A.C == X);
+        const vg_plugin *I3 = plugins::Find("ICODF", 3), *I2 = plugins::Find("ICODF", 2);
+        CHECK(I3 && I2);
+        if (I3 && I2) {
+            vg_reader Rr{ &A.R, A.R.size(), ReadVec };
+            CHECK(I3->record_kept(&Rr) == 0);
+            vg_reader Fr = PcReader(F);
+            PcW Cw, Rw; vg_writer CW{ &Cw, PcW::Put }, RW{ &Rw, PcW::Put };
+            char Er[256] = "";
+            CHECK(I2->decode(&Fr, &CW, &RW, Er, sizeof Er) != VG_OK);
+        }
+    }
+    {   // ---- BIG 4
+        std::vector<uint8_t> D(40000);
+        uint64_t St = 77;
+        for (auto &B : D) { St = St * 6364136223846793005ull + 1442695040888963407ull; B = uint8_t(St >> 56); }
+        std::memcpy(D.data() + 39000, D.data() + 9000, 40);
+        std::memcpy(D.data() + 19000, D.data() + 39000, 3);
+        D[19003] = uint8_t(D[39003] ^ 0x55);
+        std::vector<uint8_t> Sx = { 0x10, 0xFB, uint8_t(D.size() >> 16), uint8_t(D.size() >> 8), uint8_t(D.size()) }, O2(D.size() * 2 + 64);
+        size_t M = rpx_encode(D.data(), D.size(), RPX_EAC_LONG, O2.data(), O2.size());
+        Sx.insert(Sx.end(), O2.begin(), O2.begin() + M);
+        // a BIGF of that one file: "BIGF", size, count 1, header size (big-endian), then offset, size, name
+        std::vector<uint8_t> F = { 'B', 'I', 'G', 'F', 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0 };
+        auto BE = [](std::vector<uint8_t> &V, uint32_t X) { for (int K = 3; K >= 0; --K) V.push_back(uint8_t(X >> (8 * K))); };
+        BE(F, 64); BE(F, uint32_t(Sx.size()));
+        for (const char *Q = "data\\gate.bin"; ; ++Q) { F.push_back(uint8_t(*Q)); if (!*Q) break; }
+        for (int K = 3; K >= 0; --K) F[12 + 3 - K] = uint8_t(uint32_t(F.size()) >> (8 * K));
+        F.resize(64, 0);
+        F.insert(F.end(), Sx.begin(), Sx.end());
+        P32(F, 4, uint32_t(F.size()));
+        NxCoded A = NxRound("BIG", 4, F);
+        CHECK(A.Ok && A.C == D);
+        const vg_plugin *B4 = plugins::Find("BIG", 4), *B3 = plugins::Find("BIG", 3);
+        CHECK(B4 && B3);
+        if (B4 && B3) {
+            vg_reader Rr{ &A.R, A.R.size(), ReadVec };
+            CHECK(B4->record_kept(&Rr) == 0);
+            vg_reader Fr = PcReader(F);
+            PcW Cw, Rw; vg_writer CW{ &Cw, PcW::Put }, RW{ &Rw, PcW::Put };
+            char Er[256] = "";
+            CHECK(B3->decode(&Fr, &CW, &RW, Er, sizeof Er) != VG_OK);
         }
     }
 }
