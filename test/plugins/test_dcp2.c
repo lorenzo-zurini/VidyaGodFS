@@ -4,7 +4,8 @@
  * Python while the maker was being found: it makes DW203.001's seven real streams bit for bit too) over inputs both
  * generate with the same little generator. Each input reaches one of the maker's habits: many matches over many chunks
  * and blocks (alpha16), text, long zero gaps (trees past 15 bits), copies at 20,000 and 30,100 bytes (the ring's
- * eviction), runs (trees and the code-length code), a short and an empty input. */
+ * eviction), runs (trees and the code-length code), a short and an empty input, three byte values (a run of 138 zero
+ * code lengths). */
 #include "ptest.h"
 #include "dcp2.h"
 #include "sha256.h"
@@ -24,6 +25,7 @@ static const kat KAT[] = {
     { "small_100", 100, 60, "eb74d8ef49e0d9cc732078ec44fc5aa61f0ad369d25948a6dba872ab1fc12dff" },
     { "empty", 0, 12, "3d8f5c04c0d262d85188187b9564ef1175014681fbaa3646d7332a57f99a9b0a" },
     { "runs_20000", 20000, 984, "68abf1e341f46d9f8d2e7c733564630d44e2cef9f0faa252366dbf75f56d81eb" },
+    { "gap_10000", 10000, 2589, "168428a62a7e48b6eb4989d562eac4ba3caaf575ddea6b28fbf7c616b244c2ba" },   /* (three byte values: a run of 138 zero lengths) */
 };
 
 static unsigned char *make_input(int k, size_t *n)
@@ -49,6 +51,7 @@ static unsigned char *make_input(int k, size_t *n)
     case 6: lcg_x = 6;
         while (m < 20000) { unsigned L = lcg() % 40 + 1, c = lcg() % 4; for (unsigned i = 0; i < L && m < 20000; ++i) d[m++] = (unsigned char)(c * 60); }
         break;
+    case 7: lcg_x = 7; { static const unsigned char V[3] = { 0x41, 0x42, 0x0A }; for (m = 0; m < 10000; ++m) d[m] = V[lcg() % 3]; } break;
     }
     *n = m;
     return d;
