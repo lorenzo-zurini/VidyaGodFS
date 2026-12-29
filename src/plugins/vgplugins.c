@@ -639,6 +639,9 @@ extern const vg_plugin vg_plugin_dk2wad3;
 extern const vg_plugin vg_plugin_icodf3;
 extern const vg_plugin vg_plugin_big4;
 /* (end arc-refpack-b) */
+/* arc-implode */
+extern const vg_plugin vg_plugin_is3z2;
+/* (end arc-implode) */
 /* (end archives-1221) */
 const vg_plugin *const vg_plugins[] = {
     &vg_plugin_acbao,
@@ -840,6 +843,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_ipk,
     &vg_plugin_is3ex,
     &vg_plugin_is3z,
+    &vg_plugin_is3z2,   /* arc-implode */
     &vg_plugin_isboot,
     &vg_plugin_iscab,
     &vg_plugin_iscab2,
