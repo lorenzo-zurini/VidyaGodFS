@@ -1049,6 +1049,14 @@ int vgs_decode_m(const vg_reader *c, const vgs_plan *plan, const char *magic, co
              * flag 256 give it that byte, so a stream ending so is the family's too; earlier ones decide as they did) */
             if (ok && yaz0_nintendo(ysrc, ydst, dn, yre, (lzmodel & 2) ? u + 1 : u, ysrc) == u) { flags |= F_YFAM; opsn = 0; st.yaz0_family++; }
             else if (ok && (lzmodel & 2) && yaz0nx_encode(ysrc, ydst, dn, yre, u, ysrc) == u) { flags |= F_YNX; opsn = 0; st.yaz0_nx++; }
+            /* (lzmodel bit 5, arc-lzss3 12-29: Yaz0 pieces exact only, the no fallback ruling: a stream that decodes but
+             * that no Nintendo encoder here makes again refuses the container; one that does not decode stays RAW, the
+             * damage kept as shipped) */
+            if (ok && (lzmodel & 32) && !(flags & (F_YFAM | F_YNX))) {
+                seterr(err, errlen, "%s: the Yaz0 stream at byte %llu (piece %zu): no exact encoder makes it (Nintendo's two tried)",
+                       who, (unsigned long long)q->at, i);
+                goto done;
+            }
             if (ok && lzmodel && opsn) {
                 /* the model's body in the ops' place when it makes the stream again in fewer bytes (its ops: the
                  * header then these) */

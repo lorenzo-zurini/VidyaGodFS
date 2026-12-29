@@ -85,6 +85,7 @@ static size_t GN, H, AT[NSTREAMS], END[NSTREAMS];
 static unsigned char *DEC;
 static size_t DECN;
 
+static int ALLNX;   /* version 2: every stream by the Switch encoder */
 static void make(void)
 {
     DECN = 0;
@@ -93,7 +94,7 @@ static void make(void)
     ptest_buf st[NSTREAMS];
     size_t off = 0;
     for (unsigned i = 0; i < NSTREAMS; ++i) {
-        st[i] = i < 2 ? nx(DEC + off, DN[i]) : greedy(DEC + off, DN[i], i == 3);
+        st[i] = (i < 2 || ALLNX) ? nx(DEC + off, DN[i]) : greedy(DEC + off, DN[i], i == 3);
         off += DN[i];
     }
     H = 0x48 + 4 * (NMARKS + NSTREAMS) + 0x500;    /* (more head bytes after the tables) */
@@ -184,6 +185,72 @@ int main(int argc, char **argv)
         free(b);
     }
     fuzz(G, GN, NULL, 300);
+    /* VERSION 2 (arc-lzss3): exact only. The same ghost (two streams another encoder made) is refused, the first such
+     * stream named; version 1 still takes it. */
+    {
+        const vg_plugin *v1 = P, *v2 = vg_plugin_find("MK8GHOST", 2);
+        CHECK(v2 && v2->record_kept);
+        if (!v2) return PTEST_DONE();
+        ptest_buf c1, r1;
+        P = v2;
+        CHECK(do_decode(G, GN, NULL, &c, &r, err) == VG_ERR);
+        if (!strstr(err, "piece 2): no exact encoder makes it")) { CHECK(0); fprintf(stderr, "  v2: %s\n", err); }
+        /* version 1's record (it keeps the LZ model) with version 2's magic: version 2's encoder refuses it */
+        P = v1;
+        CHECK(do_decode(G, GN, NULL, &c1, &r1, err) == VG_OK);
+        P = v2;
+        {
+            ptest_mem cm, rm;
+            vg_reader cr = ptest_reader(&cm, c1.p, c1.n), rr = ptest_reader(&rm, r1.p, r1.n);
+            CHECK(v2->encoded_size(&cr, &rr, err, sizeof err) == UINT64_MAX);
+            unsigned char *hack = malloc(r1.n);
+            memcpy(hack, r1.p, r1.n);
+            memcpy(hack + r1.n - 96, "VGMK8GH2", 8);
+            rr = ptest_reader(&rm, hack, r1.n);
+            CHECK(v2->encoder_open(&cr, &rr, err, sizeof err) == NULL && strstr(err, "keeps no Yaz0 stream's ops or model"));
+            free(hack);
+        }
+        free(c1.p); free(r1.p);
+        free(G); free(DEC);
+        /* a ghost whose every stream the Switch encoder made: made again with nothing kept */
+        ALLNX = 1;
+        make();
+        PMAGIC = "VGMK8GH2";
+        CHECK(do_list(G, GN, NULL, &l, err) == VG_OK && l.n == 1);
+        CHECK(round_trip("ghost v2", G, GN, NULL, &c, &r, 200));
+        CHECK(member_is(&l, &c, "replay", DEC, DECN));
+        st = rec_stats(&r);
+        CHECK(st.pieces == NSTREAMS && st.yaz0_nx == NSTREAMS && st.yaz0_model == 0 && st.raw == 0);
+        {
+            ptest_mem rm, cm;
+            vg_reader rr = ptest_reader(&rm, r.p, r.n), cr = ptest_reader(&cm, c.p, c.n);
+            CHECK(v2->record_kept(&rr) == 0);
+            CHECK(v1->encoded_size(&cr, &rr, err, sizeof err) == UINT64_MAX);
+        }
+        /* version 1 makes the same content; its record is no smaller */
+        P = v1;
+        CHECK(do_decode(G, GN, NULL, &c1, &r1, err) == VG_OK && c1.n == c.n && r1.n >= r.n);
+        free(c1.p); free(r1.p);
+        P = v2;
+        damaged_records(G, GN, &c, &r, NULL);
+        free_listing(&l); free(c.p); free(r.p);
+        /* a damaged stream is still kept RAW (the damage as shipped), the ghost made again */
+        unsigned char *b = malloc(GN);
+        memcpy(b, G, GN);
+        b[AT[3] + 20] ^= 0xFF; b[AT[3] + 16] = 0x00; b[AT[3] + 17] = 0x0F; b[AT[3] + 18] = 0xFF;
+        if (do_decode(b, GN, NULL, &c, &r, err) == VG_OK) {
+            st = rec_stats(&r);
+            CHECK(st.raw == 1);
+            ptest_mem rm;
+            vg_reader rr = ptest_reader(&rm, r.p, r.n);
+            CHECK(v2->record_kept(&rr) != UINT64_MAX);
+            free(c.p); free(r.p);
+            CHECK(round_trip("ghost v2 damaged", b, GN, NULL, &c, &r, 50));
+            free(c.p); free(r.p);
+        } else { CHECK(0); fprintf(stderr, "  v2 damaged: %s\n", err); }
+        free(b);
+        fuzz(G, GN, NULL, 200);
+    }
     free(G);
     free(DEC);
     return PTEST_DONE();
