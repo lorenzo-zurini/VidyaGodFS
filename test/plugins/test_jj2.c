@@ -155,12 +155,16 @@ static void version2(unsigned char *const *d, const size_t *n)
     {
         z_stream zz; memset(&zz, 0, sizeof zz);
         CHECK(deflateInit2(&zz, 6, Z_DEFLATED, 15, 8, Z_RLE) == Z_OK);
+        const size_t rn = 30000;
+        unsigned char *rd = malloc(rn);   /* runs between repeated phrases: RLE matches only the runs */
+        for (size_t i = 0; i < rn; ++i) rd[i] = (i / 50) % 2 ? (unsigned char)('a' + (i / 100) % 7) : (unsigned char)"hello world, jazz "[i % 18];
         ptest_buf z = { 0 };
-        z.p = malloc(compressBound((uLong)n[1])); z.cap = compressBound((uLong)n[1]);
-        zz.next_in = d[1]; zz.avail_in = (uInt)n[1]; zz.next_out = z.p; zz.avail_out = (uInt)z.cap;
+        z.p = malloc(compressBound((uLong)rn)); z.cap = compressBound((uLong)rn);
+        zz.next_in = rd; zz.avail_in = (uInt)rn; zz.next_out = z.p; zz.avail_out = (uInt)z.cap;
         CHECK(deflate(&zz, Z_FINISH) == Z_STREAM_END);
         z.n = zz.total_out; deflateEnd(&zz);
-        ptest_buf x = muse(&z, n[1]);
+        ptest_buf x = muse(&z, rn);
+        free(rd);
         CHECK(round_trip("version 2: today's zlib's RLE", x.p, x.n, NULL, &cont, &rec, 30));
         CHECK(rec_stats(&rec).zfamily == 1 && kept_of(P2, &rec) == 0);
         free(cont.p); free(rec.p); free(x.p); free(z.p);
