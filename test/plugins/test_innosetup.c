@@ -480,7 +480,9 @@ static void case_v2_inherited(void)
         build(&S, &o);
         CHECK(ps_recognise(P2, S.exe.p, S.exe.n) == 1);
         ptest_buf c, r;
-        CHECK(ps_round_trip(P2, form ? "v2 data-less" : "v2 slices beside", S.exe.p, S.exe.n, &c, &r, 40));
+        const int ok = ps_round_trip(P2, form ? "v2 data-less" : "v2 slices beside", S.exe.p, S.exe.n, &c, &r, 40);
+        CHECK(ok);
+        if (!ok) { free(c.p); free(r.p); sp_free(&S); continue; }
         int made, damaged, stored;
         kinds2(&r, &made, &damaged, &stored);
         CHECK(made == 2 + form && damaged == 0 && stored == 1 - form);
@@ -580,7 +582,9 @@ static void case_v2_damaged(void)
     CHECK(ps_recognise(P2, S.exe.p, S.exe.n) == 1);
     CHECK(ps_decode(P, S.exe.p, S.exe.n, &c, &r, err) == VG_ERR && strstr(err, "CRC-32"));
     free(c.p); free(r.p);
-    CHECK(ps_round_trip(P2, "v2 damaged setup.0", S.exe.p, S.exe.n, &c, &r, 30));
+    const int ok = ps_round_trip(P2, "v2 damaged setup.0", S.exe.p, S.exe.n, &c, &r, 30);
+    CHECK(ok);
+    if (!ok) { free(c.p); free(r.p); sp_free(&S); return; }
     int made, damaged, stored;
     kinds2(&r, &made, &damaged, &stored);
     CHECK(made == 2 && damaged == 1);
