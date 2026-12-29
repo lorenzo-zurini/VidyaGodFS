@@ -13261,7 +13261,13 @@ TEST(arc_smallclosed2_nso_r131_through_the_host) {
     std::vector<uint8_t> T(300), Ro(5000);
     unsigned S = 12345;
     for (int I = 0; I < 300; ++I) { S = S * 1103515245u + 12345u; T[I] = uint8_t("abcd"[(S >> 16) & 3]); if (I % 37 == 0) T[I] = 'X'; }
-    for (size_t I = 0; I < Ro.size(); ++I) Ro[I] = uint8_t("rodata words, a few of them "[I % 28] + (I / 700));
+    unsigned Q = 777;
+    for (size_t I = 0; I < Ro.size();) {   // words from a small vocabulary, some noise: LZ4 compressors differ on it
+        Q = Q * 1103515245u + 12345u;
+        const unsigned W = (Q >> 16) % 23, L = 3 + (Q >> 8) % 7;
+        for (unsigned K = 0; K < L && I < Ro.size(); ++K, ++I) Ro[I] = uint8_t('a' + (W * 5 + K) % 26);
+        if ((Q >> 27) % 3 == 0 && I < Ro.size()) Ro[I++] = uint8_t(Q >> 20);
+    }
     auto Make = [&](bool Hc) {
         lz4x *X = lz4x_new();
         std::vector<uint8_t> A(LZ4X_BOUND(300) + 64), B(LZ4X_BOUND(5000) + 64);
