@@ -24,7 +24,8 @@
  * record are version 4's.
  *
  * Version 6 (arc-lzmazoo; case_v6): known answers of 7-Zip 2.30 beta 28's -m0=LZMA:a=2:mf=bt4b:fb=255 (lzmaenc.h's
- * lzma_7z230max_encode) of three generated inputs; a plain LZMA folder and a BCJ2 folder (FEAD's NoShrink payloads' shape)
+ * lzma_7z230max_encode) of four generated inputs (one with the shape of FEAD's jump stream where 2.30 tries match +
+ * literal + rep0 after a shorter length); a plain LZMA folder and a BCJ2 folder (FEAD's NoShrink payloads' shape)
  * in that mode made again with records of layout only (record_kept 0, "VGSEVZ06"), where version 5 keeps them; a folder
  * no setting makes refuses the archive (no fallback; version 5 keeps it); version 3's and 4's exact cases under version
  * 6; each version refuses the other's records. SEVENZIP_V6_ONLY: those alone.
@@ -863,6 +864,47 @@ static unsigned char *k30_input(int kind, size_t n, uint32_t seed)
 #undef RND
     return d;
 }
+/* (version 6) the shape of FEAD's jump stream where 7-Zip 2.30 tries match + literal + rep0 after a length shorter than
+ * the match's longest (at 890,251 it codes a match of 4 at distance 20,240, a literal and rep0 2 where the match is 7
+ * long: length 4's distance prices know far slots, length 7's do not). Two kinds of 4-byte records: random ones, half
+ * of which repeat a random one 16 to 32 KB back (far matches of exactly 4), and "a 02 C0 b" ones (literal, rep0 2,
+ * literal: rep0 2 is cheap); 1 in 50 steps copies 7 bytes from 16 KB back or more where two "02 C0" records follow each
+ * other (a lone 7-byte match that a match of 4, a literal and rep0 2 undercut). */
+static unsigned char *j30_input(size_t n, uint32_t seed)
+{
+    unsigned char *d = calloc(n + 16, 1);
+    size_t *ra = malloc(sizeof(size_t) * (n / 4 + 1)), *bb = malloc(sizeof(size_t) * (n / 4 + 1)), na = 0, nb = 0, i = 0, lastbat = 0;
+    int lastb = 0;
+    uint32_t rs = seed;
+#define RND() (rs = rs * 1103515245u + 12345u, rs >> 16)
+    while (i + 8 < n) {
+        const uint32_t k = RND() % 50;
+        if (k == 0 && nb > 16) {
+            const size_t q = bb[nb - 1 - RND() % (nb < 64 ? nb : 64)], back = i - q;
+            if (back >= 16384) {
+                for (int j = 0; j < 7; ++j) { d[i] = d[i - back]; i++; }
+                const unsigned char b = (unsigned char)RND();
+                d[i] = b == d[i - back] ? (unsigned char)(b + 1) : b;
+                i++;
+                lastb = 0;
+                continue;
+            }
+        }
+        const uint32_t m = RND() % 4;
+        if (m == 0 && na > 16) {
+            const size_t q = ra[RND() % na];
+            if (i - q >= 16384 && i - q < 32768) { for (int j = 0; j < 4; ++j) { d[i] = d[q + j]; i++; } lastb = 0; continue; }
+        }
+        if (m <= 1) { ra[na++] = i; for (int j = 0; j < 4; ++j) d[i++] = (unsigned char)RND(); lastb = 0; continue; }
+        if (lastb) bb[nb++] = lastbat;
+        lastb = 1; lastbat = i;
+        const unsigned char a = (unsigned char)RND(), z = (unsigned char)RND();
+        d[i++] = a; d[i++] = 0x02; d[i++] = 0xC0; d[i++] = z;
+    }
+#undef RND
+    free(ra); free(bb);
+    return d;
+}
 static uint64_t fnv64(const unsigned char *p, size_t n) { uint64_t h = 0xcbf29ce484222325ull; for (size_t i = 0; i < n; ++i) { h ^= p[i]; h *= 0x100000001b3ull; } return h; }
 
 /* (version 6) 7-Zip 2.30's max mode: known answers, a plain LZMA folder, a BCJ2 folder, a folder no setting makes */
@@ -884,6 +926,17 @@ static void case_v6(const vg_plugin *P5, const vg_plugin *P6)
         const int ka = on == K[k].len && fnv64(z, on) == K[k].h;
         CHECK(ka);
         if (!ka) fprintf(stderr, "  known answer %zu: %zu bytes, %016llx\n", k, on, (unsigned long long)fnv64(z, on));
+        free(d); free(z);
+    }
+    /* and of j30_input(100000, 3): match + literal + rep0 after every length (without it, our stream differs) */
+    {
+        unsigned char *d = j30_input(100000, 3), pr[5];
+        size_t on = 100000 + 4096;
+        unsigned char *z = malloc(on);
+        CHECK(lzma_7z230max_encode(d, 100000, 1u << 20, 3, 0, 2, 255, 0, pr, z, &on) == 0);
+        const int ka = on == 79852 && fnv64(z, on) == 0x57ed8a52a6992692ull;
+        CHECK(ka);
+        if (!ka) fprintf(stderr, "  known answer j30: %zu bytes, %016llx\n", on, (unsigned long long)fnv64(z, on));
         free(d); free(z);
     }
     /* a plain LZMA folder in 2.30's max mode: version 6 makes it again (record of layout only), version 5 keeps it */
