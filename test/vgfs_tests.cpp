@@ -18590,6 +18590,36 @@ TEST(arc_refusals3_plugins_through_the_host) {
     }
 }
 
+// arc-chm (12-29): CHM 4 through the host. A CHM of sorted zero-padded numbers (the LZX match finder walks ~400 steps a
+// byte there, past versions 1-3's bound of 64, as in dxdiager.chm): CHM 3 keeps its intervals RAW (record_kept the
+// stream), CHM 4 lists and makes it again from a record of numbers (record_kept 0) and its encoder refuses CHM 3's record;
+// the same CHM cut short is refused by CHM 4's listing with the cut-short message, the host's name before it.
+TEST(arc_chm_chm4_through_the_host) {
+    std::string Num;
+    for (int i = 0; i < 18000; ++i) { char T[16]; std::snprintf(T, sizeof T, "%08d\r\n", i); Num += T; }
+    size_t Ulen = 0;
+    const std::vector<uint8_t> C = chmFile({ { "/numbers.htm", Num }, { "/#SYSTEM", "system" } }, Ulen);
+    const vg_plugin *P3 = plugins::Find("CHM", 3), *P4 = plugins::Find("CHM", 4);
+    CHECK(P3 != nullptr && P4 != nullptr && P4->record_kept != nullptr);
+    if (!P3 || !P4) return;
+    NxCoded X3 = NxRound("CHM", 3, C), X4 = NxRound("CHM", 4, C);
+    CHECK(X3.Ok && X4.Ok && X3.C == X4.C);
+    vg_reader R3 = PcReader(X3.R), R4 = PcReader(X4.R);
+    CHECK(P3->record_kept(&R3) > 1000);               // version 3: the compressor stopped at its bound, every interval RAW
+    CHECK(P4->record_kept(&R4) == 0 && X4.R.size() < 64);
+    CHECK(P4->record_kept(&R3) == UINT64_MAX);
+    const plugins::Member *M = NxFind(X4.Ms, "numbers.htm");
+    CHECK(M && M->size == Num.size() && M->extents.size() == 1 && std::memcmp(X4.C.data() + M->extents[0].at, Num.data(), Num.size()) == 0);
+    std::string Err;
+    CHECK(plugins::CodedSource(*P4, std::make_shared<MemByteSource>(X3.C), std::make_shared<MemByteSource>(X3.R), Err) == nullptr);
+    std::vector<uint8_t> Cut(C.begin(), C.end() - 300);
+    std::vector<plugins::Member> Ms;
+    CHECK(!plugins::List(*P4, *std::make_shared<MemByteSource>(Cut), Ms, Err));
+    const std::string Want = "CHM: cut short: the format says " + std::to_string(C.size()) + " bytes, the file has " + std::to_string(Cut.size());
+    CHECK(Err == Want);
+    if (Err != Want) std::cerr << "  got \"" << Err << "\"\n";
+}
+
 // ==========================================================================
 // arc-rulings-b (12-23): the second versions of the pool plugins through the host (their own tests: test/plugins/
 // test_pools.c). JAWAVE 2: a Nebula port .aw listed by an "NSND" side's NWBK bank. UNITYRESS 2: a Unity 4 .resS listed by
