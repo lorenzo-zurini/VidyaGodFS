@@ -606,6 +606,7 @@ extern const vg_plugin vg_plugin_zstddict3;
 extern const vg_plugin vg_plugin_vfs4a4;
 extern const vg_plugin vg_plugin_xz4;
 extern const vg_plugin vg_plugin_nsis2;
+extern const vg_plugin vg_plugin_sevenzip6;
 extern const vg_plugin vg_plugin_lzip2;
 /* (end arc-lzmazoo) */
 /* (end archives-1221) */
@@ -944,6 +945,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_sevenzip3,
     &vg_plugin_sevenzip4,
     &vg_plugin_sevenzip5,
+    &vg_plugin_sevenzip6,   /* arc-lzmazoo */
     &vg_plugin_sga,
     &vg_plugin_sh1arc,
     &vg_plugin_sh3arc,

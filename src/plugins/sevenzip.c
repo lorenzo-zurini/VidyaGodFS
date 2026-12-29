@@ -1,4 +1,4 @@
-/* sevenzip.c - the SEVENZIP format plugin, version 1 (vgplugin.h): 7-Zip archives (.7z), their folders LZMA, LZMA2 or
+/* sevenzip.c - the SEVENZIP format plugin, versions 1 to 6 (vgplugin.h; versions 3 to 6 below, by each plugin table): 7-Zip archives (.7z), their folders LZMA, LZMA2 or
  * stored, made again by the LZMA family (lzmaenc.h: the LZMA SDK 9.20 encoder that 7-Zip 9.20 and later links).
  *
  * THE FORMAT (7zFormat.txt). A 32-byte signature header ("7z\xBC\xAF\x27\x1C", the version, a CRC, where the next header
@@ -52,7 +52,8 @@ enum { K_LZMA2 = SR_CODED, K_LZMA = SR_CODED + 1, K_LZMA2_F = SR_CODED + 2, K_LZ
 enum { C_COPY = 0, C_LZMA = 1, C_LZMA2 = 2, C_PPMD = 3 };
 
 /* 7-Zip's settings of the LZMA SDK encoder (its levels; the match finder's threads), in the order decode tries them */
-typedef struct setting { int fb, algo, bt, hash, mt, sdk4; } setting;   /* sdk4: priced as the LZMA SDK 4.x (lzmaenc.h) */
+typedef struct setting { int fb, algo, bt, hash, mt, sdk4; } setting;   /* sdk4: priced as the LZMA SDK 4.x (lzmaenc.h); (version 6)
+                                                                           2 the SDK 4.x's max mode, 3 7-Zip 2.30's max mode */
 static const setting SETTINGS[] = {
     { 64, 1, 1, 4, 2, 0 },   /* -mx7, -mx9 (the default since 7-Zip 9.x for LZMA2: two match finder threads) */
     { 32, 1, 1, 4, 2, 0 },   /* -mx5 */
@@ -93,11 +94,31 @@ static const setting SETTINGS4[] = {
     { 32, 1, 1, 4, 1, 1 },
 };
 #define NSETTINGS4 (sizeof SETTINGS4 / sizeof SETTINGS4[0])
+/* (version 6) version 4's, then the max modes (-m0=LZMA:a=2) found by differential testing (lzmaenc.h): 7-Zip 2.30 beta 24
+ * to 28's with BT4B and fast bytes 255 (lzma_7z230max_encode: FEAD's NoShrink payloads, their BCJ2 folders' three
+ * streams and their header streams), and 7-Zip 3.09 to 4.20's with fast bytes 64 (lzma_sdk4max_encode) */
+static const setting SETTINGS6[] = {
+    { 64, 1, 1, 4, 2, 0 },
+    { 32, 1, 1, 4, 2, 0 },
+    { 64, 1, 1, 4, 1, 0 },
+    { 32, 1, 1, 4, 1, 0 },
+    { 32, 0, 0, 4, 1, 0 },
+    { 273, 1, 1, 4, 2, 0 },
+    { 128, 1, 1, 4, 2, 0 },
+    { 64, 1, 1, 4, 2, 1 },
+    { 32, 1, 1, 4, 2, 1 },
+    { 64, 1, 1, 4, 1, 1 },
+    { 32, 1, 1, 4, 1, 1 },
+    { 255, 1, 1, 4, 1, 3 },  /* 7-Zip 2.30 b24-b28, a=2, mf=bt4b, fb 255 */
+    { 64, 1, 1, 4, 1, 2 },   /* 7-Zip 3.09-4.20, a=2, fb 64 */
+};
+#define NSETTINGS6 (sizeof SETTINGS6 / sizeof SETTINGS6[0])
 /* the settings a version tries: a plain or filtered folder's (a, the segment's arg names one), a BCJ2 stream's (a, then
  * b), and whether a setting's finder threads apply to LZMA (version 4) or only to LZMA2 (versions 1 to 3) */
-typedef struct slist { const setting *a; size_t na; const setting *b; size_t nb; int lmt; } slist;
-static const slist L3 = { SETTINGS, NSETTINGS, BSETTINGS, NBSETTINGS, 0 };
-static const slist L4 = { SETTINGS4, NSETTINGS4, BSETTINGS, NBSETTINGS, 1 };
+typedef struct slist { const setting *a; size_t na; const setting *b; size_t nb; int lmt; int sdkmax; } slist;   /* sdkmax: the largest sdk4 a record may name */
+static const slist L3 = { SETTINGS, NSETTINGS, BSETTINGS, NBSETTINGS, 0, 1 };
+static const slist L4 = { SETTINGS4, NSETTINGS4, BSETTINGS, NBSETTINGS, 1, 1 };
+static const slist L6 = { SETTINGS6, NSETTINGS6, BSETTINGS, NBSETTINGS, 1, 3 };
 
 static uint32_t rd32(const unsigned char *p) { return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24; }
 static uint64_t rd64(const unsigned char *p) { return (uint64_t)rd32(p) | (uint64_t)rd32(p + 4) << 32; }
@@ -715,7 +736,7 @@ static size_t encode1(int kind, const unsigned char *props, const setting *S, in
     unsigned char pp[5];
     size_t ol = cap;
     const int lt = lmt ? S->mt : 1;   /* (version 4: the finder's threads for LZMA too) */
-    if (want || lt != 1) {
+    if (want || lt != 1 || S->sdk4 >= 2) {   /* (version 6: the max modes a piece at a time) */
         /* a piece at a time, stopped at the first byte that differs (the same stream: lzmaenc.h); the properties the
          * settings write, from an empty input */
         unsigned char e[16];
@@ -780,7 +801,8 @@ out:
 
 static void bcj2_out_free(bcj2_out *bo) { free(bo->main_); free(bo->call); free(bo->jump); free(bo->rc); }
 
-static int gen_bcj2(const sr_seg *s, const unsigned char *content, const unsigned char *r, int lmt, unsigned char *out, char *err, size_t errlen)
+static int gen_bcj2(const sr_seg *s, const unsigned char *content, const unsigned char *r, int lmt, int sdkmax, unsigned char *out, char *err,
+                    size_t errlen)
 {
     size_t rn = (size_t)s->r_n, i = 0, at = 0;
     bcj2_out bo;
@@ -805,7 +827,7 @@ static int gen_bcj2(const sr_seg *s, const unsigned char *content, const unsigne
             if (rn - i < 7) goto bad;
             int kind = r[i++];
             S.sdk4 = r[i++]; S.algo = r[i++]; S.bt = r[i++]; S.hash = r[i++]; S.mt = r[i++];
-            if (sr_get_v(r, rn, &i, &fb) || fb < 5 || fb > 273 || S.sdk4 > 1 || S.algo > 1 || S.bt > 1 || S.hash < 2 || S.hash > 4 ||
+            if (sr_get_v(r, rn, &i, &fb) || fb < 5 || fb > 273 || S.sdk4 > sdkmax || S.algo > 1 || S.bt > 1 || S.hash < 2 || S.hash > 4 ||
                 S.mt < 1 || S.mt > 2 || i >= rn) goto bad;
             S.fb = (int)fb;
             unsigned np = r[i++];
@@ -835,7 +857,7 @@ out:
  * files' ends): BCJ2's rule and exceptions, then per packed stream how it is made. NULL (and nothing to free) when
  * BCJ2's encoder does not make it again; -1 in *fail: out of memory. */
 static unsigned char *bcj2_record(const folder *F, const unsigned char *pk, const uint64_t *pn, const unsigned char *dec, size_t dn,
-                                  const uint64_t *ends, size_t nends, const slist *L, int *bpref, size_t *rn)
+                                  const uint64_t *ends, size_t nends, const slist *L, int *bpref, size_t *rn, int nokeep)
 {
     unsigned char *co[4], *r = NULL, *chk = NULL;
     const unsigned char *in[4];
@@ -893,6 +915,7 @@ static unsigned char *bcj2_record(const folder *F, const unsigned char *pk, cons
             }
         }
         if (made) continue;
+        if (nokeep) goto fail;   /* (version 6: no stream kept) */
         r[i++] = B_KEPT;
         i += sr_put_v(r + i, pn[k]);
         memcpy(r + i, pk + off, (size_t)pn[k]); i += (size_t)pn[k];
@@ -941,7 +964,7 @@ static int g_check3(const sr_seg *s, char *err, size_t errlen)
 static int gen_v(const slist *L, const sr_seg *s, const unsigned char *content, const unsigned char *rec, unsigned char *out, char *err,
                  size_t errlen)
 {
-    if (s->kind == K_BCJ2) return gen_bcj2(s, content, rec, L->lmt, out, err, errlen);
+    if (s->kind == K_BCJ2) return gen_bcj2(s, content, rec, L->lmt, L->sdkmax, out, err, errlen);
     int kind = (int)s->kind, filter = 0;
     if (kind == K_LZMA2_F || kind == K_LZMA_F || kind == K_PPMD_F) {   /* (version 2) the filter after the properties */
         filter = rec[s->r_n - 1];
@@ -989,6 +1012,24 @@ static const sr_plugin SP = { "sevenzip", { 'V', 'G', 'S', 'E', 'V', 'Z', '0', '
 static const sr_plugin SP2 = { "sevenzip", { 'V', 'G', 'S', 'E', 'V', 'Z', '0', '2' }, 4, gen, NULL, NULL, g_check2 };
 static const sr_plugin SP3 = { "sevenzip", { 'V', 'G', 'S', 'E', 'V', 'Z', '0', '3' }, 5, gen, NULL, NULL, g_check3 };
 static const sr_plugin SP4 = { "sevenzip", { 'V', 'G', 'S', 'E', 'V', 'Z', '0', '4' }, 7, gen4, NULL, NULL, g_check4 };
+/* (version 6) version 4's kinds; an LZMA kind's arg names SETTINGS6, a K_BCJ2 stream's setting may be a max mode */
+static int gen6(void *state, sr_src *src, uint64_t i, const sr_seg *s, const unsigned char *content, const unsigned char *rec,
+                unsigned char *out, char *err, size_t errlen)
+{
+    (void)state; (void)src; (void)i;
+    return gen_v(&L6, s, content, rec, out, err, errlen);
+}
+static int g_check6(const sr_seg *s, char *err, size_t errlen)
+{
+    if ((s->kind == K_LZMA2 || s->kind == K_LZMA || s->kind == K_LZMA2_F || s->kind == K_LZMA_F) && s->arg >= NSETTINGS6) {
+        sr_seterr(err, errlen, "sevenzip: a segment's sizes do not fit its kind");
+        return VG_ERR;
+    }
+    if (s->kind == K_LZMA2 || s->kind == K_LZMA) return s->r_n == (s->kind == K_LZMA2 ? 1u : 5u) ? VG_OK : (sr_seterr(err, errlen, "sevenzip: a segment's sizes do not fit its kind"), VG_ERR);
+    if (s->kind == K_LZMA2_F || s->kind == K_LZMA_F) return s->r_n == (s->kind == K_LZMA2_F ? 2u : 6u) ? VG_OK : (sr_seterr(err, errlen, "sevenzip: a segment's sizes do not fit its kind"), VG_ERR);
+    return g_check4(s, err, errlen);
+}
+static const sr_plugin SP6 = { "sevenzip", { 'V', 'G', 'S', 'E', 'V', 'Z', '0', '6' }, 7, gen6, NULL, NULL, g_check6 };
 
 /* ---- the calls ------------------------------------------------------------------------------------------------------- */
 
@@ -1048,14 +1089,16 @@ done:
     return rc;
 }
 
+#define SZ_GAP_MSG "sevenzip: folder %llu: no setting here makes its stream again (a plugin gap)"
 static int decode_v(const vg_reader *c, int v2, vg_writer *content, vg_writer *record, char *err, size_t errlen)
 {
     sz a;
     if (parse(c, &a, v2, err, errlen) != VG_OK) return VG_ERR;
     int rc = VG_ERR, pref = 0, bpref = 0;
     unsigned char *pk = NULL, *dec = NULL, *chk = NULL;
-    const slist *L = v2 >= 3 ? &L4 : &L3;
-    sr_build *b = sr_build_new(v2 >= 3 ? &SP4 : v2 >= 2 ? &SP3 : v2 ? &SP2 : &SP, content, record, NULL, 0, err, errlen);
+    const slist *L = v2 >= 4 ? &L6 : v2 >= 3 ? &L4 : &L3;
+    const int nokeep = v2 >= 4;   /* (version 6: no fallback, a folder no setting makes again refuses the archive) */
+    sr_build *b = sr_build_new(v2 >= 4 ? &SP6 : v2 >= 3 ? &SP4 : v2 >= 2 ? &SP3 : v2 ? &SP2 : &SP, content, record, NULL, 0, err, errlen);
     if (!b) goto done;
     uint64_t at = 32 + a.packpos;
     if (sr_raw(b, c, 0, at, err, errlen) != VG_OK) goto done;
@@ -1080,7 +1123,7 @@ static int decode_v(const vg_reader *c, int v2, vg_writer *content, vg_writer *r
                 uint64_t e = 0;
                 for (uint64_t k = 0; k < f->nsub; ++k) { e += a.subsize[sub0 + k]; ends[k] = e; }
                 size_t rn = 0;
-                unsigned char *rb = e == dn ? bcj2_record(f, pk, a.packsize + pi, dec, dn, ends, (size_t)f->nsub, L, &bpref, &rn) : NULL;
+                unsigned char *rb = e == dn ? bcj2_record(f, pk, a.packsize + pi, dec, dn, ends, (size_t)f->nsub, L, &bpref, &rn, nokeep) : NULL;
                 free(ends);
                 if (rb) {
                     int r = sr_check(b, sr_build_count(b), K_BCJ2, 0, pk, all, dec, dn, rb, rn, err, errlen);
@@ -1090,6 +1133,7 @@ static int decode_v(const vg_reader *c, int v2, vg_writer *content, vg_writer *r
                     made = r == 2;
                 }
             }
+            if (!made && nokeep) { sr_seterr(err, errlen, SZ_GAP_MSG, (unsigned long long)i); goto done; }
             if (!made && sr_keep(b, pk, all, dec, dn, err, errlen) != VG_OK) goto done;
             at += all;
             continue;
@@ -1116,6 +1160,7 @@ static int decode_v(const vg_reader *c, int v2, vg_writer *content, vg_writer *r
                     ? sr_check(b, sr_build_count(b), pkind, 0, pk, pn, dec, dn, rb, rn, err, errlen) : 0;
             if (r < 0) goto done;
             if (r) { if (sr_put(b, pkind, 0, pn, dec, dn, rb, rn, err, errlen) != VG_OK) goto done; }
+            else if (nokeep) { sr_seterr(err, errlen, SZ_GAP_MSG, (unsigned long long)i); goto done; }
             else if (sr_keep(b, pk, pn, dec, dn, err, errlen) != VG_OK) goto done;
             at += pn;
             continue;
@@ -1138,6 +1183,7 @@ static int decode_v(const vg_reader *c, int v2, vg_writer *content, vg_writer *r
                 made = 1; pref = (int)st;
             }
         }
+        if (!made && nokeep) { sr_seterr(err, errlen, SZ_GAP_MSG, (unsigned long long)i); goto done; }
         if (!made && sr_keep(b, pk, pn, dec, dn, err, errlen) != VG_OK) goto done;
         at += pn;
     }
@@ -1272,8 +1318,23 @@ static int sz_decode5(const vg_reader *c, vg_writer *content, vg_writer *record,
     return decode_v(c, 3, content, record, err, errlen);
 }
 
+/* (version 6) as version 5, with the max modes and no fallback */
+static int sz_list6(const vg_reader *c, vg_member_fn fn, void *user, char *err, size_t errlen)
+{
+    if (sz_encrypted(c)) { sr_seterr(err, errlen, SZ_ENC_MSG); return VG_ERR; }
+    return list_v(c, 4, fn, user, err, errlen);
+}
+static int sz_decode6(const vg_reader *c, vg_writer *content, vg_writer *record, char *err, size_t errlen)
+{
+    if (sz_encrypted(c)) { sr_seterr(err, errlen, SZ_ENC_MSG); return VG_ERR; }
+    return decode_v(c, 4, content, record, err, errlen);
+}
+static uint64_t sz_encoded_size6(const vg_reader *ct, const vg_reader *r, char *e, size_t el) { return sr_encoded_size(&SP6, ct, r, e, el); }
+static void *sz_encoder_open6(const vg_reader *ct, const vg_reader *r, char *e, size_t el) { return sr_enc_open(&SP6, ct, r, e, el); }
+
 /* record_kept (vgplugin.h): defined at the end of this file */
 static uint64_t sz_record_kept(const vg_reader *record);
+static uint64_t sz_record_kept6(const vg_reader *record);
 static uint64_t sz_record_kept2(const vg_reader *record);
 static uint64_t sz_record_kept3(const vg_reader *record);
 static uint64_t sz_record_kept4(const vg_reader *record);
@@ -1398,6 +1459,29 @@ const vg_plugin vg_plugin_sevenzip5 = {
     .record_kept = sz_record_kept4
 };
 
+/* VERSION 6 (arc-lzmazoo) lists and decodes as version 5, makes again the LZMA streams of two more settings, the LZMA max
+ * modes (SETTINGS6: 7-Zip 2.30 beta 24 to 28's with BT4B and fast bytes 255, FEAD's NoShrink payloads; 7-Zip 3.09 to
+ * 4.20's with fast bytes 64), in plain folders and in a BCJ2 folder's streams (a K_BCJ2 coded stream's sdk4 byte 2 or
+ * 3), and keeps no fallback: a folder whose stream no setting makes again (or a BCJ2 folder one of whose packed streams
+ * no setting makes again) refuses the archive with SZ_GAP_MSG, where versions 1 to 5 keep it (SR_KEEP, B_KEPT). Its
+ * record ("VGSEVZ06") is version 4's layout with SETTINGS6's indices; it writes no SR_KEEP and no B_KEPT. */
+const vg_plugin vg_plugin_sevenzip6 = {
+    VG_PLUGIN_ABI,
+    "SEVENZIP",
+    6,
+    "7-Zip archive (.7z) as version 5, and LZMA in 7-Zip 2.30's and 4.x's max mode; a stream no setting makes refuses the "
+    "archive (no fallback)",
+    sz_recognise,
+    sz_list6,
+    sz_decode6,
+    sz_encoded_size6,
+    sz_encoder_open6,
+    sz_encode,
+    sz_encoder_close,
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = sz_record_kept6
+};
+
 /* ---- record_kept (vgplugin.h): the LZMA, LZMA2 and PPMd kinds (and after a filter) keep only the coder's properties and
  * the filter's kind: exact. A K_BCJ2 segment keeps BCJ2's EXCEPTIONS (the varints that name them) and every packed stream
  * kept as it is (B_KEPT: its bytes); its rule, the files' ends and each coded stream's setting are parameters. SR_KEEP
@@ -1451,4 +1535,8 @@ static uint64_t sz_record_kept3(const vg_reader *record) { return sr_record_kept
 static uint64_t sz_record_kept4(const vg_reader *record)
 {
     return sr_record_kept(&SP4, record, SZ_EXACT(4) | 1u << (K_PPMD - SR_CODED) | 1u << (K_PPMD_F - SR_CODED), sz_kept_bcj2);
+}
+static uint64_t sz_record_kept6(const vg_reader *record)
+{
+    return sr_record_kept(&SP6, record, SZ_EXACT(4) | 1u << (K_PPMD - SR_CODED) | 1u << (K_PPMD_F - SR_CODED), sz_kept_bcj2);
 }

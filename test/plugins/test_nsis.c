@@ -320,7 +320,10 @@ static void rec_input(unsigned char *d, size_t n, uint32_t seed)
     while (i < n) {
         if (RND() % 50 == 0) stride = 8 + 4 * (RND() % 3);
         const unsigned ch = RND() % 4;
-        for (unsigned k = 0; k < ch; ++k) rec[RND() % stride] = (unsigned char)(RND() % 7 == 0 ? RND() : rec[0] + k);
+        for (unsigned k = 0; k < ch; ++k) {   /* (the value is drawn before the field it goes to) */
+            const unsigned v = RND() % 7 == 0 ? (unsigned)RND() : (unsigned)(rec[0] + k);
+            rec[RND() % stride] = (unsigned char)v;
+        }
         for (unsigned k = 0; k < stride && i < n; ++k) d[i++] = rec[k];
     }
 #undef RND
