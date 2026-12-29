@@ -1002,11 +1002,11 @@ static void family_refusals(void)
         CHECK(P->encode(E, s0 + 10, out, 100, err, sizeof err) == VG_OK && memcmp(out, a.p + s0 + 10, 100) == 0);
         P->encoder_close(E);
     }
-    /* a unit of a kind this build does not know */
+    /* a unit of a kind this build does not know (kinds 1 to 8 are known since ZIP 8 and 9: 200 is none) */
     memcpy(y, r.p, r.n);
-    y[u] = 7;
+    y[u] = 200;
     E = P->encoder_open(&cr, &rr, err, sizeof err);
-    CHECK(!E && strstr(err, "kind 7"));
+    CHECK(!E && strstr(err, "kind 200"));
     if (E) P->encoder_close(E);
     rinfo_free(&ri);
     free(y); free(out); free(a.p); free(c.p); free(r.p); free(d); free(s);
