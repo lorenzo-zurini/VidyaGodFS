@@ -7,6 +7,7 @@
 #include "lzo1x1.h"   // (arc-lzoexact: the DUNIA 3 and JADEBIN 2 case builds its streams with it)
 #include "qlz14.h"    // (arc-lzmazoo: the VFS4A 4 case builds its QuickLZ 1.4 streams with it)
 #include "lzlibenc.h" // (arc-lzmazoo: the LZIP 2 case builds its member with it)
+#include "dcp2.h"     // (arc-pkzip: the ZIPLOC 2 case builds its CP2 streams with it)
 #include "test_guard.h"
 #include <random>
 #include <sys/wait.h>
@@ -20919,5 +20920,59 @@ TEST(arc_oldzip_zip10_wise4_window_through_the_host) {
             char E[256] = "";
             CHECK(W3 && W3->decode(&Rd, &CW, &RW, E, sizeof E) == VG_ERR);
         }
+    }
+}
+
+// (arc-pkzip, 12-29) ZIPLOC 2 through the host: a "CP2" volume of three files, two deflated by CP2's deflate (dcp2.h) and
+// one by zlib, listed, decoded and rebuilt through the coded source; record_kept 0; ZIPLOC 1 does not close the record.
+TEST(arc_pkzip_ziploc2_cp2_through_the_host) {
+    std::mt19937 R(2029);
+    std::string T;
+    static const char *const W[] = { "DWANGO ", "client ", "modem ", "\r\n", "Heretic ", "Hexen ", "server ", "dial ", "0x", "1996 " };
+    while (T.size() < 60000) T += W[R() % 10];
+    std::vector<uint8_t> Bin(30000);
+    for (size_t I = 0; I < Bin.size(); ++I) Bin[I] = uint8_t(I % 7 == 0 ? R() : (I / 64) & 255);
+    auto L16 = [](std::vector<uint8_t> &V, unsigned Y) { V.push_back(uint8_t(Y)); V.push_back(uint8_t(Y >> 8)); };
+    auto L32 = [](std::vector<uint8_t> &V, uint32_t Y) { for (int I = 0; I < 4; ++I) V.push_back(uint8_t(Y >> (8 * I))); };
+    auto Cp2 = [](const uint8_t *D, size_t N) {
+        dcp2_params P; dcp2_default(&P);
+        unsigned char *O = nullptr; size_t On = 0;
+        std::vector<uint8_t> V;
+        if (dcp2_encode(D, N, &P, &O, &On) == 0) V.assign(O, O + On);
+        free(O);
+        return V;
+    };
+    auto Zl = [](const uint8_t *D, size_t N) {
+        z_stream Z{}; deflateInit2(&Z, 9, Z_DEFLATED, -15, 8, Z_DEFAULT_STRATEGY);
+        std::vector<uint8_t> V(deflateBound(&Z, uLong(N)));
+        Z.next_in = (Bytef *)D; Z.avail_in = uInt(N); Z.next_out = V.data(); Z.avail_out = uInt(V.size());
+        deflate(&Z, Z_FINISH); V.resize(Z.total_out); deflateEnd(&Z);
+        return V;
+    };
+    struct Ent { std::string Name; const uint8_t *D; size_t N; std::vector<uint8_t> S; };
+    std::vector<Ent> Es = { { "DWANGO.DOC", (const uint8_t *)T.data(), T.size(), {} }, { "DWANGO.EXE", Bin.data(), Bin.size(), {} },
+                            { "README.TXT", (const uint8_t *)T.data() + 777, 9000, {} } };
+    Es[0].S = Cp2(Es[0].D, Es[0].N); Es[1].S = Cp2(Es[1].D, Es[1].N); Es[2].S = Zl(Es[2].D, Es[2].N);
+    std::vector<uint8_t> Z = { 'C', 'P', '2', 0xca, 0x9f, 0x06, 0x00, 0x01 };
+    for (const Ent &E : Es) {
+        L32(Z, 0x04034b50); L16(Z, 20); L16(Z, 2); L16(Z, 8); L16(Z, 0x7678); L16(Z, 0x204e); L32(Z, uint32_t(crc32(0, E.D, uInt(E.N))));
+        L32(Z, uint32_t(E.S.size())); L32(Z, uint32_t(E.N)); L16(Z, unsigned(E.Name.size())); L16(Z, 0);
+        Z.insert(Z.end(), E.Name.begin(), E.Name.end()); Z.insert(Z.end(), E.S.begin(), E.S.end());
+    }
+    NxCoded Y = NxRound("ZIPLOC", 2, Z);
+    CHECK(Y.Ok && Y.R.size() < 400);
+    for (const Ent &E : Es) {
+        const plugins::Member *Mb = NxFind(Y.Ms, E.Name.c_str());
+        CHECK(Mb && Mb->where == VG_IN_CONTENT && Mb->size == E.N && std::memcmp(Y.C.data() + Mb->extents[0].at, E.D, E.N) == 0);
+    }
+    const vg_plugin *Z2 = plugins::Find("ZIPLOC", 2), *Z1 = plugins::Find("ZIPLOC", 1);
+    CHECK(Z2 && Z2->record_kept && Z1);
+    if (Z2 && Z2->record_kept) { vg_reader Rr = PcReader(Y.R); CHECK(Z2->record_kept(&Rr) == 0); }
+    if (Z1) {
+        vg_reader Cr = PcReader(Y.C), Rr = PcReader(Y.R);
+        char E[256] = "";
+        void *H = Z1->encoder_open(&Cr, &Rr, E, sizeof E);
+        CHECK(H == nullptr);
+        if (H) Z1->encoder_close(H);
     }
 }
