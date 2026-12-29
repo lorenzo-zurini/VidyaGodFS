@@ -276,8 +276,27 @@ int main(int argc, char **argv)
         g_wise_deflate = 1;
         file(&w3, u1, 60000, 0);
         file(&w3, u2, 3000, 0);
+        /* (a file ending in three zeros after a run of zeros, made from a zero window as version 3's Wise deflate makes
+         * it: carried from the files before, its last match would be another) */
+        unsigned char *u3 = malloc(1500);
+        memcpy(u3, u1 + 7, 1500);
+        memset(u3 + 700, 0, 24);
+        memset(u3 + 1497, 0, 3);
+        {
+            uint8_t *wc = calloc(1, DIZIP_WINDOW);
+            ptest_buf q0 = { 0 }, q1 = { 0 }, tmp = { 0 };
+            raw_wise_w(&tmp, u1, 60000, wc);
+            free(tmp.p); tmp.p = NULL; tmp.n = 0;
+            raw_wise_w(&tmp, u2, 3000, wc);
+            raw_wise_w(&q1, u3, 1500, wc);
+            raw_wise(&q0, u3, 1500);
+            CHECK(q0.n != q1.n || memcmp(q0.p, q1.p, q0.n) != 0);
+            free(q0.p); free(q1.p); free(tmp.p); free(wc);
+        }
+        file(&w3, u3, 1500, 0);
         g_wise_deflate = 0;
         file(&w3, u1, 20000, 0);
+        free(u3);
         if (P4 && ps_round_trip(P4, "wise 4, version 3's installer", w3.p, w3.n, &c, &r, 30)) {
             ptest_mem rm;
             vg_reader rr = ptest_reader(&rm, r.p, r.n);
