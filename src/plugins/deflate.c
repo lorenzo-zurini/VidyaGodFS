@@ -1587,8 +1587,8 @@ int vgu_decode_exact_with(const vgu_decode_args *a, unsigned encoders, vgu_decod
         int g = go_candidates(a, used, produced, res, err, errlen);
         if (g) return g > 0 ? VG_OK : VG_ERR;
     }
-    /* (arc-zipmakers, ZIP 11) miniz's tdefl, level 9 first */
-    if (encoders & VGU_X_MZ) {
+    /* (arc-zipmakers, ZIP 11) miniz's tdefl, level 9 first (VGU_X_MZ_LAST: after every other encoder instead) */
+    if ((encoders & VGU_X_MZ) && !(encoders & VGU_X_MZ_LAST)) {
         int m = mz_candidates(a, used, produced, res, err, errlen);
         if (m) return m > 0 ? VG_OK : VG_ERR;
     }
@@ -1615,6 +1615,10 @@ int vgu_decode_exact_with(const vgu_decode_args *a, unsigned encoders, vgu_decod
         int x = iz_candidates(a, 4, 0, (size_t)-1, used, produced, res, err, errlen);
         if (!x) x = iz_candidates(a, 5, 0, (size_t)-1, used, produced, res, err, errlen);
         if (x) return x > 0 ? VG_OK : VG_ERR;
+    }
+    if ((encoders & VGU_X_MZ) && (encoders & VGU_X_MZ_LAST)) {
+        int m = mz_candidates(a, used, produced, res, err, errlen);
+        if (m) return m > 0 ? VG_OK : VG_ERR;
     }
     if (only7z) seterr(err, errlen, "deflate: no setting of the zlib family makes this stream again, nor 7-Zip's Deflate at -mx5, -mx7, -mx9 or -mx1 (today's or 9.20's)");
     else {

@@ -255,6 +255,9 @@ int vgu_decode_exact_7z(const vgu_decode_args *a, vgu_decode_result *res, char *
 #define VGU_X_MZ 256u   /* (arc-zipmakers, ZIP 11) miniz's tdefl (dmz.h), for a stream without history: levels 9, 6, 10, 8, 7, 5,
                            4, 3, 2, 1 (both ways: without and with DMZ_FAST) and 0, the default strategy, each until its first
                            byte that is not the stream's: a kind 9 unit; tried after Go's and before Info-ZIP's */
+#define VGU_X_MZ_LAST 512u /* with VGU_X_MZ: miniz's tried after every other encoder instead (a container whose stream before
+                           was another encoder's: a refusal pays for miniz's twelve tries, a stream of the other encoder does
+                           not; the unit is the same whichever comes first, unless two encoders make the stream) */
 int vgu_decode_exact_with(const vgu_decode_args *a, unsigned encoders, vgu_decode_result *res, char *err, size_t errlen);
 
 /* Where a unit is, for an encoder. */

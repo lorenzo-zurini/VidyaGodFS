@@ -2560,8 +2560,9 @@ static void case_v10(uint32_t vt)
 /* ZIP 11 (arc-zipmakers): miniz's tdefl (dmz.h), as Torch writes Ship of Harkinian's .o2r archives (mz_zip_writer_add_mem
  * at level 9) and as ZDoom's zipdir writes its "maximum" members. The archive below holds miniz streams at level 9, at the
  * default level 6, at level 1 by tdefl_compress_normal (miniz 3.x's x86 default) and by tdefl_compress_fast (miniz 1.x's,
- * DMZ_FAST), a stored member and a zlib member; ZIP 11 makes it again bit for bit with miniz units (kind 9) and a
- * family unit; ZIP 10 refuses it; ZIP 10 does not open a ZIP 11 record nor ZIP 11 a ZIP 10 one; a ZIP 11 record
+ * DMZ_FAST), a stored member and a zlib member, after an Info-ZIP member (so the first miniz stream is found with
+ * miniz's tried last, VGU_X_MZ_LAST, and the next ones early); ZIP 11 makes it again bit for bit with miniz units (kind
+ * 9), an Info-ZIP unit and a family unit; ZIP 10 refuses it; ZIP 10 does not open a ZIP 11 record nor ZIP 11 a ZIP 10 one; a ZIP 11 record
  * relabelled ZIP 10 is refused for its kind 9 units; a unit's flags changed to another level's makes other bytes or is
  * refused. dmz's own streams are pinned to miniz's by test_dmz's known answers. */
 static ptest_buf deflated_mz(const unsigned char *d, size_t n, uint32_t flags)
@@ -2596,29 +2597,38 @@ static void case_v11(void)
     ptest_buf a = deflated_mz(t, 120000, F9), b = deflated_mz(t + 120000, 40000, F6), c = deflated_mz(t + 160000, 30000, F1),
               d = deflated_mz(t + 190000, 30000, F1 | DMZ_FAST), z = deflated(t + 220000, 20000);
     ptest_buf c2 = deflated_mz(t + 160000, 30000, F1 | DMZ_FAST), d2 = deflated_mz(t + 190000, 30000, F1);
+    ptest_buf iz = { 0 };
+    {   /* (Paradox's Info-ZIP setting, level 5 MEDIUM_MEM DEFL_UNDETERM: no miniz level makes it) */
+        dizip_params pdx = { 5, 14, 14, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+        mpull m = { t + 260000, 30000, 0 };
+        dizip *e = dizip_new(&pdx, 30000, NULL, mpull_fn, &m);
+        for (;;) { const uint8_t *q; size_t k; if (!e || dizip_more(e, &q, &k) <= 0) break; ptest_buf_write(&iz, q, k); }
+        dizip_free(e);
+    }
     /* (the fast path and tdefl_compress_normal make other streams at level 1: each member needs its own) */
     CHECK(c2.n != c.n || memcmp(c2.p, c.p, c.n) != 0);
     CHECK(d2.n != d.n || memcmp(d2.p, d.p, d.n) != 0);
-    zspec e[6] = { { "actors/amp/amp_body", 0, 8, 0, 0, 0, a.p, a.n, 120000, -1, 0, 0 },
+    zspec e[7] = { { "aaa/infozip", 0, 8, 0, 0, 0, iz.p, iz.n, 30000, -1, 0, 0 },
+                   { "actors/amp/amp_body", 0, 8, 0, 0, 0, a.p, a.n, 120000, -1, 0, 0 },
                    { "actors/amp/amp_body_dl", 0, 8, 0, 0, 0, b.p, b.n, 40000, -1, 0, 0 },
                    { "level1/normal", 0, 8, 0, 0, 0, c.p, c.n, 30000, -1, 0, 0 },
                    { "level1/fast", 0, 8, 0, 0, 0, d.p, d.n, 30000, -1, 0, 0 },
                    { "portVersion", 0, 0, 0, 0, 0, t + 250000, 6, 6, -1, 0, 0 },
                    { "zlib/member", 0, 8, 0, 0, 0, z.p, z.n, 20000, -1, 0, 0 } };
-    uint32_t crcs[6] = { crc_of(t, 120000), crc_of(t + 120000, 40000), crc_of(t + 160000, 30000), crc_of(t + 190000, 30000),
+    uint32_t crcs[7] = { crc_of(t + 260000, 30000), crc_of(t, 120000), crc_of(t + 120000, 40000), crc_of(t + 160000, 30000), crc_of(t + 190000, 30000),
                          crc_of(t + 250000, 6), crc_of(t + 220000, 20000) };
     mk_crc = crcs;
-    ptest_buf zz = mkzip(e, 6, 0, 0), co, re;
+    ptest_buf zz = mkzip(e, 7, 0, 0), co, re;
     mk_crc = NULL;
     P = Z11; V = 11;
     if (round_trip("zip11 miniz members", zz.p, zz.n, &co, &re, 120)) {
         rinfo ri;
         int rok = read_rinfo(&re, &ri);
-        CHECK(rok && ri.ns == 5 && ri.mz == 4 && ri.family == 1);
+        CHECK(rok && ri.ns == 6 && ri.mz == 4 && ri.family == 1 && ri.iz == 1 && ri.s[0].kind == 7);
         /* each miniz unit names its own flags: 768 (level 9), 128 (6), level 1 normal and fast */
         static const uint32_t want[4] = { 768, 128, 1 | DMZ_GREEDY, 1 | DMZ_GREEDY | DMZ_FAST };
         for (int k = 0; rok && k < 4; k++) {
-            const unsigned char *u = re.p + ri.s[k].rec_at;
+            const unsigned char *u = re.p + ri.s[k + 1].rec_at;
             size_t i = 2;
             uint64_t fl = 0;
             for (int s = 0; s < 35; s += 7) { fl |= (uint64_t)(u[i] & 127) << s; if (!(u[i++] & 128)) break; }
@@ -2646,11 +2656,11 @@ static void case_v11(void)
         CHECK(en == NULL && strstr(err, "unit of kind 9"));
         if (en) Z10->encoder_close(en);
         free(bad.p);
-        /* the first unit's flags (768, two varint bytes 0x80 0x06) changed to level 8's (512: 0x80 0x04): other bytes */
+        /* the first miniz unit's flags (768, two varint bytes 0x80 0x06) changed to level 8's (512: 0x80 0x04): other bytes */
         if (rok) {
             ptest_buf b2 = { 0 };
             ptest_buf_write(&b2, re.p, re.n);
-            unsigned char *u = b2.p + ri.s[0].rec_at;
+            unsigned char *u = b2.p + ri.s[1].rec_at;
             CHECK(u[2] == 0x80 && u[3] == 0x06);
             u[3] = 0x04;
             cr = ptest_reader(&cm, co.p, co.n); rr = ptest_reader(&rm, b2.p, b2.n);
@@ -2696,7 +2706,7 @@ static void case_v11(void)
         }
         free(z10.p);
     }
-    free(zz.p); free(a.p); free(b.p); free(c.p); free(d.p); free(z.p); free(c2.p); free(d2.p); free(t);
+    free(zz.p); free(a.p); free(b.p); free(c.p); free(d.p); free(z.p); free(c2.p); free(d2.p); free(iz.p); free(t);
     P = keep; V = keepv;
 }
 

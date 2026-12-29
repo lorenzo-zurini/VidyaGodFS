@@ -1775,6 +1775,7 @@ static int zip_decode_v(const vg_reader *c, vg_writer *content_out, vg_writer *r
     for (size_t k = 0; k < NKNOWN; ++k) keyat[k] = -1;
     if (!buf || !S || !zs || (ver >= 10 && (!izimg || !izimg2))) { seterr(err, errlen, "zip: out of memory"); goto done; }
     uint64_t pos = 0, rec_at = 0;
+    int mz_late = 0;   /* (version 11) a stream before was made by an exact encoder other than miniz's and the family */
     for (uint64_t i = 0; i < z.ns; ++i) {
         const zstream *s = &z.s[i];
         if (copy_range(c, pos, s->data_at - pos, content, buf, bufn) != VG_OK) { seterr(err, errlen, "zip: the content cannot be written"); goto done; }
@@ -1806,7 +1807,8 @@ static int zip_decode_v(const vg_reader *c, vg_writer *content_out, vg_writer *r
         char why[512];
         int dr_ok = 1;
         /* (version 5: the zlib family or nothing) */
-        int dres = ver >= 11 ? vgu_decode_exact_with(&a, VGU_X_7Z | VGU_X_GO | VGU_X_IZIP | VGU_X_WZ | VGU_X_MZ, &res, why, sizeof why)
+        /* (version 11) miniz's tried early while the streams before were miniz's or the family's, else last */
+        int dres = ver >= 11 ? vgu_decode_exact_with(&a, VGU_X_7Z | VGU_X_GO | VGU_X_IZIP | VGU_X_WZ | VGU_X_MZ | (mz_late ? VGU_X_MZ_LAST : 0), &res, why, sizeof why)
                  : ver >= 10 ? vgu_decode_exact_with(&a, VGU_X_7Z | VGU_X_GO | VGU_X_IZIP | VGU_X_WZ, &res, why, sizeof why)
                  : ver >= 8 ? vgu_decode_exact_with(&a, VGU_X_7Z | VGU_X_GO | VGU_X_IZIP, &res, why, sizeof why)
                  : ver >= 6 ? vgu_decode_exact_7z(&a, &res, why, sizeof why)
@@ -1833,6 +1835,8 @@ static int zip_decode_v(const vg_reader *c, vg_writer *content_out, vg_writer *r
         if (dres != VG_OK) {
             seterr(err, errlen, "zip: the stream at byte %llu: %s", (unsigned long long)s->data_at, why); goto done;
         }
+        if (res.kind == VGU_MINIZ) mz_late = 0;
+        else if (res.kind != VGU_FAMILY) mz_late = 1;
         if (res.produced != s->usize) {
             seterr(err, errlen, "zip: the stream at byte %llu inflates to %llu bytes, its header says %llu",
                    (unsigned long long)s->data_at, (unsigned long long)res.produced, (unsigned long long)s->usize);
