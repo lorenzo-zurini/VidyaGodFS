@@ -21352,3 +21352,164 @@ TEST(arc_pkzip_ziploc2_cp2_through_the_host) {
         if (H) Z1->encoder_close(H);
     }
 }
+
+// (arc-misc4, 12-29) INNOSETUP 2 through the host: a data-less Inno Setup 5.1 program whose setup.0 block the LZMA SDK
+// 4.43's encoder made (lzmaenc's SDK443), setup.1 stored, setup.e32 by the SDK 9.20: listed, decoded and rebuilt, record_kept
+// 0; INNOSETUP 1 keeps that block (record_kept > 0) and does not open version 2's record.
+TEST(arc_misc4_innosetup2_sdk443_through_the_host) {
+    auto L32 = [](std::vector<uint8_t> &V, size_t At, uint32_t Y) { for (int I = 0; I < 4; ++I) V[At + size_t(I)] = uint8_t(Y >> (8 * I)); };
+    auto Block = [&](std::vector<uint8_t> &O, const std::vector<uint8_t> &P, int Comp) {
+        const size_t At = O.size(), Stored = P.size() + 4 * ((P.size() + 4095) / 4096);
+        O.resize(At + 9); L32(O, At + 4, uint32_t(Stored)); O[At + 8] = uint8_t(Comp); L32(O, At, uint32_t(crc32(0, O.data() + At + 4, 5)));
+        for (size_t Q = 0; Q < P.size(); Q += 4096) {
+            const size_t K = std::min<size_t>(4096, P.size() - Q), B = O.size();
+            O.resize(B + 4); L32(O, B, uint32_t(crc32(0, P.data() + Q, uInt(K)))); O.insert(O.end(), P.begin() + long(Q), P.begin() + long(Q + K));
+        }
+    };
+    // setup.0: pixel rows (3 drifting channels, a row of 96 pixels like the one above): the SDK 4.x's other settings differ
+    std::vector<uint8_t> H0(60000);
+    {
+        uint32_t X = 2463534242u; unsigned Ch[3] = { 40, 120, 200 };
+        auto Rn = [&]() { X ^= X << 13; X ^= X >> 17; X ^= X << 5; return X; };
+        for (size_t I = 0; I < H0.size();) {
+            if (I >= 288 && Rn() % 4 == 0) { size_t K = 3 + Rn() % 30; while (K-- && I < H0.size()) { H0[I] = uint8_t(H0[I - 288] + (Rn() % 3) - 1); I++; } continue; }
+            for (int C = 0; C < 3 && I < H0.size(); C++) { Ch[C] = (Ch[C] + (Rn() % 5) - 2) & 255; H0[I++] = uint8_t(Ch[C] & ~1u); }
+        }
+    }
+    std::vector<uint8_t> H1(3000, 0x41), E32(5000);
+    for (size_t I = 0; I < E32.size(); ++I) E32[I] = uint8_t("\x55\x8b\xec\x83\xc4\x50\x53\x56\x57\x90"[I % 10] + (I / 700));
+    auto Lz = [](const std::vector<uint8_t> &D, bool Sdk443) {
+        std::vector<uint8_t> P(5 + D.size() * 2 + 4096); size_t N = P.size() - 5; uint8_t Pr[5];
+        int R = Sdk443 ? lzma_sdk443_encode(D.data(), D.size(), 32u << 20, 3, 0, 2, 64, 1, Pr, P.data() + 5, &N)
+                       : lzma_sdk920_encode(D.data(), D.size(), 2u << 20, 3, 0, 2, 32, 1, 1, 4, 1, Pr, P.data() + 5, &N);
+        CHECK(R == 0); std::memcpy(P.data(), Pr, 5); P.resize(5 + N);
+        return P;
+    };
+    // the loader: a PE whose RCDATA #11111 is the loader table (file offset 0x258), 0x400 bytes; then the setup header
+    std::vector<uint8_t> F(0x400, 0);
+    F[0] = 'M'; F[1] = 'Z'; L32(F, 0x3c, 0x40); std::memcpy(&F[0x40], "PE\0\0", 4); F[0x44] = 0x4c; F[0x45] = 0x01; F[0x46] = 1; F[0x54] = 224;
+    F[0x58] = 0x0b; F[0x59] = 0x01; L32(F, 0x58 + 92, 16); L32(F, 0x58 + 96 + 16, 0x1000); L32(F, 0x58 + 96 + 20, 0x84);
+    std::memcpy(&F[0x58 + 224], ".rsrc", 5); L32(F, 0x58 + 224 + 8, 0x100); L32(F, 0x58 + 224 + 12, 0x1000); L32(F, 0x58 + 224 + 16, 0x200); L32(F, 0x58 + 224 + 20, 0x200);
+    F[0x200 + 14] = 1; L32(F, 0x200 + 16, 10); L32(F, 0x200 + 20, 0x80000018u);
+    F[0x218 + 14] = 1; L32(F, 0x218 + 16, 11111); L32(F, 0x218 + 20, 0x80000030u);
+    F[0x230 + 14] = 1; L32(F, 0x230 + 16, 0); L32(F, 0x230 + 20, 0x48);
+    L32(F, 0x248, 0x1058); L32(F, 0x24c, 44);
+    const char Id[] = "Inno Setup Setup Data (5.1.10)";
+    F.insert(F.end(), Id, Id + sizeof Id - 1); F.resize(0x400 + 64, 0);
+    Block(F, Lz(H0, true), 1);
+    Block(F, H1, 0);
+    const size_t ExeAt = F.size();
+    Block(F, Lz(E32, false), 1);   // (no E8/E9 in it: the transform changes nothing)
+    const size_t Total = F.size();
+    std::vector<uint8_t> Tab(44, 0);
+    std::memcpy(Tab.data(), "rDlPtS\xcd\xe6\xd7\x7b\x0b\x2a", 12);
+    L32(Tab, 12, 1); L32(Tab, 16, uint32_t(Total)); L32(Tab, 20, uint32_t(ExeAt)); L32(Tab, 24, uint32_t(E32.size()));
+    L32(Tab, 28, uint32_t(crc32(0, E32.data(), uInt(E32.size())))); L32(Tab, 32, 0x400); L32(Tab, 36, 0x400); L32(Tab, 40, uint32_t(crc32(0, Tab.data(), 40)));
+    std::memcpy(&F[0x258], Tab.data(), 44);
+    NxCoded Y = NxRound("INNOSETUP", 2, F);
+    CHECK(Y.Ok && Y.R.size() >= 40 && Y.R.size() < 200 && std::memcmp(Y.R.data() + Y.R.size() - 40, "VGINSTP2", 8) == 0);
+    const plugins::Member *M0 = NxFind(Y.Ms, "setup.0");
+    CHECK(M0 && M0->where == VG_IN_CONTENT && M0->size == H0.size() && std::memcmp(Y.C.data() + M0->extents[0].at, H0.data(), H0.size()) == 0);
+    const vg_plugin *I2 = plugins::Find("INNOSETUP", 2), *I1 = plugins::Find("INNOSETUP", 1);
+    CHECK(I2 && I2->record_kept && I1 && I1->record_kept);
+    if (I2 && I1) {
+        vg_reader Rr = PcReader(Y.R), Cr = PcReader(Y.C);
+        CHECK(I2->record_kept(&Rr) == 0 && I1->record_kept(&Rr) == UINT64_MAX);
+        char E[256] = "";
+        void *H = I1->encoder_open(&Cr, &Rr, E, sizeof E);
+        CHECK(H == nullptr);
+        if (H) I1->encoder_close(H);
+        NxCoded Y1 = NxRound("INNOSETUP", 1, F);
+        vg_reader R1 = PcReader(Y1.R);
+        CHECK(Y1.Ok && I1->record_kept(&R1) > 30000);   // (version 1: setup.0's block kept)
+    }
+}
+
+// (arc-misc4, 12-29) HPI 2 through the host: a Kingdoms archive whose first file is a chunk Info-ZIP's deflate made at the
+// Iron Plague packer's setting (level 6, hash bits 15, lit bits 14) and whose second is zlib's: listed, decoded and rebuilt,
+// record_kept 0; HPI 1 keeps the first as a model (record_kept > 0) and does not open version 2's record.
+TEST(arc_misc4_hpi2_iron_plague_through_the_host) {
+    auto U32 = [](std::vector<uint8_t> &V, uint32_t Y) { for (int I = 0; I < 4; ++I) V.push_back(uint8_t(Y >> (8 * I))); };
+    auto P32 = [](std::vector<uint8_t> &V, size_t At, uint32_t Y) { for (int I = 0; I < 4; ++I) V[At + size_t(I)] = uint8_t(Y >> (8 * I)); };
+    std::vector<uint8_t> D(300000);
+    {
+        static const char *const W[] = { "[UNITINFO]\r\n", "\tUnitName=ARMFARK;\r\n", "\tSide=ARM;\r\n", "corpse=armfark_dead;\r\n", "0", "1;\r\n", "\t}\r\n", "ARM" };
+        uint32_t X = 12346u;
+        auto Rn = [&]() { X ^= X << 13; X ^= X >> 17; X ^= X << 5; return X; };
+        for (size_t I = 0; I < D.size();) {
+            const int Sec = int((I / 9000) % 3);
+            if (Sec == 0) { const char *Wd = W[Rn() % 8]; while (*Wd && I < D.size()) D[I++] = uint8_t(*Wd++); }
+            else if (Sec == 1) { D[I] = uint8_t(I > 300 && Rn() % 3 ? D[I - 300] + (Rn() % 3) - 1 : Rn()); I++; }
+            else D[I++] = uint8_t(Rn() % 6);
+        }
+    }
+    struct Pl { const std::vector<uint8_t> *D; size_t At; static int Fn(void *C, uint8_t *B, size_t N) { Pl *P = (Pl *)C; if (N > P->D->size() - P->At) return -1; std::memcpy(B, P->D->data() + P->At, N); P->At += N; return 0; } };
+    std::vector<uint8_t> Iz = { 0x78, 0x9C };
+    {
+        dizip_params Q{}; Q.level = 6; Q.hash_bits = 15; Q.lit_bits = 14;
+        Pl P{ &D, 0 };
+        dizip *E = dizip_new(&Q, D.size(), nullptr, Pl::Fn, &P);
+        const uint8_t *O; size_t K;
+        while (E && dizip_more(E, &O, &K) == 1) Iz.insert(Iz.end(), O, O + K);
+        dizip_free(E);
+        const uLong Ad = adler32(adler32(0, Z_NULL, 0), D.data(), uInt(D.size()));
+        for (int I = 3; I >= 0; --I) Iz.push_back(uint8_t(Ad >> (8 * I)));
+    }
+    std::vector<uint8_t> Zl(compressBound(40000));
+    { uLongf L = Zl.size(); compress2(Zl.data(), &L, D.data() + 1000, 40000, 9); Zl.resize(L); }
+    auto Sqsh = [&](std::vector<uint8_t> &A, const std::vector<uint8_t> &S, uint32_t Us) {
+        uint32_t Sum = 0; for (uint8_t B : S) Sum += B;
+        A.insert(A.end(), { 'S', 'Q', 'S', 'H', 2, 2, 0 }); U32(A, uint32_t(S.size())); U32(A, Us); U32(A, Sum); A.insert(A.end(), S.begin(), S.end());
+    };
+    std::vector<uint8_t> A = { 'H', 'A', 'P', 'I' }, Dir, Nm = { 0 };
+    U32(A, 0x00020000); A.resize(32, 0);
+    const size_t F1 = A.size(); Sqsh(A, Iz, uint32_t(D.size()));
+    const size_t F2 = A.size(); Sqsh(A, Zl, 40000);
+    const size_t Na = A.size();
+    for (const char *S : { "a.tnt", "b.gaf" }) { Nm.insert(Nm.end(), S, S + std::strlen(S)); Nm.push_back(0); }
+    A.insert(A.end(), Nm.begin(), Nm.end());
+    U32(Dir, 0); U32(Dir, 0); U32(Dir, 0); U32(Dir, 20); U32(Dir, 2);   // the root: no folders, 2 files at 20
+    U32(Dir, 1); U32(Dir, uint32_t(F1)); U32(Dir, uint32_t(D.size())); U32(Dir, uint32_t(F2 - F1)); U32(Dir, 0); U32(Dir, 0);
+    U32(Dir, 7); U32(Dir, uint32_t(F2)); U32(Dir, 40000); U32(Dir, uint32_t(Na - F2)); U32(Dir, 0); U32(Dir, 0);
+    const size_t Da = A.size();
+    A.insert(A.end(), Dir.begin(), Dir.end());   // (as it is: a small block, as a map's names are)
+    P32(A, 8, uint32_t(Da)); P32(A, 12, uint32_t(Dir.size())); P32(A, 16, uint32_t(Na)); P32(A, 20, uint32_t(Nm.size())); P32(A, 24, 32);
+    NxCoded Y = NxRound("HPI", 2, A);
+    const plugins::Member *M = NxFind(Y.Ms, "a.tnt");
+    CHECK(Y.Ok && M && M->size == D.size() && std::memcmp(Y.C.data() + M->extents[0].at, D.data(), D.size()) == 0);
+    const vg_plugin *H2 = plugins::Find("HPI", 2), *H1 = plugins::Find("HPI", 1);
+    CHECK(H2 && H2->record_kept && H1 && H1->record_kept);
+    if (H2 && H1) {
+        vg_reader Rr = PcReader(Y.R), Cr = PcReader(Y.C);
+        CHECK(H2->record_kept(&Rr) == 0 && H1->record_kept(&Rr) == UINT64_MAX);
+        char E[256] = "";
+        void *H = H1->encoder_open(&Cr, &Rr, E, sizeof E);
+        CHECK(H == nullptr);
+        if (H) H1->encoder_close(H);
+        NxCoded Y1 = NxRound("HPI", 1, A);
+        vg_reader R1 = PcReader(Y1.R);
+        CHECK(Y1.Ok && H1->record_kept(&R1) > 0);
+    }
+}
+
+// (arc-misc4, 12-29) EAABK 4 through the host: a bare version 5 bank with version 1's head whose PT headers carry the
+// platform byte 05, as SSX Tricky's realitylpz.bnk: listed by version 4 ("00000000/<slot>.snd"), refused by version 3.
+TEST(arc_misc4_eaabk4_platform_bank_through_the_host) {
+    auto U16 = [](std::vector<uint8_t> &V, unsigned Y) { V.push_back(uint8_t(Y)); V.push_back(uint8_t(Y >> 8)); };
+    auto U32 = [](std::vector<uint8_t> &V, uint32_t Y) { for (int I = 0; I < 4; ++I) V.push_back(uint8_t(Y >> (8 * I))); };
+    std::vector<uint8_t> A = { 'B', 'N', 'K', 'l' };
+    U16(A, 5); U16(A, 2); U32(A, 400); U32(A, 0); U32(A, 0);
+    U32(A, 8); U32(A, 4 + 18);   // slot 0's header 8 bytes after its place (at 28), slot 1's at 28 + 18 = 46 (4 + 18 after 24)
+    A.resize(28, 0);
+    A.insert(A.end(), { 'P', 'T', 5, 0, 0x85, 2, 0x10, 0x00, 0xFD, 0x88, 4, 0, 0, 0, 100, 0xFF, 0, 0 });
+    A.insert(A.end(), { 'P', 'T', 5, 0, 0x85, 2, 0x10, 0x00, 0xFD, 0x88, 4, 0, 0, 1, 44, 0xFF, 0, 0 });
+    A.resize(400, 0x5A);
+    std::vector<plugins::Member> Ms;
+    CHECK(Src2List("EAABK", 4, A, Ms) && Ms.size() == 3);
+    const plugins::Member *M0 = NxFind(Ms, "00000000/0.snd"), *M1 = NxFind(Ms, "00000000/1.snd");
+    CHECK(M0 && M0->where == VG_IN_CONTAINER && M0->extents[0].at == 100 && M0->size == 200);
+    CHECK(M1 && M1->extents[0].at == 300 && M1->size == 100);
+    const vg_plugin *E3 = plugins::Find("EAABK", 3);
+    CHECK(E3 != nullptr);
+    if (E3) { vg_reader Rd = PcReader(A); CHECK(E3->recognise(&Rd) == 0); }
+}
