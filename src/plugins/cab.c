@@ -152,6 +152,11 @@
 #define CAB_TEE (32u << 20)              /* content + record decode keeps for its whole-cabinet check */
 #define CAB_MAX_INDEX (1u << 28)         /* a record's index, and an LZX folder's trees section */
 #define CAB_SECOND_PARTITION 0x10000u    /* what MAKECAB 1.00 passes its LZX compressor */
+#define CAB_WORK 64u                     /* the LZX family's work bound in versions 1-11: match finder steps a byte (plus a
+                                            million a folder) */
+#define CAB_WORK12 8192u                 /* (version 12) the same bound: Windows update cabinets holding a cabinet (WSUSSCAN.cab)
+                                            take ~90 steps a byte over a folder; text of zero-padded numbers, one a line
+                                            (sorted tables), 1,300 to 4,000 */
 #define CAB_MAX_CFDATA (8u + 255u + 65535u)
 #define CAB_MAX_CFDATA2 (8u + 255u + 2u * 65535u)   /* (version 8) a frame split over two cabinets: both payloads */
 #define CAB_MAX_SET 4096u                /* (version 8) cabinets joined in one container */
@@ -1521,7 +1526,7 @@ static void chain_free(chain *ch) { LzxMakecabFree(ch->m); memset(ch, 0, sizeof 
 
 /* the next folder of the chain: MAKECAB's compressor reset (the same window), or made anew for another window (its
  * statistics carried), with its work bounded; `variant` (LZXMK_VARIANT_*) is a new compressor's, one chain's only */
-static int chain_start(chain *ch, uint32_t wbits, uint32_t second, uint64_t usize, int variant)
+static int chain_start(chain *ch, uint32_t wbits, uint32_t second, uint64_t usize, int variant, uint32_t work)
 {
     int r;
     if (!ch->m) { ch->m = LzxMakecabNew(wbits, second); r = ch->m ? LzxMakecabVariant(ch->m, variant) : LZXMK_ERROR; }
@@ -1529,7 +1534,7 @@ static int chain_start(chain *ch, uint32_t wbits, uint32_t second, uint64_t usiz
     else r = LzxMakecabNextFolderWindow(ch->m, wbits, second);
     ch->wbits = wbits; ch->second = second;
     if (r != LZXMK_OK) { ch->live = 0; return -1; }
-    LzxMakecabLimit(ch->m, LzxMakecabSteps(ch->m) + 64 * usize + (1u << 20));
+    LzxMakecabLimit(ch->m, LzxMakecabSteps(ch->m) + (uint64_t)work * usize + (1u << 20));
     ch->live = 1;
     return 0;
 }
@@ -1791,6 +1796,7 @@ typedef struct enc {
     uint8_t **fr; uint32_t *frn; uint64_t kept, lo;
     vgu_cursor *uc;                                /* MSZIP blocks: their units */
     uint8_t *pbuf; uint64_t pb_g; int pb_p;        /* (version 8) one CFDATA of a split frame, built: its frame and which */
+    uint32_t work;                                 /* the LZX family's work bound: steps a byte (CAB_WORK; version 12 CAB_WORK12) */
 } enc;
 
 static void enc_close(void *p)
@@ -1853,7 +1859,7 @@ static int enc_frame(enc *E, uint32_t f, uint64_t g, char *err, size_t errlen)
             if (nf >= (int64_t)E->X.nfolders || nf > (int64_t)f) return fail(err, errlen, "the MAKECAB chain does not reach folder %u", f);
             const efold *G = &E->X.f[nf];
             if (G->method == M_LZX_FRESH) chain_free(&E->ch);   /* (version 8) a compressor started anew */
-            if (chain_start(&E->ch, G->wbits, G->second, G->usize, G->variant ? LZXMK_VARIANT_ITSS : LZXMK_VARIANT_MAKECAB))
+            if (chain_start(&E->ch, G->wbits, G->second, G->usize, G->variant ? LZXMK_VARIANT_ITSS : LZXMK_VARIANT_MAKECAB, E->work))
                 return fail(err, errlen, "the MAKECAB compressor does not start");
             E->ch_f = nf; E->ch_fed = 0; E->ch_made = 0; E->ch_flushed = 0;
             continue;
@@ -1963,11 +1969,11 @@ static void enc_part(enc *E, uint64_t g, int part)
     E->pb_g = g; E->pb_p = part;
 }
 
-static void *cab_encoder_open_x(const vg_reader *content, const vg_reader *record, int allow_set, char *err, size_t errlen)
+static void *cab_encoder_open_x(const vg_reader *content, const vg_reader *record, int allow_set, uint32_t work, char *err, size_t errlen)
 {
     enc *E = calloc(1, sizeof *E);
     if (!E) { fail(err, errlen, "out of memory"); return NULL; }
-    E->content = content; E->record = record; E->blk_g = UINT64_MAX; E->ch_f = -1; E->pb_g = UINT64_MAX;
+    E->content = content; E->record = record; E->blk_g = UINT64_MAX; E->ch_f = -1; E->pb_g = UINT64_MAX; E->work = work;
     if (eidx_read(&E->X, record, content->size, allow_set, err, errlen)) { enc_close(E); return NULL; }
     E->blk = malloc(CAB_MAX_CFDATA2); E->pbuf = malloc(CAB_MAX_CFDATA);
     E->uc = vgu_cursor_new();
@@ -2023,8 +2029,8 @@ static uint64_t cab_encoded_size_x(const vg_reader *content, const vg_reader *re
     eidx_free(&X);
     return s;
 }
-static void *cab_encoder_open(const vg_reader *content, const vg_reader *record, char *err, size_t errlen) { return cab_encoder_open_x(content, record, 0, err, errlen); }
-static void *cab_encoder_open8(const vg_reader *content, const vg_reader *record, char *err, size_t errlen) { return cab_encoder_open_x(content, record, 1, err, errlen); }
+static void *cab_encoder_open(const vg_reader *content, const vg_reader *record, char *err, size_t errlen) { return cab_encoder_open_x(content, record, 0, CAB_WORK, err, errlen); }
+static void *cab_encoder_open8(const vg_reader *content, const vg_reader *record, char *err, size_t errlen) { return cab_encoder_open_x(content, record, 1, CAB_WORK, err, errlen); }
 static uint64_t cab_encoded_size(const vg_reader *content, const vg_reader *record, char *err, size_t errlen) { return cab_encoded_size_x(content, record, 0, err, errlen); }
 static uint64_t cab_encoded_size8(const vg_reader *content, const vg_reader *record, char *err, size_t errlen) { return cab_encoded_size_x(content, record, 1, err, errlen); }
 
@@ -2052,6 +2058,7 @@ typedef struct dec {
     int v5;                            /* version 5: Quantum folders decoded (their payloads kept: method 4) */
     int v8;                            /* version 8: an LZX folder the carried compressor does not make tried with a new one */
     int nofb;                          /* version 9: no fallback (no tokens, kept payloads or MSZIP units but the family's) */
+    uint32_t work;                     /* the LZX family's work bound, steps a byte (CAB_WORK; version 12: CAB_WORK12) */
     uint64_t nfresh;                   /* (version 8) folders made by a compressor started anew (method 7) */
     int variant, made_again;           /* the chain's compressor; folders it made so far */
     buf hold;                          /* (version 3) an LZX folder's token segments until they are known to be smaller */
@@ -2414,7 +2421,7 @@ static int dec_folder(dec *D, uint32_t f)
     if (D->chain_ok) {
         dsink S = { D, f, 0, 0 };
         if (!D->ch.m) fresh_tried[D->variant] = 1;
-        if (chain_start(&D->ch, F->wbits, CAB_SECOND_PARTITION, F->usize, D->variant)) S.bad = 1;
+        if (chain_start(&D->ch, F->wbits, CAB_SECOND_PARTITION, F->usize, D->variant, D->work)) S.bad = 1;
         else if (dec_lzx_pass(D, f, 0, &S, 0, &written, 0, NULL)) return VG_ERR;
         if (S.bad && D->v4 && !D->made_again && D->variant == LZXMK_VARIANT_MAKECAB) {
             /* (version 4) the cabinet's first LZX folder: the ITSS compressor (cabinet.dll's: PhysX's installers) */
@@ -2422,7 +2429,7 @@ static int dec_folder(dec *D, uint32_t f)
             chain_free(&D->ch);
             uint64_t w2 = written;
             fresh_tried[LZXMK_VARIANT_ITSS] = 1;
-            if (chain_start(&D->ch, F->wbits, CAB_SECOND_PARTITION, F->usize, LZXMK_VARIANT_ITSS)) S2.bad = 1;
+            if (chain_start(&D->ch, F->wbits, CAB_SECOND_PARTITION, F->usize, LZXMK_VARIANT_ITSS, D->work)) S2.bad = 1;
             else if (dec_lzx_pass(D, f, written, &S2, 0, &w2, 0, NULL)) return VG_ERR;
             written = w2 > written ? w2 : written;
             if (!S2.bad) { D->variant = LZXMK_VARIANT_ITSS; S.bad = 0; }
@@ -2439,7 +2446,7 @@ static int dec_folder(dec *D, uint32_t f)
             dsink S = { D, f, 0, 0 };
             uint64_t w2 = written;
             chain_free(&D->ch);
-            if (chain_start(&D->ch, F->wbits, CAB_SECOND_PARTITION, F->usize, vs[q])) S.bad = 1;
+            if (chain_start(&D->ch, F->wbits, CAB_SECOND_PARTITION, F->usize, vs[q], D->work)) S.bad = 1;
             else if (dec_lzx_pass(D, f, written, &S, 0, &w2, 0, NULL)) return VG_ERR;
             written = w2 > written ? w2 : written;
             if (!S.bad) {
@@ -2602,7 +2609,7 @@ static int dec_check_whole(dec *D)
     vg_reader rc = { &mc, D->tc.n, memr_read }, rr = { &mr, D->tr.n, memr_read };
     char why[256];
     uint8_t *a = malloc(1 << 16), *b = malloc(1 << 16);
-    void *E = a && b ? cab_encoder_open_x(&rc, &rr, D->v8, why, sizeof why) : NULL;
+    void *E = a && b ? cab_encoder_open_x(&rc, &rr, D->v8, D->work, why, sizeof why) : NULL;
     int rc2 = VG_ERR;
     if (!a || !b) fail(D->err, D->errlen, "out of memory");
     else if (!E) fail(D->err, D->errlen, "the record does not open: %s", why);
@@ -2622,6 +2629,8 @@ out:
 }
 
 static int cab_decode_vx(const vg_reader *container, vg_writer *content, vg_writer *record, int v3, char *err, size_t errlen, int v4, int v5, int nofb);
+static int cab_decode_vxw(const vg_reader *container, vg_writer *content, vg_writer *record, int v3, char *err, size_t errlen, int v4, int v5, int nofb,
+                          uint32_t work);
 static int cab_decode_v(const vg_reader *container, vg_writer *content, vg_writer *record, int v3, char *err, size_t errlen, int v4, int v5)
 {
     return cab_decode_vx(container, content, record, v3, err, errlen, v4, v5, 0);
@@ -2629,12 +2638,18 @@ static int cab_decode_v(const vg_reader *container, vg_writer *content, vg_write
 
 static int cab_decode_vx(const vg_reader *container, vg_writer *content, vg_writer *record, int v3, char *err, size_t errlen, int v4, int v5, int nofb)
 {
+    return cab_decode_vxw(container, content, record, v3, err, errlen, v4, v5, nofb, CAB_WORK);
+}
+
+static int cab_decode_vxw(const vg_reader *container, vg_writer *content, vg_writer *record, int v3, char *err, size_t errlen, int v4, int v5, int nofb,
+                          uint32_t work)
+{
     dec *D = calloc(1, sizeof *D);
     if (!D) return fail(err, errlen, "out of memory");
     int rc = VG_ERR;
     buf ix = { 0 };
     D->r = container; D->content = content; D->record = record; D->err = err; D->errlen = errlen; D->tee = 1; D->chain_ok = 1;
-    D->v3 = v3; D->v4 = v4; D->v5 = v5; D->v8 = v5 == 4; D->nofb = nofb;
+    D->v3 = v3; D->v4 = v4; D->v5 = v5; D->v8 = v5 == 4; D->nofb = nofb; D->work = work;
     if (cab_parse_any(container, &D->C, v5, err, errlen)) goto out;   /* (v5: 1 for version 5, 2 for version 6, 4 for version 8) */
     const cab *C = &D->C;
     D->orig = malloc(CAB_MAX_CFDATA2); D->blk = malloc(CAB_MAX_CFDATA2);
@@ -2940,6 +2955,51 @@ const vg_plugin vg_plugin_cab11 = {
     "Microsoft Cabinet (MSCF): as version 10 (no fallback, cut short refused), with Microsoft's MSZIP made again exactly "
     "at a block's end too (the byte its compressor compares past the block, and a longer warm-up, named in the record)",
     cab_recognise9, cab_list9, cab_decode11, cab_encoded_size8, cab_encoder_open9, cab_encode, enc_close,
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = cab_record_kept8
+};
+
+/* VERSION 12 (arc-lzx, 29 December): version 11's exact paths, every one (stored folders; the zlib family's MSZIP units;
+ * Microsoft's MSZIP from the blocks before, with the byte its compressor compares past a block and the warm-up named in
+ * the unit; MAKECAB 1.00's and the ITSS compressor's LZX, carried on or started anew; a set joined; Quantum and folders
+ * of cabinets the container does not hold refused; the cut-short refusal), with the LZX family's work bound raised from
+ * 64 to 8192 match finder steps a byte (plus a million a folder). Nothing else
+ * changes: the same record (layout CAB/6 or CAB/8, byte for byte as version 11's), record_kept 0 for it.
+ * WHY. Microsoft's LZX "of today" is not another compressor. Windows' own cabinet.dll (Windows Server 2022's, build
+ * 10.0.20348, run as a black box under Wine through its public FCI interface: tools in the arc-lzx report) makes LZX
+ * exactly as the ITSS variant of the family does, at every window 15..21, over several folders, across window changes
+ * between folders and windows that slide (2 to 6 MB probes): CAB 11 makes all of its cabinets again; the Cabinet SDK's
+ * cabinet.dll of 1997 is the MAKECAB variant. What CAB 11 refused were folders whose input the family's match finder
+ * walks long: a Windows update's WSUSSCAN.cab (Blood's KB4019990, 2017; the .NET 4 libraries' KB956250 and KB958488;
+ * the Visual C++ 2015-2022 redistributable's) is one LZX folder holding package.cab, itself LZX: about 390 steps a byte
+ * in its slowest frame and 88 over the folder, past version 11's bound (64 a byte and a million), so version 11 stopped
+ * the compressor and refused a folder the ITSS variant makes bit for bit. Ordinary data can cost far more: the binary
+ * trees degenerate on sorted text (lines of zero-padded numbers: 1,345 steps a byte for 16 digits a line, 2,617 for 12
+ * over a larger file, 4,032 for 20), where Microsoft's compressor, which has no bound, still makes its cabinet. The
+ * bound stays (the trees have no depth limit: hostile input could make the search quadratic) at 8192 a byte, about 27
+ * microseconds a byte at most (the search runs ~300 million steps a second).
+ * A version 12 record that needs the higher bound does not close under version 11's encoder (it stops at 64 a byte); a
+ * version 11 record closes under version 12's. */
+static int cab_decode12(const vg_reader *container, vg_writer *content, vg_writer *record, char *err, size_t errlen)
+{
+    uint64_t need;
+    if (cab_cut(container, &need)) { vg_cut_short(err, errlen, need, container->size); return VG_ERR; }
+    return cab_decode_vxw(container, content, record, 1, err, errlen, 1, 4, 3, CAB_WORK12);
+}
+
+static void *cab_encoder_open12(const vg_reader *content, const vg_reader *record, char *err, size_t errlen)
+{
+    const uint64_t k = cab_record_kept8(record);
+    if (k != 0 && k != UINT64_MAX) { fail(err, errlen, "the record keeps %llu bytes (a fallback): version 12 closes no fallback", (unsigned long long)k); return NULL; }
+    return cab_encoder_open_x(content, record, 1, CAB_WORK12, err, errlen);
+}
+
+const vg_plugin vg_plugin_cab12 = {
+    VG_PLUGIN_ABI, "CAB", 12,
+    "Microsoft Cabinet (MSCF): as version 11 (no fallback, cut short refused, Microsoft's MSZIP exact), with the LZX "
+    "family's work bound raised to 8192 steps a byte: Windows update cabinets (WSUSSCAN.cab) and sorted text that "
+    "Microsoft's cabinet.dll made, which version 11 stopped, made again exactly",
+    cab_recognise9, cab_list9, cab_decode12, cab_encoded_size8, cab_encoder_open12, cab_encode, enc_close,
     0, NULL, NULL, NULL, NULL   /* no side inputs */,
     .record_kept = cab_record_kept8
 };

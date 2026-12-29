@@ -663,6 +663,10 @@ extern const vg_plugin vg_plugin_ufospk2;
 extern const vg_plugin vg_plugin_zip10;
 extern const vg_plugin vg_plugin_wise4;
 /* (end arc-oldzip) */
+/* arc-lzx */
+extern const vg_plugin vg_plugin_cab12;
+extern const vg_plugin vg_plugin_xcompress2;
+/* (end arc-lzx) */
 /* (end archives-1221) */
 const vg_plugin *const vg_plugins[] = {
     &vg_plugin_acbao,
@@ -726,6 +730,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_cab9,
     &vg_plugin_cab10,
     &vg_plugin_cab11,
+    &vg_plugin_cab12,
     &vg_plugin_casc,
     &vg_plugin_casc2,
     &vg_plugin_ccd,
@@ -1113,6 +1118,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_xar,
     &vg_plugin_xcompck,
     &vg_plugin_xcompress,
+    &vg_plugin_xcompress2,
     &vg_plugin_xdvdfs,
     &vg_plugin_xrdb,
     &vg_plugin_xrdb2,
