@@ -660,6 +660,7 @@ extern const vg_plugin vg_plugin_is3z2;
 extern const vg_plugin vg_plugin_ufospk2;
 /* (end arc-smallclosed) */
 /* arc-smallclosed2 */
+extern const vg_plugin vg_plugin_jj22;
 extern const vg_plugin vg_plugin_nso2;
 extern const vg_plugin vg_plugin_rnc3;
 extern const vg_plugin vg_plugin_yay03;
@@ -896,6 +897,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_jawave2,
     &vg_plugin_jimage,
     &vg_plugin_jj2,
+    &vg_plugin_jj22,
     &vg_plugin_jsrfmult,
     &vg_plugin_jz2pak,
     &vg_plugin_lgres,
