@@ -5,12 +5,16 @@
  * the middle). A file version 1 takes (a stream that ends) is version 1's: same listing, its record made again by version
  * 1's code through version 2. Not recognised: no sync flush at the end, a byte cut off, a stream that reaches its end
  * and then has bytes after it. Refused by decode: a stream with no end no zlib setting makes (a stored block by hand).
- * Random damage never crashes it. Extra arguments: real files, each decoded and made again; the record size printed. */
+ * Random damage never crashes it. Extra arguments: real files, each decoded and made again; the record size printed.
+ * ZLIBWRAP 3 (arc-deflatezoo): version 2's cases again, then a header and a zlib stream made by zlib 1.0's decisions
+ * (zold.c: Claw's 1997 levels are so made) exact from a record that keeps nothing, where version 2 keeps the stream;
+ * version 3's encoder refuses version 2's record; a stream no setting makes refuses the file. */
 #include "ptest.h"
+#include "zold.h"
 
 #include <zlib.h>
 
-extern const vg_plugin vg_plugin_zlibwrap2, vg_plugin_zlibwrap;
+extern const vg_plugin vg_plugin_zlibwrap2, vg_plugin_zlibwrap, vg_plugin_zlibwrap3;
 static const vg_plugin *P = &vg_plugin_zlibwrap2;
 
 static size_t make(unsigned char *out, size_t cap, const unsigned char *src, size_t n, int level, int strat, int end)
@@ -56,6 +60,93 @@ static int round_trip(const vg_plugin *Pl, const unsigned char *a, size_t n, siz
 }
 
 static unsigned char SRC[300000], A[400000], X[400000];
+
+/* (ZLIBWRAP 3) a 16-byte header, then a zlib stream zlib 1.0's decisions made (level 6, memLevel 8: blocks cut at 4096
+ * symbols where they compress badly) */
+static size_t make_old(unsigned char *out, size_t cap, const unsigned char *src, size_t n)
+{
+    memcpy(out, "WAP32 world 1.0\0", 16);
+    out[16] = 0x78; out[17] = 0x9C;
+    vgzold *h = vgzold_new(6, 15, 8, 0, 0);
+    const unsigned char *ip = src;
+    unsigned in_n = (unsigned)n, on = (unsigned)(cap - 22);
+    unsigned char *op = out + 18;
+    vgzold_deflate(h, &ip, &in_n, &op, &on, Z_FINISH);
+    vgzold_free(h);
+    size_t k = (size_t)(op - out);
+    uLong ad = adler32(adler32(0, NULL, 0), src, (uInt)n);
+    out[k++] = (unsigned char)(ad >> 24); out[k++] = (unsigned char)(ad >> 16); out[k++] = (unsigned char)(ad >> 8); out[k++] = (unsigned char)ad;
+    return k;
+}
+
+static void case_v3(void)
+{
+    const vg_plugin *P3 = &vg_plugin_zlibwrap3, *P2 = &vg_plugin_zlibwrap2;
+    char err[256] = "";
+    size_t recn = 0;
+    ptest_mem m;
+    CHECK(P3->version == 3 && P3->record_kept);
+    /* version 2's own cases */
+    for (int v = 0; v < 2; ++v) {
+        size_t n = make(A, sizeof A, SRC, sizeof SRC, v ? 1 : 9, v ? Z_FILTERED : Z_DEFAULT_STRATEGY, 0);
+        CHECK(round_trip(P3, A, n, &recn, err) && recn == 8 + 32);
+    }
+    size_t n = make(A, sizeof A, SRC, sizeof SRC, 6, Z_DEFAULT_STRATEGY, 1);
+    CHECK(round_trip(P3, A, n, &recn, err));
+    /* zlib 1.0's stream: data in turns of text and noise, so some 4096-symbol stretches compress badly */
+    uint64_t s = 0x1234567ull;
+    int noise = 0;
+    for (size_t i = 0; i < sizeof SRC; ++i) {
+        s ^= s << 13; s ^= s >> 7; s ^= s << 17;
+        if (s % 1000 < 3) noise = !noise;
+        SRC[i] = noise ? (unsigned char)(s >> 24) : (unsigned char)("tile plane world claw "[i % 22]);
+    }
+    n = make_old(A, sizeof A, SRC, sizeof SRC);
+    {   /* (today's zlib makes other bytes) */
+        uLongf zn = sizeof X;
+        compress2(X, &zn, SRC, sizeof SRC, 6);
+        CHECK(zn != n - 16 || memcmp(X, A + 16, zn) != 0);
+    }
+    ptest_buf C = { 0 }, R = { 0 }, C2 = { 0 }, R2 = { 0 };
+    vg_reader r = ptest_reader(&m, A, n);
+    vg_writer wc = ptest_writer(&C), wr = ptest_writer(&R), wc2 = ptest_writer(&C2), wr2 = ptest_writer(&R2);
+    CHECK(P3->decode(&r, &wc, &wr, err, sizeof err) == VG_OK);
+    r = ptest_reader(&m, A, n);
+    CHECK(P2->decode(&r, &wc2, &wr2, err, sizeof err) == VG_OK);
+    ptest_mem km;
+    vg_reader kr = ptest_reader(&km, R.p, R.n);
+    CHECK(P3->record_kept(&kr) == 0);
+    kr = ptest_reader(&km, R2.p, R2.n);
+    uint64_t k2 = P2->record_kept(&kr);
+    CHECK(k2 > 0 && k2 != UINT64_MAX);
+    CHECK(round_trip(P3, A, n, &recn, err));
+    fprintf(stderr, "  ZLIBWRAP 3: zlib 1.0's stream, %zu bytes, record %zu (version 2 keeps %llu bytes)\n", n, recn, (unsigned long long)k2);
+    /* version 3's encoder does not close version 2's record that keeps the stream */
+    {
+        ptest_mem cm, rm;
+        vg_reader cr = ptest_reader(&cm, C2.p, C2.n), rr = ptest_reader(&rm, R2.p, R2.n);
+        void *e = P3->encoder_open(&cr, &rr, err, sizeof err);
+        CHECK(e == NULL && strstr(err, "fallback"));
+        if (e) P3->encoder_close(e);
+    }
+    free(C.p); free(R.p); free(C2.p); free(R2.p);
+    /* a stream no setting makes (stored blocks of 1000 bytes by hand): refused */
+    {
+        size_t k = 0;
+        memcpy(X, "WAP32 world 1.0\0", 16); k = 16; X[k++] = 0x78; X[k++] = 0x9C;
+        for (size_t at = 0; at < 5000; at += 1000) {
+            X[k++] = (unsigned char)(at + 1000 >= 5000); X[k++] = 0xE8; X[k++] = 0x03; X[k++] = 0x17; X[k++] = 0xFC;
+            memcpy(X + k, SRC + at, 1000); k += 1000;
+        }
+        uLong ad = adler32(adler32(0, NULL, 0), SRC, 5000);
+        X[k++] = (unsigned char)(ad >> 24); X[k++] = (unsigned char)(ad >> 16); X[k++] = (unsigned char)(ad >> 8); X[k++] = (unsigned char)ad;
+        ptest_buf C3 = { 0 }, R3 = { 0 };
+        vg_writer wc3 = ptest_writer(&C3), wr3 = ptest_writer(&R3);
+        r = ptest_reader(&m, X, k);
+        CHECK(P3->recognise(&r) && P3->decode(&r, &wc3, &wr3, err, sizeof err) == VG_ERR);
+        free(C3.p); free(R3.p);
+    }
+}
 
 int main(int argc, char **argv)
 {
@@ -129,5 +220,7 @@ int main(int argc, char **argv)
         if (P->recognise(&r) && P->list(&r, on_m, &c, err, sizeof err) == VG_OK) ok++; else bad++;
     }
     fprintf(stderr, "random damage: %d listed, %d refused (no crash)\n", ok, bad);
+    fprintf(stderr, "ZLIBWRAP 3\n");
+    case_v3();
     return PTEST_DONE();
 }

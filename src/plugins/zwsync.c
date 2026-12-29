@@ -307,3 +307,36 @@ static uint64_t v2_record_kept(const vg_reader *record)
     vg_reader none = { NULL, le64(t + 8), NULL };   /* the content's size as the trailer states it: never read */
     return zs_read(&none, record, &r) ? 0 : UINT64_MAX;
 }
+
+/* VERSION 3 (arc-deflatezoo, 29 December): version 2's two kinds of file with no fallback. A header and one zlib or raw
+ * deflate stream to the end (version 1's kind) is made again by the zlib family, now searched with zlib 1.0's engines
+ * too (VGZ_OLD_ZLIB: zold.c's block truncation every 4096 symbols, with and without the later cap at the input's end),
+ * or the file is refused: never a stream kept. Claw's levels (1997, Monolith's WAP32 editor: CLAW.REZ's
+ * LEVEL1..14/WORLDS/WORLD.WWD, one zlib stream of the planes each) are zlib 1.0 at level 6 and memLevel 8: version 1
+ * keeps the nine whose second block ends at 4096 symbols (2,529 bytes for LEVEL10), version 3 makes all fourteen from
+ * their setting. The stream with no end (version 2's kind) as version 2. Record layouts: version 1's ZLIBWRAP/1 (its
+ * family units may name engines 1 and 2) and version 2's ZLIBWRAP/2; the encoder is version 2's, and it refuses a
+ * ZLIBWRAP/1 record that keeps a stream. record_kept: 0 for both layouts as version 3 writes them. */
+int vg_zwrap_decode3(const vg_reader *c, vg_writer *content, vg_writer *record, char *err, size_t errlen);
+
+static int v3_decode(const vg_reader *c, vg_writer *content, vg_writer *record, char *err, size_t errlen)
+{
+    if (V1->recognise(c)) return vg_zwrap_decode3(c, content, record, err, errlen);
+    return v2_decode(c, content, record, err, errlen);
+}
+
+static void *v3_encoder_open(const vg_reader *content, const vg_reader *record, char *err, size_t errlen)
+{
+    const uint64_t k = v2_record_kept(record);
+    if (k != 0) { seterr(err, errlen, "zlibwrap: the record keeps %llu bytes (a fallback): version 3 closes no fallback", (unsigned long long)k); return NULL; }
+    return v2_encoder_open(content, record, err, errlen);
+}
+
+const vg_plugin vg_plugin_zlibwrap3 = {
+    VG_PLUGIN_ABI, "ZLIBWRAP", 3,
+    "a header then one zlib or raw deflate stream to the end, made again exactly by the zlib family (zlib 1.0's engines "
+    "among them) or refused, or a zlib stream ending in a sync flush with no end, as version 2",
+    v2_recognise, v2_list, v3_decode, v2_encoded_size, v3_encoder_open, v2_encode, v2_encoder_close,
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = v2_record_kept
+};

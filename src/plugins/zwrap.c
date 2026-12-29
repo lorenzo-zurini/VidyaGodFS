@@ -238,7 +238,7 @@ static int gen(void *state, sr_src *src, uint64_t i, const sr_seg *s, const unsi
     return vgu_cursor_read(g->uc, 0, out + hn, (size_t)(s->n - hn), err, errlen);
 }
 
-typedef struct dstats { vgz_search *zs; uint64_t made, kept; } dstats;
+typedef struct dstats { vgz_search *zs; uint64_t made, kept; int exact; } dstats;   /* (exact: ZLIBWRAP 3, no stream kept) */
 
 /* One compressed piece: the container's bytes [at, at + n) are a zlib stream (zl) or a raw deflate stream, followed by
  * whatever the piece holds after it; it decodes to exactly dn bytes, else VG_ERR. Put as a coded segment, or kept. */
@@ -260,7 +260,7 @@ static int put_stream(sr_build *b, dstats *x, const vg_reader *c, uint64_t at, u
     vgu_decode_args ua = { &sr, hn, n - hn, dn, NULL, 0, &W, &U, 0, NULL, NULL, x->zs, NULL, NULL };
     vgu_decode_result res;
     char why[256] = "";
-    if (vgu_decode(&ua, &res, why, sizeof why) != VG_OK || cw.n != dn) {
+    if ((x->exact ? vgu_decode_exact(&ua, &res, why, sizeof why) : vgu_decode(&ua, &res, why, sizeof why)) != VG_OK || cw.n != dn) {
         sr_seterr(err, errlen, "zwrap: the stream at %llu does not decode to its %llu bytes%s%s", (unsigned long long)at,
                   (unsigned long long)dn, why[0] ? ": " : "", why);
         goto done;
@@ -274,6 +274,7 @@ static int put_stream(sr_build *b, dstats *x, const vg_reader *c, uint64_t at, u
     int ok = sr_check(b, sr_build_count(b), kind, 0, src, n, cw.p, dn, rec.p, rec.n, err, errlen);
     if (ok < 0) goto done;
     if (ok) { rc = sr_put(b, kind, 0, n, cw.p, dn, rec.p, rec.n, err, errlen); x->made++; }
+    else if (x->exact) sr_seterr(err, errlen, "zwrap: the stream at %llu is not made again by its unit: refused", (unsigned long long)at);
     else { rc = sr_keep(b, src, n, cw.p, dn, err, errlen); x->kept++; }
 done:
     free(src);
@@ -339,12 +340,13 @@ static int wrap_list(const vg_reader *c, vg_member_fn fn, void *user, char *err,
     return rc;
 }
 
-static int wrap_decode(const vg_reader *c, vg_writer *content, vg_writer *record, char *err, size_t errlen)
+static int wrap_decode_x(const vg_reader *c, vg_writer *content, vg_writer *record, int v3, char *err, size_t errlen)
 {
     wrap w;
     if (!wrap_find(c, &w)) { sr_seterr(err, errlen, "zlibwrap: not a header and one deflate stream to the end"); return VG_ERR; }
     int rc = VG_ERR;
-    dstats x = { vgz_search_new(), 0, 0 };
+    /* (version 3: zlib 1.0's engines searched too, and the stream made again exactly or the file refused) */
+    dstats x = { v3 ? vgz_search_new_flags(VGZ_OLD_ZLIB) : vgz_search_new(), 0, 0, v3 };
     sr_build *b = sr_build_new(&SP_WRAP, content, record, NULL, 0, err, errlen);
     if (!b || !x.zs) { if (b) sr_seterr(err, errlen, "zlibwrap: out of memory"); goto done; }
     if (sr_raw(b, c, 0, w.h, err, errlen) != VG_OK) goto done;
@@ -357,6 +359,18 @@ done:
     sr_build_free(b);
     if (x.zs) vgz_search_free(x.zs);
     return rc;
+}
+
+static int wrap_decode(const vg_reader *c, vg_writer *content, vg_writer *record, char *err, size_t errlen)
+{
+    return wrap_decode_x(c, content, record, 0, err, errlen);
+}
+
+/* (ZLIBWRAP 3, zwsync.c) version 1's kind of file with no fallback and zlib 1.0's engines */
+int vg_zwrap_decode3(const vg_reader *c, vg_writer *content, vg_writer *record, char *err, size_t errlen);
+int vg_zwrap_decode3(const vg_reader *c, vg_writer *content, vg_writer *record, char *err, size_t errlen)
+{
+    return wrap_decode_x(c, content, record, 1, err, errlen);
 }
 
 /* ---- IESAV ------------------------------------------------------------------------------------------------------- */
@@ -435,7 +449,7 @@ static int sav_decode(const vg_reader *c, vg_writer *content, vg_writer *record,
     sav s;
     if (!sav_open(c, &s)) { sr_seterr(err, errlen, "iesav: not an Infinity Engine SAV V1.0 (entries to the end)"); return VG_ERR; }
     int rc = VG_ERR;
-    dstats x = { vgz_search_new(), 0, 0 };
+    dstats x = { vgz_search_new(), 0, 0, 0 };
     sr_build *b = sr_build_new(&SP_SAV, content, record, NULL, 0, err, errlen);
     if (!b || !x.zs) { if (b) sr_seterr(err, errlen, "iesav: out of memory"); goto done; }
     uint64_t pos = 0;
@@ -538,7 +552,7 @@ static int lod_decode(const vg_reader *c, vg_writer *content, vg_writer *record,
     if (!lod_open(c, &a)) { sr_seterr(err, errlen, "h3lod: not a Heroes III LOD archive (its entries within it, none overlapping)"); return VG_ERR; }
     int rc = VG_ERR;
     uint64_t nst = 0;
-    dstats x = { vgz_search_new(), 0, 0 };
+    dstats x = { vgz_search_new(), 0, 0, 0 };
     sr_build *b = sr_build_new(&SP_LOD, content, record, NULL, 0, err, errlen);
     if (!b || !x.zs) { if (b) sr_seterr(err, errlen, "h3lod: out of memory"); goto done; }
     uint64_t pos = 0;
@@ -708,7 +722,7 @@ static int sovl_decode(const vg_reader *c, vg_writer *content, vg_writer *record
     sovl s;
     if (!sovl_open(c, &s)) { sr_seterr(err, errlen, "sovl: not a program with a StarForce \"SOVL\" overlay (a directory naming its zlib streams)"); return VG_ERR; }
     int rc = VG_ERR;
-    dstats x = { vgz_search_new(), 0, 0 };
+    dstats x = { vgz_search_new(), 0, 0, 0 };
     sr_build *b = sr_build_new(&SP_SOVL, content, record, NULL, 0, err, errlen);
     if (!b || !x.zs) { if (b) sr_seterr(err, errlen, "sovl: out of memory"); goto done; }
     if (sr_stored(b, c, 0, s.ovl, err, errlen) != VG_OK) goto done;
@@ -828,7 +842,7 @@ static int ziploc_decode(const vg_reader *c, vg_writer *content, vg_writer *reco
     if (!ziploc_open(c, &z)) { sr_seterr(err, errlen, "ziploc: not a head and zip local entries to the end (no central directory)"); return VG_ERR; }
     int rc = VG_ERR;
     uint64_t nst = 0;
-    dstats x = { vgz_search_new(), 0, 0 };
+    dstats x = { vgz_search_new(), 0, 0, 0 };
     sr_build *b = sr_build_new(&SP_ZIPLOC, content, record, NULL, 0, err, errlen);
     if (!b || !x.zs) { if (b) sr_seterr(err, errlen, "ziploc: out of memory"); goto done; }
     uint64_t pos = 0;
@@ -915,7 +929,7 @@ static int rzip_decode(const vg_reader *c, vg_writer *content, vg_writer *record
     rzip z;
     if (!rzip_open(c, &z)) { sr_seterr(err, errlen, "rzip: not a RetroArch \"#RZIPv\\x01#\" file (sized zlib chunks to the end)"); return VG_ERR; }
     int rc = VG_ERR;
-    dstats x = { vgz_search_new(), 0, 0 };
+    dstats x = { vgz_search_new(), 0, 0, 0 };
     sr_build *b = sr_build_new(&SP_RZIP, content, record, NULL, 0, err, errlen);
     if (!b || !x.zs) { if (b) sr_seterr(err, errlen, "rzip: out of memory"); goto done; }
     uint64_t pos = 0;
@@ -1026,7 +1040,7 @@ static int c4_decode(const vg_reader *c, vg_writer *content, vg_writer *record, 
     c4 z;
     if (!c4_open(c, &z)) { sr_seterr(err, errlen, "c4scn: not a Caesar IV scenario (\"ZLIB\" sections to the end)"); return VG_ERR; }
     int rc = VG_ERR;
-    dstats x = { vgz_search_new(), 0, 0 };
+    dstats x = { vgz_search_new(), 0, 0, 0 };
     sr_build *b = sr_build_new(&SP_C4, content, record, NULL, 0, err, errlen);
     if (!b || !x.zs) { if (b) sr_seterr(err, errlen, "c4scn: out of memory"); goto done; }
     uint64_t pos = 0;
@@ -1213,7 +1227,7 @@ static int ents_decode(const vg_reader *c, qrc *q, const sr_plugin *SP, const ch
 {
     int rc = VG_ERR;
     uint64_t nst = 0;
-    dstats x = { vgz_search_new(), 0, 0 };
+    dstats x = { vgz_search_new(), 0, 0, 0 };
     sr_build *b = sr_build_new(SP, content, record, NULL, 0, err, errlen);
     if (!b || !x.zs) { if (b) sr_seterr(err, errlen, "%s: out of memory", who); goto done; }
     uint64_t pos = 0;
@@ -1624,7 +1638,7 @@ static int icodf_decode(const vg_reader *c, vg_writer *content, vg_writer *recor
     if (!icodf_open(c, &z, 1)) { sr_seterr(err, errlen, "icodf: not ICO's DATA.DF (a count, 40-byte entries, the files)"); return VG_ERR; }
     int rc = VG_ERR;
     uint64_t nst = 0;
-    dstats x = { vgz_search_new(), 0, 0 };
+    dstats x = { vgz_search_new(), 0, 0, 0 };
     sr_build *b = sr_build_new(&SP_ICODF, content, record, NULL, 0, err, errlen);
     if (!b || !x.zs) { if (b) sr_seterr(err, errlen, "icodf: out of memory"); goto done; }
     uint64_t pos = 0;
