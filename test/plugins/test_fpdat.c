@@ -181,7 +181,7 @@ static void test_fpdat(int ver)
     COPY(); st2.p[11] ^= 1;                                  CHECK(list_s(P, DAT.p, DAT.n, &ix2, &st2, &l, err) == VG_ERR && strstr(err, "not record 0")); DONE();
     COPY(); st2.p[7] = 1;                                    CHECK(list_s(P, DAT.p, DAT.n, &ix2, &st2, &l, err) == VG_ERR && strstr(err, "head")); DONE();
     COPY(); ix2.n -= 1;                                      CHECK(list_s(P, DAT.p, DAT.n, &ix2, &st2, &l, err) == VG_ERR && strstr(err, "records")); DONE();
-    COPY(); p32(ix2.p + 11 + 2 * 29 + 20, (uint32_t)DAT.n - 10);  CHECK(list_s(P, DAT.p, DAT.n, &ix2, &st2, &l, err) == VG_ERR && strstr(err, "not inside")); DONE();
+    COPY(); p32(ix2.p + 11 + 2 * 29 + 20, (uint32_t)DAT.n - 10);  CHECK(list_s(P, DAT.p, DAT.n, &ix2, &st2, &l, err) == VG_ERR && strstr(err, ver == 1 ? "not inside" : "cut short: the format says ")); DONE();
     COPY(); p32(ix2.p + 11 + 2 * 29 + 20, (uint32_t)(RS[2].at - 1));  CHECK(list_s(P, DAT.p, DAT.n, &ix2, &st2, &l, err) == VG_ERR); DONE();
     COPY(); p32(ix2.p + 11 + 0 * 29 + 20, (uint32_t)(RS[1].at + 3));  CHECK(list_s(P, DAT.p, DAT.n, &ix2, &st2, &l, err) == VG_ERR && strstr(err, "overlap")); DONE();
     COPY(); ix2.p[11 + 1 * 29 + 28] = 0;                     CHECK(list_s(P, DAT.p, DAT.n, &ix2, &st2, &l, err) == VG_ERR && strstr(err, "flag")); DONE();
@@ -316,7 +316,8 @@ static int remade(const vg_plugin *X, const ptest_buf *co, const ptest_buf *rec,
  * (its record_kept is not 0: the gap); FPDAT 2 rebuilds the .dat bit for bit from a record that keeps nothing, its
  * index the empty members' places (a known answer), every empty member the real file's 16 bytes. Refused by FPDAT 2:
  * another encoder's stream (literals where zlib matches), an empty member in a form no zlib makes, a .dat of empty
- * members only; and records whose index or trailer is damaged. */
+ * members only, a .dat cut short (the one message, in list and decode); and records whose index or trailer is
+ * damaged. */
 static void test_fpdat2_old_empty(void)
 {
     oe R[7] = {
@@ -418,6 +419,18 @@ static void test_fpdat2_old_empty(void)
         CHECK(P2->encoded_size_sides(&cr, &rr, s, err, sizeof err) == UINT64_MAX);
         CHECK(kept_of(P2, &(ptest_buf){ q, 10, 0 }) == UINT64_MAX);
         free(q);
+    }
+    /* CUT SHORT: the .dat 100 bytes short of its last record's end, refused in list and decode with the one message */
+    {
+        ptest_buf d2 = { d.p, d.n - 100, 0 }, c3, r3;
+        char want[128];
+        snprintf(want, sizeof want, "cut short: the format says %llu bytes, the file has %llu", (unsigned long long)d.n, (unsigned long long)(d.n - 100));
+        CHECK(list_s(P2, d2.p, d2.n, &ix, &st, &l, err) == VG_ERR && !strcmp(err, want)); ps_free_listing(&l);
+        CHECK(decode_px(P2, &d2, &ix, &st, &c3, &r3, err) == VG_ERR && !strcmp(err, want)); free(c3.p); free(r3.p);
+        CHECK(list_h(&vg_plugin_fpdath2, d2.p, d2.n, &ix, &l, err) == VG_ERR && !strcmp(err, want)); ps_free_listing(&l);
+        CHECK(decode_px(&vg_plugin_fpdath2, &d2, &ix, NULL, &c3, &r3, err) == VG_ERR && !strcmp(err, want)); free(c3.p); free(r3.p);
+        /* version 1 says it in its own words */
+        CHECK(list_s(P1, d2.p, d2.n, &ix, &st, &l, err) == VG_ERR && strstr(err, "not inside")); ps_free_listing(&l);
     }
     /* REFUSED: another encoder's stream (b.bin's member as literals in a fixed block: version 1 keeps it, version 2
      * refuses), an empty member in a form no zlib makes, a .dat of empty members only */

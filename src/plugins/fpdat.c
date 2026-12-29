@@ -1,8 +1,10 @@
-/* fpdat.c - the FPDAT and FPDATRAW format plugins, version 1 (vgplugin.h): 11 bit studios' resource archives, as
- * Frostpunk ships them (Windows and macOS, 2018 to 2025: animations, archives, common, localizations, scenes, sequences,
- * templates and textures-s3 .dat, gzip; sounds and videos .dat, stored). Each archive is three files of one name: the
- * DATA (.dat), the INDEX (.idx) and the NAMES (.str). Both plugins read the .dat as the container and TWO SIDE INPUTS, in
- * this order: 1) the .idx beside it, 2) the .str beside it (the same name with .idx and .str for .dat).
+/* fpdat.c - the FPDAT and FPDATRAW format plugins, version 1 (vgplugin.h), and FPDAT 2 and FPDATH 2 (arc-fpdat, 12-29:
+ * the section at this file's end: zlib's members of no bytes made again exactly, GZIP 3 for the rest, no fallback):
+ * 11 bit studios' resource archives, as Frostpunk ships them (Windows and macOS, 2018 to 2025: animations, archives,
+ * common, localizations, scenes, sequences, templates and textures-s3 .dat, gzip; sounds and videos .dat, stored). Each
+ * archive is three files of one name: the DATA (.dat), the INDEX (.idx) and the NAMES (.str). Both plugins read the
+ * .dat as the container and TWO SIDE INPUTS, in this order: 1) the .idx beside it, 2) the .str beside it (the same name
+ * with .idx and .str for .dat).
  *
  * Frostpunk's Windows depot ships only archives.str: FPDATH and FPDATRAWH (the end of this file) are the same formats
  * over the .idx alone, every resource named by its hash in 8 hex digits; content and record as FPDAT's and FPDATRAW's.
@@ -40,6 +42,7 @@
  * order, every record inside the .dat, no two records overlapping (two records of one range may share it).
  */
 #include "arcnames.h"
+#include "cutshort.h"
 #include "vgplugin.h"
 
 #include <stdarg.h>
@@ -460,10 +463,34 @@ static uint64_t fp_record_kept(const vg_reader *record) { return vg_plugin_gzip.
  * GZIP 3's of the .dat.
  *
  * Refused: what GZIP 3 refuses in the view (any stream no exact encoder makes, an empty member in a form no zlib
- * writes among them), and a .dat of empty members only (the view has no member for GZIP 3). Seeking: as GZIP 3's (a
- * stream is made again from its start or from the nearest copy of its encoder's state); an empty member is its bytes. */
+ * writes among them), a .dat of empty members only (the view has no member for GZIP 3), and a .dat CUT SHORT (below,
+ * in list too; listing is otherwise version 1's). Seeking: as GZIP 3's (a stream is made again from its start or from
+ * the nearest copy of its encoder's state); an empty member is its bytes. */
 
 extern const vg_plugin vg_plugin_gzip3;
+
+/* CUT SHORT (cutshort.h, GAPBRIEF 12-28): a .dat that ends before its .idx's records do is refused, in list and decode,
+ * with exactly "cut short: the format says N bytes, the file has M": N the end of the record that ends last (where it
+ * begins plus its bytes), M the .dat's size. 1 when cut short (err set), 0 otherwise (the sides are then read as by
+ * version 1, which gives every other refusal). */
+static int fp2_cut_short(const vg_reader *c, const vg_reader *sides, char *err, size_t errlen)
+{
+    const vg_reader *ix = &sides[0];
+    unsigned char h[FP_HEAD], e[FP_REC];
+    if (rd(ix, 0, h, FP_HEAD) != VG_OK || h[0] != 0 || h[1] != 2 || h[2] != 1) return 0;
+    const uint32_t n = rd32(h + 3);
+    if (n > VG_MAX_MEMBERS || ix->size != FP_HEAD + (uint64_t)n * FP_REC) return 0;
+    uint64_t end = 0;
+    for (uint32_t i = 0; i < n; ++i) {
+        if (rd(ix, FP_HEAD + (uint64_t)i * FP_REC, e, FP_REC) != VG_OK) return 0;
+        const uint64_t comp = rd64(e + 4), at = rd64(e + 20);
+        if (comp > UINT64_MAX - at) return 0;   /* not a size: version 1's refusal */
+        if (at + comp > end) end = at + comp;
+    }
+    if (end <= c->size) return 0;
+    vg_cut_short(err, errlen, end, c->size);
+    return 1;
+}
 
 #define FP2_TRAILER 40
 static const unsigned char FP2_MAGIC[8] = { 'V', 'G', 'F', 'P', 'D', 'A', 'T', '2' };
@@ -530,6 +557,7 @@ static int cntw_write(void *ctx, const void *b, size_t n) { cntw *x = ctx; x->n 
 
 static int fp2_decode_n(const vg_reader *c, const vg_reader *sides, int named, vg_writer *content, vg_writer *record, char *err, size_t errlen)
 {
+    if (fp2_cut_short(c, sides, err, errlen)) return VG_ERR;
     fparc a;
     if (read_sides(c, sides, named, 1, &a, "fpdat", err, errlen) != VG_OK) return VG_ERR;
     uint64_t want = 0;
@@ -689,6 +717,8 @@ static uint64_t fp2_record_kept(const vg_reader *record)
     return vg_plugin_gzip3.record_kept ? vg_plugin_gzip3.record_kept(&inner) : UINT64_MAX;
 }
 
+static int fp2_list(const vg_reader *c, const vg_reader *s, vg_member_fn fn, void *u, char *err, size_t errlen) { return fp2_cut_short(c, s, err, errlen) ? VG_ERR : fp_list_n(c, s, 1, fn, u, err, errlen); }
+static int fph2_list(const vg_reader *c, const vg_reader *s, vg_member_fn fn, void *u, char *err, size_t errlen) { return fp2_cut_short(c, s, err, errlen) ? VG_ERR : fp_list_n(c, s, 0, fn, u, err, errlen); }
 static int fp2_decode(const vg_reader *c, const vg_reader *s, vg_writer *ct, vg_writer *rc, char *err, size_t errlen) { return fp2_decode_n(c, s, 1, ct, rc, err, errlen); }
 static int fph2_decode(const vg_reader *c, const vg_reader *s, vg_writer *ct, vg_writer *rc, char *err, size_t errlen) { return fp2_decode_n(c, s, 0, ct, rc, err, errlen); }
 
@@ -703,7 +733,7 @@ const vg_plugin vg_plugin_fpdat2 = {
     NULL, NULL, NULL, NULL,
     fp2_encode,
     fp2_encoder_close,
-    2, fp_list, fp2_decode, fp2_encoded_size, fp2_encoder_open,
+    2, fp2_list, fp2_decode, fp2_encoded_size, fp2_encoder_open,
     .record_kept = fp2_record_kept
 };
 
@@ -717,7 +747,7 @@ const vg_plugin vg_plugin_fpdath2 = {
     NULL, NULL, NULL, NULL,
     fp2_encode,
     fp2_encoder_close,
-    1, fph_list, fph2_decode, fp2_encoded_size, fp2_encoder_open,
+    1, fph2_list, fph2_decode, fp2_encoded_size, fp2_encoder_open,
     .record_kept = fp2_record_kept
 };
 /* (end arc-fpdat) */
