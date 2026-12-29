@@ -1041,18 +1041,21 @@ static int x7infl_pull(void *ctx, uint8_t *buf, size_t n)
     f->z.next_out = buf;
     f->z.avail_out = (uInt)n;
     while (f->z.avail_out) {
-        if (f->z.avail_in == 0) {
-            if (f->at >= f->end) return -1;
+        if (f->z.avail_in == 0 && f->at < f->end) {
             size_t k = f->end - f->at < sizeof f->in ? (size_t)(f->end - f->at) : sizeof f->in;
             if (urd(f->c, f->at, f->in, k) != VG_OK) return -1;
             f->at += k;
             f->z.next_in = f->in;
             f->z.avail_in = (uInt)k;
         }
+        /* (arc-oldzip) with its input all read, inflate may still hold output (the rest of a match the last pull had no
+         * room for): it is called again, and only a call that makes no progress (Z_BUF_ERROR) ends the pull. Before, a
+         * pull that found the input used up failed there, so a stream whose last match ran past a pull's end was refused
+         * by every encoder tried through this pull (Alice's pak1_large.pk3, keep_brick1_4ash.ftx: its last 12 bytes) */
         int r = inflate(&f->z, Z_NO_FLUSH);
         if (r == Z_STREAM_END && f->z.avail_out) return -1;
         if (r != Z_OK && r != Z_STREAM_END && r != Z_BUF_ERROR) return -1;
-        if (r == Z_BUF_ERROR && f->z.avail_in) return -1;
+        if (r == Z_BUF_ERROR && (f->z.avail_in || f->at >= f->end)) return -1;
     }
     f->produced += n;
     return 0;
@@ -1277,7 +1280,7 @@ static int izpull_open(izpull *p, const vgu_decode_args *a, uint64_t used, const
 
 /* 1: dizip with p makes the stream [a->at, a->at + used) of `produced` bytes bit for bit (with the history when p->ms);
  * 0: it does not; -1: out of memory */
-static int iz_try(const vgu_decode_args *a, const dizip_params *p, unsigned warm, uint64_t used, uint64_t produced)
+static int iz_try(const vgu_decode_args *a, const dizip_params *p, unsigned warm, uint64_t used, uint64_t produced, const unsigned char *win)
 {
     izpull *f = malloc(sizeof *f);
     unsigned char *cmp = malloc(65536);
@@ -1285,7 +1288,7 @@ static int iz_try(const vgu_decode_args *a, const dizip_params *p, unsigned warm
     const size_t nh = !p->ms ? 0 : a->nhistory < (size_t)warm * 32768u ? a->nhistory : (size_t)warm * 32768u;
     const unsigned char *hp = nh ? a->history + a->nhistory - nh : NULL;
     if (!f || !cmp || izpull_open(f, a, used, hp, nh)) { free(f); free(cmp); return -1; }
-    dizip *e = dizip_new_hist(p, nh, produced, NULL, izpull_fn, f);
+    dizip *e = dizip_new_hist(p, nh, produced, win, izpull_fn, f);
     int rc = 0;
     uint64_t pos = 0;
     if (!e) goto done;
@@ -1321,7 +1324,12 @@ static int iz_candidates(const vgu_decode_args *a, int ms, size_t from, size_t t
     unsigned warm[64];
     size_t nc = 0;
     const int ms2 = ms == 2;   /* (VGU_X_MS2: body version 2, the byte past a block's end and the warm-up) */
-    if (ms) {
+    const int wz = ms == 3;    /* (arc-oldzip, VGU_X_WZ: WinZip's configurations, body version 2) */
+    if (wz) {
+        ms = 0;
+        cand[nc] = (dizip_params){ 5, 15, 15, 1, 0, 0, 1, 0, 0, 8, 16, 258, 32 }; warm[nc++] = 0;      /* "normal" */
+        cand[nc] = (dizip_params){ 9, 15, 15, 1, 0, 0, 1, 0, 0, 32, 258, 258, 4096 }; warm[nc++] = 0;  /* "maximum" */
+    } else if (ms) {
         cand[nc] = (dizip_params){ 9, 15, 15, 0, 0, 1, 0, 0, 0 }; warm[nc++] = 1;
         if (ms2) {
             /* the readings of a block's end (the stale window, 0x03, 0x00, the block before's bytes), each warmed up from
@@ -1351,17 +1359,21 @@ static int iz_candidates(const vgu_decode_args *a, int ms, size_t from, size_t t
     }
     if (to > nc) to = nc;
     for (size_t i = from; i < to; i++) {
-        int t = iz_try(a, &cand[i], warm[i], used, produced);
+        int t = iz_try(a, &cand[i], warm[i], used, produced, wz ? a->izwindow : NULL);
         if (t < 0) { seterr(err, errlen, "deflate: out of memory"); return -1; }
         if (!t) continue;
-        unsigned char b[1 + 8 * 10];
+        unsigned char b[1 + 14 * 10];
         size_t k = 0;
         b[k++] = ms ? VGU_MSZIP : VGU_IZIP;
-        k += x7_put_v(b + k, ms2 ? 2 : DIZIP_VERSION);
+        k += x7_put_v(b + k, ms2 || wz ? 2 : DIZIP_VERSION);
         if (ms2) { k += x7_put_v(b + k, cand[i].ms_past); k += x7_put_v(b + k, warm[i] + 16u * cand[i].ms_search3); }
         if (!ms) {
             k += x7_put_v(b + k, cand[i].level); k += x7_put_v(b + k, cand[i].hash_bits); k += x7_put_v(b + k, cand[i].lit_bits);
             k += x7_put_v(b + k, cand[i].undeterm); k += x7_put_v(b + k, cand[i].read16); k += x7_put_v(b + k, cand[i].lazy);
+            if (wz) {
+                k += x7_put_v(b + k, cand[i].cfg_good); k += x7_put_v(b + k, cand[i].cfg_lazy); k += x7_put_v(b + k, cand[i].cfg_nice);
+                k += x7_put_v(b + k, cand[i].cfg_chain); k += x7_put_v(b + k, a->izwindow != NULL);
+            }
         }
         k += x7_put_v(b + k, produced);
         k += x7_put_v(b + k, used);
@@ -1460,7 +1472,7 @@ int vgu_decode_exact_with(const vgu_decode_args *a, unsigned encoders, vgu_decod
     free(f.crc);
     if (r < 0) return VG_ERR;
     const int only7z = encoders == VGU_X_7Z;
-    if (!(encoders & (VGU_X_7Z | VGU_X_GO | VGU_X_IZIP | VGU_X_MS))) {
+    if (!(encoders & (VGU_X_7Z | VGU_X_GO | VGU_X_IZIP | VGU_X_MS | VGU_X_WZ))) {
         seterr(err, errlen, "deflate: no setting of the zlib family makes this stream again, and no other exact encoder is known for it");
         return VG_ERR;
     }
@@ -1501,6 +1513,11 @@ int vgu_decode_exact_with(const vgu_decode_args *a, unsigned encoders, vgu_decod
         int x = iz_candidates(a, 0, 0, 1, used, produced, res, err, errlen);
         if (x) return x > 0 ? VG_OK : VG_ERR;
     }
+    /* (arc-oldzip, ZIP 10) WinZip's two configurations, with the window the streams before left */
+    if (encoders & VGU_X_WZ) {
+        int x = iz_candidates(a, 3, 0, (size_t)-1, used, produced, res, err, errlen);
+        if (x) return x > 0 ? VG_OK : VG_ERR;
+    }
     if (encoders & VGU_X_7Z) {
         int x = x7_candidates(a, used, produced, res, err, errlen);
         if (x) return x > 0 ? VG_OK : VG_ERR;
@@ -1512,12 +1529,13 @@ int vgu_decode_exact_with(const vgu_decode_args *a, unsigned encoders, vgu_decod
     if (only7z) seterr(err, errlen, "deflate: no setting of the zlib family makes this stream again, nor 7-Zip's Deflate at -mx5, -mx7, -mx9 or -mx1 (today's or 9.20's)");
     else {
         /* (each encoder tried, named once) */
-        const char *tried[3] = { (encoders & VGU_X_7Z) ? "7-Zip's Deflate at -mx5, -mx7, -mx9 or -mx1 (today's or 9.20's)" : NULL,
+        const char *tried[4] = { (encoders & VGU_X_7Z) ? "7-Zip's Deflate at -mx5, -mx7, -mx9 or -mx1 (today's or 9.20's)" : NULL,
                                  !(encoders & VGU_X_GO) ? NULL : go ? "Go's compress/flate at any level"
                                                                     : "Go's compress/flate (the stream does not end as Go's do)",
-                                 (encoders & VGU_X_IZIP) ? "Info-ZIP's deflate" : NULL };
+                                 (encoders & VGU_X_IZIP) ? "Info-ZIP's deflate" : NULL,
+                                 (encoders & VGU_X_WZ) ? "WinZip's deflate" : NULL };
         seterr(err, errlen, "deflate: no setting of the zlib family makes this stream again");
-        for (int i = 0; i < 3; i++) {
+        for (int i = 0; i < 4; i++) {
             size_t L = strlen(err);
             if (tried[i] && L + strlen(tried[i]) + 8 < errlen) snprintf(err + L, errlen - L, ", nor %s", tried[i]);
         }
@@ -1559,14 +1577,17 @@ static int go_body(const vg_reader *record, uint64_t at, uint64_t end, int *leve
 
 /* a kind 7 or 8 body at record [at, end) */
 static int iz_body(const vg_reader *record, uint64_t at, uint64_t end, int ms, dizip_params *p, uint64_t *produced, uint64_t *used,
-                   unsigned *warm, char *err, size_t errlen)
+                   unsigned *warm, int *carried, char *err, size_t errlen)
 {
-    unsigned char b[9 * 10];
-    /* (MSZIP body version 2: the byte past a block's end and the warm-up before the sizes) */
-    const int nf = ms ? (at < end && end <= record->size && urd(record, at, b, 1) == VG_OK && b[0] == 2 ? 5 : 3) : 9;
+    unsigned char b[14 * 10];
+    /* (MSZIP body version 2: the byte past a block's end and the warm-up before the sizes; arc-oldzip, Info-ZIP body
+     * version 2: the configuration and the carried flag before the sizes) */
+    const int v2 = at < end && end <= record->size && urd(record, at, b, 1) == VG_OK && b[0] == 2;
+    const int nf = ms ? (v2 ? 5 : 3) : v2 ? 14 : 9;
+    *carried = 0;
     size_t n = end - at < sizeof b ? (size_t)(end - at) : sizeof b, i = 0;
     if (at > end || end > record->size || (n && urd(record, at, b, n) != VG_OK)) { seterr(err, errlen, "deflate: an Info-ZIP unit outside its record"); return VG_ERR; }
-    uint64_t v[9];
+    uint64_t v[14];
     for (int k = 0; k < nf; k++) {
         v[k] = 0;
         int ok = 0;
@@ -1578,7 +1599,7 @@ static int iz_body(const vg_reader *record, uint64_t at, uint64_t end, int ms, d
         if (!ok) { seterr(err, errlen, "deflate: an Info-ZIP unit that does not read"); return VG_ERR; }
     }
     if (i != end - at) { seterr(err, errlen, "deflate: an Info-ZIP unit longer than its fields"); return VG_ERR; }
-    if (v[0] != DIZIP_VERSION && !(ms && v[0] == 2)) { seterr(err, errlen, "deflate: an Info-ZIP unit of version %llu, which this build does not make", (unsigned long long)v[0]); return VG_ERR; }
+    if (v[0] != DIZIP_VERSION && v[0] != 2) { seterr(err, errlen, "deflate: an Info-ZIP unit of version %llu, which this build does not make", (unsigned long long)v[0]); return VG_ERR; }
     *warm = 0;   /* (body version 1: the history is the block before or none) */
     if (ms && v[0] == 2) {
         /* (the warm-up field: blocks of warm-up, plus 16 when a match is searched with exactly 3 bytes left) */
@@ -1586,7 +1607,16 @@ static int iz_body(const vg_reader *record, uint64_t at, uint64_t end, int ms, d
         if (v[1] > DIZIP_PAST_BUFFER || w < 1 || w > VGU_MS_WARM_MAX || s3 > 1) { seterr(err, errlen, "deflate: an MSZIP unit whose end byte or warm-up does not read"); return VG_ERR; }
         *p = (dizip_params){ 9, 15, 15, 0, 0, 1, 0, (uint32_t)v[1], (uint32_t)s3 }; *warm = (unsigned)w; *produced = v[3]; *used = v[4];
     } else if (ms) { *p = (dizip_params){ 9, 15, 15, 0, 0, 1, 0, 0, 0 }; *produced = v[1]; *used = v[2]; }
-    else {
+    else if (v2) {
+        /* (arc-oldzip) body version 2: the configuration and the carried flag */
+        for (int k = 1; k <= 6; k++) if (v[k] > 255) { seterr(err, errlen, "deflate: an Info-ZIP unit whose parameters do not read"); return VG_ERR; }
+        for (int k = 7; k <= 10; k++) if (v[k] > 65536) { seterr(err, errlen, "deflate: an Info-ZIP unit whose configuration does not read"); return VG_ERR; }
+        if (v[11] > 1) { seterr(err, errlen, "deflate: an Info-ZIP unit whose window does not read"); return VG_ERR; }
+        *p = (dizip_params){ (uint32_t)v[1], (uint32_t)v[2], (uint32_t)v[3], (uint32_t)v[4], (uint32_t)v[5], 0, (uint32_t)v[6], 0, 0,
+                             (uint32_t)v[7], (uint32_t)v[8], (uint32_t)v[9], (uint32_t)v[10] };
+        *carried = (int)v[11];
+        *produced = v[12]; *used = v[13];
+    } else {
         for (int k = 1; k <= 6; k++) if (v[k] > 255) { seterr(err, errlen, "deflate: an Info-ZIP unit whose parameters do not read"); return VG_ERR; }
         *p = (dizip_params){ (uint32_t)v[1], (uint32_t)v[2], (uint32_t)v[3], (uint32_t)v[4], (uint32_t)v[5], 0, (uint32_t)v[6], 0, 0 };
         *produced = v[7]; *used = v[8];
@@ -1609,6 +1639,8 @@ typedef struct dzcur {
     int nsnap;
     uint64_t spacing, snap_next;
     int bad;
+    int carried;                       /* (arc-oldzip) the window starts as win (a body version 2 unit's carried window) */
+    uint8_t *win;
 } dzcur;
 
 static int dzcur_pull(void *ctx, uint8_t *buf, size_t n)
@@ -1626,7 +1658,7 @@ static void dzcur_reset(dzcur *c)
     c->nsnap = 0;
     c->piece = NULL; c->npiece = 0; c->piece_at = 0;
 }
-static void dzcur_free(dzcur *c) { if (c) { dzcur_reset(c); free(c); } }
+static void dzcur_free(dzcur *c) { if (c) { dzcur_reset(c); free(c->win); free(c); } }
 
 static int dzcur_start(dzcur *c, uint64_t off)
 {
@@ -1640,7 +1672,7 @@ static int dzcur_start(dzcur *c, uint64_t off)
         c->piece_at = dizip_snap_out_pos(c->snap[k]);
     } else {
         c->next = 0;
-        c->e = dizip_new_hist(&c->p, c->hist_n, c->content_n, NULL, dzcur_pull, c);
+        c->e = dizip_new_hist(&c->p, c->hist_n, c->content_n, c->carried ? c->win : NULL, dzcur_pull, c);
         c->piece_at = 0;
     }
     c->piece = NULL;
@@ -2058,13 +2090,15 @@ int vgu_check(vgu_cursor *c, const vg_reader *record, uint64_t rec_at, uint64_t 
         dizip_params p;
         uint64_t produced, used;
         unsigned warm;
-        unsigned char b[9 * 10];
+        int carried;
+        unsigned char b[14 * 10];
         size_t n = rec_end - (rec_at + 1) < sizeof b ? (size_t)(rec_end - (rec_at + 1)) : sizeof b, i = 0;
         if (urd(record, rec_at + 1, b, n) != VG_OK) { seterr(err, errlen, "deflate: a unit outside its record"); return VG_ERR; }
-        const int nf = k == VGU_MSZIP ? (n && b[0] == 2 ? 5 : 3) : 9;   /* (MSZIP body version 2: two fields more) */
+        /* (MSZIP body version 2: two fields more; arc-oldzip, Info-ZIP body version 2: five more) */
+        const int nf = k == VGU_MSZIP ? (n && b[0] == 2 ? 5 : 3) : (n && b[0] == 2 ? 14 : 9);
         for (int f = 0; f < nf && i < n; f++) { while (i < n && (b[i] & 128)) i++; i++; }
         if (i > n) { seterr(err, errlen, "deflate: an Info-ZIP unit that does not read"); return VG_ERR; }
-        return iz_body(record, rec_at + 1, rec_at + 1 + i, k == VGU_MSZIP, &p, &produced, &used, &warm, err, errlen);
+        return iz_body(record, rec_at + 1, rec_at + 1 + i, k == VGU_MSZIP, &p, &produced, &used, &warm, &carried, err, errlen);
     }
     if (k != VGU_FAMILY) { seterr(err, errlen, "deflate: a unit of kind %u, which this build does not know", k); return VG_ERR; }
     vgz_setting s;
@@ -2159,9 +2193,16 @@ int vgu_cursor_open(vgu_cursor *c, const vg_reader *content, const vg_reader *re
         dizip_params p;
         uint64_t produced, used;
         unsigned warm = 0;
+        int carried = 0;
         uint64_t hn = k == VGU_MSZIP ? u->hist_n : 0;
         if (k == VGU_IZIP && u->hist_n) { seterr(err, errlen, "deflate: an Info-ZIP unit with history"); return VG_ERR; }
-        if (iz_body(record, u->rec_at + 1, c->body_end, k == VGU_MSZIP, &p, &produced, &used, &warm, err, errlen) != VG_OK) return VG_ERR;
+        if (iz_body(record, u->rec_at + 1, c->body_end, k == VGU_MSZIP, &p, &produced, &used, &warm, &carried, err, errlen) != VG_OK) return VG_ERR;
+        /* (arc-oldzip) a carried unit needs the window its container's streams before it left; no other takes one */
+        if (carried != (u->izwindow != NULL)) {
+            seterr(err, errlen, carried ? "deflate: an Info-ZIP unit whose window is carried from the streams before it, given none"
+                                        : "deflate: an Info-ZIP unit whose window starts as zeros, given another");
+            return VG_ERR;
+        }
         if (k == VGU_MSZIP && warm) {
             /* (body version 2) the history: whole blocks of the folder (at most VGU_MS_WARM_MAX), the last `warm` used */
             if (hn % 32768 || hn > (uint64_t)VGU_MS_WARM_MAX * 32768u) { seterr(err, errlen, "deflate: an MSZIP unit whose history is not whole blocks of its folder"); return VG_ERR; }
@@ -2170,10 +2211,16 @@ int vgu_cursor_open(vgu_cursor *c, const vg_reader *content, const vg_reader *re
         if (produced != u->content_n || used != u->used) { seterr(err, errlen, "deflate: an Info-ZIP unit whose sizes are not its container's"); return VG_ERR; }
         if (!c->dz && !(c->dz = calloc(1, sizeof *c->dz))) { seterr(err, errlen, "deflate: out of memory"); return VG_ERR; }
         if (c->dz->content != content || c->dz->content_at != u->content_at || c->dz->content_n != u->content_n || c->dz->used != used ||
-            c->dz->hist_n != hn || memcmp(&c->dz->p, &p, sizeof p) != 0 || c->dz->bad) {
+            c->dz->hist_n != hn || memcmp(&c->dz->p, &p, sizeof p) != 0 || c->dz->bad || c->dz->carried != carried ||
+            (carried && memcmp(c->dz->win, u->izwindow, DIZIP_WINDOW) != 0)) {
             dzcur_reset(c->dz);
             c->dz->content = content; c->dz->content_at = u->content_at; c->dz->content_n = u->content_n; c->dz->used = used;
             c->dz->hist_n = hn; c->dz->p = p;
+            c->dz->carried = carried;
+            if (carried) {
+                if (!c->dz->win && !(c->dz->win = malloc(DIZIP_WINDOW))) { seterr(err, errlen, "deflate: out of memory"); return VG_ERR; }
+                memcpy(c->dz->win, u->izwindow, DIZIP_WINDOW);
+            }
             c->dz->spacing = GO_SPACING;
             c->dz->snap_next = GO_SPACING;
             c->dz->bad = 0;

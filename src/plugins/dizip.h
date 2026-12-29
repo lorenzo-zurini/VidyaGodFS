@@ -76,6 +76,13 @@ typedef struct dizip_params {
                               bytes of the block before at the same offsets (a reused 32 KiB input buffer) */
     uint32_t ms_search3;   /* (MSZIP) 1: a match is searched with exactly 3 bytes left in the block (DirectX 7's cabinets);
                               0: only with 4 or more, as cabarc 1997 and the later cabinets */
+    /* (arc-oldzip, 29 December) the lazy match configuration, when it is not the level's own row of Info-ZIP's
+     * configuration_table: all four 0 (the level's), or all four given. WinZip (6 to 8, and its Self-Extractor) is this
+     * code with its own table: "normal" (flags 0) is good 8, lazy 16, nice 258, chain 32; "maximum" (flags 2) is level
+     * 9's row (32, 258, 258, 4096); both lazy, DEFL_UNDETERM, 32 KiB hash and literal buffer, the window carried from
+     * the file before (see dizip_window_after). Found from American McGee's Alice's pk3s, Quake III's point-release
+     * pk3s, Sub Culture's Glide self-extractor and No One Lives Forever's NOLFTools001.exe: every member made again. */
+    uint32_t cfg_good, cfg_lazy, cfg_nice, cfg_chain;
 } dizip_params;
 #define DIZIP_PAST_BUFFER 257u
 
@@ -97,6 +104,21 @@ uint64_t dizip_out_pos(const dizip *e);
 /* The window as the encoder leaves it after the whole stream (what the next file Info-ZIP compresses starts from);
  * valid once dizip_more returned 0. */
 const uint8_t *dizip_window(const dizip *e);
+
+/* (arc-oldzip) The window as Info-ZIP's encoder leaves it after a stream of content_n bytes, made WITHOUT compressing:
+ * only its reads and slides, which depend on the content's size alone (a read always fills the window to its end; the
+ * window slides by WSIZE once the position passes WSIZE + MAX_DIST, which a stream that ends there always does before its
+ * end). window_in: the window before (DIZIP_WINDOW bytes), or NULL for zeros; window_out: DIZIP_WINDOW bytes (it may
+ * be window_in). Equal to dizip_window after the whole stream for every parameter but ms (refused: -1); 0 on success,
+ * -1 when the pull fails. */
+int dizip_window_after(const dizip_params *p, const uint8_t *window_in, uint64_t content_n, dizip_pull_fn pull, void *ctx,
+                       uint8_t *window_out);
+/* The same as bytes come (a container's writer can feed it while it writes a stream's content): the window img
+ * (DIZIP_WINDOW bytes, the window before), dizip_wpush with every byte of the stream in order, then dizip_wend. The same
+ * for a 16-bit first read or not. */
+typedef struct dizip_wstate { uint32_t d; } dizip_wstate;
+void dizip_wpush(uint8_t *img, dizip_wstate *s, const uint8_t *b, size_t n);
+void dizip_wend(uint8_t *img, dizip_wstate *s);
 
 typedef struct dizip_snap dizip_snap;
 dizip_snap *dizip_save(const dizip *e);

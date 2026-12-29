@@ -177,7 +177,8 @@ static int read_rinfo(const ptest_buf *record, rinfo *ri)
         return 1;
     }
     int v5 = record->n >= 40 && (memcmp(record->p + record->n - 40, "VGZIPRC5", 8) == 0 || memcmp(record->p + record->n - 40, "VGZIPRC6", 8) == 0 ||
-                                 memcmp(record->p + record->n - 40, "VGZIPRC8", 8) == 0 || memcmp(record->p + record->n - 40, "VGZIPRC9", 8) == 0);
+                                 memcmp(record->p + record->n - 40, "VGZIPRC8", 8) == 0 || memcmp(record->p + record->n - 40, "VGZIPRC9", 8) == 0 ||
+                                 memcmp(record->p + record->n - 40, "VGZIPR10", 8) == 0);
     int v4 = v5 || (record->n >= 40 && memcmp(record->p + record->n - 40, "VGZIPRC4", 8) == 0);
     if (record->n >= 40 && (memcmp(record->p + record->n - 40, "VGZIPRC2", 8) == 0 || memcmp(record->p + record->n - 40, "VGZIPRC3", 8) == 0 || v4)) {
         const unsigned char *t = record->p + record->n - 40;
@@ -1797,7 +1798,7 @@ static void case_damaged5(void)
             ptest_mem cm, rm;
             vg_reader cr = ptest_reader(&cm, co4.p, co4.n), rr = ptest_reader(&rm, re4.p, re4.n);
             void *en = Z5->encoder_open(&cr, &rr, err, sizeof err);
-            CHECK(en == NULL && strstr(err, zv5 == 5 ? "not a ZIP 5 record" : zv5 == 9 ? "not a ZIP 9 record" : zv5 == 8 ? "not a ZIP 8 record" : "not a ZIP 6 record") && Z5->encoded_size(&cr, &rr, err, sizeof err) == UINT64_MAX);
+            CHECK(en == NULL && strstr(err, zv5 == 5 ? "not a ZIP 5 record" : zv5 == 10 ? "not a ZIP 10 record" : zv5 == 9 ? "not a ZIP 9 record" : zv5 == 8 ? "not a ZIP 8 record" : "not a ZIP 6 record") && Z5->encoded_size(&cr, &rr, err, sizeof err) == UINT64_MAX);
             if (en) Z5->encoder_close(en);
             cr = ptest_reader(&cm, co.p, co.n); rr = ptest_reader(&rm, re.p, re.n);
             en = Z4->encoder_open(&cr, &rr, err, sizeof err);
@@ -2185,7 +2186,7 @@ static void case_v8(uint32_t ver)
     ptest_buf zz = mkzip(e, 6, 0, 0), co, re;
     mk_crc = NULL;
     P = Z8; V = ver;
-    if (round_trip(ver == 9 ? "zip9 crafted (ZIP 8's)" : "zip8 crafted", zz.p, zz.n, &co, &re, 120)) {
+    if (round_trip(ver == 10 ? "zip10 crafted (ZIP 8's)" : ver == 9 ? "zip9 crafted (ZIP 8's)" : "zip8 crafted", zz.p, zz.n, &co, &re, 120)) {
         rinfo ri;
         CHECK(read_rinfo(&re, &ri) && ri.ns == 5 && ri.go == 1 && ri.iz >= 1 && ri.x7 + ri.iz + ri.family + ri.go == 5 && ri.x7 >= 1);
         CHECK(re.n < 400);
@@ -2213,7 +2214,7 @@ static void case_v8(uint32_t ver)
         ptest_mem cm, rm;
         vg_reader cr = ptest_reader(&cm, co.p, co.n), rr = ptest_reader(&rm, re.p, re.n);
         void *en = Z7->encoder_open(&cr, &rr, err, sizeof err);
-        CHECK(en == NULL && strstr(err, ver == 9 ? "not a ZIP 8 record" : "not a ZIP 6 record"));
+        CHECK(en == NULL && strstr(err, ver == 10 ? "not a ZIP 9 record" : ver == 9 ? "not a ZIP 8 record" : "not a ZIP 6 record"));
         if (en) Z7->encoder_close(en);
         rinfo_free(&ri);
         free(co.p); free(re.p);
@@ -2233,7 +2234,7 @@ static void case_v8(uint32_t ver)
         ptest_buf z2 = mkzip(e2, 1, 0, 0);
         mk_crc = NULL;
         P = Z8; V = ver;
-        CHECK(expect_refusal(ver == 9 ? "zip9 refuses stored blocks of 1000 bytes" : "zip8 refuses stored blocks of 1000 bytes", &z2, "Info-ZIP", 0));
+        CHECK(expect_refusal(ver == 10 ? "zip10 refuses stored blocks of 1000 bytes" : ver == 9 ? "zip9 refuses stored blocks of 1000 bytes" : "zip8 refuses stored blocks of 1000 bytes", &z2, "Info-ZIP", 0));
         free(z2.p); free(q.p);
     }
     free(zz.p); free(a.p); free(b.p); free(g.p); free(x.p); free(z.p); free(t);
@@ -2347,6 +2348,145 @@ static void case_v9(void)
     P = keep; V = keepv;
 }
 
+/* ZIP 10 (arc-oldzip): WinZip's deflate, Info-ZIP's lazy deflate with WinZip's configurations (normal: 8, 16, 258, 32;
+ * maximum: level 9's row), DEFL_UNDETERM, 32 KiB hash and literal buffer, the window carried from member to member. The
+ * members below are made in archive order with one window going on (as WinZip's static window does), one of them a
+ * member whose stream the carried window changes (its last match compares the bytes the member before left past its
+ * end: made again with a zero window it is other bytes); a stored member between them; ZIP 9 refuses the archive; ZIP 9
+ * does not open a ZIP 10 record nor ZIP 10 a ZIP 9 one; a ZIP 10 record relabelled ZIP 9 is refused for its body
+ * version 2 units; a unit's carried flag cleared is refused (its window is not the one the streams before left). */
+static ptest_buf deflated_wz(const unsigned char *d, size_t n, int maximum, uint8_t *win)
+{
+    dizip_params p = maximum ? (dizip_params){ 9, 15, 15, 1, 0, 0, 1, 0, 0, 32, 258, 258, 4096 }
+                             : (dizip_params){ 5, 15, 15, 1, 0, 0, 1, 0, 0, 8, 16, 258, 32 };
+    ptest_buf b = { 0 };
+    mpull m = { d, n, 0 };
+    dizip *e = dizip_new(&p, n, win, mpull_fn, &m);
+    for (;;) { const uint8_t *q; size_t k; if (!e || dizip_more(e, &q, &k) <= 0) break; ptest_buf_write(&b, q, k); }
+    if (e && win) memcpy(win, dizip_window(e), DIZIP_WINDOW);
+    dizip_free(e);
+    return b;
+}
+
+static void case_v10(void)
+{
+    const vg_plugin *Z9 = vg_plugin_find("ZIP", 9), *Z10 = vg_plugin_find("ZIP", 10), *keep = P;
+    CHECK(Z9 != NULL && Z10 != NULL && Z10->version == 10);
+    if (!Z9 || !Z10) return;
+    uint32_t keepv = V;
+    char err[256] = "";
+    const size_t T = 400000;
+    unsigned char *t = malloc(T);
+    static const char *const W[] = { "textures/", "models/", "alice ", "queen ", "{\n", "}\n", "map ", "$lightmap ", "rgbGen ", "\t" };
+    uint64_t sd = 2000;
+    for (size_t i = 0; i < T;) { sd = sd * 6364136223846793005ull + 1; const char *w = W[(sd >> 33) % 10]; while (*w && i < T) t[i++] = (unsigned char)*w++; }
+    /* the member the carried window changes: a short text after a member whose bytes past its end repeat its own end
+     * (searched over a few cut points: the first where the zero window makes other bytes) */
+    size_t cut = 0, blen = 0;
+    for (size_t k = 0; k < 400 && !cut; ++k) {
+        size_t c0 = 300000 + k * 97, bl = 150 + (k * 37) % 900;
+        uint8_t *w1 = calloc(1, DIZIP_WINDOW);
+        ptest_buf pa = deflated_wz(t + 200000, c0 - 200000, 0, w1);
+        ptest_buf pb = deflated_wz(t + c0 - 40, bl, 0, w1), pz = deflated_wz(t + c0 - 40, bl, 0, NULL);
+        if (pb.n != pz.n || memcmp(pb.p, pz.p, pb.n) != 0) { cut = c0; blen = bl; }
+        free(pa.p); free(pb.p); free(pz.p); free(w1);
+    }
+    CHECK(cut != 0);
+    if (!cut) { free(t); return; }
+    uint8_t *win = calloc(1, DIZIP_WINDOW);
+    ptest_buf a = deflated_wz(t, 120000, 1, win);                          /* maximum, a whole window and more */
+    ptest_buf b = deflated_wz(t + 200000, cut - 200000, 0, win);           /* normal */
+    ptest_buf c = deflated_wz(t + cut - 40, blen, 0, win);                 /* normal, its end the window's */
+    ptest_buf d = deflated_wz(t + 5000, 3000, 1, win);                     /* maximum, short */
+    free(win);
+    zspec e[5] = { { "pak/a.shader", 0, 8, 2, 20, 0, a.p, a.n, 120000, -1, 0, 0 },
+                   { "pak/b.st", 0, 8, 0, 20, 0, b.p, b.n, cut - 200000, -1, 0, 0 },
+                   { "pak/stored.dat", 0, 0, 0, 10, 0, t + 7, 999, 999, -1, 0, 0 },
+                   { "pak/c.cfg", 0, 8, 0, 20, 0, c.p, c.n, blen, -1, 0, 0 },
+                   { "pak/d.txt", 0, 8, 2, 20, 0, d.p, d.n, 3000, -1, 0, 0 } };
+    uint32_t crcs[5] = { crc_of(t, 120000), crc_of(t + 200000, cut - 200000), crc_of(t + 7, 999), crc_of(t + cut - 40, blen), crc_of(t + 5000, 3000) };
+    mk_crc = crcs;
+    ptest_buf zz = mkzip(e, 5, 0, 0), co, re;
+    mk_crc = NULL;
+    P = Z10; V = 10;
+    if (round_trip("zip10 WinZip members", zz.p, zz.n, &co, &re, 120)) {
+        rinfo ri;
+        /* (the zlib family makes some of them first: zlib and Info-ZIP often agree; the carried one only WinZip's makes) */
+        CHECK(read_rinfo(&re, &ri) && ri.ns == 4 && ri.iz + ri.family == 4 && ri.iz >= 1);
+        CHECK(memcmp(re.p + re.n - 40, "VGZIPR10", 8) == 0);
+        ptest_mem km;
+        vg_reader kr = ptest_reader(&km, re.p, re.n);
+        CHECK(Z10->record_kept && Z10->record_kept(&kr) == 0);
+        kr = ptest_reader(&km, re.p, re.n);
+        CHECK(Z9->record_kept(&kr) == UINT64_MAX);
+        fprintf(stderr, "  zip10 WinZip members: %zu bytes, units: %llu Info-ZIP, %llu family; record %zu\n", zz.n,
+                (unsigned long long)ri.iz, (unsigned long long)ri.family, re.n);
+        /* the third stream (c.cfg) is WinZip's normal with the window carried: a kind 7 unit of body version 2, carried */
+        const sinfo *sc = &ri.s[2];
+        CHECK(sc->kind == 7 && re.p[sc->rec_at + 1] == 2);
+        ptest_mem cm, rm;
+        vg_reader cr = ptest_reader(&cm, co.p, co.n), rr = ptest_reader(&rm, re.p, re.n);
+        void *en = Z9->encoder_open(&cr, &rr, err, sizeof err);
+        CHECK(en == NULL && strstr(err, "not a ZIP 9 record"));
+        if (en) Z9->encoder_close(en);
+        /* relabelled ZIP 9: its body version 2 units refused */
+        ptest_buf bad = { 0 };
+        ptest_buf_write(&bad, re.p, re.n);
+        memcpy(bad.p + bad.n - 40, "VGZIPRC9", 8);
+        cr = ptest_reader(&cm, co.p, co.n); rr = ptest_reader(&rm, bad.p, bad.n);
+        en = Z9->encoder_open(&cr, &rr, err, sizeof err);
+        CHECK(en == NULL && strstr(err, "body version 2"));
+        if (en) Z9->encoder_close(en);
+        free(bad.p);
+        /* its carried flag cleared (the field before the two sizes): the encoder refuses or makes other bytes */
+        {
+            ptest_buf b2 = { 0 };
+            ptest_buf_write(&b2, re.p, re.n);
+            size_t i = sc->rec_at + 1, f = 0;
+            while (f < 11) { if (!(b2.p[i] & 128)) f++; i++; }   /* (past version, 6 parameters, 4 configuration fields) */
+            CHECK(b2.p[i] == 1);
+            b2.p[i] = 0;
+            cr = ptest_reader(&cm, co.p, co.n); rr = ptest_reader(&rm, b2.p, b2.n);
+            en = Z10->encoder_open(&cr, &rr, err, sizeof err);
+            int differs = en == NULL;
+            if (en) {
+                unsigned char *o = malloc(zz.n);
+                differs = Z10->encode(en, 0, o, zz.n, err, sizeof err) != VG_OK || memcmp(o, zz.p, zz.n) != 0;
+                free(o);
+                Z10->encoder_close(en);
+            }
+            CHECK(differs);
+            free(b2.p);
+        }
+        rinfo_free(&ri);
+        free(co.p); free(re.p);
+    }
+    P = Z9; V = 9;
+    CHECK(expect_refusal("zip9 refuses WinZip's carried window", &zz, "no setting of the zlib family", 0));
+    /* ZIP 10 does not open a ZIP 9 record */
+    {
+        ptest_buf p9 = deflated(t, 20000);
+        zspec e9[1] = { { "a.txt", 0, 8, 0, 20, 0, p9.p, p9.n, 20000, -1, 0, 0 } };
+        uint32_t c9[1] = { crc_of(t, 20000) };
+        mk_crc = c9;
+        ptest_buf z9 = mkzip(e9, 1, 0, 0);
+        mk_crc = NULL;
+        free(p9.p);
+        ptest_buf co9, re9;
+        if (round_trip("zip9 zlib member", z9.p, z9.n, &co9, &re9, 4)) {
+            ptest_mem cm, rm;
+            vg_reader cr = ptest_reader(&cm, co9.p, co9.n), rr = ptest_reader(&rm, re9.p, re9.n);
+            void *en = Z10->encoder_open(&cr, &rr, err, sizeof err);
+            CHECK(en == NULL && strstr(err, "not a ZIP 10 record"));
+            if (en) Z10->encoder_close(en);
+            free(co9.p); free(re9.p);
+        }
+        free(z9.p);
+    }
+    free(zz.p); free(a.p); free(b.p); free(c.p); free(d.p); free(t);
+    P = keep; V = keepv;
+}
+
 int main(int argc, char **argv)
 {
     const char *tmp = getenv("TMPDIR");
@@ -2354,6 +2494,16 @@ int main(int argc, char **argv)
     if (!mkdtemp(dir)) { perror(dir); return 2; }
     make_sources();
     fprintf(stderr, "zlib %s (the family was checked with %s)\n", zlibVersion(), VGZ_ZLIB_CHECKED);
+    if (getenv("ZIP_ONLY_V10")) {
+        /* (arc-oldzip: version 10's cases alone, for mutation runs: 5's, 8's and 9's again under it, then its own) */
+        zv5 = 10;
+        case_damaged5(); case_empty5(); case_inherited5();
+        zv5 = 5;
+        case_v8(10);
+        case_v10();
+        if (!getenv("ZIP_KEEP")) sh("rm -rf '%s'", dir);
+        return PTEST_DONE();
+    }
     /* (ZIP_ONLY_V4: version 4's and 5's cases alone, for mutation runs; ZIP_ONLY_V5: version 5's alone) */
     int only6 = getenv("ZIP_ONLY_V6") != NULL;
     int only5 = getenv("ZIP_ONLY_V5") != NULL || only6;
@@ -2443,6 +2593,19 @@ int main(int argc, char **argv)
     case_v8(9);
     fprintf(stderr, "ZIP 9: Microsoft's deflate (Excel's workbooks)\n");
     case_v9();
+    /* ZIP 10: version 5's, 8's and 9's cases again (every exact path of versions 5 to 9), then its own */
+    zv5 = 10;
+    fprintf(stderr, "ZIP 10: damaged members kept as shipped\n");
+    case_damaged5();
+    fprintf(stderr, "ZIP 10: empty members with no compressed bytes\n");
+    case_empty5();
+    fprintf(stderr, "ZIP 10: every exact path of versions 1 to 9\n");
+    case_inherited5();
+    zv5 = 5;
+    fprintf(stderr, "ZIP 10: Go's and Info-ZIP's deflate, as version 8\n");
+    case_v8(10);
+    fprintf(stderr, "ZIP 10: WinZip's deflate, the window carried\n");
+    case_v10();
     V = 2;
     P = vg_plugin_find("ZIP", 2);
     if (!getenv("ZIP_NO_BIG") && !getenv("ZIP_ONLY_V4") && !only5) family_big();

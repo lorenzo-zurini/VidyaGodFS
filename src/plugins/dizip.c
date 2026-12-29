@@ -676,6 +676,12 @@ int dizip_makes(const dizip_params *p)
     if (p->ms > 1 || (p->ms && (p->level != 9 || p->undeterm || p->read16))) return 0;
     if (p->ms_past > DIZIP_PAST_BUFFER || (p->ms_past && !p->ms) || p->ms_search3 > 1 || (p->ms_search3 && !p->ms)) return 0;
     if (p->lazy > 1) return 0;
+    if (p->cfg_good || p->cfg_lazy || p->cfg_nice || p->cfg_chain) {
+        /* (arc-oldzip) a configuration of its own: all four given, each in the range Info-ZIP's code works with */
+        if (p->ms || p->cfg_good < 1 || p->cfg_good > 258 || p->cfg_lazy < 1 || p->cfg_lazy > 258 || p->cfg_nice < 3 ||
+            p->cfg_nice > 258 || p->cfg_chain < 1 || p->cfg_chain > 65536)
+            return 0;
+    }
     return p->level >= 1 && p->level <= 9 && p->hash_bits >= 13 && p->hash_bits <= 15 && p->lit_bits >= 13 && p->lit_bits <= 15 &&
            p->undeterm <= 1 && p->read16 <= 1;
 }
@@ -731,6 +737,10 @@ dizip *dizip_new_hist(const dizip_params *p, uint64_t hist_n, uint64_t content_n
     e->good_match = CONFIG[p->level].good;
     e->nice_match = CONFIG[p->level].nice;
     e->max_chain_length = CONFIG[p->level].chain;
+    if (p->cfg_good) {
+        /* (arc-oldzip) the configuration of its own (WinZip's "normal": 8, 16, 258, 32) */
+        e->good_match = p->cfg_good; e->max_lazy_match = p->cfg_lazy; e->nice_match = (int)p->cfg_nice; e->max_chain_length = p->cfg_chain;
+    }
     if (p->ms) e->max_lazy_match = 32;   /* (MSZIP: good 32, lazy 32, nice 258, chain 4096, found by the oracle's probes) */
     e->strstart = 0;
     e->block_start = 0;
@@ -789,6 +799,45 @@ int dizip_more(dizip *e, const uint8_t **out, size_t *n)
 
 uint64_t dizip_out_pos(const dizip *e) { return e->out_given + e->on; }
 const uint8_t *dizip_window(const dizip *e) { return e->window; }
+
+/* (arc-oldzip) dizip_new's first read, then fill_window's reads and slides as the encoder makes them, with the position
+ * where each fill happens: a fill happens when the lookahead falls under MIN_LOOKAHEAD, so with data to its end at d the
+ * position is above d - MIN_LOOKAHEAD; while the content lasts every read fills the window to its end (d = 2 * WSIZE, or
+ * WSIZE after a 16-bit first read, which the next read fills on to 2 * WSIZE with no slide), so the position then
+ * passes WSIZE + MAX_DIST = 2 * WSIZE - MIN_LOOKAHEAD exactly when d is 2 * WSIZE: the window slides before the next
+ * read. Once the content is read, a fill follows every step to the stream's end (the position reaching d), so the window
+ * slides once more when d >= WSIZE + MAX_DIST. Checked against dizip_window in test_dizip. */
+void dizip_wpush(uint8_t *img, dizip_wstate *s, const uint8_t *b, size_t n)
+{
+    while (n) {
+        if (s->d == 2 * WSIZE) { memcpy(img, img + WSIZE, WSIZE); s->d = WSIZE; }
+        size_t k = 2 * WSIZE - s->d < n ? 2 * WSIZE - s->d : n;
+        memcpy(img + s->d, b, k);
+        s->d += (uint32_t)k; b += k; n -= k;
+    }
+}
+void dizip_wend(uint8_t *img, dizip_wstate *s)
+{
+    if (s->d >= WSIZE + MAX_DIST) memcpy(img, img + WSIZE, WSIZE);
+    s->d = 0;
+}
+int dizip_window_after(const dizip_params *p, const uint8_t *window_in, uint64_t content_n, dizip_pull_fn pull, void *ctx,
+                       uint8_t *window_out)
+{
+    if (!dizip_makes(p) || p->ms) return -1;
+    if (window_in && window_in != window_out) memcpy(window_out, window_in, DIZIP_WINDOW);
+    else if (!window_in) memset(window_out, 0, DIZIP_WINDOW);
+    uint8_t buf[8192];
+    dizip_wstate s = { 0 };
+    while (content_n) {
+        size_t k = content_n < sizeof buf ? (size_t)content_n : sizeof buf;
+        if (pull(ctx, buf, k)) return -1;
+        dizip_wpush(window_out, &s, buf, k);
+        content_n -= k;
+    }
+    dizip_wend(window_out, &s);
+    return 0;
+}
 
 struct dizip_snap { dizip e; };
 

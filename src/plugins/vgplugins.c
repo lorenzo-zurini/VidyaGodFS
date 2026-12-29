@@ -645,6 +645,9 @@ extern const vg_plugin vg_plugin_big4;
 extern const vg_plugin vg_plugin_winhelp3;
 extern const vg_plugin vg_plugin_winhelp4;
 /* (end arc-winhelp) */
+/* arc-oldzip */
+extern const vg_plugin vg_plugin_zip10;
+/* (end arc-oldzip) */
 /* (end archives-1221) */
 const vg_plugin *const vg_plugins[] = {
     &vg_plugin_acbao,
@@ -1118,6 +1121,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_zip7,
     &vg_plugin_zip8,
     &vg_plugin_zip9,
+    &vg_plugin_zip10,
     &vg_plugin_ziploc,
     &vg_plugin_zipseq,
     &vg_plugin_zlibwrap,
