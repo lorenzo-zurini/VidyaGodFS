@@ -71,6 +71,7 @@
 #define BUFN (1u << 20)
 static const unsigned char MAGIC[8] = { 'V', 'G', 'G', 'Z', 'I', 'P', 'R', '1' };
 static const unsigned char MAGIC2[8] = { 'V', 'G', 'G', 'Z', 'I', 'P', 'R', '2' };
+static const unsigned char MAGIC3[8] = { 'V', 'G', 'G', 'Z', 'I', 'P', 'R', '3' };   /* (arc-deflatezoo: GZIP/3) */
 static const unsigned char FINAL_BLOCK[2] = { 0x03, 0x00 };
 
 enum { TR_MADE = 0, TR_RAW = 1, TR_NONE = 2 };
@@ -357,7 +358,7 @@ static void put_index(vbuf *b, const gx *m, uint64_t n, const vgd_checkpoint *cp
     vb_v(b, tail_n);
     vb_v(b, tail_mode);
     unsigned char t[TRAILER];
-    memcpy(t, ver >= 2 ? MAGIC2 : MAGIC, 8);
+    memcpy(t, ver >= 3 ? MAGIC3 : ver >= 2 ? MAGIC2 : MAGIC, 8);
     wr64(t + 8, container_size); wr64(t + 16, content_size); wr64(t + 24, index_at); wr64(t + 32, b->n - start);
     vb_put(b, t, TRAILER);
 }
@@ -366,7 +367,7 @@ static int read_trailer(const vg_reader *record, gindex *x, int ver, char *err, 
 {
     unsigned char t[TRAILER];
     memset(x, 0, sizeof *x);
-    if (record->size < TRAILER || rd(record, record->size - TRAILER, t, TRAILER) != VG_OK || memcmp(t, ver >= 2 ? MAGIC2 : MAGIC, 8) != 0) {
+    if (record->size < TRAILER || rd(record, record->size - TRAILER, t, TRAILER) != VG_OK || memcmp(t, ver >= 3 ? MAGIC3 : ver >= 2 ? MAGIC2 : MAGIC, 8) != 0) {
         seterr(err, errlen, "gzip: the record is not a GZIP %d record", ver); return VG_ERR;
     }
     x->container_size = rd64(t + 8); x->content_size = rd64(t + 16); x->index_at = rd64(t + 24); x->index_n = rd64(t + 32);
@@ -486,7 +487,7 @@ static genc *genc_open(const vg_reader *content, const vg_reader *record, int ve
     for (uint64_t i = 0; i < e->x.n; ++i) {
         char why[512];
         unsigned char kind = 0;
-        if (ver >= 2 && (rd(record, e->x.m[i].unit_at, &kind, 1) != VG_OK || (kind != VGU_FAMILY && kind != VGU_7ZX))) {
+        if (ver >= 2 && (rd(record, e->x.m[i].unit_at, &kind, 1) != VG_OK || (kind != VGU_FAMILY && kind != VGU_7ZX && !(ver >= 3 && (kind == VGU_GOFL || kind == VGU_IZIP))))) {
             seterr(err, errlen, "gzip: member %llu: a GZIP 2 record keeps only family and 7-Zip units (this one is of kind %u)", (unsigned long long)i, kind);
             genc_free(e);
             return NULL;
@@ -676,7 +677,8 @@ static int gzip_decode_v(const vg_reader *c, vg_writer *content_out, vg_writer *
         vgu_decode_args a = { src, s_at, s_n, g->usize, NULL, 0, &content_w, &record_w, rc_.n, cp_push, &cps, zs, NULL, NULL };
         vgu_decode_result res;
         char why[512];
-        if ((ver >= 2 ? vgu_decode_exact_7z(&a, &res, why, sizeof why) : vgu_decode(&a, &res, why, sizeof why)) != VG_OK) {
+        if ((ver >= 3 ? vgu_decode_exact_with(&a, VGU_X_7Z | VGU_X_GO | VGU_X_IZIP, &res, why, sizeof why)
+             : ver >= 2 ? vgu_decode_exact_7z(&a, &res, why, sizeof why) : vgu_decode(&a, &res, why, sizeof why)) != VG_OK) {
             seterr(err, errlen, "gzip: the stream at byte %llu: %s", (unsigned long long)(g->at + g->hdr_n), why); goto done;
         }
         if (res.produced != g->usize || res.used != s_n || res.record_end != rc_.n) {
@@ -823,3 +825,31 @@ const vg_plugin vg_plugin_gzip2 = {
     .record_kept = gzip2_record_kept
 };
 /* (end arc-7zdeflate) */
+
+/* VERSION 3 (arc-deflatezoo, 28 December): version 2's exact paths (the walk, members, open members, headers, trailers
+ * and tail; the zlib family with zlib 1.0's engines and the end-of-content flush; 7-Zip's Deflate), and Go's
+ * compress/flate (unit kind 6) and Info-ZIP's deflate (unit kind 7: GNU gzip's deflate is the same code, and gzip -6 is
+ * its level 6: F.E.A.R.'s fear-linuxserver-1.08.tar.gz made again bit for bit). Layout GZIP/3, trailer "VGGZIPR3";
+ * only version 3 closes it. A stream none makes refuses the file. */
+static int gzip3_decode(const vg_reader *c, vg_writer *content_out, vg_writer *record_out, char *err, size_t errlen)
+{
+    return gzip_decode_v(c, content_out, record_out, 3, err, errlen);
+}
+static uint64_t gzip3_encoded_size(const vg_reader *content, const vg_reader *record, char *err, size_t errlen)
+{
+    return encoded_size_v(content, record, 3, err, errlen);
+}
+static void *gzip3_encoder_open(const vg_reader *content, const vg_reader *record, char *err, size_t errlen)
+{
+    return genc_open(content, record, 3, err, errlen);
+}
+static uint64_t gzip3_record_kept(const vg_reader *record) { return gzip_kept(record, 3); }
+
+const vg_plugin vg_plugin_gzip3 = {
+    VG_PLUGIN_ABI, "GZIP", 3,
+    "gzip file (RFC 1952) as version 2, deflate made again exactly by the zlib family, 7-Zip's Deflate, Go's "
+    "compress/flate or Info-ZIP's and GNU gzip's deflate, else refused",
+    gzip_recognise, gzip_list, gzip3_decode, gzip3_encoded_size, gzip3_encoder_open, gzip_encode, gzip_encoder_close,
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = gzip3_record_kept
+};

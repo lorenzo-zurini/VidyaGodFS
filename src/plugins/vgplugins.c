@@ -617,6 +617,15 @@ extern const vg_plugin vg_plugin_ozlb3;
 extern const vg_plugin vg_plugin_retropak2;
 extern const vg_plugin vg_plugin_rfa3;
 /* (end arc-lzo8) */
+/* arc-deflatezoo */
+extern const vg_plugin vg_plugin_inno3;
+extern const vg_plugin vg_plugin_innoexe4;
+extern const vg_plugin vg_plugin_cab10;
+extern const vg_plugin vg_plugin_zip8;
+extern const vg_plugin vg_plugin_zip9;
+extern const vg_plugin vg_plugin_wise3;
+extern const vg_plugin vg_plugin_gzip3;
+/* (end arc-deflatezoo) */
 /* (end archives-1221) */
 const vg_plugin *const vg_plugins[] = {
     &vg_plugin_acbao,
@@ -675,6 +684,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_cab7,
     &vg_plugin_cab8,
     &vg_plugin_cab9,
+    &vg_plugin_cab10,
     &vg_plugin_casc,
     &vg_plugin_casc2,
     &vg_plugin_ccd,
@@ -778,6 +788,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_gtastrm,
     &vg_plugin_gzip,
     &vg_plugin_gzip2,
+    &vg_plugin_gzip3,
     &vg_plugin_h3lod,
     &vg_plugin_h3lod2,
     &vg_plugin_h3lod3,
@@ -798,9 +809,11 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_ilffres,
     &vg_plugin_inno,
     &vg_plugin_inno2,
+    &vg_plugin_inno3,
     &vg_plugin_innoexe,
     &vg_plugin_innoexe2,
     &vg_plugin_innoexe3,
+    &vg_plugin_innoexe4,
     &vg_plugin_innosetup,
     &vg_plugin_iostore,
     &vg_plugin_iostore2,
@@ -865,7 +878,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_ninjadat,
     &vg_plugin_nrg,
     &vg_plugin_nsis,
-    &vg_plugin_nsis2,   /* arc-lzmazoo */
+    &vg_plugin_nsis2,
     &vg_plugin_nso,
     &vg_plugin_nwn2tex,
     &vg_plugin_nwn2trn,
@@ -1031,6 +1044,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_winhelp2,
     &vg_plugin_wise,
     &vg_plugin_wise2,
+    &vg_plugin_wise3,
     &vg_plugin_wocmp,
     &vg_plugin_wogbin,
     &vg_plugin_wolfaud,
@@ -1071,6 +1085,8 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_zip5,
     &vg_plugin_zip6,
     &vg_plugin_zip7,
+    &vg_plugin_zip8,
+    &vg_plugin_zip9,
     &vg_plugin_ziploc,
     &vg_plugin_zipseq,
     &vg_plugin_zlibwrap,

@@ -2353,7 +2353,7 @@ static int dec_folder(dec *D, uint32_t f)
         size_t nhist = 0, nnext = 0;
         if (!hist || !next) { free(hist); free(next); return fail(D->err, D->errlen, "out of memory"); }
         vg_writer cw = { D, dw_content }, rw = { D, dw_record };
-        int rc = VG_OK;
+        int rc = VG_OK, ms_prev = 0;   /* (version 10: the block before was Microsoft's MSZIP: it is tried first) */
         I->pay_at = D->recn;
         for (uint64_t k = 0; k < F->nblocks && rc == VG_OK; k++) {
             const uint64_t g = F->first + k;
@@ -2367,7 +2367,10 @@ static int dec_folder(dec *D, uint32_t f)
             vgu_decode_result res;
             uint64_t rec0 = D->recn;
             char why[512];
-            if ((D->nofb ? vgu_decode_exact(&a, &res, why, sizeof why) : vgu_decode(&a, &res, why, sizeof why)) != VG_OK) {
+            int dr;
+            if (D->nofb == 2) dr = vgu_decode_exact_with(&a, VGU_X_MS | (ms_prev ? VGU_X_MS_FIRST : 0), &res, why, sizeof why);
+            else dr = D->nofb ? vgu_decode_exact(&a, &res, why, sizeof why) : vgu_decode(&a, &res, why, sizeof why);
+            if (dr != VG_OK) {
                 /* (version 9: the zlib family's units only, the only exact MSZIP path version 8 has) */
                 rc = fail(D->err, D->errlen, "folder %u block %llu: %s", f, (unsigned long long)k, why);
                 break;
@@ -2377,6 +2380,7 @@ static int dec_folder(dec *D, uint32_t f)
             D->seglen[g] = (uint32_t)(res.record_end - rec0);
             D->tail[g] = (uint32_t)(B->cbData - 2 - res.used);
             if (res.kind == VGU_FAMILY) D->nfamily++;
+            ms_prev = res.kind == VGU_MSZIP;
             memcpy(D->blk + 8 + resD, pl, B->cbData);
             if (dec_check_block(D, f, g)) { rc = VG_ERR; break; }
             unsigned char *t = hist; hist = next; next = t;
@@ -2866,6 +2870,31 @@ const vg_plugin vg_plugin_cab9 = {
     "ITSS compressor made again exactly; anything else refused), and a cabinet cut short (its cbCabinet past the end) "
     "refused as \"cut short: the format says N bytes, the file has M\"",
     cab_recognise9, cab_list9, cab_decode9, cab_encoded_size8, cab_encoder_open9, cab_encode, enc_close,
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = cab_record_kept8
+};
+
+/* VERSION 10 (arc-deflatezoo, 28 December): version 9's exact paths (stored folders, the zlib family's MSZIP units,
+ * MAKECAB 1.00's and ITSS's LZX, a set joined, the cut-short refusal), and MSZIP blocks Microsoft's own compressor made
+ * (FCI, cabarc, makecab: dizip.h's MSZIP mode, deflate.h's unit kind 8), each made again from the block before it.
+ * Order per block: the zlib family first, then Microsoft's; once a folder's block was Microsoft's, Microsoft's first for
+ * the next (the family is tried only when it fails), so a Microsoft folder costs one family search, not one a block.
+ * Still refused: a block neither makes (Microsoft's compressor can choose a block's last match by bytes past the block
+ * that its memory held and the cabinet does not: those blocks are refused, and the cabinet with them). The record is
+ * version 9's layout (CAB/6 or CAB/8) with kind 8 units beside kind 2; version 9 cannot open a kind 8 unit's record
+ * in builds before this one (an unknown unit kind). record_kept: 0 for kinds 2 and 8. */
+static int cab_decode10(const vg_reader *container, vg_writer *content, vg_writer *record, char *err, size_t errlen)
+{
+    uint64_t need;
+    if (cab_cut(container, &need)) { vg_cut_short(err, errlen, need, container->size); return VG_ERR; }
+    return cab_decode_vx(container, content, record, 1, err, errlen, 1, 4, 2);
+}
+
+const vg_plugin vg_plugin_cab10 = {
+    VG_PLUGIN_ABI, "CAB", 10,
+    "Microsoft Cabinet (MSCF): as version 9 (no fallback, cut short refused), and MSZIP blocks Microsoft's own compressor "
+    "made, made again exactly from the block before each",
+    cab_recognise9, cab_list9, cab_decode10, cab_encoded_size8, cab_encoder_open9, cab_encode, enc_close,
     0, NULL, NULL, NULL, NULL   /* no side inputs */,
     .record_kept = cab_record_kept8
 };
