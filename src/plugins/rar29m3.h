@@ -17,9 +17,7 @@
  * tables at 32 KiB boundaries, PPM/LZ switches inside a file, the filters, PPM's long match code, several threads) is not
  * made: such a stream comes out different and the caller refuses it.
  *
- * THE INTERFACE. m3e_new for a group, then m3e_file for each file in order (its bytes whole), which gives the file's
- * packed bytes through the callback; m3e_free. The encoder keeps the group's bytes (the window) and its state between
- * files; a group is at most M3E_MAX_GROUP bytes.
+ * THE INTERFACE. m3e_group makes a whole group from its files' bytes; a group is at most M3E_MAX_GROUP bytes.
  */
 #ifndef VG_RAR29M3_H
 #define VG_RAR29M3_H
@@ -36,15 +34,15 @@ enum { M3_LZ = 0, M3_PPM = 1 };
 #define M3E_MAX_GROUP (64u << 20)
 
 typedef struct m3e m3e;
-typedef int (*m3e_out_fn)(void *ctx, const uint8_t *p, size_t n);   /* 0, or nonzero to stop */
+/* a file's packed bytes, whole, as they are made (files in order) */
+typedef int (*m3e_put_fn)(void *ctx, size_t file, const uint8_t *p, size_t n);   /* 0, or nonzero to stop */
 
-/* method 3, 4 or 5 (the file header's 0x33-0x35), dict the dictionary in bytes (64 KiB to 4 MiB, a power of two);
-   NULL when not supported or out of memory */
-m3e *m3e_new(int method, uint32_t dict);
-void m3e_free(m3e *e);
-/* the group's next file: data[0, n) in mode M3_LZ or M3_PPM; last: no file of the group follows it. 0, or -1 (the
-   mode does not apply, the group too large, out of memory, out failed) */
-int m3e_file(m3e *e, const uint8_t *data, size_t n, int mode, int last, m3e_out_fn out, void *ctx);
+/* makes a solid group: method 3, 4 or 5 (the file header's 0x33-0x35), dict the dictionary in bytes (64 KiB to 4 MiB, a
+   power of two), nf files: data[i][0, n[i]) in mode[i] (M3_LZ or M3_PPM, not PPM for -m3). Each file's packed bytes go
+   to put once its last block is written (an LZ block runs on into the next LZ file of the group). 0, or -1 (a mode that
+   does not apply, the group larger than M3E_MAX_GROUP, out of memory, put failed) */
+int m3e_group(int method, uint32_t dict, size_t nf, const uint8_t *const *data, const size_t *n, const int *mode,
+              m3e_put_fn put, void *ctx);
 
 #ifdef __cplusplus
 }

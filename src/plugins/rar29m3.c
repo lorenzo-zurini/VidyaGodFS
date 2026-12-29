@@ -81,7 +81,8 @@
 #define H34BITS 18
 #define CHBITS 22
 #define CHAIN_STEPS 66
-#define CHAIN_GUARD 4096           /* entries of other strings passed over in one walk at most */
+#define CHAIN_GUARD 4096
+#define BTOK 16384u           /* entries of other strings passed over in one walk at most */
 
 static const uint8_t LBITS[28] = { 0,0,0,0,0,0,0,0,1,1,1,1,2,2,2,2,3,3,3,3,4,4,4,4,5,5,5,5 };
 static const uint16_t LBASE[28] = { 0,1,2,3,4,5,6,7,8,10,12,14,16,20,24,28,32,40,48,56,64,80,96,112,128,160,192,224 };
@@ -91,7 +92,8 @@ static const uint8_t DBITS[DC] = {
 static const uint8_t SBITS[8] = { 2,2,3,4,5,6,6,6 };
 static const uint8_t SBASE[8] = { 0,4,8,16,32,64,128,192 };
 
-typedef struct tok { uint16_t sym, len; uint32_t dist; } tok;
+typedef struct tok { uint16_t sym, len; uint32_t dist; } tok;   /* sym FILEEND: a file of the group ends here */
+#define FILEEND 0xFFFFu
 typedef struct cand { int len; uint32_t dist; int rep; } cand;
 
 struct m3e {
@@ -104,6 +106,10 @@ struct m3e {
     int32_t *h3, *h4, *chh, *chp;          /* chh: our bucket heads; chp: links, a ring of `ring` entries */
     uint32_t reps[4], lastlen;
     uint8_t old[HT]; int have_table, last_mode;
+    uint64_t blocks;                       /* LZ blocks the group has written */
+    unsigned weight;                       /* the pending block's entries */
+    size_t cur;                            /* the file whose packed bytes are being written */
+    m3e_put_fn put; void *pctx; int perr;
     uint16_t c256; int l256;
     r3ppm *pm; int ppm_started;
     uint8_t *ob; size_t on, ocap; uint32_t acc; int na; int fail;
@@ -205,6 +211,7 @@ static int sslot(uint32_t v) { int s = 7; while (SBASE[s] > v) s--; return s; }
 /* ---- a block: rar29x.c's writer, with the short-distance codes; endbits: 2 bits (0: 00, 1: 01); save: keep the table
    as the group's last (the junk block after a PPM file does not) ------------------------------------------------- */
 
+static void file_done(m3e *e);
 static void write_block(m3e *e, const tok *t, size_t nt, int endbits, int save)
 {
     int8_t *lsym = malloc(nt ? nt : 1);
@@ -216,7 +223,7 @@ static void write_block(m3e *e, const tok *t, size_t nt, int endbits, int save)
         for (size_t i = 0; i < nt; ++i) {
             const tok *x = &t[i];
             lsym[i] = -1;
-            if (x->sym < 271) continue;
+            if (x->sym < 271 || x->sym == FILEEND) continue;
             uint32_t d = x->dist - 1;
             if (dslot(e, d) <= 9) continue;
             int low = (int)(d & 15);
@@ -225,7 +232,7 @@ static void write_block(m3e *e, const tok *t, size_t nt, int endbits, int save)
                 int n = 0, more = 0;
                 for (size_t j = i + 1; j < nt; ++j) {
                     const tok *y = &t[j];
-                    if (y->sym < 271 || dslot(e, y->dist - 1) <= 9) continue;
+                    if (y->sym < 271 || y->sym == FILEEND || dslot(e, y->dist - 1) <= 9) continue;
                     if (n == 15) { more = 1; break; }
                     if ((int)((y->dist - 1) & 15) != pld) break;
                     n++;
@@ -239,13 +246,14 @@ static void write_block(m3e *e, const tok *t, size_t nt, int endbits, int save)
     }
     for (size_t i = 0; i < nt; ++i) {
         const tok *x = &t[i];
+        if (x->sym == FILEEND) continue;
         f[x->sym]++;
         if (x->sym >= 271) {
             f[NC + dslot(e, x->dist - 1)]++;
             if (lsym[i] >= 0) f[NC + DC + lsym[i]]++;
         } else if (x->sym >= 259 && x->sym <= 262) f[NC + DC + LDC + lslot(x->len - 2u)]++;
     }
-    f[256]++;
+    f[256]++;   /* the end-of-block code counted once, whatever file ends the block holds (two random files, solid) */
     uint8_t L[HT];
     mklens(f, NC, L); mklens(f + NC, DC, L + NC); mklens(f + NC + DC, LDC, L + NC + DC); mklens(f + NC + DC + LDC, RC, L + NC + DC + LDC);
     balign(e);
@@ -296,8 +304,17 @@ static void write_block(m3e *e, const tok *t, size_t nt, int endbits, int save)
     uint16_t mc[NC], dc[DC], lc[LDC], rc[RC];
     const uint8_t *ML = L, *DL = L + NC, *LL = L + NC + DC, *RL = L + NC + DC + LDC;
     mkcodes(ML, NC, mc); mkcodes(DL, DC, dc); mkcodes(LL, LDC, lc); mkcodes(RL, RC, rc);
+    if (save) { memcpy(e->old, L, HT); e->have_table = 1; e->c256 = mc[256]; e->l256 = ML[256]; }
+    else e->have_table = 0;   /* after a PPM file's junk block the next block's table is written whole (an LZ file, two PPM files, solid: the second junk block is the fresh one) */
     for (size_t i = 0; i < nt; ++i) {
         const tok *x = &t[i];
+        if (x->sym == FILEEND) {   /* 256, "new file", "new table" only for the group's last file; zeros to a byte */
+            bput(e, mc[256], ML[256]);
+            bput(e, x->len ? 1u : 0u, 2);
+            balign(e);
+            file_done(e);
+            continue;
+        }
         bput(e, mc[x->sym], ML[x->sym]);
         if (x->sym <= 258) continue;
         if (x->sym <= 262) {
@@ -320,9 +337,10 @@ static void write_block(m3e *e, const tok *t, size_t nt, int endbits, int save)
             } else bput(e, v, bits);
         }
     }
+    if (nt && t[nt - 1].sym == FILEEND) { free(lsym); return; }
     bput(e, mc[256], ML[256]);
-    bput(e, (uint32_t)endbits, 2);
-    if (save) { memcpy(e->old, L, HT); e->have_table = 1; e->c256 = mc[256]; e->l256 = ML[256]; }
+    if (endbits == 2) bput(e, 1, 1);          /* another block of the file follows: "new table" */
+    else bput(e, (uint32_t)endbits, 2);
     free(lsym);
 }
 
@@ -468,19 +486,37 @@ static int put_tok(m3e *e, uint16_t sym, uint16_t len, uint32_t dist)
 
 /* ---- files ---------------------------------------------------------------------------------------------------------- */
 
+/* the pending block: its tokens written with the table they give (a block of 16,384 entries, the group's first 16,383;
+   a token is one entry and a file's end two: random files of 10,000 bytes, solid, put the first block's end 6,464
+   bytes into the second, after 16,381 tokens and one file end) */
+static void flush_block(m3e *e, int more)
+{
+    if (!e->nt) return;
+    write_block(e, e->t, e->nt, more ? 2 : 0, 1);
+    e->blocks++;
+    e->nt = 0; e->weight = 0;
+}
+
+static int add_entry(m3e *e, uint16_t sym, uint16_t len, uint32_t dist, unsigned w)
+{
+    if (put_tok(e, sym, len, dist)) return -1;
+    e->weight += w;
+    if (e->weight >= (e->blocks ? BTOK : BTOK - 1)) flush_block(e, sym != FILEEND);
+    return e->fail ? -1 : 0;
+}
+
 static int lz_file(m3e *e, size_t start, int last)
 {
     const uint8_t *B = e->buf;
     size_t p = start, end = e->fend;
-    e->nt = 0;
     while (p < end) {
         cand A = best_at(e, p);
         insert(e, p);
         if (A.len && !A.rep && p + 1 < end) {
             cand Bc = best_at(e, p + 1);
-            if (Bc.len && lazy(&A, &Bc)) { if (put_tok(e, B[p], 1, 0)) return -1; p++; continue; }
+            if (Bc.len && lazy(&A, &Bc)) { if (add_entry(e, B[p], 1, 0, 1)) return -1; p++; continue; }
         }
-        if (!A.len) { if (put_tok(e, B[p], 1, 0)) return -1; p++; continue; }
+        if (!A.len) { if (add_entry(e, B[p], 1, 0, 1)) return -1; p++; continue; }
         int k = -1;
         for (int i = 0; i < 4; ++i) if (e->reps[i] == A.dist) { k = i; break; }
         uint16_t sym;
@@ -488,17 +524,15 @@ static int lz_file(m3e *e, size_t start, int last)
         else if (k >= 0) sym = (uint16_t)(259 + k);
         else if (A.len == 2) sym = (uint16_t)(263 + sslot(A.dist - 1));
         else sym = (uint16_t)(271 + lslot((uint32_t)A.len - 3u - (A.dist >= 0x2000) - (A.dist >= 0x40000)));
-        if (put_tok(e, sym, (uint16_t)A.len, A.dist)) return -1;
         if (k >= 0) { for (int i = k; i > 0; --i) e->reps[i] = e->reps[i - 1]; }
         else { e->reps[3] = e->reps[2]; e->reps[2] = e->reps[1]; e->reps[1] = e->reps[0]; }
         e->reps[0] = A.dist;
         e->lastlen = (uint32_t)A.len;
         for (size_t q = p + 1; q < p + (size_t)A.len; ++q) insert(e, q);
         p += (size_t)A.len;
+        if (add_entry(e, sym, (uint16_t)A.len, A.dist, 1)) return -1;
     }
-    write_block(e, e->t, e->nt, last ? 1 : 0, 1);
-    balign(e);
-    return e->fail ? -1 : 0;
+    return add_entry(e, FILEEND, (uint16_t)(last ? 1 : 0), 0, 2);
 }
 
 static void ppm_put(void *ctx, uint8_t c) { bput((m3e *)ctx, c, 8); }
@@ -508,6 +542,7 @@ static int ppm_file(m3e *e, size_t start)
     const uint8_t *B = e->buf;
     size_t end = e->fend;
     int order = e->method == 5 ? 8 : 6, mem = e->method == 5 ? 24 : 19;
+    flush_block(e, 0);   /* the LZ block before ends with the last LZ file */
     if (e->last_mode == M3_LZ && e->have_table) { bput(e, e->c256, e->l256); bput(e, 1, 1); }
     balign(e);
     int flags = 0x80 | (order - 1) | (e->ppm_started ? 0 : 0x20);
@@ -518,24 +553,62 @@ static int ppm_file(m3e *e, size_t start)
     e->ppm_started = 1;
     const int esc = 2;
     for (size_t i = start; i < end;) {
+        if ((i & 15) == 0) {   /* group positions: a solid group's later file keeps the first's grid (two NFOs, solid) */
+            /* every 16th byte: a match of 128 bytes or more, the longest the chain gives (nearest on ties), is coded as the
+               escape's match code (No One Lives Forever's readme: four, all at multiples of 16, the longest of 137 to 257
+               bytes; 127 and less stay PPM; ReUnion.nfo: one over a run) */
+            size_t mx = end - i > MAXLEN ? MAXLEN : end - i, bl = 0;
+            uint32_t bd = 0;
+            if (mx >= 128) {
+                int32_t x = e->chh[hch(e, i)];
+                int steps = 0, guard = 0;
+                while (x >= 0 && steps < CHAIN_STEPS) {
+                    size_t qq = (size_t)x;
+                    uint32_t d = (uint32_t)(i - qq);
+                    if (d > e->dict || d >= e->ring) break;
+                    if (memcmp(B + qq, B + i, 5) != 0) { if (++guard > CHAIN_GUARD) break; x = e->chp[qq & (e->ring - 1)]; continue; }
+                    size_t l = mlen(e, i, qq, mx);
+                    if (l > bl) { bl = l; bd = d; } else steps++;
+                    x = e->chp[qq & (e->ring - 1)];
+                }
+            }
+            if (bl >= 128 && bd >= 2) {
+                uint32_t dd = bd - 2;
+                if (r3ppm_enc_char(e->pm, esc) || r3ppm_enc_char(e->pm, 4) || r3ppm_enc_char(e->pm, (int)(dd >> 16 & 255)) ||
+                    r3ppm_enc_char(e->pm, (int)(dd >> 8 & 255)) || r3ppm_enc_char(e->pm, (int)(dd & 255)) || r3ppm_enc_char(e->pm, (int)(bl - 32))) return -1;
+                for (size_t q = i; q < i + bl; ++q) insert(e, q);
+                i += bl;
+                continue;
+            }
+        }
         size_t r = 1;
         while (i + r < end && B[i + r] == B[i] && r < 260) r++;
         if (r3ppm_enc_char(e->pm, B[i])) return -1;
         if (B[i] == esc && r3ppm_enc_char(e->pm, 1)) return -1;
         if (r >= 8) {
             if (r3ppm_enc_char(e->pm, esc) || r3ppm_enc_char(e->pm, 5) || r3ppm_enc_char(e->pm, (int)(r - 5))) return -1;
+            for (size_t q = i; q < i + r; ++q) insert(e, q);
             i += r;
-        } else i++;
+        } else { insert(e, i); i++; }
     }
     if (r3ppm_enc_char(e->pm, esc) || r3ppm_enc_char(e->pm, 2)) return -1;
     r3ppm_enc_flush(e->pm);
     write_block(e, NULL, 0, 1, 0);
     balign(e);
-    for (size_t q = start; q < end; ++q) insert(e, q);
+    file_done(e);
     return e->fail ? -1 : 0;
 }
 
-m3e *m3e_new(int method, uint32_t dict)
+static void m3e_free(m3e *e);
+
+static void file_done(m3e *e)
+{
+    if (!e->fail && !e->perr && e->put && e->put(e->pctx, e->cur, e->ob, e->on)) e->perr = 1;
+    e->on = 0; e->na = 0; e->acc = 0;
+    e->cur++;
+}
+
+static m3e *m3e_new(int method, uint32_t dict)
 {
     if (method < 3 || method > 5 || dict < (64u << 10) || dict > (4u << 20) || (dict & (dict - 1))) return NULL;
     m3e *e = calloc(1, sizeof *e);
@@ -561,7 +634,7 @@ m3e *m3e_new(int method, uint32_t dict)
     return e;
 }
 
-void m3e_free(m3e *e)
+static void m3e_free(m3e *e)
 {
     if (!e) return;
     free(e->buf); free(e->h3); free(e->h4); free(e->chh); free(e->chp); free(e->ob); free(e->t);
@@ -569,25 +642,31 @@ void m3e_free(m3e *e)
     free(e);
 }
 
-int m3e_file(m3e *e, const uint8_t *data, size_t n, int mode, int last, m3e_out_fn out, void *ctx)
+int m3e_group(int method, uint32_t dict, size_t nf, const uint8_t *const *data, const size_t *n, const int *mode,
+              m3e_put_fn put, void *ctx)
 {
-    if (!e || (mode != M3_LZ && mode != M3_PPM) || (mode == M3_PPM && e->method < 4)) return -1;
-    if (n > M3E_MAX_GROUP - e->n) return -1;
-    if (e->n + n + 8 > e->cap) {
-        size_t c = e->cap ? e->cap : 1u << 16;
-        while (c < e->n + n + 8) c *= 2;
-        uint8_t *q = realloc(e->buf, c);
-        if (!q) return -1;
-        e->buf = q; e->cap = c;
+    uint64_t total = 0;
+    for (size_t i = 0; i < nf; ++i) {
+        if ((mode[i] != M3_LZ && mode[i] != M3_PPM) || (mode[i] == M3_PPM && method < 4)) return -1;
+        total += n[i];
     }
-    memcpy(e->buf + e->n, data, n);
-    size_t start = e->n;
-    e->n += n;
-    e->fend = e->n;
-    e->on = 0; e->na = 0; e->acc = 0; e->fail = 0;
-    int rc = mode == M3_LZ ? lz_file(e, start, last) : ppm_file(e, start);
-    e->last_mode = mode;
-    if (rc) return -1;
-    if (out && e->on && out(ctx, e->ob, e->on)) return -1;
-    return 0;
+    if (!nf || total > M3E_MAX_GROUP) return -1;
+    m3e *e = m3e_new(method, dict);
+    if (!e) return -1;
+    e->put = put; e->pctx = ctx;
+    e->buf = malloc((size_t)total + 8);
+    if (!e->buf) { m3e_free(e); return -1; }
+    int rc = 0;
+    for (size_t i = 0; i < nf && !rc; ++i) {
+        if (n[i]) memcpy(e->buf + e->n, data[i], n[i]);
+        size_t start = e->n;
+        e->n += n[i];
+        e->fend = e->n;
+        rc = mode[i] == M3_LZ ? lz_file(e, start, i + 1 == nf) : ppm_file(e, start);
+        e->last_mode = mode[i];
+    }
+    if (!rc) flush_block(e, 0);
+    if (e->fail || e->perr || e->cur != nf) rc = -1;
+    m3e_free(e);
+    return rc;
 }
