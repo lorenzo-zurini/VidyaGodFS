@@ -31,7 +31,7 @@ static unsigned char *codey(size_t n, int seed)
 }
 
 static void damaged_tables(const unsigned char *a, size_t n, const ptest_buf *content, const ptest_buf *record);
-enum { M_STORED = 0, M_V194 = 1, M_HC = 2, M_BROKEN = 3 };
+enum { M_STORED = 0, M_V194 = 1, M_HC = 2, M_BROKEN = 3, M_R131 = 4 };
 typedef struct segspec { const unsigned char *d; size_t dn; int mode; } segspec;
 
 static ptest_buf make_nso_pad(const segspec sp[3], int bad_hash, unsigned pad)
@@ -49,6 +49,7 @@ static ptest_buf make_nso_pad(const segspec sp[3], int bad_hash, unsigned pad)
         unsigned char *o = malloc(cap);
         if (s->mode == M_STORED) memcpy(o, s->d, s->dn);
         else if (s->mode == M_HC) cn = lz4x_r131_hc(x, s->d, s->dn, 9, o, cap);
+        else if (s->mode == M_R131) cn = (size_t)lz4x_r131_fast(x, s->d, s->dn, o, cap);
         else cn = (size_t)lz4x_v194(x, s->d, s->dn, 0, o, cap);
         if (s->mode == M_BROKEN) { cn = cn > 8 ? cn - 5 : cn; }   /* the block cut short */
         if (s->mode != M_STORED) flags |= 1u << i | 8u << i;
@@ -169,6 +170,130 @@ static void synthetic(void)
     free(t); free(ro); free(da);
 }
 
+
+/* ---- version 2 (arc-smallclosed2): no ops, no raw; lz4 r131's default compressor too ---- */
+
+/* lz4 r131's LZ4_compress_default (built from its release as a 64-bit program, the oracle) on 300 bytes of "abcd" with an
+ * "X" every 37: the block it wrote (1.9.4's default writes another, of 251 bytes) */
+static const char KA131[] =
+        "f12b586162636462626363626164636464616261626164626461626161616263646361646363645863646162626362616461"
+        "626261626262646363631400f102626461616362616164636358646463626128005164616364611500f11c62616162636162"
+        "6363616464636163635862646464626363636163636461616363646364636161626164612000f10661616464615863616163"
+        "62646462616164616364637300f10c6364626463626463636261636164626158646362626263616261638200616264626361"
+        "63bb00f2076361646263646163616158636364646364626364646483007164646263646264cb00a163646463636461586163"
+        "05013161616275002164638d00015a00045800506258636164";
+
+static void ka_input(unsigned char in[300])
+{
+    unsigned s = 12345;
+    for (int i = 0; i < 300; ++i) { s = s * 1103515245u + 12345u; in[i] = (unsigned char)"abcd"[(s >> 16) & 3]; if (i % 37 == 0) in[i] = 'X'; }
+}
+
+static uint64_t kept2(const ptest_buf *r)
+{
+    ptest_mem m;
+    vg_reader rr = ptest_reader(&m, r->p, r->n);
+    return P->record_kept(&rr);
+}
+
+static void version2(void)
+{
+    const vg_plugin *P1 = vg_plugin_find("NSO", 1), *P2 = vg_plugin_find("NSO", 2);
+    CHECK(P2 != NULL);
+    if (!P2) return;
+    P = P2; PMAGIC = "VGNSO02";
+    char err[256];
+    ptest_buf c, r;
+    listing l;
+    /* the known answer */
+    {
+        unsigned char in[300], want[275], o[800];
+        ka_input(in);
+        for (int i = 0; i < 275; ++i) { unsigned v; sscanf(KA131 + 2 * i, "%2x", &v); want[i] = (unsigned char)v; }
+        lz4x *x = lz4x_new();
+        long m = lz4x_r131_fast(x, in, 300, o, sizeof o), m4 = lz4x_v194(x, in, 300, 0, o + 400, 400);
+        lz4x_free(x);
+        CHECK(m == 275 && memcmp(o, want, 275) == 0 && m4 == 251);
+    }
+    unsigned char *t = codey(150000, 1), *ro = codey(40000, 2), *da = codey(9000, 3), *sm = codey(30000, 4);
+    /* text by 1.9.4's default, rodata (above 64 KiB: the 32-bit table) and data (below: the 16-bit table) by r131's */
+    {
+        unsigned char *big = codey(90000, 5);
+        segspec sp[3] = { { t, 150000, M_V194 }, { big, 90000, M_R131 }, { sm, 30000, M_R131 } };
+        ptest_buf x = make_nso(sp, -1);
+        CHECK(do_list(x.p, x.n, NULL, &l, err) == VG_OK && l.n == 3);
+        int rt = round_trip("version 2: v194, r131, r131", x.p, x.n, NULL, &c, &r, 120);
+        CHECK(rt);
+        if (rt) {
+            CHECK(member_is(&l, &c, "text", t, 150000) && member_is(&l, &c, "rodata", big, 90000) && member_is(&l, &c, "data", sm, 30000));
+            rseg st = rec_seg(&r, 0), sr = rec_seg(&r, 1), sd = rec_seg(&r, 2);
+            CHECK(st.kind == 1 && sr.kind == 4 && sd.kind == 4 && st.pn == 0 && sr.pn == 0 && sd.pn == 0);
+            CHECK(r.n == 32 + 120 + 0x101 && kept2(&r) == 0 && memcmp(r.p, "VGNSO02", 8) == 0);
+            fprintf(stderr, "  nso 2: %zu bytes, record %zu\n", x.n, r.n);
+            damaged_tables(x.p, x.n, &c, &r);
+            /* a kind changed to version 1's ops: refused, record_kept unreadable */
+            unsigned char kk = r.p[32 + 40 + 4];
+            r.p[32 + 40 + 4] = 2;
+            CHECK(kept2(&r) == UINT64_MAX);
+            ptest_mem cm, rm;
+            vg_reader cr = ptest_reader(&cm, c.p, c.n), rr = ptest_reader(&rm, r.p, r.n);
+            CHECK(P2->encoded_size(&cr, &rr, err, sizeof err) == UINT64_MAX);
+            r.p[32 + 40 + 4] = 1;   /* r131's block called 1.9.4's: not made again */
+            void *e = P2->encoder_open(&cr, &rr, err, sizeof err);
+            unsigned char *o = malloc(x.n);
+            CHECK(!e || P2->encode(e, 0, o, x.n, err, sizeof err) != VG_OK);
+            if (e) P2->encoder_close(e);
+            free(o);
+            r.p[32 + 40 + 4] = kk;
+            free(c.p); free(r.p);
+        }
+        free_listing(&l);
+        /* version 1 keeps r131's blocks as ops; its record is refused by version 2 and the other way round */
+        CHECK(do_decode(x.p, x.n, NULL, &c, &r, err) == VG_OK);
+        P = P1;
+        ptest_buf c1, r1;
+        CHECK(do_decode(x.p, x.n, NULL, &c1, &r1, err) == VG_OK);
+        CHECK(rec_seg(&r1, 1).kind == 2 && kept2(&r1) > 0);
+        ptest_mem cm, rm;
+        vg_reader cr = ptest_reader(&cm, c.p, c.n), rr1 = ptest_reader(&rm, r1.p, r1.n);
+        CHECK(P2->encoded_size(&cr, &rr1, err, sizeof err) == UINT64_MAX);
+        vg_reader rr2 = ptest_reader(&rm, r.p, r.n);
+        CHECK(P1->encoded_size(&cr, &rr2, err, sizeof err) == UINT64_MAX);
+        P = P2;
+        free(c.p); free(r.p); free(c1.p); free(r1.p); free(x.p); free(big);
+    }
+    /* version 1's exact cases carried: 1.9.4's blocks, a stored segment, a wrong hash, an empty segment, bytes between */
+    {
+        segspec sp[3] = { { t, 150000, M_V194 }, { ro, 40000, M_V194 }, { da, 0, M_V194 } };
+        ptest_buf x = make_nso(sp, 1);
+        CHECK(round_trip("version 2: version 1's 1.9.4 blocks and a wrong hash", x.p, x.n, NULL, &c, &r, 60));
+        CHECK(rec_hflags(&r) == 5 && rec_seg(&r, 0).kind == 1 && rec_seg(&r, 1).kind == 1 && kept2(&r) == 0);
+        free(c.p); free(r.p); free(x.p);
+        segspec sq[3] = { { t, 150000, M_V194 }, { ro, 40000, M_R131 }, { da, 9000, M_STORED } };
+        x = make_nso_pad(sq, -1, 0x13);
+        CHECK(round_trip("version 2: padded, stored", x.p, x.n, NULL, &c, &r, 60));
+        CHECK(rec_seg(&r, 2).kind == 0 && rec_seg(&r, 1).kind == 4);
+        free(c.p); free(r.p); free(x.p);
+    }
+    /* another compressor's block (r131's HC) and a broken block: REFUSED (version 1 keeps them) */
+    {
+        segspec sp[3] = { { t, 150000, M_V194 }, { ro, 40000, M_HC }, { da, 9000, M_STORED } };
+        ptest_buf x = make_nso(sp, -1);
+        CHECK(do_decode(x.p, x.n, NULL, &c, &r, err) == VG_ERR && strstr(err, "plugin gap"));
+        free(c.p); free(r.p); free(x.p);
+        segspec sb[3] = { { t, 150000, M_V194 }, { ro, 40000, M_BROKEN }, { da, 9000, M_V194 } };
+        x = make_nso(sb, -1);
+        CHECK(do_decode(x.p, x.n, NULL, &c, &r, err) == VG_ERR);
+        free(c.p); free(r.p);
+        P = P1;
+        CHECK(do_decode(x.p, x.n, NULL, &c, &r, err) == VG_OK);
+        P = P2;
+        free(c.p); free(r.p); free(x.p);
+    }
+    free(t); free(ro); free(da); free(sm);
+    P = P1; PMAGIC = "VGNSO01";
+}
+
 /* every byte of a record's tables changed: refused or bytes, never a crash; the header's sizes never silently wrong */
 static void damaged_tables(const unsigned char *a, size_t n, const ptest_buf *content, const ptest_buf *record)
 {
@@ -237,10 +362,10 @@ static void real(const char *path)
     unsigned char h1[32], h2[32];
     vg_sha256_of(o, f.n, h1); vg_sha256_of(f.p, f.n, h2);
     CHECK(memcmp(h1, h2, 32) == 0);
-    static const char *K[4] = { "stored", "v194", "ops", "RAW" };
+    static const char *K[5] = { "stored", "v194", "ops", "RAW", "r131" };
     char kinds[160];
     int at = 0;
-    for (uint32_t i = 0; i < 3; ++i) { rseg s = rec_seg(&r, i); at += snprintf(kinds + at, sizeof kinds - at, "%s%s %s%s", i ? ", " : "", i == 0 ? "text" : i == 1 ? "rodata" : "data", s.kind < 4 ? K[s.kind] : "?", s.kind == 2 ? "" : ""); if (s.kind == 2) at += snprintf(kinds + at, sizeof kinds - at, " (%llu B)", (unsigned long long)s.pn); }
+    for (uint32_t i = 0; i < 3; ++i) { rseg s = rec_seg(&r, i); at += snprintf(kinds + at, sizeof kinds - at, "%s%s %s%s", i ? ", " : "", i == 0 ? "text" : i == 1 ? "rodata" : "data", s.kind < 5 ? K[s.kind] : "?", s.kind == 2 ? "" : ""); if (s.kind == 2) at += snprintf(kinds + at, sizeof kinds - at, " (%llu B)", (unsigned long long)s.pn); }
     printf("REAL %s | %s | %zu bytes, content %zu | %s | hashes made %u/3 | record %zu (%.4f%%) | decode %.1f MB/s, rebuild %.1f MB/s\n", same ? "EXACT" : "DIFFERS", path, f.n,
            c.n, kinds, __builtin_popcount(rec_hflags(&r)), r.n, 100.0 * r.n / f.n, f.n / 1048576.0 / (t1 - t0 + 1e-9), f.n / 1048576.0 / (t3 - t2 + 1e-9));
     fflush(stdout);
@@ -256,7 +381,13 @@ int main(int argc, char **argv)
     CHECK(P != NULL);
     if (!P) return PTEST_DONE();
     CHECK(P->nsides == 0 && P->decode && strcmp(P->name, "NSO") == 0);
-    if (argc > 1) { for (int i = 1; i < argc; ++i) real(argv[i]); return PTEST_DONE(); }
+    if (argc > 1) {
+        for (int i = 1; i < argc; ++i) real(argv[i]);
+        P = vg_plugin_find("NSO", 2); PMAGIC = "VGNSO02";
+        for (int i = 1; P && i < argc; ++i) real(argv[i]);
+        return PTEST_DONE();
+    }
     synthetic();
+    version2();
     return PTEST_DONE();
 }

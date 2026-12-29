@@ -699,6 +699,80 @@ static long v194_fast(lz4x *x, const u8 *src, size_t n, u8 *out)
     return n < 65547 ? v194_fast_t(x, src, n, out, 1) : v194_fast_t(x, src, n, out, 0);
 }
 
+/* ---- lz4 r131: the fast compressor (LZ4_compress_default on a 64-bit build; arc-smallclosed2) ----------------------
+ * As r131's LZ4_compress_generic with no dictionary: below 65547 bytes a 16-bit table of 8192 entries by a 5-BYTE hash
+ * (r131 hashes 5 bytes for both tables on 64-bit; 1.9.4 hashes 4 for the small one), else a 32-bit table of 4096 by the
+ * same 5-byte hash (as 1.9.4); 64 steps of 1, then 1 more per 64 misses; the search ends once the next place to look
+ * passes the input's end less 12 bytes (1.9.4: less 11). Nintendo's Switch system modules (rtld, the SDK's) were packed
+ * so. */
+static inline __attribute__((always_inline)) long r131_fast_t(lz4x *x, const u8 *src, size_t n, u8 *out, const int small)
+{
+    uint16_t *const t16 = x->ft;
+    uint32_t *const t32 = x->ft;
+#define FH(p) (small ? (uint32_t)(((rd64(p) * 889523592379ull) >> 27) & 0x1FFF) : (uint32_t)(((rd64(p) << 24) * 889523592379ull) >> 52))
+#define FGET(h) (small ? (uint32_t)t16[h] : t32[h])
+#define FPUT(h, i) do { if (small) t16[h] = (uint16_t)(i); else t32[h] = (uint32_t)(i); } while (0)
+    const u8 *ip = src, *anchor = src;
+    const u8 *const iend = src + n;
+    u8 *op = out;
+    if (n >= 13) {
+        const u8 *const mflimit = iend - 12, *const mlimit = iend - 5;
+        FPUT(FH(ip), 0);
+        ++ip;
+        uint32_t fh = FH(ip);
+        for (;;) {
+            const u8 *fip = ip, *m;
+            unsigned step = 1, nb = 64;
+            for (;;) {
+                uint32_t h = fh, cur = (uint32_t)(fip - src), mi = FGET(h);
+                ip = fip;
+                fip += step;
+                step = nb++ >> 6;
+                if (fip > mflimit) goto last;
+                m = src + mi;
+                fh = FH(fip);
+                FPUT(h, cur);
+                if (!small && mi + MAXOFF < cur) continue;
+                if (rd32(m) == rd32(ip)) break;
+            }
+            while (ip > anchor && m > src && ip[-1] == m[-1]) { --ip; --m; }
+            u8 *tok;
+            op = put_head(op, &tok, anchor, (size_t)(ip - anchor), (size_t)(ip - m));
+            for (;;) {
+                size_t mc = count_eq(ip + MINM, m + MINM, mlimit);
+                ip += mc + MINM;
+                op = put_ml(op, tok, mc + MINM);
+                anchor = ip;
+                if (ip > mflimit) goto last;
+                FPUT(FH(ip - 2), ip - 2 - src);
+                uint32_t h = FH(ip), cur = (uint32_t)(ip - src), mi = FGET(h);
+                m = src + mi;
+                FPUT(h, cur);
+                if ((small || mi + MAXOFF >= cur) && rd32(m) == rd32(ip)) {
+                    op = put_head(op, &tok, ip, 0, (size_t)(ip - m));
+                    continue;
+                }
+                break;
+            }
+            fh = FH(++ip);
+        }
+    }
+last:
+    op = put_last(op, anchor, (size_t)(iend - anchor));
+#undef FH
+#undef FGET
+#undef FPUT
+    return (long)(op - out);
+}
+
+long lz4x_r131_fast(lz4x *x, const unsigned char *src, size_t n, unsigned char *out, size_t cap)
+{
+    if (cap < LZ4X_BOUND(n) || n > 0x7E000000u) return -1;
+    if (!x->ft && !(x->ft = malloc(16384))) return -1;
+    memset(x->ft, 0, 16384);
+    return n < 65547 ? r131_fast_t(x, src, n, out, 1) : r131_fast_t(x, src, n, out, 0);
+}
+
 /* ---- lz4 1.9.4: the optimal parser (LZ4HC levels 10-12) --------------------------------------------------------- */
 
 #define OPT_NUM 4096

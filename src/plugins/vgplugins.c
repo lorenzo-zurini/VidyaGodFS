@@ -660,6 +660,8 @@ extern const vg_plugin vg_plugin_is3z2;
 extern const vg_plugin vg_plugin_ufospk2;
 /* (end arc-smallclosed) */
 /* arc-smallclosed2 */
+extern const vg_plugin vg_plugin_nso2;
+extern const vg_plugin vg_plugin_rnc3;
 extern const vg_plugin vg_plugin_yay03;
 /* (end arc-smallclosed2) */
 /* (end archives-1221) */
@@ -931,6 +933,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_nsis,
     &vg_plugin_nsis2,
     &vg_plugin_nso,
+    &vg_plugin_nso2,
     &vg_plugin_nwn2tex,
     &vg_plugin_nwn2trn,
     &vg_plugin_nwnbmu,
@@ -997,6 +1000,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_rff,
     &vg_plugin_rnc,
     &vg_plugin_rnc2,
+    &vg_plugin_rnc3,
     &vg_plugin_rofs,
     &vg_plugin_rofs2,
     &vg_plugin_rolbig,

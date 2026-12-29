@@ -13252,6 +13252,50 @@ TEST(arc_smallclosed2_yay0_v3_through_the_host) {
 }
 
 // ==========================================================================
+// arc-smallclosed2: NSO 2 through the host (src/plugins/nso.c; test/plugins/test_nso.c version2): an NSO whose text is
+// the block lz4 r131's default compressor makes of 300 bytes (lz4x_r131_fast; the known answer is in test_nso.c) and whose
+// rodata is 1.9.4's: listed by segment, made again by CodedSource from the content and a record that keeps nothing; the
+// same NSO with r131's HC block as its rodata is refused by version 2 (version 1 keeps that block's ops).
+// ==========================================================================
+TEST(arc_smallclosed2_nso_r131_through_the_host) {
+    std::vector<uint8_t> T(300), Ro(5000);
+    unsigned S = 12345;
+    for (int I = 0; I < 300; ++I) { S = S * 1103515245u + 12345u; T[I] = uint8_t("abcd"[(S >> 16) & 3]); if (I % 37 == 0) T[I] = 'X'; }
+    for (size_t I = 0; I < Ro.size(); ++I) Ro[I] = uint8_t("rodata words, a few of them "[I % 28] + (I / 700));
+    auto Make = [&](bool Hc) {
+        lz4x *X = lz4x_new();
+        std::vector<uint8_t> A(LZ4X_BOUND(300) + 64), B(LZ4X_BOUND(5000) + 64);
+        long An = lz4x_r131_fast(X, T.data(), T.size(), A.data(), A.size());
+        long Bn = Hc ? long(lz4x_r131_hc(X, Ro.data(), Ro.size(), 9, B.data(), B.size())) : lz4x_v194(X, Ro.data(), Ro.size(), 0, B.data(), B.size());
+        lz4x_free(X);
+        std::vector<uint8_t> F(0x101, 0);
+        auto P32 = [&](size_t At, uint32_t V) { for (int K = 0; K < 4; ++K) F[At + K] = uint8_t(V >> (8 * K)); };
+        F[0] = 'N'; F[1] = 'S'; F[2] = 'O'; F[3] = '0';
+        P32(12, 3);
+        P32(0x10, 0x101); P32(0x18, 300); P32(0x60, uint32_t(An));
+        P32(0x20, uint32_t(0x101 + An)); P32(0x24, 0x1000); P32(0x28, 5000); P32(0x64, uint32_t(Bn));
+        P32(0x30, uint32_t(0x101 + An + Bn)); P32(0x34, 0x3000); P32(0x38, 0); P32(0x68, 0);
+        F.insert(F.end(), A.begin(), A.begin() + An);
+        F.insert(F.end(), B.begin(), B.begin() + Bn);
+        return F;
+    };
+    std::vector<uint8_t> F = Make(false), G = Make(true);
+    NxCoded X = NxRound("NSO", 2, F);
+    CHECK(X.Ok && X.Ms.size() == 3 && NxFind(X.Ms, "text") && NxFind(X.Ms, "rodata") && X.C.size() == 5300);
+    const vg_plugin *P2 = plugins::Find("NSO", 2);
+    CHECK(P2 != nullptr);
+    if (!P2) return;
+    vg_reader Rr = PcReader(X.R);
+    CHECK(P2->record_kept(&Rr) == 0);
+    vg_reader Rd = PcReader(G);
+    PcW Cw, Rw; vg_writer CW{ &Cw, PcW::Put }, RW{ &Rw, PcW::Put };
+    char E[512] = "";
+    CHECK(P2->decode(&Rd, &CW, &RW, E, sizeof E) == VG_ERR);
+    NxCoded Z = NxRound("NSO", 1, G);
+    CHECK(Z.Ok && Z.C.size() == 5300);
+}
+
+// ==========================================================================
 // Plugins that refused real files, through the host (src/plugins: cab.c's version 6, xz.c's version 2; their own tests:
 // test/plugins/test_cab.c test_set, test_xz.c case_delta; chm.c 2 and iscab.c 2 in test_chm.c and test_iscab.c). A
 // cabinet in the middle of a set (NAM's IE4_n.CAB): its first folder continued from the cabinet before (kept, no
