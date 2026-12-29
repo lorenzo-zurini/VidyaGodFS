@@ -284,14 +284,13 @@ int main(int argc, char **argv)
         memset(u3 + 1497, 0, 3);
         {
             uint8_t *wc = calloc(1, DIZIP_WINDOW);
-            ptest_buf q0 = { 0 }, q1 = { 0 }, tmp = { 0 };
+            ptest_buf q0 = { 0 }, q1 = { 0 }, tmp = { 0 }, tmp2 = { 0 };
             raw_wise_w(&tmp, u1, 60000, wc);
-            free(tmp.p); tmp.p = NULL; tmp.n = 0;
-            raw_wise_w(&tmp, u2, 3000, wc);
+            raw_wise_w(&tmp2, u2, 3000, wc);
             raw_wise_w(&q1, u3, 1500, wc);
             raw_wise(&q0, u3, 1500);
             CHECK(q0.n != q1.n || memcmp(q0.p, q1.p, q0.n) != 0);
-            free(q0.p); free(q1.p); free(tmp.p); free(wc);
+            free(q0.p); free(q1.p); free(tmp.p); free(tmp2.p); free(wc);
         }
         file(&w3, u3, 1500, 0);
         g_wise_deflate = 0;
