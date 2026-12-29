@@ -11,6 +11,8 @@
 
 #include "ppc.h"
 
+#include <zlib.h>
+
 /* ---- a small RNC1 writer ---- */
 
 typedef struct wr { ptest_buf b; size_t word; unsigned used; int have; } wr;
@@ -391,6 +393,53 @@ static void case_v3(void)
     P = P1;
 }
 
+/* the pinned packers' streams of inputs made to reach each rule, as CRC-32s and sizes: answers this code gave when it
+ * was checked against Dungeon Keeper's 769 real files (a change of rule changes them) */
+static void make_rule_input(int which, unsigned char *d, size_t n)
+{
+    uint64_t x = 0x9E3779B97F4A7C15ull * (uint64_t)(which + 1);
+    for (size_t i = 0; i < n; ++i) { x ^= x << 13; x ^= x >> 7; x ^= x << 17; d[i] = (unsigned char)(x >> 56); }
+    if (which == 0) {   /* text-like with repeats near every chunk end of both packers */
+        for (size_t i = 0; i < n; ++i) d[i] = (unsigned char)("abcab cabbage, a cab "[(i * 3 + i / 97) % 21]);
+    } else if (which == 1) {   /* runs of zeros, the data ending in one (the compare past the end decides there) */
+        for (size_t i = 0; i < n; ++i) if ((i / 300) % 3 == 0 || i > n - 700) d[i] = 0;
+    } else if (which == 2) {   /* a string at 0 met again 24,586 bytes on, where the first packer's tree starts at 1 */
+        memcpy(d, "UNIQUE", 6); memcpy(d + 24586, "UNIQUE", 6);
+    } else if (which == 3) {   /* 3-byte strings ending every 8,192 bytes and 2-byte ones ending every 12,288 */
+        for (size_t c = 8192; c <= n; c += 8192) { memcpy(d + c - 3, "QRS", 3); memcpy(d + c - 3000, "QRS", 3); }
+        for (size_t c = 12288; c <= n; c += 12288) { d[c - 2] = 'X'; d[c - 1] = 'Y'; d[c - 52] = 'X'; d[c - 51] = 'Y'; memcpy(d + c - 900, "YQRSTU", 6); memcpy(d + c - 1, "YQRSTU", 6); }
+    }
+}
+
+static void case_v3_rules(void)
+{
+    static const struct { int model, which; size_t n; uint32_t crc; size_t len; } R[] = {
+        { 3, 0, 50000, 0x62DEBE48U, 208 }, { 3, 1, 50000, 0xD9603ED8U, 33162 }, { 3, 3, 50000, 0x24760EBCU, 50161 },
+        { 3, 4, 20000, 0x944D37B7U, 20067 }, { 4, 0, 50000, 0xFCD69397U, 247 }, { 4, 1, 50000, 0x222CF43EU, 33190 },
+        { 4, 2, 50000, 0x9446BF04U, 50156 }, { 4, 3, 50000, 0x9B44E807U, 50143 },
+    };
+    unsigned char *d = malloc(60000), *o = malloc(80000);
+    propack *w = propack_new();
+    for (size_t k = 0; k < sizeof R / sizeof *R; ++k) {
+        make_rule_input(R[k].which, d, R[k].n);
+        size_t m = R[k].model == 3 ? propack_build3(w, 0, d, R[k].n, o, 80000) : propack_build(w, PROPACK_FIRST4, 0, NULL, 0, d, R[k].n, NULL, 0, o, 80000);
+        uint32_t crc = (uint32_t)crc32(0, o, (uInt)m);
+        if (getenv("RNC_PRINT_RULES")) printf("        { %d, %d, %zu, 0x%08XU, %zu },\n", R[k].model, R[k].which, R[k].n, crc, m);
+        else CHECK(m == R[k].len && crc == R[k].crc);
+    }
+    /* incompressible bytes: the second packer's first chunk stops at 12,287 bytes (a literal never makes it 12,288) */
+    {
+        make_rule_input(4, d, 20000);
+        size_t m = propack_build3(w, 0, d, 20000, o, 80000);
+        ptest_buf s = { o, m, 80000 }, f = file(&s, 20000, NULL, 0);
+        size_t sz[8], nc = chunk_sizes(&f, sz, 8);
+        CHECK(nc == 2 && sz[0] == 12287);
+        free(f.p);
+    }
+    propack_free(w);
+    free(d); free(o);
+}
+
 int main(int argc, char **argv)
 {
     P = vg_plugin_find("RNC", 1);
@@ -406,5 +455,6 @@ int main(int argc, char **argv)
     case_plugin();
     case_v2();
     case_v3();
+    case_v3_rules();
     return PTEST_DONE();
 }
