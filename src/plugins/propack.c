@@ -137,6 +137,70 @@ static void tree_chunk(propack *w, const unsigned char *d, size_t dn, size_t cs,
     w->bl[ce - cs] = w->bl[ce - cs + 1] = 0;
 }
 
+/* ---- the first packer pinned (model 4; arc-smallclosed2): its finder ----
+ * As tree_insert, with three differences found from the KeeperFX data files (every one of 267 made with no corrections):
+ * the tree holds the 24,575 positions before the chunk (not 24,576); a compare runs to the data's end and one byte
+ * further, that byte being PAD4, so a string that reaches the data's end is not "the same" as another and replaces no
+ * node; and a position's match is the node on its insertion path
+ * that first reaches the longest common length CUT AT THE CHUNK'S END (so near the end the first node reaching the cut
+ * length wins), with no match where 3 bytes or fewer are left in the chunk. */
+#define PAD4 255u
+static inline unsigned b4(const unsigned char *d, size_t dn, size_t i) { return i < dn ? d[i] : PAD4; }
+
+static void tree_insert4(propack *w, const unsigned char *d, size_t dn, size_t base, size_t q, size_t ce, uint32_t *len, uint32_t *dist)
+{
+    int32_t x = (int32_t)(q - base);
+    const size_t lim = dn + 1 - q, cut = ce > q ? ce - q : 0;
+    unsigned b = d[q];
+    w->lt[x] = w->rt[x] = -1;
+    *len = 0; *dist = 0;
+    if (w->root[b] < 0) { w->root[b] = x; w->up[x] = -1 - (int32_t)b; return; }
+    int32_t p = w->root[b];
+    size_t lo = 1, hi = 1, best = 0;
+    for (;;) {
+        size_t i = lo < hi ? lo : hi;
+        const size_t tq = base + (size_t)p;
+        while (i < lim && b4(d, dn, q + i) == b4(d, dn, tq + i)) ++i;
+        w->work++;
+        const size_t ic = i < cut ? i : cut;
+        if (ic > best) { best = ic; *len = (uint32_t)ic; *dist = (uint32_t)(q - tq); }
+        if (i >= lim) {   /* the same as far as the compare goes: x takes p's place */
+            int32_t l = w->lt[p], r = w->rt[p], u = w->up[p];
+            w->lt[x] = l; w->rt[x] = r; w->up[x] = u;
+            if (l >= 0) w->up[l] = x;
+            if (r >= 0) w->up[r] = x;
+            if (u < 0) w->root[-1 - u] = x;
+            else if (w->lt[u] == p) w->lt[u] = x;
+            else w->rt[u] = x;
+            return;
+        }
+        if (b4(d, dn, q + i) > b4(d, dn, tq + i)) {
+            lo = i;
+            if (w->rt[p] < 0) { w->rt[p] = x; w->up[x] = p; return; }
+            p = w->rt[p];
+        } else {
+            hi = i;
+            if (w->lt[p] < 0) { w->lt[p] = x; w->up[x] = p; return; }
+            p = w->lt[p];
+        }
+    }
+}
+
+static void tree_chunk4(propack *w, const unsigned char *d, size_t dn, size_t cs, size_t ce)
+{
+    const size_t base = cs > BACK1 - 1 ? cs - (BACK1 - 1) : 0;
+    uint32_t l, dd;
+    for (int i = 0; i < 256; ++i) w->root[i] = -1;
+    for (size_t q = base; q < cs; ++q) tree_insert4(w, d, dn, base, q, ce, &l, &dd);
+    for (size_t q = cs; q < ce; ++q) {
+        tree_insert4(w, d, dn, base, q, ce, &l, &dd);
+        if (ce - q <= 3) l = 0;
+        w->bl[q - cs] = l;
+        w->bd[q - cs] = l ? dd : 0;
+    }
+    w->bl[ce - cs] = w->bl[ce - cs + 1] = 0;
+}
+
 /* ---- the second packer's finder ---- */
 
 static void chain_reset(propack *w)
@@ -348,7 +412,7 @@ static int emit_chunk(propack *w, int model, const unsigned char *dec, size_t cs
 static void predict(propack *w, int model, const unsigned char *d, size_t dn, size_t r, size_t cs, uint32_t *len, uint32_t *dist)
 {
     *len = 0; *dist = 0;
-    if (model == PROPACK_FIRST) {
+    if (model == PROPACK_FIRST || model == PROPACK_FIRST4) {
         uint32_t l = w->bl[r - cs], l1 = w->bl[r - cs + 1];
         if (l >= 3 && l1 < l + 2) { *len = l; *dist = w->bd[r - cs]; }
     } else {
@@ -378,7 +442,7 @@ static int cr_next(cr *c, uint64_t from)
 size_t propack_build(propack *w, int model, unsigned lead, const uint32_t *chunks, size_t nchunks, const unsigned char *dec,
                      size_t dn, const unsigned char *corr, size_t cn, unsigned char *out, size_t cap)
 {
-    if ((model != PROPACK_FIRST && model != PROPACK_SECOND) || dn > 0x7fffffff) return SIZE_MAX;
+    if ((model != PROPACK_FIRST && model != PROPACK_SECOND && model != PROPACK_FIRST4) || dn > 0x7fffffff) return SIZE_MAX;
     w->work = 0; w->on = 0; w->open = 0; w->oom = 0; w->ni = 0;
     if (model == PROPACK_SECOND) chain_reset(w);
     cr c = { corr, cn, 0, 0, 0, 0, 0 };
@@ -388,9 +452,9 @@ size_t propack_build(propack *w, int model, unsigned lead, const uint32_t *chunk
     size_t r = 0, ch = 0;
     while (r < dn) {
         size_t cs = r, ce;
-        if (model == PROPACK_FIRST) {
+        if (model == PROPACK_FIRST || model == PROPACK_FIRST4) {
             ce = dn - cs < CHUNK1 ? dn : cs + CHUNK1;
-            tree_chunk(w, dec, dn, cs, ce);
+            if (model == PROPACK_FIRST4) tree_chunk4(w, dec, dn, cs, ce); else tree_chunk(w, dec, dn, cs, ce);
         } else {
             if (ch < nchunks) { if (chunks[ch] == 0 || chunks[ch] > dn - cs) return SIZE_MAX; ce = cs + chunks[ch]; }
             else if (ch == nchunks) ce = dn;
@@ -413,7 +477,7 @@ size_t propack_build(propack *w, int model, unsigned lead, const uint32_t *chunk
                 r += len;
             } else { run++; r++; }
         }
-        if (add_item(w, run, 0, 0) || emit_chunk(w, model, dec, cs)) return SIZE_MAX;
+        if (add_item(w, run, 0, 0) || emit_chunk(w, model == PROPACK_FIRST4 ? PROPACK_FIRST : model, dec, cs)) return SIZE_MAX;
     }
     if (c.have || (model == PROPACK_SECOND && ch < nchunks)) return SIZE_MAX;   /* corrections or chunks never used */
     if (w->open) { w->o[w->slot] = (unsigned char)w->word; w->o[w->slot + 1] = (unsigned char)(w->word >> 8); }

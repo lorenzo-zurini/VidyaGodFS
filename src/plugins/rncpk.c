@@ -24,7 +24,8 @@
  * Segments: SR_RAW as in RNC/1 (the 18-byte header, anything after the stream); K_PACK3 (5): the stream, arg the packer:
  * 1 the first packer with no corrections and 2 the second packer with its chunk sizes and no corrections (version 2's
  * exact paths, carried), 3 the second packer pinned (propack.h: no corrections, no chunk sizes; Dungeon Keeper's Steam
- * depot). Its record: the lead byte (the 2 lead bits, plus 4 when the last word was written whole); for packer 2 a varint
+ * depot), 4 the first packer pinned (propack.h; KeeperFX's copy of the DATA, LEVELS and campaign files). A stream whose
+ * chunks are all 8,192 bytes (the last no more) is tried by packers 4, 1, 3 then 2, any other by 3 then 2. Its record: the lead byte (the 2 lead bits, plus 4 when the last word was written whole); for packer 2 a varint
  * count of chunk sizes then each size as a varint (the last chunk is what is left); then the stream's bytes past its last
  * word. record_kept: 0 (every byte a parameter or layout). A stream that does not decode is refused (the file stays
  * whole, as it was shipped). Seeking: a stream is made whole from its start (no restart points; at most SR_MAX_SEG).
@@ -276,7 +277,7 @@ const vg_plugin vg_plugin_rnc2 = {
 
 static int g3_check(const sr_seg *s, char *err, size_t errlen)
 {
-    if (s->kind != K_PACK3 || s->arg < 1 || s->arg > 3 || s->r_n < 1 || s->r_n > s->n) { sr_seterr(err, errlen, "rnc: a segment of a kind version 3 does not write"); return VG_ERR; }
+    if (s->kind != K_PACK3 || s->arg < 1 || s->arg > 4 || s->r_n < 1 || s->r_n > s->n) { sr_seterr(err, errlen, "rnc: a segment of a kind version 3 does not write"); return VG_ERR; }
     return VG_OK;
 }
 
@@ -303,7 +304,7 @@ static int gen3(void *state, sr_src *src, uint64_t i, const sr_seg *s, const uns
         const size_t tn = rn - q;
         if (tn > s->n) goto bad;
         size_t m = s->arg == 3 ? propack_build3(state, rec[0], content, (size_t)s->c_n, out, (size_t)s->n)
-                               : propack_build(state, (int)s->arg, rec[0], ch, (size_t)nch, content, (size_t)s->c_n, NULL, 0, out, (size_t)s->n);
+                               : propack_build(state, (int)s->arg, rec[0], ch, (size_t)nch, content, (size_t)s->c_n, NULL, 0, out, (size_t)s->n);   /* (arg 4: PROPACK_FIRST4) */
         if (m != s->n - tn) goto bad;
         memcpy(out + m, rec + q, tn);
     }
@@ -318,17 +319,10 @@ done:
 
 static const sr_plugin SP3 = { "rnc", { 'V', 'G', 'R', 'N', 'C', '0', '0', '3' }, 3, gen3, g2_new, g2_free, g3_check };
 
-/* the K_PACK3 record for packer `model` (malloc'd; *rn its size), or NULL when the stream does not read as that packer's
- * shape (the first packer's 8,192-byte chunks; any shape for the others) */
-static unsigned char *pack3_record(propack *w, int model, const unsigned char *src, size_t pn, size_t used, const unsigned char *dec,
-                                   size_t dn, size_t *rn)
+/* the K_PACK3 record for packer `model` (malloc'd; *rn its size): the lead byte, the chunk sizes (packer 2), the stream's
+ * bytes past its last word */
+static unsigned char *pack3_record(int model, unsigned lead, const uint32_t *ch, size_t nch, const unsigned char *src, size_t pn, size_t used, size_t *rn)
 {
-    unsigned lead;
-    uint32_t *ch = NULL;
-    size_t nch = 0, cn = 0;
-    unsigned char *corr = NULL;
-    if (propack_corrections(w, model == 3 ? PROPACK_SECOND : model, src, pn, dec, dn, &lead, &ch, &nch, &corr, &cn)) return NULL;
-    free(corr);   /* (the corrections are not used: the packer must make the stream with none) */
     if (model != 2) nch = 0;
     unsigned char *r = malloc(1 + 10 + nch * 5 + (pn - used));
     if (r) {
@@ -338,7 +332,6 @@ static unsigned char *pack3_record(propack *w, int model, const unsigned char *s
         memcpy(r + n, src + used, pn - used); n += pn - used;
         *rn = n;
     }
-    free(ch);
     return r;
 }
 
@@ -356,22 +349,48 @@ static int rnc3_decode(const vg_reader *c, vg_writer *content, vg_writer *record
     size_t wn = 0, used = 0;
     if (rnc1_split(src, (size_t)pn, dec, (size_t)dn, words, &wn, &used)) { sr_seterr(err, errlen, "rnc: the stream does not decode to its %llu bytes", (unsigned long long)dn); goto done; }
     if (sr_raw(b, c, 0, 18, err, errlen) != VG_OK) goto done;
-    /* the pinned second packer first (the most files), then version 2's exact paths */
-    static const int order[3] = { 3, 1, 2 };
-    for (int k = 0; k < 3 && !how; ++k) {
+    /* the stream's shape: its lead bits and chunk sizes; chunks of 8,192 bytes are the first packer's (pinned, else
+     * version 2's), any other the second's (pinned, else version 2's with the chunk sizes) */
+    unsigned lead = 0;
+    int whole = 0;
+    rnc1_item *it = NULL;
+    size_t ni = 0, used2 = 0;
+    uint32_t *ch = NULL;
+    size_t nch = 0;
+    int first_shape = 1;
+    {
+        unsigned char *out = malloc(dn ? (size_t)dn : 1);
+        if (!out || rnc1_items(src, (size_t)pn, out, (size_t)dn, &lead, &it, &ni, &used2, &whole)) { free(out); free(it); sr_seterr(err, errlen, "rnc: the stream's items do not read"); goto done; }
+        free(out);
+        if (whole) lead |= PROPACK_WHOLE;
+        ch = malloc((ni ? ni : 1) * sizeof *ch);
+        if (!ch) { free(it); sr_seterr(err, errlen, "rnc: out of memory"); goto done; }
+        uint64_t r = 0, cs = 0;
+        for (size_t i = 0; i < ni; ++i) {
+            if (it[i].first && i) ch[nch++] = (uint32_t)(r - cs), cs = r;
+            r += (uint64_t)it[i].run + it[i].len;
+        }
+        for (size_t k = 0; k < nch; ++k) if (ch[k] != 8192) first_shape = 0;
+        if (dn - cs > 8192) first_shape = 0;
+        free(it);
+    }
+    static const int both[4] = { 4, 1, 3, 2 }, second[2] = { 3, 2 };
+    const int *order = first_shape ? both : second, norder = first_shape ? 4 : 2;
+    for (int k = 0; k < norder && !how; ++k) {
         size_t prn = 0;
-        unsigned char *pr = pack3_record(w, order[k], src, (size_t)pn, used, dec, (size_t)dn, &prn);
-        if (!pr) continue;
+        unsigned char *pr = pack3_record(order[k], lead, ch, nch, src, (size_t)pn, used, &prn);
+        if (!pr) { free(ch); sr_seterr(err, errlen, "rnc: out of memory"); goto done; }
         int r = sr_check(b, sr_build_count(b), K_PACK3, (uint32_t)order[k], src, pn, dec, dn, pr, prn, err, errlen);
         if (r > 0 && sr_put(b, K_PACK3, (uint32_t)order[k], pn, dec, dn, pr, prn, err, errlen) != VG_OK) r = -1;
         free(pr);
-        if (r < 0) goto done;
+        if (r < 0) { free(ch); goto done; }
         if (r) how = order[k];
     }
+    free(ch);
     if (!how) { sr_seterr(err, errlen, "rnc: no ProPack packer here makes this stream with no corrections (a plugin gap)"); goto done; }
     if (sr_raw(b, c, 18 + pn, c->size - 18 - pn, err, errlen) != VG_OK) goto done;
     rc = sr_finish(b, c->size, err, errlen);
-    if (rc == VG_OK) sr_seterr(err, errlen, "rnc: made again by ProPack's %s", how == 3 ? "second packer (pinned)" : how == 1 ? "first packer" : "second packer with its chunk sizes");
+    if (rc == VG_OK) sr_seterr(err, errlen, "rnc: made again by ProPack's %s", how == 4 ? "first packer (pinned)" : how == 3 ? "second packer (pinned)" : how == 1 ? "first packer" : "second packer with its chunk sizes");
 done:
     sr_build_free(b);
     propack_free(w);

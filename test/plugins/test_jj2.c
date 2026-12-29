@@ -151,6 +151,20 @@ static void version2(unsigned char *const *d, const size_t *n)
         CHECK(P1->encoded_size(&cr, &rr2, err, sizeof err) == UINT64_MAX);
         free(c1.p); free(r1.p); free(cont.p); free(rec.p); free(x.p);
     }
+    /* today's zlib's RLE strategy (no zlib 1.0 or 1.1 engine has it): made by the inherited system-zlib engine */
+    {
+        z_stream zz; memset(&zz, 0, sizeof zz);
+        CHECK(deflateInit2(&zz, 6, Z_DEFLATED, 15, 8, Z_RLE) == Z_OK);
+        ptest_buf z = { 0 };
+        z.p = malloc(compressBound((uLong)n[1])); z.cap = compressBound((uLong)n[1]);
+        zz.next_in = d[1]; zz.avail_in = (uInt)n[1]; zz.next_out = z.p; zz.avail_out = (uInt)z.cap;
+        CHECK(deflate(&zz, Z_FINISH) == Z_STREAM_END);
+        z.n = zz.total_out; deflateEnd(&zz);
+        ptest_buf x = muse(&z, n[1]);
+        CHECK(round_trip("version 2: today's zlib's RLE", x.p, x.n, NULL, &cont, &rec, 30));
+        CHECK(rec_stats(&rec).zfamily == 1 && kept_of(P2, &rec) == 0);
+        free(cont.p); free(rec.p); free(x.p); free(z.p);
+    }
     /* another encoder's stream (literals only, in a fixed block): REFUSED, where version 1 keeps its tokens */
     {
         ptest_buf z = literal_stream(d[0], 2000), x = muse(&z, 2000);

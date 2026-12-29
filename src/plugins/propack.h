@@ -24,6 +24,14 @@
  *   - Chunks close at item boundaries about every 12,288 decoded bytes; where exactly is not inferred, so the record
  *     gives each chunk's decoded size.
  *   - The tables: Huffman as the first packer's, but each join put where the lightest of the two stood.
+ * THE FIRST PACKER PINNED (model 4, propack_build with no corrections; arc-smallclosed2, 12-29: KeeperFX's copy of Dungeon
+ * Keeper's DATA, LEVELS and campaign files, 267 of 267 first-packer files made with none):
+ *   - The tree holds the 24,575 positions before the chunk (not 24,576: the oldest one is never a source).
+ *   - A compare runs to the data's end and one byte past it, a byte (PAD4 in propack.c) no string reaching the end
+ *     shares, so no node is "the same" as a string that reaches the data's end.
+ *   - A position's match is the first node on its path reaching the longest common length CUT AT THE CHUNK'S END (near
+ *     the end of a chunk many nodes reach the cut; the first met wins); no match where 3 bytes or fewer are left.
+ *   - The parse and the tables as the first packer's.
  * THE SECOND PACKER PINNED (model 3; arc-smallclosed2, 12-29: Dungeon Keeper's Steam depot, 478 of its 491 RNC1 files
  * made again with no corrections and no chunk sizes; found from the streams, by differential study of the decisions):
  *   - The match finder: the NEAREST of the longest matches (2 to 4,096 bytes, at most 32,768 back), no search limit at
@@ -55,7 +63,7 @@
 extern "C" {
 #endif
 
-enum { PROPACK_FIRST = 1, PROPACK_SECOND = 2 };
+enum { PROPACK_FIRST = 1, PROPACK_SECOND = 2, PROPACK_FIRST4 = 4 };
 enum { PROPACK_WHOLE = 4 };   /* in lead: the stream's last word written whole even when its bits fit its low byte */
 
 typedef struct propack propack;   /* a work area (about 1 MiB) */
