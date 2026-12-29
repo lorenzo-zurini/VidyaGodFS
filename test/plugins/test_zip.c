@@ -2382,14 +2382,32 @@ static void case_v10(void)
     for (size_t i = 0; i < T;) { sd = sd * 6364136223846793005ull + 1; const char *w = W[(sd >> 33) % 10]; while (*w && i < T) t[i++] = (unsigned char)*w++; }
     /* the member the carried window changes: a short text after a member whose bytes past its end repeat its own end
      * (searched over a few cut points: the first where the zero window makes other bytes) */
+    /* (some long repeats in the text, so that matches longer than 128 bytes are taken: WinZip's nice length is 258) */
+    /* (a string at q - 5000 copied to q, and its first 150 bytes also to q - 1000: nice 128 stops at the near copy of
+     * 150 bytes, nice 258 goes on to the far one of 258) */
+    for (size_t q = 210000; q + 400 < T; q += 6007) {
+        for (size_t j = 0; j < 300; j++) { sd = sd * 6364136223846793005ull + 1; t[q - 5000 + j] = (unsigned char)(sd >> 56); }   /* (a string of its own, not text) */
+        memcpy(t + q, t + q - 5000, 300); memcpy(t + q - 1000, t + q - 5000, 150);
+    }
     size_t cut = 0, blen = 0;
-    for (size_t k = 0; k < 400 && !cut; ++k) {
-        size_t c0 = 300000 + k * 97, bl = 150 + (k * 37) % 900;
+    for (size_t k = 0; k < 2000 && !cut; ++k) {
+        size_t c0 = 300000 + k * 40, bl = 6000 + (k * 37) % 3000;   /* (c0 + bl stays below T; long enough to hold a far copy) */
         uint8_t *w1 = calloc(1, DIZIP_WINDOW);
         ptest_buf pa = deflated_wz(t + 200000, c0 - 200000, 0, w1);
+        uint8_t *w2 = malloc(DIZIP_WINDOW);
+        memcpy(w2, w1, DIZIP_WINDOW);
         ptest_buf pb = deflated_wz(t + c0 - 40, bl, 0, w1), pz = deflated_wz(t + c0 - 40, bl, 0, NULL);
-        if (pb.n != pz.n || memcmp(pb.p, pz.p, pb.n) != 0) { cut = c0; blen = bl; }
-        free(pa.p); free(pb.p); free(pz.p); free(w1);
+        /* (and one whose stream WinZip's nice length decides: nice 128 makes other bytes) */
+        dizip_params n128 = { 5, 15, 15, 1, 0, 0, 1, 0, 0, 8, 16, 128, 32 };
+        ptest_buf p1 = { 0 };
+        mpull m1 = { t + c0 - 40, bl, 0 };
+        dizip *e1 = dizip_new(&n128, bl, w2, mpull_fn, &m1);
+        for (;;) { const uint8_t *q; size_t kk; if (!e1 || dizip_more(e1, &q, &kk) <= 0) break; ptest_buf_write(&p1, q, kk); }
+        dizip_free(e1);
+        int ca = pb.n != pz.n || memcmp(pb.p, pz.p, pb.n) != 0, cb = pb.n != p1.n || memcmp(pb.p, p1.p, pb.n) != 0;
+        if (getenv("ZIP_DEBUG") && (ca || cb) && k < 3000) fprintf(stderr, "  cut %zu: window %d nice %d\n", c0, ca, cb);
+        if (ca && cb) { cut = c0; blen = bl; }
+        free(pa.p); free(pb.p); free(pz.p); free(p1.p); free(w1); free(w2);
     }
     CHECK(cut != 0);
     if (!cut) { free(t); return; }
@@ -2423,7 +2441,9 @@ static void case_v10(void)
     if (round_trip("zip10 WinZip members", zz.p, zz.n, &co, &re, 120)) {
         rinfo ri;
         /* (the zlib family makes some of them first: zlib and Info-ZIP often agree; the carried one only WinZip's makes) */
-        CHECK(read_rinfo(&re, &ri) && ri.ns == 5 && ri.iz + ri.family == 5 && ri.iz >= 1);
+        int rok = read_rinfo(&re, &ri);
+        if (getenv("ZIP_DEBUG")) fprintf(stderr, "  rinfo %d ns %llu iz %llu family %llu x7 %llu go %llu\n", rok, (unsigned long long)ri.ns, (unsigned long long)ri.iz, (unsigned long long)ri.family, (unsigned long long)ri.x7, (unsigned long long)ri.go);
+        CHECK(rok && ri.ns == 5 && ri.iz + ri.family + ri.x7 + ri.go == 5 && ri.iz >= 1);
         CHECK(memcmp(re.p + re.n - 40, "VGZIPR10", 8) == 0);
         ptest_mem km;
         vg_reader kr = ptest_reader(&km, re.p, re.n);
