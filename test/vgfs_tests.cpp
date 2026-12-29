@@ -12872,7 +12872,7 @@ static std::vector<uint8_t> DzEncode(const std::string &T, int Which)
     return O;
 }
 
-TEST(arc_deflatezoo_gzip3_zip8_zip9_cab10_cab11_through_the_host) {
+TEST(arc_deflatezoo_gzip3_zip8_zip9_cab10_cab11_zlibwrap3_through_the_host) {
     std::mt19937 R(11);
     std::string T;
     static const char *const W[] = { "europa ", "dlc ", "gzip ", "fear ", "server ", "cabinet ", "directx ", "go\n" };
@@ -13004,6 +13004,24 @@ TEST(arc_deflatezoo_gzip3_zip8_zip9_cab10_cab11_through_the_host) {
     // CAB 11: the same cabinet (every path of CAB 10), its Microsoft units of body version 2
     NxCoded C11 = NxRound("CAB", 11, C);
     CHECK(C11.Ok && C11.C == Cb.C && C11.R.size() < 220);
+    // ZLIBWRAP 3: a header and a zlib stream zlib 1.0's decisions made (Claw's levels), nothing kept
+    {
+        std::vector<uint8_t> W = { 'W', 'W', 'D', 0, 0, 0, 0, 0, 0x78, 0x9C };
+        std::vector<uint8_t> Z1(T.size() + 1000);
+        vgzold *H = vgzold_new(6, 15, 8, 0, 0);
+        const unsigned char *Ip = (const unsigned char *)T.data();
+        unsigned In = unsigned(T.size()), On = unsigned(Z1.size());
+        unsigned char *Op = Z1.data();
+        vgzold_deflate(H, &Ip, &In, &Op, &On, Z_FINISH);
+        vgzold_free(H);
+        W.insert(W.end(), Z1.begin(), Z1.begin() + (Z1.size() - On));
+        const uLong Ad = adler32(adler32(0, nullptr, 0), (const Bytef *)T.data(), uInt(T.size()));
+        for (int I = 3; I >= 0; --I) W.push_back(uint8_t(Ad >> (8 * I)));
+        NxCoded Zw = NxRound("ZLIBWRAP", 3, W);
+        CHECK(Zw.Ok && Zw.C.size() == T.size() && std::memcmp(Zw.C.data(), T.data(), T.size()) == 0);
+        CHECK(Zw.R.size() < 200);
+        if (!Zw.Ok || Zw.R.size() >= 200) fprintf(stderr, "  ZLIBWRAP 3: ok %d, content %zu, record %zu\n", int(Zw.Ok), Zw.C.size(), Zw.R.size());
+    }
 }
 
 // ==========================================================================
