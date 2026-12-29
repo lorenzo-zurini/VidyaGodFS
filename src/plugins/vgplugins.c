@@ -670,6 +670,9 @@ extern const vg_plugin vg_plugin_xcompress2;
 /* arc-chm */
 extern const vg_plugin vg_plugin_chm4;
 /* (end arc-chm) */
+/* arc-vise */
+extern const vg_plugin vg_plugin_vise2;
+/* (end arc-vise) */
 /* (end archives-1221) */
 const vg_plugin *const vg_plugins[] = {
     &vg_plugin_acbao,
@@ -1098,6 +1101,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_vfs4a4,
     &vg_plugin_vgdelta,
     &vg_plugin_vise,
+    &vg_plugin_vise2,   /* arc-vise */
     &vg_plugin_wad,
     &vg_plugin_wad2,
     &vg_plugin_wavseq,

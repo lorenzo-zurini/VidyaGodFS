@@ -20,6 +20,10 @@ vgzold *vgzold_new(int level, int wbits, int memlevel, int strategy, int cap);
  * index 0 matchable (Microsoft's deflate), notrunc leaves out zlib 1.0's block truncation (zlib 1.2 and later). With
  * cap 1, nil1 0 and notrunc 1 it is zlib 1.4's deflate, unchanged. */
 vgzold *vgzold_new_ex(int level, int wbits, int memlevel, int strategy, int cap, int nil1, int notrunc);
+/* (arc-vise) the same with gzip's hash of 2^hash_bits entries (hash_bits at most memlevel + 7) in place of zlib's
+ * memlevel + 7, and good_match (the length past which the chain is cut to a quarter) set to good: MindVision VISE's
+ * deflate is level 9, memlevel 9's 32 KiB symbol buffer, a 15-bit hash and good 258 (vised.h). NULL as vgzold_new. */
+vgzold *vgzold_new_hash(int level, int wbits, int memlevel, int strategy, int cap, int nil1, int notrunc, int hash_bits, int good);
 /* deflateSetDictionary */
 int vgzold_dict(vgzold *z, const unsigned char *dict, unsigned n);
 /* one deflate() call: consumes from *in (*in_n left after), writes to out (*out_n: room before, left after) */

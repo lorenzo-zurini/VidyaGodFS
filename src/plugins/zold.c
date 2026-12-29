@@ -105,6 +105,21 @@ vgzold *vgzold_new_ex(int level, int wbits, int memlevel, int strategy, int cap,
     return h;
 }
 
+vgzold *vgzold_new_hash(int level, int wbits, int memlevel, int strategy, int cap, int nil1, int notrunc, int hash_bits, int good)
+{
+    if (hash_bits < 8 || hash_bits > memlevel + 7 || good < 0 || good > 258) return NULL;
+    vgzold *h = vgzold_new_ex(level, wbits, memlevel, strategy, cap, nil1, notrunc);
+    if (!h) return NULL;
+    deflate_state *s = (deflate_state *)h->z.state;
+    /* (the head table was made and cleared for memLevel + 7 bits: a smaller hash uses its first entries) */
+    s->hash_bits = (uInt)hash_bits;
+    s->hash_size = 1u << s->hash_bits;
+    s->hash_mask = s->hash_size - 1;
+    s->hash_shift = (s->hash_bits + MIN_MATCH - 1) / MIN_MATCH;
+    s->good_match = (uInt)good;
+    return h;
+}
+
 int vgzold_dict(vgzold *h, const unsigned char *dict, unsigned n) { return deflateSetDictionary(&h->z, dict, n); }
 
 int vgzold_deflate(vgzold *h, const unsigned char **in, unsigned *in_n, unsigned char **out, unsigned *out_n, int flush)

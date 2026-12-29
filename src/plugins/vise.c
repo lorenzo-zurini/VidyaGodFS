@@ -20,9 +20,22 @@
  * header and the block), per file SR_RAW (its header) and K_DEFLATE (3: arg = the stream's bytes; the record the
  * unit's bytes), SR_RAW (the catalog and the trailer). A file whose data does not inflate is SR_RAW and not listed.
  *
+ * VERSION 2 (arc-vise, 12-29; RECORD LAYOUT VISE/2, trailer magic "VGVISE02"): no fallback. Each file's stream is made
+ * again by VISE's own deflate (vised.h: zlib 1.0's deflate at level 9 with gzip's 15-bit hash, a 32 KiB symbol buffer and
+ * no good-match cut, found from the streams) as kind K_VISEZ (4): arg the padding (the data is the stream padded with one
+ * zero byte to an even length, then swapped in pairs: arg 1 when that byte is there, else 0), no record bytes. A stream
+ * VISE's deflate does not make but the zlib family does keeps VISE 1's path (K_DEFLATE with a family unit: settings and
+ * CRCs only); a stream neither makes exactly refuses the installer (no tokens, no model). A file whose data does not
+ * inflate (damaged as shipped) is SR_STORED: its bytes as they are, a member of its own. The catalog and script in the
+ * clear (everything after the files up to the 8-byte trailer) is SR_STORED too, the member "vise.catalog" (VISE 1 kept it
+ * raw in the record: 701 KB of Project IGI's 714 KB record). MEMBERS: "stub.exe", every file by its name (the inflated
+ * bytes, or the stored ones), and "vise.catalog". record_kept: 0 (the header, block, file headers and the
+ * catalog in the clear are layout), UINT64_MAX when the record does not read.
+ *
  * Bounds: at most 4096 files, the block found within 4 KiB of the header, every size inside the file.
  */
 #include "deflate.h"
+#include "vised.h"
 #include "pehdr.h"
 #include "segrec.h"
 #include "vgplugin.h"
@@ -35,6 +48,8 @@
 #define WHO "vise"
 #define MAXF 4096u
 #define K_DEFLATE SR_CODED
+#define VISE2_CATALOG "vise.catalog"   /* VISE 2's member: the catalog and script in the clear (to the trailer) */
+#define K_VISEZ (SR_CODED + 1)   /* VISE/2: VISE's own deflate (vised.h); arg the zero pad byte (0 or 1) */
 
 static uint32_t le32(const unsigned char *p) { return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24; }
 
@@ -179,8 +194,33 @@ static int gen(void *state, sr_src *src, uint64_t i, const sr_seg *s, const unsi
 
 static const sr_plugin SP = { WHO, { 'V', 'G', 'V', 'I', 'S', 'E', '0', '1' }, 1, gen, g_new, g_free, g_check };
 
+/* ---- VISE/2 ---- */
+static int g_check2(const sr_seg *s, char *err, size_t errlen)
+{
+    if (s->kind == K_DEFLATE) return g_check(s, err, errlen);
+    if (s->kind != K_VISEZ || s->arg > 1 || s->arg >= s->n || s->r_n != 0) { sr_seterr(err, errlen, WHO ": a segment's sizes do not fit its kind (VISE/2)"); return VG_ERR; }
+    return VG_OK;
+}
+/* the data of a K_VISEZ segment: VISE's stream of the content, the pad byte, swapped in pairs; VG_OK or VG_ERR */
+static int visez_make(const unsigned char *content, uint64_t c_n, uint32_t pad, unsigned char *out, uint64_t n)
+{
+    size_t m = vised_encode(content, (size_t)c_n, out, (size_t)n);
+    if (m == SIZE_MAX || m + pad != n) return VG_ERR;
+    if (pad) out[m] = 0;
+    for (uint64_t k = 0; k + 1 < n; k += 2) { unsigned char x = out[k]; out[k] = out[k + 1]; out[k + 1] = x; }
+    return VG_OK;
+}
+static int gen2(void *state, sr_src *src, uint64_t i, const sr_seg *s, const unsigned char *content, const unsigned char *rec,
+                unsigned char *out, char *err, size_t errlen)
+{
+    if (s->kind == K_DEFLATE) return gen(state, src, i, s, content, rec, out, err, errlen);
+    if (visez_make(content, s->c_n, s->arg, out, s->n) != VG_OK) { sr_seterr(err, errlen, WHO ": a file's stream is not made again by VISE's deflate"); return VG_ERR; }
+    return VG_OK;
+}
+static const sr_plugin SP2 = { WHO, { 'V', 'G', 'V', 'I', 'S', 'E', '0', '2' }, 2, gen2, g_new, g_free, g_check2 };
+
 /* one file's data as a unit: VG_OK with its content, record and stream length, or VG_ERR (not a stream) */
-static int unit(const vg_reader *c, const vfile *f, vgz_search *zs, mb *cont, mb *rec, uint64_t *used)
+static int unit(const vg_reader *c, const vfile *f, vgz_search *zs, mb *cont, mb *rec, uint64_t *used, int *kind)
 {
     swr s = { c, f->at, f->n };
     vg_reader sr = { &s, f->n, sw_read };
@@ -191,6 +231,7 @@ static int unit(const vg_reader *c, const vfile *f, vgz_search *zs, mb *cont, mb
     cont->n = rec->n = 0;
     if (vgu_decode(&ua, &res, why, sizeof why) != VG_OK || cont->oom || rec->oom) { if (getenv("VISE_DEBUG")) fprintf(stderr, "vise: %s: %s\n", f->name, why); return VG_ERR; }
     *used = res.used;
+    if (kind) *kind = res.kind;
     return VG_OK;
 }
 
@@ -206,7 +247,7 @@ static int vise_list(const vg_reader *c, vg_member_fn fn, void *user, char *err,
     uint64_t cat = A.E;
     for (uint32_t i = 0; i < A.nf; ++i) {
         uint64_t used;
-        if (unit(c, &A.f[i], NULL, &cont, &rec, &used) != VG_OK) continue;
+        if (unit(c, &A.f[i], NULL, &cont, &rec, &used, NULL) != VG_OK) continue;
         if (sr_list_add(l, (const unsigned char *)A.f[i].name, A.f[i].name_n, cat, cont.n, err, errlen) != VG_OK) goto out;
         cat += cont.n;
     }
@@ -236,7 +277,7 @@ static int vise_decode(const vg_reader *c, vg_writer *content, vg_writer *record
         if (sr_raw(b, c, f->hdr, f->at - f->hdr, err, errlen) != VG_OK) goto out;
         uint64_t used;
         int r = 0;
-        if (unit(c, f, zs, &cont, &rec, &used) == VG_OK && used <= UINT32_MAX) {
+        if (unit(c, f, zs, &cont, &rec, &used, NULL) == VG_OK && used <= UINT32_MAX) {
             free(orig);
             if (!(orig = malloc((size_t)f->n)) || sr_rd(c, f->at, orig, (size_t)f->n) != VG_OK) { sr_seterr(err, errlen, WHO ": out of memory"); goto out; }
             r = sr_check(b, sr_build_count(b), K_DEFLATE, (uint32_t)used, orig, f->n, cont.p, cont.n, rec.p, rec.n, err, errlen);
@@ -247,6 +288,101 @@ static int vise_decode(const vg_reader *c, vg_writer *content, vg_writer *record
     }
     if (sr_raw(b, c, A.end, c->size - A.end, err, errlen) != VG_OK) goto out;
     rc = sr_finish(b, c->size, err, errlen);
+out:
+    sr_build_free(b);
+    vgz_search_free(zs);
+    free(cont.p); free(rec.p); free(orig);
+    varc_free(&A);
+    return rc;
+}
+
+/* ---- VISE 2: exact or refused ---------------------------------------------------------------------------------- */
+
+static int vise2_list(const vg_reader *c, vg_member_fn fn, void *user, char *err, size_t errlen)
+{
+    varc A;
+    if (read_vise(c, &A) != VG_OK) { sr_seterr(err, errlen, WHO ": not a VISE installer (ESIV)"); return VG_ERR; }
+    int rc = VG_ERR;
+    sr_list *l = sr_list_new();
+    mb cont = { 0 }, rec = { 0 };
+    if (!l) { sr_seterr(err, errlen, WHO ": out of memory"); goto out; }
+    if (sr_list_add(l, (const unsigned char *)"stub.exe", 8, 0, A.E, err, errlen) != VG_OK) goto out;
+    uint64_t cat = A.E;
+    for (uint32_t i = 0; i < A.nf; ++i) {
+        uint64_t used, n = A.f[i].n;
+        if (unit(c, &A.f[i], NULL, &cont, &rec, &used, NULL) == VG_OK) n = cont.n;
+        if (sr_list_add(l, (const unsigned char *)A.f[i].name, A.f[i].name_n, cat, n, err, errlen) != VG_OK) goto out;
+        cat += n;
+    }
+    /* the installer's catalog and script in the clear, to the trailer */
+    if (A.end < c->size - 8 && sr_list_add(l, (const unsigned char *)VISE2_CATALOG, sizeof VISE2_CATALOG - 1, cat, c->size - 8 - A.end, err, errlen) != VG_OK) goto out;
+    rc = sr_list_emit(l, fn, user, err, errlen);
+out:
+    sr_list_free(l);
+    free(cont.p); free(rec.p);
+    varc_free(&A);
+    return rc;
+}
+
+static int vise2_decode(const vg_reader *c, vg_writer *content, vg_writer *record, char *err, size_t errlen)
+{
+    if (err && errlen) err[0] = 0;
+    varc A;
+    if (read_vise(c, &A) != VG_OK) { sr_seterr(err, errlen, WHO ": not a VISE installer (ESIV)"); return VG_ERR; }
+    int rc = VG_ERR;
+    sr_build *b = sr_build_new(&SP2, content, record, NULL, 0, err, errlen);
+    vgz_search *zs = vgz_search_new();
+    mb cont = { 0 }, rec = { 0 };
+    unsigned char *orig = NULL;
+    uint64_t own = 0, fam = 0, damaged = 0;
+    if (!b || !zs) { if (b) sr_seterr(err, errlen, WHO ": out of memory"); goto out; }
+    if (sr_stored(b, c, 0, A.E, err, errlen) != VG_OK) goto out;
+    if (sr_raw(b, c, A.E, A.first - A.E, err, errlen) != VG_OK) goto out;
+    for (uint32_t i = 0; i < A.nf; ++i) {
+        const vfile *f = &A.f[i];
+        if (sr_raw(b, c, f->hdr, f->at - f->hdr, err, errlen) != VG_OK) goto out;
+        uint64_t used;
+        /* the stream inflated (no search: its tokens are not kept) */
+        if (unit(c, f, NULL, &cont, &rec, &used, NULL) != VG_OK) {
+            /* damaged as shipped: its bytes as they are, a member of its own */
+            if (sr_stored(b, c, f->at, f->n, err, errlen) != VG_OK) goto out;
+            ++damaged;
+            continue;
+        }
+        free(orig);
+        if (!(orig = malloc((size_t)f->n)) || sr_rd(c, f->at, orig, (size_t)f->n) != VG_OK) { sr_seterr(err, errlen, WHO ": out of memory"); goto out; }
+        int r = 0;
+        uint64_t pad = f->n - used;
+        if (pad <= 1 && (used + pad) % 2 == 0) {
+            r = sr_check(b, sr_build_count(b), K_VISEZ, (uint32_t)pad, orig, f->n, cont.p, cont.n, NULL, 0, err, errlen);
+            if (r < 0) goto out;
+            if (r) {
+                if (sr_put(b, K_VISEZ, (uint32_t)pad, f->n, cont.p, cont.n, NULL, 0, err, errlen) != VG_OK) goto out;
+                ++own;
+                continue;
+            }
+        }
+        /* VISE 1's exact path: the zlib family */
+        int kind = 0;
+        if (unit(c, f, zs, &cont, &rec, &used, &kind) == VG_OK && kind == VGU_FAMILY && used <= UINT32_MAX) {
+            r = sr_check(b, sr_build_count(b), K_DEFLATE, (uint32_t)used, orig, f->n, cont.p, cont.n, rec.p, rec.n, err, errlen);
+            if (r < 0) goto out;
+            if (r) {
+                if (sr_put(b, K_DEFLATE, (uint32_t)used, f->n, cont.p, cont.n, rec.p, rec.n, err, errlen) != VG_OK) goto out;
+                ++fam;
+                continue;
+            }
+        }
+        sr_seterr(err, errlen, WHO ": %s's stream (%llu bytes) is not one VISE's deflate or the zlib family makes exactly (VISE 2 keeps no stream): refused",
+                  f->name, (unsigned long long)f->n);
+        goto out;
+    }
+    if (A.end < c->size - 8 && sr_stored(b, c, A.end, c->size - 8 - A.end, err, errlen) != VG_OK) goto out;
+    if (sr_raw(b, c, A.end < c->size - 8 ? c->size - 8 : A.end, A.end < c->size - 8 ? 8 : c->size - A.end, err, errlen) != VG_OK) goto out;
+    rc = sr_finish(b, c->size, err, errlen);
+    if (rc == VG_OK)
+        sr_seterr(err, errlen, WHO ": %u files: %llu by VISE's deflate, %llu by the zlib family, %llu damaged as shipped (stored); nothing kept",
+                  A.nf, (unsigned long long)own, (unsigned long long)fam, (unsigned long long)damaged);
 out:
     sr_build_free(b);
     vgz_search_free(zs);
@@ -270,6 +406,14 @@ static void vise_encoder_close(void *e) { sr_enc_close(e); }
 
 /* record_kept (vgplugin.h): defined at the end of this file */
 static uint64_t vise_record_kept(const vg_reader *record);
+static uint64_t vise2_record_kept(const vg_reader *record);
+static uint64_t vise2_encoded_size(const vg_reader *content, const vg_reader *record, char *err, size_t errlen) { return sr_encoded_size(&SP2, content, record, err, errlen); }
+static void *vise2_encoder_open(const vg_reader *content, const vg_reader *record, char *err, size_t errlen)
+{
+    sr_enc *e = sr_enc_open(&SP2, content, record, err, errlen);
+    if (e && sr_enc_kept(e)) { sr_enc_close(e); sr_seterr(err, errlen, WHO ": a VISE/2 record keeps no stream"); return NULL; }
+    return e;
+}
 
 const vg_plugin vg_plugin_vise = {
     VG_PLUGIN_ABI, "VISE", 1,
@@ -280,7 +424,20 @@ const vg_plugin vg_plugin_vise = {
     .record_kept = vise_record_kept
 };
 
+/* ---- arc-vise (12-29): VISE 2, VISE's own deflate, no fallback ---- */
+const vg_plugin vg_plugin_vise2 = {
+    VG_PLUGIN_ABI, "VISE", 2,
+    "MindVision Installer VISE for Windows self-extractors (ESIV: Project IGI, Oni, Quake III Arena's update checkers): the stub and "
+    "every file the archive carries, each stream made again exactly by VISE's own deflate (vised.h) or the zlib family, else refused; record VISE/2",
+    vise_recognise, vise2_list, vise2_decode, vise2_encoded_size, vise2_encoder_open, vise_encode, vise_encoder_close,
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = vise2_record_kept
+};
+
 /* ---- record_kept (vgplugin.h): a K_DEFLATE segment's record is a deflate unit: kept unless it is a family unit ---- */
 static uint64_t vise_kept_seg(const sr_seg *s, const vg_reader *record, const unsigned char *head, size_t head_n)
 { (void)head; (void)head_n; return sr_unit_kept(s, record, 0, 0); }
 static uint64_t vise_record_kept(const vg_reader *record) { return sr_record_kept(&SP, record, 0, vise_kept_seg); }
+
+/* VISE/2: K_VISEZ has no record bytes (exact); K_DEFLATE units are family units (parameters) */
+static uint64_t vise2_record_kept(const vg_reader *record) { return sr_record_kept(&SP2, record, 1u << 1, vise_kept_seg); }
