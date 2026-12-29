@@ -494,7 +494,10 @@ static void case_bcj2(const vg_plugin *P2, const vg_plugin *P3, int how)
         free(c.p); free(r.p);
         P3 = vg_plugin_find("SEVENZIP", 4);
     }
-    if (ps_round_trip(P3, what, a.p, a.n, &c, &r, 20)) {
+    if (how == 2 && P3->version >= 6) {   /* (version 6: a stream no setting makes refuses the archive; no B_KEPT) */
+        CHECK(ps_decode(P3, a.p, a.n, &c, &r, err) == VG_ERR && strstr(err, "a plugin gap"));
+        free(c.p); free(r.p);
+    } else if (ps_round_trip(P3, what, a.p, a.n, &c, &r, 20)) {
         CHECK(c.n == n && memcmp(c.p, in, n) == 0);
         fprintf(stderr, "  %zu bytes, record %zu (main stream %zu)\n", a.n, r.n, pm.n);
         if (how == 2) CHECK(r.n > pm.n && r.n < pm.n + 1000);
@@ -907,6 +910,27 @@ static void case_v6(const vg_plugin *P5, const vg_plugin *P6)
         }
         free(a.p); free(F[0].pack.p); free(d);
     }
+    /* version 1's settings under version 6: LZMA2 at -mx7 (two finder threads), LZMA at -mx5, a stored folder, LZMA at
+     * 7-Zip 4.x's -mx7 */
+    {
+        unsigned char *t = ps_bytes(200000, 0);
+        fold F[4];
+        memset(F, 0, sizeof F);
+        F[0].coder = 2; F[0].props[0] = 16; F[0].nprops = 1; lzma2(&F[0].pack, t, 120000, 16, 64, 2); F[0].unpack = 120000; F[0].nsub = 1;
+        F[1].coder = 1; F[1].nprops = 5; lzma1(&F[1].pack, F[1].props, t + 100000, 60000, 32); F[1].unpack = 60000; F[1].nsub = 1;
+        F[2].coder = 0; b_put(&F[2].pack, t + 3, 500); F[2].unpack = 500; F[2].nsub = 1;
+        F[3].coder = 1; F[3].nprops = 5; lzma1x(&F[3].pack, F[3].props, t + 20000, 50000, 3, 0, 64, 4, 1); F[3].unpack = 50000; F[3].nsub = 1;
+        const char *names[] = { "a.bin", "b.bin", "c.txt", "d.bin" };
+        ptest_buf a, c, r;
+        make(&a, F, 4, names, 4, 0, 1);
+        if (ps_round_trip(P6, "version 6: version 4's settings", a.p, a.n, &c, &r, 20)) {
+            ptest_mem rm;
+            vg_reader rr = ptest_reader(&rm, r.p, r.n);
+            CHECK(P6->record_kept(&rr) == 0 && r.n < 600);
+            free(c.p); free(r.p);
+        }
+        free(a.p); for (int k = 0; k < 4; ++k) free(F[k].pack.p); free(t);
+    }
     /* a folder no setting makes (the SDK 9.20 at fast bytes 100): version 6 refuses the archive, version 5 keeps it */
     {
         unsigned char *d = k30_input(0, 30000, 7);
@@ -957,7 +981,7 @@ int main(int argc, char **argv)
             case_v6(P5, P6);
             case_bcj2(P2, P6, 6);
             case_v3(P2, P6);
-            for (int how = 0; how < 5; ++how) if (how != 2) case_bcj2(P2, P6, how);
+            for (int how = 0; how < 5; ++how) case_bcj2(P2, P6, how);
         }
         return PTEST_DONE();
     }
@@ -1002,7 +1026,7 @@ int main(int argc, char **argv)
         case_bcj2(P2, P6, 6);
         fprintf(stderr, "version 6 on version 3's and 4's exact cases\n");
         case_v3(P2, P6);
-        for (int how = 0; how < 5; ++how) if (how != 2) case_bcj2(P2, P6, how);   /* (2 keeps a stream: refused by version 6) */
+        for (int how = 0; how < 5; ++how) case_bcj2(P2, P6, how);   /* (2: a stream no setting makes, refused by version 6) */
     }
     return PTEST_DONE();
 }
