@@ -1300,7 +1300,8 @@ const vg_plugin vg_plugin_mpq2 = {
 
 /* ---- record_kept (vgplugin.h). A SECT segment's record: its flags and key, the methods' settings (sparse, Huffman's
  * data type, bzip2's level, implode's type, dictionary and the few bytes after its end marker, LZMA's header and
- * setting) are parameters; an ADPCM method's EXCEPTIONS are kept, and so is a zlib method's deflate unit unless it is a
+ * setting) are parameters; an ADPCM method's EXCEPTIONS are kept (but for the final exception's length byte, a parameter),
+ * and so is a zlib method's deflate unit unless it is a
  * family unit (deflate.h). SR_KEEP keeps its bytes. RAW segments are layout, except the UNREAD BLOCKS below. ---- */
 static uint64_t mpq_kept_sect(const sr_seg *s, const vg_reader *record, int v2)
 {
@@ -1351,7 +1352,10 @@ static uint64_t mpq_kept_sect(const sr_seg *s, const vg_reader *record, int v2)
                     if (rn - p < 2) goto bad;
                     p += 2;
                     if (sr_get_v(rec, rn, &p, &nexc) || sr_get_v(rec, rn, &p, &en) || en > rn - p) goto bad;
-                    kept += en;                                       /* the exceptions */
+                    /* the exceptions: every sample's and the markers after the last sample; the length byte of those
+                     * markers is a parameter (arc-misc5, 12-29: a sector with no exception, 1 byte "0", keeps nothing; the
+                     * Frozen Throne's scenario maps' ADPCM sectors are all such, made again by Storm's coder alone) */
+                    kept += en ? en - 1 : 0;
                     p += (size_t)en;
                 }
             }

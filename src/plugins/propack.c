@@ -659,3 +659,110 @@ done:
     free(t.lt); free(t.rt); free(t.root);
     return res;
 }
+
+/* ---- the second packer at its window's edge (model 5; arc-misc5, 12-29) --------------------------------------------
+ * Model 3's parse, chunks and tables, with three things the 13 Steam depot files model 3 does not make showed (found
+ * from the streams, decision by decision, against a finder over every position; study tools in the arc-misc5 report).
+ * Call c the position exactly 32,768 back from a search at s (the oldest a match may reach), key(p) a position's first
+ * 2 bytes, and a RUN the positions of equal keys in a row:
+ *   1. c is no candidate when key(c - 1) = key(c) (its run began outside the window): FRAC01.DAT at 60,501 takes a
+ *      literal where c gives 3 bytes; the levels' long runs take a nearer, shorter match (MAP00008.OWN: 1,108 bytes 32,512
+ *      back, not c's 1,364).
+ *   2. when the decision's position r begins a run (key(r - 1) differs from key(r)), every position p of a run that
+ *      began at b < c, with p < 2c - b, is no candidate either, in both searches of the decision (FRAC07.DAT at 37,260:
+ *      the zero run at 0 hides 29,243 back; MAP00016.DAT at 96,170: 32,762 back).
+ *   3. the look one position on sees r itself when key(r - 32,768) = key(r) and key(r - 32,769) differs (MAP00003.WIB at
+ *      49,637 and five more: a literal, then the run at distance 1).
+ * All three are what a ring of 32,768 chain links shared by c and r would do (c and r share a slot); the exact
+ * mechanism is not pinned: GMAPHI.RAW has one decision (at 139,275) that rule 1 gets wrong, and model 3 makes that file.
+ * The finder walks every position of the 2-byte chain, newest first, within 32,768, and takes the nearest of the longest
+ * (2 to 4,096 bytes), as model 3's tree does; a walk is bounded (PROPACK5_WORK compares in all, else the build is
+ * refused). */
+
+#ifndef PROPACK5_WORK
+#define PROPACK5_WORK (1ull << 33)   /* bytes compared in one build, at most (the depot files: 6.5e8 at most) */
+#endif
+
+typedef struct ch5 { const unsigned char *d; size_t n; int32_t *prev, *head; uint32_t *rs; uint64_t work; } ch5;
+
+static unsigned key5(const ch5 *t, size_t p) { return t->d[p] | (unsigned)t->d[p + 1] << 8; }
+
+/* the nearest of the longest match at s among positions < vis, the decision being at r */
+static size_t ch5_find(ch5 *t, size_t s, size_t vis, size_t r, size_t *dist)
+{
+    *dist = 0;
+    if (s + 1 >= t->n) return 0;
+    const unsigned char *d = t->d;
+    const size_t lim = t->n - s < MAXL3 ? t->n - s : MAXL3;
+    const int edge = s >= WIN3, rstart = r >= 1 && r + 1 < t->n && key5(t, r - 1) != key5(t, r);
+    const size_t c = edge ? s - WIN3 : 0;
+    /* the newest position below vis with s's key: s's own chain link (every position below s is in it) */
+    int32_t p = t->prev[s];
+    while (p >= 0 && (size_t)p >= vis) p = t->prev[p];
+    size_t best = 0;
+    for (; p >= 0 && s - (size_t)p <= WIN3; p = t->prev[p]) {
+        const size_t q = (size_t)p;
+        if (edge && q == c && q >= 1 && key5(t, q - 1) == key5(t, q)) continue;                    /* rule 1 */
+        if (edge && rstart && t->rs[q] < c && q < 2 * c - t->rs[q]) continue;                      /* rule 2 */
+        size_t l = 2;
+        while (l < lim && d[q + l] == d[s + l]) ++l;
+        t->work += l;
+        if (l > best) { best = l; *dist = s - q; if (l == lim) break; }
+    }
+    if (best < 2) { best = 0; *dist = 0; }
+    return best;
+}
+
+size_t propack_build5(propack *w, unsigned lead, const unsigned char *dec, size_t dn, unsigned char *out, size_t cap)
+{
+    if (dn > 0x7fffffff) return SIZE_MAX;
+    w->work = 0; w->on = 0; w->open = 0; w->oom = 0; w->ni = 0;
+    ch5 t = { dec, dn, malloc((dn ? dn : 1) * sizeof(int32_t)), malloc(65536 * sizeof(int32_t)), malloc((dn ? dn : 1) * sizeof(uint32_t)), 0 };
+    size_t res = SIZE_MAX;
+    if (!t.prev || !t.head || !t.rs) goto done;
+    for (size_t i = 0; i < 65536; ++i) t.head[i] = -1;
+    /* every position's chain link (the newest before it with its key) and the start of its run of equal keys */
+    for (size_t p = 0; p + 1 < dn; ++p) {
+        const unsigned k = key5(&t, p);
+        t.prev[p] = t.head[k];
+        t.head[k] = (int32_t)p;
+        t.rs[p] = p && key5(&t, p - 1) == k ? t.rs[p - 1] : (uint32_t)p;
+    }
+    if (dn) { t.prev[dn - 1] = -1; t.rs[dn - 1] = (uint32_t)(dn - 1); }
+    putbits(w, lead & 3, 2);
+    size_t r = 0, l0 = 0, d0 = 0, l1 = 0, d1 = 0;
+    int pend = 0;
+    while (r < dn) {
+        const size_t cs = r, ce = cs + CHUNK3;
+        uint32_t run = 0;
+        while (r < dn && r < ce - 1) {
+            if (pend) pend = 0;   /* (the decision that closed the chunk before: the same searches) */
+            else {
+                const int see = r >= WIN3 + 1 && r + 1 < dn && key5(&t, r - WIN3) == key5(&t, r) && key5(&t, r - WIN3 - 1) != key5(&t, r - WIN3);   /* rule 3 */
+                l1 = r + 1 < dn ? ch5_find(&t, r + 1, see ? r + 1 : r, r, &d1) : 0;
+                if (r + 1 >= dn) d1 = 0;
+                l0 = ch5_find(&t, r, r, r, &d0);
+                w->work++;
+                if (t.work > PROPACK5_WORK) goto done;
+            }
+            const int look = r + 1 < ce - 1;
+            size_t len = 0, dist = 0;
+            if (ok3(l0, d0) && !(look && ok3(l1, d1) && l1 > l0)) { len = l0; dist = d0; }
+            if (len && r + len > ce) { pend = 1; break; }
+            if (len) {
+                if (add_item(w, run, (uint32_t)dist, (uint32_t)len)) goto done;
+                run = 0;
+                r += len;
+            } else { run++; r++; }
+        }
+        if (add_item(w, run, 0, 0) || emit_chunk(w, PROPACK_SECOND, dec, cs)) goto done;
+    }
+    if (w->open) { w->o[w->slot] = (unsigned char)w->word; w->o[w->slot + 1] = (unsigned char)(w->word >> 8); }
+    if (w->open && w->used <= 8 && w->slot + 2 == w->on && !(lead & PROPACK_WHOLE)) w->on--;
+    if (w->oom) goto done;
+    if (w->on <= cap) memcpy(out, w->o, w->on);
+    res = w->on;
+done:
+    free(t.prev); free(t.head); free(t.rs);
+    return res;
+}

@@ -304,6 +304,7 @@ static int gen3(void *state, sr_src *src, uint64_t i, const sr_seg *s, const uns
         const size_t tn = rn - q;
         if (tn > s->n) goto bad;
         size_t m = s->arg == 3 ? propack_build3(state, rec[0], content, (size_t)s->c_n, out, (size_t)s->n)
+                 : s->arg == 5 ? propack_build5(state, rec[0], content, (size_t)s->c_n, out, (size_t)s->n)   /* (version 4) */
                                : propack_build(state, (int)s->arg, rec[0], ch, (size_t)nch, content, (size_t)s->c_n, NULL, 0, out, (size_t)s->n);   /* (arg 4: PROPACK_FIRST4) */
         if (m != s->n - tn) goto bad;
         memcpy(out + m, rec + q, tn);
@@ -335,14 +336,19 @@ static unsigned char *pack3_record(int model, unsigned lead, const uint32_t *ch,
     return r;
 }
 
-static int rnc3_decode(const vg_reader *c, vg_writer *content, vg_writer *record, char *err, size_t errlen)
+static int rnc_decode_v34(const vg_reader *c, vg_writer *content, vg_writer *record, char *err, size_t errlen, int v4);
+static int rnc3_decode(const vg_reader *c, vg_writer *content, vg_writer *record, char *err, size_t errlen) { return rnc_decode_v34(c, content, record, err, errlen, 0); }
+static const sr_plugin SP4;
+
+/* versions 3 and 4 (v4: layout RNC/4 and packer 5 tried after the others) */
+static int rnc_decode_v34(const vg_reader *c, vg_writer *content, vg_writer *record, char *err, size_t errlen, int v4)
 {
     uint64_t dn, pn;
     if (!head(c, &dn, &pn)) { sr_seterr(err, errlen, "rnc: not a ProPack method 1 file (its header and sizes)"); return VG_ERR; }
     int rc = VG_ERR, how = 0;
     unsigned char *src = malloc((size_t)pn), *dec = malloc(dn ? (size_t)dn : 1), *words = malloc((size_t)pn);
     propack *w = propack_new();
-    sr_build *b = sr_build_new(&SP3, content, record, NULL, 0, err, errlen);
+    sr_build *b = sr_build_new(v4 ? &SP4 : &SP3, content, record, NULL, 0, err, errlen);
     if (!b) goto done;
     if (!src || !dec || !words || !w) { sr_seterr(err, errlen, "rnc: out of memory"); goto done; }
     if (sr_rd(c, 18, src, (size_t)pn) != VG_OK) { sr_seterr(err, errlen, "rnc: the file does not read"); goto done; }
@@ -374,8 +380,8 @@ static int rnc3_decode(const vg_reader *c, vg_writer *content, vg_writer *record
         if (dn - cs > 8192) first_shape = 0;
         free(it);
     }
-    static const int both[4] = { 4, 1, 3, 2 }, second[2] = { 3, 2 };
-    const int *order = first_shape ? both : second, norder = first_shape ? 4 : 2;
+    static const int both[5] = { 4, 1, 3, 2, 5 }, second[3] = { 3, 2, 5 };   /* (packer 5: version 4 only, last) */
+    const int *order = first_shape ? both : second, norder = (first_shape ? 4 : 2) + (v4 ? 1 : 0);
     for (int k = 0; k < norder && !how; ++k) {
         size_t prn = 0;
         unsigned char *pr = pack3_record(order[k], lead, ch, nch, src, (size_t)pn, used, &prn);
@@ -390,7 +396,7 @@ static int rnc3_decode(const vg_reader *c, vg_writer *content, vg_writer *record
     if (!how) { sr_seterr(err, errlen, "rnc: no ProPack packer here makes this stream with no corrections (a plugin gap)"); goto done; }
     if (sr_raw(b, c, 18 + pn, c->size - 18 - pn, err, errlen) != VG_OK) goto done;
     rc = sr_finish(b, c->size, err, errlen);
-    if (rc == VG_OK) sr_seterr(err, errlen, "rnc: made again by ProPack's %s", how == 4 ? "first packer (pinned)" : how == 3 ? "second packer (pinned)" : how == 1 ? "first packer" : "second packer with its chunk sizes");
+    if (rc == VG_OK) sr_seterr(err, errlen, "rnc: made again by ProPack's %s", how == 5 ? "second packer at its window's edge" : how == 4 ? "first packer (pinned)" : how == 3 ? "second packer (pinned)" : how == 1 ? "first packer" : "second packer with its chunk sizes");
 done:
     sr_build_free(b);
     propack_free(w);
@@ -413,6 +419,39 @@ const vg_plugin vg_plugin_rnc3 = {
     rnc_recognise, rnc_list, rnc3_decode, rnc3_encoded_size, rnc3_encoder_open, rnc_encode, rnc_encoder_close,
     0, NULL, NULL, NULL, NULL   /* no side inputs */,
     .record_kept = rnc3_record_kept
+};
+
+/* ---- version 4 (arc-misc5, 12-29): version 3's packers, every one, and the second packer at its window's edge ----
+ * RECORD LAYOUT RNC/4 (segrec.h; trailer magic "VGRNC004"; no head): RNC/3's, with K_PACK3's arg 5 besides 1 to 4: the
+ * second packer as model 3 with the three rules of the position 32,768 back (propack.h, propack_build5), its record as
+ * packer 3's (the lead byte, the stream's bytes past its last word). Packers are tried as version 3 tries them (4, 1, 3,
+ * 2 for a stream of 8,192-byte chunks, else 3, 2), then 5; the first that makes the stream names the segment. Found on
+ * the 13 files of Dungeon Keeper's Steam depot version 3 refuses (FRAC01.DAT, FRAC07.DAT, TMAPA000.DAT, TMAPA001.DAT,
+ * levels MAP00003.WIB, MAP00008.OWN, MAP00009.OWN, MAP00009.WIB, MAP00016.DAT, MAP00019.WIB, MAP00020.DAT, MAP00053.OWN,
+ * MAP00076.DAT): packer 5 makes all 13, and 490 of the depot's 491 (GMAPHI.RAW is packer 3's). No fallback, no
+ * corrections: a stream no packer makes is refused. record_kept: 0 for RNC/4. */
+static int g4_check(const sr_seg *s, char *err, size_t errlen)
+{
+    if (s->kind != K_PACK3 || s->arg < 1 || s->arg > 5 || s->r_n < 1 || s->r_n > s->n) { sr_seterr(err, errlen, "rnc: a segment of a kind version 4 does not write"); return VG_ERR; }
+    return VG_OK;
+}
+static const sr_plugin SP4 = { "rnc", { 'V', 'G', 'R', 'N', 'C', '0', '0', '4' }, 3, gen3, g2_new, g2_free, g4_check };
+static int rnc4_decode(const vg_reader *c, vg_writer *content, vg_writer *record, char *err, size_t errlen) { return rnc_decode_v34(c, content, record, err, errlen, 1); }
+static uint64_t rnc4_encoded_size(const vg_reader *content, const vg_reader *record, char *err, size_t errlen) { return sr_encoded_size(&SP4, content, record, err, errlen); }
+static void *rnc4_encoder_open(const vg_reader *content, const vg_reader *record, char *err, size_t errlen)
+{
+    sr_enc *e = sr_enc_open(&SP4, content, record, err, errlen);
+    if (e && sr_enc_kept(e)) { sr_enc_close(e); sr_seterr(err, errlen, "rnc: a version 4 record keeps no stream"); return NULL; }
+    return e;
+}
+static uint64_t rnc4_record_kept(const vg_reader *record);
+
+const vg_plugin vg_plugin_rnc4 = {
+    VG_PLUGIN_ABI, "RNC", 4,
+    "Rob Northen ProPack method 1 (\"RNC\\1\": Dungeon Keeper .dat .raw): as version 3, and the second packer at its window's edge (the position 32,768 back); any other refused; record RNC/4",
+    rnc_recognise, rnc_list, rnc4_decode, rnc4_encoded_size, rnc4_encoder_open, rnc_encode, rnc_encoder_close,
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = rnc4_record_kept
 };
 
 /* ---- record_kept (vgplugin.h): K_WORDS keeps the packer's words (its decisions); a K_PACK record (layout 2) keeps its
@@ -439,3 +478,6 @@ static uint64_t rnc2_record_kept(const vg_reader *record) { return sr_record_kep
 
 /* RNC/3: K_PACK3 (coded kind 2) is exact; a record with any other kept segment is not version 3's (its encoder refuses it) */
 static uint64_t rnc3_record_kept(const vg_reader *record) { return sr_record_kept(&SP3, record, 1u << 2, NULL); }
+
+/* RNC/4: as RNC/3 */
+static uint64_t rnc4_record_kept(const vg_reader *record) { return sr_record_kept(&SP4, record, 1u << 2, NULL); }
