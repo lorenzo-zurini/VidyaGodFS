@@ -21648,3 +21648,136 @@ TEST(arc_misc5_rnc4_window_edge_through_the_host) {
     char E[256] = "";
     CHECK(P3->decode(&Rd, &CW, &RW, E, sizeof E) == VG_ERR && std::strstr(E, "plugin gap"));
 }
+
+// ==========================================================================
+// arc-capcom (12-30; their own tests: test/plugins/test_rofs.c, test_re3sld.c, test_bof4lz.c, test_ps3rlz.c,
+// test_re2adt.c): the no-fallback versions through the host. Each makes its container again from the content and a record
+// of layout and parameters only (record_kept 0), and refuses a stream its encoder does not make (the older version keeps
+// it with exceptions or corrections).
+// ==========================================================================
+#include "caplzh.h"
+TEST(arc_capcom_no_fallback_versions_through_the_host) {
+    auto U32 = [](std::vector<uint8_t> &B, uint32_t V) { for (int I = 0; I < 4; ++I) B.push_back(uint8_t(V >> (8 * I))); };
+    auto Kept0 = [](const char *Name, uint32_t V, const std::vector<uint8_t> &R) {
+        const vg_plugin *P = plugins::Find(Name, V);
+        CHECK(P != nullptr && P->record_kept != nullptr);
+        if (!P || !P->record_kept) return;
+        vg_reader Rr = PcReader(R);
+        CHECK(P->record_kept(&Rr) == 0);
+    };
+    auto Refused = [](const char *Name, uint32_t V, const std::vector<uint8_t> &F) {
+        const vg_plugin *P = plugins::Find(Name, V);
+        CHECK(P != nullptr);
+        if (!P) return;
+        vg_reader Rd = PcReader(F);
+        PcW Cw, Rw; vg_writer CW{ &Cw, PcW::Put }, RW{ &Rw, PcW::Put };
+        char E[512] = "";
+        CHECK(P->decode(&Rd, &CW, &RW, E, sizeof E) == VG_ERR);
+    };
+    // ---- RE2ADT 2: a stream re2lz_make makes, and one of flat codes (version 1 keeps its code bits)
+    {
+        std::vector<uint8_t> D(40000);
+        for (size_t I = 0; I < D.size(); ++I) D[I] = uint8_t(I % 1000 < 600 ? (I * 7) & 0x3F : "LEON KENNEDY CLAIRE "[I % 20]);
+        const unsigned char Head[4] = { 0xBF, 0x63, 0xFF, 0xFF };
+        std::vector<uint8_t> S(100000);
+        size_t M = re2lz_make(D.data(), D.size(), Head, 0, S.data(), S.size());
+        CHECK(M != SIZE_MAX && M < S.size());
+        S.resize(M);
+        NxCoded X = NxRound("RE2ADT", 2, S);
+        CHECK(X.Ok && X.C == D);
+        Kept0("RE2ADT", 2, X.R);
+        NxCoded Y = NxRound("RE2ADT", 1, S);       // (version 1 makes it too, keeping its code bits)
+        CHECK(Y.Ok && Y.R.size() > X.R.size());
+    }
+    // ---- BOF4LZ 2: a texture LZHUF.C's tree makes; a stream with an exception refused
+    {
+        caplzh *W = caplzh_new();
+        std::vector<uint8_t> D(8192), S(20000), T(20000);
+        for (size_t I = 0; I < D.size(); ++I) D[I] = uint8_t(I < 3000 ? 0 : (I * 13) & 0x7F);
+        size_t M = caplzh_encode(W, D.data(), D.size(), nullptr, 0, S.data(), S.size());
+        caplzh_exc E = { 2, 67, 1 };
+        size_t Mt = caplzh_encode(W, D.data(), D.size(), &E, 1, T.data(), T.size());
+        caplzh_free(W);
+        CHECK(M < S.size() && Mt < T.size());
+        S.resize(M); T.resize(Mt);
+        NxCoded X = NxRound("BOF4LZ", 2, S);
+        CHECK(X.Ok && X.C == D);
+        Kept0("BOF4LZ", 2, X.R);
+        Refused("BOF4LZ", 2, T);
+        NxCoded Y = NxRound("BOF4LZ", 1, T);
+        CHECK(Y.Ok);
+    }
+    // ---- PS3RLZ 2: a coded stream of Sony's predicted items and a stored one
+    {
+        std::vector<uint8_t> D(30000);
+        for (size_t I = 0; I < D.size(); ++I) D[I] = uint8_t(I % 300 < 200 ? (I / 3) & 0xFF : "CAPTION "[I % 8]);
+        std::vector<uint8_t> F = { '2', 'R', 'L', 'Z' }, S(60000);
+        struct Feed { rlz_pred *P; } Fd = { rlz_pred_new(D.data(), D.size()) };
+        auto Next = [](void *U, uint64_t Pos, rlz_item *It) { *It = rlz_predict_at(static_cast<Feed *>(U)->P, Pos); return 0; };
+        size_t M = rlz_encode(D.data(), D.size(), 5, Next, &Fd, S.data(), S.size());
+        rlz_pred_free(Fd.P);
+        CHECK(M < S.size());
+        F.insert(F.end(), S.begin(), S.begin() + long(M));
+        F.push_back(0x80); F.push_back(0); F.push_back(0); F.push_back(0); F.push_back(5);
+        for (char C : std::string("tail!")) F.push_back(uint8_t(C));
+        F.push_back(0x7E);
+        NxCoded X = NxRound("PS3RLZ", 2, F);
+        CHECK(X.Ok && X.C.size() == 30005);
+        Kept0("PS3RLZ", 2, X.R);
+    }
+    // ---- RE3SLD 2: a mask the rule makes (a literal run of 4, a copy of 8 from 4 back); one it does not (a copy of 2
+    // while a literal run is open)
+    {
+        std::vector<uint8_t> F(8, 0);
+        U32(F, 1); U32(F, 8 + 4 + 5 + 2 + 1);
+        U32(F, 2);
+        for (uint8_t C : { uint8_t(0x84), uint8_t('A'), uint8_t('B'), uint8_t('C'), uint8_t('D') }) F.push_back(C);
+        F.push_back(uint8_t((8 - 2) << 3)); F.push_back(0);
+        F.push_back(0);
+        NxCoded X = NxRound("RE3SLD", 2, F);
+        CHECK(X.Ok && X.C.size() == 12 && std::memcmp(X.C.data(), "ABCDABCDABCD", 12) == 0);
+        Kept0("RE3SLD", 2, X.R);
+        // "ABCDABE": literal run of 4, then a copy of 2 ("AB") from 4 back, then "E": the rule writes 7 literals
+        std::vector<uint8_t> G;
+        U32(G, 1); U32(G, 8 + 4 + 5 + 2 + 2 + 3);
+        U32(G, 3);
+        for (uint8_t C : { uint8_t(0x84), uint8_t('A'), uint8_t('B'), uint8_t('C'), uint8_t('D') }) G.push_back(C);
+        G.push_back(uint8_t(0)); G.push_back(0);                  // copy: length 2, distance 4
+        G.push_back(0x81); G.push_back('E');
+        G.push_back(0); G.push_back(0); G.push_back(0);
+        NxCoded Y = NxRound("RE3SLD", 1, G);
+        CHECK(Y.Ok && Y.C.size() == 7);
+        Refused("RE3SLD", 2, G);
+    }
+    // ---- ROFS 3: a NotComp volume (layout alone); its record "VGROFS3"
+    {
+        std::vector<uint8_t> V;
+        for (uint32_t W : { 3u, 1u, 4u, 0x10100u, 0x400u }) U32(V, W);
+        V.push_back(0); for (char C : std::string("DATA")) V.push_back(uint8_t(C)); V.push_back(0);
+        U32(V, 0x200); const size_t DszAt = V.size(); U32(V, 0);
+        for (char C : std::string("ETC")) V.push_back(uint8_t(C)); V.push_back(0);
+        V.resize(0x1000, 0);
+        U32(V, 1); const size_t E0 = V.size(); U32(V, 0); U32(V, 0); for (char C : std::string("B.VB")) V.push_back(uint8_t(C)); V.push_back(0);
+        for (int I = 0; I < 4; ++I) V[DszAt + size_t(I)] = uint8_t(uint32_t(V.size() - 0x1000) >> (8 * I));
+        V.resize(0x1800, 0);
+        const std::string B = "plain sound bytes, not compressed";
+        V.push_back(24); V.push_back(0); V.push_back(1); V.push_back(0); U32(V, uint32_t(B.size()));
+        for (int J = 0; J < 7; ++J) V.push_back(uint8_t("NotComp"[J] ^ (B.size() % 20)));
+        V.push_back(B.size() % 20);
+        U32(V, 0); U32(V, uint32_t(B.size()));
+        std::vector<uint8_t> Blk(B.begin(), B.end());
+        static const uint16_t Runs[64] = { 230, 420, 230, 453, 304, 232, 987, 139, 321, 398, 942, 313, 240, 634, 713, 432, 503, 129, 312, 645,
+            602, 347, 783, 821, 740, 502, 323, 209, 823, 901, 123, 198, 821, 321, 390, 673, 589, 834, 507, 997, 432, 109, 320, 192, 902, 363, 523,
+            154, 577, 222, 350, 858, 603, 340, 104, 744, 801, 113, 432, 562, 729, 611, 356, 656 };
+        uint32_t S = 0;
+        auto Step = [&]() { S = S * 0x5D588B65u + 0x8000000Bu; return S >> 24; };
+        unsigned X = Step(), Run = Step() % 63, Cnt = 0;
+        for (auto &C : Blk) { if (Cnt > Runs[Run]) { Run = Step() % 63; X = Step(); Cnt = 0; } C ^= uint8_t(X); ++Cnt; }
+        V.insert(V.end(), Blk.begin(), Blk.end());
+        for (int I = 0; I < 4; ++I) { V[E0 + size_t(I)] = uint8_t(uint32_t(0x1800 / 8) >> (8 * I)); V[E0 + 4 + size_t(I)] = uint8_t(uint32_t(V.size() - 0x1800) >> (8 * I)); }
+        V.resize((V.size() + 2047) / 2048 * 2048, 0);
+        NxCoded Xc = NxRound("ROFS", 3, V);
+        CHECK(Xc.Ok && Xc.R.size() > 8 && std::memcmp(Xc.R.data(), "VGROFS3", 7) == 0);
+        Kept0("ROFS", 3, Xc.R);
+    }
+}

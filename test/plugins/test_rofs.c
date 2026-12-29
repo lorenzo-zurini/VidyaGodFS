@@ -324,6 +324,7 @@ static void case_v3(void)
             for (unsigned i = 0; i < nf; ++i)
                 if (!fs[i].alias) { size_t nk = (fs[i].size + 0x7FFF) / 0x8000; want += 16 + 8 * nk; if (fs[i].comp) blocks += nk; }
             CHECK(r.n == want + 2 * blocks);
+            CHECK(r.n > 8 && memcmp(r.p, "VGROFS3", 8) == 0);   /* (its own layout's magic, NUL included) */
             /* the model bytes: each block's second byte. Model 2's blocks name 2 (tried first); model 1's name 1 where
              * model 2 differs (the texty data makes them differ in every block here) */
             size_t at = want, ones = 0, twos = 0;
@@ -399,6 +400,12 @@ static void case_v3(void)
 int main(int argc, char **argv)
 {
     (void)ps_bytes;
+    if (argc > 1 && getenv("ROFS_VER")) {   /* real files through one version only */
+        P = vg_plugin_find("ROFS", (uint32_t)atoi(getenv("ROFS_VER")));
+        CHECK(P != NULL);
+        for (int i = 1; P && i < argc; ++i) real(argv[i]);
+        return PTEST_DONE();
+    }
     fprintf(stderr, "a stream written bit by bit\n");
     case_stream();
     for (RULE = 1; RULE <= 2; ++RULE) {
