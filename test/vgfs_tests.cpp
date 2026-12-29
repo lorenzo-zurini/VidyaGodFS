@@ -19871,6 +19871,46 @@ TEST(a_mounts_delta_reader_outlives_the_files_it_opened) {
 }
 
 // ==========================================================================
+// A node whose files lie under several roots, laid as several CIDS lists of one version 3 delta, reads each list's own
+// files (engine fault of 29 December: the mount wanted only the first list's addresses of a delta, and opened file k of
+// a later list as wanted address k of the first. A file of another size was refused, "does not read: it is 10 bytes,
+// not 6"; a file of the same size was served the first list's bytes under its own name, silently).
+// One delta of one node: two files under %GameDir%, one under %SysDir32% and two with no root, laid as three lists,
+// each list in its own folder. The second list starts with a file of the first list's first file's size (the silent
+// case), then one of another size than the first list's second (the refused case); the third list's one file is of
+// another size than the first list's first. Every list is read twice, the later lists first and then in order.
+// Teeth: a later list of a delta skipped when the addresses are gathered; each list's files counted from the first
+// list's start; a list's addresses wanted in place of the earlier ones.
+// ==========================================================================
+TEST(a_node_laid_as_several_lists_of_one_delta_reads_each_lists_own_files) {
+    TmpDir t;
+    const std::string Top = t.str("node.vgtz");
+    writeStoreZip(t / "node.vgtz", { { delta3::kRecord, delta3::Compress("VGDELTA 3\nnode\tbafkreinode\nplain\nroot\n\n"
+                                                                          "%GameDir%/anchored.txt\t=\tnew\t0..10\n%GameDir%/mods/two.txt\t=\tnew\t10..14\n"
+                                                                          "%SysDir32%/x.dll\t=\tnew\t14..21\nloose.txt\t=\tnew\t21..27\nsame.txt\t=\tnew\t27..37\n"), false },
+                                     { delta3::kNew, delta3::Seekable({ "AAAAAAAAAABBBBXXXXXXXLLLLLLSSSSSSSSSS" }), false } });
+    using nlohmann::json;
+    const auto List = [&](const char *Target, const json &Files) {
+        return json({ {"type", "cids"}, {"source", ""}, {"target", Target}, {"delta", Top}, {"deltaNode", "bafkreinode"}, {"files", Files} });
+    };
+    const json Game = List("G", json::array({ json::array({ "anchored.txt", 10, "bafkreianchored", 1, "%GameDir%/anchored.txt" }),
+                                              json::array({ "mods/two.txt", 4, "bafkreitwo", 1, "%GameDir%/mods/two.txt" }) }));
+    const json Loose = List("L", json::array({ json::array({ "same.txt", 10, "bafkreisame", 1, "same.txt" }),
+                                               json::array({ "loose.txt", 6, "bafkreiloose", 1, "loose.txt" }) }));
+    const json Sys = List("S", json::array({ json::array({ "x.dll", 7, "bafkreixdll", 1, "%SysDir32%/x.dll" }) }));
+    std::string err;
+    Spec sp; CHECK(ParseSpecText(json({ {"mountpoint", "/m"}, {"readonly", true}, {"layers", json::array({ Game, Loose, Sys })} }).dump(), sp, err));
+    VfsState S; CHECK(S.Init(sp, err));
+    for (int Pass = 0; Pass < 2; ++Pass) {
+        CHECK_EQ(readAll(S, "L/same.txt", 64), std::string("SSSSSSSSSS"));   // (the old code: AAAAAAAAAA, silently)
+        CHECK_EQ(readAll(S, "L/loose.txt", 64), std::string("LLLLLL"));      // (the old code: refused, 4 bytes not 6)
+        CHECK_EQ(readAll(S, "S/x.dll", 3), std::string("XXXXXXX"));          // (the old code: refused, 10 bytes not 7)
+        CHECK_EQ(readAll(S, "G/anchored.txt", 64), std::string("AAAAAAAAAA"));
+        CHECK_EQ(readAll(S, "G/mods/two.txt", 64), std::string("BBBB"));
+    }
+}
+
+// ==========================================================================
 // arc-lzmazoo: VFS4A 4 through the host (its own test: test_vfs4a.c case_v4). A Metro 2033 archive whose two files are
 // QuickLZ 1.4 level 3 streams (qlz14.h: Metro's own compressor, in 128 KiB chunks as Metro's and in 20000-byte chunks:
 // an epoch of chunks in the buffer), beside its content.vfi: VFS4A 4 decodes it with a record of layout only
