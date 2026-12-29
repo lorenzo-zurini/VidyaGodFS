@@ -42,7 +42,9 @@
  * 0x00 + 1), or 0 for the old reading of the stale window. A block's warm-up can also be longer than one block
  * (dizip_new_hist with 2, 3, ... blocks of history): the chains depend on the matches of the blocks before, which a
  * one-block warm-up can choose otherwise (DirectX block 669 needs two). Neither is a kept byte: a cabinet's record
- * names the byte and the warm-up.
+ * names the byte and the warm-up. DirectX 7's cabinet (No One Lives Forever, 2000) is a third reading: a folder's
+ * short last block compares the block before's bytes at the same offset, as a reused 32 KiB input buffer holds them
+ * (DIZIP_PAST_BUFFER; folder 13 of its directx.cab needs exactly the byte 0x32 that its block 0 holds there).
  *
  * STREAMING. The encoder pulls its content in order and gives the stream a piece at a time; it holds Info-ZIP's state
  * (a 64 KiB window, 32 Ki chain links and 2^hash_bits heads, one block's symbols): under 400 KiB. A stream is made
@@ -70,8 +72,12 @@ typedef struct dizip_params {
     uint32_t ms;           /* 1: Microsoft's MSZIP compressor (below); level 9, undeterm and read16 0 */
     uint32_t lazy;         /* 1: the lazy deflate() whatever the level (levels 1..3 otherwise use deflate_fast) */
     uint32_t ms_past;      /* (MSZIP, arc-deflatezoo 29 December) what a match at a block's end compares past the block:
-                              0: the window's own stale bytes, as before; v + 1: the byte v (below) */
+                              0: the window's own stale bytes, as before; v + 1: the byte v; DIZIP_PAST_BUFFER: the
+                              bytes of the block before at the same offsets (a reused 32 KiB input buffer) */
+    uint32_t ms_search3;   /* (MSZIP) 1: a match is searched with exactly 3 bytes left in the block (DirectX 7's cabinets);
+                              0: only with 4 or more, as cabarc 1997 and the later cabinets */
 } dizip_params;
+#define DIZIP_PAST_BUFFER 257u
 
 /* 1 when this build makes streams with these parameters */
 int dizip_makes(const dizip_params *p);

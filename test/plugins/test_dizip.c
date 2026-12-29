@@ -320,8 +320,8 @@ static void case_unit(void)
 
 /* (CAB 11) MSZIP reading a byte past each block's end (ms_past) and warmed up from several blocks: a block made from
  * every block before it equals the continuous run, block for block; a trap at a block's end (its last 6 bytes seen
- * twice before, followed by 0x03 far back and by something else nearer) is decided by the byte read; histories of more
- * than one block only with ms_past; ms_past only for MSZIP and only up to 256. */
+ * twice before, followed by 0x03 far back and by something else nearer) is decided by the byte read; the block before's bytes (DIZIP_PAST_BUFFER) and the
+ * search at exactly 3 bytes left (ms_search3) each change a block made for them; both only for MSZIP. */
 static void case_ms_past(void)
 {
     const size_t NB = 4, N = NB * 32768 + 9000;
@@ -356,9 +356,21 @@ static void case_ms_past(void)
     unsigned char *s3 = encode_hist(&p3, d, 32768, 32768, &n3), *s0 = encode_hist(&p0, d, 32768, 32768, &n0);
     CHECK(s3 && s0 && (n3 != n0 || memcmp(s3, s0, n3) != 0));
     free(s3); free(s0);
-    dizip_params bad1 = { 6, 15, 15, 0, 0, 0, 0, 4 }, bad2 = { 9, 15, 15, 0, 0, 1, 0, 257 }, stale = { 9, 15, 15, 0, 0, 1, 0, 0 };
-    CHECK(!dizip_makes(&bad1) && !dizip_makes(&bad2));
-    CHECK(dizip_new_hist(&stale, 2 * 32768, 10, NULL, mpull_fn, NULL) == NULL);   /* (several blocks of warm-up: with ms_past) */
+    dizip_params bad1 = { 6, 15, 15, 0, 0, 0, 0, 4, 0 }, bad2 = { 9, 15, 15, 0, 0, 1, 0, 258, 0 }, stale = { 9, 15, 15, 0, 0, 1, 0, 0, 0 };
+    dizip_params bad3 = { 6, 15, 15, 0, 0, 0, 0, 0, 1 }, bad4 = { 9, 15, 15, 0, 0, 1, 0, 0, 2 }, buf = { 9, 15, 15, 0, 0, 1, 0, DIZIP_PAST_BUFFER, 1 };
+    CHECK(!dizip_makes(&bad1) && !dizip_makes(&bad2) && !dizip_makes(&bad3) && !dizip_makes(&bad4) && dizip_makes(&buf));
+    CHECK(dizip_new_hist(&stale, 32768 + 5, 10, NULL, mpull_fn, NULL) == NULL);   /* (history: whole blocks) */
+    /* the block before's bytes at the same offsets (DirectX 7's reading) and the search at 3 bytes left change a trap */
+    {
+        size_t na = 0, nb = 0;
+        dizip_params q3 = { 9, 15, 15, 0, 0, 1, 0, DIZIP_PAST_BUFFER, 0 };
+        unsigned char *e = malloc(32768 + 5000);
+        memcpy(e, d, 32768 + 5000);
+        memcpy(e + 32768 + 1000, "XYZ", 3); e[32768 + 4996] = 0xEE; memcpy(e + 32768 + 4997, "XYZ", 3);
+        unsigned char *sa = encode_hist(&q3, e, 32768, 5000, &na), *sb = encode_hist(&buf, e, 32768, 5000, &nb);
+        CHECK(sa && sb && (na != nb || memcmp(sa, sb, na) != 0));
+        free(sa); free(sb); free(e);
+    }
     fprintf(stderr, "  MSZIP with the byte past the ends: warmed up from every block before = the continuous run; the trap decided\n");
     free(d);
 }

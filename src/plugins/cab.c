@@ -2922,8 +2922,9 @@ const vg_plugin vg_plugin_cab10 = {
  * rest of Microsoft's MSZIP: a match at a block's end compares bytes past the block that the cabinet does not hold, and
  * they are not kept bytes but the compressor's: 0x03 in the DirectX 9.0c redistributables' cabinets (2004: BDA, BDANT,
  * BDAXP, DirectX, dxnt), 0x00 in the August 2005 SDK's; and a block can need two or more blocks of warm-up (its chains
- * depend on the matches of the blocks before). Each MSZIP block is tried as version 10 tries it, then with the end byte
- * 0x03 and then 0x00, each with 1, 2 and 4 blocks of warm-up; the unit (kind 8, body version 2) names the byte and the
+ * depend on the matches of the blocks before); DirectX 7's (2000) compares the block before's bytes at the same offsets
+ * (a reused 32 KiB input buffer). Each MSZIP block is tried as version 10 tries it, then with the end byte 0x03, then
+ * 0x00, then the block before's bytes, each with 1, 2 and 4 blocks of warm-up; the unit (kind 8, body version 2) names the byte and the
  * warm-up, and its history is up to 4 blocks of the folder before it (the encoder gives that to every unit of body
  * version 2, 32 KiB to every other). Found on Rise of Legends' eight DirectX cabinets (dizip.h). The record is version
  * 10's layout. record_kept: 0 for kinds 2 and 8. */

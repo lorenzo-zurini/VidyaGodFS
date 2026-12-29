@@ -228,7 +228,8 @@ static uint8_t *make_cab(const tfolder *fo, int nf, const tfile *fi, int nfi, co
         const tfolder *F = &fo[f];
         if (F->type == T_MSZIP_MS || F->type == T_MSZIP_MS_PAST) {
             /* each block made by Microsoft's MSZIP compressor from the block before it (or the 4 before it) */
-            dizip_params mp = { 9, 15, 15, 0, 0, 1, 0, F->type == T_MSZIP_MS_PAST ? F->wbits : 0 };
+            dizip_params mp = { 9, 15, 15, 0, 0, 1, 0, F->type == T_MSZIP_MS_PAST ? F->wbits : 0,
+                                (uint32_t)(F->type == T_MSZIP_MS_PAST && (F->mszip_flags & 1)) };   /* (flag 1: a search at 3 bytes left) */
             for (uint32_t s = 0; s < F->n; s += 32768) {
                 uint32_t e = s + 32768 < F->n ? s + 32768 : F->n, hist = F->type == T_MSZIP_MS_PAST ? (s < 4 * 32768 ? s : 4 * 32768) : s ? 32768 : 0;
                 uint8_t *pl = malloc(70000);
@@ -1173,17 +1174,24 @@ static void test_cab11(void)
     uint8_t *text = malloc(N), *mix = malloc(N);
     gen(mix, N, 3);
     topts o; memset(&o, 0, sizeof o);
-    for (int pv = 0; pv < 2; pv++) {
-        const uint32_t past = pv ? 0x00 + 1 : 0x03 + 1;
+    for (int pv = 0; pv < 3; pv++) {
+        /* (pv 2: DirectX 7's search at exactly 3 bytes left: each block ends with 3 bytes seen 2000 bytes before) */
+        const uint32_t past = pv == 1 ? 0x00 + 1 : 0x03 + 1;
         gen(text, N, 0);
         put_traps(text, N, (uint8_t)(past - 1));
-        tfolder fo[2] = { { T_MSZIP_MS_PAST, past, text, N, 0, 0, 0, 0 }, { T_MSZIP_ZLIB, 6, mix, N, 1, 0, 0, 0 } };
+        if (pv == 2)
+            for (uint32_t s = 0; s + 32768 <= N; s += 32768) {
+                memcpy(text + s + 32768 - 2000, "XYZ", 3);
+                text[s + 32768 - 4] = (uint8_t)(0xC0 + (s >> 15));
+                memcpy(text + s + 32768 - 3, "XYZ", 3);
+            }
+        tfolder fo[2] = { { T_MSZIP_MS_PAST, past, text, N, pv == 2, 0, 0, 0 }, { T_MSZIP_ZLIB, 6, mix, N, 1, 0, 0, 0 } };
         tfile fi[2] = { { "dx/bda.ax", 0, 0, N, 0x20 }, { "dx/bda.inf", 1, 0, N, 0x20 } };
         size_t n;
         uint8_t *cab = make_cab(fo, 2, fi, 2, &o, &n);
         rt R; memset(&R, 0, sizeof R);
         P = C11;
-        int made = roundtrip(cab, n, pv ? "CAB 11: 0x00 past the ends" : "CAB 11: 0x03 past the ends", 0, 64, &R);
+        int made = roundtrip(cab, n, pv == 2 ? "CAB 11: a search at 3 bytes left" : pv ? "CAB 11: 0x00 past the ends" : "CAB 11: 0x03 past the ends", 0, 64, &R);
         CHECK(made);
         if (made) {
             CHECK(member_is(&R, "dx/bda.ax", text, N) && member_is(&R, "dx/bda.inf", mix, N));
@@ -1191,9 +1199,9 @@ static void test_cab11(void)
             vg_reader kr = ptest_reader(&km, R.r.p, R.r.n);
             CHECK(C11->record_kept(&kr) == 0);
             CHECK(R.r.n < 800);
-            int v2 = 0, named = 0;
-            for (size_t i = 0; i + 2 < R.r.n; i++) if (R.r.p[i] == 8 && R.r.p[i + 1] == 2) { v2++; named += R.r.p[i + 2] == past; }
-            CHECK(v2 >= 6 && named >= 1);
+            int v2 = 0, named = 0, s3 = 0;
+            for (size_t i = 0; i + 3 < R.r.n; i++) if (R.r.p[i] == 8 && R.r.p[i + 1] == 2) { v2++; named += R.r.p[i + 2] == past; s3 += R.r.p[i + 3] >= 16; }
+            CHECK(pv == 2 ? s3 >= 1 : v2 >= 6 && named >= 1);   /* (pv 2: the zlib family may make the later blocks) */
             fprintf(stderr, "  CAB 11 (byte %02x past the ends): %zu bytes, record %zu, %d units of body version 2\n", past - 1, n, R.r.n, v2);
             /* a unit naming another byte: refused at encode, never other bytes */
             for (size_t i = 0; i + 2 < R.r.n; i++)

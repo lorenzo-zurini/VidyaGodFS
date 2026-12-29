@@ -1317,29 +1317,33 @@ done:
 static int iz_candidates(const vgu_decode_args *a, int ms, size_t from, size_t to, uint64_t used, uint64_t produced, vgu_decode_result *res, char *err, size_t errlen)
 {
     static const uint8_t LV[9] = { 6, 9, 5, 1, 2, 3, 4, 7, 8 };
-    dizip_params cand[2 + 2 * 3 * 9];
-    unsigned warm[2 + 2 * 3 * 9];
+    dizip_params cand[64];
+    unsigned warm[64];
     size_t nc = 0;
     const int ms2 = ms == 2;   /* (VGU_X_MS2: body version 2, the byte past a block's end and the warm-up) */
     if (ms) {
-        cand[nc] = (dizip_params){ 9, 15, 15, 0, 0, 1, 0, 0 }; warm[nc++] = 1;
+        cand[nc] = (dizip_params){ 9, 15, 15, 0, 0, 1, 0, 0, 0 }; warm[nc++] = 1;
         if (ms2) {
-            static const uint32_t PAST[2] = { 0x03 + 1, 0x00 + 1 };
+            /* the readings of a block's end (the stale window, 0x03, 0x00, the block before's bytes), each warmed up from
+             * 1, 2 and 4 blocks, without and then with a search at exactly 3 bytes left (DirectX 7's) */
+            static const uint32_t PAST[4] = { 0, 0x03 + 1, 0x00 + 1, DIZIP_PAST_BUFFER };
             static const unsigned WARM[3] = { 1, 2, 4 };
-            for (int pi = 0; pi < 2; pi++)
-                for (int wi = 0; wi < 3; wi++) {
-                    /* (a warm-up longer than the history there is would repeat the try before it) */
-                    if (wi && (size_t)WARM[wi - 1] * 32768u >= a->nhistory) continue;
-                    cand[nc] = (dizip_params){ 9, 15, 15, 0, 0, 1, 0, PAST[pi] }; warm[nc++] = WARM[wi];
-                }
+            for (uint32_t s3 = 0; s3 < 2; s3++)
+                for (int pi = 0; pi < 4; pi++)
+                    for (int wi = 0; wi < 3; wi++) {
+                        if (!s3 && pi == 0 && wi == 0) continue;   /* (version 10's reading: tried first, above) */
+                        /* (a warm-up longer than the history there is would repeat the try before it) */
+                        if (wi && (size_t)WARM[wi - 1] * 32768u >= a->nhistory) continue;
+                        cand[nc] = (dizip_params){ 9, 15, 15, 0, 0, 1, 0, PAST[pi], s3 }; warm[nc++] = WARM[wi];
+                    }
         }
     } else {
-        cand[nc++] = (dizip_params){ 5, 14, 14, 1, 0, 0, 0 };
-        cand[nc++] = (dizip_params){ 3, 15, 15, 1, 0, 0, 1 };   /* (the Wise Installation System's) */
+        cand[nc++] = (dizip_params){ 5, 14, 14, 1, 0, 0, 0, 0, 0 };
+        cand[nc++] = (dizip_params){ 3, 15, 15, 1, 0, 0, 1, 0, 0 };   /* (the Wise Installation System's) */
         for (uint32_t u = 0; u < 2; u++)
             for (uint32_t hb = 15; hb >= 13; hb--)
                 for (int l = 0; l < 9; l++) {
-                    dizip_params q = { LV[l], hb, hb, u, 0, 0, 0, 0 };
+                    dizip_params q = { LV[l], hb, hb, u, 0, 0, 0, 0, 0 };
                     if (q.level == 5 && hb == 14 && u == 1) continue;
                     warm[nc] = 0;
                     cand[nc++] = q;
@@ -1354,7 +1358,7 @@ static int iz_candidates(const vgu_decode_args *a, int ms, size_t from, size_t t
         size_t k = 0;
         b[k++] = ms ? VGU_MSZIP : VGU_IZIP;
         k += x7_put_v(b + k, ms2 ? 2 : DIZIP_VERSION);
-        if (ms2) { k += x7_put_v(b + k, cand[i].ms_past); k += x7_put_v(b + k, warm[i]); }
+        if (ms2) { k += x7_put_v(b + k, cand[i].ms_past); k += x7_put_v(b + k, warm[i] + 16u * cand[i].ms_search3); }
         if (!ms) {
             k += x7_put_v(b + k, cand[i].level); k += x7_put_v(b + k, cand[i].hash_bits); k += x7_put_v(b + k, cand[i].lit_bits);
             k += x7_put_v(b + k, cand[i].undeterm); k += x7_put_v(b + k, cand[i].read16); k += x7_put_v(b + k, cand[i].lazy);
@@ -1577,12 +1581,14 @@ static int iz_body(const vg_reader *record, uint64_t at, uint64_t end, int ms, d
     if (v[0] != DIZIP_VERSION && !(ms && v[0] == 2)) { seterr(err, errlen, "deflate: an Info-ZIP unit of version %llu, which this build does not make", (unsigned long long)v[0]); return VG_ERR; }
     *warm = 0;   /* (body version 1: the history is the block before or none) */
     if (ms && v[0] == 2) {
-        if (v[1] > 256 || v[2] < 1 || v[2] > VGU_MS_WARM_MAX || (v[1] == 0 && v[2] != 1)) { seterr(err, errlen, "deflate: an MSZIP unit whose end byte or warm-up does not read"); return VG_ERR; }
-        *p = (dizip_params){ 9, 15, 15, 0, 0, 1, 0, (uint32_t)v[1] }; *warm = (unsigned)v[2]; *produced = v[3]; *used = v[4];
-    } else if (ms) { *p = (dizip_params){ 9, 15, 15, 0, 0, 1, 0, 0 }; *produced = v[1]; *used = v[2]; }
+        /* (the warm-up field: blocks of warm-up, plus 16 when a match is searched with exactly 3 bytes left) */
+        const uint64_t w = v[2] & 15, s3 = v[2] >> 4;
+        if (v[1] > DIZIP_PAST_BUFFER || w < 1 || w > VGU_MS_WARM_MAX || s3 > 1) { seterr(err, errlen, "deflate: an MSZIP unit whose end byte or warm-up does not read"); return VG_ERR; }
+        *p = (dizip_params){ 9, 15, 15, 0, 0, 1, 0, (uint32_t)v[1], (uint32_t)s3 }; *warm = (unsigned)w; *produced = v[3]; *used = v[4];
+    } else if (ms) { *p = (dizip_params){ 9, 15, 15, 0, 0, 1, 0, 0, 0 }; *produced = v[1]; *used = v[2]; }
     else {
         for (int k = 1; k <= 6; k++) if (v[k] > 255) { seterr(err, errlen, "deflate: an Info-ZIP unit whose parameters do not read"); return VG_ERR; }
-        *p = (dizip_params){ (uint32_t)v[1], (uint32_t)v[2], (uint32_t)v[3], (uint32_t)v[4], (uint32_t)v[5], 0, (uint32_t)v[6], 0 };
+        *p = (dizip_params){ (uint32_t)v[1], (uint32_t)v[2], (uint32_t)v[3], (uint32_t)v[4], (uint32_t)v[5], 0, (uint32_t)v[6], 0, 0 };
         *produced = v[7]; *used = v[8];
     }
     if (!dizip_makes(p)) { seterr(err, errlen, "deflate: an Info-ZIP unit whose setting this build does not make"); return VG_ERR; }
