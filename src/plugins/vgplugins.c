@@ -691,6 +691,9 @@ extern const vg_plugin vg_plugin_winhelp5;
 /* arc-pkzip */
 extern const vg_plugin vg_plugin_ziploc2;
 /* (end arc-pkzip) */
+/* arc-misc4 */
+extern const vg_plugin vg_plugin_innosetup2;
+/* (end arc-misc4) */
 /* (end archives-1221) */
 const vg_plugin *const vg_plugins[] = {
     &vg_plugin_acbao,
@@ -896,6 +899,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_innoexe3,
     &vg_plugin_innoexe4,
     &vg_plugin_innosetup,
+    &vg_plugin_innosetup2,   /* arc-misc4 */
     &vg_plugin_iostore,
     &vg_plugin_iostore2,
     &vg_plugin_ipk,

@@ -49,6 +49,7 @@
  * encoder is used up to 64 MiB). Every offset is checked against the program's size before it is read.
  */
 #include "vgplugin.h"
+#include "cutshort.h"
 #include "lzmadec.h"
 #include "lzmaenc.h"
 
@@ -69,12 +70,14 @@
 #define IS_MAX_PIECES 8u
 
 static const char MAGIC[8] = { 'V', 'G', 'I', 'N', 'S', 'T', 'P', '1' };
+static const char MAGIC2[8] = { 'V', 'G', 'I', 'N', 'S', 'T', 'P', '2' };   /* (version 2) */
+#define VG_CUT 2   /* (version 2) layout's answer for a program cut short: err holds vg_cut_short's message */
 static const uint8_t TABLE_ID[12] = { 'r', 'D', 'l', 'P', 't', 'S', 0xcd, 0xe6, 0xd7, 0x7b, 0x0b, 0x2a };
 static const char HEADER_ID[] = "Inno Setup Setup Data (";
 
 enum { PK_RAW = 0, PK_BLOCK = 1 };
 enum { RL_HDR0 = 0, RL_HDR1 = 1, RL_EXE = 2 };          /* setup.0, setup.1, setup.e32 */
-enum { BK_STORED = 0, BK_MADE = 1, BK_KEPT = 2 };
+enum { BK_STORED = 0, BK_MADE = 1, BK_KEPT = 2, BK_DAMAGED = 3 };   /* (BK_KEPT: version 1 only; BK_DAMAGED: version 2 only) */
 
 /* the LZMA SDK's settings decode tries, in order: Inno's lzma/normal first (sdk4: the LZMA SDK 4.x's pricing) */
 typedef struct setting { int sdk4, fb, algo, bt, hash; } setting;
@@ -86,8 +89,15 @@ static const setting SETTINGS[] = {
     { 0, 32, 0, 0, 4 },    /* "fast": hash chain */
     { 1, 32, 1, 1, 4 },    /* the LZMA SDK 4.x (Inno 5.1 to 5.2) */
     { 1, 64, 1, 1, 4 },
+    /* (version 2 only, arc-misc4) the LZMA SDK 4.43 (lzmaenc.h's SDK443), which Inno Setup 5.1.8 to 5.1.13 linked: "ultra"
+     * and "max" (fast bytes 64), "normal" (32), and 273 */
+    { 4, 64, 1, 1, 4 },
+    { 4, 32, 1, 1, 4 },
+    { 4, 273, 1, 1, 4 },
 };
-#define NSETTINGS (sizeof SETTINGS / sizeof SETTINGS[0])
+#define NSETTINGS1 7u   /* version 1 tries and reads the first 7 */
+#define NSETTINGS2 (sizeof SETTINGS / sizeof SETTINGS[0])
+#define NSETTINGS(ver) ((ver) >= 2 ? NSETTINGS2 : NSETTINGS1)
 
 static int fail(char *err, size_t errlen, const char *fmt, ...)
 {
@@ -217,14 +227,19 @@ typedef struct prog {
     piece pc[IS_MAX_PIECES];
 } prog;
 
-/* a block's payload (its pieces' bytes, CRCs checked) and where it ends */
-static int read_block(const vg_reader *r, uint64_t at, uint8_t **pay, uint64_t *plen, uint8_t *flag, uint64_t *end, char *err, size_t errlen)
+/* a block's payload (its pieces' bytes, CRCs checked) and where it ends. (Version 2: damaged not NULL) a piece whose CRC-32
+ * differs sets *damaged and the block is read on; a block past the program's end is VG_CUT, cut short. */
+static int read_block(const vg_reader *r, uint64_t at, uint8_t **pay, uint64_t *plen, uint8_t *flag, uint64_t *end, int *damaged,
+                      char *err, size_t errlen)
 {
     uint8_t h[9];
+    if (damaged) *damaged = 0;
+    if (damaged && at <= r->size && r->size - at < 9) { vg_cut_short(err, errlen, at + 9, r->size); return VG_CUT; }
     if (rd(r, at, h, 9)) return fail(err, errlen, "a setup block's header at %llu does not read", (unsigned long long)at);
     if (crc(h + 4, 5) != le32(h)) return fail(err, errlen, "the setup block at %llu: its header's CRC-32 differs", (unsigned long long)at);
     const uint64_t stored = le32(h + 4);
     if (h[8] > 1) return fail(err, errlen, "the setup block at %llu: compression %u (0 or 1 are Inno's)", (unsigned long long)at, h[8]);
+    if (damaged && stored <= IS_MAX_STORED && stored > r->size - at - 9) { vg_cut_short(err, errlen, at + 9 + stored, r->size); return VG_CUT; }
     if (stored > IS_MAX_STORED || stored > r->size - at - 9) return fail(err, errlen, "the setup block at %llu is past the program's end", (unsigned long long)at);
     const uint64_t npieces = (stored + 4099) / 4100;
     if (stored && stored - (npieces - 1) * 4100 < 5) return fail(err, errlen, "the setup block at %llu ends inside a piece's CRC-32", (unsigned long long)at);
@@ -235,7 +250,10 @@ static int read_block(const vg_reader *r, uint64_t at, uint8_t **pay, uint64_t *
     for (uint64_t k = 0; k < npieces; k++) {
         size_t m = (size_t)(n - o < 4096 ? n - o : 4096);
         if (rd(r, q, piecebuf, m + 4)) { free(p); return fail(err, errlen, "the setup block at %llu does not read", (unsigned long long)at); }
-        if (crc(piecebuf + 4, m) != le32(piecebuf)) { free(p); return fail(err, errlen, "the setup block at %llu: piece %llu's CRC-32 differs", (unsigned long long)at, (unsigned long long)k); }
+        if (crc(piecebuf + 4, m) != le32(piecebuf)) {
+            if (damaged) *damaged = 1;
+            else { free(p); return fail(err, errlen, "the setup block at %llu: piece %llu's CRC-32 differs", (unsigned long long)at, (unsigned long long)k); }
+        }
         memcpy(p + o, piecebuf + 4, m);
         o += m; q += m + 4;
     }
@@ -243,10 +261,13 @@ static int read_block(const vg_reader *r, uint64_t at, uint8_t **pay, uint64_t *
     return VG_OK;
 }
 
-/* an LZMA payload (properties, stream) decoded: its bytes, and whether its stream ended in an end mark */
+/* an LZMA payload (properties, stream) decoded: its bytes, and whether its stream ended in an end mark. VG_OK; VG_ERR; or
+ * (version 2's damage: properties no LZMA reads, a damaged stream, bytes after it, setup.e32 not its table's size)
+ * DAMAGED, err set as VG_ERR's would be. */
+#define DAMAGED 1
 static int lzma_decode(const uint8_t *pay, uint64_t plen, uint64_t want, uint8_t **out, uint64_t *olen, int *mark, char *err, size_t errlen)
 {
-    if (plen < 5 || pay[0] >= 9 * 5 * 5 || le32(pay + 1) > IS_MAX_DICT) return fail(err, errlen, "a setup block's LZMA properties are not ones Inno writes");
+    if (plen < 5 || pay[0] >= 9 * 5 * 5 || le32(pay + 1) > IS_MAX_DICT) { fail(err, errlen, "a setup block's LZMA properties are not ones Inno writes"); return DAMAGED; }
     /* (setup.e32's size is known: one byte more of room lets an end mark after it be read) */
     size_t cap = want ? (size_t)want + 1 : (plen * 4 > (1u << 20) ? (size_t)plen * 4 : (1u << 20));
     for (;;) {
@@ -255,11 +276,11 @@ static int lzma_decode(const uint8_t *pay, uint64_t plen, uint64_t want, uint8_t
         if (!o) return fail(err, errlen, "out of memory");
         size_t dn, sn;
         int st;
-        if (lzma1_decode_mem(pay, pay + 5, (size_t)plen - 5, o, cap, LZ1_UNTIL, &dn, &sn, &st) != 0) { free(o); return fail(err, errlen, "a setup block's LZMA stream is damaged"); }
+        if (lzma1_decode_mem(pay, pay + 5, (size_t)plen - 5, o, cap, LZ1_UNTIL, &dn, &sn, &st) != 0) { free(o); fail(err, errlen, "a setup block's LZMA stream is damaged"); return DAMAGED; }
         if (st == LZ1_STATUS_FULL && !want && cap < IS_MAX_DECODED) { free(o); cap *= 2; continue; }
         if (st == LZ1_STATUS_FULL && !want) { free(o); return fail(err, errlen, "a setup block decodes to more than %u bytes", IS_MAX_DECODED); }
-        if (want && (dn != want || st == LZ1_STATUS_FULL)) { free(o); return fail(err, errlen, "setup.e32 does not decode to the %llu bytes its table says", (unsigned long long)want); }
-        if (sn != plen - 5) { free(o); return fail(err, errlen, "a setup block holds bytes after its LZMA stream"); }
+        if (want && (dn != want || st == LZ1_STATUS_FULL)) { free(o); fail(err, errlen, "setup.e32 does not decode to the %llu bytes its table says", (unsigned long long)want); return DAMAGED; }
+        if (sn != plen - 5) { free(o); fail(err, errlen, "a setup block holds bytes after its LZMA stream"); return DAMAGED; }
         *out = o; *olen = dn; *mark = st == LZ1_STATUS_MARK;
         return VG_OK;
     }
@@ -333,9 +354,12 @@ static void out_put(out *o, const void *b, uint64_t n)
     o->n += n;
 }
 
-/* the layout of a setup program: its pieces in order (blocks found, sizes known, nothing decoded) */
-static int layout(const vg_reader *r, prog *G, uint8_t t[44], char *err, size_t errlen)
+/* the layout of a setup program: its pieces in order (blocks found, sizes known, nothing decoded). Version 2: VG_CUT when
+ * the program ends before its loader table's total size (a program with its data inside: before setup.e32's block's end)
+ * or inside a block. */
+static int layout(const vg_reader *r, prog *G, uint8_t t[44], int ver, char *err, size_t errlen)
 {
+    int dmg, *dp = ver >= 2 ? &dmg : NULL, rb;
     memset(G, 0, sizeof *G);
     G->size = r->size;
     if (r->size > IS_MAX_CONTAINER) return fail(err, errlen, "a setup program of more than %u bytes", IS_MAX_CONTAINER);
@@ -343,6 +367,7 @@ static int layout(const vg_reader *r, prog *G, uint8_t t[44], char *err, size_t 
     const uint64_t offexe = le32(t + 20), off0 = le32(t + 32), off1 = le32(t + 36);
     uint8_t id[23];
     uint64_t H, shift = 0;
+    if (ver >= 2 && (off1 == 0 || off1 == off0) && le32(t + 16) > r->size) { vg_cut_short(err, errlen, le32(t + 16), r->size); return VG_CUT; }
     if (off1 == 0 || off1 == off0) {
         H = off0;
         if (rd(r, H, id, 23) || memcmp(id, HEADER_ID, 23) != 0) return fail(err, errlen, "no setup header at the loader table's Offset0");
@@ -357,16 +382,17 @@ static int layout(const vg_reader *r, prog *G, uint8_t t[44], char *err, size_t 
     uint8_t *pay;
     uint64_t plen, end1, end2, end3 = 0;
     uint8_t f1, f2, f3 = 0;
-    if (read_block(r, H + 64, &pay, &plen, &f1, &end1, err, errlen)) return VG_ERR;
+    if ((rb = read_block(r, H + 64, &pay, &plen, &f1, &end1, dp, err, errlen)) != VG_OK) return rb;
     free(pay);
-    if (read_block(r, end1, &pay, &plen, &f2, &end2, err, errlen)) return VG_ERR;
+    if ((rb = read_block(r, end1, &pay, &plen, &f2, &end2, dp, err, errlen)) != VG_OK) return rb;
     free(pay);
     uint64_t E = 0;
     if (offexe) {
         if (shift && offexe >= off1 && offexe < off0) return fail(err, errlen, "setup.e32 lies in the cut-out data");
         E = offexe >= off0 ? offexe - shift : offexe;
         if (E < end2) return fail(err, errlen, "setup.e32 is not after the setup header");
-        if (read_block(r, E, &pay, &plen, &f3, &end3, err, errlen)) return VG_ERR;
+        if (ver >= 2 && E >= r->size) { vg_cut_short(err, errlen, E + 9, r->size); return VG_CUT; }
+        if ((rb = read_block(r, E, &pay, &plen, &f3, &end3, dp, err, errlen)) != VG_OK) return rb;
         free(pay);
     }
     piece *p = G->pc;
@@ -384,8 +410,21 @@ static int layout(const vg_reader *r, prog *G, uint8_t t[44], char *err, size_t 
 }
 
 /* The pieces decoded: content sizes (and, with content, the content written and every block's decision; with kept, the
- * kept payloads appended). */
-static int decode_pieces(const vg_reader *r, prog *G, const uint8_t t[44], out *content, out *kept, char *err, size_t errlen)
+ * kept payloads appended). Version 2: a damaged block is BK_DAMAGED, its bytes as shipped in the content; a block no
+ * setting makes refuses the program (a plugin gap); nothing is kept. */
+static int copy_out(const vg_reader *r, uint64_t at, uint64_t n, out *content, char *err, size_t errlen)
+{
+    uint8_t b[65536];
+    for (uint64_t o = 0; o < n;) {
+        size_t m = (size_t)(n - o < sizeof b ? n - o : sizeof b);
+        if (rd(r, at + o, b, m)) return fail(err, errlen, "the program does not read");
+        out_put(content, b, m);
+        o += m;
+    }
+    return VG_OK;
+}
+static const char *role_name(int role) { return role == RL_HDR0 ? "setup.0" : role == RL_HDR1 ? "setup.1" : "setup.e32"; }
+static int decode_pieces(const vg_reader *r, prog *G, const uint8_t t[44], int ver, out *content, out *kept, char *err, size_t errlen)
 {
     uint64_t cat = 0;
     for (uint32_t i = 0; i < G->npc; i++) {
@@ -408,8 +447,24 @@ static int decode_pieces(const vg_reader *r, prog *G, const uint8_t t[44], out *
         uint8_t *pay, *dec = NULL;
         uint64_t plen, end, dlen;
         uint8_t flag;
-        if (read_block(r, P->at, &pay, &plen, &flag, &end, err, errlen)) return VG_ERR;
+        int dmg = 0, rb;
+        if ((rb = read_block(r, P->at, &pay, &plen, &flag, &end, ver >= 2 ? &dmg : NULL, err, errlen)) != VG_OK) return rb;
         P->plen = plen;
+        const uint64_t want = P->role == RL_EXE ? le32(t + 24) : 0;
+        int mark = 0, ld = VG_OK;
+        if (!dmg && flag) {
+            ld = lzma_decode(pay, plen, want, &dec, &dlen, &mark, err, errlen);
+            if (ld == VG_ERR || (ld == DAMAGED && ver < 2)) { free(pay); return VG_ERR; }
+        }
+        if (dmg || ld == DAMAGED) {   /* (version 2) damaged as shipped: the block whole, as it is, in the content */
+            P->bkind = BK_DAMAGED;
+            P->cn = P->n;
+            free(pay);
+            free(dec);
+            if (content && copy_out(r, P->at, P->n, content, err, errlen)) return VG_ERR;
+            cat += P->cn;
+            continue;
+        }
         if (flag == 0) {
             P->bkind = BK_STORED;
             P->cn = plen;
@@ -418,9 +473,6 @@ static int decode_pieces(const vg_reader *r, prog *G, const uint8_t t[44], out *
             cat += P->cn;
             continue;
         }
-        const uint64_t want = P->role == RL_EXE ? le32(t + 24) : 0;
-        int mark;
-        if (lzma_decode(pay, plen, want, &dec, &dlen, &mark, err, errlen)) { free(pay); return VG_ERR; }
         memcpy(P->props, pay, 5);
         P->endmark = mark;
         P->cn = dlen;
@@ -442,10 +494,16 @@ static int decode_pieces(const vg_reader *r, prog *G, const uint8_t t[44], out *
             /* the encoder's decision: a setting that makes the stream again, else the payload kept */
             P->bkind = BK_KEPT;
             if (dlen <= IS_MAX_MADE && le32(P->props + 1) <= IS_MAX_ENC_DICT)
-                for (uint32_t s = 0; s < NSETTINGS; s++) {
+                for (uint32_t s = 0; s < NSETTINGS(ver); s++) {
                     int m = lzma_make(&SETTINGS[s], P->props, P->endmark, dec, dlen, pay + 5, plen - 5, NULL, NULL);
                     if (m == 1) { P->bkind = BK_MADE; P->setting = (int)s; P->scrc = crc(pay + 5, (size_t)(plen - 5)); break; }
                 }
+            if (P->bkind == BK_KEPT && ver >= 2) {
+                free(pay); free(dec);
+                return fail(err, errlen, "a plugin gap: no LZMA setting here (the LZMA SDK 9.20's, 4.x's or 4.43's) makes %s's block at %llu "
+                            "again (properties %02x, dictionary %u, %llu bytes decoded)", role_name(P->role), (unsigned long long)P->at,
+                            P->props[0], le32(P->props + 1), (unsigned long long)dlen);
+            }
             if (P->bkind == BK_KEPT) { P->kept_at = kept->n; out_put(kept, pay, plen); }
         } else P->bkind = BK_MADE;
         free(pay);
@@ -455,15 +513,18 @@ static int decode_pieces(const vg_reader *r, prog *G, const uint8_t t[44], out *
     return VG_OK;
 }
 
-static int innosetup_recognise(const vg_reader *r)
+/* (version 2: a program cut short is recognised, and refused with vg_cut_short's message by list and decode) */
+static int recognise_v(const vg_reader *r, int ver)
 {
     prog *G = malloc(sizeof *G);
     uint8_t t[44];
     if (!G) return 0;
-    int ok = layout(r, G, t, NULL, 0) == VG_OK;
+    const int l = layout(r, G, t, ver, NULL, 0);
     free(G);
-    return ok;
+    return l == VG_OK || (ver >= 2 && l == VG_CUT);
 }
+static int innosetup_recognise(const vg_reader *r) { return recognise_v(r, 1); }
+static int innosetup_recognise2(const vg_reader *r) { return recognise_v(r, 2); }
 
 static int emit(vg_member_fn fn, void *user, const char *path, uint64_t at, uint64_t n)
 {
@@ -472,13 +533,14 @@ static int emit(vg_member_fn fn, void *user, const char *path, uint64_t at, uint
     return fn(user, &m);
 }
 
-static int innosetup_list(const vg_reader *r, vg_member_fn fn, void *user, char *err, size_t errlen)
+static int list_v(const vg_reader *r, vg_member_fn fn, void *user, int ver, char *err, size_t errlen)
 {
     prog *G = malloc(sizeof *G);
     uint8_t t[44];
     if (!G) return fail(err, errlen, "out of memory");
-    int rc = layout(r, G, t, err, errlen);
-    if (rc == VG_OK) rc = decode_pieces(r, G, t, NULL, NULL, err, errlen);
+    int rc = layout(r, G, t, ver, err, errlen);
+    if (rc == VG_OK) rc = decode_pieces(r, G, t, ver, NULL, NULL, err, errlen);
+    if (rc == VG_CUT) rc = VG_ERR;
     if (rc == VG_OK) {
         const piece *h0 = NULL, *h1 = NULL, *ex = NULL;
         for (uint32_t i = 0; i < G->npc; i++) {
@@ -487,16 +549,19 @@ static int innosetup_list(const vg_reader *r, vg_member_fn fn, void *user, char 
             else if (G->pc[i].role == RL_HDR1) h1 = &G->pc[i];
             else ex = &G->pc[i];
         }
-        /* bytewise path order: setup.0, setup.1, setup.e32, setupldr.e32 */
-        int s = emit(fn, user, "setup.0", h0->cat, h0->cn);
-        if (s == VG_OK) s = emit(fn, user, "setup.1", h1->cat, h1->cn);
-        if (s == VG_OK && ex) s = emit(fn, user, "setup.e32", ex->cat, ex->cn);
+        /* bytewise path order: setup.0, setup.1, setup.e32, setupldr.e32 (version 2: a damaged block is "<its name>.block",
+         * its bytes as shipped, which sorts in the same place) */
+        int s = emit(fn, user, h0->bkind == BK_DAMAGED ? "setup.0.block" : "setup.0", h0->cat, h0->cn);
+        if (s == VG_OK) s = emit(fn, user, h1->bkind == BK_DAMAGED ? "setup.1.block" : "setup.1", h1->cat, h1->cn);
+        if (s == VG_OK && ex) s = emit(fn, user, ex->bkind == BK_DAMAGED ? "setup.e32.block" : "setup.e32", ex->cat, ex->cn);
         if (s == VG_OK) s = emit(fn, user, "setupldr.e32", 0, G->loader);
         rc = s == VG_ERR ? fail(err, errlen, "the member callback refused a member") : VG_OK;
     }
     free(G);
     return rc;
 }
+static int innosetup_list(const vg_reader *r, vg_member_fn fn, void *user, char *err, size_t errlen) { return list_v(r, fn, user, 1, err, errlen); }
+static int innosetup_list2(const vg_reader *r, vg_member_fn fn, void *user, char *err, size_t errlen) { return list_v(r, fn, user, 2, err, errlen); }
 
 /* ---- the record ------------------------------------------------------------------------------------------------------ */
 
@@ -520,7 +585,7 @@ static int iv(const uint8_t *p, size_t n, size_t *i, uint64_t *v)
     return -1;
 }
 
-static void put_index(out *b, const prog *G, uint64_t content_size, uint64_t index_at)
+static void put_index(out *b, const prog *G, uint64_t content_size, uint64_t index_at, int ver)
 {
     const uint64_t start = b->n;
     vb_v(b, G->npc);
@@ -530,7 +595,7 @@ static void put_index(out *b, const prog *G, uint64_t content_size, uint64_t ind
         vb_v(b, P->n);
         if (P->kind == PK_RAW) continue;
         vb_v(b, (uint64_t)P->role); vb_v(b, P->flag); vb_v(b, P->plen); vb_v(b, P->cn); vb_v(b, (uint64_t)P->bkind);
-        if (P->bkind == BK_STORED) continue;
+        if (P->bkind == BK_STORED || P->bkind == BK_DAMAGED) continue;
         vb_v(b, (uint64_t)P->filter);
         if (P->bkind == BK_KEPT) continue;
         vb_v(b, (uint64_t)P->setting); vb_v(b, (uint64_t)P->endmark);
@@ -538,18 +603,19 @@ static void put_index(out *b, const prog *G, uint64_t content_size, uint64_t ind
         vb_v(b, P->scrc);
     }
     uint8_t t[IS_TRAILER];
-    memcpy(t, MAGIC, 8);
+    memcpy(t, ver >= 2 ? MAGIC2 : MAGIC, 8);
     st64(t + 8, G->size); st64(t + 16, content_size); st64(t + 24, index_at); st64(t + 32, b->n - start);
     out_put(b, t, IS_TRAILER);
 }
 
-/* the index, every number checked against the others before an encoder uses it */
-static int load_index(const vg_reader *record, uint64_t content_size, prog *G, uint64_t *kept_n, char *err, size_t errlen)
+/* the index, every number checked against the others before an encoder uses it (version 1 reads only INNOSETUP/1 records,
+ * version 2 only INNOSETUP/2 records: no kept block, damaged blocks, its settings) */
+static int load_index(const vg_reader *record, uint64_t content_size, prog *G, uint64_t *kept_n, int ver, char *err, size_t errlen)
 {
     uint8_t t[IS_TRAILER];
     memset(G, 0, sizeof *G);
-    if (record->size < IS_TRAILER || rd(record, record->size - IS_TRAILER, t, IS_TRAILER) || memcmp(t, MAGIC, 8) != 0)
-        return fail(err, errlen, "the record is not an INNOSETUP 1 record");
+    if (record->size < IS_TRAILER || rd(record, record->size - IS_TRAILER, t, IS_TRAILER) || memcmp(t, ver >= 2 ? MAGIC2 : MAGIC, 8) != 0)
+        return fail(err, errlen, ver >= 2 ? "the record is not an INNOSETUP 2 record" : "the record is not an INNOSETUP 1 record");
     const uint64_t size = rd64le(t + 8), csize = rd64le(t + 16), ia = rd64le(t + 24), in = rd64le(t + 32);
     if (ia > record->size - IS_TRAILER || in != record->size - IS_TRAILER - ia || in > 4096) return fail(err, errlen, "the record's index does not fit it");
     if (csize != content_size) return fail(err, errlen, "the content is not the size its record says");
@@ -568,17 +634,18 @@ static int load_index(const vg_reader *record, uint64_t content_size, prog *G, u
         if (kind == PK_RAW) { P->cn = len; if (len > csize - cat) { bad = 1; break; } cat += len; continue; }
         uint64_t role, flag, plen, cn, bk;
         if (iv(b, n, &i, &role) || iv(b, n, &i, &flag) || iv(b, n, &i, &plen) || iv(b, n, &i, &cn) || iv(b, n, &i, &bk) ||
-            role > RL_EXE || flag > 1 || bk > BK_KEPT || (bk == BK_STORED) != (flag == 0) || cn > csize - cat || plen > IS_MAX_STORED) { bad = 1; break; }
+            role > RL_EXE || flag > 1 || bk > BK_DAMAGED || (ver >= 2 ? bk == BK_KEPT : bk == BK_DAMAGED) ||
+            (bk == BK_STORED && flag != 0) || (bk != BK_STORED && bk != BK_DAMAGED && flag == 0) || cn > csize - cat || plen > IS_MAX_STORED) { bad = 1; break; }
         const uint64_t npieces = (plen + 4095) / 4096;
-        if (len != 9 + plen + 4 * npieces || (bk == BK_STORED && cn != plen)) { bad = 1; break; }
+        if (len != 9 + plen + 4 * npieces || (bk == BK_STORED && cn != plen) || (bk == BK_DAMAGED && cn != len)) { bad = 1; break; }
         P->role = (int)role; P->flag = (uint8_t)flag; P->plen = plen; P->cn = cn; P->bkind = (int)bk;
         cat += cn;
-        if (bk == BK_STORED) continue;
+        if (bk == BK_STORED || bk == BK_DAMAGED) continue;
         if (iv(b, n, &i, &v) || v > 1) { bad = 1; break; }
         P->filter = (int)v;
         if (bk == BK_KEPT) { P->kept_at = kat; kat += plen; continue; }
         uint64_t s, em, sc;
-        if (iv(b, n, &i, &s) || iv(b, n, &i, &em) || s >= NSETTINGS || em > 1 || i + 5 > n) { bad = 1; break; }
+        if (iv(b, n, &i, &s) || iv(b, n, &i, &em) || s >= NSETTINGS(ver) || em > 1 || i + 5 > n) { bad = 1; break; }
         memcpy(P->props, b + i, 5); i += 5;
         if (iv(b, n, &i, &sc) || sc > 0xFFFFFFFFu || P->props[0] >= 9 * 5 * 5 || le32(P->props + 1) > IS_MAX_ENC_DICT || cn > IS_MAX_MADE || plen < 5) { bad = 1; break; }
         P->setting = (int)s; P->endmark = (int)em; P->scrc = (uint32_t)sc;
@@ -599,6 +666,10 @@ static int make_program(const vg_reader *content, const vg_reader *record, const
     for (uint32_t i = 0; i < G->npc; i++) {
         const piece *P = &G->pc[i];
         if (P->kind == PK_RAW) {
+            if (rd(content, P->cat, o + P->at, (size_t)P->n)) { free(o); return fail(err, errlen, "the content does not read"); }
+            continue;
+        }
+        if (P->bkind == BK_DAMAGED) {   /* (version 2) the block as shipped */
             if (rd(content, P->cat, o + P->at, (size_t)P->n)) { free(o); return fail(err, errlen, "the content does not read"); }
             continue;
         }
@@ -647,27 +718,31 @@ static int make_program(const vg_reader *content, const vg_reader *record, const
 
 typedef struct enc { uint8_t *p; uint64_t n; } enc;
 
-static uint64_t innosetup_encoded_size(const vg_reader *content, const vg_reader *record, char *err, size_t errlen)
+static uint64_t encoded_size_v(const vg_reader *content, const vg_reader *record, int ver, char *err, size_t errlen)
 {
     prog *G = malloc(sizeof *G);
     uint64_t kn, n = UINT64_MAX;
     if (!G) { fail(err, errlen, "out of memory"); return UINT64_MAX; }
-    if (load_index(record, content->size, G, &kn, err, errlen) == VG_OK) n = G->size;
+    if (load_index(record, content->size, G, &kn, ver, err, errlen) == VG_OK) n = G->size;
     free(G);
     return n;
 }
+static uint64_t innosetup_encoded_size(const vg_reader *c, const vg_reader *r, char *err, size_t errlen) { return encoded_size_v(c, r, 1, err, errlen); }
+static uint64_t innosetup_encoded_size2(const vg_reader *c, const vg_reader *r, char *err, size_t errlen) { return encoded_size_v(c, r, 2, err, errlen); }
 
-static void *innosetup_encoder_open(const vg_reader *content, const vg_reader *record, char *err, size_t errlen)
+static void *encoder_open_v(const vg_reader *content, const vg_reader *record, int ver, char *err, size_t errlen)
 {
     prog *G = malloc(sizeof *G);
     enc *e = calloc(1, sizeof *e);
     uint64_t kn;
     if (!G || !e) { free(G); free(e); fail(err, errlen, "out of memory"); return NULL; }
-    if (load_index(record, content->size, G, &kn, err, errlen) || make_program(content, record, G, &e->p, err, errlen)) { free(G); free(e); return NULL; }
+    if (load_index(record, content->size, G, &kn, ver, err, errlen) || make_program(content, record, G, &e->p, err, errlen)) { free(G); free(e); return NULL; }
     e->n = G->size;
     free(G);
     return e;
 }
+static void *innosetup_encoder_open(const vg_reader *c, const vg_reader *r, char *err, size_t errlen) { return encoder_open_v(c, r, 1, err, errlen); }
+static void *innosetup_encoder_open2(const vg_reader *c, const vg_reader *r, char *err, size_t errlen) { return encoder_open_v(c, r, 2, err, errlen); }
 
 static int innosetup_encode(void *h, uint64_t at, void *buf, size_t n, char *err, size_t errlen)
 {
@@ -688,7 +763,7 @@ static void innosetup_encoder_close(void *h)
 
 static int mem_read(void *ctx, uint64_t at, void *b, size_t n) { memcpy(b, (const uint8_t *)ctx + at, n); return VG_OK; }
 
-static int innosetup_decode(const vg_reader *r, vg_writer *content_w, vg_writer *record_w, char *err, size_t errlen)
+static int decode_v(const vg_reader *r, vg_writer *content_w, vg_writer *record_w, int ver, char *err, size_t errlen)
 {
     prog *G = malloc(sizeof *G), *back = malloc(sizeof *back);
     uint8_t t[44], *again = NULL, *cmp = NULL;
@@ -696,14 +771,14 @@ static int innosetup_decode(const vg_reader *r, vg_writer *content_w, vg_writer 
     uint64_t kn;
     int rc = VG_ERR;
     if (!G || !back) { fail(err, errlen, "out of memory"); goto done; }
-    if (layout(r, G, t, err, errlen) || decode_pieces(r, G, t, &content, &rec, err, errlen)) goto done;
+    if (layout(r, G, t, ver, err, errlen) || decode_pieces(r, G, t, ver, &content, &rec, err, errlen)) goto done;
     if (content.oom || rec.oom) { fail(err, errlen, "out of memory"); goto done; }
     const uint64_t index_at = rec.n;
-    put_index(&rec, G, content.n, index_at);
+    put_index(&rec, G, content.n, index_at, ver);
     if (rec.oom) { fail(err, errlen, "out of memory"); goto done; }
     /* the check: the program made again from what decode wrote, as an encoder makes it */
     vg_reader cr = { content.p, content.n, mem_read }, rr = { rec.p, rec.n, mem_read };
-    if (load_index(&rr, content.n, back, &kn, err, errlen)) goto done;
+    if (load_index(&rr, content.n, back, &kn, ver, err, errlen)) goto done;
     if (make_program(&cr, &rr, back, &again, err, errlen)) goto done;
     cmp = malloc(65536);
     if (!cmp) { fail(err, errlen, "out of memory"); goto done; }
@@ -720,6 +795,8 @@ done:
     free(G); free(back); free(again); free(cmp); free(content.p); free(rec.p);
     return rc;
 }
+static int innosetup_decode(const vg_reader *r, vg_writer *c, vg_writer *w, char *err, size_t errlen) { return decode_v(r, c, w, 1, err, errlen); }
+static int innosetup_decode2(const vg_reader *r, vg_writer *c, vg_writer *w, char *err, size_t errlen) { return decode_v(r, c, w, 2, err, errlen); }
 
 /* record_kept (vgplugin.h): defined at the end of this file */
 static uint64_t innosetup_record_kept(const vg_reader *record);
@@ -743,7 +820,50 @@ static uint64_t innosetup_record_kept(const vg_reader *record)
     if (record->size < IS_TRAILER || rd(record, record->size - IS_TRAILER, t, IS_TRAILER)) return UINT64_MAX;
     prog *G = malloc(sizeof *G);
     if (!G) return UINT64_MAX;
-    int rc = load_index(record, rd64le(t + 16), G, &kept, err, sizeof err);
+    int rc = load_index(record, rd64le(t + 16), G, &kept, 1, err, sizeof err);
     free(G);
     return rc == VG_OK ? kept : UINT64_MAX;
 }
+
+/* ---- version 2 (arc-misc4, 12-29: no fallbacks) ----------------------------------------------------------------------
+ * VERSION 2 lists, decodes and encodes as version 1 except in four things.
+ *   - Every exact path of version 1 is kept (stored blocks; LZMA made again by the LZMA SDK 9.20's settings and the SDK
+ *     4.x's, setup.e32's transform), and it adds the LZMA SDK 4.43's encoder (lzmaenc.h's SDK443: Inno Setup 5.1.8 to
+ *     5.1.13 linked that SDK) at fast bytes 64, 32 and 273, tried after version 1's settings. S.T.A.L.K.E.R.: Shadow of
+ *     Chernobyl's setup-bp.exe (Inno Setup 5.1.10, "lzma/ultra": normal mode, BT4, 64 fast bytes, a 32 MiB dictionary,
+ *     an end mark) is made so: its setup.0 and setup.e32, which version 1 kept, were found by running the SDK 4.43's
+ *     lzma.exe as a black box (-a1 -d25 -fb64 -mfbt4 -eos makes both bit for bit).
+ *   - NO FALLBACK: a compressed block no setting makes again refuses the program ("a plugin gap"); the record keeps no
+ *     block. record_kept is 0 for every record it reads.
+ *   - DAMAGED AS SHIPPED: a block whose header reads (its CRC-32 holds) but whose payload is damaged - a piece's CRC-32
+ *     differs, its LZMA properties or stream do not decode, bytes follow its stream, or setup.e32 decodes to another size
+ *     than its table's - is kept exactly as shipped: the whole block (header, pieces and their CRC-32s) is a range of
+ *     the content, listed as "<its name>.block" (setup.0.block, setup.1.block, setup.e32.block) in its place.
+ *   - CUT SHORT: a program that ends before its loader table's total size (when its data is not cut out of it), or
+ *     inside a block, is recognised and refused in list and decode with "cut short: the format says N bytes, the file
+ *     has M" (cutshort.h).
+ * RECORD LAYOUT INNOSETUP/2: version 1's index with a block kind BK_DAMAGED (3: no fields after its kind; its content is
+ * the block's n bytes) and none BK_KEPT, setting numbers up to 9, and the trailer "VGINSTP2". Version 1 refuses an
+ * INNOSETUP/2 record and version 2 an INNOSETUP/1 record. The converter needs nothing new: recognition is version 1's
+ * (plus the programs cut short). */
+static uint64_t innosetup_record_kept2(const vg_reader *record)
+{
+    char err[160];
+    uint8_t t[IS_TRAILER];
+    uint64_t kept = 0;
+    if (record->size < IS_TRAILER || rd(record, record->size - IS_TRAILER, t, IS_TRAILER)) return UINT64_MAX;
+    prog *G = malloc(sizeof *G);
+    if (!G) return UINT64_MAX;
+    int rc = load_index(record, rd64le(t + 16), G, &kept, 2, err, sizeof err);
+    free(G);
+    return rc == VG_OK ? kept : UINT64_MAX;   /* (kept is 0: version 2 reads no kept block) */
+}
+
+const vg_plugin vg_plugin_innosetup2 = {
+    VG_PLUGIN_ABI, "INNOSETUP", 2,
+    "Inno Setup 5.1.5+ setup program without its data: the loader, the setup header's two blocks and setup.e32 decoded; LZMA "
+    "made again exactly by the LZMA SDK 9.20, 4.x and 4.43 encoders or refused (no fallback); damaged blocks kept as shipped",
+    innosetup_recognise2, innosetup_list2, innosetup_decode2, innosetup_encoded_size2, innosetup_encoder_open2, innosetup_encode,
+    innosetup_encoder_close, 0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = innosetup_record_kept2
+};
