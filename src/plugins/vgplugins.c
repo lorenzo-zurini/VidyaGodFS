@@ -661,6 +661,7 @@ extern const vg_plugin vg_plugin_ufospk2;
 /* (end arc-smallclosed) */
 /* arc-lzx */
 extern const vg_plugin vg_plugin_cab12;
+extern const vg_plugin vg_plugin_xcompress2;
 /* (end arc-lzx) */
 /* (end archives-1221) */
 const vg_plugin *const vg_plugins[] = {
@@ -1112,6 +1113,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_xar,
     &vg_plugin_xcompck,
     &vg_plugin_xcompress,
+    &vg_plugin_xcompress2,
     &vg_plugin_xdvdfs,
     &vg_plugin_xrdb,
     &vg_plugin_xrdb2,

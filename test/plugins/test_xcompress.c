@@ -314,9 +314,89 @@ static void real(const char *spec)
     free(all);
 }
 
+/* XCOMPRESS 2 (arc-lzx): version 1's exact path with no fallback. Each of version 1's exact cases (XMemCompress's own
+ * setting in blocks of 96 KiB, MAKECAB's at a window of 2^16, 700 KiB in one block, the final pad left out) is made again
+ * by version 2 with version 1's record byte for byte (record_kept 0); the stream with a block no setting makes, which
+ * version 1 keeps, is refused, and version 1's record of it (a kept block) does not open in version 2's encoder. */
+static void v2_same(const vg_plugin *P1, const vg_plugin *P2, const char *label, const ptest_buf *s)
+{
+    ptest_buf c1, r1, c2, r2;
+    char err[256] = "";
+    int ok1 = ps_decode(P1, s->p, s->n, &c1, &r1, err) == VG_OK;
+    CHECK(ok1);
+    if (!ok1) return;
+    if (ps_round_trip(P2, label, s->p, s->n, &c2, &r2, 20)) {
+        CHECK(r1.n == r2.n && !memcmp(r1.p, r2.p, r1.n) && c1.n == c2.n && !memcmp(c1.p, c2.p, c1.n));
+        ptest_mem km; vg_reader kr = ptest_reader(&km, r2.p, r2.n);
+        CHECK(P2->record_kept(&kr) == 0);
+        fprintf(stderr, "  version 2, %s: %zu bytes, record %zu (as version 1's)\n", label, s->n, r2.n);
+        free(c2.p); free(r2.p);
+    }
+    free(c1.p); free(r1.p);
+}
+
+static void case_v2(void)
+{
+    const vg_plugin *P1 = vg_plugin_find("XCOMPRESS", 1), *P2 = vg_plugin_find("XCOMPRESS", 2);
+    CHECK(P1 && P2 && P2->version == 2 && P2->record_kept);
+    if (!P1 || !P2) return;
+    size_t n = 150000;
+    unsigned char *d = mixed(n);
+    ptest_buf s;
+    make_stream(&s, d, n, 96 * 1024, 17, LZXMK_VARIANT_ITSS, 0x80000, -1);
+    v2_same(P1, P2, "itss", &s); free(s.p);
+    make_stream(&s, d, n, n, 16, LZXMK_VARIANT_MAKECAB, 0x10000, -1);
+    v2_same(P1, P2, "makecab", &s); free(s.p);
+    /* the kept block: version 2 refuses the stream, and closes no record that keeps it */
+    make_stream(&s, d, n, 50001, 17, LZXMK_VARIANT_ITSS, 0x80000, 1);
+    {
+        ptest_buf c, r;
+        char err[256] = "";
+        CHECK(ps_decode(P2, s.p, s.n, &c, &r, err) != VG_OK && strstr(err, "keeps no block"));
+        int ok1 = ps_decode(P1, s.p, s.n, &c, &r, err) == VG_OK;
+        CHECK(ok1);
+        if (ok1) {
+            ptest_mem cm, rm, km;
+            vg_reader cr = ptest_reader(&cm, c.p, c.n), rr = ptest_reader(&rm, r.p, r.n), kr = ptest_reader(&km, r.p, r.n);
+            CHECK(P2->record_kept(&kr) > 50000);
+            void *e = P2->encoder_open(&cr, &rr, err, sizeof err);
+            CHECK(e == NULL && strstr(err, "no fallback"));
+            if (e) P2->encoder_close(e);
+            e = P1->encoder_open(&cr, &rr, err, sizeof err);
+            CHECK(e != NULL);
+            if (e) P1->encoder_close(e);
+            free(c.p); free(r.p);
+        }
+    }
+    free(s.p); free(d);
+    n = 700 * 1024;
+    d = mixed(n);
+    for (size_t i = 0; i + 300000 < n; i += 3) d[i + 300000] = d[i];
+    make_stream(&s, d, n, n, 17, LZXMK_VARIANT_ITSS, 0x80000, -1);
+    v2_same(P1, P2, "itss 700 KiB", &s); free(s.p); free(d);
+    /* the final pad left out */
+    n = 40001;
+    d = ps_bytes(n, 1);
+    make_stream(&s, d, n, n, 17, LZXMK_VARIANT_ITSS, 0x80000, -1);
+    {
+        size_t end = s.n - 3, p = 48 + 4, last = 0, lcs = 0;
+        while (p < end) { size_t h = s.p[p] == 0xFF ? 5 : 2, cs = (size_t)s.p[p + h - 2] << 8 | s.p[p + h - 1]; last = p; lcs = cs; p += h + cs; }
+        size_t h = s.p[last] == 0xFF ? 5 : 2;
+        CHECK(p == end && s.p[end - 1] == 0);
+        if (p == end && s.p[end - 1] == 0) {
+            memmove(s.p + end - 1, s.p + end, 3); s.n--;
+            lcs--; s.p[last + h - 2] = (unsigned char)(lcs >> 8); s.p[last + h - 1] = (unsigned char)lcs;
+            uint32_t bn = (uint32_t)(s.n - 48 - 4);
+            for (int i = 0; i < 4; ++i) s.p[48 + i] = (unsigned char)(bn >> (24 - 8 * i));
+            v2_same(P1, P2, "no final pad", &s);
+        }
+    }
+    free(s.p); free(d);
+}
+
 int main(int argc, char **argv)
 {
-    P = vg_plugin_find("XCOMPRESS", 1);
+    P = vg_plugin_find("XCOMPRESS", getenv("XC_VERSION") ? (uint32_t)atoi(getenv("XC_VERSION")) : 1);
     CHECK(P != NULL);
     if (!P) return PTEST_DONE();
     CHECK(P->nsides == 0 && P->decode && P->encoder_open);
@@ -328,6 +408,15 @@ int main(int argc, char **argv)
     case_parts();
     fprintf(stderr, "damaged streams\n");
     case_damage();
+    fprintf(stderr, "version 2: version 1's exact path, no kept block\n");
+    case_v2();
+    {   /* (version 2) the block in parts: version 1's other exact path */
+        const vg_plugin *keep = P;
+        P = vg_plugin_find("XCOMPRESS", 2);
+        fprintf(stderr, "version 2: a block in parts\n");
+        if (P) case_parts(); else CHECK(0);
+        P = keep;
+    }
     for (int i = 1; i < argc; ++i) real(argv[i]);
     return PTEST_DONE();
 }
