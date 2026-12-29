@@ -9,6 +9,7 @@
 #include <zlib.h>
 
 #include "ppc.h"
+#include "dcp2.h"
 
 static unsigned char *TEXT, *RAND;
 static const size_t TEXT_N = 200000, RAND_N = 7000;
@@ -381,10 +382,18 @@ static ptest_buf make_ziploc(const zf *f, int nf, unsigned flags, int lie)
                 w8(&d, at + k >= f[i].n ? 1 : 0); w16(&d, (unsigned)k); w16(&d, (unsigned)(~k & 0xFFFF)); wbytes(&d, f[i].d + at, k);
                 if (at + k >= f[i].n) break;
             }
+        } else if (f[i].level <= -3) {   /* (arc-pkzip) CP2's deflate: -3 its parameters, -4 another block size */
+            dcp2_params cp;
+            dcp2_default(&cp);
+            if (f[i].level == -4) cp.block = 4096;
+            unsigned char *o = NULL;
+            size_t on = 0;
+            if (dcp2_encode(f[i].d, f[i].n, &cp, &o, &on) == 0) wbytes(&d, o, on);
+            free(o);
         } else deflate_to(&d, f[i].d, f[i].n, f[i].level, 0);
         w32(&a, 0x04034B50); w16(&a, 20); w16(&a, i == 1 ? flags : 2); w16(&a, f[i].level == -2 ? 0 : 8); w16(&a, 0x7678); w16(&a, 0x204E);
         w32(&a, (uint32_t)crc32(0, f[i].d, (uInt)f[i].n)); w32(&a, (uint32_t)d.n); w32(&a, (uint32_t)f[i].n + (uint32_t)(i == 0 && lie));
-        w16(&a, (unsigned)strlen(f[i].name)); w16(&a, i == 2 ? 4 : 0);
+        w16(&a, (unsigned)strlen(f[i].name)); w16(&a, i == 2 ? 4 : 0);   /* (level -2 stored, the rest method 8) */
         wbytes(&a, f[i].name, strlen(f[i].name));
         if (i == 2) w32(&a, 0xDEADBEEF);   /* (an extra field: kept) */
         wbytes(&a, d.p, d.n);
@@ -461,6 +470,90 @@ static void case_ziploc(void)
     rd = ptest_reader(&m, h.p + 8, h.n - 8);
     CHECK(P->recognise(&rd));
     free(h.p);
+}
+
+
+/* ---- ZIPLOC version 2 (arc-pkzip, 12-29): exact only, CP2's deflate (dcp2.h) and the zlib family ---- */
+
+static void case_ziploc2(void)
+{
+    P = vg_plugin_find("ZIPLOC", 2);
+    const vg_plugin *P1 = vg_plugin_find("ZIPLOC", 1);
+    CHECK(P && P1 && P->decode && P->record_kept);
+    if (!P || !P1) return;
+    zf f[] = {
+        { "DAPI203.EXE", TEXT, 12059, -3 },
+        { "DWANGO.DOC", TEXT + 40, 18633, -3 },
+        { "STORED.TXT", RAND, 2000, -2 },
+        { "ZLIB9.BIN", TEXT + 300, 9000, 9 },
+        { "RANDOM.EXE", RAND + 100, 5000, -3 },
+        { "EMPTY.TXT", TEXT, 0, -3 },
+    };
+    ptest_buf a = make_ziploc(f, 6, 2, 0);
+    ptest_mem m;
+    vg_reader rd = ptest_reader(&m, a.p, a.n);
+    CHECK(P->recognise(&rd));
+    listing l;
+    char err[256], stats[256] = "";
+    CHECK(do_list(a.p, a.n, &l, err) == VG_OK && l.n == 6);
+    ptest_buf c, rec;
+    CHECK(round_trip("ziploc2", a.p, a.n, &c, &rec, 60, stats));
+    if (!strstr(stats, "6 entries, 1 stored, 4 made again by CP2's deflate, 1 by the zlib family")) { CHECK(0); fprintf(stderr, "  %s\n", stats); }
+    for (int i = 0; i < 6; ++i) if (f[i].level != -2) check_member(&l, &c, f[i].name, f[i].d, f[i].n);
+    ptest_mem rm;
+    vg_reader rr = ptest_reader(&rm, rec.p, rec.n);
+    CHECK(P->record_kept(&rr) == 0);
+    CHECK(rec.n > 64 && memcmp(rec.p + rec.n - 64, "VGZIPLO2", 8) == 0);
+    CHECK(rec.n < 600);                                         /* parameters and headers only */
+    /* ZIPLOC 1 does not close a ZIPLOC/2 record */
+    ptest_mem cm;
+    vg_reader cr = ptest_reader(&cm, c.p, c.n);
+    void *e1 = P1->encoder_open(&cr, &rr, err, sizeof err);
+    CHECK(e1 == NULL);
+    if (e1) P1->encoder_close(e1);
+    /* a CP2 stream's parameters changed in the record: the encoder makes another stream, which the round trip of the
+       record's own check refuses (the record is checked by decode only; here the encoder simply gives other bytes) */
+    free_listing(&l);
+    free(c.p); free(rec.p);
+    fuzz_archive("ziploc2", a.p, a.n, 60);
+    fuzz_record("ziploc2", a.p, a.n, 200);
+    free(a.p);
+    /* ZIPLOC 1's exact cases (zlib-made entries and stored ones) under version 2 */
+    zf g1[] = { { "A.TXT", TEXT, 12059, 9 }, { "B.TXT", TEXT + 40, 18633, 6 }, { "C.BIN", RAND, 2000, -2 }, { "D/", TEXT, 0, -2 } };
+    ptest_buf v1 = make_ziploc(g1, 4, 2, 0);
+    ptest_buf c1, r1;
+    CHECK(round_trip("ziploc2 v1 cases", v1.p, v1.n, &c1, &r1, 30, stats));
+    if (!strstr(stats, "0 made again by CP2's deflate, 2 by the zlib family")) { CHECK(0); fprintf(stderr, "  %s\n", stats); }
+    rr = ptest_reader(&rm, r1.p, r1.n);
+    CHECK(P->record_kept(&rr) == 0);
+    /* ZIPLOC 2 does not close a ZIPLOC/1 record */
+    const vg_plugin *keep = P;
+    P = P1;
+    ptest_buf c0, r0;
+    CHECK(do_decode(v1.p, v1.n, &c0, &r0, err) == VG_OK);
+    P = keep;
+    cr = ptest_reader(&cm, c0.p, c0.n);
+    rr = ptest_reader(&rm, r0.p, r0.n);
+    void *e2 = P->encoder_open(&cr, &rr, err, sizeof err);
+    CHECK(e2 == NULL);
+    if (e2) P->encoder_close(e2);
+    free(c0.p); free(r0.p); free(c1.p); free(r1.p); free(v1.p);
+    /* streams no exact encoder here makes: refused whole (CP2's deflate with 4096 tokens a block; hand-made stored
+       blocks, which ZIPLOC 1 kept as tokens) */
+    const int other[2] = { -4, -1 };
+    for (int k = 0; k < 2; ++k) {
+        zf g[] = { { "A.TXT", TEXT, 12059, -3 }, { "OTHER.BIN", RAND, 7000, other[k] } };   /* (7,000 random bytes: more than 4,096 tokens) */
+        ptest_buf b = make_ziploc(g, 2, 2, 0);
+        ptest_buf cb, rb;
+        CHECK(do_decode(b.p, b.n, &cb, &rb, err) == VG_ERR && strstr(err, "OTHER") == NULL && strstr(err, "zlib family"));
+        fprintf(stderr, "  (refused: %s)\n", err);
+        free(cb.p); free(rb.p);
+        P = P1;
+        CHECK(do_decode(b.p, b.n, &cb, &rb, err) == VG_OK);   /* (version 1 kept it) */
+        free(cb.p); free(rb.p);
+        P = keep;
+        free(b.p);
+    }
 }
 
 /* ---- RZIP (arc-small3) ---- */
@@ -933,6 +1026,8 @@ int main(int argc, char **argv)
     case_sovl();
     fprintf(stderr, "ZIPLOC\n");
     case_ziploc();
+    fprintf(stderr, "ZIPLOC 2\n");
+    case_ziploc2();
     fprintf(stderr, "RZIP\n");
     case_rzip();
     fprintf(stderr, "C4SCN\n");
@@ -944,7 +1039,7 @@ int main(int argc, char **argv)
     fprintf(stderr, "PS3RCO\n");
     case_rco();
     static const char *const names[] = { "IESAV", "H3LOD", "SOVL", "ZIPLOC", "RZIP", "C4SCN", "PS3QRC", "PS3RCO", "ZLIBWRAP" };
-    static const int vers[] = { 1, 1, 1, 1, 1, 1, 2, 1, 1 };
+    static const int vers[] = { 1, 1, 1, 2, 1, 1, 2, 1, 1 };   /* (arc-pkzip: real ZIPLOC files to version 2) */
     for (int i = 1; i < argc; ++i) {
         size_t n;
         unsigned char *d = ptest_slurp(argv[i], &n);
