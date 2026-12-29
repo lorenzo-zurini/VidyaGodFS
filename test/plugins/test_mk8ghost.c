@@ -12,6 +12,10 @@
  * (each must round-trip; the record's pieces printed). */
 #include "pconsole.h"
 #include "yaz0nx.h"
+#include "yaz0mk8.h"
+
+#define MK8_KA_LEN 19446u
+#define MK8_KA_HASH 0x76799e47a07cf0aaull
 
 static void w32(unsigned char *p, uint32_t v) { p[0] = (unsigned char)v; p[1] = (unsigned char)(v >> 8); p[2] = (unsigned char)(v >> 16); p[3] = (unsigned char)(v >> 24); }
 
@@ -47,6 +51,17 @@ static ptest_buf greedy(const unsigned char *d, size_t n, int literals_only)
         }
         b.p[code_at] = code;
     }
+    return b;
+}
+
+static ptest_buf mk8(const unsigned char *d, size_t n)
+{
+    unsigned char h[16] = { 'Y', 'a', 'z', '0', (unsigned char)(n >> 24), (unsigned char)(n >> 16), (unsigned char)(n >> 8), (unsigned char)n };
+    ptest_buf b = { 0 };
+    b.cap = n + n / 8 + 64;
+    b.p = malloc(b.cap);
+    b.n = yaz0mk8_encode(h, d, n, b.p, b.cap, NULL);
+    CHECK(b.n != SIZE_MAX);
     return b;
 }
 
@@ -86,6 +101,7 @@ static unsigned char *DEC;
 static size_t DECN;
 
 static int ALLNX;   /* version 2: every stream by the Switch encoder */
+static int MK8MIX;  /* version 3: streams 2 and 4 by the game's run-time encoder, 0 and 1 by the Switch encoder, 3 literals only (MK8MIX 2: 3 by the game's too) */
 static void make(void)
 {
     DECN = 0;
@@ -94,7 +110,8 @@ static void make(void)
     ptest_buf st[NSTREAMS];
     size_t off = 0;
     for (unsigned i = 0; i < NSTREAMS; ++i) {
-        st[i] = (i < 2 || ALLNX) ? nx(DEC + off, DN[i]) : greedy(DEC + off, DN[i], i == 3);
+        st[i] = MK8MIX ? (i < 2 ? nx(DEC + off, DN[i]) : (i == 3 && MK8MIX == 1) ? greedy(DEC + off, DN[i], 1) : mk8(DEC + off, DN[i]))
+                      : (i < 2 || ALLNX) ? nx(DEC + off, DN[i]) : greedy(DEC + off, DN[i], i == 3);
         off += DN[i];
     }
     H = 0x48 + 4 * (NMARKS + NSTREAMS) + 0x500;    /* (more head bytes after the tables) */
@@ -250,6 +267,64 @@ int main(int argc, char **argv)
         } else { CHECK(0); fprintf(stderr, "  v2 damaged: %s\n", err); }
         free(b);
         fuzz(G, GN, NULL, 200);
+    }
+    /* VERSION 3 (arc-lzss3): the game's own run-time encoder (yaz0mk8.h) as an exact path */
+    {
+        ptest_buf c1, r1;
+        const vg_plugin *v2 = vg_plugin_find("MK8GHOST", 2), *v3 = vg_plugin_find("MK8GHOST", 3);
+        CHECK(v3 && v3->record_kept);
+        if (!v3) return PTEST_DONE();
+        /* known answers: the encoder's bytes over the test replay are pinned (an FNV-1a hash and the length); a 32 KiB
+         * stream slides its frame three times, so the slide rule (4,096 kept behind, the prev slots left) is in it */
+        {
+            unsigned char *rp = replay(32768);
+            uint64_t ls = 12345;
+            for (size_t k = 0; k < 32768; ++k) { ls = ls * 6364136223846793005ull + 1442695040888963407ull; if ((ls >> 59) < 6) rp[k] ^= (unsigned char)(ls >> 40); }
+            ptest_buf b = mk8(rp, 32768);
+            uint64_t h = 1469598103934665603ull;
+            for (size_t k = 0; k < b.n; ++k) { h ^= b.p[k]; h *= 1099511628211ull; }
+            fprintf(stderr, "  yaz0mk8 known answer: %zu bytes, hash %016llx\n", b.n, (unsigned long long)h);
+            CHECK(b.n == MK8_KA_LEN && h == MK8_KA_HASH);
+            ptest_buf c = nx(rp, 32768);
+            CHECK(c.n != b.n || memcmp(c.p, b.p, b.n) != 0);   /* not the Switch encoder's stream */
+            free(b.p); free(c.p); free(rp);
+        }
+        free(G); free(DEC);
+        ALLNX = 0; MK8MIX = 2;
+        make();
+        PMAGIC = "VGMK8GH3";
+        P = v3;
+        CHECK(do_list(G, GN, NULL, &l, err) == VG_OK && l.n == 1);
+        CHECK(round_trip("ghost v3", G, GN, NULL, &c, &r, 200));
+        CHECK(member_is(&l, &c, "replay", DEC, DECN));
+        st = rec_stats(&r);
+        fprintf(stderr, "  ghost v3: pieces %llu, Switch %llu, game's %llu, family %llu\n", (unsigned long long)st.pieces, (unsigned long long)st.yaz0_nx,
+                (unsigned long long)st.yaz0_mk8, (unsigned long long)st.yaz0_family);
+        CHECK(st.pieces == NSTREAMS && st.yaz0_nx + st.yaz0_family == 2 && st.yaz0_mk8 == 3 && st.yaz0_model == 0 && st.raw == 0);
+        {
+            ptest_mem rm, cm;
+            vg_reader rr = ptest_reader(&rm, r.p, r.n), cr = ptest_reader(&cm, c.p, c.n);
+            CHECK(v3->record_kept(&rr) == 0);
+            CHECK(v2->encoded_size(&cr, &rr, err, sizeof err) == UINT64_MAX);
+        }
+        /* version 2 refuses this ghost (the game's streams are not Nintendo's tool's) */
+        P = v2;
+        CHECK(do_decode(G, GN, NULL, &c1, &r1, err) == VG_ERR);
+        P = v3;
+        damaged_records(G, GN, &c, &r, NULL);
+        free_listing(&l); free(c.p); free(r.p);
+        fuzz(G, GN, NULL, 150);
+        /* a stream of literals only (no Nintendo encoder leaves this replay unmatched) among them: refused, named */
+        free(G); free(DEC);
+        MK8MIX = 1;
+        make();
+        { err[0] = 0; int okr = do_decode(G, GN, NULL, &c, &r, err) == VG_ERR && strstr(err, "piece 3): no exact encoder makes it"); CHECK(okr); if (!okr) fprintf(stderr, "  v3 literals: %s\n", err); }
+        /* version 2's exact ghost (all Switch-encoder streams) is version 3's too */
+        free(G); free(DEC);
+        MK8MIX = 0; ALLNX = 1;
+        make();
+        CHECK(round_trip("ghost v3 all-nx", G, GN, NULL, &c, &r, 50));
+        free(c.p); free(r.p);
     }
     free(G);
     free(DEC);

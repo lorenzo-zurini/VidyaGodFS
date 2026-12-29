@@ -10,6 +10,7 @@
 #include "vised.h"    // (arc-vise: the VISE 2 case builds its stream with it)
 
 #include "dcp2.h"     // (arc-pkzip: the ZIPLOC 2 case builds its CP2 streams with it)
+#include "yaz0mk8.h"  // (arc-lzss3: the MK8GHOST 3 case builds its streams with it)
 #include "test_guard.h"
 #include <random>
 #include <sys/wait.h>
@@ -21726,4 +21727,43 @@ TEST(arc_lzss3_exact_only_through_the_host) {
             CHECK(P1 && consoleRoundTrip(*P1, B, C1, R1, nullptr));
         }
     }
+}
+
+// arc-lzss3 (12-30): MK8GHOST 3 through the host: a ghost whose one stream the game's run-time encoder made (32 KiB of
+// replay-like bytes, so its frame slides) is made again with nothing kept; version 2 refuses the same ghost.
+TEST(arc_lzss3_mk8ghost3_through_the_host) {
+    auto Put32 = [](std::vector<uint8_t> &B, size_t At, uint32_t V) { for (int K = 0; K < 4; ++K) B[At + K] = uint8_t(V >> (8 * K)); };
+    const uint32_t N = 32768, H = 0x80;
+    std::vector<uint8_t> D(N);
+    uint64_t X = 99;
+    uint8_t Fr[12] = { 0 };
+    for (uint32_t I = 0; I < N; I += 12) {
+        X ^= X << 13; X ^= X >> 7; X ^= X << 17;
+        if (X % 5 == 0) Fr[X % 12] = uint8_t(X >> 24);
+        for (uint32_t K = 0; K < 12 && I + K < N; ++K) D[I + K] = Fr[K];
+    }
+    std::vector<uint8_t> Y(N + N / 8 + 64);
+    const uint8_t Hd[16] = { 'Y', 'a', 'z', '0', 0, 0, 0x80, 0 };
+    const size_t Yn = yaz0mk8_encode(Hd, D.data(), N, Y.data(), Y.size(), nullptr);
+    CHECK(Yn != SIZE_MAX);
+    if (Yn == SIZE_MAX) return;
+    Y.resize(Yn);
+    std::vector<uint8_t> A(0xC00, 0x11), S(H, 0);
+    Put32(S, 4, H); Put32(S, 0x38, H + N); Put32(S, 0x44, 1); Put32(S, 0x48, H);
+    S.insert(S.end(), Y.begin(), Y.end());
+    while (S.size() % 64) S.push_back(0);
+    Put32(S, 0x34, uint32_t(S.size()));
+    A.insert(A.end(), S.begin(), S.end());
+    Put32(A, 0, 0xC00); Put32(A, 4, 0x200000); Put32(A, 8, uint32_t(A.size()));
+    const vg_plugin *P3 = plugins::Find("MK8GHOST", 3), *P2 = plugins::Find("MK8GHOST", 2);
+    CHECK(P3 && P2);
+    if (!P3 || !P2) return;
+    std::vector<uint8_t> C, R;
+    CHECK(consoleRoundTrip(*P3, A, C, R, nullptr) && C.size() == N && C == D);
+    vg_reader Rr = PcReader(R);
+    CHECK(P3->record_kept(&Rr) == 0);
+    vg_reader Rd = PcReader(A);
+    PcW Cw, Rw; vg_writer CW{ &Cw, PcW::Put }, RW{ &Rw, PcW::Put };
+    char E[256] = "";
+    CHECK(P2->decode(&Rd, &CW, &RW, E, sizeof E) == VG_ERR && std::strstr(E, "no exact encoder makes it"));
 }

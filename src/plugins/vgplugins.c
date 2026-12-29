@@ -703,6 +703,7 @@ extern const vg_plugin vg_plugin_rnc4;
 /* (end arc-misc5) */
 /* arc-lzss3 */
 extern const vg_plugin vg_plugin_mk8ghost2;
+extern const vg_plugin vg_plugin_mk8ghost3;
 extern const vg_plugin vg_plugin_mw2pack4;
 /* (end arc-lzss3) */
 /* (end archives-1221) */
@@ -961,6 +962,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_mjz,
     &vg_plugin_mk8ghost,
     &vg_plugin_mk8ghost2,   /* arc-lzss3 */
+    &vg_plugin_mk8ghost3,   /* arc-lzss3 */
     &vg_plugin_mohawk,
     &vg_plugin_molebox,
     &vg_plugin_mopa,

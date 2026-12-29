@@ -94,6 +94,7 @@ typedef struct vgs_stats {
     uint64_t zmodel, deflate_model;   /* zlib and deflate pieces whose stream is a model unit (dmodel.h) */
     uint64_t yaz0_model;        /* Yaz0 pieces whose ops are the LZ model's body (lzmodel.h) */
     uint64_t yaz0_nx;           /* Yaz0 pieces Nintendo's Wii U / Switch encoder makes again (yaz0nx.h): no ops */
+    uint64_t yaz0_mk8;          /* Yaz0 pieces Mario Kart 8 Deluxe's run-time encoder makes again (yaz0mk8.h): no ops (arc-lzss3) */
     uint64_t z7;                /* zlib and deflate pieces whose stream is 7-Zip's (d7z.h, deflate.h's unit kind 4) */
     uint64_t gaps_raw;          /* gaps kept raw in the record (past VGS_LIT_MAX) */
     uint64_t adler_implied;     /* zlib pieces whose Adler-32 costs nothing */
@@ -107,7 +108,7 @@ int vgs_decode(const vg_reader *c, const vgs_plan *plan, const char *magic, cons
 /* The same, a Yaz0 stream's ops kept as the LZ model's body (lzmodel.h; flag 128) when lzmodel's bit 0 is set and the
  * body is smaller than them, and (lzmodel's bit 1) a stream Nintendo's Wii U / Switch encoder makes again kept as no
  * ops at all (yaz0nx.h; flag 256): a plugin's later version, whose record's magic is its own (the readers read the
- * flags always). lzmodel's bit 4 (arc-smallclosed2): the zlib family's old engines, zlib 1.0's and 1.1's, searched too (JJ2 2). lzmodel's bit 2 (arc-deflatezoo): ZLIB and DEFLATE pieces exact only, by vgu_decode_exact_with with the
+ * flags always). lzmodel's bit 4 (arc-smallclosed2): the zlib family's old engines, zlib 1.0's and 1.1's, searched too (JJ2 2). lzmodel's bit 5 (arc-lzss3): Yaz0 pieces exact only (a decodable stream no Nintendo encoder here makes refuses the container); bit 6 (arc-lzss3): Mario Kart 8 Deluxe's run-time Yaz0 encoder tried too (yaz0mk8.h; flag 512, no ops). lzmodel's bit 2 (arc-deflatezoo): ZLIB and DEFLATE pieces exact only, by vgu_decode_exact_with with the
  * encoders lzmodel >> 8 names (deflate.h's VGU_X_* bits): a stream none of them makes refuses the container. */
 int vgs_decode_m(const vg_reader *c, const vgs_plan *plan, const char *magic, const char *who, int lzmodel,
                  vg_writer *content, vg_writer *record, vgs_stats *st, char *err, size_t errlen);
