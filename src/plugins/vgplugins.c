@@ -659,6 +659,9 @@ extern const vg_plugin vg_plugin_is3z2;
 /* arc-smallclosed */
 extern const vg_plugin vg_plugin_ufospk2;
 /* (end arc-smallclosed) */
+/* arc-arj */
+extern const vg_plugin vg_plugin_arj3;
+/* (end arc-arj) */
 /* (end archives-1221) */
 const vg_plugin *const vg_plugins[] = {
     &vg_plugin_acbao,
@@ -673,6 +676,9 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_arenabsa,
     &vg_plugin_arj,
     &vg_plugin_arj2,
+    /* arc-arj */
+    &vg_plugin_arj3,
+    /* (end arc-arj) */
     &vg_plugin_arxpak,
     &vg_plugin_arxpak2,
     &vg_plugin_arxtea,
