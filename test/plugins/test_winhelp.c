@@ -465,7 +465,8 @@ static void case_v4_hcw(void)
         hfile f[2];
         memset(f, 0, sizeof f);
         f[0].name = "|SYSTEM"; f[0].data = sys_file(33, 4);
-        f[1].name = "|TOPIC"; wbytes(&f[1].data, hcw_answers[t].p, hcw_answers[t].n); f[1].slack = 9;
+        int topic = strcmp(hcw_answers[t].file, "|TOPIC") == 0;
+        f[1].name = hcw_answers[t].file; wbytes(&f[1].data, hcw_answers[t].p, hcw_answers[t].n); f[1].slack = 9;
         ptest_buf a = build(f, 2, 2, 1024, 0, NULL), c, rec;
         char label[64], stats[256] = "", err[256] = "";
         snprintf(label, sizeof label, "winhelp4-hcw-%s", hcw_answers[t].name);
@@ -474,7 +475,7 @@ static void case_v4_hcw(void)
         CHECK(round_trip(label, a.p, a.n, &c, &rec, 30, stats) && strstr(stats, "by the Help Workshop's encoder") && strstr(stats, "0 fixes, 0 kept"));
         if (!strstr(stats, "0 kept")) fprintf(stderr, "  %s: %s\n", label, stats);
         else fprintf(stderr, "  %s: %zu bytes, record %zu: %s\n", label, a.n, rec.n, stats);
-        size_t nb = (hcw_answers[t].n + 4095) / 4096;
+        size_t nb = topic ? (hcw_answers[t].n + 4095) / 4096 : 1;
         char want[64];
         snprintf(want, sizeof want, "(%zu by the Help Workshop's encoder", nb);
         CHECK(strstr(stats, want) != NULL);
@@ -486,7 +487,7 @@ static void case_v4_hcw(void)
         P = P3;
         CHECK(do_decode(a.p, a.n, &c, &rec, err) == VG_ERR && strstr(err, "refused"));
         /* the same text through hcwlz directly: the stream again, byte for byte (the block's own; one block files) */
-        if (nb == 1) {
+        if (nb == 1 && topic) {
             ptest_buf d = { 0 };
             unsigned char *dd = malloc(70000);
             size_t dn = 0;
