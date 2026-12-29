@@ -21513,3 +21513,138 @@ TEST(arc_misc4_eaabk4_platform_bank_through_the_host) {
     CHECK(E3 != nullptr);
     if (E3) { vg_reader Rd = PcReader(A); CHECK(E3->recognise(&Rd) == 0); }
 }
+
+// ==========================================================================
+// arc-misc5 (12-29): CAB 13, GAF 1 and RNC 4 through the host.
+// CAB 13 (src/plugins/cab.c, dizip.c's DIZIP_PAST_HEAP; test/plugins/test_cab.c test_cab13): one MSZIP folder of blocks
+// DirectX 8.1's compressor's way (03 10 past each block's end, 4 blocks of warm-up), each block ending with 6 bytes seen
+// twice before, far followed by 03 10, near by 03 and another byte: made again by CAB 13 with nothing kept; CAB 12 refuses.
+// ==========================================================================
+TEST(arc_misc5_cab13_directx81_through_the_host) {
+    auto L16 = [](std::vector<uint8_t> &V, unsigned Y) { V.push_back(uint8_t(Y)); V.push_back(uint8_t(Y >> 8)); };
+    auto L32 = [](std::vector<uint8_t> &V, uint32_t Y) { for (int I = 0; I < 4; ++I) V.push_back(uint8_t(Y >> (8 * I))); };
+    std::mt19937 R(13);
+    std::string T;
+    static const char *const W[] = { "dinput ", "ddraw ", "dplay ", "d3dim ", "swenum ", "rollercoaster ", "tycoon ", "dx81\n" };
+    while (T.size() < 4 * 32768 + 7000) T += W[R() % 8];
+    T.resize(4 * 32768 + 7000);
+    for (size_t S = 0; S + 32768 <= T.size(); S += 32768) {
+        if (T[S] == 0x03) T[S] = 'a';
+        std::memcpy(&T[S + 1000], "QWERTY", 6); T[S + 1006] = 0x03; T[S + 1007] = 0x10;
+        std::memcpy(&T[S + 30000], "QWERTY", 6); T[S + 30006] = 0x03; T[S + 30007] = 0x5A;
+        T[S + 32768 - 7] = char(0x80 + (S >> 15));
+        std::memcpy(&T[S + 32768 - 6], "QWERTY", 6);
+    }
+    std::vector<uint8_t> Pay;
+    std::vector<std::pair<size_t, size_t>> Blk;
+    const size_t Un = T.size();
+    for (size_t S = 0; S < Un; S += 32768) {
+        const size_t E = std::min(Un, S + 32768), H = std::min<size_t>(S, 4 * 32768);
+        std::string Part = T.substr(S - H, H + (E - S));
+        struct Pl3 { const std::string *T; size_t At; static int Fn(void *C, uint8_t *B, size_t N) { Pl3 *P = (Pl3 *)C; if (N > P->T->size() - P->At) return -1; std::memcpy(B, P->T->data() + P->At, N); P->At += N; return 0; } };
+        Pl3 P{ &Part, 0 };
+        dizip_params Ms{ 9, 15, 15, 0, 0, 1, 0, DIZIP_PAST_HEAP, 0 };
+        dizip *D = dizip_new_hist(&Ms, H, E - S, nullptr, Pl3::Fn, &P);
+        std::vector<uint8_t> O = { 'C', 'K' };
+        const uint8_t *Q; size_t K;
+        while (D && dizip_more(D, &Q, &K) == 1) O.insert(O.end(), Q, Q + K);
+        dizip_free(D);
+        Blk.push_back({ O.size(), E - S });
+        Pay.insert(Pay.end(), O.begin(), O.end());
+    }
+    std::vector<uint8_t> C;
+    const std::string Nm = "dinput.dll";
+    const uint32_t CoffFiles = 36 + 8, CoffData = CoffFiles + 16 + uint32_t(Nm.size()) + 1;
+    const uint32_t Total = CoffData + uint32_t(Blk.size() * 8 + Pay.size());
+    C.insert(C.end(), { 'M', 'S', 'C', 'F' }); L32(C, 0); L32(C, Total); L32(C, 0); L32(C, CoffFiles); L32(C, 0);
+    C.push_back(3); C.push_back(1); L16(C, 1); L16(C, 1); L16(C, 0); L16(C, 0); L16(C, 0);
+    L32(C, CoffData); L16(C, unsigned(Blk.size())); L16(C, 1);
+    L32(C, uint32_t(Un)); L32(C, 0); L16(C, 0); L16(C, 0x2B5E); L16(C, 0x4000); L16(C, 0x20);
+    C.insert(C.end(), Nm.begin(), Nm.end()); C.push_back(0);
+    size_t Po = 0;
+    for (auto &Bk : Blk) { L32(C, 0); L16(C, unsigned(Bk.first)); L16(C, unsigned(Bk.second)); C.insert(C.end(), Pay.begin() + Po, Pay.begin() + Po + Bk.first); Po += Bk.first; }
+    NxCoded X = NxRound("CAB", 13, C);
+    CHECK(X.Ok);
+    const plugins::Member *Md = NxFind(X.Ms, "dinput.dll");
+    CHECK(Md && Md->size == Un && Md->extents[0].at + Un <= X.C.size() && std::memcmp(X.C.data() + Md->extents[0].at, T.data(), Un) == 0);
+    const vg_plugin *C13 = plugins::Find("CAB", 13), *C12 = plugins::Find("CAB", 12);
+    CHECK(C13 && C12);
+    if (!C13 || !C12) return;
+    vg_reader Rr = PcReader(X.R);
+    CHECK(C13->record_kept(&Rr) == 0 && X.R.size() < 400);
+    vg_reader Rd = PcReader(C);
+    PcW Cw, Rw; vg_writer CW{ &Cw, PcW::Put }, RW{ &Rw, PcW::Put };
+    char E[256] = "";
+    CHECK(C12->decode(&Rd, &CW, &RW, E, sizeof E) == VG_ERR);
+}
+
+// GAF 1 (src/plugins/gaf.c; test/plugins/test_gaf.c): an entry of two frames, a picture coded as Cavedog's coder codes
+// it (skip 3, a literal A B B, a repeat of 4 C, a trailing skip: 07 08 A B B 0E C 03) and a stored one; the members
+// "WALK/0" and "WALK/1" are their pixels; the codes are made again from the pixels with a record of layout only.
+TEST(arc_misc5_gaf_through_the_host) {
+    auto L16 = [](std::vector<uint8_t> &V, unsigned Y) { V.push_back(uint8_t(Y)); V.push_back(uint8_t(Y >> 8)); };
+    auto L32 = [](std::vector<uint8_t> &V, uint32_t Y) { for (int I = 0; I < 4; ++I) V.push_back(uint8_t(Y >> (8 * I))); };
+    std::vector<uint8_t> F;
+    L32(F, 0x00010100); L32(F, 1); L32(F, 0); L32(F, 0);   // (the entry's offset, set below)
+    const uint32_t P0 = uint32_t(F.size());
+    const uint8_t Codes[] = { 8, 0, 0x07, 0x08, 0xA0, 0xB0, 0xB0, 0x0E, 0xC0, 0x03 };   // one row: u16 8, its codes
+    F.insert(F.end(), Codes, Codes + sizeof Codes);
+    const uint32_t P1 = uint32_t(F.size());
+    std::vector<uint8_t> Raw(5 * 3);
+    for (size_t I = 0; I < Raw.size(); ++I) Raw[I] = uint8_t(0x30 + I);
+    F.insert(F.end(), Raw.begin(), Raw.end());
+    while (F.size() % 4) F.push_back(0);
+    const uint32_t H0 = uint32_t(F.size());
+    L16(F, 11); L16(F, 1); L16(F, 0); L16(F, 0); F.push_back(9); F.push_back(1); L16(F, 0); L32(F, 0); L32(F, P0); L32(F, 0);
+    const uint32_t H1 = uint32_t(F.size());
+    L16(F, 5); L16(F, 3); L16(F, 2); L16(F, 2); F.push_back(9); F.push_back(0); L16(F, 0); L32(F, 0); L32(F, P1); L32(F, 0);
+    const uint32_t En = uint32_t(F.size());
+    L16(F, 2); L16(F, 1); L32(F, 0);
+    char Name[32] = "WALK";
+    F.insert(F.end(), Name, Name + 32);
+    L32(F, H0); L32(F, 100); L32(F, H1); L32(F, 100);
+    for (int I = 0; I < 4; ++I) F[12 + size_t(I)] = uint8_t(En >> (8 * I));
+    NxCoded X = NxRound("GAF", 1, F);
+    CHECK(X.Ok);
+    const plugins::Member *M0 = NxFind(X.Ms, "WALK/0"), *M1 = NxFind(X.Ms, "WALK/1");
+    const uint8_t Px0[11] = { 9, 9, 9, 0xA0, 0xB0, 0xB0, 0xC0, 0xC0, 0xC0, 0xC0, 9 };
+    CHECK(M0 && M0->size == 11 && std::memcmp(X.C.data() + M0->extents[0].at, Px0, 11) == 0);
+    CHECK(M1 && M1->size == 15 && std::memcmp(X.C.data() + M1->extents[0].at, Raw.data(), 15) == 0);
+    const vg_plugin *G = plugins::Find("GAF", 1);
+    CHECK(G != nullptr);
+    if (G) { vg_reader Rr = PcReader(X.R); CHECK(G->record_kept(&Rr) == 0); }
+}
+
+// RNC 4 (src/plugins/rncpk.c, propack.c's propack_build5; test/plugins/test_rnc.c case_v4): zeros from 0, then runs of
+// 225 and 226 zeros (FRAC07.DAT's shape), packed by the second packer at its window's edge: made again by RNC 4 with
+// nothing kept; RNC 3 (model 3 sees the zeros 29,243 back) refuses it.
+TEST(arc_misc5_rnc4_window_edge_through_the_host) {
+    const size_t N = 50000;
+    std::vector<uint8_t> D(N);
+    uint64_t Xs = 0x9E3779B97F4A7C15ull * 8;
+    for (size_t I = 0; I < N; ++I) { Xs ^= Xs << 13; Xs ^= Xs >> 7; Xs ^= Xs << 17; D[I] = uint8_t(Xs >> 56); }
+    std::memset(D.data(), 0, 8243); std::memset(D.data() + 37004, 0, 225); std::memset(D.data() + 37260, 0, 226);
+    D[37259] = 0x49; D[37260 + 226] = 0x47;
+    std::vector<uint8_t> S(N + 4096);
+    propack *Pw = propack_new();
+    const size_t M = propack_build5(Pw, 0, D.data(), N, S.data(), S.size());
+    propack_free(Pw);
+    CHECK(M != SIZE_MAX && M < N);
+    if (M == SIZE_MAX || M >= N) return;
+    std::vector<uint8_t> F = { 'R', 'N', 'C', 1 };
+    for (int I = 3; I >= 0; --I) F.push_back(uint8_t(N >> (8 * I)));
+    for (int I = 3; I >= 0; --I) F.push_back(uint8_t(M >> (8 * I)));
+    F.insert(F.end(), { 0x12, 0x34, 0x56, 0x78, 0, 4 });
+    F.insert(F.end(), S.begin(), S.begin() + M);
+    NxCoded X = NxRound("RNC", 4, F);
+    CHECK(X.Ok && X.C == D && X.Ms.size() == 1);
+    const vg_plugin *P4 = plugins::Find("RNC", 4), *P3 = plugins::Find("RNC", 3);
+    CHECK(P4 && P3);
+    if (!P4 || !P3) return;
+    vg_reader Rr = PcReader(X.R);
+    CHECK(P4->record_kept(&Rr) == 0);
+    vg_reader Rd = PcReader(F);
+    PcW Cw, Rw; vg_writer CW{ &Cw, PcW::Put }, RW{ &Rw, PcW::Put };
+    char E[256] = "";
+    CHECK(P3->decode(&Rd, &CW, &RW, E, sizeof E) == VG_ERR && std::strstr(E, "plugin gap"));
+}
