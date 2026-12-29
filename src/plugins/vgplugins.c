@@ -605,8 +605,40 @@ extern const vg_plugin vg_plugin_zstddict3;
 /* arc-lzmazoo */
 extern const vg_plugin vg_plugin_vfs4a4;
 extern const vg_plugin vg_plugin_xz4;
+extern const vg_plugin vg_plugin_nsis2;
+extern const vg_plugin vg_plugin_sevenzip6;
 extern const vg_plugin vg_plugin_lzip2;
 /* (end arc-lzmazoo) */
+/* arc-rarexact */
+extern const vg_plugin vg_plugin_rar9;
+/* (end arc-rarexact) */
+/* arc-lzo8 */
+extern const vg_plugin vg_plugin_forge3;
+extern const vg_plugin vg_plugin_ozlb3;
+extern const vg_plugin vg_plugin_retropak2;
+extern const vg_plugin vg_plugin_rfa3;
+/* (end arc-lzo8) */
+/* arc-deflatezoo */
+extern const vg_plugin vg_plugin_inno3;
+extern const vg_plugin vg_plugin_innoexe4;
+extern const vg_plugin vg_plugin_cab10;
+extern const vg_plugin vg_plugin_zip8;
+extern const vg_plugin vg_plugin_zip9;
+extern const vg_plugin vg_plugin_wise3;
+extern const vg_plugin vg_plugin_gzip3;
+/* (end arc-deflatezoo) */
+/* arc-refpack */
+extern const vg_plugin vg_plugin_icodf2;
+extern const vg_plugin vg_plugin_refpack3;
+extern const vg_plugin vg_plugin_dbpf2;
+extern const vg_plugin vg_plugin_ccd2;
+extern const vg_plugin vg_plugin_big3;
+extern const vg_plugin vg_plugin_dk2wad3;
+/* (end arc-refpack) */
+/* arc-refpack-b */
+extern const vg_plugin vg_plugin_icodf3;
+extern const vg_plugin vg_plugin_big4;
+/* (end arc-refpack-b) */
 /* (end archives-1221) */
 const vg_plugin *const vg_plugins[] = {
     &vg_plugin_acbao,
@@ -639,6 +671,8 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_biffkey,
     &vg_plugin_big,
     &vg_plugin_big2,
+    &vg_plugin_big3,
+    &vg_plugin_big4,   /* arc-refpack-b */
     &vg_plugin_bigc,
     &vg_plugin_blk,
     &vg_plugin_bloxxbin,
@@ -665,9 +699,11 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_cab7,
     &vg_plugin_cab8,
     &vg_plugin_cab9,
+    &vg_plugin_cab10,
     &vg_plugin_casc,
     &vg_plugin_casc2,
     &vg_plugin_ccd,
+    &vg_plugin_ccd2,
     &vg_plugin_cdsector,
     &vg_plugin_cdsector2,
     &vg_plugin_cfb,
@@ -690,6 +726,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_cso,
     &vg_plugin_csrof,
     &vg_plugin_dbpf,
+    &vg_plugin_dbpf2,
     &vg_plugin_dcldir,
     &vg_plugin_dcx,
     &vg_plugin_deaz,
@@ -701,6 +738,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_dk2tex,
     &vg_plugin_dk2wad,
     &vg_plugin_dk2wad2,
+    &vg_plugin_dk2wad3,
     &vg_plugin_dmcn,
     &vg_plugin_dmvl,
     &vg_plugin_dpig,
@@ -742,6 +780,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_fodat2,
     &vg_plugin_forge,
     &vg_plugin_forge2,
+    &vg_plugin_forge3,
     &vg_plugin_forgedb,
     &vg_plugin_fpdat,
     &vg_plugin_fpdath,
@@ -767,6 +806,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_gtastrm,
     &vg_plugin_gzip,
     &vg_plugin_gzip2,
+    &vg_plugin_gzip3,
     &vg_plugin_h3lod,
     &vg_plugin_h3lod2,
     &vg_plugin_h3lod3,
@@ -780,6 +820,8 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_hwwxd,
     &vg_plugin_i76gpw,
     &vg_plugin_icodf,
+    &vg_plugin_icodf2,
+    &vg_plugin_icodf3,   /* arc-refpack-b */
     &vg_plugin_icodfin,
     &vg_plugin_idpak,
     &vg_plugin_iesav,
@@ -787,9 +829,11 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_ilffres,
     &vg_plugin_inno,
     &vg_plugin_inno2,
+    &vg_plugin_inno3,
     &vg_plugin_innoexe,
     &vg_plugin_innoexe2,
     &vg_plugin_innoexe3,
+    &vg_plugin_innoexe4,
     &vg_plugin_innosetup,
     &vg_plugin_iostore,
     &vg_plugin_iostore2,
@@ -827,7 +871,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_ltar,
     &vg_plugin_lz4f,
     &vg_plugin_lzip,
-    &vg_plugin_lzip2,   /* arc-lzmazoo */
+    &vg_plugin_lzip2,
     &vg_plugin_macbin,
     &vg_plugin_macrsrc,
     &vg_plugin_maxispak,
@@ -854,6 +898,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_ninjadat,
     &vg_plugin_nrg,
     &vg_plugin_nsis,
+    &vg_plugin_nsis2,
     &vg_plugin_nso,
     &vg_plugin_nwn2tex,
     &vg_plugin_nwn2trn,
@@ -862,6 +907,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_opck,
     &vg_plugin_ozlb,
     &vg_plugin_ozlb2,
+    &vg_plugin_ozlb3,
     &vg_plugin_p3dpng,
     &vg_plugin_p5ck,
     &vg_plugin_pdbembed,
@@ -897,6 +943,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_rar6,
     &vg_plugin_rar7,
     &vg_plugin_rar8,
+    &vg_plugin_rar9,
     &vg_plugin_rarc,
     &vg_plugin_razip,
     &vg_plugin_rbf,
@@ -908,11 +955,14 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_re3sld,
     &vg_plugin_refpack,
     &vg_plugin_refpack2,
+    &vg_plugin_refpack3,
     &vg_plugin_repak,
     &vg_plugin_retropak,
+    &vg_plugin_retropak2,
     &vg_plugin_rez,
     &vg_plugin_rfa,
     &vg_plugin_rfa2,
+    &vg_plugin_rfa3,
     &vg_plugin_rff,
     &vg_plugin_rnc,
     &vg_plugin_rnc2,
@@ -942,6 +992,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_sevenzip3,
     &vg_plugin_sevenzip4,
     &vg_plugin_sevenzip5,
+    &vg_plugin_sevenzip6,   /* arc-lzmazoo */
     &vg_plugin_sga,
     &vg_plugin_sh1arc,
     &vg_plugin_sh3arc,
@@ -1002,7 +1053,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_vfs4a,
     &vg_plugin_vfs4a2,
     &vg_plugin_vfs4a3,
-    &vg_plugin_vfs4a4,   /* arc-lzmazoo */
+    &vg_plugin_vfs4a4,
     &vg_plugin_vgdelta,
     &vg_plugin_vise,
     &vg_plugin_wad,
@@ -1015,6 +1066,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_winhelp2,
     &vg_plugin_wise,
     &vg_plugin_wise2,
+    &vg_plugin_wise3,
     &vg_plugin_wocmp,
     &vg_plugin_wogbin,
     &vg_plugin_wolfaud,
@@ -1033,7 +1085,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_xz,
     &vg_plugin_xz2,
     &vg_plugin_xz3,
-    &vg_plugin_xz4,   /* arc-lzmazoo */
+    &vg_plugin_xz4,
     &vg_plugin_xzwrap,
     &vg_plugin_yay0,
     &vg_plugin_yay02,
@@ -1055,6 +1107,8 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_zip5,
     &vg_plugin_zip6,
     &vg_plugin_zip7,
+    &vg_plugin_zip8,
+    &vg_plugin_zip9,
     &vg_plugin_ziploc,
     &vg_plugin_zipseq,
     &vg_plugin_zlibwrap,

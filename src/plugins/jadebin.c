@@ -412,13 +412,21 @@ static void *jb2_encoder_open(const vg_reader *content, const vg_reader *record,
     return e;
 }
 
+static uint64_t jb2_record_kept(const vg_reader *record);
 const vg_plugin vg_plugin_jadebin2 = {
     VG_PLUGIN_ABI, "JADEBIN", 2,
     "Jade engine compressed .bin (Beyond Good & Evil: LZO1X chunks): decoded, each chunk made exactly by lzo1x_1 (LZO 1.08, clean room); "
     "record JADEBIN/2, no fallback",
     jb_recognise, jb_list, jb2_decode, jb2_encoded_size, jb2_encoder_open, jb_encode, jb_encoder_close,
-    0, NULL, NULL, NULL, NULL
+    0, NULL, NULL, NULL, NULL,
+    .record_kept = jb2_record_kept
 };
+
+/* ---- record_kept (arc-lzo8, 12-28): JADEBIN/2's kinds are all exact (L1 no record bytes, STORED a size, END none) ---- */
+static uint64_t jb2_record_kept(const vg_reader *record)
+{
+    return sr_record_kept(&SP2, record, 1u << (K2_L1 - SR_CODED) | 1u << (K2_STORED - SR_CODED) | 1u << (K2_END - SR_CODED), NULL);
+}
 
 /* ---- arc-small5-b (12-22): Beyond Good & Evil's compressed .bin ---- */
 /* record_kept (vgplugin.h): defined at the end of this file */

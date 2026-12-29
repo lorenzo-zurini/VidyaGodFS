@@ -8,6 +8,7 @@
  */
 #include "ppe.h"
 #include "vgseg.h"
+#include "dizip.h"
 
 #include <zlib.h>
 
@@ -37,9 +38,21 @@ static void raw_stored(ptest_buf *b, const unsigned char *d, size_t n)
     b_u8(b, 0);
 }
 
+typedef struct wpull { const unsigned char *p; size_t n, at; } wpull;
+static int wpull_fn(void *c, uint8_t *b, size_t n) { wpull *w = c; if (n > w->n - w->at) return -1; memcpy(b, w->p + w->at, n); w->at += n; return 0; }
+/* the Wise Installation System's own deflate: Info-ZIP's lazy deflate at level 3's configuration, DEFL_UNDETERM (dizip.h) */
+static void raw_wise(ptest_buf *b, const unsigned char *d, size_t n)
+{
+    dizip_params p = { 3, 15, 15, 1, 0, 0, 1 };
+    wpull w = { d, n, 0 };
+    dizip *e = dizip_new(&p, n, NULL, wpull_fn, &w);
+    for (;;) { const uint8_t *q; size_t k; if (!e || dizip_more(e, &q, &k) <= 0) break; b_put(b, q, k); }
+    dizip_free(e);
+}
+static int g_wise_deflate;   /* (version 3's case) files by Wise's own deflate */
 static void file(ptest_buf *b, const unsigned char *d, size_t n, int stored)
 {
-    if (stored) raw_stored(b, d, n); else raw_deflate(b, d, n, 9);
+    if (stored) raw_stored(b, d, n); else if (g_wise_deflate) raw_wise(b, d, n); else raw_deflate(b, d, n, 9);
     b_u32(b, (uint32_t)crc32(0, d, (uInt)n));
 }
 
@@ -103,7 +116,67 @@ int main(int argc, char **argv)
         CHECK(P2 && ps_list(P2, a.p, a.n, &l, err) != VG_OK);
     }
     free(a.p); free(bmp); free(gif); free(prog);
-    P = vg_plugin_find("WISE", 2);
+    /* version 3: Wise's own deflate made again exactly (kind 7 units), zlib's too, no fallback */
+    {
+        const vg_plugin *P2 = vg_plugin_find("WISE", 2), *P3 = vg_plugin_find("WISE", 3);
+        CHECK(P3 != NULL && P3->version == 3);
+        ptest_buf w;
+        ppe_make(&w, 4, 1200, NULL);
+        for (int i = 0; i < 20; ++i) b_u32(&w, (uint32_t)ps_rnd());
+        b_u8(&w, 8);
+        b_put(&w, texts, 14 + 18 + 41);
+        unsigned char *t1 = malloc(60000), *t2 = ps_bytes(3000, 1);
+        static const char *const WD[] = { "wise ", "setup ", "amd ", "install ", "wizard ", "file\n" };
+        for (size_t i = 0; i < 60000;) { const char *x = WD[ps_rnd() % 6]; while (*x && i < 60000) t1[i++] = (unsigned char)*x++; }
+        t1[0] = 40; t1[1] = t1[2] = t1[3] = 0;
+        g_wise_deflate = 1;
+        file(&w, t1, 60000, 0);
+        file(&w, t2, 3000, 0);   /* (random bytes: Wise's deflate stores them) */
+        file(&w, t1 + 100, 30000, 0);
+        g_wise_deflate = 0;
+        file(&w, t1, 20000, 0);   /* (one by zlib) */
+        if (P3 && ps_round_trip(P3, "wise 3, Wise's deflate", w.p, w.n, &c, &r, 60)) {
+            ptest_mem rm;
+            vg_reader rr = ptest_reader(&rm, r.p, r.n);
+            CHECK(P3->record_kept(&rr) == 0);
+            vgs_stats st;
+            rr = ptest_reader(&rm, r.p, r.n);
+            CHECK(vgs_record_stats("VGWISE3", &rr, &st, err, sizeof err) == VG_OK && st.deflate_family >= 1 && st.deflate_model == 0);
+            CHECK(r.n < 400);
+            /* version 2's encoder does not open a WISE/3 record */
+            ptest_mem cm;
+            vg_reader cr = ptest_reader(&cm, c.p, c.n);
+            rr = ptest_reader(&rm, r.p, r.n);
+            CHECK(P2->encoder_open(&cr, &rr, err, sizeof err) == NULL);
+            fprintf(stderr, "  wise 3: %zu bytes, record %zu\n", w.n, r.n);
+            ps_hostile_record(P3, &c, &r, w.n, r.n, 100);
+            free(c.p); free(r.p);
+        }
+        /* version 2 keeps Wise's streams as fallback units: its record keeps bytes */
+        if (P2 && ps_round_trip(P2, "wise 2, Wise's deflate", w.p, w.n, &c, &r, 10)) {
+            ptest_mem rm;
+            vg_reader rr = ptest_reader(&rm, r.p, r.n);
+            uint64_t k2 = P2->record_kept(&rr);
+            CHECK(k2 > 0 && k2 != UINT64_MAX);
+            free(c.p); free(r.p);
+        }
+        /* a stream neither the family nor Wise's deflate makes: version 3 refuses the installer */
+        {
+            ptest_buf v;
+            ppe_make(&v, 4, 1200, NULL);
+            for (int i = 0; i < 20; ++i) b_u32(&v, (uint32_t)ps_rnd());
+            b_u8(&v, 8);
+            b_put(&v, texts, 14 + 18 + 41);
+            /* (stored blocks of 700 bytes and a zero byte: neither zlib nor Wise's deflate writes them) */
+            file(&v, t2, 3000, 1);
+            ptest_buf c3, r3;
+            CHECK(P3 && ps_decode(P3, v.p, v.n, &c3, &r3, err) == VG_ERR);
+            free(c3.p); free(r3.p);
+            free(v.p);
+        }
+        free(w.p); free(t1); free(t2);
+    }
+    P = vg_plugin_find("WISE", 3);
     for (int i = 1; i < argc; ++i) {
         size_t n;
         unsigned char *x = ptest_slurp(argv[i], &n);

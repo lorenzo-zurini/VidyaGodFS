@@ -24,6 +24,7 @@
  *
  * Scratch files (cabextract's) go under $TMPDIR. */
 #include "ptest.h"
+#include "dizip.h"
 #include "../../src/lzxmakecab.h"   /* (the test makes MAKECAB cabinets with it; not on the test target's include path) */
 #include "zfamily.h"
 
@@ -188,7 +189,7 @@ static int lzx_hand(const uint8_t *d, uint32_t n, uint32_t wbits, const int *typ
 /* ---------------------------------------------------------------------------------------------------------------- */
 /* a small MSCF writer                                                                                                */
 
-enum { T_STORED, T_MSZIP, T_LZX, T_LZX_HAND, T_MSZIP_ZLIB };
+enum { T_STORED, T_MSZIP, T_LZX, T_LZX_HAND, T_MSZIP_ZLIB, T_MSZIP_MS };   /* (T_MSZIP_MS: Microsoft's compressor, dizip.h) */
 typedef struct tfolder {
     int type; uint32_t wbits; uint8_t *data; uint32_t n;   /* (T_MSZIP_ZLIB: wbits is zlib's level) */
     int mszip_flags;            /* per block: flags of mszip_block, cycled (T_MSZIP_ZLIB: 1 = the previous 32 KiB as the
@@ -212,6 +213,8 @@ static int lzx_sink(void *arg, const uint8_t *p, uint32_t n, uint32_t un)
     return 0;
 }
 
+typedef struct msp_t { const uint8_t *p; size_t n, at; } msp_t;
+static int msp_fn(void *c, uint8_t *b, size_t n) { msp_t *m = c; if (n > m->n - m->at) return -1; memcpy(b, m->p + m->at, n); m->at += n; return 0; }
 static uint8_t *make_cab(const tfolder *fo, int nf, const tfile *fi, int nfi, const topts *o, size_t *outn)
 {
     ptest_buf h = { 0 }, data = { 0 };
@@ -221,7 +224,21 @@ static uint8_t *make_cab(const tfolder *fo, int nf, const tfile *fi, int nfi, co
     /* the payloads first */
     for (int f = 0; f < nf; f++) {
         const tfolder *F = &fo[f];
-        if (F->type == T_MSZIP_ZLIB) {
+        if (F->type == T_MSZIP_MS) {
+            /* each block made by Microsoft's MSZIP compressor from the block before it */
+            dizip_params mp = { 9, 15, 15, 0, 0, 1, 0 };
+            for (uint32_t s = 0; s < F->n; s += 32768) {
+                uint32_t e = s + 32768 < F->n ? s + 32768 : F->n, hist = s ? 32768 : 0;
+                uint8_t *pl = malloc(70000);
+                size_t pn = 2;
+                pl[0] = 'C'; pl[1] = 'K';
+                msp_t mpp = { F->data + s - hist, hist + (e - s), 0 };
+                dizip *de = dizip_new_hist(&mp, hist, e - s, NULL, msp_fn, &mpp);
+                for (;;) { const uint8_t *q; size_t k; if (!de || dizip_more(de, &q, &k) <= 0) break; memcpy(pl + pn, q, k); pn += k; }
+                dizip_free(de);
+                H[f].pay[H[f].count] = pl; H[f].n[H[f].count] = (uint32_t)pn; H[f].un[H[f].count] = e - s; H[f].count++;
+            }
+        } else if (F->type == T_MSZIP_ZLIB) {
             int32_t *head = malloc(sizeof(int32_t) << 15);
             for (int i = 0; i < (1 << 15); i++) head[i] = -1;
             for (uint32_t s = 0; s < F->n; s += 32768) {
@@ -292,7 +309,7 @@ static uint8_t *make_cab(const tfolder *fo, int nf, const tfile *fi, int nfi, co
     size_t at = dat;
     for (int f = 0; f < nf; f++) {
         const tfolder *F = &fo[f];
-        unsigned type = F->type == T_STORED ? 0 : F->type == T_MSZIP || F->type == T_MSZIP_ZLIB ? 1 : 3 | F->wbits << 8;
+        unsigned type = F->type == T_STORED ? 0 : F->type == T_MSZIP || F->type == T_MSZIP_ZLIB || F->type == T_MSZIP_MS ? 1 : 3 | F->wbits << 8;
         bu32(&h, (uint32_t)at); bu16(&h, (unsigned)H[f].count); bu16(&h, type);
         for (uint32_t i = 0; i < o->resF; i++) bu8(&h, 0x10 + (unsigned)f + i);
         for (int k = 0; k < H[f].count; k++) at += 8 + o->resD + H[f].n[k];
@@ -1063,6 +1080,69 @@ static void test_lead(uint8_t *text, uint32_t n1)
     P = P0;
 }
 
+/* CAB 10 (arc-deflatezoo): Microsoft's MSZIP blocks made again exactly, beside the zlib family's and version 9's paths */
+static void test_cab10(void)
+{
+    const vg_plugin *keep = P, *C9 = vg_plugin_find("CAB", 9), *C10 = vg_plugin_find("CAB", 10);
+    CHECK(C9 && C10 && C10->version == 10);
+    if (!C9 || !C10) return;
+    uint32_t N = 150000;
+    uint8_t *text = malloc(N), *mix = malloc(N);
+    gen(text, N, 0); gen(mix, N, 3);
+    char err[512];
+    topts o; memset(&o, 0, sizeof o);
+    /* a Microsoft folder, a zlib folder and a stored one */
+    tfolder fo[3] = { { T_MSZIP_MS, 0, text, N, 0, 0, 0, 0 }, { T_MSZIP_ZLIB, 6, mix, N, 1, 0, 0, 0 }, { T_STORED, 0, mix, 40000, 0, 0, 0, 0 } };
+    tfile fi[3] = { { "dx/text.dll", 0, 0, N, 0x20 }, { "dx/mix.inf", 1, 0, N, 0x20 }, { "dx/plain.cat", 2, 0, 40000, 0x20 } };
+    size_t n;
+    uint8_t *cab = make_cab(fo, 3, fi, 3, &o, &n);
+    rt R; memset(&R, 0, sizeof R);
+    P = C10;
+    if (roundtrip(cab, n, "CAB 10: Microsoft, zlib and stored folders", 0, 64, &R)) {
+        CHECK(member_is(&R, "dx/text.dll", text, N) && member_is(&R, "dx/mix.inf", mix, N));
+        ptest_mem km;
+        vg_reader kr = ptest_reader(&km, R.r.p, R.r.n);
+        CHECK(C10->record_kept(&kr) == 0);
+        CHECK(R.r.n < 600);   /* parameters and sizes: no tokens */
+        /* each Microsoft unit is kind 8 in the record */
+        int k8 = 0;
+        for (size_t i = 0; i + 1 < R.r.n; i++) if (R.r.p[i] == 8 && R.r.p[i + 1] == 1) k8++;
+        CHECK(k8 >= 5);
+        fprintf(stderr, "  CAB 10: %zu bytes, record %zu\n", n, R.r.n);
+    }
+    rt_free(&R);
+    P = C9;
+    CHECK(decode_refused(cab, n, "no setting of the zlib family"));
+    /* a block the hand encoder made (neither the family nor Microsoft's): version 10 refuses */
+    {
+        tfolder f2[1] = { { T_MSZIP, 0, mix, 70000, 0, 0, 0, 0 } };
+        tfile i2[1] = { { "hand.bin", 0, 0, 70000, 0 } };
+        size_t n2;
+        uint8_t *c2 = make_cab(f2, 1, i2, 1, &o, &n2);
+        P = C10;
+        CHECK(decode_refused(c2, n2, "Microsoft"));
+        free(c2);
+    }
+    /* a zlib-only cabinet: version 10 writes version 9's record byte for byte */
+    {
+        tfolder f3[1] = { { T_MSZIP_ZLIB, 9, text, N, 1, 0, 0, 0 } };
+        tfile i3[1] = { { "z.txt", 0, 0, N, 0 } };
+        size_t n3;
+        uint8_t *c3 = make_cab(f3, 1, i3, 1, &o, &n3);
+        rt A, B; memset(&A, 0, sizeof A); memset(&B, 0, sizeof B);
+        P = C9; CHECK(roundtrip(c3, n3, "CAB 9: zlib", 0, 8, &A));
+        P = C10; CHECK(roundtrip(c3, n3, "CAB 10: zlib", 0, 8, &B));
+        CHECK(A.r.n == B.r.n && memcmp(A.r.p, B.r.p, A.r.n) == 0 && A.c.n == B.c.n);
+        rt_free(&A); rt_free(&B); free(c3);
+    }
+    /* a cabinet cut short: refused as version 9 refuses it */
+    P = C10;
+    CHECK(decode_refused(cab, n - 100, "cut short"));
+    (void)err;
+    free(cab); free(text); free(mix);
+    P = keep;
+}
+
 int main(void)
 {
     const char *td = getenv("TMPDIR");
@@ -1435,6 +1515,7 @@ int main(void)
     if (system(cmd)) {}
     test_set();
     test_set8();
+    test_cab10();
     {
         uint8_t *t = malloc(4000); gen(t, 4000, 0);
         test_lead(t, 4000);

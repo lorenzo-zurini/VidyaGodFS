@@ -74,6 +74,7 @@ int main(int argc, char **argv)
         ptest_mem cm, rm;
         vg_reader cr = ptest_reader(&cm, c.p, c.n), rr = ptest_reader(&rm, rec.p, rec.n);
         CHECK(P1->encoded_size(&cr, &rr, err, sizeof err) == UINT64_MAX);
+        CHECK(P->record_kept && P->record_kept(&rr) == 0);   /* (record_kept, arc-lzo8: JADEBIN/2 keeps nothing) */
         ptest_buf c1 = { 0 }, r1 = { 0 };
         const vg_plugin *keep = P; P = P1;
         CHECK(do_decode(a.p, a.n, &c1, &r1, err) == VG_OK);
@@ -81,6 +82,7 @@ int main(int argc, char **argv)
         vg_reader cr1 = ptest_reader(&cm, c1.p, c1.n), rr1 = ptest_reader(&rm, r1.p, r1.n);
         CHECK(P->encoded_size(&cr1, &rr1, err, sizeof err) == UINT64_MAX);
         CHECK(P->encoder_open(&cr1, &rr1, err, sizeof err) == NULL);
+        CHECK(P->record_kept(&rr1) == UINT64_MAX);   /* (version 1's record does not read as JADEBIN/2) */
         free(c1.p); free(r1.p);
     }
     free(c.p); free(rec.p);

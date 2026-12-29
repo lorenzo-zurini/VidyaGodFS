@@ -24,10 +24,12 @@
  */
 #include "vgsegplug.h"
 #include "pehdr.h"
+#include "deflate.h"
 
 #include <zlib.h>
 
 static const char MAGIC[8] = { 'V', 'G', 'W', 'I', 'S', 'E', '1', 0 };
+static const char MAGIC3[8] = { 'V', 'G', 'W', 'I', 'S', 'E', '3', 0 };   /* (version 3, arc-deflatezoo) */
 #define WHO "wise"
 #define HEADER_MAX 4096u
 #define IN_BUF 65536u
@@ -209,4 +211,37 @@ const vg_plugin vg_plugin_wise2 = {
     wise_recognise, wise2_list, wise2_decode, wise2_encoded_size, wise2_encoder_open, vgs_encode, vgs_encoder_close,
     0, NULL, NULL, NULL, NULL   /* no side inputs */,
     .record_kept = wise2_record_kept
+};
+
+/* VERSION 3 (arc-deflatezoo, 28 December): version 2's listing and layout, no fallback: each file's deflate stream made
+ * again exactly by the zlib family or by the Wise Installation System's own deflate (dizip.h: Info-ZIP's lazy deflate
+ * with level 3's configuration and DEFL_UNDETERM's end; deflate.h's unit kind 7), else the installer is refused (version
+ * 2 kept tokens, a model's corrections or 7-Zip's emulation). A stream that does not decode is kept as it is (damage,
+ * as version 2). Record: version 2's engine with the magic "VGWISE3\0" (layout WISE/3): only version 3 closes it. */
+static int wise3_decode(const vg_reader *c, vg_writer *content, vg_writer *record, char *err, size_t errlen)
+{
+    vgs_parse P;
+    if (parse2(c, &P, err, errlen) != VG_OK) return VG_ERR;
+    int rc = vgs_decode_parsed_m(c, &P, MAGIC3, WHO, 4 | (int)(VGU_X_IZIP << 8), content, record, NULL, err, errlen);
+    vgs_parse_free(&P);
+    return rc;
+}
+static int wise3_list(const vg_reader *c, vg_member_fn fn, void *user, char *err, size_t errlen) { return wise2_list(c, fn, user, err, errlen); }
+static uint64_t wise3_encoded_size(const vg_reader *c, const vg_reader *r, char *e, size_t el) { return vgs_encoded_size(MAGIC3, WHO, c, r, e, el); }
+static uint64_t wise3_record_kept(const vg_reader *r) { return vgs_record_kept(MAGIC3, r); }
+/* (only records that keep nothing: a WISE/3 record holding a fallback unit is not one version 3 writes) */
+static void *wise3_encoder_open(const vg_reader *c, const vg_reader *r, char *e, size_t el)
+{
+    const uint64_t k = vgs_record_kept(MAGIC3, r);
+    if (k != 0) { snprintf(e, el, "wise: the record %s: version 3 closes no fallback", k == UINT64_MAX ? "does not read" : "keeps bytes"); return NULL; }
+    return vgs_encoder_open(MAGIC3, WHO, c, r, e, el);
+}
+
+const vg_plugin vg_plugin_wise3 = {
+    VG_PLUGIN_ABI, "WISE", 3,
+    "Wise Installation System self-extractor: as version 2 (zero padding after the last file), every stream made again "
+    "exactly by the zlib family or Wise's own deflate, or the installer refused",
+    wise_recognise, wise3_list, wise3_decode, wise3_encoded_size, wise3_encoder_open, vgs_encode, vgs_encoder_close,
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = wise3_record_kept
 };
