@@ -656,6 +656,9 @@ extern const vg_plugin vg_plugin_dfpacked2;
 extern const vg_plugin vg_plugin_is3ex2;
 extern const vg_plugin vg_plugin_is3z2;
 /* (end arc-implode) */
+/* arc-smallclosed */
+extern const vg_plugin vg_plugin_ufospk2;
+/* (end arc-smallclosed) */
 /* (end archives-1221) */
 const vg_plugin *const vg_plugins[] = {
     &vg_plugin_acbao,
@@ -1058,6 +1061,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_uepak6,
     &vg_plugin_uesound,
     &vg_plugin_ufospk,
+    &vg_plugin_ufospk2,
     &vg_plugin_unityclip,
     &vg_plugin_unityfs,
     &vg_plugin_unityfs2,

@@ -12,6 +12,15 @@
  *
  * Recognised: the file is nothing but such codes: every code 0xFFFF or 0xFFFE with its count and bytes, ending in one
  * 0xFFFD exactly at the file's end, covering exactly 64000 pixels, at least one code of pixels.
+ *
+ * VERSION 2 (arc-smallclosed, 12-29): the same picture and member, and NO codes in the record. X-COM's packer writes the
+ * picture as its MAXIMAL RUNS of pixel pairs: every run of pairs that are both 0 one skip (0xFFFF n), every run of pairs
+ * that are not one code of pixels (0xFFFE n and its bytes), the two kinds alternating, then 0xFFFD. Found from the files
+ * (no packer was run): the 13 real pictures of the X-COM demo (UFOGRAPH's MAN_*.SPK, ICONS, SCANBORD and UNIBORD.PCK)
+ * are all exactly that, with runs across rows (a run never stops at a row's end) and no run longer than the picture. A
+ * picture is at most 32,000 pairs, so no count passes 16 bits. RECORD LAYOUT UFOSPK/2: 16 bytes, "VGUFOSP2" and the
+ * content's size (64-bit, 64000); the file is made from the picture alone. A file whose codes are split otherwise is
+ * refused (version 1 keeps any split). record_kept: 0 for a record of this layout.
  */
 #include "vgplugin.h"
 
@@ -230,4 +239,109 @@ const vg_plugin vg_plugin_ufospk = {
     spk_recognise, spk_list, spk_decode, spk_encoded_size, spk_encoder_open, spk_encode, spk_encoder_close,
     0, NULL, NULL, NULL, NULL   /* no side inputs */,
     .record_kept = NULL   /* not counted: the builder keeps its own rule */
+};
+
+/* ---- version 2 (arc-smallclosed): the codes made from the picture (its maximal runs), none kept ------------------ */
+
+static const unsigned char MAGIC2[8] = { 'V', 'G', 'U', 'F', 'O', 'S', 'P', '2' };
+#define REC2 16u
+
+/* the file X-COM's packer makes of pic (PIXELS bytes): malloc'd into *out, its size in *on; 0, or -1 (out of memory) */
+static int make2(const unsigned char *pic, unsigned char **out, uint64_t *on)
+{
+    unsigned char *f = malloc(2u * PIXELS + 4u * (PIXELS / 2) + 2);   /* (the most a picture of pixel runs of 1 pair can take) */
+    if (!f) return -1;
+    size_t p = 0, px = 0;
+    while (px < PIXELS) {
+        const int zero = !pic[px] && !pic[px + 1];
+        size_t k = 0;
+        while (px + 2 * k < PIXELS && (!pic[px + 2 * k] && !pic[px + 2 * k + 1]) == zero) ++k;
+        f[p++] = zero ? 0xFF : 0xFE; f[p++] = 0xFF; f[p++] = (unsigned char)k; f[p++] = (unsigned char)(k >> 8);
+        if (!zero) { memcpy(f + p, pic + px, 2 * k); p += 2 * k; }
+        px += 2 * k;
+    }
+    f[p++] = 0xFD; f[p++] = 0xFF;
+    *out = f;
+    *on = p;
+    return 0;
+}
+
+static int read_rec2(const vg_reader *record, char *err, size_t errlen)
+{
+    unsigned char t[REC2];
+    if (record->size != REC2 || record->read(record->ctx, 0, t, REC2) != VG_OK || memcmp(t, MAGIC2, 8) != 0 ||
+        rd32(t + 8) != PIXELS || rd32(t + 12) != 0) {
+        seterr(err, errlen, "ufospk: not a record of this plugin (layout UFOSPK/2)");
+        return -1;
+    }
+    return 0;
+}
+
+static int build2(const vg_reader *content, const vg_reader *record, unsigned char **out, uint64_t *on, char *err, size_t errlen)
+{
+    *out = NULL;
+    if (read_rec2(record, err, errlen)) return -1;
+    if (content->size != PIXELS) { seterr(err, errlen, "ufospk: the content is not a 320 x 200 picture"); return -1; }
+    unsigned char *pic = malloc(PIXELS);
+    int rc = -1;
+    if (!pic) { seterr(err, errlen, "ufospk: out of memory"); return -1; }
+    if (content->read(content->ctx, 0, pic, PIXELS) != VG_OK) seterr(err, errlen, "ufospk: the content does not read");
+    else if (make2(pic, out, on)) seterr(err, errlen, "ufospk: out of memory");
+    else rc = 0;
+    free(pic);
+    return rc;
+}
+
+static int spk2_decode(const vg_reader *c, vg_writer *content, vg_writer *record, char *err, size_t errlen)
+{
+    unsigned char *f = slurp(c), *pic = calloc(1, PIXELS), *g = NULL;
+    uint64_t gn = 0;
+    int rc = VG_ERR;
+    if (!f || !pic) { seterr(err, errlen, f ? "ufospk: out of memory" : "ufospk: not an X-COM picture"); goto done; }
+    const size_t n = (size_t)c->size;
+    if (!walk(f, n, pic, NULL, NULL)) { seterr(err, errlen, "ufospk: not an X-COM picture"); goto done; }
+    if (make2(pic, &g, &gn)) { seterr(err, errlen, "ufospk: out of memory"); goto done; }
+    if (gn != n || memcmp(g, f, n) != 0) { seterr(err, errlen, "ufospk: the picture's codes are not its maximal runs (the X-COM packer's): refused"); goto done; }
+    unsigned char t[REC2];
+    memcpy(t, MAGIC2, 8);
+    for (int k = 0; k < 4; ++k) { t[8 + k] = (unsigned char)(PIXELS >> (8 * k)); t[12 + k] = 0; }
+    if (content->write(content->ctx, pic, PIXELS) != VG_OK || record->write(record->ctx, t, REC2) != VG_OK) { seterr(err, errlen, "ufospk: a writer failed"); goto done; }
+    rc = VG_OK;
+done:
+    free(f);
+    free(pic);
+    free(g);
+    return rc;
+}
+
+static uint64_t spk2_encoded_size(const vg_reader *content, const vg_reader *record, char *err, size_t errlen)
+{
+    unsigned char *f;
+    uint64_t n;
+    if (build2(content, record, &f, &n, err, errlen) != 0) return UINT64_MAX;
+    free(f);
+    return n;
+}
+
+static void *spk2_encoder_open(const vg_reader *content, const vg_reader *record, char *err, size_t errlen)
+{
+    spkenc *h = calloc(1, sizeof *h);
+    if (!h) { seterr(err, errlen, "ufospk: out of memory"); return NULL; }
+    if (build2(content, record, &h->f, &h->n, err, errlen) != 0) { free(h); return NULL; }
+    return h;
+}
+
+static uint64_t spk2_record_kept(const vg_reader *record)
+{
+    char err[8];
+    return read_rec2(record, err, sizeof err) ? UINT64_MAX : 0;
+}
+
+const vg_plugin vg_plugin_ufospk2 = {
+    VG_PLUGIN_ABI, "UFOSPK", 2,
+    "X-COM run-length coded 320 x 200 picture (UFO's .SPK, UFOGRAPH's .PCK without a .TAB): the picture decoded, its codes "
+    "made again as X-COM's packer makes them (maximal runs; layout UFOSPK/2, no codes kept)",
+    spk_recognise, spk_list, spk2_decode, spk2_encoded_size, spk2_encoder_open, spk_encode, spk_encoder_close,
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = spk2_record_kept
 };

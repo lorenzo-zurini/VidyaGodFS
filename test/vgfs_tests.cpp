@@ -13195,6 +13195,37 @@ TEST(xcom_picture_through_the_host) {
 }
 
 // ==========================================================================
+// arc-smallclosed: UFOSPK 2 through the host (src/plugins/ufospk.c; test/plugins/test_ufospk.c case_version2): the same
+// picture in its maximal runs decodes to its 64000 bytes and CodedSource makes it again from the pixels and a 16-byte
+// record; the picture with its run of pixels cut in two is refused by version 2 and kept by version 1.
+// ==========================================================================
+TEST(arc_smallclosed_xcom_picture_v2_through_the_host) {
+    std::vector<uint8_t> Pic(64000, 0), F, G;
+    auto U16 = [](std::vector<uint8_t> &B, unsigned V) { B.push_back(uint8_t(V)); B.push_back(uint8_t(V >> 8)); };
+    U16(F, 0xFFFF); U16(F, 16000); U16(F, 0xFFFE); U16(F, 500);
+    U16(G, 0xFFFF); U16(G, 16000); U16(G, 0xFFFE); U16(G, 250);
+    for (int I = 0; I < 1000; ++I) {
+        Pic[32000 + I] = uint8_t(1 + I % 200);
+        F.push_back(Pic[32000 + I]);
+        if (I == 500) { U16(G, 0xFFFE); U16(G, 250); }
+        G.push_back(Pic[32000 + I]);
+    }
+    U16(F, 0xFFFF); U16(F, 15500); U16(F, 0xFFFD);
+    U16(G, 0xFFFF); U16(G, 15500); U16(G, 0xFFFD);
+    NxCoded X = NxRound("UFOSPK", 2, F);
+    CHECK(X.Ok && X.C == Pic && X.Ms.size() == 1 && NxFind(X.Ms, "image") && X.R.size() == 16);
+    const vg_plugin *P2 = plugins::Find("UFOSPK", 2);
+    CHECK(P2 != nullptr);
+    if (!P2) return;
+    vg_reader Rd = PcReader(G);
+    PcW Cw, Rw; vg_writer CW{ &Cw, PcW::Put }, RW{ &Rw, PcW::Put };
+    char E[512] = "";
+    CHECK(P2->decode(&Rd, &CW, &RW, E, sizeof E) == VG_ERR);
+    NxCoded Z = NxRound("UFOSPK", 1, G);
+    CHECK(Z.Ok && Z.C == Pic);
+}
+
+// ==========================================================================
 // Plugins that refused real files, through the host (src/plugins: cab.c's version 6, xz.c's version 2; their own tests:
 // test/plugins/test_cab.c test_set, test_xz.c case_delta; chm.c 2 and iscab.c 2 in test_chm.c and test_iscab.c). A
 // cabinet in the middle of a set (NAM's IE4_n.CAB): its first folder continued from the cabinet before (kept, no
