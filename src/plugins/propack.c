@@ -35,6 +35,9 @@ struct propack {
     /* the stream */
     unsigned char *o; size_t on, ocap; size_t slot; unsigned used; uint32_t word; int open; int oom;
     uint64_t work;
+    /* the first packer pinned: each place's run of equal bytes (the byte past the end, PAD4, counted), for its compares */
+    uint32_t *run4;
+    size_t run4n;
 };
 
 propack *propack_new(void)
@@ -47,6 +50,7 @@ void propack_free(propack *w)
     if (!w) return;
     free(w->it);
     free(w->o);
+    free(w->run4);
     free(w);
 }
 
@@ -160,7 +164,14 @@ static void tree_insert4(propack *w, const unsigned char *d, size_t dn, size_t b
     for (;;) {
         size_t i = lo < hi ? lo : hi;
         const size_t tq = base + (size_t)p;
-        while (i < lim && b4(d, dn, q + i) == b4(d, dn, tq + i)) ++i;
+        /* (a run of equal bytes at both places is passed at once: the shorter one's end is the first difference) */
+        while (i < lim && b4(d, dn, q + i) == b4(d, dn, tq + i)) {
+            const size_t ra = w->run4[q + i], rb = w->run4[tq + i];
+            size_t k = ra < rb ? ra : rb;
+            if (k > lim - i) k = lim - i;
+            i += k;
+            if (ra != rb) break;
+        }
         w->work++;
         const size_t ic = i < cut ? i : cut;
         if (ic > best) { best = ic; *len = (uint32_t)ic; *dist = (uint32_t)(q - tq); }
@@ -454,7 +465,16 @@ size_t propack_build(propack *w, int model, unsigned lead, const uint32_t *chunk
         size_t cs = r, ce;
         if (model == PROPACK_FIRST || model == PROPACK_FIRST4) {
             ce = dn - cs < CHUNK1 ? dn : cs + CHUNK1;
-            if (model == PROPACK_FIRST4) tree_chunk4(w, dec, dn, cs, ce); else tree_chunk(w, dec, dn, cs, ce);
+            if (model == PROPACK_FIRST4) {
+                if (cs == 0) {   /* the runs, once per build */
+                    uint32_t *rr = realloc(w->run4, (dn + 1) * sizeof *rr);
+                    if (!rr) return SIZE_MAX;
+                    w->run4 = rr; w->run4n = dn + 1;
+                    rr[dn] = 1;
+                    for (size_t i = dn; i-- > 0;) rr[i] = b4(dec, dn, i) == b4(dec, dn, i + 1) ? rr[i + 1] + 1 : 1;
+                }
+                tree_chunk4(w, dec, dn, cs, ce);
+            } else tree_chunk(w, dec, dn, cs, ce);
         } else {
             if (ch < nchunks) { if (chunks[ch] == 0 || chunks[ch] > dn - cs) return SIZE_MAX; ce = cs + chunks[ch]; }
             else if (ch == nchunks) ce = dn;

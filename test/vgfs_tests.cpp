@@ -13296,6 +13296,26 @@ TEST(arc_smallclosed2_nso_r131_through_the_host) {
 }
 
 // ==========================================================================
+// arc-smallclosed2: RNC 3 through the host (src/plugins/rncpk.c, propack.c; test/plugins/test_rnc.c case_v3): Dungeon
+// Keeper's DATA/SWPE15.DAT (81 bytes, the second packer's: its look one position on never sees the current position)
+// decodes to its 1,388 bytes and CodedSource makes it again from them and a record that keeps nothing; RNC 2 needed two
+// corrections for it (kept bytes).
+// ==========================================================================
+TEST(arc_smallclosed2_rnc_pinned_packer_through_the_host) {
+    const std::vector<uint8_t> F = { 0x52, 0x4E, 0x43, 0x01, 0x00, 0x00, 0x05, 0x6C, 0x00, 0x00, 0x00, 0x3F, 0x9E, 0x53, 0x81, 0xF0, 0x00, 0x01, 0x8C, 0x10, 0x59, 0x43, 0x00, 0x40, 0x20, 0x23, 0x93, 0x06, 0x00, 0x60, 0x44, 0x24, 0x02, 0xE0, 0x07, 0x00, 0x81, 0x57, 0x3F, 0x7F, 0x01, 0xFA, 0x17, 0x7B, 0x00, 0x06, 0xD2, 0x9E, 0x8F, 0xEB, 0x16, 0xCE, 0xC7, 0xF5, 0x41, 0x78, 0x12, 0x12, 0x86, 0xC5, 0xC0, 0x6B, 0x47, 0x1B, 0x86, 0x1F, 0x06, 0xF6, 0xB7, 0x41, 0x01, 0x3D, 0xAC, 0x17, 0x82, 0x44, 0x2D, 0xA4, 0x46, 0x00, 0x7F };
+    NxCoded X = NxRound("RNC", 3, F);
+    CHECK(X.Ok && X.C.size() == 1388 && X.Ms.size() == 1);
+    const vg_plugin *P3 = plugins::Find("RNC", 3), *P2 = plugins::Find("RNC", 2);
+    CHECK(P3 != nullptr && P2 != nullptr);
+    if (!P3 || !P2) return;
+    vg_reader R3 = PcReader(X.R);
+    CHECK(P3->record_kept(&R3) == 0);
+    NxCoded Y = NxRound("RNC", 2, F);
+    vg_reader R2 = PcReader(Y.R);
+    CHECK(Y.Ok && P2->record_kept(&R2) > 0);
+}
+
+// ==========================================================================
 // Plugins that refused real files, through the host (src/plugins: cab.c's version 6, xz.c's version 2; their own tests:
 // test/plugins/test_cab.c test_set, test_xz.c case_delta; chm.c 2 and iscab.c 2 in test_chm.c and test_iscab.c). A
 // cabinet in the middle of a set (NAM's IE4_n.CAB): its first folder continued from the cabinet before (kept, no
