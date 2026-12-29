@@ -320,19 +320,24 @@ bool VfsState::Init(const Spec &S, std::string &Err)
         bool Flattened = false;
         std::map<std::string, std::shared_ptr<delta3::Reader::Flat>> WholeFlat;       // a map layer's delta: its version's map
         std::map<std::string, std::vector<delta3::Listed>> WholeList;                 // (and its listing)
+        // (a listing by CID with a delta: where its files start among that delta's wanted addresses. A node whose files lie
+        // under several roots is laid as several listings of one delta: each wants its own addresses, after the others')
+        std::map<size_t, size_t> FlatFrom;
         const auto EnsureFlat = [&] {
             if (Flattened) return;
             Flattened = true;
             delta3::Reader::FlatWanted Want;
             std::map<std::string, std::string> NodeOf, BaseOf;                        // (a delta: its node; the node it starts from)
-            for (const LayerSpec &LS : S.layers)
+            for (size_t I = 0; I < S.layers.size(); ++I)
             {
+                const LayerSpec &LS = S.layers[I];
                 if (LS.type != LayerType::Cids || !LS.listing) continue;
                 const nlohmann::json J = nlohmann::json::parse(*LS.listing, nullptr, false);
                 if (!J.is_object() || !J.contains("files") || !J["files"].is_array()) continue;
                 const std::string Delta = J.value("delta", std::string());
-                if (Delta.empty() || Want.count(Delta)) continue;
+                if (Delta.empty()) continue;
                 auto &V = Want[Delta];
+                FlatFrom[I] = V.size();
                 for (const auto &F : J["files"]) V.push_back(F.is_array() && F.size() >= 5 && F[4].is_string() ? F[4].get<std::string>() : std::string());
             }
             for (const auto &[D, V] : Want)
@@ -403,7 +408,13 @@ bool VfsState::Init(const Spec &S, std::string &Err)
                 if (const auto It = FlatOf.find(Delta); It != FlatOf.end()) Fm = It->second;
                 else { Why = "its delta's chain does not flatten: " + (FlatWhy.count(Delta) ? FlatWhy[Delta] : Delta + " is in no chain read here"); return nullptr; }
             }
-            size_t FileNo = 0;
+            size_t FileNo = 0;                                            // (its files: from where they start among its delta's wanted addresses)
+            if (!Delta.empty())
+            {
+                const auto From = FlatFrom.find(I);
+                if (From == FlatFrom.end()) { Why = "its files' addresses were not wanted of its delta"; return nullptr; }
+                FileNo = From->second;
+            }
             for (const auto &F : J["files"])
             {
                 const size_t Fk = FileNo++;
