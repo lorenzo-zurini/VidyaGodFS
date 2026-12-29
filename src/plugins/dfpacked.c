@@ -18,6 +18,14 @@
  *
  * Recognised: D and F inside the pack with whole 25-byte entries between them, the first entry's chunk at 8, and the
  * chunk header there holding a stream size twice and a DCL stream header after it.
+ *
+ * VERSION 2 (arc-implode, 12-29: the no-fallback ruling of 12-28) reads the same packs and keeps version 1's exact path:
+ * every chunk made again by dcl.c's implode with the stream's mode and dictionary bits (flag 0). It keeps no stream: a
+ * chunk implode does not make refuses the pack (a plugin gap, named in the refusal), where version 1 kept it (flag 1).
+ * RECORD: layout DFPACKED/2, version 1's with the magic "VGDFPAK2"; its encoder refuses a record with a flag 1 chunk.
+ * record_kept: 0 (chunk headers, the streams' two header bytes, the directory: layout and parameters), UINT64_MAX when
+ * the record does not read as version 2's (version 1 counted none). The real pack (Daggerfall's CD, 134 chunks) is made
+ * by version 1's exact path alone. Seeking: each 256 KiB chunk is its own stream, made again alone.
  */
 #include "dcl.h"
 #include "vgplugin.h"
@@ -34,6 +42,7 @@
 #define MAXCHUNKS (1u << 20)
 
 static const unsigned char MAGIC[8] = { 'V', 'G', 'D', 'F', 'P', 'A', 'K', '1' };
+static const unsigned char MAGIC2[8] = { 'V', 'G', 'D', 'F', 'P', 'A', 'K', '2' };
 
 static void seterr(char *err, size_t errlen, const char *fmt, ...)
 {
@@ -189,7 +198,7 @@ done:
     return rc;
 }
 
-static int dp_decode(const vg_reader *c, vg_writer *content, vg_writer *record, char *err, size_t errlen)
+static int dp_decode_v(const vg_reader *c, vg_writer *content, vg_writer *record, char *err, size_t errlen, int v2)
 {
     dlay L;
     if (!parse(c, &L, err, errlen)) return VG_ERR;
@@ -198,7 +207,7 @@ static int dp_decode(const vg_reader *c, vg_writer *content, vg_writer *record, 
     unsigned char *src = NULL, *out = malloc(CHUNK), *again = NULL, h[20];
     size_t srccap = 0;
     if (!w || !out) { seterr(err, errlen, "dfpacked: out of memory"); goto done; }
-    memcpy(h, MAGIC, 8);
+    memcpy(h, v2 ? MAGIC2 : MAGIC, 8);
     wr32(h + 8, L.nc);
     if (c->read(c->ctx, 0, h + 12, 8) != VG_OK || record->write(record->ctx, h, 20) != VG_OK) { seterr(err, errlen, "dfpacked: out of room"); goto done; }
     for (unsigned k = 0; k < L.nc; ++k) {
@@ -217,6 +226,12 @@ static int dp_decode(const vg_reader *c, vg_writer *content, vg_writer *record, 
         unsigned char mode = src[CHDR], dbits = src[CHDR + 1], flag;
         int same = dcl_implode(w, out, got, mode, dbits, again, d->comp, &len) == 0 && len == d->comp && memcmp(again, src + CHDR, d->comp) == 0;
         flag = same ? 0 : 1;
+        if (v2 && !same) {
+            unsigned fi = 0;
+            while (fi + 1 < L.nf && L.f[fi + 1].c0 <= k) ++fi;
+            seterr(err, errlen, "dfpacked: chunk %u of %s is not one PKWARE's implode makes again (a plugin gap; version 2 keeps no stream)", k - L.f[fi].c0, L.f[fi].name);
+            goto done;
+        }
         if (record->write(record->ctx, src, CHDR) != VG_OK || record->write(record->ctx, &flag, 1) != VG_OK ||
             (same ? record->write(record->ctx, src + CHDR, 2) : record->write(record->ctx, src + CHDR, d->comp)) != VG_OK ||
             content->write(content->ctx, out, got) != VG_OK) {
@@ -286,10 +301,10 @@ static int skel_read(void *ctx, uint64_t at, void *b, size_t n)
     return VG_OK;
 }
 
-static enc *enc_open(const vg_reader *content, const vg_reader *record, char *err, size_t errlen)
+static enc *enc_open(const vg_reader *content, const vg_reader *record, char *err, size_t errlen, int v2)
 {
     unsigned char h[20];
-    if (record->size < 20 || record->read(record->ctx, 0, h, 20) != VG_OK || memcmp(h, MAGIC, 8) != 0) { seterr(err, errlen, "dfpacked: not its record"); return NULL; }
+    if (record->size < 20 || record->read(record->ctx, 0, h, 20) != VG_OK || memcmp(h, v2 ? MAGIC2 : MAGIC, 8) != 0) { seterr(err, errlen, "dfpacked: not its record"); return NULL; }
     uint32_t nc = rd32(h + 8);
     if (nc > MAXCHUNKS || nc > (record->size - 20) / (CHDR + 3)) { seterr(err, errlen, "dfpacked: a damaged record"); return NULL; }
     enc *e = calloc(1, sizeof *e);
@@ -311,6 +326,7 @@ static enc *enc_open(const vg_reader *content, const vg_reader *record, char *er
     for (uint32_t k = 0; k < nc; ++k) {
         unsigned char ch[CHDR + 1];
         if (r + CHDR + 1 > record->size || record->read(record->ctx, r, ch, CHDR + 1) != VG_OK || ch[CHDR] > 1) { seterr(err, errlen, "dfpacked: a damaged record"); goto bad; }
+        if (v2 && ch[CHDR]) { seterr(err, errlen, "dfpacked: a DFPACKED/2 record keeps no bytes (chunk %u is kept)", k); goto bad; }
         e->recat[k] = r;
         e->at[k] = at;
         e->out[k] = rd32(ch + 8);
@@ -339,9 +355,11 @@ bad:
     return NULL;
 }
 
+static int dp_decode(const vg_reader *c, vg_writer *content, vg_writer *record, char *err, size_t errlen) { return dp_decode_v(c, content, record, err, errlen, 0); }
+
 static uint64_t dp_encoded_size(const vg_reader *content, const vg_reader *record, char *err, size_t errlen)
 {
-    enc *e = enc_open(content, record, err, errlen);
+    enc *e = enc_open(content, record, err, errlen, 0);
     if (!e) return UINT64_MAX;
     uint64_t n = e->size;
     enc_free(e);
@@ -350,7 +368,7 @@ static uint64_t dp_encoded_size(const vg_reader *content, const vg_reader *recor
 
 static void *dp_encoder_open(const vg_reader *content, const vg_reader *record, char *err, size_t errlen)
 {
-    return enc_open(content, record, err, errlen);
+    return enc_open(content, record, err, errlen, 0);
 }
 
 /* chunk k's header and stream into e->buf */
@@ -421,4 +439,52 @@ const vg_plugin vg_plugin_dfpacked = {
     dp_encoder_close,
     0, NULL, NULL, NULL, NULL   /* no side inputs */,
     .record_kept = NULL   /* not counted: the builder keeps its own rule */
+};
+
+/* ==== version 2 (arc-implode, 12-29): no fallback, record_kept ======================================================== */
+
+static int dp2_decode(const vg_reader *c, vg_writer *content, vg_writer *record, char *err, size_t errlen) { return dp_decode_v(c, content, record, err, errlen, 1); }
+
+static uint64_t dp2_encoded_size(const vg_reader *content, const vg_reader *record, char *err, size_t errlen)
+{
+    enc *e = enc_open(content, record, err, errlen, 1);
+    if (!e) return UINT64_MAX;
+    uint64_t n = e->size;
+    enc_free(e);
+    return n;
+}
+
+static void *dp2_encoder_open(const vg_reader *content, const vg_reader *record, char *err, size_t errlen) { return enc_open(content, record, err, errlen, 1); }
+
+/* record_kept: every byte of a DFPACKED/2 record is layout (the pack's head, the chunk headers, the directory) or a
+ * parameter (each stream's mode and dictionary bits); a record with a kept chunk, or one that does not read, UINT64_MAX */
+static uint64_t dp2_record_kept(const vg_reader *record)
+{
+    unsigned char h[20];
+    if (record->size < 20 || record->read(record->ctx, 0, h, 20) != VG_OK || memcmp(h, MAGIC2, 8) != 0) return UINT64_MAX;
+    uint32_t nc = rd32(h + 8);
+    if (nc > MAXCHUNKS || nc > (record->size - 20) / (CHDR + 3)) return UINT64_MAX;
+    uint64_t r = 20;
+    for (uint32_t k = 0; k < nc; ++k) {
+        unsigned char ch[CHDR + 1];
+        if (r + CHDR + 3 > record->size || record->read(record->ctx, r, ch, CHDR + 1) != VG_OK || ch[CHDR] != 0) return UINT64_MAX;
+        r += CHDR + 3;
+    }
+    return 0;
+}
+
+const vg_plugin vg_plugin_dfpacked2 = {
+    VG_PLUGIN_ABI,
+    "DFPACKED",
+    2,
+    "The Elder Scrolls II: Daggerfall's CD installer pack (ARENA2/PACKED.DAT): files in 256 KiB chunks, each made again by PKWARE's implode; no fallback",
+    dp_recognise,
+    dp_list,
+    dp2_decode,
+    dp2_encoded_size,
+    dp2_encoder_open,
+    dp_encode,
+    dp_encoder_close,
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = dp2_record_kept
 };

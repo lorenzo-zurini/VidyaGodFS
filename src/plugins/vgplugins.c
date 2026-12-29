@@ -645,6 +645,24 @@ extern const vg_plugin vg_plugin_big4;
 extern const vg_plugin vg_plugin_winhelp3;
 extern const vg_plugin vg_plugin_winhelp4;
 /* (end arc-winhelp) */
+/* arc-fpdat */
+extern const vg_plugin vg_plugin_fpdat2;
+extern const vg_plugin vg_plugin_fpdath2;
+/* (end arc-fpdat) */
+/* arc-implode */
+extern const vg_plugin vg_plugin_arxpak2;
+extern const vg_plugin vg_plugin_dcldir2;
+extern const vg_plugin vg_plugin_dfpacked2;
+extern const vg_plugin vg_plugin_is3ex2;
+extern const vg_plugin vg_plugin_is3z2;
+/* (end arc-implode) */
+/* arc-smallclosed */
+extern const vg_plugin vg_plugin_ufospk2;
+/* (end arc-smallclosed) */
+/* arc-oldzip */
+extern const vg_plugin vg_plugin_zip10;
+extern const vg_plugin vg_plugin_wise4;
+/* (end arc-oldzip) */
 /* (end archives-1221) */
 const vg_plugin *const vg_plugins[] = {
     &vg_plugin_acbao,
@@ -660,6 +678,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_arj,
     &vg_plugin_arj2,
     &vg_plugin_arxpak,
+    &vg_plugin_arxpak2,
     &vg_plugin_arxtea,
     &vg_plugin_asar,
     &vg_plugin_assetcar,
@@ -735,11 +754,13 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_dbpf,
     &vg_plugin_dbpf2,
     &vg_plugin_dcldir,
+    &vg_plugin_dcldir2,
     &vg_plugin_dcx,
     &vg_plugin_deaz,
     &vg_plugin_deschog,
     &vg_plugin_dfbsa,
     &vg_plugin_dfpacked,
+    &vg_plugin_dfpacked2,
     &vg_plugin_dgo,
     &vg_plugin_dk2sdt,
     &vg_plugin_dk2tex,
@@ -790,7 +811,9 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_forge3,
     &vg_plugin_forgedb,
     &vg_plugin_fpdat,
+    &vg_plugin_fpdat2,
     &vg_plugin_fpdath,
+    &vg_plugin_fpdath2,
     &vg_plugin_fpdatraw,
     &vg_plugin_fpdatrawh,
     &vg_plugin_fr3,
@@ -846,7 +869,9 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_iostore2,
     &vg_plugin_ipk,
     &vg_plugin_is3ex,
+    &vg_plugin_is3ex2,
     &vg_plugin_is3z,
+    &vg_plugin_is3z2,
     &vg_plugin_isboot,
     &vg_plugin_iscab,
     &vg_plugin_iscab2,
@@ -1040,6 +1065,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_uepak6,
     &vg_plugin_uesound,
     &vg_plugin_ufospk,
+    &vg_plugin_ufospk2,
     &vg_plugin_unityclip,
     &vg_plugin_unityfs,
     &vg_plugin_unityfs2,
@@ -1076,6 +1102,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_wise,
     &vg_plugin_wise2,
     &vg_plugin_wise3,
+    &vg_plugin_wise4,
     &vg_plugin_wocmp,
     &vg_plugin_wogbin,
     &vg_plugin_wolfaud,
@@ -1118,6 +1145,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_zip7,
     &vg_plugin_zip8,
     &vg_plugin_zip9,
+    &vg_plugin_zip10,
     &vg_plugin_ziploc,
     &vg_plugin_zipseq,
     &vg_plugin_zlibwrap,

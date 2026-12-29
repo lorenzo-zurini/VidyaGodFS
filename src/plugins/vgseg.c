@@ -3,6 +3,7 @@
 
 #include "arcnames.h"
 #include "deflate.h"
+#include "dizip.h"
 #include "lzmodel.h"
 #include "yaz0nx.h"
 #include "zfamily.h"
@@ -517,6 +518,9 @@ typedef struct senc {
     unsigned char *yz;             /* a Yaz0 piece's stream, made whole */
     uint64_t yz_piece;
     lzm_ctx *lzx;               /* F_YMOD: the model's buffers */
+    uint8_t *izimg;                /* (arc-oldzip) Info-ZIP's carried window before piece iz_before, in mode iz_mode */
+    uint64_t iz_before;
+    int iz_mode;
 } senc;
 
 void vgs_encoder_close(void *h)
@@ -526,6 +530,7 @@ void vgs_encoder_close(void *h)
     free_elayout(&e->L);
     vgu_cursor_free(e->cur);
     free(e->yz);
+    free(e->izimg);
     lzm_ctx_free(e->lzx);
     free(e);
 }
@@ -549,7 +554,7 @@ void *vgs_encoder_open(const char *magic, const char *who, const vg_reader *cont
     e->content = content;
     e->record = record;
     e->who = who;
-    e->cur_piece = e->ad_piece = e->yz_piece = UINT64_MAX;
+    e->cur_piece = e->ad_piece = e->yz_piece = e->iz_before = UINT64_MAX;
     if (load_layout(magic, who, record, content->size, &e->L, err, errlen) != VG_OK) { vgs_encoder_close(e); return NULL; }
     e->cur = vgu_cursor_new();
     if (!e->cur) { vgs_encoder_close(e); seterr(err, errlen, "%s: out of memory", who); return NULL; }
@@ -588,6 +593,45 @@ static int gap_read(senc *e, int raw, uint64_t gap_at, uint64_t off, void *o, si
 }
 
 static size_t mn(uint64_t a, size_t b) { return a < b ? (size_t)a : b; }
+
+/* (arc-oldzip) Info-ZIP's window carried through the container's deflate pieces (zlib and raw deflate, in order, each by
+ * its content): before piece i in mode 1 (from zeros), or in mode 2 (the streams made twice over: from the window a
+ * whole first pass over every such piece left). Kept for the next piece, so a container read in order costs one pass. */
+static int iz_push_piece(senc *e, uint64_t j, dizip_wstate *st, char *err, size_t errlen)
+{
+    const epiece *q = &e->L.p[j];
+    unsigned kind = q->flags & F_KIND;
+    if (kind != VGS_ZLIB && kind != VGS_DEFLATE) return VG_OK;
+    uint64_t dec = q->dn - q->pad;
+    unsigned char tmp[16384];
+    memset(st, 0, sizeof *st);
+    for (uint64_t p = 0; p < dec;) {
+        size_t k = mn(dec - p, sizeof tmp);
+        if (from_content(e, q->content_at + p, tmp, k, err, errlen) != VG_OK) return VG_ERR;
+        dizip_wpush(e->izimg, st, tmp, k);
+        p += k;
+    }
+    dizip_wend(e->izimg, st);
+    return VG_OK;
+}
+static int iz_window_before(senc *e, uint64_t i, int mode, char *err, size_t errlen)
+{
+    if (e->iz_before == i && e->iz_mode == mode) return VG_OK;
+    if (!e->izimg && !(e->izimg = malloc(DIZIP_WINDOW))) { seterr(err, errlen, "%s: out of memory", e->who); return VG_ERR; }
+    dizip_wstate st;
+    uint64_t j = 0;
+    if (e->iz_before != UINT64_MAX && e->iz_mode == mode && e->iz_before < i) j = e->iz_before;
+    else {
+        memset(e->izimg, 0, DIZIP_WINDOW);
+        if (mode == 2)
+            for (uint64_t a = 0; a < e->L.np; ++a) if (iz_push_piece(e, a, &st, err, errlen) != VG_OK) { e->iz_before = UINT64_MAX; return VG_ERR; }
+    }
+    e->iz_before = UINT64_MAX;
+    for (; j < i; ++j) if (iz_push_piece(e, j, &st, err, errlen) != VG_OK) return VG_ERR;
+    e->iz_before = i;
+    e->iz_mode = mode;
+    return VG_OK;
+}
 
 /* up to k bytes of piece i from offset off of its range; how many in *got */
 static int piece_read(senc *e, uint64_t i, uint64_t off, unsigned char *o, size_t k, size_t *got, char *err, size_t errlen)
@@ -643,7 +687,14 @@ static int piece_read(senc *e, uint64_t i, uint64_t off, unsigned char *o, size_
         m = mn(q->used - off, k);
         *got = m;
         if (e->cur_piece != i) {
-            vgu_unit u = { ub, ub + q->unit_n, q->content_at, dec, 0, q->used, q->used, q->ncp ? q->cp : NULL, q->ncp };
+            vgu_unit u = { ub, ub + q->unit_n, q->content_at, dec, 0, q->used, q->used, q->ncp ? q->cp : NULL, q->ncp, NULL };
+            /* (arc-oldzip) an Info-ZIP unit whose window is carried: the window the pieces before left */
+            int mode = vgu_iz_carried(e->record, ub, ub + q->unit_n);
+            if (mode < 0) { seterr(err, errlen, "%s: the stream at byte %llu: a unit that does not read", e->who, (unsigned long long)q->at); return VG_ERR; }
+            if (mode) {
+                if (iz_window_before(e, i, mode, err, errlen) != VG_OK) return VG_ERR;
+                u.izwindow = e->izimg;
+            }
             e->cur_piece = UINT64_MAX;
             if (vgu_cursor_open(e->cur, e->content, e->record, &u, err, errlen) != VG_OK) return VG_ERR;
             e->cur_piece = i;
@@ -751,9 +802,18 @@ static int write_zeros(vg_writer *w, uint64_t n)
 
 /* Inflates the raw deflate stream at [at, at + n) without keeping its bytes: the bytes it uses and makes, and their
  * Adler-32. 1: a whole stream of at most max bytes; 0: not. */
+static int zpre_w(const vg_reader *c, uint64_t at, uint64_t n, uint64_t max, uint64_t *used, uint64_t *made, uint32_t *adler,
+                  unsigned char *ib, unsigned char *ob, size_t bufn, uint8_t *img);
 static int zpre(const vg_reader *c, uint64_t at, uint64_t n, uint64_t max, uint64_t *used, uint64_t *made, uint32_t *adler,
                 unsigned char *ib, unsigned char *ob, size_t bufn)
 {
+    return zpre_w(c, at, n, max, used, made, adler, ib, ob, bufn, NULL);
+}
+/* (arc-oldzip) zpre, its output also pushed through Info-ZIP's window img when given (dizip_wpush, then dizip_wend) */
+static int zpre_w(const vg_reader *c, uint64_t at, uint64_t n, uint64_t max, uint64_t *used, uint64_t *made, uint32_t *adler,
+                  unsigned char *ib, unsigned char *ob, size_t bufn, uint8_t *img)
+{
+    dizip_wstate wst = { 0 };
     z_stream z;
     memset(&z, 0, sizeof z);
     if (inflateInit2(&z, -15) != Z_OK) return 0;
@@ -774,11 +834,13 @@ static int zpre(const vg_reader *c, uint64_t at, uint64_t n, uint64_t max, uint6
         r = inflate(&z, Z_NO_FLUSH);
         size_t got = bufn - z.avail_out;
         ad = (uint32_t)adler32(ad, ob, (uInt)got);
+        if (img) dizip_wpush(img, &wst, ob, got);
         out += got;
         if (out > max) { r = Z_DATA_ERROR; break; }
         if (r == Z_BUF_ERROR && z.avail_in == 0 && in < n) r = Z_OK;
     }
     int ok = r == Z_STREAM_END;
+    if (img) dizip_wend(img, &wst);
     *used = in - z.avail_in;
     *made = out;
     *adler = ad;
@@ -861,6 +923,7 @@ int vgs_decode_m(const vg_reader *c, const vgs_plan *plan, const char *magic, co
     unsigned char *buf = malloc(bufn), *ob = malloc(bufn), *ysrc = NULL, *ydst = NULL, *yops = NULL, *yre = NULL;
     uint64_t *coded_at = calloc(plan->np ? plan->np : 1, sizeof *coded_at);
     unsigned char *zl = NULL, *zi = NULL;
+    uint8_t *iz1 = NULL, *iz2 = NULL, *izt = NULL;   /* (arc-oldzip, lzmodel bit 3) */
     vgz_search *zs = vgz_search_new();
     cpvec cps = { 0 };
     elayout back;
@@ -868,6 +931,26 @@ int vgs_decode_m(const vg_reader *c, const vgs_plan *plan, const char *magic, co
     int rc = VG_ERR;
     if (!buf || !ob || !zs || !coded_at) { seterr(err, errlen, "%s: out of memory", who); goto done; }
     if (plan->content_size && plan->np == 0) { seterr(err, errlen, "%s: internal error: a plan without pieces", who); goto done; }
+    /* (arc-oldzip, lzmodel bit 3) Info-ZIP's window carried through the deflate pieces: iz1 from zeros (mode 1), iz2 from
+     * the window a whole first pass over them left (mode 2, the streams made twice over), each piece that decodes
+     * (zlib or raw deflate) pushed through both once it is a unit */
+    if (lzmodel & 8) {
+        iz1 = calloc(1, DIZIP_WINDOW); iz2 = calloc(1, DIZIP_WINDOW); izt = malloc(DIZIP_WINDOW);
+        if (!iz1 || !iz2 || !izt) { seterr(err, errlen, "%s: out of memory", who); goto done; }
+        for (size_t i = 0; i < plan->np; ++i) {
+            const vgs_piece *q = &plan->p[i];
+            if (q->kind != VGS_ZLIB && q->kind != VGS_DEFLATE) continue;
+            unsigned char h2[2] = { 0, 0 };
+            uint64_t sat = q->at + (q->kind == VGS_ZLIB ? 2 : 0), sn = q->n - (q->kind == VGS_ZLIB ? 2 : 0), u0 = 0, m0 = 0;
+            uint32_t a0 = 0;
+            int ok = q->n >= 3;
+            if (ok && q->kind == VGS_ZLIB)
+                ok = rd(c, q->at, h2, 2) == VG_OK && (h2[0] & 0x0F) == 8 && (h2[0] >> 4) <= 7 && !(h2[1] & 0x20) &&
+                     ((unsigned)h2[0] << 8 | h2[1]) % 31 == 0;
+            memcpy(izt, iz2, DIZIP_WINDOW);
+            if (ok && zpre_w(c, sat, sn, q->dn, &u0, &m0, &a0, buf, ob, bufn, izt) && u0 > 0) memcpy(iz2, izt, DIZIP_WINDOW);
+        }
+    }
     uint64_t pos = 0;
     for (size_t i = 0; i < plan->np; ++i) {
         const vgs_piece *q = &plan->p[i];
@@ -916,7 +999,7 @@ int vgs_decode_m(const vg_reader *c, const vgs_plan *plan, const char *magic, co
             if (ok) {
                 if (kind == VGS_ZLIB && record->write(record->ctx, h2, 2) != VG_OK) { seterr(err, errlen, "%s: the record cannot be written", who); goto done; }
                 uint64_t rec_at = rt.n;
-                vgu_decode_args ua = { c, sat, used, made, NULL, 0, content, record, rec_at, cp_add, &cps, zs, NULL, NULL };
+                vgu_decode_args ua = { c, sat, used, made, NULL, 0, content, record, rec_at, cp_add, &cps, zs, NULL, NULL, iz1, iz2 };
                 vgu_decode_result res;
                 char why[512];
                 /* (lzmodel bit 2: exact only, by the encoders lzmodel >> 8 names: vgu_decode_exact_with) */
@@ -927,6 +1010,14 @@ int vgs_decode_m(const vg_reader *c, const vgs_plan *plan, const char *magic, co
                     seterr(err, errlen, "%s: the stream at byte %llu does not read the same twice", who, (unsigned long long)sat); goto done;
                 }
                 unit_n = res.record_end - rec_at;
+                if (iz1) {
+                    /* (arc-oldzip) the stream's content through both carried windows */
+                    uint64_t u1 = 0, m1 = 0;
+                    uint32_t a1 = 0;
+                    if (!zpre_w(c, sat, used, made, &u1, &m1, &a1, buf, ob, bufn, iz1) || !zpre_w(c, sat, used, made, &u1, &m1, &a1, buf, ob, bufn, iz2)) {
+                        seterr(err, errlen, "%s: the stream at byte %llu does not inflate again", who, (unsigned long long)sat); goto done;
+                    }
+                }
                 if (res.kind == VGU_FAMILY) { if (kind == VGS_ZLIB) st.zfamily++; else st.deflate_family++; cps.n = 0; }
                 else if (res.kind == VGU_MODEL) { if (kind == VGS_ZLIB) st.zmodel++; else st.deflate_model++; cps.n = 0; }
                 else if (res.kind == VGU_7Z) { st.z7++; cps.n = 0; }
@@ -1125,6 +1216,7 @@ done:
     vb_free(&lit);
     vb_free(&ix);
     vb_free(&tail);
+    free(iz1); free(iz2); free(izt);
     free_elayout(&back);
     vgz_search_free(zs);
     return rc;

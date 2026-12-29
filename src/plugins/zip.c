@@ -138,6 +138,7 @@
  */
 #include "cutshort.h"
 #include "deflate.h"
+#include "dizip.h"
 #include "vgplugin.h"
 #include "zcrypt.h"
 #include "zfamily.h"
@@ -1263,6 +1264,7 @@ static const unsigned char MAGIC5[8] = { 'V', 'G', 'Z', 'I', 'P', 'R', 'C', '5' 
 static const unsigned char MAGIC6[8] = { 'V', 'G', 'Z', 'I', 'P', 'R', 'C', '6' };
 static const unsigned char MAGIC8[8] = { 'V', 'G', 'Z', 'I', 'P', 'R', 'C', '8' };   /* (arc-deflatezoo: ZIP/8) */
 static const unsigned char MAGIC9[8] = { 'V', 'G', 'Z', 'I', 'P', 'R', 'C', '9' };   /* (arc-deflatezoo: ZIP/9) */
+static const unsigned char MAGIC10[8] = { 'V', 'G', 'Z', 'I', 'P', 'R', '1', '0' };  /* (arc-oldzip: ZIP/10) */
 #define CIPHER_STEP (64u << 10)   /* (version 4) a cipher's state kept every this many encrypted bytes (whole blocks) */
 #define MAX_KEYS 255u
 
@@ -1281,6 +1283,7 @@ typedef struct z2index {
     int v6;                    /* a ZIP 6 (or ZIP 8) record: its units may also be 7-Zip's (kind 5) */
     int v8;                    /* a ZIP 8 record: and Go's (kind 6) and Info-ZIP's (kind 7) */
     int v9;                    /* a ZIP 9 record: and family units of engine 3 (Microsoft's deflate) */
+    int v10;                   /* (arc-oldzip) a ZIP 10 record: and Info-ZIP units of body version 2 (WinZip's), carried */
     z2s *s;
     vgd_checkpoint *cp;
     uint32_t nkeys;
@@ -1365,7 +1368,7 @@ static void put_index2(vbuf *b, const z2index *x, int ver)
         }
     }
     unsigned char t[TRAILER2];
-    memcpy(t, ver >= 9 ? MAGIC9 : ver >= 8 ? MAGIC8 : ver >= 6 ? MAGIC6 : ver >= 5 ? MAGIC5 : ver >= 4 ? MAGIC4 : ver == 3 ? MAGIC3 : MAGIC2, 8);
+    memcpy(t, ver >= 10 ? MAGIC10 : ver >= 9 ? MAGIC9 : ver >= 8 ? MAGIC8 : ver >= 6 ? MAGIC6 : ver >= 5 ? MAGIC5 : ver >= 4 ? MAGIC4 : ver == 3 ? MAGIC3 : MAGIC2, 8);
     wr64(t + 8, x->container_size); wr64(t + 16, x->content_size); wr64(t + 24, x->index_at); wr64(t + 32, b->n - start);
     vb_put(b, t, TRAILER2);
 }
@@ -1377,14 +1380,15 @@ static int read_trailer2(const vg_reader *record, z2index *x, int want, char *er
     unsigned char t[TRAILER2];
     memset(x, 0, sizeof *x);
     int ok = record->size >= TRAILER2 && rd(record, record->size - TRAILER2, t, TRAILER2) == VG_OK;
-    if (want == 9) ok = ok && memcmp(t, MAGIC9, 8) == 0;
+    if (want == 10) ok = ok && memcmp(t, MAGIC10, 8) == 0;
+    else if (want == 9) ok = ok && memcmp(t, MAGIC9, 8) == 0;
     else if (want == 8) ok = ok && memcmp(t, MAGIC8, 8) == 0;
     else if (want == 6) ok = ok && memcmp(t, MAGIC6, 8) == 0;
     else if (want == 5) ok = ok && memcmp(t, MAGIC5, 8) == 0;
     else if (want == 4) ok = ok && memcmp(t, MAGIC4, 8) == 0;
     else ok = ok && (memcmp(t, MAGIC2, 8) == 0 || memcmp(t, MAGIC3, 8) == 0);
     if (!ok) {
-        seterr(err, errlen, want == 9 ? "zip: the record is not a ZIP 9 record" : want == 8 ? "zip: the record is not a ZIP 8 record" : want == 6 ? "zip: the record is not a ZIP 6 record" : want == 5 ? "zip: the record is not a ZIP 5 record" : want == 4 ? "zip: the record is not a ZIP 4 record" :
+        seterr(err, errlen, want == 10 ? "zip: the record is not a ZIP 10 record" : want == 9 ? "zip: the record is not a ZIP 9 record" : want == 8 ? "zip: the record is not a ZIP 8 record" : want == 6 ? "zip: the record is not a ZIP 6 record" : want == 5 ? "zip: the record is not a ZIP 5 record" : want == 4 ? "zip: the record is not a ZIP 4 record" :
                "zip: the record is not a ZIP 2 or ZIP 3 record");
         return VG_ERR;
     }
@@ -1393,7 +1397,8 @@ static int read_trailer2(const vg_reader *record, z2index *x, int want, char *er
     x->v5 = want >= 5;
     x->v6 = want >= 6;
     x->v8 = want >= 8;
-    x->v9 = want == 9;
+    x->v9 = want >= 9;
+    x->v10 = want == 10;
     x->container_size = rd64(t + 8); x->content_size = rd64(t + 16); x->index_at = rd64(t + 24); x->index_n = rd64(t + 32);
     if (x->index_at > record->size - TRAILER2 || x->index_n != record->size - TRAILER2 - x->index_at) {
         seterr(err, errlen, "zip: the record's index does not fit it"); return VG_ERR;
@@ -1718,13 +1723,34 @@ static int mark_damaged(zarc *z, const vg_reader *r, char *err, size_t errlen)
     return VG_OK;
 }
 
+/* (arc-oldzip, ZIP 10) WinZip's window: Info-ZIP's window as the streams before a stream left it, in archive order (every
+ * stream that is not damaged, whichever encoder made it; an encrypted one by its decrypted bytes), made by dizip.h's
+ * dizip_wpush and dizip_wend from each stream's inflated bytes (Info-ZIP's reads and slides). A stream of 65536 bytes or
+ * more fills the whole window, so what came before it no longer matters (the encoder starts there). */
+/* the content writer of a stream, its bytes also fed to the window */
+typedef struct iztee { vg_writer *to; uint8_t *img; dizip_wstate st; } iztee;
+static int iztee_write(void *ctx, const void *b, size_t n)
+{
+    iztee *t = ctx;
+    dizip_wpush(t->img, &t->st, b, n);
+    return t->to->write(t->to->ctx, b, n);
+}
+typedef struct izcont { const vg_reader *r; uint64_t at; } izcont;
+static int izcont_pull(void *ctx, uint8_t *buf, size_t n)
+{
+    izcont *f = ctx;
+    if (rd(f->r, f->at, buf, n) != VG_OK) return -1;
+    f->at += n;
+    return 0;
+}
+
 /* ver: 2, 3, 4 or 5 */
 static int zip_decode_v(const vg_reader *c, vg_writer *content_out, vg_writer *record_out, int ver, char *err, size_t errlen)
 {
     zarc z;
     if (zparse(&z, c, NULL, ver, err, errlen) != VG_OK) return VG_ERR;
     int v3 = ver >= 3 && ver < 5, v4 = ver >= 4, v5 = ver >= 5;   /* (v3: a stream may be RAW; never in version 5) */
-    int layout = ver >= 9 ? 9 : ver >= 8 ? 8 : ver >= 6 ? 6 : v5 ? 5 : v4 ? 4 : 0;   /* (the record's trailer the read back wants) */
+    int layout = ver >= 10 ? 10 : ver >= 9 ? 9 : ver >= 8 ? 8 : ver >= 6 ? 6 : v5 ? 5 : v4 ? 4 : 0;   /* (the record's trailer the read back wants) */
     counted cc = { content_out, 0 }, rc_ = { record_out, 0 };
     vg_writer content_w = { &cc, counted_write }, record_w = { &rc_, counted_write };
     vg_writer *content = &content_w, *record = &record_w;
@@ -1734,6 +1760,8 @@ static int zip_decode_v(const vg_reader *c, vg_writer *content_out, vg_writer *r
     unsigned char *buf = malloc(bufn);
     z2s *S = calloc(z.ns ? z.ns : 1, sizeof *S);
     vgz_search *zs = vgz_search_new_flags(ver >= 9 ? VGZ_MSO_ZLIB : 0);   /* (version 9: and Microsoft's deflate) */
+    uint8_t *izimg = ver >= 10 ? calloc(1, DIZIP_WINDOW) : NULL;          /* (version 10: WinZip's window, carried) */
+    uint8_t *izimg2 = ver >= 10 ? calloc(1, DIZIP_WINDOW) : NULL, *izbefore = NULL;
     vbuf ix = { 0 };
     z2index back = { 0 }, x = { 0 };
     zkey keys[NKNOWN];
@@ -1741,7 +1769,7 @@ static int zip_decode_v(const vg_reader *c, vg_writer *content_out, vg_writer *r
     vgzc_state *cs = NULL;
     uint64_t ncs = 0, capcs = 0;
     for (size_t k = 0; k < NKNOWN; ++k) keyat[k] = -1;
-    if (!buf || !S || !zs) { seterr(err, errlen, "zip: out of memory"); goto done; }
+    if (!buf || !S || !zs || (ver >= 10 && (!izimg || !izimg2))) { seterr(err, errlen, "zip: out of memory"); goto done; }
     uint64_t pos = 0, rec_at = 0;
     for (uint64_t i = 0; i < z.ns; ++i) {
         const zstream *s = &z.s[i];
@@ -1764,13 +1792,18 @@ static int zip_decode_v(const vg_reader *c, vg_writer *content_out, vg_writer *r
             src = &drr; at = 0; n = dr.n; hdr = vgzc_header(s->cipher);
         }
         /* (ZIP 3: a stream that runs past its stated size runs on a little, so the content gets its first bytes) */
-        vgu_decode_args a = { src, at, n, v3 ? s->usize + (1u << 20) : s->usize, NULL, 0, v3 ? &capw : content, record, rec_at,
-                              cp_push, &cps, zs, NULL, NULL };
+        /* (version 10) the stream's content also builds the window the next stream starts from; this one starts from izimg */
+        iztee tee = { content, NULL, { 0 } };
+        vg_writer teew = { &tee, iztee_write };
+        if (izimg) { izbefore = izimg; izimg = izimg2; izimg2 = NULL; memcpy(izimg, izbefore, DIZIP_WINDOW); tee.img = izimg; }
+        vgu_decode_args a = { src, at, n, v3 ? s->usize + (1u << 20) : s->usize, NULL, 0, v3 ? &capw : izimg ? &teew : content, record, rec_at,
+                              cp_push, &cps, zs, NULL, NULL, izbefore };
         vgu_decode_result res;
         char why[512];
         int dr_ok = 1;
         /* (version 5: the zlib family or nothing) */
-        int dres = ver >= 8 ? vgu_decode_exact_with(&a, VGU_X_7Z | VGU_X_GO | VGU_X_IZIP, &res, why, sizeof why)
+        int dres = ver >= 10 ? vgu_decode_exact_with(&a, VGU_X_7Z | VGU_X_GO | VGU_X_IZIP | VGU_X_WZ, &res, why, sizeof why)
+                 : ver >= 8 ? vgu_decode_exact_with(&a, VGU_X_7Z | VGU_X_GO | VGU_X_IZIP, &res, why, sizeof why)
                  : ver >= 6 ? vgu_decode_exact_7z(&a, &res, why, sizeof why)
                  : v5 ? vgu_decode_exact(&a, &res, why, sizeof why) : vgu_decode(&a, &res, why, sizeof why);
         if (v4 && s->cipher && dres == VG_OK && res.produced == s->usize) dr_ok = dr_finish(&dr) == VG_OK;
@@ -1802,6 +1835,7 @@ static int zip_decode_v(const vg_reader *c, vg_writer *content_out, vg_writer *r
         }
         S[i].tail = n - res.used;
         S[i].cp_count = cps.n - S[i].cp_first;
+        if (izimg) { dizip_wend(izimg, &tee.st); izimg2 = izbefore; izbefore = NULL; }   /* (the next stream's window; the old buffer reused) */
         uint64_t rend = res.record_end;
         if (v4 && s->cipher) {
             /* the header as it is after the unit; the states kept (all but the first, the key's) */
@@ -1852,7 +1886,7 @@ static int zip_decode_v(const vg_reader *c, vg_writer *content_out, vg_writer *r
         vg_reader back_r = { &ms, rec_at + ix.n, memspan_read };
         if (load_index2(&back_r, z.content_size, layout, &back, err, errlen) != VG_OK) goto done;
         vbuf again = { 0 };
-        put_index2(&again, &back, ver >= 9 ? 9 : ver >= 8 ? 8 : ver >= 6 ? 6 : v5 ? 5 : v4 ? 4 : back.v3 ? 3 : 2);
+        put_index2(&again, &back, ver >= 10 ? 10 : ver >= 9 ? 9 : ver >= 8 ? 8 : ver >= 6 ? 6 : v5 ? 5 : v4 ? 4 : back.v3 ? 3 : 2);
         int same = !again.oom && again.n == ix.n && memcmp(again.p, ix.p, ix.n) == 0 && back.ncp == cps.n && back.ncs == ncs &&
                    back.nd == x.nd;
         free(again.p);
@@ -1868,6 +1902,9 @@ done:
     free(cs);
     free(x.dmg);
     free_index2(&back);
+    free(izimg);
+    free(izimg2);
+    free(izbefore);
     vgz_search_free(zs);
     zfree(&z);
     return rc;
@@ -1935,6 +1972,8 @@ typedef struct zenc2 {
     uint64_t cs_stream, cs_pos;
     vgzc_state cs_state;
     unsigned char *plain, *enc;          /* CIPHER_STEP bytes each */
+    uint8_t *izimg;                      /* (ZIP 10) WinZip's window before stream iz_before (UINT64_MAX: none yet) */
+    uint64_t iz_before;
 } zenc2;
 
 static void zip2_encoder_close(void *h)
@@ -1943,6 +1982,7 @@ static void zip2_encoder_close(void *h)
     if (!e) return;
     free_index2(&e->x);
     vgu_cursor_free(e->cur);
+    free(e->izimg);
     free(e->plain);
     free(e->enc);
     free(e);
@@ -1957,6 +1997,7 @@ static void *encoder_open_v(const vg_reader *content, const vg_reader *record, i
     e->record = record;
     e->cur_stream = UINT64_MAX;
     e->cs_stream = UINT64_MAX;
+    e->iz_before = UINT64_MAX;
     if (load_index2(record, content->size, want, &e->x, err, errlen) != VG_OK) { zip2_encoder_close(e); return NULL; }
     e->cur = vgu_cursor_new();
     if (want4) { e->plain = malloc(CIPHER_STEP); e->enc = malloc(CIPHER_STEP); }
@@ -1977,6 +2018,14 @@ static void *encoder_open_v(const vg_reader *content, const vg_reader *record, i
             else
                 seterr(err, errlen, "zip: the stream at byte %llu is kept as a unit of kind %u, not the zlib family's: a ZIP 5 record holds no other",
                        (unsigned long long)s->data_at, kind);
+            zip2_encoder_close(e);
+            return NULL;
+        }
+        unsigned char bv = 0;
+        if (kind == VGU_IZIP && !e->x.v10 && rd(record, s->rec_at + 1, &bv, 1) == VG_OK && bv == 2) {
+            /* (arc-oldzip) an Info-ZIP unit of body version 2 (WinZip's configurations, the window carried): ZIP 10 only */
+            seterr(err, errlen, "zip: the stream at byte %llu is an Info-ZIP unit of body version 2 (WinZip's): only a ZIP 10 record holds one",
+                   (unsigned long long)s->data_at);
             zip2_encoder_close(e);
             return NULL;
         }
@@ -2017,6 +2066,37 @@ static void *zip6_encoder_open(const vg_reader *content, const vg_reader *record
     return encoder_open_v(content, record, 6, err, errlen);
 }
 
+/* (ZIP 10) e->izimg made the window before stream lo: on from the window it holds when that is before an earlier stream,
+ * else from the last stream before lo of 65536 bytes or more (it fills the window whatever was there) or the first */
+static int iz_window_before(zenc2 *e, uint64_t lo, char *err, size_t errlen)
+{
+    if (e->iz_before == lo) return VG_OK;
+    if (!e->izimg && !(e->izimg = malloc(DIZIP_WINDOW))) { seterr(err, errlen, "zip: out of memory"); return VG_ERR; }
+    uint64_t j;
+    if (e->iz_before != UINT64_MAX && e->iz_before < lo) j = e->iz_before;
+    else {
+        j = lo;
+        while (j > 0 && e->x.s[j - 1].usize < DIZIP_WINDOW) j--;
+        if (j > 0) j--;
+        memset(e->izimg, 0, DIZIP_WINDOW);
+    }
+    e->iz_before = UINT64_MAX;
+    unsigned char buf[16384];
+    for (; j < lo; j++) {
+        const z2s *s = &e->x.s[j];
+        dizip_wstate st = { 0 };
+        for (uint64_t p = 0; p < s->usize;) {
+            size_t k = s->usize - p < sizeof buf ? (size_t)(s->usize - p) : sizeof buf;
+            if (rd(e->content, s->content_at + p, buf, k) != VG_OK) { seterr(err, errlen, "zip: the content does not read"); return VG_ERR; }
+            dizip_wpush(e->izimg, &st, buf, k);
+            p += k;
+        }
+        dizip_wend(e->izimg, &st);
+    }
+    e->iz_before = lo;
+    return VG_OK;
+}
+
 /* the unit cursor on stream lo (an encrypted stream's unit: its range after the header, its record bytes before it) */
 static int open_unit(zenc2 *e, uint64_t lo, char *err, size_t errlen)
 {
@@ -2024,7 +2104,21 @@ static int open_unit(zenc2 *e, uint64_t lo, char *err, size_t errlen)
     if (e->cur_stream == lo) return VG_OK;
     uint64_t n = s->csize - s->hdr;
     vgu_unit u = { s->rec_at, s->rec_at + s->rec_n - s->hdr, s->content_at, s->usize, 0, n, n - s->tail,
-                   e->x.cp + s->cp_first, (size_t)s->cp_count };
+                   e->x.cp + s->cp_first, (size_t)s->cp_count, NULL };
+    if (e->x.v10) {
+        /* (ZIP 10) an Info-ZIP unit of body version 2 is carried: its window is the one the streams before it left */
+        unsigned char kb[2];
+        if (rd(e->record, s->rec_at, kb, 2) != VG_OK) { seterr(err, errlen, "zip: the record does not read"); return VG_ERR; }
+        if (kb[0] == VGU_IZIP && kb[1] == 2) {
+            /* (mode 1 only: ZIP 10 never writes mode 2, the streams made twice over) */
+            int m = vgu_iz_carried(e->record, s->rec_at, s->rec_at + s->rec_n - s->hdr - s->tail);
+            if (m != 1 && m != 0) { seterr(err, errlen, "zip: the stream at byte %llu is an Info-ZIP unit whose window is carried in mode %d, which ZIP never writes", (unsigned long long)s->data_at, m); return VG_ERR; }
+            if (m == 1) {
+                if (iz_window_before(e, lo, err, errlen) != VG_OK) return VG_ERR;
+                u.izwindow = e->izimg;
+            }
+        }
+    }
     e->cur_stream = UINT64_MAX;
     if (vgu_cursor_open(e->cur, e->content, e->record, &u, err, errlen) != VG_OK) return VG_ERR;
     e->cur_stream = lo;
@@ -2367,4 +2461,52 @@ const vg_plugin vg_plugin_zip9 = {
     zip7_recognise, zip7_list, zip9_decode, zip9_encoded_size, zip9_encoder_open, zip2_encode, zip2_encoder_close,
     0, NULL, NULL, NULL, NULL   /* no side inputs */,
     .record_kept = zip9_record_kept
+};
+
+/* VERSION 10 (arc-oldzip, 29 December): version 9 (every exact path of versions 5 to 9: stored members, the zlib family
+ * with its engine 3, 7-Zip's Deflate, Go's compress/flate, Info-ZIP's deflate, damaged members as "<path>.deflate", the
+ * game keys, zip64, descriptors, bytes before the archive, unknown keys and methods refused, the cut-short refusal) and
+ * one more exact deflate encoder, WINZIP'S (deflate.h's VGU_X_WZ), tried after Info-ZIP's first setting and before
+ * 7-Zip's for a stream the family does not make.
+ * WHAT MADE THEM. WinZip's deflate is Info-ZIP's lazy deflate (dizip.h) with its own configuration table: "normal"
+ * (general purpose bit flag 0) is good 8, lazy 16, nice 258, chain 32, and "maximum" (flags 2) is Info-ZIP level 9's
+ * row, 32, 258, 258, 4096; DEFL_UNDETERM's end, a 32 KiB hash and literal buffer, and Info-ZIP's window CARRIED from the
+ * file compressed before: its window is a static array that each file's reads overwrite only as far as they go, so a
+ * match near a stream's end compares the bytes the files before left past it. Found from the files themselves, by
+ * running the Info-ZIP model with every lazy configuration against their members (their headers: made by 2.0 on FAT,
+ * Win32 stat modes 0100666 and 040777 above the DOS attributes, folders listed), then the window from file to file:
+ * American McGee's Alice's base/pak0.pk3, pak1_large.pk3 and pak1_small.pk3 (2000: 13,061 deflated members, 491 MB),
+ * Quake III Arena's point-release pk3s (pak1 to pak3, pak5 to pak7, missionpack pak1 and pak2: normal and maximum
+ * members side by side), Sub Culture's 3dfx/grtvgr.exe (a WinZip Self-Extractor, made by 5.0 on NTFS: the same encoder)
+ * and No One Lives Forever's Game/NOLFTools001.exe (all maximum): every member made again bit for bit.
+ * THE RECORD, layout ZIP/10, is ZIP/9's with the trailer "VGZIPR10" and Info-ZIP units that may be of body version 2
+ * (deflate.h: the configuration and the carried flag; every one version 10 writes is carried). The carried window is
+ * not kept: the encoder makes it from the content of the streams before, in archive order (every stream that is not
+ * damaged), from the last stream of 65536 bytes or more before it, which fills the window whatever was there (dizip.h's
+ * dizip_wpush, the reads and slides alone, no compression). Only version 10 closes ZIP/10 records, and an Info-ZIP unit
+ * of body version 2 in an older layout is refused. record_kept: 0 for every kind it writes (2, 5, 6 and 7). */
+static int zip10_decode(const vg_reader *c, vg_writer *content, vg_writer *record, char *err, size_t errlen)
+{
+    uint64_t need;
+    if (zip_cut(c, &need)) { vg_cut_short(err, errlen, need, c->size); return VG_ERR; }
+    return zip_decode_v(c, content, record, 10, err, errlen);
+}
+static uint64_t zip10_encoded_size(const vg_reader *content, const vg_reader *record, char *err, size_t errlen)
+{
+    return encoded_size_v(content, record, 10, err, errlen);
+}
+static void *zip10_encoder_open(const vg_reader *content, const vg_reader *record, char *err, size_t errlen)
+{
+    return encoder_open_v(content, record, 10, err, errlen);
+}
+static uint64_t zip10_record_kept(const vg_reader *record) { return zip2_kept(record, 10); }
+
+const vg_plugin vg_plugin_zip10 = {
+    VG_PLUGIN_ABI, "ZIP", 10,
+    "PKZIP archive as version 9 (no fallback, cut short refused), each deflate stream made again exactly by the zlib "
+    "family (Microsoft's deflate among its engines), 7-Zip's Deflate, Go's compress/flate, Info-ZIP's deflate or WinZip's "
+    "(Info-ZIP's code with WinZip's configurations, the window carried from member to member), or the archive refused",
+    zip7_recognise, zip7_list, zip10_decode, zip10_encoded_size, zip10_encoder_open, zip2_encode, zip2_encoder_close,
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = zip10_record_kept
 };

@@ -1,7 +1,12 @@
 /* test_arxpak.c - the ARXPAK plugin (src/plugins/arxpak.c): Arx Fatalis .pak archives. Synthetic paks: stored and
  * imploded files (binary and ASCII, 1, 2 and 4 KiB dictionaries; made here by dcl.c's implode), an imploded file whose
  * last bytes PKWARE's DCL left otherwise (kept as its tail), one with junk after its end marker (kept whole), an empty
- * file, two files sharing their bytes; damaged paks and records; then real paks given on the command line. */
+ * file, two files sharing their bytes; damaged paks and records; then real paks given on the command line.
+ * VERSION 2 (arc-implode, 12-29): the same pak without the junk stream decodes with every exact path of version 1 (stored,
+ * imploded in both modes and the three dictionary sizes, a tail, a shared piece, an empty imploded file) into a record of
+ * layout and parameters only (VGARXPK2, record_kept 0); the junk stream (one implode does not make) refuses the pak,
+ * where version 1 keeps it; version 1's record with it, under version 2's magic, is refused by version 2's encoder and
+ * record_kept. Real paks run by both versions. */
 #include "dcl.h"
 
 #include "ppc.h"
@@ -147,6 +152,72 @@ static void case_pak(void)
     free(a.p);
 }
 
+static uint64_t kept(const vg_plugin *Q, const ptest_buf *r)
+{
+    ptest_mem m;
+    vg_reader rr = ptest_reader(&m, r->p, r->n);
+    return Q->record_kept(&rr);
+}
+
+static void case_v2(void)
+{
+    const vg_plugin *P1 = P, *P2 = vg_plugin_find("ARXPAK", 2);
+    CHECK(P2 != NULL && P2->record_kept != NULL);
+    if (!P2) return;
+    afile f[] = {
+        { "", "readme.txt", TEXT, 3000, M_STORED, 0, 0 },
+        { "GRAPH\\levels\\", "level0.dlf", TEXT, TEXT_N, M_IMP, 1, 4096 },
+        { "GRAPH\\levels\\", "copy.dlf", TEXT, TEXT_N, M_SHARE, 1, 4096 },
+        { "GRAPH\\obj3d\\", "mixed.bin", MIXED, MIXED_N, M_IMP, 0, 1024 },
+        { "GRAPH\\obj3d\\", "mixed2.bin", MIXED, 50000, M_IMP, 0, 2048 },
+        { "GRAPH\\obj3d\\", "tail.bin", TEXT + 77, 9000, M_IMP_TAIL, 0, 4096 },
+        { "SFX\\", "empty.wav", TEXT, 0, M_STORED, 0, 0 },
+        { "SFX\\", "nothing.bin", TEXT, 0, M_IMP, 0, 4096 },
+        { "SFX\\", "noise.wav", RAND, RAND_N, M_STORED, 0, 0 },
+        { "SFX\\", "junk.bin", RAND, RAND_N, M_IMP_JUNK, 0, 4096 },
+    };
+    P = P2;
+    ptest_buf a = make_pak(f, 9);
+    listing l;
+    char err[256];
+    CHECK(do_list(a.p, a.n, &l, err) == VG_OK && l.order_ok && l.parents_ok);
+    ptest_buf c, rec;
+    char stats[256] = "";
+    if (round_trip("pak v2", a.p, a.n, &c, &rec, 80, stats)) {
+        if (!strstr(stats, "2 stored, 5 imploded made again (3 tail bytes kept), 0 kept")) { CHECK(0); fprintf(stderr, "  %s\n", stats); }
+        for (int i = 0; i < 9; ++i) {
+            char p[256];
+            snprintf(p, sizeof p, "%s%s", f[i].dir, f[i].name);
+            for (char *q = p; *q; ++q) if (*q == '\\') *q = '/';
+            check_member(&l, &c, p, f[i].d, f[i].n);
+        }
+        CHECK(rec.n >= 64 && memcmp(rec.p + rec.n - 64, "VGARXPK2", 8) == 0 && kept(P2, &rec) == 0);
+        free(c.p); free(rec.p);
+    } else CHECK(0);
+    free_listing(&l);
+    free(a.p);
+    /* the junk stream: version 2 refuses, version 1 keeps it */
+    a = make_pak(f, 10);
+    {
+        ptest_buf c2, r2;
+        CHECK(do_decode(a.p, a.n, &c2, &r2, err) == VG_ERR && strstr(err, "plugin gap"));
+        free(c2.p); free(r2.p);
+    }
+    P = P1;
+    if (round_trip("pak v1 keeps", a.p, a.n, &c, &rec, 10, stats)) {
+        CHECK(kept(P1, &rec) >= RAND_N);
+        memcpy(rec.p + rec.n - 64, "VGARXPK2", 8);
+        CHECK(kept(P2, &rec) == UINT64_MAX);
+        ptest_mem cm, rm;
+        vg_reader cr = ptest_reader(&cm, c.p, c.n), rr = ptest_reader(&rm, rec.p, rec.n);
+        void *e = P2->encoder_open(&cr, &rr, err, sizeof err);
+        CHECK(e == NULL && strstr(err, "kept segment"));
+        if (e) P2->encoder_close(e);
+        free(c.p); free(rec.p);
+    } else CHECK(0);
+    free(a.p);
+}
+
 int main(int argc, char **argv)
 {
     P = vg_plugin_find("ARXPAK", 1);
@@ -156,7 +227,11 @@ int main(int argc, char **argv)
     make_sources();
     fprintf(stderr, "Arx Fatalis paks\n");
     case_pak();
+    fprintf(stderr, "version 2\n");
+    case_v2();
     for (int i = 1; i < argc; ++i) real_file(argv[i], NULL);
+    P = vg_plugin_find("ARXPAK", 2);
+    for (int i = 1; i < argc && P; ++i) real_file(argv[i], NULL);
     free(TEXT); free(MIXED); free(RAND);
     return PTEST_DONE();
 }
