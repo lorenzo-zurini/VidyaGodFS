@@ -918,21 +918,24 @@ static void case_v6(const vg_plugin *P5, const vg_plugin *P6)
         /* folder 0: long repeats (fast bytes 64 and 65 parse them apart), then the input where the two finders differ, so
          * that only that setting makes it */
         const size_t f0 = 60000;
-        unsigned char *l = malloc(f0);
-        memcpy(l, t + 150000, f0 - mn);
+        unsigned char *l = malloc(f0), *w = k30_input(0, f0, 9);   /* (text: the SDK 4.x's pricing parses it apart too) */
+        memcpy(l, w, f0 - mn);
+        free(w);
         for (size_t i = 20000; i + 300 < f0 - mn; i += 997) memcpy(l + i, l + i - 15000 + (i % 7), 300);
         memcpy(l + f0 - mn, m, mn);
         fold F[4];
         memset(F, 0, sizeof F);
         F[0].coder = 1; F[0].nprops = 5; lzma1mt(&F[0].pack, F[0].props, l, f0, 1u << 16, 64, 0, 2); F[0].unpack = f0; F[0].nsub = 1;
         {
-            ptest_buf q = { 0 }, q2 = { 0 };
+            ptest_buf q = { 0 }, q2 = { 0 }, q3 = { 0 };
             unsigned char qp[5];
             lzma1mt(&q, qp, l, f0, 1u << 16, 64, 0, 1);
             lzma1mt(&q2, qp, l, f0, 1u << 16, 65, 0, 2);
+            lzma1mt(&q3, qp, l, f0, 1u << 16, 64, 1, 2);
             CHECK(q.n != F[0].pack.n || memcmp(q.p, F[0].pack.p, q.n));
             CHECK(q2.n != F[0].pack.n || memcmp(q2.p, F[0].pack.p, q2.n));
-            free(q.p); free(q2.p);
+            CHECK(q3.n != F[0].pack.n || memcmp(q3.p, F[0].pack.p, q3.n));
+            free(q.p); free(q2.p); free(q3.p);
         }
         F[1].coder = 1; F[1].nprops = 5; lzma1(&F[1].pack, F[1].props, t + 100000, 60000, 32); F[1].unpack = 60000; F[1].nsub = 1;
         F[2].coder = 0; b_put(&F[2].pack, t + 3, 500); F[2].unpack = 500; F[2].nsub = 1;
