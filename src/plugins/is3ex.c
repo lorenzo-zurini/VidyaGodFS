@@ -17,6 +17,17 @@
  *
  * Recognised: the signature, 1 to 4096 files, every entry inside the file, the first stream right after the entries,
  * each beginning where the one before ends, the last ending at the file's end.
+ *
+ * VERSION 2 (arc-implode, 12-29: the no-fallback ruling of 12-28) reads the same packages and keeps every exact path of
+ * version 1: the header and entries RAW, every stream PKWARE's implode makes again CODED (kind 3, the same arg, the same
+ * tail of at most PKI_TAIL_MAX bytes after implode's output: layout). It keeps nothing SR_KEEP: a stream that explodes to
+ * the size its entry states but that implode does not make again refuses the package (a plugin gap, named in the
+ * refusal). A stream that does not explode, or explodes to another size than its entry states, is DAMAGED AS SHIPPED:
+ * kept exactly as shipped, a member of its own named "<its name>.dcl" whose bytes are the stream's (SR_STORED). Every
+ * real package in the library (73 records, 19 distinct packages) is made by version 1's coded path alone, every stream
+ * exploding to its stated size, so version 2 decodes them alike. RECORD: layout IS3EX/2, segrec.h's with the magic
+ * "VGIS3X2\0" (no head); its encoder refuses a record with a kept segment. record_kept: 0, UINT64_MAX when the record does
+ * not read as version 2's. Seeking: each stream is a segment; a read inside one runs its implode from its start.
  */
 #include "vgplugin.h"
 #include "segrec.h"
@@ -32,7 +43,7 @@
 static uint32_t le16(const unsigned char *p) { return (uint32_t)p[0] | (uint32_t)p[1] << 8; }
 static uint32_t le32(const unsigned char *p) { return le16(p) | le16(p + 2) << 16; }
 
-typedef struct zf { uint64_t at, n; char name[260]; size_t nn; } zf;
+typedef struct zf { uint64_t at, n, size; char name[260]; size_t nn; } zf;
 typedef struct dd { uint32_t n; zf *f; uint64_t data; } dd;
 
 static void dd_free(dd *d) { free(d->f); memset(d, 0, sizeof *d); }
@@ -51,7 +62,7 @@ static int read_dd(const vg_reader *c, dd *d)
         unsigned char e[22], nm[2 + 256];
         if (sr_rd(c, p, e, 22) != VG_OK) goto bad;
         zf *f = &d->f[i];
-        f->at = le32(e); f->n = le32(e + 4);
+        f->at = le32(e); f->n = le32(e + 4); f->size = le32(e + 8);
         uint32_t l1 = le16(e + 20);
         if (l1 == 0 || l1 > 255 || sr_rd(c, p + 22, nm, l1 + 2) != VG_OK) goto bad;
         memcpy(f->name, nm, l1); f->nn = l1;
@@ -229,3 +240,105 @@ const vg_plugin vg_plugin_is3ex = {
 /* ---- record_kept (vgplugin.h): the coded kind is PKWARE's implode, its record the bytes after the end marker (layout):
  * exact; SR_KEEP keeps its bytes ---- */
 static uint64_t is3ex_record_kept(const vg_reader *record) { return sr_record_kept(&SP, record, 1u, NULL); }
+
+/* ==== version 2 (arc-implode, 12-29): no fallback; damaged streams kept as shipped ("<name>.dcl") ==================== */
+
+static const sr_plugin SP2 = { WHO, { 'V', 'G', 'I', 'S', '3', 'X', '2', 0 }, 1, gen, g_new, g_free, g_check };
+
+/* damaged as shipped: the stream does not explode, or explodes to another size than its entry states */
+static int damaged(const zf *f, size_t dn, int exploded) { return !exploded || (uint64_t)dn != f->size; }
+
+static int l2_file(void *u, uint32_t i, const unsigned char *src, size_t n, const unsigned char *dec, size_t dn, int exploded)
+{
+    (void)src; (void)dec;
+    lst *L = u;
+    const zf *f = &L->d->f[i];
+    char nm[sizeof f->name + 4];
+    size_t nn = f->nn;
+    uint64_t size = dn;
+    memcpy(nm, f->name, nn);
+    if (damaged(f, dn, exploded)) { memcpy(nm + nn, ".dcl", 4); nn += 4; size = n; }
+    if (sr_list_add(L->l, (const unsigned char *)nm, nn, L->cat, size, L->err, L->errlen) != VG_OK) return 1;
+    L->cat += size;
+    return 0;
+}
+
+static int is3ex2_list(const vg_reader *c, vg_member_fn fn, void *user, char *err, size_t errlen)
+{
+    dd d;
+    if (read_dd(c, &d) != VG_OK) { sr_seterr(err, errlen, WHO ": not an InstallShield 3 compressed package"); return VG_ERR; }
+    lst L = { sr_list_new(), &d, 0, err, errlen };
+    int rc = VG_ERR;
+    if (!L.l) { sr_seterr(err, errlen, WHO ": out of memory"); goto done; }
+    walk_cb k = { l2_file, &L };
+    if (walk(c, &d, &k, err, errlen) == VG_OK) rc = sr_list_emit(L.l, fn, user, err, errlen);
+done:
+    sr_list_free(L.l);
+    dd_free(&d);
+    return rc;
+}
+
+typedef struct dst2 { sr_build *b; const vg_reader *c; pki *w; char *err; size_t errlen; const dd *d; } dst2;
+static int d2_file(void *u, uint32_t i, const unsigned char *src, size_t n, const unsigned char *dec, size_t dn, int exploded)
+{
+    dst2 *D = u;
+    const zf *f = &D->d->f[i];
+    if (damaged(f, dn, exploded)) return sr_stored(D->b, D->c, sr_build_at(D->b), n, D->err, D->errlen) != VG_OK;
+    size_t keep;
+    if (pki_match(D->w, src, n, dec, dn, &keep) == 0) {
+        const uint32_t arg = (uint32_t)src[0] | (uint32_t)src[1] << 8;
+        int r = sr_check(D->b, sr_build_count(D->b), K_IMP, arg, src, n, dec, dn, src + keep, n - keep, D->err, D->errlen);
+        if (r < 0) return 1;
+        if (r) return sr_put(D->b, K_IMP, arg, n, dec, dn, src + keep, n - keep, D->err, D->errlen) != VG_OK;
+    }
+    sr_seterr(D->err, D->errlen, WHO ": the stream of %.*s (%llu bytes) is not one PKWARE's implode makes again (a plugin gap; "
+              "version 2 keeps no stream)", (int)f->nn, f->name, (unsigned long long)n);
+    return 1;
+}
+
+static int is3ex2_decode(const vg_reader *c, vg_writer *content, vg_writer *record, char *err, size_t errlen)
+{
+    dd d;
+    if (err && errlen) err[0] = 0;
+    if (read_dd(c, &d) != VG_OK) { sr_seterr(err, errlen, WHO ": not an InstallShield 3 compressed package"); return VG_ERR; }
+    dst2 D = { sr_build_new(&SP2, content, record, NULL, 0, err, errlen), c, pki_new(), err, errlen, &d };
+    int rc = VG_ERR;
+    if (!D.b || !D.w) { if (D.b) sr_seterr(err, errlen, WHO ": out of memory"); goto done; }
+    if (sr_raw(D.b, c, 0, d.data, err, errlen) != VG_OK) goto done;
+    walk_cb k = { d2_file, &D };
+    if (walk(c, &d, &k, err, errlen) != VG_OK) goto done;
+    rc = sr_finish(D.b, c->size, err, errlen);
+done:
+    sr_build_free(D.b);
+    pki_free(D.w);
+    dd_free(&d);
+    return rc;
+}
+
+static uint64_t is3ex2_encoded_size(const vg_reader *content, const vg_reader *record, char *err, size_t errlen) { return sr_encoded_size(&SP2, content, record, err, errlen); }
+static void *is3ex2_encoder_open(const vg_reader *content, const vg_reader *record, char *err, size_t errlen)
+{
+    sr_enc *e = sr_enc_open(&SP2, content, record, err, errlen);
+    if (e && sr_enc_kept(e)) { sr_enc_close(e); sr_seterr(err, errlen, WHO ": an IS3EX/2 record keeps no bytes (it holds a kept segment)"); return NULL; }
+    return e;
+}
+
+/* record_kept: RAW, STORED and kind 3 (implode's mode, dictionary size and tail) are layout and parameters; a record with
+ * a kept segment does not read as version 2's (UINT64_MAX) */
+static uint64_t is3ex2_record_kept(const vg_reader *record)
+{
+    sr_seg *s = NULL;
+    uint64_t ns = 0;
+    if (sr_record_segs(&SP2, record, &s, &ns) != VG_OK) return UINT64_MAX;
+    for (uint64_t i = 0; i < ns; ++i) if (s[i].kind == SR_KEEP) { free(s); return UINT64_MAX; }
+    free(s);
+    return sr_record_kept(&SP2, record, 1u, NULL);
+}
+
+const vg_plugin vg_plugin_is3ex2 = {
+    VG_PLUGIN_ABI, "IS3EX", 2,
+    "InstallShield 3 compressed package (Stirling's _INST32I.EX_): the files exploded, made again by PKWARE's implode; damaged streams kept as shipped; no fallback",
+    is3ex_recognise, is3ex2_list, is3ex2_decode, is3ex2_encoded_size, is3ex2_encoder_open, is3ex_encode, is3ex_encoder_close,
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = is3ex2_record_kept
+};
