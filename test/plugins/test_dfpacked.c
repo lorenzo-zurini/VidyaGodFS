@@ -5,7 +5,12 @@
  * in the record and made again; packs whose chunks do not end at the directory, whose file lies in another folder or
  * whose chunk sizes are not the file's are refused; damaged records are refused; damaged packs never crash it.
  *
- * Extra arguments are real PACKED.DAT files (read only): each must list, decode and be made again.
+ * VERSION 2 (arc-implode, 12-29): the same packs with every chunk made decode with version 1's record layout under the
+ * magic VGDFPAK2 (record_kept 0) and are made again; the pack with a chunk implode does not make is refused, naming the
+ * chunk and its file; version 1's record with that kept chunk, under version 2's magic, is refused by version 2's encoder
+ * and its record_kept; damaged version 2 records are refused.
+ *
+ * Extra arguments are real PACKED.DAT files (read only): each must list, decode and be made again, by both versions.
  */
 #include "psimple.h"
 #include "dcl.h"
@@ -157,6 +162,75 @@ static void case_refused(void)
     CHECK(ps_recognise(P, z, 100) == 0);
 }
 
+static uint64_t kept(const vg_plugin *Q, const ptest_buf *r)
+{
+    ptest_mem m;
+    vg_reader rr = ptest_reader(&m, r->p, r->n);
+    return Q->record_kept(&rr);
+}
+
+static void case_v2(void)
+{
+    const vg_plugin *P2 = vg_plugin_find("DFPACKED", 2);
+    CHECK(P2 != NULL && P2->record_kept != NULL);
+    if (!P2) return;
+    pf fs[] = { { "ARCH3D.BSA", 0x40000 * 2 + 777 }, { "DAGGER.SND", 0x40000 }, { "TINY.DAT", 5 } };
+    for (int odd = 0; odd < 2; ++odd) {
+        size_t n;
+        unsigned char **bodies;
+        unsigned char *a = pack(fs, 3, &n, &bodies, 0, odd);
+        char err[256] = "";
+        ptest_buf c, r;
+        size_t tail = n - (size_t)(a[0] | a[1] << 8 | a[2] << 16 | (size_t)a[3] << 24);
+        if (!odd) {
+            listing L;
+            CHECK(ps_list(P2, a, n, &L, err) == VG_OK && L.n == 4);
+            if (ps_round_trip(P2, "version 2", a, n, &c, &r, 60)) {
+                for (unsigned i = 0; i < 3; ++i) {
+                    char path[64];
+                    snprintf(path, sizeof path, "ARENA2/%s", fs[i].name);
+                    const lmember *m = ps_find(&L, path);
+                    CHECK(m && m->size == fs[i].size && memcmp(c.p + m->at, bodies[i], fs[i].size) == 0);
+                }
+                CHECK(r.n == 20 + 5 * (36 + 3) + tail && memcmp(r.p, "VGDFPAK2", 8) == 0);   /* version 1's exact path, inherited */
+                CHECK(kept(P2, &r) == 0);
+                ps_hostile_record(P2, &c, &r, n, 200, 60);
+                ptest_buf r1 = r;
+                r1.p = malloc(r.n); memcpy(r1.p, r.p, r.n);
+                r1.p[20 + 36] = 1;                                        /* a flag that says "kept" */
+                CHECK(kept(P2, &r1) == UINT64_MAX);
+                r1.n = 30;
+                CHECK(kept(P2, &r1) == UINT64_MAX);
+                free(r1.p);
+                free(c.p); free(r.p);
+            }
+            ps_free_listing(&L);
+        } else {
+            ptest_mem m;
+            vg_reader rd = ptest_reader(&m, a, n);
+            ptest_buf cw = { 0 }, rw = { 0 };
+            vg_writer W = ptest_writer(&cw), R = ptest_writer(&rw);
+            err[0] = 0;
+            CHECK(P2->decode(&rd, &W, &R, err, sizeof err) == VG_ERR && strstr(err, "chunk 0 of ARCH3D.BSA") && strstr(err, "plugin gap"));
+            free(cw.p); free(rw.p);
+            if (ps_round_trip(P, "version 1 keeps", a, n, &c, &r, 10)) {
+                memcpy(r.p, "VGDFPAK2", 8);
+                CHECK(kept(P2, &r) == UINT64_MAX);
+                ptest_mem cm, rm;
+                vg_reader cr = ptest_reader(&cm, c.p, c.n), rr = ptest_reader(&rm, r.p, r.n);
+                void *e = P2->encoder_open(&cr, &rr, err, sizeof err);
+                CHECK(e == NULL && strstr(err, "keeps no bytes"));
+                if (e) P2->encoder_close(e);
+                CHECK(P2->encoded_size(&cr, &rr, err, sizeof err) == UINT64_MAX);
+                free(c.p); free(r.p);
+            }
+        }
+        for (unsigned i = 0; i < 3; ++i) free(bodies[i]);
+        free(bodies);
+        free(a);
+    }
+}
+
 static void real(const char *path)
 {
     size_t n;
@@ -169,6 +243,17 @@ static void real(const char *path)
     ptest_buf c, r;
     int ok = ps_round_trip(P, path, a, n, &c, &r, 40);
     fprintf(stderr, "  %s: %zu bytes, %zu members, content %zu bytes, record %zu bytes, made again: %s\n", path, n, L.n, c.n, r.n, ok ? "yes" : "NO");
+    const vg_plugin *P2 = vg_plugin_find("DFPACKED", 2);
+    if (P2) {
+        ptest_buf c2, r2;
+        int ok2 = ps_round_trip(P2, path, a, n, &c2, &r2, 40);
+        CHECK(ok2);
+        if (ok2) {
+            CHECK(c2.n == c.n && memcmp(c2.p, c.p, c.n) == 0);
+            fprintf(stderr, "  version 2: record %zu bytes, record_kept %llu\n", r2.n, (unsigned long long)kept(P2, &r2));
+            free(c2.p); free(r2.p);
+        }
+    }
     for (size_t i = 0; i < L.n; ++i) fprintf(stderr, "    %s %llu\n", L.m[i].path, (unsigned long long)L.m[i].size);
     ps_free_listing(&L);
     free(c.p);
@@ -187,6 +272,8 @@ int main(int argc, char **argv)
     case_made();
     fprintf(stderr, "refused\n");
     case_refused();
+    fprintf(stderr, "version 2\n");
+    case_v2();
     for (int i = 1; i < argc; ++i) real(argv[i]);
     return PTEST_DONE();
 }

@@ -100,6 +100,7 @@ static void case_v2(void)
                 { "ascii6.txt", implode(t3, 9000, 1, 6), t3, 9000, 1 } };
     b_put(&fs[4].z, "\x5a\xa5\x11", 3);
     b_put(&fs[5].z, "\x07\x09", 2); b_put(&fs[5].z, t2, 48);
+    b_put(&fs[6].z, "\x01\x02", 2);                        /* an ASCII stream's tail too */
     ptest_buf a = build(fs, 7);
     listing l;
     char err[256] = "";

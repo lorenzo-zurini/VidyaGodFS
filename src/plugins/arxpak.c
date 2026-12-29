@@ -16,6 +16,15 @@
  * SR_KEEP. An imploded file that does not explode to its decoded size refuses the archive.
  *
  * Bounds: a FAT of at most 256 MiB, an imploded file of at most SR_MAX_SEG bytes stored and decoded.
+ *
+ * VERSION 2 (arc-implode, 12-29: the no-fallback ruling of 12-28) reads the same archives and keeps every exact path of
+ * version 1: gaps and the FAT RAW, stored files STORED, every imploded file PKWARE's implode makes again of kind IMP (its
+ * record the tail after implode's output, at most PKI_TAIL_MAX bytes: layout), shared pieces once. It keeps nothing
+ * SR_KEEP: an imploded file implode does not make again refuses the archive (a plugin gap, named in the refusal). An
+ * imploded file that does not explode to its decoded size refuses the archive, as in version 1 (none in the library).
+ * Every real archive (44 records: Arx Fatalis's data, sound, speech and localisation paks; 37,468 imploded files) is made
+ * by version 1's exact paths alone. RECORD: layout ARXPAK/2, segrec.h's with the magic "VGARXPK2"; its encoder refuses a
+ * record with a kept segment. record_kept: 0, UINT64_MAX when the record does not read as version 2's.
  */
 #include "pkimp.h"
 #include "segrec.h"
@@ -250,7 +259,9 @@ done:
     return rc;
 }
 
-static int arx_decode(const vg_reader *c, vg_writer *content, vg_writer *record, char *err, size_t errlen)
+static const sr_plugin SP2 = { "arxpak", { 'V', 'G', 'A', 'R', 'X', 'P', 'K', '2' }, 1, gen, g_new, g_free, g_check };
+
+static int arx_decode_v(const vg_reader *c, vg_writer *content, vg_writer *record, char *err, size_t errlen, int v2)
 {
     apak a;
     if (aopen(&a, c, err, errlen) != VG_OK) return VG_ERR;
@@ -258,7 +269,7 @@ static int arx_decode(const vg_reader *c, vg_writer *content, vg_writer *record,
     uint64_t nimp = 0, nkeep = 0, nstored = 0, tails = 0;
     unsigned char *src = NULL, *dec = NULL;
     pki *w = pki_new();
-    sr_build *b = sr_build_new(&SP, content, record, NULL, 0, err, errlen);
+    sr_build *b = sr_build_new(v2 ? &SP2 : &SP, content, record, NULL, 0, err, errlen);
     if (!b || !w) { if (!w) sr_seterr(err, errlen, "arxpak: out of memory"); goto done; }
     size_t srccap = 0, deccap = 0;
     uint64_t pos = 0;
@@ -293,6 +304,10 @@ static int arx_decode(const vg_reader *c, vg_writer *content, vg_writer *record,
             if (sr_put(b, K_IMP, (uint32_t)src[0] | (uint32_t)src[1] << 8, q->cs, dec, q->us, src + keep, q->cs - keep, err, errlen) != VG_OK) goto done;
             ++nimp;
             tails += q->cs - keep;
+        } else if (v2) {
+            sr_seterr(err, errlen, "arxpak: the imploded file at %llu (%llu bytes) is not one PKWARE's implode makes again (a plugin gap; "
+                      "version 2 keeps no stream)", (unsigned long long)q->off, (unsigned long long)q->cs);
+            goto done;
         } else {
             if (sr_keep(b, src, q->cs, dec, q->us, err, errlen) != VG_OK) goto done;
             ++nkeep;
@@ -311,6 +326,8 @@ done:
     afree(&a);
     return rc;
 }
+
+static int arx_decode(const vg_reader *c, vg_writer *content, vg_writer *record, char *err, size_t errlen) { return arx_decode_v(c, content, record, err, errlen, 0); }
 
 static uint64_t arx_encoded_size(const vg_reader *content, const vg_reader *record, char *err, size_t errlen) { return sr_encoded_size(&SP, content, record, err, errlen); }
 static void *arx_encoder_open(const vg_reader *content, const vg_reader *record, char *err, size_t errlen) { return sr_enc_open(&SP, content, record, err, errlen); }
@@ -331,3 +348,33 @@ const vg_plugin vg_plugin_arxpak = {
 /* ---- record_kept (vgplugin.h): K_IMP is PKWARE's implode, its record the bytes after the end marker (layout): exact;
  * SR_KEEP keeps its bytes; the scrambled FAT is RAW (layout) ---- */
 static uint64_t arxpak_record_kept(const vg_reader *record) { return sr_record_kept(&SP, record, 1u, NULL); }
+
+/* ==== version 2 (arc-implode, 12-29): no fallback ======================================================================= */
+
+static int arx2_decode(const vg_reader *c, vg_writer *content, vg_writer *record, char *err, size_t errlen) { return arx_decode_v(c, content, record, err, errlen, 1); }
+static uint64_t arx2_encoded_size(const vg_reader *content, const vg_reader *record, char *err, size_t errlen) { return sr_encoded_size(&SP2, content, record, err, errlen); }
+static void *arx2_encoder_open(const vg_reader *content, const vg_reader *record, char *err, size_t errlen)
+{
+    sr_enc *e = sr_enc_open(&SP2, content, record, err, errlen);
+    if (e && sr_enc_kept(e)) { sr_enc_close(e); sr_seterr(err, errlen, "arxpak: an ARXPAK/2 record keeps no bytes (it holds a kept segment)"); return NULL; }
+    return e;
+}
+/* record_kept: RAW (gaps, the FAT), STORED and IMP (implode's mode, dictionary size and tail) are layout and parameters;
+ * a record with a kept segment does not read as version 2's (UINT64_MAX) */
+static uint64_t arx2_record_kept(const vg_reader *record)
+{
+    sr_seg *s = NULL;
+    uint64_t ns = 0;
+    if (sr_record_segs(&SP2, record, &s, &ns) != VG_OK) return UINT64_MAX;
+    for (uint64_t i = 0; i < ns; ++i) if (s[i].kind == SR_KEEP) { free(s); return UINT64_MAX; }
+    free(s);
+    return sr_record_kept(&SP2, record, 1u, NULL);
+}
+
+const vg_plugin vg_plugin_arxpak2 = {
+    VG_PLUGIN_ABI, "ARXPAK", 2,
+    "Arx Fatalis .pak (scrambled FAT): PKWARE-imploded files made again by PKWARE's implode (dcl.c); no fallback",
+    arx_recognise, arx_list, arx2_decode, arx2_encoded_size, arx2_encoder_open, arx_encode, arx_encoder_close,
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = arx2_record_kept
+};
