@@ -20607,3 +20607,78 @@ TEST(arc_implode_is3z2_is3ex2_dcldir2_through_the_host) {
         CHECK(AcAt(X.Ms, "netscape.exe", X.C, Bv) && AcAt(X.Ms, "raw.bin.dcl", X.C, Junk));
     }
 }
+
+// arc-implode: ARXPAK 2 and DFPACKED 2 through the host (their own tests: test_arxpak.c, test_dfpacked.c, case_v2). An
+// Arx Fatalis pak of a stored file and an imploded one (its FAT scrambled with the game's key) and a Daggerfall installer
+// pack of one file in two 256 KiB chunks imploded in both literal modes: each decodes with a record of layout and
+// implode's parameters only (record_kept 0, magics VGARXPK2 and VGDFPAK2) and CodedSource makes it again bit for bit.
+TEST(arc_implode_arxpak2_dfpacked2_through_the_host) {
+    auto ReadVec = [](void *Cx, uint64_t At, void *Buf, size_t N) { std::memcpy(Buf, static_cast<std::vector<uint8_t> *>(Cx)->data() + At, N); return VG_OK; };
+    auto U32 = [](std::vector<uint8_t> &B, uint32_t V) { for (int I = 0; I < 4; ++I) B.push_back(uint8_t(V >> (8 * I))); };
+    auto Imp = [](const uint8_t *D, size_t N, unsigned Mode, unsigned Bits) {
+        dcl *W = dcl_new();
+        size_t Len = 0;
+        dcl_implode(W, D, N, Mode, Bits, nullptr, 0, &Len);
+        std::vector<uint8_t> Z(Len);
+        dcl_implode(W, D, N, Mode, Bits, Z.data(), Len, &Len);
+        dcl_free(W);
+        return Z;
+    };
+    auto Kept = [&](const char *Name, std::vector<uint8_t> &R) {
+        const vg_plugin *P = plugins::Find(Name, 2);
+        if (!P || !P->record_kept) return UINT64_MAX - 1;
+        vg_reader Rr{ &R, R.size(), ReadVec };
+        return P->record_kept(&Rr);
+    };
+    {   // ---- ARXPAK: the FAT's offset, the files, the FAT's size and the FAT XORed with the game's key
+        static const char Key[] = "AVQF3FCKE50GRIAYXJP2AMEYO5QGA0JGIIH2NHBTVOA1VOGGU5H3GSSIARKPRQPQKKYEOIAQG1XRX0J4F5OEAEFI4DD3LL45VJTVOA1VOGGUKE50GRIAYX";
+        const std::vector<uint8_t> S = AcText(3000, 5), T = AcText(50000, 6);
+        const std::vector<uint8_t> Z = Imp(T.data(), T.size(), 0, 5);
+        std::vector<uint8_t> F, Fat;
+        U32(F, 0);
+        const uint32_t OffS = uint32_t(F.size());
+        F.insert(F.end(), S.begin(), S.end());
+        const uint32_t OffT = uint32_t(F.size());
+        F.insert(F.end(), Z.begin(), Z.end());
+        for (char C : std::string("GRAPH\\levels\\")) Fat.push_back(uint8_t(C));
+        Fat.push_back(0);
+        U32(Fat, 2);
+        for (char C : std::string("readme.txt")) Fat.push_back(uint8_t(C));
+        Fat.push_back(0);
+        U32(Fat, OffS); U32(Fat, 0); U32(Fat, 0); U32(Fat, uint32_t(S.size()));
+        for (char C : std::string("level0.dlf")) Fat.push_back(uint8_t(C));
+        Fat.push_back(0);
+        U32(Fat, OffT); U32(Fat, 1); U32(Fat, uint32_t(T.size())); U32(Fat, uint32_t(Z.size()));
+        const uint32_t Fo = uint32_t(F.size());
+        for (int I = 0; I < 4; ++I) F[size_t(I)] = uint8_t(Fo >> (8 * I));
+        U32(F, uint32_t(Fat.size()));
+        for (size_t I = 0; I < Fat.size(); ++I) F.push_back(uint8_t(Fat[I] ^ uint8_t(Key[I % (sizeof Key - 1)])));
+        NxCoded X = NxRound("ARXPAK", 2, F);
+        CHECK(X.Ok && X.R.size() >= 64 && std::memcmp(X.R.data() + X.R.size() - 64, "VGARXPK2", 8) == 0 && Kept("ARXPAK", X.R) == 0);
+        CHECK(AcAt(X.Ms, "GRAPH/levels/readme.txt", X.C, S) && AcAt(X.Ms, "GRAPH/levels/level0.dlf", X.C, T));
+    }
+    {   // ---- DFPACKED: D and F, the chunks (a 36-byte header each, then the stream), the directory, the folder name
+        const std::vector<uint8_t> D = AcText(0x40000 + 5000, 7);
+        std::vector<uint8_t> F;
+        U32(F, 0); U32(F, 0);
+        for (int K = 0; K < 2; ++K) {
+            const size_t At = size_t(K) * 0x40000, N = K ? 5000 : 0x40000;
+            const std::vector<uint8_t> Z = Imp(D.data() + At, N, unsigned(K), 6 - unsigned(K));
+            U32(F, 0x491038); U32(F, 0x4D2038); U32(F, uint32_t(N)); U32(F, uint32_t(Z.size())); U32(F, uint32_t(Z.size()));
+            U32(F, uint32_t(N)); U32(F, 0x80000); U32(F, 0); U32(F, 0x549754);
+            F.insert(F.end(), Z.begin(), Z.end());
+        }
+        const uint32_t Dp = uint32_t(F.size());
+        U32(F, uint32_t(D.size())); U32(F, 0);
+        char Nm[13] = "DAGGER.SND";
+        F.insert(F.end(), Nm, Nm + 13);
+        U32(F, 8);
+        const uint32_t Fp = uint32_t(F.size());
+        for (char C : std::string("ARENA2")) F.push_back(uint8_t(C));
+        F.insert(F.end(), 54, 0);
+        for (int I = 0; I < 4; ++I) { F[size_t(I)] = uint8_t(Dp >> (8 * I)); F[size_t(4 + I)] = uint8_t(Fp >> (8 * I)); }
+        NxCoded X = NxRound("DFPACKED", 2, F);
+        CHECK(X.Ok && X.R.size() >= 20 && std::memcmp(X.R.data(), "VGDFPAK2", 8) == 0 && Kept("DFPACKED", X.R) == 0);
+        CHECK(AcAt(X.Ms, "ARENA2/DAGGER.SND", X.C, D));
+    }
+}
