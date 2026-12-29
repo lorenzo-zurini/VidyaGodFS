@@ -382,7 +382,7 @@ struct lze {
     int big_hash;
     const uint32_t *mix;             /* the hash functions' mixing table: CRC_TABLE, or ZERO_MIX (SDK920Z) */
     uint32_t h3_mask;                /* the 3-byte hash's mask: 16 bits (SDK4MAX: 18) */
-    int max_mode;                    /* SDK4MAX: the LZMA SDK 4.x's max mode (a=2), see lzma_sdk4max_encode */
+    int max_mode;                    /* the max mode (a=2): 1 the LZMA SDK 4.x's (SDK4MAX), 2 7-Zip 2.30's (7Z230MAX) */
     uint32_t (*f_avail)(lze *);
     uint32_t (*f_find)(lze *, uint32_t *);
     void (*f_skip)(lze *, uint32_t);
@@ -1410,8 +1410,10 @@ static uint32_t optimum_max(lze *e, uint32_t position, uint32_t *back)
         rep_lens[i] = lt;
         if (lt > rep_lens[rep_max]) rep_max = i;
     }
-    if (rep_lens[rep_max] >= e->nice) { *back = rep_max; const uint32_t len = rep_lens[rep_max]; move_pos(e, len - 1); return len; }
-    if (main_len >= e->nice) { *back = e->matches[npairs - 1] + NUM_REPS; move_pos(e, main_len - 1); return main_len; }
+    /* (7Z230MAX: taken at once only when longer than the fast bytes) */
+    const uint32_t take = e->max_mode == 2 ? e->nice + 1 : e->nice;
+    if (rep_lens[rep_max] >= take) { *back = rep_max; const uint32_t len = rep_lens[rep_max]; move_pos(e, len - 1); return len; }
+    if (main_len >= take) { *back = e->matches[npairs - 1] + NUM_REPS; move_pos(e, main_len - 1); return main_len; }
     uint8_t cur_byte = *data, match_byte = *(data - (reps[0] + 1));
     const uint32_t st0 = e->m.state;
     o[0].state = st0;
@@ -1483,7 +1485,7 @@ static uint32_t optimum_max(lze *e, uint32_t position, uint32_t *back)
         co->state = state;
         for (int i = 0; i < NUM_REPS; ++i) co->backs[i] = reps[i];
         uint32_t new_len = read_matches(e, &npairs);
-        if (new_len >= e->nice) { e->npairs = npairs; e->longest = new_len; return backward(e, back, cur); }
+        if (new_len >= take) { e->npairs = npairs; e->longest = new_len; return backward(e, back, cur); }
         {
             uint32_t off = 0;
             for (uint32_t l = 2; l <= new_len && off < npairs; ++l) {
@@ -1552,11 +1554,12 @@ static uint32_t optimum_max(lze *e, uint32_t position, uint32_t *back)
                 const uint32_t cl = np + max_dlp(e, cb, lt, ps);
                 opt *x = &o[cur + lt];
                 if (cl < x->price) { x->price = cl; x->pos_prev = cur; x->back_prev = cb + NUM_REPS; x->prev1_lit = 0; }
-                if (lt == new_len || cb != dl[lt + 1]) {
-                    /* match + literal + rep0 */
+                if (e->max_mode == 2 || lt == new_len || cb != dl[lt + 1]) {
+                    /* match + literal + rep0 (7Z230MAX: after every length, the three within the fast bytes) */
                     const uint8_t *d2 = data - (cb + 1);
                     uint32_t lt2 = lt + 1, limit = lt2 + e->nice;
                     if (limit > avail_full) limit = avail_full;
+                    if (e->max_mode == 2 && limit > avail) limit = avail;
                     while (lt2 < limit && data[lt2] == d2[lt2]) lt2++;
                     lt2 -= lt + 1;
                     if (lt2 >= 2) {
@@ -1704,10 +1707,40 @@ static uint32_t hash_mask_for(uint32_t dict, int hash_bytes)
  * a bit 1 priced at p ^ 2047); PM_SDK4, the LZMA SDK 4.x's (CPriceTables: 512 entries by p's top 9 bits, in 1/64 bits
  * (kNumMoveReducingBits 2, kNumBitPriceShiftBits 6), each a whole number of bits plus the linear part of the next; a
  * bit 1 priced at 2048 - p). The encoder's decisions are the same code: only the prices they compare differ. */
-enum { PM_920 = 0, PM_SDK4 = 1 };
+/* (7Z230MAX) 7-Zip 2.30's bit prices: -log2(i / 512) in 1/64 bits, rounded to nearest, by p's top 9 bits (a bit 1 priced
+ * at 2048 - p): the table its prices fit (found by differential testing against 7-Zip 2.30 beta 28; written out here so
+ * that no floating point is involved) */
+static const uint16_t LOG512[512] = {
+    0, 576, 512, 475, 448, 427, 411, 396, 384, 373, 363, 355, 347, 339, 332, 326, 320, 314, 309, 304, 299, 295, 291, 286,
+    283, 279, 275, 272, 268, 265, 262, 259, 256, 253, 250, 248, 245, 243, 240, 238, 235, 233, 231, 229, 227, 225, 222, 221,
+    219, 217, 215, 213, 211, 209, 208, 206, 204, 203, 201, 200, 198, 196, 195, 193, 192, 191, 189, 188, 186, 185, 184, 182,
+    181, 180, 179, 177, 176, 175, 174, 173, 171, 170, 169, 168, 167, 166, 165, 164, 163, 162, 161, 160, 158, 157, 157, 156,
+    155, 154, 153, 152, 151, 150, 149, 148, 147, 146, 145, 145, 144, 143, 142, 141, 140, 140, 139, 138, 137, 136, 136, 135,
+    134, 133, 132, 132, 131, 130, 129, 129, 128, 127, 127, 126, 125, 124, 124, 123, 122, 122, 121, 120, 120, 119, 118, 118,
+    117, 116, 116, 115, 115, 114, 113, 113, 112, 112, 111, 110, 110, 109, 109, 108, 107, 107, 106, 106, 105, 105, 104, 103,
+    103, 102, 102, 101, 101, 100, 100, 99, 99, 98, 98, 97, 97, 96, 96, 95, 94, 94, 93, 93, 93, 92, 92, 91,
+    91, 90, 90, 89, 89, 88, 88, 87, 87, 86, 86, 85, 85, 85, 84, 84, 83, 83, 82, 82, 81, 81, 81, 80,
+    80, 79, 79, 78, 78, 78, 77, 77, 76, 76, 76, 75, 75, 74, 74, 73, 73, 73, 72, 72, 72, 71, 71, 70,
+    70, 70, 69, 69, 68, 68, 68, 67, 67, 67, 66, 66, 65, 65, 65, 64, 64, 64, 63, 63, 63, 62, 62, 62,
+    61, 61, 60, 60, 60, 59, 59, 59, 58, 58, 58, 57, 57, 57, 56, 56, 56, 55, 55, 55, 54, 54, 54, 53,
+    53, 53, 52, 52, 52, 52, 51, 51, 51, 50, 50, 50, 49, 49, 49, 48, 48, 48, 48, 47, 47, 47, 46, 46,
+    46, 45, 45, 45, 45, 44, 44, 44, 43, 43, 43, 43, 42, 42, 42, 41, 41, 41, 41, 40, 40, 40, 39, 39,
+    39, 39, 38, 38, 38, 38, 37, 37, 37, 36, 36, 36, 36, 35, 35, 35, 35, 34, 34, 34, 34, 33, 33, 33,
+    33, 32, 32, 32, 32, 31, 31, 31, 30, 30, 30, 30, 29, 29, 29, 29, 29, 28, 28, 28, 28, 27, 27, 27,
+    27, 26, 26, 26, 26, 25, 25, 25, 25, 24, 24, 24, 24, 23, 23, 23, 23, 23, 22, 22, 22, 22, 21, 21,
+    21, 21, 21, 20, 20, 20, 20, 19, 19, 19, 19, 19, 18, 18, 18, 18, 17, 17, 17, 17, 17, 16, 16, 16,
+    16, 15, 15, 15, 15, 15, 14, 14, 14, 14, 14, 13, 13, 13, 13, 13, 12, 12, 12, 12, 12, 11, 11, 11,
+    11, 10, 10, 10, 10, 10, 9, 9, 9, 9, 9, 8, 8, 8, 8, 8, 8, 7, 7, 7, 7, 7, 6, 6,
+    6, 6, 6, 5, 5, 5, 5, 5, 4, 4, 4, 4, 4, 3, 3, 3, 3, 3, 3, 2, 2, 2, 2, 2,
+    1, 1, 1, 1, 1, 1, 0, 0,
+};
+enum { PM_920 = 0, PM_SDK4 = 1, PM_LOG512 = 2 };
 static void price_table(lze *e, int pm)
 {
-    if (pm == PM_SDK4) {
+    if (pm == PM_LOG512) {
+        for (uint32_t p = 0; p < 2048; ++p) { e->pt[0][p] = LOG512[p >> 2]; e->pt[1][p] = LOG512[((2048u - p) & 2047u) >> 2]; }
+        e->pshift = 6;
+    } else if (pm == PM_SDK4) {
         uint32_t t[512] = { 0 };
         for (int i = 8; i >= 0; --i) {
             const uint32_t start = 1u << (8 - i), end = 1u << (9 - i);
@@ -1825,6 +1858,7 @@ static int sdk_block(lze *e, int limits)
         rc_tree(&e->rc, e->lit, 8, *(mf_cur(e) - e->ahead));
         e->ahead--;
         now32++;
+        if (e->max_mode == 2) e->match_price_count++;   /* (7Z230MAX: the first byte counts as every other byte coded) */
     }
     if (e->f_avail(e) != 0) for (;;) {
         uint32_t back, len;
@@ -1982,9 +2016,10 @@ void Lzma2StepFree(Lzma2Step *s)
 
 /* (SDK4MAX) the encoder made into the LZMA SDK 4.x's max mode: a 3-byte hash of 18 bits, the length prices refreshed
  * after the fast bytes' number of codings, the max-mode parser; 0 ok, -1 out of memory */
-static int lze_max_mode(lze *e)
+static int lze_max_mode(lze *e, int variant)
 {
-    e->max_mode = 1;
+    e->max_mode = variant;
+    if (variant == 2) { e->cut = 255; price_table(e, PM_LOG512); }
     e->h3_mask = (1u << 18) - 1;
     e->fixed = 1024u + e->h3_mask + 1u;
     e->hash_count = e->hash_mask + 1 + e->fixed;
@@ -2006,7 +2041,7 @@ static int sdk_encode(int pmodel, const uint32_t *mix, int maxmode, const uint8_
     if (!e) return -1;
     price_table(e, pmodel);
     e->mix = mix;
-    if (maxmode && lze_max_mode(e)) { lze_free(e); return -1; }
+    if (maxmode && lze_max_mode(e, maxmode)) { lze_free(e); return -1; }
     /* the properties: lc lp pb, and the dictionary rounded up to 2^i or 3 * 2^i */
     props[0] = (uint8_t)((pb * 5 + lp) * 9 + lc);
     uint32_t d = dict;
@@ -2051,6 +2086,12 @@ int lzma_sdk4max_encode(const uint8_t *src, size_t n, uint32_t dict, int lc, int
     return sdk_encode(PM_SDK4, CRC_TABLE, 1, src, n, dict, lc, lp, pb, fb, 1, 1, 4, endMark, props, out, outlen);
 }
 
+int lzma_7z230max_encode(const uint8_t *src, size_t n, uint32_t dict, int lc, int lp, int pb, int fb, int endMark, uint8_t props[5],
+                         uint8_t *out, size_t *outlen)
+{
+    return sdk_encode(PM_SDK4, CRC_TABLE, 2, src, n, dict, lc, lp, pb, fb, 1, 1, 4, endMark, props, out, outlen);
+}
+
 /* ---- SDK920 / SDK4: one LZMA stream a piece at a time ----------------------------------------------------------------- */
 
 /* The stream lzma_sdk920_encode (or lzma_sdk4_encode) makes, made from an input read through `read` into a window of the
@@ -2077,6 +2118,7 @@ Lzma1Step *Lzma1StepNew2(int sdk4, uint32_t dict, int lc, int lp, int pb, int fb
     uint32_t mc;
     int hb = hashBytes;
     if (mfThreads != 1 && mfThreads != 2) return NULL;
+    if (sdk4 < 0 || sdk4 > 3 || (sdk4 >= 2 && (mfThreads != 1 || algo != 1 || !bt || hashBytes != 4))) return NULL;   /* (the max modes: BT4, one thread) */
     if (sdk_settings(&dict, lc, lp, pb, &fb, algo, bt, &hb, &mc)) return NULL;
     /* (the two-thread finder, as LzmaEnc runs it for a binary tree in normal mode; the window as the one-thread one's) */
     const int mt = mfThreads > 1 && algo != 0 && bt;
@@ -2086,6 +2128,7 @@ Lzma1Step *Lzma1StepNew2(int sdk4, uint32_t dict, int lc, int lp, int pb, int fb
                     WIN_PULL, OPTS, MATCH_MAX);
     if (!s->e) { free(s); return NULL; }
     price_table(s->e, sdk4 ? PM_SDK4 : PM_920);
+    if (sdk4 >= 2 && lze_max_mode(s->e, sdk4 - 1)) { lze_free(s->e); free(s); return NULL; }
     s->e->read = read; s->e->rarg = arg; s->e->rsize = size;
     s->end_mark = endMark != 0;
     return s;

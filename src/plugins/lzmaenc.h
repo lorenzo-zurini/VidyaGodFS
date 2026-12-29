@@ -80,9 +80,20 @@ int lzma_sdk4_encode(const uint8_t *src, size_t n, uint32_t dict, int lc, int lp
 int lzma_sdk4max_encode(const uint8_t *src, size_t n, uint32_t dict, int lc, int lp, int pb, int fb, int endMark, uint8_t props[5],
                         uint8_t *out, size_t *outlen);
 
+/* ---- 7Z230MAX: one LZMA stream in 7-Zip 2.30's max mode ------------------------------------------------------------------ */
+
+/* (arc-lzmazoo) src[0, n) as 7-Zip 2.30 beta 24 to 28's max mode makes it (-m0=LZMA:a=2:mf=bt4b; FEAD's NoShrink payloads,
+ * fast bytes 255): the SDK4MAX encoder with that release's differences (lzmaenc.c: its price table, a match or rep taken
+ * at once only when longer than the fast bytes, a cut of 255, match + literal + rep0 after every length and within the
+ * fast bytes, the first byte counted towards the distance prices' refresh). Found by differential testing against 7-Zip
+ * 2.30 beta 28 run as a black box; FEAD's seven streams (56 MB) are made bit for bit. Returns as lzma_sdk920_encode. */
+int lzma_7z230max_encode(const uint8_t *src, size_t n, uint32_t dict, int lc, int lp, int pb, int fb, int endMark, uint8_t props[5],
+                         uint8_t *out, size_t *outlen);
+
 /* ---- SDK920 / SDK4: one LZMA stream a piece at a time ------------------------------------------------------------- */
 
-/* The stream lzma_sdk920_encode (sdk4 0) or lzma_sdk4_encode (sdk4 1) makes of an input of `size` bytes with these
+/* The stream lzma_sdk920_encode (sdk4 0), lzma_sdk4_encode (sdk4 1), lzma_sdk4max_encode (sdk4 2) or lzma_7z230max_encode
+ * (sdk4 3; the max modes: algorithm 1, BT4, hash bytes 4, one finder thread) makes of an input of `size` bytes with these
  * settings, its input read through `read` and its bytes handed out as they are made (about one piece per MiB of input):
  * the same bytes, bit for bit, with neither the input nor the stream whole in memory (the window and the finder's tables
  * only: about 12 times the dictionary). The SDK's single-thread finder. NULL: settings the SDK refuses, or out of
