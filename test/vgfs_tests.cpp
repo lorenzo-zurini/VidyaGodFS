@@ -12878,7 +12878,7 @@ static std::vector<uint8_t> DzEncode(const std::string &T, int Which)
     return O;
 }
 
-TEST(arc_deflatezoo_gzip3_zip8_zip9_cab10_through_the_host) {
+TEST(arc_deflatezoo_gzip3_zip8_zip9_cab10_cab11_zlibwrap3_through_the_host) {
     std::mt19937 R(11);
     std::string T;
     static const char *const W[] = { "europa ", "dlc ", "gzip ", "fear ", "server ", "cabinet ", "directx ", "go\n" };
@@ -13006,6 +13006,27 @@ TEST(arc_deflatezoo_gzip3_zip8_zip9_cab10_through_the_host) {
         PcW Cw, Rw; vg_writer CW{ &Cw, PcW::Put }, RW{ &Rw, PcW::Put };
         char E[256] = "";
         CHECK(C9 && C9->decode(&Rd, &CW, &RW, E, sizeof E) == VG_ERR);
+    }
+    // CAB 11: the same cabinet (every path of CAB 10), its Microsoft units of body version 2
+    NxCoded C11 = NxRound("CAB", 11, C);
+    CHECK(C11.Ok && C11.C == Cb.C && C11.R.size() < 220);
+    // ZLIBWRAP 3: a header and a zlib stream zlib 1.0's decisions made (Claw's levels), nothing kept
+    {
+        std::vector<uint8_t> W = { 'W', 'W', 'D', 0, 0, 0, 0, 0, 0x78, 0x9C };
+        std::vector<uint8_t> Z1(T.size() + 1000);
+        vgzold *H = vgzold_new(6, 15, 8, 0, 0);
+        const unsigned char *Ip = (const unsigned char *)T.data();
+        unsigned In = unsigned(T.size()), On = unsigned(Z1.size());
+        unsigned char *Op = Z1.data();
+        vgzold_deflate(H, &Ip, &In, &Op, &On, Z_FINISH);
+        vgzold_free(H);
+        W.insert(W.end(), Z1.begin(), Z1.begin() + (Z1.size() - On));
+        const uLong Ad = adler32(adler32(0, nullptr, 0), (const Bytef *)T.data(), uInt(T.size()));
+        for (int I = 3; I >= 0; --I) W.push_back(uint8_t(Ad >> (8 * I)));
+        NxCoded Zw = NxRound("ZLIBWRAP", 3, W);
+        CHECK(Zw.Ok && Zw.C.size() == T.size() && std::memcmp(Zw.C.data(), T.data(), T.size()) == 0);
+        CHECK(Zw.R.size() < 200);
+        if (!Zw.Ok || Zw.R.size() >= 200) fprintf(stderr, "  ZLIBWRAP 3: ok %d, content %zu, record %zu\n", int(Zw.Ok), Zw.C.size(), Zw.R.size());
     }
 }
 
@@ -16001,6 +16022,22 @@ TEST(arc_codecs2_b_through_the_host) {
         const plugins::Member *Pm = NxFind(X.Ms, "|Phrases");
         CHECK(X.Ok && Pm && Pm->size == 14 + 3000 && Pm->extents.size() == 1);
         if (X.Ok && Pm && Pm->extents.size() == 1) CHECK(std::memcmp(X.C.data() + Pm->extents[0].at + 14, T.data(), 3000) == 0);
+        // arc-winhelp (12-29): WINHELP 3 over the same file: version 2's predictor with no fix, nothing kept
+        NxCoded X3 = NxRound("WINHELP", 3, H);
+        const plugins::Member *Pm3 = NxFind(X3.Ms, "|Phrases");
+        CHECK(X3.Ok && Pm3 && Pm3->size == 14 + 3000 && X3.C == X.C);
+        const vg_plugin *W3 = vg_plugin_find("WINHELP", 3);
+        CHECK(W3 && W3->record_kept);
+        if (X3.Ok && W3 && W3->record_kept) {
+            vg_reader Rr = PcReader(X3.R);
+            CHECK(W3->record_kept(&Rr) == 0);
+        }
+        // WINHELP 4 (arc-winhelp, 12-29): the same file, the same content, nothing kept (version 2's predictor carried)
+        NxCoded X4 = NxRound("WINHELP", 4, H);
+        CHECK(X4.Ok && X4.C == X.C);
+        const vg_plugin *W4 = vg_plugin_find("WINHELP", 4);
+        CHECK(W4 && W4->record_kept);
+        if (X4.Ok && W4 && W4->record_kept) { vg_reader Rr4 = PcReader(X4.R); CHECK(W4->record_kept(&Rr4) == 0); }
     }
 }
 

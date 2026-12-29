@@ -318,6 +318,76 @@ static void case_unit(void)
     }
 }
 
+/* (CAB 11) MSZIP reading a byte past each block's end (ms_past) and warmed up from several blocks: a block made from
+ * every block before it equals the continuous run, block for block; a trap at a block's end (its last 6 bytes seen
+ * twice before, followed by 0x03 far back and by something else nearer) is decided by the byte read; the block before's bytes (DIZIP_PAST_BUFFER) and the
+ * search at exactly 3 bytes left (ms_search3) each change a block made for them; both only for MSZIP. */
+static void case_ms_past(void)
+{
+    const size_t NB = 4, N = NB * 32768 + 9000;
+    unsigned char *d = malloc(N);
+    memcpy(d, inputs[0], N < INPUT[0].n ? N : INPUT[0].n);
+    static const unsigned char T[6] = { 'Q', 'W', 'E', 'R', 'T', 'Y' };
+    for (size_t s = 0; s + 32768 <= N; s += 32768) {
+        memcpy(d + s + 1000, T, 6); d[s + 1006] = 0x03;
+        memcpy(d + s + 30000, T, 6); d[s + 30006] = 0x5A;
+        d[s + 32768 - 7] = (unsigned char)(0x80 + s / 32768);
+        memcpy(d + s + 32768 - 6, T, 6);
+    }
+    for (uint32_t past = 1; past <= 4; past += 3) {
+        dizip_params p = { 9, 15, 15, 0, 0, 1, 0, past };
+        size_t cn = 0;
+        unsigned char *cont = encode(&p, d, N, &cn);
+        ptest_buf all = { 0 };
+        int ok = cont != NULL;
+        for (size_t k = 0; ok && k * 32768 < N; k++) {
+            size_t len = N - k * 32768 < 32768 ? N - k * 32768 : 32768, n = 0;
+            unsigned char *s = encode_hist(&p, d, k * 32768, len, &n);
+            if (!s) { ok = 0; break; }
+            b_put(&all, s, n);
+            free(s);
+        }
+        CHECK(ok && all.n == cn && memcmp(all.p, cont, cn) == 0);
+        free(all.p); free(cont);
+    }
+    /* the trap: the byte read decides block 1's last match */
+    dizip_params p3 = { 9, 15, 15, 0, 0, 1, 0, 0x03 + 1 }, p0 = { 9, 15, 15, 0, 0, 1, 0, 0x00 + 1 };
+    size_t n3 = 0, n0 = 0;
+    unsigned char *s3 = encode_hist(&p3, d, 32768, 32768, &n3), *s0 = encode_hist(&p0, d, 32768, 32768, &n0);
+    CHECK(s3 && s0 && (n3 != n0 || memcmp(s3, s0, n3) != 0));
+    free(s3); free(s0);
+    dizip_params bad1 = { 6, 15, 15, 0, 0, 0, 0, 4, 0 }, bad2 = { 9, 15, 15, 0, 0, 1, 0, 258, 0 }, stale = { 9, 15, 15, 0, 0, 1, 0, 0, 0 };
+    dizip_params bad3 = { 6, 15, 15, 0, 0, 0, 0, 0, 1 }, bad4 = { 9, 15, 15, 0, 0, 1, 0, 0, 2 }, buf = { 9, 15, 15, 0, 0, 1, 0, DIZIP_PAST_BUFFER, 1 };
+    CHECK(!dizip_makes(&bad1) && !dizip_makes(&bad2) && !dizip_makes(&bad3) && !dizip_makes(&bad4) && dizip_makes(&buf));
+    CHECK(dizip_new_hist(&stale, 32768 + 5, 10, NULL, mpull_fn, NULL) == NULL);   /* (history: whole blocks) */
+    /* the block before's bytes at the same offsets (DirectX 7's reading) and the search at 3 bytes left change a trap */
+    {
+        size_t na = 0, nb = 0;
+        dizip_params q3 = { 9, 15, 15, 0, 0, 1, 0, DIZIP_PAST_BUFFER, 0 };
+        unsigned char *e = malloc(32768 + 5000);
+        memcpy(e, d, 32768 + 5000);
+        memcpy(e + 32768 + 1000, "XYZ", 3); e[32768 + 4996] = 0xEE; memcpy(e + 32768 + 4997, "XYZ", 3);
+        unsigned char *sa = encode_hist(&q3, e, 32768, 5000, &na), *sb = encode_hist(&buf, e, 32768, 5000, &nb);
+        CHECK(sa && sb && (na != nb || memcmp(sa, sb, na) != 0));
+        free(sa); free(sb);
+        /* a short last block ending with 6 bytes seen twice before, far followed by the block before's byte at the
+         * offset just past the end (what a reused buffer holds there), near by another: only the buffer reading takes
+         * the far one */
+        const size_t L = 5000;
+        memcpy(e, d, 32768 + L);
+        const unsigned char b0 = e[L] ? e[L] : (e[L] = 0x41), other = (unsigned char)(b0 ^ 0x5A);
+        memcpy(e + 32768 + 500, "QWERTY", 6); e[32768 + 506] = b0;
+        memcpy(e + 32768 + 4000, "QWERTY", 6); e[32768 + 4006] = other;
+        e[32768 + L - 7] = 0xEE; memcpy(e + 32768 + L - 6, "QWERTY", 6);
+        dizip_params z0 = { 9, 15, 15, 0, 0, 1, 0, 0x00 + 1, 0 }, zb = { 9, 15, 15, 0, 0, 1, 0, DIZIP_PAST_BUFFER, 0 };
+        unsigned char *s0 = encode_hist(&z0, e, 32768, L, &na), *sbf = encode_hist(&zb, e, 32768, L, &nb);
+        CHECK(s0 && sbf && (na != nb || memcmp(s0, sbf, na) != 0));
+        free(s0); free(sbf); free(e);
+    }
+    fprintf(stderr, "  MSZIP with the byte past the ends: warmed up from every block before = the continuous run; the trap decided\n");
+    free(d);
+}
+
 int main(int argc, char **argv)
 {
     if (argc == 4 && !strcmp(argv[1], "--dump")) {
@@ -337,6 +407,8 @@ int main(int argc, char **argv)
     case_snapshots();
     fprintf(stderr, "the units (kinds 7 and 8)\n");
     case_unit();
+    fprintf(stderr, "MSZIP's byte past the ends and longer warm-ups (CAB 11)\n");
+    case_ms_past();
     for (int k = 0; k < NIN; k++) free(inputs[k]);
     return PTEST_DONE();
 }

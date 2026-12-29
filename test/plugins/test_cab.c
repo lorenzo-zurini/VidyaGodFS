@@ -189,7 +189,9 @@ static int lzx_hand(const uint8_t *d, uint32_t n, uint32_t wbits, const int *typ
 /* ---------------------------------------------------------------------------------------------------------------- */
 /* a small MSCF writer                                                                                                */
 
-enum { T_STORED, T_MSZIP, T_LZX, T_LZX_HAND, T_MSZIP_ZLIB, T_MSZIP_MS };   /* (T_MSZIP_MS: Microsoft's compressor, dizip.h) */
+enum { T_STORED, T_MSZIP, T_LZX, T_LZX_HAND, T_MSZIP_ZLIB, T_MSZIP_MS, T_MSZIP_MS_PAST };   /* (T_MSZIP_MS: Microsoft's compressor, dizip.h;
+                                                                                   T_MSZIP_MS_PAST: the same reading the byte wbits - 1 past a
+                                                                                   block's end, warmed up from 4 blocks) */
 typedef struct tfolder {
     int type; uint32_t wbits; uint8_t *data; uint32_t n;   /* (T_MSZIP_ZLIB: wbits is zlib's level) */
     int mszip_flags;            /* per block: flags of mszip_block, cycled (T_MSZIP_ZLIB: 1 = the previous 32 KiB as the
@@ -224,11 +226,12 @@ static uint8_t *make_cab(const tfolder *fo, int nf, const tfile *fi, int nfi, co
     /* the payloads first */
     for (int f = 0; f < nf; f++) {
         const tfolder *F = &fo[f];
-        if (F->type == T_MSZIP_MS) {
-            /* each block made by Microsoft's MSZIP compressor from the block before it */
-            dizip_params mp = { 9, 15, 15, 0, 0, 1, 0 };
+        if (F->type == T_MSZIP_MS || F->type == T_MSZIP_MS_PAST) {
+            /* each block made by Microsoft's MSZIP compressor from the block before it (or the 4 before it) */
+            dizip_params mp = { 9, 15, 15, 0, 0, 1, 0, F->type == T_MSZIP_MS_PAST ? F->wbits : 0,
+                                (uint32_t)(F->type == T_MSZIP_MS_PAST && (F->mszip_flags & 1)) };   /* (flag 1: a search at 3 bytes left) */
             for (uint32_t s = 0; s < F->n; s += 32768) {
-                uint32_t e = s + 32768 < F->n ? s + 32768 : F->n, hist = s ? 32768 : 0;
+                uint32_t e = s + 32768 < F->n ? s + 32768 : F->n, hist = F->type == T_MSZIP_MS_PAST ? (s < 4 * 32768 ? s : 4 * 32768) : s ? 32768 : 0;
                 uint8_t *pl = malloc(70000);
                 size_t pn = 2;
                 pl[0] = 'C'; pl[1] = 'K';
@@ -309,7 +312,7 @@ static uint8_t *make_cab(const tfolder *fo, int nf, const tfile *fi, int nfi, co
     size_t at = dat;
     for (int f = 0; f < nf; f++) {
         const tfolder *F = &fo[f];
-        unsigned type = F->type == T_STORED ? 0 : F->type == T_MSZIP || F->type == T_MSZIP_ZLIB || F->type == T_MSZIP_MS ? 1 : 3 | F->wbits << 8;
+        unsigned type = F->type == T_STORED ? 0 : F->type == T_MSZIP || F->type == T_MSZIP_ZLIB || F->type == T_MSZIP_MS || F->type == T_MSZIP_MS_PAST ? 1 : 3 | F->wbits << 8;
         bu32(&h, (uint32_t)at); bu16(&h, (unsigned)H[f].count); bu16(&h, type);
         for (uint32_t i = 0; i < o->resF; i++) bu8(&h, 0x10 + (unsigned)f + i);
         for (int k = 0; k < H[f].count; k++) at += 8 + o->resD + H[f].n[k];
@@ -1098,7 +1101,9 @@ static void test_cab10(void)
     uint8_t *cab = make_cab(fo, 3, fi, 3, &o, &n);
     rt R; memset(&R, 0, sizeof R);
     P = C10;
-    if (roundtrip(cab, n, "CAB 10: Microsoft, zlib and stored folders", 0, 64, &R)) {
+    int made10 = roundtrip(cab, n, "CAB 10: Microsoft, zlib and stored folders", 0, 64, &R);
+    CHECK(made10);
+    if (made10) {
         CHECK(member_is(&R, "dx/text.dll", text, N) && member_is(&R, "dx/mix.inf", mix, N));
         ptest_mem km;
         vg_reader kr = ptest_reader(&km, R.r.p, R.r.n);
@@ -1140,6 +1145,200 @@ static void test_cab10(void)
     CHECK(decode_refused(cab, n - 100, "cut short"));
     (void)err;
     free(cab); free(text); free(mix);
+    P = keep;
+}
+
+/* CAB 11: Microsoft's MSZIP reading the byte past a block's end (0x03, as the DirectX 9.0c redistributables' cabinets;
+ * 0x00, as the August 2005 SDK's) with up to 4 blocks of warm-up. Each block of the folder below ends with a trap: its
+ * last 6 bytes occur twice before, once followed by the byte the compressor reads past the end (far) and once by what
+ * the stale window holds there (near), so the last match is the far one only when the compressor reads that byte. CAB 10 refuses such a cabinet; CAB 11 makes it again from a record
+ * of parameters and sizes (kind 8 units of body version 2), and makes version 10's cabinets too. */
+static void put_traps(uint8_t *d, uint32_t n, uint8_t past)
+{
+    static const uint8_t T[6] = { 'Q', 'W', 'E', 'R', 'T', 'Y' };
+    for (uint32_t s = 0; s + 32768 <= n; s += 32768) {
+        if (d[s] == 0x03 || d[s] == 0x00) d[s] = 'a';
+        memcpy(d + s + 1000, T, 6); d[s + 1006] = past;           /* far: what the compressor reads past the end */
+        memcpy(d + s + 30000, T, 6); d[s + 30006] = d[s];         /* near: what the stale window holds there */
+        d[s + 32768 - 7] = (uint8_t)(0x80 + (s >> 15));           /* (a byte no match starts with) */
+        memcpy(d + s + 32768 - 6, T, 6);                          /* the block's end */
+    }
+}
+
+static void test_cab11(void)
+{
+    const vg_plugin *keep = P, *C10 = vg_plugin_find("CAB", 10), *C11 = vg_plugin_find("CAB", 11);
+    CHECK(C10 && C11 && C11->version == 11);
+    if (!C10 || !C11) return;
+    uint32_t N = 6 * 32768 + 5000;
+    uint8_t *text = malloc(N), *mix = malloc(N);
+    gen(mix, N, 3);
+    topts o; memset(&o, 0, sizeof o);
+    for (int pv = 0; pv < 3; pv++) {
+        /* (pv 2: DirectX 7's search at exactly 3 bytes left: each block ends with 3 bytes seen 2000 bytes before) */
+        const uint32_t past = pv == 1 ? 0x00 + 1 : 0x03 + 1;
+        gen(text, N, 0);
+        put_traps(text, N, (uint8_t)(past - 1));
+        if (pv == 2)
+            for (uint32_t s = 0; s + 32768 <= N; s += 32768) {
+                memcpy(text + s + 32768 - 2000, "XYZ", 3);
+                text[s + 32768 - 4] = (uint8_t)(0xC0 + (s >> 15));
+                memcpy(text + s + 32768 - 3, "XYZ", 3);
+            }
+        tfolder fo[2] = { { T_MSZIP_MS_PAST, past, text, N, pv == 2, 0, 0, 0 }, { T_MSZIP_ZLIB, 6, mix, N, 1, 0, 0, 0 } };
+        tfile fi[2] = { { "dx/bda.ax", 0, 0, N, 0x20 }, { "dx/bda.inf", 1, 0, N, 0x20 } };
+        size_t n;
+        uint8_t *cab = make_cab(fo, 2, fi, 2, &o, &n);
+        rt R; memset(&R, 0, sizeof R);
+        P = C11;
+        int made = roundtrip(cab, n, pv == 2 ? "CAB 11: a search at 3 bytes left" : pv ? "CAB 11: 0x00 past the ends" : "CAB 11: 0x03 past the ends", 0, 64, &R);
+        CHECK(made);
+        if (made) {
+            CHECK(member_is(&R, "dx/bda.ax", text, N) && member_is(&R, "dx/bda.inf", mix, N));
+            ptest_mem km;
+            vg_reader kr = ptest_reader(&km, R.r.p, R.r.n);
+            CHECK(C11->record_kept(&kr) == 0);
+            CHECK(R.r.n < 800);
+            int v2 = 0, named = 0, s3 = 0;
+            for (size_t i = 0; i + 3 < R.r.n; i++) if (R.r.p[i] == 8 && R.r.p[i + 1] == 2) { v2++; named += R.r.p[i + 2] == past; s3 += R.r.p[i + 3] >= 16; }
+            CHECK(pv == 2 ? s3 >= 1 : v2 >= 6 && named >= 1);   /* (pv 2: the zlib family may make the later blocks) */
+            fprintf(stderr, "  CAB 11 (byte %02x past the ends): %zu bytes, record %zu, %d units of body version 2\n", past - 1, n, R.r.n, v2);
+            /* a unit naming another byte: refused at encode, never other bytes */
+            for (size_t i = 0; i + 2 < R.r.n; i++)
+                if (R.r.p[i] == 8 && R.r.p[i + 1] == 2 && R.r.p[i + 2] == past) {
+                    ptest_buf bad = { 0 };
+                    ptest_buf_write(&bad, R.r.p, R.r.n);
+                    bad.p[i + 2] = (uint8_t)(past == 4 ? 1 : 4);
+                    char err[512] = "";
+                    ptest_mem cm, rm;
+                    vg_reader cr = ptest_reader(&cm, R.c.p, R.c.n), rr = ptest_reader(&rm, bad.p, bad.n);
+                    void *en = C11->encoder_open(&cr, &rr, err, sizeof err);
+                    int same = 0;
+                    if (en) {
+                        uint8_t *o2 = malloc(n);
+                        int r = C11->encode(en, 0, o2, n, err, sizeof err);
+                        same = r == VG_OK && memcmp(o2, cab, n) == 0;
+                        free(o2);
+                        C11->encoder_close(en);
+                    }
+                    CHECK(!same);
+                    free(bad.p);
+                    break;
+                }
+        }
+        rt_free(&R);
+        P = C10;
+        CHECK(decode_refused(cab, n, "Microsoft"));
+        P = C11;
+        CHECK(decode_refused(cab, n - 100, "cut short"));
+        free(cab);
+    }
+    /* version 10's cabinet (the block before as warm-up, the stale window): made again by version 11 too */
+    {
+        uint32_t M = 150000;
+        tfolder f3[2] = { { T_MSZIP_MS, 0, mix, M, 0, 0, 0, 0 }, { T_STORED, 0, text, 40000, 0, 0, 0, 0 } };
+        tfile i3[2] = { { "x.dll", 0, 0, M, 0 }, { "y.cat", 1, 0, 40000, 0 } };
+        size_t n3;
+        uint8_t *c3 = make_cab(f3, 2, i3, 2, &o, &n3);
+        rt A; memset(&A, 0, sizeof A);
+        P = C11; CHECK(roundtrip(c3, n3, "CAB 11: version 10's cabinet", 0, 8, &A));
+        rt_free(&A); free(c3);
+    }
+    free(text); free(mix);
+    P = keep;
+}
+
+/* CAB 11: a block that needs two blocks of warm-up. The data: random bytes over 3 letters, with copies of 3 to 302 bytes
+ * from up to 32000 back (gen_w2 below, 200,000 bytes: 7 blocks). The Cabinet SDK's cabarc.exe (1997, run under Wine as a
+ * black box: cabarc -m MSZIP n) made the cabinet whose blocks are the known answers below; its block 6 (the short last
+ * one) is not made from the block before alone: block 5's last match depends on the bytes past block 5's end in the
+ * compressor's window, which only a warm-up from block 4 holds as cabarc's continuous run does. CAB 11 makes the cabinet
+ * again with that block's unit naming 2 blocks of warm-up; CAB 10 refuses it; the unit's warm-up lowered to 1 does not
+ * make the block (nor would giving it 32 KiB of history only). */
+static void gen_w2(uint8_t *p, size_t n)
+{
+    uint64_t s = 0x9E3779B97F4A7C15ull ^ 2654435761u;
+#define W2R() (s ^= s << 13, s ^= s >> 7, s ^= s << 17, (uint32_t)(s >> 16))
+    for (size_t i = 0; i < n;) {
+        uint32_t x = W2R();
+        if (i > 40000 && x % 4 == 0) {
+            size_t len = 3 + W2R() % 300, back = 1 + W2R() % 32000;
+            for (size_t k = 0; k < len && i < n; k++, i++) p[i] = p[i - back];
+        } else p[i++] = (uint8_t)('a' + x % 3);
+    }
+#undef W2R
+}
+static const struct { size_t n; uint32_t crc; } CABARC_W2[7] = {   /* cabarc.exe's blocks (deflate bytes after 'CK') */
+    { 8170, 0x9269f679u }, { 2515, 0x9e7a2164u }, { 956, 0xd998c44eu }, { 931, 0xb6b20e9du }, { 969, 0x0e4e94e4u },
+    { 977, 0x57b87886u }, { 113, 0xf9fabd49u } };
+
+static void test_cab11_warm(void)
+{
+    const vg_plugin *keep = P, *C10 = vg_plugin_find("CAB", 10), *C11 = vg_plugin_find("CAB", 11);
+    if (!C10 || !C11) { CHECK(0); return; }
+    const uint32_t N = 200000;
+    uint8_t *d = malloc(N);
+    gen_w2(d, N);
+    CHECK(crc32(0, d, N) == 0x7362d87cu);
+    /* the known answers: Microsoft's continuous run (4 blocks of warm-up here) makes cabarc's blocks; one block alone does
+     * not make block 6 */
+    int all = 1, w1_differs = 0;
+    for (uint32_t k = 0; k < 7; k++) {
+        uint32_t s = k * 32768, e = s + 32768 < N ? s + 32768 : N;
+        for (int w = 1; w <= 4; w += 3) {
+            uint32_t hist = (k < (uint32_t)w ? k : (uint32_t)w) * 32768;
+            dizip_params mp = { 9, 15, 15, 0, 0, 1, 0, 0, 0 };
+            msp_t mpp = { d + s - hist, hist + (e - s), 0 };
+            dizip *de = dizip_new_hist(&mp, hist, e - s, NULL, msp_fn, &mpp);
+            ptest_buf o = { 0 };
+            for (;;) { const uint8_t *q; size_t kk; if (!de || dizip_more(de, &q, &kk) <= 0) break; ptest_buf_write(&o, q, kk); }
+            dizip_free(de);
+            int same = o.n == CABARC_W2[k].n && crc32(0, o.p, (uInt)o.n) == CABARC_W2[k].crc;
+            if (w == 4 && !same) all = 0;
+            if (w == 1 && k == 6 && !same) w1_differs = 1;
+            free(o.p);
+        }
+    }
+    CHECK(all && w1_differs);
+    topts o; memset(&o, 0, sizeof o);
+    tfolder fo[1] = { { T_MSZIP_MS_PAST, 0, d, N, 0, 0, 0, 0 } };   /* (byte 0: the stale window; 4 blocks of warm-up) */
+    tfile fi[1] = { { "w2.bin", 0, 0, N, 0x20 } };
+    size_t n;
+    uint8_t *cab = make_cab(fo, 1, fi, 1, &o, &n);
+    rt R; memset(&R, 0, sizeof R);
+    P = C11;
+    int made = roundtrip(cab, n, "CAB 11: a block that needs two blocks of warm-up", 0, 16, &R);
+    CHECK(made);
+    if (made) {
+        CHECK(member_is(&R, "w2.bin", d, N));
+        size_t w2 = (size_t)-1;
+        for (size_t i = 0; i + 3 < R.r.n; i++) if (R.r.p[i] == 8 && R.r.p[i + 1] == 2 && R.r.p[i + 2] == 0 && R.r.p[i + 3] == 2) w2 = i;
+        CHECK(w2 != (size_t)-1);
+        if (w2 != (size_t)-1) {
+            /* that unit's warm-up lowered to 1: the cabinet is not made again */
+            ptest_buf bad = { 0 };
+            ptest_buf_write(&bad, R.r.p, R.r.n);
+            bad.p[w2 + 3] = 1;
+            char err[512] = "";
+            ptest_mem cm, rm;
+            vg_reader cr = ptest_reader(&cm, R.c.p, R.c.n), rr = ptest_reader(&rm, bad.p, bad.n);
+            void *en = C11->encoder_open(&cr, &rr, err, sizeof err);
+            int same = 0;
+            if (en) {
+                uint8_t *o2 = malloc(n);
+                same = C11->encode(en, 0, o2, n, err, sizeof err) == VG_OK && memcmp(o2, cab, n) == 0;
+                free(o2);
+                C11->encoder_close(en);
+            }
+            CHECK(!same);
+            free(bad.p);
+        }
+        fprintf(stderr, "  CAB 11 (two blocks of warm-up): %zu bytes, record %zu\n", n, R.r.n);
+    }
+    rt_free(&R);
+    P = C10;
+    CHECK(decode_refused(cab, n, "Microsoft"));
+    free(cab); free(d);
     P = keep;
 }
 
@@ -1516,6 +1715,8 @@ int main(void)
     test_set();
     test_set8();
     test_cab10();
+    test_cab11();
+    test_cab11_warm();
     {
         uint8_t *t = malloc(4000); gen(t, 4000, 0);
         test_lead(t, 4000);
