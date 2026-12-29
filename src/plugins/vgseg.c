@@ -861,7 +861,8 @@ int vgs_decode_m(const vg_reader *c, const vgs_plan *plan, const char *magic, co
     unsigned char *buf = malloc(bufn), *ob = malloc(bufn), *ysrc = NULL, *ydst = NULL, *yops = NULL, *yre = NULL;
     uint64_t *coded_at = calloc(plan->np ? plan->np : 1, sizeof *coded_at);
     unsigned char *zl = NULL, *zi = NULL;
-    vgz_search *zs = vgz_search_new();
+    /* (lzmodel bit 3, arc-smallclosed2: the zlib family's old engines too, zlib 1.0's and 1.1's: JJ2 2) */
+    vgz_search *zs = (lzmodel & 8) ? vgz_search_new_flags(VGZ_OLD_ZLIB | VGZ_ZLIB11) : vgz_search_new();
     cpvec cps = { 0 };
     elayout back;
     memset(&back, 0, sizeof back);

@@ -22,6 +22,15 @@
  *     name "~2").
  * Everything outside the streams (the headers and any padding) is kept in the record. A stream of no bytes is an empty
  * member. RECORD LAYOUT JJ2/1 = vgseg.h's record with magic "VGJJ2V1\0".
+ * VERSION 2 (arc-smallclosed2, 12-29; NO FALLBACK, USER 12-28): every stream made again exactly by the zlib family or
+ * REFUSED (no tokens kept), the family's search also trying zlib 1.0's engines and zlib 1.1's (zfamily.h engine 4: the
+ * cap, the block truncation, and no strings carried from one deflate() call to the next). Jazz Jackrabbit 2 deflated its
+ * streams at level 9 in pieces of 16384 bytes, each ended by a Z_SYNC_FLUSH (the empty stored blocks every 16 KiB), with
+ * zlib 1.1 (zlib 1.1.3 and 1.1.4, built and run as oracles, make them; zlib 1.2 and later insert the two strings a call
+ * leaves at its input's end when the next call comes, and choose other matches there). Version 1's exact paths (every
+ * setting of the family's system-zlib engine) are carried: the same search, more engines. RECORD LAYOUT JJ2/2 =
+ * vgseg.h's record with magic "VGJJ2V2\0", its zlib units the family's only (record_kept 0). Seeking: a stream decodes
+ * from its start (the family's checkpoints inside a long one).
  * Recognised: the magic at its place and the streams' stored lengths reaching exactly the file's end (TILE, LEVL,
  * MUSE), lying inside the file (ALIB), or a PLIB whose table inflates to its stated size.
  */
@@ -30,6 +39,7 @@
 #include <zlib.h>
 
 static const char MAGIC[8] = { 'V', 'G', 'J', 'J', '2', 'V', '1', 0 };
+static const char MAGIC2[8] = { 'V', 'G', 'J', 'J', '2', 'V', '2', 0 };
 #define WHO "jj2"
 #define JJ2_SETS_MAX 4096u
 #define JJ2_TABLE_MAX (52u * 65536u)
@@ -136,4 +146,26 @@ const vg_plugin vg_plugin_jj2 = {
     jj_recognise, jj_list, jj_decode, jj_encoded_size, jj_encoder_open, vgs_encode, vgs_encoder_close,
     0, NULL, NULL, NULL, NULL   /* no side inputs */,
     .record_kept = jj_record_kept
+};
+
+/* ---- version 2 (arc-smallclosed2): the zlib family only, with zlib 1.1's engine ---- */
+VGS_ENCODERS(jj2v2, MAGIC2, WHO)
+
+static int jj2v2_decode(const vg_reader *c, vg_writer *content, vg_writer *record, char *err, size_t errlen)
+{
+    vgs_parse P;
+    if (parse(c, &P, err, errlen) != VG_OK) return VG_ERR;
+    /* lzmodel 4: exact only (the family, else refused); 8: the family's old engines too */
+    int rc = vgs_decode_parsed_m(c, &P, MAGIC2, WHO, 4 | 8, content, record, NULL, err, errlen);
+    vgs_parse_free(&P);
+    return rc;
+}
+
+const vg_plugin vg_plugin_jj22 = {
+    VG_PLUGIN_ABI, "JJ2", 2,
+    "Jazz Jackrabbit 2 data (.j2t, .j2l, .j2a, .j2b, .j2d): the zlib streams after their headers, made again by the zlib "
+    "family (zlib 1.1's engine too); any other stream refused",
+    jj_recognise, jj_list, jj2v2_decode, jj2v2_encoded_size, jj2v2_encoder_open, vgs_encode, vgs_encoder_close,
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = jj2v2_record_kept
 };

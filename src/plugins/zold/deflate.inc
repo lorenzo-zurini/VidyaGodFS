@@ -1978,7 +1978,7 @@ local block_state deflate_fast(deflate_state *s, int flush) {
         }
         if (bflush) FLUSH_BLOCK(s, 0);
     }
-    s->insert = s->strstart < MIN_MATCH-1 ? s->strstart : MIN_MATCH-1;
+    s->insert = s->vg_noinsert ? 0 : s->strstart < MIN_MATCH-1 ? s->strstart : MIN_MATCH-1;  /* VidyaGod: 0 with vg_noinsert */
     if (flush == Z_FINISH) {
         FLUSH_BLOCK(s, 1);
         return finish_done;
@@ -2108,7 +2108,7 @@ local block_state deflate_slow(deflate_state *s, int flush) {
         _tr_tally_lit(s, s->window[s->strstart - 1], bflush);
         s->match_available = 0;
     }
-    s->insert = s->strstart < MIN_MATCH-1 ? s->strstart : MIN_MATCH-1;
+    s->insert = s->vg_noinsert ? 0 : s->strstart < MIN_MATCH-1 ? s->strstart : MIN_MATCH-1;  /* VidyaGod: 0 with vg_noinsert */
     if (flush == Z_FINISH) {
         FLUSH_BLOCK(s, 1);
         return finish_done;
