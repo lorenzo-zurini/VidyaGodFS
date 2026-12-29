@@ -388,6 +388,136 @@ static void case_ms_past(void)
     free(d);
 }
 
+/* (arc-oldzip) WinZip's configuration and the carried window: dizip_window_after (and dizip_wpush in uneven pieces) equals
+ * the window the encoder leaves, for sizes around every read and slide, both first reads, from zeros and from an image;
+ * WinZip's normal configuration (8, 16, 258, 32) makes other bytes than every level's row on one input (so the
+ * configuration is used), and a window carried in changes a stream's last match; dizip_makes refuses a partial or out
+ * of range configuration and one with ms. */
+static void case_winzip(void)
+{
+    const size_t N = 300000;
+    unsigned char *d = malloc(N), *img = malloc(DIZIP_WINDOW), *w2 = malloc(DIZIP_WINDOW), *w3 = malloc(DIZIP_WINDOW);
+    uint64_t s = 5;
+    for (size_t i = 0; i < N; i++) { s = s * 6364136223846793005ull + 1442695040888963407ull; d[i] = i % 7 ? (unsigned char)(i / 3) : (unsigned char)(s >> 56); }
+    static const size_t SZ[] = { 0, 1, 2, 100, 261, 262, 263, 32768, 32769, 65536 - 262, 65536 - 263, 65536 - 261, 65535, 65536, 65537,
+                                 98304 - 262, 98304 - 261, 98304, 98305, 131072, 131072 - 262, 131071, 200000, 262144 };
+    int bad = 0, tot = 0;
+    for (int r16 = 0; r16 < 2; r16++)
+        for (int lv = 1; lv <= 9; lv += 4)
+            for (size_t k = 0; k < sizeof SZ / sizeof SZ[0]; k++)
+                for (int pre = 0; pre < 2; pre++) {
+                    size_t n = SZ[k];
+                    dizip_params p = { (uint32_t)lv, 15, 15, 1, (uint32_t)r16, 0, 0 };
+                    for (size_t i = 0; i < DIZIP_WINDOW; i++) img[i] = pre ? (unsigned char)(i * 7 + 3) : 0;
+                    mpull m = { d + 11, n, 0 };
+                    dizip *e = dizip_new(&p, n, img, mpull_fn, &m);
+                    const uint8_t *q;
+                    size_t qn;
+                    while (e && dizip_more(e, &q, &qn) == 1) {}
+                    mpull m2 = { d + 11, n, 0 };
+                    int ok = e && dizip_window_after(&p, pre ? img : NULL, n, mpull_fn, &m2, w2) == 0 && memcmp(w2, dizip_window(e), DIZIP_WINDOW) == 0;
+                    /* the same pushed in pieces of 1, 777 and 40000 bytes */
+                    memcpy(w3, img, DIZIP_WINDOW);
+                    dizip_wstate st = { 0 };
+                    size_t at = 0, piece[3] = { 1, 777, 40000 };
+                    for (int j = 0; at < n; j++) { size_t c = piece[j % 3] < n - at ? piece[j % 3] : n - at; dizip_wpush(w3, &st, d + 11 + at, c); at += c; }
+                    dizip_wend(w3, &st);
+                    ok = ok && memcmp(w3, w2, DIZIP_WINDOW) == 0;
+                    tot++;
+                    if (!ok && bad++ < 4) fprintf(stderr, "  window after %zu bytes (16-bit first read %d, level %d, image %d) is not the encoder's\n", n, r16, lv, pre);
+                    CHECK(ok);
+                    dizip_free(e);
+                }
+    fprintf(stderr, "  dizip_window_after: %d of %d windows the encoder's\n", tot - bad, tot);
+    /* WinZip's normal configuration differs from every level's row on one of the inputs */
+    dizip_params wz = { 5, 15, 15, 1, 0, 0, 1, 0, 0, 8, 16, 258, 32 };
+    CHECK(dizip_makes(&wz));
+    int differs_all = 0;
+    for (int in = 0; in < NIN && !differs_all; in++) {
+        size_t nw = 0;
+        unsigned char *sw = encode(&wz, inputs[in], INPUT[in].n, &nw);
+        int same_level = 0;
+        for (int lv = 1; lv <= 9; lv++) {
+            dizip_params q = { (uint32_t)lv, 15, 15, 1, 0, 0, 1 };
+            size_t nq = 0;
+            unsigned char *sq = encode(&q, inputs[in], INPUT[in].n, &nq);
+            same_level += sq && nq == nw && memcmp(sq, sw, nw) == 0;
+            free(sq);
+        }
+        differs_all = sw && same_level == 0;
+        free(sw);
+    }
+    CHECK(differs_all);
+    /* a carried window changes a stream's last match: text, a member of 100,000 bytes or so, then a short one that
+     * begins with its last 40 bytes (searched over cut points, as test_zip's ZIP 10 case) */
+    {
+        static const char *const W[] = { "textures/", "models/", "alice ", "queen ", "{\n", "}\n", "map ", "$lightmap ", "rgbGen ", "\t" };
+        uint64_t sd = 2000;
+        for (size_t i = 0; i < N;) { sd = sd * 6364136223846793005ull + 1; const char *w = W[(sd >> 33) % 10]; while (*w && i < N) d[i++] = (unsigned char)*w++; }
+        int differs = 0;
+        for (size_t k = 0; k < 400 && !differs; k++) {
+            size_t c0 = 200000 + k * 97, bl = 150 + (k * 37) % 900;
+            mpull m0 = { d + 100000, c0 - 100000, 0 };
+            dizip_window_after(&wz, NULL, c0 - 100000, mpull_fn, &m0, img);
+            const unsigned char *b = d + c0 - 40;
+            mpull ma = { b, bl, 0 }, mb = { b, bl, 0 };
+            dizip *e0 = dizip_new(&wz, bl, NULL, mpull_fn, &ma), *e1 = dizip_new(&wz, bl, img, mpull_fn, &mb);
+            ptest_buf o0 = { 0 }, o1 = { 0 };
+            const uint8_t *q;
+            size_t qn;
+            while (e0 && dizip_more(e0, &q, &qn) == 1) b_put(&o0, q, qn);
+            while (e1 && dizip_more(e1, &q, &qn) == 1) b_put(&o1, q, qn);
+            differs = o0.n != o1.n || memcmp(o0.p, o1.p, o0.n) != 0;
+            dizip_free(e0); dizip_free(e1); free(o0.p); free(o1.p);
+        }
+        CHECK(differs);
+    }
+    /* Info-ZIP streams whose last match runs past one of the encoder's reads (65,536 bytes, then 32,768 at a time)
+     * after inflate has taken every compressed byte: the unit's own inflate must still give the match's rest (before
+     * arc-oldzip it failed there, refusing the stream: Alice's keep_brick1_4ash.ftx, its last 12 bytes). Ends of zeros
+     * of several lengths across both read boundaries; each stream one the zlib family does not make. */
+    {
+        static const dizip_params PS[] = { { 5, 14, 14, 1, 0, 0, 0 }, { 3, 15, 15, 1, 0, 0, 1 }, { 4, 13, 13, 1, 0, 0, 0 },
+                                           { 6, 13, 13, 0, 0, 0, 0 }, { 2, 15, 15, 0, 0, 0, 0 }, { 7, 14, 14, 1, 0, 0, 0 } };
+        int tried = 0, good = 0;
+        unsigned char *f = malloc(131072 + 4096);
+        for (int k = 0; k < 96; k++) {
+            /* (the end: a run of a 4-byte pattern, as a texture's last rows, ending 1 to 48 bytes past the read boundary,
+             * so that its last match of 258 bytes or less straddles it: Alice's ends 00 00 00 FF repeated, 12 past) */
+            size_t edge = k < 48 ? 65536 : 98304, pre = edge - 1500, run = 1500 + 1 + (size_t)(k % 48);
+            memcpy(f, d + 1000, pre);
+            for (size_t j = 0; j < run; j++) f[pre + j] = (j & 3) == 3 ? 0xFF : 0;
+            size_t fl = pre + run;
+            for (size_t pi = 0; pi < sizeof PS / sizeof PS[0]; pi++) {
+                size_t fn = 0;
+                unsigned char *fs = encode(&PS[pi], f, fl, &fn);
+                unit_run u;
+                decode_unit(fs, fn, NULL, 0, VGU_X_IZIP, &u);
+                int family = u.rc == VG_OK && u.res.kind == VGU_FAMILY;
+                if (!family) {
+                    tried++;
+                    int ok = u.rc == VG_OK && u.res.kind == VGU_IZIP && u.content.n == fl && memcmp(u.content.p, f, fl) == 0;
+                    if (!ok) fprintf(stderr, "  a last match past a read (%zu + %zu zeros, setting %zu): %s\n", pre, run, pi, u.err);
+                    good += ok;
+                }
+                free(u.content.p); free(u.record.p); free(fs);
+                if (!family) break;
+            }
+        }
+        fprintf(stderr, "  last matches past a read: %d of %d streams made again\n", good, tried);
+        CHECK(tried >= 48 && good == tried);
+        free(f);
+    }
+    dizip_params bp[] = { { 5, 15, 15, 1, 0, 0, 1, 0, 0, 8, 0, 258, 32 }, { 5, 15, 15, 1, 0, 0, 1, 0, 0, 8, 16, 259, 32 },
+                          { 5, 15, 15, 1, 0, 0, 1, 0, 0, 8, 16, 2, 32 }, { 5, 15, 15, 1, 0, 0, 1, 0, 0, 0, 16, 258, 32 },
+                          { 5, 15, 15, 1, 0, 0, 1, 0, 0, 8, 16, 258, 0 }, { 9, 15, 15, 0, 0, 1, 0, 0, 0, 32, 258, 258, 4096 } };
+    for (size_t i = 0; i < sizeof bp / sizeof bp[0]; i++) CHECK(!dizip_makes(&bp[i]));
+    dizip_params msp = { 9, 15, 15, 0, 0, 1, 0 };
+    mpull mm = { d, 10, 0 };
+    CHECK(dizip_window_after(&msp, NULL, 10, mpull_fn, &mm, w2) == -1);
+    free(d); free(img); free(w2); free(w3);
+}
+
 int main(int argc, char **argv)
 {
     if (argc == 4 && !strcmp(argv[1], "--dump")) {
@@ -409,6 +539,8 @@ int main(int argc, char **argv)
     case_unit();
     fprintf(stderr, "MSZIP's byte past the ends and longer warm-ups (CAB 11)\n");
     case_ms_past();
+    fprintf(stderr, "WinZip's configuration and the carried window (arc-oldzip)\n");
+    case_winzip();
     for (int k = 0; k < NIN; k++) free(inputs[k]);
     return PTEST_DONE();
 }

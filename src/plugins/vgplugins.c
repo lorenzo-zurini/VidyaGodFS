@@ -659,6 +659,10 @@ extern const vg_plugin vg_plugin_is3z2;
 /* arc-smallclosed */
 extern const vg_plugin vg_plugin_ufospk2;
 /* (end arc-smallclosed) */
+/* arc-oldzip */
+extern const vg_plugin vg_plugin_zip10;
+extern const vg_plugin vg_plugin_wise4;
+/* (end arc-oldzip) */
 /* (end archives-1221) */
 const vg_plugin *const vg_plugins[] = {
     &vg_plugin_acbao,
@@ -1098,6 +1102,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_wise,
     &vg_plugin_wise2,
     &vg_plugin_wise3,
+    &vg_plugin_wise4,
     &vg_plugin_wocmp,
     &vg_plugin_wogbin,
     &vg_plugin_wolfaud,
@@ -1140,6 +1145,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_zip7,
     &vg_plugin_zip8,
     &vg_plugin_zip9,
+    &vg_plugin_zip10,
     &vg_plugin_ziploc,
     &vg_plugin_zipseq,
     &vg_plugin_zlibwrap,

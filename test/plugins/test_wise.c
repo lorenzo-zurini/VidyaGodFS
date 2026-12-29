@@ -49,6 +49,17 @@ static void raw_wise(ptest_buf *b, const unsigned char *d, size_t n)
     for (;;) { const uint8_t *q; size_t k; if (!e || dizip_more(e, &q, &k) <= 0) break; b_put(b, q, k); }
     dizip_free(e);
 }
+/* (arc-oldzip, version 4) Wise's deflate with the window carried in: win (DIZIP_WINDOW bytes) is the window before, and
+ * after it is the window the stream left */
+static void raw_wise_w(ptest_buf *b, const unsigned char *d, size_t n, uint8_t *win)
+{
+    dizip_params p = { 3, 15, 15, 1, 0, 0, 1 };
+    wpull w = { d, n, 0 };
+    dizip *e = dizip_new(&p, n, win, wpull_fn, &w);
+    for (;;) { const uint8_t *q; size_t k; if (!e || dizip_more(e, &q, &k) <= 0) break; b_put(b, q, k); }
+    if (e) memcpy(win, dizip_window(e), DIZIP_WINDOW);
+    dizip_free(e);
+}
 static int g_wise_deflate;   /* (version 3's case) files by Wise's own deflate */
 static void file(ptest_buf *b, const unsigned char *d, size_t n, int stored)
 {
@@ -176,7 +187,124 @@ int main(int argc, char **argv)
         }
         free(w.p); free(t1); free(t2);
     }
-    P = vg_plugin_find("WISE", 3);
+    /* version 4 (arc-oldzip): version 3's installer again (every exact path of version 3), then Wise's deflate with its
+     * window carried from file to file: in mode 1 (from zeros) a file whose end compares the bytes the file before left
+     * past it, and in mode 2 (the files made twice over) a first file whose end compares what the whole first pass
+     * left, as Tribes 2's setup.exe; version 3 refuses both, and does not open a WISE/4 record. */
+    {
+        const vg_plugin *P3 = vg_plugin_find("WISE", 3), *P4 = vg_plugin_find("WISE", 4);
+        CHECK(P4 != NULL && P4->version == 4);
+        unsigned char *t1 = malloc(80000);
+        static const char *const WD[] = { "wise ", "setup ", "tribes ", "install ", "wizard ", "file\n" };
+        for (size_t i = 0; i < 80000;) { const char *x = WD[ps_rnd() % 6]; while (*x && i < 80000) t1[i++] = (unsigned char)*x++; }
+        memset(t1 + 1000, 0, 24);          /* (a run of zeros early in the first file) */
+        for (int mode = 1; mode <= 2; mode++) {
+            /* the files: mode 1, a long file then a short one beginning with its last 40 bytes (searched for a cut whose
+             * stream the zero window makes otherwise); mode 2, a first file ending in three zeros, then the others */
+            size_t len[4] = { 0 }, at[4] = { 0 };
+            int found = 0;
+            for (size_t k = 0; k < 300 && !found; k++) {
+                if (mode == 1) { at[0] = 0; len[0] = 2000; at[1] = 3000; len[1] = 40000 + k * 41; at[2] = at[1] + len[1] - 40; len[2] = 200 + (k * 29) % 700; at[3] = 50000; len[3] = 5000; }
+                else { at[0] = 0; len[0] = 1500 + k * 7; at[1] = 3000; len[1] = 30000; at[2] = 40000; len[2] = 900; at[3] = 50000; len[3] = 5000; }
+                unsigned char *f0 = malloc(len[0]);
+                memcpy(f0, t1 + at[0], len[0]);
+                memset(f0 + len[0] - 3, 0, 3);
+                /* the window each file starts from: carried from zeros (and for mode 2 from a first pass) */
+                uint8_t *w = calloc(1, DIZIP_WINDOW), *wz = calloc(1, DIZIP_WINDOW);
+                ptest_buf s[4], z0 = { 0 };
+                if (mode == 2) for (int f = 0; f < 4; f++) { ptest_buf tmp = { 0 }; raw_wise_w(&tmp, f ? t1 + at[f] : f0, len[f], w); free(tmp.p); }
+                for (int f = 0; f < 4; f++) { memset(&s[f], 0, sizeof s[f]); }
+                int dep = 0;
+                for (int f = 0; f < 4; f++) {
+                    raw_wise_w(&s[f], f ? t1 + at[f] : f0, len[f], w);
+                    ptest_buf q = { 0 };
+                    memset(wz, 0, DIZIP_WINDOW);
+                    raw_wise_w(&q, f ? t1 + at[f] : f0, len[f], wz);   /* (the same file from a zero window) */
+                    if ((mode == 1 && f == 2) || (mode == 2 && f == 0)) dep = q.n != s[f].n || memcmp(q.p, s[f].p, q.n) != 0;
+                    free(q.p);
+                }
+                free(z0.p);
+                if (dep) {
+                    found = 1;
+                    ptest_buf v;
+                    ppe_make(&v, 4, 1200, NULL);
+                    for (int i = 0; i < 20; ++i) b_u32(&v, (uint32_t)ps_rnd());
+                    b_u8(&v, 8);
+                    b_put(&v, texts, 14 + 18 + 41);
+                    for (int f = 0; f < 4; f++) { b_put(&v, s[f].p, s[f].n); b_u32(&v, (uint32_t)crc32(0, f ? t1 + at[f] : f0, (uInt)len[f])); }
+                    char lab[64];
+                    snprintf(lab, sizeof lab, "wise 4, window carried (mode %d)", mode);
+                    if (P4 && ps_round_trip(P4, lab, v.p, v.n, &c, &r, 60)) {
+                        ptest_mem rm, cm;
+                        vg_reader rr = ptest_reader(&rm, r.p, r.n);
+                        CHECK(P4->record_kept(&rr) == 0);
+                        vgs_stats st;
+                        rr = ptest_reader(&rm, r.p, r.n);
+                        CHECK(vgs_record_stats("VGWISE4", &rr, &st, err, sizeof err) == VG_OK && st.raw == 0);
+                        /* the dependent file's unit carries the mode, a parameter (kind 7, body version 2) */
+                        int seen = 0;
+                        for (size_t i = 0; i + 16 < r.n; i++)
+                            if (r.p[i] == 7 && r.p[i + 1] == 2 && r.p[i + 2] == 3 && r.p[i + 3] == 15 && r.p[i + 4] == 15 && r.p[i + 8] == 4 && r.p[i + 9] == 6 && r.p[i + 10] == 32 && r.p[i + 11] == 32 && r.p[i + 12] == (unsigned)mode) seen = 1;
+                        CHECK(seen);
+                        fprintf(stderr, "  %s: %zu bytes, record %zu\n", lab, v.n, r.n);
+                        cm.p = NULL;
+                        vg_reader cr = ptest_reader(&cm, c.p, c.n);
+                        rr = ptest_reader(&rm, r.p, r.n);
+                        CHECK(P3->encoder_open(&cr, &rr, err, sizeof err) == NULL);   /* (version 3 does not open WISE/4) */
+                        free(c.p); free(r.p);
+                    }
+                    ptest_buf c3, r3;
+                    CHECK(P3 && ps_decode(P3, v.p, v.n, &c3, &r3, err) == VG_ERR);
+                    free(c3.p); free(r3.p);
+                    free(v.p);
+                }
+                for (int f = 0; f < 4; f++) free(s[f].p);
+                free(w); free(wz); free(f0);
+            }
+            CHECK(found);
+        }
+        free(t1);
+        /* version 3's installer under version 4: every exact path of version 3 */
+        ptest_buf w3;
+        ppe_make(&w3, 4, 1200, NULL);
+        for (int i = 0; i < 20; ++i) b_u32(&w3, (uint32_t)ps_rnd());
+        b_u8(&w3, 8);
+        b_put(&w3, texts, 14 + 18 + 41);
+        unsigned char *u1 = malloc(60000), *u2 = ps_bytes(3000, 1);
+        static const char *const WD2[] = { "wise ", "setup ", "amd ", "install ", "wizard ", "file\n" };
+        for (size_t i = 0; i < 60000;) { const char *x = WD2[ps_rnd() % 6]; while (*x && i < 60000) u1[i++] = (unsigned char)*x++; }
+        g_wise_deflate = 1;
+        file(&w3, u1, 60000, 0);
+        file(&w3, u2, 3000, 0);
+        /* (a file ending in three zeros after a run of zeros, made from a zero window as version 3's Wise deflate makes
+         * it: carried from the files before, its last match would be another) */
+        unsigned char *u3 = malloc(1500);
+        memcpy(u3, u1 + 7, 1500);
+        memset(u3 + 700, 0, 24);
+        memset(u3 + 1497, 0, 3);
+        {
+            uint8_t *wc = calloc(1, DIZIP_WINDOW);
+            ptest_buf q0 = { 0 }, q1 = { 0 }, tmp = { 0 }, tmp2 = { 0 };
+            raw_wise_w(&tmp, u1, 60000, wc);
+            raw_wise_w(&tmp2, u2, 3000, wc);
+            raw_wise_w(&q1, u3, 1500, wc);
+            raw_wise(&q0, u3, 1500);
+            CHECK(q0.n != q1.n || memcmp(q0.p, q1.p, q0.n) != 0);
+            free(q0.p); free(q1.p); free(tmp.p); free(tmp2.p); free(wc);
+        }
+        file(&w3, u3, 1500, 0);
+        g_wise_deflate = 0;
+        file(&w3, u1, 20000, 0);
+        free(u3);
+        if (P4 && ps_round_trip(P4, "wise 4, version 3's installer", w3.p, w3.n, &c, &r, 30)) {
+            ptest_mem rm;
+            vg_reader rr = ptest_reader(&rm, r.p, r.n);
+            CHECK(P4->record_kept(&rr) == 0);
+            free(c.p); free(r.p);
+        }
+        free(w3.p); free(u1); free(u2);
+    }
+    P = vg_plugin_find("WISE", 4);
     for (int i = 1; i < argc; ++i) {
         size_t n;
         unsigned char *x = ptest_slurp(argv[i], &n);
