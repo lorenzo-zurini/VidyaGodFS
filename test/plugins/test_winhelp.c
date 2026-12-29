@@ -4,7 +4,9 @@
  * WinHelp 3.0 style (minor 15: nothing compressed), a |TOPIC block that does not decode (|TOPIC kept as it is), two
  * names of one file; members checked against the decoded bytes; refusals (magic, size, overlapping files, a directory
  * that leads nowhere) and damaged files and records. With file arguments: each real file is made again. */
+#include "hcwlz.h"
 #include "mslz.h"
+#include "winhelp_hcw.h"
 
 #include "pcodec.h"
 #include "ppc.h"
@@ -156,7 +158,7 @@ static ptest_buf blob(int kind, size_t n) { ptest_buf b = { 0 }; unsigned char *
 
 
 /* ---- WINHELP 3 (arc-winhelp, 12-29): every exact path of versions 1 and 2, no fixes, nothing kept ---- */
-static const vg_plugin *P3;
+static const vg_plugin *P3, *P4;
 
 /* the file a[0, n) through WINHELP 3: the same content as version 1's, made again with no fix and nothing kept, the
  * versions refusing each other's records, record_kept 0 (and UINT64_MAX for a record that does not read) */
@@ -165,6 +167,8 @@ static void v3_same(const char *label, const unsigned char *a, size_t n)
     char l3[80];
     snprintf(l3, sizeof l3, "%s/v3", label);
     later_version(l3, P3, a, n, "0 fixes, 0 kept", 0.0);
+    snprintf(l3, sizeof l3, "%s/v4", label);
+    later_version(l3, P4, a, n, "0 fixes, 0 kept", 0.0);   /* (version 4 carries every exact path of version 3) */
     const vg_plugin *P1 = P;
     P = P3;
     ptest_buf c, r;
@@ -173,6 +177,18 @@ static void v3_same(const char *label, const unsigned char *a, size_t n)
     ptest_mem rm;
     vg_reader rr = ptest_reader(&rm, r.p, r.n);
     CHECK(P3->record_kept && P3->record_kept(&rr) == 0);
+    {
+        const vg_plugin *Pk = P;
+        ptest_buf c4, r4;
+        char e4[256] = "";
+        P = P4;
+        CHECK(do_decode(a, n, &c4, &r4, e4) == VG_OK && c4.n == c.n && memcmp(c4.p, c.p, c.n) == 0);
+        ptest_mem rm4;
+        vg_reader rr4 = ptest_reader(&rm4, r4.p, r4.n);
+        CHECK(P4->record_kept && P4->record_kept(&rr4) == 0);
+        P = Pk;
+        free(c4.p); free(r4.p);
+    }
     if (r.n > 40) {
         r.p[r.n - 40] ^= 0x55;   /* (in the trailer or the table) */
         vg_reader rb = ptest_reader(&rm, r.p, r.n);
@@ -434,17 +450,79 @@ static void case_v3_refusals(void)
     P = P3;
     CHECK(do_decode(a.p, a.n, &c, &rec, err) == VG_ERR && strstr(err, "refused"));
     if (!strstr(err, "refused")) fprintf(stderr, "  winhelp3-literals: %s\n", err);
+    P = P4;
+    CHECK(do_decode(a.p, a.n, &c, &rec, err) == VG_ERR && strstr(err, "refused"));
     P = P1;
     free(a.p);
     for (int i = 0; i < 2; ++i) free(f[i].data.p);
+}
+
+/* WINHELP 4: the Help Workshop's own streams (winhelp_hcw.h, compiled by hcrtf.exe 4.03 from crafted text) made again with
+ * no fix by its encoder (hcwlz.h), which versions 1 to 3 cannot do; a stream made by another encoder refused */
+static void case_v4_hcw(void)
+{
+    for (size_t t = 0; t < sizeof hcw_answers / sizeof hcw_answers[0]; ++t) {
+        hfile f[2];
+        memset(f, 0, sizeof f);
+        f[0].name = "|SYSTEM"; f[0].data = sys_file(33, 4);
+        f[1].name = "|TOPIC"; wbytes(&f[1].data, hcw_answers[t].p, hcw_answers[t].n); f[1].slack = 9;
+        ptest_buf a = build(f, 2, 2, 1024, 0, NULL), c, rec;
+        char label[64], stats[256] = "", err[256] = "";
+        snprintf(label, sizeof label, "winhelp4-hcw-%s", hcw_answers[t].name);
+        const vg_plugin *P1 = P;
+        P = P4;
+        CHECK(round_trip(label, a.p, a.n, &c, &rec, 30, stats) && strstr(stats, "by the Help Workshop's encoder") && strstr(stats, "0 fixes, 0 kept"));
+        if (!strstr(stats, "0 kept")) fprintf(stderr, "  %s: %s\n", label, stats);
+        else fprintf(stderr, "  %s: %zu bytes, record %zu: %s\n", label, a.n, rec.n, stats);
+        size_t nb = (hcw_answers[t].n + 4095) / 4096;
+        char want[64];
+        snprintf(want, sizeof want, "(%zu by the Help Workshop's encoder", nb);
+        CHECK(strstr(stats, want) != NULL);
+        ptest_mem rm;
+        vg_reader rr = ptest_reader(&rm, rec.p, rec.n);
+        CHECK(P4->record_kept(&rr) == 0);
+        free(c.p); free(rec.p);
+        /* versions 2 and 3 cannot make it with no fix */
+        P = P3;
+        CHECK(do_decode(a.p, a.n, &c, &rec, err) == VG_ERR && strstr(err, "refused"));
+        /* the same text through hcwlz directly: the stream again, byte for byte (the block's own; one block files) */
+        if (nb == 1) {
+            ptest_buf d = { 0 };
+            unsigned char *dd = malloc(70000);
+            size_t dn = 0;
+            CHECK(mslz_decode_all(MSLZ_HELP, hcw_answers[t].p + 12, hcw_answers[t].n - 12, dd, 70000, &dn) != SIZE_MAX);
+            unsigned char *lit = malloc(dn ? dn : 1);
+            memset(lit, 0, dn);
+            /* the held-out heads, as the record walk finds them (winhelp.c's help_mask): records from the block's first */
+            size_t r = (size_t)(g32(hcw_answers[t].p + 4) - 12);
+            for (unsigned g = 0; r + 21 <= dn && g < 10000; ++g) {
+                for (size_t i = r; i < r + 20; ++i) lit[i] = 1;
+                uint32_t bs = g32(dd + r), d1 = g32(dd + r + 16);
+                if (dd[r + 20] == 2) for (size_t i = r + 21; i < r + d1 && i < dn; ++i) lit[i] = 1;
+                if (bs < 21) break;
+                r += bs;
+            }
+            unsigned char *o = malloc(8192);
+            size_t m = hcwlz_encode(dd, lit, dn, dn, o, 8192);
+            CHECK(m == hcw_answers[t].n - 12 && memcmp(o, hcw_answers[t].p + 12, m) == 0);
+            /* teeth: the same bytes with no held-out heads are another stream */
+            size_t m2 = hcwlz_encode(dd, NULL, dn, dn, o, 8192);
+            CHECK(m2 != m || memcmp(o, hcw_answers[t].p + 12, m) != 0);
+            free(o); free(lit); free(dd); free(d.p);
+        }
+        P = P1;
+        free(a.p);
+        for (int i = 0; i < 2; ++i) free(f[i].data.p);
+    }
 }
 
 int main(int argc, char **argv)
 {
     P = vg_plugin_find("WINHELP", 1);
     P3 = vg_plugin_find("WINHELP", 3);
-    CHECK(P != NULL && P3 != NULL);
-    if (!P || !P3) return PTEST_DONE();
+    P4 = vg_plugin_find("WINHELP", 4);
+    CHECK(P != NULL && P3 != NULL && P4 != NULL);
+    if (!P || !P3 || !P4) return PTEST_DONE();
     if (argc > 1) {
         /* real files: WINHELP 3 (exact or refused), and version 2's record for comparison */
         const vg_plugin *P2 = vg_plugin_find("WINHELP", 2);
@@ -461,9 +539,9 @@ int main(int argc, char **argv)
                 fprintf(stderr, "  %s: %zu bytes; WINHELP 2 record %zu, kept %llu: %s\n", argv[i], n, r.n, (unsigned long long)P2->record_kept(&rr), err);
                 free(c.p); free(r.p);
             }
-            P = P3;
+            P = P4;
             if (do_decode(a, n, &c, &r, err) == VG_OK) { free(c.p); free(r.p); real_file(argv[i], NULL); }
-            else fprintf(stderr, "  %s: WINHELP 3: %s\n", argv[i], err);
+            else fprintf(stderr, "  %s: WINHELP 4: %s\n", argv[i], err);
             free(a);
         }
         return PTEST_DONE();
@@ -476,5 +554,6 @@ int main(int argc, char **argv)
     case_one_block();
     case_v2_tree();
     case_v3_refusals();
+    case_v4_hcw();
     return PTEST_DONE();
 }

@@ -612,6 +612,7 @@ extern const vg_plugin vg_plugin_rar9;
 /* (end arc-rarexact) */
 /* arc-winhelp */
 extern const vg_plugin vg_plugin_winhelp3;
+extern const vg_plugin vg_plugin_winhelp4;
 /* (end arc-winhelp) */
 /* (end archives-1221) */
 const vg_plugin *const vg_plugins[] = {
@@ -1020,7 +1021,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_wim,
     &vg_plugin_winhelp,
     &vg_plugin_winhelp2,
-    /* arc-winhelp */ &vg_plugin_winhelp3, /* (end arc-winhelp) */
+    /* arc-winhelp */ &vg_plugin_winhelp3, &vg_plugin_winhelp4, /* (end arc-winhelp) */
     &vg_plugin_wise,
     &vg_plugin_wise2,
     &vg_plugin_wocmp,

@@ -15849,6 +15849,12 @@ TEST(arc_codecs2_b_through_the_host) {
             vg_reader Rr = PcReader(X3.R);
             CHECK(W3->record_kept(&Rr) == 0);
         }
+        // WINHELP 4 (arc-winhelp, 12-29): the same file, the same content, nothing kept (version 2's predictor carried)
+        NxCoded X4 = NxRound("WINHELP", 4, H);
+        CHECK(X4.Ok && X4.C == X.C);
+        const vg_plugin *W4 = vg_plugin_find("WINHELP", 4);
+        CHECK(W4 && W4->record_kept);
+        if (X4.Ok && W4 && W4->record_kept) { vg_reader Rr4 = PcReader(X4.R); CHECK(W4->record_kept(&Rr4) == 0); }
     }
 }
 
