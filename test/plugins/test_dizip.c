@@ -318,6 +318,51 @@ static void case_unit(void)
     }
 }
 
+/* (CAB 11) MSZIP reading a byte past each block's end (ms_past) and warmed up from several blocks: a block made from
+ * every block before it equals the continuous run, block for block; a trap at a block's end (its last 6 bytes seen
+ * twice before, followed by 0x03 far back and by something else nearer) is decided by the byte read; histories of more
+ * than one block only with ms_past; ms_past only for MSZIP and only up to 256. */
+static void case_ms_past(void)
+{
+    const size_t NB = 4, N = NB * 32768 + 9000;
+    unsigned char *d = malloc(N);
+    memcpy(d, inputs[0], N < INPUT[0].n ? N : INPUT[0].n);
+    static const unsigned char T[6] = { 'Q', 'W', 'E', 'R', 'T', 'Y' };
+    for (size_t s = 0; s + 32768 <= N; s += 32768) {
+        memcpy(d + s + 1000, T, 6); d[s + 1006] = 0x03;
+        memcpy(d + s + 30000, T, 6); d[s + 30006] = 0x5A;
+        d[s + 32768 - 7] = (unsigned char)(0x80 + s / 32768);
+        memcpy(d + s + 32768 - 6, T, 6);
+    }
+    for (uint32_t past = 1; past <= 4; past += 3) {
+        dizip_params p = { 9, 15, 15, 0, 0, 1, 0, past };
+        size_t cn = 0;
+        unsigned char *cont = encode(&p, d, N, &cn);
+        ptest_buf all = { 0 };
+        int ok = cont != NULL;
+        for (size_t k = 0; ok && k * 32768 < N; k++) {
+            size_t len = N - k * 32768 < 32768 ? N - k * 32768 : 32768, n = 0;
+            unsigned char *s = encode_hist(&p, d, k * 32768, len, &n);
+            if (!s) { ok = 0; break; }
+            b_put(&all, s, n);
+            free(s);
+        }
+        CHECK(ok && all.n == cn && memcmp(all.p, cont, cn) == 0);
+        free(all.p); free(cont);
+    }
+    /* the trap: the byte read decides block 1's last match */
+    dizip_params p3 = { 9, 15, 15, 0, 0, 1, 0, 0x03 + 1 }, p0 = { 9, 15, 15, 0, 0, 1, 0, 0x00 + 1 };
+    size_t n3 = 0, n0 = 0;
+    unsigned char *s3 = encode_hist(&p3, d, 32768, 32768, &n3), *s0 = encode_hist(&p0, d, 32768, 32768, &n0);
+    CHECK(s3 && s0 && (n3 != n0 || memcmp(s3, s0, n3) != 0));
+    free(s3); free(s0);
+    dizip_params bad1 = { 6, 15, 15, 0, 0, 0, 0, 4 }, bad2 = { 9, 15, 15, 0, 0, 1, 0, 257 }, stale = { 9, 15, 15, 0, 0, 1, 0, 0 };
+    CHECK(!dizip_makes(&bad1) && !dizip_makes(&bad2));
+    CHECK(dizip_new_hist(&stale, 2 * 32768, 10, NULL, mpull_fn, NULL) == NULL);   /* (several blocks of warm-up: with ms_past) */
+    fprintf(stderr, "  MSZIP with the byte past the ends: warmed up from every block before = the continuous run; the trap decided\n");
+    free(d);
+}
+
 int main(int argc, char **argv)
 {
     if (argc == 4 && !strcmp(argv[1], "--dump")) {
@@ -337,6 +382,8 @@ int main(int argc, char **argv)
     case_snapshots();
     fprintf(stderr, "the units (kinds 7 and 8)\n");
     case_unit();
+    fprintf(stderr, "MSZIP's byte past the ends and longer warm-ups (CAB 11)\n");
+    case_ms_past();
     for (int k = 0; k < NIN; k++) free(inputs[k]);
     return PTEST_DONE();
 }
