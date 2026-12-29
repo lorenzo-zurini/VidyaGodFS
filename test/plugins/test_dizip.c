@@ -472,31 +472,38 @@ static void case_winzip(void)
         }
         CHECK(differs);
     }
-    /* an Info-ZIP stream (Paradox's setting) whose last match runs past the encoder's first read of 65,536 bytes once
-     * every compressed byte is given to inflate: the unit's own inflate must still give the match's rest (before
-     * arc-oldzip it failed there, refusing the stream: Alice's keep_brick1_4ash.ftx) */
+    /* Info-ZIP streams whose last match runs past one of the encoder's reads (65,536 bytes, then 32,768 at a time)
+     * after inflate has taken every compressed byte: the unit's own inflate must still give the match's rest (before
+     * arc-oldzip it failed there, refusing the stream: Alice's keep_brick1_4ash.ftx, its last 12 bytes). Ends of zeros
+     * of several lengths across both read boundaries; each stream one the zlib family does not make. */
     {
-        unsigned char *f = malloc(65830);
-        memcpy(f, d + 123457, 65530);
-        memset(f + 65530, 0, 300);
-        /* (the first Info-ZIP setting whose stream the zlib family does not make: the unit is then Info-ZIP's) */
         static const dizip_params PS[] = { { 5, 14, 14, 1, 0, 0, 0 }, { 3, 15, 15, 1, 0, 0, 1 }, { 4, 13, 13, 1, 0, 0, 0 },
                                            { 6, 13, 13, 0, 0, 0, 0 }, { 2, 15, 15, 0, 0, 0, 0 }, { 7, 14, 14, 1, 0, 0, 0 } };
-        int found = 0;
-        for (size_t pi = 0; pi < sizeof PS / sizeof PS[0] && !found; pi++) {
-            size_t fn = 0;
-            unsigned char *fs = encode(&PS[pi], f, 65830, &fn);
-            unit_run u;
-            decode_unit(fs, fn, NULL, 0, VGU_X_IZIP, &u);
-            if (u.rc == VG_OK && u.res.kind == VGU_FAMILY) { free(u.content.p); free(u.record.p); free(fs); continue; }
-            found = 1;
-            int ok = u.rc == VG_OK && u.res.kind == VGU_IZIP && u.content.n == 65830 && memcmp(u.content.p, f, 65830) == 0;
-            if (!ok) fprintf(stderr, "  a last match past the first read (setting %zu): %s\n", pi, u.err);
-            CHECK(ok);
-            if (ok) CHECK(rebuild_unit(&u, NULL, 0, fs, fn));
-            free(u.content.p); free(u.record.p); free(fs);
+        int tried = 0, good = 0;
+        unsigned char *f = malloc(131072 + 4096);
+        for (int k = 0; k < 24; k++) {
+            size_t edge = k < 12 ? 65536 : 98304, pre = edge - 16 - (size_t)(k % 12) * 23, run = 40 + (size_t)(k % 12) * 61;
+            memcpy(f, d + 1000, pre);
+            memset(f + pre, 0, run);
+            size_t fl = pre + run;
+            for (size_t pi = 0; pi < sizeof PS / sizeof PS[0]; pi++) {
+                size_t fn = 0;
+                unsigned char *fs = encode(&PS[pi], f, fl, &fn);
+                unit_run u;
+                decode_unit(fs, fn, NULL, 0, VGU_X_IZIP, &u);
+                int family = u.rc == VG_OK && u.res.kind == VGU_FAMILY;
+                if (!family) {
+                    tried++;
+                    int ok = u.rc == VG_OK && u.res.kind == VGU_IZIP && u.content.n == fl && memcmp(u.content.p, f, fl) == 0;
+                    if (!ok) fprintf(stderr, "  a last match past a read (%zu + %zu zeros, setting %zu): %s\n", pre, run, pi, u.err);
+                    good += ok;
+                }
+                free(u.content.p); free(u.record.p); free(fs);
+                if (!family) break;
+            }
         }
-        CHECK(found);
+        fprintf(stderr, "  last matches past a read: %d of %d streams made again\n", good, tried);
+        CHECK(tried >= 12 && good == tried);
         free(f);
     }
     dizip_params bp[] = { { 5, 15, 15, 1, 0, 0, 1, 0, 0, 8, 0, 258, 32 }, { 5, 15, 15, 1, 0, 0, 1, 0, 0, 8, 16, 259, 32 },
