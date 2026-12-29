@@ -1100,7 +1100,9 @@ static void test_cab10(void)
     uint8_t *cab = make_cab(fo, 3, fi, 3, &o, &n);
     rt R; memset(&R, 0, sizeof R);
     P = C10;
-    if (roundtrip(cab, n, "CAB 10: Microsoft, zlib and stored folders", 0, 64, &R)) {
+    int made10 = roundtrip(cab, n, "CAB 10: Microsoft, zlib and stored folders", 0, 64, &R);
+    CHECK(made10);
+    if (made10) {
         CHECK(member_is(&R, "dx/text.dll", text, N) && member_is(&R, "dx/mix.inf", mix, N));
         ptest_mem km;
         vg_reader kr = ptest_reader(&km, R.r.p, R.r.n);
@@ -1181,7 +1183,9 @@ static void test_cab11(void)
         uint8_t *cab = make_cab(fo, 2, fi, 2, &o, &n);
         rt R; memset(&R, 0, sizeof R);
         P = C11;
-        if (roundtrip(cab, n, pv ? "CAB 11: 0x00 past the ends" : "CAB 11: 0x03 past the ends", 0, 64, &R)) {
+        int made = roundtrip(cab, n, pv ? "CAB 11: 0x00 past the ends" : "CAB 11: 0x03 past the ends", 0, 64, &R);
+        CHECK(made);
+        if (made) {
             CHECK(member_is(&R, "dx/bda.ax", text, N) && member_is(&R, "dx/bda.inf", mix, N));
             ptest_mem km;
             vg_reader kr = ptest_reader(&km, R.r.p, R.r.n);
