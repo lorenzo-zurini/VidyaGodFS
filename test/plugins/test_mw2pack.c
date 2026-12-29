@@ -236,6 +236,110 @@ static void case_v3(void)
     free(b.p); free(a.p);
 }
 
+/* version 4 (arc-lzss3, the no fallback ruling): exact only. A database of LZSS.C's own streams and stored entries is
+ * made again with a record of layout only (record_kept 0, one pad byte per stream); version 3's exact cases (the stored
+ * entries, LZSS.C's streams, a pad) carry over; another encoder's stream refuses the whole file, counted and named. */
+static ptest_buf make_db4(int greedy_at, unsigned pad)
+{
+    ptest_buf a = { 0 }, body = { 0 };
+    unsigned char wav[200], rec110[50];
+    memcpy(wav, "RIFF", 4); p32(wav + 4, 192); memcpy(wav + 8, "WAVEfmt ", 8);
+    for (int i = 16; i < 200; ++i) wav[i] = (unsigned char)(i * 13);
+    memcpy(rec110, "1.10", 4);
+    for (int i = 4; i < 50; ++i) rec110[i] = (unsigned char)(i < 20 ? 0 : 'a' + i % 26);
+    uint32_t offs[6];
+    const uint32_t te = 4 + 4 * 6;
+    const size_t sz[6] = { 4000, 0, 3000, 0, 0, 2500 }, from[6] = { 0, 0, 1000, 0, 0, 2000 };
+    for (int i = 0; i < 6; ++i) {
+        offs[i] = te + (uint32_t)body.n;
+        if (i == 1) wbytes(&body, wav, sizeof wav);
+        else if (i == 3) wbytes(&body, rec110, sizeof rec110);
+        else if (i == 4) { /* an empty entry */ }
+        else {
+            w32(&body, (uint32_t)sz[i]);
+            if (i == greedy_at) pack(&body, D + from[i], sz[i], 0);
+            else pack_okumura(&body, D + from[i], sz[i], i == 5 ? pad : 0);
+        }
+    }
+    w32(&a, 6);
+    for (int i = 0; i < 6; ++i) w32(&a, offs[i]);
+    wbytes(&a, body.p, body.n);
+    free(body.p);
+    return a;
+}
+
+static void case_v4(void)
+{
+    const vg_plugin *v3 = vg_plugin_find("MW2PACK", 3);
+    P = vg_plugin_find("MW2PACK", 4);
+    CHECK(P && v3 && P->decode && P->record_kept);
+    if (!P || !v3) return;
+    char err[256] = "", stats[256] = "";
+    /* LZSS.C's streams (one with its last flag byte's unused bits set) and stored entries: made again, layout only */
+    for (int k = 0; k < 2; ++k) {
+        ptest_buf a = make_db4(-1, k ? 0xC0 : 0);
+        ptest_mem m;
+        vg_reader rd = ptest_reader(&m, a.p, a.n);
+        CHECK(P->recognise(&rd) == 1);
+        listing l;
+        CHECK(do_list(a.p, a.n, &l, err) == VG_OK && l.n == 6 && l.order_ok);
+        ptest_buf c, rec;
+        CHECK(round_trip("mw2-v4", a.p, a.n, &c, &rec, 60, stats));
+        if (!strstr(stats, "6 entries, 3 stored, 3 packed by LZSS.C")) { CHECK(0); fprintf(stderr, "  %s\n", stats); }
+        check_member(&l, &c, "00.pcx", D, 4000);
+        check_member(&l, &c, "02.pcx", D + 1000, 3000);
+        check_member(&l, &c, "05.bin", D + 2000, 2500);
+        CHECK(c.n == 4000 + 200 + 3000 + 50 + 2500);
+        ptest_mem rm;
+        vg_reader rr = ptest_reader(&rm, rec.p, rec.n);
+        CHECK(P->record_kept(&rr) == 0);
+        /* the record: the table, the sizes, three pad bytes and segrec's own table and trailer, nothing per item */
+        CHECK(rec.n < 4 + 4 * 6 + 3 * 4 + 3 + 64 + 64);
+        /* version 3 reads none of version 4's records, version 4 none of version 3's */
+        ptest_mem cm;
+        vg_reader cr = ptest_reader(&cm, c.p, c.n);
+        rr = ptest_reader(&rm, rec.p, rec.n);
+        CHECK(v3->encoded_size(&cr, &rr, err, sizeof err) == UINT64_MAX);
+        ptest_buf c3, r3;
+        const vg_plugin *v4 = P;
+        P = v3;
+        CHECK(do_decode(a.p, a.n, &c3, &r3, err) == VG_OK);
+        P = v4;
+        cr = ptest_reader(&cm, c3.p, c3.n);
+        rr = ptest_reader(&rm, r3.p, r3.n);
+        CHECK(P->encoded_size(&cr, &rr, err, sizeof err) == UINT64_MAX && P->encoder_open(&cr, &rr, err, sizeof err) == NULL);
+        CHECK(P->record_kept(&rr) == UINT64_MAX);
+        free(c3.p); free(r3.p);
+        if (!k) { fuzz_archive("mw2-v4", a.p, a.n, 90); fuzz_record("mw2-v4", a.p, a.n, 200); }
+        free_listing(&l); free(c.p); free(rec.p); free(a.p);
+    }
+    /* version 2's and 3's exact cases: the sets of LZSS.C's streams (pad bits too) */
+    const size_t sizes[3] = { 9000, 5000, 3001 };
+    for (int k = 0; k < 2; ++k) {
+        ptest_buf a = make_set_v(sizes, 3, -1, 1, k ? 0xA0 : 0);
+        ptest_buf c, rec;
+        CHECK(round_trip("mw2-v4-set", a.p, a.n, &c, &rec, 30, stats));
+        if (!strstr(stats, "3 entries, 0 stored, 3 packed by LZSS.C")) { CHECK(0); fprintf(stderr, "  %s\n", stats); }
+        free(c.p); free(rec.p); free(a.p);
+    }
+    /* another encoder's stream (greedy over the whole ring) in entry 2: the file is refused, the entry named */
+    {
+        ptest_buf a = make_db4(2, 0), c, rec;
+        CHECK(do_decode(a.p, a.n, &c, &rec, err) == VG_ERR);
+        if (!strstr(err, "1 of 3 packed entries are not LZSS.C's own streams (the first: entry 2)")) { CHECK(0); fprintf(stderr, "  %s\n", err); }
+        /* version 3 still keeps it (its corrections): the old version is unchanged */
+        P = v3;
+        CHECK(do_decode(a.p, a.n, &c, &rec, err) == VG_OK);
+        free(c.p); free(rec.p);
+        P = vg_plugin_find("MW2PACK", 4);
+        free(a.p);
+        const size_t s3[3] = { 9000, 5000, 3000 };
+        ptest_buf g = make_set(s3, 3, -1);
+        CHECK(do_decode(g.p, g.n, &c, &rec, err) == VG_ERR && strstr(err, "of 3 packed entries are not LZSS.C"));
+        free(g.p);
+    }
+}
+
 int main(int argc, char **argv)
 {
     /* a PCX-like start (0A first), zero runs, repeats and noise */
@@ -299,6 +403,8 @@ int main(int argc, char **argv)
     case_v2();
     fprintf(stderr, "MW2PACK 3\n");
     case_v3();
+    fprintf(stderr, "MW2PACK 4\n");
+    case_v4();
     for (int i = 1; i < argc; ++i) real_file(argv[i], NULL);
     return PTEST_DONE();
 }

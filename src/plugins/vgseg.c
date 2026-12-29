@@ -6,6 +6,7 @@
 #include "dizip.h"
 #include "lzmodel.h"
 #include "yaz0nx.h"
+#include "yaz0mk8.h"
 #include "zfamily.h"
 
 #include <zlib.h>
@@ -21,7 +22,8 @@
 #define F_YFAM 64u
 #define F_YMOD 128u   /* a Yaz0 stream's ops as the LZ model's body (vgs_decode_m with lzmodel set) */
 #define F_YNX 256u   /* a Yaz0 stream Nintendo's Wii U / Switch encoder makes again (yaz0nx.h; vgs_decode_m, lzmodel bit 1) */
-#define F_ALL 511u
+#define F_YMK8 512u   /* a Yaz0 stream Mario Kart 8 Deluxe's run-time encoder makes again (yaz0mk8.h; lzmodel bit 6, arc-lzss3) */
+#define F_ALL 1023u
 #define INDEX_MAX (512ull << 20)
 #define CP_FIELDS 7
 
@@ -443,11 +445,12 @@ static int load_layout(const char *magic, const char *who, const vg_reader *reco
         } else if (kind == VGS_DEFLATE) {
             if (q->used == 0 || q->used > q->n || q->unit_n == 0) { bad = 1; break; }
         } else if (kind == VGS_YAZ0) {
-            if (q->used < 16 || q->used > q->n || q->unit_n > q->used - 16 || ((q->flags & (F_YFAM | F_YNX)) && q->unit_n)) { bad = 1; break; }
+            if (q->used < 16 || q->used > q->n || q->unit_n > q->used - 16 || ((q->flags & (F_YFAM | F_YNX | F_YMK8)) && q->unit_n)) { bad = 1; break; }
         }
         if ((q->flags & F_YFAM) && kind != VGS_YAZ0) { bad = 1; break; }
         if ((q->flags & F_YMOD) && (kind != VGS_YAZ0 || (q->flags & F_YFAM) || q->unit_n < 8)) { bad = 1; break; }
         if ((q->flags & F_YNX) && (kind != VGS_YAZ0 || (q->flags & (F_YFAM | F_YMOD)))) { bad = 1; break; }
+        if ((q->flags & F_YMK8) && (kind != VGS_YAZ0 || (q->flags & (F_YFAM | F_YMOD | F_YNX)))) { bad = 1; break; }
         if (kind == VGS_ZLIB || kind == VGS_DEFLATE) {
             if (iv(ix, n, &i, &ncp) || ncp > (ix_n - i) / CP_FIELDS) { bad = 1; break; }
             for (uint64_t c = 0; c < ncp * CP_FIELDS; ++c) { uint64_t v; if (iv(ix, n, &i, &v)) { bad = 1; break; } }
@@ -661,7 +664,8 @@ static int piece_read(senc *e, uint64_t i, uint64_t off, unsigned char *o, size_
                      lzm_build(e->lzx, LZM_YAZ0, hdr_ops + 16, (size_t)q->unit_n, d, 0, dec, s, (size_t)q->used, why, sizeof why) == 0 &&
                      memcmp(s, hdr_ops, 16) == 0;
             } else if (ok) {
-                ok = (q->flags & F_YNX)    ? yaz0nx_encode(hdr_ops, d, (size_t)dec, s, (size_t)q->used, NULL) == q->used
+                ok = (q->flags & F_YMK8)   ? yaz0mk8_encode(hdr_ops, d, (size_t)dec, s, (size_t)q->used, NULL) == q->used
+                   : (q->flags & F_YNX)    ? yaz0nx_encode(hdr_ops, d, (size_t)dec, s, (size_t)q->used, NULL) == q->used
                    : (q->flags & F_YFAM) ? yaz0_nintendo(hdr_ops, d, (size_t)dec, s, (size_t)q->used + 1, NULL) == q->used
                                          : vgs_yaz0_rebuild(hdr_ops, hdr_ops + 16, (size_t)q->unit_n, d, (size_t)dec, s, (size_t)q->used) == VG_OK;
             }
@@ -1049,6 +1053,16 @@ int vgs_decode_m(const vg_reader *c, const vgs_plan *plan, const char *magic, co
              * flag 256 give it that byte, so a stream ending so is the family's too; earlier ones decide as they did) */
             if (ok && yaz0_nintendo(ysrc, ydst, dn, yre, (lzmodel & 2) ? u + 1 : u, ysrc) == u) { flags |= F_YFAM; opsn = 0; st.yaz0_family++; }
             else if (ok && (lzmodel & 2) && yaz0nx_encode(ysrc, ydst, dn, yre, u, ysrc) == u) { flags |= F_YNX; opsn = 0; st.yaz0_nx++; }
+            /* (lzmodel bit 6, arc-lzss3 12-30: Mario Kart 8 Deluxe's run-time encoder) */
+            else if (ok && (lzmodel & 64) && yaz0mk8_encode(ysrc, ydst, dn, yre, u, ysrc) == u) { flags |= F_YMK8; opsn = 0; st.yaz0_mk8++; }
+            /* (lzmodel bit 5, arc-lzss3 12-29: Yaz0 pieces exact only, the no fallback ruling: a stream that decodes but
+             * that no Nintendo encoder here makes again refuses the container; one that does not decode stays RAW, the
+             * damage kept as shipped) */
+            if (ok && (lzmodel & 32) && !(flags & (F_YFAM | F_YNX | F_YMK8))) {
+                seterr(err, errlen, "%s: the Yaz0 stream at byte %llu (piece %zu): no exact encoder makes it (Nintendo's two tried)",
+                       who, (unsigned long long)q->at, i);
+                goto done;
+            }
             if (ok && lzmodel && opsn) {
                 /* the model's body in the ops' place when it makes the stream again in fewer bytes (its ops: the
                  * header then these) */
@@ -1364,7 +1378,7 @@ int vgs_record_stats(const char *magic, const vg_reader *record, vgs_stats *st, 
         case VGS_DEFLATE:
             if (k == VGU_FAMILY) st->deflate_family++; else if (k == VGU_MODEL) st->deflate_model++; else if (k == VGU_7Z) st->z7++; else st->deflate_tokens++;
             break;
-        case VGS_YAZ0: st->yaz0++; if (q->flags & F_YFAM) st->yaz0_family++; if (q->flags & F_YMOD) st->yaz0_model++; if (q->flags & F_YNX) st->yaz0_nx++; break;
+        case VGS_YAZ0: st->yaz0++; if (q->flags & F_YFAM) st->yaz0_family++; if (q->flags & F_YMOD) st->yaz0_model++; if (q->flags & F_YNX) st->yaz0_nx++; if (q->flags & F_YMK8) st->yaz0_mk8++; break;
         default: st->raw++; break;
         }
         if (kind != VGS_RAW && kind != VGS_STORED && q->pad) st->padded++;
@@ -1393,7 +1407,7 @@ uint64_t vgs_record_kept(const char *magic, const vg_reader *record)
         if (kind == VGS_ZLIB || kind == VGS_DEFLATE) {
             x = vgu_record_kept(record, q->body_at + (kind == VGS_ZLIB ? 2 : 0), q->unit_n);
             if (x == UINT64_MAX) { sum = UINT64_MAX; break; }
-        } else if (kind == VGS_YAZ0) x = (q->flags & (F_YFAM | F_YNX)) ? 0 : q->unit_n;
+        } else if (kind == VGS_YAZ0) x = (q->flags & (F_YFAM | F_YNX | F_YMK8)) ? 0 : q->unit_n;
         else if (kind == VGS_RAW) x = q->n;
         sum += x;
     }

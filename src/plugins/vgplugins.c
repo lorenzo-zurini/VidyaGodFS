@@ -712,6 +712,11 @@ extern const vg_plugin vg_plugin_re2bin3;
 extern const vg_plugin vg_plugin_re3sld2;
 extern const vg_plugin vg_plugin_rofs3;
 /* (end arc-capcom) */
+/* arc-lzss3 */
+extern const vg_plugin vg_plugin_mk8ghost2;
+extern const vg_plugin vg_plugin_mk8ghost3;
+extern const vg_plugin vg_plugin_mw2pack4;
+/* (end arc-lzss3) */
 /* (end archives-1221) */
 const vg_plugin *const vg_plugins[] = {
     &vg_plugin_acbao,
@@ -968,6 +973,8 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_maxispak,
     &vg_plugin_mjz,
     &vg_plugin_mk8ghost,
+    &vg_plugin_mk8ghost2,
+    &vg_plugin_mk8ghost3,
     &vg_plugin_mohawk,
     &vg_plugin_molebox,
     &vg_plugin_mopa,
@@ -980,6 +987,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_mw2pack,
     &vg_plugin_mw2pack2,
     &vg_plugin_mw2pack3,
+    &vg_plugin_mw2pack4,
     &vg_plugin_mw2proj,
     &vg_plugin_mw4vbd,
     &vg_plugin_mw4vbd2,
