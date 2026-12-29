@@ -19947,3 +19947,58 @@ TEST(arc_lzmazoo_nsis2_max_mode_through_the_host) {
     NxCoded Y = NxRound("NSIS", 1, F);
     CHECK(Y.Ok && Y.R.size() > Z.size() / 2);   // version 1: the stream kept
 }
+
+// ==========================================================================
+// arc-lzmazoo: SEVENZIP 6 through the host. A 7z archive of one LZMA folder whose stream is in 7-Zip 2.30's max mode
+// (lzma_7z230max_encode: a=2, BT4B, fast bytes 255, as FEAD's NoShrink payloads), over text with long runs of zeros:
+// SEVENZIP 6 makes it again with a record of the header and the coder's properties (record_kept 0) and CodedSource gives
+// it back bit for bit; SEVENZIP 5 keeps the stream.
+// ==========================================================================
+TEST(arc_lzmazoo_sevenzip6_7z230_max_mode_through_the_host) {
+    std::vector<uint8_t> In = AcText(70000, 53);
+    for (size_t I = 5000; I + 700 < In.size(); I += 9000) std::fill(In.begin() + long(I), In.begin() + long(I + 300 + I % 400), uint8_t(0));
+    auto ReadVec = [](void *Cx, uint64_t At, void *Buf, size_t N) { std::memcpy(Buf, static_cast<std::vector<uint8_t> *>(Cx)->data() + At, N); return VG_OK; };
+    std::vector<uint8_t> Pk(In.size() + 4096);
+    size_t Pn = Pk.size();
+    uint8_t Pr[5];
+    CHECK(lzma_7z230max_encode(In.data(), In.size(), 1u << 20, 3, 0, 2, 255, 0, Pr, Pk.data(), &Pn) == 0);
+    Pk.resize(Pn);
+    auto Num = [](std::vector<uint8_t> &H, uint64_t V) {
+        if (V < 0x80) H.push_back(uint8_t(V));
+        else if (V < 0x4000) { H.push_back(uint8_t(0x80 | V >> 8)); H.push_back(uint8_t(V)); }
+        else { H.push_back(uint8_t(0xC0 | V >> 16)); H.push_back(uint8_t(V)); H.push_back(uint8_t(V >> 8)); }
+    };
+    std::vector<uint8_t> A = { '7', 'z', 0xBC, 0xAF, 0x27, 0x1C, 0, 4 };
+    A.resize(32);
+    A.insert(A.end(), Pk.begin(), Pk.end());
+    std::vector<uint8_t> H = { 0x01, 0x04, 0x06, 0x00, 0x01, 0x09 };
+    Num(H, Pk.size()); H.push_back(0x00);
+    // one folder, one coder: LZMA (03 01 01) with its five properties
+    H.insert(H.end(), { 0x07, 0x0B, 0x01, 0x00, 0x01, 0x23, 0x03, 0x01, 0x01, 0x05 });
+    H.insert(H.end(), Pr, Pr + 5);
+    H.push_back(0x0C); Num(H, In.size()); H.push_back(0x00); H.push_back(0x00);
+    H.insert(H.end(), { 0x05, 0x01, 0x11 });
+    std::vector<uint8_t> Nm = { 0 };
+    for (const char *S = "payload.bin"; *S; ++S) { Nm.push_back(uint8_t(*S)); Nm.push_back(0); }
+    Nm.push_back(0); Nm.push_back(0);
+    Num(H, Nm.size()); H.insert(H.end(), Nm.begin(), Nm.end()); H.push_back(0x00); H.push_back(0x00);
+    std::vector<uint8_t> Sh;
+    const uint64_t Off = A.size() - 32;
+    for (int I = 0; I < 8; ++I) Sh.push_back(uint8_t(Off >> (8 * I)));
+    for (int I = 0; I < 8; ++I) Sh.push_back(uint8_t(uint64_t(H.size()) >> (8 * I)));
+    AiU32(Sh, uint32_t(crc32(0, H.data(), uInt(H.size()))));
+    std::vector<uint8_t> Sc;
+    AiU32(Sc, uint32_t(crc32(0, Sh.data(), 20)));
+    std::copy(Sc.begin(), Sc.end(), A.begin() + 8);
+    std::copy(Sh.begin(), Sh.end(), A.begin() + 12);
+    A.insert(A.end(), H.begin(), H.end());
+    NxCoded X = NxRound("SEVENZIP", 6, A);
+    const plugins::Member *M = NxFind(X.Ms, "payload.bin");
+    CHECK(X.Ok && M && M->size == In.size() && X.C == In);
+    CHECK(X.R.size() < 300 + H.size() && X.R.size() >= 64 && std::memcmp(X.R.data() + X.R.size() - 64, "VGSEVZ06", 8) == 0);
+    const vg_plugin *S6 = plugins::Find("SEVENZIP", 6);
+    CHECK(S6 && S6->record_kept);
+    if (S6 && S6->record_kept) { vg_reader Rr{ &X.R, X.R.size(), ReadVec }; CHECK(S6->record_kept(&Rr) == 0); }
+    NxCoded Y = NxRound("SEVENZIP", 5, A);
+    CHECK(Y.Ok && Y.R.size() > Pk.size());   // version 5: the stream kept
+}
