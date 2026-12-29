@@ -7,6 +7,10 @@
  *   1  records: 32-byte records of small integers with runs of zeros (binary data: long chains of equal and colliding
  *      trigrams, the budget's groups and the "one more entry" rule)
  *   2  mixed: blocks of words, records and noise (slides of the 31,744-byte buffer, far matches near the window's edge)
+ *   3  planted: a de Bruijn sequence of order 3 over 64 symbols (no trigram twice: no match at all) with one 24-byte
+ *      string planted at n - 400 and again `seed` bytes before it (the window's end-of-file cap: 26,107 in -m1,
+ *      26,619 in -jm and -jm1)
+ *   4  planted 3: the same with a 3-byte string (a match of 3 is not taken farther than 16,385 back)
  */
 #ifndef ARJKAT_H
 #define ARJKAT_H
@@ -48,10 +52,36 @@ static void kat_records(unsigned char *o, size_t n, uint32_t *x)
     }
 }
 
+/* a de Bruijn sequence B(64, 3) of symbols 64-127 into o[0, n) (n at most 262,144) */
+static void kat_debruijn(unsigned char *o, size_t n)
+{
+    unsigned char a[16] = { 0 };
+    size_t k = 0;
+    /* the standard recursion, made iterative (Lyndon words of length dividing 3, in order) */
+    int t = 1;
+    a[0] = 0;
+    for (;;) {
+        if (3 % t == 0) for (int j = 1; j <= t && k < n; ++j) o[k++] = (unsigned char)(64 + a[j]);
+        /* next Lyndon word (Duval) */
+        for (int j = t + 1; j <= 3; ++j) a[j] = a[j - t];
+        t = 3;
+        while (t > 0 && a[t] == 63) --t;
+        if (t == 0) break;
+        a[t]++;
+    }
+    while (k < n) { o[k] = (unsigned char)(64 + k % 64); ++k; }
+}
+
 /* fills o[0, n) with kind's bytes from seed */
 static void kat_input(int kind, uint32_t seed, unsigned char *o, size_t n)
 {
     uint32_t x = seed * 2654435761u + 1;
+    if (kind == 3 || kind == 4) {
+        kat_debruijn(o, n);
+        size_t p = n - 400, q = p - seed;
+        for (int i = 0; i < (kind == 3 ? 24 : 3); ++i) o[q + (size_t)i] = o[p + (size_t)i] = (unsigned char)(200 + (i * 7) % 56);
+        return;
+    }
     if (kind == 0) { kat_words(o, n, &x); return; }
     if (kind == 1) { kat_records(o, n, &x); return; }
     size_t k = 0;

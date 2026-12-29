@@ -348,6 +348,14 @@ static const struct kat { int kind; uint32_t seed; size_t n; unsigned group, dep
     { 2, 5u, 120000, 6,  512, 27136,  80664, 0x0f10aae6u },   /* ARJ 2.50a -m1 -jm1, M120K */
     { 2, 6u,  16383, 6,  512, 27136,   6688, 0x38b59742u },   /* ARJ 2.50a -m1 -jm1, M16383 */
     { 1, 8u,  31744, 6,  512, 27136,  10318, 0x197d0622u },   /* ARJ 2.50a -m1 -jm1, R31744 */
+    /* planted matches at the boundaries (kinds 3 and 4): the end-of-file cap, the far length-3 limit */
+    { 3, 26107u, 100000, 4,  256, 26624,  64250, 0x87a15a1au },   /* ARJ 2.41a -m1: 26,107 back taken */
+    { 3, 26108u, 100000, 4,  256, 26624,  64258, 0x9b35b6e7u },   /* ARJ 2.41a -m1: 26,108 back not */
+    { 4, 16385u, 100000, 4,  256, 26624,  64256, 0xa9f72f4du },   /* ARJ 2.41a -m1: a 3 at 16,385 taken */
+    { 4, 16386u, 100000, 4,  256, 26624,  64260, 0x632609f5u },   /* ARJ 2.41a -m1: a 3 at 16,386 not */
+    { 3, 26619u, 100000, 4, 3000, 27136,  64250, 0xbb151d91u },   /* ARJ 2.41a -m1 -jm: 26,619 back taken */
+    { 3, 26620u, 100000, 4, 3000, 27136,  64258, 0x5d867938u },   /* ARJ 2.41a -m1 -jm: 26,620 back not */
+    { 3, 26108u, 100000, 6,  260, 26624,  64258, 0x9b35b6e7u },   /* ARJ 2.50a -m1: 26,108 back not */
 };
 
 /* the stream ARJ made of a known answer's input (made here by arjenc, checked against ARJ's size and CRC-32) */
