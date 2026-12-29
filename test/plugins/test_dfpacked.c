@@ -214,6 +214,7 @@ static void case_v2(void)
             CHECK(P2->decode(&rd, &W, &R, err, sizeof err) == VG_ERR && strstr(err, "chunk 0 of ARCH3D.BSA") && strstr(err, "plugin gap"));
             free(cw.p); free(rw.p);
             if (ps_round_trip(P, "version 1 keeps", a, n, &c, &r, 10)) {
+                CHECK(kept(P2, &r) == UINT64_MAX);                         /* version 1's own record is not version 2's */
                 memcpy(r.p, "VGDFPAK2", 8);
                 CHECK(kept(P2, &r) == UINT64_MAX);
                 ptest_mem cm, rm;
