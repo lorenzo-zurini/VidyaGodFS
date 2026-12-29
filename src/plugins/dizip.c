@@ -536,9 +536,22 @@ static void fill_window(dizip *e)
     } while (e->lookahead < MIN_LOOKAHEAD && !e->eofile);
 }
 
+/* (MSZIP, ms_past) the bytes past a block's end, as the compressor's memory holds them there: one byte value */
+static void ms_past_fill(dizip *e)
+{
+    unsigned from = e->strstart + e->lookahead, to = e->strstart + MAX_MATCH + 1;
+    if (to > 2 * WSIZE + GUARD) to = 2 * WSIZE + GUARD;
+    if (from >= to) return;
+    if (e->p.ms_past == DIZIP_PAST_BUFFER) {
+        /* the compressor's 32 KiB input buffer: the block before's bytes at the same offset (zeros where there was none) */
+        for (unsigned i = from; i < to; i++) e->window[i] = i >= MS_CHUNK ? e->window[i - MS_CHUNK] : 0;
+    } else memset(e->window + from, (int)(e->p.ms_past - 1), to - from);
+}
+
 static int longest_match(dizip *e, int cur_match)
 {
     unsigned chain_length = e->max_chain_length;
+    if (e->p.ms_past && e->lookahead <= MAX_MATCH) ms_past_fill(e);
     const uint8_t *scan = e->window + e->strstart;
     const uint8_t *match;
     int len, best_len = (int)e->prev_length;
@@ -618,7 +631,7 @@ static void lazy_step(dizip *e)
     e->prev_length = e->match_length; e->prev_match = e->match_start;
     e->match_length = MIN_MATCH - 1;
     if (e->hash_head != e->nil && e->prev_length < e->max_lazy_match && e->strstart - (unsigned)e->hash_head <= MAX_DIST &&
-        (!e->p.ms || e->lookahead > MIN_MATCH)) {
+        (!e->p.ms || e->lookahead > MIN_MATCH || (e->p.ms_search3 && e->lookahead == MIN_MATCH))) {
         if (!e->p.undeterm && !e->p.ms && (unsigned)e->nice_match > e->lookahead) e->nice_match = (int)e->lookahead;
         e->match_length = (unsigned)longest_match(e, e->hash_head);
         if (e->match_length > e->lookahead) e->match_length = e->lookahead;
@@ -661,6 +674,7 @@ static void lazy_step(dizip *e)
 int dizip_makes(const dizip_params *p)
 {
     if (p->ms > 1 || (p->ms && (p->level != 9 || p->undeterm || p->read16))) return 0;
+    if (p->ms_past > DIZIP_PAST_BUFFER || (p->ms_past && !p->ms) || p->ms_search3 > 1 || (p->ms_search3 && !p->ms)) return 0;
     if (p->lazy > 1) return 0;
     return p->level >= 1 && p->level <= 9 && p->hash_bits >= 13 && p->hash_bits <= 15 && p->lit_bits >= 13 && p->lit_bits <= 15 &&
            p->undeterm <= 1 && p->read16 <= 1;
@@ -688,7 +702,7 @@ static void ms_next_block(dizip *e)
 
 dizip *dizip_new_hist(const dizip_params *p, uint64_t hist_n, uint64_t content_n, const uint8_t *window, dizip_pull_fn pull, void *ctx)
 {
-    if (!dizip_makes(p) || (hist_n && (!p->ms || hist_n != MS_CHUNK))) return NULL;
+    if (!dizip_makes(p) || (hist_n && (!p->ms || hist_n % MS_CHUNK))) return NULL;
     content_n += hist_n;
     tables();
     dizip *e = calloc(1, sizeof *e);
@@ -710,7 +724,7 @@ dizip *dizip_new_hist(const dizip_params *p, uint64_t hist_n, uint64_t content_n
     for (unsigned k = 0; k < (1u << 15); k++) e->head[k] = e->nil;
     for (unsigned k = 0; k < WSIZE; k++) e->prev[k] = e->nil;
     e->limit = p->ms && content_n > MS_CHUNK ? MS_CHUNK : content_n;
-    e->discard = hist_n != 0;
+    e->discard = (int)(hist_n / MS_CHUNK);   /* (the history blocks: made, not given) */
     init_block(e);
     /* lm_init */
     e->max_lazy_match = CONFIG[p->level].lazy;
@@ -762,7 +776,7 @@ int dizip_more(dizip *e, const uint8_t **out, size_t *n)
         FLUSH_BLOCK(e, 1);
         if (e->failed) return -1;
         if (e->p.ms && e->pulled < e->content_n) {
-            if (e->discard) { e->on = 0; e->discard = 0; }   /* (the history block: made, not given) */
+            if (e->discard) { e->on = 0; e->discard--; }   /* (the history blocks: made, not given) */
             ms_next_block(e);
         } else e->phase = 1;
     }
