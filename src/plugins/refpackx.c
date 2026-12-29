@@ -82,13 +82,14 @@ static inline unsigned cost(size_t len, size_t d) { return (len <= 10 && d <= 10
 static inline unsigned hash3(const unsigned char *p) { return ((unsigned)p[0] << 9 ^ (unsigned)p[1] << 4 ^ p[2]) & (HSIZE - 1); }
 
 /* each variant's ends and window (refpackx.h) */
-static const struct { size_t tail, minleft, window; int every; size_t from; } VARS[RPX_VARIANTS] = {
-    { 0, 0, 0, 0, 0 },
-    { 0, 3, RPX_WINDOW, 1, 0 },        /* RPX_TOEND */
-    { 4, 8, RPX_WINDOW, 1, 0 },        /* RPX_EAC */
-    { 4, 8, 16384, 1, 0 },             /* RPX_EAC16 */
-    { 0, 3, RPX_WINDOW, 0, 0 },        /* RPX_TOEND_SKIP */
-    { 4, 8, RPX_WINDOW, 1, 1 },        /* RPX_EAC_NO0 */
+static const struct { size_t tail, minleft, window; int every; size_t from; int longer, gate; } VARS[RPX_VARIANTS] = {
+    { 0, 0, 0, 0, 0, 0, 0 },
+    { 0, 3, RPX_WINDOW, 1, 0, 0, 0 },        /* RPX_TOEND */
+    { 4, 8, RPX_WINDOW, 1, 0, 0, 0 },        /* RPX_EAC */
+    { 4, 8, 16384, 1, 0, 0, 0 },             /* RPX_EAC16 */
+    { 0, 3, RPX_WINDOW, 0, 0, 0, 0 },        /* RPX_TOEND_SKIP */
+    { 4, 8, RPX_WINDOW, 1, 1, 0, 0 },        /* RPX_EAC_NO0 */
+    { 4, 8, RPX_WINDOW, 1, 0, 1, 1 },        /* RPX_EAC_LONG */
 };
 
 /* the parse into s; 0, or -1 when out of memory or v is not a variant */
@@ -110,7 +111,7 @@ static int parse(const unsigned char *dec, size_t n, int v, sink *s)
 {
     if (v <= 0 || v >= RPX_VARIANTS) return -1;
     const size_t tail = VARS[v].tail, minleft = VARS[v].minleft, window = VARS[v].window;
-    const int every = VARS[v].every;
+    const int every = VARS[v].every, longer = VARS[v].longer, gate = VARS[v].gate;
     const size_t from = VARS[v].from;   /* the first position that enters the chains (1: position 0 never a candidate) */
     int32_t *head = malloc(sizeof(int32_t) * HSIZE), *prev = malloc(sizeof(int32_t) * RPX_WINDOW);
     int32_t *head4 = malloc(sizeof(int32_t) * H4SIZE), *prev4 = malloc(sizeof(int32_t) * RPX_WINDOW);
@@ -124,7 +125,21 @@ static int parse(const unsigned char *dec, size_t n, int v, sink *s)
     while (i < n && !s->bad) {
         size_t best = 0, bd = 0;
         long bv = 0;
-        if (i + 3 <= lim && n - i >= minleft) {
+        int gated = 0;
+        if (gate && i + 3 <= lim && n - i >= minleft) {
+            /* RPX_EAC_LONG: when the latest earlier position of these three bytes is more than 16384 back and agrees in
+             * fewer than 4 bytes, no match is searched at all */
+            const unsigned char *p = dec + i;
+            size_t mx = lim - i;
+            if (mx > RPX_MAXLEN) mx = RPX_MAXLEN;
+            for (int32_t c = head[hash3(p)]; c >= 0 && i - (size_t)c < window; c = prev[(size_t)c & WMASK]) {
+                const unsigned char *q = dec + c;
+                if (q[0] != p[0] || q[1] != p[1] || q[2] != p[2]) continue;
+                if (i - (size_t)c > 16384 && (mx < 4 || q[3] != p[3])) gated = 1;
+                break;
+            }
+        }
+        if (!gated && i + 3 <= lim && n - i >= minleft) {
             size_t mx = lim - i;
             if (mx > RPX_MAXLEN) mx = RPX_MAXLEN;
             const unsigned char *p = dec + i;
@@ -140,7 +155,7 @@ static int parse(const unsigned char *dec, size_t n, int v, sink *s)
                     const size_t d = i - (size_t)c;
                     if (L < 5 && d > 16384) continue;
                     const long w = (long)L - (long)cost(L, d);
-                    if (w > bv) {
+                    if (w > bv || (longer && w == bv)) {   /* (RPX_EAC_LONG: of equal worth, the longer: L > best here) */
                         bv = w; best = L; bd = d; need = L < mx ? L : mx - 1;
                         if (L == mx) break;
                         if (!on8 && L >= 7 && i + 8 <= n) {
@@ -166,7 +181,7 @@ static int parse(const unsigned char *dec, size_t n, int v, sink *s)
                         const size_t d2 = i - (size_t)c;
                         if (L2 > best) {
                             const long w2 = (long)L2 - (long)cost(L2, d2);
-                            if (w2 > bv) { bv = w2; best = L2; bd = d2; need = L2 < mx ? L2 : mx - 1; if (L2 == mx) break; }
+                            if (w2 > bv || (longer && w2 == bv)) { bv = w2; best = L2; bd = d2; need = L2 < mx ? L2 : mx - 1; if (L2 == mx) break; }
                         }
                     }
                 }
@@ -176,7 +191,7 @@ static int parse(const unsigned char *dec, size_t n, int v, sink *s)
                     const unsigned char *q = dec + c;
                     if (q[0] != p[0] || q[1] != p[1] || q[2] != p[2]) continue;
                     const size_t d = i - (size_t)c;
-                    if (bv == 0 || d < bd) { bv = 1; best = 3; bd = d; }
+                    if (bv == 0 || (!longer && d < bd)) { bv = 1; best = 3; bd = d; }
                     break;
                 }
             }
@@ -231,7 +246,12 @@ int rpx_check(const unsigned char *dec, size_t n, int v, const unsigned char *op
 
 int rpx_find(const unsigned char *dec, size_t n, const unsigned char *ops, size_t ops_n)
 {
-    for (int v = 1; v < RPX_VARIANTS; ++v) {
+    return rpx_find_upto(dec, n, ops, ops_n, RPX_EAC_NO0);
+}
+
+int rpx_find_upto(const unsigned char *dec, size_t n, const unsigned char *ops, size_t ops_n, int last)
+{
+    for (int v = 1; v < RPX_VARIANTS && v <= last; ++v) {
         int r = rpx_check(dec, n, v, ops, ops_n);
         if (r != 0) return r < 0 ? -1 : v;
     }

@@ -634,6 +634,10 @@ extern const vg_plugin vg_plugin_ccd2;
 extern const vg_plugin vg_plugin_big3;
 extern const vg_plugin vg_plugin_dk2wad3;
 /* (end arc-refpack) */
+/* arc-refpack-b */
+extern const vg_plugin vg_plugin_icodf3;
+extern const vg_plugin vg_plugin_big4;
+/* (end arc-refpack-b) */
 /* (end archives-1221) */
 const vg_plugin *const vg_plugins[] = {
     &vg_plugin_acbao,
@@ -667,6 +671,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_big,
     &vg_plugin_big2,
     &vg_plugin_big3,
+    &vg_plugin_big4,   /* arc-refpack-b */
     &vg_plugin_bigc,
     &vg_plugin_blk,
     &vg_plugin_bloxxbin,
@@ -815,6 +820,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_i76gpw,
     &vg_plugin_icodf,
     &vg_plugin_icodf2,
+    &vg_plugin_icodf3,   /* arc-refpack-b */
     &vg_plugin_icodfin,
     &vg_plugin_idpak,
     &vg_plugin_iesav,

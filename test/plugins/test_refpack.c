@@ -7,8 +7,8 @@
  * byte, two-byte repeats, short tokens, 300 KB of three letters (long chains), inputs of 13, 9 and 1 byte (the
  * ends) and a 3-byte repeat 7 bytes before the end (not searched). RPX_TOEND, RPX_EAC16 and RPX_TOEND_SKIP: real streams as the games shipped them (a 273-byte SimCity 4 QFS
  * resource, a 214-byte Dungeon Keeper 2 mesh, a 119-byte Harry Potter: Quidditch World Cup .ccd stream, a 2,290-byte map
- * of a SimCity 4 city the game saved, a 5,376-byte FIFA 12 chunk), each made by its variant and by no variant with other
- * ends or insertion. RPX_EAC16's window: a repeat 16,384 back is not used, one 16,383 back is.
+ * of a SimCity 4 city the game saved, a 5,376-byte FIFA 12 chunk, a 629-byte FIFA 2005 BIG file), each made by its variant
+ * and by no variant with other ends, insertion or tie rule; RPX_EAC_LONG's gate on a synthetic file (arc-refpack-b). RPX_EAC16's window: a repeat 16,384 back is not used, one 16,383 back is.
  *
  * THE PLUGIN. REFPACK 3 makes the known streams again with a record of layout only (record_kept 0); it refuses a
  * RefPack stream that walks but that no variant makes (an all-literal encoding of matchable bytes); it does not
@@ -283,6 +283,20 @@ static const char *F12 =   /* FIFA 12, data0.big, a chunkref file's last RefPack
     "6c70618433eac83a0ea9872e9ba00a6bc50a6bf435c02db26ea411de8b2db29f0a6bc04c6d08c025cb4b9f2dd9880a67912dd9883138a325"
     "cb83306dc0601e03930816e0602cd53f47d84b5aa79b08168d0a89800816880878c015704d86798f4864e2c025cb7e970f9ee03f800000fc";
 
+static const char *F05 =   /* FIFA Soccer 2005, data/zdata_01.big, file 62 (EA Canada's 2004 build tool) */
+    "10fb0004ddee33332e35393335323533393036323520322e3231313239323938323637373838202d352e3734343533303236363134303220"
+    "3120302e333337323534050939e0343131370a133635080016520d0ae137383332303331320053e13130373531393631010e36e43937202d"
+    "32312e373330353932383534383137370c54e03038343906093637e0313234310a133833e0343537351d54321ca703a3313135e031303938"
+    "02103738e0312e3132031e36353703bf313438b200a7e137393034303639350001e434312031372e3836393738343133303135343720a440"
+    "53328700a6e237343834353433333238383602f93820e130313930353036380115339f0051e0352e343201d332074f343337e03933313421"
+    "1c39e13731353133392032031b332e36e03037323900ffa04050318f00f620992350343634e038333636045301b0300422e032323338b140"
+    "f63102e7333401e335e13636373120362e3800a0e03731373203f9303933a6019d8702984287363203ed35373721df30200be03134333200"
+    "6804a420adac0052e0312e39392237383541f33320df0321202d3140e8e135373133333437339f0052309de03539393600d94021e02e3934"
+    "3721e93142483035e13135202d382e383906a53439014732a68054303834f2e0383033332039e031313937009600a5e1362e363232383334"
+    "0204323071923899033d8e00a603e637373521fa30413b3243a420392e628b363542093937b1414d3403f43637340305353531e033202d39"
+    "0011000a20ee405d324e303000cd4a51393200df018b31000900728ec0f937303622a13532e0363137334345313837608fe035323130214e"
+    "3721f8309902ece033333333fc";
+
 /* which variants make the real stream s (bit v) */
 static unsigned makers(const unsigned char *s, size_t n)
 {
@@ -320,7 +334,7 @@ static void known_answers(void)
     CHECK(makers(s, n) == (1u << RPX_TOEND));
     free(s);
     s = unhex(HPQ, &n);
-    CHECK(makers(s, n) == ((1u << RPX_EAC) | (1u << RPX_EAC16) | (1u << RPX_EAC_NO0)));   /* (120 bytes: neither the window nor position 0 matters) */
+    CHECK(makers(s, n) == ((1u << RPX_EAC) | (1u << RPX_EAC16) | (1u << RPX_EAC_NO0) | (1u << RPX_EAC_LONG)));   /* (120 bytes: neither the window, position 0, ties nor the gate matter) */
     free(s);
     s = unhex(SC4CITY, &n);
     CHECK(makers(s, n) == (1u << RPX_TOEND_SKIP));   /* a match's other positions never in the chains */
@@ -328,6 +342,34 @@ static void known_answers(void)
     s = unhex(F12, &n);
     CHECK(makers(s, n) == (1u << RPX_EAC_NO0));   /* position 0 never a match's source */
     free(s);
+    s = unhex(F05, &n);
+    CHECK(makers(s, n) == (1u << RPX_EAC_LONG));   /* of equal worth, the longer */
+    free(s);
+    /* RPX_EAC_LONG's gate: the latest "XYZ" is 20,000 back and agrees in 3 bytes only, an older one 30,000 back in 40:
+     * RPX_EAC copies the 40 bytes from 30,000 back; RPX_EAC_LONG searches nothing there, sends the first byte as a literal
+     * and copies the other 39 (the next three bytes' latest place is the old copy) */
+    {
+        size_t n2 = 40000;
+        unsigned char *d = malloc(n2);
+        lcg_x = 77;
+        lcg_bytes(d, n2);
+        memcpy(d + 39000, d + 9000, 40);           /* 40 bytes from 30,000 back */
+        memcpy(d + 19000, d + 39000, 3);           /* the same three bytes 20,000 back */
+        d[19003] = (unsigned char)(d[39003] ^ 0x55);   /* (then they differ) */
+        size_t a, b, dn, far;
+        unsigned char *x = stream_of(d, n2, RPX_EAC, &a), *y = stream_of(d, n2, RPX_EAC_LONG, &b);
+        unsigned char *bx = rp_dec(x, a, &dn, &far);
+        CHECK(bx && far == 30000);
+        free(bx);
+        unsigned char *by = rp_dec(y, b, &dn, &far);
+        CHECK(by && dn == n2 && memcmp(by, d, n2) == 0 && far == 30000 && b == a + 1);
+        free(by); free(x); free(y);
+        /* with the latest "XYZ" agreeing in 4 bytes, the gate is open: both copy the 40 bytes */
+        d[19003] = d[39003];
+        x = stream_of(d, n2, RPX_EAC, &a); y = stream_of(d, n2, RPX_EAC_LONG, &b);
+        CHECK(a == b && memcmp(x, y, a) == 0);
+        free(x); free(y); free(d);
+    }
     /* RPX_EAC_NO0 against RPX_EAC: a repeat of the first 60 bytes: one copies it from position 0 (300 back), the other
      * takes its first byte as a literal and copies the rest from position 1 */
     {
@@ -382,7 +424,7 @@ static void plugin(void)
     }
     CHECK(P2 && P3);
     if (!P2 || !P3) return;
-    const char *real[5] = { SC4, DK2, HPQ, SC4CITY, F12 };
+    const char *real[5] = { SC4, DK2, HPQ, SC4CITY, F12 };   /* (F05's variant is BIG 4's, not REFPACK 3's: below) */
     for (int k = 0; k < 5; ++k) {
         size_t n;
         unsigned char *s = unhex(real[k], &n);

@@ -373,6 +373,40 @@ static void case_big3(void)
     free(t); free(r);
 }
 
+/* BIG 4 (arc-refpack-b): a RefPack file of FIFA 2005's build tool (refpackx.h's RPX_EAC_LONG: here its gate, the latest
+ * "XYZ" 20,000 back agreeing in 3 bytes only) is BIG 4's with a layout-only record and refused by BIG 3 */
+static void case_big4(void)
+{
+    const vg_plugin *P4 = vg_plugin_find("BIG", 4), *P3 = vg_plugin_find("BIG", 3);
+    CHECK(P4 && P3);
+    if (!P4 || !P3) return;
+    fprintf(stderr, "BIG 4\n");
+    size_t n = 40000;
+    unsigned char *d = ps_bytes(n, 1), *r = ps_bytes(5000, 0);
+    memcpy(d + 39000, d + 9000, 40);
+    memcpy(d + 19000, d + 39000, 3);
+    d[19003] = (unsigned char)(d[39003] ^ 0x55);
+    bf f[] = { { "data\\gate.bin", d, n, RP, -1, 0, 0 }, { "data\\text.ini", r, 5000, RP, -1, 0, 0 }, { "plain.txt", r, 300, STORED, -1, 0, 0 } };
+    ptest_buf b, c, rec;
+    char err[256] = "";
+    rp_variant = RPX_EAC_LONG;
+    make(&b, "BIGF", f, 3, 0, 0);
+    CHECK(ps_round_trip(P4, "big4", b.p, b.n, &c, &rec, 40));
+    ptest_mem m;
+    vg_reader rr = ptest_reader(&m, rec.p, rec.n);
+    CHECK(P4->record_kept(&rr) == 0 && c.n == n + 5000 + 300);
+    free(c.p); free(rec.p);
+    CHECK(ps_decode(P3, b.p, b.n, &c, &rec, err) != VG_OK && strstr(err, "not made again"));
+    free(c.p); free(rec.p); free(b.p);
+    /* BIG 3's own streams are BIG 4's too (its exact paths) */
+    rp_variant = RPX_EAC;
+    make(&b, "BIGF", f, 3, 0, 0);
+    CHECK(ps_round_trip(P4, "big4-eac", b.p, b.n, &c, &rec, 20));
+    free(c.p); free(rec.p); free(b.p);
+    rp_variant = 0;
+    free(d); free(r);
+}
+
 static void real(const char *path)
 {
     const vg_plugin *Q = P;
@@ -396,7 +430,7 @@ int main(int argc, char **argv)
     if (!P || !PR) return PTEST_DONE();
     fprintf(stderr, "EA BIG archives and RefPack files\n");
     case_bigf();
-    if (argc == 1) case_big3();
+    if (argc == 1) { case_big3(); case_big4(); }
     for (int i = 1; i < argc; ++i) real(argv[i]);
     return PTEST_DONE();
 }

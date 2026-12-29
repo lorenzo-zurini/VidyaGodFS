@@ -12,6 +12,25 @@
 #include <zlib.h>
 
 #include "ppc.h"
+#include "dizip.h"
+
+/* (version 3) Info-ZIP's deflate of in[0, n) with gzip -6's parameters (level 6, 15-bit hash and literal buffer) */
+typedef struct { const unsigned char *p; size_t n, at; } izsrc;
+static int iz_pull(void *ctx, uint8_t *buf, size_t k) { izsrc *z = ctx; if (k > z->n - z->at) return -1; memcpy(buf, z->p + z->at, k); z->at += k; return 0; }
+static size_t izip6(const unsigned char *in, size_t n, unsigned char *out, size_t cap)
+{
+    dizip_params prm = { 6, 15, 15, 0, 0, 0, 0 };
+    izsrc z = { in, n, 0 };
+    dizip *e = dizip_new(&prm, n, NULL, iz_pull, &z);
+    size_t m = 0;
+    const uint8_t *o;
+    size_t k;
+    int r;
+    while (e && (r = dizip_more(e, &o, &k)) == 1) { if (m + k <= cap) memcpy(out + m, o, k); m += k; }
+    dizip_free(e);
+    return m;
+}
+static uint64_t fnv64(const unsigned char *p, size_t n) { uint64_t h = 0xcbf29ce484222325ull; for (size_t i = 0; i < n; ++i) h = (h ^ p[i]) * 0x100000001b3ull; return h; }
 
 static unsigned char D[400000];
 
@@ -165,6 +184,55 @@ int main(int argc, char **argv)
         vg_reader rw2 = ptest_reader(&m, w.p, w.n);
         CHECK(P1->recognise(&rw2) && !P->recognise(&rw2));
         free(w.p);
+    }
+    /* ---- version 3 (arc-refpack-b): Info-ZIP's deflate (gzip -6), which made ICO's .DF streams ---- */
+    const vg_plugin *P2 = P;
+    P = vg_plugin_find("ICODF", 3);
+    CHECK(P != NULL);
+    if (!P) return PTEST_DONE();
+    fprintf(stderr, "ICODF 3\n");
+    {
+        static const char T[] = "jail boy queen yorda shadows castle ";
+        unsigned char *x = malloc(60000), *z = malloc(70000);
+        uint64_t st = 12345;
+        for (size_t i = 0; i < 60000; ++i) { st = st * 6364136223846793005ull + 1442695040888963407ull; x[i] = i % 97 < 60 ? (unsigned char)T[(i * 7 + i / 13) % 36] : (unsigned char)(st >> 56); }
+        size_t zn = izip6(x, 60000, z, 70000);
+        CHECK(zn == 25556 && fnv64(z, zn) == 0x155e5dfec48dd5daull);   /* GNU gzip 1.15 -6's deflate of it (the oracle) */
+        /* an archive of that stream as a .DF and a stored file */
+        ptest_buf ar = { 0 };
+        w32(&ar, 2);
+        unsigned char nm[32];
+        memset(nm, 0, 32); memcpy(nm, "STGTEST.DF", 10); wbytes(&ar, nm, 32); w32(&ar, 2048); w32(&ar, (uint32_t)zn);
+        uint32_t at2 = (uint32_t)((2048 + zn + 2047) & ~(size_t)2047);
+        memset(nm, 0, 32); memcpy(nm, "00.int", 6); wbytes(&ar, nm, 32); w32(&ar, at2); w32(&ar, 5000);
+        while (ar.n < 2048) w8(&ar, 0);
+        wbytes(&ar, z, zn);
+        while (ar.n < at2) w8(&ar, 0);
+        wbytes(&ar, x, 5000);
+        stats[0] = 0;
+        CHECK(round_trip("icodf3", ar.p, ar.n, &c, &rec, 40, stats) && strstr(stats, "1 stored, 1 deflated made again, 0 kept"));
+        CHECK(c.n == 65000 && memcmp(c.p, x, 60000) == 0);
+        ptest_mem rm;
+        vg_reader rr = ptest_reader(&rm, rec.p, rec.n);
+        CHECK(P->record_kept(&rr) == 0 && rec.n < 4500);   /* (the table and the padding to the 2,048-byte boundaries) */
+        fprintf(stderr, "  icodf3: record %zu, kept %llu\n", rec.n, (unsigned long long)P->record_kept(&rr));
+        free(c.p); free(rec.p);
+        /* version 2 refuses it (the zlib family does not make it); version 1 keeps it */
+        const vg_plugin *P3 = P;
+        P = P2;
+        ptest_buf c2 = { 0 }, r2 = { 0 };
+        vg_writer cw = ptest_writer(&c2), rw = ptest_writer(&r2);
+        vg_reader ra = ptest_reader(&m, ar.p, ar.n);
+        char e2[256] = "";
+        CHECK(P->decode(&ra, &cw, &rw, e2, sizeof e2) != VG_OK);
+        free(c2.p); free(r2.p);
+        P = P3;
+        /* version 2's exact archive (zlib streams, stored files) is version 3's too */
+        ptest_buf a2 = make_df(0);
+        CHECK(round_trip("icodf3-zlib", a2.p, a2.n, &c, &rec, 20, NULL));
+        free(c.p); free(rec.p); free(a2.p);
+        fuzz_record("icodf3", ar.p, ar.n, 40);
+        free(ar.p); free(x); free(z);
     }
     return PTEST_DONE();
 }

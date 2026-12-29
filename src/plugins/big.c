@@ -40,10 +40,15 @@
  * vgu_decode_exact), or the archive is refused; a chunked file that does not read to its end is refused too. Versions
  * 1 and 2's exact paths are its own: stored files, the zlib family's units, layout RAW.
  *
+ * VERSION 4 (arc-refpack-b, 12-29; magic "VGBIG4\0\0", record layout BIG/4: BIG/3's): BIG 3 and the refpackx.h variant
+ * RPX_EAC_LONG besides, which made FIFA Soccer 2005's installed zdata_*.big and motion.big (EA Canada's 2004 build
+ * tool). Every exact path of version 3 is version 4's (its variants, the zlib family, stored files, layout).
+ *
  * Bounds: at most VG_MAX_MEMBERS files, entries within the archive, at most VG_MAX_EXTENTS chunks in a file, a stated
  * size of at most 4 GiB. Recognised: "BIGF", "BIG4" or "BIGH", and entries that fit in the archive and lie within it.
  */
 #include "arcnames.h"
+#include "refpackx.h"
 #include "segs.h"
 #include "vgplugin.h"
 
@@ -55,6 +60,7 @@
 static const unsigned char MAGIC[8] = { 'V', 'G', 'B', 'I', 'G', '1', 0, 0 };
 static const unsigned char MAGIC2[8] = { 'V', 'G', 'B', 'I', 'G', '2', 0, 0 };
 static const unsigned char MAGIC3[8] = { 'V', 'G', 'B', 'I', 'G', '3', 0, 0 };
+static const unsigned char MAGIC4[8] = { 'V', 'G', 'B', 'I', 'G', '4', 0, 0 };
 #define DIR_MAX (256u << 20)
 
 enum { K_STORED = 0, K_REFPACK = 1, K_CHUNKED = 2 };
@@ -238,10 +244,10 @@ static int chunked(vgsc_build *b, const vg_reader *c, const bpiece *q, char *err
 static int big_decode_v(const vg_reader *c, int v2, vg_writer *content, vg_writer *record, char *err, size_t errlen)
 {
     barc a;
-    if (bread(c, &a, v2 == 3 ? 3 : 1, err, errlen) != 1) return VG_ERR;
+    if (bread(c, &a, v2 >= 3 ? 3 : 1, err, errlen) != 1) return VG_ERR;
     vgsc_build *b = vgsc_begin(c, content, record, "big");
     int rc = VG_ERR;
-    if (!b || (v2 == 1 && vgsc_model(b) != VG_OK) || (v2 == 3 && vgsc_exact(b) != VG_OK)) { seterr(err, errlen, "big: out of memory"); goto done; }
+    if (!b || (v2 == 1 && vgsc_model(b) != VG_OK) || (v2 == 3 && vgsc_exact(b) != VG_OK) || (v2 == 4 && vgsc_exact_variants(b, RPX_EAC_LONG) != VG_OK)) { seterr(err, errlen, "big: out of memory"); goto done; }
     uint64_t pos = 0;
     for (uint32_t i = 0; i < a.np; ++i) {
         const bpiece *q = &a.p[i];
@@ -254,7 +260,7 @@ static int big_decode_v(const vg_reader *c, int v2, vg_writer *content, vg_write
     }
     if (vgsc_raw(b, pos, c->size - pos, err, errlen) != VG_OK) goto done;
     if (vgsc_content_at(b) != a.content) { seterr(err, errlen, "big: the content is not the size its files state"); goto done; }
-    rc = vgsc_end(b, v2 == 3 ? MAGIC3 : v2 ? MAGIC2 : MAGIC, NULL, err, errlen);
+    rc = vgsc_end(b, v2 == 4 ? MAGIC4 : v2 == 3 ? MAGIC3 : v2 ? MAGIC2 : MAGIC, NULL, err, errlen);
 done:
     vgsc_free(b);
     bfree(&a);
@@ -264,6 +270,15 @@ done:
 static int big_decode(const vg_reader *c, vg_writer *content, vg_writer *record, char *err, size_t errlen) { return big_decode_v(c, 0, content, record, err, errlen); }
 static int big2_decode(const vg_reader *c, vg_writer *content, vg_writer *record, char *err, size_t errlen) { return big_decode_v(c, 1, content, record, err, errlen); }
 static int big3_decode(const vg_reader *c, vg_writer *content, vg_writer *record, char *err, size_t errlen) { return big_decode_v(c, 3, content, record, err, errlen); }
+static int big4_decode(const vg_reader *c, vg_writer *content, vg_writer *record, char *err, size_t errlen) { return big_decode_v(c, 4, content, record, err, errlen); }
+static uint64_t big4_encoded_size(const vg_reader *content, const vg_reader *record, char *err, size_t errlen)
+{
+    return vgsc_size(content, record, MAGIC4, "big", err, errlen);
+}
+static void *big4_encoder_open(const vg_reader *content, const vg_reader *record, char *err, size_t errlen)
+{
+    return vgsc_open(content, record, MAGIC4, "big", err, errlen);
+}
 static uint64_t big3_encoded_size(const vg_reader *content, const vg_reader *record, char *err, size_t errlen)
 {
     return vgsc_size(content, record, MAGIC3, "big", err, errlen);
@@ -295,6 +310,7 @@ static void *big_encoder_open(const vg_reader *content, const vg_reader *record,
 static uint64_t big_record_kept(const vg_reader *record);
 static uint64_t big2_record_kept(const vg_reader *record);
 static uint64_t big3_record_kept(const vg_reader *record);
+static uint64_t big4_record_kept(const vg_reader *record);
 
 const vg_plugin vg_plugin_big = {
     VG_PLUGIN_ABI,
@@ -344,7 +360,24 @@ const vg_plugin vg_plugin_big3 = {
     .record_kept = big3_record_kept
 };
 
+const vg_plugin vg_plugin_big4 = {
+    VG_PLUGIN_ABI,
+    "BIG",
+    4,
+    "EA BIG archive (\"BIGF\", \"BIG4\", \"BIGH\": FIFA, Need for Speed, SSX), RefPack files and chunks made again exactly by EA's RefPack encoders (FIFA 2005's build tool among them), deflate chunks by the zlib family (else refused); record BIG/4",
+    big_recognise,
+    big3_list,
+    big4_decode,
+    big4_encoded_size,
+    big4_encoder_open,
+    vgsc_read,
+    vgsc_close,
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = big4_record_kept
+};
+
 /* ---- record_kept (vgplugin.h): segs.h's count (vgsc_record_kept) of each version's records ---- */
 static uint64_t big_record_kept(const vg_reader *record) { return vgsc_record_kept(record, MAGIC); }
 static uint64_t big2_record_kept(const vg_reader *record) { return vgsc_record_kept(record, MAGIC2); }
 static uint64_t big3_record_kept(const vg_reader *record) { return vgsc_record_kept(record, MAGIC3); }
+static uint64_t big4_record_kept(const vg_reader *record) { return vgsc_record_kept(record, MAGIC4); }

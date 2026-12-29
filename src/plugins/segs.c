@@ -599,11 +599,20 @@ struct vgsc_build {
     lzm_ctx *lzx;                  /* REFPACKM: the model's buffers (NULL: RefPack streams kept as REFPACK) */
     lzm_memory lzmem;
     int exact;                     /* vgsc_exact: RefPack as REFPACKX, deflate the zlib family's, nothing kept */
+    int rpx_last;                  /* the last refpackx.h variant a REFPACKX segment may name (vgsc_exact_variants) */
 };
 
 int vgsc_exact(vgsc_build *b)
 {
     b->exact = 1;
+    b->rpx_last = RPX_EAC_NO0;
+    return VG_OK;
+}
+
+int vgsc_exact_variants(vgsc_build *b, int last)
+{
+    b->exact = 1;
+    b->rpx_last = last;
     return VG_OK;
 }
 
@@ -916,7 +925,7 @@ int vgsc_refpack(vgsc_build *b, uint64_t at, uint64_t n, uint64_t dec_n, char *e
     unsigned char *body = NULL;
     if (b->exact) {
         /* REFPACKX: the variant that makes the opcodes again (refpackx.h), its byte and the head in the record */
-        int v = rpx_find(dec, (size_t)dec_n, src + h, used - h);
+        int v = rpx_find_upto(dec, (size_t)dec_n, src + h, used - h, b->rpx_last);
         if (v < 0) { seterr(err, errlen, "%s: out of memory", b->who); goto done; }
         if (v == 0) {
             seterr(err, errlen, "%s: the RefPack stream at %llu (%zu bytes) is not made again by any RefPack encoder known", b->who, (unsigned long long)at, used);

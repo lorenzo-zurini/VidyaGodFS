@@ -33,14 +33,15 @@
  *              (two of the 53 resources of a city: 298 KB and 493 KB), the rest RPX_TOEND.
  *   RPX_EAC_NO0  RPX_EAC, but position 0 never enters the chains (no match copies from the stream's first byte).
  *              FIFA 12 (EA Canada, 2011): the RefPack chunks of its chunkref files.
+ *   RPX_EAC_LONG  RPX_EAC's ends and window, but of candidates of equal worth the LONGER is taken (the library takes the
+ *              nearer), and when the latest earlier position with the same three bytes is more than 16384 back and
+ *              agrees in fewer than 4 bytes, no match is searched at that position at all. FIFA Soccer 2005's installed
+ *              BIG files (EA Canada's 2004 build tool): all 8,176 RefPack files of zdata_01..18.big and motion.big.
  *
  * The variant numbers are written in records (segs.h's REFPACKX, DK2WAD 3's RPX pieces): they never change; a new
  * variant takes the next number. The functions write the opcodes and literals only (no head: the head, 2 bytes and
  * its sizes, is the caller's).
- *
- * NOT YET MADE: FIFA Soccer 2005's installed zdata_*.big pieces (EA Canada's 2004 build tool): the library's ends with
- * ties of worth broken towards the longer match makes its small pieces, but pieces past 16 KiB miss some far candidates
- * a full search finds (refpack.md, section 6). */
+ */
 #ifndef VG_REFPACKX_H
 #define VG_REFPACKX_H
 
@@ -51,7 +52,7 @@
 extern "C" {
 #endif
 
-enum { RPX_TOEND = 1, RPX_EAC = 2, RPX_EAC16 = 3, RPX_TOEND_SKIP = 4, RPX_EAC_NO0 = 5, RPX_VARIANTS = 6 };   /* (0 is no variant: a record's byte 0 is refused) */
+enum { RPX_TOEND = 1, RPX_EAC = 2, RPX_EAC16 = 3, RPX_TOEND_SKIP = 4, RPX_EAC_NO0 = 5, RPX_EAC_LONG = 6, RPX_VARIANTS = 7 };   /* (0 is no variant: a record's byte 0 is refused) */
 
 #define RPX_WINDOW 131072u
 #define RPX_MAXLEN 1028u
@@ -64,6 +65,10 @@ size_t rpx_encode(const unsigned char *dec, size_t n, int v, unsigned char *out,
 /* Whether variant v makes exactly ops[0, ops_n) (the stream after its head) from dec[0, n): it stops at the first byte
  * that differs. 1: it does; 0: it does not; -1: out of memory. */
 int rpx_check(const unsigned char *dec, size_t n, int v, const unsigned char *ops, size_t ops_n);
+
+/* rpx_find_upto: as rpx_find, trying the variants 1 to `last` only (a container version takes the variants it was
+ * made with: rpx_find is rpx_find_upto(..., RPX_EAC_NO0), the variants of the versions that came before RPX_EAC_LONG). */
+int rpx_find_upto(const unsigned char *dec, size_t n, const unsigned char *ops, size_t ops_n, int last);
 
 /* The first variant that makes ops[0, ops_n) from dec[0, n) (in the enum's order), 0 when none does, -1
  * when out of memory. */

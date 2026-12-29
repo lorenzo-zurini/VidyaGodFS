@@ -88,6 +88,9 @@ int vgsc_model(vgsc_build *b);
  * LZSS stream not made again, vgsc_rest with decoded bytes) refuses the decode. RAW layout (headers, directories,
  * padding, bytes after a stream's end) and COPY stay. VG_OK. */
 int vgsc_exact(vgsc_build *b);
+/* vgsc_exact, with the refpackx.h variants 1 to `last` (vgsc_exact: to RPX_EAC_NO0, the variants of the container
+ * versions of 12-28; a later version names a later last variant, arc-refpack-b 12-29: BIG 4, RPX_EAC_LONG). */
+int vgsc_exact_variants(vgsc_build *b, int last);
 /* Frees it (after vgsc_end, or to give up). */
 void vgsc_free(vgsc_build *b);
 
