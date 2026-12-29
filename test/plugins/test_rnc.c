@@ -11,6 +11,8 @@
 
 #include "ppc.h"
 
+#include <zlib.h>
+
 /* ---- a small RNC1 writer ---- */
 
 typedef struct wr { ptest_buf b; size_t word; unsigned used; int have; } wr;
@@ -214,18 +216,245 @@ static void case_v2(void)
     free(f1.p); free(f2.p); free(f3.p); free(f4.p); free(s.p);
 }
 
+
+/* ---- version 3 (arc-smallclosed2): ProPack's packers pinned, no corrections ---- */
+
+static const vg_plugin *P3;
+
+/* real files, the known answers (the packers' own output): from Dungeon Keeper's Steam depot DATA/SWPE15.DAT,
+ * ldata/HISCORES.DAT (their streams need the look one position on to miss the current position: version 2's second
+ * packer needed corrections) and levels/MAP00050.WIB (six chunks of the second packer); from KeeperFX's copy,
+ * ldata/NETFLAG.DAT (the first packer: version 2's needed two corrections) */
+static const char KA_SWPE15[] =
+    "524e43010000056c0000003f9e5381f000018c1059430040202393060060442402e0070081573f7f01fa177b0006d29e8feb"
+    "16cec7f54178121286c5c06b471b861f06f6b741013dac1782442da446007f";
+static const char KA_HISCORES[] =
+    "524e430100000110000000453a9519270001940981310200124504202400ced34006000042756c6c66726f673a40dc050106"
+    "78143840b004010e4ce803508084010e20bc025080580314f4019060802c0314c80064e001";
+static const char KA_MAP00050[] =
+    "524e4301000100000000008a347ce4990006888814000000100d0000004040200a008aff0100ff7ef03ffc2f448806000000"
+    "0000100400f03ffc0fff13112c0000004000a401000800c0c8480200f99ffccff10a02e82f3cf189fef3377fce1322440300"
+    "00000000080200f81ffe87ff8508d1000000000000820000fe87ffe17f22220500800048030000191800880300f81f8a2d00"
+    "d0a68c98ff13";
+static const char KA_NETFLAG[] =
+    "524e4301000016f600000105892b46f900009490216a035534440032c34044a8a0a0a88e000e0b00090155a38b1e578bfa5e"
+    "938bfafa00086e5107b2a88b95398bfaa3680a9bccaac503cc54ff066ee172e202fafafd05168e01fafb03259c00f901fa00"
+    "80973fb6df000000f101fd00f203fdfd2f9afce9d4fcfc00fd19fd315ed231fc97e0a7d5fb15fb20353adf5e19defa1374b4"
+    "fc190cf9038518ff0993b2fc695cff033e5e02fbfbfec6e5ff05e112fe02a815c81728d87e775bf6f101fc128100777bb60a"
+    "3178c8b7570637fa135debfcd2323028c466ff09b660eb629081f3cac0b6b6fe02b6210e0b81ff157ae090849da40b071ef2"
+    "ad133d70295e14fc6e5a0f9c4ccafc263df04838460fac21f00b0b0700";
+
+static ptest_buf unhex(const char *h)
+{
+    ptest_buf b = { 0 };
+    size_t n = strlen(h) / 2;
+    b.p = malloc(n); b.n = b.cap = n;
+    for (size_t i = 0; i < n; ++i) { unsigned v; sscanf(h + 2 * i, "%2x", &v); b.p[i] = (unsigned char)v; }
+    return b;
+}
+
+static uint64_t kept3(const ptest_buf *r)
+{
+    ptest_mem m;
+    vg_reader rr = ptest_reader(&m, r->p, r->n);
+    return P3->record_kept(&rr);
+}
+
+/* the chunk sizes of a file's stream, from its items */
+static size_t chunk_sizes(const ptest_buf *f, size_t *sz, size_t max)
+{
+    size_t dn = (size_t)f->p[4] << 24 | (size_t)f->p[5] << 16 | (size_t)f->p[6] << 8 | f->p[7], pn = (size_t)f->p[8] << 24 | (size_t)f->p[9] << 16 | (size_t)f->p[10] << 8 | f->p[11];
+    unsigned char *o = malloc(dn ? dn : 1);
+    unsigned lead; rnc1_item *it = NULL; size_t ni = 0, used = 0; int whole = 0, k = 0;
+    if (rnc1_items(f->p + 18, pn, o, dn, &lead, &it, &ni, &used, &whole)) { free(o); return 0; }
+    size_t r = 0, cs = 0;
+    for (size_t i = 0; i < ni; ++i) {
+        if (it[i].first && i && (size_t)k < max) { sz[k++] = r - cs; cs = r; }
+        r += it[i].run + it[i].len;
+    }
+    if ((size_t)k < max) sz[k++] = r - cs;
+    free(o); free(it);
+    return (size_t)k;
+}
+
+static ptest_buf packed3(int model, size_t dn)
+{
+    propack *w = propack_new();
+    ptest_buf s = { 0 };
+    s.p = malloc(dn + 1000); s.cap = dn + 1000;
+    s.n = model == 3 ? propack_build3(w, 0, D, dn, s.p, s.cap) : propack_build(w, model, 0, NULL, 0, D, dn, NULL, 0, s.p, s.cap);
+    CHECK(s.n + 1 <= s.cap);
+    propack_free(w);
+    ptest_buf f = file(&s, dn, NULL, 0);
+    free(s.p);
+    return f;
+}
+
+static void case_v3(void)
+{
+    const vg_plugin *P1 = P;
+    P = P3;
+    ptest_buf c, rec;
+    char stats[256] = "", err[256];
+    /* the known answers */
+    struct { const char *label, *hex, *want; } K[] = {
+        { "rnc v3, SWPE15.DAT", KA_SWPE15, "second packer (pinned)" }, { "rnc v3, HISCORES.DAT", KA_HISCORES, "second packer (pinned)" },
+        { "rnc v3, MAP00050.WIB", KA_MAP00050, "second packer (pinned)" }, { "rnc v3, NETFLAG.DAT", KA_NETFLAG, "first packer (pinned)" },
+    };
+    for (size_t k = 0; k < sizeof K / sizeof *K; ++k) {
+        ptest_buf f = unhex(K[k].hex);
+        CHECK(round_trip(K[k].label, f.p, f.n, &c, &rec, 30, stats) && strstr(stats, K[k].want) && kept3(&rec) == 0);
+        fprintf(stderr, "  %s: %zu bytes, record %zu: %s\n", K[k].label, f.n, rec.n, stats);
+        free(c.p); free(rec.p); free(f.p);
+    }
+    /* the second packer pinned: chunks of 12,282 to 12,288 bytes (a literal never makes one 12,288; a match that would pass
+     * it closes it first), the last what is left */
+    {
+        ptest_buf f = packed3(3, 60000);
+        size_t sz[16], nc = chunk_sizes(&f, sz, 16);
+        int ok = nc == 5;
+        for (size_t i = 0; i + 1 < nc; ++i) ok &= sz[i] >= 12282 && sz[i] <= 12288;
+        CHECK(ok);
+        CHECK(round_trip("rnc v3, the second packer pinned", f.p, f.n, &c, &rec, 40, stats) && strstr(stats, "second packer (pinned)") && kept3(&rec) == 0);
+        free(c.p); free(rec.p); free(f.p);
+    }
+    /* the look one position on does not see the current one: a run of z (8 long) whose first two bytes match "zz" 100
+     * back: taken (a lazy matcher seeing the current position would take a literal, then the run at distance 1) */
+    {
+        unsigned char *keep = malloc(3000);
+        memcpy(keep, D, 3000);
+        for (size_t i = 0; i < 3000; ++i) D[i] = (unsigned char)('a' + (i * 7 + i / 13) % 11);
+        D[1000] = 'z'; D[1001] = 'z'; D[1002] = 'q';
+        memset(D + 1100, 'z', 8);
+        ptest_buf f = packed3(3, 3000);
+        size_t dn = 3000, pn = f.n - 18;
+        unsigned char *o = malloc(dn);
+        unsigned lead; rnc1_item *it = NULL; size_t ni = 0, used = 0; int whole = 0;
+        CHECK(rnc1_items(f.p + 18, pn, o, dn, &lead, &it, &ni, &used, &whole) == 0);
+        size_t r = 0; int seen = 0;
+        for (size_t i = 0; i < ni; ++i) { r += it[i].run; if (r == 1100 && it[i].len == 2 && it[i].dist == 100) seen = 1; r += it[i].len; }
+        CHECK(seen);
+        CHECK(round_trip("rnc v3, the look", f.p, f.n, &c, &rec, 20, stats) && kept3(&rec) == 0);
+        free(c.p); free(rec.p); free(o); free(it); free(f.p);
+        memcpy(D, keep, 3000);
+        free(keep);
+    }
+    /* the first packer pinned */
+    {
+        ptest_buf f = packed3(PROPACK_FIRST4, 30000);
+        CHECK(round_trip("rnc v3, the first packer pinned", f.p, f.n, &c, &rec, 40, stats) && strstr(stats, "first packer (pinned)") && kept3(&rec) == 0);
+        free(c.p); free(rec.p); free(f.p);
+    }
+    /* version 2's exact paths carried: its first and second packers with no corrections (the second with its chunk sizes) */
+    {
+        /* (the first packer of version 2 on NETFLAG.DAT's bytes, which the pinned one makes otherwise: the real file) */
+        ptest_buf nf = unhex(KA_NETFLAG);
+        size_t ndn = (size_t)nf.p[4] << 24 | (size_t)nf.p[5] << 16 | (size_t)nf.p[6] << 8 | nf.p[7];
+        unsigned char *nd = malloc(ndn), *wd = malloc(nf.n);
+        size_t wn = 0, used = 0;
+        CHECK(rnc1_split(nf.p + 18, nf.n - 18, nd, ndn, wd, &wn, &used) == 0);
+        unsigned char *keep = malloc(ndn);
+        memcpy(keep, D, ndn); memcpy(D, nd, ndn);
+        ptest_buf f1 = packed(PROPACK_FIRST, 0, ndn, NULL, 0);
+        memcpy(D, keep, ndn);
+        CHECK(f1.n != nf.n || memcmp(f1.p, nf.p, nf.n) != 0);
+        free(keep); free(nd); free(wd); free(nf.p);
+        ptest_buf f2 = packed(PROPACK_SECOND, 2, 20000, NULL, 0);
+        CHECK(round_trip("rnc v3, version 2's first packer", f1.p, f1.n, &c, &rec, 30, stats) && kept3(&rec) == 0);
+        CHECK(strstr(stats, "ProPack's first packer") && !strstr(stats, "pinned"));
+        free(c.p); free(rec.p);
+        CHECK(round_trip("rnc v3, version 2's second packer", f2.p, f2.n, &c, &rec, 30, stats) && kept3(&rec) == 0);
+        CHECK(strstr(stats, "chunk sizes") != NULL);
+        free(c.p); free(rec.p);
+        /* version 2's record is refused by version 3 */
+        CHECK(do_decode(f2.p, f2.n, &c, &rec, err) == VG_OK);
+        ptest_buf c2, r2;
+        P = P2;
+        CHECK(do_decode(f2.p, f2.n, &c2, &r2, err) == VG_OK);
+        P = P3;
+        ptest_mem cm, rm;
+        vg_reader cr = ptest_reader(&cm, c.p, c.n), rr2 = ptest_reader(&rm, r2.p, r2.n);
+        CHECK(P3->encoded_size(&cr, &rr2, err, sizeof err) == UINT64_MAX && kept3(&r2) == UINT64_MAX);
+        free(c.p); free(rec.p); free(c2.p); free(r2.p); free(f1.p); free(f2.p);
+    }
+    /* refused: a stream that needs corrections, and one no packer made (fixed tables) */
+    {
+        static const unsigned char corr[] = { 100, 0, 99, 0, 99, 0, 99, 0, 99, 0 };   /* literals at decisions 100, 200 .. 500 */
+        ptest_buf f3 = packed(PROPACK_FIRST, 1, 25000, corr, sizeof corr);
+        int r3 = do_decode(f3.p, f3.n, &c, &rec, err);
+        if (r3 == VG_OK) fprintf(stderr, "  corrected stream decoded: %s\n", err);
+        CHECK(r3 == VG_ERR && strstr(err, "plugin gap"));
+        free(c.p); free(rec.p); free(f3.p);
+        ptest_buf s = rnc1(D, 30000, 9, 3);
+        ptest_buf f4 = file(&s, 30000, NULL, 0);
+        CHECK(do_decode(f4.p, f4.n, &c, &rec, err) == VG_ERR);
+        free(c.p); free(rec.p); free(f4.p); free(s.p);
+    }
+    P = P1;
+}
+
+/* the pinned packers' streams of inputs made to reach each rule, as CRC-32s and sizes: answers this code gave when it
+ * was checked against Dungeon Keeper's 769 real files (a change of rule changes them) */
+static void make_rule_input(int which, unsigned char *d, size_t n)
+{
+    uint64_t x = 0x9E3779B97F4A7C15ull * (uint64_t)(which + 1);
+    for (size_t i = 0; i < n; ++i) { x ^= x << 13; x ^= x >> 7; x ^= x << 17; d[i] = (unsigned char)(x >> 56); }
+    if (which == 0) {   /* text-like with repeats near every chunk end of both packers */
+        for (size_t i = 0; i < n; ++i) d[i] = (unsigned char)("abcab cabbage, a cab "[(i * 3 + i / 97) % 21]);
+    } else if (which == 1) {   /* runs of zeros, the data ending in one (the compare past the end decides there) */
+        for (size_t i = 0; i < n; ++i) if ((i / 300) % 3 == 0 || i > n - 700) d[i] = 0;
+    } else if (which == 2) {   /* a string at 0 met again 24,586 bytes on, where the first packer's tree starts at 1 */
+        memcpy(d, "UNIQUE", 6); memcpy(d + 24586, "UNIQUE", 6);
+    } else if (which == 3) {   /* 3-byte strings ending every 8,192 bytes and 2-byte ones ending every 12,288 */
+        for (size_t c = 8192; c <= n; c += 8192) { memcpy(d + c - 3, "QRS", 3); memcpy(d + c - 3000, "QRS", 3); }
+        for (size_t c = 12288; c <= n; c += 12288) { d[c - 2] = 'X'; d[c - 1] = 'Y'; d[c - 52] = 'X'; d[c - 51] = 'Y'; memcpy(d + c - 900, "YQRSTU", 6); memcpy(d + c - 1, "YQRSTU", 6); }
+    }
+}
+
+static void case_v3_rules(void)
+{
+    static const struct { int model, which; size_t n; uint32_t crc; size_t len; } R[] = {
+        { 3, 0, 50000, 0x62DEBE48U, 208 }, { 3, 1, 50000, 0xD9603ED8U, 33162 }, { 3, 3, 50000, 0x24760EBCU, 50161 },
+        { 3, 4, 20000, 0x944D37B7U, 20067 }, { 4, 0, 50000, 0xFCD69397U, 247 }, { 4, 1, 50000, 0x222CF43EU, 33190 },
+        { 4, 2, 50000, 0x9446BF04U, 50156 }, { 4, 3, 50000, 0x9B44E807U, 50143 },
+    };
+    unsigned char *d = malloc(60000), *o = malloc(80000);
+    propack *w = propack_new();
+    for (size_t k = 0; k < sizeof R / sizeof *R; ++k) {
+        make_rule_input(R[k].which, d, R[k].n);
+        size_t m = R[k].model == 3 ? propack_build3(w, 0, d, R[k].n, o, 80000) : propack_build(w, PROPACK_FIRST4, 0, NULL, 0, d, R[k].n, NULL, 0, o, 80000);
+        uint32_t crc = (uint32_t)crc32(0, o, (uInt)m);
+        if (getenv("RNC_PRINT_RULES")) printf("        { %d, %d, %zu, 0x%08XU, %zu },\n", R[k].model, R[k].which, R[k].n, crc, m);
+        else CHECK(m == R[k].len && crc == R[k].crc);
+    }
+    /* incompressible bytes: the second packer's first chunk stops at 12,287 bytes (a literal never makes it 12,288) */
+    {
+        make_rule_input(4, d, 20000);
+        size_t m = propack_build3(w, 0, d, 20000, o, 80000);
+        ptest_buf s = { o, m, 80000 }, f = file(&s, 20000, NULL, 0);
+        size_t sz[8], nc = chunk_sizes(&f, sz, 8);
+        CHECK(nc == 2 && sz[0] == 12287);
+        free(f.p);
+    }
+    propack_free(w);
+    free(d); free(o);
+}
+
 int main(int argc, char **argv)
 {
     P = vg_plugin_find("RNC", 1);
     P2 = vg_plugin_find("RNC", 2);
-    CHECK(P2 != NULL);
+    P3 = vg_plugin_find("RNC", 3);
+    CHECK(P2 != NULL && P3 != NULL);
     CHECK(P != NULL);
     if (!P) return PTEST_DONE();
     for (size_t i = 0; i < sizeof D; ++i) D[i] = (unsigned char)(i % 5 == 0 ? rnd() : i > 64 && rnd() % 3 ? D[i - 1 - rnd() % 60] : 'a' + rnd() % 4);
-    if (argc > 1) { if (getenv("RNC_VERSION") && atoi(getenv("RNC_VERSION")) == 2) P = P2; for (int i = 1; i < argc; ++i) real_file(argv[i], NULL); return PTEST_DONE(); }
+    if (argc > 1) { if (getenv("RNC_VERSION") && atoi(getenv("RNC_VERSION")) == 2) P = P2; if (getenv("RNC_VERSION") && atoi(getenv("RNC_VERSION")) == 3) P = P3; for (int i = 1; i < argc; ++i) real_file(argv[i], NULL); return PTEST_DONE(); }
     fprintf(stderr, "RNC ProPack\n");
     case_codec();
     case_plugin();
     case_v2();
+    case_v3();
+    case_v3_rules();
     return PTEST_DONE();
 }

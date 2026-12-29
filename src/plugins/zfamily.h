@@ -64,7 +64,7 @@ extern "C" {
 #define VGZ_SEG (256u << 10)          /* a family record keeps a CRC-32 of every this many bytes of the stream */
 
 enum { VGZ_FINISH = 0, VGZ_SYNC = 1, VGZ_FULL = 2 };
-enum { VGZ_ENGINE_ZLIB = 0, VGZ_ENGINE_ZLIB10 = 1, VGZ_ENGINE_ZLIB10_CAP = 2, VGZ_ENGINE_MSO = 3 };
+enum { VGZ_ENGINE_ZLIB = 0, VGZ_ENGINE_ZLIB10 = 1, VGZ_ENGINE_ZLIB10_CAP = 2, VGZ_ENGINE_MSO = 3, VGZ_ENGINE_ZLIB11 = 4 };
 #define VGZ_OLD_ZLIB 1u                /* vgz_search_new_flags: also try engines 1 and 2, zlib 1.0's decisions */
 /* (arc-deflatezoo) ENGINE 3, MICROSOFT'S: zlib 1.4's deflate (zold.c, with the cap and without the truncation) where the
  * string at window index 0 can be matched, as Microsoft Office's deflate does. Excel's workbooks (.xlsx, Office Open XML
@@ -73,6 +73,13 @@ enum { VGZ_ENGINE_ZLIB = 0, VGZ_ENGINE_ZLIB10 = 1, VGZ_ENGINE_ZLIB10_CAP = 2, VG
  * at distance 1, which zlib never does (its NIL is 0). Searches try it only when made with VGZ_MSO_ZLIB (ZIP 9), after
  * the others; its records say engine 3 (bits 4 and 5 of the flags byte), which builds without it refuse. */
 #define VGZ_MSO_ZLIB 4u
+/* (arc-smallclosed2) ENGINE 4, ZLIB 1.1'S: zold.c with the cap and the block truncation (engine 2's) and without the
+ * carried insert (zold.c's vg_noinsert): the last two positions of a deflate() call's input are never put in the hash
+ * chains, as zlib 1.1.4 and earlier did. It differs from engine 2 only where the input comes in several calls (a flush
+ * pattern, or more than VGZ_PIECE bytes). Jazz Jackrabbit 2's files: level 9, a sync flush every 16384 bytes. Searches
+ * try it only when made with VGZ_ZLIB11 (JJ2 2), after the others; its records say engine 4 (bits 4 to 6 of the flags
+ * byte), which builds without it refuse (they require bit 6 to be zero). */
+#define VGZ_ZLIB11 8u
 /* A flush at the content's END ONLY (every = VGZ_EVERY_END, flush_end 1): the whole content in its pieces, the last one
  * with the flush, then Z_FINISH with no input; a stream that never had its Z_FINISH (a gzip member left open, gzip.c)
  * is that stream without the empty last block Z_FINISH adds. One setting for every stream so made, whatever its size
@@ -94,7 +101,7 @@ typedef struct vgz_setting {
     uint8_t dict;                     /* the stream's history (the bytes before it) was its preset dictionary */
     uint64_t every;                   /* with a flush: the content bytes from one flush point to the next
                                          (VGZ_EVERY_END: the end is the only one) */
-    uint8_t engine;                   /* VGZ_ENGINE_ZLIB (the system zlib), VGZ_ENGINE_ZLIB10, _ZLIB10_CAP or _MSO (zold.c) */
+    uint8_t engine;                   /* VGZ_ENGINE_ZLIB (the system zlib), VGZ_ENGINE_ZLIB10, _ZLIB10_CAP, _MSO or _ZLIB11 (zold.c) */
 } vgz_setting;
 
 int vgz_setting_valid(const vgz_setting *s);
@@ -130,7 +137,7 @@ typedef struct vgz_found {
 int vgz_decode(vgz_search *s, const vgu_decode_args *a, vgz_found *f, char *err, size_t errlen);
 
 /* A family unit's body (after its kind byte): the setting (5 bytes: level, windowBits, memLevel, strategy, then the flush
- * pattern in bits 0-1, flush_end in bit 2, dict in bit 3, the engine in bits 4-5; and `every` as a varint with a flush), the known-
+ * pattern in bits 0-1, flush_end in bit 2, dict in bit 3, the engine in bits 4-6 (6: arc-smallclosed2's engine 4); and `every` as a varint with a flush), the known-
  * answer CRC, the content and stream sizes as varints, then the segment CRCs. */
 #define VGZ_BODY_HEAD_MAX 48
 size_t vgz_put_head(unsigned char *p, const vgz_found *f);

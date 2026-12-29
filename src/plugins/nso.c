@@ -23,6 +23,15 @@
  *   each), its file offset, its size in the file, its decompressed size and its payload's size (OPS: the ops; RAW: its
  *   bytes; 64-bit each); then the bytes outside the segments in file order (hashes made again as zeros), then the
  *   payloads in segment order.
+ *
+ * VERSION 2 (arc-smallclosed2, 12-29; NO FALLBACK, USER 12-28): every compressed segment is made again by an LZ4 compressor
+ * here from its bytes alone, or the NSO is REFUSED: V194 as version 1 (its exact path, carried), or R131 (4): lz4 r131's
+ * LZ4_compress_default as a 64-bit build runs it (lz4x.h: a 5-byte hash for both tables, the search ending 12 bytes before
+ * the end), which made all 111 segments of the 37 Switch 19.0.0 system modules version 1 kept as ops (found by building
+ * lz4 r131, 1.7.5, 1.8.3, 1.9.2 and 1.9.4, 32- and 64-bit, as oracles: r131 64-bit makes every one). No OPS, no RAW: a
+ * block that does not decode, or that no compressor here makes, is refused (the file stays whole, as it was shipped).
+ *   Layout NSO/2: version 1's with the magic "VGNSO02\0" and the kinds 0 (stored), 1 (V194), 4 (R131), each with no
+ *   payload. record_kept: 0. Seeking: a segment is made whole (one LZ4 block, no restart points).
  */
 #include "lz4x.h"
 #include "lztok.h"
@@ -31,11 +40,12 @@
 
 #define WHO "nso"
 static const char MAGIC[8] = { 'V', 'G', 'N', 'S', 'O', '0', '1', 0 };
+static const char MAGIC2[8] = { 'V', 'G', 'N', 'S', 'O', '0', '2', 0 };
 #define SEG_MAX (1ull << 30)
 #define RHEAD 32u
 #define RSEG 40u
 
-enum { K_STORED = 0, K_V194 = 1, K_OPS = 2, K_RAW = 3 };
+enum { K_STORED = 0, K_V194 = 1, K_OPS = 2, K_RAW = 3, K_R131 = 4 };
 static const char *const SEG_NAME[3] = { "text", "rodata", "data" };
 
 static void p32(unsigned char *p, uint32_t v) { for (int i = 0; i < 4; ++i) p[i] = (unsigned char)(v >> (8 * i)); }
@@ -106,22 +116,26 @@ typedef struct nenc {
     int have_hash[3];
     char *err;
     size_t errlen;
+    int v;                               /* the version whose record it is */
 } nenc;
 
 static void enc_free(nenc *e) { for (int i = 0; i < 3; ++i) free(e->made[i]); }
 
-static int read_rec(nenc *e, const vg_reader *rec, char *err, size_t errlen)
+static int read_rec(nenc *e, const vg_reader *rec, int v, char *err, size_t errlen)
 {
     memset(e, 0, sizeof *e);
+    e->v = v;
     unsigned char h[RHEAD + 3 * RSEG];
-    if (rec->size < sizeof h || rd(rec, 0, h, sizeof h) != VG_OK || memcmp(h, MAGIC, 8) != 0 || le32(h + 28)) { seterr(err, errlen, "nso: not an NSO record"); return VG_ERR; }
+    if (rec->size < sizeof h || rd(rec, 0, h, sizeof h) != VG_OK || memcmp(h, v == 2 ? MAGIC2 : MAGIC, 8) != 0 || le32(h + 28)) { seterr(err, errlen, "nso: not an NSO record"); return VG_ERR; }
     e->size = le64(h + 8); e->content_n = le64(h + 16); e->hflags = le32(h + 24);
     uint64_t inside = 0, cx = 0, end = 0x100;
     int seen = 0;
     for (int i = 0; i < 3; ++i) {
         const unsigned char *q = h + RHEAD + RSEG * i;
         seg x = { le32(q), le32(q + 4), le64(q + 8), le64(q + 16), le64(q + 24), le64(q + 32) };
-        if (x.idx > 2 || (seen >> x.idx & 1) || x.kind > K_RAW || x.at < end || x.at > e->size || x.n > e->size - x.at || x.dn > SEG_MAX ||
+        if (v == 2 ? (x.kind != K_STORED && x.kind != K_V194 && x.kind != K_R131) : x.kind > K_RAW) goto bad;
+        if (x.kind == K_R131 && x.pn) goto bad;
+        if (x.idx > 2 || (seen >> x.idx & 1) || x.at < end || x.at > e->size || x.n > e->size - x.at || x.dn > SEG_MAX ||
             (x.kind == K_STORED && (x.n != x.dn || x.pn)) || (x.kind == K_V194 && x.pn) || (x.kind == K_RAW && x.pn != x.n) || x.pn > rec->size) goto bad;
         seen |= 1 << x.idx;
         end = x.at + x.n;
@@ -149,11 +163,11 @@ static int make_seg(nenc *e, int i)
     unsigned char *dec = malloc(s->dn ? s->dn : 1), *out = NULL, *ops = NULL;
     int rc = VG_ERR;
     if (!dec || rd(e->content, e->cat[i], dec, (size_t)s->dn) != VG_OK) { seterr(e->err, e->errlen, "nso: the content does not read"); goto done; }
-    if (s->kind == K_V194) {
+    if (s->kind == K_V194 || s->kind == K_R131) {
         size_t cap = LZ4X_BOUND(s->dn) + 64;
         lz4x *x = lz4x_new();
         out = malloc(cap);
-        long m = x && out ? lz4x_v194(x, dec, (size_t)s->dn, 0, out, cap) : -1;
+        long m = !x || !out ? -1 : s->kind == K_V194 ? lz4x_v194(x, dec, (size_t)s->dn, 0, out, cap) : lz4x_r131_fast(x, dec, (size_t)s->dn, out, cap);
         lz4x_free(x);
         if (m < 0 || (uint64_t)m != s->n) { seterr(e->err, e->errlen, "nso: segment %u does not compress to its size", s->idx); goto done; }
     } else {
@@ -232,23 +246,28 @@ static int enc_read(nenc *e, uint64_t at, unsigned char *buf, size_t n)
     return VG_OK;
 }
 
-static uint64_t nso_encoded_size(const vg_reader *content, const vg_reader *record, char *err, size_t errlen)
+static uint64_t nso_encoded_size_v(const vg_reader *content, const vg_reader *record, int v, char *err, size_t errlen)
 {
     nenc e;
-    if (read_rec(&e, record, err, errlen) != VG_OK) return UINT64_MAX;
+    if (read_rec(&e, record, v, err, errlen) != VG_OK) return UINT64_MAX;
     if (content->size != e.content_n) { seterr(err, errlen, "nso: the content is %llu bytes, the record wants %llu", (unsigned long long)content->size, (unsigned long long)e.content_n); return UINT64_MAX; }
     return e.size;
 }
 
-static void *nso_encoder_open(const vg_reader *content, const vg_reader *record, char *err, size_t errlen)
+static void *nso_encoder_open_v(const vg_reader *content, const vg_reader *record, int v, char *err, size_t errlen)
 {
     nenc *e = malloc(sizeof *e);
     if (!e) { seterr(err, errlen, "nso: out of memory"); return NULL; }
-    if (read_rec(e, record, err, errlen) != VG_OK) { free(e); return NULL; }
+    if (read_rec(e, record, v, err, errlen) != VG_OK) { free(e); return NULL; }
     if (content->size != e->content_n) { seterr(err, errlen, "nso: the content is %llu bytes, the record wants %llu", (unsigned long long)content->size, (unsigned long long)e->content_n); free(e); return NULL; }
     e->content = content;
     return e;
 }
+
+static uint64_t nso_encoded_size(const vg_reader *content, const vg_reader *record, char *err, size_t errlen) { return nso_encoded_size_v(content, record, 1, err, errlen); }
+static void *nso_encoder_open(const vg_reader *content, const vg_reader *record, char *err, size_t errlen) { return nso_encoder_open_v(content, record, 1, err, errlen); }
+static uint64_t nso2_encoded_size(const vg_reader *content, const vg_reader *record, char *err, size_t errlen) { return nso_encoded_size_v(content, record, 2, err, errlen); }
+static void *nso2_encoder_open(const vg_reader *content, const vg_reader *record, char *err, size_t errlen) { return nso_encoder_open_v(content, record, 2, err, errlen); }
 
 static int nso_encode(void *enc, uint64_t at, void *buf, size_t n, char *err, size_t errlen)
 {
@@ -283,7 +302,7 @@ static int grow_put(grow *g, const void *b, size_t n)
     return VG_OK;
 }
 
-static int nso_decode(const vg_reader *c, vg_writer *content, vg_writer *record, char *err, size_t errlen)
+static int nso_decode_v(const vg_reader *c, int v, vg_writer *content, vg_writer *record, char *err, size_t errlen)
 {
     seg s[3];
     uint32_t flags;
@@ -303,6 +322,7 @@ static int nso_decode(const vg_reader *c, vg_writer *content, vg_writer *record,
         const unsigned char *src = file + q->at;
         if (!(flags >> q->idx & 1) && q->n == q->dn) { q->kind = K_STORED; memcpy(dec[i], src, (size_t)q->dn); continue; }
         long got = lz4x_block_decode(src, (size_t)q->n, dec[i], (size_t)q->dn, 0);
+        if ((got < 0 || (uint64_t)got != q->dn) && v == 2) { seterr(err, errlen, "nso: segment %u is not an LZ4 block of its stated size (refused)", q->idx); goto done; }
         if (got < 0 || (uint64_t)got != q->dn) {   /* not a block of its stated size: kept whole, zeros as its content */
             q->kind = K_RAW; q->pn = q->n;
             memset(dec[i], 0, (size_t)q->dn);
@@ -316,6 +336,16 @@ static int nso_decode(const vg_reader *c, vg_writer *content, vg_writer *record,
         int same = m >= 0 && (uint64_t)m == q->n && memcmp(o, src, (size_t)q->n) == 0;
         free(o);
         if (same) { q->kind = K_V194; continue; }
+        if (v == 2) {
+            unsigned char *o2 = malloc(cap);
+            if (!o2) goto oom;
+            long m2 = lz4x_r131_fast(x, dec[i], (size_t)q->dn, o2, cap);
+            int same2 = m2 >= 0 && (uint64_t)m2 == q->n && memcmp(o2, src, (size_t)q->n) == 0;
+            free(o2);
+            if (same2) { q->kind = K_R131; continue; }
+            seterr(err, errlen, "nso: segment %u: no LZ4 compressor here makes its block (a plugin gap)", q->idx);
+            goto done;
+        }
         size_t on = 0, used = 0;
         uint64_t made = 0;
         unsigned char *ops = malloc(q->n ? q->n : 1), *d2 = malloc(q->dn ? q->dn : 1);
@@ -349,7 +379,7 @@ static int nso_decode(const vg_reader *c, vg_writer *content, vg_writer *record,
     }
     unsigned char h[RHEAD + 3 * RSEG];
     memset(h, 0, sizeof h);
-    memcpy(h, MAGIC, 8);
+    memcpy(h, v == 2 ? MAGIC2 : MAGIC, 8);
     p64(h + 8, c->size); p64(h + 16, cont.n); p32(h + 24, hflags);
     for (int i = 0; i < 3; ++i) {
         unsigned char *q = h + RHEAD + RSEG * i;
@@ -361,7 +391,7 @@ static int nso_decode(const vg_reader *c, vg_writer *content, vg_writer *record,
     {
         mem cm = { cont.p }, rm = { rec.p };
         vg_reader cr = { &cm, cont.n, mem_read }, rr = { &rm, rec.n, mem_read };
-        if (read_rec(&e, &rr, err, errlen) != VG_OK) goto done;
+        if (read_rec(&e, &rr, v, err, errlen) != VG_OK) goto done;
         e.content = &cr;
         e.err = err; e.errlen = errlen;
         unsigned char *o = malloc(c->size ? c->size : 1);
@@ -384,8 +414,12 @@ done:
     return rc;
 }
 
+static int nso_decode(const vg_reader *c, vg_writer *content, vg_writer *record, char *err, size_t errlen) { return nso_decode_v(c, 1, content, record, err, errlen); }
+static int nso2_decode(const vg_reader *c, vg_writer *content, vg_writer *record, char *err, size_t errlen) { return nso_decode_v(c, 2, content, record, err, errlen); }
+
 /* record_kept (vgplugin.h): defined at the end of this file */
 static uint64_t nso_record_kept(const vg_reader *record);
+static uint64_t nso2_record_kept(const vg_reader *record);
 
 const vg_plugin vg_plugin_nso = {
     VG_PLUGIN_ABI, "NSO", 1,
@@ -403,10 +437,32 @@ static uint64_t nso_record_kept(const vg_reader *record)
     char err[160];
     nenc *e = malloc(sizeof *e);
     if (!e) return UINT64_MAX;
-    if (read_rec(e, record, err, sizeof err) != VG_OK) { free(e); return UINT64_MAX; }
+    if (read_rec(e, record, 1, err, sizeof err) != VG_OK) { free(e); return UINT64_MAX; }
     uint64_t kept = 0;
     for (unsigned i = 0; i < 3; ++i) if (e->s[i].kind == K_OPS || e->s[i].kind == K_RAW) kept += e->s[i].pn;
     enc_free(e);
     free(e);
     return kept;
+}
+
+/* ---- version 2 (arc-smallclosed2) ---- */
+const vg_plugin vg_plugin_nso2 = {
+    VG_PLUGIN_ABI, "NSO", 2,
+    "Nintendo Switch NSO executable: its text, rodata and data segments decoded, each LZ4 block made again by LZ4 1.9.4's "
+    "or r131's default compressor (any other refused); the segment hashes made again",
+    nso_recognise, nso_list, nso2_decode, nso2_encoded_size, nso2_encoder_open, nso_encode, nso_encoder_close,
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = nso2_record_kept
+};
+
+/* record_kept: an NSO/2 record keeps nothing (its kinds are stored, V194 and R131 only) */
+static uint64_t nso2_record_kept(const vg_reader *record)
+{
+    char err[160];
+    nenc *e = malloc(sizeof *e);
+    if (!e) return UINT64_MAX;
+    const int ok = read_rec(e, record, 2, err, sizeof err) == VG_OK;
+    if (ok) enc_free(e);
+    free(e);
+    return ok ? 0 : UINT64_MAX;
 }

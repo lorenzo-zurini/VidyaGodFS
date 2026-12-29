@@ -673,6 +673,12 @@ extern const vg_plugin vg_plugin_chm4;
 /* arc-arj */
 extern const vg_plugin vg_plugin_arj3;
 /* (end arc-arj) */
+/* arc-smallclosed2 */
+extern const vg_plugin vg_plugin_jj22;
+extern const vg_plugin vg_plugin_nso2;
+extern const vg_plugin vg_plugin_rnc3;
+extern const vg_plugin vg_plugin_yay03;
+/* (end arc-smallclosed2) */
 /* (end archives-1221) */
 const vg_plugin *const vg_plugins[] = {
     &vg_plugin_acbao,
@@ -908,6 +914,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_jawave2,
     &vg_plugin_jimage,
     &vg_plugin_jj2,
+    &vg_plugin_jj22,
     &vg_plugin_jsrfmult,
     &vg_plugin_jz2pak,
     &vg_plugin_lgres,
@@ -945,6 +952,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_nsis,
     &vg_plugin_nsis2,
     &vg_plugin_nso,
+    &vg_plugin_nso2,
     &vg_plugin_nwn2tex,
     &vg_plugin_nwn2trn,
     &vg_plugin_nwnbmu,
@@ -1011,6 +1019,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_rff,
     &vg_plugin_rnc,
     &vg_plugin_rnc2,
+    &vg_plugin_rnc3,
     &vg_plugin_rofs,
     &vg_plugin_rofs2,
     &vg_plugin_rolbig,
@@ -1139,6 +1148,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_xzwrap,
     &vg_plugin_yay0,
     &vg_plugin_yay02,
+    &vg_plugin_yay03,
     &vg_plugin_yaz0,
     &vg_plugin_yaz02,
     &vg_plugin_yaz03,
