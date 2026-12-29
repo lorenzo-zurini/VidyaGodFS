@@ -659,6 +659,9 @@ extern const vg_plugin vg_plugin_is3z2;
 /* arc-smallclosed */
 extern const vg_plugin vg_plugin_ufospk2;
 /* (end arc-smallclosed) */
+/* arc-smallclosed2 */
+extern const vg_plugin vg_plugin_yay03;
+/* (end arc-smallclosed2) */
 /* (end archives-1221) */
 const vg_plugin *const vg_plugins[] = {
     &vg_plugin_acbao,
@@ -1120,6 +1123,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_xzwrap,
     &vg_plugin_yay0,
     &vg_plugin_yay02,
+    &vg_plugin_yay03,
     &vg_plugin_yaz0,
     &vg_plugin_yaz02,
     &vg_plugin_yaz03,

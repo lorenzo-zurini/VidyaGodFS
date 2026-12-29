@@ -8,7 +8,7 @@
  */
 #include "psimple.h"
 
-extern const vg_plugin vg_plugin_yay0, vg_plugin_yay02;
+extern const vg_plugin vg_plugin_yay0, vg_plugin_yay02, vg_plugin_yay03;
 static const vg_plugin *P = &vg_plugin_yay0;
 
 static void be32p(unsigned char *p, uint32_t v) { p[0] = (unsigned char)(v >> 24); p[1] = (unsigned char)(v >> 16); p[2] = (unsigned char)(v >> 8); p[3] = (unsigned char)v; }
@@ -175,6 +175,183 @@ static void version2(const unsigned char *t, const unsigned char *z)
     free(f.p);
 }
 
+/* (version 3) the GameCube SDK's encoder written plainly (every place of the window, OLDEST first, the first longest;
+ * the one-step look; 32-bit mask words), then pad zeros */
+static size_t sdk_find_plain(const unsigned char *d, size_t n, size_t pos, size_t *mp)
+{
+    if (pos >= n) return 0;
+    const size_t lim = n - pos < 273 ? n - pos : 273;
+    size_t best = 0;
+    if (lim < 3) return 0;
+    for (size_t c = pos > 4096 ? pos - 4096 : 0; c < pos; ++c) {
+        size_t L = 0;
+        while (L < lim && d[c + L] == d[pos + L]) ++L;
+        if (L > best) { best = L; *mp = c; if (L == lim) break; }
+    }
+    return best >= 3 ? best : 0;
+}
+
+static ptest_buf sdk(const unsigned char *d, size_t n, size_t pad)
+{
+    ptest_buf m = { 0 }, l = { 0 }, b = { 0 };
+    size_t ops = 0, pos = 0;
+    uint32_t cur = 0;
+    while (pos < n) {
+        size_t mp = 0, len = sdk_find_plain(d, n, pos, &mp);
+        if (len) {
+            size_t mp1 = 0, len1 = sdk_find_plain(d, n, pos + 1, &mp1);
+            if (len1 >= len + 2) {
+                cur |= 0x80000000u >> (ops % 32); b_u8(&b, d[pos++]);
+                if (++ops % 32 == 0) { unsigned char w[4]; be32p(w, cur); b_put(&m, w, 4); cur = 0; }
+                len = len1; mp = mp1;
+            }
+            const unsigned dd = (unsigned)(pos - mp - 1);
+            if (len >= 18) { b_u8(&l, dd >> 8); b_u8(&l, dd & 255); b_u8(&b, (unsigned)(len - 18)); }
+            else { b_u8(&l, (unsigned)((len - 2) << 4) | (dd >> 8)); b_u8(&l, dd & 255); }
+            pos += len;
+        } else { cur |= 0x80000000u >> (ops % 32); b_u8(&b, d[pos++]); }
+        if (++ops % 32 == 0) { unsigned char w[4]; be32p(w, cur); b_put(&m, w, 4); cur = 0; }
+    }
+    if (ops % 32) { unsigned char w[4]; be32p(w, cur); b_put(&m, w, 4); }
+    ptest_buf f = { 0 };
+    unsigned char h[16] = { 'Y', 'a', 'y', '0' };
+    be32p(h + 4, (uint32_t)n); be32p(h + 8, (uint32_t)(16 + m.n)); be32p(h + 12, (uint32_t)(16 + m.n + l.n));
+    b_put(&f, h, 16); b_put(&f, m.p, m.n); b_put(&f, l.p, l.n); b_put(&f, b.p, b.n);
+    b_zeros(&f, pad);
+    free(m.p); free(l.p); free(b.p);
+    return f;
+}
+
+static uint64_t kept_of(const vg_plugin *Q, const ptest_buf *r)
+{
+    ptest_mem rm;
+    vg_reader rr = ptest_reader(&rm, r->p, r->n);
+    return Q->record_kept(&rr);
+}
+
+static void version3(const unsigned char *t, const unsigned char *z)
+{
+    const vg_plugin *P3 = &vg_plugin_yay03;
+    char err[256];
+    /* a known answer, worked by hand: "ABCD" x 4 then "E": four literals, a match of 12 four back (the match one byte on is
+     * 11: no literal first), "E" a literal; the mask F4000000 (one whole word), the link A0 03, the bytes ABCDE */
+    {
+        static const unsigned char want[27] = { 'Y', 'a', 'y', '0', 0, 0, 0, 17, 0, 0, 0, 20, 0, 0, 0, 22,
+                                                0xF4, 0, 0, 0, 0xA0, 0x03, 'A', 'B', 'C', 'D', 'E' };
+        const unsigned char *d = (const unsigned char *)"ABCDABCDABCDABCDE";
+        ptest_buf f = sdk(d, 17, 0), c, r;
+        CHECK(f.n == 27 && memcmp(f.p, want, 27) == 0);
+        if (ps_round_trip(P3, "version 3, the hand-worked file", want, 27, &c, &r, 20)) {
+            CHECK(r.n == 40 && c.n == 17 && memcmp(c.p, d, 17) == 0 && r.p[32] == 2 && kept_of(P3, &r) == 0);
+            free(c.p); free(r.p);
+        }
+        free(f.p);
+    }
+    /* the earliest of equal matches: "abcQabcRabc": the last "abc" 8 back (the IPL fonts' encoder takes 4 back) */
+    {
+        const unsigned char *d = (const unsigned char *)"abcQabcRabcSabcT";
+        ptest_buf f = sdk(d, 16, 0), c, r;
+        CHECK(f.n > 21 && f.p[20 + 2] == 0x10 && f.p[20 + 3] == 0x07);   /* the second link: 3 bytes, 8 back */
+        if (ps_round_trip(P3, "version 3, the earliest of equal matches", f.p, f.n, &c, &r, 20)) { CHECK(r.n == 40 && r.p[32] == 2); free(c.p); free(r.p); }
+        free(f.p);
+    }
+    /* the look one byte on: "xyzA" then "yzABCDE...": at "xyz" the 3-byte match loses to the longer one a byte later */
+    unsigned char *look = malloc(64);
+    memcpy(look, "xyzQRSTUVWyzQRSTUVW_xyzQRSTUVW", 30);
+    unsigned char *abc = malloc(8000), *far = malloc(9000);
+    for (size_t i = 0; i < 8000; ++i) abc[i] = (unsigned char)('a' + ps_rnd() % 3);
+    for (size_t i = 0; i < 9000; ++i) far[i] = i >= 4096 ? far[i - 4096] : (unsigned char)ps_rnd();
+    struct { const char *label; const unsigned char *d; size_t n; size_t pad; } K[] = {
+        { "SDK: three letters", abc, 8000, 0 }, { "SDK: a repeat 4096 back", far, 9000, 7 }, { "SDK: text", t, 20000, 0 },
+        { "SDK: text, padded to 32", t, 20000, 32 }, { "SDK: zeros (matches to the last byte)", z, 9000, 3 },
+        { "SDK: the look one byte on", look, 30, 0 }, { "SDK: five bytes", t, 5, 11 }, { "SDK: empty", t, 0, 16 },
+    };
+    for (size_t k = 0; k < sizeof K / sizeof *K; ++k) {
+        ptest_buf f = sdk(K[k].d, K[k].n, K[k].pad), c, r;
+        if (ps_round_trip(P3, K[k].label, f.p, f.n, &c, &r, 40)) {
+            CHECK(r.n == 40 && c.n == K[k].n && memcmp(c.p, K[k].d, K[k].n) == 0 && kept_of(P3, &r) == 0);
+            fprintf(stderr, "  version 3, %s: %zu bytes, record %zu, kind %u\n", K[k].label, f.n, r.n, r.p[32]);
+            ps_hostile_record(P3, &c, &r, f.n, r.n, 100);
+            free(c.p); free(r.p);
+        }
+        /* a non-zero byte in the padding: refused */
+        if (K[k].pad) {
+            f.p[f.n - 1] = 1;
+            CHECK(ps_decode(P3, f.p, f.n, &c, &r, err) != VG_OK);
+            free(c.p); free(r.p);
+        }
+        free(f.p);
+    }
+    /* the look matters: the same file made without it differs (so the case above tests it) */
+    {
+        ptest_buf f = sdk(look, 30, 0);
+        size_t lits = 0;
+        uint32_t mw = be32(f.p + 16);
+        for (int i = 0; i < 32; ++i) if (mw & (0x80000000u >> i)) ++lits;
+        CHECK(lits >= 2);
+        free(f.p);
+    }
+    /* version 2's exact path is carried: the IPL fonts' encoder's files are kind 1 */
+    struct { const char *label; const unsigned char *d; size_t n; } N[] = {
+        { "IPL: three letters", abc, 8000 }, { "IPL: text", t, 20000 }, { "IPL: zeros", z, 9000 }, { "IPL: 17 bytes", t, 17 },
+    };
+    for (size_t k = 0; k < sizeof N / sizeof *N; ++k) {
+        ptest_buf f = nintendo(N[k].d, N[k].n), c, r;
+        if (ps_round_trip(P3, N[k].label, f.p, f.n, &c, &r, 40)) {
+            CHECK(r.n == 40 && r.p[32] == 1 && kept_of(P3, &r) == 0);
+            /* that record called kind 2: refused (the SDK's encoder makes another file) */
+            r.p[32] = 2;
+            ptest_mem cm, rm;
+            vg_reader cr = ptest_reader(&cm, c.p, c.n), rr = ptest_reader(&rm, r.p, r.n);
+            CHECK(P3->encoded_size(&cr, &rr, err, sizeof err) == UINT64_MAX);
+            free(c.p); free(r.p);
+        }
+        free(f.p);
+    }
+    /* another encoder's stream (greedy, the farthest of equal matches): REFUSED, where versions 1 and 2 keep it */
+    {
+        ptest_buf g = yay0_make(t, 5000, 0, 0, 0), c, r;
+        CHECK(ps_decode(P3, g.p, g.n, &c, &r, err) != VG_OK);
+        free(c.p); free(r.p);
+        CHECK(ps_decode(&vg_plugin_yay02, g.p, g.n, &c, &r, err) == VG_OK);
+        CHECK(kept_of(&vg_plugin_yay02, &r) > 0 && kept_of(P3, &r) == UINT64_MAX);
+        free(c.p); free(r.p);
+        free(g.p);
+    }
+    /* an SDK file with one mask bit it never uses set: refused */
+    {
+        ptest_buf f = sdk(t, 1001, 0), c, r;
+        f.p[be32(f.p + 8) - 1] |= 1;
+        CHECK(ps_decode(P3, f.p, f.n, &c, &r, err) != VG_OK);
+        free(c.p); free(r.p); free(f.p);
+    }
+    /* records: another size, another kind, a content of another size: refused */
+    {
+        ptest_buf f = sdk(t, 3000, 5), c, r;
+        CHECK(ps_decode(P3, f.p, f.n, &c, &r, err) == VG_OK);
+        ptest_mem cm, rm;
+        vg_reader cr = ptest_reader(&cm, c.p, c.n), rr = ptest_reader(&rm, r.p, r.n);
+        CHECK(P3->encoded_size(&cr, &rr, err, sizeof err) == f.n);
+        unsigned char keep[8];
+        memcpy(keep, r.p + 24, 8);
+        for (int i = 0; i < 8; ++i) r.p[24 + i] = (unsigned char)((uint64_t)(f.n + 3) >> (8 * i));   /* 3 zeros more: made so */
+        CHECK(P3->encoded_size(&cr, &rr, err, sizeof err) == f.n + 3);
+        for (int i = 0; i < 8; ++i) r.p[24 + i] = (unsigned char)((uint64_t)(f.n - 6) >> (8 * i));   /* shorter than the stream */
+        CHECK(P3->encoded_size(&cr, &rr, err, sizeof err) == UINT64_MAX);
+        memcpy(r.p + 24, keep, 8);
+        r.p[32] = 3;
+        CHECK(P3->encoded_size(&cr, &rr, err, sizeof err) == UINT64_MAX && kept_of(P3, &r) == UINT64_MAX);
+        r.p[32] = 2;
+        cr.size -= 1;
+        CHECK(P3->encoder_open(&cr, &rr, err, sizeof err) == NULL);
+        free(c.p); free(r.p); free(f.p);
+    }
+    ptest_buf nf = sdk(t, 20000, 0);
+    ps_later_version(&vg_plugin_yay02, P3, "versions 2 and 3", nf.p, nf.n, 4.0);
+    free(nf.p);
+    free(look); free(abc); free(far);
+}
+
 static void real(const char *path)
 {
     size_t n = 0;
@@ -242,7 +419,11 @@ int main(int argc, char **argv)
         free(c.p); free(r.p); free(x); free(f.p);
     }
     version2(t, z);
-    for (int i = 1; i < argc; ++i) { real(argv[i]); P = &vg_plugin_yay02; real(argv[i]); P = &vg_plugin_yay0; }
+    version3(t, z);
+    for (int i = 1; i < argc; ++i) {
+        real(argv[i]); P = &vg_plugin_yay02; real(argv[i]);
+        P = &vg_plugin_yay03; real(argv[i]); P = &vg_plugin_yay0;
+    }
     free(t); free(rnd); free(z);
     return PTEST_DONE();
 }

@@ -13226,6 +13226,32 @@ TEST(arc_smallclosed_xcom_picture_v2_through_the_host) {
 }
 
 // ==========================================================================
+// arc-smallclosed2: YAY0 3 through the host (src/plugins/yay0.c; test/plugins/test_yay0.c version3): a file the GameCube
+// SDK's encoder makes ("ABCD" four times then "E": four literals, a match of 12 four back, a literal; whole mask words),
+// padded with zeros to 32 bytes as Luigi's Mansion pads its .szp files, decodes to its 17 bytes and CodedSource makes it
+// again from them and a 40-byte record; the same bytes coded by another encoder (a match of 8 then one of 4) decode
+// alike but are refused by version 3, which keeps no tables.
+// ==========================================================================
+TEST(arc_smallclosed2_yay0_v3_through_the_host) {
+    const std::string Txt = "ABCDABCDABCDABCDE";
+    const std::vector<uint8_t> Dec(Txt.begin(), Txt.end());
+    std::vector<uint8_t> F = { 'Y', 'a', 'y', '0', 0, 0, 0, 17, 0, 0, 0, 20, 0, 0, 0, 22, 0xF4, 0, 0, 0, 0xA0, 0x03, 'A', 'B', 'C', 'D', 'E' };
+    F.resize(32, 0);
+    NxCoded X = NxRound("YAY0", 3, F);
+    CHECK(X.Ok && X.C == Dec && X.Ms.size() == 1 && NxFind(X.Ms, "data") && X.R.size() == 40);
+    const std::vector<uint8_t> G = { 'Y', 'a', 'y', '0', 0, 0, 0, 17, 0, 0, 0, 20, 0, 0, 0, 24, 0xF2, 0, 0, 0, 0x60, 0x03, 0x20, 0x03, 'A', 'B', 'C', 'D', 'E' };
+    const vg_plugin *P3 = plugins::Find("YAY0", 3);
+    CHECK(P3 != nullptr);
+    if (!P3) return;
+    vg_reader Rd = PcReader(G);
+    PcW Cw, Rw; vg_writer CW{ &Cw, PcW::Put }, RW{ &Rw, PcW::Put };
+    char E[512] = "";
+    CHECK(P3->decode(&Rd, &CW, &RW, E, sizeof E) == VG_ERR);
+    NxCoded Z = NxRound("YAY0", 2, G);
+    CHECK(Z.Ok && Z.C == Dec);
+}
+
+// ==========================================================================
 // Plugins that refused real files, through the host (src/plugins: cab.c's version 6, xz.c's version 2; their own tests:
 // test/plugins/test_cab.c test_set, test_xz.c case_delta; chm.c 2 and iscab.c 2 in test_chm.c and test_iscab.c). A
 // cabinet in the middle of a set (NAM's IE4_n.CAB): its first folder continued from the cabinet before (kept, no
