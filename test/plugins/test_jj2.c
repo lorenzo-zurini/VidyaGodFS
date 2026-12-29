@@ -51,13 +51,148 @@ static ptest_buf make_j2t(unsigned char *const *d, const size_t *n, int bad)
     return b;
 }
 
+
+/* ---- version 2 (arc-smallclosed2) ---- */
+
+/* zlib 1.1.4 (built from its release, the oracle) at level 9, memLevel 8, given 16384 bytes with Z_SYNC_FLUSH then the
+ * rest with Z_FINISH, of ka_input's 16900 bytes: its 206 bytes (today's zlib makes 205: it inserts the two strings the
+ * first call left at its input's end, and matches the run of z across the flush at distance 1) */
+static const char KA114[] =
+    "78daecd24b0ec2201405d0adb035621dd05831c576c0ea8d039346fba11347674aee250fdee96398f2b58618ba14f2984a7e"
+    "a4e730c47a29f7aedec66e9acb9863e897b99f8396e2ea4d47c5cd11f68abbb36f150f1fbd566cfaadef62f3372f73a7f6f3"
+    "c99d5eec3bd71341041144104104114410410411441041041144104104114410410411441041041144104104114410410411"
+    "4410410411441041041144104104114410410411441041041144104104114410f17711b5be000000ffffab220a8ca688e19c"
+    "2200e4fdb329";
+
+static void ka_input(unsigned char *d, size_t n)
+{
+    for (size_t i = 0; i < n; ++i) d[i] = (unsigned char)("jazz spaz lori carrotus diamondus medivo "[(i * 7 + i / 53) % 40]);
+    memset(d + 16382, 'z', 40);
+}
+
+/* a stream no zlib setting makes: one fixed Huffman block of literals only (every byte below 144) */
+static ptest_buf literal_stream(const unsigned char *d, size_t n)
+{
+    ptest_buf b = { 0 };
+    w8(&b, 0x78); w8(&b, 0x01);
+    uint32_t acc = 0; int nb = 0;
+#define PUTB(v, k) do { acc |= (uint32_t)(v) << nb; nb += (k); while (nb >= 8) { w8(&b, acc & 255); acc >>= 8; nb -= 8; } } while (0)
+    PUTB(1, 1); PUTB(1, 2);
+    for (size_t i = 0; i < n; ++i) {
+        unsigned c = 0x30 + d[i], r = 0;
+        for (int k = 0; k < 8; ++k) r |= ((c >> k) & 1) << (7 - k);
+        PUTB(r, 8);
+    }
+    PUTB(0, 7);
+    if (nb) w8(&b, acc & 255);
+#undef PUTB
+    uLong ad = adler32(0, d, (uInt)n);
+    w8(&b, ad >> 24); w8(&b, (ad >> 16) & 255); w8(&b, (ad >> 8) & 255); w8(&b, ad & 255);
+    return b;
+}
+
+static ptest_buf muse(const ptest_buf *z, size_t dn)
+{
+    ptest_buf x = { 0 };
+    ptest_buf_write(&x, "MUSE", 4); w32(&x, 0xAFBEADDE); w32(&x, 24 + (uint32_t)z->n); w32(&x, 0x55AA55AA);
+    w32(&x, (uint32_t)z->n); w32(&x, (uint32_t)dn);
+    ptest_buf_write(&x, z->p, z->n);
+    return x;
+}
+
+static uint64_t kept_of(const vg_plugin *Q, const ptest_buf *r)
+{
+    ptest_mem m;
+    vg_reader rr = ptest_reader(&m, r->p, r->n);
+    return Q->record_kept(&rr);
+}
+
+static void version2(unsigned char *const *d, const size_t *n)
+{
+    const vg_plugin *P1 = P, *P2 = vg_plugin_find("JJ2", 2);
+    CHECK(P2 != NULL);
+    if (!P2) return;
+    P = P2; PMAGIC = "VGJJ2V2";
+    ptest_buf cont, rec;
+    char err[256];
+    /* the known answer: zlib 1.1's stream, made again by the family's engine 4 with a record that keeps nothing */
+    {
+        unsigned char *in = malloc(16900);
+        ka_input(in, 16900);
+        ptest_buf z = { 0 };
+        for (size_t i = 0; i + 1 < sizeof KA114; i += 2) { unsigned v; sscanf(KA114 + i, "%2x", &v); w8(&z, v); }
+        CHECK(z.n == 206);
+        ptest_buf x = muse(&z, 16900);
+        CHECK(round_trip("version 2: zlib 1.1's stream", x.p, x.n, NULL, &cont, &rec, 40));
+        CHECK(cont.n == 16900 && memcmp(cont.p, in, 16900) == 0 && kept_of(P2, &rec) == 0);
+        vgs_stats st = rec_stats(&rec);
+        CHECK(st.zfamily == 1);
+        free(cont.p); free(rec.p);
+        /* version 1 has no zlib 1.1 engine: it keeps the stream's tokens */
+        P = P1;
+        CHECK(do_decode(x.p, x.n, NULL, &cont, &rec, err) == VG_OK && kept_of(P1, &rec) > 0);
+        P = P2;
+        free(cont.p); free(rec.p); free(x.p); free(z.p); free(in);
+    }
+    /* version 1's exact cases carried: today's zlib's streams (levels 1, 6, 9) through version 2, records keep nothing */
+    {
+        ptest_buf x = make_j2t(d, n, 0);
+        CHECK(round_trip("version 2: j2t", x.p, x.n, NULL, &cont, &rec, 60));
+        CHECK(rec_stats(&rec).zfamily == 3 && kept_of(P2, &rec) == 0);
+        /* version 1's record is refused by version 2, and the other way round */
+        ptest_buf c1, r1;
+        P = P1;
+        CHECK(do_decode(x.p, x.n, NULL, &c1, &r1, err) == VG_OK);
+        P = P2;
+        ptest_mem cm, rm;
+        vg_reader cr = ptest_reader(&cm, cont.p, cont.n), rr1 = ptest_reader(&rm, r1.p, r1.n);
+        CHECK(P2->encoded_size(&cr, &rr1, err, sizeof err) == UINT64_MAX);
+        vg_reader rr2 = ptest_reader(&rm, rec.p, rec.n);
+        CHECK(P1->encoded_size(&cr, &rr2, err, sizeof err) == UINT64_MAX);
+        free(c1.p); free(r1.p); free(cont.p); free(rec.p); free(x.p);
+    }
+    /* today's zlib's RLE strategy (no zlib 1.0 or 1.1 engine has it): made by the inherited system-zlib engine */
+    {
+        z_stream zz; memset(&zz, 0, sizeof zz);
+        CHECK(deflateInit2(&zz, 6, Z_DEFLATED, 15, 8, Z_RLE) == Z_OK);
+        const size_t rn = 30000;
+        unsigned char *rd = malloc(rn);   /* runs between repeated phrases: RLE matches only the runs */
+        for (size_t i = 0; i < rn; ++i) rd[i] = (i / 50) % 2 ? (unsigned char)('a' + (i / 100) % 7) : (unsigned char)"hello world, jazz "[i % 18];
+        ptest_buf z = { 0 };
+        z.p = malloc(compressBound((uLong)rn)); z.cap = compressBound((uLong)rn);
+        zz.next_in = rd; zz.avail_in = (uInt)rn; zz.next_out = z.p; zz.avail_out = (uInt)z.cap;
+        CHECK(deflate(&zz, Z_FINISH) == Z_STREAM_END);
+        z.n = zz.total_out; deflateEnd(&zz);
+        ptest_buf x = muse(&z, rn);
+        free(rd);
+        CHECK(round_trip("version 2: today's zlib's RLE", x.p, x.n, NULL, &cont, &rec, 30));
+        CHECK(rec_stats(&rec).zfamily == 1 && kept_of(P2, &rec) == 0);
+        free(cont.p); free(rec.p); free(x.p); free(z.p);
+    }
+    /* another encoder's stream (literals only, in a fixed block): REFUSED, where version 1 keeps its tokens */
+    {
+        ptest_buf z = literal_stream(d[0], 2000), x = muse(&z, 2000);
+        CHECK(do_decode(x.p, x.n, NULL, &cont, &rec, err) == VG_ERR);
+        free(cont.p); free(rec.p);
+        P = P1;
+        CHECK(do_decode(x.p, x.n, NULL, &cont, &rec, err) == VG_OK && kept_of(P1, &rec) > 0);
+        P = P2;
+        free(cont.p); free(rec.p); free(x.p); free(z.p);
+    }
+    P = P1; PMAGIC = "VGJJ2V1";
+}
+
 int main(int argc, char **argv)
 {
     P = vg_plugin_find("JJ2", 1);
     PMAGIC = "VGJJ2V1";
     CHECK(P != NULL);
     if (!P) return PTEST_DONE();
-    if (argc > 1 && argv[1][0] != '-') { real_files(argc, argv); return PTEST_DONE(); }
+    if (argc > 1 && argv[1][0] != '-') {
+        if (getenv("JJ2_V2")) { P = vg_plugin_find("JJ2", 2); PMAGIC = "VGJJ2V2"; }
+        real_files(argc, argv);
+        return PTEST_DONE();
+    }
     size_t n[4] = { 3000, 60000, 9000, 0 };
     unsigned char *d[4];
     for (int k = 0; k < 4; ++k) d[k] = sample(n[k], k);
@@ -147,6 +282,7 @@ int main(int argc, char **argv)
         free_listing(&l);
         free(x.p); free(t.p); free(zt.p); free(z0.p); free(z1.p);
     }
+    version2(d, n);
     for (int k = 0; k < 4; ++k) free(d[k]);
     return PTEST_DONE();
 }

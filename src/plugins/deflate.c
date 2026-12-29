@@ -15,6 +15,7 @@
 #include "d7zx.h"
 #include "dgofl.h"
 #include "dizip.h"
+#include "dmz.h"
 
 #include <zlib.h>
 
@@ -1249,6 +1250,76 @@ static int go_candidates(const vgu_decode_args *a, uint64_t used, uint64_t produ
     return 0;
 }
 
+/* ---- unit kind 9: miniz's tdefl, exact (dmz.h; arc-zipmakers) ------------------------------------------------------- */
+
+/* 1: miniz's tdefl with `flags` makes the stream [a->at, a->at + used) of `produced` content bytes bit for bit; 0: it
+ * does not; -1: out of memory */
+static int mz_try(const vgu_decode_args *a, uint32_t flags, uint64_t used, uint64_t produced)
+{
+    x7infl *f = malloc(sizeof *f);
+    unsigned char *cmp = malloc(65536);
+    if (!f || !cmp || x7infl_open(f, a->container, a->at, used)) { if (f) x7infl_close(f); free(f); free(cmp); return -1; }
+    dmz *e = dmz_new(flags, produced, x7infl_pull, f);
+    int rc = e ? 0 : -1;
+    uint64_t pos = 0;
+    if (!e) goto done;
+    for (;;) {
+        const uint8_t *q;
+        size_t n;
+        int r = dmz_more(e, &q, &n);
+        if (r < 0) { rc = 0; goto done; }   /* (the content's inflate failed: not this stream's encoder) */
+        if (r == 0) break;
+        if (n > used - pos) goto done;
+        for (size_t i = 0; i < n;) {
+            size_t k = n - i < 65536 ? n - i : 65536;
+            if (urd(a->container, a->at + pos + i, cmp, k) != VG_OK || memcmp(cmp, q + i, k) != 0) goto done;
+            i += k;
+        }
+        pos += n;
+    }
+    rc = pos == used && f->produced == produced;
+done:
+    dmz_free(e);
+    x7infl_close(f);
+    free(f);
+    free(cmp);
+    return rc;
+}
+
+/* miniz's settings, the ones real files have first: level 9 (MZ_BEST_COMPRESSION: Torch's .o2r archives, zipdir's
+ * "maximum" members), the default 6, then every other level (level 1 both ways: tdefl_compress_normal, miniz 3.x's x86
+ * default, and tdefl_compress_fast, miniz 1.x's), each with the default strategy: its unit written, 1; none, 0; -1 */
+static int mz_candidates(const vgu_decode_args *a, uint64_t used, uint64_t produced, vgu_decode_result *res, char *err, size_t errlen)
+{
+    static const int LV[11] = { 9, 6, 10, 8, 7, 5, 4, 3, 2, 1, 0 };
+    uint32_t cand[12];
+    size_t nc = 0;
+    for (int i = 0; i < 11; i++) {
+        cand[nc++] = dmz_level_flags(LV[i], DMZ_DEFAULT);
+        if (LV[i] == 1) cand[nc++] = dmz_level_flags(1, DMZ_DEFAULT) | DMZ_FAST;
+    }
+    for (size_t i = 0; i < nc; i++) {
+        int t = mz_try(a, cand[i], used, produced);
+        if (t < 0) { seterr(err, errlen, "deflate: out of memory"); return -1; }
+        if (!t) continue;
+        unsigned char b[1 + 4 * 10];
+        size_t k = 0;
+        b[k++] = VGU_MINIZ;
+        k += x7_put_v(b + k, DMZ_VERSION);
+        k += x7_put_v(b + k, cand[i]);
+        k += x7_put_v(b + k, produced);
+        k += x7_put_v(b + k, used);
+        if (a->record->write(a->record->ctx, b, k) != VG_OK) { seterr(err, errlen, "deflate: the record cannot be written"); return -1; }
+        if (put_tail(a, used, err, errlen) != VG_OK) return -1;
+        res->used = used;
+        res->produced = produced;
+        res->record_end = a->record_at + k + (a->n - used);
+        res->kind = VGU_MINIZ;
+        return 1;
+    }
+    return 0;
+}
+
 /* ---- unit kinds 7 and 8: Info-ZIP's deflate and Microsoft's MSZIP, exact (dizip.h) -------------------------------- */
 
 /* a pull of history bytes (MSZIP: the block before) and then the stream's inflated bytes, inflated with that history */
@@ -1324,11 +1395,15 @@ static int iz_candidates(const vgu_decode_args *a, int ms, size_t from, size_t t
     unsigned warm[64];
     size_t nc = 0;
     const int ms2 = ms == 2;   /* (VGU_X_MS2: body version 2, the byte past a block's end and the warm-up) */
-    const int wz = ms == 3 || ms == 4 || ms == 5;   /* (arc-oldzip, VGU_X_WZ: WinZip's configurations, body version 2;
-                                                     VGU_X_WISEC: Wise's, carried in mode 1 (4) or 2 (5)) */
+    const int wz = ms == 3 || ms == 4 || ms == 5 || ms == 6;   /* (arc-oldzip, VGU_X_WZ: WinZip's configurations, body version 2;
+                                                     VGU_X_WISEC: Wise's, carried in mode 1 (4) or 2 (5); arc-zipmakers,
+                                                     VGU_X_IZ13C: level 6 with an 8 KiB literal buffer, carried (6)) */
     const int carried = ms == 5 ? 2 : 1;
     const unsigned char *wzwin = ms == 5 ? a->izwindow2 : a->izwindow;
-    if (ms == 4 || ms == 5) {
+    if (ms == 6) {
+        ms = 0;
+        cand[nc] = (dizip_params){ 6, 15, 13, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0 }; warm[nc++] = 0;   /* (Starsiege: Tribes' 2008 zips) */
+    } else if (ms == 4 || ms == 5) {
         ms = 0;
         cand[nc] = (dizip_params){ 3, 15, 15, 1, 0, 0, 1, 0, 0, 4, 6, 32, 32 }; warm[nc++] = 0;         /* Wise 8 and later */
         cand[nc] = (dizip_params){ 8, 15, 15, 1, 0, 0, 1, 0, 0, 32, 128, 258, 4096 }; warm[nc++] = 0;   /* Wise 7 */
@@ -1480,7 +1555,7 @@ int vgu_decode_exact_with(const vgu_decode_args *a, unsigned encoders, vgu_decod
     free(f.crc);
     if (r < 0) return VG_ERR;
     const int only7z = encoders == VGU_X_7Z;
-    if (!(encoders & (VGU_X_7Z | VGU_X_GO | VGU_X_IZIP | VGU_X_MS | VGU_X_WZ | VGU_X_WISEC))) {
+    if (!(encoders & (VGU_X_7Z | VGU_X_GO | VGU_X_IZIP | VGU_X_MS | VGU_X_WZ | VGU_X_WISEC | VGU_X_MZ | VGU_X_IZ13C))) {
         seterr(err, errlen, "deflate: no setting of the zlib family makes this stream again, and no other exact encoder is known for it");
         return VG_ERR;
     }
@@ -1516,6 +1591,11 @@ int vgu_decode_exact_with(const vgu_decode_args *a, unsigned encoders, vgu_decod
         int g = go_candidates(a, used, produced, res, err, errlen);
         if (g) return g > 0 ? VG_OK : VG_ERR;
     }
+    /* (arc-zipmakers, ZIP 11) miniz's tdefl, level 9 first (VGU_X_MZ_LAST: after every other encoder instead) */
+    if ((encoders & VGU_X_MZ) && !(encoders & VGU_X_MZ_LAST)) {
+        int m = mz_candidates(a, used, produced, res, err, errlen);
+        if (m) return m > 0 ? VG_OK : VG_ERR;
+    }
     /* (Info-ZIP's most common setting, Paradox's, before 7-Zip's six: a try that is not the stream's costs one block) */
     if (encoders & VGU_X_IZIP) {
         int x = iz_candidates(a, 0, 0, 1, used, produced, res, err, errlen);
@@ -1534,23 +1614,33 @@ int vgu_decode_exact_with(const vgu_decode_args *a, unsigned encoders, vgu_decod
         int x = iz_candidates(a, 0, 1, (size_t)-1, used, produced, res, err, errlen);
         if (x) return x > 0 ? VG_OK : VG_ERR;
     }
+    /* (arc-zipmakers, ZIP 11) Info-ZIP's level 6 with an 8 KiB literal buffer, the window carried */
+    if (encoders & VGU_X_IZ13C) {
+        int x = iz_candidates(a, 6, 0, (size_t)-1, used, produced, res, err, errlen);
+        if (x) return x > 0 ? VG_OK : VG_ERR;
+    }
     /* (arc-oldzip, WISE 4) Wise's configurations with the window carried, in mode 1 and then mode 2 */
     if (encoders & VGU_X_WISEC) {
         int x = iz_candidates(a, 4, 0, (size_t)-1, used, produced, res, err, errlen);
         if (!x) x = iz_candidates(a, 5, 0, (size_t)-1, used, produced, res, err, errlen);
         if (x) return x > 0 ? VG_OK : VG_ERR;
     }
+    if ((encoders & VGU_X_MZ) && (encoders & VGU_X_MZ_LAST)) {
+        int m = mz_candidates(a, used, produced, res, err, errlen);
+        if (m) return m > 0 ? VG_OK : VG_ERR;
+    }
     if (only7z) seterr(err, errlen, "deflate: no setting of the zlib family makes this stream again, nor 7-Zip's Deflate at -mx5, -mx7, -mx9 or -mx1 (today's or 9.20's)");
     else {
         /* (each encoder tried, named once) */
-        const char *tried[5] = { (encoders & VGU_X_7Z) ? "7-Zip's Deflate at -mx5, -mx7, -mx9 or -mx1 (today's or 9.20's)" : NULL,
+        const char *tried[6] = { (encoders & VGU_X_7Z) ? "7-Zip's Deflate at -mx5, -mx7, -mx9 or -mx1 (today's or 9.20's)" : NULL,
                                  !(encoders & VGU_X_GO) ? NULL : go ? "Go's compress/flate at any level"
                                                                     : "Go's compress/flate (the stream does not end as Go's do)",
                                  (encoders & VGU_X_IZIP) ? "Info-ZIP's deflate" : NULL,
                                  (encoders & VGU_X_WZ) ? "WinZip's deflate" : NULL,
-                                 (encoders & VGU_X_WISEC) ? "Wise's deflate with the window carried" : NULL };
+                                 (encoders & VGU_X_WISEC) ? "Wise's deflate with the window carried" : NULL,
+                                 (encoders & VGU_X_MZ) ? "miniz's deflate at any level" : NULL };
         seterr(err, errlen, "deflate: no setting of the zlib family makes this stream again");
-        for (int i = 0; i < 5; i++) {
+        for (int i = 0; i < 6; i++) {
             size_t L = strlen(err);
             if (tried[i] && L + strlen(tried[i]) + 8 < errlen) snprintf(err + L, errlen - L, ", nor %s", tried[i]);
         }
@@ -1585,6 +1675,33 @@ static int go_body(const vg_reader *record, uint64_t at, uint64_t end, int *leve
     if (v[0] != DGOFL_VERSION) { seterr(err, errlen, "deflate: a Go flate unit of version %llu, which this build does not make", (unsigned long long)v[0]); return VG_ERR; }
     if (v[1] > 11 || !dgofl_makes((int)v[1] - 2) || v[1] == 1) { seterr(err, errlen, "deflate: a Go flate unit of a level this build does not make"); return VG_ERR; }
     *level = (int)v[1] - 2;
+    *produced = v[2];
+    *used = v[3];
+    return VG_OK;
+}
+
+/* (arc-zipmakers) a kind 9 body at record [at, end): its flags and sizes; VG_OK when this build makes streams with them */
+static int mz_body(const vg_reader *record, uint64_t at, uint64_t end, uint32_t *flags, uint64_t *produced, uint64_t *used,
+                   char *err, size_t errlen)
+{
+    unsigned char b[4 * 10];
+    size_t n = end - at < sizeof b ? (size_t)(end - at) : sizeof b, i = 0;
+    if (at > end || end > record->size || (n && urd(record, at, b, n) != VG_OK)) { seterr(err, errlen, "deflate: a miniz unit outside its record"); return VG_ERR; }
+    uint64_t v[4];
+    for (int k = 0; k < 4; k++) {
+        v[k] = 0;
+        int ok = 0;
+        for (int sh = 0; sh < 64 && i < n; sh += 7) {
+            unsigned c = b[i++];
+            v[k] |= (uint64_t)(c & 127) << sh;
+            if (!(c & 128)) { ok = 1; break; }
+        }
+        if (!ok) { seterr(err, errlen, "deflate: a miniz unit that does not read"); return VG_ERR; }
+    }
+    if (i != end - at) { seterr(err, errlen, "deflate: a miniz unit longer than its fields"); return VG_ERR; }
+    if (v[0] != DMZ_VERSION) { seterr(err, errlen, "deflate: a miniz unit of version %llu, which this build does not make", (unsigned long long)v[0]); return VG_ERR; }
+    if (v[1] > UINT32_MAX || !dmz_makes((uint32_t)v[1])) { seterr(err, errlen, "deflate: a miniz unit with flags this build does not make"); return VG_ERR; }
+    *flags = (uint32_t)v[1];
     *produced = v[2];
     *used = v[3];
     return VG_OK;
@@ -1822,6 +1939,96 @@ static int gocur_read(gocur *c, uint64_t off, unsigned char *o, size_t n, char *
     return VG_OK;
 }
 
+/* (arc-zipmakers) the cursor over a kind 9 unit: the encoder run forward, copies of its state every so many output bytes (as x7cur) */
+typedef struct mzcur {
+    const vg_reader *content;
+    uint64_t content_at, content_n, used;
+    uint32_t flags;
+    dmz *e;
+    uint64_t next;
+    const uint8_t *piece;
+    size_t npiece;
+    uint64_t piece_at;
+    dmz_snap *snap[X7_SNAPS_GO];
+    int nsnap;
+    uint64_t spacing, snap_next;
+    int bad;
+} mzcur;
+
+static int mzcur_pull(void *ctx, uint8_t *buf, size_t n)
+{
+    mzcur *c = ctx;
+    if (n > c->content_n - c->next || urd(c->content, c->content_at + c->next, buf, n) != VG_OK) return -1;
+    c->next += n;
+    return 0;
+}
+static void mzcur_reset(mzcur *c)
+{
+    dmz_free(c->e);
+    c->e = NULL;
+    for (int i = 0; i < c->nsnap; i++) dmz_snap_free(c->snap[i]);
+    c->nsnap = 0;
+    c->piece = NULL; c->npiece = 0; c->piece_at = 0;
+}
+static void mzcur_free(mzcur *c) { if (c) { mzcur_reset(c); free(c); } }
+
+static int mzcur_start(mzcur *c, uint64_t off)
+{
+    dmz_free(c->e);
+    c->e = NULL;
+    int k = c->nsnap - 1;
+    while (k >= 0 && dmz_snap_out_pos(c->snap[k]) > off) k--;
+    if (k >= 0) {
+        c->next = dmz_snap_pull_from(c->snap[k]);
+        c->e = dmz_restore(c->snap[k], mzcur_pull, c);
+        c->piece_at = dmz_snap_out_pos(c->snap[k]);
+    } else {
+        c->next = 0;
+        c->e = dmz_new(c->flags, c->content_n, mzcur_pull, c);
+        c->piece_at = 0;
+    }
+    c->piece = NULL;
+    c->npiece = 0;
+    return c->e ? 0 : -1;
+}
+
+static int mzcur_read(mzcur *c, uint64_t off, unsigned char *o, size_t n, char *err, size_t errlen)
+{
+    while (n) {
+        if (c->piece && off >= c->piece_at && off < c->piece_at + c->npiece) {
+            size_t k = (size_t)(c->piece_at + c->npiece - off);
+            if (k > n) k = n;
+            memcpy(o, c->piece + (off - c->piece_at), k);
+            o += k; off += k; n -= k;
+            continue;
+        }
+        if (!c->e || off < c->piece_at) {
+            if (mzcur_start(c, off)) { seterr(err, errlen, "deflate: out of memory, or the content does not read"); return VG_ERR; }
+        }
+        uint64_t at = c->piece_at + c->npiece;
+        if (at >= c->snap_next && (c->nsnap == 0 || dmz_snap_out_pos(c->snap[c->nsnap - 1]) < at)) {
+            if (c->nsnap == X7_SNAPS_GO) {
+                int j = 0;
+                for (int i = 0; i < X7_SNAPS_GO; i++) { if (i & 1) c->snap[j++] = c->snap[i]; else dmz_snap_free(c->snap[i]); }
+                c->nsnap = j;
+                c->spacing *= 2;
+            }
+            dmz_snap *s = dmz_save(c->e);
+            if (s) c->snap[c->nsnap++] = s;
+            c->snap_next = at + c->spacing;
+        }
+        const uint8_t *q;
+        size_t k;
+        int r = dmz_more(c->e, &q, &k);
+        if (r <= 0) { seterr(err, errlen, r < 0 ? "deflate: miniz's deflate failed (out of memory, or the content does not read)" : "deflate: the miniz stream ended before its size"); return VG_ERR; }
+        c->piece_at = at;
+        c->piece = q;
+        c->npiece = k;
+        if (c->piece_at + k > c->used) { seterr(err, errlen, "deflate: the miniz stream is longer than its record says"); return VG_ERR; }
+    }
+    return VG_OK;
+}
+
 /* a kind 5 body at record [at, end): its parameters and sizes; VG_OK when this build makes streams with them */
 static int x7_body(const vg_reader *record, uint64_t at, uint64_t end, d7zx_params *p, uint64_t *produced, uint64_t *used,
                    char *err, size_t errlen)
@@ -2037,6 +2244,7 @@ struct vgu_cursor {
     d7z_cursor *z7;                 /* made at the first 7-Zip unit */
     x7cur *x7;                      /* made at the first exact 7-Zip unit */
     gocur *go;                      /* made at the first Go flate unit */
+    mzcur *mz;                      /* (arc-zipmakers) made at the first miniz unit */
     dzcur *dz;                      /* made at the first Info-ZIP or MSZIP unit */
     const vg_reader *content, *record;
     vgu_unit u;
@@ -2067,6 +2275,7 @@ void vgu_cursor_free(vgu_cursor *c)
     d7z_cursor_free(c->z7);
     x7cur_free(c->x7);
     gocur_free(c->go);
+    mzcur_free(c->mz);
     dzcur_free(c->dz);
     free(c);
 }
@@ -2100,6 +2309,16 @@ int vgu_check(vgu_cursor *c, const vg_reader *record, uint64_t rec_at, uint64_t 
         for (int f = 0; f < 4 && i < n; f++) { while (i < n && (b[i] & 128)) i++; i++; }
         if (i > n) { seterr(err, errlen, "deflate: a Go flate unit that does not read"); return VG_ERR; }
         return go_body(record, rec_at + 1, rec_at + 1 + i, &level, &produced, &used, err, errlen);
+    }
+    if (k == VGU_MINIZ) {
+        uint32_t flags;
+        uint64_t produced, used;
+        unsigned char b[4 * 10];
+        size_t n = rec_end - (rec_at + 1) < sizeof b ? (size_t)(rec_end - (rec_at + 1)) : sizeof b, i = 0;
+        if (urd(record, rec_at + 1, b, n) != VG_OK) { seterr(err, errlen, "deflate: a unit outside its record"); return VG_ERR; }
+        for (int f = 0; f < 4 && i < n; f++) { while (i < n && (b[i] & 128)) i++; i++; }
+        if (i > n) { seterr(err, errlen, "deflate: a miniz unit that does not read"); return VG_ERR; }
+        return mz_body(record, rec_at + 1, rec_at + 1 + i, &flags, &produced, &used, err, errlen);
     }
     if (k == VGU_IZIP || k == VGU_MSZIP) {
         dizip_params p;
@@ -2223,6 +2442,22 @@ int vgu_cursor_open(vgu_cursor *c, const vg_reader *content, const vg_reader *re
             c->go->snap_next = GO_SPACING;
             c->go->bad = 0;
         }
+    } else if (k == VGU_MINIZ) {
+        uint32_t flags;
+        uint64_t produced, used;
+        if (u->hist_n) { seterr(err, errlen, "deflate: a miniz unit with history"); return VG_ERR; }
+        if (mz_body(record, u->rec_at + 1, c->body_end, &flags, &produced, &used, err, errlen) != VG_OK) return VG_ERR;
+        if (produced != u->content_n || used != u->used) { seterr(err, errlen, "deflate: a miniz unit whose sizes are not its container's"); return VG_ERR; }
+        if (!c->mz && !(c->mz = calloc(1, sizeof *c->mz))) { seterr(err, errlen, "deflate: out of memory"); return VG_ERR; }
+        if (c->mz->content != content || c->mz->content_at != u->content_at || c->mz->content_n != u->content_n || c->mz->used != used ||
+            c->mz->flags != flags || c->mz->bad) {
+            mzcur_reset(c->mz);
+            c->mz->content = content; c->mz->content_at = u->content_at; c->mz->content_n = u->content_n; c->mz->used = used;
+            c->mz->flags = flags;
+            c->mz->spacing = GO_SPACING;
+            c->mz->snap_next = GO_SPACING;
+            c->mz->bad = 0;
+        }
     } else if (k == VGU_IZIP || k == VGU_MSZIP) {
         dizip_params p;
         uint64_t produced, used;
@@ -2288,6 +2523,8 @@ int vgu_cursor_read(vgu_cursor *c, uint64_t off, void *buf, size_t n, char *err,
                 if (x7cur_read(c->x7, off, o, k, err, errlen) != VG_OK) { c->x7->bad = 1; return VG_ERR; }
             } else if (c->kind == VGU_GOFL) {
                 if (gocur_read(c->go, off, o, k, err, errlen) != VG_OK) { c->go->bad = 1; return VG_ERR; }
+            } else if (c->kind == VGU_MINIZ) {
+                if (mzcur_read(c->mz, off, o, k, err, errlen) != VG_OK) { c->mz->bad = 1; return VG_ERR; }
             } else if (c->kind == VGU_IZIP || c->kind == VGU_MSZIP) {
                 if (dzcur_read(c->dz, off, o, k, err, errlen) != VG_OK) { c->dz->bad = 1; return VG_ERR; }
             } else {

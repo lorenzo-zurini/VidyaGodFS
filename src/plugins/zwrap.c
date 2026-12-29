@@ -112,6 +112,7 @@
  * stored range runs past the end or overlaps another. Bounds: a segment of at most SR_MAX_SEG bytes (container and
  * content), H3LOD at most 2^20 entries, IESAV names of at most 4096 bytes.
  */
+#include "dcp2.h"
 #include "deflate.h"
 #include "segrec.h"
 #include "vgplugin.h"
@@ -1735,4 +1736,151 @@ const vg_plugin vg_plugin_icodf = {
     icodf_recognise, icodf_list, icodf_decode, icodf_encoded_size, icodf_encoder_open, icodf_encode, icodf_encoder_close,
     0, NULL, NULL, NULL, NULL   /* no side inputs */,
     .record_kept = icodf_record_kept
+};
+
+/* ---- ZIPLOC version 2 (arc-pkzip, 12-29) ---------------------------------------------------------------------------
+ *
+ * ZIPLOC 2: ZIPLOC 1's walk and listing (a head, then zip local entries to exactly the end), EXACT ONLY (no fallback):
+ * each deflated entry is made again by Dwango's CP2 deflate (dcp2.h: the maker of DW203.001's seven streams, from their
+ * decoded bytes and its parameters), else by the zlib family (ZIPLOC 1's exact path: a raw deflate unit, kind K_RAWD, of
+ * the family's setting), else the container is refused. Layout ZIPLOC/2: segrec (trailer "VGZIPLO2"): SR_RAW for the
+ * heads and local headers, SR_STORED for stored entries, K_RAWD (ZIPLOC/1's raw deflate segment: a varint of the
+ * stream's bytes, then a family unit) or K_CP2 (the stream's decoded bytes in the content; its record bytes: varints
+ * DCP2_VERSION and the eight parameters of dcp2.h). Parameters only: record_kept 0 for every record it writes, and the
+ * encoder refuses a record holding a kept segment. Only version 2 closes ZIPLOC/2 records (version 1 reads only
+ * "VGZIPLO1"). A stream is made whole from its start (no restart point inside a CP2 stream).
+ */
+
+enum { K_CP2 = SR_CODED + 2 };
+
+static int gen_zl2(void *state, sr_src *src, uint64_t i, const sr_seg *s, const unsigned char *content, const unsigned char *rec,
+                   unsigned char *out, char *err, size_t errlen)
+{
+    if (s->kind != K_CP2) return gen(state, src, i, s, content, rec, out, err, errlen);
+    dcp2_params P;
+    size_t q = 0;
+    if (dcp2_get(rec, (size_t)s->r_n, &q, &P) || q != s->r_n) { sr_seterr(err, errlen, "ziploc: a CP2 stream's parameters do not read"); return VG_ERR; }
+    unsigned char *o = NULL;
+    size_t on = 0;
+    if (dcp2_encode(content, (size_t)s->c_n, &P, &o, &on)) { sr_seterr(err, errlen, "ziploc: out of memory"); return VG_ERR; }
+    int rc = VG_OK;
+    if (on != s->n) { sr_seterr(err, errlen, "ziploc: a CP2 stream is %zu bytes, its segment %llu", on, (unsigned long long)s->n); rc = VG_ERR; }
+    else memcpy(out, o, on);
+    free(o);
+    return rc;
+}
+
+static int g_check_zl2(const sr_seg *s, char *err, size_t errlen)
+{
+    if (s->kind == K_CP2) {
+        if (s->arg || s->r_n < 9 || s->r_n > 64 || s->n < 2) { sr_seterr(err, errlen, "ziploc: a CP2 segment's sizes do not fit its kind"); return VG_ERR; }
+        return VG_OK;
+    }
+    if (s->kind != K_RAWD) { sr_seterr(err, errlen, "ziploc: a ZIPLOC/2 record holds a segment of another kind"); return VG_ERR; }
+    return g_check(s, err, errlen);
+}
+
+static const sr_plugin SP_ZIPLOC2 = { "ziploc2", { 'V', 'G', 'Z', 'I', 'P', 'L', 'O', '2' }, 3, gen_zl2, g_new, g_free, g_check_zl2 };
+
+/* inflates the raw deflate stream src[0, n) to exactly dn bytes using all n: the bytes (malloc'd), or NULL */
+static unsigned char *zl2_inflate(const unsigned char *src, uint64_t n, uint64_t dn)
+{
+    unsigned char *o = malloc(dn ? (size_t)dn : 1);
+    if (!o) return NULL;
+    z_stream z;
+    memset(&z, 0, sizeof z);
+    if (inflateInit2(&z, -15) != Z_OK) { free(o); return NULL; }
+    z.next_in = (unsigned char *)src;
+    z.avail_in = (uInt)n;
+    z.next_out = o;
+    z.avail_out = (uInt)dn;
+    unsigned char spare;
+    int r = inflate(&z, Z_FINISH);
+    if (r == Z_BUF_ERROR && z.avail_out == 0) { z.next_out = &spare; z.avail_out = 1; r = inflate(&z, Z_FINISH); }
+    const int ok = r == Z_STREAM_END && z.total_out == dn && z.avail_in == 0;
+    inflateEnd(&z);
+    if (!ok) { free(o); return NULL; }
+    return o;
+}
+
+/* a deflated entry as a K_CP2 segment when CP2's deflate makes it again: 1 put, 0 not CP2's, -1 refused (err set) */
+static int put_cp2(sr_build *b, const vg_reader *c, uint64_t at, uint64_t n, uint64_t dn, char *err, size_t errlen)
+{
+    if (n > SR_MAX_SEG || dn > SR_MAX_SEG) return 0;
+    unsigned char *src = malloc(n ? (size_t)n : 1), *dec = NULL, *made = NULL;
+    size_t made_n = 0;
+    int rc = -1;
+    if (!src) { sr_seterr(err, errlen, "ziploc: out of memory"); return -1; }
+    if (sr_rd(c, at, src, (size_t)n) != VG_OK) { sr_seterr(err, errlen, "ziploc: the stream at %llu does not read", (unsigned long long)at); goto done; }
+    dec = zl2_inflate(src, n, dn);
+    if (!dec) { rc = 0; goto done; }
+    dcp2_params P;
+    dcp2_default(&P);
+    if (dcp2_encode(dec, (size_t)dn, &P, &made, &made_n)) { sr_seterr(err, errlen, "ziploc: out of memory"); goto done; }
+    if (made_n != n || memcmp(made, src, (size_t)n) != 0) { rc = 0; goto done; }
+    unsigned char rec[64];
+    const size_t rn = dcp2_put(&P, rec);
+    int ok = sr_check(b, sr_build_count(b), K_CP2, 0, src, n, dec, dn, rec, rn, err, errlen);
+    if (ok < 0) goto done;
+    if (!ok) { rc = 0; goto done; }
+    rc = sr_put(b, K_CP2, 0, n, dec, dn, rec, rn, err, errlen) == VG_OK ? 1 : -1;
+done:
+    free(src);
+    free(dec);
+    free(made);
+    return rc;
+}
+
+static int ziploc2_decode(const vg_reader *c, vg_writer *content, vg_writer *record, char *err, size_t errlen)
+{
+    ziploc z;
+    if (!ziploc_open(c, &z)) { sr_seterr(err, errlen, "ziploc: not a head and zip local entries to the end (no central directory)"); return VG_ERR; }
+    int rc = VG_ERR;
+    uint64_t nst = 0, ncp2 = 0;
+    dstats x = { vgz_search_new(), 0, 0, 1, 0 };
+    sr_build *b = sr_build_new(&SP_ZIPLOC2, content, record, NULL, 0, err, errlen);
+    if (!b || !x.zs) { if (b) sr_seterr(err, errlen, "ziploc: out of memory"); goto done; }
+    uint64_t pos = 0;
+    for (size_t i = 0; i < z.ne; ++i) {
+        const zlent *e = &z.e[i];
+        if (e->dir) continue;
+        if (sr_raw(b, c, pos, e->at - pos, err, errlen) != VG_OK) goto done;
+        if (!e->deflated) {
+            if (sr_stored(b, c, e->at, e->n, err, errlen) != VG_OK) goto done;
+            ++nst;
+        } else {
+            const int k = put_cp2(b, c, e->at, e->n, e->dn, err, errlen);
+            if (k < 0) goto done;
+            if (k) ++ncp2;
+            else if (put_stream(b, &x, c, e->at, e->n, 0, e->dn, err, errlen) != VG_OK) goto done;
+        }
+        pos = e->at + e->n;
+    }
+    if (sr_raw(b, c, pos, c->size - pos, err, errlen) != VG_OK) goto done;
+    rc = sr_finish(b, c->size, err, errlen);
+    if (rc == VG_OK)
+        sr_seterr(err, errlen, "ziploc: a %llu-byte head, %zu entries, %llu stored, %llu made again by CP2's deflate, %llu by the zlib family",
+                  (unsigned long long)z.head, z.ne, (unsigned long long)nst, (unsigned long long)ncp2, (unsigned long long)x.made);
+done:
+    sr_build_free(b);
+    if (x.zs) vgz_search_free(x.zs);
+    ziploc_free(&z);
+    return rc;
+}
+
+static uint64_t ziploc2_record_kept(const vg_reader *rc) { return sr_record_kept(&SP_ZIPLOC2, rc, 1u << (K_CP2 - SR_CODED), zw_kept_seg); }
+static uint64_t ziploc2_encoded_size(const vg_reader *ct, const vg_reader *rc, char *err, size_t errlen) { return sr_encoded_size(&SP_ZIPLOC2, ct, rc, err, errlen); }
+static void *ziploc2_encoder_open(const vg_reader *ct, const vg_reader *rc, char *err, size_t errlen)
+{
+    sr_enc *e = sr_enc_open(&SP_ZIPLOC2, ct, rc, err, errlen);
+    if (e && sr_enc_kept(e)) { sr_enc_close(e); sr_seterr(err, errlen, "ziploc: a ZIPLOC/2 record keeps no bytes (it holds a kept segment)"); return NULL; }
+    return e;
+}
+
+const vg_plugin vg_plugin_ziploc2 = {
+    VG_PLUGIN_ABI, "ZIPLOC", 2,
+    "a head, then zip local entries back to back to the end with no central directory (Dwango's DW203.001: \"CP2\"): its files, stored or deflated, the deflated made again exactly by CP2's deflate or the zlib family, else refused; record ZIPLOC/2",
+    ziploc_recognise, ziploc_list, ziploc2_decode, ziploc2_encoded_size, ziploc2_encoder_open, ziploc_encode, ziploc_encoder_close,
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = ziploc2_record_kept
 };

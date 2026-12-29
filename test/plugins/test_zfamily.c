@@ -145,7 +145,7 @@ static void known_answers(void)
             if (k[0] == k[1] || k[0] == k[2] || k[1] == k[2]) distinct = 0;
         }
     CHECK(distinct);
-    vgz_setting bad = { 6, 15, 8, 0, 0, 0, 0, 0, 4 };
+    vgz_setting bad = { 6, 15, 8, 0, 0, 0, 0, 0, 5 };   /* (engines 0 to 4 exist: 3 Microsoft's, 4 zlib 1.1's; 5 is none) */
     uint32_t k;
     CHECK(vgz_kat(&bad, &k) == VG_ERR);
 }

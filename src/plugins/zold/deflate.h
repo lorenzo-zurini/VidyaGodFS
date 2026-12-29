@@ -298,6 +298,10 @@ typedef struct internal_state {
     int vg_notrunc;
     /* VidyaGod: 1 leaves out zlib 1.0's block truncation (trees.inc), as zlib 1.2 and later do; set by zold.c */
 
+    int vg_noinsert;
+    /* VidyaGod: 1 never carries the strings left uninserted at the end of a deflate() call's input into the next call
+     * (zlib 1.1 and earlier, before s->insert: deflate_fast and deflate_slow leave s->insert 0); set by zold.c */
+
 } FAR deflate_state;
 
 /* Output a byte on the stream.

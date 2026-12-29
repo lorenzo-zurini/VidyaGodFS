@@ -7,6 +7,7 @@
 #include "hcwlz.h"
 #include "mslz.h"
 #include "winhelp_hcw.h"
+#include "winhelp_hcw5.h"
 
 #include "pcodec.h"
 #include "ppc.h"
@@ -158,7 +159,7 @@ static ptest_buf blob(int kind, size_t n) { ptest_buf b = { 0 }; unsigned char *
 
 
 /* ---- WINHELP 3 (arc-winhelp, 12-29): every exact path of versions 1 and 2, no fixes, nothing kept ---- */
-static const vg_plugin *P3, *P4;
+static const vg_plugin *P3, *P4, *P5;
 
 /* the file a[0, n) through WINHELP 3: the same content as version 1's, made again with no fix and nothing kept, the
  * versions refusing each other's records, record_kept 0 (and UINT64_MAX for a record that does not read) */
@@ -169,6 +170,8 @@ static void v3_same(const char *label, const unsigned char *a, size_t n)
     later_version(l3, P3, a, n, "0 fixes, 0 kept", 0.0);
     snprintf(l3, sizeof l3, "%s/v4", label);
     later_version(l3, P4, a, n, "0 fixes, 0 kept", 0.0);   /* (version 4 carries every exact path of version 3) */
+    snprintf(l3, sizeof l3, "%s/v5", label);
+    later_version(l3, P5, a, n, "0 fixes, 0 kept", 0.0);   /* (and version 5 every one of version 4) */
     const vg_plugin *P1 = P;
     P = P3;
     ptest_buf c, r;
@@ -517,13 +520,50 @@ static void case_v4_hcw(void)
     }
 }
 
+/* WINHELP 5 (arc-winhelp2): the Help Workshop's streams of winhelp_hcw5.h made again with no fix by hcwlz_encode5,
+ * which WINHELP 4 refuses; WINHELP 4's own known answers made again by version 5 too (an inherited path) */
+static void case_v5_hcw(void)
+{
+    for (int set = 0; set < 2; ++set) {
+        size_t na = set ? sizeof hcw_answers / sizeof hcw_answers[0] : sizeof hcw5_answers / sizeof hcw5_answers[0];
+        for (size_t t = 0; t < na; ++t) {
+            hfile f[2];
+            memset(f, 0, sizeof f);
+            f[0].name = "|SYSTEM"; f[0].data = sys_file(33, 4);
+            f[1].name = set ? hcw_answers[t].file : "|TOPIC";
+            if (set) wbytes(&f[1].data, hcw_answers[t].p, hcw_answers[t].n); else wbytes(&f[1].data, hcw5_answers[t].p, hcw5_answers[t].n);
+            f[1].slack = 9;
+            ptest_buf a = build(f, 2, 2, 1024, 0, NULL), c, rec;
+            char label[64], stats[256] = "", err[256] = "";
+            snprintf(label, sizeof label, "winhelp5-hcw-%s", set ? hcw_answers[t].name : hcw5_answers[t].name);
+            const vg_plugin *P1 = P;
+            P = P5;
+            CHECK(round_trip(label, a.p, a.n, &c, &rec, 30, stats) && strstr(stats, "by the Help Workshop's encoder") && strstr(stats, "0 fixes, 0 kept"));
+            fprintf(stderr, "  %s: %zu bytes, record %zu: %s\n", label, a.n, rec.n, stats);
+            ptest_mem rm;
+            vg_reader rr = ptest_reader(&rm, rec.p, rec.n);
+            CHECK(P5->record_kept(&rr) == 0);
+            free(c.p); free(rec.p);
+            if (!set) {
+                /* version 4 cannot make it with no fix */
+                P = P4;
+                CHECK(do_decode(a.p, a.n, &c, &rec, err) == VG_ERR && strstr(err, "refused"));
+            }
+            P = P1;
+            free(a.p);
+            for (int i = 0; i < 2; ++i) free(f[i].data.p);
+        }
+    }
+}
+
 int main(int argc, char **argv)
 {
     P = vg_plugin_find("WINHELP", 1);
     P3 = vg_plugin_find("WINHELP", 3);
     P4 = vg_plugin_find("WINHELP", 4);
-    CHECK(P != NULL && P3 != NULL && P4 != NULL);
-    if (!P || !P3 || !P4) return PTEST_DONE();
+    P5 = vg_plugin_find("WINHELP", 5);
+    CHECK(P != NULL && P3 != NULL && P4 != NULL && P5 != NULL);
+    if (!P || !P3 || !P4 || !P5) return PTEST_DONE();
     if (argc > 1) {
         /* real files: WINHELP 3 (exact or refused), and version 2's record for comparison */
         const vg_plugin *P2 = vg_plugin_find("WINHELP", 2);
@@ -540,9 +580,9 @@ int main(int argc, char **argv)
                 fprintf(stderr, "  %s: %zu bytes; WINHELP 2 record %zu, kept %llu: %s\n", argv[i], n, r.n, (unsigned long long)P2->record_kept(&rr), err);
                 free(c.p); free(r.p);
             }
-            P = P4;
+            P = P5;
             if (do_decode(a, n, &c, &r, err) == VG_OK) { free(c.p); free(r.p); real_file(argv[i], NULL); }
-            else fprintf(stderr, "  %s: WINHELP 4: %s\n", argv[i], err);
+            else fprintf(stderr, "  %s: WINHELP 5: %s\n", argv[i], err);
             free(a);
         }
         return PTEST_DONE();
@@ -556,5 +596,6 @@ int main(int argc, char **argv)
     case_v2_tree();
     case_v3_refusals();
     case_v4_hcw();
+    case_v5_hcw();
     return PTEST_DONE();
 }

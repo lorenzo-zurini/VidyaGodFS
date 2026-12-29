@@ -7,6 +7,9 @@
 #include "lzo1x1.h"   // (arc-lzoexact: the DUNIA 3 and JADEBIN 2 case builds its streams with it)
 #include "qlz14.h"    // (arc-lzmazoo: the VFS4A 4 case builds its QuickLZ 1.4 streams with it)
 #include "lzlibenc.h" // (arc-lzmazoo: the LZIP 2 case builds its member with it)
+#include "vised.h"    // (arc-vise: the VISE 2 case builds its stream with it)
+
+#include "dcp2.h"     // (arc-pkzip: the ZIPLOC 2 case builds its CP2 streams with it)
 #include "test_guard.h"
 #include <random>
 #include <sys/wait.h>
@@ -33,6 +36,7 @@
 #include "pluginsource.h"
 #include "dgofl.h"
 #include "dizip.h"
+#include "dmz.h"   // (arc-zipmakers: ZIP 11's host case makes miniz streams)
 #include "zold.h"
 #include "d7zx.h"
 #include "vgdeltaplugin.h"
@@ -61,6 +65,7 @@
 #include "arsenic.h"
 #include "sha256.h"
 #include "bcj2.h"    // (arc-installers6: a BCJ2 folder built with its encoder)
+#include "arjenc.h"  // (arc-arj: ARJ 3 test archives built with ARJ's own encoder made again)
 #include "rar3ppm.h" // (arc-installers7: a PPMd folder built with its 7z encoder)
 #include "idea.h"   // (MOLEBOX: test packages encrypted as MoleBox does)
 #include "md5.h"
@@ -3273,10 +3278,10 @@ TEST(record_kept_segrec_counts_keep_and_the_plugins_kinds) {
 }
 
 TEST(record_kept_deflate_units_by_their_kind) {
-    for (uint8_t K = 0; K < 10; ++K) {   // (arc-deflatezoo: kinds 6 Go, 7 Info-ZIP and 8 Microsoft's MSZIP are exact too; 9 is no kind)
+    for (uint8_t K = 0; K < 11; ++K) {   // (arc-deflatezoo: kinds 6 Go, 7 Info-ZIP and 8 Microsoft's MSZIP are exact too; arc-zipmakers: and 9, miniz's; 10 is no kind)
         std::vector<uint8_t> U = { 0, 0, K, 9, 9, 9, 9 };
         vg_reader R = rkReader(U);
-        const uint64_t Want = (K == VGU_FAMILY || K == VGU_7ZX || K == VGU_GOFL || K == VGU_IZIP || K == VGU_MSZIP) ? 0
+        const uint64_t Want = (K == VGU_FAMILY || K == VGU_7ZX || K == VGU_GOFL || K == VGU_IZIP || K == VGU_MSZIP || K == VGU_MINIZ) ? 0
                             : (K == VGU_TOKENS || K == VGU_MODEL || K == VGU_7Z) ? 5 : UINT64_MAX;
         CHECK(vgu_record_kept(&R, 2, 5) == Want);
         CHECK(vgu_record_kept(&R, 2, 0) == UINT64_MAX);                        // no unit
@@ -13380,6 +13385,128 @@ TEST(arc_smallclosed_xcom_picture_v2_through_the_host) {
 }
 
 // ==========================================================================
+// arc-smallclosed2: YAY0 3 through the host (src/plugins/yay0.c; test/plugins/test_yay0.c version3): a file the GameCube
+// SDK's encoder makes ("ABCD" four times then "E": four literals, a match of 12 four back, a literal; whole mask words),
+// padded with zeros to 32 bytes as Luigi's Mansion pads its .szp files, decodes to its 17 bytes and CodedSource makes it
+// again from them and a 40-byte record; the same bytes coded by another encoder (a match of 8 then one of 4) decode
+// alike but are refused by version 3, which keeps no tables.
+// ==========================================================================
+TEST(arc_smallclosed2_yay0_v3_through_the_host) {
+    const std::string Txt = "ABCDABCDABCDABCDE";
+    const std::vector<uint8_t> Dec(Txt.begin(), Txt.end());
+    std::vector<uint8_t> F = { 'Y', 'a', 'y', '0', 0, 0, 0, 17, 0, 0, 0, 20, 0, 0, 0, 22, 0xF4, 0, 0, 0, 0xA0, 0x03, 'A', 'B', 'C', 'D', 'E' };
+    F.resize(32, 0);
+    NxCoded X = NxRound("YAY0", 3, F);
+    CHECK(X.Ok && X.C == Dec && X.Ms.size() == 1 && NxFind(X.Ms, "data") && X.R.size() == 40);
+    const std::vector<uint8_t> G = { 'Y', 'a', 'y', '0', 0, 0, 0, 17, 0, 0, 0, 20, 0, 0, 0, 24, 0xF2, 0, 0, 0, 0x60, 0x03, 0x20, 0x03, 'A', 'B', 'C', 'D', 'E' };
+    const vg_plugin *P3 = plugins::Find("YAY0", 3);
+    CHECK(P3 != nullptr);
+    if (!P3) return;
+    vg_reader Rd = PcReader(G);
+    PcW Cw, Rw; vg_writer CW{ &Cw, PcW::Put }, RW{ &Rw, PcW::Put };
+    char E[512] = "";
+    CHECK(P3->decode(&Rd, &CW, &RW, E, sizeof E) == VG_ERR);
+    NxCoded Z = NxRound("YAY0", 2, G);
+    CHECK(Z.Ok && Z.C == Dec);
+}
+
+// ==========================================================================
+// arc-smallclosed2: NSO 2 through the host (src/plugins/nso.c; test/plugins/test_nso.c version2): an NSO whose text is
+// the block lz4 r131's default compressor makes of 300 bytes (lz4x_r131_fast; the known answer is in test_nso.c) and whose
+// rodata is 1.9.4's: listed by segment, made again by CodedSource from the content and a record that keeps nothing; the
+// same NSO with r131's HC block as its rodata is refused by version 2 (version 1 keeps that block's ops).
+// ==========================================================================
+TEST(arc_smallclosed2_nso_r131_through_the_host) {
+    std::vector<uint8_t> T(300), Ro(5000);
+    unsigned S = 12345;
+    for (int I = 0; I < 300; ++I) { S = S * 1103515245u + 12345u; T[I] = uint8_t("abcd"[(S >> 16) & 3]); if (I % 37 == 0) T[I] = 'X'; }
+    unsigned Q = 777;
+    for (size_t I = 0; I < Ro.size();) {   // words from a small vocabulary, some noise: LZ4 compressors differ on it
+        Q = Q * 1103515245u + 12345u;
+        const unsigned W = (Q >> 16) % 23, L = 3 + (Q >> 8) % 7;
+        for (unsigned K = 0; K < L && I < Ro.size(); ++K, ++I) Ro[I] = uint8_t('a' + (W * 5 + K) % 26);
+        if ((Q >> 27) % 3 == 0 && I < Ro.size()) Ro[I++] = uint8_t(Q >> 20);
+    }
+    auto Make = [&](bool Hc) {
+        lz4x *X = lz4x_new();
+        std::vector<uint8_t> A(LZ4X_BOUND(300) + 64), B(LZ4X_BOUND(5000) + 64);
+        long An = lz4x_r131_fast(X, T.data(), T.size(), A.data(), A.size());
+        long Bn = Hc ? long(lz4x_r131_hc(X, Ro.data(), Ro.size(), 9, B.data(), B.size())) : lz4x_v194(X, Ro.data(), Ro.size(), 0, B.data(), B.size());
+        lz4x_free(X);
+        std::vector<uint8_t> F(0x101, 0);
+        auto P32 = [&](size_t At, uint32_t V) { for (int K = 0; K < 4; ++K) F[At + K] = uint8_t(V >> (8 * K)); };
+        F[0] = 'N'; F[1] = 'S'; F[2] = 'O'; F[3] = '0';
+        P32(12, 3);
+        P32(0x10, 0x101); P32(0x18, 300); P32(0x60, uint32_t(An));
+        P32(0x20, uint32_t(0x101 + An)); P32(0x24, 0x1000); P32(0x28, 5000); P32(0x64, uint32_t(Bn));
+        P32(0x30, uint32_t(0x101 + An + Bn)); P32(0x34, 0x3000); P32(0x38, 0); P32(0x68, 0);
+        F.insert(F.end(), A.begin(), A.begin() + An);
+        F.insert(F.end(), B.begin(), B.begin() + Bn);
+        return F;
+    };
+    std::vector<uint8_t> F = Make(false), G = Make(true);
+    NxCoded X = NxRound("NSO", 2, F);
+    CHECK(X.Ok && X.Ms.size() == 3 && NxFind(X.Ms, "text") && NxFind(X.Ms, "rodata") && X.C.size() == 5300);
+    const vg_plugin *P2 = plugins::Find("NSO", 2);
+    CHECK(P2 != nullptr);
+    if (!P2) return;
+    vg_reader Rr = PcReader(X.R);
+    CHECK(P2->record_kept(&Rr) == 0);
+    vg_reader Rd = PcReader(G);
+    PcW Cw, Rw; vg_writer CW{ &Cw, PcW::Put }, RW{ &Rw, PcW::Put };
+    char E[512] = "";
+    CHECK(P2->decode(&Rd, &CW, &RW, E, sizeof E) == VG_ERR);
+    NxCoded Z = NxRound("NSO", 1, G);
+    CHECK(Z.Ok && Z.C.size() == 5300);
+}
+
+// ==========================================================================
+// arc-smallclosed2: RNC 3 through the host (src/plugins/rncpk.c, propack.c; test/plugins/test_rnc.c case_v3): Dungeon
+// Keeper's DATA/SWPE15.DAT (81 bytes, the second packer's: its look one position on never sees the current position)
+// decodes to its 1,388 bytes and CodedSource makes it again from them and a record that keeps nothing; RNC 2 needed two
+// corrections for it (kept bytes).
+// ==========================================================================
+TEST(arc_smallclosed2_rnc_pinned_packer_through_the_host) {
+    const std::vector<uint8_t> F = { 0x52, 0x4E, 0x43, 0x01, 0x00, 0x00, 0x05, 0x6C, 0x00, 0x00, 0x00, 0x3F, 0x9E, 0x53, 0x81, 0xF0, 0x00, 0x01, 0x8C, 0x10, 0x59, 0x43, 0x00, 0x40, 0x20, 0x23, 0x93, 0x06, 0x00, 0x60, 0x44, 0x24, 0x02, 0xE0, 0x07, 0x00, 0x81, 0x57, 0x3F, 0x7F, 0x01, 0xFA, 0x17, 0x7B, 0x00, 0x06, 0xD2, 0x9E, 0x8F, 0xEB, 0x16, 0xCE, 0xC7, 0xF5, 0x41, 0x78, 0x12, 0x12, 0x86, 0xC5, 0xC0, 0x6B, 0x47, 0x1B, 0x86, 0x1F, 0x06, 0xF6, 0xB7, 0x41, 0x01, 0x3D, 0xAC, 0x17, 0x82, 0x44, 0x2D, 0xA4, 0x46, 0x00, 0x7F };
+    NxCoded X = NxRound("RNC", 3, F);
+    CHECK(X.Ok && X.C.size() == 1388 && X.Ms.size() == 1);
+    const vg_plugin *P3 = plugins::Find("RNC", 3), *P2 = plugins::Find("RNC", 2);
+    CHECK(P3 != nullptr && P2 != nullptr);
+    if (!P3 || !P2) return;
+    vg_reader R3 = PcReader(X.R);
+    CHECK(P3->record_kept(&R3) == 0);
+    NxCoded Y = NxRound("RNC", 2, F);
+    vg_reader R2 = PcReader(Y.R);
+    CHECK(Y.Ok && P2->record_kept(&R2) > 0);
+}
+
+// ==========================================================================
+// arc-smallclosed2: JJ2 2 through the host (src/plugins/jj2.c, zfamily.c engine 4; test/plugins/test_jj2.c version2): a
+// music file ("MUSE") whose stream zlib 1.1.4 made at level 9 from 16,900 bytes given as 16,384 with a Z_SYNC_FLUSH then the
+// rest (Jazz Jackrabbit 2's way): JJ2 2 makes it again with a record that keeps nothing; JJ2 1 keeps its tokens.
+// ==========================================================================
+TEST(arc_smallclosed2_jj2_zlib11_through_the_host) {
+    const std::vector<uint8_t> Z = { 0x78, 0xDA, 0xEC, 0xD2, 0x4B, 0x0E, 0xC2, 0x20, 0x14, 0x05, 0xD0, 0xAD, 0xB0, 0x35, 0x62, 0x1D, 0xD0, 0x58, 0x31, 0xC5, 0x76, 0xC0, 0xEA, 0x8D, 0x03, 0x93, 0x46, 0xFB, 0xA1, 0x13, 0x47, 0x67, 0x4A, 0xEE, 0x25, 0x0F, 0xDE, 0xE9, 0x63, 0x98, 0xF2, 0xB5, 0x86, 0x18, 0xBA, 0x14, 0xF2, 0x98, 0x4A, 0x7E, 0xA4, 0xE7, 0x30, 0xC4, 0x7A, 0x29, 0xF7, 0xAE, 0xDE, 0xC6, 0x6E, 0x9A, 0xCB, 0x98, 0x63, 0xE8, 0x97, 0xB9, 0x9F, 0x83, 0x96, 0xE2, 0xEA, 0x4D, 0x47, 0xC5, 0xCD, 0x11, 0xF6, 0x8A, 0xBB, 0xB3, 0x6F, 0x15, 0x0F, 0x1F, 0xBD, 0x56, 0x6C, 0xFA, 0xAD, 0xEF, 0x62, 0xF3, 0x37, 0x2F, 0x73, 0xA7, 0xF6, 0xF3, 0xC9, 0x9D, 0x5E, 0xEC, 0x3B, 0xD7, 0x13, 0x41, 0x04, 0x11, 0x44, 0x10, 0x41, 0x04, 0x11, 0x44, 0x10, 0x41, 0x04, 0x11, 0x44, 0x10, 0x41, 0x04, 0x11, 0x44, 0x10, 0x41, 0x04, 0x11, 0x44, 0x10, 0x41, 0x04, 0x11, 0x44, 0x10, 0x41, 0x04, 0x11, 0x44, 0x10, 0x41, 0x04, 0x11, 0x44, 0x10, 0x41, 0x04, 0x11, 0x44, 0x10, 0x41, 0x04, 0x11, 0x44, 0x10, 0x41, 0x04, 0x11, 0x44, 0x10, 0x41, 0x04, 0x11, 0x44, 0x10, 0x41, 0x04, 0x11, 0x44, 0x10, 0x41, 0x04, 0x11, 0x44, 0x10, 0x41, 0x04, 0x11, 0x44, 0x10, 0xF1, 0x77, 0x11, 0xB5, 0xBE, 0x00, 0x00, 0x00, 0xFF, 0xFF, 0xAB, 0x22, 0x0A, 0x8C, 0xA6, 0x88, 0xE1, 0x9C, 0x22, 0x00, 0xE4, 0xFD, 0xB3, 0x29 };
+    std::vector<uint8_t> Dec(16900);
+    for (size_t I = 0; I < Dec.size(); ++I) Dec[I] = uint8_t("jazz spaz lori carrotus diamondus medivo "[(I * 7 + I / 53) % 40]);
+    for (size_t I = 16382; I < 16422; ++I) Dec[I] = 'z';
+    std::vector<uint8_t> F = { 'M', 'U', 'S', 'E' };
+    auto W32 = [&](uint32_t V) { for (int K = 0; K < 4; ++K) F.push_back(uint8_t(V >> (8 * K))); };
+    W32(0xAFBEADDE); W32(uint32_t(24 + Z.size())); W32(0x55AA55AA); W32(uint32_t(Z.size())); W32(uint32_t(Dec.size()));
+    F.insert(F.end(), Z.begin(), Z.end());
+    NxCoded X = NxRound("JJ2", 2, F);
+    CHECK(X.Ok && X.C == Dec && X.Ms.size() == 1);
+    const vg_plugin *P2 = plugins::Find("JJ2", 2), *P1 = plugins::Find("JJ2", 1);
+    CHECK(P2 != nullptr && P1 != nullptr);
+    if (!P2 || !P1) return;
+    vg_reader R2 = PcReader(X.R);
+    CHECK(P2->record_kept(&R2) == 0);
+    NxCoded Y = NxRound("JJ2", 1, F);
+    vg_reader R1 = PcReader(Y.R);
+    CHECK(Y.Ok && P1->record_kept(&R1) > 0);
+}
+
+// ==========================================================================
 // Plugins that refused real files, through the host (src/plugins: cab.c's version 6, xz.c's version 2; their own tests:
 // test/plugins/test_cab.c test_set, test_xz.c case_delta; chm.c 2 and iscab.c 2 in test_chm.c and test_iscab.c). A
 // cabinet in the middle of a set (NAM's IE4_n.CAB): its first folder continued from the cabinet before (kept, no
@@ -15857,6 +15984,38 @@ TEST(arc_installers2b_through_the_host) {
         const plugins::Member *M = NxFind(X.Ms, "0001.bin");
         CHECK(X.Ok && M && M->size == T.size() && std::memcmp(X.C.data() + M->extents[0].at, T.data(), T.size()) == 0);
     }
+}
+
+// ==========================================================================
+// arc-vise: VISE 2 through the host (its own test: test_vise.c's cases2): an installer whose file is VISE's own deflate
+// (vised.h, padded to an even length with a zero byte, swapped in pairs) is decoded, its file and its catalog listed,
+// and made again bit for bit by CodedSource with nothing kept.
+// ==========================================================================
+TEST(arc_vise_through_the_host) {
+    std::string Text;
+    for (int I = 0; Text.size() < 9001; ++I) Text += "Copying file " + std::to_string(I % 41) + " to the folder\n";
+    const std::vector<uint8_t> T(Text.begin(), Text.begin() + 9001);
+    std::vector<uint8_t> F = AiPe(700);
+    const size_t E = F.size();
+    for (char C : std::string("ESIV")) F.push_back(uint8_t(C));
+    AiU32(F, 0x3a07bc24); AiU32(F, 1); AiU32(F, 0);
+    for (int K = 0; K < 30; ++K) F.push_back(uint8_t(K * 7 + 1));
+    F.push_back(9); F.push_back(0); F.push_back(1); F.push_back(0);
+    const std::string Nm = "English.vlg";
+    F.push_back(uint8_t(Nm.size())); F.insert(F.end(), Nm.begin(), Nm.end());
+    std::vector<uint8_t> Z(T.size() + 1024);
+    Z.resize(vised_encode(T.data(), T.size(), Z.data(), Z.size()));
+    if (Z.size() & 1) Z.push_back(0);
+    for (size_t K = 0; K + 1 < Z.size(); K += 2) std::swap(Z[K], Z[K + 1]);
+    AiU32(F, 0x46c02756); AiU32(F, 0); AiU32(F, 0); AiU32(F, uint32_t(Z.size())); F.insert(F.end(), Z.begin(), Z.end());
+    for (int K = 0; K < 100; ++K) F.push_back(uint8_t("\x07\x00English"[K % 9]));
+    const char Tr[8] = { 'E', 'S', 'I', 'V', 0, 0x10, 1, 0 };
+    F.insert(F.end(), Tr, Tr + 8);
+    for (int I = 0; I < 4; ++I) F[E + 12 + size_t(I)] = uint8_t((F.size() - E - 8) >> (8 * I));
+    NxCoded X = NxRound("VISE", 2, F);
+    const plugins::Member *M = NxFind(X.Ms, "English.vlg"), *C = NxFind(X.Ms, "vise.catalog");
+    CHECK(X.Ok && M && M->size == T.size() && std::memcmp(X.C.data() + M->extents[0].at, T.data(), T.size()) == 0);
+    CHECK(C && C->size == 100);
 }
 
 // ==========================================================================
@@ -21310,4 +21469,160 @@ TEST(arc_lzx_cab12_xcompress2_through_the_host) {
     CHECK(X1.Ok && X2.Ok && X1.R == X2.R && X2.C.size() == D.size() && std::memcmp(X2.C.data(), D.data(), D.size()) == 0);
     const vg_plugin *Xc2 = plugins::Find("XCOMPRESS", 2);
     if (Xc2 && Xc2->record_kept) { vg_reader Rr = PcReader(X2.R); CHECK(Xc2->record_kept(&Rr) == 0); }
+}
+
+// ---- arc-arj: ARJ 3 (src/plugins/arj.c, arjenc.c; test/plugins/test_arj.c) --------------------------------------------
+// An ARJ self-extractor (a program, then the archive) of a stored file and two method 1 files whose streams ARJ's own
+// encoder made (arjenc.h's modes of ARJ 2.41a -m1 and ARJ 2.50a -m1, checked in test_arj against ARJ's own streams):
+// ARJ 3 lists the files and makes the archive again from a record of headers and two 8-byte mode records (record_kept
+// 0); ARJ 2 keeps a parse of each stream, larger.
+TEST(arc_arj_arj3_through_the_host) {
+    auto U16 = [](std::vector<uint8_t> &B, unsigned V) { B.push_back(uint8_t(V)); B.push_back(uint8_t(V >> 8)); };
+    auto U32 = [](std::vector<uint8_t> &B, uint32_t V) { for (int I = 0; I < 4; ++I) B.push_back(uint8_t(V >> (8 * I))); };
+    std::vector<uint8_t> F = { 'M', 'Z' };
+    for (int I = 0; I < 500; ++I) F.push_back(uint8_t(I * 13));
+    auto Hdr = [&](unsigned Method, unsigned Type, uint32_t Cs, uint32_t Os, uint32_t Crc, const std::string &Name) {
+        std::vector<uint8_t> H = { 30, 6, 1, 0, 0x10, uint8_t(Method), uint8_t(Type), 0 };
+        U32(H, 0); U32(H, Cs); U32(H, Os); U32(H, Crc); U16(H, 0); U16(H, 0x20); U16(H, 0);
+        AcStr(H, Name); H.push_back(0); H.push_back(0);
+        F.push_back(0x60); F.push_back(0xEA); U16(F, unsigned(H.size())); F.insert(F.end(), H.begin(), H.end());
+        U32(F, uint32_t(crc32(0, H.data(), uInt(H.size())))); U16(F, 0);
+    };
+    const auto B = AcText(700, 82), T1 = AcText(40000, 83), T2 = AcText(9000, 84);
+    auto Pack = [](const std::vector<uint8_t> &D, unsigned G, unsigned Dp) {
+        arjenc_mode M = { uint8_t(G), uint16_t(Dp), 26624 };
+        uint8_t *O = nullptr; size_t On = 0; char E[256];
+        std::vector<uint8_t> R;
+        if (arjenc_encode(D.data(), D.size(), &M, nullptr, 0, &O, &On, E, sizeof E) == 0) R.assign(O, O + On);
+        free(O);
+        return R;
+    };
+    const auto S1 = Pack(T1, 4, 256), S2 = Pack(T2, 6, 260);
+    CHECK(!S1.empty() && !S2.empty() && S1.size() < T1.size());
+    Hdr(0, 2, 0, 0, 0, "PATCH.EXE");
+    Hdr(0, 0, uint32_t(B.size()), uint32_t(B.size()), uint32_t(crc32(0, B.data(), uInt(B.size()))), "README.TXT");
+    F.insert(F.end(), B.begin(), B.end());
+    Hdr(1, 0, uint32_t(S1.size()), uint32_t(T1.size()), uint32_t(crc32(0, T1.data(), uInt(T1.size()))), "DATA/WORDS.TXT");
+    F.insert(F.end(), S1.begin(), S1.end());
+    Hdr(1, 0, uint32_t(S2.size()), uint32_t(T2.size()), uint32_t(crc32(0, T2.data(), uInt(T2.size()))), "DATA/MORE.TXT");
+    F.insert(F.end(), S2.begin(), S2.end());
+    F.push_back(0x60); F.push_back(0xEA); U16(F, 0);
+    NxCoded X = NxRound("ARJ", 3, F);
+    CHECK(X.Ok && AcAt(X.Ms, "README.TXT", X.C, B) && AcAt(X.Ms, "DATA/WORDS.TXT", X.C, T1) && AcAt(X.Ms, "DATA/MORE.TXT", X.C, T2));
+    const vg_plugin *P3 = plugins::Find("ARJ", 3);
+    CHECK(P3 && P3->record_kept);
+    auto ReadVec = [](void *C, uint64_t At, void *Buf, size_t N) { std::memcpy(Buf, static_cast<std::vector<uint8_t> *>(C)->data() + At, N); return VG_OK; };
+    if (P3 && P3->record_kept) { vg_reader Rr{ &X.R, X.R.size(), ReadVec }; CHECK(P3->record_kept(&Rr) == 0); }
+    CHECK(X.R.size() < 1000);
+    NxCoded Y = NxRound("ARJ", 2, F);
+    CHECK(Y.Ok && Y.R.size() > X.R.size());
+    std::cerr << "  ARJ 3 record " << X.R.size() << " bytes, ARJ 2's " << Y.R.size() << "\n";
+}
+
+// arc-zipmakers: ZIP 11 through the host: an archive as Torch writes Ship of Harkinian's .o2r files (miniz 1.15's
+// mz_zip_writer_add_mem at level 9: "made by 0.0", version 2.0 for a deflated member and 0 for a stored one), two
+// members miniz's tdefl made at level 9 and a stored one; ZIP 11 makes it again from a record that keeps nothing (each
+// stream a unit of kind 9: the flags and two sizes), ZIP 10 refuses it.
+TEST(arc_zipmakers_zip11_miniz_o2r_through_the_host) {
+    std::mt19937 R(2011);
+    std::string T;
+    static const char *const W[] = { "actors/", "amp/", "anims/", "_dl ", "vertices ", "gfx ", "mario ", "\x01\x02", "geo ", "\n" };
+    while (T.size() < 200000) { if (R() % 9 == 0) for (int K = 0; K < 30; ++K) T += char(R()); else T += W[R() % 10]; }
+    struct Pl { const std::string *T; size_t At, End; static int Fn(void *C, uint8_t *B, size_t N) { Pl *P = (Pl *)C; if (N > P->End - P->At) return -1; std::memcpy(B, P->T->data() + P->At, N); P->At += N; return 0; } };
+    auto Enc = [&](size_t At, size_t N) {
+        Pl P{ &T, At, At + N };
+        std::vector<uint8_t> O;
+        dmz *E = dmz_new(dmz_level_flags(9, DMZ_DEFAULT), N, Pl::Fn, &P);
+        const uint8_t *Q; size_t K;
+        while (E && dmz_more(E, &Q, &K) == 1) O.insert(O.end(), Q, Q + K);
+        dmz_free(E);
+        return O;
+    };
+    auto L16 = [](std::vector<uint8_t> &V, unsigned Y) { V.push_back(uint8_t(Y)); V.push_back(uint8_t(Y >> 8)); };
+    auto L32 = [](std::vector<uint8_t> &V, uint32_t Y) { for (int I = 0; I < 4; ++I) V.push_back(uint8_t(Y >> (8 * I))); };
+    struct Ent { std::string Name; size_t At, N; bool Deflated; };
+    const std::vector<Ent> Es = { { "actors/amp/amp_body", 0, 150000, true }, { "actors/amp/amp_body_dl", 150000, 40000, true }, { "portVersion", 190000, 6, false } };
+    std::vector<uint8_t> Z, Cd;
+    for (const Ent &E : Es) {
+        const uint32_t At = uint32_t(Z.size()), Crc = uint32_t(crc32(0, (const Bytef *)T.data() + E.At, uInt(E.N)));
+        const std::vector<uint8_t> D = E.Deflated ? Enc(E.At, E.N) : std::vector<uint8_t>(T.begin() + long(E.At), T.begin() + long(E.At + E.N));
+        const unsigned Need = E.Deflated ? 20 : 0, M = E.Deflated ? 8 : 0;
+        L32(Z, 0x04034b50); L16(Z, Need); L16(Z, 0); L16(Z, M); L16(Z, 0x993b); L16(Z, 0x5d54); L32(Z, Crc);
+        L32(Z, uint32_t(D.size())); L32(Z, uint32_t(E.N)); L16(Z, unsigned(E.Name.size())); L16(Z, 0);
+        Z.insert(Z.end(), E.Name.begin(), E.Name.end()); Z.insert(Z.end(), D.begin(), D.end());
+        L32(Cd, 0x02014b50); L16(Cd, 0); L16(Cd, Need); L16(Cd, 0); L16(Cd, M); L16(Cd, 0x993b); L16(Cd, 0x5d54);
+        L32(Cd, Crc); L32(Cd, uint32_t(D.size())); L32(Cd, uint32_t(E.N)); L16(Cd, unsigned(E.Name.size()));
+        L16(Cd, 0); L16(Cd, 0); L16(Cd, 0); L16(Cd, 0); L32(Cd, 0); L32(Cd, At);
+        Cd.insert(Cd.end(), E.Name.begin(), E.Name.end());
+    }
+    const uint32_t CdAt = uint32_t(Z.size());
+    Z.insert(Z.end(), Cd.begin(), Cd.end());
+    L32(Z, 0x06054b50); L16(Z, 0); L16(Z, 0); L16(Z, 3); L16(Z, 3); L32(Z, uint32_t(Cd.size())); L32(Z, CdAt); L16(Z, 0);
+    NxCoded Y = NxRound("ZIP", 11, Z);
+    CHECK(Y.Ok && Y.R.size() < 400 && Y.R.size() >= 40 && std::memcmp(Y.R.data() + Y.R.size() - 40, "VGZIPR11", 8) == 0);
+    const plugins::Member *Mb = NxFind(Y.Ms, "actors/amp/amp_body_dl");
+    CHECK(Mb && Mb->where == VG_IN_CONTENT && Mb->size == 40000 && std::memcmp(Y.C.data() + Mb->extents[0].at, T.data() + 150000, 40000) == 0);
+    const vg_plugin *Z11 = plugins::Find("ZIP", 11), *Z10 = plugins::Find("ZIP", 10);
+    CHECK(Z11 && Z11->record_kept);
+    if (Z11 && Z11->record_kept) { vg_reader Rr = PcReader(Y.R); CHECK(Z11->record_kept(&Rr) == 0); }
+    {
+        vg_reader Rd = PcReader(Z);
+        PcW Cw, Rw; vg_writer CW{ &Cw, PcW::Put }, RW{ &Rw, PcW::Put };
+        char E[256] = "";
+        CHECK(Z10 && Z10->decode(&Rd, &CW, &RW, E, sizeof E) == VG_ERR && std::strstr(E, "no setting of the zlib family"));
+    }
+}
+
+// (arc-pkzip, 12-29) ZIPLOC 2 through the host: a "CP2" volume of three files, two deflated by CP2's deflate (dcp2.h) and
+// one by zlib, listed, decoded and rebuilt through the coded source; record_kept 0; ZIPLOC 1 does not close the record.
+TEST(arc_pkzip_ziploc2_cp2_through_the_host) {
+    std::mt19937 R(2029);
+    std::string T;
+    static const char *const W[] = { "DWANGO ", "client ", "modem ", "\r\n", "Heretic ", "Hexen ", "server ", "dial ", "0x", "1996 " };
+    while (T.size() < 60000) T += W[R() % 10];
+    std::vector<uint8_t> Bin(30000);
+    for (size_t I = 0; I < Bin.size(); ++I) Bin[I] = uint8_t(I % 7 == 0 ? R() : (I / 64) & 255);
+    auto L16 = [](std::vector<uint8_t> &V, unsigned Y) { V.push_back(uint8_t(Y)); V.push_back(uint8_t(Y >> 8)); };
+    auto L32 = [](std::vector<uint8_t> &V, uint32_t Y) { for (int I = 0; I < 4; ++I) V.push_back(uint8_t(Y >> (8 * I))); };
+    auto Cp2 = [](const uint8_t *D, size_t N) {
+        dcp2_params P; dcp2_default(&P);
+        unsigned char *O = nullptr; size_t On = 0;
+        std::vector<uint8_t> V;
+        if (dcp2_encode(D, N, &P, &O, &On) == 0) V.assign(O, O + On);
+        free(O);
+        return V;
+    };
+    auto Zl = [](const uint8_t *D, size_t N) {
+        z_stream Z{}; deflateInit2(&Z, 9, Z_DEFLATED, -15, 8, Z_DEFAULT_STRATEGY);
+        std::vector<uint8_t> V(deflateBound(&Z, uLong(N)));
+        Z.next_in = (Bytef *)D; Z.avail_in = uInt(N); Z.next_out = V.data(); Z.avail_out = uInt(V.size());
+        deflate(&Z, Z_FINISH); V.resize(Z.total_out); deflateEnd(&Z);
+        return V;
+    };
+    struct Ent { std::string Name; const uint8_t *D; size_t N; std::vector<uint8_t> S; };
+    std::vector<Ent> Es = { { "DWANGO.DOC", (const uint8_t *)T.data(), T.size(), {} }, { "DWANGO.EXE", Bin.data(), Bin.size(), {} },
+                            { "README.TXT", (const uint8_t *)T.data() + 777, 9000, {} } };
+    Es[0].S = Cp2(Es[0].D, Es[0].N); Es[1].S = Cp2(Es[1].D, Es[1].N); Es[2].S = Zl(Es[2].D, Es[2].N);
+    std::vector<uint8_t> Z = { 'C', 'P', '2', 0xca, 0x9f, 0x06, 0x00, 0x01 };
+    for (const Ent &E : Es) {
+        L32(Z, 0x04034b50); L16(Z, 20); L16(Z, 2); L16(Z, 8); L16(Z, 0x7678); L16(Z, 0x204e); L32(Z, uint32_t(crc32(0, E.D, uInt(E.N))));
+        L32(Z, uint32_t(E.S.size())); L32(Z, uint32_t(E.N)); L16(Z, unsigned(E.Name.size())); L16(Z, 0);
+        Z.insert(Z.end(), E.Name.begin(), E.Name.end()); Z.insert(Z.end(), E.S.begin(), E.S.end());
+    }
+    NxCoded Y = NxRound("ZIPLOC", 2, Z);
+    CHECK(Y.Ok && Y.R.size() < 400);
+    for (const Ent &E : Es) {
+        const plugins::Member *Mb = NxFind(Y.Ms, E.Name.c_str());
+        CHECK(Mb && Mb->where == VG_IN_CONTENT && Mb->size == E.N && std::memcmp(Y.C.data() + Mb->extents[0].at, E.D, E.N) == 0);
+    }
+    const vg_plugin *Z2 = plugins::Find("ZIPLOC", 2), *Z1 = plugins::Find("ZIPLOC", 1);
+    CHECK(Z2 && Z2->record_kept && Z1);
+    if (Z2 && Z2->record_kept) { vg_reader Rr = PcReader(Y.R); CHECK(Z2->record_kept(&Rr) == 0); }
+    if (Z1) {
+        vg_reader Cr = PcReader(Y.C), Rr = PcReader(Y.R);
+        char E[256] = "";
+        void *H = Z1->encoder_open(&Cr, &Rr, E, sizeof E);
+        CHECK(H == nullptr);
+        if (H) Z1->encoder_close(H);
+    }
 }

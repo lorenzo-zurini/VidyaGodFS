@@ -27,6 +27,13 @@
  * third). Nothing else of Microsoft's deflate was read or run; the change is the same one found in Microsoft's MSZIP
  * compressor (dizip.c's ms mode, from the Cabinet SDK's cabarc.exe run as a black box).
  *
+ * ENGINE 4 (arc-smallclosed2, 29 December): one more marked change, off unless vgzold_new_ex2 asks for it. vg_noinsert
+ * never carries the strings a deflate() call could not insert at the end of its input (its last two positions, short of
+ * a 3-byte hash) into the next call: zlib 1.2.5.1 added s->insert for that; zlib 1.1 and earlier simply never inserted
+ * them. It matters where the input comes in pieces (Jazz Jackrabbit 2 deflated 16 KiB at a time, each piece ended by a
+ * Z_SYNC_FLUSH): zlib 1.1.3 and 1.1.4, built and run as oracles, make Jazz Jackrabbit 2's streams, and this engine (the
+ * cap, the truncation, vg_noinsert) makes them the same.
+ *
  * The code is zlib's, under the zlib licence (zold/LICENSE: Jean-loup Gailly and Mark Adler). The files in zold/ are
  * ALTERED copies of zlib 1.4's deflate.c, trees.c, zutil.c (as .inc, so the build does not compile them alone) and their
  * headers; each altered file says so at its top, and every change is marked "VidyaGod:". They are compiled here, in one
@@ -96,12 +103,33 @@ vgzold *vgzold_new(int level, int wbits, int memlevel, int strategy, int cap)
 
 vgzold *vgzold_new_ex(int level, int wbits, int memlevel, int strategy, int cap, int nil1, int notrunc)
 {
+    return vgzold_new_ex2(level, wbits, memlevel, strategy, cap, nil1, notrunc, 0);
+}
+
+vgzold *vgzold_new_ex2(int level, int wbits, int memlevel, int strategy, int cap, int nil1, int notrunc, int noinsert)
+{
     vgzold *h = calloc(1, sizeof *h);
     if (!h) return NULL;
     if (deflateInit2(&h->z, level, Z_DEFLATED, -wbits, memlevel, strategy) != Z_OK) { free(h); return NULL; }
     ((deflate_state *)h->z.state)->vg_cap = cap ? 1 : 0;
     ((deflate_state *)h->z.state)->vg_nil1 = nil1 ? 1 : 0;
     ((deflate_state *)h->z.state)->vg_notrunc = notrunc ? 1 : 0;
+    ((deflate_state *)h->z.state)->vg_noinsert = noinsert ? 1 : 0;
+    return h;
+}
+
+vgzold *vgzold_new_hash(int level, int wbits, int memlevel, int strategy, int cap, int nil1, int notrunc, int hash_bits, int good)
+{
+    if (hash_bits < 8 || hash_bits > memlevel + 7 || good < 0 || good > 258) return NULL;
+    vgzold *h = vgzold_new_ex(level, wbits, memlevel, strategy, cap, nil1, notrunc);
+    if (!h) return NULL;
+    deflate_state *s = (deflate_state *)h->z.state;
+    /* (the head table was made and cleared for memLevel + 7 bits: a smaller hash uses its first entries) */
+    s->hash_bits = (uInt)hash_bits;
+    s->hash_size = 1u << s->hash_bits;
+    s->hash_mask = s->hash_size - 1;
+    s->hash_shift = (s->hash_bits + MIN_MATCH - 1) / MIN_MATCH;
+    s->good_match = (uInt)good;
     return h;
 }
 

@@ -23,6 +23,8 @@
  *         at 65535) with its three-match lazy parse, and LZ4F_compressFrame's frames: the block size reduced to the
  *         smallest that holds the input, independent blocks when one block holds it, each block coded into at most its
  *         size minus 1 bytes (with the compressor's own conservative room checks) or else stored.
+ *   R131F the fast compressor of r131's LZ4_compress_default on a 64-bit build (lz4x_r131_fast: a 5-byte hash for both
+ *         tables, the search ending 12 bytes before the end).
  *   V194  the fast compressor of LZ4_compress_default (a 16-bit table of 8192 entries by a 4-byte hash below 65547
  *         input bytes, else a 32-bit table of 4096 by a 5-byte hash; 65 steps of 1, then 1 more per 64 misses) and the
  *         optimal parser of LZ4HC levels 10 to 12 (prices in bytes, its chain swap and repeated-byte analysis).
@@ -78,6 +80,10 @@ size_t lz4x_r131_frame_bound(size_t n);
 size_t lz4x_r131_frame(lz4x *x, const unsigned char *src, size_t n, const lz4x_fprefs *p, unsigned char *out, size_t cap);
 /* one block as r131's LZ4_compress_HC_extStateHC makes it, into at most cap bytes: its size, or 0 when it does not fit */
 size_t lz4x_r131_hc(lz4x *x, const unsigned char *src, size_t n, int level, unsigned char *out, size_t cap);
+
+/* ---- lz4 r131: one block as its LZ4_compress_default made it on a 64-bit build (cap >= LZ4X_BOUND(n)): its size, or
+ * -1 (arc-smallclosed2) ---- */
+long lz4x_r131_fast(lz4x *x, const unsigned char *src, size_t n, unsigned char *out, size_t cap);
 
 /* ---- lz4 1.9.4: one block, with room for its bound (cap >= LZ4X_BOUND(n)) ----
  * level 0: LZ4_compress_default; 10, 11, 12: LZ4_compress_HC at that level. Its size, or -1 (another level, n of 2 GiB

@@ -670,6 +670,27 @@ extern const vg_plugin vg_plugin_xcompress2;
 /* arc-chm */
 extern const vg_plugin vg_plugin_chm4;
 /* (end arc-chm) */
+/* arc-arj */
+extern const vg_plugin vg_plugin_arj3;
+/* (end arc-arj) */
+/* arc-smallclosed2 */
+extern const vg_plugin vg_plugin_jj22;
+extern const vg_plugin vg_plugin_nso2;
+extern const vg_plugin vg_plugin_rnc3;
+extern const vg_plugin vg_plugin_yay03;
+/* (end arc-smallclosed2) */
+/* arc-vise */
+extern const vg_plugin vg_plugin_vise2;
+/* (end arc-vise) */
+/* arc-zipmakers */
+extern const vg_plugin vg_plugin_zip11;
+/* (end arc-zipmakers) */
+/* arc-winhelp2 */
+extern const vg_plugin vg_plugin_winhelp5;
+/* (end arc-winhelp2) */
+/* arc-pkzip */
+extern const vg_plugin vg_plugin_ziploc2;
+/* (end arc-pkzip) */
 /* (end archives-1221) */
 const vg_plugin *const vg_plugins[] = {
     &vg_plugin_acbao,
@@ -684,6 +705,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_arenabsa,
     &vg_plugin_arj,
     &vg_plugin_arj2,
+    &vg_plugin_arj3,
     &vg_plugin_arxpak,
     &vg_plugin_arxpak2,
     &vg_plugin_arxtea,
@@ -904,6 +926,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_jawave2,
     &vg_plugin_jimage,
     &vg_plugin_jj2,
+    &vg_plugin_jj22,
     &vg_plugin_jsrfmult,
     &vg_plugin_jz2pak,
     &vg_plugin_lgres,
@@ -941,6 +964,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_nsis,
     &vg_plugin_nsis2,
     &vg_plugin_nso,
+    &vg_plugin_nso2,
     &vg_plugin_nwn2tex,
     &vg_plugin_nwn2trn,
     &vg_plugin_nwnbmu,
@@ -1007,6 +1031,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_rff,
     &vg_plugin_rnc,
     &vg_plugin_rnc2,
+    &vg_plugin_rnc3,
     &vg_plugin_rofs,
     &vg_plugin_rofs2,
     &vg_plugin_rolbig,
@@ -1098,6 +1123,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_vfs4a4,
     &vg_plugin_vgdelta,
     &vg_plugin_vise,
+    &vg_plugin_vise2,
     &vg_plugin_wad,
     &vg_plugin_wad2,
     &vg_plugin_wavseq,
@@ -1108,6 +1134,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_winhelp2,
     &vg_plugin_winhelp3,
     &vg_plugin_winhelp4,
+    &vg_plugin_winhelp5,
     &vg_plugin_wise,
     &vg_plugin_wise2,
     &vg_plugin_wise3,
@@ -1135,6 +1162,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_xzwrap,
     &vg_plugin_yay0,
     &vg_plugin_yay02,
+    &vg_plugin_yay03,
     &vg_plugin_yaz0,
     &vg_plugin_yaz02,
     &vg_plugin_yaz03,
@@ -1156,7 +1184,9 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_zip8,
     &vg_plugin_zip9,
     &vg_plugin_zip10,
+    &vg_plugin_zip11,
     &vg_plugin_ziploc,
+    &vg_plugin_ziploc2,
     &vg_plugin_zipseq,
     &vg_plugin_zlibwrap,
     &vg_plugin_zlibwrap2,

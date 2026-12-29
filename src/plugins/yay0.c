@@ -31,6 +31,23 @@
  *
  * RECORD LAYOUT YAY0/2: (kind 1) the 16-byte head, or (kind 0) YAY0/1's record without its trailer; then a 24-byte
  * trailer: "VGYAY0R2", the container's size and the kind (64-bit little-endian).
+ *
+ * VERSION 3 (arc-smallclosed2, 12-29) keeps no table of any stream: a file is made again from its decoded bytes by one of
+ * two encoders, or REFUSED (no fallback, USER 12-28). Kind 1 is version 2's (the GameCube IPL fonts': its exact path,
+ * carried). Kind 2 is the GAMECUBE SDK's encoder, which Luigi's Mansion's 477 .szp files were all made by (found by
+ * differential testing on their output: every file made again, bit for bit, from its decoded bytes alone). Its
+ * choices are the ones decomp projects describe for Nintendo's N64 and GameCube Yay0 tool (crunch64, MIT, read for the
+ * rule only; nothing adapted): at each position the longest match of 3 to 273 bytes within the 4,096 before it, the
+ * EARLIEST of equally long ones (the window walked from its oldest byte, stopping at the first match of the longest
+ * length allowed), a match free to reach the data's last byte; when a match is found, the match one byte later is
+ * looked at too, and when it is at least 2 bytes longer a literal goes first and that match follows (taken as found,
+ * with no further look). The mask bits as whole 32-bit words (unused bits zero), then the link table, then the byte
+ * table. Either kind may be followed by zero bytes up to the container's size (Luigi's Mansion pads 377 of its files
+ * to a multiple of 32 bytes; the other 100 end where the byte table ends).
+ *
+ * RECORD LAYOUT YAY0/3 (40 bytes): the 16-byte head; then a 24-byte trailer: "VGYAY0R3", the container's size and the
+ * kind (1 or 2), 64-bit little-endian. record_kept: 0 for such a record, UINT64_MAX otherwise. Seeking: a file is made
+ * whole (a single stream with no restart point; at most YAY0_MAX bytes).
  */
 #include "vgplugin.h"
 
@@ -432,3 +449,177 @@ static uint64_t yay02_record_kept(const vg_reader *record)
     vg_reader v1 = { &p, record->size - 24, prefix_read };
     return yay0_kept1(&v1);
 }
+
+/* ---- version 3 (arc-smallclosed2): the GameCube SDK's encoder too, no fallback ------------------------------------ */
+
+static const unsigned char MAGIC3[8] = { 'V', 'G', 'Y', 'A', 'Y', '0', 'R', '3' };
+#define SDK_HASH(p) ((((uint32_t)(p)[0] << 16) ^ ((uint32_t)(p)[1] << 8) ^ (p)[2]) * 2654435761u >> 16)
+
+/* The SDK encoder's match finder: each 3-byte prefix's positions as a list, OLDEST FIRST (1-based, 0 ends it); entries
+ * that fell out of the window are dropped from a list's front as the searches move on (they only move forward). */
+typedef struct sdkwin { const unsigned char *d; size_t n, inserted; uint32_t *first, *last, *next; } sdkwin;
+
+/* the earliest of the longest matches at pos (3..273 bytes, within 4,096 back): its length (0 when none), its place *mp */
+static size_t sdk_find(sdkwin *w, size_t pos, size_t *mp)
+{
+    if (pos >= w->n) return 0;
+    const size_t lim = w->n - pos < NIN_MAX ? w->n - pos : NIN_MAX;
+    if (lim < 3) return 0;
+    for (; w->inserted < pos; ++w->inserted) {
+        const size_t p = w->inserted;
+        if (p + 3 > w->n) break;
+        const uint32_t h = SDK_HASH(w->d + p);
+        w->next[p] = 0;
+        if (w->last[h]) w->next[w->last[h] - 1] = (uint32_t)p + 1; else w->first[h] = (uint32_t)p + 1;
+        w->last[h] = (uint32_t)p + 1;
+    }
+    const size_t start = pos > NIN_WINDOW ? pos - NIN_WINDOW : 0;
+    const uint32_t h = SDK_HASH(w->d + pos);
+    size_t best = 0;
+    while (w->first[h] && w->first[h] - 1 < start) { w->first[h] = w->next[w->first[h] - 1]; if (!w->first[h]) w->last[h] = 0; }
+    for (uint32_t c = w->first[h]; c && c - 1 < pos; c = w->next[c - 1]) {
+        const unsigned char *a = w->d + c - 1, *b = w->d + pos;
+        if (best && a[best] != b[best]) continue;   /* (it cannot be longer than the best: a hash's other prefixes too) */
+        size_t L = 0;
+        while (L < lim && a[L] == b[L]) ++L;
+        if (L > best) { best = L; *mp = c - 1; if (best == lim) break; }
+    }
+    return best >= 3 ? best : 0;
+}
+
+/* The file the SDK encoder makes of d[0, n) (malloc'd, its size in *fn), or NULL (out of memory). */
+static unsigned char *sdk_make(const unsigned char *d, size_t n, size_t *fn)
+{
+    sdkwin w = { d, n, 0, calloc(65536, sizeof(uint32_t)), calloc(65536, sizeof(uint32_t)), malloc((n ? n : 1) * sizeof(uint32_t)) };
+    unsigned char *mask = calloc(n / 8 + 8, 1), *link = malloc(n * 2 / 3 + 8), *bytes = malloc(n + 8), *f = NULL;
+    if (!w.first || !w.last || !w.next || !mask || !link || !bytes) goto out;
+    size_t nops = 0, nl = 0, nb = 0, pos = 0;
+    while (pos < n) {
+        size_t mp = 0, len = sdk_find(&w, pos, &mp);
+        if (len) {
+            size_t mp1 = 0, len1 = sdk_find(&w, pos + 1, &mp1);
+            if (len1 >= len + 2) {   /* a literal first, then the later match as found */
+                mask[nops / 8] |= (unsigned char)(0x80u >> (nops % 8));
+                bytes[nb++] = d[pos++];
+                ++nops;
+                len = len1; mp = mp1;
+            }
+            const size_t dist = pos - mp - 1;
+            if (len >= 18) { link[nl++] = (unsigned char)(dist >> 8); link[nl++] = (unsigned char)dist; bytes[nb++] = (unsigned char)(len - 18); }
+            else { link[nl++] = (unsigned char)(((len - 2) << 4) | (dist >> 8)); link[nl++] = (unsigned char)dist; }
+            pos += len;
+        } else {
+            mask[nops / 8] |= (unsigned char)(0x80u >> (nops % 8));
+            bytes[nb++] = d[pos++];
+        }
+        ++nops;
+    }
+    const size_t nm = (nops + 31) / 32 * 4;   /* whole 32-bit words */
+    *fn = 16 + nm + nl + nb;
+    f = calloc(*fn, 1);
+    if (!f) goto out;
+    memcpy(f, "Yay0", 4);
+    const uint32_t v[3] = { (uint32_t)n, (uint32_t)(16 + nm), (uint32_t)(16 + nm + nl) };
+    for (int k = 0; k < 3; ++k) { f[4 + 4 * k] = (unsigned char)(v[k] >> 24); f[5 + 4 * k] = (unsigned char)(v[k] >> 16); f[6 + 4 * k] = (unsigned char)(v[k] >> 8); f[7 + 4 * k] = (unsigned char)v[k]; }
+    memcpy(f + 16, mask, (nops + 7) / 8);
+    memcpy(f + 16 + nm, link, nl);
+    memcpy(f + 16 + nm + nl, bytes, nb);
+out:
+    free(w.first); free(w.last); free(w.next); free(mask); free(link); free(bytes);
+    return f;
+}
+
+/* the file of kind k (1: version 2's encoder; 2: the SDK's) for d[0, n), padded with zeros to size bytes; NULL when the
+ * stream is longer than size (or out of memory) */
+static unsigned char *make_kind(int k, const unsigned char *d, size_t n, uint64_t size)
+{
+    size_t fn = 0;
+    unsigned char *f = k == 1 ? nin_make(d, n, &fn) : sdk_make(d, n, &fn);
+    if (!f) return NULL;
+    if (fn > size) { free(f); return NULL; }
+    unsigned char *g = realloc(f, size ? (size_t)size : 1);
+    if (!g) { free(f); return NULL; }
+    memset(g + fn, 0, (size_t)(size - fn));
+    return g;
+}
+
+static int yay03_decode(const vg_reader *c, vg_writer *content, vg_writer *record, char *err, size_t errlen)
+{
+    head h;
+    if (head_of(c, &h) != 0) { seterr(err, errlen, "yay0: not a Yay0 file"); return VG_ERR; }
+    unsigned char *f = malloc((size_t)c->size), *dec = malloc(h.dn ? h.dn : 1), *lens = malloc((size_t)c->size + 1);
+    int rc = VG_ERR, kind = 0;
+    if (!f || !dec || !lens) { seterr(err, errlen, "yay0: out of memory"); goto out; }
+    if (rdall(c, 0, f, c->size) != VG_OK) { seterr(err, errlen, "yay0: the file does not read"); goto out; }
+    uint64_t nl = 0;
+    if (!run(f, c->size, &h, dec, 0, lens, 0, &nl, err, errlen)) goto out;
+    for (int k = 2; k >= 1 && !kind; --k) {
+        unsigned char *m = make_kind(k, dec, h.dn, c->size);
+        if (m && !memcmp(m, f, (size_t)c->size)) kind = k;
+        free(m);
+    }
+    if (!kind) { seterr(err, errlen, "yay0: no encoder here makes this stream (neither the GameCube SDK's nor the IPL fonts' encoder, with zeros after)"); goto out; }
+    unsigned char t[24];
+    memcpy(t, MAGIC3, 8);
+    wr64(t + 8, c->size);
+    wr64(t + 16, (uint64_t)kind);
+    if (put(content, dec, h.dn) != VG_OK || put(record, f, 16) != VG_OK || put(record, t, 24) != VG_OK) { seterr(err, errlen, "yay0: a writer failed"); goto out; }
+    rc = VG_OK;
+out:
+    free(f); free(dec); free(lens);
+    return rc;
+}
+
+static yenc *make3(const vg_reader *content, const vg_reader *record, char *err, size_t errlen)
+{
+    unsigned char t[24], hb[16];
+    if (record->size != 16 + 24 || rdall(record, 16, t, 24) != VG_OK || memcmp(t, MAGIC3, 8) != 0 || rdall(record, 0, hb, 16) != VG_OK) {
+        seterr(err, errlen, "yay0: not a YAY0/3 record");
+        return NULL;
+    }
+    const uint64_t size = rd64(t + 8), kind = rd64(t + 16);
+    if ((kind != 1 && kind != 2) || memcmp(hb, "Yay0", 4) != 0 || size > YAY0_MAX || content->size > YAY0_MAX || content->size != be32(hb + 4)) {
+        seterr(err, errlen, "yay0: the record does not fit its content");
+        return NULL;
+    }
+    unsigned char *dec = malloc(content->size ? (size_t)content->size : 1);
+    if (!dec || rdall(content, 0, dec, content->size) != VG_OK) { free(dec); seterr(err, errlen, "yay0: the content does not read"); return NULL; }
+    unsigned char *f = make_kind((int)kind, dec, (size_t)content->size, size);
+    free(dec);
+    if (!f || size < 16 || memcmp(f, hb, 16) != 0) { free(f); seterr(err, errlen, "yay0: the file is not made again"); return NULL; }
+    yenc *e = calloc(1, sizeof *e);
+    if (!e) { free(f); seterr(err, errlen, "yay0: out of memory"); return NULL; }
+    e->f = f;
+    e->n = size;
+    return e;
+}
+
+static uint64_t yay03_encoded_size(const vg_reader *content, const vg_reader *record, char *err, size_t errlen)
+{
+    yenc *e = make3(content, record, err, errlen);
+    if (!e) return UINT64_MAX;
+    const uint64_t n = e->n;
+    free(e->f);
+    free(e);
+    return n;
+}
+
+static void *yay03_encoder_open(const vg_reader *content, const vg_reader *record, char *err, size_t errlen) { return make3(content, record, err, errlen); }
+
+static uint64_t yay03_record_kept(const vg_reader *record)
+{
+    unsigned char t[24], hb[16];
+    if (record->size != 16 + 24 || rdall(record, 16, t, 24) != VG_OK || memcmp(t, MAGIC3, 8) != 0 || rdall(record, 0, hb, 16) != VG_OK ||
+        memcmp(hb, "Yay0", 4) != 0) return UINT64_MAX;
+    const uint64_t size = rd64(t + 8), kind = rd64(t + 16);
+    return (kind == 1 || kind == 2) && size >= 16 && size <= YAY0_MAX ? 0 : UINT64_MAX;
+}
+
+const vg_plugin vg_plugin_yay03 = {
+    VG_PLUGIN_ABI, "YAY0", 3,
+    "Nintendo Yay0: the decoded file, made again by the GameCube SDK's encoder (Luigi's Mansion) or the IPL fonts' "
+    "encoder, zeros after; any other stream refused (no tables kept)",
+    yay0_recognise, yay0_list, yay03_decode, yay03_encoded_size, yay03_encoder_open, yay0_encode, yay0_encoder_close,
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = yay03_record_kept
+};
