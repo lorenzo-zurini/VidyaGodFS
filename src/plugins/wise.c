@@ -256,7 +256,8 @@ const vg_plugin vg_plugin_wise3 = {
  * bitmap, ending in three zero bytes) needs bytes past its end that are not zeros, and is made when the window is the one
  * a whole first pass over the files left (mode 2: the installer's files compressed twice over, the second pass written;
  * every file is then made). Both are parameters of a unit (kind 7, body version 2, its carried field), never bytes.
- * Wise 7's configuration (32, 128, 258, 4096) is tried too. Record: version 3's engine with the magic "VGWISE4\0"
+ * Wise 7's configuration (32, 128, 258, 4096) with the carried window makes Rise of Nations' GSAinst.EXE (GameSpy
+ * Arcade, 4,609,396 bytes: every file, where version 3 refused it and version 2 kept 35,292 bytes). Record: version 3's engine with the magic "VGWISE4\0"
  * (layout WISE/4): only version 4 closes it. */
 static int wise4_decode(const vg_reader *c, vg_writer *content, vg_writer *record, char *err, size_t errlen)
 {
