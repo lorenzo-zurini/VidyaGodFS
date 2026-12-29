@@ -1,9 +1,11 @@
 /* test_dmz.c - miniz's tdefl made again exactly (dmz.h) and its deflate unit (deflate.h's kind 9), against KNOWN ANSWERS
  * from miniz itself.
  *
- * The known answers: nine generated inputs (kat_input below: nothing; one byte; "abc"; 300 bytes of words; 70,000 bytes of
+ * The known answers: ten generated inputs (kat_input below: nothing; one byte; "abc"; 300 bytes of words; 70,000 bytes of
  * words, past the encoder's 64 KiB pieces and the 32 KiB window; 200,000 bytes of words, random runs and copies from up to
- * 32 KiB back, several blocks; 40,000 random bytes, raw blocks; 100,000 zeros, matches of 258; 5,000 bytes of "xyz")
+ * 32 KiB back, several blocks; 40,000 random bytes, raw blocks; 100,000 zeros, matches of 258; 5,000 bytes of "xyz";
+ * 60,000 bytes where lazy matching meets a saved match, then one of 125 bytes, then a longer one: its rule that a match
+ * of 128 or more is taken at once decides those)
  * compressed by miniz 3.1.2 (tdefl_compress_mem_to_heap with tdefl_create_comp_flags_from_zip_params(level, -15,
  * strategy)) at every level 0 to 10 and strategy 0 to 4, built as it ships (its x86 default runs tdefl_compress_normal at
  * level 1), and, for the DMZ_FAST rows, built with MINIZ_USE_UNALIGNED_LOADS_AND_STORES 1 (level 1 by
@@ -27,10 +29,30 @@
 
 static size_t kat_input(int which, unsigned char *p)
 {
-    static const size_t N[9] = { 0, 1, 3, 300, 70000, 200000, 40000, 100000, 5000 };
+    static const size_t N[10] = { 0, 1, 3, 300, 70000, 200000, 40000, 100000, 5000, 60000 };
     static const char *const W[] = { "the ", "miniz ", "tdefl ", "probes ", "block ", "\n", "zip ", "o2r ", "torch ", "level " };
     size_t n = N[which];
     uint64_t x = 0x9E3779B97F4A7C15ull ^ (uint64_t)which;
+    if (which == 9) {
+        /* lazy matching's long-match rule: at p a 5-byte match is saved, at p + 1 a 125-byte one (shorter than 128, so it
+         * is saved too, not taken at once), and at p + 2 a 134-byte one, which wins; then random bytes. Repeated with
+         * other random strings until n */
+        size_t i = 0;
+        while (i + 1200 <= n) {
+            unsigned char S[200], T[20];
+            for (int k = 0; k < 200; k++) { x ^= x << 13; x ^= x >> 7; x ^= x << 17; S[k] = (unsigned char)(x >> 24); }
+            for (int k = 0; k < 20; k++) { x ^= x << 13; x ^= x >> 7; x ^= x << 17; T[k] = (unsigned char)(x >> 24); }
+            memcpy(p + i, S, 200); i += 200;                                        /* S whole */
+            p[i++] = 'a'; memcpy(p + i, S, 4); i += 4;                              /* "a" S[0..4) */
+            for (int k = 0; k < 30; k++) { x ^= x << 13; x ^= x >> 7; x ^= x << 17; p[i++] = (unsigned char)(x >> 24); }
+            memcpy(p + i, S + 1, 124); i += 124; memcpy(p + i, T, 10); i += 10;     /* S[1..125) T[0..10) */
+            for (int k = 0; k < 30; k++) { x ^= x << 13; x ^= x >> 7; x ^= x << 17; p[i++] = (unsigned char)(x >> 24); }
+            p[i++] = 'a'; memcpy(p + i, S, 125); i += 125; memcpy(p + i, T, 20); i += 20;   /* the target */
+            for (int k = 0; k < 300; k++) { x ^= x << 13; x ^= x >> 7; x ^= x << 17; p[i++] = (unsigned char)(x >> 24); }
+        }
+        while (i < n) { x ^= x << 13; x ^= x >> 7; x ^= x << 17; p[i++] = (unsigned char)(x >> 24); }
+        return n;
+    }
     for (size_t i = 0; i < n;) {
         x ^= x << 13; x ^= x >> 7; x ^= x << 17;
         if (which == 1) { p[i++] = 'q'; continue; }
@@ -570,6 +592,64 @@ static const kat KAT[] = {
     { 8, 1, 0, 1, 46, 0x745fbf80u },
     { 8, 1, 2, 1, 1262, 0x5781ea23u },
     { 8, 1, 4, 1, 55, 0xcd4f39b0u },
+    { 9, 0, 0, 0, 60010, 0x952c2959u },
+    { 9, 0, 1, 0, 60010, 0x952c2959u },
+    { 9, 0, 2, 0, 60010, 0x952c2959u },
+    { 9, 0, 3, 0, 60010, 0x952c2959u },
+    { 9, 0, 4, 0, 60010, 0x952c2959u },
+    { 9, 1, 0, 0, 42443, 0x2f4ec844u },
+    { 9, 1, 1, 0, 42441, 0xbd04a67eu },
+    { 9, 1, 2, 0, 60010, 0x952c2959u },
+    { 9, 1, 3, 0, 60010, 0x952c2959u },
+    { 9, 1, 4, 0, 44664, 0xb6112f22u },
+    { 9, 2, 0, 0, 42292, 0xc734fddfu },
+    { 9, 2, 1, 0, 42456, 0x5b41df61u },
+    { 9, 2, 2, 0, 60010, 0x952c2959u },
+    { 9, 2, 3, 0, 60010, 0x952c2959u },
+    { 9, 2, 4, 0, 44524, 0x3cd5d5d2u },
+    { 9, 3, 0, 0, 42292, 0xc734fddfu },
+    { 9, 3, 1, 0, 42458, 0xd29c662bu },
+    { 9, 3, 2, 0, 60010, 0x952c2959u },
+    { 9, 3, 3, 0, 60010, 0x952c2959u },
+    { 9, 3, 4, 0, 44524, 0x3cd5d5d2u },
+    { 9, 4, 0, 0, 42274, 0x8a6e16f2u },
+    { 9, 4, 1, 0, 42383, 0x5cbf7f01u },
+    { 9, 4, 2, 0, 60010, 0x952c2959u },
+    { 9, 4, 3, 0, 60010, 0x952c2959u },
+    { 9, 4, 4, 0, 44509, 0x756ff8afu },
+    { 9, 5, 0, 0, 42274, 0x8a6e16f2u },
+    { 9, 5, 1, 0, 42383, 0x5cbf7f01u },
+    { 9, 5, 2, 0, 60010, 0x952c2959u },
+    { 9, 5, 3, 0, 60010, 0x952c2959u },
+    { 9, 5, 4, 0, 44509, 0x756ff8afu },
+    { 9, 6, 0, 0, 42274, 0x8a6e16f2u },
+    { 9, 6, 1, 0, 42383, 0x5cbf7f01u },
+    { 9, 6, 2, 0, 60010, 0x952c2959u },
+    { 9, 6, 3, 0, 60010, 0x952c2959u },
+    { 9, 6, 4, 0, 44509, 0x756ff8afu },
+    { 9, 7, 0, 0, 42274, 0x8a6e16f2u },
+    { 9, 7, 1, 0, 42383, 0x5cbf7f01u },
+    { 9, 7, 2, 0, 60010, 0x952c2959u },
+    { 9, 7, 3, 0, 60010, 0x952c2959u },
+    { 9, 7, 4, 0, 44509, 0x756ff8afu },
+    { 9, 8, 0, 0, 42274, 0x8a6e16f2u },
+    { 9, 8, 1, 0, 42383, 0x5cbf7f01u },
+    { 9, 8, 2, 0, 60010, 0x952c2959u },
+    { 9, 8, 3, 0, 60010, 0x952c2959u },
+    { 9, 8, 4, 0, 44509, 0x756ff8afu },
+    { 9, 9, 0, 0, 42274, 0x8a6e16f2u },
+    { 9, 9, 1, 0, 42383, 0x5cbf7f01u },
+    { 9, 9, 2, 0, 60010, 0x952c2959u },
+    { 9, 9, 3, 0, 60010, 0x952c2959u },
+    { 9, 9, 4, 0, 44509, 0x756ff8afu },
+    { 9, 10, 0, 0, 42274, 0x8a6e16f2u },
+    { 9, 10, 1, 0, 42383, 0x5cbf7f01u },
+    { 9, 10, 2, 0, 60010, 0x952c2959u },
+    { 9, 10, 3, 0, 60010, 0x952c2959u },
+    { 9, 10, 4, 0, 44509, 0x756ff8afu },
+    { 9, 1, 0, 1, 42483, 0xf7317b8eu },
+    { 9, 1, 2, 1, 60010, 0x952c2959u },
+    { 9, 1, 4, 1, 44708, 0xb7ee5d88u },
 };
 
 typedef struct mpull { const unsigned char *p; uint64_t n, at; } mpull;
@@ -595,8 +675,8 @@ static unsigned char *encode(uint32_t flags, const unsigned char *d, size_t n, s
     return o.p ? o.p : calloc(1, 1);
 }
 
-static unsigned char *inputs[9];
-static size_t ninput[9];
+static unsigned char *inputs[10];
+static size_t ninput[10];
 
 static void case_known_answers(void)
 {
@@ -824,10 +904,10 @@ static void case_unit(void)
 
 int main(void)
 {
-    for (int i = 0; i < 9; i++) { inputs[i] = malloc(200000); ninput[i] = kat_input(i, inputs[i]); }
+    for (int i = 0; i < 10; i++) { inputs[i] = malloc(200000); ninput[i] = kat_input(i, inputs[i]); }
     case_known_answers();
     case_snapshots();
     case_unit();
-    for (int i = 0; i < 9; i++) free(inputs[i]);
+    for (int i = 0; i < 10; i++) free(inputs[i]);
     return PTEST_DONE();
 }
