@@ -15839,6 +15839,16 @@ TEST(arc_codecs2_b_through_the_host) {
         const plugins::Member *Pm = NxFind(X.Ms, "|Phrases");
         CHECK(X.Ok && Pm && Pm->size == 14 + 3000 && Pm->extents.size() == 1);
         if (X.Ok && Pm && Pm->extents.size() == 1) CHECK(std::memcmp(X.C.data() + Pm->extents[0].at + 14, T.data(), 3000) == 0);
+        // arc-winhelp (12-29): WINHELP 3 over the same file: version 2's predictor with no fix, nothing kept
+        NxCoded X3 = NxRound("WINHELP", 3, H);
+        const plugins::Member *Pm3 = NxFind(X3.Ms, "|Phrases");
+        CHECK(X3.Ok && Pm3 && Pm3->size == 14 + 3000 && X3.C == X.C);
+        const vg_plugin *W3 = vg_plugin_find("WINHELP", 3);
+        CHECK(W3 && W3->record_kept);
+        if (X3.Ok && W3 && W3->record_kept) {
+            vg_reader Rr = PcReader(X3.R);
+            CHECK(W3->record_kept(&Rr) == 0);
+        }
     }
 }
 

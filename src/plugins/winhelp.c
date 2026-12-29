@@ -37,6 +37,20 @@
  * K_HELP stream's fixes against MSLZ_HELP2's predictor (the Help compiler's own tree: a 4,096-byte window and equal
  * 18-byte strings kept side by side), about half the fixes. Version 1 is unchanged and reads only its own records.
  *
+ * VERSION 3 (arc-winhelp, 12-29; RECORD LAYOUT WINHELP/3, trailer magic "VGWHLP03"): no fixes, no kept streams (the
+ * no-fallback ruling of 12-28). The layout is WINHELP/1's but for its coded kind K_HELP3 (3): an LZ77 stream that one of
+ * the predictors of the versions before it makes with NO fix, then zeros to the stream's end. Its arg: WINHELP/1's
+ * held-out places (bits 0-21), bit 24 set: MSLZ_HELP (version 1's predictor), clear: MSLZ_HELP2 (version 2's). Its record
+ * bytes: one unsigned LEB128 varint Z, the number of decoded bytes at the end that are the zero padding (the Help
+ * compiler filled each |TOPIC block to its end with zero bytes, which decode as literal zeros): the predictor codes the
+ * first c_n - Z decoded bytes, the rest of the stream's n bytes are zeros. A stream neither predictor makes exactly, or a
+ * stream kept by version 1 or 2, is a refusal of the whole file: version 3 carries every exact path of versions 1 and 2
+ * (their streams with no fix, the files with nothing compressed, |TOPIC kept whole when a block does not decode: damaged
+ * as shipped) and adds the padding as layout. Every real Help compiler (HCW 4.0x) stream met still differs from both
+ * predictors (about 2% of its items); what HCW's tree does was found by black-box differential testing and is written
+ * in the arc-winhelp report (~/Storage/tmp/gen10/archives_1221/winhelp.md); it is not complete, so real compressed files
+ * are refused. record_kept: 0 (layout only).
+ *
  * Bounds: at most VG_MAX_MEMBERS files, a directory of at most 64 MiB, an LZ77 stream's decoded bytes at most 16 times
  * its block size (|TOPIC) or SR_MAX_SEG (|Phrases). Recognised: the magic, a stated size of at most the file's, a directory
  * whose B+ tree magic reads.
@@ -48,7 +62,8 @@
 #include <stdlib.h>
 #include <string.h>
 
-enum { K_HELP = SR_CODED };
+enum { K_HELP = SR_CODED, K_HELP3 = SR_CODED + 1 };
+#define ARG_V1 (1u << 24)   /* WINHELP/3: the segment's predictor is MSLZ_HELP (version 1's) */
 enum { P_RAW = 0, P_STORED = 1, P_HELP = 2 };
 
 typedef struct wpiece { uint64_t at, n, dn; uint32_t kind, arg; } wpiece;   /* dn: content bytes (STORED n, HELP decoded); arg: K_HELP's */
@@ -423,8 +438,69 @@ static int gen2(void *state, sr_src *src, uint64_t i, const sr_seg *s, const uns
                 unsigned char *out, char *err, size_t errlen)
 { return gen_f(MSLZ_HELP2, state, src, i, s, content, rec, out, err, errlen); }
 
+/* WINHELP/3: the record bytes' padding count */
+static int pad_read(const unsigned char *rec, uint64_t r_n, uint64_t c_n, uint64_t *z)
+{
+    uint64_t v = 0;
+    size_t i = 0;
+    for (int sh = 0; sh < 64; sh += 7) {
+        if (i >= r_n) return -1;
+        unsigned char x = rec[i++];
+        v |= (uint64_t)(x & 0x7F) << sh;
+        if (!(x & 0x80)) break;
+        if (sh == 63) return -1;
+    }
+    if (i != r_n || v > c_n) return -1;
+    *z = v;
+    return 0;
+}
+
+static size_t pad_put(unsigned char *o, uint64_t v)
+{
+    size_t n = 0;
+    do { unsigned char x = v & 0x7F; v >>= 7; o[n++] = x | (v ? 0x80 : 0); } while (v);
+    return n;
+}
+
+static int g_check3(const sr_seg *s, char *err, size_t errlen)
+{
+    if (s->kind != K_HELP3 || (s->arg & 0x3FFFFFu) >> 7 > 0x4000 || (s->arg & ~(0x3FFFFFu | ARG_V1)) || s->r_n < 1 || s->r_n > 10) {
+        sr_seterr(err, errlen, "winhelp: a segment's kind or arg is not WINHELP/3's");
+        return VG_ERR;
+    }
+    return VG_OK;
+}
+
+/* the stream of segment s again: its predictor's stream of the first c_n - Z decoded bytes, zeros to n */
+static size_t gen3_make(mslz *w, uint32_t arg, const unsigned char *content, uint64_t c_n, uint64_t z, unsigned char *out, uint64_t n)
+{
+    size_t k = (size_t)(c_n - z);
+    uint32_t hold = arg & 0x3FFFFFu;
+    unsigned char *lit = NULL;
+    if (hold) {
+        if (!(lit = malloc(c_n ? (size_t)c_n : 1))) return SIZE_MAX;
+        help_mask(content, (size_t)c_n, hold, lit);
+    }
+    size_t m = mslz_encode_lit(w, arg & ARG_V1 ? MSLZ_HELP : MSLZ_HELP2, content, lit, k, NULL, 0, out, (size_t)n);
+    free(lit);
+    if (m == SIZE_MAX || m > n) return SIZE_MAX;
+    memset(out + m, 0, (size_t)(n - m));
+    return m;
+}
+
+static int gen3(void *state, sr_src *src, uint64_t i, const sr_seg *s, const unsigned char *content, const unsigned char *rec,
+                unsigned char *out, char *err, size_t errlen)
+{
+    (void)src; (void)i;
+    uint64_t z;
+    if (pad_read(rec, s->r_n, s->c_n, &z) != 0) { sr_seterr(err, errlen, "winhelp: a stream's padding count does not read"); return VG_ERR; }
+    if (gen3_make(state, s->arg, content, s->c_n, z, out, s->n) == SIZE_MAX) { sr_seterr(err, errlen, "winhelp: an LZ77 stream is not made again"); return VG_ERR; }
+    return VG_OK;
+}
+
 static const sr_plugin SP = { "winhelp", { 'V', 'G', 'W', 'H', 'L', 'P', '0', '1' }, 1, gen, g_new, g_free, g_check };
 static const sr_plugin SP2 = { "winhelp", { 'V', 'G', 'W', 'H', 'L', 'P', '0', '2' }, 1, gen2, g_new, g_free, g_check };
+static const sr_plugin SP3 = { "winhelp", { 'V', 'G', 'W', 'H', 'L', 'P', '0', '3' }, 2, gen3, g_new, g_free, g_check3 };
 
 static int winhelp_recognise(const vg_reader *c)
 {
@@ -506,6 +582,103 @@ done:
     return rc;
 }
 
+/* ---- WINHELP 3: exact or refused ---------------------------------------------------------------------------------- */
+
+/* The predictor and padding that make the stream src[0, n) from dec[0, dn) with no fix: 0 (*arg, *z set), 1 none does,
+ * -1 out of memory. Tries version 2's predictor, then version 1's. The padding: the Help compiler's stream ends after an
+ * item and zeros follow to the block's end, so the coded part ends at an item whose end leaves only zero bytes; those
+ * item ends are the candidates, the earliest first, at most PAD_TRIES of them (the predictors code a run of real zeros
+ * as matches, so the real end is among the first; a stream whose end is past them is refused, never misread). */
+#define PAD_TRIES 64
+static int v3_find(mslz *w, const unsigned char *src, size_t n, const unsigned char *dec, size_t dn, uint32_t hold, uint32_t *arg, uint64_t *z)
+{
+    size_t nz = n;   /* the stream's bytes up to its last nonzero one */
+    while (nz && src[nz - 1] == 0) --nz;
+    /* the decoded places at which an item ends at or past nz (and the end itself) */
+    size_t cand[PAD_TRIES + 1], nc = 0, p = 0, k = 0;
+    unsigned flags = 0;
+    int bit = 8;
+    if (nz == 0) cand[nc++] = 0;
+    while (k < dn && p < n && nc < PAD_TRIES) {
+        if (bit == 8) { flags = src[p++]; bit = 0; if (p >= n) break; }
+        if ((flags >> bit++) & 1) { if (n - p < 2) break; unsigned code = src[p] | (unsigned)src[p + 1] << 8; p += 2; k += (code >> 12) + 3; }
+        else { p++; k++; }
+        if (k > dn) k = dn;
+        if (p >= nz && (nc == 0 || cand[nc - 1] != k)) cand[nc++] = k;
+    }
+    if (nc == 0 || cand[nc - 1] != dn) cand[nc++] = dn;
+    unsigned char *out = malloc(n ? n : 1);
+    if (!out) return -1;
+    int rc = 1;
+    for (int v = 0; v < 2 && rc == 1; ++v) {
+        uint32_t a = hold | (v ? ARG_V1 : 0);
+        for (size_t c = 0; c < nc && rc == 1; ++c) {
+            size_t m = gen3_make(w, a, dec, dn, dn - cand[c], out, n);
+            if (m != SIZE_MAX && memcmp(out, src, n) == 0) { *arg = a; *z = dn - cand[c]; rc = 0; }
+        }
+    }
+    free(out);
+    return rc;
+}
+
+static int winhelp3_decode(const vg_reader *c, vg_writer *content, vg_writer *record, char *err, size_t errlen)
+{
+    wparse P;
+    if (parse(c, &P, err, errlen) != VG_OK) return VG_ERR;
+    int rc = VG_ERR;
+    uint64_t made = 0, padded = 0, v1 = 0, idx = 0;
+    unsigned char *src = NULL, *dec = NULL;
+    sr_build *b = sr_build_new(&SP3, content, record, NULL, 0, err, errlen);
+    if (!b) goto done;
+    for (size_t i = 0; i < P.np; ++i) {
+        const wpiece *p = &P.p[i];
+        if (p->kind == P_RAW) { if (sr_raw(b, c, p->at, p->n, err, errlen) != VG_OK) goto done; continue; }
+        if (p->kind == P_STORED) { if (sr_stored(b, c, p->at, p->n, err, errlen) != VG_OK) goto done; continue; }
+        free(src); free(dec);
+        src = malloc((size_t)p->n);
+        dec = malloc(p->dn ? (size_t)p->dn : 1);
+        if (!src || !dec) { sr_seterr(err, errlen, "winhelp: out of memory"); goto done; }
+        if (sr_rd(c, p->at, src, (size_t)p->n) != VG_OK || mslz_decode(MSLZ_HELP, src, (size_t)p->n, dec, (size_t)p->dn) != p->n) {
+            sr_seterr(err, errlen, "winhelp: an LZ77 stream no longer decodes");
+            goto done;
+        }
+        uint32_t arg = 0;
+        uint64_t z = 0;
+        int f = v3_find(sr_build_state(b), src, (size_t)p->n, dec, (size_t)p->dn, p->arg, &arg, &z);
+        if (f < 0) { sr_seterr(err, errlen, "winhelp: out of memory"); goto done; }
+        if (f) {
+            sr_seterr(err, errlen, "winhelp: LZ77 stream %llu (at %llu, %llu bytes) is not one the Help compiler's model makes exactly (WINHELP 3 keeps no fixes): refused",
+                      (unsigned long long)idx, (unsigned long long)p->at, (unsigned long long)p->n);
+            goto done;
+        }
+        unsigned char rb[10];
+        size_t rn = pad_put(rb, z);
+        int r = sr_check(b, sr_build_count(b), K_HELP3, arg, src, p->n, dec, p->dn, rb, rn, err, errlen);
+        if (r < 0) goto done;
+        if (r == 0) { sr_seterr(err, errlen, "winhelp: LZ77 stream %llu is not made again from its record: refused", (unsigned long long)idx); goto done; }
+        if (sr_put(b, K_HELP3, arg, p->n, dec, p->dn, rb, rn, err, errlen) != VG_OK) goto done;
+        ++made; idx++;
+        if (z) ++padded;
+        if (arg & ARG_V1) ++v1;
+    }
+    rc = sr_finish(b, c->size, err, errlen);
+    if (rc == VG_OK)
+        sr_seterr(err, errlen, "winhelp: %zu files; LZ77 streams: %llu made again exactly (%llu by version 1's predictor, %llu with padding), 0 fixes, 0 kept",
+                  P.nf, (unsigned long long)made, (unsigned long long)v1, (unsigned long long)padded);
+done:
+    free(src); free(dec);
+    sr_build_free(b);
+    wp_free(&P);
+    return rc;
+}
+static uint64_t winhelp3_encoded_size(const vg_reader *content, const vg_reader *record, char *err, size_t errlen) { return sr_encoded_size(&SP3, content, record, err, errlen); }
+static void *winhelp3_encoder_open(const vg_reader *content, const vg_reader *record, char *err, size_t errlen)
+{
+    sr_enc *e = sr_enc_open(&SP3, content, record, err, errlen);
+    if (e && sr_enc_kept(e)) { sr_enc_close(e); sr_seterr(err, errlen, "winhelp: a WINHELP/3 record keeps no stream"); return NULL; }
+    return e;
+}
+
 static int winhelp_decode(const vg_reader *c, vg_writer *content, vg_writer *record, char *err, size_t errlen) { return winhelp_decode_v(&SP, c, content, record, err, errlen); }
 static int winhelp2_decode(const vg_reader *c, vg_writer *content, vg_writer *record, char *err, size_t errlen) { return winhelp_decode_v(&SP2, c, content, record, err, errlen); }
 static uint64_t winhelp2_encoded_size(const vg_reader *content, const vg_reader *record, char *err, size_t errlen) { return sr_encoded_size(&SP2, content, record, err, errlen); }
@@ -537,7 +710,28 @@ const vg_plugin vg_plugin_winhelp2 = {
     .record_kept = winhelp2_record_kept
 };
 
+/* ---- arc-winhelp (12-29): WINHELP 3, exact or refused ---- */
+static uint64_t winhelp3_record_kept(const vg_reader *record);
+const vg_plugin vg_plugin_winhelp3 = {
+    VG_PLUGIN_ABI, "WINHELP", 3,
+    "Windows Help file (.HLP): as WINHELP 2, each LZ77 stream made again by version 1's or 2's predictor with no fix (the |TOPIC padding as layout), else refused; record WINHELP/3",
+    winhelp_recognise, winhelp_list, winhelp3_decode, winhelp3_encoded_size, winhelp3_encoder_open, winhelp_encode, winhelp_encoder_close,
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = winhelp3_record_kept
+};
+
 /* ---- record_kept (vgplugin.h): a K_HELP segment keeps the stream's fixes against the predictor (corrections); SR_KEEP
  * keeps its bytes ---- */
 static uint64_t winhelp_record_kept(const vg_reader *record) { return sr_record_kept(&SP, record, 0, NULL); }
 static uint64_t winhelp2_record_kept(const vg_reader *record) { return sr_record_kept(&SP2, record, 0, NULL); }
+
+/* WINHELP/3: its coded segments hold the padding count only (layout); a record whose counts do not read is not one */
+static uint64_t kept3(const sr_seg *s, const vg_reader *record, const unsigned char *head, size_t head_n)
+{
+    (void)head; (void)head_n;
+    unsigned char b[10];
+    uint64_t z;
+    if (s->r_n < 1 || s->r_n > sizeof b || sr_rd(record, s->r_at, b, (size_t)s->r_n) != VG_OK || pad_read(b, s->r_n, s->c_n, &z) != 0) return UINT64_MAX;
+    return 0;
+}
+static uint64_t winhelp3_record_kept(const vg_reader *record) { return sr_record_kept(&SP3, record, 0, kept3); }

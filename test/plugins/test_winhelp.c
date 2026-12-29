@@ -154,6 +154,35 @@ static ptest_buf phrases(const unsigned char *t, size_t n, ptest_buf *dec)
 
 static ptest_buf blob(int kind, size_t n) { ptest_buf b = { 0 }; unsigned char *p = malloc(n ? n : 1); pc_data(kind, p, n); wbytes(&b, p, n); free(p); return b; }
 
+
+/* ---- WINHELP 3 (arc-winhelp, 12-29): every exact path of versions 1 and 2, no fixes, nothing kept ---- */
+static const vg_plugin *P3;
+
+/* the file a[0, n) through WINHELP 3: the same content as version 1's, made again with no fix and nothing kept, the
+ * versions refusing each other's records, record_kept 0 (and UINT64_MAX for a record that does not read) */
+static void v3_same(const char *label, const unsigned char *a, size_t n)
+{
+    char l3[80];
+    snprintf(l3, sizeof l3, "%s/v3", label);
+    later_version(l3, P3, a, n, "0 fixes, 0 kept", 0.0);
+    const vg_plugin *P1 = P;
+    P = P3;
+    ptest_buf c, r;
+    char err[256] = "";
+    CHECK(do_decode(a, n, &c, &r, err) == VG_OK);
+    ptest_mem rm;
+    vg_reader rr = ptest_reader(&rm, r.p, r.n);
+    CHECK(P3->record_kept && P3->record_kept(&rr) == 0);
+    if (r.n > 40) {
+        r.p[r.n - 40] ^= 0x55;   /* (in the trailer or the table) */
+        vg_reader rb = ptest_reader(&rm, r.p, r.n);
+        uint64_t k = P3->record_kept(&rb);
+        CHECK(k == 0 || k == UINT64_MAX);
+    }
+    P = P1;
+    free(c.p); free(r.p);
+}
+
 static void member_is(const listing *l, const ptest_buf *c, const char *name, const ptest_buf *want)
 {
     check_member(l, c, name, want->p, want->n);
@@ -207,6 +236,19 @@ static void case_v4(unsigned bs, int two_level, int break_block)
      * directory and the headers, and a few bytes a block (its segments, its padding's run) */
     if (break_block < 0) CHECK(rec.n < 1790 + 38 + (two_level ? 3 : 1) * 1024 + 400 + 30 * (f[2].data.n / bs + 1));
     free_listing(&l);
+    if (bs == 4096) v3_same(label, a.p, a.n);   /* (version 1's predictor, the padding as layout; the broken block's |TOPIC kept whole) */
+    else {
+        /* (a block here takes held-out places the record walk guesses otherwise: version 1 makes it with fixes, so it is
+         * no exact path of an earlier version, and version 3 refuses the file rather than keep them) */
+        const vg_plugin *P1 = P;
+        ptest_buf c3, r3;
+        char e3[256] = "";
+        P = P3;
+        int d3 = do_decode(a.p, a.n, &c3, &r3, e3);
+        CHECK(d3 == VG_OK || strstr(e3, "refused"));
+        if (d3 == VG_OK) { free(c3.p); free(r3.p); }
+        P = P1;
+    }
     free(c.p); free(rec.p);
     if (!two_level && bs == 4096 && break_block < 0) {
         fuzz_archive(label, a.p, a.n, 60);
@@ -251,6 +293,7 @@ static void case_v3(void)
     member_is(&l, &c, "|Phrases", &f[2].data);
     free_listing(&l);
     free(c.p); free(rec.p);
+    v3_same("winhelp-v3", a.p, a.n);   /* (nothing compressed) */
     /* bytes past the size the header states (Claw's CLAW.HLP: 72): kept; a size past the file's end: refused */
     {
         ptest_buf x = { 0 };
@@ -258,6 +301,7 @@ static void case_v3(void)
         for (int i = 0; i < 72; ++i) w8(&x, (unsigned)(i * 13));
         CHECK(round_trip("winhelp-longer", x.p, x.n, &c, &rec, 20, stats));
         free(c.p); free(rec.p);
+        v3_same("winhelp-longer", x.p, x.n);
         p32(x.p + 12, (uint32_t)x.n + 1);
         CHECK(do_list(x.p, x.n, &l, err) == VG_ERR);
         free_listing(&l);
@@ -319,6 +363,7 @@ static void case_one_block(void)
     check_member(&l, &c, "|PhrImage", T + 300, 1500);
     free_listing(&l);
     free(c.p); free(rec.p);
+    v3_same("winhelp-one-block", a.p, a.n);
     for (int i = 0; i < 5; ++i) free(f[i].data.p);
     free(a.p); free(tdec.p); free(pdec.p);
 }
@@ -354,20 +399,73 @@ static void case_v2_tree(void)
     P = vg_plugin_find("WINHELP", 2);
     CHECK(round_trip("winhelp2-tree", a.p, a.n, &c, &rec, 20, stats) && strstr(stats, "1 made again, 0 with fixes, 0 kept"));
     if (!strstr(stats, "1 made again, 0 with fixes, 0 kept")) fprintf(stderr, "  winhelp2-tree: %s\n", stats);
+    P = vg_plugin_find("WINHELP", 2);
+    v3_same("winhelp2-tree", a.p, a.n);   /* (version 2's predictor: an inherited path) */
     P = P1;
     free(c.p); free(rec.p);
     for (int i = 0; i < 2; ++i) free(f[i].data.p);
     free(a.p);
 }
 
+/* WINHELP 3 refuses a stream another encoder made (here every item a literal, then one match the predictors would not
+ * choose), which version 2 makes again only with fixes; and a |TOPIC block whose padding is not zeros */
+static void case_v3_refusals(void)
+{
+    static unsigned char T[3000];
+    pc_data(1, T, sizeof T);
+    hfile f[2];
+    memset(f, 0, sizeof f);
+    f[0].name = "|SYSTEM"; f[0].data = sys_file(33, 4);
+    ptest_buf o = { 0 };
+    unsigned np = 10;
+    w16(&o, np); w16(&o, 0x0100); w32(&o, (uint32_t)sizeof T);
+    for (unsigned i = 0; i <= np; ++i) w16(&o, (unsigned)(2 * (np + 1) + i * (sizeof T / np)));
+    for (size_t i = 0; i < sizeof T; i += 8) {   /* groups of eight literals */
+        w8(&o, 0);
+        for (size_t k = i; k < i + 8 && k < sizeof T; ++k) w8(&o, T[k]);
+    }
+    f[1].name = "|Phrases"; f[1].data = o;
+    ptest_buf a = build(f, 2, 2, 1024, 0, NULL), c, rec;
+    char err[256] = "", stats[256] = "";
+    const vg_plugin *P1 = P;
+    P = vg_plugin_find("WINHELP", 2);
+    CHECK(round_trip("winhelp2-literals", a.p, a.n, &c, &rec, 10, stats) && strstr(stats, "0 made again, 1 with fixes"));
+    free(c.p); free(rec.p);
+    P = P3;
+    CHECK(do_decode(a.p, a.n, &c, &rec, err) == VG_ERR && strstr(err, "refused"));
+    if (!strstr(err, "refused")) fprintf(stderr, "  winhelp3-literals: %s\n", err);
+    P = P1;
+    free(a.p);
+    for (int i = 0; i < 2; ++i) free(f[i].data.p);
+}
+
 int main(int argc, char **argv)
 {
     P = vg_plugin_find("WINHELP", 1);
-    CHECK(P != NULL);
-    if (!P) return PTEST_DONE();
+    P3 = vg_plugin_find("WINHELP", 3);
+    CHECK(P != NULL && P3 != NULL);
+    if (!P || !P3) return PTEST_DONE();
     if (argc > 1) {
+        /* real files: WINHELP 3 (exact or refused), and version 2's record for comparison */
         const vg_plugin *P2 = vg_plugin_find("WINHELP", 2);
-        for (int i = 1; i < argc; ++i) { P = P2; real_file(argv[i], NULL); }
+        for (int i = 1; i < argc; ++i) {
+            size_t n;
+            unsigned char *a = ptest_slurp(argv[i], &n);
+            if (!a) { CHECK(0); continue; }
+            ptest_buf c, r;
+            char err[256] = "";
+            P = P2;
+            if (do_decode(a, n, &c, &r, err) == VG_OK) {
+                ptest_mem rm;
+                vg_reader rr = ptest_reader(&rm, r.p, r.n);
+                fprintf(stderr, "  %s: %zu bytes; WINHELP 2 record %zu, kept %llu: %s\n", argv[i], n, r.n, (unsigned long long)P2->record_kept(&rr), err);
+                free(c.p); free(r.p);
+            }
+            P = P3;
+            if (do_decode(a, n, &c, &r, err) == VG_OK) { free(c.p); free(r.p); real_file(argv[i], NULL); }
+            else fprintf(stderr, "  %s: WINHELP 3: %s\n", argv[i], err);
+            free(a);
+        }
         return PTEST_DONE();
     }
     fprintf(stderr, "WINHELP\n");
@@ -377,5 +475,6 @@ int main(int argc, char **argv)
     case_v3();
     case_one_block();
     case_v2_tree();
+    case_v3_refusals();
     return PTEST_DONE();
 }
