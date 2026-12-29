@@ -7,6 +7,7 @@
 #include "lzo1x1.h"   // (arc-lzoexact: the DUNIA 3 and JADEBIN 2 case builds its streams with it)
 #include "qlz14.h"    // (arc-lzmazoo: the VFS4A 4 case builds its QuickLZ 1.4 streams with it)
 #include "lzlibenc.h" // (arc-lzmazoo: the LZIP 2 case builds its member with it)
+#include "vised.h"    // (arc-vise: the VISE 2 case builds its stream with it)
 #include "test_guard.h"
 #include <random>
 #include <sys/wait.h>
@@ -15826,6 +15827,38 @@ TEST(arc_installers2b_through_the_host) {
         const plugins::Member *M = NxFind(X.Ms, "0001.bin");
         CHECK(X.Ok && M && M->size == T.size() && std::memcmp(X.C.data() + M->extents[0].at, T.data(), T.size()) == 0);
     }
+}
+
+// ==========================================================================
+// arc-vise: VISE 2 through the host (its own test: test_vise.c's cases2): an installer whose file is VISE's own deflate
+// (vised.h, padded to an even length with a zero byte, swapped in pairs) is decoded, its file and its catalog listed,
+// and made again bit for bit by CodedSource with nothing kept.
+// ==========================================================================
+TEST(arc_vise_through_the_host) {
+    std::string Text;
+    for (int I = 0; Text.size() < 9001; ++I) Text += "Copying file " + std::to_string(I % 41) + " to the folder\n";
+    const std::vector<uint8_t> T(Text.begin(), Text.begin() + 9001);
+    std::vector<uint8_t> F = AiPe(700);
+    const size_t E = F.size();
+    for (char C : std::string("ESIV")) F.push_back(uint8_t(C));
+    AiU32(F, 0x3a07bc24); AiU32(F, 1); AiU32(F, 0);
+    for (int K = 0; K < 30; ++K) F.push_back(uint8_t(K * 7 + 1));
+    F.push_back(9); F.push_back(0); F.push_back(1); F.push_back(0);
+    const std::string Nm = "English.vlg";
+    F.push_back(uint8_t(Nm.size())); F.insert(F.end(), Nm.begin(), Nm.end());
+    std::vector<uint8_t> Z(T.size() + 1024);
+    Z.resize(vised_encode(T.data(), T.size(), Z.data(), Z.size()));
+    if (Z.size() & 1) Z.push_back(0);
+    for (size_t K = 0; K + 1 < Z.size(); K += 2) std::swap(Z[K], Z[K + 1]);
+    AiU32(F, 0x46c02756); AiU32(F, 0); AiU32(F, 0); AiU32(F, uint32_t(Z.size())); F.insert(F.end(), Z.begin(), Z.end());
+    for (int K = 0; K < 100; ++K) F.push_back(uint8_t("\x07\x00English"[K % 9]));
+    const char Tr[8] = { 'E', 'S', 'I', 'V', 0, 0x10, 1, 0 };
+    F.insert(F.end(), Tr, Tr + 8);
+    for (int I = 0; I < 4; ++I) F[E + 12 + size_t(I)] = uint8_t((F.size() - E - 8) >> (8 * I));
+    NxCoded X = NxRound("VISE", 2, F);
+    const plugins::Member *M = NxFind(X.Ms, "English.vlg"), *C = NxFind(X.Ms, "vise.catalog");
+    CHECK(X.Ok && M && M->size == T.size() && std::memcmp(X.C.data() + M->extents[0].at, T.data(), T.size()) == 0);
+    CHECK(C && C->size == 100);
 }
 
 // ==========================================================================

@@ -679,6 +679,9 @@ extern const vg_plugin vg_plugin_nso2;
 extern const vg_plugin vg_plugin_rnc3;
 extern const vg_plugin vg_plugin_yay03;
 /* (end arc-smallclosed2) */
+/* arc-vise */
+extern const vg_plugin vg_plugin_vise2;
+/* (end arc-vise) */
 /* (end archives-1221) */
 const vg_plugin *const vg_plugins[] = {
     &vg_plugin_acbao,
@@ -1111,6 +1114,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_vfs4a4,
     &vg_plugin_vgdelta,
     &vg_plugin_vise,
+    &vg_plugin_vise2,
     &vg_plugin_wad,
     &vg_plugin_wad2,
     &vg_plugin_wavseq,

@@ -24,6 +24,10 @@ vgzold *vgzold_new_ex(int level, int wbits, int memlevel, int strategy, int cap,
  * a call's input into the next call (zlib 1.1 and earlier). With cap 1, nil1 0, notrunc 0 and noinsert 1 it is zlib 1.1's
  * deflate as Jazz Jackrabbit 2's streams show it. */
 vgzold *vgzold_new_ex2(int level, int wbits, int memlevel, int strategy, int cap, int nil1, int notrunc, int noinsert);
+/* (arc-vise) the same with gzip's hash of 2^hash_bits entries (hash_bits at most memlevel + 7) in place of zlib's
+ * memlevel + 7, and good_match (the length past which the chain is cut to a quarter) set to good: MindVision VISE's
+ * deflate is level 9, memlevel 9's 32 KiB symbol buffer, a 15-bit hash and good 258 (vised.h). NULL as vgzold_new. */
+vgzold *vgzold_new_hash(int level, int wbits, int memlevel, int strategy, int cap, int nil1, int notrunc, int hash_bits, int good);
 /* deflateSetDictionary */
 int vgzold_dict(vgzold *z, const unsigned char *dict, unsigned n);
 /* one deflate() call: consumes from *in (*in_n left after), writes to out (*out_n: room before, left after) */
