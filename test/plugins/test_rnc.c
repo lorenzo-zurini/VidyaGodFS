@@ -467,6 +467,11 @@ static void make_edge_input(int which, unsigned char *d, size_t n)
         const size_t r2 = 45000;
         d[r2 - 1] = 0x11; memset(d + r2, 7, 14); d[r2 + 14] = 0x55;
         d[r2 - 300 - 1] = 0x66; memset(d + r2 - 300, 7, 11); d[r2 - 300 + 11] = 0x77;
+        /* and once more where 0B 0B lies 32,768 back but its run began a byte earlier: the look does not see r3 */
+        const size_t r3 = 47000;
+        d[r3 - 1] = 0x12; memset(d + r3, 0x0B, 14); d[r3 + 14] = 0x56;
+        d[r3 - 32768 - 2] = 0x13; memset(d + r3 - 32768 - 1, 0x0B, 3); d[r3 - 32768 + 2] = 0x14;
+        d[r3 - 400 - 1] = 0x67; memset(d + r3 - 400, 0x0B, 11); d[r3 - 400 + 11] = 0x78;
     }
 }
 
@@ -483,7 +488,7 @@ static void case_v4(void)
     ptest_buf c, rec;
     char stats[256] = "", err[256];
     static const struct { size_t len; uint32_t crc, crc3; } E[3] = {
-        { 45668, 0xAEFB5010U, 0xB80BDD69U }, { 41486, 0x5511748FU, 0x9D5D4C3FU }, { 50139, 0xA615818EU, 0x82423923U } };
+        { 45668, 0xAEFB5010U, 0xB80BDD69U }, { 41486, 0x5511748FU, 0x9D5D4C3FU }, { 50124, 0x2E39914FU, 0x8DA43FD6U } };
     const size_t n = 50000;
     unsigned char *d = malloc(n), *o = malloc(n + 4096);
     propack *w = propack_new();
