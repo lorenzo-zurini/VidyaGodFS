@@ -88,16 +88,20 @@ static void case_v2(void)
     CHECK(P2 != NULL && P2->record_kept != NULL);
     if (!P2) return;
     unsigned char *t1 = ps_bytes(25000, 0), *t2 = ps_bytes(3000, 1), *t3 = ps_bytes(8000, 0);
-    f fs[5] = { { "install.exe", "_ins0432._mp", implode(t1, 25000, 0, 6), 25000 }, { "boot16.exe", "_inj0432._mp", implode(t2, 3000, 1, 4), 3000 },
+    f fs[6] = { { "install.exe", "_ins0432._mp", implode(t1, 25000, 0, 6), 25000 }, { "boot16.exe", "_inj0432._mp", implode(t2, 3000, 1, 4), 3000 },
                 { "raw.bin", "_raw._mp", { 0 }, 60 }, { "wrong.dll", "_wro._mp", implode(t3, 8000, 0, 5), 8001 },
-                { "ascii.txt", "_asc._mp", implode(t3, 5000, 1, 5), 5000 } };
+                { "empty.ini", "_emp._mp", implode(t3, 0, 1, 4), 0 }, { "ascii.txt", "_asc._mp", implode(t3, 5000, 1, 5), 5000 } };
     b_put(&fs[1].z, "\x33", 1);
     b_put(&fs[2].z, "\x07\x00", 2); b_put(&fs[2].z, t2, 58);
-    ptest_buf a = build(fs, 5);
+    ptest_buf a = build(fs, 6);
     listing l;
     char err[256] = "";
     CHECK(ps_recognise(P2, a.p, a.n) == 1);
-    CHECK(ps_list(P2, a.p, a.n, &l, err) == VG_OK && l.n == 5 && l.order_ok);
+    CHECK(ps_list(P2, a.p, a.n, &l, err) == VG_OK && l.n == 6 && l.order_ok);
+    {   /* an empty file's stream (too short to explode): an empty member, not damage */
+        const lmember *e = ps_find(&l, "empty.ini");
+        CHECK(e != NULL && e->size == 0 && ps_find(&l, "empty.ini.dcl") == NULL);
+    }
     CHECK(ps_find(&l, "raw.bin") == NULL && ps_find(&l, "wrong.dll") == NULL);
     ptest_buf c, r;
     if (ps_round_trip(P2, "is3ex2", a.p, a.n, &c, &r, 60)) {
@@ -114,10 +118,10 @@ static void case_v2(void)
     ps_free_listing(&l);
     free(a.p);
     /* a stream implode does not make: version 2 refuses the package, version 1 keeps it */
-    free(fs[4].z.p);
-    fs[4].z = literals_only(t3, 5000);
-    fs[4].name = "hand.txt";
-    a = build(fs, 5);
+    free(fs[5].z.p);
+    fs[5].z = literals_only(t3, 5000);
+    fs[5].name = "hand.txt";
+    a = build(fs, 6);
     {
         ptest_mem m;
         vg_reader rd = ptest_reader(&m, a.p, a.n);
@@ -128,7 +132,7 @@ static void case_v2(void)
         free(cw.p); free(rw.p);
     }
     if (ps_round_trip(P, "is3ex1-kept", a.p, a.n, &c, &r, 10)) {
-        CHECK(kept(P, &r) >= fs[4].z.n);
+        CHECK(kept(P, &r) >= fs[5].z.n);
         memcpy(r.p + r.n - 64, "VGIS3X2", 8);
         CHECK(kept(P2, &r) == UINT64_MAX);
         ptest_mem cm, rm;
@@ -139,7 +143,7 @@ static void case_v2(void)
         free(c.p); free(r.p);
     }
     free(a.p);
-    for (int i = 0; i < 5; ++i) free(fs[i].z.p);
+    for (int i = 0; i < 6; ++i) free(fs[i].z.p);
     free(t1); free(t2); free(t3);
 }
 

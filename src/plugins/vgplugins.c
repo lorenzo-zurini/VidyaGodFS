@@ -640,6 +640,7 @@ extern const vg_plugin vg_plugin_icodf3;
 extern const vg_plugin vg_plugin_big4;
 /* (end arc-refpack-b) */
 /* arc-implode */
+extern const vg_plugin vg_plugin_dcldir2;
 extern const vg_plugin vg_plugin_is3ex2;
 extern const vg_plugin vg_plugin_is3z2;
 /* (end arc-implode) */
@@ -732,6 +733,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_dbpf,
     &vg_plugin_dbpf2,
     &vg_plugin_dcldir,
+    &vg_plugin_dcldir2,   /* arc-implode */
     &vg_plugin_dcx,
     &vg_plugin_deaz,
     &vg_plugin_deschog,

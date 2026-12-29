@@ -29,11 +29,16 @@
  * explode, or explodes to another size than its entry states, is DAMAGED AS SHIPPED: it is kept exactly as shipped, a
  * member of its own named "<its path>.dcl" whose bytes are the stream's (SR_STORED, in the content; version 1 kept a
  * stream that does not explode the same way under its own name, and one that explodes to another size SR_KEEP). The only
- * such stream in the library is Shadow Warrior's CENTRIC/DATA.Z 32\DATA\PROGRAM\NETSCAPE.EXE: its entry says 2,980,864
- * bytes (the program's own section table ends there), its stream explodes to 2,981,945, with 1,081 bytes too many inside
- * the program's .data section (its import section starts 1,081 bytes late); PKWARE's implode of those bytes differs from
- * the stream inside that region only, and the stream's coder worked on 1,081 bytes fewer than it wrote out (its 4 KiB
- * rounds after the region fall 1,081 bytes later than the exploded bytes put them). See implode.md (12-29).
+ * such stream in the library is Shadow Warrior's CENTRIC/DATA.Z 32\DATA\PROGRAM\NETSCAPE.EXE (Navigator 3.0): its entry
+ * says 2,980,864 bytes (where the program's own section table ends), its stream explodes to 2,981,945, the 1,081 bytes
+ * too many inside the program's .data section (its import, resource and relocation sections all start 1,081 bytes late).
+ * The stream itself is damaged: without the 4 bytes C9 59 F8 3F at its offset 1,174,492 (of 1,463,523) it explodes to
+ * exactly 2,980,864 bytes with every section where the table puts it, but implode of those bytes still differs from the
+ * stream 37 bytes later, in bits damaged around that place (about 37 KB of the program's .data cannot be told from it).
+ * Implode makes every byte of the stream before the damage, and its 4 KiB rounds after it fall where the true file's
+ * would. See implode.md (12-29).
+ * An EMPTY file's stream (its header and end marker: too short for PKWARE's reader, which reads a byte ahead, so version
+ * 1 stored it) is an empty member made by the coded path when it is exactly implode's stream of no bytes.
  * RECORD: layout IS3Z/2, segrec.h's with the magic "VGIS3Z2\0" (no head); its encoder refuses a record with a kept
  * segment. record_kept: 0 (layout and parameters), UINT64_MAX when the record does not read as version 2's.
  * Seeking: each file's stream is a segment of its own; a read inside a stream runs that stream's implode from its start
@@ -158,6 +163,7 @@ static const sr_plugin SP = { WHO, { 'V', 'G', 'I', 'S', '3', 'Z', '1', 0 }, 1, 
 typedef struct walk_cb {
     int (*file)(void *u, uint32_t i, const unsigned char *src, size_t n, const unsigned char *dec, size_t dn, int exploded);
     void *u;
+    int empty;   /* version 2: a stream too short to explode that is exactly implode's stream of no bytes is an empty file */
 } walk_cb;
 
 static int walk(const vg_reader *c, const dd *d, const walk_cb *k, char *err, size_t errlen)
@@ -176,6 +182,11 @@ static int walk(const vg_reader *c, const dd *d, const walk_cb *k, char *err, si
         if (!dec) { sr_seterr(err, errlen, WHO ": out of memory"); goto done; }
         size_t dn = 0;
         int ok = n >= 2 && src[0] <= 1 && src[1] >= 4 && src[1] <= 6 && pki_explode_n(w, src, (size_t)n, dec, deccap, &dn) == 0;
+        if (!ok && k->empty && n >= 2 && src[0] <= 1 && src[1] >= 4 && src[1] <= 6) {
+            size_t keep;
+            ok = pki_match(w, src, (size_t)n, dec, 0, &keep) == 0;
+            dn = 0;
+        }
         if (k->file(k->u, i, src, (size_t)n, dec, ok ? dn : 0, ok)) goto done;
     }
     rc = VG_OK;
@@ -203,7 +214,7 @@ static int is3z_list(const vg_reader *c, vg_member_fn fn, void *user, char *err,
     lst L = { sr_list_new(), &d, 0, err, errlen };
     int rc = VG_ERR;
     if (!L.l) { sr_seterr(err, errlen, WHO ": out of memory"); goto done; }
-    walk_cb k = { l_file, &L };
+    walk_cb k = { l_file, &L, 0 };
     if (walk(c, &d, &k, err, errlen) == VG_OK) rc = sr_list_emit(L.l, fn, user, err, errlen);
 done:
     sr_list_free(L.l);
@@ -237,7 +248,7 @@ static int is3z_decode(const vg_reader *c, vg_writer *content, vg_writer *record
     dst D = { sr_build_new(&SP, content, record, NULL, 0, err, errlen), c, pki_new(), err, errlen, &d };
     int rc = VG_ERR;
     if (!D.b || !D.w) { if (D.b) sr_seterr(err, errlen, WHO ": out of memory"); goto done; }
-    walk_cb k = { d_file, &D };
+    walk_cb k = { d_file, &D, 0 };
     if (walk(c, &d, &k, err, errlen) != VG_OK) goto done;
     if (sr_raw(D.b, c, sr_build_at(D.b), c->size - sr_build_at(D.b), err, errlen) != VG_OK) goto done;   /* the tables */
     rc = sr_finish(D.b, c->size, err, errlen);
@@ -313,7 +324,7 @@ static int is3z2_list(const vg_reader *c, vg_member_fn fn, void *user, char *err
     int rc = VG_ERR;
     if (!L.l) { sr_seterr(err, errlen, WHO ": out of memory"); goto done; }
     if (too_big(&d, err, errlen)) goto done;
-    walk_cb k = { l2_file, &L };
+    walk_cb k = { l2_file, &L, 1 };
     if (walk(c, &d, &k, err, errlen) == VG_OK) rc = sr_list_emit(L.l, fn, user, err, errlen);
 done:
     sr_list_free(L.l);
@@ -351,7 +362,7 @@ static int is3z2_decode(const vg_reader *c, vg_writer *content, vg_writer *recor
     D.b = sr_build_new(&SP2, content, record, NULL, 0, err, errlen);
     D.w = pki_new();
     if (!D.b || !D.w) { if (D.b) sr_seterr(err, errlen, WHO ": out of memory"); goto done; }
-    walk_cb k = { d2_file, &D };
+    walk_cb k = { d2_file, &D, 1 };
     if (walk(c, &d, &k, err, errlen) != VG_OK) goto done;
     if (sr_raw(D.b, c, sr_build_at(D.b), c->size - sr_build_at(D.b), err, errlen) != VG_OK) goto done;   /* the tables */
     rc = sr_finish(D.b, c->size, err, errlen);

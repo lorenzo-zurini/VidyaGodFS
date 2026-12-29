@@ -102,19 +102,24 @@ static void case_v2(void)
     if (!P2) return;
     unsigned char *t1 = ps_bytes(30000, 0), *t2 = ps_bytes(4000, 1), *t3 = ps_bytes(9000, 0);
     /* every coded path of version 1, the files' true sizes */
-    f fs[6] = { { "INST.BMP", 0, implode(t1, 30000, 0, 6) }, { "readme.txt", 1, implode(t1, 7000, 1, 5) },
+    f fs[7] = { { "INST.BMP", 0, implode(t1, 30000, 0, 6) }, { "readme.txt", 1, implode(t1, 7000, 1, 5) },
                 { "tail.dll", 1, implode(t2, 4000, 0, 4) }, { "raw.bin", 0, { 0 } },
-                { "short.exe", 1, implode(t3, 9000, 0, 6) }, { "ascii4.txt", 0, implode(t3, 3000, 1, 4) } };
+                { "short.exe", 1, implode(t3, 9000, 0, 6) }, { "ascii4.txt", 0, implode(t3, 3000, 1, 4) },
+                { "empty.ini", 1, implode(t3, 0, 0, 6) } };
     b_put(&fs[2].z, "\x11\x22", 2);
     b_put(&fs[3].z, "\x09\x09", 2); b_put(&fs[3].z, t2, 100);
-    uint32_t sz[6] = { 30000, 7000, 4000, 102, 8999, 3000 };   /* short.exe: its entry says a byte fewer */
+    uint32_t sz[7] = { 30000, 7000, 4000, 102, 8999, 3000, 0 };   /* short.exe: its entry says a byte fewer */
     memcpy(g_size, sz, sizeof sz); g_sized = 1;
     const char *dirs[2] = { "", "PROGRAM" };
-    ptest_buf a = build(fs, 6, dirs, 2);
+    ptest_buf a = build(fs, 7, dirs, 2);
     listing l;
     char err[256] = "";
     CHECK(ps_recognise(P2, a.p, a.n) == 1);
-    CHECK(ps_list(P2, a.p, a.n, &l, err) == VG_OK && l.order_ok && l.parents_ok && l.n == 7);
+    CHECK(ps_list(P2, a.p, a.n, &l, err) == VG_OK && l.order_ok && l.parents_ok && l.n == 8);
+    {   /* an empty file's stream (too short to explode): an empty member, not damage */
+        const lmember *e = ps_find(&l, "PROGRAM/empty.ini");
+        CHECK(e != NULL && e->size == 0 && ps_find(&l, "PROGRAM/empty.ini.dcl") == NULL);
+    }
     CHECK(ps_find(&l, "raw.bin") == NULL && ps_find(&l, "PROGRAM/short.exe") == NULL);
     ptest_buf c, r;
     if (ps_round_trip(P2, "is3z2", a.p, a.n, &c, &r, 80)) {
@@ -137,7 +142,7 @@ static void case_v2(void)
     free(fs[5].z.p);
     fs[5].z = literals_only(t3, 3000);
     sz[5] = 3000; g_size[5] = 3000; fs[5].name = "hand.txt";
-    a = build(fs, 6, dirs, 2);
+    a = build(fs, 7, dirs, 2);
     {
         ptest_mem m;
         vg_reader rd = ptest_reader(&m, a.p, a.n);
@@ -172,7 +177,7 @@ static void case_v2(void)
         free(c.p); free(r.p);
     }
     free(a.p);
-    for (int i = 0; i < 6; ++i) free(fs[i].z.p);
+    for (int i = 0; i < 7; ++i) free(fs[i].z.p);
     free(t1); free(t2); free(t3);
 }
 

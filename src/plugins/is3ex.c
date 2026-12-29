@@ -23,8 +23,10 @@
  * tail of at most PKI_TAIL_MAX bytes after implode's output: layout). It keeps nothing SR_KEEP: a stream that explodes to
  * the size its entry states but that implode does not make again refuses the package (a plugin gap, named in the
  * refusal). A stream that does not explode, or explodes to another size than its entry states, is DAMAGED AS SHIPPED:
- * kept exactly as shipped, a member of its own named "<its name>.dcl" whose bytes are the stream's (SR_STORED). Every
- * real package in the library (73 records, 19 distinct packages) is made by version 1's coded path alone, every stream
+ * kept exactly as shipped, a member of its own named "<its name>.dcl" whose bytes are the stream's (SR_STORED). An
+ * EMPTY file's stream (its header and end marker: too short for PKWARE's reader, which reads a byte ahead, so version 1
+ * stored it) is an empty member made by the coded path when it is exactly implode's stream of no bytes. Every real
+ * package in the library (73 records, 19 distinct packages) is made by version 1's coded path alone, every stream
  * exploding to its stated size, so version 2 decodes them alike. RECORD: layout IS3EX/2, segrec.h's with the magic
  * "VGIS3X2\0" (no head); its encoder refuses a record with a kept segment. record_kept: 0, UINT64_MAX when the record does
  * not read as version 2's. Seeking: each stream is a segment; a read inside one runs its implode from its start.
@@ -124,6 +126,7 @@ static const sr_plugin SP = { WHO, { 'V', 'G', 'I', 'S', '3', 'X', '1', 0 }, 1, 
 typedef struct walk_cb {
     int (*file)(void *u, uint32_t i, const unsigned char *src, size_t n, const unsigned char *dec, size_t dn, int exploded);
     void *u;
+    int empty;   /* version 2: a stream too short to explode that is exactly implode's stream of no bytes is an empty file */
 } walk_cb;
 
 static int walk(const vg_reader *c, const dd *d, const walk_cb *k, char *err, size_t errlen)
@@ -142,6 +145,11 @@ static int walk(const vg_reader *c, const dd *d, const walk_cb *k, char *err, si
         if (!dec) { sr_seterr(err, errlen, WHO ": out of memory"); goto done; }
         size_t dn = 0;
         int ok = n >= 2 && src[0] <= 1 && src[1] >= 4 && src[1] <= 6 && pki_explode_n(w, src, (size_t)n, dec, deccap, &dn) == 0;
+        if (!ok && k->empty && n >= 2 && src[0] <= 1 && src[1] >= 4 && src[1] <= 6) {
+            size_t keep;
+            ok = pki_match(w, src, (size_t)n, dec, 0, &keep) == 0;
+            dn = 0;
+        }
         if (k->file(k->u, i, src, (size_t)n, dec, ok ? dn : 0, ok)) goto done;
     }
     rc = VG_OK;
@@ -169,7 +177,7 @@ static int is3ex_list(const vg_reader *c, vg_member_fn fn, void *user, char *err
     lst L = { sr_list_new(), &d, 0, err, errlen };
     int rc = VG_ERR;
     if (!L.l) { sr_seterr(err, errlen, WHO ": out of memory"); goto done; }
-    walk_cb k = { l_file, &L };
+    walk_cb k = { l_file, &L, 0 };
     if (walk(c, &d, &k, err, errlen) == VG_OK) rc = sr_list_emit(L.l, fn, user, err, errlen);
 done:
     sr_list_free(L.l);
@@ -203,7 +211,7 @@ static int is3ex_decode(const vg_reader *c, vg_writer *content, vg_writer *recor
     int rc = VG_ERR;
     if (!D.b || !D.w) { if (D.b) sr_seterr(err, errlen, WHO ": out of memory"); goto done; }
     if (sr_raw(D.b, c, 0, d.data, err, errlen) != VG_OK) goto done;
-    walk_cb k = { d_file, &D };
+    walk_cb k = { d_file, &D, 0 };
     if (walk(c, &d, &k, err, errlen) != VG_OK) goto done;
     rc = sr_finish(D.b, c->size, err, errlen);
 done:
@@ -270,7 +278,7 @@ static int is3ex2_list(const vg_reader *c, vg_member_fn fn, void *user, char *er
     lst L = { sr_list_new(), &d, 0, err, errlen };
     int rc = VG_ERR;
     if (!L.l) { sr_seterr(err, errlen, WHO ": out of memory"); goto done; }
-    walk_cb k = { l2_file, &L };
+    walk_cb k = { l2_file, &L, 1 };
     if (walk(c, &d, &k, err, errlen) == VG_OK) rc = sr_list_emit(L.l, fn, user, err, errlen);
 done:
     sr_list_free(L.l);
@@ -305,7 +313,7 @@ static int is3ex2_decode(const vg_reader *c, vg_writer *content, vg_writer *reco
     int rc = VG_ERR;
     if (!D.b || !D.w) { if (D.b) sr_seterr(err, errlen, WHO ": out of memory"); goto done; }
     if (sr_raw(D.b, c, 0, d.data, err, errlen) != VG_OK) goto done;
-    walk_cb k = { d2_file, &D };
+    walk_cb k = { d2_file, &D, 1 };
     if (walk(c, &d, &k, err, errlen) != VG_OK) goto done;
     rc = sr_finish(D.b, c->size, err, errlen);
 done:
