@@ -1037,9 +1037,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_rar7,
     &vg_plugin_rar8,
     &vg_plugin_rar9,
-    /* arc-rarm3 */
     &vg_plugin_rar10,
-    /* (end arc-rarm3) */
     &vg_plugin_rarc,
     &vg_plugin_razip,
     &vg_plugin_rbf,
