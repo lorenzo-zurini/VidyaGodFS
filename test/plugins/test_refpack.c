@@ -368,7 +368,32 @@ static void known_answers(void)
         d[19003] = d[39003];
         x = stream_of(d, n2, RPX_EAC, &a); y = stream_of(d, n2, RPX_EAC_LONG, &b);
         CHECK(a == b && memcmp(x, y, a) == 0);
-        free(x); free(y); free(d);
+        free(x); free(y);
+        /* the latest "XYZ" exactly 16,384 back (3 bytes): not more than 16,384, the gate is open, both copy the 40 */
+        d[19003] = (unsigned char)(d[39003] ^ 0x55);
+        memcpy(d + 39000 - 16384, d + 39000, 3);
+        d[39000 - 16384 + 3] = (unsigned char)(d[39003] ^ 0x33);
+        memcpy(d + 19000, "\x01\x02\x03\x04", 4);   /* (the one 20,000 back no longer agrees) */
+        x = stream_of(d, n2, RPX_EAC, &a); y = stream_of(d, n2, RPX_EAC_LONG, &b);
+        by = rp_dec(y, b, &dn, &far);
+        CHECK(by && far == 30000 && a == b);
+        free(by); free(x); free(y); free(d);
+    }
+    /* RPX_EAC_LONG's tie: a 3-byte match 100 back and a 4-byte one 5,000 back are worth 1 each: the library takes the
+     * nearer, RPX_EAC_LONG the longer */
+    {
+        size_t n3 = 6000;
+        unsigned char *d = malloc(n3);
+        lcg_x = 91;
+        lcg_bytes(d, n3);
+        memcpy(d + 5500, d + 500, 4);
+        memcpy(d + 5400, d + 5500, 3);
+        d[5403] = (unsigned char)(d[5503] ^ 0x5A);
+        size_t a, b, dn, fa, fb;
+        unsigned char *x = stream_of(d, n3, RPX_EAC, &a), *y = stream_of(d, n3, RPX_EAC_LONG, &b);
+        unsigned char *bx = rp_dec(x, a, &dn, &fa), *by = rp_dec(y, b, &dn, &fb);
+        CHECK(bx && by && fb == 5000 && fa < 5000);
+        free(bx); free(by); free(x); free(y); free(d);
     }
     /* RPX_EAC_NO0 against RPX_EAC: a repeat of the first 60 bytes: one copies it from position 0 (300 back), the other
      * takes its first byte as a literal and copies the rest from position 1 */
