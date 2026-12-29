@@ -914,16 +914,25 @@ static void case_v6(const vg_plugin *P5, const vg_plugin *P6)
      * LZMA at -mx5, a stored folder, LZMA at 7-Zip 4.x's -mx7 */
     {
         unsigned char *t = ps_bytes(200000, 0), *m = malloc(8000);
-        const size_t mn = mt_input(m);   /* (where the two finders differ: only the two-thread setting makes folder 0) */
+        const size_t mn = mt_input(m);
+        /* folder 0: long repeats (fast bytes 64 and 65 parse them apart), then the input where the two finders differ, so
+         * that only that setting makes it */
+        const size_t f0 = 60000;
+        unsigned char *l = malloc(f0);
+        memcpy(l, t + 150000, f0 - mn);
+        for (size_t i = 20000; i + 300 < f0 - mn; i += 997) memcpy(l + i, l + i - 15000 + (i % 7), 300);
+        memcpy(l + f0 - mn, m, mn);
         fold F[4];
         memset(F, 0, sizeof F);
-        F[0].coder = 1; F[0].nprops = 5; lzma1mt(&F[0].pack, F[0].props, m, mn, 1u << 16, 64, 0, 2); F[0].unpack = mn; F[0].nsub = 1;
+        F[0].coder = 1; F[0].nprops = 5; lzma1mt(&F[0].pack, F[0].props, l, f0, 1u << 16, 64, 0, 2); F[0].unpack = f0; F[0].nsub = 1;
         {
-            ptest_buf q = { 0 };
+            ptest_buf q = { 0 }, q2 = { 0 };
             unsigned char qp[5];
-            lzma1mt(&q, qp, m, mn, 1u << 16, 64, 0, 1);
+            lzma1mt(&q, qp, l, f0, 1u << 16, 64, 0, 1);
+            lzma1mt(&q2, qp, l, f0, 1u << 16, 65, 0, 2);
             CHECK(q.n != F[0].pack.n || memcmp(q.p, F[0].pack.p, q.n));
-            free(q.p);
+            CHECK(q2.n != F[0].pack.n || memcmp(q2.p, F[0].pack.p, q2.n));
+            free(q.p); free(q2.p);
         }
         F[1].coder = 1; F[1].nprops = 5; lzma1(&F[1].pack, F[1].props, t + 100000, 60000, 32); F[1].unpack = 60000; F[1].nsub = 1;
         F[2].coder = 0; b_put(&F[2].pack, t + 3, 500); F[2].unpack = 500; F[2].nsub = 1;
@@ -937,7 +946,7 @@ static void case_v6(const vg_plugin *P5, const vg_plugin *P6)
             CHECK(P6->record_kept(&rr) == 0 && r.n < 600);
             free(c.p); free(r.p);
         }
-        free(a.p); for (int k = 0; k < 4; ++k) free(F[k].pack.p); free(t); free(m);
+        free(a.p); for (int k = 0; k < 4; ++k) free(F[k].pack.p); free(t); free(m); free(l);
     }
     /* a folder no setting makes (the SDK 9.20 at fast bytes 100): version 6 refuses the archive, version 5 keeps it */
     {
