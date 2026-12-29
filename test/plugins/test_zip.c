@@ -28,6 +28,7 @@
 
 #include <stdarg.h>
 #include <stdint.h>
+#include <time.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -140,7 +141,7 @@ static int enc_range(void *e, uint64_t at, unsigned char *out, size_t n)
 /* What a record's index says about its streams (either version's layout), read here only to report and to aim reads. */
 static uint64_t rd64t(const unsigned char *p) { uint64_t v = 0; for (int i = 7; i >= 0; --i) v = v << 8 | p[i]; return v; }
 typedef struct sinfo { uint64_t data_at, csize, rec_at, rec_n, cp_first, ncp, hdr; int kind, cipher; } sinfo;
-typedef struct rinfo { sinfo *s; uint64_t ns, ncp, deflated, family, family_csize, family_rec, encrypted, raw, x7, go, iz, ms; uint64_t *obit; uint8_t *mode;
+typedef struct rinfo { sinfo *s; uint64_t ns, ncp, deflated, family, family_csize, family_rec, encrypted, raw, x7, go, iz, ms, mz; uint64_t *obit; uint8_t *mode;
                        uint64_t nd, nd_bytes, nd_at; size_t nd_gap_at, nd_gap_len; } rinfo;   /* (ZIP 5) the damaged ranges */
 static uint64_t cp_modes[3];
 
@@ -178,7 +179,7 @@ static int read_rinfo(const ptest_buf *record, rinfo *ri)
     }
     int v5 = record->n >= 40 && (memcmp(record->p + record->n - 40, "VGZIPRC5", 8) == 0 || memcmp(record->p + record->n - 40, "VGZIPRC6", 8) == 0 ||
                                  memcmp(record->p + record->n - 40, "VGZIPRC8", 8) == 0 || memcmp(record->p + record->n - 40, "VGZIPRC9", 8) == 0 ||
-                                 memcmp(record->p + record->n - 40, "VGZIPR10", 8) == 0);
+                                 memcmp(record->p + record->n - 40, "VGZIPR10", 8) == 0 || memcmp(record->p + record->n - 40, "VGZIPR11", 8) == 0);
     int v4 = v5 || (record->n >= 40 && memcmp(record->p + record->n - 40, "VGZIPRC4", 8) == 0);
     if (record->n >= 40 && (memcmp(record->p + record->n - 40, "VGZIPRC2", 8) == 0 || memcmp(record->p + record->n - 40, "VGZIPRC3", 8) == 0 || v4)) {
         const unsigned char *t = record->p + record->n - 40;
@@ -224,6 +225,7 @@ static int read_rinfo(const ptest_buf *record, rinfo *ri)
             if (S->kind == 5) ri->x7++;
             if (S->kind == 6) ri->go++;
             if (S->kind == 7) ri->iz++;
+            if (S->kind == 9) ri->mz++;   /* (arc-zipmakers) miniz's */
             data_end = S->data_at + S->csize; rec_at += S->rec_n;
         }
         ri->ns = ns;
@@ -244,10 +246,15 @@ static int read_rinfo(const ptest_buf *record, rinfo *ri)
 }
 
 /* the whole round trip on one archive: decode, sizes, full encode, sequential and random reads */
+static double rt_decode_s, rt_encode_s;   /* (arc-zipmakers) the last round trip's decode and whole encode, in seconds */
+static double now_s(void) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return ts.tv_sec + ts.tv_nsec / 1e9; }
+
 static int round_trip(const char *label, const unsigned char *a, size_t n, ptest_buf *content, ptest_buf *record, int nrandom)
 {
     char err[256] = "";
+    double t0 = now_s();
     int ok = do_decode(a, n, content, record, err) == VG_OK;
+    rt_decode_s = now_s() - t0;
     CHECK(ok);
     if (!ok) { fprintf(stderr, "  %s: decode: %s\n", label, err); return 0; }
     ptest_mem cm, rm;
@@ -257,7 +264,10 @@ static int round_trip(const char *label, const unsigned char *a, size_t n, ptest
     CHECK(e != NULL);
     if (!e) { fprintf(stderr, "  %s: encoder_open: %s\n", label, err); return 0; }
     unsigned char *out = malloc(n ? n : 1);
-    int whole = enc_range(e, 0, out, n) == VG_OK && memcmp(out, a, n) == 0;
+    t0 = now_s();
+    int whole = enc_range(e, 0, out, n) == VG_OK;
+    rt_encode_s = now_s() - t0;
+    whole = whole && memcmp(out, a, n) == 0;
     CHECK(whole);
     /* a fresh encoder read front to back in odd-sized pieces: the cursor carries on between calls */
     P->encoder_close(e);
@@ -810,12 +820,20 @@ static void real_zip(const char *path)
         rinfo ri;
         CHECK(read_rinfo(&record, &ri));
         const char *base = strrchr(path, '/');
-        fprintf(stderr, "  real (ZIP %u): %s\n        %zu bytes, %zu members, %llu streams (%llu zlib family: %llu deflated bytes in %llu record bytes), "
+        fprintf(stderr, "  real (ZIP %u): %s\n        %zu bytes, %zu members, %llu streams (miniz %llu, Info-ZIP %llu, 7-Zip %llu, Go %llu; %llu zlib family: %llu deflated bytes in %llu record bytes), "
                 "deflated %llu, record %zu (%.2f%% of deflated), checkpoints %llu (%llu/%llu/%llu)\n",
-                V, base ? base + 1 : path, a.n, nm, (unsigned long long)ri.ns, (unsigned long long)ri.family,
+                V, base ? base + 1 : path, a.n, nm, (unsigned long long)ri.ns, (unsigned long long)ri.mz, (unsigned long long)ri.iz,
+                (unsigned long long)ri.x7, (unsigned long long)ri.go, (unsigned long long)ri.family,
                 (unsigned long long)ri.family_csize, (unsigned long long)ri.family_rec, (unsigned long long)ri.deflated, record.n,
                 ri.deflated ? 100.0 * record.n / ri.deflated : 0.0, (unsigned long long)ri.ncp, (unsigned long long)cp_modes[0],
                 (unsigned long long)cp_modes[1], (unsigned long long)cp_modes[2]);
+        if (P->record_kept) {
+            ptest_mem km;
+            vg_reader kr = ptest_reader(&km, record.p, record.n);
+            fprintf(stderr, "        record_kept %llu, decode %.2f s (%.1f MB/s), whole rebuild %.2f s (%.1f MB/s), bit for bit\n",
+                    (unsigned long long)P->record_kept(&kr), rt_decode_s, a.n / 1e6 / (rt_decode_s > 0 ? rt_decode_s : 1e-9),
+                    rt_encode_s, a.n / 1e6 / (rt_encode_s > 0 ? rt_encode_s : 1e-9));
+        }
         rinfo_free(&ri);
     }
     free(a.p); free(content.p); free(record.p);
@@ -2543,6 +2561,15 @@ int main(int argc, char **argv)
     if (!mkdtemp(dir)) { perror(dir); return 2; }
     make_sources();
     fprintf(stderr, "zlib %s (the family was checked with %s)\n", zlibVersion(), VGZ_ZLIB_CHECKED);
+    if (getenv("ZIP_REAL_ONLY")) {
+        /* (arc-zipmakers: the real archives named on the command line alone, under version ZIP_REAL_ONLY) */
+        V = (uint32_t)atoi(getenv("ZIP_REAL_ONLY"));
+        P = vg_plugin_find("ZIP", V);
+        CHECK(P != NULL);
+        for (int i = 1; P && i < argc; ++i) real_zip(argv[i]);
+        if (!getenv("ZIP_KEEP")) sh("rm -rf '%s'", dir);
+        return PTEST_DONE();
+    }
     if (getenv("ZIP_ONLY_V10")) {
         /* (arc-oldzip: version 10's cases alone, for mutation runs: 5's, 8's and 9's again under it, then its own) */
         zv5 = 10;

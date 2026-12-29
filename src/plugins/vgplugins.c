@@ -663,6 +663,9 @@ extern const vg_plugin vg_plugin_ufospk2;
 extern const vg_plugin vg_plugin_zip10;
 extern const vg_plugin vg_plugin_wise4;
 /* (end arc-oldzip) */
+/* arc-zipmakers */
+extern const vg_plugin vg_plugin_zip11;
+/* (end arc-zipmakers) */
 /* (end archives-1221) */
 const vg_plugin *const vg_plugins[] = {
     &vg_plugin_acbao,
@@ -1146,6 +1149,9 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_zip8,
     &vg_plugin_zip9,
     &vg_plugin_zip10,
+    /* arc-zipmakers */
+    &vg_plugin_zip11,
+    /* (end arc-zipmakers) */
     &vg_plugin_ziploc,
     &vg_plugin_zipseq,
     &vg_plugin_zlibwrap,
