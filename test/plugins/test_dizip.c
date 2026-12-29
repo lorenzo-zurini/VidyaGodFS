@@ -369,7 +369,20 @@ static void case_ms_past(void)
         memcpy(e + 32768 + 1000, "XYZ", 3); e[32768 + 4996] = 0xEE; memcpy(e + 32768 + 4997, "XYZ", 3);
         unsigned char *sa = encode_hist(&q3, e, 32768, 5000, &na), *sb = encode_hist(&buf, e, 32768, 5000, &nb);
         CHECK(sa && sb && (na != nb || memcmp(sa, sb, na) != 0));
-        free(sa); free(sb); free(e);
+        free(sa); free(sb);
+        /* a short last block ending with 6 bytes seen twice before, far followed by the block before's byte at the
+         * offset just past the end (what a reused buffer holds there), near by another: only the buffer reading takes
+         * the far one */
+        const size_t L = 5000;
+        memcpy(e, d, 32768 + L);
+        const unsigned char b0 = e[L] ? e[L] : (e[L] = 0x41), other = (unsigned char)(b0 ^ 0x5A);
+        memcpy(e + 32768 + 500, "QWERTY", 6); e[32768 + 506] = b0;
+        memcpy(e + 32768 + 4000, "QWERTY", 6); e[32768 + 4006] = other;
+        e[32768 + L - 7] = 0xEE; memcpy(e + 32768 + L - 6, "QWERTY", 6);
+        dizip_params z0 = { 9, 15, 15, 0, 0, 1, 0, 0x00 + 1, 0 }, zb = { 9, 15, 15, 0, 0, 1, 0, DIZIP_PAST_BUFFER, 0 };
+        unsigned char *s0 = encode_hist(&z0, e, 32768, L, &na), *sbf = encode_hist(&zb, e, 32768, L, &nb);
+        CHECK(s0 && sbf && (na != nb || memcmp(s0, sbf, na) != 0));
+        free(s0); free(sbf); free(e);
     }
     fprintf(stderr, "  MSZIP with the byte past the ends: warmed up from every block before = the continuous run; the trap decided\n");
     free(d);
