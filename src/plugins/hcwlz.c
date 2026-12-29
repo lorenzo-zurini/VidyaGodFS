@@ -136,7 +136,7 @@ size_t hcwlz_encode(const unsigned char *dec, const unsigned char *lit, size_t d
         if (!held(&h, k) && ml >= 3 && !((size_t)k + F >= endlim)) {
             long L = ml > F ? F : ml, d = k - mp;
             if (L > (long)dn - k) L = (long)dn - k;
-            if (k - s0 < BOUND && L > d + 1) L = d + 1;
+            /* (rule 5's d + 1 is already in the walk's match length: insert() bounds it) */
             if (L >= 3 && d >= 1 && d <= WIN) {
                 unsigned code = (unsigned)(d - 1) | (unsigned)(L - 3) << 12;
                 grp[gn++] = (unsigned char)code;
