@@ -42,6 +42,7 @@
 #include "vgseg.h"
 #include "segrec.h"   // (arc-reckept: record_kept of every record family)
 #include "rar29x.h"   // (arc-rarexact: the RAR 9 case packs its file with it)
+#include "rar29m3.h"  // (arc-rarm3: the RAR 10 case packs its group with it)
 #include "xseg.h"
 #include "pview.h"
 #include "segs.h"
@@ -20597,6 +20598,73 @@ TEST(arc_rarexact_rar9_m1_through_the_host) {
         PcW Cw, Rw; vg_writer CW{ &Cw, PcW::Put }, RW{ &Rw, PcW::Put };
         char E[512] = "";
         CHECK(P8->decode(&Rd, &CW, &RW, E, sizeof E) == VG_ERR);
+    }
+}
+
+// ==========================================================================
+// arc-rarm3: RAR 10 through the host. A solid RAR4 group compressed as WinRAR 3.x's -m5 makes it (rar29m3.h: an LZ file
+// of random bytes, then a PPM text file with runs), as rar 3.93 made the same group bit for bit in test_rar: RAR 10 makes
+// it again (layout RAR/10, record_kept 0); RAR 9 refuses it.
+TEST(arc_rarm3_rar10_m5_group_through_the_host) {
+    auto L16 = [](std::vector<uint8_t> &V, unsigned Y) { V.push_back(uint8_t(Y)); V.push_back(uint8_t(Y >> 8)); };
+    auto L32 = [](std::vector<uint8_t> &V, uint32_t Y) { for (int I = 0; I < 4; ++I) V.push_back(uint8_t(Y >> (8 * I))); };
+    std::vector<uint8_t> A(6000), T;
+    uint32_t X = 5;
+    for (auto &B : A) { X ^= X << 13; X ^= X >> 17; X ^= X << 5; B = uint8_t(X >> 24); }
+    const char *W[] = { "crack ", "nfo ", "the ", "group ", "release ", "of " };
+    while (T.size() < 5000) {
+        X ^= X << 13; X ^= X >> 17; X ^= X << 5;
+        if (X % 9 == 0) T.insert(T.end(), 6 + X % 20, '=');
+        else if (X % 9 == 1) { T.push_back('\r'); T.push_back('\n'); }
+        else { const char *S = W[(X >> 8) % 6]; T.insert(T.end(), S, S + std::strlen(S)); }
+    }
+    T.resize(5000);
+    std::vector<uint8_t> Pk[2];
+    {
+        const uint8_t *D[2] = { A.data(), T.data() };
+        size_t N[2] = { A.size(), T.size() };
+        int Md[2] = { M3_LZ, M3_PPM };
+        auto Put = [](void *Ctx, size_t F, const uint8_t *P, size_t N) -> int { auto *V = static_cast<std::vector<uint8_t> *>(Ctx); V[F].insert(V[F].end(), P, P + N); return 0; };
+        CHECK(m3e_group(5, 4u << 20, 2, D, N, Md, Put, Pk) == 0);
+    }
+    std::vector<uint8_t> Rar = { 'R', 'a', 'r', '!', 0x1A, 0x07, 0x00 };
+    auto Block = [&](unsigned Type, unsigned Flags, const std::vector<uint8_t> &H, const std::vector<uint8_t> &Data) {
+        std::vector<uint8_t> B = { 0, 0, uint8_t(Type) };
+        L16(B, Flags); L16(B, unsigned(7 + H.size()));
+        B.insert(B.end(), H.begin(), H.end());
+        const uint32_t C = uint32_t(crc32(0, B.data() + 2, uInt(B.size() - 2))) & 0xffff;
+        B[0] = uint8_t(C); B[1] = uint8_t(C >> 8);
+        Rar.insert(Rar.end(), B.begin(), B.end());
+        Rar.insert(Rar.end(), Data.begin(), Data.end());
+    };
+    Block(0x73, 0x08, std::vector<uint8_t>(6, 0), {});
+    const std::vector<uint8_t> *Un[2] = { &A, &T };
+    const std::string Names[2] = { "crack\\patch.exe", "crack\\release.nfo" };
+    for (int F = 0; F < 2; ++F) {
+        std::vector<uint8_t> H;
+        L32(H, uint32_t(Pk[F].size())); L32(H, uint32_t(Un[F]->size())); H.push_back(2); L32(H, uint32_t(crc32(0, Un[F]->data(), uInt(Un[F]->size()))));
+        L32(H, 0x5A3C2E11u); H.push_back(29); H.push_back(0x35); L16(H, unsigned(Names[F].size())); L32(H, 0x20);
+        H.insert(H.end(), Names[F].begin(), Names[F].end());
+        Block(0x74, 0x8000 | 0xC0 | (F ? 0x10 : 0), H, Pk[F]);   // 4 MiB dictionary; the second file solid
+    }
+    Block(0x7B, 0, {}, {});
+    NxCoded C = NxRound("RAR", 10, Rar);
+    const plugins::Member *M = NxFind(C.Ms, "crack/release.nfo");
+    CHECK(C.Ok && M && M->size == T.size());
+    const vg_plugin *P = plugins::Find("RAR", 10);
+    CHECK(P != nullptr);
+    if (P) {
+        vg_reader Rr = PcReader(C.R);
+        CHECK(P->record_kept && P->record_kept(&Rr) == 0);
+        CHECK(C.R.size() >= 64 && std::memcmp(C.R.data() + C.R.size() - 64, "VGRAR010", 8) == 0);
+    }
+    const vg_plugin *P9 = plugins::Find("RAR", 9);
+    CHECK(P9 != nullptr);
+    if (P9) {
+        vg_reader Rd = PcReader(Rar);
+        PcW Cw, Rw; vg_writer CW{ &Cw, PcW::Put }, RW{ &Rw, PcW::Put };
+        char E[512] = "";
+        CHECK(P9->decode(&Rd, &CW, &RW, E, sizeof E) == VG_ERR);
     }
 }
 

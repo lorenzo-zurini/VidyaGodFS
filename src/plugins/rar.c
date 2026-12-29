@@ -125,6 +125,16 @@
  * parameters and a restart point (rar29x.h), record_kept 0. Every segment is checked by its generator before it is put; a
  * stream the encoder does not make exactly is refused, never kept. Refused too, with the method and dictionary named:
  * any other RAR 2.9 compression, RAR 2.0, RAR 5.0, an encrypted compressed file (the reasons version 8 gave).
+ *
+ * VERSION 10 (arc-rarm3, 29-30 December): version 9's exact paths (its decode and encode; records RAR/7 and RAR/9 still
+ * closed), and RAR4 files compressed by WinRAR 3.x's -m3 to -m5 (methods 0x33-0x35, UNP_VER 29, not encrypted, each file
+ * one piece) made again by rar29m3.h, a model of WinRAR 3.60-4.11's one-thread engine found by differential testing. A
+ * SOLID GROUP (a file that is not solid and the solid files after it, one method and dictionary) is decoded whole by
+ * rar3.h, each file's mode found (no PPM block: LZ; one PPM block and no literal: PPM; a filter or both kinds: refused),
+ * made again whole by rar29m3.h and compared byte for byte; then each file is a K_M3 segment over its packed data (content
+ * its decoded bytes, record bytes layout M3/1: m3_rec below, parameters only, record_kept 0). The record is layout RAR/10
+ * ("VGRAR010"). A group the model does not make exactly is refused, never kept, naming the method, dictionary and files.
+ * Seeking: a K_M3 segment's generator makes its whole group (at most M3E_MAX_GROUP bytes) from the group's segments.
  * Bounds: at most VG_MAX_MEMBERS files, a header of at most 2 MiB; every size is checked against the container's.
  */
 #include "rar20.h"

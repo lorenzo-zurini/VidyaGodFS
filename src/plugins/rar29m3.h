@@ -9,13 +9,14 @@
  * source, a disassembly) was read.
  *
  * WHAT IT MAKES. A solid group's files in order (a file that is not solid is a group of its own), each wholly in one MODE:
- *   M3_LZ   one LZ block (one table) for the whole file: WinRAR's -m3 parse (hash tables, a hash chain, one-step lazy
- *           evaluation, repeat distances), no filter, no table changed inside the file;
+ *   M3_LZ   WinRAR's -m3 LZ parse (hash tables, a hash chain, one-step lazy evaluation, repeat distances) in blocks of
+ *           16,384 entries that run on over the group's LZ files, no filter;
  *   M3_PPM  one PPM block (PPMd var. H; -m5 order 8 and 25 MB, -m4 order 6 and 20 MB; the group's first PPM block starts the
- *           model, later ones go on with it), runs of 8 or more equal bytes coded as the escape's run code.
+ *           model, later ones go on with it), runs of 8 or more equal bytes as the escape's run code, matches of 128 bytes
+ *           or more on a 16-byte grid as its match code, then the junk LZ block WinRAR leaves after a PPM file.
  * What WinRAR does beyond this (its adaptive price model, which declines short matches in text and low-entropy data, new
- * tables at 32 KiB boundaries, PPM/LZ switches inside a file, the filters, PPM's long match code, several threads) is not
- * made: such a stream comes out different and the caller refuses it.
+ * tables at some file starts of a solid group, PPM/LZ switches inside a file, the filters, the 64 KiB dictionary's limits,
+ * several threads) is not made: such a stream comes out different and the caller refuses it.
  *
  * THE INTERFACE. m3e_group makes a whole group from its files' bytes; a group is at most M3E_MAX_GROUP bytes.
  */
