@@ -663,6 +663,9 @@ extern const vg_plugin vg_plugin_ufospk2;
 extern const vg_plugin vg_plugin_zip10;
 extern const vg_plugin vg_plugin_wise4;
 /* (end arc-oldzip) */
+/* arc-chm */
+extern const vg_plugin vg_plugin_chm4;
+/* (end arc-chm) */
 /* (end archives-1221) */
 const vg_plugin *const vg_plugins[] = {
     &vg_plugin_acbao,
@@ -737,6 +740,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_chm,
     &vg_plugin_chm2,
     &vg_plugin_chm3,
+    &vg_plugin_chm4,   /* arc-chm */
     &vg_plugin_chromepak,
     &vg_plugin_clpaq,
     &vg_plugin_cmbig,

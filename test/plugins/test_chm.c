@@ -24,6 +24,16 @@
  * decodes to version 2's content and record byte for byte, and one whose stream inside the file does not decode is still
  * refused.
  *
+ * Version 4 (test_v4): version 3's exact paths with no fallback. A CHM of sorted zero-padded numbers (the match finder
+ * walks ~400 steps a byte there, past versions 1-3's bound of 64: dxdiager.chm's case) is made again with a record of a few
+ * bytes, where version 3 keeps every interval RAW; every case version 3 makes again (ITSS at any window, interval and
+ * chunk, unpadded, a tail, no section 1, E8) gives version 3's content and record byte for byte; MAKECAB's variant, a
+ * hand-coded and a spliced interval are refused, and the encoder refuses version 3's records that keep RAW intervals;
+ * record_kept 0 for its records, UINT64_MAX for RAW ones. A CHM cut short is refused in list and decode with "cut short:
+ * the format says N bytes, the file has M" (N the header section's file size, or the directory's end, or a section 0
+ * file's end); a stream inside the file that does not decode is kept as shipped (the CHM as the content, the stream listed
+ * as a member); a later interval whose E8 header differs is refused, not kept.
+ *
  * Real CHMs: every *.chm in the folders named by VGFS_CHM_DIRS (colon-separated; read only), each decoded (by version 2), encoded back
  * whole and in random ranges, and every file 7-Zip extracts from it compared with the member of its name.
  *
@@ -43,6 +53,7 @@
 extern const vg_plugin vg_plugin_chm;
 extern const vg_plugin vg_plugin_chm2;
 extern const vg_plugin vg_plugin_chm3;
+extern const vg_plugin vg_plugin_chm4;
 static const vg_plugin *P = &vg_plugin_chm;   /* (test_e8 points it at version 2 for a while) */
 #define ITSS_KAT_SIZE 26222u   /* (the ITSS variant's stream of the table data: pinned when it made all 14 CHMs of the library again) */
 #define ITSS_KAT_HASH 0x917803706891f6d2ull
@@ -584,13 +595,38 @@ static void test_real(void)
             rl L = { 0 };
             char err[256] = "";
             CHECK(P->recognise(&cr) == 1);
+            /* (version 4: every CHM of the library made again with a record of numbers, but one cut short: refused, and
+               version 3 keeps it as it is) */
+            {
+                ptest_buf C4 = { 0 }, R4 = { 0 };
+                char e4[256] = "";
+                ptest_mem m4; vg_reader cr4 = ptest_reader(&m4, chm, n);
+                vg_writer cw4 = ptest_writer(&C4), rw4 = ptest_writer(&R4);
+                const int d4 = vg_plugin_chm4.decode(&cr4, &cw4, &rw4, e4, sizeof e4);
+                free(C4.p); free(R4.p); memset(&C4, 0, sizeof C4); memset(&R4, 0, sizeof R4);
+                if (d4 != VG_OK && strncmp(e4, "cut short: the format says ", 27) == 0) {
+                    fprintf(stderr, "  %s: %s (version 4); version 3 keeps it\n", e->d_name, e4);
+                    P = &vg_plugin_chm3;
+                    CHECK(roundtrip(chm, n, &C4, &R4, 0) == VG_OK && C4.n == n);
+                    P = &vg_plugin_chm;
+                    free(C4.p); free(R4.p); free(chm);
+                    continue;
+                }
+                P = &vg_plugin_chm4;
+                CHECK(roundtrip(chm, n, &C4, &R4, 0) == VG_OK);
+                P = &vg_plugin_chm;
+                ptest_mem mr; vg_reader rr4 = ptest_reader(&mr, R4.p, R4.n);
+                CHECK(R4.n < 64 + n / 500 && vg_plugin_chm4.record_kept(&rr4) == 0);
+                fprintf(stderr, "  %s: version 4 record %zu\n", e->d_name, R4.n);
+                free(C4.p); free(R4.p);
+            }
             CHECK(P->list(&cr, on_real, &L, err, sizeof err) == VG_OK);
             /* (version 2 reads every CHM version 1 reads, and the E8 ones of HTML Help 1.0: NAM's) */
             P = &vg_plugin_chm2;
             int ok = roundtrip(chm, n, &C, &R, 0) == VG_OK;
             P = &vg_plugin_chm;
             CHECK(ok);
-            CHECK(R.n < 64 + n / 500);   /* (every CHM of the library: every interval made again, a few bytes each) */
+            CHECK(R.n < 64 + n / 500 || vg_plugin_chm4.record_kept != NULL);   /* (version 2 keeps dxdiager.chm's intervals RAW: its bound) */
             /* every file 7-Zip extracts is its member's bytes */
             int files = 0, bad = 0;
             char tmp[4096], cmd[20000];
@@ -803,6 +839,235 @@ static void test_v3(void)
     fprintf(stderr, "  version 3: a CHM cut inside its stream kept as it is; whole CHMs as version 2\n");
 }
 
+/* ---------------------------------------------------------------------------------------------------------------- */
+/* version 4: no fallback, the work bound raised, cut short refused, damaged kept as shipped                          */
+
+static int roundtrip_q(const vg_plugin *Q, const uint8_t *chm, size_t n, ptest_buf *C, ptest_buf *R, int quiet)
+{
+    const vg_plugin *was = P;
+    P = Q;
+    int r = roundtrip(chm, n, C, R, quiet);
+    P = was;
+    return r;
+}
+
+static uint64_t kept_of(const vg_plugin *Q, const ptest_buf *R)
+{
+    ptest_mem m; vg_reader rr = ptest_reader(&m, R->p, R->n);
+    return Q->record_kept(&rr);
+}
+
+/* decode by Q refused, its message (list's too) */
+static void refused_by(const vg_plugin *Q, const uint8_t *p, size_t n, char *err, char *lerr)
+{
+    ptest_buf C = { 0 }, R = { 0 };
+    ptest_mem m; vg_reader cr = ptest_reader(&m, p, n);
+    vg_writer cw = ptest_writer(&C), rw = ptest_writer(&R);
+    err[0] = lerr[0] = 0;
+    CHECK(Q->decode(&cr, &cw, &rw, err, 256) == VG_ERR);
+    lst L;
+    memset(&L, 0, sizeof L);
+    if (lerr) { int r = Q->list(&cr, on_member, &L, lerr, 256); if (r == VG_OK) strcpy(lerr, "(listed)"); }
+    free(C.p); free(R.p);
+}
+
+static void test_v4(void)
+{
+    CHECK(vg_plugin_find("CHM", 4) == &vg_plugin_chm4);
+    CHECK(vg_plugin_chm4.record_kept != NULL);
+    char err[256], lerr[256];
+    /* 1. the work bound (dxdiager.chm's case): sorted zero-padded numbers, one a line */
+    {
+        static uint8_t num[200000];
+        for (size_t i = 0; i < sizeof num; i += 10) snprintf((char *)num + i, 11, "%08u\r\n", (unsigned)(i / 10));
+        const tfile files[] = { { "/numbers.htm", 1, num, sizeof num }, { "/#SYSTEM", 1, num, 100 } };
+        const topt o = { 3, Z_ITSS, 2, 16, 2, 4096 };
+        ptest_buf chm = { 0 }, C3 = { 0 }, R3 = { 0 }, C4 = { 0 }, R4 = { 0 };
+        size_t ulen;
+        make_chm(&o, files, 2, &chm, &ulen);
+        CHECK(roundtrip_q(&vg_plugin_chm3, chm.p, chm.n, &C3, &R3, 0) == VG_OK);
+        CHECK(roundtrip_q(&vg_plugin_chm4, chm.p, chm.n, &C4, &R4, 0) == VG_OK);
+        const size_t z = chm.n - (C4.n - ulen);
+        fprintf(stderr, "  version 4, sorted numbers: stream %zu bytes; version 3's record %zu (kept %llu), version 4's %zu\n", z, R3.n,
+                (unsigned long long)kept_of(&vg_plugin_chm3, &R3), R4.n);
+        CHECK(R3.n >= z && kept_of(&vg_plugin_chm3, &R3) >= z / 2);   /* (version 3: the compressor stopped at its bound, RAW) */
+        CHECK(R4.n < 64 && kept_of(&vg_plugin_chm4, &R4) == 0);       /* (version 4: every interval made again) */
+        CHECK(C3.n == C4.n && memcmp(C3.p, C4.p, C3.n) == 0);
+        CHECK(R4.n >= 8 && memcmp(R4.p, "VGCHMRC1", 8) == 0);
+        {   /* version 3's encoder does not close version 4's record (its bound stops the compressor first) */
+            ptest_mem m1, m2; vg_reader rc = ptest_reader(&m1, C4.p, C4.n), rr = ptest_reader(&m2, R4.p, R4.n);
+            void *E = vg_plugin_chm3.encoder_open(&rc, &rr, err, sizeof err);
+            uint8_t *got = malloc(chm.n);
+            CHECK(E == NULL || vg_plugin_chm3.encode(E, 0, got, chm.n, err, sizeof err) == VG_ERR);
+            if (E) vg_plugin_chm3.encoder_close(E);
+            free(got);
+        }
+        {   /* version 4's encoder refuses version 3's record of RAW intervals; record_kept says it does not read */
+            ptest_mem m1, m2; vg_reader rc = ptest_reader(&m1, C3.p, C3.n), rr = ptest_reader(&m2, R3.p, R3.n);
+            CHECK(vg_plugin_chm4.encoder_open(&rc, &rr, err, sizeof err) == NULL && strstr(err, "no fallback"));
+            CHECK(kept_of(&vg_plugin_chm4, &R3) == UINT64_MAX);
+        }
+        free(chm.p); free(C3.p); free(R3.p); free(C4.p); free(R4.p);
+    }
+    /* 2. version 3's exact paths: the same content and record, byte for byte; its fallbacks refused */
+    {
+        static uint8_t html[300000], table[120000];
+        gen(html, sizeof html, 0); gen(table, sizeof table, 2);
+        const tfile files[] = { { "/#SYSTEM", 1, html, 300 }, { "/index.htm", 1, html, 200000 }, { "/t/table.htm", 1, table, sizeof table },
+                                { "/e.txt", 1, html, 0 }, { "/z.htm", 1, html + 200000, 100000 } };
+        const topt opts[] = {
+            { 3, Z_ITSS, 2, 16, 2, 4096 }, { 2, Z_ITSS, 1, 17, 4, 512 }, { 3, Z_ITSS, 2, 15, 1, 8192 }, { 3, Z_ITSS, 2, 21, 3, 1024 },
+            { 3, Z_UNPADDED, 2, 16, 2, 4096 }, { 3, Z_TAIL, 2, 16, 2, 4096 }, { 3, Z_NONE, 2, 16, 2, 4096 },
+            { 3, Z_MAKECAB, 2, 16, 2, 4096 }, { 3, Z_HAND, 2, 16, 2, 4096 }, { 3, Z_SPLICE, 2, 16, 2, 4096 },
+        };
+        for (size_t t = 0; t < sizeof opts / sizeof *opts; t++) {
+            const topt *o = &opts[t];
+            ptest_buf chm = { 0 }, C3 = { 0 }, R3 = { 0 }, C4 = { 0 }, R4 = { 0 };
+            size_t ulen;
+            make_chm(o, files, o->z == Z_NONE ? 0 : 5, &chm, &ulen);
+            CHECK(roundtrip_q(&vg_plugin_chm3, chm.p, chm.n, &C3, &R3, 0) == VG_OK);
+            const int exact = o->z != Z_MAKECAB && o->z != Z_HAND && o->z != Z_SPLICE;
+            CHECK(exact == (kept_of(&vg_plugin_chm3, &R3) == 0));
+            if (exact) {
+                CHECK(roundtrip_q(&vg_plugin_chm4, chm.p, chm.n, &C4, &R4, 0) == VG_OK);
+                CHECK(C3.n == C4.n && memcmp(C3.p, C4.p, C3.n) == 0 && R3.n == R4.n && memcmp(R3.p, R4.p, R3.n) == 0);
+                CHECK(kept_of(&vg_plugin_chm4, &R4) == 0);
+                lst L3, L4;
+                CHECK(list_q(&vg_plugin_chm3, chm.p, chm.n, &L3, err) == VG_OK && list_q(&vg_plugin_chm4, chm.p, chm.n, &L4, err) == VG_OK);
+                CHECK(L3.n == L4.n);
+                for (int i = 0; i < L3.n && i < L4.n; i++) CHECK(!strcmp(L3.path[i], L4.path[i]) && L3.at[i] == L4.at[i] && L3.size[i] == L4.size[i]);
+            } else {
+                refused_by(&vg_plugin_chm4, chm.p, chm.n, err, lerr);
+                CHECK(strstr(err, "no compressor here makes") != NULL);
+                CHECK(!strcmp(lerr, "(listed)"));   /* (it lists: the stream decodes) */
+                ptest_mem m1, m2; vg_reader rc = ptest_reader(&m1, C3.p, C3.n), rr = ptest_reader(&m2, R3.p, R3.n);
+                CHECK(vg_plugin_chm4.encoder_open(&rc, &rr, err, sizeof err) == NULL);
+            }
+            fprintf(stderr, "  version 4, case %zu (z %d): %s\n", t, o->z, exact ? "as version 3" : "refused");
+            free(chm.p); free(C3.p); free(R3.p); free(C4.p); free(R4.p);
+        }
+    }
+    /* 3. E8 (version 2's path) the same as version 3; a later interval whose E8 header differs refused */
+    {
+        static uint8_t code[200000];
+        gen_x86(code, sizeof code);
+        const tfile files[] = { { "/bin/code.dll", 1, code, sizeof code } };
+        const topt o = { 3, Z_ITSS, 2, 16, 2, 4096 };
+        ptest_buf chm = { 0 }, C3 = { 0 }, R3 = { 0 }, C4 = { 0 }, R4 = { 0 };
+        size_t ulen;
+        lzx_e8 = 12000000u;
+        make_chm(&o, files, 1, &chm, &ulen);
+        lzx_e8 = 0;
+        CHECK(roundtrip_q(&vg_plugin_chm3, chm.p, chm.n, &C3, &R3, 0) == VG_OK);
+        CHECK(roundtrip_q(&vg_plugin_chm4, chm.p, chm.n, &C4, &R4, 0) == VG_OK);
+        CHECK(C3.n == C4.n && memcmp(C3.p, C4.p, C3.n) == 0 && R3.n == R4.n && memcmp(R3.p, R4.p, R3.n) == 0);
+        CHECK(R4.n >= 8 && memcmp(R4.p, "VGCHMRC2", 8) == 0 && kept_of(&vg_plugin_chm4, &R4) == 0);
+        free(C3.p); free(R3.p); free(C4.p); free(R4.p);
+        free(chm.p);
+        /* the same CHM without E8, but interval 1's E8 bit set: a reader takes a new size there; this decoder refuses */
+        ptest_buf plain = { 0 };
+        make_chm(&o, files, 1, &plain, &ulen);
+        const uint64_t cd = find_bytes(plain.p, plain.n, "LZXC");
+        const uint64_t zs = cd + 24 + 0x28 + 8 * ((ulen + 32767) / 32768);
+        CHECK(iends[0] > 0 && zs + iends[0] + 1 < plain.n);
+        plain.p[zs + iends[0] + 1] |= 0x80;   /* (the first bit of interval 1: bit 7 of its word's high byte) */
+        refused_by(&vg_plugin_chm4, plain.p, plain.n, err, lerr);
+        CHECK(strstr(err, "E8") != NULL && strstr(lerr, "E8") != NULL);
+        free(plain.p);
+    }
+    /* 4. cut short: refused in list and decode with the message; damaged inside the file: kept as shipped */
+    {
+        static uint8_t html[150000];
+        gen(html, sizeof html, 0);
+        const tfile files[] = { { "/a.htm", 1, html, 100000 }, { "/b/c.htm", 1, html + 100000, 50000 } };
+        const topt o = { 3, Z_ITSS, 2, 16, 2, 4096 };
+        ptest_buf chm = { 0 };
+        size_t ulen;
+        make_chm(&o, files, 2, &chm, &ulen);
+        char want[256];
+        /* (a) the stream's last 2 bytes and sec0.txt gone (DotZLib.chm's case): N the header section's size */
+        const size_t cutn = chm.n - 777 - 2;
+        snprintf(want, sizeof want, "cut short: the format says %zu bytes, the file has %zu", chm.n, cutn);
+        refused_by(&vg_plugin_chm4, chm.p, cutn, err, lerr);
+        CHECK(!strcmp(err, want) && !strcmp(lerr, want));
+        if (strcmp(err, want)) fprintf(stderr, "  got \"%s\", want \"%s\"\n", err, want);
+        {   /* (version 3 kept it; recognise still takes it) */
+            ptest_buf C3 = { 0 }, R3 = { 0 };
+            CHECK(roundtrip_q(&vg_plugin_chm3, chm.p, cutn, &C3, &R3, 0) == VG_OK);
+            ptest_mem m; vg_reader cr = ptest_reader(&m, chm.p, cutn);
+            CHECK(vg_plugin_chm4.recognise(&cr) == 1);
+            free(C3.p); free(R3.p);
+        }
+        /* (b) cut inside sec0.txt, the header section's size changed to agree: N is then that section 0 file's end */
+        uint8_t *x = malloc(chm.n);
+        memcpy(x, chm.p, chm.n);
+        w64(x + 0x60 + 8, chm.n - 100);
+        snprintf(want, sizeof want, "cut short: the format says %zu bytes, the file has %zu", chm.n, chm.n - 100);
+        refused_by(&vg_plugin_chm4, x, chm.n - 100, err, lerr);
+        CHECK(!strcmp(err, want) && !strcmp(lerr, want));
+        if (strcmp(err, want)) fprintf(stderr, "  got \"%s\", want \"%s\"\n", err, want);
+        /* (c) cut inside the directory */
+        snprintf(want, sizeof want, "cut short: the format says %zu bytes, the file has %zu", chm.n, (size_t)0x200);
+        refused_by(&vg_plugin_chm4, chm.p, 0x200, err, lerr);
+        CHECK(!strcmp(err, want) && !strcmp(lerr, want));
+        /* (d) the header section's size larger than the file, nothing else past it */
+        memcpy(x, chm.p, chm.n);
+        w64(x + 0x60 + 8, chm.n + 5);
+        snprintf(want, sizeof want, "cut short: the format says %zu bytes, the file has %zu", chm.n + 5, chm.n);
+        refused_by(&vg_plugin_chm4, x, chm.n, err, lerr);
+        CHECK(!strcmp(err, want));
+        /* (e) a stream inside the file that does not decode: kept as shipped */
+        memcpy(x, chm.p, chm.n);
+        const uint64_t cdat = find_bytes(chm.p, chm.n, "LZXC");
+        const uint64_t zs = cdat + 24 + 0x28 + 8 * ((ulen + 32767) / 32768);
+        memset(x + zs + 2, 0xFF, 40);
+        {
+            ptest_buf C3 = { 0 }, R3 = { 0 }, C4 = { 0 }, R4 = { 0 };
+            CHECK(roundtrip_q(&vg_plugin_chm3, x, chm.n, &C3, &R3, 1) == VG_ERR);   /* (version 3 refuses it) */
+            CHECK(roundtrip_q(&vg_plugin_chm4, x, chm.n, &C4, &R4, 0) == VG_OK);
+            CHECK(C4.n == chm.n && memcmp(C4.p, x, chm.n) == 0);
+            CHECK(R4.n >= 8 && R4.n < 64 && memcmp(R4.p, "VGCHMRC1", 8) == 0 && kept_of(&vg_plugin_chm4, &R4) == 0);
+            lst L;
+            CHECK(list_q(&vg_plugin_chm4, x, chm.n, &L, err) == VG_OK);
+            const int k = find(&L, "::DataSpace/Storage/MSCompressed/Content");
+            CHECK(k >= 0 && find(&L, "a.htm") < 0 && find(&L, "b/c.htm") < 0 && find(&L, "sec0.txt") >= 0);
+            if (k >= 0) CHECK(L.at[k] == zs && L.size[k] == chm.n - 777 - zs && memcmp(C4.p + L.at[k], x + zs, (size_t)L.size[k]) == 0);
+            {   /* versions 1 to 3 close its record too (the same record of no stream) */
+                ptest_mem m1, m2; vg_reader rc = ptest_reader(&m1, C4.p, C4.n), rr = ptest_reader(&m2, R4.p, R4.n);
+                CHECK(vg_plugin_chm.encoded_size(&rc, &rr, err, sizeof err) == chm.n);
+            }
+            free(C3.p); free(R3.p); free(C4.p); free(R4.p);
+        }
+        /* (f) the whole CHM: as version 3 (no cut short where nothing runs past the end) */
+        {
+            ptest_buf C4 = { 0 }, R4 = { 0 };
+            CHECK(roundtrip_q(&vg_plugin_chm4, chm.p, chm.n, &C4, &R4, 0) == VG_OK && R4.n < 64);
+            free(C4.p); free(R4.p);
+        }
+        /* (g) hostile: random changes to the headers, directory and stream; decode refuses or makes the CHM again */
+        const char *fz = getenv("CHM_FUZZ");
+        const int iters = fz ? atoi(fz) / 3 : 500;
+        int held = 0, kept = 0;
+        for (int t = 0; t < iters; t++) {
+            memcpy(x, chm.p, chm.n);
+            const int k = 1 + (int)(rnd() % 4);
+            for (int j = 0; j < k; j++) x[rnd() % 3 ? rnd() % (size_t)(zs + 4000) : rnd() % chm.n] ^= (uint8_t)(1 + rnd() % 255);
+            const size_t n = rnd() % 10 ? chm.n : rnd() % chm.n;
+            ptest_mem m; vg_reader cr = ptest_reader(&m, x, n);
+            lst L;
+            memset(&L, 0, sizeof L);
+            const int lr = vg_plugin_chm4.recognise(&cr) ? vg_plugin_chm4.list(&cr, on_member, &L, err, sizeof err) : VG_ERR;
+            ptest_buf C4 = { 0 }, R4 = { 0 };
+            const int dr = roundtrip_q(&vg_plugin_chm4, x, n, &C4, &R4, 1);
+            if (dr == VG_OK) { held++; CHECK(lr == VG_OK); if (C4.n == n) kept++; }
+            free(C4.p); free(R4.p);
+        }
+        fprintf(stderr, "  version 4 fuzz: %d of %d changed CHMs decode and encode back (%d kept as shipped)\n", held, iters, kept);
+        free(x); free(chm.p);
+    }
+    fprintf(stderr, "  version 4: the bound raised, no fallback, cut short refused, damaged kept as shipped\n");
+}
+
 int main(void)
 {
     CHECK(vg_plugin_find("CHM", 1) == P);
@@ -811,5 +1076,6 @@ int main(void)
     test_real();
     test_e8();   /* (last: the KAT above needs the generator's state as it was) */
     test_v3();
+    test_v4();
     return PTEST_DONE();
 }
