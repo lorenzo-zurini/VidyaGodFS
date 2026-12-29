@@ -37,12 +37,19 @@
  * its opcodes: the OPS region holds the model's body in its place (lzmodel.h: what a predictor run over the piece's
  * decoded bytes does not guess, a few percent of the opcodes), the index states its length. Version 1 is unchanged.
  *
+ * VERSION 3 (arc-refpack, 12-28; magic "VGDK2W3\0", record layout DK2WAD/3): NO FALLBACK. A RefPack piece is kind 4,
+ * RPX: made again exactly by one of refpackx.h's RefPack encoders (Bullfrog's: RPX_TOEND, all 2,015 streams of the
+ * game's five WADs), its OPS region holding only the variant's byte and the stream's head (2 bytes and its sizes); a stream no
+ * variant makes, or one with bytes after its end or another decoded size than it states (version 1's RAW), refuses the
+ * archive. Stored pieces and the gaps are as before (version 1's and 2's exact paths); kinds 1 to 3 are not version 3's.
+ *
  * Bounds: at most VG_MAX_MEMBERS entries; a RefPack piece of at most 256 MiB compressed or decoded (DK2_MAX), stating at
  * most 260 times its compressed size (RefPack makes at most 1028 bytes of 4); at most 1 GiB of content in all.
  * Recognised: "DWFB" and entries that lie within the file.
  */
 #include "arcnames.h"
 #include "lzmodel.h"
+#include "refpackx.h"
 #include "vgplugin.h"
 
 #include <stdarg.h>
@@ -60,8 +67,9 @@
 #define CHUNK (1u << 20)
 static const unsigned char MAGIC[8] = { 'V', 'G', 'D', 'K', '2', 'W', '1', 0 };
 static const unsigned char MAGIC2[8] = { 'V', 'G', 'D', 'K', '2', 'W', '2', 0 };
+static const unsigned char MAGIC3[8] = { 'V', 'G', 'D', 'K', '2', 'W', '3', 0 };
 
-enum { K_STORED = 0, K_REFPACK = 1, K_RAW = 2, K_RPM = 3 };
+enum { K_STORED = 0, K_REFPACK = 1, K_RAW = 2, K_RPM = 3, K_RPX = 4 };
 
 static void seterr(char *err, size_t errlen, const char *fmt, ...)
 {
@@ -397,7 +405,7 @@ static int iv(const unsigned char *p, size_t n, size_t *i, uint64_t *v)
 }
 
 /* a run of the container: from the record (a gap, a RAW piece), the content (a stored piece) or a RefPack piece */
-typedef struct seg { uint64_t at, n, src; uint8_t kind; uint64_t out_n, ops_at, ops_n; } seg;   /* kind: 0 record, 1 content, 2 RefPack, 3 RAW (record), 4 RefPack by the model */
+typedef struct seg { uint64_t at, n, src; uint8_t kind; uint64_t out_n, ops_at, ops_n; } seg;   /* kind: 0 record, 1 content, 2 RefPack, 3 RAW (record), 4 RefPack by the model, 5 RefPack made again (RPX) */
 
 typedef struct denc {
     const vg_reader *content, *record;
@@ -425,7 +433,8 @@ static denc *load(const vg_reader *content, const vg_reader *record, const unsig
 {
     unsigned char h[REC_HDR];
     if (rd(record, 0, h, REC_HDR) != VG_OK || memcmp(h, magic, 8) != 0) { seterr(err, errlen, "dk2wad: not a DK2WAD record of this version"); return NULL; }
-    const uint64_t kmax = magic[6] == '2' ? K_RPM : K_RAW;
+    const int v3 = magic[6] == '3';
+    const uint64_t kmax = v3 ? K_RPX : magic[6] == '2' ? K_RPM : K_RAW;
     uint64_t size = rd64(h + 8), csize = rd64(h + 16), np = rd64(h + 24), ilen = rd64(h + 32), olen = rd64(h + 40), glen = rd64(h + 48);
     uint64_t avail = record->size - REC_HDR;
     if (np > VG_MAX_MEMBERS || ilen > avail || olen > avail - ilen || glen != avail - ilen - olen || ilen > 50ull * (np + 1)) { seterr(err, errlen, "dk2wad: its record's head does not add up"); return NULL; }
@@ -448,7 +457,8 @@ static denc *load(const vg_reader *content, const vg_reader *record, const unsig
     for (uint64_t k = 0; ok && k < np; ++k) {
         uint64_t gap, n, kind, out, on;
         ok = iv(ix, (size_t)ilen, &i, &gap) == VG_OK && iv(ix, (size_t)ilen, &i, &n) == VG_OK && iv(ix, (size_t)ilen, &i, &kind) == VG_OK
-             && iv(ix, (size_t)ilen, &i, &out) == VG_OK && iv(ix, (size_t)ilen, &i, &on) == VG_OK && kind <= kmax && n;
+             && iv(ix, (size_t)ilen, &i, &out) == VG_OK && iv(ix, (size_t)ilen, &i, &on) == VG_OK && kind <= kmax && n
+             && (v3 ? kind == K_STORED || kind == K_RPX : kind != K_RPX);
         ok = ok && gap <= size - pos && n <= size - pos - gap && out <= csize - cat;
         ok = ok && (kind == K_STORED ? out == n && !on : kind == K_RAW ? !on && out <= DK2_MAX : on <= n && n <= DK2_MAX && out <= DK2_MAX && on <= olen - oat);
         if (!ok) break;
@@ -456,7 +466,7 @@ static denc *load(const vg_reader *content, const vg_reader *record, const unsig
         pos += gap;
         seg q = { pos, n, cat, 1, out, 0, 0 };
         if (kind == K_RAW) { q.kind = 3; q.src = raws; raws += n; }   /* src: fixed below */
-        if (kind == K_REFPACK || kind == K_RPM) { q.kind = kind == K_RPM ? 4 : 2; q.ops_at = obase + oat; q.ops_n = on; oat += on; }
+        if (kind == K_REFPACK || kind == K_RPM || kind == K_RPX) { q.kind = kind == K_RPX ? 5 : kind == K_RPM ? 4 : 2; q.ops_at = obase + oat; q.ops_n = on; oat += on; }
         e->s[e->ns++] = q;
         pos += n;
         cat += out;
@@ -493,7 +503,15 @@ static int make_body(denc *e, size_t k, char *err, size_t errlen)
     if (grow(&e->body, &e->body_cap, s->n) || grow(&e->dec, &e->dec_cap, s->out_n ? s->out_n : 1) || grow(&e->ops, &e->ops_cap, s->ops_n ? s->ops_n : 1)) { seterr(err, errlen, "dk2wad: out of memory"); return VG_ERR; }
     if (rd(e->content, s->src, e->dec, (size_t)s->out_n) != VG_OK) { seterr(err, errlen, "dk2wad: its content does not read"); return VG_ERR; }
     if (rd(e->record, s->ops_at, e->ops, (size_t)s->ops_n) != VG_OK) { seterr(err, errlen, "dk2wad: its record does not read"); return VG_ERR; }
-    if (s->kind == 4) {
+    if (s->kind == 5) {
+        size_t hl;
+        uint64_t stated;
+        if (s->ops_n < 6 || s->ops_n > 11 || e->ops[0] == 0 || e->ops[0] >= RPX_VARIANTS || rp_head(e->ops + 1, (size_t)s->ops_n - 1, &hl, &stated) != 0 || hl != s->ops_n - 1 || stated != s->out_n || hl > s->n) {
+            seterr(err, errlen, "dk2wad: a piece's variant or head does not read"); return VG_ERR;
+        }
+        memcpy(e->body, e->ops + 1, hl);
+        if (rpx_encode(e->dec, (size_t)s->out_n, e->ops[0], e->body + hl, (size_t)s->n - hl) != s->n - hl) { seterr(err, errlen, "dk2wad: a piece's stream is not made again at its size"); return VG_ERR; }
+    } else if (s->kind == 4) {
         char why[160];
         if (!e->lzx && !(e->lzx = lzm_ctx_new())) { seterr(err, errlen, "dk2wad: out of memory"); return VG_ERR; }
         if (lzm_build(e->lzx, LZM_REFPACK, e->ops, (size_t)s->ops_n, e->dec, 0, s->out_n, e->body, (size_t)s->n, why, sizeof why)) {
@@ -514,7 +532,7 @@ static int denc_read(denc *e, uint64_t at, unsigned char *buf, size_t n, char *e
         const seg *s = &e->s[k];
         uint64_t off = at - s->at;
         size_t m = s->n - off < n ? (size_t)(s->n - off) : n;
-        if (s->kind == 2 || s->kind == 4) { if (make_body(e, k, err, errlen) != VG_OK) return VG_ERR; memcpy(buf, e->body + off, m); }
+        if (s->kind == 2 || s->kind == 4 || s->kind == 5) { if (make_body(e, k, err, errlen) != VG_OK) return VG_ERR; memcpy(buf, e->body + off, m); }
         else if (rd(s->kind == 1 ? e->content : e->record, s->src + off, buf, m) != VG_OK) { seterr(err, errlen, "dk2wad: its %s does not read", s->kind == 1 ? "content" : "record"); return VG_ERR; }
         buf += m;
         at += m;
@@ -535,10 +553,10 @@ static int dk2_decode_v(const vg_reader *c, int v2, vg_writer *content, vg_write
     size_t src_cap = 0;
     denc *e = NULL;
     uint64_t nraw = 0;
-    lzm_ctx *lzx = v2 ? lzm_ctx_new() : NULL;
+    lzm_ctx *lzx = v2 == 1 ? lzm_ctx_new() : NULL;
     lzm_memory mem;
     memset(&mem, 0, sizeof mem);
-    if (v2 && !lzx) { seterr(err, errlen, "dk2wad: out of memory"); goto done; }
+    if (v2 == 1 && !lzx) { seterr(err, errlen, "dk2wad: out of memory"); goto done; }
     if (!buf || !chk || vb_reserve(&cont, (size_t)a.content_size + 1)) { seterr(err, errlen, "dk2wad: out of memory"); goto done; }
     uint64_t pos = 0;
     for (uint32_t k = 0; k <= a.np; ++k) {
@@ -562,7 +580,19 @@ static int dk2_decode_v(const vg_reader *c, int v2, vg_writer *content, vg_write
             int r = rp_split(src, (size_t)q->n, cont.p + cont.n, q->out_n, &made, ops.p + ops.n, &on2, &used, err, errlen);
             if (r < 0) goto done;
             if (made != q->out_n) { seterr(err, errlen, "dk2wad: a RefPack stream decodes to %llu bytes, its head states %llu", (unsigned long long)made, (unsigned long long)q->out_n); goto done; }
-            if (r == 0) {
+            if (r == 0 && v2 == 3) {
+                /* the variant that makes the opcodes again; its byte and the head are the piece's ops */
+                size_t hl;
+                uint64_t stated;
+                int var = rp_head(src, (size_t)q->n, &hl, &stated) == 0 ? rpx_find(cont.p + cont.n, (size_t)made, src + hl, used - hl) : 0;
+                if (var < 0) { seterr(err, errlen, "dk2wad: out of memory"); goto done; }
+                if (var == 0 || used != q->n) { seterr(err, errlen, "dk2wad: the RefPack stream at %llu is not made again by any RefPack encoder known", (unsigned long long)q->at); goto done; }
+                ops.p[ops.n] = (unsigned char)var;
+                memcpy(ops.p + ops.n + 1, src, hl);
+                kind = K_RPX;
+                on = hl + 1;
+                ops.n += on;
+            } else if (r == 0) {
                 kind = K_REFPACK;
                 on = on2;
                 if (v2) {
@@ -577,6 +607,7 @@ static int dk2_decode_v(const vg_reader *c, int v2, vg_writer *content, vg_write
                 }
                 ops.n += on;
             }
+            else if (v2 == 3) { seterr(err, errlen, "dk2wad: the RefPack stream at %llu does not end where its data does", (unsigned long long)q->at); goto done; }
             else { kind = K_RAW; vb_put(&raws, src, (size_t)q->n); ++nraw; }
             cont.n += (size_t)made;
         }
@@ -585,7 +616,8 @@ static int dk2_decode_v(const vg_reader *c, int v2, vg_writer *content, vg_write
     }
     if (ix.bad || ops.bad || gaps.bad || raws.bad || cont.bad || cont.n != a.content_size) { seterr(err, errlen, "dk2wad: out of memory"); goto done; }
     unsigned char hd[REC_HDR];
-    memcpy(hd, v2 ? MAGIC2 : MAGIC, 8);
+    const unsigned char *mg = v2 == 3 ? MAGIC3 : v2 ? MAGIC2 : MAGIC;
+    memcpy(hd, mg, 8);
     wr64(hd + 8, a.size);
     wr64(hd + 16, a.content_size);
     wr64(hd + 24, a.np);
@@ -599,7 +631,7 @@ static int dk2_decode_v(const vg_reader *c, int v2, vg_writer *content, vg_write
     vb_put(&rec, raws.p, raws.n);
     if (rec.bad) { seterr(err, errlen, "dk2wad: out of memory"); goto done; }
     vg_reader cr = { cont.p, cont.n, mem_read }, rr = { rec.p, rec.n, mem_read };
-    e = load(&cr, &rr, v2 ? MAGIC2 : MAGIC, err, errlen);
+    e = load(&cr, &rr, mg, err, errlen);
     if (!e) goto done;
     for (uint64_t p = 0; p < a.size;) {
         size_t m = a.size - p < CHUNK ? (size_t)(a.size - p) : CHUNK;
@@ -630,6 +662,7 @@ done:
 
 static int dk2_decode(const vg_reader *c, vg_writer *content, vg_writer *record, char *err, size_t errlen) { return dk2_decode_v(c, 0, content, record, err, errlen); }
 static int dk2_decode2(const vg_reader *c, vg_writer *content, vg_writer *record, char *err, size_t errlen) { return dk2_decode_v(c, 1, content, record, err, errlen); }
+static int dk2_decode3(const vg_reader *c, vg_writer *content, vg_writer *record, char *err, size_t errlen) { return dk2_decode_v(c, 3, content, record, err, errlen); }
 
 static uint64_t encoded_size(const vg_reader *content, const vg_reader *record, const unsigned char *magic, char *err, size_t errlen)
 {
@@ -643,6 +676,8 @@ static uint64_t dk2_encoded_size(const vg_reader *content, const vg_reader *reco
 static uint64_t dk2_encoded_size2(const vg_reader *content, const vg_reader *record, char *err, size_t errlen) { return encoded_size(content, record, MAGIC2, err, errlen); }
 static void *dk2_encoder_open(const vg_reader *content, const vg_reader *record, char *err, size_t errlen) { return load(content, record, MAGIC, err, errlen); }
 static void *dk2_encoder_open2(const vg_reader *content, const vg_reader *record, char *err, size_t errlen) { return load(content, record, MAGIC2, err, errlen); }
+static uint64_t dk2_encoded_size3(const vg_reader *content, const vg_reader *record, char *err, size_t errlen) { return encoded_size(content, record, MAGIC3, err, errlen); }
+static void *dk2_encoder_open3(const vg_reader *content, const vg_reader *record, char *err, size_t errlen) { return load(content, record, MAGIC3, err, errlen); }
 
 static int dk2_encode(void *h, uint64_t at, void *buf, size_t n, char *err, size_t errlen)
 {
@@ -654,6 +689,7 @@ static void dk2_encoder_close(void *h) { denc_free(h); }
 /* record_kept (vgplugin.h): defined at the end of this file */
 static uint64_t dk2_record_kept(const vg_reader *record);
 static uint64_t dk2_record_kept2(const vg_reader *record);
+static uint64_t dk2_record_kept3(const vg_reader *record);
 
 const vg_plugin vg_plugin_dk2wad = {
     VG_PLUGIN_ABI,
@@ -687,6 +723,22 @@ const vg_plugin vg_plugin_dk2wad2 = {
     .record_kept = dk2_record_kept2
 };
 
+const vg_plugin vg_plugin_dk2wad3 = {
+    VG_PLUGIN_ABI,
+    "DK2WAD",
+    3,
+    "Dungeon Keeper 2's WAD (\"DWFB\"): files stored or EA RefPack made again exactly by Bullfrog's RefPack encoder (else refused), by their paths; record DK2WAD/3",
+    dk2_recognise,
+    dk2_list,
+    dk2_decode3,
+    dk2_encoded_size3,
+    dk2_encoder_open3,
+    dk2_encode,
+    dk2_encoder_close,
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = dk2_record_kept3
+};
+
 /* ---- record_kept (vgplugin.h): a RefPack piece's ops and (version 2) the LZ model's body are kept, and so is a RAW
  * piece's compressed bytes; stored pieces and the gaps are layout ---- */
 static uint64_t dk2_kept(const vg_reader *record, const unsigned char *magic)
@@ -704,3 +756,4 @@ static uint64_t dk2_kept(const vg_reader *record, const unsigned char *magic)
 }
 static uint64_t dk2_record_kept(const vg_reader *record) { return dk2_kept(record, MAGIC); }
 static uint64_t dk2_record_kept2(const vg_reader *record) { return dk2_kept(record, MAGIC2); }
+static uint64_t dk2_record_kept3(const vg_reader *record) { return dk2_kept(record, MAGIC3); }   /* (kind 5, RPX: layout, 0) */

@@ -16,6 +16,10 @@
  *   REFPACKM EA's RefPack stream as the LZ model's body (lzmodel.h: what a predictor run over its decoded bytes does
  *            not guess, a few percent of its opcodes), made only by a builder that asks for it (vgsc_model: the
  *            plugins' later versions), when the body is smaller than the opcodes; else REFPACK.
+ *   REFPACKX EA's RefPack stream made again EXACTLY by one of the RefPack encoders of refpackx.h (arc-refpack, 12-28):
+ *            its record bytes are the variant (one byte, RPX_*) and the stream's head (2 bytes and its sizes, as they
+ *            are); the opcodes are the variant's parse of the decoded bytes, nothing of them kept. Made only by a builder
+ *            that asks for it (vgsc_exact).
  *   NLZSS    an LZSS stream as Mark Nelson's LZSS (The Data Compression Book, 1991: 12-bit offsets, 4-bit lengths, a
  *            binary tree, bits from the top of each byte) makes it from its decoded bytes, which Relic's Homeworld made
  *            its .big files with. Its WINDOW starts as zeros, or as the window the previous NLZSS segment left (CHAIN:
@@ -61,12 +65,12 @@ extern "C" {
 #define VGSC_TRAILER 56u
 
 enum { VGSC_RAW = 0, VGSC_COPY = 1, VGSC_ZLIB = 2, VGSC_UNIT = 3, VGSC_REFPACK = 4, VGSC_NLZSS = 5, VGSC_OLZSS = 6,
-       VGSC_REFPACKM = 7 };
+       VGSC_REFPACKM = 7, VGSC_REFPACKX = 8 };
 #define VGSC_CHAIN 16u
 
 /* what a decode made: segments by kind, and the streams that fell back to RAW */
 typedef struct vgsc_stats {
-    uint64_t seg[8];
+    uint64_t seg[9];
     uint64_t zfamily, ztokens;      /* ZLIB and UNIT segments by how deflate.h kept them */
     uint64_t fallback;              /* streams kept RAW */
 } vgsc_stats;
@@ -78,6 +82,12 @@ vgsc_build *vgsc_begin(const vg_reader *container, vg_writer *content, vg_writer
 /* RefPack streams as the LZ model's bodies from now on (REFPACKM; the record's magic must be one whose reader expects
  * them). VG_OK, or VG_ERR when out of memory. */
 int vgsc_model(vgsc_build *b);
+/* EXACT ONLY from now on (USER 12-28, "no fallbacks"): a RefPack stream is REFPACKX when a refpackx.h variant makes
+ * it, else the decode is refused; a deflate stream is a unit only when the zlib family makes it (deflate.h's
+ * vgu_decode_exact), else refused; any stream that would be kept RAW (one that does not decode to its stated size, an
+ * LZSS stream not made again, vgsc_rest with decoded bytes) refuses the decode. RAW layout (headers, directories,
+ * padding, bytes after a stream's end) and COPY stay. VG_OK. */
+int vgsc_exact(vgsc_build *b);
 /* Frees it (after vgsc_end, or to give up). */
 void vgsc_free(vgsc_build *b);
 
@@ -127,6 +137,11 @@ uint64_t vgsc_record_kept(const vg_reader *record, const unsigned char magic[8])
 
 /* A RefPack stream's head: its length and the decoded size it states. 0, or -1 when it is not RefPack's. */
 int vgsc_refpack_head(const unsigned char *p, size_t n, size_t *len, uint64_t *size);
+/* Whether the container's bytes [at, at + n) begin with a whole RefPack stream, walked in bounded memory (its opcodes
+ * read in 64 KiB windows, its literal bytes skipped): a head byte of 0x10, 0x11, 0x90 or 0x91 and 0xFB, every match
+ * within the bytes decoded so far, nothing past the stated size, and an end code that leaves exactly the stated size.
+ * 1 (*used: the stream's bytes through its end code's literals; *dec: its decoded size), or 0. */
+int vgsc_refpack_walk(const vg_reader *c, uint64_t at, uint64_t n, uint64_t *used, uint64_t *dec);
 /* Decodes an Okumura LZSS stream src[0, n) into out (exactly out_n bytes; fewer when the stream ends first). Returns
  * the bytes made and *used the stream bytes read. */
 uint64_t vgsc_olzss_decode(const unsigned char *src, size_t n, unsigned char *out, uint64_t out_n, size_t *used);

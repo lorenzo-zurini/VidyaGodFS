@@ -115,6 +115,7 @@
 #include "dcl.h"
 #include "plugins/qtm.h"
 #include "plugins/lzhuf.h"
+#include "plugins/refpackx.h"   // (arc-refpack: the REFPACK 3 case makes its stream with EA's encoder)
 
 namespace fs = std::filesystem;
 
@@ -20328,4 +20329,67 @@ TEST(arc_lzmazoo_nsis2_max_mode_through_the_host) {
     if (N2 && N2->record_kept) { vg_reader Rr{ &X.R, X.R.size(), ReadVec }; CHECK(N2->record_kept(&Rr) == 0); }
     NxCoded Y = NxRound("NSIS", 1, F);
     CHECK(Y.Ok && Y.R.size() > Z.size() / 2);   // version 1: the stream kept
+}
+
+// arc-refpack: REFPACK 3 and ICODF 2 through the host (their own tests: test_refpack.c, test_icodf.c). A RefPack file made
+// by EA Canada's encoder (refpackx.h's RPX_EAC, FIFA 2005's): REFPACK 3 decodes it with a record of layout only
+// (VGRFPK3, record_kept 0) and CodedSource makes it again bit for bit; a file that only begins like RefPack (an object
+// file's flags 0x10 0xFB, as RollerCoaster Tycoon 2's BULLET.DAT) is not REFPACK 3's though version 2 takes it. An ICO
+// DATA.DF of two stored files (printable names, 2,048-byte boundaries) is ICODF 2's with a record of layout only; a World
+// of Goo 2 .anim.bin (a count, then pairs from 0xDC) is ICODF 1's but not ICODF 2's.
+TEST(arc_refpack_refpack3_and_icodf2_through_the_host) {
+    auto ReadVec = [](void *Cx, uint64_t At, void *Buf, size_t N) { std::memcpy(Buf, static_cast<std::vector<uint8_t> *>(Cx)->data() + At, N); return VG_OK; };
+    {   // ---- REFPACK 3
+        std::vector<uint8_t> D = AcText(50000, 7);
+        for (size_t I = 0; I < D.size(); I += 41) D[I] = uint8_t(I * 2654435761u >> 11);
+        std::vector<uint8_t> S = { 0x10, 0xFB, uint8_t(D.size() >> 16), uint8_t(D.size() >> 8), uint8_t(D.size()) };
+        std::vector<uint8_t> O(D.size() * 2 + 64);
+        size_t M = rpx_encode(D.data(), D.size(), RPX_EAC, O.data(), O.size());
+        CHECK(M > 0 && M <= O.size());
+        S.insert(S.end(), O.begin(), O.begin() + M);
+        NxCoded A = NxRound("REFPACK", 3, S);
+        CHECK(A.Ok && A.C == D && A.R.size() < 120);
+        const vg_plugin *R3 = plugins::Find("REFPACK", 3), *R2 = plugins::Find("REFPACK", 2);
+        CHECK(R3 && R2 && R3->record_kept);
+        if (R3 && R2) {
+            vg_reader Rr{ &A.R, A.R.size(), ReadVec };
+            CHECK(R3->record_kept(&Rr) == 0);
+            std::vector<uint8_t> F(4096);
+            for (size_t I = 0; I < F.size(); ++I) F[I] = uint8_t(I * 2654435761u >> 17);
+            F[0] = 0x10; F[1] = 0xFB; F[2] = 0; F[3] = 0x30; F[4] = 0;
+            std::memcpy(F.data() + 5, "BULLET  ", 8);
+            vg_reader Fr = PcReader(F);
+            CHECK(R2->recognise(&Fr) == 1 && R3->recognise(&Fr) == 0);
+        }
+    }
+    {   // ---- ICODF 2
+        std::vector<uint8_t> A1 = AcText(3000, 3), A2 = AcText(5000, 4);
+        std::vector<uint8_t> F(4 + 2 * 40, 0);
+        auto P32 = [](std::vector<uint8_t> &V, size_t At, uint32_t X) { for (int K = 0; K < 4; ++K) V[At + K] = uint8_t(X >> (8 * K)); };
+        P32(F, 0, 2);
+        const char *Nm[2] = { "COMMON.int", "boy_blk.jim" };
+        const std::vector<uint8_t> *Fs[2] = { &A1, &A2 };
+        uint32_t At = 2048;
+        for (int K = 0; K < 2; ++K) {
+            std::memcpy(F.data() + 4 + 40 * K, Nm[K], std::strlen(Nm[K]) + 1);
+            P32(F, 4 + 40 * K + 32, At); P32(F, 4 + 40 * K + 36, uint32_t(Fs[K]->size()));
+            F.resize(At, 0);
+            F.insert(F.end(), Fs[K]->begin(), Fs[K]->end());
+            At = uint32_t((F.size() + 2047) & ~size_t(2047));
+        }
+        NxCoded A = NxRound("ICODF", 2, F);
+        CHECK(A.Ok && A.Ms.size() == 2);
+        const vg_plugin *I2 = plugins::Find("ICODF", 2), *I1 = plugins::Find("ICODF", 1);
+        CHECK(I2 && I1);
+        if (I2 && I1) {
+            vg_reader Rr{ &A.R, A.R.size(), ReadVec };
+            CHECK(I2->record_kept(&Rr) == 0);
+            std::vector<uint8_t> W(0x2128 + 0x11 + 200);
+            const uint32_t Words[] = { 1, 0xDC, 0x1A, 0xF4, 0x50, 0x364, 0x22B, 0x724, 0x18F, 0x2128, 0x11 };
+            for (size_t K = 0; K < W.size(); ++K) W[K] = uint8_t(K * 13);
+            for (size_t K = 0; K < sizeof Words / sizeof Words[0]; ++K) P32(W, 4 * K, Words[K]);
+            vg_reader Wr = PcReader(W);
+            CHECK(I1->recognise(&Wr) == 1 && I2->recognise(&Wr) == 0);
+        }
+    }
 }

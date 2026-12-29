@@ -626,6 +626,14 @@ extern const vg_plugin vg_plugin_zip9;
 extern const vg_plugin vg_plugin_wise3;
 extern const vg_plugin vg_plugin_gzip3;
 /* (end arc-deflatezoo) */
+/* arc-refpack */
+extern const vg_plugin vg_plugin_icodf2;
+extern const vg_plugin vg_plugin_refpack3;
+extern const vg_plugin vg_plugin_dbpf2;
+extern const vg_plugin vg_plugin_ccd2;
+extern const vg_plugin vg_plugin_big3;
+extern const vg_plugin vg_plugin_dk2wad3;
+/* (end arc-refpack) */
 /* (end archives-1221) */
 const vg_plugin *const vg_plugins[] = {
     &vg_plugin_acbao,
@@ -658,6 +666,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_biffkey,
     &vg_plugin_big,
     &vg_plugin_big2,
+    &vg_plugin_big3,
     &vg_plugin_bigc,
     &vg_plugin_blk,
     &vg_plugin_bloxxbin,
@@ -688,6 +697,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_casc,
     &vg_plugin_casc2,
     &vg_plugin_ccd,
+    &vg_plugin_ccd2,
     &vg_plugin_cdsector,
     &vg_plugin_cdsector2,
     &vg_plugin_cfb,
@@ -710,6 +720,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_cso,
     &vg_plugin_csrof,
     &vg_plugin_dbpf,
+    &vg_plugin_dbpf2,
     &vg_plugin_dcldir,
     &vg_plugin_dcx,
     &vg_plugin_deaz,
@@ -721,6 +732,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_dk2tex,
     &vg_plugin_dk2wad,
     &vg_plugin_dk2wad2,
+    &vg_plugin_dk2wad3,
     &vg_plugin_dmcn,
     &vg_plugin_dmvl,
     &vg_plugin_dpig,
@@ -802,6 +814,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_hwwxd,
     &vg_plugin_i76gpw,
     &vg_plugin_icodf,
+    &vg_plugin_icodf2,
     &vg_plugin_icodfin,
     &vg_plugin_idpak,
     &vg_plugin_iesav,
@@ -935,6 +948,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_re3sld,
     &vg_plugin_refpack,
     &vg_plugin_refpack2,
+    &vg_plugin_refpack3,
     &vg_plugin_repak,
     &vg_plugin_retropak,
     &vg_plugin_retropak2,

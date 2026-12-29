@@ -16,6 +16,17 @@
  *
  * Recognised: a RefPack head that states a decoded size from the file's size minus 1/64 (RefPack makes at most 113
  * bytes of 112) to 260 times it, of at most 256 MiB, whose first opcode gives literals first.
+ *
+ * VERSION 3 (arc-refpack, 12-28; magic "VGRFPK3\0", record layout REFPACK/3): NO FALLBACK. The stream is made again
+ * EXACTLY by one of EA's RefPack encoders (refpackx.h: segs.h's REFPACKX segment, the variant's byte and the head the
+ * only record bytes) or the file is refused. Versions 1 and 2 had no exact path to carry (their opcodes and model bodies
+ * are what version 3 drops). Version 1's and 2's recognise took files that are not RefPack at all and kept them whole in
+ * the record: RollerCoaster Tycoon 2's ObjData/BULLET.DAT (an object file whose flags happen to read 0x10 0xFB),
+ * four Bloodborne textures (heads 0x50FB, 0x10FB, 0xD0FB) and Outer Wilds' Unity resource members (mesh floats that
+ * begin 0x10 0xFB). Version 3 is recognised only when the head byte is 0x10, 0x11, 0x90 or 0x91, the head's sizes are as
+ * version 1 asks, and the whole stream walks as RefPack, streamed in bounded memory: every match within the bytes
+ * decoded so far, nothing past the stated size, an end code that leaves exactly the stated size and is the file's last
+ * byte with its literals (no bytes after it: none of FIFA 2005's 16,983 nor Porsche Unleashed's 78 files has any).
  */
 #include "segs.h"
 #include "vgplugin.h"
@@ -26,6 +37,7 @@
 
 static const unsigned char MAGIC[8] = { 'V', 'G', 'R', 'F', 'P', 'K', '1', 0 };
 static const unsigned char MAGIC2[8] = { 'V', 'G', 'R', 'F', 'P', 'K', '2', 0 };
+static const unsigned char MAGIC3[8] = { 'V', 'G', 'R', 'F', 'P', 'K', '3', 0 };
 
 static void seterr(char *err, size_t errlen, const char *fmt, ...)
 {
@@ -54,6 +66,19 @@ static int refpack_recognise(const vg_reader *c)
     return head(c, &d);
 }
 
+/* version 3: the whole stream walks as RefPack (segs.h) to the file's last byte, decoding to exactly the stated size */
+static int walks(const vg_reader *c, uint64_t dec)
+{
+    uint64_t used, d;
+    return vgsc_refpack_walk(c, 0, c->size, &used, &d) && used == c->size && d == dec;
+}
+
+static int refpack3_recognise(const vg_reader *c)
+{
+    uint64_t d;
+    return head(c, &d) && walks(c, d);
+}
+
 static int refpack_list(const vg_reader *c, vg_member_fn fn, void *user, char *err, size_t errlen)
 {
     uint64_t dec;
@@ -68,17 +93,26 @@ static int refpack_list(const vg_reader *c, vg_member_fn fn, void *user, char *e
 static int decode_v(const vg_reader *c, int v2, vg_writer *content, vg_writer *record, char *err, size_t errlen)
 {
     uint64_t dec;
-    if (!head(c, &dec)) { seterr(err, errlen, "refpack: not a RefPack stream"); return VG_ERR; }
+    if (!head(c, &dec) || (v2 == 3 && !walks(c, dec))) { seterr(err, errlen, "refpack: not a RefPack stream"); return VG_ERR; }
     vgsc_build *b = vgsc_begin(c, content, record, "refpack");
-    if (!b || (v2 && vgsc_model(b) != VG_OK)) { vgsc_free(b); seterr(err, errlen, "refpack: out of memory"); return VG_ERR; }
+    if (!b || (v2 == 1 && vgsc_model(b) != VG_OK) || (v2 == 3 && vgsc_exact(b) != VG_OK)) { vgsc_free(b); seterr(err, errlen, "refpack: out of memory"); return VG_ERR; }
     int rc = vgsc_refpack(b, 0, c->size, dec, err, errlen);
-    if (rc == VG_OK) rc = vgsc_end(b, v2 ? MAGIC2 : MAGIC, NULL, err, errlen);
+    if (rc == VG_OK) rc = vgsc_end(b, v2 == 3 ? MAGIC3 : v2 ? MAGIC2 : MAGIC, NULL, err, errlen);
     vgsc_free(b);
     return rc;
 }
 
 static int refpack_decode(const vg_reader *c, vg_writer *content, vg_writer *record, char *err, size_t errlen) { return decode_v(c, 0, content, record, err, errlen); }
 static int refpack2_decode(const vg_reader *c, vg_writer *content, vg_writer *record, char *err, size_t errlen) { return decode_v(c, 1, content, record, err, errlen); }
+static int refpack3_decode(const vg_reader *c, vg_writer *content, vg_writer *record, char *err, size_t errlen) { return decode_v(c, 3, content, record, err, errlen); }
+static uint64_t refpack3_encoded_size(const vg_reader *content, const vg_reader *record, char *err, size_t errlen)
+{
+    return vgsc_size(content, record, MAGIC3, "refpack", err, errlen);
+}
+static void *refpack3_encoder_open(const vg_reader *content, const vg_reader *record, char *err, size_t errlen)
+{
+    return vgsc_open(content, record, MAGIC3, "refpack", err, errlen);
+}
 static uint64_t refpack2_encoded_size(const vg_reader *content, const vg_reader *record, char *err, size_t errlen)
 {
     return vgsc_size(content, record, MAGIC2, "refpack", err, errlen);
@@ -101,6 +135,7 @@ static void *refpack_encoder_open(const vg_reader *content, const vg_reader *rec
 /* record_kept (vgplugin.h): defined at the end of this file */
 static uint64_t refpack_record_kept(const vg_reader *record);
 static uint64_t refpack2_record_kept(const vg_reader *record);
+static uint64_t refpack3_record_kept(const vg_reader *record);
 
 const vg_plugin vg_plugin_refpack = {
     VG_PLUGIN_ABI,
@@ -134,6 +169,23 @@ const vg_plugin vg_plugin_refpack2 = {
     .record_kept = refpack2_record_kept
 };
 
+const vg_plugin vg_plugin_refpack3 = {
+    VG_PLUGIN_ABI,
+    "REFPACK",
+    3,
+    "EA RefPack-compressed file (0x10FB, 0x11FB, 0x90FB, 0x91FB: FIFA 2005's compressed .big, Porsche Unleashed's files), the whole stream walked; made again exactly by EA's RefPack encoders (refpackx.h) or refused; record REFPACK/3",
+    refpack3_recognise,
+    refpack_list,
+    refpack3_decode,
+    refpack3_encoded_size,
+    refpack3_encoder_open,
+    vgsc_read,
+    vgsc_close,
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = refpack3_record_kept
+};
+
 /* ---- record_kept (vgplugin.h): segs.h's count (vgsc_record_kept) of each version's records ---- */
 static uint64_t refpack_record_kept(const vg_reader *record) { return vgsc_record_kept(record, MAGIC); }
 static uint64_t refpack2_record_kept(const vg_reader *record) { return vgsc_record_kept(record, MAGIC2); }
+static uint64_t refpack3_record_kept(const vg_reader *record) { return vgsc_record_kept(record, MAGIC3); }

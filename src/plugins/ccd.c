@@ -19,6 +19,12 @@
  * percent of the opcodes, or REFPACK, its opcodes; a stream that does not decode exactly is RAW, its decoded bytes still
  * the content), then pview.h's trailer (magic "VGCCDP1\0") naming the one patch.
  *
+ * VERSION 2 (arc-refpack, 12-28; record layout CCD/2: segs.h's record with magic "VGCCDS2\0" inside pview.h's trailer
+ * "VGCCDP2\0"): NO FALLBACK. The stream is made again exactly by one of refpackx.h's RefPack encoders (Quidditch
+ * World Cup's tool: RPX_EAC16, a 16 KiB window; all 502 real .ccd files), segs.h's REFPACKX (the variant byte and the
+ * head), or the file is refused. Version 1 had no exact path to carry (its opcodes and model bodies are what
+ * version 2 drops).
+ *
  * Recognised: "FKNL", version 2, a header inside the file whose stream fills the rest of it, and the stream's head
  * (0x15 0xFB and the decoded size the header gives). A listing is refused unless every folder and file entry is inside
  * the header, every folder's files are entries of the file table (none taken twice), the folders' pre-order uses them
@@ -39,6 +45,8 @@
 
 static const unsigned char MAGIC_SEGS[8] = { 'V', 'G', 'C', 'C', 'D', 'S', '1', 0 };
 static const unsigned char MAGIC[8] = { 'V', 'G', 'C', 'C', 'D', 'P', '1', 0 };
+static const unsigned char MAGIC_SEGS2[8] = { 'V', 'G', 'C', 'C', 'D', 'S', '2', 0 };
+static const unsigned char MAGIC2[8] = { 'V', 'G', 'C', 'C', 'D', 'P', '2', 0 };
 
 static void seterr(char *err, size_t errlen, const char *fmt, ...)
 {
@@ -171,7 +179,7 @@ done:
 
 static int count_member(void *user, const vg_member *m) { (void)m; ++*(uint64_t *)user; return VG_OK; }
 
-static int ccd_decode(const vg_reader *c, vg_writer *content, vg_writer *record, char *err, size_t errlen)
+static int ccd_decode_v(const vg_reader *c, int ver, vg_writer *content, vg_writer *record, char *err, size_t errlen)
 {
     ccdhead h;
     uint64_t nm = 0;
@@ -185,14 +193,16 @@ static int ccd_decode(const vg_reader *c, vg_writer *content, vg_writer *record,
     vgpv_view v;
     if (vgpv_init(&v, c, &p, 1) != 0) { seterr(err, errlen, "ccd: its stream's head does not read"); return VG_ERR; }
     vgsc_build *b = vgsc_begin(&v.r, content, record, "ccd");
-    if (!b || vgsc_model(b) != VG_OK) { vgsc_free(b); seterr(err, errlen, "ccd: out of memory"); return VG_ERR; }
+    if (!b || (ver >= 2 ? vgsc_exact(b) : vgsc_model(b)) != VG_OK) { vgsc_free(b); seterr(err, errlen, "ccd: out of memory"); return VG_ERR; }
     int rc = vgsc_raw(b, 0, h.hsize, err, errlen);
     if (rc == VG_OK) rc = vgsc_refpack(b, h.hsize, c->size - h.hsize, h.total, err, errlen);
-    if (rc == VG_OK) rc = vgsc_end(b, MAGIC_SEGS, NULL, err, errlen);
+    if (rc == VG_OK) rc = vgsc_end(b, ver >= 2 ? MAGIC_SEGS2 : MAGIC_SEGS, NULL, err, errlen);
     vgsc_free(b);
-    if (rc == VG_OK && vgpv_put(record, MAGIC, &p, 1) != VG_OK) { seterr(err, errlen, "ccd: a writer failed"); rc = VG_ERR; }
+    if (rc == VG_OK && vgpv_put(record, ver >= 2 ? MAGIC2 : MAGIC, &p, 1) != VG_OK) { seterr(err, errlen, "ccd: a writer failed"); rc = VG_ERR; }
     return rc;
 }
+static int ccd_decode(const vg_reader *c, vg_writer *content, vg_writer *record, char *err, size_t errlen) { return ccd_decode_v(c, 1, content, record, err, errlen); }
+static int ccd2_decode(const vg_reader *c, vg_writer *content, vg_writer *record, char *err, size_t errlen) { return ccd_decode_v(c, 2, content, record, err, errlen); }
 
 static uint64_t segs_size(const vg_reader *content, const vg_reader *record, char *err, size_t errlen)
 {
@@ -203,6 +213,23 @@ static void *segs_open(const vg_reader *content, const vg_reader *record, char *
     return vgsc_open(content, record, MAGIC_SEGS, "ccd", err, errlen);
 }
 static const vgpv_inner INNER = { segs_size, segs_open, vgsc_read, vgsc_close };
+static uint64_t segs2_size(const vg_reader *content, const vg_reader *record, char *err, size_t errlen)
+{
+    return vgsc_size(content, record, MAGIC_SEGS2, "ccd", err, errlen);
+}
+static void *segs2_open(const vg_reader *content, const vg_reader *record, char *err, size_t errlen)
+{
+    return vgsc_open(content, record, MAGIC_SEGS2, "ccd", err, errlen);
+}
+static const vgpv_inner INNER2 = { segs2_size, segs2_open, vgsc_read, vgsc_close };
+static uint64_t ccd2_encoded_size(const vg_reader *content, const vg_reader *record, char *err, size_t errlen)
+{
+    return vgpv_encoded_size(&INNER2, MAGIC2, "ccd", content, record, err, errlen);
+}
+static void *ccd2_encoder_open(const vg_reader *content, const vg_reader *record, char *err, size_t errlen)
+{
+    return vgpv_encoder_open(&INNER2, MAGIC2, "ccd", content, record, err, errlen);
+}
 
 static uint64_t ccd_encoded_size(const vg_reader *content, const vg_reader *record, char *err, size_t errlen)
 {
@@ -215,6 +242,7 @@ static void *ccd_encoder_open(const vg_reader *content, const vg_reader *record,
 
 /* record_kept (vgplugin.h): defined at the end of this file */
 static uint64_t ccd_record_kept(const vg_reader *record);
+static uint64_t ccd2_record_kept(const vg_reader *record);
 
 const vg_plugin vg_plugin_ccd = {
     VG_PLUGIN_ABI,
@@ -232,7 +260,25 @@ const vg_plugin vg_plugin_ccd = {
     .record_kept = ccd_record_kept
 };
 
+const vg_plugin vg_plugin_ccd2 = {
+    VG_PLUGIN_ABI,
+    "CCD",
+    2,
+    "EA UK link file (.ccd, \"FKNL\": Harry Potter: Quidditch World Cup): one RefPack stream of its files, made again exactly by EA's RefPack encoder (else refused); record CCD/2",
+    ccd_recognise,
+    ccd_list,
+    ccd2_decode,
+    ccd2_encoded_size,
+    ccd2_encoder_open,
+    vgpv_encode,
+    vgpv_encoder_close,
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = ccd2_record_kept
+};
+
 /* ---- record_kept (vgplugin.h): the head patch is layout; the inner record is segs.h's (its RefPack ops or model body
  * kept) ---- */
 static uint64_t ccd_inner_kept(const vg_reader *inner) { return vgsc_record_kept(inner, MAGIC_SEGS); }
 static uint64_t ccd_record_kept(const vg_reader *record) { return vgpv_record_kept(MAGIC, record, ccd_inner_kept); }
+static uint64_t ccd2_inner_kept(const vg_reader *inner) { return vgsc_record_kept(inner, MAGIC_SEGS2); }
+static uint64_t ccd2_record_kept(const vg_reader *record) { return vgpv_record_kept(MAGIC2, record, ccd2_inner_kept); }

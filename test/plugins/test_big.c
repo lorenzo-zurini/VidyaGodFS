@@ -6,13 +6,23 @@
  * REFPACK plugin makes a RefPack-wrapped file again; overlapping files and damaged archives and records are refused or
  * read without a crash.
  *
+ * BIG VERSION 3 (arc-refpack, 12-28): the same archives with their RefPack streams made by EA's encoders (refpackx.h)
+ * are made again with records of layout only (record_kept 0): RefPack files, a stream with bytes after its end (the
+ * bytes RAW layout), chunkzip (zlib's deflate, stored and RefPack chunks) and chunkref files; a file whose head only
+ * looks like RefPack, or states another size, is STORED (its bytes the member); the test writer's streams (another
+ * encoder) and a damaged chunk are refused.
+ *
  * Extra arguments are real BIG archives (or, with a leading "rp:", RefPack files) to round-trip too (read only).
  */
 #include "psimple.h"
 
 #include <zlib.h>
 
+#include "refpackx.h"
+
 static const vg_plugin *P, *PR;
+static int rp_variant;   /* nonzero: refpack() writes refpackx.h's variant's stream instead of the writer's own */
+static int stored_deflate;   /* nonzero: chunkfile()'s deflate chunks are two stored blocks (a stream zlib does not write) */
 
 /* ---- a RefPack writer (greedy, hash chains) -------------------------------------------------------------------- */
 
@@ -31,7 +41,25 @@ static void rp_lits(ptest_buf *b, const unsigned char *p, size_t *L)
     }
 }
 
+static void refpack_own(const unsigned char *d, size_t n, ptest_buf *b);
 static void refpack(const unsigned char *d, size_t n, ptest_buf *b)
+{
+    if (!rp_variant) { refpack_own(d, n, b); return; }
+    b_u8(b, 0x10); b_u8(b, 0xFB);
+    b_u8(b, (unsigned)(n >> 16) & 255); b_u8(b, (unsigned)(n >> 8) & 255); b_u8(b, (unsigned)n & 255);
+    if (rp_variant < 0) {   /* literals only: a valid stream no encoder of ours writes for matchable bytes */
+        size_t L = n;
+        rp_lits(b, d, &L);
+        b_u8(b, 0xFC | (unsigned)L);
+        b_put(b, d + n - L, L);
+        return;
+    }
+    unsigned char *o = malloc(2 * n + 64);
+    size_t m = rpx_encode(d, n, rp_variant, o, 2 * n + 64);
+    b_put(b, o, m);
+    free(o);
+}
+static void refpack_own(const unsigned char *d, size_t n, ptest_buf *b)
 {
     b_u8(b, 0x10); b_u8(b, 0xFB);
     b_u8(b, (unsigned)(n >> 16) & 255); b_u8(b, (unsigned)(n >> 8) & 255); b_u8(b, (unsigned)n & 255);
@@ -101,7 +129,19 @@ static void chunkfile(ptest_buf *b, const unsigned char *d, size_t n, size_t cs,
         uint32_t kind;
         if (ref || k == 2) { refpack(d + o, m, &z); kind = 2; }
         else if (k == 1 || k == 3) { b_put(&z, d + o, m); kind = k == 1 ? 0 : 4; }
-        else {
+        else if (stored_deflate) {
+            size_t h = m / 2;
+            z.p = malloc(m + 10);
+            unsigned char *q = z.p;
+            for (int bl = 0; bl < 2; ++bl) {
+                size_t len = bl ? m - h : h;
+                *q++ = (unsigned char)bl; *q++ = (unsigned char)len; *q++ = (unsigned char)(len >> 8);
+                *q++ = (unsigned char)~len; *q++ = (unsigned char)(~len >> 8);
+                memcpy(q, d + o + (bl ? h : 0), len); q += len;
+            }
+            z.n = (size_t)(q - z.p);
+            kind = 1;
+        } else {
             z_stream s;
             memset(&s, 0, sizeof s);
             deflateInit2(&s, 9, Z_DEFLATED, -15, 8, Z_DEFAULT_STRATEGY);
@@ -254,6 +294,85 @@ static void case_bigf(void)
     free(r);
 }
 
+static void case_big3(void)
+{
+    const vg_plugin *P3 = vg_plugin_find("BIG", 3), *P2 = vg_plugin_find("BIG", 2);
+    CHECK(P3 && P2);
+    if (!P3 || !P2) return;
+    fprintf(stderr, "BIG 3\n");
+    unsigned char *t = ps_bytes(90000, 0), *r = ps_bytes(9000, 1);
+    unsigned char fake[3005];
+    memcpy(fake, "\x10\xfb\x00\x10\x00", 5);   /* plausible: states 4,096 bytes for 3,005; does not walk */
+    memcpy(fake + 5, r, 3000);
+    bf f[] = {
+        { "data\\fe\\logo.fsh", t, 30000, RP, -1, 0, 0 },
+        { "data/ini/game.ini", r, 9000, STORED, -1, 0, 0 },
+        { "data\\fe\\same.fsh", t, 30000, RP, 0, 0, 0 },
+        { "data\\junk.fsh", t + 500, 4000, RP, -1, 1, 0 },
+        { "data\\lie.fsh", t + 900, 3000, RP, -1, 0, 1 },
+        { "data\\fake.bin", fake, sizeof fake, STORED, -1, 0, 0 },
+        { "empty.dat", t, 0, STORED, -1, 0, 0 },
+    };
+    ptest_buf b, c, rec;
+    listing L;
+    char err[256] = "";
+    rp_variant = RPX_EAC;
+    make(&b, "BIGF", f, 7, 1, 0);
+    CHECK(ps_round_trip(P3, "bigf3", b.p, b.n, &c, &rec, 60));
+    ptest_mem m;
+    vg_reader rr = ptest_reader(&m, rec.p, rec.n);
+    CHECK(P3->record_kept(&rr) == 0);
+    CHECK(ps_list(P3, b.p, b.n, &L, err) == VG_OK);
+    CHECK(ps_member_is(&L, "data/fe/logo.fsh", c.p, t, 30000));
+    CHECK(ps_member_is(&L, "data/junk.fsh", c.p, t + 500, 4000));
+    CHECK(ps_member_is(&L, "data/fake.bin", c.p, fake, sizeof fake));
+    const lmember *lm = ps_find(&L, "data/lie.fsh");
+    CHECK(lm && lm->size < 3000);   /* stored: its compressed bytes are the member, not the stated 5,304 */
+    ps_free_listing(&L);
+    /* version 2 reads the fake file as RefPack (its listing: the stated 4,096 bytes) */
+    CHECK(ps_list(P2, b.p, b.n, &L, err) == VG_OK && (lm = ps_find(&L, "data/fake.bin")) && lm->size == 4096);
+    ps_free_listing(&L);
+    ps_hostile_record(P3, &c, &rec, b.n, rec.n, 150);
+    ps_hostile_container(P3, b.p, b.n, 200, 80);
+    free(c.p); free(rec.p); free(b.p);
+    /* another encoder's streams (literals only): refused */
+    rp_variant = -1;
+    make(&b, "BIGF", f, 7, 1, 0);
+    CHECK(ps_decode(P3, b.p, b.n, &c, &rec, err) != VG_OK && strstr(err, "not made again"));
+    free(c.p); free(rec.p); free(b.p);
+    /* chunked files: zlib's deflate (the family), stored and RefPack chunks */
+    rp_variant = RPX_TOEND;
+    bf g[] = {
+        { "data/rendering.cdb", t, 70000, CHUNK, -1, 0, 0 },
+        { "data/ref.cdb", t + 100, 40000, CHUNK, -1, 1, 0 },
+        { "data/plain.ini", r, 777, STORED, -1, 0, 0 },
+    };
+    make(&b, "BIG4", g, 3, 0, 0);
+    CHECK(ps_round_trip(P3, "big4-3", b.p, b.n, &c, &rec, 60));
+    rr = ptest_reader(&m, rec.p, rec.n);
+    CHECK(P3->record_kept(&rr) == 0);
+    CHECK(ps_list(P3, b.p, b.n, &L, err) == VG_OK && ps_member_is(&L, "data/ref.cdb", c.p, t + 100, 40000));
+    ps_free_listing(&L);
+    free(c.p); free(rec.p);
+    /* a deflate chunk zlib does not write (two stored blocks): refused; version 2 keeps it as tokens */
+    stored_deflate = 1;
+    {
+        ptest_buf b2;
+        make(&b2, "BIG4", g, 3, 0, 0);
+        CHECK(ps_decode(P3, b2.p, b2.n, &c, &rec, err) != VG_OK);
+        free(c.p); free(rec.p);
+        CHECK(ps_round_trip(P2, "big4-2 stored deflate", b2.p, b2.n, &c, &rec, 10));
+        free(c.p); free(rec.p); free(b2.p);
+    }
+    stored_deflate = 0;
+    /* a damaged chunk: refused (version 1 keeps the rest of the file) */
+    for (size_t i = 0; i + 8 < b.n; ++i) if (memcmp(b.p + i, "chunkzip", 8) == 0) { pbe(b.p + i + 0x28 + 4, 7); break; }
+    CHECK(ps_decode(P3, b.p, b.n, &c, &rec, err) != VG_OK);
+    free(c.p); free(rec.p); free(b.p);
+    rp_variant = 0;
+    free(t); free(r);
+}
+
 static void real(const char *path)
 {
     const vg_plugin *Q = P;
@@ -277,6 +396,7 @@ int main(int argc, char **argv)
     if (!P || !PR) return PTEST_DONE();
     fprintf(stderr, "EA BIG archives and RefPack files\n");
     case_bigf();
+    if (argc == 1) case_big3();
     for (int i = 1; i < argc; ++i) real(argv[i]);
     return PTEST_DONE();
 }
