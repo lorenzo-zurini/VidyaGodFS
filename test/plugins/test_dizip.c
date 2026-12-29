@@ -481,10 +481,13 @@ static void case_winzip(void)
                                            { 6, 13, 13, 0, 0, 0, 0 }, { 2, 15, 15, 0, 0, 0, 0 }, { 7, 14, 14, 1, 0, 0, 0 } };
         int tried = 0, good = 0;
         unsigned char *f = malloc(131072 + 4096);
-        for (int k = 0; k < 24; k++) {
-            size_t edge = k < 12 ? 65536 : 98304, pre = edge - 16 - (size_t)(k % 12) * 23, run = 40 + (size_t)(k % 12) * 61;
+        for (int k = 0; k < 96; k++) {
+            size_t edge = k < 48 ? 65536 : 98304, pre = edge - 16 - (size_t)(k % 48) * 7, run = 40 + (size_t)(k % 48) * 13;
             memcpy(f, d + 1000, pre);
-            memset(f + pre, 0, run);
+            /* (the end: zeros, or a copy of bytes far back, so that the last match's distance takes extra bits that
+             * share the stream's last byte with the end-of-block code) */
+            if (k % 2) memset(f + pre, 0, run);
+            else for (size_t j = 0; j < run; j++) f[pre + j] = (unsigned char)(f[pre - 20011 + j] ^ (j < 3 ? 0 : 0));
             size_t fl = pre + run;
             for (size_t pi = 0; pi < sizeof PS / sizeof PS[0]; pi++) {
                 size_t fn = 0;
@@ -503,7 +506,7 @@ static void case_winzip(void)
             }
         }
         fprintf(stderr, "  last matches past a read: %d of %d streams made again\n", good, tried);
-        CHECK(tried >= 12 && good == tried);
+        CHECK(tried >= 48 && good == tried);
         free(f);
     }
     dizip_params bp[] = { { 5, 15, 15, 1, 0, 0, 1, 0, 0, 8, 0, 258, 32 }, { 5, 15, 15, 1, 0, 0, 1, 0, 0, 8, 16, 259, 32 },
