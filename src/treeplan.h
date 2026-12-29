@@ -23,6 +23,14 @@
 //do, wherever it is placed. Placement decides only what a delta hides: every
 //placement of a file it replaces (its bases, and what they were rebuilt from) that lies beneath it, inside the places
 //the delta itself appears. Elsewhere a base is only a source of bytes.
+//The spec's removals (layerspec.h Removal), indexed once: by path (folded on a case-insensitive mount), each with the layers
+//it hides. Asked of a layer and a path, it looks the path and the folders above it up, O(the path's depth) whatever the
+//number of layers and removals; the path last asked and its folder are remembered per thread, so a lookup walking every
+//layer, or a listing of a folder's names, costs one look-up per name and layer.
+class RemovalIndex;
+//Does a removal hide layer Layer at vrel: one at vrel or a folder above it, positioned after the layer, of its plan?
+bool RemovalHides(const RemovalIndex &X, size_t Layer, const std::string &vrel);
+
 struct TreePlan
 {
     //Per layer: where it appears, as (path inside its source, place in the tree) — its submounts, else ("", target).
@@ -35,6 +43,7 @@ struct TreePlan
     //so it never surfaces.
     std::vector<std::vector<std::string>> maskedUnder;
     std::vector<bool> whole;
+    std::shared_ptr<const RemovalIndex> removals;   // null when the spec has none
     //Per delta: it cannot rebuild — a CID it names is on no zip, delta or file here, its bases name each other in a ring, or
     //its bytes did not rebuild (Failed). It mounts nothing and hides nothing. One line per broken delta in problems.
     std::vector<bool> broken;

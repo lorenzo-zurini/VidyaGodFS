@@ -41,6 +41,8 @@ struct KeptMasks {
     std::atomic<std::shared_ptr<const MaskSnap>> opaque;
 };
 
+class RemovalIndex;   // treeplan.h: the plan's removals, indexed once
+
 //A resolved layer in the running filesystem.
 struct Layer {
     LayerType   type = LayerType::Dir;
@@ -54,6 +56,10 @@ struct Layer {
     // (the mount targets of the deltas built over this layer) where this layer is hidden. A base hidden whole by its
     // delta never surfaces at all; this covers the rest (a base surfacing partly outside the delta).
     std::vector<std::string> maskedUnder;
+    //The plan's removals (layerspec.h Removal, one index for the whole mount) and this layer's place in the spec they are
+    //positioned by: a removal laid after it hides it at that path. Null when the spec has none.
+    std::shared_ptr<const RemovalIndex> removals;
+    size_t      spec = 0;
     int         priority = 0;
     std::shared_ptr<ZipIndexHandle> zip;  // Zip layers only: its index, made again when it went (ZipIndexHandle)
     std::string fileVPath;   // File layers only: where it appears — target [+ "/"] + basename(source), or its submount's path

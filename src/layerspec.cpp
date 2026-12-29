@@ -210,6 +210,25 @@ bool ParseSpecText(const std::string &Text, Spec &Out, std::string &Err)
                 Out.patches.push_back(std::move(B));
             }
         }
+        //"removals": [{ "path": "Data", "from": 0, "to": 3 }] — the layers from..to-1 do not serve path (layerspec.h Removal);
+        //refused whole when one is malformed (half a plan's removals shows files the package no longer has).
+        if (J.contains("removals"))
+        {
+            if (!J["removals"].is_array()) { Err = "removals must be an array"; return false; }
+            for (const auto &R : J["removals"])
+            {
+                if (!R.is_object() || !R.contains("path") || !R["path"].is_string() || !R.contains("from") || !R["from"].is_number_unsigned()
+                    || !R.contains("to") || !R["to"].is_number_unsigned())
+                { Err = "a removal is { path, from, to }: " + R.dump(); return false; }
+                Removal X;
+                X.path = NormalizeVPath(R["path"].get<std::string>());
+                X.from = R["from"].get<size_t>();
+                X.to = R["to"].get<size_t>();
+                if (X.path.empty() || X.from > X.to || X.to > Out.layers.size())
+                { Err = "a removal names no path, or layers the spec does not have: " + R.dump(); return false; }
+                Out.removals.push_back(std::move(X));
+            }
+        }
     }
     catch (const std::exception &E) { Err = std::string("spec field error: ") + E.what(); return false; }
 

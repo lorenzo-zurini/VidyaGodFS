@@ -568,6 +568,8 @@ bool VfsState::Init(const Spec &S, std::string &Err)
             L.zip = Archive ? Index[gi] : nullptr;
             L.priority = prio++;
             L.maskedUnder = P.maskedUnder[gi];
+            L.removals = P.removals;
+            L.spec = gi;
             if (LS.type == LayerType::Dir)
             {
                 std::error_code Ec;
@@ -730,7 +732,7 @@ bool LayerMasked(const Layer &L, const std::string &vrel)
 {
     for (const std::string &M : L.maskedUnder)
         if (Within(vrel, M)) return true;
-    return false;
+    return L.removals && RemovalHides(*L.removals, L.spec, vrel);
 }
 
 std::string RelUnder(const Layer &L, const std::string &vrel)

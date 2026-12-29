@@ -327,6 +327,159 @@ TEST(case_names_of_a_submount_come_from_its_own_subtree) {
     CHECK_EQ(VfsGetattr(S, CanonicalCase(S, "g/BIN/game.exe"), a), 0);
 }
 
+static std::string readAll(VfsState &S, const std::string &v, size_t Chunk);   // (below)
+
+// The plan's removals, stored once (layerspec.h Removal): a removal hides the layers from `from` up to `to`, never a layer laid
+// after it nor one beneath its plan. x.txt removed over the base and given again by v3 shows v3's; the folder d removed with
+// v2 giving d/new.txt inside it shows only d/new.txt; a prefix layer beneath the plan (from 1) keeps its own; read, listed,
+// stat'ed alike; on a case-insensitive mount in any spelling. Teeth: ignore the removals; hide every layer below the removal
+// (from ignored: the prefix's file goes); hide the layers after it too (to ignored); match only exact paths (d/a.txt shows).
+TEST(a_plans_removals_hide_the_layers_laid_before_them_and_no_others) {
+    TmpDir t;
+    writeStoreZip(t / "prefix.zip", { { "sys/lib.dll", "the prefix's", false } });
+    writeStoreZip(t / "base.zip", { { "x.txt", "base", false }, { "d/a.txt", "a", false }, { "d/b.txt", "b", false }, { "keep.txt", "kept", false },
+                                     { "sys/lib.dll", "the package's", false } });
+    writeStoreZip(t / "v2.zip", { { "d/new.txt", "new", false } });
+    writeStoreZip(t / "v3.zip", { { "x.txt", "again", false } });
+    Spec sp; sp.layers = { zipLayer(t.str("prefix.zip")), zipLayer(t.str("base.zip")), zipLayer(t.str("v2.zip")), zipLayer(t.str("v3.zip")) };
+    sp.removals = { { "x.txt", 1, 2 }, { "d", 1, 2 }, { "sys/lib.dll", 1, 4 } };
+    VfsState S; std::string err; CHECK(S.Init(sp, err));
+    CHECK_EQ(readAll(S, "x.txt", 64), std::string("again"));
+    CHECK_EQ(readAll(S, "d/new.txt", 64), std::string("new"));
+    CHECK_EQ(readAll(S, "keep.txt", 64), std::string("kept"));
+    CHECK_EQ(readAll(S, "sys/lib.dll", 64), std::string("the prefix's"));   // beneath the plan: not the removal's
+    VfsAttr a;
+    CHECK(VfsGetattr(S, "d/a.txt", a) != 0);
+    CHECK(VfsGetattr(S, "d/b.txt", a) != 0);
+    CHECK(readdirNames(S, "d") == std::set<std::string>({ "new.txt" }));
+    checkReaddirSubsetGetattr(S, "");
+    checkReaddirSubsetGetattr(S, "d");
+    {   //any spelling on a case-insensitive mount (an authored path, a node file's)
+        Spec ci = sp; ci.caseInsensitive = true;
+        ci.removals = { { "X.TXT", 1, 2 }, { "D", 1, 2 }, { "Sys/Lib.DLL", 1, 4 } };
+        VfsState C; CHECK(C.Init(ci, err));
+        CHECK_EQ(readAll(C, "x.txt", 64), std::string("again"));
+        CHECK(VfsGetattr(C, "d/a.txt", a) != 0);
+        CHECK(readdirNames(C, "d") == std::set<std::string>({ "new.txt" }));
+        CHECK_EQ(readAll(C, "sys/lib.dll", 64), std::string("the prefix's"));
+    }
+    {   //the tree plan says the same (what the app's validator asks): a layer every place of which is removed is whole-hidden
+        Spec w; w.layers = { zipLayer(t.str("base.zip"), "g"), zipLayer(t.str("v2.zip"), "h") };
+        w.removals = { { "g", 0, 1 } };
+        const TreePlan P = PlanTree(w);
+        CHECK(P.whole[0] && !P.whole[1]);
+    }
+    //the spec's shape: { path, from, to }, from <= to <= the layers, a path; refused whole otherwise
+    const std::string L2 = R"({"mountpoint":"/m","layers":[{"type":"dir","source":"/a"},{"type":"dir","source":"/b"}],"removals":)";
+    const auto Parses = [&](const std::string &Removals, Spec *Out = nullptr) { Spec X; std::string E; const bool Ok = ParseSpecText(L2 + Removals + "}", X, E); if (Out) *Out = X; return Ok; };
+    Spec Good;
+    CHECK(Parses(R"([{"path":"/d/x/","from":0,"to":2}])", &Good) && Good.removals.size() == 1 && Good.removals[0].path == "d/x" && Good.removals[0].to == 2);
+    CHECK(!Parses(R"([{"path":"x","from":0,"to":3}])"));
+    CHECK(!Parses(R"([{"path":"x","from":2,"to":1}])"));
+    CHECK(!Parses(R"([{"path":"","from":0,"to":1}])"));
+    CHECK(!Parses(R"([{"path":"x","to":1}])"));
+    CHECK(!Parses(R"({"x":1})"));
+}
+
+// A map stands for a chain (the app folds a chain of plain nodes to one layer): the chain's removals are positioned at the
+// map's place, hiding what lies before it and not the map's own files. A runner's build is a mount of its own, whose plan is
+// its own chain: its removals hide its own earlier versions. Teeth: position the map's removals after the map (its own file
+// goes); keep the runner's removed file.
+TEST(a_maps_chain_removals_and_a_runners_own_chain_are_positioned_removals_too) {
+    TmpDir t;
+    writeStoreZip(t / "own.zip", { { "gone.txt", "the parent's own", false } });
+    writeStoreZip(t / "map.zip", { { "tool.txt", "the tool", false }, { "gone2.txt", "the map's, given after its removal", false } });
+    Spec sp; sp.layers = { zipLayer(t.str("own.zip")), zipLayer(t.str("map.zip")) };
+    sp.removals = { { "gone.txt", 0, 1 }, { "gone2.txt", 0, 1 } };
+    VfsState S; std::string err; CHECK(S.Init(sp, err));
+    VfsAttr a;
+    CHECK(VfsGetattr(S, "gone.txt", a) != 0);
+    CHECK_EQ(readAll(S, "gone2.txt", 64), std::string("the map's, given after its removal"));
+    CHECK_EQ(readAll(S, "tool.txt", 64), std::string("the tool"));
+    //a runner's build: wine 7.55, then 8.32 removing protonfixes/.git and giving files inside it
+    writeStoreZip(t / "w755.zip", { { "protonfixes/.git/HEAD", "7.55", false }, { "protonfixes/.git/ORIG_HEAD", "only 7.55", false }, { "bin/wine", "7.55", false } });
+    writeStoreZip(t / "w832.zip", { { "protonfixes/.git/HEAD", "8.32", false }, { "protonfixes/.git/COMMIT_EDITMSG", "8.32", false }, { "bin/wine", "8.32", false } });
+    Spec rn; rn.readOnly = true; rn.layers = { zipLayer(t.str("w755.zip")), zipLayer(t.str("w832.zip")) };
+    rn.removals = { { "protonfixes/.git", 0, 1 } };
+    VfsState R; CHECK(R.Init(rn, err));
+    CHECK_EQ(readAll(R, "protonfixes/.git/HEAD", 64), std::string("8.32"));
+    CHECK_EQ(readAll(R, "protonfixes/.git/COMMIT_EDITMSG", 64), std::string("8.32"));
+    CHECK(VfsGetattr(R, "protonfixes/.git/ORIG_HEAD", a) != 0);
+    CHECK(readdirNames(R, "protonfixes/.git") == std::set<std::string>({ "HEAD", "COMMIT_EDITMSG" }));
+}
+
+static size_t ResidentKiB() {
+    std::ifstream F("/proc/self/statm");
+    size_t Pages = 0, Res = 0;
+    F >> Pages >> Res;
+    return Res * (static_cast<size_t>(::sysconf(_SC_PAGESIZE)) / 1024);
+}
+
+// A laid chain the size of Minecraft's worst end (26.2-snapshot-1: 907 layers, 589,442 removals): 900 layers and 600,000
+// removals, stored once, mount in bounded memory and time, and every lookup and listing is answered from the index, not by
+// a walk of the removals per layer. Hides per layer would be on the order of 270 million strings. Teeth: give each layer its
+// own copy (the memory bound breaks long before); look the removals up by a walk (the time bound breaks).
+TEST(a_minecraft_sized_laid_chain_mounts_its_removals_in_bounded_memory_and_time) {
+    TmpDir t;
+    for (int I = 0; I < 200; ++I) writeFile(t / ("v/f" + std::to_string(I) + ".txt"), "f" + std::to_string(I));
+    writeFile(t / "keep.txt", "kept");
+    const size_t Layers = 900, Removals = 600000;
+    Spec sp; sp.readOnly = true;
+    for (size_t I = 0; I < Layers; ++I) sp.layers.push_back(dirLayer(t.str()));   // (one folder, laid 900 times: versions)
+    sp.removals.reserve(Removals + 200);
+    for (size_t R = 0; R < Removals; ++R)                                             // files the versions no longer have
+        sp.removals.push_back({ "v/gone/" + std::to_string(R % 5000) + "/r" + std::to_string(R), 0, 1 + R % (Layers - 1) });
+    for (int I = 0; I < 200; ++I)                                                     // and the real files: removed over half the chain,
+        sp.removals.push_back({ "v/f" + std::to_string(I) + ".txt", 0, I == 0 ? Layers : Layers / 2 });   // given again above (f0: for good)
+    const size_t Before = ResidentKiB();
+    const auto T0 = std::chrono::steady_clock::now();
+    VfsState S; std::string err; CHECK(S.Init(sp, err));
+    const double InitS = std::chrono::duration<double>(std::chrono::steady_clock::now() - T0).count();
+    const size_t Grew = ResidentKiB() - std::min(Before, ResidentKiB());
+    VfsAttr a;
+    const auto T1 = std::chrono::steady_clock::now();
+    CHECK(VfsGetattr(S, "v/f0.txt", a) != 0);
+    for (int I = 1; I < 200; ++I) CHECK_EQ(VfsGetattr(S, "v/f" + std::to_string(I) + ".txt", a), 0);
+    CHECK_EQ(readAll(S, "v/f7.txt", 64), std::string("f7"));
+    CHECK_EQ(readAll(S, "keep.txt", 64), std::string("kept"));
+    const std::set<std::string> Names = readdirNames(S, "v");
+    CHECK_EQ(Names.size(), (size_t)199);
+    CHECK(!Names.count("f0.txt"));
+    const double LookS = std::chrono::duration<double>(std::chrono::steady_clock::now() - T1).count();
+    std::fprintf(stderr, "  %zu layers, %zu removals: mount %.2f s, %zu MiB more resident; 200 lookups, 2 reads and a listing over every layer %.2f s\n",
+                 Layers, sp.removals.size(), InitS, Grew / 1024, LookS);
+    CHECK(InitS < 30.0);
+    CHECK(Grew < 1024 * 1024);                                                          // under 1 GiB
+    CHECK(LookS < 30.0);
+    //(a measurement, asked for: the same chain with each removal copied into the hides of the layers before it, as the app
+    //lowered it before the plan-level list, at a hundredth of the removals; and the list at that size)
+    if (!std::getenv("VGFS_REMOVAL_BENCH")) return;
+    for (const bool PerLayer : { false, true })
+    {
+        Spec b; b.readOnly = true;
+        for (size_t I = 0; I < Layers; ++I) b.layers.push_back(dirLayer(t.str()));
+        size_t Strings = 0;
+        for (size_t R = 0; R < Removals / 100; ++R)
+        {
+            const std::string Path = "v/gone/" + std::to_string(R % 5000) + "/r" + std::to_string(R);
+            const size_t To = 1 + R % (Layers - 1);
+            if (!PerLayer) { b.removals.push_back({ Path, 0, To }); ++Strings; continue; }
+            for (size_t L = 0; L < To; ++L) { b.layers[L].hide.push_back(Path); ++Strings; }
+        }
+        const size_t B0 = ResidentKiB();
+        const auto U0 = std::chrono::steady_clock::now();
+        VfsState Sb; std::string e; CHECK(Sb.Init(b, e));
+        const double Ib = std::chrono::duration<double>(std::chrono::steady_clock::now() - U0).count();
+        const size_t Gb = ResidentKiB() - std::min(B0, ResidentKiB());
+        const auto U1 = std::chrono::steady_clock::now();
+        for (int I = 1; I < 200; ++I) (void)VfsGetattr(Sb, "v/f" + std::to_string(I) + ".txt", a);
+        (void)readdirNames(Sb, "v");
+        const double Lb = std::chrono::duration<double>(std::chrono::steady_clock::now() - U1).count();
+        std::fprintf(stderr, "  bench, %zu layers, %zu removals, %s: %zu strings; mount %.2f s, %zu MiB; 199 lookups and a listing %.2f s\n",
+                     Layers, Removals / 100, PerLayer ? "hides per layer" : "one list", Strings, Ib, Gb / 1024, Lb);
+    }
+}
+
 TEST(two_zip_layers_upper_masks) {
     TmpDir t;
     writeStoreZip(t / "base.zip",  { { "shared.txt", "BASE", false }, { "only_base.txt", "b", false } });
