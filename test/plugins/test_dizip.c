@@ -482,12 +482,11 @@ static void case_winzip(void)
         int tried = 0, good = 0;
         unsigned char *f = malloc(131072 + 4096);
         for (int k = 0; k < 96; k++) {
-            size_t edge = k < 48 ? 65536 : 98304, pre = edge - 16 - (size_t)(k % 48) * 7, run = 40 + (size_t)(k % 48) * 13;
+            /* (the end: a run of a 4-byte pattern, as a texture's last rows, ending 1 to 48 bytes past the read boundary,
+             * so that its last match of 258 bytes or less straddles it: Alice's ends 00 00 00 FF repeated, 12 past) */
+            size_t edge = k < 48 ? 65536 : 98304, pre = edge - 1500, run = 1500 + 1 + (size_t)(k % 48);
             memcpy(f, d + 1000, pre);
-            /* (the end: zeros, or a copy of bytes far back, so that the last match's distance takes extra bits that
-             * share the stream's last byte with the end-of-block code) */
-            if (k % 2) memset(f + pre, 0, run);
-            else for (size_t j = 0; j < run; j++) f[pre + j] = (unsigned char)(f[pre - 20011 + j] ^ (j < 3 ? 0 : 0));
+            for (size_t j = 0; j < run; j++) f[pre + j] = (j & 3) == 3 ? 0xFF : 0;
             size_t fl = pre + run;
             for (size_t pi = 0; pi < sizeof PS / sizeof PS[0]; pi++) {
                 size_t fn = 0;
