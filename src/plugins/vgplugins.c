@@ -775,7 +775,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_cab10,
     &vg_plugin_cab11,
     &vg_plugin_cab12,
-    &vg_plugin_cab13,   /* arc-misc5 */
+    &vg_plugin_cab13,
     &vg_plugin_casc,
     &vg_plugin_casc2,
     &vg_plugin_ccd,
@@ -835,7 +835,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_eaabk,
     &vg_plugin_eaabk2,
     &vg_plugin_eaabk3,
-    &vg_plugin_eaabk4,   /* arc-misc4 */
+    &vg_plugin_eaabk4,
     &vg_plugin_ealzc,
     &vg_plugin_easchl,
     &vg_plugin_easchl2,
@@ -872,7 +872,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_fr32,
     &vg_plugin_fsb,
     &vg_plugin_fuze,
-    &vg_plugin_gaf,   /* arc-misc5 */
+    &vg_plugin_gaf,
     &vg_plugin_gcm,
     &vg_plugin_gcm2,
     &vg_plugin_gitpack,
@@ -898,7 +898,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_halotea,
     &vg_plugin_hhar,
     &vg_plugin_hpi,
-    &vg_plugin_hpi2,   /* arc-misc4 */
+    &vg_plugin_hpi2,
     &vg_plugin_hwbnk,
     &vg_plugin_hwvce,
     &vg_plugin_hwwxd,
@@ -919,7 +919,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_innoexe3,
     &vg_plugin_innoexe4,
     &vg_plugin_innosetup,
-    &vg_plugin_innosetup2,   /* arc-misc4 */
+    &vg_plugin_innosetup2,
     &vg_plugin_iostore,
     &vg_plugin_iostore2,
     &vg_plugin_ipk,
@@ -1060,7 +1060,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_rnc,
     &vg_plugin_rnc2,
     &vg_plugin_rnc3,
-    &vg_plugin_rnc4,   /* arc-misc5 */
+    &vg_plugin_rnc4,
     &vg_plugin_rofs,
     &vg_plugin_rofs2,
     &vg_plugin_rofs3,
