@@ -26,6 +26,7 @@ static const kat KAT[] = {
     { "empty", 0, 12, "3d8f5c04c0d262d85188187b9564ef1175014681fbaa3646d7332a57f99a9b0a" },
     { "runs_20000", 20000, 984, "68abf1e341f46d9f8d2e7c733564630d44e2cef9f0faa252366dbf75f56d81eb" },
     { "gap_10000", 10000, 2589, "168428a62a7e48b6eb4989d562eac4ba3caaf575ddea6b28fbf7c616b244c2ba" },   /* (three byte values: a run of 138 zero lengths) */
+    { "high_10000", 10000, 2586, "99474f07129c1b72f2705430e4b5626b6baf9ebd7d68457a7d4aa7fae086cdbe" },  /* (the code lengths begin with 200 zeros) */
 };
 
 static unsigned char *make_input(int k, size_t *n)
@@ -52,6 +53,7 @@ static unsigned char *make_input(int k, size_t *n)
         while (m < 20000) { unsigned L = lcg() % 40 + 1, c = lcg() % 4; for (unsigned i = 0; i < L && m < 20000; ++i) d[m++] = (unsigned char)(c * 60); }
         break;
     case 7: lcg_x = 7; { static const unsigned char V[3] = { 0x41, 0x42, 0x0A }; for (m = 0; m < 10000; ++m) d[m] = V[lcg() % 3]; } break;
+    case 8: lcg_x = 8; for (m = 0; m < 10000; ++m) d[m] = (unsigned char)(200 + lcg() % 3); break;
     }
     *n = m;
     return d;
