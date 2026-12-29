@@ -90,10 +90,22 @@ int lzma_sdk4max_encode(const uint8_t *src, size_t n, uint32_t dict, int lc, int
 int lzma_7z230max_encode(const uint8_t *src, size_t n, uint32_t dict, int lc, int lp, int pb, int fb, int endMark, uint8_t props[5],
                          uint8_t *out, size_t *outlen);
 
+/* ---- SDK443: one LZMA stream as the LZMA SDK 4.43 made it ------------------------------------------------------------ */
+
+/* (arc-misc4) src[0, n) as the LZMA SDK 4.43's encoder makes it in normal mode with the BT4 finder (its lzma.exe -a1 -mfbt4,
+ * and Inno Setup 5.1.8 to 5.1.13, which linked that SDK): SDK4 (the SDK 4.x's price table) with one finder rule of the
+ * max modes, that the 2-byte hash's candidate alone gives a match of 2 and is not measured on to 3 or more (only the
+ * 3-byte hash's gives 3). Found by differential testing against the SDK 4.43's own lzma.exe run as a black box (Wine):
+ * every stream of 30 (6 inputs, fast bytes 5, 32, 64, 128 and 273, dictionaries of 1 to 32 MiB) is made bit for bit,
+ * where SDK4 parts from 9 of them. Not the fast mode (a0) nor HC4, which differ in other ways. Returns as
+ * lzma_sdk920_encode. */
+int lzma_sdk443_encode(const uint8_t *src, size_t n, uint32_t dict, int lc, int lp, int pb, int fb, int endMark, uint8_t props[5],
+                       uint8_t *out, size_t *outlen);
+
 /* ---- SDK920 / SDK4: one LZMA stream a piece at a time ------------------------------------------------------------- */
 
-/* The stream lzma_sdk920_encode (sdk4 0), lzma_sdk4_encode (sdk4 1), lzma_sdk4max_encode (sdk4 2) or lzma_7z230max_encode
- * (sdk4 3; the max modes: algorithm 1, BT4, hash bytes 4, one finder thread) makes of an input of `size` bytes with these
+/* The stream lzma_sdk920_encode (sdk4 0), lzma_sdk4_encode (sdk4 1), lzma_sdk4max_encode (sdk4 2), lzma_7z230max_encode
+ * (sdk4 3) or lzma_sdk443_encode (sdk4 4, arc-misc4; 2 to 4: algorithm 1, BT4, hash bytes 4, one finder thread) makes of an input of `size` bytes with these
  * settings, its input read through `read` and its bytes handed out as they are made (about one piece per MiB of input):
  * the same bytes, bit for bit, with neither the input nor the stream whole in memory (the window and the finder's tables
  * only: about 12 times the dictionary). The SDK's single-thread finder. NULL: settings the SDK refuses, or out of

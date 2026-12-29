@@ -14,6 +14,8 @@
  * 3-byte one adds byte 2 << 8 (16 bits), the main one adds CRC(byte 3) << 5 under a mask sized from the dictionary.
  * (SDK920Z, lzma_sdk920z_encode: the same encoder with a mixing table of zeros where the CRC table is, see lzmaenc.h.)
  * (SDK4MAX, lzma_sdk4max_encode: the LZMA SDK 4.x's max mode, an older parser and finder rules, see optimum_max.)
+ * (SDK443, lzma_sdk443_encode, arc-misc4: the normal mode priced as SDK 4.x, with the max modes' BT4 rule that the 2-byte
+ *  hash's candidate alone is not measured on: the LZMA SDK 4.43 and Inno Setup 5.1.8 to 5.1.13, see lzmaenc.h.)
  *
  * The NORMAL parser prices every way to code the next stretch (up to 4095 positions ahead, cut short when a match of
  * the fast bytes or more turns up): a literal, a short rep, a rep of each of the four distances at each length, a match
@@ -383,6 +385,7 @@ struct lze {
     const uint32_t *mix;             /* the hash functions' mixing table: CRC_TABLE, or ZERO_MIX (SDK920Z) */
     uint32_t h3_mask;                /* the 3-byte hash's mask: 16 bits (SDK4MAX: 18) */
     int max_mode;                    /* the max mode (a=2): 1 the LZMA SDK 4.x's (SDK4MAX), 2 7-Zip 2.30's (7Z230MAX) */
+    int h2_lone;                     /* (arc-misc4, SDK443) the BT4 finder's 2-byte head alone is not measured on (as max_mode) */
     uint32_t (*f_avail)(lze *);
     uint32_t (*f_find)(lze *, uint32_t *);
     void (*f_skip)(lze *, uint32_t);
@@ -523,8 +526,8 @@ static uint32_t st_find_bt4(lze *e, uint32_t *d)
     uint32_t best = 1, off = 0;
     if (delta2 < e->cyc_size && *(cur - delta2) == *cur) { d[0] = best = 2; d[1] = delta2 - 1; off = 2; }
     if (delta2 != delta3 && delta3 < e->cyc_size && *(cur - delta3) == *cur) { best = 3; d[off + 1] = delta3 - 1; off += 2; delta2 = delta3; }
-    /* (SDK4MAX) the 2-byte head alone gives a match of 2 and is not measured on: only the 3-byte head gives 3 */
-    const int h2_only = e->max_mode && best == 2 && !(delta3 < e->cyc_size && *(cur - delta3) == *cur);
+    /* (SDK4MAX, SDK443) the 2-byte head alone gives a match of 2 and is not measured on: only the 3-byte head gives 3 */
+    const int h2_only = (e->max_mode || e->h2_lone) && best == 2 && !(delta3 < e->cyc_size && *(cur - delta3) == *cur);
     if (off && !h2_only) {
         best = match_len(cur - delta2, cur, best, len_limit);
         d[off - 2] = best;
@@ -2041,7 +2044,8 @@ static int sdk_encode(int pmodel, const uint32_t *mix, int maxmode, const uint8_
     if (!e) return -1;
     price_table(e, pmodel);
     e->mix = mix;
-    if (maxmode && lze_max_mode(e, maxmode)) { lze_free(e); return -1; }
+    if (maxmode < 0) e->h2_lone = 1;   /* (SDK443: the normal mode with the LZMA SDK 4.43's finder rule) */
+    else if (maxmode && lze_max_mode(e, maxmode)) { lze_free(e); return -1; }
     /* the properties: lc lp pb, and the dictionary rounded up to 2^i or 3 * 2^i */
     props[0] = (uint8_t)((pb * 5 + lp) * 9 + lc);
     uint32_t d = dict;
@@ -2092,6 +2096,12 @@ int lzma_7z230max_encode(const uint8_t *src, size_t n, uint32_t dict, int lc, in
     return sdk_encode(PM_SDK4, CRC_TABLE, 2, src, n, dict, lc, lp, pb, fb, 1, 1, 4, endMark, props, out, outlen);
 }
 
+int lzma_sdk443_encode(const uint8_t *src, size_t n, uint32_t dict, int lc, int lp, int pb, int fb, int endMark, uint8_t props[5],
+                       uint8_t *out, size_t *outlen)
+{
+    return sdk_encode(PM_SDK4, CRC_TABLE, -1, src, n, dict, lc, lp, pb, fb, 1, 1, 4, endMark, props, out, outlen);
+}
+
 /* ---- SDK920 / SDK4: one LZMA stream a piece at a time ----------------------------------------------------------------- */
 
 /* The stream lzma_sdk920_encode (or lzma_sdk4_encode) makes, made from an input read through `read` into a window of the
@@ -2118,7 +2128,7 @@ Lzma1Step *Lzma1StepNew2(int sdk4, uint32_t dict, int lc, int lp, int pb, int fb
     uint32_t mc;
     int hb = hashBytes;
     if (mfThreads != 1 && mfThreads != 2) return NULL;
-    if (sdk4 < 0 || sdk4 > 3 || (sdk4 >= 2 && (mfThreads != 1 || algo != 1 || !bt || hashBytes != 4))) return NULL;   /* (the max modes: BT4, one thread) */
+    if (sdk4 < 0 || sdk4 > 4 || (sdk4 >= 2 && (mfThreads != 1 || algo != 1 || !bt || hashBytes != 4))) return NULL;   /* (the max modes and SDK443: BT4, one thread) */
     if (sdk_settings(&dict, lc, lp, pb, &fb, algo, bt, &hb, &mc)) return NULL;
     /* (the two-thread finder, as LzmaEnc runs it for a binary tree in normal mode; the window as the one-thread one's) */
     const int mt = mfThreads > 1 && algo != 0 && bt;
@@ -2128,7 +2138,8 @@ Lzma1Step *Lzma1StepNew2(int sdk4, uint32_t dict, int lc, int lp, int pb, int fb
                     WIN_PULL, OPTS, MATCH_MAX);
     if (!s->e) { free(s); return NULL; }
     price_table(s->e, sdk4 ? PM_SDK4 : PM_920);
-    if (sdk4 >= 2 && lze_max_mode(s->e, sdk4 - 1)) { lze_free(s->e); free(s); return NULL; }
+    if (sdk4 == 4) s->e->h2_lone = 1;   /* (SDK443) */
+    else if (sdk4 >= 2 && lze_max_mode(s->e, sdk4 - 1)) { lze_free(s->e); free(s); return NULL; }
     s->e->read = read; s->e->rarg = arg; s->e->rsize = size;
     s->end_mark = endMark != 0;
     return s;
