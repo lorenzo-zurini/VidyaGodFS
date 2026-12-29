@@ -2110,8 +2110,13 @@ static int open_unit(zenc2 *e, uint64_t lo, char *err, size_t errlen)
         unsigned char kb[2];
         if (rd(e->record, s->rec_at, kb, 2) != VG_OK) { seterr(err, errlen, "zip: the record does not read"); return VG_ERR; }
         if (kb[0] == VGU_IZIP && kb[1] == 2) {
-            if (iz_window_before(e, lo, err, errlen) != VG_OK) return VG_ERR;
-            u.izwindow = e->izimg;
+            /* (mode 1 only: ZIP 10 never writes mode 2, the streams made twice over) */
+            int m = vgu_iz_carried(e->record, s->rec_at, s->rec_at + s->rec_n - s->hdr - s->tail);
+            if (m != 1 && m != 0) { seterr(err, errlen, "zip: the stream at byte %llu is an Info-ZIP unit whose window is carried in mode %d, which ZIP never writes", (unsigned long long)s->data_at, m); return VG_ERR; }
+            if (m == 1) {
+                if (iz_window_before(e, lo, err, errlen) != VG_OK) return VG_ERR;
+                u.izwindow = e->izimg;
+            }
         }
     }
     e->cur_stream = UINT64_MAX;

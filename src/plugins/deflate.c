@@ -1324,8 +1324,15 @@ static int iz_candidates(const vgu_decode_args *a, int ms, size_t from, size_t t
     unsigned warm[64];
     size_t nc = 0;
     const int ms2 = ms == 2;   /* (VGU_X_MS2: body version 2, the byte past a block's end and the warm-up) */
-    const int wz = ms == 3;    /* (arc-oldzip, VGU_X_WZ: WinZip's configurations, body version 2) */
-    if (wz) {
+    const int wz = ms == 3 || ms == 4 || ms == 5;   /* (arc-oldzip, VGU_X_WZ: WinZip's configurations, body version 2;
+                                                     VGU_X_WISEC: Wise's, carried in mode 1 (4) or 2 (5)) */
+    const int carried = ms == 5 ? 2 : 1;
+    const unsigned char *wzwin = ms == 5 ? a->izwindow2 : a->izwindow;
+    if (ms == 4 || ms == 5) {
+        ms = 0;
+        cand[nc] = (dizip_params){ 3, 15, 15, 1, 0, 0, 1, 0, 0, 4, 6, 32, 32 }; warm[nc++] = 0;         /* Wise 8 and later */
+        cand[nc] = (dizip_params){ 8, 15, 15, 1, 0, 0, 1, 0, 0, 32, 128, 258, 4096 }; warm[nc++] = 0;   /* Wise 7 */
+    } else if (wz) {
         ms = 0;
         cand[nc] = (dizip_params){ 5, 15, 15, 1, 0, 0, 1, 0, 0, 8, 16, 258, 32 }; warm[nc++] = 0;      /* "normal" */
         cand[nc] = (dizip_params){ 9, 15, 15, 1, 0, 0, 1, 0, 0, 32, 258, 258, 4096 }; warm[nc++] = 0;  /* "maximum" */
@@ -1359,7 +1366,8 @@ static int iz_candidates(const vgu_decode_args *a, int ms, size_t from, size_t t
     }
     if (to > nc) to = nc;
     for (size_t i = from; i < to; i++) {
-        int t = iz_try(a, &cand[i], warm[i], used, produced, wz ? a->izwindow : NULL);
+        if (wz && !wzwin) break;   /* (a carried mode the container gives no window for) */
+        int t = iz_try(a, &cand[i], warm[i], used, produced, wz ? wzwin : NULL);
         if (t < 0) { seterr(err, errlen, "deflate: out of memory"); return -1; }
         if (!t) continue;
         unsigned char b[1 + 14 * 10];
@@ -1372,7 +1380,7 @@ static int iz_candidates(const vgu_decode_args *a, int ms, size_t from, size_t t
             k += x7_put_v(b + k, cand[i].undeterm); k += x7_put_v(b + k, cand[i].read16); k += x7_put_v(b + k, cand[i].lazy);
             if (wz) {
                 k += x7_put_v(b + k, cand[i].cfg_good); k += x7_put_v(b + k, cand[i].cfg_lazy); k += x7_put_v(b + k, cand[i].cfg_nice);
-                k += x7_put_v(b + k, cand[i].cfg_chain); k += x7_put_v(b + k, a->izwindow != NULL);
+                k += x7_put_v(b + k, cand[i].cfg_chain); k += x7_put_v(b + k, (unsigned)carried);
             }
         }
         k += x7_put_v(b + k, produced);
@@ -1472,7 +1480,7 @@ int vgu_decode_exact_with(const vgu_decode_args *a, unsigned encoders, vgu_decod
     free(f.crc);
     if (r < 0) return VG_ERR;
     const int only7z = encoders == VGU_X_7Z;
-    if (!(encoders & (VGU_X_7Z | VGU_X_GO | VGU_X_IZIP | VGU_X_MS | VGU_X_WZ))) {
+    if (!(encoders & (VGU_X_7Z | VGU_X_GO | VGU_X_IZIP | VGU_X_MS | VGU_X_WZ | VGU_X_WISEC))) {
         seterr(err, errlen, "deflate: no setting of the zlib family makes this stream again, and no other exact encoder is known for it");
         return VG_ERR;
     }
@@ -1526,16 +1534,23 @@ int vgu_decode_exact_with(const vgu_decode_args *a, unsigned encoders, vgu_decod
         int x = iz_candidates(a, 0, 1, (size_t)-1, used, produced, res, err, errlen);
         if (x) return x > 0 ? VG_OK : VG_ERR;
     }
+    /* (arc-oldzip, WISE 4) Wise's configurations with the window carried, in mode 1 and then mode 2 */
+    if (encoders & VGU_X_WISEC) {
+        int x = iz_candidates(a, 4, 0, (size_t)-1, used, produced, res, err, errlen);
+        if (!x) x = iz_candidates(a, 5, 0, (size_t)-1, used, produced, res, err, errlen);
+        if (x) return x > 0 ? VG_OK : VG_ERR;
+    }
     if (only7z) seterr(err, errlen, "deflate: no setting of the zlib family makes this stream again, nor 7-Zip's Deflate at -mx5, -mx7, -mx9 or -mx1 (today's or 9.20's)");
     else {
         /* (each encoder tried, named once) */
-        const char *tried[4] = { (encoders & VGU_X_7Z) ? "7-Zip's Deflate at -mx5, -mx7, -mx9 or -mx1 (today's or 9.20's)" : NULL,
+        const char *tried[5] = { (encoders & VGU_X_7Z) ? "7-Zip's Deflate at -mx5, -mx7, -mx9 or -mx1 (today's or 9.20's)" : NULL,
                                  !(encoders & VGU_X_GO) ? NULL : go ? "Go's compress/flate at any level"
                                                                     : "Go's compress/flate (the stream does not end as Go's do)",
                                  (encoders & VGU_X_IZIP) ? "Info-ZIP's deflate" : NULL,
-                                 (encoders & VGU_X_WZ) ? "WinZip's deflate" : NULL };
+                                 (encoders & VGU_X_WZ) ? "WinZip's deflate" : NULL,
+                                 (encoders & VGU_X_WISEC) ? "Wise's deflate with the window carried" : NULL };
         seterr(err, errlen, "deflate: no setting of the zlib family makes this stream again");
-        for (int i = 0; i < 4; i++) {
+        for (int i = 0; i < 5; i++) {
             size_t L = strlen(err);
             if (tried[i] && L + strlen(tried[i]) + 8 < errlen) snprintf(err + L, errlen - L, ", nor %s", tried[i]);
         }
@@ -1611,7 +1626,7 @@ static int iz_body(const vg_reader *record, uint64_t at, uint64_t end, int ms, d
         /* (arc-oldzip) body version 2: the configuration and the carried flag */
         for (int k = 1; k <= 6; k++) if (v[k] > 255) { seterr(err, errlen, "deflate: an Info-ZIP unit whose parameters do not read"); return VG_ERR; }
         for (int k = 7; k <= 10; k++) if (v[k] > 65536) { seterr(err, errlen, "deflate: an Info-ZIP unit whose configuration does not read"); return VG_ERR; }
-        if (v[11] > 1) { seterr(err, errlen, "deflate: an Info-ZIP unit whose window does not read"); return VG_ERR; }
+        if (v[11] > 2) { seterr(err, errlen, "deflate: an Info-ZIP unit whose window does not read"); return VG_ERR; }
         *p = (dizip_params){ (uint32_t)v[1], (uint32_t)v[2], (uint32_t)v[3], (uint32_t)v[4], (uint32_t)v[5], 0, (uint32_t)v[6], 0, 0,
                              (uint32_t)v[7], (uint32_t)v[8], (uint32_t)v[9], (uint32_t)v[10] };
         *carried = (int)v[11];
@@ -2108,6 +2123,25 @@ int vgu_check(vgu_cursor *c, const vg_reader *record, uint64_t rec_at, uint64_t 
     return vgz_cursor_check(c->fam, &s, kat, err, errlen);
 }
 
+int vgu_iz_carried(const vg_reader *record, uint64_t rec_at, uint64_t rec_end)
+{
+    unsigned char k;
+    if (rec_at >= rec_end || rec_end > record->size || urd(record, rec_at, &k, 1) != VG_OK) return -1;
+    if (k != VGU_IZIP) return 0;
+    dizip_params p;
+    uint64_t produced, used;
+    unsigned warm;
+    int carried = 0;
+    unsigned char b[14 * 10];
+    size_t n = rec_end - (rec_at + 1) < sizeof b ? (size_t)(rec_end - (rec_at + 1)) : sizeof b, i = 0;
+    if (urd(record, rec_at + 1, b, n) != VG_OK) return -1;
+    const int nf = n && b[0] == 2 ? 14 : 9;
+    for (int f = 0; f < nf && i < n; f++) { while (i < n && (b[i] & 128)) i++; i++; }
+    if (i > n) return -1;
+    if (iz_body(record, rec_at + 1, rec_at + 1 + i, 0, &p, &produced, &used, &warm, &carried, NULL, 0) != VG_OK) return -1;
+    return carried;
+}
+
 int vgu_cursor_open(vgu_cursor *c, const vg_reader *content, const vg_reader *record, const vgu_unit *u,
                     char *err, size_t errlen)
 {
@@ -2198,7 +2232,7 @@ int vgu_cursor_open(vgu_cursor *c, const vg_reader *content, const vg_reader *re
         if (k == VGU_IZIP && u->hist_n) { seterr(err, errlen, "deflate: an Info-ZIP unit with history"); return VG_ERR; }
         if (iz_body(record, u->rec_at + 1, c->body_end, k == VGU_MSZIP, &p, &produced, &used, &warm, &carried, err, errlen) != VG_OK) return VG_ERR;
         /* (arc-oldzip) a carried unit needs the window its container's streams before it left; no other takes one */
-        if (carried != (u->izwindow != NULL)) {
+        if ((carried != 0) != (u->izwindow != NULL)) {
             seterr(err, errlen, carried ? "deflate: an Info-ZIP unit whose window is carried from the streams before it, given none"
                                         : "deflate: an Info-ZIP unit whose window starts as zeros, given another");
             return VG_ERR;

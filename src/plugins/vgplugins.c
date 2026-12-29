@@ -647,6 +647,7 @@ extern const vg_plugin vg_plugin_winhelp4;
 /* (end arc-winhelp) */
 /* arc-oldzip */
 extern const vg_plugin vg_plugin_zip10;
+extern const vg_plugin vg_plugin_wise4;
 /* (end arc-oldzip) */
 /* (end archives-1221) */
 const vg_plugin *const vg_plugins[] = {
@@ -1079,6 +1080,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_wise,
     &vg_plugin_wise2,
     &vg_plugin_wise3,
+    &vg_plugin_wise4,
     &vg_plugin_wocmp,
     &vg_plugin_wogbin,
     &vg_plugin_wolfaud,

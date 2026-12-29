@@ -153,8 +153,10 @@ int vgd_cursor_read(vgd_cursor *c, uint64_t off, void *buf, size_t n, char *err,
  *              BODY VERSION 2 (arc-oldzip, ZIP 10): varints 2, level, hash bits, literal buffer bits, DEFL_UNDETERM,
  *              16-bit first read, lazy at every level, then the configuration (good, lazy, nice, chain: dizip.h's cfg_*,
  *              all 0 for the level's row), then CARRIED (1: the window starts as the container's streams before this one
- *              left it, which the container gives the cursor as vgu_unit's izwindow; 0: zeros), the content size and the
- *              stream's size; the tail. Parameters only: the window is made from content the container holds.
+ *              left it, which the container gives the cursor as vgu_unit's izwindow; 2: the same with the streams made
+ *              twice over, the window the whole first pass left carried into the second (Tribes 2's Wise installer); 0:
+ *              zeros), the content size and the stream's size; the tail. Parameters only: the window is made from content
+ *              the container holds.
  *   8  VGU_MSZIP   an MSZIP block Microsoft's compressor made (dizip.h, ms), made again exactly from the block before it
  *                  (its 32768 bytes of history, or none for a folder's first block): varints DIZIP_VERSION, the content
  *                  size, the stream's size; the tail. Only vgu_decode_exact_with writes kinds 7 and 8.
@@ -184,6 +186,8 @@ typedef struct vgu_decode_args {
     size_t *nwindow;
     const unsigned char *izwindow;     /* (arc-oldzip, VGU_X_WZ) Info-ZIP's window before this stream as the container's
                                           streams before it left it (dizip_window_after), DIZIP_WINDOW bytes; or NULL */
+    const unsigned char *izwindow2;    /* (arc-oldzip, VGU_X_WISEC) the same window when the streams were made twice over
+                                          (the first pass's window carried into the second: carried mode 2); or NULL */
 } vgu_decode_args;
 
 typedef struct vgu_decode_result {
@@ -240,6 +244,10 @@ int vgu_decode_exact_7z(const vgu_decode_args *a, vgu_decode_result *res, char *
                            and literal buffer, the window a->izwindow (carried from the streams before), for a stream without
                            history: a kind 7 unit of body version 2 (below), tried after Info-ZIP's first setting and before
                            7-Zip's */
+#define VGU_X_WISEC 128u /* (arc-oldzip, WISE 4) the Wise Installation System's deflate with the window carried: Info-ZIP's lazy
+                           deflate at level 3's configuration (4, 6, 32, 32: Wise 8 and later) and at Wise 7's (32, 128, 258,
+                           4096), DEFL_UNDETERM, the window a->izwindow (carried mode 1) and then a->izwindow2 (mode 2), for a
+                           stream without history: a kind 7 unit of body version 2; tried after Info-ZIP's other settings */
 int vgu_decode_exact_with(const vgu_decode_args *a, unsigned encoders, vgu_decode_result *res, char *err, size_t errlen);
 
 /* Where a unit is, for an encoder. */
@@ -278,6 +286,11 @@ int vgu_cursor_read(vgu_cursor *c, uint64_t off, void *buf, size_t n, char *err,
  * stream, rides with it: callers that know the tail's length subtract it themselves when they want to). UINT64_MAX:
  * n is 0, the byte does not read, or it is no unit kind. (reckept.c) */
 uint64_t vgu_record_kept(const vg_reader *record, uint64_t rec_at, uint64_t n);
+
+/* (arc-oldzip) Of the unit at record [rec_at, rec_end): 0 when it takes no carried window, 1 or 2 when it is a kind 7 unit
+ * of body version 2 whose window is carried in that mode (the container gives it as vgu_unit's izwindow), -1 when it
+ * does not read. */
+int vgu_iz_carried(const vg_reader *record, uint64_t rec_at, uint64_t rec_end);
 
 #ifdef __cplusplus
 }

@@ -30,6 +30,7 @@
 
 static const char MAGIC[8] = { 'V', 'G', 'W', 'I', 'S', 'E', '1', 0 };
 static const char MAGIC3[8] = { 'V', 'G', 'W', 'I', 'S', 'E', '3', 0 };   /* (version 3, arc-deflatezoo) */
+static const char MAGIC4[8] = { 'V', 'G', 'W', 'I', 'S', 'E', '4', 0 };   /* (version 4, arc-oldzip) */
 #define WHO "wise"
 #define HEADER_MAX 4096u
 #define IN_BUF 65536u
@@ -244,4 +245,41 @@ const vg_plugin vg_plugin_wise3 = {
     wise_recognise, wise3_list, wise3_decode, wise3_encoded_size, wise3_encoder_open, vgs_encode, vgs_encoder_close,
     0, NULL, NULL, NULL, NULL   /* no side inputs */,
     .record_kept = wise3_record_kept
+};
+
+/* VERSION 4 (arc-oldzip, 29 December): version 3's listing and every exact path of version 3 (the zlib family, Info-ZIP's
+ * settings and Wise's level-3 configuration with a zero window, damaged streams kept as they are), no fallback, and Wise's
+ * deflate with its window CARRIED from file to file (deflate.h's VGU_X_WISEC, the engine's lzmodel bit 3): Wise's
+ * compiler keeps Info-ZIP's window, a static array, from one file to the next, so a match at a file's end compares the
+ * bytes the files before left past it. Two readings, found from Tribes 2's disc setup.exe (Wise 8's configuration: 4, 6,
+ * 32, 32, lazy, DEFL_UNDETERM): mode 1, the window carried from zeros, makes its files 1 to 15; its file 0 (the wizard's
+ * bitmap, ending in three zero bytes) needs bytes past its end that are not zeros, and is made when the window is the one
+ * a whole first pass over the files left (mode 2: the installer's files compressed twice over, the second pass written;
+ * every file is then made). Both are parameters of a unit (kind 7, body version 2, its carried field), never bytes.
+ * Wise 7's configuration (32, 128, 258, 4096) is tried too. Record: version 3's engine with the magic "VGWISE4\0"
+ * (layout WISE/4): only version 4 closes it. */
+static int wise4_decode(const vg_reader *c, vg_writer *content, vg_writer *record, char *err, size_t errlen)
+{
+    vgs_parse P;
+    if (parse2(c, &P, err, errlen) != VG_OK) return VG_ERR;
+    int rc = vgs_decode_parsed_m(c, &P, MAGIC4, WHO, 4 | 8 | (int)((VGU_X_IZIP | VGU_X_WISEC) << 8), content, record, NULL, err, errlen);
+    vgs_parse_free(&P);
+    return rc;
+}
+static uint64_t wise4_encoded_size(const vg_reader *c, const vg_reader *r, char *e, size_t el) { return vgs_encoded_size(MAGIC4, WHO, c, r, e, el); }
+static uint64_t wise4_record_kept(const vg_reader *r) { return vgs_record_kept(MAGIC4, r); }
+static void *wise4_encoder_open(const vg_reader *c, const vg_reader *r, char *e, size_t el)
+{
+    const uint64_t k = vgs_record_kept(MAGIC4, r);
+    if (k != 0) { snprintf(e, el, "wise: the record %s: version 4 closes no fallback", k == UINT64_MAX ? "does not read" : "keeps bytes"); return NULL; }
+    return vgs_encoder_open(MAGIC4, WHO, c, r, e, el);
+}
+
+const vg_plugin vg_plugin_wise4 = {
+    VG_PLUGIN_ABI, "WISE", 4,
+    "Wise Installation System self-extractor: as version 3, and Wise's deflate with its window carried from file to file "
+    "(from zeros, or from a whole first pass), or the installer refused",
+    wise_recognise, wise3_list, wise4_decode, wise4_encoded_size, wise4_encoder_open, vgs_encode, vgs_encoder_close,
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = wise4_record_kept
 };
