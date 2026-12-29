@@ -645,6 +645,10 @@ extern const vg_plugin vg_plugin_big4;
 extern const vg_plugin vg_plugin_winhelp3;
 extern const vg_plugin vg_plugin_winhelp4;
 /* (end arc-winhelp) */
+/* arc-fpdat */
+extern const vg_plugin vg_plugin_fpdat2;
+extern const vg_plugin vg_plugin_fpdath2;
+/* (end arc-fpdat) */
 /* (end archives-1221) */
 const vg_plugin *const vg_plugins[] = {
     &vg_plugin_acbao,
@@ -790,7 +794,9 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_forge3,
     &vg_plugin_forgedb,
     &vg_plugin_fpdat,
+    &vg_plugin_fpdat2,
     &vg_plugin_fpdath,
+    &vg_plugin_fpdath2,
     &vg_plugin_fpdatraw,
     &vg_plugin_fpdatrawh,
     &vg_plugin_fr3,

@@ -17587,6 +17587,66 @@ TEST(arc_screen1_formats_through_the_host) {
     }
 }
 
+// arc-fpdat (12-29): FPDAT 2 through the host. A .dat as Frostpunk's scenes.dat: an open member of zlib level 6 ended
+// by a sync flush, then two resources of no bytes as zlib before 1.2.6 made them (the 16 bytes ... 02 00 00 00 FF FF of
+// the real file), an unnamed one between, named by .idx and .str: decoded with the sides, a record that keeps nothing
+// (record_kept 0), and made again bit for bit through CodedSource; FPDAT 1's record of the same .dat keeps its models.
+TEST(arc_fpdat_fpdat2_through_the_host) {
+    auto U32 = [](std::vector<uint8_t> &B, uint32_t V) { for (int K = 0; K < 4; ++K) B.push_back(uint8_t(V >> (8 * K))); };
+    auto U64 = [&](std::vector<uint8_t> &B, uint64_t V) { U32(B, uint32_t(V)); U32(B, uint32_t(V >> 32)); };
+    const std::vector<uint8_t> Empty = { 0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 0, 0x02, 0x00, 0x00, 0x00, 0xff, 0xff };
+    std::string Data;
+    while (Data.size() < 20000) Data += "<scene object=\"generator\" heat=\"4\"/>\n";
+    std::vector<uint8_t> Dat;
+    struct Rec { uint32_t Hash; std::string Name; uint64_t At, Comp, Size; };
+    std::vector<Rec> R;
+    R.push_back({ 0x100, "empty/a.opt", Dat.size(), 16, 0 }); Dat.insert(Dat.end(), Empty.begin(), Empty.end());
+    {
+        const uint64_t At = Dat.size();
+        Dat.insert(Dat.end(), Empty.begin(), Empty.begin() + 10);
+        z_stream Z{}; deflateInit2(&Z, 6, Z_DEFLATED, -15, 8, Z_DEFAULT_STRATEGY);
+        std::vector<uint8_t> O(Data.size() + 1024);
+        Z.next_in = reinterpret_cast<Bytef *>(Data.data()); Z.avail_in = uInt(Data.size()); Z.next_out = O.data(); Z.avail_out = uInt(O.size());
+        deflate(&Z, Z_SYNC_FLUSH);
+        Dat.insert(Dat.end(), O.begin(), O.begin() + long(Z.total_out)); deflateEnd(&Z);
+        R.push_back({ 0x200, "scenes/a.binaryscene", At, Dat.size() - At, Data.size() });
+    }
+    Dat.insert(Dat.end(), Empty.begin(), Empty.end());                                     // unnamed
+    R.push_back({ 0x300, "empty/b.opt", Dat.size(), 16, 0 }); Dat.insert(Dat.end(), Empty.begin(), Empty.end());
+    std::vector<uint8_t> Ix = { 0, 2, 1 }; U32(Ix, uint32_t(R.size())); U32(Ix, 0);
+    std::vector<uint8_t> St = Ix;
+    for (const Rec &X : R) {
+        U32(Ix, X.Hash); U64(Ix, X.Comp); U64(Ix, X.Size); U64(Ix, X.At); Ix.push_back(1);
+        U32(St, X.Hash); U32(St, uint32_t(X.Name.size())); St.insert(St.end(), X.Name.begin(), X.Name.end());
+    }
+    std::string Err;
+    struct W { std::vector<uint8_t> *B; static int Put(void *C, const void *P2, size_t N) { auto *w = static_cast<W *>(C); w->B->insert(w->B->end(), (const uint8_t *)P2, (const uint8_t *)P2 + N); return VG_OK; } };
+    auto ReadVec = [](void *C, uint64_t At, void *Buf, size_t N) { std::memcpy(Buf, static_cast<std::vector<uint8_t> *>(C)->data() + At, N); return VG_OK; };
+    std::vector<std::shared_ptr<ByteSource>> S = { std::make_shared<MemByteSource>(Ix), std::make_shared<MemByteSource>(St) };
+    vg_reader Rd{ &Dat, Dat.size(), ReadVec }, Sr[2] = { { &Ix, Ix.size(), ReadVec }, { &St, St.size(), ReadVec } };
+    for (uint32_t V : { 1u, 2u }) {
+        const vg_plugin *P = plugins::Find("FPDAT", V);
+        CHECK(P != nullptr && P->nsides == 2 && P->record_kept != nullptr);
+        if (!P) continue;
+        std::vector<uint8_t> Content, Record;
+        W Cw{ &Content }, Rw{ &Record }; vg_writer CW{ &Cw, W::Put }, RW{ &Rw, W::Put };
+        char E[256] = "";
+        CHECK(P->decode_sides(&Rd, Sr, &CW, &RW, E, sizeof E) == VG_OK);
+        CHECK(std::string(Content.begin(), Content.end()) == Data);
+        vg_reader RR{ &Record, Record.size(), ReadVec };
+        const uint64_t Kept = P->record_kept(&RR);
+        CHECK(V == 1 ? (Kept > 0 && Kept != UINT64_MAX) : Kept == 0);
+        MemByteSource Src(Dat);
+        std::vector<plugins::Member> Ms;
+        const plugins::Member *M = nullptr;
+        CHECK(plugins::List(*P, Src, Ms, Err, S) && (M = NxFind(Ms, "scenes/a.binaryscene")) && M->extents.size() == 1 && M->extents[0].at == 0
+              && NxFind(Ms, "empty/b.opt") && NxFind(Ms, "empty/b.opt")->size == 0);
+        auto Out = plugins::CodedSource(*P, std::make_shared<MemByteSource>(Content), std::make_shared<MemByteSource>(Record), Err, S);
+        std::vector<uint8_t> Got(Dat.size());
+        CHECK(Out && Out->size() == Dat.size() && Out->preadAll(Got.data(), Got.size(), 0) && Got == Dat);
+    }
+}
+
 // arc-screen1, continued: one case per listed or coded plugin of the branch through the host's plugins::List (and CSROF
 // and MW2PACK 3 through CodedSource: decode, then the container made again).
 TEST(arc_screen1_more_formats_through_the_host) {
