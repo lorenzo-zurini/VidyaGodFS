@@ -169,7 +169,8 @@ size_t hcwlz_encode(const unsigned char *dec, const unsigned char *lit, size_t d
 
 /* can the compiler read the byte at q while inserting r? (rule 5': up to r + 1 always; past it only where the
  * position WIN before was a plain one) */
-static int readable5(const hz *h, long r, long q) { return q <= r + 1 || (q - WIN >= 0 && !held(h, q - WIN)); }
+static int ahead5(const hz *h, long q) { return q - WIN >= 0 && !held(h, q - WIN); }
+static int readable5(const hz *h, long r, long q) { return q <= r + 1 || ahead5(h, q); }
 
 /* inserts position r; the chosen match in *mpos, *mlen (rules 1 to 4, 5', 6', 8) */
 static void insert5(hz *h, long r, long *mpos, long *mlen)
@@ -206,7 +207,7 @@ static void insert5(hz *h, long r, long *mpos, long *mlen)
          * cannot read; the match it gives is then cut at a held-out byte of either string */
         long cmpd = i;
         for (long j = r - p + 1; j < cmpd; j++)
-            if (!(p + j - WIN >= 0 && !held(h, p + j - WIN))) { cmpd = j; break; }
+            if (!ahead5(h, p + j)) { cmpd = j; break; }
         long take = cmpd;
         for (long j = 0; j < take; j++)
             if (held(h, r + j) || held(h, p + j)) { take = j; break; }
