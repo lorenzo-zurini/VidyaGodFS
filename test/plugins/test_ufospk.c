@@ -177,6 +177,29 @@ static void case_version2(void)
         CHECK(ps_decode(P, x, sizeof x, &c2, &r2, err) == VG_OK);
         free(c2.p); free(r2.p);
     }
+    /* a split of the very same size as the maximal runs (two background pairs coded as pixels, one skip cut in four):
+       refused by its bytes, not its size */
+    {
+        unsigned char *q = calloc(1, 64000);
+        const unsigned char six[12] = { 3, 3, 0, 0, 4, 4, 3, 3, 0, 0, 4, 4 };
+        memcpy(q, six, 12);
+        ptest_buf b = { 0 }, m = { 0 };
+        code(&b, 0xFFFE, 6); b_put(&b, six, 12);
+        const unsigned rest = 32000 - 6;
+        code(&b, 0xFFFF, 1); code(&b, 0xFFFF, 1); code(&b, 0xFFFF, 1); code(&b, 0xFFFF, rest - 3);
+        q[63999] = 0;
+        b_u16(&b, 0xFFFD);
+        /* the maximal runs of q: px 1, skip 1, px 2, skip 1, px 1, skip rest */
+        code(&m, 0xFFFE, 1); b_put(&m, six, 2); code(&m, 0xFFFF, 1); code(&m, 0xFFFE, 2); b_put(&m, six + 4, 4);
+        code(&m, 0xFFFF, 1); code(&m, 0xFFFE, 1); b_put(&m, six + 10, 2); code(&m, 0xFFFF, rest);
+        b_u16(&m, 0xFFFD);
+        CHECK(b.n == m.n);
+        ptest_buf c3, r3;
+        CHECK(ps_decode(P2, b.p, b.n, &c3, &r3, err) == VG_ERR);
+        free(c3.p); free(r3.p);
+        CHECK(ps_round_trip(P2, "maximal runs of the same picture", m.p, m.n, &c3, &r3, 10));
+        free(c3.p); free(r3.p); free(b.p); free(m.p); free(q);
+    }
     free(c.p); free(r.p); free(pic);
     /* the big picture: maximal runs round-trip, pieces of 37 refused */
     unsigned char *big = picture();
