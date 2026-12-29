@@ -14,6 +14,11 @@
  * decoded. Resources of one range share it (QFS when the directory names any of them); resources must not overlap. Everything outside them (the header, the
  * index, holes, padding) is RAW.
  * RECORD LAYOUT DBPF/1 = segs.h's record with magic "VGDBPF1\0".
+ * VERSION 2 (arc-refpack, 12-28; layout DBPF/2: segs.h's record with magic "VGDBPF2\0"): NO FALLBACK. Every QFS stream
+ * is made again exactly by one of refpackx.h's RefPack encoders, segs.h's REFPACKX (the variant byte and the head), or
+ * the file is refused. SimCity 4's own: its shipped .dat files and most of a saved city's resources are RPX_TOEND, a
+ * saved city's large ones (its terrain and network maps) RPX_TOEND_SKIP, which the game writes when it saves. Version 1 had no exact path for a stream to carry
+ * (its opcodes and model bodies are what version 2 drops); stored resources, holes and the index stay as they were.
  * Recognised: "DBPF", version 1.0, index version 7.0 with 20-byte entries, an index inside the file and resources
  * inside the file.
  */
@@ -27,6 +32,7 @@
 #include <string.h>
 
 static const unsigned char MAGIC[8] = { 'V', 'G', 'D', 'B', 'P', 'F', '1', 0 };
+static const unsigned char MAGIC2[8] = { 'V', 'G', 'D', 'B', 'P', 'F', '2', 0 };
 #define WHO "dbpf"
 #define DBPF_INDEX_MAX (256u << 20)
 #define T_DIR 0xE86B1EEFu
@@ -181,13 +187,13 @@ done:
     return rc;
 }
 
-static int db_decode(const vg_reader *c, vg_writer *content, vg_writer *record, char *err, size_t errlen)
+static int db_decode_v(const vg_reader *c, int ver, vg_writer *content, vg_writer *record, char *err, size_t errlen)
 {
     arc a;
     if (aread(c, &a, err, errlen) != VG_OK) return VG_ERR;
     int rc = VG_ERR;
     vgsc_build *b = vgsc_begin(c, content, record, WHO);
-    if (!b || vgsc_model(b) != VG_OK) { seterr(err, errlen, WHO ": out of memory"); goto done; }
+    if (!b || (ver >= 2 ? vgsc_exact(b) : vgsc_model(b)) != VG_OK) { seterr(err, errlen, WHO ": out of memory"); goto done; }
     uint64_t pos = 0;
     for (size_t k = 0; k < a.np; ++k) {
         const pc *q = &a.p[k];
@@ -199,11 +205,21 @@ static int db_decode(const vg_reader *c, vg_writer *content, vg_writer *record, 
     }
     if (vgsc_raw(b, pos, c->size - pos, err, errlen) != VG_OK) goto done;
     if (vgsc_content_at(b) != a.content) { seterr(err, errlen, WHO ": the content is not the size its resources state"); goto done; }
-    rc = vgsc_end(b, MAGIC, NULL, err, errlen);
+    rc = vgsc_end(b, ver >= 2 ? MAGIC2 : MAGIC, NULL, err, errlen);
 done:
     vgsc_free(b);
     afree(&a);
     return rc;
+}
+static int db_decode(const vg_reader *c, vg_writer *content, vg_writer *record, char *err, size_t errlen) { return db_decode_v(c, 1, content, record, err, errlen); }
+static int db2_decode(const vg_reader *c, vg_writer *content, vg_writer *record, char *err, size_t errlen) { return db_decode_v(c, 2, content, record, err, errlen); }
+static uint64_t db2_encoded_size(const vg_reader *content, const vg_reader *record, char *err, size_t errlen)
+{
+    return vgsc_size(content, record, MAGIC2, WHO, err, errlen);
+}
+static void *db2_encoder_open(const vg_reader *content, const vg_reader *record, char *err, size_t errlen)
+{
+    return vgsc_open(content, record, MAGIC2, WHO, err, errlen);
 }
 
 static uint64_t db_encoded_size(const vg_reader *content, const vg_reader *record, char *err, size_t errlen)
@@ -217,6 +233,7 @@ static void *db_encoder_open(const vg_reader *content, const vg_reader *record, 
 
 /* record_kept (vgplugin.h): defined at the end of this file */
 static uint64_t dbpf_record_kept(const vg_reader *record);
+static uint64_t dbpf2_record_kept(const vg_reader *record);
 
 const vg_plugin vg_plugin_dbpf = {
     VG_PLUGIN_ABI, "DBPF", 1,
@@ -226,5 +243,14 @@ const vg_plugin vg_plugin_dbpf = {
     .record_kept = dbpf_record_kept
 };
 
+const vg_plugin vg_plugin_dbpf2 = {
+    VG_PLUGIN_ABI, "DBPF", 2,
+    "Maxis DBPF 1.0 (SimCity 4 .sc4, .dat): resources stored or QFS (RefPack), every stream made again exactly by Maxis's RefPack encoder (else refused); record DBPF/2",
+    db_recognise, db_list, db2_decode, db2_encoded_size, db2_encoder_open, vgsc_read, vgsc_close,
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = dbpf2_record_kept
+};
+
 /* ---- record_kept (vgplugin.h): segs.h's count (vgsc_record_kept) ---- */
 static uint64_t dbpf_record_kept(const vg_reader *record) { return vgsc_record_kept(record, MAGIC); }
+static uint64_t dbpf2_record_kept(const vg_reader *record) { return vgsc_record_kept(record, MAGIC2); }

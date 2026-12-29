@@ -31,10 +31,14 @@
 #include "treelayer.h"
 #include "descbuilders.h"
 #include "pluginsource.h"
+#include "dgofl.h"
+#include "dizip.h"
+#include "zold.h"
 #include "d7zx.h"
 #include "vgdeltaplugin.h"
 #include "vgseg.h"
 #include "segrec.h"   // (arc-reckept: record_kept of every record family)
+#include "rar29x.h"   // (arc-rarexact: the RAR 9 case packs its file with it)
 #include "xseg.h"
 #include "pview.h"
 #include "segs.h"
@@ -112,6 +116,8 @@
 #include "dcl.h"
 #include "plugins/qtm.h"
 #include "plugins/lzhuf.h"
+#include "plugins/refpackx.h"   // (arc-refpack: the REFPACK 3 case makes its stream with EA's encoder)
+#include "plugins/dizip.h"   // (arc-refpack-b: the ICODF 3 case makes an Info-ZIP stream)
 
 namespace fs = std::filesystem;
 
@@ -3114,10 +3120,11 @@ TEST(record_kept_segrec_counts_keep_and_the_plugins_kinds) {
 }
 
 TEST(record_kept_deflate_units_by_their_kind) {
-    for (uint8_t K = 0; K < 7; ++K) {
+    for (uint8_t K = 0; K < 10; ++K) {   // (arc-deflatezoo: kinds 6 Go, 7 Info-ZIP and 8 Microsoft's MSZIP are exact too; 9 is no kind)
         std::vector<uint8_t> U = { 0, 0, K, 9, 9, 9, 9 };
         vg_reader R = rkReader(U);
-        const uint64_t Want = (K == VGU_FAMILY || K == VGU_7ZX) ? 0 : (K == VGU_TOKENS || K == VGU_MODEL || K == VGU_7Z) ? 5 : UINT64_MAX;
+        const uint64_t Want = (K == VGU_FAMILY || K == VGU_7ZX || K == VGU_GOFL || K == VGU_IZIP || K == VGU_MSZIP) ? 0
+                            : (K == VGU_TOKENS || K == VGU_MODEL || K == VGU_7Z) ? 5 : UINT64_MAX;
         CHECK(vgu_record_kept(&R, 2, 5) == Want);
         CHECK(vgu_record_kept(&R, 2, 0) == UINT64_MAX);                        // no unit
         CHECK(vgu_record_kept(&R, 2, 6) == UINT64_MAX);                        // past the record
@@ -12848,6 +12855,161 @@ TEST(arc_7zdeflate_gzip2_and_zip6_through_the_host) {
 
 
 // ==========================================================================
+// arc-deflatezoo: GZIP 3 (GNU gzip's deflate: Info-ZIP's level 6), ZIP 8 (Paradox's Info-ZIP setting and Go's
+// compress/flate) and CAB 10 (Microsoft's MSZIP compressor) through the host: each made again bit for bit from a
+// record of parameters and sizes; the versions before refuse them.
+// ==========================================================================
+static std::vector<uint8_t> DzEncode(const std::string &T, int Which)
+{
+    struct Pl { const std::string *T; size_t At; static int Fn(void *C, uint8_t *B, size_t N) { Pl *P = (Pl *)C; if (N > P->T->size() - P->At) return -1; std::memcpy(B, P->T->data() + P->At, N); P->At += N; return 0; } };
+    Pl P{ &T, 0 };
+    std::vector<uint8_t> O;
+    const uint8_t *Q; size_t K;
+    if (Which == 2) {
+        dgofl *E = dgofl_new(6, T.size(), Pl::Fn, &P);
+        while (E && dgofl_more(E, &Q, &K) == 1) O.insert(O.end(), Q, Q + K);
+        dgofl_free(E);
+        return O;
+    }
+    dizip_params Ps = Which == 0 ? dizip_params{ 6, 15, 15, 0, 0, 0, 0 } : dizip_params{ 5, 14, 14, 1, 0, 0, 0 };
+    dizip *E = dizip_new(&Ps, T.size(), nullptr, Pl::Fn, &P);
+    while (E && dizip_more(E, &Q, &K) == 1) O.insert(O.end(), Q, Q + K);
+    dizip_free(E);
+    return O;
+}
+
+TEST(arc_deflatezoo_gzip3_zip8_zip9_cab10_through_the_host) {
+    std::mt19937 R(11);
+    std::string T;
+    static const char *const W[] = { "europa ", "dlc ", "gzip ", "fear ", "server ", "cabinet ", "directx ", "go\n" };
+    while (T.size() < 200000) T += W[R() % 8];
+    const uint32_t Crc = uint32_t(crc32(0, (const Bytef *)T.data(), uInt(T.size())));
+    // GZIP 3: gzip -6's stream
+    std::vector<uint8_t> G = { 0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 3 };
+    const std::vector<uint8_t> S6 = DzEncode(T, 0);
+    G.insert(G.end(), S6.begin(), S6.end());
+    for (int I = 0; I < 4; ++I) G.push_back(uint8_t(Crc >> (8 * I)));
+    for (int I = 0; I < 4; ++I) G.push_back(uint8_t(T.size() >> (8 * I)));
+    NxCoded X = NxRound("GZIP", 3, G);
+    CHECK(X.Ok && X.C.size() == T.size() && std::memcmp(X.C.data(), T.data(), T.size()) == 0);
+    CHECK(X.R.size() < 140);
+    // ZIP 8: Paradox's Info-ZIP member and a Go member
+    const std::string A = T.substr(0, 120000), B = T.substr(120000, 70000);
+    auto L16 = [](std::vector<uint8_t> &V, unsigned Y) { V.push_back(uint8_t(Y)); V.push_back(uint8_t(Y >> 8)); };
+    auto L32 = [](std::vector<uint8_t> &V, uint32_t Y) { for (int I = 0; I < 4; ++I) V.push_back(uint8_t(Y >> (8 * I))); };
+    struct Ent { std::string Name; uint32_t Crc; std::vector<uint8_t> Data; size_t USize; };
+    const std::vector<Ent> Es = { { "dlc/a.txt", uint32_t(crc32(0, (const Bytef *)A.data(), uInt(A.size()))), DzEncode(A, 1), A.size() },
+                                  { "dlc/b.txt", uint32_t(crc32(0, (const Bytef *)B.data(), uInt(B.size()))), DzEncode(B, 2), B.size() } };
+    std::vector<uint8_t> Z, Cd;
+    for (const Ent &E : Es) {
+        const uint32_t At = uint32_t(Z.size());
+        L32(Z, 0x04034b50); L16(Z, 20); L16(Z, 0); L16(Z, 8); L16(Z, 0); L16(Z, 0); L32(Z, E.Crc);
+        L32(Z, uint32_t(E.Data.size())); L32(Z, uint32_t(E.USize)); L16(Z, unsigned(E.Name.size())); L16(Z, 0);
+        Z.insert(Z.end(), E.Name.begin(), E.Name.end()); Z.insert(Z.end(), E.Data.begin(), E.Data.end());
+        L32(Cd, 0x02014b50); L16(Cd, 20); L16(Cd, 20); L16(Cd, 0); L16(Cd, 8); L16(Cd, 0); L16(Cd, 0);
+        L32(Cd, E.Crc); L32(Cd, uint32_t(E.Data.size())); L32(Cd, uint32_t(E.USize)); L16(Cd, unsigned(E.Name.size()));
+        L16(Cd, 0); L16(Cd, 0); L16(Cd, 0); L16(Cd, 0); L32(Cd, 0); L32(Cd, At);
+        Cd.insert(Cd.end(), E.Name.begin(), E.Name.end());
+    }
+    const uint32_t CdAt = uint32_t(Z.size());
+    Z.insert(Z.end(), Cd.begin(), Cd.end());
+    L32(Z, 0x06054b50); L16(Z, 0); L16(Z, 0); L16(Z, 2); L16(Z, 2); L32(Z, uint32_t(Cd.size())); L32(Z, CdAt); L16(Z, 0);
+    NxCoded Y = NxRound("ZIP", 8, Z);
+    CHECK(Y.Ok);
+    const plugins::Member *Ma = NxFind(Y.Ms, "dlc/a.txt"), *Mb = NxFind(Y.Ms, "dlc/b.txt");
+    CHECK(Ma && Ma->where == VG_IN_CONTENT && Ma->size == A.size() && std::memcmp(Y.C.data() + Ma->extents[0].at, A.data(), A.size()) == 0);
+    CHECK(Mb && Mb->where == VG_IN_CONTENT && Mb->size == B.size());
+    CHECK(Y.R.size() < 300);
+    const vg_plugin *Z7 = plugins::Find("ZIP", 7);
+    {
+        vg_reader Rd = PcReader(Z);
+        PcW Cw, Rw; vg_writer CW{ &Cw, PcW::Put }, RW{ &Rw, PcW::Put };
+        char E[256] = "";
+        CHECK(Z7 && Z7->decode(&Rd, &CW, &RW, E, sizeof E) == VG_ERR);
+    }
+    // ZIP 9: the same archive (every path of ZIP 8), then a member Microsoft's deflate made (Excel: zlib level 1 at
+    // memLevel 9, a sync flush, the first string matched), which ZIP 8 refuses
+    NxCoded Y9 = NxRound("ZIP", 9, Z);
+    CHECK(Y9.Ok && Y9.C == Y.C);
+    {
+        std::string Ps(220, '\0');
+        Ps.replace(64, 40, T.substr(500, 40));
+        std::vector<uint8_t> Ms(1000);
+        vgzold *H = vgzold_new_ex(1, 15, 9, 0, 1, 1, 1);
+        const unsigned char *Ip = (const unsigned char *)Ps.data();
+        unsigned In = unsigned(Ps.size()), On = unsigned(Ms.size());
+        unsigned char *Op = Ms.data();
+        vgzold_deflate(H, &Ip, &In, &Op, &On, Z_SYNC_FLUSH);
+        vgzold_deflate(H, &Ip, &In, &Op, &On, Z_FINISH);
+        vgzold_free(H);
+        Ms.resize(Ms.size() - On);
+        const std::string Nx = "xl/printerSettings/printerSettings1.bin";
+        const uint32_t Cx = uint32_t(crc32(0, (const Bytef *)Ps.data(), uInt(Ps.size())));
+        std::vector<uint8_t> X2, Cd2;
+        L32(X2, 0x04034b50); L16(X2, 20); L16(X2, 6); L16(X2, 8); L16(X2, 0); L16(X2, 0x21); L32(X2, Cx);
+        L32(X2, uint32_t(Ms.size())); L32(X2, uint32_t(Ps.size())); L16(X2, unsigned(Nx.size())); L16(X2, 0);
+        X2.insert(X2.end(), Nx.begin(), Nx.end()); X2.insert(X2.end(), Ms.begin(), Ms.end());
+        L32(Cd2, 0x02014b50); L16(Cd2, 45); L16(Cd2, 20); L16(Cd2, 6); L16(Cd2, 8); L16(Cd2, 0); L16(Cd2, 0x21);
+        L32(Cd2, Cx); L32(Cd2, uint32_t(Ms.size())); L32(Cd2, uint32_t(Ps.size())); L16(Cd2, unsigned(Nx.size()));
+        L16(Cd2, 0); L16(Cd2, 0); L16(Cd2, 0); L16(Cd2, 0); L32(Cd2, 0); L32(Cd2, 0);
+        Cd2.insert(Cd2.end(), Nx.begin(), Nx.end());
+        const uint32_t Cd2At = uint32_t(X2.size());
+        X2.insert(X2.end(), Cd2.begin(), Cd2.end());
+        L32(X2, 0x06054b50); L16(X2, 0); L16(X2, 0); L16(X2, 1); L16(X2, 1); L32(X2, uint32_t(Cd2.size())); L32(X2, Cd2At); L16(X2, 0);
+        NxCoded W9 = NxRound("ZIP", 9, X2);
+        CHECK(W9.Ok && W9.R.size() < 200);
+        const plugins::Member *Mw = NxFind(W9.Ms, Nx.c_str());
+        CHECK(Mw && Mw->size == Ps.size() && std::memcmp(W9.C.data() + Mw->extents[0].at, Ps.data(), Ps.size()) == 0);
+        const vg_plugin *Z8 = plugins::Find("ZIP", 8);
+        vg_reader Rd = PcReader(X2);
+        PcW Cw, Rw; vg_writer CW{ &Cw, PcW::Put }, RW{ &Rw, PcW::Put };
+        char E[256] = "";
+        CHECK(Z8 && Z8->decode(&Rd, &CW, &RW, E, sizeof E) == VG_ERR);
+    }
+    // CAB 10: one folder of three MSZIP blocks Microsoft's compressor made, each from the block before it
+    std::vector<uint8_t> Pay;
+    std::vector<std::pair<size_t, size_t>> Blk;   // (payload bytes, uncompressed bytes)
+    const size_t Un = 90000;
+    for (size_t S = 0; S < Un; S += 32768) {
+        const size_t E = std::min(Un, S + 32768), H = S ? 32768 : 0;
+        std::string Part = T.substr(S - H, H + (E - S));
+        struct Pl2 { const std::string *T; size_t At; static int Fn(void *C, uint8_t *B, size_t N) { Pl2 *P = (Pl2 *)C; if (N > P->T->size() - P->At) return -1; std::memcpy(B, P->T->data() + P->At, N); P->At += N; return 0; } };
+        Pl2 P{ &Part, 0 };
+        dizip_params Ms{ 9, 15, 15, 0, 0, 1, 0 };
+        dizip *D = dizip_new_hist(&Ms, H, E - S, nullptr, Pl2::Fn, &P);
+        std::vector<uint8_t> O = { 'C', 'K' };
+        const uint8_t *Q; size_t K;
+        while (D && dizip_more(D, &Q, &K) == 1) O.insert(O.end(), Q, Q + K);
+        dizip_free(D);
+        Blk.push_back({ O.size(), E - S });
+        Pay.insert(Pay.end(), O.begin(), O.end());
+    }
+    std::vector<uint8_t> C;
+    const std::string Nm = "dx.dll";
+    const uint32_t CoffFiles = 36 + 8, CoffData = CoffFiles + 16 + uint32_t(Nm.size()) + 1;
+    const uint32_t Total = CoffData + uint32_t(Blk.size() * 8 + Pay.size());
+    C.insert(C.end(), { 'M', 'S', 'C', 'F' }); L32(C, 0); L32(C, Total); L32(C, 0); L32(C, CoffFiles); L32(C, 0);
+    C.push_back(3); C.push_back(1); L16(C, 1); L16(C, 1); L16(C, 0); L16(C, 0); L16(C, 0);
+    L32(C, CoffData); L16(C, unsigned(Blk.size())); L16(C, 1);
+    L32(C, uint32_t(Un)); L32(C, 0); L16(C, 0); L16(C, 0x21); L16(C, 0x0020); L16(C, 0x20);
+    C.insert(C.end(), Nm.begin(), Nm.end()); C.push_back(0);
+    size_t Po = 0;
+    for (auto &Bk : Blk) { L32(C, 0); L16(C, unsigned(Bk.first)); L16(C, unsigned(Bk.second)); C.insert(C.end(), Pay.begin() + Po, Pay.begin() + Po + Bk.first); Po += Bk.first; }
+    NxCoded Cb = NxRound("CAB", 10, C);
+    CHECK(Cb.Ok);
+    const plugins::Member *Md = NxFind(Cb.Ms, "dx.dll");
+    CHECK(Md && Md->where == VG_IN_CONTENT && Md->size == Un && Md->extents[0].at + Un <= Cb.C.size() && std::memcmp(Cb.C.data() + Md->extents[0].at, T.data(), Un) == 0);
+    CHECK(Cb.R.size() < 200);
+    const vg_plugin *C9 = plugins::Find("CAB", 9);
+    {
+        vg_reader Rd = PcReader(C);
+        PcW Cw, Rw; vg_writer CW{ &Cw, PcW::Put }, RW{ &Rw, PcW::Put };
+        char E[256] = "";
+        CHECK(C9 && C9->decode(&Rd, &CW, &RW, E, sizeof E) == VG_ERR);
+    }
+}
+
+// ==========================================================================
 // Ultima Underworld's strings and X-COM's sprite packs through the host (src/plugins/uwstr.c, xcompck.c; their own
 // tests: test/plugins/test_uwstr.c, test_xcompck.c): a STRINGS.PAK of a three-node tree and one block of two strings
 // decodes to "aa|" and "|" and is made again bit for bit; a .PCK of two sprites lists them with its .TAB.
@@ -19686,6 +19848,162 @@ TEST(arc_lzoexact_through_the_host) {
 
 
 // ==========================================================================
+// arc-lzo8: RFA 3, FORGE 3, OZLB 3 and RETROPAK 2 through the host (src/plugins/rfa.c, forge.c, ozlb.c, retropak.c;
+// their own tests: test/plugins/test_rfa3.c, test_forge3.c, test_ozlb3.c, test_retropak2.c). Each container is made of
+// streams the exact encoders make (lzo999 level 8 without optimize; LZO 1.08's lzo1x_1 with a carried dictionary),
+// decoded and made again through the host with no stream bytes in the record and record_kept 0; a stream another
+// compressor made (lzo1x_1 without the carry, or alone) is refused.
+// ==========================================================================
+TEST(arc_lzo8_through_the_host) {
+    auto L32 = [](std::vector<uint8_t> &B, uint32_t V) { for (int I = 0; I < 4; ++I) B.push_back(uint8_t(V >> (8 * I))); };
+    auto B32 = [](std::vector<uint8_t> &B, uint32_t V) { for (int I = 3; I >= 0; --I) B.push_back(uint8_t(V >> (8 * I))); };
+    auto P32 = [](std::vector<uint8_t> &B, size_t At, uint32_t V) { for (int I = 0; I < 4; ++I) B[At + I] = uint8_t(V >> (8 * I)); };
+    std::string Text;
+    for (int I = 0; Text.size() < 70000; ++I) Text += "objectTemplate.create Bundle crate_" + std::to_string(I % 37) + "\r\nobjectTemplate.geometry crate\r\n";
+    const std::vector<uint8_t> T(Text.begin(), Text.end());
+    auto L8N = [&](const uint8_t *D, size_t N) {
+        lzo999 *W = lzo999_new();
+        lzo999_variant(W, LZO999_1X, LZO999_V8N);
+        std::vector<uint8_t> S(N + N / 8 + 64);
+        S.resize(lzo999_build(W, D, N, nullptr, 0, S.data(), S.size()));
+        lzo999_free(W);
+        return S;
+    };
+    auto Kept = [](const char *Name, uint32_t V, const std::vector<uint8_t> &R) {
+        const vg_plugin *P = plugins::Find(Name, V);
+        if (!P || !P->record_kept) return UINT64_MAX;
+        vg_reader Rr = PcReader(R);
+        return P->record_kept(&Rr);
+    };
+    // ---- RFA 3: one file of two segments, level 8 without optimize
+    {
+        std::vector<uint8_t> A, Tab, Segs;
+        L32(A, 0); L32(A, 1);
+        L32(Tab, 2);
+        for (size_t At = 0; At < 50000; At += 32768) {
+            size_t K = std::min<size_t>(32768, 50000 - At), Before = Segs.size();
+            std::vector<uint8_t> S = L8N(T.data() + At, K);
+            Segs.insert(Segs.end(), S.begin(), S.end());
+            L32(Tab, uint32_t(S.size())); L32(Tab, uint32_t(K)); L32(Tab, uint32_t(Before));
+        }
+        const uint32_t Off = uint32_t(A.size()), Cs = uint32_t(Tab.size() + Segs.size());
+        A.insert(A.end(), Tab.begin(), Tab.end()); A.insert(A.end(), Segs.begin(), Segs.end());
+        P32(A, 0, uint32_t(A.size()));
+        const std::string Nm = "bf1942/levels/wake/init.con";
+        L32(A, 1); L32(A, uint32_t(Nm.size())); A.insert(A.end(), Nm.begin(), Nm.end());
+        L32(A, Cs); L32(A, 50000); L32(A, Off); L32(A, 0); L32(A, 0); L32(A, 0);
+        L32(A, 0);
+        NxCoded X = NxRound("RFA", 3, A);
+        const plugins::Member *M = NxFind(X.Ms, "bf1942/levels/wake/init.con");
+        CHECK(X.Ok && M && M->size == 50000 && X.C.size() == 50000 && std::memcmp(X.C.data(), T.data(), 50000) == 0 && X.R.size() < 300);
+        CHECK_EQ(Kept("RFA", 3, X.R), uint64_t(0));
+    }
+    // ---- FORGE 3: one datafile of one section of two level 8 chunks
+    {
+        std::vector<uint8_t> Sec;
+        const uint8_t Mg[8] = { 0x33, 0xAA, 0xFB, 0x57, 0x99, 0xFA, 0x04, 0x10 };
+        Sec.insert(Sec.end(), Mg, Mg + 8);
+        auto W16 = [](std::vector<uint8_t> &B, unsigned V) { B.push_back(uint8_t(V)); B.push_back(uint8_t(V >> 8)); };
+        W16(Sec, 1); Sec.push_back(1); W16(Sec, 0x8000); W16(Sec, 0x8000); W16(Sec, 2);
+        std::vector<uint8_t> Body;
+        for (size_t At = 0; At < 40000; At += 32768) {
+            size_t K = std::min<size_t>(32768, 40000 - At);
+            std::vector<uint8_t> S = L8N(T.data() + At, K);
+            W16(Sec, unsigned(K)); W16(Sec, unsigned(S.size()));
+            L32(Body, uint32_t(adler32(0, S.data(), uInt(S.size())))); Body.insert(Body.end(), S.begin(), S.end());
+        }
+        Sec.insert(Sec.end(), Body.begin(), Body.end());
+        std::vector<uint8_t> A;
+        const char Sc[9] = { 's', 'c', 'i', 'm', 'i', 't', 'a', 'r', 0 };
+        A.insert(A.end(), Sc, Sc + 9); L32(A, 25); L32(A, 0x40); L32(A, 0);
+        A.resize(0x40, 0);
+        const uint32_t Ith = 0x40 + 40, Idx = Ith + 48;
+        L32(A, 1); L32(A, 1); L32(A, 0); L32(A, 0); L32(A, 0xFFFFFFFFu); L32(A, 0xFFFFFFFFu); L32(A, 1); L32(A, 2); L32(A, Ith); L32(A, 0);
+        L32(A, 1); L32(A, 1); L32(A, Idx); L32(A, 0); L32(A, 0); L32(A, 0); L32(A, 0); L32(A, 0); L32(A, 0); L32(A, 0); L32(A, 0); L32(A, 0);
+        const size_t IdxAt = A.size();
+        L32(A, 0); L32(A, 0); L32(A, 0); L32(A, 0);
+        A.resize(0x800, 0);
+        const size_t Off = A.size();
+        const char Fd[8] = { 'F', 'I', 'L', 'E', 'D', 'A', 'T', 'A' };
+        A.insert(A.end(), Fd, Fd + 8);
+        A.resize(Off + 440, 0);
+        A.insert(A.end(), Sec.begin(), Sec.end());
+        P32(A, Off + 391, 0x2051f9f1u); P32(A, Off + 395, uint32_t(Sec.size()));
+        P32(A, IdxAt, uint32_t(Off)); P32(A, IdxAt + 8, 0x2051f9f1u); P32(A, IdxAt + 12, uint32_t(Sec.size()));
+        A.resize(A.size() + 100, 0);
+        NxCoded X = NxRound("FORGE", 3, A);
+        const plugins::Member *M = NxFind(X.Ms, "2051f9f1");
+        CHECK(X.Ok && M && M->size == 40000 && X.C.size() == 40000 && std::memcmp(X.C.data(), T.data(), 40000) == 0);
+        CHECK_EQ(Kept("FORGE", 3, X.R), uint64_t(0));
+    }
+    // ---- OZLB 3: three chunks by lzo1x_1 with the carried dictionary; the same with a fresh dictionary each: refused.
+    // The data: letters and copies from up to 30,000 back (k8gen.h's kind 1), where the carry changes the streams.
+    std::vector<uint8_t> Oz(70000);
+    {
+        uint64_t Sd = 0xA5A5F00Dull + 131u + 70000u;
+        auto Rn = [&]() { Sd ^= Sd << 13; Sd ^= Sd >> 7; Sd ^= Sd << 17; return Sd; };
+        size_t I = 0;
+        while (I < Oz.size()) {
+            if (I > 64 && Rn() % 3) { size_t D = 1 + Rn() % (I < 30000 ? I : 30000), L = 3 + Rn() % 60; for (size_t J = 0; J < L && I < Oz.size(); ++J, ++I) Oz[I] = Oz[I - D]; }
+            else Oz[I++] = uint8_t(Rn() % 40 + 'A');
+        }
+    }
+    std::vector<uint8_t> OzCarried;
+    for (int Fresh = 0; Fresh < 2; ++Fresh) {
+        std::vector<uint8_t> A = { 'o', 'Z', 'l', 'B' };
+        L32(A, 70000);
+        std::vector<uint32_t> Dic(LZO1X1_SLOTS, 0);
+        std::vector<uint8_t> S(LZO1X1_BOUND(32768));
+        for (size_t At = 0; At < 70000; At += 32768) {
+            size_t K = std::min<size_t>(32768, 70000 - At);
+            size_t M = Fresh ? lzo1x1_compress(Oz.data() + At, K, S.data(), S.size()) : lzo1x1_compress_dict(Oz.data() + At, K, S.data(), S.size(), Dic.data());
+            L32(A, uint32_t(M)); A.insert(A.end(), S.begin(), S.begin() + long(M));
+            if (At + K < 70000) while (A.size() & 3) A.push_back(0);
+        }
+        A.resize((A.size() + 2047) & ~size_t(2047), 0);
+        if (!Fresh) {
+            NxCoded X = NxRound("OZLB", 3, A);
+            const plugins::Member *M = NxFind(X.Ms, "data");
+            CHECK(X.Ok && M && M->size == 70000 && X.C.size() == 70000 && std::memcmp(X.C.data(), Oz.data(), 70000) == 0 && X.R.size() < 200);
+            CHECK_EQ(Kept("OZLB", 3, X.R), uint64_t(0));
+            OzCarried = A;
+        } else {
+            CHECK(A != OzCarried);   // (the carry changes the streams of this data)
+            const vg_plugin *P = plugins::Find("OZLB", 3);
+            CHECK(P != nullptr);
+            if (P) {
+                PcW Cw, Rw; vg_writer CW{ &Cw, PcW::Put }, RW{ &Rw, PcW::Put };
+                vg_reader Rd = PcReader(A);
+                char E[512] = "";
+                CHECK(P->decode(&Rd, &CW, &RW, E, sizeof E) == VG_ERR && std::string(E).find("of 3 LZO1X chunks") != std::string::npos);
+            }
+        }
+    }
+    // ---- RETROPAK 2: one resource of three level 8 blocks
+    {
+        std::vector<uint8_t> R;
+        B32(R, 40000);
+        for (size_t At = 0; At < 40000; At += 0x4000) {
+            size_t K = std::min<size_t>(0x4000, 40000 - At);
+            std::vector<uint8_t> S = L8N(T.data() + At, K);
+            R.push_back(uint8_t(S.size() >> 8)); R.push_back(uint8_t(S.size()));
+            R.insert(R.end(), S.begin(), S.end());
+        }
+        while (R.size() % 32) R.push_back(0);
+        std::vector<uint8_t> A = { 0, 3, 0, 5 };
+        B32(A, 0); B32(A, 0); B32(A, 1);
+        const char Ty[4] = { 'T', 'X', 'T', 'R' };
+        B32(A, 1); A.insert(A.end(), Ty, Ty + 4); B32(A, 0x1234ABCDu); B32(A, uint32_t(R.size())); B32(A, 64);
+        A.resize(64, 0);
+        A.insert(A.end(), R.begin(), R.end());
+        NxCoded X = NxRound("RETROPAK", 2, A);
+        const plugins::Member *M = NxFind(X.Ms, "1234ABCD.TXTR");
+        CHECK(X.Ok && M && M->size == 40000 && X.C.size() == 40000 && std::memcmp(X.C.data(), T.data(), 40000) == 0 && X.R.size() < 300);
+        CHECK_EQ(Kept("RETROPAK", 2, X.R), uint64_t(0));
+    }
+}
+
+// ==========================================================================
 // arc-cutshort: RAR 8, CAB 9 and ZIP 7 through the host (src/plugins/rar.c, cab.c, zip.c; their own test:
 // test/plugins/test_cutshort.c). A RAR4 archive, a cabinet and a zip of stored files are made again bit for bit by the
 // new versions; each cut short is recognised and refused by plugins::List with the host's "<ENC>: " before the plugin's
@@ -20018,4 +20336,309 @@ TEST(arc_lzmazoo_xz4_and_lzip2_through_the_host) {
         NxCoded B = NxRound("LZIP", 1, M);
         CHECK(B.Ok && B.R.size() > M.size() - 100);   // version 1: the stream kept
     }
+}
+
+// arc-rarexact: a RAR4 archive of a file compressed as WinRAR 3.50-4.11's -m1 does (the stream made by rar29x, whose bytes
+// test_rar checks against RAR 3.93's known answers) goes through the host's container path with RAR 9: listed, made again
+// bit for bit by CodedSource, its record (layout RAR/9) keeping nothing; RAR 8 refuses it.
+TEST(arc_rarexact_rar9_m1_through_the_host) {
+    auto L16 = [](std::vector<uint8_t> &V, unsigned Y) { V.push_back(uint8_t(Y)); V.push_back(uint8_t(Y >> 8)); };
+    auto L32 = [](std::vector<uint8_t> &V, uint32_t Y) { for (int I = 0; I < 4; ++I) V.push_back(uint8_t(Y >> (8 * I))); };
+    std::vector<uint8_t> D(150000);
+    uint32_t X = 7;
+    for (size_t I = 0; I < D.size();) {   // random runs, copies from up to 40,000 bytes back, byte runs
+        X = X * 1103515245u + 12345u;
+        const size_t K = (X >> 16) % 3, N = std::min<size_t>(1 + (X >> 8) % 300, D.size() - I);
+        for (size_t J = 0; J < N; ++J) {
+            X = X * 1103515245u + 12345u;
+            D[I + J] = K == 0 || I < 300 ? uint8_t(X >> 16) : K == 1 ? D[I + J - 1 - (I > 40000 ? 39000 : I / 2)] : uint8_t(I);
+        }
+        I += N;
+    }
+    std::vector<uint8_t> Pk;
+    {
+        r29x *E = r29x_new(R29X_M1, 65536, D.size());
+        CHECK(E != nullptr);
+        if (!E) return;
+        auto Out = [](void *Ctx, const uint8_t *P, size_t N) -> int { auto *V = static_cast<std::vector<uint8_t> *>(Ctx); V->insert(V->end(), P, P + N); return 0; };
+        CHECK(r29x_put(E, D.data(), D.size(), Out, &Pk) == 0 && r29x_end(E, Out, &Pk) == 0);
+        r29x_free(E);
+    }
+    std::vector<uint8_t> Rar = { 'R', 'a', 'r', '!', 0x1A, 0x07, 0x00 };
+    auto Block = [&](unsigned Type, unsigned Flags, const std::vector<uint8_t> &H, const std::vector<uint8_t> &Data) {
+        std::vector<uint8_t> B = { 0, 0, uint8_t(Type) };
+        L16(B, Flags); L16(B, unsigned(7 + H.size()));
+        B.insert(B.end(), H.begin(), H.end());
+        const uint32_t C = uint32_t(crc32(0, B.data() + 2, uInt(B.size() - 2))) & 0xffff;
+        B[0] = uint8_t(C); B[1] = uint8_t(C >> 8);
+        Rar.insert(Rar.end(), B.begin(), B.end());
+        Rar.insert(Rar.end(), Data.begin(), Data.end());
+    };
+    Block(0x73, 0, std::vector<uint8_t>(6, 0), {});
+    {
+        std::vector<uint8_t> H;
+        L32(H, uint32_t(Pk.size())); L32(H, uint32_t(D.size())); H.push_back(2); L32(H, uint32_t(crc32(0, D.data(), uInt(D.size())))); L32(H, 0x5A3C2E11u);
+        const std::string Name = "iso\\image.iso";
+        H.push_back(29); H.push_back(0x31); L16(H, unsigned(Name.size())); L32(H, 0x20);
+        H.insert(H.end(), Name.begin(), Name.end());
+        Block(0x74, 0x8000, H, Pk);   // dictionary bits 0: 64 KiB
+    }
+    Block(0x7B, 0, {}, {});
+    NxCoded C = NxRound("RAR", 9, Rar);
+    const plugins::Member *M = NxFind(C.Ms, "iso/image.iso");
+    CHECK(C.Ok && M && M->size == D.size());
+    const vg_plugin *P = plugins::Find("RAR", 9);
+    CHECK(P != nullptr);
+    if (P) {
+        vg_reader Rr = PcReader(C.R);
+        CHECK(P->record_kept && P->record_kept(&Rr) == 0);
+        CHECK(C.R.size() >= 64 && std::memcmp(C.R.data() + C.R.size() - 64, "VGRAR009", 8) == 0);
+    }
+    const vg_plugin *P8 = plugins::Find("RAR", 8);
+    CHECK(P8 != nullptr);
+    if (P8) {
+        vg_reader Rd = PcReader(Rar);
+        PcW Cw, Rw; vg_writer CW{ &Cw, PcW::Put }, RW{ &Rw, PcW::Put };
+        char E[512] = "";
+        CHECK(P8->decode(&Rd, &CW, &RW, E, sizeof E) == VG_ERR);
+    }
+}
+
+// ==========================================================================
+// arc-lzmazoo: NSIS 2 through the host. A solid NSIS installer whose one LZMA stream is in the LZMA SDK 4.x's max mode
+// (lzma_sdk4max_encode: 7-Zip 3.09 to 4.20's a=2 with 64 fast bytes, NSIS 2.06's makensis): NSIS 2 makes it again (a
+// record of layout only, record_kept 0) and CodedSource gives it back bit for bit; NSIS 1 keeps the stream.
+// ==========================================================================
+TEST(arc_lzmazoo_nsis2_max_mode_through_the_host) {
+    std::vector<uint8_t> T = AcText(30000, 47);
+    for (size_t I = 0; I < T.size(); I += 41) T[I] = uint8_t(I * 2654435761u >> 11);
+    auto ReadVec = [](void *Cx, uint64_t At, void *Buf, size_t N) { std::memcpy(Buf, static_cast<std::vector<uint8_t> *>(Cx)->data() + At, N); return VG_OK; };
+    std::vector<uint8_t> S;   // strings: "", "$INSTDIR" (NSIS 2's code 253 + CODE_SHORT 21), "readme.txt"
+    S.push_back(0);
+    const uint32_t SoDir = uint32_t(S.size()); S.push_back(253); S.push_back(0x80 | 21); S.push_back(0x80); S.push_back(0);
+    const uint32_t SoName = uint32_t(S.size()); for (char C : std::string("readme.txt")) S.push_back(uint8_t(C)); S.push_back(0);
+    std::vector<uint8_t> E;
+    const uint32_t Ent[3][7] = { { 11, SoDir, 1, 0, 0, 0, 0 }, { 20, 0, SoName, 0, 0, 0, 0 }, { 1, 0, 0, 0, 0, 0, 0 } };
+    for (auto &En : Ent) for (uint32_t V : En) AiU32(E, V);
+    std::vector<uint8_t> H;
+    const uint32_t HdrN = 4 + 64 + 64, EntAt = HdrN, StrAt = EntAt + uint32_t(E.size()), LangAt = StrAt + uint32_t(S.size());
+    AiU32(H, 0);
+    const uint32_t Bl[8][2] = { { HdrN, 0 }, { HdrN, 0 }, { EntAt, 3 }, { StrAt, 0 }, { LangAt, 0 }, { LangAt, 0 }, { 0, 0 }, { LangAt + 8, 0 } };
+    for (auto &B : Bl) { AiU32(H, B[0]); AiU32(H, B[1]); }
+    H.resize(HdrN, 0);
+    H.insert(H.end(), E.begin(), E.end()); H.insert(H.end(), S.begin(), S.end()); H.resize(H.size() + 8, 0);
+    // SOLID: one stream of u32 the header's size, the header, then the file as u32 n and its bytes
+    std::vector<uint8_t> Plain;
+    AiU32(Plain, uint32_t(H.size())); Plain.insert(Plain.end(), H.begin(), H.end());
+    AiU32(Plain, uint32_t(T.size())); Plain.insert(Plain.end(), T.begin(), T.end());
+    std::vector<uint8_t> Z(Plain.size() + 4096);
+    size_t Zn = Z.size();
+    uint8_t Pr[5];
+    CHECK(lzma_sdk4max_encode(Plain.data(), Plain.size(), 1u << 23, 3, 0, 2, 64, 1, Pr, Z.data(), &Zn) == 0);
+    Z.resize(Zn);
+    std::vector<uint8_t> F = AiPe(1500);
+    while (F.size() % 512) F.push_back(0);
+    AiU32(F, 0); AiU32(F, 0xDEADBEEFu); for (char C : std::string("NullsoftInst")) F.push_back(uint8_t(C));
+    AiU32(F, uint32_t(H.size())); AiU32(F, uint32_t(28 + 5 + Z.size() + 4));
+    F.insert(F.end(), Pr, Pr + 5); F.insert(F.end(), Z.begin(), Z.end());
+    AiU32(F, uint32_t(crc32(0, F.data(), uInt(F.size()))));
+    NxCoded X = NxRound("NSIS", 2, F);
+    const plugins::Member *M = NxFind(X.Ms, "$INSTDIR/readme.txt");
+    CHECK(X.Ok && M && M->size == T.size() && std::memcmp(X.C.data() + M->extents[0].at, T.data(), T.size()) == 0);
+    CHECK(X.R.size() < 400 && X.R.size() >= 64 && std::memcmp(X.R.data() + X.R.size() - 64, "VGNSIS02", 8) == 0);
+    const vg_plugin *N2 = plugins::Find("NSIS", 2);
+    CHECK(N2 && N2->record_kept);
+    if (N2 && N2->record_kept) { vg_reader Rr{ &X.R, X.R.size(), ReadVec }; CHECK(N2->record_kept(&Rr) == 0); }
+    NxCoded Y = NxRound("NSIS", 1, F);
+    CHECK(Y.Ok && Y.R.size() > Z.size() / 2);   // version 1: the stream kept
+}
+
+// arc-refpack: REFPACK 3 and ICODF 2 through the host (their own tests: test_refpack.c, test_icodf.c). A RefPack file made
+// by EA Canada's encoder (refpackx.h's RPX_EAC, FIFA 2005's): REFPACK 3 decodes it with a record of layout only
+// (VGRFPK3, record_kept 0) and CodedSource makes it again bit for bit; a file that only begins like RefPack (an object
+// file's flags 0x10 0xFB, as RollerCoaster Tycoon 2's BULLET.DAT) is not REFPACK 3's though version 2 takes it. An ICO
+// DATA.DF of two stored files (printable names, 2,048-byte boundaries) is ICODF 2's with a record of layout only; a World
+// of Goo 2 .anim.bin (a count, then pairs from 0xDC) is ICODF 1's but not ICODF 2's.
+TEST(arc_refpack_refpack3_and_icodf2_through_the_host) {
+    auto ReadVec = [](void *Cx, uint64_t At, void *Buf, size_t N) { std::memcpy(Buf, static_cast<std::vector<uint8_t> *>(Cx)->data() + At, N); return VG_OK; };
+    {   // ---- REFPACK 3
+        std::vector<uint8_t> D = AcText(50000, 7);
+        for (size_t I = 0; I < D.size(); I += 41) D[I] = uint8_t(I * 2654435761u >> 11);
+        std::vector<uint8_t> S = { 0x10, 0xFB, uint8_t(D.size() >> 16), uint8_t(D.size() >> 8), uint8_t(D.size()) };
+        std::vector<uint8_t> O(D.size() * 2 + 64);
+        size_t M = rpx_encode(D.data(), D.size(), RPX_EAC, O.data(), O.size());
+        CHECK(M > 0 && M <= O.size());
+        S.insert(S.end(), O.begin(), O.begin() + M);
+        NxCoded A = NxRound("REFPACK", 3, S);
+        CHECK(A.Ok && A.C == D && A.R.size() < 120);
+        const vg_plugin *R3 = plugins::Find("REFPACK", 3), *R2 = plugins::Find("REFPACK", 2);
+        CHECK(R3 && R2 && R3->record_kept);
+        if (R3 && R2) {
+            vg_reader Rr{ &A.R, A.R.size(), ReadVec };
+            CHECK(R3->record_kept(&Rr) == 0);
+            std::vector<uint8_t> F(4096);
+            for (size_t I = 0; I < F.size(); ++I) F[I] = uint8_t(I * 2654435761u >> 17);
+            F[0] = 0x10; F[1] = 0xFB; F[2] = 0; F[3] = 0x30; F[4] = 0;
+            std::memcpy(F.data() + 5, "BULLET  ", 8);
+            vg_reader Fr = PcReader(F);
+            CHECK(R2->recognise(&Fr) == 1 && R3->recognise(&Fr) == 0);
+        }
+    }
+    {   // ---- ICODF 2
+        std::vector<uint8_t> A1 = AcText(3000, 3), A2 = AcText(5000, 4);
+        std::vector<uint8_t> F(4 + 2 * 40, 0);
+        auto P32 = [](std::vector<uint8_t> &V, size_t At, uint32_t X) { for (int K = 0; K < 4; ++K) V[At + K] = uint8_t(X >> (8 * K)); };
+        P32(F, 0, 2);
+        const char *Nm[2] = { "COMMON.int", "boy_blk.jim" };
+        const std::vector<uint8_t> *Fs[2] = { &A1, &A2 };
+        uint32_t At = 2048;
+        for (int K = 0; K < 2; ++K) {
+            std::memcpy(F.data() + 4 + 40 * K, Nm[K], std::strlen(Nm[K]) + 1);
+            P32(F, 4 + 40 * K + 32, At); P32(F, 4 + 40 * K + 36, uint32_t(Fs[K]->size()));
+            F.resize(At, 0);
+            F.insert(F.end(), Fs[K]->begin(), Fs[K]->end());
+            At = uint32_t((F.size() + 2047) & ~size_t(2047));
+        }
+        NxCoded A = NxRound("ICODF", 2, F);
+        CHECK(A.Ok && A.Ms.size() == 2);
+        const vg_plugin *I2 = plugins::Find("ICODF", 2), *I1 = plugins::Find("ICODF", 1);
+        CHECK(I2 && I1);
+        if (I2 && I1) {
+            vg_reader Rr{ &A.R, A.R.size(), ReadVec };
+            CHECK(I2->record_kept(&Rr) == 0);
+            std::vector<uint8_t> W(0x2128 + 0x11 + 200);
+            const uint32_t Words[] = { 1, 0xDC, 0x1A, 0xF4, 0x50, 0x364, 0x22B, 0x724, 0x18F, 0x2128, 0x11 };
+            for (size_t K = 0; K < W.size(); ++K) W[K] = uint8_t(K * 13);
+            for (size_t K = 0; K < sizeof Words / sizeof Words[0]; ++K) P32(W, 4 * K, Words[K]);
+            vg_reader Wr = PcReader(W);
+            CHECK(I1->recognise(&Wr) == 1 && I2->recognise(&Wr) == 0);
+        }
+    }
+}
+
+// arc-refpack-b: ICODF 3 and BIG 4 through the host (their own tests: test_icodf.c, test_big.c case_big4). An ICO DATA.DF
+// whose .DF is Info-ZIP's deflate at level 6 (gzip -6's: what made ICO's 68 streams), which ICODF 2 refuses: ICODF 3 makes
+// it with a record of layout only (record_kept 0). A BIGF whose RefPack file FIFA 2005's build tool would make
+// (refpackx.h's RPX_EAC_LONG: its gate decides a match), which BIG 3 refuses: BIG 4 makes it (record_kept 0).
+TEST(arc_refpack_b_icodf3_and_big4_through_the_host) {
+    auto ReadVec = [](void *Cx, uint64_t At, void *Buf, size_t N) { std::memcpy(Buf, static_cast<std::vector<uint8_t> *>(Cx)->data() + At, N); return VG_OK; };
+    auto P32 = [](std::vector<uint8_t> &V, size_t At, uint32_t X) { for (int K = 0; K < 4; ++K) V[At + K] = uint8_t(X >> (8 * K)); };
+    {   // ---- ICODF 3
+        std::vector<uint8_t> X(60000);
+        uint64_t St = 12345;
+        for (size_t I = 0; I < X.size(); ++I) { St = St * 6364136223846793005ull + 1442695040888963407ull; X[I] = I % 97 < 60 ? uint8_t("jail boy queen yorda shadows castle "[(I * 7 + I / 13) % 36]) : uint8_t(St >> 56); }
+        dizip_params Prm = { 6, 15, 15, 0, 0, 0, 0 };
+        struct Src { const std::vector<uint8_t> *V; size_t At; } S{ &X, 0 };
+        dizip *E = dizip_new(&Prm, X.size(), nullptr, [](void *Cx, uint8_t *B, size_t N) { auto *Z = static_cast<Src *>(Cx); if (N > Z->V->size() - Z->At) return -1; std::memcpy(B, Z->V->data() + Z->At, N); Z->At += N; return 0; }, &S);
+        std::vector<uint8_t> Z;
+        const uint8_t *O; size_t K;
+        while (E && dizip_more(E, &O, &K) == 1) Z.insert(Z.end(), O, O + K);
+        dizip_free(E);
+        CHECK(Z.size() == 25556);
+        std::vector<uint8_t> F(4 + 40, 0);
+        P32(F, 0, 1);
+        std::memcpy(F.data() + 4, "STGTEST.DF", 11);
+        P32(F, 36, 2048); P32(F, 40, uint32_t(Z.size()));
+        F.resize(2048, 0);
+        F.insert(F.end(), Z.begin(), Z.end());
+        NxCoded A = NxRound("ICODF", 3, F);
+        CHECK(A.Ok && A.C == X);
+        const vg_plugin *I3 = plugins::Find("ICODF", 3), *I2 = plugins::Find("ICODF", 2);
+        CHECK(I3 && I2);
+        if (I3 && I2) {
+            vg_reader Rr{ &A.R, A.R.size(), ReadVec };
+            CHECK(I3->record_kept(&Rr) == 0);
+            vg_reader Fr = PcReader(F);
+            PcW Cw, Rw; vg_writer CW{ &Cw, PcW::Put }, RW{ &Rw, PcW::Put };
+            char Er[256] = "";
+            CHECK(I2->decode(&Fr, &CW, &RW, Er, sizeof Er) != VG_OK);
+        }
+    }
+    {   // ---- BIG 4
+        std::vector<uint8_t> D(40000);
+        uint64_t St = 77;
+        for (auto &B : D) { St = St * 6364136223846793005ull + 1442695040888963407ull; B = uint8_t(St >> 56); }
+        std::memcpy(D.data() + 39000, D.data() + 9000, 40);
+        std::memcpy(D.data() + 19000, D.data() + 39000, 3);
+        D[19003] = uint8_t(D[39003] ^ 0x55);
+        std::vector<uint8_t> Sx = { 0x10, 0xFB, uint8_t(D.size() >> 16), uint8_t(D.size() >> 8), uint8_t(D.size()) }, O2(D.size() * 2 + 64);
+        size_t M = rpx_encode(D.data(), D.size(), RPX_EAC_LONG, O2.data(), O2.size());
+        Sx.insert(Sx.end(), O2.begin(), O2.begin() + M);
+        // a BIGF of that one file: "BIGF", size, count 1, header size (big-endian), then offset, size, name
+        std::vector<uint8_t> F = { 'B', 'I', 'G', 'F', 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0 };
+        auto BE = [](std::vector<uint8_t> &V, uint32_t X) { for (int K = 3; K >= 0; --K) V.push_back(uint8_t(X >> (8 * K))); };
+        BE(F, 64); BE(F, uint32_t(Sx.size()));
+        for (const char *Q = "data\\gate.bin"; ; ++Q) { F.push_back(uint8_t(*Q)); if (!*Q) break; }
+        for (int K = 3; K >= 0; --K) F[12 + 3 - K] = uint8_t(uint32_t(F.size()) >> (8 * K));
+        F.resize(64, 0);
+        F.insert(F.end(), Sx.begin(), Sx.end());
+        P32(F, 4, uint32_t(F.size()));
+        NxCoded A = NxRound("BIG", 4, F);
+        CHECK(A.Ok && A.C == D);
+        const vg_plugin *B4 = plugins::Find("BIG", 4), *B3 = plugins::Find("BIG", 3);
+        CHECK(B4 && B3);
+        if (B4 && B3) {
+            vg_reader Rr{ &A.R, A.R.size(), ReadVec };
+            CHECK(B4->record_kept(&Rr) == 0);
+            vg_reader Fr = PcReader(F);
+            PcW Cw, Rw; vg_writer CW{ &Cw, PcW::Put }, RW{ &Rw, PcW::Put };
+            char Er[256] = "";
+            CHECK(B3->decode(&Fr, &CW, &RW, Er, sizeof Er) != VG_OK);
+        }
+    }
+}
+
+// ==========================================================================
+// arc-lzmazoo: SEVENZIP 6 through the host. A 7z archive of one LZMA folder whose stream is in 7-Zip 2.30's max mode
+// (lzma_7z230max_encode: a=2, BT4B, fast bytes 255, as FEAD's NoShrink payloads), over text with long runs of zeros:
+// SEVENZIP 6 makes it again with a record of the header and the coder's properties (record_kept 0) and CodedSource gives
+// it back bit for bit; SEVENZIP 5 keeps the stream.
+// ==========================================================================
+TEST(arc_lzmazoo_sevenzip6_7z230_max_mode_through_the_host) {
+    std::vector<uint8_t> In = AcText(70000, 53);
+    for (size_t I = 5000; I + 700 < In.size(); I += 9000) std::fill(In.begin() + long(I), In.begin() + long(I + 300 + I % 400), uint8_t(0));
+    auto ReadVec = [](void *Cx, uint64_t At, void *Buf, size_t N) { std::memcpy(Buf, static_cast<std::vector<uint8_t> *>(Cx)->data() + At, N); return VG_OK; };
+    std::vector<uint8_t> Pk(In.size() + 4096);
+    size_t Pn = Pk.size();
+    uint8_t Pr[5];
+    CHECK(lzma_7z230max_encode(In.data(), In.size(), 1u << 20, 3, 0, 2, 255, 0, Pr, Pk.data(), &Pn) == 0);
+    Pk.resize(Pn);
+    auto Num = [](std::vector<uint8_t> &H, uint64_t V) {
+        if (V < 0x80) H.push_back(uint8_t(V));
+        else if (V < 0x4000) { H.push_back(uint8_t(0x80 | V >> 8)); H.push_back(uint8_t(V)); }
+        else { H.push_back(uint8_t(0xC0 | V >> 16)); H.push_back(uint8_t(V)); H.push_back(uint8_t(V >> 8)); }
+    };
+    std::vector<uint8_t> A = { '7', 'z', 0xBC, 0xAF, 0x27, 0x1C, 0, 4 };
+    A.resize(32);
+    A.insert(A.end(), Pk.begin(), Pk.end());
+    std::vector<uint8_t> H = { 0x01, 0x04, 0x06, 0x00, 0x01, 0x09 };
+    Num(H, Pk.size()); H.push_back(0x00);
+    // one folder, one coder: LZMA (03 01 01) with its five properties
+    H.insert(H.end(), { 0x07, 0x0B, 0x01, 0x00, 0x01, 0x23, 0x03, 0x01, 0x01, 0x05 });
+    H.insert(H.end(), Pr, Pr + 5);
+    H.push_back(0x0C); Num(H, In.size()); H.push_back(0x00); H.push_back(0x00);
+    H.insert(H.end(), { 0x05, 0x01, 0x11 });
+    std::vector<uint8_t> Nm = { 0 };
+    for (const char *S = "payload.bin"; *S; ++S) { Nm.push_back(uint8_t(*S)); Nm.push_back(0); }
+    Nm.push_back(0); Nm.push_back(0);
+    Num(H, Nm.size()); H.insert(H.end(), Nm.begin(), Nm.end()); H.push_back(0x00); H.push_back(0x00);
+    std::vector<uint8_t> Sh;
+    const uint64_t Off = A.size() - 32;
+    for (int I = 0; I < 8; ++I) Sh.push_back(uint8_t(Off >> (8 * I)));
+    for (int I = 0; I < 8; ++I) Sh.push_back(uint8_t(uint64_t(H.size()) >> (8 * I)));
+    AiU32(Sh, uint32_t(crc32(0, H.data(), uInt(H.size()))));
+    std::vector<uint8_t> Sc;
+    AiU32(Sc, uint32_t(crc32(0, Sh.data(), 20)));
+    std::copy(Sc.begin(), Sc.end(), A.begin() + 8);
+    std::copy(Sh.begin(), Sh.end(), A.begin() + 12);
+    A.insert(A.end(), H.begin(), H.end());
+    NxCoded X = NxRound("SEVENZIP", 6, A);
+    const plugins::Member *M = NxFind(X.Ms, "payload.bin");
+    CHECK(X.Ok && M && M->size == In.size() && X.C == In);
+    CHECK(X.R.size() < 300 + H.size() && X.R.size() >= 64 && std::memcmp(X.R.data() + X.R.size() - 64, "VGSEVZ06", 8) == 0);
+    const vg_plugin *S6 = plugins::Find("SEVENZIP", 6);
+    CHECK(S6 && S6->record_kept);
+    if (S6 && S6->record_kept) { vg_reader Rr{ &X.R, X.R.size(), ReadVec }; CHECK(S6->record_kept(&Rr) == 0); }
+    NxCoded Y = NxRound("SEVENZIP", 5, A);
+    CHECK(Y.Ok && Y.R.size() > Pk.size());   // version 5: the stream kept
 }

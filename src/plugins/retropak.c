@@ -1,4 +1,4 @@
-/* retropak.c - the RETROPAK format plugin, version 1 (vgplugin.h): Retro Studios' .pak archives of version 3.5, the
+/* retropak.c - the RETROPAK format plugin, versions 1 and 2 (vgplugin.h): Retro Studios' .pak archives of version 3.5, the
  * GameCube Metroid Prime (2002) and Metroid Prime 2: Echoes (2004). Segments, record and listing: segrec.h. It reads no
  * side inputs.
  *
@@ -21,10 +21,21 @@
  * bytes, then varints: its decoded bytes, its stream bytes and its record bytes, then those bytes; then the padding's
  * length and its bytes. Else SR_KEEP. A compressed resource that does not decode to its stated size refuses the archive.
  *
+ * VERSION 2 (arc-lzo8, 12-28; the no fallback ruling). RECORD LAYOUT RETROPAK/2 (trailer magic "VGRPAKR2"): K_RES as
+ * version 1's, its blocks of kinds B_RAW (as it is), B_ZLIB (a zlib family unit only: exact) and two kinds with no record
+ * bytes: B_L8N (4): an LZO1X block as lzo1x_999 at level 8 makes it with no optimize pass (lzo999 V8N: Retro's tools
+ * called LZO's default lzo1x_999_compress; found with LZO's releases run as black boxes: 1,046 of 1,046 sampled blocks of
+ * Metroid Prime 2's paks), B_L8 (5): level 8 + lzo1x_optimize (V8). Version 1's exact paths are carried (stored resources,
+ * blocks as they are, zlib family units, block headers, padding, the directory); its ops, model, other zlib units and kept
+ * resources are gone: a resource any block of which no exact encoder makes REFUSES the archive (a gap: the decode counts
+ * them all and names the count). Version 1 is unchanged and reads only its own layout.
+ * Seeking: a resource is made again whole (its blocks are at most 16 KiB each).
+ *
  * Bounds: a directory of at most 64 MiB, a compressed resource of at most SR_MAX_SEG bytes stored and decoded.
  */
 #include "deflate.h"
 #include "lzmodel.h"
+#include "lzo999.h"
 #include "lztok.h"
 #include "segrec.h"
 #include "vgplugin.h"
@@ -37,7 +48,7 @@
 #define DIR_MAX (64u << 20)
 #define BLOCK_MAX 0x4000u
 enum { K_RES = SR_CODED };
-enum { B_RAW = 0, B_OPS = 1, B_MODEL = 2, B_ZLIB = 3 };
+enum { B_RAW = 0, B_OPS = 1, B_MODEL = 2, B_ZLIB = 3, B_L8N = 4, B_L8 = 5 };
 
 static uint32_t be32(const unsigned char *p) { return (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3]; }
 
@@ -162,7 +173,7 @@ static int mem_read(void *ctx, uint64_t at, void *buf, size_t n) { memcpy(buf, (
 
 /* ---- the generator ------------------------------------------------------------------------------------------------- */
 
-typedef struct gstate { lzm_ctx *lx; vgu_cursor *uc; unsigned char *tmp; size_t cap; } gstate;
+typedef struct gstate { lzm_ctx *lx; vgu_cursor *uc; unsigned char *tmp; size_t cap; int v2; lzo999 *l8n, *l8; } gstate;
 
 static void *g_new(const unsigned char *head, size_t head_n, char *err, size_t errlen)
 {
@@ -185,8 +196,24 @@ static void g_free(void *s)
     if (!g) return;
     lzm_ctx_free(g->lx);
     vgu_cursor_free(g->uc);
+    lzo999_free(g->l8n);
+    lzo999_free(g->l8);
     free(g->tmp);
     free(g);
+}
+
+/* version 2's state: version 1's and lzo999's level 8 work areas (without and with the optimize pass) */
+static void *g_new2(const unsigned char *head, size_t head_n, char *err, size_t errlen)
+{
+    gstate *g = g_new(head, head_n, err, errlen);
+    if (!g) return NULL;
+    g->v2 = 1;
+    g->l8n = lzo999_new();
+    g->l8 = lzo999_new();
+    if (!g->l8n || !g->l8 || lzo999_variant(g->l8n, LZO999_1X, LZO999_V8N) || lzo999_variant(g->l8, LZO999_1X, LZO999_V8)) {
+        g_free(g); sr_seterr(err, errlen, "retropak: out of memory"); return NULL;
+    }
+    return g;
 }
 
 static int g_check(const sr_seg *s, char *err, size_t errlen)
@@ -220,7 +247,13 @@ static int gen(void *state, sr_src *src, uint64_t i, const sr_seg *s, const unsi
         if (kind == B_RAW) {
             if (bs != bd) goto bad;
             memcpy(dst, content + done, (size_t)bd);
-        } else if (kind == B_OPS) {
+        } else if (g->v2 && (kind == B_L8N || kind == B_L8)) {
+            if (br || lzo999_build(kind == B_L8 ? g->l8 : g->l8n, content + done, (size_t)bd, NULL, 0, dst, (size_t)bs) != bs) {
+                sr_seterr(err, errlen, "retropak: an LZO block is not made again by lzo999 (%s)", kind == B_L8 ? "level 8" : "level 8, no optimize");
+                return VG_ERR;
+            }
+        } else if (g->v2 && (kind == B_OPS || kind == B_MODEL)) goto bad;   /* (version 2 keeps no ops or model) */
+        else if (kind == B_OPS) {
             if (lzt_lzo1x_build(rec + p, (size_t)br, content + done, bd, dst, (size_t)bs) != 0) { sr_seterr(err, errlen, "retropak: an LZO block is not made again from its ops"); return VG_ERR; }
         } else if (kind == B_MODEL) {
             char why[160];
@@ -237,6 +270,7 @@ static int gen(void *state, sr_src *src, uint64_t i, const sr_seg *s, const unsi
             vg_reader cr = { &cm, bd, mem_read }, rr = { &rm, br, mem_read };
             vgu_unit u = { q, br, 0, bd, 0, bs, used, NULL, 0 };
             if (vgu_check(g->uc, &rr, q, br, err, errlen) != VG_OK) return VG_ERR;
+            if (g->v2 && vgu_record_kept(&rr, q, br - q) != 0) { sr_seterr(err, errlen, "retropak: a zlib block's unit is not an exact one"); return VG_ERR; }
             if (vgu_cursor_open(g->uc, &cr, &rr, &u, err, errlen) != VG_OK || vgu_cursor_read(g->uc, 0, dst + 2, (size_t)bs, err, errlen) != VG_OK) return VG_ERR;
             bs += 2;
         } else goto bad;
@@ -254,6 +288,7 @@ bad:
 }
 
 static const sr_plugin SP = { "retropak", { 'V', 'G', 'R', 'P', 'A', 'K', 'R', '1' }, 1, gen, g_new, g_free, g_check };
+static const sr_plugin SP2 = { "retropak", { 'V', 'G', 'R', 'P', 'A', 'K', 'R', '2' }, 1, gen, g_new2, g_free, g_check };
 
 /* ---- decode: one compressed resource ------------------------------------------------------------------------------- */
 
@@ -264,6 +299,9 @@ typedef struct dctx {
     unsigned char *ops, *chk;
     size_t cap;
     uint64_t blocks, raw_blocks, ops_blocks, model_blocks, zlib;
+    int v2;                       /* version 2: level 8 blocks, exact zlib units, or a gap */
+    lzo999 *l8n, *l8;
+    uint64_t l8n_blocks, l8_blocks, gap_blocks, gap_units;
 } dctx;
 
 /* Metroid Prime 2's LZO1X blocks */
@@ -297,6 +335,20 @@ static int res_lzo(dctx *x, const unsigned char *src, size_t n, unsigned char *d
             }
             if (lzt_lzo1x_build(x->ops, on, dec + done, made, x->chk, k) != 0 || memcmp(x->chk, src + o, k)) {
                 sr_seterr(err, errlen, "an LZO block is not made again from its ops"); free(blocks.p); return -1;
+            }
+            if (x->v2) {
+                /* level 8 without optimize, then with it; else a gap (counted; the archive is refused) */
+                unsigned char kind = B_L8N;
+                size_t m8 = lzo999_build(x->l8n, dec + done, (size_t)made, NULL, 0, x->chk, k);
+                if (m8 != k || memcmp(x->chk, src + o, k)) { kind = B_L8; m8 = lzo999_build(x->l8, dec + done, (size_t)made, NULL, 0, x->chk, k); }
+                if (m8 != k || memcmp(x->chk, src + o, k)) { x->gap_blocks++; kind = B_OPS; }
+                else if (kind == B_L8N) x->l8n_blocks++; else x->l8_blocks++;
+                rb_put(&blocks, &kind, 1); rb_put(&blocks, hdr, 2); rb_v(&blocks, made); rb_v(&blocks, k); rb_v(&blocks, 0);
+                o += k;
+                done += made;
+                ++nb;
+                x->blocks++;
+                continue;
             }
             unsigned char *body = NULL;
             size_t nbody = 0;
@@ -340,6 +392,7 @@ static int res_zlib(dctx *x, const unsigned char *src, size_t n, unsigned char *
             rbuf ur = { 0 };
             rb_put(&ur, t, sr_put_v(t, res.used));
             rb_put(&ur, unit.p, unit.n);
+            if (x->v2) { mem um = { unit.p }; vg_reader urd = { &um, unit.n, mem_read }; if (vgu_record_kept(&urd, 0, unit.n) != 0) x->gap_units++; }
             rb_v(rec, 1);
             unsigned char k = B_ZLIB;
             rb_put(rec, &k, 1);
@@ -405,7 +458,7 @@ done:
     return rc;
 }
 
-static int rpak_decode(const vg_reader *c, vg_writer *content, vg_writer *record, char *err, size_t errlen)
+static int rpak_decode_v(const vg_reader *c, int v2, vg_writer *content, vg_writer *record, char *err, size_t errlen)
 {
     rpak a;
     if (ropen(&a, c, err, errlen) != VG_OK) return VG_ERR;
@@ -417,7 +470,13 @@ static int rpak_decode(const vg_reader *c, vg_writer *content, vg_writer *record
     memset(&x, 0, sizeof x);
     x.lx = lzm_ctx_new();
     x.zs = vgz_search_new();
-    sr_build *b = sr_build_new(&SP, content, record, NULL, 0, err, errlen);
+    x.v2 = v2;
+    uint64_t ngap = 0, gapbytes = 0;
+    if (v2) {
+        x.l8n = lzo999_new(); x.l8 = lzo999_new();
+        if (!x.l8n || !x.l8 || lzo999_variant(x.l8n, LZO999_1X, LZO999_V8N) || lzo999_variant(x.l8, LZO999_1X, LZO999_V8)) { sr_seterr(err, errlen, "retropak: out of memory"); goto done_nob; }
+    }
+    sr_build *b = sr_build_new(v2 ? &SP2 : &SP, content, record, NULL, 0, err, errlen);
     if (!b || !x.lx || !x.zs) { if (b) sr_seterr(err, errlen, "retropak: out of memory"); goto done; }
     x.lm.trust = 1;   /* (every resource is made again by sr_check) */
     size_t srccap = 0, deccap = 0;
@@ -425,10 +484,10 @@ static int rpak_decode(const vg_reader *c, vg_writer *content, vg_writer *record
     for (size_t k = 0; k < a.nr; ++k) {
         const rres *q = &a.r[a.ord[k]];
         if (q->piece != (uint32_t)k) continue;
-        if (sr_raw(b, c, pos, q->at - pos, err, errlen) != VG_OK) goto done;
+        if (!ngap && sr_raw(b, c, pos, q->at - pos, err, errlen) != VG_OK) goto done;
         pos = q->at + q->n;
         if (!q->comp) {
-            if (sr_stored(b, c, q->at, q->n, err, errlen) != VG_OK) goto done;
+            if (!ngap && sr_stored(b, c, q->at, q->n, err, errlen) != VG_OK) goto done;
             ++nst;
             continue;
         }
@@ -446,24 +505,45 @@ static int rpak_decode(const vg_reader *c, vg_writer *content, vg_writer *record
         int r = res_decode(&x, src, (size_t)q->n, dec, q->dn, &rec, why, sizeof why);
         if (r == -2) { sr_seterr(err, errlen, "retropak: out of memory"); goto done; }
         if (r == -1) { sr_seterr(err, errlen, "retropak: resource %08X at %llu: %s", q->id, (unsigned long long)q->at, why); goto done; }
+        if (v2 && (x.gap_blocks || x.gap_units)) {   /* (a block no exact encoder makes: counted, then refused) */
+            ++ngap; gapbytes += q->n; x.gap_blocks = x.gap_units = 0;
+            continue;
+        }
+        if (v2 && ngap) { ++nres; continue; }   /* (exact, counted; nothing is written after a gap) */
         int ok = sr_check(b, sr_build_count(b), K_RES, 0, src, q->n, dec, q->dn, rec.p, rec.n, err, errlen);
         if (ok < 0) goto done;
         if (ok) {
             if (sr_put(b, K_RES, 0, q->n, dec, q->dn, rec.p, rec.n, err, errlen) != VG_OK) goto done;
             ++nres;
+        } else if (v2) {
+            ++ngap; gapbytes += q->n;
         } else {
             if (sr_keep(b, src, q->n, dec, q->dn, err, errlen) != VG_OK) goto done;
             ++nkeep;
         }
     }
+    if (ngap) {
+        sr_seterr(err, errlen, "retropak: %llu of %llu compressed resources (%llu bytes) are made exactly by no encoder of version 2 (gaps: a block neither "
+                  "lzo999 level 8 without nor with optimize makes, or a zlib stream no family unit makes); %llu LZO blocks by level 8 without optimize, "
+                  "%llu with it", (unsigned long long)ngap, (unsigned long long)(ngap + nres), (unsigned long long)gapbytes,
+                  (unsigned long long)x.l8n_blocks, (unsigned long long)x.l8_blocks);
+        goto done;
+    }
     if (sr_raw(b, c, pos, c->size - pos, err, errlen) != VG_OK) goto done;
     rc = sr_finish(b, c->size, err, errlen);
-    if (rc == VG_OK)
+    if (rc == VG_OK && v2)
+        sr_seterr(err, errlen, "retropak: %llu stored, %llu compressed made again (%llu LZO blocks: %llu by lzo999 level 8 without optimize, %llu with it, "
+                  "%llu as they are; %llu zlib)", (unsigned long long)nst, (unsigned long long)nres, (unsigned long long)x.blocks,
+                  (unsigned long long)x.l8n_blocks, (unsigned long long)x.l8_blocks, (unsigned long long)x.raw_blocks, (unsigned long long)x.zlib);
+    else if (rc == VG_OK)
         sr_seterr(err, errlen, "retropak: %llu stored, %llu compressed made again (%llu LZO blocks: %llu by the LZ model, %llu as ops, %llu as they are; %llu zlib), %llu kept",
                   (unsigned long long)nst, (unsigned long long)nres, (unsigned long long)x.blocks, (unsigned long long)x.model_blocks,
                   (unsigned long long)x.ops_blocks, (unsigned long long)x.raw_blocks, (unsigned long long)x.zlib, (unsigned long long)nkeep);
 done:
     sr_build_free(b);
+done_nob:
+    lzo999_free(x.l8n);
+    lzo999_free(x.l8);
     if (x.lx) lzm_ctx_free(x.lx);
     if (x.zs) vgz_search_free(x.zs);
     free(x.ops); free(x.chk);
@@ -474,6 +554,15 @@ done:
     return rc;
 }
 
+static int rpak_decode(const vg_reader *c, vg_writer *content, vg_writer *record, char *err, size_t errlen) { return rpak_decode_v(c, 0, content, record, err, errlen); }
+static int rpak2_decode(const vg_reader *c, vg_writer *content, vg_writer *record, char *err, size_t errlen) { return rpak_decode_v(c, 1, content, record, err, errlen); }
+static uint64_t rpak2_encoded_size(const vg_reader *content, const vg_reader *record, char *err, size_t errlen) { return sr_encoded_size(&SP2, content, record, err, errlen); }
+static void *rpak2_encoder_open(const vg_reader *content, const vg_reader *record, char *err, size_t errlen)
+{
+    sr_enc *e = sr_enc_open(&SP2, content, record, err, errlen);
+    if (e && sr_enc_kept(e)) { sr_enc_close(e); sr_seterr(err, errlen, "retropak: a RETROPAK/2 record keeps no bytes (it holds a kept segment)"); return NULL; }
+    return e;
+}
 static uint64_t rpak_encoded_size(const vg_reader *content, const vg_reader *record, char *err, size_t errlen) { return sr_encoded_size(&SP, content, record, err, errlen); }
 static void *rpak_encoder_open(const vg_reader *content, const vg_reader *record, char *err, size_t errlen) { return sr_enc_open(&SP, content, record, err, errlen); }
 static int rpak_encode(void *e, uint64_t at, void *buf, size_t n, char *err, size_t errlen) { return sr_enc_read(e, at, buf, n, err, errlen); }
@@ -509,6 +598,7 @@ static uint64_t retropak_kept_seg(const sr_seg *s, const vg_reader *record, cons
         p += 3;
         if (sr_get_v(rec, rn, &p, &bd) || sr_get_v(rec, rn, &p, &bs) || sr_get_v(rec, rn, &p, &br) || br > rn - p) goto bad;
         if (kind == B_OPS || kind == B_MODEL) kept += br;
+        else if (kind == B_L8N || kind == B_L8) { if (br) goto bad; }   /* (version 2: exact, no bytes) */
         else if (kind == B_ZLIB) {
             size_t q = 0;
             uint64_t used, u;
@@ -525,3 +615,15 @@ bad:
     return UINT64_MAX;
 }
 static uint64_t retropak_record_kept(const vg_reader *record) { return sr_record_kept(&SP, record, 0, retropak_kept_seg); }
+
+/* ---- arc-lzo8 (12-28): exact encoders only, no fallback ---- */
+static uint64_t retropak2_record_kept(const vg_reader *record) { return sr_record_kept(&SP2, record, 0, retropak_kept_seg); }
+
+const vg_plugin vg_plugin_retropak2 = {
+    VG_PLUGIN_ABI, "RETROPAK", 2,
+    "Retro Studios .pak 3.5 (Metroid Prime, Metroid Prime 2: Echoes): resources by ID, LZO1X blocks made exactly as lzo1x_999 level 8 makes "
+    "them (lzo999 V8N, clean room), zlib by its family unit; no fallback; record RETROPAK/2",
+    rpak_recognise, rpak_list, rpak2_decode, rpak2_encoded_size, rpak2_encoder_open, rpak_encode, rpak_encoder_close,
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = retropak2_record_kept
+};

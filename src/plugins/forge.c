@@ -1,4 +1,4 @@
-/* forge.c - the FORGE format plugin, versions 1 and 2 (vgplugin.h): Ubisoft's .forge archives of the Scimitar/AnvilNext
+/* forge.c - the FORGE format plugin, versions 1, 2 and 3 (vgplugin.h): Ubisoft's .forge archives of the Scimitar/AnvilNext
  * engine, version 25 (Assassin's Creed, 2007/2008). Segments, record and listing: segrec.h. It reads no side inputs.
  *
  * THE FORMAT. "scimitar\0", the version (32-bit, 25), the offset of the FILE DATA HEADER (64-bit). That header: the entry
@@ -23,8 +23,20 @@
  * VERSION 2 keeps an LZO1X chunk as kind CHUNKM instead (its arg as CHUNK's): its record that checksum, then the LZ
  * model's body (lzmodel.h: what a predictor run over the chunk's decoded bytes does not guess, a few percent of the ops),
  * or kind CHUNK when the model does not make it or the ops are smaller. Its trailer's magic is VGFORGE2; version 1 is unchanged.
+ *
+ * VERSION 3 (arc-lzo8, 12-28; the no fallback ruling). RECORD LAYOUT FORGE/3 (trailer magic "VGFORGE3"): SR_RAW,
+ * SR_STORED and one coded kind, K3_CHUNK (3): a chunk (its checksum and bytes); arg bit 0: stored (its bytes as they
+ * are), bit 1: its checksum kept in the record (4 bytes, when it is not the Adler-32 from 0 of its bytes), bit 2: made by
+ * lzo1x_999 level 8 + lzo1x_optimize (lzo999 V8) rather than level 8 alone (V8N); its record: that checksum or nothing.
+ * Ubisoft's Scimitar tools called LZO's default lzo1x_999_compress (level 8, no optimize; found with LZO's releases run
+ * as black boxes, lzo999.h). Versions 1 and 2's exact paths are carried: plain datafiles, raw headers, section headers
+ * and chunk tables, stored chunks, derived and kept checksums. Their ops and model are gone: an LZO1X chunk neither
+ * level 8 encoder makes exactly REFUSES the archive (a gap: the decode counts them all and names the count). Its encoder
+ * refuses a record holding an SR_KEEP segment. Versions 1 and 2 are unchanged and read only their own layouts.
+ * Seeking: a chunk is made again whole from its decoded bytes (at most 64 KiB).
  */
 #include "lzmodel.h"
+#include "lzo999.h"
 #include "lztok.h"
 #include "segrec.h"
 #include "vgplugin.h"
@@ -192,6 +204,53 @@ static void g_free(void *state) { lzm_ctx_free(state); }
 static const sr_plugin SP = { "forge", { 'V', 'G', 'F', 'O', 'R', 'G', 'E', '1' }, 1, gen, NULL, NULL, g_check };
 static const sr_plugin SP2 = { "forge", { 'V', 'G', 'F', 'O', 'R', 'G', 'E', '2' }, 2, gen, g_new, g_free, g_check };
 
+/* version 3 (arc-lzo8): one kind, K3_CHUNK; arg bit 0 stored, bit 1 checksum kept, bit 2 level 8 + optimize */
+enum { K3_CHUNK = SR_CODED };
+typedef struct g3 { lzo999 *l8n, *l8; } g3;
+
+static int g3_check(const sr_seg *s, char *err, size_t errlen)
+{
+    int ok = s->kind == K3_CHUNK && s->arg <= 7 && s->n >= 4 && s->n - 4 <= 65535 && s->c_n <= 65535 && s->r_n == ((s->arg & 2) ? 4u : 0u);
+    if (ok && (s->arg & 1)) ok = s->n - 4 == s->c_n && !(s->arg & 4);
+    if (!ok) sr_seterr(err, errlen, "forge: a segment's sizes do not fit its kind");
+    return ok ? VG_OK : VG_ERR;
+}
+
+static int gen3(void *state, sr_src *src, uint64_t i, const sr_seg *s, const unsigned char *content, const unsigned char *rec,
+                unsigned char *out, char *err, size_t errlen)
+{
+    (void)src; (void)i;
+    g3 *g = state;
+    if (s->arg & 1) memcpy(out + 4, content, (size_t)s->c_n);
+    else if (lzo999_build((s->arg & 4) ? g->l8 : g->l8n, content, (size_t)s->c_n, NULL, 0, out + 4, (size_t)(s->n - 4)) != s->n - 4) {
+        sr_seterr(err, errlen, "forge: an LZO1X chunk is not made again by lzo999 (%s)", (s->arg & 4) ? "level 8" : "level 8, no optimize");
+        return VG_ERR;
+    }
+    if (s->arg & 2) memcpy(out, rec, 4);
+    else wr32(out, (uint32_t)adler32(0, out + 4, (uInt)(s->n - 4)));
+    return VG_OK;
+}
+
+static void g3_free(void *state)
+{
+    g3 *g = state;
+    if (g) { lzo999_free(g->l8n); lzo999_free(g->l8); free(g); }
+}
+
+static void *g3_new(const unsigned char *head, size_t head_n, char *err, size_t errlen)
+{
+    (void)head;
+    if (head_n) { sr_seterr(err, errlen, "forge: the record's head does not read"); return NULL; }
+    g3 *g = calloc(1, sizeof *g);
+    if (g) { g->l8n = lzo999_new(); g->l8 = lzo999_new(); }
+    if (!g || !g->l8n || !g->l8 || lzo999_variant(g->l8n, LZO999_1X, LZO999_V8N) || lzo999_variant(g->l8, LZO999_1X, LZO999_V8)) {
+        g3_free(g); sr_seterr(err, errlen, "forge: out of memory"); return NULL;
+    }
+    return g;
+}
+
+static const sr_plugin SP3 = { "forge", { 'V', 'G', 'F', 'O', 'R', 'G', 'E', '3' }, 1, gen3, g3_new, g3_free, g3_check };
+
 /* ---- the calls ------------------------------------------------------------------------------------------------------- */
 
 static int forge_recognise(const vg_reader *c)
@@ -317,6 +376,96 @@ done:
     return rc;
 }
 
+/* version 3: every LZO1X chunk by lzo999 level 8 (no optimize, then with it), or the archive is refused; the gaps are all
+ * counted first (nothing is written once one is found) */
+static int forge3_decode(const vg_reader *c, vg_writer *content, vg_writer *record, char *err, size_t errlen)
+{
+    farc a;
+    if (fopen_(&a, c, 1, err, errlen) != VG_OK) return VG_ERR;
+    int rc = VG_ERR;
+    uint64_t n8n = 0, n8 = 0, nsto = 0, nkept = 0, nplain = 0, nlzo = 0, ngap = 0, gapbytes = 0;
+    unsigned char *t = malloc(4 * 65536u), *src = malloc(65536 + 4), *dec = malloc(65536), *ops = malloc(65536 + 8);
+    sr_build *b = sr_build_new(&SP3, content, record, NULL, 0, err, errlen);
+    if (!b) goto done;
+    if (!t || !src || !dec || !ops) { sr_seterr(err, errlen, "forge: out of memory"); goto done; }
+    uint64_t pos = 0;
+    for (size_t i = 0; i < a.ne; ++i) {
+        const fent *e = &a.e[i];
+        if (!ngap && sr_raw(b, c, pos, e->data_at - pos, err, errlen) != VG_OK) goto done;
+        pos = e->data_at;
+        if (!e->sections) {
+            if (!ngap && sr_stored(b, c, e->data_at, e->size, err, errlen) != VG_OK) goto done;
+            ++nplain;
+            pos = e->end;
+            continue;
+        }
+        uint64_t p = e->data_at, made = 0;
+        unsigned char h[17];
+        while (p < e->end && e->end - p >= 17 && sr_rd(c, p, h, 17) == VG_OK && memcmp(h, MAGIC, 8) == 0) {
+            unsigned nch = rd16(h + 15);
+            if (sr_rd(c, p + 17, t, 4u * nch) != VG_OK) { sr_seterr(err, errlen, "forge: the archive does not read"); goto done; }
+            if (!ngap && sr_raw(b, c, p, 17 + 4u * nch, err, errlen) != VG_OK) goto done;
+            p += 17 + 4u * nch;
+            for (unsigned k = 0; k < nch; ++k) {
+                uint64_t u = rd16(t + 4 * k), cs = rd16(t + 4 * k + 2);
+                if (sr_rd(c, p, src, (size_t)(4 + cs)) != VG_OK) { sr_seterr(err, errlen, "forge: the archive does not read"); goto done; }
+                int stored = u == cs;
+                size_t on = 0, used = 0;
+                uint64_t got = 0;
+                char e2[256] = "";
+                if (stored) memcpy(dec, src + 4, (size_t)cs);
+                else if (lzt_lzo1x_split(src + 4, (size_t)cs, dec, 0, u, ops + 4, &on, &got, &used, e2, sizeof e2) || got != u || used != cs) {
+                    sr_seterr(err, errlen, "forge: a chunk at %llu does not decode to its %llu bytes %s", (unsigned long long)p, (unsigned long long)u, e2); goto done;
+                }
+                const int keepck = rd32(src) != (uint32_t)adler32(0, src + 4, (uInt)cs);
+                const uint32_t arg = (uint32_t)stored | (keepck ? 2u : 0u);
+                const size_t rn = keepck ? 4 : 0;
+                uint32_t used_arg = arg;
+                int r = sr_check(b, sr_build_count(b), K3_CHUNK, arg, src, 4 + cs, dec, u, src, rn, err, errlen);
+                if (r == 0 && !stored) { used_arg = arg | 4u; r = sr_check(b, sr_build_count(b), K3_CHUNK, used_arg, src, 4 + cs, dec, u, src, rn, err, errlen); }
+                if (r < 0) goto done;
+                if (!stored) ++nlzo;
+                if (!r) {
+                    if (stored) { sr_seterr(err, errlen, "forge: a stored chunk at %llu is not made again", (unsigned long long)p); goto done; }
+                    ++ngap; gapbytes += cs;   /* (counted, then refused: no stream is kept) */
+                } else {
+                    if (!ngap && sr_put(b, K3_CHUNK, used_arg, 4 + cs, dec, u, src, rn, err, errlen) != VG_OK) goto done;
+                    if (stored) ++nsto; else if (used_arg & 4) ++n8; else ++n8n;
+                    if (keepck) ++nkept;
+                }
+                p += 4 + cs;
+                made += u;
+            }
+        }
+        if (made != e->us) { sr_seterr(err, errlen, "forge: a datafile's sections changed under the decode"); goto done; }
+        pos = p;
+    }
+    if (ngap) {
+        sr_seterr(err, errlen, "forge: %llu of %llu LZO1X chunks (%llu bytes) are made exactly by no encoder of version 3 (gaps: neither lzo999 level 8 "
+                  "without nor with optimize); %llu by level 8 without optimize, %llu with it", (unsigned long long)ngap, (unsigned long long)nlzo,
+                  (unsigned long long)gapbytes, (unsigned long long)n8n, (unsigned long long)n8);
+        goto done;
+    }
+    if (sr_raw(b, c, pos, c->size - pos, err, errlen) != VG_OK) goto done;
+    rc = sr_finish(b, c->size, err, errlen);
+    if (rc == VG_OK)
+        sr_seterr(err, errlen, "forge: %llu plain datafiles, %llu LZO1X chunks by lzo999 level 8 without optimize, %llu with it, %llu stored chunks, %llu checksums kept",
+                  (unsigned long long)nplain, (unsigned long long)n8n, (unsigned long long)n8, (unsigned long long)nsto, (unsigned long long)nkept);
+done:
+    sr_build_free(b);
+    free(t); free(src); free(dec); free(ops);
+    ffree(&a);
+    return rc;
+}
+
+static uint64_t forge3_encoded_size(const vg_reader *content, const vg_reader *record, char *err, size_t errlen) { return sr_encoded_size(&SP3, content, record, err, errlen); }
+static void *forge3_encoder_open(const vg_reader *content, const vg_reader *record, char *err, size_t errlen)
+{
+    sr_enc *e = sr_enc_open(&SP3, content, record, err, errlen);
+    if (e && sr_enc_kept(e)) { sr_enc_close(e); sr_seterr(err, errlen, "forge: a FORGE/3 record keeps no bytes (it holds a kept segment)"); return NULL; }
+    return e;
+}
+
 static int forge_decode(const vg_reader *c, vg_writer *content, vg_writer *record, char *err, size_t errlen) { return forge_decode_v(c, 0, content, record, err, errlen); }
 static int forge2_decode(const vg_reader *c, vg_writer *content, vg_writer *record, char *err, size_t errlen) { return forge_decode_v(c, 1, content, record, err, errlen); }
 static uint64_t forge_encoded_size(const vg_reader *content, const vg_reader *record, char *err, size_t errlen) { return sr_encoded_size(&SP, content, record, err, errlen); }
@@ -357,3 +506,16 @@ static uint64_t forge_kept_seg(const sr_seg *s, const vg_reader *record, const u
 }
 static uint64_t forge_record_kept(const vg_reader *record) { return sr_record_kept(&SP, record, 0, forge_kept_seg); }
 static uint64_t forge2_record_kept(const vg_reader *record) { return sr_record_kept(&SP2, record, 0, forge_kept_seg); }
+
+/* ---- arc-lzo8 (12-28): exact encoders only, no fallback; record_kept: a K3_CHUNK's record is at most its kept checksum
+ * (layout), so nothing is kept ---- */
+static uint64_t forge3_record_kept(const vg_reader *record) { return sr_record_kept(&SP3, record, 1u << (K3_CHUNK - SR_CODED), NULL); }
+
+const vg_plugin vg_plugin_forge3 = {
+    VG_PLUGIN_ABI, "FORGE", 3,
+    "Ubisoft .forge version 25 (Assassin's Creed): datafiles' LZO1X chunks made exactly as lzo1x_999 level 8 makes them (lzo999 V8N, "
+    "clean room); checksums derived; no fallback; record FORGE/3",
+    forge_recognise, forge_list, forge3_decode, forge3_encoded_size, forge3_encoder_open, forge_encode, forge_encoder_close,
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = forge3_record_kept
+};

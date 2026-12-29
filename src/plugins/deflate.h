@@ -143,6 +143,16 @@ int vgd_cursor_read(vgd_cursor *c, uint64_t off, void *buf, size_t n, char *err,
  *                  varints, D7ZX_VERSION, the four parameters (algorithm, fast bytes, passes, cycles), the stream's
  *                  content size and its own size; then the tail. Parameters only: no tokens, no corrections. Only
  *                  vgu_decode_exact_7z writes it (vgu_decode and vgu_decode_exact never do).
+ *   6  VGU_GOFL    a stream Go's compress/flate made (Go 1.8 to 1.26), made again EXACTLY from its content (dgofl.h):
+ *                  the body is varints, DGOFL_VERSION, the level plus 2 (0 for -2 ... 11 for 9), the stream's content
+ *                  size and its own size; then the tail. Parameters only. Only vgu_decode_exact_with writes it
+ *                  (arc-deflatezoo, 12-28).
+ *   7  VGU_IZIP    a stream Info-ZIP's deflate made (dizip.h), made again exactly: varints DIZIP_VERSION, level, hash bits,
+ *                  literal buffer bits, DEFL_UNDETERM, 16-bit first read, lazy at every level (Wise's), the content size
+ *                  and the stream's size; the tail.
+ *   8  VGU_MSZIP   an MSZIP block Microsoft's compressor made (dizip.h, ms), made again exactly from the block before it
+ *                  (its 32768 bytes of history, or none for a folder's first block): varints DIZIP_VERSION, the content
+ *                  size, the stream's size; the tail. Only vgu_decode_exact_with writes kinds 7 and 8.
  *
  * So token units and family units sit side by side in one record, and a later kind can join them. Decode tries the
  * family first when it is given a search (zfamily.h), and falls back to tokens when no setting gives the stream bit for
@@ -150,7 +160,7 @@ int vgd_cursor_read(vgd_cursor *c, uint64_t off, void *buf, size_t n, char *err,
  * code smaller than tokens). Builds before kind 3 (or 4) refuse a record that has one (vgu_check). The container keeps, per
  * unit, where its record bytes are, its range's size and its stream's size (the tail is the difference), and a token
  * unit's checkpoints. */
-enum { VGU_TOKENS = 1, VGU_FAMILY = 2, VGU_MODEL = 3, VGU_7Z = 4, VGU_7ZX = 5 };
+enum { VGU_TOKENS = 1, VGU_FAMILY = 2, VGU_MODEL = 3, VGU_7Z = 4, VGU_7ZX = 5, VGU_GOFL = 6, VGU_IZIP = 7, VGU_MSZIP = 8 };
 
 typedef struct vgz_search vgz_search;   /* zfamily.h */
 
@@ -197,6 +207,23 @@ int vgu_decode_exact(const vgu_decode_args *a, vgu_decode_result *res, char *err
  * the stream from its start and keeps copies of its encoder's state in memory to go back to (d7zx_save). */
 int vgu_decode_exact_7z(const vgu_decode_args *a, vgu_decode_result *res, char *err, size_t errlen);
 
+/* EXACT ONLY, with the exact encoders a caller names (arc-deflatezoo, 12-28): the zlib family first (a->search must be
+ * given), then, for a stream without history, each encoder of `encoders` that might have made it:
+ *   VGU_X_7Z  7-Zip's Deflate, exactly as vgu_decode_exact_7z tries it (unit kind 5);
+ *   VGU_X_GO  Go's compress/flate (dgofl.h, unit kind 6), at levels 6, 9, 1, 5, 4, 7, 8, 3, 2, -2 and 0 in that order,
+ *             each until its first byte that is not the stream's; tried only when the stream ends as Go's Close ends
+ *             every stream (its last four bytes 00 00 FF FF, an empty stored block), and then before 7-Zip.
+ * The first that makes the whole stream bit for bit is the unit; any other stream is refused, as by vgu_decode_exact.
+ * vgu_decode_exact_with(a, VGU_X_7Z, ...) is vgu_decode_exact_7z, unit for unit. */
+#define VGU_X_7Z 1u
+#define VGU_X_GO 2u
+#define VGU_X_IZIP 4u   /* Info-ZIP's deflate (unit kind 7), for a stream without history: its level 5 MEDIUM_MEM DEFL_UNDETERM setting before 7-Zip's, the others after */
+#define VGU_X_MS 8u     /* Microsoft's MSZIP (unit kind 8) for a block with 32768 bytes of history or none; the only
+                           encoder tried after the family for such a block */
+#define VGU_X_MS_FIRST 16u /* with VGU_X_MS: MSZIP before the family (a CAB folder whose block before was Microsoft's;
+                              the unit is the same whichever comes first, unless both make the stream) */
+int vgu_decode_exact_with(const vgu_decode_args *a, unsigned encoders, vgu_decode_result *res, char *err, size_t errlen);
+
 /* Where a unit is, for an encoder. */
 typedef struct vgu_unit {
     uint64_t rec_at, rec_end;          /* the unit's record bytes */
@@ -225,7 +252,8 @@ int vgu_cursor_read(vgu_cursor *c, uint64_t off, void *buf, size_t n, char *err,
 
 /* RECORD_KEPT (vgplugin.h's record_kept) of a unit: of the unit's n record bytes at rec_at, how many are kept. A
  * VGU_FAMILY unit is exact (a setting and checks: parameters only): 0, and so is a VGU_7ZX unit (7-Zip's Deflate made
- * again exactly: four parameters and two sizes). A VGU_TOKENS, VGU_MODEL or VGU_7Z unit keeps the
+ * again exactly: four parameters and two sizes), and so is a VGU_GOFL unit (Go's compress/flate: its level and two
+ * sizes). A VGU_TOKENS, VGU_MODEL or VGU_7Z unit keeps the
  * stream's tokens, a model's corrections or 7-Zip's emulation's corrections: all n bytes (its tail, the bytes after the
  * stream, rides with it: callers that know the tail's length subtract it themselves when they want to). UINT64_MAX:
  * n is 0, the byte does not read, or it is no unit kind. (reckept.c) */

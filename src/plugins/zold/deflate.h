@@ -291,6 +291,13 @@ typedef struct internal_state {
     /* VidyaGod: 1 caps longest_match's nice_match to the input left (zlib 1.1 and later), 0 does not (zlib 1.0);
      * set by zold.c after deflateInit2, copied by deflateCopy with the rest of the state */
 
+    int vg_nil1;
+    /* VidyaGod: 1 makes the string at window index 0 matchable, as Microsoft's deflate does (zold.c): the hash heads and
+     * chains hold a position plus one, so 0 still says "none" and index 0 is 1; set by zold.c after deflateInit2 */
+
+    int vg_notrunc;
+    /* VidyaGod: 1 leaves out zlib 1.0's block truncation (trees.inc), as zlib 1.2 and later do; set by zold.c */
+
 } FAR deflate_state;
 
 /* Output a byte on the stream.

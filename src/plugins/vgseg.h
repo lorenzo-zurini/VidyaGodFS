@@ -107,7 +107,8 @@ int vgs_decode(const vg_reader *c, const vgs_plan *plan, const char *magic, cons
 /* The same, a Yaz0 stream's ops kept as the LZ model's body (lzmodel.h; flag 128) when lzmodel's bit 0 is set and the
  * body is smaller than them, and (lzmodel's bit 1) a stream Nintendo's Wii U / Switch encoder makes again kept as no
  * ops at all (yaz0nx.h; flag 256): a plugin's later version, whose record's magic is its own (the readers read the
- * flags always). */
+ * flags always). lzmodel's bit 2 (arc-deflatezoo): ZLIB and DEFLATE pieces exact only, by vgu_decode_exact_with with the
+ * encoders lzmodel >> 8 names (deflate.h's VGU_X_* bits): a stream none of them makes refuses the container. */
 int vgs_decode_m(const vg_reader *c, const vgs_plan *plan, const char *magic, const char *who, int lzmodel,
                  vg_writer *content, vg_writer *record, vgs_stats *st, char *err, size_t errlen);
 

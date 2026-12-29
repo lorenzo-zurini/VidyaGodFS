@@ -1122,7 +1122,7 @@ int ZLIB_INTERNAL _tr_tally(deflate_state *s, unsigned dist, unsigned lc) {
      * when fewer than half its symbols are matches and an upper bound of its compressed size is under half its input. */
     {
         uInt last_lit = s->sym_next / 3;
-        if ((last_lit & 0xfff) == 0 && s->level > 2) {
+        if ((last_lit & 0xfff) == 0 && s->level > 2 && !s->vg_notrunc) {  /* VidyaGod: not with vg_notrunc */
             ulg out_length = (ulg)last_lit*8L;
             ulg in_length = (ulg)((long)s->strstart - s->block_start);
             int dcode;

@@ -1,4 +1,4 @@
-/* rfa.c - the RFA format plugin, versions 1 and 2 (vgplugin.h): the .rfa archives of DICE's Refractor engine (Battlefield
+/* rfa.c - the RFA format plugin, versions 1, 2 and 3 (vgplugin.h): the .rfa archives of DICE's Refractor engine (Battlefield
  * 1942 and its expansions, Battlefield Vietnam). Segments, record and listing: segrec.h. It reads no side inputs.
  *
  * THE FORMAT. The directory's offset (32-bit), a flag word (1: the files are compressed, 0: stored), then the files' data
@@ -18,9 +18,22 @@
  * segment's decoded bytes does not guess, a few percent of the ops), its ops when the model does not make it or they
  * are smaller (kind LZO). Its trailer's magic is VGRFARC2; each version refuses the other's records, and version 1 is unchanged.
  *
+ * VERSION 3 (arc-lzo8, 12-28; the no fallback ruling). RECORD LAYOUT RFA/3 (trailer magic "VGRFARC3"): SR_RAW,
+ * SR_STORED and two coded kinds with NO record bytes: K3_L8N (3): an LZO1X segment as lzo1x_999 at level 8 makes it with
+ * no optimize pass (lzo999's exact V8N: DICE's tools called LZO's default lzo1x_999_compress; found with LZO's releases
+ * run as black boxes, lzo999.h); K3_L8 (4): level 8 + lzo1x_optimize (lzo999 V8; none met, kept for a file packed so).
+ * Versions 1 and 2's exact paths are carried: raw parts (header, gaps, segment tables, directory), stored files of a
+ * stored archive, and a segment kept as it is when its two sizes are equal and it is not an LZO1X stream of them. Their
+ * ops and model are gone: an LZO1X segment neither level 8 encoder makes exactly REFUSES the archive (a gap: the decode
+ * counts them all and names the count). Its encoder refuses a record holding an SR_KEEP segment. Versions 1 and 2 are
+ * unchanged and read only their own layouts; version 3 reads only RFA/3.
+ *
+ * Seeking: a segment is made again whole from its decoded bytes (at most 32 KiB in the archives met).
+ *
  * Bounds: a directory of at most 256 MiB, a segment of at most 1 MiB stored and decoded.
  */
 #include "lzmodel.h"
+#include "lzo999.h"
 #include "lztok.h"
 #include "segrec.h"
 #include "vgplugin.h"
@@ -180,6 +193,49 @@ static void g_free(void *state) { lzm_ctx_free(state); }
 static const sr_plugin SP = { "rfa", { 'V', 'G', 'R', 'F', 'A', 'R', 'C', '1' }, 1, gen, NULL, NULL, g_check };
 static const sr_plugin SP2 = { "rfa", { 'V', 'G', 'R', 'F', 'A', 'R', 'C', '2' }, 2, gen, g_new, g_free, g_check };
 
+/* version 3 (arc-lzo8): lzo999 level 8, without (K3_L8N) or with (K3_L8) the optimize pass; no record bytes */
+enum { K3_L8N = SR_CODED, K3_L8 = SR_CODED + 1 };
+typedef struct g3 { lzo999 *l8n, *l8; } g3;
+
+static int g3_check(const sr_seg *s, char *err, size_t errlen)
+{
+    int ok = (s->kind == K3_L8N || s->kind == K3_L8) && s->arg == 0 && s->r_n == 0 && s->n <= SR_MAX_SEG && s->c_n <= SEG_MAX && s->n <= SEG_MAX;
+    if (!ok) sr_seterr(err, errlen, "rfa: a segment's sizes do not fit its kind");
+    return ok ? VG_OK : VG_ERR;
+}
+
+static int gen3(void *state, sr_src *src, uint64_t i, const sr_seg *s, const unsigned char *content, const unsigned char *rec,
+                unsigned char *out, char *err, size_t errlen)
+{
+    (void)src; (void)i; (void)rec;
+    g3 *g = state;
+    if (lzo999_build(s->kind == K3_L8 ? g->l8 : g->l8n, content, (size_t)s->c_n, NULL, 0, out, (size_t)s->n) != s->n) {
+        sr_seterr(err, errlen, "rfa: an LZO1X segment is not made again by lzo999 (%s)", s->kind == K3_L8 ? "level 8" : "level 8, no optimize");
+        return VG_ERR;
+    }
+    return VG_OK;
+}
+
+static void g3_free(void *state)
+{
+    g3 *g = state;
+    if (g) { lzo999_free(g->l8n); lzo999_free(g->l8); free(g); }
+}
+
+static void *g3_new(const unsigned char *head, size_t head_n, char *err, size_t errlen)
+{
+    (void)head;
+    if (head_n) { sr_seterr(err, errlen, "rfa: the record's head does not read"); return NULL; }
+    g3 *g = calloc(1, sizeof *g);
+    if (g) { g->l8n = lzo999_new(); g->l8 = lzo999_new(); }
+    if (!g || !g->l8n || !g->l8 || lzo999_variant(g->l8n, LZO999_1X, LZO999_V8N) || lzo999_variant(g->l8, LZO999_1X, LZO999_V8)) {
+        g3_free(g); sr_seterr(err, errlen, "rfa: out of memory"); return NULL;
+    }
+    return g;
+}
+
+static const sr_plugin SP3 = { "rfa", { 'V', 'G', 'R', 'F', 'A', 'R', 'C', '3' }, 3, gen3, g3_new, g3_free, g3_check };
+
 /* ---- the calls ------------------------------------------------------------------------------------------------------- */
 
 /* The header, and the directory's first file as list reads it: its name (no control byte) and its sizes and offset as
@@ -323,6 +379,101 @@ done:
     return rc;
 }
 
+/* version 3: every LZO1X segment by lzo999 level 8 (no optimize, then with it), or the archive is refused; the gaps are
+ * all counted first (nothing is written once one is found) */
+static int rfa3_decode(const vg_reader *c, vg_writer *content, vg_writer *record, char *err, size_t errlen)
+{
+    rarc a;
+    if (ropen(&a, c, err, errlen) != VG_OK) return VG_ERR;
+    int rc = VG_ERR;
+    uint64_t n8n = 0, n8 = 0, nraw = 0, nstored = 0, nlzo = 0, ngap = 0, gapbytes = 0;
+    unsigned char *src = NULL, *dec = NULL, *ops = NULL;
+    size_t cap = 0;
+    sr_build *b = sr_build_new(&SP3, content, record, NULL, 0, err, errlen);
+    if (!b) goto done;
+    dec = malloc(SEG_MAX);
+    ops = malloc(SEG_MAX);
+    if (!dec || !ops) { sr_seterr(err, errlen, "rfa: out of memory"); goto done; }
+    uint64_t pos = 0;
+    for (size_t i = 0; i < a.np; ++i) {
+        const rpiece *q = &a.p[i];
+        if (!ngap && sr_raw(b, c, pos, q->off - pos, err, errlen) != VG_OK) goto done;
+        pos = q->off + q->cs;
+        if (a.flag == 0) {
+            if (!ngap && sr_stored(b, c, q->off, q->cs, err, errlen) != VG_OK) goto done;
+            ++nstored;
+            continue;
+        }
+        if (q->cs > cap) {
+            free(src);
+            cap = (size_t)q->cs;
+            src = malloc(cap);
+            if (!src) { cap = 0; sr_seterr(err, errlen, "rfa: out of memory"); goto done; }
+        }
+        if (sr_rd(c, q->off, src, (size_t)q->cs) != VG_OK) { sr_seterr(err, errlen, "rfa: the archive does not read"); goto done; }
+        if (q->cs < 4) { sr_seterr(err, errlen, "rfa: the file at %llu has no room for its segment table", (unsigned long long)q->off); goto done; }
+        uint64_t ns = rd32(src), table = 4 + 12 * ns;
+        if (table > q->cs) { sr_seterr(err, errlen, "rfa: the file at %llu has no room for its segment table", (unsigned long long)q->off); goto done; }
+        if (!ngap && sr_raw(b, c, q->off, table, err, errlen) != VG_OK) goto done;
+        uint64_t at = table, made = 0;
+        for (uint64_t k = 0; k < ns; ++k) {
+            const unsigned char *t = src + 4 + 12 * k;
+            uint64_t scs = rd32(t), sus = rd32(t + 4), so = rd32(t + 8);
+            if (so != at - table || scs > q->cs - at || sus > q->us - made || scs > SEG_MAX || sus > SEG_MAX) {
+                sr_seterr(err, errlen, "rfa: the file at %llu's segments do not fit it", (unsigned long long)q->off); goto done;
+            }
+            size_t on = 0, used = 0;
+            uint64_t got = 0;
+            char e2[256];
+            int lzo = lzt_lzo1x_split(src + at, (size_t)scs, dec, 0, sus, ops, &on, &got, &used, e2, sizeof e2) == 0 && got == sus && used == scs;
+            if (lzo) {
+                ++nlzo;
+                uint32_t kind = K3_L8N;
+                int r = sr_check(b, sr_build_count(b), K3_L8N, 0, src + at, scs, dec, sus, NULL, 0, err, errlen);
+                if (r == 0) { kind = K3_L8; r = sr_check(b, sr_build_count(b), K3_L8, 0, src + at, scs, dec, sus, NULL, 0, err, errlen); }
+                if (r < 0) goto done;
+                if (!r) { ++ngap; gapbytes += scs; }   /* (counted, then refused: no stream is kept) */
+                else {
+                    if (!ngap && sr_put(b, kind, 0, scs, dec, sus, NULL, 0, err, errlen) != VG_OK) goto done;
+                    if (kind == K3_L8N) ++n8n; else ++n8;
+                }
+            } else if (scs == sus) {
+                if (!ngap && sr_stored(b, c, q->off + at, scs, err, errlen) != VG_OK) goto done;
+                ++nraw;
+            } else {
+                sr_seterr(err, errlen, "rfa: a segment of the file at %llu does not decode: %s", (unsigned long long)q->off, e2); goto done;
+            }
+            at += scs;
+            made += sus;
+        }
+        if (at != q->cs || made != q->us) { sr_seterr(err, errlen, "rfa: the file at %llu's segments do not add up to its sizes", (unsigned long long)q->off); goto done; }
+    }
+    if (ngap) {
+        sr_seterr(err, errlen, "rfa: %llu of %llu LZO1X segments (%llu bytes) are made exactly by no encoder of version 3 (gaps: neither lzo999 level 8 "
+                  "without nor with optimize); %llu by level 8 without optimize, %llu with it", (unsigned long long)ngap, (unsigned long long)nlzo,
+                  (unsigned long long)gapbytes, (unsigned long long)n8n, (unsigned long long)n8);
+        goto done;
+    }
+    if (sr_raw(b, c, pos, c->size - pos, err, errlen) != VG_OK) goto done;
+    rc = sr_finish(b, c->size, err, errlen);
+    if (rc == VG_OK)
+        sr_seterr(err, errlen, "rfa: %llu LZO1X segments by lzo999 level 8 without optimize, %llu with it, %llu segments stored, %llu files stored",
+                  (unsigned long long)n8n, (unsigned long long)n8, (unsigned long long)nraw, (unsigned long long)nstored);
+done:
+    sr_build_free(b);
+    free(src); free(dec); free(ops);
+    rfree(&a);
+    return rc;
+}
+
+static uint64_t rfa3_encoded_size(const vg_reader *content, const vg_reader *record, char *err, size_t errlen) { return sr_encoded_size(&SP3, content, record, err, errlen); }
+static void *rfa3_encoder_open(const vg_reader *content, const vg_reader *record, char *err, size_t errlen)
+{
+    sr_enc *e = sr_enc_open(&SP3, content, record, err, errlen);
+    if (e && sr_enc_kept(e)) { sr_enc_close(e); sr_seterr(err, errlen, "rfa: an RFA/3 record keeps no bytes (it holds a kept segment)"); return NULL; }
+    return e;
+}
+
 static int rfa_decode(const vg_reader *c, vg_writer *content, vg_writer *record, char *err, size_t errlen) { return rfa_decode_v(c, 0, content, record, err, errlen); }
 static int rfa2_decode(const vg_reader *c, vg_writer *content, vg_writer *record, char *err, size_t errlen) { return rfa_decode_v(c, 1, content, record, err, errlen); }
 static uint64_t rfa_encoded_size(const vg_reader *content, const vg_reader *record, char *err, size_t errlen) { return sr_encoded_size(&SP, content, record, err, errlen); }
@@ -355,3 +506,18 @@ const vg_plugin vg_plugin_rfa2 = {
 /* ---- record_kept (vgplugin.h): LZO keeps a segment's ops, LZM the model's body; SR_KEEP its bytes ---- */
 static uint64_t rfa_record_kept(const vg_reader *record) { return sr_record_kept(&SP, record, 0, NULL); }
 static uint64_t rfa2_record_kept(const vg_reader *record) { return sr_record_kept(&SP2, record, 0, NULL); }
+
+/* ---- arc-lzo8 (12-28): exact encoders only, no fallback ---- */
+static uint64_t rfa3_record_kept(const vg_reader *record)
+{
+    return sr_record_kept(&SP3, record, 1u << (K3_L8N - SR_CODED) | 1u << (K3_L8 - SR_CODED), NULL);   /* (both kinds exact, no record bytes) */
+}
+
+const vg_plugin vg_plugin_rfa3 = {
+    VG_PLUGIN_ABI, "RFA", 3,
+    "Refractor archive (Battlefield 1942, Vietnam): LZO1X segments made exactly as lzo1x_999 level 8 makes them (lzo999 V8N, clean room); "
+    "no fallback; record RFA/3",
+    rfa_recognise, rfa_list, rfa3_decode, rfa3_encoded_size, rfa3_encoder_open, rfa_encode, rfa_encoder_close,
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = rfa3_record_kept
+};

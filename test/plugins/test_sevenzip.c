@@ -23,8 +23,15 @@
  * encrypted encoded header) are refused as encrypted; an ID one byte off is not; without encryption its content and
  * record are version 4's.
  *
+ * Version 6 (arc-lzmazoo; case_v6): known answers of 7-Zip 2.30 beta 28's -m0=LZMA:a=2:mf=bt4b:fb=255 (lzmaenc.h's
+ * lzma_7z230max_encode) of four generated inputs (one with the shape of FEAD's jump stream where 2.30 tries match +
+ * literal + rep0 after a shorter length); a plain LZMA folder and a BCJ2 folder (FEAD's NoShrink payloads' shape)
+ * in that mode made again with records of layout only (record_kept 0, "VGSEVZ06"), where version 5 keeps them; a folder
+ * no setting makes refuses the archive (no fallback; version 5 keeps it); version 3's and 4's exact cases under version
+ * 6; each version refuses the other's records. SEVENZIP_V6_ONLY: those alone.
+ *
  * Extra arguments are real .7z files (or path:offset:size ranges) to code too (read only, with version 2; with
- * SEVENZIP_VERSION=3, 4 or 5, that version).
+ * SEVENZIP_VERSION=3, 4, 5 or 6, that version; SEVENZIP_RANGES: how many random ranges, 20).
  */
 #include "plist.h"
 #include "bcj.h"
@@ -401,7 +408,8 @@ static void lzma1x(ptest_buf *o, unsigned char props[5], const unsigned char *d,
 {
     size_t cap = n + n / 2 + 1024, ol = cap;
     unsigned char *t = malloc(cap);
-    CHECK((sdk4 ? lzma_sdk4_encode : lzma_sdk920_encode)(d, n, 1u << 20, lc, lp, 2, fb, 1, 1, hash, 0, props, t, &ol) == 0);
+    if (sdk4 == 3) CHECK(lzma_7z230max_encode(d, n, 1u << 20, lc, lp, 2, fb, 0, props, t, &ol) == 0);   /* (version 6: 7-Zip 2.30's max mode) */
+    else CHECK((sdk4 ? lzma_sdk4_encode : lzma_sdk920_encode)(d, n, 1u << 20, lc, lp, 2, fb, 1, 1, hash, 0, props, t, &ol) == 0);
     b_put(o, t, ol);
     free(t);
 }
@@ -435,12 +443,17 @@ static void case_bcj2(const vg_plugin *P2, const vg_plugin *P3, int how)
     ptest_buf pm = { 0 }, pc = { 0 }, pj = { 0 };
     unsigned char prm[5], prc[5], prj[5];
     int s4 = how == 3 || how == 5;
+    const int m230 = how == 6;   /* (version 6: the three streams in 7-Zip 2.30's max mode, fb 255, lc3 lp0: FEAD's NoShrink payloads) */
     if (how == 5) lzma1mt(&pm, prm, o.main_, o.mainn, 1u << 16, 64, 1, 2);   /* (7-Zip 4.x's main stream on two finder threads) */
+    else if (m230) lzma1x(&pm, prm, o.main_, o.mainn, 3, 0, 255, 4, 3);
     else lzma1x(&pm, prm, o.main_, o.mainn, 3, 0, how == 2 ? 100 : 64, 4, s4);
     /* (call and jump: 9.x at fb 128 BT4; 4.x at fb 64 BT2; how 4: 9.x at fb 64 BT2, lc3 lp0 as 7-Zip 9.x writes them too) */
     const int cfb = s4 || how == 4 ? 64 : 128, chb = s4 || how == 4 ? 2 : 4, clc = how == 4 ? 3 : 0, clp = how == 4 ? 0 : 2;
-    lzma1x(&pc, prc, o.call, o.calln, clc, clp, cfb, chb, s4);
-    lzma1x(&pj, prj, o.jump, o.jumpn, clc, clp, cfb, chb, s4);
+    if (m230) { lzma1x(&pc, prc, o.call, o.calln, 3, 0, 255, 4, 3); lzma1x(&pj, prj, o.jump, o.jumpn, 3, 0, 255, 4, 3); }
+    else {
+        lzma1x(&pc, prc, o.call, o.calln, clc, clp, cfb, chb, s4);
+        lzma1x(&pj, prj, o.jump, o.jumpn, clc, clp, cfb, chb, s4);
+    }
     ptest_buf a = { 0 };
     b_put(&a, "7z\xBC\xAF\x27\x1C", 6); b_zeros(&a, 26);
     b_put(&a, pm.p, pm.n); b_put(&a, pc.p, pc.n); b_put(&a, pj.p, pj.n); b_put(&a, o.rc, o.rcn);
@@ -471,13 +484,21 @@ static void case_bcj2(const vg_plugin *P2, const vg_plugin *P3, int how)
     CHECK(ps_decode(P2, a.p, a.n, &c, &r, err) != VG_OK);
     free(c.p); free(r.p);
     char what[96];
-    snprintf(what, sizeof what, "version %d: a BCJ2 folder (%s)", how == 5 ? 4 : 3, how == 0 ? "7-Zip 9.x" : how == 1 ? "an exception" : how == 2 ? "a stream kept" : how == 3 ? "7-Zip 4.x" : how == 5 ? "7-Zip 4.x, its main stream on two finder threads" : "the first file's size unknown");
+    snprintf(what, sizeof what, "version %d: a BCJ2 folder (%s)", how == 6 ? 6 : how == 5 ? 4 : 3, how == 0 ? "7-Zip 9.x" : how == 1 ? "an exception" : how == 2 ? "a stream kept" : how == 3 ? "7-Zip 4.x" : how == 5 ? "7-Zip 4.x, its main stream on two finder threads" : how == 6 ? "7-Zip 2.30's max mode" : "the first file's size unknown");
+    if (how == 6) {   /* version 5 keeps the three streams; version 6 makes them, its record of layout only */
+        const vg_plugin *P5 = vg_plugin_find("SEVENZIP", 5);
+        CHECK(ps_decode(P5, a.p, a.n, &c, &r, err) == VG_OK && r.n > pm.n + pc.n + pj.n);
+        free(c.p); free(r.p);
+    }
     if (how == 5) {   /* version 3 keeps the main stream */
         CHECK(ps_decode(P3, a.p, a.n, &c, &r, err) == VG_OK && r.n > pm.n);
         free(c.p); free(r.p);
         P3 = vg_plugin_find("SEVENZIP", 4);
     }
-    if (ps_round_trip(P3, what, a.p, a.n, &c, &r, 20)) {
+    if (how == 2 && P3->version >= 6) {   /* (version 6: a stream no setting makes refuses the archive; no B_KEPT) */
+        CHECK(ps_decode(P3, a.p, a.n, &c, &r, err) == VG_ERR && strstr(err, "a plugin gap"));
+        free(c.p); free(r.p);
+    } else if (ps_round_trip(P3, what, a.p, a.n, &c, &r, 20)) {
         CHECK(c.n == n && memcmp(c.p, in, n) == 0);
         fprintf(stderr, "  %zu bytes, record %zu (main stream %zu)\n", a.n, r.n, pm.n);
         if (how == 2) CHECK(r.n > pm.n && r.n < pm.n + 1000);
@@ -802,13 +823,216 @@ static void case_aes(const vg_plugin *P4, const vg_plugin *P5)
     free(t); free(r);
 }
 
+/* (version 6) the inputs 7-Zip 2.30 beta 28 coded below: kind 0 words and records with short runs of zeros, 3 the same with
+ * long runs of zeros (100 to 700) whose ends repeat earlier bytes, 4 copies of earlier stretches (40 to 400 bytes) with a
+ * byte or two changed */
+static unsigned char *k30_input(int kind, size_t n, uint32_t seed)
+{
+    static const char *const W[] = { "the ", "game ", "setup ", "data\\", "file ", "install ", "Program ", "Files ", "sound ", "level ",
+                                     "texture", ".dll", ".exe", "\r\n", "uninstall ", "registry ", "key ", "value ", "%s ", "0x" };
+    unsigned char *d = calloc(n + 1, 1);
+    uint32_t rs = seed;
+#define RND() (rs = rs * 1103515245u + 12345u, rs >> 16)
+    size_t i = 0;
+    while (i < n) {
+        const uint32_t k = RND() % 10;
+        if (kind == 4 && i > 3000 && k < 3) {
+            const size_t back = 500 + RND() % (i - 1000), l = 40 + RND() % 360, s0 = i;
+            for (size_t j = 0; j < l && i < n; ++j) { d[i] = d[i - back]; i++; }
+            for (unsigned x = 0, nx = 1 + RND() % 2; x < nx && i > s0; ++x) {   /* (the value drawn before its place) */
+                const unsigned char v = (unsigned char)(1 + RND() % 255);
+                d[s0 + RND() % (i - s0)] ^= v;
+            }
+            continue;
+        }
+        if (kind == 3 && k == 9 && i > 2000) {
+            const size_t l = 100 + RND() % 600;
+            for (size_t j = 0; j < l && i < n; ++j) d[i++] = 0;
+            const size_t back = 1 + RND() % (i - 1000), t = 4 + RND() % 12;
+            for (size_t j = 0; j < t && i < n; ++j) { d[i] = d[i - back] ? d[i - back] : 1; i++; }
+            continue;
+        }
+        if (k < 5) { const char *w = W[RND() % 20]; const size_t l = strlen(w); for (size_t j = 0; j < l && i < n; ++j) d[i++] = (unsigned char)w[j]; }
+        else if (k < 7) { const uint32_t x = RND(); for (int j = 0; j < 8 && i < n; ++j) d[i++] = (unsigned char)(j < 2 ? x >> (8 * j) : j == 4 ? 0x40 : 0); }
+        else if (k < 8 && i > 300) {
+            const size_t back = 1 + RND() % (i < 4000 ? i - 1 : 4000), l = 3 + RND() % 40;
+            for (size_t j = 0; j < l && i < n; ++j) { d[i] = d[i - back]; i++; }
+        }
+        else if (k < 9) { const size_t l = 1 + RND() % 20; for (size_t j = 0; j < l && i < n; ++j) d[i++] = 0; }
+        else d[i++] = (unsigned char)RND();
+    }
+#undef RND
+    return d;
+}
+/* (version 6) the shape of FEAD's jump stream where 7-Zip 2.30 tries match + literal + rep0 after a length shorter than
+ * the match's longest (at 890,251 it codes a match of 4 at distance 20,240, a literal and rep0 2 where the match is 7
+ * long: length 4's distance prices know far slots, length 7's do not). Two kinds of 4-byte records: random ones, half
+ * of which repeat a random one 16 to 32 KB back (far matches of exactly 4), and "a 02 C0 b" ones (literal, rep0 2,
+ * literal: rep0 2 is cheap); 1 in 50 steps copies 7 bytes from 16 KB back or more where two "02 C0" records follow each
+ * other (a lone 7-byte match that a match of 4, a literal and rep0 2 undercut). */
+static unsigned char *j30_input(size_t n, uint32_t seed)
+{
+    unsigned char *d = calloc(n + 16, 1);
+    size_t *ra = malloc(sizeof(size_t) * (n / 4 + 1)), *bb = malloc(sizeof(size_t) * (n / 4 + 1)), na = 0, nb = 0, i = 0, lastbat = 0;
+    int lastb = 0;
+    uint32_t rs = seed;
+#define RND() (rs = rs * 1103515245u + 12345u, rs >> 16)
+    while (i + 8 < n) {
+        const uint32_t k = RND() % 50;
+        if (k == 0 && nb > 16) {
+            const size_t q = bb[nb - 1 - RND() % (nb < 64 ? nb : 64)], back = i - q;
+            if (back >= 16384) {
+                for (int j = 0; j < 7; ++j) { d[i] = d[i - back]; i++; }
+                const unsigned char b = (unsigned char)RND();
+                d[i] = b == d[i - back] ? (unsigned char)(b + 1) : b;
+                i++;
+                lastb = 0;
+                continue;
+            }
+        }
+        const uint32_t m = RND() % 4;
+        if (m == 0 && na > 16) {
+            const size_t q = ra[RND() % na];
+            if (i - q >= 16384 && i - q < 32768) { for (int j = 0; j < 4; ++j) { d[i] = d[q + j]; i++; } lastb = 0; continue; }
+        }
+        if (m <= 1) { ra[na++] = i; for (int j = 0; j < 4; ++j) d[i++] = (unsigned char)RND(); lastb = 0; continue; }
+        if (lastb) bb[nb++] = lastbat;
+        lastb = 1; lastbat = i;
+        const unsigned char a = (unsigned char)RND(), z = (unsigned char)RND();
+        d[i++] = a; d[i++] = 0x02; d[i++] = 0xC0; d[i++] = z;
+    }
+#undef RND
+    free(ra); free(bb);
+    return d;
+}
+static uint64_t fnv64(const unsigned char *p, size_t n) { uint64_t h = 0xcbf29ce484222325ull; for (size_t i = 0; i < n; ++i) { h ^= p[i]; h *= 0x100000001b3ull; } return h; }
+
+/* (version 6) 7-Zip 2.30's max mode: known answers, a plain LZMA folder, a BCJ2 folder, a folder no setting makes */
+static void case_v6(const vg_plugin *P5, const vg_plugin *P6)
+{
+    char err[256] = "";
+    /* 7-Zip 2.30 beta 28's 7za a -m0=LZMA:a=2:mf=bt4b:fb=255:d=20 of k30_input: its raw streams. The long zero runs show
+     * its taking a match only when longer than the fast bytes and its cut of 255; the changed copies its match + literal
+     * + rep0 within the fast bytes; the short input the first byte counted towards the distance prices' refresh; all of
+     * them its price table. */
+    static const struct { int kind; uint32_t n, seed; size_t len; uint64_t h; } K[] = {
+        { 3, 60000, 1, 3404, 0xb134e825dd7284f7ull }, { 4, 100000, 2, 5832, 0x49bf13104bdcdfd6ull }, { 0, 3000, 5, 879, 0x383f727910fe2a39ull },
+    };
+    for (size_t k = 0; k < sizeof K / sizeof K[0]; ++k) {
+        unsigned char *d = k30_input(K[k].kind, K[k].n, K[k].seed), pr[5];
+        size_t on = K[k].n + 4096;
+        unsigned char *z = malloc(on);
+        CHECK(lzma_7z230max_encode(d, K[k].n, 1u << 20, 3, 0, 2, 255, 0, pr, z, &on) == 0);
+        const int ka = on == K[k].len && fnv64(z, on) == K[k].h;
+        CHECK(ka);
+        if (!ka) fprintf(stderr, "  known answer %zu: %zu bytes, %016llx\n", k, on, (unsigned long long)fnv64(z, on));
+        free(d); free(z);
+    }
+    /* and of j30_input(100000, 3): match + literal + rep0 after every length (without it, our stream differs) */
+    {
+        unsigned char *d = j30_input(100000, 3), pr[5];
+        size_t on = 100000 + 4096;
+        unsigned char *z = malloc(on);
+        CHECK(lzma_7z230max_encode(d, 100000, 1u << 20, 3, 0, 2, 255, 0, pr, z, &on) == 0);
+        const int ka = on == 79852 && fnv64(z, on) == 0x57ed8a52a6992692ull;
+        CHECK(ka);
+        if (!ka) fprintf(stderr, "  known answer j30: %zu bytes, %016llx\n", on, (unsigned long long)fnv64(z, on));
+        free(d); free(z);
+    }
+    /* a plain LZMA folder in 2.30's max mode: version 6 makes it again (record of layout only), version 5 keeps it */
+    {
+        unsigned char *d = k30_input(3, 60000, 1);
+        fold F[1];
+        memset(F, 0, sizeof F);
+        F[0].coder = 1; F[0].nprops = 5; lzma1x(&F[0].pack, F[0].props, d, 60000, 3, 0, 255, 4, 3); F[0].unpack = 60000; F[0].nsub = 1;
+        const char *names[] = { "data.bin" };
+        ptest_buf a, c, r, c5, r5;
+        make(&a, F, 1, names, 1, 0, 0);
+        if (ps_round_trip(P6, "version 6: an LZMA folder in 7-Zip 2.30's max mode", a.p, a.n, &c, &r, 20)) {
+            ptest_mem cm, rm;
+            vg_reader cr = ptest_reader(&cm, c.p, c.n), rr = ptest_reader(&rm, r.p, r.n);
+            CHECK(c.n == 60000 && memcmp(c.p, d, 60000) == 0 && r.n < 400 && P6->record_kept(&rr) == 0);
+            CHECK(r.n >= 64 && memcmp(r.p + r.n - 64, "VGSEVZ06", 8) == 0);
+            CHECK(P5->encoder_open(&cr, &rr, err, sizeof err) == NULL);
+            CHECK(ps_decode(P5, a.p, a.n, &c5, &r5, err) == VG_OK && r5.n > F[0].pack.n);   /* version 5: kept */
+            vg_reader cr5 = ptest_reader(&cm, c5.p, c5.n), rr5 = ptest_reader(&rm, r5.p, r5.n);
+            CHECK(P6->encoder_open(&cr5, &rr5, err, sizeof err) == NULL && P6->record_kept(&rr5) == UINT64_MAX);
+            fprintf(stderr, "  %zu bytes, record %zu (version 5's %zu)\n", a.n, r.n, r5.n);
+            ps_hostile_record(P6, &c, &r, a.n, r.n, 60);
+            free(c.p); free(r.p); free(c5.p); free(r5.p);
+        }
+        free(a.p); free(F[0].pack.p); free(d);
+    }
+    /* version 4's settings under version 6: LZMA at -mx7 on two finder threads (an input where the two finders differ),
+     * LZMA at -mx5, a stored folder, LZMA at 7-Zip 4.x's -mx7 */
+    {
+        unsigned char *t = ps_bytes(200000, 0), *m = malloc(8000);
+        const size_t mn = mt_input(m);
+        /* folder 0: long repeats (fast bytes 64 and 65 parse them apart), then the input where the two finders differ, so
+         * that only that setting makes it */
+        const size_t f0 = 60000;
+        unsigned char *l = malloc(f0), *w = k30_input(0, f0, 9);   /* (text: the SDK 4.x's pricing parses it apart too) */
+        memcpy(l, w, f0 - mn);
+        free(w);
+        for (size_t i = 20000; i + 300 < f0 - mn; i += 997) memcpy(l + i, l + i - 15000 + (i % 7), 300);
+        memcpy(l + f0 - mn, m, mn);
+        fold F[4];
+        memset(F, 0, sizeof F);
+        F[0].coder = 1; F[0].nprops = 5; lzma1mt(&F[0].pack, F[0].props, l, f0, 1u << 16, 64, 0, 2); F[0].unpack = f0; F[0].nsub = 1;
+        {
+            ptest_buf q = { 0 }, q2 = { 0 }, q3 = { 0 };
+            unsigned char qp[5];
+            lzma1mt(&q, qp, l, f0, 1u << 16, 64, 0, 1);
+            lzma1mt(&q2, qp, l, f0, 1u << 16, 65, 0, 2);
+            lzma1mt(&q3, qp, l, f0, 1u << 16, 64, 1, 2);
+            CHECK(q.n != F[0].pack.n || memcmp(q.p, F[0].pack.p, q.n));
+            CHECK(q2.n != F[0].pack.n || memcmp(q2.p, F[0].pack.p, q2.n));
+            CHECK(q3.n != F[0].pack.n || memcmp(q3.p, F[0].pack.p, q3.n));
+            free(q.p); free(q2.p); free(q3.p);
+        }
+        F[1].coder = 1; F[1].nprops = 5; lzma1(&F[1].pack, F[1].props, t + 100000, 60000, 32); F[1].unpack = 60000; F[1].nsub = 1;
+        F[2].coder = 0; b_put(&F[2].pack, t + 3, 500); F[2].unpack = 500; F[2].nsub = 1;
+        F[3].coder = 1; F[3].nprops = 5; lzma1x(&F[3].pack, F[3].props, t + 20000, 50000, 3, 0, 64, 4, 1); F[3].unpack = 50000; F[3].nsub = 1;
+        const char *names[] = { "a.bin", "b.bin", "c.txt", "d.bin" };
+        ptest_buf a, c, r;
+        make(&a, F, 4, names, 4, 0, 1);
+        if (ps_round_trip(P6, "version 6: version 4's settings", a.p, a.n, &c, &r, 20)) {
+            ptest_mem rm;
+            vg_reader rr = ptest_reader(&rm, r.p, r.n);
+            CHECK(P6->record_kept(&rr) == 0 && r.n < 600);
+            free(c.p); free(r.p);
+        }
+        free(a.p); for (int k = 0; k < 4; ++k) free(F[k].pack.p); free(t); free(m); free(l);
+    }
+    /* a folder no setting makes (the SDK 9.20 at fast bytes 100): version 6 refuses the archive, version 5 keeps it */
+    {
+        unsigned char *d = k30_input(0, 30000, 7);
+        fold F[1];
+        memset(F, 0, sizeof F);
+        F[0].coder = 1; F[0].nprops = 5; lzma1(&F[0].pack, F[0].props, d, 30000, 100); F[0].unpack = 30000; F[0].nsub = 1;
+        const char *names[] = { "odd.bin" };
+        ptest_buf a, c, r;
+        make(&a, F, 1, names, 1, 0, 0);
+        CHECK(ps_decode(P6, a.p, a.n, &c, &r, err) == VG_ERR && strstr(err, "a plugin gap"));
+        free(c.p); free(r.p);
+        CHECK(ps_decode(P5, a.p, a.n, &c, &r, err) == VG_OK && r.n > F[0].pack.n);
+        free(c.p); free(r.p); free(a.p); free(F[0].pack.p); free(d);
+    }
+}
+
 static void real(const char *spec)
 {
     size_t n;
     unsigned char *a = pl_read_spec(spec, &n);
     if (!a) { fprintf(stderr, "  %s: does not read\n", spec); CHECK(0); return; }
     ptest_buf c, r;
-    if (ps_round_trip(P, spec, a, n, &c, &r, 20)) { fprintf(stderr, "  %s: %zu bytes, content %zu, record %zu\n", spec, n, c.n, r.n); free(c.p); free(r.p); }
+    if (ps_round_trip(P, spec, a, n, &c, &r, getenv("SEVENZIP_RANGES") ? atoi(getenv("SEVENZIP_RANGES")) : 20)) {
+        ptest_mem rm;
+        vg_reader rr = ptest_reader(&rm, r.p, r.n);
+        fprintf(stderr, "  %s: %zu bytes, content %zu, record %zu, kept %llu\n", spec, n, c.n, r.n,
+                P->record_kept ? (unsigned long long)P->record_kept(&rr) : 0ull);
+        free(c.p); free(r.p);
+    }
     free(a);
 }
 
@@ -820,9 +1044,20 @@ int main(int argc, char **argv)
     if (!P1 || !P2 || !P3 || !P4) return PTEST_DONE();
     CHECK(P1->nsides == 0 && P1->decode && P1->encoder_open && P2->nsides == 0 && P2->decode && P2->encoder_open);
     const int ev = getenv("SEVENZIP_VERSION") ? atoi(getenv("SEVENZIP_VERSION")) : 2;
-    P = argc > 1 ? (ev == 5 ? vg_plugin_find("SEVENZIP", 5) : ev == 4 ? P4 : ev == 3 ? P3 : P2) : P1;
+    P = argc > 1 ? (ev == 6 ? vg_plugin_find("SEVENZIP", 6) : ev == 5 ? vg_plugin_find("SEVENZIP", 5) : ev == 4 ? P4 : ev == 3 ? P3 : P2) : P1;
     for (int i = 1; i < argc; ++i) real(argv[i]);
     if (argc > 1) return PTEST_DONE();
+    if (getenv("SEVENZIP_V6_ONLY")) {   /* (version 6's cases alone) */
+        const vg_plugin *P5 = vg_plugin_find("SEVENZIP", 5), *P6 = vg_plugin_find("SEVENZIP", 6);
+        CHECK(P5 && P6 && P6->record_kept);
+        if (P5 && P6 && P6->record_kept) {
+            case_v6(P5, P6);
+            case_bcj2(P2, P6, 6);
+            case_v3(P2, P6);
+            for (int how = 0; how < 5; ++how) case_bcj2(P2, P6, how);
+        }
+        return PTEST_DONE();
+    }
     for (int v = 1; v <= 2; ++v) {
         P = v == 1 ? P1 : P2;
         fprintf(stderr, "version %d: an archive, plain header\n", v);
@@ -855,6 +1090,16 @@ int main(int argc, char **argv)
         fprintf(stderr, "version 5 on version 1's archives\n");
         case_archive(0);
         case_archive(1);
+    }
+    const vg_plugin *P6 = vg_plugin_find("SEVENZIP", 6);
+    CHECK(P6 != NULL && P6->decode && P6->encoder_open && P6->nsides == 0 && P6->record_kept);
+    if (P5 && P6 && P6->record_kept) {
+        fprintf(stderr, "version 6: 7-Zip 2.30's max mode, no fallback\n");
+        case_v6(P5, P6);
+        case_bcj2(P2, P6, 6);
+        fprintf(stderr, "version 6 on version 3's and 4's exact cases\n");
+        case_v3(P2, P6);
+        for (int how = 0; how < 5; ++how) case_bcj2(P2, P6, how);   /* (2: a stream no setting makes, refused by version 6) */
     }
     return PTEST_DONE();
 }

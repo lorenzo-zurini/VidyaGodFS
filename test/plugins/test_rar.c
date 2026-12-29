@@ -20,6 +20,7 @@
 #include "rar3ppm.h"
 #include "rar20.h"
 #include "rarcrypt.h"
+#include "rar29x.h"
 #include "segrec.h"
 
 static const vg_plugin *P, *P1, *P2, *P3, *P4, *P5, *P6, *P7;
@@ -1455,6 +1456,331 @@ static void case_v7_headers(void)
     free(d); free(w.b.p); free(w.out);
 }
 
+/* ---- version 9 (arc-rarexact): WinRAR 3.50-4.11's -m1 made again exactly (rar29x.h) ---------------------------------- */
+
+/* the test contents (mirrored by the script that made the known answers: random runs, copies up to 40,000 bytes back, byte
+ * runs and a repeated phrase, so the stream has every kind of token, crosses 32 KiB reads and ends in the last 273 bytes) */
+static const char X29_PHRASE[] = "The quick brown fox jumps over the lazy dog. RAR archive volume set, WinRAR 3.93 -m1. 0123456789 ";
+static unsigned char *x29_content(size_t n, uint32_t seed)
+{
+    unsigned char *p = malloc(n ? n : 1);
+    uint32_t x = seed;
+#define X29_NX() (x = x * 1103515245u + 12345u, (x >> 16) & 0x7fff)
+    const size_t pl = sizeof X29_PHRASE - 1;
+    size_t i = 0;
+    while (i < n) {
+        uint32_t kind = X29_NX() % 4, len = 1 + X29_NX() % 300;
+        if (len > n - i) len = (uint32_t)(n - i);
+        if (kind == 0 || i < 300) { for (uint32_t k = 0; k < len; ++k) p[i + k] = (unsigned char)(X29_NX() & 0xff); }
+        else if (kind == 1) {
+            size_t lim = i < 40000 ? i : 40000, back = 1 + ((size_t)X29_NX() * 7) % lim;
+            for (uint32_t k = 0; k < len; ++k) p[i + k] = p[i + k - back];
+        } else if (kind == 2) { unsigned char c = (unsigned char)(X29_NX() & 0xff); memset(p + i, c, len); }
+        else { uint32_t o = X29_NX() % (uint32_t)pl; for (uint32_t k = 0; k < len; ++k) p[i + k] = (unsigned char)X29_PHRASE[(o + k) % pl]; }
+        i += len;
+    }
+#undef X29_NX
+    return p;
+}
+
+/* KNOWN ANSWERS: the RAR for Linux, 3.93 ("rar a -m1 -md64"), packed these contents to streams of these lengths and
+ * CRC-32s; 3.50 and 4.10 make the same bytes, 3.10 and 4.20 others */
+static const struct { size_t n; uint32_t seed; size_t pn; uint32_t pcrc; } X29_KA[] = {
+    { 140000, 1, 39666, 0xa8e0db1bu }, { 100, 2, 144, 0x8d74172du }, { 33000, 3, 9768, 0x01f7ac7cu }, { 85536, 4, 27869, 0xcefff1ceu },
+    { 300000, 10, 85446, 0xced7f5f7u }, { 200000, 11, 57294, 0x845f9939u }, { 136072, 12, 40009, 0x1a9d533fu },
+    { 70000, 13 | 0x80000000u, 21524, 0xf4dd860cu },   /* (the window case: copies planted 32,495 and 32,496 bytes back, zeros at the end) */
+};
+
+/* the window case of seed s: x29_content(70000, s) with copies planted exactly 32,495 and 32,496 bytes back and the last
+ * 4 bytes zero (the longest distance -m1 takes, and no match in the last 3 bytes) */
+static unsigned char *x29_window_case(uint32_t s)
+{
+    unsigned char *p = x29_content(70000, s);
+    memcpy(p + 40000, p + 40000 - 32495, 40);
+    memcpy(p + 50000, p + 50000 - 32496, 40);
+    memset(p + 70000 - 4, 0, 4);
+    return p;
+}
+
+/* RAR 4.20's -m1 stream (64 KiB dictionary) of x29_content(3000, 5): another encoder's, which version 9 must refuse */
+static const unsigned char X29_RAR420[] = {
+    0x0c, 0x19, 0x14, 0x1c, 0xc8, 0x93, 0xcd, 0x41, 0x5f, 0x44, 0xd4, 0x40, 0x41, 0x74, 0x28, 0x2a, 0x16, 0x97, 0x7f, 0x02, 0xe9, 0x4e, 0xab, 0x69,
+    0x68, 0x14, 0xe8, 0xa4, 0x2d, 0x0b, 0xa2, 0x46, 0x28, 0xd0, 0x2d, 0x3a, 0x2e, 0xd1, 0x48, 0x12, 0xd6, 0x85, 0x03, 0xf0, 0x5e, 0x83, 0xa2, 0x88,
+    0xa2, 0xd1, 0x1d, 0xd7, 0x61, 0xb1, 0x95, 0x19, 0xb3, 0x74, 0x83, 0x77, 0x75, 0x10, 0x37, 0x69, 0xb0, 0x2d, 0x21, 0x4e, 0xbd, 0x36, 0x11, 0x29,
+    0x6a, 0x28, 0xd4, 0x04, 0xa0, 0xac, 0x2b, 0x12, 0x09, 0x50, 0x28, 0xa2, 0x43, 0xf3, 0xd0, 0x35, 0x19, 0x28, 0x3e, 0xc7, 0xbb, 0xe2, 0xc6, 0x4d,
+    0x63, 0xae, 0x7f, 0x05, 0x99, 0x33, 0x32, 0x66, 0x7f, 0x37, 0xf6, 0x79, 0x73, 0xef, 0xa7, 0x3d, 0x79, 0xcf, 0x1c, 0xf2, 0xfb, 0x92, 0x64, 0xe7,
+    0x8f, 0xd4, 0x7c, 0xce, 0xd4, 0xe5, 0xc1, 0xf2, 0x27, 0x1d, 0xac, 0x99, 0x39, 0xf8, 0xa5, 0x63, 0x32, 0x4a, 0x4c, 0x03, 0x11, 0x9d, 0xfc, 0xd3,
+    0xd5, 0x24, 0x6c, 0xe4, 0xc0, 0x3c, 0x38, 0x22, 0xc3, 0xab, 0xa7, 0x91, 0x11, 0x5f, 0x4f, 0x1d, 0x52, 0x53, 0xa6, 0x65, 0x1a, 0x9e, 0x97, 0xd9,
+    0x6f, 0xf8, 0x2b, 0x5c, 0xae, 0x24, 0xaa, 0x76, 0x85, 0x24, 0xe5, 0x08, 0x28, 0x77, 0x6b, 0x5f, 0xba, 0xff, 0x70, 0x46, 0x9f, 0x05, 0xf0, 0xea,
+    0xd6, 0x9e, 0x3e, 0x2f, 0x06, 0x59, 0x43, 0xf6, 0x79, 0x40, 0xc1, 0x00, 0xca, 0xb8, 0xd8, 0x9b, 0x32, 0xef, 0x6b, 0xd1, 0x68, 0x64, 0x69, 0x47,
+    0xdb, 0x42, 0xb4, 0xd6, 0x78, 0x61, 0xc7, 0xfe, 0x58, 0xd6, 0x8e, 0x71, 0x99, 0x0a, 0xd1, 0xd8, 0x6b, 0x47, 0x8a, 0xf3, 0xa1, 0x4e, 0xb0, 0x8d,
+    0x9a, 0x59, 0x52, 0xa6, 0x2b, 0xaf, 0x15, 0x35, 0x17, 0x93, 0x46, 0x93, 0x84, 0x65, 0xd6, 0x49, 0x8a, 0xec, 0xd0, 0xd8, 0xb5, 0x81, 0xdd, 0x8e,
+    0x92, 0x94, 0x79, 0xdf, 0xfa, 0xca, 0xd2, 0x07, 0x39, 0x4b, 0xc3, 0xdd, 0xc8, 0xc3, 0x60, 0x25, 0x29, 0x91, 0xbd, 0xfe, 0x3f, 0x52, 0x79, 0xd7,
+    0x54, 0xb5, 0x09, 0x5a, 0xf9, 0x2d, 0xa6, 0x3b, 0x1f, 0x5d, 0x5b, 0x7a, 0xce, 0xf0, 0x5d, 0x12, 0xc3, 0x3a, 0x28, 0xe2, 0x07, 0xfe, 0xf6, 0x06,
+    0xdc, 0x83, 0x4b, 0x88, 0x20, 0x6e, 0xbc, 0x80, 0xa7, 0x3c, 0x6d, 0x48, 0xb5, 0xd0, 0x7f, 0x9b, 0xd5, 0x6c, 0x9d, 0xca, 0xfd, 0xfe, 0xd8, 0xf2,
+    0xa7, 0xc1, 0x63, 0x49, 0x45, 0x96, 0x2a, 0x22, 0x13, 0x42, 0x9d, 0x53, 0x8c, 0xcf, 0x6c, 0x6d, 0xe3, 0x14, 0xdc, 0x88, 0x76, 0xd2, 0x48, 0x13,
+    0x77, 0x37, 0x29, 0x59, 0x3c, 0xe8, 0xc6, 0x1e, 0x7c, 0xcd, 0xfa, 0xb1, 0xf7, 0xd8, 0xe7, 0xa9, 0xab, 0x55, 0x65, 0x6b, 0x22, 0x6e, 0xfe, 0xd4,
+    0x5f, 0xbb, 0xab, 0xd0, 0x7e, 0x26, 0xeb, 0xa9, 0x3f, 0xd5, 0x53, 0x87, 0xc0, 0x89, 0xc1, 0xea, 0x47, 0x18, 0x87, 0x0c, 0x08, 0x23, 0x03, 0xf0,
+    0x98, 0x3a, 0x65, 0xc5, 0x17, 0xb7, 0x1a, 0xfa, 0x56, 0xef, 0xa6, 0x13, 0x80, 0xfb, 0x6f, 0x22, 0xdb, 0xa4, 0x1d, 0x7c, 0xa9, 0x7d, 0x53, 0xdc,
+    0xa3, 0x0a, 0x2a, 0xaa, 0xe6, 0xf8, 0x18, 0xbd, 0xd6, 0xfa, 0x20, 0xc2, 0x8d, 0xce, 0x7d, 0x02, 0xd8, 0xef, 0x2f, 0x9e, 0x97, 0x3c, 0x0e, 0x7b,
+    0x29, 0xd4, 0xda, 0x45, 0x3e, 0xa6, 0x06, 0x4b, 0x6a, 0x75, 0x75, 0xe1, 0x18, 0xbd, 0xb7, 0xe9, 0x20, 0x83, 0xed, 0xd5, 0xc4, 0x4a, 0xe8, 0xa7,
+    0xcc, 0xd3, 0xdf, 0xd6, 0x76, 0x41, 0xb8, 0x59, 0x9f, 0x97, 0xf1, 0x30, 0x1d, 0x9b, 0xf6, 0x64, 0x09, 0x99, 0xaf, 0x48, 0xdf, 0xba, 0x72, 0xf9,
+    0xe3, 0x63, 0x5c, 0x5a, 0x38, 0x79, 0x53, 0xe2, 0x2c, 0xdb, 0xc4, 0xf8, 0x25, 0xac, 0x63, 0x7f, 0x1f, 0x1c, 0x32, 0x76, 0x45, 0x72, 0xf8, 0x9b,
+    0x7e, 0x08, 0x5f, 0x4c, 0xf7, 0x70, 0xb0, 0xfa, 0x87, 0xfe, 0x6c, 0x4f, 0x5a, 0x93, 0xa5, 0xa4, 0x1e, 0xa7, 0x0b, 0xcb, 0x5e, 0x15, 0xee, 0x9d,
+    0xa1, 0x7f, 0xf2, 0xb7, 0x73, 0x99, 0x54, 0x46, 0x60, 0x57, 0xa1, 0xf5, 0xc1, 0xee, 0x29, 0x93, 0x5f, 0x40, 0x64, 0xf8, 0xe0, 0x74, 0x5c, 0x6d,
+    0xee, 0xed, 0x13, 0x85, 0x68, 0xd1, 0x50, 0x4d, 0x6b, 0x07, 0x5f, 0xb9, 0x45, 0xfb, 0x55, 0xad, 0x52, 0xf8, 0xd9, 0x6a, 0x9c, 0x94, 0x58, 0xd7,
+    0x57, 0x17, 0xd4, 0x0d, 0x98, 0x27, 0x7f, 0xab, 0x18, 0x13, 0xcd, 0xc6, 0x8e, 0xa4, 0x0a, 0xe4, 0x61, 0x20, 0xfc, 0xfa, 0x62, 0xd6, 0xcb, 0x80,
+    0x3f, 0xce, 0x58, 0xe4, 0x4b, 0xf6, 0xf4, 0xd6, 0x45, 0x5f, 0x00, 0xef, 0xd0, 0x4d, 0x5c, 0xb6, 0x38, 0x4b, 0x1d, 0x35, 0x3c, 0xde, 0x33, 0x73,
+    0xcf, 0x30, 0xbd, 0xad, 0xeb, 0xc1, 0x98, 0x2c, 0x0e, 0xce, 0x13, 0x06, 0x1b, 0xe4, 0xc5, 0x5c, 0x0b, 0x73, 0xb4, 0xf7, 0xb4, 0x0d, 0x7e, 0xa3,
+    0x26, 0x84, 0xa4, 0xfb, 0xec, 0x87, 0x05, 0x99, 0x89, 0xdd, 0xe2, 0xfb, 0xd1, 0x77, 0xc8, 0x09, 0x9b, 0x36, 0x1a, 0x8e, 0x1f, 0x03, 0x05, 0x06,
+    0x42, 0x12, 0x14, 0x02, 0xc7, 0x0d, 0x01, 0x40, 0x86, 0x6a, 0x64, 0xe8, 0x13, 0x07, 0x81, 0x77, 0xff, 0x84, 0x7c, 0xfc, 0xdd, 0xaf, 0xaa, 0x59,
+    0xf5, 0xf7, 0xca, 0xe8, 0x14, 0x20, 0xce, 0x21, 0x9d, 0x34, 0x01, 0xf3, 0x48, 0x1f, 0x80, 0x93, 0x9a, 0x9e, 0x90, 0x27, 0x20, 0x00, 0xf1, 0x70,
+    0xa3, 0xc0, 0x7f, 0x9d, 0x80, 0x16, 0x00, 0xd8, 0x0f, 0x77, 0x00, 0xa2, 0x9e, 0x00, 0xd8, 0x34, 0x60, 0x4d, 0xa1, 0x9d, 0x9f, 0x3e, 0x00, 0x34,
+    0x26, 0xb6, 0x4d, 0xde, 0xdb, 0x9f, 0x0b, 0x1d, 0xf9, 0xfb, 0x43, 0xf6, 0x3f, 0xb6, 0x72, 0xf6, 0xbe, 0x1c, 0x66, 0x93, 0xff, 0x17, 0xa8, 0xd9,
+    0xa5, 0x6c, 0x47, 0xb1,
+};
+
+/* L bytes of the generator, then 40 copies of 6 bytes from 1001 + 32 i back (one low distance value), each after a byte of
+ * the generator, then 500 more: the L that puts the run at a block's end shows the repeat rule's edge */
+static unsigned char *x29_lowrun(size_t L, uint32_t seed, size_t *n)
+{
+    size_t cap = L + 40 * 7 + 500, k = 0;
+    unsigned char *p = malloc(cap);
+    uint32_t x = seed;
+#define X29_RB() (x = x * 1103515245u + 12345u, (unsigned char)((x >> 16) & 0xff))
+    for (size_t i = 0; i < L; ++i) p[k++] = X29_RB();
+    for (int i = 0; i < 40; ++i) {
+        p[k++] = X29_RB();
+        size_t D = 1000 + 32 * (size_t)i + 1;
+        for (int j = 0; j < 6; ++j) { p[k] = p[k - D]; k++; }
+    }
+    for (int i = 0; i < 500; ++i) p[k++] = X29_RB();
+#undef X29_RB
+    *n = k;
+    return p;
+}
+
+static int x29_grab(void *ctx, const uint8_t *p, size_t n) { b_put((ptest_buf *)ctx, p, n); return 0; }
+
+static ptest_buf x29_pack(const unsigned char *d, size_t n)
+{
+    ptest_buf o = { 0 };
+    r29x *e = r29x_new(R29X_M1, 65536, n);
+    CHECK(e != NULL);
+    if (!e) return o;
+    CHECK(r29x_put(e, d, n, x29_grab, &o) == 0);
+    CHECK(r29x_end(e, x29_grab, &o) == 0);
+    r29x_free(e);
+    return o;
+}
+
+/* the codec alone: the known answers, and every restart point resumed gives the same bytes from there */
+static void case_v9_codec(void)
+{
+    for (size_t k = 0; k < sizeof X29_KA / sizeof X29_KA[0]; ++k) {
+        unsigned char *d = X29_KA[k].seed & 0x80000000u ? x29_window_case(X29_KA[k].seed & 0x7fffffffu) : x29_content(X29_KA[k].n, X29_KA[k].seed);
+        ptest_buf o = x29_pack(d, X29_KA[k].n);
+        int ok = o.n == X29_KA[k].pn && (uint32_t)crc32(0, o.p, (uInt)o.n) == X29_KA[k].pcrc;
+        CHECK(ok);
+        fprintf(stderr, "  -m1 of %zu bytes (seed %u): %zu packed, CRC %08x %s\n", X29_KA[k].n, X29_KA[k].seed & 0x7fffffffu, o.n,
+                (unsigned)crc32(0, o.p, (uInt)o.n), ok ? "as RAR 3.93" : "NOT AS RAR 3.93");
+        /* restart points */
+        r29x *e = r29x_new(R29X_M1, 65536, X29_KA[k].n);
+        r29x_stop_at_blocks(e, 1);
+        ptest_buf all = { 0 };
+        size_t at = 0, n = X29_KA[k].n, nst = 0;
+        unsigned char *st = malloc(R29X_STATE_MAX);
+        int resumed = 0, same = 1;
+        for (;;) {
+            int r = r29x_put(e, d + at, n - at, x29_grab, &all);
+            CHECK(r >= 0);
+            if (r < 0) break;
+            at += r29x_used(e);
+            if (r == 0) break;   /* (all given and no block pending) */
+            if (r == 1) {
+                size_t sn = r29x_state(e, st);
+                CHECK(sn > 0);
+                const uint32_t tsum = r29x_table_sum(e);
+                uint64_t P = r29x_state_pos(st, sn), S = r29x_state_from(st, sn), O = r29x_state_out(st, sn);
+                size_t extra = n - P < 3 ? (size_t)(n - P) : 3;
+                r29x *g = r29x_resume(R29X_M1, 65536, n, st, sn, d + S, (size_t)(P - S + extra));
+                CHECK(g != NULL);
+                if (g) {
+                    CHECK(r29x_table_sum(g) == tsum);   /* (the tables as the original held them, stale entries included) */
+                    ptest_buf tail = { 0 };
+                    CHECK(r29x_put(g, d + P, (size_t)(n - P), x29_grab, &tail) == 0 && r29x_end(g, x29_grab, &tail) == 0);
+                    same &= O + tail.n == o.n && !memcmp(o.p + O, tail.p, tail.n);
+                    resumed++;
+                    /* a damaged state: refused or made, never a crash */
+                    st[2 + (ps_rnd() % (sn - 2))] ^= (unsigned char)(1u << (ps_rnd() % 8));
+                    r29x *h = r29x_resume(R29X_M1, 65536, n, st, sn, d + S, (size_t)(P - S + extra));
+                    if (h) { ptest_buf t2 = { 0 }; (void)r29x_put(h, d + P, (size_t)(n - P), x29_grab, &t2); r29x_free(h); free(t2.p); }
+                    free(tail.p);
+                    r29x_free(g);
+                }
+                nst++;
+            }
+        }
+        CHECK(same);
+        if (n > 70000) CHECK(resumed >= 1);
+        if (n >= 300000) CHECK(resumed >= 4);   /* (restart points past 64 KiB: their head-table snapshots are used) */
+        fprintf(stderr, "    %d restart points resumed %s\n", resumed, same ? "to the same bytes" : "TO OTHER BYTES");
+        free(st); r29x_free(e); free(all.p); free(o.p); free(d);
+        (void)nst;
+    }
+    /* a run of 16 equal low distance values ending at a block's last low-distance match: not coded as a repeat (RAR 3.93's
+       known answer for x29_lowrun(16322, 5)) */
+    {
+        size_t n = 0;
+        unsigned char *d = x29_lowrun(16322, 5, &n);
+        ptest_buf o = x29_pack(d, n);
+        int ok = o.n == 17052 && (uint32_t)crc32(0, o.p, (uInt)o.n) == 0xbc751682u;
+        CHECK(ok);
+        fprintf(stderr, "  -m1 of the low-distance run case (%zu bytes): %zu packed, CRC %08x %s\n", n, o.n, (unsigned)crc32(0, o.p, (uInt)o.n), ok ? "as RAR 3.93" : "NOT AS RAR 3.93");
+        free(o.p); free(d);
+    }
+    /* another release's stream is not what this encoder makes */
+    unsigned char *d5 = x29_content(3000, 5);
+    ptest_buf o5 = x29_pack(d5, 3000);
+    CHECK(o5.n != sizeof X29_RAR420 || memcmp(o5.p, X29_RAR420, o5.n));
+    free(o5.p); free(d5);
+}
+
+static void case_v9_archives(void)
+{
+    const vg_plugin *P8 = vg_plugin_find("RAR", 8);
+    unsigned char *d = x29_content(140000, 1), *s = bytes(5000, 91), *tiny = x29_content(100, 2);
+    ptest_buf o = x29_pack(d, 140000), ot = x29_pack(tiny, 100);
+    {
+        ptest_buf b = { 0 };
+        r4_marker(&b); r4_main(&b, 0);
+        r4_file(&b, "stored.bin", NULL, 0, 0x30, 0, s, 5000, 5000, (uint32_t)crc32(0, s, 5000));
+        r4_file(&b, "dir\\fastest.bin", NULL, 0, 0x31, 0, o.p, o.n, 140000, (uint32_t)crc32(0, d, 140000));
+        r4_file(&b, "tiny.txt", NULL, 0, 0x31, 0, ot.p, ot.n, 100, (uint32_t)crc32(0, tiny, 100));
+        r4_end(&b, 0);
+        const char *paths[] = { "stored.bin", "dir/fastest.bin", "tiny.txt" };
+        const unsigned char *want[] = { s, d, tiny };
+        size_t wn[] = { 5000, 140000, 100 };
+        check_listing("RAR4 archive of two -m1 files made by WinRAR 3.93 and a stored one", b.p, b.n, 3, paths, want, wn);
+        /* layout RAR/9, record_kept 0 */
+        ptest_buf c, r;
+        char err[256] = "";
+        CHECK(ps_decode(P, b.p, b.n, &c, &r, err) == VG_OK);
+        CHECK(r.n >= 64 && !memcmp(r.p + r.n - 64, "VGRAR009", 8));
+        ptest_mem rm; vg_reader rr = ptest_reader(&rm, r.p, r.n);
+        CHECK(P->record_kept && P->record_kept(&rr) == 0);
+        free(c.p); free(r.p);
+        refused_by(P8, "the same archive, version 8 (compressed)", b.p, b.n);
+        ps_hostile_container(P, b.p, b.n, b.n, 60);
+        free(b.p);
+    }
+    /* over four volumes, cut at random places and at the stream's edges */
+    for (int variant = 0; variant < 5; ++variant) {
+        size_t cut[3];
+        cut[0] = 1 + (size_t)(ps_rnd() % (o.n / 3));
+        cut[1] = cut[0] + 1 + (size_t)(ps_rnd() % (o.n / 3));
+        cut[2] = cut[1] + 1 + (size_t)(ps_rnd() % (o.n / 4));
+        if (variant == 0) { cut[0] = 1; cut[1] = 2; cut[2] = 3; }
+        if (variant == 1) { cut[0] = o.n - 3; cut[1] = o.n - 2; cut[2] = o.n - 1; }
+        ptest_buf b = { 0 };
+        size_t at = 0;
+        for (int v = 0; v < 4; ++v) {
+            size_t e = v < 3 ? cut[v] : o.n;
+            r4_marker(&b); r4_main(&b, v == 0 ? 0x101 : 0x01);
+            unsigned fl = (v ? 0x01 : 0) | (v < 3 ? 0x02 : 0);
+            r4_file(&b, "set.iso", NULL, 0, 0x31, fl, o.p + at, e - at, 140000, v < 3 ? 0 : (uint32_t)crc32(0, d, 140000));
+            r4_end(&b, v < 3 ? 1 : 0);
+            at = e;
+        }
+        const char *paths[] = { "set.iso" };
+        const unsigned char *want[] = { d };
+        size_t wn[] = { 140000 };
+        char label[120];
+        snprintf(label, sizeof label, "RAR4 set of four volumes, a -m1 file cut at %zu, %zu, %zu", cut[0], cut[1], cut[2]);
+        check_listing(label, b.p, b.n, 1, paths, want, wn);
+        free(b.p);
+    }
+    free(o.p); free(ot.p); free(d); free(s); free(tiny);
+}
+
+static void case_v9_refused(void)
+{
+    unsigned char *d5 = x29_content(3000, 5), *d = x29_content(140000, 1);
+    ptest_buf o = x29_pack(d, 140000);
+    {
+        ptest_buf b = { 0 };
+        r4_marker(&b); r4_main(&b, 0);
+        r4_file(&b, "other.bin", NULL, 0, 0x31, 0, X29_RAR420, sizeof X29_RAR420, 3000, (uint32_t)crc32(0, d5, 3000));
+        r4_end(&b, 0);
+        refused_saying(P, "RAR 4.20's -m1 stream (another encoder)", b.p, b.n, "version 9 keeps no parse or packed bytes");
+        free(b.p);
+    }
+    {
+        ptest_buf b = { 0 };
+        r4_marker(&b); r4_main(&b, 0);
+        r4_file(&b, "m3.bin", NULL, 0, 0x33, 0, o.p, o.n, 140000, (uint32_t)crc32(0, d, 140000));
+        r4_end(&b, 0);
+        refused_saying(P, "the same stream marked -m3", b.p, b.n, "method 3");
+        free(b.p);
+    }
+    {
+        ptest_buf b = { 0 };
+        r4_marker(&b); r4_main(&b, 0);
+        r4_file(&b, "big.bin", NULL, 0, 0x31, 0xc0, o.p, o.n, 140000, (uint32_t)crc32(0, d, 140000));
+        r4_end(&b, 0);
+        refused_saying(P, "the same stream marked with a 4 MiB dictionary", b.p, b.n, "dictionary 4096 KiB");
+        free(b.p);
+    }
+    {
+        ptest_buf b = { 0 };
+        r4_marker(&b); r4_main(&b, 0);
+        ptest_buf x = { 0 }; b_put(&x, o.p, o.n); x.p[o.n / 2] ^= 0x10;
+        r4_file(&b, "damaged.bin", NULL, 0, 0x31, 0, x.p, x.n, 140000, (uint32_t)crc32(0, d, 140000));
+        r4_end(&b, 0);
+        refused("a -m1 stream damaged in its middle (its CRC-32 does not hold)", b.p, b.n);
+        free(b.p); free(x.p);
+    }
+    free(o.p); free(d); free(d5);
+}
+
+/* version 9's encoder closes version 8's records (layout RAR/7) that keep nothing, and refuses one that keeps bytes */
+static void case_v9_v8_records(void)
+{
+    const vg_plugin *P8 = vg_plugin_find("RAR", 8);
+    unsigned char *s = bytes(20000, 92);
+    ptest_buf b = { 0 };
+    r4_marker(&b); r4_main(&b, 0);
+    r4_file(&b, "a.bin", NULL, 0, 0x30, 0, s, 20000, 20000, (uint32_t)crc32(0, s, 20000));
+    r4_end(&b, 0);
+    ptest_buf c, r;
+    char err[256] = "";
+    CHECK(ps_decode(P8, b.p, b.n, &c, &r, err) == VG_OK);
+    CHECK(r.n >= 64 && !memcmp(r.p + r.n - 64, "VGRAR007", 8));
+    ptest_mem cm, rm;
+    vg_reader cr = ptest_reader(&cm, c.p, c.n), rr = ptest_reader(&rm, r.p, r.n);
+    CHECK(P->encoded_size(&cr, &rr, err, sizeof err) == b.n);
+    void *e = P->encoder_open(&cr, &rr, err, sizeof err);
+    CHECK(e != NULL);
+    if (e) { unsigned char *out = malloc(b.n); CHECK(ps_enc(P, e, 0, out, b.n) == VG_OK && !memcmp(out, b.p, b.n)); free(out); P->encoder_close(e); }
+    CHECK(P->record_kept(&rr) == 0);
+    free(c.p); free(r.p); free(b.p);
+    /* version 7's record of a compressed file keeps its parse: version 9 closes it not */
+    r3w w = { 0 };
+    stream_mix(&w, 50000, 93, 1, 1);
+    ptest_buf b2 = { 0 };
+    r4_marker(&b2); r4_main(&b2, 0);
+    put_coded(&b2, "coded.txt", &w, 0, 0);
+    r4_end(&b2, 0);
+    CHECK(ps_decode(P7, b2.p, b2.n, &c, &r, err) == VG_OK);
+    cr = ptest_reader(&cm, c.p, c.n); rr = ptest_reader(&rm, r.p, r.n);
+    CHECK(P->record_kept(&rr) > 0 && P->record_kept(&rr) != UINT64_MAX);
+    e = P->encoder_open(&cr, &rr, err, sizeof err);
+    CHECK(e == NULL);
+    if (e) P->encoder_close(e);
+    fprintf(stderr, "  version 7's coded record refused by version 9's encoder: %s\n", err);
+    free(c.p); free(r.p); free(b2.p); free(w.b.p); free(w.out); free(s);
+}
+
 int main(int argc, char **argv)
 {
     int v = 1, ai = 1;
@@ -1472,6 +1798,14 @@ int main(int argc, char **argv)
         const vg_plugin *Q = vg_plugin_find("RAR", (uint32_t)v);
         CHECK(Q != NULL);
         for (int i = ai; Q && i < argc; ++i) rr_real(Q, argv[i]);
+        return PTEST_DONE();
+    }
+    if (getenv("RAR_V9_ONLY")) {   /* (version 9's own cases alone: for mutation runs) */
+        P = vg_plugin_find("RAR", 9);
+        CHECK(P != NULL);
+        if (!P) return PTEST_DONE();
+        case_rar4(); case_rar5(); case_sets();
+        case_v9_codec(); case_v9_archives(); case_v9_refused(); case_v9_v8_records();
         return PTEST_DONE();
     }
     if (getenv("RAR_V7_ONLY")) {   /* (version 7's own cases alone: for mutation runs) */
@@ -1519,5 +1853,17 @@ int main(int argc, char **argv)
     case_v7_kdf();
     case_v7_files();
     case_v7_headers();
+    P = vg_plugin_find("RAR", 9);
+    CHECK(P != NULL);
+    if (!P) return PTEST_DONE();
+    fprintf(stderr, "version 9, version 8's exact paths\n");
+    case_rar4();
+    case_rar5();
+    case_sets();
+    fprintf(stderr, "version 9, WinRAR -m1 made again exactly\n");
+    case_v9_codec();
+    case_v9_archives();
+    case_v9_refused();
+    case_v9_v8_records();
     return PTEST_DONE();
 }

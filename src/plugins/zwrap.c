@@ -238,7 +238,7 @@ static int gen(void *state, sr_src *src, uint64_t i, const sr_seg *s, const unsi
     return vgu_cursor_read(g->uc, 0, out + hn, (size_t)(s->n - hn), err, errlen);
 }
 
-typedef struct dstats { vgz_search *zs; uint64_t made, kept; } dstats;
+typedef struct dstats { vgz_search *zs; uint64_t made, kept; int exact; unsigned more; } dstats;   /* exact: EXACT ONLY (no unit but the zlib family's, never kept); more: the other exact encoders tried after it (deflate.h's VGU_X_*) */
 
 /* One compressed piece: the container's bytes [at, at + n) are a zlib stream (zl) or a raw deflate stream, followed by
  * whatever the piece holds after it; it decodes to exactly dn bytes, else VG_ERR. Put as a coded segment, or kept. */
@@ -260,7 +260,8 @@ static int put_stream(sr_build *b, dstats *x, const vg_reader *c, uint64_t at, u
     vgu_decode_args ua = { &sr, hn, n - hn, dn, NULL, 0, &W, &U, 0, NULL, NULL, x->zs, NULL, NULL };
     vgu_decode_result res;
     char why[256] = "";
-    if (vgu_decode(&ua, &res, why, sizeof why) != VG_OK || cw.n != dn) {
+    if ((x->exact ? (x->more ? vgu_decode_exact_with(&ua, x->more, &res, why, sizeof why) : vgu_decode_exact(&ua, &res, why, sizeof why))
+                  : vgu_decode(&ua, &res, why, sizeof why)) != VG_OK || cw.n != dn) {
         sr_seterr(err, errlen, "zwrap: the stream at %llu does not decode to its %llu bytes%s%s", (unsigned long long)at,
                   (unsigned long long)dn, why[0] ? ": " : "", why);
         goto done;
@@ -274,6 +275,7 @@ static int put_stream(sr_build *b, dstats *x, const vg_reader *c, uint64_t at, u
     int ok = sr_check(b, sr_build_count(b), kind, 0, src, n, cw.p, dn, rec.p, rec.n, err, errlen);
     if (ok < 0) goto done;
     if (ok) { rc = sr_put(b, kind, 0, n, cw.p, dn, rec.p, rec.n, err, errlen); x->made++; }
+    else if (x->exact) sr_seterr(err, errlen, "zwrap: the stream at %llu is not made again exactly", (unsigned long long)at);
     else { rc = sr_keep(b, src, n, cw.p, dn, err, errlen); x->kept++; }
 done:
     free(src);
@@ -344,7 +346,7 @@ static int wrap_decode(const vg_reader *c, vg_writer *content, vg_writer *record
     wrap w;
     if (!wrap_find(c, &w)) { sr_seterr(err, errlen, "zlibwrap: not a header and one deflate stream to the end"); return VG_ERR; }
     int rc = VG_ERR;
-    dstats x = { vgz_search_new(), 0, 0 };
+    dstats x = { vgz_search_new(), 0, 0, 0, 0 };
     sr_build *b = sr_build_new(&SP_WRAP, content, record, NULL, 0, err, errlen);
     if (!b || !x.zs) { if (b) sr_seterr(err, errlen, "zlibwrap: out of memory"); goto done; }
     if (sr_raw(b, c, 0, w.h, err, errlen) != VG_OK) goto done;
@@ -435,7 +437,7 @@ static int sav_decode(const vg_reader *c, vg_writer *content, vg_writer *record,
     sav s;
     if (!sav_open(c, &s)) { sr_seterr(err, errlen, "iesav: not an Infinity Engine SAV V1.0 (entries to the end)"); return VG_ERR; }
     int rc = VG_ERR;
-    dstats x = { vgz_search_new(), 0, 0 };
+    dstats x = { vgz_search_new(), 0, 0, 0, 0 };
     sr_build *b = sr_build_new(&SP_SAV, content, record, NULL, 0, err, errlen);
     if (!b || !x.zs) { if (b) sr_seterr(err, errlen, "iesav: out of memory"); goto done; }
     uint64_t pos = 0;
@@ -538,7 +540,7 @@ static int lod_decode(const vg_reader *c, vg_writer *content, vg_writer *record,
     if (!lod_open(c, &a)) { sr_seterr(err, errlen, "h3lod: not a Heroes III LOD archive (its entries within it, none overlapping)"); return VG_ERR; }
     int rc = VG_ERR;
     uint64_t nst = 0;
-    dstats x = { vgz_search_new(), 0, 0 };
+    dstats x = { vgz_search_new(), 0, 0, 0, 0 };
     sr_build *b = sr_build_new(&SP_LOD, content, record, NULL, 0, err, errlen);
     if (!b || !x.zs) { if (b) sr_seterr(err, errlen, "h3lod: out of memory"); goto done; }
     uint64_t pos = 0;
@@ -708,7 +710,7 @@ static int sovl_decode(const vg_reader *c, vg_writer *content, vg_writer *record
     sovl s;
     if (!sovl_open(c, &s)) { sr_seterr(err, errlen, "sovl: not a program with a StarForce \"SOVL\" overlay (a directory naming its zlib streams)"); return VG_ERR; }
     int rc = VG_ERR;
-    dstats x = { vgz_search_new(), 0, 0 };
+    dstats x = { vgz_search_new(), 0, 0, 0, 0 };
     sr_build *b = sr_build_new(&SP_SOVL, content, record, NULL, 0, err, errlen);
     if (!b || !x.zs) { if (b) sr_seterr(err, errlen, "sovl: out of memory"); goto done; }
     if (sr_stored(b, c, 0, s.ovl, err, errlen) != VG_OK) goto done;
@@ -828,7 +830,7 @@ static int ziploc_decode(const vg_reader *c, vg_writer *content, vg_writer *reco
     if (!ziploc_open(c, &z)) { sr_seterr(err, errlen, "ziploc: not a head and zip local entries to the end (no central directory)"); return VG_ERR; }
     int rc = VG_ERR;
     uint64_t nst = 0;
-    dstats x = { vgz_search_new(), 0, 0 };
+    dstats x = { vgz_search_new(), 0, 0, 0, 0 };
     sr_build *b = sr_build_new(&SP_ZIPLOC, content, record, NULL, 0, err, errlen);
     if (!b || !x.zs) { if (b) sr_seterr(err, errlen, "ziploc: out of memory"); goto done; }
     uint64_t pos = 0;
@@ -915,7 +917,7 @@ static int rzip_decode(const vg_reader *c, vg_writer *content, vg_writer *record
     rzip z;
     if (!rzip_open(c, &z)) { sr_seterr(err, errlen, "rzip: not a RetroArch \"#RZIPv\\x01#\" file (sized zlib chunks to the end)"); return VG_ERR; }
     int rc = VG_ERR;
-    dstats x = { vgz_search_new(), 0, 0 };
+    dstats x = { vgz_search_new(), 0, 0, 0, 0 };
     sr_build *b = sr_build_new(&SP_RZIP, content, record, NULL, 0, err, errlen);
     if (!b || !x.zs) { if (b) sr_seterr(err, errlen, "rzip: out of memory"); goto done; }
     uint64_t pos = 0;
@@ -1026,7 +1028,7 @@ static int c4_decode(const vg_reader *c, vg_writer *content, vg_writer *record, 
     c4 z;
     if (!c4_open(c, &z)) { sr_seterr(err, errlen, "c4scn: not a Caesar IV scenario (\"ZLIB\" sections to the end)"); return VG_ERR; }
     int rc = VG_ERR;
-    dstats x = { vgz_search_new(), 0, 0 };
+    dstats x = { vgz_search_new(), 0, 0, 0, 0 };
     sr_build *b = sr_build_new(&SP_C4, content, record, NULL, 0, err, errlen);
     if (!b || !x.zs) { if (b) sr_seterr(err, errlen, "c4scn: out of memory"); goto done; }
     uint64_t pos = 0;
@@ -1213,7 +1215,7 @@ static int ents_decode(const vg_reader *c, qrc *q, const sr_plugin *SP, const ch
 {
     int rc = VG_ERR;
     uint64_t nst = 0;
-    dstats x = { vgz_search_new(), 0, 0 };
+    dstats x = { vgz_search_new(), 0, 0, 0, 0 };
     sr_build *b = sr_build_new(SP, content, record, NULL, 0, err, errlen);
     if (!b || !x.zs) { if (b) sr_seterr(err, errlen, "%s: out of memory", who); goto done; }
     uint64_t pos = 0;
@@ -1535,7 +1537,21 @@ const vg_plugin vg_plugin_ps3rco = {
  * TIM2 images, .pss video, .smb, .ico, .sys) is stored. Members: the names, their decoded (or stored) bytes. Record
  * layout ICODF/1: segrec (trailer "VGICODF1"): SR_RAW for the table and the gaps, SR_STORED or K_RAWD per file in offset
  * order. Recognised: 1 to 65536 entries, names of 1 to 31 bytes, every file after the table and inside the archive, no
- * two overlapping, the archive ending at most 2,048 bytes after the last file. */
+ * two overlapping, the archive ending at most 2,048 bytes after the last file.
+ *
+ * ICODF version 2 (arc-refpack, 12-28): version 1's table read the first word of any file as a count and the next 40
+ * bytes as an entry, so it took World of Goo 2's .anim.bin files (a 0xDC byte, a NUL: a "name" of one byte) and Total
+ * Annihilation: Kingdoms' .3do models, and kept their bytes in the record. Version 2 is recognised only when every name
+ * is printable ASCII (0x20 to 0x7E: all 193 of ICO's are) and every file begins on a 2,048-byte boundary (all of ICO's
+ * do; the .anim.bin and .3do files fail both). Its deflate streams are made again EXACTLY or the archive is refused
+ * (deflate.h's vgu_decode_exact: the zlib family, which makes all 68 of ICO's): no stream is ever kept. Record layout
+ * ICODF/2: ICODF/1's (segrec, SR_RAW, SR_STORED, K_RAWD as the zlib family's unit) with the trailer "VGICODF2", and no
+ * SR_KEEP. Every exact path of version 1 (stored files, family units) is version 2's too.
+ *
+ * ICODF version 3 (arc-refpack-b, 12-29): ICO's 68 .DF streams are Info-ZIP's deflate at level 6 (GNU gzip -6 and
+ * Info-ZIP zip -6, run as black boxes, both make STGMEMORY.DF byte for byte; zlib and 7-Zip do not): version 2's table
+ * and paths, and after the zlib family deflate.h's Info-ZIP encoder (vgu_decode_exact_with, VGU_X_IZIP: unit kind 7,
+ * parameters only). Record layout ICODF/3 (trailer "VGICODF3"), ICODF/2's units plus kind 7. */
 
 #define ICODF_MAX 65536u
 
@@ -1545,7 +1561,7 @@ typedef struct icodf { icoent *e; size_t ne; uint64_t table; } icodf;
 static int icoent_cmp(const void *a, const void *b) { const icoent *x = a, *y = b; return x->at < y->at ? -1 : x->at > y->at; }
 
 /* probe: whether each file is a raw deflate stream to its end (its decoded size), when `inflate_too` */
-static int icodf_open(const vg_reader *c, icodf *z, int inflate_too)
+static int icodf_open(const vg_reader *c, icodf *z, int inflate_too, int strict)
 {
     memset(z, 0, sizeof z[0]);
     unsigned char h[4];
@@ -1566,6 +1582,10 @@ static int icodf_open(const vg_reader *c, icodf *z, int inflate_too)
         e->name_n = nul ? (size_t)(nul - p) : 32;
         memcpy(e->name, p, e->name_n);
         if (!nul || e->name_n == 0 || e->at < z->table || e->at > c->size || e->n > c->size - e->at) ok = 0;
+        if (strict) {   /* version 2: printable names, files on 2,048-byte boundaries */
+            if (e->at % 2048) ok = 0;
+            for (size_t k = 0; k < e->name_n && ok; ++k) if (p[k] < 0x20 || p[k] > 0x7E) ok = 0;
+        }
     }
     free(t);
     if (ok) {
@@ -1582,7 +1602,7 @@ static int icodf_open(const vg_reader *c, icodf *z, int inflate_too)
     return ok;
 }
 
-static int icodf_recognise(const vg_reader *c)
+static int icodf_recognise_v(const vg_reader *c, int strict)
 {
     /* (arc-recmem, 12-23) the first entry checked before icodf_open allocates for every entry the first word says (7 MB
      * for a Skies of Arcadia file that was not one): icodf_open refuses a table whose first entry fails the same way */
@@ -1591,16 +1611,22 @@ static int icodf_recognise(const vg_reader *c)
     const uint64_t n = rd32(h), table = 4 + 40 * n, at = rd32(h + 4 + 32), len = rd32(h + 4 + 36);
     const unsigned char *nul = memchr(h + 4, 0, 32);
     if (n == 0 || n > ICODF_MAX || table > c->size || !nul || nul == h + 4 || at < table || at > c->size || len > c->size - at) return 0;
+    if (strict) {   /* (version 2: the first entry's name and offset before icodf_open allocates) */
+        if (at % 2048) return 0;
+        for (const unsigned char *q = h + 4; q < nul; ++q) if (*q < 0x20 || *q > 0x7E) return 0;
+    }
     icodf z;
-    int ok = icodf_open(c, &z, 0);
+    int ok = icodf_open(c, &z, 0, strict);
     free(z.e);
     return ok;
 }
+static int icodf_recognise(const vg_reader *c) { return icodf_recognise_v(c, 0); }
+static int icodf2_recognise(const vg_reader *c) { return icodf_recognise_v(c, 1); }
 
-static int icodf_list(const vg_reader *c, vg_member_fn fn, void *user, char *err, size_t errlen)
+static int icodf_list_v(const vg_reader *c, vg_member_fn fn, void *user, char *err, size_t errlen, int strict)
 {
     icodf z;
-    if (!icodf_open(c, &z, 1)) { sr_seterr(err, errlen, "icodf: not ICO's DATA.DF (a count, 40-byte entries, the files)"); return VG_ERR; }
+    if (!icodf_open(c, &z, 1, strict)) { sr_seterr(err, errlen, "icodf: not ICO's DATA.DF (a count, 40-byte entries, the files)"); return VG_ERR; }
     sr_list *l = sr_list_new();
     int rc = l ? VG_OK : VG_ERR;
     if (!l) sr_seterr(err, errlen, "icodf: out of memory");
@@ -1616,16 +1642,23 @@ static int icodf_list(const vg_reader *c, vg_member_fn fn, void *user, char *err
     return rc;
 }
 
-static const sr_plugin SP_ICODF = { "icodf", { 'V', 'G', 'I', 'C', 'O', 'D', 'F', '1' }, 2, gen, g_new, g_free, g_check };
+static int icodf_list(const vg_reader *c, vg_member_fn fn, void *user, char *err, size_t errlen) { return icodf_list_v(c, fn, user, err, errlen, 0); }
+static int icodf2_list(const vg_reader *c, vg_member_fn fn, void *user, char *err, size_t errlen) { return icodf_list_v(c, fn, user, err, errlen, 1); }
 
-static int icodf_decode(const vg_reader *c, vg_writer *content, vg_writer *record, char *err, size_t errlen)
+static const sr_plugin SP_ICODF = { "icodf", { 'V', 'G', 'I', 'C', 'O', 'D', 'F', '1' }, 2, gen, g_new, g_free, g_check };
+static const sr_plugin SP_ICODF2 = { "icodf", { 'V', 'G', 'I', 'C', 'O', 'D', 'F', '2' }, 2, gen, g_new, g_free, g_check };
+static const sr_plugin SP_ICODF3 = { "icodf", { 'V', 'G', 'I', 'C', 'O', 'D', 'F', '3' }, 2, gen, g_new, g_free, g_check };
+
+static int icodf_decode_v(const vg_reader *c, vg_writer *content, vg_writer *record, char *err, size_t errlen, int ver)
 {
     icodf z;
-    if (!icodf_open(c, &z, 1)) { sr_seterr(err, errlen, "icodf: not ICO's DATA.DF (a count, 40-byte entries, the files)"); return VG_ERR; }
+    if (!icodf_open(c, &z, 1, ver >= 2)) { sr_seterr(err, errlen, "icodf: not ICO's DATA.DF (a count, 40-byte entries, the files)"); return VG_ERR; }
     int rc = VG_ERR;
     uint64_t nst = 0;
-    dstats x = { vgz_search_new(), 0, 0 };
-    sr_build *b = sr_build_new(&SP_ICODF, content, record, NULL, 0, err, errlen);
+    dstats x = { vgz_search_new(), 0, 0, 0, 0 };
+    x.exact = ver >= 2;
+    x.more = ver >= 3 ? VGU_X_IZIP : 0;
+    sr_build *b = sr_build_new(ver >= 3 ? &SP_ICODF3 : ver >= 2 ? &SP_ICODF2 : &SP_ICODF, content, record, NULL, 0, err, errlen);
     if (!b || !x.zs) { if (b) sr_seterr(err, errlen, "icodf: out of memory"); goto done; }
     uint64_t pos = 0;
     for (size_t i = 0; i < z.ne; ++i) {
@@ -1649,11 +1682,39 @@ done:
     return rc;
 }
 
+static int icodf_decode(const vg_reader *c, vg_writer *content, vg_writer *record, char *err, size_t errlen) { return icodf_decode_v(c, content, record, err, errlen, 1); }
+static int icodf2_decode(const vg_reader *c, vg_writer *content, vg_writer *record, char *err, size_t errlen) { return icodf_decode_v(c, content, record, err, errlen, 2); }
+static int icodf3_decode(const vg_reader *c, vg_writer *content, vg_writer *record, char *err, size_t errlen) { return icodf_decode_v(c, content, record, err, errlen, 3); }
+
 static uint64_t icodf_encoded_size(const vg_reader *content, const vg_reader *record, char *err, size_t errlen) { return sr_encoded_size(&SP_ICODF, content, record, err, errlen); }
 static uint64_t icodf_record_kept(const vg_reader *record) { return sr_record_kept(&SP_ICODF, record, 0, zw_kept_seg); }
 static void *icodf_encoder_open(const vg_reader *content, const vg_reader *record, char *err, size_t errlen) { return sr_enc_open(&SP_ICODF, content, record, err, errlen); }
 static int icodf_encode(void *e, uint64_t at, void *buf, size_t n, char *err, size_t errlen) { return sr_enc_read(e, at, buf, n, err, errlen); }
 static void icodf_encoder_close(void *e) { sr_enc_close(e); }
+
+static uint64_t icodf2_encoded_size(const vg_reader *content, const vg_reader *record, char *err, size_t errlen) { return sr_encoded_size(&SP_ICODF2, content, record, err, errlen); }
+static uint64_t icodf2_record_kept(const vg_reader *record) { return sr_record_kept(&SP_ICODF2, record, 0, zw_kept_seg); }
+static void *icodf2_encoder_open(const vg_reader *content, const vg_reader *record, char *err, size_t errlen) { return sr_enc_open(&SP_ICODF2, content, record, err, errlen); }
+
+static uint64_t icodf3_encoded_size(const vg_reader *content, const vg_reader *record, char *err, size_t errlen) { return sr_encoded_size(&SP_ICODF3, content, record, err, errlen); }
+static uint64_t icodf3_record_kept(const vg_reader *record) { return sr_record_kept(&SP_ICODF3, record, 0, zw_kept_seg); }
+static void *icodf3_encoder_open(const vg_reader *content, const vg_reader *record, char *err, size_t errlen) { return sr_enc_open(&SP_ICODF3, content, record, err, errlen); }
+
+const vg_plugin vg_plugin_icodf3 = {
+    VG_PLUGIN_ABI, "ICODF", 3,
+    "ICO (PS2) DATA.DF archive: ICODF 2's table; its .DF raw deflate streams made again exactly by the zlib family or Info-ZIP's deflate (gzip -6's, which made ICO's), else refused; record ICODF/3",
+    icodf2_recognise, icodf2_list, icodf3_decode, icodf3_encoded_size, icodf3_encoder_open, icodf_encode, icodf_encoder_close,
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = icodf3_record_kept
+};
+
+const vg_plugin vg_plugin_icodf2 = {
+    VG_PLUGIN_ABI, "ICODF", 2,
+    "ICO (PS2) DATA.DF archive: a count, 40-byte entries of printable names and files on 2,048-byte boundaries; its .DF raw deflate streams made again exactly by the zlib family (else refused), the rest stored; record ICODF/2",
+    icodf2_recognise, icodf2_list, icodf2_decode, icodf2_encoded_size, icodf2_encoder_open, icodf_encode, icodf_encoder_close,
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = icodf2_record_kept
+};
 
 const vg_plugin vg_plugin_icodf = {
     VG_PLUGIN_ABI, "ICODF", 1,
