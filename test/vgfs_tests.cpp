@@ -60,6 +60,7 @@
 #include "arsenic.h"
 #include "sha256.h"
 #include "bcj2.h"    // (arc-installers6: a BCJ2 folder built with its encoder)
+#include "arjenc.h"  // (arc-arj: ARJ 3 test archives built with ARJ's own encoder made again)
 #include "rar3ppm.h" // (arc-installers7: a PPMd folder built with its 7z encoder)
 #include "idea.h"   // (MOLEBOX: test packages encrypted as MoleBox does)
 #include "md5.h"
@@ -20809,4 +20810,52 @@ TEST(arc_implode_arxpak2_dfpacked2_through_the_host) {
         CHECK(X.Ok && X.R.size() >= 20 && std::memcmp(X.R.data(), "VGDFPAK2", 8) == 0 && Kept("DFPACKED", X.R) == 0);
         CHECK(AcAt(X.Ms, "ARENA2/DAGGER.SND", X.C, D));
     }
+}
+
+// ---- arc-arj: ARJ 3 (src/plugins/arj.c, arjenc.c; test/plugins/test_arj.c) --------------------------------------------
+// An ARJ self-extractor (a program, then the archive) of a stored file and two method 1 files whose streams ARJ's own
+// encoder made (arjenc.h's modes of ARJ 2.41a -m1 and ARJ 2.50a -m1, checked in test_arj against ARJ's own streams):
+// ARJ 3 lists the files and makes the archive again from a record of headers and two 8-byte mode records (record_kept
+// 0); ARJ 2 keeps a parse of each stream, larger.
+TEST(arc_arj_arj3_through_the_host) {
+    auto U16 = [](std::vector<uint8_t> &B, unsigned V) { B.push_back(uint8_t(V)); B.push_back(uint8_t(V >> 8)); };
+    auto U32 = [](std::vector<uint8_t> &B, uint32_t V) { for (int I = 0; I < 4; ++I) B.push_back(uint8_t(V >> (8 * I))); };
+    std::vector<uint8_t> F = { 'M', 'Z' };
+    for (int I = 0; I < 500; ++I) F.push_back(uint8_t(I * 13));
+    auto Hdr = [&](unsigned Method, unsigned Type, uint32_t Cs, uint32_t Os, uint32_t Crc, const std::string &Name) {
+        std::vector<uint8_t> H = { 30, 6, 1, 0, 0x10, uint8_t(Method), uint8_t(Type), 0 };
+        U32(H, 0); U32(H, Cs); U32(H, Os); U32(H, Crc); U16(H, 0); U16(H, 0x20); U16(H, 0);
+        AcStr(H, Name); H.push_back(0); H.push_back(0);
+        F.push_back(0x60); F.push_back(0xEA); U16(F, unsigned(H.size())); F.insert(F.end(), H.begin(), H.end());
+        U32(F, uint32_t(crc32(0, H.data(), uInt(H.size())))); U16(F, 0);
+    };
+    const auto B = AcText(700, 82), T1 = AcText(40000, 83), T2 = AcText(9000, 84);
+    auto Pack = [](const std::vector<uint8_t> &D, unsigned G, unsigned Dp) {
+        arjenc_mode M = { uint8_t(G), uint16_t(Dp), 26624 };
+        uint8_t *O = nullptr; size_t On = 0; char E[256];
+        std::vector<uint8_t> R;
+        if (arjenc_encode(D.data(), D.size(), &M, nullptr, 0, &O, &On, E, sizeof E) == 0) R.assign(O, O + On);
+        free(O);
+        return R;
+    };
+    const auto S1 = Pack(T1, 4, 256), S2 = Pack(T2, 6, 260);
+    CHECK(!S1.empty() && !S2.empty() && S1.size() < T1.size());
+    Hdr(0, 2, 0, 0, 0, "PATCH.EXE");
+    Hdr(0, 0, uint32_t(B.size()), uint32_t(B.size()), uint32_t(crc32(0, B.data(), uInt(B.size()))), "README.TXT");
+    F.insert(F.end(), B.begin(), B.end());
+    Hdr(1, 0, uint32_t(S1.size()), uint32_t(T1.size()), uint32_t(crc32(0, T1.data(), uInt(T1.size()))), "DATA/WORDS.TXT");
+    F.insert(F.end(), S1.begin(), S1.end());
+    Hdr(1, 0, uint32_t(S2.size()), uint32_t(T2.size()), uint32_t(crc32(0, T2.data(), uInt(T2.size()))), "DATA/MORE.TXT");
+    F.insert(F.end(), S2.begin(), S2.end());
+    F.push_back(0x60); F.push_back(0xEA); U16(F, 0);
+    NxCoded X = NxRound("ARJ", 3, F);
+    CHECK(X.Ok && AcAt(X.Ms, "README.TXT", X.C, B) && AcAt(X.Ms, "DATA/WORDS.TXT", X.C, T1) && AcAt(X.Ms, "DATA/MORE.TXT", X.C, T2));
+    const vg_plugin *P3 = plugins::Find("ARJ", 3);
+    CHECK(P3 && P3->record_kept);
+    auto ReadVec = [](void *C, uint64_t At, void *Buf, size_t N) { std::memcpy(Buf, static_cast<std::vector<uint8_t> *>(C)->data() + At, N); return VG_OK; };
+    if (P3 && P3->record_kept) { vg_reader Rr{ &X.R, X.R.size(), ReadVec }; CHECK(P3->record_kept(&Rr) == 0); }
+    CHECK(X.R.size() < 1000);
+    NxCoded Y = NxRound("ARJ", 2, F);
+    CHECK(Y.Ok && Y.R.size() > X.R.size());
+    std::cerr << "  ARJ 3 record " << X.R.size() << " bytes, ARJ 2's " << Y.R.size() << "\n";
 }

@@ -16,6 +16,10 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 /* the parameter sets of the modes measured, in the order a decoder tries them for an archiver version
  * (version 6 = ARJ 2.39-2.41 style, 7 = ARJ 2.42-2.50 style) */
 typedef struct arjenc_mode { uint8_t group; uint16_t depth; uint16_t hist; } arjenc_mode;
@@ -27,5 +31,9 @@ size_t arjenc_modes(unsigned v, arjenc_mode *modes, size_t cap);
  * bytes 5,120 earlier. *out is malloc'd. 0, or -1 with err set (out of memory, bad parameters). */
 int arjenc_encode(const uint8_t *data, size_t n, const arjenc_mode *m, const uint8_t *stale, size_t stale_n,
                   uint8_t **out, size_t *outn, char *err, size_t errlen);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif
