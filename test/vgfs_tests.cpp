@@ -20618,3 +20618,164 @@ TEST(arc_lzmazoo_sevenzip6_7z230_max_mode_through_the_host) {
     NxCoded Y = NxRound("SEVENZIP", 5, A);
     CHECK(Y.Ok && Y.R.size() > Pk.size());   // version 5: the stream kept
 }
+
+// arc-implode: IS3Z 2, IS3EX 2 and DCLDIR 2 through the host (their own tests: test_is3z.c, test_is3ex.c, test_dcldir.c,
+// case_v2). An InstallShield 3 Z archive whose two files are PKWARE DCL streams of dcl.c's implode (PKWARE's), one of
+// them stating a byte fewer than it explodes to (damaged as shipped), an InstallShield 3 compressed package of one file,
+// and a directory of DCL files with one stream that does not explode: each decodes with a record of layout and
+// implode's parameters only (record_kept 0), the damaged streams listed as "<path>.dcl" holding their bytes, and
+// CodedSource makes each again bit for bit; version 1 lists the damaged Z stream's explode under the file's name.
+TEST(arc_implode_is3z2_is3ex2_dcldir2_through_the_host) {
+    auto ReadVec = [](void *Cx, uint64_t At, void *Buf, size_t N) { std::memcpy(Buf, static_cast<std::vector<uint8_t> *>(Cx)->data() + At, N); return VG_OK; };
+    auto U16 = [](std::vector<uint8_t> &B, uint32_t V) { B.push_back(uint8_t(V)); B.push_back(uint8_t(V >> 8)); };
+    auto U32 = [](std::vector<uint8_t> &B, uint32_t V) { for (int I = 0; I < 4; ++I) B.push_back(uint8_t(V >> (8 * I))); };
+    auto Imp = [](const std::vector<uint8_t> &D, unsigned Mode, unsigned Bits) {
+        dcl *W = dcl_new();
+        size_t Len = 0;
+        dcl_implode(W, D.data(), D.size(), Mode, Bits, nullptr, 0, &Len);
+        std::vector<uint8_t> Z(Len);
+        dcl_implode(W, D.data(), D.size(), Mode, Bits, Z.data(), Len, &Len);
+        dcl_free(W);
+        return Z;
+    };
+    auto Kept = [&](const char *Name, uint32_t V, std::vector<uint8_t> &R) {
+        const vg_plugin *P = plugins::Find(Name, V);
+        if (!P || !P->record_kept) return UINT64_MAX - 1;
+        vg_reader Rr{ &R, R.size(), ReadVec };
+        return P->record_kept(&Rr);
+    };
+    const std::vector<uint8_t> A = AcText(40000, 3), Bv = AcText(9000, 4);
+    const std::vector<uint8_t> Za = Imp(A, 1, 5), Zb = Imp(Bv, 0, 6);
+    {   // ---- IS3Z: the 255-byte header, the streams, one directory, the file table
+        std::vector<uint8_t> F(255, 0);
+        const uint32_t OffA = 255, OffB = uint32_t(255 + Za.size());
+        F.insert(F.end(), Za.begin(), Za.end()); F.insert(F.end(), Zb.begin(), Zb.end());
+        const uint32_t Dt = uint32_t(F.size());
+        U16(F, 2); U16(F, 6 + 7 + 3); U16(F, 7);
+        for (char C : std::string("PROGRAM")) F.push_back(uint8_t(C));
+        F.insert(F.end(), 3, 0);
+        const uint32_t Ft = uint32_t(F.size());
+        auto Ent = [&](const std::string &Nm, uint32_t Size, uint32_t Sn, uint32_t Off) {
+            F.push_back(0); U16(F, 0); U32(F, Size); U32(F, Sn); U32(F, Off); U32(F, 0x5bce1f92u); U32(F, 0x20);
+            U16(F, uint32_t(30 + Nm.size() + 4)); U32(F, 0); F.push_back(uint8_t(Nm.size()));
+            for (char C : Nm) F.push_back(uint8_t(C));
+            F.insert(F.end(), 4, 0);
+        };
+        Ent("README.TXT", uint32_t(A.size()), uint32_t(Za.size()), OffA);
+        Ent("SETUP.EXE", uint32_t(Bv.size() - 1), uint32_t(Zb.size()), OffB);
+        auto P32 = [&](size_t At, uint32_t V) { for (int I = 0; I < 4; ++I) F[At + size_t(I)] = uint8_t(V >> (8 * I)); };
+        P32(0, 0x8C655D13u); F[4] = 0x3a; F[5] = 1; F[6] = 2; F[12] = 2;
+        P32(18, uint32_t(F.size())); P32(41, Dt); P32(45, Ft - Dt); F[49] = 1; P32(51, Ft); P32(55, uint32_t(F.size() - Ft));
+        NxCoded X = NxRound("IS3Z", 2, F);
+        CHECK(X.Ok && X.R.size() >= 64 && std::memcmp(X.R.data() + X.R.size() - 64, "VGIS3Z2", 8) == 0 && X.R.size() < 700);
+        CHECK(Kept("IS3Z", 2, X.R) == 0);
+        CHECK(AcAt(X.Ms, "PROGRAM/README.TXT", X.C, A) && AcAt(X.Ms, "PROGRAM/SETUP.EXE.dcl", X.C, Zb));
+        NxCoded Y = NxRound("IS3Z", 1, F);
+        CHECK(Y.Ok && AcAt(Y.Ms, "PROGRAM/SETUP.EXE", Y.C, Bv));   // version 1: the damaged stream's explode, under its name
+    }
+    {   // ---- IS3EX: Stirling's signature, one entry, its stream
+        std::vector<uint8_t> F = { 0x2a, 0xab, 0x79, 0xd8, 0x00, 0x01, 0x00, 0x00 };
+        F.resize(78, 0);
+        U32(F, 1);
+        const std::string Nm = "setup.exe", Sn = "_ins0432._mp";
+        U32(F, uint32_t(82 + 22 + Nm.size() + 2 + Sn.size())); U32(F, uint32_t(Za.size())); U32(F, uint32_t(A.size())); F.insert(F.end(), 8, 0);
+        U16(F, uint32_t(Nm.size()));
+        for (char C : Nm) F.push_back(uint8_t(C));
+        U16(F, uint32_t(Sn.size()));
+        for (char C : Sn) F.push_back(uint8_t(C));
+        F.insert(F.end(), Za.begin(), Za.end());
+        NxCoded X = NxRound("IS3EX", 2, F);
+        CHECK(X.Ok && X.R.size() >= 64 && std::memcmp(X.R.data() + X.R.size() - 64, "VGIS3X2", 8) == 0 && Kept("IS3EX", 2, X.R) == 0);
+        CHECK(AcAt(X.Ms, "setup.exe", X.C, A));
+    }
+    {   // ---- DCLDIR: two entries, the second stream not exploding (no DCL header)
+        std::vector<uint8_t> Junk = { 0x07, 0x09, 1, 2, 3, 4, 5, 6, 7, 8 }, F;
+        U32(F, 2);
+        const uint32_t S0 = 4 + 29 * 2, S1 = uint32_t(S0 + Zb.size());
+        for (int I = 0; I < 2; ++I) {
+            char Nm[13] = {};
+            std::memcpy(Nm, I ? "raw.bin" : "netscape.exe", I ? 7 : 12);
+            F.insert(F.end(), Nm, Nm + 13); U32(F, 0); U32(F, 0);
+            U32(F, I ? S1 : S0); U32(F, I ? uint32_t(S1 + Junk.size()) : S1);
+        }
+        F.insert(F.end(), Zb.begin(), Zb.end()); F.insert(F.end(), Junk.begin(), Junk.end());
+        NxCoded X = NxRound("DCLDIR", 2, F);
+        CHECK(X.Ok && X.R.size() >= 64 && std::memcmp(X.R.data() + X.R.size() - 64, "VGDCLD2", 8) == 0 && Kept("DCLDIR", 2, X.R) == 0);
+        CHECK(AcAt(X.Ms, "netscape.exe", X.C, Bv) && AcAt(X.Ms, "raw.bin.dcl", X.C, Junk));
+    }
+}
+
+// arc-implode: ARXPAK 2 and DFPACKED 2 through the host (their own tests: test_arxpak.c, test_dfpacked.c, case_v2). An
+// Arx Fatalis pak of a stored file and an imploded one (its FAT scrambled with the game's key) and a Daggerfall installer
+// pack of one file in two 256 KiB chunks imploded in both literal modes: each decodes with a record of layout and
+// implode's parameters only (record_kept 0, magics VGARXPK2 and VGDFPAK2) and CodedSource makes it again bit for bit.
+TEST(arc_implode_arxpak2_dfpacked2_through_the_host) {
+    auto ReadVec = [](void *Cx, uint64_t At, void *Buf, size_t N) { std::memcpy(Buf, static_cast<std::vector<uint8_t> *>(Cx)->data() + At, N); return VG_OK; };
+    auto U32 = [](std::vector<uint8_t> &B, uint32_t V) { for (int I = 0; I < 4; ++I) B.push_back(uint8_t(V >> (8 * I))); };
+    auto Imp = [](const uint8_t *D, size_t N, unsigned Mode, unsigned Bits) {
+        dcl *W = dcl_new();
+        size_t Len = 0;
+        dcl_implode(W, D, N, Mode, Bits, nullptr, 0, &Len);
+        std::vector<uint8_t> Z(Len);
+        dcl_implode(W, D, N, Mode, Bits, Z.data(), Len, &Len);
+        dcl_free(W);
+        return Z;
+    };
+    auto Kept = [&](const char *Name, std::vector<uint8_t> &R) {
+        const vg_plugin *P = plugins::Find(Name, 2);
+        if (!P || !P->record_kept) return UINT64_MAX - 1;
+        vg_reader Rr{ &R, R.size(), ReadVec };
+        return P->record_kept(&Rr);
+    };
+    {   // ---- ARXPAK: the FAT's offset, the files, the FAT's size and the FAT XORed with the game's key
+        static const char Key[] = "AVQF3FCKE50GRIAYXJP2AMEYO5QGA0JGIIH2NHBTVOA1VOGGU5H3GSSIARKPRQPQKKYEOIAQG1XRX0J4F5OEAEFI4DD3LL45VJTVOA1VOGGUKE50GRIAYX";
+        const std::vector<uint8_t> S = AcText(3000, 5), T = AcText(50000, 6);
+        const std::vector<uint8_t> Z = Imp(T.data(), T.size(), 0, 5);
+        std::vector<uint8_t> F, Fat;
+        U32(F, 0);
+        const uint32_t OffS = uint32_t(F.size());
+        F.insert(F.end(), S.begin(), S.end());
+        const uint32_t OffT = uint32_t(F.size());
+        F.insert(F.end(), Z.begin(), Z.end());
+        for (char C : std::string("GRAPH\\levels\\")) Fat.push_back(uint8_t(C));
+        Fat.push_back(0);
+        U32(Fat, 2);
+        for (char C : std::string("readme.txt")) Fat.push_back(uint8_t(C));
+        Fat.push_back(0);
+        U32(Fat, OffS); U32(Fat, 0); U32(Fat, 0); U32(Fat, uint32_t(S.size()));
+        for (char C : std::string("level0.dlf")) Fat.push_back(uint8_t(C));
+        Fat.push_back(0);
+        U32(Fat, OffT); U32(Fat, 1); U32(Fat, uint32_t(T.size())); U32(Fat, uint32_t(Z.size()));
+        const uint32_t Fo = uint32_t(F.size());
+        for (int I = 0; I < 4; ++I) F[size_t(I)] = uint8_t(Fo >> (8 * I));
+        U32(F, uint32_t(Fat.size()));
+        for (size_t I = 0; I < Fat.size(); ++I) F.push_back(uint8_t(Fat[I] ^ uint8_t(Key[I % (sizeof Key - 1)])));
+        NxCoded X = NxRound("ARXPAK", 2, F);
+        CHECK(X.Ok && X.R.size() >= 64 && std::memcmp(X.R.data() + X.R.size() - 64, "VGARXPK2", 8) == 0 && Kept("ARXPAK", X.R) == 0);
+        CHECK(AcAt(X.Ms, "GRAPH/levels/readme.txt", X.C, S) && AcAt(X.Ms, "GRAPH/levels/level0.dlf", X.C, T));
+    }
+    {   // ---- DFPACKED: D and F, the chunks (a 36-byte header each, then the stream), the directory, the folder name
+        const std::vector<uint8_t> D = AcText(0x40000 + 5000, 7);
+        std::vector<uint8_t> F;
+        U32(F, 0); U32(F, 0);
+        for (int K = 0; K < 2; ++K) {
+            const size_t At = size_t(K) * 0x40000, N = K ? 5000 : 0x40000;
+            const std::vector<uint8_t> Z = Imp(D.data() + At, N, unsigned(K), 6 - unsigned(K));
+            U32(F, 0x491038); U32(F, 0x4D2038); U32(F, uint32_t(N)); U32(F, uint32_t(Z.size())); U32(F, uint32_t(Z.size()));
+            U32(F, uint32_t(N)); U32(F, 0x80000); U32(F, 0); U32(F, 0x549754);
+            F.insert(F.end(), Z.begin(), Z.end());
+        }
+        const uint32_t Dp = uint32_t(F.size());
+        U32(F, uint32_t(D.size())); U32(F, 0);
+        char Nm[13] = "DAGGER.SND";
+        F.insert(F.end(), Nm, Nm + 13);
+        U32(F, 8);
+        const uint32_t Fp = uint32_t(F.size());
+        for (char C : std::string("ARENA2")) F.push_back(uint8_t(C));
+        F.insert(F.end(), 54, 0);
+        for (int I = 0; I < 4; ++I) { F[size_t(I)] = uint8_t(Dp >> (8 * I)); F[size_t(4 + I)] = uint8_t(Fp >> (8 * I)); }
+        NxCoded X = NxRound("DFPACKED", 2, F);
+        CHECK(X.Ok && X.R.size() >= 20 && std::memcmp(X.R.data(), "VGDFPAK2", 8) == 0 && Kept("DFPACKED", X.R) == 0);
+        CHECK(AcAt(X.Ms, "ARENA2/DAGGER.SND", X.C, D));
+    }
+}
