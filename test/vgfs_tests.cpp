@@ -20617,7 +20617,7 @@ TEST(arc_oldzip_zip10_winzip_window_through_the_host) {
     CHECK(Mb && Mb->where == VG_IN_CONTENT && Mb->size == B.size() && std::memcmp(Y.C.data() + Mb->extents[0].at, B.data(), B.size()) == 0);
     const vg_plugin *Z10 = plugins::Find("ZIP", 10), *Z9 = plugins::Find("ZIP", 9);
     CHECK(Z10 && Z10->record_kept);
-    if (Z10 && Z10->record_kept) { vg_reader Rr{ &Y.R, Y.R.size(), ReadVec }; CHECK(Z10->record_kept(&Rr) == 0); }
+    if (Z10 && Z10->record_kept) { vg_reader Rr = PcReader(Y.R); CHECK(Z10->record_kept(&Rr) == 0); }
     {
         vg_reader Rd = PcReader(Z);
         PcW Cw, Rw; vg_writer CW{ &Cw, PcW::Put }, RW{ &Rw, PcW::Put };

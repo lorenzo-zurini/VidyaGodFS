@@ -2398,21 +2398,32 @@ static void case_v10(void)
     ptest_buf b = deflated_wz(t + 200000, cut - 200000, 0, win);           /* normal */
     ptest_buf c = deflated_wz(t + cut - 40, blen, 0, win);                 /* normal, its end the window's */
     ptest_buf d = deflated_wz(t + 5000, 3000, 1, win);                     /* maximum, short */
+    /* a member whose last match runs past the encoder's first read (65,536 bytes) with every compressed byte already
+     * given to inflate: the pull that makes the content for an encoder must still get the match's rest (Alice's
+     * keep_brick1_4ash.ftx) */
+    unsigned char *f = malloc(65830);
+    uint64_t fs = 99;
+    memcpy(f, t + 123457, 65530);
+    (void)fs;
+    memset(f + 65530, 0, 300);
+    ptest_buf fz = deflated_wz(f, 65830, 0, win);
     free(win);
-    zspec e[5] = { { "pak/a.shader", 0, 8, 2, 20, 0, a.p, a.n, 120000, -1, 0, 0 },
+    zspec e[6] = { { "pak/a.shader", 0, 8, 2, 20, 0, a.p, a.n, 120000, -1, 0, 0 },
                    { "pak/b.st", 0, 8, 0, 20, 0, b.p, b.n, cut - 200000, -1, 0, 0 },
                    { "pak/stored.dat", 0, 0, 0, 10, 0, t + 7, 999, 999, -1, 0, 0 },
                    { "pak/c.cfg", 0, 8, 0, 20, 0, c.p, c.n, blen, -1, 0, 0 },
-                   { "pak/d.txt", 0, 8, 2, 20, 0, d.p, d.n, 3000, -1, 0, 0 } };
-    uint32_t crcs[5] = { crc_of(t, 120000), crc_of(t + 200000, cut - 200000), crc_of(t + 7, 999), crc_of(t + cut - 40, blen), crc_of(t + 5000, 3000) };
+                   { "pak/d.txt", 0, 8, 2, 20, 0, d.p, d.n, 3000, -1, 0, 0 },
+                   { "pak/f.ftx", 0, 8, 0, 20, 0, fz.p, fz.n, 65830, -1, 0, 0 } };
+    uint32_t crcs[6] = { crc_of(t, 120000), crc_of(t + 200000, cut - 200000), crc_of(t + 7, 999), crc_of(t + cut - 40, blen), crc_of(t + 5000, 3000),
+                         crc_of(f, 65830) };
     mk_crc = crcs;
-    ptest_buf zz = mkzip(e, 5, 0, 0), co, re;
+    ptest_buf zz = mkzip(e, 6, 0, 0), co, re;
     mk_crc = NULL;
     P = Z10; V = 10;
     if (round_trip("zip10 WinZip members", zz.p, zz.n, &co, &re, 120)) {
         rinfo ri;
         /* (the zlib family makes some of them first: zlib and Info-ZIP often agree; the carried one only WinZip's makes) */
-        CHECK(read_rinfo(&re, &ri) && ri.ns == 4 && ri.iz + ri.family == 4 && ri.iz >= 1);
+        CHECK(read_rinfo(&re, &ri) && ri.ns == 5 && ri.iz + ri.family == 5 && ri.iz >= 1);
         CHECK(memcmp(re.p + re.n - 40, "VGZIPR10", 8) == 0);
         ptest_mem km;
         vg_reader kr = ptest_reader(&km, re.p, re.n);
@@ -2483,7 +2494,7 @@ static void case_v10(void)
         }
         free(z9.p);
     }
-    free(zz.p); free(a.p); free(b.p); free(c.p); free(d.p); free(t);
+    free(zz.p); free(a.p); free(b.p); free(c.p); free(d.p); free(fz.p); free(f); free(t);
     P = keep; V = keepv;
 }
 
