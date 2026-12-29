@@ -356,6 +356,11 @@ static const struct kat { int kind; uint32_t seed; size_t n; unsigned group, dep
     { 3, 26619u, 100000, 4, 3000, 27136,  64250, 0xbb151d91u },   /* ARJ 2.41a -m1 -jm: 26,619 back taken */
     { 3, 26620u, 100000, 4, 3000, 27136,  64258, 0x5d867938u },   /* ARJ 2.41a -m1 -jm: 26,620 back not */
     { 3, 26108u, 100000, 6,  260, 26624,  64258, 0x9b35b6e7u },   /* ARJ 2.50a -m1: 26,108 back not */
+    /* walks with no match (kind 5): the budget, then one entry more */
+    { 5, 256u, 40000, 4,  256, 26624,  25695, 0x1ef5a123u },   /* ARJ 2.41a -m1: 256 colliders, the string found */
+    { 5, 257u, 40000, 4,  256, 26624,  25689, 0x990eac44u },   /* ARJ 2.41a -m1: 257 colliders, not */
+    { 5, 264u, 40000, 6,  260, 26624,  25686, 0x2500fd64u },   /* ARJ 2.50a -m1: 264 colliders, the string found */
+    { 5, 265u, 40000, 6,  260, 26624,  25686, 0x47f54100u },   /* ARJ 2.50a -m1: 265 colliders, not */
 };
 
 /* the stream ARJ made of a known answer's input (made here by arjenc, checked against ARJ's size and CRC-32) */
