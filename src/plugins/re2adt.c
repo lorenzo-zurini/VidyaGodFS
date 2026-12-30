@@ -297,3 +297,132 @@ static uint64_t re2_kept_seg(const sr_seg *s, const vg_reader *record, const uns
 }
 static uint64_t adt_record_kept(const vg_reader *record) { return sr_record_kept(&SPA, record, 0, re2_kept_seg); }
 static uint64_t bin_record_kept(const vg_reader *record) { return sr_record_kept(&SPB, record, 0, re2_kept_seg); }
+
+/* ---- arc-capcom (12-30): RE2ADT 2 and RE2BIN 3, no fixes and no code-length bits (USER 12-28: no fallbacks) -----------
+ * A stream is made from its decoded bytes alone by re2lz_make (re2lz.h: the predictor's parse, LHA's block closing,
+ * Capcom's code-length builder), or the file is refused: Capcom's tool sometimes looks at fewer candidates than the
+ * predictor (arc-capcom's report), and no stream, parse or code bits are kept.
+ * RECORD LAYOUT RE2ADT/2 (trailer "VGRE2A02") and RE2BIN/2's successor RE2BIN/3 (trailer "VGRE2B03"), segrec, no head:
+ *   K_RE2 (3), arg 0, record bytes exactly 5: the 4 bytes the decoder skips (the decoded size, inverted, in the real
+ *   files) and the last byte's unused bits;
+ *   SR_RAW: RE2BIN's table, and bytes after a stream inside its entry or file;
+ *   SR_STORED: a RE2BIN entry that is no stream at all (its bytes are the member, as version 2).
+ * No SR_KEEP is written or read. record_kept: 0 for a record that reads. Older versions' exact paths: none (RE2ADT 1 and
+ * RE2BIN 2 kept every stream's code-length bits and fixes). */
+static int g_check3(const sr_seg *s, char *err, size_t errlen)
+{
+    if (s->kind != K_RE2 || s->arg != 0 || s->r_n != 5) { sr_seterr(err, errlen, "re2: a segment's kind or sizes do not fit"); return VG_ERR; }
+    return VG_OK;
+}
+
+static int gen3(void *state, sr_src *src, uint64_t i, const sr_seg *s, const unsigned char *content, const unsigned char *rec,
+                unsigned char *out, char *err, size_t errlen)
+{
+    (void)state; (void)src; (void)i;
+    if (re2lz_make(content, (size_t)s->c_n, rec, rec[4], out, (size_t)s->n) != s->n) {
+        sr_seterr(err, errlen, "re2: a stream is not made again");
+        return VG_ERR;
+    }
+    return VG_OK;
+}
+
+static const sr_plugin SPA2 = { "re2adt", { 'V', 'G', 'R', 'E', '2', 'A', '0', '2' }, 1, gen3, g_new, g_free, g_check3 };
+static const sr_plugin SPB3 = { "re2bin", { 'V', 'G', 'R', 'E', '2', 'B', '0', '3' }, 1, gen3, g_new, g_free, g_check3 };
+
+/* one stream for the exact versions: K_RE2 with its 5 parameter bytes, or refused; SR_STORED when it is no stream */
+static int put_stream3(sr_build *b, const vg_reader *c, uint64_t at, uint64_t n, uint64_t *made, char *err, size_t errlen)
+{
+    int rc = VG_ERR;
+    unsigned char *src = malloc(n ? (size_t)n : 1), *dec = NULL;
+    size_t dn = 0, used;
+    if (!src) { sr_seterr(err, errlen, "re2: out of memory"); return VG_ERR; }
+    if (sr_rd(c, at, src, (size_t)n) != VG_OK) { sr_seterr(err, errlen, "re2: the file does not read"); goto done; }
+    size_t cap = n < (DEC_MAX - 4096) / RATIO ? (size_t)n * RATIO + 4096 : DEC_MAX;
+    dec = malloc(cap);
+    if (!dec) { sr_seterr(err, errlen, "re2: out of memory"); goto done; }
+    used = re2lz_decode(src, (size_t)n, dec, cap, &dn);
+    if (used == SIZE_MAX || !dn) {
+        if (sr_stored(b, c, at, n, err, errlen) != VG_OK) goto done;   /* (no stream: its bytes as they are) */
+        rc = VG_OK;
+        goto done;
+    }
+    unsigned pad;
+    if (re2lz_pad(src, used, &pad)) { sr_seterr(err, errlen, "re2: the stream does not decode"); goto done; }
+    unsigned char par[5];
+    memcpy(par, src, 4);
+    par[4] = (unsigned char)pad;
+    int r = sr_check(b, sr_build_count(b), K_RE2, 0, src, used, dec, dn, par, 5, err, errlen);
+    if (r < 0) goto done;
+    if (!r) { sr_seterr(err, errlen, "re2: the stream at %llu is not what any encoder here makes (Capcom's tool is not known exactly)", (unsigned long long)at); goto done; }
+    if (sr_put(b, K_RE2, 0, used, dec, dn, par, 5, err, errlen) != VG_OK) goto done;
+    if (used < n && sr_raw_mem(b, src + used, n - used, err, errlen) != VG_OK) goto done;
+    ++*made;
+    rc = VG_OK;
+done:
+    free(src); free(dec);
+    return rc;
+}
+
+static int adt_decode2(const vg_reader *c, vg_writer *content, vg_writer *record, char *err, size_t errlen)
+{
+    if (!adt_recognise(c)) { sr_seterr(err, errlen, "re2adt: not a Resident Evil 2 .adt stream"); return VG_ERR; }
+    uint64_t made = 0;
+    sr_build *b = sr_build_new(&SPA2, content, record, NULL, 0, err, errlen);
+    if (!b) return VG_ERR;
+    int rc = put_stream3(b, c, 0, c->size, &made, err, errlen);
+    if (rc == VG_OK && !made) { sr_seterr(err, errlen, "re2adt: not a stream"); rc = VG_ERR; }
+    if (rc == VG_OK) rc = sr_finish(b, c->size, err, errlen);
+    sr_build_free(b);
+    return rc;
+}
+
+static int bin_decode3(const vg_reader *c, vg_writer *content, vg_writer *record, char *err, size_t errlen)
+{
+    slot *s;
+    uint64_t tn;
+    long m = bin_walk(c, &s, &tn);
+    if (m < 2) { sr_seterr(err, errlen, "re2bin: not a Resident Evil 2 offset table"); return VG_ERR; }
+    uint64_t made = 0;
+    int rc = VG_ERR;
+    sr_build *b = sr_build_new(&SPB3, content, record, NULL, 0, err, errlen);
+    if (!b) goto done;
+    if (sr_raw(b, c, 0, tn, err, errlen) != VG_OK) goto done;
+    for (long i = 0; i < m; ++i) {
+        if (s[i].n > DEC_MAX) { if (sr_stored(b, c, s[i].at, s[i].n, err, errlen) != VG_OK) goto done; continue; }
+        if (put_stream3(b, c, s[i].at, s[i].n, &made, err, errlen) != VG_OK) goto done;
+    }
+    rc = sr_finish(b, c->size, err, errlen);
+done:
+    sr_build_free(b);
+    free(s);
+    return rc;
+}
+
+static void *open3(const sr_plugin *P, const vg_reader *content, const vg_reader *record, char *err, size_t errlen)
+{
+    sr_enc *e = sr_enc_open(P, content, record, err, errlen);
+    if (e && sr_enc_kept(e)) { sr_enc_close(e); sr_seterr(err, errlen, "re2: the record keeps a stream (this version keeps none)"); return NULL; }
+    return e;
+}
+static uint64_t adt_encoded_size2(const vg_reader *content, const vg_reader *record, char *err, size_t errlen) { return sr_encoded_size(&SPA2, content, record, err, errlen); }
+static void *adt_encoder_open2(const vg_reader *content, const vg_reader *record, char *err, size_t errlen) { return open3(&SPA2, content, record, err, errlen); }
+static uint64_t bin_encoded_size3(const vg_reader *content, const vg_reader *record, char *err, size_t errlen) { return sr_encoded_size(&SPB3, content, record, err, errlen); }
+static void *bin_encoder_open3(const vg_reader *content, const vg_reader *record, char *err, size_t errlen) { return open3(&SPB3, content, record, err, errlen); }
+static uint64_t adt_record_kept2(const vg_reader *record) { return sr_record_kept(&SPA2, record, 1, NULL) == 0 ? 0 : UINT64_MAX; }
+static uint64_t bin_record_kept3(const vg_reader *record) { return sr_record_kept(&SPB3, record, 1, NULL) == 0 ? 0 : UINT64_MAX; }
+
+const vg_plugin vg_plugin_re2adt2 = {
+    VG_PLUGIN_ABI, "RE2ADT", 2,
+    "Resident Evil 2 (PC) .adt file: Capcom's LZ + Huffman stream made again from the decoded bytes alone, or refused; record RE2ADT/2",
+    adt_recognise, adt_list, adt_decode2, adt_encoded_size2, adt_encoder_open2, re2_encode, re2_encoder_close,
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = adt_record_kept2
+};
+
+const vg_plugin vg_plugin_re2bin3 = {
+    VG_PLUGIN_ABI, "RE2BIN", 3,
+    "Resident Evil 2 (PC) Common/bin offset table with every entry decoded and made again from its decoded bytes alone, or refused; record RE2BIN/3",
+    bin_recognise, bin_list, bin_decode3, bin_encoded_size3, bin_encoder_open3, re2_encode, re2_encoder_close,
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = bin_record_kept3
+};

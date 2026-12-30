@@ -10,6 +10,7 @@
 #include "vised.h"    // (arc-vise: the VISE 2 case builds its stream with it)
 
 #include "dcp2.h"     // (arc-pkzip: the ZIPLOC 2 case builds its CP2 streams with it)
+#include "yaz0mk8.h"  // (arc-lzss3: the MK8GHOST 3 case builds its streams with it)
 #include "test_guard.h"
 #include <random>
 #include <sys/wait.h>
@@ -43,6 +44,7 @@
 #include "vgseg.h"
 #include "segrec.h"   // (arc-reckept: record_kept of every record family)
 #include "rar29x.h"   // (arc-rarexact: the RAR 9 case packs its file with it)
+#include "rar29m3.h"  // (arc-rarm3: the RAR 10 case packs its group with it)
 #include "xseg.h"
 #include "pview.h"
 #include "segs.h"
@@ -20875,6 +20877,73 @@ TEST(arc_rarexact_rar9_m1_through_the_host) {
 }
 
 // ==========================================================================
+// arc-rarm3: RAR 10 through the host. A solid RAR4 group compressed as WinRAR 3.x's -m5 makes it (rar29m3.h: an LZ file
+// of random bytes, then a PPM text file with runs), as rar 3.93 made the same group bit for bit in test_rar: RAR 10 makes
+// it again (layout RAR/10, record_kept 0); RAR 9 refuses it.
+TEST(arc_rarm3_rar10_m5_group_through_the_host) {
+    auto L16 = [](std::vector<uint8_t> &V, unsigned Y) { V.push_back(uint8_t(Y)); V.push_back(uint8_t(Y >> 8)); };
+    auto L32 = [](std::vector<uint8_t> &V, uint32_t Y) { for (int I = 0; I < 4; ++I) V.push_back(uint8_t(Y >> (8 * I))); };
+    std::vector<uint8_t> A(6000), T;
+    uint32_t X = 5;
+    for (auto &B : A) { X ^= X << 13; X ^= X >> 17; X ^= X << 5; B = uint8_t(X >> 24); }
+    const char *W[] = { "crack ", "nfo ", "the ", "group ", "release ", "of " };
+    while (T.size() < 5000) {
+        X ^= X << 13; X ^= X >> 17; X ^= X << 5;
+        if (X % 9 == 0) T.insert(T.end(), 6 + X % 20, '=');
+        else if (X % 9 == 1) { T.push_back('\r'); T.push_back('\n'); }
+        else { const char *S = W[(X >> 8) % 6]; T.insert(T.end(), S, S + std::strlen(S)); }
+    }
+    T.resize(5000);
+    std::vector<uint8_t> Pk[2];
+    {
+        const uint8_t *D[2] = { A.data(), T.data() };
+        size_t N[2] = { A.size(), T.size() };
+        int Md[2] = { M3_LZ, M3_PPM };
+        auto Put = [](void *Ctx, size_t F, const uint8_t *P, size_t N) -> int { auto *V = static_cast<std::vector<uint8_t> *>(Ctx); V[F].insert(V[F].end(), P, P + N); return 0; };
+        CHECK(m3e_group(5, 4u << 20, 2, D, N, Md, Put, Pk) == 0);
+    }
+    std::vector<uint8_t> Rar = { 'R', 'a', 'r', '!', 0x1A, 0x07, 0x00 };
+    auto Block = [&](unsigned Type, unsigned Flags, const std::vector<uint8_t> &H, const std::vector<uint8_t> &Data) {
+        std::vector<uint8_t> B = { 0, 0, uint8_t(Type) };
+        L16(B, Flags); L16(B, unsigned(7 + H.size()));
+        B.insert(B.end(), H.begin(), H.end());
+        const uint32_t C = uint32_t(crc32(0, B.data() + 2, uInt(B.size() - 2))) & 0xffff;
+        B[0] = uint8_t(C); B[1] = uint8_t(C >> 8);
+        Rar.insert(Rar.end(), B.begin(), B.end());
+        Rar.insert(Rar.end(), Data.begin(), Data.end());
+    };
+    Block(0x73, 0x08, std::vector<uint8_t>(6, 0), {});
+    const std::vector<uint8_t> *Un[2] = { &A, &T };
+    const std::string Names[2] = { "crack\\patch.exe", "crack\\release.nfo" };
+    for (int F = 0; F < 2; ++F) {
+        std::vector<uint8_t> H;
+        L32(H, uint32_t(Pk[F].size())); L32(H, uint32_t(Un[F]->size())); H.push_back(2); L32(H, uint32_t(crc32(0, Un[F]->data(), uInt(Un[F]->size()))));
+        L32(H, 0x5A3C2E11u); H.push_back(29); H.push_back(0x35); L16(H, unsigned(Names[F].size())); L32(H, 0x20);
+        H.insert(H.end(), Names[F].begin(), Names[F].end());
+        Block(0x74, 0x8000 | 0xC0 | (F ? 0x10 : 0), H, Pk[F]);   // 4 MiB dictionary; the second file solid
+    }
+    Block(0x7B, 0, {}, {});
+    NxCoded C = NxRound("RAR", 10, Rar);
+    const plugins::Member *M = NxFind(C.Ms, "crack/release.nfo");
+    CHECK(C.Ok && M && M->size == T.size());
+    const vg_plugin *P = plugins::Find("RAR", 10);
+    CHECK(P != nullptr);
+    if (P) {
+        vg_reader Rr = PcReader(C.R);
+        CHECK(P->record_kept && P->record_kept(&Rr) == 0);
+        CHECK(C.R.size() >= 64 && std::memcmp(C.R.data() + C.R.size() - 64, "VGRAR010", 8) == 0);
+    }
+    const vg_plugin *P9 = plugins::Find("RAR", 9);
+    CHECK(P9 != nullptr);
+    if (P9) {
+        vg_reader Rd = PcReader(Rar);
+        PcW Cw, Rw; vg_writer CW{ &Cw, PcW::Put }, RW{ &Rw, PcW::Put };
+        char E[512] = "";
+        CHECK(P9->decode(&Rd, &CW, &RW, E, sizeof E) == VG_ERR);
+    }
+}
+
+// ==========================================================================
 // arc-lzmazoo: NSIS 2 through the host. A solid NSIS installer whose one LZMA stream is in the LZMA SDK 4.x's max mode
 // (lzma_sdk4max_encode: 7-Zip 3.09 to 4.20's a=2 with 64 fast bytes, NSIS 2.06's makensis): NSIS 2 makes it again (a
 // record of layout only, record_kept 0) and CodedSource gives it back bit for bit; NSIS 1 keeps the stream.
@@ -21921,4 +21990,255 @@ TEST(arc_misc5_rnc4_window_edge_through_the_host) {
     PcW Cw, Rw; vg_writer CW{ &Cw, PcW::Put }, RW{ &Rw, PcW::Put };
     char E[256] = "";
     CHECK(P3->decode(&Rd, &CW, &RW, E, sizeof E) == VG_ERR && std::strstr(E, "plugin gap"));
+}
+
+// ==========================================================================
+// arc-capcom (12-30; their own tests: test/plugins/test_rofs.c, test_re3sld.c, test_bof4lz.c, test_ps3rlz.c,
+// test_re2adt.c): the no-fallback versions through the host. Each makes its container again from the content and a record
+// of layout and parameters only (record_kept 0), and refuses a stream its encoder does not make (the older version keeps
+// it with exceptions or corrections).
+// ==========================================================================
+#include "caplzh.h"
+TEST(arc_capcom_no_fallback_versions_through_the_host) {
+    auto U32 = [](std::vector<uint8_t> &B, uint32_t V) { for (int I = 0; I < 4; ++I) B.push_back(uint8_t(V >> (8 * I))); };
+    auto Kept0 = [](const char *Name, uint32_t V, const std::vector<uint8_t> &R) {
+        const vg_plugin *P = plugins::Find(Name, V);
+        CHECK(P != nullptr && P->record_kept != nullptr);
+        if (!P || !P->record_kept) return;
+        vg_reader Rr = PcReader(R);
+        CHECK(P->record_kept(&Rr) == 0);
+    };
+    auto Refused = [](const char *Name, uint32_t V, const std::vector<uint8_t> &F) {
+        const vg_plugin *P = plugins::Find(Name, V);
+        CHECK(P != nullptr);
+        if (!P) return;
+        vg_reader Rd = PcReader(F);
+        PcW Cw, Rw; vg_writer CW{ &Cw, PcW::Put }, RW{ &Rw, PcW::Put };
+        char E[512] = "";
+        CHECK(P->decode(&Rd, &CW, &RW, E, sizeof E) == VG_ERR);
+    };
+    // ---- RE2ADT 2: a stream re2lz_make makes, and one of flat codes (version 1 keeps its code bits)
+    {
+        std::vector<uint8_t> D(40000);
+        for (size_t I = 0; I < D.size(); ++I) D[I] = uint8_t(I % 1000 < 600 ? (I * 7) & 0x3F : "LEON KENNEDY CLAIRE "[I % 20]);
+        const unsigned char Head[4] = { 0xBF, 0x63, 0xFF, 0xFF };
+        std::vector<uint8_t> S(100000);
+        size_t M = re2lz_make(D.data(), D.size(), Head, 0, S.data(), S.size());
+        CHECK(M != SIZE_MAX && M < S.size());
+        S.resize(M);
+        NxCoded X = NxRound("RE2ADT", 2, S);
+        CHECK(X.Ok && X.C == D);
+        Kept0("RE2ADT", 2, X.R);
+        NxCoded Y = NxRound("RE2ADT", 1, S);       // (version 1 makes it too, keeping its code bits)
+        CHECK(Y.Ok && Y.R.size() > X.R.size());
+    }
+    // ---- BOF4LZ 2: a texture LZHUF.C's tree makes; a stream with an exception refused
+    {
+        caplzh *W = caplzh_new();
+        std::vector<uint8_t> D(8192), S(20000), T(20000);
+        for (size_t I = 0; I < D.size(); ++I) D[I] = uint8_t(I < 3000 ? 0 : (I * 13) & 0x7F);
+        size_t M = caplzh_encode(W, D.data(), D.size(), nullptr, 0, S.data(), S.size());
+        caplzh_exc E = { 2, 67, 1 };
+        size_t Mt = caplzh_encode(W, D.data(), D.size(), &E, 1, T.data(), T.size());
+        caplzh_free(W);
+        CHECK(M < S.size() && Mt < T.size());
+        S.resize(M); T.resize(Mt);
+        NxCoded X = NxRound("BOF4LZ", 2, S);
+        CHECK(X.Ok && X.C == D);
+        Kept0("BOF4LZ", 2, X.R);
+        Refused("BOF4LZ", 2, T);
+        NxCoded Y = NxRound("BOF4LZ", 1, T);
+        CHECK(Y.Ok);
+    }
+    // ---- PS3RLZ 2: a coded stream of Sony's predicted items and a stored one
+    {
+        std::vector<uint8_t> D(30000);
+        for (size_t I = 0; I < D.size(); ++I) D[I] = uint8_t(I % 300 < 200 ? (I / 3) & 0xFF : "CAPTION "[I % 8]);
+        std::vector<uint8_t> F = { '2', 'R', 'L', 'Z' }, S(60000);
+        struct Feed { rlz_pred *P; } Fd = { rlz_pred_new(D.data(), D.size()) };
+        auto Next = [](void *U, uint64_t Pos, rlz_item *It) { *It = rlz_predict_at(static_cast<Feed *>(U)->P, Pos); return 0; };
+        size_t M = rlz_encode(D.data(), D.size(), 5, Next, &Fd, S.data(), S.size());
+        rlz_pred_free(Fd.P);
+        CHECK(M < S.size());
+        F.insert(F.end(), S.begin(), S.begin() + long(M));
+        F.push_back(0x80); F.push_back(0); F.push_back(0); F.push_back(0); F.push_back(5);
+        for (char C : std::string("tail!")) F.push_back(uint8_t(C));
+        F.push_back(0x7E);
+        NxCoded X = NxRound("PS3RLZ", 2, F);
+        CHECK(X.Ok && X.C.size() == 30005);
+        Kept0("PS3RLZ", 2, X.R);
+    }
+    // ---- RE3SLD 2: a mask the rule makes (a literal run of 4, a copy of 8 from 4 back); one it does not (a copy of 2
+    // while a literal run is open)
+    {
+        std::vector<uint8_t> F(8, 0);
+        U32(F, 1); U32(F, 8 + 4 + 5 + 2 + 1);
+        U32(F, 2);
+        for (uint8_t C : { uint8_t(0x84), uint8_t('A'), uint8_t('B'), uint8_t('C'), uint8_t('D') }) F.push_back(C);
+        F.push_back(uint8_t((8 - 2) << 3)); F.push_back(0);
+        F.push_back(0);
+        NxCoded X = NxRound("RE3SLD", 2, F);
+        CHECK(X.Ok && X.C.size() == 12 && std::memcmp(X.C.data(), "ABCDABCDABCD", 12) == 0);
+        Kept0("RE3SLD", 2, X.R);
+        // "ABCDABE": literal run of 4, then a copy of 2 ("AB") from 4 back, then "E": the rule writes 7 literals
+        std::vector<uint8_t> G;
+        U32(G, 1); U32(G, 8 + 4 + 5 + 2 + 2 + 3);
+        U32(G, 3);
+        for (uint8_t C : { uint8_t(0x84), uint8_t('A'), uint8_t('B'), uint8_t('C'), uint8_t('D') }) G.push_back(C);
+        G.push_back(uint8_t(0)); G.push_back(0);                  // copy: length 2, distance 4
+        G.push_back(0x81); G.push_back('E');
+        G.push_back(0); G.push_back(0); G.push_back(0);
+        NxCoded Y = NxRound("RE3SLD", 1, G);
+        CHECK(Y.Ok && Y.C.size() == 7);
+        Refused("RE3SLD", 2, G);
+    }
+    // ---- ROFS 3: a NotComp volume (layout alone); its record "VGROFS3"
+    {
+        std::vector<uint8_t> V;
+        for (uint32_t W : { 3u, 1u, 4u, 0x10100u, 0x400u }) U32(V, W);
+        V.push_back(0); for (char C : std::string("DATA")) V.push_back(uint8_t(C)); V.push_back(0);
+        U32(V, 0x200); const size_t DszAt = V.size(); U32(V, 0);
+        for (char C : std::string("ETC")) V.push_back(uint8_t(C)); V.push_back(0);
+        V.resize(0x1000, 0);
+        U32(V, 1); const size_t E0 = V.size(); U32(V, 0); U32(V, 0); for (char C : std::string("B.VB")) V.push_back(uint8_t(C)); V.push_back(0);
+        for (int I = 0; I < 4; ++I) V[DszAt + size_t(I)] = uint8_t(uint32_t(V.size() - 0x1000) >> (8 * I));
+        V.resize(0x1800, 0);
+        const std::string B = "plain sound bytes, not compressed";
+        V.push_back(24); V.push_back(0); V.push_back(1); V.push_back(0); U32(V, uint32_t(B.size()));
+        for (int J = 0; J < 7; ++J) V.push_back(uint8_t("NotComp"[J] ^ (B.size() % 20)));
+        V.push_back(B.size() % 20);
+        U32(V, 0); U32(V, uint32_t(B.size()));
+        std::vector<uint8_t> Blk(B.begin(), B.end());
+        static const uint16_t Runs[64] = { 230, 420, 230, 453, 304, 232, 987, 139, 321, 398, 942, 313, 240, 634, 713, 432, 503, 129, 312, 645,
+            602, 347, 783, 821, 740, 502, 323, 209, 823, 901, 123, 198, 821, 321, 390, 673, 589, 834, 507, 997, 432, 109, 320, 192, 902, 363, 523,
+            154, 577, 222, 350, 858, 603, 340, 104, 744, 801, 113, 432, 562, 729, 611, 356, 656 };
+        uint32_t S = 0;
+        auto Step = [&]() { S = S * 0x5D588B65u + 0x8000000Bu; return S >> 24; };
+        unsigned X = Step(), Run = Step() % 63, Cnt = 0;
+        for (auto &C : Blk) { if (Cnt > Runs[Run]) { Run = Step() % 63; X = Step(); Cnt = 0; } C ^= uint8_t(X); ++Cnt; }
+        V.insert(V.end(), Blk.begin(), Blk.end());
+        for (int I = 0; I < 4; ++I) { V[E0 + size_t(I)] = uint8_t(uint32_t(0x1800 / 8) >> (8 * I)); V[E0 + 4 + size_t(I)] = uint8_t(uint32_t(V.size() - 0x1800) >> (8 * I)); }
+        V.resize((V.size() + 2047) / 2048 * 2048, 0);
+        NxCoded Xc = NxRound("ROFS", 3, V);
+        CHECK(Xc.Ok && Xc.R.size() > 8 && std::memcmp(Xc.R.data(), "VGROFS3", 7) == 0);
+        Kept0("ROFS", 3, Xc.R);
+    }
+}
+
+// arc-lzss3 (12-29): the exact-only versions, MW2PACK 4 and MK8GHOST 2, through the host: what an exact encoder makes is
+// made again with a record of layout only; what none makes refuses the file.
+TEST(arc_lzss3_exact_only_through_the_host) {
+    auto U32 = [](std::vector<uint8_t> &B, uint32_t V) { for (int K = 0; K < 4; ++K) B.push_back(uint8_t(V >> (8 * K))); };
+    auto Put32 = [](std::vector<uint8_t> &B, size_t At, uint32_t V) { for (int K = 0; K < 4; ++K) B[At + K] = uint8_t(V >> (8 * K)); };
+    // MW2PACK 4: a stored RIFF entry and a packed one; the packed stream all literals, as LZSS.C codes bytes with no
+    // repeat and no zero (its ring's zeros give it nothing to match)
+    {
+        auto Db = [&](uint32_t N) {
+            std::vector<uint8_t> A;
+            U32(A, 2); U32(A, 12); U32(A, 0);
+            const char *Riff = "RIFF\x08\0\0\0WAVEdata";
+            A.insert(A.end(), Riff, Riff + 16);
+            Put32(A, 8, uint32_t(A.size()));
+            U32(A, N);
+            for (uint32_t I = 0; I < N; ++I) { if (I % 8 == 0) A.push_back(0xFF); A.push_back(uint8_t(1 + (I * 7) % 255)); }
+            return A;
+        };
+        const vg_plugin *Pl = plugins::Find("MW2PACK", 4);
+        CHECK(Pl != nullptr && Pl->record_kept != nullptr);
+        if (Pl) {
+            std::vector<uint8_t> A = Db(200), C, R;
+            CHECK(consoleRoundTrip(*Pl, A, C, R, nullptr) && C.size() == 216 && C[0] == 'R');
+            vg_reader Rr = PcReader(R);
+            CHECK(Pl->record_kept(&Rr) == 0);
+            // 300 bytes: from byte 255 on they repeat, LZSS.C would match them; a stream of literals is not its, refused
+            std::vector<uint8_t> B = Db(300);
+            MemByteSource Src(B);
+            std::vector<plugins::Member> Ms;
+            std::string Err;
+            CHECK(plugins::List(*Pl, Src, Ms, Err) && Ms.size() == 2);
+            vg_reader Rd = PcReader(B);
+            PcW Cw, Rw; vg_writer CW{ &Cw, PcW::Put }, RW{ &Rw, PcW::Put };
+            char E[256] = "";
+            CHECK(Pl->decode(&Rd, &CW, &RW, E, sizeof E) == VG_ERR && std::strstr(E, "not LZSS.C's own streams"));
+        }
+    }
+    // MK8GHOST 2: a ghost of two literal-only Yaz0 streams of bytes with no repeat (what Nintendo's encoders make of
+    // them): made again; with a 300-byte stream (repeats no encoder of Nintendo's leaves as literals): refused
+    {
+        auto Ghost = [&](uint32_t N1) {
+            std::vector<uint8_t> A(0xC00, 0x11);
+            const uint32_t H = 0x80;
+            auto Stream = [&](std::vector<uint8_t> &B, uint32_t N, uint8_t Seed) {
+                B.insert(B.end(), { 'Y', 'a', 'z', '0', uint8_t(N >> 24), uint8_t(N >> 16), uint8_t(N >> 8), uint8_t(N), 0, 0, 0, 0, 0, 0, 0, 0 });
+                for (uint32_t I = 0; I < N; ++I) { if (I % 8 == 0) B.push_back(I + 8 <= N ? 0xFF : uint8_t(0xFF00u >> (N - I))); B.push_back(uint8_t(Seed + I * 3)); }
+                while (B.size() % 64) B.push_back(0);
+            };
+            std::vector<uint8_t> S;
+            U32(S, 0); U32(S, H); S.resize(0x34, 0);
+            U32(S, 0); U32(S, H + N1 + 77); U32(S, 0); U32(S, 0); U32(S, 2);
+            S.resize(H, 0);
+            Put32(S, 0x48, H);
+            Stream(S, N1, 1);
+            Put32(S, 0x4C, uint32_t(S.size()));
+            Stream(S, 77, 9);
+            Put32(S, 0x34, uint32_t(S.size()));
+            A.insert(A.end(), S.begin(), S.end());
+            Put32(A, 0, 0xC00); Put32(A, 4, 0x200000); Put32(A, 8, uint32_t(A.size()));
+            return A;
+        };
+        const vg_plugin *Pl = plugins::Find("MK8GHOST", 2);
+        CHECK(Pl != nullptr);
+        if (Pl) {
+            std::vector<uint8_t> A = Ghost(200), C, R;
+            CHECK(consoleRoundTrip(*Pl, A, C, R, nullptr) && C.size() == 277 && C[200] == 9);
+            std::vector<uint8_t> B = Ghost(300);
+            vg_reader Rd = PcReader(B);
+            PcW Cw, Rw; vg_writer CW{ &Cw, PcW::Put }, RW{ &Rw, PcW::Put };
+            char E[256] = "";
+            CHECK(Pl->decode(&Rd, &CW, &RW, E, sizeof E) == VG_ERR && std::strstr(E, "no exact encoder makes it"));
+            // version 1 keeps it (its ops), unchanged
+            const vg_plugin *P1 = plugins::Find("MK8GHOST", 1);
+            std::vector<uint8_t> C1, R1;
+            CHECK(P1 && consoleRoundTrip(*P1, B, C1, R1, nullptr));
+        }
+    }
+}
+
+// arc-lzss3 (12-30): MK8GHOST 3 through the host: a ghost whose one stream the game's run-time encoder made (32 KiB of
+// replay-like bytes, so its frame slides) is made again with nothing kept; version 2 refuses the same ghost.
+TEST(arc_lzss3_mk8ghost3_through_the_host) {
+    auto Put32 = [](std::vector<uint8_t> &B, size_t At, uint32_t V) { for (int K = 0; K < 4; ++K) B[At + K] = uint8_t(V >> (8 * K)); };
+    const uint32_t N = 32768, H = 0x80;
+    std::vector<uint8_t> D(N);
+    uint64_t X = 99;
+    uint8_t Fr[12] = { 0 };
+    for (uint32_t I = 0; I < N; I += 12) {
+        X ^= X << 13; X ^= X >> 7; X ^= X << 17;
+        if (X % 5 == 0) Fr[X % 12] = uint8_t(X >> 24);
+        for (uint32_t K = 0; K < 12 && I + K < N; ++K) D[I + K] = Fr[K];
+    }
+    std::vector<uint8_t> Y(N + N / 8 + 64);
+    const uint8_t Hd[16] = { 'Y', 'a', 'z', '0', 0, 0, 0x80, 0 };
+    const size_t Yn = yaz0mk8_encode(Hd, D.data(), N, Y.data(), Y.size(), nullptr);
+    CHECK(Yn != SIZE_MAX);
+    if (Yn == SIZE_MAX) return;
+    Y.resize(Yn);
+    std::vector<uint8_t> A(0xC00, 0x11), S(H, 0);
+    Put32(S, 4, H); Put32(S, 0x38, H + N); Put32(S, 0x44, 1); Put32(S, 0x48, H);
+    S.insert(S.end(), Y.begin(), Y.end());
+    while (S.size() % 64) S.push_back(0);
+    Put32(S, 0x34, uint32_t(S.size()));
+    A.insert(A.end(), S.begin(), S.end());
+    Put32(A, 0, 0xC00); Put32(A, 4, 0x200000); Put32(A, 8, uint32_t(A.size()));
+    const vg_plugin *P3 = plugins::Find("MK8GHOST", 3), *P2 = plugins::Find("MK8GHOST", 2);
+    CHECK(P3 && P2);
+    if (!P3 || !P2) return;
+    std::vector<uint8_t> C, R;
+    CHECK(consoleRoundTrip(*P3, A, C, R, nullptr) && C.size() == N && C == D);
+    vg_reader Rr = PcReader(R);
+    CHECK(P3->record_kept(&Rr) == 0);
+    vg_reader Rd = PcReader(A);
+    PcW Cw, Rw; vg_writer CW{ &Cw, PcW::Put }, RW{ &Rw, PcW::Put };
+    char E[256] = "";
+    CHECK(P2->decode(&Rd, &CW, &RW, E, sizeof E) == VG_ERR && std::strstr(E, "no exact encoder makes it"));
 }

@@ -662,3 +662,123 @@ static uint64_t mw2pack2_record_kept(const vg_reader *record)   /* version 2 rea
     return k != UINT64_MAX ? k : sr_record_kept(&SP_MW, record, 0, NULL);
 }
 static uint64_t mw2pack3_record_kept(const vg_reader *record) { return sr_record_kept(&SP_MW3, record, 0, NULL); }
+
+/* ---- arc-lzss3 (12-29): VERSION 4, exact only (the no fallback ruling, USER 12-28) ---------------------------------
+ *
+ * Version 3's tables (sets and databases alike), members and listing, with every fallback gone. A STORED entry stays
+ * one SR_STORED segment (content, not record) and the count, the offset table and each packed entry's 4-byte size stay
+ * SR_RAW (layout), as in version 3. A PACKED entry is kept only when Okumura's LZSS.C (lzsst_ok_abs_predict: the ring of
+ * zeros, the first byte at 0xFEE, the nibbles the other way round) makes its stream exactly, every item as LZSS.C's
+ * tree gives it: one coded segment of kind SR_CODED, its record ONE byte, the last flag byte's unused bits (layout).
+ * A packed entry LZSS.C does not make so (no correction-free prediction) REFUSES the file: the decode counts every such
+ * entry and names the count. The ops record (layouts 1 to 3) and the predicted record with corrections (layouts 2 and 3)
+ * are what this version drops; versions 1 to 3 are unchanged and read their own records.
+ *
+ * Why the real files are refused (arc-lzss3's report, ~/Storage/tmp/gen10/archives_1221/lzss3.md): Activision's own
+ * packer made every packed entry of MechWarrior 2's, Mercenaries' and Interstate '76's DATABASE.MW2 and SHELLFIX.MW2,
+ * and it is not LZSS.C: its matches reach 1 to 4,060 and 4,080 to 4,096 bytes back but never 4,061 to 4,079, it takes
+ * the longest match in about 97% of the items (a tree or chain that finds every match takes it in all), and among
+ * equal matches its pick follows no tree, chain or hash rule found; the encoder was not reproduced, so those files are
+ * a gap. RECORD LAYOUT MW2PACK/4: segrec's, trailer magic "VGMW2PK4", one coded kind. record_kept: 0 (layout only).
+ * Seeking: as version 3 (each packed stream decodes from its own start).
+ */
+static int gen4(void *state, sr_src *src, uint64_t i, const sr_seg *s, const unsigned char *content, const unsigned char *rec,
+                unsigned char *out, char *err, size_t errlen)
+{
+    (void)state; (void)src; (void)i;
+    const unsigned char r2[2] = { 0, rec[0] };   /* LZSS.C's prediction with no correction, then the pad bits */
+    if (mw_pred_build(r2, 2, content, (size_t)s->c_n, out, (size_t)s->n) != 0) {
+        sr_seterr(err, errlen, "mw2pack: a stream LZSS.C does not make");
+        return VG_ERR;
+    }
+    return VG_OK;
+}
+
+static int seg_check4(const sr_seg *s, char *err, size_t errlen)
+{
+    if (s->kind != SR_CODED || s->arg || s->r_n != 1 || s->c_n < 1) {
+        sr_seterr(err, errlen, "mw2pack: a segment's sizes do not fit its kind");
+        return VG_ERR;
+    }
+    return VG_OK;
+}
+
+static const sr_plugin SP_MW4 = { "mw2pack", { 'V', 'G', 'M', 'W', '2', 'P', 'K', '4' }, 1, gen4, NULL, NULL, seg_check4 };
+
+static int mw4_decode(const vg_reader *c, vg_writer *content, vg_writer *record, char *err, size_t errlen)
+{
+    mw3 z;
+    if (!mw3_open(c, &z, NULL) || !z.npacked) { mw3_free(&z); sr_seterr(err, errlen, "mw2pack: not a MechWarrior 2 database (a table of entries, packed or stored, one packed at least)"); return VG_ERR; }
+    int rc = VG_ERR;
+    uint64_t nexact = 0, nstored = 0, ngap = 0;
+    size_t first_gap = SIZE_MAX;
+    sr_build *b = sr_build_new(&SP_MW4, content, record, NULL, 0, err, errlen);
+    if (!b) goto done;
+    if (sr_raw(b, c, 0, z.table_end, err, errlen) != VG_OK) goto done;
+    for (size_t i = 0; i < z.ne; ++i) {
+        const mw3e *e = &z.e[i];
+        if (!e->packed) {
+            if (e->n && sr_stored(b, c, e->at, e->n, err, errlen) != VG_OK) goto done;
+            ++nstored;
+            continue;
+        }
+        const uint64_t sn = e->n - 4;
+        unsigned char *s = malloc((size_t)sn), *d = malloc((size_t)e->dn), *ops = malloc((size_t)sn);
+        mwitem *it = malloc((size_t)e->dn * sizeof *it);
+        size_t on = 0, ni = SIZE_MAX;
+        unsigned pad = 0;
+        int ok = s && d && ops && it && sr_raw(b, c, e->at, 4, err, errlen) == VG_OK && sr_rd(c, e->at + 4, s, (size_t)sn) == VG_OK;
+        if (!ok && (!s || !d || !ops || !it)) sr_seterr(err, errlen, "mw2pack: out of memory");
+        if (ok && mw_decode(s, (size_t)sn, d, (size_t)e->dn, ops, &on) != 0) { sr_seterr(err, errlen, "mw2pack: entry %zu does not decode to its %llu bytes", i, (unsigned long long)e->dn); ok = 0; }
+        if (ok) ni = mw_items(ops, on, (size_t)e->dn, it, &pad);
+        int exact = 0;
+        if (ok && ni != SIZE_MAX) {
+            mwpred P = { NULL, NULL };
+            size_t prn = 0;
+            unsigned char *pr = mw_predict(d, (size_t)e->dn, &P) == 0 ? mw_pred_record(&P, it, ni, pad, &prn) : NULL;
+            free(P.pos); free(P.len);
+            if (!pr) { sr_seterr(err, errlen, "mw2pack: out of memory"); ok = 0; }
+            else if (prn == 2 && pr[0] == 0) {   /* no correction: LZSS.C's own stream */
+                const unsigned char r1 = pr[1];
+                const int chk = sr_check(b, sr_build_count(b), SR_CODED, 0, s, sn, d, e->dn, &r1, 1, err, errlen);
+                if (chk < 0) ok = 0;
+                else if (chk > 0) { ok = sr_put(b, SR_CODED, 0, sn, d, e->dn, &r1, 1, err, errlen) == VG_OK; exact = 1; }
+            }
+            free(pr);
+        }
+        free(s); free(d); free(ops); free(it);
+        if (!ok) goto done;
+        if (exact) ++nexact;
+        else { if (first_gap == SIZE_MAX) first_gap = i; ++ngap; }
+    }
+    if (ngap) {
+        sr_seterr(err, errlen, "mw2pack: %llu of %llu packed entries are not LZSS.C's own streams (the first: entry %zu); no exact encoder makes them, so version 4 refuses the file",
+                  (unsigned long long)ngap, (unsigned long long)(ngap + nexact), first_gap);
+        goto done;
+    }
+    rc = sr_finish(b, c->size, err, errlen);
+    if (rc == VG_OK) sr_seterr(err, errlen, "mw2pack: %zu entries, %llu stored, %llu packed by LZSS.C", z.ne, (unsigned long long)nstored, (unsigned long long)nexact);
+done:
+    sr_build_free(b);
+    mw3_free(&z);
+    return rc;
+}
+
+static uint64_t mw4_encoded_size(const vg_reader *ct, const vg_reader *rc, char *err, size_t errlen) { return sr_encoded_size(&SP_MW4, ct, rc, err, errlen); }
+static void *mw4_encoder_open(const vg_reader *ct, const vg_reader *rc, char *err, size_t errlen)
+{
+    sr_enc *e = sr_enc_open(&SP_MW4, ct, rc, err, errlen);
+    if (e && sr_enc_kept(e)) { sr_enc_close(e); sr_seterr(err, errlen, "mw2pack: an MW2PACK/4 record keeps no bytes (it holds a kept segment)"); return NULL; }
+    return e;
+}
+/* record_kept: SR_RAW, SR_STORED and the coded kind's one pad byte are layout */
+static uint64_t mw2pack4_record_kept(const vg_reader *record) { return sr_record_kept(&SP_MW4, record, 1, NULL); }
+
+const vg_plugin vg_plugin_mw2pack4 = {
+    VG_PLUGIN_ABI, "MW2PACK", 4,
+    "MechWarrior 2 and Interstate '76 packed sets and databases (DATABASE.MW2, SHELLFIX.MW2): every entry, a packed one only "
+    "when Okumura's LZSS.C makes it exactly (layout MW2PACK/4); refuses what no exact encoder makes",
+    mw3_recognise, mw3_list, mw4_decode, mw4_encoded_size, mw4_encoder_open, mwp_encode, mwp_encoder_close,
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = mw2pack4_record_kept
+};

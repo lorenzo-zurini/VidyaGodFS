@@ -125,6 +125,16 @@
  * parameters and a restart point (rar29x.h), record_kept 0. Every segment is checked by its generator before it is put; a
  * stream the encoder does not make exactly is refused, never kept. Refused too, with the method and dictionary named:
  * any other RAR 2.9 compression, RAR 2.0, RAR 5.0, an encrypted compressed file (the reasons version 8 gave).
+ *
+ * VERSION 10 (arc-rarm3, 29-30 December): version 9's exact paths (its decode and encode; records RAR/7 and RAR/9 still
+ * closed), and RAR4 files compressed by WinRAR 3.x's -m3 to -m5 (methods 0x33-0x35, UNP_VER 29, not encrypted, each file
+ * one piece) made again by rar29m3.h, a model of WinRAR 3.60-4.11's one-thread engine found by differential testing. A
+ * SOLID GROUP (a file that is not solid and the solid files after it, one method and dictionary) is decoded whole by
+ * rar3.h, each file's mode found (no PPM block: LZ; one PPM block and no literal: PPM; a filter or both kinds: refused),
+ * made again whole by rar29m3.h and compared byte for byte; then each file is a K_M3 segment over its packed data (content
+ * its decoded bytes, record bytes layout M3/1: m3_rec below, parameters only, record_kept 0). The record is layout RAR/10
+ * ("VGRAR010"). A group the model does not make exactly is refused, never kept, naming the method, dictionary and files.
+ * Seeking: a K_M3 segment's generator makes its whole group (at most M3E_MAX_GROUP bytes) from the group's segments.
  * Bounds: at most VG_MAX_MEMBERS files, a header of at most 2 MiB; every size is checked against the container's.
  */
 #include "rar20.h"
@@ -132,6 +142,7 @@
 #include "rar3ppm.h"
 #include "rar5lz.h"
 #include "rar29x.h"
+#include "rar29m3.h"
 #include "rarcrypt.h"
 #include "cutshort.h"
 #include "segrec.h"
@@ -863,6 +874,7 @@ typedef struct g3state {
     unsigned char key_salt[8];
     rc3_key key;
     struct x29g *x29;              /* (version 9) the exact encoder a K_X29 segment goes on with */
+    struct m3g *m3;                /* (version 10) the solid group a K_M3 segment belongs to, made whole */
 } g3state;
 
 static void *g3_new(const unsigned char *head, size_t n, char *err, size_t errlen)
@@ -874,7 +886,8 @@ static void *g3_new(const unsigned char *head, size_t n, char *err, size_t errle
     return g;
 }
 static void x29g_free(struct x29g *x);
-static void g3_free(void *st) { g3state *g = st; if (g) { free(g->cache); free(g->pw); if (g->pm) r3ppm_free(g->pm); free(g->rr5); x29g_free(g->x29); free(g); } }
+static void m3g_free(struct m3g *m);
+static void g3_free(void *st) { g3state *g = st; if (g) { free(g->cache); free(g->pw); if (g->pm) r3ppm_free(g->pm); free(g->rr5); x29g_free(g->x29); m3g_free(g->m3); free(g); } }
 
 static int spec_len(const unsigned char *rec, size_t rn, size_t *at, uint64_t *parts, uint64_t *back, uint64_t *nb, size_t maxp)
 {
@@ -2240,6 +2253,258 @@ done:
     return rc;
 }
 
+
+/* ==== version 10 (arc-rarm3): solid groups compressed by WinRAR 3.x's -m3 to -m5 that rar29m3.h makes again ======== */
+
+enum { K_M3 = SR_CODED + 9 };      /* a file's packed data in a group made whole by rar29m3.h (layout M3/1) */
+
+/* M3/1, a K_M3 segment's record bytes: varints 1 (the layout), the method (3 to 5), the dictionary in bytes, K (the
+ * file's place in its group, from 0), NF (the group's files), the file's MODE (rar29m3.h: 0 LZ, 1 PPM) and FIRST (how many
+ * segments back the group's first file's segment is; 0 for that one). Only parameters: record_kept counts it 0. The
+ * generator gathers the group's segments (from FIRST on, the K_M3 segments whose FIRST names the same one), makes the
+ * whole group with rar29m3.h and gives each file's packed bytes; it keeps the last group made. */
+typedef struct m3rec { uint64_t method, dict, k, nf, mode, first; } m3rec;
+
+static int m3_rec(const unsigned char *r, size_t n, m3rec *R)
+{
+    size_t i = 0;
+    uint64_t lay;
+    if (sr_get_v(r, n, &i, &lay) || lay != 1 || sr_get_v(r, n, &i, &R->method) || sr_get_v(r, n, &i, &R->dict) ||
+        sr_get_v(r, n, &i, &R->k) || sr_get_v(r, n, &i, &R->nf) || sr_get_v(r, n, &i, &R->mode) || sr_get_v(r, n, &i, &R->first) || i != n) return -1;
+    if (R->method < 3 || R->method > 5 || R->dict < (64u << 10) || R->dict > (4u << 20) || (R->dict & (R->dict - 1)) ||
+        !R->nf || R->nf > VG_MAX_MEMBERS || R->k >= R->nf || R->mode > 1 || (R->k == 0) != (R->first == 0)) return -1;
+    return 0;
+}
+
+static size_t m3_rec_put(unsigned char *p, const m3rec *R)
+{
+    size_t n = 0;
+    n += sr_put_v(p + n, 1); n += sr_put_v(p + n, R->method); n += sr_put_v(p + n, R->dict); n += sr_put_v(p + n, R->k);
+    n += sr_put_v(p + n, R->nf); n += sr_put_v(p + n, R->mode); n += sr_put_v(p + n, R->first);
+    return n;
+}
+
+/* a group made: each file's packed bytes */
+typedef struct m3g {
+    uint64_t first;                /* the segment of the group's first file */
+    size_t nf;
+    unsigned char **pk; size_t *pkn;
+} m3g;
+
+static void m3g_free(m3g *m)
+{
+    if (!m) return;
+    for (size_t i = 0; i < m->nf; ++i) free(m->pk[i]);
+    free(m->pk); free(m->pkn); free(m);
+}
+
+static int m3g_put(void *ctx, size_t file, const uint8_t *p, size_t n)
+{
+    m3g *m = ctx;
+    if (file >= m->nf || m->pk[file]) return -1;
+    if (!(m->pk[file] = malloc(n ? n : 1))) return -1;
+    memcpy(m->pk[file], p, n);
+    m->pkn[file] = n;
+    return 0;
+}
+
+/* makes a group: nf files' decoded bytes and modes; NULL when rar29m3.h does not make it (or out of memory) */
+static m3g *m3g_make(int method, uint32_t dict, size_t nf, const uint8_t *const *data, const size_t *n, const int *mode)
+{
+    m3g *m = calloc(1, sizeof *m);
+    if (!m) return NULL;
+    m->nf = nf;
+    m->pk = calloc(nf, sizeof *m->pk); m->pkn = calloc(nf, sizeof *m->pkn);
+    if (!m->pk || !m->pkn || m3e_group(method, dict, nf, data, n, mode, m3g_put, m) != 0) { m3g_free(m); return NULL; }
+    for (size_t i = 0; i < nf; ++i) if (!m->pk[i]) { m3g_free(m); return NULL; }
+    return m;
+}
+
+static int gen_m3(g3state *g, sr_src *src, uint64_t i, const sr_seg *s, const unsigned char *rec, unsigned char *out, char *err, size_t errlen)
+{
+    m3rec R;
+    if (m3_rec(rec, (size_t)s->r_n, &R) || R.first > i) { sr_seterr(err, errlen, "rar: a K_M3 record does not read"); return VG_ERR; }
+    const uint64_t first = i - R.first;
+    if (!g->m3 || g->m3->first != first || g->m3->nf != R.nf) {
+        /* gather the group's files from its first segment on */
+        m3g_free(g->m3); g->m3 = NULL;
+        size_t nf = (size_t)R.nf, got = 0;
+        uint8_t **data = calloc(nf, sizeof *data);
+        size_t *n = calloc(nf, sizeof *n);
+        int *mode = calloc(nf, sizeof *mode);
+        int bad = !data || !n || !mode;
+        uint64_t total = 0;
+        for (uint64_t j = first; !bad && got < nf && j < sr_count(src); ++j) {
+            const sr_seg *s2; const unsigned char *c2, *r2;
+            m3rec R2;
+            if (sr_fetch(src, j, &s2, &c2, &r2, err, errlen) != VG_OK) { if (err && errlen) err[0] = 0; continue; }   /* a RAW or stored segment */
+            if (s2->kind != K_M3) continue;
+            if (m3_rec(r2, (size_t)s2->r_n, &R2) || R2.first > j) { bad = 1; break; }
+            if (j - R2.first != first) continue;
+            if (R2.k != got || R2.nf != R.nf || R2.method != R.method || R2.dict != R.dict || (total += s2->c_n) > M3E_MAX_GROUP) { bad = 1; break; }
+            if (!(data[got] = malloc(s2->c_n ? (size_t)s2->c_n : 1))) { bad = 1; break; }
+            memcpy(data[got], c2, (size_t)s2->c_n);
+            n[got] = (size_t)s2->c_n; mode[got] = (int)R2.mode;
+            got++;
+        }
+        if (!bad && got == nf) g->m3 = m3g_make((int)R.method, (uint32_t)R.dict, nf, (const uint8_t *const *)data, n, mode);
+        if (data) for (size_t k = 0; k < nf; ++k) free(data[k]);
+        free(data); free(n); free(mode);
+        if (!g->m3) { if (!bad || !err[0]) sr_seterr(err, errlen, "rar: a K_M3 group is not made again"); return VG_ERR; }
+        g->m3->first = first;
+    }
+    if (g->m3->pkn[R.k] != s->n) { sr_seterr(err, errlen, "rar: a K_M3 group's file is not its segment's size"); return VG_ERR; }
+    memcpy(out, g->m3->pk[R.k], (size_t)s->n);
+    return VG_OK;
+}
+
+static int gen10(void *st, sr_src *src, uint64_t i, const sr_seg *s, const unsigned char *c, const unsigned char *r, unsigned char *o, char *e, size_t el)
+{
+    if (s->kind == K_M3) return gen_m3(st, src, i, s, r, o, e, el);
+    return gen9(st, src, i, s, c, r, o, e, el);
+}
+static int check10(const sr_seg *s, char *err, size_t errlen)
+{
+    if (s->kind == K_M3) {
+        if (s->arg == 0 && s->r_n >= 7 && s->r_n <= 64 && s->n && s->n <= SR_MAX_SEG && s->c_n <= M3E_MAX_GROUP) return VG_OK;
+        sr_seterr(err, errlen, "rar: a segment's sizes do not fit its kind");
+        return VG_ERR;
+    }
+    return check9(s, err, errlen);
+}
+static const sr_plugin SP10 = { "rar", { 'V', 'G', 'R', 'A', 'R', '0', '1', '0' }, 10, gen10, g3_new, g3_free, check10 };
+
+static int m3_method(const rfile *f) { return !f->rar5 && !f->enc && f->ver == 29 && f->method >= 0x33 && f->method <= 0x35; }
+
+/* the decode of a group, done when its first file is reached: decoded by rar3.h, each file's mode found, made again by
+   rar29m3.h and compared; then each file is put as its own K_M3 segment as the walk reaches it */
+typedef struct m3dec {
+    size_t f0, nf;                 /* the group's files a->f[f0 .. f0 + nf) */
+    size_t done;                   /* its files put so far */
+    uint64_t first_seg;
+    int method; uint32_t dict;
+    uint8_t **dec; size_t *decn; int *mode;
+    m3g *g;
+} m3dec;
+
+static void m3dec_clear(m3dec *M)
+{
+    if (M->dec) for (size_t i = 0; i < M->nf; ++i) free(M->dec[i]);
+    free(M->dec); free(M->decn); free(M->mode);
+    m3g_free(M->g);
+    memset(M, 0, sizeof *M);
+}
+
+typedef struct m3rd { const vg_reader *c; uint64_t at, left; } m3rd;
+static int m3_read(void *ctx, uint8_t *buf, size_t n)
+{
+    m3rd *R = ctx;
+    if (n > R->left || sr_rd(R->c, R->at, buf, n) != VG_OK) return -1;
+    R->at += n; R->left -= n;
+    return 0;
+}
+typedef struct m3out { uint8_t *p; size_t n, cap; int fail; } m3out;
+static int m3_out(void *ctx, const uint8_t *p, size_t n)
+{
+    m3out *O = ctx;
+    if (n > O->cap - O->n) { O->fail = 1; return -1; }
+    memcpy(O->p + O->n, p, n);
+    O->n += n;
+    return 0;
+}
+
+/* the group whose first file is a->f[fi]: every file's data one piece, all -m3 to -m5 with one dictionary, the later
+   ones solid. VG_OK with M filled, or VG_ERR with err set (the group is refused) */
+static int m3_group(const vg_reader *c, const rarc *a, size_t fi, m3dec *M, char *err, size_t errlen)
+{
+    memset(M, 0, sizeof *M);
+    const rfile *f0 = &a->f[fi];
+    size_t nf = 1;
+    while (fi + nf < a->nf && a->f[fi + nf].solid && m3_method(&a->f[fi + nf]) && a->f[fi + nf].dict == f0->dict) nf++;
+    if (fi + nf < a->nf && a->f[fi + nf].solid && !stored(&a->f[fi + nf])) {
+        sr_seterr(err, errlen, "rar: a solid group's file compressed otherwise than the group (method %u, dictionary %u KiB)",
+                  a->f[fi + nf].method - 0x30, a->f[fi + nf].dict);
+        return VG_ERR;
+    }
+    M->f0 = fi; M->nf = nf; M->method = (int)f0->method - 0x30; M->dict = f0->dict << 10;
+    M->dec = calloc(nf, sizeof *M->dec); M->decn = calloc(nf, sizeof *M->decn); M->mode = calloc(nf, sizeof *M->mode);
+    if (!M->dec || !M->decn || !M->mode) { sr_seterr(err, errlen, "rar: out of memory"); m3dec_clear(M); return VG_ERR; }
+    uint64_t total = 0;
+    r3_dec *d = r3_new(M->dict, 0, 0);
+    if (!d) { sr_seterr(err, errlen, "rar: out of memory"); m3dec_clear(M); return VG_ERR; }
+    for (size_t k = 0; k < nf; ++k) {
+        const size_t fk = fi + k;
+        const rfile *f = &a->f[fk];
+        size_t np = 0, pi = 0;
+        for (size_t q = 0; q < a->np; ++q) if (a->p[q].file == fk) { np++; pi = q; }
+        if (np != 1) { sr_seterr(err, errlen, "rar: a file of a -m3 to -m5 group split over volumes (version 10 makes one-piece files)"); goto bad; }
+        if (f->unp > M3E_MAX_GROUP || (total += f->unp) > M3E_MAX_GROUP) { sr_seterr(err, errlen, "rar: a -m3 to -m5 group larger than %u bytes", M3E_MAX_GROUP); goto bad; }
+        if (!(M->dec[k] = malloc(f->unp ? (size_t)f->unp : 1))) { sr_seterr(err, errlen, "rar: out of memory"); goto bad; }
+        m3rd R = { c, a->p[pi].at, a->p[pi].n };
+        m3out O = { M->dec[k], 0, (size_t)f->unp, 0 };
+        r3_input in = { &R, m3_read };
+        r3_sink sink = { &O, m3_out, NULL };
+        const r3_stats st0 = *r3_stats_of(d);
+        char e2[200] = "";
+        if (r3_file(d, &in, a->p[pi].n, f->unp, k > 0, NULL, 0, &sink, e2, sizeof e2) != 0 || O.n != f->unp) {
+            sr_seterr(err, errlen, "rar: a file of a -m3 to -m5 group does not decode (%s)", e2); goto bad;
+        }
+        if (f->hascrc && (uint32_t)crc32(0, M->dec[k], (uInt)f->unp) != f->crc) { sr_seterr(err, errlen, "rar: a file does not decode to its CRC-32"); goto bad; }
+        M->decn[k] = (size_t)f->unp;
+        const r3_stats *st = r3_stats_of(d);
+        if (st->filters != st0.filters) { sr_seterr(err, errlen, "rar: a -m3 to -m5 file with filters (version 10 makes none)"); goto bad; }
+        if (st->ppm_blocks == st0.ppm_blocks) M->mode[k] = M3_LZ;
+        else if (st->ppm_blocks == st0.ppm_blocks + 1 && st->literals == st0.literals) M->mode[k] = M3_PPM;
+        else { sr_seterr(err, errlen, "rar: a -m3 to -m5 file with both PPM and LZ blocks (version 10 makes one kind per file)"); goto bad; }
+    }
+    r3_free(d); d = NULL;
+    M->g = m3g_make(M->method, M->dict, nf, (const uint8_t *const *)M->dec, M->decn, M->mode);
+    int same = M->g != NULL;
+    for (size_t k = 0; same && k < nf; ++k) {
+        size_t pi = 0;
+        for (size_t q = 0; q < a->np; ++q) if (a->p[q].file == fi + k) pi = q;
+        if (M->g->pkn[k] != a->p[pi].n) { same = 0; break; }
+        unsigned char buf[65536];
+        for (uint64_t o = 0; same && o < a->p[pi].n;) {
+            size_t t = a->p[pi].n - o > sizeof buf ? sizeof buf : (size_t)(a->p[pi].n - o);
+            if (sr_rd(c, a->p[pi].at + o, buf, t) != VG_OK || memcmp(buf, M->g->pk[k] + o, t)) same = 0;
+            o += t;
+        }
+    }
+    if (!same) {
+        sr_seterr(err, errlen, "rar: a group compressed by WinRAR method %d (dictionary %u KiB, %zu files) is not made again exactly by "
+                  "version 10's model of WinRAR 3.x (its price model, table changes, filters and threads are not made): no parse or packed "
+                  "bytes are kept", M->method, M->dict >> 10, nf);
+        goto bad;
+    }
+    return VG_OK;
+bad:
+    r3_free(d);
+    m3dec_clear(M);
+    return VG_ERR;
+}
+
+/* puts file M->f0 + M->done (its one data piece a->p[pi]) as a K_M3 segment */
+static int m3_put_file(sr_build *b, const vg_reader *c, const rarc *a, m3dec *M, size_t pi, char *err, size_t errlen)
+{
+    const size_t k = M->done;
+    if (k == 0) M->first_seg = sr_build_count(b);
+    m3rec R = { (uint64_t)M->method, M->dict, k, M->nf, (uint64_t)M->mode[k], sr_build_count(b) - M->first_seg };
+    unsigned char rec[80];
+    size_t rn = m3_rec_put(rec, &R);
+    unsigned char *orig = malloc(a->p[pi].n ? (size_t)a->p[pi].n : 1);
+    if (!orig || sr_rd(c, a->p[pi].at, orig, (size_t)a->p[pi].n) != VG_OK) { free(orig); sr_seterr(err, errlen, "rar: out of memory or a read error"); return VG_ERR; }
+    /* the decode's generator gives the group it made (it cannot fetch the files after this one) */
+    g3state *g = sr_build_state(b);
+    if (k == 0) { m3g_free(g->m3); g->m3 = M->g; M->g = NULL; g->m3->first = M->first_seg; }
+    int r = sr_check(b, sr_build_count(b), K_M3, 0, orig, a->p[pi].n, M->dec[k], M->decn[k], rec, rn, err, errlen);
+    if (r == 1) r = sr_put(b, K_M3, 0, a->p[pi].n, M->dec[k], M->decn[k], rec, rn, err, errlen) == VG_OK ? 1 : -1;
+    else if (r == 0) sr_seterr(err, errlen, "rar: a K_M3 segment is not made again");
+    free(orig);
+    M->done++;
+    return r == 1 ? VG_OK : VG_ERR;
+}
+
 static int decode_vn(const vg_reader *c, int v, vg_writer *content, vg_writer *record, char *err, size_t errlen)
 {
     int v3 = v == 3 || v >= 5, ext = v >= 4;   /* v3: R3LZ/2 units over a kept window; ext: versions 4 to 6's kinds */
@@ -2247,6 +2512,8 @@ static int decode_vn(const vg_reader *c, int v, vg_writer *content, vg_writer *r
     memset(&gw, 0, sizeof gw);
     r20 *d20 = NULL;
     rarc a;
+    m3dec M3;
+    memset(&M3, 0, sizeof M3);
     if (parse(c, &a, v >= 7, v >= 8, err, errlen) != VG_OK) return VG_ERR;
     a.nofb = v >= 8;
     int rc = VG_ERR;
@@ -2258,6 +2525,7 @@ static int decode_vn(const vg_reader *c, int v, vg_writer *content, vg_writer *r
     if (check_vx(&a, v >= 6, err, errlen) != VG_OK) goto done;
     if (a.nofb)
         for (size_t i = 0; i < a.nf; ++i) {
+            if (v >= 10 && m3_method(&a.f[i])) continue;   /* (version 10) made by rar29m3.h, or refused at its group */
             if (!stored(&a.f[i]) && v >= 9 && !a.f[i].enc && coded29(&a.f[i]) && !x29_profile(&a.f[i], a.f[i].solid)) {
                 /* (version 9) a RAR 2.9 stream no exact encoder here makes */
                 sr_seterr(err, errlen, "rar: a file compressed by WinRAR method %u, dictionary %u KiB%s: version 9 makes WinRAR 3.50-4.11's -m1 "
@@ -2271,7 +2539,7 @@ static int decode_vn(const vg_reader *c, int v, vg_writer *content, vg_writer *r
                 goto done;
             }
         }
-    if (!(b = sr_build_new(v == 2 ? &SP2 : v == 3 ? &SP3 : v == 4 ? &SP4 : v == 5 ? &SP5 : v == 6 ? &SP6 : v >= 9 ? &SP9 : &SP7, content, record, NULL, 0, err, errlen))) goto done;
+    if (!(b = sr_build_new(v == 2 ? &SP2 : v == 3 ? &SP3 : v == 4 ? &SP4 : v == 5 ? &SP5 : v == 6 ? &SP6 : v >= 10 ? &SP10 : v >= 9 ? &SP9 : &SP7, content, record, NULL, 0, err, errlen))) goto done;
     sr_build_container(b, c);
     int decoded_before = 0, decoded20 = 0, ppm_ok = 0;
     uint64_t ppm_last = 0;
@@ -2297,6 +2565,20 @@ static int decode_vn(const vg_reader *c, int v, vg_writer *content, vg_writer *r
         for (; j < a.np; ++j) {
             if (a.p[j].file == p->file) { last = j; ndata++; }
             else if (a.p[j].file != UINT32_MAX) break;
+        }
+        if (v >= 10 && m3_method(f)) {
+            /* (version 10) a file of a solid group made whole by rar29m3.h, or refused */
+            const size_t fi = p->file;
+            if (!M3.nf || fi < M3.f0 || fi >= M3.f0 + M3.nf) {
+                if (f->solid && decoded_before) { sr_seterr(err, errlen, "rar: a solid -m3 to -m5 file whose group begins with a file version 10 does not make"); goto done; }
+                m3dec_clear(&M3);
+                if (m3_group(c, &a, fi, &M3, err, errlen) != VG_OK) goto done;
+            }
+            if (fi != M3.f0 + M3.done || last != i) { sr_seterr(err, errlen, "rar: a -m3 to -m5 group's files out of order"); goto done; }
+            if (m3_put_file(b, c, &a, &M3, i, err, errlen) != VG_OK) goto done;
+            decoded_before = 1;
+            i = last + 1;
+            continue;
         }
         if (v >= 9) {
             /* (version 9) made again by an exact encoder, or refused */
@@ -2407,8 +2689,10 @@ fail_file:
         free(F.off); free(F.cb); free(F.q); free(F.qrec); free(F.qrec2); free(F.pk); free(F.chk); free(F.wbuf);
         goto done;
     }
+    if (M3.nf && M3.done != M3.nf) { sr_seterr(err, errlen, "rar: a -m3 to -m5 group's files not all reached"); goto done; }
     rc = sr_finish(b, c->size, err, errlen);
 done:
+    m3dec_clear(&M3);
     gw_free(&gw);
     free(cuts);
     r3_free(d);
@@ -2682,4 +2966,60 @@ const vg_plugin vg_plugin_rar9 = {
     rar_encoder_close,
     0, NULL, NULL, NULL, NULL   /* no side inputs: a set's volumes are the container */,
     .record_kept = rar9_record_kept
+};
+
+/* ---- version 10 (arc-rarm3) ------------------------------------------------------------------------------------------ */
+
+static int rar_list10(const vg_reader *c, vg_member_fn fn, void *user, char *err, size_t errlen) { return list_v(c, 10, fn, user, err, errlen); }
+static int decode_v10(const vg_reader *c, vg_writer *content, vg_writer *record, char *err, size_t errlen) { return decode_vn(c, 10, content, record, err, errlen); }
+
+/* a record's layout: 7 (RAR/7), 9 (RAR/9) or 10 (RAR/10); 0 otherwise */
+static int rec_layout10(const vg_reader *r)
+{
+    unsigned char m[8];
+    if (r->size < SR_TRAILER || sr_rd(r, r->size - SR_TRAILER, m, 8) != VG_OK) return 0;
+    if (!memcmp(m, SP10.magic, 8)) return 10;
+    return rec_layout(r);
+}
+static const sr_plugin *sp_of10(int l) { return l == 10 ? &SP10 : l == 9 ? &SP9 : &SP7; }
+
+#define RAR_M3 (1u << (K_M3 - SR_CODED))
+static uint64_t rar10_record_kept(const vg_reader *record)
+{
+    int l = rec_layout10(record);
+    if (l == 10) return sr_record_kept(&SP10, record, RAR_RR | RAR_X29 | RAR_M3, rar_kept_seg);
+    return rar9_record_kept(record);
+}
+static uint64_t rar_encoded_size10(const vg_reader *ct, const vg_reader *r, char *e, size_t el)
+{
+    int l = rec_layout10(r);
+    if (!l) { sr_seterr(e, el, "rar: not a RAR/7, RAR/9 or RAR/10 record"); return UINT64_MAX; }
+    return sr_encoded_size(sp_of10(l), ct, r, e, el);
+}
+static void *rar_encoder_open10(const vg_reader *ct, const vg_reader *r, char *e, size_t el)
+{
+    const uint64_t k = rar10_record_kept(r);
+    if (k != 0 && k != UINT64_MAX) { sr_seterr(e, el, "rar: the record keeps %llu bytes (a fallback): version 10 closes no fallback", (unsigned long long)k); return NULL; }
+    int l = rec_layout10(r);
+    if (!l) { sr_seterr(e, el, "rar: not a RAR/7, RAR/9 or RAR/10 record"); return NULL; }
+    return sr_enc_open(sp_of10(l), ct, r, e, el);
+}
+
+const vg_plugin vg_plugin_rar10 = {
+    VG_PLUGIN_ABI,
+    "RAR",
+    10,
+    "RAR archive or volume set as version 9 (stored files, recovery records, DxWnd's encrypted stored files, WinRAR -m1 "
+    "made again exactly; an archive cut short refused), and solid groups compressed by WinRAR 3.x's -m3 to -m5 that an "
+    "exact model found by differential testing makes again bit for bit (LZ files of one table run, PPM text files); any "
+    "other compression refused",
+    rar_recognise,
+    rar_list10,
+    decode_v10,
+    rar_encoded_size10,
+    rar_encoder_open10,
+    rar_encode,
+    rar_encoder_close,
+    0, NULL, NULL, NULL, NULL   /* no side inputs: a set's volumes are the container */,
+    .record_kept = rar10_record_kept
 };

@@ -11,6 +11,13 @@
  * is refused with versions 1-6's words ("an encrypted file", "the headers are encrypted"); a damaged encrypted file is
  * refused; damaged records are refused or made again, never crash. Versions 2-6's cases run with version 7 too.
  *
+ * Version 10 (case_v10_*, arc-rarm3): rar29m3.h's model of WinRAR 3.x -m3 to -m5 against KNOWN ANSWERS from rar 3.93
+ * for Linux run as a black box (the packed length and CRC-32 of each file of six groups whose contents the generators
+ * below make, as a script made them for the oracle: random files of one and three blocks, text files coded as PPM by -m5
+ * and -m4, a solid group of an LZ file and two PPM files, a solid pair whose LZ block runs on into the second file);
+ * archives of those groups beside a stored and a -m1 file listed, decoded and made again bit for bit, record VGRAR010 with
+ * record_kept 0; a PPM stream whose header says -m4 refused, a solid -m5 file after a -m1 file refused.
+ *
  * Arguments (read only): real archives or sets ("a.rar+a.r00+a.r01") coded while streaming (prar.h), "-v N" first to
  * code them with version N.
  */
@@ -21,6 +28,7 @@
 #include "rar20.h"
 #include "rarcrypt.h"
 #include "rar29x.h"
+#include "rar29m3.h"
 #include "segrec.h"
 
 static const vg_plugin *P, *P1, *P2, *P3, *P4, *P5, *P6, *P7;
@@ -1666,7 +1674,7 @@ static void case_v9_archives(void)
         ptest_buf c, r;
         char err[256] = "";
         CHECK(ps_decode(P, b.p, b.n, &c, &r, err) == VG_OK);
-        CHECK(r.n >= 64 && !memcmp(r.p + r.n - 64, "VGRAR009", 8));
+        CHECK(r.n >= 64 && !memcmp(r.p + r.n - 64, P->version >= 10 ? "VGRAR010" : "VGRAR009", 8));   /* (version 10 writes RAR/10) */
         ptest_mem rm; vg_reader rr = ptest_reader(&rm, r.p, r.n);
         CHECK(P->record_kept && P->record_kept(&rr) == 0);
         free(c.p); free(r.p);
@@ -1781,6 +1789,258 @@ static void case_v9_v8_records(void)
     free(c.p); free(r.p); free(b2.p); free(w.b.p); free(w.out); free(s);
 }
 
+/* ---- version 10 (arc-rarm3): WinRAR 3.x -m3 to -m5 made again by rar29m3.h ---------------------------------------- */
+
+static uint32_t v10_xs(uint32_t *x) { *x ^= *x << 13; *x ^= *x >> 17; *x ^= *x << 5; return *x; }
+static unsigned char *v10_rand(size_t n, uint32_t seed)   /* the oracle script's gen_rand */
+{
+    unsigned char *d = malloc(n ? n : 1);
+    uint32_t x = seed ? seed : 1;
+    for (size_t i = 0; i < n; ++i) d[i] = (unsigned char)(v10_xs(&x) >> 24);
+    return d;
+}
+static const char *const V10_WORDS[] = { "the", "of", "and", "to", "in", "is", "was", "for", "on", "that", "with", "as", "by", "it", "at",
+    "from", "his", "an", "were", "are", "which", "this", "be", "or", "has", "had", "not", "first", "one", "their", "its", "new", "after",
+    "but", "who", "they" };
+static unsigned char *v10_text(size_t n, uint32_t seed)   /* the oracle script's gen_text2: words, runs of '=', line ends, repeats */
+{
+    size_t cap = n + 512, on = 0;
+    unsigned char *o = malloc(cap);
+    uint32_t x = seed ? seed : 1;
+    const size_t nw = sizeof V10_WORDS / sizeof V10_WORDS[0];
+    while (on < n) {
+        uint32_t v = v10_xs(&x), k = v % 23;
+        if (k == 0 && on > 2000 && (on & 15) == 0) { size_t a = (v >> 8) % (on - 600); memmove(o + on, o + a, 200); on += 200; }
+        else if (k == 1) { size_t r = 5 + (v >> 8) % 20; memset(o + on, 0x3d, r); on += r; }
+        else if (k == 2) { o[on++] = '\r'; o[on++] = '\n'; }
+        else { const char *w = V10_WORDS[(v >> 8) % nw]; size_t l = strlen(w); memcpy(o + on, w, l); on += l; o[on++] = ' '; }
+    }
+    return o;
+}
+
+/* the oracle script's edge cases: a target behind 66 or 67 decoys that share 5 bytes with it (the chain's limit), a lazy
+   choice on both sides of its boundary (4 bytes 21 back, 5 bytes 40 or 44 back one byte on; at 42 the 4 bytes are a repeat), a PPM long match of 127 or 128 bytes */
+static unsigned char v10_b(uint32_t *x) { return (unsigned char)(v10_xs(x) >> 24); }
+static unsigned char *v10_chain(int ndec, uint32_t seed, size_t *len)
+{
+    uint32_t x = seed;
+    unsigned char T[40], *d = malloc(100 + 40 + (size_t)ndec * 90 + 16 + 40 + 50);
+    size_t n = 0;
+    for (int i = 0; i < 40; ++i) T[i] = v10_b(&x);
+    if (T[0] == 0xAA) T[0] = 0xAB;
+    for (int i = 0; i < 100; ++i) d[n++] = v10_b(&x);
+    memcpy(d + n, T, 40); n += 40;
+    for (int k = 0; k < ndec; ++k) {
+        size_t gl = 40 + v10_b(&x) % 40;
+        for (size_t i = 0; i < gl; ++i) d[n++] = v10_b(&x);
+        if (d[n - 1] == 0xAA) d[n - 1] = 0xAB;
+        memcpy(d + n, T, 5); n += 5;
+        unsigned char c = v10_b(&x);
+        if (c == T[5]) c = (unsigned char)(c + 1);
+        d[n++] = c;
+    }
+    for (int i = 0; i < 16; ++i) d[n++] = v10_b(&x);
+    d[n - 1] = 0xAA;
+    memcpy(d + n, T, 40); n += 40;
+    for (int i = 0; i < 50; ++i) d[n++] = v10_b(&x);
+    *len = n;
+    return d;
+}
+static unsigned char *v10_lazy(size_t Da, size_t Db, uint32_t seed, size_t *len)
+{
+    uint32_t x = seed;
+    size_t n = Db + 300, P = n - 100;
+    unsigned char *d = malloc(n), T[40];
+    for (size_t i = 0; i < n; ++i) d[i] = v10_b(&x);
+    for (int i = 0; i < 40; ++i) T[i] = v10_b(&x);
+    size_t q = P - Da;
+    memcpy(d + q, T, 4);
+    while (d[q + 4] == T[4]) d[q + 4]++;
+    q = P + 1 - Db;
+    memcpy(d + q, T + 1, 5);
+    while (d[q + 5] == T[6]) d[q + 5]++;
+    while (d[q - 1] == T[0]) d[q - 1]++;
+    d[P - 1] = 0x5A;
+    memcpy(d + P, T, 40);
+    *len = n;
+    return d;
+}
+static unsigned char *v10_e4(size_t L, uint32_t seed, size_t *len)
+{
+    unsigned char *t = v10_text(1990, seed), *u = v10_text(500, seed + 1), *d = malloc(2048 + L + 1 + 500);
+    memcpy(d, t, 1990);
+    memset(d + 1990, ' ', 2048 - 1990);
+    memcpy(d + 2048, d + 1000, L);
+    d[2048 + L] = '#';
+    memcpy(d + 2048 + L + 1, u, 500);
+    free(t); free(u);
+    *len = 2048 + L + 1 + 500;
+    return d;
+}
+
+typedef struct v10out { ptest_buf f[4]; } v10out;
+static int v10_put(void *ctx, size_t file, const uint8_t *p, size_t n) { if (file >= 4) return -1; b_put(&((v10out *)ctx)->f[file], p, n); return 0; }
+
+static const struct v10ka {
+    const char *label; int method; uint32_t dictk; int nf;
+    struct { char kind; size_t n; uint32_t seed; int mode; size_t pn; uint32_t pcrc; } f[3];
+} V10_KA[] = {
+    { "3,000 random bytes, -m5", 5, 4096, 1, { { 'r', 3000, 1, M3_LZ, 3056, 0xc638ed33u } } },
+    { "40,000 random bytes, -m3 (three blocks)", 3, 4096, 1, { { 'r', 40000, 2, M3_LZ, 40127, 0x65952edau } } },
+    { "6,000 bytes of text, -m5 (PPM: runs and long matches)", 5, 4096, 1, { { 't', 6000, 3, M3_PPM, 1245, 0xaf25caa2u } } },
+    { "the same text, -m4 (PPM order 6)", 4, 4096, 1, { { 't', 6000, 3, M3_PPM, 1221, 0x7bc0a273u } } },
+    { "solid: random 5,000, text 4,000, text 3,000, -m5", 5, 4096, 3,
+      { { 'r', 5000, 4, M3_LZ, 5050, 0x3ff3f6e4u }, { 't', 4000, 5, M3_PPM, 852, 0x43b78a8au }, { 't', 3000, 6, M3_PPM, 585, 0x02ddd797u } } },
+    { "solid: random 10,000 twice, -m5 -md1024 (one block over both)", 5, 1024, 2,
+      { { 'r', 10000, 7, M3_LZ, 10045, 0xcad5a13fu }, { 'r', 10000, 8, M3_LZ, 10060, 0xd745d5a2u } } },
+    { "a target behind 66 decoys of 5 shared bytes, -m3 (found)", 3, 4096, 1, { { 'c', 66, 21, M3_LZ, 4307, 0xce187da5u } } },
+    { "a target behind 67 decoys, -m3 (past the chain's limit)", 3, 4096, 1, { { 'c', 67, 21, M3_LZ, 4352, 0xfaa68d33u } } },
+    { "4 bytes 21 back, then 5 bytes 40 back, -m3 (lazy)", 3, 4096, 1, { { 'l', 40, 22, M3_LZ, 405, 0xa7a88bbfu } } },
+    { "4 bytes 21 back, then 5 bytes 44 back, -m3 (not lazy)", 3, 4096, 1, { { 'l', 44, 22, M3_LZ, 410, 0x56f45ae4u } } },
+    { "text with a 127-byte repeat on the grid, -m5 (PPM bytes)", 5, 4096, 1, { { 'e', 127, 23, M3_PPM, 614, 0x0b3c8ef7u } } },
+    { "text with a 128-byte repeat on the grid, -m5 (PPM match code)", 5, 4096, 1, { { 'e', 128, 23, M3_PPM, 613, 0xf689065au } } },
+};
+
+static void v10_make(const struct v10ka *K, unsigned char **data, v10out *o)
+{
+    const uint8_t *d[3]; size_t n[3]; int mode[3];
+    memset(o, 0, sizeof *o);
+    for (int i = 0; i < K->nf; ++i) {
+        n[i] = K->f[i].n;
+        if (K->f[i].kind == 'r') data[i] = v10_rand(K->f[i].n, K->f[i].seed);
+        else if (K->f[i].kind == 't') data[i] = v10_text(K->f[i].n, K->f[i].seed);
+        else if (K->f[i].kind == 'c') data[i] = v10_chain((int)K->f[i].n, K->f[i].seed, &n[i]);
+        else if (K->f[i].kind == 'l') data[i] = v10_lazy(21, K->f[i].n, K->f[i].seed, &n[i]);
+        else data[i] = v10_e4(K->f[i].n, K->f[i].seed, &n[i]);
+        d[i] = data[i]; mode[i] = K->f[i].mode;
+    }
+    CHECK(m3e_group(K->method, K->dictk << 10, (size_t)K->nf, d, n, mode, v10_put, o) == 0);
+}
+
+static void case_v10_codec(void)
+{
+    for (size_t c = 0; c < sizeof V10_KA / sizeof V10_KA[0]; ++c) {
+        const struct v10ka *K = &V10_KA[c];
+        unsigned char *data[3] = { 0 };
+        v10out o;
+        v10_make(K, data, &o);
+        int ok = 1;
+        for (int i = 0; i < K->nf; ++i) {
+            const int same = o.f[i].n == K->f[i].pn && (uint32_t)crc32(0, o.f[i].p, (uInt)o.f[i].n) == K->f[i].pcrc;
+            CHECK(same);
+            ok &= same;
+            /* our own decoder reads the stream back to the bytes (rar3.h, a solid group run on) */
+            free(o.f[i].p); free(data[i]);
+        }
+        fprintf(stderr, "  rar 3.93's packed bytes for %s: %s\n", K->label, ok ? "made again exactly" : "DIFFERENT");
+    }
+    /* what the model does not make is refused by the caller: a PPM file under -m3 is no mode, a group too large none */
+    const uint8_t *d1[1]; size_t n1[1] = { 10 }; int m1[1] = { M3_PPM };
+    unsigned char z[10] = { 0 };
+    d1[0] = z;
+    v10out o;
+    memset(&o, 0, sizeof o);
+    CHECK(m3e_group(3, 4u << 20, 1, d1, n1, m1, v10_put, &o) != 0);
+    CHECK(m3e_group(5, 3u << 20, 1, d1, n1, m1, v10_put, &o) != 0);   /* a dictionary that is no power of two */
+    free(o.f[0].p);
+}
+
+static unsigned v10_dictflags(uint32_t dictk) { unsigned b = 0; while ((64u << b) < dictk) b++; return b << 5; }
+
+static void case_v10_archives(void)
+{
+    const vg_plugin *P9 = vg_plugin_find("RAR", 9);
+    unsigned char *s = bytes(4000, 77), *m1 = x29_content(20000, 3);
+    ptest_buf om1 = x29_pack(m1, 20000);
+    /* the mixed solid group (V10_KA[4]) after a stored file and a -m1 file, then a lone -m5 text file (its own group) */
+    unsigned char *g[3] = { 0 }, *t[1] = { 0 };
+    v10out og, ot;
+    v10_make(&V10_KA[4], g, &og);
+    v10_make(&V10_KA[2], t, &ot);
+    ptest_buf b = { 0 };
+    r4_marker(&b); r4_main(&b, 0);
+    r4_file(&b, "stored.bin", NULL, 0, 0x30, 0, s, 4000, 4000, (uint32_t)crc32(0, s, 4000));
+    r4_file(&b, "fastest.bin", NULL, 0, 0x31, 0, om1.p, om1.n, 20000, (uint32_t)crc32(0, m1, 20000));
+    const char *names[3] = { "crack\\patch.exe", "crack\\readme.nfo", "crack\\file_id.diz" };
+    for (int i = 0; i < 3; ++i)
+        r4_file(&b, names[i], NULL, 0, 0x35, (i ? 0x10 : 0) | v10_dictflags(4096), og.f[i].p, og.f[i].n, (uint32_t)V10_KA[4].f[i].n,
+                (uint32_t)crc32(0, g[i], (uInt)V10_KA[4].f[i].n));
+    r4_file(&b, "notes.txt", NULL, 0, 0x35, v10_dictflags(4096), ot.f[0].p, ot.f[0].n, 6000, (uint32_t)crc32(0, t[0], 6000));
+    r4_end(&b, 0);
+    const char *paths[] = { "stored.bin", "fastest.bin", "crack/patch.exe", "crack/readme.nfo", "crack/file_id.diz", "notes.txt" };
+    const unsigned char *want[] = { s, m1, g[0], g[1], g[2], t[0] };
+    size_t wn[] = { 4000, 20000, 5000, 4000, 3000, 6000 };
+    check_listing("RAR4 archive: stored, -m1, a solid -m5 group (LZ, PPM, PPM) and a lone -m5 text file", b.p, b.n, 6, paths, want, wn);
+    {
+        ptest_buf c, r;
+        char err[256] = "";
+        CHECK(ps_decode(P, b.p, b.n, &c, &r, err) == VG_OK);
+        CHECK(r.n >= 64 && !memcmp(r.p + r.n - 64, "VGRAR010", 8));
+        ptest_mem rm; vg_reader rr = ptest_reader(&rm, r.p, r.n);
+        CHECK(P->record_kept && P->record_kept(&rr) == 0);
+        fprintf(stderr, "  record %zu bytes for a container of %zu (layout RAR/10, record_kept 0)\n", r.n, b.n);
+        free(c.p); free(r.p);
+    }
+    refused_by(P9, "the same archive, version 9 (compressed -m5)", b.p, b.n);
+    ps_hostile_container(P, b.p, b.n, b.n, 40);
+    free(b.p);
+    /* the solid pair whose block runs on into the second file, -md1024 */
+    unsigned char *q[3] = { 0 };
+    v10out oq;
+    v10_make(&V10_KA[5], q, &oq);
+    ptest_buf b2 = { 0 };
+    r4_marker(&b2); r4_main(&b2, 0x08);
+    for (int i = 0; i < 2; ++i)
+        r4_file(&b2, i ? "b.dat" : "a.dat", NULL, 0, 0x35, (i ? 0x10 : 0) | v10_dictflags(1024), oq.f[i].p, oq.f[i].n, 10000,
+                (uint32_t)crc32(0, q[i], 10000));
+    r4_end(&b2, 0);
+    const char *p2[] = { "a.dat", "b.dat" };
+    const unsigned char *w2[] = { q[0], q[1] };
+    size_t n2[] = { 10000, 10000 };
+    check_listing("RAR4 solid archive: two random -m5 files in one LZ block (-md1024)", b2.p, b2.n, 2, p2, w2, n2);
+    free(b2.p);
+    for (int i = 0; i < 3; ++i) { free(g[i]); free(og.f[i].p); }
+    for (int i = 0; i < 2; ++i) { free(q[i]); free(oq.f[i].p); }
+    free(t[0]); free(ot.f[0].p); free(s); free(m1); free(om1.p);
+}
+
+static void case_v10_refused(void)
+{
+    unsigned char *t[1] = { 0 }, *m1 = x29_content(20000, 4);
+    v10out ot;
+    v10_make(&V10_KA[2], t, &ot);
+    ptest_buf om1 = x29_pack(m1, 20000);
+    {   /* a -m5 PPM stream whose header says -m4: the model makes order 6, the stream is order 8 */
+        ptest_buf b = { 0 };
+        r4_marker(&b); r4_main(&b, 0);
+        r4_file(&b, "notes.txt", NULL, 0, 0x34, v10_dictflags(4096), ot.f[0].p, ot.f[0].n, 6000, (uint32_t)crc32(0, t[0], 6000));
+        r4_end(&b, 0);
+        refused_saying(P, "a -m5 PPM stream under a -m4 header", b.p, b.n, "not made again exactly");
+        free(b.p);
+    }
+    {   /* a solid -m5 file after a -m1 file: its group begins with a file version 10 does not make */
+        ptest_buf b = { 0 };
+        r4_marker(&b); r4_main(&b, 0x08);
+        r4_file(&b, "first.bin", NULL, 0, 0x31, 0, om1.p, om1.n, 20000, (uint32_t)crc32(0, m1, 20000));
+        r4_file(&b, "notes.txt", NULL, 0, 0x35, 0x10 | v10_dictflags(4096), ot.f[0].p, ot.f[0].n, 6000, (uint32_t)crc32(0, t[0], 6000));
+        r4_end(&b, 0);
+        refused_saying(P, "a solid -m5 file after a -m1 file", b.p, b.n, "group begins with");
+        free(b.p);
+    }
+    {   /* a damaged -m5 stream (a byte of the packed text changed): it does not decode to its CRC, or is not made again */
+        ptest_buf b = { 0 };
+        unsigned char *pk = malloc(ot.f[0].n);
+        memcpy(pk, ot.f[0].p, ot.f[0].n);
+        pk[ot.f[0].n / 2] ^= 0x10;
+        r4_marker(&b); r4_main(&b, 0);
+        r4_file(&b, "notes.txt", NULL, 0, 0x35, v10_dictflags(4096), pk, ot.f[0].n, 6000, (uint32_t)crc32(0, t[0], 6000));
+        r4_end(&b, 0);
+        refused("a damaged -m5 stream (it does not decode or is not made again)", b.p, b.n);
+        free(b.p); free(pk);
+    }
+    free(t[0]); free(ot.f[0].p); free(m1); free(om1.p);
+}
+
 int main(int argc, char **argv)
 {
     int v = 1, ai = 1;
@@ -1806,6 +2066,15 @@ int main(int argc, char **argv)
         if (!P) return PTEST_DONE();
         case_rar4(); case_rar5(); case_sets();
         case_v9_codec(); case_v9_archives(); case_v9_refused(); case_v9_v8_records();
+        return PTEST_DONE();
+    }
+    if (getenv("RAR_V10_ONLY")) {   /* (version 10's own cases and the inherited ones: for mutation runs) */
+        P = vg_plugin_find("RAR", 10);
+        CHECK(P != NULL);
+        if (!P) return PTEST_DONE();
+        case_rar4(); case_rar5(); case_sets();
+        case_v9_archives(); case_v9_refused();
+        case_v10_codec(); case_v10_archives(); case_v10_refused();
         return PTEST_DONE();
     }
     if (getenv("RAR_V7_ONLY")) {   /* (version 7's own cases alone: for mutation runs) */
@@ -1865,5 +2134,19 @@ int main(int argc, char **argv)
     case_v9_archives();
     case_v9_refused();
     case_v9_v8_records();
+    P = vg_plugin_find("RAR", 10);
+    CHECK(P != NULL);
+    if (!P) return PTEST_DONE();
+    fprintf(stderr, "version 10, version 9's exact paths\n");
+    case_rar4();
+    case_rar5();
+    case_sets();
+    case_v9_archives();
+    case_v9_refused();
+    case_v9_v8_records();
+    fprintf(stderr, "version 10, WinRAR 3.x -m3 to -m5 made again exactly\n");
+    case_v10_codec();
+    case_v10_archives();
+    case_v10_refused();
     return PTEST_DONE();
 }

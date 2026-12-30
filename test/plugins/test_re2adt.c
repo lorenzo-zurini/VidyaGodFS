@@ -14,6 +14,9 @@
 static uint64_t fnv(const unsigned char *p, size_t n) { uint64_t h = 0xcbf29ce484222325ull; for (size_t i = 0; i < n; ++i) h = (h ^ p[i]) * 0x100000001b3ull; return h; }
 
 static const unsigned char HEAD[4] = { 0x7F, 0xFE, 0xFB, 0xFF };
+#define KA0 0xc65f8e9394bf0800ull
+#define KA1 0x364f263f84cc0bc8ull
+#define KA2 0x78931f67957a091aull
 
 static int codec_round(const unsigned char *s, size_t sn, const unsigned char *d, size_t n, size_t *nrec)
 {
@@ -254,13 +257,126 @@ static void case_bin(void)
     free(a.p);
 }
 
+/* ---- RE2ADT 2 and RE2BIN 3 (arc-capcom): streams from their decoded bytes alone, or refused ---- */
+static uint64_t KA_FNV[3] = { 0, 0, 0 };   /* pinned below: the streams re2lz_make gave when it made 88 real .adt files */
+static void case_v2(void)
+{
+    fprintf(stderr, "RE2ADT 2, RE2BIN 3\n");
+    const vg_plugin *A1 = vg_plugin_find("RE2ADT", 1), *A2 = vg_plugin_find("RE2ADT", 2), *B2 = vg_plugin_find("RE2BIN", 2), *B3 = vg_plugin_find("RE2BIN", 3);
+    CHECK(A1 && A2 && B2 && B3 && A2->record_kept && B3->record_kept && !A2->nsides && !B3->nsides);
+    if (!A1 || !A2 || !B2 || !B3) return;
+    static unsigned char D[200000];
+    unsigned char *s = malloc(400000);
+    char stats[256] = "", err[256];
+    ptest_buf c, rec, c1, r1;
+    /* known answers: one block; several (LHA's block closing); a block with one literal value and no match */
+    static const size_t sizes[3] = { 30000, 200000, 1 };
+    for (int k = 0; k < 3; ++k) {
+        if (k < 2) pc_data(3 + k, D, sizes[k]); else D[0] = 0x41;
+        size_t m = re2lz_make(D, sizes[k], HEAD, 0, s, 400000);
+        CHECK(m != SIZE_MAX && m <= 400000);
+        if (m == SIZE_MAX || m > 400000) continue;
+        size_t dn;
+        unsigned char *back = malloc(sizes[k] + 16);
+        CHECK(re2lz_decode(s, m, back, sizes[k] + 16, &dn) == m && dn == sizes[k] && memcmp(back, D, dn) == 0);
+        free(back);
+        uint64_t h = fnv(s, m);
+        if (getenv("RE2_PRINT_KA")) fprintf(stderr, "  known answer %d: %zu bytes, fnv %016llx\n", k, m, (unsigned long long)h);
+        static const uint64_t WANT[3] = { KA0, KA1, KA2 };
+        CHECK(h == WANT[k]);
+        KA_FNV[k] = h;
+        P = A2;
+        CHECK(round_trip("re2adt v2", s, m, &c, &rec, 40, stats));
+        CHECK(c.n == sizes[k] && memcmp(c.p, D, c.n) == 0);
+        { ptest_mem rm; vg_reader rr = ptest_reader(&rm, rec.p, rec.n); CHECK(A2->record_kept(&rr) == 0); }
+        if (k == 0) {
+            /* each version refuses the other's record */
+            ptest_mem cm, rm;
+            vg_reader cr = ptest_reader(&cm, c.p, c.n), rr = ptest_reader(&rm, rec.p, rec.n);
+            P = A1;
+            CHECK(do_open(&cr, &rr, err) == NULL);
+            CHECK(do_decode(s, m, &c1, &r1, err) == VG_OK);
+            vg_reader cr1 = ptest_reader(&cm, c1.p, c1.n), rr1 = ptest_reader(&rm, r1.p, r1.n);
+            P = A2;
+            CHECK(do_open(&cr1, &rr1, err) == NULL);
+            CHECK(A2->record_kept(&rr1) == UINT64_MAX);
+            free(c1.p); free(r1.p);
+            /* the pad byte must fit the free bits: a record naming other pad bits makes another stream or none */
+            fuzz_record("re2adt v2", s, m, 120);
+        }
+        free(c.p); free(rec.p);
+    }
+    /* a stream of the predictor's parse with flat codes: version 1 makes it (keeping its code bits), version 2 refuses */
+    pc_data(3, D, 30000);
+    size_t m = pre2lz_write_x(D, 30000, 2000, HEAD, s, 1);
+    P = A1;
+    CHECK(do_decode(s, m, &c1, &r1, err) == VG_OK);
+    free(c1.p); free(r1.p);
+    P = A2;
+    CHECK(do_decode(s, m, &c, &rec, err) == VG_ERR && strstr(err, "not what any encoder here makes"));
+    free(c.p); free(rec.p);
+    /* RE2BIN 3: entries made by re2lz_make, a slot of no stream (stored), empty slots */
+    enum { NS = 24 };
+    static unsigned char E[NS][9000];
+    ptest_buf e[NS];
+    size_t en[NS];
+    for (int flat = 0; flat < 2; ++flat) {
+        for (int i = 0; i < NS; ++i) {
+            memset(&e[i], 0, sizeof e[i]);
+            en[i] = 0;
+            if (i % 5 == 3) continue;
+            en[i] = 600 + (size_t)i * 300;
+            pc_data(1 + i % 5, E[i], en[i]);
+            if (i == 7) { wbytes(&e[i], E[i], 40); en[i] = 40; continue; }
+            size_t q = flat && i == 9 ? pre2lz_write_x(E[i], en[i], 65535, HEAD, s, 1) : re2lz_make(E[i], en[i], HEAD, 0, s, 400000);
+            wbytes(&e[i], s, q);
+        }
+        ptest_buf a = { 0 };
+        size_t at = 4 * NS;
+        for (int i = 0; i < NS; ++i) { w32(&a, e[i].n ? (uint32_t)at : 0); at += e[i].n; }
+        for (int i = 0; i < NS; ++i) wbytes(&a, e[i].p, e[i].n);
+        P = B3;
+        if (!flat) {
+            CHECK(round_trip("re2bin v3", a.p, a.n, &c, &rec, 40, stats));
+            listing l;
+            CHECK(do_list(a.p, a.n, &l, err) == VG_OK);
+            for (int i = 0; i < NS; ++i) {
+                char nm[16];
+                snprintf(nm, sizeof nm, "%04d.bin", i);
+                if (e[i].n) check_member(&l, &c, nm, E[i], en[i]);
+            }
+            free_listing(&l);
+            { ptest_mem rm; vg_reader rr = ptest_reader(&rm, rec.p, rec.n); CHECK(B3->record_kept(&rr) == 0); }
+            ptest_mem cm, rm;
+            vg_reader cr = ptest_reader(&cm, c.p, c.n), rr = ptest_reader(&rm, rec.p, rec.n);
+            P = B2;
+            CHECK(do_open(&cr, &rr, err) == NULL);
+            free(c.p); free(rec.p);
+        } else {
+            P = B2;
+            CHECK(do_decode(a.p, a.n, &c1, &r1, err) == VG_OK);
+            ptest_mem cm, rm;
+            vg_reader cr1 = ptest_reader(&cm, c1.p, c1.n), rr1 = ptest_reader(&rm, r1.p, r1.n);
+            P = B3;
+            CHECK(do_open(&cr1, &rr1, err) == NULL);
+            free(c1.p); free(r1.p);
+            CHECK(do_decode(a.p, a.n, &c, &rec, err) == VG_ERR && strstr(err, "not what any encoder here makes"));
+            free(c.p); free(rec.p);
+        }
+        for (int i = 0; i < NS; ++i) free(e[i].p);
+        free(a.p);
+    }
+    free(s);
+}
+
 int main(int argc, char **argv)
 {
     if (argc > 1) {
         for (int i = 1; i < argc; ++i) {
             size_t L = strlen(argv[i]);
             int adt = L > 4 && (strcmp(argv[i] + L - 4, ".adt") == 0 || strcmp(argv[i] + L - 4, ".ADT") == 0);
-            P = vg_plugin_find(adt ? "RE2ADT" : "RE2BIN", adt ? 1 : 2);
+            int nv = getenv("RE2_NEW") != NULL;
+            P = vg_plugin_find(adt ? "RE2ADT" : "RE2BIN", adt ? 1 + nv : 2 + nv);
             real_file(argv[i], NULL);
         }
         return PTEST_DONE();
@@ -269,5 +385,6 @@ int main(int argc, char **argv)
     case_codec();
     case_adt();
     case_bin();
+    case_v2();
     return PTEST_DONE();
 }

@@ -301,9 +301,111 @@ static void real(const char *path)
     free(a);
 }
 
+/* ---- version 3 (arc-capcom): every Hi_Comp block by model 2 or 1 with no exception, or the volume is refused ---- */
+static void case_v3(void)
+{
+    const vg_plugin *P3 = vg_plugin_find("ROFS", 3);
+    CHECK(P3 && P3->record_kept && P3->nsides == 0);
+    if (!P3) return;
+    tf fs[] = { { "PL000.TIM", 70000, 1, 0 }, { "SOUND.VB", 40000, 0, 0 }, { "R31709.JPG", 0, 0, 1 }, { "R3170A.JPG", 33000, 1, 0 } };
+    unsigned nf = sizeof fs / sizeof *fs;
+    char err[256] = "";
+    for (RULE = 1; RULE <= 2; ++RULE) {
+        /* model RULE's own blocks: made again, each block's record its pad byte and RULE; record_kept 0 */
+        size_t n;
+        unsigned char **bodies;
+        unsigned char *a = volume(fs, nf, 0, &n, &bodies, 0);
+        ptest_buf c, r;
+        P = P3;
+        int ok = ps_round_trip(P3, RULE == 1 ? "v3 model 1" : "v3 model 2", a, n, &c, &r, 60);
+        CHECK(ok);
+        if (ok) {
+            size_t want = 20 + 0x1000 + rd_dsz(a), blocks = 0;
+            for (unsigned i = 0; i < nf; ++i)
+                if (!fs[i].alias) { size_t nk = (fs[i].size + 0x7FFF) / 0x8000; want += 16 + 8 * nk; if (fs[i].comp) blocks += nk; }
+            CHECK(r.n == want + 2 * blocks);
+            CHECK(r.n > 8 && memcmp(r.p, "VGROFS3", 8) == 0);   /* (its own layout's magic, NUL included) */
+            /* the model bytes: each block's second byte. Model 2's blocks name 2 (tried first); model 1's name 1 where
+             * model 2 differs (the texty data makes them differ in every block here) */
+            size_t at = want, ones = 0, twos = 0;
+            for (size_t k = 0; k < blocks; ++k, at += 2) { if (r.p[at + 1] == 1) ++ones; if (r.p[at + 1] == 2) ++twos; }
+            CHECK(ones + twos == blocks);
+            if (RULE == 2) CHECK(twos == blocks);
+            if (RULE == 1) CHECK(ones > 0);
+            ptest_mem rm;
+            vg_reader rd = ptest_reader(&rm, r.p, r.n);
+            CHECK(P3->record_kept(&rd) == 0);
+            /* a model byte other than 1 or 2: refused */
+            unsigned char keep = r.p[want + 1];
+            r.p[want + 1] = 3;
+            rd = ptest_reader(&rm, r.p, r.n);
+            ptest_mem cm;
+            vg_reader cr = ptest_reader(&cm, c.p, c.n);
+            CHECK(P3->encoder_open(&cr, &rd, err, sizeof err) == NULL);
+            CHECK(P3->record_kept(&rd) == UINT64_MAX);
+            /* the other model named: the block is not made (refused when read) */
+            r.p[want + 1] = (unsigned char)(keep == 1 ? 2 : 1);
+            void *e = P3->encoder_open(&cr, &rd, err, sizeof err);
+            if (e) {
+                unsigned char *o = malloc(n);
+                CHECK(P3->encode(e, 0, o, n, err, sizeof err) != VG_OK || memcmp(o, a, n) != 0);
+                free(o);
+                P3->encoder_close(e);
+            }
+            r.p[want + 1] = keep;
+            /* version 2's record refused by version 3 and version 3's by version 2 */
+            const vg_plugin *P2 = vg_plugin_find("ROFS", 2);
+            rd = ptest_reader(&rm, r.p, r.n);
+            CHECK(P2->encoder_open(&cr, &rd, err, sizeof err) == NULL);
+            ptest_buf c2, r2;
+            CHECK(ps_decode(P2, a, n, &c2, &r2, err) == VG_OK);
+            vg_reader cr2 = ptest_reader(&cm, c2.p, c2.n), rd2 = ptest_reader(&rm, r2.p, r2.n);
+            CHECK(P3->encoder_open(&cr2, &rd2, err, sizeof err) == NULL);
+            free(c2.p); free(r2.p);
+        }
+        free(c.p); free(r.p);
+        for (unsigned i = 0; i < nf; ++i) free(bodies[i]);
+        free(bodies);
+        free(a);
+    }
+    /* blocks no model makes (the writer choosing at random): version 2 makes them with exceptions, version 3 refuses */
+    {
+        size_t n;
+        unsigned char **bodies;
+        unsigned char *a = volume(fs, nf, 1, &n, &bodies, 0);
+        ptest_buf c, r;
+        CHECK(ps_decode(vg_plugin_find("ROFS", 2), a, n, &c, &r, err) == VG_OK);
+        free(c.p); free(r.p);
+        CHECK(ps_decode(P3, a, n, &c, &r, err) == VG_ERR && strstr(err, "not what any encoder here makes"));
+        free(c.p); free(r.p);
+        for (unsigned i = 0; i < nf; ++i) free(bodies[i]);
+        free(bodies);
+        free(a);
+    }
+    /* a volume of NotComp files only: layout alone */
+    {
+        tf nc[] = { { "A.VB", 50000, 0, 0 }, { "B.VB", 3, 0, 0 } };
+        size_t n;
+        unsigned char **bodies;
+        unsigned char *a = volume(nc, 2, 1, &n, &bodies, 0);
+        ptest_buf c, r;
+        CHECK(ps_round_trip(P3, "v3 NotComp", a, n, &c, &r, 30));
+        free(c.p); free(r.p);
+        free(bodies[0]); free(bodies[1]);
+        free(bodies);
+        free(a);
+    }
+}
+
 int main(int argc, char **argv)
 {
     (void)ps_bytes;
+    if (argc > 1 && getenv("ROFS_VER")) {   /* real files through one version only */
+        P = vg_plugin_find("ROFS", (uint32_t)atoi(getenv("ROFS_VER")));
+        CHECK(P != NULL);
+        for (int i = 1; P && i < argc; ++i) real(argv[i]);
+        return PTEST_DONE();
+    }
     fprintf(stderr, "a stream written bit by bit\n");
     case_stream();
     for (RULE = 1; RULE <= 2; ++RULE) {
@@ -317,6 +419,10 @@ int main(int argc, char **argv)
         case_refused();
         for (int i = 1; i < argc; ++i) real(argv[i]);
     }
+    fprintf(stderr, "version 3\n");
+    case_v3();
+    P = vg_plugin_find("ROFS", 3);
+    for (int i = 1; i < argc; ++i) real(argv[i]);
     /* each version refuses the other's record */
     {
         tf fs[] = { { "X.TIM", 9000, 1, 0 } };

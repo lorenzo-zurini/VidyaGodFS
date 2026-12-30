@@ -612,6 +612,9 @@ extern const vg_plugin vg_plugin_lzip2;
 /* arc-rarexact */
 extern const vg_plugin vg_plugin_rar9;
 /* (end arc-rarexact) */
+/* arc-rarm3 */
+extern const vg_plugin vg_plugin_rar10;
+/* (end arc-rarm3) */
 /* arc-lzo8 */
 extern const vg_plugin vg_plugin_forge3;
 extern const vg_plugin vg_plugin_ozlb3;
@@ -701,6 +704,19 @@ extern const vg_plugin vg_plugin_cab13;
 extern const vg_plugin vg_plugin_gaf;
 extern const vg_plugin vg_plugin_rnc4;
 /* (end arc-misc5) */
+/* arc-capcom */
+extern const vg_plugin vg_plugin_bof4lz2;
+extern const vg_plugin vg_plugin_ps3rlz2;
+extern const vg_plugin vg_plugin_re2adt2;
+extern const vg_plugin vg_plugin_re2bin3;
+extern const vg_plugin vg_plugin_re3sld2;
+extern const vg_plugin vg_plugin_rofs3;
+/* (end arc-capcom) */
+/* arc-lzss3 */
+extern const vg_plugin vg_plugin_mk8ghost2;
+extern const vg_plugin vg_plugin_mk8ghost3;
+extern const vg_plugin vg_plugin_mw2pack4;
+/* (end arc-lzss3) */
 /* (end archives-1221) */
 const vg_plugin *const vg_plugins[] = {
     &vg_plugin_acbao,
@@ -746,6 +762,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_bof4bgm,
     &vg_plugin_bof4dat,
     &vg_plugin_bof4lz,
+    &vg_plugin_bof4lz2,
     &vg_plugin_bof4snd,
     &vg_plugin_bsa,
     &vg_plugin_bxf,
@@ -766,7 +783,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_cab10,
     &vg_plugin_cab11,
     &vg_plugin_cab12,
-    &vg_plugin_cab13,   /* arc-misc5 */
+    &vg_plugin_cab13,
     &vg_plugin_casc,
     &vg_plugin_casc2,
     &vg_plugin_ccd,
@@ -826,7 +843,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_eaabk,
     &vg_plugin_eaabk2,
     &vg_plugin_eaabk3,
-    &vg_plugin_eaabk4,   /* arc-misc4 */
+    &vg_plugin_eaabk4,
     &vg_plugin_ealzc,
     &vg_plugin_easchl,
     &vg_plugin_easchl2,
@@ -863,7 +880,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_fr32,
     &vg_plugin_fsb,
     &vg_plugin_fuze,
-    &vg_plugin_gaf,   /* arc-misc5 */
+    &vg_plugin_gaf,
     &vg_plugin_gcm,
     &vg_plugin_gcm2,
     &vg_plugin_gitpack,
@@ -889,7 +906,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_halotea,
     &vg_plugin_hhar,
     &vg_plugin_hpi,
-    &vg_plugin_hpi2,   /* arc-misc4 */
+    &vg_plugin_hpi2,
     &vg_plugin_hwbnk,
     &vg_plugin_hwvce,
     &vg_plugin_hwwxd,
@@ -910,7 +927,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_innoexe3,
     &vg_plugin_innoexe4,
     &vg_plugin_innosetup,
-    &vg_plugin_innosetup2,   /* arc-misc4 */
+    &vg_plugin_innosetup2,
     &vg_plugin_iostore,
     &vg_plugin_iostore2,
     &vg_plugin_ipk,
@@ -956,6 +973,8 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_maxispak,
     &vg_plugin_mjz,
     &vg_plugin_mk8ghost,
+    &vg_plugin_mk8ghost2,
+    &vg_plugin_mk8ghost3,
     &vg_plugin_mohawk,
     &vg_plugin_molebox,
     &vg_plugin_mopa,
@@ -968,6 +987,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_mw2pack,
     &vg_plugin_mw2pack2,
     &vg_plugin_mw2pack3,
+    &vg_plugin_mw2pack4,
     &vg_plugin_mw2proj,
     &vg_plugin_mw4vbd,
     &vg_plugin_mw4vbd2,
@@ -1009,6 +1029,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_ps3qrc2,
     &vg_plugin_ps3rco,
     &vg_plugin_ps3rlz,
+    &vg_plugin_ps3rlz2,
     &vg_plugin_psarc,
     &vg_plugin_pstrp,
     &vg_plugin_pvol,
@@ -1024,15 +1045,19 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_rar7,
     &vg_plugin_rar8,
     &vg_plugin_rar9,
+    &vg_plugin_rar10,
     &vg_plugin_rarc,
     &vg_plugin_razip,
     &vg_plugin_rbf,
     &vg_plugin_rcf,
     &vg_plugin_rctcss,
     &vg_plugin_re2adt,
+    &vg_plugin_re2adt2,
     &vg_plugin_re2bin,
     &vg_plugin_re2bin2,
+    &vg_plugin_re2bin3,
     &vg_plugin_re3sld,
+    &vg_plugin_re3sld2,
     &vg_plugin_refpack,
     &vg_plugin_refpack2,
     &vg_plugin_refpack3,
@@ -1047,9 +1072,10 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_rnc,
     &vg_plugin_rnc2,
     &vg_plugin_rnc3,
-    &vg_plugin_rnc4,   /* arc-misc5 */
+    &vg_plugin_rnc4,
     &vg_plugin_rofs,
     &vg_plugin_rofs2,
+    &vg_plugin_rofs3,
     &vg_plugin_rolbig,
     &vg_plugin_rolbig2,
     &vg_plugin_romfs,

@@ -40,6 +40,7 @@
 #define MAXIN (16u << 20)
 
 static const unsigned char MAGIC[8] = { 'V', 'G', 'R', 'E', '3', 'S', 'L', '1' };
+static const unsigned char MAGIC2[8] = { 'V', 'G', 'R', 'E', '3', 'S', 'L', '2' };   /* version 2 (arc-capcom): no exceptions */
 
 static void seterr(char *err, size_t errlen, const char *fmt, ...)
 {
@@ -308,7 +309,7 @@ static int get_leb(const vg_reader *r, uint64_t *at, uint64_t *v)
     return 0;
 }
 
-static int sl_decode(const vg_reader *c, vg_writer *content, vg_writer *record, char *err, size_t errlen)
+static int sl_decode_v(int ver, const vg_reader *c, vg_writer *content, vg_writer *record, char *err, size_t errlen)
 {
     slay L;
     if (!parse(c, &L, err, errlen)) return VG_ERR;
@@ -318,7 +319,7 @@ static int sl_decode(const vg_reader *c, vg_writer *content, vg_writer *record, 
     size_t excap = 0;
     unsigned char *pl = NULL, *o = NULL, *again = NULL;
     unsigned char h[12];
-    memcpy(h, MAGIC, 8);
+    memcpy(h, ver == 2 ? MAGIC2 : MAGIC, 8);
     wr32(h + 8, L.n);
     if (!put(&rec, h, 12)) { seterr(err, errlen, "re3sld: out of memory"); goto done; }
     for (unsigned i = 0; i < L.n; ++i) {
@@ -381,6 +382,7 @@ static int sl_decode(const vg_reader *c, vg_writer *content, vg_writer *record, 
             prevrun = b & 0x80 ? (b & 0x7F) : 0;
         }
         free(m.next);
+        if (ver == 2 && nex) { seterr(err, errlen, "re3sld: entry %u needs %zu choices the model does not make (Capcom's compressor is not known)", i, nex); goto done; }
         /* made again, or refused */
         exlist xl = { ex, nex, 0 };
         uint32_t cnt = 0;
@@ -444,10 +446,10 @@ static int exrec_next(void *u, exc *e)
     return 1;
 }
 
-static enc *enc_open(const vg_reader *content, const vg_reader *record, char *err, size_t errlen)
+static enc *enc_open_v(int ver, const vg_reader *content, const vg_reader *record, char *err, size_t errlen)
 {
     unsigned char h[12];
-    if (record->size < 12 || record->read(record->ctx, 0, h, 12) != VG_OK || memcmp(h, MAGIC, 8) != 0) { seterr(err, errlen, "re3sld: not its record"); return NULL; }
+    if (record->size < 12 || record->read(record->ctx, 0, h, 12) != VG_OK || memcmp(h, ver == 2 ? MAGIC2 : MAGIC, 8) != 0) { seterr(err, errlen, "re3sld: not its record"); return NULL; }
     uint32_t n = rd32(h + 8);
     if (!n || n > MAXENT) { seterr(err, errlen, "re3sld: a damaged record"); return NULL; }
     enc *e = calloc(1, sizeof *e);
@@ -476,7 +478,7 @@ static enc *enc_open(const vg_reader *content, const vg_reader *record, char *er
         x->recat = r;
         r += 13 + x->pad;
         uint64_t ne, v;
-        if (!get_leb(record, &r, &ne) || ne > x->out) goto damaged;
+        if (!get_leb(record, &r, &ne) || ne > x->out || (ver == 2 && ne)) goto damaged;
         for (uint64_t q = 0; q < ne; ++q)
             if (!get_leb(record, &r, &v) || (r += 2) > record->size) goto damaged;
         x->cat = cat;
@@ -498,6 +500,8 @@ damaged:
     return NULL;
 }
 
+static enc *enc_open(const vg_reader *content, const vg_reader *record, char *err, size_t errlen) { return enc_open_v(1, content, record, err, errlen); }
+static int sl_decode(const vg_reader *c, vg_writer *content, vg_writer *record, char *err, size_t errlen) { return sl_decode_v(1, c, content, record, err, errlen); }
 static uint64_t sl_encoded_size(const vg_reader *content, const vg_reader *record, char *err, size_t errlen)
 {
     enc *e = enc_open(content, record, err, errlen);
@@ -594,3 +598,53 @@ static uint64_t sl_record_kept(const vg_reader *record)
     }
     return r == record->size ? kept : UINT64_MAX;
 }
+
+/* ---- arc-capcom (12-30): version 2, no exceptions (USER 12-28: no fallbacks). RECORD LAYOUT RE3SLD/2: RE3SLD/1's with the
+ * magic "VGRE3SL2" and every coded entry's exception count 0: each mask is made from its TIM alone by the model's rule
+ * (version 1's exact path); a file with an entry the rule does not make is refused (Capcom's compressor is not known:
+ * arc-capcom's report). record_kept: 0 for a record that reads, UINT64_MAX otherwise. ---- */
+static int sl_decode2(const vg_reader *c, vg_writer *content, vg_writer *record, char *err, size_t errlen) { return sl_decode_v(2, c, content, record, err, errlen); }
+static uint64_t sl_encoded_size2(const vg_reader *content, const vg_reader *record, char *err, size_t errlen)
+{
+    enc *e = enc_open_v(2, content, record, err, errlen);
+    if (!e) return UINT64_MAX;
+    uint64_t n = e->size;
+    enc_free(e);
+    return n;
+}
+static void *sl_encoder_open2(const vg_reader *content, const vg_reader *record, char *err, size_t errlen) { return enc_open_v(2, content, record, err, errlen); }
+static uint64_t sl_record_kept2(const vg_reader *record)
+{
+    unsigned char h[12];
+    if (record->size < 12 || record->read(record->ctx, 0, h, 12) != VG_OK || memcmp(h, MAGIC2, 8) != 0) return UINT64_MAX;
+    uint32_t n = rd32(h + 8);
+    if (!n || n > MAXENT) return UINT64_MAX;
+    uint64_t r = 12;
+    for (uint32_t i = 0; i < n; ++i) {
+        unsigned char k, t[13];
+        if (r >= record->size || record->read(record->ctx, r, &k, 1) != VG_OK || k > 1) return UINT64_MAX;
+        ++r;
+        if (!k) continue;
+        if (r + 13 > record->size || record->read(record->ctx, r, t, 13) != VG_OK || t[12] > 3) return UINT64_MAX;
+        r += 13 + t[12];
+        uint64_t ne;
+        if (!get_leb(record, &r, &ne) || ne) return UINT64_MAX;
+    }
+    return r == record->size ? 0 : UINT64_MAX;
+}
+
+const vg_plugin vg_plugin_re3sld2 = {
+    VG_PLUGIN_ABI,
+    "RE3SLD",
+    2,
+    "Resident Evil 3's background masks (BSS/R*.SLD): each compressed TIM made again from the TIM alone by the model's rule, or the file is refused",
+    sl_recognise,
+    sl_list,
+    sl_decode2,
+    sl_encoded_size2,
+    sl_encoder_open2,
+    sl_encode,
+    sl_encoder_close,
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = sl_record_kept2
+};
