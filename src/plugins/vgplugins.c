@@ -724,6 +724,10 @@ extern const vg_plugin vg_plugin_iscab5;
 /* arc-quantum */
 extern const vg_plugin vg_plugin_cab14;
 /* (end arc-quantum) */
+/* arc-oodle-e */
+extern const vg_plugin vg_plugin_uepak7;
+extern const vg_plugin vg_plugin_iostore3;
+/* (end arc-oodle-e) */
 /* (end archives-1221) */
 const vg_plugin *const vg_plugins[] = {
     &vg_plugin_acbao,
@@ -938,6 +942,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_innosetup2,
     &vg_plugin_iostore,
     &vg_plugin_iostore2,
+    &vg_plugin_iostore3,
     &vg_plugin_ipk,
     &vg_plugin_is3ex,
     &vg_plugin_is3ex2,
@@ -1149,6 +1154,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_uepak4,
     &vg_plugin_uepak5,
     &vg_plugin_uepak6,
+    &vg_plugin_uepak7,
     &vg_plugin_uesound,
     &vg_plugin_ufospk,
     &vg_plugin_ufospk2,

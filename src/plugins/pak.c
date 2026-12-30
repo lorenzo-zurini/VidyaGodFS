@@ -20,6 +20,18 @@
  *               predicted Huffman headers; about twice as fast to make again); its records are layout 4; UEPAK 6 with OOD/4
  *               records (the full model and the predicted headers: the smallest), layout 5. Each closes the layouts before
  *               its own. The converter's choice: UEPAK 3 the fastest to read, UEPAK 6 the smallest, UEPAK 5 between.
+ *               UEPAK 7 (arc-oodle-e, the user's no-fallback rule of 12-28) is UEPAK 6 EXACT OR REFUSED: its record holds layout
+ *               and parameters only (record_kept 0). It reads what UEPAK 6 reads and keeps every path UEPAK 6 makes exactly
+ *               (stored entries, zlib blocks the zlib family makes, headers, gaps, the directory); it refuses an encrypted
+ *               entry, one of a method it does not read, a zlib block no zlib setting makes, and an Oodle block in none of
+ *               oodle.h's FORMS (a Kraken LZ or entropy chunk: Oodle's own encoder decisions, which no encoder here makes;
+ *               Xenogears' Weltall-Linux.pak is refused for its 661 such blocks). An entry DAMAGED AS SHIPPED (a stored
+ *               entry whose sizes differ, a block table that does not fit its data, a zlib block that does not inflate to
+ *               exactly its size followed by its own Adler-32, an Oodle block that does not decode to its size) is listed
+ *               as "<path>.stored", ".zlib", ".oodle" or ".compressed" (its method), its data as it is in the content.
+ *               Its records are LAYOUT 6; its encoder also closes layouts 1 to 5 when they keep nothing (a record that
+ *               keeps bytes is refused: "closes no fallback"); UEPAK 1 to 6 refuse layout 6. An entry whose data runs past
+ *               the archive's end is refused with "cut short: the format says N bytes, the file has M".
  *   IDPAK       id Software's PACK (Quake, Quake II, Half-Life): a 12-byte header, 64-byte directory entries.
  *               Recognised only with at least one entry, each named and inside the file (id_plausible: 12-14).
  *   CHROMEPAK   Chromium's resource pack (grit), versions 4 and 5 (Paradox's pdx_browser, CEF): resources by id.
@@ -60,7 +72,9 @@
  * kind 2 too: its blocks' flags (0 its gap kept, 1 RAW) and, unless RAW, the length of its body, an OOD/1 record
  * (oodle.h) that makes the block's stream again from its decoded bytes (the block's place, stored and decoded sizes
  * come from the directory, which says the entry is Oodle's). LAYOUT 3 (UEPAK 4) is layout 2 with OOD/2 bodies, LAYOUT 4
- * (UEPAK 5) with OOD/3 bodies, LAYOUT 5 (UEPAK 6) with OOD/4 bodies. The trailer's layout word is 1 to 5. Every place and size is derived from the directory, which
+ * (UEPAK 5) with OOD/3 bodies, LAYOUT 5 (UEPAK 6) with OOD/4 bodies. LAYOUT 6 (UEPAK 7) is layout 5 with OOD/F bodies
+ * (oodle.h's forms: two header bytes and a form per 256 KiB), no RAW block, and an opaque region's data in the CONTENT
+ * (an entry damaged as shipped; its flags say kind 3 where the directory says zlib). The trailer's layout word is 1 to 6. Every place and size is derived from the directory, which
  * the encoder parses with the same code decode did.
  * TRAILER: "VGPAKRC1", the format and version (4 bytes each), the container's size, the content's size, where the
  * directory begins in the record, its compressed size, its own size, the index's compressed size.
@@ -74,6 +88,7 @@
  * give the very layout decode made (every byte of the container from the same source). Bounds: at most VG_MAX_MEMBERS
  * entries, VG_MAX_EXTENTS blocks, a directory of at most PAK_MAX_DIR bytes.
  */
+#include "cutshort.h"
 #include "deflate.h"
 #include "oodle.h"
 #include "vgplugin.h"
@@ -99,6 +114,7 @@ enum { FMT_UE = 1, FMT_ID = 2, FMT_CR = 3, FMT_TT = 4 };
 #define FMT_UE4 (FMT_UE | 4 << 8)
 #define FMT_UE5 (FMT_UE | 5 << 8)
 #define FMT_UE6 (FMT_UE | 6 << 8)
+#define FMT_UE7 (FMT_UE | 7 << 8)
 #define OOD_MAX_BLOCK (16u << 20)   /* an Oodle block's stored or decoded bytes, at most (UE writes 64 KiB) */
 #define FMT_OF(f) ((f) & 0xFF)
 #define PV_OF(f) ((f) >> 8 ? (f) >> 8 : 1)
@@ -145,6 +161,8 @@ typedef struct pent {
     uint64_t name_at;              /* its name in the directory (NONE: a number, `id`) */
     uint32_t name_n, id;
     uint8_t utf16, kind, deleted;
+    uint8_t why;                   /* an opaque entry's reason: 1 encrypted, 2 a method not read, 3 damaged (UEPAK 7) */
+    uint8_t mk;                    /* its method: 0 none, 1 zlib, 2 Oodle, 3 another */
     uint8_t dutf16;                /* UE 10+: its folder's name is UTF-16 */
     uint64_t dname_at;             /* UE 10+: its folder's name in the full directory index */
     uint32_t dname_n;
@@ -337,6 +355,14 @@ static int fdi_string(cur *c, uint32_t ver, uint64_t *at, uint32_t *n, uint8_t *
     return 0;
 }
 
+/* a + b + c, or UINT64_MAX when it does not fit (the size a cut-short message states) */
+static uint64_t sat3(uint64_t a, uint64_t b, uint64_t c)
+{
+    if (b > UINT64_MAX - a) return UINT64_MAX;
+    a += b;
+    return c > UINT64_MAX - a ? UINT64_MAX : a + c;
+}
+
 static int add_block(pak *a, uint64_t at, uint64_t n, uint64_t exp)
 {
     if (a->nb == a->bcap) {
@@ -408,11 +434,14 @@ static int ue_legacy(pak *a, cur *cp, pent *e, uint32_t i, uint32_t zmeth, char 
     e->deleted = (flags & 2) != 0;
     if (off > a->size || e->hdr_n > a->size - off || size > a->size - off - e->hdr_n) {
         if (e->deleted) return 0;
+        if (a->pv >= 7) { vg_cut_short(err, errlen, sat3(off, e->hdr_n, size), a->size); return -2; }
         seterr(err, errlen, "uepak: entry %u's data runs past the archive's end", i); return -2;
     }
     /* its kind: stored, zlib in blocks that fit its data, or opaque */
     int zl = ver >= 8 ? (meth != 0 && meth == zmeth) : (meth & 0x0F) == 1 && !(meth & ~0x3Fu);
     int oo = !zl && ver >= 8 && meth && meth == a->ometh;
+    e->mk = !meth ? 0 : zl ? 1 : oo ? 2 : 3;
+    e->why = (flags & 1) ? 1 : (meth && !zl && !oo) || (ver < 3 && meth) ? 2 : 3;
     if ((flags & 1) || (meth && !zl && !oo) || (ver < 3 && meth)) e->kind = K_OPAQUE;
     else if (!meth) e->kind = size == usize ? K_STORED : K_OPAQUE;
     else {
@@ -469,9 +498,14 @@ static int ue_encoded(pak *a, const unsigned char *p, uint64_t n, pent *e, uint3
     e->n = size;
     e->un = usize;
     e->deleted = 0;
-    if (off > a->size || e->hdr_n > a->size - off || size > a->size - off - e->hdr_n) { seterr(err, errlen, "uepak: entry %u's data runs past the archive's end", i); return -2; }
+    if (off > a->size || e->hdr_n > a->size - off || size > a->size - off - e->hdr_n) {
+        if (a->pv >= 7) { vg_cut_short(err, errlen, sat3(off, e->hdr_n, size), a->size); return -2; }
+        seterr(err, errlen, "uepak: entry %u's data runs past the archive's end", i); return -2;
+    }
     int zl = meth != 0 && meth == zmeth;
     int oo = !zl && meth && meth == a->ometh;
+    e->mk = !meth ? 0 : zl ? 1 : oo ? 2 : 3;
+    e->why = encr ? 1 : (meth && !zl && !oo) ? 2 : 3;
     if (encr || (meth && !zl && !oo)) e->kind = K_OPAQUE;
     else if (!meth) e->kind = size == usize ? K_STORED : K_OPAQUE;
     else {
@@ -831,7 +865,7 @@ static int parse(pak *a, char *err, size_t errlen)
         region *g = &a->r[a->nr];
         memset(g, 0, sizeof *g);
         g->at = f->at; g->n = fn; g->kind = f->kind; g->ent = fi; g->content_at = cat;
-        if (f->kind == K_STORED) g->content_n = f->n;
+        if (f->kind == K_STORED || (f->kind == K_OPAQUE && a->pv >= 7)) g->content_n = f->n;   /* (UEPAK 7: opaque = as shipped) */
         else if (f->kind == K_ZLIB) {
             g->content_n = f->un;
             uint64_t bc = cat;
@@ -916,6 +950,7 @@ static int ue3_recognise(const vg_reader *c) { return recognise_fmt(FMT_UE3, c);
 static int ue4_recognise(const vg_reader *c) { return recognise_fmt(FMT_UE4, c); }
 static int ue5_recognise(const vg_reader *c) { return recognise_fmt(FMT_UE5, c); }
 static int ue6_recognise(const vg_reader *c) { return recognise_fmt(FMT_UE6, c); }
+static int ue7_recognise(const vg_reader *c) { return recognise_fmt(FMT_UE7, c); }
 static int id_recognise(const vg_reader *c) { return recognise_fmt(FMT_ID, c); }
 static int tt_recognise(const vg_reader *c) { return recognise_fmt(FMT_TT, c); }
 static int cr_recognise(const vg_reader *c) { return recognise_fmt(FMT_CR, c); }
@@ -1115,10 +1150,13 @@ static size_t ent_name(const pak *a, const pent *e, char *tmp)
     return e->utf16 ? u16_to_utf8(a->dir + e->name_at, e->name_n, tmp, t) : to_utf8(a->dir + e->name_at, e->name_n, tmp, t);
 }
 
+static int ue7_prepare(pak *a, const vg_reader *c, char *err, size_t errlen);
+
 static int list_fmt(int fmt, const vg_reader *c, vg_member_fn fn, void *user, char *err, size_t errlen)
 {
     pak a;
     if (popen_c(fmt, c, &a, err, errlen) != VG_OK) return VG_ERR;
+    if (ue7_prepare(&a, c, err, errlen) != VG_OK) { pfree(&a); return VG_ERR; }
     int rc = VG_ERR;
     pool P = { 0 };
     htab taken = { 0 }, dups = { 0 };
@@ -1132,10 +1170,18 @@ static int list_fmt(int fmt, const vg_reader *c, vg_member_fn fn, void *user, ch
     uint32_t prefix_n[VG_MAX_PATH / 2 + 2];
     if (!tmp || !out || !pbuf || !path || !plen || ht_init(&taken) || ht_init(&dups)) { seterr(err, errlen, "pak: out of memory"); goto done; }
     for (uint32_t i = 0; i < a.ne; ++i) {
-        if (!listed(&a.e[i])) continue;
+        /* (UEPAK 7: an opaque entry is one damaged as shipped, listed as "<path>.<its method>" with its data as it is) */
+        int shipped = a.pv >= 7 && a.fmt == FMT_UE && !a.e[i].deleted && a.e[i].kind == K_OPAQUE;
+        if (!listed(&a.e[i]) && !shipped) continue;
         size_t t = ent_name(&a, &a.e[i], tmp);
         size_t n = clean_path(tmp, t, out);
         if (n == 0) { memcpy(out, "%2E", 3); n = 3; }
+        if (shipped) {
+            static const char *const SUF[4] = { ".stored", ".zlib", ".oodle", ".compressed" };
+            size_t sl = strlen(SUF[a.e[i].mk & 3]);
+            memcpy(out + n, SUF[a.e[i].mk & 3], sl);
+            n += sl;
+        }
         if (n > VG_MAX_PATH) { seterr(err, errlen, "pak: entry %u's path is longer than %u bytes", i, VG_MAX_PATH); goto done; }
         path[i] = pool_alloc(&P, n + 1);
         if (!path[i]) { seterr(err, errlen, "pak: the paths take too much memory"); goto done; }
@@ -1234,6 +1280,7 @@ static int ue3_list(const vg_reader *c, vg_member_fn fn, void *u, char *e, size_
 static int ue4_list(const vg_reader *c, vg_member_fn fn, void *u, char *e, size_t n) { return list_fmt(FMT_UE4, c, fn, u, e, n); }
 static int ue5_list(const vg_reader *c, vg_member_fn fn, void *u, char *e, size_t n) { return list_fmt(FMT_UE5, c, fn, u, e, n); }
 static int ue6_list(const vg_reader *c, vg_member_fn fn, void *u, char *e, size_t n) { return list_fmt(FMT_UE6, c, fn, u, e, n); }
+static int ue7_list(const vg_reader *c, vg_member_fn fn, void *u, char *e, size_t n) { return list_fmt(FMT_UE7, c, fn, u, e, n); }
 static int id_list(const vg_reader *c, vg_member_fn fn, void *u, char *e, size_t n) { return list_fmt(FMT_ID, c, fn, u, e, n); }
 static int tt_list(const vg_reader *c, vg_member_fn fn, void *u, char *e, size_t n) { return list_fmt(FMT_TT, c, fn, u, e, n); }
 static int cr_list(const vg_reader *c, vg_member_fn fn, void *u, char *e, size_t n) { return list_fmt(FMT_CR, c, fn, u, e, n); }
@@ -1285,6 +1332,7 @@ static int layout(const pak *a, segs *S, uint64_t *rec_n)
         }
         uint64_t ds = g->at + e->hdr_n;
         if (g->kind == K_STORED) sg_add(S, ds, e->n, S_CON, g->content_at, 0);
+        else if (g->kind == K_OPAQUE && a->pv >= 7) sg_add(S, ds, e->n, S_CON, g->content_at, 0);   /* (layout 6: as shipped) */
         else if (g->kind == K_OPAQUE) { sg_add(S, ds, e->n, S_REC, rat, 0); rat += e->n; }
         else {
             uint64_t p = ds;
@@ -1295,7 +1343,7 @@ static int layout(const pak *a, segs *S, uint64_t *rec_n)
                     else sg_add(S, p, b->at - p, S_ZERO, 0, 0);
                 } else if (b->flags & B_GAPK) return VG_ERR;
                 if (b->flags & B_RAW) {
-                    if (b->flags & ~(B_RAW | B_GAPK)) return VG_ERR;
+                    if ((b->flags & ~(B_RAW | B_GAPK)) || a->pv >= 7) return VG_ERR;   /* (layout 6 keeps no block) */
                     sg_add(S, b->at, b->n, S_REC, rat, 0);
                     rat += b->n;
                 } else if (b->oodle) {
@@ -1463,11 +1511,104 @@ static int zpre(const vg_reader *c, uint64_t at, uint64_t n, uint64_t max, uint6
     return ok;
 }
 
+/* ---- UEPAK 7 (arc-oodle-e): exact or refused --------------------------------------------------------------------- */
+
+/* every region's (and zlib block's) place in the content again, after UEPAK 7 has made damaged entries opaque */
+static void recontent(pak *a)
+{
+    uint64_t cat = 0;
+    for (uint64_t i = 0; i < a->nr; ++i) {
+        region *g = &a->r[i];
+        g->content_at = cat;
+        g->content_n = 0;
+        if (g->kind == K_DIR) continue;
+        const pent *f = &a->e[g->ent];
+        if (g->kind == K_STORED || (g->kind == K_OPAQUE && a->pv >= 7)) g->content_n = f->n;
+        else if (g->kind == K_ZLIB) {
+            g->content_n = f->un;
+            uint64_t bc = cat;
+            for (uint32_t k = 0; k < f->nb; ++k) { a->b[f->blk + k].content_at = bc; bc += a->b[f->blk + k].exp; }
+        }
+        cat += g->content_n;
+    }
+    a->content_size = cat;
+}
+
+/* region i (a zlib-kind piece) made opaque: as shipped, its data in the content (UEPAK 7's damaged entry) */
+static void make_opaque(pak *a, uint64_t i)
+{
+    a->r[i].kind = K_OPAQUE;
+    for (uint32_t k = 0; k < a->ne; ++k) if (a->e[k].piece == (uint32_t)i) a->e[k].kind = K_OPAQUE;
+}
+
+/* UEPAK 7's look at a parsed UE pak before it lists or decodes: an encrypted entry or one of a method it does not read
+ * refuses the archive; an entry damaged as shipped (a stored entry whose sizes differ, a block table that does not fit
+ * its data, a zlib block that does not inflate to at most its size, an Oodle block oodle.h does not decode to its size)
+ * becomes opaque, its data in the content as it is (a zlib block is damaged too when it inflates to fewer bytes than
+ * its size, or is not followed by exactly its own Adler-32); an Oodle block that decodes but is in none of oodle.h's FORMS (an
+ * LZ or entropy chunk: Oodle's own encoder decisions) refuses the archive. Zlib blocks are checked against the zlib
+ * family by decode (a block no setting makes refuses it there). VG_OK, or VG_ERR with err set. */
+static int ue7_prepare(pak *a, const vg_reader *c, char *err, size_t errlen)
+{
+    if (a->fmt != FMT_UE || a->pv < 7) return VG_OK;
+    int rc = VG_ERR, changed = 0;
+    size_t bufn = 1u << 20;
+    unsigned char *ib = malloc(bufn), *ob = malloc(bufn), *os = NULL, *od = NULL;
+    if (!ib || !ob) { seterr(err, errlen, "pak: out of memory"); goto out; }
+    for (uint64_t i = 0; i < a->nr; ++i) {
+        region *g = &a->r[i];
+        if (g->kind == K_DIR || g->kind == K_STORED) continue;
+        const pent *e = &a->e[g->ent];
+        if (g->kind == K_OPAQUE) {
+            if (e->why == 1) { seterr(err, errlen, "uepak: entry %u is encrypted (no key is tried), and UEPAK 7 keeps no bytes as they are", g->ent); goto out; }
+            if (e->why == 2) { seterr(err, errlen, "uepak: entry %u is compressed with a method UEPAK 7 does not read, and it keeps no bytes as they are", g->ent); goto out; }
+            continue;   /* damaged as shipped */
+        }
+        int damaged = 0;
+        for (uint32_t k = 0; k < e->nb && !damaged; ++k) {
+            const pblk *b = &a->b[e->blk + k];
+            if (b->oodle) {
+                if (b->n > OOD_MAX_BLOCK || b->exp > OOD_MAX_BLOCK) { seterr(err, errlen, "uepak: entry %u's Oodle block %u is over %u bytes", g->ent, k, OOD_MAX_BLOCK); goto out; }
+                if (!os) { os = malloc(OOD_MAX_BLOCK); od = malloc(OOD_MAX_BLOCK); }
+                if (!os || !od) { seterr(err, errlen, "pak: out of memory"); goto out; }
+                char why[256];
+                if (rd(c, b->at, os, (size_t)b->n) != VG_OK) { seterr(err, errlen, "pak: an Oodle block does not read"); goto out; }
+                if (ood_decode(os, (size_t)b->n, od, (size_t)b->exp, why, sizeof why) != 0) { damaged = 1; break; }
+                unsigned char *fr = NULL;
+                size_t frn = 0;
+                if (ood_form(os, (size_t)b->n, od, (size_t)b->exp, &fr, &frn) != 0) {
+                    seterr(err, errlen, "uepak: entry %u's Oodle block %u (byte %llu, %llu bytes for %llu) is a Kraken LZ or entropy chunk: no encoder here makes Oodle's compression again exactly, and UEPAK 7 keeps no parse",
+                           g->ent, k, (unsigned long long)b->at, (unsigned long long)b->n, (unsigned long long)b->exp);
+                    goto out;
+                }
+                free(fr);
+                continue;
+            }
+            unsigned char h2[2];
+            uint64_t used = 0, made = 0;
+            uint32_t ad = 0;
+            int ok = rd(c, b->at, h2, 2) == VG_OK && (h2[0] & 0x0F) == 8 && (h2[0] >> 4) <= 7 && !(h2[1] & 0x20) &&
+                     ((unsigned)h2[0] << 8 | h2[1]) % 31 == 0 && zpre(c, b->at + 2, b->n - 2, b->exp, &used, &made, &ad, ib, ob, bufn);
+            /* and to exactly its size, followed by exactly its own Adler-32 (else it fails its own check) */
+            unsigned char tb[4];
+            ok = ok && made == b->exp && used == b->n - 6 && rd(c, b->at + 2 + used, tb, 4) == VG_OK &&
+                 ((uint32_t)tb[0] << 24 | (uint32_t)tb[1] << 16 | (uint32_t)tb[2] << 8 | tb[3]) == ad;
+            if (!ok) damaged = 1;
+        }
+        if (damaged) { make_opaque(a, i); changed = 1; }
+    }
+    if (changed) recontent(a);
+    rc = VG_OK;
+out:
+    free(ib); free(ob); free(os); free(od);
+    return rc;
+}
+
 typedef struct stats { uint64_t stored, zlib, opaque, zfam, ztok, raw, oodle; } stats;
 
 /* the record layouts a plugin version closes: 1 (every version), 2 (UEPAK 3: Oodle blocks as units, OOD/1 records),
  * 3 (UEPAK 4: the same, OOD/2 records: the parse by oodle.h's model) */
-static int layout_ok(int pv, uint32_t lay) { return lay == 1 || (lay == 2 && pv >= 3) || (lay == 3 && pv >= 4) || (lay == 4 && pv >= 5) || (lay == 5 && pv >= 6); }
+static int layout_ok(int pv, uint32_t lay) { return lay == 1 || (lay == 2 && pv >= 3) || (lay == 3 && pv >= 4) || (lay == 4 && pv >= 5) || (lay == 5 && pv >= 6) || (lay == 6 && pv >= 7); }
 
 static void put_index(vbuf *x, const pak *a)
 {
@@ -1524,6 +1665,7 @@ static int load_layout(int fmt, const vg_reader *record, uint64_t content_size, 
         seterr(err, errlen, "pak: the record is not a record of this plugin"); return VG_ERR;
     }
     if (rd32(t + 12) == 1 && pv >= 3) pv = 2;   /* UEPAK 3 and 4 close layout 1 (UEPAK 2's) as UEPAK 2 does */
+    else if (pv >= 7 && rd32(t + 12) < 6) pv = (int)rd32(t + 12) + 1;   /* UEPAK 7 closes layouts 2-5 as UEPAK 3-6 do */
     L->container_size = rd64(t + 16); L->content_size = rd64(t + 24); L->dir_at = rd64(t + 32); L->dir_zn = rd64(t + 40);
     uint64_t dir_n = rd64(t + 48);
     L->index_n = rd64(t + 56);
@@ -1565,12 +1707,15 @@ static int load_layout(int fmt, const vg_reader *record, uint64_t content_size, 
     if (parse(a, err, errlen) != VG_OK) { free(x); return VG_ERR; }
     if (a->ver != v[1] || a->variant != v[2]) { free(x); seterr(err, errlen, "pak: the record's directory is not of its stated version"); return VG_ERR; }
     uint64_t zh, nr, f = 0;
+    int reopaque = 0;
     bad = iv(x, n, &i, &zh) || zh > 0xFFFF || iv(x, n, &i, &nr) || nr != a->nr;
     a->zhdr = (uint32_t)zh;
     for (uint64_t k = 0; !bad && k < a->nr; ++k) {
         region *g = &a->r[k];
         if (iv(x, n, &i, &f) || f > F_ALL) { bad = 1; break; }
         g->flags = (uint32_t)f;
+        /* (layout 6: an entry damaged as shipped is opaque, its data in the content) */
+        if (a->pv >= 7 && g->kind == K_ZLIB && (f >> F_KIND_SHIFT) == K_OPAQUE) { make_opaque(a, k); reopaque = 1; }
         if (g->kind != K_ZLIB) continue;
         const pent *e = &a->e[g->ent];
         for (uint32_t j = 0; !bad && j < e->nb; ++j) {
@@ -1589,6 +1734,7 @@ static int load_layout(int fmt, const vg_reader *record, uint64_t content_size, 
     bad = bad || iv(x, n, &i, &f) || i != n;
     a->final_flags = (uint32_t)f;
     free(x);
+    if (reopaque) recontent(a);
     if (bad || a->content_size != content_size) { seterr(err, errlen, "pak: the record's index is not consistent"); return VG_ERR; }
     if (layout(a, &L->S, &L->bodies) != VG_OK || L->bodies != L->dir_at) { seterr(err, errlen, "pak: the record's index does not fit its directory"); return VG_ERR; }
     /* the segments tile the container, and every record or content byte they name is there */
@@ -1619,6 +1765,8 @@ static int decode_fmt(int fmt, const vg_reader *c, vg_writer *content_out, vg_wr
 {
     pak a;
     if (popen_c(fmt, c, &a, err, errlen) != VG_OK) return VG_ERR;
+    if (ue7_prepare(&a, c, err, errlen) != VG_OK) { pfree(&a); return VG_ERR; }
+    const int pv7 = a.fmt == FMT_UE && a.pv >= 7;
     counted cc = { content_out, 0 }, rc_ = { record_out, 0 };
     vg_writer content_w = { &cc, counted_write }, record_w = { &rc_, counted_write };
     vg_writer *content = &content_w, *record = &record_w;
@@ -1676,7 +1824,8 @@ static int decode_fmt(int fmt, const vg_reader *c, vg_writer *content_out, vg_wr
         }
         if (g->kind == K_OPAQUE) {
             st.opaque++;
-            if (copy_range(c, ds, e->n, record, buf, bufn) != VG_OK) { seterr(err, errlen, "pak: the record cannot be written"); goto done; }
+            /* (UEPAK 7: an entry damaged as shipped, its data in the content as it is) */
+            if (copy_range(c, ds, e->n, pv7 ? content : record, buf, bufn) != VG_OK) { seterr(err, errlen, "pak: the record or content cannot be written"); goto done; }
             continue;
         }
         st.zlib++;
@@ -1697,8 +1846,11 @@ static int decode_fmt(int fmt, const vg_reader *c, vg_writer *content_out, vg_wr
                     unsigned char *orec = NULL;
                     size_t orecn = 0;
                     char why[256];
-                    okb = rd(c, b->at, oz_s, (size_t)b->n) == VG_OK && ood_decode(oz_s, (size_t)b->n, oz_d, (size_t)b->exp, why, sizeof why) == 0 &&
-                          (PV_OF(fmt) >= 6 ? ood_record4 : PV_OF(fmt) >= 5 ? ood_record3 : PV_OF(fmt) >= 4 ? ood_record2 : ood_record)(oz_s, (size_t)b->n, oz_d, (size_t)b->exp, &orec, &orecn, NULL, why, sizeof why) == 0;
+                    okb = rd(c, b->at, oz_s, (size_t)b->n) == VG_OK && ood_decode(oz_s, (size_t)b->n, oz_d, (size_t)b->exp, why, sizeof why) == 0;
+                    /* UEPAK 7: an OOD/F record (a form the decoded bytes alone make; ue7_prepare refused any other) */
+                    if (okb && pv7) okb = ood_form(oz_s, (size_t)b->n, oz_d, (size_t)b->exp, &orec, &orecn) == 0;
+                    else if (okb)
+                        okb = (PV_OF(fmt) >= 6 ? ood_record4 : PV_OF(fmt) >= 5 ? ood_record3 : PV_OF(fmt) >= 4 ? ood_record2 : ood_record)(oz_s, (size_t)b->n, oz_d, (size_t)b->exp, &orec, &orecn, NULL, why, sizeof why) == 0;
                     if (okb) {
                         if (content->write(content->ctx, oz_d, (size_t)b->exp) != VG_OK || record->write(record->ctx, orec, orecn) != VG_OK) {
                             free(orec); seterr(err, errlen, "pak: the record or content cannot be written"); goto done;
@@ -1708,6 +1860,7 @@ static int decode_fmt(int fmt, const vg_reader *c, vg_writer *content_out, vg_wr
                     }
                     free(orec);
                 }
+                if (!okb && pv7) { seterr(err, errlen, "pak: internal error: the Oodle block at byte %llu changed between looks", (unsigned long long)b->at); goto done; }
                 if (!okb) {
                     b->flags |= B_RAW;
                     st.raw++;
@@ -1720,6 +1873,7 @@ static int decode_fmt(int fmt, const vg_reader *c, vg_writer *content_out, vg_wr
             uint32_t ad = 0;
             int ok = rd(c, b->at, h2, 2) == VG_OK && (h2[0] & 0x0F) == 8 && (h2[0] >> 4) <= 7 && !(h2[1] & 0x20) &&
                      ((unsigned)h2[0] << 8 | h2[1]) % 31 == 0 && zpre(c, b->at + 2, b->n - 2, b->exp, &used, &made, &ad, buf, ob, bufn);
+            if (!ok && pv7) { seterr(err, errlen, "pak: internal error: the zlib block at byte %llu changed between looks", (unsigned long long)b->at); goto done; }
             if (!ok) {
                 /* RAW: its bytes kept, zeros in the content */
                 b->flags |= B_RAW;
@@ -1739,6 +1893,10 @@ static int decode_fmt(int fmt, const vg_reader *c, vg_writer *content_out, vg_wr
             if (vgu_decode(&ua, &res, why, sizeof why) != VG_OK) { seterr(err, errlen, "pak: the block at byte %llu: %s", (unsigned long long)b->at, why); goto done; }
             if (res.used != used || res.produced != made || res.record_end != rc_.n) { seterr(err, errlen, "pak: the block at byte %llu does not read the same twice", (unsigned long long)b->at); goto done; }
             if (res.kind == VGU_FAMILY) st.zfam++; else st.ztok++;
+            if (pv7 && res.kind != VGU_FAMILY) {
+                seterr(err, errlen, "uepak: the zlib block at byte %llu (entry %u): no zlib setting here makes it again exactly, and UEPAK 7 keeps no tokens", (unsigned long long)b->at, g->ent);
+                goto done;
+            }
             b->unit_n = res.record_end - rec_at;
             b->tail_n = b->n - 2 - used;
             unsigned char tb[4];
@@ -1782,7 +1940,7 @@ static int decode_fmt(int fmt, const vg_reader *c, vg_writer *content_out, vg_wr
     uint64_t index_n = tail.n - zn;
     unsigned char t[TRAILER];
     memcpy(t, MAGIC, 8);
-    wr32(t + 8, (uint32_t)FMT_OF(fmt)); wr32(t + 12, PV_OF(fmt) >= 6 ? 5 : PV_OF(fmt) >= 5 ? 4 : PV_OF(fmt) >= 4 ? 3 : PV_OF(fmt) >= 3 ? 2 : 1);
+    wr32(t + 8, (uint32_t)FMT_OF(fmt)); wr32(t + 12, PV_OF(fmt) >= 7 ? 6 : PV_OF(fmt) >= 6 ? 5 : PV_OF(fmt) >= 5 ? 4 : PV_OF(fmt) >= 4 ? 3 : PV_OF(fmt) >= 3 ? 2 : 1);
     wr64(t + 16, a.size); wr64(t + 24, a.content_size); wr64(t + 32, dir_at); wr64(t + 40, zn); wr64(t + 48, a.dir_n); wr64(t + 56, index_n);
     vb_put(&tail, t, TRAILER);
     if (tail.oom) { seterr(err, errlen, "pak: out of memory"); goto done; }
@@ -1822,6 +1980,7 @@ static int ue3_decode(const vg_reader *c, vg_writer *w, vg_writer *r, char *e, s
 static int ue4_decode(const vg_reader *c, vg_writer *w, vg_writer *r, char *e, size_t n) { return decode_fmt(FMT_UE4, c, w, r, e, n); }
 static int ue5_decode(const vg_reader *c, vg_writer *w, vg_writer *r, char *e, size_t n) { return decode_fmt(FMT_UE5, c, w, r, e, n); }
 static int ue6_decode(const vg_reader *c, vg_writer *w, vg_writer *r, char *e, size_t n) { return decode_fmt(FMT_UE6, c, w, r, e, n); }
+static int ue7_decode(const vg_reader *c, vg_writer *w, vg_writer *r, char *e, size_t n) { return decode_fmt(FMT_UE7, c, w, r, e, n); }
 static int id_decode(const vg_reader *c, vg_writer *w, vg_writer *r, char *e, size_t n) { return decode_fmt(FMT_ID, c, w, r, e, n); }
 static int tt_decode(const vg_reader *c, vg_writer *w, vg_writer *r, char *e, size_t n) { return decode_fmt(FMT_TT, c, w, r, e, n); }
 static int cr_decode(const vg_reader *c, vg_writer *w, vg_writer *r, char *e, size_t n) { return decode_fmt(FMT_CR, c, w, r, e, n); }
@@ -1844,6 +2003,7 @@ static uint64_t ue3_encoded_size(const vg_reader *c, const vg_reader *r, char *e
 static uint64_t ue4_encoded_size(const vg_reader *c, const vg_reader *r, char *e, size_t n) { return encoded_size_fmt(FMT_UE4, c, r, e, n); }
 static uint64_t ue5_encoded_size(const vg_reader *c, const vg_reader *r, char *e, size_t n) { return encoded_size_fmt(FMT_UE5, c, r, e, n); }
 static uint64_t ue6_encoded_size(const vg_reader *c, const vg_reader *r, char *e, size_t n) { return encoded_size_fmt(FMT_UE6, c, r, e, n); }
+static uint64_t ue7_encoded_size(const vg_reader *c, const vg_reader *r, char *e, size_t n) { return encoded_size_fmt(FMT_UE7, c, r, e, n); }
 static uint64_t id_encoded_size(const vg_reader *c, const vg_reader *r, char *e, size_t n) { return encoded_size_fmt(FMT_ID, c, r, e, n); }
 static uint64_t tt_encoded_size(const vg_reader *c, const vg_reader *r, char *e, size_t n) { return encoded_size_fmt(FMT_TT, c, r, e, n); }
 static uint64_t cr_encoded_size(const vg_reader *c, const vg_reader *r, char *e, size_t n) { return encoded_size_fmt(FMT_CR, c, r, e, n); }
@@ -1869,6 +2029,8 @@ static void pak_encoder_close(void *h)
     free(e);
 }
 
+static uint64_t lay_kept(const lay *L, const vg_reader *record);
+
 static void *encoder_open_fmt(int fmt, const vg_reader *content, const vg_reader *record, char *err, size_t errlen)
 {
     penc *e = calloc(1, sizeof *e);
@@ -1877,6 +2039,16 @@ static void *encoder_open_fmt(int fmt, const vg_reader *content, const vg_reader
     e->record = record;
     e->cur_blk = e->ad_blk = e->ood_blk = UINT64_MAX;
     if (load_layout(fmt, record, content->size, &e->L, err, errlen) != VG_OK) { pak_encoder_close(e); return NULL; }
+    if (PV_OF(fmt) >= 7) {
+        /* UEPAK 7 closes every earlier layout, but only a record of layout and parameters: never a fallback */
+        uint64_t kept = lay_kept(&e->L, record);
+        if (kept) {
+            if (kept == UINT64_MAX) seterr(err, errlen, "pak: the record's Oodle forms do not read");
+            else seterr(err, errlen, "pak: the record keeps %llu bytes (a fallback), and UEPAK 7 closes no fallback", (unsigned long long)kept);
+            pak_encoder_close(e);
+            return NULL;
+        }
+    }
     e->cur = vgu_cursor_new();
     if (!e->cur) { pak_encoder_close(e); seterr(err, errlen, "pak: out of memory"); return NULL; }
     /* every unit's checks now (a family unit's zlib among them): a record this build cannot make is refused here */
@@ -1885,10 +2057,10 @@ static void *encoder_open_fmt(int fmt, const vg_reader *content, const vg_reader
         if (g->kind == S_OOD) {
             /* an Oodle unit states its sizes: they must be the block's */
             const pblk *b = &e->L.a.b[g->x];
-            unsigned char h[40];
+            unsigned char h[512];   /* (an OOD/F record of a 16 MiB block: 64 forms, about 210 bytes) */
             size_t hn = b->unit_n < sizeof h ? (size_t)b->unit_n : sizeof h;
             uint64_t on, odn;
-            if (rd(record, g->src, h, hn) != VG_OK || ood_record_sizes(h, hn, &on, &odn) != 0 || on != b->n || odn != b->exp) {
+            if (rd(record, g->src, h, hn) != VG_OK || (e->L.a.pv >= 7 ? ood_form_sizes(h, hn, &on, &odn) : ood_record_sizes(h, hn, &on, &odn)) != 0 || on != b->n || odn != b->exp) {
                 seterr(err, errlen, "pak: the Oodle block at byte %llu: its record is not one for it", (unsigned long long)b->at);
                 pak_encoder_close(e);
                 return NULL;
@@ -1913,6 +2085,7 @@ static void *ue3_encoder_open(const vg_reader *c, const vg_reader *r, char *e, s
 static void *ue4_encoder_open(const vg_reader *c, const vg_reader *r, char *e, size_t n) { return encoder_open_fmt(FMT_UE4, c, r, e, n); }
 static void *ue5_encoder_open(const vg_reader *c, const vg_reader *r, char *e, size_t n) { return encoder_open_fmt(FMT_UE5, c, r, e, n); }
 static void *ue6_encoder_open(const vg_reader *c, const vg_reader *r, char *e, size_t n) { return encoder_open_fmt(FMT_UE6, c, r, e, n); }
+static void *ue7_encoder_open(const vg_reader *c, const vg_reader *r, char *e, size_t n) { return encoder_open_fmt(FMT_UE7, c, r, e, n); }
 static void *id_encoder_open(const vg_reader *c, const vg_reader *r, char *e, size_t n) { return encoder_open_fmt(FMT_ID, c, r, e, n); }
 static void *tt_encoder_open(const vg_reader *c, const vg_reader *r, char *e, size_t n) { return encoder_open_fmt(FMT_TT, c, r, e, n); }
 static void *cr_encoder_open(const vg_reader *c, const vg_reader *r, char *e, size_t n) { return encoder_open_fmt(FMT_CR, c, r, e, n); }
@@ -1961,7 +2134,7 @@ static int seg_read(penc *e, const seg *g, uint64_t off, unsigned char *o, size_
             if (!e->ood || !e->ood_rec || !e->ood_dec) { seterr(err, errlen, "pak: out of memory"); return VG_ERR; }
             if (b->unit_n > OOD_MAX_BLOCK + 64 || rd(e->record, g->src, e->ood_rec, (size_t)b->unit_n) != VG_OK ||
                 rd(e->content, b->content_at, e->ood_dec, (size_t)b->exp) != VG_OK) { seterr(err, errlen, "pak: an Oodle block's record or content does not read"); return VG_ERR; }
-            if (ood_build(e->ood_rec, (size_t)b->unit_n, e->ood_dec, (size_t)b->exp, e->ood, (size_t)b->n, err, errlen) != 0) return VG_ERR;
+            if ((a->pv >= 7 ? ood_form_build : ood_build)(e->ood_rec, (size_t)b->unit_n, e->ood_dec, (size_t)b->exp, e->ood, (size_t)b->n, err, errlen) != 0) return VG_ERR;
             e->ood_blk = g->x;
         }
         memcpy(o, e->ood + off, k);
@@ -2023,6 +2196,7 @@ static uint64_t ue3_record_kept(const vg_reader *record);
 static uint64_t ue4_record_kept(const vg_reader *record);
 static uint64_t ue5_record_kept(const vg_reader *record);
 static uint64_t ue6_record_kept(const vg_reader *record);
+static uint64_t ue7_record_kept(const vg_reader *record);
 static uint64_t id_record_kept(const vg_reader *record);
 static uint64_t cr_record_kept(const vg_reader *record);
 static uint64_t tt_record_kept(const vg_reader *record);
@@ -2078,6 +2252,16 @@ const vg_plugin vg_plugin_uepak6 = {
     .record_kept = ue6_record_kept
 };
 
+/* arc-oodle-e */
+const vg_plugin vg_plugin_uepak7 = {
+    VG_PLUGIN_ABI, "UEPAK", 7,
+    "Unreal Engine 4 and 5 pak, versions 1-12, exact or refused (as UEPAK 6 with no fallback: stored entries, zlib blocks the "
+    "zlib family makes, Oodle blocks in a form their bytes make; an entry damaged as shipped listed as <path>.<method>, its data as it is)",
+    ue7_recognise, ue7_list, ue7_decode, ue7_encoded_size, ue7_encoder_open, pak_encode, pak_encoder_close,
+    0, NULL, NULL, NULL, NULL,
+    .record_kept = ue7_record_kept
+};
+
 const vg_plugin vg_plugin_idpak = {
     VG_PLUGIN_ABI, "IDPAK", 1,
     "id Software PACK (Quake, Quake II, Half-Life): stored files",
@@ -2106,6 +2290,37 @@ const vg_plugin vg_plugin_tentonspak = {
  * block's OOD record (its parse, or the model's corrections to it), a RAW block's bytes, an opaque entry's data
  * (encrypted, another method: kept as it is). Layout: the directory, the index, kept gaps, headers, zlib headers and the
  * bytes after a stream. ---- */
+/* the kept bytes of a loaded record (see above; layout 6: an Oodle unit is an OOD/F record, parameters only, and an
+ * opaque entry's data is in the content), or UINT64_MAX */
+static uint64_t lay_kept(const lay *L, const vg_reader *record)
+{
+    const int pv7 = L->a.fmt == FMT_UE && L->a.pv >= 7;
+    uint64_t kept = 0;
+    for (size_t k = 0; k < L->S.n && kept != UINT64_MAX; ++k) {
+        const seg *g = &L->S.s[k];
+        uint64_t u = 0;
+        if (g->kind == S_UNIT) u = vgu_record_kept(record, g->src, L->a.b[g->x].unit_n);
+        else if (g->kind == S_OOD && !pv7) u = L->a.b[g->x].unit_n;
+        else if (g->kind == S_OOD) {
+            const pblk *b = &L->a.b[g->x];
+            unsigned char h[512];
+            uint64_t on, odn;
+            u = b->unit_n <= sizeof h && rd(record, g->src, h, (size_t)b->unit_n) == VG_OK && ood_form_sizes(h, (size_t)b->unit_n, &on, &odn) == 0 &&
+                on == b->n && odn == b->exp ? 0 : UINT64_MAX;
+        }
+        kept = u == UINT64_MAX ? UINT64_MAX : kept + u;
+    }
+    for (uint64_t i = 0; i < L->a.nr && kept != UINT64_MAX; ++i) {
+        const region *g = &L->a.r[i];
+        if (g->kind == K_DIR) continue;
+        const pent *e = &L->a.e[g->ent];
+        if (g->kind == K_OPAQUE && !pv7) kept += e->n;
+        else if (g->kind == K_ZLIB)
+            for (uint32_t b = 0; b < e->nb; ++b) if (L->a.b[e->blk + b].flags & B_RAW) kept += L->a.b[e->blk + b].n;
+    }
+    return kept;
+}
+
 static uint64_t pak_record_kept_fmt(int fmt, const vg_reader *record)
 {
     char err[160];
@@ -2113,22 +2328,7 @@ static uint64_t pak_record_kept_fmt(int fmt, const vg_reader *record)
     lay L;
     if (record->size < TRAILER || rd(record, record->size - TRAILER, t, TRAILER) != VG_OK) return UINT64_MAX;
     if (load_layout(fmt, record, rd64(t + 24), &L, err, sizeof err) != VG_OK) { free_lay(&L); return UINT64_MAX; }
-    uint64_t kept = 0;
-    for (size_t k = 0; k < L.S.n && kept != UINT64_MAX; ++k) {
-        const seg *g = &L.S.s[k];
-        uint64_t u = 0;
-        if (g->kind == S_UNIT) u = vgu_record_kept(record, g->src, L.a.b[g->x].unit_n);
-        else if (g->kind == S_OOD) u = L.a.b[g->x].unit_n;
-        kept = u == UINT64_MAX ? UINT64_MAX : kept + u;
-    }
-    for (uint64_t i = 0; i < L.a.nr && kept != UINT64_MAX; ++i) {
-        const region *g = &L.a.r[i];
-        if (g->kind == K_DIR) continue;
-        const pent *e = &L.a.e[g->ent];
-        if (g->kind == K_OPAQUE) kept += e->n;
-        else if (g->kind == K_ZLIB)
-            for (uint32_t b = 0; b < e->nb; ++b) if (L.a.b[e->blk + b].flags & B_RAW) kept += L.a.b[e->blk + b].n;
-    }
+    uint64_t kept = lay_kept(&L, record);
     free_lay(&L);
     return kept;
 }
@@ -2138,6 +2338,7 @@ static uint64_t ue3_record_kept(const vg_reader *r) { return pak_record_kept_fmt
 static uint64_t ue4_record_kept(const vg_reader *r) { return pak_record_kept_fmt(FMT_UE4, r); }
 static uint64_t ue5_record_kept(const vg_reader *r) { return pak_record_kept_fmt(FMT_UE5, r); }
 static uint64_t ue6_record_kept(const vg_reader *r) { return pak_record_kept_fmt(FMT_UE6, r); }
+static uint64_t ue7_record_kept(const vg_reader *r) { return pak_record_kept_fmt(FMT_UE7, r); }
 static uint64_t id_record_kept(const vg_reader *r) { return pak_record_kept_fmt(FMT_ID, r); }
 static uint64_t tt_record_kept(const vg_reader *r) { return pak_record_kept_fmt(FMT_TT, r); }
 static uint64_t cr_record_kept(const vg_reader *r) { return pak_record_kept_fmt(FMT_CR, r); }
