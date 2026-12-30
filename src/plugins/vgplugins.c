@@ -701,6 +701,9 @@ extern const vg_plugin vg_plugin_cab13;
 extern const vg_plugin vg_plugin_gaf;
 extern const vg_plugin vg_plugin_rnc4;
 /* (end arc-misc5) */
+/* arc-quantum */
+extern const vg_plugin vg_plugin_cab14;
+/* (end arc-quantum) */
 /* (end archives-1221) */
 const vg_plugin *const vg_plugins[] = {
     &vg_plugin_acbao,
@@ -767,6 +770,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_cab11,
     &vg_plugin_cab12,
     &vg_plugin_cab13,   /* arc-misc5 */
+    &vg_plugin_cab14,   /* arc-quantum */
     &vg_plugin_casc,
     &vg_plugin_casc2,
     &vg_plugin_ccd,
