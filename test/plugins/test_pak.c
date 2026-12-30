@@ -19,6 +19,7 @@
  * Run it under ASan (VGFS_SANITIZE=ON) for the fuzz loops to mean something.
  */
 #define _GNU_SOURCE   /* (memmem) */
+#include "krakenlz.h"
 #include "ptest.h"
 
 #include <zlib.h>
@@ -230,7 +231,7 @@ static void b8(buf *b, unsigned v) { unsigned char c = (unsigned char)v; bput(b,
 static void b32(buf *b, uint32_t v) { unsigned char t[4]; for (int i = 0; i < 4; ++i) t[i] = (unsigned char)(v >> (8 * i)); bput(b, t, 4); }
 static void b64(buf *b, uint64_t v) { b32(b, (uint32_t)v); b32(b, (uint32_t)(v >> 32)); }
 
-enum { UM_NONE = 0, UM_ZLIB = 1, UM_OODLE = 2, UM_KRAKEN = 3 };   /* (UM_OODLE: random bytes; UM_KRAKEN: Oodle Kraken) */
+enum { UM_NONE = 0, UM_ZLIB = 1, UM_OODLE = 2, UM_KRAKEN = 3, UM_KRAKENLZ = 4 };   /* (UM_OODLE: random bytes; UM_KRAKEN: Oodle Kraken in forms; UM_KRAKENLZ: krakenlz.h's LZ stream, data LZ_TEXT) */
 typedef struct uefile {
     const char *name;          /* ASCII (or, with utf16, ASCII stored as UTF-16) */
     const unsigned char *data;
@@ -550,7 +551,7 @@ static void build_ue10(const ue10opt *o, const ue10file *f, size_t nf, uebuilt *
         uint64_t off = A->n;
         unsigned char hash[20];
         for (int k = 0; k < 20; ++k) hash[k] = (unsigned char)rnd();
-        uint32_t meth = F->method == UM_ZLIB ? 1 : F->method == UM_OODLE || F->method == UM_KRAKEN ? 2 : 0;
+        uint32_t meth = F->method == UM_ZLIB ? 1 : F->method == UM_OODLE || F->method == UM_KRAKEN || F->method == UM_KRAKENLZ ? 2 : 0;
         uint32_t nb = 0, bs = F->bsize;
         uint64_t (*blk)[2] = NULL;
         uint32_t *bsz = NULL;
@@ -563,6 +564,7 @@ static void build_ue10(const ue10opt *o, const ue10file *f, size_t nf, uebuilt *
                 uLongf zn = compressBound((uLong)sn);
                 unsigned char *z = malloc(zn);
                 if (F->method == UM_KRAKEN) zn = kraken_block(F->data + s0, sn, k, z);
+                else if (F->method == UM_KRAKENLZ) { memcpy(z, LZ_BLOCK, sizeof LZ_BLOCK); zn = sizeof LZ_BLOCK; }
                 else if (meth == 2) { zn = sn / 2 + 3; for (size_t q = 0; q < zn; ++q) z[q] = (unsigned char)rnd(); }
                 else compress2(z, &zn, F->data + s0, (uLong)sn, 6);
                 blk[k][0] = data.n; bput(&data, z, zn); blk[k][1] = data.n; bsz[k] = (uint32_t)zn;
@@ -735,6 +737,196 @@ static void case_ue3(int pv)
         fprintf(stderr, "  %s: %zu bytes, %zu members, record %zu\n", label, U.a.n, nfiles(&l), record.n);
         free_listing(&l);
         free(content.p); free(record.p); free(c2.p); free(r2.p); free(U.a.p);
+    }
+    free(zeros);
+}
+
+
+/* ---- UEPAK 7 (arc-oodle-e): exact or refused ------------------------------------------------------------------ */
+
+static uint64_t kept_of(const vg_plugin *Q, const ptest_buf *rec)
+{
+    ptest_mem m;
+    vg_reader r = ptest_reader(&m, rec->p, rec->n);
+    return Q->record_kept(&r);
+}
+
+/* Q's encoder over (content, record): opens, and makes a[0, n) again */
+static int closes(const vg_plugin *Q, const ptest_buf *c, const ptest_buf *r, const unsigned char *a, size_t n, char *err)
+{
+    ptest_mem cm, rm;
+    vg_reader cr = ptest_reader(&cm, c->p, c->n), rr = ptest_reader(&rm, r->p, r->n);
+    void *e = Q->encoder_open(&cr, &rr, err, 256);
+    if (!e) return 0;
+    unsigned char *out = malloc(n ? n : 1);
+    int ok = Q->encode(e, 0, out, n, err, 256) == VG_OK && memcmp(out, a, n) == 0;
+    free(out);
+    Q->encoder_close(e);
+    return ok;
+}
+
+static void case_ue7(void)
+{
+    const vg_plugin *P2 = vg_plugin_find("UEPAK", 2), *P6 = vg_plugin_find("UEPAK", 6), *P7 = vg_plugin_find("UEPAK", 7);
+    CHECK(P7 != NULL && P7->record_kept != NULL && P7->decode && P7->encoder_open);
+    if (!P7) return;
+    unsigned char *zeros = calloc(70000, 1);
+    char err[256] = "";
+    /* 1. exact: stored, Kraken blocks in forms (stored quanta and blocks, fills), zlib blocks the family makes; an entry
+     *    whose Oodle "block" is not a stream is damaged as shipped: "<path>.oodle", its stored bytes in the content */
+    for (int damaged = 0; damaged <= 1; ++damaged) {
+        ue10file F[] = {
+            { "/", "Atlas.uproject", TEXT, 3000, 0, 0, 0, 0, 0, 0, 0 },
+            { "Atlas/Content/", "Text.uexp", TEXT + 5, 200000, UM_KRAKEN, 65536, 0, 0, 0, 0, 0 },
+            { "Atlas/Content/", "Zero.ubulk", zeros, 70000, UM_KRAKEN, 65536, 0, 0, 0, 0, 0 },
+            { "Atlas/Content/", "Z.uasset", MIXED + 3, 90000, UM_ZLIB, 65536, 0, 0, 0, 0, 0 },
+            { "Engine/", "Noise.bin", RAND, 20000, UM_OODLE, 65536, 0, 0, 0, 0, 0 },
+        };
+        size_t nf = damaged ? 5 : 4;
+        ue10opt o = { 12, 0, 0, 0, 0 };
+        uebuilt U;
+        build_ue10(&o, F, nf, &U);
+        ptest_mem m;
+        vg_reader r = ptest_reader(&m, U.a.p, U.a.n);
+        CHECK(P7->recognise(&r) == 1);
+        P = P7;
+        ptest_buf content, record;
+        int ok = round_trip(damaged ? "UEPAK 7 damaged" : "UEPAK 7", U.a.p, U.a.n, &content, &record, 300);
+        listing l;
+        CHECK(do_list(U.a.p, U.a.n, &l, err) == VG_OK);
+        CHECK(l.order_ok && l.parents_ok);
+        CHECK(nfiles(&l) == nf);
+        if (ok) {
+            for (size_t i = 0; i < 4; ++i) {
+                char path[256];
+                snprintf(path, sizeof path, "%s%s", strcmp(F[i].dir, "/") ? F[i].dir : "", F[i].name);
+                CHECK(member_is(&l, &content, path, F[i].data, F[i].n));
+            }
+            CHECK(kept_of(P7, &record) == 0);
+            CHECK(record.n < 3000);   /* forms, family units, the directory: no block's bytes */
+            CHECK(memmem(record.p, record.n, "VGOODF1", 7) != NULL && memmem(record.p, record.n, "VGOOD4", 6) == NULL);
+            CHECK(record.n >= 64 && rd64t(record.p + record.n - 64 + 8) >> 32 == 6);   /* the trailer's layout word */
+            if (damaged) {
+                CHECK(find_member(&l, "Engine/Noise.bin") == NULL);
+                const lmember *nz = find_member(&l, "Engine/Noise.bin.oodle");
+                CHECK(nz != NULL && nz->size == 20000 / 2 + 3);
+                /* its bytes: the entry's data as it is in the archive */
+                if (nz && nz->at + nz->size <= content.n) {
+                    const unsigned char *hit = memmem(U.a.p, U.a.n, content.p + nz->at, (size_t)nz->size);
+                    CHECK(hit != NULL);
+                }
+            }
+            /* UEPAK 6 keeps the Oodle blocks' records (a fallback); UEPAK 7 refuses to close that record; UEPAK 6
+             * refuses UEPAK 7's layout */
+            P = P6;
+            ptest_buf c6, r6;
+            CHECK(do_decode(U.a.p, U.a.n, &c6, &r6, err) == VG_OK);
+            CHECK(kept_of(P6, &r6) > 0);
+            CHECK(!closes(P7, &c6, &r6, U.a.p, U.a.n, err) && strstr(err, "closes no fallback"));
+            CHECK(!closes(P6, &content, &record, U.a.p, U.a.n, err));
+            CHECK(kept_of(P6, &record) == UINT64_MAX);
+            free(c6.p); free(r6.p);
+        }
+        fprintf(stderr, "  UEPAK 7%s: %zu bytes, %zu members, record %zu\n", damaged ? " (damaged entry)" : "", U.a.n, nfiles(&l), record.n);
+        free_listing(&l);
+        free(content.p); free(record.p); free(U.a.p);
+    }
+    /* 2. refused: an encrypted entry, an Oodle Kraken LZ block (in list and decode alike) */
+    for (int k = 0; k < 2; ++k) {
+        ue10file F[] = {
+            { "/", "Atlas.uproject", TEXT, 3000, 0, 0, 0, 0, 0, 0, 0 },
+            { "Engine/", k ? "Lz.bin" : "Secret.bin", k ? (const unsigned char *)LZ_TEXT : TEXT, k ? LZ_TEXT_N : 20000, k ? UM_KRAKENLZ : UM_ZLIB, 65536, k ? 0 : 1, 0, 0, 0, 0 },
+        };
+        ue10opt o = { 12, 0, 0, 0, 0 };
+        uebuilt U;
+        build_ue10(&o, F, 2, &U);
+        P = P7;
+        listing l;
+        ptest_buf content, record;
+        const char *want = k ? "LZ or entropy chunk" : "encrypted";
+        CHECK(do_list(U.a.p, U.a.n, &l, err) == VG_ERR && strstr(err, want));
+        free_listing(&l);
+        CHECK(do_decode(U.a.p, U.a.n, &content, &record, err) == VG_ERR && strstr(err, want));
+        if (k) fprintf(stderr, "  refused: %s\n", err);
+        free(content.p); free(record.p);
+        /* UEPAK 6 takes it with a fallback; the LZ block decodes to its text */
+        P = P6;
+        CHECK(do_decode(U.a.p, U.a.n, &content, &record, err) == VG_OK && (!k || memmem(content.p, content.n, LZ_TEXT, LZ_TEXT_N) != NULL));
+        CHECK(kept_of(P6, &record) > 0);
+        free(content.p); free(record.p); free(U.a.p);
+    }
+    /* 3. versions up to 9: zlib blocks damaged as shipped (one that does not inflate, one with a wrong Adler-32) are
+     *    "<path>.zlib"; a block no zlib setting makes (level 0) and an entry of another method are refused */
+    {
+        ueopt o = { 8, 0, 0, 0, 0 };
+        uefile F[] = {
+            { "Stored.bin", MIXED, 3000, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 },
+            { "Good.bin", TEXT, 100000, UM_ZLIB, 6, 0, 0, 65536, 0, 0, 0, 0, 0 },
+            { "Raw.bin", TEXT + 99, 150000, UM_ZLIB, 6, 0, 0, 65536, 0, 0, 0, 1, 0 },
+            { "Adler.bin", MIXED + 3, 70000, UM_ZLIB, 6, 0, 0, 65536, 0, 0, 0, 0, 0, 1 },
+        };
+        uebuilt U;
+        build_ue(&o, F, 4, &U);
+        P = P7;
+        ptest_buf content, record;
+        int ok = round_trip("UEPAK 7 v8 damaged", U.a.p, U.a.n, &content, &record, 200);
+        listing l;
+        CHECK(do_list(U.a.p, U.a.n, &l, err) == VG_OK);
+        CHECK(nfiles(&l) == 4);
+        if (ok) {
+            CHECK(member_is(&l, &content, "Stored.bin", MIXED, 3000));
+            CHECK(member_is(&l, &content, "Good.bin", TEXT, 100000));
+            CHECK(find_member(&l, "Raw.bin") == NULL && find_member(&l, "Adler.bin") == NULL);
+            const lmember *a = find_member(&l, "Raw.bin.zlib"), *b = find_member(&l, "Adler.bin.zlib");
+            CHECK(a != NULL && b != NULL);
+            if (b && b->at + b->size <= content.n) CHECK(memmem(U.a.p, U.a.n, content.p + b->at, (size_t)b->size) != NULL);
+            CHECK(kept_of(P7, &record) == 0);
+        }
+        free_listing(&l);
+        free(content.p); free(record.p); free(U.a.p);
+        /* UEPAK 2's record of a pak it makes exactly (stored, family zlib): UEPAK 7 closes it */
+        uebuilt V;
+        build_ue(&o, F, 2, &V);
+        P = P2;
+        CHECK(do_decode(V.a.p, V.a.n, &content, &record, err) == VG_OK && kept_of(P2, &record) == 0);
+        CHECK(closes(P7, &content, &record, V.a.p, V.a.n, err));
+        free(content.p); free(record.p); free(V.a.p);
+    }
+    {
+        ueopt o = { 8, 0, 0, 0, 0 };
+        uefile F[] = { { "Tokens.bin", TEXT, 100000, UM_ZLIB, 0, 0, 0, 65536, 0, 0, 0, 0, 0 } };
+        uebuilt U;
+        build_ue(&o, F, 1, &U);
+        P = P7;
+        ptest_buf content, record;
+        CHECK(do_decode(U.a.p, U.a.n, &content, &record, err) == VG_ERR && strstr(err, "no zlib setting"));
+        free(content.p); free(record.p); free(U.a.p);
+        ueopt o7 = { 7, 0, 0, 0, 0 };   /* (version 7: the method field 4, not zlib's) */
+        uefile G[] = { { "Other.bin", RAND, 10000, UM_OODLE, 0, 0, 0, 65536, 0, 0, 0, 0, 0 } };
+        build_ue(&o7, G, 1, &U);
+        CHECK(do_decode(U.a.p, U.a.n, &content, &record, err) == VG_ERR && strstr(err, "method"));
+        free(content.p); free(record.p); free(U.a.p);
+    }
+    /* 4. cut short: an entry whose data runs past the archive's end */
+    {
+        ueopt o = { 8, 0, 0, 0, 0 };
+        uefile F[] = { { "A.bin", TEXT, 1000, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 }, { "B.bin", MIXED, 2000, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 } };
+        uebuilt U;
+        build_ue(&o, F, 2, &U);
+        unsigned char *nm = memmem(U.a.p + 3000, U.a.n - 3000, "B.bin", 6);
+        CHECK(nm != NULL);
+        if (nm) {
+            uint64_t off = U.a.n - 10;
+            for (int k = 0; k < 8; ++k) nm[6 + k] = (unsigned char)(off >> (8 * k));
+            P = P7;
+            listing l;
+            CHECK(do_list(U.a.p, U.a.n, &l, err) == VG_ERR && strncmp(err, "cut short: the format says ", 27) == 0);
+            char tail[64];
+            snprintf(tail, sizeof tail, " bytes, the file has %zu", U.a.n);
+            CHECK(strstr(err, tail) != NULL && strstr(err, tail)[strlen(tail)] == 0);
+            free_listing(&l);
+        }
+        free(U.a.p);
     }
     free(zeros);
 }
@@ -1310,6 +1502,8 @@ int main(int argc, char **argv)
         if (e4) { unsigned char *out = malloc(U.a.n); CHECK(Q4->encode(e4, 0, out, U.a.n, err, sizeof err) == VG_OK && memcmp(out, U.a.p, U.a.n) == 0); free(out); Q4->encoder_close(e4); }
         free(c3.p); free(r3.p); free(c4.p); free(r4.p); free(U.a.p);
     }
+    fprintf(stderr, "UEPAK 7: exact or refused\n");
+    case_ue7();
     fprintf(stderr, "UEPAK 2: versions 1 to 9 as UEPAK 1\n");
     case_ue2_same();
     fprintf(stderr, "IDPAK\n");

@@ -717,6 +717,22 @@ extern const vg_plugin vg_plugin_mk8ghost2;
 extern const vg_plugin vg_plugin_mk8ghost3;
 extern const vg_plugin vg_plugin_mw2pack4;
 /* (end arc-lzss3) */
+/* arc-iscab */
+extern const vg_plugin vg_plugin_iscab4;
+extern const vg_plugin vg_plugin_iscab5;
+/* (end arc-iscab) */
+/* arc-quantum */
+extern const vg_plugin vg_plugin_cab14;
+/* (end arc-quantum) */
+/* arc-oodle-e */
+extern const vg_plugin vg_plugin_uepak7;
+extern const vg_plugin vg_plugin_iostore3;
+/* (end arc-oodle-e) */
+/* arc-zipmakers2 */
+extern const vg_plugin vg_plugin_jj23;
+extern const vg_plugin vg_plugin_wise5;
+extern const vg_plugin vg_plugin_zip12;
+/* (end arc-zipmakers2) */
 /* (end archives-1221) */
 const vg_plugin *const vg_plugins[] = {
     &vg_plugin_acbao,
@@ -784,6 +800,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_cab11,
     &vg_plugin_cab12,
     &vg_plugin_cab13,
+    &vg_plugin_cab14,
     &vg_plugin_casc,
     &vg_plugin_casc2,
     &vg_plugin_ccd,
@@ -930,6 +947,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_innosetup2,
     &vg_plugin_iostore,
     &vg_plugin_iostore2,
+    &vg_plugin_iostore3,
     &vg_plugin_ipk,
     &vg_plugin_is3ex,
     &vg_plugin_is3ex2,
@@ -939,6 +957,8 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_iscab,
     &vg_plugin_iscab2,
     &vg_plugin_iscab3,
+    &vg_plugin_iscab4,
+    &vg_plugin_iscab5,
     &vg_plugin_isfile,
     &vg_plugin_isioux,
     &vg_plugin_iso9660,
@@ -959,6 +979,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_jimage,
     &vg_plugin_jj2,
     &vg_plugin_jj22,
+    &vg_plugin_jj23,
     &vg_plugin_jsrfmult,
     &vg_plugin_jz2pak,
     &vg_plugin_lgres,
@@ -1139,6 +1160,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_uepak4,
     &vg_plugin_uepak5,
     &vg_plugin_uepak6,
+    &vg_plugin_uepak7,
     &vg_plugin_uesound,
     &vg_plugin_ufospk,
     &vg_plugin_ufospk2,
@@ -1181,6 +1203,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_wise2,
     &vg_plugin_wise3,
     &vg_plugin_wise4,
+    &vg_plugin_wise5,
     &vg_plugin_wocmp,
     &vg_plugin_wogbin,
     &vg_plugin_wolfaud,
@@ -1227,6 +1250,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_zip9,
     &vg_plugin_zip10,
     &vg_plugin_zip11,
+    &vg_plugin_zip12,
     &vg_plugin_ziploc,
     &vg_plugin_ziploc2,
     &vg_plugin_zipseq,

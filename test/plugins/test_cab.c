@@ -27,6 +27,8 @@
 #include "dizip.h"
 #include "../../src/lzxmakecab.h"   /* (the test makes MAKECAB cabinets with it; not on the test target's include path) */
 #include "zfamily.h"
+#include "qtm.h"
+#include "qtmenc.h"
 
 #include <zlib.h>
 
@@ -190,7 +192,10 @@ static int lzx_hand(const uint8_t *d, uint32_t n, uint32_t wbits, const int *typ
 /* ---------------------------------------------------------------------------------------------------------------- */
 /* a small MSCF writer                                                                                                */
 
-enum { T_STORED, T_MSZIP, T_LZX, T_LZX_HAND, T_MSZIP_ZLIB, T_MSZIP_MS, T_MSZIP_MS_PAST };   /* (T_MSZIP_MS: Microsoft's compressor, dizip.h;
+enum { T_STORED, T_MSZIP, T_LZX, T_LZX_HAND, T_MSZIP_ZLIB, T_MSZIP_MS, T_MSZIP_MS_PAST, T_QTM, T_QTM_GREEDY };   /* (CAB 14: T_QTM
+                                                                                   qtmenc.h's frames, level in mszip_flags (bits 4-7: the level the
+                                                                                   folder header names, when not the encoder's); T_QTM_GREEDY: frames
+                                                                                   qtm_compress makes over a greedy parse, another encoder's) */   /* (T_MSZIP_MS: Microsoft's compressor, dizip.h;
                                                                                    T_MSZIP_MS_PAST: the same reading the byte wbits - 1 past a
                                                                                    block's end, warmed up from 4 blocks) */
 typedef struct tfolder {
@@ -293,6 +298,36 @@ static uint8_t *make_cab(const tfolder *fo, int nf, const tfile *fi, int nfi, co
                 H[f].pay[k] = realloc(H[f].pay[k], H[f].n[k] + 2);
                 H[f].pay[k][H[f].n[k]] = 0xA5; H[f].pay[k][H[f].n[k] + 1] = 0x5A; H[f].n[k] += 2;
             }
+        } else if (F->type == T_QTM || F->type == T_QTM_GREEDY) {
+            qtmenc *qe = F->type == T_QTM ? qtmenc_new(F->wbits, F->mszip_flags & 15) : NULL;
+            qtm *qg = F->type == T_QTM_GREEDY ? qtm_new(F->wbits) : NULL;
+            uint8_t *pb = malloc(QTMENC_CAP), *ops = malloc(32768 * 30 + 16);
+            for (uint32_t s = 0; s < F->n; s += 32768) {
+                uint32_t e = s + 32768 < F->n ? s + 32768 : F->n;
+                size_t pn = (size_t)-1;
+                if (qe) pn = qtmenc_frame(qe, F->data + s, e - s, pb, QTMENC_CAP);
+                else {
+                    /* a greedy parse over the 2 KiB before (whole frame, matches of 3 to 259): valid Quantum, not Microsoft's */
+                    size_t on = 0; uint32_t run = 0;
+                    for (uint32_t q = s; q < e;) {
+                        uint32_t best = 0, bd = 0;
+                        for (uint32_t d = 1; d <= 2048 && d <= q; d++) { uint32_t l = 0; while (q + l < e && l < 259 && F->data[q + l] == F->data[q + l - d]) l++; if (l > best) { best = l; bd = d; } }
+                        if (best == 3 && bd > 4096) best = 0;
+                        if (best >= 3) {
+                            for (uint64_t v = run;; v >>= 7) { ops[on++] = (uint8_t)(v >= 128 ? (v & 127) | 128 : v); if (v < 128) break; }
+                            for (uint64_t v = best;; v >>= 7) { ops[on++] = (uint8_t)(v >= 128 ? (v & 127) | 128 : v); if (v < 128) break; }
+                            for (uint64_t v = bd;; v >>= 7) { ops[on++] = (uint8_t)(v >= 128 ? (v & 127) | 128 : v); if (v < 128) break; }
+                            run = 0; q += best;
+                        } else { run++; q++; }
+                    }
+                    for (uint64_t v = run;; v >>= 7) { ops[on++] = (uint8_t)(v >= 128 ? (v & 127) | 128 : v); if (v < 128) break; }
+                    pn = qtm_compress(qg, F->data + s, e - s, ops, on, pb, QTMENC_CAP);
+                }
+                H[f].pay[H[f].count] = malloc(pn != (size_t)-1 && pn ? pn : 1);
+                if (pn != (size_t)-1) memcpy(H[f].pay[H[f].count], pb, pn);
+                H[f].n[H[f].count] = pn == (size_t)-1 ? 0 : (uint32_t)pn; H[f].un[H[f].count] = e - s; H[f].count++;
+            }
+            qtmenc_free(qe); qtm_free(qg); free(pb); free(ops);
         } else lzx_hand(F->data, F->n, F->wbits, F->htypes, F->hsizes, F->hn, &H[f]);
     }
     if (m && m != o->warm) LzxMakecabFree(m);
@@ -314,6 +349,10 @@ static uint8_t *make_cab(const tfolder *fo, int nf, const tfile *fi, int nfi, co
     for (int f = 0; f < nf; f++) {
         const tfolder *F = &fo[f];
         unsigned type = F->type == T_STORED ? 0 : F->type == T_MSZIP || F->type == T_MSZIP_ZLIB || F->type == T_MSZIP_MS || F->type == T_MSZIP_MS_PAST ? 1 : 3 | F->wbits << 8;
+        if (F->type == T_QTM || F->type == T_QTM_GREEDY) {
+            const unsigned lv = (F->mszip_flags >> 4) & 15 ? (unsigned)(F->mszip_flags >> 4) & 15 : (unsigned)F->mszip_flags & 15;
+            type = 2 | lv << 4 | F->wbits << 8;
+        }
         bu32(&h, (uint32_t)at); bu16(&h, (unsigned)H[f].count); bu16(&h, type);
         for (uint32_t i = 0; i < o->resF; i++) bu8(&h, 0x10 + (unsigned)f + i);
         for (int k = 0; k < H[f].count; k++) at += 8 + o->resD + H[f].n[k];
@@ -353,7 +392,7 @@ static int msz_blocks, msz_family;   /* the last record's MSZIP blocks, and thos
 static int rec_parts, rec_splits;    /* (version 8) a set's record: its folders' parts, and the frames split over two cabinets */
 static int rec_fresh_itss;           /* (version 8) folders made by a new compressor of the ITSS variant */
 static size_t msz_family_at;         /* (where the last family unit is, for the refusal test) */
-static void rec_methods(const uint8_t *r, size_t rn, int cnt[8])
+static void rec_methods(const uint8_t *r, size_t rn, int cnt[9])
 {
     explicit_csums = 0;
     msz_blocks = msz_family = 0;
@@ -400,7 +439,8 @@ static void rec_methods(const uint8_t *r, size_t rn, int cnt[8])
         if (m == 7) { if (i < n && p[i] == 1) rec_fresh_itss++; i++; }   /* (version 8: a compressor started anew, its variant) */
         if (m == 3) { i++; gv(p, n, &i); gv(p, n, &i); gv(p, n, &i); }
         if (m == 4 || m == 6) gv(p, n, &i);   /* (version 3: the payloads kept; version 6: a KEPT folder's) */
-        if (m >= 0 && m < 8) cnt[m]++;
+        if (m == 8) i += 2;                   /* (version 14: a Quantum folder made again, its window and level) */
+        if (m >= 0 && m < 9) cnt[m]++;
     }
 }
 
@@ -424,7 +464,7 @@ static const mem *lst_find(const lst *L, const char *p) { for (size_t i = 0; i <
 static char tmpdir[4096];
 static int have_cabextract;
 
-typedef struct rt { size_t record, content; int methods[8], explicit, mblocks, mfamily; int ok; lst L; ptest_buf c, r; } rt;
+typedef struct rt { size_t record, content; int methods[9], explicit, mblocks, mfamily; int ok; lst L; ptest_buf c, r; } rt;
 
 static int encode_all(const ptest_buf *c, const ptest_buf *r, const uint8_t *cab, size_t n, int backwards)
 {
@@ -1539,7 +1579,7 @@ static void test_cab12(void)
         free(noise);
         rng = rkeep;
         gen(mix2, M, 3);
-        int meth[8];
+        int meth[9];
         size_t n;
         uint8_t *cab;
         /* MAKECAB 1.00's LZX over three folders (windows 16, 16, 21) and a stored one */
@@ -1637,7 +1677,7 @@ static void test_cab13(void)
     uint8_t *ms = malloc(M), *mix = malloc(M);
     gen(mix, M, 3);
     topts o; memset(&o, 0, sizeof o);
-    int meth[8];
+    int meth[9];
     size_t n;
     uint8_t *cab;
     /* 1. the heap reading */
@@ -1789,6 +1829,188 @@ static void test_cab13(void)
         free(cab); free(code); free(text);
     }
     free(ms); free(mix);
+    P = keep;
+}
+
+
+/* CAB 14: Quantum folders made again by qtmenc.h (levels 1-3). The known answers are COMPRESS.EXE 2.50's (the Windows 98
+ * Resource Kit's, from Microsoft's public FTP; run under Wine as a black box): `COMPRESS -zqN qka.bin` over qgen's 100,000
+ * bytes (four frames, window 2^15) made these CFDATA payloads (their count, total size and FNV-1a 64 hash). */
+static void qgen(uint8_t *p, size_t n)
+{
+    static const char *w[] = { "Quantum ", "cabinet ", "frame ", "window ", "Stafford ", "the ", "of ", "model ", "\r\n", "0x1F, ", "level ", "coder " };
+    uint64_t s = 0x9E3779B97F4A7C15ull;
+    size_t i = 0;
+    while (i < n) {
+        s ^= s << 13; s ^= s >> 7; s ^= s << 17;
+        uint32_t r = (uint32_t)(s >> 32), kind = (uint32_t)(i / 9000) % 4;
+        if (kind == 0 || kind == 2) { const char *x = w[r % 12]; for (size_t k = 0; x[k] && i < n; k++) p[i++] = (uint8_t)x[k]; }
+        else if (kind == 1) p[i++] = (uint8_t)(r % 7 ? (r >> 8) % 24 : r >> 16);
+        else { if (i >= 600 && r % 5 == 0) { size_t l = 3 + (r >> 8) % 40, d = 1 + (r >> 16) % 500; for (size_t k = 0; k < l && i < n; k++, i++) p[i] = p[i - d]; } else p[i++] = (uint8_t)(r >> 24); }
+    }
+}
+
+static void test_cab14(void)
+{
+    const vg_plugin *keep = P, *C13 = vg_plugin_find("CAB", 13), *C14 = vg_plugin_find("CAB", 14);
+    CHECK(C13 && C14 && C14->version == 14 && C14->record_kept && C14->abi == VG_PLUGIN_ABI);
+    if (!C13 || !C14) return;
+    const uint32_t N = 100000;
+    uint8_t *d = malloc(N), *pb = malloc(QTMENC_CAP);
+    qgen(d, N);
+    /* 1. the known answers: COMPRESS.EXE's payloads, frame for frame */
+    static const struct { int level; uint32_t bytes; uint64_t fnv; } KA[3] = {
+        { 1, 35116, 0x9eda52549078b11full }, { 2, 33116, 0x4b13480ec8084515ull }, { 3, 32652, 0x160500e03623485bull } };
+    for (int t = 0; t < 3; t++) {
+        qtmenc *e = qtmenc_new(15, KA[t].level);
+        CHECK(e != NULL);
+        uint64_t h = 0xcbf29ce484222325ull, tot = 0;
+        int frames = 0;
+        for (uint32_t s = 0; e && s < N; s += 32768) {
+            uint32_t n = s + 32768 < N ? 32768 : N - s;
+            size_t pn = qtmenc_frame(e, d + s, n, pb, QTMENC_CAP);
+            CHECK(pn != (size_t)-1);
+            if (pn == (size_t)-1) break;
+            for (size_t k = 0; k < pn; k++) { h ^= pb[k]; h *= 0x100000001b3ull; }
+            tot += pn; frames++;
+        }
+        qtmenc_free(e);
+        CHECK(frames == 4 && tot == KA[t].bytes && h == KA[t].fnv);
+        fprintf(stderr, "  CAB 14: COMPRESS.EXE -zq%d's payloads made again: %llu bytes, fnv %016llx (%s)\n", KA[t].level, (unsigned long long)tot, (unsigned long long)h, tot == KA[t].bytes && h == KA[t].fnv ? "the same" : "DIFFERENT");
+    }
+    CHECK(!qtmenc_level_known(0) && !qtmenc_level_known(4) && !qtmenc_level_known(7) && qtmenc_new(15, 7) == NULL && qtmenc_new(9, 1) == NULL && qtmenc_new(22, 1) == NULL);
+    /* 2. cabinets of Quantum folders: each level, the windows the real ones use, a folder past its window (the frame
+     * starts' hashes read the window a window back), beside a stored folder */
+    {
+        const uint32_t M = 3 * 32768 + 777;
+        uint8_t *code = malloc(M), *text = malloc(M);
+        gen(code, M, 1); gen(text, M, 0);
+        tfolder fo[5] = { { T_QTM, 15, d, N, 1, 0, 0, 0 }, { T_STORED, 0, text, 5000, 0, 0, 0, 0 }, { T_QTM, 21, code, M, 2, 0, 0, 0 },
+                          { T_QTM, 18, text, M, 3, 0, 0, 0 }, { T_QTM, 12, code, M, 1, 0, 0, 0 } };
+        tfile fi[5] = { { "qka.bin", 0, 0, N, 0x20 }, { "readme.txt", 1, 0, 5000, 0x20 }, { "code.dll", 2, 0, M, 0x20 },
+                        { "text.txt", 3, 0, M, 0x20 }, { "small.win", 4, 0, M, 0x20 } };
+        topts o; memset(&o, 0, sizeof o);
+        size_t n;
+        uint8_t *cab = make_cab(fo, 5, fi, 5, &o, &n);
+        rt R; memset(&R, 0, sizeof R);
+        P = C14;
+        int made = roundtrip(cab, n, "CAB 14: Quantum folders, levels 1-3, windows 12 to 21", 1, 32, &R);
+        CHECK(made);
+        if (made) {
+            CHECK(R.methods[8] == 4 && R.methods[0] == 1);
+            CHECK(member_is(&R, "qka.bin", d, N) && member_is(&R, "code.dll", code, M) && member_is(&R, "text.txt", text, M) && member_is(&R, "small.win", code, M));
+            ptest_mem km; vg_reader kr = ptest_reader(&km, R.r.p, R.r.n);
+            CHECK(C14->record_kept(&kr) == 0);
+            CHECK(R.r.n < 400);
+            CHECK(R.r.n >= 32 && memcmp(R.r.p + R.r.n - 8, "VGCABIX4", 8) == 0);
+            fprintf(stderr, "  CAB 14 (Quantum folders): %zu bytes, record %zu\n", n, R.r.n);
+            /* the level the record names: another known one does not make the folder; one no compressor knows does not open */
+            for (size_t i = 0; i + 2 < R.r.n; i++)
+                if (R.r.p[i] == 21 && R.r.p[i + 1] == 2) {
+                    ptest_buf bad = { 0 }; ptest_buf_write(&bad, R.r.p, R.r.n);
+                    char err[512] = "";
+                    ptest_mem cm, rm;
+                    vg_reader cr = ptest_reader(&cm, R.c.p, R.c.n);
+                    for (int lv = 1; lv <= 7; lv += 6) {
+                        bad.p[i + 1] = (uint8_t)lv;
+                        vg_reader rr = ptest_reader(&rm, bad.p, bad.n);
+                        void *en = C14->encoder_open(&cr, &rr, err, sizeof err);
+                        int same = 0;
+                        if (en) { uint8_t *o2 = malloc(n); same = C14->encode(en, 0, o2, n, err, sizeof err) == VG_OK && memcmp(o2, cab, n) == 0; free(o2); C14->encoder_close(en); }
+                        CHECK(!same);
+                        if (lv == 7) CHECK(en == NULL);
+                    }
+                    free(bad.p);
+                    break;
+                }
+            /* a version 13 build cannot open a CAB/14 record */
+            ptest_mem cm2, rm2;
+            vg_reader cr2 = ptest_reader(&cm2, R.c.p, R.c.n), rr2 = ptest_reader(&rm2, R.r.p, R.r.n);
+            char err2[512] = "";
+            void *e13 = C13->encoder_open(&cr2, &rr2, err2, sizeof err2);
+            CHECK(e13 == NULL);
+            if (e13) C13->encoder_close(e13);
+        }
+        rt_free(&R);
+        P = C13; CHECK(decode_refused(cab, n, "Quantum"));
+        P = C14; CHECK(decode_refused(cab, n - 50, "cut short"));
+        free(cab);
+        /* 3. refused: another encoder's Quantum folder, a level no compressor here knows, a header naming another level */
+        tfolder fg[1] = { { T_QTM_GREEDY, 16, text, M, 1, 0, 0, 0 } };
+        tfile ig[1] = { { "greedy.bin", 0, 0, M, 0x20 } };
+        cab = make_cab(fg, 1, ig, 1, &o, &n);
+        P = C14; CHECK(decode_refused(cab, n, "does not make it again"));
+        free(cab);
+        tfolder f7[1] = { { T_QTM, 21, text, M, 1 | 7 << 4, 0, 0, 0 } };
+        cab = make_cab(f7, 1, ig, 1, &o, &n);
+        P = C14; CHECK(decode_refused(cab, n, "level 7"));
+        free(cab);
+        tfolder f2[1] = { { T_QTM, 21, text, M, 1 | 2 << 4, 0, 0, 0 } };   /* (level 1's frames under a header naming level 2) */
+        cab = make_cab(f2, 1, ig, 1, &o, &n);
+        P = C14; CHECK(decode_refused(cab, n, "does not make it again"));
+        free(cab);
+        free(code); free(text);
+    }
+    /* 4. version 13's exact paths, every kind, give version 13's record byte for byte under version 14 */
+    {
+        const uint32_t M = 6 * 32768 + 5000;
+        uint8_t *ms = malloc(M), *mix = malloc(M);
+        gen(mix, M, 3); gen(ms, M, 0);
+        int meth[9];
+        size_t n;
+        topts o; memset(&o, 0, sizeof o);
+        put_heap_traps(ms, M);
+        tfolder fo[2] = { { T_MSZIP_MS_PAST, DIZIP_PAST_HEAP, ms, M, 0, 0, 0, 0 }, { T_MSZIP_ZLIB, 6, mix, M, 1, 0, 0, 0 } };
+        tfile fi[2] = { { "dx/dinput.dll", 0, 0, M, 0x20 }, { "dx/dinput.inf", 1, 0, M, 0x20 } };
+        uint8_t *cab = make_cab(fo, 2, fi, 2, &o, &n);
+        CHECK(same_in_both(cab, n, "CAB 14 = 13: DirectX 8.1's MSZIP and the zlib family", C13, C14, meth) && meth[1] == 2);
+        free(cab);
+        gen(ms, M, 0);
+        put_traps(ms, M, 0x03);
+        tfolder fp[2] = { { T_MSZIP_MS_PAST, 0x03 + 1, ms, M, 0, 0, 0, 0 }, { T_STORED, 0, mix, 40000, 0, 0, 0, 0 } };
+        tfile ip[2] = { { "a.dll", 0, 0, M, 0 }, { "b.cat", 1, 0, 40000, 0 } };
+        cab = make_cab(fp, 2, ip, 2, &o, &n);
+        CHECK(same_in_both(cab, n, "CAB 14 = 13: Microsoft's MSZIP, 0x03 past the ends", C13, C14, meth) && meth[1] == 1 && meth[0] == 1);
+        free(cab);
+        CHECK(same_in_both(WS2022_CTR16, sizeof WS2022_CTR16, "CAB 14 = 13: cabinet.dll's sorted text (LZX, ITSS)", C13, C14, meth) && meth[5] == 1);
+        const uint32_t N2 = 150000;
+        uint8_t *code = malloc(N2), *text = malloc(N2);
+        gen(code, N2, 1); gen(text, N2, 0);
+        tfolder fl[3] = { { T_LZX, 16, code, N2, 0, 0, 0, 0 }, { T_LZX, 21, text, N2, 0, 0, 0, 0 }, { T_STORED, 0, mix, 1000, 0, 0, 0, 0 } };
+        tfile il[3] = { { "code.exe", 0, 0, N2, 0 }, { "text.txt", 1, 0, N2, 0 }, { "n", 2, 0, 1000, 0 } };
+        topts lo; memset(&lo, 0, sizeof lo);
+        cab = make_cab(fl, 3, il, 3, &lo, &n);
+        CHECK(same_in_both(cab, n, "CAB 14 = 13: MAKECAB's LZX", C13, C14, meth) && meth[2] == 2);
+        free(cab);
+        lo.itss_from = 1;
+        cab = make_cab(fl, 2, il, 2, &lo, &n);
+        CHECK(same_in_both(cab, n, "CAB 14 = 13: an LZX compressor started anew", C13, C14, meth) && meth[7] >= 1);
+        free(cab);
+        free(code); free(text); free(ms); free(mix);
+    }
+    /* 5. real Quantum cabinets of levels 1-3 when named (VGFS_QTM_CABS, files split by ':'): each made again whole. Only
+     * they reach the frame edges a window of more than 2^15 has (the frame starts primed from the folder's first bytes,
+     * the zeros past a frame's end): COMPRESS.EXE's window is one frame. */
+    {
+        const char *list = getenv("VGFS_QTM_CABS");
+        char *ls = list && *list ? strdup(list) : NULL, *save = NULL;
+        for (char *f = ls ? strtok_r(ls, ":", &save) : NULL; f; f = strtok_r(NULL, ":", &save)) {
+            size_t n;
+            unsigned char *cab = ptest_slurp(f, &n);
+            CHECK(cab != NULL);
+            if (!cab) continue;
+            rt R; memset(&R, 0, sizeof R);
+            P = C14;
+            int made = roundtrip(cab, n, f, 0, 8, &R);
+            CHECK(made && R.methods[8] >= 1);
+            if (made) { ptest_mem km; vg_reader kr = ptest_reader(&km, R.r.p, R.r.n); CHECK(C14->record_kept(&kr) == 0); }
+            fprintf(stderr, "  CAB 14 real: %s: %zu bytes, record %zu, %s\n", f, n, R.r.n, made ? "made again" : "NOT made again");
+            rt_free(&R);
+            free(cab);
+        }
+        free(ls);
+    }
+    free(d); free(pb);
     P = keep;
 }
 
@@ -2169,6 +2391,7 @@ int main(void)
     test_cab11_warm();
     test_cab12();
     test_cab13();
+    test_cab14();
     {
         uint8_t *t = malloc(4000); gen(t, 4000, 0);
         test_lead(t, 4000);

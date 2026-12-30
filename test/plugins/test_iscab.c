@@ -17,6 +17,16 @@
  * with a header that does not flag the file; a flagged file that inflates neither way refused; a set without such files
  * gives version 1's record; a self-headed volume of old compression decoded with its own header as side input.
  *
+ * Versions 4 and 5 (exact_versions): zlib 0.93's deflate (z093.h) against known answers of zlib 0.93 itself (built
+ * from zlib.net's fossils and run: sizes and CRC-32s of its streams over this file's sources at eight settings); version
+ * 4 decodes the synthetic and split sets whose chunks zlib makes (records VGISCAB4, record_kept 0, no unit but family
+ * units) and refuses the synthetic set with the chunks zlib does not make (version 3 takes it); version 5 decodes a
+ * self-headed volume whose old-compression files are zlib 0.93 streams (levels 6 and 9, obfuscated, a 3 MB one read
+ * backwards through its copies of the state) beside a stored and a 2-byte-chunk file, its record a few hundred bytes;
+ * version 2's volume (old chunks zlib makes one by one) through the inherited family path; an old chunk that is a stored
+ * block of text refused by version 5 (version 2 takes it); version 4 with the volume's own header as side input;
+ * record_kept on other versions' records and damaged ones; a fuzz loop.
+ *
  * Real sets as arguments (`--version N` before them picks the plugin version, 1 by default): `--real HDR VOLUME [VOLUME...]` (the volumes are joined in that order) and, after one,
  * `--unshield DIR` (unshield's `x` output for that set: every member is compared with its file there). Each is decoded,
  * encoded back whole and compared, its record size reported. ISCAB_FUZZ_ROUNDS sets the fuzz loop's rounds.
@@ -24,6 +34,7 @@
 #define _GNU_SOURCE
 #include "ptest.h"
 #include "deflate.h"
+#include "z093.h"
 
 #include <zlib.h>
 
@@ -32,6 +43,7 @@
 #include <stdarg.h>
 #include <stdint.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 
 static const vg_plugin *P;
@@ -58,7 +70,8 @@ static unsigned char obf(unsigned char p, uint64_t seed)
     return (unsigned char)(x ^ 0xD5);
 }
 
-enum { K_ZLIB = 0, K_STORED_BLOCKS = 1, K_FIXED_STORED = 2 };
+enum { K_ZLIB = 0, K_STORED_BLOCKS = 1, K_FIXED_STORED = 2, K_Z093C = 3 };   /* K_Z093C: (versions 4, 5) zlib 0.93's finished
+                                                                               chunks, one state per file reset between them */
 
 typedef struct sfile {
     const char *dir;              /* a directory of the header (its index is found or added) */
@@ -102,10 +115,15 @@ static ptest_buf stored_bytes(const sfile *f)
         bw(&b, f->data, f->n);
     } else {
         unsigned char *z = malloc(2 * f->chunk + 1024);
+        z093 *z93 = f->kind == K_Z093C ? z093_new(f->level, 15, 8, 0) : NULL;
         for (size_t at = 0; at < f->n;) {
             size_t k = f->n - at < f->chunk ? f->n - at : f->chunk;
             size_t zn = 0;
-            if (f->kind == K_ZLIB) {
+            if (f->kind == K_Z093C) {
+                long r = z093_put(z93, f->data + at, k, Z093_FINISH, z, 2 * f->chunk + 1024);
+                CHECK(r > 0 && z093_reset(z93) == 0);
+                zn = r > 0 ? (size_t)r : 0;
+            } else if (f->kind == K_ZLIB) {
                 z_stream s;
                 memset(&s, 0, sizeof s);
                 deflateInit2(&s, f->level, Z_DEFLATED, -15, 8, Z_DEFAULT_STRATEGY);
@@ -149,6 +167,7 @@ static ptest_buf stored_bytes(const sfile *f)
         }
         for (size_t t = 0; t < f->data_tail; ++t) w8(&b, 0x5A);
         free(z);
+        z093_free(z93);
     }
     if (f->obf == 1)
         for (size_t i = 0; i < b.n; ++i) b.p[i] = obf(b.p[i], i);
@@ -331,7 +350,7 @@ static int do_decode(const ptest_buf *c, const ptest_buf *h, ptest_buf *content,
 }
 
 /* What a record says about its units, read here only to report: the kinds of its units. */
-typedef struct rstat { uint64_t chunks, family, tokens, model, z7, index_n, first_family, plain; } rstat;
+typedef struct rstat { uint64_t chunks, family, tokens, model, z7, index_n, first_family, plain, z93, z93c; } rstat;
 static int gv(const unsigned char *p, size_t n, size_t *i, uint64_t *v)
 {
     *v = 0;
@@ -359,6 +378,13 @@ static rstat record_stats(const vg_reader *rec)
         uint64_t nc, base, tail;
         gv(b, n, &i, &nc); gv(b, n, &i, &base); gv(b, n, &i, &tail);
         if (t[7] == '2' || t[7] == '3') { gv(b, n, &i, &v); if (v & 2) s.plain++; }   /* (versions 2 and 3) its old | plain varint */
+        if (t[7] == '4') {   /* (versions 4 and 5) old | plain << 1 | z93 << 2, then a zlib 0.93 stream's setting */
+            gv(b, n, &i, &v);
+            if (v & 2) s.plain++;
+            if (v & 4) s.z93++;
+            if (v & 8) s.z93c++;
+            if (v & 12) { i += 5; uint64_t ev; gv(b, n, &i, &ev); }
+        }
         for (uint64_t q = 0; q < nc; ++q) {
             uint64_t L, ct, pc, rn, ncp;
             gv(b, n, &i, &L); gv(b, n, &i, &ct); gv(b, n, &i, &pc); gv(b, n, &i, &rn); gv(b, n, &i, &ncp);
@@ -463,6 +489,12 @@ static rstat run_set(const char *label, const sset *S, int joined_from, int join
         vg_reader rr = ptest_reader(&rm, record.p, record.n);
         st = record_stats(&rr);
         TOT.family += st.family; TOT.tokens += st.tokens; TOT.model += st.model;
+        if (P->version >= 4) {
+            /* (versions 4, 5) exact only: family units, record_kept 0 */
+            CHECK(record.n >= 40 && memcmp(record.p + record.n - 40, "VGISCAB4", 8) == 0);
+            CHECK(st.tokens == 0 && st.model == 0 && st.z7 == 0 && st.family == st.chunks);
+            CHECK(P->record_kept && P->record_kept(&rr) == 0);
+        }
         fprintf(stderr, "  %s: container %zu, content %zu, record %zu (index %llu), %llu chunks: %llu family, %llu model, %llu tokens; %zu members\n",
                 label, c.n, content.n, record.n, (unsigned long long)st.index_n, (unsigned long long)st.chunks, (unsigned long long)st.family,
                 (unsigned long long)st.model, (unsigned long long)st.tokens, l.n);
@@ -476,6 +508,7 @@ static rstat run_set(const char *label, const sset *S, int joined_from, int join
     return st;
 }
 
+static int exact_run;   /* (versions 4, 5) basic_sets with the chunks zlib does not make made by zlib */
 static void basic_sets(void)
 {
     for (int pass = 0; pass < 3; ++pass) {
@@ -502,6 +535,7 @@ static void basic_sets(void)
             { "Data", "linked.bin", NULL, 0, 1, 0, K_ZLIB, 32768, 6, 0, 0, 1, 0, 0, 0, 2, 0 },
         };
         int nf = (int)(sizeof F / sizeof F[0]);
+        if (exact_run) F[7].kind = F[8].kind = K_ZLIB;
         /* names as the header holds them: Windows-1252 below 17 ("caf\xE9"), UTF-8 written as UTF-16 from 17 */
         if (pass < 2) F[15].name = "caf\xe9 [1]\x81.txt";
         F[13].data = F[1].data; F[13].n = F[1].n;
@@ -514,8 +548,10 @@ static void basic_sets(void)
         char label[64];
         snprintf(label, sizeof label, "synthetic %s", vn);
         rstat st = run_set(label, &S, 1, 1, &l, &content);
-        CHECK(st.family >= 20);
-        CHECK(st.model + st.z7 >= 4);   /* stored-blocks.bin (3 chunks) and fixed.bin (3 chunks): not zlib's; the model's, or
+        /* (versions 4, 5: today's zlib's chunks of these sources are zlib 0.93's too, so whole files are taken as its
+         * finished chunks; tails.bin's chunks, with bytes after their streams, stay family units) */
+        CHECK(P->version >= 4 ? st.z93c >= 5 && st.family >= 2 : st.family >= 20);
+        CHECK(exact_run || st.model + st.z7 >= 4);   /* stored-blocks.bin (3 chunks) and fixed.bin (3 chunks): not zlib's; the model's, or
                                          * 7-Zip's emulation's (d7z.h) where it makes them for less */
         if (content.p) {
             check_member(label, &l, &content, "readme.txt", text_src, 5000);
@@ -1002,12 +1038,51 @@ static void real_set(const char *hdrpath, char **vols, int nvol, const char *udi
 
 /* ---- version 2: a volume carrying its own header, InstallShield 5's old compression ------------------------------- */
 
-typedef struct ofile { const char *name; const unsigned char *data; size_t n; int mode, obf; } ofile;   /* mode 0 stored, 1 old, 2 2-byte chunks */
+typedef struct ofile { const char *name; const unsigned char *data; size_t n; int mode, obf; } ofile;   /* mode 0 stored, 1 old, 2 2-byte chunks;
+    (versions 4, 5) 3 and 4: one zlib 0.93 stream at level 6, memLevel 8 and at level 9, memLevel 9 (InstallShield 5's);
+    5: old chunks that are a stored block of the piece and the flush (no encoder here makes them);
+    6: 2-byte-length chunks that are zlib 0.93's finished streams, the state reset between them (London 1969's) */
 
 /* old compression: 10240-byte chunks, each a fresh raw deflate ended by Z_SYNC_FLUSH, never finished */
 static ptest_buf old_bytes(const ofile *f)
 {
     ptest_buf b = { 0 };
+    if (f->mode == 3 || f->mode == 4) {
+        /* one zlib 0.93 stream: every 10240 bytes deflated with its full flush, never finished */
+        z093 *z = f->mode == 3 ? z093_new(6, 15, 8, 0) : z093_new(9, 15, 9, 0);
+        unsigned char *o = malloc(z093_bound(10240));
+        for (size_t at = 0; at < f->n; at += 10240) {
+            size_t k = f->n - at < 10240 ? f->n - at : 10240;
+            long r = z093_put(z, f->data + at, k, Z093_FULL, o, z093_bound(10240));
+            CHECK(r > 0);
+            if (r > 0) bw(&b, o, (size_t)r);
+        }
+        free(o);
+        z093_free(z);
+        return b;
+    }
+    if (f->mode == 6) {
+        z093 *z = z093_new(6, 15, 8, 0);
+        unsigned char *o = malloc(z093_bound(10240));
+        for (size_t at = 0; at < f->n; at += 10240) {
+            size_t k = f->n - at < 10240 ? f->n - at : 10240;
+            long r = z093_put(z, f->data + at, k, Z093_FINISH, o, z093_bound(10240));
+            CHECK(r > 0 && r <= 0xFFFF && z093_reset(z) == 0);
+            if (r > 0) { w16(&b, (unsigned)r); bw(&b, o, (size_t)r); }
+        }
+        free(o);
+        z093_free(z);
+        return b;
+    }
+    if (f->mode == 5) {
+        for (size_t at = 0; at < f->n; at += 10240) {
+            size_t k = f->n - at < 10240 ? f->n - at : 10240;
+            w8(&b, 0); w16(&b, (unsigned)k); w16(&b, (unsigned)~k & 0xFFFF);
+            bw(&b, f->data + at, k);
+            w8(&b, 0); w16(&b, 0); w16(&b, 0xFFFF);
+        }
+        return b;
+    }
     unsigned char *z = malloc(40000);
     for (size_t at = 0; at < f->n;) {
         size_t k = f->n - at < 10240 ? f->n - at : 10240;
@@ -1285,6 +1360,330 @@ static void plain_flagged(void)
     P = P1;
 }
 
+/* ---- versions 4 and 5: exact only --------------------------------------------------------------------------------- */
+
+/* zlib 0.93's own streams over this file's sources (zlib.net's zlib-0.93.tar.gz, built and run: every `every` bytes
+ * deflated with Z_FULL_FLUSH, never finished, raw): their sizes and CRC-32s */
+static void z093_known_answers(void)
+{
+    static const struct { int src; size_t n; int level, memlevel, strategy, wbits; size_t every, size; uint32_t crc; } K[] = {
+        { 0, 100000, 6, 8, 0, 15, 10240, 15096, 0x8775812Du }, { 1, 150000, 9, 9, 0, 15, 10240, 90620, 0x0D96B812u },
+        { 0, 100000, 1, 8, 0, 15, 10240, 20290, 0x06950BEEu }, { 1, 150000, 6, 8, 1, 15, 10240, 90950, 0xB38492F1u },
+        { 0, 100000, 6, 8, 2, 15, 10240, 52037, 0xB0522691u }, { 0, 100000, 6, 8, 0, 12, 10240, 15187, 0xF2B5C181u },
+        { 1, 150000, 4, 7, 0, 14, 32768, 90691, 0x8EB3328Cu }, { 0, 100000, 3, 5, 0, 10, 8192, 19162, 0xBA029FC7u },
+    };
+    for (size_t c = 0; c < sizeof K / sizeof K[0]; ++c) {
+        const unsigned char *src = K[c].src ? mix_src : text_src;
+        z093 *z = z093_new(K[c].level, K[c].wbits, K[c].memlevel, K[c].strategy);
+        CHECK(z != NULL);
+        if (!z) continue;
+        unsigned char *o = malloc(z093_bound(K[c].every));
+        uLong crc = crc32(0, NULL, 0);
+        size_t total = 0;
+        for (size_t at = 0; at < K[c].n; at += K[c].every) {
+            size_t k = K[c].n - at < K[c].every ? K[c].n - at : K[c].every;
+            if (at == 2 * K[c].every) { z093 *d = z093_dup(z); CHECK(d != NULL); if (d) { z093_free(z); z = d; } }   /* (a copy goes on as the original) */
+            long r = z093_put(z, src + at, k, Z093_FULL, o, z093_bound(K[c].every));
+            CHECK(r > 0);
+            if (r <= 0) break;
+            crc = crc32(crc, o, (uInt)r);
+            total += (size_t)r;
+        }
+        CHECK(total == K[c].size && crc == K[c].crc);
+        if (total != K[c].size || crc != K[c].crc)
+            fprintf(stderr, "  zlib 0.93 known answer %zu: %zu bytes, CRC %08lX (zlib 0.93 made %zu, %08X)\n", c, total, (unsigned long)crc, K[c].size, (unsigned)K[c].crc);
+        free(o);
+        z093_free(z);
+    }
+    /* parameters zlib 0.93 does not take */
+    CHECK(z093_new(0, 15, 8, 0) == NULL && z093_new(6, 16, 8, 0) == NULL && z093_new(6, 8, 8, 0) == NULL && z093_new(6, 15, 10, 0) == NULL && z093_new(6, 15, 8, 3) == NULL);
+}
+
+/* decode a self-headed volume with Q (no side input), encode it back whole, at random ranges and backwards; 1 when it all holds */
+static int self_round_trip(const vg_plugin *Q, const char *label, const ptest_buf *v, ptest_buf *content, ptest_buf *record, int nrandom)
+{
+    char err[512] = "";
+    memset(content, 0, sizeof *content);
+    memset(record, 0, sizeof *record);
+    int ok = self_decode(Q, v, content, record, err) == VG_OK;
+    CHECK(ok);
+    if (!ok) { fprintf(stderr, "  %s: decode: %s\n", label, err); return 0; }
+    ptest_mem cm, rm;
+    vg_reader cr = ptest_reader(&cm, content->p, content->n), rr = ptest_reader(&rm, record->p, record->n);
+    CHECK(Q->encoded_size(&cr, &rr, err, sizeof err) == v->n);
+    void *e = Q->encoder_open(&cr, &rr, err, sizeof err);
+    CHECK(e != NULL);
+    if (!e) { fprintf(stderr, "  %s: encoder_open: %s\n", label, err); return 0; }
+    unsigned char *out = malloc(v->n);
+    int good = Q->encode(e, 0, out, v->n, err, sizeof err) == VG_OK && memcmp(out, v->p, v->n) == 0;
+    CHECK(good);
+    if (!good) fprintf(stderr, "  %s: whole encode differs (%s)\n", label, err);
+    for (int k = 0; good && k < nrandom; ++k) {
+        uint64_t at = rnd() % v->n;
+        size_t n = (size_t)(rnd() % 30000) + 1;
+        if (n > v->n - at) n = (size_t)(v->n - at);
+        good = Q->encode(e, at, out, n, err, sizeof err) == VG_OK && memcmp(out, v->p + at, n) == 0;
+        if (!good) fprintf(stderr, "  %s: range %llu+%zu: %s\n", label, (unsigned long long)at, n, err);
+    }
+    /* backwards, a few KiB at a time from the end (every step a read before the last one) */
+    for (uint64_t end = v->n; good && end > 0;) {
+        size_t n = end < 7777 ? (size_t)end : 7777;
+        end -= n;
+        good = Q->encode(e, end, out, n, err, sizeof err) == VG_OK && memcmp(out, v->p + end, n) == 0;
+        if (!good) fprintf(stderr, "  %s: backwards at %llu: %s\n", label, (unsigned long long)end, err);
+    }
+    CHECK(good);
+    Q->encoder_close(e);
+    free(out);
+    return good;
+}
+
+static double now_s(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (double)t.tv_sec + (double)t.tv_nsec / 1e9; }
+
+static void exact_versions(void)
+{
+    const double t0 = now_s();
+    const vg_plugin *P4 = vg_plugin_find("ISCAB", 4), *P5 = vg_plugin_find("ISCAB", 5), *P2 = vg_plugin_find("ISCAB", 2), *P1 = P;
+    CHECK(P4 != NULL && P4->nsides == 1 && P4->decode_sides && P4->encoder_open_sides && P4->list_sides && P4->record_kept);
+    CHECK(P5 != NULL && P5->nsides == 0 && P5->decode && P5->encoder_open && P5->list && P5->record_kept);
+    if (!P4 || !P5 || !P2) return;
+    z093_known_answers();
+    char err[512] = "";
+
+    /* version 4: the sets whose chunks zlib makes (run_set checks VGISCAB4, family units only, record_kept 0) */
+    P = P4;
+    fprintf(stderr, "the sets with ISCAB 4 (their chunks all zlib's):\n");
+    exact_run = 1;
+    basic_sets();
+    exact_run = 0;
+    split_sets();
+    /* zlib 0.93's finished chunks in a set with data1.hdr (Rollercoaster Tycoon's: 32768 bytes a chunk, the last shorter),
+     * beside a chunk only today's zlib makes: its last 6 bytes match twice before, the later one followed by "Z", the
+     * earlier by zeros, and zlib 0.93's search past the input's end (zeros) takes the earlier, today's the later */
+    {
+        unsigned char ends[3539];
+        memcpy(ends, text_src, 1000); memcpy(ends + 1000, "QWERTY", 6); memset(ends + 1006, 0, 20);
+        memcpy(ends + 1026, text_src + 1000, 2000); memcpy(ends + 3026, "QWERTYZ", 7); memcpy(ends + 3033, text_src + 3000, 500);
+        memcpy(ends + 3533, "QWERTY", 6);
+        sfile F[] = {
+            { "D", "rct.dat", text_src, 51232, 1, 0, K_Z093C, 32768, 6, 0, 0, 1, 0, 0, 0, 0, 0 },
+            { "D", "obf.dat", mix_src, 70000, 1, 1, K_Z093C, 32768, 6, 0, 0, 1, 0, 0, 0, 0, 0 },
+            { "D", "z.dat", ends, sizeof ends, 1, 0, K_ZLIB, 32768, 6, 0, 0, 1, 0, 0, 0, 0, 0 },
+            { "D", "s.dat", rand_src, 3000, 0, 0, K_ZLIB, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0 },
+        };
+        sset S = { 0x01007000u, 1, F, 4 };   /* (Rollercoaster Tycoon's version word) */
+        P = P4;
+        listing l;
+        ptest_buf content;
+        rstat st = run_set("zlib 0.93 finished chunks, version 4", &S, 1, 1, &l, &content);
+        CHECK(st.z93c == 2 && st.chunks == 1 && st.family == 1);   /* (z.dat's one chunk: today's zlib's) */
+        if (st.z93c != 2 || st.chunks != 2) fprintf(stderr, "  zlib 0.93 chunks: %llu taken as zlib 0.93's, %llu chunks, %llu family\n", (unsigned long long)st.z93c, (unsigned long long)st.chunks, (unsigned long long)st.family);
+        if (content.p) {
+            check_member("zlib 0.93 chunks", &l, &content, "D/rct.dat", text_src, 51232);
+            check_member("zlib 0.93 chunks", &l, &content, "D/obf.dat", mix_src, 70000);
+            check_member("zlib 0.93 chunks", &l, &content, "D/z.dat", ends, sizeof ends);
+        }
+        free(content.p);
+        free_listing(&l);
+    }
+    /* version 3's own case: a file flagged obfuscated whose bytes are plain (Ted Nugent's), beside obfuscated and plain ones */
+    {
+        sfile F[] = {
+            { "W", "fake.bin", text_src, 60000, 1, 2, K_ZLIB, 10240, 6, 0, 0, 1, 0, 0, 0, 0, 0 },
+            { "W", "real.bin", mix_src, 50000, 1, 1, K_ZLIB, 10240, 6, 0, 0, 1, 0, 0, 0, 0, 0 },
+            { "W", "plain.bin", text_src + 5, 30000, 1, 0, K_ZLIB, 10240, 6, 0, 0, 1, 0, 0, 0, 0, 0 },
+            { "W", "obfstored.bin", rand_src, 9000, 0, 1, K_ZLIB, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0 },
+        };
+        sset S = { 0x01005201u, 1, F, 4 };
+        P = P4;
+        listing l;
+        ptest_buf content;
+        rstat st = run_set("plain-flagged, version 4", &S, 1, 1, &l, &content);
+        CHECK(st.plain == 1);
+        if (content.p) {
+            check_member("plain-flagged v4", &l, &content, "W/fake.bin", text_src, 60000);
+            check_member("plain-flagged v4", &l, &content, "W/real.bin", mix_src, 50000);
+        }
+        free(content.p);
+        free_listing(&l);
+    }
+    /* ... and refuses the synthetic set with the chunks zlib does not make, which version 3 takes */
+    {
+        sfile F[] = {
+            { "D", "a.bin", text_src, 50000, 1, 0, K_ZLIB, 32768, 6, 0, 0, 1, 0, 0, 0, 0, 0 },
+            { "D", "stored-blocks.bin", text_src, 40000, 1, 0, K_STORED_BLOCKS, 16384, 6, 0, 0, 1, 0, 0, 0, 0, 0 },
+        };
+        sset S = { 0x0100600Cu, 1, F, 2 };
+        ptest_buf hdr, vol[1], c = { 0 }, r = { 0 };
+        build(&S, &hdr, vol);
+        P = P4;
+        CHECK(do_decode(&vol[0], &hdr, &c, &r, err) == VG_ERR && strstr(err, "file 1") != NULL);
+        free(c.p); free(r.p);
+        P = vg_plugin_find("ISCAB", 3);
+        CHECK(do_decode(&vol[0], &hdr, &c, &r, err) == VG_OK);
+        /* record_kept: version 3's record is not a version 4 record */
+        ptest_mem rm;
+        vg_reader rr = ptest_reader(&rm, r.p, r.n);
+        CHECK(P4->record_kept(&rr) == UINT64_MAX && P5->record_kept(&rr) == UINT64_MAX);
+        free(c.p); free(r.p); free(hdr.p); free(vol[0].p);
+    }
+    P = P1;
+    fprintf(stderr, "  [%.1f s] version 4's sets\n", now_s() - t0);
+
+    /* version 5: zlib 0.93 streams in a self-headed volume */
+    const size_t BIG = 3u << 20;
+    unsigned char *big = malloc(BIG);
+    for (size_t i = 0; i < BIG; ++i) big[i] = (i / 65536) % 3 ? (unsigned char)rnd() : text_src[i % TEXT_N];
+    const ofile F[8] = { { "a.txt", text_src, 100000, 3, 0 }, { "b.bin", mix_src, 150000, 4, 0 }, { "obf.bin", text_src + 3, 45000, 3, 1 },
+                         { "stored.dat", rand_src, 5000, 0, 0 }, { "one.txt", text_src + 7, 3000, 3, 0 }, { "chunks.txt", text_src + 99, 30000, 2, 0 },
+                         { "big.bin", big, BIG, 3, 0 }, { "lond.txt", text_src + 11, 29278, 6, 0 } };
+    ptest_buf v, content, record;
+    self_volume(F, 8, 0, &v);
+    if (self_round_trip(P5, "version 5, zlib 0.93 streams", &v, &content, &record, 120)) {
+        ptest_mem rm;
+        vg_reader rr = ptest_reader(&rm, record.p, record.n);
+        rstat st = record_stats(&rr);
+        CHECK(record.n >= 40 && memcmp(record.p + record.n - 40, "VGISCAB4", 8) == 0);
+        CHECK(st.z93 == 5 && st.z93c == 1 && st.chunks == 3 && st.family == 3);   /* (chunks.txt's three 2-byte-length chunks: zlib's) */
+        CHECK(P5->record_kept(&rr) == 0 && P4->record_kept(&rr) == 0);
+        CHECK(record.n < 400);
+        fprintf(stderr, "  version 5, zlib 0.93 streams: volume %zu, content %zu, record %zu, %llu streams\n", v.n, content.n, record.n, (unsigned long long)st.z93);
+        listing l = { 0 };
+        l.order_ok = l.parents_ok = 1;
+        ptest_mem m;
+        vg_reader r = ptest_reader(&m, v.p, v.n);
+        CHECK(P5->list(&r, collect, &l, err, sizeof err) == VG_OK);
+        for (int i = 0; i < 8; ++i) check_member("version 5", &l, &content, F[i].name, F[i].data, F[i].n);
+        free_listing(&l);
+        /* a record with a changed setting: the encoder makes other bytes or refuses, never this volume */
+        ptest_buf r2 = { 0 };
+        bw(&r2, record.p, record.n);
+        unsigned char *hit = NULL;
+        for (size_t i = r2.n - 40; i-- > 0 && !hit;) if (r2.p[i] == 6 && r2.p[i + 1] == 15 && r2.p[i + 2] == 8 && r2.p[i + 3] == 0 && r2.p[i + 4] == 2) hit = r2.p + i;
+        CHECK(hit != NULL);
+        if (hit) {
+            hit[0] = 7;
+            ptest_mem cm, rm2;
+            vg_reader cr = ptest_reader(&cm, content.p, content.n), rr2 = ptest_reader(&rm2, r2.p, r2.n);
+            void *e = P5->encoder_open(&cr, &rr2, err, sizeof err);
+            if (e) {
+                unsigned char *out = malloc(v.n);
+                CHECK(P5->encode(e, 0, out, v.n, err, sizeof err) != VG_OK || memcmp(out, v.p, v.n) != 0);
+                free(out);
+                P5->encoder_close(e);
+            }
+            hit[0] = 0;   /* (no level 0) */
+            vg_reader rr3 = ptest_reader(&rm2, r2.p, r2.n);
+            e = P5->encoder_open(&cr, &rr3, err, sizeof err);
+            CHECK(e == NULL);
+            if (e) P5->encoder_close(e);
+            CHECK(P5->record_kept(&rr3) == UINT64_MAX);
+        }
+        free(r2.p);
+    }
+    free(content.p); free(record.p);
+    /* version 4 with the volume's own header as side input: the same record */
+    {
+        ptest_buf c4 = { 0 }, r4 = { 0 };
+        P = P4;
+        const ofile G[3] = { F[0], F[2], F[5] };
+        ptest_buf w;
+        self_volume(G, 3, 0, &w);
+        if (round_trip("version 4, zlib 0.93 streams, the volume's own header as side", &w, &w, &c4, &r4, 40)) {
+            ptest_mem rm;
+            vg_reader rr = ptest_reader(&rm, r4.p, r4.n);
+            rstat st = record_stats(&rr);
+            CHECK(st.z93 == 2 && P4->record_kept(&rr) == 0);
+            ptest_buf c5 = { 0 }, r5 = { 0 };
+            CHECK(self_decode(P5, &w, &c5, &r5, err) == VG_OK);
+            CHECK(r5.n == r4.n && memcmp(r5.p, r4.p, r4.n) == 0 && c5.n == c4.n && memcmp(c5.p, c4.p, c4.n) == 0);
+            free(c5.p); free(r5.p);
+            /* version 2 takes the same volume, its zlib 0.93 chunks as units of other kinds (no setting per file) */
+            ptest_buf c2 = { 0 }, rec2 = { 0 };
+            CHECK(self_decode(P2, &w, &c2, &rec2, err) == VG_OK && rec2.n > r4.n * 4);
+            free(c2.p); free(rec2.p);
+        }
+        P = P1;
+        free(w.p); free(c4.p); free(r4.p);
+    }
+    free(v.p);
+    fprintf(stderr, "  [%.1f s] zlib 0.93 volumes\n", now_s() - t0);
+    /* version 2's own volume (old chunks zlib makes one by one): version 5 decodes it by the inherited family path */
+    {
+        const ofile H[4] = { { "big.txt", text_src, 100000, 1, 0 }, { "obf.bin", mix_src, 45000, 1, 1 }, { "stored.dat", rand_src, 5000, 0, 0 },
+                             { "chunks.txt", text_src + 99, 30000, 2, 0 } };
+        ptest_buf w, c = { 0 }, r = { 0 };
+        self_volume(H, 4, 0, &w);
+        if (self_round_trip(P5, "version 5, version 2's volume", &w, &c, &r, 40)) {
+            ptest_mem rm;
+            vg_reader rr = ptest_reader(&rm, r.p, r.n);
+            rstat st = record_stats(&rr);
+            CHECK(st.z93 == 0 && st.family == st.chunks && st.chunks > 10 && st.tokens == 0 && st.model == 0 && st.z7 == 0);
+            CHECK(P5->record_kept(&rr) == 0);
+            fprintf(stderr, "  version 5, version 2's volume: %zu bytes, record %zu, %llu family units\n", w.n, r.n, (unsigned long long)st.family);
+            /* the same record with its first unit said to be tokens: record_kept counts that unit's bytes */
+            if (st.first_family < r.n) {
+                r.p[st.first_family] = VGU_TOKENS;
+                vg_reader rt = ptest_reader(&rm, r.p, r.n);
+                const uint64_t k = P5->record_kept(&rt);
+                CHECK(k > 0 && k != UINT64_MAX);
+            }
+        }
+        free(w.p); free(c.p); free(r.p);
+    }
+    /* an old chunk no encoder here makes (a stored block of text): version 5 refuses the volume, version 2 takes it */
+    {
+        const ofile H[2] = { { "a.txt", text_src, 30000, 3, 0 }, { "stored-block.txt", text_src + 5, 25000, 5, 0 } };
+        ptest_buf w, c = { 0 }, r = { 0 };
+        self_volume(H, 2, 0, &w);
+        CHECK(self_decode(P5, &w, &c, &r, err) == VG_ERR && strstr(err, "file 1") != NULL);
+        if (!strstr(err, "file 1")) fprintf(stderr, "  version 5's refusal: %s\n", err);
+        free(c.p); free(r.p);
+        c.p = r.p = NULL; c.n = r.n = c.cap = r.cap = 0;
+        CHECK(self_decode(P2, &w, &c, &r, err) == VG_OK);
+        ptest_mem rm;
+        vg_reader rr = ptest_reader(&rm, r.p, r.n);
+        CHECK(P5->record_kept(&rr) == UINT64_MAX);   /* (a version 2 record) */
+        free(w.p); free(c.p); free(r.p);
+    }
+    fprintf(stderr, "  [%.1f s] the inherited path and a refusal\n", now_s() - t0);
+    /* changed bytes of a zlib 0.93 volume: refused or decoded, never a crash, and what decodes encodes back */
+    {
+        const ofile H[3] = { { "a.txt", text_src, 40000, 3, 0 }, { "b.bin", mix_src, 30000, 4, 1 }, { "s.dat", rand_src, 2000, 0, 0 } };
+        ptest_buf w;
+        self_volume(H, 3, 0, &w);
+        for (int round = 0; round < 200; ++round) {
+            ptest_buf x = { 0 }, c = { 0 }, r = { 0 };
+            bw(&x, w.p, w.n);
+            int nch = 1 + (int)(rnd() % 3);
+            for (int k = 0; k < nch; ++k) x.p[rnd() % (round % 2 ? 0x400 : x.n)] ^= (unsigned char)(1 + rnd() % 255);
+            if (self_decode(P5, &x, &c, &r, err) == VG_OK) {
+                ptest_mem cm, rm;
+                vg_reader cr = ptest_reader(&cm, c.p, c.n), rr = ptest_reader(&rm, r.p, r.n);
+                CHECK(P5->record_kept(&rr) == 0);
+                void *e = P5->encoder_open(&cr, &rr, err, sizeof err);
+                CHECK(e != NULL);
+                if (e) { unsigned char *out = malloc(x.n); CHECK(P5->encode(e, 0, out, x.n, err, sizeof err) == VG_OK && memcmp(out, x.p, x.n) == 0); free(out); P5->encoder_close(e); }
+            }
+            free(x.p); free(c.p); free(r.p);
+        }
+        free(w.p);
+    }
+    fprintf(stderr, "  [%.1f s] changed bytes\n", now_s() - t0);
+    /* record_kept on bytes that are no record */
+    {
+        unsigned char junk[100];
+        for (int i = 0; i < 100; ++i) junk[i] = (unsigned char)rnd();
+        ptest_mem jm;
+        vg_reader jr = ptest_reader(&jm, junk, sizeof junk);
+        CHECK(P4->record_kept(&jr) == UINT64_MAX);
+        memcpy(junk + 60, "VGISCAB4", 8);
+        jr = ptest_reader(&jm, junk, sizeof junk);
+        CHECK(P4->record_kept(&jr) == UINT64_MAX);
+    }
+    free(big);
+}
+
 int main(int argc, char **argv)
 {
     const char *tmp = getenv("TMPDIR");
@@ -1298,6 +1697,7 @@ int main(int argc, char **argv)
     make_sources();
     int real_only = getenv("ISCAB_REAL_ONLY") != NULL;
     if (getenv("ISCAB_V3_ONLY") && !real_only) { plain_flagged(); real_only = 1; }   /* (version 3's own cases: for mutation runs) */
+    if (getenv("ISCAB_V45_ONLY") && !real_only) { exact_versions(); real_only = 1; }   /* (versions 4 and 5's own cases: for mutation runs) */
     if (!real_only) {
         basic_sets();
         split_sets();
@@ -1312,6 +1712,7 @@ int main(int argc, char **argv)
             P = P1;
         }
         CHECK(TOT.family > 0 && TOT.model > 0);
+        exact_versions();
         fuzz(getenv("ISCAB_FUZZ_ROUNDS") ? atoi(getenv("ISCAB_FUZZ_ROUNDS")) : 1500);
     }
     for (int i = 1; i < argc; ++i) {

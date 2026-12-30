@@ -302,6 +302,11 @@ typedef struct internal_state {
     /* VidyaGod: 1 never carries the strings left uninserted at the end of a deflate() call's input into the next call
      * (zlib 1.1 and earlier, before s->insert: deflate_fast and deflate_slow leave s->insert 0); set by zold.c */
 
+    int vg_trunc8k;
+    /* VidyaGod (arc-zipmakers2): 1 tries the block truncation every 8192 symbols instead of every 4096 (zlib 1.1.1 to
+     * 1.2.x built with TRUNCATE_BLOCK and the tally as a function, and the zlib ports that keep _tr_tally whole:
+     * JCraft's jzlib, ComponentAce's zlib.net, DotNetZip); set by zold.c */
+
 } FAR deflate_state;
 
 /* Output a byte on the stream.

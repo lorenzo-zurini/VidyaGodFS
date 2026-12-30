@@ -31,6 +31,13 @@
  * setting of the family's system-zlib engine) are carried: the same search, more engines. RECORD LAYOUT JJ2/2 =
  * vgseg.h's record with magic "VGJJ2V2\0", its zlib units the family's only (record_kept 0). Seeking: a stream decodes
  * from its start (the family's checkpoints inside a long one).
+ * VERSION 3 (arc-zipmakers2, 12-30; NO FALLBACK): version 2's exact paths (the family's search with its system-zlib,
+ * zlib 1.0 and zlib 1.1 engines, the same order) and zfamily.h's engine 5 after them: zlib 1.1's decisions with the block
+ * truncation tried every 8192 symbols (TRUNCATE_BLOCK with the tally as a function, as zlib's .NET and Java ports keep it).
+ * A community tileset (the GOG build's FreeDesertPlatformer.j2t) has an images stream in blocks of 8192 and 16383 symbols,
+ * no 16 KiB pieces: zlib 1.1.4 built so (an oracle) makes it at level 9, memLevel 8, and so does engine 5. RECORD LAYOUT
+ * JJ2/3 = vgseg.h's record with magic "VGJJ2V3\0", its zlib units the family's only (record_kept 0); only version 3
+ * closes it. Seeking as version 2.
  * Recognised: the magic at its place and the streams' stored lengths reaching exactly the file's end (TILE, LEVL,
  * MUSE), lying inside the file (ALIB), or a PLIB whose table inflates to its stated size.
  */
@@ -40,6 +47,7 @@
 
 static const char MAGIC[8] = { 'V', 'G', 'J', 'J', '2', 'V', '1', 0 };
 static const char MAGIC2[8] = { 'V', 'G', 'J', 'J', '2', 'V', '2', 0 };
+static const char MAGIC3[8] = { 'V', 'G', 'J', 'J', '2', 'V', '3', 0 };   /* (arc-zipmakers2) */
 #define WHO "jj2"
 #define JJ2_SETS_MAX 4096u
 #define JJ2_TABLE_MAX (52u * 65536u)
@@ -168,4 +176,27 @@ const vg_plugin vg_plugin_jj22 = {
     jj_recognise, jj_list, jj2v2_decode, jj2v2_encoded_size, jj2v2_encoder_open, vgs_encode, vgs_encoder_close,
     0, NULL, NULL, NULL, NULL   /* no side inputs */,
     .record_kept = jj2v2_record_kept
+};
+
+/* ---- version 3 (arc-zipmakers2): version 2's family search plus zlib 1.1's engine with the 8192-symbol truncation ---- */
+VGS_ENCODERS(jj2v3, MAGIC3, WHO)
+
+static int jj2v3_decode(const vg_reader *c, vg_writer *content, vg_writer *record, char *err, size_t errlen)
+{
+    vgs_parse P;
+    if (parse(c, &P, err, errlen) != VG_OK) return VG_ERR;
+    /* lzmodel 4: exact only; 16: the family's old engines (version 2's); 128: engine 5 too (vgseg's bit 7) */
+    int rc = vgs_decode_parsed_m(c, &P, MAGIC3, WHO, 4 | 16 | 128, content, record, NULL, err, errlen);
+    vgs_parse_free(&P);
+    return rc;
+}
+
+const vg_plugin vg_plugin_jj23 = {
+    VG_PLUGIN_ABI, "JJ2", 3,
+    "Jazz Jackrabbit 2 data (.j2t, .j2l, .j2a, .j2b, .j2d): the zlib streams after their headers, made again by the zlib "
+    "family (zlib 1.0's and 1.1's engines too, and zlib 1.1 with the block truncation every 8192 symbols); any other "
+    "stream refused",
+    jj_recognise, jj_list, jj2v3_decode, jj2v3_encoded_size, jj2v3_encoder_open, vgs_encode, vgs_encoder_close,
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = jj2v3_record_kept
 };

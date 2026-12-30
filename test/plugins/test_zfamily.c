@@ -145,9 +145,12 @@ static void known_answers(void)
             if (k[0] == k[1] || k[0] == k[2] || k[1] == k[2]) distinct = 0;
         }
     CHECK(distinct);
-    vgz_setting bad = { 6, 15, 8, 0, 0, 0, 0, 0, 5 };   /* (engines 0 to 4 exist: 3 Microsoft's, 4 zlib 1.1's; 5 is none) */
+    vgz_setting bad = { 6, 15, 8, 0, 0, 0, 0, 0, 6 };   /* (engines 0 to 5 exist: 3 Microsoft's, 4 zlib 1.1's, 5 (arc-zipmakers2) zlib 1.1's
+                                                         with the truncation every 8192 symbols; 6 is none) */
     uint32_t k;
     CHECK(vgz_kat(&bad, &k) == VG_ERR);
+    vgz_setting e5 = { 6, 15, 8, 0, 0, 0, 0, 0, 5 };
+    CHECK(vgz_kat(&e5, &k) == VG_OK);
 }
 
 /* every engine, many settings, the data in IS-like 32 KiB chunks and in longer and shorter streams */
@@ -274,9 +277,10 @@ static void refusals(void)
     vgu_unit x = { 0, u.r.n, 0, u.c.n, 0, sn, u.res.used, NULL, 0 };
     char err[512];
     unsigned char *o = malloc(sn);
-    /* (1) the flags' top bits set: the record does not read */
+    /* (1) the flags' top bits set: the record does not read (arc-zipmakers2: engine 1 | 0x40 is now engine 5, which exists;
+     * | 0x60 names engine 7, which does not) */
     vgu_cursor *c = vgu_cursor_new();
-    u.r.p[5] = (unsigned char)(u.r.p[5] | 0x40);
+    u.r.p[5] = (unsigned char)(u.r.p[5] | 0x60);
     CHECK(vgu_check(c, &rr, 0, u.r.n, err, sizeof err) == VG_ERR && strstr(err, "does not read"));
     /* (2) its known-answer check one bit off: refused, as zlib 1.0's decisions */
     memcpy(u.r.p, keep, u.r.n);

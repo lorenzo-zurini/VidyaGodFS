@@ -64,7 +64,8 @@ extern "C" {
 #define VGZ_SEG (256u << 10)          /* a family record keeps a CRC-32 of every this many bytes of the stream */
 
 enum { VGZ_FINISH = 0, VGZ_SYNC = 1, VGZ_FULL = 2 };
-enum { VGZ_ENGINE_ZLIB = 0, VGZ_ENGINE_ZLIB10 = 1, VGZ_ENGINE_ZLIB10_CAP = 2, VGZ_ENGINE_MSO = 3, VGZ_ENGINE_ZLIB11 = 4 };
+enum { VGZ_ENGINE_ZLIB = 0, VGZ_ENGINE_ZLIB10 = 1, VGZ_ENGINE_ZLIB10_CAP = 2, VGZ_ENGINE_MSO = 3, VGZ_ENGINE_ZLIB11 = 4,
+       VGZ_ENGINE_ZLIB11T = 5 };
 #define VGZ_OLD_ZLIB 1u                /* vgz_search_new_flags: also try engines 1 and 2, zlib 1.0's decisions */
 /* (arc-deflatezoo) ENGINE 3, MICROSOFT'S: zlib 1.4's deflate (zold.c, with the cap and without the truncation) where the
  * string at window index 0 can be matched, as Microsoft Office's deflate does. Excel's workbooks (.xlsx, Office Open XML
@@ -80,6 +81,12 @@ enum { VGZ_ENGINE_ZLIB = 0, VGZ_ENGINE_ZLIB10 = 1, VGZ_ENGINE_ZLIB10_CAP = 2, VG
  * try it only when made with VGZ_ZLIB11 (JJ2 2), after the others; its records say engine 4 (bits 4 to 6 of the flags
  * byte), which builds without it refuse (they require bit 6 to be zero). */
 #define VGZ_ZLIB11 8u
+/* (arc-zipmakers2) ENGINE 5, ZLIB 1.1 WITH TRUNCATE_BLOCK: engine 4 with the block truncation tried every 8192 symbols
+ * instead of every 4096 (zold.c's vg_trunc8k): zlib 1.1.1 to 1.2.x built with TRUNCATE_BLOCK and the tally as a function,
+ * and the ports of zlib that keep _tr_tally whole (jzlib, zlib.net, DotNetZip). A community Jazz Jackrabbit 2 tileset
+ * (FreeDesertPlatformer.j2t): level 9, memLevel 8, one call. Searches try it only when made with VGZ_ZLIB11T (JJ2 3),
+ * after the others; its records say engine 5 (bits 4 to 6 of the flags byte), which builds without it refuse. */
+#define VGZ_ZLIB11T 16u
 /* A flush at the content's END ONLY (every = VGZ_EVERY_END, flush_end 1): the whole content in its pieces, the last one
  * with the flush, then Z_FINISH with no input; a stream that never had its Z_FINISH (a gzip member left open, gzip.c)
  * is that stream without the empty last block Z_FINISH adds. One setting for every stream so made, whatever its size
@@ -101,7 +108,7 @@ typedef struct vgz_setting {
     uint8_t dict;                     /* the stream's history (the bytes before it) was its preset dictionary */
     uint64_t every;                   /* with a flush: the content bytes from one flush point to the next
                                          (VGZ_EVERY_END: the end is the only one) */
-    uint8_t engine;                   /* VGZ_ENGINE_ZLIB (the system zlib), VGZ_ENGINE_ZLIB10, _ZLIB10_CAP, _MSO or _ZLIB11 (zold.c) */
+    uint8_t engine;                   /* VGZ_ENGINE_ZLIB (the system zlib), VGZ_ENGINE_ZLIB10, _ZLIB10_CAP, _MSO, _ZLIB11 or _ZLIB11T (zold.c) */
 } vgz_setting;
 
 int vgz_setting_valid(const vgz_setting *s);

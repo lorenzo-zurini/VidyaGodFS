@@ -138,6 +138,27 @@ int ood_record_sizes(const unsigned char *rec, size_t recn, uint64_t *n, uint64_
 int ood_build(const unsigned char *rec, size_t recn, const unsigned char *dec, size_t dn, unsigned char *dst, size_t cap,
               char *err, size_t errlen);
 
+/* ---- FORMS (arc-oodle-e). A stream whose every block is in one of three forms that its decoded bytes alone make, with
+ * nothing of an encoder's choices in it: a STORED BLOCK (the block header's bit 6, the decoded bytes as they are), a
+ * STORED QUANTUM (a quantum header stating the block's decoded size, then the bytes), a FILL (the quantum header
+ * 0x07FFFF, then the one byte the block repeats). Any Kraken encoder writes a block of one repeated byte as a fill; a
+ * stored form is the one way to write that block uncompressed. Its record, layout OOD/F, holds parameters only: "VGOODF1 ",
+ * varints (the compressed size, the decoded size), then per block of 256 KiB its two header bytes and its form (1, 2, 3).
+ * This is the only Oodle record a no-fallback plugin writes (UEPAK 7, IOSTORE 3): any other block (an LZ or entropy
+ * chunk) needs Oodle's own encoder decisions, which no encoder here makes, and is refused. */
+enum { OOD_FORM_STORED_BLOCK = 1, OOD_FORM_STORED_QUANTUM = 2, OOD_FORM_FILL = 3 };
+
+/* The OOD/F record of src[0, n) whose decoded bytes are dec[0, dn): 0 with *rec malloc'd (*recn bytes), or -1 when a
+ * block is in no form (or src is not such a stream). Nothing is written to err: a caller says why it refuses. */
+int ood_form(const unsigned char *src, size_t n, const unsigned char *dec, size_t dn, unsigned char **rec, size_t *recn);
+
+/* An OOD/F record's compressed and decoded sizes (checked against its forms). 0, or -1 when it is not one. */
+int ood_form_sizes(const unsigned char *rec, size_t recn, uint64_t *n, uint64_t *dn);
+
+/* The stream again from its OOD/F record and its decoded bytes (room cap). 0, or -1 with err set. */
+int ood_form_build(const unsigned char *rec, size_t recn, const unsigned char *dec, size_t dn, unsigned char *dst, size_t cap,
+                   char *err, size_t errlen);
+
 #ifdef __cplusplus
 }
 #endif

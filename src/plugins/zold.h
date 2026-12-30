@@ -24,6 +24,9 @@ vgzold *vgzold_new_ex(int level, int wbits, int memlevel, int strategy, int cap,
  * a call's input into the next call (zlib 1.1 and earlier). With cap 1, nil1 0, notrunc 0 and noinsert 1 it is zlib 1.1's
  * deflate as Jazz Jackrabbit 2's streams show it. */
 vgzold *vgzold_new_ex2(int level, int wbits, int memlevel, int strategy, int cap, int nil1, int notrunc, int noinsert);
+/* (arc-zipmakers2) vgzold_new_ex2 with the block truncation tried every 8192 symbols when trunc8k (zold.c's engine 5) */
+vgzold *vgzold_new_ex3(int level, int wbits, int memlevel, int strategy, int cap, int nil1, int notrunc, int noinsert,
+                       int trunc8k);
 /* (arc-vise) the same with gzip's hash of 2^hash_bits entries (hash_bits at most memlevel + 7) in place of zlib's
  * memlevel + 7, and good_match (the length past which the chain is cut to a quarter) set to good: MindVision VISE's
  * deflate is level 9, memlevel 9's 32 KiB symbol buffer, a 15-bit hash and good 258 (vised.h). NULL as vgzold_new. */

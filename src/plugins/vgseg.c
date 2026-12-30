@@ -619,6 +619,18 @@ static int iz_push_piece(senc *e, uint64_t j, dizip_wstate *st, char *err, size_
 }
 static int iz_window_before(senc *e, uint64_t i, int mode, char *err, size_t errlen)
 {
+    /* (arc-zipmakers2) mode 3 + k: the mode 1 window before the (k + 1)-th zlib or deflate piece before piece i, that is
+     * without the last k + 1 of them (a file the compiler compressed earlier than it stored it) */
+    if (mode >= 3) {
+        uint64_t back = (uint64_t)mode - 2, j = i;
+        while (back && j > 0) {
+            --j;
+            unsigned kind = e->L.p[j].flags & F_KIND;
+            if (kind == VGS_ZLIB || kind == VGS_DEFLATE) --back;
+        }
+        if (back) { seterr(err, errlen, "%s: a unit whose window leaves out more streams than come before it", e->who); return VG_ERR; }
+        return iz_window_before(e, j, 1, err, errlen);
+    }
     if (e->iz_before == i && e->iz_mode == mode) return VG_OK;
     if (!e->izimg && !(e->izimg = malloc(DIZIP_WINDOW))) { seterr(err, errlen, "%s: out of memory", e->who); return VG_ERR; }
     dizip_wstate st;
@@ -928,9 +940,16 @@ int vgs_decode_m(const vg_reader *c, const vgs_plan *plan, const char *magic, co
     uint64_t *coded_at = calloc(plan->np ? plan->np : 1, sizeof *coded_at);
     unsigned char *zl = NULL, *zi = NULL;
     uint8_t *iz1 = NULL, *iz2 = NULL, *izt = NULL;   /* (arc-oldzip, lzmodel bit 3) */
+    /* (arc-zipmakers2, lzmodel bit 3) the mode 1 window before each of the last VGU_IZ_BACK_MAX streams (izring[(nring - 1 -
+     * k) % MAX] before the last k + 1), for VGU_X_WISEB */
+    uint8_t *izring[VGU_IZ_BACK_MAX] = { 0 };
+    const unsigned char *izback[VGU_IZ_BACK_MAX];
+    size_t nring = 0;
     /* (lzmodel bit 4, arc-smallclosed2: the zlib family's old engines too, zlib 1.0's and 1.1's: JJ2 2; it was bit 3 on its
      * branch, moved at the merge because arc-oldzip's carried Info-ZIP window took bit 3) */
-    vgz_search *zs = (lzmodel & 16) ? vgz_search_new_flags(VGZ_OLD_ZLIB | VGZ_ZLIB11) : vgz_search_new();
+    /* (lzmodel bit 7, arc-zipmakers2: with bit 4, zlib 1.1's engine with the truncation every 8192 symbols too: JJ2 3) */
+    vgz_search *zs = (lzmodel & 16) ? vgz_search_new_flags(VGZ_OLD_ZLIB | VGZ_ZLIB11 | ((lzmodel & 128) ? VGZ_ZLIB11T : 0u))
+                                    : vgz_search_new();
     cpvec cps = { 0 };
     elayout back;
     memset(&back, 0, sizeof back);
@@ -1006,6 +1025,12 @@ int vgs_decode_m(const vg_reader *c, const vgs_plan *plan, const char *magic, co
                 if (kind == VGS_ZLIB && record->write(record->ctx, h2, 2) != VG_OK) { seterr(err, errlen, "%s: the record cannot be written", who); goto done; }
                 uint64_t rec_at = rt.n;
                 vgu_decode_args ua = { c, sat, used, made, NULL, 0, content, record, rec_at, cp_add, &cps, zs, NULL, NULL, iz1, iz2 };
+                if (iz1) {
+                    size_t nb = nring < VGU_IZ_BACK_MAX ? nring : VGU_IZ_BACK_MAX;
+                    for (size_t k = 0; k < nb; k++) izback[k] = izring[(nring - 1 - k) % VGU_IZ_BACK_MAX];
+                    ua.izback = izback;
+                    ua.nizback = nb;
+                }
                 vgu_decode_result res;
                 char why[512];
                 /* (lzmodel bit 2: exact only, by the encoders lzmodel >> 8 names: vgu_decode_exact_with) */
@@ -1020,6 +1045,11 @@ int vgs_decode_m(const vg_reader *c, const vgs_plan *plan, const char *magic, co
                     /* (arc-oldzip) the stream's content through both carried windows */
                     uint64_t u1 = 0, m1 = 0;
                     uint32_t a1 = 0;
+                    /* (arc-zipmakers2) the window before this stream kept in the ring first */
+                    uint8_t **slot = &izring[nring % VGU_IZ_BACK_MAX];
+                    if (!*slot && !(*slot = malloc(DIZIP_WINDOW))) { seterr(err, errlen, "%s: out of memory", who); goto done; }
+                    memcpy(*slot, iz1, DIZIP_WINDOW);
+                    nring++;
                     if (!zpre_w(c, sat, used, made, &u1, &m1, &a1, buf, ob, bufn, iz1) || !zpre_w(c, sat, used, made, &u1, &m1, &a1, buf, ob, bufn, iz2)) {
                         seterr(err, errlen, "%s: the stream at byte %llu does not inflate again", who, (unsigned long long)sat); goto done;
                     }
@@ -1233,6 +1263,7 @@ done:
     vb_free(&ix);
     vb_free(&tail);
     free(iz1); free(iz2); free(izt);
+    for (size_t k = 0; k < VGU_IZ_BACK_MAX; k++) free(izring[k]);
     free_elayout(&back);
     vgz_search_free(zs);
     return rc;

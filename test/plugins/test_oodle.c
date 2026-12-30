@@ -1013,9 +1013,140 @@ static void real_file(const char *path)
     free(d); free(f);
 }
 
+
+/* ---- FORMS (arc-oodle-e): OOD/F records, parameters only ------------------------------------------------------- */
+
+/* the OOD/F record of s for d, made again bit for bit from it; 0 when ood_form refuses s */
+static int form_trip(const ptest_buf *s, const unsigned char *d, size_t n, unsigned char **rec_out, size_t *recn_out)
+{
+    unsigned char *rec = NULL;
+    size_t recn = 0;
+    if (ood_form(s->p, s->n, d, n, &rec, &recn) != 0) { CHECK(rec == NULL); return 0; }
+    uint64_t on = 0, odn = 0;
+    CHECK(ood_form_sizes(rec, recn, &on, &odn) == 0 && on == s->n && odn == n);
+    CHECK(ood_record_sizes(rec, recn, &on, &odn) != 0);   /* (not an OOD/1 to OOD/4 record) */
+    unsigned char *out = malloc(s->n + 16);
+    char err[256] = "";
+    int ok = ood_form_build(rec, recn, d, n, out, s->n + 16, err, sizeof err) == 0 && memcmp(out, s->p, s->n) == 0;
+    CHECK(ok);
+    if (!ok) fprintf(stderr, "  form build: %s\n", err);
+    free(out);
+    if (rec_out) { *rec_out = rec; *recn_out = recn; } else free(rec);
+    return 1;
+}
+
+static void test_forms(void)
+{
+    kopt K = { 1, 0, A_RAW, A_RAW };
+    char err[256];
+    /* a fill of 64 KiB: its record exactly (magic, sizes 6 and 65536, the header pair and form 3) */
+    {
+        size_t n = 65536;
+        unsigned char *d = malloc(n);
+        memset(d, 0x5A, n);
+        int q[1] = { Q_FILL };
+        ptest_buf s = stream(d, n, OOD_KRAKEN, &K, q, 1);
+        CHECK(s.n == 6);
+        unsigned char *rec = NULL;
+        size_t recn = 0;
+        CHECK(form_trip(&s, d, n, &rec, &recn));
+        static const unsigned char want[] = { 'V', 'G', 'O', 'O', 'D', 'F', '1', 0, 6, 0x80, 0x80, 0x04, 0x8C, 0x06, 3 };
+        CHECK(rec && recn == sizeof want && memcmp(rec, want, sizeof want) == 0);
+        /* a record whose stated compressed size is not the forms' is refused; so is another form number or header */
+        if (rec && recn == sizeof want) {
+            unsigned char bad[sizeof want];
+            uint64_t on, odn;
+            unsigned char *out = malloc(64);
+            memcpy(bad, rec, recn); bad[8] = 7;
+            CHECK(ood_form_sizes(bad, recn, &on, &odn) != 0 && ood_form_build(bad, recn, d, n, out, 64, err, sizeof err) != 0);
+            memcpy(bad, rec, recn); bad[14] = 4;
+            CHECK(ood_form_sizes(bad, recn, &on, &odn) != 0);
+            memcpy(bad, rec, recn); bad[13] = 0x86;   /* checksums: not a form */
+            CHECK(ood_form_sizes(bad, recn, &on, &odn) != 0);
+            memcpy(bad, rec, recn); bad[12] = 0xCC;   /* a stored block's header under form 3 */
+            CHECK(ood_form_sizes(bad, recn, &on, &odn) != 0);
+            CHECK(ood_form_sizes(rec, recn - 1, &on, &odn) != 0);
+            /* other decoded bytes: not one byte repeated, so not built; another size is refused */
+            d[100] ^= 1;
+            CHECK(ood_form_build(rec, recn, d, n, out, 64, err, sizeof err) != 0);
+            unsigned char *r3 = NULL;
+            size_t r3n = 0;
+            CHECK(ood_form(s.p, s.n, d, n, &r3, &r3n) != 0 && r3 == NULL);
+            d[100] ^= 1;
+            CHECK(ood_form_build(rec, recn, d, n - 1, out, 64, err, sizeof err) != 0);
+            free(out);
+        }
+        free(rec); free(s.p); free(d);
+    }
+    /* stored quanta, stored blocks, fills, over several blocks; each is a form, made again from its record */
+    {
+        size_t n = 3 * OOD_BLOCK + 12345;
+        unsigned char *d = malloc(n);
+        data(1, d, n);
+        memset(d + OOD_BLOCK, 0, OOD_BLOCK);   /* block 1: a fill */
+        int q[4] = { Q_STOREDQ, Q_FILL, Q_STOREDBLOCK, Q_STOREDQ };
+        ptest_buf s = stream(d, n, OOD_KRAKEN, &K, q, 4);
+        unsigned char *rec = NULL;
+        size_t recn = 0;
+        CHECK(form_trip(&s, d, n, &rec, &recn));
+        CHECK(rec && recn == 8 + 3 + 3 + 4 * 3);   /* parameters only: a few bytes for 800 KiB */
+        /* one of its stored bytes changed: not this content's form */
+        d[5] ^= 0x10;
+        unsigned char *r2 = NULL;
+        size_t r2n = 0;
+        CHECK(ood_form(s.p, s.n, d, n, &r2, &r2n) != 0 && r2 == NULL);
+        d[5] ^= 0x10;
+        /* a byte after the stream, a stream cut short: not a form */
+        ptest_buf longer = { 0 };
+        ptest_buf_write(&longer, s.p, s.n);
+        put1(&longer, 0);
+        CHECK(ood_form(longer.p, longer.n, d, n, &r2, &r2n) != 0);
+        CHECK(ood_form(s.p, s.n - 1, d, n, &r2, &r2n) != 0);
+        free(longer.p); free(rec); free(s.p); free(d);
+    }
+    /* the last block short of 256 KiB, stored as a quantum and as a block */
+    for (int k = 0; k < 2; ++k) {
+        size_t n = 4689;
+        unsigned char *d = malloc(n);
+        data(2, d, n);
+        int q[1] = { k ? Q_STOREDBLOCK : Q_STOREDQ };
+        ptest_buf s = stream(d, n, OOD_KRAKEN, &K, q, 1);
+        CHECK(s.n == n + (k ? 2u : 5u));
+        CHECK(form_trip(&s, d, n, NULL, NULL));
+        free(s.p); free(d);
+    }
+    /* LZ and entropy-only chunks are the encoder's decisions: no form */
+    static const int kinds[2] = { Q_LZ, Q_ENTROPY };
+    for (int k = 0; k < 2; ++k) {
+        size_t n = 70000;
+        unsigned char *d = malloc(n), *dec = malloc(n);
+        data(1, d, n);
+        int q[1] = { kinds[k] };
+        ptest_buf s = stream(d, n, OOD_KRAKEN, &K, q, 1);
+        CHECK(ood_decode(s.p, s.n, dec, n, err, sizeof err) == 0 && memcmp(dec, d, n) == 0);
+        CHECK(!form_trip(&s, d, n, NULL, NULL));
+        free(s.p); free(d); free(dec);
+    }
+    /* another codec's stored block, a stored block with checksums: not a form */
+    {
+        size_t n = 1000;
+        unsigned char *d = malloc(n);
+        data(2, d, n);
+        int q[1] = { Q_STOREDBLOCK };
+        ptest_buf s = stream(d, n, OOD_MERMAID, &K, q, 1);
+        CHECK(!form_trip(&s, d, n, NULL, NULL));
+        free(s.p);
+        s = stream(d, n, OOD_KRAKEN, &K, q, 1);
+        s.p[1] |= 0x80;
+        CHECK(!form_trip(&s, d, n, NULL, NULL));
+        free(s.p); free(d);
+    }
+}
+
 int main(int argc, char **argv)
 {
     test_kraken();
+    test_forms();
     test_ood2();
     test_refused();
     test_damage();
