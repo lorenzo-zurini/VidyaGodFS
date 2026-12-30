@@ -1988,6 +1988,28 @@ static void test_cab14(void)
         free(cab);
         free(code); free(text); free(ms); free(mix);
     }
+    /* 5. real Quantum cabinets of levels 1-3 when named (VGFS_QTM_CABS, files split by ':'): each made again whole. Only
+     * they reach the frame edges a window of more than 2^15 has (the frame starts primed from the folder's first bytes,
+     * the zeros past a frame's end): COMPRESS.EXE's window is one frame. */
+    {
+        const char *list = getenv("VGFS_QTM_CABS");
+        char *ls = list && *list ? strdup(list) : NULL, *save = NULL;
+        for (char *f = ls ? strtok_r(ls, ":", &save) : NULL; f; f = strtok_r(NULL, ":", &save)) {
+            size_t n;
+            unsigned char *cab = ptest_slurp(f, &n);
+            CHECK(cab != NULL);
+            if (!cab) continue;
+            rt R; memset(&R, 0, sizeof R);
+            P = C14;
+            int made = roundtrip(cab, n, f, 0, 8, &R);
+            CHECK(made && R.methods[8] >= 1);
+            if (made) { ptest_mem km; vg_reader kr = ptest_reader(&km, R.r.p, R.r.n); CHECK(C14->record_kept(&kr) == 0); }
+            fprintf(stderr, "  CAB 14 real: %s: %zu bytes, record %zu, %s\n", f, n, R.r.n, made ? "made again" : "NOT made again");
+            rt_free(&R);
+            free(cab);
+        }
+        free(ls);
+    }
     free(d); free(pb);
     P = keep;
 }
