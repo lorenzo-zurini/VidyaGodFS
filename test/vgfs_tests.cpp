@@ -37,6 +37,7 @@
 #include "dizip.h"
 #include "dmz.h"   // (arc-zipmakers: ZIP 11's host case makes miniz streams)
 #include "zold.h"
+#include "z093.h"   // (arc-iscab: ISCAB 5's host case makes a zlib 0.93 stream)
 #include "d7zx.h"
 #include "vgdeltaplugin.h"
 #include "vgseg.h"
@@ -21647,4 +21648,84 @@ TEST(arc_misc5_rnc4_window_edge_through_the_host) {
     PcW Cw, Rw; vg_writer CW{ &Cw, PcW::Put }, RW{ &Rw, PcW::Put };
     char E[256] = "";
     CHECK(P3->decode(&Rd, &CW, &RW, E, sizeof E) == VG_ERR && std::strstr(E, "plugin gap"));
+}
+
+// ==========================================================================
+// arc-iscab: ISCAB 5 through the host (its own tests: test_iscab.c's exact_versions). An InstallShield 5 volume carrying
+// its own header (as Shadow Warrior's and Oni's _SYS1.CAB) whose compressed file is one zlib 0.93 stream (z093.h: every
+// 10240 bytes deflated with a full flush, never finished, as InstallShield 5 compressed): ISCAB 5 decodes it to a record
+// of its setting (VGISCAB4, record_kept 0) and CodedSource makes it again bit for bit; ISCAB 2 keeps the chunks after the
+// first as other units (a record many times larger); a volume whose old chunk is a stored block of text is refused.
+// ==========================================================================
+TEST(arc_iscab_iscab5_zlib093_through_the_host) {
+    auto P32 = [](std::vector<uint8_t> &B, size_t At, uint32_t V) { for (int I = 0; I < 4; ++I) B[At + size_t(I)] = uint8_t(V >> (8 * I)); };
+    auto U16 = [](std::vector<uint8_t> &B, unsigned V) { B.push_back(uint8_t(V)); B.push_back(uint8_t(V >> 8)); };
+    const auto A = AcText(60000, 93), Bv = AcText(1500, 94);
+    // a self-headed volume: descriptor at 0x200, file table at 0x240, data from 0x400 (a.bin's stream, then b.bin as it is)
+    auto Volume = [&](const std::vector<uint8_t> &Za) {
+        std::vector<uint8_t> Ft(12, 0);
+        const uint32_t Dn = uint32_t(Ft.size()); Ft.push_back(0);
+        const uint32_t Na = uint32_t(Ft.size()); for (char C : std::string("a.bin")) Ft.push_back(uint8_t(C)); Ft.push_back(0);
+        const uint32_t Nb = uint32_t(Ft.size()); for (char C : std::string("b.bin")) Ft.push_back(uint8_t(C)); Ft.push_back(0);
+        while (Ft.size() % 8) Ft.push_back(0);
+        P32(Ft, 0, Dn);
+        const uint32_t OffA = 0x400, OffB = uint32_t(0x400 + Za.size());
+        const struct { uint32_t Name; unsigned Flags; uint32_t Es, Cs, Off; } Fd[2] = {
+            { Na, 4, uint32_t(A.size()), uint32_t(Za.size()), OffA }, { Nb, 0, uint32_t(Bv.size()), uint32_t(Bv.size()), OffB } };
+        for (int I = 0; I < 2; ++I) {
+            const size_t E = Ft.size();
+            P32(Ft, 4 + 4 * size_t(I), uint32_t(E));
+            Ft.resize(E + 58, 0);
+            P32(Ft, E, Fd[I].Name); Ft[E + 8] = uint8_t(Fd[I].Flags); P32(Ft, E + 10, Fd[I].Es); P32(Ft, E + 14, Fd[I].Cs); P32(Ft, E + 38, Fd[I].Off);
+        }
+        std::vector<uint8_t> V(0x400, 0);
+        P32(V, 0, 0x28635349); P32(V, 4, 0x01000004); P32(V, 12, 0x200); P32(V, 16, 0x30);
+        P32(V, 20, 0x400); P32(V, 28, 0); P32(V, 32, 1);
+        P32(V, 0x200 + 0x0C, 0x40); P32(V, 0x200 + 0x10, uint32_t(Ft.size())); P32(V, 0x200 + 0x14, uint32_t(Ft.size()));
+        P32(V, 0x200 + 0x1C, 1); P32(V, 0x200 + 0x28, 2);
+        std::copy(Ft.begin(), Ft.end(), V.begin() + 0x240);
+        V.insert(V.end(), Za.begin(), Za.end()); V.insert(V.end(), Bv.begin(), Bv.end());
+        return V;
+    };
+    std::vector<uint8_t> Za;   // a.bin as InstallShield 5 compressed it: one zlib 0.93 stream, level 6, memLevel 8
+    {
+        z093 *Z = z093_new(6, 15, 8, 0);
+        std::vector<uint8_t> O(z093_bound(10240));
+        for (size_t At = 0; Z && At < A.size(); At += 10240) {
+            const size_t K = std::min<size_t>(10240, A.size() - At);
+            const long R = z093_put(Z, A.data() + At, K, Z093_FULL, O.data(), O.size());
+            CHECK(R > 0);
+            if (R > 0) Za.insert(Za.end(), O.begin(), O.begin() + R);
+        }
+        z093_free(Z);
+    }
+    const std::vector<uint8_t> V = Volume(Za);
+    const vg_plugin *I5 = plugins::Find("ISCAB", 5), *I2 = plugins::Find("ISCAB", 2);
+    CHECK(I5 != nullptr && I2 != nullptr && I5->nsides == 0 && I5->record_kept != nullptr);
+    if (!I5 || !I2) return;
+    std::vector<uint8_t> C, R, C2, R2;
+    CHECK(consoleRoundTrip(*I5, V, C, R, nullptr));
+    CHECK(R.size() >= 40 && std::memcmp(R.data() + R.size() - 40, "VGISCAB4", 8) == 0);
+    CHECK(R.size() < 200);
+    vg_reader Rr = PcReader(R);
+    CHECK(I5->record_kept(&Rr) == 0);
+    std::vector<plugins::Member> Ms; std::string Err;
+    MemByteSource Src(V);
+    CHECK(plugins::List(*I5, Src, Ms, Err));
+    const plugins::Member *Ma = NxFind(Ms, "a.bin"), *Mb = NxFind(Ms, "b.bin");
+    CHECK(Ma && Mb && Ma->size == A.size() && Mb->size == Bv.size());
+    if (Ma && Ma->extents.size() == 1 && Ma->extents[0].at + A.size() <= C.size()) CHECK(std::memcmp(C.data() + Ma->extents[0].at, A.data(), A.size()) == 0);
+    CHECK(consoleRoundTrip(*I2, V, C2, R2, nullptr));
+    CHECK(R2.size() > R.size() * 4);
+    // an old chunk that is a stored block of text (no encoder here makes it): ISCAB 5 refuses, ISCAB 2 takes it
+    std::vector<uint8_t> Zs;
+    for (size_t At = 0; At < A.size(); At += 10240) {
+        const size_t K = std::min<size_t>(10240, A.size() - At);
+        Zs.push_back(0); U16(Zs, unsigned(K)); U16(Zs, unsigned(~K & 0xFFFF));
+        Zs.insert(Zs.end(), A.begin() + long(At), A.begin() + long(At + K));
+        Zs.push_back(0); U16(Zs, 0); U16(Zs, 0xFFFF);
+    }
+    const std::vector<uint8_t> W = Volume(Zs);
+    CHECK(!consoleRoundTrip(*I5, W, C, R, nullptr));
+    CHECK(consoleRoundTrip(*I2, W, C2, R2, nullptr));
 }
