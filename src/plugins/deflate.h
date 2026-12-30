@@ -192,6 +192,9 @@ typedef struct vgu_decode_args {
                                           streams before it left it (dizip_window_after), DIZIP_WINDOW bytes; or NULL */
     const unsigned char *izwindow2;    /* (arc-oldzip, VGU_X_WISEC) the same window when the streams were made twice over
                                           (the first pass's window carried into the second: carried mode 2); or NULL */
+    const unsigned char *const *izback; /* (arc-zipmakers2, VGU_X_WISEB) izback[k]: the mode 1 window as it was before the
+                                          last k + 1 streams were carried into it (carried mode 3 + k); nizback of them */
+    size_t nizback;
 } vgu_decode_args;
 
 typedef struct vgu_decode_result {
@@ -256,6 +259,11 @@ int vgu_decode_exact_7z(const vgu_decode_args *a, vgu_decode_result *res, char *
                            deflate at level 3's configuration (4, 6, 32, 32: Wise 8 and later) and at Wise 7's (32, 128, 258,
                            4096), DEFL_UNDETERM, the window a->izwindow (carried mode 1) and then a->izwindow2 (mode 2), for a
                            stream without history: a kind 7 unit of body version 2; tried after Info-ZIP's other settings */
+#define VGU_X_WISEB 8192u /* (arc-zipmakers2, WISE 5) with VGU_X_WISEC: then Wise's configurations with the window the streams
+                           before left WITHOUT the last 1, 2, ... VGU_IZ_BACK_MAX of them (a->izback): the compiler compressed
+                           this file earlier than it stored it (GameSpy Arcade 2.20's installer: its file 49 was compressed after
+                           its file 33); a kind 7 unit of body version 2 whose carried field is 2 + the streams left out */
+#define VGU_IZ_BACK_MAX 64u
 #define VGU_X_MZ 256u   /* (arc-zipmakers, ZIP 11) miniz's tdefl (dmz.h), for a stream without history: levels 9, 6, 10, 8, 7, 5,
                            4, 3, 2, 1 (both ways: without and with DMZ_FAST) and 0, the default strategy, each until its first
                            byte that is not the stream's: a kind 9 unit; tried after Go's and before Info-ZIP's */

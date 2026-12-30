@@ -719,6 +719,7 @@ extern const vg_plugin vg_plugin_mw2pack4;
 /* (end arc-lzss3) */
 /* arc-zipmakers2 */
 extern const vg_plugin vg_plugin_jj23;
+extern const vg_plugin vg_plugin_wise5;
 /* (end arc-zipmakers2) */
 /* (end archives-1221) */
 const vg_plugin *const vg_plugins[] = {
@@ -1185,6 +1186,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_wise2,
     &vg_plugin_wise3,
     &vg_plugin_wise4,
+    &vg_plugin_wise5,   /* arc-zipmakers2 */
     &vg_plugin_wocmp,
     &vg_plugin_wogbin,
     &vg_plugin_wolfaud,

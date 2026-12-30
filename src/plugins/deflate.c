@@ -1393,23 +1393,27 @@ static int iz_candidates(const vgu_decode_args *a, int ms, size_t from, size_t t
     /* (arc-misc5) ms 8: as 2 (VGU_X_MS2) with DirectX 8.1's reading after the others (VGU_X_MS3) */
     const int ms3 = ms == 8;
     if (ms3) ms = 2;
+    /* (arc-zipmakers2, VGU_X_WISEB) ms 100 + k: Wise's configurations with the window a->izback[k], carried mode 3 + k */
+    const int wiseb = ms >= 100;
+    const size_t kback = wiseb ? (size_t)(ms - 100) : 0;
+    if (wiseb && (!a->izback || kback >= a->nizback)) return 0;
     static const uint8_t LV[9] = { 6, 9, 5, 1, 2, 3, 4, 7, 8 };
     dizip_params cand[64];
     unsigned warm[64];
     size_t nc = 0;
     const int ms2 = ms == 2;   /* (VGU_X_MS2: body version 2, the byte past a block's end and the warm-up) */
-    const int wz = ms == 3 || ms == 4 || ms == 5 || ms == 6;   /* (arc-oldzip, VGU_X_WZ: WinZip's configurations, body version 2;
+    const int wz = ms == 3 || ms == 4 || ms == 5 || ms == 6 || wiseb;   /* (arc-oldzip, VGU_X_WZ: WinZip's configurations, body version 2;
                                                      VGU_X_WISEC: Wise's, carried in mode 1 (4) or 2 (5); arc-zipmakers,
                                                      VGU_X_IZ13C: level 6 with an 8 KiB literal buffer, carried (6)) */
-    const int carried = ms == 5 ? 2 : 1;
-    const unsigned char *wzwin = ms == 5 ? a->izwindow2 : a->izwindow;
+    const int carried = wiseb ? 3 + (int)kback : ms == 5 ? 2 : 1;
+    const unsigned char *wzwin = wiseb ? a->izback[kback] : ms == 5 ? a->izwindow2 : a->izwindow;
     if (ms == 7) {
         ms = 0;
         cand[nc] = (dizip_params){ 6, 15, 14, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 }; warm[nc++] = 0;   /* (arc-misc4: Kingdoms' Iron Plague HPIs) */
     } else if (ms == 6) {
         ms = 0;
         cand[nc] = (dizip_params){ 6, 15, 13, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0 }; warm[nc++] = 0;   /* (Starsiege: Tribes' 2008 zips) */
-    } else if (ms == 4 || ms == 5) {
+    } else if (ms == 4 || ms == 5 || wiseb) {
         ms = 0;
         cand[nc] = (dizip_params){ 3, 15, 15, 1, 0, 0, 1, 0, 0, 4, 6, 32, 32 }; warm[nc++] = 0;         /* Wise 8 and later */
         cand[nc] = (dizip_params){ 8, 15, 15, 1, 0, 0, 1, 0, 0, 32, 128, 258, 4096 }; warm[nc++] = 0;   /* Wise 7 */
@@ -1644,6 +1648,10 @@ int vgu_decode_exact_with(const vgu_decode_args *a, unsigned encoders, vgu_decod
     if (encoders & VGU_X_WISEC) {
         int x = iz_candidates(a, 4, 0, (size_t)-1, used, produced, res, err, errlen);
         if (!x) x = iz_candidates(a, 5, 0, (size_t)-1, used, produced, res, err, errlen);
+        /* (arc-zipmakers2, WISE 5) then the windows without the last 1, 2, ... streams, the nearest first */
+        if (encoders & VGU_X_WISEB)
+            for (size_t k = 0; !x && k < a->nizback && k < VGU_IZ_BACK_MAX; k++)
+                x = iz_candidates(a, 100 + (int)k, 0, (size_t)-1, used, produced, res, err, errlen);
         if (x) return x > 0 ? VG_OK : VG_ERR;
     }
     if ((encoders & VGU_X_MZ) && (encoders & VGU_X_MZ_LAST)) {
@@ -1764,7 +1772,7 @@ static int iz_body(const vg_reader *record, uint64_t at, uint64_t end, int ms, d
         /* (arc-oldzip) body version 2: the configuration and the carried flag */
         for (int k = 1; k <= 6; k++) if (v[k] > 255) { seterr(err, errlen, "deflate: an Info-ZIP unit whose parameters do not read"); return VG_ERR; }
         for (int k = 7; k <= 10; k++) if (v[k] > 65536) { seterr(err, errlen, "deflate: an Info-ZIP unit whose configuration does not read"); return VG_ERR; }
-        if (v[11] > 2) { seterr(err, errlen, "deflate: an Info-ZIP unit whose window does not read"); return VG_ERR; }
+        if (v[11] > 2 + VGU_IZ_BACK_MAX) { seterr(err, errlen, "deflate: an Info-ZIP unit whose window does not read"); return VG_ERR; }
         *p = (dizip_params){ (uint32_t)v[1], (uint32_t)v[2], (uint32_t)v[3], (uint32_t)v[4], (uint32_t)v[5], 0, (uint32_t)v[6], 0, 0,
                              (uint32_t)v[7], (uint32_t)v[8], (uint32_t)v[9], (uint32_t)v[10] };
         *carried = (int)v[11];

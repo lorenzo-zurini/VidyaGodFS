@@ -31,6 +31,7 @@
 static const char MAGIC[8] = { 'V', 'G', 'W', 'I', 'S', 'E', '1', 0 };
 static const char MAGIC3[8] = { 'V', 'G', 'W', 'I', 'S', 'E', '3', 0 };   /* (version 3, arc-deflatezoo) */
 static const char MAGIC4[8] = { 'V', 'G', 'W', 'I', 'S', 'E', '4', 0 };   /* (version 4, arc-oldzip) */
+static const char MAGIC5[8] = { 'V', 'G', 'W', 'I', 'S', 'E', '5', 0 };   /* (version 5, arc-zipmakers2) */
 #define WHO "wise"
 #define HEADER_MAX 4096u
 #define IN_BUF 65536u
@@ -283,4 +284,41 @@ const vg_plugin vg_plugin_wise4 = {
     wise_recognise, wise3_list, wise4_decode, wise4_encoded_size, wise4_encoder_open, vgs_encode, vgs_encoder_close,
     0, NULL, NULL, NULL, NULL   /* no side inputs */,
     .record_kept = wise4_record_kept
+};
+
+/* VERSION 5 (arc-zipmakers2, 30 December): version 4's listing and every exact path of version 4 (the zlib family,
+ * Info-ZIP's settings, Wise's configurations with a zero window and with the window carried in modes 1 and 2, damaged
+ * streams kept as they are), no fallback, and Wise's configurations with the window the files before left WITHOUT the
+ * last 1, 2, ... 64 of them (deflate.h's VGU_X_WISEB; a unit's carried field 3 + k leaves out the last k + 1): the
+ * compiler compressed a file earlier than it stored it. Found on GameSpy Arcade 2.20's installer (Unreal Gold's
+ * System/gamespyinstaller220std.exe, Wise 7's configuration): its file 49 (a bitmap, the same bytes as its file 19) ends on a
+ * 3-byte match whose distance is decided by one byte past the file's end in the window, 0x1a, which the window holds after
+ * files 0 to 31, 32 or 33 and not after files 34 to 48 (file 34 is 661,359 bytes long and overwrites it); with the window
+ * after file 33 (carried field 3 + 15) every byte is made. Record: version 4's engine with the magic "VGWISE5\0" (layout
+ * WISE/5): only version 5 closes it. */
+static int wise5_decode(const vg_reader *c, vg_writer *content, vg_writer *record, char *err, size_t errlen)
+{
+    vgs_parse P;
+    if (parse2(c, &P, err, errlen) != VG_OK) return VG_ERR;
+    int rc = vgs_decode_parsed_m(c, &P, MAGIC5, WHO, 4 | 8 | (int)((VGU_X_IZIP | VGU_X_WISEC | VGU_X_WISEB) << 8), content, record,
+                                 NULL, err, errlen);
+    vgs_parse_free(&P);
+    return rc;
+}
+static uint64_t wise5_encoded_size(const vg_reader *c, const vg_reader *r, char *e, size_t el) { return vgs_encoded_size(MAGIC5, WHO, c, r, e, el); }
+static uint64_t wise5_record_kept(const vg_reader *r) { return vgs_record_kept(MAGIC5, r); }
+static void *wise5_encoder_open(const vg_reader *c, const vg_reader *r, char *e, size_t el)
+{
+    const uint64_t k = vgs_record_kept(MAGIC5, r);
+    if (k != 0) { snprintf(e, el, "wise: the record %s: version 5 closes no fallback", k == UINT64_MAX ? "does not read" : "keeps bytes"); return NULL; }
+    return vgs_encoder_open(MAGIC5, WHO, c, r, e, el);
+}
+
+const vg_plugin vg_plugin_wise5 = {
+    VG_PLUGIN_ABI, "WISE", 5,
+    "Wise Installation System self-extractor: as version 4, and Wise's deflate with the window the files before left "
+    "without the last few (a file compressed earlier than stored), or the installer refused",
+    wise_recognise, wise3_list, wise5_decode, wise5_encoded_size, wise5_encoder_open, vgs_encode, vgs_encoder_close,
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = wise5_record_kept
 };
