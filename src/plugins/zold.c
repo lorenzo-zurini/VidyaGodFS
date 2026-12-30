@@ -34,6 +34,15 @@
  * Z_SYNC_FLUSH): zlib 1.1.3 and 1.1.4, built and run as oracles, make Jazz Jackrabbit 2's streams, and this engine (the
  * cap, the truncation, vg_noinsert) makes them the same.
  *
+ * ENGINE 5 (arc-zipmakers2, 30 December): one more marked change, off unless vgzold_new_ex3 asks for it. vg_trunc8k tries
+ * the block truncation every 8192 symbols (the test `(last_lit & 0x1fff) == 0` of zlib 1.1.1 to 1.2.x's _tr_tally under
+ * TRUNCATE_BLOCK) instead of zlib 1.0's every 4096. A plain zlib 1.1 build never truncates (deflate.h's inline tally
+ * skips the test), but a build with TRUNCATE_BLOCK and the tally as a function does, and so do the zlib ports that keep
+ * _tr_tally whole (JCraft's jzlib and the .NET ports made from it). Found on a Jazz Jackrabbit 2 tileset made by a
+ * community tool (FreeDesertPlatformer.j2t): its images stream has blocks of 8192 and 16383 symbols, and zlib 1.1.4 built
+ * with TRUNCATE_BLOCK and the function tally (deflate.h's inline macros turned off), run as an oracle, makes it bit for
+ * bit at level 9, memLevel 8; this engine (the cap, vg_noinsert, vg_trunc8k) makes it the same.
+ *
  * The code is zlib's, under the zlib licence (zold/LICENSE: Jean-loup Gailly and Mark Adler). The files in zold/ are
  * ALTERED copies of zlib 1.4's deflate.c, trees.c, zutil.c (as .inc, so the build does not compile them alone) and their
  * headers; each altered file says so at its top, and every change is marked "VidyaGod:". They are compiled here, in one
@@ -108,6 +117,12 @@ vgzold *vgzold_new_ex(int level, int wbits, int memlevel, int strategy, int cap,
 
 vgzold *vgzold_new_ex2(int level, int wbits, int memlevel, int strategy, int cap, int nil1, int notrunc, int noinsert)
 {
+    return vgzold_new_ex3(level, wbits, memlevel, strategy, cap, nil1, notrunc, noinsert, 0);
+}
+
+vgzold *vgzold_new_ex3(int level, int wbits, int memlevel, int strategy, int cap, int nil1, int notrunc, int noinsert,
+                       int trunc8k)
+{
     vgzold *h = calloc(1, sizeof *h);
     if (!h) return NULL;
     if (deflateInit2(&h->z, level, Z_DEFLATED, -wbits, memlevel, strategy) != Z_OK) { free(h); return NULL; }
@@ -115,6 +130,7 @@ vgzold *vgzold_new_ex2(int level, int wbits, int memlevel, int strategy, int cap
     ((deflate_state *)h->z.state)->vg_nil1 = nil1 ? 1 : 0;
     ((deflate_state *)h->z.state)->vg_notrunc = notrunc ? 1 : 0;
     ((deflate_state *)h->z.state)->vg_noinsert = noinsert ? 1 : 0;
+    ((deflate_state *)h->z.state)->vg_trunc8k = trunc8k ? 1 : 0;
     return h;
 }
 

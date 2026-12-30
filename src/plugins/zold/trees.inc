@@ -1122,7 +1122,8 @@ int ZLIB_INTERNAL _tr_tally(deflate_state *s, unsigned dist, unsigned lc) {
      * when fewer than half its symbols are matches and an upper bound of its compressed size is under half its input. */
     {
         uInt last_lit = s->sym_next / 3;
-        if ((last_lit & 0xfff) == 0 && s->level > 2 && !s->vg_notrunc) {  /* VidyaGod: not with vg_notrunc */
+        /* VidyaGod (arc-zipmakers2): every 8192 symbols with vg_trunc8k (zlib 1.1.1 and later's TRUNCATE_BLOCK test) */
+        if ((last_lit & (s->vg_trunc8k ? 0x1fffu : 0xfffu)) == 0 && s->level > 2 && !s->vg_notrunc) {  /* VidyaGod: not with vg_notrunc */
             ulg out_length = (ulg)last_lit*8L;
             ulg in_length = (ulg)((long)s->strstart - s->block_start);
             int dcode;

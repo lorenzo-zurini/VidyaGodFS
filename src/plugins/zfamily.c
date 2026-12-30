@@ -63,7 +63,7 @@ static int get_v(const unsigned char *p, size_t n, size_t *i, uint64_t *v)
 int vgz_setting_valid(const vgz_setting *s)
 {
     if (s->level < 1 || s->level > 9 || s->wbits < 9 || s->wbits > 15 || s->memlevel < 1 || s->memlevel > 9) return 0;
-    if (s->strategy > 4 || s->flush > VGZ_FULL || s->flush_end > 1 || s->dict > 1 || s->engine > VGZ_ENGINE_ZLIB11) return 0;
+    if (s->strategy > 4 || s->flush > VGZ_FULL || s->flush_end > 1 || s->dict > 1 || s->engine > VGZ_ENGINE_ZLIB11T) return 0;
     if (s->flush == VGZ_FINISH) return s->every == 0 && s->flush_end == 0;
     if (s->every == VGZ_EVERY_END) return s->flush_end == 1;
     return s->every >= 1 && s->every < VGZ_EVERY_END;
@@ -89,7 +89,8 @@ void vgz_describe(const vgz_setting *s, char *buf, size_t n)
              s->strategy < 5 ? st[s->strategy] : "?", fl, s->dict ? ", its history as the dictionary" : "",
              s->engine == VGZ_ENGINE_ZLIB10 ? ", zlib 1.0's decisions" : s->engine == VGZ_ENGINE_ZLIB10_CAP ?
              ", zlib 1.0's block truncation with the later cap at the input's end" : s->engine == VGZ_ENGINE_MSO ?
-             ", Microsoft's (index 0 matchable)" : s->engine == VGZ_ENGINE_ZLIB11 ? ", zlib 1.1's decisions (no carried insert)" : "");
+             ", Microsoft's (index 0 matchable)" : s->engine == VGZ_ENGINE_ZLIB11 ? ", zlib 1.1's decisions (no carried insert)" :
+             s->engine == VGZ_ENGINE_ZLIB11T ? ", zlib 1.1's decisions with the block truncation every 8192 symbols" : "");
 }
 
 /* ---- the run: one deflate state under the call pattern ------------------------------------------------------------ */
@@ -137,6 +138,7 @@ static int run_start(run *r, const vgz_setting *s, const unsigned char *dict, si
         run_end(r);
         if (!(r->oz = s->engine == VGZ_ENGINE_MSO ? vgzold_new_ex(s->level, s->wbits, s->memlevel, s->strategy, 1, 1, 1)
                     : s->engine == VGZ_ENGINE_ZLIB11 ? vgzold_new_ex2(s->level, s->wbits, s->memlevel, s->strategy, 1, 0, 0, 1)
+                    : s->engine == VGZ_ENGINE_ZLIB11T ? vgzold_new_ex3(s->level, s->wbits, s->memlevel, s->strategy, 1, 0, 0, 1, 1)
                                                   : vgzold_new(s->level, s->wbits, s->memlevel, s->strategy,
                                                                s->engine == VGZ_ENGINE_ZLIB10_CAP))) return -1;
         if (s->dict && ndict) {
@@ -374,7 +376,7 @@ vgz_search *vgz_search_new_flags(unsigned flags)
 {
     vgz_search *s = calloc(1, sizeof *s);
     if (!s) return NULL;
-    s->flags = flags & (VGZ_OLD_ZLIB | VGZ_END_FLUSH | VGZ_MSO_ZLIB | VGZ_ZLIB11);
+    s->flags = flags & (VGZ_OLD_ZLIB | VGZ_END_FLUSH | VGZ_MSO_ZLIB | VGZ_ZLIB11 | VGZ_ZLIB11T);
     s->full_left = FULL_SEARCHES;
     s->sv = malloc(sizeof *s->sv);
     s->sc = malloc(sizeof *s->sc);
@@ -510,11 +512,12 @@ static size_t candidates(vgz_search *S, const vgd_survey *v, uint64_t produced, 
     if (have_hist) dl[nd++] = 1;
     if (!have_hist || !v->reaches_back) dl[nd++] = 0;
     /* per engine: the memLevels, the strategies (the engines the search asks for: 0 always, 1 and 2 with VGZ_OLD_ZLIB, 3
-     * with VGZ_MSO_ZLIB) */
-    int on_e[5] = { 1, !!(S->flags & VGZ_OLD_ZLIB), !!(S->flags & VGZ_OLD_ZLIB), !!(S->flags & VGZ_MSO_ZLIB), !!(S->flags & VGZ_ZLIB11) };
-    int ok_e[5] = { 0, 0, 0, 0, 0 }, mfix_e[5] = { 0, 0, 0, 0, 0 }, nm_e[5] = { 0, 0, 0, 0, 0 }, ns_e[5] = { 0, 0, 0, 0, 0 };
-    uint8_t ml_e[5][9], sl_e[5][5];
-    for (int e = 0; e < 5; e++) {
+     * with VGZ_MSO_ZLIB, 4 with VGZ_ZLIB11, 5 with VGZ_ZLIB11T) */
+    int on_e[6] = { 1, !!(S->flags & VGZ_OLD_ZLIB), !!(S->flags & VGZ_OLD_ZLIB), !!(S->flags & VGZ_MSO_ZLIB), !!(S->flags & VGZ_ZLIB11),
+                    !!(S->flags & VGZ_ZLIB11T) };
+    int ok_e[6] = { 0, 0, 0, 0, 0, 0 }, mfix_e[6] = { 0, 0, 0, 0, 0, 0 }, nm_e[6] = { 0, 0, 0, 0, 0, 0 }, ns_e[6] = { 0, 0, 0, 0, 0, 0 };
+    uint8_t ml_e[6][9], sl_e[6][5];
+    for (int e = 0; e < 6; e++) {
         if (!on_e[e]) continue;
         int modern = e == VGZ_ENGINE_ZLIB || e == VGZ_ENGINE_MSO;   /* (zlib 1.2 and later's block ends and strategies) */
         /* a first block that is not the last one ended when zlib's symbol buffer filled, 2^(memLevel+6) - 1 symbols
@@ -556,7 +559,7 @@ static size_t candidates(vgz_search *S, const vgd_survey *v, uint64_t produced, 
     for (int i = 0; i < S->nhit; i++) {
         const vgz_setting *h = &S->hit[i];
         int e = h->engine;
-        if (e > 4 || !on_e[e] || !ok_e[e]) continue;
+        if (e > 5 || !on_e[e] || !ok_e[e]) continue;
         int ok = h->wbits >= wmin && (!mfix_e[e] || h->memlevel == mfix_e[e]) && h->memlevel >= mmin &&
                  (h->dict ? have_hist : !have_hist || !v->reaches_back);
         if (ok && v->nsync == 0) ok = h->flush == VGZ_FINISH;
@@ -568,7 +571,7 @@ static size_t candidates(vgz_search *S, const vgd_survey *v, uint64_t produced, 
     /* then every other one (the common ones only, once the full searches are spent): the system zlib's, then, when the
      * search asks for them, zlib 1.0's without and with the cap */
     static const uint8_t COMMON_LEVELS[3] = { 6, 9, 1 };
-    for (int e = 0; e < 5; e++) {
+    for (int e = 0; e < 6; e++) {
         if (!on_e[e] || !ok_e[e]) continue;
         int nm = nm_e[e], ns = ns_e[e];
         for (int b = 0; b < nb; b++)
@@ -1104,7 +1107,8 @@ int vgz_cursor_check(vgz_cursor *c, const vgz_setting *s, uint32_t kat, char *er
     if (s->engine != VGZ_ENGINE_ZLIB)
         seterr(err, errlen, "deflate: this record's stream was made with %s deflate decisions (%s), whose known-answer check "
                "gave %08x; this build's port of them (zold.c) gives %08x, so it would not make the same bytes: refused",
-               s->engine == VGZ_ENGINE_MSO ? "Microsoft's" : s->engine == VGZ_ENGINE_ZLIB11 ? "zlib 1.1's" : "zlib 1.0's", d, kat, mine);
+               s->engine == VGZ_ENGINE_MSO ? "Microsoft's" : s->engine == VGZ_ENGINE_ZLIB11 ? "zlib 1.1's" :
+               s->engine == VGZ_ENGINE_ZLIB11T ? "zlib 1.1's (truncation every 8192)" : "zlib 1.0's", d, kat, mine);
     else
         seterr(err, errlen, "deflate: this record's stream was made with zlib's deflate (%s) by a zlib whose known-answer check gave "
                "%08x; this build's zlib %s gives %08x, so it would not make the same bytes (the family was checked with zlib %s): "
@@ -1264,6 +1268,7 @@ static int produce(vgz_cursor *c, uint64_t t, char *err, size_t errlen)
         seterr(err, errlen, "deflate: this build's %s%s makes other bytes than the record's in bytes %llu..%llu of a stream "
                "(%s): refused", c->s.engine == VGZ_ENGINE_MSO ? "port of Microsoft's deflate decisions" :
                c->s.engine == VGZ_ENGINE_ZLIB11 ? "port of zlib 1.1's decisions" :
+               c->s.engine == VGZ_ENGINE_ZLIB11T ? "port of zlib 1.1's decisions (truncation every 8192)" :
                c->s.engine != VGZ_ENGINE_ZLIB ? "port of zlib 1.0's decisions" : "zlib ",
                c->s.engine != VGZ_ENGINE_ZLIB ? "" : zlibVersion(), (unsigned long long)lo, (unsigned long long)hi, d);
         return VG_ERR;

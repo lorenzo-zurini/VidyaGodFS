@@ -930,7 +930,9 @@ int vgs_decode_m(const vg_reader *c, const vgs_plan *plan, const char *magic, co
     uint8_t *iz1 = NULL, *iz2 = NULL, *izt = NULL;   /* (arc-oldzip, lzmodel bit 3) */
     /* (lzmodel bit 4, arc-smallclosed2: the zlib family's old engines too, zlib 1.0's and 1.1's: JJ2 2; it was bit 3 on its
      * branch, moved at the merge because arc-oldzip's carried Info-ZIP window took bit 3) */
-    vgz_search *zs = (lzmodel & 16) ? vgz_search_new_flags(VGZ_OLD_ZLIB | VGZ_ZLIB11) : vgz_search_new();
+    /* (lzmodel bit 7, arc-zipmakers2: with bit 4, zlib 1.1's engine with the truncation every 8192 symbols too: JJ2 3) */
+    vgz_search *zs = (lzmodel & 16) ? vgz_search_new_flags(VGZ_OLD_ZLIB | VGZ_ZLIB11 | ((lzmodel & 128) ? VGZ_ZLIB11T : 0u))
+                                    : vgz_search_new();
     cpvec cps = { 0 };
     elayout back;
     memset(&back, 0, sizeof back);
