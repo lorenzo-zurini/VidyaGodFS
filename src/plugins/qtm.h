@@ -56,6 +56,10 @@ int qtm_encode(qtm *q, const uint8_t *dec, uint32_t fsize, const uint8_t *ops, s
  * and Cleary flush it (the bit that names the interval's quarter and the pending bits), into out (room cap: zeros past
  * the stream). Its length, or (size_t)-1. */
 size_t qtm_compress(qtm *q, const uint8_t *dec, uint32_t fsize, const uint8_t *ops, size_t opsn, uint8_t *out, size_t cap);
+/* As qtm_compress, with the payload reaching `slack` zero bits past the decoder's look-ahead (Microsoft's compressor:
+ * 2, qtmenc.h) */
+size_t qtm_compress_x(qtm *q, const uint8_t *dec, uint32_t fsize, const uint8_t *ops, size_t opsn, unsigned slack, uint8_t *out,
+                      size_t cap);
 
 /* The models move on over a frame as its decode moved them, without making its bytes (to reach a later frame). */
 int qtm_skip(qtm *q, const uint8_t *dec, uint32_t fsize, const uint8_t *ops, size_t opsn);

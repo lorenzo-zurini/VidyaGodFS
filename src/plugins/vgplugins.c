@@ -721,6 +721,9 @@ extern const vg_plugin vg_plugin_mw2pack4;
 extern const vg_plugin vg_plugin_iscab4;
 extern const vg_plugin vg_plugin_iscab5;
 /* (end arc-iscab) */
+/* arc-quantum */
+extern const vg_plugin vg_plugin_cab14;
+/* (end arc-quantum) */
 /* (end archives-1221) */
 const vg_plugin *const vg_plugins[] = {
     &vg_plugin_acbao,
@@ -788,6 +791,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_cab11,
     &vg_plugin_cab12,
     &vg_plugin_cab13,
+    &vg_plugin_cab14,
     &vg_plugin_casc,
     &vg_plugin_casc2,
     &vg_plugin_ccd,
