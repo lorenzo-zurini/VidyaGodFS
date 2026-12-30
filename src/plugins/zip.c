@@ -1266,6 +1266,7 @@ static const unsigned char MAGIC8[8] = { 'V', 'G', 'Z', 'I', 'P', 'R', 'C', '8' 
 static const unsigned char MAGIC9[8] = { 'V', 'G', 'Z', 'I', 'P', 'R', 'C', '9' };   /* (arc-deflatezoo: ZIP/9) */
 static const unsigned char MAGIC10[8] = { 'V', 'G', 'Z', 'I', 'P', 'R', '1', '0' };  /* (arc-oldzip: ZIP/10) */
 static const unsigned char MAGIC11[8] = { 'V', 'G', 'Z', 'I', 'P', 'R', '1', '1' };  /* (arc-zipmakers: ZIP/11) */
+static const unsigned char MAGIC12[8] = { 'V', 'G', 'Z', 'I', 'P', 'R', '1', '2' };  /* (arc-zipmakers2: ZIP/12) */
 #define CIPHER_STEP (64u << 10)   /* (version 4) a cipher's state kept every this many encrypted bytes (whole blocks) */
 #define MAX_KEYS 255u
 
@@ -1286,6 +1287,7 @@ typedef struct z2index {
     int v9;                    /* a ZIP 9 record: and family units of engine 3 (Microsoft's deflate) */
     int v10;                   /* (arc-oldzip) a ZIP 10 (or ZIP 11) record: and Info-ZIP units of body version 2 (WinZip's), carried */
     int v11;                   /* (arc-zipmakers) a ZIP 11 record: and miniz's units (kind 9) */
+    int v12;                   /* (arc-zipmakers2) a ZIP 12 record: and Cloudflare's zlib units (kind 10) */
     z2s *s;
     vgd_checkpoint *cp;
     uint32_t nkeys;
@@ -1370,7 +1372,7 @@ static void put_index2(vbuf *b, const z2index *x, int ver)
         }
     }
     unsigned char t[TRAILER2];
-    memcpy(t, ver >= 11 ? MAGIC11 : ver >= 10 ? MAGIC10 : ver >= 9 ? MAGIC9 : ver >= 8 ? MAGIC8 : ver >= 6 ? MAGIC6 : ver >= 5 ? MAGIC5 : ver >= 4 ? MAGIC4 : ver == 3 ? MAGIC3 : MAGIC2, 8);
+    memcpy(t, ver >= 12 ? MAGIC12 : ver >= 11 ? MAGIC11 : ver >= 10 ? MAGIC10 : ver >= 9 ? MAGIC9 : ver >= 8 ? MAGIC8 : ver >= 6 ? MAGIC6 : ver >= 5 ? MAGIC5 : ver >= 4 ? MAGIC4 : ver == 3 ? MAGIC3 : MAGIC2, 8);
     wr64(t + 8, x->container_size); wr64(t + 16, x->content_size); wr64(t + 24, x->index_at); wr64(t + 32, b->n - start);
     vb_put(b, t, TRAILER2);
 }
@@ -1382,7 +1384,8 @@ static int read_trailer2(const vg_reader *record, z2index *x, int want, char *er
     unsigned char t[TRAILER2];
     memset(x, 0, sizeof *x);
     int ok = record->size >= TRAILER2 && rd(record, record->size - TRAILER2, t, TRAILER2) == VG_OK;
-    if (want == 11) ok = ok && memcmp(t, MAGIC11, 8) == 0;
+    if (want == 12) ok = ok && memcmp(t, MAGIC12, 8) == 0;
+    else if (want == 11) ok = ok && memcmp(t, MAGIC11, 8) == 0;
     else if (want == 10) ok = ok && memcmp(t, MAGIC10, 8) == 0;
     else if (want == 9) ok = ok && memcmp(t, MAGIC9, 8) == 0;
     else if (want == 8) ok = ok && memcmp(t, MAGIC8, 8) == 0;
@@ -1391,7 +1394,7 @@ static int read_trailer2(const vg_reader *record, z2index *x, int want, char *er
     else if (want == 4) ok = ok && memcmp(t, MAGIC4, 8) == 0;
     else ok = ok && (memcmp(t, MAGIC2, 8) == 0 || memcmp(t, MAGIC3, 8) == 0);
     if (!ok) {
-        seterr(err, errlen, want == 11 ? "zip: the record is not a ZIP 11 record" : want == 10 ? "zip: the record is not a ZIP 10 record" : want == 9 ? "zip: the record is not a ZIP 9 record" : want == 8 ? "zip: the record is not a ZIP 8 record" : want == 6 ? "zip: the record is not a ZIP 6 record" : want == 5 ? "zip: the record is not a ZIP 5 record" : want == 4 ? "zip: the record is not a ZIP 4 record" :
+        seterr(err, errlen, want == 12 ? "zip: the record is not a ZIP 12 record" : want == 11 ? "zip: the record is not a ZIP 11 record" : want == 10 ? "zip: the record is not a ZIP 10 record" : want == 9 ? "zip: the record is not a ZIP 9 record" : want == 8 ? "zip: the record is not a ZIP 8 record" : want == 6 ? "zip: the record is not a ZIP 6 record" : want == 5 ? "zip: the record is not a ZIP 5 record" : want == 4 ? "zip: the record is not a ZIP 4 record" :
                "zip: the record is not a ZIP 2 or ZIP 3 record");
         return VG_ERR;
     }
@@ -1403,6 +1406,7 @@ static int read_trailer2(const vg_reader *record, z2index *x, int want, char *er
     x->v9 = want >= 9;
     x->v10 = want >= 10;
     x->v11 = want >= 11;
+    x->v12 = want >= 12;
     x->container_size = rd64(t + 8); x->content_size = rd64(t + 16); x->index_at = rd64(t + 24); x->index_n = rd64(t + 32);
     if (x->index_at > record->size - TRAILER2 || x->index_n != record->size - TRAILER2 - x->index_at) {
         seterr(err, errlen, "zip: the record's index does not fit it"); return VG_ERR;
@@ -1754,7 +1758,7 @@ static int zip_decode_v(const vg_reader *c, vg_writer *content_out, vg_writer *r
     zarc z;
     if (zparse(&z, c, NULL, ver, err, errlen) != VG_OK) return VG_ERR;
     int v3 = ver >= 3 && ver < 5, v4 = ver >= 4, v5 = ver >= 5;   /* (v3: a stream may be RAW; never in version 5) */
-    int layout = ver >= 11 ? 11 : ver >= 10 ? 10 : ver >= 9 ? 9 : ver >= 8 ? 8 : ver >= 6 ? 6 : v5 ? 5 : v4 ? 4 : 0;   /* (the record's trailer the read back wants) */
+    int layout = ver >= 12 ? 12 : ver >= 11 ? 11 : ver >= 10 ? 10 : ver >= 9 ? 9 : ver >= 8 ? 8 : ver >= 6 ? 6 : v5 ? 5 : v4 ? 4 : 0;   /* (the record's trailer the read back wants) */
     counted cc = { content_out, 0 }, rc_ = { record_out, 0 };
     vg_writer content_w = { &cc, counted_write }, record_w = { &rc_, counted_write };
     vg_writer *content = &content_w, *record = &record_w;
@@ -1776,6 +1780,7 @@ static int zip_decode_v(const vg_reader *c, vg_writer *content_out, vg_writer *r
     if (!buf || !S || !zs || (ver >= 10 && (!izimg || !izimg2))) { seterr(err, errlen, "zip: out of memory"); goto done; }
     uint64_t pos = 0, rec_at = 0;
     int mz_late = 0;   /* (version 11) a stream before was made by an exact encoder other than miniz's and the family */
+    int cf_first = 0;  /* (version 12) the stream before was Cloudflare's zlib's */
     for (uint64_t i = 0; i < z.ns; ++i) {
         const zstream *s = &z.s[i];
         if (copy_range(c, pos, s->data_at - pos, content, buf, bufn) != VG_OK) { seterr(err, errlen, "zip: the content cannot be written"); goto done; }
@@ -1808,7 +1813,10 @@ static int zip_decode_v(const vg_reader *c, vg_writer *content_out, vg_writer *r
         int dr_ok = 1;
         /* (version 5: the zlib family or nothing) */
         /* (version 11) miniz's tried early while the streams before were miniz's or the family's, else last */
-        int dres = ver >= 11 ? vgu_decode_exact_with(&a, VGU_X_7Z | VGU_X_GO | VGU_X_IZIP | VGU_X_WZ | VGU_X_IZ13C | VGU_X_MZ | (mz_late ? VGU_X_MZ_LAST : 0), &res, why, sizeof why)
+        /* (version 12) and Cloudflare's zlib, last, or first while the stream before was its */
+        int dres = ver >= 12 ? vgu_decode_exact_with(&a, VGU_X_7Z | VGU_X_GO | VGU_X_IZIP | VGU_X_WZ | VGU_X_IZ13C | VGU_X_MZ | (mz_late ? VGU_X_MZ_LAST : 0) |
+                                                        VGU_X_CFZ | (cf_first ? VGU_X_CFZ_FIRST : 0), &res, why, sizeof why)
+                 : ver >= 11 ? vgu_decode_exact_with(&a, VGU_X_7Z | VGU_X_GO | VGU_X_IZIP | VGU_X_WZ | VGU_X_IZ13C | VGU_X_MZ | (mz_late ? VGU_X_MZ_LAST : 0), &res, why, sizeof why)
                  : ver >= 10 ? vgu_decode_exact_with(&a, VGU_X_7Z | VGU_X_GO | VGU_X_IZIP | VGU_X_WZ, &res, why, sizeof why)
                  : ver >= 8 ? vgu_decode_exact_with(&a, VGU_X_7Z | VGU_X_GO | VGU_X_IZIP, &res, why, sizeof why)
                  : ver >= 6 ? vgu_decode_exact_7z(&a, &res, why, sizeof why)
@@ -1837,6 +1845,7 @@ static int zip_decode_v(const vg_reader *c, vg_writer *content_out, vg_writer *r
         }
         if (res.kind == VGU_MINIZ) mz_late = 0;
         else if (res.kind != VGU_FAMILY) mz_late = 1;
+        if (res.kind != VGU_FAMILY) cf_first = res.kind == VGU_CFZ;
         if (res.produced != s->usize) {
             seterr(err, errlen, "zip: the stream at byte %llu inflates to %llu bytes, its header says %llu",
                    (unsigned long long)s->data_at, (unsigned long long)res.produced, (unsigned long long)s->usize);
@@ -1895,7 +1904,7 @@ static int zip_decode_v(const vg_reader *c, vg_writer *content_out, vg_writer *r
         vg_reader back_r = { &ms, rec_at + ix.n, memspan_read };
         if (load_index2(&back_r, z.content_size, layout, &back, err, errlen) != VG_OK) goto done;
         vbuf again = { 0 };
-        put_index2(&again, &back, ver >= 11 ? 11 : ver >= 10 ? 10 : ver >= 9 ? 9 : ver >= 8 ? 8 : ver >= 6 ? 6 : v5 ? 5 : v4 ? 4 : back.v3 ? 3 : 2);
+        put_index2(&again, &back, ver >= 12 ? 12 : ver >= 11 ? 11 : ver >= 10 ? 10 : ver >= 9 ? 9 : ver >= 8 ? 8 : ver >= 6 ? 6 : v5 ? 5 : v4 ? 4 : back.v3 ? 3 : 2);
         int same = !again.oom && again.n == ix.n && memcmp(again.p, ix.p, ix.n) == 0 && back.ncp == cps.n && back.ncs == ncs &&
                    back.nd == x.nd;
         free(again.p);
@@ -2019,7 +2028,7 @@ static void *encoder_open_v(const vg_reader *content, const vg_reader *record, i
         unsigned char kind = 0;
         if (e->x.v5 && (rd(record, s->rec_at, &kind, 1) != VG_OK ||
                         (kind != VGU_FAMILY && !(e->x.v6 && kind == VGU_7ZX) && !(e->x.v8 && (kind == VGU_GOFL || kind == VGU_IZIP)) &&
-                         !(e->x.v11 && kind == VGU_MINIZ)))) {
+                         !(e->x.v11 && kind == VGU_MINIZ) && !(e->x.v12 && kind == VGU_CFZ)))) {
             /* (ZIP 5) only the zlib family's units, (ZIP 6) and 7-Zip's exact ones: a token, model or 7-Zip emulation
              * unit is a fallback, never closed here */
             if (e->x.v6)
@@ -2119,7 +2128,8 @@ static int open_unit(zenc2 *e, uint64_t lo, char *err, size_t errlen)
         /* (ZIP 10) an Info-ZIP unit of body version 2 is carried: its window is the one the streams before it left */
         unsigned char kb[2];
         if (rd(e->record, s->rec_at, kb, 2) != VG_OK) { seterr(err, errlen, "zip: the record does not read"); return VG_ERR; }
-        if (kb[0] == VGU_IZIP && kb[1] == 2) {
+        /* (ZIP 12) and a Cloudflare zlib unit whose window is carried: the same image (zcf.h) */
+        if ((kb[0] == VGU_IZIP && kb[1] == 2) || (e->x.v12 && kb[0] == VGU_CFZ)) {
             /* (mode 1 only: ZIP 10 never writes mode 2, the streams made twice over) */
             int m = vgu_iz_carried(e->record, s->rec_at, s->rec_at + s->rec_n - s->hdr - s->tail);
             if (m != 1 && m != 0) { seterr(err, errlen, "zip: the stream at byte %llu is an Info-ZIP unit whose window is carried in mode %d, which ZIP never writes", (unsigned long long)s->data_at, m); return VG_ERR; }
@@ -2564,4 +2574,48 @@ const vg_plugin vg_plugin_zip11 = {
     zip7_recognise, zip7_list, zip11_decode, zip11_encoded_size, zip11_encoder_open, zip2_encode, zip2_encoder_close,
     0, NULL, NULL, NULL, NULL   /* no side inputs */,
     .record_kept = zip11_record_kept
+};
+
+/* VERSION 12 (arc-zipmakers2, 30 December): version 11 (every exact path of versions 5 to 11: stored members, the zlib
+ * family with its engine 3, 7-Zip's Deflate, Go's compress/flate, miniz's tdefl, Info-ZIP's deflate, Tribes' Info-ZIP
+ * setting and WinZip's with the window carried, damaged members as "<path>.deflate", the game keys, zip64, descriptors,
+ * bytes before the archive, unknown keys and methods refused, the cut-short refusal) and one more exact deflate encoder,
+ * CLOUDFLARE'S ZLIB fork (zcf.h, deflate.h's VGU_X_CFZ: unit kind 10), tried after every other encoder (but miniz when it
+ * comes last), or right after the family while the stream before was its.
+ * WHAT MADE THEM. fastutil 8.5.15's jar (VidyaGodLibraries/javalibs; Bnd under JDK 21.0.2, "Oracle Corporation", 2024): its
+ * 12,901 deflated members are none of zlib's, zlib-ng's (2.0.7 to 2.2.4), Intel's zlib's or the other encoders'; built as
+ * an oracle, Cloudflare's fork (branch gcc.amd64) at level 6 makes 12,841 of them, and all 12,901 when longest_match's
+ * nice length is not cut to the lookahead and one deflater serves the whole jar (java.util.zip's ZipOutputStream resets
+ * it between entries and keeps its window), so a member's last matches compare the bytes the members before left past
+ * its end. That window is the one Info-ZIP's reads and slides leave (zcf.h), so it is version 10's carried image (izimg):
+ * no new state. fastutil 8.5.18's jar (JDK 24.0.1): 12,979 of 12,981 (two members differ mid-stream): refused.
+ * THE RECORD, layout ZIP/12, is ZIP/11's with the trailer "VGZIPR12" and units that may be of kind 10 (varints: the
+ * fork's version, level, windowBits, memLevel, strategy, nocap, carried, the stream's two sizes). Only version 12 closes
+ * ZIP/12 records; a kind 10 unit in an older layout is refused. Seeking in a kind 10 unit: the stream is made from its
+ * start (or from the cursor's copies of the fork's state, kept every MiB of output); no restart point inside a stream.
+ * record_kept: 0 for every kind it writes (2, 5, 6, 7, 9 and 10). Recognition and listing are version 11's. */
+static int zip12_decode(const vg_reader *c, vg_writer *content, vg_writer *record, char *err, size_t errlen)
+{
+    uint64_t need;
+    if (zip_cut(c, &need)) { vg_cut_short(err, errlen, need, c->size); return VG_ERR; }
+    return zip_decode_v(c, content, record, 12, err, errlen);
+}
+static uint64_t zip12_encoded_size(const vg_reader *content, const vg_reader *record, char *err, size_t errlen)
+{
+    return encoded_size_v(content, record, 12, err, errlen);
+}
+static void *zip12_encoder_open(const vg_reader *content, const vg_reader *record, char *err, size_t errlen)
+{
+    return encoder_open_v(content, record, 12, err, errlen);
+}
+static uint64_t zip12_record_kept(const vg_reader *record) { return zip2_kept(record, 12); }
+
+const vg_plugin vg_plugin_zip12 = {
+    VG_PLUGIN_ABI, "ZIP", 12,
+    "PKZIP archive as version 11 (no fallback, cut short refused), each deflate stream made again exactly by the zlib "
+    "family, 7-Zip's Deflate, Go's compress/flate, miniz's tdefl, Info-ZIP's deflate, WinZip's or Cloudflare's zlib fork "
+    "(java.util.zip jars), or the archive refused",
+    zip7_recognise, zip7_list, zip12_decode, zip12_encoded_size, zip12_encoder_open, zip2_encode, zip2_encoder_close,
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = zip12_record_kept
 };

@@ -728,6 +728,11 @@ extern const vg_plugin vg_plugin_cab14;
 extern const vg_plugin vg_plugin_uepak7;
 extern const vg_plugin vg_plugin_iostore3;
 /* (end arc-oodle-e) */
+/* arc-zipmakers2 */
+extern const vg_plugin vg_plugin_jj23;
+extern const vg_plugin vg_plugin_wise5;
+extern const vg_plugin vg_plugin_zip12;
+/* (end arc-zipmakers2) */
 /* (end archives-1221) */
 const vg_plugin *const vg_plugins[] = {
     &vg_plugin_acbao,
@@ -974,6 +979,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_jimage,
     &vg_plugin_jj2,
     &vg_plugin_jj22,
+    &vg_plugin_jj23,
     &vg_plugin_jsrfmult,
     &vg_plugin_jz2pak,
     &vg_plugin_lgres,
@@ -1197,6 +1203,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_wise2,
     &vg_plugin_wise3,
     &vg_plugin_wise4,
+    &vg_plugin_wise5,
     &vg_plugin_wocmp,
     &vg_plugin_wogbin,
     &vg_plugin_wolfaud,
@@ -1243,6 +1250,7 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_zip9,
     &vg_plugin_zip10,
     &vg_plugin_zip11,
+    &vg_plugin_zip12,
     &vg_plugin_ziploc,
     &vg_plugin_ziploc2,
     &vg_plugin_zipseq,

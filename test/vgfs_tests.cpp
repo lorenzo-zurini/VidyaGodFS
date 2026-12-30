@@ -40,6 +40,8 @@
 #include "dmz.h"   // (arc-zipmakers: ZIP 11's host case makes miniz streams)
 #include "zold.h"
 #include "z093.h"   // (arc-iscab: ISCAB 5's host case makes a zlib 0.93 stream)
+
+#include "zcf.h"   // (arc-zipmakers2: ZIP 12's host case makes Cloudflare zlib streams)
 #include "d7zx.h"
 #include "vgdeltaplugin.h"
 #include "vgseg.h"
@@ -3128,10 +3130,10 @@ TEST(record_kept_segrec_counts_keep_and_the_plugins_kinds) {
 }
 
 TEST(record_kept_deflate_units_by_their_kind) {
-    for (uint8_t K = 0; K < 11; ++K) {   // (arc-deflatezoo: kinds 6 Go, 7 Info-ZIP and 8 Microsoft's MSZIP are exact too; arc-zipmakers: and 9, miniz's; 10 is no kind)
+    for (uint8_t K = 0; K < 12; ++K) {   // (arc-deflatezoo: kinds 6 Go, 7 Info-ZIP and 8 Microsoft's MSZIP are exact too; arc-zipmakers: and 9, miniz's; arc-zipmakers2: and 10, Cloudflare's zlib; 11 is no kind)
         std::vector<uint8_t> U = { 0, 0, K, 9, 9, 9, 9 };
         vg_reader R = rkReader(U);
-        const uint64_t Want = (K == VGU_FAMILY || K == VGU_7ZX || K == VGU_GOFL || K == VGU_IZIP || K == VGU_MSZIP || K == VGU_MINIZ) ? 0
+        const uint64_t Want = (K == VGU_FAMILY || K == VGU_7ZX || K == VGU_GOFL || K == VGU_IZIP || K == VGU_MSZIP || K == VGU_MINIZ || K == VGU_CFZ) ? 0
                             : (K == VGU_TOKENS || K == VGU_MODEL || K == VGU_7Z) ? 5 : UINT64_MAX;
         CHECK(vgu_record_kept(&R, 2, 5) == Want);
         CHECK(vgu_record_kept(&R, 2, 0) == UINT64_MAX);                        // no unit
@@ -22226,5 +22228,160 @@ TEST(arc_oodle_e_uepak7_and_iostore3_exact_or_refused_through_the_host) {
         auto Oi = plugins::CodedSource(*P, std::make_shared<MemByteSource>(Ci.B), std::make_shared<MemByteSource>(Ri.B), Err, Sides);
         std::vector<uint8_t> Gi(Ucas.size());
         CHECK(Oi && Oi->size() == Ucas.size() && Oi->preadAll(Gi.data(), Gi.size(), 0) && Gi == Ucas);
+    }
+}
+
+
+// ==========================================================================
+// arc-zipmakers2 (12-30): ZIP 12 (Cloudflare's zlib fork, zcf.h, a deflater reused from member to member), JJ2 3 (zlib 1.1
+// with the block truncation every 8192 symbols, zfamily.h's engine 5) and WISE 5 (Wise's deflate with the window of the
+// files before without the last few) through the host: listed, decoded and rebuilt by CodedSource, record_kept 0, and the
+// versions before refuse each.
+// ==========================================================================
+TEST(arc_zipmakers2_zip12_jj23_wise5_through_the_host) {
+    std::mt19937 R(1230);
+    std::string T;
+    static const char *const W[] = { "fastutil ", "map ", "int ", "long ", "AVL ", "tree ", "submap ", "", "java/lang/", "\x0d" };   /* (7: four zero bytes) */
+    while (T.size() < 200000) { const unsigned K = R() % 10; if (K == 7) T.append(4, '\0'); else T += W[K]; }
+    auto L16 = [](std::vector<uint8_t> &V, unsigned Y) { V.push_back(uint8_t(Y)); V.push_back(uint8_t(Y >> 8)); };
+    auto L32 = [](std::vector<uint8_t> &V, uint32_t Y) { for (int I = 0; I < 4; ++I) V.push_back(uint8_t(Y >> (8 * I))); };
+    // ZIP 12: A (40000 bytes) then B, a slice of A whose stream needs the window A left past B's end and the uncut nice length
+    {
+        auto Cf = [&](size_t At, size_t N, const uint8_t *Win, uint8_t *After, int Nocap) {
+            std::vector<uint8_t> O(N + N / 2 + 1024);
+            vgzcf *H = vgzcf_new(6, 15, 8, 0, Nocap, Win);
+            const unsigned char *Ip = (const unsigned char *)T.data() + At; unsigned In = unsigned(N), On = unsigned(O.size()); unsigned char *Op = O.data();
+            if (H) vgzcf_deflate(H, &Ip, &In, &Op, &On, 4);
+            O.resize(H ? size_t(Op - O.data()) : 0);
+            if (H && After) std::memcpy(After, vgzcf_window(H), VGZCF_WINDOW);
+            vgzcf_free(H);
+            return O;
+        };
+        std::vector<uint8_t> Wa(VGZCF_WINDOW);
+        const std::vector<uint8_t> Sa = Cf(0, 40000, nullptr, Wa.data(), 1);
+        size_t Bl = 0;
+        std::vector<uint8_t> Sb;
+        for (size_t L = 600; L < 6000 && !Bl; L += 7) {
+            std::vector<uint8_t> B1 = Cf(1000, L, Wa.data(), nullptr, 1), B0 = Cf(1000, L, nullptr, nullptr, 1), Bc = Cf(1000, L, Wa.data(), nullptr, 0);
+            if (B1 != B0 && B1 != Bc) { Bl = L; Sb = B1; }
+        }
+        CHECK(Bl != 0);
+        struct Ent { std::string Name; size_t At, N; const std::vector<uint8_t> *S; };
+        const std::vector<Ent> Es = { { "it/A.class", 0, 40000, &Sa }, { "it/B.class", 1000, Bl, &Sb } };
+        std::vector<uint8_t> Z, Cd;
+        for (const Ent &E : Es) {
+            const uint32_t At = uint32_t(Z.size()), Crc = uint32_t(crc32(0, (const Bytef *)T.data() + E.At, uInt(E.N)));
+            L32(Z, 0x04034b50); L16(Z, 20); L16(Z, 0); L16(Z, 8); L16(Z, 0x993b); L16(Z, 0x5d54); L32(Z, Crc);
+            L32(Z, uint32_t(E.S->size())); L32(Z, uint32_t(E.N)); L16(Z, unsigned(E.Name.size())); L16(Z, 0);
+            Z.insert(Z.end(), E.Name.begin(), E.Name.end()); Z.insert(Z.end(), E.S->begin(), E.S->end());
+            L32(Cd, 0x02014b50); L16(Cd, 20); L16(Cd, 20); L16(Cd, 0); L16(Cd, 8); L16(Cd, 0x993b); L16(Cd, 0x5d54);
+            L32(Cd, Crc); L32(Cd, uint32_t(E.S->size())); L32(Cd, uint32_t(E.N)); L16(Cd, unsigned(E.Name.size()));
+            L16(Cd, 0); L16(Cd, 0); L16(Cd, 0); L16(Cd, 0); L32(Cd, 0); L32(Cd, At);
+            Cd.insert(Cd.end(), E.Name.begin(), E.Name.end());
+        }
+        const uint32_t CdAt = uint32_t(Z.size());
+        Z.insert(Z.end(), Cd.begin(), Cd.end());
+        L32(Z, 0x06054b50); L16(Z, 0); L16(Z, 0); L16(Z, 2); L16(Z, 2); L32(Z, uint32_t(Cd.size())); L32(Z, CdAt); L16(Z, 0);
+        NxCoded Y = NxRound("ZIP", 12, Z);
+        CHECK(Y.Ok && Y.R.size() < 400 && Y.R.size() >= 40 && std::memcmp(Y.R.data() + Y.R.size() - 40, "VGZIPR12", 8) == 0);
+        const plugins::Member *Mb = NxFind(Y.Ms, "it/B.class");
+        CHECK(Mb && Mb->where == VG_IN_CONTENT && Mb->size == Bl && std::memcmp(Y.C.data() + Mb->extents[0].at, T.data() + 1000, Bl) == 0);
+        const vg_plugin *Z12 = plugins::Find("ZIP", 12), *Z11 = plugins::Find("ZIP", 11);
+        CHECK(Z12 && Z12->record_kept);
+        if (Z12 && Z12->record_kept) { vg_reader Rr = PcReader(Y.R); CHECK(Z12->record_kept(&Rr) == 0); }
+        vg_reader Rd = PcReader(Z);
+        PcW Cw, Rw; vg_writer CW{ &Cw, PcW::Put }, RW{ &Rw, PcW::Put };
+        char E[256] = "";
+        CHECK(Z11 && Z11->decode(&Rd, &CW, &RW, E, sizeof E) == VG_ERR && std::strstr(E, "no setting of the zlib family"));
+    }
+    // JJ2 3: a music file whose one stream zlib 1.1 with TRUNCATE_BLOCK made (blocks cut at 8192 symbols)
+    {
+        std::vector<uint8_t> Dec(120000);
+        uint32_t X = 12345;
+        for (size_t I = 0; I < Dec.size();) {
+            for (int K = 0; K < 3 && I < Dec.size(); K++) { X ^= X << 13; X ^= X >> 17; X ^= X << 5; Dec[I++] = uint8_t(X >> 24); }
+            X ^= X << 13; X ^= X >> 17; X ^= X << 5;
+            size_t L = 12 + (X >> 8) % 30, D = 1 + (X >> 16) % (I < 20000 ? I : 20000);
+            if (D > I) continue;
+            for (size_t K = 0; K < L && I < Dec.size(); K++, I++) Dec[I] = Dec[I - D];
+        }
+        std::vector<uint8_t> Zs = { 0x78, 0xDA }, O(Dec.size() * 2);
+        vgzold *H = vgzold_new_ex3(9, 15, 8, 0, 1, 0, 0, 1, 1);
+        const unsigned char *Ip = Dec.data(); unsigned In = unsigned(Dec.size()), On = unsigned(O.size()); unsigned char *Op = O.data();
+        if (H) vgzold_deflate(H, &Ip, &In, &Op, &On, 4);
+        vgzold_free(H);
+        Zs.insert(Zs.end(), O.data(), Op);
+        const uint32_t Ad = uint32_t(adler32(0, Dec.data(), uInt(Dec.size())));
+        for (int K = 3; K >= 0; --K) Zs.push_back(uint8_t(Ad >> (8 * K)));
+        CHECK(Zs.size() == 23858u + 6 && uint32_t(crc32(0, Zs.data() + 2, 23858)) == 0xf48ed503u);
+        std::vector<uint8_t> F = { 'M', 'U', 'S', 'E' };
+        auto W32 = [&](uint32_t V) { for (int K = 0; K < 4; ++K) F.push_back(uint8_t(V >> (8 * K))); };
+        W32(0xAFBEADDE); W32(uint32_t(24 + Zs.size())); W32(0x55AA55AA); W32(uint32_t(Zs.size())); W32(uint32_t(Dec.size()));
+        F.insert(F.end(), Zs.begin(), Zs.end());
+        NxCoded J = NxRound("JJ2", 3, F);
+        CHECK(J.Ok && J.C == Dec && J.Ms.size() == 1);
+        const vg_plugin *J3 = plugins::Find("JJ2", 3), *J2 = plugins::Find("JJ2", 2);
+        CHECK(J3 && J2);
+        if (J3 && J2) {
+            vg_reader Rr = PcReader(J.R);
+            CHECK(J3->record_kept(&Rr) == 0);
+            vg_reader Rd = PcReader(F);
+            PcW Cw, Rw; vg_writer CW{ &Cw, PcW::Put }, RW{ &Rw, PcW::Put };
+            char E[256] = "";
+            CHECK(J2->decode(&Rd, &CW, &RW, E, sizeof E) == VG_ERR);
+        }
+    }
+    // WISE 5: a Wise installer (Wise 8's configuration) whose last file, a prefix of its second, was compressed right after
+    // the second (its window), though two more files are stored between them; WISE 4 refuses it
+    {
+        const dizip_params Wp = { 3, 15, 15, 1, 0, 0, 1, 0, 0, 4, 6, 32, 32 };
+        struct Pl { const uint8_t *D; size_t At, End; static int Fn(void *C, uint8_t *B, size_t N) { Pl *P = (Pl *)C; if (N > P->End - P->At) return -1; std::memcpy(B, P->D + P->At, N); P->At += N; return 0; } };
+        auto WEnc = [&](const std::vector<uint8_t> &S, std::vector<uint8_t> &Win) {
+            Pl P{ S.data(), 0, S.size() };
+            std::vector<uint8_t> O;
+            dizip *E = dizip_new(&Wp, S.size(), Win.data(), Pl::Fn, &P);
+            const uint8_t *Q; size_t K;
+            while (E && dizip_more(E, &Q, &K) == 1) O.insert(O.end(), Q, Q + K);
+            if (E) std::memcpy(Win.data(), dizip_window(E), DIZIP_WINDOW);
+            dizip_free(E);
+            return O;
+        };
+        std::vector<uint8_t> Fz(600), F0(T.begin() + 3000, T.begin() + 43000), F1(20000), F2(30000);
+        for (auto &C : Fz) C = uint8_t(R()); for (auto &C : F1) C = uint8_t(R()); for (auto &C : F2) C = uint8_t(R());
+        std::vector<std::vector<uint8_t>> Fs, Ss;
+        for (size_t L = 900; L < 9000 && Fs.empty(); L += 37) {
+            std::vector<uint8_t> F3(F0.begin(), F0.begin() + long(L));
+            std::vector<uint8_t> Win(DIZIP_WINDOW, 0), W0, W01;
+            std::vector<uint8_t> Sz = WEnc(Fz, Win), S0 = WEnc(F0, Win);
+            W0 = Win;
+            std::vector<uint8_t> S1 = WEnc(F1, Win);
+            W01 = Win;
+            std::vector<uint8_t> S2 = WEnc(F2, Win), Wm = Win;
+            std::vector<uint8_t> Wt = W0, S3 = WEnc(F3, Wt);
+            Wt = Wm; std::vector<uint8_t> O1 = WEnc(F3, Wt);
+            Wt = W01; std::vector<uint8_t> O01 = WEnc(F3, Wt);
+            Wt.assign(DIZIP_WINDOW, 0); std::vector<uint8_t> Oz = WEnc(F3, Wt);
+            if (S3 != O1 && S3 != O01 && S3 != Oz) { Fs = { Fz, F0, F1, F2, F3 }; Ss = { Sz, S0, S1, S2, S3 }; }
+        }
+        CHECK(!Fs.empty());
+        if (!Fs.empty()) {
+            std::vector<uint8_t> F = AiPe(1500);
+            for (int I = 0; I < 80; ++I) F.push_back(uint8_t(I));
+            for (char C : std::string("MS Sans Serif")) F.push_back(uint8_t(C));
+            F.push_back(0);
+            for (size_t I = 0; I < Fs.size(); ++I) {
+                F.insert(F.end(), Ss[I].begin(), Ss[I].end());
+                L32(F, uint32_t(crc32(0, Fs[I].data(), uInt(Fs[I].size()))));
+            }
+            NxCoded Wn = NxRound("WISE", 5, F);
+            const plugins::Member *M4 = NxFind(Wn.Ms, "0004.bin");
+            CHECK(Wn.Ok && M4 && M4->size == Fs[4].size() && std::memcmp(Wn.C.data() + M4->extents[0].at, Fs[4].data(), Fs[4].size()) == 0);
+            const vg_plugin *W5 = plugins::Find("WISE", 5), *W4 = plugins::Find("WISE", 4);
+            if (W5 && W5->record_kept) { vg_reader Rr = PcReader(Wn.R); CHECK(W5->record_kept(&Rr) == 0); }
+            vg_reader Rd = PcReader(F);
+            PcW Cw, Rw; vg_writer CW{ &Cw, PcW::Put }, RW{ &Rw, PcW::Put };
+            char E[256] = "";
+            CHECK(W4 && W4->decode(&Rd, &CW, &RW, E, sizeof E) == VG_ERR);
+        }
     }
 }

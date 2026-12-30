@@ -170,8 +170,14 @@ int vgd_cursor_read(vgd_cursor *c, uint64_t off, void *buf, size_t n, char *err,
  * bit; then 7-Zip's emulation (d7z.h, a stream without history), then the model (dmodel.h), and tokens only when the model is not made (a stream past its limits, or one it does not
  * code smaller than tokens). Builds before kind 3 (or 4) refuse a record that has one (vgu_check). The container keeps, per
  * unit, where its record bytes are, its range's size and its stream's size (the tail is the difference), and a token
- * unit's checkpoints. */
-enum { VGU_TOKENS = 1, VGU_FAMILY = 2, VGU_MODEL = 3, VGU_7Z = 4, VGU_7ZX = 5, VGU_GOFL = 6, VGU_IZIP = 7, VGU_MSZIP = 8, VGU_MINIZ = 9 };
+ * unit's checkpoints.
+ *   10 VGU_CFZ     (arc-zipmakers2, 12-30) a stream Cloudflare's zlib fork made, made again EXACTLY from its content (zcf.h):
+ *                  the body is varints VGZCF_VERSION, level, windowBits, memLevel, strategy, nocap (1: longest_match's nice
+ *                  length not cut to the lookahead), carried (1: the window starts as the image the container's streams
+ *                  before left, vgu_unit.izwindow; 0: zeros), the content and stream sizes; then the tail. Parameters only.
+ */
+enum { VGU_TOKENS = 1, VGU_FAMILY = 2, VGU_MODEL = 3, VGU_7Z = 4, VGU_7ZX = 5, VGU_GOFL = 6, VGU_IZIP = 7, VGU_MSZIP = 8, VGU_MINIZ = 9,
+       VGU_CFZ = 10 };
 
 typedef struct vgz_search vgz_search;   /* zfamily.h */
 
@@ -192,6 +198,9 @@ typedef struct vgu_decode_args {
                                           streams before it left it (dizip_window_after), DIZIP_WINDOW bytes; or NULL */
     const unsigned char *izwindow2;    /* (arc-oldzip, VGU_X_WISEC) the same window when the streams were made twice over
                                           (the first pass's window carried into the second: carried mode 2); or NULL */
+    const unsigned char *const *izback; /* (arc-zipmakers2, VGU_X_WISEB) izback[k]: the mode 1 window as it was before the
+                                          last k + 1 streams were carried into it (carried mode 3 + k); nizback of them */
+    size_t nizback;
 } vgu_decode_args;
 
 typedef struct vgu_decode_result {
@@ -256,6 +265,18 @@ int vgu_decode_exact_7z(const vgu_decode_args *a, vgu_decode_result *res, char *
                            deflate at level 3's configuration (4, 6, 32, 32: Wise 8 and later) and at Wise 7's (32, 128, 258,
                            4096), DEFL_UNDETERM, the window a->izwindow (carried mode 1) and then a->izwindow2 (mode 2), for a
                            stream without history: a kind 7 unit of body version 2; tried after Info-ZIP's other settings */
+#define VGU_X_WISEB 8192u /* (arc-zipmakers2, WISE 5) with VGU_X_WISEC: then Wise's configurations with the window the streams
+                           before left WITHOUT the last 1, 2, ... VGU_IZ_BACK_MAX of them (a->izback): the compiler compressed
+                           this file earlier than it stored it (GameSpy Arcade 2.20's installer: its file 49 was compressed after
+                           its file 33); a kind 7 unit of body version 2 whose carried field is 2 + the streams left out */
+#define VGU_IZ_BACK_MAX 64u
+#define VGU_X_CFZ 16384u /* (arc-zipmakers2, ZIP 12) Cloudflare's zlib fork (zcf.h; java.util.zip on a JDK linked with it: fastutil
+                           8.5.15's jar), for a stream without history: level 6 first, then 9, 1 to 5, 7 and 8, memLevel 8,
+                           windowBits 15, the default strategy, the nice length uncut and then cut, the window a->izwindow
+                           (a reused deflater's, carried from the streams before) and then zeros, each until its first byte
+                           that is not the stream's: a kind 10 unit; tried after every other encoder but miniz-last */
+#define VGU_X_CFZ_FIRST 32768u /* with VGU_X_CFZ: Cloudflare's tried right after the zlib family (a container whose stream before
+                           was Cloudflare's) */
 #define VGU_X_MZ 256u   /* (arc-zipmakers, ZIP 11) miniz's tdefl (dmz.h), for a stream without history: levels 9, 6, 10, 8, 7, 5,
                            4, 3, 2, 1 (both ways: without and with DMZ_FAST) and 0, the default strategy, each until its first
                            byte that is not the stream's: a kind 9 unit; tried after Go's and before Info-ZIP's */
