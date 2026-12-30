@@ -35,6 +35,7 @@
 #include "pluginsource.h"
 #include "dgofl.h"
 #include "dizip.h"
+#include "qtmenc.h"   // (arc-quantum: CAB 14's host case makes Quantum frames with it)
 #include "dmz.h"   // (arc-zipmakers: ZIP 11's host case makes miniz streams)
 #include "zold.h"
 #include "d7zx.h"
@@ -21647,4 +21648,58 @@ TEST(arc_misc5_rnc4_window_edge_through_the_host) {
     PcW Cw, Rw; vg_writer CW{ &Cw, PcW::Put }, RW{ &Rw, PcW::Put };
     char E[256] = "";
     CHECK(P3->decode(&Rd, &CW, &RW, E, sizeof E) == VG_ERR && std::strstr(E, "plugin gap"));
+}
+
+// CAB 14 (src/plugins/cab.c; qtmenc.h; test/plugins/test_cab.c): a cabinet of one Quantum folder (window 2^18, level 2,
+// as MSXML 6's XML_Core.cab), its frames made by qtmenc, goes through the host's List and CodedSource: the member is its
+// bytes, the record names the window and the level only (method 8, layout CAB/14); CAB 13 refuses the cabinet.
+TEST(arc_quantum_cab14_through_the_host) {
+    auto L16 = [](std::vector<uint8_t> &V, unsigned Y) { V.push_back(uint8_t(Y)); V.push_back(uint8_t(Y >> 8)); };
+    auto L32 = [](std::vector<uint8_t> &V, uint32_t Y) { for (int I = 0; I < 4; ++I) V.push_back(uint8_t(Y >> (8 * I))); };
+    std::mt19937 R(14);
+    std::string T;
+    static const char *const W[] = { "<xsl:template ", "match=\"", "msxml6 ", "</xsl:template>\n", "select=\"@*\" ", "Quantum ", "\t", "node() " };
+    while (T.size() < 3 * 32768 + 4321) T += W[R() % 8];
+    T.resize(3 * 32768 + 4321);
+    for (size_t I = 40000; I < 42000; ++I) T[I] = char(R());   // (a stretch no match reaches)
+    qtmenc *Q = qtmenc_new(18, 2);
+    CHECK(Q != nullptr);
+    if (!Q) return;
+    std::vector<uint8_t> Pay;
+    std::vector<std::pair<size_t, size_t>> Blk;
+    std::vector<uint8_t> Out(QTMENC_CAP);
+    for (size_t S = 0; S < T.size(); S += 32768) {
+        const size_t E = std::min(T.size(), S + 32768);
+        size_t N = qtmenc_frame(Q, reinterpret_cast<const uint8_t *>(T.data()) + S, uint32_t(E - S), Out.data(), Out.size());
+        CHECK(N != size_t(-1));
+        if (N == size_t(-1)) { qtmenc_free(Q); return; }
+        Blk.push_back({ N, E - S });
+        Pay.insert(Pay.end(), Out.begin(), Out.begin() + N);
+    }
+    qtmenc_free(Q);
+    std::vector<uint8_t> C;
+    const std::string Nm = "xml\\msxml6.xsl";
+    const uint32_t CoffFiles = 36 + 8, CoffData = CoffFiles + 16 + uint32_t(Nm.size()) + 1;
+    const uint32_t Total = CoffData + uint32_t(Blk.size() * 8 + Pay.size());
+    C.insert(C.end(), { 'M', 'S', 'C', 'F' }); L32(C, 0); L32(C, Total); L32(C, 0); L32(C, CoffFiles); L32(C, 0);
+    C.push_back(3); C.push_back(1); L16(C, 1); L16(C, 1); L16(C, 0); L16(C, 0); L16(C, 0);
+    L32(C, CoffData); L16(C, unsigned(Blk.size())); L16(C, 2 | 2 << 4 | 18 << 8);
+    L32(C, uint32_t(T.size())); L32(C, 0); L16(C, 0); L16(C, 0x3542); L16(C, 0x4000); L16(C, 0x20);
+    C.insert(C.end(), Nm.begin(), Nm.end()); C.push_back(0);
+    size_t Po = 0;
+    for (auto &Bk : Blk) { L32(C, 0); L16(C, unsigned(Bk.first)); L16(C, unsigned(Bk.second)); C.insert(C.end(), Pay.begin() + Po, Pay.begin() + Po + Bk.first); Po += Bk.first; }
+    NxCoded X = NxRound("CAB", 14, C);
+    CHECK(X.Ok);
+    const plugins::Member *Md = NxFind(X.Ms, "xml/msxml6.xsl");
+    CHECK(Md && Md->size == T.size() && Md->extents[0].at + T.size() <= X.C.size() && std::memcmp(X.C.data() + Md->extents[0].at, T.data(), T.size()) == 0);
+    const vg_plugin *C14 = plugins::Find("CAB", 14), *C13 = plugins::Find("CAB", 13);
+    CHECK(C14 && C13);
+    if (!C14 || !C13) return;
+    vg_reader Rr = PcReader(X.R);
+    CHECK(C14->record_kept(&Rr) == 0 && X.R.size() < 200);
+    CHECK(X.R.size() >= 32 && std::memcmp(X.R.data() + X.R.size() - 8, "VGCABIX4", 8) == 0);
+    vg_reader Rd = PcReader(C);
+    PcW Cw, Rw; vg_writer CW{ &Cw, PcW::Put }, RW{ &Rw, PcW::Put };
+    char E[256] = "";
+    CHECK(C13->decode(&Rd, &CW, &RW, E, sizeof E) == VG_ERR && std::strstr(E, "Quantum"));
 }
