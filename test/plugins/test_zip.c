@@ -2814,6 +2814,13 @@ static void case_v12(void)
         CHECK(m1.n == 6055 && crc_of(m1.p, m1.n) == 0xb55f86bdu && crc_of(m1c.p, m1c.n) == 0x51ee1e26u);
         CHECK(m2.n == 5867 && crc_of(m2.p, m2.n) == 0x37512fbeu);
         free(m1.p); free(m1c.p); free(m2.p);
+        /* 150000 bytes (cf_text, seed 7): past the window's slides; a fresh deflater without the cap, memLevel 8: 20755 bytes,
+         * 88adaf73; memLevel 1: 22419 bytes, 6de099be */
+        unsigned char *C = malloc(150000);
+        cf_text(C, 150000, 7);
+        ptest_buf c8 = cf_stream_m(C, 150000, 1, NULL, NULL, 8), c1 = cf_stream_m(C, 150000, 1, NULL, NULL, 1);
+        CHECK(c8.n == 20755 && crc_of(c8.p, c8.n) == 0x88adaf73u && c1.n == 22419 && crc_of(c1.p, c1.n) == 0x6de099beu);
+        free(c8.p); free(c1.p); free(C);
     }
     /* the window after A is Info-ZIP's reads-and-slides image of A (what ZIP carries) */
     {
