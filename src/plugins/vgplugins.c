@@ -717,6 +717,10 @@ extern const vg_plugin vg_plugin_mk8ghost2;
 extern const vg_plugin vg_plugin_mk8ghost3;
 extern const vg_plugin vg_plugin_mw2pack4;
 /* (end arc-lzss3) */
+/* arc-iscab */
+extern const vg_plugin vg_plugin_iscab4;
+extern const vg_plugin vg_plugin_iscab5;
+/* (end arc-iscab) */
 /* (end archives-1221) */
 const vg_plugin *const vg_plugins[] = {
     &vg_plugin_acbao,
@@ -939,6 +943,8 @@ const vg_plugin *const vg_plugins[] = {
     &vg_plugin_iscab,
     &vg_plugin_iscab2,
     &vg_plugin_iscab3,
+    &vg_plugin_iscab4,
+    &vg_plugin_iscab5,
     &vg_plugin_isfile,
     &vg_plugin_isioux,
     &vg_plugin_iso9660,
