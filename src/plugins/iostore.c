@@ -1,4 +1,4 @@
-/* iostore.c - the IOSTORE format plugin, versions 1 and 2 (vgplugin.h): Unreal Engine 4.26+ / 5 I/O store containers, the
+/* iostore.c - the IOSTORE format plugin, versions 1 to 3 (vgplugin.h; version 3, exact or refused, is described at its section): Unreal Engine 4.26+ / 5 I/O store containers, the
  * .ucas file of a .utoc/.ucas pair (Xenogears' Weltall port: Weltall/Content/Paks/Weltall-Linux.ucas and global.ucas).
  * SIDE INPUT 1 (nsides = 1): the .utoc of the same name, read only (it is a file of its own, stored as it is).
  *
@@ -58,6 +58,7 @@
  * a chunk whose offset is not on a block or whose blocks' decoded sizes do not add up to its length. Recognise: never
  * (the .ucas has no magic: the converter pairs it with its .utoc, see the report).
  */
+#include "cutshort.h"
 #include "oodle.h"
 #include "vgsegplug.h"
 
@@ -869,3 +870,409 @@ static uint64_t iostore2_record_kept(const vg_reader *record)
     enc2_free(e);
     return kept;
 }
+
+/* ---- version 3 (arc-oodle-e): exact or refused --------------------------------------------------------------------
+ *
+ * IOSTORE 3 is IOSTORE 2 under the user's no-fallback rule (12-28): its record holds layout and parameters only
+ * (record_kept 0), or the container is refused. It keeps every path IOSTORE 2 makes exactly (stored blocks, the
+ * alignment fill as zero runs and layout bytes, the directory index's names) and:
+ *   - an Oodle block in one of oodle.h's FORMS (a stored block or quantum, a block of one repeated byte: Weltall's 11
+ *     filled blocks) is made again from an OOD/F record, parameters only;
+ *   - an Oodle block that decodes but is in no form (a Kraken LZ or entropy chunk: Oodle's own encoder decisions, which
+ *     no encoder here makes) REFUSES the container, in list and in decode (Xenogears' Weltall-Linux.ucas: 323 such
+ *     blocks); so does a block of a method other than Oodle;
+ *   - a chunk DAMAGED AS SHIPPED (a block of it that is stored with sizes that differ, or an Oodle block that does not
+ *     decode to its size) is listed as "<its name>.oodle" (".stored" when it has no Oodle block), its blocks' bytes as
+ *     they are, back to back in the content;
+ *   - a block no chunk names is unreferenced space: layout, like the fill around it.
+ * RECORD LAYOUT IOSTORE/3: IOSTORE/2's (segment bytes in container order, the zlib-compressed index of four varints per
+ * segment, a 48-byte trailer), magic "VGIOSTO3", the kinds 0 LAYOUT, 1 ZERO, 2 STORED, 3 FORM (an Oodle block: its decoded
+ * bytes in the content, its OOD/F record in the record), 4 SHIPPED (a damaged chunk's block: its bytes in the content).
+ * IOSTORE 3 closes only IOSTORE/3 records; IOSTORE 1 and 2 refuse them.
+ */
+
+static const unsigned char MAGIC3[8] = { 'V', 'G', 'I', 'O', 'S', 'T', 'O', '3' };
+enum { K3_LAYOUT = 0, K3_ZERO = 1, K3_STORED = 2, K3_FORM = 3, K3_SHIPPED = 4 };
+#define FORM_MAX 512u   /* an OOD/F record of a block of up to BLK_MAX decoded bytes */
+
+/* per chunk: 0 listed as it is, 1 damaged as shipped */
+typedef struct plan3 { plan2 Q; unsigned char *shipped, *has_oodle; } plan3;
+
+static void plan3_free(plan3 *P) { plan2_free(&P->Q); free(P->shipped); free(P->has_oodle); memset(P, 0, sizeof *P); }
+
+static int plan3_make(const vg_reader *c, const vg_reader *side, plan3 *P, char *err, size_t errlen)
+{
+    memset(P, 0, sizeof *P);
+    plan2 *Q = &P->Q;
+    if (toc_read(side, &Q->T, err, errlen) != VG_OK) goto fail;
+    toc *T = &Q->T;
+    Q->byc = calloc(T->nchunks ? T->nchunks : 1, sizeof *Q->byc);
+    Q->b = calloc(T->nblocks ? T->nblocks : 1, sizeof *Q->b);
+    Q->order = calloc(T->nblocks ? T->nblocks : 1, sizeof *Q->order);
+    Q->chunk_ok = calloc(T->nchunks ? T->nchunks : 1, sizeof *Q->chunk_ok);
+    P->shipped = calloc(T->nchunks ? T->nchunks : 1, 1);
+    P->has_oodle = calloc(T->nchunks ? T->nchunks : 1, 1);
+    if (!Q->byc || !Q->b || !Q->order || !Q->chunk_ok || !P->shipped || !P->has_oodle) { seterr(err, errlen, WHO ": out of memory"); goto fail; }
+    if (dir_names(T, Q->byc, err, errlen) != VG_OK) goto fail;
+    const uint32_t mlen = le32(T->t + 40);
+    const unsigned char *mnames = T->blocks + 12ull * T->nblocks;
+    for (uint32_t b = 0; b < T->nblocks; ++b) {
+        const unsigned char *e = T->blocks + 12ull * b;
+        blk2 *x = &Q->b[b];
+        x->at = le40(e); x->cs = le24(e + 5); x->us = le24(e + 8); x->method = e[11]; x->index = b; x->chunk = UINT32_MAX;
+        if (x->at > c->size || x->cs > c->size - x->at) { vg_cut_short(err, errlen, x->at + x->cs, c->size); goto fail; }
+        if (x->method > (int)T->nmethods) { seterr(err, errlen, WHO ": block %u names compression method %d of %u", b, x->method, T->nmethods); goto fail; }
+        if (x->method) {
+            const unsigned char *nm = mnames + (uint64_t)mlen * (unsigned)(x->method - 1);
+            x->oodle = mlen >= 5 && !memcmp(nm, "Oodle", 5) && (mlen == 5 || nm[5] == 0);
+        }
+    }
+    for (uint32_t i = 0; i < T->nchunks; ++i) {
+        const uint64_t off = be40(T->ol + 10ull * i), len = be40(T->ol + 10ull * i + 5);
+        if (off % T->bsize) { seterr(err, errlen, WHO ": chunk %u does not start on a block", i); goto fail; }
+        const uint64_t first = off / T->bsize, count = len ? (len - 1) / T->bsize + 1 : 0;
+        if (first > T->nblocks || count > T->nblocks - first) { seterr(err, errlen, WHO ": chunk %u runs past the blocks", i); goto fail; }
+        uint64_t sum = 0;
+        for (uint64_t b = first; b < first + count; ++b) {
+            blk2 *x = &Q->b[b];
+            if (x->chunk != UINT32_MAX) { seterr(err, errlen, WHO ": block %llu belongs to two chunks", (unsigned long long)b); goto fail; }
+            x->chunk = i;
+            sum += x->us;
+            if (x->method && !x->oodle) {
+                const unsigned char *nm = mnames + (uint64_t)mlen * (unsigned)(x->method - 1);
+                seterr(err, errlen, WHO ": block %llu (chunk %u) is compressed with \"%.*s\", which IOSTORE 3 does not read, and it keeps no bytes as they are",
+                       (unsigned long long)b, i, (int)(mlen < 32 ? mlen : 32), (const char *)nm);
+                goto fail;
+            }
+            if (x->oodle) P->has_oodle[i] = 1;
+            if (x->method == 0 && x->cs != x->us) P->shipped[i] = 1;   /* stored, with sizes that differ: damaged */
+        }
+        if (sum != len) { seterr(err, errlen, WHO ": chunk %u's blocks decode to %llu bytes, not %llu", i, (unsigned long long)sum, (unsigned long long)len); goto fail; }
+    }
+    /* every Oodle block of a chunk: decoded once; damaged, in a form, or refused */
+    {
+        unsigned char *src = malloc(BLK_MAX), *dst = malloc(BLK_MAX);
+        if (!src || !dst) { free(src); free(dst); seterr(err, errlen, WHO ": out of memory"); goto fail; }
+        for (uint32_t b = 0; b < T->nblocks; ++b) {
+            blk2 *x = &Q->b[b];
+            if (!x->oodle || x->chunk == UINT32_MAX) continue;
+            char e2[128];
+            x->decodes = x->cs <= BLK_MAX && x->us <= BLK_MAX && rd(c, x->at, src, (size_t)x->cs) == VG_OK
+                         && ood_decode(src, (size_t)x->cs, dst, (size_t)x->us, e2, sizeof e2) == 0;
+            if (!x->decodes) { P->shipped[x->chunk] = 1; continue; }
+            unsigned char *fr = NULL;
+            size_t frn = 0;
+            if (ood_form(src, (size_t)x->cs, dst, (size_t)x->us, &fr, &frn) != 0) {
+                free(src); free(dst);
+                seterr(err, errlen, WHO ": block %u (chunk %u, byte %llu, %llu bytes for %llu) is an Oodle Kraken LZ or entropy chunk: no encoder here makes Oodle's compression again exactly, and IOSTORE 3 keeps no parse",
+                       b, x->chunk, (unsigned long long)x->at, (unsigned long long)x->cs, (unsigned long long)x->us);
+                goto fail;
+            }
+            free(fr);
+        }
+        free(src); free(dst);
+    }
+    for (uint32_t i = 0; i < T->nchunks; ++i) Q->chunk_ok[i] = 1;
+    for (uint32_t b = 0; b < T->nblocks; ++b) Q->b[b].listed = Q->b[b].chunk != UINT32_MAX;
+    qsort(Q->b, T->nblocks, sizeof *Q->b, blk_cmp);
+    for (uint32_t k = 0; k < T->nblocks; ++k) {
+        Q->order[Q->b[k].index] = k;
+        if (k && Q->b[k].at < Q->b[k - 1].at + Q->b[k - 1].cs) { seterr(err, errlen, WHO ": two blocks overlap"); goto fail; }
+    }
+    return VG_OK;
+fail:
+    plan3_free(P);
+    return VG_ERR;
+}
+
+/* a block's kind in IOSTORE/3 (UINT32_MAX: no chunk names it, so it is fill) */
+static uint32_t kind3_of(const plan3 *P, const blk2 *x)
+{
+    if (x->chunk == UINT32_MAX) return UINT32_MAX;
+    if (P->shipped[x->chunk]) return K3_SHIPPED;
+    return x->method == 0 ? K3_STORED : K3_FORM;
+}
+
+/* a block's bytes in the content */
+static uint64_t content3_n(const plan3 *P, const blk2 *x)
+{
+    const uint32_t k = kind3_of(P, x);
+    return k == K3_FORM ? x->us : k == UINT32_MAX ? 0 : x->cs;
+}
+
+static int iostore3_list_sides(const vg_reader *c, const vg_reader *sides, vg_member_fn fn, void *user, char *err, size_t errlen)
+{
+    plan3 P;
+    if (plan3_make(c, sides, &P, err, errlen) != VG_OK) return VG_ERR;
+    plan2 *Q = &P.Q;
+    uint64_t *cat = malloc((Q->T.nblocks ? Q->T.nblocks : 1) * sizeof *cat);
+    vgarc_entry *e = calloc(Q->T.nchunks ? Q->T.nchunks : 1, sizeof *e);
+    char (*nm)[64] = calloc(Q->T.nchunks ? Q->T.nchunks : 1, 64);
+    char **sn = calloc(Q->T.nchunks ? Q->T.nchunks : 1, sizeof *sn);
+    int rc = VG_ERR;
+    if (!cat || !e || !nm || !sn) { seterr(err, errlen, WHO ": out of memory"); goto out; }
+    uint64_t at = 0;
+    for (uint32_t k = 0; k < Q->T.nblocks; ++k) { cat[k] = at; at += content3_n(&P, &Q->b[k]); }
+    size_t n = 0;
+    for (uint32_t i = 0; i < Q->T.nchunks; ++i) {
+        const uint64_t off = be40(Q->T.ol + 10ull * i), len = be40(Q->T.ol + 10ull * i + 5);
+        const uint64_t first = off / Q->T.bsize, count = len ? (len - 1) / Q->T.bsize + 1 : 0;
+        uint64_t a = count ? cat[Q->order[first]] : 0, bytes = 0;
+        for (uint64_t b = first; b < first + count; ++b) {
+            if (b > first && Q->order[b] != Q->order[b - 1] + 1) { seterr(err, errlen, WHO ": chunk %u's blocks are not consecutive", i); goto out; }
+            bytes += content3_n(&P, &Q->b[Q->order[b]]);
+        }
+        const char *name;
+        size_t nl;
+        if (Q->byc[i]) { name = Q->byc[i]; nl = strlen(Q->byc[i]); }
+        else {
+            static const char hx[] = "0123456789abcdef";
+            int k = snprintf(nm[i], 64, "_chunks/%s/", type_name(Q->T.ids[12ull * i + 11]));
+            for (int j = 0; j < 12; ++j) { nm[i][k++] = hx[Q->T.ids[12ull * i + j] >> 4]; nm[i][k++] = hx[Q->T.ids[12ull * i + j] & 15]; }
+            name = nm[i];
+            nl = (size_t)k;
+        }
+        if (P.shipped[i]) {
+            /* damaged as shipped: "<name>.oodle" (".stored"), its blocks' bytes as they are */
+            const char *suf = P.has_oodle[i] ? ".oodle" : ".stored";
+            if (nl + strlen(suf) > VG_MAX_PATH) { seterr(err, errlen, WHO ": chunk %u's name is too long", i); goto out; }
+            sn[i] = malloc(nl + strlen(suf) + 1);
+            if (!sn[i]) { seterr(err, errlen, WHO ": out of memory"); goto out; }
+            memcpy(sn[i], name, nl);
+            strcpy(sn[i] + nl, suf);
+            name = sn[i];
+            nl += strlen(suf);
+        }
+        e[n].name = (const unsigned char *)name;
+        e[n].name_n = nl;
+        e[n].at = a;
+        e[n].n = bytes;
+        ++n;
+    }
+    rc = vgarc_emit(e, n, 0, VG_IN_CONTENT, WHO, fn, user, err, errlen);
+out:
+    if (sn) for (uint32_t i = 0; i < Q->T.nchunks; ++i) free(sn[i]);
+    free(sn); free(cat); free(e); free(nm);
+    plan3_free(&P);
+    return rc;
+}
+
+static int iostore3_decode_sides(const vg_reader *c, const vg_reader *sides, vg_writer *content, vg_writer *record, char *err, size_t errlen)
+{
+    plan3 P;
+    if (plan3_make(c, sides, &P, err, errlen) != VG_OK) return VG_ERR;
+    plan2 *Q = &P.Q;
+    segs2 S = { 0 };
+    counting2 cc = { content, 0 }, rc = { record, 0 };
+    vg_writer cw = { &cc, counting2_write }, rw = { &rc, counting2_write };
+    unsigned char *buf = malloc(1u << 20), *src = malloc(BLK_MAX), *dec = malloc(BLK_MAX), *again = malloc(BLK_MAX);
+    unsigned char *ix = NULL, *zx = NULL;
+    int ret = VG_ERR;
+    if (!buf || !src || !dec || !again) { seterr(err, errlen, WHO ": out of memory"); goto out; }
+    uint64_t at = 0;
+    for (uint32_t k = 0; k < Q->T.nblocks; ++k) {
+        const blk2 *x = &Q->b[k];
+        const uint32_t kind = kind3_of(&P, x);
+        if (kind == UINT32_MAX) continue;   /* (no chunk names it: fill) */
+        if (fill(c, at, x->at, &S, &rw, buf) != VG_OK) goto wfail;
+        if (x->cs > BLK_MAX || x->us > BLK_MAX || rd(c, x->at, src, (size_t)x->cs) != VG_OK) { seterr(err, errlen, WHO ": a block does not read"); goto out; }
+        if (kind == K3_STORED || kind == K3_SHIPPED) {
+            if (put2(&cw, src, (size_t)x->cs) != VG_OK) goto wfail;
+            seg_add(&S, kind, x->cs, x->cs, 0);
+        } else {
+            unsigned char *fr = NULL;
+            size_t frn = 0;
+            char e2[128];
+            if (ood_decode(src, (size_t)x->cs, dec, (size_t)x->us, err, errlen) != 0) goto out;   /* (plan3_make decoded it) */
+            if (ood_form(src, (size_t)x->cs, dec, (size_t)x->us, &fr, &frn) != 0 || frn > FORM_MAX
+                || ood_form_build(fr, frn, dec, (size_t)x->us, again, BLK_MAX, e2, sizeof e2) != 0 || memcmp(again, src, (size_t)x->cs)) {
+                free(fr);
+                seterr(err, errlen, WHO ": internal error: an Oodle block's form is not made again");
+                goto out;
+            }
+            if (put2(&cw, dec, (size_t)x->us) != VG_OK || put2(&rw, fr, frn) != VG_OK) { free(fr); goto wfail; }
+            seg_add(&S, K3_FORM, x->cs, x->us, frn);
+            free(fr);
+        }
+        at = x->at + x->cs;
+    }
+    if (fill(c, at, c->size, &S, &rw, buf) != VG_OK) goto wfail;
+    if (S.oom) { seterr(err, errlen, WHO ": out of memory or too many segments"); goto out; }
+    {
+        const size_t cap = S.n * 40 + 16;
+        ix = malloc(cap);
+        if (!ix) { seterr(err, errlen, WHO ": out of memory"); goto out; }
+        unsigned char *p = ix;
+        for (size_t i = 0; i < S.n; ++i) { varint(&p, S.s[i].kind); varint(&p, S.s[i].cn); varint(&p, S.s[i].dn); varint(&p, S.s[i].rn); }
+        uLongf zn = compressBound((uLong)(p - ix));
+        zx = malloc(zn);
+        if (!zx || compress2(zx, &zn, ix, (uLong)(p - ix), 9) != Z_OK) { seterr(err, errlen, WHO ": out of memory"); goto out; }
+        unsigned char t[TRAILER2];
+        memcpy(t, MAGIC3, 8);
+        const uint64_t v[5] = { c->size, cc.n, S.n, rc.n, zn };
+        for (int j = 0; j < 5; ++j) for (int b = 0; b < 8; ++b) t[8 + 8 * j + b] = (unsigned char)(v[j] >> (8 * b));
+        if (put2(&rw, zx, zn) != VG_OK || put2(&rw, t, TRAILER2) != VG_OK) goto wfail;
+    }
+    ret = VG_OK;
+    goto out;
+wfail:
+    seterr(err, errlen, WHO ": a reader or writer failed");
+out:
+    free(buf); free(src); free(dec); free(again); free(ix); free(zx); free(S.s);
+    plan3_free(&P);
+    return ret;
+}
+
+/* the IOSTORE/3 record's segments (as enc2_read does for IOSTORE/2) */
+static enc2 *enc3_read(const vg_reader *content, const vg_reader *record, char *err, size_t errlen)
+{
+    unsigned char t[TRAILER2];
+    if (record->size < TRAILER2 || rd(record, record->size - TRAILER2, t, TRAILER2) != VG_OK || memcmp(t, MAGIC3, 8) != 0) {
+        seterr(err, errlen, WHO ": not an IOSTORE/3 record");
+        return NULL;
+    }
+    uint64_t v[5];
+    for (int j = 0; j < 5; ++j) v[j] = le64(t + 8 + 8 * j);
+    const uint64_t size = v[0], csize = v[1], ns = v[2], where = v[3], zn = v[4];
+    if (csize != content->size || ns > SEGS_MAX || where > record->size - TRAILER2 || zn != record->size - TRAILER2 - where || zn > (64u << 20)) {
+        seterr(err, errlen, WHO ": the record's trailer does not fit its content");
+        return NULL;
+    }
+    enc2 *e = calloc(1, sizeof *e);
+    unsigned char *z = malloc(zn ? (size_t)zn : 1), *ix = NULL;
+    if (e) {
+        e->s = malloc((ns ? (size_t)ns : 1) * sizeof *e->s);
+        e->cat = malloc(((size_t)ns + 1) * sizeof *e->cat);
+        e->dat = malloc(((size_t)ns + 1) * sizeof *e->dat);
+        e->rat = malloc(((size_t)ns + 1) * sizeof *e->rat);
+    }
+    const uLongf ixcap = (uLongf)(ns * 40 + 16);
+    ix = malloc(ixcap);
+    if (!e || !z || !ix || !e->s || !e->cat || !e->dat || !e->rat) { seterr(err, errlen, WHO ": out of memory"); goto fail; }
+    e->content = content; e->record = record; e->n = (size_t)ns; e->size = size; e->cached = SIZE_MAX;
+    uLongf ixn = ixcap;
+    if (rd(record, where, z, (size_t)zn) != VG_OK || uncompress(ix, &ixn, z, (uLong)zn) != Z_OK) { seterr(err, errlen, WHO ": the record's index does not read"); goto fail; }
+    const unsigned char *p = ix, *end = ix + ixn;
+    uint64_t ca = 0, da = 0, ra = 0;
+    for (size_t i = 0; i < e->n; ++i) {
+        uint64_t k, cn, dn, rn;
+        if (uvar(&p, end, &k) || uvar(&p, end, &cn) || uvar(&p, end, &dn) || uvar(&p, end, &rn)) goto bad;
+        const int ok = (k == K3_LAYOUT && !dn && rn == cn) || (k == K3_ZERO && !dn && !rn)
+                       || ((k == K3_STORED || k == K3_SHIPPED) && dn == cn && !rn && cn <= BLK_MAX)
+                       || (k == K3_FORM && cn <= BLK_MAX && dn <= BLK_MAX && rn <= FORM_MAX);
+        if (!ok || cn > size - ca || dn > csize - da || rn > where - ra) goto bad;
+        e->s[i] = (seg2){ (uint32_t)k, cn, dn, rn };
+        e->cat[i] = ca; e->dat[i] = da; e->rat[i] = ra;
+        ca += cn; da += dn; ra += rn;
+    }
+    if (p != end || ca != size || da != csize || ra != where) goto bad;
+    e->cat[e->n] = ca;
+    /* every FORM record states its block's sizes */
+    for (size_t i = 0; i < e->n; ++i) {
+        if (e->s[i].kind != K3_FORM) continue;
+        unsigned char fr[FORM_MAX];
+        uint64_t on = 0, odn = 0;
+        if (rd(record, e->rat[i], fr, (size_t)e->s[i].rn) != VG_OK || ood_form_sizes(fr, (size_t)e->s[i].rn, &on, &odn) != 0
+            || on != e->s[i].cn || odn != e->s[i].dn) goto bad;
+    }
+    free(z); free(ix);
+    return e;
+bad:
+    seterr(err, errlen, WHO ": the record's segments do not fit");
+fail:
+    free(z); free(ix);
+    enc2_free(e);
+    return NULL;
+}
+
+static uint64_t iostore3_encoded_size_sides(const vg_reader *content, const vg_reader *record, const vg_reader *sides, char *err, size_t errlen)
+{
+    (void)sides;
+    enc2 *e = enc3_read(content, record, err, errlen);
+    if (!e) return UINT64_MAX;
+    const uint64_t n = e->size;
+    enc2_free(e);
+    return n;
+}
+
+static void *iostore3_encoder_open_sides(const vg_reader *content, const vg_reader *record, const vg_reader *sides, char *err, size_t errlen)
+{
+    (void)sides;
+    return enc3_read(content, record, err, errlen);
+}
+
+static int iostore3_encode(void *encoder, uint64_t at, void *buf, size_t n, char *err, size_t errlen)
+{
+    enc2 *e = encoder;
+    unsigned char *b = buf;
+    if (at > e->size || n > e->size - at) { seterr(err, errlen, WHO ": a read past the container's end"); return VG_ERR; }
+    while (n) {
+        size_t lo = 0, hi = e->n;
+        while (hi - lo > 1) { const size_t mid = (lo + hi) / 2; if (e->cat[mid] <= at) lo = mid; else hi = mid; }
+        const seg2 *s = &e->s[lo];
+        const uint64_t o = at - e->cat[lo];
+        const size_t k = (size_t)(s->cn - o) < n ? (size_t)(s->cn - o) : n;
+        switch (s->kind) {
+        case K3_ZERO: memset(b, 0, k); break;
+        case K3_STORED: case K3_SHIPPED: if (rd(e->content, e->dat[lo] + o, b, k) != VG_OK) goto bad; break;
+        case K3_FORM:
+            if (e->cached != lo) {
+                if (!e->blk) { e->blk = malloc(BLK_MAX); e->rec = malloc(FORM_MAX); e->dec = malloc(BLK_MAX); }
+                if (!e->blk || !e->rec || !e->dec) { seterr(err, errlen, WHO ": out of memory"); return VG_ERR; }
+                e->cached = SIZE_MAX;
+                if (rd(e->record, e->rat[lo], e->rec, (size_t)s->rn) != VG_OK || rd(e->content, e->dat[lo], e->dec, (size_t)s->dn) != VG_OK) goto bad;
+                if (ood_form_build(e->rec, (size_t)s->rn, e->dec, (size_t)s->dn, e->blk, BLK_MAX, err, errlen) != 0) {
+                    if (err && !*err) seterr(err, errlen, WHO ": an Oodle block is not made again");
+                    return VG_ERR;
+                }
+                e->cached = lo;
+            }
+            memcpy(b, e->blk + o, k);
+            break;
+        default: /* LAYOUT: the record's bytes */
+            if (rd(e->record, e->rat[lo] + o, b, k) != VG_OK) goto bad;
+        }
+        b += k; at += k; n -= k;
+    }
+    return VG_OK;
+bad:
+    seterr(err, errlen, WHO ": the record or content does not read");
+    return VG_ERR;
+}
+
+/* record_kept of IOSTORE/3 records: 0 (every segment is layout, content or an OOD/F record of parameters), or
+ * UINT64_MAX when the record does not read as one */
+static uint64_t iostore3_record_kept(const vg_reader *record)
+{
+    char err[160];
+    unsigned char t[TRAILER2];
+    if (record->size < TRAILER2 || rd(record, record->size - TRAILER2, t, TRAILER2) != VG_OK) return UINT64_MAX;
+    vg_reader none = { NULL, le64(t + 16), NULL };   /* the content's size as the trailer states it: never read */
+    enc2 *e = enc3_read(&none, record, err, sizeof err);
+    if (!e) return UINT64_MAX;
+    enc2_free(e);
+    return 0;
+}
+
+/* (for tests and reports) an IOSTORE/3 record's segments: per kind (0-4) their count and their record bytes */
+int vg_iostore3_record_stats(const vg_reader *record, uint64_t count[5], uint64_t bytes[5], char *err, size_t errlen)
+{
+    unsigned char t[TRAILER2];
+    if (record->size < TRAILER2 || rd(record, record->size - TRAILER2, t, TRAILER2) != VG_OK || memcmp(t, MAGIC3, 8) != 0) { seterr(err, errlen, WHO ": not an IOSTORE/3 record"); return VG_ERR; }
+    vg_reader fake = { NULL, le64(t + 16), NULL };
+    enc2 *e = enc3_read(&fake, record, err, errlen);
+    if (!e) return VG_ERR;
+    for (int k = 0; k < 5; ++k) count[k] = bytes[k] = 0;
+    for (size_t j = 0; j < e->n; ++j) { count[e->s[j].kind]++; bytes[e->s[j].kind] += e->s[j].rn; }
+    enc2_free(e);
+    return VG_OK;
+}
+
+const vg_plugin vg_plugin_iostore3 = {
+    VG_PLUGIN_ABI, "IOSTORE", 3,
+    "Unreal Engine I/O store container (.ucas; side input 1: its .utoc), exact or refused: every chunk whose blocks are stored or "
+    "Oodle in a form their bytes make (else refused); a chunk damaged as shipped as <name>.oodle, its blocks as they are",
+    iostore_recognise, NULL, NULL, NULL, NULL, iostore3_encode, iostore2_encoder_close,
+    1, iostore3_list_sides, iostore3_decode_sides, iostore3_encoded_size_sides, iostore3_encoder_open_sides,
+    .record_kept = iostore3_record_kept
+};

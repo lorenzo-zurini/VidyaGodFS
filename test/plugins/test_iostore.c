@@ -7,9 +7,11 @@
  *
  * Extra arguments: pairs of real .ucas and .utoc files to round-trip too (read only), their numbers printed.
  */
+#include "krakenlz.h"
 #include "psimple.h"
 
-extern const vg_plugin vg_plugin_iostore, vg_plugin_iostore2;
+extern const vg_plugin vg_plugin_iostore, vg_plugin_iostore2, vg_plugin_iostore3;
+int vg_iostore3_record_stats(const vg_reader *record, uint64_t count[5], uint64_t bytes[5], char *err, size_t errlen);
 static const vg_plugin *P = &vg_plugin_iostore;
 int vg_iostore2_record_stats(const vg_reader *record, uint64_t count[6], uint64_t bytes[6], char *err, size_t errlen);
 int vg_iostore_stats(const vg_reader *ucas, const vg_reader *utoc, uint64_t out[7], char *err, size_t errlen);
@@ -283,12 +285,17 @@ static void refused(void)
 
 /* a block as the test writes it: stored (method 0), an Oodle (Kraken) stream of one quantum filled with one byte, one
  * stored quantum, or an Oodle "stream" of codec 7 (not decoded: kept raw, its chunk unlisted) */
-enum { B_STORED, B_FILL, B_SQUANT, B_BAD, B_OTHER };   /* (B_OTHER: an Oodle fill quantum under the method "Zlib")*/
+enum { B_STORED, B_FILL, B_SQUANT, B_BAD, B_OTHER, B_SBLOCK, B_LZ, B_SHORT };
+/* (B_OTHER: an Oodle fill quantum under the method "Zlib"; B_SBLOCK an Oodle stored block; B_LZ krakenlz.h's Kraken LZ
+ * stream, 600 bytes decoded; B_SHORT stored (method 0), 10 bytes fewer than its decoded size says) */
+static int orphan_lz;   /* make2: one more block, krakenlz.h's stream, that no chunk names */
 typedef struct bspec { int kind; size_t us; unsigned char byte; } bspec;
 
 static void oodle_block(ptest_buf *u, const bspec *b, const unsigned char *d)
 {
     if (b->kind == B_FILL) { b_u8(u, 0x8C); b_u8(u, 6); b_u8(u, 0x07); b_u8(u, 0xFF); b_u8(u, 0xFF); b_u8(u, b->byte); }
+    else if (b->kind == B_SBLOCK) { b_u8(u, 0xCC); b_u8(u, 6); b_put(u, d, b->us); }
+    else if (b->kind == B_LZ) b_put(u, LZ_BLOCK, sizeof LZ_BLOCK);
     else if (b->kind == B_SQUANT) { const uint32_t h = (uint32_t)b->us - 1; b_u8(u, 0x8C); b_u8(u, 6); b_u8(u, h >> 16); b_u8(u, (h >> 8) & 255); b_u8(u, h & 255); b_put(u, d, b->us); }
     else { b_u8(u, 0x8C); b_u8(u, 7); b_put(u, d, 40); }
 }
@@ -311,10 +318,11 @@ static pair make2(const bspec *const *bs, const size_t *nbs, int nchunks, unsign
         decn[c] = 0;
         for (size_t k = 0; k < nbs[c]; ++k) {
             const bspec *b = &bs[c][k];
-            const unsigned char *src = t + 97 * (size_t)c + 13 * k;
+            const unsigned char *src = b->kind == B_LZ ? (const unsigned char *)LZ_TEXT : t + 97 * (size_t)c + 13 * k;
             B[nb].at = X.ucas.n;
             B[nb].us = (uint32_t)b->us;
             if (b->kind == B_STORED) { b_put(&X.ucas, src, b->us); B[nb].m = 0; memcpy(dec[c] + decn[c], src, b->us); }
+            else if (b->kind == B_SHORT) { b_put(&X.ucas, src, b->us - 10); B[nb].m = 0; memcpy(dec[c] + decn[c], src, b->us - 10); }
             else if (b->kind == B_OTHER) {
                 const bspec f = { B_FILL, b->us, b->byte };
                 oodle_block(&X.ucas, &f, src);
@@ -333,6 +341,13 @@ static pair make2(const bspec *const *bs, const size_t *nbs, int nchunks, unsign
             ++nb;
         }
         u += (tot + BS - 1) / BS * BS;
+    }
+    if (orphan_lz) {
+        B[nb].at = X.ucas.n; B[nb].us = LZ_TEXT_N; B[nb].m = 1;
+        b_put(&X.ucas, LZ_BLOCK, sizeof LZ_BLOCK);
+        B[nb].cs = (uint32_t)(X.ucas.n - B[nb].at);
+        while (X.ucas.n % 16) b_u8(&X.ucas, 0);
+        ++nb;
     }
     ptest_buf *T = &X.utoc;
     b_put(T, "-==--==--==--==-", 16);
@@ -462,6 +477,163 @@ static void version2(void)
     pair_free(&X);
 }
 
+
+/* ---- version 3: exact or refused ---------------------------------------------------------------------------------- */
+
+static int v3_list(const pair *X, listing *l, char *err)
+{
+    ptest_mem m, sm;
+    vg_reader r = ptest_reader(&m, X->ucas.p, X->ucas.n), side = ptest_reader(&sm, X->utoc.p, X->utoc.n);
+    memset(l, 0, sizeof *l);
+    l->order_ok = l->parents_ok = 1;
+    return vg_plugin_iostore3.list_sides(&r, &side, ps_collect, l, err, 256);
+}
+
+static uint64_t v3_kept(const ptest_buf *rec)
+{
+    ptest_mem m;
+    vg_reader r = ptest_reader(&m, rec->p, rec->n);
+    return vg_plugin_iostore3.record_kept(&r);
+}
+
+static void version3(void)
+{
+    const vg_plugin *keep = P;
+    char err[256] = "";
+    /* exact: stored chunks, Oodle blocks in forms (fills, a stored quantum, a stored block), a block no chunk names (an LZ
+     * stream: unreferenced space, layout); then damaged as shipped: an Oodle block that does not decode, a stored block
+     * shorter than it says */
+    for (int damaged = 0; damaged <= 1; ++damaged) {
+        const bspec c0[2] = { { B_STORED, BS, 0 }, { B_STORED, 1000, 0 } };
+        const bspec c1[2] = { { B_FILL, BS, 'Q' }, { B_SQUANT, 500, 0 } };
+        const bspec c2[2] = { { B_STORED, BS, 0 }, { B_FILL, 2000, 'Z' } };
+        const bspec c3[1] = { { B_SBLOCK, 700, 0 } };
+        const bspec c4[2] = { { B_STORED, BS, 0 }, { B_BAD, BS, 0 } };
+        const bspec c5[1] = { { B_SHORT, 900, 0 } };
+        const bspec *const bs[6] = { c0, c1, c2, c3, c4, c5 };
+        const size_t nbs[6] = { 2, 2, 2, 1, 2, 1 };
+        unsigned char *dec[6];
+        size_t decn[6];
+        const int nch = damaged ? 6 : 4;
+        orphan_lz = 1;
+        pair X = make2(bs, nbs, nch, dec, decn);
+        orphan_lz = 0;
+        P = &vg_plugin_iostore3;
+        ptest_buf c, rec;
+        int ok = round_trip(damaged ? "version 3 damaged" : "version 3", X.ucas.p, X.ucas.n, X.utoc.p, X.utoc.n, &c, &rec);
+        listing l;
+        CHECK(v3_list(&X, &l, err) == VG_OK);
+        CHECK(l.n == (size_t)nch + 2);   /* (and the folders) */
+        if (ok) {
+            CHECK(ps_member_is(&l, "_chunks/BulkData/000000770000000000000002", c.p, dec[0], decn[0]));
+            CHECK(ps_member_is(&l, "_chunks/BulkData/010000770000000000000002", c.p, dec[1], decn[1]));
+            CHECK(ps_member_is(&l, "_chunks/BulkData/020000770000000000000002", c.p, dec[2], decn[2]));
+            CHECK(ps_member_is(&l, "_chunks/BulkData/030000770000000000000002", c.p, dec[3], decn[3]));
+            CHECK(v3_kept(&rec) == 0);
+            uint64_t cnt[5], by[5];
+            ptest_mem rm;
+            vg_reader rr = ptest_reader(&rm, rec.p, rec.n);
+            CHECK(vg_iostore3_record_stats(&rr, cnt, by, err, sizeof err) == VG_OK);
+            CHECK(cnt[3] == 4 && by[3] < 4 * 24 && cnt[4] == (damaged ? 3u : 0u));
+            /* the orphan's bytes are layout in the record (no chunk reads them) */
+            CHECK(memmem(rec.p, rec.n, LZ_BLOCK, sizeof LZ_BLOCK) != NULL);
+            if (damaged) {
+                CHECK(ps_find(&l, "_chunks/BulkData/040000770000000000000002") == NULL);
+                CHECK(ps_find(&l, "_chunks/BulkData/050000770000000000000002") == NULL);
+                const lmember *a = ps_find(&l, "_chunks/BulkData/040000770000000000000002.oodle");
+                const lmember *b = ps_find(&l, "_chunks/BulkData/050000770000000000000002.stored");
+                CHECK(a != NULL && b != NULL);
+                if (a) CHECK(a->size == BS + 42 && memcmp(c.p + a->at, dec[4], BS) == 0);   /* the stored block, then the 42 bytes as shipped */
+                if (b) CHECK(b->size == 890 && memcmp(c.p + b->at, dec[5], 890) == 0);
+            }
+            /* version 2 refuses version 3's records, version 3 version 2's */
+            ptest_mem cm, sm;
+            vg_reader cr = ptest_reader(&cm, c.p, c.n), side = ptest_reader(&sm, X.utoc.p, X.utoc.n);
+            CHECK(vg_plugin_iostore2.encoded_size_sides(&cr, &rr, &side, err, sizeof err) == UINT64_MAX);
+            ptest_buf c2 = { 0 }, r2 = { 0 };
+            vg_writer cw2 = ptest_writer(&c2), rw2 = ptest_writer(&r2);
+            ptest_mem um;
+            vg_reader ur = ptest_reader(&um, X.ucas.p, X.ucas.n);
+            CHECK(vg_plugin_iostore2.decode_sides(&ur, &side, &cw2, &rw2, err, sizeof err) == VG_OK);
+            ptest_mem c2m, r2m;
+            vg_reader c2r = ptest_reader(&c2m, c2.p, c2.n), r2r = ptest_reader(&r2m, r2.p, r2.n);
+            CHECK(vg_plugin_iostore3.encoder_open_sides(&c2r, &r2r, &side, err, sizeof err) == NULL);
+            CHECK(vg_plugin_iostore3.record_kept(&r2r) == UINT64_MAX && vg_plugin_iostore2.record_kept(&r2r) > 0);
+            free(c2.p); free(r2.p);
+            /* a FORM record whose sizes are not its block's is refused when the encoder opens */
+            unsigned char *f = memmem(rec.p, rec.n, "VGOODF1", 7);
+            CHECK(f != NULL);
+            if (f) {
+                f[8] ^= 1;
+                vg_reader fr = ptest_reader(&rm, rec.p, rec.n);
+                CHECK(vg_plugin_iostore3.encoder_open_sides(&cr, &fr, &side, err, sizeof err) == NULL);
+                CHECK(vg_plugin_iostore3.record_kept(&fr) == UINT64_MAX);
+                f[8] ^= 1;
+            }
+        }
+        fprintf(stderr, "  version 3%s: %zu bytes, content %zu, record %zu\n", damaged ? " (damaged chunks)" : "", X.ucas.n, c.n, rec.n);
+        ps_free_listing(&l);
+        free(c.p); free(rec.p);
+        for (int k = 0; k < nch; ++k) free(dec[k]);
+        pair_free(&X);
+    }
+    /* refused, in list and decode: a chunk's Kraken LZ block; a block of another method */
+    for (int k = 0; k < 2; ++k) {
+        const bspec c0[1] = { { B_STORED, 1000, 0 } };
+        const bspec c1[1] = { { k ? B_OTHER : B_LZ, k ? BS : LZ_TEXT_N, 'W' } };
+        const bspec *const bs[2] = { c0, c1 };
+        const size_t nbs[2] = { 1, 1 };
+        unsigned char *dec[2];
+        size_t decn[2];
+        pair X = make2(bs, nbs, 2, dec, decn);
+        const char *want = k ? "does not read" : "LZ or entropy chunk";
+        listing l;
+        CHECK(v3_list(&X, &l, err) == VG_ERR && strstr(err, want));
+        ps_free_listing(&l);
+        P = &vg_plugin_iostore3;
+        ptest_buf c, rec;
+        CHECK(decode_of(X.ucas.p, X.ucas.n, X.utoc.p, X.utoc.n, &c, &rec, err) == VG_ERR && strstr(err, want));
+        if (!k) fprintf(stderr, "  refused: %s\n", err);
+        free(c.p); free(rec.p);
+        /* version 2 lists the LZ chunk (its record keeps the parse) */
+        if (!k) {
+            P = &vg_plugin_iostore2;
+            CHECK(round_trip("version 2 LZ", X.ucas.p, X.ucas.n, X.utoc.p, X.utoc.n, &c, &rec));
+            free(c.p); free(rec.p);
+        }
+        for (int j = 0; j < 2; ++j) free(dec[j]);
+        pair_free(&X);
+    }
+    {
+        unsigned char junk[100];
+        memset(junk, 0x33, sizeof junk);
+        ptest_buf j = { junk, sizeof junk, sizeof junk };
+        CHECK(v3_kept(&j) == UINT64_MAX);
+    }
+    P = keep;
+}
+
+static void real3(const char *ucas, const char *utoc)
+{
+    size_t un = 0, tn = 0;
+    unsigned char *u = ptest_slurp(ucas, &un), *t = ptest_slurp(utoc, &tn);
+    CHECK(u && t);
+    if (!u || !t) { free(u); free(t); return; }
+    const vg_plugin *keep = P;
+    P = &vg_plugin_iostore3;
+    ptest_buf c = { 0 }, r = { 0 };
+    char err[512] = "";
+    if (decode_of(u, un, t, tn, &c, &r, err) != VG_OK) fprintf(stderr, "  version 3, %s: refused: %s\n", ucas, err);
+    else {
+        free(c.p); free(r.p);
+        CHECK(round_trip(ucas, u, un, t, tn, &c, &r));
+        fprintf(stderr, "  version 3, %s: %zu bytes, content %zu, record %zu, record_kept %llu\n", ucas, un, c.n, r.n, (unsigned long long)v3_kept(&r));
+    }
+    free(c.p); free(r.p);
+    P = keep;
+    free(u); free(t);
+}
+
 static void real2(const char *ucas, const char *utoc)
 {
     size_t un = 0, tn = 0;
@@ -509,6 +681,7 @@ int main(int argc, char **argv)
     refused();
     hostile();
     version2();
-    for (int i = 1; i + 1 < argc; i += 2) { real(argv[i], argv[i + 1]); real2(argv[i], argv[i + 1]); }
+    version3();
+    for (int i = 1; i + 1 < argc; i += 2) { real(argv[i], argv[i + 1]); real2(argv[i], argv[i + 1]); real3(argv[i], argv[i + 1]); }
     return PTEST_DONE();
 }

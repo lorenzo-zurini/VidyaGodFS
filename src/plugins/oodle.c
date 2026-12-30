@@ -1949,3 +1949,147 @@ int ood_build(const unsigned char *rec, size_t recn, const unsigned char *dec, s
     ctx_free(&c);
     return r;
 }
+
+/* ---- FORMS (arc-oodle-e): streams whose every block is in a form the decoded bytes alone make, OOD/F records -------- */
+
+static const unsigned char FORM_MAGIC[8] = { 'V', 'G', 'O', 'O', 'D', 'F', '1', 0 };
+#define FORM_BLOCKS_MAX ((OOD_MAX / OOD_BLOCK) + 1)
+
+static size_t form_put_var(unsigned char *p, uint64_t v)
+{
+    size_t k = 0;
+    while (v >= 0x80) { p[k++] = (unsigned char)(v | 0x80); v >>= 7; }
+    p[k++] = (unsigned char)v;
+    return k;
+}
+
+static int form_get_var(const unsigned char *p, size_t n, size_t *i, uint64_t *v)
+{
+    *v = 0;
+    for (int sh = 0; sh < 64; sh += 7) {
+        if (*i >= n) return -1;
+        unsigned char b = p[(*i)++];
+        *v |= (uint64_t)(b & 0x7F) << sh;
+        if (!(b & 0x80)) return 0;
+    }
+    return -1;
+}
+
+/* the block header pair (b0, b1) of a Kraken block as the forms take it: low nibble 0xC, bits 4-5 clear, codec 6, no
+ * checksums (bit 6 of b0, a stored block, and bit 7, a restart, are the form's own) */
+static int form_hdr_ok(unsigned b0, unsigned b1) { return (b0 & 0xF) == 0xC && !(b0 & 0x30) && b1 == OOD_KRAKEN; }
+
+int ood_form(const unsigned char *src, size_t n, const unsigned char *dec, size_t dn, unsigned char **rec, size_t *recn)
+{
+    *rec = NULL;
+    *recn = 0;
+    if (dn == 0 || (uint64_t)dn > OOD_MAX) return -1;
+    size_t nb = (dn + OOD_BLOCK - 1) / OOD_BLOCK;
+    unsigned char *r = malloc(8 + 20 + 3 * nb);
+    if (!r) return -1;
+    memcpy(r, FORM_MAGIC, 8);
+    size_t k = 8;
+    k += form_put_var(r + k, n);
+    k += form_put_var(r + k, dn);
+    size_t pos = 0, dpos = 0;
+    while (dpos < dn) {
+        size_t bl = dn - dpos < OOD_BLOCK ? dn - dpos : OOD_BLOCK;
+        if (n - pos < 2 || !form_hdr_ok(src[pos], src[pos + 1])) goto no;
+        unsigned b0 = src[pos], b1 = src[pos + 1];
+        pos += 2;
+        int kind;
+        if (b0 & 0x40) {
+            /* a stored block: its decoded bytes as they are */
+            if (n - pos < bl || memcmp(src + pos, dec + dpos, bl)) goto no;
+            pos += bl;
+            kind = OOD_FORM_STORED_BLOCK;
+        } else {
+            if (n - pos < 3) goto no;
+            uint32_t v = (uint32_t)src[pos] << 16 | (uint32_t)src[pos + 1] << 8 | src[pos + 2];
+            if (v == (1u << 18 | 0x3ffffu)) {
+                /* one byte repeated */
+                if (n - pos < 4) goto no;
+                for (size_t i = 0; i < bl; ++i) if (dec[dpos + i] != src[pos + 3]) goto no;
+                pos += 4;
+                kind = OOD_FORM_FILL;
+            } else if (v == (uint32_t)(bl - 1)) {
+                /* a stored quantum (its size equals the block's decoded size, no flag bits) */
+                if (n - pos - 3 < bl || memcmp(src + pos + 3, dec + dpos, bl)) goto no;
+                pos += 3 + bl;
+                kind = OOD_FORM_STORED_QUANTUM;
+            } else goto no;
+        }
+        r[k++] = (unsigned char)b0;
+        r[k++] = (unsigned char)b1;
+        r[k++] = (unsigned char)kind;
+        dpos += bl;
+    }
+    if (pos != n) goto no;
+    *rec = r;
+    *recn = k;
+    return 0;
+no:
+    free(r);
+    return -1;
+}
+
+/* the record's sizes and where its blocks begin; 0 or -1 */
+static int form_parse(const unsigned char *rec, size_t recn, uint64_t *n, uint64_t *dn, size_t *at)
+{
+    size_t i = 8;
+    if (recn < 8 || memcmp(rec, FORM_MAGIC, 8) || form_get_var(rec, recn, &i, n) || form_get_var(rec, recn, &i, dn)) return -1;
+    if (*dn == 0 || *dn > OOD_MAX || *n > OOD_MAX + 3 * FORM_BLOCKS_MAX + 16) return -1;
+    uint64_t nb = (*dn + OOD_BLOCK - 1) / OOD_BLOCK;
+    if (recn - i != 3 * nb) return -1;
+    /* the compressed size the forms give must be the one stated */
+    uint64_t want = 0, left = *dn;
+    for (uint64_t b = 0; b < nb; ++b) {
+        const unsigned char *f = rec + i + 3 * b;
+        uint64_t bl = left < OOD_BLOCK ? left : OOD_BLOCK;
+        left -= bl;
+        if (!form_hdr_ok(f[0], f[1])) return -1;
+        if (f[2] == OOD_FORM_STORED_BLOCK) { if (!(f[0] & 0x40)) return -1; want += 2 + bl; }
+        else if (f[2] == OOD_FORM_STORED_QUANTUM) { if (f[0] & 0x40) return -1; want += 5 + bl; }
+        else if (f[2] == OOD_FORM_FILL) { if (f[0] & 0x40) return -1; want += 6; }
+        else return -1;
+    }
+    if (want != *n) return -1;
+    *at = i;
+    return 0;
+}
+
+int ood_form_sizes(const unsigned char *rec, size_t recn, uint64_t *n, uint64_t *dn)
+{
+    size_t at;
+    return form_parse(rec, recn, n, dn, &at);
+}
+
+int ood_form_build(const unsigned char *rec, size_t recn, const unsigned char *dec, size_t dn, unsigned char *dst, size_t cap,
+                   char *err, size_t errlen)
+{
+    octx c;
+    memset(&c, 0, sizeof c);
+    c.err = err; c.errlen = errlen;
+    if (err && errlen) err[0] = 0;
+    uint64_t n, rdn;
+    size_t at;
+    if (form_parse(rec, recn, &n, &rdn, &at)) return fail(&c, "oodle: not an OOD/F record");
+    if (rdn != dn) return fail(&c, "oodle: the record is for %llu decoded bytes, not %zu", (unsigned long long)rdn, dn);
+    if (n > cap) return fail(&c, "oodle: no room for the stream");
+    size_t pos = 0, dpos = 0;
+    for (const unsigned char *f = rec + at; dpos < dn; f += 3) {
+        size_t bl = dn - dpos < OOD_BLOCK ? dn - dpos : OOD_BLOCK;
+        dst[pos++] = f[0];
+        dst[pos++] = f[1];
+        if (f[2] == OOD_FORM_STORED_BLOCK) { memcpy(dst + pos, dec + dpos, bl); pos += bl; }
+        else if (f[2] == OOD_FORM_STORED_QUANTUM) {
+            dst[pos++] = (unsigned char)((bl - 1) >> 16); dst[pos++] = (unsigned char)((bl - 1) >> 8); dst[pos++] = (unsigned char)(bl - 1);
+            memcpy(dst + pos, dec + dpos, bl); pos += bl;
+        } else {
+            for (size_t i = 1; i < bl; ++i) if (dec[dpos + i] != dec[dpos]) return fail(&c, "oodle: a filled block's bytes are not one byte repeated");
+            dst[pos++] = 0x07; dst[pos++] = 0xFF; dst[pos++] = 0xFF; dst[pos++] = dec[dpos];
+        }
+        dpos += bl;
+    }
+    return 0;
+}
