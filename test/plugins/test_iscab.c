@@ -1621,6 +1621,13 @@ static void exact_versions(void)
             CHECK(st.z93 == 0 && st.family == st.chunks && st.chunks > 10 && st.tokens == 0 && st.model == 0 && st.z7 == 0);
             CHECK(P5->record_kept(&rr) == 0);
             fprintf(stderr, "  version 5, version 2's volume: %zu bytes, record %zu, %llu family units\n", w.n, r.n, (unsigned long long)st.family);
+            /* the same record with its first unit said to be tokens: record_kept counts that unit's bytes */
+            if (st.first_family < r.n) {
+                r.p[st.first_family] = VGU_TOKENS;
+                vg_reader rt = ptest_reader(&rm, r.p, r.n);
+                const uint64_t k = P5->record_kept(&rt);
+                CHECK(k > 0 && k != UINT64_MAX);
+            }
         }
         free(w.p); free(c.p); free(r.p);
     }
