@@ -398,6 +398,12 @@ int qtm_skip(qtm *q, const uint8_t *d, uint32_t fsize, const uint8_t *ops, size_
 
 size_t qtm_compress(qtm *q, const uint8_t *d, uint32_t fsize, const uint8_t *ops, size_t opsn, uint8_t *out, size_t cap)
 {
+    return qtm_compress_x(q, d, fsize, ops, opsn, 0, out, cap);
+}
+
+size_t qtm_compress_x(qtm *q, const uint8_t *d, uint32_t fsize, const uint8_t *ops, size_t opsn, unsigned slack, uint8_t *out,
+                      size_t cap)
+{
     if (fsize == 0 || fsize > QTM_FRAME || cap == 0) return (size_t)-1;
     memset(out, 0, cap);
     enc e = { 0xFFFF, 0, 0, 0, out, cap, (uint64_t)cap * 8, 0, 0, NULL, NULL, NULL, 0, 0, 0, 0, 0 };
@@ -413,7 +419,7 @@ size_t qtm_compress(qtm *q, const uint8_t *d, uint32_t fsize, const uint8_t *ops
         flush_raw(&e);
     }
     /* the decoder reads 16 bits ahead of its last shift: the payload reaches that far (zeros) */
-    uint64_t need = 16 + e.shifts + e.rawbits;
+    uint64_t need = 16 + e.shifts + e.rawbits + slack;
     size_t n = (size_t)(((e.obit > need ? e.obit : need) + 7) / 8);
     int ok = !r && !e.bad && n <= cap;
     free(e.rv); free(e.rn); free(e.ra);
