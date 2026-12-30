@@ -25,6 +25,7 @@
 #include "deflate.h"
 #include "zfamily.h"
 #include "zold.h"
+#include "zcf.h"
 
 #include <zlib.h>
 
@@ -1820,7 +1821,7 @@ static void case_damaged5(void)
             ptest_mem cm, rm;
             vg_reader cr = ptest_reader(&cm, co4.p, co4.n), rr = ptest_reader(&rm, re4.p, re4.n);
             void *en = Z5->encoder_open(&cr, &rr, err, sizeof err);
-            CHECK(en == NULL && strstr(err, zv5 == 5 ? "not a ZIP 5 record" : zv5 == 11 ? "not a ZIP 11 record" : zv5 == 10 ? "not a ZIP 10 record" : zv5 == 9 ? "not a ZIP 9 record" : zv5 == 8 ? "not a ZIP 8 record" : "not a ZIP 6 record") && Z5->encoded_size(&cr, &rr, err, sizeof err) == UINT64_MAX);
+            CHECK(en == NULL && strstr(err, zv5 == 5 ? "not a ZIP 5 record" : zv5 == 12 ? "not a ZIP 12 record" : zv5 == 11 ? "not a ZIP 11 record" : zv5 == 10 ? "not a ZIP 10 record" : zv5 == 9 ? "not a ZIP 9 record" : zv5 == 8 ? "not a ZIP 8 record" : "not a ZIP 6 record") && Z5->encoded_size(&cr, &rr, err, sizeof err) == UINT64_MAX);
             if (en) Z5->encoder_close(en);
             cr = ptest_reader(&cm, co.p, co.n); rr = ptest_reader(&rm, re.p, re.n);
             en = Z4->encoder_open(&cr, &rr, err, sizeof err);
@@ -2236,7 +2237,7 @@ static void case_v8(uint32_t ver)
         ptest_mem cm, rm;
         vg_reader cr = ptest_reader(&cm, co.p, co.n), rr = ptest_reader(&rm, re.p, re.n);
         void *en = Z7->encoder_open(&cr, &rr, err, sizeof err);
-        CHECK(en == NULL && strstr(err, ver == 11 ? "not a ZIP 10 record" : ver == 10 ? "not a ZIP 9 record" : ver == 9 ? "not a ZIP 8 record" : "not a ZIP 6 record"));
+        CHECK(en == NULL && strstr(err, ver == 12 ? "not a ZIP 11 record" : ver == 11 ? "not a ZIP 10 record" : ver == 10 ? "not a ZIP 9 record" : ver == 9 ? "not a ZIP 8 record" : "not a ZIP 6 record"));
         if (en) Z7->encoder_close(en);
         rinfo_free(&ri);
         free(co.p); free(re.p);
@@ -2485,7 +2486,7 @@ static void case_v10(uint32_t vt)
         CHECK(rok && ri.ns == 7 && ri.iz + ri.family + ri.x7 + ri.go == 7 && ri.iz >= 2);
         /* g (the last stream) is WinZip's maximum, carried: a kind 7 unit of body version 2 */
         CHECK(rok && ri.s[6].kind == 7 && re.p[ri.s[6].rec_at + 1] == 2);
-        CHECK(memcmp(re.p + re.n - 40, vt == 11 ? "VGZIPR11" : "VGZIPR10", 8) == 0);
+        CHECK(memcmp(re.p + re.n - 40, vt == 12 ? "VGZIPR12" : vt == 11 ? "VGZIPR11" : "VGZIPR10", 8) == 0);
         ptest_mem km;
         vg_reader kr = ptest_reader(&km, re.p, re.n);
         CHECK(Z10->record_kept && Z10->record_kept(&kr) == 0);
@@ -2549,7 +2550,7 @@ static void case_v10(uint32_t vt)
             ptest_mem cm, rm;
             vg_reader cr = ptest_reader(&cm, co9.p, co9.n), rr = ptest_reader(&rm, re9.p, re9.n);
             void *en = Z10->encoder_open(&cr, &rr, err, sizeof err);
-            CHECK(en == NULL && strstr(err, vt == 11 ? "not a ZIP 11 record" : "not a ZIP 10 record"));
+            CHECK(en == NULL && strstr(err, vt == 12 ? "not a ZIP 12 record" : vt == 11 ? "not a ZIP 11 record" : "not a ZIP 10 record"));
             if (en) Z10->encoder_close(en);
             free(co9.p); free(re9.p);
         }
@@ -2578,10 +2579,11 @@ static ptest_buf deflated_mz(const unsigned char *d, size_t n, uint32_t flags)
     return b;
 }
 
+static uint32_t zv11 = 11;   /* (arc-zipmakers2) the version version 11's cases run with (12: ZIP 12 runs them again) */
 static void case_v11(void)
 {
-    const vg_plugin *Z10 = vg_plugin_find("ZIP", 10), *Z11 = vg_plugin_find("ZIP", 11), *keep = P;
-    CHECK(Z10 != NULL && Z11 != NULL && Z11->version == 11);
+    const vg_plugin *Z10 = vg_plugin_find("ZIP", 10), *Z11 = vg_plugin_find("ZIP", zv11), *keep = P;
+    CHECK(Z10 != NULL && Z11 != NULL && Z11->version == zv11);
     if (!Z10 || !Z11) return;
     uint32_t keepv = V;
     char err[256] = "";
@@ -2658,7 +2660,7 @@ static void case_v11(void)
     mk_crc = crcs;
     ptest_buf zz = mkzip(e, 9, 0, 0), co, re;
     mk_crc = NULL;
-    P = Z11; V = 11;
+    P = Z11; V = zv11;
     if (round_trip("zip11 miniz members", zz.p, zz.n, &co, &re, 120)) {
         rinfo ri;
         int rok = read_rinfo(&re, &ri);
@@ -2678,7 +2680,7 @@ static void case_v11(void)
             for (int s = 0; s < 35; s += 7) { fl |= (uint64_t)(u[i] & 127) << s; if (!(u[i++] & 128)) break; }
             CHECK(u[0] == VGU_MINIZ && u[1] == DMZ_VERSION && fl == want[k]);
         }
-        CHECK(memcmp(re.p + re.n - 40, "VGZIPR11", 8) == 0);
+        CHECK(memcmp(re.p + re.n - 40, zv11 == 12 ? "VGZIPR12" : "VGZIPR11", 8) == 0);
         ptest_mem km;
         vg_reader kr = ptest_reader(&km, re.p, re.n);
         CHECK(Z11->record_kept && Z11->record_kept(&kr) == 0);
@@ -2744,13 +2746,150 @@ static void case_v11(void)
             ptest_mem cm, rm;
             vg_reader cr = ptest_reader(&cm, co10.p, co10.n), rr = ptest_reader(&rm, re10.p, re10.n);
             void *en = Z11->encoder_open(&cr, &rr, err, sizeof err);
-            CHECK(en == NULL && strstr(err, "not a ZIP 11 record"));
+            CHECK(en == NULL && strstr(err, zv11 == 12 ? "not a ZIP 12 record" : "not a ZIP 11 record"));
             if (en) Z11->encoder_close(en);
             free(co10.p); free(re10.p);
         }
         free(z10.p);
     }
     free(zz.p); free(a.p); free(b.p); free(c.p); free(d.p); free(z.p); free(c2.p); free(d2.p); free(iz.p); free(tr.p); free(tx.p); free(t);
+    P = keep; V = keepv;
+}
+
+/* ---- version 12 (arc-zipmakers2): Cloudflare's zlib fork ------------------------------------------------------------ */
+
+/* the members of the known answers: A, 40000 bytes of class-file-like words; B, A's bytes 1000 to 1852 */
+static void cf_text(unsigned char *d, size_t n, uint32_t x)
+{
+    static const char *const W[] = { "fastutil ", "map ", "int ", "long ", "AVL ", "tree ", "submap ", "\0\0\0\0", "\0\x0d\0\x13", "java/lang/" };
+    size_t i = 0;
+    while (i < n) {
+        x ^= x << 13; x ^= x >> 17; x ^= x << 5;
+        const char *w = W[x % 10];
+        size_t L = (x % 10 == 7 || x % 10 == 8) ? 4 : strlen(w);
+        for (size_t k = 0; k < L && i < n; k++) d[i++] = (unsigned char)w[k];
+    }
+}
+/* one raw stream of the fork (level 6, memLevel 8), its window starting as win (or zeros); the window after in after */
+static ptest_buf cf_stream(const unsigned char *d, size_t n, int nocap, const uint8_t *win, uint8_t *after)
+{
+    ptest_buf b = { 0 };
+    vgzcf *h = vgzcf_new(6, 15, 8, 0, nocap, win);
+    if (!h) return b;
+    b.cap = n + n / 2 + 1024; b.p = malloc(b.cap);
+    const unsigned char *ip = d; unsigned in = (unsigned)n, on = (unsigned)b.cap; unsigned char *op = b.p;
+    vgzcf_deflate(h, &ip, &in, &op, &on, 4);
+    b.n = (size_t)(op - b.p);
+    if (after) memcpy(after, vgzcf_window(h), VGZCF_WINDOW);
+    vgzcf_free(h);
+    return b;
+}
+
+static void case_v12(void)
+{
+    const vg_plugin *Z11 = vg_plugin_find("ZIP", 11), *Z12 = vg_plugin_find("ZIP", 12), *keep = P;
+    CHECK(Z11 != NULL && Z12 != NULL && Z12->version == 12);
+    if (!Z11 || !Z12) return;
+    uint32_t keepv = V;
+    char err[256] = "";
+    const size_t NA = 40000, NB = 852;
+    unsigned char *A = malloc(NA), *B;
+    cf_text(A, NA, 1);
+    B = A + 1000;
+    /* KNOWN ANSWERS of the oracle: Cloudflare's fork (branch gcc.amd64, built with SSE 4.2 and without the nice cap's line),
+     * one deflater reset between members as java.util.zip does, level 6: A, then B. A: 5703 bytes, CRC-32 3b69261a; B: 219
+     * bytes, f66c2609. The fork as it ships (the cap) makes B as 4f8ae8b1, and a fresh deflater without the cap d57f8cf6. */
+    uint8_t *wa = malloc(VGZCF_WINDOW);
+    ptest_buf a = cf_stream(A, NA, 1, NULL, wa), b = cf_stream(B, NB, 1, wa, NULL);
+    CHECK(a.n == 5703 && crc_of(a.p, a.n) == 0x3b69261au);
+    CHECK(b.n == 219 && crc_of(b.p, b.n) == 0xf66c2609u);
+    {
+        ptest_buf bc = cf_stream(B, NB, 0, wa, NULL), bf = cf_stream(B, NB, 1, NULL, NULL);
+        CHECK(crc_of(bc.p, bc.n) == 0x4f8ae8b1u && crc_of(bf.p, bf.n) == 0xd57f8cf6u);
+        free(bc.p); free(bf.p);
+    }
+    /* the window after A is Info-ZIP's reads-and-slides image of A (what ZIP carries) */
+    {
+        uint8_t *iw = calloc(1, DIZIP_WINDOW);
+        dizip_params ip = { 6, 15, 15, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+        mpull m = { A, NA, 0 };
+        CHECK(dizip_window_after(&ip, iw, NA, mpull_fn, &m, iw) == 0 && memcmp(iw, wa, VGZCF_WINDOW) == 0);
+        free(iw);
+    }
+    /* a jar: A and B (Cloudflare's), a stored member, a zlib member after them (the family) */
+    ptest_buf z = deflated(A + 5000, 20000);
+    zspec e[4] = { { "it/A.class", 0, 8, 0x0808, 20, 0, a.p, a.n, NA, -1, 0, 0 },
+                   { "it/B.class", 0, 8, 0x0808, 20, 0, b.p, b.n, NB, -1, 0, 0 },
+                   { "META-INF/stored", 0, 0, 0, 20, 0, A + 30000, 100, 100, -1, 0, 0 },
+                   { "zlib/member", 0, 8, 0, 20, 0, z.p, z.n, 20000, -1, 0, 0 } };
+    uint32_t crcs[4] = { crc_of(A, NA), crc_of(B, NB), crc_of(A + 30000, 100), crc_of(A + 5000, 20000) };
+    mk_crc = crcs;
+    ptest_buf zz = mkzip(e, 4, 0, 0), co, re;
+    mk_crc = NULL;
+    P = Z12; V = 12;
+    if (round_trip("zip12 Cloudflare members", zz.p, zz.n, &co, &re, 120)) {
+        rinfo ri;
+        int rok = read_rinfo(&re, &ri);
+        CHECK(rok && ri.ns == 3 && ri.cf == 2 && ri.family == 1 && ri.s[0].kind == VGU_CFZ && ri.s[1].kind == VGU_CFZ);
+        /* B's unit: version 1, level 6, windowBits 15, memLevel 8, the default strategy, nocap 1, carried 1 */
+        if (rok) {
+            const unsigned char *u = re.p + ri.s[1].rec_at;
+            CHECK(u[0] == VGU_CFZ && u[1] == VGZCF_VERSION && u[2] == 6 && u[3] == 15 && u[4] == 8 && u[5] == 0 && u[6] == 1 && u[7] == 1);
+        }
+        CHECK(memcmp(re.p + re.n - 40, "VGZIPR12", 8) == 0);
+        ptest_mem km;
+        vg_reader kr = ptest_reader(&km, re.p, re.n);
+        CHECK(Z12->record_kept && Z12->record_kept(&kr) == 0);
+        kr = ptest_reader(&km, re.p, re.n);
+        CHECK(Z11->record_kept(&kr) == UINT64_MAX);
+        fprintf(stderr, "  zip12 Cloudflare members: %zu bytes, units: %llu Cloudflare, %llu family; record %zu\n", zz.n,
+                (unsigned long long)ri.cf, (unsigned long long)ri.family, re.n);
+        ptest_mem cm, rm;
+        vg_reader cr = ptest_reader(&cm, co.p, co.n), rr = ptest_reader(&rm, re.p, re.n);
+        void *en = Z11->encoder_open(&cr, &rr, err, sizeof err);
+        CHECK(en == NULL && strstr(err, "not a ZIP 11 record"));
+        if (en) Z11->encoder_close(en);
+        /* relabelled ZIP 11: its kind 10 units refused */
+        ptest_buf bad = { 0 };
+        ptest_buf_write(&bad, re.p, re.n);
+        memcpy(bad.p + bad.n - 40, "VGZIPR11", 8);
+        cr = ptest_reader(&cm, co.p, co.n); rr = ptest_reader(&rm, bad.p, bad.n);
+        en = Z11->encoder_open(&cr, &rr, err, sizeof err);
+        CHECK(en == NULL && strstr(err, "unit of kind 10"));
+        if (en) Z11->encoder_close(en);
+        free(bad.p);
+        if (rok) {
+            /* B's unit with its window from zeros (carried 0): other bytes; with the cap (nocap 0): other bytes */
+            for (int f = 0; f < 2; f++) {
+                ptest_buf b2 = { 0 };
+                ptest_buf_write(&b2, re.p, re.n);
+                b2.p[ri.s[1].rec_at + (f ? 6 : 7)] = 0;
+                cr = ptest_reader(&cm, co.p, co.n); rr = ptest_reader(&rm, b2.p, b2.n);
+                en = Z12->encoder_open(&cr, &rr, err, sizeof err);
+                int differs = en == NULL;
+                if (en) {
+                    unsigned char *o = malloc(zz.n);
+                    differs = Z12->encode(en, 0, o, zz.n, err, sizeof err) != VG_OK || memcmp(o, zz.p, zz.n) != 0;
+                    free(o);
+                    Z12->encoder_close(en);
+                }
+                CHECK(differs);
+                /* and a setting the fork has not (memLevel 10) refused when the encoder opens */
+                b2.p[ri.s[1].rec_at + (f ? 6 : 7)] = 1;
+                b2.p[ri.s[1].rec_at + 4] = 10;
+                cr = ptest_reader(&cm, co.p, co.n); rr = ptest_reader(&rm, b2.p, b2.n);
+                en = Z12->encoder_open(&cr, &rr, err, sizeof err);
+                CHECK(en == NULL);
+                if (en) Z12->encoder_close(en);
+                free(b2.p);
+            }
+        }
+        rinfo_free(&ri);
+        free(co.p); free(re.p);
+    }
+    P = Z11; V = 11;
+    CHECK(expect_refusal("zip11 refuses Cloudflare's streams", &zz, "no setting of the zlib family", 0));
+    free(zz.p); free(a.p); free(b.p); free(z.p); free(wa); free(A);
     P = keep; V = keepv;
 }
 
@@ -2767,6 +2906,18 @@ int main(int argc, char **argv)
         P = vg_plugin_find("ZIP", V);
         CHECK(P != NULL);
         for (int i = 1; P && i < argc; ++i) real_zip(argv[i]);
+        if (!getenv("ZIP_KEEP")) sh("rm -rf '%s'", dir);
+        return PTEST_DONE();
+    }
+    if (getenv("ZIP_ONLY_V12")) {
+        /* (arc-zipmakers2: version 12's cases alone, for mutation runs: 5's, 8's, 10's and 11's again under it, then its own) */
+        zv5 = 12;
+        case_damaged5(); case_empty5(); case_inherited5();
+        zv5 = 5;
+        case_v8(12);
+        case_v10(12);
+        zv11 = 12; case_v11(); zv11 = 11;
+        case_v12();
         if (!getenv("ZIP_KEEP")) sh("rm -rf '%s'", dir);
         return PTEST_DONE();
     }
@@ -2908,6 +3059,23 @@ int main(int argc, char **argv)
     case_v10(11);
     fprintf(stderr, "ZIP 11: miniz's tdefl\n");
     case_v11();
+    /* ZIP 12 (arc-zipmakers2): version 5's, 8's, 10's and 11's cases again (every exact path of versions 5 to 11), then its own */
+    zv5 = 12;
+    fprintf(stderr, "ZIP 12: damaged members kept as shipped\n");
+    case_damaged5();
+    fprintf(stderr, "ZIP 12: empty members with no compressed bytes\n");
+    case_empty5();
+    fprintf(stderr, "ZIP 12: every exact path of versions 1 to 11\n");
+    case_inherited5();
+    zv5 = 5;
+    fprintf(stderr, "ZIP 12: Go's and Info-ZIP's deflate, as version 8\n");
+    case_v8(12);
+    fprintf(stderr, "ZIP 12: WinZip's deflate, the window carried, as version 10\n");
+    case_v10(12);
+    fprintf(stderr, "ZIP 12: miniz's tdefl, as version 11\n");
+    zv11 = 12; case_v11(); zv11 = 11;
+    fprintf(stderr, "ZIP 12: Cloudflare's zlib\n");
+    case_v12();
     V = 2;
     P = vg_plugin_find("ZIP", 2);
     if (!getenv("ZIP_NO_BIG") && !getenv("ZIP_ONLY_V4") && !only5) family_big();
