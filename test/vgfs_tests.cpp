@@ -21968,3 +21968,128 @@ TEST(arc_lzss3_mk8ghost3_through_the_host) {
     char E[256] = "";
     CHECK(P2->decode(&Rd, &CW, &RW, E, sizeof E) == VG_ERR && std::strstr(E, "no exact encoder makes it"));
 }
+
+// arc-oodle-e (12-30): UEPAK 7 and IOSTORE 3, exact or refused, through the host (src/plugins/pak.c, iostore.c, oodle.c's
+// forms; their own tests: test_pak.c case_ue7, test_iostore.c version3, test_oodle.c test_forms). A version 11 pak of two
+// Oodle entries in forms (a stored quantum, a fill) lists both with their bytes, its record keeps nothing (record_kept 0)
+// and CodedSource makes it again; UEPAK 6's record of the same pak keeps the Oodle records and UEPAK 7 will not close it.
+// An IOSTORE .ucas of one filled Oodle block is made again from an OOD/F record; one whose block is a Kraken LZ stream is
+// refused, in list and decode.
+TEST(arc_oodle_e_uepak7_and_iostore3_exact_or_refused_through_the_host) {
+    auto U32 = [](std::vector<uint8_t> &B, uint32_t V) { for (int i = 0; i < 4; ++i) B.push_back(uint8_t(V >> (8 * i))); };
+    auto U64 = [&](std::vector<uint8_t> &B, uint64_t V) { U32(B, uint32_t(V)); U32(B, uint32_t(V >> 32)); };
+    auto Str = [&](std::vector<uint8_t> &B, const std::string &S) { U32(B, uint32_t(S.size() + 1)); B.insert(B.end(), S.begin(), S.end()); B.push_back(0); };
+    std::mt19937 R(30);
+    std::string Mesh, Fill(5000, 'Z');
+    for (int i = 0; i < 4000; ++i) Mesh += char(i % 3 ? 'a' + R() % 7 : R() & 0xFF);
+    auto Kraken = [](const std::string &D) {
+        std::vector<uint8_t> Z = { 0x8C, 0x06 };
+        if (D.find_first_not_of(D[0]) == std::string::npos) { Z.insert(Z.end(), { 0x07, 0xFF, 0xFF, uint8_t(D[0]) }); return Z; }
+        const uint32_t Q = uint32_t(D.size() - 1);
+        Z.insert(Z.end(), { uint8_t(Q >> 16), uint8_t(Q >> 8), uint8_t(Q) });
+        Z.insert(Z.end(), D.begin(), D.end());
+        return Z;
+    };
+    std::vector<uint8_t> K, Enc;
+    std::vector<uint32_t> Loc;
+    for (const std::string *F : { &Mesh, &Fill }) {
+        const uint64_t Off = K.size();
+        const std::vector<uint8_t> Z = Kraken(*F);
+        U64(K, 0); U64(K, Z.size()); U64(K, F->size()); U32(K, 1); K.insert(K.end(), 20, 0x5A);
+        U32(K, 1); U64(K, 73); U64(K, 73 + Z.size()); K.push_back(0); U32(K, uint32_t(F->size()));
+        K.insert(K.end(), Z.begin(), Z.end());
+        Loc.push_back(uint32_t(Enc.size()));
+        U32(Enc, 1u << 6 | 1u << 23 | 7u << 29); U32(Enc, uint32_t(Off)); U32(Enc, uint32_t(F->size())); U32(Enc, uint32_t(Z.size()));
+    }
+    const uint64_t Io = K.size();
+    std::vector<uint8_t> Pi, Ph, Fd;
+    Str(Pi, "../../../"); U32(Pi, 2); U64(Pi, 0x1234);
+    U32(Pi, 1); const size_t PhAt = Pi.size(); U64(Pi, 0); U64(Pi, 0); Pi.insert(Pi.end(), 20, 1);
+    U32(Pi, 1); const size_t FdAt = Pi.size(); U64(Pi, 0); U64(Pi, 0); Pi.insert(Pi.end(), 20, 2);
+    U32(Pi, uint32_t(Enc.size())); Pi.insert(Pi.end(), Enc.begin(), Enc.end()); U32(Pi, 0);
+    U32(Ph, 0); U32(Ph, 0);
+    U32(Fd, 1);
+    Str(Fd, "Weltall/Content/"); U32(Fd, 2); Str(Fd, "Mesh.uasset"); U32(Fd, Loc[0]); Str(Fd, "Fill.ubulk"); U32(Fd, Loc[1]);
+    const uint64_t PhOff = Io + Pi.size(), FdOff = PhOff + Ph.size();
+    for (int i = 0; i < 8; ++i) { Pi[PhAt + i] = uint8_t(PhOff >> (8 * i)); Pi[PhAt + 8 + i] = uint8_t(uint64_t(Ph.size()) >> (8 * i)); Pi[FdAt + i] = uint8_t(FdOff >> (8 * i)); Pi[FdAt + 8 + i] = uint8_t(uint64_t(Fd.size()) >> (8 * i)); }
+    const uint64_t Isz = Pi.size();
+    K.insert(K.end(), Pi.begin(), Pi.end()); K.insert(K.end(), Ph.begin(), Ph.end()); K.insert(K.end(), Fd.begin(), Fd.end());
+    K.insert(K.end(), 16, 0); K.push_back(0);
+    U32(K, 0x5A6F12E1u); U32(K, 11); U64(K, Io); U64(K, Isz); K.insert(K.end(), 20, 0x11);
+    { const char *Mn[5] = { "Oodle", "", "", "", "" }; for (auto *N : Mn) { char Nm[32] = {}; std::memcpy(Nm, N, std::strlen(N)); K.insert(K.end(), Nm, Nm + 32); } }
+    const vg_plugin *P6 = plugins::Find("UEPAK", 6), *P7 = plugins::Find("UEPAK", 7);
+    CHECK(P6 != nullptr && P7 != nullptr && P7->record_kept != nullptr);
+    if (!P6 || !P7) return;
+    std::string Err;
+    std::vector<plugins::Member> Ms;
+    MemByteSource Src(K);
+    CHECK(plugins::List(*P7, Src, Ms, Err));
+    vg_reader Rd = PcReader(K);
+    PcW Cw, Rw; vg_writer CW{ &Cw, PcW::Put }, RW{ &Rw, PcW::Put };
+    char E[512] = "";
+    CHECK(P7->decode(&Rd, &CW, &RW, E, sizeof E) == VG_OK);
+    if (E[0]) std::cerr << "  UEPAK 7 decode: " << E << "\n";
+    const plugins::Member *Mm = NxFind(Ms, "Weltall/Content/Mesh.uasset"), *Mf = NxFind(Ms, "Weltall/Content/Fill.ubulk");
+    CHECK(Mm && Mf && Mm->size == Mesh.size() && Mf->size == Fill.size());
+    if (Mm && Mm->extents.size() == 1 && Mm->extents[0].at + Mesh.size() <= Cw.B.size()) CHECK(std::memcmp(Cw.B.data() + Mm->extents[0].at, Mesh.data(), Mesh.size()) == 0);
+    vg_reader Rr = PcReader(Rw.B);
+    CHECK_EQ(P7->record_kept(&Rr), uint64_t(0));
+    CHECK(Rw.B.size() < 600);
+    auto Out = plugins::CodedSource(*P7, std::make_shared<MemByteSource>(Cw.B), std::make_shared<MemByteSource>(Rw.B), Err);
+    std::vector<uint8_t> Got(K.size());
+    CHECK(Out && Out->size() == K.size() && Out->preadAll(Got.data(), Got.size(), 0) && Got == K);
+    // UEPAK 6's record keeps the Oodle blocks' records: a fallback UEPAK 7 does not close
+    PcW C6, R6; vg_writer C6W{ &C6, PcW::Put }, R6W{ &R6, PcW::Put };
+    vg_reader Rd6 = PcReader(K);
+    CHECK(P6->decode(&Rd6, &C6W, &R6W, E, sizeof E) == VG_OK);
+    vg_reader R6r = PcReader(R6.B);
+    CHECK(P6->record_kept(&R6r) > 0);
+    auto Out6 = plugins::CodedSource(*P7, std::make_shared<MemByteSource>(C6.B), std::make_shared<MemByteSource>(R6.B), Err);
+    CHECK(Out6 == nullptr);
+    // ---- IOSTORE 3: one chunk of one Oodle block, a fill (exact), then a Kraken LZ stream instead (refused)
+    for (int Lz = 0; Lz <= 1; ++Lz) {
+        // (the LZ stream: test/plugins/krakenlz.h's, a Kraken LZ quantum of 600 bytes made by test_oodle.c's own writer)
+        static const uint8_t LzBlock[] = {
+#include "plugins/krakenlz_bytes.inc"
+        };
+        std::vector<uint8_t> Ucas = Lz ? std::vector<uint8_t>(LzBlock, LzBlock + sizeof LzBlock) : std::vector<uint8_t>{ 0x8C, 6, 0x07, 0xFF, 0xFF, 'Q' }, Toc;
+        const uint32_t Us = Lz ? 600u : 3000u;
+        auto L = [](std::vector<uint8_t> &B, uint64_t V, int N) { for (int I = 0; I < N; ++I) B.push_back(uint8_t(V >> (8 * I))); };
+        auto B40 = [](std::vector<uint8_t> &B, uint64_t V) { for (int I = 4; I >= 0; --I) B.push_back(uint8_t(V >> (8 * I))); };
+        const char *Magic = "-==--==--==--==-";
+        Toc.insert(Toc.end(), Magic, Magic + 16);
+        L(Toc, 8, 4); L(Toc, 144, 4); L(Toc, 1, 4); L(Toc, 1, 4); L(Toc, 12, 4); L(Toc, 1, 4); L(Toc, 32, 4); L(Toc, 65536, 4);
+        L(Toc, 0, 4); L(Toc, 1, 4); L(Toc, 7, 8); Toc.resize(Toc.size() + 16, 0); L(Toc, 1, 4); L(Toc, 0, 4);
+        L(Toc, ~0ull, 8); L(Toc, 0, 4); L(Toc, 0, 4); Toc.resize(144, 0);
+        L(Toc, 0x99, 8); L(Toc, 0, 3); Toc.push_back(2);
+        B40(Toc, 0); B40(Toc, Us);
+        L(Toc, 0, 5); L(Toc, Ucas.size(), 3); L(Toc, Us, 3); Toc.push_back(1);
+        const char *Oodle = "Oodle";
+        Toc.insert(Toc.end(), Oodle, Oodle + 5); Toc.resize(Toc.size() + 27, 0);
+        Toc.resize(Toc.size() + 24, 0);
+        const vg_plugin *P = plugins::Find("IOSTORE", 3);
+        CHECK(P != nullptr && P->record_kept != nullptr);
+        if (!P) return;
+        std::vector<std::shared_ptr<ByteSource>> Sides = { std::make_shared<MemByteSource>(Toc) };
+        MemByteSource USrc(Ucas);
+        std::vector<plugins::Member> Mi;
+        vg_reader URd = PcReader(Ucas), Sd = PcReader(Toc);
+        PcW Ci, Ri; vg_writer CiW{ &Ci, PcW::Put }, RiW{ &Ri, PcW::Put };
+        char Ei[512] = "";
+        if (Lz) {
+            CHECK(!plugins::List(*P, USrc, Mi, Err, Sides) && Err.find("LZ or entropy chunk") != std::string::npos);
+            CHECK(P->decode_sides(&URd, &Sd, &CiW, &RiW, Ei, sizeof Ei) == VG_ERR && std::strstr(Ei, "LZ or entropy chunk"));
+            continue;
+        }
+        CHECK(plugins::List(*P, USrc, Mi, Err, Sides));
+        const plugins::Member *M = NxFind(Mi, "_chunks/BulkData/990000000000000000000002");
+        CHECK(M && M->size == 3000);
+        CHECK(P->decode_sides(&URd, &Sd, &CiW, &RiW, Ei, sizeof Ei) == VG_OK);
+        CHECK(Ci.B == std::vector<uint8_t>(3000, 'Q'));
+        vg_reader Rir = PcReader(Ri.B);
+        CHECK_EQ(P->record_kept(&Rir), uint64_t(0));
+        auto Oi = plugins::CodedSource(*P, std::make_shared<MemByteSource>(Ci.B), std::make_shared<MemByteSource>(Ri.B), Err, Sides);
+        std::vector<uint8_t> Gi(Ucas.size());
+        CHECK(Oi && Oi->size() == Ucas.size() && Oi->preadAll(Gi.data(), Gi.size(), 0) && Gi == Ucas);
+    }
+}
