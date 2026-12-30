@@ -307,7 +307,8 @@ int main(int argc, char **argv)
         free(w3.p); free(u1); free(u2);
     }
 
-    /* version 5 (arc-zipmakers2): a file compressed earlier than stored. Files: f0 (40000 bytes of words), f1 (20000
+    /* version 5 (arc-zipmakers2): a file compressed earlier than stored. Files: fz (600 random bytes, so that the windows
+     * kept before the last streams are told apart by their order), f0 (40000 bytes of words), f1 (20000
      * random bytes), f2 (30000 random bytes), then f3, a prefix of f0 made with the window f0 alone left (the window
      * past f3's end holds f0's own continuation; after f1 or f2 it holds their random bytes): carried field 4 (the last two
      * streams left out). Searched for a length whose stream no other window makes (mode 1, mode 2, zeros, after f0 and f1).
@@ -315,15 +316,16 @@ int main(int argc, char **argv)
     {
         const vg_plugin *P4 = vg_plugin_find("WISE", 4), *P5 = vg_plugin_find("WISE", 5);
         CHECK(P5 != NULL && P5->version == 5);
-        unsigned char *t1 = malloc(40000), *f1 = ps_bytes(20000, 1), *f2 = ps_bytes(30000, 1);
+        unsigned char *t1 = malloc(40000), *f1 = ps_bytes(20000, 1), *f2 = ps_bytes(30000, 1), *fz = ps_bytes(600, 1);
         static const char *const WD5[] = { "wise ", "setup ", "gamespy ", "arcade ", "install ", "bitmap\n" };
         for (size_t i = 0; i < 40000;) { const char *x = WD5[ps_rnd() % 6]; while (*x && i < 40000) t1[i++] = (unsigned char)*x++; }
         int found = 0;
         for (size_t len3 = 900; len3 < 9000 && !found; len3 += 37) {
             uint8_t *w = calloc(1, DIZIP_WINDOW), *w0 = NULL, *w01 = NULL;
-            ptest_buf s[4];
+            ptest_buf s[4], sz = { 0 };
             const unsigned char *fd[4] = { t1, f1, f2, t1 };
             const size_t fl[4] = { 40000, 20000, 30000, len3 };
+            raw_wise_w(&sz, fz, 600, w);
             for (int f = 0; f < 3; f++) {
                 memset(&s[f], 0, sizeof s[f]);
                 raw_wise_w(&s[f], fd[f], fl[f], w);
@@ -340,8 +342,11 @@ int main(int argc, char **argv)
             memset(wt, 0, DIZIP_WINDOW); raw_wise_w(&oz, t1, len3, wt);         /* (zeros) */
             {   /* (mode 2: a whole first pass, then f0 to f2 again) */
                 memset(wt, 0, DIZIP_WINDOW);
-                for (int f = 0; f < 4; f++) { ptest_buf tmp = { 0 }; raw_wise_w(&tmp, fd[f], fl[f], wt); free(tmp.p); }
-                for (int f = 0; f < 3; f++) { ptest_buf tmp = { 0 }; raw_wise_w(&tmp, fd[f], fl[f], wt); free(tmp.p); }
+                for (int pass = 0; pass < 2; pass++) {
+                    ptest_buf tmp = { 0 };
+                    raw_wise_w(&tmp, fz, 600, wt); free(tmp.p);
+                    for (int f = 0; f < 4 - pass; f++) { ptest_buf t2 = { 0 }; raw_wise_w(&t2, fd[f], fl[f], wt); free(t2.p); }
+                }
                 raw_wise_w(&o2, t1, len3, wt);
             }
 #define SAMEB(a, b) ((a).n == (b).n && memcmp((a).p, (b).p, (a).n) == 0)
@@ -353,6 +358,7 @@ int main(int argc, char **argv)
                 for (int i = 0; i < 20; ++i) b_u32(&v, (uint32_t)ps_rnd());
                 b_u8(&v, 8);
                 b_put(&v, texts, 14 + 18 + 41);
+                b_put(&v, sz.p, sz.n); b_u32(&v, (uint32_t)crc32(0, fz, 600));
                 for (int f = 0; f < 4; f++) { b_put(&v, s[f].p, s[f].n); b_u32(&v, (uint32_t)crc32(0, fd[f], (uInt)fl[f])); }
                 if (P5 && ps_round_trip(P5, "wise 5, a file compressed before the two stored ahead of it", v.p, v.n, &c, &r, 60)) {
                     ptest_mem rm, cm;
@@ -379,11 +385,12 @@ int main(int argc, char **argv)
                 free(v.p);
             }
             for (int f = 0; f < 4; f++) free(s[f].p);
+            free(sz.p);
             free(o1.p); free(o01.p); free(oz.p); free(o2.p);
             free(w); free(w0); free(w01); free(wt);
         }
         CHECK(found);
-        free(t1); free(f1); free(f2);
+        free(t1); free(f1); free(f2); free(fz);
     }
     P = vg_plugin_find("WISE", getenv("WISE_V") ? atoi(getenv("WISE_V")) : 4);
     for (int i = 1; i < argc; ++i) {
