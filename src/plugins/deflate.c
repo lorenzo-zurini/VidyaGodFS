@@ -16,6 +16,7 @@
 #include "dgofl.h"
 #include "dizip.h"
 #include "dmz.h"
+#include "zcf.h"
 
 #include <zlib.h>
 
@@ -1320,6 +1321,76 @@ static int mz_candidates(const vgu_decode_args *a, uint64_t used, uint64_t produ
     return 0;
 }
 
+/* ---- unit kind 10: Cloudflare's zlib fork, exact (zcf.h; arc-zipmakers2) ------------------------------------------- */
+
+/* 1: the fork with p (its window win, or zeros) makes the stream [a->at, a->at + used) of `produced` content bytes bit for
+ * bit; 0: it does not; -1: out of memory */
+static int cf_try(const vgu_decode_args *a, const vgzcf_params *p, const unsigned char *win, uint64_t used, uint64_t produced)
+{
+    x7infl *f = malloc(sizeof *f);
+    unsigned char *cmp = malloc(65536);
+    if (!f || !cmp || x7infl_open(f, a->container, a->at, used)) { if (f) x7infl_close(f); free(f); free(cmp); return -1; }
+    vgzcf_enc *e = vgzcf_enc_new(p, produced, win, x7infl_pull, f);
+    int rc = e ? 0 : -1;
+    uint64_t pos = 0;
+    if (!e) goto done;
+    for (;;) {
+        const uint8_t *q;
+        size_t n;
+        int r = vgzcf_enc_more(e, &q, &n);
+        if (r < 0) { rc = 0; goto done; }   /* (the content's inflate failed: not this stream's encoder) */
+        if (r == 0) break;
+        if (n > used - pos) goto done;
+        for (size_t i = 0; i < n;) {
+            size_t k = n - i < 65536 ? n - i : 65536;
+            if (urd(a->container, a->at + pos + i, cmp, k) != VG_OK || memcmp(cmp, q + i, k) != 0) goto done;
+            i += k;
+        }
+        pos += n;
+    }
+    rc = pos == used && f->produced == produced;
+done:
+    vgzcf_enc_free(e);
+    x7infl_close(f);
+    free(f);
+    free(cmp);
+    return rc;
+}
+
+/* the fork's settings, java.util.zip's first: level 6 (Deflater.DEFAULT_COMPRESSION), then 9, 1 to 5, 7, 8; memLevel 8,
+ * windowBits 15, the default strategy; the nice length uncut (fastutil's build) and then cut (the fork as it ships); the
+ * carried window (a reused deflater: a->izwindow) and then zeros: its unit written, 1; none, 0; -1 */
+static int cf_candidates(const vgu_decode_args *a, uint64_t used, uint64_t produced, vgu_decode_result *res, char *err, size_t errlen)
+{
+    static const uint32_t LV[9] = { 6, 9, 1, 2, 3, 4, 5, 7, 8 };
+    for (int li = 0; li < 9; li++)
+        for (uint32_t cut = 0; cut < 2; cut++)
+            for (int ci = 0; ci < 2; ci++) {
+                const int carried = ci == 0;
+                if (carried && !a->izwindow) continue;
+                vgzcf_params p = { LV[li], 15, 8, 0, cut ? 0u : 1u };
+                int t = cf_try(a, &p, carried ? a->izwindow : NULL, used, produced);
+                if (t < 0) { seterr(err, errlen, "deflate: out of memory"); return -1; }
+                if (!t) continue;
+                unsigned char b[1 + 9 * 10];
+                size_t k = 0;
+                b[k++] = VGU_CFZ;
+                k += x7_put_v(b + k, VGZCF_VERSION);
+                k += x7_put_v(b + k, p.level); k += x7_put_v(b + k, p.wbits); k += x7_put_v(b + k, p.memlevel);
+                k += x7_put_v(b + k, p.strategy); k += x7_put_v(b + k, p.nocap); k += x7_put_v(b + k, (unsigned)carried);
+                k += x7_put_v(b + k, produced);
+                k += x7_put_v(b + k, used);
+                if (a->record->write(a->record->ctx, b, k) != VG_OK) { seterr(err, errlen, "deflate: the record cannot be written"); return -1; }
+                if (put_tail(a, used, err, errlen) != VG_OK) return -1;
+                res->used = used;
+                res->produced = produced;
+                res->record_end = a->record_at + k + (a->n - used);
+                res->kind = VGU_CFZ;
+                return 1;
+            }
+    return 0;
+}
+
 /* ---- unit kinds 7 and 8: Info-ZIP's deflate and Microsoft's MSZIP, exact (dizip.h) -------------------------------- */
 
 /* a pull of history bytes (MSZIP: the block before) and then the stream's inflated bytes, inflated with that history */
@@ -1574,7 +1645,7 @@ int vgu_decode_exact_with(const vgu_decode_args *a, unsigned encoders, vgu_decod
     free(f.crc);
     if (r < 0) return VG_ERR;
     const int only7z = encoders == VGU_X_7Z;
-    if (!(encoders & (VGU_X_7Z | VGU_X_GO | VGU_X_IZIP | VGU_X_MS | VGU_X_WZ | VGU_X_WISEC | VGU_X_MZ | VGU_X_IZ13C | VGU_X_IZ6H))) {
+    if (!(encoders & (VGU_X_7Z | VGU_X_GO | VGU_X_IZIP | VGU_X_MS | VGU_X_WZ | VGU_X_WISEC | VGU_X_MZ | VGU_X_IZ13C | VGU_X_IZ6H | VGU_X_CFZ))) {
         seterr(err, errlen, "deflate: no setting of the zlib family makes this stream again, and no other exact encoder is known for it");
         return VG_ERR;
     }
@@ -1609,6 +1680,11 @@ int vgu_decode_exact_with(const vgu_decode_args *a, unsigned encoders, vgu_decod
     if (go) {
         int g = go_candidates(a, used, produced, res, err, errlen);
         if (g) return g > 0 ? VG_OK : VG_ERR;
+    }
+    /* (arc-zipmakers2, ZIP 12) Cloudflare's zlib first when the container's stream before was its (VGU_X_CFZ_FIRST) */
+    if ((encoders & VGU_X_CFZ) && (encoders & VGU_X_CFZ_FIRST)) {
+        int m = cf_candidates(a, used, produced, res, err, errlen);
+        if (m) return m > 0 ? VG_OK : VG_ERR;
     }
     /* (arc-zipmakers, ZIP 11) miniz's tdefl, level 9 first (VGU_X_MZ_LAST: after every other encoder instead) */
     if ((encoders & VGU_X_MZ) && !(encoders & VGU_X_MZ_LAST)) {
@@ -1654,6 +1730,11 @@ int vgu_decode_exact_with(const vgu_decode_args *a, unsigned encoders, vgu_decod
                 x = iz_candidates(a, 100 + (int)k, 0, (size_t)-1, used, produced, res, err, errlen);
         if (x) return x > 0 ? VG_OK : VG_ERR;
     }
+    /* (arc-zipmakers2, ZIP 12) Cloudflare's zlib, after the others */
+    if ((encoders & VGU_X_CFZ) && !(encoders & VGU_X_CFZ_FIRST)) {
+        int m = cf_candidates(a, used, produced, res, err, errlen);
+        if (m) return m > 0 ? VG_OK : VG_ERR;
+    }
     if ((encoders & VGU_X_MZ) && (encoders & VGU_X_MZ_LAST)) {
         int m = mz_candidates(a, used, produced, res, err, errlen);
         if (m) return m > 0 ? VG_OK : VG_ERR;
@@ -1661,15 +1742,16 @@ int vgu_decode_exact_with(const vgu_decode_args *a, unsigned encoders, vgu_decod
     if (only7z) seterr(err, errlen, "deflate: no setting of the zlib family makes this stream again, nor 7-Zip's Deflate at -mx5, -mx7, -mx9 or -mx1 (today's or 9.20's)");
     else {
         /* (each encoder tried, named once) */
-        const char *tried[6] = { (encoders & VGU_X_7Z) ? "7-Zip's Deflate at -mx5, -mx7, -mx9 or -mx1 (today's or 9.20's)" : NULL,
+        const char *tried[7] = { (encoders & VGU_X_7Z) ? "7-Zip's Deflate at -mx5, -mx7, -mx9 or -mx1 (today's or 9.20's)" : NULL,
                                  !(encoders & VGU_X_GO) ? NULL : go ? "Go's compress/flate at any level"
                                                                     : "Go's compress/flate (the stream does not end as Go's do)",
                                  (encoders & (VGU_X_IZIP | VGU_X_IZ6H)) ? "Info-ZIP's deflate" : NULL,
                                  (encoders & VGU_X_WZ) ? "WinZip's deflate" : NULL,
                                  (encoders & VGU_X_WISEC) ? "Wise's deflate with the window carried" : NULL,
-                                 (encoders & VGU_X_MZ) ? "miniz's deflate at any level" : NULL };
+                                 (encoders & VGU_X_MZ) ? "miniz's deflate at any level" : NULL,
+                                 (encoders & VGU_X_CFZ) ? "Cloudflare's zlib" : NULL };
         seterr(err, errlen, "deflate: no setting of the zlib family makes this stream again");
-        for (int i = 0; i < 6; i++) {
+        for (int i = 0; i < 7; i++) {
             size_t L = strlen(err);
             if (tried[i] && L + strlen(tried[i]) + 8 < errlen) snprintf(err + L, errlen - L, ", nor %s", tried[i]);
         }
@@ -1733,6 +1815,36 @@ static int mz_body(const vg_reader *record, uint64_t at, uint64_t end, uint32_t 
     *flags = (uint32_t)v[1];
     *produced = v[2];
     *used = v[3];
+    return VG_OK;
+}
+
+/* (arc-zipmakers2) a kind 10 body at record [at, end) */
+static int cf_body(const vg_reader *record, uint64_t at, uint64_t end, vgzcf_params *p, int *carried, uint64_t *produced,
+                   uint64_t *used, char *err, size_t errlen)
+{
+    unsigned char b[9 * 10];
+    size_t n = end - at < sizeof b ? (size_t)(end - at) : sizeof b, i = 0;
+    if (at > end || end > record->size || (n && urd(record, at, b, n) != VG_OK)) { seterr(err, errlen, "deflate: a Cloudflare zlib unit outside its record"); return VG_ERR; }
+    uint64_t v[9];
+    for (int k = 0; k < 9; k++) {
+        v[k] = 0;
+        int ok = 0;
+        for (int sh = 0; sh < 64 && i < n; sh += 7) {
+            unsigned c = b[i++];
+            v[k] |= (uint64_t)(c & 127) << sh;
+            if (!(c & 128)) { ok = 1; break; }
+        }
+        if (!ok) { seterr(err, errlen, "deflate: a Cloudflare zlib unit that does not read"); return VG_ERR; }
+    }
+    if (i != end - at) { seterr(err, errlen, "deflate: a Cloudflare zlib unit longer than its fields"); return VG_ERR; }
+    if (v[0] != VGZCF_VERSION) { seterr(err, errlen, "deflate: a Cloudflare zlib unit of version %llu, which this build does not make", (unsigned long long)v[0]); return VG_ERR; }
+    if (v[1] < 1 || v[1] > 9 || v[2] < 9 || v[2] > 15 || v[3] < 1 || v[3] > 9 || v[4] > 4 || v[5] > 1 || v[6] > 1) {
+        seterr(err, errlen, "deflate: a Cloudflare zlib unit whose setting this build does not make"); return VG_ERR;
+    }
+    *p = (vgzcf_params){ (uint32_t)v[1], (uint32_t)v[2], (uint32_t)v[3], (uint32_t)v[4], (uint32_t)v[5] };
+    *carried = (int)v[6];
+    *produced = v[7];
+    *used = v[8];
     return VG_OK;
 }
 
@@ -2266,6 +2378,100 @@ int vgu_decode(const vgu_decode_args *a, vgu_decode_result *res, char *err, size
     return VG_OK;
 }
 
+/* (arc-zipmakers2) the cursor over a kind 10 unit: the fork run forward, copies of its state every so many output bytes */
+typedef struct cfcur {
+    const vg_reader *content;
+    uint64_t content_at, content_n, used;
+    vgzcf_params p;
+    int carried;
+    unsigned char *win;
+    vgzcf_enc *e;
+    uint64_t next;
+    const uint8_t *piece;
+    size_t npiece;
+    uint64_t piece_at;
+    vgzcf_snap *snap[X7_SNAPS_GO];
+    int nsnap;
+    uint64_t spacing, snap_next;
+    int bad;
+} cfcur;
+
+static int cfcur_pull(void *ctx, uint8_t *buf, size_t n)
+{
+    cfcur *c = ctx;
+    if (n > c->content_n - c->next || urd(c->content, c->content_at + c->next, buf, n) != VG_OK) return -1;
+    c->next += n;
+    return 0;
+}
+static void cfcur_reset(cfcur *c)
+{
+    vgzcf_enc_free(c->e);
+    c->e = NULL;
+    for (int i = 0; i < c->nsnap; i++) vgzcf_snap_free(c->snap[i]);
+    c->nsnap = 0;
+    c->piece = NULL; c->npiece = 0; c->piece_at = 0;
+}
+static void cfcur_free(cfcur *c) { if (c) { cfcur_reset(c); free(c->win); free(c); } }
+
+static int cfcur_start(cfcur *c, uint64_t off)
+{
+    vgzcf_enc_free(c->e);
+    c->e = NULL;
+    int k = c->nsnap - 1;
+    while (k >= 0 && vgzcf_snap_out_pos(c->snap[k]) > off) k--;
+    if (k >= 0) {
+        c->next = vgzcf_snap_pull_from(c->snap[k]);
+        c->e = vgzcf_restore(c->snap[k], cfcur_pull, c);
+        c->piece_at = vgzcf_snap_out_pos(c->snap[k]);
+    } else {
+        c->next = 0;
+        c->e = vgzcf_enc_new(&c->p, c->content_n, c->carried ? c->win : NULL, cfcur_pull, c);
+        c->piece_at = 0;
+    }
+    c->piece = NULL;
+    c->npiece = 0;
+    return c->e ? 0 : -1;
+}
+
+static int cfcur_read(cfcur *c, uint64_t off, unsigned char *o, size_t n, char *err, size_t errlen)
+{
+    while (n) {
+        if (c->piece && off >= c->piece_at && off < c->piece_at + c->npiece) {
+            size_t k = (size_t)(c->piece_at + c->npiece - off);
+            if (k > n) k = n;
+            memcpy(o, c->piece + (off - c->piece_at), k);
+            o += k; off += k; n -= k;
+            continue;
+        }
+        if (!c->e || off < c->piece_at) {
+            if (cfcur_start(c, off)) { seterr(err, errlen, "deflate: out of memory, or the content does not read"); return VG_ERR; }
+        }
+        uint64_t at = c->piece_at + c->npiece;
+        if (at >= c->snap_next && (c->nsnap == 0 || vgzcf_snap_out_pos(c->snap[c->nsnap - 1]) < at)) {
+            vgzcf_snap *s = vgzcf_save(c->e);
+            if (s) {
+                if (c->nsnap == X7_SNAPS_GO) {
+                    int j = 0;
+                    for (int i = 0; i < X7_SNAPS_GO; i++) { if (i & 1) c->snap[j++] = c->snap[i]; else vgzcf_snap_free(c->snap[i]); }
+                    c->nsnap = j;
+                    c->spacing *= 2;
+                }
+                c->snap[c->nsnap++] = s;
+                c->snap_next = at + c->spacing;
+            }
+        }
+        const uint8_t *q;
+        size_t k;
+        int r = vgzcf_enc_more(c->e, &q, &k);
+        if (r <= 0) { seterr(err, errlen, r < 0 ? "deflate: Cloudflare's zlib failed (out of memory, or the content does not read)" : "deflate: the Cloudflare zlib stream ended before its size"); return VG_ERR; }
+        c->piece_at = at;
+        c->piece = q;
+        c->npiece = k;
+        if (c->piece_at + k > c->used) { seterr(err, errlen, "deflate: the Cloudflare zlib stream is longer than its record says"); return VG_ERR; }
+    }
+    return VG_OK;
+}
+
 struct vgu_cursor {
     vgd_cursor *tok;
     vgz_cursor *fam;
@@ -2274,6 +2480,7 @@ struct vgu_cursor {
     x7cur *x7;                      /* made at the first exact 7-Zip unit */
     gocur *go;                      /* made at the first Go flate unit */
     mzcur *mz;                      /* (arc-zipmakers) made at the first miniz unit */
+    cfcur *cf;                      /* (arc-zipmakers2) made at the first Cloudflare zlib unit */
     dzcur *dz;                      /* made at the first Info-ZIP or MSZIP unit */
     const vg_reader *content, *record;
     vgu_unit u;
@@ -2305,6 +2512,7 @@ void vgu_cursor_free(vgu_cursor *c)
     x7cur_free(c->x7);
     gocur_free(c->go);
     mzcur_free(c->mz);
+    cfcur_free(c->cf);
     dzcur_free(c->dz);
     free(c);
 }
@@ -2349,6 +2557,17 @@ int vgu_check(vgu_cursor *c, const vg_reader *record, uint64_t rec_at, uint64_t 
         if (i > n) { seterr(err, errlen, "deflate: a miniz unit that does not read"); return VG_ERR; }
         return mz_body(record, rec_at + 1, rec_at + 1 + i, &flags, &produced, &used, err, errlen);
     }
+    if (k == VGU_CFZ) {
+        vgzcf_params p;
+        int carried;
+        uint64_t produced, used;
+        unsigned char b[9 * 10];
+        size_t n = rec_end - (rec_at + 1) < sizeof b ? (size_t)(rec_end - (rec_at + 1)) : sizeof b, i = 0;
+        if (urd(record, rec_at + 1, b, n) != VG_OK) { seterr(err, errlen, "deflate: a unit outside its record"); return VG_ERR; }
+        for (int f = 0; f < 9 && i < n; f++) { while (i < n && (b[i] & 128)) i++; i++; }
+        if (i > n) { seterr(err, errlen, "deflate: a Cloudflare zlib unit that does not read"); return VG_ERR; }
+        return cf_body(record, rec_at + 1, rec_at + 1 + i, &p, &carried, &produced, &used, err, errlen);
+    }
     if (k == VGU_IZIP || k == VGU_MSZIP) {
         dizip_params p;
         uint64_t produced, used;
@@ -2375,6 +2594,18 @@ int vgu_iz_carried(const vg_reader *record, uint64_t rec_at, uint64_t rec_end)
 {
     unsigned char k;
     if (rec_at >= rec_end || rec_end > record->size || urd(record, rec_at, &k, 1) != VG_OK) return -1;
+    if (k == VGU_CFZ) {
+        /* (arc-zipmakers2) a Cloudflare zlib unit's carried window is the same image (zcf.h): 1 or 0 */
+        vgzcf_params cp;
+        int cc;
+        uint64_t cpr, cu;
+        unsigned char cb[9 * 10];
+        size_t cn = rec_end - (rec_at + 1) < sizeof cb ? (size_t)(rec_end - (rec_at + 1)) : sizeof cb, ci = 0;
+        if (urd(record, rec_at + 1, cb, cn) != VG_OK) return -1;
+        for (int f = 0; f < 9 && ci < cn; f++) { while (ci < cn && (cb[ci] & 128)) ci++; ci++; }
+        if (ci > cn || cf_body(record, rec_at + 1, rec_at + 1 + ci, &cp, &cc, &cpr, &cu, NULL, 0) != VG_OK) return -1;
+        return cc;
+    }
     if (k != VGU_IZIP) return 0;
     dizip_params p;
     uint64_t produced, used;
@@ -2487,6 +2718,35 @@ int vgu_cursor_open(vgu_cursor *c, const vg_reader *content, const vg_reader *re
             c->mz->snap_next = GO_SPACING;
             c->mz->bad = 0;
         }
+    } else if (k == VGU_CFZ) {
+        vgzcf_params p;
+        int carried;
+        uint64_t produced, used;
+        if (u->hist_n) { seterr(err, errlen, "deflate: a Cloudflare zlib unit with history"); return VG_ERR; }
+        if (cf_body(record, u->rec_at + 1, c->body_end, &p, &carried, &produced, &used, err, errlen) != VG_OK) return VG_ERR;
+        if (produced != u->content_n || used != u->used) { seterr(err, errlen, "deflate: a Cloudflare zlib unit whose sizes are not its container's"); return VG_ERR; }
+        /* a carried unit needs the window its container's streams before it left; no other takes one */
+        if ((carried != 0) != (u->izwindow != NULL)) {
+            seterr(err, errlen, carried ? "deflate: a Cloudflare zlib unit whose window is carried from the streams before it, given none"
+                                        : "deflate: a Cloudflare zlib unit whose window starts as zeros, given another");
+            return VG_ERR;
+        }
+        if (!c->cf && !(c->cf = calloc(1, sizeof *c->cf))) { seterr(err, errlen, "deflate: out of memory"); return VG_ERR; }
+        if (c->cf->content != content || c->cf->content_at != u->content_at || c->cf->content_n != u->content_n || c->cf->used != used ||
+            memcmp(&c->cf->p, &p, sizeof p) != 0 || c->cf->carried != carried || c->cf->bad ||
+            (carried && memcmp(c->cf->win, u->izwindow, VGZCF_WINDOW) != 0)) {
+            cfcur_reset(c->cf);
+            c->cf->content = content; c->cf->content_at = u->content_at; c->cf->content_n = u->content_n; c->cf->used = used;
+            c->cf->p = p;
+            c->cf->carried = carried;
+            if (carried) {
+                if (!c->cf->win && !(c->cf->win = malloc(VGZCF_WINDOW))) { seterr(err, errlen, "deflate: out of memory"); return VG_ERR; }
+                memcpy(c->cf->win, u->izwindow, VGZCF_WINDOW);
+            }
+            c->cf->spacing = GO_SPACING;
+            c->cf->snap_next = GO_SPACING;
+            c->cf->bad = 0;
+        }
     } else if (k == VGU_IZIP || k == VGU_MSZIP) {
         dizip_params p;
         uint64_t produced, used;
@@ -2554,6 +2814,8 @@ int vgu_cursor_read(vgu_cursor *c, uint64_t off, void *buf, size_t n, char *err,
                 if (gocur_read(c->go, off, o, k, err, errlen) != VG_OK) { c->go->bad = 1; return VG_ERR; }
             } else if (c->kind == VGU_MINIZ) {
                 if (mzcur_read(c->mz, off, o, k, err, errlen) != VG_OK) { c->mz->bad = 1; return VG_ERR; }
+            } else if (c->kind == VGU_CFZ) {
+                if (cfcur_read(c->cf, off, o, k, err, errlen) != VG_OK) { c->cf->bad = 1; return VG_ERR; }
             } else if (c->kind == VGU_IZIP || c->kind == VGU_MSZIP) {
                 if (dzcur_read(c->dz, off, o, k, err, errlen) != VG_OK) { c->dz->bad = 1; return VG_ERR; }
             } else {
