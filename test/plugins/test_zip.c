@@ -2771,10 +2771,10 @@ static void cf_text(unsigned char *d, size_t n, uint32_t x)
     }
 }
 /* one raw stream of the fork (level 6, memLevel 8), its window starting as win (or zeros); the window after in after */
-static ptest_buf cf_stream(const unsigned char *d, size_t n, int nocap, const uint8_t *win, uint8_t *after)
+static ptest_buf cf_stream_m(const unsigned char *d, size_t n, int nocap, const uint8_t *win, uint8_t *after, int mem)
 {
     ptest_buf b = { 0 };
-    vgzcf *h = vgzcf_new(6, 15, 8, 0, nocap, win);
+    vgzcf *h = vgzcf_new(6, 15, mem, 0, nocap, win);
     if (!h) return b;
     b.cap = n + n / 2 + 1024; b.p = malloc(b.cap);
     const unsigned char *ip = d; unsigned in = (unsigned)n, on = (unsigned)b.cap; unsigned char *op = b.p;
@@ -2784,6 +2784,7 @@ static ptest_buf cf_stream(const unsigned char *d, size_t n, int nocap, const ui
     vgzcf_free(h);
     return b;
 }
+static ptest_buf cf_stream(const unsigned char *d, size_t n, int nocap, const uint8_t *win, uint8_t *after) { return cf_stream_m(d, n, nocap, win, after, 8); }
 
 static void case_v12(void)
 {
@@ -2807,6 +2808,12 @@ static void case_v12(void)
         ptest_buf bc = cf_stream(B, NB, 0, wa, NULL), bf = cf_stream(B, NB, 1, NULL, NULL);
         CHECK(crc_of(bc.p, bc.n) == 0x4f8ae8b1u && crc_of(bf.p, bf.n) == 0xd57f8cf6u);
         free(bc.p); free(bf.p);
+        /* memLevel 1 (an 8-bit hash: chains full of the CRC-32C hash's collisions), a fresh deflater: the oracle makes A
+         * as 6055 bytes, b55f86bd (nocap) and 51ee1e26 (the cap); memLevel 2: 5867 bytes, 37512fbe */
+        ptest_buf m1 = cf_stream_m(A, NA, 1, NULL, NULL, 1), m1c = cf_stream_m(A, NA, 0, NULL, NULL, 1), m2 = cf_stream_m(A, NA, 1, NULL, NULL, 2);
+        CHECK(m1.n == 6055 && crc_of(m1.p, m1.n) == 0xb55f86bdu && crc_of(m1c.p, m1c.n) == 0x51ee1e26u);
+        CHECK(m2.n == 5867 && crc_of(m2.p, m2.n) == 0x37512fbeu);
+        free(m1.p); free(m1c.p); free(m2.p);
     }
     /* the window after A is Info-ZIP's reads-and-slides image of A (what ZIP carries) */
     {
