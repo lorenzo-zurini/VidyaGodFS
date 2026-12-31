@@ -641,7 +641,13 @@ static void lazy_step(dizip *e)
         if (e->match_length > e->lookahead) e->match_length = e->lookahead;
         if (e->match_length == MIN_MATCH && e->strstart - e->match_start > TOO_FAR) e->match_length = MIN_MATCH - 1;
     }
-    if (e->prev_length >= MIN_MATCH && e->match_length <= e->prev_length) {
+    /* (arc-winrarzip) the far lazy rule (dizip.h): the next position's match counts one byte shorter */
+    unsigned cmp_len = e->match_length;
+    if (e->p.lazy_far && e->prev_length >= MIN_MATCH && e->match_length >= MIN_MATCH) {
+        const unsigned db = e->strstart - e->match_start, da = e->strstart - 1 - e->prev_match;
+        if (db > e->p.lazy_far && db > da + e->p.lazy_gap) cmp_len--;
+    }
+    if (e->prev_length >= MIN_MATCH && cmp_len <= e->prev_length) {
         unsigned max_insert = e->strstart + e->lookahead - MIN_MATCH;
         flush = ct_tally(e, (int)(e->strstart - 1 - e->prev_match), (int)(e->prev_length - MIN_MATCH));
         e->lookahead -= e->prev_length - 1;
@@ -680,6 +686,8 @@ int dizip_makes(const dizip_params *p)
     if (p->ms > 1 || (p->ms && (p->level != 9 || p->undeterm || p->read16))) return 0;
     if (p->ms_past > DIZIP_PAST_HEAP || (p->ms_past && !p->ms) || p->ms_search3 > 1 || (p->ms_search3 && !p->ms)) return 0;
     if (p->lazy > 1) return 0;
+    /* (arc-winrarzip) the far lazy rule: both given (each at most the window) or both 0; not with MSZIP */
+    if ((p->lazy_far == 0) != (p->lazy_gap == 0) || p->lazy_far > 32768 || p->lazy_gap > 32768 || (p->lazy_far && p->ms)) return 0;
     if (p->max_dist && (p->ms || p->max_dist <= MAX_DIST || p->max_dist > WSIZE)) return 0;   /* (arc-zipgame) */
     if (p->cfg_good || p->cfg_lazy || p->cfg_nice || p->cfg_chain) {
         /* (arc-oldzip) a configuration of its own: all four given, each in the range Info-ZIP's code works with */

@@ -1267,7 +1267,11 @@ static const unsigned char MAGIC9[8] = { 'V', 'G', 'Z', 'I', 'P', 'R', 'C', '9' 
 static const unsigned char MAGIC10[8] = { 'V', 'G', 'Z', 'I', 'P', 'R', '1', '0' };  /* (arc-oldzip: ZIP/10) */
 static const unsigned char MAGIC11[8] = { 'V', 'G', 'Z', 'I', 'P', 'R', '1', '1' };  /* (arc-zipmakers: ZIP/11) */
 static const unsigned char MAGIC12[8] = { 'V', 'G', 'Z', 'I', 'P', 'R', '1', '2' };  /* (arc-zipmakers2: ZIP/12) */
-static const unsigned char MAGIC13[8] = { 'V', 'G', 'Z', 'I', 'P', 'R', '1', '3' };  /* (ZIP/13) */
+static const unsigned char MAGIC13[8] = { 'V', 'G', 'Z', 'I', 'P', 'R', '1', '3' };  /* (arc-winrarzip: ZIP/13) */
+/* (arc-winrarzip) what ZIP 13 adds, in one place for the merge with arc-zipgame's ZIP13_ZIPGAME: the encoders (DotNetZip's
+ * segments, Info-ZIP's far lazy rule) and the zlib family's engines 4 and 5 */
+#define ZIP13_WINRARZIP (VGU_X_SEGZ | VGU_X_IZFAR)
+#define ZIP13_WINRARZIP_FAMILY (VGZ_ZLIB11 | VGZ_ZLIB11T)
 #define CIPHER_STEP (64u << 10)   /* (version 4) a cipher's state kept every this many encrypted bytes (whole blocks) */
 #define MAX_KEYS 255u
 
@@ -1289,7 +1293,7 @@ typedef struct z2index {
     int v10;                   /* (arc-oldzip) a ZIP 10 (or ZIP 11) record: and Info-ZIP units of body version 2 (WinZip's), carried */
     int v11;                   /* (arc-zipmakers) a ZIP 11 record: and miniz's units (kind 9) */
     int v12;                   /* (arc-zipmakers2) a ZIP 12 record: and Cloudflare's zlib units (kind 10) */
-    int v13;                   /* a ZIP 13 record: (arc-zipgame) and Far Cry's packer's units (kind 12) and Info-ZIP's with its own distance limit (kind 13) */
+    int v13;                   /* a ZIP 13 record: (arc-winrarzip) family units of engines 4 and 5 (zlib 1.1's ports), segments units (kind 11) and Info-ZIP units of body version 3; (arc-zipgame) Far Cry's packer's units (kind 12) and Info-ZIP's with its own distance limit (kind 13) */
     z2s *s;
     vgd_checkpoint *cp;
     uint32_t nkeys;
@@ -1775,9 +1779,15 @@ static int zip_decode_v(const vg_reader *c, vg_writer *content_out, vg_writer *r
     size_t bufn = 1u << 20;
     unsigned char *buf = malloc(bufn);
     z2s *S = calloc(z.ns ? z.ns : 1, sizeof *S);
-    vgz_search *zs = vgz_search_new_flags(ver >= 9 ? VGZ_MSO_ZLIB : 0);   /* (version 9: and Microsoft's deflate) */
+    /* (version 9: and Microsoft's deflate; version 13: and zlib 1.1's ports, engines 4 and 5) */
+    vgz_search *zs = vgz_search_new_flags((ver >= 9 ? VGZ_MSO_ZLIB : 0u) | (ver >= 13 ? ZIP13_WINRARZIP_FAMILY : 0u));
     uint8_t *izimg = ver >= 10 ? calloc(1, DIZIP_WINDOW) : NULL;          /* (version 10: WinZip's window, carried) */
     uint8_t *izimg2 = ver >= 10 ? calloc(1, DIZIP_WINDOW) : NULL, *izbefore = NULL;
+    /* (version 13, arc-winrarzip) the windows before each of the last VGU_IZ_BACK_MAX streams, newest first in izbk, for
+     * the far lazy rule's members compressed earlier than they were stored */
+    uint8_t *izring = ver >= 13 ? malloc((size_t)VGU_IZ_BACK_MAX * DIZIP_WINDOW) : NULL;
+    const unsigned char *izbk[VGU_IZ_BACK_MAX];
+    size_t nizbk = 0, izhead = 0;
     vbuf ix = { 0 };
     z2index back = { 0 }, x = { 0 };
     zkey keys[NKNOWN];
@@ -1785,7 +1795,7 @@ static int zip_decode_v(const vg_reader *c, vg_writer *content_out, vg_writer *r
     vgzc_state *cs = NULL;
     uint64_t ncs = 0, capcs = 0;
     for (size_t k = 0; k < NKNOWN; ++k) keyat[k] = -1;
-    if (!buf || !S || !zs || (ver >= 10 && (!izimg || !izimg2))) { seterr(err, errlen, "zip: out of memory"); goto done; }
+    if (!buf || !S || !zs || (ver >= 10 && (!izimg || !izimg2)) || (ver >= 13 && !izring)) { seterr(err, errlen, "zip: out of memory"); goto done; }
     uint64_t pos = 0, rec_at = 0;
     int mz_late = 0;   /* (version 11) a stream before was made by an exact encoder other than miniz's and the family */
     int cf_first = 0;  /* (version 12) the stream before was Cloudflare's zlib's */
@@ -1816,15 +1826,20 @@ static int zip_decode_v(const vg_reader *c, vg_writer *content_out, vg_writer *r
         if (izimg) { izbefore = izimg; izimg = izimg2; izimg2 = NULL; memcpy(izimg, izbefore, DIZIP_WINDOW); tee.img = izimg; }
         vgu_decode_args a = { src, at, n, v3 ? s->usize + (1u << 20) : s->usize, NULL, 0, v3 ? &capw : izimg ? &teew : content, record, rec_at,
                               cp_push, &cps, zs, NULL, NULL, izbefore };
+        if (izring) {
+            /* izbk[k]: the window before stream i - 1 - k */
+            for (size_t k = 0; k < nizbk; k++) izbk[k] = izring + ((izhead + VGU_IZ_BACK_MAX - 1 - k) % VGU_IZ_BACK_MAX) * (size_t)DIZIP_WINDOW;
+            a.izback = izbk; a.nizback = nizbk;
+        }
         vgu_decode_result res;
         char why[512];
         int dr_ok = 1;
         /* (version 5: the zlib family or nothing) */
         /* (version 11) miniz's tried early while the streams before were miniz's or the family's, else last */
         /* (version 12) and Cloudflare's zlib, last, or first while the stream before was its */
-        /* (version 13) and its own exact encoders: arc-zipgame's bits (ZIP13_ZIPGAME) */
+        /* (version 13: the one place it adds its encoders, arc-winrarzip's ZIP13_WINRARZIP and arc-zipgame's ZIP13_ZIPGAME) */
         int dres = ver >= 12 ? vgu_decode_exact_with(&a, VGU_X_7Z | VGU_X_GO | VGU_X_IZIP | VGU_X_WZ | VGU_X_IZ13C | VGU_X_MZ | (mz_late ? VGU_X_MZ_LAST : 0) |
-                                                        VGU_X_CFZ | (cf_first ? VGU_X_CFZ_FIRST : 0) | (ver >= 13 ? ZIP13_ZIPGAME : 0), &res, why, sizeof why)
+                                                        VGU_X_CFZ | (cf_first ? VGU_X_CFZ_FIRST : 0) | (ver >= 13 ? (ZIP13_WINRARZIP | ZIP13_ZIPGAME) : 0u), &res, why, sizeof why)
                  : ver >= 11 ? vgu_decode_exact_with(&a, VGU_X_7Z | VGU_X_GO | VGU_X_IZIP | VGU_X_WZ | VGU_X_IZ13C | VGU_X_MZ | (mz_late ? VGU_X_MZ_LAST : 0), &res, why, sizeof why)
                  : ver >= 10 ? vgu_decode_exact_with(&a, VGU_X_7Z | VGU_X_GO | VGU_X_IZIP | VGU_X_WZ, &res, why, sizeof why)
                  : ver >= 8 ? vgu_decode_exact_with(&a, VGU_X_7Z | VGU_X_GO | VGU_X_IZIP, &res, why, sizeof why)
@@ -1862,6 +1877,11 @@ static int zip_decode_v(const vg_reader *c, vg_writer *content_out, vg_writer *r
         }
         S[i].tail = n - res.used;
         S[i].cp_count = cps.n - S[i].cp_first;
+        if (izring && izbefore) {
+            memcpy(izring + izhead * (size_t)DIZIP_WINDOW, izbefore, DIZIP_WINDOW);   /* (the window before this stream) */
+            izhead = (izhead + 1) % VGU_IZ_BACK_MAX;
+            if (nizbk < VGU_IZ_BACK_MAX) nizbk++;
+        }
         if (izimg) { dizip_wend(izimg, &tee.st); izimg2 = izbefore; izbefore = NULL; }   /* (the next stream's window; the old buffer reused) */
         uint64_t rend = res.record_end;
         if (v4 && s->cipher) {
@@ -1931,6 +1951,7 @@ done:
     free_index2(&back);
     free(izimg);
     free(izimg2);
+    free(izring);
     free(izbefore);
     vgz_search_free(zs);
     zfree(&z);
@@ -2038,7 +2059,7 @@ static void *encoder_open_v(const vg_reader *content, const vg_reader *record, i
         if (e->x.v5 && (rd(record, s->rec_at, &kind, 1) != VG_OK ||
                         (kind != VGU_FAMILY && !(e->x.v6 && kind == VGU_7ZX) && !(e->x.v8 && (kind == VGU_GOFL || kind == VGU_IZIP)) &&
                          !(e->x.v11 && kind == VGU_MINIZ) && !(e->x.v12 && kind == VGU_CFZ) &&
-                         !(e->x.v13 && (kind == VGU_ZFAR || kind == VGU_IZFW))))) {
+                         !(e->x.v13 && (kind == VGU_SEGZ || kind == VGU_ZFAR || kind == VGU_IZFW))))) {
             /* (ZIP 5) only the zlib family's units, (ZIP 6) and 7-Zip's exact ones: a token, model or 7-Zip emulation
              * unit is a fallback, never closed here */
             if (e->x.v6)
@@ -2058,11 +2079,27 @@ static void *encoder_open_v(const vg_reader *content, const vg_reader *record, i
             zip2_encoder_close(e);
             return NULL;
         }
+        unsigned char bv3 = 0;
+        if (kind == VGU_IZIP && !e->x.v13 && rd(record, s->rec_at + 1, &bv3, 1) == VG_OK && bv3 == 3) {
+            /* (arc-winrarzip) an Info-ZIP unit of body version 3 (the far lazy rule): ZIP 13 only */
+            seterr(err, errlen, "zip: the stream at byte %llu is an Info-ZIP unit of body version 3 (the far lazy rule): only a ZIP 13 record holds one",
+                   (unsigned long long)s->data_at);
+            zip2_encoder_close(e);
+            return NULL;
+        }
         unsigned char fl = 0;
         if (e->x.v5 && !e->x.v9 && kind == VGU_FAMILY && rd(record, s->rec_at + 5, &fl, 1) == VG_OK && (fl >> 4 & 3) == VGZ_ENGINE_MSO) {
             /* (engine 3, Microsoft's deflate: ZIP 9 only) */
             seterr(err, errlen, "zip: the stream at byte %llu is a family unit of engine 3 (Microsoft's deflate): only a ZIP 9 record holds one",
                    (unsigned long long)s->data_at);
+            zip2_encoder_close(e);
+            return NULL;
+        }
+        unsigned char fl13 = 0;
+        if (e->x.v5 && !e->x.v13 && kind == VGU_FAMILY && rd(record, s->rec_at + 5, &fl13, 1) == VG_OK && (fl13 >> 4 & 7) >= VGZ_ENGINE_ZLIB11) {
+            /* (arc-winrarzip) engines 4 and 5, zlib 1.1's ports: ZIP 13 only */
+            seterr(err, errlen, "zip: the stream at byte %llu is a family unit of engine %u (zlib 1.1's): only a ZIP 13 record holds one",
+                   (unsigned long long)s->data_at, (unsigned)(fl13 >> 4 & 7));
             zip2_encoder_close(e);
             return NULL;
         }
@@ -2139,10 +2176,17 @@ static int open_unit(zenc2 *e, uint64_t lo, char *err, size_t errlen)
         unsigned char kb[2];
         if (rd(e->record, s->rec_at, kb, 2) != VG_OK) { seterr(err, errlen, "zip: the record does not read"); return VG_ERR; }
         /* (ZIP 12) and a Cloudflare zlib unit whose window is carried: the same image (zcf.h) */
-        if ((kb[0] == VGU_IZIP && kb[1] == 2) || (e->x.v12 && kb[0] == VGU_CFZ)) {
+        if ((kb[0] == VGU_IZIP && (kb[1] == 2 || (e->x.v13 && kb[1] == 3))) || (e->x.v12 && kb[0] == VGU_CFZ)) {
             /* (mode 1 only: ZIP 10 never writes mode 2, the streams made twice over) */
             int m = vgu_iz_carried(e->record, s->rec_at, s->rec_at + s->rec_n - s->hdr - s->tail);
-            if (m != 1 && m != 0) { seterr(err, errlen, "zip: the stream at byte %llu is an Info-ZIP unit whose window is carried in mode %d, which ZIP never writes", (unsigned long long)s->data_at, m); return VG_ERR; }
+            if (e->x.v13 && kb[0] == VGU_IZIP && kb[1] == 3 && m >= 3) {
+                /* (ZIP 13, the far lazy rule) carried 3 + k: the window before stream lo - 1 - k (compressed earlier than stored) */
+                const uint64_t back = (uint64_t)m - 2;
+                if (back > lo) { seterr(err, errlen, "zip: the stream at byte %llu takes the window of a stream before the first", (unsigned long long)s->data_at); return VG_ERR; }
+                if (iz_window_before(e, lo - back, err, errlen) != VG_OK) return VG_ERR;
+                u.izwindow = e->izimg;
+                m = 0;
+            } else if (m != 1 && m != 0) { seterr(err, errlen, "zip: the stream at byte %llu is an Info-ZIP unit whose window is carried in mode %d, which ZIP never writes", (unsigned long long)s->data_at, m); return VG_ERR; }
             if (m == 1) {
                 if (iz_window_before(e, lo, err, errlen) != VG_OK) return VG_ERR;
                 u.izwindow = e->izimg;
@@ -2636,6 +2680,18 @@ const vg_plugin vg_plugin_zip12 = {
  * bytes before the archive, unknown keys and methods refused, the cut-short refusal) and more exact deflate encoders.
  * Two agents add to it on their own branches (arc-zipgame, arc-winrarzip); the coordinator merges them into one ZIP 13 whose
  * encoders are the union: each adds its bits to ZIP13_* above, the one place where version 13 differs in what it tries.
+ * (arc-winrarzip) the zlib family's ENGINES 4 AND 5 (zfamily.h: zlib 1.1's decisions, and with the block truncation tried
+ * every 8192 symbols), searched after the family's other engines. WHAT MADE THEM. Dishonored's UDKRedis.zip (appended to Binaries/Redist/UE3Redist.exe; "made by 4.5", NTFS times in both
+ * headers: DotNetZip). DotNetZip's Ionic.Zlib is a port of jzlib, which keeps zlib 1.1's _tr_tally whole: the block
+ * truncation test runs every 8192 symbols. Every one of the 82 deflated members is level 9, memLevel 8, made by engine 5:
+ * 70 as one stream, the 12 of 512 KiB or more by DotNetZip's ParallelDeflateOutputStream, whose 64 KiB segments are
+ * each compressed by a fresh deflater and end with a sync flush, which is a zlib full flush every 65,536 bytes (the full
+ * flush forgets the window), then the empty last block of Z_FINISH. Found with zold.c's engine 5 run over each member:
+ * all 82 equal (scripts kept in the arc-winrarzip report).
+ * (second round) and INFO-ZIP'S DEFLATE WITH THE FAR LAZY RULE (dizip.h's lazy_far 16384, lazy_gap 1500; deflate.h's
+ * VGU_X_IZFAR): SWAT 4's SDK zip (Info-ZIP zip 2.x for Win32, -9), Starsiege: Tribes' 286 zips and 130 of Savage's 132
+ * (level 6), DEFL_UNDETERM, the window carried, or none, or the window without the last 1 to 64 members; decode keeps the
+ * windows before the last 64 streams for it.
  * (arc-zipgame) Far Cry's level1.pak files (2004, three makers besides PKZIP's):
  *   - Levels/Carrier, Cooler and Training (made by 2.0, flags 2, internal attribute 1, external 0x81800020): zlib 1.0's
  *     deflate at level 9 and memLevel 9 with a lazy rule of its own (zfar.h: a far match one byte longer does not replace
@@ -2645,11 +2701,12 @@ const vg_plugin vg_plugin_zip12 = {
  *     at 32506: unit kind 13 (VGU_X_IZFW; dizip.h's max_dist);
  *   - Levels/Treehouse's hidetreehouse.bai (its other members are already exact): Info-ZIP's level 6 with hash bits 15, a
  *     16 KiB literal buffer and DEFL_UNDETERM: a kind 7 unit of body version 1 (VGU_X_IZ6U).
- * THE RECORD, layout ZIP/13, is ZIP/12's with the trailer "VGZIPR13" and units that may also be of kinds 12 and 13 (their
- * bodies in deflate.h). Only version 13 closes ZIP/13 records; ZIP 12 refuses them, and a kind 12 or 13 unit in an older
- * layout. Seeking in a kind 12 or 13 unit: the stream is made from its start (or from the cursor's copies of the encoder's
- * state, kept every MiB of output); no restart point inside a stream. record_kept: 0 for every kind it writes. Recognition
- * and listing are version 12's (version 7's): the converter needs nothing new. */
+ * THE RECORD, layout ZIP/13, is ZIP/12's with the trailer "VGZIPR13", units that may be of kinds 11, 12 and 13 (their bodies
+ * in deflate.h), family units that may name engines 4 and 5, and Info-ZIP units of body version 3. Only version 13 closes
+ * ZIP/13 records; ZIP 12 refuses them, and any of those in a record of an older layout. Seeking in a kind 12 or 13 unit: the
+ * stream is made from its start (or from the cursor's copies of the encoder's state, kept every MiB of output); no restart
+ * point inside a stream. record_kept: 0 for every kind it writes. Recognition and listing are version 12's (version 7's):
+ * the converter needs nothing new. */
 static int zip13_decode(const vg_reader *c, vg_writer *content, vg_writer *record, char *err, size_t errlen)
 {
     uint64_t need;
@@ -2669,8 +2726,9 @@ static uint64_t zip13_record_kept(const vg_reader *record) { return zip2_kept(re
 const vg_plugin vg_plugin_zip13 = {
     VG_PLUGIN_ABI, "ZIP", 13,
     "PKZIP archive as version 12 (no fallback, cut short refused), each deflate stream made again exactly by the zlib "
-    "family, 7-Zip's Deflate, Go's compress/flate, miniz's tdefl, Info-ZIP's deflate, WinZip's, Cloudflare's zlib fork or "
-    "the makers of Far Cry's level paks, or the archive refused",
+    "family (zlib 1.1's ports among its engines: DotNetZip), 7-Zip's Deflate, Go's compress/flate, miniz's tdefl, "
+    "Info-ZIP's deflate (also with the far lazy rule of SWAT 4's and Tribes' zippers), WinZip's, Cloudflare's zlib fork "
+    "or the makers of Far Cry's level paks, or the archive refused",
     zip7_recognise, zip7_list, zip13_decode, zip13_encoded_size, zip13_encoder_open, zip2_encode, zip2_encoder_close,
     0, NULL, NULL, NULL, NULL   /* no side inputs */,
     .record_kept = zip13_record_kept

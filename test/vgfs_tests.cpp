@@ -42,6 +42,7 @@
 #include "z093.h"   // (arc-iscab: ISCAB 5's host case makes a zlib 0.93 stream)
 
 #include "zcf.h"   // (arc-zipmakers2: ZIP 12's host case makes Cloudflare zlib streams)
+#include "dsegz.h"   // (arc-winrarzip: ZIP 13's host case makes DotNetZip's segmented streams)
 #include "d7zx.h"
 #include "vgdeltaplugin.h"
 #include "vgseg.h"
@@ -3130,10 +3131,10 @@ TEST(record_kept_segrec_counts_keep_and_the_plugins_kinds) {
 }
 
 TEST(record_kept_deflate_units_by_their_kind) {
-    for (uint8_t K = 0; K < 12; ++K) {   // (arc-deflatezoo: kinds 6 Go, 7 Info-ZIP and 8 Microsoft's MSZIP are exact too; arc-zipmakers: and 9, miniz's; arc-zipmakers2: and 10, Cloudflare's zlib; 11 is no kind)
+    for (uint8_t K = 0; K < 13; ++K) {   // (arc-deflatezoo: kinds 6 Go, 7 Info-ZIP and 8 Microsoft's MSZIP are exact too; arc-zipmakers: and 9, miniz's; arc-zipmakers2: and 10, Cloudflare's zlib; arc-winrarzip: and 11, segments compressed apart; 12 is no kind)
         std::vector<uint8_t> U = { 0, 0, K, 9, 9, 9, 9 };
         vg_reader R = rkReader(U);
-        const uint64_t Want = (K == VGU_FAMILY || K == VGU_7ZX || K == VGU_GOFL || K == VGU_IZIP || K == VGU_MSZIP || K == VGU_MINIZ || K == VGU_CFZ) ? 0
+        const uint64_t Want = (K == VGU_FAMILY || K == VGU_7ZX || K == VGU_GOFL || K == VGU_IZIP || K == VGU_MSZIP || K == VGU_MINIZ || K == VGU_CFZ || K == VGU_SEGZ) ? 0
                             : (K == VGU_TOKENS || K == VGU_MODEL || K == VGU_7Z) ? 5 : UINT64_MAX;
         CHECK(vgu_record_kept(&R, 2, 5) == Want);
         CHECK(vgu_record_kept(&R, 2, 0) == UINT64_MAX);                        // no unit
@@ -22238,6 +22239,72 @@ TEST(arc_oodle_e_uepak7_and_iostore3_exact_or_refused_through_the_host) {
 // files before without the last few) through the host: listed, decoded and rebuilt by CodedSource, record_kept 0, and the
 // versions before refuse each.
 // ==========================================================================
+// (arc-winrarzip) ZIP 13 through the host: a DotNetZip archive, a member of 64 KiB segments compressed apart (unit kind 11)
+// and a member of zlib 1.1's port with the block truncation every 8192 symbols (the family's engine 5); listed, decoded,
+// rebuilt, record_kept 0; ZIP 12 refuses the archive
+TEST(arc_winrarzip_zip13_dotnetzip_through_the_host) {
+    std::vector<uint8_t> Dec(200000);
+    uint32_t X = 12345;
+    for (size_t I = 0; I < Dec.size();) {
+        for (int K = 0; K < 3 && I < Dec.size(); K++) { X ^= X << 13; X ^= X >> 17; X ^= X << 5; Dec[I++] = uint8_t(X >> 24); }
+        X ^= X << 13; X ^= X >> 17; X ^= X << 5;
+        size_t L = 12 + (X >> 8) % 30, D = 1 + (X >> 16) % (I < 20000 ? I : 20000);
+        if (D > I) continue;
+        for (size_t K = 0; K < L && I < Dec.size(); K++, I++) Dec[I] = Dec[I - D];
+    }
+    auto L16 = [](std::vector<uint8_t> &V, unsigned Y) { V.push_back(uint8_t(Y)); V.push_back(uint8_t(Y >> 8)); };
+    auto L32 = [](std::vector<uint8_t> &V, uint32_t Y) { for (int I = 0; I < 4; ++I) V.push_back(uint8_t(Y >> (8 * I))); };
+    // the segmented member: all 200000 bytes; the engine-5 member: the first 120000, one stream
+    std::vector<uint8_t> Sg(Dec.size() * 2);
+    size_t Sn = 0;
+    const dsegz_params Sp = { 5, 9, 8, 0, 65536 };
+    for (size_t At = 0; At < Dec.size(); At += 65536) {
+        const size_t K = std::min<size_t>(65536, Dec.size() - At);
+        const size_t W = dsegz_segment(&Sp, Dec.data() + At, K, Sg.data() + Sn, Sg.size() - Sn);
+        CHECK(W != size_t(-1));
+        if (W == size_t(-1)) return;
+        Sn += W;
+    }
+    std::memcpy(Sg.data() + Sn, DSEGZ_END, DSEGZ_END_N);
+    Sg.resize(Sn + DSEGZ_END_N);
+    std::vector<uint8_t> E5(Dec.size());
+    {
+        vgzold *H = vgzold_new_ex3(9, 15, 8, 0, 1, 0, 0, 1, 1);
+        const unsigned char *Ip = Dec.data(); unsigned In = 120000, On = unsigned(E5.size()); unsigned char *Op = E5.data();
+        if (H) vgzold_deflate(H, &Ip, &In, &Op, &On, 4);
+        vgzold_free(H);
+        E5.resize(size_t(Op - E5.data()));
+    }
+    CHECK(E5.size() == 23858u && uint32_t(crc32(0, E5.data(), uInt(E5.size()))) == 0xf48ed503u);   // (test_jj2's oracle answer)
+    struct Ent { std::string Name; size_t N; const std::vector<uint8_t> *S; };
+    const std::vector<Ent> Es = { { "vcredist.exe", Dec.size(), &Sg }, { "eula.rtf", 120000, &E5 } };
+    std::vector<uint8_t> Z, Cd;
+    for (const Ent &E : Es) {
+        const uint32_t At = uint32_t(Z.size()), Crc = uint32_t(crc32(0, Dec.data(), uInt(E.N)));
+        L32(Z, 0x04034b50); L16(Z, 20); L16(Z, 0); L16(Z, 8); L16(Z, 0x993b); L16(Z, 0x5d54); L32(Z, Crc);
+        L32(Z, uint32_t(E.S->size())); L32(Z, uint32_t(E.N)); L16(Z, unsigned(E.Name.size())); L16(Z, 0);
+        Z.insert(Z.end(), E.Name.begin(), E.Name.end()); Z.insert(Z.end(), E.S->begin(), E.S->end());
+        L32(Cd, 0x02014b50); L16(Cd, 45); L16(Cd, 20); L16(Cd, 0); L16(Cd, 8); L16(Cd, 0x993b); L16(Cd, 0x5d54);
+        L32(Cd, Crc); L32(Cd, uint32_t(E.S->size())); L32(Cd, uint32_t(E.N)); L16(Cd, unsigned(E.Name.size()));
+        L16(Cd, 0); L16(Cd, 0); L16(Cd, 0); L16(Cd, 0); L32(Cd, 0); L32(Cd, At);
+        Cd.insert(Cd.end(), E.Name.begin(), E.Name.end());
+    }
+    const uint32_t CdAt = uint32_t(Z.size());
+    Z.insert(Z.end(), Cd.begin(), Cd.end());
+    L32(Z, 0x06054b50); L16(Z, 0); L16(Z, 0); L16(Z, 2); L16(Z, 2); L32(Z, uint32_t(Cd.size())); L32(Z, CdAt); L16(Z, 0);
+    NxCoded Y = NxRound("ZIP", 13, Z);
+    CHECK(Y.Ok && Y.R.size() < 400 && Y.R.size() >= 40 && std::memcmp(Y.R.data() + Y.R.size() - 40, "VGZIPR13", 8) == 0);
+    const plugins::Member *Mv = NxFind(Y.Ms, "vcredist.exe");
+    CHECK(Mv && Mv->where == VG_IN_CONTENT && Mv->size == Dec.size() && std::memcmp(Y.C.data() + Mv->extents[0].at, Dec.data(), Dec.size()) == 0);
+    const vg_plugin *Z13 = plugins::Find("ZIP", 13), *Z12 = plugins::Find("ZIP", 12);
+    CHECK(Z13 && Z13->record_kept);
+    if (Z13 && Z13->record_kept) { vg_reader Rr = PcReader(Y.R); CHECK(Z13->record_kept(&Rr) == 0); }
+    vg_reader Rd = PcReader(Z);
+    PcW Cw, Rw; vg_writer CW{ &Cw, PcW::Put }, RW{ &Rw, PcW::Put };
+    char E[256] = "";
+    CHECK(Z12 && Z12->decode(&Rd, &CW, &RW, E, sizeof E) == VG_ERR && std::strstr(E, "no setting of the zlib family"));
+}
+
 // (arc-zipgame) ZIP 13: a Far Cry level1.pak member through the host. Its stream is Far Cry's packer's (zlib 1.0 at level 9,
 // memLevel 9, a far match one byte longer not taken when it reaches 1500 or more farther back: zfar.h, unit kind 12), on a text
 // with the decisions planted where only that rule makes the stream; ZIP 12 refuses it.
@@ -22293,6 +22360,53 @@ TEST(arc_zipgame_zip13_far_cry_through_the_host) {
     PcW Cw, Rw; vg_writer CW{ &Cw, PcW::Put }, RW{ &Rw, PcW::Put };
     char E[256] = "";
     CHECK(Z12 && Z12->decode(&Rd, &CW, &RW, E, sizeof E) == VG_ERR && std::strstr(E, "no setting of the zlib family"));
+}
+
+// (arc-winrarzip) ZIP 13's far lazy rule through the host: an Info-ZIP zip 2.x-for-Win32 style member (level 9, DEFL_UNDETERM,
+// a 3-byte match 100 back kept against a 4-byte one 20000 back a byte later), a kind 7 unit of body version 3
+TEST(arc_winrarzip_zip13_far_lazy_rule_through_the_host) {
+    std::vector<uint8_t> T(60000);
+    uint32_t X = 11;
+    for (auto &B : T) { X ^= X << 13; X ^= X >> 17; X ^= X << 5; B = uint8_t(0x30 + (X >> 8) % 64); }
+    for (size_t P = 21000; P + 16 < T.size(); P += 997) {
+        std::memcpy(&T[P - 100], &T[P], 3); T[P - 97] = T[P + 3] ^ 0x55;
+        std::memcpy(&T[P + 1 - 20000], &T[P + 1], 4); T[P + 5 - 20000] = T[P + 5] ^ 0x55;
+    }
+    auto Enc = [&](uint32_t Far) {
+        dizip_params Pp = { 9, 15, 15, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, Far, Far ? 1500u : 0u };
+        struct M { const std::vector<uint8_t> *T; size_t At; } Mm{ &T, 0 };
+        dizip *E = dizip_new(&Pp, T.size(), nullptr, [](void *C, uint8_t *B, size_t N) { M *m = (M *)C; std::memcpy(B, m->T->data() + m->At, N); m->At += N; return 0; }, &Mm);
+        std::vector<uint8_t> O;
+        const uint8_t *Q; size_t K;
+        while (E && dizip_more(E, &Q, &K) == 1) O.insert(O.end(), Q, Q + K);
+        dizip_free(E);
+        return O;
+    };
+    const std::vector<uint8_t> S = Enc(16384), S0 = Enc(0);
+    CHECK(!S.empty() && S != S0);
+    auto L16 = [](std::vector<uint8_t> &V, unsigned Y) { V.push_back(uint8_t(Y)); V.push_back(uint8_t(Y >> 8)); };
+    auto L32 = [](std::vector<uint8_t> &V, uint32_t Y) { for (int I = 0; I < 4; ++I) V.push_back(uint8_t(Y >> (8 * I))); };
+    const std::string Name = "SDK/Readme.txt";
+    const uint32_t Crc = uint32_t(crc32(0, T.data(), uInt(T.size())));
+    std::vector<uint8_t> Z, Cd;
+    L32(Z, 0x04034b50); L16(Z, 20); L16(Z, 2); L16(Z, 8); L16(Z, 0x993b); L16(Z, 0x5d54); L32(Z, Crc);
+    L32(Z, uint32_t(S.size())); L32(Z, uint32_t(T.size())); L16(Z, unsigned(Name.size())); L16(Z, 0);
+    Z.insert(Z.end(), Name.begin(), Name.end()); Z.insert(Z.end(), S.begin(), S.end());
+    L32(Cd, 0x02014b50); L16(Cd, 20); L16(Cd, 20); L16(Cd, 2); L16(Cd, 8); L16(Cd, 0x993b); L16(Cd, 0x5d54);
+    L32(Cd, Crc); L32(Cd, uint32_t(S.size())); L32(Cd, uint32_t(T.size())); L16(Cd, unsigned(Name.size()));
+    L16(Cd, 0); L16(Cd, 0); L16(Cd, 0); L16(Cd, 0); L32(Cd, 0x81800020u); L32(Cd, 0);
+    Cd.insert(Cd.end(), Name.begin(), Name.end());
+    const uint32_t CdAt = uint32_t(Z.size());
+    Z.insert(Z.end(), Cd.begin(), Cd.end());
+    L32(Z, 0x06054b50); L16(Z, 0); L16(Z, 0); L16(Z, 1); L16(Z, 1); L32(Z, uint32_t(Cd.size())); L32(Z, CdAt); L16(Z, 0);
+    NxCoded Y = NxRound("ZIP", 13, Z);
+    CHECK(Y.Ok && Y.R.size() >= 40 && Y.R.size() < 300 && std::memcmp(Y.R.data() + Y.R.size() - 40, "VGZIPR13", 8) == 0);
+    const vg_plugin *Z13 = plugins::Find("ZIP", 13), *Z12 = plugins::Find("ZIP", 12);
+    if (Z13 && Z13->record_kept) { vg_reader Rr = PcReader(Y.R); CHECK(Z13->record_kept(&Rr) == 0); }
+    vg_reader Rd = PcReader(Z);
+    PcW Cw, Rw; vg_writer CW{ &Cw, PcW::Put }, RW{ &Rw, PcW::Put };
+    char E[256] = "";
+    CHECK(Z12 && Z12->decode(&Rd, &CW, &RW, E, sizeof E) == VG_ERR);
 }
 
 TEST(arc_zipmakers2_zip12_jj23_wise5_through_the_host) {
