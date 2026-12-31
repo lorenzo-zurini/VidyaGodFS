@@ -3660,6 +3660,21 @@ static int hex_is(const uint8_t h[32], const char *x)
     for (int i = 0; i < 32; i++) { unsigned v; if (sscanf(x + 2 * i, "%2x", &v) != 1 || v != h[i]) return 0; }
     return 1;
 }
+/* (more known-answer inputs: kind 0 upper-case text, kind 1 short java-like lines) */
+static uint32_t k2_x;
+static unsigned k2_r(void) { k2_x = k2_x * 1103515245u + 12345u; return (k2_x >> 16) & 0x7FFF; }
+static size_t k2_make(int kind, int seed, uint8_t *b)
+{
+    static const char *U[] = { "THE ", "HELP ", "TOPIC ", "INDEX ", "SEARCH ", "WINDOW ", "APPLET ", "FRAME ", "OF ", "AND ",
+                               "2004 ", "1999 ", "42 ", "\r\n", "CONTENTS ", "GLOSSARY ", "A ", "TO " };
+    static const char *J[] = { "public ", "void ", "int ", "String ", "get", "set", "Chunk", "Listener", "(", ")", "; ", "{ ", "} ",
+                               "Object ", "data", "i", "o", "interface " };
+    size_t n = 0;
+    k2_x = 777u + (uint32_t)seed * 104729u + (uint32_t)kind * 31u;
+    if (kind == 0) { while (n < 5000) { const char *w = U[k2_r() % 18]; while (*w && n < 5000) b[n++] = (uint8_t)*w++; } }
+    else { size_t L = 90 + k2_r() % 120; while (n < L) { const char *w = J[k2_r() % 18]; while (*w && n < L) b[n++] = (uint8_t)*w++; } }
+    return n;
+}
 static ptest_buf pk25_stream(const uint8_t *d, size_t n)
 {
     ptest_buf o = { 0 };
@@ -3697,6 +3712,30 @@ static void case_v14(void)
         zs.next_in = Ks[w].p; zs.avail_in = (uInt)Ks[w].n; zs.next_out = back; zs.avail_out = (uInt)Kn[w];
         CHECK(inflate(&zs, Z_FINISH) == Z_STREAM_END && zs.total_out == Kn[w] && memcmp(back, K[w], Kn[w]) == 0);
         inflateEnd(&zs); free(back);
+    }
+    /* more known answers: an upper-case text (a zero run of code lengths past 137, lazy matches), a 130-byte line that
+     * takes the fixed codes though they cost 21 bits more, and one repeated phrase of 299 bytes (fixed codes) and of 300
+     * (a dynamic block): under 300 bytes PKZIP 2.50 always takes the fixed codes, from 300 never */
+    {
+        static const struct { int kind, seed, rep; size_t n; const char *h; } KB[4] = {
+            { 0, 0, 0, 1136, "7ebc323c18f89e134c64c15569c083c8a4be6b2ce8105ef427537ef562b38879" },
+            { 1, 18, 0, 91, "e73537f501e26f83d7250ab20753b0f5eb40ca9c539dc96bcede329217de6456" },
+            { 0, 0, 299, 23, "741f398708b608bf44804c435c9980f73f53dcbe3cdd0555c460f01d64afae17" },
+            { 0, 0, 300, 35, "2d944478a03680b43ffa8755b55d15ee20b3273f98e025f4aaf3f37e1b5d0e8e" } };
+        uint8_t *G = malloc(16384);
+        for (int i = 0; i < 4; i++) {
+            size_t gn;
+            if (KB[i].rep) { const char *ph = "help topic index "; for (gn = 0; gn < (size_t)KB[i].rep; gn++) G[gn] = (uint8_t)ph[gn % 17]; }
+            else gn = k2_make(KB[i].kind, KB[i].seed, G);
+            ptest_buf g = pk25_stream(G, gn);
+            uint8_t h[32];
+            vg_sha256_of(g.p, g.n, h);
+            CHECK(g.n == KB[i].n && hex_is(h, KB[i].h));
+            if (g.n != KB[i].n || !hex_is(h, KB[i].h)) fprintf(stderr, "  zip14 known answer B%d: %zu bytes, not PKZIP's\n", i, g.n);
+            if (i >= 2) CHECK(g.n && (g.p[0] & 7) == (i == 2 ? 3 : 5));
+            free(g.p);
+        }
+        free(G);
     }
     /* the fixed codes for the short text (block type 1) and dynamic ones for the others */
     CHECK(Ks[4].n && (Ks[4].p[0] & 7) == 3 && Ks[0].n && (Ks[0].p[0] & 7) == 5);

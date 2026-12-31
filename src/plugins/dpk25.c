@@ -489,11 +489,11 @@ int vgpk25_encode(const vgpk25_params *p, const uint8_t *in, size_t n, uint8_t *
         }
     }
     {
-        pkbw cnt = {0}; int hclen = 19, h2;
-        pk_block(&cnt, &t, 0, &hclen);
-        pkbw cf = {0};
-        pk_block(&cf, &t, 1, &h2);
-        int fixed = cf.bits < cnt.bits + 3u * (uint64_t)(19 - hclen);
+        /* the fixed codes for an input under 300 bytes, else a dynamic block, whatever their sizes (probes: a 19-token
+         * input of 299 bytes takes the fixed codes, of 300 bytes a dynamic block; a 130-byte one the fixed codes though
+         * they cost 21 bits more) */
+        int h2;
+        int fixed = n < 300;
         pkbw w = {0};
         w.b = malloc(4096); w.cap = 4096;
         if (!w.b) goto done;

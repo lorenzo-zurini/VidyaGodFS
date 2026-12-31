@@ -35,7 +35,8 @@
  * order the leaves left the heap, longest first, zlib's count fix-up on overflow; HLIT, HDIST and HCLEN trimmed as
  * zlib's; code lengths run-length coded as zlib's send_tree, except that a zero run stops at 137 and a repeat right after
  * a run cut at its maximum needs 4; a block without matches sends one distance code of length 1. The fixed codes are used
- * when their bits are fewer than the dynamic block's with HCLEN counted as 19.
+ * for an input under 300 bytes and never for a longer one, whatever the sizes (probes of 284 to 315 bytes, 19 to 314
+ * tokens).
  *
  * Not made (the encoder refuses): a stream of more than one block (the parameters change from block to block by a rule
  * not found yet), PKZIP's stored blocks, and its fast and maximum settings.
