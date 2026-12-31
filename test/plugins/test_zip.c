@@ -183,7 +183,7 @@ static int read_rinfo(const ptest_buf *record, rinfo *ri)
     int v5 = record->n >= 40 && (memcmp(record->p + record->n - 40, "VGZIPRC5", 8) == 0 || memcmp(record->p + record->n - 40, "VGZIPRC6", 8) == 0 ||
                                  memcmp(record->p + record->n - 40, "VGZIPRC8", 8) == 0 || memcmp(record->p + record->n - 40, "VGZIPRC9", 8) == 0 ||
                                  memcmp(record->p + record->n - 40, "VGZIPR10", 8) == 0 || memcmp(record->p + record->n - 40, "VGZIPR11", 8) == 0 ||
-                                 memcmp(record->p + record->n - 40, "VGZIPR12", 8) == 0);
+                                 memcmp(record->p + record->n - 40, "VGZIPR12", 8) == 0 || memcmp(record->p + record->n - 40, "VGZIPR13", 8) == 0);
     int v4 = v5 || (record->n >= 40 && memcmp(record->p + record->n - 40, "VGZIPRC4", 8) == 0);
     if (record->n >= 40 && (memcmp(record->p + record->n - 40, "VGZIPRC2", 8) == 0 || memcmp(record->p + record->n - 40, "VGZIPRC3", 8) == 0 || v4)) {
         const unsigned char *t = record->p + record->n - 40;

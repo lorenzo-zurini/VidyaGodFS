@@ -84,6 +84,11 @@ typedef struct dizip_params {
      * the file before (see dizip_window_after). Found from American McGee's Alice's pk3s, Quake III's point-release
      * pk3s, Sub Culture's Glide self-extractor and No One Lives Forever's NOLFTools001.exe: every member made again. */
     uint32_t cfg_good, cfg_lazy, cfg_nice, cfg_chain;
+    /* (arc-zipgame, 31 December) the farthest a match may reach: 0 for Info-ZIP's own MAX_DIST (32768 - 262 = 32506), or a
+     * limit above it up to 32768 (the window still slides as Info-ZIP's does). Far Cry's Rebellion level1.pak (2004) is
+     * WinZip's "normal" configuration with matches up to 32762 back: its streams are made with 32767 and with 32768 alike
+     * (no match of exactly 32768 tells them apart), with 32506 they are not. */
+    uint32_t max_dist;
 } dizip_params;
 #define DIZIP_PAST_BUFFER 257u
 /* (arc-misc5, 29 December) DirectX 8.1's MSZIP (RollerCoaster Tycoon 2's dxnt.cab, October 2001): past a block's end its

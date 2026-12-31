@@ -175,9 +175,18 @@ int vgd_cursor_read(vgd_cursor *c, uint64_t off, void *buf, size_t n, char *err,
  *                  the body is varints VGZCF_VERSION, level, windowBits, memLevel, strategy, nocap (1: longest_match's nice
  *                  length not cut to the lookahead), carried (1: the window starts as the image the container's streams
  *                  before left, vgu_unit.izwindow; 0: zeros), the content and stream sizes; then the tail. Parameters only.
+ *   12 VGU_ZFAR    (arc-zipgame, 12-31) a stream Far Cry's level1.pak packer made (zlib 1.0's deflate with a lazy rule of its
+ *                  own, zfar.h), made again EXACTLY from its content: the body is varints VGZFAR_VERSION, level, windowBits,
+ *                  memLevel, cap, notrunc, farlazy, the content and stream sizes; then the tail. Parameters only.
+ *   13 VGU_IZFW    (arc-zipgame, 12-31) a stream Info-ZIP's deflate made with a match distance limit of its own (dizip.h's
+ *                  max_dist: Far Cry's Rebellion level1.pak, WinZip's "normal" configuration reaching up to 32768 back), made
+ *                  again EXACTLY from its content, the window starting as zeros: the body is varints 1, level, hash bits,
+ *                  literal buffer bits, DEFL_UNDETERM, 16-bit first read, lazy at every level, the configuration (good, lazy,
+ *                  nice, chain), max_dist, the content and stream sizes; then the tail. Parameters only.
+ * (Kind 11 is arc-winrarzip's.)
  */
 enum { VGU_TOKENS = 1, VGU_FAMILY = 2, VGU_MODEL = 3, VGU_7Z = 4, VGU_7ZX = 5, VGU_GOFL = 6, VGU_IZIP = 7, VGU_MSZIP = 8, VGU_MINIZ = 9,
-       VGU_CFZ = 10 };
+       VGU_CFZ = 10, VGU_ZFAR = 12, VGU_IZFW = 13 };
 
 typedef struct vgz_search vgz_search;   /* zfamily.h */
 
@@ -288,6 +297,16 @@ int vgu_decode_exact_7z(const vgu_decode_args *a, vgu_decode_result *res, char *
                            neither DEFL_UNDETERM nor a carried window: Total Annihilation: Kingdoms' Iron Plague HPI packer (49
                            chunks of IPData.hpi and IPMissions.hpi that no other setting makes); a kind 7 unit of body
                            version 1, tried before Info-ZIP's other settings (after Go's and miniz's) */
+/* (arc-zipgame, ZIP 13: bits 262144, 524288, 1048576 and 2097152 are arc-zipgame's) */
+#define VGU_X_ZFAR 262144u /* Far Cry's level1.pak packer (zfar.h: zlib 1.0 at level 9, memLevel 9, a far match one byte longer
+                           not taken when it reaches 1500 or more farther back): a kind 12 unit, tried after every other
+                           encoder but miniz-last */
+#define VGU_X_IZFW 524288u /* Info-ZIP's deflate with WinZip's "normal" configuration (8, 16, 258, 32), hash and literal bits 15,
+                           DEFL_UNDETERM, the window starting as zeros and matches reaching up to 32768 back, then up to 32767
+                           (Far Cry's Rebellion level1.pak): a kind 13 unit, tried after VGU_X_ZFAR */
+#define VGU_X_IZ6U 1048576u /* Info-ZIP's deflate at level 6 with hash bits 15, a 16 KiB literal buffer (lit bits 14) and
+                           DEFL_UNDETERM, no carried window (Far Cry's Treehouse level1.pak: hidetreehouse.bai): a kind 7 unit
+                           of body version 1, tried after Info-ZIP's other settings */
 #define VGU_X_MZ_LAST 512u /* with VGU_X_MZ: miniz's tried after every other encoder instead (a container whose stream before
                            was another encoder's: a refusal pays for miniz's twelve tries, a stream of the other encoder does
                            not; the unit is the same whichever comes first, unless two encoders make the stream) */
