@@ -2062,10 +2062,11 @@ static void *encoder_open_v(const vg_reader *content, const vg_reader *record, i
             zip2_encoder_close(e);
             return NULL;
         }
-        if (e->x.v5 && !e->x.v13 && kind == VGU_FAMILY && (fl >> 4 & 7) >= VGZ_ENGINE_ZLIB11) {
+        unsigned char fl13 = 0;
+        if (e->x.v5 && !e->x.v13 && kind == VGU_FAMILY && rd(record, s->rec_at + 5, &fl13, 1) == VG_OK && (fl13 >> 4 & 7) >= VGZ_ENGINE_ZLIB11) {
             /* (arc-winrarzip) engines 4 and 5, zlib 1.1's ports: ZIP 13 only */
             seterr(err, errlen, "zip: the stream at byte %llu is a family unit of engine %u (zlib 1.1's): only a ZIP 13 record holds one",
-                   (unsigned long long)s->data_at, (unsigned)(fl >> 4 & 7));
+                   (unsigned long long)s->data_at, (unsigned)(fl13 >> 4 & 7));
             zip2_encoder_close(e);
             return NULL;
         }

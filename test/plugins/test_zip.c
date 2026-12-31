@@ -26,6 +26,7 @@
 #include "zfamily.h"
 #include "zold.h"
 #include "zcf.h"
+#include "dsegz.h"
 
 #include <zlib.h>
 
@@ -144,7 +145,7 @@ static int enc_range(void *e, uint64_t at, unsigned char *out, size_t n)
 /* What a record's index says about its streams (either version's layout), read here only to report and to aim reads. */
 static uint64_t rd64t(const unsigned char *p) { uint64_t v = 0; for (int i = 7; i >= 0; --i) v = v << 8 | p[i]; return v; }
 typedef struct sinfo { uint64_t data_at, csize, rec_at, rec_n, cp_first, ncp, hdr; int kind, cipher; } sinfo;
-typedef struct rinfo { sinfo *s; uint64_t ns, ncp, deflated, family, family_csize, family_rec, encrypted, raw, x7, go, iz, ms, mz, cf; uint64_t *obit; uint8_t *mode;
+typedef struct rinfo { sinfo *s; uint64_t ns, ncp, deflated, family, family_csize, family_rec, encrypted, raw, x7, go, iz, ms, mz, cf; uint64_t sz, e5; uint64_t *obit; uint8_t *mode;
                        uint64_t nd, nd_bytes, nd_at; size_t nd_gap_at, nd_gap_len; } rinfo;   /* (ZIP 5) the damaged ranges */
 static uint64_t cp_modes[3];
 
@@ -183,7 +184,8 @@ static int read_rinfo(const ptest_buf *record, rinfo *ri)
     int v5 = record->n >= 40 && (memcmp(record->p + record->n - 40, "VGZIPRC5", 8) == 0 || memcmp(record->p + record->n - 40, "VGZIPRC6", 8) == 0 ||
                                  memcmp(record->p + record->n - 40, "VGZIPRC8", 8) == 0 || memcmp(record->p + record->n - 40, "VGZIPRC9", 8) == 0 ||
                                  memcmp(record->p + record->n - 40, "VGZIPR10", 8) == 0 || memcmp(record->p + record->n - 40, "VGZIPR11", 8) == 0 ||
-                                 memcmp(record->p + record->n - 40, "VGZIPR12", 8) == 0);
+                                 memcmp(record->p + record->n - 40, "VGZIPR12", 8) == 0 ||
+                                 memcmp(record->p + record->n - 40, "VGZIPR13", 8) == 0);
     int v4 = v5 || (record->n >= 40 && memcmp(record->p + record->n - 40, "VGZIPRC4", 8) == 0);
     if (record->n >= 40 && (memcmp(record->p + record->n - 40, "VGZIPRC2", 8) == 0 || memcmp(record->p + record->n - 40, "VGZIPRC3", 8) == 0 || v4)) {
         const unsigned char *t = record->p + record->n - 40;
@@ -231,6 +233,8 @@ static int read_rinfo(const ptest_buf *record, rinfo *ri)
             if (S->kind == 7) ri->iz++;
             if (S->kind == 9) ri->mz++;   /* (arc-zipmakers) miniz's */
             if (S->kind == 10) ri->cf++;   /* (arc-zipmakers2) Cloudflare's zlib */
+            if (S->kind == 11) ri->sz++;   /* (arc-winrarzip) segments compressed apart */
+            if (S->kind == 2 && S->rec_at + 5 < record->n && (record->p[S->rec_at + 5] >> 4 & 7) == VGZ_ENGINE_ZLIB11T) ri->e5++;
             data_end = S->data_at + S->csize; rec_at += S->rec_n;
         }
         ri->ns = ns;
@@ -1821,7 +1825,7 @@ static void case_damaged5(void)
             ptest_mem cm, rm;
             vg_reader cr = ptest_reader(&cm, co4.p, co4.n), rr = ptest_reader(&rm, re4.p, re4.n);
             void *en = Z5->encoder_open(&cr, &rr, err, sizeof err);
-            CHECK(en == NULL && strstr(err, zv5 == 5 ? "not a ZIP 5 record" : zv5 == 12 ? "not a ZIP 12 record" : zv5 == 11 ? "not a ZIP 11 record" : zv5 == 10 ? "not a ZIP 10 record" : zv5 == 9 ? "not a ZIP 9 record" : zv5 == 8 ? "not a ZIP 8 record" : "not a ZIP 6 record") && Z5->encoded_size(&cr, &rr, err, sizeof err) == UINT64_MAX);
+            CHECK(en == NULL && strstr(err, zv5 == 5 ? "not a ZIP 5 record" : zv5 == 13 ? "not a ZIP 13 record" : zv5 == 12 ? "not a ZIP 12 record" : zv5 == 11 ? "not a ZIP 11 record" : zv5 == 10 ? "not a ZIP 10 record" : zv5 == 9 ? "not a ZIP 9 record" : zv5 == 8 ? "not a ZIP 8 record" : "not a ZIP 6 record") && Z5->encoded_size(&cr, &rr, err, sizeof err) == UINT64_MAX);
             if (en) Z5->encoder_close(en);
             cr = ptest_reader(&cm, co.p, co.n); rr = ptest_reader(&rm, re.p, re.n);
             en = Z4->encoder_open(&cr, &rr, err, sizeof err);
@@ -2237,7 +2241,7 @@ static void case_v8(uint32_t ver)
         ptest_mem cm, rm;
         vg_reader cr = ptest_reader(&cm, co.p, co.n), rr = ptest_reader(&rm, re.p, re.n);
         void *en = Z7->encoder_open(&cr, &rr, err, sizeof err);
-        CHECK(en == NULL && strstr(err, ver == 12 ? "not a ZIP 11 record" : ver == 11 ? "not a ZIP 10 record" : ver == 10 ? "not a ZIP 9 record" : ver == 9 ? "not a ZIP 8 record" : "not a ZIP 6 record"));
+        CHECK(en == NULL && strstr(err, ver == 13 ? "not a ZIP 12 record" : ver == 12 ? "not a ZIP 11 record" : ver == 11 ? "not a ZIP 10 record" : ver == 10 ? "not a ZIP 9 record" : ver == 9 ? "not a ZIP 8 record" : "not a ZIP 6 record"));
         if (en) Z7->encoder_close(en);
         rinfo_free(&ri);
         free(co.p); free(re.p);
@@ -2486,7 +2490,7 @@ static void case_v10(uint32_t vt)
         CHECK(rok && ri.ns == 7 && ri.iz + ri.family + ri.x7 + ri.go == 7 && ri.iz >= 2);
         /* g (the last stream) is WinZip's maximum, carried: a kind 7 unit of body version 2 */
         CHECK(rok && ri.s[6].kind == 7 && re.p[ri.s[6].rec_at + 1] == 2);
-        CHECK(memcmp(re.p + re.n - 40, vt == 12 ? "VGZIPR12" : vt == 11 ? "VGZIPR11" : "VGZIPR10", 8) == 0);
+        CHECK(memcmp(re.p + re.n - 40, vt == 13 ? "VGZIPR13" : vt == 12 ? "VGZIPR12" : vt == 11 ? "VGZIPR11" : "VGZIPR10", 8) == 0);
         ptest_mem km;
         vg_reader kr = ptest_reader(&km, re.p, re.n);
         CHECK(Z10->record_kept && Z10->record_kept(&kr) == 0);
@@ -2550,7 +2554,7 @@ static void case_v10(uint32_t vt)
             ptest_mem cm, rm;
             vg_reader cr = ptest_reader(&cm, co9.p, co9.n), rr = ptest_reader(&rm, re9.p, re9.n);
             void *en = Z10->encoder_open(&cr, &rr, err, sizeof err);
-            CHECK(en == NULL && strstr(err, vt == 12 ? "not a ZIP 12 record" : vt == 11 ? "not a ZIP 11 record" : "not a ZIP 10 record"));
+            CHECK(en == NULL && strstr(err, vt == 13 ? "not a ZIP 13 record" : vt == 12 ? "not a ZIP 12 record" : vt == 11 ? "not a ZIP 11 record" : "not a ZIP 10 record"));
             if (en) Z10->encoder_close(en);
             free(co9.p); free(re9.p);
         }
@@ -2664,7 +2668,10 @@ static void case_v11(void)
     if (round_trip("zip11 miniz members", zz.p, zz.n, &co, &re, 120)) {
         rinfo ri;
         int rok = read_rinfo(&re, &ri);
-        CHECK(rok && ri.ns == 8 && ri.mz == 4 && ri.family + ri.iz == 4 && ri.s[1].kind == 7 && ri.s[2].kind == 7);
+        /* (ZIP 13: the plain Info-ZIP member, unit 2, is made by the family's engine 4, zlib 1.1's decisions, which ZIP 13
+         * searches first: Gailly's lazy deflate with zlib 1.1's block ends at memLevel 9 is Info-ZIP's) */
+        CHECK(rok && ri.ns == 8 && ri.mz == 4 && ri.family + ri.iz == 4 && ri.s[1].kind == 7 && ri.s[2].kind == (zv11 == 13 ? 2 : 7));
+        if (getenv("ZIP_DEBUG_KINDS")) for (uint64_t q = 0; rok && q < ri.ns; q++) fprintf(stderr, "    unit %llu kind %d\n", (unsigned long long)q, ri.s[q].kind);
         /* the Tribes member: a kind 7 unit of body version 2, level 6, hash bits 15, literal bits 13, carried */
         if (rok) {
             const unsigned char *u = re.p + ri.s[1].rec_at;
@@ -2680,7 +2687,7 @@ static void case_v11(void)
             for (int s = 0; s < 35; s += 7) { fl |= (uint64_t)(u[i] & 127) << s; if (!(u[i++] & 128)) break; }
             CHECK(u[0] == VGU_MINIZ && u[1] == DMZ_VERSION && fl == want[k]);
         }
-        CHECK(memcmp(re.p + re.n - 40, zv11 == 12 ? "VGZIPR12" : "VGZIPR11", 8) == 0);
+        CHECK(memcmp(re.p + re.n - 40, zv11 == 13 ? "VGZIPR13" : zv11 == 12 ? "VGZIPR12" : "VGZIPR11", 8) == 0);
         ptest_mem km;
         vg_reader kr = ptest_reader(&km, re.p, re.n);
         CHECK(Z11->record_kept && Z11->record_kept(&kr) == 0);
@@ -2699,7 +2706,8 @@ static void case_v11(void)
         memcpy(bad.p + bad.n - 40, "VGZIPR10", 8);
         cr = ptest_reader(&cm, co.p, co.n); rr = ptest_reader(&rm, bad.p, bad.n);
         en = Z10->encoder_open(&cr, &rr, err, sizeof err);
-        CHECK(en == NULL && strstr(err, "unit of kind 9"));
+        /* (a ZIP 13 record: its engine 4 unit, before the miniz ones, is refused first) */
+        CHECK(en == NULL && strstr(err, zv11 == 13 ? "engine 4" : "unit of kind 9"));
         if (en) Z10->encoder_close(en);
         free(bad.p);
         /* the first miniz unit's flags (768, two varint bytes 0x80 0x06) changed to level 8's (512: 0x80 0x04): other bytes */
@@ -2746,7 +2754,7 @@ static void case_v11(void)
             ptest_mem cm, rm;
             vg_reader cr = ptest_reader(&cm, co10.p, co10.n), rr = ptest_reader(&rm, re10.p, re10.n);
             void *en = Z11->encoder_open(&cr, &rr, err, sizeof err);
-            CHECK(en == NULL && strstr(err, zv11 == 12 ? "not a ZIP 12 record" : "not a ZIP 11 record"));
+            CHECK(en == NULL && strstr(err, zv11 == 13 ? "not a ZIP 13 record" : zv11 == 12 ? "not a ZIP 12 record" : "not a ZIP 11 record"));
             if (en) Z11->encoder_close(en);
             free(co10.p); free(re10.p);
         }
@@ -2907,6 +2915,206 @@ static void case_v12(void)
     P = keep; V = keepv;
 }
 
+
+/* ---- ZIP 13 (arc-winrarzip): the family's engines 4 and 5 and unit kind 11 (DotNetZip) ---------------------------- */
+
+/* 3 random bytes, then a copy of 12 to 41 bytes from up to 20000 back, again and again (test_jj2's ka8k_input) */
+/* the segments of ka8k_in's 300000 bytes, engine 5, level 9, made by this build when it remade every one of Dishonored's
+ * parallel members (a pin) */
+#define SEG_KA_N 75716u
+#define SEG_KA_CRC 0x83db79c2u
+static void ka8k_in(unsigned char *d, size_t n)
+{
+    uint32_t x = 12345;
+    size_t i = 0;
+    while (i < n) {
+        for (int k = 0; k < 3 && i < n; k++) { x ^= x << 13; x ^= x >> 17; x ^= x << 5; d[i++] = (unsigned char)(x >> 24); }
+        x ^= x << 13; x ^= x >> 17; x ^= x << 5;
+        size_t len = 12 + (x >> 8) % 30, dist = 1 + (x >> 16) % (i < 20000 ? i : 20000);
+        if (dist > i) continue;
+        for (size_t k = 0; k < len && i < n; k++, i++) d[i] = d[i - dist];
+    }
+}
+/* zold.c's engine 5 (trunc8k) or 4, level 9, memLevel 8: one raw stream; with every > 0 a full flush after every `every`
+ * content bytes (the last piece too), then Z_FINISH with no input: the independent form of DotNetZip's segments */
+static ptest_buf e5_raw(const unsigned char *in, size_t n, int trunc8k, size_t every)
+{
+    ptest_buf z = { 0 };
+    vgzold *h = vgzold_new_ex3(9, 15, 8, 0, 1, 0, 0, 1, trunc8k);
+    if (!h) return z;
+    z.cap = n + n / 2 + 4096; z.p = malloc(z.cap);
+    unsigned char *op = z.p;
+    unsigned out_n = (unsigned)z.cap;
+    size_t pos = 0;
+    while (every && pos < n) {
+        size_t k = n - pos < every ? n - pos : every;
+        const unsigned char *ip = in + pos;
+        unsigned in_n = (unsigned)k;
+        vgzold_deflate(h, &ip, &in_n, &op, &out_n, Z_FULL_FLUSH);
+        pos += k;
+    }
+    const unsigned char *ip = in + pos;
+    unsigned in_n = (unsigned)(n - pos);
+    vgzold_deflate(h, &ip, &in_n, &op, &out_n, Z_FINISH);
+    z.n = (size_t)(op - z.p);
+    vgzold_free(h);
+    return z;
+}
+/* dsegz.c's segments of 65536 bytes, then 03 00 */
+static ptest_buf seg_raw(const unsigned char *in, size_t n, uint32_t engine, uint32_t level)
+{
+    ptest_buf z = { 0 };
+    dsegz_params p = { engine, level, 8, 0, 65536 };
+    z.cap = n + n / 2 + 4096; z.p = malloc(z.cap);
+    for (size_t pos = 0; pos < n; pos += 65536) {
+        size_t k = n - pos < 65536 ? n - pos : 65536;
+        size_t w = dsegz_segment(&p, in + pos, k, z.p + z.n, z.cap - z.n);
+        if (w == (size_t)-1) { free(z.p); memset(&z, 0, sizeof z); return z; }
+        z.n += w;
+    }
+    memcpy(z.p + z.n, DSEGZ_END, DSEGZ_END_N);
+    z.n += DSEGZ_END_N;
+    return z;
+}
+
+static void case_v13(void)
+{
+    const vg_plugin *Z12 = vg_plugin_find("ZIP", 12), *Z13 = vg_plugin_find("ZIP", 13), *keep = P;
+    CHECK(Z12 != NULL && Z13 != NULL && Z13->version == 13);
+    if (!Z12 || !Z13) return;
+    uint32_t keepv = V;
+    char err[256] = "";
+    const size_t NK = 120000, NS = 300000;
+    unsigned char *K = malloc(NK), *S = malloc(NS);
+    ka8k_in(K, NK);
+    ka8k_in(S, NS);
+    /* KNOWN ANSWER of the oracle for engine 5: zlib 1.1.4 built with -DTRUNCATE_BLOCK (test_jj2's): K at level 9 is 23858
+     * raw bytes, CRC-32 f48ed503; engine 4 (the truncation every 4096) makes other bytes */
+    ptest_buf k5 = e5_raw(K, NK, 1, 0), k4 = e5_raw(K, NK, 0, 0);
+    CHECK(k5.n == 23858 && crc_of(k5.p, k5.n) == 0xf48ed503u);
+    CHECK(k4.n != k5.n || memcmp(k4.p, k5.p, k5.n) != 0);
+    /* the segments: dsegz's fresh deflater per 64 KiB equals one engine-5 deflater with a full flush every 65536 bytes (the
+     * form that made all 12 of Dishonored's parallel members), and a pinned size and CRC-32 */
+    ptest_buf sg = seg_raw(S, NS, 5, 9), sf = e5_raw(S, NS, 1, 65536), s4 = seg_raw(S, NS, 4, 9);
+    CHECK(sg.n && sg.n == sf.n && memcmp(sg.p, sf.p, sg.n) == 0);
+    CHECK(s4.n != sg.n || memcmp(s4.p, sg.p, sg.n) != 0);
+    fprintf(stderr, "  zip13 segments: %zu bytes, CRC-32 %08x\n", sg.n, (unsigned)crc_of(sg.p, sg.n));
+    CHECK(sg.n == SEG_KA_N && crc_of(sg.p, sg.n) == SEG_KA_CRC);
+    /* an archive as DotNetZip writes it: the segmented member, an engine-5 member, a stored one, a zlib one, and a
+     * Cloudflare member (ZIP 12's path, inherited) */
+    ptest_buf z = deflated(S + 5000, 20000);
+    const size_t NA = 40000;
+    unsigned char *A = malloc(NA);
+    cf_text(A, NA, 1);
+    ptest_buf a = cf_stream(A, NA, 1, NULL, NULL);
+    zspec e[5] = { { "vcredist.exe", 0, 8, 0, 45, 0, sg.p, sg.n, NS, -1, 0, 0 },
+                   { "eula.rtf", 0, 8, 0, 45, 0, k5.p, k5.n, NK, -1, 0, 0 },
+                   { "stored.txt", 0, 0, 0, 45, 0, S + 1000, 100, 100, -1, 0, 0 },
+                   { "zlib.bin", 0, 8, 0, 45, 0, z.p, z.n, 20000, -1, 0, 0 },
+                   { "it/A.class", 0, 8, 0, 20, 0, a.p, a.n, NA, -1, 0, 0 } };
+    uint32_t crcs[5] = { crc_of(S, NS), crc_of(K, NK), crc_of(S + 1000, 100), crc_of(S + 5000, 20000), crc_of(A, NA) };
+    mk_crc = crcs;
+    ptest_buf zz = mkzip(e, 5, 0, 0), co, re;
+    mk_crc = NULL;
+    P = Z13; V = 13;
+    if (round_trip("zip13 DotNetZip members", zz.p, zz.n, &co, &re, 120)) {
+        rinfo ri;
+        int rok = read_rinfo(&re, &ri);
+        CHECK(rok && ri.ns == 4 && ri.sz == 1 && ri.e5 == 1 && ri.cf == 1 && ri.s[0].kind == VGU_SEGZ && ri.s[1].kind == VGU_FAMILY);
+        /* the segmented unit: version 1, engine 5, level 9, memLevel 8, the default strategy, 65536 bytes a segment */
+        if (rok) {
+            const unsigned char *u = re.p + ri.s[0].rec_at;
+            CHECK(u[0] == VGU_SEGZ && u[1] == DSEGZ_VERSION && u[2] == 5 && u[3] == 9 && u[4] == 8 && u[5] == 0 && u[6] == 0x80 && u[7] == 0x80 && u[8] == 4);
+        }
+        CHECK(memcmp(re.p + re.n - 40, "VGZIPR13", 8) == 0);
+        ptest_mem km;
+        vg_reader kr = ptest_reader(&km, re.p, re.n);
+        CHECK(Z13->record_kept && Z13->record_kept(&kr) == 0);
+        kr = ptest_reader(&km, re.p, re.n);
+        CHECK(Z12->record_kept(&kr) == UINT64_MAX);
+        fprintf(stderr, "  zip13 DotNetZip members: %zu bytes, units: %llu segmented, %llu engine 5, %llu family, %llu Cloudflare; record %zu\n",
+                zz.n, (unsigned long long)ri.sz, (unsigned long long)ri.e5, (unsigned long long)ri.family, (unsigned long long)ri.cf, re.n);
+        ptest_mem cm, rm;
+        vg_reader cr = ptest_reader(&cm, co.p, co.n), rr = ptest_reader(&rm, re.p, re.n);
+        void *en = Z12->encoder_open(&cr, &rr, err, sizeof err);
+        CHECK(en == NULL && strstr(err, "not a ZIP 12 record"));
+        if (en) Z12->encoder_close(en);
+        /* relabelled ZIP 12: its kind 11 unit refused */
+        ptest_buf bad = { 0 };
+        ptest_buf_write(&bad, re.p, re.n);
+        memcpy(bad.p + bad.n - 40, "VGZIPR12", 8);
+        cr = ptest_reader(&cm, co.p, co.n); rr = ptest_reader(&rm, bad.p, bad.n);
+        en = Z12->encoder_open(&cr, &rr, err, sizeof err);
+        CHECK(en == NULL && strstr(err, "unit of kind 11"));
+        if (en) Z12->encoder_close(en);
+        free(bad.p);
+        if (rok) {
+            /* the segmented unit with engine 4, or level 6: other bytes; a segment size of 65535: refused when it opens or
+             * other bytes; one segment's size changed: refused */
+            const size_t at = (size_t)ri.s[0].rec_at;
+            const size_t pos[4] = { at + 2, at + 3, at + 6, at + 10 };
+            const unsigned char val[4] = { 4, 6, 0xFF, 0 };
+            for (int f = 0; f < 4; f++) {
+                ptest_buf b2 = { 0 };
+                ptest_buf_write(&b2, re.p, re.n);
+                if (f == 3) b2.p[pos[f]] ^= 1; else b2.p[pos[f]] = val[f];
+                cr = ptest_reader(&cm, co.p, co.n); rr = ptest_reader(&rm, b2.p, b2.n);
+                en = Z13->encoder_open(&cr, &rr, err, sizeof err);
+                int differs = en == NULL;
+                if (en) {
+                    unsigned char *o = malloc(zz.n);
+                    differs = Z13->encode(en, 0, o, zz.n, err, sizeof err) != VG_OK || memcmp(o, zz.p, zz.n) != 0;
+                    free(o);
+                    Z13->encoder_close(en);
+                }
+                CHECK(differs);
+                free(b2.p);
+            }
+            /* the engine-5 family unit relabelled ZIP 12: refused for its engine */
+            ptest_buf b3 = { 0 };
+            ptest_buf_write(&b3, re.p, re.n);
+            memcpy(b3.p + b3.n - 40, "VGZIPR12", 8);
+            b3.p[at] = VGU_FAMILY;   /* (so the first unit no longer stops it: it then fails its own body or the engine check) */
+            cr = ptest_reader(&cm, co.p, co.n); rr = ptest_reader(&rm, b3.p, b3.n);
+            en = Z12->encoder_open(&cr, &rr, err, sizeof err);
+            CHECK(en == NULL);
+            if (en) Z12->encoder_close(en);
+            free(b3.p);
+        }
+        rinfo_free(&ri);
+        free(co.p); free(re.p);
+    }
+    /* an archive of the engine-5 member alone: ZIP 13 opens it with the family unit of engine 5; ZIP 12 refuses its
+     * record relabelled (the engine check) and refuses the archive */
+    {
+        zspec e1[1] = { { "eula.rtf", 0, 8, 0, 45, 0, k5.p, k5.n, NK, -1, 0, 0 } };
+        uint32_t c1[1] = { crc_of(K, NK) };
+        mk_crc = c1;
+        ptest_buf z1 = mkzip(e1, 1, 0, 0), c, r;
+        mk_crc = NULL;
+        P = Z13; V = 13;
+        if (round_trip("zip13 engine 5 member", z1.p, z1.n, &c, &r, 20)) {
+            ptest_buf b4 = { 0 };
+            ptest_buf_write(&b4, r.p, r.n);
+            memcpy(b4.p + b4.n - 40, "VGZIPR12", 8);
+            ptest_mem cm, rm;
+            vg_reader cr = ptest_reader(&cm, c.p, c.n), rr = ptest_reader(&rm, b4.p, b4.n);
+            void *en = Z12->encoder_open(&cr, &rr, err, sizeof err);
+            CHECK(en == NULL && strstr(err, "engine 5"));
+            if (!strstr(err, "engine 5")) fprintf(stderr, "    zip12 on an engine 5 unit: %s\n", en ? "opened" : err);
+            if (en) Z12->encoder_close(en);
+            free(b4.p); free(c.p); free(r.p);
+        }
+        P = Z12; V = 12;
+        CHECK(expect_refusal("zip12 refuses an engine 5 stream", &z1, "no setting of the zlib family", 0));
+        free(z1.p);
+    }
+    P = Z12; V = 12;
+    CHECK(expect_refusal("zip12 refuses DotNetZip's parallel streams", &zz, "no setting of the zlib family", 0));
+    free(zz.p); free(z.p); free(a.p); free(A); free(k5.p); free(k4.p); free(sg.p); free(sf.p); free(s4.p); free(K); free(S);
+    P = keep; V = keepv;
+}
+
 int main(int argc, char **argv)
 {
     const char *tmp = getenv("TMPDIR");
@@ -2920,6 +3128,19 @@ int main(int argc, char **argv)
         P = vg_plugin_find("ZIP", V);
         CHECK(P != NULL);
         for (int i = 1; P && i < argc; ++i) real_zip(argv[i]);
+        if (!getenv("ZIP_KEEP")) sh("rm -rf '%s'", dir);
+        return PTEST_DONE();
+    }
+    if (getenv("ZIP_ONLY_V13")) {
+        /* (arc-winrarzip: version 13's cases alone, for mutation runs: 5's, 8's, 10's and 11's again under it, then its own,
+         * which carry a Cloudflare member through it too) */
+        zv5 = 13;
+        case_damaged5(); case_empty5(); case_inherited5();
+        zv5 = 5;
+        case_v8(13);
+        case_v10(13);
+        zv11 = 13; case_v11(); zv11 = 11;
+        case_v13();
         if (!getenv("ZIP_KEEP")) sh("rm -rf '%s'", dir);
         return PTEST_DONE();
     }
@@ -3090,6 +3311,8 @@ int main(int argc, char **argv)
     zv11 = 12; case_v11(); zv11 = 11;
     fprintf(stderr, "ZIP 12: Cloudflare's zlib\n");
     case_v12();
+    fprintf(stderr, "ZIP 13: DotNetZip (the family's engines 4 and 5, segments compressed apart)\n");
+    case_v13();
     V = 2;
     P = vg_plugin_find("ZIP", 2);
     if (!getenv("ZIP_NO_BIG") && !getenv("ZIP_ONLY_V4") && !only5) family_big();
