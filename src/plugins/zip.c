@@ -1268,6 +1268,10 @@ static const unsigned char MAGIC10[8] = { 'V', 'G', 'Z', 'I', 'P', 'R', '1', '0'
 static const unsigned char MAGIC11[8] = { 'V', 'G', 'Z', 'I', 'P', 'R', '1', '1' };  /* (arc-zipmakers: ZIP/11) */
 static const unsigned char MAGIC12[8] = { 'V', 'G', 'Z', 'I', 'P', 'R', '1', '2' };  /* (arc-zipmakers2: ZIP/12) */
 static const unsigned char MAGIC13[8] = { 'V', 'G', 'Z', 'I', 'P', 'R', '1', '3' };  /* (arc-winrarzip: ZIP/13) */
+/* (arc-winrarzip) what ZIP 13 adds, in one place for the merge with arc-zipgame's ZIP13_ZIPGAME: the encoders (DotNetZip's
+ * segments, Info-ZIP's far lazy rule) and the zlib family's engines 4 and 5 */
+#define ZIP13_WINRARZIP (VGU_X_SEGZ | VGU_X_IZFAR)
+#define ZIP13_WINRARZIP_FAMILY (VGZ_ZLIB11 | VGZ_ZLIB11T)
 #define CIPHER_STEP (64u << 10)   /* (version 4) a cipher's state kept every this many encrypted bytes (whole blocks) */
 #define MAX_KEYS 255u
 
@@ -1772,7 +1776,7 @@ static int zip_decode_v(const vg_reader *c, vg_writer *content_out, vg_writer *r
     unsigned char *buf = malloc(bufn);
     z2s *S = calloc(z.ns ? z.ns : 1, sizeof *S);
     /* (version 9: and Microsoft's deflate; version 13: and zlib 1.1's ports, engines 4 and 5) */
-    vgz_search *zs = vgz_search_new_flags((ver >= 9 ? VGZ_MSO_ZLIB : 0u) | (ver >= 13 ? VGZ_ZLIB11 | VGZ_ZLIB11T : 0u));
+    vgz_search *zs = vgz_search_new_flags((ver >= 9 ? VGZ_MSO_ZLIB : 0u) | (ver >= 13 ? ZIP13_WINRARZIP_FAMILY : 0u));
     uint8_t *izimg = ver >= 10 ? calloc(1, DIZIP_WINDOW) : NULL;          /* (version 10: WinZip's window, carried) */
     uint8_t *izimg2 = ver >= 10 ? calloc(1, DIZIP_WINDOW) : NULL, *izbefore = NULL;
     vbuf ix = { 0 };
@@ -1821,7 +1825,7 @@ static int zip_decode_v(const vg_reader *c, vg_writer *content_out, vg_writer *r
         /* (version 12) and Cloudflare's zlib, last, or first while the stream before was its */
         /* (version 13, arc-winrarzip: the one place it adds its encoders) */
         int dres = ver >= 12 ? vgu_decode_exact_with(&a, VGU_X_7Z | VGU_X_GO | VGU_X_IZIP | VGU_X_WZ | VGU_X_IZ13C | VGU_X_MZ | (mz_late ? VGU_X_MZ_LAST : 0) |
-                                                        VGU_X_CFZ | (cf_first ? VGU_X_CFZ_FIRST : 0) | (ver >= 13 ? VGU_X_SEGZ | VGU_X_IZFAR : 0u), &res, why, sizeof why)
+                                                        VGU_X_CFZ | (cf_first ? VGU_X_CFZ_FIRST : 0) | (ver >= 13 ? ZIP13_WINRARZIP : 0u), &res, why, sizeof why)
                  : ver >= 11 ? vgu_decode_exact_with(&a, VGU_X_7Z | VGU_X_GO | VGU_X_IZIP | VGU_X_WZ | VGU_X_IZ13C | VGU_X_MZ | (mz_late ? VGU_X_MZ_LAST : 0), &res, why, sizeof why)
                  : ver >= 10 ? vgu_decode_exact_with(&a, VGU_X_7Z | VGU_X_GO | VGU_X_IZIP | VGU_X_WZ, &res, why, sizeof why)
                  : ver >= 8 ? vgu_decode_exact_with(&a, VGU_X_7Z | VGU_X_GO | VGU_X_IZIP, &res, why, sizeof why)

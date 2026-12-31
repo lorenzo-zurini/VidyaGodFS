@@ -22316,7 +22316,7 @@ TEST(arc_winrarzip_zip13_far_lazy_rule_through_the_host) {
         std::memcpy(&T[P + 1 - 20000], &T[P + 1], 4); T[P + 5 - 20000] = T[P + 5] ^ 0x55;
     }
     auto Enc = [&](uint32_t Far) {
-        dizip_params Pp = { 9, 15, 15, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, Far, Far ? 1536u : 0u };
+        dizip_params Pp = { 9, 15, 15, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, Far, Far ? 1500u : 0u };
         struct M { const std::vector<uint8_t> *T; size_t At; } Mm{ &T, 0 };
         dizip *E = dizip_new(&Pp, T.size(), nullptr, [](void *C, uint8_t *B, size_t N) { M *m = (M *)C; std::memcpy(B, m->T->data() + m->At, N); m->At += N; return 0; }, &Mm);
         std::vector<uint8_t> O;

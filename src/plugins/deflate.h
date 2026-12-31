@@ -302,7 +302,7 @@ int vgu_decode_exact_7z(const vgu_decode_args *a, vgu_decode_result *res, char *
                            memLevel 8, for a stream without history whose first sync marker ends its first 65,536 content bytes:
                            a kind 11 unit; tried after Go's */
 #define VGU_X_IZFAR 131072u /* (arc-winrarzip, ZIP 13) Info-ZIP's deflate with the far lazy rule (dizip.h's lazy_far 16384 and lazy_gap
-                           1536), DEFL_UNDETERM and the window a->izwindow (carried from the streams before): level 9 (SWAT 4's
+                           1500), DEFL_UNDETERM and the window a->izwindow (carried from the streams before): level 9 (SWAT 4's
                            SDK, zip 2.x for Win32), then level 6 with an 8 KiB literal buffer (Starsiege: Tribes' 2008 zips,
                            Savage); a kind 7 unit of body version 3 (body version 2's fields, then lazy_far and lazy_gap before
                            the sizes); tried after Tribes' setting (VGU_X_IZ13C) */

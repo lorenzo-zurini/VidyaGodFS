@@ -92,8 +92,10 @@ typedef struct dizip_params {
      * farther than the pending one, does not displace it (SWAT4_Modding_Overview.doc at 29,837: (3,4) kept against
      * (4,28766)); one two bytes longer does, and so does one byte longer that is near, nearer, or little farther. Found by
      * differential testing against the real streams alone (no program of this maker was run or read): lazy_far 16384 and
-     * lazy_gap 1536 make all 1,491 deflated members of SWAT4_SDK.zip, all 94 of Tribes' Editor.zip and both of Savage's
-     * 3rd-party.zip; the sites bound them to 16271 <= lazy_far < 16412 and 1280 < lazy_gap < 1541. Both 0: no such rule. */
+     * lazy_gap 1500 make all 1,491 deflated members of SWAT4_SDK.zip, all 1,578 of Savage's python272.zip, all 94 of
+     * Tribes' Editor.zip and both of Savage's 3rd-party.zip; the sites bound them to 16271 <= lazy_far < 16412 and
+     * 1450 < lazy_gap < 1514 (python272.zip's ccompiler.py keeps (4,30220) against (5,31734), 1,514 farther). Both 0: no
+     * such rule. */
     uint32_t lazy_far, lazy_gap;
 } dizip_params;
 #define DIZIP_PAST_BUFFER 257u

@@ -3140,7 +3140,7 @@ static void far_text(unsigned char *d, size_t n, uint32_t x)
 static ptest_buf deflated_far(const unsigned char *d, size_t n, int tribes, int far, uint8_t *win)
 {
     dizip_params p = tribes ? (dizip_params){ 6, 15, 13, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 } : (dizip_params){ 9, 15, 15, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
-    if (far) { p.lazy_far = 16384; p.lazy_gap = 1536; }
+    if (far) { p.lazy_far = 16384; p.lazy_gap = 1500; }
     ptest_buf b = { 0 };
     mpull m = { d, n, 0 };
     dizip *e = dizip_new(&p, n, win, mpull_fn, &m);
@@ -3193,9 +3193,9 @@ static void case_v13_far(void)
         int rok = read_rinfo(&re, &ri);
         CHECK(rok && ri.ns == 2 && ri.iz == 2 && ri.s[0].kind == VGU_IZIP && ri.s[1].kind == VGU_IZIP);
         if (rok) {
-            /* body version 3: level 9, hash 15, literal 15, DEFL_UNDETERM, the level's row, carried 1, 16384, 1536 */
+            /* body version 3: level 9, hash 15, literal 15, DEFL_UNDETERM, the level's row, carried 1, 16384, 1500 */
             const unsigned char *u = re.p + ri.s[1].rec_at;
-            CHECK(u[1] == 3 && u[2] == 9 && u[3] == 15 && u[4] == 15 && u[5] == 1 && u[12] == 1 && u[13] == 0x80 && u[14] == 0x80 && u[15] == 0x01 && u[16] == 0x80 && u[17] == 0x0c);
+            CHECK(u[1] == 3 && u[2] == 9 && u[3] == 15 && u[4] == 15 && u[5] == 1 && u[12] == 1 && u[13] == 0x80 && u[14] == 0x80 && u[15] == 0x01 && u[16] == 0xdc && u[17] == 0x0b);
         }
         ptest_mem km;
         vg_reader kr = ptest_reader(&km, re.p, re.n);

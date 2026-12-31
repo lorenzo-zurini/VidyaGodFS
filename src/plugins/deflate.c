@@ -1602,8 +1602,9 @@ static int iz_candidates(const vgu_decode_args *a, int ms, size_t from, size_t t
     const unsigned char *wzwin = wiseb ? a->izback[kback] : ms == 5 ? a->izwindow2 : a->izwindow;
     if (far) {
         ms = 0;
-        cand[nc] = (dizip_params){ 9, 15, 15, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 16384, 1536 }; warm[nc++] = 0;   /* (SWAT 4's SDK: zip 2.x for Win32, -9) */
-        cand[nc] = (dizip_params){ 6, 15, 13, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 16384, 1536 }; warm[nc++] = 0;   /* (Tribes' 2008 members, Savage) */
+        cand[nc] = (dizip_params){ 9, 15, 15, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 16384, 1500 }; warm[nc++] = 0;   /* (SWAT 4's SDK: zip 2.x for Win32, -9) */
+        cand[nc] = (dizip_params){ 6, 15, 13, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 16384, 1500 }; warm[nc++] = 0;   /* (Tribes' 2008 members, Savage) */
+        cand[nc] = (dizip_params){ 6, 15, 15, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 16384, 1500 }; warm[nc++] = 0;   /* (Savage's maps, 2castles_q.s2z) */
     } else if (ms == 7) {
         ms = 0;
         cand[nc] = (dizip_params){ 6, 15, 14, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 }; warm[nc++] = 0;   /* (arc-misc4: Kingdoms' Iron Plague HPIs) */
