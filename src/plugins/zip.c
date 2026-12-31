@@ -1268,6 +1268,10 @@ static const unsigned char MAGIC10[8] = { 'V', 'G', 'Z', 'I', 'P', 'R', '1', '0'
 static const unsigned char MAGIC11[8] = { 'V', 'G', 'Z', 'I', 'P', 'R', '1', '1' };  /* (arc-zipmakers: ZIP/11) */
 static const unsigned char MAGIC12[8] = { 'V', 'G', 'Z', 'I', 'P', 'R', '1', '2' };  /* (arc-zipmakers2: ZIP/12) */
 static const unsigned char MAGIC13[8] = { 'V', 'G', 'Z', 'I', 'P', 'R', '1', '3' };  /* (arc-winrarzip: ZIP/13) */
+static const unsigned char MAGIC14[8] = { 'V', 'G', 'Z', 'I', 'P', 'R', '1', '4' };  /* (arc-zipgame: ZIP/14) */
+/* (arc-zipgame) what ZIP 14 adds to ZIP 13, in one place: PKZIP 2.50 for Win32's deflate, normal setting, one block (unit
+ * kind 15) */
+#define ZIP14_ZIPGAME (VGU_X_PK25)
 /* (arc-winrarzip) what ZIP 13 adds, in one place for the merge with arc-zipgame's ZIP13_ZIPGAME: the encoders (DotNetZip's
  * segments, Info-ZIP's far lazy rule) and the zlib family's engines 4 and 5 */
 #define ZIP13_WINRARZIP (VGU_X_SEGZ | VGU_X_IZFAR)
@@ -1293,6 +1297,7 @@ typedef struct z2index {
     int v10;                   /* (arc-oldzip) a ZIP 10 (or ZIP 11) record: and Info-ZIP units of body version 2 (WinZip's), carried */
     int v11;                   /* (arc-zipmakers) a ZIP 11 record: and miniz's units (kind 9) */
     int v12;                   /* (arc-zipmakers2) a ZIP 12 record: and Cloudflare's zlib units (kind 10) */
+    int v14;                   /* (arc-zipgame) a ZIP 14 record: PKZIP 2.50's units (kind 15) besides ZIP 13's */
     int v13;                   /* a ZIP 13 record: (arc-winrarzip) family units of engines 4 and 5 (zlib 1.1's ports), segments units (kind 11) and Info-ZIP units of body version 3; (arc-zipgame) Far Cry's packer's units (kind 12) and Info-ZIP's with its own distance limit (kind 13) */
     z2s *s;
     vgd_checkpoint *cp;
@@ -1378,7 +1383,7 @@ static void put_index2(vbuf *b, const z2index *x, int ver)
         }
     }
     unsigned char t[TRAILER2];
-    memcpy(t, ver >= 13 ? MAGIC13 : ver >= 12 ? MAGIC12 : ver >= 11 ? MAGIC11 : ver >= 10 ? MAGIC10 : ver >= 9 ? MAGIC9 : ver >= 8 ? MAGIC8 : ver >= 6 ? MAGIC6 : ver >= 5 ? MAGIC5 : ver >= 4 ? MAGIC4 : ver == 3 ? MAGIC3 : MAGIC2, 8);
+    memcpy(t, ver >= 14 ? MAGIC14 : ver >= 13 ? MAGIC13 : ver >= 12 ? MAGIC12 : ver >= 11 ? MAGIC11 : ver >= 10 ? MAGIC10 : ver >= 9 ? MAGIC9 : ver >= 8 ? MAGIC8 : ver >= 6 ? MAGIC6 : ver >= 5 ? MAGIC5 : ver >= 4 ? MAGIC4 : ver == 3 ? MAGIC3 : MAGIC2, 8);
     wr64(t + 8, x->container_size); wr64(t + 16, x->content_size); wr64(t + 24, x->index_at); wr64(t + 32, b->n - start);
     vb_put(b, t, TRAILER2);
 }
@@ -1394,7 +1399,8 @@ static int read_trailer2(const vg_reader *record, z2index *x, int want, char *er
     unsigned char t[TRAILER2];
     memset(x, 0, sizeof *x);
     int ok = record->size >= TRAILER2 && rd(record, record->size - TRAILER2, t, TRAILER2) == VG_OK;
-    if (want == 13) ok = ok && memcmp(t, MAGIC13, 8) == 0;
+    if (want == 14) ok = ok && memcmp(t, MAGIC14, 8) == 0;
+    else if (want == 13) ok = ok && memcmp(t, MAGIC13, 8) == 0;
     else if (want == 12) ok = ok && memcmp(t, MAGIC12, 8) == 0;
     else if (want == 11) ok = ok && memcmp(t, MAGIC11, 8) == 0;
     else if (want == 10) ok = ok && memcmp(t, MAGIC10, 8) == 0;
@@ -1405,7 +1411,7 @@ static int read_trailer2(const vg_reader *record, z2index *x, int want, char *er
     else if (want == 4) ok = ok && memcmp(t, MAGIC4, 8) == 0;
     else ok = ok && (memcmp(t, MAGIC2, 8) == 0 || memcmp(t, MAGIC3, 8) == 0);
     if (!ok) {
-        seterr(err, errlen, want == 13 ? "zip: the record is not a ZIP 13 record" : want == 12 ? "zip: the record is not a ZIP 12 record" : want == 11 ? "zip: the record is not a ZIP 11 record" : want == 10 ? "zip: the record is not a ZIP 10 record" : want == 9 ? "zip: the record is not a ZIP 9 record" : want == 8 ? "zip: the record is not a ZIP 8 record" : want == 6 ? "zip: the record is not a ZIP 6 record" : want == 5 ? "zip: the record is not a ZIP 5 record" : want == 4 ? "zip: the record is not a ZIP 4 record" :
+        seterr(err, errlen, want == 14 ? "zip: the record is not a ZIP 14 record" : want == 13 ? "zip: the record is not a ZIP 13 record" : want == 12 ? "zip: the record is not a ZIP 12 record" : want == 11 ? "zip: the record is not a ZIP 11 record" : want == 10 ? "zip: the record is not a ZIP 10 record" : want == 9 ? "zip: the record is not a ZIP 9 record" : want == 8 ? "zip: the record is not a ZIP 8 record" : want == 6 ? "zip: the record is not a ZIP 6 record" : want == 5 ? "zip: the record is not a ZIP 5 record" : want == 4 ? "zip: the record is not a ZIP 4 record" :
                "zip: the record is not a ZIP 2 or ZIP 3 record");
         return VG_ERR;
     }
@@ -1419,6 +1425,7 @@ static int read_trailer2(const vg_reader *record, z2index *x, int want, char *er
     x->v11 = want >= 11;
     x->v12 = want >= 12;
     x->v13 = want >= 13;
+    x->v14 = want >= 14;
     x->container_size = rd64(t + 8); x->content_size = rd64(t + 16); x->index_at = rd64(t + 24); x->index_n = rd64(t + 32);
     if (x->index_at > record->size - TRAILER2 || x->index_n != record->size - TRAILER2 - x->index_at) {
         seterr(err, errlen, "zip: the record's index does not fit it"); return VG_ERR;
@@ -1770,7 +1777,7 @@ static int zip_decode_v(const vg_reader *c, vg_writer *content_out, vg_writer *r
     zarc z;
     if (zparse(&z, c, NULL, ver, err, errlen) != VG_OK) return VG_ERR;
     int v3 = ver >= 3 && ver < 5, v4 = ver >= 4, v5 = ver >= 5;   /* (v3: a stream may be RAW; never in version 5) */
-    int layout = ver >= 13 ? 13 : ver >= 12 ? 12 : ver >= 11 ? 11 : ver >= 10 ? 10 : ver >= 9 ? 9 : ver >= 8 ? 8 : ver >= 6 ? 6 : v5 ? 5 : v4 ? 4 : 0;   /* (the record's trailer the read back wants) */
+    int layout = ver >= 14 ? 14 : ver >= 13 ? 13 : ver >= 12 ? 12 : ver >= 11 ? 11 : ver >= 10 ? 10 : ver >= 9 ? 9 : ver >= 8 ? 8 : ver >= 6 ? 6 : v5 ? 5 : v4 ? 4 : 0;   /* (the record's trailer the read back wants) */
     counted cc = { content_out, 0 }, rc_ = { record_out, 0 };
     vg_writer content_w = { &cc, counted_write }, record_w = { &rc_, counted_write };
     vg_writer *content = &content_w, *record = &record_w;
@@ -1839,7 +1846,7 @@ static int zip_decode_v(const vg_reader *c, vg_writer *content_out, vg_writer *r
         /* (version 12) and Cloudflare's zlib, last, or first while the stream before was its */
         /* (version 13: the one place it adds its encoders, arc-winrarzip's ZIP13_WINRARZIP and arc-zipgame's ZIP13_ZIPGAME) */
         int dres = ver >= 12 ? vgu_decode_exact_with(&a, VGU_X_7Z | VGU_X_GO | VGU_X_IZIP | VGU_X_WZ | VGU_X_IZ13C | VGU_X_MZ | (mz_late ? VGU_X_MZ_LAST : 0) |
-                                                        VGU_X_CFZ | (cf_first ? VGU_X_CFZ_FIRST : 0) | (ver >= 13 ? (ZIP13_WINRARZIP | ZIP13_ZIPGAME) : 0u), &res, why, sizeof why)
+                                                        VGU_X_CFZ | (cf_first ? VGU_X_CFZ_FIRST : 0) | (ver >= 13 ? (ZIP13_WINRARZIP | ZIP13_ZIPGAME) : 0u) | (ver >= 14 ? ZIP14_ZIPGAME : 0u), &res, why, sizeof why)
                  : ver >= 11 ? vgu_decode_exact_with(&a, VGU_X_7Z | VGU_X_GO | VGU_X_IZIP | VGU_X_WZ | VGU_X_IZ13C | VGU_X_MZ | (mz_late ? VGU_X_MZ_LAST : 0), &res, why, sizeof why)
                  : ver >= 10 ? vgu_decode_exact_with(&a, VGU_X_7Z | VGU_X_GO | VGU_X_IZIP | VGU_X_WZ, &res, why, sizeof why)
                  : ver >= 8 ? vgu_decode_exact_with(&a, VGU_X_7Z | VGU_X_GO | VGU_X_IZIP, &res, why, sizeof why)
@@ -1933,7 +1940,7 @@ static int zip_decode_v(const vg_reader *c, vg_writer *content_out, vg_writer *r
         vg_reader back_r = { &ms, rec_at + ix.n, memspan_read };
         if (load_index2(&back_r, z.content_size, layout, &back, err, errlen) != VG_OK) goto done;
         vbuf again = { 0 };
-        put_index2(&again, &back, ver >= 13 ? 13 : ver >= 12 ? 12 : ver >= 11 ? 11 : ver >= 10 ? 10 : ver >= 9 ? 9 : ver >= 8 ? 8 : ver >= 6 ? 6 : v5 ? 5 : v4 ? 4 : back.v3 ? 3 : 2);
+        put_index2(&again, &back, ver >= 14 ? 14 : ver >= 13 ? 13 : ver >= 12 ? 12 : ver >= 11 ? 11 : ver >= 10 ? 10 : ver >= 9 ? 9 : ver >= 8 ? 8 : ver >= 6 ? 6 : v5 ? 5 : v4 ? 4 : back.v3 ? 3 : 2);
         int same = !again.oom && again.n == ix.n && memcmp(again.p, ix.p, ix.n) == 0 && back.ncp == cps.n && back.ncs == ncs &&
                    back.nd == x.nd;
         free(again.p);
@@ -2059,7 +2066,7 @@ static void *encoder_open_v(const vg_reader *content, const vg_reader *record, i
         if (e->x.v5 && (rd(record, s->rec_at, &kind, 1) != VG_OK ||
                         (kind != VGU_FAMILY && !(e->x.v6 && kind == VGU_7ZX) && !(e->x.v8 && (kind == VGU_GOFL || kind == VGU_IZIP)) &&
                          !(e->x.v11 && kind == VGU_MINIZ) && !(e->x.v12 && kind == VGU_CFZ) &&
-                         !(e->x.v13 && (kind == VGU_SEGZ || kind == VGU_ZFAR || kind == VGU_IZFW))))) {
+                         !(e->x.v13 && (kind == VGU_SEGZ || kind == VGU_ZFAR || kind == VGU_IZFW)) && !(e->x.v14 && kind == VGU_PK25)))) {
             /* (ZIP 5) only the zlib family's units, (ZIP 6) and 7-Zip's exact ones: a token, model or 7-Zip emulation
              * unit is a fallback, never closed here */
             if (e->x.v6)
@@ -2732,4 +2739,43 @@ const vg_plugin vg_plugin_zip13 = {
     zip7_recognise, zip7_list, zip13_decode, zip13_encoded_size, zip13_encoder_open, zip2_encode, zip2_encoder_close,
     0, NULL, NULL, NULL, NULL   /* no side inputs */,
     .record_kept = zip13_record_kept
+};
+
+/* ZIP 14 (arc-zipgame, 31 December): version 13 (every exact path of it, and so of every version before) plus PKZIP 2.50 for
+ * Win32's deflate at its normal setting, a stream of one block made again exactly from its content (dpk25.h: unit kind 15,
+ * VGU_X_PK25, tried after every other encoder): EA's webhelp.jar (RoboHelp's WebHelp applet in Need for Speed Underground 2
+ * and Most Wanted, SimCity 4, FIFA 2005, FIFA 12, Battlefield 2 and 2142: made by 2.5 on FAT, flags 0, the 32-byte local
+ * NTFS extra), all 92 of its streams. How the encoder was found: PKZIP25.EXE run as a black box under Wine on probe files
+ * built one change at a time (dpk25.h). A stream of more than one block, PKZIP's stored blocks and its fast and maximum
+ * settings are not made: such an archive is refused as before.
+ * THE RECORD, layout ZIP/14, is ZIP/13's with the trailer "VGZIPR14" and units that may also be of kind 15 (varints
+ * VGPK25_VERSION, the setting, the content and stream sizes; then the tail). Only version 14 closes ZIP/14 records; ZIP 13
+ * refuses them, and a kind 15 unit in a record of an older layout. Seeking in a kind 15 unit: the stream is made whole from
+ * its content (one block holds at most a few MiB of content) and read from memory. record_kept: 0 for every kind it writes.
+ * Recognition and listing are version 13's (version 7's): the converter needs nothing new. */
+static int zip14_decode(const vg_reader *c, vg_writer *content, vg_writer *record, char *err, size_t errlen)
+{
+    uint64_t need;
+    if (zip_cut(c, &need)) { vg_cut_short(err, errlen, need, c->size); return VG_ERR; }
+    return zip_decode_v(c, content, record, 14, err, errlen);
+}
+static uint64_t zip14_encoded_size(const vg_reader *content, const vg_reader *record, char *err, size_t errlen)
+{
+    return encoded_size_v(content, record, 14, err, errlen);
+}
+static void *zip14_encoder_open(const vg_reader *content, const vg_reader *record, char *err, size_t errlen)
+{
+    return encoder_open_v(content, record, 14, err, errlen);
+}
+static uint64_t zip14_record_kept(const vg_reader *record) { return zip2_kept(record, 14); }
+
+const vg_plugin vg_plugin_zip14 = {
+    VG_PLUGIN_ABI, "ZIP", 14,
+    "PKZIP archive as version 13 (no fallback, cut short refused), each deflate stream made again exactly by the zlib "
+    "family (zlib 1.1's ports among its engines: DotNetZip), 7-Zip's Deflate, Go's compress/flate, miniz's tdefl, "
+    "Info-ZIP's deflate (also with the far lazy rule of SWAT 4's and Tribes' zippers), WinZip's, Cloudflare's zlib fork, "
+    "the makers of Far Cry's level paks or PKZIP 2.50's normal setting in one block, or the archive refused",
+    zip7_recognise, zip7_list, zip14_decode, zip14_encoded_size, zip14_encoder_open, zip2_encode, zip2_encoder_close,
+    0, NULL, NULL, NULL, NULL   /* no side inputs */,
+    .record_kept = zip14_record_kept
 };

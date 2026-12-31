@@ -39,6 +39,7 @@
 #include "qtmenc.h"   // (arc-quantum: CAB 14's host case makes Quantum frames with it)
 #include "dmz.h"   // (arc-zipmakers: ZIP 11's host case makes miniz streams)
 #include "zold.h"
+#include "dpk25.h"
 #include "z093.h"   // (arc-iscab: ISCAB 5's host case makes a zlib 0.93 stream)
 
 #include "zcf.h"   // (arc-zipmakers2: ZIP 12's host case makes Cloudflare zlib streams)
@@ -22360,6 +22361,53 @@ TEST(arc_zipgame_zip13_far_cry_through_the_host) {
     PcW Cw, Rw; vg_writer CW{ &Cw, PcW::Put }, RW{ &Rw, PcW::Put };
     char E[256] = "";
     CHECK(Z12 && Z12->decode(&Rd, &CW, &RW, E, sizeof E) == VG_ERR && std::strstr(E, "no setting of the zlib family"));
+}
+
+// (arc-zipgame) ZIP 14: a PKZIP 2.50 member through the host. Its stream is PKZIP 2.50 for Win32's normal setting in one block
+// (dpk25.h, unit kind 15; test_zip pins the encoder against PKZIP25.EXE's own streams), made by 2.5 with the attributes PKZIP
+// writes; ZIP 13 refuses it.
+TEST(arc_zipgame_zip14_pkzip_through_the_host) {
+    std::vector<uint8_t> T;
+    uint32_t X = 12345u + 7919u;
+    auto Rn = [&]() { X = X * 1103515245u + 12345u; return (X >> 16) & 0x7FFF; };
+    while (T.size() < 9000) {
+        if (T.size() > 64 && Rn() % 9 == 0) {
+            size_t L = 3 + Rn() % 20, D = 1 + Rn() % (T.size() < 4000 ? T.size() : 4000);
+            for (size_t I = 0; I < L && T.size() < 9000; ++I) T.push_back(T[T.size() - D]);
+        } else T.push_back(uint8_t(0xF0 | (Rn() & 15)));
+    }
+    vgpk25_params Pp = { 0 };
+    uint8_t *Out = nullptr; size_t On = 0; char Why[160] = "";
+    CHECK(vgpk25_encode(&Pp, T.data(), T.size(), &Out, &On, Why, sizeof Why) == 1);
+    const std::vector<uint8_t> S(Out, Out + On);
+    std::free(Out);
+    CHECK(S.size() == 3235);   /* (PKZIP25.EXE's own stream for this input is 3,235 bytes; test_zip pins its SHA-256) */
+    auto L16 = [](std::vector<uint8_t> &V, unsigned Y) { V.push_back(uint8_t(Y)); V.push_back(uint8_t(Y >> 8)); };
+    auto L32 = [](std::vector<uint8_t> &V, uint32_t Y) { for (int I = 0; I < 4; ++I) V.push_back(uint8_t(Y >> (8 * I))); };
+    const std::string Name = "hhapplet/ListView.class";
+    const uint32_t Crc = uint32_t(crc32(0, T.data(), uInt(T.size())));
+    std::vector<uint8_t> Z, Cd;
+    L32(Z, 0x04034b50); L16(Z, 20); L16(Z, 0); L16(Z, 8); L16(Z, 0x5c21); L16(Z, 0x3021); L32(Z, Crc);
+    L32(Z, uint32_t(S.size())); L32(Z, uint32_t(T.size())); L16(Z, unsigned(Name.size())); L16(Z, 0);
+    Z.insert(Z.end(), Name.begin(), Name.end()); Z.insert(Z.end(), S.begin(), S.end());
+    L32(Cd, 0x02014b50); L16(Cd, 25); L16(Cd, 20); L16(Cd, 0); L16(Cd, 8); L16(Cd, 0x5c21); L16(Cd, 0x3021);
+    L32(Cd, Crc); L32(Cd, uint32_t(S.size())); L32(Cd, uint32_t(T.size())); L16(Cd, unsigned(Name.size()));
+    L16(Cd, 0); L16(Cd, 0); L16(Cd, 0); L16(Cd, 0); L32(Cd, 0x20u); L32(Cd, 0);
+    Cd.insert(Cd.end(), Name.begin(), Name.end());
+    const uint32_t CdAt = uint32_t(Z.size());
+    Z.insert(Z.end(), Cd.begin(), Cd.end());
+    L32(Z, 0x06054b50); L16(Z, 0); L16(Z, 0); L16(Z, 1); L16(Z, 1); L32(Z, uint32_t(Cd.size())); L32(Z, CdAt); L16(Z, 0);
+    NxCoded Y = NxRound("ZIP", 14, Z);
+    CHECK(Y.Ok && Y.R.size() < 300 && Y.R.size() >= 40 && std::memcmp(Y.R.data() + Y.R.size() - 40, "VGZIPR14", 8) == 0);
+    const plugins::Member *Mb = NxFind(Y.Ms, Name.c_str());
+    CHECK(Mb && Mb->where == VG_IN_CONTENT && Mb->size == T.size() && std::memcmp(Y.C.data() + Mb->extents[0].at, T.data(), T.size()) == 0);
+    const vg_plugin *Z14 = plugins::Find("ZIP", 14), *Z13 = plugins::Find("ZIP", 13);
+    CHECK(Z14 && Z14->record_kept);
+    if (Z14 && Z14->record_kept) { vg_reader Rr = PcReader(Y.R); CHECK(Z14->record_kept(&Rr) == 0); }
+    vg_reader Rd = PcReader(Z);
+    PcW Cw, Rw; vg_writer CW{ &Cw, PcW::Put }, RW{ &Rw, PcW::Put };
+    char E[256] = "";
+    CHECK(Z13 && Z13->decode(&Rd, &CW, &RW, E, sizeof E) == VG_ERR && std::strstr(E, "no setting of the zlib family"));
 }
 
 // (arc-winrarzip) ZIP 13's far lazy rule through the host: an Info-ZIP zip 2.x-for-Win32 style member (level 9, DEFL_UNDETERM,
