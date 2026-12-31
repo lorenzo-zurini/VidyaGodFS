@@ -84,6 +84,24 @@ typedef struct dizip_params {
      * the file before (see dizip_window_after). Found from American McGee's Alice's pk3s, Quake III's point-release
      * pk3s, Sub Culture's Glide self-extractor and No One Lives Forever's NOLFTools001.exe: every member made again. */
     uint32_t cfg_good, cfg_lazy, cfg_nice, cfg_chain;
+    /* (arc-winrarzip, 31 December) THE FAR LAZY RULE of a Windows Info-ZIP build (SWAT 4's SDK zip, made by Info-ZIP zip 2.x
+     * for Win32 at -9; Starsiege: Tribes' 2008 members and Savage's 3rd-party.zip, made by 2.0 on FAT, flags 0, at level 6
+     * with an 8 KiB literal buffer; all with DEFL_UNDETERM and the window carried from the member before): in the lazy
+     * evaluation, the match found at the next position counts one byte shorter when it lies more than lazy_far bytes back
+     * and more than lazy_gap bytes farther back than the pending match. So a match one byte longer that is far, and much
+     * farther than the pending one, does not displace it (SWAT4_Modding_Overview.doc at 29,837: (3,4) kept against
+     * (4,28766)); one two bytes longer does, and so does one byte longer that is near, nearer, or little farther. Found by
+     * differential testing against the real streams alone (no program of this maker was run or read): lazy_far 16384 and
+     * lazy_gap 1500 make all 1,491 deflated members of SWAT4_SDK.zip, all 1,578 of Savage's python272.zip, all 94 of
+     * Tribes' Editor.zip and both of Savage's 3rd-party.zip; the sites bound them to 16271 <= lazy_far < 16412 and
+     * 1450 < lazy_gap < 1514 (python272.zip's ccompiler.py keeps (4,30220) against (5,31734), 1,514 farther). Both 0: no
+     * such rule. */
+    uint32_t lazy_far, lazy_gap;
+    /* (arc-zipgame, 31 December) the farthest a match may reach: 0 for Info-ZIP's own MAX_DIST (32768 - 262 = 32506), or a
+     * limit above it up to 32768 (the window still slides as Info-ZIP's does). Far Cry's Rebellion level1.pak (2004) is
+     * WinZip's "normal" configuration with matches up to 32762 back: its streams are made with 32767 and with 32768 alike
+     * (no match of exactly 32768 tells them apart), with 32506 they are not. */
+    uint32_t max_dist;
 } dizip_params;
 #define DIZIP_PAST_BUFFER 257u
 /* (arc-misc5, 29 December) DirectX 8.1's MSZIP (RollerCoaster Tycoon 2's dxnt.cab, October 2001): past a block's end its

@@ -2052,7 +2052,11 @@ local block_state deflate_slow(deflate_state *s, int flush) {
         /* If there was a match at the previous step and the current
          * match is not better, output the previous match:
          */
-        if (s->prev_length >= MIN_MATCH && s->match_length <= s->prev_length) {
+        if (s->prev_length >= MIN_MATCH && (s->match_length <= s->prev_length ||
+            /* VidyaGod (arc-zipgame): with vg_farlazy, a match one byte longer but more than 16384 back and at least
+             * vg_farlazy farther back than the pending one does not replace it */
+            (s->vg_farlazy && s->match_length == s->prev_length + 1 && s->strstart - s->match_start > 16384 &&
+             s->strstart - s->match_start >= (s->strstart - 1 - s->prev_match) + s->vg_farlazy))) {
             uInt max_insert = s->strstart + s->lookahead - MIN_MATCH;
             /* Do not insert strings in hash table beyond this. */
 

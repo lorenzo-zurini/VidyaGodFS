@@ -17,6 +17,8 @@
 #include "dizip.h"
 #include "dmz.h"
 #include "zcf.h"
+#include "dsegz.h"
+#include "zfar.h"
 
 #include <zlib.h>
 
@@ -1321,6 +1323,126 @@ static int mz_candidates(const vgu_decode_args *a, uint64_t used, uint64_t produ
     return 0;
 }
 
+/* ---- unit kind 11: a stream of independent segments (dsegz.h; arc-winrarzip) ----------------------------------------- */
+
+/* the settings tried, in this order: DotNetZip's parallel deflate (Ionic.Zlib = engine 5) at its levels, 9 first */
+static const uint8_t SZ_LEVELS[9] = { 9, 6, 1, 2, 3, 4, 5, 7, 8 };
+#define SZ_SEG 65536u
+
+/* 1: segments of p make the stream [a->at, a->at + used) of `produced` content bytes bit for bit, their compressed sizes
+ * in *sizes (malloc'd, *nseg of them); 0: they do not; -1: out of memory */
+static int sz_try(const vgu_decode_args *a, const dsegz_params *p, uint64_t used, uint64_t produced, uint64_t **sizes, uint64_t *nseg)
+{
+    *sizes = NULL; *nseg = 0;
+    if (produced == 0 || used < DSEGZ_END_N) return 0;
+    uint64_t ns = (produced + p->seg - 1) / p->seg;
+    if (ns > used) return 0;
+    x7infl *f = malloc(sizeof *f);
+    unsigned char *in = malloc(p->seg), *out = malloc(dsegz_bound(p->seg)), *cmp = malloc(65536);
+    uint64_t *sz = malloc((size_t)ns * sizeof *sz);
+    int rc = -1;
+    if (!f || !in || !out || !cmp || !sz || x7infl_open(f, a->container, a->at, used)) { if (f && f->live) x7infl_close(f); goto done; }
+    rc = 0;
+    uint64_t pos = 0, cpos = 0;
+    for (uint64_t i = 0; i < ns; i++) {
+        size_t n = produced - cpos < p->seg ? (size_t)(produced - cpos) : p->seg;
+        if (x7infl_pull(f, in, n) != 0) goto closed;
+        size_t k = dsegz_segment(p, in, n, out, dsegz_bound(p->seg));
+        if (k == (size_t)-1) { rc = -1; goto closed; }
+        if (k > used - pos) goto closed;
+        for (size_t j = 0; j < k;) {
+            size_t m = k - j < 65536 ? k - j : 65536;
+            if (urd(a->container, a->at + pos + j, cmp, m) != VG_OK || memcmp(cmp, out + j, m) != 0) goto closed;
+            j += m;
+        }
+        sz[i] = k;
+        pos += k;
+        cpos += n;
+    }
+    if (used - pos != DSEGZ_END_N || urd(a->container, a->at + pos, cmp, DSEGZ_END_N) != VG_OK || memcmp(cmp, DSEGZ_END, DSEGZ_END_N) != 0) goto closed;
+    if (f->produced != produced) goto closed;
+    *sizes = sz; sz = NULL; *nseg = ns;
+    rc = 1;
+closed:
+    x7infl_close(f);
+done:
+    free(f); free(in); free(out); free(cmp); free(sz);
+    return rc;
+}
+
+/* 1 when the stream [a->at, a->at + used) has a block end at exactly SZ_SEG content bytes followed by an empty block (a
+ * sync marker ends its first segment); 0 otherwise (or when it does not read) */
+static int sz_precheck(const vgu_decode_args *a, uint64_t used)
+{
+    z_stream z;
+    memset(&z, 0, sizeof z);
+    if (inflateInit2(&z, -15) != Z_OK) return 0;
+    unsigned char in[4096], *out = malloc(SZ_SEG + 1);
+    int ok = 0, seen = 0;
+    uint64_t pos = 0;
+    if (!out) { inflateEnd(&z); return 0; }
+    z.next_out = out; z.avail_out = SZ_SEG + 1;
+    for (;;) {
+        if (z.avail_in == 0) {
+            size_t k = used - pos < sizeof in ? (size_t)(used - pos) : sizeof in;
+            if (!k || urd(a->container, a->at + pos, in, k) != VG_OK) break;
+            pos += k; z.next_in = in; z.avail_in = (uInt)k;
+        }
+        int r = inflate(&z, Z_BLOCK);
+        if (r != Z_OK && r != Z_BUF_ERROR) break;
+        if (z.total_out > SZ_SEG) break;
+        if ((z.data_type & 128) && !(z.data_type & 64)) {
+            /* at a block's end: the first one at SZ_SEG, then the next block's end with nothing more */
+            if (seen && z.total_out == SZ_SEG) { ok = 1; break; }
+            if (z.total_out == SZ_SEG) seen = 1;
+        }
+        if (r == Z_BUF_ERROR && z.avail_in) break;
+    }
+    inflateEnd(&z);
+    free(out);
+    return ok;
+}
+
+/* the segmented settings, for a stream whose first sync marker ends its first SZ_SEG content bytes: its unit written, 1;
+ * none, 0; -1 */
+static int sz_candidates(const vgu_decode_args *a, uint64_t used, uint64_t produced, vgu_decode_result *res, char *err, size_t errlen)
+{
+    if (produced <= SZ_SEG) return 0;   /* (one segment: then the family's own settings make it, or nothing here) */
+    for (int e = 5; e >= 4; e--)
+        for (int li = 0; li < 9; li++) {
+            dsegz_params p = { (uint32_t)e, SZ_LEVELS[li], 8, 0, SZ_SEG };
+            uint64_t *sizes, ns;
+            int t = sz_try(a, &p, used, produced, &sizes, &ns);
+            if (t < 0) { seterr(err, errlen, "deflate: out of memory"); return -1; }
+            if (!t) continue;
+            size_t cap = 1 + 10 * 8 + (size_t)ns * 10;
+            unsigned char *b = malloc(cap);
+            if (!b) { free(sizes); seterr(err, errlen, "deflate: out of memory"); return -1; }
+            size_t k = 0;
+            b[k++] = VGU_SEGZ;
+            k += x7_put_v(b + k, DSEGZ_VERSION);
+            k += x7_put_v(b + k, p.engine);
+            k += x7_put_v(b + k, p.level);
+            k += x7_put_v(b + k, p.memlevel);
+            k += x7_put_v(b + k, p.strategy);
+            k += x7_put_v(b + k, p.seg);
+            k += x7_put_v(b + k, produced);
+            k += x7_put_v(b + k, used);
+            for (uint64_t i = 0; i < ns; i++) k += x7_put_v(b + k, sizes[i]);
+            free(sizes);
+            int w = a->record->write(a->record->ctx, b, k);
+            free(b);
+            if (w != VG_OK) { seterr(err, errlen, "deflate: the record cannot be written"); return -1; }
+            if (put_tail(a, used, err, errlen) != VG_OK) return -1;
+            res->used = used;
+            res->produced = produced;
+            res->record_end = a->record_at + k + (a->n - used);
+            res->kind = VGU_SEGZ;
+            return 1;
+        }
+    return 0;
+}
+
 /* ---- unit kind 10: Cloudflare's zlib fork, exact (zcf.h; arc-zipmakers2) ------------------------------------------- */
 
 /* 1: the fork with p (its window win, or zeros) makes the stream [a->at, a->at + used) of `produced` content bytes bit for
@@ -1388,6 +1510,71 @@ static int cf_candidates(const vgu_decode_args *a, uint64_t used, uint64_t produ
                 res->kind = VGU_CFZ;
                 return 1;
             }
+    return 0;
+}
+
+/* ---- unit kind 12: Far Cry's level1.pak packer, exact (zfar.h; arc-zipgame) ----------------------------------------- */
+
+/* 1: Far Cry's packer with p makes the stream [a->at, a->at + used) of `produced` content bytes bit for bit; 0: it does
+ * not; -1: out of memory */
+static int fz_try(const vgu_decode_args *a, const vgzfar_params *p, uint64_t used, uint64_t produced)
+{
+    x7infl *f = malloc(sizeof *f);
+    unsigned char *cmp = malloc(65536);
+    if (!f || !cmp || x7infl_open(f, a->container, a->at, used)) { if (f) x7infl_close(f); free(f); free(cmp); return -1; }
+    vgzfar_enc *e = vgzfar_enc_new(p, produced, x7infl_pull, f);
+    int rc = e ? 0 : -1;
+    uint64_t pos = 0;
+    if (!e) goto done;
+    for (;;) {
+        const uint8_t *q;
+        size_t n;
+        int r = vgzfar_enc_more(e, &q, &n);
+        if (r < 0) { rc = 0; goto done; }   /* (the content's inflate failed: not this stream's encoder) */
+        if (r == 0) break;
+        if (n > used - pos) goto done;
+        for (size_t i = 0; i < n;) {
+            size_t k = n - i < 65536 ? n - i : 65536;
+            if (urd(a->container, a->at + pos + i, cmp, k) != VG_OK || memcmp(cmp, q + i, k) != 0) goto done;
+            i += k;
+        }
+        pos += n;
+    }
+    rc = pos == used && f->produced == produced;
+done:
+    vgzfar_enc_free(e);
+    x7infl_close(f);
+    free(f);
+    free(cmp);
+    return rc;
+}
+
+/* Far Cry's packer: level 9, windowBits 15, memLevel 9, the truncation every 4096 symbols, the far rule at 1500; zlib 1.0's
+ * uncut nice length first, then the cut one (no stream of Far Cry's tells them apart: the first that makes it is the unit):
+ * its unit written, 1; none, 0; -1 */
+static int fz_candidates(const vgu_decode_args *a, uint64_t used, uint64_t produced, vgu_decode_result *res, char *err, size_t errlen)
+{
+    for (uint32_t cap = 0; cap < 2; cap++) {
+        vgzfar_params p = { 9, 15, 9, cap, 0, 1500 };
+        int t = fz_try(a, &p, used, produced);
+        if (t < 0) { seterr(err, errlen, "deflate: out of memory"); return -1; }
+        if (!t) continue;
+        unsigned char b[1 + 9 * 10];
+        size_t k = 0;
+        b[k++] = VGU_ZFAR;
+        k += x7_put_v(b + k, VGZFAR_VERSION);
+        k += x7_put_v(b + k, p.level); k += x7_put_v(b + k, p.wbits); k += x7_put_v(b + k, p.memlevel);
+        k += x7_put_v(b + k, p.cap); k += x7_put_v(b + k, p.notrunc); k += x7_put_v(b + k, p.farlazy);
+        k += x7_put_v(b + k, produced);
+        k += x7_put_v(b + k, used);
+        if (a->record->write(a->record->ctx, b, k) != VG_OK) { seterr(err, errlen, "deflate: the record cannot be written"); return -1; }
+        if (put_tail(a, used, err, errlen) != VG_OK) return -1;
+        res->used = used;
+        res->produced = produced;
+        res->record_end = a->record_at + k + (a->n - used);
+        res->kind = VGU_ZFAR;
+        return 1;
+    }
     return 0;
 }
 
@@ -1473,14 +1660,23 @@ static int iz_candidates(const vgu_decode_args *a, int ms, size_t from, size_t t
     unsigned warm[64];
     size_t nc = 0;
     const int ms2 = ms == 2;   /* (VGU_X_MS2: body version 2, the byte past a block's end and the warm-up) */
-    const int wz = ms == 3 || ms == 4 || ms == 5 || ms == 6 || wiseb;   /* (arc-oldzip, VGU_X_WZ: WinZip's configurations, body version 2;
+    const int far = ms == 9;   /* (arc-winrarzip, VGU_X_IZFAR: the far lazy rule's settings, carried in mode 1, body version 3) */
+    const int wz = ms == 3 || ms == 4 || ms == 5 || ms == 6 || far || wiseb;   /* (arc-oldzip, VGU_X_WZ: WinZip's configurations, body version 2;
                                                      VGU_X_WISEC: Wise's, carried in mode 1 (4) or 2 (5); arc-zipmakers,
                                                      VGU_X_IZ13C: level 6 with an 8 KiB literal buffer, carried (6)) */
     const int carried = wiseb ? 3 + (int)kback : ms == 5 ? 2 : 1;
     const unsigned char *wzwin = wiseb ? a->izback[kback] : ms == 5 ? a->izwindow2 : a->izwindow;
-    if (ms == 7) {
+    if (far) {
+        ms = 0;
+        cand[nc] = (dizip_params){ 9, 15, 15, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 16384, 1500 }; warm[nc++] = 0;   /* (SWAT 4's SDK: zip 2.x for Win32, -9) */
+        cand[nc] = (dizip_params){ 6, 15, 13, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 16384, 1500 }; warm[nc++] = 0;   /* (Tribes' 2008 members, Savage) */
+        cand[nc] = (dizip_params){ 6, 15, 15, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 16384, 1500 }; warm[nc++] = 0;   /* (Savage's maps, 2castles_q.s2z) */
+    } else if (ms == 7) {
         ms = 0;
         cand[nc] = (dizip_params){ 6, 15, 14, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 }; warm[nc++] = 0;   /* (arc-misc4: Kingdoms' Iron Plague HPIs) */
+    } else if (ms == 10) {   /* (arc-zipgame; it was 9 on its branch, where arc-winrarzip's far rule took 9 too: renumbered at the ZIP 13 merge) */
+        ms = 0;
+        cand[nc] = (dizip_params){ 6, 15, 14, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0 }; warm[nc++] = 0;   /* (arc-zipgame, VGU_X_IZ6U: Far Cry's Treehouse level1.pak) */
     } else if (ms == 6) {
         ms = 0;
         cand[nc] = (dizip_params){ 6, 15, 13, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0 }; warm[nc++] = 0;   /* (Starsiege: Tribes' 2008 zips) */
@@ -1529,15 +1725,48 @@ static int iz_candidates(const vgu_decode_args *a, int ms, size_t from, size_t t
                 }
     }
     if (to > nc) to = nc;
+    if (far) {
+        /* (arc-winrarzip) each setting with the window the streams before left (carried 1), then zeros (0), then the windows
+         * without the last 1, 2, ... streams, the nearest first (3 + k: Tribes' fonts, compressed before they were stored) */
+        for (size_t wi = 0; wi < 2 + a->nizback && wi < 2 + VGU_IZ_BACK_MAX; wi++) {
+            const unsigned char *win = wi == 0 ? a->izwindow : wi == 1 ? NULL : a->izback[wi - 2];
+            if (wi == 0 && !win) continue;
+            const unsigned car = wi == 0 ? 1u : wi == 1 ? 0u : (unsigned)(3 + wi - 2);
+            for (size_t i = from; i < to; i++) {
+                int t = iz_try(a, &cand[i], 0, used, produced, win);
+                if (t < 0) { seterr(err, errlen, "deflate: out of memory"); return -1; }
+                if (!t) continue;
+                unsigned char b[1 + 16 * 10];
+                size_t k = 0;
+                b[k++] = VGU_IZIP;
+                k += x7_put_v(b + k, 3);
+                k += x7_put_v(b + k, cand[i].level); k += x7_put_v(b + k, cand[i].hash_bits); k += x7_put_v(b + k, cand[i].lit_bits);
+                k += x7_put_v(b + k, cand[i].undeterm); k += x7_put_v(b + k, cand[i].read16); k += x7_put_v(b + k, cand[i].lazy);
+                k += x7_put_v(b + k, cand[i].cfg_good); k += x7_put_v(b + k, cand[i].cfg_lazy); k += x7_put_v(b + k, cand[i].cfg_nice);
+                k += x7_put_v(b + k, cand[i].cfg_chain); k += x7_put_v(b + k, car);
+                k += x7_put_v(b + k, cand[i].lazy_far); k += x7_put_v(b + k, cand[i].lazy_gap);
+                k += x7_put_v(b + k, produced);
+                k += x7_put_v(b + k, used);
+                if (a->record->write(a->record->ctx, b, k) != VG_OK) { seterr(err, errlen, "deflate: the record cannot be written"); return -1; }
+                if (put_tail(a, used, err, errlen) != VG_OK) return -1;
+                res->used = used;
+                res->produced = produced;
+                res->record_end = a->record_at + k + (a->n - used);
+                res->kind = VGU_IZIP;
+                return 1;
+            }
+        }
+        return 0;
+    }
     for (size_t i = from; i < to; i++) {
         if (wz && !wzwin) break;   /* (a carried mode the container gives no window for) */
         int t = iz_try(a, &cand[i], warm[i], used, produced, wz ? wzwin : NULL);
         if (t < 0) { seterr(err, errlen, "deflate: out of memory"); return -1; }
         if (!t) continue;
-        unsigned char b[1 + 14 * 10];
+        unsigned char b[1 + 16 * 10];
         size_t k = 0;
         b[k++] = ms ? VGU_MSZIP : VGU_IZIP;
-        k += x7_put_v(b + k, ms2 || wz ? 2 : DIZIP_VERSION);
+        k += x7_put_v(b + k, far ? 3 : ms2 || wz ? 2 : DIZIP_VERSION);
         if (ms2) { k += x7_put_v(b + k, cand[i].ms_past); k += x7_put_v(b + k, warm[i] + 16u * cand[i].ms_search3); }
         if (!ms) {
             k += x7_put_v(b + k, cand[i].level); k += x7_put_v(b + k, cand[i].hash_bits); k += x7_put_v(b + k, cand[i].lit_bits);
@@ -1545,6 +1774,7 @@ static int iz_candidates(const vgu_decode_args *a, int ms, size_t from, size_t t
             if (wz) {
                 k += x7_put_v(b + k, cand[i].cfg_good); k += x7_put_v(b + k, cand[i].cfg_lazy); k += x7_put_v(b + k, cand[i].cfg_nice);
                 k += x7_put_v(b + k, cand[i].cfg_chain); k += x7_put_v(b + k, (unsigned)carried);
+                if (far) { k += x7_put_v(b + k, cand[i].lazy_far); k += x7_put_v(b + k, cand[i].lazy_gap); }
             }
         }
         k += x7_put_v(b + k, produced);
@@ -1555,6 +1785,40 @@ static int iz_candidates(const vgu_decode_args *a, int ms, size_t from, size_t t
         res->produced = produced;
         res->record_end = a->record_at + k + (a->n - used);
         res->kind = ms ? VGU_MSZIP : VGU_IZIP;
+        return 1;
+    }
+    return 0;
+}
+
+/* (arc-zipgame) unit kind 13: Info-ZIP's deflate with a match distance limit of its own, the window starting as zeros. Far
+ * Cry's Rebellion level1.pak: WinZip's "normal" configuration, hash and literal bits 15, DEFL_UNDETERM, matches up to 32768
+ * back, then up to 32767 (no stream of it tells the two apart: the first that makes it is the unit): its unit written, 1;
+ * none, 0; -1 */
+static int izfw_candidates(const vgu_decode_args *a, uint64_t used, uint64_t produced, vgu_decode_result *res, char *err, size_t errlen)
+{
+    static const uint32_t FWMAX[2] = { 32768, 32767 };
+    for (int fi = 0; fi < 2; fi++) {
+        dizip_params p = { 5, 15, 15, 1, 0, 0, 1, 0, 0, 8, 16, 258, 32 };
+        p.max_dist = FWMAX[fi];   /* (by name: the struct has lazy_far and lazy_gap before it since the ZIP 13 merge) */
+        int t = iz_try(a, &p, 0, used, produced, NULL);
+        if (t < 0) { seterr(err, errlen, "deflate: out of memory"); return -1; }
+        if (!t) continue;
+        unsigned char b[1 + 14 * 10];
+        size_t k = 0;
+        b[k++] = VGU_IZFW;
+        k += x7_put_v(b + k, 1);
+        k += x7_put_v(b + k, p.level); k += x7_put_v(b + k, p.hash_bits); k += x7_put_v(b + k, p.lit_bits);
+        k += x7_put_v(b + k, p.undeterm); k += x7_put_v(b + k, p.read16); k += x7_put_v(b + k, p.lazy);
+        k += x7_put_v(b + k, p.cfg_good); k += x7_put_v(b + k, p.cfg_lazy); k += x7_put_v(b + k, p.cfg_nice);
+        k += x7_put_v(b + k, p.cfg_chain); k += x7_put_v(b + k, p.max_dist);
+        k += x7_put_v(b + k, produced);
+        k += x7_put_v(b + k, used);
+        if (a->record->write(a->record->ctx, b, k) != VG_OK) { seterr(err, errlen, "deflate: the record cannot be written"); return -1; }
+        if (put_tail(a, used, err, errlen) != VG_OK) return -1;
+        res->used = used;
+        res->produced = produced;
+        res->record_end = a->record_at + k + (a->n - used);
+        res->kind = VGU_IZFW;
         return 1;
     }
     return 0;
@@ -1645,7 +1909,8 @@ int vgu_decode_exact_with(const vgu_decode_args *a, unsigned encoders, vgu_decod
     free(f.crc);
     if (r < 0) return VG_ERR;
     const int only7z = encoders == VGU_X_7Z;
-    if (!(encoders & (VGU_X_7Z | VGU_X_GO | VGU_X_IZIP | VGU_X_MS | VGU_X_WZ | VGU_X_WISEC | VGU_X_MZ | VGU_X_IZ13C | VGU_X_IZ6H | VGU_X_CFZ))) {
+    if (!(encoders & (VGU_X_7Z | VGU_X_GO | VGU_X_IZIP | VGU_X_MS | VGU_X_WZ | VGU_X_WISEC | VGU_X_MZ | VGU_X_IZ13C | VGU_X_IZ6H | VGU_X_CFZ | VGU_X_SEGZ | VGU_X_IZFAR |
+                      VGU_X_ZFAR | VGU_X_IZFW | VGU_X_IZ6U))) {
         seterr(err, errlen, "deflate: no setting of the zlib family makes this stream again, and no other exact encoder is known for it");
         return VG_ERR;
     }
@@ -1680,6 +1945,12 @@ int vgu_decode_exact_with(const vgu_decode_args *a, unsigned encoders, vgu_decod
     if (go) {
         int g = go_candidates(a, used, produced, res, err, errlen);
         if (g) return g > 0 ? VG_OK : VG_ERR;
+    }
+    /* (arc-winrarzip, ZIP 13) segments compressed apart (DotNetZip's parallel deflate), when the first sync marker ends the
+     * first segment */
+    if ((encoders & VGU_X_SEGZ) && sz_precheck(a, used)) {
+        int m = sz_candidates(a, used, produced, res, err, errlen);
+        if (m) return m > 0 ? VG_OK : VG_ERR;
     }
     /* (arc-zipmakers2, ZIP 12) Cloudflare's zlib first when the container's stream before was its (VGU_X_CFZ_FIRST) */
     if ((encoders & VGU_X_CFZ) && (encoders & VGU_X_CFZ_FIRST)) {
@@ -1720,6 +1991,11 @@ int vgu_decode_exact_with(const vgu_decode_args *a, unsigned encoders, vgu_decod
         int x = iz_candidates(a, 6, 0, (size_t)-1, used, produced, res, err, errlen);
         if (x) return x > 0 ? VG_OK : VG_ERR;
     }
+    /* (arc-winrarzip, ZIP 13) the far lazy rule's settings, the window carried */
+    if (encoders & VGU_X_IZFAR) {
+        int x = iz_candidates(a, 9, 0, (size_t)-1, used, produced, res, err, errlen);
+        if (x) return x > 0 ? VG_OK : VG_ERR;
+    }
     /* (arc-oldzip, WISE 4) Wise's configurations with the window carried, in mode 1 and then mode 2 */
     if (encoders & VGU_X_WISEC) {
         int x = iz_candidates(a, 4, 0, (size_t)-1, used, produced, res, err, errlen);
@@ -1735,6 +2011,20 @@ int vgu_decode_exact_with(const vgu_decode_args *a, unsigned encoders, vgu_decod
         int m = cf_candidates(a, used, produced, res, err, errlen);
         if (m) return m > 0 ? VG_OK : VG_ERR;
     }
+    /* (arc-zipgame, ZIP 13) Info-ZIP's level 6 with a 16 KiB literal buffer and DEFL_UNDETERM, then Far Cry's level1.pak
+     * packer, then Info-ZIP's with the full window */
+    if (encoders & VGU_X_IZ6U) {
+        int x = iz_candidates(a, 10, 0, (size_t)-1, used, produced, res, err, errlen);
+        if (x) return x > 0 ? VG_OK : VG_ERR;
+    }
+    if (encoders & VGU_X_ZFAR) {
+        int x = fz_candidates(a, used, produced, res, err, errlen);
+        if (x) return x > 0 ? VG_OK : VG_ERR;
+    }
+    if (encoders & VGU_X_IZFW) {
+        int x = izfw_candidates(a, used, produced, res, err, errlen);
+        if (x) return x > 0 ? VG_OK : VG_ERR;
+    }
     if ((encoders & VGU_X_MZ) && (encoders & VGU_X_MZ_LAST)) {
         int m = mz_candidates(a, used, produced, res, err, errlen);
         if (m) return m > 0 ? VG_OK : VG_ERR;
@@ -1742,16 +2032,17 @@ int vgu_decode_exact_with(const vgu_decode_args *a, unsigned encoders, vgu_decod
     if (only7z) seterr(err, errlen, "deflate: no setting of the zlib family makes this stream again, nor 7-Zip's Deflate at -mx5, -mx7, -mx9 or -mx1 (today's or 9.20's)");
     else {
         /* (each encoder tried, named once) */
-        const char *tried[7] = { (encoders & VGU_X_7Z) ? "7-Zip's Deflate at -mx5, -mx7, -mx9 or -mx1 (today's or 9.20's)" : NULL,
+        const char *tried[8] = { (encoders & VGU_X_7Z) ? "7-Zip's Deflate at -mx5, -mx7, -mx9 or -mx1 (today's or 9.20's)" : NULL,
                                  !(encoders & VGU_X_GO) ? NULL : go ? "Go's compress/flate at any level"
                                                                     : "Go's compress/flate (the stream does not end as Go's do)",
-                                 (encoders & (VGU_X_IZIP | VGU_X_IZ6H)) ? "Info-ZIP's deflate" : NULL,
+                                 (encoders & (VGU_X_IZIP | VGU_X_IZ6H | VGU_X_IZFAR | VGU_X_IZ6U | VGU_X_IZFW)) ? "Info-ZIP's deflate" : NULL,
                                  (encoders & VGU_X_WZ) ? "WinZip's deflate" : NULL,
                                  (encoders & VGU_X_WISEC) ? "Wise's deflate with the window carried" : NULL,
                                  (encoders & VGU_X_MZ) ? "miniz's deflate at any level" : NULL,
-                                 (encoders & VGU_X_CFZ) ? "Cloudflare's zlib" : NULL };
+                                 (encoders & VGU_X_CFZ) ? "Cloudflare's zlib" : NULL,
+                                 (encoders & VGU_X_ZFAR) ? "Far Cry's level1.pak packer" : NULL };
         seterr(err, errlen, "deflate: no setting of the zlib family makes this stream again");
-        for (int i = 0; i < 7; i++) {
+        for (int i = 0; i < 8; i++) {
             size_t L = strlen(err);
             if (tried[i] && L + strlen(tried[i]) + 8 < errlen) snprintf(err + L, errlen - L, ", nor %s", tried[i]);
         }
@@ -1848,19 +2139,73 @@ static int cf_body(const vg_reader *record, uint64_t at, uint64_t end, vgzcf_par
     return VG_OK;
 }
 
+/* (arc-zipgame) varints of a unit body at record [at, end): nf fields into v, all of the body; VG_OK */
+static int zg_fields(const vg_reader *record, uint64_t at, uint64_t end, int nf, uint64_t *v, const char *what, char *err, size_t errlen)
+{
+    unsigned char b[14 * 10];
+    size_t n = end - at < sizeof b ? (size_t)(end - at) : sizeof b, i = 0;
+    if (at > end || end > record->size || (n && urd(record, at, b, n) != VG_OK)) { seterr(err, errlen, "deflate: a %s unit outside its record", what); return VG_ERR; }
+    for (int k = 0; k < nf; k++) {
+        v[k] = 0;
+        int ok = 0;
+        for (int sh = 0; sh < 64 && i < n; sh += 7) {
+            unsigned c = b[i++];
+            v[k] |= (uint64_t)(c & 127) << sh;
+            if (!(c & 128)) { ok = 1; break; }
+        }
+        if (!ok) { seterr(err, errlen, "deflate: a %s unit that does not read", what); return VG_ERR; }
+    }
+    if (i != end - at) { seterr(err, errlen, "deflate: a %s unit longer than its fields", what); return VG_ERR; }
+    return VG_OK;
+}
+
+/* a kind 12 body at record [at, end) */
+static int fz_body(const vg_reader *record, uint64_t at, uint64_t end, vgzfar_params *p, uint64_t *produced, uint64_t *used,
+                   char *err, size_t errlen)
+{
+    uint64_t v[9];
+    if (zg_fields(record, at, end, 9, v, "Far Cry packer", err, errlen) != VG_OK) return VG_ERR;
+    if (v[0] != VGZFAR_VERSION) { seterr(err, errlen, "deflate: a Far Cry packer unit of version %llu, which this build does not make", (unsigned long long)v[0]); return VG_ERR; }
+    for (int k = 1; k <= 6; k++) if (v[k] > 65536) { seterr(err, errlen, "deflate: a Far Cry packer unit whose setting this build does not make"); return VG_ERR; }
+    *p = (vgzfar_params){ (uint32_t)v[1], (uint32_t)v[2], (uint32_t)v[3], (uint32_t)v[4], (uint32_t)v[5], (uint32_t)v[6] };
+    if (!vgzfar_valid(p)) { seterr(err, errlen, "deflate: a Far Cry packer unit whose setting this build does not make"); return VG_ERR; }
+    *produced = v[7];
+    *used = v[8];
+    return VG_OK;
+}
+
+/* a kind 13 body at record [at, end) */
+static int izfw_body(const vg_reader *record, uint64_t at, uint64_t end, dizip_params *p, uint64_t *produced, uint64_t *used,
+                     char *err, size_t errlen)
+{
+    uint64_t v[14];
+    if (zg_fields(record, at, end, 14, v, "full-window Info-ZIP", err, errlen) != VG_OK) return VG_ERR;
+    if (v[0] != 1) { seterr(err, errlen, "deflate: a full-window Info-ZIP unit of version %llu, which this build does not make", (unsigned long long)v[0]); return VG_ERR; }
+    for (int k = 1; k <= 11; k++) if (v[k] > 65536) { seterr(err, errlen, "deflate: a full-window Info-ZIP unit whose setting this build does not make"); return VG_ERR; }
+    *p = (dizip_params){ (uint32_t)v[1], (uint32_t)v[2], (uint32_t)v[3], (uint32_t)v[4], (uint32_t)v[5], 0, (uint32_t)v[6], 0, 0,
+                         (uint32_t)v[7], (uint32_t)v[8], (uint32_t)v[9], (uint32_t)v[10] };
+    p->max_dist = (uint32_t)v[11];   /* (by name: lazy_far and lazy_gap come before it since the ZIP 13 merge) */
+    if (!p->max_dist || !dizip_makes(p)) { seterr(err, errlen, "deflate: a full-window Info-ZIP unit whose setting this build does not make"); return VG_ERR; }
+    *produced = v[12];
+    *used = v[13];
+    return VG_OK;
+}
+
 /* a kind 7 or 8 body at record [at, end) */
 static int iz_body(const vg_reader *record, uint64_t at, uint64_t end, int ms, dizip_params *p, uint64_t *produced, uint64_t *used,
                    unsigned *warm, int *carried, char *err, size_t errlen)
 {
-    unsigned char b[14 * 10];
+    unsigned char b[16 * 10];
     /* (MSZIP body version 2: the byte past a block's end and the warm-up before the sizes; arc-oldzip, Info-ZIP body
      * version 2: the configuration and the carried flag before the sizes) */
-    const int v2 = at < end && end <= record->size && urd(record, at, b, 1) == VG_OK && b[0] == 2;
-    const int nf = ms ? (v2 ? 5 : 3) : v2 ? 14 : 9;
+    unsigned char b0 = 0;
+    const int v2 = at < end && end <= record->size && urd(record, at, &b0, 1) == VG_OK && (b0 == 2 || (b0 == 3 && !ms));
+    const int v3 = v2 && b0 == 3;   /* (arc-winrarzip) Info-ZIP body version 3: version 2's fields and the far lazy rule's two */
+    const int nf = ms ? (v2 ? 5 : 3) : v3 ? 16 : v2 ? 14 : 9;
     *carried = 0;
     size_t n = end - at < sizeof b ? (size_t)(end - at) : sizeof b, i = 0;
     if (at > end || end > record->size || (n && urd(record, at, b, n) != VG_OK)) { seterr(err, errlen, "deflate: an Info-ZIP unit outside its record"); return VG_ERR; }
-    uint64_t v[14];
+    uint64_t v[16];
     for (int k = 0; k < nf; k++) {
         v[k] = 0;
         int ok = 0;
@@ -1872,7 +2217,7 @@ static int iz_body(const vg_reader *record, uint64_t at, uint64_t end, int ms, d
         if (!ok) { seterr(err, errlen, "deflate: an Info-ZIP unit that does not read"); return VG_ERR; }
     }
     if (i != end - at) { seterr(err, errlen, "deflate: an Info-ZIP unit longer than its fields"); return VG_ERR; }
-    if (v[0] != DIZIP_VERSION && v[0] != 2) { seterr(err, errlen, "deflate: an Info-ZIP unit of version %llu, which this build does not make", (unsigned long long)v[0]); return VG_ERR; }
+    if (v[0] != DIZIP_VERSION && v[0] != 2 && !(v3 && v[0] == 3)) { seterr(err, errlen, "deflate: an Info-ZIP unit of version %llu, which this build does not make", (unsigned long long)v[0]); return VG_ERR; }
     *warm = 0;   /* (body version 1: the history is the block before or none) */
     if (ms && v[0] == 2) {
         /* (the warm-up field: blocks of warm-up, plus 16 when a match is searched with exactly 3 bytes left) */
@@ -1888,7 +2233,11 @@ static int iz_body(const vg_reader *record, uint64_t at, uint64_t end, int ms, d
         *p = (dizip_params){ (uint32_t)v[1], (uint32_t)v[2], (uint32_t)v[3], (uint32_t)v[4], (uint32_t)v[5], 0, (uint32_t)v[6], 0, 0,
                              (uint32_t)v[7], (uint32_t)v[8], (uint32_t)v[9], (uint32_t)v[10] };
         *carried = (int)v[11];
-        *produced = v[12]; *used = v[13];
+        if (v3) {
+            if (v[12] > 32768 || v[13] > 32768 || !v[12]) { seterr(err, errlen, "deflate: an Info-ZIP unit whose far lazy rule does not read"); return VG_ERR; }
+            p->lazy_far = (uint32_t)v[12]; p->lazy_gap = (uint32_t)v[13];
+            *produced = v[14]; *used = v[15];
+        } else { *produced = v[12]; *used = v[13]; }
     } else {
         for (int k = 1; k <= 6; k++) if (v[k] > 255) { seterr(err, errlen, "deflate: an Info-ZIP unit whose parameters do not read"); return VG_ERR; }
         *p = (dizip_params){ (uint32_t)v[1], (uint32_t)v[2], (uint32_t)v[3], (uint32_t)v[4], (uint32_t)v[5], 0, (uint32_t)v[6], 0, 0 };
@@ -2166,6 +2515,106 @@ static int mzcur_read(mzcur *c, uint64_t off, unsigned char *o, size_t n, char *
         c->piece = q;
         c->npiece = k;
         if (c->piece_at + k > c->used) { seterr(err, errlen, "deflate: the miniz stream is longer than its record says"); return VG_ERR; }
+    }
+    return VG_OK;
+}
+
+/* (arc-winrarzip) a kind 11 body from record byte `at` (after the kind byte), read up to `lim`: its parameters, sizes and
+ * segment sizes (*sizes malloc'd when sizes is given); *end: where the body ends. VG_OK when this build makes it. */
+static int sz_body(const vg_reader *record, uint64_t at, uint64_t lim, dsegz_params *p, uint64_t *produced, uint64_t *used,
+                   uint64_t **sizes, uint64_t *nseg, uint64_t *end, char *err, size_t errlen)
+{
+    unsigned char b[4096];
+    size_t bn = 0, bi = 0;
+    uint64_t bat = at;
+    uint64_t v[8];
+    if (sizes) *sizes = NULL;
+#define SZ_GETV(dst) do { \
+        uint64_t x_ = 0; int ok_ = 0; \
+        for (int sh_ = 0; sh_ < 64; sh_ += 7) { \
+            if (bi == bn) { \
+                size_t want_ = lim - bat < sizeof b ? (size_t)(lim - bat) : sizeof b; \
+                if (!want_ || urd(record, bat, b, want_) != VG_OK) break; \
+                bn = want_; bi = 0; bat += want_; \
+            } \
+            unsigned c_ = b[bi++]; \
+            x_ |= (uint64_t)(c_ & 127) << sh_; \
+            if (!(c_ & 128)) { ok_ = 1; break; } \
+        } \
+        if (!ok_) { seterr(err, errlen, "deflate: a segments unit that does not read"); goto bad; } \
+        (dst) = x_; \
+    } while (0)
+    if (at > lim || lim > record->size) { seterr(err, errlen, "deflate: a segments unit outside its record"); return VG_ERR; }
+    for (int k = 0; k < 8; k++) SZ_GETV(v[k]);
+    if (v[0] != DSEGZ_VERSION) { seterr(err, errlen, "deflate: a segments unit of version %llu, which this build does not make", (unsigned long long)v[0]); return VG_ERR; }
+    for (int k = 1; k <= 5; k++) if (v[k] > UINT32_MAX) { seterr(err, errlen, "deflate: a segments unit whose parameters do not read"); return VG_ERR; }
+    p->engine = (uint32_t)v[1]; p->level = (uint32_t)v[2]; p->memlevel = (uint32_t)v[3]; p->strategy = (uint32_t)v[4]; p->seg = (uint32_t)v[5];
+    if (!dsegz_makes(p)) { seterr(err, errlen, "deflate: a segments unit whose setting this build does not make"); return VG_ERR; }
+    *produced = v[6]; *used = v[7];
+    if (*produced == 0 || *used < DSEGZ_END_N) { seterr(err, errlen, "deflate: a segments unit whose sizes do not read"); return VG_ERR; }
+    uint64_t ns = (*produced + p->seg - 1) / p->seg;
+    if (ns > *used) { seterr(err, errlen, "deflate: a segments unit with more segments than bytes"); return VG_ERR; }
+    uint64_t *sz = NULL;
+    if (sizes && !(sz = malloc((size_t)ns * sizeof *sz))) { seterr(err, errlen, "deflate: out of memory"); return VG_ERR; }
+    uint64_t total = 0;
+    for (uint64_t i = 0; i < ns; i++) {
+        uint64_t x;
+        SZ_GETV(x);
+        if (x == 0 || x > dsegz_bound(p->seg) || x > *used - total) { free(sz); seterr(err, errlen, "deflate: a segments unit whose segment sizes do not add up"); return VG_ERR; }
+        total += x;
+        if (sz) sz[i] = x;
+    }
+    if (*used - total != DSEGZ_END_N) { free(sz); seterr(err, errlen, "deflate: a segments unit whose segment sizes do not add up"); return VG_ERR; }
+    if (sizes) *sizes = sz;
+    *nseg = ns;
+    *end = bat - (bn - bi);
+    return VG_OK;
+bad:
+    free(sz);
+    return VG_ERR;
+#undef SZ_GETV
+}
+
+/* (arc-winrarzip) the cursor over a kind 11 unit: one segment made at a time, from its restart point */
+typedef struct szcur {
+    const vg_reader *content;
+    uint64_t content_at, content_n, used;
+    dsegz_params p;
+    uint64_t *off;                     /* each segment's first stream byte; nseg + 1 of them */
+    uint64_t nseg;
+    int64_t have;                      /* the segment in buf, -1: none */
+    unsigned char *in, *buf;
+    size_t nbuf;
+    int bad;
+} szcur;
+static void szcur_reset(szcur *c) { free(c->off); c->off = NULL; c->nseg = 0; c->have = -1; }
+static void szcur_free(szcur *c) { if (c) { szcur_reset(c); free(c->in); free(c->buf); free(c); } }
+static int szcur_read(szcur *c, uint64_t off, unsigned char *o, size_t n, char *err, size_t errlen)
+{
+    while (n) {
+        if (off >= c->off[c->nseg]) {
+            /* the closing bytes */
+            uint64_t e = off - c->off[c->nseg];
+            size_t k = DSEGZ_END_N - (size_t)e < n ? DSEGZ_END_N - (size_t)e : n;
+            memcpy(o, DSEGZ_END + e, k);
+            o += k; off += k; n -= k;
+            continue;
+        }
+        size_t lo = 0, hi = (size_t)c->nseg;
+        while (hi - lo > 1) { size_t m = (lo + hi) / 2; if (c->off[m] <= off) lo = m; else hi = m; }
+        if (c->have != (int64_t)lo) {
+            uint64_t cat = (uint64_t)lo * c->p.seg;
+            size_t sn = c->content_n - cat < c->p.seg ? (size_t)(c->content_n - cat) : c->p.seg;
+            if (urd(c->content, c->content_at + cat, c->in, sn) != VG_OK) { seterr(err, errlen, "deflate: the content does not read"); return VG_ERR; }
+            size_t k = dsegz_segment(&c->p, c->in, sn, c->buf, dsegz_bound(c->p.seg));
+            if (k == (size_t)-1) { seterr(err, errlen, "deflate: out of memory"); return VG_ERR; }
+            if (k != c->off[lo + 1] - c->off[lo]) { seterr(err, errlen, "deflate: a segment is not the size its record says"); return VG_ERR; }
+            c->nbuf = k; c->have = (int64_t)lo;
+        }
+        uint64_t e = off - c->off[lo];
+        size_t k = c->nbuf - (size_t)e < n ? c->nbuf - (size_t)e : n;
+        memcpy(o, c->buf + e, k);
+        o += k; off += k; n -= k;
     }
     return VG_OK;
 }
@@ -2472,6 +2921,98 @@ static int cfcur_read(cfcur *c, uint64_t off, unsigned char *o, size_t n, char *
     return VG_OK;
 }
 
+/* (arc-zipgame) the cursor over a kind 12 unit: Far Cry's packer run forward, copies of its state every so many output bytes */
+typedef struct fzcur {
+    const vg_reader *content;
+    uint64_t content_at, content_n, used;
+    vgzfar_params p;
+    vgzfar_enc *e;
+    uint64_t next;
+    const uint8_t *piece;
+    size_t npiece;
+    uint64_t piece_at;
+    vgzfar_snap *snap[X7_SNAPS_GO];
+    int nsnap;
+    uint64_t spacing, snap_next;
+    int bad;
+} fzcur;
+
+static int fzcur_pull(void *ctx, uint8_t *buf, size_t n)
+{
+    fzcur *c = ctx;
+    if (n > c->content_n - c->next || urd(c->content, c->content_at + c->next, buf, n) != VG_OK) return -1;
+    c->next += n;
+    return 0;
+}
+static void fzcur_reset(fzcur *c)
+{
+    vgzfar_enc_free(c->e);
+    c->e = NULL;
+    for (int i = 0; i < c->nsnap; i++) vgzfar_snap_free(c->snap[i]);
+    c->nsnap = 0;
+    c->piece = NULL; c->npiece = 0; c->piece_at = 0;
+}
+static void fzcur_free(fzcur *c) { if (c) { fzcur_reset(c); free(c); } }
+
+static int fzcur_start(fzcur *c, uint64_t off)
+{
+    vgzfar_enc_free(c->e);
+    c->e = NULL;
+    int k = c->nsnap - 1;
+    while (k >= 0 && vgzfar_snap_out_pos(c->snap[k]) > off) k--;
+    if (k >= 0) {
+        c->next = vgzfar_snap_pull_from(c->snap[k]);
+        c->e = vgzfar_restore(c->snap[k], fzcur_pull, c);
+        c->piece_at = vgzfar_snap_out_pos(c->snap[k]);
+    } else {
+        c->next = 0;
+        c->e = vgzfar_enc_new(&c->p, c->content_n, fzcur_pull, c);
+        c->piece_at = 0;
+    }
+    c->piece = NULL;
+    c->npiece = 0;
+    return c->e ? 0 : -1;
+}
+
+static int fzcur_read(fzcur *c, uint64_t off, unsigned char *o, size_t n, char *err, size_t errlen)
+{
+    while (n) {
+        if (c->piece && off >= c->piece_at && off < c->piece_at + c->npiece) {
+            size_t k = (size_t)(c->piece_at + c->npiece - off);
+            if (k > n) k = n;
+            memcpy(o, c->piece + (off - c->piece_at), k);
+            o += k; off += k; n -= k;
+            continue;
+        }
+        if (!c->e || off < c->piece_at) {
+            if (fzcur_start(c, off)) { seterr(err, errlen, "deflate: out of memory, or the content does not read"); return VG_ERR; }
+        }
+        uint64_t at = c->piece_at + c->npiece;
+        if (at >= c->snap_next && (c->nsnap == 0 || vgzfar_snap_out_pos(c->snap[c->nsnap - 1]) < at)) {
+            vgzfar_snap *s = vgzfar_save(c->e);
+            if (s) {
+                if (c->nsnap == X7_SNAPS_GO) {
+                    int j = 0;
+                    for (int i = 0; i < X7_SNAPS_GO; i++) { if (i & 1) c->snap[j++] = c->snap[i]; else vgzfar_snap_free(c->snap[i]); }
+                    c->nsnap = j;
+                    c->spacing *= 2;
+                }
+                c->snap[c->nsnap++] = s;
+                c->snap_next = at + c->spacing;
+            }
+        }
+        const uint8_t *q;
+        size_t k;
+        int r = vgzfar_enc_more(c->e, &q, &k);
+        if (r <= 0) { seterr(err, errlen, r < 0 ? "deflate: Far Cry's packer failed (out of memory, or the content does not read)" : "deflate: the Far Cry packer stream ended before its size"); return VG_ERR; }
+        c->piece_at = at;
+        c->piece = q;
+        c->npiece = k;
+        if (c->piece_at + k > c->used) { seterr(err, errlen, "deflate: the Far Cry packer stream is longer than its record says"); return VG_ERR; }
+    }
+    return VG_OK;
+}
+
 struct vgu_cursor {
     vgd_cursor *tok;
     vgz_cursor *fam;
@@ -2481,6 +3022,8 @@ struct vgu_cursor {
     gocur *go;                      /* made at the first Go flate unit */
     mzcur *mz;                      /* (arc-zipmakers) made at the first miniz unit */
     cfcur *cf;                      /* (arc-zipmakers2) made at the first Cloudflare zlib unit */
+    szcur *sz;                      /* (arc-winrarzip) made at the first segments unit */
+    fzcur *fz;                      /* (arc-zipgame) made at the first Far Cry packer unit */
     dzcur *dz;                      /* made at the first Info-ZIP or MSZIP unit */
     const vg_reader *content, *record;
     vgu_unit u;
@@ -2513,6 +3056,8 @@ void vgu_cursor_free(vgu_cursor *c)
     gocur_free(c->go);
     mzcur_free(c->mz);
     cfcur_free(c->cf);
+    szcur_free(c->sz);
+    fzcur_free(c->fz);
     dzcur_free(c->dz);
     free(c);
 }
@@ -2568,16 +3113,34 @@ int vgu_check(vgu_cursor *c, const vg_reader *record, uint64_t rec_at, uint64_t 
         if (i > n) { seterr(err, errlen, "deflate: a Cloudflare zlib unit that does not read"); return VG_ERR; }
         return cf_body(record, rec_at + 1, rec_at + 1 + i, &p, &carried, &produced, &used, err, errlen);
     }
+    if (k == VGU_SEGZ) {
+        dsegz_params p;
+        uint64_t produced, used, ns, end;
+        return sz_body(record, rec_at + 1, rec_end, &p, &produced, &used, NULL, &ns, &end, err, errlen);
+    }
+    if (k == VGU_ZFAR || k == VGU_IZFW) {
+        /* (arc-zipgame) the body is read up to its own last field: 9 varints (kind 12) or 14 (kind 13) */
+        const int nf = k == VGU_ZFAR ? 9 : 14;
+        unsigned char b[14 * 10];
+        size_t n = rec_end - (rec_at + 1) < sizeof b ? (size_t)(rec_end - (rec_at + 1)) : sizeof b, i = 0;
+        if (urd(record, rec_at + 1, b, n) != VG_OK) { seterr(err, errlen, "deflate: a unit outside its record"); return VG_ERR; }
+        for (int f = 0; f < nf && i < n; f++) { while (i < n && (b[i] & 128)) i++; i++; }
+        if (i > n) { seterr(err, errlen, "deflate: a unit of kind %u that does not read", k); return VG_ERR; }
+        uint64_t produced, used;
+        if (k == VGU_ZFAR) { vgzfar_params p; return fz_body(record, rec_at + 1, rec_at + 1 + i, &p, &produced, &used, err, errlen); }
+        dizip_params p;
+        return izfw_body(record, rec_at + 1, rec_at + 1 + i, &p, &produced, &used, err, errlen);
+    }
     if (k == VGU_IZIP || k == VGU_MSZIP) {
         dizip_params p;
         uint64_t produced, used;
         unsigned warm;
         int carried;
-        unsigned char b[14 * 10];
+        unsigned char b[16 * 10];
         size_t n = rec_end - (rec_at + 1) < sizeof b ? (size_t)(rec_end - (rec_at + 1)) : sizeof b, i = 0;
         if (urd(record, rec_at + 1, b, n) != VG_OK) { seterr(err, errlen, "deflate: a unit outside its record"); return VG_ERR; }
-        /* (MSZIP body version 2: two fields more; arc-oldzip, Info-ZIP body version 2: five more) */
-        const int nf = k == VGU_MSZIP ? (n && b[0] == 2 ? 5 : 3) : (n && b[0] == 2 ? 14 : 9);
+        /* (MSZIP body version 2: two fields more; arc-oldzip, Info-ZIP body version 2: five more; arc-winrarzip, 3: seven) */
+        const int nf = k == VGU_MSZIP ? (n && b[0] == 2 ? 5 : 3) : (n && b[0] == 3 ? 16 : n && b[0] == 2 ? 14 : 9);
         for (int f = 0; f < nf && i < n; f++) { while (i < n && (b[i] & 128)) i++; i++; }
         if (i > n) { seterr(err, errlen, "deflate: an Info-ZIP unit that does not read"); return VG_ERR; }
         return iz_body(record, rec_at + 1, rec_at + 1 + i, k == VGU_MSZIP, &p, &produced, &used, &warm, &carried, err, errlen);
@@ -2611,10 +3174,10 @@ int vgu_iz_carried(const vg_reader *record, uint64_t rec_at, uint64_t rec_end)
     uint64_t produced, used;
     unsigned warm;
     int carried = 0;
-    unsigned char b[14 * 10];
+    unsigned char b[16 * 10];
     size_t n = rec_end - (rec_at + 1) < sizeof b ? (size_t)(rec_end - (rec_at + 1)) : sizeof b, i = 0;
     if (urd(record, rec_at + 1, b, n) != VG_OK) return -1;
-    const int nf = n && b[0] == 2 ? 14 : 9;
+    const int nf = n && b[0] == 3 ? 16 : n && b[0] == 2 ? 14 : 9;
     for (int f = 0; f < nf && i < n; f++) { while (i < n && (b[i] & 128)) i++; i++; }
     if (i > n) return -1;
     if (iz_body(record, rec_at + 1, rec_at + 1 + i, 0, &p, &produced, &used, &warm, &carried, NULL, 0) != VG_OK) return -1;
@@ -2747,6 +3310,59 @@ int vgu_cursor_open(vgu_cursor *c, const vg_reader *content, const vg_reader *re
             c->cf->snap_next = GO_SPACING;
             c->cf->bad = 0;
         }
+    } else if (k == VGU_SEGZ) {
+        dsegz_params p;
+        uint64_t produced, used, ns, end, *sizes = NULL;
+        if (u->hist_n) { seterr(err, errlen, "deflate: a segments unit with history"); return VG_ERR; }
+        if (sz_body(record, u->rec_at + 1, u->rec_end, &p, &produced, &used, &sizes, &ns, &end, err, errlen) != VG_OK) return VG_ERR;
+        if (end != c->body_end) { free(sizes); seterr(err, errlen, "deflate: a segments unit whose body is not its record's"); return VG_ERR; }
+        if (produced != u->content_n || used != u->used) { free(sizes); seterr(err, errlen, "deflate: a segments unit whose sizes are not its container's"); return VG_ERR; }
+        if (!c->sz && !(c->sz = calloc(1, sizeof *c->sz))) { free(sizes); seterr(err, errlen, "deflate: out of memory"); return VG_ERR; }
+        szcur_reset(c->sz);
+        free(c->sz->in); free(c->sz->buf);
+        c->sz->in = malloc(p.seg); c->sz->buf = malloc(dsegz_bound(p.seg)); c->sz->off = malloc((size_t)(ns + 1) * sizeof *c->sz->off);
+        if (!c->sz->in || !c->sz->buf || !c->sz->off) { free(sizes); seterr(err, errlen, "deflate: out of memory"); return VG_ERR; }
+        c->sz->off[0] = 0;
+        for (uint64_t i = 0; i < ns; i++) c->sz->off[i + 1] = c->sz->off[i] + sizes[i];
+        free(sizes);
+        c->sz->content = content; c->sz->content_at = u->content_at; c->sz->content_n = u->content_n; c->sz->used = used;
+        c->sz->p = p; c->sz->nseg = ns; c->sz->have = -1; c->sz->bad = 0;
+    } else if (k == VGU_ZFAR) {
+        vgzfar_params p;
+        uint64_t produced, used;
+        if (u->hist_n) { seterr(err, errlen, "deflate: a Far Cry packer unit with history"); return VG_ERR; }
+        if (u->izwindow) { seterr(err, errlen, "deflate: a Far Cry packer unit given a carried window"); return VG_ERR; }
+        if (fz_body(record, u->rec_at + 1, c->body_end, &p, &produced, &used, err, errlen) != VG_OK) return VG_ERR;
+        if (produced != u->content_n || used != u->used) { seterr(err, errlen, "deflate: a Far Cry packer unit whose sizes are not its container's"); return VG_ERR; }
+        if (!c->fz && !(c->fz = calloc(1, sizeof *c->fz))) { seterr(err, errlen, "deflate: out of memory"); return VG_ERR; }
+        if (c->fz->content != content || c->fz->content_at != u->content_at || c->fz->content_n != u->content_n || c->fz->used != used ||
+            memcmp(&c->fz->p, &p, sizeof p) != 0 || c->fz->bad) {
+            fzcur_reset(c->fz);
+            c->fz->content = content; c->fz->content_at = u->content_at; c->fz->content_n = u->content_n; c->fz->used = used;
+            c->fz->p = p;
+            c->fz->spacing = GO_SPACING;
+            c->fz->snap_next = GO_SPACING;
+            c->fz->bad = 0;
+        }
+    } else if (k == VGU_IZFW) {
+        /* (arc-zipgame) Info-ZIP's deflate with a distance limit of its own, the window starting as zeros: the Info-ZIP cursor */
+        dizip_params p;
+        uint64_t produced, used;
+        if (u->hist_n) { seterr(err, errlen, "deflate: a full-window Info-ZIP unit with history"); return VG_ERR; }
+        if (u->izwindow) { seterr(err, errlen, "deflate: a full-window Info-ZIP unit given a carried window"); return VG_ERR; }
+        if (izfw_body(record, u->rec_at + 1, c->body_end, &p, &produced, &used, err, errlen) != VG_OK) return VG_ERR;
+        if (produced != u->content_n || used != u->used) { seterr(err, errlen, "deflate: a full-window Info-ZIP unit whose sizes are not its container's"); return VG_ERR; }
+        if (!c->dz && !(c->dz = calloc(1, sizeof *c->dz))) { seterr(err, errlen, "deflate: out of memory"); return VG_ERR; }
+        if (c->dz->content != content || c->dz->content_at != u->content_at || c->dz->content_n != u->content_n || c->dz->used != used ||
+            c->dz->hist_n != 0 || memcmp(&c->dz->p, &p, sizeof p) != 0 || c->dz->bad || c->dz->carried != 0) {
+            dzcur_reset(c->dz);
+            c->dz->content = content; c->dz->content_at = u->content_at; c->dz->content_n = u->content_n; c->dz->used = used;
+            c->dz->hist_n = 0; c->dz->p = p;
+            c->dz->carried = 0;
+            c->dz->spacing = GO_SPACING;
+            c->dz->snap_next = GO_SPACING;
+            c->dz->bad = 0;
+        }
     } else if (k == VGU_IZIP || k == VGU_MSZIP) {
         dizip_params p;
         uint64_t produced, used;
@@ -2816,7 +3432,11 @@ int vgu_cursor_read(vgu_cursor *c, uint64_t off, void *buf, size_t n, char *err,
                 if (mzcur_read(c->mz, off, o, k, err, errlen) != VG_OK) { c->mz->bad = 1; return VG_ERR; }
             } else if (c->kind == VGU_CFZ) {
                 if (cfcur_read(c->cf, off, o, k, err, errlen) != VG_OK) { c->cf->bad = 1; return VG_ERR; }
-            } else if (c->kind == VGU_IZIP || c->kind == VGU_MSZIP) {
+            } else if (c->kind == VGU_SEGZ) {
+                if (szcur_read(c->sz, off, o, k, err, errlen) != VG_OK) { c->sz->bad = 1; return VG_ERR; }
+            } else if (c->kind == VGU_ZFAR) {
+                if (fzcur_read(c->fz, off, o, k, err, errlen) != VG_OK) { c->fz->bad = 1; return VG_ERR; }
+            } else if (c->kind == VGU_IZIP || c->kind == VGU_MSZIP || c->kind == VGU_IZFW) {
                 if (dzcur_read(c->dz, off, o, k, err, errlen) != VG_OK) { c->dz->bad = 1; return VG_ERR; }
             } else {
                 /* the last checkpoint whose first byte is at or before off */

@@ -27,6 +27,10 @@ vgzold *vgzold_new_ex2(int level, int wbits, int memlevel, int strategy, int cap
 /* (arc-zipmakers2) vgzold_new_ex2 with the block truncation tried every 8192 symbols when trunc8k (zold.c's engine 5) */
 vgzold *vgzold_new_ex3(int level, int wbits, int memlevel, int strategy, int cap, int nil1, int notrunc, int noinsert,
                        int trunc8k);
+/* (arc-zipgame) the default strategy with vg_farlazy (zold/deflate.h): a pending match is kept when the next one is one
+ * byte longer, more than 16384 back and at least farlazy farther back (0: off); no NIL change, no carried-insert change,
+ * the block truncation every 4096 symbols unless notrunc. Not a family engine: deflate.h's unit kind 12 names it. */
+vgzold *vgzold_new_far(int level, int wbits, int memlevel, int cap, int notrunc, unsigned farlazy);
 /* (arc-vise) the same with gzip's hash of 2^hash_bits entries (hash_bits at most memlevel + 7) in place of zlib's
  * memlevel + 7, and good_match (the length past which the chain is cut to a quarter) set to good: MindVision VISE's
  * deflate is level 9, memlevel 9's 32 KiB symbol buffer, a 15-bit hash and good 258 (vised.h). NULL as vgzold_new. */

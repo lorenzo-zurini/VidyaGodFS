@@ -307,6 +307,11 @@ typedef struct internal_state {
      * 1.2.x built with TRUNCATE_BLOCK and the tally as a function, and the zlib ports that keep _tr_tally whole:
      * JCraft's jzlib, ComponentAce's zlib.net, DotNetZip); set by zold.c */
 
+    uInt vg_farlazy;
+    /* VidyaGod (arc-zipgame): 0 off; else deflate_slow keeps the match pending at strstart - 1 when the match at strstart
+     * is exactly one byte longer, more than 16384 bytes back, and at least vg_farlazy bytes farther back than the
+     * pending one (Far Cry's level1.pak packer, 2004: vg_farlazy 1500); set by zold.c */
+
 } FAR deflate_state;
 
 /* Output a byte on the stream.
