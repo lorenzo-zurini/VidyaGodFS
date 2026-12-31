@@ -3260,6 +3260,100 @@ static void case_v13_far(void)
     P = keep; V = keepv;
 }
 
+/* (arc-winrarzip) the far rule's members compressed earlier than they were stored (a window without the last streams) and
+ * with no carried window at all: Tribes' fonts.zip and opencall3.zip */
+static void case_v13_back(void)
+{
+    const vg_plugin *Z13 = vg_plugin_find("ZIP", 13), *keep = P;
+    if (!Z13) { CHECK(0); return; }
+    uint32_t keepv = V;
+    const size_t NA = 60000, NB = 30000;
+    unsigned char *A = malloc(NA), *B = malloc(NB);
+    cf_text(A, NA, 21);
+    cf_text(B, NB, 22);
+    uint8_t *wa = calloc(1, DIZIP_WINDOW), *wab = calloc(1, DIZIP_WINDOW), *w0 = calloc(1, DIZIP_WINDOW);
+    ptest_buf sa = deflated_far(A, NA, 1, 1, wa);
+    memcpy(wab, wa, DIZIP_WINDOW);
+    ptest_buf sb = deflated_far(B, NB, 1, 1, wab);
+    /* a slice of A whose stream needs the window after A alone: not the one after A and B, nor zeros */
+    size_t L = 0;
+    ptest_buf sc = { 0 };
+    for (size_t n = 600; n < 8000 && !L; n += 7) {
+        uint8_t *w1 = malloc(DIZIP_WINDOW), *w2 = malloc(DIZIP_WINDOW), *w3 = calloc(1, DIZIP_WINDOW);
+        memcpy(w1, wa, DIZIP_WINDOW); memcpy(w2, wab, DIZIP_WINDOW);
+        ptest_buf c1 = deflated_far(A + 30000, n, 1, 1, w1), c2 = deflated_far(A + 30000, n, 1, 1, w2), c3 = deflated_far(A + 30000, n, 1, 1, w3);
+        int d12 = c1.n != c2.n || memcmp(c1.p, c2.p, c1.n) != 0, d13 = c1.n != c3.n || memcmp(c1.p, c3.p, c1.n) != 0;
+        if (d12 && d13) { L = n; sc = c1; c1.p = NULL; }
+        free(c1.p); free(c2.p); free(c3.p); free(w1); free(w2); free(w3);
+    }
+    CHECK(L != 0);
+    /* a fourth member made from zeros where the carried window would make other bytes (opencall3.zip's spinfish7-00.dig) */
+    size_t L0 = 0;
+    ptest_buf sd = { 0 };
+    {
+        uint8_t *wc = malloc(DIZIP_WINDOW);
+        memcpy(wc, wab, DIZIP_WINDOW);
+        ptest_buf t = deflated_far(A + 30000, L ? L : 1, 1, 1, wc);   /* (the window after A, B, C: what the archive carries) */
+        free(t.p);
+        for (size_t n = 600; n < 8000 && !L0; n += 7) {
+            uint8_t *w1 = malloc(DIZIP_WINDOW), *w3 = calloc(1, DIZIP_WINDOW);
+            memcpy(w1, wc, DIZIP_WINDOW);
+            ptest_buf c1 = deflated_far(B + 10000, n, 1, 1, w1), c3 = deflated_far(B + 10000, n, 1, 1, w3);
+            if (c1.n != c3.n || memcmp(c1.p, c3.p, c1.n) != 0) { L0 = n; sd = c3; c3.p = NULL; }
+            free(c1.p); free(c3.p); free(w1); free(w3);
+        }
+        free(wc);
+    }
+    CHECK(L0 != 0);
+    if (L && L0) {
+        zspec e[4] = { { "base/a.dts", 0, 8, 0, 20, 0x20, sa.p, sa.n, NA, -1, 0, 0 },
+                       { "base/b.dts", 0, 8, 0, 20, 0x20, sb.p, sb.n, NB, -1, 0, 0 },
+                       { "base/c.pft", 0, 8, 0, 20, 0x20, sc.p, sc.n, L, -1, 0, 0 },
+                       { "base/d.dig", 0, 8, 0, 20, 0x20, sd.p, sd.n, L0, -1, 0, 0 } };
+        uint32_t crcs[4] = { crc_of(A, NA), crc_of(B, NB), crc_of(A + 30000, L), crc_of(B + 10000, L0) };
+        mk_crc = crcs;
+        ptest_buf zz = mkzip(e, 4, 0, 0), co, re;
+        mk_crc = NULL;
+        P = Z13; V = 13;
+        if (round_trip("zip13 far rule, back and zero windows", zz.p, zz.n, &co, &re, 40)) {
+            rinfo ri;
+            int rok = read_rinfo(&re, &ri);
+            CHECK(rok && ri.ns == 4);
+            /* c: carried 3 (the window before the stream before it); d: carried 0 */
+            if (rok) {
+                CHECK(re.p[ri.s[2].rec_at] == VGU_IZIP && re.p[ri.s[2].rec_at + 1] == 3 && re.p[ri.s[2].rec_at + 12] == 3);
+                /* (d: made from zeros, which the archive's carried window does not make; another exact encoder may take it
+                 * first, Info-ZIP's general settings having no window; when the far rule's unit takes it, carried is 0) */
+                CHECK(!(re.p[ri.s[3].rec_at] == VGU_IZIP && re.p[ri.s[3].rec_at + 1] == 3) || re.p[ri.s[3].rec_at + 12] == 0);
+                fprintf(stderr, "  zip13 back windows: slice %zu bytes (carried 3), zero-window member %zu bytes (unit kind %d, body %d)\n",
+                        L, L0, re.p[ri.s[3].rec_at], re.p[ri.s[3].rec_at + 1]);
+                /* c's back count made one more: other bytes, or refused */
+                ptest_buf b2 = { 0 };
+                ptest_buf_write(&b2, re.p, re.n);
+                b2.p[ri.s[2].rec_at + 12] = 4;
+                ptest_mem cm, rm;
+                char err[256] = "";
+                vg_reader cr = ptest_reader(&cm, co.p, co.n), rr = ptest_reader(&rm, b2.p, b2.n);
+                void *en = Z13->encoder_open(&cr, &rr, err, sizeof err);
+                int differs = en == NULL;
+                if (en) {
+                    unsigned char *o = malloc(zz.n);
+                    differs = Z13->encode(en, 0, o, zz.n, err, sizeof err) != VG_OK || memcmp(o, zz.p, zz.n) != 0;
+                    free(o);
+                    Z13->encoder_close(en);
+                }
+                CHECK(differs);
+                free(b2.p);
+            }
+            rinfo_free(&ri);
+            free(co.p); free(re.p);
+        }
+        free(zz.p);
+    }
+    free(sa.p); free(sb.p); free(sc.p); free(sd.p); free(wa); free(wab); free(w0); free(A); free(B);
+    P = keep; V = keepv;
+}
+
 int main(int argc, char **argv)
 {
     const char *tmp = getenv("TMPDIR");
@@ -3287,6 +3381,7 @@ int main(int argc, char **argv)
         zv11 = 13; case_v11(); zv11 = 11;
         case_v13();
         case_v13_far();
+        case_v13_back();
         if (!getenv("ZIP_KEEP")) sh("rm -rf '%s'", dir);
         return PTEST_DONE();
     }
@@ -3460,6 +3555,7 @@ int main(int argc, char **argv)
     fprintf(stderr, "ZIP 13: DotNetZip (the family's engines 4 and 5, segments compressed apart)\n");
     case_v13();
     case_v13_far();
+    case_v13_back();
     V = 2;
     P = vg_plugin_find("ZIP", 2);
     if (!getenv("ZIP_NO_BIG") && !getenv("ZIP_ONLY_V4") && !only5) family_big();

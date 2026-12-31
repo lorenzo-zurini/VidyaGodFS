@@ -1779,6 +1779,11 @@ static int zip_decode_v(const vg_reader *c, vg_writer *content_out, vg_writer *r
     vgz_search *zs = vgz_search_new_flags((ver >= 9 ? VGZ_MSO_ZLIB : 0u) | (ver >= 13 ? ZIP13_WINRARZIP_FAMILY : 0u));
     uint8_t *izimg = ver >= 10 ? calloc(1, DIZIP_WINDOW) : NULL;          /* (version 10: WinZip's window, carried) */
     uint8_t *izimg2 = ver >= 10 ? calloc(1, DIZIP_WINDOW) : NULL, *izbefore = NULL;
+    /* (version 13, arc-winrarzip) the windows before each of the last VGU_IZ_BACK_MAX streams, newest first in izbk, for
+     * the far lazy rule's members compressed earlier than they were stored */
+    uint8_t *izring = ver >= 13 ? malloc((size_t)VGU_IZ_BACK_MAX * DIZIP_WINDOW) : NULL;
+    const unsigned char *izbk[VGU_IZ_BACK_MAX];
+    size_t nizbk = 0, izhead = 0;
     vbuf ix = { 0 };
     z2index back = { 0 }, x = { 0 };
     zkey keys[NKNOWN];
@@ -1786,7 +1791,7 @@ static int zip_decode_v(const vg_reader *c, vg_writer *content_out, vg_writer *r
     vgzc_state *cs = NULL;
     uint64_t ncs = 0, capcs = 0;
     for (size_t k = 0; k < NKNOWN; ++k) keyat[k] = -1;
-    if (!buf || !S || !zs || (ver >= 10 && (!izimg || !izimg2))) { seterr(err, errlen, "zip: out of memory"); goto done; }
+    if (!buf || !S || !zs || (ver >= 10 && (!izimg || !izimg2)) || (ver >= 13 && !izring)) { seterr(err, errlen, "zip: out of memory"); goto done; }
     uint64_t pos = 0, rec_at = 0;
     int mz_late = 0;   /* (version 11) a stream before was made by an exact encoder other than miniz's and the family */
     int cf_first = 0;  /* (version 12) the stream before was Cloudflare's zlib's */
@@ -1817,6 +1822,11 @@ static int zip_decode_v(const vg_reader *c, vg_writer *content_out, vg_writer *r
         if (izimg) { izbefore = izimg; izimg = izimg2; izimg2 = NULL; memcpy(izimg, izbefore, DIZIP_WINDOW); tee.img = izimg; }
         vgu_decode_args a = { src, at, n, v3 ? s->usize + (1u << 20) : s->usize, NULL, 0, v3 ? &capw : izimg ? &teew : content, record, rec_at,
                               cp_push, &cps, zs, NULL, NULL, izbefore };
+        if (izring) {
+            /* izbk[k]: the window before stream i - 1 - k */
+            for (size_t k = 0; k < nizbk; k++) izbk[k] = izring + ((izhead + VGU_IZ_BACK_MAX - 1 - k) % VGU_IZ_BACK_MAX) * (size_t)DIZIP_WINDOW;
+            a.izback = izbk; a.nizback = nizbk;
+        }
         vgu_decode_result res;
         char why[512];
         int dr_ok = 1;
@@ -1863,6 +1873,11 @@ static int zip_decode_v(const vg_reader *c, vg_writer *content_out, vg_writer *r
         }
         S[i].tail = n - res.used;
         S[i].cp_count = cps.n - S[i].cp_first;
+        if (izring && izbefore) {
+            memcpy(izring + izhead * (size_t)DIZIP_WINDOW, izbefore, DIZIP_WINDOW);   /* (the window before this stream) */
+            izhead = (izhead + 1) % VGU_IZ_BACK_MAX;
+            if (nizbk < VGU_IZ_BACK_MAX) nizbk++;
+        }
         if (izimg) { dizip_wend(izimg, &tee.st); izimg2 = izbefore; izbefore = NULL; }   /* (the next stream's window; the old buffer reused) */
         uint64_t rend = res.record_end;
         if (v4 && s->cipher) {
@@ -1932,6 +1947,7 @@ done:
     free_index2(&back);
     free(izimg);
     free(izimg2);
+    free(izring);
     free(izbefore);
     vgz_search_free(zs);
     zfree(&z);
@@ -2158,7 +2174,14 @@ static int open_unit(zenc2 *e, uint64_t lo, char *err, size_t errlen)
         if ((kb[0] == VGU_IZIP && (kb[1] == 2 || (e->x.v13 && kb[1] == 3))) || (e->x.v12 && kb[0] == VGU_CFZ)) {
             /* (mode 1 only: ZIP 10 never writes mode 2, the streams made twice over) */
             int m = vgu_iz_carried(e->record, s->rec_at, s->rec_at + s->rec_n - s->hdr - s->tail);
-            if (m != 1 && m != 0) { seterr(err, errlen, "zip: the stream at byte %llu is an Info-ZIP unit whose window is carried in mode %d, which ZIP never writes", (unsigned long long)s->data_at, m); return VG_ERR; }
+            if (e->x.v13 && kb[0] == VGU_IZIP && kb[1] == 3 && m >= 3) {
+                /* (ZIP 13, the far lazy rule) carried 3 + k: the window before stream lo - 1 - k (compressed earlier than stored) */
+                const uint64_t back = (uint64_t)m - 2;
+                if (back > lo) { seterr(err, errlen, "zip: the stream at byte %llu takes the window of a stream before the first", (unsigned long long)s->data_at); return VG_ERR; }
+                if (iz_window_before(e, lo - back, err, errlen) != VG_OK) return VG_ERR;
+                u.izwindow = e->izimg;
+                m = 0;
+            } else if (m != 1 && m != 0) { seterr(err, errlen, "zip: the stream at byte %llu is an Info-ZIP unit whose window is carried in mode %d, which ZIP never writes", (unsigned long long)s->data_at, m); return VG_ERR; }
             if (m == 1) {
                 if (iz_window_before(e, lo, err, errlen) != VG_OK) return VG_ERR;
                 u.izwindow = e->izimg;

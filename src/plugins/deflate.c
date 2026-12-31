@@ -1656,6 +1656,39 @@ static int iz_candidates(const vgu_decode_args *a, int ms, size_t from, size_t t
                 }
     }
     if (to > nc) to = nc;
+    if (far) {
+        /* (arc-winrarzip) each setting with the window the streams before left (carried 1), then zeros (0), then the windows
+         * without the last 1, 2, ... streams, the nearest first (3 + k: Tribes' fonts, compressed before they were stored) */
+        for (size_t wi = 0; wi < 2 + a->nizback && wi < 2 + VGU_IZ_BACK_MAX; wi++) {
+            const unsigned char *win = wi == 0 ? a->izwindow : wi == 1 ? NULL : a->izback[wi - 2];
+            if (wi == 0 && !win) continue;
+            const unsigned car = wi == 0 ? 1u : wi == 1 ? 0u : (unsigned)(3 + wi - 2);
+            for (size_t i = from; i < to; i++) {
+                int t = iz_try(a, &cand[i], 0, used, produced, win);
+                if (t < 0) { seterr(err, errlen, "deflate: out of memory"); return -1; }
+                if (!t) continue;
+                unsigned char b[1 + 16 * 10];
+                size_t k = 0;
+                b[k++] = VGU_IZIP;
+                k += x7_put_v(b + k, 3);
+                k += x7_put_v(b + k, cand[i].level); k += x7_put_v(b + k, cand[i].hash_bits); k += x7_put_v(b + k, cand[i].lit_bits);
+                k += x7_put_v(b + k, cand[i].undeterm); k += x7_put_v(b + k, cand[i].read16); k += x7_put_v(b + k, cand[i].lazy);
+                k += x7_put_v(b + k, cand[i].cfg_good); k += x7_put_v(b + k, cand[i].cfg_lazy); k += x7_put_v(b + k, cand[i].cfg_nice);
+                k += x7_put_v(b + k, cand[i].cfg_chain); k += x7_put_v(b + k, car);
+                k += x7_put_v(b + k, cand[i].lazy_far); k += x7_put_v(b + k, cand[i].lazy_gap);
+                k += x7_put_v(b + k, produced);
+                k += x7_put_v(b + k, used);
+                if (a->record->write(a->record->ctx, b, k) != VG_OK) { seterr(err, errlen, "deflate: the record cannot be written"); return -1; }
+                if (put_tail(a, used, err, errlen) != VG_OK) return -1;
+                res->used = used;
+                res->produced = produced;
+                res->record_end = a->record_at + k + (a->n - used);
+                res->kind = VGU_IZIP;
+                return 1;
+            }
+        }
+        return 0;
+    }
     for (size_t i = from; i < to; i++) {
         if (wz && !wzwin) break;   /* (a carried mode the container gives no window for) */
         int t = iz_try(a, &cand[i], warm[i], used, produced, wz ? wzwin : NULL);
