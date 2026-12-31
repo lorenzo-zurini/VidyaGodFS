@@ -28,6 +28,8 @@
 #include "zcf.h"
 #include "dsegz.h"
 #include "zfar.h"
+#include "dpk25.h"
+#include "sha256.h"
 
 #include <zlib.h>
 
@@ -146,7 +148,7 @@ static int enc_range(void *e, uint64_t at, unsigned char *out, size_t n)
 /* What a record's index says about its streams (either version's layout), read here only to report and to aim reads. */
 static uint64_t rd64t(const unsigned char *p) { uint64_t v = 0; for (int i = 7; i >= 0; --i) v = v << 8 | p[i]; return v; }
 typedef struct sinfo { uint64_t data_at, csize, rec_at, rec_n, cp_first, ncp, hdr; int kind, cipher; } sinfo;
-typedef struct rinfo { sinfo *s; uint64_t ns, ncp, deflated, family, family_csize, family_rec, encrypted, raw, x7, go, iz, ms, mz, cf; uint64_t sz, e5; uint64_t *obit; uint8_t *mode;
+typedef struct rinfo { sinfo *s; uint64_t ns, ncp, deflated, family, family_csize, family_rec, encrypted, raw, x7, go, iz, ms, mz, cf; uint64_t sz, e5, pk; uint64_t *obit; uint8_t *mode;
                        uint64_t nd, nd_bytes, nd_at; size_t nd_gap_at, nd_gap_len; } rinfo;   /* (ZIP 5) the damaged ranges */
 static uint64_t cp_modes[3];
 
@@ -186,7 +188,8 @@ static int read_rinfo(const ptest_buf *record, rinfo *ri)
                                  memcmp(record->p + record->n - 40, "VGZIPRC8", 8) == 0 || memcmp(record->p + record->n - 40, "VGZIPRC9", 8) == 0 ||
                                  memcmp(record->p + record->n - 40, "VGZIPR10", 8) == 0 || memcmp(record->p + record->n - 40, "VGZIPR11", 8) == 0 ||
                                  memcmp(record->p + record->n - 40, "VGZIPR12", 8) == 0 ||
-                                 memcmp(record->p + record->n - 40, "VGZIPR13", 8) == 0);
+                                 memcmp(record->p + record->n - 40, "VGZIPR13", 8) == 0 ||
+                                 memcmp(record->p + record->n - 40, "VGZIPR14", 8) == 0);   /* (arc-zipgame: ZIP 14) */
     int v4 = v5 || (record->n >= 40 && memcmp(record->p + record->n - 40, "VGZIPRC4", 8) == 0);
     if (record->n >= 40 && (memcmp(record->p + record->n - 40, "VGZIPRC2", 8) == 0 || memcmp(record->p + record->n - 40, "VGZIPRC3", 8) == 0 || v4)) {
         const unsigned char *t = record->p + record->n - 40;
@@ -235,6 +238,7 @@ static int read_rinfo(const ptest_buf *record, rinfo *ri)
             if (S->kind == 9) ri->mz++;   /* (arc-zipmakers) miniz's */
             if (S->kind == 10) ri->cf++;   /* (arc-zipmakers2) Cloudflare's zlib */
             if (S->kind == 11) ri->sz++;   /* (arc-winrarzip) segments compressed apart */
+            if (S->kind == 15) ri->pk++;   /* (arc-zipgame, ZIP 14) PKZIP 2.50's normal setting */
             if (S->kind == 2 && S->rec_at + 5 < record->n && (record->p[S->rec_at + 5] >> 4 & 7) == VGZ_ENGINE_ZLIB11T) ri->e5++;
             data_end = S->data_at + S->csize; rec_at += S->rec_n;
         }
@@ -1826,7 +1830,7 @@ static void case_damaged5(void)
             ptest_mem cm, rm;
             vg_reader cr = ptest_reader(&cm, co4.p, co4.n), rr = ptest_reader(&rm, re4.p, re4.n);
             void *en = Z5->encoder_open(&cr, &rr, err, sizeof err);
-            CHECK(en == NULL && strstr(err, zv5 == 5 ? "not a ZIP 5 record" : zv5 == 13 ? "not a ZIP 13 record" : zv5 == 12 ? "not a ZIP 12 record" : zv5 == 11 ? "not a ZIP 11 record" : zv5 == 10 ? "not a ZIP 10 record" : zv5 == 9 ? "not a ZIP 9 record" : zv5 == 8 ? "not a ZIP 8 record" : "not a ZIP 6 record") && Z5->encoded_size(&cr, &rr, err, sizeof err) == UINT64_MAX);
+            CHECK(en == NULL && strstr(err, zv5 == 5 ? "not a ZIP 5 record" : zv5 == 14 ? "not a ZIP 14 record" : zv5 == 13 ? "not a ZIP 13 record" : zv5 == 12 ? "not a ZIP 12 record" : zv5 == 11 ? "not a ZIP 11 record" : zv5 == 10 ? "not a ZIP 10 record" : zv5 == 9 ? "not a ZIP 9 record" : zv5 == 8 ? "not a ZIP 8 record" : "not a ZIP 6 record") && Z5->encoded_size(&cr, &rr, err, sizeof err) == UINT64_MAX);
             if (en) Z5->encoder_close(en);
             cr = ptest_reader(&cm, co.p, co.n); rr = ptest_reader(&rm, re.p, re.n);
             en = Z4->encoder_open(&cr, &rr, err, sizeof err);
@@ -2242,7 +2246,7 @@ static void case_v8(uint32_t ver)
         ptest_mem cm, rm;
         vg_reader cr = ptest_reader(&cm, co.p, co.n), rr = ptest_reader(&rm, re.p, re.n);
         void *en = Z7->encoder_open(&cr, &rr, err, sizeof err);
-        CHECK(en == NULL && strstr(err, ver == 13 ? "not a ZIP 12 record" : ver == 12 ? "not a ZIP 11 record" : ver == 11 ? "not a ZIP 10 record" : ver == 10 ? "not a ZIP 9 record" : ver == 9 ? "not a ZIP 8 record" : "not a ZIP 6 record"));
+        CHECK(en == NULL && strstr(err, ver == 14 ? "not a ZIP 13 record" : ver == 13 ? "not a ZIP 12 record" : ver == 12 ? "not a ZIP 11 record" : ver == 11 ? "not a ZIP 10 record" : ver == 10 ? "not a ZIP 9 record" : ver == 9 ? "not a ZIP 8 record" : "not a ZIP 6 record"));
         if (en) Z7->encoder_close(en);
         rinfo_free(&ri);
         free(co.p); free(re.p);
@@ -2491,7 +2495,7 @@ static void case_v10(uint32_t vt)
         CHECK(rok && ri.ns == 7 && ri.iz + ri.family + ri.x7 + ri.go == 7 && ri.iz >= 2);
         /* g (the last stream) is WinZip's maximum, carried: a kind 7 unit of body version 2 */
         CHECK(rok && ri.s[6].kind == 7 && re.p[ri.s[6].rec_at + 1] == 2);
-        CHECK(memcmp(re.p + re.n - 40, vt == 13 ? "VGZIPR13" : vt == 12 ? "VGZIPR12" : vt == 11 ? "VGZIPR11" : "VGZIPR10", 8) == 0);
+        CHECK(memcmp(re.p + re.n - 40, vt == 14 ? "VGZIPR14" : vt == 13 ? "VGZIPR13" : vt == 12 ? "VGZIPR12" : vt == 11 ? "VGZIPR11" : "VGZIPR10", 8) == 0);
         ptest_mem km;
         vg_reader kr = ptest_reader(&km, re.p, re.n);
         CHECK(Z10->record_kept && Z10->record_kept(&kr) == 0);
@@ -2555,7 +2559,7 @@ static void case_v10(uint32_t vt)
             ptest_mem cm, rm;
             vg_reader cr = ptest_reader(&cm, co9.p, co9.n), rr = ptest_reader(&rm, re9.p, re9.n);
             void *en = Z10->encoder_open(&cr, &rr, err, sizeof err);
-            CHECK(en == NULL && strstr(err, vt == 13 ? "not a ZIP 13 record" : vt == 12 ? "not a ZIP 12 record" : vt == 11 ? "not a ZIP 11 record" : "not a ZIP 10 record"));
+            CHECK(en == NULL && strstr(err, vt == 14 ? "not a ZIP 14 record" : vt == 13 ? "not a ZIP 13 record" : vt == 12 ? "not a ZIP 12 record" : vt == 11 ? "not a ZIP 11 record" : "not a ZIP 10 record"));
             if (en) Z10->encoder_close(en);
             free(co9.p); free(re9.p);
         }
@@ -2671,7 +2675,7 @@ static void case_v11(void)
         int rok = read_rinfo(&re, &ri);
         /* (ZIP 13: the plain Info-ZIP member, unit 2, is made by the family's engine 4, zlib 1.1's decisions, which ZIP 13
          * searches first: Gailly's lazy deflate with zlib 1.1's block ends at memLevel 9 is Info-ZIP's) */
-        CHECK(rok && ri.ns == 8 && ri.mz == 4 && ri.family + ri.iz == 4 && ri.s[1].kind == 7 && ri.s[2].kind == (zv11 == 13 ? 2 : 7));
+        CHECK(rok && ri.ns == 8 && ri.mz == 4 && ri.family + ri.iz == 4 && ri.s[1].kind == 7 && ri.s[2].kind == (zv11 >= 13 ? 2 : 7));
         if (getenv("ZIP_DEBUG_KINDS")) for (uint64_t q = 0; rok && q < ri.ns; q++) fprintf(stderr, "    unit %llu kind %d\n", (unsigned long long)q, ri.s[q].kind);
         /* the Tribes member: a kind 7 unit of body version 2, level 6, hash bits 15, literal bits 13, carried */
         if (rok) {
@@ -2688,7 +2692,7 @@ static void case_v11(void)
             for (int s = 0; s < 35; s += 7) { fl |= (uint64_t)(u[i] & 127) << s; if (!(u[i++] & 128)) break; }
             CHECK(u[0] == VGU_MINIZ && u[1] == DMZ_VERSION && fl == want[k]);
         }
-        CHECK(memcmp(re.p + re.n - 40, zv11 == 13 ? "VGZIPR13" : zv11 == 12 ? "VGZIPR12" : "VGZIPR11", 8) == 0);
+        CHECK(memcmp(re.p + re.n - 40, zv11 == 14 ? "VGZIPR14" : zv11 == 13 ? "VGZIPR13" : zv11 == 12 ? "VGZIPR12" : "VGZIPR11", 8) == 0);
         ptest_mem km;
         vg_reader kr = ptest_reader(&km, re.p, re.n);
         CHECK(Z11->record_kept && Z11->record_kept(&kr) == 0);
@@ -2708,7 +2712,7 @@ static void case_v11(void)
         cr = ptest_reader(&cm, co.p, co.n); rr = ptest_reader(&rm, bad.p, bad.n);
         en = Z10->encoder_open(&cr, &rr, err, sizeof err);
         /* (a ZIP 13 record: its engine 4 unit, before the miniz ones, is refused first) */
-        CHECK(en == NULL && strstr(err, zv11 == 13 ? "engine 4" : "unit of kind 9"));
+        CHECK(en == NULL && strstr(err, zv11 >= 13 ? "engine 4" : "unit of kind 9"));
         if (en) Z10->encoder_close(en);
         free(bad.p);
         /* the first miniz unit's flags (768, two varint bytes 0x80 0x06) changed to level 8's (512: 0x80 0x04): other bytes */
@@ -2755,7 +2759,7 @@ static void case_v11(void)
             ptest_mem cm, rm;
             vg_reader cr = ptest_reader(&cm, co10.p, co10.n), rr = ptest_reader(&rm, re10.p, re10.n);
             void *en = Z11->encoder_open(&cr, &rr, err, sizeof err);
-            CHECK(en == NULL && strstr(err, zv11 == 13 ? "not a ZIP 13 record" : zv11 == 12 ? "not a ZIP 12 record" : "not a ZIP 11 record"));
+            CHECK(en == NULL && strstr(err, zv11 == 14 ? "not a ZIP 14 record" : zv11 == 13 ? "not a ZIP 13 record" : zv11 == 12 ? "not a ZIP 12 record" : "not a ZIP 11 record"));
             if (en) Z11->encoder_close(en);
             free(co10.p); free(re10.p);
         }
@@ -3610,6 +3614,243 @@ static void case_v13_zg(void)
     P = keep; V = keepv;
 }
 
+/* ---- version 14 (arc-zipgame): PKZIP 2.50 for Win32's normal setting, one block ------------------------------------ */
+
+/* the known-answer inputs (generated here and by the same code for the oracle runs) */
+static uint32_t kg_x;
+static unsigned kg_r(void) { kg_x = kg_x * 1103515245u + 12345u; return (kg_x >> 16) & 0x7FFF; }
+static size_t kg_make(int which, uint8_t *b)
+{
+    static const char *Wd[] = { "the ", "help ", "topic ", "index ", "search ", "window ", "applet ", "frame ", "of ", "and ",
+                                "java ", "class ", "string ", "\r\n", "contents ", "glossary ", "a ", "to " };
+    size_t n = 0;
+    kg_x = 12345u + (uint32_t)which * 7919u;
+    if (which == 0) {
+        while (n < 6000) { const char *w = Wd[kg_r() % 18]; while (*w && n < 6000) b[n++] = (uint8_t)*w++; }
+    } else if (which == 1) {
+        while (n < 9000) {
+            if (n > 64 && kg_r() % 9 == 0) { size_t L = 3 + kg_r() % 20, D = 1 + kg_r() % (n < 4000 ? n : 4000);
+                for (size_t i = 0; i < L && n < 9000; i++, n++) b[n] = b[n - D]; }
+            else b[n++] = (uint8_t)(0xF0 | (kg_r() & 15));
+        }
+    } else if (which == 2) {
+        static const uint8_t X[4] = { 0x07, 0x0b, 0x0d, 0x0f };
+        unsigned cnt = 0x40;
+        while (n + 7 <= 12000) {
+            b[n++] = 0x54; b[n++] = 0x59; b[n++] = (uint8_t)(kg_r() % 5 ? 0x11 : 0x10); b[n++] = 0x00;
+            b[n++] = (uint8_t)cnt; b[n++] = 0x10; b[n++] = X[kg_r() & 3];
+            cnt = (cnt + 1 + (kg_r() % 3 == 0)) & 0xFF;
+        }
+    } else if (which == 3) {
+        while (n < 7000) {
+            unsigned t = kg_r() % 6;
+            if (t == 0) { b[n++] = 0; b[n++] = 1; b[n++] = 0; b[n++] = (uint8_t)(kg_r() & 3); }
+            else if (t == 1) { for (int i = 0; i < 3 + (int)(kg_r() % 5); i++) b[n++] = 0; }
+            else if (t == 2) { const char *w = Wd[kg_r() % 18]; while (*w) b[n++] = (uint8_t)*w++; }
+            else { b[n++] = (uint8_t)(kg_r() & 0xFF); b[n++] = (uint8_t)(0xB0 + kg_r() % 6); }
+        }
+    } else if (which == 4) {
+        const char *t = "public interface IChunkedData { int getChunk(int i); void setListener(Object o); }\r\n";
+        while (*t) b[n++] = (uint8_t)*t++;
+    }
+    return n;
+}
+static int hex_is(const uint8_t h[32], const char *x)
+{
+    for (int i = 0; i < 32; i++) { unsigned v; if (sscanf(x + 2 * i, "%2x", &v) != 1 || v != h[i]) return 0; }
+    return 1;
+}
+/* (more known-answer inputs: kind 0 upper-case text, kind 1 short java-like lines) */
+static uint32_t k2_x;
+static unsigned k2_r(void) { k2_x = k2_x * 1103515245u + 12345u; return (k2_x >> 16) & 0x7FFF; }
+static size_t k2_make(int kind, int seed, uint8_t *b)
+{
+    static const char *U[] = { "THE ", "HELP ", "TOPIC ", "INDEX ", "SEARCH ", "WINDOW ", "APPLET ", "FRAME ", "OF ", "AND ",
+                               "2004 ", "1999 ", "42 ", "\r\n", "CONTENTS ", "GLOSSARY ", "A ", "TO " };
+    static const char *J[] = { "public ", "void ", "int ", "String ", "get", "set", "Chunk", "Listener", "(", ")", "; ", "{ ", "} ",
+                               "Object ", "data", "i", "o", "interface " };
+    size_t n = 0;
+    k2_x = 777u + (uint32_t)seed * 104729u + (uint32_t)kind * 31u;
+    if (kind == 0) { while (n < 5000) { const char *w = U[k2_r() % 18]; while (*w && n < 5000) b[n++] = (uint8_t)*w++; } }
+    else { size_t L = 90 + k2_r() % 120; while (n < L) { const char *w = J[k2_r() % 18]; while (*w && n < L) b[n++] = (uint8_t)*w++; } }
+    return n;
+}
+static ptest_buf pk25_stream(const uint8_t *d, size_t n)
+{
+    ptest_buf o = { 0 };
+    vgpk25_params p = { 0 };
+    uint8_t *out = NULL; size_t on = 0; char err[160];
+    if (vgpk25_encode(&p, d, n, &out, &on, err, sizeof err) == 1) { o.p = out; o.n = on; }
+    return o;
+}
+
+static void case_v14(void)
+{
+    const vg_plugin *Z13 = vg_plugin_find("ZIP", 13), *Z14 = vg_plugin_find("ZIP", 14), *keep = P;
+    CHECK(Z13 != NULL && Z14 != NULL && Z14->version == 14 && Z14->record_kept != NULL);
+    if (!Z13 || !Z14) return;
+    uint32_t keepv = V;
+    char err[256] = "";
+    /* known answers: PKZIP25.EXE's own streams (archive.org's pkzip-2.50, `PKZIP25 -add` under Wine, 31 December) for
+     * crafted inputs: a text (dynamic), 16 high byte values with copies (binary, dynamic), a short text (the fixed codes) */
+    static const char *KA[5] = { "d65873ac2c2e34ab81e34482d13863fbdfecbb962c833f60b9ba636530503000",
+                                 "d857fca93c2739355093abc8c1d762b424d02676be85ee693aba429bfcff1669", NULL, NULL,
+                                 "9064538e096ce89ab3fa427ba5da05d7dfd0904f34e8b893a9f90e96ab1a0fe7" };
+    static const size_t KN[5] = { 1292, 3235, 0, 0, 77 };
+    uint8_t *K[5]; size_t Kn[5]; ptest_buf Ks[5];
+    for (int w = 0; w < 5; w++) {
+        K[w] = malloc(16384); Kn[w] = kg_make(w, K[w]);
+        Ks[w] = pk25_stream(K[w], Kn[w]);
+        if (!KA[w]) continue;
+        uint8_t h[32];
+        vg_sha256_of(Ks[w].p, Ks[w].n, h);
+        CHECK(Ks[w].n == KN[w] && hex_is(h, KA[w]));
+        if (Ks[w].n != KN[w] || !hex_is(h, KA[w])) fprintf(stderr, "  zip14 known answer %d: %zu bytes, not PKZIP's\n", w, Ks[w].n);
+        /* the stream inflates to its input */
+        unsigned char *back = malloc(Kn[w]);
+        z_stream zs; memset(&zs, 0, sizeof zs); inflateInit2(&zs, -15);
+        zs.next_in = Ks[w].p; zs.avail_in = (uInt)Ks[w].n; zs.next_out = back; zs.avail_out = (uInt)Kn[w];
+        CHECK(inflate(&zs, Z_FINISH) == Z_STREAM_END && zs.total_out == Kn[w] && memcmp(back, K[w], Kn[w]) == 0);
+        inflateEnd(&zs); free(back);
+    }
+    /* more known answers: an upper-case text (a zero run of code lengths past 137, lazy matches), a 130-byte line that
+     * takes the fixed codes though they cost 21 bits more, and one repeated phrase of 299 bytes (fixed codes) and of 300
+     * (a dynamic block): under 300 bytes PKZIP 2.50 always takes the fixed codes, from 300 never */
+    {
+        static const struct { int kind, seed, rep; size_t n; const char *h; } KB[4] = {
+            { 0, 0, 0, 1136, "7ebc323c18f89e134c64c15569c083c8a4be6b2ce8105ef427537ef562b38879" },
+            { 1, 18, 0, 91, "e73537f501e26f83d7250ab20753b0f5eb40ca9c539dc96bcede329217de6456" },
+            { 0, 0, 299, 23, "741f398708b608bf44804c435c9980f73f53dcbe3cdd0555c460f01d64afae17" },
+            { 0, 0, 300, 35, "2d944478a03680b43ffa8755b55d15ee20b3273f98e025f4aaf3f37e1b5d0e8e" } };
+        uint8_t *G = malloc(16384);
+        for (int i = 0; i < 4; i++) {
+            size_t gn;
+            if (KB[i].rep) { const char *ph = "help topic index "; for (gn = 0; gn < (size_t)KB[i].rep; gn++) G[gn] = (uint8_t)ph[gn % 17]; }
+            else gn = k2_make(KB[i].kind, KB[i].seed, G);
+            ptest_buf g = pk25_stream(G, gn);
+            uint8_t h[32];
+            vg_sha256_of(g.p, g.n, h);
+            CHECK(g.n == KB[i].n && hex_is(h, KB[i].h));
+            if (g.n != KB[i].n || !hex_is(h, KB[i].h)) fprintf(stderr, "  zip14 known answer B%d: %zu bytes, not PKZIP's\n", i, g.n);
+            if (i >= 2) CHECK(g.n && (g.p[0] & 7) == (i == 2 ? 3 : 5));
+            free(g.p);
+        }
+        free(G);
+    }
+    /* the fixed codes for the short text (block type 1) and dynamic ones for the others */
+    CHECK(Ks[4].n && (Ks[4].p[0] & 7) == 3 && Ks[0].n && (Ks[0].p[0] & 7) == 5);
+    /* another encoder's stream is not PKZIP's: zlib's level 6 for the binary input */
+    ptest_buf zk1 = deflated(K[1], Kn[1]);
+    CHECK(zk1.n && (zk1.n != Ks[1].n || memcmp(zk1.p, Ks[1].p, zk1.n) != 0));
+    /* refused by the encoder: an empty input and a stream of more than one block (300 KB of 16 byte values) */
+    {
+        vgpk25_params p = { 0 }, bad = { 1 };
+        uint8_t *o = NULL; size_t on = 0; char why[160] = "";
+        CHECK(vgpk25_encode(&p, K[0], 0, &o, &on, why, sizeof why) == 0);
+        const size_t NB = 300000;
+        uint8_t *B = malloc(NB);
+        zg_x = 11;
+        for (size_t i = 0; i < NB; i++) B[i] = (uint8_t)(0xF0 | (zg_rnd() & 15));
+        CHECK(vgpk25_encode(&p, B, NB, &o, &on, why, sizeof why) == 0 && strstr(why, "more than one block"));
+        CHECK(!vgpk25_valid(&bad) && vgpk25_encode(&bad, K[0], Kn[0], &o, &on, why, sizeof why) == 0);
+        free(B);
+    }
+    /* an inherited ZIP 13 path (arc-zipgame's): Info-ZIP's deflate with the full window (unit kind 13) */
+    const size_t NW = 70000;
+    unsigned char *W = malloc(NW);
+    zg_x = 7;
+    for (size_t i = 0; i < NW; i++) W[i] = (unsigned char)zg_rnd();
+    memcpy(W + 1000 + 32600, W + 1000, 20);
+    dizip_params wz = { 5, 15, 15, 1, 0, 0, 1, 0, 0, 8, 16, 258, 32 };
+    wz.max_dist = 32768;
+    ptest_buf w8 = iz_stream(W, NW, &wz);
+    /* the archive: PKZIP's three streams (made by 2.5), the full window, a stored member and a zlib member */
+    ptest_buf z = deflated(K[0], 3000);
+    zspec e[6] = { { "text.txt", 0, 8, 0, 25, 0x20, Ks[0].p, Ks[0].n, Kn[0], -1, 0, 0 },
+                   { "bin.dat", 0, 8, 0, 25, 0x20, Ks[1].p, Ks[1].n, Kn[1], -1, 0, 0 },
+                   { "IChunkedData.class", 0, 8, 0, 25, 0x20, Ks[4].p, Ks[4].n, Kn[4], -1, 0, 0 },
+                   { "wide.xml", 0, 8, 0, 20, 0, w8.p, w8.n, NW, -1, 0, 0 },
+                   { "stored.txt", 0, 0, 0, 10, 0, K[0] + 100, 100, 100, -1, 0, 0 },
+                   { "zlib.txt", 0, 8, 0, 20, 0, z.p, z.n, 3000, -1, 0, 0 } };
+    uint32_t crcs[6] = { crc_of(K[0], Kn[0]), crc_of(K[1], Kn[1]), crc_of(K[4], Kn[4]), crc_of(W, NW), crc_of(K[0] + 100, 100), crc_of(K[0], 3000) };
+    mk_crc = crcs;
+    ptest_buf zz = mkzip(e, 6, 0, 0), co, re;
+    mk_crc = NULL;
+    P = Z14; V = 14;
+    if (round_trip("zip14 PKZIP 2.50 members", zz.p, zz.n, &co, &re, 120)) {
+        rinfo ri;
+        int rok = read_rinfo(&re, &ri);
+        /* (the short text's fixed-code stream is also zlib's: the family, searched first, makes it) */
+        CHECK(rok && ri.ns == 5 && ri.s[0].kind == VGU_PK25 && ri.s[1].kind == VGU_PK25 && ri.s[2].kind == VGU_FAMILY &&
+              ri.s[3].kind == VGU_IZFW && ri.s[4].kind == VGU_FAMILY && ri.pk == 2);
+        if (rok) {
+            const unsigned char *u = re.p + ri.s[1].rec_at;
+            /* kind 15: version 1, setting 0, 9000 (two varint bytes), the stream's size */
+            CHECK(u[0] == VGU_PK25 && u[1] == VGPK25_VERSION && u[2] == 0 && u[3] == (9000 & 127 | 128) && u[4] == 9000 >> 7);
+            fprintf(stderr, "  zip14 units: %d %d %d %d %d\n", (int)ri.s[0].kind, (int)ri.s[1].kind, (int)ri.s[2].kind, (int)ri.s[3].kind, (int)ri.s[4].kind);
+        }
+        CHECK(memcmp(re.p + re.n - 40, "VGZIPR14", 8) == 0);
+        ptest_mem km;
+        vg_reader kr = ptest_reader(&km, re.p, re.n);
+        CHECK(Z14->record_kept(&kr) == 0);
+        kr = ptest_reader(&km, re.p, re.n);
+        CHECK(Z13->record_kept(&kr) == UINT64_MAX);
+        fprintf(stderr, "  zip14 PKZIP 2.50 members: %zu bytes; record %zu\n", zz.n, re.n);
+        ptest_mem cm, rm;
+        vg_reader cr = ptest_reader(&cm, co.p, co.n), rr = ptest_reader(&rm, re.p, re.n);
+        void *en = Z13->encoder_open(&cr, &rr, err, sizeof err);
+        CHECK(en == NULL && strstr(err, "not a ZIP 13 record"));
+        if (en) Z13->encoder_close(en);
+        /* relabelled ZIP 13: its kind 15 units refused */
+        ptest_buf rb = { 0 };
+        ptest_buf_write(&rb, re.p, re.n);
+        memcpy(rb.p + rb.n - 40, "VGZIPR13", 8);
+        cr = ptest_reader(&cm, co.p, co.n); rr = ptest_reader(&rm, rb.p, rb.n);
+        en = Z13->encoder_open(&cr, &rr, err, sizeof err);
+        CHECK(en == NULL && strstr(err, "unit of kind 15"));
+        if (en) Z13->encoder_close(en);
+        free(rb.p);
+        /* a kind 15 unit of another version or setting: refused */
+        if (rok) {
+            ptest_buf rv = { 0 };
+            ptest_buf_write(&rv, re.p, re.n);
+            rv.p[ri.s[1].rec_at + 1] = 2;
+            cr = ptest_reader(&cm, co.p, co.n); rr = ptest_reader(&rm, rv.p, rv.n);
+            en = Z14->encoder_open(&cr, &rr, err, sizeof err);
+            CHECK(en == NULL && strstr(err, "PKZIP 2.50 unit of version 2"));
+            if (en) Z14->encoder_close(en);
+            rv.p[ri.s[1].rec_at + 1] = 1; rv.p[ri.s[1].rec_at + 2] = 1;
+            cr = ptest_reader(&cm, co.p, co.n); rr = ptest_reader(&rm, rv.p, rv.n);
+            en = Z14->encoder_open(&cr, &rr, err, sizeof err);
+            CHECK(en == NULL && strstr(err, "setting this build does not make"));
+            if (en) Z14->encoder_close(en);
+            free(rv.p);
+        }
+        rinfo_free(&ri);
+        free(co.p); free(re.p);
+    }
+    /* ZIP 13 refuses the archive: no encoder of its makes PKZIP's streams */
+    P = Z13; V = 13;
+    CHECK(expect_refusal("zip13 PKZIP 2.50 members", &zz, "no setting of the zlib family", 0));
+    /* ZIP 14 refuses a stream no encoder makes (the text as fixed literals, no match), naming PKZIP's setting as tried */
+    {
+        bw *w = calloc(1, sizeof *w);
+        char txt[2001]; memcpy(txt, K[0], 2000); txt[2000] = 0;
+        fixed_string(w, txt);
+        zspec e1[1] = { { "lit.txt", 0, 8, 0, 25, 0x20, w->p, w->n, 2000, -1, 0, 0 } };
+        uint32_t c1[1] = { crc_of(K[0], 2000) };
+        mk_crc = c1;
+        ptest_buf zl = mkzip(e1, 1, 0, 0);
+        mk_crc = NULL;
+        P = Z14; V = 14;
+        CHECK(expect_refusal("zip14 literals only", &zl, "no setting of the zlib family makes this stream again", 0));
+        free(zl.p); free(w);
+    }
+    P = keep; V = keepv;
+    for (int w = 0; w < 5; w++) { free(K[w]); free(Ks[w].p); }
+    free(zk1.p); free(W); free(w8.p); free(z.p); free(zz.p);
+}
+
 int main(int argc, char **argv)
 {
     const char *tmp = getenv("TMPDIR");
@@ -3623,6 +3864,19 @@ int main(int argc, char **argv)
         P = vg_plugin_find("ZIP", V);
         CHECK(P != NULL);
         for (int i = 1; P && i < argc; ++i) real_zip(argv[i]);
+        if (!getenv("ZIP_KEEP")) sh("rm -rf '%s'", dir);
+        return PTEST_DONE();
+    }
+    if (getenv("ZIP_ONLY_V14")) {
+        /* (arc-zipgame: version 14's cases alone, for mutation runs: 5's, 8's, 10's and 11's again under it, then its own,
+         * which carry an inherited ZIP 13 member through it too) */
+        zv5 = 14;
+        case_damaged5(); case_empty5(); case_inherited5();
+        zv5 = 5;
+        case_v8(14);
+        case_v10(14);
+        zv11 = 14; case_v11(); zv11 = 11;
+        case_v14();
         if (!getenv("ZIP_KEEP")) sh("rm -rf '%s'", dir);
         return PTEST_DONE();
     }
@@ -3814,6 +4068,7 @@ int main(int argc, char **argv)
     case_v13_far();
     case_v13_back();
     case_v13_zg();
+    case_v14();
     V = 2;
     P = vg_plugin_find("ZIP", 2);
     if (!getenv("ZIP_NO_BIG") && !getenv("ZIP_ONLY_V4") && !only5) family_big();

@@ -189,10 +189,13 @@ int vgd_cursor_read(vgd_cursor *c, uint64_t off, void *buf, size_t n, char *err,
  *                  again EXACTLY from its content, the window starting as zeros: the body is varints 1, level, hash bits,
  *                  literal buffer bits, DEFL_UNDETERM, 16-bit first read, lazy at every level, the configuration (good, lazy,
  *                  nice, chain), max_dist, the content and stream sizes; then the tail. Parameters only.
- * (Kind 14 is reserved for arc-winrarzip, 15 for arc-zipgame's PKZIP 2.50.)
+ *   15 VGU_PK25    (arc-zipgame, ZIP 14, 12-31) a stream PKZIP 2.50 for Win32 made at its normal setting in one block (dpk25.h:
+ *                  EA's webhelp.jar), made again EXACTLY from its content: the body is varints VGPK25_VERSION, the setting
+ *                  (0), the content and stream sizes; then the tail. Parameters only.
+ * (Kind 14 is reserved for arc-winrarzip.)
  */
 enum { VGU_TOKENS = 1, VGU_FAMILY = 2, VGU_MODEL = 3, VGU_7Z = 4, VGU_7ZX = 5, VGU_GOFL = 6, VGU_IZIP = 7, VGU_MSZIP = 8, VGU_MINIZ = 9,
-       VGU_CFZ = 10, VGU_SEGZ = 11, VGU_ZFAR = 12, VGU_IZFW = 13 };
+       VGU_CFZ = 10, VGU_SEGZ = 11, VGU_ZFAR = 12, VGU_IZFW = 13, VGU_PK25 = 15 };
 
 typedef struct vgz_search vgz_search;   /* zfamily.h */
 
@@ -325,6 +328,8 @@ int vgu_decode_exact_7z(const vgu_decode_args *a, vgu_decode_result *res, char *
                            SDK, zip 2.x for Win32), then level 6 with an 8 KiB literal buffer (Starsiege: Tribes' 2008 zips,
                            Savage); a kind 7 unit of body version 3 (body version 2's fields, then lazy_far and lazy_gap before
                            the sizes); tried after Tribes' setting (VGU_X_IZ13C) */
+#define VGU_X_PK25 2097152u /* (arc-zipgame, ZIP 14) PKZIP 2.50 for Win32's deflate, normal setting, one block (dpk25.h): a kind 15
+                           unit; tried after every other encoder */
 int vgu_decode_exact_with(const vgu_decode_args *a, unsigned encoders, vgu_decode_result *res, char *err, size_t errlen);
 
 /* Where a unit is, for an encoder. */
