@@ -3115,18 +3115,24 @@ static void case_v13(void)
     P = keep; V = keepv;
 }
 #define FAR_KA1_N 75742u
-#define FAR_KA1_CRC 0xb2d479afu
-#define FAR_KA2_N 45432u
-#define FAR_KA2_CRC 0x68ede4f8u
+#define FAR_KA1_CRC 0x34fd8947u
+#define FAR_KA2_N 45434u
+#define FAR_KA2_CRC 0x4cbc0763u
 
 /* (arc-winrarzip) the far lazy rule (dizip.h's lazy_far, lazy_gap): Info-ZIP at level 9 (SWAT 4's SDK) and at level 6 with
  * an 8 KiB literal buffer (Tribes, Savage), DEFL_UNDETERM, the window carried */
 /* random symbols of a 64-letter alphabet with a site every 997 bytes from 21000 on: a 3-byte match 100 back and, one byte
- * later, a 4-byte match 20000 back (the far rule keeps the first) */
+ * later, a 4-byte match 20000 back (the far rule keeps the first); every other site a pair the rule lets through */
 static void far_text(unsigned char *d, size_t n, uint32_t x)
 {
     for (size_t i = 0; i < n; i++) { x ^= x << 13; x ^= x >> 17; x ^= x << 5; d[i] = (unsigned char)(0x30 + (x >> 8) % 64); }
-    for (size_t p = 21000; p + 16 < n; p += 997) {
+    for (size_t p = 21000, k = 0; p + 16 < n; p += 997, k++) {
+        if (k & 1) {
+            /* (every other site: a 4-byte match 19000 back, then a 5-byte one 20000 back, little farther: displaced) */
+            memcpy(d + p - 19000, d + p, 4); d[p + 4 - 19000] = d[p + 4] ^ 0x55;
+            memcpy(d + p + 1 - 20000, d + p + 1, 5); d[p + 6 - 20000] = d[p + 6] ^ 0x55;
+            continue;
+        }
         memcpy(d + p - 100, d + p, 3); d[p - 97] = d[p + 3] ^ 0x55;
         memcpy(d + p + 1 - 20000, d + p + 1, 4); d[p + 5 - 20000] = d[p + 5] ^ 0x55;
     }
@@ -3163,6 +3169,13 @@ static void case_v13_far(void)
     CHECK(f2.n != g2.n || memcmp(f2.p, g2.p, f2.n) != 0);
     fprintf(stderr, "  zip13 far rule: %zu bytes %08x, %zu bytes %08x\n", f1.n, (unsigned)crc_of(f1.p, f1.n), f2.n, (unsigned)crc_of(f2.p, f2.n));
     CHECK(f1.n == FAR_KA1_N && crc_of(f1.p, f1.n) == FAR_KA1_CRC && f2.n == FAR_KA2_N && crc_of(f2.p, f2.n) == FAR_KA2_CRC);
+    /* the gap matters: the rule with a gap of 1 makes other bytes (the sites 1000 farther are then kept) */
+    {
+        dizip_params q = { 9, 15, 15, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 16384, 1 };
+        ptest_buf h1 = deflated_iz(T1, N1, q);
+        CHECK(h1.n != f1.n || memcmp(h1.p, f1.p, f1.n) != 0);
+        free(h1.p);
+    }
     /* Tribes' setting differs from SWAT 4's */
     memset(w, 0, DIZIP_WINDOW);
     ptest_buf t1 = deflated_far(T1, N1, 1, 1, w);
